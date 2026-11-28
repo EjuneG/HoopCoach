@@ -181,7 +181,7 @@ def build_all(
     os.makedirs(dist_dir, exist_ok=True)
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    # 合并现有 config/app_meta.json 中的 custom_mirrors 等配置
+    # 合并现有 config/app_meta.json 中的 custom_mirrors / manifest_proxy_url / feedback_worker_url 等配置
     app_meta = {
         "app_name": "HoopCoach",
         "version": version,
@@ -197,6 +197,9 @@ def build_all(
             if isinstance(disk, dict):
                 if isinstance(disk.get("custom_mirrors"), list):
                     app_meta["custom_mirrors"] = disk["custom_mirrors"]
+                for extra_k in ("manifest_proxy_url", "feedback_worker_url", "feedback_app_key"):
+                    if isinstance(disk.get(extra_k), str):
+                        app_meta[extra_k] = disk[extra_k].strip()
                 if not runtime_version and isinstance(disk.get("runtime_version"), str):
                     app_meta["runtime_version"] = disk["runtime_version"].strip() or "rt1"
                 if not repo and isinstance(disk.get("github_repo"), str):

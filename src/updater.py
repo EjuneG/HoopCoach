@@ -115,14 +115,23 @@ class UpdateCheckResult:
     error: str = ""
 
 
+def build_user_agent(version: str = "") -> str:
+    """构造标准 HTTP User-Agent（仅含当前版本号，不含任何设备或用户标识）。"""
+    ver = re.sub(r"[^A-Za-z0-9._\-]", "", (version or "").strip())[:32]
+    if ver:
+        return f"HoopCoach-Updater/{ver}"
+    return USER_AGENT
+
+
 def load_app_meta(base_dir: Optional[str] = None) -> dict:
-    """读取 config/app_meta.json（版本号、壳版本、公开仓库与自定义镜像）。"""
+    """读取 config/app_meta.json（版本号、壳版本、公开仓库、加速节点与自定义镜像）。"""
     meta = {
         "app_name": "HoopCoach",
         "version": "v0.10.1",
         "runtime_version": DEFAULT_RUNTIME_VERSION,
         "github_repo": "EjuneG/HoopCoach",
         "custom_mirrors": [],
+        "manifest_proxy_url": "",
     }
     meta_file = (
         os.path.join(base_dir, "config", "app_meta.json")
@@ -134,7 +143,7 @@ def load_app_meta(base_dir: Optional[str] = None) -> dict:
             with open(meta_file, "r", encoding="utf-8") as f:
                 disk = json.load(f)
             if isinstance(disk, dict):
-                for k in ("app_name", "version", "runtime_version", "github_repo"):
+                for k in ("app_name", "version", "runtime_version", "github_repo", "manifest_proxy_url"):
                     if isinstance(disk.get(k), str) and disk[k].strip():
                         meta[k] = disk[k].strip()
                 cm = disk.get("custom_mirrors")
@@ -259,15 +268,24 @@ def _http_fetch_bytes(
     custom_mirrors: Optional[list[str]] = None,
     timeout: float = 5.0,
     max_bytes: int = 2 * 1024 * 1024,
+    user_agent: str = USER_AGENT,
+    preferred_urls: Optional[list[tuple[str, str]]] = None,
+    expect_json_object: bool = False,
 ) -> tuple[bytes, str]:
     """按多线路自动回退拉取小文件（manifest / assets_manifest）。"""
     errors: list[str] = []
-    candidates = build_candidate_urls(raw_url, custom_mirrors=custom_mirrors)
-    for prefix, url, label in candidates:
+    # 优先尝试独立加速节点（不写入 _LAST_GOOD_PREFIX，避免影响后续大包/补丁线路选择）
+    attempts: list[tuple[Optional[str], str, str]] = [
+        (None, u, lbl) for u, lbl in (preferred_urls or []) if u
+    ]
+    for prefix, url, label in build_candidate_urls(raw_url, custom_mirrors=custom_mirrors):
+        attempts.append((prefix, url, label))
+
+    for prefix, url, label in attempts:
         req = urllib.request.Request(
             url,
             headers={
-                "User-Agent": USER_AGENT,
+                "User-Agent": user_agent or USER_AGENT,
                 "Accept": "application/json, */*",
                 "Cache-Control": "no-cache",
             },
@@ -280,7 +298,12 @@ def _http_fetch_bytes(
                 data = resp.read(max_bytes + 1)
                 if len(data) > max_bytes:
                     raise ValueError(f"响应体积超出限制 ({max_bytes} B)")
-                _remember_good_prefix(prefix)
+                if expect_json_object:
+                    parsed = json.loads(data.decode("utf-8"))
+                    if not isinstance(parsed, dict):
+                        raise ValueError("响应不是合法 JSON 对象")
+                if prefix is not None:
+                    _remember_good_prefix(prefix)
                 return data, label
         except Exception as e:
             errors.append(f"{label}: {e}")
@@ -449,12 +472,22 @@ def check_for_updates(
         return res
 
     manifest_url = f"https://github.com/{repo}/releases/latest/download/manifest.json"
+    manifest_proxy_url = str(m.get("manifest_proxy_url") or "").strip()
+    preferred_urls: list[tuple[str, str]] = []
+    if manifest_proxy_url.startswith(("https://", "http://")):
+        proxy_host = urllib.parse.urlparse(manifest_proxy_url).netloc or manifest_proxy_url
+        preferred_urls.append((manifest_proxy_url, f"加速节点({proxy_host})"))
+    ua = build_user_agent(cur_ver)
+
     try:
         raw_bytes, src_label = _http_fetch_bytes(
             manifest_url,
             custom_mirrors=custom_mirrors,
             timeout=timeout,
             max_bytes=512 * 1024,
+            user_agent=ua,
+            preferred_urls=preferred_urls,
+            expect_json_object=True,
         )
         manifest = json.loads(raw_bytes.decode("utf-8"))
         if not isinstance(manifest, dict):

@@ -1710,6 +1710,40 @@
         }
       })
       .catch(() => {});
+
+    // 7. 零 Cookie 匿名访客与下载按钮点击计数（仅生产 HTTPS 站点触发，失败静默忽略）
+    (function () {
+      if (location.protocol !== "https:" || /^(localhost|127\.0\.0\.1)$/i.test(location.hostname)) return;
+      const pvEndpoint = "https://hoopcoach.ejuneg6.workers.dev/pv";
+      const sendEv = (payload) => {
+        try {
+          const body = JSON.stringify(payload);
+          if (navigator.sendBeacon) {
+            navigator.sendBeacon(pvEndpoint, new Blob([body], { type: "text/plain;charset=UTF-8" }));
+          } else {
+            fetch(pvEndpoint, {
+              method: "POST",
+              mode: "cors",
+              keepalive: true,
+              headers: { "Content-Type": "text/plain;charset=UTF-8" },
+              body
+            }).catch(() => {});
+          }
+        } catch (_) {}
+      };
+      let refHost = "direct";
+      try {
+        if (document.referrer) refHost = new URL(document.referrer).hostname || "direct";
+      } catch (_) {}
+      sendEv({ event: "view", ref: refHost });
+
+      document.querySelectorAll("[data-dl-btn]").forEach((el) => {
+        el.addEventListener("click", () => sendEv({ event: "download", target: "direct" }));
+      });
+      document.querySelectorAll("[data-dl-mirror]").forEach((el) => {
+        el.addEventListener("click", () => sendEv({ event: "download", target: "mirror" }));
+      });
+    })();
   </script>
 </body>
 </html>

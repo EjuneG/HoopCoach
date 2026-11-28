@@ -337,6 +337,124 @@ class TestUpdaterEndToEnd(unittest.TestCase):
             self.assertEqual(res.mode, "full")
             self.assertEqual(res.total_download_bytes, 32000000)
 
+    def test_manifest_proxy_preferred_and_user_agent_version(self):
+        """校验 manifest_proxy_url 优先命中、发送带版本号的 User-Agent 且不污染 _LAST_GOOD_PREFIX。"""
+        received_uas: list[str] = []
+        manifest_payload = {
+            "schema": 1,
+            "version": "v0.12.1",
+            "runtime_version": "rt1",
+            "notes": "加速节点返回测试",
+            "patch": {"filename": "p.zip", "size": 12345, "sha256": "a" * 64, "url": "https://example.com/p.zip"},
+            "full": {},
+        }
+
+        class _ProxyHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):  # noqa: A002
+                return
+
+            def do_GET(self):  # noqa: N802
+                received_uas.append(self.headers.get("User-Agent", ""))
+                if self.path == "/manifest.json":
+                    body = json.dumps(manifest_payload).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path == "/bad-html":
+                    body = b"<html>intercepted</html>"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(502)
+                    self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ProxyHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                updater._LAST_GOOD_PREFIX = None
+                res = updater.check_for_updates(
+                    meta={
+                        "version": "v0.12.0",
+                        "runtime_version": "rt1",
+                        "github_repo": "EjuneG/HoopCoach",
+                        "custom_mirrors": [],
+                        "manifest_proxy_url": f"http://127.0.0.1:{port}/manifest.json",
+                    },
+                    base_dir=td,
+                    timeout=3.0,
+                )
+                self.assertTrue(res.ok, res.error)
+                self.assertTrue(res.has_update)
+                self.assertEqual(res.latest_version, "v0.12.1")
+                self.assertIn("加速节点", res.source_label)
+                self.assertEqual(received_uas[-1], "HoopCoach-Updater/v0.12.0")
+                # 加速节点成功不能覆盖 _LAST_GOOD_PREFIX，防止后续补丁下载误打 Worker
+                self.assertIsNone(updater._LAST_GOOD_PREFIX)
+
+                # 当加速节点返回 200 HTML 劫持页或 502 时，自动回退到候选线路
+                with mock.patch.object(
+                    updater,
+                    "build_candidate_urls",
+                    return_value=[("", f"http://127.0.0.1:{port}/manifest.json", "回退直连")],
+                ):
+                    res_fb = updater.check_for_updates(
+                        meta={
+                            "version": "v0.12.0",
+                            "runtime_version": "rt1",
+                            "github_repo": "EjuneG/HoopCoach",
+                            "custom_mirrors": [],
+                            "manifest_proxy_url": f"http://127.0.0.1:{port}/bad-html",
+                        },
+                        base_dir=td,
+                        timeout=3.0,
+                    )
+                self.assertTrue(res_fb.ok, res_fb.error)
+                self.assertEqual(res_fb.source_label, "回退直连")
+                self.assertEqual(updater._LAST_GOOD_PREFIX, "")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_build_bundle_preserves_worker_meta_fields(self):
+        """确保 build_update_bundle 打包热更包时保留 manifest_proxy_url 与 feedback_worker_url。"""
+        with tempfile.TemporaryDirectory() as td:
+            repo_dir = os.path.join(td, "repo")
+            dist_dir = os.path.join(td, "dist")
+            self._make_fake_repo(repo_dir, "v0.12.1")
+            with open(os.path.join(repo_dir, "config", "app_meta.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "app_name": "HoopCoach",
+                        "version": "v0.12.0",
+                        "runtime_version": "rt1",
+                        "github_repo": "EjuneG/HoopCoach",
+                        "custom_mirrors": [],
+                        "manifest_proxy_url": "https://hoopcoach.ejuneg6.workers.dev/manifest.json",
+                        "feedback_worker_url": "https://hoopcoach.ejuneg6.workers.dev",
+                        "feedback_app_key": "",
+                    },
+                    f,
+                )
+            built = build_update_bundle.build_all(
+                repo_root=repo_dir,
+                dist_dir=dist_dir,
+                version="v0.12.1",
+                repo="EjuneG/HoopCoach",
+            )
+            with zipfile.ZipFile(built["patch_path"], "r") as zf:
+                meta = json.loads(zf.read("config/app_meta.json").decode("utf-8"))
+            self.assertEqual(meta["version"], "v0.12.1")
+            self.assertEqual(meta["manifest_proxy_url"], "https://hoopcoach.ejuneg6.workers.dev/manifest.json")
+            self.assertEqual(meta["feedback_worker_url"], "https://hoopcoach.ejuneg6.workers.dev")
+
     def test_spec_covers_public_imports(self):
         """确保壳肉分离后，公开业务模块用到的第三方/标准库及 PIL/tkinter 子模块均未遗漏在 bootstrap.py 与 spec 中。"""
         with open(os.path.join(ROOT_DIR, "src", "bootstrap.py"), "r", encoding="utf-8") as f:

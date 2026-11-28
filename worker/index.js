@@ -1,23 +1,36 @@
 /**
- * HoopCoach Feedback Relay — Cloudflare Worker (Zero-Dependency ESM)
+ * HoopCoach Edge Relay — Cloudflare Worker (Zero-Dependency ESM)
  *
  * 功能：
- * 1. 让无 GitHub 账号或国内直连受限的玩家在客户端一键免登提交脱敏 Bug / 改进建议；
- * 2. 客户端绝不内置任何 GitHub Token，Token 仅加密保存在 Cloudflare Worker Secret (`GITHUB_TOKEN`)；
- * 3. 服务端强制白名单校验、体积限制、简易 IP 限流与二次敏感信息脱敏，自动在目标仓库创建结构化 Issue。
+ * 1. `POST /` | `POST /api/feedback`：客户端免登一键提交脱敏 Bug / 改进建议，自动创建 GitHub Issue；
+ * 2. `GET /manifest.json`：边缘缓存加速转发 GitHub Release `manifest.json`，顺带按当日盐值哈希记录客户端去重日活（不存 IP、零客户端 ID）；
+ * 3. `POST /pv`：官网零 Cookie 访客与下载点击计数（仅记录当日不可逆哈希与来源域名，不存 IP）；
+ * 4. `GET /stats`：仅作者凭 `STATS_KEY` 查询的聚合报表接口（软件 DAU/版本分布 + 官网 UV/PV/下载点击/来源）。
  *
  * 需要在 Cloudflare Worker -> Settings -> Variables and Secrets 中配置：
  * - GITHUB_TOKEN (Secret): Fine-grained PAT，仅授予目标仓库 Issues: Read and write 权限
  * - GITHUB_REPO  (Text)  : 目标公开仓库，如 "EjuneG/HoopCoach"
- * - APP_KEY      (Text, 可选): 若配置，则校验请求头 X-App-Key 防止无关扫描
+ * - APP_KEY      (Text, 可选): 若配置，则校验反馈请求头 X-App-Key 防止无关扫描
+ * - STATS_KEY    (Secret, 可选): 保护 GET /stats 接口的管理员密钥
+ * - STATS_SALT   (Secret, 可选): 参与当日去重哈希的私有盐值（不配置时自动回退内置默认盐）
+ * - STATS_DB     (D1 Binding, 可选): 绑定的 Cloudflare D1 数据库（未绑定时所有接口照常工作，仅跳过统计）
  */
 
 const MAX_PAYLOAD_BYTES = 120 * 1024;
+const MAX_PV_BYTES = 2 * 1024;
 const MAX_BODY_CHARS = 58000;
 const RATE_WINDOW_MS = 60 * 1000;
 const RATE_MAX_REQ = 5;
+const PV_RATE_MAX_REQ = 30;
+const MANIFEST_CACHE_TTL_SEC = 180;
+const VISITOR_RETENTION_DAYS = 90;
+
+const DEFAULT_SITE_ORIGINS = [
+  "https://ejuneg.github.io",
+];
 
 const ipBuckets = new Map();
+const pvIpBuckets = new Map();
 
 const CATEGORY_META = {
   bug: { prefix: "[Bug]", label: "🐛 Bug 反馈", ghLabels: ["bug", "from-app"] },
@@ -30,16 +43,17 @@ function corsHeaders() {
   return {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, X-App-Key",
+    "Access-Control-Allow-Headers": "Content-Type, X-App-Key, X-Stats-Key, Authorization",
   };
 }
 
-function jsonResp(data, status = 200) {
+function jsonResp(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       ...corsHeaders(),
+      ...extraHeaders,
     },
   });
 }
@@ -64,25 +78,458 @@ function clipText(val, maxLen) {
   return `${s.slice(0, maxLen)}\n... (truncated ${s.length - maxLen} chars)`;
 }
 
-function checkRateLimit(ip) {
+function checkRateLimitBucket(buckets, ip, maxReq) {
   const now = Date.now();
   const key = ip || "unknown";
-  let arr = ipBuckets.get(key) || [];
+  let arr = buckets.get(key) || [];
   arr = arr.filter((ts) => now - ts < RATE_WINDOW_MS);
-  if (arr.length >= RATE_MAX_REQ) {
-    ipBuckets.set(key, arr);
+  if (arr.length >= maxReq) {
+    buckets.set(key, arr);
     return false;
   }
   arr.push(now);
-  ipBuckets.set(key, arr);
-  if (ipBuckets.size > 500) {
-    for (const [k, v] of ipBuckets.entries()) {
+  buckets.set(key, arr);
+  if (buckets.size > 800) {
+    for (const [k, v] of buckets.entries()) {
       if (!v.length || now - v[v.length - 1] > RATE_WINDOW_MS) {
-        ipBuckets.delete(k);
+        buckets.delete(k);
       }
     }
   }
   return true;
+}
+
+function checkRateLimit(ip) {
+  return checkRateLimitBucket(ipBuckets, ip, RATE_MAX_REQ);
+}
+
+/**
+ * 返回北京时间（UTC+8）日期串 YYYY-MM-DD。
+ */
+export function getBeijingDay(nowMs = Date.now()) {
+  const shifted = new Date(nowMs + 8 * 3600 * 1000);
+  return shifted.toISOString().slice(0, 10);
+}
+
+/**
+ * 从标准 User-Agent 提取 HoopCoach 客户端版本号。
+ * 仅识别 `HoopCoach-Updater/<ver>`，其余浏览器/爬虫返回 null（不计入软件 DAU）。
+ */
+export function parseClientVersion(userAgent) {
+  const ua = String(userAgent || "").trim();
+  const m = ua.match(/^HoopCoach-Updater\/([A-Za-z0-9._\-]{1,32})\b/i);
+  if (!m) return null;
+  const ver = m[1];
+  if (ver === "1.0") return "legacy";
+  return ver;
+}
+
+/**
+ * 规范化官网来源域名，绝不保存完整路径或查询参数。
+ */
+export function normalizeRefHost(rawRef) {
+  const s = String(rawRef || "").trim().toLowerCase();
+  if (!s || s === "direct") return "direct";
+  let host = s;
+  try {
+    if (s.includes("://")) {
+      host = new URL(s).hostname.toLowerCase();
+    }
+  } catch {
+    host = s.split("/")[0];
+  }
+  host = host.replace(/[^a-z0-9.\-]/g, "").slice(0, 64);
+  if (!host || host === "ejuneg.github.io" || host === "localhost" || host === "127.0.0.1") {
+    return "direct";
+  }
+  return host;
+}
+
+/**
+ * 计算不可逆当日访客哈希：SHA-256(salt + ":" + scope + ":" + day + ":" + ip) 前 24 位 hex。
+ * 原始 IP 绝不落盘，跨天因 day 变化自动无法关联。
+ */
+export async function computeDailyHash(ip, day, scope, salt = "") {
+  const cleanIp = String(ip || "unknown").trim() || "unknown";
+  const secretSalt = String(salt || "hoopcoach-anon-daily-v1").trim() || "hoopcoach-anon-daily-v1";
+  const input = `${secretSalt}:${scope}:${day}:${cleanIp}`;
+  const bytes = new TextEncoder().encode(input);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  const hex = Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  return hex.slice(0, 24);
+}
+
+function timingSafeEqual(a, b) {
+  const sa = String(a || "");
+  const sb = String(b || "");
+  if (!sa || sa.length !== sb.length) return false;
+  let diff = 0;
+  for (let i = 0; i < sa.length; i++) {
+    diff |= sa.charCodeAt(i) ^ sb.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function getClientIp(request) {
+  const cfIp = (request.headers.get("CF-Connecting-IP") || "").trim();
+  if (cfIp) return cfIp;
+  const xff = (request.headers.get("X-Forwarded-For") || "").split(",")[0].trim();
+  return xff || "unknown";
+}
+
+function isAllowedSiteOrigin(request, env) {
+  const origin = (request.headers.get("Origin") || "").trim().toLowerCase();
+  if (!origin) return false;
+  const extra = String(env.ALLOWED_SITE_ORIGINS || "")
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  const allowed = new Set([...DEFAULT_SITE_ORIGINS, ...extra]);
+  return allowed.has(origin);
+}
+
+async function recordAppCheck(env, clientIp, version, nowMs = Date.now()) {
+  if (!env || !env.STATS_DB || !version) return;
+  try {
+    const day = getBeijingDay(nowMs);
+    const visitorHash = await computeDailyHash(clientIp, day, "app", env.STATS_SALT);
+    await env.STATS_DB.batch([
+      env.STATS_DB.prepare(
+        "INSERT INTO app_daily_visitors (day, visitor_hash, version, checks) VALUES (?1, ?2, ?3, 1) " +
+          "ON CONFLICT(day, visitor_hash) DO UPDATE SET version = excluded.version, checks = checks + 1"
+      ).bind(day, visitorHash, version),
+      env.STATS_DB.prepare(
+        "INSERT INTO app_daily_summary (day, version, checks) VALUES (?1, ?2, 1) " +
+          "ON CONFLICT(day, version) DO UPDATE SET checks = checks + 1"
+      ).bind(day, version),
+    ]);
+  } catch {
+    // 统计写入失败绝不影响更新清单正常返回
+  }
+}
+
+async function recordSiteEvent(env, clientIp, eventType, detail, nowMs = Date.now()) {
+  if (!env || !env.STATS_DB) return;
+  try {
+    const day = getBeijingDay(nowMs);
+    const visitorHash = await computeDailyHash(clientIp, day, "site", env.STATS_SALT);
+    if (eventType === "download") {
+      const target = detail === "mirror" ? "dl:mirror" : "dl:direct";
+      await env.STATS_DB.batch([
+        env.STATS_DB.prepare(
+          "INSERT INTO site_daily_visitors (day, visitor_hash, views, downloads) VALUES (?1, ?2, 0, 1) " +
+            "ON CONFLICT(day, visitor_hash) DO UPDATE SET downloads = downloads + 1"
+        ).bind(day, visitorHash),
+        env.STATS_DB.prepare(
+          "INSERT INTO site_daily_events (day, event_key, count) VALUES (?1, ?2, 1) " +
+            "ON CONFLICT(day, event_key) DO UPDATE SET count = count + 1"
+        ).bind(day, target),
+      ]);
+      return;
+    }
+
+    const refKey = `ref:${normalizeRefHost(detail)}`;
+    await env.STATS_DB.batch([
+      env.STATS_DB.prepare(
+        "INSERT INTO site_daily_visitors (day, visitor_hash, views, downloads) VALUES (?1, ?2, 1, 0) " +
+          "ON CONFLICT(day, visitor_hash) DO UPDATE SET views = views + 1"
+      ).bind(day, visitorHash),
+      env.STATS_DB.prepare(
+        "INSERT INTO site_daily_events (day, event_key, count) VALUES (?1, ?2, 1) " +
+          "ON CONFLICT(day, event_key) DO UPDATE SET count = count + 1"
+      ).bind(day, refKey),
+    ]);
+  } catch {
+    // 统计写入失败静默忽略
+  }
+}
+
+async function fetchUpstreamManifest(repo) {
+  const upstreamUrl = `https://github.com/${repo}/releases/latest/download/manifest.json`;
+  const resp = await fetch(upstreamUrl, {
+    method: "GET",
+    redirect: "follow",
+    headers: {
+      "User-Agent": "HoopCoach-Manifest-Relay/1.0",
+      Accept: "application/json, */*",
+    },
+  });
+  if (!resp.ok) {
+    return null;
+  }
+  const text = await resp.text();
+  // 校验上游确为合法 JSON 对象，避免把错误 HTML 页缓存下来
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || !parsed.version) {
+    return null;
+  }
+  return text;
+}
+
+async function handleManifestRequest(request, env, ctx) {
+  const repo = (env.GITHUB_REPO || "").trim().replace(/^\/+|\/+$/g, "");
+  if (!/^[A-Za-z0-9_.\-]+\/[A-Za-z0-9_.\-]+$/.test(repo)) {
+    return jsonResp({ ok: false, error: "服务端未配置合法的 GITHUB_REPO" }, 500);
+  }
+
+  // 仅当请求来自 HoopCoach 客户端更新器时记入匿名日活（过滤普通浏览器与扫描器）
+  const clientVer = parseClientVersion(request.headers.get("User-Agent"));
+  if (clientVer && env.STATS_DB) {
+    const clientIp = getClientIp(request);
+    const task = recordAppCheck(env, clientIp, clientVer);
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(task);
+    } else {
+      await task;
+    }
+  }
+
+  // 使用 Workers 边缘缓存（TTL 180s），极速响应且保护 GitHub 不受高频回源压力
+  const cache = typeof caches !== "undefined" ? caches.default : null;
+  const cacheKey = new Request(`https://hoopcoach-cache.internal/${repo}/manifest.json`, {
+    method: "GET",
+  });
+
+  if (cache) {
+    try {
+      const hit = await cache.match(cacheKey);
+      if (hit) {
+        const body = await hit.text();
+        return new Response(body, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "no-store",
+            "X-HoopCoach-Cache": "HIT",
+            ...corsHeaders(),
+          },
+        });
+      }
+    } catch {
+      // 缓存不可用时直接回源
+    }
+  }
+
+  const manifestText = await fetchUpstreamManifest(repo);
+  if (!manifestText) {
+    return jsonResp({ ok: false, error: "无法从上游仓库获取有效 manifest.json" }, 502);
+  }
+
+  if (cache) {
+    const toStore = new Response(manifestText, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": `public, max-age=${MANIFEST_CACHE_TTL_SEC}`,
+      },
+    });
+    const putTask = cache.put(cacheKey, toStore).catch(() => {});
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(putTask);
+    } else {
+      await putTask;
+    }
+  }
+
+  return new Response(manifestText, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-HoopCoach-Cache": "MISS",
+      ...corsHeaders(),
+    },
+  });
+}
+
+async function handleSitePvRequest(request, env, ctx) {
+  if (!isAllowedSiteOrigin(request, env)) {
+    return new Response(null, { status: 204, headers: corsHeaders() });
+  }
+  const clientIp = getClientIp(request);
+  if (!checkRateLimitBucket(pvIpBuckets, clientIp, PV_RATE_MAX_REQ)) {
+    return new Response(null, { status: 204, headers: corsHeaders() });
+  }
+
+  let payload = {};
+  try {
+    const txt = await request.text();
+    if (txt && txt.length <= MAX_PV_BYTES) {
+      const parsed = JSON.parse(txt);
+      if (parsed && typeof parsed === "object") {
+        payload = parsed;
+      }
+    }
+  } catch {
+    payload = {};
+  }
+
+  const eventType = payload.event === "download" ? "download" : "view";
+  const detail = eventType === "download" ? String(payload.target || "direct") : String(payload.ref || "direct");
+
+  if (env.STATS_DB) {
+    const task = recordSiteEvent(env, clientIp, eventType, detail);
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(task);
+    } else {
+      await task;
+    }
+  }
+
+  return new Response(null, { status: 204, headers: corsHeaders() });
+}
+
+async function handleStatsRequest(request, env, ctx) {
+  const expectedKey = (env.STATS_KEY || "").trim();
+  if (!expectedKey) {
+    return jsonResp({ ok: false, error: "服务端尚未配置 STATS_KEY Secret" }, 503);
+  }
+  const headerKey = (request.headers.get("X-Stats-Key") || "").trim();
+  const authHdr = (request.headers.get("Authorization") || "").trim();
+  const bearerKey = authHdr.toLowerCase().startsWith("bearer ") ? authHdr.slice(7).trim() : "";
+  const gotKey = headerKey || bearerKey;
+  if (!timingSafeEqual(gotKey, expectedKey)) {
+    return jsonResp({ ok: false, error: "Unauthorized" }, 403);
+  }
+  if (!env.STATS_DB) {
+    return jsonResp({ ok: false, error: "服务端尚未绑定 STATS_DB (D1 数据库)" }, 503);
+  }
+
+  const url = new URL(request.url);
+  const rawDays = Number(url.searchParams.get("days") || "14");
+  const days = Math.max(1, Math.min(90, Number.isFinite(rawDays) ? Math.floor(rawDays) : 14));
+
+  const nowMs = Date.now();
+  const today = getBeijingDay(nowMs);
+  const startDay = getBeijingDay(nowMs - (days - 1) * 86400 * 1000);
+  const pruneBefore = getBeijingDay(nowMs - VISITOR_RETENTION_DAYS * 86400 * 1000);
+
+  // 顺手异步清理超过 90 天的临时哈希行，保持数据最小化留存
+  const pruneTask = env.STATS_DB.batch([
+    env.STATS_DB.prepare("DELETE FROM app_daily_visitors WHERE day < ?1").bind(pruneBefore),
+    env.STATS_DB.prepare("DELETE FROM site_daily_visitors WHERE day < ?1").bind(pruneBefore),
+  ]).catch(() => {});
+  if (ctx && typeof ctx.waitUntil === "function") {
+    ctx.waitUntil(pruneTask);
+  }
+
+  const [appDailyRes, appVerRes, siteDailyRes, siteEventsRes] = await env.STATS_DB.batch([
+    env.STATS_DB.prepare(
+      "SELECT day, COUNT(*) AS dau, COALESCE(SUM(checks), 0) AS checks " +
+        "FROM app_daily_visitors WHERE day >= ?1 GROUP BY day ORDER BY day DESC"
+    ).bind(startDay),
+    env.STATS_DB.prepare(
+      "SELECT day, version, COUNT(*) AS users, COALESCE(SUM(checks), 0) AS checks " +
+        "FROM app_daily_visitors WHERE day >= ?1 GROUP BY day, version ORDER BY day DESC, users DESC"
+    ).bind(startDay),
+    env.STATS_DB.prepare(
+      "SELECT day, " +
+        "SUM(CASE WHEN views > 0 THEN 1 ELSE 0 END) AS uv, " +
+        "COALESCE(SUM(views), 0) AS pv, " +
+        "SUM(CASE WHEN downloads > 0 THEN 1 ELSE 0 END) AS dl_users, " +
+        "COALESCE(SUM(downloads), 0) AS dl_clicks " +
+        "FROM site_daily_visitors WHERE day >= ?1 GROUP BY day ORDER BY day DESC"
+    ).bind(startDay),
+    env.STATS_DB.prepare(
+      "SELECT day, event_key, count FROM site_daily_events WHERE day >= ?1 ORDER BY day DESC, count DESC"
+    ).bind(startDay),
+  ]);
+
+  const appVersionsByDay = new Map();
+  for (const row of appVerRes.results || []) {
+    const arr = appVersionsByDay.get(row.day) || [];
+    arr.push({
+      version: row.version,
+      users: Number(row.users || 0),
+      checks: Number(row.checks || 0),
+    });
+    appVersionsByDay.set(row.day, arr);
+  }
+
+  const appDaily = (appDailyRes.results || []).map((r) => ({
+    day: r.day,
+    dau: Number(r.dau || 0),
+    checks: Number(r.checks || 0),
+    versions: appVersionsByDay.get(r.day) || [],
+  }));
+
+  const siteEventsByDay = new Map();
+  const siteRefsTotal = new Map();
+  const siteDlTotal = { direct: 0, mirror: 0 };
+  for (const row of siteEventsRes.results || []) {
+    const key = String(row.event_key || "");
+    const cnt = Number(row.count || 0);
+    const bucket = siteEventsByDay.get(row.day) || { refs: {}, downloads: { direct: 0, mirror: 0 } };
+    if (key.startsWith("ref:")) {
+      const host = key.slice(4);
+      bucket.refs[host] = (bucket.refs[host] || 0) + cnt;
+      siteRefsTotal.set(host, (siteRefsTotal.get(host) || 0) + cnt);
+    } else if (key === "dl:direct") {
+      bucket.downloads.direct += cnt;
+      siteDlTotal.direct += cnt;
+    } else if (key === "dl:mirror") {
+      bucket.downloads.mirror += cnt;
+      siteDlTotal.mirror += cnt;
+    }
+    siteEventsByDay.set(row.day, bucket);
+  }
+
+  const siteDaily = (siteDailyRes.results || []).map((r) => {
+    const ev = siteEventsByDay.get(r.day) || { refs: {}, downloads: { direct: 0, mirror: 0 } };
+    return {
+      day: r.day,
+      uv: Number(r.uv || 0),
+      pv: Number(r.pv || 0),
+      dl_users: Number(r.dl_users || 0),
+      dl_clicks: Number(r.dl_clicks || 0),
+      downloads: ev.downloads,
+      refs: ev.refs,
+    };
+  });
+
+  const todayApp = appDaily.find((d) => d.day === today) || { day: today, dau: 0, checks: 0, versions: [] };
+  const todaySite = siteDaily.find((d) => d.day === today) || {
+    day: today,
+    uv: 0,
+    pv: 0,
+    dl_users: 0,
+    dl_clicks: 0,
+    downloads: { direct: 0, mirror: 0 },
+    refs: {},
+  };
+
+  const topRefs = Array.from(siteRefsTotal.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 12)
+    .map(([host, count]) => ({ host, count }));
+
+  return jsonResp(
+    {
+      ok: true,
+      timezone: "Asia/Shanghai",
+      today,
+      days,
+      app: {
+        today: todayApp,
+        daily: appDaily,
+      },
+      site: {
+        today: todaySite,
+        daily: siteDaily,
+        downloads_total: siteDlTotal,
+        top_refs: topRefs,
+      },
+    },
+    200,
+    { "Cache-Control": "no-store" }
+  );
 }
 
 function buildIssueBody(payload, catMeta) {
@@ -176,7 +623,7 @@ async function createGitHubIssue(env, { title, body, labels }) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
 
@@ -187,11 +634,26 @@ export default {
     if (request.method === "GET" && (path === "/" || path === "/health")) {
       return jsonResp({
         ok: true,
-        service: "hoopcoach-feedback-relay",
+        service: "hoopcoach-edge-relay",
         repo_configured: Boolean((env.GITHUB_REPO || "").trim()),
         token_configured: Boolean((env.GITHUB_TOKEN || "").trim()),
         app_key_required: Boolean((env.APP_KEY || "").trim()),
+        stats_db_configured: Boolean(env.STATS_DB),
+        stats_key_configured: Boolean((env.STATS_KEY || "").trim()),
+        manifest_proxy: true,
       });
+    }
+
+    if (request.method === "GET" && path === "/manifest.json") {
+      return handleManifestRequest(request, env, ctx);
+    }
+
+    if (request.method === "POST" && path === "/pv") {
+      return handleSitePvRequest(request, env, ctx);
+    }
+
+    if (request.method === "GET" && path === "/stats") {
+      return handleStatsRequest(request, env, ctx);
     }
 
     if (request.method !== "POST" || (path !== "/" && path !== "/api/feedback")) {
@@ -206,7 +668,7 @@ export default {
       }
     }
 
-    const clientIp = request.headers.get("CF-Connecting-IP") || request.headers.get("X-Forwarded-For") || "";
+    const clientIp = getClientIp(request);
     if (!checkRateLimit(clientIp)) {
       return jsonResp({ ok: false, error: "提交过于频繁，请 1 分钟后再试" }, 429);
     }

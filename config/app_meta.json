@@ -4,6 +4,7 @@
   "runtime_version": "rt1",
   "github_repo": "EjuneG/HoopCoach",
   "custom_mirrors": [],
+  "manifest_proxy_url": "https://hoopcoach.ejuneg6.workers.dev/manifest.json",
   "feedback_worker_url": "https://hoopcoach.ejuneg6.workers.dev",
   "feedback_app_key": ""
 }

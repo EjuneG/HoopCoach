@@ -420,9 +420,6 @@ def _score_single_card(
     }
 
 
-_UI_RARITY_ORDER = {"彩": 4, "SSR": 4, "金": 3, "SR": 3, "蓝": 2, "银": 2, "白": 1, "未知": 0}
-
-
 def sort_skill_choices_for_ui(skill_list: list[dict]) -> list[dict]:
     """
     严格保留服务器下发 skill_list 的原始左中右槽位顺序（2026-11-28 实机验证）：
