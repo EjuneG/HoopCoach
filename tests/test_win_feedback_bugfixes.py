@@ -476,30 +476,31 @@ class TestReportedBugfixes(unittest.TestCase):
         import skill_advisor as sa
 
         sa.reload_skill_catalog()
-        # 1. 严格按 (-quality, skill_id) 排序（2026-11-29 4组实机截图实证）：
-        #    图3: RAW=[210381(金), 210407(白), 210377(金)] -> UI=[210377 看破提升, 210381 进攻抗干扰, 210407 前段稳定]
-        case_img3 = [
-            {"skill_id": 210381},  # 金 · 进攻抗干扰
-            {"skill_id": 210407},  # 白 · 前段稳定
-            {"skill_id": 210377},  # 金 · 看破提升
+        # 1. 按实机品质降序 + skill_id 升序：金卡 210418(q=2) 居左，同为 q=1 的蓝卡 210223 < 白卡 210408 居中/居右
+        known_cards = [
+            {"skill_id": 210408},  # 白(q=1) · 后段稳定
+            {"skill_id": 210223},  # 蓝(q=1) · 灵巧背打（动作卡）
+            {"skill_id": 210418},  # 金(q=2) · 后段稳固
         ]
-        ev3 = sa.evaluate_skill_choices(1007, case_img3)
-        self.assertEqual([x["skill_id"] for x in ev3], [210377, 210381, 210407])
-        self.assertFalse(any(x.get("slot_uncertain") for x in ev3))
-
-        #    图4: RAW=[210376(白), 210407(白), 203801(蓝行为卡)] -> UI=[203801 大力三分, 210376 看破擅长, 210407 前段稳定]
-        case_img4 = [
-            {"skill_id": 210376},  # 白 · 看破擅长
-            {"skill_id": 210407},  # 白 · 前段稳定
-            {"skill_id": 203801},  # 蓝 · 大力三分 (quality=1, id=203801 < 210376)
-        ]
-        ev4 = sa.evaluate_skill_choices(1007, case_img4)
-        self.assertEqual([x["skill_id"] for x in ev4], [203801, 210376, 210407])
-        specs_k, trough_k = hb.build_badges_for_mode("skill_choice", {"main_char_id": 1007}, last_skill_evals=ev4)
+        evals_known = sa.evaluate_skill_choices(1001, known_cards)
+        self.assertEqual([x["skill_id"] for x in evals_known], [210418, 210223, 210408])
+        self.assertEqual([x["slot_idx"] for x in evals_known], [0, 1, 2])
+        self.assertFalse(any(x.get("slot_uncertain") for x in evals_known))
+        specs_k, trough_k = hb.build_badges_for_mode("skill_choice", {"main_char_id": 1001}, last_skill_evals=evals_known)
         self.assertGreaterEqual(len(specs_k), 1)
-        self.assertIn("大力三分", trough_k)
+        self.assertIn("后段稳固", trough_k)
 
-        # 2. 含未收录技能时标记 slot_uncertain=True，隐藏可能贴错槽位的卡顶角标，仅在底槽按名称提示已知优选
+        # 2. 同品质三金卡按 skill_id 升序对齐左/中/右（复现 2026-11-29 实机截图三金卡案例）
+        all_gold_cards = [
+            {"skill_id": 210386},  # 无惧重围 (金/q=2)
+            {"skill_id": 210007},  # 耐力恢复 (金/q=2)
+            {"skill_id": 210377},  # 看破提升 (金/q=2)
+        ]
+        evals_gold = sa.evaluate_skill_choices(1001, all_gold_cards)
+        self.assertEqual([x["skill_id"] for x in evals_gold], [210007, 210377, 210386])
+        self.assertEqual([x["slot_idx"] for x in evals_gold], [0, 1, 2])
+
+        # 3. 混入未收录技能时标记 slot_uncertain=True，隐藏可能贴错槽位的卡顶角标，仅在底槽按名称提示已知优选
         mixed_cards = [
             {"skill_id": 219999},  # 未收录
             {"skill_id": 210418},  # 金 · 后段稳固
@@ -507,6 +508,7 @@ class TestReportedBugfixes(unittest.TestCase):
         ]
         evals_mixed = sa.evaluate_skill_choices(1001, mixed_cards)
         self.assertTrue(all(x.get("slot_uncertain") for x in evals_mixed))
+        self.assertTrue(any(x["skill_id"] == 219999 and x["is_unknown"] and x["style_key"] == "unknown" for x in evals_mixed))
         specs_m, trough_m = hb.build_badges_for_mode("skill_choice", {"main_char_id": 1001}, last_skill_evals=evals_mixed)
         self.assertEqual(specs_m, [])
         self.assertIn("后段稳固", trough_m)
@@ -567,6 +569,20 @@ class TestReportedBugfixes(unittest.TestCase):
         self.assertFalse(by_p[203201]["role_match"])
         self.assertFalse(by_p[203201]["pos_match"])
         self.assertIn("位置不符", by_p[203201]["badge_text"])
+
+        # 4) note_id > 0 仅表示来源为笔记 #601 词条（提高出现率），不消耗/节省 PT，不得拼“省PT”文案或附加虚高加权
+        ev_plain = sa.evaluate_skill_choices(1001, [{"skill_id": 210286, "note_id": 0}, {"skill_id": 210408, "note_id": 0}])
+        ev_noted = sa.evaluate_skill_choices(
+            1001,
+            [{"skill_id": 210286, "note_id": 1011000949050545}, {"skill_id": 210408, "note_id": 0}],
+        )
+        plain_map = {x["skill_id"]: x for x in ev_plain}
+        noted_map = {x["skill_id"]: x for x in ev_noted}
+        self.assertEqual(plain_map[210286]["score"], noted_map[210286]["score"])
+        self.assertTrue(noted_map[210286]["from_note"])
+        self.assertFalse(noted_map[210286]["has_note_discount"])
+        self.assertNotIn("省PT", noted_map[210286]["badge_text"])
+        self.assertNotIn("省PT", noted_map[210286]["reason"])
 
     def test_cross_day_no_stale_train_cmds_or_sig_swallow_and_partial_line(self):
         import win_launcher as wl

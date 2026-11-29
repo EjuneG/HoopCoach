@@ -2,7 +2,7 @@
 """
 《篮球少女：飞跃巅峰》育成选技能参谋与视觉自学习库 (src/skill_advisor.py)
 - 加载 data/skill_catalog.json（已核实白技真值 + characters.json 专属传承被动技 + 实机自学习条目）
-- 提取当前球员职责标签集合（得分手/防守者/组织者/篮板手/通用），裁决左中右三张卡职责契合度、已学重复与省 PT 折算
+- 提取当前球员职责标签集合（得分手/防守者/组织者/篮板手/通用），裁决左中右三张卡职责契合度、已学重复与上下位覆盖
 - 遇未知 skill_id 时后台抓 ~45KB 窗口小图调 gemini-api 识别三卡并原子写入 data/skill_catalog.json 后回调刷新 HUD
 - 严禁将 supactor_card_id 当作器材专属金技硬绑（skill_lib_type=3 常为通用白技）
 """
@@ -226,7 +226,7 @@ def _normalize_learned_set(learned_skills: Any) -> set[int]:
 
 
 def _lookup_note_skill_star(note_id: int, note_pool: list | dict | None) -> int:
-    """查询 note_id 对应的笔记技能省 PT 星级（未命中或无星级信息时返回 1）。"""
+    """查询 note_id 对应的笔记技能词条（#601 出现率提升）星级（未命中或无星级信息时返回 1；仅作来源记录，不计入技能评分）。"""
     if note_id <= 0:
         return 0
     pool = _load_default_note_pool() if note_pool is None else note_pool
@@ -318,8 +318,9 @@ def _score_single_card(
     is_learned = is_exact_dup or is_superseded
     upgrades_learned = bool((not is_learned) and replaces_ids and any(lid in learned_set for lid in replaces_ids))
 
-    has_note_discount = note_id > 0
-    note_star = _lookup_note_skill_star(note_id, note_pool) if has_note_discount else 0
+    # 注：游戏三选一技能无 PT 消耗，笔记 #601 词条仅提高出现概率；note_id > 0 仅作来源记录，不给予额外评分加权或省 PT 标注
+    from_note = note_id > 0
+    note_star = _lookup_note_skill_star(note_id, note_pool) if from_note else 0
 
     duty_match = True if is_unknown else _is_role_matched(role_tag, char_roles)
     pos_match = True
@@ -328,7 +329,6 @@ def _score_single_card(
     role_match = duty_match and pos_match
 
     base = RARITY_BASE_SCORE.get(rarity, 55.0)
-    note_bonus = (6.0 + note_star * 2.0) if has_note_discount else 0.0
 
     if is_learned:
         priority_tier = 0
@@ -336,7 +336,7 @@ def _score_single_card(
         reason = "已学上位技能，下位不叠加" if (is_superseded and not is_exact_dup) else "已学习该技能，重复选择收益极低"
     elif not role_match:
         priority_tier = 1
-        score = -60.0 + base * 0.1 + note_bonus * 0.2
+        score = -60.0 + base * 0.1
         if not pos_match:
             pos_cn = "/".join(_POS_CODE_TO_CN.get(p, p) for p in req_positions)
             reason = f"技能限定[{pos_cn}]，当前球员位置不符将空转"
@@ -345,12 +345,10 @@ def _score_single_card(
     elif is_unknown:
         priority_tier = 2
         lib_bonus = 6.0 if skill_lib_type == 1 else 0.0
-        score = base + lib_bonus + note_bonus
+        score = base + lib_bonus
         parts = ["未收录待识别"]
         if skill_lib_type == 1:
             parts.append("固有/传承池")
-        if has_note_discount:
-            parts.append(f"笔记★{note_star}省PT")
         reason = " · ".join(parts)
     else:
         priority_tier = 3
@@ -382,7 +380,7 @@ def _score_single_card(
 
         upgrade_overwrite_adj = -14.0 if upgrades_learned else 0.0
         practical_bonus = SKILL_PRACTICAL_BONUS.get(skill_name, 0.0)
-        score = base + role_bonus + synergy_bonus + practical_bonus + note_bonus + upgrade_overwrite_adj
+        score = base + role_bonus + synergy_bonus + practical_bonus + upgrade_overwrite_adj
 
         if rarity in ("彩", "金"):
             parts.append(f"{rarity}级核心")
@@ -392,8 +390,6 @@ def _score_single_card(
             parts.append("实战高优白技")
         if upgrades_learned:
             parts.append(f"覆盖下位(净评+{net_upgrade_delta})")
-        if has_note_discount:
-            parts.append(f"笔记★{note_star}省PT")
         reason = " · ".join(parts)
 
     return {
@@ -412,7 +408,8 @@ def _score_single_card(
         "is_learned": is_learned,
         "is_superseded": is_superseded and not is_exact_dup,
         "upgrades_learned": upgrades_learned,
-        "has_note_discount": has_note_discount,
+        "from_note": from_note,
+        "has_note_discount": False,
         "note_star": note_star,
         "is_unknown": is_unknown,
         "reason": reason,
@@ -420,27 +417,39 @@ def _score_single_card(
     }
 
 
-_UI_RARITY_ORDER = {"彩": 4, "SSR": 4, "金": 2, "SR": 2, "蓝": 1, "银": 1, "白": 1, "未知": 0}
+_UI_RARITY_QUALITY_FALLBACK = {"彩": 4, "SSR": 4, "金": 2, "SR": 2, "蓝": 1, "银": 1, "白": 1, "未知": 0}
+
+
+def _get_card_ui_quality(entry: dict | None) -> int:
+    """获取游戏客户端三选一 UI 排序使用的品质权重（彩=4 / 超金=3 / 金=2 / 蓝白=1 / 未知=0）。"""
+    if not isinstance(entry, dict):
+        return 0
+    raw_q = entry.get("quality")
+    try:
+        q = int(raw_q)
+        if q > 0:
+            return q
+    except (TypeError, ValueError):
+        pass
+    rar = str(entry.get("rarity") or "未知")
+    return _UI_RARITY_QUALITY_FALLBACK.get(rar, 0)
 
 
 def sort_skill_choices_for_ui(skill_list: list[dict]) -> list[dict]:
     """
-    按实机三选一界面真实展示顺序重排技能卡（2026-11-29 四组实机截图交叉实证）：
-    游戏 UI 严格按 (-quality, skill_id) 排序：
-      1. quality 降序（彩=4 > 高阶金=3 > 金=2 > 蓝/白=1；缺失时按 rarity 映射兜底）；
-      2. 同 quality 按 skill_id 升序（动作蓝卡 20xxxx < 常规被动 21xxxx，自然排在左侧）。
+    按游戏实机三选一界面的真实展示顺序重排技能卡（2026-11-29 13 组实机点击+截图 13/13 验证）：
+    客户端先按技能表 quality 降序（彩 4 > 超金 3 > 金 2 > 蓝/白 1），同品质再按 skill_id 升序排列。
     """
     indexed = []
     for raw_idx, card in enumerate(skill_list or ()):
-        c = card or {}
-        sid = int(c.get("skill_id") or c.get("id") or 0)
+        c = dict(card or {})
+        try:
+            sid = int(c.get("skill_id") or c.get("id") or 0)
+        except (TypeError, ValueError):
+            sid = 0
         entry = get_skill_entry(sid) if sid > 0 else None
-        if entry and entry.get("quality") is not None:
-            q_val = int(entry["quality"])
-        else:
-            rar = str((entry or {}).get("rarity") or "未知")
-            q_val = _UI_RARITY_ORDER.get(rar, 0)
-        indexed.append((-q_val, sid if sid > 0 else 10**9, raw_idx, c))
+        q = _get_card_ui_quality(entry)
+        indexed.append((-q, sid if sid > 0 else 10**9, raw_idx, c))
     indexed.sort(key=lambda x: (x[0], x[1], x[2]))
     return [x[3] for x in indexed]
 
@@ -453,7 +462,7 @@ def evaluate_skill_choices(
 ) -> list[dict]:
     """
     评估选技能左中右候选卡，按实机 UI 展示顺序 (slot_idx=0..N-1) 返回完整评分、排名、短角标与样式 key。
-    若存在未知技能（quality 未确认，可能导致左中右排序与实机不一致），标记 slot_uncertain=True。
+    若存在未知技能（品质未确认，可能导致左中右排序与实机不一致），标记 slot_uncertain=True。
     """
     if not skill_list:
         return []
@@ -474,7 +483,6 @@ def evaluate_skill_choices(
     for rank_idx, item in enumerate(ordered, start=1):
         item["rank"] = rank_idx
         item["slot_uncertain"] = slot_uncertain
-        pt_suffix = "·省PT" if item["has_note_discount"] else ""
         if item["is_learned"]:
             item["style_key"] = "dup"
             item["badge_text"] = "♻️ 已学上位" if item.get("is_superseded") else "♻️ 已学重复"
@@ -483,16 +491,16 @@ def evaluate_skill_choices(
             item["badge_text"] = "⚠️ 位置不符空转" if not item.get("pos_match", True) else "⚠️ 职责不符空转"
         elif item["is_unknown"]:
             item["style_key"] = "unknown"
-            item["badge_text"] = "🔍 未收录" + pt_suffix
+            item["badge_text"] = "🔍 未收录"
         elif rank_idx == 1:
             item["style_key"] = "best"
-            item["badge_text"] = "👑 契合首选" + pt_suffix
+            item["badge_text"] = "👑 契合首选"
         elif rank_idx == 2:
             item["style_key"] = "second"
-            item["badge_text"] = "🥈 备选" + pt_suffix
+            item["badge_text"] = "🥈 备选"
         else:
             item["style_key"] = "second"
-            item["badge_text"] = "🥉 末选" + pt_suffix
+            item["badge_text"] = "🥉 末选"
 
     for item in results:
         item.pop("_priority_tier", None)

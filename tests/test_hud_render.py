@@ -242,5 +242,266 @@ class TestHudOfflineRenderingAndAvatars(unittest.TestCase):
             self.assertGreater(img_fb.size[0], 150)
 
 
+class TestFastTrainBadgeTransition(unittest.TestCase):
+    """回归：进训练角标换位极速化（热区命中 / 600ms 预判回退 / CameraStack 提前切镜 / 缓存预热 / 轮询节流）。"""
+
+    def test_hit_test_train_entry_weekday_and_aspect_ratio(self) -> None:
+        st = {"train_anim_lock": False, "store_open": False, "in_story_choice": False}
+        rect_16_9 = (0, 0, 1920, 1080)
+        # 命中右下「训练」主按钮
+        self.assertTrue(
+            hud_badges.hit_test_train_entry_click(
+                "ycjm01", st, rect_16_9, int(1920 * 0.840), int(1080 * 0.868)
+            )
+        )
+        # 绝不误碰上方休息 / 右上商店 / 画面中央
+        self.assertFalse(
+            hud_badges.hit_test_train_entry_click(
+                "ycjm01", st, rect_16_9, int(1920 * 0.880), int(1080 * 0.648)
+            )
+        )
+        self.assertFalse(
+            hud_badges.hit_test_train_entry_click(
+                "ycjm01", st, rect_16_9, int(1920 * 0.920), int(1080 * 0.165)
+            )
+        )
+        self.assertFalse(
+            hud_badges.hit_test_train_entry_click(
+                "ycjm01", st, rect_16_9, 960, 540
+            )
+        )
+        # 21:9 带鱼屏（左右各 320px 黑边，有效 16:9 盒 x=320..2240）
+        rect_21_9 = (0, 0, 2560, 1080)
+        self.assertTrue(
+            hud_badges.hit_test_train_entry_click(
+                "ycjm01", st, rect_21_9, 320 + int(1920 * 0.840), int(1080 * 0.868)
+            )
+        )
+        self.assertFalse(
+            hud_badges.hit_test_train_entry_click(
+                "ycjm01", st, rect_21_9, 2500, int(1080 * 0.868)
+            )
+        )
+        # 过场锁 / 商店 / 剧情期间严禁触发预判
+        for flag in ("train_anim_lock", "store_open", "in_story_choice"):
+            st_locked = dict(st, **{flag: True})
+            self.assertFalse(
+                hud_badges.hit_test_train_entry_click(
+                    "ycjm01", st_locked, rect_16_9, int(1920 * 0.840), int(1080 * 0.868)
+                )
+            )
+
+    def test_hit_test_weekend_sat_train_entry(self) -> None:
+        rect = (0, 0, 1920, 1080)
+        st_sat = {"weekend_train": True}
+        st_no_sat = {"weekend_train": False}
+        # 周六有加训：命中右中「加训」，不误碰下方「外出」
+        self.assertTrue(
+            hud_badges.hit_test_train_entry_click(
+                "weekend_main", st_sat, rect, int(1920 * 0.860), int(1080 * 0.665)
+            )
+        )
+        self.assertFalse(
+            hud_badges.hit_test_train_entry_click(
+                "weekend_main", st_sat, rect, int(1920 * 0.837), int(1080 * 0.856)
+            )
+        )
+        # 无加训周末严禁命中
+        self.assertFalse(
+            hud_badges.hit_test_train_entry_click(
+                "weekend_main", st_no_sat, rect, int(1920 * 0.860), int(1080 * 0.665)
+            )
+        )
+
+    def test_predictive_view_state_confirm_diverge_and_timeout(self) -> None:
+        pv = hud_badges.PredictiveViewState(timeout_sec=0.60)
+        # 1. 正常确认链路：预判 -> 保持 ycjm02 -> 日志确认无缝清空
+        pv.arm("ycjm01", "ycjm02", now=10.0)
+        self.assertTrue(pv.is_active(now=10.05))
+        self.assertEqual(pv.resolve("ycjm01", now=10.05), "ycjm02")
+        self.assertEqual(pv.resolve("ycjm02", now=10.12), "ycjm02")
+        self.assertFalse(pv.is_active(now=10.12))
+
+        # 2. 偏离取消链路：日志切去商店/过场 -> 立刻废除预判
+        pv.arm("ycjm01", "ycjm02", now=20.0)
+        self.assertEqual(pv.resolve("store", now=20.08), "store")
+        self.assertFalse(pv.is_active(now=20.08))
+
+        # 3. 600ms 显式超时兜底回退：一直停在 ycjm01 未确认 -> 超时自动退回 ycjm01
+        pv.arm("ycjm01", "ycjm02", now=30.0)
+        self.assertEqual(pv.resolve("ycjm01", now=30.55), "ycjm02")
+        self.assertEqual(pv.resolve("ycjm01", now=30.61), "ycjm01")
+        self.assertFalse(pv.is_active(now=30.61))
+
+        # 4. 默认构造（timeout_sec=None）：解决 3958B<4KB 日志缓冲未落盘时 6 选 1 静止思考 0.6s 误跳回 ycjm01
+        pv_default = hud_badges.PredictiveViewState()
+        tok1 = hud_badges.build_predictive_state_token({"exp_round": 12, "round": 8, "round_type": 1})
+        tok2 = hud_badges.build_predictive_state_token({"exp_round": 13, "round": 9, "round_type": 1})
+        pv_default.arm("ycjm01", "ycjm02", now=100.0, token=tok1)
+        self.assertEqual(pv_default.resolve("ycjm01", now=115.0, token=tok1), "ycjm02")
+        self.assertTrue(pv_default.is_active(now=115.0))
+        # 跨回合令牌变化时自动清空旧预判，绝不串回合
+        self.assertEqual(pv_default.resolve("ycjm01", now=115.1, token=tok2), "ycjm01")
+        self.assertFalse(pv_default.is_active(now=115.1))
+
+    def test_hit_test_train_back_and_scene_reset_anti_flash(self) -> None:
+        import live_coach as lc
+
+        st = lc.make_initial_state()
+        rect = (0, 0, 1920, 1080)
+        # 1. 6 选 1 右上角返回热区命中，不误碰 1 号训练 / 商店 / 一级主界面
+        self.assertTrue(
+            hud_badges.hit_test_train_back_click("ycjm02", st, rect, int(1920 * 0.950), int(1080 * 0.045))
+        )
+        self.assertFalse(
+            hud_badges.hit_test_train_back_click("ycjm02", st, rect, int(1920 * 0.840), int(1080 * 0.220))
+        )
+        self.assertFalse(
+            hud_badges.hit_test_train_back_click("ycjm01", st, rect, int(1920 * 0.950), int(1080 * 0.045))
+        )
+
+        # 2. 提交 cs_train 后 ycjm_scene 立即复位为 ycjm01，下回合解锁不闪左面 ycjm02
+        st["ycjm_scene"] = "ycjm02"
+        st["edu_state_id"] = 1
+        st["round_type"] = 1
+        lc.update_ui_state_from_line(
+            st,
+            "[11-29 15:37:55]:[INFO][NETWORK] request_call: education.cs_train {cmd_idx = 6}\n",
+        )
+        self.assertTrue(st["train_anim_lock"])
+        self.assertEqual(st["ycjm_scene"], "ycjm01")
+        st["train_anim_lock"] = False
+        self.assertEqual(lc.compute_active_hud_view_mode(st), "ycjm01")
+
+        # 3. 连续剧情衔接（edu_state_id=2 且无选择节点）保持 hidden，不闪现主界面角标
+        st["edu_state_id"] = 2
+        st["in_story_choice"] = False
+        self.assertEqual(lc.compute_active_hud_view_mode(st), "hidden")
+        st["in_story_choice"] = True
+        self.assertEqual(lc.compute_active_hud_view_mode(st), "story_choice")
+
+    def test_camera_stack_early_scene_switch_and_guards(self) -> None:
+        import live_coach as lc
+
+        st = lc.make_initial_state()
+        st["ycjm_scene"] = "ycjm01"
+        st["round_type"] = 1
+        # 1. 无过场锁时，EduSceneCamera2-1 提前切至 ycjm02
+        ev = lc.update_ui_state_from_line(
+            st,
+            "[11-29 03:44:20]:[CameraStack]ResetBaseCamera: [GlobalCamera-0] => [EduSceneCamera2-1]\n",
+        )
+        self.assertTrue(ev["changed"])
+        self.assertEqual(ev["mode"], "ycjm02")
+        self.assertEqual(st["ycjm_scene"], "ycjm02")
+
+        # 2. 无过场锁时，EduSceneCamera1-1 提前切回 ycjm01
+        ev2 = lc.update_ui_state_from_line(
+            st,
+            "[11-29 03:44:22]:[CameraStack]ResetBaseCamera: [GlobalCamera-0] => [EduSceneCamera1-1]\n",
+        )
+        self.assertTrue(ev2["changed"])
+        self.assertEqual(ev2["mode"], "ycjm01")
+        self.assertEqual(st["ycjm_scene"], "ycjm01")
+
+        # 3. 过场动画锁或非 -1 镜头（EduSceneCamera2-2）绝不误触发
+        st["train_anim_lock"] = True
+        lc.update_ui_state_from_line(
+            st,
+            "[11-29 03:44:30]:[CameraStack]ResetBaseCamera: [GlobalCamera-0] => [EduSceneCamera2-1]\n",
+        )
+        self.assertEqual(st["ycjm_scene"], "ycjm01")
+        st["train_anim_lock"] = False
+        lc.update_ui_state_from_line(
+            st,
+            "[11-29 03:44:30]:[CameraStack]ResetBaseCamera: [GlobalCamera-0] => [EduSceneCamera2-2]\n",
+        )
+        self.assertEqual(st["ycjm_scene"], "ycjm01")
+
+    def test_badge_pool_prewarm_populates_lru_cache(self) -> None:
+        if not win_diegetic_hud.PIL_AVAILABLE:
+            self.skipTest("Pillow unavailable")
+        win_diegetic_hud.clear_render_caches()
+        self.assertEqual(len(win_diegetic_hud._BADGE_IMG_CACHE), 0)
+        pool = win_diegetic_hud.Win32BadgePool(size=4)
+        specs = [
+            {"left": "★ EV 248", "right": "弹跳 · 满彩", "style": "best", "tail": False},
+            {"left": "EV 232", "right": "投射", "style": "second", "tail": False},
+            {"left": "商店", "right": "暂无必买", "style": "muted", "tail": False, "font_scale": 0.88},
+        ]
+        warmed = pool.prewarm_specs(specs, (0, 0, 1920, 1080))
+        self.assertEqual(warmed, 3)
+        self.assertEqual(len(win_diegetic_hud._BADGE_IMG_CACHE), 3)
+        pool.destroy_all()
+
+    def test_log_mirror_dir_scan_throttled_and_detects_new_file(self) -> None:
+        import time as _time
+        from log_mirror import LiveLogMirror
+
+        with tempfile.TemporaryDirectory(prefix="hoopcoach_mirror_throttle_") as tmp:
+            log1 = os.path.join(tmp, "11_29___01_00_00___log.txt")
+            with open(log1, "w", encoding="utf-8") as f:
+                f.write("[11-29 01:00:00]:[INFO][SceneMgr]SetActiveScene: 育成一级界面场景 ycjm01_001_Pack\n")
+            mirror = LiveLogMirror(tmp, dir_scan_interval=30.0)
+            self.assertTrue(mirror.attach_latest())
+            self.assertEqual(mirror.log_path, log1)
+
+            # 常规 poll 读取增量行且不重复全目录扫描
+            with open(log1, "a", encoding="utf-8") as f:
+                f.write("[11-29 01:00:01]:[CameraStack]ResetBaseCamera: [GlobalCamera-0] => [EduSceneCamera2-1]\n")
+            evs = mirror.poll()
+            self.assertTrue(any(e.get("kind") == "state_changed" for e in evs))
+            self.assertEqual(mirror.state.get("ycjm_scene"), "ycjm02")
+
+            # 同目录新建更晚日志：即使在 30s 节流期内也能通过目录 mtime 变化立刻切换
+            log2 = os.path.join(tmp, "11_29___02_00_00___log.txt")
+            with open(log2, "w", encoding="utf-8") as f:
+                f.write("[11-29 02:00:00]:[INFO][SceneMgr]SetActiveScene: 育成一级界面场景 ycjm01_001_Pack\n")
+            now_t = _time.time() + 5.0
+            os.utime(log2, (now_t, now_t))
+            os.utime(tmp, (now_t, now_t))
+            mirror.poll()
+            self.assertEqual(mirror.log_path, log2)
+            self.assertEqual(mirror.state.get("ycjm_scene"), "ycjm01")
+            mirror.close()
+
+    def test_skill_choice_six_stats_strip_badge_and_rendering(self) -> None:
+        # 1) 空 props / 全 0 不生成无意义六维条
+        self.assertEqual(hud_badges.format_six_stats_strip({}), "")
+        self.assertEqual(hud_badges.format_six_stats_strip({"props": {101: 0, 102: 0}}), "")
+
+        # 2) 兼容 int/str 键，自动高亮最高维(#E03A12)与次高维(#1B5BFF)
+        state = {
+            "main_char_id": 1002,
+            "props": {"101": 1120, 102: 740, "103": 980, 104: 810, 105: 690, 106: 640},
+        }
+        strip_light = hud_badges.format_six_stats_strip(state, dark_bg=False)
+        self.assertIn("<span foreground='#E03A12'>投1120</span>", strip_light)
+        self.assertIn("<span foreground='#1B5BFF'>防980</span>", strip_light)
+        self.assertIn("意640", strip_light)
+
+        # 3) skill_choice 模式下生成底部居中六维条；即使 slot_uncertain=True 也照常展示六维条
+        evals_uncertain = [
+            {"slot_idx": 0, "skill_id": 219999, "skill_name": "未知", "rank": 2, "style_key": "unknown", "is_unknown": True, "slot_uncertain": True},
+            {"slot_idx": 1, "skill_id": 210418, "skill_name": "后段稳固", "rank": 1, "style_key": "best", "badge_text": "👑 契合首选", "slot_uncertain": True},
+        ]
+        specs_u, _ = hud_badges.build_badges_for_mode("skill_choice", state, last_skill_evals=evals_uncertain)
+        stats_specs = [sp for sp in specs_u if sp.get("left") == "当前六维"]
+        self.assertEqual(len(stats_specs), 1)
+        sp0 = stats_specs[0]
+        self.assertAlmostEqual(sp0["rx"], 0.500, places=3)
+        self.assertAlmostEqual(sp0["ry"], 0.858, places=3)
+        self.assertEqual(sp0["anchor"], "bottom_center")
+        self.assertFalse(sp0["tail"])
+        self.assertEqual(sp0.get("char_id"), 1002)
+
+        if win_diegetic_hud.PIL_AVAILABLE:
+            img = win_diegetic_hud.render_badge_rgba(sp0, dpi_scale=1.0, gh=1080)
+            self.assertGreater(img.width, 280)
+            self.assertLess(img.width, 720)
+            self.assertGreater(img.height, 24)
+            self.assertLess(img.height, 60)
+
+
 if __name__ == "__main__":
     unittest.main()

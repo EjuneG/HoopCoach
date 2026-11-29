@@ -105,9 +105,11 @@ jobs:
           if (Test-Path "AGENTS.md") {
             Copy-Item -Path "AGENTS.md" -Destination "$out/AGENTS.md" -Force
           }
-          if (Test-Path "docs/quickstart_guide.md") {
-            New-Item -ItemType Directory -Force -Path "$out/docs" | Out-Null
-            Copy-Item -Path "docs/quickstart_guide.md" -Destination "$out/docs/quickstart_guide.md" -Force
+          New-Item -ItemType Directory -Force -Path "$out/docs" | Out-Null
+          foreach ($docFile in @("docs/quickstart_guide.md", "docs/holy_mountain_guide.md", "docs/verified_mechanics.md")) {
+            if (Test-Path $docFile) {
+              Copy-Item -Path $docFile -Destination "$out/$docFile" -Force
+            }
           }
 
           $ver = "${{ inputs.release_version }}"

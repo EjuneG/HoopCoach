@@ -560,6 +560,45 @@ class DashboardEngine:
             "scanned_at": time.strftime("%H:%M:%S"),
         }
 
+    def archive_note(self, note_id: str, bucket: str = "auto") -> dict[str, Any]:
+        """将单本笔记归档（已分解 / 好友已换下），同步持久化到 note_overrides.json 并刷新快照。"""
+        res = note_advisor.archive_note(note_id, bucket=bucket)
+        if not res.get("ok"):
+            return res
+        self.invalidate_caches()
+        try:
+            export_static_snapshot(self)
+        except Exception:
+            pass
+        res["sync_status"] = self._compute_sync_status()
+        return res
+
+    def unarchive_note(
+        self,
+        note_id: str,
+        docs_dir: Optional[str] = None,
+        log_dir: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """撤销指定笔记的归档状态，重新同步池子并刷新快照。"""
+        d_dir = docs_dir or self.docs_dir
+        l_dir = log_dir or self.log_dir
+        res = note_advisor.unarchive_note(
+            note_id,
+            chars=self.chars,
+            entries_catalog=self.entries_catalog,
+            docs_dir=d_dir,
+            log_dir=l_dir,
+        )
+        if not res.get("ok"):
+            return res
+        self.invalidate_caches()
+        try:
+            export_static_snapshot(self)
+        except Exception:
+            pass
+        res["sync_status"] = self._compute_sync_status(log_dir=l_dir)
+        return res
+
     def get_overview(self) -> dict:
         runs = self._get_runs_enriched()
         note_pool = _safe_read_json(NOTE_POOL_FILE, {})
@@ -854,8 +893,11 @@ class DashboardEngine:
             cobj = self.chars.get(aid, {})
             highlights = note_advisor.format_note_highlights(n, note_advisor.get_char_rec_stat_ids(cobj) if cobj else None)
             harmony_str = note_advisor.format_harmony_targets(n, self.chars) if n.get("harmony_targets") else ""
+            nid_str = str(n.get("note_id") or "")
+            last_seen = str(n.get("last_seen") or "")
+            origin, synced_date = note_advisor.classify_note_origin(nid_str, last_seen)
             return {
-                "note_id": str(n.get("note_id") or ""),
+                "note_id": nid_str,
                 "actor_id": aid,
                 "actor_name": n.get("actor_name") or cobj.get("short_name") or str(aid),
                 "pos": self._char_pos_code(aid),
@@ -866,7 +908,9 @@ class DashboardEngine:
                 "entry_num": int(n.get("entry_num") or 0),
                 "source": source,
                 "friend": n.get("friend", ""),
-                "last_seen": n.get("last_seen", ""),
+                "last_seen": last_seen,
+                "origin": origin,
+                "synced_date": synced_date,
                 "highlights": highlights,
                 "harmony_str": harmony_str,
                 "harmony_targets": {str(k): int(v) for k, v in (n.get("harmony_targets") or {}).items() if int(v) > 0},
@@ -1633,6 +1677,20 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
             self.end_headers()
             self.wfile.write(raw)
 
+        def _read_json_body(self) -> dict:
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                return {}
+            if length <= 0 or length > 65536:
+                return {}
+            try:
+                raw = self.rfile.read(length)
+                obj = json.loads(raw.decode("utf-8"))
+                return obj if isinstance(obj, dict) else {}
+            except Exception:
+                return {}
+
         def do_POST(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             if parsed.path == "/api/refresh":
@@ -1646,6 +1704,29 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
                 )
                 res = engine.scan_runs_and_sync_pools(docs_dir=dd, log_dir=ld)
                 self._send_json(res)
+                return
+            if parsed.path == "/api/notes/archive":
+                body = self._read_json_body()
+                nid = str(body.get("note_id") or "").strip()
+                bucket = str(body.get("source") or body.get("bucket") or "auto").strip()
+                if not nid:
+                    self._send_json({"ok": False, "error": "缺少 note_id"}, HTTPStatus.BAD_REQUEST)
+                    return
+                res = engine.archive_note(nid, bucket=bucket)
+                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                return
+            if parsed.path == "/api/notes/unarchive":
+                body = self._read_json_body()
+                nid = str(body.get("note_id") or "").strip()
+                if not nid:
+                    self._send_json({"ok": False, "error": "缺少 note_id"}, HTTPStatus.BAD_REQUEST)
+                    return
+                ld = getattr(live_monitor, "log_dir", None) or engine.log_dir
+                dd = engine.docs_dir or (
+                    os.path.dirname(ld) if (ld and os.path.basename(ld).lower() == "logs") else None
+                )
+                res = engine.unarchive_note(nid, docs_dir=dd, log_dir=ld)
+                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
                 return
             self.send_error(HTTPStatus.NOT_FOUND)
 

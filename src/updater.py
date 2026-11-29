@@ -125,7 +125,7 @@ def build_user_agent(version: str = "") -> str:
 
 
 def load_app_meta(base_dir: Optional[str] = None) -> dict:
-    """读取 config/app_meta.json（版本号、壳版本、公开仓库、加速节点与自定义镜像）。"""
+    """读取 config/app_meta.json（版本号、壳版本、公开仓库、加速节点、更新日志与自定义镜像）。"""
     meta = {
         "app_name": "HoopCoach",
         "version": "v0.10.1",
@@ -133,6 +133,8 @@ def load_app_meta(base_dir: Optional[str] = None) -> dict:
         "github_repo": "EjuneG/HoopCoach",
         "custom_mirrors": [],
         "manifest_proxy_url": "",
+        "release_notes": "",
+        "published_at": "",
     }
     meta_file = (
         os.path.join(base_dir, "config", "app_meta.json")
@@ -144,7 +146,15 @@ def load_app_meta(base_dir: Optional[str] = None) -> dict:
             with open(meta_file, "r", encoding="utf-8") as f:
                 disk = json.load(f)
             if isinstance(disk, dict):
-                for k in ("app_name", "version", "runtime_version", "github_repo", "manifest_proxy_url"):
+                for k in (
+                    "app_name",
+                    "version",
+                    "runtime_version",
+                    "github_repo",
+                    "manifest_proxy_url",
+                    "release_notes",
+                    "published_at",
+                ):
                     if isinstance(disk.get(k), str) and disk[k].strip():
                         meta[k] = disk[k].strip()
                 cm = disk.get("custom_mirrors")
@@ -155,6 +165,52 @@ def load_app_meta(base_dir: Optional[str] = None) -> dict:
         except Exception:
             pass
     return meta
+
+
+def clean_release_notes(notes: str, version: str = "") -> str:
+    """清理 tag/commit 注释中的冗余头（如 `release: v0.12.0`），返回适合弹窗展示的清爽正文。"""
+    raw = str(notes or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not raw:
+        return ""
+    lines = raw.split("\n")
+    ver_clean = (version or "").strip().lower()
+    while lines:
+        head = lines[0].strip()
+        if not head:
+            lines.pop(0)
+            continue
+        low = head.lower()
+        if re.match(r"^release\s*:\s*v?\d+\.\d+\.\d+", low):
+            lines.pop(0)
+            continue
+        if ver_clean and low == ver_clean:
+            lines.pop(0)
+            continue
+        break
+    cleaned = "\n".join(lines).strip()
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned
+
+
+def should_show_post_update_changelog(app_meta: Optional[dict], hud_cfg: Optional[dict]) -> bool:
+    """
+    判断启动时是否应自动弹出「本版更新内容」窗口：
+    - 用户未关闭 `show_changelog_after_update`（默认 True）；
+    - 当前版本号有效且与 `last_seen_changelog_version` 不同；
+    - `app_meta.release_notes` 存在有效中文说明。
+    """
+    if not isinstance(app_meta, dict):
+        return False
+    cfg = hud_cfg if isinstance(hud_cfg, dict) else {}
+    if not bool(cfg.get("show_changelog_after_update", True)):
+        return False
+    cur_ver = str(app_meta.get("version") or "").strip()
+    if not cur_ver:
+        return False
+    last_seen = str(cfg.get("last_seen_changelog_version") or "").strip()
+    if last_seen == cur_ver:
+        return False
+    return bool(clean_release_notes(str(app_meta.get("release_notes") or ""), cur_ver))
 
 
 def format_bytes(num_bytes: int) -> str:
@@ -708,6 +764,27 @@ def stage_update(
     except Exception:
         pass
 
+    # 若远端载荷中的 config/app_meta.json 未内置 release_notes，顺手从 manifest 补齐，确保重启后离线秒显更新内容
+    staged_meta_path = os.path.join(payload_dir, "config", "app_meta.json")
+    if os.path.isfile(staged_meta_path) and (check_res.notes or check_res.published_at):
+        try:
+            with open(staged_meta_path, "r", encoding="utf-8") as f:
+                staged_meta = json.load(f)
+            if isinstance(staged_meta, dict):
+                changed_meta = False
+                if check_res.notes and not str(staged_meta.get("release_notes") or "").strip():
+                    staged_meta["release_notes"] = check_res.notes.strip()
+                    changed_meta = True
+                if check_res.published_at and not str(staged_meta.get("published_at") or "").strip():
+                    staged_meta["published_at"] = check_res.published_at.strip()
+                    changed_meta = True
+                if changed_meta:
+                    with open(staged_meta_path, "w", encoding="utf-8") as f:
+                        json.dump(staged_meta, f, indent=2, ensure_ascii=False)
+                        f.write("\n")
+        except Exception:
+            pass
+
     ready_payload = {
         "mode": check_res.mode,
         "target_version": check_res.latest_version,
@@ -1078,3 +1155,391 @@ def open_update_dialog(
         pady=7,
         cursor="hand2",
     ).pack(side="right")
+
+
+# ----------------------------------------------------------------------
+# 更新后「本版更新内容」亮色弹窗（与桌面控制台校园篮球风一致）
+# ----------------------------------------------------------------------
+
+_CHANGELOG_THEME_DEFAULT = {
+    "bg": "#F5F8FF",
+    "surface": "#FFFFFF",
+    "well": "#EAF1FF",
+    "well_hover": "#DCE7FF",
+    "ink": "#101B33",
+    "border": "#1D2F55",
+    "divider": "#DCE6FA",
+    "text_secondary": "#435370",
+    "muted": "#6C7D9C",
+    "blue": "#1B5BFF",
+    "blue_deep": "#1139A6",
+    "primary": "#FF5126",
+    "gold": "#FFB703",
+    "gold_soft": "#FFF6DB",
+    "gold_fg": "#8A4F00",
+    "secondary_btn": "#EAF1FF",
+    "secondary_btn_hover": "#DCE7FF",
+}
+
+
+def _insert_inline_formatted(text_widget, text: str, base_tag: str = "body") -> None:
+    """将少量 Markdown 行内样式（**加粗**、`代码`）轻量化渲染进 Tkinter Text。"""
+    pattern = re.compile(r"(\*\*[^*\n]+\*\*|`[^`\n]+`)")
+    pos = 0
+    for m in pattern.finditer(text):
+        if m.start() > pos:
+            text_widget.insert("end", text[pos : m.start()], (base_tag,))
+        tok = m.group(0)
+        if tok.startswith("**") and tok.endswith("**"):
+            text_widget.insert("end", tok[2:-2], (base_tag, "strong"))
+        elif tok.startswith("`") and tok.endswith("`"):
+            text_widget.insert("end", f" {tok[1:-1]} ", (base_tag, "code"))
+        pos = m.end()
+    if pos < len(text):
+        text_widget.insert("end", text[pos:], (base_tag,))
+
+
+def _populate_changelog_text(text_widget, notes: str, version: str = "") -> None:
+    """将更新日志渲染为层次分明的条目卡片文本（标题 / 小节 / 圆点高亮前缀 / 正文）。"""
+    cleaned = clean_release_notes(notes, version)
+    if not cleaned:
+        text_widget.insert(
+            "end",
+            "本次版本未附带详细文字说明，可点击左下角「完整发布页」查看提交记录。",
+            ("muted",),
+        )
+        return
+
+    lines = cleaned.split("\n")
+    first_nonempty_seen = False
+    for raw_line in lines:
+        s = raw_line.strip()
+        if not s:
+            if first_nonempty_seen:
+                text_widget.insert("end", "\n", ("spacer",))
+            continue
+
+        # Markdown 标题（## / ###）
+        hm = re.match(r"^#{1,4}\s+(.*)$", s)
+        if hm:
+            first_nonempty_seen = True
+            text_widget.insert("end", hm.group(1).strip() + "\n", ("section",))
+            continue
+
+        # 列表条目（- / * / •）
+        bm = re.match(r"^(?:[-*•]|(?:\d+\.))\s+(.*)$", s)
+        if bm:
+            first_nonempty_seen = True
+            item_txt = bm.group(1).strip()
+            text_widget.insert("end", "● ", ("bullet_dot",))
+            # 拆分「主题：说明」使前导短语加粗更易扫读
+            colon_m = re.match(r"^([^：:\n]{2,26})([：:])\s*(.+)$", item_txt)
+            if colon_m and not colon_m.group(1).startswith("http"):
+                lead = colon_m.group(1).strip().strip("*")
+                sep = colon_m.group(2)
+                rest = colon_m.group(3).strip()
+                sp = "" if sep == "：" else " "
+                text_widget.insert("end", f"{lead}{sep}{sp}", ("bullet", "strong"))
+                _insert_inline_formatted(text_widget, rest, base_tag="bullet")
+            else:
+                _insert_inline_formatted(text_widget, item_txt, base_tag="bullet")
+            text_widget.insert("end", "\n", ("bullet",))
+            continue
+
+        # 首行非列表通常为版本主题句
+        if not first_nonempty_seen:
+            first_nonempty_seen = True
+            text_widget.insert("end", s.strip("*") + "\n", ("headline",))
+            continue
+
+        _insert_inline_formatted(text_widget, s, base_tag="body")
+        text_widget.insert("end", "\n", ("body",))
+
+
+def open_changelog_dialog(
+    parent,
+    app_meta: Optional[dict] = None,
+    *,
+    show_after_update: bool = True,
+    on_change_show_after_update: Optional[Callable[[bool], None]] = None,
+    is_post_update: bool = True,
+    theme: Optional[dict] = None,
+    grab_modal: bool = True,
+):
+    """
+    弹出亮色校园篮球风「本版更新内容」窗口：
+    - 展示当前版本修复与改动要点（离线读取 app_meta.release_notes，零网络耗时）；
+    - 左下角提供「以后更新不再自动弹出（可在设置中重新开启）」勾选框并即时回调持久化；
+    - 返回 Toplevel 实例便于调用方复用或测试。
+    """
+    if tk is None:
+        return None
+
+    meta = app_meta if isinstance(app_meta, dict) else load_app_meta()
+    pal = dict(_CHANGELOG_THEME_DEFAULT)
+    if isinstance(theme, dict):
+        pal.update(theme)
+
+    font_family = "Microsoft YaHei UI" if pc.IS_WINDOWS else "Noto Sans CJK SC"
+    version = str(meta.get("version") or "").strip() or "当前版本"
+    repo = str(meta.get("github_repo") or "").strip().strip("/")
+    notes = str(meta.get("release_notes") or "")
+    published_raw = str(meta.get("published_at") or "").strip()
+    date_label = published_raw[:10] if len(published_raw) >= 10 and published_raw[4:5] == "-" else ""
+
+    win = tk.Toplevel(parent)
+    win.title(f"HoopCoach {version} · 更新内容")
+    win.configure(bg=pal["bg"])
+    win.geometry("516x512")
+    win.minsize(460, 420)
+    win.resizable(True, True)
+    try:
+        win.transient(parent)
+    except Exception:
+        pass
+
+    # 居中到父窗口附近
+    try:
+        parent.update_idletasks()
+        pw = parent.winfo_width() or 548
+        ph = parent.winfo_height() or 640
+        px = parent.winfo_rootx()
+        py = parent.winfo_rooty()
+        dw, dh = 516, 512
+        x = max(24, px + (pw - dw) // 2)
+        y = max(24, py + (ph - dh) // 2)
+        win.geometry(f"{dw}x{dh}+{x}+{y}")
+    except Exception:
+        pass
+
+    # ── 顶部 3 色运动彩带（与主控制台保持一致） ──
+    ribbon = tk.Frame(win, bg=pal["blue"], height=4)
+    ribbon.pack(fill="x")
+    ribbon.pack_propagate(False)
+    tk.Frame(ribbon, bg=pal["blue"]).place(relx=0.0, rely=0.0, relwidth=0.52, relheight=1.0)
+    tk.Frame(ribbon, bg=pal["primary"]).place(relx=0.52, rely=0.0, relwidth=0.30, relheight=1.0)
+    tk.Frame(ribbon, bg=pal["gold"]).place(relx=0.82, rely=0.0, relwidth=0.18, relheight=1.0)
+
+    # ── 顶栏白底 + 墨蓝分隔线 ──
+    hdr_shell = tk.Frame(win, bg=pal["surface"])
+    hdr_shell.pack(fill="x")
+    hdr = tk.Frame(hdr_shell, bg=pal["surface"])
+    hdr.pack(fill="x", padx=18, pady=(14, 12))
+    tk.Frame(hdr_shell, bg=pal["ink"], height=2).pack(fill="x")
+
+    hdr_top = tk.Frame(hdr, bg=pal["surface"])
+    hdr_top.pack(fill="x")
+
+    badge_text = f"NEW · {version}" if is_post_update else version
+    tk.Label(
+        hdr_top,
+        text=badge_text,
+        bg=pal["gold"],
+        fg=pal["ink"],
+        font=(font_family, 8, "bold"),
+        padx=8,
+        pady=2,
+        highlightbackground=pal["ink"],
+        highlightthickness=1,
+    ).pack(side="left", padx=(0, 9))
+
+    title_str = f"已更新至 {version}" if is_post_update else f"{version} 更新内容"
+    tk.Label(
+        hdr_top,
+        text=title_str,
+        bg=pal["surface"],
+        fg=pal["ink"],
+        font=(font_family, 12, "bold"),
+        anchor="w",
+    ).pack(side="left")
+
+    if date_label:
+        tk.Label(
+            hdr_top,
+            text=date_label,
+            bg=pal["well"],
+            fg=pal["text_secondary"],
+            font=(font_family, 8),
+            padx=7,
+            pady=2,
+        ).pack(side="right")
+
+    sub_str = (
+        "来看看这一版修了哪些大家反馈的问题与新改动～"
+        if is_post_update
+        else "以下为当前本地版本包含的主要修复与功能说明"
+    )
+    tk.Label(
+        hdr,
+        text=sub_str,
+        bg=pal["surface"],
+        fg=pal["muted"],
+        font=(font_family, 9),
+        anchor="w",
+    ).pack(fill="x", pady=(6, 0))
+
+    # ── 先锚定底栏（side="bottom"），避免 Text 默认高度把勾选框与按钮挤出窗外 ──
+    footer_shell = tk.Frame(win, bg=pal["surface"])
+    footer_shell.pack(side="bottom", fill="x")
+    tk.Frame(footer_shell, bg=pal["divider"], height=1).pack(fill="x")
+    footer = tk.Frame(footer_shell, bg=pal["surface"])
+    footer.pack(fill="x", padx=18, pady=(10, 14))
+
+    var_dont_show = tk.BooleanVar(value=not bool(show_after_update))
+
+    def _on_toggle_dont_show() -> None:
+        if on_change_show_after_update is not None:
+            try:
+                on_change_show_after_update(not bool(var_dont_show.get()))
+            except Exception:
+                pass
+
+    chk = tk.Checkbutton(
+        footer,
+        text=" 以后更新不再自动弹出（随时可在「偏好与工具」里重新开启）",
+        variable=var_dont_show,
+        command=_on_toggle_dont_show,
+        bg=pal["surface"],
+        fg=pal["text_secondary"],
+        selectcolor=pal["well"],
+        activebackground=pal["surface"],
+        activeforeground=pal["ink"],
+        bd=0,
+        highlightthickness=0,
+        font=(font_family, 8),
+        anchor="w",
+        cursor="hand2",
+    )
+    chk.pack(fill="x", pady=(0, 10))
+
+    btn_row = tk.Frame(footer, bg=pal["surface"])
+    btn_row.pack(fill="x")
+
+    def _close(_event=None) -> None:
+        try:
+            win.destroy()
+        except Exception:
+            pass
+
+    if repo:
+        import webbrowser
+
+        rel_url = f"https://github.com/{repo}/releases/tag/{version}"
+        btn_web = tk.Button(
+            btn_row,
+            text="查看完整发布页",
+            command=lambda u=rel_url: webbrowser.open(u),
+            bg=pal["secondary_btn"],
+            fg=pal["ink"],
+            activebackground=pal["secondary_btn_hover"],
+            activeforeground=pal["ink"],
+            relief="flat",
+            bd=0,
+            highlightbackground=pal["border"],
+            highlightthickness=1,
+            font=(font_family, 9),
+            padx=12,
+            pady=6,
+            cursor="hand2",
+        )
+        btn_web.pack(side="left")
+        btn_web.bind("<Enter>", lambda _e: btn_web.configure(bg=pal["secondary_btn_hover"]))
+        btn_web.bind("<Leave>", lambda _e: btn_web.configure(bg=pal["secondary_btn"]))
+
+    btn_ok = tk.Button(
+        btn_row,
+        text="知道了",
+        command=_close,
+        bg=pal["blue"],
+        fg="#FFFFFF",
+        activebackground=pal["blue_deep"],
+        activeforeground="#FFFFFF",
+        relief="flat",
+        bd=0,
+        font=(font_family, 9, "bold"),
+        padx=22,
+        pady=6,
+        cursor="hand2",
+    )
+    btn_ok.pack(side="right")
+    btn_ok.bind("<Enter>", lambda _e: btn_ok.configure(bg=pal["blue_deep"]))
+    btn_ok.bind("<Leave>", lambda _e: btn_ok.configure(bg=pal["blue"]))
+
+    # ── 主体：漫画硬偏移阴影白卡 + 富文本更新日志 ──
+    body_wrap = tk.Frame(win, bg=pal["bg"])
+    body_wrap.pack(fill="both", expand=True, padx=18, pady=(14, 12))
+
+    shadow = tk.Frame(body_wrap, bg=pal["border"])
+    shadow.pack(fill="both", expand=True)
+    card = tk.Frame(
+        shadow,
+        bg=pal["surface"],
+        highlightbackground=pal["border"],
+        highlightthickness=1,
+    )
+    card.pack(fill="both", expand=True, padx=(0, 3), pady=(0, 3))
+
+    # 卡片顶缘细彩条
+    tk.Frame(card, bg=pal["blue"], height=3).pack(fill="x")
+
+    text_row = tk.Frame(card, bg=pal["surface"])
+    text_row.pack(fill="both", expand=True, padx=(10, 4), pady=8)
+
+    text_w = tk.Text(
+        text_row,
+        bg=pal["surface"],
+        fg=pal["ink"],
+        font=(font_family, 9),
+        relief="flat",
+        bd=0,
+        highlightthickness=0,
+        wrap="char",
+        height=10,
+        padx=6,
+        pady=4,
+        spacing1=2,
+        spacing2=3,
+        spacing3=5,
+        cursor="arrow",
+    )
+    sb = tk.Scrollbar(
+        text_row,
+        orient="vertical",
+        command=text_w.yview,
+        bg=pal["well"],
+        troughcolor=pal["bg"],
+        activebackground=pal["blue"],
+        width=10,
+        relief="flat",
+        bd=0,
+    )
+    text_w.configure(yscrollcommand=sb.set)
+    sb.pack(side="right", fill="y", padx=(2, 2))
+    text_w.pack(side="left", fill="both", expand=True)
+
+    text_w.tag_configure("headline", font=(font_family, 10, "bold"), foreground=pal["blue_deep"], spacing1=2, spacing3=8)
+    text_w.tag_configure("section", font=(font_family, 9, "bold"), foreground=pal["blue"], spacing1=8, spacing3=4)
+    text_w.tag_configure("bullet_dot", font=(font_family, 8, "bold"), foreground=pal["primary"], lmargin1=2, lmargin2=18)
+    text_w.tag_configure("bullet", font=(font_family, 9), foreground=pal["ink"], lmargin1=2, lmargin2=18, spacing3=6)
+    text_w.tag_configure("body", font=(font_family, 9), foreground=pal["text_secondary"], spacing3=4)
+    text_w.tag_configure("strong", font=(font_family, 9, "bold"), foreground=pal["ink"])
+    text_w.tag_configure("code", font=(font_family, 8), background=pal["well"], foreground=pal["blue_deep"])
+    text_w.tag_configure("muted", font=(font_family, 9), foreground=pal["muted"])
+    text_w.tag_configure("spacer", font=(font_family, 4))
+
+    _populate_changelog_text(text_w, notes, version=version)
+    text_w.configure(state="disabled")
+
+    win.protocol("WM_DELETE_WINDOW", _close)
+    win.bind("<Escape>", _close)
+    win.bind("<Return>", _close)
+    if grab_modal:
+        try:
+            win.grab_set()
+        except Exception:
+            pass
+    try:
+        btn_ok.focus_set()
+    except Exception:
+        pass
+    return win

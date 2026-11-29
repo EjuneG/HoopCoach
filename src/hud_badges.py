@@ -19,6 +19,7 @@ import html
 import os
 import re
 import sys
+import time
 from typing import Callable, Optional
 
 
@@ -201,6 +202,7 @@ DEFAULT_HUD_ANCHORS = {
         "shop_entry": {"rx": 0.920, "ry": 0.165, "badge_rx": 0.862, "badge_ry": 0.215},
     },
     "train_screen": {
+        "back_btn": {"rx": 0.950, "ry": 0.045},
         "buttons": {
             "1": {"rx": 0.840, "ry": 0.220},
             "2": {"rx": 0.850, "ry": 0.342},
@@ -258,7 +260,8 @@ DEFAULT_HUD_ANCHORS = {
             "1": {"rx": 0.207, "ry": 0.466},
             "2": {"rx": 0.501, "ry": 0.473},
             "3": {"rx": 0.794, "ry": 0.473},
-        }
+        },
+        "stats_bar": {"rx": 0.500, "ry": 0.858},
     },
     "top_bar_slot": {"rx": 0.665, "ry": 0.042},
     "bottom_trough": {"rx": 0.530, "ry": 0.915},
@@ -275,6 +278,71 @@ DEFAULT_STAT_NAMES = {
     105: "运控",
     106: "意识",
 }
+
+SHORT_STAT_LABELS = (
+    (101, "投"),
+    (102, "弹"),
+    (103, "防"),
+    (104, "体"),
+    (105, "运"),
+    (106, "意"),
+)
+
+
+def extract_six_stats(state: Optional[dict]) -> list[tuple[int, str, int]]:
+    """从 state['props'] 提取 101..106 六维当前值（兼容 int/str 键）；全为 0 或缺失时返回空列表。"""
+    if not isinstance(state, dict):
+        return []
+    props = state.get("props")
+    if not isinstance(props, dict) or not props:
+        return []
+    out: list[tuple[int, str, int]] = []
+    has_pos = False
+    for sid, short_name in SHORT_STAT_LABELS:
+        raw = props.get(sid)
+        if raw is None:
+            raw = props.get(str(sid))
+        try:
+            val = int(round(float(raw or 0)))
+        except (TypeError, ValueError):
+            val = 0
+        if val > 0:
+            has_pos = True
+        out.append((sid, short_name, max(0, val)))
+    return out if has_pos else []
+
+
+def format_six_stats_strip(state: Optional[dict], *, dark_bg: bool = False) -> str:
+    """
+    将当前育成角色的六维面板格式化为单行轻量 Pango 标记条（供选技能界面的六维速览贴纸与经典卡片共用）。
+    当六维存在高低分化时，自动高亮当前最高维与次高维，方便选技能时 0.3 秒判断属性倾向。
+    """
+    items = extract_six_stats(state)
+    if not items:
+        return ""
+    vals = [v for _, _, v in items]
+    max_v = max(vals)
+    min_v = min(vals)
+    ranked_ids = [sid for sid, _, _ in sorted(items, key=lambda x: (-x[2], x[0]))]
+    top1_id = ranked_ids[0] if max_v > min_v else None
+    top2_id = ranked_ids[1] if (max_v > min_v and len(ranked_ids) > 1 and dict((s, v) for s, _, v in items)[ranked_ids[1]] > min_v) else None
+
+    if dark_bg:
+        c_top1, c_top2, c_norm, c_sep = "#fb923c", "#38bdf8", "#e2e8f0", "#64748b"
+    else:
+        c_top1, c_top2, c_norm, c_sep = "#E03A12", "#1B5BFF", HUD_TEXT_INK, HUD_TEXT_MUTED
+
+    parts: list[str] = []
+    for sid, short_name, val in items:
+        if sid == top1_id:
+            color = c_top1
+        elif sid == top2_id:
+            color = c_top2
+        else:
+            color = c_norm
+        parts.append(f"<span foreground='{color}'>{short_name}{val}</span>")
+    sep = f"<span foreground='{c_sep}'> · </span>"
+    return sep.join(parts)
 
 
 def compute_game_content_box(
@@ -1310,6 +1378,19 @@ def build_badges_for_mode(
                     "style": st_key,
                     "tail": True,
                 })
+        stats_markup = format_six_stats_strip(state, dark_bg=False)
+        if stats_markup:
+            sb_cfg = anc.get("skill_choice_screen", {}).get("stats_bar") or {"rx": 0.500, "ry": 0.858}
+            specs.append({
+                "left": "当前六维",
+                "right": stats_markup,
+                "rx": float(sb_cfg.get("rx", 0.500)),
+                "ry": float(sb_cfg.get("ry", 0.858)),
+                "anchor": "bottom_center",
+                "style": "second",
+                "tail": False,
+                "font_scale": 0.92,
+            })
         roles = sorted(get_char_role_tags_fn(int(state.get("main_char_id") or 0)) - {"通用"})
         role_str = "/".join(roles) if roles else "通用"
         known_ranked = sorted(
@@ -1424,3 +1505,196 @@ def build_badges_for_mode(
             sp.setdefault("char_id", active_cid)
 
     return specs, trough_line
+
+
+# =====================================================================
+# 点击「训练 / 周六加训 / 返回」热区瞬移预判状态机（双端共享纯逻辑）
+# =====================================================================
+
+# 实测游戏点击「训练」进入 6 选 1 (ycjm02) 仅产生 3,958 字节日志（< 4,096B 写缓冲），
+# 玩家静止思考期间日志不会自动刷盘；因此默认不启用短超时硬回退（None），
+# 改由「日志确认 / 日志偏离 / 点击返回热区 / 回合切换」精确收口，彻底杜绝 6 选 1 角标在选项左面↔上面来回跳动。
+PREDICT_YCJM02_TIMEOUT_SEC: Optional[float] = None
+
+
+def build_predictive_state_token(state: Optional[dict]) -> Optional[tuple]:
+    """提取当前育成回合令牌，防止跨回合残留上一回合的视图预判态。"""
+    if not isinstance(state, dict):
+        return None
+    return (
+        int(state.get("exp_round", 0) or 0),
+        int(state.get("round", 0) or 0),
+        int(state.get("round_type", 1) or 1),
+    )
+
+
+def hit_test_train_entry_click(
+    mode: str,
+    state: Optional[dict],
+    game_rect: Optional[tuple[int, int, int, int]],
+    px: int,
+    py: int,
+    anchors: Optional[dict] = None,
+) -> bool:
+    """
+    判断屏幕坐标 (px, py) 是否落在可直通二级训练面板 (ycjm02) 的入口按钮热区内：
+    - 平日一级主界面 (ycjm01)：右下「训练」主按钮（严格避开上方休息按钮 ry=0.648）；
+    - 周六可加训主界面 (weekend_main 且 state.weekend_train 为真)：右中「加训」按钮（严格避开下方外出按钮）。
+    全部基于 compute_game_content_box(game_rect) 16:9 有效内容盒归一化换算，兼容 21:9 / 16:10 / 4:3。
+    """
+    if not game_rect or not isinstance(state, dict):
+        return False
+    if state.get("train_anim_lock") or state.get("store_open") or state.get("in_story_choice"):
+        return False
+    content_rect = compute_game_content_box(game_rect) or game_rect
+    gx, gy, gw, gh = content_rect
+    if gw <= 0 or gh <= 0:
+        return False
+    nrx = (float(px) - float(gx)) / float(gw)
+    nry = (float(py) - float(gy)) / float(gh)
+    if not (0.0 <= nrx <= 1.0 and 0.0 <= nry <= 1.0):
+        return False
+
+    anc = anchors or DEFAULT_HUD_ANCHORS
+    if mode == "ycjm01":
+        tr_btn = (anc.get("main_screen") or {}).get("train_entry") or {
+            "rx": 0.840,
+            "ry": 0.868,
+            "top_edge_ry": 0.790,
+        }
+        tr_rx = float(tr_btn.get("rx", 0.840))
+        tr_ry = float(tr_btn.get("ry", 0.868))
+        top_ry = float(tr_btn.get("top_edge_ry", 0.790))
+        x_min = max(0.730, tr_rx - 0.105)
+        x_max = min(0.968, tr_rx + 0.125)
+        y_min = max(0.788, top_ry)
+        y_max = min(0.960, tr_ry + 0.088)
+        return (x_min <= nrx <= x_max) and (y_min <= nry <= y_max)
+
+    if mode == "weekend_main" and bool(state.get("weekend_train")):
+        wm = anc.get("weekend_map") or {}
+        sat_btn = wm.get("sat_train_btn") or {"rx": 0.860, "ry": 0.665}
+        srx = float(sat_btn.get("rx", 0.860))
+        sry = float(sat_btn.get("ry", 0.665))
+        x_min = max(0.760, srx - 0.090)
+        x_max = min(0.968, srx + 0.100)
+        y_min = max(0.595, sry - 0.055)
+        y_max = min(0.735, sry + 0.055)
+        return (x_min <= nrx <= x_max) and (y_min <= nry <= y_max)
+
+    return False
+
+
+def hit_test_train_back_click(
+    mode: str,
+    state: Optional[dict],
+    game_rect: Optional[tuple[int, int, int, int]],
+    px: int,
+    py: int,
+    anchors: Optional[dict] = None,
+) -> bool:
+    """
+    判断屏幕坐标 (px, py) 是否落在 6 选 1 训练界面 (ycjm02) 右上角「返回」按钮热区内，
+    用于点击返回瞬间立刻取消未落盘的 ycjm02 预判或零延迟预切回一级主界面。
+    """
+    if mode != "ycjm02" or not game_rect or not isinstance(state, dict):
+        return False
+    if state.get("train_anim_lock") or state.get("store_open") or state.get("in_story_choice"):
+        return False
+    content_rect = compute_game_content_box(game_rect) or game_rect
+    gx, gy, gw, gh = content_rect
+    if gw <= 0 or gh <= 0:
+        return False
+    nrx = (float(px) - float(gx)) / float(gw)
+    nry = (float(py) - float(gy)) / float(gh)
+    if not (0.0 <= nrx <= 1.0 and 0.0 <= nry <= 1.0):
+        return False
+
+    anc = anchors or DEFAULT_HUD_ANCHORS
+    back_btn = (anc.get("train_screen") or {}).get("back_btn") or {"rx": 0.950, "ry": 0.045}
+    brx = float(back_btn.get("rx", 0.950))
+    bry = float(back_btn.get("ry", 0.045))
+    x_min = max(0.895, brx - 0.055)
+    x_max = min(0.995, brx + 0.045)
+    y_min = max(0.008, bry - 0.035)
+    y_max = min(0.095, bry + 0.048)
+    return (x_min <= nrx <= x_max) and (y_min <= nry <= y_max)
+
+
+class PredictiveViewState:
+    """
+    点击入口/返回热区后的瞬移预判状态机（双端共享）：
+    - 玩家在 ycjm01 / 周六加训 weekend_main 点击「训练」瞬间立刻将显示模式预切为 ycjm02；
+    - 玩家在 ycjm02 点击右上角「返回」瞬间取消预判或预切回 ycjm01 / weekend_main；
+    - 日志真实确认到达目标视图时无缝接管（零重绘闪烁）；
+    - 若日志切去了其他真实界面（过场/商店/剧情/选技能等）或跨回合令牌变化，立刻废除预判、100% 听从真实状态；
+    - 默认 timeout_sec=None（不因 4KB 日志缓冲未落盘而 600ms 误回退）；若显式指定正数超时则按超时兜底回退。
+    """
+
+    def __init__(self, timeout_sec: Optional[float] = PREDICT_YCJM02_TIMEOUT_SEC):
+        self.timeout_sec: Optional[float] = (
+            max(0.1, float(timeout_sec)) if timeout_sec is not None else None
+        )
+        self.from_mode: Optional[str] = None
+        self.target_mode: Optional[str] = None
+        self.deadline: Optional[float] = None
+        self.arm_token: Optional[tuple] = None
+
+    def arm(
+        self,
+        from_mode: str,
+        target_mode: str = "ycjm02",
+        now: Optional[float] = None,
+        token: Optional[tuple] = None,
+    ) -> None:
+        self.from_mode = str(from_mode)
+        self.target_mode = str(target_mode)
+        self.arm_token = token
+        if self.timeout_sec is not None:
+            ts = time.monotonic() if now is None else float(now)
+            self.deadline = ts + self.timeout_sec
+        else:
+            self.deadline = None
+
+    def clear(self) -> None:
+        self.from_mode = None
+        self.target_mode = None
+        self.deadline = None
+        self.arm_token = None
+
+    def is_active(self, now: Optional[float] = None) -> bool:
+        if not self.target_mode:
+            return False
+        if self.deadline is None:
+            return True
+        ts = time.monotonic() if now is None else float(now)
+        return ts < self.deadline
+
+    def resolve(
+        self,
+        real_mode: str,
+        now: Optional[float] = None,
+        token: Optional[tuple] = None,
+    ) -> str:
+        """结合真实日志视图模式解析当前应展示的有效模式，并在确认/偏离/跨回合/超时时自动清理预判态。"""
+        if not self.target_mode:
+            return real_mode
+        if self.arm_token is not None and token is not None and token != self.arm_token:
+            # 跨回合/切换新状态，废除旧预判
+            self.clear()
+            return real_mode
+        if real_mode == self.target_mode:
+            # 真实日志已确认到达目标视图，无缝接管
+            self.clear()
+            return real_mode
+        if real_mode != self.from_mode:
+            # 真实日志跳去了其他视图（如过场/商店/剧情），立刻取消预判
+            self.clear()
+            return real_mode
+        if self.deadline is not None:
+            ts = time.monotonic() if now is None else float(now)
+            if ts >= self.deadline:
+                # 超时未被日志确认，自动回退回真实视图
+                self.clear()
+                return real_mode
+        return self.target_mode

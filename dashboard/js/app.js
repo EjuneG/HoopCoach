@@ -1242,6 +1242,40 @@
     `).join("")}</div>`;
   }
 
+  let _noteUndoTimer = null;
+  function showNoteUndoToast(text, onUndo) {
+    let el = document.getElementById("note-undo-toast");
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "note-undo-toast";
+      el.className = "note-undo-toast";
+      el.setAttribute("role", "status");
+      document.body.appendChild(el);
+    }
+    if (_noteUndoTimer) {
+      clearTimeout(_noteUndoTimer);
+      _noteUndoTimer = null;
+    }
+    el.innerHTML = `<span>${esc(text)}</span>${typeof onUndo === "function" ? '<button type="button" class="note-undo-btn">撤销</button>' : ""}`;
+    if (typeof onUndo === "function") {
+      const btn = el.querySelector(".note-undo-btn");
+      if (btn) {
+        btn.addEventListener("click", async () => {
+          btn.disabled = true;
+          el.classList.remove("visible");
+          try {
+            await onUndo();
+          } catch (_) {}
+        });
+      }
+    }
+    requestAnimationFrame(() => el.classList.add("visible"));
+    _noteUndoTimer = setTimeout(() => {
+      el.classList.remove("visible");
+      _noteUndoTimer = null;
+    }, typeof onUndo === "function" ? 6000 : 2800);
+  }
+
   function renderBoxSubTab() {
     const box = state.box;
     if (!box) return;
@@ -1304,11 +1338,28 @@
         host.innerHTML = `<div class="empty-state">${src.length ? "当前搜索无匹配笔记" : "暂未同步个人笔记数据；上方「配装规划器」已自动提供全角色通用高相性双搭档参考"}</div>`;
         return;
       }
+      const formatOriginCell = (n) => {
+        const origin = n.origin || ((String(n.note_id || "").startsWith("v_") || String(n.last_seen || "").startsWith("visual")) ? "visual" : (n.last_seen === "manual_confirmed" ? "manual" : "log"));
+        const rawSeen = String(n.last_seen || "");
+        let dt = n.synced_date || "";
+        if (!dt) {
+          const m = rawSeen.match(/(\d{2})[_-](\d{2})/);
+          if (m) dt = `${m[1]}-${m[2]}`;
+        }
+        const label = origin === "visual"
+          ? (dt ? `视觉 ${dt}` : "视觉")
+          : (origin === "manual" ? "手动" : (dt ? `日志 ${dt}` : "日志"));
+        const tip = origin === "visual"
+          ? `来源：视觉扫描缓存 (${rawSeen || "—"})`
+          : (origin === "manual" ? "来源：手动配置" : `来源：游戏日志 (${rawSeen || "—"})`);
+        return `<span class="note-origin-tag origin-${esc(origin)}" title="${esc(tip)}"><span class="note-origin-dot" aria-hidden="true"></span>${esc(label)}</span>`;
+      };
+      const archiveTip = tab === "bor_notes" ? "标记好友已换下并归档" : "标记已分解/不再使用并归档";
       host.innerHTML = `
         <div class="table-wrap">
           <table class="data-table">
             <thead>
-              <tr><th>球员</th><th>阶数</th><th>总分</th>${tab === "bor_notes" ? "<th>好友</th>" : ""}<th>词条亮点</th><th>最近同步</th><th>操作</th></tr>
+              <tr><th>球员</th><th>阶数</th><th>总分</th>${tab === "bor_notes" ? "<th>好友</th>" : ""}<th>词条亮点</th><th>来源</th><th>操作</th></tr>
             </thead>
             <tbody>
               ${filtered.slice(0, 60).map((n) => `
@@ -1318,8 +1369,13 @@
                   <td style="font-weight:700">${n.score}</td>
                   ${tab === "bor_notes" ? `<td><span class="badge badge-gold">${esc(n.friend || "好友")}</span></td>` : ""}
                   <td style="color:var(--text-muted);font-size:12px">${esc(n.highlights || "—")}</td>
-                  <td style="color:var(--text-dim);font-size:11px">${esc(n.last_seen || "—")}</td>
-                  <td><button class="action-btn action-btn-sm btn-note-rev" type="button" data-nid="${esc(n.note_id)}" data-aid="${n.actor_id}">▸ 反查</button></td>
+                  <td>${formatOriginCell(n)}</td>
+                  <td>
+                    <span class="note-row-ops">
+                      <button class="action-btn action-btn-sm btn-note-rev" type="button" data-nid="${esc(n.note_id)}" data-aid="${n.actor_id}">▸ 反查</button>
+                      ${state.online ? `<button class="note-archive-btn btn-note-archive" type="button" data-nid="${esc(n.note_id)}" data-src="${tab === "bor_notes" ? "borrow" : "own"}" data-label="${esc(`${n.actor_name} ${n.rank}阶 ${n.score}${n.friend ? `（${n.friend}）` : ""}`)}" title="${archiveTip}" aria-label="${archiveTip}">×</button>` : ""}
+                    </span>
+                  </td>
                 </tr>
               `).join("")}
             </tbody>
@@ -1329,6 +1385,43 @@
       host.querySelectorAll(".btn-note-rev").forEach((btn) => {
         btn.addEventListener("click", () => {
           openCompatReverseForNote(btn.dataset.nid, Number(btn.dataset.aid));
+        });
+      });
+      host.querySelectorAll(".btn-note-archive").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const nid = btn.dataset.nid;
+          const bucket = btn.dataset.src || "auto";
+          const label = btn.dataset.label || nid;
+          btn.disabled = true;
+          try {
+            const resp = await fetch("/api/notes/archive", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ note_id: nid, source: bucket }),
+            });
+            const data = await resp.json();
+            if (!resp.ok || !data || !data.ok) {
+              btn.disabled = false;
+              showNoteUndoToast((data && data.error) ? `归档失败：${data.error}` : "归档失败");
+              return;
+            }
+            await loadCoreData();
+            showNoteUndoToast(`已归档 ${label}`, async () => {
+              const r2 = await fetch("/api/notes/unarchive", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ note_id: nid }),
+              });
+              const d2 = await r2.json().catch(() => ({}));
+              if (r2.ok && d2 && d2.ok) {
+                await loadCoreData();
+                showNoteUndoToast(`已恢复 ${label}`);
+              }
+            });
+          } catch (err) {
+            btn.disabled = false;
+            showNoteUndoToast("归档失败：" + (err && err.message ? err.message : err));
+          }
         });
       });
       return;

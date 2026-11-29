@@ -68,10 +68,16 @@ from hud_badges import (
     HUD_SHADOW_RGBA,
     HUD_SKY_BLUE_RGB,
     HUD_TEXT_INK,
+    PREDICT_YCJM02_TIMEOUT_SEC,
+    PredictiveViewState,
     build_badges_for_mode as shared_build_badges_for_mode,
+    build_predictive_state_token,
     compute_badge_position,
     compute_game_content_box,
     extract_active_char_id,
+    format_six_stats_strip,
+    hit_test_train_back_click,
+    hit_test_train_entry_click,
     resolve_badge_markups,
     resolve_q_avatar_path,
     split_legacy_markup,
@@ -4421,6 +4427,27 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
         state["ycjm_scene"] = "ycjm02"
         _ui_views_discard_suffix(views, *_STALE_MODAL_CLEANUP_SUFFIXES, "edu_train_loading_view", "common_loading_view")
 
+    # 1c. [CameraStack] 提前捕获 ycjm01 <-> ycjm02 切镜信号（比 SetActiveScene 早 ~20 行，降低 4KB 日志分块刷盘的切位延迟）
+    if (
+        "[CameraStack]ResetBaseCamera:" in line
+        and not state.get("is_beach_scene")
+        and not state.get("train_anim_lock")
+        and not state.get("store_open")
+        and not state.get("in_story_choice")
+    ):
+        if "=> [EduSceneCamera2-1]" in line and state.get("ycjm_scene") == "ycjm01":
+            state["ycjm_scene"] = "ycjm02"
+            state["weekend_map_open"] = False
+            _ui_views_discard_suffix(
+                views,
+                *_STALE_MODAL_CLEANUP_SUFFIXES,
+                "edu_train_loading_view",
+                "common_loading_view",
+                "edu_store_view",
+            )
+        elif "=> [EduSceneCamera1-1]" in line and state.get("ycjm_scene") == "ycjm02":
+            state["ycjm_scene"] = "ycjm01"
+
     # 2. [UIManager] OpenUIView / CloseUIView / HideUIView / CloseAll 精确入栈出栈（兼容带 <color=cyan> 与纯文本）
     if "[UIManager]" in line and "CloseAll" in line:
         views.clear()
@@ -4581,6 +4608,9 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
             views.clear()
         elif "education.cs_train" in line or "education.cs_decide" in line:
             state["train_anim_lock"] = True
+            if "education.cs_train" in line and state.get("ycjm_scene") == "ycjm02":
+                # 提交训练后过场动画结束必然回到一级主界面（平日 ycjm01 / 周末主界面），提前复位避免下回合解锁先闪左面再跳上面
+                state["ycjm_scene"] = "ycjm01"
         elif "education.cs_edu_choice_skill" in line:
             sk_m = re.search(r"skill_id\s*=\s*(\d+)", line)
             if sk_m:
@@ -4699,10 +4729,15 @@ def compute_active_hud_view_mode(state: dict) -> str:
 
     # 比赛日待开赛主界面（edu_state_id == 16 或 R49 决赛且 left_round == 0）：
     # 优先级高于 round_type == 2，彻底杜绝末周带百目鬼周六加训后或周日跨周一开赛时误判为周末出行
-    if int(state.get("edu_state_id", 0) or 0) == 16 or (
+    edu_st = int(state.get("edu_state_id", 0) or 0)
+    if edu_st == 16 or (
         int(state.get("exp_round", 0) or 0) >= 49 and int(state.get("left_round", 1)) == 0
     ):
         return "match_ready"
+
+    # 纯剧情衔接/结算动画/老虎机/笔记继承等非待命态（已排除前文的 story_choice / skill_choice / store）-> 保持隐藏防过场闪现
+    if edu_st in (2, 3, 4, 5, 7, 8, 10, 15, 18, 20, 21, 111, 113, 114, 117):
+        return "hidden"
 
     if int(state.get("round_type", 1) or 1) == 2:
         if ycjm == "ycjm02" and state.get("weekend_train"):
@@ -8444,6 +8479,8 @@ def get_default_hud_config() -> dict:
     return {
         "diegetic_mode": True,
         "auto_check_updates": True,
+        "show_changelog_after_update": True,
+        "last_seen_changelog_version": "",
         "strategy_name": "training_flow",
         "follow_game_focus": True,
         "recommendations": {key: True for key, *_ in HUD_RECOMMENDATION_SPECS},
@@ -8467,6 +8504,10 @@ def load_hud_config() -> dict:
                     cfg["diegetic_mode"] = bool(disk["diegetic_mode"])
                 if "auto_check_updates" in disk:
                     cfg["auto_check_updates"] = bool(disk["auto_check_updates"])
+                if "show_changelog_after_update" in disk:
+                    cfg["show_changelog_after_update"] = bool(disk["show_changelog_after_update"])
+                if isinstance(disk.get("last_seen_changelog_version"), str):
+                    cfg["last_seen_changelog_version"] = disk["last_seen_changelog_version"].strip()
                 if isinstance(disk.get("strategy_name"), str) and disk["strategy_name"].strip():
                     cfg["strategy_name"] = disk["strategy_name"].strip()
                 if "follow_game_focus" in disk:
@@ -8491,6 +8532,10 @@ def save_hud_config(cfg: dict) -> dict:
         normalized["diegetic_mode"] = bool(cfg["diegetic_mode"])
     if isinstance(cfg, dict) and "auto_check_updates" in cfg:
         normalized["auto_check_updates"] = bool(cfg["auto_check_updates"])
+    if isinstance(cfg, dict) and "show_changelog_after_update" in cfg:
+        normalized["show_changelog_after_update"] = bool(cfg["show_changelog_after_update"])
+    if isinstance(cfg, dict) and isinstance(cfg.get("last_seen_changelog_version"), str):
+        normalized["last_seen_changelog_version"] = cfg["last_seen_changelog_version"].strip()
     if isinstance(cfg, dict) and isinstance(cfg.get("strategy_name"), str) and cfg["strategy_name"].strip():
         normalized["strategy_name"] = cfg["strategy_name"].strip()
     if isinstance(cfg, dict) and "follow_game_focus" in cfg:
@@ -8879,10 +8924,11 @@ class BadgePillWindow:
     def __init__(self, Gtk, Gdk, cairo, Pango, gdk_display):
         import gi
         gi.require_version("PangoCairo", "1.0")
-        from gi.repository import PangoCairo
+        from gi.repository import GLib, PangoCairo
 
         self.Gtk = Gtk
         self.Gdk = Gdk
+        self.GLib = GLib
         self.cairo = cairo
         self.Pango = Pango
         self.PangoCairo = PangoCairo
@@ -8896,6 +8942,10 @@ class BadgePillWindow:
         self._render_sig = None
         self._visible = False
         self._closing = False
+        self._last_pos: Optional[tuple[int, int]] = None
+        self._last_size: Optional[tuple[int, int]] = None
+        self._pending_reveal = False
+        self._reveal_src_id = None
 
         self.win = Gtk.Window(type=Gtk.WindowType.POPUP)
         self.win.set_title("LQSNBadgePill")
@@ -8937,7 +8987,8 @@ class BadgePillWindow:
             if self._gdk_display:
                 self._gdk_display.error_trap_pop_ignored()
 
-    def _measure_and_update_size(self) -> tuple[int, int]:
+    def _measure_size(self) -> tuple[int, int]:
+        """仅测量文字尺寸并更新 _card_geom，不提前 resize 窗口，避免在旧坐标先拉伸再移动引发瞬移漂移。"""
         surf = self.cairo.ImageSurface(self.cairo.FORMAT_ARGB32, 8, 8)
         cr = self.cairo.Context(surf)
         weight_l = "Black" if self.style_key == "best" else "Bold"
@@ -8977,15 +9028,35 @@ class BadgePillWindow:
         win_w = max(40, card_w + 8)
         win_h = max(24, card_h + tail_h + 8)
         self._card_geom = (card_w, card_h, left_w, lh, rh, tail_h, pad_l_x, slant, has_right)
-        if self._gdk_display:
-            self._gdk_display.error_trap_push()
-        try:
-            self.canvas.set_size_request(win_w, win_h)
-            self.win.resize(win_w, win_h)
-        finally:
-            if self._gdk_display:
-                self._gdk_display.error_trap_pop_ignored()
         return win_w, win_h
+
+    def _cancel_reveal_timer(self):
+        src_id = getattr(self, "_reveal_src_id", None)
+        if src_id is not None:
+            self._reveal_src_id = None
+            try:
+                self.GLib.source_remove(src_id)
+            except Exception:
+                pass
+
+    def _reveal_if_pending(self):
+        self._reveal_src_id = None
+        if self._closing or not self._visible:
+            self._pending_reveal = False
+            return False
+        if self._pending_reveal:
+            self._pending_reveal = False
+            if self._gdk_display:
+                self._gdk_display.error_trap_push()
+            try:
+                self.Gtk.Widget.set_opacity(self.win, 1.0)
+                gdk_win = self.win.get_window()
+                if gdk_win:
+                    gdk_win.raise_()
+            finally:
+                if self._gdk_display:
+                    self._gdk_display.error_trap_pop_ignored()
+        return False
 
     def _on_draw(self, widget, cr):
         cr.set_operator(self.cairo.OPERATOR_CLEAR)
@@ -9103,6 +9174,9 @@ class BadgePillWindow:
             extra_gap = 7 if self.style_key == "best" else 5
             cr.move_to(x0 + left_w + extra_gap, y0 + (card_h - rh) * 0.5 - 0.5)
             self.PangoCairo.show_layout(cr, lay_r)
+        if self._pending_reveal and self._visible:
+            # 首次新帧已绘制完毕，立刻在 idle 揭开透明度，杜绝旧位置/旧内容闪烁
+            self.GLib.idle_add(self._reveal_if_pending)
         return True
 
     @classmethod
@@ -9149,7 +9223,7 @@ class BadgePillWindow:
             self._right_markup = rm
             self._with_tail = bool(with_tail)
             self._font_pt = f_pt
-            pw, ph = self._measure_and_update_size()
+            pw, ph = self._measure_size()
         else:
             pw = max(40, self._card_geom[0] + 8)
             ph = max(24, self._card_geom[1] + self._card_geom[5] + 8)
@@ -9167,20 +9241,66 @@ class BadgePillWindow:
             min_top_y=30,
         )
 
+        was_hidden = (not self._visible) or (not self.win.get_visible())
+        pos_changed = self._last_pos is None or abs(self._last_pos[0] - tx) > 1 or abs(self._last_pos[1] - ty) > 1
+        size_changed = self._last_size is None or self._last_size != (pw, ph)
+        if not need_redraw and not pos_changed and not size_changed and not was_hidden and not self._pending_reveal:
+            return (tx, ty, pw, ph)
+
+        big_jump = (
+            self._last_pos is not None
+            and self._last_pos[0] > -4000
+            and (abs(self._last_pos[0] - tx) > 48 or abs(self._last_pos[1] - ty) > 48)
+        )
+        defer_reveal = bool(need_redraw and (was_hidden or big_jump))
+
         if self._gdk_display:
             self._gdk_display.error_trap_push()
         try:
-            # 先移动到目标坐标再映射/显形，杜绝在 (-8192, -8192) 处触发 XMapWindow 导致 cosmic-comp 丢窗
-            cur_x, cur_y = self.win.get_position()
-            if abs(cur_x - tx) > 1 or abs(cur_y - ty) > 1 or need_redraw or not self._visible:
+            if defer_reveal:
+                self._cancel_reveal_timer()
+                self._pending_reveal = True
+                self.Gtk.Widget.set_opacity(self.win, 0.0)
+            else:
+                self._cancel_reveal_timer()
+                self._pending_reveal = False
+
+            if size_changed:
+                self.canvas.set_size_request(pw, ph)
+
+            gdk_win = self.win.get_window()
+            if gdk_win is not None:
+                # 单次原子 move_resize 提交，彻底杜绝先改尺寸再移动引发的横向漂移抽搐
+                if pos_changed or size_changed:
+                    gdk_win.move_resize(tx, ty, pw, ph)
+                    self.win.move(tx, ty)
+                    if size_changed:
+                        self.win.resize(pw, ph)
+            else:
+                # 首次映射前先定位再 show_all，杜绝在 (-8192, -8192) 触发 XMapWindow 导致 cosmic-comp 丢窗
                 self.win.move(tx, ty)
-            if not self._visible or not self.win.get_visible():
+                self.win.resize(pw, ph)
+
+            if was_hidden:
                 self.win.show_all()
+                gdk_win = self.win.get_window()
+                if gdk_win is not None:
+                    gdk_win.move_resize(tx, ty, pw, ph)
+
             self._visible = True
-            self.Gtk.Widget.set_opacity(self.win, 1.0)
-            if need_redraw:
+            self._last_pos = (tx, ty)
+            self._last_size = (pw, ph)
+
+            if need_redraw or was_hidden:
                 self.canvas.queue_draw()
                 self.win.queue_draw()
+
+            if defer_reveal:
+                # 45ms 兜底显形，避免极端情况下未收到 expose 导致长时间透明
+                self._reveal_src_id = self.GLib.timeout_add(45, self._reveal_if_pending)
+            else:
+                self.Gtk.Widget.set_opacity(self.win, 1.0)
+
             gdk_win = self.win.get_window()
             if gdk_win:
                 gdk_win.raise_()
@@ -9193,7 +9313,10 @@ class BadgePillWindow:
     def hide_pill(self):
         if self._closing or not self._visible:
             return
+        self._cancel_reveal_timer()
+        self._pending_reveal = False
         self._visible = False
+        self._last_pos = (-8192, -8192)
         if self._gdk_display:
             self._gdk_display.error_trap_push()
         try:
@@ -9209,6 +9332,8 @@ class BadgePillWindow:
     def destroy_cleanly(self):
         if self._closing:
             return
+        self._cancel_reveal_timer()
+        self._pending_reveal = False
         self._closing = True
         self._visible = False
         try:
@@ -9258,6 +9383,8 @@ class FloatingHUD:
         self.diegetic_mode = True
         self._scene_hidden = False
         self._active_view_mode = "ycjm01"
+        self._pred_view = PredictiveViewState(timeout_sec=PREDICT_YCJM02_TIMEOUT_SEC)
+        self._pred_timeout_src_id = None
 
         # 缓存最近一次各场景决策结果，确保在 ycjm01 <-> ycjm02 / 商店 / 剧情 / 模式热切换时 0 延迟重绘角标
         self._last_state = None
@@ -9750,6 +9877,7 @@ class FloatingHUD:
         if getattr(self, "_closing", False):
             return
         self._closing = True
+        self._cancel_pred_timeout()
         try:
             if self._gdk_display:
                 self._gdk_display.error_trap_push()
@@ -9883,6 +10011,71 @@ class FloatingHUD:
         self.focus_btn_label.set_markup(mk)
         self.focus_btn_label.show()
 
+    def _cancel_pred_timeout(self):
+        src_id = getattr(self, "_pred_timeout_src_id", None)
+        if src_id is not None:
+            self._pred_timeout_src_id = None
+            try:
+                self.GLib.source_remove(src_id)
+            except Exception:
+                pass
+
+    def _resolve_effective_view_mode(self, real_mode: str, state: Optional[dict] = None) -> str:
+        tok = build_predictive_state_token(state if state is not None else self._last_state)
+        eff = self._pred_view.resolve(real_mode, token=tok)
+        if not self._pred_view.is_active():
+            self._cancel_pred_timeout()
+        return eff
+
+    def _on_pred_timeout(self):
+        self._pred_timeout_src_id = None
+        if getattr(self, "_closing", False):
+            return False
+        if self._last_state is not None:
+            self.refresh_scene_overlay(self._last_state)
+        return False
+
+    def _has_cached_train_advice_for(self, from_mode: str) -> bool:
+        if from_mode == "ycjm01":
+            return bool(self._last_turn_scored)
+        if from_mode == "weekend_main":
+            return bool(self._last_wk_adv and self._last_wk_adv.get("scored_sat_trains"))
+        return False
+
+    def _trigger_predictive_ycjm02(self, from_mode: str):
+        if getattr(self, "_closing", False) or self._last_state is None:
+            return
+        if not self._has_cached_train_advice_for(from_mode):
+            return
+        tok = build_predictive_state_token(self._last_state)
+        self._pred_view.arm(from_mode=from_mode, target_mode="ycjm02", token=tok)
+        self._cancel_pred_timeout()
+        if self._pred_view.timeout_sec is not None:
+            timeout_ms = int(round(self._pred_view.timeout_sec * 1000)) + 30
+            self._pred_timeout_src_id = self.GLib.timeout_add(timeout_ms, self._on_pred_timeout)
+        self.refresh_scene_overlay(self._last_state)
+
+    def _trigger_predictive_train_back(self):
+        if getattr(self, "_closing", False) or self._last_state is None:
+            return
+        tok = build_predictive_state_token(self._last_state)
+        if self._pred_view.is_active() and self._pred_view.target_mode == "ycjm02":
+            # 仍在未确认的 ycjm02 预判态时点击返回：直接撤销预判退回原主界面
+            self._pred_view.clear()
+            self._cancel_pred_timeout()
+        else:
+            back_target = (
+                "weekend_main"
+                if int(self._last_state.get("round_type", 1) or 1) == 2
+                else "ycjm01"
+            )
+            self._pred_view.arm(from_mode="ycjm02", target_mode=back_target, token=tok)
+            self._cancel_pred_timeout()
+            if self._pred_view.timeout_sec is not None:
+                timeout_ms = int(round(self._pred_view.timeout_sec * 1000)) + 30
+                self._pred_timeout_src_id = self.GLib.timeout_add(timeout_ms, self._on_pred_timeout)
+        self.refresh_scene_overlay(self._last_state)
+
     def _poll_x11_pointer(self):
         """25ms GDK X11 根窗口指针轮询：支持全屏游戏下 🏀 把手拖拽、右侧🎯小开关热切、左键双击扫笔记、右键热切角标/卡片模式。"""
         if getattr(self, "_closing", False) or not self._gdk_root or not self._gdk_pointer:
@@ -9938,6 +10131,37 @@ class FloatingHUD:
                             self.drag_active = True
                             self.drag_start_root = (px, py)
                             self.drag_start_win = (wx, wy)
+                    elif (
+                        self.diegetic_mode
+                        and self._last_state is not None
+                        and self.last_game_rect
+                        and self._active_view_mode in ("ycjm01", "weekend_main")
+                        and not (self._pred_view.is_active() and self._pred_view.target_mode == "ycjm02")
+                        and hit_test_train_entry_click(
+                            self._active_view_mode,
+                            self._last_state,
+                            self.last_game_rect,
+                            px,
+                            py,
+                            self.anchors,
+                        )
+                    ):
+                        self._trigger_predictive_ycjm02(self._active_view_mode)
+                    elif (
+                        self.diegetic_mode
+                        and self._last_state is not None
+                        and self.last_game_rect
+                        and self._active_view_mode == "ycjm02"
+                        and hit_test_train_back_click(
+                            self._active_view_mode,
+                            self._last_state,
+                            self.last_game_rect,
+                            px,
+                            py,
+                            self.anchors,
+                        )
+                    ):
+                        self._trigger_predictive_train_back()
                 elif btn1 and self.drag_active:
                     dx = px - self.drag_start_root[0]
                     dy = py - self.drag_start_root[1]
@@ -10083,7 +10307,7 @@ class FloatingHUD:
             pass
         return self.last_game_rect
 
-    def sync_position_and_raise(self, force=False):
+    def sync_position_and_raise(self, force=False, sync_badges: Optional[bool] = None):
         if getattr(self, "_closing", False):
             return False
         try:
@@ -10093,7 +10317,10 @@ class FloatingHUD:
                 and not getattr(self, "_in_scene_refresh", False)
                 and self._last_state is not None
             ):
-                live_mode = compute_active_hud_view_mode(self._last_state)
+                live_mode = self._resolve_effective_view_mode(
+                    compute_active_hud_view_mode(self._last_state),
+                    self._last_state,
+                )
                 if live_mode != self._active_view_mode or (live_mode == "hidden" and not self._scene_hidden):
                     self.refresh_scene_overlay(self._last_state)
                     return True
@@ -10124,8 +10351,8 @@ class FloatingHUD:
             except Exception:
                 pref_w, pref_h = 0, 0
             alloc = self.win.get_allocation()
-            hud_w = pref_w if pref_w > 40 else (alloc.width if alloc.width > 40 else 280)
-            hud_h = pref_h if pref_h > 18 else (alloc.height if alloc.height > 18 else 36)
+            hud_w = max(40, int(pref_w)) if pref_w > 40 else (alloc.width if alloc.width > 40 else 280)
+            hud_h = max(20, int(pref_h)) if pref_h > 18 else (alloc.height if alloc.height > 18 else 36)
 
             if self._gdk_display:
                 self._gdk_display.error_trap_push()
@@ -10166,9 +10393,27 @@ class FloatingHUD:
                             target_x = max(0, gx + gw - hud_w - margin_r)
                             target_y = max(38, gy + margin_t)
                     cur_x, cur_y = self.win.get_position()
-                    if force or abs(cur_x - target_x) > 2 or abs(cur_y - target_y) > 2:
+                    cur_w, cur_h = self.win.get_size()
+                    need_geom = (
+                        force
+                        or abs(cur_x - target_x) > 2
+                        or abs(cur_y - target_y) > 2
+                        or abs(cur_w - hud_w) > 1
+                        or abs(cur_h - hud_h) > 1
+                    )
+                    if need_geom:
+                        gdk_w = self.win.get_window()
+                        if gdk_w is not None:
+                            gdk_w.move_resize(target_x, target_y, hud_w, hud_h)
+                        if abs(cur_w - hud_w) > 1 or abs(cur_h - hud_h) > 1:
+                            self.win.resize(hud_w, hud_h)
                         self.win.move(target_x, target_y)
-                    if self.diegetic_mode and self._active_badge_specs and (force or rect != prev_rect):
+                    should_sync_badges = (
+                        bool(sync_badges)
+                        if sync_badges is not None
+                        else bool(rect != prev_rect)
+                    )
+                    if self.diegetic_mode and self._active_badge_specs and should_sync_badges:
                         self._apply_badge_specs(self._active_badge_specs)
                 elif self.manual_pos is not None:
                     cur_x, cur_y = self.win.get_position()
@@ -10194,7 +10439,8 @@ class FloatingHUD:
                         if pill._visible and not pill._closing:
                             if not pill.win.get_visible():
                                 pill.win.show_all()
-                            self.Gtk.Widget.set_opacity(pill.win, 1.0)
+                            if not getattr(pill, "_pending_reveal", False):
+                                self.Gtk.Widget.set_opacity(pill.win, 1.0)
                             pw_gdk = pill.win.get_window()
                             if pw_gdk:
                                 if hasattr(pw_gdk, "is_viewable") and not pw_gdk.is_viewable():
@@ -10497,7 +10743,7 @@ class FloatingHUD:
         if not self.diegetic_mode and not self.collapsed:
             self.header_label.set_markup(header_markup)
 
-    def _set_scene_hidden(self, hidden: bool):
+    def _set_scene_hidden(self, hidden: bool, refresh_markup: bool = True):
         if self._scene_hidden == hidden:
             if hidden:
                 self.hide_all_badges()
@@ -10521,7 +10767,8 @@ class FloatingHUD:
                 if self._gdk_display:
                     self._gdk_display.error_trap_pop_ignored()
         else:
-            self._apply_current_markup()
+            if refresh_markup:
+                self._apply_current_markup(sync_badges=False)
             if self._gdk_display:
                 self._gdk_display.error_trap_push()
             try:
@@ -10572,7 +10819,7 @@ class FloatingHUD:
             body_mk = f"<span font_desc='Noto Sans CJK SC Bold {pt_body}' foreground='{fg_main}'>{b_esc}</span>"
         self.header_label.set_markup(body_mk)
 
-    def _apply_current_markup(self):
+    def _apply_current_markup(self, sync_badges: bool = False):
         if getattr(self, "_closing", False):
             return
         if self._scene_hidden:
@@ -10615,21 +10862,15 @@ class FloatingHUD:
                     self.tip_box.hide()
 
         self._update_focus_btn_label()
-
+        # 由 sync_position_and_raise 统一按最新 preferred_size 原子 move_resize，杜绝顶栏胶囊先缩放再偏移回弹
+        self.sync_position_and_raise(force=True, sync_badges=sync_badges)
         if self._gdk_display:
             self._gdk_display.error_trap_push()
         try:
-            _, nat_req = self.win.get_preferred_size()
-            target_w = max(40, int(nat_req.width))
-            target_h = max(20, int(nat_req.height))
-            cur_w, cur_h = self.win.get_size()
-            if abs(cur_w - target_w) > 1 or abs(cur_h - target_h) > 1:
-                self.win.resize(target_w, target_h)
             self.win.queue_draw()
         finally:
             if self._gdk_display:
                 self._gdk_display.error_trap_pop_ignored()
-        self.sync_position_and_raise(force=True)
         self.GLib.idle_add(self._idle_redraw_and_raise)
 
     def _idle_redraw_and_raise(self):
@@ -10638,7 +10879,7 @@ class FloatingHUD:
         try:
             if not self._scene_hidden:
                 self.win.queue_draw()
-                self.sync_position_and_raise(force=True)
+                self.sync_position_and_raise(force=False, sync_badges=False)
         except Exception:
             pass
         return False
@@ -10650,6 +10891,7 @@ class FloatingHUD:
         equip_icons: list = None,
         tip_markup: str = "",
         trough_summary: str = None,
+        refresh_now: bool = True,
     ):
         self.full_markup = markup_str
         self.tip_markup = tip_markup or ""
@@ -10660,7 +10902,8 @@ class FloatingHUD:
             self.trough_markup = trough_summary
         elif mini_summary:
             self.trough_markup = mini_summary
-        self._apply_current_markup()
+        if refresh_now:
+            self._apply_current_markup(sync_badges=False)
 
     def _rec_enabled(self, key: str) -> bool:
         return is_hud_rec_enabled(self.hud_config, key)
@@ -10751,7 +10994,8 @@ class FloatingHUD:
         self._in_scene_refresh = True
         try:
             self._last_state = state
-            mode = compute_active_hud_view_mode(state)
+            real_mode = compute_active_hud_view_mode(state)
+            mode = self._resolve_effective_view_mode(real_mode, state)
             self._active_view_mode = mode
 
             if mode == "hidden":
@@ -10762,9 +11006,9 @@ class FloatingHUD:
                 if not self._rec_enabled("note"):
                     self._set_scene_hidden(True)
                     return
-                self._set_scene_hidden(False)
                 self.hide_all_badges()
-                self._apply_current_markup()
+                self._set_scene_hidden(False, refresh_markup=False)
+                self._apply_current_markup(sync_badges=False)
                 return
 
             specs, trough_line = self._build_badges_for_mode(mode, state)
@@ -10772,16 +11016,18 @@ class FloatingHUD:
                 self._set_scene_hidden(True)
                 return
 
-            self._set_scene_hidden(False)
+            if trough_line:
+                self.trough_markup = trough_line
+            self._set_scene_hidden(False, refresh_markup=False)
             self._set_header_avatar_by_char(extract_active_char_id(state))
             if not self.diegetic_mode:
                 self.hide_all_badges()
-                self._apply_current_markup()
+                self._apply_current_markup(sync_badges=False)
                 return
 
-            if trough_line:
-                self.trough_markup = trough_line
-            self._apply_current_markup()
+            # 先一次性更新顶栏（不重刷旧角标），再单次投射新角标池，彻底杜绝切场景时旧位置闪现一帧再瞬移
+            self._active_badge_specs = list(specs or [])
+            self._apply_current_markup(sync_badges=False)
             self._apply_badge_specs(specs)
         finally:
             self._in_scene_refresh = False
@@ -10797,6 +11043,11 @@ class FloatingHUD:
             f"<span weight='bold' foreground='#38bdf8'>🎯 技能三选一 · 职责[{html.escape(role_str)}]</span>"
         )
         lines = []
+        stats_strip = format_six_stats_strip(state, dark_bg=True)
+        if stats_strip:
+            lines.append(
+                f"<span foreground='#94a3b8' weight='bold'>📊 当前六维</span>  {stats_strip}"
+            )
         slot_names = ("左卡", "中卡", "右卡")
         show_sec = self._rec_enabled("secondary")
         for item in self._last_skill_evals[:3]:
@@ -10820,7 +11071,7 @@ class FloatingHUD:
             if top_sk
             else "<span foreground='#38bdf8' weight='bold'>🎯选技能</span>"
         )
-        self.set_markup("\n".join(lines), mini_summary=mini, tip_markup="")
+        self.set_markup("\n".join(lines), mini_summary=mini, tip_markup="", refresh_now=False)
         self.refresh_scene_overlay(state)
 
     def render_story_choice(self, state: dict, ev_advice: dict):
@@ -10869,6 +11120,7 @@ class FloatingHUD:
             "\n".join(lines),
             mini_summary=f"<span foreground='#38bdf8' weight='bold'>📖 {ev_title}</span> <span foreground='#4ade80' weight='bold'>{html.escape(first_rec_line)}</span>",
             tip_markup=tip_str,
+            refresh_now=False,
         )
         self.refresh_scene_overlay(state)
 
@@ -11025,7 +11277,7 @@ class FloatingHUD:
             else f"<span foreground='#c084fc' weight='bold'>🌴{day_esc}</span>"
         )
         mini = f"{mini_hdr}  <span foreground='#4ade80' weight='bold'>👑{best_c}</span>"
-        self.set_markup("\n".join(lines), mini_summary=mini, tip_markup="\n".join(tip_lines))
+        self.set_markup("\n".join(lines), mini_summary=mini, tip_markup="\n".join(tip_lines), refresh_now=False)
         self.refresh_scene_overlay(state)
 
     def render_turn(self, state: dict, scored: list, extra_tip: str = ""):
@@ -11091,6 +11343,7 @@ class FloatingHUD:
             mini_summary=mini,
             tip_markup="\n".join(tip_lines),
             trough_summary=trough_s,
+            refresh_now=False,
         )
         self.refresh_scene_overlay(state)
 
@@ -11649,30 +11902,47 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
                     br_entry.pop("est_stat_ev", None)
         save_event_db(event_db)
 
+    last_cfg_check_ts = 0.0
+    last_dir_scan_ts = 0.0
+    last_dir_mtime = -1.0
+    last_pool_check_ts = 0.0
+
     def poll_log():
         nonlocal f, latest_log, buf, pending_event_learn
         nonlocal cur_pre_edu_cid, note_pool, note_pool_mtime, last_rendered_skill_sig
         nonlocal hud_cfg, hud_cfg_mtime, last_train_cmds
+        nonlocal last_cfg_check_ts, last_dir_scan_ts, last_dir_mtime, last_pool_check_ts
         if hud and getattr(hud, "_closing", False):
             return False
         try:
-            cur_cfg_mtime = os.path.getmtime(HUD_CONFIG_FILE) if os.path.exists(HUD_CONFIG_FILE) else 0.0
-            if cur_cfg_mtime != hud_cfg_mtime:
-                hud_cfg_mtime = cur_cfg_mtime
-                hud_cfg = load_hud_config()
-                disabled_k = [k for k, *_ in HUD_RECOMMENDATION_SPECS if not is_hud_rec_enabled(hud_cfg, k)]
-                fc_now = _normalize_focus_dict(hud_cfg.get("focus"))
-                fc_desc = f"🎯{STAT_NAMES.get(fc_now['stat'], fc_now['stat'])}特化(×{fc_now['bonus']:.2f})" if fc_now["stat"] else "纯评分模式"
-                print(f"\n⚙️ [HUD配置热更新] 模式: {fc_desc} | 已关闭推荐: {', '.join(disabled_k) if disabled_k else '无（全部开启）'}")
-                recompute_current_scene_for_config(hud_cfg)
-            newest_logs = sorted(glob.glob(os.path.join(LOG_DIR, "*.txt")))
-            if newest_logs and newest_logs[-1] != latest_log:
-                latest_log = newest_logs[-1]
-                print(f"\n🔄 检测到新开启的游戏日志：{os.path.basename(latest_log)}，已自动切换监听！")
-                f.close()
-                f = open(latest_log, "r", encoding="utf-8", errors="ignore")
-                buf = ""
-                skill_state_buf[0] = ""
+            now_mono = time.monotonic()
+            if (now_mono - last_cfg_check_ts) >= 0.35:
+                last_cfg_check_ts = now_mono
+                cur_cfg_mtime = os.path.getmtime(HUD_CONFIG_FILE) if os.path.exists(HUD_CONFIG_FILE) else 0.0
+                if cur_cfg_mtime != hud_cfg_mtime:
+                    hud_cfg_mtime = cur_cfg_mtime
+                    hud_cfg = load_hud_config()
+                    disabled_k = [k for k, *_ in HUD_RECOMMENDATION_SPECS if not is_hud_rec_enabled(hud_cfg, k)]
+                    fc_now = _normalize_focus_dict(hud_cfg.get("focus"))
+                    fc_desc = f"🎯{STAT_NAMES.get(fc_now['stat'], fc_now['stat'])}特化(×{fc_now['bonus']:.2f})" if fc_now["stat"] else "纯评分模式"
+                    print(f"\n⚙️ [HUD配置热更新] 模式: {fc_desc} | 已关闭推荐: {', '.join(disabled_k) if disabled_k else '无（全部开启）'}")
+                    recompute_current_scene_for_config(hud_cfg)
+
+            try:
+                cur_dir_mtime = os.stat(LOG_DIR).st_mtime if LOG_DIR else -1.0
+            except OSError:
+                cur_dir_mtime = -1.0
+            if cur_dir_mtime != last_dir_mtime or (now_mono - last_dir_scan_ts) >= 1.5:
+                last_dir_mtime = cur_dir_mtime
+                last_dir_scan_ts = now_mono
+                newest_logs = sorted(glob.glob(os.path.join(LOG_DIR, "*.txt")))
+                if newest_logs and newest_logs[-1] != latest_log:
+                    latest_log = newest_logs[-1]
+                    print(f"\n🔄 检测到新开启的游戏日志：{os.path.basename(latest_log)}，已自动切换监听！")
+                    f.close()
+                    f = open(latest_log, "r", encoding="utf-8", errors="ignore")
+                    buf = ""
+                    skill_state_buf[0] = ""
 
             ui_mode_dirty = False
 
@@ -11885,14 +12155,20 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
 
             if hud and hasattr(hud, "refresh_scene_overlay"):
                 final_batch_mode = compute_active_hud_view_mode(state)
-                mode_desynced = final_batch_mode != getattr(hud, "_active_view_mode", None)
+                eff_batch_mode = (
+                    hud._resolve_effective_view_mode(final_batch_mode, state)
+                    if hasattr(hud, "_resolve_effective_view_mode")
+                    else final_batch_mode
+                )
+                mode_desynced = eff_batch_mode != getattr(hud, "_active_view_mode", None)
                 if ui_mode_dirty or mode_desynced:
                     if final_batch_mode == "skill_choice" and state.get("cur_skill_choices"):
                         trigger_skill_choice_advice(force=False)
                     else:
                         hud.refresh_scene_overlay(state)
 
-            if cur_pre_edu_cid:
+            if cur_pre_edu_cid and (now_mono - last_pool_check_ts) >= 0.25:
+                last_pool_check_ts = now_mono
                 pool_f = os.path.join(BASE_DIR, "data", "note_pool.json")
                 if os.path.exists(pool_f):
                     cur_mtime = os.path.getmtime(pool_f)
@@ -11930,7 +12206,7 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
                 except Exception:
                     pass
 
-        hud.GLib.timeout_add(100, poll_log)
+        hud.GLib.timeout_add(25, poll_log)
         try:
             hud.Gtk.main()
         except KeyboardInterrupt:
@@ -11960,7 +12236,7 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
         try:
             while not stop_loop:
                 poll_log()
-                time.sleep(0.1)
+                time.sleep(0.05)
         except KeyboardInterrupt:
             pass
         finally:

@@ -329,6 +329,147 @@ class TestPoolAutoSync(unittest.TestCase):
                 manifest = json.load(f)
             self.assertEqual(manifest["schema_version"], analyzer.MANIFEST_SCHEMA_VERSION)
 
+    def test_log_ground_truth_evicts_stale_visual_friend_note(self):
+        """同一好友已有日志实锤的新助战时，必须压制并淘汰其旧视觉缓存助战，绝不新旧并存。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir, log_dir = self._create_mock_game_docs(tmp)
+            note_cache = os.path.join(tmp, "note_pool.json")
+            vis_cache = os.path.join(tmp, "note_visual_cache.json")
+            overrides_file = os.path.join(tmp, "note_overrides.json")
+
+            # TestFriend 在 SAMPLE_LOG_CONTENT 中已于 11_27 日志借出真崎(1030, 620分)；
+            # 视觉缓存仍留着 11_07 的旧清水(1023, 511分) 与另一好友 OtherFriend 的旧卡
+            with open(vis_cache, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "updated_at": "visual_11_07_19_24",
+                        "own_notes": {
+                            "own_1023_267": {
+                                "actor_id": 1023,
+                                "actor_name": "清水",
+                                "rank": 5,
+                                "score": 267,
+                                "last_seen": "visual_11_07_19_24",
+                            }
+                        },
+                        "borrowed_notes": {
+                            "TestFriend_1023_511": {
+                                "actor_id": 1023,
+                                "actor_name": "清水",
+                                "rank": 7,
+                                "score": 511,
+                                "friend": "TestFriend",
+                                "last_seen": "visual_11_07_19_24",
+                            },
+                            "OtherFriend_1023_471": {
+                                "actor_id": 1023,
+                                "actor_name": "清水",
+                                "rank": 6,
+                                "score": 471,
+                                "friend": "OtherFriend",
+                                "last_seen": "visual_11_06_00_10",
+                            },
+                        },
+                    },
+                    f,
+                    ensure_ascii=False,
+                )
+
+            with (
+                patch.object(note_advisor, "NOTE_POOL_CACHE_FILE", note_cache),
+                patch.object(note_advisor, "NOTE_VISUAL_CACHE_FILE", vis_cache),
+                patch.object(note_advisor, "NOTE_OVERRIDES_FILE", overrides_file),
+            ):
+                np = note_advisor.sync_note_and_actor_pool(
+                    self.chars,
+                    self.entries_cat,
+                    force_rescan=True,
+                    docs_dir=docs_dir,
+                    log_dir=log_dir,
+                )
+
+            bor = np["borrowed_notes"]
+            self.assertIn("888000111", bor)
+            self.assertNotIn("v_borrow_TestFriend_1023_511", bor)
+            self.assertIn("v_borrow_OtherFriend_1023_471", bor)
+            tf_notes = [v for v in bor.values() if v.get("friend") == "TestFriend"]
+            self.assertEqual(len(tf_notes), 1)
+            self.assertEqual(tf_notes[0]["actor_id"], 1030)
+
+    def test_archive_and_unarchive_note_persists_across_rescan(self):
+        """归档日志/视觉笔记后强制重扫不复活；撤销归档后立即可恢复。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir, log_dir = self._create_mock_game_docs(tmp)
+            note_cache = os.path.join(tmp, "note_pool.json")
+            vis_cache = os.path.join(tmp, "note_visual_cache.json")
+            overrides_file = os.path.join(tmp, "note_overrides.json")
+
+            with open(vis_cache, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "updated_at": "visual_11_07_19_24",
+                        "own_notes": {},
+                        "borrowed_notes": {
+                            "OtherFriend_1023_471": {
+                                "actor_id": 1023,
+                                "actor_name": "清水",
+                                "rank": 6,
+                                "score": 471,
+                                "friend": "OtherFriend",
+                                "last_seen": "visual_11_06_00_10",
+                            }
+                        },
+                    },
+                    f,
+                    ensure_ascii=False,
+                )
+
+            with (
+                patch.object(note_advisor, "NOTE_POOL_CACHE_FILE", note_cache),
+                patch.object(note_advisor, "NOTE_VISUAL_CACHE_FILE", vis_cache),
+                patch.object(note_advisor, "NOTE_OVERRIDES_FILE", overrides_file),
+            ):
+                note_advisor.sync_note_and_actor_pool(
+                    self.chars,
+                    self.entries_cat,
+                    force_rescan=True,
+                    docs_dir=docs_dir,
+                    log_dir=log_dir,
+                )
+                r1 = note_advisor.archive_note("v_borrow_OtherFriend_1023_471", bucket="borrow")
+                self.assertTrue(r1["ok"])
+                r2 = note_advisor.archive_note("777000222", bucket="own")
+                self.assertTrue(r2["ok"])
+
+                # 强制重扫后两者均不得借尸还魂
+                np_after = note_advisor.sync_note_and_actor_pool(
+                    self.chars,
+                    self.entries_cat,
+                    force_rescan=True,
+                    docs_dir=docs_dir,
+                    log_dir=log_dir,
+                )
+                self.assertNotIn("v_borrow_OtherFriend_1023_471", np_after["borrowed_notes"])
+                self.assertNotIn("777000222", np_after["own_notes"])
+
+                # 撤销归档后恢复可见
+                u1 = note_advisor.unarchive_note(
+                    "v_borrow_OtherFriend_1023_471",
+                    chars=self.chars,
+                    entries_catalog=self.entries_cat,
+                    docs_dir=docs_dir,
+                    log_dir=log_dir,
+                )
+                self.assertTrue(u1["ok"])
+                with open(note_cache, "r", encoding="utf-8") as f:
+                    restored = json.load(f)
+                self.assertIn("v_borrow_OtherFriend_1023_471", restored["borrowed_notes"])
+
+    def test_classify_note_origin_and_dashboard_box_serialization(self):
+        self.assertEqual(note_advisor.classify_note_origin("888000111", "11_29___03_03_42___log.txt"), ("log", "11-29"))
+        self.assertEqual(note_advisor.classify_note_origin("v_borrow_Epi_1023_511", "visual_11_07_19_24"), ("visual", "11-07"))
+        self.assertEqual(note_advisor.classify_note_origin("900000000001033", "manual_confirmed"), ("manual", ""))
+
 
 if __name__ == "__main__":
     unittest.main()

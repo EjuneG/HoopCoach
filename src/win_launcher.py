@@ -443,6 +443,8 @@ class LQSNCoachDesktopApp:
 
         self.mirror: Optional[LiveLogMirror] = None
         self._last_rendered_sig = ""
+        self._last_data_sig = ""
+        self._last_rendered_mode = ""
         self._last_note_char_id: Optional[int] = None
         self._last_story_key = None
 
@@ -453,6 +455,9 @@ class LQSNCoachDesktopApp:
         )
         self.var_auto_check_updates = tk.BooleanVar(
             value=bool(self.hud_cfg.get("auto_check_updates", True))
+        )
+        self.var_show_changelog_after_update = tk.BooleanVar(
+            value=bool(self.hud_cfg.get("show_changelog_after_update", True))
         )
         self.var_diegetic_mode = tk.StringVar(
             value="diegetic" if bool(self.hud_cfg.get("diegetic_mode", True)) else "compact"
@@ -512,12 +517,14 @@ class LQSNCoachDesktopApp:
         if self.log_dir and os.path.isdir(self.log_dir):
             self._start_attach_latest_async()
             self.root.after(600, lambda: self._maybe_auto_scan_on_first_bind(force=False))
+            self.root.after(450, self._maybe_show_post_update_changelog)
         else:
             self._set_connection_status("warn", "未定位游戏目录，请点击右侧选择")
             self.root.after(350, self._prompt_first_time_dir)
 
-        self.root.after(100, self._poll_log_tick)
-        self.root.after(250, self._start_dashboard_server_async)
+        self.root.after(40, self._poll_log_tick)
+        # 错峰 2.5s 后再静默就绪本地作战室服务，避开首屏 HUD 加载、更新弹窗与首次自动扫局的 I/O 高峰
+        self.root.after(2500, self._start_dashboard_server_async)
         if self.var_auto_check_updates.get():
             self.root.after(1800, lambda: self._start_check_updates(silent=True))
 
@@ -1846,6 +1853,23 @@ class LQSNCoachDesktopApp:
             font=self._font(9),
             anchor="w",
             cursor="hand2",
+        ).pack(fill="x", pady=(0, 4))
+
+        tk.Checkbutton(
+            s3,
+            text=" 更新后自动弹出本版更新内容（一眼看清刚修了什么）",
+            variable=self.var_show_changelog_after_update,
+            command=self._on_toggle_show_changelog_after_update,
+            bg=THEME["surface"],
+            fg=THEME["ink"],
+            selectcolor=THEME["well"],
+            activebackground=THEME["surface_hover"],
+            activeforeground=THEME["blue"],
+            bd=0,
+            highlightthickness=0,
+            font=self._font(9),
+            anchor="w",
+            cursor="hand2",
         ).pack(fill="x", pady=(0, 10))
 
         action_row = tk.Frame(s3, bg=THEME["surface"])
@@ -1863,11 +1887,11 @@ class LQSNCoachDesktopApp:
             highlightbackground=THEME["border"],
             highlightthickness=1,
             font=self._font(9, bold=True),
-            padx=14,
+            padx=12,
             pady=6,
             cursor="hand2",
         )
-        self._btn_update_settings.pack(side="left", padx=(0, 10))
+        self._btn_update_settings.pack(side="left", padx=(0, 8))
         self._btn_update_settings.bind(
             "<Enter>",
             lambda _e: self._btn_update_settings.configure(
@@ -1888,9 +1912,29 @@ class LQSNCoachDesktopApp:
             add="+",
         )
 
+        btn_changelog = tk.Button(
+            action_row,
+            text="本版更新内容",
+            command=lambda: self._on_open_changelog(is_post_update=False),
+            bg=THEME["secondary_btn"],
+            fg=THEME["ink"],
+            activebackground=THEME["secondary_btn_hover"],
+            activeforeground=THEME["ink"],
+            relief="flat",
+            bd=0,
+            highlightbackground=THEME["border"],
+            highlightthickness=1,
+            font=self._font(9, bold=True),
+            padx=12,
+            pady=6,
+            cursor="hand2",
+        )
+        btn_changelog.pack(side="left", padx=(0, 8))
+        self._bind_hover(btn_changelog, THEME["secondary_btn"], THEME["secondary_btn_hover"])
+
         btn_feedback = tk.Button(
             action_row,
-            text="◆ 反馈 Bug / 提建议（自动脱敏）",
+            text="◆ 反馈 Bug / 提建议",
             command=self._on_open_feedback,
             bg=THEME["feedback_bg"],
             fg=THEME["feedback_fg"],
@@ -1901,7 +1945,7 @@ class LQSNCoachDesktopApp:
             highlightbackground=THEME["blue"],
             highlightthickness=1,
             font=self._font(9, bold=True),
-            padx=14,
+            padx=12,
             pady=6,
             cursor="hand2",
         )
@@ -2147,6 +2191,42 @@ class LQSNCoachDesktopApp:
     def _on_toggle_auto_check_updates(self) -> None:
         self.hud_cfg["auto_check_updates"] = bool(self.var_auto_check_updates.get())
         self.hud_cfg = lc.save_hud_config(self.hud_cfg)
+
+    def _on_toggle_show_changelog_after_update(self) -> None:
+        self.hud_cfg["show_changelog_after_update"] = bool(self.var_show_changelog_after_update.get())
+        self.hud_cfg = lc.save_hud_config(self.hud_cfg)
+
+    def _set_show_changelog_after_update(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        try:
+            self.var_show_changelog_after_update.set(flag)
+        except Exception:
+            pass
+        self.hud_cfg["show_changelog_after_update"] = flag
+        self.hud_cfg = lc.save_hud_config(self.hud_cfg)
+
+    def _on_open_changelog(self, is_post_update: bool = False):
+        if self._closing:
+            return None
+        return updater.open_changelog_dialog(
+            self.root,
+            self._app_meta,
+            show_after_update=bool(self.var_show_changelog_after_update.get()),
+            on_change_show_after_update=self._set_show_changelog_after_update,
+            is_post_update=is_post_update,
+            theme=THEME,
+        )
+
+    def _maybe_show_post_update_changelog(self) -> None:
+        if self._closing:
+            return
+        if not updater.should_show_post_update_changelog(self._app_meta, self.hud_cfg):
+            return
+        cur_ver = str(self._app_meta.get("version") or "").strip()
+        if cur_ver:
+            self.hud_cfg["last_seen_changelog_version"] = cur_ver
+            self.hud_cfg = lc.save_hud_config(self.hud_cfg)
+        self._on_open_changelog(is_post_update=True)
 
     def _sync_update_buttons(
         self,
@@ -2467,12 +2547,19 @@ class LQSNCoachDesktopApp:
             return url
 
     def _start_dashboard_server_async(self) -> None:
-        """应用启动后静默拉起本地作战室服务（不弹出浏览器），确保重启后旧作战室标签页可直接复用。"""
+        """应用启动错峰后静默拉起本地作战室服务（不弹出浏览器），确保重启后旧作战室标签页可直接复用。"""
+        if self._closing:
+            return
+
         def _worker() -> None:
+            if self._closing:
+                return
             try:
                 self._ensure_dashboard_server()
             except Exception as e:
-                self._record_runtime_error("后台启动作战室服务", e)
+                if not self._closing:
+                    self._record_runtime_error("后台启动作战室服务", e)
+
         threading.Thread(target=_worker, daemon=True).start()
 
     def _on_open_dashboard(self) -> None:
@@ -2717,7 +2804,8 @@ class LQSNCoachDesktopApp:
                     self._render_current_state(force=False)
         except Exception as e:
             self._record_runtime_error("日志轮询", e)
-        self.root.after(100, self._poll_log_tick)
+        next_ms = 25 if (self.mirror is not None and self.mirror.fp is not None) else 150
+        self.root.after(next_ms, self._poll_log_tick)
 
     @staticmethod
     def _build_train_cmds_sig(cmds: list) -> tuple:
@@ -2793,8 +2881,7 @@ class LQSNCoachDesktopApp:
             repr(state.get("gashapon_list") or []),
             repr(state.get("minigame_list") or []),
         )
-        sig = (
-            mode,
+        data_sig = (
             int(state.get("exp_round") or 0),
             int(state.get("round") or 0),
             int(state.get("round_type") or 1),
@@ -2825,11 +2912,38 @@ class LQSNCoachDesktopApp:
             (self.hud_cfg.get("focus") or {}).get("stat"),
             (self.hud_cfg.get("focus") or {}).get("bonus"),
         )
+        sig = (mode, data_sig)
         sig_str = repr(sig)
+        data_sig_str = repr(data_sig)
         if not force and sig_str == self._last_rendered_sig:
             self.hud.refresh_scene_overlay(state)
             return
+        # 零重算快速通道：ycjm01 <-> ycjm02（或周六加训 weekend_main <-> ycjm02）切换且回合数据未变时，
+        # 直接复用已算好的评分缓存刷新角标布局，省去重复打分与文案重绘延迟
+        last_data_sig = getattr(self, "_last_data_sig", "")
+        last_rendered_mode = getattr(self, "_last_rendered_mode", "")
+        fast_train_switch = (
+            not force
+            and data_sig_str == last_data_sig
+            and (
+                (
+                    mode in ("ycjm01", "ycjm02")
+                    and last_rendered_mode in ("ycjm01", "ycjm02")
+                    and bool(getattr(self.hud, "_last_turn_scored", None))
+                )
+                or (
+                    mode in ("weekend_main", "ycjm02")
+                    and last_rendered_mode in ("weekend_main", "ycjm02")
+                    and bool(getattr(self.hud, "_last_wk_adv", None))
+                )
+            )
+        )
         self._last_rendered_sig = sig_str
+        self._last_data_sig = data_sig_str
+        self._last_rendered_mode = mode
+        if fast_train_switch:
+            self.hud.refresh_scene_overlay(state)
+            return
 
         # 1. 开局选人笔记与本命器材推荐
         if mode == "initactor" and state.get("pre_edu_char_id"):

@@ -152,6 +152,8 @@ def build_patch_zip(
         _add_dir("dashboard", skip_dirs=("__pycache__", "data"))
         _add_file("packaging/assets/hoopcoach.ico")
         _add_file("docs/quickstart_guide.md")
+        _add_file("docs/holy_mountain_guide.md")
+        _add_file("docs/verified_mechanics.md")
         _add_file("AGENTS.md")
         _add_file("LICENSE")
 
@@ -197,7 +199,7 @@ def build_all(
             if isinstance(disk, dict):
                 if isinstance(disk.get("custom_mirrors"), list):
                     app_meta["custom_mirrors"] = disk["custom_mirrors"]
-                for extra_k in ("manifest_proxy_url", "feedback_worker_url", "feedback_app_key"):
+                for extra_k in ("manifest_proxy_url", "feedback_worker_url", "feedback_app_key", "release_notes", "published_at"):
                     if isinstance(disk.get(extra_k), str):
                         app_meta[extra_k] = disk[extra_k].strip()
                 if not runtime_version and isinstance(disk.get("runtime_version"), str):
@@ -211,6 +213,10 @@ def build_all(
         app_meta["github_repo"] = repo
     if runtime_version:
         app_meta["runtime_version"] = runtime_version
+
+    notes_clean = (notes or "").strip() or str(app_meta.get("release_notes") or "").strip() or f"HoopCoach {version} 更新发布"
+    app_meta["release_notes"] = notes_clean
+    app_meta["published_at"] = now_iso
 
     # 1. 生成图片增量清单 assets_manifest.json
     assets_manifest, assets_hash = build_assets_manifest(repo_root, app_meta["github_repo"], version)
@@ -255,7 +261,6 @@ def build_all(
         }
 
     # 4. 生成轻清单 manifest.json（约 1.5 KB）
-    notes_clean = notes.strip() or f"HoopCoach {version} 更新发布"
     manifest = {
         "schema": 1,
         "app_name": app_meta["app_name"],

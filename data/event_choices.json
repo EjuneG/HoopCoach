@@ -12,7 +12,7 @@
         "label": "选项1(稳回精力⚡+10)"
       },
       "2": {
-        "count": 12,
+        "count": 13,
         "effect_id": 396,
         "ps": 30,
         "coins": 0,
@@ -26,7 +26,7 @@
     "name": "器材加成-70熟练度",
     "branches": {
       "1": {
-        "count": 81,
+        "count": 85,
         "effect_id": 41004181,
         "ps": 40,
         "coins": 0,
@@ -59,7 +59,7 @@
     "name": "器材加成-100熟练度",
     "branches": {
       "1": {
-        "count": 79,
+        "count": 80,
         "effect_id": 41004184,
         "ps": 70,
         "coins": 0,
@@ -68,7 +68,7 @@
         "label": "选项1(超大幅回体⚡+70)"
       },
       "2": {
-        "count": 14,
+        "count": 15,
         "effect_id": 41004185,
         "ps": 0,
         "coins": 0,
@@ -78,7 +78,7 @@
         "random_max_prop": 130
       },
       "3": {
-        "count": 27,
+        "count": 29,
         "effect_id": 41004186,
         "ps": 0,
         "coins": 50,
@@ -276,7 +276,7 @@
         "est_stat_ev": 18.0
       },
       "1": {
-        "count": 1,
+        "count": 2,
         "effect_id": 392,
         "ps": 10,
         "coins": 0,
@@ -503,7 +503,7 @@
     "name": "绝杀登屏",
     "branches": {
       "1": {
-        "count": 37,
+        "count": 38,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -577,7 +577,7 @@
     "name": "与路人的闲聊",
     "branches": {
       "1": {
-        "count": 27,
+        "count": 28,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -602,7 +602,7 @@
     "name": "突然的凉风",
     "branches": {
       "1": {
-        "count": 25,
+        "count": 26,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -636,12 +636,12 @@
         "label": "选项1(上/左·稳回精力)"
       },
       "2": {
-        "count": 5,
+        "count": 6,
         "effect_id": 7116,
         "ps": 0,
         "coins": 0,
         "props": {
-          "104": 10
+          "104": 20
         },
         "max_props": {},
         "label": "选项2(下/右·加属性或上限)"
@@ -751,7 +751,7 @@
     "name": "广播站支持",
     "branches": {
       "1": {
-        "count": 30,
+        "count": 31,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -785,7 +785,7 @@
         "label": "选项1(上/左·稳回精力)"
       },
       "2": {
-        "count": 3,
+        "count": 4,
         "effect_id": 7145,
         "ps": 0,
         "coins": 0,
@@ -900,7 +900,7 @@
     "name": "柠檬攻击",
     "branches": {
       "1": {
-        "count": 39,
+        "count": 40,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -982,7 +982,7 @@
         "label": "选项1(上/左·稳回精力)"
       },
       "2": {
-        "count": 9,
+        "count": 10,
         "effect_id": 7200,
         "ps": 0,
         "coins": 0,
@@ -1022,7 +1022,7 @@
     "name": "理事长的神秘理疗",
     "branches": {
       "1": {
-        "count": 71,
+        "count": 73,
         "effect_id": 401,
         "ps": 10,
         "coins": 0,
@@ -1043,7 +1043,7 @@
         "label": "选项2(🎲50%随机1项+30/50%⚡-10)"
       },
       "3": {
-        "count": 23,
+        "count": 24,
         "effect_id": 404,
         "ps": 0,
         "coins": 0,
@@ -1171,7 +1171,7 @@
     "name": "平板支撑",
     "branches": {
       "1": {
-        "count": 12,
+        "count": 13,
         "effect_id": 1126,
         "ps": 30,
         "coins": 0,
@@ -1194,7 +1194,7 @@
     "name": "记者来访",
     "branches": {
       "1": {
-        "count": 36,
+        "count": 38,
         "effect_id": 614,
         "ps": 0,
         "coins": 0,
@@ -1205,7 +1205,7 @@
         "label": "选项1(稳拿💪体能+10)"
       },
       "2": {
-        "count": 62,
+        "count": 63,
         "effect_id": 615,
         "ps": 0,
         "coins": 0,
@@ -1244,8 +1244,8 @@
         "label": "选项2(🎲50%随机1项+30/50%⚡-10)"
       },
       "3": {
-        "count": 17,
-        "effect_id": 418,
+        "count": 18,
+        "effect_id": 420,
         "ps": 0,
         "coins": 0,
         "props": {
@@ -1342,7 +1342,7 @@
     "name": "惊人的速度",
     "branches": {
       "1": {
-        "count": 18,
+        "count": 19,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1365,7 +1365,7 @@
     "name": "庆功仪式",
     "branches": {
       "1": {
-        "count": 6,
+        "count": 7,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1527,7 +1527,7 @@
     "name": "提桶开干？",
     "branches": {
       "1": {
-        "count": 6,
+        "count": 7,
         "effect_id": null,
         "ps": 0,
         "coins": 0,
@@ -1601,7 +1601,7 @@
     "name": "训练计划是",
     "branches": {
       "1": {
-        "count": 12,
+        "count": 13,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1614,7 +1614,7 @@
     "name": "平台变更",
     "branches": {
       "1": {
-        "count": 15,
+        "count": 17,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1696,7 +1696,7 @@
     "name": "心理辅导",
     "branches": {
       "1": {
-        "count": 6,
+        "count": 7,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1719,7 +1719,7 @@
     "name": "优质水果",
     "branches": {
       "1": {
-        "count": 6,
+        "count": 7,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1755,7 +1755,7 @@
     "name": "网购失误",
     "branches": {
       "1": {
-        "count": 9,
+        "count": 11,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1763,7 +1763,7 @@
         "max_props": {}
       },
       "2": {
-        "count": 5,
+        "count": 6,
         "effect_id": 7142,
         "ps": 0,
         "coins": 0,
@@ -1791,7 +1791,7 @@
     "name": "钥匙遗失",
     "branches": {
       "1": {
-        "count": 7,
+        "count": 8,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1820,6 +1820,16 @@
         "coins": 0,
         "props": {},
         "max_props": {}
+      },
+      "2": {
+        "count": 1,
+        "effect_id": 7193,
+        "ps": 0,
+        "coins": 0,
+        "props": {},
+        "max_props": {
+          "104": 30
+        }
       }
     }
   },
@@ -1827,7 +1837,7 @@
     "name": "死神之名",
     "branches": {
       "1": {
-        "count": 11,
+        "count": 12,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1853,7 +1863,7 @@
     "name": "她的苦恼",
     "branches": {
       "1": {
-        "count": 2,
+        "count": 3,
         "effect_id": 1,
         "ps": 0,
         "coins": 0,
@@ -1866,7 +1876,7 @@
     "name": "不肯落后",
     "branches": {
       "1": {
-        "count": 2,
+        "count": 3,
         "effect_id": null,
         "ps": 0,
         "coins": 0,
@@ -1879,7 +1889,7 @@
     "name": "寻找神秘人",
     "branches": {
       "1": {
-        "count": 2,
+        "count": 3,
         "effect_id": null,
         "ps": 0,
         "coins": 0,
@@ -2006,7 +2016,7 @@
     "name": "最快的第一步",
     "branches": {
       "1": {
-        "count": 2,
+        "count": 3,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -2019,7 +2029,7 @@
     "name": "神秘的旧书",
     "branches": {
       "2": {
-        "count": 1,
+        "count": 2,
         "effect_id": 7094,
         "ps": 0,
         "coins": 0,
@@ -2085,6 +2095,71 @@
         "max_props": {},
         "est_stat_ev": 18.0,
         "label": "试试就试试(推荐属性+10)"
+      }
+    }
+  },
+  "100084": {
+    "name": "追寻踪迹",
+    "branches": {
+      "1": {
+        "count": 1,
+        "effect_id": 7000,
+        "ps": 10,
+        "coins": 0,
+        "props": {},
+        "max_props": {}
+      }
+    }
+  },
+  "100022": {
+    "name": "饮料大放送",
+    "branches": {
+      "1": {
+        "count": 1,
+        "effect_id": 7000,
+        "ps": 10,
+        "coins": 0,
+        "props": {},
+        "max_props": {}
+      }
+    }
+  },
+  "100115": {
+    "name": "全力应援",
+    "branches": {
+      "1": {
+        "count": 1,
+        "effect_id": 7000,
+        "ps": 10,
+        "coins": 0,
+        "props": {},
+        "max_props": {}
+      }
+    }
+  },
+  "100073": {
+    "name": "场馆争夺战",
+    "branches": {
+      "1": {
+        "count": 1,
+        "effect_id": 7000,
+        "ps": 10,
+        "coins": 0,
+        "props": {},
+        "max_props": {}
+      }
+    }
+  },
+  "9101601": {
+    "name": "雨森琉璃想要努力",
+    "branches": {
+      "2": {
+        "count": 1,
+        "effect_id": null,
+        "ps": 0,
+        "coins": 0,
+        "props": {},
+        "max_props": {}
       }
     }
   }

@@ -450,12 +450,70 @@ class TestUpdaterEndToEnd(unittest.TestCase):
                 dist_dir=dist_dir,
                 version="v0.12.1",
                 repo="EjuneG/HoopCoach",
+                notes="云端代理测试",
             )
             with zipfile.ZipFile(built["patch_path"], "r") as zf:
                 meta = json.loads(zf.read("config/app_meta.json").decode("utf-8"))
             self.assertEqual(meta["version"], "v0.12.1")
             self.assertEqual(meta["manifest_proxy_url"], "https://hoopcoach.ejuneg6.workers.dev/manifest.json")
             self.assertEqual(meta["feedback_worker_url"], "https://hoopcoach.ejuneg6.workers.dev")
+            self.assertEqual(meta["release_notes"], "云端代理测试")
+            self.assertTrue(bool(meta.get("published_at")))
+
+    def test_post_update_changelog_trigger_and_persistence(self):
+        """验证更新后更新日志弹窗的触发条件、文本清理以及 hud_config 开关持久化。"""
+        import live_coach as lc
+
+        cleaned = updater.clean_release_notes(
+            "release: v0.12.1\n\nHoopCoach v0.12.1 更新\n\n- 修复三选一槽位排序\n- 新增更新公告弹窗\n",
+            version="v0.12.1",
+        )
+        self.assertFalse(cleaned.startswith("release:"))
+        self.assertIn("修复三选一槽位排序", cleaned)
+
+        meta = {"version": "v0.12.1", "release_notes": cleaned}
+        self.assertTrue(
+            updater.should_show_post_update_changelog(
+                meta, {"show_changelog_after_update": True, "last_seen_changelog_version": "v0.12.0"}
+            )
+        )
+        self.assertTrue(
+            updater.should_show_post_update_changelog(
+                meta, {"show_changelog_after_update": True, "last_seen_changelog_version": ""}
+            )
+        )
+        self.assertFalse(
+            updater.should_show_post_update_changelog(
+                meta, {"show_changelog_after_update": True, "last_seen_changelog_version": "v0.12.1"}
+            )
+        )
+        self.assertFalse(
+            updater.should_show_post_update_changelog(
+                meta, {"show_changelog_after_update": False, "last_seen_changelog_version": "v0.12.0"}
+            )
+        )
+        self.assertFalse(
+            updater.should_show_post_update_changelog(
+                {"version": "v0.12.1", "release_notes": ""},
+                {"show_changelog_after_update": True, "last_seen_changelog_version": "v0.12.0"},
+            )
+        )
+
+        # 验证 hud_config.json 持久化字段往返
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = os.path.join(td, "hud_config.json")
+            with mock.patch.object(lc, "CONFIG_DIR", td), mock.patch.object(lc, "HUD_CONFIG_FILE", cfg_path):
+                saved = lc.save_hud_config(
+                    {
+                        "show_changelog_after_update": False,
+                        "last_seen_changelog_version": "v0.12.1",
+                    }
+                )
+                self.assertFalse(saved["show_changelog_after_update"])
+                self.assertEqual(saved["last_seen_changelog_version"], "v0.12.1")
+                loaded = lc.load_hud_config()
+                self.assertFalse(loaded["show_changelog_after_update"])
+                self.assertEqual(loaded["last_seen_changelog_version"], "v0.12.1")
 
     def test_spec_covers_public_imports(self):
         """确保壳肉分离后，公开业务模块用到的第三方/标准库及 PIL/tkinter 子模块均未遗漏在 bootstrap.py 与 spec 中。"""

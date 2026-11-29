@@ -358,6 +358,32 @@ class TestDashboardV0120Revamp(unittest.TestCase):
             self.assertIn("ghfast.top", rd_txt)
             self.assertIn("AGENTS.md", rd_txt)
 
+    def test_holy_mountain_guide_and_agents_reference(self) -> None:
+        import dashboard_server
+
+        guide_path = os.path.join(ROOT_DIR, "docs", "holy_mountain_guide.md")
+        self.assertTrue(os.path.isfile(guide_path))
+        with open(guide_path, "r", encoding="utf-8") as f:
+            guide_txt = f.read()
+        for kw in ("圣山结晶", "破盾", "对抗思路", "白神", "出羽", "无惧重围"):
+            self.assertIn(kw, guide_txt)
+        self.assertNotIn("星奈", guide_txt)
+
+        agents_candidates = [
+            os.path.join(ROOT_DIR, "packaging", "AGENTS_PUBLIC.md"),
+            os.path.join(ROOT_DIR, "AGENTS.md"),
+        ]
+        agents_path = next((p for p in agents_candidates if os.path.isfile(p)), "")
+        self.assertTrue(agents_path)
+        with open(agents_path, "r", encoding="utf-8") as f:
+            ag_txt = f.read()
+        self.assertIn("docs/holy_mountain_guide.md", ag_txt)
+
+        engine = dashboard_server.DashboardEngine()
+        by_id = {p["id"]: p for p in engine.get_plans().get("plans", [])}
+        self.assertIn("holy_mountain_guide", by_id)
+        self.assertEqual(by_id["holy_mountain_guide"]["tag"], "通用机制百科")
+
 
 if __name__ == "__main__":
     unittest.main()

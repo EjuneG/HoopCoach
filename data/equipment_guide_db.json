@@ -1249,17 +1249,17 @@
       "icon_file": "31003_一砖入魂.png",
       "preferred_training": "投射",
       "stat_id": 101,
-      "official_tag": "得分手/动作",
-      "tag_inferred": true,
-      "skill_name": "渐入佳境",
-      "skill_summary": "获漂移中投动作，提升投射属性",
+      "official_tag": "得分手",
+      "tag_inferred": false,
+      "skill_name": "渐入佳境+",
+      "skill_summary": "获漂移中投动作，得分降对位防守选卡威力，连得两分升外线落位概率",
       "lv50_stat": 40,
       "lv50_friendship": 45,
       "lv50_init_trammel": 25,
       "lv50_composite": 110,
       "stat_tier": "A",
-      "community_tier": "未上榜",
-      "community_note": "A档45友情第一，解锁漂移中投+投射提升"
+      "community_tier": "夯",
+      "community_note": "投射位最强UP核：满级45%暴击+满熟再+10%暴击+投射上限+100(满觉事件最高+210)+渐入佳境+"
     },
     "32001": {
       "id": 32001,

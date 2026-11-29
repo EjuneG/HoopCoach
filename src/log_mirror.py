@@ -24,7 +24,7 @@ import live_coach as lc
 class LiveLogMirror:
     """加载最新游戏日志，快速回放到当前进度，随后支持增量 poll 与状态事件监听。"""
 
-    def __init__(self, log_dir: str):
+    def __init__(self, log_dir: str, dir_scan_interval: float = 1.5):
         self.log_dir = log_dir
         self.log_path: Optional[str] = None
         self.fp = None
@@ -34,6 +34,9 @@ class LiveLogMirror:
         self._skill_buf = [""]
         self._edu_buf = ""
         self._partial_line = ""
+        self._dir_scan_interval: float = max(0.0, float(dir_scan_interval))
+        self._last_dir_scan_ts: float = 0.0
+        self._last_dir_mtime: float = -1.0
         self.recent_lines: deque[str] = deque(maxlen=45)
         self.recent_events: deque[dict] = deque(maxlen=60)
 
@@ -106,7 +109,26 @@ class LiveLogMirror:
         self._edu_buf = ""
         self._partial_line = ""
 
+    def _get_log_dir_mtime(self) -> float:
+        try:
+            return os.stat(self.log_dir).st_mtime if self.log_dir else -1.0
+        except OSError:
+            return -1.0
+
+    def _should_scan_latest_log(self, now: float) -> bool:
+        if self.fp is None or not self.log_path:
+            return True
+        if self._dir_scan_interval <= 0.0:
+            return True
+        cur_mtime = self._get_log_dir_mtime()
+        if cur_mtime != self._last_dir_mtime:
+            self._last_dir_mtime = cur_mtime
+            return True
+        return (now - self._last_dir_scan_ts) >= self._dir_scan_interval
+
     def attach_latest(self) -> bool:
+        self._last_dir_scan_ts = time.monotonic()
+        self._last_dir_mtime = self._get_log_dir_mtime()
         latest = self._find_latest_log()
         if not latest:
             return False
@@ -143,11 +165,15 @@ class LiveLogMirror:
                 self.state["round"] = max(2, exp_r - ((exp_r - 1) // 7) * 2)
         return True
 
-    def poll(self) -> list[dict]:
-        """增量读取日志新行（并自动感知新开游戏产生的新日志文件），返回本批捕获的关键事件列表。"""
-        latest = self._find_latest_log()
-        if latest and latest != self.log_path:
-            self.attach_latest()
+    def poll(self, force_dir_scan: bool = False) -> list[dict]:
+        """增量读取日志新行（按目录 mtime 变化或 1.5s 兜底自动感知新日志文件，适配 25ms 高频轮询），返回本批捕获的关键事件列表。"""
+        now = time.monotonic()
+        if force_dir_scan or self._should_scan_latest_log(now):
+            self._last_dir_scan_ts = now
+            self._last_dir_mtime = self._get_log_dir_mtime()
+            latest = self._find_latest_log()
+            if latest and latest != self.log_path:
+                self.attach_latest()
         if not self.fp:
             return []
         batch_events: list[dict] = []

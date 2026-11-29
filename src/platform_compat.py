@@ -467,6 +467,22 @@ def win32_is_foreground_in(allowed_hwnds: set[int]) -> bool:
         return True
 
 
+def win32_query_cursor_and_lbutton() -> Optional[tuple[int, int, bool]]:
+    """纯只读查询当前屏幕鼠标坐标与左键按下状态（零 Hook、零注入），用于一级界面点击「训练」热区瞬移预判。"""
+    if not IS_WINDOWS:
+        return None
+    try:
+        user32 = ctypes.windll.user32
+        pt = _POINT(0, 0)
+        if not user32.GetCursorPos(ctypes.byref(pt)):
+            return None
+        VK_LBUTTON = 0x01
+        btn1 = bool(int(user32.GetAsyncKeyState(VK_LBUTTON)) & 0x8000)
+        return (int(pt.x), int(pt.y), btn1)
+    except Exception:
+        return None
+
+
 def _win32_get_toplevel_hwnd(tk_win) -> int:
     if not IS_WINDOWS:
         return 0
@@ -679,8 +695,15 @@ class WindowsFloatingHUD:
         self._last_story_adv = None
         self._last_skill_evals = None
         self._last_note_adv = None
+        from hud_badges import PREDICT_YCJM02_TIMEOUT_SEC, PredictiveViewState
+
         self._active_view_mode = "ready"
         self._in_scene_refresh = False
+        self._prewarm_job = None
+        self._pred_view = PredictiveViewState(timeout_sec=PREDICT_YCJM02_TIMEOUT_SEC)
+        self._pred_timeout_job = None
+        self._prev_win32_btn1 = False
+        self._cached_game_hwnd = 0
 
         self._header_hwnd = 0
         self._body_hwnd = 0
@@ -742,6 +765,8 @@ class WindowsFloatingHUD:
         self.set_markup(init_body, mini_summary="🏀 HoopCoach 待命", tip_markup=init_tip)
         self.sync_position_and_raise(force=True)
         self.GLib.timeout_add(150, self.sync_position_and_raise)
+        if IS_WINDOWS:
+            self.GLib.timeout_add(25, self._poll_win32_pointer)
 
     def _rec_enabled(self, key: str) -> bool:
         recs = (self.hud_config or {}).get("recommendations")
@@ -832,6 +857,182 @@ class WindowsFloatingHUD:
         else:
             self._apply_current_markup()
 
+    def _cancel_pred_timeout(self):
+        job = getattr(self, "_pred_timeout_job", None)
+        if job is not None:
+            self._pred_timeout_job = None
+            try:
+                self.root.after_cancel(job)
+            except Exception:
+                pass
+
+    def _cancel_prewarm_job(self):
+        job = getattr(self, "_prewarm_job", None)
+        if job is not None:
+            self._prewarm_job = None
+            try:
+                self.root.after_cancel(job)
+            except Exception:
+                pass
+
+    def _resolve_effective_view_mode(self, real_mode: str, state: Optional[dict] = None) -> str:
+        from hud_badges import build_predictive_state_token
+
+        tok = build_predictive_state_token(state if state is not None else self._last_state)
+        eff = self._pred_view.resolve(real_mode, token=tok)
+        if not self._pred_view.is_active():
+            self._cancel_pred_timeout()
+        return eff
+
+    def _on_pred_timeout(self):
+        self._pred_timeout_job = None
+        if self._closing:
+            return
+        if self._last_state is not None:
+            self.refresh_scene_overlay(self._last_state)
+
+    def _has_cached_train_advice_for(self, from_mode: str) -> bool:
+        if from_mode == "ycjm01":
+            return bool(self._last_turn_scored)
+        if from_mode == "weekend_main":
+            return bool(self._last_wk_adv and self._last_wk_adv.get("scored_sat_trains"))
+        return False
+
+    def _trigger_predictive_ycjm02(self, from_mode: str):
+        if self._closing or self._last_state is None:
+            return
+        if not self._has_cached_train_advice_for(from_mode):
+            return
+        from hud_badges import build_predictive_state_token
+
+        tok = build_predictive_state_token(self._last_state)
+        self._pred_view.arm(from_mode=from_mode, target_mode="ycjm02", token=tok)
+        self._cancel_pred_timeout()
+        if self._pred_view.timeout_sec is not None:
+            timeout_ms = int(round(self._pred_view.timeout_sec * 1000)) + 30
+            try:
+                self._pred_timeout_job = self.root.after(timeout_ms, self._on_pred_timeout)
+            except Exception:
+                self._pred_timeout_job = None
+        self.refresh_scene_overlay(self._last_state)
+
+    def _trigger_predictive_train_back(self):
+        if self._closing or self._last_state is None:
+            return
+        from hud_badges import build_predictive_state_token
+
+        tok = build_predictive_state_token(self._last_state)
+        if self._pred_view.is_active() and self._pred_view.target_mode == "ycjm02":
+            self._pred_view.clear()
+            self._cancel_pred_timeout()
+        else:
+            back_target = (
+                "weekend_main"
+                if int(self._last_state.get("round_type", 1) or 1) == 2
+                else "ycjm01"
+            )
+            self._pred_view.arm(from_mode="ycjm02", target_mode=back_target, token=tok)
+            self._cancel_pred_timeout()
+            if self._pred_view.timeout_sec is not None:
+                timeout_ms = int(round(self._pred_view.timeout_sec * 1000)) + 30
+                try:
+                    self._pred_timeout_job = self.root.after(timeout_ms, self._on_pred_timeout)
+                except Exception:
+                    self._pred_timeout_job = None
+        self.refresh_scene_overlay(self._last_state)
+
+    def _poll_win32_pointer(self) -> bool:
+        """Windows 25ms 纯只读指针轮询：游戏前台时检测点击「训练/加训」与 6 选 1「返回」热区并零延迟同步角标。"""
+        if self._closing:
+            return False
+        if (
+            not self.user_enabled
+            or not self.diegetic_mode
+            or self._scene_hidden
+            or self.drag_active
+            or self._active_view_mode not in ("ycjm01", "weekend_main", "ycjm02")
+            or not self.last_game_rect
+            or self._last_state is None
+        ):
+            self._prev_win32_btn1 = False
+            return True
+        try:
+            game_hwnd = self._cached_game_hwnd or win32_find_game_hwnd()
+            if not game_hwnd or not win32_is_foreground_in({game_hwnd}):
+                self._prev_win32_btn1 = False
+                return True
+            cur = win32_query_cursor_and_lbutton()
+            if cur is None:
+                return True
+            px, py, btn1 = cur
+            if btn1 and not self._prev_win32_btn1:
+                from hud_badges import hit_test_train_back_click, hit_test_train_entry_click
+
+                if (
+                    self._active_view_mode in ("ycjm01", "weekend_main")
+                    and not (self._pred_view.is_active() and self._pred_view.target_mode == "ycjm02")
+                    and hit_test_train_entry_click(
+                        self._active_view_mode,
+                        self._last_state,
+                        self.last_game_rect,
+                        px,
+                        py,
+                        self.anchors,
+                    )
+                ):
+                    self._trigger_predictive_ycjm02(self._active_view_mode)
+                elif self._active_view_mode == "ycjm02" and hit_test_train_back_click(
+                    self._active_view_mode,
+                    self._last_state,
+                    self.last_game_rect,
+                    px,
+                    py,
+                    self.anchors,
+                ):
+                    self._trigger_predictive_train_back()
+            self._prev_win32_btn1 = btn1
+        except Exception:
+            pass
+        return True
+
+    def _schedule_prewarm_ycjm02(self, state: dict) -> None:
+        """在 ycjm01 / 周六可加训界面空闲帧预热 ycjm02 贴图缓存，消除进训练瞬间的冷渲染卡顿。"""
+        if self._closing or not self.diegetic_mode or not self.pil_available or not self.last_game_rect:
+            return
+        if not hasattr(self.badge_pool, "prewarm_specs"):
+            return
+        self._cancel_prewarm_job()
+
+        def _do_prewarm():
+            self._prewarm_job = None
+            if self._closing or not self.diegetic_mode or not self.last_game_rect or self._last_state is None:
+                return
+            try:
+                from hud_badges import build_badges_for_mode
+
+                specs, _ = build_badges_for_mode(
+                    "ycjm02",
+                    self._last_state,
+                    hud_config=self.hud_config,
+                    anchors=self.anchors,
+                    strategy=self.strategy,
+                    last_turn_scored=self._last_turn_scored,
+                    last_wk_adv=self._last_wk_adv,
+                    last_story_adv=self._last_story_adv,
+                    last_skill_evals=self._last_skill_evals,
+                    stat_names=self.stat_names,
+                    get_whistle_step_fn=self.get_whistle_step,
+                )
+                if specs:
+                    self.badge_pool.prewarm_specs(specs, self.last_game_rect)
+            except Exception:
+                pass
+
+        try:
+            self._prewarm_job = self.root.after(16, _do_prewarm)
+        except Exception:
+            self._prewarm_job = None
+
     def refresh_scene_overlay(self, state: dict):
         """根据游戏当前场景栈同步角标池、单行状态槽与过场自动隐身（完整对齐 14 种场景）。"""
         if self._closing or state is None or self._in_scene_refresh:
@@ -844,9 +1045,10 @@ class WindowsFloatingHUD:
             try:
                 import live_coach as lc
 
-                mode = lc.compute_active_hud_view_mode(state)
+                real_mode = lc.compute_active_hud_view_mode(state)
             except Exception:
-                mode = "ready"
+                real_mode = "ready"
+            mode = self._resolve_effective_view_mode(real_mode, state)
             self._active_view_mode = mode
 
             if mode == "hidden":
@@ -887,6 +1089,10 @@ class WindowsFloatingHUD:
                 if not self.diegetic_mode:
                     self.badge_pool.hide_all()
                 self._apply_current_markup()
+                if self.diegetic_mode and (
+                    mode == "ycjm01" or (mode == "weekend_main" and bool(state.get("weekend_train")))
+                ):
+                    self._schedule_prewarm_ycjm02(state)
                 return
 
             self._scene_hidden = False
@@ -936,6 +1142,8 @@ class WindowsFloatingHUD:
         if self._closing:
             return
         self._closing = True
+        self._cancel_pred_timeout()
+        self._cancel_prewarm_job()
         try:
             self.badge_pool.destroy_all()
         except Exception:
@@ -1050,7 +1258,7 @@ class WindowsFloatingHUD:
             self._apply_current_markup()
         return "break"
 
-    def sync_position_and_raise(self, force=False):
+    def sync_position_and_raise(self, force=False, sync_badges: Optional[bool] = None):
         if self._closing:
             return False
         if self.drag_active:
@@ -1062,6 +1270,7 @@ class WindowsFloatingHUD:
             return True
 
         game_hwnd = win32_find_game_hwnd() if IS_WINDOWS else 0
+        self._cached_game_hwnd = game_hwnd
         rect = win32_query_game_rect() if game_hwnd else None
 
         # 2. 仅游戏在前台时显示（Windows 下彻底告别压住微信/浏览器/终端！）
@@ -1131,11 +1340,14 @@ class WindowsFloatingHUD:
             moved = True
 
         if native_slot:
-            if rect and self._active_badge_specs:
+            if sync_badges is False:
+                pass
+            elif rect and self._active_badge_specs:
                 need_reapply = (
                     force
                     or not was_shown
                     or rect != prev_rect
+                    or bool(sync_badges)
                     or any(
                         not w._visible
                         for w in self.badge_pool.windows[: len(self._active_badge_specs)]
@@ -1156,7 +1368,7 @@ class WindowsFloatingHUD:
         if not self.collapsed and not self._is_native_slot_mode():
             self._render_pango_to_text_widget(self.header_text, header_markup, is_header=True)
 
-    def _apply_current_markup(self):
+    def _apply_current_markup(self, sync_badges: bool = True):
         if self._is_native_slot_mode():
             # 轻巧单行原生状态胶囊样式（冰灰底 + 深藏青字）
             from hud_badges import strip_markup_to_clean_text
@@ -1202,7 +1414,7 @@ class WindowsFloatingHUD:
                 if tip_clean:
                     combined = f"{combined}\n{tip_clean}" if combined else tip_clean
                 self._render_pango_to_text_widget(self.body_text, combined, is_header=False)
-        self.sync_position_and_raise(force=True)
+        self.sync_position_and_raise(force=True, sync_badges=sync_badges)
 
     def set_markup(
         self,
@@ -1210,12 +1422,13 @@ class WindowsFloatingHUD:
         mini_summary: str = None,
         equip_icons: list = None,
         tip_markup: str = "",
+        sync_badges: bool = False,
     ):
         self.full_markup = markup_str
         self.tip_markup = tip_markup or ""
         if mini_summary:
             self.mini_markup = mini_summary
-        self._apply_current_markup()
+        self._apply_current_markup(sync_badges=sync_badges)
 
     @staticmethod
     def _format_hud_tag_spans(tags: list, muted: bool = False) -> str:
@@ -1252,6 +1465,15 @@ class WindowsFloatingHUD:
             f"<span weight='bold' foreground='#38bdf8'>🎯 技能三选一 · 职责[{html.escape(role_str)}]</span>"
         )
         lines = []
+        try:
+            from hud_badges import format_six_stats_strip
+            stats_strip = format_six_stats_strip(state, dark_bg=True)
+            if stats_strip:
+                lines.append(
+                    f"<span foreground='#94a3b8' weight='bold'>📊 当前六维</span>  {stats_strip}"
+                )
+        except Exception:
+            pass
         slot_uncertain = any(bool(x.get("slot_uncertain") or x.get("is_unknown")) for x in self._last_skill_evals)
         slot_names = ("候选1", "候选2", "候选3") if slot_uncertain else ("左卡", "中卡", "右卡")
         show_sec = self._rec_enabled("secondary")

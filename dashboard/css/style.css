@@ -1296,6 +1296,123 @@ table.data-table tbody tr:hover {
   background: color-mix(in srgb, var(--surface-2) 65%, transparent);
 }
 
+.note-origin-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.note-origin-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--text-dim);
+  opacity: 0.65;
+}
+
+.note-origin-tag.origin-log .note-origin-dot {
+  background: var(--green);
+  opacity: 0.85;
+}
+
+.note-origin-tag.origin-visual {
+  color: var(--text-muted);
+}
+
+.note-origin-tag.origin-visual .note-origin-dot {
+  background: var(--gold, #d97706);
+  opacity: 0.78;
+}
+
+.note-row-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.note-archive-btn {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.28;
+  transition: opacity 0.14s ease, color 0.14s ease, background 0.14s ease, border-color 0.14s ease;
+}
+
+table.data-table tbody tr:hover .note-archive-btn,
+.note-archive-btn:focus-visible {
+  opacity: 0.82;
+}
+
+.note-archive-btn:hover {
+  opacity: 1;
+  color: var(--red);
+  background: color-mix(in srgb, var(--red) 12%, transparent);
+  border-color: color-mix(in srgb, var(--red) 28%, transparent);
+}
+
+.note-archive-btn:disabled {
+  opacity: 0.3;
+  cursor: wait;
+}
+
+.note-undo-toast {
+  position: fixed;
+  right: 22px;
+  bottom: 22px;
+  z-index: 95;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 14px;
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1.5px solid var(--border-strong);
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.16);
+  font-size: 12.5px;
+  font-weight: 600;
+  opacity: 0;
+  transform: translateY(8px);
+  pointer-events: none;
+  transition: opacity 0.16s ease, transform 0.16s ease;
+}
+
+.note-undo-toast.visible {
+  opacity: 1;
+  transform: translateY(0);
+  pointer-events: auto;
+}
+
+.note-undo-btn {
+  border: 0;
+  background: transparent;
+  color: var(--orange, #ea580c);
+  font-size: 12.5px;
+  font-weight: 800;
+  cursor: pointer;
+  padding: 2px 4px;
+  border-radius: 4px;
+}
+
+.note-undo-btn:hover {
+  text-decoration: underline;
+}
+
 .diff-pos { color: var(--green); font-weight: 800; }
 .diff-neg { color: var(--red); font-weight: 800; }
 

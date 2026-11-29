@@ -88,26 +88,219 @@ ARCHIVED_BORROW_NOTE_IDS: set[str] = set()
 MANUAL_BORROW_OVERRIDES: dict[str, dict] = {}
 
 
-def _load_note_overrides() -> tuple[set[str], dict[str, dict]]:
-    """读取可选本地 config/note_overrides.json，不存在时返回空集合/空字典。"""
-    archived: set[str] = set(ARCHIVED_OWN_NOTE_IDS) | set(ARCHIVED_BORROW_NOTE_IDS)
-    manual_borrows: dict[str, dict] = {str(k): dict(v) for k, v in MANUAL_BORROW_OVERRIDES.items() if isinstance(v, dict)}
+def _load_note_overrides_raw() -> dict:
+    """读取 config/note_overrides.json 原始结构（不存在或异常时返回默认骨架）。"""
+    base = {
+        "archived_own_note_ids": [],
+        "archived_borrow_note_ids": [],
+        "manual_borrow_overrides": {},
+        "archived_snapshots": {},
+    }
     if not NOTE_OVERRIDES_FILE or not os.path.isfile(NOTE_OVERRIDES_FILE):
-        return archived, manual_borrows
+        return base
     try:
         with open(NOTE_OVERRIDES_FILE, "r", encoding="utf-8") as f:
             raw = json.load(f)
         if isinstance(raw, dict):
-            for key in ("archived_own_note_ids", "archived_borrow_note_ids"):
-                for item in raw.get(key) or []:
-                    if str(item).strip():
-                        archived.add(str(item).strip())
-            for k, v in (raw.get("manual_borrow_overrides") or {}).items():
-                if isinstance(v, dict):
-                    manual_borrows[str(k)] = dict(v)
+            base["archived_own_note_ids"] = [
+                str(x).strip() for x in (raw.get("archived_own_note_ids") or []) if str(x).strip()
+            ]
+            base["archived_borrow_note_ids"] = [
+                str(x).strip() for x in (raw.get("archived_borrow_note_ids") or []) if str(x).strip()
+            ]
+            if isinstance(raw.get("manual_borrow_overrides"), dict):
+                base["manual_borrow_overrides"] = dict(raw["manual_borrow_overrides"])
+            if isinstance(raw.get("archived_snapshots"), dict):
+                base["archived_snapshots"] = dict(raw["archived_snapshots"])
     except Exception:
         pass
+    return base
+
+
+def _load_note_overrides() -> tuple[set[str], dict[str, dict]]:
+    """读取可选本地 config/note_overrides.json，不存在时返回空集合/空字典。"""
+    archived: set[str] = set(ARCHIVED_OWN_NOTE_IDS) | set(ARCHIVED_BORROW_NOTE_IDS)
+    manual_borrows: dict[str, dict] = {str(k): dict(v) for k, v in MANUAL_BORROW_OVERRIDES.items() if isinstance(v, dict)}
+    raw = _load_note_overrides_raw()
+    for key in ("archived_own_note_ids", "archived_borrow_note_ids"):
+        for item in raw.get(key) or []:
+            if str(item).strip():
+                archived.add(str(item).strip())
+    for k, v in (raw.get("manual_borrow_overrides") or {}).items():
+        if isinstance(v, dict):
+            manual_borrows[str(k)] = dict(v)
     return archived, manual_borrows
+
+
+def classify_note_origin(note_id: str, last_seen: str) -> tuple[str, str]:
+    """
+    识别笔记来源与紧凑同步日期 (MM-DD)。
+    返回 (origin, synced_date)，origin ∈ {"log", "visual", "manual"}。
+    """
+    nid = str(note_id or "").strip()
+    ls = str(last_seen or "").strip()
+    if ls == "manual_confirmed":
+        return "manual", ""
+    m_log = re.match(r"^(\d{2})_(\d{2})___\d{2}_\d{2}_\d{2}", ls)
+    if m_log and not nid.startswith("v_"):
+        return "log", f"{m_log.group(1)}-{m_log.group(2)}"
+    m_vis = re.search(r"visual_(\d{2})_(\d{2})", ls)
+    if m_vis or nid.startswith("v_") or ls.startswith("visual"):
+        date_str = f"{m_vis.group(1)}-{m_vis.group(2)}" if m_vis else ""
+        return "visual", date_str
+    m_any = re.search(r"(\d{2})[_-](\d{2})", ls)
+    return "log", (f"{m_any.group(1)}-{m_any.group(2)}" if m_any else "")
+
+
+def _note_freshness_key(nid_str: str, note: dict) -> tuple:
+    """
+    同好友助战笔记新旧排序键（越大越优先保留）：
+    日志真值 (2) > 手动确认 (1) > 视觉扫描缓存 (0)；同级别按 MM_DD_HH_MM_SS 与评分排序。
+    """
+    ls = str(note.get("last_seen") or "").strip()
+    origin, _ = classify_note_origin(nid_str, ls)
+    prio = 2 if origin == "log" else (1 if origin == "manual" else 0)
+    ts_key = ""
+    m_log = re.match(r"^(\d{2})_(\d{2})___(\d{2})_(\d{2})_(\d{2})", ls)
+    if m_log:
+        ts_key = "".join(m_log.groups())
+    else:
+        m_vis = re.search(r"visual_(\d{2})_(\d{2})_(\d{2})_(\d{2})", ls)
+        if m_vis:
+            ts_key = "".join(m_vis.groups()) + "00"
+        else:
+            ts_key = ls
+    return (prio, ts_key, int(note.get("score") or 0), str(nid_str))
+
+
+def archive_note(note_id: str, bucket: str = "auto") -> dict:
+    """
+    将指定笔记标记为已归档（已分解或好友已换下），写入 config/note_overrides.json
+    并立即从 data/note_pool.json 移除，同时返回被移除的记录以便前端撤销提示。
+    """
+    nid = str(note_id or "").strip()
+    if not nid:
+        return {"ok": False, "error": "缺少 note_id"}
+
+    with _CACHE_LOCK:
+        pool: dict = {}
+        if os.path.exists(NOTE_POOL_CACHE_FILE):
+            try:
+                with open(NOTE_POOL_CACHE_FILE, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    pool = loaded
+            except Exception:
+                pool = {}
+
+        own_notes = pool.get("own_notes") if isinstance(pool.get("own_notes"), dict) else {}
+        bor_notes = pool.get("borrowed_notes") if isinstance(pool.get("borrowed_notes"), dict) else {}
+
+        resolved_bucket = bucket
+        if resolved_bucket not in ("own", "borrow"):
+            if nid in bor_notes or nid.startswith("v_borrow_"):
+                resolved_bucket = "borrow"
+            else:
+                resolved_bucket = "own"
+
+        removed_note = None
+        if nid in own_notes:
+            removed_note = own_notes.pop(nid)
+        if nid in bor_notes:
+            removed_note = bor_notes.pop(nid)
+
+        raw_ov = _load_note_overrides_raw()
+        target_key = "archived_borrow_note_ids" if resolved_bucket == "borrow" else "archived_own_note_ids"
+        if nid not in raw_ov[target_key]:
+            raw_ov[target_key].append(nid)
+        if isinstance(removed_note, dict):
+            snaps = raw_ov.setdefault("archived_snapshots", {})
+            snaps[nid] = {"bucket": resolved_bucket, "note": dict(removed_note)}
+            # 最多保留最近 60 条快照，避免配置文件无限膨胀
+            if len(snaps) > 60:
+                for old_k in list(snaps.keys())[:-60]:
+                    snaps.pop(old_k, None)
+        if NOTE_OVERRIDES_FILE:
+            _atomic_write_json(NOTE_OVERRIDES_FILE, raw_ov)
+
+        if pool:
+            arch_list = sorted(set(str(x) for x in (pool.get("archived_ids") or [])) | {nid})
+            pool["own_notes"] = own_notes
+            pool["borrowed_notes"] = bor_notes
+            pool["archived_ids"] = arch_list
+            try:
+                _atomic_write_json(NOTE_POOL_CACHE_FILE, pool)
+            except Exception:
+                pass
+
+        return {
+            "ok": True,
+            "note_id": nid,
+            "bucket": resolved_bucket,
+            "removed": removed_note,
+        }
+
+
+def unarchive_note(
+    note_id: str,
+    chars: Optional[dict] = None,
+    entries_catalog: Optional[dict] = None,
+    docs_dir: Optional[str] = None,
+    log_dir: Optional[str] = None,
+) -> dict:
+    """
+    撤销指定笔记的归档状态（从 config/note_overrides.json 与 note_pool.json 的 archived_ids 移除），
+    优先使用归档快照无损恢复（不清空已被游戏滚动清理的历史旧日志缓存），再增量同步笔记池。
+    """
+    nid = str(note_id or "").strip()
+    if not nid:
+        return {"ok": False, "error": "缺少 note_id"}
+
+    restored_from_snapshot = False
+    with _CACHE_LOCK:
+        raw_ov = _load_note_overrides_raw()
+        changed = False
+        for key in ("archived_own_note_ids", "archived_borrow_note_ids"):
+            before = len(raw_ov[key])
+            raw_ov[key] = [x for x in raw_ov[key] if str(x).strip() != nid]
+            if len(raw_ov[key]) != before:
+                changed = True
+        snaps = raw_ov.get("archived_snapshots") or {}
+        snap_entry = snaps.pop(nid, None) if isinstance(snaps, dict) else None
+        if snap_entry is not None:
+            changed = True
+        if changed and NOTE_OVERRIDES_FILE:
+            _atomic_write_json(NOTE_OVERRIDES_FILE, raw_ov)
+
+        if os.path.exists(NOTE_POOL_CACHE_FILE):
+            try:
+                with open(NOTE_POOL_CACHE_FILE, "r", encoding="utf-8") as f:
+                    pool = json.load(f)
+                if isinstance(pool, dict):
+                    if isinstance(pool.get("archived_ids"), list):
+                        pool["archived_ids"] = [x for x in pool["archived_ids"] if str(x).strip() != nid]
+                    if isinstance(snap_entry, dict) and isinstance(snap_entry.get("note"), dict):
+                        target_dict_key = "borrowed_notes" if snap_entry.get("bucket") == "borrow" else "own_notes"
+                        target_dict = pool.setdefault(target_dict_key, {})
+                        if isinstance(target_dict, dict):
+                            target_dict[nid] = dict(snap_entry["note"])
+                            restored_from_snapshot = True
+                    _atomic_write_json(NOTE_POOL_CACHE_FILE, pool)
+            except Exception:
+                pass
+
+    if chars is None or entries_catalog is None:
+        chars, _, _, entries_catalog = load_static_db()
+    # 视觉缓存或有快照时使用增量同步即可，绝不 force_rescan 清空已滚删旧日志里的历史真值
+    need_rescan = (not restored_from_snapshot) and (not nid.startswith("v_"))
+    sync_note_and_actor_pool(
+        chars,
+        entries_catalog,
+        force_rescan=need_rescan,
+        docs_dir=docs_dir,
+        log_dir=log_dir,
+    )
+    return {"ok": True, "note_id": nid}
 
 
 def _resolve_active_game_dirs(
@@ -462,7 +655,7 @@ def sync_note_and_actor_pool(
                         **parsed,
                     }
 
-        # 确保借用笔记不混入自备笔记，且剔除已归档/已合成的旧笔记及被同一好友新助战覆盖的旧助战
+        # 先剔除已归档/已合成的旧日志笔记，避免已归档远古记录干扰视觉缓存匹配与 gt_friends 判定
         for nid_str in list(own_notes.keys()):
             if nid_str in borrowed_notes or nid_str in archived_ids:
                 del own_notes[nid_str]
@@ -470,21 +663,30 @@ def sync_note_and_actor_pool(
             if nid_str in archived_ids:
                 del borrowed_notes[nid_str]
 
-        # 同一好友若有更新的助战笔记，自动淘汰该好友的旧助战记录
+        # 叠加通过游戏画面视觉扫描 (data/note_visual_cache.json) 捕获的自备与好友借用笔记，
+        # 再统一做归档过滤与同好友淘汰，确保日志真值绝对压制同好友的旧视觉缓存，不会借尸还魂。
+        _apply_visual_cache_to_pool(own_notes, borrowed_notes, chars, archived_ids=archived_ids)
+
+        # 二次兜底：确保借用笔记不混入自备笔记，且剔除任何已归档 ID
+        for nid_str in list(own_notes.keys()):
+            if nid_str in borrowed_notes or nid_str in archived_ids:
+                del own_notes[nid_str]
+        for nid_str in list(borrowed_notes.keys()):
+            if nid_str in archived_ids:
+                del borrowed_notes[nid_str]
+
+        # 同一好友若有更新的助战笔记（日志真值优先于旧视觉缓存），自动淘汰该好友的旧助战记录
         by_friend = {}
         for nid_str, nb in borrowed_notes.items():
-            fr = nb.get("friend", "")
+            fr = str(nb.get("friend") or "").strip()
             if not fr or fr == "好友助战":
                 continue
-            by_friend.setdefault(fr, []).append((nb.get("last_seen", ""), nid_str))
+            by_friend.setdefault(fr, []).append((_note_freshness_key(nid_str, nb), nid_str))
         for fr, items in by_friend.items():
             if len(items) > 1:
                 items.sort()
                 for _, old_nid in items[:-1]:
                     borrowed_notes.pop(old_nid, None)
-
-        # 叠加通过游戏画面视觉扫描 (data/note_visual_cache.json) 捕获的最新自备与好友借用笔记
-        _apply_visual_cache_to_pool(own_notes, borrowed_notes, chars)
 
         result = {
             "owned_actors": sorted(owned_set),
@@ -564,8 +766,14 @@ def _note_stat_fingerprint(n: dict) -> tuple:
     return (sc, sb, cb)
 
 
-def _apply_visual_cache_to_pool(own_notes: dict, borrowed_notes: dict, chars: dict) -> None:
+def _apply_visual_cache_to_pool(
+    own_notes: dict,
+    borrowed_notes: dict,
+    chars: dict,
+    archived_ids: Optional[set[str]] = None,
+) -> None:
     vcache = _load_visual_cache()
+    arch_ids = set(str(x) for x in (archived_ids or set()))
     arch_keys = set(vcache.get("archived_own_keys") or [])
     if arch_keys:
         for nid_str, n in list(own_notes.items()):
@@ -573,11 +781,15 @@ def _apply_visual_cache_to_pool(own_notes: dict, borrowed_notes: dict, chars: di
             if key in arch_keys or nid_str in arch_keys:
                 own_notes.pop(nid_str, None)
 
-    for vkey, vn in (vcache.get("own_notes") or {}).items():
+    for vkey, vn_raw in (vcache.get("own_notes") or {}).items():
+        vn = dict(vn_raw)
         aid = int(vn.get("actor_id", 0))
         score = int(vn.get("score", 0))
         # 自动过滤 <250 分的低阶蓝/绿/紫过渡笔记
         if not aid or score < 250:
+            continue
+        cand_nid = str(vn.get("note_id") or f"v_own_{aid}_{score}")
+        if cand_nid in arch_ids or str(vkey) in arch_ids or f"{aid}:{score}" in arch_keys:
             continue
         # 强制按分数段校准品阶，防止旧缓存中紫卡被误标为 7 阶彩
         vn["rank"] = 7 if score >= 510 else (6 if score >= 340 else 5)
@@ -604,15 +816,18 @@ def _apply_visual_cache_to_pool(own_notes: dict, borrowed_notes: dict, chars: di
         if matched_nid:
             own_notes[matched_nid] = _merge_note_details(own_notes[matched_nid], vn)
         else:
-            nid_str = str(vn.get("note_id") or f"v_own_{aid}_{score}")
-            vn["note_id"] = nid_str
-            own_notes[nid_str] = vn
+            vn["note_id"] = cand_nid
+            own_notes[cand_nid] = vn
 
-    for vkey, vn in (vcache.get("borrowed_notes") or {}).items():
+    for vkey, vn_raw in (vcache.get("borrowed_notes") or {}).items():
+        vn = dict(vn_raw)
         aid = int(vn.get("actor_id", 0))
         score = int(vn.get("score", 0))
         friend = str(vn.get("friend") or "").strip()
         if not aid or score < 250 or not friend or friend in ("好友助战", "好友", "助战", "协会", "COACH"):
+            continue
+        cand_nid = str(vn.get("note_id") or f"v_borrow_{friend}_{aid}_{score}")
+        if cand_nid in arch_ids or str(vkey) in arch_ids:
             continue
         vn["rank"] = 7 if score >= 510 else (6 if score >= 340 else 5)
         matched_nid = None
@@ -634,9 +849,8 @@ def _apply_visual_cache_to_pool(own_notes: dict, borrowed_notes: dict, chars: di
         if matched_nid:
             borrowed_notes[matched_nid] = _merge_note_details(borrowed_notes[matched_nid], vn)
         else:
-            nid_str = str(vn.get("note_id") or f"v_borrow_{friend}_{aid}_{score}")
-            vn["note_id"] = nid_str
-            borrowed_notes[nid_str] = vn
+            vn["note_id"] = cand_nid
+            borrowed_notes[cand_nid] = vn
 
 
 CARD_AVATAR_DIR = os.path.join(BASE_DIR, "data", "hoopgirls", "card_avatars")
