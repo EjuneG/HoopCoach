@@ -2475,8 +2475,20 @@ details.fold-block summary:hover {
   color: var(--text-dim);
 }
 
+.plan-doc-shell {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.plan-doc-shell.has-rail {
+  grid-template-columns: minmax(0, 1fr) 176px;
+}
+
 .plan-doc-panel {
   padding: 20px 24px;
+  min-width: 0;
 }
 
 .plan-doc-head {
@@ -2495,18 +2507,45 @@ details.fold-block summary:hover {
   gap: 8px;
 }
 
+.plan-chars-rail {
+  position: sticky;
+  top: 76px;
+  max-height: calc(100vh - 96px);
+  padding: 12px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+}
+
+.plan-chars-rail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 0 2px 8px;
+  border-bottom: 1.5px solid var(--border);
+}
+
+.plan-chars-rail-title {
+  font-size: 12px;
+  font-weight: 800;
+  color: var(--text);
+  letter-spacing: 0.2px;
+}
+
 .plan-chars-bar {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
+  flex-direction: column;
+  gap: 7px;
 }
 
 .plan-char-chip {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 10px 4px 4px;
+  gap: 7px;
+  width: 100%;
+  padding: 5px 9px 5px 5px;
   border-radius: 999px;
   border: 1.5px solid var(--border-strong);
   background: var(--surface-3);
@@ -2514,26 +2553,56 @@ details.fold-block summary:hover {
   font-size: 12px;
   font-weight: 700;
   cursor: pointer;
-  transition: border-color 0.14s, background 0.14s;
+  text-align: left;
+  transition: border-color 0.14s, background 0.14s, transform 0.12s;
 }
 
 .plan-char-chip:hover {
   border-color: var(--accent);
   background: var(--accent-soft);
+  transform: translateX(-2px);
 }
 
 .plan-char-chip img {
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   border-radius: 50%;
   object-fit: cover;
+  flex-shrink: 0;
   border: 1px solid var(--border-strong);
+}
+
+.plan-char-chip .chip-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .plan-char-chip .chip-pos {
   font-size: 11px;
   color: var(--text-muted);
   font-weight: 600;
+  flex-shrink: 0;
+}
+
+@media (max-width: 1180px) {
+  .plan-doc-shell.has-rail {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .plan-chars-rail {
+    order: -1;
+    position: static;
+    max-height: none;
+  }
+  .plan-chars-bar {
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+  .plan-char-chip {
+    width: auto;
+  }
 }
 
 /* Markdown 正文渲染 */

@@ -24,3 +24,4 @@ worker/.wrangler/
 *.log
 *.tmp
 docs/*_plan.md
+screenshots/
