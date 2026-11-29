@@ -614,7 +614,22 @@ class TestV010EVCore(unittest.TestCase):
         badge_fri = lc.extract_weekday_shop_badge(st_fri, scored_fri)
         self.assertIn("保下训望月", badge_fri, f"周五训完剩40体未提示保望月买药: {badge_fri}")
 
-        # 5) 无必买项时，独立商店微窗仍常驻显示「商店｜暂无必买」(style="muted")
+        # 5) 复现第5周周五 (ER=33) 百目鬼+望月阵容：下周一R36许愿+40体在周六加训之后，不可阻断周五买药保周六加训望月被动
+        st_er33 = _make_base_state(exp_round=33, round_no=26, ps=76, gold=180)
+        st_er33["main_char_id"] = 1013  # 百目鬼
+        st_er33["teammate_char_ids"] = [1046, 1012, 1007, 1030]
+        st_er33["char_talents"] = {1012: {101201: 7}}  # 望月 55 体线
+        st_er33["store_items"] = [
+            {"id": 1001, "num": 1, "price": 30},
+            {"id": 1162, "num": 1, "price": 40},
+        ]
+        cmd_er33 = _make_cmd(4, {104: 48, 102: 14}, mate_ids=[1046], mate_count=1, fail_rate=0, ps=-32)
+        scored_er33 = lc.score_training_turn(st_er33, [cmd_er33], self.strategy)
+        self.assertEqual(lc.get_upcoming_schedule_context(st_er33)["weekday_next_turn_heal"], 0)
+        badge_er33 = lc.extract_weekday_shop_badge(st_er33, scored_er33)
+        self.assertIn("保下训望月", badge_er33, f"第5周周五百目鬼+望月训完剩44体未提示买药: {badge_er33}")
+
+        # 6) 无必买项时，独立商店微窗仍常驻显示「商店｜暂无必买」(style="muted")
         st_idle = _make_base_state(exp_round=2, round_no=2, ps=100, gold=120)
         st_idle["store_items"] = [{"id": 1002, "num": 1, "price": 50}]
         specs_idle_01, _ = hb.build_badges_for_mode("ycjm01", st_idle, last_turn_scored=scored)

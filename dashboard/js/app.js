@@ -3153,33 +3153,41 @@
     });
 
     const cur = plans.find((p) => p.id === state.selectedPlanId) || plans[0];
-    const charsHtml = (cur.related_chars || []).length
+    const hasChars = (cur.related_chars || []).length > 0;
+    const charsRailHtml = hasChars
       ? `
-        <div class="plan-chars-bar">
-          <span class="panel-sub">快捷直达配装器：</span>
-          ${cur.related_chars.map((c) => `
-            <button type="button" class="plan-char-chip" data-jump-char="${c.char_id}">
-              ${c.head_url ? `<img src="${esc(c.head_url)}" alt="${esc(c.name)}" />` : ""}
-              <span>${esc(c.name)}</span>
-              <span class="chip-pos">${esc(c.position)}</span>
-            </button>
-          `).join("")}
-        </div>
+        <aside class="panel plan-chars-rail" aria-label="快捷直达配装器">
+          <div class="plan-chars-rail-head">
+            <span class="plan-chars-rail-title">快捷直达配装器</span>
+            <span class="panel-sub">${cur.related_chars.length} 位</span>
+          </div>
+          <div class="plan-chars-bar">
+            ${cur.related_chars.map((c) => `
+              <button type="button" class="plan-char-chip" data-jump-char="${c.char_id}" title="直达 ${esc(c.name)} 配装器">
+                ${c.head_url ? `<img src="${esc(c.head_url)}" alt="${esc(c.name)}" />` : ""}
+                <span class="chip-name">${esc(c.name)}</span>
+                <span class="chip-pos">${esc(c.position)}</span>
+              </button>
+            `).join("")}
+          </div>
+        </aside>
       `
       : "";
 
     detailEl.innerHTML = `
-      <article class="panel plan-doc-panel">
-        <div class="plan-doc-head">
-          <div class="plan-doc-badges">
-            <span class="badge ${cur.kind === "plan" ? "badge-accent" : "badge-gold"}">${esc(cur.tag)}</span>
-            <span class="badge badge-green">${esc(cur.status)}</span>
-            <span class="panel-sub">文件：<code>${esc(cur.rel_path)}</code> · 更新：${esc(cur.updated_at)}</span>
+      <div class="plan-doc-shell ${hasChars ? "has-rail" : ""}">
+        <article class="panel plan-doc-panel">
+          <div class="plan-doc-head">
+            <div class="plan-doc-badges">
+              <span class="badge ${cur.kind === "plan" ? "badge-accent" : "badge-gold"}">${esc(cur.tag)}</span>
+              <span class="badge badge-green">${esc(cur.status)}</span>
+              <span class="panel-sub">文件：<code>${esc(cur.rel_path)}</code> · 更新：${esc(cur.updated_at)}</span>
+            </div>
           </div>
-          ${charsHtml}
-        </div>
-        <div class="md-body">${renderMarkdown(cur.markdown)}</div>
-      </article>
+          <div class="md-body">${renderMarkdown(cur.markdown)}</div>
+        </article>
+        ${charsRailHtml}
+      </div>
     `;
 
     detailEl.querySelectorAll("[data-jump-char]").forEach((btn) => {
