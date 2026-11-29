@@ -5,7 +5,8 @@
  * 1. `POST /` | `POST /api/feedback`：客户端免登一键提交脱敏 Bug / 改进建议，自动创建 GitHub Issue；
  * 2. `GET /manifest.json`：边缘缓存加速转发 GitHub Release `manifest.json`，顺带按当日盐值哈希记录客户端去重日活（不存 IP、零客户端 ID）；
  * 3. `POST /pv`：官网零 Cookie 访客与下载点击计数（仅记录当日不可逆哈希与来源域名，不存 IP）；
- * 4. `GET /stats`：仅作者凭 `STATS_KEY` 查询的聚合报表接口（软件 DAU/版本分布 + 官网 UV/PV/下载点击/来源）。
+ * 4. `GET /stats`：仅作者凭 `STATS_KEY` 查询的聚合报表接口（软件 DAU/版本分布 + 官网 UV/PV/下载点击/来源）；
+ * 5. `GET/PUT /api/sync`：零知识端到端加密多端云漫游盲存接口（128 KB 上限、IP 限流与版本号乐观锁）。
  *
  * 需要在 Cloudflare Worker -> Settings -> Variables and Secrets 中配置：
  * - GITHUB_TOKEN (Secret): Fine-grained PAT，仅授予目标仓库 Issues: Read and write 权限
@@ -18,12 +19,18 @@
 
 const MAX_PAYLOAD_BYTES = 120 * 1024;
 const MAX_PV_BYTES = 2 * 1024;
+const MAX_SYNC_PAYLOAD_BYTES = 128 * 1024;
+const MAX_SYNC_BODY_BYTES = 144 * 1024;
 const MAX_BODY_CHARS = 58000;
 const RATE_WINDOW_MS = 60 * 1000;
 const RATE_MAX_REQ = 5;
 const PV_RATE_MAX_REQ = 30;
+const SYNC_RATE_MAX_REQ = 30;
 const MANIFEST_CACHE_TTL_SEC = 180;
 const VISITOR_RETENTION_DAYS = 90;
+
+const SLOT_ID_RE = /^[0-9a-f]{64}$/;
+const BASE64_RE = /^[A-Za-z0-9+/=_-]+$/;
 
 const DEFAULT_SITE_ORIGINS = [
   "https://ejuneg.github.io",
@@ -31,6 +38,7 @@ const DEFAULT_SITE_ORIGINS = [
 
 const ipBuckets = new Map();
 const pvIpBuckets = new Map();
+const syncIpBuckets = new Map();
 
 const CATEGORY_META = {
   bug: { prefix: "[Bug]", label: "🐛 Bug 反馈", ghLabels: ["bug", "from-app"] },
@@ -42,7 +50,7 @@ const CATEGORY_META = {
 function corsHeaders() {
   return {
     "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type, X-App-Key, X-Stats-Key, Authorization",
   };
 }
@@ -622,6 +630,215 @@ async function createGitHubIssue(env, { title, body, labels }) {
   };
 }
 
+export function isValidSlotId(slot) {
+  return typeof slot === "string" && SLOT_ID_RE.test(slot);
+}
+
+export function resetSyncRateLimits() {
+  syncIpBuckets.clear();
+}
+
+async function fetchSyncSlotRow(db, slotId) {
+  return db
+    .prepare("SELECT slot_id, version, payload_b64, size_bytes, updated_at FROM sync_slots WHERE slot_id = ?1")
+    .bind(slotId)
+    .first();
+}
+
+async function handleSyncGetRequest(request, env) {
+  const noStore = { "Cache-Control": "no-store" };
+  const clientIp = getClientIp(request);
+  if (!checkRateLimitBucket(syncIpBuckets, clientIp, SYNC_RATE_MAX_REQ)) {
+    return jsonResp({ ok: false, error: "rate_limited" }, 429, noStore);
+  }
+  if (!env || !env.STATS_DB) {
+    return jsonResp({ ok: false, error: "sync_storage_unavailable" }, 503, noStore);
+  }
+
+  const url = new URL(request.url);
+  const slotId = (url.searchParams.get("slot") || "").trim();
+  if (!isValidSlotId(slotId)) {
+    return jsonResp({ ok: false, error: "invalid_slot_id" }, 400, noStore);
+  }
+
+  try {
+    const row = await fetchSyncSlotRow(env.STATS_DB, slotId);
+    if (!row) {
+      return jsonResp({ ok: true, exists: false, version: 0 }, 404, noStore);
+    }
+    return jsonResp(
+      {
+        ok: true,
+        exists: true,
+        version: Number(row.version || 0),
+        payload_b64: String(row.payload_b64 || ""),
+        updated_at: String(row.updated_at || ""),
+      },
+      200,
+      noStore
+    );
+  } catch {
+    return jsonResp({ ok: false, error: "sync_storage_error" }, 500, noStore);
+  }
+}
+
+async function handleSyncPutRequest(request, env) {
+  const noStore = { "Cache-Control": "no-store" };
+  const clientIp = getClientIp(request);
+  if (!checkRateLimitBucket(syncIpBuckets, clientIp, SYNC_RATE_MAX_REQ)) {
+    return jsonResp({ ok: false, error: "rate_limited" }, 429, noStore);
+  }
+  if (!env || !env.STATS_DB) {
+    return jsonResp({ ok: false, error: "sync_storage_unavailable" }, 503, noStore);
+  }
+
+  const contentLen = Number(request.headers.get("Content-Length") || "0");
+  if (Number.isFinite(contentLen) && contentLen > MAX_SYNC_BODY_BYTES) {
+    return jsonResp(
+      { ok: false, error: "payload_too_large", max_bytes: MAX_SYNC_PAYLOAD_BYTES },
+      413,
+      noStore
+    );
+  }
+
+  let rawText = "";
+  try {
+    rawText = await request.text();
+  } catch {
+    return jsonResp({ ok: false, error: "invalid_body" }, 400, noStore);
+  }
+  if (new TextEncoder().encode(rawText).byteLength > MAX_SYNC_BODY_BYTES) {
+    return jsonResp(
+      { ok: false, error: "payload_too_large", max_bytes: MAX_SYNC_PAYLOAD_BYTES },
+      413,
+      noStore
+    );
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(rawText);
+  } catch {
+    return jsonResp({ ok: false, error: "invalid_json" }, 400, noStore);
+  }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return jsonResp({ ok: false, error: "invalid_json" }, 400, noStore);
+  }
+
+  const slotId = typeof payload.slot_id === "string" ? payload.slot_id.trim() : "";
+  if (!isValidSlotId(slotId)) {
+    return jsonResp({ ok: false, error: "invalid_slot_id" }, 400, noStore);
+  }
+
+  const baseVersion = payload.base_version;
+  if (typeof baseVersion !== "number" || !Number.isInteger(baseVersion) || baseVersion < 0) {
+    return jsonResp({ ok: false, error: "invalid_base_version" }, 400, noStore);
+  }
+
+  const payloadB64 = typeof payload.payload_b64 === "string" ? payload.payload_b64.trim() : "";
+  if (!payloadB64) {
+    return jsonResp({ ok: false, error: "invalid_payload_b64" }, 400, noStore);
+  }
+  const sizeBytes = new TextEncoder().encode(payloadB64).byteLength;
+  if (sizeBytes > MAX_SYNC_PAYLOAD_BYTES) {
+    return jsonResp(
+      { ok: false, error: "payload_too_large", max_bytes: MAX_SYNC_PAYLOAD_BYTES },
+      413,
+      noStore
+    );
+  }
+  if (!BASE64_RE.test(payloadB64)) {
+    return jsonResp({ ok: false, error: "invalid_payload_b64" }, 400, noStore);
+  }
+
+  const updatedAt = new Date().toISOString();
+
+  try {
+    if (baseVersion === 0) {
+      try {
+        await env.STATS_DB.prepare(
+          "INSERT INTO sync_slots (slot_id, version, payload_b64, size_bytes, updated_at) VALUES (?1, 1, ?2, ?3, ?4)"
+        )
+          .bind(slotId, payloadB64, sizeBytes, updatedAt)
+          .run();
+        return jsonResp(
+          {
+            ok: true,
+            version: 1,
+            size_bytes: sizeBytes,
+            updated_at: updatedAt,
+          },
+          200,
+          noStore
+        );
+      } catch {
+        const cur = await fetchSyncSlotRow(env.STATS_DB, slotId);
+        if (cur) {
+          return jsonResp(
+            {
+              ok: false,
+              error: "version_conflict",
+              version: Number(cur.version || 0),
+              payload_b64: String(cur.payload_b64 || ""),
+              updated_at: String(cur.updated_at || ""),
+            },
+            409,
+            noStore
+          );
+        }
+        return jsonResp({ ok: false, error: "sync_storage_error" }, 500, noStore);
+      }
+    }
+
+    const updateRes = await env.STATS_DB.prepare(
+      "UPDATE sync_slots SET version = version + 1, payload_b64 = ?1, size_bytes = ?2, updated_at = ?3 WHERE slot_id = ?4 AND version = ?5"
+    )
+      .bind(payloadB64, sizeBytes, updatedAt, slotId, baseVersion)
+      .run();
+    const changes = Number(updateRes?.meta?.changes ?? updateRes?.changes ?? 0);
+    if (changes > 0) {
+      return jsonResp(
+        {
+          ok: true,
+          version: baseVersion + 1,
+          size_bytes: sizeBytes,
+          updated_at: updatedAt,
+        },
+        200,
+        noStore
+      );
+    }
+
+    const cur = await fetchSyncSlotRow(env.STATS_DB, slotId);
+    if (cur) {
+      return jsonResp(
+        {
+          ok: false,
+          error: "version_conflict",
+          version: Number(cur.version || 0),
+          payload_b64: String(cur.payload_b64 || ""),
+          updated_at: String(cur.updated_at || ""),
+        },
+        409,
+        noStore
+      );
+    }
+    return jsonResp(
+      {
+        ok: false,
+        error: "version_conflict",
+        version: 0,
+        payload_b64: "",
+        updated_at: "",
+      },
+      409,
+      noStore
+    );
+  } catch {
+    return jsonResp({ ok: false, error: "sync_storage_error" }, 500, noStore);
+  }
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -641,6 +858,7 @@ export default {
         stats_db_configured: Boolean(env.STATS_DB),
         stats_key_configured: Boolean((env.STATS_KEY || "").trim()),
         manifest_proxy: true,
+        sync_enabled: Boolean(env.STATS_DB),
       });
     }
 
@@ -654,6 +872,16 @@ export default {
 
     if (request.method === "GET" && path === "/stats") {
       return handleStatsRequest(request, env, ctx);
+    }
+
+    if (path === "/api/sync") {
+      if (request.method === "GET") {
+        return handleSyncGetRequest(request, env);
+      }
+      if (request.method === "PUT") {
+        return handleSyncPutRequest(request, env);
+      }
+      return jsonResp({ ok: false, error: "Method Not Allowed" }, 405);
     }
 
     if (request.method !== "POST" || (path !== "/" && path !== "/api/feedback")) {

@@ -22,6 +22,7 @@ LQSNCoach — 开局笔记最优配对参谋 & 种马养成循环规划器 (Note
 
 import argparse
 import glob
+import hashlib
 import html
 import json
 import os
@@ -30,7 +31,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Optional
+from typing import Iterable, Optional
 
 _SRC_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SRC_DIR not in sys.path:
@@ -514,17 +515,30 @@ def sync_note_and_actor_pool(
         archived_ids = set(str(x) for x in cached.get("archived_ids", [])) | override_archived
         scanned_logs = {} if force_rescan else dict(cached.get("scanned_logs") or {})
         owned_set = set() if force_rescan else set(int(x) for x in cached.get("owned_actors", []) if int(x) in chars)
-        # 仅从缓存加载非视觉临时键 (非 v_ 开头) 的日志真值笔记，避免旧的误识视觉键残留污染
+        # 仅从缓存加载日志真值笔记与 P1-B 纯本地视觉笔记（保留后者以便后续日志实锤时原地升格，绝不保留旧版遗留脏键）
         own_notes = {} if force_rescan else {
             str(k): v
             for k, v in cached.get("own_notes", {}).items()
-            if str(k) not in archived_ids and not str(k).startswith("v_")
+            if str(k) not in archived_ids
+            and (not str(k).startswith("v_") or _is_p1b_visual_note(v))
         }
         borrowed_notes = {} if force_rescan else {
             str(k): v
             for k, v in cached.get("borrowed_notes", {}).items()
-            if str(k) not in archived_ids and not str(k).startswith("v_")
+            if str(k) not in archived_ids
+            and (not str(k).startswith("v_") or _is_p1b_visual_note(v))
         }
+        bucket_sweeps = dict(cached.get("bucket_sweeps") or {}) if isinstance(cached.get("bucket_sweeps"), dict) else {}
+        nickname_bindings = (
+            dict(cached.get("nickname_bindings") or {})
+            if isinstance(cached.get("nickname_bindings"), dict)
+            else {}
+        )
+        soft_archived_borrowed = (
+            dict(cached.get("soft_archived_borrowed") or {})
+            if isinstance(cached.get("soft_archived_borrowed"), dict)
+            else {}
+        )
         for k, v in manual_borrows.items():
             if k not in archived_ids and k not in borrowed_notes:
                 borrowed_notes[k] = dict(v)
@@ -623,13 +637,34 @@ def sync_note_and_actor_pool(
             for log_name, log_sig, log_mtime, t in reversed(selected_logs):
                 scanned_logs[log_name] = log_sig
 
+                # 重扫同一份进行中日志时，先移除该日志旧脏标并按标记最后出现行的真实 `[MM-DD HH:MM:SS]` 时间戳重写，防止文件追加漂移
+                dirty_events = [ev for ev in dirty_events if str(ev.get("log") or "") != log_name]
                 for mk, mlbl in note_dirty_markers:
-                    if mk in t:
+                    last_idx = t.rfind(mk)
+                    if last_idx != -1:
+                        line_start = t.rfind("\n", 0, last_idx) + 1
+                        line_end = t.find("\n", last_idx)
+                        ev_line = t[line_start : (line_end if line_end != -1 else len(t))]
+                        ev_ts = log_mtime
+                        tm_m = re.match(r"^\ufeff?\[(\d{2})-(\d{2})\s+(\d{2}):(\d{2}):(\d{2})\]", ev_line)
+                        if tm_m:
+                            try:
+                                mon, day, hh, mm, ss = (int(x) for x in tm_m.groups())
+                                ref_tm = time.localtime(log_mtime)
+                                yr = ref_tm.tm_year
+                                cand = time.mktime((yr, mon, day, hh, mm, ss, 0, 0, -1))
+                                if cand > log_mtime + 86400.0:
+                                    cand = time.mktime((yr - 1, mon, day, hh, mm, ss, 0, 0, -1))
+                                elif cand < log_mtime - 300 * 86400.0:
+                                    cand = time.mktime((yr + 1, mon, day, hh, mm, ss, 0, 0, -1))
+                                ev_ts = float(cand)
+                            except Exception:
+                                ev_ts = log_mtime
                         dirty_events.append({
                             "event": mk,
                             "label": mlbl,
                             "log": log_name,
-                            "mtime": round(log_mtime, 3),
+                            "mtime": round(ev_ts, 3),
                         })
 
                 # 玩家在开局选人界面点选过的角色必为已拥有角色
@@ -697,6 +732,10 @@ def sync_note_and_actor_pool(
             if nid_str in archived_ids:
                 del borrowed_notes[nid_str]
 
+        # 原地升格（Promotion）：当日志捕获真实 note_id 且物理指纹命中 P1-B 临时视觉键 v_own_* / v_borrow_* 时，
+        # 无损合并保留来源/视觉元数据并删除临时 v_ 键，永不克隆分身
+        promote_visual_notes_in_pool(own_notes, borrowed_notes, nickname_bindings=nickname_bindings)
+
         # 叠加通过游戏画面视觉扫描 (data/note_visual_cache.json) 捕获的自备与好友借用笔记，
         # 再统一做归档过滤与同好友淘汰，确保日志真值绝对压制同好友的旧视觉缓存，不会借尸还魂。
         _apply_visual_cache_to_pool(own_notes, borrowed_notes, chars, archived_ids=archived_ids)
@@ -744,7 +783,11 @@ def sync_note_and_actor_pool(
             "scanned_logs": scanned_logs,
             "dirty_events": dirty_sorted,
             "last_authoritative_sweep_mtime": float(cached.get("last_authoritative_sweep_mtime") or 0.0),
+            "bucket_sweeps": bucket_sweeps,
+            "nickname_bindings": nickname_bindings,
+            "soft_archived_borrowed": soft_archived_borrowed,
         }
+        result["freshness"] = compute_note_freshness(result)
         try:
             _atomic_write_json(NOTE_POOL_CACHE_FILE, result)
         except Exception:
@@ -900,6 +943,921 @@ def _apply_visual_cache_to_pool(
         else:
             vn["note_id"] = cand_nid
             borrowed_notes[cand_nid] = vn
+
+
+# ── P1-B 三层真值视觉融合、原地升格 (Promotion) 与三桶新鲜度查询 ──
+
+VISUAL_SCAN_SOURCES = frozenset({"visual_front", "visual_detail", "visual_scan"})
+PRECISION_LAYER_RANK: dict[str, int] = {
+    "visual_front": 1,
+    "visual_detail": 2,
+    "manual": 2,
+    "log_gt": 3,
+}
+_NICK_FP_PATTERN = re.compile(r"^v_nick_[0-9a-f]{8,32}$")
+
+
+def _is_p1b_visual_note(note: object) -> bool:
+    return isinstance(note, dict) and str(note.get("source") or "") in VISUAL_SCAN_SOURCES
+
+
+def _is_nickname_fp(name: str) -> bool:
+    return bool(_NICK_FP_PATTERN.match(str(name or "").strip()))
+
+
+def compute_note_physical_fingerprint(note: dict) -> tuple:
+    """
+    计算笔记的标准物理指纹：(actor_id, score, sorted(stat_bonuses), sorted(cap_bonuses))。
+    用于 P1-B 视觉临时笔记与 Layer 1 日志真值笔记之间的精确原地升格（Promotion）与防分身去重。
+    """
+    aid = int(note.get("actor_id") or 0)
+    score = int(note.get("score") or 0)
+    sb = tuple(
+        sorted(
+            (int(k), int(v))
+            for k, v in (note.get("stat_bonuses") or {}).items()
+            if str(k).isdigit() and int(v) > 0
+        )
+    )
+    cb = tuple(
+        sorted(
+            (int(k), int(v))
+            for k, v in (note.get("cap_bonuses") or {}).items()
+            if str(k).isdigit() and int(v) > 0
+        )
+    )
+    return (aid, score, sb, cb)
+
+
+def make_visual_note_id(bucket: str, note: dict) -> str:
+    """为视觉扫入的新笔记生成稳定物理指纹临时键（v_own_<fp> 或 v_borrow_<fp>）。"""
+    aid, score, sb, cb = compute_note_physical_fingerprint(note)
+    prefix = "v_own_" if bucket == "own" else "v_borrow_"
+    friend_part = "" if bucket == "own" else str(note.get("friend") or note.get("nickname_fingerprint") or "").strip()
+    raw = f"{prefix}|{friend_part}|{aid}|{score}|{sb}|{cb}"
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+    return f"{prefix}{digest}"
+
+
+def get_note_precision_layer(nid_str: str, note: dict) -> str:
+    """判定单条笔记所处的字段精度层级：log_gt > visual_detail/manual > visual_front。"""
+    nid = str(nid_str or note.get("note_id") or "").strip()
+    ls = str(note.get("last_seen") or "").strip()
+    src = str(note.get("source") or "").strip()
+    if ls == "manual_confirmed":
+        return "manual"
+    if nid and not nid.startswith("v_") and src not in VISUAL_SCAN_SOURCES and src != "ocr":
+        return "log_gt"
+    pl = str(note.get("precision_layer") or "").strip()
+    if pl in PRECISION_LAYER_RANK:
+        return pl
+    if src == "visual_detail" or note.get("detail_level") == "detail":
+        return "visual_detail"
+    return "visual_front"
+
+
+def _normalize_borrow_sources(val, *, fallback_bucket: Optional[str] = None) -> list[str]:
+    out: list[str] = []
+    if isinstance(val, (list, tuple, set)):
+        for item in val:
+            s = str(item or "").strip().lower()
+            if s in ("friend", "guild") and s not in out:
+                out.append(s)
+    elif isinstance(val, str) and val.strip().lower() in ("friend", "guild"):
+        out.append(val.strip().lower())
+    if fallback_bucket in ("friend", "guild") and fallback_bucket not in out:
+        out.append(fallback_bucket)
+    return sorted(out)
+
+
+def _merge_note_three_layer(
+    existing_nid: str,
+    existing: dict,
+    incoming: dict,
+    *,
+    incoming_layer: str = "visual_front",
+    bucket: str = "own",
+    now_ts: float = 0.0,
+) -> dict:
+    """
+    按「三层真值融合 · 字段精度铁律」合并单条笔记：
+    - Layer 1 (`log_gt`) > Layer 2 详情弹窗 (`visual_detail`) > Layer 2 列表正面 (`visual_front`)；
+    - 视觉扫描永不降级覆盖日志真值的 note_id / actor_id / score / rank / 背面专属契合 / 属性上限 / 技能词条；
+    - Layer 2 列表正面扫到已有 Layer 2 详情弹窗记录时，亦绝不清空已有背面词条；
+    - 正交的在库元数据（borrow_sources 并集、visual_seen_at、borrowed_today、清零 missed_sweep_days）照常刷新。
+    """
+    merged = dict(existing)
+    ex_layer = get_note_precision_layer(existing_nid, merged)
+    ex_rank = PRECISION_LAYER_RANK.get(ex_layer, 1)
+    in_rank = PRECISION_LAYER_RANK.get(incoming_layer, 1)
+
+    # 1. 正交存在性与借用元数据始终无损刷新
+    if now_ts > 0:
+        merged["visual_seen_at"] = round(now_ts, 3)
+    if incoming.get("position_sticker") and not merged.get("position_sticker"):
+        merged["position_sticker"] = incoming["position_sticker"]
+    if incoming.get("nickname_fingerprint") and not merged.get("nickname_fingerprint"):
+        merged["nickname_fingerprint"] = incoming["nickname_fingerprint"]
+    if bucket in ("friend", "guild"):
+        merged["borrow_sources"] = _normalize_borrow_sources(
+            [*(merged.get("borrow_sources") or []), *(incoming.get("borrow_sources") or [])],
+            fallback_bucket=bucket,
+        )
+        if "borrowed_today" in incoming:
+            merged["borrowed_today"] = bool(incoming.get("borrowed_today"))
+        # 一旦本桶重新可见（含灰卡），立即清零该桶的跨日未见计数
+        mbb = dict(merged.get("missed_sweep_days_by_bucket") or {})
+        if bucket in mbb:
+            mbb.pop(bucket, None)
+        merged["missed_sweep_days_by_bucket"] = mbb
+        flat_missed = sorted({d for ds in mbb.values() for d in (ds or [])})
+        merged["missed_sweep_days"] = flat_missed
+        # 若已有昵称是临时指纹，且新扫入识别出了真实好友名，自动升级真名
+        cur_fr = str(merged.get("friend") or "").strip()
+        inc_fr = str(incoming.get("friend") or "").strip()
+        if inc_fr and (not cur_fr or _is_nickname_fp(cur_fr)) and not _is_nickname_fp(inc_fr):
+            merged["friend"] = inc_fr
+
+    # 2. Layer 1 日志真值绝对受保护：任何视觉层都不得修改核心字段与背面词条
+    if ex_layer == "log_gt":
+        merged["precision_layer"] = "log_gt"
+        return merged
+
+    # 3. 同级或更高级视觉层才允许丰富字段（低级 visual_front 绝不覆盖 visual_detail 的背面词条）
+    if in_rank >= ex_rank:
+        if incoming_layer == "visual_detail":
+            merged["precision_layer"] = "visual_detail"
+            if merged.get("source") in ("visual_front", "visual_scan", ""):
+                merged["source"] = "visual_detail"
+
+        if incoming.get("harmony_targets"):
+            ht = dict(merged.get("harmony_targets") or {})
+            for tk, tv in incoming["harmony_targets"].items():
+                if int(tv) > 0:
+                    ht[str(tk)] = max(int(ht.get(str(tk), 0)), int(tv))
+            merged["harmony_targets"] = ht
+            max_h = max(ht.values()) if ht else 0
+            merged["harmony_star"] = max_h
+            merged["harmony_bonus"] = HARMONY_BONUS_BY_STAR.get(max_h, 0)
+
+        for dkey in ("stat_bonuses", "cap_bonuses"):
+            if incoming.get(dkey):
+                d = dict(merged.get(dkey) or {})
+                for sk, sv in incoming[dkey].items():
+                    if int(sv) > 0:
+                        d[str(sk)] = max(int(d.get(str(sk), 0)), int(sv))
+                merged[dkey] = d
+
+        if incoming.get("special_entries"):
+            by_sp = {str(x.get("name")): dict(x) for x in (merged.get("special_entries") or []) if isinstance(x, dict)}
+            for sp in incoming["special_entries"]:
+                if isinstance(sp, dict) and sp.get("name"):
+                    by_sp[str(sp["name"])] = dict(sp)
+            merged["special_entries"] = list(by_sp.values())
+
+        if incoming.get("skill_entries"):
+            by_sk = {str(x.get("name")): dict(x) for x in (merged.get("skill_entries") or []) if isinstance(x, dict)}
+            for sk in incoming["skill_entries"]:
+                if isinstance(sk, dict) and sk.get("name"):
+                    by_sk[str(sk["name"])] = dict(sk)
+            merged["skill_entries"] = list(by_sk.values())
+
+        if incoming.get("last_seen"):
+            merged["last_seen"] = incoming["last_seen"]
+        if int(incoming.get("entry_num") or 0) > int(merged.get("entry_num") or 0):
+            merged["entry_num"] = int(incoming["entry_num"])
+
+    return merged
+
+
+def _fingerprints_compatible_for_promotion(gt_note: dict, vis_note: dict) -> bool:
+    """判断一条视觉临时笔记与一条日志真值笔记是否命中同一张物理卡片（支持全指纹精确命中与正面子集兼容）。"""
+    g_aid, g_sc, g_sb, g_cb = compute_note_physical_fingerprint(gt_note)
+    v_aid, v_sc, v_sb, v_cb = compute_note_physical_fingerprint(vis_note)
+    if g_aid <= 0 or g_aid != v_aid or g_sc != v_sc:
+        return False
+    # 1. 完整物理指纹完全一致
+    if (g_sb, g_cb) == (v_sb, v_cb):
+        return True
+    # 2. 视觉正面扫描尚未读取具体数值（空字典）或仅读到部分词条子集且数值无冲突
+    g_sb_map = dict(g_sb)
+    g_cb_map = dict(g_cb)
+    for k, v in v_sb:
+        if k not in g_sb_map or g_sb_map[k] != v:
+            return False
+    for k, v in v_cb:
+        if k not in g_cb_map or g_cb_map[k] != v:
+            return False
+    return True
+
+
+def promote_visual_notes_in_pool(
+    own_notes: dict,
+    borrowed_notes: dict,
+    nickname_bindings: Optional[dict] = None,
+) -> dict:
+    """
+    原地升格（Promotion）：
+    当 `sync_note_and_actor_pool()` / `sync_note_pool()` 从日志捕获真实 `note_id` 时，
+    将其与池内已有视觉临时键 `v_own_<fp>` / `v_borrow_<fp>` 按物理指纹比对：
+    命中即把视觉元数据无损合并至真实 `note_id` 并删除临时 `v_` 键，永不产生克隆分身；
+    若借用笔记原为 `v_nick_<hash>` 临时昵称指纹，同时自动建立 `nickname_bindings[fp] = real_friend`。
+    """
+    promoted_own: list[tuple[str, str]] = []
+    promoted_borrow: list[tuple[str, str]] = []
+
+    # 1. 自有笔记原地升格
+    gt_own_keys = [k for k in own_notes.keys() if not str(k).startswith("v_")]
+    vis_own_keys = [k for k in list(own_notes.keys()) if str(k).startswith("v_")]
+    for vk in vis_own_keys:
+        vnote = own_notes.get(vk)
+        if not isinstance(vnote, dict):
+            continue
+        matched_gk = None
+        # 优先完整物理指纹精确匹配
+        v_fp = compute_note_physical_fingerprint(vnote)
+        for gk in gt_own_keys:
+            if compute_note_physical_fingerprint(own_notes[gk]) == v_fp:
+                matched_gk = gk
+                break
+        if matched_gk is None:
+            cands = [gk for gk in gt_own_keys if _fingerprints_compatible_for_promotion(own_notes[gk], vnote)]
+            if len(cands) == 1:
+                matched_gk = cands[0]
+        if matched_gk is not None:
+            gt_obj = own_notes[matched_gk]
+            if vnote.get("visual_seen_at") and not gt_obj.get("visual_seen_at"):
+                gt_obj["visual_seen_at"] = vnote["visual_seen_at"]
+            if vnote.get("position_sticker") and not gt_obj.get("position_sticker"):
+                gt_obj["position_sticker"] = vnote["position_sticker"]
+            gt_obj["precision_layer"] = "log_gt"
+            own_notes.pop(vk, None)
+            promoted_own.append((vk, matched_gk))
+
+    # 2. 借用笔记原地升格（兼顾好友真名匹配与 v_nick_<hash> 指纹自动回填）
+    gt_bor_keys = [k for k in borrowed_notes.keys() if not str(k).startswith("v_")]
+    vis_bor_keys = [k for k in list(borrowed_notes.keys()) if str(k).startswith("v_")]
+    for vk in vis_bor_keys:
+        vnote = borrowed_notes.get(vk)
+        if not isinstance(vnote, dict):
+            continue
+        v_fr = str(vnote.get("friend") or "").strip()
+        v_fp_nick = str(vnote.get("nickname_fingerprint") or (v_fr if _is_nickname_fp(v_fr) else "")).strip()
+        matched_gk = None
+        for gk in gt_bor_keys:
+            gnote = borrowed_notes[gk]
+            if not _fingerprints_compatible_for_promotion(gnote, vnote):
+                continue
+            g_fr = str(gnote.get("friend") or "").strip()
+            bound_fr = (nickname_bindings or {}).get(v_fp_nick, "") if v_fp_nick else ""
+            if g_fr and (g_fr == v_fr or (bound_fr and g_fr == bound_fr) or _is_nickname_fp(v_fr)):
+                matched_gk = gk
+                break
+        if matched_gk is not None:
+            gt_obj = borrowed_notes[matched_gk]
+            gt_obj["borrow_sources"] = _normalize_borrow_sources(
+                [*(gt_obj.get("borrow_sources") or []), *(vnote.get("borrow_sources") or [])]
+            )
+            if vnote.get("visual_seen_at"):
+                gt_obj["visual_seen_at"] = vnote["visual_seen_at"]
+            if vnote.get("position_sticker") and not gt_obj.get("position_sticker"):
+                gt_obj["position_sticker"] = vnote["position_sticker"]
+            if v_fp_nick:
+                gt_obj["nickname_fingerprint"] = v_fp_nick
+                real_fr = str(gt_obj.get("friend") or "").strip()
+                if nickname_bindings is not None and real_fr and real_fr != "好友助战" and not _is_nickname_fp(real_fr):
+                    nickname_bindings[v_fp_nick] = real_fr
+            gt_obj["missed_sweep_days"] = []
+            gt_obj["missed_sweep_days_by_bucket"] = {}
+            gt_obj["precision_layer"] = "log_gt"
+            borrowed_notes.pop(vk, None)
+            promoted_borrow.append((vk, matched_gk))
+
+    return {
+        "promoted_own": promoted_own,
+        "promoted_borrow": promoted_borrow,
+    }
+
+
+def compute_note_freshness(pool: dict) -> dict:
+    """
+    计算笔记池新鲜度三态（verified | dirty | log_only）及 `[我的 / 好友 / 协会]` 三桶独立新鲜度灯。
+    """
+    dirty_events = pool.get("dirty_events") or []
+    bucket_sweeps = pool.get("bucket_sweeps") if isinstance(pool.get("bucket_sweeps"), dict) else {}
+    own_sweep_ts = max(
+        float(pool.get("last_authoritative_sweep_mtime") or 0.0),
+        float((bucket_sweeps.get("own") or {}).get("mtime") or 0.0),
+    )
+    friend_sweep_ts = float((bucket_sweeps.get("friend") or {}).get("mtime") or 0.0)
+    guild_sweep_ts = float((bucket_sweeps.get("guild") or {}).get("mtime") or 0.0)
+
+    unverified = [
+        ev for ev in dirty_events
+        if isinstance(ev, dict) and float(ev.get("mtime") or 0.0) > own_sweep_ts
+    ]
+    reasons: list[str] = []
+    for ev in reversed(unverified):
+        lbl = str(ev.get("label") or ev.get("event") or "").strip()
+        if lbl and lbl not in reasons:
+            reasons.append(lbl)
+        if len(reasons) >= 4:
+            break
+
+    if own_sweep_ts > 0.0 and not unverified:
+        own_state = "verified"
+        own_label = "已核验最新"
+        own_hint = "自有笔记已完成完整画面盘点，之后未检测到合成/分解变动。"
+    elif unverified:
+        own_state = "dirty"
+        own_label = "检测到变动"
+        own_hint = f"检测到近期{'、'.join(reasons[:3])}，建议打开笔记页跟拍对齐。"
+    else:
+        own_state = "log_only"
+        own_label = "仅日志推算"
+        own_hint = "当前仅根据已上场育成日志推导，打开笔记页滑过即可全量核验。"
+
+    friend_state = "verified" if friend_sweep_ts > 0.0 else "log_only"
+    guild_state = "verified" if guild_sweep_ts > 0.0 else "log_only"
+
+    return {
+        "state": own_state,
+        "label": own_label,
+        "hint": own_hint,
+        "dirty_reasons": reasons,
+        "dirty_count": len(unverified),
+        "buckets": {
+            "own": {
+                "state": own_state,
+                "label": own_label,
+                "last_sweep_mtime": own_sweep_ts,
+                "last_sweep_date": str((bucket_sweeps.get("own") or {}).get("date") or ""),
+            },
+            "friend": {
+                "state": friend_state,
+                "label": "已核验最新" if friend_state == "verified" else "仅日志推算",
+                "last_sweep_mtime": friend_sweep_ts,
+                "last_sweep_date": str((bucket_sweeps.get("friend") or {}).get("date") or ""),
+            },
+            "guild": {
+                "state": guild_state,
+                "label": "已核验最新" if guild_state == "verified" else "仅日志推算",
+                "last_sweep_mtime": guild_sweep_ts,
+                "last_sweep_date": str((bucket_sweeps.get("guild") or {}).get("date") or ""),
+            },
+        },
+    }
+
+
+def get_note_pool_bucket_summary(pool: dict) -> dict:
+    """按 [我的 / 好友 / 协会] 三桶统计笔记池分布、双桶交集、软归档数与三态新鲜度。"""
+    own_notes = pool.get("own_notes") if isinstance(pool.get("own_notes"), dict) else {}
+    borrowed_notes = pool.get("borrowed_notes") if isinstance(pool.get("borrowed_notes"), dict) else {}
+    friend_ids: list[str] = []
+    guild_ids: list[str] = []
+    dual_ids: list[str] = []
+    untagged_borrow_ids: list[str] = []
+
+    for nid, note in borrowed_notes.items():
+        if not isinstance(note, dict):
+            continue
+        srcs = _normalize_borrow_sources(note.get("borrow_sources"))
+        if "friend" in srcs and "guild" in srcs:
+            dual_ids.append(nid)
+            friend_ids.append(nid)
+            guild_ids.append(nid)
+        elif "friend" in srcs:
+            friend_ids.append(nid)
+        elif "guild" in srcs:
+            guild_ids.append(nid)
+        else:
+            untagged_borrow_ids.append(nid)
+
+    soft_arch = pool.get("soft_archived_borrowed") if isinstance(pool.get("soft_archived_borrowed"), dict) else {}
+    return {
+        "own_count": len(own_notes),
+        "friend_count": len(friend_ids),
+        "guild_count": len(guild_ids),
+        "dual_source_count": len(dual_ids),
+        "untagged_borrow_count": len(untagged_borrow_ids),
+        "borrowed_total": len(borrowed_notes),
+        "soft_archived_count": len(soft_arch),
+        "friend_ids": sorted(friend_ids),
+        "guild_ids": sorted(guild_ids),
+        "dual_source_ids": sorted(dual_ids),
+        "freshness": compute_note_freshness(pool),
+    }
+
+
+def load_note_pool(pool_file: Optional[str] = None) -> dict:
+    """读取本地 note_pool.json（不存在时返回默认骨架），自动附带最新三态新鲜度。"""
+    target = pool_file or NOTE_POOL_CACHE_FILE
+    pool = {
+        "owned_actors": [],
+        "own_notes": {},
+        "borrowed_notes": {},
+        "min_kept_rank": 5,
+        "archived_ids": [],
+        "scanned_logs": {},
+        "dirty_events": [],
+        "last_authoritative_sweep_mtime": 0.0,
+        "bucket_sweeps": {},
+        "nickname_bindings": {},
+        "soft_archived_borrowed": {},
+    }
+    if target and os.path.exists(target):
+        try:
+            with open(target, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                pool.update(loaded)
+        except Exception:
+            pass
+    pool["freshness"] = compute_note_freshness(pool)
+    return pool
+
+
+def sync_note_pool(
+    chars: Optional[dict] = None,
+    entries_catalog: Optional[dict] = None,
+    force_rescan: bool = False,
+    docs_dir: Optional[str] = None,
+    log_dir: Optional[str] = None,
+    max_new_logs: int = 30,
+) -> dict:
+    """`sync_note_and_actor_pool` 的便捷别名（未传静态表时自动加载）。"""
+    if chars is None or entries_catalog is None:
+        loaded_chars, _, _, loaded_entries = load_static_db()
+        chars = chars if chars is not None else loaded_chars
+        entries_catalog = entries_catalog if entries_catalog is not None else loaded_entries
+    return sync_note_and_actor_pool(
+        chars,
+        entries_catalog,
+        force_rescan=force_rescan,
+        docs_dir=docs_dir,
+        log_dir=log_dir,
+        max_new_logs=max_new_logs,
+    )
+
+
+def merge_visual_note_scan(
+    scanned_notes: list[dict],
+    *,
+    bucket: str = "own",
+    detail_updates: Optional[list[dict]] = None,
+    authoritative_sweep: bool = False,
+    continuity_broken: bool = False,
+    exempt_actor_ids: Optional[Iterable[int]] = None,
+    low_score_cutoff: int = 320,
+    min_sweep_rank: int = 6,
+    sweep_date: Optional[str] = None,
+    chars: Optional[dict] = None,
+    pool_file: Optional[str] = None,
+) -> dict:
+    """
+    将 P1-B 纯 Pillow 笔记视觉跟拍结果按「三层真值融合规则」安全写入 note_pool.json：
+    1. 字段精度铁律：`Layer 1 日志精确真值 > Layer 2 详情弹窗 > Layer 2 列表正面`；
+       视觉扫描永不降级覆盖日志真值背面专属契合与技能词条；
+    2. 4 道防误杀铁律：
+       - ① 重叠连续性锁：`continuity_broken=True` 强制降级为仅增量合入，绝不核销；
+       - ② 主练角色豁免锁：`own` 桶核销严格豁免 `exempt_actor_ids`；
+       - ③ `friend` / `guild` 双桶独立核销：仅维护/移除对应来源，核销 `friend` 绝不误伤 `guild`，反之亦然；
+       - ④ 当日已借灰卡宽限锁：灰卡计入在库并清零未见天数；同好友换卡立即更新；缺失好友连续 2 个不同日期完整核销未见才软归档。
+    """
+    target_file = pool_file or NOTE_POOL_CACHE_FILE
+    bucket_norm = str(bucket or "own").strip().lower()
+    if bucket_norm not in ("own", "friend", "guild"):
+        return {"ok": False, "error": f"unsupported_bucket:{bucket_norm}"}
+
+    now_ts = round(time.time(), 3)
+    today_str = str(sweep_date or time.strftime("%Y-%m-%d"))
+    now_tag = time.strftime("visual_%m_%d_%H_%M")
+    exempt_set = {int(x) for x in (exempt_actor_ids or ()) if int(x) > 0}
+
+    with _CACHE_LOCK:
+        chars_map = chars if chars is not None else load_static_db()[0]
+        override_archived, _ = _load_note_overrides()
+
+        pool = {
+            "owned_actors": [],
+            "own_notes": {},
+            "borrowed_notes": {},
+            "min_kept_rank": 5,
+            "archived_ids": [],
+            "scanned_logs": {},
+            "dirty_events": [],
+            "last_authoritative_sweep_mtime": 0.0,
+            "bucket_sweeps": {},
+            "nickname_bindings": {},
+            "soft_archived_borrowed": {},
+        }
+        if os.path.exists(target_file):
+            try:
+                with open(target_file, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    pool.update(loaded)
+            except Exception:
+                pass
+
+        own_notes: dict[str, dict] = {
+            str(k): dict(v) for k, v in (pool.get("own_notes") or {}).items() if isinstance(v, dict)
+        }
+        borrowed_notes: dict[str, dict] = {
+            str(k): dict(v) for k, v in (pool.get("borrowed_notes") or {}).items() if isinstance(v, dict)
+        }
+        archived_ids = set(str(x) for x in (pool.get("archived_ids") or [])) | override_archived
+        bucket_sweeps = dict(pool.get("bucket_sweeps") or {}) if isinstance(pool.get("bucket_sweeps"), dict) else {}
+        nickname_bindings = (
+            dict(pool.get("nickname_bindings") or {})
+            if isinstance(pool.get("nickname_bindings"), dict)
+            else {}
+        )
+        soft_archived_borrowed = (
+            dict(pool.get("soft_archived_borrowed") or {})
+            if isinstance(pool.get("soft_archived_borrowed"), dict)
+            else {}
+        )
+
+        added: list[str] = []
+        updated: list[str] = []
+        removed: list[str] = []
+        soft_archived: list[str] = []
+        grace_marked: list[str] = []
+        exempted: list[str] = []
+
+        def _build_incoming_note(raw: dict, *, layer: str, force_bucket: str) -> Optional[dict]:
+            if not isinstance(raw, dict):
+                return None
+            aid = int(raw.get("actor_id") or 0)
+            score = int(raw.get("score") or 0)
+            if aid <= 0 or score <= 0:
+                return None
+            actor_name = str(raw.get("actor_name") or chars_map.get(aid, {}).get("short_name") or aid)
+            rank = int(raw.get("rank") or (7 if score >= 510 else (6 if score >= 340 else (5 if score >= 250 else 4))))
+            ht = {str(k): int(v) for k, v in (raw.get("harmony_targets") or {}).items() if int(v) > 0}
+            sb = {str(k): int(v) for k, v in (raw.get("stat_bonuses") or {}).items() if int(v) > 0}
+            cb = {str(k): int(v) for k, v in (raw.get("cap_bonuses") or {}).items() if int(v) > 0}
+            max_h = max(ht.values()) if ht else int(raw.get("harmony_star") or 0)
+            obj = {
+                "actor_id": aid,
+                "actor_name": actor_name,
+                "rank": rank,
+                "score": score,
+                "entry_num": int(raw.get("entry_num") or (len(sb) + len(cb) + len(ht) + len(raw.get("special_entries") or []))),
+                "last_seen": str(raw.get("last_seen") or now_tag),
+                "source": layer,
+                "precision_layer": layer,
+                "visual_seen_at": now_ts,
+                "harmony_targets": ht,
+                "harmony_star": max_h,
+                "harmony_bonus": HARMONY_BONUS_BY_STAR.get(max_h, 0),
+                "stat_bonuses": sb,
+                "cap_bonuses": cb,
+                "special_entries": list(raw.get("special_entries") or []),
+                "skill_entries": list(raw.get("skill_entries") or []),
+            }
+            if raw.get("position_sticker"):
+                obj["position_sticker"] = str(raw["position_sticker"])
+            if force_bucket in ("friend", "guild"):
+                raw_fr = str(raw.get("friend") or "").strip()
+                nick_fp = str(raw.get("nickname_fingerprint") or (raw_fr if _is_nickname_fp(raw_fr) else "")).strip()
+                if nick_fp and nick_fp in nickname_bindings and (not raw_fr or _is_nickname_fp(raw_fr)):
+                    raw_fr = str(nickname_bindings[nick_fp])
+                if not raw_fr and nick_fp:
+                    raw_fr = nick_fp
+                if not raw_fr:
+                    return None
+                obj["friend"] = raw_fr
+                if nick_fp:
+                    obj["nickname_fingerprint"] = nick_fp
+                obj["borrow_sources"] = _normalize_borrow_sources(raw.get("borrow_sources"), fallback_bucket=force_bucket)
+                obj["borrowed_today"] = bool(raw.get("borrowed_today", False))
+                obj["missed_sweep_days"] = []
+                obj["missed_sweep_days_by_bucket"] = {}
+            return obj
+
+        def _find_matching_own_key(inc: dict) -> Optional[str]:
+            inc_fp = compute_note_physical_fingerprint(inc)
+            # 1. 优先命中真实日志 note_id（完整物理指纹精确命中）
+            gt_keys = [k for k in own_notes.keys() if not str(k).startswith("v_")]
+            vis_keys = [k for k in own_notes.keys() if str(k).startswith("v_")]
+            for k in gt_keys:
+                if compute_note_physical_fingerprint(own_notes[k]) == inc_fp:
+                    return k
+            for k in vis_keys:
+                if compute_note_physical_fingerprint(own_notes[k]) == inc_fp:
+                    return k
+            # 2. 正面扫描兼容匹配（同 actor_id + score 且数值无冲突）
+            gt_compat = [k for k in gt_keys if _fingerprints_compatible_for_promotion(own_notes[k], inc)]
+            if len(gt_compat) == 1:
+                return gt_compat[0]
+            # 3. 池中存在唯一同 (actor_id, score) 日志真值笔记时直接命中，防止视觉数值误差克隆分身并保护 Layer 1 真值
+            gt_same_as = [
+                k for k in gt_keys
+                if int(own_notes[k].get("actor_id") or 0) == inc["actor_id"]
+                and int(own_notes[k].get("score") or 0) == inc["score"]
+            ]
+            if len(gt_same_as) == 1:
+                return gt_same_as[0]
+            vis_compat = [
+                k for k in vis_keys
+                if int(own_notes[k].get("actor_id") or 0) == inc["actor_id"]
+                and int(own_notes[k].get("score") or 0) == inc["score"]
+            ]
+            if vis_compat:
+                return vis_compat[0]
+            return None
+
+        seen_own_keys: set[str] = set()
+        seen_borrow_keys: set[str] = set()
+        seen_friends_in_bucket: set[str] = set()
+        valid_scanned_count = 0
+
+        if bucket_norm == "own":
+            for raw in scanned_notes or []:
+                layer = "visual_detail" if str((raw or {}).get("precision_layer") or "") == "visual_detail" else "visual_front"
+                inc = _build_incoming_note(raw, layer=layer, force_bucket="own")
+                if inc is None:
+                    continue
+                valid_scanned_count += 1
+                mkey = _find_matching_own_key(inc)
+                if mkey is not None:
+                    own_notes[mkey] = _merge_note_three_layer(
+                        mkey, own_notes[mkey], inc, incoming_layer=layer, bucket="own", now_ts=now_ts
+                    )
+                    seen_own_keys.add(mkey)
+                    if mkey not in updated and mkey not in added:
+                        updated.append(mkey)
+                else:
+                    vid = make_visual_note_id("own", inc)
+                    if vid in archived_ids:
+                        continue
+                    inc["note_id"] = vid
+                    own_notes[vid] = inc
+                    seen_own_keys.add(vid)
+                    added.append(vid)
+
+            # 详情弹窗更新（Layer 2 visual_detail，绝不覆盖 Layer 1 log_gt；若仅命中借用池唯一卡则就地丰富借用池不误入自有池）
+            for det_raw in detail_updates or []:
+                det = _build_incoming_note(det_raw, layer="visual_detail", force_bucket="own")
+                if det is None:
+                    continue
+                det_friend = str((det_raw or {}).get("friend") or "").strip() if isinstance(det_raw, dict) else ""
+                mkey = None if det_friend else _find_matching_own_key(det)
+                if mkey is not None:
+                    own_notes[mkey] = _merge_note_three_layer(
+                        mkey, own_notes[mkey], det, incoming_layer="visual_detail", bucket="own", now_ts=now_ts
+                    )
+                    if mkey not in updated and mkey not in added:
+                        updated.append(mkey)
+                    continue
+                # 检查是否命中 borrowed_notes 中的对应借用卡
+                bor_cands = [
+                    bk for bk, nb in borrowed_notes.items()
+                    if int(nb.get("actor_id") or 0) == det["actor_id"]
+                    and abs(int(nb.get("score") or 0) - det["score"]) <= 1
+                    and (not det_friend or str(nb.get("friend") or "") == det_friend)
+                ]
+                if len(bor_cands) == 1:
+                    bk = bor_cands[0]
+                    b_srcs = _normalize_borrow_sources(borrowed_notes[bk].get("borrow_sources"))
+                    b_bucket = b_srcs[0] if b_srcs else "friend"
+                    borrowed_notes[bk] = _merge_note_three_layer(
+                        bk, borrowed_notes[bk], det, incoming_layer="visual_detail", bucket=b_bucket, now_ts=now_ts
+                    )
+                    if bk not in updated and bk not in added:
+                        updated.append(bk)
+                elif not det_friend:
+                    vid = make_visual_note_id("own", det)
+                    if vid not in archived_ids:
+                        det["note_id"] = vid
+                        own_notes[vid] = det
+                        added.append(vid)
+
+            # 完整核销（严格满足铁律 ① 重叠连续性锁 & 铁律 ② 主练角色豁免锁）
+            effective_auth = bool(authoritative_sweep and not continuity_broken and valid_scanned_count > 0)
+            if effective_auth:
+                for nid_str, note in list(own_notes.items()):
+                    if nid_str in seen_own_keys:
+                        continue
+                    sc = int(note.get("score") or 0)
+                    rk = int(note.get("rank") or 0)
+                    # 仅核销高阶品阶区（默认 >=6 彩/红），低于该品阶的过渡金/紫卡严格豁免不误删
+                    if int(min_sweep_rank or 0) > 0:
+                        if rk > 0 and rk < int(min_sweep_rank):
+                            continue
+                        if rk <= 0 and sc < int(low_score_cutoff):
+                            continue
+                    elif sc < int(low_score_cutoff):
+                        continue
+                    aid = int(note.get("actor_id") or 0)
+                    # 防误杀铁律 ②：豁免主练角色自身笔记
+                    if aid in exempt_set:
+                        exempted.append(nid_str)
+                        continue
+                    own_notes.pop(nid_str, None)
+                    removed.append(nid_str)
+
+                pool["last_authoritative_sweep_mtime"] = max(float(pool.get("last_authoritative_sweep_mtime") or 0.0), now_ts)
+                bucket_sweeps["own"] = {"mtime": now_ts, "date": today_str, "count": len(seen_own_keys)}
+        else:
+            # friend / guild 独立借用桶融合
+            for raw in scanned_notes or []:
+                layer = "visual_detail" if str((raw or {}).get("precision_layer") or "") == "visual_detail" else "visual_front"
+                inc = _build_incoming_note(raw, layer=layer, force_bucket=bucket_norm)
+                if inc is None:
+                    continue
+                valid_scanned_count += 1
+                fr = inc["friend"]
+                nick_fp = str(inc.get("nickname_fingerprint") or "")
+                seen_friends_in_bucket.add(fr)
+                if nick_fp:
+                    seen_friends_in_bucket.add(nick_fp)
+
+                # 若之前被软归档但如今又看到了，解除软归档状态；
+                # 若同好友且同 (actor_id, score) 的原记录曾入软归档（特别是 Layer 1 log_gt 真值），
+                # 必须先无损恢复回 borrowed_notes[sa_k]，再走下方三层合并保护真实 note_id 与背面词条！
+                for sa_k, sa_obj in list(soft_archived_borrowed.items()):
+                    sa_note = sa_obj.get("note") if isinstance(sa_obj, dict) else None
+                    if not isinstance(sa_note, dict):
+                        continue
+                    sa_fr = str(sa_note.get("friend") or "").strip()
+                    sa_fp = str(sa_note.get("nickname_fingerprint") or "").strip()
+                    if (sa_fr and sa_fr == fr) or (nick_fp and sa_fp and sa_fp == nick_fp):
+                        soft_archived_borrowed.pop(sa_k, None)
+                        if (
+                            int(sa_note.get("actor_id") or 0) == inc["actor_id"]
+                            and abs(int(sa_note.get("score") or 0) - inc["score"]) <= 1
+                            and sa_k not in borrowed_notes
+                            and sa_k not in archived_ids
+                        ):
+                            borrowed_notes[sa_k] = dict(sa_note)
+
+                # 查找同一好友已有记录（按好友名或昵称条指纹）
+                same_friend_keys: list[str] = []
+                for k, nb in borrowed_notes.items():
+                    nb_fr = str(nb.get("friend") or "").strip()
+                    nb_fp = str(nb.get("nickname_fingerprint") or "").strip()
+                    if (nb_fr and nb_fr == fr) or (nick_fp and nb_fp and nb_fp == nick_fp):
+                        same_friend_keys.append(k)
+
+                # 优先寻找同好友 + 同卡（同 actor_id + score）合并
+                matched_key: Optional[str] = None
+                for k in same_friend_keys:
+                    nb = borrowed_notes[k]
+                    if int(nb.get("actor_id") or 0) == inc["actor_id"] and abs(int(nb.get("score") or 0) - inc["score"]) <= 1:
+                        matched_key = k
+                        break
+
+                if matched_key is not None:
+                    borrowed_notes[matched_key] = _merge_note_three_layer(
+                        matched_key,
+                        borrowed_notes[matched_key],
+                        inc,
+                        incoming_layer=layer,
+                        bucket=bucket_norm,
+                        now_ts=now_ts,
+                    )
+                    seen_borrow_keys.add(matched_key)
+                    if matched_key not in updated and matched_key not in added:
+                        updated.append(matched_key)
+                else:
+                    # 铁律 ④：同好友换卡立即更新（严格遵守铁律 ③ 双桶独立：仅更新本桶或无桶标签的旧卡）
+                    for old_k in same_friend_keys:
+                        old_nb = borrowed_notes.get(old_k)
+                        if not isinstance(old_nb, dict):
+                            continue
+                        old_srcs = _normalize_borrow_sources(old_nb.get("borrow_sources"))
+                        if not old_srcs or bucket_norm in old_srcs:
+                            remaining = [s for s in old_srcs if s != bucket_norm]
+                            if remaining:
+                                old_nb["borrow_sources"] = remaining
+                            else:
+                                borrowed_notes.pop(old_k, None)
+                                removed.append(old_k)
+
+                    vid = make_visual_note_id(bucket_norm, inc)
+                    if vid in archived_ids:
+                        continue
+                    inc["note_id"] = vid
+                    borrowed_notes[vid] = inc
+                    seen_borrow_keys.add(vid)
+                    added.append(vid)
+
+            # 详情弹窗更新（可作用于对应借用笔记）
+            for det_raw in detail_updates or []:
+                det = _build_incoming_note(det_raw, layer="visual_detail", force_bucket=bucket_norm)
+                if det is None:
+                    continue
+                for k, nb in borrowed_notes.items():
+                    if (
+                        str(nb.get("friend") or "") == det["friend"]
+                        and int(nb.get("actor_id") or 0) == det["actor_id"]
+                        and int(nb.get("score") or 0) == det["score"]
+                    ):
+                        borrowed_notes[k] = _merge_note_three_layer(
+                            k, nb, det, incoming_layer="visual_detail", bucket=bucket_norm, now_ts=now_ts
+                        )
+                        if k not in updated and k not in added:
+                            updated.append(k)
+                        break
+
+            # 双桶独立完整核销 + 当日已借灰卡 / 连续 2 跨日缺失软归档（铁律 ③ & ④）
+            effective_auth = bool(authoritative_sweep and not continuity_broken and valid_scanned_count > 0)
+            if effective_auth:
+                for nid_str, nb in list(borrowed_notes.items()):
+                    if nid_str in seen_borrow_keys:
+                        continue
+                    rk = int(nb.get("rank") or 0)
+                    if int(min_sweep_rank or 0) > 0 and rk > 0 and rk < int(min_sweep_rank):
+                        continue
+                    nb_srcs = _normalize_borrow_sources(nb.get("borrow_sources"))
+                    # 铁律 ③：严格只核销属于当前桶的笔记；核销 friend 绝不触碰纯 guild，反之亦然！
+                    if nb_srcs:
+                        if bucket_norm not in nb_srcs:
+                            continue
+                    else:
+                        # 旧版无 borrow_sources 的日志历史笔记仅在扫 friend 桶时受管理，扫 guild 不碰
+                        if bucket_norm != "friend":
+                            continue
+                        nb_srcs = ["friend"]
+                        nb["borrow_sources"] = nb_srcs
+
+                    nb_fr = str(nb.get("friend") or "").strip()
+                    nb_fp = str(nb.get("nickname_fingerprint") or "").strip()
+                    if (nb_fr and nb_fr in seen_friends_in_bucket) or (nb_fp and nb_fp in seen_friends_in_bucket):
+                        continue
+
+                    # 铁律 ④：连续 2 个不同日期的完整核销均未见才移除/软归档（同日连扫只计 1 天）
+                    mbb = dict(nb.get("missed_sweep_days_by_bucket") or {})
+                    days_list = list(mbb.get(bucket_norm) or [])
+                    if today_str not in days_list:
+                        days_list.append(today_str)
+                    days_list = sorted(set(days_list))
+                    mbb[bucket_norm] = days_list
+                    nb["missed_sweep_days_by_bucket"] = mbb
+                    nb["missed_sweep_days"] = sorted({d for ds in mbb.values() for d in (ds or [])})
+
+                    if len(days_list) >= 2:
+                        remaining = [s for s in nb_srcs if s != bucket_norm]
+                        mbb.pop(bucket_norm, None)
+                        nb["missed_sweep_days_by_bucket"] = mbb
+                        nb["missed_sweep_days"] = sorted({d for ds in mbb.values() for d in (ds or [])})
+                        if remaining:
+                            # 另一桶仍有效，只剥离当前桶标签，绝不删除笔记！
+                            nb["borrow_sources"] = remaining
+                        else:
+                            # 全部来源均失效，移入软归档（绝不丢快照，支持后续恢复）
+                            archived_obj = borrowed_notes.pop(nid_str)
+                            soft_archived_borrowed[nid_str] = {
+                                "archived_at": now_ts,
+                                "archived_date": today_str,
+                                "reason": f"missed_2_sweep_days:{bucket_norm}",
+                                "note": archived_obj,
+                            }
+                            soft_archived.append(nid_str)
+                    else:
+                        grace_marked.append(nid_str)
+
+                bucket_sweeps[bucket_norm] = {"mtime": now_ts, "date": today_str, "count": len(seen_borrow_keys)}
+
+        # 自有笔记里的演员自动并入 owned_actors
+        owned_actors = set(int(x) for x in (pool.get("owned_actors") or []) if int(x) in chars_map)
+        for n in own_notes.values():
+            aid = int(n.get("actor_id") or 0)
+            if aid in chars_map:
+                owned_actors.add(aid)
+
+        pool["owned_actors"] = sorted(owned_actors)
+        pool["own_notes"] = own_notes
+        pool["borrowed_notes"] = borrowed_notes
+        pool["archived_ids"] = sorted(archived_ids)
+        pool["bucket_sweeps"] = bucket_sweeps
+        pool["nickname_bindings"] = nickname_bindings
+        pool["soft_archived_borrowed"] = soft_archived_borrowed
+        pool["freshness"] = compute_note_freshness(pool)
+
+        try:
+            _atomic_write_json(target_file, pool)
+        except Exception as exc:
+            return {"ok": False, "error": f"write_failed:{exc}"}
+
+        return {
+            "ok": True,
+            "bucket": bucket_norm,
+            "authoritative_sweep": bool(effective_auth),
+            "continuity_broken": bool(continuity_broken),
+            "added": added,
+            "updated": updated,
+            "removed": removed,
+            "soft_archived": soft_archived,
+            "grace_marked": grace_marked,
+            "exempted": exempted,
+            "own_count": len(own_notes),
+            "borrowed_count": len(borrowed_notes),
+            "freshness": pool["freshness"],
+        }
 
 
 CARD_AVATAR_DIR = os.path.join(BASE_DIR, "data", "hoopgirls", "card_avatars")
@@ -1681,12 +2639,51 @@ def recommend_notes_for_character(core_id: int, chars: dict, rules: dict, rel_sc
 
     borrow_list = list(pool.get("borrowed_notes", {}).values())
 
+    # 数学等价无损剪枝：evaluate_compatibility 对每张笔记的相性贡献仅取决于 (actor_id, harmony_star)，
+    # 其余质量分 (score / matched_cap / total_cap / matched_stat) 严格线性可加。
+    # 因返回 Top 4 组合，同一 (actor_id, harmony_star) 桶内仅保留单卡质量分最高的 Top 4，
+    # 在大笔记池（视觉跟拍扫入数十上百张彩/红笔记）下可将配对量降一个数量级且 Top 4 结果 100% 严格等价。
+    rec_set = set(int(x) for x in (rec_stats or []))
+    core_key = str(core_id)
+
+    def _prune_by_actor_star(notes: list, keep_per_bucket: int = 4) -> list:
+        if len(notes) <= 12:
+            return notes
+        buckets: dict[tuple[int, int], list[tuple[float, int, dict]]] = {}
+        for n in notes:
+            aid = int(n["actor_id"])
+            h_star = int(n.get("harmony_targets", {}).get(core_key, 0))
+            sc = int(n.get("score", 0))
+            m_cap = 0
+            t_cap = 0
+            for k_str, v in n.get("cap_bonuses", {}).items():
+                val = int(v)
+                t_cap += val
+                if int(k_str) in rec_set:
+                    m_cap += val
+            m_stat = 0
+            for k_str, v in n.get("stat_bonuses", {}).items():
+                if int(k_str) in rec_set:
+                    m_stat += int(v)
+            q_val = sc * 0.175 + m_cap * 0.12 + t_cap * 0.05 + m_stat * 0.10
+            buckets.setdefault((aid, h_star), []).append((q_val, sc, n))
+        pruned: list = []
+        for items in buckets.values():
+            if len(items) > keep_per_bucket:
+                items.sort(key=lambda x: (x[0], x[1]), reverse=True)
+                items = items[:keep_per_bucket]
+            pruned.extend(x[2] for x in items)
+        return pruned
+
+    own_cand = _prune_by_actor_star(own_list, keep_per_bucket=4)
+    borrow_cand = _prune_by_actor_star(borrow_list, keep_per_bucket=4)
+
     # 1. 纯自备组合 (2 Own Notes，且两本笔记原主人不可相同)
     pure_own_combos = []
-    for i in range(len(own_list)):
-        n1 = own_list[i]
-        for j in range(i + 1, len(own_list)):
-            n2 = own_list[j]
+    for i in range(len(own_cand)):
+        n1 = own_cand[i]
+        for j in range(i + 1, len(own_cand)):
+            n2 = own_cand[j]
             if int(n1["actor_id"]) == int(n2["actor_id"]):
                 continue
             ev = evaluate_compatibility(core_id, n1, n2, rel_scores, rules, rec_stats)
@@ -1695,8 +2692,8 @@ def recommend_notes_for_character(core_id: int, chars: dict, rules: dict, rel_sc
 
     # 2. 1自备 + 1已知好友借用组合
     borrow_combos = []
-    for n1 in own_list:
-        for nb in borrow_list:
+    for n1 in own_cand:
+        for nb in borrow_cand:
             if int(n1["actor_id"]) == int(nb["actor_id"]):
                 continue
             ev = evaluate_compatibility(core_id, n1, nb, rel_scores, rules, rec_stats)

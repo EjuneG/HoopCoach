@@ -8,7 +8,9 @@ dist/
 
 # Local runtime config, logs, and personal run archives
 config/local_paths.json
+config/cloud_sync.json
 config/note_overrides.json
+config/equip_overrides.json
 config/assets_state.json
 _update_staging/
 _update_backup/
@@ -16,6 +18,7 @@ data/runs/
 data/plans/
 data/note_pool.json
 data/note_visual_cache.json
+data/live_scan_hud_state.json
 data/equip_pool.json
 data/account_snapshot.json
 data/daily_queue.json

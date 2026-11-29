@@ -637,6 +637,138 @@ class TestV010EVCore(unittest.TestCase):
         self.assertTrue(any(sp.get("left") == "商店" and sp.get("right") == "暂无必买" and sp.get("style") == "muted" for sp in specs_idle_01))
         self.assertTrue(any(sp.get("left") == "商店" and sp.get("right") == "暂无必买" and sp.get("style") == "muted" for sp in specs_idle_02))
 
+    # ------------------------------------------------------------------
+    # 15. 第 1 周商店 (store_id=8) 跨周日留存 & 周末特活周六→周日对称留存回归
+    # ------------------------------------------------------------------
+    def test_15_weekend_special_preservation_and_w1_store_persistence(self):
+        # 1) 复现佐久间 ER=6 周六实机现场：ps=72, gold=100, 扭蛋含 #32 训练增强+(80金),
+        #    商店含 1112(+15熟/110金) + 1111(+10熟/100金), 周末特活为急招重打工(-25体+220金)。
+        #    因 W1 商店跨周日不刷新，周六抽高价值扭蛋 ➔ 周日吃保留急招重打工 + 下周一买店必须严格优于周六直接急招重打工！
+        st_w1 = _make_base_state(exp_round=6, round_no=6, ps=72, gold=100)
+        st_w1["round_type"] = 2
+        st_w1["weekend_day"] = 1
+        st_w1["supactor_trammel"] = {11004: 26, 16004: 53, 26001: 40, 16003: 59, 16002: 35}
+        st_w1["store_items"] = [
+            {"id": 1112, "num": 1, "price": 110},
+            {"id": 1111, "num": 1, "price": 100},
+        ]
+        st_w1["gashapon_list"] = [
+            {"idx": 1, "cfg_id": 55, "price": 100, "mates": 0},
+            {"idx": 2, "cfg_id": 82, "price": 120, "mates": 0},
+            {"idx": 3, "cfg_id": 32, "price": 80, "mates": 0},
+        ]
+        st_w1["weekend_selections"] = {
+            17: {"sel_id": 17, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
+            19: {"sel_id": 19, "status": 1, "ps_cost": 0, "base_gold": 60, "tips_gold": 20, "total_gold": 80},
+            20: {"sel_id": 20, "status": 4, "ps_cost": -25, "base_gold": 220, "tips_gold": 30, "total_gold": 250},
+            6: {"sel_id": 6, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
+            13: {"sel_id": 13, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
+            14: {"sel_id": 14, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
+        }
+        wk1 = lc.evaluate_weekend_and_shop(st_w1, self.strategy)
+        self.assertEqual(wk1["best_act"], (6, 17), f"W1 ER=6 高价值扭蛋+急招重打工应首选周六扭蛋，实际: {wk1['headline']}")
+        self.assertIn("下周一🛒", wk1["best_compact"])
+        self.assertGreater(
+            wk1["act_ev_map"][(6, 17)]["total_ev"],
+            wk1["act_ev_map"][(8, 20)]["total_ev"] + 25.0,
+        )
+        # 防止 ev_b_inv 在周日托底期权里重复购买同一批 1112+1111 商店道具导致路线 B 虚高
+        self.assertLess(wk1["act_ev_map"][(8, 20)]["total_ev"], 420.0)
+
+        # 2) W1 周日 (ER=7) 仅剩 20 金但有急招重打工 + 商店有 1112/1111：应正确算入下周一扫货并首选急招重打工，且周日打工前 shop_buys 不超预算
+        st_w1_sun = lc.clone_state_snapshot(st_w1)
+        st_w1_sun["exp_round"] = 7
+        st_w1_sun["round"] = 7
+        st_w1_sun["weekend_day"] = 2
+        st_w1_sun["gold"] = 20
+        st_w1_sun["gashapon_list"] = []
+        wk1_sun = lc.evaluate_weekend_and_shop(st_w1_sun, self.strategy)
+        self.assertEqual(wk1_sun["best_act"], (8, 20))
+        self.assertIn("下周一🛒", wk1_sun["best_compact"])
+        self.assertEqual(wk1_sun["recommended_shop_buys"], [])
+
+        # 3) W2 周六 (ER=13) 实锤 120 金彩蛋 (#114 弹跳+100) + 急招重打工：周日盲盒不得反杀眼前实锤彩蛋
+        st_w2 = _make_base_state(exp_round=13, round_no=10, ps=85, gold=120)
+        st_w2["round_type"] = 2
+        st_w2["weekend_day"] = 1
+        st_w2["props"] = {k: 650 for k in range(101, 107)}
+        st_w2["gashapon_list"] = [{"idx": 1, "cfg_id": 114, "price": 120, "mates": 0}]
+        st_w2["store_items"] = []
+        st_w2["weekend_selections"] = dict(st_w1["weekend_selections"])
+        wk2 = lc.evaluate_weekend_and_shop(st_w2, self.strategy)
+        # 检查周六急招打工➔周日抽盲盒的路线分严格低于周六实锤彩蛋➔周日急招打工
+        self.assertNotIn("抽盲盒", wk2["act_ev_map"][(8, 20)]["compact"])
+
+        # 4) 路线 D3：周六残血外出野餐/划船特活(未碰街机) ➔ 周日保留街机特级机台 (status=3)
+        st_d3 = _make_base_state(exp_round=20, round_no=14, ps=50, gold=150)
+        st_d3["round_type"] = 2
+        st_d3["weekend_day"] = 1
+        st_d3["props"] = {k: 700 for k in range(101, 107)}
+        st_d3["store_items"] = []
+        st_d3["gashapon_list"] = []
+        st_d3["minigame_list"] = [{"idx": 1, "game_id": 4, "price": 150, "mates": 0}]
+        st_d3["weekend_selections"] = {
+            17: {"sel_id": 17, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
+            19: {"sel_id": 19, "status": 1, "ps_cost": 0, "base_gold": 60, "tips_gold": 20, "total_gold": 80},
+            20: {"sel_id": 20, "status": 1, "ps_cost": -25, "base_gold": 110, "tips_gold": 30, "total_gold": 140},
+            6: {"sel_id": 6, "status": 3, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
+            13: {"sel_id": 13, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
+            14: {"sel_id": 14, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
+        }
+        wk_d3 = lc.evaluate_weekend_and_shop(st_d3, self.strategy)
+        self.assertIn("特级", wk_d3["act_ev_map"][(1, 14)]["compact"])
+
+    # ------------------------------------------------------------------
+    # 16. 商店真名对齐 + 苦味饮料扣属性/酸奶加属性 EV 校准 + 特训牛奶 40%/60% + 1152 去重
+    # ------------------------------------------------------------------
+    def test_16_shop_real_names_bitter_penalty_and_milk_discount(self):
+        # 1) 同货架存在 1003 精力饮料++(65金+70体无副作用) 与 1201 苦味饮料(60金+80体扣10属性)：
+        #    缺口 <=70 体时应优先选无副作用的精力饮料++，不盲推苦味饮料扣属性
+        items_both = [
+            {"id": 1201, "num": 1, "price": 60},
+            {"id": 1003, "num": 1, "price": 65},
+        ]
+        pot = lc.find_best_stamina_potion(items_both, gold=150, cur_ps=45, ps_cap=130, target_ps=75)
+        self.assertIsNotNone(pot)
+        self.assertEqual(pot["id"], 1003, f"有精力饮料++可选时不应优先推扣属性的苦味饮料: {pot}")
+        self.assertEqual(pot["name"], "精力饮料++")
+
+        # 2) 仅剩苦味饮料救急时仍会正常买它救急，且 estimate_potion_stat_ev 准确反映负/正 EV
+        pot_only_bitter = lc.find_best_stamina_potion(
+            [{"id": 1201, "num": 1, "price": 60}], gold=100, cur_ps=35, ps_cap=130, target_ps=75
+        )
+        self.assertIsNotNone(pot_only_bitter)
+        self.assertEqual(pot_only_bitter["id"], 1201)
+        self.assertLess(pot_only_bitter["stat_ev"], 0.0)
+        self.assertGreater(lc.estimate_potion_stat_ev(lc.STORE_ITEM_CATALOG[1142]), 0.0)
+
+        # 3) 特训牛奶(40%) vs 特训牛奶+(60%) 与 器材指导书(20%) vs 器材指导书+(30%) 差异化校验
+        st_milk = _make_base_state(exp_round=9, round_no=9, ps=100, gold=200)
+        st_milk["store_items"] = [{"id": 1192, "num": 1, "price": 60}]
+        tip_milk = lc.format_weekday_shop_tip(st_milk, scored_cmds=[])
+        badge_milk = lc.extract_weekday_shop_badge(st_milk, scored_cmds=[])
+        self.assertIn("特训牛奶+", tip_milk)
+        self.assertIn("省60%体力", tip_milk)
+        self.assertIn("必买特训牛奶+", badge_milk)
+
+        scored_crit = [{"idx": 1, "name": "投射", "score": 110.0, "cmd": {"gold_count": 1, "rainbow_count": 0, "total_stat_gain": 60, "ps": -20, "fail_rate": 0}}]
+        eb1 = lc.eval_equip_boost_shop_advice("equip_boost_free", lc.STORE_ITEM_CATALOG[1181], 100, st_milk, scored_crit, 9, 1)
+        eb2 = lc.eval_equip_boost_shop_advice("equip_boost_free", lc.STORE_ITEM_CATALOG[1182], 130, st_milk, scored_crit, 9, 1)
+        self.assertTrue(eb1["recommend"] and eb2["recommend"])
+        self.assertGreater(eb2["now_boost"], eb1["now_boost"])
+
+        # 4) R25 商店含 0 金 1152(老板的赠礼+) 时只弹「🎁 0金免费领」，绝不再误弹「🛒 特调专属饮+」
+        st_gift = _make_base_state(exp_round=25, round_no=25, ps=110, gold=150)
+        st_gift["store_items"] = [{"id": 1152, "num": 1, "price": 0}]
+        badge_gift = lc.extract_weekday_shop_badge(st_gift, scored_cmds=[])
+        self.assertIn("0金免费领", badge_gift)
+        self.assertNotIn("特调专属饮+", badge_gift)
+
+        # 5) 大师课程已收录
+        for mid in (1171, 1172, 1173):
+            self.assertIn(mid, lc.STORE_ITEM_CATALOG)
+            self.assertEqual(lc.STORE_ITEM_CATALOG[mid]["cat"], "teammate")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

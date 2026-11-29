@@ -132,6 +132,41 @@
         <div id="overview-warnings"></div>
         <div class="goal-grid" id="overview-bottlenecks"></div>
       </section>
+
+      <section class="panel cloud-sync-panel" id="cloud-sync-panel">
+        <details class="cloud-sync-details" id="cloud-sync-details">
+          <summary class="cloud-sync-summary">
+            <span class="cloud-sync-title">☁️ 多端加密漫游</span>
+            <span class="cloud-sync-brief" id="cloud-sync-summary-badge">未开启 · 仅本机保存</span>
+          </summary>
+          <div class="cloud-sync-body" id="cloud-sync-body">
+            <p class="cloud-sync-desc">默认关闭 · 自愿开启后，本地用你的口令端到端加密同步笔记、器材池与偏科偏好，云端只存密文。</p>
+            <div class="cloud-sync-row">
+              <label class="chk-pill cloud-sync-toggle">
+                <input type="checkbox" id="cloud-sync-enabled" />
+                <span>开启多端自动漫游</span>
+              </label>
+              <span class="badge" id="cloud-sync-uid-badge">账号锚点探测中…</span>
+              <span class="panel-sub" id="cloud-sync-ver-meta"></span>
+            </div>
+            <div class="cloud-sync-row">
+              <input id="cloud-sync-passphrase" class="ctrl-input grow" type="text" placeholder="输入或生成漫游口令（例：北空-三分-8421，跨端填同一个即可）" autocomplete="off" />
+              <button type="button" class="action-btn" id="btn-cloud-gen-pass">🎲 随机口令</button>
+              <button type="button" class="action-btn action-btn-primary" id="btn-cloud-save">保存设置</button>
+              <button type="button" class="action-btn" id="btn-cloud-sync-now">🔄 立即同步</button>
+            </div>
+            <div class="cloud-sync-meta-row">
+              <span class="panel-sub" id="cloud-sync-status-msg"></span>
+              <details class="cloud-sync-adv">
+                <summary>自定义节点</summary>
+                <div class="cloud-sync-adv-inner">
+                  <input id="cloud-sync-endpoint" class="ctrl-input grow" type="url" placeholder="默认使用官方只读中转节点" autocomplete="off" />
+                </div>
+              </details>
+            </div>
+          </div>
+        </details>
+      </section>
     </section>
 
     <!-- ==================== 视图 2：单局复盘 ==================== -->

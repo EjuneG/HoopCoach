@@ -610,7 +610,7 @@ class WindowsFloatingHUD:
     ):
         import tkinter as tk
         from hud_badges import DEFAULT_HUD_ANCHORS
-        from win_diegetic_hud import PIL_AVAILABLE, Win32BadgePool
+        from win_diegetic_hud import PIL_AVAILABLE, Win32BadgePool, Win32LayeredBadgeWindow
 
         if IS_WINDOWS and master is None:
             try:
@@ -665,8 +665,10 @@ class WindowsFloatingHUD:
         self.body_win.attributes("-alpha", 0.90)
         self.body_win.configure(bg="#f59e0b")
 
-        # 方案 A 原生抗锯齿分层穿透角标池（10 枚）
+        # 方案 A 原生抗锯齿分层穿透角标池（10 枚）+ 1 枚独立跟拍状态胶囊（解耦育成与跟拍）
         self.badge_pool = Win32BadgePool(size=10)
+        self._live_scan_badge = Win32LayeredBadgeWindow()
+        self._live_scan_sig = None
         self._active_badge_specs: list[dict] = []
         self.trough_markup = "待命｜进入选人或育成自动贴标"
         self._top_slot_custom_offset = None
@@ -1146,6 +1148,10 @@ class WindowsFloatingHUD:
         self._cancel_prewarm_job()
         try:
             self.badge_pool.destroy_all()
+            try:
+                self._live_scan_badge.destroy()
+            except Exception:
+                pass
         except Exception:
             pass
         try:
@@ -1258,20 +1264,89 @@ class WindowsFloatingHUD:
             self._apply_current_markup()
         return "break"
 
+    def _sync_live_scan_overlay(
+        self,
+        game_hwnd: int,
+        rect: Optional[tuple[int, int, int, int]],
+        *,
+        force: bool = False,
+    ) -> None:
+        """在游戏窗口顶部居中实时渲染跨入口跟拍胶囊（笔记本/选笔记/器材库非育成画面同样可见，完全鼠标穿透）。"""
+        if self._closing or not self.user_enabled:
+            self._live_scan_badge.hide()
+            self._live_scan_sig = None
+            return
+        try:
+            from hud_badges import (
+                build_live_scan_badge_specs,
+                compute_game_content_box,
+                read_active_live_scan_hud_state,
+            )
+
+            scan_state = read_active_live_scan_hud_state()
+        except Exception:
+            scan_state = None
+        if not scan_state:
+            if self._live_scan_sig is not None or self._live_scan_badge._visible:
+                self._live_scan_badge.hide()
+                self._live_scan_sig = None
+            return
+
+        if not rect:
+            self._live_scan_badge.hide()
+            return
+        if IS_WINDOWS and self.follow_game_focus:
+            if not game_hwnd:
+                self._live_scan_badge.hide()
+                return
+            allowed = {game_hwnd}
+            if self._header_hwnd:
+                allowed.add(self._header_hwnd)
+            if self._body_hwnd:
+                allowed.add(self._body_hwnd)
+            allowed.update(self.badge_pool.get_hwnds())
+            if self._live_scan_badge.hwnd:
+                allowed.add(self._live_scan_badge.hwnd)
+            if not win32_is_foreground_in(allowed):
+                self._live_scan_badge.hide()
+                return
+
+        specs = build_live_scan_badge_specs(scan_state)
+        if not specs:
+            self._live_scan_badge.hide()
+            self._live_scan_sig = None
+            return
+
+        sp = specs[0]
+        sig = (
+            rect,
+            sp.get("style"),
+            sp.get("left"),
+            sp.get("right"),
+            scan_state.get("phase_state"),
+        )
+        if force or sig != self._live_scan_sig or not self._live_scan_badge._visible:
+            content_rect = compute_game_content_box(rect) or rect
+            self._live_scan_badge.show_spec(sp, content_rect)
+            self._live_scan_sig = sig
+
     def sync_position_and_raise(self, force=False, sync_badges: Optional[bool] = None):
         if self._closing:
             return False
         if self.drag_active:
             return True
 
+        game_hwnd = win32_find_game_hwnd() if IS_WINDOWS else 0
+        self._cached_game_hwnd = game_hwnd
+        rect = win32_query_game_rect() if game_hwnd else None
+
+        # 独立同步游戏内顶部「跟拍 HUD 胶囊」（即使当前在笔记页/器材库等 _scene_hidden 画面也能实时提示！）
+        self._sync_live_scan_overlay(game_hwnd, rect, force=force)
+
         # 1. 用户关闭或过场隐身 → 全隐藏（含角标池）
         if not self.user_enabled or self._scene_hidden:
             self._set_windows_visible(False, False)
             return True
-
-        game_hwnd = win32_find_game_hwnd() if IS_WINDOWS else 0
-        self._cached_game_hwnd = game_hwnd
-        rect = win32_query_game_rect() if game_hwnd else None
 
         # 2. 仅游戏在前台时显示（Windows 下彻底告别压住微信/浏览器/终端！）
         if IS_WINDOWS and self.follow_game_focus:
@@ -1284,6 +1359,8 @@ class WindowsFloatingHUD:
             if self._body_hwnd:
                 allowed.add(self._body_hwnd)
             allowed.update(self.badge_pool.get_hwnds())
+            if self._live_scan_badge.hwnd:
+                allowed.add(self._live_scan_badge.hwnd)
             if not win32_is_foreground_in(allowed):
                 self._set_windows_visible(False, False)
                 return True

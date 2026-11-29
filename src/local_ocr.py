@@ -1,0 +1,759 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+local_ocr.py — 通用开放文本/昵称纯本地 OCR 与指纹退化模块（供 P1-B 笔记三池 & P1-C 借卡大佬复用）
+
+安全与依赖边界：
+- 100% 纯只读、零内存读取、零 Hook DLL、零模拟键鼠输入；
+- 零新第三方 pip 依赖（仅 Python 标准库 + Pillow），100% 兼容 Windows rt1 冻结壳；
+- Windows 10/11 零依赖调用系统内置 Windows.Media.Ocr（通过短超时 PowerShell EncodedCommand + 环境变量传参，杜绝命令行注入）；
+- Linux / 无语言包 / 测试环境自动优雅降级，并支持可注入自定义后端（便于单测与扩展）；
+- 提供已知昵称模糊编辑距离纠偏与昵称条感知指纹退化槽位 (`v_nick_<hex>`)，便于后续日志自动回填真名。
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unicodedata
+from typing import Callable, Iterable, Optional
+
+try:
+    from PIL import Image
+except Exception:  # pragma: no cover
+    Image = None  # type: ignore
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+from screen_capture import _img_pixels
+
+IS_WINDOWS = sys.platform == "win32"
+
+# 游戏界面占位词黑名单：这些词绝不是真实好友昵称
+OCR_PLACEHOLDER_WORDS = frozenset({
+    "好友",
+    "好友助战",
+    "助战",
+    "协会",
+    "协会助战",
+    "我的",
+    "默认",
+    "玩家",
+    "coach",
+    "friend",
+    "guild",
+    "borrow",
+    "租借",
+    "已借",
+    "已借用",
+    "今日已借",
+})
+
+_NICK_FP_RE = re.compile(r"^v_nick_([0-9a-f]{8,32})$")
+
+# Windows.Media.Ocr PowerShell WinRT 脚本（通过环境变量接收图片路径与语言，杜绝路径引号/元字符注入）
+_WINRT_OCR_PS_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$imgPath = $env:LQSN_OCR_IMG
+$langTag = $env:LQSN_OCR_LANG
+if ([string]::IsNullOrWhiteSpace($imgPath) -or -not (Test-Path -LiteralPath $imgPath)) {
+    @{ ok = $false; error = 'image_not_found'; text = ''; lines = @() } | ConvertTo-Json -Compress
+    exit 0
+}
+try {
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+        $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+    })[0]
+    function Await-WinRt($op, $resultType) {
+        $task = $asTaskGeneric.MakeGenericMethod($resultType).Invoke($null, @($op))
+        $task.Wait() | Out-Null
+        return $task.Result
+    }
+
+    $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
+    $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
+    $null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
+    $null = [Windows.Media.Ocr.OcrEngine, Windows.Media.Ocr, ContentType=WindowsRuntime]
+    $null = [Windows.Media.Ocr.OcrResult, Windows.Media.Ocr, ContentType=WindowsRuntime]
+    $null = [Windows.Globalization.Language, Windows.Globalization, ContentType=WindowsRuntime]
+
+    $engine = $null
+    if (-not [string]::IsNullOrWhiteSpace($langTag)) {
+        try {
+            $lang = [Windows.Globalization.Language]::new($langTag)
+            if ([Windows.Media.Ocr.OcrEngine]::IsLanguageSupported($lang)) {
+                $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
+            }
+        } catch {
+            $engine = $null
+        }
+    }
+    if ($null -eq $engine) {
+        $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+    }
+    if ($null -eq $engine) {
+        @{ ok = $false; error = 'ocr_language_unavailable'; text = ''; lines = @() } | ConvertTo-Json -Compress
+        exit 0
+    }
+
+    $file = Await-WinRt ([Windows.Storage.StorageFile]::GetFileFromPathAsync($imgPath)) ([Windows.Storage.StorageFile])
+    $stream = Await-WinRt ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+    $decoder = Await-WinRt ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+    $bitmap = Await-WinRt ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+    $ocrRes = Await-WinRt ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+    $lines = @()
+    foreach ($ln in $ocrRes.Lines) {
+        if ($ln.Text) {
+            $lines += [string]$ln.Text
+        }
+    }
+    @{ ok = $true; error = ''; text = [string]$ocrRes.Text; lines = $lines } | ConvertTo-Json -Compress
+} catch {
+    @{ ok = $false; error = $_.Exception.Message; text = ''; lines = @() } | ConvertTo-Json -Compress
+}
+""".strip()
+
+_WINRT_OCR_ENCODED_CMD = base64.b64encode(_WINRT_OCR_PS_SCRIPT.encode("utf-16-le")).decode("ascii")
+
+
+def clean_ocr_text(text: str) -> str:
+    """清洗 OCR 输出中的控制字符、多余空白与首尾装饰杂符。"""
+    s = unicodedata.normalize("NFKC", str(text or ""))
+    s = re.sub(r"[\x00-\x1f\x7f]", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    s = s.strip("`'\"“”‘’|[](){}【】<>《》·•:：;；,，.。~～!！?？-_—")
+    return s.strip()
+
+
+def normalize_for_match(text: str) -> str:
+    """用于编辑距离比对的标准化字符串（保留中英文与数字，忽略大小写与标点空格）。"""
+    s = unicodedata.normalize("NFKC", str(text or "")).lower()
+    chars: list[str] = []
+    for ch in s:
+        cat = unicodedata.category(ch)
+        if cat.startswith(("L", "N")):
+            chars.append(ch)
+    return "".join(chars)
+
+
+def levenshtein_distance(a: str, b: str) -> int:
+    """纯 Python Levenshtein 编辑距离。"""
+    if a == b:
+        return 0
+    la, lb = len(a), len(b)
+    if la == 0:
+        return lb
+    if lb == 0:
+        return la
+    if la < lb:
+        a, b = b, a
+        la, lb = lb, la
+    prev = list(range(lb + 1))
+    for i, ca in enumerate(a, 1):
+        curr = [i] + [0] * lb
+        for j, cb in enumerate(b, 1):
+            cost = 0 if ca == cb else 1
+            curr[j] = min(
+                prev[j] + 1,      # delete
+                curr[j - 1] + 1,  # insert
+                prev[j - 1] + cost,
+            )
+        prev = curr
+    return prev[lb]
+
+
+def normalized_edit_similarity(a: str, b: str) -> float:
+    """归一化编辑相似度 [0.0, 1.0]。"""
+    if not a and not b:
+        return 1.0
+    if not a or not b:
+        return 0.0
+    dist = levenshtein_distance(a, b)
+    return max(0.0, 1.0 - dist / float(max(len(a), len(b))))
+
+
+def match_known_nickname(
+    raw_text: str,
+    known_names: Iterable[str],
+    *,
+    min_similarity: float = 0.55,
+    min_gap: float = 0.05,
+    allow_short_fuzzy: bool = False,
+) -> dict:
+    """
+    将 OCR 原始识别结果与日志真值好友名/词典做模糊编辑距离匹配纠偏。
+
+    返回：
+    {
+        "matched": bool,
+        "name": str,          # 命中时为标准真名，未命中时为清洗后的 raw_text
+        "raw_text": str,
+        "similarity": float,
+        "distance": int,
+        "method": str,        # "exact" | "fuzzy" | "ambiguous" | "unmatched" | "empty"
+    }
+    """
+    cleaned = clean_ocr_text(raw_text)
+    raw_norm = normalize_for_match(cleaned)
+    if not raw_norm:
+        return {
+            "matched": False,
+            "name": "",
+            "raw_text": cleaned,
+            "similarity": 0.0,
+            "distance": 0,
+            "method": "empty",
+        }
+
+    # 去重并保留原名
+    candidates: list[tuple[str, str]] = []
+    seen_norm: set[str] = set()
+    for kn in known_names or ():
+        orig = str(kn or "").strip()
+        kn_norm = normalize_for_match(orig)
+        if not orig or not kn_norm or kn_norm in seen_norm:
+            continue
+        seen_norm.add(kn_norm)
+        candidates.append((orig, kn_norm))
+
+    if not candidates:
+        return {
+            "matched": False,
+            "name": cleaned,
+            "raw_text": cleaned,
+            "similarity": 0.0,
+            "distance": len(raw_norm),
+            "method": "unmatched",
+        }
+
+    # 1. 精确归一化匹配
+    for orig, kn_norm in candidates:
+        if raw_norm == kn_norm:
+            return {
+                "matched": True,
+                "name": orig,
+                "raw_text": cleaned,
+                "similarity": 1.0,
+                "distance": 0,
+                "method": "exact",
+            }
+
+    # 2. 编辑距离 + 子串容错打分
+    scored: list[tuple[float, int, str, str]] = []
+    for orig, kn_norm in candidates:
+        dist = levenshtein_distance(raw_norm, kn_norm)
+        max_len = max(len(raw_norm), len(kn_norm))
+        min_len = min(len(raw_norm), len(kn_norm))
+        sim = 1.0 - dist / float(max_len)
+
+        # 处理 OCR 常见前后夹杂 1~2 个杂字符（如截到头像边角符号或截断末字）
+        is_substr = min_len >= 2 and (raw_norm in kn_norm or kn_norm in raw_norm)
+        if is_substr and (max_len - min_len) <= 2:
+            sim = min(0.95, max(sim, min_len / float(max_len) + 0.14))
+
+        # 短名防误伤闸门：开放好友昵称 <=2 字符禁止盲猜；封闭小词典（如 48 名球员简称）可显式开启 allow_short_fuzzy + min_gap 防歧义
+        if not allow_short_fuzzy:
+            if max_len <= 2 and dist >= 1 and not is_substr:
+                sim = min(sim, 0.40)
+            elif max_len == 3 and dist > 1 and not is_substr:
+                sim = min(sim, 0.45)
+
+        scored.append((sim, -dist, orig, kn_norm))
+
+    scored.sort(reverse=True)
+    best_sim, neg_best_dist, best_orig, _ = scored[0]
+    best_dist = -neg_best_dist
+    second_sim = scored[1][0] if len(scored) > 1 else 0.0
+
+    if best_sim < min_similarity:
+        return {
+            "matched": False,
+            "name": cleaned,
+            "raw_text": cleaned,
+            "similarity": round(best_sim, 4),
+            "distance": best_dist,
+            "method": "unmatched",
+        }
+
+    if len(scored) > 1 and best_sim < 0.92 and (best_sim - second_sim) < min_gap:
+        return {
+            "matched": False,
+            "name": cleaned,
+            "raw_text": cleaned,
+            "similarity": round(best_sim, 4),
+            "distance": best_dist,
+            "method": "ambiguous",
+        }
+
+    return {
+        "matched": True,
+        "name": best_orig,
+        "raw_text": cleaned,
+        "similarity": round(best_sim, 4),
+        "distance": best_dist,
+        "method": "fuzzy",
+    }
+
+
+def is_nickname_fingerprint(name: str) -> bool:
+    """判断字符串是否为昵称条图像指纹临时槽位（如 v_nick_0123456789abcdef）。"""
+    return bool(_NICK_FP_RE.match(str(name or "").strip()))
+
+
+def compute_nickname_strip_fingerprint(img, *, prefix: str = "v_nick_") -> str:
+    """
+    将好友/协会昵称条裁剪图像转换为稳定的 64-bit 混合 dHash 感知指纹临时槽位（v_nick_<16hex>）。
+    特点：
+    - 纯 Pillow 零第三方依赖，对分辨率缩放与轻微亮度/抗锯齿抖动鲁棒；
+    - 同一好友昵称条跨帧/跨分辨率输出相同或极近汉明距离的指纹；
+    - 便于后续玩家实际借卡上场触发日志真值时，自动按指纹回填并绑定真实昵称。
+    """
+    if Image is None or img is None:
+        return ""
+    try:
+        gray = img.convert("L")
+        w, h = gray.size
+        if w < 4 or h < 4:
+            return ""
+        # 适度内缩 2px 避开外框线干扰
+        mx = 1 if w >= 12 else 0
+        my = 1 if h >= 10 else 0
+        if mx or my:
+            gray = gray.crop((mx, my, w - mx, h - my))
+
+        pxs = _img_pixels(gray)
+        if not pxs:
+            return ""
+        lo = min(pxs)
+        hi = max(pxs)
+
+        # 纯色空白条退化为稳定亮度摘要，避免全 0 碰撞
+        if hi - lo < 10:
+            mean_v = int(round(sum(pxs) / float(len(pxs))))
+            digest = hashlib.sha256(f"flat:{mean_v // 8}:{w}x{h}".encode("ascii")).hexdigest()[:16]
+            return f"{prefix}{digest}"
+
+        # 线性对比度拉伸，增强跨亮度一致性
+        span = float(hi - lo)
+        stretched = Image.new("L", gray.size)
+        stretched.putdata([int(round((v - lo) * 255.0 / span)) for v in pxs])
+
+        resample = getattr(getattr(Image, "Resampling", Image), "BILINEAR", 2)
+        # 32-bit 水平梯度 dHash (9x4)
+        h_img = stretched.resize((9, 4), resample)
+        h_px = _img_pixels(h_img)
+        bits = 0
+        for row in range(4):
+            base = row * 9
+            for col in range(8):
+                bits = (bits << 1) | (1 if h_px[base + col] > h_px[base + col + 1] else 0)
+
+        # 32-bit 垂直梯度 dHash (8x5)
+        v_img = stretched.resize((8, 5), resample)
+        v_px = _img_pixels(v_img)
+        for row in range(4):
+            r0 = row * 8
+            r1 = (row + 1) * 8
+            for col in range(8):
+                bits = (bits << 1) | (1 if v_px[r0 + col] > v_px[r1 + col] else 0)
+
+        return f"{prefix}{bits:016x}"
+    except Exception:
+        return ""
+
+
+def nickname_fingerprint_distance(fp_a: str, fp_b: str) -> int:
+    """计算两个 v_nick_<hex> 感知指纹的汉明比特距离（0 表示完全一致；非法返回 64）。"""
+    ma = _NICK_FP_RE.match(str(fp_a or "").strip())
+    mb = _NICK_FP_RE.match(str(fp_b or "").strip())
+    if not ma or not mb or len(ma.group(1)) != len(mb.group(1)):
+        return 64
+    xor_val = int(ma.group(1), 16) ^ int(mb.group(1), 16)
+    return xor_val.bit_count() if hasattr(xor_val, "bit_count") else bin(xor_val).count("1")
+
+
+def _winrt_ocr_image(img, *, lang: str = "zh-Hans", timeout: float = 4.0) -> dict:
+    """
+    Windows 10/11 零依赖调用系统内置 Windows.Media.Ocr。
+    使用 -EncodedCommand + 环境变量传递临时图片路径，避免任何 shell 注入风险，
+    并在超时、缺失 PowerShell 或缺失语言包时优雅降级。
+    """
+    if not IS_WINDOWS:
+        return {
+            "ok": False,
+            "text": "",
+            "lines": [],
+            "confidence": 0.0,
+            "backend": "unsupported_platform",
+            "error": "winrt_ocr_windows_only",
+        }
+    if Image is None or img is None:
+        return {
+            "ok": False,
+            "text": "",
+            "lines": [],
+            "confidence": 0.0,
+            "backend": "winrt",
+            "error": "invalid_image",
+        }
+
+    tmp_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(prefix="lqsn_ocr_", suffix=".png", delete=False) as tf:
+            tmp_path = tf.name
+        # 小字条适度放大 2x 提升 Windows.Media.Ocr 中文小字召回率
+        work_img = img.convert("RGB")
+        w, h = work_img.size
+        if h < 48 and w > 0 and h > 0:
+            resample = getattr(getattr(Image, "Resampling", Image), "BILINEAR", 2)
+            scale = max(2, min(3, int(round(64.0 / float(h)))))
+            work_img = work_img.resize((w * scale, h * scale), resample)
+        work_img.save(tmp_path, format="PNG")
+
+        env = os.environ.copy()
+        env["LQSN_OCR_IMG"] = tmp_path
+        env["LQSN_OCR_LANG"] = str(lang or "zh-Hans")
+
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-EncodedCommand",
+                _WINRT_OCR_ENCODED_CMD,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(0.5, float(timeout)),
+            env=env,
+            creationflags=creationflags,
+        )
+        stdout = (proc.stdout or "").strip()
+        if proc.returncode != 0 or not stdout:
+            return {
+                "ok": False,
+                "text": "",
+                "lines": [],
+                "confidence": 0.0,
+                "backend": "winrt",
+                "error": f"powershell_failed_rc_{proc.returncode}",
+            }
+        # 取最后一个 JSON 对象，过滤可能混入的控制台提示
+        m = re.search(r"\{.*\}\s*$", stdout, re.S)
+        if not m:
+            return {
+                "ok": False,
+                "text": "",
+                "lines": [],
+                "confidence": 0.0,
+                "backend": "winrt",
+                "error": "invalid_json_output",
+            }
+        parsed = json.loads(m.group(0))
+        if not parsed.get("ok"):
+            return {
+                "ok": False,
+                "text": "",
+                "lines": [],
+                "confidence": 0.0,
+                "backend": "winrt",
+                "error": str(parsed.get("error") or "winrt_ocr_failed"),
+            }
+        raw_lines = parsed.get("lines") or []
+        if isinstance(raw_lines, str):
+            raw_lines = [raw_lines]
+        lines = [clean_ocr_text(x) for x in raw_lines if clean_ocr_text(x)]
+        text = clean_ocr_text(parsed.get("text") or " ".join(lines))
+        return {
+            "ok": bool(text or lines),
+            "text": text,
+            "lines": lines,
+            "confidence": 0.85 if (text or lines) else 0.0,
+            "backend": "winrt",
+            "error": "",
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "ok": False,
+            "text": "",
+            "lines": [],
+            "confidence": 0.0,
+            "backend": "winrt",
+            "error": "timeout",
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "text": "",
+            "lines": [],
+            "confidence": 0.0,
+            "backend": "winrt",
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    finally:
+        if tmp_path:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def _normalize_backend_result(raw, backend_name: str = "custom") -> dict:
+    """将自定义 OCR 后端返回的字符串 / 行列表 / 字典统一规整为标准结果字典。"""
+    if raw is None:
+        return {
+            "ok": False,
+            "text": "",
+            "lines": [],
+            "confidence": 0.0,
+            "backend": backend_name,
+            "error": "empty_result",
+        }
+    if isinstance(raw, str):
+        lines = [clean_ocr_text(ln) for ln in raw.splitlines() if clean_ocr_text(ln)]
+        text = clean_ocr_text(raw)
+        return {
+            "ok": bool(text or lines),
+            "text": text,
+            "lines": lines,
+            "confidence": 0.9 if (text or lines) else 0.0,
+            "backend": backend_name,
+            "error": "",
+        }
+    if isinstance(raw, (list, tuple)):
+        lines = [clean_ocr_text(str(ln)) for ln in raw if clean_ocr_text(str(ln))]
+        text = " ".join(lines)
+        return {
+            "ok": bool(lines),
+            "text": text,
+            "lines": lines,
+            "confidence": 0.9 if lines else 0.0,
+            "backend": backend_name,
+            "error": "",
+        }
+    if isinstance(raw, dict):
+        raw_lines = raw.get("lines") or []
+        if isinstance(raw_lines, str):
+            raw_lines = [raw_lines]
+        lines = [clean_ocr_text(str(ln)) for ln in raw_lines if clean_ocr_text(str(ln))]
+        text = clean_ocr_text(str(raw.get("text") or " ".join(lines)))
+        ok_flag = bool(raw.get("ok")) if "ok" in raw else bool(text or lines)
+        return {
+            "ok": ok_flag,
+            "text": text,
+            "lines": lines,
+            "confidence": float(raw.get("confidence") or (0.9 if ok_flag else 0.0)),
+            "backend": str(raw.get("backend") or backend_name),
+            "error": str(raw.get("error") or ""),
+        }
+    return {
+        "ok": False,
+        "text": "",
+        "lines": [],
+        "confidence": 0.0,
+        "backend": backend_name,
+        "error": f"unsupported_backend_return:{type(raw).__name__}",
+    }
+
+
+class LocalOcrEngine:
+    """
+    通用本地 OCR 引擎：
+    - 默认在 Windows 10/11 调用系统内置 Windows.Media.Ocr；
+    - 在 Linux / 无语言包环境下优雅降级，并支持注入自定义 callable backend 便于单测与插件扩展；
+    - 当系统 OCR 不可用或未识出合法文本时，自动退化为昵称条感知指纹槽位 `v_nick_<hex>`。
+    """
+
+    def __init__(
+        self,
+        *,
+        backend: Optional[Callable] = None,
+        default_lang: str = "zh-Hans",
+        timeout: float = 4.0,
+    ):
+        self.backend = backend
+        self.default_lang = str(default_lang or "zh-Hans")
+        self.timeout = float(timeout)
+        self._winrt_disabled_reason: str = ""
+
+    def recognize_text(
+        self,
+        img,
+        *,
+        lang: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> dict:
+        if img is None:
+            return {
+                "ok": False,
+                "text": "",
+                "lines": [],
+                "confidence": 0.0,
+                "backend": "none",
+                "error": "null_image",
+            }
+        use_lang = str(lang or self.default_lang)
+        use_timeout = self.timeout if timeout is None else float(timeout)
+
+        if callable(self.backend):
+            try:
+                try:
+                    raw = self.backend(img, use_lang)
+                except TypeError:
+                    raw = self.backend(img)
+                return _normalize_backend_result(raw, backend_name="custom")
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "text": "",
+                    "lines": [],
+                    "confidence": 0.0,
+                    "backend": "custom",
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+
+        if not IS_WINDOWS:
+            return {
+                "ok": False,
+                "text": "",
+                "lines": [],
+                "confidence": 0.0,
+                "backend": "unavailable",
+                "error": "non_windows_no_local_ocr_backend",
+            }
+
+        if self._winrt_disabled_reason:
+            return {
+                "ok": False,
+                "text": "",
+                "lines": [],
+                "confidence": 0.0,
+                "backend": "winrt_disabled",
+                "error": self._winrt_disabled_reason,
+            }
+
+        res = _winrt_ocr_image(img, lang=use_lang, timeout=use_timeout)
+        if not res.get("ok") and res.get("error") in ("ocr_language_unavailable", "FileNotFoundError"):
+            self._winrt_disabled_reason = str(res.get("error"))
+        return res
+
+    def recognize_nickname(
+        self,
+        img,
+        known_names: Optional[Iterable[str]] = None,
+        *,
+        min_similarity: float = 0.55,
+        lang: Optional[str] = None,
+    ) -> dict:
+        """
+        识别昵称条：
+        1. 先尝试本地 OCR；
+        2. 过滤占位词黑名单并尝试日志真值好友名模糊编辑距离纠偏；
+        3. 若 OCR 不可用或结果无效，自动退化为 `v_nick_<hash>` 感知指纹临时槽位。
+        """
+        fp = compute_nickname_strip_fingerprint(img)
+        ocr_res = self.recognize_text(img, lang=lang)
+        raw_text = clean_ocr_text(ocr_res.get("text") or "")
+
+        # 过滤掉纯占位词（如 "好友助战" / "COACH"）
+        if raw_text and normalize_for_match(raw_text) in {normalize_for_match(w) for w in OCR_PLACEHOLDER_WORDS}:
+            raw_text = ""
+
+        if ocr_res.get("ok") and raw_text:
+            if known_names:
+                matched = match_known_nickname(raw_text, known_names, min_similarity=min_similarity)
+                if matched.get("matched"):
+                    return {
+                        "ok": True,
+                        "name": matched["name"],
+                        "raw_text": raw_text,
+                        "source": "ocr_matched",
+                        "matched_known": True,
+                        "similarity": matched["similarity"],
+                        "fingerprint": fp,
+                        "is_fingerprint_fallback": False,
+                        "backend": ocr_res.get("backend", ""),
+                        "error": "",
+                    }
+            # 未命中已知好友但识出了合法开放昵称（新好友 / 协会大佬）
+            if len(normalize_for_match(raw_text)) >= 1:
+                return {
+                    "ok": True,
+                    "name": raw_text,
+                    "raw_text": raw_text,
+                    "source": "ocr_raw",
+                    "matched_known": False,
+                    "similarity": 0.0,
+                    "fingerprint": fp,
+                    "is_fingerprint_fallback": False,
+                    "backend": ocr_res.get("backend", ""),
+                    "error": "",
+                }
+
+        # 自动退化为图像感知指纹临时槽位
+        return {
+            "ok": bool(fp),
+            "name": fp,
+            "raw_text": raw_text,
+            "source": "fingerprint",
+            "matched_known": False,
+            "similarity": 0.0,
+            "fingerprint": fp,
+            "is_fingerprint_fallback": True,
+            "backend": ocr_res.get("backend", ""),
+            "error": str(ocr_res.get("error") or ""),
+        }
+
+
+_DEFAULT_OCR_ENGINE: Optional[LocalOcrEngine] = None
+
+
+def get_default_ocr_engine() -> LocalOcrEngine:
+    global _DEFAULT_OCR_ENGINE
+    if _DEFAULT_OCR_ENGINE is None:
+        _DEFAULT_OCR_ENGINE = LocalOcrEngine()
+    return _DEFAULT_OCR_ENGINE
+
+
+def recognize_text(
+    img,
+    *,
+    lang: str = "zh-Hans",
+    backend: Optional[Callable] = None,
+    timeout: float = 4.0,
+) -> dict:
+    if backend is not None:
+        return LocalOcrEngine(backend=backend, default_lang=lang, timeout=timeout).recognize_text(img)
+    return get_default_ocr_engine().recognize_text(img, lang=lang, timeout=timeout)
+
+
+def recognize_nickname(
+    img,
+    known_names: Optional[Iterable[str]] = None,
+    *,
+    backend: Optional[Callable] = None,
+    min_similarity: float = 0.55,
+    lang: str = "zh-Hans",
+) -> dict:
+    if backend is not None:
+        return LocalOcrEngine(backend=backend, default_lang=lang).recognize_nickname(
+            img, known_names=known_names, min_similarity=min_similarity
+        )
+    return get_default_ocr_engine().recognize_nickname(
+        img, known_names=known_names, min_similarity=min_similarity, lang=lang
+    )

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import glob
 import html
+import json
 import os
 import re
 import sys
@@ -404,6 +405,9 @@ def compute_badge_position(
         if anchor == "bottom_center":
             tx = ax - pw // 2
             ty = ay - ph + 2
+        elif anchor == "center":
+            tx = ax - pw // 2
+            ty = ay - ph // 2
         elif anchor == "left":
             tx = ax
             ty = ay - ph // 2
@@ -1698,3 +1702,222 @@ class PredictiveViewState:
                 self.clear()
                 return real_mode
         return self.target_mode
+
+
+# ── 跨端游戏内「实时跟拍 HUD 胶囊」状态共享与角标构造器 ──
+
+_LIVE_SCAN_HUD_CACHE: dict[str, tuple[float, int, Optional[dict]]] = {}
+
+
+def get_live_scan_hud_state_path() -> str:
+    """返回跨进程/跨入口共享的游戏内跟拍 HUD 状态文件路径（纯本地只读状态文件）。"""
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(repo_root, "data", "live_scan_hud_state.json")
+
+
+def publish_live_scan_hud_state(
+    state: dict,
+    *,
+    ttl_sec: Optional[float] = None,
+    path: Optional[str] = None,
+) -> None:
+    """原子发布实时跟拍状态供游戏内原生穿透 HUD（Windows / Linux）消费。"""
+    target = path or get_live_scan_hud_state_path()
+    now = time.time()
+    active = bool(state.get("active"))
+    phase = str(state.get("phase_state") or ("scanning" if active else "idle"))
+    if ttl_sec is None:
+        ttl = 8.0 if active else (3.2 if phase == "done" else 1.8)
+    else:
+        ttl = max(0.0, float(ttl_sec))
+    payload = dict(state)
+    payload["updated_at"] = round(now, 3)
+    payload["expires_at"] = round(now + ttl, 3)
+    try:
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        tmp = f"{target}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+        os.replace(tmp, target)
+    except Exception:
+        pass
+
+
+def clear_live_scan_hud_state(path: Optional[str] = None) -> None:
+    """立即清除游戏内跟拍 HUD 胶囊状态。"""
+    target = path or get_live_scan_hud_state_path()
+    try:
+        if os.path.exists(target):
+            os.remove(target)
+    except Exception:
+        pass
+    _LIVE_SCAN_HUD_CACHE.pop(target, None)
+
+
+def read_active_live_scan_hud_state(
+    now: Optional[float] = None,
+    path: Optional[str] = None,
+) -> Optional[dict]:
+    """轻量读取当前仍处于有效期内的实时跟拍状态（过期或不存在返回 None）。"""
+    target = path or get_live_scan_hud_state_path()
+    ts = time.time() if now is None else float(now)
+    try:
+        st = os.stat(target)
+    except OSError:
+        _LIVE_SCAN_HUD_CACHE.pop(target, None)
+        return None
+    cached = _LIVE_SCAN_HUD_CACHE.get(target)
+    data: Optional[dict]
+    if cached is not None and cached[0] == st.st_mtime and cached[1] == st.st_size:
+        data = cached[2]
+    else:
+        try:
+            with open(target, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            data = raw if isinstance(raw, dict) else None
+        except Exception:
+            data = None
+        _LIVE_SCAN_HUD_CACHE[target] = (st.st_mtime, st.st_size, data)
+    if not isinstance(data, dict):
+        return None
+    expires_at = float(data.get("expires_at") or 0.0)
+    if expires_at <= 0.0 or ts > expires_at:
+        return None
+    phase = str(data.get("phase_state") or "")
+    if not data.get("active") and phase not in ("done", "warn"):
+        return None
+    return data
+
+
+def _format_live_scan_three_lights_markup(three_lights: dict) -> str:
+    if not isinstance(three_lights, dict):
+        return ""
+    parts: list[str] = []
+    for key, label in (("own", "我"), ("friend", "友"), ("guild", "协")):
+        info = three_lights.get(key)
+        if not isinstance(info, dict):
+            continue
+        light = str(info.get("light") or "gray")
+        cnt = int(info.get("count") or 0)
+        if light == "green":
+            parts.append(f"<span foreground='#0f766e' weight='bold'>{label}✓{cnt}</span>")
+        elif info.get("continuity_broken") or info.get("mixed_order_detected"):
+            parts.append(f"<span foreground='#be123c' weight='bold'>{label}!</span>")
+        elif cnt > 0:
+            parts.append(f"<span foreground='#1d4ed8' weight='bold'>{label}●{cnt}</span>")
+        else:
+            parts.append(f"<span foreground='#94a3b8'>{label}○</span>")
+    return " ".join(parts)
+
+
+def build_live_scan_badge_specs(scan_state: Optional[dict]) -> list[dict]:
+    """
+    将实时跟拍状态（笔记彩+红 / 器材库 SSR）构造成 1 枚悬浮于游戏窗口顶部居中的穿透角标，
+    Windows `Win32BadgePool` 与 Linux `FloatingHUD` 共用同一份规格，让玩家滑动时全程心里有数。
+    """
+    if not isinstance(scan_state, dict):
+        return []
+    kind = str(scan_state.get("kind") or "note").strip().lower()
+    active = bool(scan_state.get("active"))
+    phase = str(scan_state.get("phase_state") or ("scanning" if active else "done"))
+
+    if kind == "equip":
+        ssr_cnt = int(scan_state.get("ssr_count") or 0)
+        new_cnt = int(scan_state.get("new_count") or 0)
+        reached = bool(scan_state.get("reached_sr_boundary"))
+        if phase == "done":
+            style = "shop"
+            left = "器材完工"
+            new_s = f" (+{new_cnt}新)" if new_cnt > 0 else ""
+            right = (
+                f"<span foreground='#0f766e' weight='bold'>已自动入库!</span>  "
+                f"<b>SSR {ssr_cnt} 张{html.escape(new_s)}</b>"
+            )
+        elif phase == "waiting":
+            style = "unknown"
+            left = "跟拍器材"
+            right = "<span foreground='#435370'>请切回游戏打开器材库，露出 SR 紫框自动停</span>"
+        else:
+            style = "shop" if reached else "second"
+            left = "已到SR" if reached else "跟拍器材"
+            new_s = f" <span foreground='#0f766e' weight='bold'>+{new_cnt}新</span>" if new_cnt > 0 else ""
+            tip = "正在核销入库…" if reached else "慢滑至露出 SR 紫框自动停"
+            right = f"<b>SSR {ssr_cnt} 张</b>{new_s}  <span foreground='#6c7d9c'>{html.escape(tip)}</span>"
+        return [{
+            "rx": 0.500,
+            "ry": 0.056,
+            "anchor": "center",
+            "style": style,
+            "left": left,
+            "right": right,
+            "live_scan": True,
+        }]
+
+    # 默认：笔记跟拍（只录彩+红，新手首屏顺手收金）
+    rainbow = int(scan_state.get("rainbow_count") or 0)
+    red = int(scan_state.get("red_count") or 0)
+    gold = int(scan_state.get("gold_count") or 0)
+    total = int(scan_state.get("total_cards") or (rainbow + red + gold))
+    broken = bool(scan_state.get("continuity_broken"))
+    mixed = bool(scan_state.get("mixed_order_detected"))
+    active_view = str(scan_state.get("active_view") or "")
+    three_lights = scan_state.get("three_lights") or {}
+
+    tier_bits = [
+        f"<span foreground='#d97706' weight='bold'>彩{rainbow}</span>",
+        f"<span foreground='#dc2626' weight='bold'>红{red}</span>",
+    ]
+    if gold > 0:
+        tier_bits.append(f"<span foreground='#b45309'>金{gold}</span>")
+    tier_mk = " · ".join(tier_bits)
+
+    lights_mk = ""
+    if active_view == "formation_train_note_select_view":
+        lm = _format_live_scan_three_lights_markup(three_lights)
+        if lm:
+            lights_mk = f"  [{lm}]"
+
+    if phase == "done":
+        style = "shop"
+        left = "扫完入库"
+        right = (
+            f"<span foreground='#0f766e' weight='bold'>✓ 已自动保存</span>  "
+            f"{tier_mk}{lights_mk}"
+        )
+    elif mixed:
+        style = "warn"
+        left = "切品质序!"
+        right = (
+            f"<span foreground='#be123c' weight='bold'>请先点【品质排序(降序)】再滑</span>  "
+            f"({tier_mk})"
+        )
+    elif broken:
+        style = "warn"
+        left = "滑太快!"
+        right = (
+            f"<span foreground='#be123c' weight='bold'>往回微滚半行接上</span>  "
+            f"{tier_mk}{lights_mk}"
+        )
+    elif total == 0:
+        style = "unknown"
+        left = "跟拍彩红"
+        right = (
+            "<span foreground='#1e3a5f' weight='bold'>先点【品质降序】</span>  "
+            "<span foreground='#435370'>往下滑到露出金卡即自动停</span>"
+        )
+    else:
+        style = "second"
+        left = "跟拍彩红"
+        ok_tag = "<span foreground='#0f766e' weight='bold'>✓衔接正常</span>"
+        tip = "切下栏或露金卡停" if active_view == "formation_train_note_select_view" else "露金卡自动停"
+        right = f"{tier_mk}  {ok_tag}{lights_mk}  <span foreground='#6c7d9c'>{tip}</span>"
+
+    return [{
+        "rx": 0.500,
+        "ry": 0.056,
+        "anchor": "center",
+        "style": style,
+        "left": left,
+        "right": right,
+        "live_scan": True,
+    }]

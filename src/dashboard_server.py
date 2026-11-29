@@ -40,6 +40,7 @@ SRC_DIR = os.path.join(BASE_DIR, "src")
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
+import cloud_sync
 import equipment_advisor
 import live_coach as lc
 import note_advisor
@@ -247,6 +248,34 @@ class DashboardEngine:
         self._archive_index: dict[str, str] = {}
         self._archive_dir_mtime: float = -1.0
         self._pool_sync_lock = threading.Lock()
+        self._live_scan_lock = threading.RLock()
+        self._equip_live_scan: dict[str, Any] = {
+            "active": False,
+            "stop_event": None,
+            "thread": None,
+            "session": None,
+            "started_at": 0.0,
+            "finished_at": 0.0,
+            "before_cfgs": set(),
+            "status": None,
+            "auto_stopped": False,
+            "last_error": "",
+            "commit_result": None,
+        }
+        self._note_live_scan: dict[str, Any] = {
+            "active": False,
+            "stop_event": None,
+            "thread": None,
+            "session": None,
+            "started_at": 0.0,
+            "finished_at": 0.0,
+            "before_own": 0,
+            "before_borrowed": 0,
+            "status": None,
+            "auto_stopped": False,
+            "last_error": "",
+            "commit_result": None,
+        }
         self.docs_dir: Optional[str] = None
         self.log_dir: Optional[str] = None
         self.strategy_name: str = "training_flow"
@@ -497,6 +526,81 @@ class DashboardEngine:
         raw = equip_pool if isinstance(equip_pool, dict) else (_safe_read_json(EQUIP_POOL_FILE, {}) or {})
         return equipment_advisor.apply_equip_overrides(raw, self.equip_db)
 
+    def _trigger_cloud_push_background(self) -> None:
+        """若用户已主动开启多端加密漫游，后台静默推送最新本地池（默认关闭零网络开销）。"""
+        docs_dir = self.docs_dir
+
+        def _worker() -> None:
+            try:
+                cloud_sync.push_if_enabled(docs_dir=docs_dir)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, name="dash-cloud-push", daemon=True).start()
+
+    def _collect_known_friends(self, note_pool: Optional[dict] = None, equip_pool: Optional[dict] = None) -> list[str]:
+        npool = note_pool if isinstance(note_pool, dict) else (_safe_read_json(NOTE_POOL_FILE, {}) or {})
+        epool = equip_pool if isinstance(equip_pool, dict) else self._load_effective_equip_pool()
+        names: set[str] = set()
+        for nb in (npool.get("borrowed_notes") or {}).values():
+            if isinstance(nb, dict):
+                fr = str(nb.get("friend") or "").strip()
+                if fr and fr != "好友助战" and not fr.startswith("v_nick_"):
+                    names.add(fr)
+        for rv in (npool.get("nickname_bindings") or {}).values():
+            rs = str(rv or "").strip()
+            if rs and rs != "好友助战" and not rs.startswith("v_nick_"):
+                names.add(rs)
+        for card in (epool.get("borrowed_cards") or {}).values():
+            if isinstance(card, dict):
+                bf = str(card.get("borrow_friend") or "").strip()
+                if bf and not bf.startswith("v_nick_"):
+                    names.add(bf)
+        for entries in (epool.get("borrow_lenders") or {}).values():
+            if isinstance(entries, list):
+                for it in entries:
+                    if isinstance(it, dict):
+                        ln = str(it.get("lender_name") or "").strip()
+                        if ln and not ln.startswith("v_nick_"):
+                            names.add(ln)
+        return sorted(names)
+
+    @staticmethod
+    def _build_note_buckets_status(note_pool: Optional[dict]) -> dict[str, Any]:
+        npool = note_pool if isinstance(note_pool, dict) else {}
+        summary = note_advisor.get_note_pool_bucket_summary(npool)
+        fr = summary.get("freshness") if isinstance(summary.get("freshness"), dict) else {}
+        b_map = fr.get("buckets") if isinstance(fr.get("buckets"), dict) else {}
+        counts = {
+            "own": int(summary.get("own_count") or 0),
+            "friend": int(summary.get("friend_count") or 0),
+            "guild": int(summary.get("guild_count") or 0),
+        }
+        labels = {"own": "我的", "friend": "好友", "guild": "协会"}
+        buckets_out: dict[str, dict] = {}
+        for bk in ("own", "friend", "guild"):
+            binfo = b_map.get(bk) if isinstance(b_map.get(bk), dict) else {}
+            st = str(binfo.get("state") or "log_only")
+            buckets_out[bk] = {
+                "bucket": bk,
+                "label": labels[bk],
+                "state": st,
+                "state_label": str(binfo.get("label") or ("已核验最新" if st == "verified" else ("检测到变动" if st == "dirty" else "仅日志推算"))),
+                "count": counts[bk],
+                "last_sweep_mtime": float(binfo.get("last_sweep_mtime") or 0.0),
+                "last_sweep_date": str(binfo.get("last_sweep_date") or ""),
+            }
+        return {
+            "own": buckets_out["own"],
+            "friend": buckets_out["friend"],
+            "guild": buckets_out["guild"],
+            "dual_source_count": int(summary.get("dual_source_count") or 0),
+            "borrowed_total": int(summary.get("borrowed_total") or 0),
+            "soft_archived_count": int(summary.get("soft_archived_count") or 0),
+            "overall_state": str(fr.get("state") or "log_only"),
+            "overall_label": str(fr.get("label") or "仅日志推算"),
+        }
+
     def _compute_sync_status(
         self,
         runs: Optional[list[dict]] = None,
@@ -559,14 +663,26 @@ class DashboardEngine:
                 "dirty_count": 0,
             }
 
+        owned_cards_map = epool.get("owned_cards") or {}
+        owned_ssr_count = 0
+        for cid_str, info in owned_cards_map.items():
+            cid = int((info or {}).get("cfg_id") or (cid_str if str(cid_str).isdigit() else 0)) if isinstance(info, dict) else (int(cid_str) if str(cid_str).isdigit() else 0)
+            meta = self._get_equip_meta(cid) if cid else {}
+            rar = str(meta.get("rarity") or "").upper()
+            if not rar or rar == "SSR":
+                owned_ssr_count += 1
+
         return {
             "log_dir_ok": log_dir_ok,
             "runs_count": len(runs_list),
             "owned_actors": len(npool.get("owned_actors") or []),
             "own_notes": len(npool.get("own_notes") or {}),
             "borrowed_notes": len(npool.get("borrowed_notes") or {}),
-            "owned_equips": len(epool.get("owned_cards") or {}),
+            "owned_equips": owned_ssr_count,
+            "owned_equips_total": len(owned_cards_map),
             "freshness": freshness,
+            "equip_freshness": epool.get("freshness") or {},
+            "note_buckets": self._build_note_buckets_status(npool),
         }
 
     def scan_runs_and_sync_pools(
@@ -642,6 +758,7 @@ class DashboardEngine:
             export_static_snapshot(self)
         except Exception:
             pass
+        self._trigger_cloud_push_background()
         res["sync_status"] = self._compute_sync_status()
         return res
 
@@ -668,6 +785,7 @@ class DashboardEngine:
             export_static_snapshot(self)
         except Exception:
             pass
+        self._trigger_cloud_push_background()
         res["sync_status"] = self._compute_sync_status(log_dir=l_dir)
         return res
 
@@ -694,6 +812,7 @@ class DashboardEngine:
             export_static_snapshot(self)
         except Exception:
             pass
+        self._trigger_cloud_push_background()
         res["sync_status"] = self._compute_sync_status()
         return res
 
@@ -707,8 +826,743 @@ class DashboardEngine:
             export_static_snapshot(self)
         except Exception:
             pass
+        self._trigger_cloud_push_background()
         res["sync_status"] = self._compute_sync_status()
         return res
+
+    def visual_scan_equip(
+        self,
+        image_base64: str = "",
+        capture_window: bool = False,
+        authoritative_sweep: Optional[bool] = None,
+    ) -> dict[str, Any]:
+        """P1-A 纯 Pillow 器材库截图识别（支持前端 Ctrl+V 贴图或直接抓游戏窗口一帧）。"""
+        try:
+            import equip_visual_scanner
+            import screen_capture
+        except Exception as exc:
+            return {"ok": False, "error": f"视觉识别模块加载失败：{exc}"}
+
+        try:
+            if image_base64:
+                img = screen_capture.load_image_from_base64(image_base64)
+            elif capture_window:
+                img = screen_capture.capture_game_frame()
+                if img is None:
+                    return {"ok": False, "error": "未检测到可见的《篮球少女》游戏窗口或抓屏失败，请先打开游戏器材库界面，或直接截图 Ctrl+V 粘贴到此处。"}
+            else:
+                return {"ok": False, "error": "请提供截图数据或开启 capture_window"}
+        except Exception as exc:
+            return {"ok": False, "error": f"读取截图失败：{exc}"}
+
+        res = equip_visual_scanner.scan_single_image_and_commit(
+            img,
+            authoritative_sweep=authoritative_sweep,
+            commit=True,
+        )
+        if not res.get("ok"):
+            return res
+        self.invalidate_caches()
+        try:
+            export_static_snapshot(self)
+        except Exception:
+            pass
+        self._trigger_cloud_push_background()
+        res["sync_status"] = self._compute_sync_status()
+        return res
+
+    def visual_scan_note(
+        self,
+        image_b64: str = "",
+        capture_live: bool = False,
+        view_type: str = "auto",
+        cur_main_actor_id: Optional[int] = None,
+        authoritative_sweep: Optional[bool] = None,
+    ) -> dict[str, Any]:
+        """P1-B 纯 Pillow 笔记全三池截图识别（支持前端抓取游戏窗口或选图/Ctrl+V 贴图即时识别入库）。"""
+        try:
+            import note_visual_scanner
+            import screen_capture
+        except Exception as exc:
+            return {"ok": False, "error": f"笔记视觉识别模块加载失败：{exc}"}
+
+        try:
+            if image_b64:
+                img = screen_capture.load_image_from_base64(image_b64)
+            elif capture_live:
+                img = screen_capture.capture_game_frame()
+                if img is None:
+                    return {
+                        "ok": False,
+                        "error": "未检测到可见的《篮球少女》游戏窗口或抓屏失败，请先打开游戏笔记界面，或直接截图 Ctrl+V 粘贴到此处。",
+                    }
+            else:
+                return {"ok": False, "error": "请提供截图数据 (image_b64) 或开启 capture_live"}
+        except Exception as exc:
+            return {"ok": False, "error": f"读取截图失败：{exc}"}
+
+        known_friends = self._collect_known_friends()
+        res = note_visual_scanner.scan_single_note_image_and_commit(
+            img,
+            view_type=view_type or "auto",
+            cur_main_actor_id=cur_main_actor_id,
+            known_friends=known_friends,
+            authoritative_sweep=authoritative_sweep,
+            commit=True,
+            pool_file=NOTE_POOL_FILE,
+        )
+        if not res.get("ok"):
+            return res
+        self.invalidate_caches()
+        try:
+            export_static_snapshot(self)
+        except Exception:
+            pass
+        self._trigger_cloud_push_background()
+        sync_status = self._compute_sync_status()
+        res["sync_status"] = sync_status
+        res["note_buckets"] = sync_status.get("note_buckets") or {}
+        return res
+
+    # ── 连续后台只读跟拍会话（器材库 & 笔记全三池：点开始 -> 游戏里自然滑动 -> 自动亮绿完成） ──
+
+    def _build_equip_live_snapshot(self, state_dict: dict[str, Any], *, include_sync: bool = False) -> dict[str, Any]:
+        sess = state_dict.get("session")
+        before_cfgs: set[int] = set(state_dict.get("before_cfgs") or set())
+        active = bool(state_dict.get("active"))
+        auto_stopped = bool(state_dict.get("auto_stopped"))
+        last_error = str(state_dict.get("last_error") or "")
+        started_at = float(state_dict.get("started_at") or 0.0)
+        finished_at = float(state_dict.get("finished_at") or 0.0)
+        elapsed = round(max(0.0, (time.time() if active else (finished_at or time.time())) - started_at), 1) if started_at else 0.0
+
+        cards_out: list[dict[str, Any]] = []
+        new_names: list[str] = []
+        frames_processed = 0
+        valid_frames = int(state_dict.get("valid_frames") or 0)
+        reached_sr = False
+        auth_sweep = False
+        detail_count = 0
+
+        if sess is not None:
+            frames_processed = int(getattr(sess, "frames_processed", 0))
+            reached_sr = bool(getattr(sess, "reached_sr_boundary", False))
+            auth_sweep = bool(getattr(sess, "is_authoritative_sweep", False))
+            detail_count = len(getattr(sess, "detail_updates", {}) or {})
+            ssr_map = getattr(sess, "ssr_cards", {}) or {}
+            for cid, card in sorted(ssr_map.items(), key=lambda kv: (-int(kv[1].get("level") or 0), -int(kv[1].get("awake_level") or 0), int(kv[0]))):
+                is_new = int(cid) not in before_cfgs
+                nm = str(card.get("name") or cid)
+                if is_new:
+                    new_names.append(nm)
+                cards_out.append({
+                    "cfg_id": int(cid),
+                    "name": nm,
+                    "level": int(card.get("level") or 50),
+                    "awake_level": int(card.get("awake_level") or 0),
+                    "break_level": int(card.get("break_level") or 0),
+                    "is_new": is_new,
+                })
+
+        ssr_count = len(cards_out)
+        commit_res = state_dict.get("commit_result") if isinstance(state_dict.get("commit_result"), dict) else None
+
+        if active:
+            if last_error:
+                phase_state = "waiting"
+                phase_hint = last_error
+            elif ssr_count == 0:
+                phase_state = "scanning"
+                phase_hint = "已开启实时跟拍！请切回游戏打开「器材库」（按品质降序），慢慢向下滑动即可自动识别。"
+            elif reached_sr:
+                phase_state = "finishing"
+                phase_hint = f"已扫到 SR 紫框边界（累计 {ssr_count} 张 SSR），正在自动核销入库…"
+            else:
+                extra = f"，发现 {len(new_names)} 张新 SSR" if new_names else ""
+                phase_hint = f"正在跟拍：已认出 {ssr_count} 张 SSR{extra} · 请继续在游戏里往下滑，露出 SR 紫框即自动完成（或随时点「停止并保存」）。"
+                phase_state = "scanning"
+        else:
+            if auto_stopped and auth_sweep:
+                phase_state = "done"
+                extra = f"，新补录 {len(new_names)} 张" if new_names else "（与现有库一致，已刷新核验时间）"
+                phase_hint = f"盘点完成！已扫过 SR 边界，共核验 {ssr_count} 张自有 SSR{extra}，器材库已亮 🟢 已核验最新。"
+            elif commit_res and commit_res.get("ok") and ssr_count > 0:
+                phase_state = "done"
+                extra = f"，新增 {len(new_names)} 张" if new_names else ""
+                phase_hint = f"已保存本次增量跟拍：共识别 {ssr_count} 张自有 SSR{extra}（未滑过 SR 边界，已有器材绝不被误删）。"
+            elif ssr_count == 0 and started_at > 0:
+                phase_state = "idle"
+                phase_hint = last_error or "本次跟拍已停止，暂未识别到器材库卡片；请先在游戏内打开「器材库」再试。"
+            else:
+                phase_state = "idle"
+                phase_hint = ""
+
+        out: dict[str, Any] = {
+            "ok": True,
+            "active": active,
+            "phase_state": phase_state,
+            "phase_hint": phase_hint,
+            "elapsed_sec": elapsed,
+            "frames_processed": frames_processed,
+            "valid_frames": valid_frames,
+            "ssr_count": ssr_count,
+            "detail_count": detail_count,
+            "new_count": len(new_names),
+            "new_names": new_names,
+            "cards": cards_out,
+            "reached_sr_boundary": reached_sr,
+            "authoritative_sweep": auth_sweep,
+            "auto_stopped": auto_stopped,
+            "last_error": last_error,
+            "committed": bool(commit_res and commit_res.get("ok")),
+            "commit_result": commit_res,
+        }
+        if include_sync:
+            out["sync_status"] = self._compute_sync_status()
+        return out
+
+    @staticmethod
+    def _publish_hud_live_scan(kind: str, snap: dict[str, Any]) -> None:
+        try:
+            import hud_badges
+
+            payload = {
+                "kind": kind,
+                "active": bool(snap.get("active")),
+                "phase_state": str(snap.get("phase_state") or "idle"),
+                "phase_hint": str(snap.get("phase_hint") or ""),
+                "active_view": str(snap.get("active_view") or ""),
+                "active_tab": str(snap.get("active_tab") or ""),
+                "total_cards": int(snap.get("total_cards") or 0),
+                "rainbow_count": int(snap.get("rainbow_count") or 0),
+                "red_count": int(snap.get("red_count") or 0),
+                "gold_count": int(snap.get("gold_count") or 0),
+                "continuity_broken": bool(snap.get("continuity_broken")),
+                "mixed_order_detected": bool(snap.get("mixed_order_detected")),
+                "three_lights": snap.get("three_lights") or {},
+                "ssr_count": int(snap.get("ssr_count") or 0),
+                "new_count": int(snap.get("new_count") or 0),
+                "reached_sr_boundary": bool(snap.get("reached_sr_boundary")),
+            }
+            hud_badges.publish_live_scan_hud_state(payload)
+        except Exception:
+            pass
+
+    def start_equip_live_scan(self, *, interval_sec: float = 0.20, max_duration_sec: float = 120.0) -> dict[str, Any]:
+        """开启器材库后台连续只读跟拍：高频低耗抓帧，滑过 SR 紫框自动提交核销并停止。"""
+        try:
+            import equip_visual_scanner
+            import screen_capture
+        except Exception as exc:
+            return {"ok": False, "error": f"视觉识别模块加载失败：{exc}"}
+
+        # 避免与笔记跟拍并行争抢窗口抓屏
+        if self._note_live_scan.get("active"):
+            self.stop_note_live_scan(commit=True)
+
+        with self._live_scan_lock:
+            if self._equip_live_scan.get("active"):
+                return self._build_equip_live_snapshot(self._equip_live_scan)
+
+            pool_before = _safe_read_json(EQUIP_POOL_FILE, {})
+            owned_before = pool_before.get("owned_cards") or {}
+            before_cfgs: set[int] = set()
+            for k, v in owned_before.items():
+                cid = int((v or {}).get("cfg_id") or (k if str(k).isdigit() else 0)) if isinstance(v, dict) else (int(k) if str(k).isdigit() else 0)
+                if cid > 0:
+                    before_cfgs.add(cid)
+
+            stop_evt = threading.Event()
+            session = equip_visual_scanner.EquipVisualScanSession()
+            self._equip_live_scan.update({
+                "active": True,
+                "stop_event": stop_evt,
+                "session": session,
+                "started_at": time.time(),
+                "finished_at": 0.0,
+                "before_cfgs": before_cfgs,
+                "valid_frames": 0,
+                "auto_stopped": False,
+                "last_error": "",
+                "commit_result": None,
+            })
+            init_snap = self._build_equip_live_snapshot(self._equip_live_scan)
+            self._publish_hud_live_scan("equip", init_snap)
+
+            def _worker() -> None:
+                poll = max(0.10, min(2.0, float(interval_sec or 0.20)))
+                deadline = time.time() + max(10.0, float(max_duration_sec or 120.0))
+                last_pub = time.monotonic()
+                while not stop_evt.is_set():
+                    t_loop = time.monotonic()
+                    if time.time() >= deadline:
+                        self._finalize_equip_live_scan(auto_stopped=True, commit=True)
+                        return
+                    try:
+                        img = screen_capture.capture_game_frame()
+                        need_pub = (time.monotonic() - last_pub) >= 1.2
+                        if img is None:
+                            with self._live_scan_lock:
+                                self._equip_live_scan["last_error"] = "未检测到可见的《篮球少女》游戏窗口，请切到游戏并打开器材库。"
+                                snap_now = self._build_equip_live_snapshot(self._equip_live_scan)
+                            if need_pub:
+                                self._publish_hud_live_scan("equip", snap_now)
+                                last_pub = time.monotonic()
+                        else:
+                            feed = session.feed_image(img)
+                            with self._live_scan_lock:
+                                self._equip_live_scan["last_error"] = ""
+                                if feed.get("valid"):
+                                    self._equip_live_scan["valid_frames"] = int(self._equip_live_scan.get("valid_frames") or 0) + 1
+                                snap_now = self._build_equip_live_snapshot(self._equip_live_scan)
+                            if feed.get("changed") or need_pub:
+                                self._publish_hud_live_scan("equip", snap_now)
+                                last_pub = time.monotonic()
+                            # 滑过 SR 紫框且至少识别过 1 张 SSR -> 自动核销收尾！
+                            if session.reached_sr_boundary and len(session.ssr_cards) >= 1:
+                                self._finalize_equip_live_scan(auto_stopped=True, commit=True)
+                                return
+                    except Exception as exc:
+                        with self._live_scan_lock:
+                            self._equip_live_scan["last_error"] = f"跟拍帧异常：{exc}"
+                    sleep_left = max(0.03, poll - (time.monotonic() - t_loop))
+                    stop_evt.wait(sleep_left)
+
+            t = threading.Thread(target=_worker, name="dashboard-equip-live-scan", daemon=True)
+            self._equip_live_scan["thread"] = t
+            t.start()
+            return init_snap
+
+    def _finalize_equip_live_scan(self, *, auto_stopped: bool, commit: bool) -> dict[str, Any]:
+        with self._live_scan_lock:
+            st = self._equip_live_scan
+            stop_evt = st.get("stop_event")
+            if stop_evt is not None:
+                stop_evt.set()
+            sess = st.get("session")
+            already_committed = bool(st.get("commit_result") and st["commit_result"].get("ok"))
+            st["active"] = False
+            st["finished_at"] = time.time()
+            if auto_stopped:
+                st["auto_stopped"] = True
+
+        commit_res = None
+        if commit and sess is not None and not already_committed and (sess.ssr_cards or sess.detail_updates):
+            try:
+                commit_res = sess.commit_to_pool()
+            except Exception as exc:
+                commit_res = {"ok": False, "error": str(exc)}
+            with self._live_scan_lock:
+                self._equip_live_scan["commit_result"] = commit_res
+            if commit_res and commit_res.get("ok"):
+                self.invalidate_caches()
+                try:
+                    export_static_snapshot(self)
+                except Exception:
+                    pass
+                self._trigger_cloud_push_background()
+
+        with self._live_scan_lock:
+            final_snap = self._build_equip_live_snapshot(self._equip_live_scan, include_sync=True)
+        self._publish_hud_live_scan("equip", final_snap)
+        return final_snap
+
+    def get_equip_live_scan_status(self) -> dict[str, Any]:
+        with self._live_scan_lock:
+            include_sync = not bool(self._equip_live_scan.get("active")) and bool(self._equip_live_scan.get("commit_result"))
+            return self._build_equip_live_snapshot(self._equip_live_scan, include_sync=include_sync)
+
+    def stop_equip_live_scan(self, *, commit: bool = True) -> dict[str, Any]:
+        with self._live_scan_lock:
+            stop_evt = self._equip_live_scan.get("stop_event")
+            t = self._equip_live_scan.get("thread")
+            if stop_evt is not None:
+                stop_evt.set()
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=1.5)
+        return self._finalize_equip_live_scan(auto_stopped=False, commit=commit)
+
+    def _build_note_live_snapshot(self, state_dict: dict[str, Any], *, include_sync: bool = False) -> dict[str, Any]:
+        sess = state_dict.get("session")
+        active = bool(state_dict.get("active"))
+        auto_stopped = bool(state_dict.get("auto_stopped"))
+        last_error = str(state_dict.get("last_error") or "")
+        started_at = float(state_dict.get("started_at") or 0.0)
+        finished_at = float(state_dict.get("finished_at") or 0.0)
+        elapsed = round(max(0.0, (time.time() if active else (finished_at or time.time())) - started_at), 1) if started_at else 0.0
+
+        view_labels = {
+            "train_note_main_view_v2": "笔记背包",
+            "formation_train_note_select_view": "开局选笔记三栏",
+            "train_note_detail_view": "笔记详情弹窗",
+            "friend_main_view_v2": "好友列表",
+        }
+        tab_labels = {"own": "我的", "friend": "好友", "guild": "协会"}
+
+        snap = sess.status_snapshot() if sess is not None else {}
+        active_view = str(snap.get("active_view") or "")
+        active_tab = str(snap.get("active_tab") or "")
+        active_view_label = view_labels.get(active_view, "")
+        if active_view == "formation_train_note_select_view" and active_tab in tab_labels:
+            active_view_label = f"选笔记 · {tab_labels[active_tab]}栏"
+
+        counts = snap.get("counts") or {"own": 0, "friend": 0, "guild": 0}
+        total_cards = sum(int(v or 0) for v in counts.values())
+        tier_counts = snap.get("tier_counts") or {"rainbow": 0, "red": 0, "gold": 0, "other": 0}
+        rainbow_count = int(snap.get("rainbow_count") or tier_counts.get("rainbow") or 0)
+        red_count = int(snap.get("red_count") or tier_counts.get("red") or 0)
+        gold_count = int(snap.get("gold_count") or tier_counts.get("gold") or 0)
+        three_lights = snap.get("three_lights") or {}
+        continuity_broken = bool(snap.get("continuity_broken"))
+        mixed_order_detected = bool(snap.get("mixed_order_detected"))
+        order_warning = str(snap.get("order_warning") or "")
+        continuity_warning = ""
+        for binfo in three_lights.values():
+            if isinstance(binfo, dict) and binfo.get("continuity_warning"):
+                continuity_warning = str(binfo["continuity_warning"])
+                break
+
+        recent_cards: list[dict[str, Any]] = []
+        if sess is not None:
+            for bname in ("own", "friend", "guild"):
+                bs = sess.buckets.get(bname)
+                if not bs:
+                    continue
+                for c in list(bs.cards.values()):
+                    aid = int(c.get("actor_id") or 0)
+                    cname = str(c.get("actor_name") or (self.chars.get(aid, {}) or {}).get("short_name") or (f"#{aid}" if aid else "未知"))
+                    recent_cards.append({
+                        "bucket": bname,
+                        "bucket_label": tab_labels.get(bname, bname),
+                        "actor_name": cname,
+                        "rank": int(c.get("rank") or 0),
+                        "score": int(c.get("score") or 0),
+                        "friend": str(c.get("friend") or ""),
+                    })
+            recent_cards.sort(key=lambda x: (-x["rank"], -x["score"], x["bucket"]))
+
+        commit_res = state_dict.get("commit_result") if isinstance(state_dict.get("commit_result"), dict) else None
+        green_buckets = [tab_labels[k] for k in ("own", "friend", "guild") if (three_lights.get(k) or {}).get("light") == "green"]
+        tier_summary = f"彩 {rainbow_count} · 红 {red_count}" + (f" · 金 {gold_count}" if gold_count > 0 else "")
+
+        if active:
+            if last_error:
+                phase_state = "waiting"
+                phase_hint = last_error
+            elif mixed_order_detected:
+                phase_state = "warn"
+                phase_hint = order_warning or "检测到金卡与红/彩混排，请先点【品质排序（降序）】再滑（当前仅安全增量入库）。"
+            elif continuity_broken:
+                phase_state = "warn"
+                phase_hint = continuity_warning or "滑太快出现断层，请往回微滚半行接上（接上后会自动恢复绿灯）。"
+            elif total_cards == 0:
+                phase_state = "scanning"
+                phase_hint = "已开启彩+红高频跟拍！切回游戏先点【品质排序（降序）】，往下滑至露出金卡即自动完成（新手首屏带金卡会顺手一起收）。"
+            elif active_view == "formation_train_note_select_view":
+                done_txt = f"已扫完【{'/'.join(green_buckets)}】栏；" if green_buckets else ""
+                phase_state = "scanning"
+                phase_hint = f"正在跟拍（{active_view_label} · {tier_summary}）：{done_txt}露金卡即自动亮绿，可切下一栏或随时点「停止并保存」。"
+            else:
+                phase_state = "scanning"
+                phase_hint = f"正在跟拍（{active_view_label or '笔记页'} · {tier_summary}）：往下滑至露出 5 阶金卡即自动完成，或随时点「停止并保存」。"
+        else:
+            if commit_res and commit_res.get("ok") and (total_cards > 0 or int(snap.get("detail_updates_count") or 0) > 0):
+                phase_state = "done"
+                done_txt = f"（核验完整：{'/'.join(green_buckets)}）" if green_buckets else "（安全增量入库）"
+                phase_hint = f"笔记跟拍完成！已记录 {tier_summary}（我的 {counts.get('own', 0)} / 好友 {counts.get('friend', 0)} / 协会 {counts.get('guild', 0)} 本）{done_txt}。"
+            elif started_at > 0:
+                phase_state = "idle"
+                phase_hint = last_error or "本次笔记跟拍已停止，暂未识别到笔记卡片；请打开游戏笔记页再试。"
+            else:
+                phase_state = "idle"
+                phase_hint = ""
+
+        out: dict[str, Any] = {
+            "ok": True,
+            "active": active,
+            "phase_state": phase_state,
+            "phase_hint": phase_hint,
+            "elapsed_sec": elapsed,
+            "active_view": active_view,
+            "active_view_label": active_view_label,
+            "active_tab": active_tab,
+            "frames_processed": int(snap.get("frames_processed") or 0),
+            "valid_frames": int(state_dict.get("valid_frames") or 0),
+            "counts": counts,
+            "total_cards": total_cards,
+            "tier_counts": tier_counts,
+            "rainbow_count": rainbow_count,
+            "red_count": red_count,
+            "gold_count": gold_count,
+            "detail_updates_count": int(snap.get("detail_updates_count") or 0),
+            "three_lights": three_lights,
+            "continuity_broken": continuity_broken,
+            "continuity_warning": continuity_warning,
+            "mixed_order_detected": mixed_order_detected,
+            "order_warning": order_warning,
+            "recent_cards": recent_cards[:18],
+            "auto_stopped": auto_stopped,
+            "last_error": last_error,
+            "committed": bool(commit_res and commit_res.get("ok")),
+            "commit_result": commit_res,
+        }
+        if include_sync:
+            sync_status = self._compute_sync_status()
+            out["sync_status"] = sync_status
+            out["note_buckets"] = sync_status.get("note_buckets") or {}
+        return out
+
+    def start_note_live_scan(
+        self,
+        *,
+        view_type: str = "auto",
+        cur_main_actor_id: Optional[int] = None,
+        interval_sec: float = 0.15,
+        max_duration_sec: float = 150.0,
+    ) -> dict[str, Any]:
+        """开启笔记页后台高频只读跟拍（只录彩+红，露金卡自动停；新手首屏顺手收金卡），并实时推送游戏内 HUD。"""
+        try:
+            import note_visual_scanner
+            import screen_capture
+        except Exception as exc:
+            return {"ok": False, "error": f"笔记视觉识别模块加载失败：{exc}"}
+
+        if self._equip_live_scan.get("active"):
+            self.stop_equip_live_scan(commit=True)
+
+        with self._live_scan_lock:
+            if self._note_live_scan.get("active"):
+                return self._build_note_live_snapshot(self._note_live_scan)
+
+            stop_evt = threading.Event()
+            known_friends = self._collect_known_friends()
+            session = note_visual_scanner.NoteVisualScanSession(
+                cur_main_actor_id=cur_main_actor_id,
+                known_friends=known_friends,
+            )
+            self._note_live_scan.update({
+                "active": True,
+                "stop_event": stop_evt,
+                "session": session,
+                "started_at": time.time(),
+                "finished_at": 0.0,
+                "valid_frames": 0,
+                "auto_stopped": False,
+                "last_error": "",
+                "commit_result": None,
+            })
+            init_snap = self._build_note_live_snapshot(self._note_live_scan)
+            self._publish_hud_live_scan("note", init_snap)
+
+            def _worker() -> None:
+                poll = max(0.10, min(2.0, float(interval_sec or 0.15)))
+                deadline = time.time() + max(15.0, float(max_duration_sec or 150.0))
+                vt = str(view_type or "auto").strip() or "auto"
+                last_pub = time.monotonic()
+                while not stop_evt.is_set():
+                    t_loop = time.monotonic()
+                    if time.time() >= deadline:
+                        self._finalize_note_live_scan(auto_stopped=True, commit=True)
+                        return
+                    try:
+                        img = screen_capture.capture_game_frame()
+                        need_pub = (time.monotonic() - last_pub) >= 1.2
+                        if img is None:
+                            with self._live_scan_lock:
+                                self._note_live_scan["last_error"] = "未检测到可见的《篮球少女》游戏窗口，请切到游戏笔记页。"
+                                snap_now = self._build_note_live_snapshot(self._note_live_scan)
+                            if need_pub:
+                                self._publish_hud_live_scan("note", snap_now)
+                                last_pub = time.monotonic()
+                        else:
+                            feed = session.feed_image(img, view_type=vt)
+                            with self._live_scan_lock:
+                                self._note_live_scan["last_error"] = ""
+                                if feed.get("valid"):
+                                    self._note_live_scan["valid_frames"] = int(self._note_live_scan.get("valid_frames") or 0) + 1
+                                snap_now = self._build_note_live_snapshot(self._note_live_scan)
+                            if feed.get("changed") or feed.get("continuity_broken") or feed.get("mixed_order_detected") or need_pub:
+                                self._publish_hud_live_scan("note", snap_now)
+                                last_pub = time.monotonic()
+                            # 笔记背包露出金卡边界且未断层/未混排 -> 自动完成收尾！
+                            if (
+                                session.active_view == "train_note_main_view_v2"
+                                and session.is_bucket_authoritative("own")
+                                and len(session.buckets["own"].cards) >= 1
+                            ):
+                                self._finalize_note_live_scan(auto_stopped=True, commit=True)
+                                return
+                            # 选笔记三栏若三个桶全绿 -> 自动完成收尾！
+                            if (
+                                session.active_view == "formation_train_note_select_view"
+                                and all(session.is_bucket_authoritative(b) for b in ("own", "friend", "guild"))
+                            ):
+                                self._finalize_note_live_scan(auto_stopped=True, commit=True)
+                                return
+                    except Exception as exc:
+                        with self._live_scan_lock:
+                            self._note_live_scan["last_error"] = f"跟拍帧异常：{exc}"
+                    sleep_left = max(0.03, poll - (time.monotonic() - t_loop))
+                    stop_evt.wait(sleep_left)
+
+            t = threading.Thread(target=_worker, name="dashboard-note-live-scan", daemon=True)
+            self._note_live_scan["thread"] = t
+            t.start()
+            return init_snap
+
+    def _finalize_note_live_scan(self, *, auto_stopped: bool, commit: bool) -> dict[str, Any]:
+        with self._live_scan_lock:
+            st = self._note_live_scan
+            stop_evt = st.get("stop_event")
+            if stop_evt is not None:
+                stop_evt.set()
+            sess = st.get("session")
+            already_committed = bool(st.get("commit_result") and st["commit_result"].get("ok"))
+            st["active"] = False
+            st["finished_at"] = time.time()
+            if auto_stopped:
+                st["auto_stopped"] = True
+
+        commit_res = None
+        has_data = bool(
+            sess is not None
+            and (any(len(b.cards) > 0 for b in sess.buckets.values()) or len(sess.detail_updates) > 0)
+        )
+        if commit and sess is not None and not already_committed and has_data:
+            try:
+                commit_res = sess.commit_to_pool(pool_file=NOTE_POOL_FILE)
+            except Exception as exc:
+                commit_res = {"ok": False, "error": str(exc)}
+            with self._live_scan_lock:
+                self._note_live_scan["commit_result"] = commit_res
+            if commit_res and commit_res.get("ok"):
+                self.invalidate_caches()
+                try:
+                    export_static_snapshot(self)
+                except Exception:
+                    pass
+                self._trigger_cloud_push_background()
+
+        with self._live_scan_lock:
+            final_snap = self._build_note_live_snapshot(self._note_live_scan, include_sync=True)
+        self._publish_hud_live_scan("note", final_snap)
+        return final_snap
+
+    def get_note_live_scan_status(self) -> dict[str, Any]:
+        with self._live_scan_lock:
+            include_sync = not bool(self._note_live_scan.get("active")) and bool(self._note_live_scan.get("commit_result"))
+            return self._build_note_live_snapshot(self._note_live_scan, include_sync=include_sync)
+
+    def stop_note_live_scan(self, *, commit: bool = True) -> dict[str, Any]:
+        with self._live_scan_lock:
+            stop_evt = self._note_live_scan.get("stop_event")
+            t = self._note_live_scan.get("thread")
+            if stop_evt is not None:
+                stop_evt.set()
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=1.5)
+        return self._finalize_note_live_scan(auto_stopped=False, commit=commit)
+
+    def get_cloud_sync_status(self, docs_dir: Optional[str] = None) -> dict[str, Any]:
+        """返回严格脱敏后的云漫游配置与账号锚点探测状态（绝不泄露明文口令或原始 UID）。"""
+        d_dir = docs_dir or self.docs_dir
+        cfg = cloud_sync.load_cloud_sync_config()
+        sanitized = cloud_sync.get_sanitized_cloud_sync_config(cfg=cfg)
+        explicit_uid = cfg.get("account_uid_override") or None
+        detected_uid = cloud_sync.detect_account_uid(docs_dir=d_dir, explicit_uid=explicit_uid)
+        uid_hint = cloud_sync.mask_account_uid(detected_uid) if detected_uid else sanitized.get("account_uid_hint", "")
+        sanitized["account_uid_hint"] = uid_hint
+        return {
+            "ok": True,
+            "config": sanitized,
+            "uid_detected": bool(detected_uid),
+            "account_uid_hint": uid_hint,
+            "default_endpoint": cloud_sync.resolve_default_sync_endpoint(),
+        }
+
+    def update_cloud_sync_config(self, body: dict) -> dict[str, Any]:
+        """更新多端加密漫游设置（启停、随机生成易读口令、保存自定义口令/endpoint），响应严格脱敏。"""
+        data = body if isinstance(body, dict) else {}
+        generated_pass = ""
+        if data.get("generate_passphrase"):
+            generated_pass = cloud_sync.generate_passphrase()
+
+        passphrase_arg = None
+        if data.get("clear_passphrase"):
+            passphrase_arg = ""
+        elif "passphrase" in data and data.get("passphrase") is not None:
+            raw_p = str(data.get("passphrase") or "").strip()
+            if raw_p:
+                passphrase_arg = raw_p
+        elif generated_pass and bool(data.get("save_generated", True)):
+            passphrase_arg = generated_pass
+
+        enabled_arg = None if "enabled" not in data or data.get("enabled") is None else bool(data.get("enabled"))
+        endpoint_arg = (
+            str(data.get("endpoint") or "").strip()
+            if ("endpoint" in data and data.get("endpoint") is not None)
+            else None
+        )
+        uid_ov_arg = (
+            str(data.get("account_uid_override") or "").strip()
+            if ("account_uid_override" in data and data.get("account_uid_override") is not None)
+            else None
+        )
+        auto_start_arg = (
+            None
+            if "auto_sync_on_startup" not in data or data.get("auto_sync_on_startup") is None
+            else bool(data.get("auto_sync_on_startup"))
+        )
+        auto_push_arg = (
+            None
+            if "auto_push_on_change" not in data or data.get("auto_push_on_change") is None
+            else bool(data.get("auto_push_on_change"))
+        )
+
+        # 若仅请求预览生成随机口令（save_generated=False 且无其他配置变动），不覆写磁盘配置
+        only_preview_gen = (
+            bool(generated_pass)
+            and not bool(data.get("save_generated", True))
+            and enabled_arg is None
+            and passphrase_arg is None
+            and endpoint_arg is None
+            and uid_ov_arg is None
+            and auto_start_arg is None
+            and auto_push_arg is None
+        )
+        if not only_preview_gen:
+            cloud_sync.configure_cloud_sync(
+                enabled=enabled_arg,
+                passphrase=passphrase_arg,
+                endpoint=endpoint_arg,
+                account_uid_override=uid_ov_arg,
+                auto_sync_on_startup=auto_start_arg,
+                auto_push_on_change=auto_push_arg,
+            )
+
+        status = self.get_cloud_sync_status()
+        out: dict[str, Any] = {
+            "ok": True,
+            "status": status,
+        }
+        if generated_pass:
+            out["generated_passphrase"] = generated_pass
+        return out
+
+    def trigger_cloud_sync_now(self, docs_dir: Optional[str] = None) -> dict[str, Any]:
+        """手动一键执行零知识端到端双向同步，并在成功后刷新本地缓存与快照。"""
+        d_dir = docs_dir or self.docs_dir
+        res = cloud_sync.sync_now(docs_dir=d_dir)
+        if res.get("ok"):
+            self.invalidate_caches()
+            try:
+                export_static_snapshot(self)
+            except Exception:
+                pass
+        out = dict(res)
+        out["cloud_status"] = self.get_cloud_sync_status(docs_dir=d_dir)
+        out["sync_status"] = self._compute_sync_status()
+        return out
 
     def get_overview(self) -> dict:
         runs = self._get_runs_enriched()
@@ -1019,6 +1873,9 @@ class DashboardEngine:
                 "entry_num": int(n.get("entry_num") or 0),
                 "source": source,
                 "friend": n.get("friend", ""),
+                "borrow_sources": list(n.get("borrow_sources") or []),
+                "precision_layer": str(n.get("precision_layer") or ""),
+                "borrowed_today": bool(n.get("borrowed_today", False)),
                 "last_seen": last_seen,
                 "origin": origin,
                 "synced_date": synced_date,
@@ -1078,6 +1935,7 @@ class DashboardEngine:
             return {
                 "cfg_id": cfg_id,
                 "name": info.get("name") or meta.get("name") or str(cfg_id),
+                "rarity": str(meta.get("rarity") or "SSR").upper(),
                 "icon": _equip_icon_url(cfg_id, self.equip_icon_map, meta.get("icon_file", "")),
                 "level": int(info.get("level") or 0),
                 "break_level": int(info.get("break_level") or 0),
@@ -1092,13 +1950,14 @@ class DashboardEngine:
                 "manual_override": bool(info.get("manual_override")),
                 "override_mode": str(info.get("override_mode") or ""),
                 "borrow_friend": str(info.get("borrow_friend") or ""),
+                "borrow_friends": list(info.get("borrow_friends") or ([str(info["borrow_friend"])] if info.get("borrow_friend") else [])),
             }
 
         owned_equips = [
             _serialize_equip_card(k, v, False)
             for k, v in (equip_pool.get("owned_cards") or {}).items()
         ]
-        owned_equips.sort(key=lambda x: (-x["awake_level"], -x["break_level"], -x["level"], x["cfg_id"]))
+        owned_equips.sort(key=lambda x: (0 if x.get("rarity") == "SSR" else 1, -x["awake_level"], -x["break_level"], -x["level"], x["cfg_id"]))
 
         borrowed_equips = [
             _serialize_equip_card(k, v, True)
@@ -1130,25 +1989,34 @@ class DashboardEngine:
                 "override_mode": "excluded",
             })
 
+        owned_info_by_cfg = {x["cfg_id"]: x for x in owned_equips}
         all_ssr_equips = []
         for eid, meta in sorted(self._get_all_equip_metas().items()):
             if not meta.get("released", False) or meta.get("rarity") != "SSR":
                 continue
+            ow = owned_info_by_cfg.get(eid)
             all_ssr_equips.append({
                 "cfg_id": eid,
                 "name": meta.get("name") or f"器材{eid}",
+                "icon": _equip_icon_url(eid, self.equip_icon_map, meta.get("icon_file", "")),
                 "preferred_training": meta.get("preferred_training", ""),
                 "community_tier": meta.get("community_tier", ""),
                 "stat_tier": meta.get("stat_tier", ""),
+                "skill_name": meta.get("skill_name", ""),
                 "owned": eid in owned_cfg_set,
+                "level": int(ow["level"]) if ow else 50,
+                "break_level": int(ow["break_level"]) if ow else 4,
+                "awake_level": int(ow["awake_level"]) if ow else 0,
             })
 
         return {
             "characters": characters,
             "own_notes": own_notes,
             "borrowed_notes": bor_notes,
+            "note_buckets": self._build_note_buckets_status(note_pool),
             "owned_equips": owned_equips,
             "borrowed_equips": borrowed_equips,
+            "borrow_lenders": equip_pool.get("borrow_lenders") if isinstance(equip_pool.get("borrow_lenders"), dict) else {},
             "excluded_equips": excluded_equips,
             "all_ssr_equips": all_ssr_equips,
         }
@@ -1242,6 +2110,8 @@ class DashboardEngine:
                     "train_match": it.get("train_match", ""),
                     "total_score": round(float(it.get("total_score") or 0), 1),
                     "is_borrow": bool(it.get("is_borrow", False)),
+                    "borrow_lender": str(it.get("borrow_lender") or ""),
+                    "borrow_friends": list(it.get("borrow_friends") or []),
                     "break_level": int(it.get("break_level") or oi.get("break_level") or 0),
                     "awake_level": int(oi.get("awake_level") or (3 if it.get("is_borrow") else 0)),
                 })
@@ -1831,12 +2701,12 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
             self.end_headers()
             self.wfile.write(raw)
 
-        def _read_json_body(self) -> dict:
+        def _read_json_body(self, max_bytes: int = 65536) -> dict:
             try:
                 length = int(self.headers.get("Content-Length") or "0")
             except ValueError:
                 return {}
-            if length <= 0 or length > 65536:
+            if length <= 0 or length > max_bytes:
                 return {}
             try:
                 raw = self.rfile.read(length)
@@ -1910,6 +2780,92 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
                 res = engine.clear_equip_override(cfg_id=int(str(cfg_id).strip()))
                 self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
                 return
+            if parsed.path == "/api/equips/visual-scan":
+                body = self._read_json_body(max_bytes=16 * 1024 * 1024)
+                img_b64 = str(body.get("image_base64") or body.get("image_b64") or "")
+                cap_win = bool(body.get("capture_window") or body.get("capture_live"))
+                auth_raw = body.get("authoritative_sweep")
+                auth_opt = None if auth_raw is None else bool(auth_raw)
+                res = engine.visual_scan_equip(
+                    image_base64=img_b64,
+                    capture_window=cap_win,
+                    authoritative_sweep=auth_opt,
+                )
+                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                return
+            if parsed.path == "/api/notes/visual-scan":
+                body = self._read_json_body(max_bytes=16 * 1024 * 1024)
+                img_b64 = str(body.get("image_b64") or body.get("image_base64") or "")
+                cap_live = bool(body.get("capture_live") or body.get("capture_window"))
+                view_type = str(body.get("view_type") or "auto").strip() or "auto"
+                raw_aid = body.get("cur_main_actor_id")
+                cur_aid = int(raw_aid) if (raw_aid is not None and str(raw_aid).strip().isdigit()) else None
+                if cur_aid is None and live_monitor is not None and getattr(live_monitor, "tailer", None) is not None:
+                    t_aid = getattr(live_monitor.tailer, "cur_main_actor_id", None)
+                    if t_aid:
+                        cur_aid = int(t_aid)
+                auth_raw = body.get("authoritative_sweep")
+                auth_opt = None if auth_raw is None else bool(auth_raw)
+                res = engine.visual_scan_note(
+                    image_b64=img_b64,
+                    capture_live=cap_live,
+                    view_type=view_type,
+                    cur_main_actor_id=cur_aid,
+                    authoritative_sweep=auth_opt,
+                )
+                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                return
+            if parsed.path == "/api/equips/live-scan/start":
+                body = self._read_json_body()
+                interval_sec = float(body.get("interval_sec") or 0.45)
+                max_dur = float(body.get("max_duration_sec") or 120.0)
+                res = engine.start_equip_live_scan(interval_sec=interval_sec, max_duration_sec=max_dur)
+                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                return
+            if parsed.path == "/api/equips/live-scan/stop":
+                body = self._read_json_body()
+                commit = True if body.get("commit") is None else bool(body.get("commit"))
+                res = engine.stop_equip_live_scan(commit=commit)
+                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                return
+            if parsed.path == "/api/notes/live-scan/start":
+                body = self._read_json_body()
+                view_type = str(body.get("view_type") or "auto").strip() or "auto"
+                raw_aid = body.get("cur_main_actor_id")
+                cur_aid = int(raw_aid) if (raw_aid is not None and str(raw_aid).strip().isdigit()) else None
+                if cur_aid is None and live_monitor is not None and getattr(live_monitor, "tailer", None) is not None:
+                    t_aid = getattr(live_monitor.tailer, "cur_main_actor_id", None)
+                    if t_aid:
+                        cur_aid = int(t_aid)
+                interval_sec = float(body.get("interval_sec") or 0.5)
+                max_dur = float(body.get("max_duration_sec") or 150.0)
+                res = engine.start_note_live_scan(
+                    view_type=view_type,
+                    cur_main_actor_id=cur_aid,
+                    interval_sec=interval_sec,
+                    max_duration_sec=max_dur,
+                )
+                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                return
+            if parsed.path == "/api/notes/live-scan/stop":
+                body = self._read_json_body()
+                commit = True if body.get("commit") is None else bool(body.get("commit"))
+                res = engine.stop_note_live_scan(commit=commit)
+                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                return
+            if parsed.path == "/api/cloud-sync/config":
+                body = self._read_json_body()
+                res = engine.update_cloud_sync_config(body)
+                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                return
+            if parsed.path == "/api/cloud-sync/sync-now":
+                ld = getattr(live_monitor, "log_dir", None) or engine.log_dir
+                dd = engine.docs_dir or (
+                    os.path.dirname(ld) if (ld and os.path.basename(ld).lower() == "logs") else None
+                )
+                res = engine.trigger_cloud_sync_now(docs_dir=dd)
+                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                return
             self.send_error(HTTPStatus.NOT_FOUND)
 
         def do_GET(self) -> None:
@@ -1957,6 +2913,19 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
                     return
                 if path == "/api/live":
                     self._send_json(live_monitor.get_snapshot())
+                    return
+                if path == "/api/equips/live-scan/status":
+                    self._send_json(engine.get_equip_live_scan_status())
+                    return
+                if path == "/api/notes/live-scan/status":
+                    self._send_json(engine.get_note_live_scan_status())
+                    return
+                if path == "/api/cloud-sync/status":
+                    ld = getattr(live_monitor, "log_dir", None) or engine.log_dir
+                    dd = engine.docs_dir or (
+                        os.path.dirname(ld) if (ld and os.path.basename(ld).lower() == "logs") else None
+                    )
+                    self._send_json(engine.get_cloud_sync_status(docs_dir=dd))
                     return
                 if path == "/api/export-diag":
                     zbytes, fname = build_dashboard_diagnostic_zip_bytes(engine, live_monitor)

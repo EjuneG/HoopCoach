@@ -30,14 +30,19 @@ import zipfile
 PATCH_SRC_FILES = (
     "src/analyzer.py",
     "src/bootstrap.py",
+    "src/cloud_sync.py",
     "src/dashboard_server.py",
+    "src/equip_visual_scanner.py",
     "src/equipment_advisor.py",
     "src/hud_badges.py",
     "src/issue_reporter.py",
     "src/live_coach.py",
+    "src/local_ocr.py",
     "src/log_mirror.py",
     "src/note_advisor.py",
+    "src/note_visual_scanner.py",
     "src/platform_compat.py",
+    "src/screen_capture.py",
     "src/skill_advisor.py",
     "src/updater.py",
     "src/win_diegetic_hud.py",
@@ -63,6 +68,7 @@ PATCH_HOOPGIRLS_JSON = (
 
 ASSET_SUBDIRS = (
     "data/hoopgirls/heads",
+    "data/hoopgirls/card_avatars",
     "data/hoopgirls/equipment_icons",
 )
 

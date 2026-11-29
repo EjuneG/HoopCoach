@@ -68,11 +68,12 @@ if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
 import analyzer
+import cloud_sync
 import dashboard_server
 import equipment_advisor
 import issue_reporter
 import live_coach as lc
-from log_mirror import LiveLogMirror
+from log_mirror import LiveLogMirror, NOTE_VISUAL_VIEWS
 import note_advisor
 import platform_compat as pc
 from skill_advisor import evaluate_skill_choices
@@ -385,6 +386,20 @@ class LQSNCoachDesktopApp:
         self._syncing_pools = False
         self._scanning_runs = False
         self._checking_updates = False
+        self._equip_scan_stop = threading.Event()
+        self._equip_scan_thread: Optional[threading.Thread] = None
+        self._equip_scan_active = False
+        self._note_scan_stop = threading.Event()
+        self._note_scan_thread: Optional[threading.Thread] = None
+        self._note_scan_active = False
+        self._note_scan_views: set[str] = set()
+        self._note_scan_view_hint = "auto"
+        self._note_scan_session = None
+        self._support_scan_stop = threading.Event()
+        self._support_scan_thread: Optional[threading.Thread] = None
+        self._support_scan_active = False
+        self._cloud_sync_lock = threading.Lock()
+        self._cloud_push_last_ts: float = 0.0
         self._latest_update_res = None
         self._app_meta = updater.load_app_meta()
         self._dashboard_srv = None
@@ -419,6 +434,9 @@ class LQSNCoachDesktopApp:
         self._status_dot_lbl: Optional[tk.Label] = None
         self._btn_update_settings: Optional[tk.Button] = None
         self.btn_open_dashboard: Optional[tk.Button] = None
+        self.btn_note_live_scan: Optional[tk.Button] = None
+        self.btn_equip_live_scan: Optional[tk.Button] = None
+        self._live_scan_poll_job = None
         self.cb_strategy: Optional[ttk.Combobox] = None
         self.cb_focus_stat: Optional[ttk.Combobox] = None
         self.cb_focus_bonus: Optional[ttk.Combobox] = None
@@ -525,6 +543,8 @@ class LQSNCoachDesktopApp:
         self.root.after(40, self._poll_log_tick)
         # 错峰 2.5s 后再静默就绪本地作战室服务，避开首屏 HUD 加载、更新弹窗与首次自动扫局的 I/O 高峰
         self.root.after(2500, self._start_dashboard_server_async)
+        # 错峰 3.2s 后静默执行多端云漫游拉取（默认关闭，仅在用户开启后才发网络请求）
+        self.root.after(3200, self._start_cloud_pull_async)
         if self.var_auto_check_updates.get():
             self.root.after(1800, lambda: self._start_check_updates(silent=True))
 
@@ -1687,6 +1707,48 @@ class LQSNCoachDesktopApp:
         self.btn_scan_runs.pack(side="right")
         self._bind_hover(self.btn_scan_runs, THEME["secondary_btn"], THEME["secondary_btn_hover"])
 
+        scan_row = tk.Frame(c3, bg=THEME["surface"])
+        scan_row.pack(fill="x", pady=(8, 0))
+        self.btn_note_live_scan = tk.Button(
+            scan_row,
+            text="📷 跟拍笔记（彩+红）",
+            command=self._on_toggle_note_live_scan,
+            bg=THEME["secondary_btn"],
+            fg=THEME["ink"],
+            activebackground=THEME["secondary_btn_hover"],
+            activeforeground=THEME["ink"],
+            relief="flat",
+            bd=0,
+            highlightbackground=THEME["border"],
+            highlightthickness=2,
+            font=self._font(9, bold=True),
+            padx=12,
+            pady=6,
+            cursor="hand2",
+        )
+        self.btn_note_live_scan.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self._bind_hover(self.btn_note_live_scan, THEME["secondary_btn"], THEME["secondary_btn_hover"])
+
+        self.btn_equip_live_scan = tk.Button(
+            scan_row,
+            text="📷 跟拍器材库",
+            command=self._on_toggle_equip_live_scan,
+            bg=THEME["secondary_btn"],
+            fg=THEME["ink"],
+            activebackground=THEME["secondary_btn_hover"],
+            activeforeground=THEME["ink"],
+            relief="flat",
+            bd=0,
+            highlightbackground=THEME["border"],
+            highlightthickness=2,
+            font=self._font(9, bold=True),
+            padx=12,
+            pady=6,
+            cursor="hand2",
+        )
+        self.btn_equip_live_scan.pack(side="right", fill="x", expand=True)
+        self._bind_hover(self.btn_equip_live_scan, THEME["secondary_btn"], THEME["secondary_btn_hover"])
+
     def _build_settings_tab(self, parent: tk.Frame) -> None:
         # ── 卡片 1：HUD 推荐模块精细开关 ──
         s1, s1_hdr = self._make_card(
@@ -2646,6 +2708,7 @@ class LQSNCoachDesktopApp:
                 self._note_pool_mtime = -2.0
                 if self._dashboard_engine is not None:
                     self._dashboard_engine.invalidate_caches()
+                self._trigger_cloud_push_async(reason="pool_sync")
                 if n == 0:
                     log_n = len(glob.glob(os.path.join(self.log_dir, "*.txt")))
                     if log_n > 0:
@@ -2827,7 +2890,26 @@ class LQSNCoachDesktopApp:
                         dirty_evs = [ev for ev in evs if isinstance(ev, dict) and ev.get("kind") == "inventory_dirty"]
                         if dirty_evs:
                             lbl = str(dirty_evs[-1].get("label") or "库存变动")
-                            self.var_scan_status.set(f"检测到刚{lbl} · 可点击「扫描历史战绩」同步最新个人池")
+                            self.var_scan_status.set(f"检测到刚{lbl} · 可打开游戏「器材库」2 秒自动核验或点扫描")
+                    for ev in evs:
+                        if not isinstance(ev, dict):
+                            continue
+                        ek = ev.get("kind")
+                        en = ev.get("name")
+                        if ek == "view_open" and en == "equipment_main_view":
+                            self._start_equip_visual_follow()
+                        elif ek == "view_close" and en == "equipment_main_view":
+                            self._stop_equip_visual_follow()
+                        elif ek == "view_open" and en in NOTE_VISUAL_VIEWS:
+                            self._on_note_visual_view_open(str(en))
+                        elif ek == "view_close" and en in NOTE_VISUAL_VIEWS:
+                            self._on_note_visual_view_close(str(en))
+                        elif ek == "view_open" and en == "formation_support_select_view_v2":
+                            self._start_support_select_follow()
+                        elif ek == "view_close" and en == "formation_support_select_view_v2":
+                            self._stop_support_select_follow()
+                        elif ek == "rpc" and en == "education.cs_end_education":
+                            self._trigger_cloud_push_async(reason="edu_end")
                     self._render_current_state(force=False)
         except Exception as e:
             self._record_runtime_error("日志轮询", e)
@@ -3068,10 +3150,496 @@ class LQSNCoachDesktopApp:
         if mode == "hidden":
             self.var_live_preview.set("○ 当前处于大厅 / 剧情 / 过场界面，游戏内浮窗已自动隐藏")
 
+    def _start_equip_visual_follow(self) -> None:
+        """进入游戏「器材库」界面时启动外部只读 P1-A 无感跟拍线程（零模拟点击、零内存读取）。"""
+        if self._closing or self._equip_scan_active:
+            return
+        self._equip_scan_stop.clear()
+        self._equip_scan_active = True
+        try:
+            self.var_scan_status.set("◆ 已进入器材库 · 正在无感跟拍自有 SSR（轻滑至 SR 边界自动核验最新）")
+        except Exception:
+            pass
+
+        def _worker() -> None:
+            try:
+                import equip_visual_scanner
+                import screen_capture
+
+                sess = equip_visual_scanner.EquipVisualScanSession()
+                last_commit_count = 0
+                while not self._closing and not self._equip_scan_stop.is_set():
+                    try:
+                        frame = screen_capture.capture_game_frame()
+                        if frame is not None:
+                            out = sess.feed_image(frame)
+                            if out.get("changed"):
+                                snap = sess.status_snapshot()
+                                cnt = int(snap.get("ssr_count") or 0)
+                                auth = bool(snap.get("authoritative_sweep"))
+                                if auth and not sess.committed_sweep:
+                                    res = sess.commit_to_pool()
+                                    if res.get("ok"):
+                                        last_commit_count = cnt
+                                        if self._dashboard_engine is not None:
+                                            try:
+                                                self._dashboard_engine.invalidate_caches()
+                                            except Exception:
+                                                pass
+                                        msg = f"● 器材库已核验最新（共 {cnt} 张自有 SSR · 已自动入库）"
+                                        try:
+                                            self.root.after(0, lambda m=msg: self.var_scan_status.set(m))
+                                            self.root.after(0, lambda m=msg: self.var_live_preview.set(m))
+                                        except Exception:
+                                            pass
+                                        self._trigger_cloud_push_async(reason="equip_visual_sweep")
+                                elif cnt > 0:
+                                    msg = f"◆ 器材库无感跟拍中：已识别 {cnt} 张自有 SSR（继续下滑过 SR 即完成核验）"
+                                    try:
+                                        self.root.after(0, lambda m=msg: self.var_scan_status.set(m))
+                                    except Exception:
+                                        pass
+                    except Exception:
+                        pass
+                    self._equip_scan_stop.wait(0.45)
+
+                # 离开器材库时若尚未完整核销但识别到了 SSR，执行纯增量安全落盘（绝不误删）
+                if not self._closing and (sess.ssr_cards or sess.detail_updates):
+                    if not sess.committed_sweep or len(sess.ssr_cards) > last_commit_count:
+                        res = sess.commit_to_pool()
+                        if res.get("ok"):
+                            if self._dashboard_engine is not None:
+                                try:
+                                    self._dashboard_engine.invalidate_caches()
+                                except Exception:
+                                    pass
+                            self._trigger_cloud_push_async(reason="equip_visual_commit")
+                            cnt = len(sess.ssr_cards)
+                            if res.get("authoritative_sweep"):
+                                msg = f"● 器材库已核验最新（共 {cnt} 张自有 SSR）"
+                            else:
+                                msg = f"◆ 已增量记录 {cnt} 张自有 SSR（完整滑至 SR 可亮绿灯核验）"
+                            try:
+                                self.root.after(0, lambda m=msg: self.var_scan_status.set(m))
+                            except Exception:
+                                pass
+            finally:
+                self._equip_scan_active = False
+
+        t = threading.Thread(target=_worker, name="equip-visual-follow", daemon=True)
+        self._equip_scan_thread = t
+        t.start()
+
+    def _stop_equip_visual_follow(self) -> None:
+        self._equip_scan_stop.set()
+
+    def _collect_known_friend_names(self) -> list[str]:
+        """从本地笔记池与器材池汇总已知好友真名，供昵称 OCR 模糊纠偏复用。"""
+        names: set[str] = set()
+        try:
+            pool = self._get_note_pool()
+            for nb in (pool.get("borrowed_notes") or {}).values():
+                if isinstance(nb, dict):
+                    fr = str(nb.get("friend") or "").strip()
+                    if fr and fr != "好友助战" and not fr.startswith("v_nick_"):
+                        names.add(fr)
+            for real_nm in (pool.get("nickname_bindings") or {}).values():
+                rn = str(real_nm or "").strip()
+                if rn and rn != "好友助战" and not rn.startswith("v_nick_"):
+                    names.add(rn)
+        except Exception:
+            pass
+        try:
+            _, eq_pool, _ = equipment_advisor.load_equip_data()
+            for card in (eq_pool.get("borrowed_cards") or {}).values():
+                if isinstance(card, dict):
+                    bf = str(card.get("borrow_friend") or "").strip()
+                    if bf and not bf.startswith("v_nick_"):
+                        names.add(bf)
+            for entries in (eq_pool.get("borrow_lenders") or {}).values():
+                if isinstance(entries, list):
+                    for it in entries:
+                        if isinstance(it, dict):
+                            ln = str(it.get("lender_name") or "").strip()
+                            if ln and not ln.startswith("v_nick_"):
+                                names.add(ln)
+        except Exception:
+            pass
+        return sorted(names)
+
+    def _resolve_cur_main_actor_id(self) -> Optional[int]:
+        if self.mirror is None:
+            return None
+        aid = getattr(self.mirror, "cur_main_actor_id", None)
+        if not aid and isinstance(self.mirror.state, dict):
+            aid = (
+                self.mirror.state.get("cur_main_actor_id")
+                or self.mirror.state.get("pre_edu_char_id")
+                or self.mirror.state.get("main_char_id")
+            )
+        try:
+            return int(aid) if aid and int(aid) > 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _format_note_three_lights(lights: dict) -> str:
+        """将三桶灯快照格式化为简短状态栏提示：[我的:xxx] [好友:xxx] [协会:xxx]。"""
+        parts: list[str] = []
+        for bname, label in (("own", "我的"), ("friend", "好友"), ("guild", "协会")):
+            info = lights.get(bname) if isinstance(lights, dict) else None
+            if not isinstance(info, dict):
+                parts.append(f"[{label}:未扫]")
+                continue
+            cnt = int(info.get("count") or 0)
+            light = str(info.get("light") or "gray")
+            if light == "green":
+                parts.append(f"[{label}:已核验{cnt}]")
+            elif info.get("continuity_broken"):
+                parts.append(f"[{label}:断层·回滚]")
+            elif cnt > 0:
+                parts.append(f"[{label}:跟拍{cnt}]")
+            else:
+                parts.append(f"[{label}:未扫]")
+        return " ".join(parts)
+
+    def _on_toggle_note_live_scan(self) -> None:
+        """桌面控制台一键开启/停止「彩+红笔记高频跟拍」，同步在游戏内顶部浮出实时 HUD 胶囊。"""
+        try:
+            self._ensure_dashboard_server()
+            eng = self._dashboard_engine
+            if eng is None:
+                raise RuntimeError("本地作战室引擎未就绪")
+            cur = eng.get_note_live_scan_status()
+            if cur.get("active"):
+                res = eng.stop_note_live_scan(commit=True)
+                self._note_pool_mtime = -2.0
+                self.var_scan_status.set(str(res.get("phase_hint") or "已停止笔记跟拍并保存"))
+            else:
+                cur_aid = self._resolve_cur_main_actor_id()
+                res = eng.start_note_live_scan(
+                    view_type="auto",
+                    cur_main_actor_id=cur_aid,
+                    interval_sec=0.15,
+                )
+                if not res.get("ok"):
+                    messagebox.showerror("启动笔记跟拍失败", str(res.get("error") or "未知错误"), parent=self.root)
+                    return
+                self.var_scan_status.set("◆ 彩+红跟拍中：切回游戏点【品质降序】滑至露金卡自动停")
+            self._sync_live_scan_buttons()
+            self._schedule_live_scan_poll()
+        except Exception as e:
+            self._record_runtime_error("桌面控制台切换笔记跟拍", e)
+            messagebox.showerror("笔记跟拍异常", str(e), parent=self.root)
+
+    def _on_toggle_equip_live_scan(self) -> None:
+        """桌面控制台一键开启/停止「器材库 SSR 高频跟拍」，同步在游戏内顶部浮出实时 HUD 胶囊。"""
+        try:
+            self._ensure_dashboard_server()
+            eng = self._dashboard_engine
+            if eng is None:
+                raise RuntimeError("本地作战室引擎未就绪")
+            cur = eng.get_equip_live_scan_status()
+            if cur.get("active"):
+                res = eng.stop_equip_live_scan(commit=True)
+                self.var_scan_status.set(str(res.get("phase_hint") or "已停止器材库跟拍并保存"))
+            else:
+                res = eng.start_equip_live_scan(interval_sec=0.20)
+                if not res.get("ok"):
+                    messagebox.showerror("启动器材跟拍失败", str(res.get("error") or "未知错误"), parent=self.root)
+                    return
+                self.var_scan_status.set("◆ 器材库跟拍中：切回游戏滑至露出 SR 紫框即自动停")
+            self._sync_live_scan_buttons()
+            self._schedule_live_scan_poll()
+        except Exception as e:
+            self._record_runtime_error("桌面控制台切换器材跟拍", e)
+            messagebox.showerror("器材跟拍异常", str(e), parent=self.root)
+
+    def _sync_live_scan_buttons(self) -> bool:
+        """同步桌面控制台跟拍按钮文案与状态栏；返回当前是否仍有跟拍会话在运行。"""
+        eng = self._dashboard_engine
+        if eng is None:
+            return False
+        try:
+            nst = eng.get_note_live_scan_status()
+            est = eng.get_equip_live_scan_status()
+        except Exception:
+            return False
+        note_active = bool(nst.get("active"))
+        equip_active = bool(est.get("active"))
+        if self.btn_note_live_scan is not None:
+            if note_active:
+                rb = int(nst.get("rainbow_count") or 0)
+                rd = int(nst.get("red_count") or 0)
+                self.btn_note_live_scan.configure(
+                    text=f"⏹ 停止笔记跟拍 (彩{rb} 红{rd})",
+                    bg=THEME["primary"],
+                    fg="#FFFFFF",
+                )
+            else:
+                self.btn_note_live_scan.configure(
+                    text="📷 跟拍笔记（彩+红）",
+                    bg=THEME["secondary_btn"],
+                    fg=THEME["ink"],
+                )
+        if self.btn_equip_live_scan is not None:
+            if equip_active:
+                sc = int(est.get("ssr_count") or 0)
+                self.btn_equip_live_scan.configure(
+                    text=f"⏹ 停止器材跟拍 (SSR {sc})",
+                    bg=THEME["primary"],
+                    fg="#FFFFFF",
+                )
+            else:
+                self.btn_equip_live_scan.configure(
+                    text="📷 跟拍器材库",
+                    bg=THEME["secondary_btn"],
+                    fg=THEME["ink"],
+                )
+        if note_active:
+            hint = str(nst.get("phase_hint") or "")
+            if hint:
+                self.var_scan_status.set(hint[:48])
+        elif equip_active:
+            hint = str(est.get("phase_hint") or "")
+            if hint:
+                self.var_scan_status.set(hint[:48])
+        else:
+            if nst.get("phase_state") == "done" and nst.get("auto_stopped"):
+                self._note_pool_mtime = -2.0
+                self.var_scan_status.set(str(nst.get("phase_hint") or "笔记跟拍已完成")[:48])
+            elif est.get("phase_state") == "done" and est.get("auto_stopped"):
+                self.var_scan_status.set(str(est.get("phase_hint") or "器材跟拍已完成")[:48])
+        return note_active or equip_active
+
+    def _schedule_live_scan_poll(self) -> None:
+        if self._closing:
+            return
+        if self._live_scan_poll_job is not None:
+            try:
+                self.root.after_cancel(self._live_scan_poll_job)
+            except Exception:
+                pass
+            self._live_scan_poll_job = None
+
+        def _tick() -> None:
+            self._live_scan_poll_job = None
+            if self._closing:
+                return
+            if self._sync_live_scan_buttons():
+                self._live_scan_poll_job = self.root.after(450, _tick)
+
+        self._live_scan_poll_job = self.root.after(450, _tick)
+
+    def _on_note_visual_view_open(self, view_name: str) -> None:
+        """记录笔记视图上下文并刷新主练角色 ID，不再在游戏笔记页静默自动拉起跟拍（统一由桌面控制台/作战室手动开启）。"""
+        self._note_scan_views.add(view_name)
+        self._note_scan_view_hint = view_name
+        cur_aid = self._resolve_cur_main_actor_id()
+        eng = self._dashboard_engine
+        if eng is not None and cur_aid:
+            try:
+                with eng._live_scan_lock:
+                    sess = eng._note_live_scan.get("session")
+                    if sess is not None:
+                        sess.set_main_actor(cur_aid)
+            except Exception:
+                pass
+
+    def _on_note_visual_view_close(self, view_name: str) -> None:
+        self._note_scan_views.discard(view_name)
+        if self._note_scan_views:
+            self._note_scan_view_hint = next(iter(self._note_scan_views))
+            return
+        if self.mirror is not None and hasattr(self.mirror, "is_in_any_note_view") and self.mirror.is_in_any_note_view():
+            return
+        self._stop_note_visual_follow()
+
+    def _start_note_visual_follow(self, view_name: str = "auto") -> None:
+        """进入游戏笔记 / 好友视图时启动后台只读 P1-B 无感跟拍线程（零模拟键鼠、零内存读取）。"""
+        if self._closing or self._note_scan_active:
+            return
+        self._note_scan_stop.clear()
+        self._note_scan_active = True
+        self._note_scan_view_hint = view_name or "auto"
+        try:
+            self.var_scan_status.set("◆ 笔记页无感跟拍已启动 · [我的:未扫] [好友:未扫] [协会:未扫]")
+        except Exception:
+            pass
+
+        def _worker() -> None:
+            try:
+                import note_visual_scanner
+                import screen_capture
+
+                sess = note_visual_scanner.NoteVisualScanSession(
+                    cur_main_actor_id=self._resolve_cur_main_actor_id(),
+                    known_friends=self._collect_known_friend_names(),
+                )
+                self._note_scan_session = sess
+                while not self._closing and not self._note_scan_stop.is_set():
+                    try:
+                        cur_aid = self._resolve_cur_main_actor_id()
+                        if cur_aid:
+                            sess.set_main_actor(cur_aid)
+                        frame = screen_capture.capture_game_frame()
+                        if frame is not None:
+                            vt = self._note_scan_view_hint or "auto"
+                            out = sess.feed_image(frame, view_type=vt)
+                            if out.get("changed") or out.get("continuity_broken"):
+                                lights_txt = self._format_note_three_lights(sess.get_three_lights_status())
+                                if out.get("continuity_broken"):
+                                    msg = f"! 滚屏过快断层(请往回微滚) · {lights_txt}"
+                                else:
+                                    msg = f"◆ 笔记跟拍中 · {lights_txt}"
+                                try:
+                                    self.root.after(0, lambda m=msg: self.var_scan_status.set(m))
+                                except Exception:
+                                    pass
+                    except Exception:
+                        pass
+                    self._note_scan_stop.wait(0.45)
+
+                # 离开笔记相关视图后自动收尾提交（三桶独立核销 + 4 道防误杀铁律）
+                if not self._closing:
+                    res = sess.commit_to_pool()
+                    lights_txt = self._format_note_three_lights(sess.get_three_lights_status())
+                    if res.get("ok"):
+                        self._note_pool_mtime = -2.0
+                        if self._dashboard_engine is not None:
+                            try:
+                                self._dashboard_engine.invalidate_caches()
+                            except Exception:
+                                pass
+                        self._trigger_cloud_push_async(reason="note_visual_commit")
+                        msg = f"● 笔记已同步入库 · {lights_txt}"
+                        try:
+                            self.root.after(0, lambda m=msg: self.var_scan_status.set(m))
+                            self.root.after(0, lambda m=msg: self.var_live_preview.set(m))
+                        except Exception:
+                            pass
+            finally:
+                self._note_scan_session = None
+                self._note_scan_active = False
+
+        t = threading.Thread(target=_worker, name="note-visual-follow", daemon=True)
+        self._note_scan_thread = t
+        t.start()
+
+    def _stop_note_visual_follow(self) -> None:
+        self._note_scan_stop.set()
+
+    def _start_support_select_follow(self) -> None:
+        """进入开局选器材借卡页 (`formation_support_select_view_v2`) 时顺路启动 P1-C 借卡大佬只读识别。"""
+        if self._closing or self._support_scan_active:
+            return
+        self._support_scan_stop.clear()
+        self._support_scan_active = True
+
+        def _worker() -> None:
+            try:
+                import equip_visual_scanner
+                import screen_capture
+
+                sess = equip_visual_scanner.SupportSelectScanSession(
+                    known_friends=self._collect_known_friend_names(),
+                )
+                while not self._closing and not self._support_scan_stop.is_set():
+                    try:
+                        frame = screen_capture.capture_game_frame()
+                        if frame is not None:
+                            sess.feed_image(frame)
+                    except Exception:
+                        pass
+                    self._support_scan_stop.wait(0.55)
+
+                if not self._closing and sess.lender_items:
+                    res = sess.commit_to_pool()
+                    if res.get("ok") and int(res.get("recorded") or 0) > 0:
+                        if self._dashboard_engine is not None:
+                            try:
+                                self._dashboard_engine.invalidate_caches()
+                            except Exception:
+                                pass
+                        self._trigger_cloud_push_async(reason="borrow_lenders_commit")
+                        cnt = int(res.get("recorded") or 0)
+                        msg = f"◆ 已顺路记录 {cnt} 条好友借卡大佬参考（配装推荐可直接查看）"
+                        try:
+                            self.root.after(0, lambda m=msg: self.var_scan_status.set(m))
+                        except Exception:
+                            pass
+            finally:
+                self._support_scan_active = False
+
+        t = threading.Thread(target=_worker, name="support-select-follow", daemon=True)
+        self._support_scan_thread = t
+        t.start()
+
+    def _stop_support_select_follow(self) -> None:
+        self._support_scan_stop.set()
+
+    def _start_cloud_pull_async(self) -> None:
+        """启动时后台静默拉取并合并云漫游数据（默认关闭，仅用户开启后才发网络请求，绝不阻塞 UI）。"""
+        if self._closing:
+            return
+
+        def _worker() -> None:
+            if self._closing:
+                return
+            with self._cloud_sync_lock:
+                try:
+                    res = cloud_sync.pull_and_merge_if_enabled(docs_dir=self.docs_dir)
+                except Exception:
+                    return
+            if self._closing or not isinstance(res, dict) or res.get("skipped"):
+                return
+            if res.get("ok") and res.get("merged"):
+                self._note_pool_mtime = -2.0
+                try:
+                    equipment_advisor.load_equip_data(force_reload=True)
+                except Exception:
+                    pass
+                if self._dashboard_engine is not None:
+                    try:
+                        self._dashboard_engine.invalidate_caches()
+                    except Exception:
+                        pass
+                ver = int(res.get("version") or 0)
+                msg = f"● 多端云漫游已合并最新数据（版本 v{ver}）"
+                try:
+                    self.root.after(0, lambda m=msg: self.var_scan_status.set(m))
+                except Exception:
+                    pass
+
+        threading.Thread(target=_worker, name="cloud-sync-pull", daemon=True).start()
+
+    def _trigger_cloud_push_async(self, reason: str = "") -> None:
+        """育成结束 / 视觉盘点提交 / 同步刷池后后台静默推送云漫游（默认关闭时零网络开销）。"""
+        if self._closing:
+            return
+        now = time.monotonic()
+        if (now - float(getattr(self, "_cloud_push_last_ts", 0.0))) < 2.0:
+            return
+        self._cloud_push_last_ts = now
+
+        def _worker() -> None:
+            if self._closing:
+                return
+            with self._cloud_sync_lock:
+                try:
+                    cloud_sync.push_if_enabled(docs_dir=self.docs_dir)
+                except Exception:
+                    pass
+
+        threading.Thread(target=_worker, name=f"cloud-sync-push-{reason or 'auto'}", daemon=True).start()
+
     def _on_close(self) -> None:
         if self._closing:
             return
         self._closing = True
+        self._equip_scan_stop.set()
+        self._note_scan_stop.set()
+        self._support_scan_stop.set()
         try:
             self.hud.close_cleanly(quit_main_loop=False)
         except Exception:

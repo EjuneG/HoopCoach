@@ -155,11 +155,34 @@ def sanitize_text(text: str) -> str:
     for uname in sorted(candidates, key=len, reverse=True):
         out = re.sub(rf"(?<=[\\/:=\s\"']){re.escape(uname)}(?=[\\/:=\s\"']|$)", "<USER>", out)
 
-    # 4. 脱敏可能误入日志的凭据样式
+    # 4. 脱敏可能误入日志的凭据样式与云漫游口令 / 游戏账号 UID
     out = re.sub(r"\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{12,}\b", "<REDACTED_TOKEN>", out)
     out = re.sub(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b", "<REDACTED_TOKEN>", out)
     out = re.sub(r"\bsk-[A-Za-z0-9_\-]{16,}\b", "<REDACTED_KEY>", out)
     out = re.sub(r"(?i)(Bearer\s+)[A-Za-z0-9._\-]{16,}", r"\1<REDACTED>", out)
+    out = re.sub(r"\bob_[A-Za-z0-9_.\-]{4,64}\b", "ob_<UID>", out)
+    out = re.sub(
+        r'(?i)("?(?:passphrase|account_uid_override|account_uid)"?\s*[:=]\s*["\']?)([^"\'\r\n,}]+)(["\']?)',
+        r"\1<REDACTED_SECRET>\3",
+        out,
+    )
+
+    # 5. 若本机存在 config/cloud_sync.json，精确脱敏其中配置的明文漫游口令与显式 UID
+    try:
+        cs_path = os.path.join(pc.CONFIG_DIR, "cloud_sync.json")
+        if os.path.isfile(cs_path):
+            with open(cs_path, "r", encoding="utf-8") as cf:
+                cs_cfg = json.load(cf)
+            if isinstance(cs_cfg, dict):
+                raw_pass = str(cs_cfg.get("passphrase") or "").strip()
+                if len(raw_pass) >= 3:
+                    out = out.replace(raw_pass, "<REDACTED_PASSPHRASE>")
+                raw_uid = str(cs_cfg.get("account_uid_override") or "").strip()
+                if len(raw_uid) >= 4:
+                    out = out.replace(f"ob_{raw_uid}", "ob_<UID>")
+                    out = out.replace(raw_uid, "<REDACTED_UID>")
+    except Exception:
+        pass
     return out
 
 
@@ -261,6 +284,14 @@ def collect_diagnostic_info(app_context: Optional[dict] = None) -> dict:
     except Exception:
         PIL_AVAILABLE = False
 
+    cloud_sync_diag: Optional[dict] = None
+    try:
+        import cloud_sync
+
+        cloud_sync_diag = cloud_sync.get_sanitized_cloud_sync_config()
+    except Exception:
+        cloud_sync_diag = None
+
     diag = {
         "app_name": meta["app_name"],
         "version": meta["version"],
@@ -282,6 +313,7 @@ def collect_diagnostic_info(app_context: Optional[dict] = None) -> dict:
         "round": ctx.get("round", 0),
         "exp_round": ctx.get("exp_round", 0),
         "round_type": ctx.get("round_type", 1),
+        "cloud_sync": cloud_sync_diag,
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
     return _sanitize_recursive(diag)

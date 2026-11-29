@@ -30,10 +30,12 @@ from typing import Iterable
 # 显式引入所有业务模块会用到的标准库与第三方核心依赖，确保 PyInstaller 稳定打入 _internal/
 import base64  # noqa: F401
 import concurrent.futures  # noqa: F401
+import copy  # noqa: F401
 import difflib  # noqa: F401
 import getpass  # noqa: F401
 import glob  # noqa: F401
 import hashlib  # noqa: F401
+import hmac  # noqa: F401
 import html  # noqa: F401
 import http.server  # noqa: F401
 import io  # noqa: F401
@@ -41,17 +43,20 @@ import math  # noqa: F401
 import mimetypes  # noqa: F401
 import platform  # noqa: F401
 import re  # noqa: F401
+import secrets  # noqa: F401
 import signal  # noqa: F401
 import socket  # noqa: F401
 import ssl  # noqa: F401
 import subprocess  # noqa: F401
 import tempfile  # noqa: F401
 import threading  # noqa: F401
+import unicodedata  # noqa: F401
 import urllib.error  # noqa: F401
 import urllib.parse  # noqa: F401
 import urllib.request  # noqa: F401
 import webbrowser  # noqa: F401
 import zipfile  # noqa: F401
+import zlib  # noqa: F401
 
 try:
     import tkinter as tk  # noqa: F401
@@ -246,6 +251,7 @@ def acquire_single_instance_mutex(
 PROTECTED_REL_PATHS = (
     "config/hud_config.json",
     "config/local_paths.json",
+    "config/cloud_sync.json",
     "config/button_coords.json",
     "config/lobby_coords.json",
     "config/training_goal.yaml",
@@ -424,6 +430,8 @@ def _basic_sanitize(text: str) -> str:
     out = re.sub(r"\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{12,}\b", "<REDACTED_TOKEN>", out)
     out = re.sub(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b", "<REDACTED_TOKEN>", out)
     out = re.sub(r"\bsk-[A-Za-z0-9_\-]{16,}\b", "<REDACTED_KEY>", out)
+    out = re.sub(r"\bob_[A-Za-z0-9_.\-]{4,64}\b", "ob_<UID>", out)
+    out = re.sub(r'(?i)("?(?:passphrase|account_uid_override|account_uid)"?\s*[:=]\s*["\']?)([^"\'\r\n,}]+)(["\']?)', r"\1<REDACTED>\3", out)
     return out
 
 

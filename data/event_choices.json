@@ -12,8 +12,8 @@
         "label": "选项1(稳回精力⚡+10)"
       },
       "2": {
-        "count": 13,
-        "effect_id": 396,
+        "count": 14,
+        "effect_id": 397,
         "ps": 30,
         "coins": 0,
         "props": {},
@@ -26,7 +26,7 @@
     "name": "器材加成-70熟练度",
     "branches": {
       "1": {
-        "count": 85,
+        "count": 86,
         "effect_id": 41004181,
         "ps": 40,
         "coins": 0,
@@ -45,7 +45,7 @@
         "random_max_prop": 80
       },
       "3": {
-        "count": 35,
+        "count": 36,
         "effect_id": 41004183,
         "ps": 0,
         "coins": 40,
@@ -59,7 +59,7 @@
     "name": "器材加成-100熟练度",
     "branches": {
       "1": {
-        "count": 80,
+        "count": 82,
         "effect_id": 41004184,
         "ps": 70,
         "coins": 0,
@@ -552,7 +552,7 @@
     "name": "专业指导",
     "branches": {
       "1": {
-        "count": 23,
+        "count": 24,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -652,7 +652,7 @@
     "name": "恶劣天气",
     "branches": {
       "1": {
-        "count": 30,
+        "count": 31,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -900,7 +900,7 @@
     "name": "柠檬攻击",
     "branches": {
       "1": {
-        "count": 40,
+        "count": 42,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1031,7 +1031,7 @@
         "label": "选项1(稳健回体⚡+10)"
       },
       "2": {
-        "count": 10,
+        "count": 11,
         "effect_id": 402,
         "ps": 0,
         "coins": 0,
@@ -1043,8 +1043,8 @@
         "label": "选项2(🎲50%随机1项+30/50%⚡-10)"
       },
       "3": {
-        "count": 24,
-        "effect_id": 404,
+        "count": 25,
+        "effect_id": 405,
         "ps": 0,
         "coins": 0,
         "props": {},
@@ -1073,7 +1073,7 @@
     "name": "模拟器,启动！",
     "branches": {
       "1": {
-        "count": 14,
+        "count": 15,
         "effect_id": 1,
         "ps": 0,
         "coins": 0,
@@ -1112,7 +1112,7 @@
     "name": "薛定谔的鱼",
     "branches": {
       "1": {
-        "count": 17,
+        "count": 18,
         "effect_id": null,
         "ps": 0,
         "coins": 0,
@@ -1150,7 +1150,7 @@
     "name": "海边的波子汽水",
     "branches": {
       "1": {
-        "count": 25,
+        "count": 26,
         "effect_id": null,
         "ps": 60,
         "coins": 0,
@@ -1223,7 +1223,7 @@
     "name": "神秘的梦",
     "branches": {
       "1": {
-        "count": 15,
+        "count": 16,
         "effect_id": 417,
         "ps": 10,
         "coins": 0,
@@ -1442,7 +1442,7 @@
     "name": "下一条鱼",
     "branches": {
       "1": {
-        "count": 6,
+        "count": 8,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1578,7 +1578,7 @@
     "name": "脱落的篮网",
     "branches": {
       "1": {
-        "count": 6,
+        "count": 7,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1614,7 +1614,7 @@
     "name": "平台变更",
     "branches": {
       "1": {
-        "count": 17,
+        "count": 19,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1791,7 +1791,7 @@
     "name": "钥匙遗失",
     "branches": {
       "1": {
-        "count": 8,
+        "count": 9,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1814,7 +1814,7 @@
     "name": "篮球事故",
     "branches": {
       "1": {
-        "count": 9,
+        "count": 10,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1850,7 +1850,7 @@
     "name": "合宿延长",
     "branches": {
       "1": {
-        "count": 10,
+        "count": 11,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,

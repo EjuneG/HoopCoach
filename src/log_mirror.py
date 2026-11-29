@@ -34,6 +34,24 @@ INVENTORY_DIRTY_MARKERS: tuple[tuple[str, str, str], ...] = (
 )
 
 
+# 只读视觉跟拍视图名 -> state 布尔开关键映射（P1-A 器材库 + P1-B 笔记三池 + P1-C 选器材借卡大佬）
+TRACKED_VISUAL_VIEW_FLAGS: dict[str, str] = {
+    "equipment_main_view": "in_equipment_view",
+    "train_note_main_view_v2": "in_note_bag_view",
+    "formation_train_note_select_view": "in_formation_note_select_view",
+    "train_note_detail_view": "in_note_detail_view",
+    "friend_main_view_v2": "in_friend_view",
+    "formation_support_select_view_v2": "in_support_select_view",
+}
+
+NOTE_VISUAL_VIEWS: frozenset[str] = frozenset({
+    "train_note_main_view_v2",
+    "formation_train_note_select_view",
+    "train_note_detail_view",
+    "friend_main_view_v2",
+})
+
+
 class LiveLogMirror:
     """加载最新游戏日志，快速回放到当前进度，随后支持增量 poll 与状态事件监听。"""
 
@@ -42,6 +60,8 @@ class LiveLogMirror:
         self.log_path: Optional[str] = None
         self.fp = None
         self.state = lc.make_initial_state()
+        self._init_visual_mirror_state()
+        self.cur_main_actor_id: Optional[int] = None
         self.last_train_cmds: list = []
         self.train_cmds_seq: int = 0
         self._skill_buf = [""]
@@ -53,6 +73,24 @@ class LiveLogMirror:
         self.recent_lines: deque[str] = deque(maxlen=45)
         self.recent_events: deque[dict] = deque(maxlen=60)
         self.inventory_dirty_flags: dict[str, dict] = {}
+
+    def _init_visual_mirror_state(self, preserve_main_actor_id: Optional[int] = None) -> None:
+        for flag_key in TRACKED_VISUAL_VIEW_FLAGS.values():
+            self.state[flag_key] = False
+        self.state["active_visual_views"] = set()
+        self.state["cur_main_actor_id"] = preserve_main_actor_id
+
+    def _set_cur_main_actor_id(self, actor_id: Optional[int]) -> None:
+        if actor_id is not None and int(actor_id) > 0:
+            aid = int(actor_id)
+            self.cur_main_actor_id = aid
+            self.state["cur_main_actor_id"] = aid
+
+    def is_in_any_note_view(self) -> bool:
+        active = self.state.get("active_visual_views")
+        if isinstance(active, (set, list, tuple)):
+            return any(v in NOTE_VISUAL_VIEWS for v in active)
+        return any(bool(self.state.get(TRACKED_VISUAL_VIEW_FLAGS[v])) for v in NOTE_VISUAL_VIEWS)
 
     def clear_inventory_dirty_flags(self, domain: Optional[str] = None) -> None:
         if not domain:
@@ -129,9 +167,13 @@ class LiveLogMirror:
             return 0
         return 0
 
-    def _reset_for_new_run(self) -> None:
+    def _reset_for_new_run(self, *, clear_main_actor: bool = False) -> None:
         """开新局 (education.cs_start_education) 时彻底清空上一局残留状态（器材映射/哨子事件标记/训次/商店等）。"""
+        preserved_aid = None if clear_main_actor else self.cur_main_actor_id
         self.state = lc.make_initial_state()
+        if clear_main_actor:
+            self.cur_main_actor_id = None
+        self._init_visual_mirror_state(preserve_main_actor_id=preserved_aid)
         self._set_train_cmds([])
         self._skill_buf = [""]
         self._edu_buf = ""
@@ -164,7 +206,7 @@ class LiveLogMirror:
             return True
         self.close()
         self.log_path = latest
-        self._reset_for_new_run()
+        self._reset_for_new_run(clear_main_actor=True)
         self.recent_lines.clear()
         self.recent_events.clear()
         start_off = self._find_fast_replay_offset(latest)
@@ -254,6 +296,13 @@ class LiveLogMirror:
                 rpc_name = rm_all.group(1)
                 if rpc_name == "education.cs_start_education":
                     self._reset_for_new_run()
+                    am_start = re.search(r"(?:initactor_cfg_id|actor_cfg_id|actor_id)\s*=\s*(\d+)", line)
+                    if am_start:
+                        self._set_cur_main_actor_id(int(am_start.group(1)))
+                elif rpc_name == "education.cs_edu_initactor_record":
+                    am_init = re.search(r"initactor_cfg_id\s*=\s*(\d+)", line)
+                    if am_init:
+                        self._set_cur_main_actor_id(int(am_init.group(1)))
                 elif rpc_name == "education.cs_buy_edu_item":
                     self.state["store_buy_pending"] = True
                     bm = re.search(r"buy_num\s*=\s*(\d+),\s*store_item_id\s*=\s*(\d+)", line)
@@ -338,6 +387,14 @@ class LiveLogMirror:
             self.state["slot_machine_pending"] = False
             self.state["block_input"] = False
             self.state["block_input_ts"] = 0.0
+            active_vis = self.state.get("active_visual_views")
+            prev_vis = list(active_vis) if isinstance(active_vis, (set, list, tuple)) else []
+            for flag_key in TRACKED_VISUAL_VIEW_FLAGS.values():
+                self.state[flag_key] = False
+            self.state["active_visual_views"] = set()
+            if record_events:
+                for vn_old in prev_vis:
+                    events.append({"kind": "view_close", "name": vn_old})
         elif "[UIManager]" in line and ("OpenUIView" in line or "CloseUIView" in line or "HideUIView" in line):
             um = re.search(
                 r"(OpenUIView|CloseUIView|HideUIView)(?:</color>|:)?\s+(?:\d+\s+(?:(?:true|false)\s+)?)?((?:ui\.view\.|mini_game\.)[^\s,;\]]+)",
@@ -351,6 +408,17 @@ class LiveLogMirror:
                     self.state["store_buy_pending"] = False
                 if vn == "slot_machine_view" and op in ("CloseUIView", "HideUIView"):
                     self.state["slot_machine_pending"] = False
+                if vn in TRACKED_VISUAL_VIEW_FLAGS:
+                    is_open = (op == "OpenUIView")
+                    self.state[TRACKED_VISUAL_VIEW_FLAGS[vn]] = is_open
+                    active_vis = self.state.get("active_visual_views")
+                    if not isinstance(active_vis, set):
+                        active_vis = set()
+                        self.state["active_visual_views"] = active_vis
+                    if is_open:
+                        active_vis.add(vn)
+                    else:
+                        active_vis.discard(vn)
                 if record_events:
                     events.append({"kind": "view_open" if op == "OpenUIView" else "view_close", "name": vn})
         if "[EDU_MODEL]_SwitchState" in line:
@@ -371,6 +439,14 @@ class LiveLogMirror:
                 self._edu_buf = ""
 
         ui_res = lc.update_ui_state_from_line(self.state, line, self._skill_buf)
+        if self.state.get("pre_edu_char_id"):
+            self._set_cur_main_actor_id(int(self.state["pre_edu_char_id"]))
+        elif self.state.get("main_char_id"):
+            self._set_cur_main_actor_id(int(self.state["main_char_id"]))
+        elif "education.cs_edu_initactor_record" in line:
+            am_any = re.search(r"initactor_cfg_id\s*=\s*(\d+)", line)
+            if am_any:
+                self._set_cur_main_actor_id(int(am_any.group(1)))
         token_updated = False
 
         if self._edu_buf and line.rstrip().endswith("}"):
@@ -380,6 +456,8 @@ class LiveLogMirror:
                 self._edu_buf = ""
                 prev_exp_round = int(self.state.get("exp_round") or 0)
                 lc.update_state_from_token(self.state, tok)
+                if self.state.get("main_char_id"):
+                    self._set_cur_main_actor_id(int(self.state["main_char_id"]))
                 cur_exp_round = int(self.state.get("exp_round") or 0)
                 cur_round_type = int(self.state.get("round_type", 1) or 1)
                 token_updated = True

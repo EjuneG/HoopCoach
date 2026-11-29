@@ -74,6 +74,29 @@
     plans: [],
     selectedPlanId: null,
     refreshing: false,
+    cloudSync: null,
+    equipPicker: {
+      open: false,
+      attr: "全部",
+      kw: "",
+      onlyMissing: true,
+      selectedId: 0,
+      breakLevel: 4,
+      awakeLevel: 0,
+      level: 50,
+    },
+    equipLiveScan: {
+      active: false,
+      data: null,
+      timer: null,
+      dismissed: false,
+    },
+    noteLiveScan: {
+      active: false,
+      data: null,
+      timer: null,
+      dismissed: false,
+    },
   };
 
   /* -------------------- 工具函数 -------------------- */
@@ -98,11 +121,20 @@
     return `<span class="${c} avatar-fallback">${esc(ch)}</span>`;
   }
 
-  function equipIcoHtml(src, name) {
+  function equipIcoHtml(src, name, extraCls) {
+    const cls = extraCls ? `equip-ico ${extraCls}` : "equip-ico";
     if (src) {
-      return `<img class="equip-ico" src="${esc(src)}" alt="${esc(name || "")}" loading="lazy" onerror="this.style.display='none'" />`;
+      return `<img class="${cls}" src="${esc(src)}" alt="${esc(name || "")}" loading="lazy" onerror="this.style.display='none'" />`;
     }
-    return `<span class="equip-ico avatar-fallback">${esc((name || "器").slice(0, 1))}</span>`;
+    return `<span class="${cls} avatar-fallback">${esc((name || "器").slice(0, 1))}</span>`;
+  }
+
+  function formatEquipTier(communityTier, statTier, fallback = "") {
+    const ct = String(communityTier || "").trim();
+    if (ct && ct !== "未上榜") return ct;
+    const st = String(statTier || "").trim();
+    if (st) return `面板 ${st}档`;
+    return fallback;
   }
 
   async function apiGet(url) {
@@ -1233,20 +1265,31 @@
       ? '<div class="panel-sub" style="margin-bottom:8px">◆ 暂未同步个人自有器材池，以下自动展示全图鉴通用毕业 5 卡方案作为参考</div>'
       : "";
     const patHtml = pat && pat.tag ? `<div style="margin-bottom:10px"><span class="badge badge-blue">${esc(pat.tag)}</span></div>` : "";
-    host.innerHTML = fallbackHint + patHtml + `<div class="equip-loadout-list">${list.map((it) => `
+    host.innerHTML = fallbackHint + patHtml + `<div class="equip-loadout-list">${list.map((it) => {
+      const bFriends = Array.isArray(it.borrow_friends) ? it.borrow_friends.filter(Boolean) : [];
+      const bLender = it.borrow_lender || (bFriends.length ? bFriends[0] : "");
+      const borrowTitle = bFriends.length ? `可借好友：${bFriends.join("、")}` : "好友满破助战借用";
+      const borrowBadge = it.is_borrow
+        ? `<span class="badge badge-gold" title="${esc(borrowTitle)}">${bLender ? `借满破 · 找 ${esc(bLender)}` : "借满破"}</span>`
+        : `<span class="badge badge-blue">${it.awake_level}觉</span>`;
+      const extraLendersHint = (it.is_borrow && bFriends.length > 1)
+        ? ` · 可借：${bFriends.slice(0, 3).join(" / ")}`
+        : "";
+      return `
       <div class="equip-row-card ${it.is_borrow ? "borrow" : ""}">
         ${equipIcoHtml(it.icon, it.name)}
         <div class="equip-row-info">
           <div class="equip-row-title">
             <span>${esc(it.name)}</span>
             <span class="badge">${esc(it.preferred_training)}</span>
-            ${it.is_borrow ? '<span class="badge badge-gold">借满破</span>' : `<span class="badge badge-blue">${it.awake_level}觉</span>`}
+            ${borrowBadge}
             <span class="badge ${it.skill_ok ? "badge-green" : "badge-red"}">${it.skill_ok ? "金技生效" : "金技空转"}</span>
           </div>
-          <div class="equip-row-sub">${esc(it.skill_name || "")} · ${esc(it.train_match || "")} · ${esc(it.community_tier || it.stat_tier)}</div>
+          <div class="equip-row-sub">${esc(it.skill_name || "")} · ${esc(it.train_match || "")} · ${esc(formatEquipTier(it.community_tier, it.stat_tier, "SSR"))}${esc(extraLendersHint)}</div>
         </div>
       </div>
-    `).join("")}</div>`;
+    `;
+    }).join("")}</div>`;
   }
 
   let _noteUndoTimer = null;
@@ -1281,6 +1324,287 @@
       el.classList.remove("visible");
       _noteUndoTimer = null;
     }, typeof onUndo === "function" ? 6000 : 2800);
+  }
+
+  function renderEquipLiveScanBarHtml(d) {
+    if (!d || state.equipLiveScan.dismissed) return "";
+    if (!d.active && !d.phase_hint) return "";
+    const st = d.phase_state || (d.active ? "scanning" : "idle");
+    const title = d.active
+      ? (d.reached_sr_boundary ? "已到 SR 边界，正在核销入库…" : "正在跟拍游戏器材库…")
+      : (st === "done" ? (d.authoritative_sweep ? "器材库完整盘点完成" : "器材库增量保存完成") : "器材库跟拍已停止");
+    const cards = Array.isArray(d.cards) ? d.cards : [];
+    const sortedCards = [...cards].sort((a, b) => (b.is_new ? 1 : 0) - (a.is_new ? 1 : 0));
+    const chipsHtml = sortedCards.length
+      ? `<div class="live-scan-chips">${sortedCards.slice(0, 24).map((c) => {
+          const awTxt = Number(c.awake_level || 0) > 0 ? ` ${c.awake_level}觉` : "";
+          const newTag = c.is_new ? "+新 " : "";
+          return `<span class="live-scan-card-chip ${c.is_new ? "is-new" : ""}">${esc(newTag + c.name)} Lv.${Number(c.level || 50)}${esc(awTxt)}</span>`;
+        }).join("")}${sortedCards.length > 24 ? `<span class="live-scan-card-chip">…共 ${sortedCards.length} 张</span>` : ""}</div>`
+      : "";
+    return `
+      <div class="live-scan-bar state-${esc(st)}">
+        <div class="live-scan-top">
+          <div class="live-scan-title">
+            <span class="live-scan-dot" aria-hidden="true"></span>
+            <span>${esc(title)}</span>
+            <span class="live-scan-metrics">
+              <span class="live-scan-metric-chip">已扫 ${Number(d.frames_processed || 0)} 帧</span>
+              <span class="live-scan-metric-chip">识别 SSR ${Number(d.ssr_count || 0)} 张</span>
+              ${Number(d.new_count || 0) > 0 ? `<span class="live-scan-metric-chip is-new">+${Number(d.new_count)} 新卡</span>` : ""}
+              ${d.reached_sr_boundary ? '<span class="live-scan-metric-chip is-new">已过 SR 边界</span>' : ""}
+              <span class="live-scan-metric-chip">${Number(d.elapsed_sec || 0).toFixed(0)}s</span>
+            </span>
+          </div>
+          ${!d.active ? '<button type="button" class="live-scan-close" id="btn-equip-live-bar-close" title="关闭提示" aria-label="关闭提示">×</button>' : ""}
+        </div>
+        <div class="live-scan-hint">${esc(d.phase_hint || "")}</div>
+        ${chipsHtml}
+      </div>
+    `;
+  }
+
+  function syncEquipLiveScanDom() {
+    const slot = $("equip-live-scan-bar-slot");
+    if (slot) {
+      slot.innerHTML = renderEquipLiveScanBarHtml(state.equipLiveScan.data);
+      const closeBtn = $("btn-equip-live-bar-close");
+      if (closeBtn) {
+        closeBtn.addEventListener("click", () => {
+          state.equipLiveScan.dismissed = true;
+          syncEquipLiveScanDom();
+        });
+      }
+    }
+    const btn = $("btn-equip-visual-capture");
+    if (btn) {
+      if (state.equipLiveScan.active) {
+        btn.textContent = "⏹ 停止并保存（跟拍中）";
+        btn.classList.add("is-live-recording");
+      } else {
+        btn.textContent = "📷 开始跟拍器材库";
+        btn.classList.remove("is-live-recording");
+      }
+    }
+  }
+
+  function _clearEquipLiveTimer() {
+    if (state.equipLiveScan.timer) {
+      clearInterval(state.equipLiveScan.timer);
+      state.equipLiveScan.timer = null;
+    }
+  }
+
+  async function _pollEquipLiveScan() {
+    try {
+      const resp = await fetch("/api/equips/live-scan/status");
+      const data = await resp.json().catch(() => null);
+      if (!data || !data.ok) return;
+      const wasActive = state.equipLiveScan.active;
+      state.equipLiveScan.data = data;
+      state.equipLiveScan.active = !!data.active;
+      syncEquipLiveScanDom();
+      if (wasActive && !data.active) {
+        _clearEquipLiveTimer();
+        await loadCoreData();
+        if (state.plannerCharId) loadPlanner();
+        showNoteUndoToast(data.phase_hint || `器材库跟拍完成，共识别 ${data.ssr_count || 0} 张 SSR`);
+      }
+    } catch (_) {}
+  }
+
+  async function toggleEquipLiveScan() {
+    if (state.equipLiveScan.active) {
+      _clearEquipLiveTimer();
+      try {
+        const resp = await fetch("/api/equips/live-scan/stop", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ commit: true }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        state.equipLiveScan.active = false;
+        state.equipLiveScan.data = data && data.ok ? data : state.equipLiveScan.data;
+        state.equipLiveScan.dismissed = false;
+        syncEquipLiveScanDom();
+        await loadCoreData();
+        if (state.plannerCharId) loadPlanner();
+        showNoteUndoToast((data && data.phase_hint) || "已停止器材库跟拍并保存");
+      } catch (err) {
+        state.equipLiveScan.active = false;
+        syncEquipLiveScanDom();
+        showNoteUndoToast("停止跟拍失败：" + (err && err.message ? err.message : err));
+      }
+      return;
+    }
+    try {
+      state.equipLiveScan.dismissed = false;
+      const resp = await fetch("/api/equips/live-scan/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ interval_sec: 0.2 }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data || !data.ok) {
+        showNoteUndoToast((data && data.error) || "无法启动器材库跟拍");
+        return;
+      }
+      state.equipLiveScan.active = !!data.active;
+      state.equipLiveScan.data = data;
+      syncEquipLiveScanDom();
+      _clearEquipLiveTimer();
+      if (data.active) {
+        state.equipLiveScan.timer = setInterval(_pollEquipLiveScan, 550);
+      }
+    } catch (err) {
+      showNoteUndoToast("启动器材库跟拍失败：" + (err && err.message ? err.message : err));
+    }
+  }
+
+  function renderNoteLiveScanBarHtml(d) {
+    if (!d || state.noteLiveScan.dismissed) return "";
+    if (!d.active && !d.phase_hint) return "";
+    const st = d.phase_state || (d.active ? "scanning" : "idle");
+    const viewTag = d.active_view_label ? `（${d.active_view_label}）` : "";
+    const title = d.active
+      ? `正在跟拍游戏笔记${viewTag}…`
+      : (st === "done" ? "笔记跟拍已保存入库" : "笔记跟拍已停止");
+    const lights = d.three_lights || {};
+    const lightHtml = ["own", "friend", "guild"].map((bk) => {
+      const info = lights[bk] || {};
+      const dot = info.light === "green" ? "🟢" : (info.light === "yellow" ? "🟡" : "⚪");
+      const lb = info.label || ({ own: "我的", friend: "好友", guild: "协会" }[bk]);
+      const cnt = Number(info.count || (d.counts && d.counts[bk]) || 0);
+      return `<span class="live-scan-metric-chip ${info.light === "green" ? "is-new" : ""}">${dot} ${esc(lb)} ${cnt}</span>`;
+    }).join("");
+    const rainbowCnt = Number(d.rainbow_count || (d.tier_counts && d.tier_counts.rainbow) || 0);
+    const redCnt = Number(d.red_count || (d.tier_counts && d.tier_counts.red) || 0);
+    const goldCnt = Number(d.gold_count || (d.tier_counts && d.tier_counts.gold) || 0);
+    const tierChipHtml = `<span class="live-scan-metric-chip is-new">彩 ${rainbowCnt} · 红 ${redCnt}${goldCnt > 0 ? ` · 金 ${goldCnt}` : ""}</span>`;
+    const recents = Array.isArray(d.recent_cards) ? d.recent_cards : [];
+    const chipsHtml = recents.length
+      ? `<div class="live-scan-chips">${recents.slice(0, 14).map((c) => {
+          const rk = Number(c.rank || 0) > 0 ? `${c.rank}阶 ` : "";
+          const fr = c.friend ? ` [${c.friend}]` : (c.bucket !== "own" ? ` [${c.bucket_label}]` : "");
+          return `<span class="live-scan-card-chip">${esc(c.actor_name)} ${esc(rk)}${Number(c.score || 0)}${esc(fr)}</span>`;
+        }).join("")}</div>`
+      : "";
+    return `
+      <div class="live-scan-bar state-${esc(st)}">
+        <div class="live-scan-top">
+          <div class="live-scan-title">
+            <span class="live-scan-dot" aria-hidden="true"></span>
+            <span>${esc(title)}</span>
+            <span class="live-scan-metrics">
+              ${tierChipHtml}
+              <span class="live-scan-metric-chip">已扫 ${Number(d.frames_processed || 0)} 帧</span>
+              ${lightHtml}
+              <span class="live-scan-metric-chip">${Number(d.elapsed_sec || 0).toFixed(0)}s</span>
+            </span>
+          </div>
+          ${!d.active ? '<button type="button" class="live-scan-close" id="btn-note-live-bar-close" title="关闭提示" aria-label="关闭提示">×</button>' : ""}
+        </div>
+        <div class="live-scan-hint">${esc(d.phase_hint || "")}</div>
+        ${chipsHtml}
+      </div>
+    `;
+  }
+
+  function syncNoteLiveScanDom() {
+    const slot = $("note-live-scan-bar-slot");
+    if (slot) {
+      slot.innerHTML = renderNoteLiveScanBarHtml(state.noteLiveScan.data);
+      const closeBtn = $("btn-note-live-bar-close");
+      if (closeBtn) {
+        closeBtn.addEventListener("click", () => {
+          state.noteLiveScan.dismissed = true;
+          syncNoteLiveScanDom();
+        });
+      }
+    }
+    const btn = $("btn-note-visual-capture");
+    if (btn) {
+      if (state.noteLiveScan.active) {
+        btn.textContent = "⏹ 停止并保存（跟拍中）";
+        btn.classList.add("is-live-recording");
+      } else {
+        btn.textContent = "📷 开始跟拍笔记（彩+红）";
+        btn.classList.remove("is-live-recording");
+      }
+    }
+  }
+
+  function _clearNoteLiveTimer() {
+    if (state.noteLiveScan.timer) {
+      clearInterval(state.noteLiveScan.timer);
+      state.noteLiveScan.timer = null;
+    }
+  }
+
+  async function _pollNoteLiveScan() {
+    try {
+      const resp = await fetch("/api/notes/live-scan/status");
+      const data = await resp.json().catch(() => null);
+      if (!data || !data.ok) return;
+      const wasActive = state.noteLiveScan.active;
+      state.noteLiveScan.data = data;
+      state.noteLiveScan.active = !!data.active;
+      syncNoteLiveScanDom();
+      if (wasActive && !data.active) {
+        _clearNoteLiveTimer();
+        await loadCoreData();
+        if (state.plannerCharId) loadPlanner();
+        showNoteUndoToast(data.phase_hint || `笔记跟拍完成，共识别 ${data.total_cards || 0} 本`);
+      }
+    } catch (_) {}
+  }
+
+  async function toggleNoteLiveScan() {
+    if (state.noteLiveScan.active) {
+      _clearNoteLiveTimer();
+      try {
+        const resp = await fetch("/api/notes/live-scan/stop", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ commit: true }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        state.noteLiveScan.active = false;
+        state.noteLiveScan.data = data && data.ok ? data : state.noteLiveScan.data;
+        state.noteLiveScan.dismissed = false;
+        syncNoteLiveScanDom();
+        await loadCoreData();
+        if (state.plannerCharId) loadPlanner();
+        showNoteUndoToast((data && data.phase_hint) || "已停止笔记跟拍并保存");
+      } catch (err) {
+        state.noteLiveScan.active = false;
+        syncNoteLiveScanDom();
+        showNoteUndoToast("停止笔记跟拍失败：" + (err && err.message ? err.message : err));
+      }
+      return;
+    }
+    try {
+      state.noteLiveScan.dismissed = false;
+      const resp = await fetch("/api/notes/live-scan/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ view_type: "auto", interval_sec: 0.15 }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data || !data.ok) {
+        showNoteUndoToast((data && data.error) || "无法启动笔记跟拍");
+        return;
+      }
+      state.noteLiveScan.active = !!data.active;
+      state.noteLiveScan.data = data;
+      syncNoteLiveScanDom();
+      _clearNoteLiveTimer();
+      if (data.active) {
+        state.noteLiveScan.timer = setInterval(_pollNoteLiveScan, 450);
+      }
+    } catch (err) {
+      showNoteUndoToast("启动笔记跟拍失败：" + (err && err.message ? err.message : err));
+    }
   }
 
   function renderBoxSubTab() {
@@ -1341,8 +1665,97 @@
     if (tab === "own_notes" || tab === "bor_notes") {
       const src = tab === "own_notes" ? box.own_notes : box.borrowed_notes;
       const filtered = src.filter((n) => !kw || `${n.actor_name} ${n.friend} ${n.highlights} ${n.rank}阶 ${n.score}`.toLowerCase().includes(kw));
+
+      const buckets = box.note_buckets || {};
+      const renderBucketLight = (key, fallbackLabel) => {
+        const b = buckets[key] || {};
+        const st = b.state || "log_only";
+        const dot = st === "verified" ? "🟢" : (st === "dirty" ? "🟡" : "⚪");
+        const cnt = Number(b.count || 0);
+        const stLabel = b.state_label || (st === "verified" ? "已核验" : (st === "dirty" ? "有变动" : "日志推算"));
+        const tip = b.last_sweep_date ? `${fallbackLabel}：${stLabel}（上次核验 ${b.last_sweep_date}）` : `${fallbackLabel}：${stLabel}`;
+        return `<span class="note-bucket-pill state-${esc(st)}" title="${esc(tip)}">${dot} ${esc(b.label || fallbackLabel)} <strong>${cnt}</strong></span>`;
+      };
+
+      const runVisualNoteScan = async (payload, pendingLabel) => {
+        showNoteUndoToast(pendingLabel || "正在本地识别笔记截图…");
+        try {
+          const resp = await fetch("/api/notes/visual-scan", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok || !data || !data.ok) {
+            showNoteUndoToast((data && data.error) ? `识图未命中：${data.error}` : "笔记截图识别失败");
+            return false;
+          }
+          const cards = (data.frame && data.frame.cards) || [];
+          const bucketName = ({ own: "我的", friend: "好友", guild: "协会" }[data.bucket]) || "笔记";
+          await loadCoreData();
+          if (state.plannerCharId) loadPlanner();
+          showNoteUndoToast(`已识别 ${cards.length} 本【${bucketName}】笔记并写入本地池`);
+          return true;
+        } catch (err) {
+          showNoteUndoToast("识图失败：" + (err && err.message ? err.message : err));
+          return false;
+        }
+      };
+      state._runVisualNoteScan = runVisualNoteScan;
+
+      const noteToolbarHtml = `
+        <div class="note-visual-toolbar">
+          <div class="note-bucket-lights">
+            ${renderBucketLight("own", "我的")}
+            ${renderBucketLight("friend", "好友")}
+            ${renderBucketLight("guild", "协会")}
+          </div>
+          ${state.online ? `
+            <div class="note-visual-actions">
+              <button type="button" id="btn-note-visual-capture" class="action-btn action-btn-sm ${state.noteLiveScan.active ? "is-live-recording" : ""}" title="开启后切回游戏先点【品质排序(降序)】再滑，只录彩+红，露金卡即自动停（游戏内顶部会实时显示进度条）">${state.noteLiveScan.active ? "⏹ 停止并保存（跟拍中）" : "📷 开始跟拍笔记（彩+红）"}</button>
+              <button type="button" id="btn-note-visual-upload" class="action-btn action-btn-sm" title="选择笔记截图，或在此页直接按 Ctrl+V 贴图识别">📸 选图 / Ctrl+V 识图</button>
+              <input type="file" id="inp-note-visual-file" accept="image/*" style="display:none" />
+            </div>
+          ` : ""}
+        </div>
+        <div id="note-live-scan-bar-slot"></div>
+      `;
+
+      const bindNoteToolbar = () => {
+        const capBtn = $("btn-note-visual-capture");
+        if (capBtn) {
+          capBtn.addEventListener("click", async () => {
+            capBtn.disabled = true;
+            try {
+              await toggleNoteLiveScan();
+            } finally {
+              capBtn.disabled = false;
+            }
+          });
+        }
+        syncNoteLiveScanDom();
+        const upBtn = $("btn-note-visual-upload");
+        const upInp = $("inp-note-visual-file");
+        if (upBtn && upInp) {
+          upBtn.addEventListener("click", () => upInp.click());
+          upInp.addEventListener("change", () => {
+            const file = upInp.files && upInp.files[0];
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = () => {
+              if (typeof reader.result === "string") {
+                runVisualNoteScan({ image_b64: reader.result }, "正在识别上传的笔记截图…");
+              }
+            };
+            reader.readAsDataURL(file);
+            upInp.value = "";
+          });
+        }
+      };
+
       if (!filtered.length) {
-        host.innerHTML = `<div class="empty-state">${src.length ? "当前搜索无匹配笔记" : "暂未同步个人笔记数据；上方「配装规划器」已自动提供全角色通用高相性双搭档参考"}</div>`;
+        host.innerHTML = noteToolbarHtml + `<div class="empty-state">${src.length ? "当前搜索无匹配笔记" : "暂未同步个人笔记数据；可点击上方按钮识图入库，或在配对器查看通用搭档参考"}</div>`;
+        bindNoteToolbar();
         return;
       }
       const formatOriginCell = (n) => {
@@ -1361,8 +1774,15 @@
           : (origin === "manual" ? "来源：手动配置" : `来源：游戏日志 (${rawSeen || "—"})`);
         return `<span class="note-origin-tag origin-${esc(origin)}" title="${esc(tip)}"><span class="note-origin-dot" aria-hidden="true"></span>${esc(label)}</span>`;
       };
+      const formatBorrowFriendCell = (n) => {
+        const srcs = Array.isArray(n.borrow_sources) ? n.borrow_sources : [];
+        const srcTag = srcs.includes("friend") && srcs.includes("guild")
+          ? "好友·协会"
+          : (srcs.includes("guild") ? "协会" : "");
+        return `<span class="badge badge-gold">${esc(n.friend || "好友")}</span>${srcTag ? ` <span class="badge">${esc(srcTag)}</span>` : ""}`;
+      };
       const archiveTip = tab === "bor_notes" ? "标记好友已换下并归档" : "标记已分解/不再使用并归档";
-      host.innerHTML = `
+      host.innerHTML = noteToolbarHtml + `
         <div class="table-wrap">
           <table class="data-table">
             <thead>
@@ -1374,7 +1794,7 @@
                   <td style="display:flex;align-items:center;gap:8px">${avatarHtml(n.head, n.actor_name, "avatar-sm")}<strong>${esc(n.actor_name)}</strong> <span style="color:var(--text-dim)">${esc(n.pos)}</span></td>
                   <td><span class="badge ${n.is_rainbow ? "badge-purple" : ""}">${n.rank}阶</span></td>
                   <td style="font-weight:700">${n.score}</td>
-                  ${tab === "bor_notes" ? `<td><span class="badge badge-gold">${esc(n.friend || "好友")}</span></td>` : ""}
+                  ${tab === "bor_notes" ? `<td>${formatBorrowFriendCell(n)}</td>` : ""}
                   <td style="color:var(--text-muted);font-size:12px">${esc(n.highlights || "—")}</td>
                   <td>${formatOriginCell(n)}</td>
                   <td>
@@ -1389,6 +1809,7 @@
           </table>
         </div>
       `;
+      bindNoteToolbar();
       host.querySelectorAll(".btn-note-rev").forEach((btn) => {
         btn.addEventListener("click", () => {
           openCompatReverseForNote(btn.dataset.nid, Number(btn.dataset.aid));
@@ -1487,31 +1908,137 @@
         }
       };
 
+      const epState = state.equipPicker;
+      const EQUIP_ATTR_TABS = ["全部", "投射", "弹跳", "防守", "体能", "运控", "意识", "协助"];
+      const ssrById = {};
+      ssrCatalog.forEach((s) => { ssrById[s.cfg_id] = s; });
+      if (!epState.selectedId || !ssrById[epState.selectedId]) {
+        const firstUnowned = ssrCatalog.find((s) => !s.owned) || ssrCatalog[0];
+        epState.selectedId = firstUnowned ? firstUnowned.cfg_id : 0;
+      }
+      const selItem = ssrById[epState.selectedId] || null;
+      const filterCatalog = () => {
+        const pkw = String(epState.kw || "").trim().toLowerCase();
+        return ssrCatalog.filter((s) => {
+          if (epState.onlyMissing && s.owned) return false;
+          if (epState.attr && epState.attr !== "全部" && s.preferred_training !== epState.attr) return false;
+          if (pkw && !`${s.name} ${s.preferred_training} ${s.skill_name || ""} ${formatEquipTier(s.community_tier, s.stat_tier)}`.toLowerCase().includes(pkw)) {
+            return false;
+          }
+          return true;
+        });
+      };
+      const renderPickerGridHtml = (items) => {
+        if (!items.length) {
+          return '<div class="empty-state" style="grid-column:1/-1;padding:16px">当前筛选下没有匹配的 SSR 器材</div>';
+        }
+        return items.map((s) => {
+          const tierTxt = formatEquipTier(s.community_tier, s.stat_tier, "SSR");
+          const selectedCls = s.cfg_id === epState.selectedId ? "selected" : "";
+          const ownedCls = s.owned ? "is-owned" : "";
+          return `
+            <button type="button" class="equip-picker-tile ${selectedCls} ${ownedCls}" data-cid="${s.cfg_id}" title="${esc(s.name)}（${esc(s.preferred_training || "通用")} · ${esc(tierTxt)}${s.skill_name ? " · " + esc(s.skill_name) : ""}）&#10;单击选中，双击直接补录为自有">
+              ${s.owned ? '<span class="equip-picker-owned-tag">已有</span>' : ""}
+              ${equipIcoHtml(s.icon, s.name, "equip-ico-sm")}
+              <span class="equip-picker-tile-name">${esc(s.name)}</span>
+              <span class="equip-picker-tile-meta"><span>${esc(s.preferred_training || "通用")}</span>·<span>${esc(tierTxt)}</span></span>
+            </button>
+          `;
+        }).join("");
+      };
+
+      const runVisualEquipScan = async (payload, pendingLabel) => {
+        showNoteUndoToast(pendingLabel || "正在纯本地识别器材库截图…");
+        try {
+          const resp = await fetch("/api/equips/visual-scan", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok || !data || !data.ok) {
+            showNoteUndoToast((data && data.error) ? `识图未命中：${data.error}` : "器材库截图识别失败");
+            return false;
+          }
+          const st = data.status || {};
+          const mg = data.merge || {};
+          const addN = (mg.added || []).length;
+          const updN = (mg.updated || []).length;
+          const remN = (mg.removed || []).length;
+          const authBadge = mg.authoritative_sweep ? "🟢 已核验最新 · " : "";
+          await loadCoreData();
+          if (state.plannerCharId) loadPlanner();
+          showNoteUndoToast(
+            `${authBadge}识别到 ${st.ssr_count || 0} 张 SSR（新增 ${addN} / 更新 ${updN}${remN ? ` / 核销 ${remN}` : ""}）`
+          );
+          return true;
+        } catch (err) {
+          showNoteUndoToast("识图失败：" + (err && err.message ? err.message : err));
+          return false;
+        }
+      };
+
       const addBarHtml = (state.online && ssrCatalog.length) ? `
         <div class="equip-manual-add-bar">
-          <span class="equip-manual-add-label">＋ 补录未上场自有 SSR</span>
-          <select id="equip-add-select" class="equip-mini-select equip-add-select">
-            ${ssrCatalog.map((s) => `<option value="${s.cfg_id}">${esc(s.name)}（${esc(s.preferred_training || "通用")} · ${esc(s.community_tier || s.stat_tier || "SSR")}${s.owned ? " · 已在自有池" : ""}）</option>`).join("")}
-          </select>
-          <select id="equip-add-break" class="equip-mini-select" title="突破等级">
-            ${[4, 3, 2, 1, 0].map((b) => `<option value="${b}">${b}破</option>`).join("")}
-          </select>
-          <select id="equip-add-awake" class="equip-mini-select" title="觉醒等级">
-            ${[0, 1, 2, 3].map((a) => `<option value="${a}">${a}觉</option>`).join("")}
-          </select>
-          <input id="equip-add-level" class="equip-mini-input" type="number" min="1" max="50" value="50" title="器材等级 (1-50)" />
-          <button type="button" id="btn-equip-add-own" class="action-btn action-btn-sm action-btn-primary">补录为自有</button>
+          <div class="equip-manual-add-head">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <button type="button" id="btn-equip-picker-toggle" class="action-btn action-btn-sm ${epState.open ? "action-btn-primary" : ""}">
+                ${epState.open ? "▾ 收起 SSR 图鉴补录" : "＋ 补录未上场自有 SSR（看图秒选）"}
+              </button>
+              <button type="button" id="btn-equip-visual-capture" class="action-btn action-btn-sm ${state.equipLiveScan.active ? "is-live-recording" : ""}" title="开启后切回游戏慢慢滑动器材库，露出 SR 紫框即自动完成盘点">${state.equipLiveScan.active ? "⏹ 停止并保存（跟拍中）" : "📷 开始跟拍器材库"}</button>
+              <button type="button" id="btn-equip-visual-upload" class="action-btn action-btn-sm" title="选择器材库截图识别，或在此页直接按 Ctrl+V 粘贴截图">📸 传图 / Ctrl+V 识图</button>
+              <input type="file" id="inp-equip-visual-file" accept="image/*" style="display:none" />
+              ${selItem ? `
+                <span class="equip-picker-selected-pill" id="equip-picker-selected-pill">
+                  ${selItem.icon ? `<img src="${esc(selItem.icon)}" alt="${esc(selItem.name)}" />` : ""}
+                  <span>${esc(selItem.name)}</span>
+                  <span style="font-weight:500;color:var(--text-muted)">${esc(selItem.preferred_training || "通用")} · ${esc(formatEquipTier(selItem.community_tier, selItem.stat_tier, "SSR"))}</span>
+                </span>
+              ` : ""}
+            </div>
+            <div class="equip-manual-add-controls">
+              <select id="equip-add-break" class="equip-mini-select" title="突破等级">
+                ${[4, 3, 2, 1, 0].map((b) => `<option value="${b}" ${Number(epState.breakLevel) === b ? "selected" : ""}>${b}破</option>`).join("")}
+              </select>
+              <select id="equip-add-awake" class="equip-mini-select" title="觉醒等级">
+                ${[0, 1, 2, 3].map((a) => `<option value="${a}" ${Number(epState.awakeLevel) === a ? "selected" : ""}>${a}觉</option>`).join("")}
+              </select>
+              <input id="equip-add-level" class="equip-mini-input" type="number" min="1" max="50" value="${Number(epState.level) || 50}" title="器材等级 (1-50)" />
+              <button type="button" id="btn-equip-add-own" class="action-btn action-btn-sm action-btn-primary" ${selItem ? "" : "disabled"}>补录为自有</button>
+            </div>
+          </div>
+          ${epState.open ? `
+            <div class="equip-picker-panel" id="equip-picker-panel">
+              <div class="equip-picker-toolbar">
+                <div class="equip-picker-tabs">
+                  ${EQUIP_ATTR_TABS.map((at) => `<button type="button" class="equip-picker-tab ${epState.attr === at ? "active" : ""}" data-attr="${esc(at)}">${esc(at)}</button>`).join("")}
+                </div>
+                <div class="equip-picker-filters">
+                  <input id="equip-picker-search" class="equip-picker-search" type="search" placeholder="搜索器材名 / 技能…" value="${esc(epState.kw || "")}" />
+                  <label class="equip-picker-only-missing">
+                    <input type="checkbox" id="equip-picker-only-missing" ${epState.onlyMissing ? "checked" : ""} />
+                    <span>仅看未拥有</span>
+                  </label>
+                </div>
+              </div>
+              <div class="equip-picker-grid" id="equip-picker-grid">
+                ${renderPickerGridHtml(filterCatalog())}
+              </div>
+            </div>
+          ` : ""}
+          <div id="equip-live-scan-bar-slot"></div>
         </div>
       ` : "";
 
       const listHtml = !allEq.length
-        ? '<div class="empty-state">暂未同步个人器材池；可使用上方「补录未上场自有 SSR」手动录入，或在「配装规划器」直接查看全图鉴毕业 5 卡</div>'
+        ? '<div class="empty-state">暂未同步个人器材池；可使用上方「补录未上场自有 SSR」看图快速录入，或在「配装规划器」直接查看全图鉴毕业 5 卡</div>'
         : `
         <div class="equip-loadout-list">
           ${allEq.map((e) => {
             const statusText = e.is_borrow
               ? (e.borrow_friend ? `常用借卡 · ${e.borrow_friend}` : "常用借卡")
-              : "自有";
+              : (e.rarity && e.rarity !== "SSR" ? `自有 ${e.rarity}` : "自有");
+            const tierLabel = formatEquipTier(e.community_tier, e.stat_tier);
             const opsHtml = state.online ? (
               e.is_borrow
                 ? `
@@ -1528,7 +2055,7 @@
                     <select class="equip-mini-select sel-eq-awake" data-cid="${e.cfg_id}" data-name="${esc(e.name)}" data-lv="${e.level || 50}" data-br="${e.break_level ?? 4}" title="快速调整觉醒等级">
                       ${[0, 1, 2, 3].map((a) => `<option value="${a}" ${Number(e.awake_level) === a ? "selected" : ""}>${a}觉</option>`).join("")}
                     </select>
-                    <button type="button" class="action-btn action-btn-sm btn-eq-mark-missing" data-cid="${e.cfg_id}" data-name="${esc(e.name)}" title="标记为未拥有（不计入自有推荐）">未拥有</button>
+                    <button type="button" class="action-btn action-btn-sm btn-eq-mark-missing" data-cid="${e.cfg_id}" data-name="${esc(e.name)}" title="标记为未拥有（不计入自有推荐）">标为未拥有</button>
                     ${e.manual_override ? `<button type="button" class="action-btn action-btn-sm btn-eq-reset" data-cid="${e.cfg_id}" data-name="${esc(e.name)}" title="撤销手动纠偏，恢复日志自动识别">恢复自动</button>` : ""}
                   </div>
                 `
@@ -1541,7 +2068,7 @@
                     <span>${esc(e.name)}</span>
                     ${e.preferred_training ? `<span class="badge">${esc(e.preferred_training)}</span>` : ""}
                     <span class="badge ${e.is_borrow ? "badge-gold" : "badge-blue"}">${esc(statusText)} · Lv.${e.level} · ${e.break_level}破 · ${e.awake_level}觉</span>
-                    ${(e.community_tier || e.stat_tier) ? `<span class="badge">${esc(e.community_tier || e.stat_tier)}</span>` : ""}
+                    ${tierLabel ? `<span class="badge">${esc(tierLabel)}</span>` : ""}
                     ${e.manual_override ? '<span class="badge badge-purple">手动纠偏</span>' : ""}
                   </div>
                   <div class="equip-row-sub">${e.skill_name ? `${esc(e.skill_name)}：${esc(e.skill_summary)}` : "已同步至个人器材池"}</div>
@@ -1581,23 +2108,142 @@
 
       host.innerHTML = addBarHtml + listHtml + excludedHtml;
 
+      const submitSelectedEquip = async (cfgId) => {
+        const item = ssrById[cfgId];
+        if (!item) return;
+        const br = Number($("equip-add-break")?.value ?? epState.breakLevel ?? 4);
+        const aw = Number($("equip-add-awake")?.value ?? epState.awakeLevel ?? 0);
+        const lv = Math.max(1, Math.min(50, Number($("equip-add-level")?.value ?? epState.level ?? 50) || 50));
+        epState.breakLevel = br;
+        epState.awakeLevel = aw;
+        epState.level = lv;
+        const addBtnEl = $("btn-equip-add-own");
+        if (addBtnEl) addBtnEl.disabled = true;
+        await postEquipOverride(
+          { cfg_id: cfgId, owned: true, level: lv, break_level: br, awake_level: aw },
+          `已补录自有 SSR：${item.name}（Lv.${lv} · ${br}破 · ${aw}觉）`
+        );
+      };
+
+      const bindPickerTiles = () => {
+        const grid = $("equip-picker-grid");
+        if (!grid) return;
+        grid.querySelectorAll(".equip-picker-tile").forEach((tile) => {
+          tile.addEventListener("click", () => {
+            const cid = Number(tile.dataset.cid);
+            if (!cid || !ssrById[cid]) return;
+            epState.selectedId = cid;
+            const item = ssrById[cid];
+            grid.querySelectorAll(".equip-picker-tile").forEach((t) => t.classList.toggle("selected", Number(t.dataset.cid) === cid));
+            const pill = $("equip-picker-selected-pill");
+            if (pill) {
+              pill.innerHTML = `${item.icon ? `<img src="${esc(item.icon)}" alt="${esc(item.name)}" />` : ""}<span>${esc(item.name)}</span><span style="font-weight:500;color:var(--text-muted)">${esc(item.preferred_training || "通用")} · ${esc(formatEquipTier(item.community_tier, item.stat_tier, "SSR"))}</span>`;
+            }
+            const addBtnEl = $("btn-equip-add-own");
+            if (addBtnEl) addBtnEl.disabled = false;
+          });
+          tile.addEventListener("dblclick", async () => {
+            const cid = Number(tile.dataset.cid);
+            if (!cid) return;
+            epState.selectedId = cid;
+            await submitSelectedEquip(cid);
+          });
+        });
+      };
+
+      const toggleBtn = $("btn-equip-picker-toggle");
+      if (toggleBtn) {
+        toggleBtn.addEventListener("click", () => {
+          epState.open = !epState.open;
+          renderBoxSubTab();
+        });
+      }
+      const brSel = $("equip-add-break");
+      if (brSel) brSel.addEventListener("change", () => { epState.breakLevel = Number(brSel.value); });
+      const awSel = $("equip-add-awake");
+      if (awSel) awSel.addEventListener("change", () => { epState.awakeLevel = Number(awSel.value); });
+      const lvInp = $("equip-add-level");
+      if (lvInp) lvInp.addEventListener("change", () => { epState.level = Math.max(1, Math.min(50, Number(lvInp.value) || 50)); });
+
+      host.querySelectorAll(".equip-picker-tab").forEach((tabBtn) => {
+        tabBtn.addEventListener("click", () => {
+          epState.attr = tabBtn.dataset.attr || "全部";
+          host.querySelectorAll(".equip-picker-tab").forEach((b) => b.classList.toggle("active", b === tabBtn));
+          const grid = $("equip-picker-grid");
+          if (grid) {
+            grid.innerHTML = renderPickerGridHtml(filterCatalog());
+            bindPickerTiles();
+          }
+        });
+      });
+
+      const pickerSearch = $("equip-picker-search");
+      if (pickerSearch) {
+        pickerSearch.addEventListener("input", () => {
+          epState.kw = pickerSearch.value;
+          const grid = $("equip-picker-grid");
+          if (grid) {
+            grid.innerHTML = renderPickerGridHtml(filterCatalog());
+            bindPickerTiles();
+          }
+        });
+      }
+
+      const pickerOnlyMissing = $("equip-picker-only-missing");
+      if (pickerOnlyMissing) {
+        pickerOnlyMissing.addEventListener("change", () => {
+          epState.onlyMissing = !!pickerOnlyMissing.checked;
+          const grid = $("equip-picker-grid");
+          if (grid) {
+            grid.innerHTML = renderPickerGridHtml(filterCatalog());
+            bindPickerTiles();
+          }
+        });
+      }
+
+      bindPickerTiles();
+
       const addBtn = $("btn-equip-add-own");
       if (addBtn) {
         addBtn.addEventListener("click", async () => {
-          const sel = $("equip-add-select");
-          const cfgId = Number(sel && sel.value);
-          if (!cfgId) return;
-          const br = Number($("equip-add-break")?.value ?? 4);
-          const aw = Number($("equip-add-awake")?.value ?? 0);
-          const lv = Math.max(1, Math.min(50, Number($("equip-add-level")?.value ?? 50) || 50));
-          const optText = (sel.options[sel.selectedIndex]?.textContent || "").split("（")[0];
-          addBtn.disabled = true;
-          await postEquipOverride(
-            { cfg_id: cfgId, owned: true, level: lv, break_level: br, awake_level: aw },
-            `已补录自有 SSR：${optText}（Lv.${lv} · ${br}破 · ${aw}觉）`
-          );
+          if (!epState.selectedId) return;
+          await submitSelectedEquip(epState.selectedId);
         });
       }
+
+      const capBtn = $("btn-equip-visual-capture");
+      if (capBtn) {
+        capBtn.addEventListener("click", async () => {
+          capBtn.disabled = true;
+          try {
+            await toggleEquipLiveScan();
+          } finally {
+            capBtn.disabled = false;
+          }
+        });
+      }
+      syncEquipLiveScanDom();
+
+      const upBtn = $("btn-equip-visual-upload");
+      const upInp = $("inp-equip-visual-file");
+      if (upBtn && upInp) {
+        upBtn.addEventListener("click", () => upInp.click());
+        upInp.addEventListener("change", () => {
+          const file = upInp.files && upInp.files[0];
+          if (!file) return;
+          const reader = new FileReader();
+          reader.onload = async () => {
+            if (typeof reader.result === "string") {
+              await runVisualEquipScan({ image_base64: reader.result }, "正在纯 Pillow 识别器材库截图…");
+            }
+            upInp.value = "";
+          };
+          reader.readAsDataURL(file);
+        });
+      }
+
+      // 将视觉识别回调挂到 state 供全局 Ctrl+V 粘贴复用
+      state._runVisualEquipScan = runVisualEquipScan;
 
       host.querySelectorAll(".btn-eq-mark-own").forEach((btn) => {
         btn.addEventListener("click", async () => {
@@ -3583,7 +4229,7 @@
       renderPlansView();
     }
 
-    // 在线时静默探测一次 live 状态以点亮顶部指示灯
+    // 在线时静默探测一次 live 状态与云漫游状态
     if (state.online) {
       apiGet("/api/live").then((d) => {
         const navDot = $("nav-live-dot");
@@ -3591,7 +4237,90 @@
           navDot.className = "live-indicator " + (d.status === "running_edu" ? "online" : (d.status === "lobby" || d.status === "settlement") ? "idle" : "");
         }
       }).catch(() => {});
+      loadCloudSyncStatus();
+    } else {
+      const panel = $("cloud-sync-panel");
+      if (panel) panel.classList.add("hidden");
     }
+  }
+
+  function renderCloudSyncPanel(statusData) {
+    const panel = $("cloud-sync-panel");
+    if (!panel) return;
+    if (!state.online) {
+      panel.classList.add("hidden");
+      return;
+    }
+    panel.classList.remove("hidden");
+    const st = statusData || state.cloudSync;
+    if (!st || !st.config) return;
+    const cfg = st.config;
+    const badge = $("cloud-sync-summary-badge");
+    const chk = $("cloud-sync-enabled");
+    const uidBadge = $("cloud-sync-uid-badge");
+    const verMeta = $("cloud-sync-ver-meta");
+    const passInp = $("cloud-sync-passphrase");
+    const epInp = $("cloud-sync-endpoint");
+    const msgEl = $("cloud-sync-status-msg");
+
+    if (chk) chk.checked = Boolean(cfg.enabled);
+    if (uidBadge) {
+      if (st.uid_detected) {
+        uidBadge.className = "badge badge-green";
+        uidBadge.textContent = `账号锚点 ${st.account_uid_hint || "已探测"}`;
+      } else {
+        uidBadge.className = "badge";
+        uidBadge.textContent = "未检测到游戏账号目录";
+      }
+    }
+    if (badge) {
+      if (!cfg.enabled) {
+        badge.textContent = "未开启 · 仅本机保存";
+        badge.className = "cloud-sync-brief";
+      } else if (cfg.last_sync_status === "error") {
+        badge.textContent = "同步异常 · 点开查看";
+        badge.className = "cloud-sync-brief is-warn";
+      } else if (cfg.last_sync_version > 0) {
+        badge.textContent = `已开启 · v${cfg.last_sync_version}`;
+        badge.className = "cloud-sync-brief is-ok";
+      } else {
+        badge.textContent = cfg.passphrase_configured ? "已开启 · 待同步" : "已开启 · 请设口令";
+        badge.className = "cloud-sync-brief is-ok";
+      }
+    }
+    if (verMeta) {
+      const parts = [];
+      if (cfg.last_sync_version > 0) parts.push(`版本 v${cfg.last_sync_version}`);
+      if (cfg.last_sync_at) parts.push(`最近同步 ${cfg.last_sync_at.replace("T", " ").replace("Z", " UTC")}`);
+      verMeta.textContent = parts.join(" · ");
+    }
+    if (passInp && !passInp.value) {
+      passInp.placeholder = cfg.passphrase_configured
+        ? "已设置漫游口令（留空保持不变，输入新口令可更换）"
+        : "输入或点右侧随机生成口令（例：北空-三分-8421）";
+    }
+    if (epInp && !epInp.value && cfg.endpoint) {
+      epInp.placeholder = cfg.endpoint;
+    }
+    if (msgEl && !msgEl.dataset.sticky) {
+      if (cfg.last_error) {
+        msgEl.textContent = `上次异常：${cfg.last_error}`;
+      } else if (cfg.enabled && cfg.passphrase_configured) {
+        msgEl.textContent = "在另一台电脑填入相同口令即可自动同步。";
+      } else {
+        msgEl.textContent = "默认关闭，不产生任何网络请求。";
+      }
+    }
+  }
+
+  async function loadCloudSyncStatus() {
+    try {
+      const data = await apiGet("/api/cloud-sync/status");
+      if (data && data.ok) {
+        state.cloudSync = data;
+        renderCloudSyncPanel(data);
+      }
+    } catch (_) {}
   }
 
   const ICON_SUN_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>';
@@ -3908,6 +4637,125 @@
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape" && state.picker.open) {
         closeQuickPicker();
+      }
+    });
+
+    // 多端加密漫游设置交互（默认关闭 · 自愿开启）
+    const cloudGenBtn = $("btn-cloud-gen-pass");
+    const cloudSaveBtn = $("btn-cloud-save");
+    const cloudSyncBtn = $("btn-cloud-sync-now");
+    const cloudMsg = $("cloud-sync-status-msg");
+    const setCloudMsg = (txt) => {
+      if (!cloudMsg) return;
+      cloudMsg.dataset.sticky = "1";
+      cloudMsg.textContent = txt;
+    };
+    if (cloudGenBtn) {
+      cloudGenBtn.addEventListener("click", async () => {
+        cloudGenBtn.disabled = true;
+        try {
+          const resp = await fetch("/api/cloud-sync/config", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ generate_passphrase: true, save_generated: false }),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (resp.ok && data && data.generated_passphrase) {
+            const passInp = $("cloud-sync-passphrase");
+            if (passInp) passInp.value = data.generated_passphrase;
+            const chk = $("cloud-sync-enabled");
+            if (chk) chk.checked = true;
+            setCloudMsg(`已生成口令「${data.generated_passphrase}」，请记下后点「保存设置」生效。`);
+          }
+        } catch (err) {
+          setCloudMsg("生成口令失败：" + (err && err.message ? err.message : err));
+        } finally {
+          cloudGenBtn.disabled = false;
+        }
+      });
+    }
+    if (cloudSaveBtn) {
+      cloudSaveBtn.addEventListener("click", async () => {
+        cloudSaveBtn.disabled = true;
+        try {
+          const enabled = Boolean($("cloud-sync-enabled")?.checked);
+          const passphrase = ($("cloud-sync-passphrase")?.value || "").trim();
+          const endpoint = ($("cloud-sync-endpoint")?.value || "").trim();
+          const payload = { enabled };
+          if (passphrase) payload.passphrase = passphrase;
+          if (endpoint) payload.endpoint = endpoint;
+          const resp = await fetch("/api/cloud-sync/config", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (resp.ok && data && data.ok) {
+            state.cloudSync = data.status;
+            renderCloudSyncPanel(data.status);
+            setCloudMsg(enabled ? "已保存多端加密漫游设置，可点「立即同步」验证。" : "已关闭多端加密漫游。");
+          } else {
+            setCloudMsg((data && data.error) ? `保存失败：${data.error}` : "保存失败");
+          }
+        } catch (err) {
+          setCloudMsg("保存失败：" + (err && err.message ? err.message : err));
+        } finally {
+          cloudSaveBtn.disabled = false;
+        }
+      });
+    }
+    if (cloudSyncBtn) {
+      cloudSyncBtn.addEventListener("click", async () => {
+        cloudSyncBtn.disabled = true;
+        setCloudMsg("正在端到端加密同步中…");
+        try {
+          const resp = await fetch("/api/cloud-sync/sync-now", { method: "POST" });
+          const data = await resp.json().catch(() => ({}));
+          if (data && data.cloud_status) {
+            state.cloudSync = data.cloud_status;
+            renderCloudSyncPanel(data.cloud_status);
+          }
+          if (resp.ok && data && data.ok) {
+            await loadCoreData();
+            setCloudMsg(`同步成功 · 版本 v${data.version || 0}（${(data.size_bytes || 0)} 字节密文）`);
+          } else {
+            setCloudMsg((data && data.error) ? `同步失败：${data.error}` : "同步失败，请检查口令与网络");
+          }
+        } catch (err) {
+          setCloudMsg("同步失败：" + (err && err.message ? err.message : err));
+        } finally {
+          cloudSyncBtn.disabled = false;
+        }
+      });
+    }
+
+    // 在「笔记与配装」页支持直接 Ctrl+V 贴图：SSR 器材池识器材，自备/好友笔记识笔记
+    window.addEventListener("paste", (e) => {
+      if (!state.online || state.view !== "box") return;
+      const isEquipTab = state.boxSubTab === "equips";
+      const isNoteTab = state.boxSubTab === "own_notes" || state.boxSubTab === "bor_notes";
+      if (!isEquipTab && !isNoteTab) return;
+      if (isEquipTab && typeof state._runVisualEquipScan !== "function") return;
+      if (isNoteTab && typeof state._runVisualNoteScan !== "function") return;
+      const items = (e.clipboardData && e.clipboardData.items) || [];
+      for (const it of items) {
+        if (it.type && it.type.startsWith("image/")) {
+          const blob = it.getAsFile();
+          if (!blob) continue;
+          e.preventDefault();
+          const reader = new FileReader();
+          reader.onload = () => {
+            if (typeof reader.result === "string") {
+              if (isEquipTab) {
+                state._runVisualEquipScan({ image_base64: reader.result }, "检测到剪贴板截图，正在识别器材库…");
+              } else {
+                state._runVisualNoteScan({ image_b64: reader.result }, "检测到剪贴板截图，正在识别笔记页…");
+              }
+            }
+          };
+          reader.readAsDataURL(blob);
+          break;
+        }
       }
     });
 
