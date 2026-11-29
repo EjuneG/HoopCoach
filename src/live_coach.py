@@ -204,23 +204,27 @@ KNOWN_EVENT_NOTES = {
 # 商店道具全量字典（基于全量历史日志 cs_buy_edu_item 实测效果、state_id 持续天数与游戏内真实名称归类）
 STORE_ITEM_CATALOG = {
     # 0金白嫖类
-    1151: {"name": "免费补给I", "cat": "free", "ps": 0, "tier": "T0", "desc": "🎁0金白嫖道具(必买)"},
-    1152: {"name": "免费补给II", "cat": "free", "ps": 0, "tier": "T0", "desc": "🎁0金白嫖道具(必买)"},
-    # 体力恢复药水系列（⚠️ 实测铁律：1161/1162/1163 特价体力饮为 50% 概率赌狗药，成功回 +30/+60/+90 体，失败 +0 体！1001~1003/1201~1202 为 100% 必回体）
-    1161: {"name": "特价体力饮(小)", "cat": "stamina", "ps": 15, "max_ps": 30, "is_gamble": True, "tier": "T2", "desc": "🎲50%概率+30体/50%+0(期望+15体，20~25金赌狗饮)"},
-    1162: {"name": "特价体力饮(中)", "cat": "stamina", "ps": 30, "max_ps": 60, "is_gamble": True, "tier": "T1", "desc": "🎲50%概率+60体/50%+0(期望+30体，35~40金赌狗饮)"},
-    1163: {"name": "特价体力饮(大)", "cat": "stamina", "ps": 45, "max_ps": 90, "is_gamble": True, "tier": "T1", "desc": "🎲50%概率+90体/50%+0(期望+45体，45~50金赌狗饮)"},
-    1201: {"name": "秘制营养餐I", "cat": "stamina", "ps": 80, "tier": "T0", "desc": "⚡精力+80+属性(55~60金超值大药)"},
-    1202: {"name": "秘制营养餐II", "cat": "stamina", "ps": 100, "tier": "T0", "desc": "⚡精力+100+属性(100金满体大药)"},
-    1001: {"name": "基础能量饮", "cat": "stamina", "ps": 20, "tier": "T1", "desc": "⚡精力+20/瓶(25~30金)"},
-    1002: {"name": "中级能量饮", "cat": "stamina", "ps": 45, "tier": "T1", "desc": "⚡精力+45(45~50金)"},
-    1003: {"name": "高级能量饮", "cat": "stamina", "ps": 70, "tier": "T1", "desc": "⚡精力+70(65~70金)"},
-    1141: {"name": "复合恢复剂I", "cat": "stamina", "ps": 60, "tier": "T1", "desc": "⚡精力+60+属性(95~100金)"},
-    1142: {"name": "复合恢复剂II", "cat": "stamina", "ps": 100, "tier": "T1", "desc": "⚡精力+100+属性(125~130金)"},
+    1151: {"name": "老板的赠礼", "cat": "free", "ps": 0, "tier": "T0", "desc": "🎁0金白嫖道具(必买)"},
+    1152: {"name": "老板的赠礼+", "cat": "free", "ps": 0, "tier": "T0", "desc": "🎁0金白嫖道具(必买)"},
+    # 体力恢复药水系列（⚠️ 实测铁律：1161/1162/1163 怪味饮料为 50% 概率赌狗药，成功回 +30/+60/+90 体，失败 +0 体！1001~1003/1141~1142/1201~1202 为 100% 必回体，其中 1201/1202 苦味饮料会扣少量属性）
+    1161: {"name": "怪味饮料", "cat": "stamina", "ps": 15, "max_ps": 30, "is_gamble": True, "tier": "T2", "desc": "🎲50%概率+30体/50%+0(期望+15体，20~25金赌狗饮)"},
+    1162: {"name": "怪味饮料+", "cat": "stamina", "ps": 30, "max_ps": 60, "is_gamble": True, "tier": "T1", "desc": "🎲50%概率+60体/50%+0(期望+30体，35~40金赌狗饮)"},
+    1163: {"name": "怪味饮料++", "cat": "stamina", "ps": 45, "max_ps": 90, "is_gamble": True, "tier": "T1", "desc": "🎲50%概率+90体/50%+0(期望+45体，45~50金赌狗饮)"},
+    1201: {"name": "苦味饮料", "cat": "stamina", "ps": 80, "tier": "T1", "desc": "⚡精力+80但扣属性(55~60金高回体大药)"},
+    1202: {"name": "苦味饮料+", "cat": "stamina", "ps": 100, "tier": "T1", "desc": "⚡精力+100但扣属性(90~100金满体大药)"},
+    1001: {"name": "精力饮料", "cat": "stamina", "ps": 20, "tier": "T1", "desc": "⚡精力+20/瓶(25~30金)"},
+    1002: {"name": "精力饮料+", "cat": "stamina", "ps": 45, "tier": "T1", "desc": "⚡精力+45(45~50金)"},
+    1003: {"name": "精力饮料++", "cat": "stamina", "ps": 70, "tier": "T1", "desc": "⚡精力+70(65~70金)"},
+    1141: {"name": "酸奶", "cat": "stamina", "ps": 60, "tier": "T1", "desc": "⚡精力+60+属性(95~100金)"},
+    1142: {"name": "酸奶+", "cat": "stamina", "ps": 100, "tier": "T1", "desc": "⚡精力+100+属性(125~130金)"},
     # 支援卡/器材熟练度提升系列（实测仅增加全体未满器材 trammel，不会重洗当前回合合训站位）
-    1113: {"name": "全器材熟练+5", "cat": "bond", "trammel_gain": 5, "ps": 0, "tier": "T1", "desc": "🔧全器材熟练度+5(75~80金)"},
-    1111: {"name": "全器材熟练+10", "cat": "bond", "trammel_gain": 10, "ps": 0, "tier": "T1", "desc": "🔧全器材熟练度+10(95~100金)"},
-    1112: {"name": "全器材熟练+15", "cat": "bond", "trammel_gain": 15, "ps": 0, "tier": "T1", "desc": "🔧全器材熟练度+15(105~110金)"},
+    1113: {"name": "器材手册", "cat": "bond", "trammel_gain": 5, "ps": 0, "tier": "T1", "desc": "🔧全器材熟练度+5(75~80金)"},
+    1111: {"name": "器材手册+", "cat": "bond", "trammel_gain": 10, "ps": 0, "tier": "T1", "desc": "🔧全器材熟练度+10(95~100金)"},
+    1112: {"name": "器材手册++", "cat": "bond", "trammel_gain": 15, "ps": 0, "tier": "T1", "desc": "🔧全器材熟练度+15(105~110金)"},
+    # 队友全属性提升系列（大师课程：所有队友全属性 +5 / +10 / +20）
+    1171: {"name": "大师课程", "cat": "teammate", "ps": 0, "tier": "T2", "desc": "👥所有队友全属性+5(60金)"},
+    1172: {"name": "大师课程+", "cat": "teammate", "ps": 0, "tier": "T2", "desc": "👥所有队友全属性+10(100金)"},
+    1173: {"name": "大师课程++", "cat": "teammate", "ps": 0, "tier": "T2", "desc": "👥所有队友全属性+20(130金)"},
     # 持续回合增益 Buff 系列（注意：N天按自然日含周末/比赛日倒计时，周二/周三买吃满训练，周五/周末买会空转浪费！）
     21010: {
         "name": "同心护符",
@@ -233,24 +237,24 @@ STORE_ITEM_CATALOG = {
         "desc": "🧧5天内全队友训练表情+5%加成(100金，周二/三买吃满3~4训)",
     },
     20010: {
-        "name": "器材指导教程",
+        "name": "训练教学",
         "cat": "buff",
         "subcat": "equip_boost_ps",
         "state_id": 337,
         "days": 3,
         "ps": 0,
         "tier": "T0",
-        "desc": "💿3天内器材/彩圈训练加成+25%·耗体+10%(95~100金)",
+        "desc": "💿3天内器材/彩圈训练加成+40%·耗体+10%(95~100金)",
     },
     20020: {
-        "name": "器材指导教程+",
+        "name": "训练教学+",
         "cat": "buff",
         "subcat": "equip_boost_ps",
         "state_id": 337,
         "days": 4,
         "ps": 0,
         "tier": "T0",
-        "desc": "💿4天内器材/彩圈训练加成+25%·耗体+10%(115~120金)",
+        "desc": "💿4天内器材/彩圈训练加成+40%·耗体+10%(115~120金)",
     },
     1181: {
         "name": "器材指导书",
@@ -260,7 +264,7 @@ STORE_ITEM_CATALOG = {
         "days": 3,
         "ps": 0,
         "tier": "T1",
-        "desc": "📘3天内器材训练面板+15%·不加耗体(100金)",
+        "desc": "📘3天内器材暴击加成+20%·不加耗体(100金)",
     },
     1182: {
         "name": "器材指导书+",
@@ -270,10 +274,10 @@ STORE_ITEM_CATALOG = {
         "days": 4,
         "ps": 0,
         "tier": "T1",
-        "desc": "📘4天内器材训练面板+15%·不加耗体(130金)",
+        "desc": "📘4天内器材暴击加成+30%·不加耗体(130金)",
     },
     1191: {
-        "name": "省体护具I",
+        "name": "特训牛奶",
         "cat": "buff",
         "subcat": "ps_discount",
         "state_id": 303,
@@ -283,14 +287,14 @@ STORE_ITEM_CATALOG = {
         "desc": "🔥3天内训练耗体减免40%(50金，3训省~27体)",
     },
     1192: {
-        "name": "省体护具II",
+        "name": "特训牛奶+",
         "cat": "buff",
         "subcat": "ps_discount",
         "state_id": 304,
         "days": 4,
         "ps": 0,
         "tier": "T0",
-        "desc": "🔥4天内训练耗体减免40%(60金，4训省~36体)",
+        "desc": "🔥4天内训练耗体减免60%(60金，4训省~36体)",
     },
     1131: {
         "name": "神之庇佑",
@@ -322,7 +326,7 @@ STORE_ITEM_CATALOG = {
         "tier": "T1",
         "desc": "🔰4天内训练失败率锁0%(120金，仅低体强点大彩圈时买)",
     },
-    1121: {"name": "幸运金币福袋", "cat": "gold", "ps": 0, "tier": "T2", "desc": "💰随机开出金币(55~60金)"},
+    1121: {"name": "大乐透", "cat": "gold", "ps": 0, "tier": "T2", "desc": "💰随机开出金币(55~60金)"},
     # 训练设施直升书系列
     13010: {"name": "1号投射设施书I", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 1, "desc": "📈1号投射训练等级+1"},
     13020: {"name": "1号投射设施书II", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 1, "desc": "📈1号投射训练等级+2"},
@@ -580,12 +584,12 @@ def calc_stat_gain_ev(
 
 SHOP_BUFF_STATE_META = {
     420: {"icon": "🧧", "name": "同心护符", "short": "🧧同心"},
-    337: {"icon": "💿", "name": "器材教程", "short": "💿教程"},
+    337: {"icon": "💿", "name": "训练教学", "short": "💿教学"},
     301: {"icon": "📘", "name": "指导书", "short": "📘指导"},
     302: {"icon": "📘", "name": "指导书+", "short": "📘指导+"},
-    303: {"icon": "🔥", "name": "省体I", "short": "🔥省体"},
-    304: {"icon": "🔥", "name": "省体II", "short": "🔥省体+"},
-    205: {"icon": "🔰", "name": "神之庇佑", "short": "🔰0失败"},
+    303: {"icon": "🔥", "name": "特训牛奶", "short": "🔥牛奶"},
+    304: {"icon": "🔥", "name": "特训牛奶+", "short": "🔥牛奶+"},
+    205: {"icon": "🔰", "name": "必定成功", "short": "🔰0失败"},
 }
 
 # 6号建筑·扭蛋机 (UI_Panel_Education_Travel_Gashapon) 奖池评分与效果字典
@@ -8833,7 +8837,7 @@ def extract_weekday_shop_badge(state: dict, scored_cmds: list = None) -> str:
         if pot is None:
             pot = find_best_stamina_potion(store_items, gold, ps, ps_cap, lineup_th, allow_gamble=True)
         if pot is not None:
-            alerts.append(f"⚡ 买{pot['name'][:4]}({pot['price']}金)保{passive_char}{lineup_th}体")
+            alerts.append(f"⚡ 买{pot['name'][:6]}({pot['price']}金)保{passive_char}{lineup_th}体")
             passive_pot_added = True
     elif (
         lineup_th > 0
@@ -8846,7 +8850,7 @@ def extract_weekday_shop_badge(state: dict, scored_cmds: list = None) -> str:
     ):
         pot = find_best_stamina_potion(store_items, gold, ps, ps_cap, lineup_th - best_ps_cost, allow_gamble=False)
         if pot is not None:
-            alerts.append(f"⚡ 买{pot['name'][:4]}({pot['price']}金)保下训{passive_char}")
+            alerts.append(f"⚡ 买{pot['name'][:6]}({pot['price']}金)保下训{passive_char}")
             passive_pot_added = True
 
     # 2. 常规低体买药预警（含本训后跌至 <=45 严重低体前瞻）
@@ -8856,7 +8860,7 @@ def extract_weekday_shop_badge(state: dict, scored_cmds: list = None) -> str:
         if (ps <= low_ps_thresh and (max_top_fail >= 8 or ps <= 58)) or need_post_low_pot:
             pot = find_best_stamina_potion(store_items, gold, ps, ps_cap, max(75, lineup_th), allow_gamble=not need_post_low_pot)
             if pot is not None:
-                alerts.append(f"🛒 低体买{pot['name'][:4]}({pot['price']}金)")
+                alerts.append(f"🛒 低体买{pot['name'][:6]}({pot['price']}金)")
 
     # 3. 必买/高优持续 Buff
     has_sat = has_doumeki_in_lineup(state)
