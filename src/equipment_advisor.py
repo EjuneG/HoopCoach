@@ -14,6 +14,7 @@ import os
 import re
 import sys
 import threading
+import time
 from typing import Any, Optional
 
 _SRC_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -24,9 +25,19 @@ from platform_compat import BASE_DIR, resolve_game_dirs
 
 GUIDE_DB_FILE = os.path.join(BASE_DIR, "data", "equipment_guide_db.json")
 EQUIP_POOL_FILE = os.path.join(BASE_DIR, "data", "equip_pool.json")
+EQUIP_OVERRIDES_FILE = os.path.join(BASE_DIR, "config", "equip_overrides.json")
+EQUIP_POOL_SCHEMA_VERSION = 2
 CHARS_FILE = os.path.join(BASE_DIR, "data", "hoopgirls", "characters.json")
 ICONS_DIR = os.path.join(BASE_DIR, "data", "hoopgirls", "equipment_icons")
 _SYNC_LOCK = threading.Lock()
+
+EQUIP_DIRTY_EVENT_LABELS = {
+    "card.sc_add_supactor": "抽到/获得新器材",
+    "card.sc_remove_supactor": "分解/消耗器材",
+    "gacha_result_view_supactor": "器材抽卡结算",
+    "card.cs_supactor_upgrade": "器材升级",
+    "card.cs_supactor_break_upgrade": "器材突破",
+}
 
 STAT_NAMES = {101: "投射", 102: "弹跳", 103: "防守", 104: "体能", 105: "运控", 106: "意识"}
 TRAIN_NAME_TO_ID = {v: k for k, v in STAT_NAMES.items()}
@@ -50,7 +61,7 @@ STAT_TIER_SCORE = {
 }
 
 _CACHED_DATA = None
-_CACHED_MTIMES: tuple[float, float, float] | None = None
+_CACHED_MTIMES: tuple[float, float, float, float] | None = None
 _UNSET = object()
 
 
@@ -61,13 +72,236 @@ def _file_mtime(path: str) -> float:
         return -1.0
 
 
+def _atomic_write_json(path: str, payload: Any) -> None:
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+    os.replace(tmp_path, path)
+
+
+def load_equip_overrides() -> dict:
+    """读取用户本地手动器材纠偏配置 config/equip_overrides.json。"""
+    default = {"owned_overrides": {}, "excluded_cfg_ids": []}
+    if not os.path.isfile(EQUIP_OVERRIDES_FILE):
+        return default
+    try:
+        with open(EQUIP_OVERRIDES_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict):
+            return default
+        owned_raw = raw.get("owned_overrides")
+        owned_clean: dict[str, dict] = {}
+        if isinstance(owned_raw, dict):
+            for k, v in owned_raw.items():
+                ks = str(k).strip()
+                if not ks.isdigit() or not isinstance(v, dict):
+                    continue
+                owned_clean[ks] = {
+                    "cfg_id": int(ks),
+                    "level": max(1, min(50, int(v.get("level", 50) or 50))),
+                    "break_level": max(0, min(4, int(v.get("break_level", 4) if v.get("break_level") is not None else 4))),
+                    "awake_level": max(0, min(3, int(v.get("awake_level", 0) or 0))),
+                    "updated_at": str(v.get("updated_at") or ""),
+                }
+        excl_raw = raw.get("excluded_cfg_ids")
+        excl_clean = sorted({
+            str(x).strip()
+            for x in (excl_raw if isinstance(excl_raw, list) else [])
+            if str(x).strip().isdigit() and str(x).strip() not in owned_clean
+        }, key=int)
+        return {"owned_overrides": owned_clean, "excluded_cfg_ids": excl_clean}
+    except Exception:
+        return default
+
+
+def _save_equip_overrides(data: dict) -> None:
+    global _CACHED_DATA, _CACHED_MTIMES
+    _atomic_write_json(EQUIP_OVERRIDES_FILE, data)
+    _CACHED_DATA = None
+    _CACHED_MTIMES = None
+
+
+def set_equip_override(
+    cfg_id: int | str,
+    owned: bool,
+    level: int = 50,
+    break_level: int = 4,
+    awake_level: int = 0,
+) -> dict:
+    """
+    手动纠偏某张器材的拥有状态与练度（写入 config/equip_overrides.json，热更受保护）：
+    - owned=True：强制并入 owned_cards（打 manual_override=True），支持补录未上场 SSR 或微调破/觉；
+    - owned=False：强制从 owned_cards 剔除（加入 excluded_cfg_ids）。
+    """
+    cfg_str = str(cfg_id).strip()
+    if not cfg_str.isdigit():
+        return {"ok": False, "error": f"无效器材 ID: {cfg_id}"}
+    cid_int = int(cfg_str)
+    lv = max(1, min(50, int(level)))
+    br = max(0, min(4, int(break_level)))
+    aw = max(0, min(3, int(awake_level)))
+
+    with _SYNC_LOCK:
+        ov = load_equip_overrides()
+        owned_map = dict(ov["owned_overrides"])
+        excl_set = set(ov["excluded_cfg_ids"])
+        if owned:
+            excl_set.discard(cfg_str)
+            owned_map[cfg_str] = {
+                "cfg_id": cid_int,
+                "level": lv,
+                "break_level": br,
+                "awake_level": aw,
+                "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+        else:
+            owned_map.pop(cfg_str, None)
+            excl_set.add(cfg_str)
+        _save_equip_overrides({
+            "owned_overrides": owned_map,
+            "excluded_cfg_ids": sorted(excl_set, key=int),
+        })
+    return {
+        "ok": True,
+        "cfg_id": cid_int,
+        "owned": bool(owned),
+        "level": lv,
+        "break_level": br,
+        "awake_level": aw,
+    }
+
+
+def clear_equip_override(cfg_id: int | str) -> dict:
+    """清除指定器材的手动纠偏，恢复为日志自动识别结果。"""
+    cfg_str = str(cfg_id).strip()
+    if not cfg_str.isdigit():
+        return {"ok": False, "error": f"无效器材 ID: {cfg_id}"}
+    with _SYNC_LOCK:
+        ov = load_equip_overrides()
+        owned_map = dict(ov["owned_overrides"])
+        excl_set = set(ov["excluded_cfg_ids"])
+        changed = (cfg_str in owned_map) or (cfg_str in excl_set)
+        owned_map.pop(cfg_str, None)
+        excl_set.discard(cfg_str)
+        _save_equip_overrides({
+            "owned_overrides": owned_map,
+            "excluded_cfg_ids": sorted(excl_set, key=int),
+        })
+    return {"ok": True, "cfg_id": int(cfg_str), "cleared": changed}
+
+
+def apply_equip_overrides(
+    equip_pool: dict,
+    guide_db: Optional[dict] = None,
+    overrides: Optional[dict] = None,
+) -> dict:
+    """将 config/equip_overrides.json 实时叠加到日志器材池，返回生效视图（不修改原字典）。"""
+    base = dict(equip_pool or {})
+    owned_cards = {
+        str(k): dict(v) for k, v in (base.get("owned_cards") or {}).items() if isinstance(v, dict)
+    }
+    borrowed_cards = {
+        str(k): dict(v) for k, v in (base.get("borrowed_cards") or {}).items() if isinstance(v, dict)
+    }
+    ov = overrides if isinstance(overrides, dict) else load_equip_overrides()
+    owned_ov = ov.get("owned_overrides") or {}
+    excluded_ids = [str(x) for x in (ov.get("excluded_cfg_ids") or []) if str(x).isdigit()]
+
+    equips_meta = (guide_db or {}).get("equipments") if isinstance(guide_db, dict) else {}
+    if not isinstance(equips_meta, dict):
+        equips_meta = {}
+
+    for cfg_str in excluded_ids:
+        owned_cards.pop(cfg_str, None)
+        if cfg_str in borrowed_cards:
+            borrowed_cards[cfg_str]["manual_override"] = True
+            borrowed_cards[cfg_str]["override_mode"] = "excluded"
+
+    for cfg_str, item in owned_ov.items():
+        if not isinstance(item, dict) or not str(cfg_str).isdigit():
+            continue
+        cid_int = int(cfg_str)
+        prev = owned_cards.get(cfg_str) or borrowed_cards.get(cfg_str) or {}
+        meta = equips_meta.get(cfg_str) or equips_meta.get(cid_int) or {}
+        name = (
+            prev.get("name")
+            or (meta.get("name") if isinstance(meta, dict) else "")
+            or f"器材{cid_int}"
+        )
+        merged = dict(prev)
+        merged.update({
+            "card_id": int(prev.get("card_id") or 0),
+            "cfg_id": cid_int,
+            "name": str(name),
+            "level": max(1, min(50, int(item.get("level", 50) or 50))),
+            "break_level": max(0, min(4, int(item.get("break_level", 4) if item.get("break_level") is not None else 4))),
+            "awake_level": max(0, min(3, int(item.get("awake_level", 0) or 0))),
+            "manual_override": True,
+            "override_mode": "owned",
+        })
+        merged.pop("borrow_friend", None)
+        owned_cards[cfg_str] = merged
+        borrowed_cards.pop(cfg_str, None)
+
+    base["owned_cards"] = owned_cards
+    base["borrowed_cards"] = borrowed_cards
+    base["manual_overrides"] = {
+        "owned_cfg_ids": sorted(owned_ov.keys(), key=int),
+        "excluded_cfg_ids": excluded_ids,
+    }
+    return base
+
+
+def compute_equip_freshness(dirty_events: list[dict], last_sweep_mtime: float = 0.0) -> dict:
+    """计算器材池新鲜度三态（verified | dirty | log_only）。"""
+    sweep_ts = float(last_sweep_mtime or 0.0)
+    unverified = [
+        ev for ev in (dirty_events or [])
+        if isinstance(ev, dict) and float(ev.get("mtime") or 0.0) > sweep_ts
+    ]
+    reasons: list[str] = []
+    for ev in reversed(unverified):
+        lbl = str(ev.get("label") or EQUIP_DIRTY_EVENT_LABELS.get(str(ev.get("event") or ""), "")).strip()
+        if lbl and lbl not in reasons:
+            reasons.append(lbl)
+        if len(reasons) >= 4:
+            break
+    if sweep_ts > 0.0 and not unverified:
+        return {
+            "state": "verified",
+            "label": "已核验最新",
+            "hint": "已完成完整画面盘点，之后未检测到器材抽卡或变动。",
+            "dirty_reasons": [],
+            "dirty_count": 0,
+        }
+    if unverified:
+        return {
+            "state": "dirty",
+            "label": "检测到变动",
+            "hint": f"检测到近期{'、'.join(reasons[:3])}，建议刷新同步或手动补录核对。",
+            "dirty_reasons": reasons,
+            "dirty_count": len(unverified),
+        }
+    return {
+        "state": "log_only",
+        "label": "仅日志推算",
+        "hint": "当前仅根据已上场育成日志自动推导；未上场 SSR 可在下方手动补录。",
+        "dirty_reasons": [],
+        "dirty_count": 0,
+    }
+
+
 def load_equip_data(force_reload: bool = False) -> tuple[dict, dict, dict]:
-    """返回 (guide_db, equip_pool, chars_by_id)。"""
+    """返回 (guide_db, equip_pool, chars_by_id)；equip_pool 已实时叠加 config/equip_overrides.json。"""
     global _CACHED_DATA, _CACHED_MTIMES
     cur_mtimes = (
         _file_mtime(GUIDE_DB_FILE),
         _file_mtime(EQUIP_POOL_FILE),
         _file_mtime(CHARS_FILE),
+        _file_mtime(EQUIP_OVERRIDES_FILE),
     )
     if _CACHED_DATA is not None and not force_reload and _CACHED_MTIMES == cur_mtimes:
         return _CACHED_DATA
@@ -79,9 +313,10 @@ def load_equip_data(force_reload: bool = False) -> tuple[dict, dict, dict]:
         guide_db = {"equipments": {}}
     if os.path.exists(EQUIP_POOL_FILE):
         with open(EQUIP_POOL_FILE, encoding="utf-8") as f:
-            equip_pool = json.load(f)
+            raw_equip_pool = json.load(f)
     else:
-        equip_pool = {"owned_cards": {}, "borrowed_cards": {}}
+        raw_equip_pool = {"owned_cards": {}, "borrowed_cards": {}}
+    equip_pool = apply_equip_overrides(raw_equip_pool, guide_db)
     if os.path.exists(CHARS_FILE):
         with open(CHARS_FILE, encoding="utf-8") as f:
             raw_chars = json.load(f)
@@ -125,15 +360,312 @@ def _resolve_equip_sync_dirs(
     return resolve_game_dirs(interactive_on_missing=False)
 
 
+_ENTRY_RE = re.compile(
+    r"\{\s*awake_level\s*=\s*(\d+)[^}]*?break_level\s*=\s*(\d+)[^}]*?card_id\s*=\s*(\d+)[^}]*?cfg_id\s*=\s*(\d+)[^}]*?level\s*=\s*(\d+)",
+    re.S,
+)
+_BORROW_DATA_RE = re.compile(r"supactor_data\s*=\s*\{([^}]*)\}", re.S)
+_NICK_RE = re.compile(r'nick_name\s*=\s*"([^"]+)"')
+_CARD_ID_IN_TABLE_RE = re.compile(r"\[\s*\d+\s*\]\s*=\s*(\d+)")
+_UPGRADE_REQ_RE = re.compile(r"card\.cs_supactor_upgrade\b[^{]*\{([^}]*)\}")
+_BREAK_REQ_RE = re.compile(r"card\.cs_supactor_break_upgrade\b[^{]*\{([^}]*)\}")
+
+
+def _parse_borrow_info_block(blk: str) -> tuple[Optional[int], bool, str, Optional[tuple[int, int, int, int, int]]]:
+    """
+    解析 supactor_borrow_info = { ... } 块：
+    返回 (borrow_cid, is_empty_borrow, nick_name, optional_card_tuple)。
+    """
+    dm = _BORROW_DATA_RE.search(blk)
+    if not dm:
+        return None, False, "", None
+    inner = dm.group(1).strip()
+    if not inner:
+        return None, True, "", None
+    cid_m = re.search(r"card_id\s*=\s*(\d+)", inner)
+    if not cid_m:
+        return None, False, "", None
+    cid = int(cid_m.group(1))
+    if cid <= 0:
+        return None, True, "", None
+    nm = _NICK_RE.search(blk)
+    nick = nm.group(1).strip() if nm else ""
+    em = _ENTRY_RE.search("{" + inner + "}")
+    tup = tuple(map(int, em.groups())) if em else None
+    return cid, False, nick, tup
+
+
+def _scan_single_equip_log(
+    lp: str,
+    log_name: str,
+    log_mtime: float,
+    id_to_name: dict[int, str],
+) -> dict:
+    """按行流式扫描单份游戏日志，提取器材实例、5 重官方归属实锤、实时升级/突破及库存变动脏标。"""
+    seen_cards: dict[int, dict] = {}
+    own_cids: set[int] = set()
+    borrow_cids: set[int] = set()
+    borrow_nicks: dict[int, str] = {}
+    upgrade_levels: dict[int, int] = {}
+    upgrade_breaks: dict[int, int] = {}
+    dirty_keys_seen: set[str] = set()
+    dirty_events: list[dict] = []
+    has_relevant_data = False
+
+    def _record_card(aw: int, br: int, cid: int, cfg: int, lv: int) -> None:
+        if cid <= 0 or cfg <= 0:
+            return
+        prev = seen_cards.get(cid)
+        if not prev or (lv, br, aw) > (prev["level"], prev["break_level"], prev["awake_level"]):
+            seen_cards[cid] = {
+                "card_id": cid,
+                "cfg_id": cfg,
+                "name": id_to_name.get(cfg, f"器材{cfg}"),
+                "level": lv,
+                "break_level": br,
+                "awake_level": aw,
+            }
+
+    def _record_dirty(ev_key: str) -> None:
+        nonlocal has_relevant_data
+        has_relevant_data = True
+        if ev_key in dirty_keys_seen:
+            return
+        dirty_keys_seen.add(ev_key)
+        dirty_events.append({
+            "event": ev_key,
+            "label": EQUIP_DIRTY_EVENT_LABELS.get(ev_key, ev_key),
+            "log": log_name,
+            "mtime": round(log_mtime, 3),
+        })
+
+    in_borrow = False
+    borrow_buf: list[str] = []
+    pending_borrow_active = False
+    pending_borrow_cid: Optional[int] = None
+    pending_borrow_empty = False
+    pending_borrow_gap = 0
+
+    in_sup = False
+    sup_buf: list[str] = []
+    sup_brace_depth = 0
+
+    in_card_ids = False
+    card_ids_buf: list[str] = []
+
+    pending_upgrade_cid: Optional[int] = None
+    pending_break_cid: Optional[int] = None
+
+    def _finish_borrow_block() -> None:
+        nonlocal in_borrow, borrow_buf, pending_borrow_active, pending_borrow_cid, pending_borrow_empty, pending_borrow_gap, has_relevant_data
+        blk = "".join(borrow_buf)
+        in_borrow = False
+        borrow_buf = []
+        bcid, is_empty, nick, tup = _parse_borrow_info_block(blk)
+        if bcid is not None:
+            has_relevant_data = True
+            borrow_cids.add(bcid)
+            if nick:
+                borrow_nicks[bcid] = nick
+            if tup is not None:
+                _record_card(*tup)
+            pending_borrow_active = True
+            pending_borrow_cid = bcid
+            pending_borrow_empty = False
+            pending_borrow_gap = 0
+        elif is_empty:
+            has_relevant_data = True
+            pending_borrow_active = True
+            pending_borrow_cid = None
+            pending_borrow_empty = True
+            pending_borrow_gap = 0
+
+    def _finish_sup_block() -> None:
+        nonlocal in_sup, sup_buf, sup_brace_depth, pending_borrow_active, pending_borrow_cid, pending_borrow_empty, has_relevant_data
+        blk = "".join(sup_buf)
+        in_sup = False
+        sup_buf = []
+        sup_brace_depth = 0
+        block_cids: list[int] = []
+        for m in _ENTRY_RE.finditer(blk):
+            aw, br, cid, cfg, lv = map(int, m.groups())
+            _record_card(aw, br, cid, cfg, lv)
+            block_cids.append(cid)
+        if block_cids:
+            has_relevant_data = True
+            if pending_borrow_active:
+                if pending_borrow_empty:
+                    own_cids.update(block_cids)
+                elif pending_borrow_cid is not None:
+                    for cid in block_cids:
+                        if cid != pending_borrow_cid:
+                            own_cids.add(cid)
+        pending_borrow_active = False
+        pending_borrow_cid = None
+        pending_borrow_empty = False
+
+    def _finish_card_ids_block() -> None:
+        nonlocal in_card_ids, card_ids_buf, has_relevant_data
+        blk = "".join(card_ids_buf)
+        in_card_ids = False
+        card_ids_buf = []
+        for m in _CARD_ID_IN_TABLE_RE.finditer(blk):
+            cid = int(m.group(1))
+            if cid > 0:
+                own_cids.add(cid)
+                has_relevant_data = True
+
+    with open(lp, "r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            if pending_borrow_active and not in_sup:
+                pending_borrow_gap += 1
+                if pending_borrow_gap > 15:
+                    pending_borrow_active = False
+                    pending_borrow_cid = None
+                    pending_borrow_empty = False
+
+            # 1. 正在收集 supactor_borrow_info
+            if in_borrow:
+                if "supactor_dict" in line:
+                    _finish_borrow_block()
+                    # 当前行含 supactor_dict，交由下方继续处理
+                else:
+                    borrow_buf.append(line)
+                    if "supactor_data" in line and "}" in line:
+                        _finish_borrow_block()
+                        continue
+                    if len(borrow_buf) > 60 or "trammel_dict" in line or "note_dict" in line:
+                        _finish_borrow_block()
+                    continue
+
+            # 2. 正在收集 supactor_dict
+            if in_sup:
+                sup_buf.append(line)
+                sup_brace_depth += line.count("{") - line.count("}")
+                if (
+                    len(sup_buf) > 120
+                    or sup_brace_depth <= 0
+                    or "trammel_dict" in line
+                    or "note_dict" in line
+                ):
+                    _finish_sup_block()
+                continue
+
+            # 3. 正在收集 supactor_card_ids
+            if in_card_ids:
+                card_ids_buf.append(line)
+                if "}" in line or len(card_ids_buf) > 20:
+                    _finish_card_ids_block()
+                continue
+
+            # 4. 捕获新块起点（严格忽略折叠态 {...}）
+            if "supactor_borrow_info" in line and "{...}" not in line and "{" in line:
+                in_borrow = True
+                borrow_buf = [line]
+                if "supactor_data" in line and "}" in line:
+                    _finish_borrow_block()
+                continue
+
+            if "supactor_dict" in line and "{...}" not in line and "{" in line:
+                in_sup = True
+                sup_buf = [line]
+                sup_brace_depth = line.count("{") - line.count("}")
+                if sup_brace_depth <= 0 or "trammel_dict" in line or "note_dict" in line:
+                    _finish_sup_block()
+                continue
+
+            if "supactor_card_ids" in line and "{...}" not in line and "{" in line:
+                in_card_ids = True
+                card_ids_buf = [line]
+                if "}" in line:
+                    _finish_card_ids_block()
+                continue
+
+            # 5. 捕获升级/突破实时自有实锤
+            if "card.cs_supactor_upgrade" in line:
+                if "request_call:" in line:
+                    um = _UPGRADE_REQ_RE.search(line)
+                    if um:
+                        inner = um.group(1)
+                        cm = re.search(r"card_id\s*=\s*(\d+)", inner)
+                        if cm:
+                            cid = int(cm.group(1))
+                            if cid > 0:
+                                own_cids.add(cid)
+                                pending_upgrade_cid = cid
+                                _record_dirty("card.cs_supactor_upgrade")
+                elif "dispatch:" in line and pending_upgrade_cid is not None:
+                    if re.search(r"result\s*=\s*true\b", line):
+                        lm = re.search(r"\blevel\s*=\s*(\d+)", line)
+                        if lm:
+                            lv = int(lm.group(1))
+                            if lv > upgrade_levels.get(pending_upgrade_cid, 0):
+                                upgrade_levels[pending_upgrade_cid] = lv
+                    pending_upgrade_cid = None
+                continue
+
+            if "card.cs_supactor_break_upgrade" in line:
+                if "request_call:" in line:
+                    bm = _BREAK_REQ_RE.search(line)
+                    if bm:
+                        cm = re.search(r"card_id\s*=\s*(\d+)", bm.group(1))
+                        if cm:
+                            cid = int(cm.group(1))
+                            if cid > 0:
+                                own_cids.add(cid)
+                                pending_break_cid = cid
+                                _record_dirty("card.cs_supactor_break_upgrade")
+                elif "dispatch:" in line and pending_break_cid is not None:
+                    if re.search(r"result\s*=\s*true\b", line):
+                        brm = re.search(r"break_level\s*=\s*(\d+)", line)
+                        if brm:
+                            br = int(brm.group(1))
+                            if br > upgrade_breaks.get(pending_break_cid, -1):
+                                upgrade_breaks[pending_break_cid] = br
+                    pending_break_cid = None
+                continue
+
+            # 6. 库存变动脏标事件
+            if "card.sc_add_supactor" in line:
+                _record_dirty("card.sc_add_supactor")
+            elif "card.sc_remove_supactor" in line:
+                _record_dirty("card.sc_remove_supactor")
+            elif "gacha_result_view_supactor" in line:
+                _record_dirty("gacha_result_view_supactor")
+
+    if in_borrow:
+        _finish_borrow_block()
+    if in_sup:
+        _finish_sup_block()
+    if in_card_ids:
+        _finish_card_ids_block()
+
+    return {
+        "seen_cards": seen_cards,
+        "own_cids": own_cids,
+        "borrow_cids": borrow_cids,
+        "borrow_nicks": borrow_nicks,
+        "upgrade_levels": upgrade_levels,
+        "upgrade_breaks": upgrade_breaks,
+        "dirty_events": dirty_events,
+        "has_relevant_data": has_relevant_data,
+    }
+
+
 def sync_equip_pool(
     docs_dir: Optional[str] = None,
     log_dir: Optional[str] = None,
     force_rescan: bool = False,
-    max_logs: int = 20,
+    max_logs: int = 80,
 ) -> dict:
     """
-    只读扫描游戏本地 ob_*/new_supactor.json、last_edu_supactor_*.json 与近期日志中的 supactor_dict，
-    增量同步玩家自有器材与常借助战器材至 data/equip_pool.json（线程安全 + 原子写）。
+    只读扫描游戏本地 ob_* 缓存与近期日志，采用 5 重官方真值判定归属并增量同步至 data/equip_pool.json：
+    1. supactor_borrow_info 配对 supactor_dict（借卡 100% 精准识别 + 全自有局空表识别）
+    2. supactor_card_ids 开局自有卡表
+    3. card.cs_supactor_upgrade / card.cs_supactor_break_upgrade 实时自有实锤与等级/突破同步
+    4. last_edu_supactor_*.json 的 source_type == 2 / != 2 双向归属
+    5. new_supactor.json 正向自有补充（绝不做负向排他）
+    检测到旧版无 schema_version<2 缓存时自动洗白重建；返回值实时叠加 config/equip_overrides.json。
     """
     global _CACHED_DATA, _CACHED_MTIMES
     with _SYNC_LOCK:
@@ -142,11 +674,14 @@ def sync_equip_pool(
         has_valid_logs = bool(active_log_dir and os.path.isdir(active_log_dir))
 
         cached = {
+            "schema_version": 0,
             "total_owned_card_ids_in_cache": 0,
             "owned_cards": {},
             "borrowed_cards": {},
             "last_edu_supactor": [],
             "scanned_logs": {},
+            "dirty_events": [],
+            "last_authoritative_sweep_mtime": 0.0,
         }
         has_existing_cache = os.path.exists(EQUIP_POOL_FILE)
         if has_existing_cache:
@@ -158,18 +693,30 @@ def sync_equip_pool(
             except Exception:
                 pass
 
-        if not has_valid_docs and not has_valid_logs and not has_existing_cache:
-            return cached
-
         guide_db, _, _ = load_equip_data()
+        if not has_valid_docs and not has_valid_logs and not has_existing_cache:
+            cached["schema_version"] = EQUIP_POOL_SCHEMA_VERSION
+            cached["freshness"] = compute_equip_freshness([], 0.0)
+            return apply_equip_overrides(cached, guide_db)
+
+        cached_schema = int(cached.get("schema_version") or 0)
+        auto_migrate = (
+            has_existing_cache
+            and cached_schema < EQUIP_POOL_SCHEMA_VERSION
+            and (has_valid_docs or has_valid_logs)
+        )
+        effective_force = bool(force_rescan or auto_migrate)
+
         id_to_name: dict[int, str] = {}
         for k, eq in (guide_db.get("equipments") or {}).items():
             if isinstance(eq, dict):
                 eid = int(eq.get("id") or k)
                 id_to_name[eid] = str(eq.get("name") or f"器材{eid}")
 
-        own_card_ids: set[int] = set()
-        last_loadout: list = list(cached.get("last_edu_supactor") or []) if not force_rescan else []
+        confirmed_own_cids: set[int] = set()
+        confirmed_borrow_cids: set[int] = set()
+        borrow_nick_by_cid: dict[int, str] = {}
+        last_loadout: list = list(cached.get("last_edu_supactor") or []) if not effective_force else []
 
         if has_valid_docs:
             for ob_path in sorted(glob.glob(os.path.join(active_docs_dir, "ob_*"))):
@@ -183,11 +730,11 @@ def sync_equip_pool(
                         if isinstance(ns, dict):
                             for k in ns.keys():
                                 if str(k).isdigit():
-                                    own_card_ids.add(int(k))
+                                    confirmed_own_cids.add(int(k))
                         elif isinstance(ns, list):
                             for k in ns:
                                 if str(k).isdigit():
-                                    own_card_ids.add(int(k))
+                                    confirmed_own_cids.add(int(k))
                     except Exception:
                         pass
                 for ls_file in sorted(glob.glob(os.path.join(ob_path, "last_edu_supactor_*.json")), key=os.path.getmtime):
@@ -196,106 +743,176 @@ def sync_equip_pool(
                             ls = json.load(f)
                         if isinstance(ls, list) and ls:
                             last_loadout = ls
+                            for item in ls:
+                                if not isinstance(item, dict) or not str(item.get("id", "")).isdigit():
+                                    continue
+                                cid = int(item["id"])
+                                if cid <= 0:
+                                    continue
+                                if item.get("source_type") == 2:
+                                    confirmed_borrow_cids.add(cid)
+                                else:
+                                    confirmed_own_cids.add(cid)
                     except Exception:
                         pass
 
-        owned_resolved: dict[str, dict] = {} if force_rescan else {
+        # 保留既有缓存里已确认的 card_id，供增量升级事件精准反查
+        owned_resolved: dict[str, dict] = {} if effective_force else {
             str(k): dict(v) for k, v in (cached.get("owned_cards") or {}).items() if isinstance(v, dict)
         }
-        borrowed_seen: dict[str, dict] = {} if force_rescan else {
+        borrowed_seen: dict[str, dict] = {} if effective_force else {
             str(k): dict(v) for k, v in (cached.get("borrowed_cards") or {}).items() if isinstance(v, dict)
         }
-        scanned_logs: dict[str, dict] = {} if force_rescan else dict(cached.get("scanned_logs") or {})
+        scanned_logs: dict[str, dict] = {} if effective_force else dict(cached.get("scanned_logs") or {})
+        dirty_events: list[dict] = [] if effective_force else [
+            dict(ev) for ev in (cached.get("dirty_events") or []) if isinstance(ev, dict)
+        ]
+
+        for item in owned_resolved.values():
+            cid = int(item.get("card_id") or 0)
+            if cid > 0:
+                confirmed_own_cids.add(cid)
+        for item in borrowed_seen.values():
+            cid = int(item.get("card_id") or 0)
+            if cid > 0:
+                confirmed_borrow_cids.add(cid)
 
         seen_cards: dict[int, dict] = {}
+        upgrade_levels: dict[int, int] = {}
+        upgrade_breaks: dict[int, int] = {}
+
         if has_valid_logs:
-            logs = sorted(glob.glob(os.path.join(active_log_dir, "*.txt")), key=os.path.getmtime, reverse=True)
-            if max_logs > 0:
-                logs = logs[:max_logs]
-            entry_re = re.compile(
-                r"\{\s*awake_level\s*=\s*(\d+).*?break_level\s*=\s*(\d+).*?card_id\s*=\s*(\d+).*?cfg_id\s*=\s*(\d+).*?level\s*=\s*(\d+)",
-                re.S,
+            logs_desc = sorted(
+                glob.glob(os.path.join(active_log_dir, "*.txt")),
+                key=os.path.getmtime,
+                reverse=True,
             )
-            for lp in reversed(logs):
+            relevant_budget_used = 0
+            for lp in logs_desc:
+                if max_logs > 0 and relevant_budget_used >= max_logs:
+                    break
                 log_name = os.path.basename(lp)
                 try:
                     st = os.stat(lp)
                     log_sig = {"mtime": round(st.st_mtime, 6), "size": int(st.st_size)}
                 except OSError:
                     continue
-                if not force_rescan and scanned_logs.get(log_name) == log_sig:
+                if not effective_force and scanned_logs.get(log_name) == log_sig:
                     continue
                 try:
-                    with open(lp, "r", encoding="utf-8", errors="ignore") as f:
-                        in_sup = False
-                        buf: list[str] = []
-                        for line in f:
-                            if "supactor_dict" in line:
-                                in_sup = True
-                                buf = [line]
-                            elif in_sup:
-                                buf.append(line)
-                                if len(buf) > 95 or "trammel_dict" in line or "note_dict" in line:
-                                    blk = "".join(buf)
-                                    for m in entry_re.finditer(blk):
-                                        aw, br, cid, cfg, lv = map(int, m.groups())
-                                        prev = seen_cards.get(cid)
-                                        if not prev or (lv, br, aw) > (
-                                            prev["level"],
-                                            prev["break_level"],
-                                            prev["awake_level"],
-                                        ):
-                                            seen_cards[cid] = {
-                                                "card_id": cid,
-                                                "cfg_id": cfg,
-                                                "name": id_to_name.get(cfg, f"器材{cfg}"),
-                                                "level": lv,
-                                                "break_level": br,
-                                                "awake_level": aw,
-                                            }
-                                    in_sup = False
+                    parsed = _scan_single_equip_log(lp, log_name, st.st_mtime, id_to_name)
                     scanned_logs[log_name] = log_sig
+                    if parsed["has_relevant_data"]:
+                        relevant_budget_used += 1
+                    for cid, info in parsed["seen_cards"].items():
+                        prev = seen_cards.get(cid)
+                        if not prev or (info["level"], info["break_level"], info["awake_level"]) > (
+                            prev["level"],
+                            prev["break_level"],
+                            prev["awake_level"],
+                        ):
+                            seen_cards[cid] = info
+                    confirmed_own_cids.update(parsed["own_cids"])
+                    confirmed_borrow_cids.update(parsed["borrow_cids"])
+                    for cid, nick in parsed["borrow_nicks"].items():
+                        if nick and cid not in borrow_nick_by_cid:
+                            borrow_nick_by_cid[cid] = nick
+                    for cid, lv in parsed["upgrade_levels"].items():
+                        if lv > upgrade_levels.get(cid, 0):
+                            upgrade_levels[cid] = lv
+                    for cid, br in parsed["upgrade_breaks"].items():
+                        if br > upgrade_breaks.get(cid, -1):
+                            upgrade_breaks[cid] = br
+                    if parsed["dirty_events"]:
+                        dirty_events.extend(parsed["dirty_events"])
                 except Exception:
                     continue
 
-        borrow_cids = {
-            int(x["id"])
-            for x in last_loadout
-            if isinstance(x, dict) and x.get("source_type") == 2 and str(x.get("id", "")).isdigit()
-        }
+        # 将日志中实锤的升级/突破回写至已知实例（包含本轮扫描到的 seen_cards 与既有缓存 owned_resolved）
+        for cid, lv in upgrade_levels.items():
+            if cid in seen_cards and lv > seen_cards[cid]["level"]:
+                seen_cards[cid]["level"] = lv
+            for info in owned_resolved.values():
+                if int(info.get("card_id") or 0) == cid and lv > int(info.get("level") or 0):
+                    info["level"] = lv
+        for cid, br in upgrade_breaks.items():
+            if cid in seen_cards and br > seen_cards[cid]["break_level"]:
+                seen_cards[cid]["break_level"] = br
+            for info in owned_resolved.values():
+                if int(info.get("card_id") or 0) == cid and br > int(info.get("break_level") or 0):
+                    info["break_level"] = br
 
+        # 清理任何在后续日志中被实锤为借用的旧错配卡号
+        for cfg_str in list(owned_resolved.keys()):
+            cid = int(owned_resolved[cfg_str].get("card_id") or 0)
+            if cid > 0 and cid in confirmed_borrow_cids:
+                owned_resolved.pop(cfg_str, None)
+
+        # 严格归属分级（彻底移除旧版 `if not own_card_ids and cfg != 11004: is_own = True` 毒兜底）
         for cid, info in seen_cards.items():
-            cfg = info["cfg_id"]
-            is_own = (cid in own_card_ids) and (cid not in borrow_cids)
-            if not own_card_ids and cfg != 11004:
-                is_own = True
-            target = owned_resolved if is_own else borrowed_seen
-            prev = target.get(str(cfg))
-            if not prev or (info["level"], info["break_level"], info["awake_level"]) > (
-                int(prev.get("level") or 0),
-                int(prev.get("break_level") or 0),
-                int(prev.get("awake_level") or 0),
-            ):
-                target[str(cfg)] = info
+            cfg_str = str(info["cfg_id"])
+            if cid in confirmed_borrow_cids:
+                card_entry = dict(info)
+                nick = borrow_nick_by_cid.get(cid, "")
+                if nick:
+                    card_entry["borrow_friend"] = nick
+                prev = borrowed_seen.get(cfg_str)
+                if not prev or (card_entry["level"], card_entry["break_level"], card_entry["awake_level"]) > (
+                    int(prev.get("level") or 0),
+                    int(prev.get("break_level") or 0),
+                    int(prev.get("awake_level") or 0),
+                ):
+                    borrowed_seen[cfg_str] = card_entry
+                elif nick and not prev.get("borrow_friend"):
+                    prev["borrow_friend"] = nick
+            elif cid in confirmed_own_cids:
+                prev = owned_resolved.get(cfg_str)
+                if not prev or (info["level"], info["break_level"], info["awake_level"]) > (
+                    int(prev.get("level") or 0),
+                    int(prev.get("break_level") or 0),
+                    int(prev.get("awake_level") or 0),
+                ):
+                    owned_resolved[cfg_str] = dict(info)
+            # 两者皆无（极端残缺日志）：不盲目写入 owned_resolved，避免借用卡污染自有池
 
-        result = {
-            "total_owned_card_ids_in_cache": max(len(own_card_ids), int(cached.get("total_owned_card_ids_in_cache") or 0) if not force_rescan else 0),
+        # 去重并按时间排序保留最近 20 条库存变动脏标事件
+        dedup_dirty: dict[tuple[str, str], dict] = {}
+        for ev in dirty_events:
+            key = (str(ev.get("log") or ""), str(ev.get("event") or ""))
+            if not key[1]:
+                continue
+            prev_ev = dedup_dirty.get(key)
+            if not prev_ev or float(ev.get("mtime") or 0.0) >= float(prev_ev.get("mtime") or 0.0):
+                dedup_dirty[key] = ev
+        dirty_sorted = sorted(
+            dedup_dirty.values(),
+            key=lambda x: (float(x.get("mtime") or 0.0), str(x.get("log") or ""), str(x.get("event") or "")),
+        )[-20:]
+
+        last_sweep_mtime = float(cached.get("last_authoritative_sweep_mtime") or 0.0)
+        freshness = compute_equip_freshness(dirty_sorted, last_sweep_mtime)
+
+        raw_result = {
+            "schema_version": EQUIP_POOL_SCHEMA_VERSION,
+            "total_owned_card_ids_in_cache": max(
+                len(confirmed_own_cids),
+                int(cached.get("total_owned_card_ids_in_cache") or 0) if not effective_force else 0,
+            ),
             "owned_cards": owned_resolved,
             "borrowed_cards": borrowed_seen,
             "last_edu_supactor": last_loadout,
             "scanned_logs": scanned_logs,
+            "dirty_events": dirty_sorted,
+            "last_authoritative_sweep_mtime": last_sweep_mtime,
+            "freshness": freshness,
         }
         try:
-            os.makedirs(os.path.dirname(EQUIP_POOL_FILE), exist_ok=True)
-            tmp_path = f"{EQUIP_POOL_FILE}.tmp.{os.getpid()}.{threading.get_ident()}"
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(result, f, indent=2, ensure_ascii=False)
-            os.replace(tmp_path, EQUIP_POOL_FILE)
+            _atomic_write_json(EQUIP_POOL_FILE, raw_result)
             _CACHED_DATA = None
             _CACHED_MTIMES = None
         except Exception:
             pass
-        return result
+        return apply_equip_overrides(raw_result, guide_db)
 
 
 def evaluate_skill_match(eq: dict, char_obj: dict) -> dict:

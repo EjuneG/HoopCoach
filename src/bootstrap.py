@@ -249,6 +249,8 @@ PROTECTED_REL_PATHS = (
     "config/button_coords.json",
     "config/lobby_coords.json",
     "config/training_goal.yaml",
+    "config/note_overrides.json",
+    "config/equip_overrides.json",
     "data/runs",
     "data/plans",
     "data/note_pool.json",

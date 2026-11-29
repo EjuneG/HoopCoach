@@ -44,7 +44,7 @@
 ![HoopCoach 桌面小控制台](docs/assets/screenshots/desktop_console.png)
 
 ### 3. 本地网页作战室（战绩复盘）
-在控制台点击 **「🌐 打开作战室网页」**，即可查看历史评分走势、全位置养成进度，以及单局 28 训逐回合复盘与亏损定位。
+在控制台点击 **「🌐 打开作战室网页」**，即可查看历史评分走势、全位置养成进度，以及单局 28 训逐回合复盘与分歧回看。
 
 ![本地作战室：战绩总览与评分走势](docs/assets/screenshots/dashboard_overview.png)
 

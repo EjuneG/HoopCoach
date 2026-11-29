@@ -1561,6 +1561,90 @@ details.fold-block summary:hover {
   margin-top: 2px;
 }
 
+.equip-row-card.is-excluded {
+  opacity: 0.72;
+  border-style: dashed;
+}
+
+.equip-row-ops {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.equip-manual-add-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px dashed var(--border-strong);
+}
+
+.equip-manual-add-label {
+  font-size: 12px;
+  font-weight: 800;
+  color: var(--text);
+}
+
+.equip-mini-select,
+.equip-mini-input {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.equip-add-select {
+  min-width: 220px;
+  max-width: 340px;
+  flex: 1 1 220px;
+}
+
+.equip-mini-input {
+  width: 58px;
+  text-align: center;
+}
+
+.equip-excluded-section {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--border);
+}
+
+.equip-excluded-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-muted);
+  margin-bottom: 8px;
+}
+
+.freshness-badge.state-verified {
+  background: color-mix(in srgb, var(--mint) 16%, transparent);
+  color: var(--mint);
+  border-color: color-mix(in srgb, var(--mint) 40%, transparent);
+}
+
+.freshness-badge.state-dirty {
+  background: color-mix(in srgb, var(--gold) 20%, transparent);
+  color: var(--gold-text, var(--gold));
+  border-color: color-mix(in srgb, var(--gold) 48%, transparent);
+}
+
+.freshness-badge.state-log_only {
+  background: var(--surface-3);
+  color: var(--text-muted);
+}
+
 /* 彩笔记缺口墙 */
 .gap-pos-group {
   margin-bottom: 16px;

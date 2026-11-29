@@ -129,13 +129,13 @@ jobs:
           }
           $notesFile = "dist/release_notes.txt"
           if ("${{ github.ref_type }}" -eq "tag") {
-            $tagNotes = git tag -l --format="%(contents)" "${{ github.ref_name }}"
+            $tagNotes = (git tag -l --format="%(contents)" "${{ github.ref_name }}" | Out-String).Trim()
             if ($tagNotes) {
               Set-Content -Path $notesFile -Value $tagNotes -Encoding UTF8
             }
           }
           if (-not (Test-Path $notesFile)) {
-            $commitMsg = git log -1 --pretty=%B
+            $commitMsg = (git log -1 --pretty=%B | Out-String).Trim()
             Set-Content -Path $notesFile -Value $commitMsg -Encoding UTF8
           }
 
@@ -189,4 +189,4 @@ jobs:
             dist/${{ env.PATCH_NAME }}
             dist/manifest.json
             dist/assets_manifest.json
-          generate_release_notes: true
+          generate_release_notes: false

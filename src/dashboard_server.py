@@ -471,6 +471,32 @@ class DashboardEngine:
             out["runs_error"] = runs_error
         return out
 
+    def _get_all_equip_metas(self) -> dict[int, dict]:
+        raw = self.equip_db.get("equipments") if isinstance(self.equip_db, dict) else None
+        src = raw if isinstance(raw, dict) else (self.equip_db if isinstance(self.equip_db, dict) else {})
+        out: dict[int, dict] = {}
+        for k, v in src.items():
+            if isinstance(v, dict) and (str(k).isdigit() or str(v.get("id", "")).isdigit()):
+                eid = int(v.get("id") or k)
+                out[eid] = v
+        return out
+
+    def _get_equip_meta(self, cfg_id: int) -> dict:
+        if isinstance(self.equip_db, dict):
+            eqs = self.equip_db.get("equipments")
+            if isinstance(eqs, dict):
+                m = eqs.get(str(cfg_id)) or eqs.get(cfg_id)
+                if isinstance(m, dict):
+                    return m
+            m2 = self.equip_db.get(cfg_id) or self.equip_db.get(str(cfg_id))
+            if isinstance(m2, dict):
+                return m2
+        return {}
+
+    def _load_effective_equip_pool(self, equip_pool: Optional[dict] = None) -> dict:
+        raw = equip_pool if isinstance(equip_pool, dict) else (_safe_read_json(EQUIP_POOL_FILE, {}) or {})
+        return equipment_advisor.apply_equip_overrides(raw, self.equip_db)
+
     def _compute_sync_status(
         self,
         runs: Optional[list[dict]] = None,
@@ -480,7 +506,7 @@ class DashboardEngine:
     ) -> dict[str, Any]:
         runs_list = runs if runs is not None else self._get_runs_enriched()
         npool = note_pool if isinstance(note_pool, dict) else (_safe_read_json(NOTE_POOL_FILE, {}) or {})
-        epool = equip_pool if isinstance(equip_pool, dict) else (_safe_read_json(EQUIP_POOL_FILE, {}) or {})
+        epool = self._load_effective_equip_pool(equip_pool)
         ld = log_dir or ""
         if not ld:
             try:
@@ -488,6 +514,51 @@ class DashboardEngine:
             except Exception:
                 ld = ""
         log_dir_ok = bool(ld and os.path.isdir(ld))
+
+        eq_sweep = float(epool.get("last_authoritative_sweep_mtime") or 0.0)
+        note_sweep = float(npool.get("last_authoritative_sweep_mtime") or 0.0)
+        unverified_events: list[dict] = []
+        for ev in (epool.get("dirty_events") or []):
+            if isinstance(ev, dict) and float(ev.get("mtime") or 0.0) > eq_sweep:
+                unverified_events.append(ev)
+        for ev in (npool.get("dirty_events") or []):
+            if isinstance(ev, dict) and float(ev.get("mtime") or 0.0) > note_sweep:
+                unverified_events.append(ev)
+        unverified_events.sort(key=lambda x: float(x.get("mtime") or 0.0), reverse=True)
+
+        dirty_reasons: list[str] = []
+        for ev in unverified_events:
+            lbl = str(ev.get("label") or ev.get("event") or "").strip()
+            if lbl and lbl not in dirty_reasons:
+                dirty_reasons.append(lbl)
+            if len(dirty_reasons) >= 4:
+                break
+
+        if eq_sweep > 0.0 and note_sweep > 0.0 and not unverified_events:
+            freshness = {
+                "state": "verified",
+                "label": "已核验最新",
+                "hint": "已完成完整画面盘点，之后未检测到抽卡、分解或产新变动。",
+                "dirty_reasons": [],
+                "dirty_count": 0,
+            }
+        elif unverified_events:
+            freshness = {
+                "state": "dirty",
+                "label": "检测到变动",
+                "hint": f"检测到近期{'、'.join(dirty_reasons[:3])}，建议点击扫描同步或在下方手动核对。",
+                "dirty_reasons": dirty_reasons,
+                "dirty_count": len(unverified_events),
+            }
+        else:
+            freshness = {
+                "state": "log_only",
+                "label": "仅日志推算",
+                "hint": "当前仅根据已上场育成日志自动推算；未上场 SSR 可在「我的 SSR 器材池」手动补录。",
+                "dirty_reasons": [],
+                "dirty_count": 0,
+            }
+
         return {
             "log_dir_ok": log_dir_ok,
             "runs_count": len(runs_list),
@@ -495,6 +566,7 @@ class DashboardEngine:
             "own_notes": len(npool.get("own_notes") or {}),
             "borrowed_notes": len(npool.get("borrowed_notes") or {}),
             "owned_equips": len(epool.get("owned_cards") or {}),
+            "freshness": freshness,
         }
 
     def scan_runs_and_sync_pools(
@@ -597,6 +669,45 @@ class DashboardEngine:
         except Exception:
             pass
         res["sync_status"] = self._compute_sync_status(log_dir=l_dir)
+        return res
+
+    def set_equip_override(
+        self,
+        cfg_id: int | str,
+        owned: bool,
+        level: int = 50,
+        break_level: int = 4,
+        awake_level: int = 0,
+    ) -> dict[str, Any]:
+        """手动纠偏/补录单张器材（写入 config/equip_overrides.json）并刷新缓存与离线快照。"""
+        res = equipment_advisor.set_equip_override(
+            cfg_id=cfg_id,
+            owned=owned,
+            level=level,
+            break_level=break_level,
+            awake_level=awake_level,
+        )
+        if not res.get("ok"):
+            return res
+        self.invalidate_caches()
+        try:
+            export_static_snapshot(self)
+        except Exception:
+            pass
+        res["sync_status"] = self._compute_sync_status()
+        return res
+
+    def clear_equip_override(self, cfg_id: int | str) -> dict[str, Any]:
+        """清除单张器材手动纠偏，恢复为日志自动识别结果。"""
+        res = equipment_advisor.clear_equip_override(cfg_id=cfg_id)
+        if not res.get("ok"):
+            return res
+        self.invalidate_caches()
+        try:
+            export_static_snapshot(self)
+        except Exception:
+            pass
+        res["sync_status"] = self._compute_sync_status()
         return res
 
     def get_overview(self) -> dict:
@@ -858,7 +969,7 @@ class DashboardEngine:
         # 补充器材名称，便于前端直接展示「哪张卡第几回合满级」
         eq_names = {}
         for eid_str in (merged.get("equip_max_turns") or {}).keys():
-            eq = self.equip_db.get(int(eid_str)) if str(eid_str).isdigit() else None
+            eq = self._get_equip_meta(int(eid_str)) if str(eid_str).isdigit() else {}
             eq_names[str(eid_str)] = {
                 "name": eq.get("name", f"器材#{eid_str}") if eq else f"器材#{eid_str}",
                 "icon": _equip_icon_url(int(eid_str) if str(eid_str).isdigit() else None, self.equip_icon_map, eq.get("icon_file", "") if eq else ""),
@@ -869,7 +980,7 @@ class DashboardEngine:
 
     def get_box(self) -> dict:
         note_pool = _safe_read_json(NOTE_POOL_FILE, {})
-        equip_pool = _safe_read_json(EQUIP_POOL_FILE, {})
+        equip_pool = self._load_effective_equip_pool()
         runs = self._get_runs_enriched()
 
         owned_actor_ids = set(int(x) for x in (note_pool.get("owned_actors") or []))
@@ -963,7 +1074,7 @@ class DashboardEngine:
         # 自有与常用借卡器材池
         def _serialize_equip_card(cid_str: str, info: dict, is_borrow: bool) -> dict:
             cfg_id = int(info.get("cfg_id") or cid_str)
-            meta = self.equip_db.get(cfg_id, {})
+            meta = self._get_equip_meta(cfg_id)
             return {
                 "cfg_id": cfg_id,
                 "name": info.get("name") or meta.get("name") or str(cfg_id),
@@ -978,18 +1089,59 @@ class DashboardEngine:
                 "skill_name": meta.get("skill_name", ""),
                 "skill_summary": meta.get("skill_summary", ""),
                 "is_borrow": is_borrow,
+                "manual_override": bool(info.get("manual_override")),
+                "override_mode": str(info.get("override_mode") or ""),
+                "borrow_friend": str(info.get("borrow_friend") or ""),
             }
 
         owned_equips = [
             _serialize_equip_card(k, v, False)
             for k, v in (equip_pool.get("owned_cards") or {}).items()
         ]
-        owned_equips.sort(key=lambda x: (-x["awake_level"], -x["break_level"], x["cfg_id"]))
+        owned_equips.sort(key=lambda x: (-x["awake_level"], -x["break_level"], -x["level"], x["cfg_id"]))
 
         borrowed_equips = [
             _serialize_equip_card(k, v, True)
             for k, v in (equip_pool.get("borrowed_cards") or {}).items()
         ]
+        borrowed_equips.sort(key=lambda x: (-x["awake_level"], -x["break_level"], x["cfg_id"]))
+
+        owned_cfg_set = {x["cfg_id"] for x in owned_equips}
+        borrowed_cfg_set = {x["cfg_id"] for x in borrowed_equips}
+        excluded_ids = (equip_pool.get("manual_overrides") or {}).get("excluded_cfg_ids") or []
+        excluded_equips = []
+        for ex_str in excluded_ids:
+            if not str(ex_str).isdigit():
+                continue
+            ex_id = int(ex_str)
+            if ex_id in borrowed_cfg_set:
+                continue
+            meta = self._get_equip_meta(ex_id)
+            excluded_equips.append({
+                "cfg_id": ex_id,
+                "name": meta.get("name") or f"器材{ex_id}",
+                "icon": _equip_icon_url(ex_id, self.equip_icon_map, meta.get("icon_file", "")),
+                "preferred_training": meta.get("preferred_training", ""),
+                "community_tier": meta.get("community_tier", ""),
+                "stat_tier": meta.get("stat_tier", ""),
+                "skill_name": meta.get("skill_name", ""),
+                "skill_summary": meta.get("skill_summary", ""),
+                "manual_override": True,
+                "override_mode": "excluded",
+            })
+
+        all_ssr_equips = []
+        for eid, meta in sorted(self._get_all_equip_metas().items()):
+            if not meta.get("released", False) or meta.get("rarity") != "SSR":
+                continue
+            all_ssr_equips.append({
+                "cfg_id": eid,
+                "name": meta.get("name") or f"器材{eid}",
+                "preferred_training": meta.get("preferred_training", ""),
+                "community_tier": meta.get("community_tier", ""),
+                "stat_tier": meta.get("stat_tier", ""),
+                "owned": eid in owned_cfg_set,
+            })
 
         return {
             "characters": characters,
@@ -997,6 +1149,8 @@ class DashboardEngine:
             "borrowed_notes": bor_notes,
             "owned_equips": owned_equips,
             "borrowed_equips": borrowed_equips,
+            "excluded_equips": excluded_equips,
+            "all_ssr_equips": all_ssr_equips,
         }
 
     def get_planner(self, char_id: int, mode: str = "score", focus_stat: str = "") -> dict:
@@ -1726,6 +1880,34 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
                     os.path.dirname(ld) if (ld and os.path.basename(ld).lower() == "logs") else None
                 )
                 res = engine.unarchive_note(nid, docs_dir=dd, log_dir=ld)
+                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                return
+            if parsed.path == "/api/equips/override":
+                body = self._read_json_body()
+                cfg_id = body.get("cfg_id")
+                if cfg_id is None or not str(cfg_id).strip().isdigit():
+                    self._send_json({"ok": False, "error": "缺少有效 cfg_id"}, HTTPStatus.BAD_REQUEST)
+                    return
+                owned = bool(body.get("owned"))
+                level = int(body.get("level") if body.get("level") is not None else 50)
+                break_level = int(body.get("break_level") if body.get("break_level") is not None else 4)
+                awake_level = int(body.get("awake_level") if body.get("awake_level") is not None else 0)
+                res = engine.set_equip_override(
+                    cfg_id=int(str(cfg_id).strip()),
+                    owned=owned,
+                    level=level,
+                    break_level=break_level,
+                    awake_level=awake_level,
+                )
+                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                return
+            if parsed.path == "/api/equips/reset-override":
+                body = self._read_json_body()
+                cfg_id = body.get("cfg_id")
+                if cfg_id is None or not str(cfg_id).strip().isdigit():
+                    self._send_json({"ok": False, "error": "缺少有效 cfg_id"}, HTTPStatus.BAD_REQUEST)
+                    return
+                res = engine.clear_equip_override(cfg_id=int(str(cfg_id).strip()))
                 self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
                 return
             self.send_error(HTTPStatus.NOT_FOUND)

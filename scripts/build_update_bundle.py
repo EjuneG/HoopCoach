@@ -20,6 +20,8 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
+import re
+import subprocess
 import sys
 import zipfile
 
@@ -170,6 +172,42 @@ def build_patch_zip(
     return size, digest, file_count
 
 
+def _clean_release_notes(notes: str, version: str = "") -> str:
+    """清理 tag/commit 注释首行冗余的 `release: vX.Y.Z` 标题，保留清爽更新正文。"""
+    raw = str(notes or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not raw:
+        return ""
+    lines = raw.split("\n")
+    ver_pat = re.escape(version.strip()) if version.strip() else r"v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.\-]+)?"
+    if lines and re.match(rf"^\s*release\s*:\s*{ver_pat}\s*$", lines[0], flags=re.I):
+        lines = lines[1:]
+        while lines and not lines[0].strip():
+            lines = lines[1:]
+    cleaned = "\n".join(lines).strip()
+    return re.sub(r"\n{3,}", "\n\n", cleaned)
+
+
+def _find_prev_version_tag(repo_root: str, cur_version: str) -> str:
+    """查找当前版本之前的最近一个 v* 标签，用于生成 GitHub Compare 链接（失败则返回空串）。"""
+    try:
+        res = subprocess.run(
+            ["git", "tag", "-l", "v*", "--sort=-creatordate"],
+            cwd=repo_root,
+            text=True,
+            capture_output=True,
+            timeout=5,
+        )
+        if res.returncode != 0:
+            return ""
+        for line in (res.stdout or "").splitlines():
+            t = line.strip()
+            if t and t != cur_version:
+                return t
+    except Exception:
+        pass
+    return ""
+
+
 def build_all(
     repo_root: str,
     dist_dir: str,
@@ -214,7 +252,8 @@ def build_all(
     if runtime_version:
         app_meta["runtime_version"] = runtime_version
 
-    notes_clean = (notes or "").strip() or str(app_meta.get("release_notes") or "").strip() or f"HoopCoach {version} 更新发布"
+    raw_notes = (notes or "").strip() or str(app_meta.get("release_notes") or "").strip()
+    notes_clean = _clean_release_notes(raw_notes, version) or f"HoopCoach {version} 更新发布"
     app_meta["release_notes"] = notes_clean
     app_meta["published_at"] = now_iso
 
@@ -294,6 +333,12 @@ def build_all(
     win_size = full_info.get("size")
     size_tag = f"（约 {win_size / (1024 * 1024):.1f} MB）" if isinstance(win_size, int) and win_size > 0 else ""
     patch_kb = max(1, round(patch_size / 1024))
+    prev_tag = _find_prev_version_tag(repo_root, version)
+    compare_footer = (
+        f"\n**Full Changelog**: https://github.com/{app_meta['github_repo']}/compare/{prev_tag}...{version}\n"
+        if prev_tag and app_meta.get("github_repo")
+        else ""
+    )
     release_body = (
         "## 📦 下载与安装（Windows 免装 Python）\n\n"
         f"- **首次安装**：👉 **[点击直接下载 {win_filename}]({win_url})**{size_tag}\n"
@@ -303,6 +348,7 @@ def build_all(
         "均为软件内置自动更新器专用文件，**请勿手动下载**。\n\n"
         "## ✨ 更新内容\n\n"
         f"{notes_clean}\n"
+        f"{compare_footer}"
     )
     release_body_path = os.path.join(dist_dir, "release_body.md")
     with open(release_body_path, "w", encoding="utf-8") as f:

@@ -385,9 +385,16 @@
       if (subEl) subEl.textContent = "按历史最高评分降序汇总各主力表现，点击卡片直达对应角色的笔记与配装";
       if (scanBtnTop) scanBtnTop.classList.remove("hidden");
       if (syncBarEl) {
+        const fr = sync.freshness || { state: "log_only", label: "仅日志推算", hint: "", dirty_reasons: [] };
+        const frState = fr.state || "log_only";
+        const frDot = frState === "verified" ? "🟢" : (frState === "dirty" ? "🟡" : "⚪");
+        const frReasons = Array.isArray(fr.dirty_reasons) && fr.dirty_reasons.length
+          ? ` · ${fr.dirty_reasons.slice(0, 2).join("、")}`
+          : "";
         syncBarEl.innerHTML = `
           <div class="sync-summary-strip">
             <span class="badge ${sync.log_dir_ok ? "badge-green" : ""}">日志目录 ${sync.log_dir_ok ? "已连接" : "未绑定"}</span>
+            <span class="badge freshness-badge state-${esc(frState)}" title="${esc(fr.hint || "")}">${frDot} ${esc(fr.label || "仅日志推算")}${frState === "dirty" ? esc(frReasons) : ""}</span>
             <span>归档 <strong>${sync.runs_count}</strong> 局</span>
             <span>角色 <strong>${sync.owned_actors}</strong> 人</span>
             <span>自备笔记 <strong>${sync.own_notes}</strong> 本 · 好友 <strong>${sync.borrowed_notes}</strong> 本</span>
@@ -630,7 +637,7 @@
         tip.innerHTML = `
           <div style="font-weight:800;margin-bottom:3px">${esc(r.main_name)} · <span style="color:${(isPeak || isPb) ? "var(--gold-text)" : "var(--accent)"}">${r.final_rank.toLocaleString()}</span><span style="color:var(--gold-text);font-size:11px">${tag}</span></div>
           <div style="color:var(--text-muted)">${esc(r.date_label)} · #${r.seq_no}</div>
-          <div style="color:var(--text-muted);margin-top:2px">吻合 ${r.coach_match_pct.toFixed(0)}% · 均亏 ${r.avg_turn_ev_loss.toFixed(1)} EV</div>
+          <div style="color:var(--text-muted);margin-top:2px">吻合 ${r.coach_match_pct.toFixed(0)}% · 均差 ${r.avg_turn_ev_loss.toFixed(1)} EV</div>
         `;
         tip.classList.remove("hidden");
         const rect = wrap.getBoundingClientRect();
@@ -794,17 +801,17 @@
       </div>
     ` : "";
 
-    // Top 失误回合
+    // 主要分歧回合（与军师首选 EV 差值较大的回合）
     const subTurns = d.top_suboptimal_turns || [];
     const subHtml = !d.has_archive
-      ? '<p class="panel-sub">离线快照仅包含摘要；启动本地服务后可查看完整逐回合失误分析。</p>'
+      ? '<p class="panel-sub">离线快照仅包含摘要；启动本地服务后可查看完整逐回合复盘。</p>'
       : subTurns.length === 0
-      ? '<div class="badge badge-green" style="padding:6px 12px">★ 本局未出现显著 EV 失误回合，整体贴合军师推荐</div>'
+      ? '<div class="badge badge-green" style="padding:6px 12px">★ 本局决策与军师推荐高度一致，无显著 EV 分歧回合</div>'
       : `
         <div class="table-wrap">
           <table class="data-table">
             <thead>
-              <tr><th>回合</th><th>体力 / 金币</th><th>实际选择</th><th>军师首选</th><th>EV 亏损</th></tr>
+              <tr><th>回合</th><th>体力 / 金币</th><th>实际选择</th><th>军师首选</th><th>EV 差值</th></tr>
             </thead>
             <tbody>
               ${subTurns.slice(0, 10).map((t) => `
@@ -849,7 +856,7 @@
         <summary>展开平日逐回合训练流（${wdList.length} 回合）</summary>
         <div class="table-wrap" style="margin-top:10px">
           <table class="data-table">
-            <thead><tr><th>回合</th><th>体 / 金</th><th>选择训练</th><th>EV</th>${hasLuckCol ? '<th title="基于日志 total_bonus 推算的估算实得六维 vs 期望六维">属性 估/期</th>' : ""}<th>军师首选</th><th>亏损</th></tr></thead>
+            <thead><tr><th>回合</th><th>体 / 金</th><th>选择训练</th><th>EV</th>${hasLuckCol ? '<th title="基于日志 total_bonus 推算的估算实得六维 vs 期望六维">属性 估/期</th>' : ""}<th>军师首选</th><th>EV 差</th></tr></thead>
             <tbody>
               ${wdList.map((t) => {
                 const loss = Number(t.ev_loss || 0);
@@ -925,7 +932,7 @@
             <div class="metric-box-val num">${d.coach_match_pct.toFixed(1)}%</div>
           </div>
           <div class="metric-box">
-            <div class="metric-box-label">回合平均 EV 亏</div>
+            <div class="metric-box-label">回合平均 EV 差</div>
             <div class="metric-box-val num">${d.avg_turn_ev_loss.toFixed(1)}</div>
           </div>
           ${Number(d.train_luck_turns || 0) > 0 ? (() => {
@@ -967,8 +974,8 @@
 
       <section class="panel">
         <div class="panel-head">
-          <h3 class="panel-title">关键失误 / 分歧回合</h3>
-          <span class="panel-sub">按单回合 EV 亏损降序</span>
+          <h3 class="panel-title">主要分歧回合</h3>
+          <span class="panel-sub">按与军师首选的 EV 差值排序</span>
         </div>
         ${subHtml}
         ${timelineHtml}
@@ -1003,7 +1010,7 @@
         return [`属性 · ${st.name}`, `${va} / ${(a.prop_max || {})[st.id] || "-"}`, `${vb} / ${(b.prop_max || {})[st.id] || "-"}`, vb - va, false];
       }),
       ["军师吻合率", a.coach_match_pct.toFixed(1) + "%", b.coach_match_pct.toFixed(1) + "%", b.coach_match_pct - a.coach_match_pct, false],
-      ["回合平均 EV 亏", a.avg_turn_ev_loss.toFixed(1), b.avg_turn_ev_loss.toFixed(1), b.avg_turn_ev_loss - a.avg_turn_ev_loss, true],
+      ["回合平均 EV 差", a.avg_turn_ev_loss.toFixed(1), b.avg_turn_ev_loss.toFixed(1), b.avg_turn_ev_loss - a.avg_turn_ev_loss, true],
       ...(Number(a.train_luck_turns || 0) > 0 && Number(b.train_luck_turns || 0) > 0 ? [[
         "训练运气 (估)",
         (Number(a.train_luck_diff || 0) >= 0 ? "+" : "") + Math.round(Number(a.train_luck_diff || 0)),
@@ -1429,30 +1436,235 @@
 
     if (tab === "equips") {
       const allEq = [...(box.owned_equips || []), ...(box.borrowed_equips || [])].filter(
-        (e) => !kw || `${e.name} ${e.preferred_training} ${e.skill_name} ${e.community_tier}`.toLowerCase().includes(kw)
+        (e) => !kw || `${e.name} ${e.preferred_training} ${e.skill_name} ${e.community_tier} ${e.borrow_friend || ""}`.toLowerCase().includes(kw)
       );
-      if (!allEq.length) {
-        host.innerHTML = '<div class="empty-state">暂未同步个人器材池；可在上方「配装规划器」直接查看任意角色的全图鉴毕业 5 卡与 PVP 阵型方案</div>';
-        return;
-      }
-      host.innerHTML = `
+      const excludedEq = (box.excluded_equips || []).filter(
+        (e) => !kw || `${e.name} ${e.preferred_training} ${e.skill_name}`.toLowerCase().includes(kw)
+      );
+      const ssrCatalog = (box.all_ssr_equips || []).slice().sort((a, b) => Number(a.owned) - Number(b.owned) || a.cfg_id - b.cfg_id);
+
+      const postEquipOverride = async (payload, toastMsg) => {
+        try {
+          const resp = await fetch("/api/equips/override", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok || !data || !data.ok) {
+            showNoteUndoToast((data && data.error) ? `保存失败：${data.error}` : "保存器材纠偏失败");
+            return false;
+          }
+          await loadCoreData();
+          if (state.plannerCharId) loadPlanner();
+          showNoteUndoToast(toastMsg);
+          return true;
+        } catch (err) {
+          showNoteUndoToast("保存失败：" + (err && err.message ? err.message : err));
+          return false;
+        }
+      };
+
+      const postEquipReset = async (cfgId, name) => {
+        try {
+          const resp = await fetch("/api/equips/reset-override", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ cfg_id: cfgId }),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok || !data || !data.ok) {
+            showNoteUndoToast((data && data.error) ? `恢复失败：${data.error}` : "恢复自动识别失败");
+            return false;
+          }
+          await loadCoreData();
+          if (state.plannerCharId) loadPlanner();
+          showNoteUndoToast(`已恢复 ${name} 为日志自动识别`);
+          return true;
+        } catch (err) {
+          showNoteUndoToast("恢复失败：" + (err && err.message ? err.message : err));
+          return false;
+        }
+      };
+
+      const addBarHtml = (state.online && ssrCatalog.length) ? `
+        <div class="equip-manual-add-bar">
+          <span class="equip-manual-add-label">＋ 补录未上场自有 SSR</span>
+          <select id="equip-add-select" class="equip-mini-select equip-add-select">
+            ${ssrCatalog.map((s) => `<option value="${s.cfg_id}">${esc(s.name)}（${esc(s.preferred_training || "通用")} · ${esc(s.community_tier || s.stat_tier || "SSR")}${s.owned ? " · 已在自有池" : ""}）</option>`).join("")}
+          </select>
+          <select id="equip-add-break" class="equip-mini-select" title="突破等级">
+            ${[4, 3, 2, 1, 0].map((b) => `<option value="${b}">${b}破</option>`).join("")}
+          </select>
+          <select id="equip-add-awake" class="equip-mini-select" title="觉醒等级">
+            ${[0, 1, 2, 3].map((a) => `<option value="${a}">${a}觉</option>`).join("")}
+          </select>
+          <input id="equip-add-level" class="equip-mini-input" type="number" min="1" max="50" value="50" title="器材等级 (1-50)" />
+          <button type="button" id="btn-equip-add-own" class="action-btn action-btn-sm action-btn-primary">补录为自有</button>
+        </div>
+      ` : "";
+
+      const listHtml = !allEq.length
+        ? '<div class="empty-state">暂未同步个人器材池；可使用上方「补录未上场自有 SSR」手动录入，或在「配装规划器」直接查看全图鉴毕业 5 卡</div>'
+        : `
         <div class="equip-loadout-list">
-          ${allEq.map((e) => `
-            <div class="equip-row-card ${e.is_borrow ? "borrow" : ""}">
-              ${equipIcoHtml(e.icon, e.name)}
-              <div class="equip-row-info">
-                <div class="equip-row-title">
-                  <span>${esc(e.name)}</span>
-                  <span class="badge">${esc(e.preferred_training)}</span>
-                  <span class="badge ${e.is_borrow ? "badge-gold" : "badge-blue"}">${e.is_borrow ? "常用借卡" : "自有"} · Lv.${e.level} · ${e.awake_level}觉</span>
-                  <span class="badge">${esc(e.community_tier || e.stat_tier)}</span>
+          ${allEq.map((e) => {
+            const statusText = e.is_borrow
+              ? (e.borrow_friend ? `常用借卡 · ${e.borrow_friend}` : "常用借卡")
+              : "自有";
+            const opsHtml = state.online ? (
+              e.is_borrow
+                ? `
+                  <div class="equip-row-ops">
+                    <button type="button" class="action-btn action-btn-sm btn-eq-mark-own" data-cid="${e.cfg_id}" data-name="${esc(e.name)}" data-lv="${e.level || 50}" data-br="${e.break_level ?? 4}" data-aw="${e.awake_level ?? 0}" title="我其实有这张器材，归入自有池">我有</button>
+                    ${e.manual_override ? `<button type="button" class="action-btn action-btn-sm btn-eq-reset" data-cid="${e.cfg_id}" data-name="${esc(e.name)}" title="撤销手动纠偏，恢复日志自动识别">恢复自动</button>` : ""}
+                  </div>
+                `
+                : `
+                  <div class="equip-row-ops">
+                    <select class="equip-mini-select sel-eq-break" data-cid="${e.cfg_id}" data-name="${esc(e.name)}" data-lv="${e.level || 50}" data-aw="${e.awake_level ?? 0}" title="快速调整突破等级">
+                      ${[4, 3, 2, 1, 0].map((b) => `<option value="${b}" ${Number(e.break_level) === b ? "selected" : ""}>${b}破</option>`).join("")}
+                    </select>
+                    <select class="equip-mini-select sel-eq-awake" data-cid="${e.cfg_id}" data-name="${esc(e.name)}" data-lv="${e.level || 50}" data-br="${e.break_level ?? 4}" title="快速调整觉醒等级">
+                      ${[0, 1, 2, 3].map((a) => `<option value="${a}" ${Number(e.awake_level) === a ? "selected" : ""}>${a}觉</option>`).join("")}
+                    </select>
+                    <button type="button" class="action-btn action-btn-sm btn-eq-mark-missing" data-cid="${e.cfg_id}" data-name="${esc(e.name)}" title="标记为未拥有（不计入自有推荐）">未拥有</button>
+                    ${e.manual_override ? `<button type="button" class="action-btn action-btn-sm btn-eq-reset" data-cid="${e.cfg_id}" data-name="${esc(e.name)}" title="撤销手动纠偏，恢复日志自动识别">恢复自动</button>` : ""}
+                  </div>
+                `
+            ) : "";
+            return `
+              <div class="equip-row-card ${e.is_borrow ? "borrow" : ""} ${e.manual_override ? "is-manual" : ""}">
+                ${equipIcoHtml(e.icon, e.name)}
+                <div class="equip-row-info">
+                  <div class="equip-row-title">
+                    <span>${esc(e.name)}</span>
+                    ${e.preferred_training ? `<span class="badge">${esc(e.preferred_training)}</span>` : ""}
+                    <span class="badge ${e.is_borrow ? "badge-gold" : "badge-blue"}">${esc(statusText)} · Lv.${e.level} · ${e.break_level}破 · ${e.awake_level}觉</span>
+                    ${(e.community_tier || e.stat_tier) ? `<span class="badge">${esc(e.community_tier || e.stat_tier)}</span>` : ""}
+                    ${e.manual_override ? '<span class="badge badge-purple">手动纠偏</span>' : ""}
+                  </div>
+                  <div class="equip-row-sub">${e.skill_name ? `${esc(e.skill_name)}：${esc(e.skill_summary)}` : "已同步至个人器材池"}</div>
                 </div>
-                <div class="equip-row-sub">${esc(e.skill_name)}：${esc(e.skill_summary)}</div>
+                ${opsHtml}
               </div>
-            </div>
-          `).join("")}
+            `;
+          }).join("")}
         </div>
       `;
+
+      const excludedHtml = excludedEq.length ? `
+        <div class="equip-excluded-section">
+          <div class="equip-excluded-title">已手动标为未拥有（不参与自有推荐 · 共 ${excludedEq.length} 张）</div>
+          <div class="equip-loadout-list">
+            ${excludedEq.map((e) => `
+              <div class="equip-row-card is-excluded">
+                ${equipIcoHtml(e.icon, e.name)}
+                <div class="equip-row-info">
+                  <div class="equip-row-title">
+                    <span>${esc(e.name)}</span>
+                    ${e.preferred_training ? `<span class="badge">${esc(e.preferred_training)}</span>` : ""}
+                    <span class="badge">未拥有（手动排除）</span>
+                  </div>
+                </div>
+                ${state.online ? `
+                  <div class="equip-row-ops">
+                    <button type="button" class="action-btn action-btn-sm btn-eq-mark-own" data-cid="${e.cfg_id}" data-name="${esc(e.name)}" data-lv="50" data-br="4" data-aw="0">改回我有</button>
+                    <button type="button" class="action-btn action-btn-sm btn-eq-reset" data-cid="${e.cfg_id}" data-name="${esc(e.name)}">恢复自动</button>
+                  </div>
+                ` : ""}
+              </div>
+            `).join("")}
+          </div>
+        </div>
+      ` : "";
+
+      host.innerHTML = addBarHtml + listHtml + excludedHtml;
+
+      const addBtn = $("btn-equip-add-own");
+      if (addBtn) {
+        addBtn.addEventListener("click", async () => {
+          const sel = $("equip-add-select");
+          const cfgId = Number(sel && sel.value);
+          if (!cfgId) return;
+          const br = Number($("equip-add-break")?.value ?? 4);
+          const aw = Number($("equip-add-awake")?.value ?? 0);
+          const lv = Math.max(1, Math.min(50, Number($("equip-add-level")?.value ?? 50) || 50));
+          const optText = (sel.options[sel.selectedIndex]?.textContent || "").split("（")[0];
+          addBtn.disabled = true;
+          await postEquipOverride(
+            { cfg_id: cfgId, owned: true, level: lv, break_level: br, awake_level: aw },
+            `已补录自有 SSR：${optText}（Lv.${lv} · ${br}破 · ${aw}觉）`
+          );
+        });
+      }
+
+      host.querySelectorAll(".btn-eq-mark-own").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          btn.disabled = true;
+          const cid = Number(btn.dataset.cid);
+          const name = btn.dataset.name || String(cid);
+          await postEquipOverride(
+            {
+              cfg_id: cid,
+              owned: true,
+              level: Number(btn.dataset.lv) || 50,
+              break_level: Number(btn.dataset.br ?? 4),
+              awake_level: Number(btn.dataset.aw ?? 0),
+            },
+            `已将 ${name} 标记为自有器材`
+          );
+        });
+      });
+
+      host.querySelectorAll(".btn-eq-mark-missing").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          btn.disabled = true;
+          const cid = Number(btn.dataset.cid);
+          const name = btn.dataset.name || String(cid);
+          await postEquipOverride(
+            { cfg_id: cid, owned: false },
+            `已将 ${name} 标记为未拥有（不再计入自有推荐）`
+          );
+        });
+      });
+
+      host.querySelectorAll(".btn-eq-reset").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          btn.disabled = true;
+          await postEquipReset(Number(btn.dataset.cid), btn.dataset.name || btn.dataset.cid);
+        });
+      });
+
+      host.querySelectorAll(".sel-eq-break").forEach((sel) => {
+        sel.addEventListener("change", async () => {
+          const cid = Number(sel.dataset.cid);
+          const name = sel.dataset.name || String(cid);
+          const br = Number(sel.value);
+          const lv = Number(sel.dataset.lv) || 50;
+          const aw = Number(sel.dataset.aw ?? 0);
+          sel.disabled = true;
+          await postEquipOverride(
+            { cfg_id: cid, owned: true, level: lv, break_level: br, awake_level: aw },
+            `已更新 ${name} 为 ${br}破 · ${aw}觉`
+          );
+        });
+      });
+
+      host.querySelectorAll(".sel-eq-awake").forEach((sel) => {
+        sel.addEventListener("change", async () => {
+          const cid = Number(sel.dataset.cid);
+          const name = sel.dataset.name || String(cid);
+          const aw = Number(sel.value);
+          const lv = Number(sel.dataset.lv) || 50;
+          const br = Number(sel.dataset.br ?? 4);
+          sel.disabled = true;
+          await postEquipOverride(
+            { cfg_id: cid, owned: true, level: lv, break_level: br, awake_level: aw },
+            `已更新 ${name} 为 ${br}破 · ${aw}觉`
+          );
+        });
+      });
     }
   }
 

@@ -3,10 +3,13 @@
 Windows / 跨平台新用户开箱自动同步角色 (★)、笔记池与自有器材池回归测试。
 """
 
+import http.client
 import json
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -18,6 +21,7 @@ if SRC_DIR not in sys.path:
 import analyzer
 import dashboard_server
 import equipment_advisor
+import log_mirror
 import note_advisor
 
 
@@ -112,6 +116,7 @@ class TestPoolAutoSync(unittest.TestCase):
                 patch.object(note_advisor, "NOTE_OVERRIDES_FILE", no_overrides),
                 patch.object(note_advisor, "resolve_game_dirs", return_value=("", "")),
                 patch.object(equipment_advisor, "EQUIP_POOL_FILE", equip_cache),
+                patch.object(equipment_advisor, "EQUIP_OVERRIDES_FILE", os.path.join(tmp, "missing_eq_ov.json")),
                 patch.object(equipment_advisor, "resolve_game_dirs", return_value=("", "")),
             ):
                 np = note_advisor.sync_note_and_actor_pool(self.chars, self.entries_cat, docs_dir="", log_dir="")
@@ -136,6 +141,7 @@ class TestPoolAutoSync(unittest.TestCase):
                 patch.object(note_advisor, "NOTE_VISUAL_CACHE_FILE", os.path.join(tmp, "missing_vis.json")),
                 patch.object(note_advisor, "NOTE_OVERRIDES_FILE", no_overrides),
                 patch.object(equipment_advisor, "EQUIP_POOL_FILE", equip_cache),
+                patch.object(equipment_advisor, "EQUIP_OVERRIDES_FILE", os.path.join(tmp, "missing_eq_ov.json")),
             ):
                 np = note_advisor.sync_note_and_actor_pool(
                     self.chars,
@@ -194,6 +200,7 @@ class TestPoolAutoSync(unittest.TestCase):
                 patch.object(note_advisor, "NOTE_VISUAL_CACHE_FILE", os.path.join(tmp, "missing_vis.json")),
                 patch.object(note_advisor, "NOTE_OVERRIDES_FILE", no_overrides),
                 patch.object(equipment_advisor, "EQUIP_POOL_FILE", equip_cache),
+                patch.object(equipment_advisor, "EQUIP_OVERRIDES_FILE", os.path.join(tmp, "missing_eq_ov.json")),
                 patch.object(dashboard_server, "NOTE_POOL_FILE", note_cache),
                 patch.object(dashboard_server, "EQUIP_POOL_FILE", equip_cache),
                 patch.object(dashboard_server, "DETAILED_RUNS_FILE", os.path.join(tmp, "missing_runs.json")),
@@ -469,6 +476,324 @@ class TestPoolAutoSync(unittest.TestCase):
         self.assertEqual(note_advisor.classify_note_origin("888000111", "11_29___03_03_42___log.txt"), ("log", "11-29"))
         self.assertEqual(note_advisor.classify_note_origin("v_borrow_Epi_1023_511", "visual_11_07_19_24"), ("visual", "11-07"))
         self.assertEqual(note_advisor.classify_note_origin("900000000001033", "manual_confirmed"), ("manual", ""))
+
+    def test_p0_cross_pc_missing_new_supactor_exact_borrow_and_own_classification(self):
+        """还原反馈用户原场景：跨电脑缺失 new_supactor.json + 自有满破口哨 + 自有伊澄11号 + 借用起跳之星。"""
+        log_text = """
+[03:03:40] [EDU_MODEL] supactor_borrow_info = {...}
+[03:03:41] [EDU_MODEL] supactor_dict = {...}
+[03:03:42] [EDU_MODEL] 更新育成数据 {
+  supactor_card_ids = {
+    [1] = 100001,
+    [2] = 100002,
+    [3] = 100003,
+    [4] = 100004 },
+  supactor_borrow_info = {
+    abbr_info = { avatar = {}, nick_name = "天堂山" },
+    eid = 930014,
+    is_friend = false,
+    source_type = 2,
+    supactor_data = {awake_level = 3,break_level = 4,card_id = 724028416671220,cfg_id = 32003,level = 50,used_status = 0}
+  },
+  supactor_dict = {
+    [100001] = {awake_level = 3,break_level = 4,card_id = 100001,cfg_id = 11004,level = 50,used_status = 1},
+    [100002] = {awake_level = 2,break_level = 4,card_id = 100002,cfg_id = 35002,level = 50,used_status = 1},
+    [100003] = {awake_level = 1,break_level = 4,card_id = 100003,cfg_id = 11002,level = 50,used_status = 1},
+    [100004] = {awake_level = 1,break_level = 4,card_id = 100004,cfg_id = 15004,level = 50,used_status = 1},
+    [724028416671220] = {awake_level = 3,break_level = 4,card_id = 724028416671220,cfg_id = 32003,level = 50,used_status = 0}
+  },
+  trammel_dict = {}
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir = os.path.join(tmp, "Documents")
+            log_dir = os.path.join(docs_dir, "Logs")
+            os.makedirs(log_dir, exist_ok=True)
+            # 刻意不建 ob_*/new_supactor.json，模拟换电脑/重装
+            with open(os.path.join(log_dir, "11_29___03_03_42___log.txt"), "w", encoding="utf-8") as f:
+                f.write(log_text)
+            equip_cache = os.path.join(tmp, "equip_pool.json")
+            equip_ov = os.path.join(tmp, "equip_overrides.json")
+
+            with (
+                patch.object(equipment_advisor, "EQUIP_POOL_FILE", equip_cache),
+                patch.object(equipment_advisor, "EQUIP_OVERRIDES_FILE", equip_ov),
+            ):
+                ep = equipment_advisor.sync_equip_pool(docs_dir=docs_dir, log_dir=log_dir)
+                self.assertEqual(ep["schema_version"], equipment_advisor.EQUIP_POOL_SCHEMA_VERSION)
+                self.assertIn("11004", ep["owned_cards"])
+                self.assertIn("35002", ep["owned_cards"])
+                self.assertIn("11002", ep["owned_cards"])
+                self.assertIn("15004", ep["owned_cards"])
+                # 起跳之星(32003) 必须被准确识别为借卡，严禁误入自有池
+                self.assertNotIn("32003", ep["owned_cards"])
+                self.assertIn("32003", ep["borrowed_cards"])
+                self.assertEqual(ep["borrowed_cards"]["32003"].get("borrow_friend"), "天堂山")
+
+                # 进一步验证配装推荐：自有满破口哨标自有，不把伊澄 11 号标借卡，也不把起跳之星标自有
+                rec = equipment_advisor.recommend_equipments_for_character(1002, force_reload=True)
+                loadout = rec["owned_loadout"]
+                by_id = {int(x["equip"]["id"]): x for x in loadout}
+                self.assertIn(11004, by_id)
+                self.assertFalse(by_id[11004].get("is_borrow", True))
+                if 35002 in by_id:
+                    self.assertFalse(by_id[35002].get("is_borrow", True))
+                if 32003 in by_id:
+                    self.assertTrue(by_id[32003].get("is_borrow", False))
+
+    def test_p0_all_five_owned_run_with_empty_borrow_data(self):
+        """5 张全自有未借卡局（supactor_borrow_info.supactor_data = {}）全部归入 owned_cards。"""
+        log_text = """
+[02:07:31] [EDU_MODEL] 更新育成数据 {
+  supactor_borrow_info = {
+    abbr_info = {
+      avatar = {}
+    },
+    supactor_data = {}
+  },
+  supactor_dict = {
+    [20001] = {awake_level = 3,break_level = 4,card_id = 20001,cfg_id = 11004,level = 50},
+    [20002] = {awake_level = 1,break_level = 4,card_id = 20002,cfg_id = 11002,level = 50},
+    [20003] = {awake_level = 0,break_level = 4,card_id = 20003,cfg_id = 32003,level = 50},
+    [20004] = {awake_level = 0,break_level = 4,card_id = 20004,cfg_id = 35002,level = 50},
+    [20005] = {awake_level = 0,break_level = 4,card_id = 20005,cfg_id = 15004,level = 50}
+  },
+  trammel_dict = {}
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir = os.path.join(tmp, "Documents")
+            log_dir = os.path.join(docs_dir, "Logs")
+            os.makedirs(log_dir, exist_ok=True)
+            with open(os.path.join(log_dir, "11_28___02_07_31___log.txt"), "w", encoding="utf-8") as f:
+                f.write(log_text)
+            equip_cache = os.path.join(tmp, "equip_pool.json")
+            equip_ov = os.path.join(tmp, "equip_overrides.json")
+
+            with (
+                patch.object(equipment_advisor, "EQUIP_POOL_FILE", equip_cache),
+                patch.object(equipment_advisor, "EQUIP_OVERRIDES_FILE", equip_ov),
+            ):
+                ep = equipment_advisor.sync_equip_pool(docs_dir=docs_dir, log_dir=log_dir)
+
+            self.assertEqual(set(ep["owned_cards"].keys()), {"11004", "11002", "32003", "35002", "15004"})
+            self.assertEqual(ep["borrowed_cards"], {})
+
+    def test_p0_stale_polluted_cache_auto_heals_on_schema_upgrade(self):
+        """无 schema_version 的旧毒缓存（把借卡误写入 owned_cards）启动同步后自动洗白。"""
+        log_text = """
+[03:03:42] [EDU_MODEL] 更新育成数据 {
+  supactor_borrow_info = {
+    abbr_info = { nick_name = "助战大佬" },
+    source_type = 2,
+    supactor_data = {awake_level = 3,break_level = 4,card_id = 888001,cfg_id = 32003,level = 50}
+  },
+  supactor_dict = {
+    [777001] = {awake_level = 1,break_level = 4,card_id = 777001,cfg_id = 11002,level = 50},
+    [888001] = {awake_level = 3,break_level = 4,card_id = 888001,cfg_id = 32003,level = 50}
+  },
+  trammel_dict = {}
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir = os.path.join(tmp, "Documents")
+            log_dir = os.path.join(docs_dir, "Logs")
+            os.makedirs(log_dir, exist_ok=True)
+            lp = os.path.join(log_dir, "11_29___03_03_42___log.txt")
+            with open(lp, "w", encoding="utf-8") as f:
+                f.write(log_text)
+            st = os.stat(lp)
+
+            equip_cache = os.path.join(tmp, "equip_pool.json")
+            equip_ov = os.path.join(tmp, "equip_overrides.json")
+            # 模拟旧版无 schema_version 的污染缓存：32003 被错误地放进了 owned_cards，且日志已被标为 scanned
+            with open(equip_cache, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "owned_cards": {
+                            "32003": {"card_id": 888001, "cfg_id": 32003, "name": "起跳之星", "level": 50, "break_level": 4, "awake_level": 3},
+                            "11002": {"card_id": 777001, "cfg_id": 11002, "name": "高级智能篮球", "level": 50, "break_level": 4, "awake_level": 1},
+                        },
+                        "borrowed_cards": {},
+                        "scanned_logs": {
+                            "11_29___03_03_42___log.txt": {"mtime": round(st.st_mtime, 6), "size": int(st.st_size)}
+                        },
+                    },
+                    f,
+                    ensure_ascii=False,
+                )
+
+            with (
+                patch.object(equipment_advisor, "EQUIP_POOL_FILE", equip_cache),
+                patch.object(equipment_advisor, "EQUIP_OVERRIDES_FILE", equip_ov),
+            ):
+                # 不传 force_rescan，依然必须自动触发洗白重建
+                ep = equipment_advisor.sync_equip_pool(docs_dir=docs_dir, log_dir=log_dir, force_rescan=False)
+
+            self.assertEqual(ep["schema_version"], equipment_advisor.EQUIP_POOL_SCHEMA_VERSION)
+            self.assertIn("11002", ep["owned_cards"])
+            self.assertNotIn("32003", ep["owned_cards"])
+            self.assertIn("32003", ep["borrowed_cards"])
+
+    def test_p0_upgrade_break_rpc_and_empty_log_budget(self):
+        """升级/突破 RPC 实时认自有并抬升等级/突破；大量空大厅日志不挤占有效日志预算。"""
+        edu_log = """
+[13:50:00] [EDU_MODEL] 更新育成数据 {
+  supactor_dict = {
+    [353492988859679] = {awake_level = 0,break_level = 0,card_id = 353492988859679,cfg_id = 15004,level = 10}
+  },
+  trammel_dict = {}
+}
+[13:54:33] request_call:    card.cs_supactor_upgrade    {card_id = 353492988859679,target_level = 20}
+[13:54:33] dispatch:    card.cs_supactor_upgrade    { code = 0, level = 20, result = true }
+[13:54:40] request_call:    card.cs_supactor_break_upgrade    { card_id = 353492988859679, consume_list = {...} }
+[13:54:40] dispatch:    card.cs_supactor_break_upgrade    { break_level = 2, code = 0, result = true }
+[13:55:00] dispatch:    card.sc_add_supactor    { card_id = 999888 }
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir = os.path.join(tmp, "Documents")
+            log_dir = os.path.join(docs_dir, "Logs")
+            os.makedirs(log_dir, exist_ok=True)
+            edu_path = os.path.join(log_dir, "11_28___13_54_33___log.txt")
+            with open(edu_path, "w", encoding="utf-8") as f:
+                f.write(edu_log)
+            base_ts = time.time() - 500
+            os.utime(edu_path, (base_ts, base_ts))
+
+            # 写入 5 份更新的纯大厅空日志，测试 max_logs=1 时仍能穿透空日志找到有效育成日志
+            for idx in range(5):
+                ep_empty = os.path.join(log_dir, f"11_29___10_0{idx}_00___log.txt")
+                with open(ep_empty, "w", encoding="utf-8") as f:
+                    f.write("[10:00:00] heartbeat ok\n")
+                ts = base_ts + (idx + 1) * 10
+                os.utime(ep_empty, (ts, ts))
+
+            equip_cache = os.path.join(tmp, "equip_pool.json")
+            equip_ov = os.path.join(tmp, "equip_overrides.json")
+            with (
+                patch.object(equipment_advisor, "EQUIP_POOL_FILE", equip_cache),
+                patch.object(equipment_advisor, "EQUIP_OVERRIDES_FILE", equip_ov),
+            ):
+                ep = equipment_advisor.sync_equip_pool(docs_dir=docs_dir, log_dir=log_dir, max_logs=1)
+
+            self.assertIn("15004", ep["owned_cards"])
+            self.assertEqual(ep["owned_cards"]["15004"]["level"], 20)
+            self.assertEqual(ep["owned_cards"]["15004"]["break_level"], 2)
+            self.assertEqual(ep["freshness"]["state"], "dirty")
+            self.assertTrue(any(ev["event"] == "card.sc_add_supactor" for ev in ep["dirty_events"]))
+
+    def test_p0_equip_overrides_freshness_mirror_and_http_api(self):
+        """手动补录/排除/恢复 + 三态新鲜度 + log_mirror 实时脏标 + /api/equips/override 接口回归。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir, log_dir = self._create_mock_game_docs(tmp)
+            # 追加一条笔记合成脏标日志，检验 note_advisor 脏标与 log_mirror 实时监听
+            dirty_log = os.path.join(log_dir, "11_29___18_00_00___log.txt")
+            with open(dirty_log, "w", encoding="utf-8") as f:
+                f.write("[18:00:01] request_call:    note.cs_compound_note    {}\n")
+                f.write("[18:00:02] dispatch:    card.sc_add_supactor    {}\n")
+
+            note_cache = os.path.join(tmp, "note_pool.json")
+            equip_cache = os.path.join(tmp, "equip_pool.json")
+            note_ov = os.path.join(tmp, "note_overrides.json")
+            equip_ov = os.path.join(tmp, "equip_overrides.json")
+
+            # 验证 LiveLogMirror 实时捕获库存脏标
+            mirror = log_mirror.LiveLogMirror(log_dir)
+            self.assertTrue(mirror.attach_latest())
+            self.assertIn("note.cs_compound_note", mirror.inventory_dirty_flags)
+            self.assertIn("card.sc_add_supactor", mirror.inventory_dirty_flags)
+            mirror.close()
+
+            with (
+                patch.object(note_advisor, "NOTE_POOL_CACHE_FILE", note_cache),
+                patch.object(note_advisor, "NOTE_VISUAL_CACHE_FILE", os.path.join(tmp, "missing_vis.json")),
+                patch.object(note_advisor, "NOTE_OVERRIDES_FILE", note_ov),
+                patch.object(equipment_advisor, "EQUIP_POOL_FILE", equip_cache),
+                patch.object(equipment_advisor, "EQUIP_OVERRIDES_FILE", equip_ov),
+                patch.object(dashboard_server, "NOTE_POOL_FILE", note_cache),
+                patch.object(dashboard_server, "EQUIP_POOL_FILE", equip_cache),
+                patch.object(dashboard_server, "DETAILED_RUNS_FILE", os.path.join(tmp, "missing_runs.json")),
+            ):
+                eng = dashboard_server.DashboardEngine()
+                eng.set_game_dirs(docs_dir, log_dir)
+                eng.sync_local_pools(docs_dir=docs_dir, log_dir=log_dir)
+
+                # 1. 脏标三态：刚捕获 note.cs_compound_note & card.sc_add_supactor -> dirty
+                st_dirty = eng._compute_sync_status(log_dir=log_dir)
+                self.assertEqual(st_dirty["freshness"]["state"], "dirty")
+                self.assertTrue(len(st_dirty["freshness"]["dirty_reasons"]) >= 1)
+
+                # 2. 模拟已完成完整盘点且晚于全部脏标 -> verified
+                future_ts = time.time() + 3600
+                for fp in (note_cache, equip_cache):
+                    with open(fp, "r", encoding="utf-8") as f:
+                        d = json.load(f)
+                    d["last_authoritative_sweep_mtime"] = future_ts
+                    with open(fp, "w", encoding="utf-8") as f:
+                        json.dump(d, f, ensure_ascii=False)
+                st_verified = eng._compute_sync_status(log_dir=log_dir)
+                self.assertEqual(st_verified["freshness"]["state"], "verified")
+
+                # 3. 模拟无盘点且无脏标 -> log_only
+                for fp in (note_cache, equip_cache):
+                    with open(fp, "r", encoding="utf-8") as f:
+                        d = json.load(f)
+                    d["last_authoritative_sweep_mtime"] = 0.0
+                    d["dirty_events"] = []
+                    with open(fp, "w", encoding="utf-8") as f:
+                        json.dump(d, f, ensure_ascii=False)
+                st_log_only = eng._compute_sync_status(log_dir=log_dir)
+                self.assertEqual(st_log_only["freshness"]["state"], "log_only")
+
+                # 4. 启动本地 HTTP 句柄验证 POST /api/equips/override & /api/equips/reset-override
+                live_mon = dashboard_server.LiveMonitor(eng)
+                live_mon.log_dir = log_dir
+                handler_cls = dashboard_server.make_handler(eng, live_mon)
+                srv = dashboard_server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+                port = srv.server_address[1]
+                t = threading.Thread(target=srv.serve_forever, daemon=True)
+                t.start()
+                try:
+                    def _post(path: str, payload: dict):
+                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                        body = json.dumps(payload).encode("utf-8")
+                        conn.request("POST", path, body=body, headers={"Content-Type": "application/json"})
+                        resp = conn.getresponse()
+                        data = json.loads(resp.read().decode("utf-8"))
+                        conn.close()
+                        return resp.status, data
+
+                    # 手动补录未上场 SSR 35002 (伊澄11号球衣)
+                    code, r1 = _post("/api/equips/override", {"cfg_id": 35002, "owned": True, "level": 50, "break_level": 4, "awake_level": 2})
+                    self.assertEqual(code, 200)
+                    self.assertTrue(r1["ok"])
+                    box1 = eng.get_box()
+                    owned_map1 = {e["cfg_id"]: e for e in box1["owned_equips"]}
+                    self.assertIn(35002, owned_map1)
+                    self.assertTrue(owned_map1[35002]["manual_override"])
+                    self.assertEqual(owned_map1[35002]["awake_level"], 2)
+                    self.assertTrue(len(box1["all_ssr_equips"]) > 10)
+
+                    # 手动把日志识别出的 11002 标为未拥有
+                    code, r2 = _post("/api/equips/override", {"cfg_id": 11002, "owned": False})
+                    self.assertEqual(code, 200)
+                    self.assertTrue(r2["ok"])
+                    box2 = eng.get_box()
+                    self.assertNotIn(11002, {e["cfg_id"] for e in box2["owned_equips"]})
+                    self.assertIn(11002, {e["cfg_id"] for e in box2["excluded_equips"]})
+
+                    # 恢复自动识别：11002 立刻恢复自有，35002 清除补录
+                    code, r3 = _post("/api/equips/reset-override", {"cfg_id": 11002})
+                    self.assertEqual(code, 200)
+                    self.assertTrue(r3["ok"])
+                    code, r4 = _post("/api/equips/reset-override", {"cfg_id": 35002})
+                    self.assertEqual(code, 200)
+                    box3 = eng.get_box()
+                    self.assertIn(11002, {e["cfg_id"] for e in box3["owned_equips"]})
+                    self.assertNotIn(35002, {e["cfg_id"] for e in box3["owned_equips"]})
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
 
 
 if __name__ == "__main__":

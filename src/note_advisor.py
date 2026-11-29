@@ -494,6 +494,8 @@ def sync_note_and_actor_pool(
             "min_kept_rank": 5,
             "archived_ids": [],
             "scanned_logs": {},
+            "dirty_events": [],
+            "last_authoritative_sweep_mtime": 0.0,
         }
         has_existing_cache = os.path.exists(NOTE_POOL_CACHE_FILE)
         if has_existing_cache:
@@ -567,16 +569,31 @@ def sync_note_and_actor_pool(
                     except Exception:
                         pass
 
-        # 2. 扫描 Logs/*.txt 提取完整笔记结构与玩家选人记录
+        # 2. 扫描 Logs/*.txt 提取完整笔记结构、玩家选人记录与库存变动脏标（空日志不占配额）
         note_block_re = re.compile(
             r"note_data\s*=\s*\{\s*entry\s*=\s*\{(.*?)\},\s*entry_num\s*=\s*(\d+),\s*initactor_id\s*=\s*(\d+),\s*is_locked\s*=\s*(true|false),\s*mark_type\s*=\s*(\d+),\s*note_id\s*=\s*(\d+),\s*note_rank\s*=\s*(\d+),\s*note_score\s*=\s*(\d+)",
             re.S,
         )
+        note_dirty_markers = (
+            ("note.cs_compound_note", "合成新笔记"),
+            ("note.cs_batch_compound_note", "批量合成笔记"),
+            ("note.sc_note_decompose_info", "分解笔记"),
+            ("edu_end_note_breakdown_view", "完赛产出/分解笔记"),
+        )
+        dirty_events: list[dict] = [] if force_rescan else [
+            dict(ev) for ev in (cached.get("dirty_events") or []) if isinstance(ev, dict)
+        ]
 
         if has_valid_logs:
-            all_logs = sorted(glob.glob(os.path.join(active_log_dir, "*.txt")), key=os.path.getmtime)
-            pending_logs: list[tuple[str, str, dict]] = []
-            for lp in all_logs:
+            all_logs_desc = sorted(
+                glob.glob(os.path.join(active_log_dir, "*.txt")),
+                key=os.path.getmtime,
+                reverse=True,
+            )
+            selected_logs: list[tuple[str, dict, float, str]] = []
+            for lp in all_logs_desc:
+                if max_new_logs > 0 and len(selected_logs) >= max_new_logs:
+                    break
                 log_name = os.path.basename(lp)
                 try:
                     st = os.stat(lp)
@@ -585,18 +602,35 @@ def sync_note_and_actor_pool(
                     continue
                 if not force_rescan and scanned_logs.get(log_name) == log_sig:
                     continue
-                pending_logs.append((lp, log_name, log_sig))
-
-            if max_new_logs > 0 and len(pending_logs) > max_new_logs:
-                pending_logs = pending_logs[-max_new_logs:]
-
-            for lp, log_name, log_sig in pending_logs:
+                # 单次打开流式过滤：空日常日志记入 scanned_logs 不占 max_new_logs 配额，避免重复打开同一文件
                 try:
                     with open(lp, "r", encoding="utf-8", errors="ignore") as f:
                         t = f.read()
                 except Exception:
                     continue
+                has_relevant = (
+                    "[EDU_MODEL]" in t
+                    or "education." in t
+                    or "note_data" in t
+                    or any(mk in t for mk, _ in note_dirty_markers)
+                )
+                if not has_relevant:
+                    scanned_logs[log_name] = log_sig
+                    continue
+                selected_logs.append((log_name, log_sig, float(st.st_mtime), t))
+
+            # 按时间升序处理所选有效日志，保证新日志自然覆盖旧日志的 last_seen
+            for log_name, log_sig, log_mtime, t in reversed(selected_logs):
                 scanned_logs[log_name] = log_sig
+
+                for mk, mlbl in note_dirty_markers:
+                    if mk in t:
+                        dirty_events.append({
+                            "event": mk,
+                            "label": mlbl,
+                            "log": log_name,
+                            "mtime": round(log_mtime, 3),
+                        })
 
                 # 玩家在开局选人界面点选过的角色必为已拥有角色
                 for m in re.finditer(r"education\.cs_edu_initactor_record\s*\{initactor_cfg_id\s*=\s*(\d+)\}", t):
@@ -688,6 +722,19 @@ def sync_note_and_actor_pool(
                 for _, old_nid in items[:-1]:
                     borrowed_notes.pop(old_nid, None)
 
+        dedup_dirty: dict[tuple[str, str], dict] = {}
+        for ev in dirty_events:
+            key = (str(ev.get("log") or ""), str(ev.get("event") or ""))
+            if not key[1]:
+                continue
+            prev_ev = dedup_dirty.get(key)
+            if not prev_ev or float(ev.get("mtime") or 0.0) >= float(prev_ev.get("mtime") or 0.0):
+                dedup_dirty[key] = ev
+        dirty_sorted = sorted(
+            dedup_dirty.values(),
+            key=lambda x: (float(x.get("mtime") or 0.0), str(x.get("log") or ""), str(x.get("event") or "")),
+        )[-20:]
+
         result = {
             "owned_actors": sorted(owned_set),
             "own_notes": own_notes,
@@ -695,6 +742,8 @@ def sync_note_and_actor_pool(
             "min_kept_rank": min_kept_rank,
             "archived_ids": sorted(archived_ids),
             "scanned_logs": scanned_logs,
+            "dirty_events": dirty_sorted,
+            "last_authoritative_sweep_mtime": float(cached.get("last_authoritative_sweep_mtime") or 0.0),
         }
         try:
             _atomic_write_json(NOTE_POOL_CACHE_FILE, result)

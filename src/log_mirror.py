@@ -20,6 +20,19 @@ from typing import Optional
 
 import live_coach as lc
 
+# 库存变动脏标事件表：(日志关键字, 域 equip|note, 人类可读提示)
+INVENTORY_DIRTY_MARKERS: tuple[tuple[str, str, str], ...] = (
+    ("card.sc_add_supactor", "equip", "抽到/获得新器材"),
+    ("card.sc_remove_supactor", "equip", "分解/消耗器材"),
+    ("card.cs_supactor_upgrade", "equip", "器材升级"),
+    ("card.cs_supactor_break_upgrade", "equip", "器材突破"),
+    ("gacha_result_view_supactor", "equip", "器材抽卡结算"),
+    ("note.cs_compound_note", "note", "合成新笔记"),
+    ("note.cs_batch_compound_note", "note", "批量合成笔记"),
+    ("note.sc_note_decompose_info", "note", "分解笔记"),
+    ("edu_end_note_breakdown_view", "note", "完赛产出/分解笔记"),
+)
+
 
 class LiveLogMirror:
     """加载最新游戏日志，快速回放到当前进度，随后支持增量 poll 与状态事件监听。"""
@@ -39,6 +52,21 @@ class LiveLogMirror:
         self._last_dir_mtime: float = -1.0
         self.recent_lines: deque[str] = deque(maxlen=45)
         self.recent_events: deque[dict] = deque(maxlen=60)
+        self.inventory_dirty_flags: dict[str, dict] = {}
+
+    def clear_inventory_dirty_flags(self, domain: Optional[str] = None) -> None:
+        if not domain:
+            self.inventory_dirty_flags.clear()
+            return
+        for k in [k for k, v in self.inventory_dirty_flags.items() if v.get("domain") == domain]:
+            self.inventory_dirty_flags.pop(k, None)
+
+    def get_inventory_dirty_summary(self) -> list[dict]:
+        return sorted(
+            self.inventory_dirty_flags.values(),
+            key=lambda x: float(x.get("ts") or 0.0),
+            reverse=True,
+        )
 
     def _set_train_cmds(self, cmds: list) -> None:
         if cmds or self.last_train_cmds:
@@ -270,6 +298,30 @@ class LiveLogMirror:
                         self._set_train_cmds([])
                 if record_events:
                     events.append({"kind": "rpc", "name": rpc_name})
+
+        # 监听器材与笔记库存变动脏标（供实时提醒与 P1 画面盘点联动）
+        if (
+            "card." in line
+            or "note." in line
+            or "gacha_result_view_supactor" in line
+            or "edu_end_note_breakdown_view" in line
+        ):
+            for marker, domain, label in INVENTORY_DIRTY_MARKERS:
+                if marker in line:
+                    self.inventory_dirty_flags[marker] = {
+                        "event": marker,
+                        "domain": domain,
+                        "label": label,
+                        "ts": round(time.time(), 3),
+                        "log": os.path.basename(self.log_path or ""),
+                    }
+                    if record_events:
+                        events.append({
+                            "kind": "inventory_dirty",
+                            "domain": domain,
+                            "event": marker,
+                            "label": label,
+                        })
 
         if "[UIManager]BlockInput:" in line:
             bm = re.search(r"BlockInput:\s+(true|false)", line)
