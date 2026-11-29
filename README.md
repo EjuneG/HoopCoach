@@ -63,7 +63,7 @@
   2. 大厅、纯剧情、加载与比赛界面会自动隐藏，进入选人或训练页即显示；
   3. 游戏建议设为 **无边框窗口化 / 窗口化**（副屏使用可关闭「仅游戏前台显示」）。
 
-> **自带 AI 助手玩法（可选）**：根目录内置轻量 [`AGENTS.md`](AGENTS.md)，如果你平时使用 Claude Code / Cursor / Codex / Antigravity 等 AI Agent，可直接让它只读分析你的本地战绩与库存，在 `docs/*_plan.md` 生成专属养成计划，作战室「计划与攻略」页会自动渲染。
+> **自带 AI 助手玩法（可选）**：根目录内置轻量 [`AGENTS.md`](AGENTS.md)，如果你平时使用 Claude Code / Cursor / Codex / Antigravity 等 AI Agent，可直接让它只读分析你的本地战绩与库存，在 `data/plans/*.md` 生成专属养成计划，作战室「计划与攻略」页会自动渲染。
 
 ---
 

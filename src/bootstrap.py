@@ -250,6 +250,7 @@ PROTECTED_REL_PATHS = (
     "config/lobby_coords.json",
     "config/training_goal.yaml",
     "data/runs",
+    "data/plans",
     "data/note_pool.json",
     "data/note_visual_cache.json",
     "data/equip_pool.json",

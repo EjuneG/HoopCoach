@@ -3117,8 +3117,8 @@
     if (pillEl) pillEl.textContent = `${plans.length} 份`;
 
     if (!plans.length) {
-      listEl.innerHTML = `<div class="empty-state">docs/ 下暂无 *_plan.md 或 *_guide.md 文档</div>`;
-      detailEl.innerHTML = `<div class="panel empty-state">把计划写进 docs/*_plan.md 后点击右上角刷新即可显示</div>`;
+      listEl.innerHTML = `<div class="empty-state">data/plans/ 或 docs/ 下暂无计划与攻略文档</div>`;
+      detailEl.innerHTML = `<div class="panel empty-state">把计划写进 data/plans/*.md 后点击右上角刷新即可显示</div>`;
       return;
     }
 

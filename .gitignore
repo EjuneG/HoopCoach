@@ -13,6 +13,7 @@ config/assets_state.json
 _update_staging/
 _update_backup/
 data/runs/
+data/plans/
 data/note_pool.json
 data/note_visual_cache.json
 data/equip_pool.json
@@ -22,3 +23,4 @@ dashboard/data/
 worker/.wrangler/
 *.log
 *.tmp
+docs/*_plan.md
