@@ -1699,8 +1699,13 @@ def get_upcoming_schedule_context(state: dict, extra_whistle_gain: int = 0) -> d
             weekday_next_turn_heal = 25
             weekday_heal_note = "🏖️下训前合宿活动自动回+20~60体"
         elif exp_r == 33:
-            weekday_next_turn_heal = 40
-            weekday_heal_note = "🌠下周一R36必出许愿(+40体/+50金)"
+            if has_doumeki_in_lineup(state):
+                # 百目鬼阵容在周五(R33)后紧接周六加训(R34)，下周一R36许愿(+40体)在周六加训之后，不可计入下训前回体
+                weekday_next_turn_heal = 0
+                weekday_heal_note = "🌠下周一R36必出许愿(+40体/周六加训先不吃)"
+            else:
+                weekday_next_turn_heal = 40
+                weekday_heal_note = "🌠下周一R36必出许愿(+40体/+50金)"
         elif exp_r == 44:
             weekday_heal_note = (
                 "🏆决赛周剩2次平训 + R48周六可加训"
