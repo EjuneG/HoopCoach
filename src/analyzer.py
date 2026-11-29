@@ -183,6 +183,10 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
     weekday_only_count = 0
     weekend_train_count = 0
     total_ev_loss = 0.0
+    train_expected_stat_sum = 0.0
+    train_actual_stat_est_sum = 0.0
+    train_luck_turns = 0
+    train_fail_count = 0
     train_dist = Counter()
     weekday_train_dist = Counter()
     weekday_timeline = []
@@ -197,6 +201,47 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
         best = scored[0]
         chosen = next((x for x in scored if x["idx"] == c_idx), None)
         diff = round(best["score"] - chosen["score"], 1) if (chosen and best["score"] > chosen["score"]) else 0.0
+
+        # 近似六维运气对比（严格同口径：统一以面板底数 gains 分别乘以期望倍率 expected_bonus_pct 与实出倍率 actual_bonus_pct，
+        # 并做上限截断，避免因隐藏固定加点在日志中不可见导致系统性偏负）
+        expected_bonus_pct = round(float(chosen.get("expected_bonus_pct", 100.0)), 1) if (chosen and 1 <= c_idx <= 6) else 0.0
+        actual_bonus_pct = t.get("actual_bonus_pct")
+        train_failed = bool(t.get("train_failed", False))
+        expected_stat_gain = 0.0
+        actual_stat_gain_est = None
+        stat_luck_diff = None
+        if 1 <= c_idx <= 6:
+            chosen_cmd = next((c for c in (t.get("cmds") or []) if c.get("idx") == c_idx), None)
+            st_props = st.get("props", {}) or {}
+            st_pmax = st.get("prop_max", {}) or {}
+            if chosen_cmd:
+                fail_r = min(100, max(0, int(chosen_cmd.get("fail_rate", 0) or 0)))
+                p_succ = max(0.0, 1.0 - fail_r / 100.0)
+                exp_sum = 0.0
+                for st_id, raw_g in (chosen_cmd.get("gains") or {}).items():
+                    cur_v = int(st_props.get(st_id, 200))
+                    max_v = int(st_pmax.get(st_id, 1600))
+                    room = max(0, max_v - cur_v)
+                    exp_sum += min(round(float(raw_g) * expected_bonus_pct / 100.0), room)
+                expected_stat_gain = round(exp_sum * p_succ, 1)
+            if actual_bonus_pct is not None:
+                if train_failed:
+                    actual_stat_gain_est = 0.0
+                    train_fail_count += 1
+                else:
+                    est_sum = 0.0
+                    if chosen_cmd:
+                        for st_id, raw_g in (chosen_cmd.get("gains") or {}).items():
+                            cur_v = int(st_props.get(st_id, 200))
+                            max_v = int(st_pmax.get(st_id, 1600))
+                            room = max(0, max_v - cur_v)
+                            est_sum += min(round(float(raw_g) * float(actual_bonus_pct) / 100.0), room)
+                    actual_stat_gain_est = round(est_sum, 1)
+                stat_luck_diff = round(actual_stat_gain_est - expected_stat_gain, 1)
+                train_expected_stat_sum += expected_stat_gain
+                train_actual_stat_est_sum += actual_stat_gain_est
+                train_luck_turns += 1
+
         if is_wk_train:
             weekend_train_count += 1
         else:
@@ -227,6 +272,12 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
             "best_name": best["name"],
             "best_ev": round(best["score"], 1),
             "ev_loss": diff,
+            "expected_stat_gain": expected_stat_gain,
+            "expected_bonus_pct": expected_bonus_pct,
+            "actual_bonus_pct": actual_bonus_pct,
+            "actual_stat_gain_est": actual_stat_gain_est,
+            "stat_luck_diff": stat_luck_diff,
+            "train_failed": train_failed,
             "bought_items": t.get("bought_items", []),
         }
         weekday_timeline.append(turn_rec)
@@ -385,6 +436,11 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
         "coach_match_pct": round(t_match / max(1, weekday_only_count) * 100, 1),
         "coach_top2_pct": round(t_top2 / max(1, weekday_only_count) * 100, 1),
         "avg_turn_ev_loss": round(total_ev_loss / max(1, weekday_only_count), 1),
+        "train_expected_stat_sum": round(train_expected_stat_sum, 1),
+        "train_actual_stat_est_sum": round(train_actual_stat_est_sum, 1),
+        "train_luck_diff": round(train_actual_stat_est_sum - train_expected_stat_sum, 1),
+        "train_fail_count": train_fail_count,
+        "train_luck_turns": train_luck_turns,
         "weekend_count": len(wk_turns),
         "weekend_match_pct": round(wk_match / max(1, len(wk_turns)) * 100, 1),
         "building_dist": {str(k): v for k, v in bldg_dist.items()},

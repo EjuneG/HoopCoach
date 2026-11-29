@@ -420,12 +420,29 @@ def _score_single_card(
     }
 
 
+_UI_RARITY_ORDER = {"彩": 4, "SSR": 4, "金": 2, "SR": 2, "蓝": 1, "银": 1, "白": 1, "未知": 0}
+
+
 def sort_skill_choices_for_ui(skill_list: list[dict]) -> list[dict]:
     """
-    严格保留服务器下发 skill_list 的原始左中右槽位顺序（2026-11-28 实机验证）：
-    游戏三选一界面直接按服务器下发数组下标 [0]左 / [1]中 / [2]右 展示，不按稀有度重排。
+    按实机三选一界面真实展示顺序重排技能卡（2026-11-29 四组实机截图交叉实证）：
+    游戏 UI 严格按 (-quality, skill_id) 排序：
+      1. quality 降序（彩=4 > 高阶金=3 > 金=2 > 蓝/白=1；缺失时按 rarity 映射兜底）；
+      2. 同 quality 按 skill_id 升序（动作蓝卡 20xxxx < 常规被动 21xxxx，自然排在左侧）。
     """
-    return [dict(c or {}) for c in (skill_list or ())]
+    indexed = []
+    for raw_idx, card in enumerate(skill_list or ()):
+        c = card or {}
+        sid = int(c.get("skill_id") or c.get("id") or 0)
+        entry = get_skill_entry(sid) if sid > 0 else None
+        if entry and entry.get("quality") is not None:
+            q_val = int(entry["quality"])
+        else:
+            rar = str((entry or {}).get("rarity") or "未知")
+            q_val = _UI_RARITY_ORDER.get(rar, 0)
+        indexed.append((-q_val, sid if sid > 0 else 10**9, raw_idx, c))
+    indexed.sort(key=lambda x: (x[0], x[1], x[2]))
+    return [x[3] for x in indexed]
 
 
 def evaluate_skill_choices(
@@ -436,6 +453,7 @@ def evaluate_skill_choices(
 ) -> list[dict]:
     """
     评估选技能左中右候选卡，按实机 UI 展示顺序 (slot_idx=0..N-1) 返回完整评分、排名、短角标与样式 key。
+    若存在未知技能（quality 未确认，可能导致左中右排序与实机不一致），标记 slot_uncertain=True。
     """
     if not skill_list:
         return []
@@ -447,7 +465,7 @@ def evaluate_skill_choices(
         _score_single_card(idx, card or {}, char_profile, learned_set, note_pool)
         for idx, card in enumerate(ui_cards)
     ]
-    slot_uncertain = False
+    slot_uncertain = any(r["is_unknown"] for r in results) and len(results) > 1
 
     ordered = sorted(
         results,

@@ -324,6 +324,11 @@ class DashboardEngine:
                     "coach_match_pct": float(r.get("coach_match_pct") or 0.0),
                     "coach_top2_pct": float(r.get("coach_top2_pct") or 0.0),
                     "avg_turn_ev_loss": float(r.get("avg_turn_ev_loss") or 0.0),
+                    "train_expected_stat_sum": float(r.get("train_expected_stat_sum") or 0.0),
+                    "train_actual_stat_est_sum": float(r.get("train_actual_stat_est_sum") or 0.0),
+                    "train_luck_diff": float(r.get("train_luck_diff") or 0.0),
+                    "train_fail_count": int(r.get("train_fail_count") or 0),
+                    "train_luck_turns": int(r.get("train_luck_turns") or 0),
                     "weekend_count": int(r.get("weekend_count") or 0),
                     "weekend_match_pct": float(r.get("weekend_match_pct") or 0.0),
                     "store_buys": int(r.get("store_buys") or 0),
@@ -798,6 +803,12 @@ class DashboardEngine:
             merged["team_building_choices"] = detail.get("team_building_choices") or []
             merged["train_dist"] = detail.get("train_dist") or {}
             merged["weekday_train_dist"] = detail.get("weekday_train_dist") or {}
+            if detail.get("train_luck_turns"):
+                merged["train_expected_stat_sum"] = float(detail.get("train_expected_stat_sum") or 0.0)
+                merged["train_actual_stat_est_sum"] = float(detail.get("train_actual_stat_est_sum") or 0.0)
+                merged["train_luck_diff"] = float(detail.get("train_luck_diff") or 0.0)
+                merged["train_fail_count"] = int(detail.get("train_fail_count") or 0)
+                merged["train_luck_turns"] = int(detail.get("train_luck_turns") or 0)
         else:
             merged["has_archive"] = False
             merged["weekday_timeline"] = []

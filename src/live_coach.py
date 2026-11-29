@@ -2137,6 +2137,7 @@ def calc_lineup_teammate_ev(
     prop_max: dict,
     growth_rates: dict,
     w: dict,
+    out_stats: dict | None = None,
 ) -> tuple[float, str]:
     """
     根据本局所选 5 名角色（1名主控 initactor + 4名陪练队友 team_mate_map）及其实际天赋/心结等级，
@@ -2210,6 +2211,9 @@ def calc_lineup_teammate_ev(
         tx_tag = "·🧧同心" if has_tongxin else ""
         waste_tag = f"·⚠️溢{wasted_stat}" if wasted_stat >= 15 else ""
         lbl = "经理合训" if (mate_cnt == 0 and is_mgr) else f"队友×{head_cnt}"
+        if out_stats is not None:
+            out_stats["est_extra_stat"] = est_extra_stat
+            out_stats["exp_bonus_pct"] = round((1.0 + skill_mult) * 100.0, 1)
         return mate_skill_ev + mate_growth_ev, f"👥{lbl}(+{est_extra_stat}{tx_tag}{waste_tag})"
 
     ps = state.get("ps", 130)
@@ -2411,6 +2415,9 @@ def calc_lineup_teammate_ev(
     pull_badge = "·拉人" if exp_pulled > 0 else ""
     tx_badge = "·🧧同心" if has_tongxin else ""
     waste_badge = f"·⚠️溢{wasted_stat}" if wasted_stat >= 15 else ""
+    if out_stats is not None:
+        out_stats["est_extra_stat"] = est_extra_stat
+        out_stats["exp_bonus_pct"] = round((1.0 + skill_mult) * 100.0, 1)
     return (
         total_mate_ev,
         f"👥{names_str}(+{est_extra_stat}{pull_badge}{tx_badge}{waste_badge})",
@@ -3210,6 +3217,7 @@ def score_training_turn(state: dict, cmds: list, strategy: dict):
 
         # 3. 队友/经理合训加成（基于 hoopgirls.live 角色配表，结合本局 5 人阵容的主控/队友天赋等级、心结与在场同伴动态精算；
         #    日志 sc_train_result_end 实证：即使 mate_cnt == 0 仅站了经理 is_mgr == True，也 100% 触发队友训练、希雅拉人与佐久间加点！）
+        mate_detail = {}
         if mate_cnt > 0 or is_mgr:
             mate_total_ev, mate_reason_str = calc_lineup_teammate_ev(
                 state=state,
@@ -3220,6 +3228,7 @@ def score_training_turn(state: dict, cmds: list, strategy: dict):
                 prop_max=prop_max,
                 growth_rates=growth_rates,
                 w=w,
+                out_stats=mate_detail,
             )
             score += mate_total_ev
             reasons.append(mate_reason_str)
@@ -3490,6 +3499,11 @@ def score_training_turn(state: dict, cmds: list, strategy: dict):
                 non_ps_score -= (fail_rate * flat_rate + non_ps_score * p_fail * loss_mult)
                 reasons.append(f"失败率{fail_rate}%")
 
+        p_succ_stat = max(0.0, 1.0 - min(100, max(0, int(fail_rate or 0))) / 100.0)
+        est_extra_stat = float(mate_detail.get("est_extra_stat", 0.0))
+        expected_bonus_pct = float(mate_detail.get("exp_bonus_pct", 100.0))
+        expected_stat_gain = round((real_total_gain + est_extra_stat) * p_succ_stat, 1)
+
         scored.append({
             "idx": idx,
             "name": TRAIN_NAMES.get(idx, f"{idx}号训练"),
@@ -3497,6 +3511,8 @@ def score_training_turn(state: dict, cmds: list, strategy: dict):
             "non_ps_score": round(non_ps_score, 1),
             "raw_zero_fail_score": raw_zero_fail_score,
             "p5_fac_ev": p5_fac_ev,
+            "expected_stat_gain": expected_stat_gain,
+            "expected_bonus_pct": expected_bonus_pct,
             "cmd": cmd,
             "reasons": " | ".join(reasons),
             "hud_tags": hud_tags[:4],
@@ -3575,6 +3591,8 @@ def score_training_turn(state: dict, cmds: list, strategy: dict):
             "idx": 0,
             "name": TRAIN_NAMES[0],
             "score": round(rest_score, 1),
+            "expected_stat_gain": 0.0,
+            "expected_bonus_pct": 0.0,
             "cmd": {"idx": 0, "gains": {}, "total_stat_gain": 0, "ps": exp_gain, "fail_rate": 0},
             "reasons": " | ".join(rest_reasons),
             "hud_tags": rest_hud_tags[:3],
@@ -7828,7 +7846,7 @@ def parse_state_and_turns_from_text(text: str, return_final_state: bool = False)
     turns = []
 
     token_re = re.compile(
-        r"(\[EDU_MODEL\] 更新育成数据\s*\{(?:\n.*?\n\}|[^\n]*\})|\[EDU_MODEL\]_LoadStory:\s+\d+\s+[^\s\t\r\n]+|request_call:\s+education\.(?:cs_train|cs_decide|cs_buy_edu_item)\s*\{[^\n]*\})",
+        r"(\[EDU_MODEL\] 更新育成数据\s*\{(?:\r?\n.*?\r?\n\}|[^\r\n]*\})|\[EDU_MODEL\]_LoadStory:\s+\d+\s+[^\s\t\r\n]+|request_call:\s+education\.(?:cs_train|cs_decide|cs_buy_edu_item)\s*\{[^\r\n]*\}|dispatch:\s+education\.sc_train_result_end\s*\{(?:\r?\n.*?\r?\n\}|[^\r\n]*\}))",
         re.S,
     )
     last_cmds = None
@@ -7836,6 +7854,18 @@ def parse_state_and_turns_from_text(text: str, return_final_state: bool = False)
 
     for m in token_re.finditer(text):
         tok = m.group(1)
+        if tok.startswith("dispatch:"):
+            if turns and turns[-1].get("actual_bonus_pct") is None and 1 <= turns[-1]["chosen_idx"] <= 6:
+                cm_res = re.search(r"\bcmd_idx\s*=\s*(\d+)", tok)
+                if cm_res and int(cm_res.group(1)) != turns[-1]["chosen_idx"]:
+                    continue
+                code_m = re.search(r"\bcode\s*=\s*(-?\d+)", tok)
+                bonus_m = re.search(r"\btotal_bonus\s*=\s*(\d+)", tok)
+                code_val = int(code_m.group(1)) if code_m else 0
+                bonus_val = int(bonus_m.group(1)) if bonus_m else 100
+                turns[-1]["train_failed"] = (code_val != 0)
+                turns[-1]["actual_bonus_pct"] = 0 if code_val != 0 else bonus_val
+            continue
         if tok.startswith("[EDU_MODEL]_LoadStory:"):
             sm = re.search(r"\[EDU_MODEL\]_LoadStory:\s+(\d+)\s+([^\s\t\r\n]+)", tok)
             if sm:

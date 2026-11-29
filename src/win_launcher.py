@@ -391,6 +391,7 @@ class LQSNCoachDesktopApp:
         self._dashboard_url = ""
         self._dashboard_engine = None
         self._dashboard_monitor = None
+        self._dashboard_lock = threading.Lock()
         self._note_static_db = None
         self._note_pool_cache: dict = {}
         self._note_pool_mtime: float = -2.0
@@ -516,6 +517,7 @@ class LQSNCoachDesktopApp:
             self.root.after(350, self._prompt_first_time_dir)
 
         self.root.after(100, self._poll_log_tick)
+        self.root.after(250, self._start_dashboard_server_async)
         if self.var_auto_check_updates.get():
             self.root.after(1800, lambda: self._start_check_updates(silent=True))
 
@@ -2447,24 +2449,39 @@ class LQSNCoachDesktopApp:
         self.hud.set_hud_config(self.hud_cfg, state=(self.mirror.state if self.mirror else None))
         self._render_current_state(force=True)
 
-    def _on_open_dashboard(self) -> None:
-        if self._dashboard_srv is None:
+    def _ensure_dashboard_server(self) -> str:
+        with self._dashboard_lock:
+            if self._dashboard_srv is not None:
+                return self._dashboard_url
+            srv, url, engine, monitor = dashboard_server.start_background_server(
+                host="127.0.0.1",
+                port=8765,
+                log_dir=self.log_dir,
+                docs_dir=self.docs_dir,
+            )
+            self._dashboard_srv = srv
+            self._dashboard_url = url
+            self._dashboard_engine = engine
+            self._dashboard_engine.strategy_name = self.strategy_name
+            self._dashboard_monitor = monitor
+            return url
+
+    def _start_dashboard_server_async(self) -> None:
+        """应用启动后静默拉起本地作战室服务（不弹出浏览器），确保重启后旧作战室标签页可直接复用。"""
+        def _worker() -> None:
             try:
-                srv, url, engine, monitor = dashboard_server.start_background_server(
-                    host="127.0.0.1",
-                    port=8765,
-                    log_dir=self.log_dir,
-                    docs_dir=self.docs_dir,
-                )
-                self._dashboard_srv = srv
-                self._dashboard_url = url
-                self._dashboard_engine = engine
-                self._dashboard_engine.strategy_name = self.strategy_name
-                self._dashboard_monitor = monitor
+                self._ensure_dashboard_server()
             except Exception as e:
-                messagebox.showerror("启动作战室失败", str(e), parent=self.root)
-                return
-        webbrowser.open(self._dashboard_url)
+                self._record_runtime_error("后台启动作战室服务", e)
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_open_dashboard(self) -> None:
+        try:
+            url = self._ensure_dashboard_server()
+        except Exception as e:
+            messagebox.showerror("启动作战室失败", str(e), parent=self.root)
+            return
+        webbrowser.open(url)
         self.var_scan_status.set("作战室已在浏览器打开")
 
     def _on_scan_runs(self, auto_triggered: bool = False) -> None:

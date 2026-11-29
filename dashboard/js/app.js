@@ -824,6 +824,7 @@
     // 折叠逐回合时间线
     const wkList = d.weekend_timeline || [];
     const wdList = d.weekday_timeline || [];
+    const hasLuckCol = wdList.some((t) => t.actual_stat_gain_est != null);
     const timelineHtml = d.has_archive ? `
       <details class="fold-block">
         <summary>展开 7 周周末决策记录（${wkList.length} 条）</summary>
@@ -848,16 +849,30 @@
         <summary>展开平日逐回合训练流（${wdList.length} 回合）</summary>
         <div class="table-wrap" style="margin-top:10px">
           <table class="data-table">
-            <thead><tr><th>回合</th><th>体 / 金</th><th>选择训练</th><th>EV</th><th>军师首选</th><th>亏损</th></tr></thead>
+            <thead><tr><th>回合</th><th>体 / 金</th><th>选择训练</th><th>EV</th>${hasLuckCol ? '<th title="基于日志 total_bonus 推算的估算实得六维 vs 期望六维">属性 估/期</th>' : ""}<th>军师首选</th><th>亏损</th></tr></thead>
             <tbody>
               ${wdList.map((t) => {
                 const loss = Number(t.ev_loss || 0);
+                let luckCell = "";
+                if (hasLuckCol) {
+                  if (t.actual_stat_gain_est != null && t.expected_stat_gain != null) {
+                    const diffVal = Number(t.stat_luck_diff ?? (t.actual_stat_gain_est - t.expected_stat_gain));
+                    const diffCls = diffVal >= 10 ? "diff-pos" : diffVal <= -10 ? "diff-neg" : "";
+                    const diffTxt = (diffVal >= 0 ? "+" : "") + Math.round(diffVal);
+                    const actTxt = t.train_failed ? '<span class="diff-neg">失败</span>' : String(Math.round(Number(t.actual_stat_gain_est)));
+                    const tip = `实出倍率 ${t.actual_bonus_pct ?? "?"}% vs 期望倍率 ${t.expected_bonus_pct ?? "?"}%`;
+                    luckCell = `<td title="${esc(tip)}">${actTxt} / ${Math.round(Number(t.expected_stat_gain))} <span class="${diffCls}">(${diffTxt})</span></td>`;
+                  } else {
+                    luckCell = '<td style="color:var(--text-dim)">—</td>';
+                  }
+                }
                 return `
                   <tr>
                     <td>T${t.turn_no} (R${t.exp_round})</td>
                     <td>${t.ps} / ${t.gold}</td>
                     <td>${esc(t.chosen_name || "—")}</td>
                     <td>${t.chosen_ev != null ? Number(t.chosen_ev).toFixed(1) : "—"}</td>
+                    ${luckCell}
                     <td style="color:var(--text-muted)">${esc(t.best_name || "—")}</td>
                     <td class="${loss >= 15 ? "diff-neg" : ""}">${loss > 0.5 ? "-" + loss.toFixed(1) : "0"}</td>
                   </tr>
@@ -913,6 +928,19 @@
             <div class="metric-box-label">回合平均 EV 亏</div>
             <div class="metric-box-val num">${d.avg_turn_ev_loss.toFixed(1)}</div>
           </div>
+          ${Number(d.train_luck_turns || 0) > 0 ? (() => {
+            const ld = Number(d.train_luck_diff || 0);
+            const lCls = ld >= 30 ? "diff-pos" : ld <= -30 ? "diff-neg" : "";
+            const lTxt = (ld >= 0 ? "+" : "") + Math.round(ld);
+            const failSub = Number(d.train_fail_count || 0) > 0 ? ` <span class="diff-neg" style="font-size:12px">(败${d.train_fail_count})</span>` : "";
+            const lTip = `基于日志 total_bonus 近似推算（共 ${d.train_luck_turns} 训）：估算实得六维 ${Math.round(Number(d.train_actual_stat_est_sum || 0))} vs 期望 ${Math.round(Number(d.train_expected_stat_sum || 0))}，正值偏欧、负值偏黑`;
+            return `
+              <div class="metric-box" title="${esc(lTip)}">
+                <div class="metric-box-label">训练运气 (估)</div>
+                <div class="metric-box-val num ${lCls}">${lTxt}${failSub}</div>
+              </div>
+            `;
+          })() : ""}
           <div class="metric-box">
             <div class="metric-box-label">器材 T12 / T15 满</div>
             <div class="metric-box-val num">${d.crit_maxed_by_t12} / ${d.crit_maxed_by_t15} <span style="font-size:12px;color:var(--text-dim)">(共${d.crit_equip_total})</span></div>
@@ -976,6 +1004,13 @@
       }),
       ["军师吻合率", a.coach_match_pct.toFixed(1) + "%", b.coach_match_pct.toFixed(1) + "%", b.coach_match_pct - a.coach_match_pct, false],
       ["回合平均 EV 亏", a.avg_turn_ev_loss.toFixed(1), b.avg_turn_ev_loss.toFixed(1), b.avg_turn_ev_loss - a.avg_turn_ev_loss, true],
+      ...(Number(a.train_luck_turns || 0) > 0 && Number(b.train_luck_turns || 0) > 0 ? [[
+        "训练运气 (估)",
+        (Number(a.train_luck_diff || 0) >= 0 ? "+" : "") + Math.round(Number(a.train_luck_diff || 0)),
+        (Number(b.train_luck_diff || 0) >= 0 ? "+" : "") + Math.round(Number(b.train_luck_diff || 0)),
+        Math.round(Number(b.train_luck_diff || 0) - Number(a.train_luck_diff || 0)),
+        false,
+      ]] : []),
       ["器材 T15 满级数", a.crit_maxed_by_t15, b.crit_maxed_by_t15, b.crit_maxed_by_t15 - a.crit_maxed_by_t15, false],
       ["商店购买数", a.store_buys, b.store_buys, b.store_buys - a.store_buys, false],
       ["扭蛋次数", a.slot_machines, b.slot_machines, b.slot_machines - a.slot_machines, false],
@@ -3286,6 +3321,30 @@
       clearTimeout(resizeTimer);
       resizeTimer = setTimeout(() => renderTrendChart(), 120);
     });
+
+    // 若浏览器保留了旧作战室标签页，应用重启后切回标签页时自动重连在线服务
+    if (window.location && /^https?:$/i.test(window.location.protocol)) {
+      let reconnectBusy = false;
+      const tryAutoReconnect = async () => {
+        if (state.online || state.refreshing || reconnectBusy) return;
+        reconnectBusy = true;
+        try {
+          state.runDetailCache = {};
+          await loadCoreData();
+          if (state.online) {
+            if (state.view === "live") startLivePoll();
+            if (state.view === "box") loadPlanner();
+            if (state.view === "runs" && state.selectedRunId) selectRun(state.selectedRunId);
+          }
+        } finally {
+          reconnectBusy = false;
+        }
+      };
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") tryAutoReconnect();
+      });
+      window.addEventListener("focus", tryAutoReconnect);
+    }
 
     const btnExportDiag = $("btn-export-diag");
     if (btnExportDiag) {
