@@ -231,17 +231,21 @@ class TestDashboardV0120Revamp(unittest.TestCase):
                 "EQUIP_POOL_FILE": dashboard_server.EQUIP_POOL_FILE,
                 "DAILY_QUEUE_FILE": dashboard_server.DAILY_QUEUE_FILE,
                 "ACCOUNT_STATE_MD": dashboard_server.ACCOUNT_STATE_MD,
+                "PLANS_DIR": dashboard_server.PLANS_DIR,
                 "DOCS_DIR": dashboard_server.DOCS_DIR,
             }
             orig_ea_pool = ea.EQUIP_POOL_FILE
             try:
+                plans_dir = os.path.join(tmp, "plans")
                 docs_dir = os.path.join(tmp, "docs")
+                os.makedirs(plans_dir, exist_ok=True)
                 os.makedirs(docs_dir, exist_ok=True)
                 dashboard_server.DETAILED_RUNS_FILE = os.path.join(tmp, "detailed_runs.json")
                 dashboard_server.NOTE_POOL_FILE = os.path.join(tmp, "note_pool.json")
                 dashboard_server.EQUIP_POOL_FILE = os.path.join(tmp, "equip_pool.json")
                 dashboard_server.DAILY_QUEUE_FILE = os.path.join(tmp, "daily_queue.json")
                 dashboard_server.ACCOUNT_STATE_MD = os.path.join(tmp, "account_state.md")
+                dashboard_server.PLANS_DIR = plans_dir
                 dashboard_server.DOCS_DIR = docs_dir
                 ea.EQUIP_POOL_FILE = os.path.join(tmp, "equip_pool.json")
                 ea.load_equip_data(force_reload=True)
@@ -276,6 +280,54 @@ class TestDashboardV0120Revamp(unittest.TestCase):
                     setattr(dashboard_server, k, v)
                 ea.EQUIP_POOL_FILE = orig_ea_pool
                 ea.load_equip_data(force_reload=True)
+
+    def test_dashboard_plans_data_dir_and_legacy_fallback(self) -> None:
+        import dashboard_server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_plans_dir = dashboard_server.PLANS_DIR
+            orig_docs_dir = dashboard_server.DOCS_DIR
+            try:
+                plans_dir = os.path.join(tmp, "plans")
+                docs_dir = os.path.join(tmp, "docs")
+                os.makedirs(plans_dir, exist_ok=True)
+                os.makedirs(docs_dir, exist_ok=True)
+
+                with open(os.path.join(plans_dir, "my_training_plan.md"), "w", encoding="utf-8") as f:
+                    f.write("# 新目录个人计划\n正文内容\n")
+                with open(os.path.join(plans_dir, "s_rank_goal.md"), "w", encoding="utf-8") as f:
+                    f.write("# 无后缀也识别为计划\n正文\n")
+                # 同名旧路径应被新目录覆盖不重复；不同名旧路径仍兼容收录
+                with open(os.path.join(docs_dir, "my_training_plan.md"), "w", encoding="utf-8") as f:
+                    f.write("# 旧目录同名计划\n不应覆盖新目录\n")
+                with open(os.path.join(docs_dir, "legacy_plan.md"), "w", encoding="utf-8") as f:
+                    f.write("# 旧目录兼容计划\n兼容内容\n")
+
+                dashboard_server.PLANS_DIR = plans_dir
+                dashboard_server.DOCS_DIR = docs_dir
+                engine = dashboard_server.DashboardEngine()
+                res = engine.get_plans()
+                by_id = {p["id"]: p for p in res.get("plans", [])}
+
+                self.assertIn("my_training_plan", by_id)
+                self.assertEqual(by_id["my_training_plan"]["rel_path"], "data/plans/my_training_plan.md")
+                self.assertEqual(by_id["my_training_plan"]["title"], "新目录个人计划")
+                self.assertEqual(by_id["my_training_plan"]["kind"], "plan")
+
+                self.assertIn("s_rank_goal", by_id)
+                self.assertEqual(by_id["s_rank_goal"]["rel_path"], "data/plans/s_rank_goal.md")
+                self.assertEqual(by_id["s_rank_goal"]["kind"], "plan")
+
+                self.assertIn("legacy_plan", by_id)
+                self.assertEqual(by_id["legacy_plan"]["rel_path"], "docs/legacy_plan.md")
+                self.assertEqual(by_id["legacy_plan"]["kind"], "plan")
+
+                # 确保同名文件未重复出现
+                ids = [p["id"] for p in res.get("plans", [])]
+                self.assertEqual(ids.count("my_training_plan"), 1)
+            finally:
+                dashboard_server.PLANS_DIR = orig_plans_dir
+                dashboard_server.DOCS_DIR = orig_docs_dir
 
     def test_dashboard_full_data_char_records_sorted(self) -> None:
         import dashboard_server

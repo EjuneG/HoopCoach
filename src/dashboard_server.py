@@ -59,6 +59,7 @@ HEADS_DIR = os.path.join(DATA_DIR, "hoopgirls", "heads")
 EQUIP_ICONS_DIR = os.path.join(DATA_DIR, "hoopgirls", "equipment_icons")
 DASHBOARD_DIR = os.path.join(BASE_DIR, "dashboard")
 DASHBOARD_DATA_DIR = os.path.join(DASHBOARD_DIR, "data")
+PLANS_DIR = os.path.join(DATA_DIR, "plans")
 DOCS_DIR = os.path.join(BASE_DIR, "docs")
 
 DETAILED_RUNS_FILE = os.path.join(RUNS_DIR, "detailed_runs.json")
@@ -1182,29 +1183,43 @@ class DashboardEngine:
         }
 
     def get_plans(self) -> dict:
-        """扫描 docs/*_plan.md 与 docs/*_guide.md，汇总个人养成计划与攻略文档。"""
+        """扫描 data/plans/*.md（兼容旧路径 docs/*_plan.md）与 docs/*_guide.md，汇总个人养成计划与攻略文档。"""
         items: list[dict] = []
-        candidates_set = set()
+        # (path, rel_path, is_plan) 按优先级收集：data/plans/*.md > docs/*_plan.md > docs/*_guide.md
+        candidates: list[tuple[str, str, bool]] = []
+        seen_slugs: set[str] = set()
+
+        def _add_candidate(path: str, rel_prefix: str, is_plan: bool) -> None:
+            fname = os.path.basename(path)
+            slug = os.path.splitext(fname)[0]
+            if slug in seen_slugs:
+                return
+            seen_slugs.add(slug)
+            candidates.append((path, f"{rel_prefix}/{fname}", is_plan))
+
+        if os.path.isdir(PLANS_DIR):
+            for p in sorted(glob.glob(os.path.join(PLANS_DIR, "*.md"))):
+                _add_candidate(p, "data/plans", True)
         if os.path.isdir(DOCS_DIR):
-            candidates_set |= set(glob.glob(os.path.join(DOCS_DIR, "*_plan.md")))
-            candidates_set |= set(glob.glob(os.path.join(DOCS_DIR, "*_guide.md")))
+            for p in sorted(glob.glob(os.path.join(DOCS_DIR, "*_plan.md"))):
+                _add_candidate(p, "docs", True)
+            for p in sorted(glob.glob(os.path.join(DOCS_DIR, "*_guide.md"))):
+                _add_candidate(p, "docs", False)
         # 若当前 docs 目录未包含 quickstart_guide.md，则依次兜底检查程序自带的 docs/ 或 packaging/
-        has_quickstart = any(os.path.basename(p) == "quickstart_guide.md" for p in candidates_set)
-        if not has_quickstart:
+        if "quickstart_guide" not in seen_slugs:
             for fallback_qs in (
                 os.path.join(BASE_DIR, "docs", "quickstart_guide.md"),
                 os.path.join(BASE_DIR, "packaging", "quickstart_guide.md"),
             ):
                 if os.path.isfile(fallback_qs):
-                    candidates_set.add(fallback_qs)
+                    _add_candidate(fallback_qs, "docs", False)
                     break
-        if not candidates_set:
+        if not candidates:
             return {"generated_at": time.strftime("%Y-%m-%d %H:%M:%S"), "plans": items}
 
         char_db = self.chars
         head_map = self.head_map
-        candidates = sorted(candidates_set)
-        for path in candidates:
+        for path, rel_path, is_plan in candidates:
             fname = os.path.basename(path)
             slug = os.path.splitext(fname)[0]
             try:
@@ -1226,7 +1241,6 @@ class DashboardEngine:
                         k, v = line.split(":", 1)
                         meta[k.strip().lower()] = v.strip()
 
-            is_plan = slug.endswith("_plan")
             tag = meta.get("plan_tag") or ("养成计划" if is_plan else "专题攻略")
             status = meta.get("plan_status") or ("进行中" if is_plan else "常驻参考")
             summary = meta.get("plan_summary") or ""
@@ -1257,7 +1271,7 @@ class DashboardEngine:
             items.append({
                 "id": slug,
                 "filename": fname,
-                "rel_path": f"docs/{fname}",
+                "rel_path": rel_path,
                 "kind": "plan" if is_plan else "guide",
                 "title": title,
                 "tag": tag,

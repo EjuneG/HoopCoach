@@ -84,7 +84,9 @@ class TestUpdaterUnit(unittest.TestCase):
         self.assertTrue(updater.is_protected_relpath("config/hud_config.json"))
         self.assertTrue(updater.is_protected_relpath("config/local_paths.json"))
         self.assertTrue(updater.is_protected_relpath("data/runs/detailed_runs.json"))
+        self.assertTrue(updater.is_protected_relpath("data/plans/my_training_plan.md"))
         self.assertTrue(bootstrap.is_protected_relpath("data/runs/archive/run1.json"))
+        self.assertTrue(bootstrap.is_protected_relpath("data/plans/my_training_plan.md"))
         self.assertFalse(updater.is_protected_relpath("config/app_meta.json"))
         self.assertFalse(updater.is_protected_relpath("src/win_launcher.py"))
 
