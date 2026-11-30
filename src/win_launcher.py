@@ -430,6 +430,11 @@ class LQSNCoachDesktopApp:
         self._tab_frames: dict[str, tk.Frame] = {}
         self._tab_buttons: dict[str, tk.Button] = {}
         self._mode_buttons: dict[str, tk.Button] = {}
+        self._skill_mode_buttons: dict[str, tk.Button] = {}
+        self._hud_cfg_mtime: float = (
+            os.path.getmtime(lc.HUD_CONFIG_FILE) if os.path.exists(lc.HUD_CONFIG_FILE) else 0.0
+        )
+        self._last_cfg_sync_mono: float = 0.0
         self._wrap_labels: list[tuple[tk.Label, int]] = []
         self._status_dot_lbl: Optional[tk.Label] = None
         self._btn_update_settings: Optional[tk.Button] = None
@@ -480,6 +485,9 @@ class LQSNCoachDesktopApp:
         self.var_diegetic_mode = tk.StringVar(
             value="diegetic" if bool(self.hud_cfg.get("diegetic_mode", True)) else "compact"
         )
+        self.var_skill_mode = tk.StringVar(
+            value="combat" if str(self.hud_cfg.get("skill_mode", "score")).strip().lower() == "combat" else "score"
+        )
         self.var_hud_hint = tk.StringVar(value="")
         init_strat_lbl = next(
             (lbl for k, lbl in STRATEGY_OPTIONS if k == self.strategy_name),
@@ -527,6 +535,7 @@ class LQSNCoachDesktopApp:
         self.hud.on_diegetic_changed_cb = self._on_hud_diegetic_synced
         self.var_diegetic_mode.set("diegetic" if self.hud.diegetic_mode else "compact")
         self._sync_mode_segment_styles()
+        self._sync_skill_mode_segment_styles()
         self._refresh_hud_hint_text()
         self._apply_initial_window_geometry()
 
@@ -1072,6 +1081,47 @@ class LQSNCoachDesktopApp:
                     activeforeground=THEME["ink"],
                     font=self._font(9),
                 )
+
+    def _select_skill_mode(self, mode_val: str) -> None:
+        norm = "combat" if str(mode_val).strip().lower() == "combat" else "score"
+        if self.var_skill_mode.get() == norm:
+            return
+        self.var_skill_mode.set(norm)
+        self._on_skill_mode_changed()
+
+    def _sync_skill_mode_segment_styles(self) -> None:
+        cur = self.var_skill_mode.get()
+        for val, btn in self._skill_mode_buttons.items():
+            if val == cur:
+                btn.configure(
+                    bg=THEME["seg_active_bg"],
+                    fg=THEME["seg_active_fg"],
+                    activebackground=THEME["blue_deep"],
+                    activeforeground="#FFFFFF",
+                    font=self._font(9, bold=True),
+                )
+            else:
+                btn.configure(
+                    bg=THEME["well"],
+                    fg=THEME["text_secondary"],
+                    activebackground=THEME["well_hover"],
+                    activeforeground=THEME["ink"],
+                    font=self._font(9),
+                )
+
+    def _on_skill_mode_changed(self) -> None:
+        norm = "combat" if str(self.var_skill_mode.get()).strip().lower() == "combat" else "score"
+        self.hud_cfg["skill_mode"] = norm
+        self.hud_cfg = lc.save_hud_config(self.hud_cfg)
+        if os.path.exists(lc.HUD_CONFIG_FILE):
+            try:
+                self._hud_cfg_mtime = os.path.getmtime(lc.HUD_CONFIG_FILE)
+            except OSError:
+                pass
+        self._sync_skill_mode_segment_styles()
+        if hasattr(self, "hud") and self.hud:
+            self.hud.set_hud_config(self.hud_cfg, state=(self.mirror.state if self.mirror else None))
+        self._render_current_state(force=True)
 
     def _refresh_recs_summary(self) -> None:
         total = len(self.var_recs)
@@ -1624,6 +1674,45 @@ class LQSNCoachDesktopApp:
         cb_fbonus.bind("<<ComboboxSelected>>", self._on_focus_changed)
         self._guard_combobox_wheel(cb_fbonus)
         self.cb_focus_bonus = cb_fbonus
+
+        # 选技模式两段胶囊切换（评分优先 / 实战优先，实时落盘并热刷新 HUD）
+        row_skill_mode = tk.Frame(c2, bg=THEME["surface"])
+        row_skill_mode.pack(fill="x", pady=(0, 10))
+        tk.Label(
+            row_skill_mode,
+            text="选技模式",
+            bg=THEME["surface"],
+            fg=THEME["text_secondary"],
+            font=self._font(9, bold=True),
+            width=9,
+            anchor="w",
+        ).pack(side="left")
+        sm_track = tk.Frame(
+            row_skill_mode,
+            bg=THEME["well"],
+            highlightbackground=THEME["ink"],
+            highlightthickness=2,
+            padx=3,
+            pady=3,
+        )
+        sm_track.pack(side="left")
+        for val, lbl in (("score", "🏆 评分优先"), ("combat", "⚔️ 实战优先")):
+            smb = tk.Button(
+                sm_track,
+                text=lbl,
+                command=lambda v=val: self._select_skill_mode(v),
+                bg=THEME["well"],
+                fg=THEME["text_secondary"],
+                relief="flat",
+                bd=0,
+                highlightthickness=0,
+                font=self._font(9),
+                padx=10,
+                pady=3,
+                cursor="hand2",
+            )
+            smb.pack(side="left")
+            self._skill_mode_buttons[val] = smb
 
         # 模块开关摘要桥接条（点击直达第二页）
         mod_bridge = tk.Frame(c2, bg=THEME["surface"])
@@ -2872,10 +2961,36 @@ class LQSNCoachDesktopApp:
     # 实时日志增量轮询与 HUD 渲染调度
     # ------------------------------------------------------------------
 
+    def _sync_external_hud_config_if_changed(self) -> None:
+        now_m = time.monotonic()
+        if (now_m - self._last_cfg_sync_mono) < 0.8:
+            return
+        self._last_cfg_sync_mono = now_m
+        if not os.path.exists(lc.HUD_CONFIG_FILE):
+            return
+        try:
+            cur_mt = os.path.getmtime(lc.HUD_CONFIG_FILE)
+        except OSError:
+            return
+        if cur_mt == self._hud_cfg_mtime:
+            return
+        self._hud_cfg_mtime = cur_mt
+        new_cfg = lc.load_hud_config()
+        old_sm = str(self.hud_cfg.get("skill_mode", "score")).strip().lower()
+        new_sm = str(new_cfg.get("skill_mode", "score")).strip().lower()
+        self.hud_cfg = new_cfg
+        if new_sm != old_sm or self.var_skill_mode.get() != new_sm:
+            self.var_skill_mode.set("combat" if new_sm == "combat" else "score")
+            self._sync_skill_mode_segment_styles()
+            if hasattr(self, "hud") and self.hud:
+                self.hud.set_hud_config(self.hud_cfg, state=(self.mirror.state if self.mirror else None))
+            self._render_current_state(force=True)
+
     def _poll_log_tick(self) -> None:
         if self._closing:
             return
         try:
+            self._sync_external_hud_config_if_changed()
             if self.mirror is None:
                 if self.log_dir and os.path.isdir(self.log_dir) and glob.glob(os.path.join(self.log_dir, "*.txt")):
                     self._start_attach_latest_async()
@@ -3020,6 +3135,7 @@ class LQSNCoachDesktopApp:
             self.strategy_name,
             (self.hud_cfg.get("focus") or {}).get("stat"),
             (self.hud_cfg.get("focus") or {}).get("bonus"),
+            str(self.hud_cfg.get("skill_mode", "score")),
         )
         sig = (mode, data_sig)
         sig_str = repr(sig)
@@ -3079,11 +3195,13 @@ class LQSNCoachDesktopApp:
         if mode in ("skill", "skill_choice") and skill_choices:
             try:
                 pool = self._get_note_pool()
+                sk_mode = "combat" if str(self.hud_cfg.get("skill_mode", "score")).strip().lower() == "combat" else "score"
                 evals = evaluate_skill_choices(
                     int(state.get("main_char_id") or 0),
                     list(skill_choices or []),
                     set(state.get("learned_skills") or ()),
                     note_pool=(pool if pool else None),
+                    skill_mode=sk_mode,
                 )
                 if evals:
                     self.hud.render_skill_choice(state, evals)

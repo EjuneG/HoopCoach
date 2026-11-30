@@ -342,6 +342,22 @@ html, body {
   background: var(--gold);
 }
 
+.nav-attention-dot,
+.sub-attention-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--gold);
+  box-shadow: 0 0 0 2px var(--gold-soft);
+  flex-shrink: 0;
+  display: inline-block;
+}
+
+.sub-attention-dot {
+  margin-left: 5px;
+  vertical-align: middle;
+}
+
 .topbar-actions {
   display: flex;
   align-items: center;
@@ -1561,10 +1577,8 @@ details.fold-block summary:hover {
 /* ---------- 视图 3：实盘笔记 & 配装 ---------- */
 .char-banner {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
+  flex-direction: column;
+  gap: 8px;
   background: var(--surface-2);
   border: var(--subcard-border);
   border-radius: 12px;
@@ -1572,10 +1586,95 @@ details.fold-block summary:hover {
   margin-bottom: 16px;
 }
 
+.char-banner-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  width: 100%;
+}
+
 .char-banner-left {
   display: flex;
   align-items: center;
   gap: 12px;
+  min-width: 0;
+  flex: 1 1 360px;
+}
+
+.char-banner-meta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.offense-profile-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+  font-size: 12px;
+}
+
+.offense-hint {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.offense-hint-good {
+  color: var(--green);
+}
+
+.offense-hint-avoid {
+  color: var(--red);
+}
+
+.offense-hint-sep {
+  color: var(--text-dim);
+  opacity: 0.65;
+}
+
+.char-banner-top-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.char-banner-note {
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+  line-height: 1.45;
+}
+
+.skill-mode-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.skill-mode-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-dim);
+}
+
+.skill-mode-msg {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+@media (max-width: 760px) {
+  .char-banner-top-right {
+    justify-content: flex-start;
+  }
 }
 
 .planner-grid {
@@ -3392,25 +3491,32 @@ details.fold-block summary:hover {
   gap: 6px;
 }
 
-/* ---------- 笔记三桶新鲜度灯 & 视觉识图条 ---------- */
+/* ---------- 笔记 & 器材统一极简资产工具条 ---------- */
+.asset-sync-toolbar,
 .note-visual-toolbar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 9px 12px;
+  padding: 8px 12px;
   margin-bottom: 12px;
   border-radius: var(--radius-sm);
   background: var(--surface-2);
   border: 1.5px solid var(--border);
 }
 
+.asset-status-group,
 .note-bucket-lights {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 7px;
+}
+
+.asset-pill-sub {
+  font-weight: 600;
+  opacity: 0.9;
 }
 
 .note-bucket-pill {
@@ -3442,11 +3548,52 @@ details.fold-block summary:hover {
   color: var(--gold-text);
 }
 
+.asset-action-group,
 .note-visual-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 7px;
+}
+
+.action-btn-ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-muted);
+}
+
+.action-btn-ghost:hover {
+  background: var(--surface);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.action-btn.is-active-toggle {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+}
+
+.equip-picker-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  margin-top: -4px;
+  margin-bottom: 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  border: 1.5px solid var(--border);
+}
+
+.equip-picker-submit-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
 }
 
 /* ---------- 多端加密漫游极简折叠卡（默认收起） ---------- */

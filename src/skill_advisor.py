@@ -148,6 +148,460 @@ def get_skill_entry(skill_id: int) -> dict[str, Any] | None:
 
 
 _POS_CODE_TO_CN = {"PG": "控卫", "SG": "分卫", "SF": "小前", "PF": "大前", "C": "中锋"}
+VALID_SKILL_MODES = ("score", "combat")
+
+_STANCE_ZONE_CN = {"near": "近框", "mid": "中距", "far": "远距"}
+_STANCE_SKILL_HINT = {"near": "近框擅长", "mid": "中投好手/大师", "far": "远投擅长"}
+_SHOT_ACTION_CN = {
+    "dunk": "扣篮",
+    "layup": "上篮",
+    "mid_shot": "中投",
+    "three": "三分",
+    "drive": "突破",
+}
+
+# 74 场本地实机 PVP / 协会赛回放校准表（覆盖特殊起手站位与终结出手结构）
+_REPLAY_CALIBRATED_PROFILES: dict[int, dict[str, Any]] = {
+    # 1001 澪奈：中距起手 84.2%，纯扣篮+上篮冲筐锋线
+    1001: {
+        "stance_weights": {"near": 0.40, "mid": 0.95, "far": 0.05},
+        "shot_weights": {"dunk": 1.00, "layup": 0.70, "mid_shot": 0.35, "three": 0.05, "drive": 0.45},
+        "archetype_label": "内线扣篮",
+        "stance_label": "中距起手",
+    },
+    # 1002 龙宫寺：站位均衡（近32.7%/中40.4%/远26.9%），中投31.0%+三分27.5%双核+上篮27.5%次级
+    1002: {
+        "stance_weights": {"near": 0.55, "mid": 0.85, "far": 0.65},
+        "shot_weights": {"dunk": 0.30, "layup": 0.55, "mid_shot": 0.92, "three": 0.92, "drive": 0.30},
+        "archetype_label": "外线投射",
+        "stance_label": "均衡站位",
+    },
+    # 1004 和泉：三分线外起手突破控卫（远距 40.5%）
+    1004: {
+        "stance_weights": {"near": 0.08, "mid": 0.80, "far": 0.88},
+        "shot_weights": {"dunk": 0.10, "layup": 0.78, "mid_shot": 0.50, "three": 0.45, "drive": 0.98},
+        "archetype_label": "外线突破",
+        "stance_label": "外线起手",
+    },
+    # 1005 亚理纱：纯 C 近框常驻（59.4%）
+    1005: {
+        "stance_weights": {"near": 0.92, "mid": 0.55, "far": 0.05},
+        "shot_weights": {"dunk": 0.85, "layup": 0.85, "mid_shot": 0.20, "three": 0.05, "drive": 0.20},
+        "archetype_label": "禁区篮板",
+        "stance_label": "篮下禁区",
+    },
+    # 1007 闪堂：中距起手 76.6%（中投好手场均3.14次），上篮81.5%+扣篮13.8%+专属突破瞬雷
+    1007: {
+        "stance_weights": {"near": 0.40, "mid": 0.96, "far": 0.06},
+        "shot_weights": {"dunk": 0.55, "layup": 1.00, "mid_shot": 0.15, "three": 0.05, "drive": 0.92},
+        "archetype_label": "突破上篮",
+        "stance_label": "中距起手",
+    },
+    # 1009 克拉丽丝：远距起手控卫（56.2%）
+    1009: {
+        "stance_weights": {"near": 0.05, "mid": 0.65, "far": 0.92},
+        "shot_weights": {"dunk": 0.08, "layup": 0.55, "mid_shot": 0.60, "three": 0.60, "drive": 0.80},
+        "archetype_label": "外线控场",
+        "stance_label": "外线起手",
+    },
+    # 1011 羽田：外线三分核心（远距 65.0%，三分 77.4%）
+    1011: {
+        "stance_weights": {"near": 0.05, "mid": 0.55, "far": 0.98},
+        "shot_weights": {"dunk": 0.05, "layup": 0.20, "mid_shot": 0.55, "three": 1.00, "drive": 0.40},
+        "archetype_label": "外线三分",
+        "stance_label": "外线起手",
+    },
+    # 1012 望月：中投核心（中距 74.4%，中投 68.8%）
+    1012: {
+        "stance_weights": {"near": 0.15, "mid": 0.96, "far": 0.30},
+        "shot_weights": {"dunk": 0.20, "layup": 0.40, "mid_shot": 1.00, "three": 0.25, "drive": 0.45},
+        "archetype_label": "中投核心",
+        "stance_label": "中距起手",
+    },
+    # 1013 百目鬼：中投核心（中距 75.7%，中投 68.2%）
+    1013: {
+        "stance_weights": {"near": 0.18, "mid": 0.96, "far": 0.28},
+        "shot_weights": {"dunk": 0.25, "layup": 0.42, "mid_shot": 1.00, "three": 0.22, "drive": 0.40},
+        "archetype_label": "中投核心",
+        "stance_label": "中距起手",
+    },
+    # 1019 名雪：外线控卫（远距 57.1%）
+    1019: {
+        "stance_weights": {"near": 0.05, "mid": 0.65, "far": 0.92},
+        "shot_weights": {"dunk": 0.08, "layup": 0.50, "mid_shot": 0.60, "three": 0.58, "drive": 0.72},
+        "archetype_label": "外线控场",
+        "stance_label": "外线起手",
+    },
+    # 1020 佐久间：中距起手 77.5%（中投大师1.60/好手1.33），扣54.8%+上33.3% / 中投11.5%次级 / 三分0.5%空转
+    1020: {
+        "stance_weights": {"near": 0.45, "mid": 0.95, "far": 0.05},
+        "shot_weights": {"dunk": 1.00, "layup": 0.65, "mid_shot": 0.45, "three": 0.05, "drive": 0.35},
+        "archetype_label": "内线扣篮",
+        "stance_label": "中距起手",
+    },
+    # 1021 千圣：纯 C 近框常驻（68.5%）
+    1021: {
+        "stance_weights": {"near": 0.96, "mid": 0.52, "far": 0.05},
+        "shot_weights": {"dunk": 0.85, "layup": 0.85, "mid_shot": 0.20, "three": 0.05, "drive": 0.20},
+        "archetype_label": "禁区篮板",
+        "stance_label": "篮下禁区",
+    },
+    # 1029 羽濑川：中距起手 90.7% 上篮锋线
+    1029: {
+        "stance_weights": {"near": 0.35, "mid": 0.96, "far": 0.05},
+        "shot_weights": {"dunk": 0.55, "layup": 1.00, "mid_shot": 0.35, "three": 0.05, "drive": 0.65},
+        "archetype_label": "突破上篮",
+        "stance_label": "中距起手",
+    },
+    # 1030 真崎：三分线外起手突破控卫（远距 43.0%，远投擅长场均1.65次，近框0.00次）
+    1030: {
+        "stance_weights": {"near": 0.05, "mid": 0.80, "far": 0.90},
+        "shot_weights": {"dunk": 0.10, "layup": 0.70, "mid_shot": 0.55, "three": 0.45, "drive": 1.00},
+        "archetype_label": "外线突破",
+        "stance_label": "外线起手",
+    },
+    # 1033 卧云：远距突破中投分卫（远距 45.7%）
+    1033: {
+        "stance_weights": {"near": 0.08, "mid": 0.82, "far": 0.88},
+        "shot_weights": {"dunk": 0.10, "layup": 0.45, "mid_shot": 0.92, "three": 0.60, "drive": 0.92},
+        "archetype_label": "突破中投",
+        "stance_label": "外线起手",
+    },
+    # 1037 野上：空间重炮 PF（远距 43.1%，三分 54.8% + 中投 31.0%）
+    1037: {
+        "stance_weights": {"near": 0.15, "mid": 0.72, "far": 0.90},
+        "shot_weights": {"dunk": 0.15, "layup": 0.25, "mid_shot": 0.82, "three": 0.96, "drive": 0.20},
+        "archetype_label": "外线三分",
+        "stance_label": "外线起手",
+    },
+    # 1046 希雅：禁区双塔 C（近距 58.2%）
+    1046: {
+        "stance_weights": {"near": 0.92, "mid": 0.65, "far": 0.05},
+        "shot_weights": {"dunk": 0.85, "layup": 0.85, "mid_shot": 0.40, "three": 0.05, "drive": 0.25},
+        "archetype_label": "禁区双塔",
+        "stance_label": "篮下禁区",
+    },
+}
+
+_OFFENSE_PROFILE_CACHE: dict[int, dict[str, Any]] = {}
+
+
+def normalize_skill_mode(mode: Any) -> str:
+    """规范化选技模式（仅接受 'score' | 'combat'，缺省或非法值回落 'score'）。"""
+    m = str(mode or "").strip().lower()
+    return m if m in VALID_SKILL_MODES else "score"
+
+
+def _clamp01(v: float) -> float:
+    return round(max(0.0, min(1.0, float(v))), 2)
+
+
+def _extract_char_skill_texts(char_obj: dict[str, Any]) -> tuple[str, str]:
+    """提取角色绝技描述与专属被动描述文本。"""
+    ult_parts: list[str] = []
+    ult = char_obj.get("ultimate_skill") or {}
+    if isinstance(ult, dict):
+        if ult.get("name"):
+            ult_parts.append(str(ult["name"]))
+        if ult.get("desc"):
+            ult_parts.append(str(ult["desc"]))
+        for lv in ult.get("levels") or ():
+            if isinstance(lv, dict) and lv.get("desc"):
+                ult_parts.append(str(lv["desc"]))
+                break
+
+    ext_parts: list[str] = []
+    for ext in char_obj.get("extra_skill_details") or ():
+        if not isinstance(ext, dict):
+            continue
+        if ext.get("name"):
+            ext_parts.append(str(ext["name"]))
+        if ext.get("desc"):
+            ext_parts.append(str(ext["desc"]))
+        for lv in ext.get("levels") or ():
+            if isinstance(lv, dict) and lv.get("desc"):
+                ext_parts.append(str(lv["desc"]))
+                break
+
+    return " ".join(ult_parts), " ".join(ext_parts)
+
+
+def _extract_main_pos(char_obj: dict[str, Any]) -> str:
+    best_pos = str(char_obj.get("best_pos") or "").upper()
+    for code in ("C", "PF", "SF", "SG", "PG"):
+        if re.search(rf"\b{code}\b", best_pos):
+            return code
+    pos_suit = char_obj.get("position_suit") or {}
+    if isinstance(pos_suit, dict):
+        for grade in ("S", "A", "B"):
+            for code in ("C", "PF", "SF", "SG", "PG"):
+                if str(pos_suit.get(code) or "").strip().upper() == grade:
+                    return code
+    return ""
+
+
+def _build_offense_hints(
+    stance_weights: dict[str, float],
+    shot_weights: dict[str, float],
+    archetype_label: str,
+    stance_label: str,
+) -> tuple[list[str], list[str]]:
+    """生成前端/HUD 友好的 2~3 条高优提示与 1~2 条慎选提示。"""
+    prefer: list[str] = []
+    avoid: list[str] = []
+
+    sorted_shots = sorted(shot_weights.items(), key=lambda kv: (-kv[1], kv[0]))
+    for act, w in sorted_shots:
+        if w >= 0.75 and len(prefer) < 2:
+            prefer.append(_SHOT_ACTION_CN[act])
+
+    sorted_zones = sorted(stance_weights.items(), key=lambda kv: (-kv[1], kv[0]))
+    for z, w in sorted_zones:
+        if w >= 0.80 and len(prefer) < 3:
+            hint = _STANCE_SKILL_HINT[z]
+            if hint not in prefer:
+                prefer.append(hint)
+                break
+
+    if not prefer:
+        prefer.append(archetype_label)
+
+    # 慎选：优先放空转最严重的出手动作 + 空转站位技
+    low_shots = [act for act, w in sorted(shot_weights.items(), key=lambda kv: (kv[1], kv[0])) if w < 0.22]
+    low_zones = [z for z, w in sorted(stance_weights.items(), key=lambda kv: (kv[1], kv[0])) if w < 0.22]
+    if low_shots:
+        avoid.append(_SHOT_ACTION_CN[low_shots[0]])
+    if low_zones:
+        z_hint = _STANCE_SKILL_HINT[low_zones[0]].split("/")[0]
+        if z_hint not in avoid:
+            avoid.append(z_hint)
+    if len(avoid) < 2 and len(low_shots) > 1:
+        avoid.append(_SHOT_ACTION_CN[low_shots[1]])
+
+    return prefer[:3], avoid[:2]
+
+
+def get_char_offense_profile(char_id: int) -> dict[str, Any]:
+    """
+    推导球员双维进攻画像（起手站位权重 + 终结出手权重 + 前端友好标签）。
+    - 纯静态 4 信号自动推导（potential_6d、recommend_train、ultimate_skill、extra_skill_details + 位置），
+      覆盖全游 49 位角色及未来新角色，零网络/回放依赖；
+    - 对 74 场实机回放已验真角色叠加精准校准表；
+    - 未知角色或 NPC 返回中性兜底画像（不触发误杀错配）。
+    """
+    try:
+        cid = int(char_id)
+    except (TypeError, ValueError):
+        cid = 0
+
+    cached = _OFFENSE_PROFILE_CACHE.get(cid)
+    if cached is not None:
+        return {
+            **cached,
+            "stance_weights": dict(cached["stance_weights"]),
+            "shot_weights": dict(cached["shot_weights"]),
+            "prefer_hints": list(cached["prefer_hints"]),
+            "avoid_hints": list(cached["avoid_hints"]),
+        }
+
+    neutral_default = {
+        "char_id": cid,
+        "known_char": False,
+        "is_neutral": True,
+        "calibrated": False,
+        "main_pos": "",
+        "stance_weights": {"near": 0.50, "mid": 0.50, "far": 0.50},
+        "shot_weights": {"dunk": 0.50, "layup": 0.50, "mid_shot": 0.50, "three": 0.50, "drive": 0.50},
+        "archetype_label": "全能均衡",
+        "stance_label": "均衡站位",
+        "prefer_hints": ["泛用高阶技"],
+        "avoid_hints": [],
+    }
+
+    char_obj = _load_chars_by_id().get(cid)
+    if not char_obj:
+        return neutral_default
+
+    roles = [str(r).strip() for r in (char_obj.get("role_type") or ()) if str(r).strip()]
+    if "陪练NPC" in roles or cid == 10001:
+        npc_prof = dict(neutral_default)
+        npc_prof["known_char"] = True
+        _OFFENSE_PROFILE_CACHE[cid] = npc_prof
+        return dict(npc_prof)
+
+    main_pos = _extract_main_pos(char_obj)
+    p6 = char_obj.get("potential_6d") or {}
+    shoot = int(p6.get("投射") or 0)
+    jump = int(p6.get("弹跳") or 0)
+    ctrl = int(p6.get("运控") or 0)
+    diff = shoot - jump
+    rec_attrs = {str(a).strip() for a in (char_obj.get("recommend_train") or ()) if str(a).strip()}
+    ult_text, ext_text = _extract_char_skill_texts(char_obj)
+    skill_text = f"{ult_text} {ext_text}"
+
+    # 1) 校准表直出（74 场实机铁证）
+    if cid in _REPLAY_CALIBRATED_PROFILES:
+        cal = _REPLAY_CALIBRATED_PROFILES[cid]
+        stance_w = {k: _clamp01(v) for k, v in cal["stance_weights"].items()}
+        shot_w = {k: _clamp01(v) for k, v in cal["shot_weights"].items()}
+        arch_label = cal["archetype_label"]
+        stance_label = cal["stance_label"]
+        prefer_hints, avoid_hints = _build_offense_hints(stance_w, shot_w, arch_label, stance_label)
+        res = {
+            "char_id": cid,
+            "known_char": True,
+            "is_neutral": False,
+            "calibrated": True,
+            "main_pos": main_pos,
+            "stance_weights": stance_w,
+            "shot_weights": shot_w,
+            "archetype_label": arch_label,
+            "stance_label": stance_label,
+            "prefer_hints": prefer_hints,
+            "avoid_hints": avoid_hints,
+        }
+        _OFFENSE_PROFILE_CACHE[cid] = res
+        return {
+            **res,
+            "stance_weights": dict(stance_w),
+            "shot_weights": dict(shot_w),
+            "prefer_hints": list(prefer_hints),
+            "avoid_hints": list(avoid_hints),
+        }
+
+    # 2) 4 信号自动推导（通用覆盖所有其余角色与未来新角色）
+    ult_drive = "在三分线外发起突破" in ult_text or "发起突破" in ult_text or ("突破" in ult_text and "降低" not in ult_text)
+    ult_three = (
+        ("三分线外投篮" in ult_text)
+        or ("三分线内一步发动后撤" in ult_text)
+        or (("三分" in ult_text) and ("三分线外发起突破" not in ult_text) and ("降低" not in ult_text))
+    )
+    ult_mid = ("在中距离投篮" in ult_text) or ("中投" in ult_text and "降低" not in ult_text)
+    ult_dunk = "发起扣篮" in ult_text or "扣篮命中" in ult_text
+    ult_layup = "发起上篮" in ult_text or "上篮或扣篮" in ult_text
+
+    # 基础位置模板
+    if main_pos == "C":
+        if ult_three or (diff > 10 and "投射" in rec_attrs):
+            stance_w = {"near": 0.45, "mid": 0.72, "far": 0.85}
+            shot_w = {"dunk": 0.35, "layup": 0.40, "mid_shot": 0.70, "three": 0.92, "drive": 0.20}
+            arch_label, stance_label = "空间内线", "外线起手"
+        else:
+            stance_w = {"near": 0.90, "mid": 0.58, "far": 0.05}
+            shot_w = {"dunk": 0.85, "layup": 0.85, "mid_shot": 0.22, "three": 0.05, "drive": 0.20}
+            arch_label, stance_label = "禁区双塔", "篮下禁区"
+    elif main_pos == "PF":
+        if ult_three or ult_mid or (diff > 10 and "投射" in rec_attrs):
+            stance_w = {"near": 0.40, "mid": 0.86, "far": 0.70 if ult_three else 0.45}
+            shot_w = {
+                "dunk": 0.32,
+                "layup": 0.45,
+                "mid_shot": 0.90,
+                "three": 0.88 if ult_three else 0.55,
+                "drive": 0.28,
+            }
+            arch_label = "空间投射" if ult_three else "中投大前"
+            stance_label = "外线起手" if ult_three else "中距起手"
+        else:
+            stance_w = {"near": 0.48, "mid": 0.90, "far": 0.06}
+            shot_w = {"dunk": 0.92, "layup": 0.78, "mid_shot": 0.32, "three": 0.05, "drive": 0.35}
+            arch_label, stance_label = "内线冲筐", "中距起手"
+    elif main_pos == "SF":
+        if ult_three:
+            stance_w = {"near": 0.10, "mid": 0.65, "far": 0.92}
+            shot_w = {"dunk": 0.15, "layup": 0.35, "mid_shot": 0.65, "three": 0.95, "drive": 0.35}
+            arch_label, stance_label = "外线三分", "外线起手"
+        elif ult_mid or diff > 20 or "投射" in rec_attrs:
+            stance_w = {"near": 0.20, "mid": 0.94, "far": 0.35}
+            shot_w = {"dunk": 0.25, "layup": 0.45, "mid_shot": 0.94, "three": 0.45, "drive": 0.45}
+            arch_label, stance_label = "中投锋线", "中距起手"
+        else:
+            stance_w = {"near": 0.38, "mid": 0.92, "far": 0.10}
+            shot_w = {"dunk": 0.82, "layup": 0.86, "mid_shot": 0.32, "three": 0.08, "drive": 0.55}
+            arch_label, stance_label = "锋线冲筐", "中距起手"
+    elif main_pos == "SG":
+        if ult_three:
+            stance_w = {"near": 0.08, "mid": 0.60, "far": 0.95}
+            shot_w = {"dunk": 0.10, "layup": 0.25, "mid_shot": 0.60, "three": 0.96, "drive": 0.40}
+            arch_label, stance_label = "外线三分", "外线起手"
+        elif ult_mid or (diff >= 60 and not ult_layup):
+            stance_w = {"near": 0.10, "mid": 0.94, "far": 0.50}
+            shot_w = {"dunk": 0.10, "layup": 0.30, "mid_shot": 0.96, "three": 0.62, "drive": 0.40}
+            arch_label, stance_label = "中投射手", "中距起手"
+        elif ult_layup or diff <= -20 or ("弹跳" in rec_attrs and "投射" not in rec_attrs):
+            stance_w = {"near": 0.32, "mid": 0.94, "far": 0.15}
+            shot_w = {"dunk": 0.55, "layup": 0.94, "mid_shot": 0.35, "three": 0.12, "drive": 0.78}
+            arch_label, stance_label = "突破上篮", "中距起手"
+        else:
+            stance_w = {"near": 0.12, "mid": 0.80, "far": 0.78}
+            shot_w = {"dunk": 0.18, "layup": 0.50, "mid_shot": 0.78, "three": 0.75, "drive": 0.65}
+            arch_label, stance_label = "外线分卫", "外线起手"
+    else:  # PG or fallback
+        if ult_three:
+            stance_w = {"near": 0.06, "mid": 0.62, "far": 0.95}
+            shot_w = {"dunk": 0.06, "layup": 0.32, "mid_shot": 0.62, "three": 0.96, "drive": 0.60}
+            arch_label, stance_label = "外线三分", "外线起手"
+        elif ult_mid:
+            stance_w = {"near": 0.08, "mid": 0.92, "far": 0.58}
+            shot_w = {"dunk": 0.08, "layup": 0.42, "mid_shot": 0.94, "three": 0.52, "drive": 0.68}
+            arch_label, stance_label = "中投控卫", "中距起手"
+        elif ult_drive or ctrl >= 200:
+            stance_w = {"near": 0.08, "mid": 0.80, "far": 0.86}
+            shot_w = {"dunk": 0.10, "layup": 0.70, "mid_shot": 0.55, "three": 0.48, "drive": 0.94}
+            arch_label, stance_label = "外线突破", "外线起手"
+        else:
+            stance_w = {"near": 0.10, "mid": 0.76, "far": 0.82}
+            shot_w = {"dunk": 0.12, "layup": 0.55, "mid_shot": 0.62, "three": 0.55, "drive": 0.75}
+            arch_label, stance_label = "外线控场", "外线起手"
+
+    # 3) 专属被动与绝技细化微调（不推翻主结构，仅精修自身进攻倾向；排除给接球队友/全队加buff的被动）
+    ext_self_only = not any(k in ext_text for k in ("接球队友", "接球者", "该队友", "我方任意队友"))
+    if ult_dunk or (ext_self_only and "扣篮" in ext_text and "降低" not in ext_text):
+        shot_w["dunk"] = max(shot_w["dunk"], 0.92)
+        if main_pos in ("PF", "SF"):
+            arch_label = "内线扣篮"
+    if ult_layup or (ext_self_only and "上篮" in ext_text and "降低" not in ext_text):
+        shot_w["layup"] = max(shot_w["layup"], 0.90)
+    if ext_self_only and "中投" in ext_text and "降低" not in ext_text:
+        shot_w["mid_shot"] = max(shot_w["mid_shot"], 0.90)
+        stance_w["mid"] = max(stance_w["mid"], 0.88)
+    if ext_self_only and "三分" in ext_text and "降低" not in ext_text and "防守属性" not in ext_text:
+        shot_w["three"] = max(shot_w["three"], 0.88)
+        stance_w["far"] = max(stance_w["far"], 0.82)
+    if ext_self_only and "突破" in ext_text and "降低" not in ext_text:
+        shot_w["drive"] = max(shot_w["drive"], 0.86)
+    if "在三分线外发起突破" in skill_text:
+        stance_w["far"] = max(stance_w["far"], 0.86)
+        stance_label = "外线起手"
+    if "从中距离起跳" in skill_text or "在中距离发起上篮" in skill_text:
+        stance_w["mid"] = max(stance_w["mid"], 0.92)
+        stance_label = "中距起手"
+
+    stance_w = {k: _clamp01(v) for k, v in stance_w.items()}
+    shot_w = {k: _clamp01(v) for k, v in shot_w.items()}
+    prefer_hints, avoid_hints = _build_offense_hints(stance_w, shot_w, arch_label, stance_label)
+
+    res = {
+        "char_id": cid,
+        "known_char": True,
+        "is_neutral": False,
+        "calibrated": False,
+        "main_pos": main_pos,
+        "stance_weights": stance_w,
+        "shot_weights": shot_w,
+        "archetype_label": arch_label,
+        "stance_label": stance_label,
+        "prefer_hints": prefer_hints,
+        "avoid_hints": avoid_hints,
+    }
+    _OFFENSE_PROFILE_CACHE[cid] = res
+    return {
+        **res,
+        "stance_weights": dict(stance_w),
+        "shot_weights": dict(shot_w),
+        "prefer_hints": list(prefer_hints),
+        "avoid_hints": list(avoid_hints),
+    }
 
 
 def get_char_role_tags(char_id: int) -> set[str]:
@@ -272,17 +726,106 @@ def _is_role_matched(role_tag: str, char_roles: set[str]) -> bool:
     return bool(tag_parts & (char_roles - {"通用"}))
 
 
+def _evaluate_offense_fit(
+    entry: dict[str, Any],
+    offense_profile: dict[str, Any],
+    skill_mode: str,
+) -> tuple[str, float, float, str, float]:
+    """
+    计算单张技能卡在双维进攻画像（起手站位 + 出手动作）上的契合度。
+    返回: (offense_fit, offense_delta, role_bonus_penalty, short_note, bonus_pos_scale)
+    """
+    if not offense_profile or offense_profile.get("is_neutral"):
+        return "neutral", 0.0, 0.0, "", 1.0
+
+    domain = str(entry.get("skill_trigger_domain") or "").strip()
+    if domain not in ("stance_zone", "shot_action"):
+        return "neutral", 0.0, 0.0, "", 1.0
+
+    stance_zone = str(entry.get("stance_zone") or "").strip()
+    shot_actions = [str(a).strip() for a in (entry.get("shot_actions") or ()) if str(a).strip()]
+    stance_w = offense_profile.get("stance_weights") or {}
+    shot_w = offense_profile.get("shot_weights") or {}
+
+    zone_val = float(stance_w.get(stance_zone, 0.5)) if stance_zone else None
+    best_act = ""
+    act_val = None
+    if shot_actions:
+        best_act = max(shot_actions, key=lambda a: float(shot_w.get(a, 0.5)))
+        act_val = float(shot_w.get(best_act, 0.5))
+
+    if act_val is not None and zone_val is not None:
+        fit_val = 0.7 * act_val + 0.3 * zone_val
+    elif act_val is not None:
+        fit_val = act_val
+    elif zone_val is not None:
+        fit_val = zone_val
+    else:
+        return "neutral", 0.0, 0.0, "", 1.0
+
+    is_combat = skill_mode == "combat"
+    is_stance_primary = domain == "stance_zone"
+    zone_cn = _STANCE_ZONE_CN.get(stance_zone, "")
+    act_cn = _SHOT_ACTION_CN.get(best_act, "")
+
+    if fit_val >= 0.75:
+        offense_fit = "core"
+        if is_combat:
+            delta = 14.0 + (fit_val - 0.75) * 8.0  # +14.0 ~ +16.0
+        else:
+            delta = 8.0 + (fit_val - 0.75) * 8.0  # +8.0 ~ +10.0
+        note = f"{zone_cn}起手核心" if is_stance_primary else f"契合{act_cn}"
+        return offense_fit, round(delta, 2), 0.0, note, 1.0
+
+    if fit_val >= 0.35:
+        offense_fit = "secondary"
+        if is_combat:
+            delta = 1.5 + (fit_val - 0.35) * 3.0  # +1.5 ~ +2.7
+        else:
+            delta = 1.0 + (fit_val - 0.35) * 5.0  # +1.0 ~ +3.0
+        note = f"{zone_cn}次级站位" if is_stance_primary else f"{act_cn}次级可用"
+        return offense_fit, round(delta, 2), 0.0, note, 1.0
+
+    if fit_val < 0.25:
+        offense_fit = "mismatch"
+        if is_stance_primary:
+            if stance_zone == "far":
+                note = "外线空转慎选" if is_combat else "射程偏外·冲分"
+            elif stance_zone == "near":
+                note = "篮下空转慎选" if is_combat else "射程偏内·冲分"
+            else:
+                note = "站位空转慎选" if is_combat else "站位错配·冲分"
+        else:
+            if best_act == "three":
+                note = "外线空转慎选" if is_combat else "射程偏外·冲分"
+            elif best_act in ("dunk", "layup"):
+                note = "篮下空转慎选" if is_combat else "射程偏内·冲分"
+            else:
+                note = "出手空转慎选" if is_combat else "出手错配·冲分"
+        if is_combat:
+            return offense_fit, -28.0, 8.0, note, 0.0
+        return offense_fit, -9.0, 0.0, note, 0.4
+
+    # 0.25 <= fit_val < 0.35：偏低但未到完全空转（如龙宫寺扣篮 0.30）
+    delta = -4.0 if is_combat else -2.0
+    note = f"{act_cn}偏弱" if act_cn else (f"{zone_cn}偏少" if zone_cn else "")
+    return "neutral", delta, 0.0, note, 0.6
+
+
 def _score_single_card(
     slot_idx: int,
     card: dict[str, Any],
     char_profile: dict[str, Any],
     learned_set: set[int],
     note_pool: list | dict | None,
+    offense_profile: dict[str, Any] | None = None,
+    skill_mode: str = "score",
 ) -> dict[str, Any]:
     skill_id = int(card.get("skill_id") or card.get("id") or 0)
     note_id = int(card.get("note_id") or 0)
     skill_lib_type = int(card.get("skill_lib_type") or 0)
     char_roles: set[str] = char_profile["roles"]
+    mode = normalize_skill_mode(skill_mode)
 
     entry = get_skill_entry(skill_id)
     is_unknown = entry is None
@@ -329,6 +872,7 @@ def _score_single_card(
     role_match = duty_match and pos_match
 
     base = RARITY_BASE_SCORE.get(rarity, 55.0)
+    offense_fit = "neutral"
 
     if is_learned:
         priority_tier = 0
@@ -368,10 +912,27 @@ def _score_single_card(
             role_bonus = 8.0
             parts = ["通用泛用"]
 
+        offense_fit, offense_delta, role_pen, fit_note, bonus_pos_scale = _evaluate_offense_fit(
+            entry or {},
+            offense_profile or {},
+            mode,
+        )
+        # 2026-12-01 76 场实战回放校准：非得分手（纯组织/防守/篮板）携带得分手进攻技不会空转，
+        # 但触发频次仅 0.20~0.94 次/场，远低于本职核心金技（1.7~6.1 次/场）；
+        # 故仅折减非得分手的正向进攻加分与位置进攻加成，保持「跨品质金压白照常拿、同品质本职稳压得分技」，
+        # 同时保留完整的负向错配惩罚以避开空转远投/扣篮。
+        if char_profile.get("known_char") and ("得分手" not in char_roles) and offense_delta > 0.0:
+            offense_delta = round(offense_delta * 0.35, 2)
+            bonus_pos_scale = round(bonus_pos_scale * 0.4, 2)
+        if role_pen > 0.0:
+            role_bonus = max(0.0, role_bonus - role_pen)
+
         synergy_bonus = 0.0
         if bonus_positions and (set(bonus_positions) & set(char_profile.get("primary_positions") or ())):
-            synergy_bonus += 5.0
-            parts.append("位置额外加成")
+            pos_add = round(5.0 * bonus_pos_scale, 2)
+            synergy_bonus += pos_add
+            if pos_add >= 3.0:
+                parts.append("位置额外加成")
         if pref_style and char_profile.get("style") == pref_style:
             synergy_bonus += 3.5
             parts.append(f"契合{pref_style}流")
@@ -380,7 +941,10 @@ def _score_single_card(
 
         upgrade_overwrite_adj = -14.0 if upgrades_learned else 0.0
         practical_bonus = SKILL_PRACTICAL_BONUS.get(skill_name, 0.0)
-        score = base + role_bonus + synergy_bonus + practical_bonus + upgrade_overwrite_adj
+        score = base + role_bonus + synergy_bonus + offense_delta + practical_bonus + upgrade_overwrite_adj
+
+        if fit_note:
+            parts.insert(0, fit_note)
 
         if rarity in ("彩", "金"):
             parts.append(f"{rarity}级核心")
@@ -412,6 +976,8 @@ def _score_single_card(
         "has_note_discount": False,
         "note_star": note_star,
         "is_unknown": is_unknown,
+        "offense_fit": offense_fit,
+        "skill_mode": mode,
         "reason": reason,
         "_priority_tier": priority_tier,
     }
@@ -459,19 +1025,31 @@ def evaluate_skill_choices(
     skill_list: list[dict],
     learned_skills: set[int] | list[int] = (),
     note_pool: list | dict | None = None,
+    skill_mode: str = "score",
 ) -> list[dict]:
     """
     评估选技能左中右候选卡，按实机 UI 展示顺序 (slot_idx=0..N-1) 返回完整评分、排名、短角标与样式 key。
-    若存在未知技能（品质未确认，可能导致左中右排序与实机不一致），标记 slot_uncertain=True。
+    - skill_mode: "score"（🏆 评分优先 · 默认）| "combat"（⚔️ 实战优先）
+    - 若存在未知技能（品质未确认，可能导致左中右排序与实机不一致），标记 slot_uncertain=True。
     """
     if not skill_list:
         return []
+    mode = normalize_skill_mode(skill_mode)
     char_profile = _get_char_profile(char_id)
+    offense_profile = get_char_offense_profile(char_id)
     learned_set = _normalize_learned_set(learned_skills)
     ui_cards = sort_skill_choices_for_ui(skill_list)
 
     results = [
-        _score_single_card(idx, card or {}, char_profile, learned_set, note_pool)
+        _score_single_card(
+            idx,
+            card or {},
+            char_profile,
+            learned_set,
+            note_pool,
+            offense_profile=offense_profile,
+            skill_mode=mode,
+        )
         for idx, card in enumerate(ui_cards)
     ]
     slot_uncertain = any(r["is_unknown"] for r in results) and len(results) > 1
@@ -483,6 +1061,7 @@ def evaluate_skill_choices(
     for rank_idx, item in enumerate(ordered, start=1):
         item["rank"] = rank_idx
         item["slot_uncertain"] = slot_uncertain
+        is_mismatch = item.get("offense_fit") == "mismatch"
         if item["is_learned"]:
             item["style_key"] = "dup"
             item["badge_text"] = "♻️ 已学上位" if item.get("is_superseded") else "♻️ 已学重复"
@@ -493,8 +1072,15 @@ def evaluate_skill_choices(
             item["style_key"] = "unknown"
             item["badge_text"] = "🔍 未收录"
         elif rank_idx == 1:
-            item["style_key"] = "best"
-            item["badge_text"] = "👑 契合首选"
+            if is_mismatch and mode == "combat":
+                item["style_key"] = "mismatch"
+                item["badge_text"] = "⚠️ 错配兜底"
+            else:
+                item["style_key"] = "best"
+                item["badge_text"] = "👑 契合首选"
+        elif is_mismatch and mode == "combat":
+            item["style_key"] = "mismatch"
+            item["badge_text"] = "⚠️ 错配慎选"
         elif rank_idx == 2:
             item["style_key"] = "second"
             item["badge_text"] = "🥈 备选"

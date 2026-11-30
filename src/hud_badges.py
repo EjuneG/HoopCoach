@@ -68,6 +68,13 @@ ACCENT_PALETTES = {
         "#FFFFFF",
         "#9F1239",
     ),
+    "mismatch": (
+        (245 / 255.0, 158 / 255.0, 11 / 255.0),  # #F59E0B 暖琥珀提示（区分硬性空转红 warn）
+        (217 / 255.0, 119 / 255.0, 6 / 255.0),   # #D97706 深琥珀
+        HUD_INK_STROKE_RGBA,
+        "#FFFFFF",
+        "#92400E",
+    ),
     "dup": (
         (108 / 255.0, 125 / 255.0, 156 / 255.0),  # #6C7D9C 辅助灰蓝
         (67 / 255.0, 83 / 255.0, 112 / 255.0),    # #435370 次级墨蓝
@@ -1419,6 +1426,15 @@ def build_badges_for_mode(
         if not show_skill:
             return [], ""
         sk_evals = last_skill_evals or []
+        sk_mode_raw = (
+            (sk_evals[0].get("skill_mode") if sk_evals and isinstance(sk_evals[0], dict) else None)
+            or (hud_config.get("skill_mode") if isinstance(hud_config, dict) else None)
+            or "score"
+        )
+        sk_mode = "combat" if str(sk_mode_raw).strip().lower() == "combat" else "score"
+        mode_tag = "⚔️实战" if sk_mode == "combat" else "🏆评分"
+        mode_color = "#E03A12" if sk_mode == "combat" else "#1B5BFF"
+
         slot_uncertain = any(bool(x.get("slot_uncertain") or x.get("is_unknown")) for x in sk_evals)
         if not slot_uncertain:
             sk_opts = anc.get("skill_choice_screen", {}).get("options", {})
@@ -1428,6 +1444,8 @@ def build_badges_for_mode(
                 if not sc:
                     continue
                 st_key = item.get("style_key") or "second"
+                if st_key == "second" and sk_mode == "combat" and item.get("offense_fit") == "mismatch":
+                    st_key = "mismatch"
                 if not show_sec and st_key == "second":
                     continue
                 btxt = strip_markup_to_clean_text(item.get("badge_text") or "")
@@ -1452,7 +1470,7 @@ def build_badges_for_mode(
             sb_cfg = anc.get("skill_choice_screen", {}).get("stats_bar") or {"rx": 0.500, "ry": 0.858}
             specs.append({
                 "left": "当前六维",
-                "right": stats_markup,
+                "right": f"<span foreground='{mode_color}'>{mode_tag}</span>｜{stats_markup}",
                 "rx": float(sb_cfg.get("rx", 0.500)),
                 "ry": float(sb_cfg.get("ry", 0.858)),
                 "anchor": "bottom_center",
@@ -1471,18 +1489,18 @@ def build_badges_for_mode(
             if known_ranked:
                 k0 = known_ranked[0]
                 trough_line = (
-                    f"选技({role_str})｜已知优选：【{k0['skill_name']}】· "
+                    f"{mode_tag}·选技({role_str})｜已知优选：【{k0['skill_name']}】· "
                     f"{strip_markup_to_clean_text(k0.get('reason', ''))[:16]}（含未收录卡免贴错位）"
                 )
             else:
-                trough_line = f"选技({role_str})｜含未收录技能，请按卡面[{role_str}/通用]与品质选"
+                trough_line = f"{mode_tag}·选技({role_str})｜含未收录技能，请按卡面[{role_str}/通用]与品质选"
         elif top_sk:
             trough_line = (
-                f"选技({role_str})｜首选：{top_sk['skill_name']} · "
+                f"{mode_tag}·选技({role_str})｜首选：{top_sk['skill_name']} · "
                 f"{strip_markup_to_clean_text(top_sk.get('reason', ''))[:24]}"
             )
         else:
-            trough_line = f"选技({role_str})｜识别比对中"
+            trough_line = f"{mode_tag}·选技({role_str})｜识别比对中"
 
     elif mode == "match_ready":
         main_a = anc.get("main_screen", {})

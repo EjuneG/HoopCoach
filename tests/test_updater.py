@@ -549,11 +549,11 @@ class TestUpdaterEndToEnd(unittest.TestCase):
 
         boot_imports, boot_subs = _collect_imports(ast.parse(boot_src))
 
-        # 始终内建于 Python 解释器或 Linux 专属可选模块
+        # 始终内建于 Python 解释器、Linux 专属或纯可选加速模块（均有纯 Pillow/WinRT 兜底）
         ignore = {
             "__future__", "argparse", "atexit", "cairo", "collections", "dataclasses",
-            "datetime", "decision_bridge", "faulthandler", "gi", "io", "json", "os",
-            "shutil", "src", "sys", "time", "traceback", "typing",
+            "datetime", "decision_bridge", "faulthandler", "gi", "io", "json", "numpy",
+            "os", "rapidocr_onnxruntime", "shutil", "src", "sys", "time", "traceback", "typing",
         }
         local_mods = {os.path.splitext(os.path.basename(p))[0] for p in build_update_bundle.PATCH_SRC_FILES}
 

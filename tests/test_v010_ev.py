@@ -105,7 +105,7 @@ class TestV010EVCore(unittest.TestCase):
         self.assertEqual((ev101, g101), (ev106, g106))
 
         # calc_gashapon_dynamic_ev 读取 strategy 权重而非硬编码
-        st = _make_base_state()
+        st = _make_base_state(exp_round=25, round_no=16)
         custom_strat = json.loads(json.dumps(self.strategy))
         custom_strat["_focus_override"] = (None, 1.0)
         custom_strat["weights"]["stat_base_value"]["101"] = 1.50
@@ -768,6 +768,200 @@ class TestV010EVCore(unittest.TestCase):
         for mid in (1171, 1172, 1173):
             self.assertIn(mid, lc.STORE_ITEM_CATALOG)
             self.assertEqual(lc.STORE_ITEM_CATALOG[mid]["cat"], "teammate")
+
+    def test_17_exact_blind_sunday_minigame_ev_and_hell_full_auto(self):
+        """验证周日盲盒街机精确 3 选 1 分布期望（45/30/25 权重）及特级全维 gid=4 保持 100% 满额计价。"""
+        st_w4 = _make_base_state(exp_round=27, round_no=20, ps=100, gold=200)
+        st_w4["round_type"] = 2
+        st_w4["weekend_day"] = 1
+        st_w4["props"] = {k: 900 for k in range(101, 107)}
+
+        # 1) 特级/地狱全维 (gid=4) 实机解锁跳过后稳定拿满全六维各 +25 (合计 +150)，不打 0.88 折
+        ev_sp, name_sp, _ = lc.calc_minigame_dynamic_ev(4, 150, 0, st_w4, self.strategy)
+        self.assertAlmostEqual(ev_sp, 150.0, delta=0.5)
+        self.assertIn("特级", name_sp)
+
+        # 2) 全未折半时，精确 3 选 1 期望：60*(0.45^3) + 70*(0.75^3-0.45^3) + 100*(1-0.75^3) + 3.2 = 89.6
+        blind_all_under = lc.estimate_blind_sunday_minigame_ev(st_w4, self.strategy, disc_active=False)
+        self.assertAlmostEqual(blind_all_under, 89.6, delta=0.2)
+
+        # 3) 半数维度 >=1200 折半时，精确 3 选 1 应显著高于 6 维简单平均，且不虚高至“3 台全困难”
+        st_mix = _make_base_state(exp_round=27, round_no=20, ps=100, gold=200)
+        st_mix["props"] = {101: 1400, 102: 1400, 103: 1400, 104: 800, 105: 800, 106: 800}
+        blind_mix = lc.estimate_blind_sunday_minigame_ev(st_mix, self.strategy, disc_active=True)
+        naive_avg = (
+            0.50 * sum(lc.calc_minigame_dynamic_ev(g, 50, 0, st_mix, self.strategy)[0] for g in (3, 9, 12, 21, 33, 36)) / 6.0
+            + 0.50 * sum(lc.calc_minigame_dynamic_ev(g, 40, 0, st_mix, self.strategy)[0] for g in (2, 8, 11, 20, 32, 35)) / 6.0
+            + 3.2
+        )
+        self.assertGreater(blind_mix, naive_avg + 8.0)
+        self.assertLess(blind_mix, 85.0)
+
+    def test_18_sunday_heavy_work_pre_potion_cap_truncation(self):
+        """
+        回归验证：第 2~6 周周日点完重打工即切下周一刷新商店，实操只能「先买药(受 ps_cap 截断) ➔ 再重打工(-25体)」；
+        仅第 1 周 (store_persists_after_sun=True) 允许「周日先重打工(-25体) ➔ 下周一再去未刷新商店买药」。
+        """
+        base_sels = {
+            17: {"sel_id": 17, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
+            19: {"sel_id": 19, "status": 1, "ps_cost": 0, "base_gold": 60, "tips_gold": 20, "total_gold": 80},
+            20: {"sel_id": 20, "status": 1, "ps_cost": -25, "base_gold": 110, "tips_gold": 30, "total_gold": 140},
+            6: {"sel_id": 6, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
+            13: {"sel_id": 13, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
+            14: {"sel_id": 14, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
+        }
+
+        # 1) W2 周日 (ER=14, R12) ps=91/130 gold=107 + 苦味饮料(60金+80体-10属)：
+        #    真实路径 91 -> 130(溢41) -> 105，不得按错序 91 -> 66 -> 130 虚高 +20 EV
+        st_w2_sun = _make_base_state(exp_round=14, round_no=12, ps=91, gold=107)
+        st_w2_sun["round_type"] = 2
+        st_w2_sun["weekend_day"] = 2
+        st_w2_sun["store_items"] = [{"id": 1201, "num": 1, "price": 60}]
+        st_w2_sun["weekend_selections"] = dict(base_sels)
+        st_w2_sun["weekend_teammates"] = {20: 1}
+        wk_w2_sun = lc.evaluate_weekend_and_shop(st_w2_sun, self.strategy)
+        ev_wh_w2 = wk_w2_sun["act_ev_map"][(8, 20)]["total_ev"]
+        ev_rest_w2 = wk_w2_sun["act_ev_map"][(1, 14)]["total_ev"]
+        self.assertLess(ev_wh_w2, 98.0, f"W2 周日苦味+重打工不得按终态130虚高，实际: {wk_w2_sun['act_ev_map'][(8, 20)]}")
+        self.assertLess(ev_wh_w2 - ev_rest_w2, 8.0)
+
+        # 2) W2 周日高体 + 苦味饮料：先喝药会被 130 上限截断、扣 10 属性，完全亏本，绝不推荐先买苦味饮料；
+        #    ps=122 时重打工终态 97 >= safe_ps_floor+8(96)，应直接裸重打工且不含苦味饮料；
+        #    ps=120 时因不再误买苦味饮料虚增终态体力，普通非急招重打工(终态95<96)会被正确拦截
+        st_w2_hi = lc.clone_state_snapshot(st_w2_sun)
+        st_w2_hi["ps"] = 122
+        wk_w2_hi = lc.evaluate_weekend_and_shop(st_w2_hi, self.strategy)
+        self.assertIn((8, 20), wk_w2_hi["act_ev_map"])
+        self.assertNotIn("苦味饮料", wk_w2_hi["act_ev_map"][(8, 20)]["compact"])
+        st_w2_hi_120 = lc.clone_state_snapshot(st_w2_sun)
+        st_w2_hi_120["ps"] = 120
+        wk_w2_hi_120 = lc.evaluate_weekend_and_shop(st_w2_hi_120, self.strategy)
+        self.assertNotIn((8, 20), wk_w2_hi_120["act_ev_map"])
+
+        # 3) W1 周日 (ER=7, R7) 商店跨周一不刷新：同样 ps=91/130 + 苦味饮料，应选择「先重打工 ➔ 下周一🛒苦味饮料」，
+        #    避开 41 体溢出，因此终态体力可达 130 且重打工 EV 显著高于 W2 同条件
+        st_w1_sun = lc.clone_state_snapshot(st_w2_sun)
+        st_w1_sun["exp_round"] = 7
+        st_w1_sun["round"] = 7
+        wk_w1_sun = lc.evaluate_weekend_and_shop(st_w1_sun, self.strategy)
+        wh_w1 = wk_w1_sun["act_ev_map"][(8, 20)]
+        self.assertIn("下周一🛒苦味饮料", wh_w1["compact"])
+        # 第 1 周虽因 R10 集训 +30 体导致高体边际略低于第 2 周，但凭「先打工➔下周一再买药」避开 41 体溢出，总 EV 仍显著高于第 2 周
+        self.assertGreater(wh_w1["total_ev"], ev_wh_w2 + 5.0)
+
+        # 4) W2 周六前瞻「周日急招重打工」：ps=120/130 抽 0 耗体扭蛋后周日仍为 120 体，
+        #    周日先买苦味饮料会严重溢出，前瞻路线不得把苦味饮料硬塞进周日急招重打工
+        st_w2_sat = _make_base_state(exp_round=13, round_no=11, ps=120, gold=180)
+        st_w2_sat["round_type"] = 2
+        st_w2_sat["weekend_day"] = 1
+        st_w2_sat["store_items"] = [{"id": 1201, "num": 1, "price": 60}]
+        st_w2_sat["gashapon_list"] = [{"idx": 1, "cfg_id": 114, "price": 120, "mates": 0}]
+        sels_urg = dict(base_sels)
+        sels_urg[20] = {"sel_id": 20, "status": 4, "ps_cost": -25, "base_gold": 220, "tips_gold": 30, "total_gold": 250}
+        st_w2_sat["weekend_selections"] = sels_urg
+        wk_w2_sat = lc.evaluate_weekend_and_shop(st_w2_sat, self.strategy)
+        sat_gasha_compact = wk_w2_sat["act_ev_map"][(6, 17)]["compact"]
+        self.assertIn("急招重打工", sat_gasha_compact)
+        self.assertNotIn("苦味饮料", sat_gasha_compact)
+
+    # ------------------------------------------------------------------
+    # 19. 扭蛋 #3 (全属性增加++, +10×6=60, 无省体Buff) 不得虚高反超 #97 (延迟满足, 80金 5天后+13×6=78)
+    # ------------------------------------------------------------------
+    def test_19_gasha_97_strictly_beats_cid3_after_removing_fake_buff(self):
+        # 场景 A：毕业硬件前期全 200 低维，队友权重自动归 0，#3 应为 60，#97 应为 78
+        st_early = _make_base_state(exp_round=6, round_no=5, ps=90, gold=180)
+        st_early["props"] = {k: 200 for k in range(101, 107)}
+        ev3_e, tag3_e, _ = lc.calc_gashapon_dynamic_ev(3, 100, 0, st_early, strategy=self.strategy)
+        ev97_e, tag97_e, _ = lc.calc_gashapon_dynamic_ev(97, 80, 0, st_early, strategy=self.strategy)
+        self.assertAlmostEqual(ev3_e, 60.0, delta=0.2)
+        self.assertAlmostEqual(ev97_e, 78.0, delta=0.2)
+        self.assertGreater(ev97_e, ev3_e + 15.0)
+        self.assertIn("全维+60", tag3_e)
+
+        # 场景 B：复现 R35 周日 101=1190 其余 5 维 >=1200 的折半边界场景（毕业硬件队友分自动归 0）
+        st_r35 = _make_base_state(exp_round=35, round_no=22, ps=106, gold=180)
+        st_r35["props"] = {101: 1190, 102: 1556, 103: 1240, 104: 1523, 105: 1306, 106: 1224}
+        st_r35["prop_max"] = {k: 2000 for k in range(101, 107)}
+        ev3_l, tag3_l, _ = lc.calc_gashapon_dynamic_ev(3, 100, 0, st_r35, strategy=self.strategy)
+        ev97_l, tag97_l, _ = lc.calc_gashapon_dynamic_ev(97, 80, 0, st_r35, strategy=self.strategy)
+        self.assertAlmostEqual(ev3_l, 35.0, delta=0.2)
+        self.assertAlmostEqual(ev97_l, 36.0, delta=0.2)
+        self.assertGreater(ev97_l, ev3_l)
+        self.assertIn("(实+35)", tag3_l)
+        self.assertIn("(实+36)", tag97_l)
+
+    # ------------------------------------------------------------------
+    # 20. auto 队友属性权重自适应（毕业归0 / 开荒保留）& 彩扭蛋 vs 街机同属性严格同口径
+    # ------------------------------------------------------------------
+    def test_20_auto_teammate_weight_and_gasha_vs_minigame_parity(self):
+        # 1) 毕业冲分号（prop_max 总和 >=9200）：队友属性微调自动归 0，且 W2 / W3 / W5 同为 +100 弹跳时
+        #    彩扭蛋 #114 (120金) 与街机困难 #9 (100金) 毛 EV 严格相等（不再有 +4 或 +26 虚高）
+        for er, rno in ((13, 8), (20, 13), (34, 21)):
+            st_grad = _make_base_state(exp_round=er, round_no=rno, ps=90, gold=200)
+            st_grad["props"] = {k: 500 for k in range(101, 107)}
+            self.assertEqual(lc.get_teammate_stat_weight(st_grad, self.strategy), 0.0)
+            ev_gasha, _, _ = lc.calc_gashapon_dynamic_ev(114, 120, 0, st_grad, strategy=self.strategy)
+            ev_mg, _, _ = lc.calc_minigame_dynamic_ev(9, 100, 0, st_grad, strategy=self.strategy)
+            self.assertAlmostEqual(ev_gasha, ev_mg, delta=0.1, msg=f"ER={er} 毕业态彩蛋与街机应同EV: {ev_gasha} vs {ev_mg}")
+
+        # 2) 未通关开荒新手号（prop_max 总和 <=7800 且低属性）：队友属性权重自动为 1.0，彩扭蛋保留 +4 EV 过关微调
+        st_newbie = _make_base_state(exp_round=27, round_no=18, ps=90, gold=200)
+        st_newbie["props"] = {k: 450 for k in range(101, 107)}
+        st_newbie["prop_max"] = {k: 1200 for k in range(101, 107)}
+        self.assertEqual(lc.get_teammate_stat_weight(st_newbie, self.strategy), 1.0)
+        ev_gasha_nb, _, _ = lc.calc_gashapon_dynamic_ev(114, 120, 0, st_newbie, strategy=self.strategy)
+        ev_mg_nb, _, _ = lc.calc_minigame_dynamic_ev(9, 100, 0, st_newbie, strategy=self.strategy)
+        self.assertAlmostEqual(ev_gasha_nb - ev_mg_nb, 4.0, delta=0.1)
+
+    # ------------------------------------------------------------------
+    # 21. 商店器材手册 (+5/+10/+15) 离散 +13 台阶校准与防空转误推
+    # ------------------------------------------------------------------
+    def test_21_shop_bond_manual_discrete_step_calibration(self):
+        # 1) 典型开局 (25/40/40/38 + 哨子 0)：+5 全员省 0 训应被跳过，+10 省 4 训应为必买
+        st_r01 = _make_base_state(exp_round=1, round_no=1, ps=130, gold=135)
+        st_r01["supactor_trammel"] = {11004: 0, 32003: 25, 16004: 40, 35002: 40, 31001: 38}
+        st_r01["store_items"] = [
+            {"id": 1113, "price": 80, "num": 1},
+            {"id": 1111, "price": 100, "num": 1},
+        ]
+        b5 = lc.calc_shop_bond_item_ev(1113, 80, st_r01, strategy=self.strategy)
+        b10 = lc.calc_shop_bond_item_ev(1111, 100, st_r01, strategy=self.strategy)
+        self.assertEqual(b5["saved_clicks"], 0)
+        self.assertLess(b5["ev"], 20.0)
+        self.assertEqual(b10["saved_clicks"], 4)
+        self.assertGreater(b10["ev"], 100.0)
+
+        adv5 = lc.eval_shop_bond_buy_advice(1113, 80, st_r01, strategy=self.strategy)
+        adv10 = lc.eval_shop_bond_buy_advice(1111, 100, st_r01, strategy=self.strategy)
+        self.assertFalse(adv5["recommend"])
+        self.assertTrue(adv10["recommend"])
+        self.assertEqual(adv10["level"], "必买")
+
+        # 仅有 1113 时，平日/HUD/顶栏均不该弹出推荐
+        st_only5 = dict(st_r01)
+        st_only5["store_items"] = [{"id": 1113, "price": 80, "num": 1}]
+        self.assertNotIn("器材手册", lc.format_weekday_shop_tip(st_only5, []))
+        self.assertFalse(any("器材手册" in line for line in lc.format_weekday_hud_tips(st_only5, [])))
+
+        # 2) 真卡线神局 (95/82/69)：+5 实省 3 训，应精准触发推荐
+        st_clutch = _make_base_state(exp_round=10, round_no=7, ps=100, gold=180)
+        st_clutch["supactor_trammel"] = {11004: 50, 32003: 95, 16004: 82, 35002: 69, 31001: 40}
+        adv5_clutch = lc.eval_shop_bond_buy_advice(1113, 80, st_clutch, strategy=self.strategy)
+        self.assertEqual(adv5_clutch["b_info"]["saved_clicks"], 3)
+        self.assertTrue(adv5_clutch["recommend"])
+        self.assertEqual(adv5_clutch["level"], "必买")
+
+        # 3) 单哨跨 70 但 4 张暴击卡已全满：80 金换 ~10 EV 亏本，严禁绕过性价比强推
+        st_w_only = _make_base_state(exp_round=10, round_no=7, ps=100, gold=180)
+        st_w_only["supactor_trammel"] = {11004: 65, 32003: 100, 16004: 100, 35002: 100, 31001: 100}
+        adv_w_only = lc.eval_shop_bond_buy_advice(1113, 80, st_w_only, strategy=self.strategy)
+        self.assertIn("哨➔70", adv_w_only["b_info"]["tag"])
+        self.assertFalse(adv_w_only["recommend"])
+
+        # 4) 650 金任务未达标期间，平日自动暂缓推荐手册
+        st_gt = dict(st_r01)
+        st_gt["active_gold_task"] = {"status": 1, "target": 650, "deadline_round": 31}
+        self.assertFalse(lc.eval_shop_bond_buy_advice(1111, 100, st_gt, strategy=self.strategy)["recommend"])
 
 
 if __name__ == "__main__":

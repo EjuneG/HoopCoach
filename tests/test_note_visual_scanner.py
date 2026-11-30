@@ -13,6 +13,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -828,10 +829,11 @@ class TestFourIronLawsAndThreeLayerMerge(unittest.TestCase):
             with open(pool_file, "w", encoding="utf-8") as f:
                 json.dump(init_pool, f, ensure_ascii=False)
 
-            # Day 1 第一次 friend 桶完整核销：
+            # 单次无断层 friend 桶完整核销立即生效：
             # - 换卡好友 换成 1030(630分) -> 立即更新
             # - 灰卡好友 以当日已借灰卡出现 -> 保留并清零 missed_sweep_days
-            # - 失踪好友 / 双栖大佬 未见 -> 仅记 Day 1 (grace_marked)，绝不单次误删！
+            # - 失踪好友（仅 friend 桶）未见 -> 立即移入 soft_archived_borrowed，不再保留过时项！
+            # - 双栖大佬 未见 -> 立即剥离 "friend"，仍保留 ["guild"] 留在 borrowed_notes 中！
             # - 协会纯佬 -> 纯 guild 桶，完全不受 friend 核销影响！
             r_day1_a = na.merge_visual_note_scan(
                 [
@@ -845,48 +847,14 @@ class TestFourIronLawsAndThreeLayerMerge(unittest.TestCase):
             )
             self.assertTrue(r_day1_a["ok"])
             self.assertIn("b_swap", r_day1_a["removed"])
-            self.assertEqual(r_day1_a["soft_archived"], [])
-            self.assertIn("b_friend_only", r_day1_a["grace_marked"])
-            self.assertIn("b_dual", r_day1_a["grace_marked"])
+            self.assertIn("b_friend_only", r_day1_a["soft_archived"])
+            self.assertEqual(r_day1_a["grace_marked"], [])
 
-            p1 = na.load_note_pool(pool_file)
-            self.assertNotIn("b_swap", p1["borrowed_notes"])
-            self.assertTrue(any(n["friend"] == "换卡好友" and n["actor_id"] == 1030 for n in p1["borrowed_notes"].values()))
-            self.assertEqual(p1["borrowed_notes"]["b_gray"]["missed_sweep_days"], [])
-            self.assertTrue(p1["borrowed_notes"]["b_gray"]["borrowed_today"])
-            self.assertEqual(p1["borrowed_notes"]["b_friend_only"]["missed_sweep_days"], ["2026-11-29"])
-            self.assertIn("b_guild_only", p1["borrowed_notes"])
-            self.assertEqual(p1["borrowed_notes"]["b_guild_only"].get("missed_sweep_days", []), [])
-
-            # Day 1 同一天第二次完整核销：仍只有 1 个日期，绝不误删！
-            r_day1_b = na.merge_visual_note_scan(
-                [
-                    {"actor_id": 1030, "score": 630, "friend": "换卡好友", "borrow_sources": ["friend"]},
-                    {"actor_id": 1021, "score": 605, "friend": "灰卡好友", "borrow_sources": ["friend"], "borrowed_today": True},
-                ],
-                bucket="friend",
-                authoritative_sweep=True,
-                sweep_date="2026-11-29",
-                pool_file=pool_file,
-            )
-            self.assertEqual(r_day1_b["soft_archived"], [])
-
-            # Day 2 (跨日 2026-11-30) 完整核销仍未见：
-            # - 失踪好友（仅 friend 桶）累计 2 跨日未见 -> 软归档入 soft_archived_borrowed
-            # - 双栖大佬 剥离 "friend"，仍保留 ["guild"] 留在 borrowed_notes 中！
-            # - 协会纯佬 纹丝不动！
-            r_day2 = na.merge_visual_note_scan(
-                [
-                    {"actor_id": 1030, "score": 630, "friend": "换卡好友", "borrow_sources": ["friend"]},
-                    {"actor_id": 1021, "score": 605, "friend": "灰卡好友", "borrow_sources": ["friend"]},
-                ],
-                bucket="friend",
-                authoritative_sweep=True,
-                sweep_date="2026-11-30",
-                pool_file=pool_file,
-            )
-            self.assertIn("b_friend_only", r_day2["soft_archived"])
             p2 = na.load_note_pool(pool_file)
+            self.assertNotIn("b_swap", p2["borrowed_notes"])
+            self.assertTrue(any(n["friend"] == "换卡好友" and n["actor_id"] == 1030 for n in p2["borrowed_notes"].values()))
+            self.assertEqual(p2["borrowed_notes"]["b_gray"]["missed_sweep_days"], [])
+            self.assertTrue(p2["borrowed_notes"]["b_gray"]["borrowed_today"])
             self.assertNotIn("b_friend_only", p2["borrowed_notes"])
             self.assertIn("b_friend_only", p2["soft_archived_borrowed"])
             self.assertIn("b_dual", p2["borrowed_notes"])
@@ -896,7 +864,9 @@ class TestFourIronLawsAndThreeLayerMerge(unittest.TestCase):
             summary = na.get_note_pool_bucket_summary(p2)
             self.assertEqual(summary["friend_count"], 2)
             self.assertEqual(summary["guild_count"], 2)
-            self.assertEqual(summary["soft_archived_count"], 1)
+            # 失踪好友 b_friend_only 与被换下的旧日志真值卡 b_swap 均备份至 soft_archived_borrowed
+            self.assertEqual(summary["soft_archived_count"], 2)
+            self.assertIn("b_swap", p2["soft_archived_borrowed"])
             self.assertEqual(summary["freshness"]["buckets"]["friend"]["state"], "verified")
             self.assertEqual(summary["freshness"]["buckets"]["guild"]["state"], "log_only")
 
@@ -1438,12 +1408,14 @@ class TestFourIronLawsAndThreeLayerMerge(unittest.TestCase):
 
             res = sess.commit_to_pool(pool_file=pool_file)
             self.assertTrue(res["buckets"]["own"]["authoritative_sweep"])
-            # 被分解的旧 6阶红卡 800001 被核销；历史 5阶金卡 800002 (希雅331) 严格豁免保留！
+            # 完整扫完彩+红后，未在本次扫描中出现的旧 6 阶红卡 800001 与旧 5 阶金卡残留 800002 一并立即清出活跃池（并备份日志卡进 soft_archived_own）
             self.assertIn("800001", res["buckets"]["own"]["removed"])
-            self.assertNotIn("800002", res["buckets"]["own"]["removed"])
+            self.assertIn("800002", res["buckets"]["own"]["removed"])
             p_after = na.load_note_pool(pool_file)
-            self.assertIn("800002", p_after["own_notes"])
+            self.assertNotIn("800002", p_after["own_notes"])
             self.assertNotIn("800001", p_after["own_notes"])
+            self.assertIn("800001", p_after.get("soft_archived_own") or {})
+            self.assertIn("800002", p_after.get("soft_archived_own") or {})
 
             # 好友栏也支持品质降序露金卡即亮绿，且只收彩+红
             f_fr1 = _build_synthetic_formation_frame("friend", [
@@ -1561,6 +1533,991 @@ class TestFourIronLawsAndThreeLayerMerge(unittest.TestCase):
             # 过期后自动返回 None 隐身
             expired = hud_badges.read_active_live_scan_hud_state(now=time.time() + 30.0, path=st_path)
             self.assertIsNone(expired)
+
+    def test_live_debounce_boundary_mixed_self_heal_and_ghost_card_filter(self):
+        """高频跟拍防抖：单帧边界误闪不提前停、停稳静止帧可确认完成、混排单帧不锁死且可自愈、低置信幽灵卡不污染池。"""
+        from unittest import mock
+
+        sess = nvs.NoteVisualScanSession(
+            avatar_matcher=self.matcher,
+            boundary_confirm_frames=2,
+            mixed_order_confirm_frames=2,
+            debounce_ghost_cards=True,
+        )
+        img1 = Image.new("RGB", (1920, 1080), (20, 30, 40))
+        img2 = Image.new("RGB", (1920, 1080), (40, 50, 60))
+        img3 = Image.new("RGB", (1920, 1080), (60, 70, 80))
+        img4 = Image.new("RGB", (1920, 1080), (80, 90, 100))
+
+        card_r1 = {"actor_id": 1007, "actor_name": "闪堂", "score": 605, "rank": 7, "border_rank": 7, "confidence": 0.92, "row": 0, "col": 0, "bucket": "own"}
+        card_r2 = {"actor_id": 1030, "actor_name": "真崎", "score": 520, "rank": 6, "border_rank": 6, "confidence": 0.90, "row": 0, "col": 1, "bucket": "own"}
+        card_ghost = {"actor_id": 1011, "actor_name": "羽田", "score": 455, "rank": 6, "border_rank": 0, "confidence": 0.65, "row": 0, "col": 2, "bucket": "own"}
+        card_gold_glitch = {"actor_id": 1009, "actor_name": "克拉丽丝", "score": 310, "rank": 5, "border_rank": 5, "confidence": 0.72, "row": 0, "col": 2, "bucket": "own"}
+        card_gold_real = {"actor_id": 1020, "actor_name": "佐久间", "score": 320, "rank": 5, "border_rank": 5, "confidence": 0.88, "row": 1, "col": 0, "bucket": "own"}
+
+        # 帧1：正常高阶彩+红 + 单帧误闪假金卡（放在中间制造单帧边界+单帧混排）+ 低置信单帧幽灵卡
+        f1_res = {
+            "valid": True, "view_type": "train_note_main_view_v2", "bucket": "own",
+            "cards": [card_r1, card_gold_glitch, card_r2, card_ghost],
+            "reached_gold_boundary": True, "reached_low_score_cutoff": True,
+            "full_screen_capacity": 12,
+        }
+        # 帧2：滚屏下一帧恢复清晰红/彩卡（无假金卡、无幽灵卡）-> boundary_streak 应清零、混排不锁死、幽灵卡被淘汰
+        f2_res = {
+            "valid": True, "view_type": "train_note_main_view_v2", "bucket": "own",
+            "cards": [card_r1, card_r2],
+            "reached_gold_boundary": False, "reached_low_score_cutoff": False,
+            "full_screen_capacity": 12,
+        }
+        # 帧3：真正滑到金卡边界第 1 帧（尚未停稳，暂不提前终止）
+        f3_res = {
+            "valid": True, "view_type": "train_note_main_view_v2", "bucket": "own",
+            "cards": [card_r2, card_gold_real],
+            "reached_gold_boundary": True, "reached_low_score_cutoff": True,
+            "full_screen_capacity": 12,
+        }
+
+        with mock.patch.object(nvs, "scan_note_frame", side_effect=[f1_res, f2_res, f3_res]):
+            sess.feed_image(img1, view_type="train_note_main_view_v2")
+            self.assertFalse(sess.is_bucket_authoritative("own"), "单帧边界误闪绝不应提前终止")
+            self.assertFalse(sess.buckets["own"].mixed_order_detected, "单帧混排误闪不应锁死核销")
+            self.assertEqual(len(sess.buckets["own"].cards), 2, "单帧低置信幽灵卡应暂存 pending 不污染正式池")
+
+            sess.feed_image(img2, view_type="train_note_main_view_v2")
+            self.assertEqual(sess.buckets["own"].boundary_streak, 0, "下帧无金卡后边界连击必须清零")
+            self.assertEqual(len(sess.buckets["own"].pending_cards), 0, "消失的单帧幽灵卡应直接淘汰")
+            self.assertFalse(sess.is_bucket_authoritative("own"))
+
+            sess.feed_image(img3, view_type="train_note_main_view_v2")
+            self.assertFalse(sess.is_bucket_authoritative("own"), "真实金卡边界第 1 帧先待确认")
+            self.assertEqual(sess.buckets["own"].boundary_streak, 1)
+
+            # 帧4：玩家在金卡边界停手静止（喂完全相同的 img3）-> 静止确认帧推进 boundary_streak=2 并立即绿灯完成！
+            r4 = sess.feed_image(img3, view_type="train_note_main_view_v2")
+            self.assertTrue(r4.get("settled_confirm"))
+            self.assertTrue(sess.buckets["own"].gold_boundary_seen)
+            self.assertTrue(sess.is_bucket_authoritative("own"))
+            self.assertNotIn("own:1011:455", sess.buckets["own"].cards)
+
+        # 验证混排多帧确认 + 切回品质排序后自动自愈
+        sess2 = nvs.NoteVisualScanSession(
+            avatar_matcher=self.matcher,
+            boundary_confirm_frames=2,
+            mixed_order_confirm_frames=2,
+        )
+        mixed_res = {
+            "valid": True, "view_type": "train_note_main_view_v2", "bucket": "own",
+            "cards": [
+                {"actor_id": 1009, "actor_name": "克拉丽丝", "score": 310, "rank": 5, "border_rank": 5, "confidence": 0.9, "row": 0, "col": 0, "bucket": "own"},
+                {"actor_id": 1007, "actor_name": "闪堂", "score": 605, "rank": 7, "border_rank": 7, "confidence": 0.95, "row": 0, "col": 1, "bucket": "own"},
+            ],
+            "reached_gold_boundary": False, "reached_low_score_cutoff": False,
+            "full_screen_capacity": 12,
+        }
+        clean_res = {
+            "valid": True, "view_type": "train_note_main_view_v2", "bucket": "own",
+            "cards": [card_r1, card_r2],
+            "reached_gold_boundary": False, "reached_low_score_cutoff": False,
+            "full_screen_capacity": 12,
+        }
+        with mock.patch.object(nvs, "scan_note_frame", side_effect=[mixed_res, mixed_res, clean_res, clean_res]):
+            sess2.feed_image(img1)
+            self.assertFalse(sess2.buckets["own"].mixed_order_detected)
+            sess2.feed_image(img2)
+            self.assertTrue(sess2.buckets["own"].mixed_order_detected)
+            sess2.feed_image(img3)
+            self.assertTrue(sess2.buckets["own"].mixed_order_detected)
+            sess2.feed_image(img4)
+            self.assertFalse(sess2.buckets["own"].mixed_order_detected, "连续 2 帧恢复品质降序后混排警告应自动自愈")
+
+    def test_clear_visual_notes_preserves_log_ground_truth(self):
+        """清空视觉重扫必须严格保留 Layer 1 日志真值，并支持按桶清空与单条删除 v_* 错卡。"""
+        with tempfile.TemporaryDirectory() as td:
+            pool_path = os.path.join(td, "note_pool.json")
+            vcache_path = os.path.join(td, "note_visual_cache.json")
+            pool = {
+                "owned_actors": [1007, 1030],
+                "own_notes": {
+                    "900001": {"note_id": "900001", "actor_id": 1007, "actor_name": "闪堂", "rank": 7, "score": 617, "precision_layer": "log_gt"},
+                    "v_own_bad1": {"note_id": "v_own_bad1", "actor_id": 1030, "actor_name": "真崎", "rank": 6, "score": 455, "precision_layer": "visual_front"},
+                    "v_own_bad2": {"note_id": "v_own_bad2", "actor_id": 1011, "actor_name": "羽田", "rank": 6, "score": 412, "precision_layer": "visual_front"},
+                },
+                "borrowed_notes": {
+                    "900099": {"note_id": "900099", "actor_id": 1030, "friend": "岚山雨", "rank": 7, "score": 647, "precision_layer": "log_gt"},
+                    "v_borrow_f1": {"note_id": "v_borrow_f1", "actor_id": 1007, "friend": "测试好友", "rank": 7, "score": 580, "borrow_sources": ["friend"], "precision_layer": "visual_front"},
+                    "v_borrow_fg": {"note_id": "v_borrow_fg", "actor_id": 1009, "friend": "双桶好友", "rank": 6, "score": 490, "borrow_sources": ["friend", "guild"], "precision_layer": "visual_front"},
+                },
+                "archived_ids": ["v_own_old", "900002"],
+                "bucket_sweeps": {"own": {"date": "2026-11-30"}, "friend": {"date": "2026-11-30"}},
+                "soft_archived_borrowed": {},
+            }
+            with open(pool_path, "w", encoding="utf-8") as f:
+                json.dump(pool, f, ensure_ascii=False)
+            with open(vcache_path, "w", encoding="utf-8") as f:
+                json.dump({"own_notes": {"v_own_bad1": {}}, "borrowed_notes": {"v_borrow_f1": {}}}, f, ensure_ascii=False)
+
+            # 1. 严禁单条删除日志真值
+            r_reject = na.clear_visual_notes(note_id="900001", pool_file=pool_path, visual_cache_file=vcache_path)
+            self.assertFalse(r_reject["ok"])
+
+            # 2. 单条删除指定错卡 v_own_bad1
+            r_one = na.clear_visual_notes(note_id="v_own_bad1", pool_file=pool_path, visual_cache_file=vcache_path)
+            self.assertTrue(r_one["ok"])
+            self.assertEqual(r_one["removed_own"], ["v_own_bad1"])
+            self.assertEqual(r_one["own_count"], 2)
+
+            # 3. 仅清空 friend 桶：双桶好友应保留 guild 来源，纯 friend 视觉卡移除，日志真值 900099 完好保留
+            r_fr = na.clear_visual_notes(bucket="friend", pool_file=pool_path, visual_cache_file=vcache_path)
+            self.assertTrue(r_fr["ok"])
+            self.assertEqual(r_fr["removed_borrowed"], ["v_borrow_f1"])
+            with open(pool_path, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            self.assertIn("900099", saved["borrowed_notes"])
+            self.assertEqual(saved["borrowed_notes"]["v_borrow_fg"]["borrow_sources"], ["guild"])
+
+            # 4. 清空 own 桶：剩余 v_own_bad2 清除，日志真值 900001 完整保留
+            r_own = na.clear_visual_notes(bucket="own", pool_file=pool_path, visual_cache_file=vcache_path)
+            self.assertTrue(r_own["ok"])
+            self.assertEqual(r_own["removed_own"], ["v_own_bad2"])
+            with open(pool_path, "r", encoding="utf-8") as f:
+                saved2 = json.load(f)
+            self.assertEqual(list(saved2["own_notes"].keys()), ["900001"])
+            self.assertIn("900002", saved2["archived_ids"])
+
+    def test_borrow_v_nick_fuzzy_dedup_continuity_and_real_name_binding(self):
+        """实机回归：好友 v_nick_* 滚屏漂移 1~10 bit 不分裂分身、不误报断层，且同屏双人同分不误合并、入库自动关联真名好友。"""
+        from unittest import mock
+
+        sess = nvs.NoteVisualScanSession(
+            avatar_matcher=self.matcher,
+            boundary_confirm_frames=2,
+            mixed_order_confirm_frames=2,
+            debounce_ghost_cards=True,
+        )
+        img1 = Image.new("RGB", (1920, 1080), (15, 25, 35))
+        img2 = Image.new("RGB", (1920, 1080), (35, 45, 55))
+        img3 = Image.new("RGB", (1920, 1080), (55, 65, 75))
+
+        # 帧1：羽濑川 705 + 稻叶 603（均退化为 v_nick_*）
+        f1 = {
+            "valid": True, "view_type": "formation_train_note_select_view", "bucket": "friend",
+            "cards": [
+                {"actor_id": 1029, "actor_name": "羽濑川", "score": 705, "rank": 7, "border_rank": 7, "confidence": 0.92,
+                 "friend": "v_nick_8989c1e5fefe8000", "nickname_fingerprint": "v_nick_8989c1e5fefe8000", "nickname_is_fallback": True, "row": 0, "col": 0},
+                {"actor_id": 1022, "actor_name": "稻叶", "score": 603, "rank": 7, "border_rank": 7, "confidence": 0.91,
+                 "friend": "v_nick_e1aca4a5fefe1800", "nickname_fingerprint": "v_nick_e1aca4a5fefe1800", "nickname_is_fallback": True, "row": 0, "col": 1},
+            ],
+            "reached_gold_boundary": False, "reached_low_score_cutoff": False, "full_screen_capacity": 4,
+        }
+        # 帧2：滚屏后同一张羽濑川 705 指纹漂移 3 bit，同时出现新卡百目鬼 717
+        f2 = {
+            "valid": True, "view_type": "formation_train_note_select_view", "bucket": "friend",
+            "cards": [
+                {"actor_id": 1029, "actor_name": "羽濑川", "score": 705, "rank": 7, "border_rank": 7, "confidence": 0.93,
+                 "friend": "v_nick_8989c1c5fefe8100", "nickname_fingerprint": "v_nick_8989c1c5fefe8100", "nickname_is_fallback": True, "row": 0, "col": 0},
+                {"actor_id": 1013, "actor_name": "百目鬼", "score": 717, "rank": 7, "border_rank": 7, "confidence": 0.90,
+                 "friend": "v_nick_415252a7ffff4000", "nickname_fingerprint": "v_nick_415252a7ffff4000", "nickname_is_fallback": True, "row": 1, "col": 0},
+            ],
+            "reached_gold_boundary": False, "reached_low_score_cutoff": False, "full_screen_capacity": 4,
+        }
+        # 帧3：百目鬼 717 漂移 1 bit，同屏出现两位不同好友都挂 闪堂 476（不能误合并）
+        f3 = {
+            "valid": True, "view_type": "formation_train_note_select_view", "bucket": "friend",
+            "cards": [
+                {"actor_id": 1013, "actor_name": "百目鬼", "score": 717, "rank": 7, "border_rank": 7, "confidence": 0.91,
+                 "friend": "v_nick_415252a3ffff4000", "nickname_fingerprint": "v_nick_415252a3ffff4000", "nickname_is_fallback": True, "row": 0, "col": 0},
+                {"actor_id": 1007, "actor_name": "闪堂", "score": 476, "rank": 6, "border_rank": 6, "confidence": 0.90,
+                 "friend": "足球教练", "nickname_fingerprint": "v_nick_1111222233334444", "nickname_is_fallback": False, "row": 1, "col": 0},
+                {"actor_id": 1007, "actor_name": "闪堂", "score": 476, "rank": 6, "border_rank": 6, "confidence": 0.90,
+                 "friend": "忘情猪脚饭", "nickname_fingerprint": "v_nick_aaaabbbbccccdddd", "nickname_is_fallback": False, "row": 1, "col": 1},
+            ],
+            "reached_gold_boundary": False, "reached_low_score_cutoff": False, "full_screen_capacity": 4,
+        }
+
+        with mock.patch.object(nvs, "scan_note_frame", side_effect=[f1, f2, f3]):
+            sess.feed_image(img1)
+            sess.feed_image(img2)
+            sess.feed_image(img3)
+            # 1) 绝不误报断层，且 3 帧累计只应有 5 张独立卡（羽濑川705/稻叶603/百目鬼717/双闪堂476）
+            self.assertFalse(sess.buckets["friend"].continuity_broken, "v_nick_* 漂移归并后不应误报断层")
+            self.assertEqual(len(sess.buckets["friend"].cards), 5)
+
+        # 2) 入库时：池内已有唯一真名卡「落翼之秋 · 稻叶 603」，v_nick_* 稻叶 603 应自动合并进该真名卡并写入 nickname_bindings
+        with tempfile.TemporaryDirectory() as td:
+            pool_path = os.path.join(td, "note_pool.json")
+            with open(pool_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "owned_actors": [],
+                        "own_notes": {},
+                        "borrowed_notes": {
+                            "777001": {
+                                "note_id": "777001", "actor_id": 1022, "actor_name": "稻叶",
+                                "rank": 7, "score": 603, "friend": "落翼之秋", "precision_layer": "log_gt",
+                            },
+                        },
+                        "archived_ids": [],
+                    },
+                    f,
+                    ensure_ascii=False,
+                )
+            res = sess.commit_to_pool(pool_file=pool_path)
+            self.assertTrue(res["ok"])
+            with open(pool_path, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            # 稻叶 603 应合并到 777001 而非克隆新 v_borrow_*
+            ina_keys = [k for k, v in saved["borrowed_notes"].items() if int(v.get("actor_id", 0)) == 1022 and int(v.get("score", 0)) == 603]
+            self.assertEqual(ina_keys, ["777001"])
+            self.assertEqual(saved["nickname_bindings"].get("v_nick_e1aca4a5fefe1800"), "落翼之秋")
+            self.assertEqual(len(saved["borrowed_notes"]), 5)
+
+    def test_unreleased_actor_isolation_no_steal_or_gap_crush(self):
+        """实机回归：released=False 未实装角色绝不压低已实装角色 gap，也不得以微弱分差抢认（如 1043 林抢认 1021 千圣）。"""
+        am = nvs.CharacterAvatarMatcher()
+        am.ensure_loaded()
+        self.assertIn(1043, am.unreleased_actor_ids)
+        self.assertNotIn(1021, am.unreleased_actor_ids)
+        # 构造伪造直方图场景：未实装 1043=0.73、已实装 1021=0.71、次优已实装 1007=0.62 -> 必须稳稳认出 1021 且 gap=0.09
+        custom_am = nvs.CharacterAvatarMatcher(heads_dir="", card_avatars_dir="", chars_file=nvs.CHAR_DB_FILE)
+        custom_am.ensure_loaded()
+        # 手工注入 3 个直方图模板（200-bin）：测试图接近 h_q，1043 略高 0.02 但未实装，1021 已实装且大幅领先 1007
+        def _make_hist(idx_a: int, wa: float, idx_b: int, wb: float) -> list[float]:
+            v = [0.0] * 200
+            v[idx_a] = wa
+            v[idx_b] = wb
+            s = sum(v) or 1.0
+            return [x / s for x in v]
+
+        q_img = Image.new("RGB", (40, 40), (40, 80, 180))
+        q_hist = nvs._extract_hsv_color_hist(q_img, use_alpha=False, skip_card_bg=True, mask_tl_badge=False)
+        # 1043(未实装) 与 q 相似 ~0.76；1021(已实装) 与 q 相似 ~0.72；1007(已实装) 相似 ~0.35
+        alt_hist = _make_hist(0, 0.9, 1, 0.1)
+        h_1043 = [0.58 * a + 0.42 * b for a, b in zip(q_hist, alt_hist)]
+        h_1021 = [0.52 * a + 0.48 * b for a, b in zip(q_hist, alt_hist)]
+        h_1007 = [0.12 * a + 0.88 * b for a, b in zip(q_hist, alt_hist)]
+        custom_am.color_hist_templates = {
+            1043: [(h_1043, h_1043)],
+            1021: [(h_1021, h_1021)],
+            1007: [(h_1007, h_1007)],
+        }
+        res = custom_am.match_color_hist(q_img, q_img, mask_tl_badge=False)
+        self.assertIsNotNone(res)
+        self.assertEqual(res["actor_id"], 1021, "未实装角色 1043 绝不可微弱反超抢认已实装角色 1021")
+        self.assertGreater(res["gap"], 0.10, "未实装角色绝不可压低已实装角色 gap")
+
+    def test_async_ocr_pipeline_and_motion_gated_debounce_no_drop(self):
+        """快慢双轨：主循环零 OCR 阻塞 + 清晰静态卡 conf=0.73 直接入库不蒸发 + commit 前自动排空异步 OCR 升格真名。"""
+        from unittest import mock
+
+        ocr_calls: list[str] = []
+
+        def _fake_ocr(_im, _lang=None):
+            ocr_calls.append("hit")
+            return "风波糖藕鱼"
+
+        ocr_eng = local_ocr.LocalOcrEngine(backend=_fake_ocr)
+        sess = nvs.NoteVisualScanSession(
+            avatar_matcher=self.matcher,
+            ocr_engine=ocr_eng,
+            boundary_confirm_frames=2,
+            mixed_order_confirm_frames=2,
+            debounce_ghost_cards=True,
+            async_ocr=True,
+        )
+        try:
+            img1 = Image.new("RGB", (1920, 1080), (12, 24, 36))
+            img2 = Image.new("RGB", (1920, 1080), (24, 36, 48))
+            nick_crop = Image.new("RGB", (160, 40), (250, 250, 250))
+            fp1 = "v_nick_1122334455667788"
+            f1 = {
+                "valid": True, "view_type": "formation_train_note_select_view", "bucket": "friend",
+                "cards": [
+                    {
+                        "actor_id": 1013, "actor_name": "百目鬼", "score": 717, "rank": 7, "border_rank": 7,
+                        "confidence": 0.7324, "friend": fp1, "nickname_fingerprint": fp1,
+                        "nickname_is_fallback": True, "_nick_crop": nick_crop, "row": 0, "col": 0,
+                    },
+                ],
+                "reached_gold_boundary": False, "reached_low_score_cutoff": False, "full_screen_capacity": 4,
+            }
+            # 下一屏已经滑走，不含百目鬼 717
+            f2 = {
+                "valid": True, "view_type": "formation_train_note_select_view", "bucket": "friend",
+                "cards": [
+                    {
+                        "actor_id": 1013, "actor_name": "百目鬼", "score": 717, "rank": 7, "border_rank": 7,
+                        "confidence": 0.7324, "friend": "风波糖藕鱼", "nickname_fingerprint": fp1,
+                        "nickname_is_fallback": False, "row": 0, "col": 0,
+                    },
+                ],
+                "reached_gold_boundary": False, "reached_low_score_cutoff": False, "full_screen_capacity": 4,
+            }
+            with mock.patch.object(nvs, "scan_note_frame", side_effect=[f1, f2]):
+                sess.feed_image(img1)
+                # 清晰静态帧 conf=0.7324 必须当帧直接进 cards，不再被 conf<0.78 扣押蒸发！
+                self.assertEqual(len(sess.buckets["friend"].cards), 1)
+                # 内部 _nick_crop 绝不残留于桶内卡片字典
+                for stored in sess.buckets["friend"].cards.values():
+                    self.assertNotIn("_nick_crop", stored)
+                sess.flush_async_ocr(timeout=3.0)
+                self.assertGreaterEqual(len(ocr_calls), 1)
+                friends_now = [c["friend"] for c in sess.buckets["friend"].cards.values()]
+                self.assertEqual(friends_now, ["风波糖藕鱼"], "后台异步 OCR 必须自动把 v_nick_* 原地升格为真名")
+        finally:
+            sess.close()
+
+    def test_visual_odometry_bridges_4card_page_flip_and_catches_real_skip(self):
+        """像素级垂直滚动追踪：好友页 4 卡翻页靠底边第 3 行头带像素重叠自动桥接 0 断层；真跳过多屏必报断层。"""
+        from unittest import mock
+
+        # 构造一条非周期性、富含彩色区分纹理的“长卷画布”(宽 64, 高 700, 对应 1080p 高 1400px)
+        # 视口高 230 (=460px@1080p)；2 行步距 = 211 rows (=422px@1080p)，留 19 rows (=38px@1080p) 第 3 行头带重叠！
+        import random
+
+        rng = random.Random(20261130)
+        canvas = Image.new("RGB", (64, 700), (240, 245, 250))
+        dr = ImageDraw.Draw(canvas)
+        for band in range(70):
+            y0 = band * 10
+            c1 = (rng.randint(25, 240), rng.randint(25, 240), rng.randint(25, 240))
+            c2 = (rng.randint(25, 240), rng.randint(25, 240), rng.randint(25, 240))
+            x_a = rng.randint(2, 16)
+            x_b = rng.randint(32, 46)
+            dr.rectangle((x_a, y0 + 1, x_a + rng.randint(10, 18), y0 + 9), fill=c1)
+            dr.rectangle((x_b, y0 + 1, min(62, x_b + rng.randint(10, 18)), y0 + 9), fill=c2)
+
+        strip_p1 = canvas.crop((0, 0, 64, 230))
+        strip_p2_4card_flip = canvas.crop((0, 211, 64, 441))  # 刚好向下滑 422px（4 卡整屏翻页，保留 38px 第 3 行头带重叠）
+        strip_p3_big_skip = canvas.crop((0, 470, 64, 700))    # 跳过 >1 屏完全无重叠（真断层！）
+
+        # 1. 验证原语数值分离度
+        dy_ok, ncc_ok, mad_ok = nvs._estimate_viewport_scroll_dy_ncc(strip_p1, strip_p2_4card_flip, px_per_row_1080=2.0)
+        self.assertAlmostEqual(dy_ok, 422.0, delta=6.0)
+        self.assertGreaterEqual(ncc_ok, 0.90)
+        self.assertLessEqual(mad_ok, 5.0)
+
+        dy_bad, ncc_bad, mad_bad = nvs._estimate_viewport_scroll_dy_ncc(strip_p2_4card_flip, strip_p3_big_skip, px_per_row_1080=2.0)
+        self.assertTrue(ncc_bad < 0.84 or mad_bad > 14.0, f"真跨屏断层不应被误判为像素连续: dy={dy_bad}, ncc={ncc_bad}, mad={mad_bad}")
+
+        # 2. 验证状态机集成：4 卡翻页完整卡片 0 重叠但像素连续 -> continuity_broken=False；真跳屏 -> continuity_broken=True
+        sess = nvs.NoteVisualScanSession(avatar_matcher=self.matcher)
+        img1 = Image.new("RGB", (1920, 1080), (10, 20, 30))
+        img2 = Image.new("RGB", (1920, 1080), (30, 40, 50))
+        img3 = Image.new("RGB", (1920, 1080), (50, 60, 70))
+        f1 = {
+            "valid": True, "view_type": "formation_train_note_select_view", "bucket": "friend", "layout_mode": "real_4line",
+            "cards": [
+                {"actor_id": 1013, "actor_name": "百目鬼", "score": 717, "rank": 7, "border_rank": 7, "confidence": 0.8, "friend": "A", "row": 0, "col": 0},
+                {"actor_id": 1030, "actor_name": "真崎", "score": 707, "rank": 7, "border_rank": 7, "confidence": 0.8, "friend": "B", "row": 0, "col": 1},
+            ],
+            "reached_gold_boundary": False, "reached_low_score_cutoff": False, "full_screen_capacity": 4,
+        }
+        f2 = {
+            "valid": True, "view_type": "formation_train_note_select_view", "bucket": "friend", "layout_mode": "real_4line",
+            "cards": [
+                {"actor_id": 1046, "actor_name": "希雅", "score": 702, "rank": 7, "border_rank": 7, "confidence": 0.8, "friend": "C", "row": 0, "col": 0},
+                {"actor_id": 1010, "actor_name": "早濑", "score": 700, "rank": 7, "border_rank": 7, "confidence": 0.8, "friend": "D", "row": 0, "col": 1},
+            ],
+            "reached_gold_boundary": False, "reached_low_score_cutoff": False, "full_screen_capacity": 4,
+        }
+        f3 = {
+            "valid": True, "view_type": "formation_train_note_select_view", "bucket": "friend", "layout_mode": "real_4line",
+            "cards": [
+                {"actor_id": 1007, "actor_name": "闪堂", "score": 522, "rank": 7, "border_rank": 7, "confidence": 0.8, "friend": "Z", "row": 0, "col": 0},
+            ],
+            "reached_gold_boundary": False, "reached_low_score_cutoff": False, "full_screen_capacity": 4,
+        }
+        vp_seq = [(strip_p1, 2.0, 434.0), (strip_p2_4card_flip, 2.0, 434.0), (strip_p3_big_skip, 2.0, 434.0)]
+        with (
+            mock.patch.object(nvs, "scan_note_frame", side_effect=[f1, f2, f3]),
+            mock.patch.object(nvs, "_extract_viewport_strip", side_effect=vp_seq),
+        ):
+            r1 = sess.feed_image(img1)
+            self.assertFalse(r1["continuity_broken"])
+            r2 = sess.feed_image(img2)
+            self.assertTrue(r2["pixel_continuous"], "4 卡翻页底边露头应触发像素连续桥接")
+            self.assertFalse(r2["continuity_broken"], "4 卡翻页绝不应误报断层")
+            r3 = sess.feed_image(img3)
+            self.assertFalse(r3["pixel_continuous"])
+            self.assertTrue(r3["continuity_broken"], "真跳过多屏必须精准报断层拦截核销")
+
+    def test_friend_stranger_filter_and_low_tier_ghost_cluster_and_distinct_real_name_merge(self):
+        """实机回归：过滤好友栏无蓝标路人助战、底端纯紫/金卡不制造幽灵断层死锁、不同真名±1分绝不误合。"""
+        from unittest import mock
+
+        # 1. 右上角浅蓝『好友』徽章像素检测：真好友 True，纯白路人 False
+        im_badge = Image.new("RGB", (600, 400), (255, 255, 255))
+        dr = ImageDraw.Draw(im_badge)
+        # 在 [bx1 + bw*0.38 .. bx1 + bw*1.12] × [ty - bw*0.05 .. ty + bw*0.14] 绘制浅蓝标签（bx1=200, bw=140, ty=100）
+        dr.rectangle((250, 92, 360, 122), fill=(185, 215, 232))
+        self.assertTrue(nvs._has_real_friend_badge(im_badge, bx1=200, bw=140, ty=100))
+        im_stranger = Image.new("RGB", (600, 400), (255, 255, 255))
+        self.assertFalse(nvs._has_real_friend_badge(im_stranger, bx1=200, bw=140, ty=100))
+
+        # 2. 状态机：临时路人不入好友池且不触发混排误报；滑到纯紫卡底屏不劈出幽灵孤立连通块锁死核销
+        sess = nvs.NoteVisualScanSession(
+            avatar_matcher=self.matcher,
+            boundary_confirm_frames=1,
+            mixed_order_confirm_frames=1,
+            include_gold_for_newbie=False,
+        )
+        img1 = Image.new("RGB", (1920, 1080), (15, 20, 25))
+        img2 = Image.new("RGB", (1920, 1080), (25, 30, 35))
+        f1 = {
+            "valid": True, "view_type": "formation_train_note_select_view", "bucket": "friend",
+            "cards": [
+                {"actor_id": 1037, "actor_name": "野上", "score": 325, "rank": 6, "border_rank": 6, "confidence": 0.95, "friend": "YAMI", "is_stranger_assist": False, "row": 0, "col": 0},
+                {"actor_id": 1019, "actor_name": "名雪", "score": 300, "rank": 5, "border_rank": 5, "confidence": 0.85, "friend": "金卡好友", "is_stranger_assist": False, "row": 0, "col": 1},
+                # 路人 6 阶红卡排在 5 阶金卡后：绝不可入池、绝不可误触发混排！
+                {"actor_id": 1013, "actor_name": "百目鬼", "score": 505, "rank": 6, "border_rank": 6, "confidence": 0.80, "friend": "v_nick_stranger", "is_stranger_assist": True, "row": 1, "col": 0},
+            ],
+            "reached_gold_boundary": True, "reached_low_score_cutoff": True, "full_screen_capacity": 4,
+        }
+        # 帧2：滑到纯 4 阶紫卡底屏（零彩+红卡）
+        f2 = {
+            "valid": True, "view_type": "formation_train_note_select_view", "bucket": "friend",
+            "cards": [
+                {"actor_id": 1020, "actor_name": "佐久间", "score": 221, "rank": 4, "border_rank": 4, "confidence": 0.80, "friend": "抽象艺术", "row": 0, "col": 0},
+            ],
+            "reached_gold_boundary": True, "reached_low_score_cutoff": True, "full_screen_capacity": 4,
+        }
+        with mock.patch.object(nvs, "scan_note_frame", side_effect=[f1, f2]):
+            r1 = sess.feed_image(img1)
+            self.assertFalse(r1["mixed_order_detected"], "临时路人排位靠后绝不应触发混排误报")
+            self.assertEqual([c["friend"] for c in sess.buckets["friend"].cards.values()], ["YAMI"])
+            self.assertEqual(len(sess.buckets["friend"].stranger_keys_skipped), 1)
+            r2 = sess.feed_image(img2)
+            self.assertFalse(r2["continuity_broken"], "已露边界后滑入纯低阶卡区绝不应劈出幽灵断层死锁")
+            self.assertTrue(sess.is_bucket_authoritative("friend"))
+
+        # 3. 入库融合：两个不同中文真名协会成员（同角色闪堂 476 vs 475）即使指纹相近也绝不跨人合并
+        with tempfile.TemporaryDirectory() as td:
+            pool_path = os.path.join(td, "note_pool.json")
+            res = na.merge_visual_note_scan(
+                [
+                    {"actor_id": 1007, "actor_name": "闪堂", "score": 476, "rank": 6, "friend": "忘情猪脚饭", "nickname_fingerprint": "v_nick_1111222233334444", "borrow_sources": ["guild"]},
+                    {"actor_id": 1007, "actor_name": "闪堂", "score": 475, "rank": 6, "friend": "小小的假假寒", "nickname_fingerprint": "v_nick_1111222233334445", "borrow_sources": ["guild"]},
+                ],
+                bucket="guild",
+                pool_file=pool_path,
+            )
+            self.assertTrue(res["ok"])
+            with open(pool_path, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            names = sorted(v["friend"] for v in saved["borrowed_notes"].values())
+            self.assertEqual(names, ["小小的假假寒", "忘情猪脚饭"])
+
+        # 4. 借用桶一人一卡多帧投票：同协会成员跨帧 2 次认出闪堂 476、1 次抖动认成克拉丽丝 476 -> 桶内恒为 1 张且稳选闪堂 476
+        sess_v = nvs.NoteVisualScanSession(avatar_matcher=self.matcher)
+        im_a = Image.new("RGB", (1920, 1080), (11, 12, 13))
+        im_b = Image.new("RGB", (1920, 1080), (21, 22, 23))
+        im_c = Image.new("RGB", (1920, 1080), (31, 32, 33))
+        vf1 = {
+            "valid": True, "view_type": "formation_train_note_select_view", "bucket": "guild",
+            "cards": [{"actor_id": 1007, "actor_name": "闪堂", "score": 476, "rank": 6, "border_rank": 6, "confidence": 0.85, "friend": "忘情猪脚饭", "row": 0, "col": 0}],
+            "reached_gold_boundary": False, "reached_low_score_cutoff": False, "full_screen_capacity": 4,
+        }
+        vf2 = {
+            "valid": True, "view_type": "formation_train_note_select_view", "bucket": "guild",
+            "cards": [{"actor_id": 1007, "actor_name": "闪堂", "score": 476, "rank": 6, "border_rank": 6, "confidence": 0.86, "friend": "忘情猪脚饭", "row": 0, "col": 0}],
+            "reached_gold_boundary": False, "reached_low_score_cutoff": False, "full_screen_capacity": 4,
+        }
+        vf3 = {
+            "valid": True, "view_type": "formation_train_note_select_view", "bucket": "guild",
+            "cards": [{"actor_id": 1009, "actor_name": "克拉丽丝", "score": 476, "rank": 6, "border_rank": 6, "confidence": 0.68, "friend": "忘情猪脚饭", "row": 0, "col": 0}],
+            "reached_gold_boundary": False, "reached_low_score_cutoff": False, "full_screen_capacity": 4,
+        }
+        with mock.patch.object(nvs, "scan_note_frame", side_effect=[vf1, vf2, vf3]):
+            sess_v.feed_image(im_a)
+            sess_v.feed_image(im_b)
+            sess_v.feed_image(im_c)
+            cards_g = sess_v.snapshot_bucket_cards("guild")
+            self.assertEqual(len(cards_g), 1, "同好友多帧抖动绝不可分裂成 2 个槽位造成跟拍计数与入库不一致")
+            self.assertEqual(cards_g[0]["actor_id"], 1007, "多帧真值投票必须压过单帧运动误认")
+            self.assertNotIn("_votes", cards_g[0])
+
+    def test_4line_cross_column_dark_avatar_no_eat_and_rank_floor_guard(self):
+        """回归验证：右侧深色头像假暗线绝不跨列吃掉真实 stat_box 顶边（含灰卡兼容），且物理分值下界拦截彩卡偶发 br=3。"""
+        # 1. 构造含真实 stat_box（左侧 x=40..212, y=160/190/194/224）+ 右侧头像区 3 条暗线（x=270..358, y=97/126/130）的画布
+        for bg_rgb, line_rgb, tag in [
+            ((250, 252, 255), (42, 54, 72), "normal_white"),
+            ((144, 146, 150), (42, 46, 52), "borrowed_gray"),
+        ]:
+            im = Image.new("RGB", (440, 300), (235, 244, 250))
+            dr = ImageDraw.Draw(im)
+            # 右侧黑色 Q 版头像制造 3 条短横暗线（y=97, 126, 130），与真实 y1=160 恰好满足四元组间距
+            for fy in (97, 126, 130):
+                dr.rectangle((270, fy, 360, fy + 1), fill=(32, 34, 40))
+            dr.rectangle((270, 98, 360, 125), fill=(48, 50, 56))
+            # 左侧真实白底/灰底 stat_box
+            dr.rectangle((40, 160, 212, 224), fill=bg_rgb)
+            for ty in (160, 190, 194, 224):
+                dr.line((40, ty, 212, ty), fill=line_rgb, width=2)
+
+            # numpy 快轨
+            rows_np = nvs._detect_real_stat_box_rows(
+                im, 10, 430, 60, 260, min_box_h=48.0, max_box_h=78.0, min_run_px=80.0
+            )
+            self.assertEqual(len(rows_np), 1, f"{tag} numpy 应精准检出 1 行真实 stat_box: {rows_np}")
+            self.assertAlmostEqual(rows_np[0][0], 160, delta=2)
+            self.assertAlmostEqual(rows_np[0][3], 224, delta=2)
+
+            # 无 numpy 纯 Pillow 慢轨
+            orig_np = sys.modules.get("numpy")
+            sys.modules["numpy"] = None
+            try:
+                rows_pil = nvs._detect_real_stat_box_rows(
+                    im, 10, 430, 60, 260, min_box_h=48.0, max_box_h=78.0, min_run_px=80.0
+                )
+            finally:
+                if orig_np is not None:
+                    sys.modules["numpy"] = orig_np
+                else:
+                    sys.modules.pop("numpy", None)
+            self.assertEqual(len(rows_pil), 1, f"{tag} pillow 应精准检出 1 行真实 stat_box: {rows_pil}")
+            self.assertAlmostEqual(rows_pil[0][0], 160, delta=2)
+            self.assertAlmostEqual(rows_pil[0][3], 224, delta=2)
+
+        # 2. 物理分值下界防呆：拦截 564/574 彩卡闪青蓝偶发 br=3，同时保留金/红/紫真实边界
+        self.assertEqual(nvs.resolve_real_note_rank(574, 3), 7)
+        self.assertEqual(nvs.resolve_real_note_rank(564, 3), 7)
+        self.assertEqual(nvs.resolve_real_note_rank(475, 3), 6)
+        self.assertEqual(nvs.resolve_real_note_rank(340, 3), 6)
+        self.assertEqual(nvs.resolve_real_note_rank(380, 5), 5)
+        self.assertEqual(nvs.resolve_real_note_rank(534, 6), 6)
+        self.assertEqual(nvs.resolve_real_note_rank(221, 4), 4)
+
+    def test_front_stat_box_parser_pos_sticker_and_async_tri_bucket_enrichment(self):
+        """验证正面两行白框属性/上限解析、白底位置贴纸黄星计数、以及全三桶异步精读回填与原地补齐。"""
+        from unittest import mock
+
+        # 1. parse_real_stat_box_line 封闭 6 属性 + 上限 + 形近字容错 + 合理数值域过滤
+        self.assertEqual(nvs.parse_real_stat_box_line("体能 +83", line_index=0), ("stat", 104, 83))
+        self.assertEqual(nvs.parse_real_stat_box_line("投射上限+157", line_index=1), ("cap", 101, 157))
+        self.assertEqual(nvs.parse_real_stat_box_line("远控上限+150", line_index=1), ("cap", 105, 150))
+        self.assertEqual(nvs.parse_real_stat_box_line("意只+74", line_index=0), ("stat", 106, 74))
+        self.assertEqual(nvs.parse_real_stat_box_line("防守+142", line_index=1), ("cap", 103, 142))
+        self.assertIsNone(nvs.parse_real_stat_box_line("体能+999", line_index=0))
+        self.assertIsNone(nvs.parse_real_stat_box_line("乱码+50", line_index=0))
+
+        # 2. read_real_card_pos_sticker 白底药丸门禁 + 黄星跨度 1★/2★ 计数
+        ocr_calls = {"n": 0}
+        def _fake_sticker_ocr(_im, _lang=None):
+            ocr_calls["n"] += 1
+            return {"ok": True, "text": "大前", "lines": ["大前"], "confidence": 0.99}
+        fake_ocr = local_ocr.LocalOcrEngine(backend=_fake_sticker_ocr)
+
+        # 红卡纯橙背景无贴纸：白底门禁秒跳过，0 OCR 调用
+        im_orange = Image.new("RGB", (100, 28), (242, 128, 62))
+        self.assertEqual(nvs.read_real_card_pos_sticker(im_orange, ocr_engine=fake_ocr), ("", 0))
+        self.assertEqual(ocr_calls["n"], 0)
+
+        # 白底贴纸 + 2 颗黄星跨度 (~30px on h=28) -> ("PF", 2)
+        im_pill = Image.new("RGB", (100, 28), (248, 250, 252))
+        dr = ImageDraw.Draw(im_pill)
+        dr.rectangle((56, 6, 86, 22), fill=(255, 200, 28))
+        self.assertEqual(nvs.read_real_card_pos_sticker(im_pill, ocr_engine=fake_ocr), ("PF", 2))
+        self.assertEqual(ocr_calls["n"], 1)
+
+        # 3. NoteVisualScanSession(async_ocr=True) 全三桶（own + guild）后台异步精读回填，含昵称升格改名回溯与旧池原地补齐
+        row1_img = Image.new("RGB", (160, 28), (252, 252, 252))
+        ImageDraw.Draw(row1_img).rectangle((10, 8, 42, 20), fill=(35, 45, 60))
+        row2_img = Image.new("RGB", (160, 28), (252, 252, 252))
+        ImageDraw.Draw(row2_img).rectangle((10, 8, 56, 20), fill=(35, 45, 60))
+        nick_img = Image.new("RGB", (120, 28), (255, 255, 255))
+        ImageDraw.Draw(nick_img).rectangle((20, 8, 90, 20), fill=(30, 35, 45))
+
+        def _seq_backend(im, _lang=None):
+            w, _h = im.size
+            if w == 120:
+                return {"ok": True, "text": "酷酷的风格", "lines": ["酷酷的风格"], "confidence": 0.98}
+            if w == 160:
+                # 区分 row1 (黑块宽 32) vs row2 (黑块宽 46)
+                px = im.getpixel((50, 14))
+                if px[0] < 100:
+                    return {"ok": True, "text": "投射上限+157", "lines": ["投射上限+157"], "confidence": 0.99}
+                return {"ok": True, "text": "体能+83", "lines": ["体能+83"], "confidence": 0.99}
+            return {"ok": True, "text": "小前", "lines": ["小前"], "confidence": 0.99}
+
+        eng = local_ocr.LocalOcrEngine(backend=_seq_backend)
+        sess = nvs.NoteVisualScanSession(avatar_matcher=self.matcher, ocr_engine=eng, async_ocr=True)
+        try:
+            fp = local_ocr.compute_nickname_strip_fingerprint(nick_img)
+            f_guild = {
+                "valid": True, "view_type": "formation_train_note_select_view", "bucket": "guild",
+                "cards": [{
+                    "actor_id": 1012, "actor_name": "望月", "score": 654, "rank": 7, "border_rank": 7,
+                    "confidence": 0.85, "friend": fp, "nickname_fingerprint": fp, "nickname_is_fallback": True,
+                    "borrow_sources": ["guild"], "row": 0, "col": 0,
+                    "_nick_crop": nick_img, "_stat_crops": (row1_img, row2_img, im_pill),
+                }],
+                "reached_gold_boundary": False, "reached_low_score_cutoff": False, "full_screen_capacity": 4,
+            }
+            f_own = {
+                "valid": True, "view_type": "train_note_main_view_v2", "bucket": "own",
+                "cards": [{
+                    "actor_id": 1007, "actor_name": "闪堂", "score": 612, "rank": 7, "border_rank": 7,
+                    "confidence": 0.88, "row": 0, "col": 0,
+                    "_stat_crops": (row1_img, row2_img, None),
+                }],
+                "reached_gold_boundary": False, "reached_low_score_cutoff": False, "full_screen_capacity": 12,
+            }
+            with mock.patch.object(nvs, "scan_note_frame", side_effect=[f_guild, f_own]):
+                sess.feed_image(Image.new("RGB", (1920, 1080), (10, 20, 30)))
+                sess.feed_image(Image.new("RGB", (1920, 1080), (40, 50, 60)))
+
+            with tempfile.TemporaryDirectory() as td:
+                pool_file = os.path.join(td, "note_pool.json")
+                # 预置一条旧空属性视觉卡 + 一条 Layer 1 日志真值卡，验证原地补齐且绝不覆盖 log_gt
+                seed_pool = {
+                    "own_notes": {
+                        "900888": {
+                            "note_id": 900888, "actor_id": 1007, "actor_name": "闪堂", "rank": 7, "score": 612,
+                            "stat_bonuses": {"101": 99}, "cap_bonuses": {"102": 180}, "special_entries": [],
+                            "last_seen": "12_01___00_00_00___log.txt",
+                        }
+                    },
+                    "borrowed_notes": {
+                        "v_borrow_old_empty": {
+                            "note_id": "v_borrow_old_empty", "actor_id": 1012, "actor_name": "望月", "rank": 7, "score": 654,
+                            "friend": "酷酷的风格", "borrow_sources": ["guild"], "source": "visual_front",
+                            "precision_layer": "visual_front", "stat_bonuses": {}, "cap_bonuses": {}, "special_entries": [],
+                        }
+                    },
+                    "archived_ids": [],
+                }
+                with open(pool_file, "w", encoding="utf-8") as f:
+                    json.dump(seed_pool, f, ensure_ascii=False)
+
+                res_c = sess.commit_to_pool(pool_file=pool_file)
+                self.assertTrue(res_c["ok"])
+                with open(pool_file, "r", encoding="utf-8") as f:
+                    after = json.load(f)
+
+                # 1) 旧空属性借用视觉卡原地补齐属性+上限+适性，零分身
+                self.assertEqual(list(after["borrowed_notes"].keys()), ["v_borrow_old_empty"])
+                bor_c = after["borrowed_notes"]["v_borrow_old_empty"]
+                self.assertEqual(bor_c["stat_bonuses"], {"104": 83})
+                self.assertEqual(bor_c["cap_bonuses"], {"101": 157})
+                self.assertEqual(bor_c["position_sticker"], "SF")
+                self.assertIn("投射上限+157", na.format_note_highlights(bor_c))
+                self.assertIn("体能+83", na.format_note_highlights(bor_c))
+                self.assertIn("小前适性2★", na.format_note_highlights(bor_c))
+
+                # 2) Layer 1 log_gt 自有卡严格受保护，绝不被视觉属性覆写
+                self.assertEqual(list(after["own_notes"].keys()), ["900888"])
+                gt_own = after["own_notes"]["900888"]
+                self.assertEqual(gt_own["stat_bonuses"], {"101": 99})
+                self.assertEqual(gt_own["cap_bonuses"], {"102": 180})
+        finally:
+            sess.close()
+
+    def test_tab_switch_resets_unfinished_bucket_and_locks_green_bucket(self):
+        """回归验证：先停协会半途 -> 切好友扫完亮绿 -> 切回协会顶部零假断层干净起跑；误切回已亮绿桶自动锁绿不打黄。"""
+        from unittest import mock
+
+        sess = nvs.NoteVisualScanSession(avatar_matcher=self.matcher, boundary_confirm_frames=1)
+        im_seq = [Image.new("RGB", (1920, 1080), (10 + i * 10, 20 + i * 5, 30)) for i in range(6)]
+        # 1. 开扫瞬间停在协会中部半行（仅 2 张完整卡 + 上下 2 张被裁残卡 -> 绝不可误触发 single_screen_complete 假亮绿！）
+        f1_guild_mid = {
+            "valid": True, "view_type": "formation_train_note_select_view", "bucket": "guild",
+            "cards": [
+                {"actor_id": 1020, "actor_name": "佐久间", "score": 609, "rank": 7, "border_rank": 7, "confidence": 0.9, "friend": "蔡某", "row": 0, "col": 0},
+                {"actor_id": 1002, "actor_name": "龙宫寺", "score": 577, "rank": 7, "border_rank": 7, "confidence": 0.9, "friend": "邻座阿杜", "row": 0, "col": 1},
+            ],
+            "reached_gold_boundary": False, "reached_low_score_cutoff": False, "full_screen_capacity": 4,
+            "clipped_slots": 2,
+        }
+        # 2-3. 切去好友栏并滑到金卡亮绿（顶屏满 4 卡语义，这里用 clipped_slots=2 标示未到底）
+        f2_friend_top = {
+            "valid": True, "view_type": "formation_train_note_select_view", "bucket": "friend",
+            "cards": [
+                {"actor_id": 1013, "actor_name": "百目鬼", "score": 717, "rank": 7, "border_rank": 7, "confidence": 0.9, "friend": "风波糖藕鱼", "row": 0, "col": 0},
+                {"actor_id": 1030, "actor_name": "真崎", "score": 707, "rank": 7, "border_rank": 7, "confidence": 0.9, "friend": "不解语", "row": 0, "col": 1},
+            ],
+            "reached_gold_boundary": False, "reached_low_score_cutoff": False, "full_screen_capacity": 4,
+            "clipped_slots": 2,
+        }
+        f3_friend_bot = {
+            "valid": True, "view_type": "formation_train_note_select_view", "bucket": "friend",
+            "cards": [
+                {"actor_id": 1030, "actor_name": "真崎", "score": 707, "rank": 7, "border_rank": 7, "confidence": 0.9, "friend": "不解语", "row": 0, "col": 0},
+                {"actor_id": 1007, "actor_name": "闪堂", "score": 320, "rank": 5, "border_rank": 5, "confidence": 0.9, "friend": "金卡好友", "row": 0, "col": 1},
+            ],
+            "reached_gold_boundary": True, "reached_low_score_cutoff": True, "full_screen_capacity": 4,
+        }
+        # 4-5. 切回协会栏（游戏重置回顶部，与 f1_guild_mid 零重叠！）-> 自动重置干净起跑，再滑到金卡亮绿
+        f4_guild_top = {
+            "valid": True, "view_type": "formation_train_note_select_view", "bucket": "guild",
+            "cards": [
+                {"actor_id": 1046, "actor_name": "希雅", "score": 768, "rank": 7, "border_rank": 7, "confidence": 0.9, "friend": "一墨末末", "row": 0, "col": 0},
+                {"actor_id": 1002, "actor_name": "龙宫寺", "score": 756, "rank": 7, "border_rank": 7, "confidence": 0.9, "friend": "长亭晚雨初歇", "row": 0, "col": 1},
+            ],
+            "reached_gold_boundary": False, "reached_low_score_cutoff": False, "full_screen_capacity": 4,
+            "clipped_slots": 2,
+        }
+        f5_guild_bot = {
+            "valid": True, "view_type": "formation_train_note_select_view", "bucket": "guild",
+            "cards": [
+                {"actor_id": 1002, "actor_name": "龙宫寺", "score": 756, "rank": 7, "border_rank": 7, "confidence": 0.9, "friend": "长亭晚雨初歇", "row": 0, "col": 0},
+                {"actor_id": 1020, "actor_name": "佐久间", "score": 221, "rank": 4, "border_rank": 4, "confidence": 0.9, "friend": "抽象艺术", "row": 0, "col": 1},
+            ],
+            "reached_gold_boundary": True, "reached_low_score_cutoff": True, "full_screen_capacity": 4,
+        }
+        # 6. 误点切回已亮绿的好友栏（游戏重置回顶部，与好友底部新卡零重叠模拟）
+        f6_friend_reenter = {
+            "valid": True, "view_type": "formation_train_note_select_view", "bucket": "friend",
+            "cards": [
+                {"actor_id": 1013, "actor_name": "百目鬼", "score": 717, "rank": 7, "border_rank": 7, "confidence": 0.9, "friend": "风波糖藕鱼", "row": 0, "col": 0},
+            ],
+            "reached_gold_boundary": False, "reached_low_score_cutoff": False, "full_screen_capacity": 4,
+        }
+
+        with mock.patch.object(
+            nvs,
+            "scan_note_frame",
+            side_effect=[f1_guild_mid, f2_friend_top, f3_friend_bot, f4_guild_top, f5_guild_bot, f6_friend_reenter],
+        ):
+            sess.feed_image(im_seq[0])
+            sess.feed_image(im_seq[1])
+            sess.feed_image(im_seq[2])
+            self.assertTrue(sess.is_bucket_authoritative("friend"))
+
+            r4 = sess.feed_image(im_seq[3])
+            self.assertFalse(r4["continuity_broken"], "切回未完成协会栏顶部应自动清旧残帧起跑，绝不报死锁假断层")
+            self.assertEqual(sorted(c["friend"] for c in sess.buckets["guild"].cards.values()), ["一墨末末", "长亭晚雨初歇"])
+
+            r5 = sess.feed_image(im_seq[4])
+            self.assertFalse(r5["continuity_broken"])
+            self.assertTrue(sess.is_bucket_authoritative("guild"))
+
+            r6 = sess.feed_image(im_seq[5])
+            self.assertTrue(r6.get("bucket_locked_green"))
+            self.assertFalse(r6["continuity_broken"])
+            self.assertTrue(sess.is_bucket_authoritative("friend"))
+            self.assertEqual(len(sess.buckets["friend"].cards), 2)
+
+
+class TestSingleTruthWatermarkAndPruning(unittest.TestCase):
+    """验证单一真值时间水印防复活、新视觉胜旧日志、失效手动覆盖自动断根、器材防假50锁死与云同步水印淘汰。"""
+
+    def test_log_rescan_never_resurrects_visual_pruned_notes_or_manual_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pool_file = os.path.join(tmp, "note_pool.json")
+            ov_file = os.path.join(tmp, "note_overrides.json")
+            docs_dir = os.path.join(tmp, "Documents")
+            log_dir = os.path.join(docs_dir, "Logs")
+            os.makedirs(log_dir, exist_ok=True)
+
+            # 准备一份旧日志（1小时前），包含 2 张自备卡（700001 保留、700002 已分解）和 2 张借卡（800001 好友已删、800002 好友换卡）
+            old_ts = time.time() - 3600.0
+            tm_old = time.localtime(old_ts)
+            ts_prefix = time.strftime("[%m-%d %H:%M:%S]", tm_old)
+            log_name = time.strftime("%m_%d___%H_%M_%S___log.txt", tm_old)
+            log_path = os.path.join(log_dir, log_name)
+            log_text = (
+                f"{ts_prefix} [EDU_MODEL] borrow_note_info = {{\n"
+                f'  abbr_info = {{ eid = 111, nick_name = "已删好友" }},\n'
+                f"  eid = 111, is_friend = true,\n"
+                f"  note_data = {{ entry = {{ [1] = {{ entry_id = 1, entry_star_id = 1, entry_type = 1, entry_value = {{ property_id = 101, property_value = 60 }} }} }}, entry_num = 10, initactor_id = 1007, is_locked = false, mark_type = 0, note_id = 800001, note_rank = 7, note_score = 620 }}\n"
+                f"}}\nedu_note_list = {{}}\n"
+                f"{ts_prefix} [EDU_MODEL] borrow_note_info = {{\n"
+                f'  abbr_info = {{ eid = 222, nick_name = "换卡大佬" }},\n'
+                f"  eid = 222, is_friend = true,\n"
+                f"  note_data = {{ entry = {{ [1] = {{ entry_id = 1, entry_star_id = 1, entry_type = 1, entry_value = {{ property_id = 101, property_value = 70 }} }} }}, entry_num = 12, initactor_id = 1002, is_locked = false, mark_type = 0, note_id = 800002, note_rank = 7, note_score = 650 }}\n"
+                f"}}\nedu_note_list = {{}}\n"
+                f"{ts_prefix} [EDU_MODEL] own_bag = {{\n"
+                f"  note_data = {{ entry = {{ [1] = {{ entry_id = 1, entry_star_id = 2, entry_type = 1, entry_value = {{ property_id = 101, property_value = 66 }} }} }}, entry_num = 12, initactor_id = 1030, is_locked = true, mark_type = 0, note_id = 700001, note_rank = 7, note_score = 640 }},\n"
+                f"  note_data = {{ entry = {{ [1] = {{ entry_id = 1, entry_star_id = 1, entry_type = 1, entry_value = {{ property_id = 102, property_value = 40 }} }} }}, entry_num = 8, initactor_id = 1015, is_locked = false, mark_type = 0, note_id = 700002, note_rank = 5, note_score = 310 }}\n"
+                f"}}\n"
+            )
+            with open(log_path, "w", encoding="utf-8") as f:
+                f.write(log_text)
+            os.utime(log_path, (old_ts, old_ts))
+
+            # 写入一条历史手动借用条（复现本机 Sinlem 幽灵复活场景）
+            with open(ov_file, "w", encoding="utf-8") as f:
+                json.dump({
+                    "archived_own_note_ids": [],
+                    "archived_borrow_note_ids": [],
+                    "manual_borrow_overrides": {
+                        "900000000001033": {
+                            "note_id": 900000000001033, "actor_id": 1033, "actor_name": "卧云",
+                            "rank": 6, "score": 479, "friend": "Sinlem", "last_seen": "manual_confirmed",
+                            "borrow_sources": ["friend"],
+                        }
+                    },
+                }, f, ensure_ascii=False)
+
+            orig_pool, orig_ov = na.NOTE_POOL_CACHE_FILE, na.NOTE_OVERRIDES_FILE
+            try:
+                na.NOTE_POOL_CACHE_FILE = pool_file
+                na.NOTE_OVERRIDES_FILE = ov_file
+                chars, _, _, entries_cat = na.load_static_db()
+
+                # 1. 初次日志同步：旧日志 4 张卡 + 手动 Sinlem 全部入池
+                p0 = na.sync_note_and_actor_pool(chars, entries_cat, docs_dir=docs_dir, log_dir=log_dir, force_rescan=True)
+                self.assertIn("700001", p0["own_notes"])
+                self.assertIn("700002", p0["own_notes"])
+                self.assertIn("800001", p0["borrowed_notes"])
+                self.assertIn("800002", p0["borrowed_notes"])
+                self.assertIn("900000000001033", p0["borrowed_notes"])
+
+                # 2. 视觉完整核销 own（仅见 700001）与 friend（仅见换卡大佬的新卡 1046/710；已删好友与 Sinlem 均未见）
+                r_own = na.merge_visual_note_scan(
+                    [{"actor_id": 1030, "score": 640, "rank": 7}],
+                    bucket="own", authoritative_sweep=True, pool_file=pool_file,
+                )
+                r_fr = na.merge_visual_note_scan(
+                    [{"actor_id": 1046, "score": 710, "rank": 7, "friend": "换卡大佬", "borrow_sources": ["friend"]}],
+                    bucket="friend", authoritative_sweep=True, pool_file=pool_file,
+                )
+                self.assertIn("700002", r_own["removed"])
+                self.assertIn("800001", r_fr["soft_archived"])
+                self.assertIn("900000000001033", r_fr["soft_archived"])
+
+                # 验证失效的 manual_borrow_overrides 已被自动从 config/note_overrides.json 断根并写入 _lww_meta 删除墓碑
+                with open(ov_file, "r", encoding="utf-8") as f:
+                    ov_after = json.load(f)
+                self.assertNotIn("900000000001033", ov_after.get("manual_borrow_overrides") or {})
+                self.assertTrue(ov_after["_lww_meta"]["manual_borrow"]["900000000001033"]["_deleted"])
+
+                # 3. 再次执行全量强制日志重扫（模拟总览刷新/进行中日志追加重扫）：
+                #    被视觉证伪的 700002 / 800001 / 800002 / Sinlem 均绝不复活，换卡大佬的新视觉卡绝不被旧日志反杀！
+                p_after = na.sync_note_and_actor_pool(chars, entries_cat, docs_dir=docs_dir, log_dir=log_dir, force_rescan=True)
+                self.assertEqual(set(p_after["own_notes"].keys()), {"700001"})
+                self.assertNotIn("700002", p_after["own_notes"])
+                self.assertNotIn("800001", p_after["borrowed_notes"])
+                self.assertNotIn("800002", p_after["borrowed_notes"])
+                self.assertNotIn("900000000001033", p_after["borrowed_notes"])
+                self.assertTrue(
+                    any(n["friend"] == "换卡大佬" and n["actor_id"] == 1046 and n["score"] == 710 for n in p_after["borrowed_notes"].values())
+                )
+
+                # 4. 完整核销之后新打一局日志（晚于水印 60 秒）产出新卡 700003，应正常合入活跃池！
+                new_ts = time.time() + 60.0
+                tm_new = time.localtime(new_ts)
+                ts_new_prefix = time.strftime("[%m-%d %H:%M:%S]", tm_new)
+                new_log_path = os.path.join(log_dir, time.strftime("%m_%d___%H_%M_%S___log.txt", tm_new))
+                with open(new_log_path, "w", encoding="utf-8") as f:
+                    f.write(
+                        f"{ts_new_prefix} [EDU_MODEL] own_bag = {{\n"
+                        f"  note_data = {{ entry = {{ [1] = {{ entry_id = 1, entry_star_id = 3, entry_type = 1, entry_value = {{ property_id = 101, property_value = 80 }} }} }}, entry_num = 14, initactor_id = 1046, is_locked = true, mark_type = 0, note_id = 700003, note_rank = 7, note_score = 720 }}\n"
+                        f"}}\n"
+                    )
+                os.utime(new_log_path, (new_ts, new_ts))
+                p_new = na.sync_note_and_actor_pool(chars, entries_cat, docs_dir=docs_dir, log_dir=log_dir, force_rescan=False)
+                self.assertIn("700001", p_new["own_notes"])
+                self.assertIn("700003", p_new["own_notes"])
+                self.assertNotIn("700002", p_new["own_notes"])
+            finally:
+                na.NOTE_POOL_CACHE_FILE = orig_pool
+                na.NOTE_OVERRIDES_FILE = orig_ov
+
+    def test_equip_watermark_and_unverified_level_does_not_lock_true_level(self):
+        import equipment_advisor as ea
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pool_file = os.path.join(tmp, "equip_pool.json")
+            ov_file = os.path.join(tmp, "equip_overrides.json")
+            docs_dir = os.path.join(tmp, "Documents")
+            log_dir = os.path.join(docs_dir, "Logs")
+            os.makedirs(log_dir, exist_ok=True)
+
+            old_ts = time.time() - 3600.0
+            ts_prefix = time.strftime("[%m-%d %H:%M:%S]", time.localtime(old_ts))
+            log_path = os.path.join(log_dir, time.strftime("%m_%d___%H_%M_%S___log.txt", time.localtime(old_ts)))
+            with open(log_path, "w", encoding="utf-8") as f:
+                f.write(
+                    f"{ts_prefix} supactor_card_ids = {{ [1] = 10001, [2] = 10002 }}\n"
+                    f"{ts_prefix} supactor_borrow_info = {{ abbr_info = {{ avatar = {{}} }}, supactor_data = {{}} }}\n"
+                    f"{ts_prefix} supactor_dict = {{\n"
+                    f"  [10001] = {{ awake_level = 0, break_level = 1, card_id = 10001, cfg_id = 11002, level = 30, used_status = 0 }},\n"
+                    f"  [10002] = {{ awake_level = 0, break_level = 0, card_id = 10002, cfg_id = 15002, level = 20, used_status = 0 }}\n"
+                    f"}}\n"
+                )
+            os.utime(log_path, (old_ts, old_ts))
+
+            orig_pool, orig_ov = ea.EQUIP_POOL_FILE, ea.EQUIP_OVERRIDES_FILE
+            try:
+                ea.EQUIP_POOL_FILE = pool_file
+                ea.EQUIP_OVERRIDES_FILE = ov_file
+                ea._CACHED_DATA = None
+                ea._CACHED_MTIMES = None
+
+                # 1. 视觉完整核销只看到 11002（且未读出等级 level_detected=False），没看到 15002
+                r_vis = ea.merge_visual_equip_scan(
+                    [{"cfg_id": 11002, "level": 50, "level_detected": False, "awake_level": 0, "break_level": 0}],
+                    authoritative_sweep=True,
+                    pool_file=pool_file,
+                )
+                self.assertTrue(r_vis["ok"])
+                self.assertTrue(r_vis["authoritative_sweep"])
+
+                # 2. 日志重扫：15002 早于水印绝不复活；11002 因 level_verified=False，日志真实 Lv.30 正确覆盖假 Lv.50！
+                ep = ea.sync_equip_pool(docs_dir=docs_dir, log_dir=log_dir, force_rescan=True)
+                self.assertIn("11002", ep["owned_cards"])
+                self.assertNotIn("15002", ep["owned_cards"])
+                self.assertEqual(ep["owned_cards"]["11002"]["level"], 30)
+                self.assertEqual(ep["owned_cards"]["11002"]["card_id"], 10001)
+            finally:
+                ea.EQUIP_POOL_FILE = orig_pool
+                ea.EQUIP_OVERRIDES_FILE = orig_ov
+                ea._CACHED_DATA = None
+                ea._CACHED_MTIMES = None
+
+    def test_cloud_sync_note_pool_authoritative_sweep_prunes_stale_remote(self):
+        import cloud_sync as cs
+
+        local_bundle = {
+            "schema_version": 1,
+            "updated_at": 2000.0,
+            "note_pool": {
+                "owned_actors": [1030],
+                "own_notes": {
+                    "700001": {"note_id": 700001, "actor_id": 1030, "score": 640, "rank": 7, "visual_seen_at": 2000.0},
+                },
+                "borrowed_notes": {
+                    "800001": {"note_id": 800001, "actor_id": 1007, "score": 660, "rank": 7, "friend": "留存好友", "borrow_sources": ["friend"], "visual_seen_at": 2000.0},
+                },
+                "bucket_sweeps": {
+                    "own": {"mtime": 2000.0, "date": "2026-12-01", "count": 1},
+                    "friend": {"mtime": 2000.0, "date": "2026-12-01", "count": 1},
+                },
+                "last_authoritative_sweep_mtime": 2000.0,
+            },
+        }
+        remote_bundle = {
+            "schema_version": 1,
+            "updated_at": 1500.0,
+            "note_pool": {
+                "owned_actors": [1030, 1015, 1046],
+                "own_notes": {
+                    "700001": {"note_id": 700001, "actor_id": 1030, "score": 640, "rank": 7, "log_seen_at": 1200.0},
+                    # 远端残留旧卡（早于 local 2000.0 水印）-> 必须淘汰！
+                    "700002": {"note_id": 700002, "actor_id": 1015, "score": 310, "rank": 5, "log_seen_at": 1200.0},
+                    # 远端晚于水印的新卡（2100.0 > 2000.0）-> 必须保留！
+                    "700003": {"note_id": 700003, "actor_id": 1046, "score": 720, "rank": 7, "log_seen_at": 2100.0},
+                },
+                "borrowed_notes": {
+                    "800002": {"note_id": 800002, "actor_id": 1002, "score": 610, "rank": 7, "friend": "已删好友", "borrow_sources": ["friend"], "log_seen_at": 1200.0},
+                },
+                "bucket_sweeps": {
+                    "own": {"mtime": 1000.0, "date": "2026-11-30", "count": 2},
+                    "friend": {"mtime": 1000.0, "date": "2026-11-30", "count": 2},
+                },
+                "last_authoritative_sweep_mtime": 1000.0,
+            },
+        }
+        merged = cs.merge_sync_bundle(local_bundle, remote_bundle)
+        m_np = merged["note_pool"]
+        self.assertIn("700001", m_np["own_notes"])
+        self.assertNotIn("700002", m_np["own_notes"])
+        self.assertIn("700003", m_np["own_notes"])
+        self.assertIn("700002", m_np.get("soft_archived_own") or {})
+        self.assertIn("800001", m_np["borrowed_notes"])
+        self.assertNotIn("800002", m_np["borrowed_notes"])
+        self.assertIn("800002", m_np.get("soft_archived_borrowed") or {})
 
 
 if __name__ == "__main__":

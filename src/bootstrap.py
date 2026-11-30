@@ -42,6 +42,7 @@ import io  # noqa: F401
 import math  # noqa: F401
 import mimetypes  # noqa: F401
 import platform  # noqa: F401
+import queue  # noqa: F401
 import re  # noqa: F401
 import secrets  # noqa: F401
 import signal  # noqa: F401

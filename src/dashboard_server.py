@@ -45,6 +45,7 @@ import equipment_advisor
 import live_coach as lc
 import note_advisor
 import platform_compat
+import skill_advisor
 from log_mirror import LiveLogMirror
 
 try:
@@ -656,7 +657,7 @@ class DashboardEngine:
             freshness = {
                 "state": "dirty",
                 "label": "检测到变动",
-                "hint": f"检测到近期{'、'.join(dirty_reasons[:3])}，建议点击扫描同步或在下方手动核对。",
+                "hint": f"检测到近期{'、'.join(dirty_reasons[:3])}，可前往「笔记与配装」跟拍对齐。",
                 "dirty_reasons": dirty_reasons,
                 "dirty_count": len(unverified_events),
             }
@@ -664,7 +665,7 @@ class DashboardEngine:
             freshness = {
                 "state": "log_only",
                 "label": "仅日志推算",
-                "hint": "当前仅根据已上场育成日志自动推算；未上场 SSR 可在「我的 SSR 器材池」手动补录。",
+                "hint": "当前仅根据已上场育成日志自动推算，可在「笔记与配装」一键跟拍对齐。",
                 "dirty_reasons": [],
                 "dirty_count": 0,
             }
@@ -678,6 +679,30 @@ class DashboardEngine:
             if not rar or rar == "SSR":
                 owned_ssr_count += 1
 
+        eq_fr = dict(epool.get("freshness") or {})
+        eq_fr["last_sweep_mtime"] = eq_sweep
+        eq_fr["last_sweep_date"] = time.strftime("%Y-%m-%d", time.localtime(eq_sweep)) if eq_sweep > 0.0 else ""
+        eq_fr["ssr_count"] = owned_ssr_count
+        if eq_fr.get("state") == "dirty" and eq_fr.get("dirty_reasons"):
+            eq_fr["hint"] = f"检测到近期{'、'.join(eq_fr['dirty_reasons'][:3])}，可点击「跟拍对齐」或手动补录。"
+
+        note_buckets = self._build_note_buckets_status(npool)
+        notes_dirty = bool((note_buckets.get("own") or {}).get("state") == "dirty")
+        equips_dirty = bool(eq_fr.get("state") == "dirty")
+        attn_parts: list[str] = []
+        if notes_dirty:
+            n_reasons = (npool.get("freshness") or {}).get("dirty_reasons") or ["笔记变动"]
+            attn_parts.append(f"笔记（{'、'.join(n_reasons[:2])}）")
+        if equips_dirty:
+            e_reasons = eq_fr.get("dirty_reasons") or ["器材变动"]
+            attn_parts.append(f"器材（{'、'.join(e_reasons[:2])}）")
+        asset_attention = {
+            "dirty": bool(notes_dirty or equips_dirty),
+            "notes_dirty": notes_dirty,
+            "equips_dirty": equips_dirty,
+            "summary": " · ".join(attn_parts),
+        }
+
         return {
             "log_dir_ok": log_dir_ok,
             "runs_count": len(runs_list),
@@ -687,8 +712,9 @@ class DashboardEngine:
             "owned_equips": owned_ssr_count,
             "owned_equips_total": len(owned_cards_map),
             "freshness": freshness,
-            "equip_freshness": epool.get("freshness") or {},
-            "note_buckets": self._build_note_buckets_status(npool),
+            "equip_freshness": eq_fr,
+            "note_buckets": note_buckets,
+            "asset_attention": asset_attention,
         }
 
     def scan_runs_and_sync_pools(
@@ -765,6 +791,30 @@ class DashboardEngine:
         except Exception:
             pass
         self._trigger_cloud_push_background()
+        res["sync_status"] = self._compute_sync_status()
+        return res
+
+    def clear_visual_notes(
+        self,
+        *,
+        bucket: str = "all",
+        note_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """清理视觉扫描写入的临时笔记（v_*），严格保留所有游戏日志真值笔记，并刷新作战室缓存。"""
+        if self._note_live_scan.get("active"):
+            self.stop_note_live_scan(commit=False)
+        res = note_advisor.clear_visual_notes(
+            bucket=bucket,
+            note_id=note_id,
+            pool_file=NOTE_POOL_FILE,
+        )
+        if res.get("ok"):
+            self.invalidate_caches()
+            try:
+                export_static_snapshot(self)
+            except Exception:
+                pass
+            self._trigger_cloud_push_background()
         res["sync_status"] = self._compute_sync_status()
         return res
 
@@ -1231,10 +1281,12 @@ class DashboardEngine:
         recent_cards: list[dict[str, Any]] = []
         if sess is not None:
             for bname in ("own", "friend", "guild"):
-                bs = sess.buckets.get(bname)
-                if not bs:
-                    continue
-                for c in list(bs.cards.values()):
+                snap_cards = (
+                    sess.snapshot_bucket_cards(bname)
+                    if hasattr(sess, "snapshot_bucket_cards")
+                    else list((sess.buckets.get(bname).cards.values()) if sess.buckets.get(bname) else ())
+                )
+                for c in snap_cards:
                     aid = int(c.get("actor_id") or 0)
                     cname = str(c.get("actor_name") or (self.chars.get(aid, {}) or {}).get("short_name") or (f"#{aid}" if aid else "未知"))
                     recent_cards.append({
@@ -1244,8 +1296,12 @@ class DashboardEngine:
                         "rank": int(c.get("rank") or 0),
                         "score": int(c.get("score") or 0),
                         "friend": str(c.get("friend") or ""),
+                        "_seq": int(c.get("_seq") or 0),
                     })
-            recent_cards.sort(key=lambda x: (-x["rank"], -x["score"], x["bucket"]))
+            # 按最新扫入顺序倒序展示，让玩家滚动到哪里就实时看到哪张新卡
+            recent_cards.sort(key=lambda x: (-x["_seq"], -x["rank"], -x["score"], x["bucket"]))
+            for rc in recent_cards:
+                rc.pop("_seq", None)
 
         commit_res = state_dict.get("commit_result") if isinstance(state_dict.get("commit_result"), dict) else None
         green_buckets = [tab_labels[k] for k in ("own", "friend", "guild") if (three_lights.get(k) or {}).get("light") == "green"]
@@ -1345,6 +1401,10 @@ class DashboardEngine:
             session = note_visual_scanner.NoteVisualScanSession(
                 cur_main_actor_id=cur_main_actor_id,
                 known_friends=known_friends,
+                boundary_confirm_frames=2,
+                mixed_order_confirm_frames=2,
+                debounce_ghost_cards=True,
+                async_ocr=True,
             )
             self._note_live_scan.update({
                 "active": True,
@@ -1448,6 +1508,11 @@ class DashboardEngine:
                 except Exception:
                     pass
                 self._trigger_cloud_push_background()
+        if sess is not None and hasattr(sess, "close"):
+            try:
+                sess.close()
+            except Exception:
+                pass
 
         with self._live_scan_lock:
             final_snap = self._build_note_live_snapshot(self._note_live_scan, include_sync=True)
@@ -1902,6 +1967,7 @@ class DashboardEngine:
                 "harmony_star": int(n.get("harmony_star") or 0),
                 "stat_bonuses": n.get("stat_bonuses") or {},
                 "cap_bonuses": n.get("cap_bonuses") or {},
+                "position_sticker": str(n.get("position_sticker") or ""),
             }
 
         own_notes = [_serialize_note(n, "own") for n in own_notes_raw.values()]
@@ -2026,11 +2092,20 @@ class DashboardEngine:
                 "awake_level": int(ow["awake_level"]) if ow else 0,
             })
 
+        eq_sweep = float(equip_pool.get("last_authoritative_sweep_mtime") or 0.0)
+        eq_fr = dict(equip_pool.get("freshness") or {})
+        eq_fr["last_sweep_mtime"] = eq_sweep
+        eq_fr["last_sweep_date"] = time.strftime("%Y-%m-%d", time.localtime(eq_sweep)) if eq_sweep > 0.0 else ""
+        eq_fr["ssr_count"] = sum(1 for x in owned_equips if str(x.get("rarity") or "SSR").upper() == "SSR")
+        if eq_fr.get("state") == "dirty" and eq_fr.get("dirty_reasons"):
+            eq_fr["hint"] = f"检测到近期{'、'.join(eq_fr['dirty_reasons'][:3])}，点击「跟拍对齐」自动核销更新。"
+
         return {
             "characters": characters,
             "own_notes": own_notes,
             "borrowed_notes": bor_notes,
             "note_buckets": self._build_note_buckets_status(note_pool),
+            "equip_freshness": eq_fr,
             "owned_equips": owned_equips,
             "borrowed_equips": borrowed_equips,
             "borrow_lenders": equip_pool.get("borrow_lenders") if isinstance(equip_pool.get("borrow_lenders"), dict) else {},
@@ -2139,6 +2214,16 @@ class DashboardEngine:
             for item in ab.get(k) or []:
                 item["head"] = _head_url(item.get("actor_id"), self.head_map)
 
+        # 3. 角色双维进攻画像（起手站位 + 出手动作）与当前选技模式
+        offense_profile = skill_advisor.get_char_offense_profile(char_id)
+        replay_cache = _safe_read_json(os.path.join(DATA_DIR, "pvp_offense_stats.json"), {})
+        if isinstance(replay_cache, dict):
+            rc_char = replay_cache.get(str(char_id))
+            if isinstance(rc_char, dict) and rc_char:
+                offense_profile["replay_stats"] = rc_char
+        cur_hud_cfg = lc.load_hud_config()
+        cur_skill_mode = skill_advisor.normalize_skill_mode(cur_hud_cfg.get("skill_mode"))
+
         return {
             "character": {
                 "id": char_id,
@@ -2151,6 +2236,8 @@ class DashboardEngine:
                 "recommend_train": list(cobj.get("recommend_train") or []),
                 "rec_stats_str": note_adv.get("rec_stats_str", ""),
             },
+            "offense_profile": offense_profile,
+            "skill_mode": cur_skill_mode,
             "notes": {
                 "is_empty_pool": bool(note_adv.get("is_empty_pool", False)),
                 "borrow_combos": [_fmt_combo(c) for c in (note_adv.get("borrow_combos") or [])[:8]],
@@ -2173,6 +2260,36 @@ class DashboardEngine:
                 "owned_pvp_note": eq_adv.get("owned_pvp_note", ""),
                 "wish_headline": eq_adv.get("wish_headline", ""),
             },
+        }
+
+    def get_hud_config(self) -> dict:
+        """读取当前 HUD 配置（含 skill_mode），供作战室与控制台双向同步。"""
+        cfg = lc.load_hud_config()
+        return {
+            "ok": True,
+            "skill_mode": skill_advisor.normalize_skill_mode(cfg.get("skill_mode")),
+            "config": cfg,
+        }
+
+    def update_hud_config(self, patch: dict) -> dict:
+        """安全更新 HUD 配置（如 skill_mode）并落盘至 config/hud_config.json。"""
+        if not isinstance(patch, dict):
+            return {"ok": False, "error": "请求体必须为 JSON 对象"}
+        cfg = lc.load_hud_config()
+        if "skill_mode" in patch:
+            raw_mode = str(patch.get("skill_mode") or "").strip().lower()
+            if raw_mode not in ("score", "combat"):
+                return {"ok": False, "error": "skill_mode 仅支持 score 或 combat"}
+            cfg["skill_mode"] = raw_mode
+        if "diegetic_mode" in patch:
+            cfg["diegetic_mode"] = bool(patch["diegetic_mode"])
+        if "follow_game_focus" in patch:
+            cfg["follow_game_focus"] = bool(patch["follow_game_focus"])
+        saved = lc.save_hud_config(cfg)
+        return {
+            "ok": True,
+            "skill_mode": skill_advisor.normalize_skill_mode(saved.get("skill_mode")),
+            "config": saved,
         }
 
     def get_compatibility_data(self) -> dict:
@@ -2734,6 +2851,11 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
 
         def do_POST(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/api/hud-config":
+                body = self._read_json_body()
+                res = engine.update_hud_config(body)
+                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                return
             if parsed.path == "/api/refresh":
                 res = engine.refresh_all(log_dir=getattr(live_monitor, "log_dir", None))
                 self._send_json(res)
@@ -2767,6 +2889,13 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
                     os.path.dirname(ld) if (ld and os.path.basename(ld).lower() == "logs") else None
                 )
                 res = engine.unarchive_note(nid, docs_dir=dd, log_dir=ld)
+                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                return
+            if parsed.path == "/api/notes/clear-visual":
+                body = self._read_json_body()
+                bucket = str(body.get("bucket") or "all").strip() or "all"
+                nid = str(body.get("note_id") or "").strip() or None
+                res = engine.clear_visual_notes(bucket=bucket, note_id=nid)
                 self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
                 return
             if parsed.path == "/api/equips/override":
@@ -2854,7 +2983,7 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
                     t_aid = getattr(live_monitor.tailer, "cur_main_actor_id", None)
                     if t_aid:
                         cur_aid = int(t_aid)
-                interval_sec = float(body.get("interval_sec") or 0.5)
+                interval_sec = float(body.get("interval_sec") or 0.2)
                 max_dur = float(body.get("max_duration_sec") or 150.0)
                 res = engine.start_note_live_scan(
                     view_type=view_type,
@@ -2927,6 +3056,9 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
                     aid = int(aid_str) if aid_str.isdigit() else None
                     h_star = int(h_str) if h_str.isdigit() else 0
                     self._send_json(engine.get_note_activation(note_id=note_id, actor_id=aid, harmony_star=h_star))
+                    return
+                if path == "/api/hud-config":
+                    self._send_json(engine.get_hud_config())
                     return
                 if path == "/api/live":
                     self._send_json(live_monitor.get_snapshot())

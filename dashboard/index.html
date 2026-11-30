@@ -42,7 +42,9 @@
       <nav class="main-nav" role="tablist" aria-label="主视图导航">
         <button class="nav-btn active" data-view="overview" role="tab" aria-selected="true" type="button">总览</button>
         <button class="nav-btn" data-view="runs" role="tab" aria-selected="false" type="button">单局复盘</button>
-        <button class="nav-btn" data-view="box" role="tab" aria-selected="false" type="button">笔记与配装</button>
+        <button class="nav-btn" data-view="box" role="tab" aria-selected="false" type="button">
+          笔记与配装<span class="nav-attention-dot hidden" id="nav-box-dot" aria-hidden="true"></span>
+        </button>
         <button class="nav-btn" data-view="compat" role="tab" aria-selected="false" type="button">相性查询</button>
         <button class="nav-btn" data-view="plans" role="tab" aria-selected="false" type="button">计划与攻略</button>
         <button class="nav-btn" data-view="live" role="tab" aria-selected="false" type="button">
@@ -67,7 +69,7 @@
             <path d="M17.2 17c2.1.1 3.8 1.9 3.8 4" />
           </svg>
         </button>
-        <button id="btn-refresh-all" class="icon-btn" type="button" title="重新加载本地归档与快照" aria-label="重新加载本地归档与快照">
+        <button id="btn-refresh-all" class="icon-btn" type="button" title="同步新完赛战绩与日志详情" aria-label="同步新完赛战绩与日志详情">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M21 12a9 9 0 1 1-2.64-6.36" />
             <polyline points="21 3 21 9 15 9" />
@@ -125,10 +127,8 @@
           </div>
           <div class="head-controls">
             <span class="panel-sub" id="overview-updated"></span>
-            <button id="btn-overview-scan" class="action-btn" type="button" title="扫描本地游戏日志并同步战绩与角色/笔记/器材池">🔄 重新扫描</button>
           </div>
         </div>
-        <div id="overview-sync-bar"></div>
         <div id="overview-warnings"></div>
         <div class="goal-grid" id="overview-bottlenecks"></div>
       </section>
@@ -258,9 +258,9 @@
         <div class="panel-head">
           <div class="seg" id="box-sub-seg">
             <button type="button" class="seg-btn active" data-btab="gap">主力彩笔记缺口墙</button>
-            <button type="button" class="seg-btn" data-btab="own_notes">我的自备笔记</button>
+            <button type="button" class="seg-btn" data-btab="own_notes">我的自备笔记<span class="sub-attention-dot hidden" id="sub-dot-own" aria-hidden="true"></span></button>
             <button type="button" class="seg-btn" data-btab="bor_notes">好友可借笔记</button>
-            <button type="button" class="seg-btn" data-btab="equips">我的 SSR 器材池</button>
+            <button type="button" class="seg-btn" data-btab="equips">我的 SSR 器材池<span class="sub-attention-dot hidden" id="sub-dot-equips" aria-hidden="true"></span></button>
           </div>
           <div class="head-controls">
             <input id="box-search" class="ctrl-input" type="search" placeholder="筛选角色、好友或词条…" />

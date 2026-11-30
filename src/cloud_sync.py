@@ -1059,9 +1059,18 @@ def _merge_single_note(nid_a: str, note_a: dict, nid_b: str, note_b: dict) -> tu
         merged["borrow_sources"] = borrow_sources
 
     # 软归档时间戳 / 重新见到时间戳协调
+    vis_ts = max(
+        _parse_timestamp(note_a.get("visual_seen_at")),
+        _parse_timestamp(note_b.get("visual_seen_at")),
+    )
+    log_ts = max(
+        _parse_timestamp(note_a.get("log_seen_at")),
+        _parse_timestamp(note_b.get("log_seen_at")),
+    )
     seen_ts = max(
         _parse_timestamp(note_a.get("seen_at") or note_a.get("visual_seen_at")),
         _parse_timestamp(note_b.get("seen_at") or note_b.get("visual_seen_at")),
+        vis_ts,
     )
     soft_arch_ts = max(
         _parse_timestamp(note_a.get("soft_archived_at")),
@@ -1071,6 +1080,10 @@ def _merge_single_note(nid_a: str, note_a: dict, nid_b: str, note_b: dict) -> tu
         _parse_timestamp(note_a.get("unarchived_at")),
         _parse_timestamp(note_b.get("unarchived_at")),
     )
+    if vis_ts > 0:
+        merged["visual_seen_at"] = vis_ts
+    if log_ts > 0:
+        merged["log_seen_at"] = log_ts
     if seen_ts > 0:
         merged["seen_at"] = seen_ts
     if unarch_ts > 0:
@@ -1546,7 +1559,7 @@ def _merge_note_pool(
         float(rp.get("last_authoritative_sweep_mtime") or 0.0),
     )
 
-    # 5. 合并 P1-B 顶层扩展字段：bucket_sweeps / nickname_bindings / soft_archived_borrowed
+    # 5. 合并 P1-B 顶层扩展字段：bucket_sweeps / nickname_bindings / soft_archived_own / soft_archived_borrowed
     merged_bucket_sweeps: dict[str, dict] = {}
     for src_pool in (rp, lp):
         raw_bs = src_pool.get("bucket_sweeps")
@@ -1569,6 +1582,86 @@ def _merge_note_pool(
     if "own" in merged_bucket_sweeps:
         last_sweep = max(last_sweep, float(merged_bucket_sweeps["own"].get("mtime") or 0.0))
 
+    # 5.5 权威存在性协调（与 _merge_equip_pool 对称）：
+    # 若某端拥有严格更新的 bucket_sweeps[bk].mtime，则淘汰另一端未在新盘点中出现且观测时间早于水印的旧残留卡
+    def _note_obs_ts(note: dict) -> float:
+        return max(
+            _parse_timestamp(note.get("visual_seen_at")),
+            _parse_timestamp(note.get("seen_at")),
+            _parse_timestamp(note.get("log_seen_at")),
+        )
+
+    def _bucket_sweep_mtime(src_pool: dict, bk: str) -> float:
+        bs = src_pool.get("bucket_sweeps") if isinstance(src_pool.get("bucket_sweeps"), dict) else {}
+        mt = float((bs.get(bk) or {}).get("mtime") or 0.0) if isinstance(bs.get(bk), dict) else 0.0
+        if bk == "own":
+            mt = max(mt, float(src_pool.get("last_authoritative_sweep_mtime") or 0.0))
+        return mt
+
+    swept_out_own: dict[str, dict] = {}
+    l_own_sw = _bucket_sweep_mtime(lp, "own")
+    r_own_sw = _bucket_sweep_mtime(rp, "own")
+    if l_own_sw != r_own_sw and max(l_own_sw, r_own_sw) > 0.0:
+        newer_own_pool = lp if l_own_sw > r_own_sw else rp
+        newer_own_ts = max(l_own_sw, r_own_sw)
+        newer_own_map = newer_own_pool.get("own_notes") if isinstance(newer_own_pool.get("own_notes"), dict) else {}
+        if newer_own_map:
+            for nid_str in list(merged_own.keys()):
+                note = merged_own[nid_str]
+                in_newer = (
+                    nid_str in newer_own_map
+                    or _find_matching_own_note_id(newer_own_map, nid_str, note) is not None
+                )
+                if not in_newer and _note_obs_ts(note) <= newer_own_ts:
+                    popped = merged_own.pop(nid_str)
+                    if not str(nid_str).startswith("v_"):
+                        swept_out_own[nid_str] = {
+                            "archived_at": newer_own_ts,
+                            "archived_date": str((merged_bucket_sweeps.get("own") or {}).get("date") or ""),
+                            "reason": "cloud_sweep_missing:own",
+                            "note": popped,
+                        }
+
+    swept_out_bor: dict[str, dict] = {}
+    for bk in ("friend", "guild"):
+        l_bk_sw = _bucket_sweep_mtime(lp, bk)
+        r_bk_sw = _bucket_sweep_mtime(rp, bk)
+        if l_bk_sw == r_bk_sw or max(l_bk_sw, r_bk_sw) <= 0.0:
+            continue
+        newer_pool = lp if l_bk_sw > r_bk_sw else rp
+        newer_ts = max(l_bk_sw, r_bk_sw)
+        newer_bor_all = newer_pool.get("borrowed_notes") if isinstance(newer_pool.get("borrowed_notes"), dict) else {}
+        newer_bor_bk = {
+            k: v
+            for k, v in newer_bor_all.items()
+            if isinstance(v, dict) and bk in _merge_borrow_sources(v, {})
+        }
+        if not newer_bor_bk:
+            continue
+        for nid_str in list(merged_bor.keys()):
+            nb = merged_bor[nid_str]
+            srcs = _merge_borrow_sources(nb, {})
+            if srcs and bk not in srcs:
+                continue
+            if not srcs and bk != "friend":
+                continue
+            in_newer = (
+                nid_str in newer_bor_bk
+                or _find_matching_borrow_note_id(newer_bor_bk, nid_str, nb) is not None
+            )
+            if not in_newer and _note_obs_ts(nb) <= newer_ts:
+                rem = [s for s in (srcs or ["friend"]) if s != bk]
+                if rem:
+                    nb["borrow_sources"] = rem
+                else:
+                    popped_b = merged_bor.pop(nid_str)
+                    swept_out_bor[nid_str] = {
+                        "archived_at": newer_ts,
+                        "archived_date": str((merged_bucket_sweeps.get(bk) or {}).get("date") or ""),
+                        "reason": f"cloud_sweep_missing:{bk}",
+                        "note": popped_b,
+                    }
+
     merged_nick_bindings: dict[str, str] = {}
     for src_pool in (rp, lp):
         raw_nb = src_pool.get("nickname_bindings")
@@ -1581,7 +1674,25 @@ def _merge_note_pool(
                 continue
             merged_nick_bindings[fk] = rv
 
-    merged_soft_archived: dict[str, dict] = {}
+    merged_soft_archived_own: dict[str, dict] = dict(swept_out_own)
+    for src_pool in (rp, lp):
+        raw_sao = src_pool.get("soft_archived_own")
+        if not isinstance(raw_sao, dict):
+            continue
+        for nid_str, sa_obj in raw_sao.items():
+            k = str(nid_str or "").strip()
+            if not k or not isinstance(sa_obj, dict):
+                continue
+            if k in merged_own or k in archived_ids:
+                continue
+            sa_note = sa_obj.get("note")
+            if isinstance(sa_note, dict) and _find_matching_own_note_id(merged_own, k, sa_note) is not None:
+                continue
+            prev_sa = merged_soft_archived_own.get(k)
+            if prev_sa is None or _parse_timestamp(sa_obj.get("archived_at")) >= _parse_timestamp(prev_sa.get("archived_at")):
+                merged_soft_archived_own[k] = copy.deepcopy(sa_obj)
+
+    merged_soft_archived: dict[str, dict] = dict(swept_out_bor)
     for src_pool in (rp, lp):
         raw_sa = src_pool.get("soft_archived_borrowed")
         if not isinstance(raw_sa, dict):
@@ -1621,6 +1732,7 @@ def _merge_note_pool(
         "last_authoritative_sweep_mtime": last_sweep,
         "bucket_sweeps": merged_bucket_sweeps,
         "nickname_bindings": merged_nick_bindings,
+        "soft_archived_own": merged_soft_archived_own,
         "soft_archived_borrowed": merged_soft_archived,
     }
 

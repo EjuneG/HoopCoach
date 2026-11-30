@@ -39,6 +39,12 @@ if _SRC_DIR not in sys.path:
 
 from platform_compat import BASE_DIR, resolve_game_dirs
 
+try:
+    from local_ocr import nickname_fingerprint_distance as _nick_fp_distance
+except Exception:  # pragma: no cover
+    def _nick_fp_distance(fp_a: str, fp_b: str) -> int:
+        return 0 if (fp_a and fp_a == fp_b) else 64
+
 _CACHE_LOCK = threading.Lock()
 
 DOCS_DIR, LOG_DIR = resolve_game_dirs(interactive_on_missing=False)
@@ -90,8 +96,8 @@ MANUAL_BORROW_OVERRIDES: dict[str, dict] = {}
 
 
 def _load_note_overrides_raw() -> dict:
-    """读取 config/note_overrides.json 原始结构（不存在或异常时返回默认骨架）。"""
-    base = {
+    """读取 config/note_overrides.json 原始结构（不存在或异常时返回默认骨架，保留云同步 _lww_meta）。"""
+    base: dict = {
         "archived_own_note_ids": [],
         "archived_borrow_note_ids": [],
         "manual_borrow_overrides": {},
@@ -113,9 +119,46 @@ def _load_note_overrides_raw() -> dict:
                 base["manual_borrow_overrides"] = dict(raw["manual_borrow_overrides"])
             if isinstance(raw.get("archived_snapshots"), dict):
                 base["archived_snapshots"] = dict(raw["archived_snapshots"])
+            if isinstance(raw.get("_lww_meta"), dict):
+                base["_lww_meta"] = {
+                    str(mk): (dict(mv) if isinstance(mv, dict) else mv)
+                    for mk, mv in raw["_lww_meta"].items()
+                }
     except Exception:
         pass
     return base
+
+
+def _remove_manual_borrow_overrides(note_ids: Iterable[str], *, now_ts: Optional[float] = None) -> list[str]:
+    """当完整视觉核销证实历史手动借用条已不在列表中时，从 config/note_overrides.json 清理并写入删除墓碑。"""
+    targets = {str(x).strip() for x in (note_ids or ()) if str(x).strip()}
+    if not targets or not NOTE_OVERRIDES_FILE or not os.path.isfile(NOTE_OVERRIDES_FILE):
+        return []
+    raw_ov = _load_note_overrides_raw()
+    mbo = raw_ov.get("manual_borrow_overrides")
+    if not isinstance(mbo, dict) or not mbo:
+        return []
+    removed_keys: list[str] = []
+    ts_val = round(float(now_ts if now_ts is not None else time.time()), 3)
+    lww = raw_ov.setdefault("_lww_meta", {})
+    if not isinstance(lww, dict):
+        lww = {}
+        raw_ov["_lww_meta"] = lww
+    mb_meta = lww.setdefault("manual_borrow", {})
+    if not isinstance(mb_meta, dict):
+        mb_meta = {}
+        lww["manual_borrow"] = mb_meta
+    for k in list(mbo.keys()):
+        if str(k).strip() in targets:
+            mbo.pop(k, None)
+            mb_meta[str(k).strip()] = {"_updated_at": ts_val, "_deleted": True}
+            removed_keys.append(str(k).strip())
+    if removed_keys:
+        try:
+            _atomic_write_json(NOTE_OVERRIDES_FILE, raw_ov)
+        except Exception:
+            pass
+    return removed_keys
 
 
 def _load_note_overrides() -> tuple[set[str], dict[str, dict]]:
@@ -153,25 +196,79 @@ def classify_note_origin(note_id: str, last_seen: str) -> tuple[str, str]:
     return "log", (f"{m_any.group(1)}-{m_any.group(2)}" if m_any else "")
 
 
+def _extract_log_line_timestamp(text: str, pos: int, fallback_mtime: float) -> float:
+    """从日志块位置回溯所在行首（或最近带时间戳行首）的 `[MM-DD HH:MM:SS]`，转为 epoch 秒。"""
+    if not text or pos < 0:
+        return round(float(fallback_mtime or 0.0), 3)
+    # 日志对象通常多行缩进打印，向前最多回溯 1200 字符寻找最近一个 `[MM-DD HH:MM:SS]` 行首
+    scan_start = max(0, pos - 1200)
+    snippet = text[scan_start : min(len(text), pos + 64)]
+    matches = list(re.finditer(r"(?:^|\n)\ufeff?\[(\d{2})-(\d{2})\s+(\d{2}):(\d{2}):(\d{2})\]", snippet))
+    if not matches:
+        return round(float(fallback_mtime or 0.0), 3)
+    mon, day, hh, mm, ss = (int(x) for x in matches[-1].groups())
+    try:
+        ref_ts = float(fallback_mtime or time.time())
+        ref_tm = time.localtime(ref_ts)
+        yr = ref_tm.tm_year
+        cand = time.mktime((yr, mon, day, hh, mm, ss, 0, 0, -1))
+        if cand > ref_ts + 86400.0:
+            cand = time.mktime((yr - 1, mon, day, hh, mm, ss, 0, 0, -1))
+        elif cand < ref_ts - 300 * 86400.0:
+            cand = time.mktime((yr + 1, mon, day, hh, mm, ss, 0, 0, -1))
+        return round(float(cand), 3)
+    except Exception:
+        return round(float(fallback_mtime or 0.0), 3)
+
+
+def _parse_last_seen_to_epoch(last_seen: str, ref_ts: Optional[float] = None) -> float:
+    """将历史缓存中的 `last_seen`（日志文件名或 `visual_MM_DD_HH_MM`）映射为可比较的 epoch 秒。"""
+    ls = str(last_seen or "").strip()
+    if not ls or ls == "manual_confirmed":
+        return 0.0
+    m_log = re.match(r"^(\d{2})_(\d{2})___(\d{2})_(\d{2})_(\d{2})", ls)
+    if m_log:
+        mon, day, hh, mm, ss = (int(x) for x in m_log.groups())
+    else:
+        m_vis = re.search(r"visual_(\d{2})_(\d{2})_(\d{2})_(\d{2})", ls)
+        if not m_vis:
+            return 0.0
+        mon, day, hh, mm = (int(x) for x in m_vis.groups())
+        ss = 0
+    try:
+        base_ts = float(ref_ts if ref_ts is not None else time.time())
+        yr = time.localtime(base_ts).tm_year
+        cand = time.mktime((yr, mon, day, hh, mm, ss, 0, 0, -1))
+        if cand > base_ts + 45 * 86400.0:
+            cand = time.mktime((yr - 1, mon, day, hh, mm, ss, 0, 0, -1))
+        return round(float(cand), 3)
+    except Exception:
+        return 0.0
+
+
+def _note_observed_ts(note: dict, *, ref_ts: Optional[float] = None) -> float:
+    """返回单条笔记最新的真实观测时间（综合 visual_seen_at、log_seen_at 与 last_seen）。"""
+    if not isinstance(note, dict):
+        return 0.0
+    v_ts = float(note.get("visual_seen_at") or 0.0)
+    l_ts = float(note.get("log_seen_at") or 0.0)
+    best = max(v_ts, l_ts)
+    if best > 0.0:
+        return best
+    return _parse_last_seen_to_epoch(str(note.get("last_seen") or ""), ref_ts=ref_ts)
+
+
 def _note_freshness_key(nid_str: str, note: dict) -> tuple:
     """
-    同好友助战笔记新旧排序键（越大越优先保留）：
-    日志真值 (2) > 手动确认 (1) > 视觉扫描缓存 (0)；同级别按 MM_DD_HH_MM_SS 与评分排序。
+    同好友助战笔记新旧排序键（越大越优先保留 · 谁新听谁）：
+    1. 真实观测时间戳第一优先（更新的视觉新卡稳赢旧日志卡，彻底消灭旧日志反杀新视觉）；
+    2. 同时间戳平局时才按字段精度决胜：日志真值 (2) > 手动确认 (1) > 视觉缓存 (0)。
     """
     ls = str(note.get("last_seen") or "").strip()
     origin, _ = classify_note_origin(nid_str, ls)
     prio = 2 if origin == "log" else (1 if origin == "manual" else 0)
-    ts_key = ""
-    m_log = re.match(r"^(\d{2})_(\d{2})___(\d{2})_(\d{2})_(\d{2})", ls)
-    if m_log:
-        ts_key = "".join(m_log.groups())
-    else:
-        m_vis = re.search(r"visual_(\d{2})_(\d{2})_(\d{2})_(\d{2})", ls)
-        if m_vis:
-            ts_key = "".join(m_vis.groups()) + "00"
-        else:
-            ts_key = ls
-    return (prio, ts_key, int(note.get("score") or 0), str(nid_str))
+    obs_ts = _note_observed_ts(note)
+    return (round(obs_ts, 3), prio, int(note.get("score") or 0), str(nid_str))
 
 
 def archive_note(note_id: str, bucket: str = "auto") -> dict:
@@ -214,6 +311,13 @@ def archive_note(note_id: str, bucket: str = "auto") -> dict:
         target_key = "archived_borrow_note_ids" if resolved_bucket == "borrow" else "archived_own_note_ids"
         if nid not in raw_ov[target_key]:
             raw_ov[target_key].append(nid)
+        now_ts = round(time.time(), 3)
+        lww = raw_ov.setdefault("_lww_meta", {})
+        if isinstance(lww, dict):
+            meta_bucket = "archived_borrow" if resolved_bucket == "borrow" else "archived_own"
+            bmeta = lww.setdefault(meta_bucket, {})
+            if isinstance(bmeta, dict):
+                bmeta[nid] = {"_updated_at": now_ts, "_deleted": False}
         if isinstance(removed_note, dict):
             snaps = raw_ov.setdefault("archived_snapshots", {})
             snaps[nid] = {"bucket": resolved_bucket, "note": dict(removed_note)}
@@ -261,11 +365,17 @@ def unarchive_note(
     with _CACHE_LOCK:
         raw_ov = _load_note_overrides_raw()
         changed = False
-        for key in ("archived_own_note_ids", "archived_borrow_note_ids"):
+        now_ts = round(time.time(), 3)
+        lww = raw_ov.setdefault("_lww_meta", {})
+        for key, meta_bucket in (("archived_own_note_ids", "archived_own"), ("archived_borrow_note_ids", "archived_borrow")):
             before = len(raw_ov[key])
             raw_ov[key] = [x for x in raw_ov[key] if str(x).strip() != nid]
             if len(raw_ov[key]) != before:
                 changed = True
+                if isinstance(lww, dict):
+                    bmeta = lww.setdefault(meta_bucket, {})
+                    if isinstance(bmeta, dict):
+                        bmeta[nid] = {"_updated_at": now_ts, "_deleted": True}
         snaps = raw_ov.get("archived_snapshots") or {}
         snap_entry = snaps.pop(nid, None) if isinstance(snaps, dict) else None
         if snap_entry is not None:
@@ -463,6 +573,11 @@ def format_note_highlights(note: dict, target_rec_stats: Optional[list] = None) 
     high_sp = [x for x in sp if x.get("type") in (101, 102, 103, 3) or x.get("star", 1) >= 2]
     if high_sp:
         parts.append(f"{high_sp[0]['name']}{high_sp[0]['star']}★")
+    elif note.get("position_sticker"):
+        pos_lbl_map = {"PG": "控卫适性", "SG": "分卫适性", "SF": "小前适性", "PF": "大前适性", "C": "中锋适性"}
+        ps = str(note.get("position_sticker") or "").strip()
+        if ps:
+            parts.append(pos_lbl_map.get(ps, ps))
 
     return " · ".join(parts) if parts else f"共{note.get('entry_num', 0)}条因子"
 
@@ -515,23 +630,63 @@ def sync_note_and_actor_pool(
         archived_ids = set(str(x) for x in cached.get("archived_ids", [])) | override_archived
         scanned_logs = {} if force_rescan else dict(cached.get("scanned_logs") or {})
         owned_set = set() if force_rescan else set(int(x) for x in cached.get("owned_actors", []) if int(x) in chars)
-        # 仅从缓存加载日志真值笔记与 P1-B 纯本地视觉笔记（保留后者以便后续日志实锤时原地升格，绝不保留旧版遗留脏键）
-        own_notes = {} if force_rescan else {
-            str(k): v
-            for k, v in cached.get("own_notes", {}).items()
-            if str(k) not in archived_ids
-            and (not str(k).startswith("v_") or _is_p1b_visual_note(v))
-        }
-        borrowed_notes = {} if force_rescan else {
-            str(k): v
-            for k, v in cached.get("borrowed_notes", {}).items()
-            if str(k) not in archived_ids
-            and (not str(k).startswith("v_") or _is_p1b_visual_note(v))
-        }
         bucket_sweeps = dict(cached.get("bucket_sweeps") or {}) if isinstance(cached.get("bucket_sweeps"), dict) else {}
+        own_sweep_ts = max(
+            float(cached.get("last_authoritative_sweep_mtime") or 0.0),
+            float((bucket_sweeps.get("own") or {}).get("mtime") or 0.0),
+        )
+        friend_sweep_ts = float((bucket_sweeps.get("friend") or {}).get("mtime") or 0.0)
+        guild_sweep_ts = float((bucket_sweeps.get("guild") or {}).get("mtime") or 0.0)
+
+        # 仅从缓存加载日志真值笔记与 P1-B 纯本地视觉笔记（保留后者以便后续日志实锤时原地升格，绝不保留旧版遗留脏键）
+        # 若某桶已完成权威视觉盘点，即便 force_rescan 也保留视觉在库快照，使日志重扫仅做深层词条补全、绝不复活过时卡
+        if force_rescan:
+            own_notes = (
+                {
+                    str(k): dict(v)
+                    for k, v in (cached.get("own_notes") or {}).items()
+                    if isinstance(v, dict)
+                    and str(k) not in archived_ids
+                    and (_is_p1b_visual_note(v) or float(v.get("visual_seen_at") or 0.0) > 0.0)
+                }
+                if own_sweep_ts > 0.0
+                else {}
+            )
+            borrowed_notes = (
+                {
+                    str(k): dict(v)
+                    for k, v in (cached.get("borrowed_notes") or {}).items()
+                    if isinstance(v, dict)
+                    and str(k) not in archived_ids
+                    and (_is_p1b_visual_note(v) or float(v.get("visual_seen_at") or 0.0) > 0.0)
+                }
+                if (friend_sweep_ts > 0.0 or guild_sweep_ts > 0.0)
+                else {}
+            )
+        else:
+            own_notes = {
+                str(k): dict(v)
+                for k, v in (cached.get("own_notes") or {}).items()
+                if isinstance(v, dict)
+                and str(k) not in archived_ids
+                and (not str(k).startswith("v_") or _is_p1b_visual_note(v))
+            }
+            borrowed_notes = {
+                str(k): dict(v)
+                for k, v in (cached.get("borrowed_notes") or {}).items()
+                if isinstance(v, dict)
+                and str(k) not in archived_ids
+                and (not str(k).startswith("v_") or _is_p1b_visual_note(v))
+            }
+
         nickname_bindings = (
             dict(cached.get("nickname_bindings") or {})
             if isinstance(cached.get("nickname_bindings"), dict)
+            else {}
+        )
+        soft_archived_own = (
+            dict(cached.get("soft_archived_own") or {})
+            if isinstance(cached.get("soft_archived_own"), dict)
             else {}
         )
         soft_archived_borrowed = (
@@ -539,10 +694,47 @@ def sync_note_and_actor_pool(
             if isinstance(cached.get("soft_archived_borrowed"), dict)
             else {}
         )
+        # 历史手动借用条仅在尚未被视觉盘点淘汰（未完成好友视觉核销且未进软归档）时作为兼容兜底注入，绝不借尸还魂
         for k, v in manual_borrows.items():
-            if k not in archived_ids and k not in borrowed_notes:
-                borrowed_notes[k] = dict(v)
+            if k in archived_ids or k in borrowed_notes or k in soft_archived_borrowed:
+                continue
+            if friend_sweep_ts > 0.0:
+                continue
+            borrowed_notes[k] = dict(v)
         min_kept_rank = int(cached.get("min_kept_rank", 5))
+
+        def _has_active_own_match(nid_str: str, cand: dict) -> bool:
+            if nid_str in own_notes:
+                return True
+            for vk, vn in own_notes.items():
+                if not str(vk).startswith("v_") or not isinstance(vn, dict):
+                    continue
+                if _fingerprints_compatible_for_promotion(cand, vn):
+                    return True
+                if (
+                    int(vn.get("actor_id") or 0) == int(cand.get("actor_id") or 0)
+                    and int(vn.get("score") or 0) == int(cand.get("score") or 0)
+                ):
+                    return True
+            return False
+
+        def _has_active_borrow_match(nid_str: str, cand: dict) -> bool:
+            if nid_str in borrowed_notes:
+                return True
+            c_fr = str(cand.get("friend") or "").strip()
+            c_aid = int(cand.get("actor_id") or 0)
+            c_sc = int(cand.get("score") or 0)
+            for vk, vn in borrowed_notes.items():
+                if not str(vk).startswith("v_") or not isinstance(vn, dict):
+                    continue
+                if int(vn.get("actor_id") or 0) != c_aid or abs(int(vn.get("score") or 0) - c_sc) > 1:
+                    continue
+                v_fr = str(vn.get("friend") or "").strip()
+                v_fp = str(vn.get("nickname_fingerprint") or (v_fr if _is_nickname_fp(v_fr) else "")).strip()
+                bound_fr = nickname_bindings.get(v_fp, "") if v_fp else ""
+                if (c_fr and v_fr == c_fr) or (bound_fr and c_fr == bound_fr) or _is_nickname_fp(v_fr):
+                    return True
+            return False
 
         # 1. 扫描 Documents/ob_*/ 下的 new_initactor.json 与 edu_recycle_note_quality_pref.json
         if has_valid_docs:
@@ -674,6 +866,7 @@ def sync_note_and_actor_pool(
                         owned_set.add(cid)
 
                 # 先提取 borrow_note_info 块中的助战借用笔记（严格限制在 edu_note_list 之前，防空借用跨界吞自备笔记）
+                borrow_nids_in_log: set[str] = set()
                 for pos in [m.start() for m in re.finditer(r"borrow_note_info\s*=\s*\{", t)]:
                     end_cands = [
                         p for p in (t.find("burn_state =", pos), t.find("edu_note_list =", pos)) if p != -1 and p > pos
@@ -686,11 +879,21 @@ def sync_note_and_actor_pool(
                             entries_raw, enum, aid, is_locked, mark_type, nid, nrank, nscore = nm.groups()
                             nid_int = int(nid)
                             if nid_int > 0:
+                                nid_str = str(nid_int)
+                                borrow_nids_in_log.add(nid_str)
                                 name_m = re.search(r'name\s*=\s*"([^"]+)"', btxt)
                                 friend_name = name_m.group(1) if name_m else "好友助战"
+                                is_fr_m = re.search(r"\bis_friend\s*=\s*(true|false)\b", btxt)
+                                eid_m = re.search(r"\beid\s*=\s*(\d+)", btxt)
+                                log_bucket = (
+                                    "friend"
+                                    if (is_fr_m and is_fr_m.group(1) == "true")
+                                    else ("guild" if (is_fr_m and is_fr_m.group(1) == "false") else "")
+                                )
+                                log_ts = _extract_log_line_timestamp(t, pos, log_mtime)
                                 parsed = _parse_entries(entries_raw, entries_catalog)
                                 aid_int = int(aid)
-                                borrowed_notes[str(nid_int)] = {
+                                cand_bor = {
                                     "note_id": nid_int,
                                     "actor_id": aid_int,
                                     "actor_name": chars.get(aid_int, {}).get("short_name", str(aid_int)),
@@ -699,20 +902,68 @@ def sync_note_and_actor_pool(
                                     "entry_num": int(enum),
                                     "friend": friend_name,
                                     "last_seen": log_name,
+                                    "log_seen_at": log_ts,
+                                    "precision_layer": "log_gt",
                                     **parsed,
                                 }
+                                if eid_m:
+                                    cand_bor["friend_eid"] = int(eid_m.group(1))
+                                if log_bucket:
+                                    cand_bor["borrow_sources"] = [log_bucket]
+
+                                # 存在性水印判定：若早于对应桶最新完整视觉盘点且未命中任何活跃借用卡，绝不复活过时借卡
+                                prev_bor = borrowed_notes.get(nid_str)
+                                prev_srcs = _normalize_borrow_sources(prev_bor.get("borrow_sources")) if isinstance(prev_bor, dict) else []
+                                if log_bucket == "friend":
+                                    eff_sweep_ts = friend_sweep_ts
+                                elif log_bucket == "guild":
+                                    eff_sweep_ts = guild_sweep_ts
+                                elif prev_srcs:
+                                    sweeps = [float((bucket_sweeps.get(s) or {}).get("mtime") or 0.0) for s in prev_srcs]
+                                    eff_sweep_ts = min((x for x in sweeps if x > 0.0), default=0.0)
+                                elif friend_sweep_ts > 0.0 and guild_sweep_ts > 0.0:
+                                    eff_sweep_ts = min(friend_sweep_ts, guild_sweep_ts)
+                                else:
+                                    eff_sweep_ts = friend_sweep_ts
+
+                                if eff_sweep_ts > 0.0 and log_ts <= eff_sweep_ts:
+                                    if not _has_active_borrow_match(nid_str, cand_bor):
+                                        continue
+                                else:
+                                    soft_archived_borrowed.pop(nid_str, None)
+
+                                # 无损保留既有视觉元数据（borrow_sources / visual_seen_at / position_sticker / nickname_fingerprint）
+                                if isinstance(prev_bor, dict):
+                                    merged_srcs = _normalize_borrow_sources(
+                                        [*(prev_bor.get("borrow_sources") or []), *(cand_bor.get("borrow_sources") or [])]
+                                    )
+                                    if merged_srcs:
+                                        cand_bor["borrow_sources"] = merged_srcs
+                                    if prev_bor.get("visual_seen_at"):
+                                        cand_bor["visual_seen_at"] = prev_bor["visual_seen_at"]
+                                    if prev_bor.get("position_sticker"):
+                                        cand_bor["position_sticker"] = prev_bor["position_sticker"]
+                                    if prev_bor.get("nickname_fingerprint"):
+                                        cand_bor["nickname_fingerprint"] = prev_bor["nickname_fingerprint"]
+                                    if "borrowed_today" in prev_bor:
+                                        cand_bor["borrowed_today"] = prev_bor["borrowed_today"]
+                                    if float(prev_bor.get("log_seen_at") or 0.0) > log_ts:
+                                        cand_bor["log_seen_at"] = prev_bor["log_seen_at"]
+                                borrowed_notes[nid_str] = cand_bor
 
                 # 再提取所有 note_data 块，排除借用笔记后即为玩家自备笔记
                 for m in note_block_re.finditer(t):
                     entries_raw, enum, aid, is_locked, mark_type, nid, nrank, nscore = m.groups()
                     nid_int = int(nid)
-                    if nid_int <= 0 or str(nid_int) in borrowed_notes:
+                    nid_str = str(nid_int)
+                    if nid_int <= 0 or nid_str in borrow_nids_in_log or nid_str in borrowed_notes or nid_str in soft_archived_borrowed:
                         continue
                     parsed = _parse_entries(entries_raw, entries_catalog)
                     aid_int = int(aid)
                     if aid_int in chars:
                         owned_set.add(aid_int)
-                    own_notes[str(nid_int)] = {
+                    log_ts = _extract_log_line_timestamp(t, m.start(), log_mtime)
+                    cand_own = {
                         "note_id": nid_int,
                         "actor_id": aid_int,
                         "actor_name": chars.get(aid_int, {}).get("short_name", str(aid_int)),
@@ -721,8 +972,26 @@ def sync_note_and_actor_pool(
                         "entry_num": int(enum),
                         "is_locked": is_locked == "true",
                         "last_seen": log_name,
+                        "log_seen_at": log_ts,
+                        "precision_layer": "log_gt",
                         **parsed,
                     }
+                    # 存在性水印判定：若早于自备桶最新完整视觉盘点且未命中任何活跃自备卡，说明已被分解/合成/修订，绝不复活
+                    if own_sweep_ts > 0.0 and log_ts <= own_sweep_ts:
+                        if not _has_active_own_match(nid_str, cand_own):
+                            continue
+                    else:
+                        soft_archived_own.pop(nid_str, None)
+
+                    prev_own = own_notes.get(nid_str)
+                    if isinstance(prev_own, dict):
+                        if prev_own.get("visual_seen_at"):
+                            cand_own["visual_seen_at"] = prev_own["visual_seen_at"]
+                        if prev_own.get("position_sticker"):
+                            cand_own["position_sticker"] = prev_own["position_sticker"]
+                        if float(prev_own.get("log_seen_at") or 0.0) > log_ts:
+                            cand_own["log_seen_at"] = prev_own["log_seen_at"]
+                    own_notes[nid_str] = cand_own
 
         # 先剔除已归档/已合成的旧日志笔记，避免已归档远古记录干扰视觉缓存匹配与 gt_friends 判定
         for nid_str in list(own_notes.keys()):
@@ -737,8 +1006,9 @@ def sync_note_and_actor_pool(
         promote_visual_notes_in_pool(own_notes, borrowed_notes, nickname_bindings=nickname_bindings)
 
         # 叠加通过游戏画面视觉扫描 (data/note_visual_cache.json) 捕获的自备与好友借用笔记，
-        # 再统一做归档过滤与同好友淘汰，确保日志真值绝对压制同好友的旧视觉缓存，不会借尸还魂。
-        _apply_visual_cache_to_pool(own_notes, borrowed_notes, chars, archived_ids=archived_ids)
+        # 仅在尚未启用权威视觉盘点水印时兼容旧版视觉缓存
+        if own_sweep_ts <= 0.0 and friend_sweep_ts <= 0.0 and guild_sweep_ts <= 0.0:
+            _apply_visual_cache_to_pool(own_notes, borrowed_notes, chars, archived_ids=archived_ids)
 
         # 二次兜底：确保借用笔记不混入自备笔记，且剔除任何已归档 ID
         for nid_str in list(own_notes.keys()):
@@ -748,7 +1018,7 @@ def sync_note_and_actor_pool(
             if nid_str in archived_ids:
                 del borrowed_notes[nid_str]
 
-        # 同一好友若有更新的助战笔记（日志真值优先于旧视觉缓存），自动淘汰该好友的旧助战记录
+        # 同一好友若有更新的助战笔记（严格按真实观测时间谁新听谁，彻底杜绝旧日志反杀新视觉），自动淘汰该好友的旧助战记录
         by_friend = {}
         for nid_str, nb in borrowed_notes.items():
             fr = str(nb.get("friend") or "").strip()
@@ -785,6 +1055,7 @@ def sync_note_and_actor_pool(
             "last_authoritative_sweep_mtime": float(cached.get("last_authoritative_sweep_mtime") or 0.0),
             "bucket_sweeps": bucket_sweeps,
             "nickname_bindings": nickname_bindings,
+            "soft_archived_own": soft_archived_own,
             "soft_archived_borrowed": soft_archived_borrowed,
         }
         result["freshness"] = compute_note_freshness(result)
@@ -1451,6 +1722,7 @@ def merge_visual_note_scan(
             "last_authoritative_sweep_mtime": 0.0,
             "bucket_sweeps": {},
             "nickname_bindings": {},
+            "soft_archived_own": {},
             "soft_archived_borrowed": {},
         }
         if os.path.exists(target_file):
@@ -1473,6 +1745,11 @@ def merge_visual_note_scan(
         nickname_bindings = (
             dict(pool.get("nickname_bindings") or {})
             if isinstance(pool.get("nickname_bindings"), dict)
+            else {}
+        )
+        soft_archived_own = (
+            dict(pool.get("soft_archived_own") or {})
+            if isinstance(pool.get("soft_archived_own"), dict)
             else {}
         )
         soft_archived_borrowed = (
@@ -1583,6 +1860,21 @@ def merge_visual_note_scan(
                 if inc is None:
                     continue
                 valid_scanned_count += 1
+                # 若曾因核销进入 soft_archived_own 的真实日志卡重新出现在画面中，先无损恢复回 own_notes 以保住背面真值词条
+                for sa_k, sa_obj in list(soft_archived_own.items()):
+                    sa_note = sa_obj.get("note") if isinstance(sa_obj, dict) else None
+                    if not isinstance(sa_note, dict):
+                        continue
+                    if (
+                        int(sa_note.get("actor_id") or 0) == inc["actor_id"]
+                        and int(sa_note.get("score") or 0) == inc["score"]
+                        and (_fingerprints_compatible_for_promotion(sa_note, inc) or not inc.get("stat_bonuses"))
+                    ):
+                        soft_archived_own.pop(sa_k, None)
+                        if sa_k not in own_notes and sa_k not in archived_ids:
+                            own_notes[sa_k] = dict(sa_note)
+                        break
+
                 mkey = _find_matching_own_key(inc)
                 if mkey is not None:
                     own_notes[mkey] = _merge_note_three_layer(
@@ -1637,29 +1929,33 @@ def merge_visual_note_scan(
                         own_notes[vid] = det
                         added.append(vid)
 
-            # 完整核销（严格满足铁律 ① 重叠连续性锁 & 铁律 ② 主练角色豁免锁）
+            # 单次无断层完整核销立即生效（除主练角色豁免外，所有未见旧卡含 5 阶及以下残留一并移出活跃池）
             effective_auth = bool(authoritative_sweep and not continuity_broken and valid_scanned_count > 0)
             if effective_auth:
                 for nid_str, note in list(own_notes.items()):
                     if nid_str in seen_own_keys:
                         continue
-                    sc = int(note.get("score") or 0)
-                    rk = int(note.get("rank") or 0)
-                    # 仅核销高阶品阶区（默认 >=6 彩/红），低于该品阶的过渡金/紫卡严格豁免不误删
-                    if int(min_sweep_rank or 0) > 0:
-                        if rk > 0 and rk < int(min_sweep_rank):
-                            continue
-                        if rk <= 0 and sc < int(low_score_cutoff):
-                            continue
-                    elif sc < int(low_score_cutoff):
-                        continue
                     aid = int(note.get("actor_id") or 0)
-                    # 防误杀铁律 ②：豁免主练角色自身笔记
+                    # 防误杀铁律 ②：开局选笔记页豁免主练角色自身笔记
                     if aid in exempt_set:
                         exempted.append(nid_str)
                         continue
-                    own_notes.pop(nid_str, None)
+                    popped = own_notes.pop(nid_str, None)
                     removed.append(nid_str)
+                    if isinstance(popped, dict) and not str(nid_str).startswith("v_"):
+                        soft_archived_own[nid_str] = {
+                            "archived_at": now_ts,
+                            "archived_date": today_str,
+                            "reason": "sweep_missing:own",
+                            "note": popped,
+                        }
+                if len(soft_archived_own) > 120:
+                    sorted_sa_own = sorted(
+                        soft_archived_own.items(),
+                        key=lambda kv: float((kv[1] or {}).get("archived_at") or 0.0),
+                    )
+                    for old_k, _ in sorted_sa_own[:-120]:
+                        soft_archived_own.pop(old_k, None)
 
                 pool["last_authoritative_sweep_mtime"] = max(float(pool.get("last_authoritative_sweep_mtime") or 0.0), now_ts)
                 bucket_sweeps["own"] = {"mtime": now_ts, "date": today_str, "count": len(seen_own_keys)}
@@ -1696,13 +1992,32 @@ def merge_visual_note_scan(
                         ):
                             borrowed_notes[sa_k] = dict(sa_note)
 
-                # 查找同一好友已有记录（按好友名或昵称条指纹）
+                # 查找同一好友已有记录（按好友名、精确指纹，或同卡模糊指纹）
                 same_friend_keys: list[str] = []
+                fuzzy_same_card_key: Optional[str] = None
+                best_fuzzy_dist = 99
+                fr_is_fp = _is_nickname_fp(fr)
                 for k, nb in borrowed_notes.items():
                     nb_fr = str(nb.get("friend") or "").strip()
-                    nb_fp = str(nb.get("nickname_fingerprint") or "").strip()
+                    nb_fp = str(nb.get("nickname_fingerprint") or (nb_fr if _is_nickname_fp(nb_fr) else "")).strip()
                     if (nb_fr and nb_fr == fr) or (nick_fp and nb_fp and nb_fp == nick_fp):
                         same_friend_keys.append(k)
+                        continue
+                    # 滚屏亚像素偏移导致同张卡 v_nick_* 差 1~16 bit：
+                    # 仅在至少一方仍是 v_nick_* 指纹槽位时才允许按指纹模糊合并；
+                    # 若双方均已识出明确不同的真实文字昵称（如 小小的假假寒 475 vs 忘情猪脚饭 476），绝不跨人误合并！
+                    nb_is_fp = _is_nickname_fp(nb_fr) or not nb_fr
+                    if (
+                        (fr_is_fp or nb_is_fp)
+                        and nick_fp
+                        and nb_fp
+                        and int(nb.get("actor_id") or 0) == inc["actor_id"]
+                        and int(nb.get("score") or 0) == inc["score"]
+                    ):
+                        dist = _nick_fp_distance(nick_fp, nb_fp)
+                        if dist <= 16 and dist < best_fuzzy_dist:
+                            best_fuzzy_dist = dist
+                            fuzzy_same_card_key = k
 
                 # 优先寻找同好友 + 同卡（同 actor_id + score）合并
                 matched_key: Optional[str] = None
@@ -1711,6 +2026,24 @@ def merge_visual_note_scan(
                     if int(nb.get("actor_id") or 0) == inc["actor_id"] and abs(int(nb.get("score") or 0) - inc["score"]) <= 1:
                         matched_key = k
                         break
+                if matched_key is None and fuzzy_same_card_key is not None:
+                    matched_key = fuzzy_same_card_key
+
+                # 若本次扫描退化为 v_nick_*，且池内恰好存在唯一 1 条同 (actor_id, score) 的真实好友记录，自动关联并记忆绑定
+                if matched_key is None and fr_is_fp:
+                    real_same_as = [
+                        k for k, nb in borrowed_notes.items()
+                        if not _is_nickname_fp(str(nb.get("friend") or ""))
+                        and int(nb.get("actor_id") or 0) == inc["actor_id"]
+                        and int(nb.get("score") or 0) == inc["score"]
+                    ]
+                    if len(real_same_as) == 1:
+                        matched_key = real_same_as[0]
+                        real_fr_name = str(borrowed_notes[matched_key].get("friend") or "").strip()
+                        if nick_fp and real_fr_name:
+                            nickname_bindings[nick_fp] = real_fr_name
+                            inc["friend"] = real_fr_name
+                            seen_friends_in_bucket.add(real_fr_name)
 
                 if matched_key is not None:
                     borrowed_notes[matched_key] = _merge_note_three_layer(
@@ -1725,7 +2058,7 @@ def merge_visual_note_scan(
                     if matched_key not in updated and matched_key not in added:
                         updated.append(matched_key)
                 else:
-                    # 铁律 ④：同好友换卡立即更新（严格遵守铁律 ③ 双桶独立：仅更新本桶或无桶标签的旧卡）
+                    # 同好友换卡立即更新（严格遵守双桶独立：仅更新本桶或无桶标签的旧卡）
                     for old_k in same_friend_keys:
                         old_nb = borrowed_notes.get(old_k)
                         if not isinstance(old_nb, dict):
@@ -1736,8 +2069,15 @@ def merge_visual_note_scan(
                             if remaining:
                                 old_nb["borrow_sources"] = remaining
                             else:
-                                borrowed_notes.pop(old_k, None)
+                                popped_old = borrowed_notes.pop(old_k, None)
                                 removed.append(old_k)
+                                if isinstance(popped_old, dict) and not str(old_k).startswith("v_"):
+                                    soft_archived_borrowed[old_k] = {
+                                        "archived_at": now_ts,
+                                        "archived_date": today_str,
+                                        "reason": f"friend_swapped:{bucket_norm}",
+                                        "note": popped_old,
+                                    }
 
                     vid = make_visual_note_id(bucket_norm, inc)
                     if vid in archived_ids:
@@ -1765,14 +2105,12 @@ def merge_visual_note_scan(
                             updated.append(k)
                         break
 
-            # 双桶独立完整核销 + 当日已借灰卡 / 连续 2 跨日缺失软归档（铁律 ③ & ④）
+            # 双桶独立单次完整核销立即生效（取消跨 2 日宽限与低阶豁免；仅剥离当前桶，两桶全失效立即移出活跃池）
             effective_auth = bool(authoritative_sweep and not continuity_broken and valid_scanned_count > 0)
+            pruned_manual_ids: list[str] = []
             if effective_auth:
                 for nid_str, nb in list(borrowed_notes.items()):
                     if nid_str in seen_borrow_keys:
-                        continue
-                    rk = int(nb.get("rank") or 0)
-                    if int(min_sweep_rank or 0) > 0 and rk > 0 and rk < int(min_sweep_rank):
                         continue
                     nb_srcs = _normalize_borrow_sources(nb.get("borrow_sources"))
                     # 铁律 ③：严格只核销属于当前桶的笔记；核销 friend 绝不触碰纯 guild，反之亦然！
@@ -1780,48 +2118,37 @@ def merge_visual_note_scan(
                         if bucket_norm not in nb_srcs:
                             continue
                     else:
-                        # 旧版无 borrow_sources 的日志历史笔记仅在扫 friend 桶时受管理，扫 guild 不碰
+                        # 旧版无 borrow_sources 的日志历史笔记仅在扫 friend 桶时受管理，扫 guild 不碰；
+                        # 若它实际来自协会，后续扫 guild 桶命中时会自动从 soft_archived_borrowed 无损恢复并标 guild
                         if bucket_norm != "friend":
                             continue
                         nb_srcs = ["friend"]
-                        nb["borrow_sources"] = nb_srcs
 
-                    nb_fr = str(nb.get("friend") or "").strip()
-                    nb_fp = str(nb.get("nickname_fingerprint") or "").strip()
-                    if (nb_fr and nb_fr in seen_friends_in_bucket) or (nb_fp and nb_fp in seen_friends_in_bucket):
-                        continue
-
-                    # 铁律 ④：连续 2 个不同日期的完整核销均未见才移除/软归档（同日连扫只计 1 天）
+                    remaining = [s for s in nb_srcs if s != bucket_norm]
                     mbb = dict(nb.get("missed_sweep_days_by_bucket") or {})
-                    days_list = list(mbb.get(bucket_norm) or [])
-                    if today_str not in days_list:
-                        days_list.append(today_str)
-                    days_list = sorted(set(days_list))
-                    mbb[bucket_norm] = days_list
+                    mbb.pop(bucket_norm, None)
                     nb["missed_sweep_days_by_bucket"] = mbb
                     nb["missed_sweep_days"] = sorted({d for ds in mbb.values() for d in (ds or [])})
 
-                    if len(days_list) >= 2:
-                        remaining = [s for s in nb_srcs if s != bucket_norm]
-                        mbb.pop(bucket_norm, None)
-                        nb["missed_sweep_days_by_bucket"] = mbb
-                        nb["missed_sweep_days"] = sorted({d for ds in mbb.values() for d in (ds or [])})
-                        if remaining:
-                            # 另一桶仍有效，只剥离当前桶标签，绝不删除笔记！
-                            nb["borrow_sources"] = remaining
-                        else:
-                            # 全部来源均失效，移入软归档（绝不丢快照，支持后续恢复）
-                            archived_obj = borrowed_notes.pop(nid_str)
-                            soft_archived_borrowed[nid_str] = {
-                                "archived_at": now_ts,
-                                "archived_date": today_str,
-                                "reason": f"missed_2_sweep_days:{bucket_norm}",
-                                "note": archived_obj,
-                            }
-                            soft_archived.append(nid_str)
+                    if remaining:
+                        # 另一桶仍有效，只剥离当前桶标签，绝不删除笔记！
+                        nb["borrow_sources"] = remaining
                     else:
-                        grace_marked.append(nid_str)
+                        # 当前桶已证伪且无其他有效来源，立即移出活跃池进软归档（保留快照供将来重见时无损恢复）
+                        archived_obj = borrowed_notes.pop(nid_str)
+                        soft_archived_borrowed[nid_str] = {
+                            "archived_at": now_ts,
+                            "archived_date": today_str,
+                            "reason": f"sweep_missing:{bucket_norm}",
+                            "note": archived_obj,
+                        }
+                        soft_archived.append(nid_str)
+                        removed.append(nid_str)
+                        if str(archived_obj.get("last_seen") or "") == "manual_confirmed":
+                            pruned_manual_ids.append(nid_str)
 
+                if pruned_manual_ids:
+                    _remove_manual_borrow_overrides(pruned_manual_ids, now_ts=now_ts)
                 bucket_sweeps[bucket_norm] = {"mtime": now_ts, "date": today_str, "count": len(seen_borrow_keys)}
 
         # 自有笔记里的演员自动并入 owned_actors
@@ -1837,6 +2164,7 @@ def merge_visual_note_scan(
         pool["archived_ids"] = sorted(archived_ids)
         pool["bucket_sweeps"] = bucket_sweeps
         pool["nickname_bindings"] = nickname_bindings
+        pool["soft_archived_own"] = soft_archived_own
         pool["soft_archived_borrowed"] = soft_archived_borrowed
         pool["freshness"] = compute_note_freshness(pool)
 
@@ -1856,6 +2184,175 @@ def merge_visual_note_scan(
             "soft_archived": soft_archived,
             "grace_marked": grace_marked,
             "exempted": exempted,
+            "own_count": len(own_notes),
+            "borrowed_count": len(borrowed_notes),
+            "freshness": pool["freshness"],
+        }
+
+
+def clear_visual_notes(
+    *,
+    bucket: str = "all",
+    note_id: Optional[str] = None,
+    pool_file: Optional[str] = None,
+    visual_cache_file: Optional[str] = None,
+) -> dict:
+    """
+    安全清理视觉扫描写入的临时笔记（v_own_* / v_borrow_*），用于纠偏历史残影错卡或重建视觉池。
+    ⚠️ 铁律：严格保护 Layer 1 游戏日志真值（非 v_ 开头的真实 note_id 绝不删除）。
+    支持：
+    - note_id 非空：精准删除单条 v_* 视觉笔记；
+    - bucket in ("own", "friend", "guild", "borrow", "all")：按桶清理视觉笔记并同步清理旧版 note_visual_cache.json。
+    """
+    target_file = pool_file or NOTE_POOL_CACHE_FILE
+    vcache_file = visual_cache_file if visual_cache_file is not None else NOTE_VISUAL_CACHE_FILE
+    bucket_norm = str(bucket or "all").strip().lower()
+    if bucket_norm not in ("all", "own", "friend", "guild", "borrow"):
+        return {"ok": False, "error": f"unsupported_bucket:{bucket_norm}"}
+    nid_req = str(note_id or "").strip()
+    if nid_req and not nid_req.startswith("v_"):
+        return {"ok": False, "error": "not_visual_note: 仅允许清理视觉扫描临时笔记 (v_*)，日志真值受保护"}
+
+    with _CACHE_LOCK:
+        pool: dict = {
+            "owned_actors": [],
+            "own_notes": {},
+            "borrowed_notes": {},
+            "min_kept_rank": 5,
+            "archived_ids": [],
+            "scanned_logs": {},
+            "dirty_events": [],
+            "last_authoritative_sweep_mtime": 0.0,
+            "bucket_sweeps": {},
+            "nickname_bindings": {},
+            "soft_archived_borrowed": {},
+        }
+        if os.path.exists(target_file):
+            try:
+                with open(target_file, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    pool.update(loaded)
+            except Exception:
+                pass
+
+        own_notes: dict[str, dict] = {
+            str(k): dict(v) for k, v in (pool.get("own_notes") or {}).items() if isinstance(v, dict)
+        }
+        borrowed_notes: dict[str, dict] = {
+            str(k): dict(v) for k, v in (pool.get("borrowed_notes") or {}).items() if isinstance(v, dict)
+        }
+        archived_ids = [str(x) for x in (pool.get("archived_ids") or [])]
+        bucket_sweeps = dict(pool.get("bucket_sweeps") or {}) if isinstance(pool.get("bucket_sweeps"), dict) else {}
+        soft_archived = (
+            dict(pool.get("soft_archived_borrowed") or {})
+            if isinstance(pool.get("soft_archived_borrowed"), dict)
+            else {}
+        )
+
+        removed_own: list[str] = []
+        removed_borrowed: list[str] = []
+
+        if nid_req:
+            if nid_req in own_notes:
+                own_notes.pop(nid_req, None)
+                removed_own.append(nid_req)
+            if nid_req in borrowed_notes:
+                borrowed_notes.pop(nid_req, None)
+                removed_borrowed.append(nid_req)
+            soft_archived.pop(nid_req, None)
+            archived_ids = [x for x in archived_ids if x != nid_req]
+        else:
+            if bucket_norm in ("all", "own"):
+                for k in list(own_notes.keys()):
+                    if str(k).startswith("v_"):
+                        own_notes.pop(k, None)
+                        removed_own.append(str(k))
+                bucket_sweeps.pop("own", None)
+                pool["last_authoritative_sweep_mtime"] = 0.0
+                archived_ids = [x for x in archived_ids if not x.startswith("v_own_")]
+
+            if bucket_norm in ("all", "borrow", "friend", "guild"):
+                for k in list(borrowed_notes.keys()):
+                    if not str(k).startswith("v_"):
+                        continue
+                    nb = borrowed_notes[k]
+                    if bucket_norm in ("all", "borrow"):
+                        borrowed_notes.pop(k, None)
+                        removed_borrowed.append(str(k))
+                    else:
+                        srcs = _normalize_borrow_sources(nb.get("borrow_sources"))
+                        if not srcs or bucket_norm in srcs:
+                            remaining = [s for s in srcs if s != bucket_norm]
+                            if remaining:
+                                nb["borrow_sources"] = remaining
+                            else:
+                                borrowed_notes.pop(k, None)
+                                removed_borrowed.append(str(k))
+                for b_clr in (("friend", "guild") if bucket_norm in ("all", "borrow") else (bucket_norm,)):
+                    bucket_sweeps.pop(b_clr, None)
+                for sk in list(soft_archived.keys()):
+                    if not str(sk).startswith("v_"):
+                        continue
+                    if bucket_norm in ("all", "borrow"):
+                        soft_archived.pop(sk, None)
+                    else:
+                        reason = str((soft_archived.get(sk) or {}).get("reason") or "")
+                        if bucket_norm in reason:
+                            soft_archived.pop(sk, None)
+                if bucket_norm in ("all", "borrow"):
+                    archived_ids = [x for x in archived_ids if not x.startswith("v_borrow_")]
+
+        pool["own_notes"] = own_notes
+        pool["borrowed_notes"] = borrowed_notes
+        pool["archived_ids"] = sorted(set(archived_ids))
+        pool["bucket_sweeps"] = bucket_sweeps
+        pool["soft_archived_borrowed"] = soft_archived
+        pool["freshness"] = compute_note_freshness(pool)
+
+        try:
+            _atomic_write_json(target_file, pool)
+        except Exception as exc:
+            return {"ok": False, "error": f"write_failed:{exc}"}
+
+        # 同步清理旧版 note_visual_cache.json 对应桶，防止已清理错卡借旧缓存回流
+        vcache_cleared = 0
+        if vcache_file and os.path.exists(vcache_file):
+            try:
+                with open(vcache_file, "r", encoding="utf-8") as f:
+                    vcache = json.load(f)
+                if isinstance(vcache, dict):
+                    vc_own = vcache.get("own_notes") if isinstance(vcache.get("own_notes"), dict) else {}
+                    vc_bor = vcache.get("borrowed_notes") if isinstance(vcache.get("borrowed_notes"), dict) else {}
+                    if nid_req:
+                        if nid_req in vc_own:
+                            vc_own.pop(nid_req, None)
+                            vcache_cleared += 1
+                        if nid_req in vc_bor:
+                            vc_bor.pop(nid_req, None)
+                            vcache_cleared += 1
+                    else:
+                        if bucket_norm in ("all", "own"):
+                            vcache_cleared += len(vc_own)
+                            vc_own = {}
+                        if bucket_norm in ("all", "borrow", "friend", "guild"):
+                            vcache_cleared += len(vc_bor)
+                            vc_bor = {}
+                    vcache["own_notes"] = vc_own
+                    vcache["borrowed_notes"] = vc_bor
+                    vcache["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                    _atomic_write_json(vcache_file, vcache)
+            except Exception:
+                pass
+
+        return {
+            "ok": True,
+            "bucket": bucket_norm,
+            "note_id": nid_req or None,
+            "removed_own": removed_own,
+            "removed_borrowed": removed_borrowed,
+            "total_removed": len(removed_own) + len(removed_borrowed),
+            "vcache_cleared": vcache_cleared,
             "own_count": len(own_notes),
             "borrowed_count": len(borrowed_notes),
             "freshness": pool["freshness"],

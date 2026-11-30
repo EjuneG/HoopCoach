@@ -1,0 +1,457 @@
+#!/usr/bin/env python3
+"""
+技能推荐 v2 回归与边界单测（tests/test_skill_advisor_v2.py）：
+1. 技能库 3 类规则误标回归 + 双维触发域结构化字段验真；
+2. 全游 49 位角色双维进攻画像（get_char_offense_profile）零异常与语义抽检；
+3. 佐久间 / 龙宫寺 / 闪堂 / 真崎 / 希雅 / 羽田 / 百目鬼 在 score(评分优先) 与 combat(实战优先) 双模式下的 12+ 组严格对照。
+"""
+
+import json
+import os
+import sys
+import unittest
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SRC_DIR = os.path.join(BASE_DIR, "src")
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+
+import skill_advisor as sa  # noqa: E402
+
+
+class TestSkillCatalogV2Rules(unittest.TestCase):
+    """第 1 刀：3 类误标修复与双维结构化字段验证。"""
+
+    def test_three_mislabeling_fixes(self):
+        # 1) 纯防守选卡技不得误标得分手，必须归防守者
+        for sid in (210297, 210298, 210299, 210300, 210301, 210338, 210339, 210340):
+            entry = sa.get_skill_entry(sid)
+            self.assertIsNotNone(entry, f"missing {sid}")
+            roles = entry.get("preferred_roles") or []
+            self.assertIn("防守者", roles, f"{sid} should include 防守者")
+            self.assertNotIn("得分手", roles, f"{sid} must not include 得分手")
+            self.assertNotIn("stance_zone", entry, f"防守回合技 {sid} 不应打进攻 stance_zone")
+
+        # 2) 削弱对位投篮的妨碍/妨害/干扰技必须标 defense_counter 且归防守者（非得分手）
+        for sid in (201801, 201901, 202001, 202101, 202201, 205601, 205701, 205801, 206001, 210255, 210256, 210259, 210264):
+            entry = sa.get_skill_entry(sid)
+            self.assertIsNotNone(entry, f"missing {sid}")
+            self.assertEqual(entry.get("skill_trigger_domain"), "defense_counter", f"{sid} domain mismatch")
+            roles = entry.get("preferred_roles") or []
+            self.assertEqual(roles, ["防守者"], f"{sid} roles mismatch: {roles}")
+
+        # 3) 渐入佳境 / 渐入佳境+ 应从动作威力公式提取 ['投射', '弹跳']，绝不抓敌方防守词
+        for sid in (210389, 210433):
+            entry = sa.get_skill_entry(sid)
+            self.assertIsNotNone(entry, f"missing {sid}")
+            attrs = entry.get("preferred_attrs") or []
+            self.assertEqual(set(attrs), {"投射", "弹跳"}, f"{sid} attrs mismatch: {attrs}")
+            self.assertNotIn("防守", attrs)
+
+    def test_stance_zone_vs_shot_action_domains(self):
+        # 站位距离选卡技：绝不打 shot_actions
+        expected_zones = {
+            210295: "near",
+            210334: "near",
+            210293: "mid",
+            210332: "mid",
+            210426: "mid",
+            210427: "mid",
+            210296: "far",
+            210335: "far",
+        }
+        for sid, zone in expected_zones.items():
+            entry = sa.get_skill_entry(sid)
+            self.assertIsNotNone(entry)
+            self.assertEqual(entry.get("skill_trigger_domain"), "stance_zone", f"{sid}")
+            self.assertEqual(entry.get("stance_zone"), zone, f"{sid}")
+            self.assertFalse(entry.get("shot_actions"), f"站位技 {sid} 不应含 shot_actions")
+
+        # 动作卡兼距离触发（无惧重围/从容一箭）同时具备 shot_actions 与 stance_zone
+        e386 = sa.get_skill_entry(210386)
+        self.assertEqual(e386.get("skill_trigger_domain"), "shot_action")
+        self.assertEqual(e386.get("shot_actions"), ["layup"])
+        self.assertEqual(e386.get("stance_zone"), "mid")
+
+        e401 = sa.get_skill_entry(210401)
+        self.assertEqual(e401.get("shot_actions"), ["layup"])
+        self.assertEqual(e401.get("stance_zone"), "near")
+
+        e388 = sa.get_skill_entry(210388)
+        self.assertEqual(e388.get("shot_actions"), ["three"])
+        self.assertEqual(e388.get("stance_zone"), "far")
+
+
+class TestCharOffenseProfiles(unittest.TestCase):
+    """第 2 刀：全游 49 角色画像零异常与重点角色语义校验。"""
+
+    def test_all_49_characters_profiles_valid(self):
+        with open(sa.CHARS_PATH, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        chars = list(raw.values()) if isinstance(raw, dict) else raw
+        self.assertGreaterEqual(len(chars), 49)
+
+        for ch in chars:
+            cid = int(ch["id"])
+            prof = sa.get_char_offense_profile(cid)
+            self.assertEqual(prof["char_id"], cid)
+            self.assertTrue(prof["known_char"])
+            self.assertTrue(prof["archetype_label"])
+            self.assertTrue(prof["stance_label"])
+            for k in ("near", "mid", "far"):
+                self.assertIn(k, prof["stance_weights"])
+                self.assertGreaterEqual(prof["stance_weights"][k], 0.0)
+                self.assertLessEqual(prof["stance_weights"][k], 1.0)
+            for k in ("dunk", "layup", "mid_shot", "three", "drive"):
+                self.assertIn(k, prof["shot_weights"])
+                self.assertGreaterEqual(prof["shot_weights"][k], 0.0)
+                self.assertLessEqual(prof["shot_weights"][k], 1.0)
+
+        # 未知角色返回中性兜底不报错
+        unk = sa.get_char_offense_profile(999999)
+        self.assertFalse(unk["known_char"])
+        self.assertTrue(unk["is_neutral"])
+
+        # 关键纠偏抽检：清水(PG)不得被误判扣篮核心；森田(PG)应为外线突破而非外线三分
+        p_shimizu = sa.get_char_offense_profile(1023)
+        self.assertLess(p_shimizu["shot_weights"]["dunk"], 0.30)
+        p_morita = sa.get_char_offense_profile(1026)
+        self.assertGreaterEqual(p_morita["shot_weights"]["drive"], 0.85)
+        self.assertLess(p_morita["shot_weights"]["three"], 0.70)
+
+
+class TestSkillAdvisorV2DualMode(unittest.TestCase):
+    """第 2 刀：双维画像 + score / combat 双模式打分严格对照断言。"""
+
+    def _eval_map(self, char_id: int, skill_ids: list[int], skill_mode: str = "score", learned=()):
+        res = sa.evaluate_skill_choices(
+            char_id,
+            [{"skill_id": sid} for sid in skill_ids],
+            learned_skills=learned,
+            skill_mode=skill_mode,
+        )
+        return {r["skill_id"]: r for r in res}
+
+    def test_sakuma_same_rarity_three_tier_order(self):
+        # 佐久间(1020) 同品质白卡分级：核心高优(扣篮/中投好手) > 次级可用(上篮/中投擅长/近框) > 射程错配(三分/远投)
+        for mode in ("score", "combat"):
+            m = self._eval_map(1020, [201701, 210293, 201301, 201501, 210295, 201401, 210296], skill_mode=mode)
+            self.assertEqual(m[201701]["offense_fit"], "core")
+            self.assertEqual(m[210293]["offense_fit"], "core")
+            self.assertEqual(m[201301]["offense_fit"], "secondary")
+            self.assertEqual(m[201501]["offense_fit"], "secondary")
+            self.assertEqual(m[210295]["offense_fit"], "secondary")
+            self.assertEqual(m[201401]["offense_fit"], "mismatch")
+            self.assertEqual(m[210296]["offense_fit"], "mismatch")
+
+            # 核心 > 次级 > 错配
+            self.assertGreater(m[201701]["score"], m[201301]["score"])
+            self.assertGreater(m[210293]["score"], m[201301]["score"])
+            self.assertGreater(m[201301]["score"], m[201401]["score"])
+            self.assertGreater(m[201501]["score"], m[201401]["score"])
+            self.assertGreater(m[210295]["score"], m[210296]["score"])
+
+    def test_sakuma_score_vs_combat_cross_rarity(self):
+        # 佐久间：核心白技(扣篮擅长/中投好手/力量优势) vs 错配金卡(三分精通 205201 / 远程部署 210335) vs 契合金卡(扣篮精通 205501 / 中投大师 210332)
+        cards = [205501, 210332, 205201, 210335, 201701, 210293, 210287, 201401]
+
+        # 1) score(评分优先)：金卡整体仍压过白卡以保总评，错配金附带「冲分」提示
+        ms = self._eval_map(1020, cards, skill_mode="score")
+        self.assertGreater(ms[205501]["score"], ms[205201]["score"])
+        self.assertGreater(ms[210332]["score"], ms[210335]["score"])
+        self.assertGreater(ms[205201]["score"], ms[201701]["score"])
+        self.assertGreater(ms[210335]["score"], ms[210293]["score"])
+        self.assertIn("冲分", ms[205201]["reason"])
+        self.assertIn("冲分", ms[210335]["reason"])
+
+        # 2) combat(实战优先)：契合金 > 契合核心白(扣篮/中投好手/力量优势) > 错配金 > 错配白
+        mc = self._eval_map(1020, cards, skill_mode="combat")
+        self.assertGreater(mc[205501]["score"], mc[201701]["score"])
+        self.assertGreater(mc[210332]["score"], mc[210293]["score"])
+        self.assertGreater(mc[201701]["score"], mc[205201]["score"])
+        self.assertGreater(mc[210293]["score"], mc[210335]["score"])
+        self.assertGreater(mc[210287]["score"], mc[205201]["score"])
+        self.assertGreater(mc[205201]["score"], mc[201401]["score"])
+        self.assertEqual(mc[205201]["style_key"], "mismatch")
+        self.assertIn("空转慎选", mc[205201]["reason"])
+
+    def test_sakuma_combat_full_gradient_with_warn_and_dup(self):
+        # 完整梯度：彩/金契合 > 契合白 > 错配金 > 错配白 > 职责空转(210171限组织) > 已学重复
+        m = self._eval_map(
+            1020,
+            [210432, 201701, 205201, 201401, 210171, 210293],
+            skill_mode="combat",
+            learned={210293},
+        )
+        ordered = [m[sid]["rank"] for sid in (210432, 201701, 205201, 201401, 210171, 210293)]
+        self.assertEqual(ordered, [1, 2, 3, 4, 5, 6])
+
+    def test_ryuguji_pf_three_beats_dunk_despite_pf_bonus(self):
+        # 龙宫寺(1002 外线投射 PF)：201401 三分擅长 & 201501 中投擅长 必须高于 201701 扣篮擅长（尽管扣篮带 PF 额外位置加成）
+        for mode in ("score", "combat"):
+            m = self._eval_map(1002, [201701, 201401, 201501, 210293], skill_mode=mode)
+            self.assertGreater(m[201401]["score"], m[201701]["score"], f"mode={mode}")
+            self.assertGreater(m[201501]["score"], m[201701]["score"], f"mode={mode}")
+            self.assertGreater(m[210293]["score"], m[201701]["score"], f"mode={mode}")
+            # 龙宫寺近/中/远均衡站位，近框与远投均不应误判错配
+            mz = self._eval_map(1002, [210295, 210293, 210296], skill_mode=mode)
+            self.assertEqual(mz[210293]["offense_fit"], "core")
+            self.assertEqual(mz[210296]["offense_fit"], "secondary")
+            self.assertEqual(mz[210295]["offense_fit"], "secondary")
+
+    def test_shando_mid_stance_and_layup_core(self):
+        # 闪堂(1007 中距起手冲筐上篮 SG)：中投好手(中距起手) & 上篮擅长 核心；远投/三分错配；combat 下核心白压过三分精通金卡
+        m_score = self._eval_map(1007, [210293, 201301, 210295, 210296, 201401], skill_mode="score")
+        self.assertEqual(m_score[210293]["offense_fit"], "core")
+        self.assertEqual(m_score[201301]["offense_fit"], "core")
+        self.assertEqual(m_score[210295]["offense_fit"], "secondary")
+        self.assertEqual(m_score[210296]["offense_fit"], "mismatch")
+        self.assertEqual(m_score[201401]["offense_fit"], "mismatch")
+        self.assertGreater(m_score[210293]["score"], m_score[210295]["score"])
+        self.assertGreater(m_score[210295]["score"], m_score[210296]["score"])
+
+        m_combat = self._eval_map(1007, [201301, 210293, 205201], skill_mode="combat")
+        self.assertGreater(m_combat[201301]["score"], m_combat[205201]["score"])
+        self.assertGreater(m_combat[210293]["score"], m_combat[205201]["score"])
+
+    def test_masaki_far_stance_beats_near_stance(self):
+        # 真崎(1030 外线起手突破 PG)：远投擅长(210296) & 中投好手(210293) 为核心，近框擅长(210295) 与 扣篮擅长(201701) 错配
+        for mode in ("score", "combat"):
+            m = self._eval_map(1030, [210296, 210293, 210295, 201701], skill_mode=mode)
+            self.assertEqual(m[210296]["offense_fit"], "core")
+            self.assertEqual(m[210293]["offense_fit"], "core")
+            self.assertEqual(m[210295]["offense_fit"], "mismatch")
+            self.assertEqual(m[201701]["offense_fit"], "mismatch")
+            self.assertGreater(m[210296]["score"], m[210295]["score"])
+            self.assertGreater(m[210293]["score"], m[201701]["score"])
+
+    def test_xiya_near_stance_core_beats_far(self):
+        # 希雅(1046 篮下禁区双塔 C)：近框擅长(210295) 核心 > 中投好手(210293) 次级 > 远投擅长(210296) 错配
+        for mode in ("score", "combat"):
+            m = self._eval_map(1046, [210295, 210293, 210296, 201701, 201401], skill_mode=mode)
+            self.assertEqual(m[210295]["offense_fit"], "core")
+            self.assertEqual(m[210293]["offense_fit"], "secondary")
+            self.assertEqual(m[210296]["offense_fit"], "mismatch")
+            self.assertGreater(m[210295]["score"], m[210293]["score"])
+            self.assertGreater(m[210293]["score"], m[210296]["score"])
+            self.assertGreater(m[201701]["score"], m[201401]["score"])
+
+    def test_haneda_and_domeki_archetypes(self):
+        # 羽田(1011 外线三分 SG)：三分/远投核心，扣篮/近框错配
+        mh = self._eval_map(1011, [201401, 210296, 201701, 210295], skill_mode="combat")
+        self.assertEqual(mh[201401]["offense_fit"], "core")
+        self.assertEqual(mh[210296]["offense_fit"], "core")
+        self.assertEqual(mh[201701]["offense_fit"], "mismatch")
+        self.assertEqual(mh[210295]["offense_fit"], "mismatch")
+
+        # 百目鬼(1013 中投核心 SF)：中投擅长/中投好手核心，近框擅长错配
+        md = self._eval_map(1013, [201501, 210293, 210295], skill_mode="score")
+        self.assertEqual(md[201501]["offense_fit"], "core")
+        self.assertEqual(md[210293]["offense_fit"], "core")
+        self.assertEqual(md[210295]["offense_fit"], "mismatch")
+
+    def test_defense_skills_no_longer_boost_pure_scorers(self):
+        # 对纯得分手佐久间(1020)，纯防守选卡技(210299 内线防守)与对位妨碍技(201901 三分妨碍)归为跨职责泛用，低于自身核心进攻白技
+        m = self._eval_map(1020, [210299, 201901, 210293], skill_mode="score")
+        self.assertGreater(m[210293]["score"], m[210299]["score"])
+        self.assertGreater(m[210293]["score"], m[201901]["score"])
+        self.assertIn("跨职责", m[210299]["reason"])
+        self.assertIn("跨职责", m[201901]["reason"])
+
+    def test_non_scorer_role_priority_and_cross_rarity_gold_kept(self):
+        # 2026-12-01 76 场回放校准：非得分手（纯组织/篮板）正向进攻加分折减，
+        # 既保证跨品质金卡（如无惧重围）仍压白卡，又保证同品质下本职金/白卡稳压跨职责得分技，同时保留错配惩罚。
+        for mode in ("score", "combat"):
+            # 1) 皆川(1017 纯组织 SF)：跨品质 金·无惧重围(210386) > 白·排兵布阵(210319) > 白·看破擅长(210376)
+            m_cross = self._eval_map(1017, [210386, 210319, 210376], skill_mode=mode)
+            self.assertGreater(m_cross[210386]["score"], m_cross[210319]["score"], f"mode={mode}")
+            self.assertGreater(m_cross[210319]["score"], m_cross[210376]["score"], f"mode={mode}")
+
+            # 2) 皆川(1017 纯组织 SF)：同品质金卡 组织金(运筹帷幄 210358 / 节奏掌控 210360) > 得分金(无惧重围 210386 / 千锤百炼 210427)
+            m_gold = self._eval_map(1017, [210358, 210360, 210386, 210427], skill_mode=mode)
+            self.assertGreater(m_gold[210358]["score"], m_gold[210386]["score"], f"mode={mode}")
+            self.assertGreater(m_gold[210358]["score"], m_gold[210427]["score"], f"mode={mode}")
+            self.assertGreater(m_gold[210360]["score"], m_gold[210386]["score"], f"mode={mode}")
+
+            # 3) 皆川(1017 纯组织 SF)：同品质白卡 组织白(场上指挥 210318 / 排兵布阵 210319) > 得分白(上篮擅长 201301 / 中投好手 210293)
+            m_white = self._eval_map(1017, [210318, 210319, 201301, 210293], skill_mode=mode)
+            self.assertGreater(m_white[210318]["score"], m_white[201301]["score"], f"mode={mode}")
+            self.assertGreater(m_white[210319]["score"], m_white[201301]["score"], f"mode={mode}")
+            self.assertGreater(m_white[210318]["score"], m_white[210293]["score"], f"mode={mode}")
+
+            # 4) 千圣(1021 纯篮板 C)：同品质本职压得分技，且空转错配惩罚完整保留
+            m_reb = self._eval_map(1021, [210421, 210386, 210411, 201301, 210295, 210296, 201401], skill_mode=mode)
+            self.assertGreater(m_reb[210421]["score"], m_reb[210386]["score"], f"mode={mode}")
+            self.assertGreater(m_reb[210411]["score"], m_reb[201301]["score"], f"mode={mode}")
+            self.assertGreater(m_reb[210411]["score"], m_reb[210295]["score"], f"mode={mode}")
+            self.assertEqual(m_reb[210296]["offense_fit"], "mismatch")
+            self.assertEqual(m_reb[201401]["offense_fit"], "mismatch")
+            self.assertGreater(m_reb[210295]["score"], m_reb[210296]["score"], f"mode={mode}")
+
+        # 5) 实战模式下，千圣本职白技(篮板擅长 210411) 仍稳压完全空转的错配金卡(三分精通 205201)
+        m_chisato_combat = self._eval_map(1021, [210411, 205201], skill_mode="combat")
+        self.assertGreater(m_chisato_combat[210411]["score"], m_chisato_combat[205201]["score"])
+
+    def test_backward_compat_default_mode_and_reason_prefix(self):
+        # 默认不传 skill_mode 等价于 "score"；核心结论前置适配 HUD [:10] 截断
+        res_default = sa.evaluate_skill_choices(1020, [{"skill_id": 210293}, {"skill_id": 210296}])
+        res_score = sa.evaluate_skill_choices(1020, [{"skill_id": 210293}, {"skill_id": 210296}], skill_mode="score")
+        self.assertEqual(res_default, res_score)
+        by_id = {r["skill_id"]: r for r in res_default}
+        self.assertEqual(by_id[210293]["skill_mode"], "score")
+        self.assertTrue(by_id[210293]["reason"].startswith("中距起手核心"))
+        self.assertTrue(by_id[210296]["reason"].startswith("射程偏外·冲分"))
+
+
+class TestHudConfigAndBadgesSkillMode(unittest.TestCase):
+    """第 3 刀：hud_config.json 缺省兼容、规范化持久化与 HUD 角标模式标记/错配样式验证。"""
+
+    def test_hud_config_legacy_upgrade_and_normalization(self):
+        import tempfile
+        import live_coach as lc
+
+        orig_cfg_file = lc.HUD_CONFIG_FILE
+        orig_cfg_dir = lc.CONFIG_DIR
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                lc.CONFIG_DIR = td
+                lc.HUD_CONFIG_FILE = os.path.join(td, "hud_config.json")
+
+                # 1) 旧版配置文件缺少 skill_mode 时无缝升级为 "score"
+                with open(lc.HUD_CONFIG_FILE, "w", encoding="utf-8") as f:
+                    json.dump({"diegetic_mode": True, "strategy_name": "training_flow"}, f)
+                loaded = lc.load_hud_config()
+                self.assertEqual(loaded["skill_mode"], "score")
+
+                # 2) 保存 "combat" 持久生效，非法值回落 "score"
+                loaded["skill_mode"] = "combat"
+                saved = lc.save_hud_config(loaded)
+                self.assertEqual(saved["skill_mode"], "combat")
+                self.assertEqual(lc.load_hud_config()["skill_mode"], "combat")
+
+                saved_bad = lc.save_hud_config({"skill_mode": "invalid_mode"})
+                self.assertEqual(saved_bad["skill_mode"], "score")
+        finally:
+            lc.HUD_CONFIG_FILE = orig_cfg_file
+            lc.CONFIG_DIR = orig_cfg_dir
+
+    def test_hud_badges_skill_mode_tag_and_mismatch_style(self):
+        import hud_badges
+        import win_diegetic_hud
+
+        self.assertIn("mismatch", hud_badges.ACCENT_PALETTES)
+        state = {
+            "main_char_id": 1020,
+            "props": {"101": 650, "102": 1180, "103": 720, "104": 960, "105": 680, "106": 640},
+        }
+        evals_combat = sa.evaluate_skill_choices(
+            1020,
+            [{"skill_id": 201701}, {"skill_id": 205201}, {"skill_id": 210293}],
+            skill_mode="combat",
+        )
+        specs, trough = hud_badges.build_badges_for_mode(
+            "skill_choice",
+            state,
+            last_skill_evals=evals_combat,
+            hud_config={"skill_mode": "combat"},
+        )
+        self.assertIn("⚔️实战", trough)
+        stats_sp = next(sp for sp in specs if sp.get("left") == "当前六维")
+        self.assertIn("⚔️实战", stats_sp["right"])
+        mismatch_specs = [sp for sp in specs if sp.get("style") == "mismatch"]
+        self.assertEqual(len(mismatch_specs), 1)
+        if win_diegetic_hud.PIL_AVAILABLE:
+            img = win_diegetic_hud.render_badge_rgba(mismatch_specs[0], dpi_scale=1.0, gh=1080)
+            self.assertGreater(img.width, 80)
+
+        evals_score = sa.evaluate_skill_choices(
+            1020,
+            [{"skill_id": 201701}, {"skill_id": 205201}],
+            skill_mode="score",
+        )
+        specs_s, trough_s = hud_badges.build_badges_for_mode(
+            "skill_choice",
+            state,
+            last_skill_evals=evals_score,
+            hud_config={"skill_mode": "score"},
+        )
+        self.assertIn("🏆评分", trough_s)
+        stats_s = next(sp for sp in specs_s if sp.get("left") == "当前六维")
+        self.assertIn("🏆评分", stats_s["right"])
+
+
+class TestDashboardPlannerAndHudConfigAPI(unittest.TestCase):
+    """第 4 刀：作战室 /api/planner 双维画像输出与 GET/POST /api/hud-config 双向同步验收。"""
+
+    def test_planner_offense_profile_and_hud_config_http_roundtrip(self):
+        import tempfile
+        import urllib.request
+        import urllib.error
+        import dashboard_server as ds
+        import live_coach as lc
+
+        orig_cfg_file = lc.HUD_CONFIG_FILE
+        orig_cfg_dir = lc.CONFIG_DIR
+        srv = None
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                lc.CONFIG_DIR = td
+                lc.HUD_CONFIG_FILE = os.path.join(td, "hud_config.json")
+
+                srv, url, _engine, _monitor = ds.start_background_server(host="127.0.0.1", port=0)
+
+                # 1) GET /api/hud-config 默认为 score
+                with urllib.request.urlopen(f"{url}/api/hud-config", timeout=5) as resp:
+                    cfg0 = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(cfg0["ok"])
+                self.assertEqual(cfg0["skill_mode"], "score")
+
+                # 2) GET /api/planner?char_id=1020 返回佐久间双维画像与当前 skill_mode
+                with urllib.request.urlopen(f"{url}/api/planner?char_id=1020", timeout=5) as resp:
+                    pl0 = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(pl0["skill_mode"], "score")
+                op = pl0.get("offense_profile") or {}
+                self.assertEqual(op.get("archetype_label"), "内线扣篮")
+                self.assertEqual(op.get("stance_label"), "中距起手")
+                self.assertIn("扣篮", op.get("prefer_hints") or [])
+                self.assertIn("三分", op.get("avoid_hints") or [])
+
+                # 3) POST /api/hud-config 切换至 combat 并持久落盘
+                req = urllib.request.Request(
+                    f"{url}/api/hud-config",
+                    data=json.dumps({"skill_mode": "combat"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    upd = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(upd["ok"])
+                self.assertEqual(upd["skill_mode"], "combat")
+                self.assertEqual(lc.load_hud_config()["skill_mode"], "combat")
+
+                # 4) 再查 /api/planner 立即反映 combat
+                with urllib.request.urlopen(f"{url}/api/planner?char_id=1002", timeout=5) as resp:
+                    pl1 = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(pl1["skill_mode"], "combat")
+                self.assertEqual(pl1["offense_profile"]["archetype_label"], "外线投射")
+
+                # 5) 非法值返回 400
+                bad_req = urllib.request.Request(
+                    f"{url}/api/hud-config",
+                    data=json.dumps({"skill_mode": "hack"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(bad_req, timeout=5)
+                self.assertEqual(ctx.exception.code, 400)
+        finally:
+            if srv is not None:
+                srv.shutdown()
+                srv.server_close()
+            lc.HUD_CONFIG_FILE = orig_cfg_file
+            lc.CONFIG_DIR = orig_cfg_dir
+
+
+if __name__ == "__main__":
+    unittest.main()

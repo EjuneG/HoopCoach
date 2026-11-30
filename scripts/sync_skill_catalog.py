@@ -87,6 +87,82 @@ def _extract_positions_from_clause(clause: str) -> list[str]:
     return found
 
 
+_DEFENSE_COUNTER_ACTION_RE = re.compile(
+    r"(上篮|三分|中投|勾手|扣篮|横撤|突破|后撤|背打)(?:妨碍|妨害|干扰|强干扰)"
+)
+_DEFENSE_COUNTER_DESC_RE = re.compile(
+    r"(?:降低对位球员(?:上篮|三分|中投|勾手|扣篮|横撤|突破|后撤|背打)|"
+    r"降低对方全队(?:上篮|三分|中投|勾手|扣篮|横撤|突破|后撤|背打)|"
+    r"对位球员(?:上篮|三分|中投|勾手|扣篮)时.*?(?:提升干扰|降低)|"
+    r"对方(?:挡拆|快攻)(?:成功|失败)时.*?额外.*?(?:降低|干扰))"
+)
+_ENEMY_DEBUFF_CLAUSE_RE = re.compile(
+    r"(?:(?:小幅|中幅|大幅|巨幅|略微)?降低(?:对位(?:球员|防守人|人)?|对方(?:全队|大前和中锋|球员)?)|"
+    r"对位(?:球员|防守人|人)[^，。；;\n]*(?:降低|下降|削减|弱化)|"
+    r"对方(?:全队)?[^，。；;\n]*(?:弱化|降低))"
+    r"[^，。；;\n]*"
+)
+_POWER_FORMULA_RE = re.compile(r"(?:动作)?威力\s*[：:=＝]\s*([^\n。；;]+)")
+_OWN_ATTR_RE = re.compile(
+    r"(?:(?:小幅|中幅|大幅|巨幅|略微)?(?:提升|增加)(?:自身|我方|全队|自己|\d+%?){0,2}[^，。；;\n]{0,6}|"
+    r"受[^，。；;\n）)]{1,8}?)(投射|弹跳|防守|体能|运控|意识)(?:属性|影响)?"
+)
+_STANCE_ZONE_PATTERNS = (
+    ("near", re.compile(r"进攻回合[，,\s]*(?:在|位于)(?:篮下和)?近距离")),
+    ("mid", re.compile(r"进攻回合[，,\s]*(?:在|位于)中距离")),
+    ("far", re.compile(r"进攻回合[，,\s]*(?:在|位于)(?:三分线和)?远距离")),
+)
+_SHOT_ACTION_KEYWORDS = (
+    ("dunk", "扣篮"),
+    ("layup", "上篮"),
+    ("mid_shot", "中投"),
+    ("three", "三分"),
+    ("drive", "突破"),
+)
+_DEFENSE_ATTR_NOISE_RE = re.compile(
+    r"(?:前期|后期|内线|外线|稳定)防守|"
+    r"防守(?:选卡威力|人|回合|篮板|威力|干扰|者|擅长|精通|熟练|破译|破解|专家|核心|防线|稳)"
+)
+
+
+def _extract_preferred_attrs(name: str, desc: str, short_desc: str) -> list[str]:
+    """精准提取自身增益/动作威力公式所需六维属性，避免抓取敌方弱化句中的属性词。"""
+    attrs: list[str] = []
+
+    def _add(a: str) -> None:
+        if a in ATTR_NAMES and a not in attrs:
+            attrs.append(a)
+
+    # 1. 动作威力公式优先（如 动作威力：投射*80%+弹跳*40%）
+    for m in _POWER_FORMULA_RE.finditer(desc):
+        formula = m.group(1)
+        for attr in ATTR_NAMES:
+            if attr in formula:
+                _add(attr)
+    if attrs:
+        return attrs
+
+    # 2. 从去除敌方弱化子句后的描述中提取我方/自身属性增益或受属性影响词
+    clean_desc = _ENEMY_DEBUFF_CLAUSE_RE.sub("", desc)
+    clean_desc_no_noise = _DEFENSE_ATTR_NOISE_RE.sub("", clean_desc)
+    for m in _OWN_ATTR_RE.finditer(clean_desc_no_noise):
+        _add(m.group(1))
+    if attrs:
+        return attrs
+
+    # 3. 名称显式属性强化技（排除妨碍/妨害/破译/破解/防守篮板/前期防守/防守者等非属性提升类）
+    is_debuff_name = any(k in name for k in ("妨碍", "妨害", "破译", "破解", "削减", "打击"))
+    if not is_debuff_name and not re.search(r"降低(?:对位|对方)", desc):
+        clean_name = _DEFENSE_ATTR_NOISE_RE.sub("", name)
+        # 特殊保留：防守擅长/防守精通/SR升星强化防守/SSR升星强化防守
+        if re.search(r"(?:^防守(?:擅长|精通|熟练)|升星强化防守$)", name):
+            _add("防守")
+        for attr in ATTR_NAMES:
+            if attr in clean_name:
+                _add(attr)
+    return attrs
+
+
 def _infer_role_and_affinity(
     sid: int,
     name: str,
@@ -95,6 +171,7 @@ def _infer_role_and_affinity(
     is_action_card: bool,
 ) -> dict[str, Any]:
     full = f"{name} {desc} {short_desc}"
+    is_action_gain = ("获得" in desc and "动作" in desc) or is_action_card
 
     # 1. 硬性职责天赋锁（如「受组织者天赋加成」）
     role_tag = "通用"
@@ -117,43 +194,149 @@ def _infer_role_and_affinity(
     if re.match(r"^(控卫|分卫|小前|大前|中锋)更擅长", desc.strip()):
         required_positions = _extract_positions_from_clause(desc)
 
-    # 3. 柔性职责偏好（不判死刑空转，仅用于同品质择优加分）
+    # 3. 判定技能主体性质：纯防守回合技 / 针对敌方投篮动作的防守反制技 / 进攻站位距离技 / 出手动作技
+    is_defense_counter = bool(
+        not is_action_gain
+        and "抗干扰" not in name
+        and (
+            _DEFENSE_COUNTER_ACTION_RE.search(name)
+            or _DEFENSE_COUNTER_DESC_RE.search(desc)
+        )
+    )
+    is_defense_turn_only = bool(
+        not is_action_gain
+        and (
+            "防守回合" in desc
+            or "核心防守回合" in desc
+            or "防守时，选卡威力" in desc
+        )
+        and "进攻回合" not in desc
+        and "持球进攻" not in desc
+    )
+    is_enemy_offense_debuff = bool(
+        not is_action_gain
+        and (
+            re.search(r"降低(?:对位球员|对方全队)(?:的)?(?:投射|弹跳|运控|意识|体能)属性", desc)
+            or re.search(r"降低对手(?:挡拆|快攻)", desc)
+            or re.search(r"降低对位球员传球成功率", desc)
+            or ("干扰能力" in desc and "抗干扰" not in desc)
+        )
+    )
+    is_enemy_defense_debuff = bool(
+        not is_action_gain
+        and re.search(r"降低对位球员(?:的防守属性|盖帽|抢断|看破|盯防)", desc)
+    )
+    is_tactic_selection = "发动战术时，战术回合的选卡威力" in desc
+    is_assist_selection = "成功助攻后" in desc and "提升得分人的选卡威力" in desc
+
+    # 4. 站位距离 (stance_zone) 与出手动作 (shot_actions) 双维打标
+    stance_zone = ""
+    for zone_key, pat in _STANCE_ZONE_PATTERNS:
+        if pat.search(desc):
+            stance_zone = zone_key
+            break
+
+    is_pure_stance_selection = bool(
+        stance_zone
+        and not is_action_gain
+        and any(k in desc for k in ("提升选卡威力", "提升技卡威力", "提升速卡威力", "提升力卡威力"))
+    )
+
+    shot_actions: list[str] = []
+    if not is_defense_counter and not is_defense_turn_only and not is_pure_stance_selection:
+        # 排除「突分」组织战术与「防守动作卡（如急速盖帽）」
+        is_tufen_only = ("突分" in name or "突破分球" in desc) and not any(
+            k in name for k in ("扣篮", "上篮", "中投", "三分")
+        )
+        if not is_tufen_only:
+            # 对角色固有绝技（主动释放时...）或普通技能，仅看动作自身与我方正文，忽略敌方弱化子句
+            clean_body = _ENEMY_DEBUFF_CLAUSE_RE.sub("", desc)
+            target_text = f"{name} {clean_body}"
+            # 角色固有主动大招/被动(sid >= 1000000)仅在明确动作卡时标 shot_actions，避免误标全队光环
+            if sid < 1000000 or is_action_gain:
+                for act_key, kw in _SHOT_ACTION_KEYWORDS:
+                    if kw in target_text and act_key not in shot_actions:
+                        shot_actions.append(act_key)
+
+    skill_trigger_domain = ""
+    if is_defense_counter:
+        skill_trigger_domain = "defense_counter"
+    elif shot_actions:
+        skill_trigger_domain = "shot_action"
+    elif stance_zone:
+        skill_trigger_domain = "stance_zone"
+
+    # 5. 柔性职责偏好（不判死刑空转，仅用于同品质择优加分）
     preferred_roles: list[str] = []
     if role_tag != "通用":
         preferred_roles.append(role_tag)
-    else:
-        if any(k in full for k in ("助攻", "传球", "接球", "空位队友", "挡拆", "传切", "突分", "快攻")):
-            preferred_roles.append("组织者")
-        if any(k in full for k in ("抢篮板", "进攻篮板", "防守篮板", "补篮", "补扣", "篮板")):
+    elif is_defense_counter:
+        preferred_roles.append("防守者")
+    elif is_defense_turn_only:
+        if any(k in full for k in ("抢篮板", "进攻篮板", "防守篮板", "篮板")):
             preferred_roles.append("篮板手")
-        if any(k in full for k in ("抢断", "盖帽", "看破", "盯防", "协防", "干扰对手", "被突破", "防守回合", "防守属性", "防守擅长", "防守精通", "防守熟练")):
-            preferred_roles.append("防守者")
-        if any(
-            k in full
-            for k in (
-                "三分",
-                "中投",
-                "远投",
-                "近投",
-                "上篮",
-                "扣篮",
-                "勾手",
-                "背打",
-                "后撤",
-                "横撤",
-                "突破",
-                "得分",
-                "出手",
-                "进攻速卡",
-                "进攻力卡",
-                "进攻技卡",
-                "进攻威力",
-                "选卡威力",
+        preferred_roles.append("防守者")
+    elif is_tactic_selection or is_assist_selection:
+        preferred_roles.append("组织者")
+    else:
+        clean_full = _ENEMY_DEBUFF_CLAUSE_RE.sub("", full)
+        if any(k in clean_full for k in ("助攻", "传球", "接球", "空位队友", "挡拆", "传切", "突分", "快攻")):
+            if not is_enemy_offense_debuff:
+                preferred_roles.append("组织者")
+        if any(k in clean_full for k in ("抢篮板", "进攻篮板", "防守篮板", "补篮", "补扣", "篮板")):
+            preferred_roles.append("篮板手")
+        if (
+            is_enemy_offense_debuff
+            or (
+                not is_enemy_defense_debuff
+                and any(
+                    k in clean_full
+                    for k in ("抢断", "盖帽", "看破", "盯防", "协防", "干扰对手", "被突破", "防守回合", "防守属性", "防守擅长", "防守精通", "防守熟练")
+                )
             )
         ):
-            preferred_roles.append("得分手")
+            if "防守者" not in preferred_roles:
+                preferred_roles.append("防守者")
 
-    # 4. 球风流派偏好（速度 / 力量 / 技巧）
+        # 仅纯进攻回合/自身出手/进攻选卡/动作卡才归入得分手（严禁防守选卡/敌方妨碍误标）
+        offense_keywords = (
+            "三分",
+            "中投",
+            "远投",
+            "近投",
+            "近框",
+            "上篮",
+            "扣篮",
+            "勾手",
+            "背打",
+            "后撤",
+            "横撤",
+            "突破",
+            "得分",
+            "出手",
+            "进攻速卡",
+            "进攻力卡",
+            "进攻技卡",
+            "进攻威力",
+            "持球进攻",
+        )
+        has_offense_signal = any(k in clean_full for k in offense_keywords)
+        # 泛用/进攻选卡威力或中距技卡威力（无防守回合、非战术/助攻）归入得分手
+        has_generic_selection = (
+            any(k in clean_full for k in ("选卡威力", "技卡威力", "速卡威力", "力卡威力"))
+            and "防守" not in clean_full
+            and "发动战术" not in clean_full
+        )
+        if (
+            not is_enemy_offense_debuff
+            and not is_enemy_defense_debuff
+            and (has_offense_signal or has_generic_selection)
+        ):
+            # 排除纯组织突分战术误挂得分手
+            if not (("突分" in name or "突破分球" in desc) and not shot_actions):
+                preferred_roles.append("得分手")
+
+    # 6. 球风流派偏好（速度 / 力量 / 技巧）
     preferred_style = ""
     if any(k in full for k in ("速卡", "速度优势", "速度强势", "快速启动", "电光石火", "速克制")):
         preferred_style = "速度"
@@ -162,8 +345,8 @@ def _infer_role_and_affinity(
     elif any(k in full for k in ("技卡", "技术优势", "稳步精进", "千锤百炼", "技克制")):
         preferred_style = "技巧"
 
-    # 5. 关联六维属性偏好
-    preferred_attrs = [attr for attr in ATTR_NAMES if attr in name or attr in short_desc]
+    # 7. 关联六维属性偏好
+    preferred_attrs = _extract_preferred_attrs(name, desc, short_desc)
 
     return {
         "role_tag": role_tag,
@@ -172,6 +355,9 @@ def _infer_role_and_affinity(
         "bonus_positions": bonus_positions,
         "preferred_style": preferred_style,
         "preferred_attrs": preferred_attrs,
+        "skill_trigger_domain": skill_trigger_domain,
+        "stance_zone": stance_zone,
+        "shot_actions": shot_actions,
     }
 
 
@@ -272,6 +458,12 @@ def build_catalog_from_raw(
             entry["preferred_style"] = aff["preferred_style"]
         if aff["preferred_attrs"]:
             entry["preferred_attrs"] = aff["preferred_attrs"]
+        if aff["skill_trigger_domain"]:
+            entry["skill_trigger_domain"] = aff["skill_trigger_domain"]
+        if aff["stance_zone"]:
+            entry["stance_zone"] = aff["stance_zone"]
+        if aff["shot_actions"]:
+            entry["shot_actions"] = aff["shot_actions"]
         if sid in owner_map:
             cid, cname = owner_map[sid]
             entry["owner_char_id"] = cid
@@ -284,30 +476,80 @@ def build_catalog_from_raw(
         "updated_at": _now_iso(),
         "notes": (
             "《篮球少女：飞跃巅峰》全量技能真值库（同步自 hoopgirls.live/data/skills.json 并关联 characters.json）。"
-            "包含普通技/动作蓝卡/高级金技/红色进化彩技/角色固有与专属被动，附带上下位覆盖链与职责位置偏好。"
+            "包含普通技/动作蓝卡/高级金技/红色进化彩技/角色固有与专属被动，附带上下位覆盖链、职责位置偏好与双维进攻触发域。"
         ),
         "skills": skills_out,
     }
 
 
+def enrich_existing_catalog(existing_catalog: dict[str, Any]) -> dict[str, Any]:
+    """基于现存 data/skill_catalog.json 原地离线重算推断字段，保持所有原始配表与自学习字段零破坏。"""
+    raw_skills = existing_catalog.get("skills") or {}
+    skills_out: dict[str, dict[str, Any]] = {}
+    inferred_keys = (
+        "preferred_roles",
+        "required_positions",
+        "bonus_positions",
+        "preferred_style",
+        "preferred_attrs",
+        "skill_trigger_domain",
+        "stance_zone",
+        "shot_actions",
+    )
+
+    for sid_str, raw_entry in sorted(raw_skills.items(), key=lambda kv: int(kv[0])):
+        if not isinstance(raw_entry, dict):
+            continue
+        entry = dict(raw_entry)
+        sid = int(entry.get("skill_id") or sid_str)
+        name = str(entry.get("name") or "").strip()
+        desc = str(entry.get("desc") or "").strip()
+        short_desc = str(entry.get("short_desc") or "").strip()
+        is_action_card = bool(entry.get("is_action_card", False))
+
+        aff = _infer_role_and_affinity(sid, name, desc, short_desc, is_action_card)
+        entry["role_tag"] = aff["role_tag"]
+        for k in inferred_keys:
+            entry.pop(k, None)
+            if aff[k]:
+                entry[k] = aff[k]
+        skills_out[str(sid)] = entry
+
+    out = dict(existing_catalog)
+    out["version"] = max(2, int(existing_catalog.get("version") or 2))
+    out["updated_at"] = _now_iso()
+    out["notes"] = (
+        "《篮球少女：飞跃巅峰》全量技能真值库（同步自 hoopgirls.live/data/skills.json 并关联 characters.json）。"
+        "包含普通技/动作蓝卡/高级金技/红色进化彩技/角色固有与专属被动，附带上下位覆盖链、职责位置偏好与双维进攻触发域。"
+    )
+    out["skills"] = skills_out
+    return out
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="同步并生成 data/skill_catalog.json")
     parser.add_argument("--input", default="", help="可选本地 skills.json 路径；未指定时从 hoopgirls.live 拉取")
+    parser.add_argument("--enrich-local", action="store_true", help="离线原地重跑现存 skill_catalog.json 的规则推断字段")
     parser.add_argument("--url", default=DEFAULT_URL, help="远端 skills.json URL")
     parser.add_argument("--chars", default=DEFAULT_CHARS_PATH, help="characters.json 路径")
     parser.add_argument("--output", default=DEFAULT_OUT_PATH, help="输出 skill_catalog.json 路径")
     args = parser.parse_args()
 
-    if args.input:
-        with open(args.input, "r", encoding="utf-8-sig") as f:
-            raw_data = json.load(f)
+    if args.enrich_local:
+        with open(args.output, "r", encoding="utf-8-sig") as f:
+            existing = json.load(f)
+        catalog = enrich_existing_catalog(existing)
     else:
-        req = urllib.request.Request(args.url, headers={"User-Agent": "Mozilla/5.0 (HoopCoach SkillSync)"})
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            raw_data = json.loads(resp.read().decode("utf-8"))
+        if args.input:
+            with open(args.input, "r", encoding="utf-8-sig") as f:
+                raw_data = json.load(f)
+        else:
+            req = urllib.request.Request(args.url, headers={"User-Agent": "Mozilla/5.0 (HoopCoach SkillSync)"})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                raw_data = json.loads(resp.read().decode("utf-8"))
 
-    owner_map = _load_owner_map(args.chars)
-    catalog = build_catalog_from_raw(raw_data, owner_map)
+        owner_map = _load_owner_map(args.chars)
+        catalog = build_catalog_from_raw(raw_data, owner_map)
 
     os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
     tmp_path = f"{args.output}.tmp.{os.getpid()}"

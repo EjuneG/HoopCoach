@@ -22,6 +22,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from typing import Optional
 
 try:
@@ -70,6 +71,8 @@ SKIP_WINDOW_KEYWORDS = (
 )
 
 _XWIN_GEOM_RE = re.compile(r"\b(\d+)x(\d+)\+-?\d+\+-?\d+")
+_LINUX_WID_CACHE: tuple[float, Optional[str]] = (0.0, None)
+_LINUX_WID_CACHE_TTL_SEC = 4.0
 
 
 def _img_pixels(img):
@@ -451,25 +454,40 @@ def _find_linux_game_window_id() -> Optional[str]:
 
 
 def _capture_linux_game_window():
-    """Linux X11/桌面只读抓屏：优先 ImageMagick import -window (bmp:- 极速)，回退 png:- / PIL.ImageGrab。"""
+    """Linux X11/桌面只读抓屏：优先 ImageMagick import -window (bmp:- 极速 + 4s 窗口 ID 缓存)，回退 png:- / PIL.ImageGrab。"""
+    global _LINUX_WID_CACHE
     if IS_WINDOWS or Image is None:
         return None
-    wid = _find_linux_game_window_id()
+    now = time.monotonic()
+    cached_ts, cached_wid = _LINUX_WID_CACHE
+    wid = cached_wid if (cached_wid and (now - cached_ts) < _LINUX_WID_CACHE_TTL_SEC) else None
+    if not wid:
+        wid = _find_linux_game_window_id()
+        _LINUX_WID_CACHE = (now, wid)
     if wid and shutil.which("import"):
-        for fmt in ("bmp:-", "png:-"):
-            try:
-                raw = subprocess.check_output(
-                    ["import", "-window", wid, fmt],
-                    stderr=subprocess.DEVNULL,
-                    timeout=5.0,
-                )
-                if raw:
-                    im = Image.open(io.BytesIO(raw))
-                    im.load()
-                    if not _is_mostly_black(im):
-                        return im.convert("RGB")
-            except Exception:
-                continue
+        for attempt in range(2):
+            for fmt in ("bmp:-", "png:-"):
+                try:
+                    raw = subprocess.check_output(
+                        ["import", "-window", wid, fmt],
+                        stderr=subprocess.DEVNULL,
+                        timeout=5.0,
+                    )
+                    if raw:
+                        im = Image.open(io.BytesIO(raw))
+                        im.load()
+                        if not _is_mostly_black(im):
+                            return im.convert("RGB")
+                except Exception:
+                    continue
+            # 缓存窗口可能已重建或失效，清空后重查一次
+            if attempt == 0 and cached_wid == wid:
+                wid = _find_linux_game_window_id()
+                _LINUX_WID_CACHE = (time.monotonic(), wid)
+                if not wid:
+                    break
+            else:
+                break
     if ImageGrab is not None:
         try:
             im = ImageGrab.grab()

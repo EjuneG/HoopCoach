@@ -28,8 +28,10 @@ import glob
 import json
 import math
 import os
+import queue
 import re
 import sys
+import threading
 import time
 from typing import Iterable, Optional
 
@@ -50,6 +52,8 @@ from local_ocr import (
     get_default_ocr_engine,
     is_nickname_fingerprint,
     match_known_nickname,
+    nickname_fingerprint_distance,
+    normalized_edit_similarity,
 )
 from platform_compat import BASE_DIR
 from screen_capture import _img_pixels, capture_game_frame, normalize_game_frame
@@ -65,7 +69,7 @@ LOW_SCORE_CUTOFF = 320
 AVATAR_MATCH_MIN_SCORE = 0.50
 AVATAR_MATCH_MIN_GAP = 0.032
 REAL_HIST_MATCH_MIN_SCORE = 0.54
-REAL_HIST_MATCH_MIN_GAP = 0.012
+REAL_HIST_MATCH_MIN_GAP = 0.008
 
 
 def _note_ui_scale(w: int, h: int) -> tuple[float, float, float]:
@@ -378,10 +382,12 @@ def _extract_hsv_color_hist(
             r, g, b = p[:3]
         h_deg, s, v = _rgb_to_hsv_simple(r, g, b)
         if skip_card_bg:
-            # 过滤纯白纸底与彩框高饱和黄绿青放射背景
-            if v > 0.92 and s < 0.14:
+            # 过滤纯白纸底（保留奶白/浅金发色）与彩框黄绿青/红卡高饱和及浅橙放射背景
+            if v > 0.96 and s < 0.06:
                 continue
             if v > 0.85 and s > 0.35 and (42.0 <= h_deg <= 215.0):
+                continue
+            if v > 0.80 and s > 0.48 and (h_deg <= 38.0 or h_deg >= 345.0):
                 continue
         # 降权二次元通用肤色，放大发色/发饰/瞳色/球衣领口色区分度
         w = 0.15 if (5.0 <= h_deg <= 35.0 and 0.04 <= s <= 0.38 and v > 0.72) else 1.0
@@ -422,10 +428,11 @@ class CharacterAvatarMatcher:
         self.chars_file = chars_file
         self.size = int(size)
         self.chars_by_id: dict[int, dict] = {}
+        self.unreleased_actor_ids: set[int] = set()
         # actor_id -> list of (source_tag, active_indices, rgb_unit_vec, luma_unit_vec)
         self.templates: dict[int, list[tuple[str, list[int], list[float], list[float]]]] = {}
-        # actor_id -> (head_top_hist, jersey_bot_hist) from official portrait_head_*.png
-        self.color_hist_templates: dict[int, tuple[list[float], list[float]]] = {}
+        # actor_id -> list of (head_top_hist, jersey_bot_hist) from portrait_head_*.png & card_avatars/*.png
+        self.color_hist_templates: dict[int, list[tuple[list[float], list[float]]]] = {}
         self._loaded = False
 
     def _add_template(self, actor_id: int, source_tag: str, pil_rgba, *, use_alpha_mask: bool) -> None:
@@ -468,7 +475,10 @@ class CharacterAvatarMatcher:
                 items = raw.values() if isinstance(raw, dict) else raw
                 for c in items:
                     if isinstance(c, dict) and c.get("kind") == "player" and "id" in c:
-                        self.chars_by_id[int(c["id"])] = c
+                        cid = int(c["id"])
+                        self.chars_by_id[cid] = c
+                        if c.get("released") is False:
+                            self.unreleased_actor_ids.add(cid)
             except Exception:
                 pass
 
@@ -495,11 +505,11 @@ class CharacterAvatarMatcher:
                                 rgba.crop((0, int(hh * 0.72), hw, hh)),
                                 use_alpha=True,
                             )
-                            self.color_hist_templates[aid] = (h_top, h_bot)
+                            self.color_hist_templates.setdefault(aid, []).append((h_top, h_bot))
                 except Exception:
                     continue
 
-        # 2. 兼容加载 card_avatars/<id>_*.png（实机半身像补充模板）
+        # 2. 兼容加载 card_avatars/<id>_*.png（实机站姿半身像补充模板：同步纳入像素模板与颜色直方图多模板）
         if os.path.isdir(self.card_avatars_dir):
             for p in sorted(glob.glob(os.path.join(self.card_avatars_dir, "*.png"))):
                 m = re.match(r"(\d+)(?:_(.+))?\.png$", os.path.basename(p))
@@ -507,12 +517,27 @@ class CharacterAvatarMatcher:
                     continue
                 aid = int(m.group(1))
                 if aid not in self.chars_by_id and m.group(2):
-                    self.chars_by_id[aid] = {"id": aid, "short_name": m.group(2)}
+                    self.chars_by_id[aid] = {"id": aid, "short_name": m.group(2).split("_")[0]}
                 try:
                     with Image.open(p) as im:
-                        w, h = im.size
-                        crop = im.crop((int(w * 0.08), int(h * 0.06), int(w * 0.88), int(h * 0.78)))
+                        rgb_im = im.convert("RGB")
+                        w, h = rgb_im.size
+                        crop = rgb_im.crop((int(w * 0.08), int(h * 0.06), int(w * 0.88), int(h * 0.78)))
                         self._add_template(aid, "card_avatar", crop, use_alpha_mask=False)
+                        if w >= 24 and h >= 24:
+                            ch_top = _extract_hsv_color_hist(
+                                rgb_im.crop((0, 0, w, int(h * 0.68))),
+                                use_alpha=False,
+                                skip_card_bg=True,
+                                mask_tl_badge=False,
+                            )
+                            ch_bot = _extract_hsv_color_hist(
+                                rgb_im.crop((0, int(h * 0.68), w, h)),
+                                use_alpha=False,
+                                skip_card_bg=True,
+                                mask_tl_badge=False,
+                            )
+                            self.color_hist_templates.setdefault(aid, []).append((ch_top, ch_bot))
                 except Exception:
                     continue
 
@@ -526,7 +551,9 @@ class CharacterAvatarMatcher:
         mask_tl_badge: bool = True,
     ) -> Optional[dict]:
         """
-        使用「头部发色 + 球衣领口色」分区 HSV 直方图匹配实机正脸半身立绘（全服全员通用）。
+        使用「头部发色 + 球衣领口色」分区 HSV 直方图匹配实机正脸半身立绘（全服全员通用，支持多模板聚合最高分）。
+        隔离未实装角色内鬼：released=False 的角色绝不压低已实装角色 gap，也不得以微弱优势抢认；
+        仅当未实装角色以极高绝对分 (>=0.85) 且大幅领先已实装第一名 (>=0.08) 压倒性胜出时才放行，向前兼容未来新实装角色。
         """
         self.ensure_loaded()
         if Image is None or top_crop is None or not self.color_hist_templates:
@@ -537,20 +564,42 @@ class CharacterAvatarMatcher:
             if bot_crop is not None
             else None
         )
-        best_score, best_aid = -1.0, 0
-        second_score = -1.0
-        for aid, (t_top, t_bot) in self.color_hist_templates.items():
-            if c_bot is not None:
-                sc = 0.65 * _bhattacharyya_sim(c_top, t_top) + 0.35 * _bhattacharyya_sim(c_bot, t_bot)
+        best_rel_sc, best_rel_aid = -1.0, 0
+        second_rel_sc = -1.0
+        best_unrel_sc, best_unrel_aid = -1.0, 0
+        for aid, tlist in self.color_hist_templates.items():
+            actor_best = -1.0
+            for t_top, t_bot in tlist:
+                if c_bot is not None:
+                    sc = 0.65 * _bhattacharyya_sim(c_top, t_top) + 0.35 * _bhattacharyya_sim(c_bot, t_bot)
+                else:
+                    sc = _bhattacharyya_sim(c_top, t_top)
+                if sc > actor_best:
+                    actor_best = sc
+            if aid in self.unreleased_actor_ids:
+                if actor_best > best_unrel_sc:
+                    best_unrel_sc, best_unrel_aid = actor_best, aid
             else:
-                sc = _bhattacharyya_sim(c_top, t_top)
-            if sc > best_score:
-                second_score = best_score
-                best_score, best_aid = sc, aid
-            elif sc > second_score:
-                second_score = sc
+                if actor_best > best_rel_sc:
+                    second_rel_sc = best_rel_sc
+                    best_rel_sc, best_rel_aid = actor_best, aid
+                elif actor_best > second_rel_sc:
+                    second_rel_sc = actor_best
 
-        gap = best_score - max(second_score, 0.0)
+        # 仅在未实装角色压倒性胜出时作为新卡放行；否则严格在已实装角色中决胜，杜绝内鬼抢认与压死 gap
+        if best_unrel_aid > 0 and best_unrel_sc >= 0.85 and (best_unrel_sc - max(best_rel_sc, 0.0)) >= 0.08:
+            best_aid = best_unrel_aid
+            best_score = best_unrel_sc
+            gap = best_unrel_sc - max(best_rel_sc, 0.0)
+        elif best_rel_aid > 0:
+            best_aid = best_rel_aid
+            best_score = best_rel_sc
+            gap = best_rel_sc - max(second_rel_sc, 0.0)
+        else:
+            best_aid = best_unrel_aid
+            best_score = best_unrel_sc
+            gap = best_unrel_sc
+
         if best_aid <= 0 or best_score < min_score or gap < min_gap:
             return None
         meta = self.chars_by_id.get(best_aid, {})
@@ -579,11 +628,42 @@ class CharacterAvatarMatcher:
         if bw < 40 or bh < 48:
             return None
         gray_flag = detect_card_borrowed_gray(card_img) if is_gray is None else bool(is_gray)
-        if gray_flag:
-            av_crop = card_img.crop((int(bw * 0.06), int(bh * 0.06), int(bw * 0.44), int(bh * 0.46)))
-            return self.match(av_crop, is_gray=True, min_score=0.42, min_gap=0.015)
         top_crop = card_img.crop((int(bw * 0.09), int(bh * 0.08), int(bw * 0.39), int(bh * 0.34)))
         bot_crop = card_img.crop((int(bw * 0.09), int(bh * 0.35), int(bw * 0.41), int(bh * 0.48)))
+        if gray_flag:
+            # 实机灰卡常为半透明降饱和暗罩：优先尝试拉升饱和度与对比度后再跑颜色直方图，失败再退回灰度像素 NCC
+            try:
+                rgb_top = top_crop.convert("RGB")
+                pxs = _img_pixels(rgb_top.resize((20, 20)))
+                has_tint = any((max(r, g, b) - min(r, g, b)) >= 14 for (r, g, b) in pxs)
+                if has_tint:
+                    def _boost_sat(im_c):
+                        out_im = im_c.convert("RGB")
+                        o_px = []
+                        for r, g, b in _img_pixels(out_im):
+                            avg = (r + g + b) / 3.0
+                            r2 = max(0, min(255, int(round(avg * 1.35 + (r - avg) * 3.0))))
+                            g2 = max(0, min(255, int(round(avg * 1.35 + (g - avg) * 3.0))))
+                            b2 = max(0, min(255, int(round(avg * 1.35 + (b - avg) * 3.0))))
+                            o_px.append((r2, g2, b2))
+                        res_im = Image.new("RGB", out_im.size)
+                        res_im.putdata(o_px)
+                        return res_im
+
+                    boosted = self.match_color_hist(
+                        _boost_sat(top_crop),
+                        _boost_sat(bot_crop),
+                        min_score=max(0.50, min_score - 0.04),
+                        min_gap=min_gap,
+                        mask_tl_badge=True,
+                    )
+                    if boosted:
+                        boosted["matched_in_gray"] = True
+                        return boosted
+            except Exception:
+                pass
+            av_crop = card_img.crop((int(bw * 0.06), int(bh * 0.06), int(bw * 0.44), int(bh * 0.46)))
+            return self.match(av_crop, is_gray=True, min_score=0.42, min_gap=0.015)
         return self.match_color_hist(
             top_crop,
             bot_crop,
@@ -847,6 +927,15 @@ def _read_digits_with_polarity(sub_rgb, *, dark_fg: bool) -> tuple[str, float]:
                 d = "8"
             elif d == "8" and tr_fill <= 0.32:
                 d = "6"
+        # 针对游戏字体 '3' 与 '5' 左上竖笔区分：'5' 左上象限填充 >= 0.50，'3' <= 0.18
+        if d in ("3", "5") and sc >= 0.38:
+            bits = [1.0 if v > 110 else 0.0 for v in gray]
+            tl_fill = sum(bits[r * 12 + c] for r in range(2, 7) for c in range(0, 4)) / 20.0
+            tr_fill = sum(bits[r * 12 + c] for r in range(2, 7) for c in range(8, 12)) / 20.0
+            if d == "3" and tl_fill >= 0.50 and tr_fill <= 0.25:
+                d = "5"
+            elif d == "5" and tl_fill <= 0.18 and tr_fill >= 0.45:
+                d = "3"
         if sc >= 0.40 and d.isdigit():
             digits.append(d)
             scores.append(sc)
@@ -975,14 +1064,20 @@ def calibrate_rank_from_score(score: int, border_rank: int = 0) -> int:
 def resolve_real_note_rank(score: int, border_rank: int) -> int:
     """
     实机品阶优先判定：
-    - 游戏内 5 阶金框可达 376+ 分、6 阶红框可达 510~590+ 分也可低至 302 分，7 阶彩实机可低至 500 左右（甚至 450+）；
-    - 检测到明确单色外框 (2~6) 时优先信任 border_rank（仅当 >=600 分才兜底判 7 阶彩，绝不把 510~599 分的 6 阶红强行改写为 7 阶彩）；
-    - 检测到 7 阶彩框（已要求 3 色相+高饱和+无单一主色垄断）时信任 7 阶彩（仅拦截 <400 分的极端误触）。
+    - 游戏内 5 阶金框可达 376+ 分、6 阶红框可达 510~590+ 分也可低至 302 分，7 阶彩实机可低至 450~500 左右；
+    - 物理分值下界防呆：460+ 分实机绝不可能是金/紫/蓝/绿卡，320+ 分实机绝不可能是紫/蓝/绿卡；
+      拦截 7 阶彩卡虹彩流光闪青蓝偶发误判 br=3 引发的提前停或混排误报；
+    - 检测到明确单色外框 (2~6) 且满足物理分值下界时优先信任 border_rank（仅 >=600 兜底判 7 阶彩）；
+    - 检测到 7 阶彩框（已要求 3 色相+高饱和+无单一主色垄断）时信任 7 阶彩（仅拦截 <400 分极端误触）。
     """
     sc = int(score or 0)
     br = int(border_rank or 0)
     if sc >= 600:
         return 7
+    if sc >= 460 and 0 < br <= 5:
+        return calibrate_rank_from_score(sc, border_rank=0)
+    if sc >= 320 and 0 < br <= 4:
+        return calibrate_rank_from_score(sc, border_rank=0)
     if 2 <= br <= 6:
         return br
     if br == 7:
@@ -1322,63 +1417,208 @@ def _detect_real_stat_box_rows(
     - 使用「连续水平暗线段长度（run-length）」精准分离连续卡片框线与零散文字笔画，
       彻底免疫 720p/1080p/2K/宽屏缩放抗锯齿灰化与文字行干扰！
     - 不依赖卡片外框颜色（通杀彩/红/金/紫/蓝/绿/白全部品阶）与滚动偏移，自动过滤残卡！
+    - 自动使用可选 numpy 向量化加速（~15ms，快 12×）；无 numpy 环境走纯 Pillow 灰度粗筛加速路径。
     """
     w, h = img.size
     x0 = max(0, min(w - 1, int(x0)))
     x1 = max(x0 + 1, min(w, int(x1)))
     y_min = max(2, min(h - 3, int(y_min)))
     y_max = max(y_min + 1, min(h - 2, int(y_max)))
-    px = img.load()
     span_w = x1 - x0
     step_x = 2 if span_w >= 400 else 1
-    xs = list(range(x0, x1, step_x))
-    if not xs:
-        return []
     req_run_samples = max(14, int(round((min_run_px if min_run_px > 0 else span_w * min_dark_ratio * 0.5) / float(step_x))))
 
     line_ys: list[int] = []
-    for y in range(y_min, y_max):
-        cur_run = 0
-        best_run = 0
-        gap_allow = 0
-        for x in xs:
-            r, g, b = px[x, y]
-            hit = False
-            if (max(r, g, b) - min(r, g, b)) < 85:
-                lu = 0.299 * r + 0.587 * g + 0.114 * b
-                if lu < 132.0:
-                    hit = True
-                elif lu < luma_thresh:
-                    r_u, g_u, b_u = px[x, y - 2]
-                    r_d, g_d, b_d = px[x, y + 2]
-                    lu_u = 0.299 * r_u + 0.587 * g_u + 0.114 * b_u
-                    lu_d = 0.299 * r_d + 0.587 * g_d + 0.114 * b_d
-                    if max(lu_u, lu_d) - lu >= 22.0:
+    row_masks: dict[int, bytearray] = {}
+    used_numpy = False
+    try:
+        import numpy as np  # type: ignore
+
+        strip = img.crop((x0, y_min - 2, x1, y_max + 2)).convert("RGB")
+        arr = np.asarray(strip)[:, ::step_x, :]
+        if arr.shape[0] > 4 and arr.shape[1] >= req_run_samples:
+            r = arr[:, :, 0].astype(np.int32)
+            g = arr[:, :, 1].astype(np.int32)
+            b = arr[:, :, 2].astype(np.int32)
+            chroma = np.maximum(np.maximum(r, g), b) - np.minimum(np.minimum(r, g), b)
+            lu = 77 * r + 150 * g + 29 * b
+            mid_c = chroma[2:-2] < 85
+            mid_lu = lu[2:-2]
+            luma_t_i = int(round(luma_thresh * 256.0))
+            edge_ok = (np.maximum(lu[:-4], lu[4:]) - mid_lu) >= 5632
+            hits = mid_c & ((mid_lu < 33792) | ((mid_lu < luma_t_i) & edge_ok))
+            bridged = hits.copy()
+            if bridged.shape[1] >= 3:
+                bridged[:, 1:-1] |= (hits[:, :-2] & hits[:, 2:])
+            cand_rows = np.where(bridged.sum(axis=1) >= req_run_samples)[0]
+            for ri in cand_rows:
+                rb = bridged[ri]
+                d = np.diff(np.concatenate(([0], rb.view(np.int8), [0])))
+                starts = np.where(d == 1)[0]
+                ends = np.where(d == -1)[0]
+                if len(starts) and int((ends - starts).max()) >= req_run_samples:
+                    yy = y_min + int(ri)
+                    line_ys.append(yy)
+                    row_masks[yy] = bytearray(rb.astype(np.uint8).tobytes())
+            used_numpy = True
+    except Exception:
+        used_numpy = False
+
+    if not used_numpy:
+        px = img.load()
+        xs = list(range(x0, x1, step_x))
+        if not xs:
+            return []
+        n_xs = len(xs)
+        # 纯 Pillow C 层灰度粗筛：先用 LUT 统计每行暗像素数，直接跳过 80%+ 不可能含框线的行
+        gray_strip = img.crop((x0, y_min, x1, y_max)).convert("L")
+        if step_x > 1:
+            gray_strip = gray_strip.resize((max(1, n_xs), y_max - y_min), getattr(getattr(Image, "Resampling", Image), "NEAREST", 0))
+        g_w, g_h = gray_strip.size
+        lt_int = min(255, int(luma_thresh) + 6)
+        bin_bytes = gray_strip.point(lambda v: 1 if v < lt_int else 0).tobytes()
+        min_dark_prefilter = max(8, req_run_samples - 3)
+
+        for yi in range(g_h):
+            row_slice = bin_bytes[yi * g_w : (yi + 1) * g_w]
+            if row_slice.count(1) < min_dark_prefilter:
+                continue
+            y = y_min + yi
+            cur_run = 0
+            best_run = 0
+            gap_allow = 0
+            raw_hits = bytearray(n_xs)
+            for ci, x in enumerate(xs):
+                r, g, b = px[x, y]
+                hit = False
+                if (max(r, g, b) - min(r, g, b)) < 85:
+                    lu = 0.299 * r + 0.587 * g + 0.114 * b
+                    if lu < 132.0:
                         hit = True
-            if hit:
-                cur_run += 1 + gap_allow
-                gap_allow = 0
-                if cur_run > best_run:
-                    best_run = cur_run
-            else:
-                if cur_run > 0 and gap_allow < 1:
-                    gap_allow += 1
-                else:
-                    cur_run = 0
+                    elif lu < luma_thresh:
+                        r_u, g_u, b_u = px[x, y - 2]
+                        r_d, g_d, b_d = px[x, y + 2]
+                        lu_u = 0.299 * r_u + 0.587 * g_u + 0.114 * b_u
+                        lu_d = 0.299 * r_d + 0.587 * g_d + 0.114 * b_d
+                        if max(lu_u, lu_d) - lu >= 22.0:
+                            hit = True
+                if hit:
+                    raw_hits[ci] = 1
+                    cur_run += 1 + gap_allow
                     gap_allow = 0
-        if best_run >= req_run_samples:
-            line_ys.append(y)
+                    if cur_run > best_run:
+                        best_run = cur_run
+                else:
+                    if cur_run > 0 and gap_allow < 1:
+                        gap_allow += 1
+                    else:
+                        cur_run = 0
+                        gap_allow = 0
+            if best_run >= req_run_samples:
+                # 与 numpy 路径一致：桥接单点 1-sample 抗锯齿缺口
+                for ci in range(1, n_xs - 1):
+                    if not raw_hits[ci] and raw_hits[ci - 1] and raw_hits[ci + 1]:
+                        raw_hits[ci] = 1
+                line_ys.append(y)
+                row_masks[y] = raw_hits
 
     if len(line_ys) < 4:
         return []
 
-    # 聚类紧邻像素行（仅合并 1px 相邻粗线，绝不跨过 2px 中间线隙）
+    # 聚类紧邻像素行（仅合并 1px 相邻粗线，绝不跨过 2px 中间线隙），并合并每条窄带的水平掩码
     bands: list[int] = []
+    band_masks: list[bytearray] = []
     prev = -999
     for y in line_ys:
+        rm = row_masks[y]
         if y - prev > 1:
             bands.append(y)
+            band_masks.append(bytearray(rm))
+        else:
+            bm = band_masks[-1]
+            for ci, v in enumerate(rm):
+                if v:
+                    bm[ci] = 1
         prev = y
+
+    px_check = img.load()
+
+    def _quad_aligned_and_bright(bi: int, bj: int, bk: int, bm: int) -> bool:
+        """
+        四线同列 X 对齐 + 盒内亮底双重校验：
+        1. 要求 y1 与 y4 在同一水平区间内存在 >= req_run_samples 的连续重叠段，且 y2/y3 在该段命中率 >= 70%
+           （彻底杜绝右侧深色 Q 版头像产生的 3 条短暗线跨列勾结左侧 stat_box 顶边 y1 并吞掉整行真卡）；
+        2. 要求两行属性盒内部中线亮度显著高于黑框线（兼容当日已借灰卡，同时拦截纯黑方块/黑发伪造 4 线）。
+        """
+        m1, m2, m3, m4 = band_masks[bi], band_masks[bj], band_masks[bk], band_masks[bm]
+        n_cols = len(m1)
+        if n_cols < req_run_samples:
+            return False
+        y1_c, y2_c, y3_c, y4_c = bands[bi], bands[bj], bands[bk], bands[bm]
+        mid1 = (y1_c + y2_c) // 2
+        mid2 = (y3_c + y4_c) // 2
+
+        spans_14: list[tuple[int, int]] = []
+        s_idx = -1
+        gap_cnt = 0
+        for ci in range(n_cols):
+            if m1[ci] and m4[ci]:
+                if s_idx < 0:
+                    s_idx = ci
+                gap_cnt = 0
+            else:
+                if s_idx >= 0:
+                    if gap_cnt < 1:
+                        gap_cnt += 1
+                    else:
+                        e_idx = ci - gap_cnt - 1
+                        if (e_idx - s_idx + 1) >= req_run_samples:
+                            spans_14.append((s_idx, e_idx))
+                        s_idx = -1
+                        gap_cnt = 0
+        if s_idx >= 0:
+            e_idx = n_cols - 1 - gap_cnt
+            if (e_idx - s_idx + 1) >= req_run_samples:
+                spans_14.append((s_idx, e_idx))
+
+        for s_c, e_c in spans_14:
+            span_len = e_c - s_c + 1
+            if sum(m2[s_c : e_c + 1]) < span_len * 0.70:
+                continue
+            if sum(m3[s_c : e_c + 1]) < span_len * 0.70:
+                continue
+            # 抽检 16 个内部采样点，验证两栏盒内亮底明显亮于框线（70 分位自动避开属性文字笔画）
+            in_s = s_c + 1
+            in_e = e_c - 1
+            if in_e <= in_s:
+                continue
+            sample_step = max(1, (in_e - in_s) // 16)
+            line_lus: list[float] = []
+            mid1_lus: list[float] = []
+            mid2_lus: list[float] = []
+            for ci in range(in_s, in_e + 1, sample_step):
+                xx = x0 + ci * step_x
+                if xx >= w:
+                    break
+                r1, g1, b1 = px_check[xx, y1_c]
+                r4, g4, b4 = px_check[xx, y4_c]
+                line_lus.append(0.299 * r1 + 0.587 * g1 + 0.114 * b1)
+                line_lus.append(0.299 * r4 + 0.587 * g4 + 0.114 * b4)
+                rm1, gm1, bm1 = px_check[xx, mid1]
+                rm2, gm2, bm2 = px_check[xx, mid2]
+                mid1_lus.append(0.299 * rm1 + 0.587 * gm1 + 0.114 * bm1)
+                mid2_lus.append(0.299 * rm2 + 0.587 * gm2 + 0.114 * bm2)
+            if not line_lus or not mid1_lus or not mid2_lus:
+                continue
+            line_lus.sort()
+            mid1_lus.sort()
+            mid2_lus.sort()
+            line_med = line_lus[len(line_lus) // 2]
+            m1_p70 = mid1_lus[min(len(mid1_lus) - 1, int(len(mid1_lus) * 0.70))]
+            m2_p70 = mid2_lus[min(len(mid2_lus) - 1, int(len(mid2_lus) * 0.70))]
+            if (m1_p70 - line_med) >= 22.0 and (m2_p70 - line_med) >= 22.0:
+                return True
+        return False
 
     rows: list[tuple[int, int, int, int]] = []
     n = len(bands)
@@ -1386,7 +1626,7 @@ def _detect_real_stat_box_rows(
     while i <= n - 4:
         y1 = bands[i]
         matched: Optional[tuple[int, int, int, int]] = None
-        # 允许少量干扰细线插在中间，在后续最多 6 条线内匹配精确四元组
+        # 允许少量干扰细线插在中间，在后续最多 6 条线内匹配精确四元组，并通过同列对齐 + 亮底校验
         for j in range(i + 1, min(n, i + 6)):
             d1 = bands[j] - y1
             if d1 < min_box_h * 0.34 or d1 > max_box_h * 0.58:
@@ -1398,7 +1638,11 @@ def _detect_real_stat_box_rows(
                 for m in range(k + 1, min(n, k + 5)):
                     d2 = bands[m] - bands[k]
                     hbox = bands[m] - y1
-                    if min_box_h <= hbox <= max_box_h and abs(d1 - d2) <= max(4, int(round(hbox * 0.09))):
+                    if (
+                        min_box_h <= hbox <= max_box_h
+                        and abs(d1 - d2) <= max(4, int(round(hbox * 0.09)))
+                        and _quad_aligned_and_bright(i, j, k, m)
+                    ):
                         matched = (y1, bands[j], bands[k], bands[m])
                         i = m + 1
                         break
@@ -1468,6 +1712,292 @@ def _detect_stat_box_cols_on_row(
     return [(a, b) for (a, b) in spans if min_w <= (b - a + 1) <= max_w]
 
 
+def _has_real_friend_badge(
+    norm,
+    bx1: int,
+    bw: int,
+    ty: int,
+    *,
+    is_gray: bool = False,
+) -> bool:
+    """
+    检测实机「好友」Tab 卡片右上角是否存在清透浅蓝色『好友』徽章条：
+    - 实机好友栏末尾会由系统混塞若干随机路人助战（如南海吴彦祖、Summul，换局即刷新消失），
+      其右上角为纯白底无『好友』标签；真正的好友右上角均有浅蓝『好友』徽章（实测蓝像素占比 ~82% vs 路人 ~7%）。
+    - 返回 True 表示确认是持久好友；False 表示临时路人助战（仅参与连续性跟踪，不写入持久好友池）。
+    """
+    if Image is None or norm is None or bw < 40:
+        return True
+    w, h = norm.size
+    tag_x0 = max(0, min(w - 2, int(round(bx1 + bw * 0.38))))
+    tag_x1 = min(w, int(round(bx1 + bw * 1.12)))
+    tag_y0 = max(0, int(round(ty - bw * 0.05)))
+    tag_y1 = min(h, int(round(ty + bw * 0.14)))
+    if (tag_x1 - tag_x0) < 12 or (tag_y1 - tag_y0) < 6:
+        return True
+    crop = norm.crop((tag_x0, tag_y0, tag_x1, tag_y1)).convert("RGB")
+    pxs = _img_pixels(crop)
+    if not pxs:
+        return True
+    n = float(len(pxs))
+    blue_cnt = sum(1 for (r, g, b) in pxs if (b - r) >= 18 and g >= 135 and b >= 160)
+    if (blue_cnt / n) >= 0.35:
+        return True
+    if is_gray:
+        # 当日已借灰化态：徽章条去饱和变中灰，但仍明显区别于路人纯白背景
+        white_cnt = sum(1 for (r, g, b) in pxs if r >= 232 and g >= 232 and b >= 232)
+        mid_gray_cnt = sum(1 for (r, g, b) in pxs if 95 <= ((r + g + b) / 3.0) <= 210)
+        if (white_cnt / n) < 0.45 and (mid_gray_cnt / n) >= 0.35:
+            return True
+    return False
+
+
+_STAT_OCR_ALIASES: dict[int, tuple[str, ...]] = {
+    101: ("投射", "投时", "投财", "投付", "役射", "设射"),
+    102: ("弹跳", "强跳", "单跳", "弹挑", "弹桃"),
+    103: ("防守", "防寸", "防宇", "防手", "仿守"),
+    104: ("体能", "休能", "体熊", "体态", "件能"),
+    105: ("运控", "远控", "运空", "运拉", "这控"),
+    106: ("意识", "意只", "意设", "音识", "意词"),
+}
+_POS_CODE_TO_ENTRY_NAME: dict[str, str] = {
+    "PG": "控卫适性",
+    "SG": "分卫适性",
+    "SF": "小前适性",
+    "PF": "大前适性",
+    "C": "中锋适性",
+}
+_POS_CN_TO_CODE: dict[str, str] = {
+    "控卫": "PG",
+    "控球": "PG",
+    "分卫": "SG",
+    "得分": "SG",
+    "小前": "SF",
+    "大前": "PF",
+    "中锋": "C",
+}
+
+
+def _has_dark_text_ink(crop_img, *, min_dark_pixels: int = 10) -> bool:
+    """0.05ms 快速暗字墨水门禁：空白白框（如合成测试画布）直接秒跳过，绝不白跑 OCR。"""
+    if Image is None or crop_img is None:
+        return False
+    g = crop_img.convert("L")
+    cw, ch = g.size
+    if cw < 12 or ch < 8:
+        return False
+    pxs = _img_pixels(g)
+    if not pxs:
+        return False
+    # 以高分位像素估算框内亮底（自动兼容纯白底与灰卡暗底）
+    sampled = sorted(pxs[:: max(1, len(pxs) // 64)])
+    bg = sampled[min(len(sampled) - 1, int(len(sampled) * 0.85))]
+    thresh = min(195, int(bg) - 34)
+    if thresh <= 10:
+        return False
+    dark_cnt = 0
+    for v in pxs:
+        if v < thresh:
+            dark_cnt += 1
+            if dark_cnt >= min_dark_pixels:
+                return True
+    return False
+
+
+def parse_real_stat_box_line(
+    raw_text: str,
+    *,
+    line_index: int = 0,
+    crop_img=None,
+) -> Optional[tuple[str, int, int]]:
+    """
+    解析卡片正面 `stat_box` 单行白框（如『体能 +83』『投射上限 +157』）：
+    返回 ("stat" | "cap", stat_id, value) 或 None。
+    采用封闭 6 选 1 属性词表 + 形近字容错 + 合理数值域校验，并在 OCR 偶发漏数字时用纯 Pillow 点阵数字补读。
+    """
+    txt = clean_ocr_text(raw_text).replace(" ", "")
+    if not txt:
+        return None
+
+    # 1. 识别 6 维属性 ID（精确优先 -> 别名表 -> 1 字编辑容错）
+    stat_id: Optional[int] = None
+    for sid, aliases in _STAT_OCR_ALIASES.items():
+        if any(al in txt for al in aliases):
+            stat_id = sid
+            break
+    if stat_id is None:
+        cn_prefix = "".join(re.findall(r"[\u4e00-\u9fff]", txt))[:2]
+        if len(cn_prefix) == 2:
+            cands: list[int] = []
+            for sid, name in STAT_NAMES.items():
+                if sum(1 for a, b in zip(cn_prefix, name) if a == b) == 1:
+                    cands.append(sid)
+            if len(cands) == 1:
+                stat_id = cands[0]
+    if stat_id is None:
+        return None
+
+    # 2. 区分属性上限 vs 基础属性
+    is_cap = ("上限" in txt) or ("上" in txt and "限" in txt) or ("限" in txt)
+
+    # 3. 提取数值（优先正则 +数字，缺失时尝试纯 Pillow 补读右半边数字）
+    val: Optional[int] = None
+    m_num = re.search(r"[+＋]\s*(\d{1,3})", txt) or re.search(r"(\d{2,3})\s*$", txt)
+    if m_num:
+        try:
+            val = int(m_num.group(1))
+        except Exception:
+            val = None
+    if val is None and crop_img is not None and Image is not None:
+        cw, ch = crop_img.size
+        if cw >= 32 and ch >= 10:
+            val = read_score_number(
+                crop_img.crop((int(cw * 0.54), 0, cw, ch)),
+                min_val=10,
+                max_val=300,
+            )
+    if val is None:
+        return None
+
+    # 若第 2 行 OCR 偶发吞掉「上限」两字但数值 >= 95，按实机规律归入属性上限
+    if not is_cap and line_index == 1 and val >= 95:
+        is_cap = True
+
+    if is_cap:
+        if not (25 <= val <= 320):
+            return None
+        return ("cap", stat_id, int(val))
+    if not (8 <= val <= 160):
+        return None
+    return ("stat", stat_id, int(val))
+
+
+def read_real_card_pos_sticker(
+    sticker_crop,
+    *,
+    ocr_engine: Optional[LocalOcrEngine] = None,
+) -> tuple[str, int]:
+    """
+    识别实机笔记卡正面右中「位置适性」白底药丸贴纸（如『小前 ★』『大前 ★★』）：
+    1. 0.05ms 白底占比门禁（>=36%）+ 右半边亮黄五角星检测：无贴纸的卡片秒跳过零 OCR 开销；
+    2. 按黄星跨度宽度估算星级（1~3 ★）；
+    3. 仅对左侧文字区跑 ~7.5ms 单行 OCR 匹配 5 位置封闭词表，返回 (pos_code, stars)。
+    """
+    if Image is None or sticker_crop is None:
+        return "", 0
+    rgb = sticker_crop.convert("RGB")
+    w, h = rgb.size
+    if w < 24 or h < 10:
+        return "", 0
+    pxs = _img_pixels(rgb)
+    if not pxs:
+        return "", 0
+
+    white_cnt = 0
+    yellow_cols = [0] * w
+    for idx, (r, g, b) in enumerate(pxs):
+        hh, s, v = _rgb_to_hsv_simple(r, g, b)
+        if v >= 0.84 and s <= 0.14:
+            white_cnt += 1
+        elif 24.0 <= hh <= 58.0 and s >= 0.45 and v >= 0.72:
+            yellow_cols[idx % w] += 1
+
+    if (white_cnt / float(len(pxs))) < 0.36:
+        return "", 0
+
+    min_ch = max(2, int(round(h * 0.16)))
+    star_xs = [x for x in range(int(w * 0.36), w) if yellow_cols[x] >= min_ch]
+    if len(star_xs) < max(3, int(round(h * 0.22))):
+        return "", 0
+    star_x0, star_x1 = star_xs[0], star_xs[-1]
+    star_span = star_x1 - star_x0 + 1
+    stars = max(1, min(3, int(round(star_span / max(6.0, float(h) * 0.62)))))
+
+    ocr = ocr_engine
+    if ocr is None:
+        return "", 0
+    tx1 = max(int(w * 0.42), min(w, star_x0 - 2))
+    if tx1 < 12:
+        return "", 0
+    res = ocr.recognize_text(rgb.crop((0, 0, tx1, h)), single_line=True)
+    txt = clean_ocr_text(res.get("text") or "").replace(" ", "")
+    if not txt:
+        return "", 0
+    for cn_key, code in _POS_CN_TO_CODE.items():
+        if cn_key in txt:
+            return code, stars
+    norm_code = normalize_position_zone_sticker(txt)
+    if norm_code in _POS_CODE_TO_ENTRY_NAME:
+        return norm_code, stars
+    return "", 0
+
+
+def read_real_card_front_stats(
+    row1_crop,
+    row2_crop,
+    *,
+    sticker_crop=None,
+    ocr_engine: Optional[LocalOcrEngine] = None,
+) -> dict:
+    """
+    精读实机笔记卡正面两行白框（主属性 + 属性上限）与可选位置适性贴纸。
+    在无 OCR 后端或空白画布上毫秒级安全返回空结果，零异常零阻塞。
+    """
+    stat_bonuses: dict[str, int] = {}
+    cap_bonuses: dict[str, int] = {}
+    stat_ids: list[int] = []
+    cap_ids: list[int] = []
+    position_sticker = ""
+    special_entries: list[dict] = []
+
+    if Image is None or ocr_engine is None:
+        return {
+            "stat_bonuses": stat_bonuses,
+            "cap_bonuses": cap_bonuses,
+            "stat_ids": stat_ids,
+            "cap_ids": cap_ids,
+            "position_sticker": position_sticker,
+            "special_entries": special_entries,
+        }
+
+    for l_idx, l_crop in enumerate((row1_crop, row2_crop)):
+        if l_crop is None or not _has_dark_text_ink(l_crop):
+            continue
+        ocr_res = ocr_engine.recognize_text(l_crop, single_line=True)
+        raw_txt = str(ocr_res.get("text") or "")
+        if not raw_txt:
+            continue
+        parsed = parse_real_stat_box_line(raw_txt, line_index=l_idx, crop_img=l_crop)
+        if not parsed:
+            continue
+        kind, sid, val = parsed
+        if kind == "cap":
+            cap_bonuses[str(sid)] = max(int(cap_bonuses.get(str(sid), 0)), int(val))
+            if sid not in cap_ids:
+                cap_ids.append(sid)
+        else:
+            stat_bonuses[str(sid)] = max(int(stat_bonuses.get(str(sid), 0)), int(val))
+            if sid not in stat_ids:
+                stat_ids.append(sid)
+
+    if sticker_crop is not None:
+        pos_code, pos_stars = read_real_card_pos_sticker(sticker_crop, ocr_engine=ocr_engine)
+        if pos_code:
+            position_sticker = pos_code
+            ename = _POS_CODE_TO_ENTRY_NAME.get(pos_code)
+            if ename and pos_stars >= 1:
+                special_entries.append({"name": ename, "star": int(pos_stars), "type": 3})
+
+    return {
+        "stat_bonuses": stat_bonuses,
+        "cap_bonuses": cap_bonuses,
+        "stat_ids": stat_ids,
+        "cap_ids": cap_ids,
+        "position_sticker": position_sticker,
+        "special_entries": special_entries,
+    }
+
+
 def _scan_real_note_card(
     img,
     bx0: int,
@@ -1475,12 +2005,23 @@ def _scan_real_note_card(
     y1: int,
     y4: int,
     avatar_matcher: CharacterAvatarMatcher,
+    *,
+    y2: Optional[int] = None,
+    y3: Optional[int] = None,
+    ocr_engine: Optional[LocalOcrEngine] = None,
+    defer_ocr: bool = True,
+    clip_y_min: int = 0,
+    clip_y_max: Optional[int] = None,
 ) -> Optional[dict]:
     """
     使用实机卡片自带的 `stat_box` 宽度 bw 与高度 (y4-y1) 统一反算外卡、头像与底栏评分区：
     一套几何通杀 6 列笔记库、开局选笔记「我的」3 列、以及「好友/协会」2 列大卡左半边！
+    支持 clip_y_min / clip_y_max 视口裁剪线保护，严格拦截滑出列表顶/底边界的残卡（彻底消灭顶部伪 br=3 残影与底部截断残分）；
+    并可提取正面两行白框（主属性 + 属性上限）及位置适性贴纸（快轨 defer_ocr=True 零阻塞移交后台异步精读）。
     """
     w, h = img.size
+    max_y = h if clip_y_max is None else min(h, int(clip_y_max))
+    min_y = max(0, int(clip_y_min))
     hbox = max(16, int(y4 - y1))
     cw = int(round(1.070 * bw))
     ch = int(round(1.186 * bw))
@@ -1488,7 +2029,7 @@ def _scan_real_note_card(
     ty = int(round(y1 - 0.587 * bw))
     rx = lx + cw
     by = ty + ch
-    if lx < 0 or ty < 0 or rx > w or by > h or cw < 48 or ch < 56:
+    if lx < 0 or ty < min_y or rx > w or by > max_y or cw < 48 or ch < 56:
         return None
 
     card_img = img.crop((lx, ty, rx, by))
@@ -1517,21 +2058,76 @@ def _scan_real_note_card(
         return None
     rank = resolve_real_note_rank(score, border_rank)
 
-    return {
+    # 4. 裁切正面两行白框（主属性 + 属性上限）与位置适性贴纸（快轨挂 _stat_crops 异步精读，单帧同步直读）
+    y2_eff = int(y2) if (y2 is not None and y1 < int(y2) < y4) else (y1 + int(round(hbox * 0.47)))
+    y3_eff = int(y3) if (y3 is not None and y2_eff <= int(y3) < y4) else (y1 + int(round(hbox * 0.53)))
+    pad_x = max(2, int(round(bw * 0.02)))
+    pad_y1 = max(1, int(round((y2_eff - y1) * 0.08)))
+    pad_y2 = max(1, int(round((y4 - y3_eff) * 0.08)))
+    bx1 = min(w, bx0 + bw)
+    row1_crop = (
+        img.crop((bx0 + pad_x, y1 + pad_y1, bx1 - pad_x, y2_eff - pad_y1))
+        if (bx1 - bx0 - 2 * pad_x >= 20 and y2_eff - y1 - 2 * pad_y1 >= 8)
+        else None
+    )
+    row2_crop = (
+        img.crop((bx0 + pad_x, y3_eff + pad_y2, bx1 - pad_x, y4 - pad_y2))
+        if (bx1 - bx0 - 2 * pad_x >= 20 and y4 - y3_eff - 2 * pad_y2 >= 8)
+        else None
+    )
+    st_x0 = max(0, int(round(bx0 + bw * 0.42)))
+    st_x1 = min(w, int(round(bx1 - bw * 0.01)))
+    st_y0 = max(min_y, int(round(y1 - bw * 0.34)))
+    st_y1 = min(h, int(round(y1 - bw * 0.18)))
+    sticker_crop = (
+        img.crop((st_x0, st_y0, st_x1, st_y1))
+        if (st_x1 - st_x0 >= 24 and st_y1 - st_y0 >= 10)
+        else None
+    )
+
+    stat_bonuses: dict[str, int] = {}
+    cap_bonuses: dict[str, int] = {}
+    stat_ids: list[int] = []
+    cap_ids: list[int] = []
+    position_sticker = ""
+    special_entries: list[dict] = []
+    stat_crops = (row1_crop, row2_crop, sticker_crop) if (row1_crop is not None or row2_crop is not None) else None
+    if (not defer_ocr) and ocr_engine is not None and stat_crops is not None:
+        st_res = read_real_card_front_stats(
+            row1_crop,
+            row2_crop,
+            sticker_crop=sticker_crop,
+            ocr_engine=ocr_engine,
+        )
+        stat_bonuses = st_res["stat_bonuses"]
+        cap_bonuses = st_res["cap_bonuses"]
+        stat_ids = st_res["stat_ids"]
+        cap_ids = st_res["cap_ids"]
+        position_sticker = st_res["position_sticker"]
+        special_entries = st_res["special_entries"]
+        stat_crops = None
+
+    card_out = {
         "actor_id": av_match["actor_id"],
         "actor_name": av_match["actor_name"],
         "score": int(score),
         "rank": int(rank),
         "border_rank": int(border_rank),
-        "stat_ids": [],
-        "cap_ids": [],
-        "position_sticker": "",
+        "stat_bonuses": stat_bonuses,
+        "cap_bonuses": cap_bonuses,
+        "stat_ids": stat_ids,
+        "cap_ids": cap_ids,
+        "position_sticker": position_sticker,
+        "special_entries": special_entries,
         "borrowed_today": is_gray,
         "confidence": av_match["confidence"],
         "gap": av_match["gap"],
         "precision_layer": "visual_front",
         "source": "visual_front",
     }
+    if defer_ocr and stat_crops is not None:
+        card_out["_stat_crops"] = stat_crops
+    return card_out
 
 
 def _detect_card_row_tops(
@@ -1619,18 +2215,19 @@ def _scan_compact_note_card(
         return None
     card_img = img.crop((x0, y0, x1, y1))
     bw, bh = card_img.size
+
+    # 先极速读评分（~1ms），无合法评分数字秒退，避免非卡片区域白跑 47 模板像素 NCC
+    sc_box = (int(bw * 0.55), int(bh * 0.10), int(bw * 0.96), int(bh * 0.44))
+    score = read_score_number(card_img.crop(sc_box))
+    if score is None:
+        return None
+
     is_gray = detect_card_borrowed_gray(card_img)
 
     # 头像区（左上）
     av_box = (int(bw * 0.06), int(bh * 0.08), int(bw * 0.56), int(bh * 0.64))
     av_match = avatar_matcher.match(card_img.crop(av_box), is_gray=is_gray)
     if not av_match:
-        return None
-
-    # 评分区（右上）
-    sc_box = (int(bw * 0.55), int(bh * 0.10), int(bw * 0.96), int(bh * 0.44))
-    score = read_score_number(card_img.crop(sc_box))
-    if score is None:
         return None
 
     border_rank = classify_note_border_rank(card_img)
@@ -1741,6 +2338,7 @@ def scan_note_bag_frame(
     sort_desc: bool = True,
     filter_off: bool = True,
     low_score_cutoff: int = LOW_SCORE_CUTOFF,
+    defer_ocr: bool = False,
 ) -> dict:
     """
     入口 1：`train_note_main_view_v2`（6 列笔记背包网格）。
@@ -1754,6 +2352,7 @@ def scan_note_bag_frame(
     w, h = norm.size
     am = avatar_matcher or get_default_avatar_matcher()
     am.ensure_loaded()
+    ocr = ocr_engine or get_default_ocr_engine()
 
     # ── 优先路径：实机 4 线自适应 6 列扫描 ──
     sx, sy, _extra = _note_ui_scale(w, h)
@@ -1773,8 +2372,15 @@ def scan_note_bag_frame(
         cards: list[dict] = []
         min_score = 0
         reached_cutoff = False
+        unmatched_slots = 0
+        clipped_bottom_slots = 0
+        row_valid_counts: dict[int, int] = {}
+        max_card_by = 0
+        last_card_h = 0
         expected_w = REAL_BAG_BOX_W_1080 * sx
-        for r_idx, (y1, _y2, _y3, y4) in enumerate(bag_rows):
+        bag_clip_y0 = int(round(112.0 * sy))
+        bag_clip_y1 = int(round(990.0 * sy))
+        for r_idx, (y1, y2, y3, y4) in enumerate(bag_rows):
             col_spans = _detect_stat_box_cols_on_row(
                 norm,
                 y1,
@@ -1785,12 +2391,31 @@ def scan_note_bag_frame(
             )
             for c_idx, (bx0, bx1) in enumerate(col_spans[:6]):
                 bw = bx1 - bx0 + 1
-                c = _scan_real_note_card(norm, bx0, bw, y1, y4, am)
+                # 检查是否落在视口完整范围内（边缘残卡不计为漏识别）
+                est_ty = int(round(y1 - 0.587 * bw))
+                est_by = est_ty + int(round(1.186 * bw))
+                if est_ty < bag_clip_y0 or est_by > bag_clip_y1:
+                    if est_by > bag_clip_y1:
+                        clipped_bottom_slots += 1
+                    continue
+                c = _scan_real_note_card(
+                    norm, bx0, bw, y1, y4, am,
+                    y2=y2,
+                    y3=y3,
+                    ocr_engine=ocr,
+                    defer_ocr=defer_ocr,
+                    clip_y_min=bag_clip_y0,
+                    clip_y_max=bag_clip_y1,
+                )
                 if c:
                     c["row"] = r_idx
                     c["col"] = c_idx
                     c["bucket"] = "own"
                     cards.append(c)
+                    row_valid_counts[r_idx] = row_valid_counts.get(r_idx, 0) + 1
+                    if est_by > max_card_by:
+                        max_card_by = est_by
+                        last_card_h = est_by - est_ty
                     sc = int(c["score"])
                     rk = int(c["rank"])
                     min_score = sc if min_score == 0 else min(min_score, sc)
@@ -1802,7 +2427,18 @@ def scan_note_bag_frame(
                         or (br == 0 and sc < min(280, int(low_score_cutoff)))
                     ):
                         reached_cutoff = True
+                else:
+                    unmatched_slots += 1
         if cards:
+            last_row_cnt = row_valid_counts.get(max(row_valid_counts.keys()), 6) if row_valid_counts else 6
+            bottom_gap_empty = bool(max_card_by > 0 and last_card_h > 0 and (bag_clip_y1 - max_card_by) >= int(round(0.48 * last_card_h)))
+            frame_at_bottom = bool(
+                sort_desc
+                and filter_off
+                and unmatched_slots == 0
+                and clipped_bottom_slots == 0
+                and (last_row_cnt < 6 or bottom_gap_empty)
+            )
             return {
                 "valid": True,
                 "view_type": "train_note_main_view_v2",
@@ -1811,10 +2447,13 @@ def scan_note_bag_frame(
                 "min_score": min_score,
                 "reached_gold_boundary": reached_cutoff,
                 "reached_low_score_cutoff": reached_cutoff,
+                "frame_at_bottom": frame_at_bottom,
                 "sort_desc": bool(sort_desc),
                 "filter_off": bool(filter_off),
                 "full_screen_capacity": 12,
                 "layout_mode": "real_4line",
+                "unmatched_slots": unmatched_slots,
+                "clipped_bottom_slots": clipped_bottom_slots,
             }
 
     # ── 回退路径：经典 16:9 紧凑网格扫描（兼容合成单测） ──
@@ -1881,12 +2520,14 @@ def scan_formation_select_frame(
     sort_desc: bool = True,
     filter_off: bool = True,
     low_score_cutoff: int = LOW_SCORE_CUTOFF,
+    defer_ocr: bool = False,
 ) -> dict:
     """
     入口 2：`formation_train_note_select_view`（开局选笔记右上「我的 / 好友 / 协会」三栏）。
     - 0ms 检测 3 枚胶囊亮蓝激活态锁定当前 Tab（原生支持 Unity Match-Height 右锚定宽屏与标准 16:9）；
-    - 严格只扫右侧列表区（实机 x1920 >= 1220），100% 屏蔽左侧已选槽位！
-    - 实机优先走 4 线自适应扫描（我的=3 列网格；好友/协会=2 列租借大白卡，左半标准卡 + 右下纯白黑字昵称条）。
+    - 严格只扫右侧列表区（实机 x1920 >= 1220），100% 屏蔽左侧已选槽位；
+    - 实机优先走 4 线自适应扫描 + 视口顶/底裁剪线保护，拦截滑出可视区的边缘残卡；
+    - defer_ocr=True 时（高频连续跟拍快轨），主循环零 OCR 阻塞，仅提取毫秒级 v_nick_fp 与 _nick_crop 交给后台线程异步回填真名。
     """
     if Image is None or img is None:
         return {"valid": False, "view_type": "formation_train_note_select_view", "tab": None, "cards": []}
@@ -1916,8 +2557,8 @@ def scan_formation_select_frame(
                 norm,
                 right_x0,
                 right_x1,
-                int(round(160.0 * sy)),
-                int(round(750.0 * sy)),
+                int(round(190.0 * sy)),
+                int(round(730.0 * sy)),
                 min_box_h=48.0 * sy,
                 max_box_h=78.0 * sy,
                 min_run_px=REAL_FORM_OWN_BOX_W_1080 * sx * 0.50,
@@ -1926,8 +2567,15 @@ def scan_formation_select_frame(
                 cards_real: list[dict] = []
                 min_score_real = 0
                 reached_cutoff_real = False
+                unmatched_slots = 0
+                clipped_bottom_slots = 0
+                row_valid_counts: dict[int, int] = {}
+                max_card_by = 0
+                last_card_h = 0
                 expected_w = REAL_FORM_OWN_BOX_W_1080 * sx
-                for r_idx, (y1, _y2, _y3, y4) in enumerate(own_rows):
+                own_clip_y0 = int(round(196.0 * sy))
+                own_clip_y1 = int(round(728.0 * sy))
+                for r_idx, (y1, y2, y3, y4) in enumerate(own_rows):
                     col_spans = _detect_stat_box_cols_on_row(
                         norm,
                         y1,
@@ -1940,12 +2588,30 @@ def scan_formation_select_frame(
                         if bx0 < right_x0:
                             continue
                         bw = bx1 - bx0 + 1
-                        c = _scan_real_note_card(norm, bx0, bw, y1, y4, am)
+                        est_ty = int(round(y1 - 0.587 * bw))
+                        est_by = est_ty + int(round(1.186 * bw))
+                        if est_ty < own_clip_y0 or est_by > own_clip_y1:
+                            if est_by > own_clip_y1:
+                                clipped_bottom_slots += 1
+                            continue
+                        c = _scan_real_note_card(
+                            norm, bx0, bw, y1, y4, am,
+                            y2=y2,
+                            y3=y3,
+                            ocr_engine=ocr,
+                            defer_ocr=defer_ocr,
+                            clip_y_min=own_clip_y0,
+                            clip_y_max=own_clip_y1,
+                        )
                         if c:
                             c["row"] = r_idx
                             c["col"] = c_idx
                             c["bucket"] = "own"
                             cards_real.append(c)
+                            row_valid_counts[r_idx] = row_valid_counts.get(r_idx, 0) + 1
+                            if est_by > max_card_by:
+                                max_card_by = est_by
+                                last_card_h = est_by - est_ty
                             sc = int(c["score"])
                             rk = int(c["rank"])
                             min_score_real = sc if min_score_real == 0 else min(min_score_real, sc)
@@ -1955,7 +2621,18 @@ def scan_formation_select_frame(
                                 or (br == 0 and sc < min(280, int(low_score_cutoff)))
                             ):
                                 reached_cutoff_real = True
+                        else:
+                            unmatched_slots += 1
                 if cards_real:
+                    last_row_cnt = row_valid_counts.get(max(row_valid_counts.keys()), 3) if row_valid_counts else 3
+                    bottom_gap_empty = bool(max_card_by > 0 and last_card_h > 0 and (own_clip_y1 - max_card_by) >= int(round(0.48 * last_card_h)))
+                    frame_at_bottom = bool(
+                        sort_desc
+                        and filter_off
+                        and unmatched_slots == 0
+                        and clipped_bottom_slots == 0
+                        and (last_row_cnt < 3 or bottom_gap_empty)
+                    )
                     return {
                         "valid": True,
                         "view_type": "formation_train_note_select_view",
@@ -1965,19 +2642,22 @@ def scan_formation_select_frame(
                         "min_score": min_score_real,
                         "reached_gold_boundary": reached_cutoff_real,
                         "reached_low_score_cutoff": reached_cutoff_real,
+                        "frame_at_bottom": frame_at_bottom,
                         "sort_desc": bool(sort_desc),
                         "filter_off": bool(filter_off),
                         "full_screen_capacity": 6,
                         "left_slots_masked": True,
                         "layout_mode": "real_4line",
+                        "unmatched_slots": unmatched_slots,
+                        "clipped_bottom_slots": clipped_bottom_slots,
                     }
         else:
             fr_rows = _detect_real_stat_box_rows(
                 norm,
                 right_x0,
                 right_x1,
-                int(round(160.0 * sy)),
-                int(round(760.0 * sy)),
+                int(round(200.0 * sy)),
+                int(round(728.0 * sy)),
                 min_box_h=38.0 * sy,
                 max_box_h=64.0 * sy,
                 min_run_px=REAL_FORM_BORROW_BOX_W_1080 * sx * 0.50,
@@ -1986,8 +2666,16 @@ def scan_formation_select_frame(
                 cards_real = []
                 min_score_real = 0
                 reached_cutoff_real = False
+                unmatched_slots = 0
+                clipped_slots = 0
+                clipped_bottom_slots = 0
+                row_valid_counts_fr: dict[int, int] = {}
+                max_card_by_fr = 0
+                last_card_h_fr = 0
                 expected_w = REAL_FORM_BORROW_BOX_W_1080 * sx
-                for r_idx, (y1, _y2, _y3, y4) in enumerate(fr_rows):
+                fr_clip_y0 = int(round(196.0 * sy))
+                fr_clip_y1 = int(round(726.0 * sy))
+                for r_idx, (y1, y2, y3, y4) in enumerate(fr_rows):
                     col_spans = _detect_stat_box_cols_on_row(
                         norm,
                         y1,
@@ -2000,27 +2688,92 @@ def scan_formation_select_frame(
                         if bx0 < right_x0:
                             continue
                         bw = bx1 - bx0 + 1
-                        c = _scan_real_note_card(norm, bx0, bw, y1, y4, am)
-                        if not c:
+                        est_ty = int(round(y1 - 0.587 * bw))
+                        est_by = est_ty + int(round(1.186 * bw))
+                        if est_ty < fr_clip_y0 or est_by > fr_clip_y1:
+                            clipped_slots += 1
+                            if est_by > fr_clip_y1:
+                                clipped_bottom_slots += 1
                             continue
-                        # 实机租借大白卡右半边下方为纯白底黑字好友昵称条（严格避开上方圆形好友个人头像）
-                        nx0 = min(w - 4, int(round(bx1 + bw * 0.08)))
-                        nx1 = min(w, int(round(bx1 + bw * 1.12)))
-                        ny0 = max(0, int(round(y1 + (y4 - y1) * 0.62)))
-                        ny1 = min(h, int(round(y4 + (y4 - y1) * 0.56)))
+                        c = _scan_real_note_card(
+                            norm, bx0, bw, y1, y4, am,
+                            y2=y2,
+                            y3=y3,
+                            ocr_engine=ocr,
+                            defer_ocr=True,
+                            clip_y_min=fr_clip_y0,
+                            clip_y_max=fr_clip_y1,
+                        )
+                        if not c:
+                            unmatched_slots += 1
+                            continue
+                        # 好友栏区分持久好友（右上角浅蓝『好友』徽章）与系统混塞临时路人助战（无标签，不入持久好友池）
+                        is_stranger = (
+                            active_tab == "friend"
+                            and not _has_real_friend_badge(
+                                norm,
+                                bx1,
+                                bw,
+                                est_ty,
+                                is_gray=bool(c.get("borrowed_today")),
+                            )
+                        )
+                        if is_stranger:
+                            c.pop("_stat_crops", None)
+                        elif not defer_ocr:
+                            st_crops = c.pop("_stat_crops", None)
+                            if st_crops is not None:
+                                st_res = read_real_card_front_stats(
+                                    st_crops[0],
+                                    st_crops[1],
+                                    sticker_crop=st_crops[2],
+                                    ocr_engine=ocr,
+                                )
+                                c["stat_bonuses"] = st_res["stat_bonuses"]
+                                c["cap_bonuses"] = st_res["cap_bonuses"]
+                                c["stat_ids"] = st_res["stat_ids"]
+                                c["cap_ids"] = st_res["cap_ids"]
+                                c["position_sticker"] = st_res["position_sticker"]
+                                c["special_entries"] = st_res["special_entries"]
+                        # 实机租借大白卡右半边下方为纯白底黑字好友昵称条（宽裕容纳 6 字长昵称且严格避开上方圆形头像框）
+                        hbox = max(16, int(y4 - y1))
+                        nx0 = min(w - 4, int(round(bx1 + bw * 0.04)))
+                        nx1 = min(w, int(round(bx1 + bw * 1.18)))
+                        ny0 = max(0, int(round(y1 + hbox * 0.85)))
+                        ny1 = min(h, int(round(y4 + hbox * 0.58)))
                         nick_crop = norm.crop((nx0, ny0, nx1, ny1)) if (nx1 - nx0 >= 20 and ny1 - ny0 >= 12) else None
-                        nick_res = ocr.recognize_nickname(nick_crop, known_names=known_friends)
-                        c.update({
-                            "row": r_idx,
-                            "col": c_idx,
-                            "bucket": active_tab,
-                            "borrow_sources": [active_tab],
-                            "friend": nick_res["name"],
-                            "friend_raw_ocr": nick_res["raw_text"],
-                            "nickname_fingerprint": nick_res["fingerprint"],
-                            "nickname_is_fallback": nick_res["is_fingerprint_fallback"],
-                        })
+                        if defer_ocr or is_stranger:
+                            fp = compute_nickname_strip_fingerprint(nick_crop) if nick_crop is not None else ""
+                            c.update({
+                                "row": r_idx,
+                                "col": c_idx,
+                                "bucket": active_tab,
+                                "borrow_sources": [active_tab],
+                                "friend": fp,
+                                "friend_raw_ocr": "",
+                                "nickname_fingerprint": fp,
+                                "nickname_is_fallback": True,
+                                "is_stranger_assist": is_stranger,
+                                "_nick_crop": None if is_stranger else nick_crop,
+                            })
+                        else:
+                            nick_res = ocr.recognize_nickname(nick_crop, known_names=known_friends)
+                            c.update({
+                                "row": r_idx,
+                                "col": c_idx,
+                                "bucket": active_tab,
+                                "borrow_sources": [active_tab],
+                                "friend": nick_res["name"],
+                                "friend_raw_ocr": nick_res["raw_text"],
+                                "nickname_fingerprint": nick_res["fingerprint"],
+                                "nickname_is_fallback": nick_res["is_fingerprint_fallback"],
+                                "is_stranger_assist": False,
+                            })
                         cards_real.append(c)
+                        row_valid_counts_fr[r_idx] = row_valid_counts_fr.get(r_idx, 0) + 1
+                        if est_by > max_card_by_fr:
+                            max_card_by_fr = est_by
+                            last_card_h_fr = est_by - est_ty
                         sc = int(c["score"])
                         rk = int(c["rank"])
                         min_score_real = sc if min_score_real == 0 else min(min_score_real, sc)
@@ -2031,6 +2784,15 @@ def scan_formation_select_frame(
                         ):
                             reached_cutoff_real = True
                 if cards_real:
+                    last_row_cnt_fr = row_valid_counts_fr.get(max(row_valid_counts_fr.keys()), 2) if row_valid_counts_fr else 2
+                    bottom_gap_empty_fr = bool(max_card_by_fr > 0 and last_card_h_fr > 0 and (fr_clip_y1 - max_card_by_fr) >= int(round(0.48 * last_card_h_fr)))
+                    frame_at_bottom_fr = bool(
+                        sort_desc
+                        and filter_off
+                        and unmatched_slots == 0
+                        and clipped_bottom_slots == 0
+                        and (last_row_cnt_fr < 2 or bottom_gap_empty_fr)
+                    )
                     return {
                         "valid": True,
                         "view_type": "formation_train_note_select_view",
@@ -2040,11 +2802,15 @@ def scan_formation_select_frame(
                         "min_score": min_score_real,
                         "reached_gold_boundary": reached_cutoff_real,
                         "reached_low_score_cutoff": reached_cutoff_real,
+                        "frame_at_bottom": frame_at_bottom_fr,
                         "sort_desc": bool(sort_desc),
                         "filter_off": bool(filter_off),
                         "full_screen_capacity": 4,
                         "left_slots_masked": True,
                         "layout_mode": "real_4line",
+                        "unmatched_slots": unmatched_slots,
+                        "clipped_slots": clipped_slots,
+                        "clipped_bottom_slots": clipped_bottom_slots,
                     }
 
     # ── 回退路径：经典 16:9 网格/横卡扫描（兼容合成单测） ──
@@ -2656,6 +3422,10 @@ def scan_friend_list_frame(
         if cw < 40 or ch < 32:
             continue
 
+        score = read_score_number(card_crop.crop((int(cw * 0.46), int(ch * 0.08), int(cw * 0.96), int(ch * 0.50))))
+        if score is None:
+            continue
+
         is_gray = detect_card_borrowed_gray(card_crop)
         av_match = avatar_matcher.match(
             card_crop.crop((int(cw * 0.04), int(ch * 0.08), int(cw * 0.44), int(ch * 0.90))),
@@ -2665,10 +3435,6 @@ def scan_friend_list_frame(
             is_gray=is_gray,
         )
         if not av_match:
-            continue
-
-        score = read_score_number(card_crop.crop((int(cw * 0.46), int(ch * 0.08), int(cw * 0.96), int(ch * 0.50))))
-        if score is None:
             continue
 
         nick_crop = row_img.crop((int(bw * 0.13), int(bh * 0.14), int(bw * 0.44), int(bh * 0.52)))
@@ -2718,6 +3484,7 @@ def scan_note_frame(
     tab_override: Optional[str] = None,
     sort_desc: bool = True,
     filter_off: bool = True,
+    defer_ocr: bool = False,
 ) -> dict:
     """
     统一单帧扫描快捷入口（供作战室 Ctrl+V 贴图、CLI 工具与测试复用）。
@@ -2745,6 +3512,7 @@ def scan_note_frame(
                 tab_override=tab_override,
                 sort_desc=sort_desc,
                 filter_off=filter_off,
+                defer_ocr=defer_ocr,
             )
         if vt == "train_note_main_view_v2":
             return scan_note_bag_frame(
@@ -2753,6 +3521,7 @@ def scan_note_frame(
                 ocr_engine=ocr,
                 sort_desc=sort_desc,
                 filter_off=filter_off,
+                defer_ocr=defer_ocr,
             )
         if vt == "train_note_detail_view":
             return scan_note_detail_frame(target_img, avatar_matcher=am, ocr_engine=ocr)
@@ -2770,6 +3539,7 @@ def scan_note_frame(
                 tab_override=detected_tab,
                 sort_desc=sort_desc,
                 filter_off=filter_off,
+                defer_ocr=defer_ocr,
             )
             if res_form.get("valid"):
                 return res_form
@@ -2782,7 +3552,14 @@ def scan_note_frame(
         if res_det.get("valid"):
             return res_det
 
-        res_bag = scan_note_bag_frame(target_img, avatar_matcher=am, ocr_engine=ocr, sort_desc=sort_desc, filter_off=filter_off)
+        res_bag = scan_note_bag_frame(
+            target_img,
+            avatar_matcher=am,
+            ocr_engine=ocr,
+            sort_desc=sort_desc,
+            filter_off=filter_off,
+            defer_ocr=defer_ocr,
+        )
         if res_bag.get("valid"):
             return res_bag
 
@@ -2795,17 +3572,19 @@ def scan_note_frame(
     res_main = _scan_one_img(norm)
     if res_main.get("valid"):
         return res_main
+    # 若已明确命中选笔记三栏但为空页（如空协会页），不走宽屏回退
+    if res_main.get("view_type") == "formation_train_note_select_view":
+        return res_main
 
-    # 兼容无黑边宽屏自适应（如 2560×1372 / 3440×1440）：依次尝试右锚定与居中 16:9 视口
+    # 兼容无黑边宽屏自适应下的老合成 16:9 视口：仅在右锚定出现选笔记胶囊时重试，避免非笔记页把百万像素扫描白跑 3 遍
     w, h = norm.size
     w16 = int(round(h * 16.0 / 9.0))
     if w > int(w16 * 1.015) and w16 >= 320:
-        cx = (w - w16) // 2
-        for x0 in (w - w16, cx):
-            if 0 <= x0 and x0 + w16 <= w:
-                alt = _scan_one_img(norm.crop((x0, 0, x0 + w16, h)))
-                if alt.get("valid"):
-                    return alt
+        right_sub = norm.crop((w - w16, 0, w, h))
+        if tab_override in ("own", "friend", "guild") or detect_formation_tab(right_sub) is not None:
+            alt = _scan_one_img(right_sub)
+            if alt.get("valid"):
+                return alt
 
     return res_main
 
@@ -2834,6 +3613,175 @@ def _card_session_key(bucket: str, card: dict) -> str:
     return f"{bucket}:{fr}:{aid}:{sc}"
 
 
+def _clean_card_for_store(card: dict) -> dict:
+    """剥离内部图像引用与投票辅助字段，防止 PIL Image 或私有结构泄漏到入库/JSON 快照。"""
+    return {k: v for k, v in card.items() if k not in ("_nick_crop", "_votes")}
+
+
+def _extract_viewport_strip(norm, view_type: str, bucket: str):
+    """
+    提取列表滚动视口的轻量 RGB 彩色条带，用于毫秒级像素位移追踪（Visual Odometry）：
+    - 好友/协会（formation_train_note_select_view）：右锚定列表 y=[204..664]@1080p（高 460px，恰好 > 2 行步距 422px）；
+    - 我的（formation_train_note_select_view）：右锚定列表 y=[204..664]@1080p；
+    - 笔记背包（train_note_main_view_v2）：6 列列表区 x=[0.21..0.96]W, y=[140..940]@1080p（高 800px）。
+    返回 (rgb_pil_strip, px_per_strip_row_1080, max_continuous_dy_1080) 或 None。
+    """
+    if Image is None or norm is None:
+        return None
+    w, h = norm.size
+    if w < 320 or h < 180:
+        return None
+    sx, sy, extra = _note_ui_scale(w, h)
+    resample = getattr(getattr(Image, "Resampling", Image), "BILINEAR", 2)
+
+    if view_type == "formation_train_note_select_view":
+        right_x0 = max(int(round(w * 0.61)), int(round(FORMATION_RIGHT_MIN_X1920 * sx + extra)))
+        right_x1 = min(w, int(round(1905.0 * sx + extra)))
+        y0 = max(0, int(round(204.0 * sy)))
+        y1 = min(h, int(round(724.0 * sy)))
+        if right_x1 - right_x0 < 80 or y1 - y0 < 80:
+            return None
+        strip = norm.crop((right_x0, y0, right_x1, y1)).convert("RGB").resize((64, 260), resample)
+        # 实机可视区 y=[204..724]@1080p 高 520px (=2.46 行) -> 260 rows => 2.0 px/row；
+        # 2 行整屏翻页步距 422px，天然留 98px (~半行) 重叠带，上限放宽至 490px
+        return strip, 2.0, (490.0 if bucket in ("friend", "guild") else 490.0)
+
+    if view_type == "train_note_main_view_v2":
+        x0 = max(0, int(round(w * 0.21)))
+        x1 = min(w, int(round(w * 0.96)))
+        y0 = max(0, int(round(140.0 * sy)))
+        y1 = min(h, int(round(940.0 * sy)))
+        if x1 - x0 < 120 or y1 - y0 < 120:
+            return None
+        strip = norm.crop((x0, y0, x1, y1)).convert("RGB").resize((64, 200), resample)
+        # 800px @1080p -> 200 rows => 4.0 px/row
+        return strip, 4.0, 700.0
+
+    return None
+
+
+def _estimate_viewport_scroll_dy_ncc(
+    prev_strip,
+    cur_strip,
+    *,
+    px_per_row_1080: float = 2.0,
+) -> tuple[float, float, float]:
+    """
+    计算两帧滚动视口 RGB 彩色条带之间的精确垂直位移 dy_1080（>0 表示向下滚）、归一化互相关 RGB_NCC 与像素平均绝对差 RGB_MAD：
+    - 使用 RGB 三通道同时校验 NCC 与 MAD，彻底免疫周期性空白卡片骨架伪相关（Spatial Aliasing）；
+    - 优先走可选 numpy 2D 粗精互相关（~3ms）；无 numpy 环境回退纯 Pillow 轻量化 RGB 互相关（~6ms）；
+    - 纯色/低纹理模拟图（std < 6.0）直接返回 (0.0, 0.0, 255.0)，杜绝伪连续桥接。
+    """
+    if prev_strip is None or cur_strip is None:
+        return 0.0, 0.0, 255.0
+    if prev_strip.size != cur_strip.size:
+        return 0.0, 0.0, 255.0
+
+    try:
+        import numpy as np  # type: ignore
+
+        a = np.asarray(prev_strip.convert("RGB"), dtype=np.float32)
+        b = np.asarray(cur_strip.convert("RGB"), dtype=np.float32)
+        if float(a.std()) < 6.0 or float(b.std()) < 6.0:
+            return 0.0, 0.0, 255.0
+        H = int(a.shape[0])
+        min_ov = max(14, int(round(H * 0.06)))
+        max_shift = H - min_ov
+        if max_shift < 4:
+            return 0.0, 0.0, 255.0
+
+        def _ncc_mad_at(dy: int) -> tuple[float, float]:
+            pa = a[dy:] if dy >= 0 else a[: H + dy]
+            pb = b[: H - dy] if dy >= 0 else b[-dy:]
+            if float(pa.std()) < 6.0 or float(pb.std()) < 6.0:
+                return -1.0, 255.0
+            va = pa - pa.mean(axis=(0, 1), keepdims=True)
+            vb = pb - pb.mean(axis=(0, 1), keepdims=True)
+            denom = float(np.sqrt((va * va).sum() * (vb * vb).sum()))
+            if denom < 1e-3:
+                return -1.0, 255.0
+            ncc = float((va * vb).sum() / denom)
+            mad = float(np.abs(pa - pb).mean())
+            return ncc, mad
+
+        best_ncc = -1.0
+        best_mad = 255.0
+        best_dy = 0
+        for dy in range(-max_shift, max_shift + 1, 2):
+            sc, md = _ncc_mad_at(dy)
+            if sc > best_ncc:
+                best_ncc, best_mad, best_dy = sc, md, dy
+        for dy in range(max(-max_shift, best_dy - 2), min(max_shift, best_dy + 2) + 1):
+            sc, md = _ncc_mad_at(dy)
+            if sc > best_ncc:
+                best_ncc, best_mad, best_dy = sc, md, dy
+        return round(best_dy * float(px_per_row_1080), 1), round(max(0.0, best_ncc), 4), round(best_mad, 2)
+    except Exception:
+        pass
+
+    # 纯 Pillow 零第三方依赖兜底路径（缩到 16×115 RGB，耗时 ~6ms）
+    resample = getattr(getattr(Image, "Resampling", Image), "BILINEAR", 2)
+    tw = 16
+    th = max(40, prev_strip.size[1] // 2)
+    scale_y = prev_strip.size[1] / float(th)
+    pa_im = prev_strip.convert("RGB").resize((tw, th), resample)
+    pb_im = cur_strip.convert("RGB").resize((tw, th), resample)
+    a_flat = [v for rgb in _img_pixels(pa_im) for v in rgb]
+    b_flat = [v for rgb in _img_pixels(pb_im) for v in rgb]
+    if not a_flat or not b_flat:
+        return 0.0, 0.0, 255.0
+    a_m = sum(a_flat) / float(len(a_flat))
+    b_m = sum(b_flat) / float(len(b_flat))
+    if math.sqrt(sum((v - a_m) ** 2 for v in a_flat) / len(a_flat)) < 6.0:
+        return 0.0, 0.0, 255.0
+    if math.sqrt(sum((v - b_m) ** 2 for v in b_flat) / len(b_flat)) < 6.0:
+        return 0.0, 0.0, 255.0
+
+    row_stride = tw * 3
+    min_ov = max(8, int(round(th * 0.06)))
+    max_shift = th - min_ov
+
+    def _py_ncc_mad(dy: int) -> tuple[float, float]:
+        ov_h = th - abs(dy)
+        n_v = ov_h * row_stride
+        if n_v < 192:
+            return -1.0, 255.0
+        off_a = dy * row_stride if dy >= 0 else 0
+        off_b = 0 if dy >= 0 else (-dy) * row_stride
+        sa = a_flat[off_a : off_a + n_v]
+        sb = b_flat[off_b : off_b + n_v]
+        ma = sum(sa) / float(n_v)
+        mb = sum(sb) / float(n_v)
+        num = 0.0
+        da = 0.0
+        db = 0.0
+        abs_sum = 0.0
+        for x, y in zip(sa, sb):
+            dx = x - ma
+            dy_v = y - mb
+            num += dx * dy_v
+            da += dx * dx
+            db += dy_v * dy_v
+            abs_sum += abs(x - y)
+        if (da / n_v) < 36.0 or (db / n_v) < 36.0:
+            return -1.0, 255.0
+        denom = math.sqrt(da * db)
+        return ((num / denom) if denom > 1e-3 else -1.0), (abs_sum / float(n_v))
+
+    best_ncc = -1.0
+    best_mad = 255.0
+    best_dy = 0
+    for dy in range(-max_shift, max_shift + 1, 2):
+        sc, md = _py_ncc_mad(dy)
+        if sc > best_ncc:
+            best_ncc, best_mad, best_dy = sc, md, dy
+    for dy in range(max(-max_shift, best_dy - 2), min(max_shift, best_dy + 2) + 1):
+        sc, md = _py_ncc_mad(dy)
+        if sc > best_ncc:
+            best_ncc, best_mad, best_dy = sc, md, dy
+    return round(best_dy * scale_y * float(px_per_row_1080), 1), round(max(0.0, best_ncc), 4), round(best_mad, 2)
+
+
 class _BucketState:
     def __init__(self, name: str):
         self.name = name
@@ -2846,14 +3794,31 @@ class _BucketState:
         self.continuity_recovered: bool = False
         self.reached_cutoff: bool = False
         self.gold_boundary_seen: bool = False
+        self.boundary_streak: int = 0
+        self.last_frame_had_boundary: bool = False
+        self.bottom_streak: int = 0
+        self.last_frame_had_bottom: bool = False
         self.newbie_gold_mode: bool = False
         self.mixed_order_detected: bool = False
+        self.mixed_order_streak: int = 0
+        self.clean_order_streak: int = 0
+        self.last_frame_had_mixed: bool = False
         self.order_warning: str = ""
+        self.pending_cards: dict[str, dict] = {}
+        self.last_frame_cards: list[dict] = []
+        self.next_seq: int = 0
         self.at_list_bottom: bool = False
         self.single_screen_complete: bool = False
         self.saw_from_formation: bool = False
         self.incremental_only_sources: bool = False
         self.committed: bool = False
+        self.locked_green: bool = False
+        self.last_viewport_strip = None
+        self.last_viewport_view: str = ""
+        self.last_scroll_dy: float = 0.0
+        self.last_scroll_ncc: float = 0.0
+        self.unmatched_slots_total: int = 0
+        self.stranger_keys_skipped: set[str] = set()
 
     def reset(self) -> None:
         self.cards.clear()
@@ -2865,14 +3830,31 @@ class _BucketState:
         self.continuity_recovered = False
         self.reached_cutoff = False
         self.gold_boundary_seen = False
+        self.boundary_streak = 0
+        self.last_frame_had_boundary = False
+        self.bottom_streak = 0
+        self.last_frame_had_bottom = False
         self.newbie_gold_mode = False
         self.mixed_order_detected = False
+        self.mixed_order_streak = 0
+        self.clean_order_streak = 0
+        self.last_frame_had_mixed = False
         self.order_warning = ""
+        self.pending_cards.clear()
+        self.last_frame_cards.clear()
+        self.next_seq = 0
         self.at_list_bottom = False
         self.single_screen_complete = False
         self.saw_from_formation = False
         self.incremental_only_sources = False
         self.committed = False
+        self.locked_green = False
+        self.last_viewport_strip = None
+        self.last_viewport_view = ""
+        self.last_scroll_dy = 0.0
+        self.last_scroll_ncc = 0.0
+        self.unmatched_slots_total = 0
+        self.stranger_keys_skipped.clear()
 
     def tier_counts(self) -> dict[str, int]:
         rainbow = 0
@@ -2913,6 +3895,10 @@ class NoteVisualScanSession:
         sweep_date: Optional[str] = None,
         min_rank: int = MIN_KEEP_RANK,
         include_gold_for_newbie: bool = True,
+        boundary_confirm_frames: int = 1,
+        mixed_order_confirm_frames: int = 1,
+        debounce_ghost_cards: bool = False,
+        async_ocr: bool = False,
     ):
         self.avatar_matcher = avatar_matcher or get_default_avatar_matcher()
         self.ocr_engine = ocr_engine or get_default_ocr_engine()
@@ -2921,7 +3907,12 @@ class NoteVisualScanSession:
         self.sweep_date: Optional[str] = sweep_date
         self.min_rank: int = max(1, int(min_rank or MIN_KEEP_RANK))
         self.include_gold_for_newbie: bool = bool(include_gold_for_newbie)
+        self.boundary_confirm_frames: int = max(1, int(boundary_confirm_frames or 1))
+        self.mixed_order_confirm_frames: int = max(1, int(mixed_order_confirm_frames or 1))
+        self.debounce_ghost_cards: bool = bool(debounce_ghost_cards)
+        self.async_ocr: bool = bool(async_ocr)
 
+        self._lock = threading.RLock()
         self.started_at = time.time()
         self.frames_processed = 0
         self.frames_skipped = 0
@@ -2936,33 +3927,396 @@ class NoteVisualScanSession:
         }
         self.detail_updates: list[dict] = []
 
+        # 慢轨后台异步 OCR 队列与单线程 Worker（主循环零阻塞；同时承担借用昵称与全三桶正面属性/上限/贴纸精读）
+        self._ocr_queue: queue.Queue = queue.Queue(maxsize=512)
+        self._ocr_submitted_fps: set[str] = set()
+        self._stat_ocr_submitted_keys: set[str] = set()
+        self._ocr_stop_evt = threading.Event()
+        self._ocr_thread: Optional[threading.Thread] = None
+        if self.async_ocr:
+            self._start_async_ocr_worker()
+
+    def _start_async_ocr_worker(self) -> None:
+        if self._ocr_thread is not None and self._ocr_thread.is_alive():
+            return
+        self._ocr_stop_evt.clear()
+        self._ocr_thread = threading.Thread(
+            target=self._async_ocr_worker_loop,
+            name="note-scan-async-ocr",
+            daemon=True,
+        )
+        self._ocr_thread.start()
+
+    @staticmethod
+    def _merge_front_stats_fields(target: dict, src: dict) -> bool:
+        """将正面精读到的主属性、上限数值、位置贴纸与适性词条无损合并到目标卡片字典中。"""
+        changed = False
+        for dkey in ("stat_bonuses", "cap_bonuses"):
+            in_map = src.get(dkey)
+            if isinstance(in_map, dict) and in_map:
+                cur_map = dict(target.get(dkey) or {})
+                for sk, sv in in_map.items():
+                    try:
+                        iv = int(sv)
+                    except Exception:
+                        continue
+                    if iv > int(cur_map.get(str(sk), 0)):
+                        cur_map[str(sk)] = iv
+                        changed = True
+                if cur_map:
+                    target[dkey] = cur_map
+        for lkey in ("stat_ids", "cap_ids"):
+            merged_ids = list(dict.fromkeys([*(target.get(lkey) or []), *(src.get(lkey) or [])]))
+            if merged_ids != (target.get(lkey) or []):
+                target[lkey] = merged_ids
+                changed = True
+        if src.get("position_sticker") and not target.get("position_sticker"):
+            target["position_sticker"] = str(src["position_sticker"])
+            changed = True
+        in_sp = src.get("special_entries")
+        if isinstance(in_sp, list) and in_sp:
+            by_name: dict[str, dict] = {
+                str(x.get("name")): dict(x)
+                for x in (target.get("special_entries") or [])
+                if isinstance(x, dict) and x.get("name")
+            }
+            sp_changed = False
+            for sp in in_sp:
+                if not isinstance(sp, dict) or not sp.get("name"):
+                    continue
+                nm = str(sp["name"])
+                prev_sp = by_name.get(nm)
+                if prev_sp is None or int(sp.get("star") or 0) > int(prev_sp.get("star") or 0):
+                    by_name[nm] = dict(sp)
+                    sp_changed = True
+            if sp_changed:
+                target["special_entries"] = list(by_name.values())
+                changed = True
+        return changed
+
+    def _async_ocr_worker_loop(self) -> None:
+        while True:
+            try:
+                item = self._ocr_queue.get(timeout=0.15)
+            except queue.Empty:
+                if self._ocr_stop_evt.is_set():
+                    break
+                continue
+            try:
+                if item is None:
+                    break
+                kind = item[0]
+                if kind == "nick":
+                    _, bucket, old_key, fp, nick_crop = item
+                    nick_res = self.ocr_engine.recognize_nickname(nick_crop, known_names=self.known_friends)
+                    if nick_res.get("ok") and not nick_res.get("is_fingerprint_fallback"):
+                        real_name = str(nick_res.get("name") or "").strip()
+                        if real_name and not is_nickname_fingerprint(real_name):
+                            self._apply_async_ocr_result(bucket, old_key, fp, real_name, str(nick_res.get("raw_text") or ""))
+                elif kind == "stats":
+                    _, bucket, old_key, fp, aid, score, stat_crops = item
+                    row1_c, row2_c, sticker_c = stat_crops
+                    st_res = read_real_card_front_stats(
+                        row1_c,
+                        row2_c,
+                        sticker_crop=sticker_c,
+                        ocr_engine=self.ocr_engine,
+                    )
+                    if (
+                        st_res.get("stat_bonuses")
+                        or st_res.get("cap_bonuses")
+                        or st_res.get("position_sticker")
+                        or st_res.get("special_entries")
+                    ):
+                        self._apply_async_stats_result(bucket, old_key, fp, aid, score, st_res)
+            except Exception:
+                pass
+            finally:
+                self._ocr_queue.task_done()
+
+    def _enqueue_async_ocr(self, bucket: str, card_key: str, card: dict) -> None:
+        if not self.async_ocr:
+            return
+        fr = str(card.get("friend") or "").strip()
+        fp = str(card.get("nickname_fingerprint") or (fr if is_nickname_fingerprint(fr) else "")).strip()
+        aid = int(card.get("actor_id") or 0)
+        sc = int(card.get("score") or 0)
+
+        # 1. 借用桶好友/协会昵称异步识别
+        nick_crop = card.get("_nick_crop")
+        if bucket in ("friend", "guild") and nick_crop is not None and (not fr or is_nickname_fingerprint(fr)):
+            dedup_tok = f"{bucket}:{card_key}:{fp}"
+            should_put_nick = False
+            with self._lock:
+                if dedup_tok not in self._ocr_submitted_fps:
+                    self._ocr_submitted_fps.add(dedup_tok)
+                    should_put_nick = True
+            if should_put_nick:
+                try:
+                    self._ocr_queue.put_nowait(("nick", bucket, card_key, fp, nick_crop))
+                except queue.Full:
+                    pass
+
+        # 2. 全三桶（own / friend / guild）正面两行白框属性+上限与位置贴纸异步精读（每张独立卡片全会话只跑 1 次）
+        stat_crops = card.get("_stat_crops")
+        if stat_crops is not None and not card.get("is_stranger_assist"):
+            id_tok = fp or fr if bucket in ("friend", "guild") else ""
+            stat_tok = f"{bucket}:{id_tok}:{aid}:{sc}"
+            should_put_stats = False
+            with self._lock:
+                bstate = self.buckets.get(bucket)
+                existing = (bstate.cards.get(card_key) or bstate.pending_cards.get(card_key)) if bstate else None
+                already_done = bool(
+                    existing
+                    and existing.get("stat_bonuses")
+                    and existing.get("cap_bonuses")
+                )
+                if (not already_done) and (stat_tok not in self._stat_ocr_submitted_keys):
+                    self._stat_ocr_submitted_keys.add(stat_tok)
+                    should_put_stats = True
+            if should_put_stats:
+                try:
+                    self._ocr_queue.put_nowait(("stats", bucket, card_key, fp, aid, sc, stat_crops))
+                except queue.Full:
+                    pass
+
+    def _apply_async_stats_result(
+        self,
+        bucket: str,
+        old_key: str,
+        fp: str,
+        aid: int,
+        score: int,
+        stats_res: dict,
+    ) -> None:
+        """后台单线程精读出正面属性/上限/贴纸后，线程安全地回填到对应卡片（自动兼容已被昵称升格改名的主卡）。"""
+        with self._lock:
+            bstate = self.buckets.get(bucket)
+            if bstate is None:
+                return
+            ref_card = bstate.cards.get(old_key) or bstate.pending_cards.get(old_key)
+            if ref_card is None:
+                pool_items = list(bstate.cards.values()) + list(bstate.pending_cards.values())
+                if fp and bucket in ("friend", "guild"):
+                    for c in pool_items:
+                        if str(c.get("nickname_fingerprint") or "") == fp:
+                            ref_card = c
+                            break
+                if ref_card is None and aid > 0 and score > 0:
+                    cands = [
+                        c for c in pool_items
+                        if int(c.get("actor_id") or 0) == aid and int(c.get("score") or 0) == score
+                    ]
+                    if len(cands) == 1:
+                        ref_card = cands[0]
+            if ref_card is not None:
+                self._merge_front_stats_fields(ref_card, stats_res)
+
+    def _apply_async_ocr_result(
+        self,
+        bucket: str,
+        old_key: str,
+        fp: str,
+        real_name: str,
+        raw_text: str,
+    ) -> None:
+        """后台单线程 OCR 识别出真名后，线程安全地原地升格或无损归并桶内借用卡。"""
+        with self._lock:
+            bstate = self.buckets.get(bucket)
+            if bstate is None:
+                return
+            target_key: Optional[str] = None
+            if old_key in bstate.cards or old_key in bstate.pending_cards:
+                target_key = old_key
+            elif fp:
+                # 若旧 key 已被跨帧规范化过，按指纹回溯定位
+                for k, c in list(bstate.cards.items()) + list(bstate.pending_cards.items()):
+                    if str(c.get("nickname_fingerprint") or "") == fp and is_nickname_fingerprint(str(c.get("friend") or "")):
+                        target_key = k
+                        break
+            if not target_key:
+                return
+            ref_card = bstate.cards.get(target_key) or bstate.pending_cards.get(target_key)
+            if not ref_card:
+                return
+            aid = int(ref_card.get("actor_id") or 0)
+            sc = int(ref_card.get("score") or 0)
+            new_key = f"{bucket}:{real_name}:{aid}:{sc}"
+            if new_key == target_key:
+                ref_card["friend"] = real_name
+                ref_card["friend_raw_ocr"] = raw_text
+                ref_card["nickname_is_fallback"] = False
+                return
+            # 若桶内已存在同一真实好友名的主卡（含同 key 或因单帧抖动产生的不同 actor_id/score 分身），
+            # 统一走 _merge_card_into_bucket 多帧投票择优合并，绝不让同一好友分裂为两条！
+            same_fr_existing_key: Optional[str] = None
+            if new_key in bstate.cards and new_key != target_key:
+                same_fr_existing_key = new_key
+            else:
+                for ek, ec in bstate.cards.items():
+                    if ek != target_key and str(ec.get("friend") or "").strip() == real_name:
+                        same_fr_existing_key = ek
+                        break
+            if same_fr_existing_key is not None and target_key in bstate.cards:
+                old_obj = bstate.cards.pop(target_key)
+                old_obj["friend"] = real_name
+                old_obj["friend_raw_ocr"] = raw_text
+                old_obj["nickname_is_fallback"] = False
+                self._merge_card_into_bucket(bstate, old_obj)
+                final_key = next(
+                    (ek for ek, ec in bstate.cards.items() if str(ec.get("friend") or "").strip() == real_name),
+                    same_fr_existing_key,
+                )
+                if target_key in bstate.last_frame_keys:
+                    bstate.last_frame_keys.discard(target_key)
+                    bstate.last_frame_keys.add(final_key)
+                for cl in bstate.card_clusters:
+                    if target_key in cl:
+                        cl.discard(target_key)
+                        cl.add(final_key)
+                self._update_clusters(bstate, {final_key})
+            else:
+                self._rename_borrow_key_in_bucket(bstate, target_key, new_key, real_name)
+                if new_key in bstate.cards:
+                    bstate.cards[new_key]["friend_raw_ocr"] = raw_text
+                if new_key in bstate.pending_cards:
+                    bstate.pending_cards[new_key]["friend_raw_ocr"] = raw_text
+
+    def flush_async_ocr(self, timeout: float = 5.0) -> None:
+        """等待后台 OCR 队列处理完成（提交入库前调用，保证落盘 v_nick_left=0）。"""
+        if not self.async_ocr or self._ocr_thread is None or not self._ocr_thread.is_alive():
+            return
+        deadline = time.monotonic() + max(0.2, float(timeout))
+        while time.monotonic() < deadline:
+            if self._ocr_queue.unfinished_tasks <= 0:
+                break
+            time.sleep(0.02)
+
+    def close(self) -> None:
+        """优雅关闭后台 OCR 线程并清理资源。"""
+        if self._ocr_thread is not None:
+            self._ocr_stop_evt.set()
+            try:
+                self._ocr_queue.put_nowait(None)
+            except queue.Full:
+                pass
+            if self._ocr_thread.is_alive() and self._ocr_thread is not threading.current_thread():
+                self._ocr_thread.join(timeout=1.5)
+            self._ocr_thread = None
+
     def set_main_actor(self, actor_id: Optional[int]) -> None:
-        self.cur_main_actor_id = int(actor_id) if actor_id else None
+        with self._lock:
+            self.cur_main_actor_id = int(actor_id) if actor_id else None
 
     def reset_bucket(self, bucket: str) -> None:
-        if bucket in self.buckets:
-            self.buckets[bucket].reset()
+        with self._lock:
+            if bucket in self.buckets:
+                self.buckets[bucket].reset()
 
     def _merge_card_into_bucket(self, bstate: _BucketState, card: dict) -> bool:
-        key = _card_session_key(bstate.name, card)
+        clean_card = _clean_card_for_store(card)
+        key = _card_session_key(bstate.name, clean_card)
+
+        # 借用桶（friend / guild）一人一卡多帧投票择优：
+        # 同一真实文字好友在一轮跟拍中只维护 1 个唯一主槽位；跨帧出现角色/分数抖动时按 (命中帧数, 最高置信度) 投票胜出，
+        # 彻底消灭「内存 28 vs 入库 27」的分身计数偏差，并防止单帧运动误认覆写多帧真值！
+        if bstate.name in ("friend", "guild"):
+            fr = str(clean_card.get("friend") or "").strip()
+            if fr and not is_nickname_fingerprint(fr):
+                existing_same_fr_key: Optional[str] = None
+                if key in bstate.cards:
+                    existing_same_fr_key = key
+                else:
+                    for ek, ec in bstate.cards.items():
+                        if str(ec.get("friend") or "").strip() == fr:
+                            existing_same_fr_key = ek
+                            break
+                if existing_same_fr_key is not None:
+                    prev = bstate.cards[existing_same_fr_key]
+                    cand_sig = (int(clean_card.get("actor_id") or 0), int(clean_card.get("score") or 0))
+                    cand_conf = float(clean_card.get("confidence") or 0.0)
+                    votes: dict = prev.setdefault("_votes", {})
+                    if not votes:
+                        prev_sig = (int(prev.get("actor_id") or 0), int(prev.get("score") or 0))
+                        votes[prev_sig] = [1, float(prev.get("confidence") or 0.0), str(prev.get("actor_name") or ""), int(prev.get("rank") or 0), int(prev.get("border_rank") or 0)]
+                    if cand_sig in votes:
+                        v = votes[cand_sig]
+                        v[0] += 1
+                        if cand_conf > v[1]:
+                            v[1] = cand_conf
+                            if clean_card.get("actor_name"):
+                                v[2] = str(clean_card["actor_name"])
+                            if int(clean_card.get("border_rank") or 0) > 0:
+                                v[3] = int(clean_card.get("rank") or v[3])
+                                v[4] = int(clean_card.get("border_rank") or v[4])
+                    else:
+                        votes[cand_sig] = [1, cand_conf, str(clean_card.get("actor_name") or ""), int(clean_card.get("rank") or 0), int(clean_card.get("border_rank") or 0)]
+                    best_sig, best_meta = max(votes.items(), key=lambda kv: (kv[1][0], kv[1][1]))
+                    changed = False
+                    if (int(prev.get("actor_id") or 0), int(prev.get("score") or 0)) != best_sig:
+                        prev["actor_id"] = best_sig[0]
+                        prev["score"] = best_sig[1]
+                        if best_meta[2]:
+                            prev["actor_name"] = best_meta[2]
+                        if best_meta[3] > 0:
+                            prev["rank"] = best_meta[3]
+                        if best_meta[4] > 0:
+                            prev["border_rank"] = best_meta[4]
+                        prev["confidence"] = round(best_meta[1], 4)
+                        new_best_key = _card_session_key(bstate.name, prev)
+                        if new_best_key != existing_same_fr_key:
+                            bstate.cards.pop(existing_same_fr_key, None)
+                            bstate.cards[new_best_key] = prev
+                            for cl in bstate.card_clusters:
+                                if existing_same_fr_key in cl:
+                                    cl.discard(existing_same_fr_key)
+                                    cl.add(new_best_key)
+                        changed = True
+                    elif best_meta[1] > float(prev.get("confidence") or 0.0):
+                        prev["confidence"] = round(best_meta[1], 4)
+                    if clean_card.get("borrowed_today") and not prev.get("borrowed_today"):
+                        prev["borrowed_today"] = True
+                        changed = True
+                    if clean_card.get("nickname_fingerprint") and not prev.get("nickname_fingerprint"):
+                        prev["nickname_fingerprint"] = clean_card["nickname_fingerprint"]
+                    if self._merge_front_stats_fields(prev, clean_card):
+                        changed = True
+                    return changed
+
         prev = bstate.cards.get(key)
         if prev is None:
-            bstate.cards[key] = dict(card)
+            bstate.next_seq += 1
+            item = dict(clean_card)
+            item["_seq"] = bstate.next_seq
+            if bstate.name in ("friend", "guild"):
+                item["_votes"] = {
+                    (int(item.get("actor_id") or 0), int(item.get("score") or 0)): [
+                        1,
+                        float(item.get("confidence") or 0.0),
+                        str(item.get("actor_name") or ""),
+                        int(item.get("rank") or 0),
+                        int(item.get("border_rank") or 0),
+                    ]
+                }
+            bstate.cards[key] = item
             return True
         changed = False
-        if float(card.get("confidence") or 0.0) > float(prev.get("confidence") or 0.0):
-            prev["confidence"] = card["confidence"]
-        if card.get("borrowed_today") and not prev.get("borrowed_today"):
+        prev_conf = float(prev.get("confidence") or 0.0)
+        new_conf = float(clean_card.get("confidence") or 0.0)
+        if new_conf > prev_conf:
+            prev["confidence"] = clean_card["confidence"]
+        prev_br = int(prev.get("border_rank") or 0)
+        new_br = int(clean_card.get("border_rank") or 0)
+        new_rk = int(clean_card.get("rank") or 0)
+        if new_rk > 0 and ((prev_br <= 0 and new_br > 0) or (new_br > 0 and new_conf >= prev_conf and new_rk != int(prev.get("rank") or 0))):
+            prev["border_rank"] = new_br
+            prev["rank"] = new_rk
+            changed = True
+        if clean_card.get("borrowed_today") and not prev.get("borrowed_today"):
             prev["borrowed_today"] = True
             changed = True
-        if card.get("position_sticker") and not prev.get("position_sticker"):
-            prev["position_sticker"] = card["position_sticker"]
+        if self._merge_front_stats_fields(prev, clean_card):
             changed = True
-        for k_list in ("stat_ids", "cap_ids"):
-            merged_ids = list(dict.fromkeys([*(prev.get(k_list) or []), *(card.get(k_list) or [])]))
-            if merged_ids != (prev.get(k_list) or []):
-                prev[k_list] = merged_ids
-                changed = True
         return changed
 
     @staticmethod
@@ -3000,6 +4354,8 @@ class NoteVisualScanSession:
         ordered = sorted(cards, key=lambda c: (int(c.get("row") or 0), int(c.get("col") or 0)))
         saw_lower = False
         for c in ordered:
+            if c.get("is_stranger_assist"):
+                continue
             rk = int(c.get("rank") or 0)
             if rk <= 0:
                 continue
@@ -3011,6 +4367,256 @@ class NoteVisualScanSession:
                 if br >= min_rank or sc >= 420:
                     return True
         return False
+
+    def _is_suspicious_single_frame_card(self, card: dict, *, motion_px: float = 0.0) -> bool:
+        """
+        实时高频跟拍下，拦截真正高风险单帧残影（边框缺失 / 极低头像置信度 / 异常低分）。
+        已有视口顶底裁剪保护与借用桶多帧投票兜底，不再用高运动阈值误扣 4 卡翻页时的清晰真卡（如 0.65~0.77）。
+        """
+        br = int(card.get("border_rank") or 0)
+        conf = float(card.get("confidence") or 0.0)
+        sc = int(card.get("score") or 0)
+        return (br < self.min_rank) or (conf < 0.56) or (sc < 200)
+
+    def _rename_borrow_key_in_bucket(self, bstate: _BucketState, old_key: str, new_key: str, new_friend: str) -> None:
+        """当旧 v_nick_* 借用卡在新帧读出真实昵称时，原地升格 key 并同步维护连续性连通块。"""
+        if old_key == new_key:
+            return
+        if old_key in bstate.cards:
+            card_obj = bstate.cards.pop(old_key)
+            card_obj["friend"] = new_friend
+            card_obj["nickname_is_fallback"] = False
+            bstate.cards[new_key] = card_obj
+        if old_key in bstate.pending_cards:
+            p_obj = bstate.pending_cards.pop(old_key)
+            p_obj["friend"] = new_friend
+            p_obj["nickname_is_fallback"] = False
+            bstate.pending_cards[new_key] = p_obj
+        if old_key in bstate.last_frame_keys:
+            bstate.last_frame_keys.discard(old_key)
+            bstate.last_frame_keys.add(new_key)
+        for cl in bstate.card_clusters:
+            if old_key in cl:
+                cl.discard(old_key)
+                cl.add(new_key)
+
+    def _canonicalize_borrow_cards(self, bstate: _BucketState, cards: list[dict]) -> list[dict]:
+        """
+        借用桶（friend / guild）跨帧身份规范化归并：
+        解决滚屏亚像素偏移 1px 导致 v_nick_* 感知指纹抖动 1~15 bit 或 OCR 单字抖动时，
+        同一张好友卡被拆成多个分身、并触发 _update_clusters 交集为空误报断层的问题。
+        同时按本帧已占用槽位集合 claimed_keys 保护「同屏真有两个不同好友挂同角色同分」不被误合并。
+        """
+        if bstate.name not in ("friend", "guild") or not cards:
+            return cards
+
+        bucket = bstate.name
+        existing_pool: dict[str, dict] = {}
+        existing_pool.update(bstate.pending_cards)
+        existing_pool.update(bstate.cards)
+
+        claimed_keys: set[str] = set()
+        out_cards: list[dict] = []
+
+        for raw_c in cards:
+            c = dict(raw_c)
+            aid = int(c.get("actor_id") or 0)
+            sc = int(c.get("score") or 0)
+            fr = str(c.get("friend") or c.get("nickname_fingerprint") or "").strip()
+            fp = str(c.get("nickname_fingerprint") or (fr if is_nickname_fingerprint(fr) else "")).strip()
+            exact_key = _card_session_key(bucket, c)
+
+            # 1. 精确命中且未被本帧其他卡占用 -> 直接复用
+            if exact_key in existing_pool and exact_key not in claimed_keys:
+                claimed_keys.add(exact_key)
+                out_cards.append(c)
+                continue
+
+            # 2. 在未占用的已有借用卡中按 (actor_id, score) 模糊归并（含极近指纹/同真名的 ±1 分 OCR 微抖）
+            best_key: Optional[str] = None
+            best_rank_score: tuple[int, int] = (99, 999)  # (层级越小越优, 距离越小越优)
+            same_as_cands: list[tuple[str, dict]] = []
+            near_score_cands: list[tuple[str, dict]] = []
+            for ek, ec in existing_pool.items():
+                if ek in claimed_keys:
+                    continue
+                if int(ec.get("actor_id") or 0) == aid:
+                    esc = int(ec.get("score") or 0)
+                    if esc == sc:
+                        same_as_cands.append((ek, ec))
+                    elif abs(esc - sc) == 1 and sc >= 250:
+                        near_score_cands.append((ek, ec))
+
+            fr_is_fp = is_nickname_fingerprint(fr) or not fr
+            for ek, ec in same_as_cands:
+                efr = str(ec.get("friend") or ec.get("nickname_fingerprint") or "").strip()
+                efp = str(ec.get("nickname_fingerprint") or (efr if is_nickname_fingerprint(efr) else "")).strip()
+                efr_is_fp = is_nickname_fingerprint(efr) or not efr
+
+                if fr_is_fp and efr_is_fp:
+                    dist = nickname_fingerprint_distance(fp, efp) if (fp and efp) else 64
+                    if dist <= 16:
+                        cand_score = (0, dist)
+                        if cand_score < best_rank_score:
+                            best_rank_score = cand_score
+                            best_key = ek
+                elif (not fr_is_fp) and efr_is_fp:
+                    # 新帧读出真名、旧帧是指纹 -> 若指纹接近或仅有这 1 个同 (aid, sc) 候选则升格合并
+                    dist = nickname_fingerprint_distance(fp, efp) if (fp and efp) else 0
+                    if dist <= 20 or len(same_as_cands) == 1:
+                        cand_score = (1, dist)
+                        if cand_score < best_rank_score:
+                            best_rank_score = cand_score
+                            best_key = ek
+                elif fr_is_fp and (not efr_is_fp):
+                    # 旧帧已有真名、新帧退化成指纹 -> 归并到旧真名
+                    dist = nickname_fingerprint_distance(fp, efp) if (fp and efp) else 0
+                    if dist <= 20 or len(same_as_cands) == 1:
+                        cand_score = (1, dist)
+                        if cand_score < best_rank_score:
+                            best_rank_score = cand_score
+                            best_key = ek
+                else:
+                    # 双方均为文字昵称：容忍滚屏 OCR 单字抖动
+                    sim = normalized_edit_similarity(fr, efr)
+                    if sim >= 0.60:
+                        cand_score = (2, int(round((1.0 - sim) * 100)))
+                        if cand_score < best_rank_score:
+                            best_rank_score = cand_score
+                            best_key = ek
+
+            # 若同 (aid, sc) 在全桶仅存在唯一未占用 v_nick_* 候选，且本帧也只有 1 张该 (aid, sc) 卡，直接归并防极端亚像素偏移分裂
+            if best_key is None and fr_is_fp and len(same_as_cands) == 1:
+                same_in_cur = sum(
+                    1 for x in cards if int(x.get("actor_id") or 0) == aid and int(x.get("score") or 0) == sc
+                )
+                if same_in_cur == 1 and is_nickname_fingerprint(str(same_as_cands[0][1].get("friend") or "")):
+                    best_key = same_as_cands[0][0]
+
+            # 2b. 同角色 ±1 分 OCR 微抖兜底：严格仅对「双方均为真实文字昵称且完全同名」放行，
+            # 严禁对尚未跑完 OCR 的 v_nick_* 跨分合并（避免程煜 673 野上吞掉 Motto 672 野上）
+            if best_key is None and near_score_cands and not fr_is_fp:
+                same_near_cur = sum(
+                    1 for x in cards
+                    if int(x.get("actor_id") or 0) == aid and abs(int(x.get("score") or 0) - sc) <= 1
+                )
+                if same_near_cur == 1:
+                    for ek, ec in near_score_cands:
+                        efr = str(ec.get("friend") or "").strip()
+                        efr_is_fp = is_nickname_fingerprint(efr) or not efr
+                        if (not efr_is_fp) and fr == efr:
+                            best_key = ek
+                            c["score"] = int(ec.get("score") or sc)
+                            break
+
+            if best_key is not None:
+                ec = existing_pool[best_key]
+                efr = str(ec.get("friend") or ec.get("nickname_fingerprint") or "").strip()
+                efp = str(ec.get("nickname_fingerprint") or (efr if is_nickname_fingerprint(efr) else "")).strip()
+                efr_is_fp = is_nickname_fingerprint(efr) or not efr
+
+                if (not fr_is_fp) and efr_is_fp:
+                    # 新帧读出真名 -> 把桶内旧指纹卡升格为真名，统一规范 key
+                    new_key = _card_session_key(bucket, c)
+                    self._rename_borrow_key_in_bucket(bstate, best_key, new_key, fr)
+                    existing_pool.pop(best_key, None)
+                    existing_pool[new_key] = bstate.cards.get(new_key) or bstate.pending_cards.get(new_key) or ec
+                    claimed_keys.add(new_key)
+                    if efp and not c.get("nickname_fingerprint"):
+                        c["nickname_fingerprint"] = efp
+                else:
+                    # 复用已有规范昵称与指纹
+                    c["friend"] = efr
+                    if efp:
+                        c["nickname_fingerprint"] = efp
+                    c["nickname_is_fallback"] = efr_is_fp
+                    claimed_keys.add(best_key)
+                out_cards.append(c)
+                continue
+
+            # 3. 兜底跨头像单帧抖动：同分数(>=250) + 精确真名相同或极近指纹(<=3 bit)且本帧无第二张同分卡
+            if sc >= 250:
+                same_sc_cur = sum(1 for x in cards if int(x.get("score") or 0) == sc)
+                if same_sc_cur == 1:
+                    alt_key: Optional[str] = None
+                    for ek, ec in existing_pool.items():
+                        if ek in claimed_keys or int(ec.get("score") or 0) != sc:
+                            continue
+                        efr = str(ec.get("friend") or "").strip()
+                        efp = str(ec.get("nickname_fingerprint") or (efr if is_nickname_fingerprint(efr) else "")).strip()
+                        same_person = (
+                            (not fr_is_fp and not is_nickname_fingerprint(efr) and fr == efr)
+                            or (fp and efp and nickname_fingerprint_distance(fp, efp) <= 3)
+                        )
+                        if same_person:
+                            alt_key = ek
+                            break
+                    if alt_key is not None:
+                        ec = existing_pool[alt_key]
+                        if float(c.get("confidence") or 0.0) <= float(ec.get("confidence") or 0.0):
+                            c["actor_id"] = int(ec.get("actor_id") or aid)
+                            c["actor_name"] = str(ec.get("actor_name") or c.get("actor_name") or "")
+                            c["friend"] = str(ec.get("friend") or fr)
+                            if ec.get("nickname_fingerprint"):
+                                c["nickname_fingerprint"] = ec["nickname_fingerprint"]
+                            claimed_keys.add(alt_key)
+                            out_cards.append(c)
+                            continue
+
+            claimed_keys.add(exact_key)
+            out_cards.append(c)
+
+        return out_cards
+
+    def _confirm_settled_frame(self, bstate: _BucketState) -> bool:
+        """
+        当前帧与上一有效扫描帧高度相似（玩家已停手静止），证明上一帧不是滚屏运动模糊残影：
+        1. 将上一帧暂存的待确认卡晋升为正式卡；
+        2. 推进金卡边界 / 混排的连续确认计数，避免停在边界时因 skip 帧而卡死不自动停。
+        """
+        changed = False
+        if bstate.pending_cards:
+            promoted_keys: set[str] = set()
+            for pk, pc in list(bstate.pending_cards.items()):
+                if self._merge_card_into_bucket(bstate, pc):
+                    changed = True
+                promoted_keys.add(pk)
+            bstate.pending_cards.clear()
+            if promoted_keys:
+                self._update_clusters(bstate, promoted_keys | set(bstate.last_frame_keys))
+
+        if bstate.last_frame_had_boundary and not bstate.gold_boundary_seen:
+            bstate.boundary_streak += 1
+            if bstate.boundary_streak >= self.boundary_confirm_frames:
+                bstate.reached_cutoff = True
+                bstate.gold_boundary_seen = True
+                if (
+                    bstate.frames_seen <= 2
+                    and self.include_gold_for_newbie
+                    and not bstate.newbie_gold_mode
+                    and any(1 <= int(c.get("rank") or 0) < self.min_rank for c in bstate.last_frame_cards)
+                ):
+                    bstate.newbie_gold_mode = True
+                    for c in bstate.last_frame_cards:
+                        if int(c.get("rank") or 0) == 5 and self._merge_card_into_bucket(bstate, c):
+                            changed = True
+                changed = True
+
+        if bstate.last_frame_had_bottom and not bstate.at_list_bottom:
+            bstate.bottom_streak += 1
+            if bstate.bottom_streak >= self.boundary_confirm_frames:
+                bstate.at_list_bottom = True
+                changed = True
+
+        if bstate.last_frame_had_mixed and not bstate.mixed_order_detected:
+            bstate.mixed_order_streak += 1
+            if bstate.mixed_order_streak >= self.mixed_order_confirm_frames:
+                bstate.mixed_order_detected = True
+                bstate.order_warning = (
+                    f"检测到【{self._bucket_label(bstate.name)}】金卡与红/彩混排，请先点【品质排序(降序)】再滑（当前仅增量不核销）。"
+                )
+                changed = True
+        return changed
 
     def feed_image(
         self,
@@ -3028,126 +4634,359 @@ class NoteVisualScanSession:
         norm = normalize_game_frame(img)
         sig = _compute_frame_sig(norm)
         if not force and not at_list_bottom and _frames_similar(self.last_sig, sig):
-            self.frames_skipped += 1
+            with self._lock:
+                bstate_cur = self.buckets.get(self.active_tab or "") if self.active_tab else None
+                if bstate_cur is not None and (
+                    bstate_cur.pending_cards
+                    or (bstate_cur.last_frame_had_boundary and not bstate_cur.gold_boundary_seen)
+                    or (bstate_cur.last_frame_had_bottom and not bstate_cur.at_list_bottom)
+                    or (bstate_cur.last_frame_had_mixed and not bstate_cur.mixed_order_detected)
+                ):
+                    settled_changed = self._confirm_settled_frame(bstate_cur)
+                    if settled_changed:
+                        return {
+                            "processed": True,
+                            "changed": True,
+                            "valid": True,
+                            "settled_confirm": True,
+                            "view_type": self.active_view,
+                            "bucket": bstate_cur.name,
+                            "continuity_broken": bstate_cur.continuity_broken,
+                            "continuity_warning": bstate_cur.continuity_warning,
+                            "continuity_recovered": bstate_cur.continuity_recovered,
+                            "mixed_order_detected": bstate_cur.mixed_order_detected,
+                            "order_warning": bstate_cur.order_warning,
+                            "status": self.status_snapshot(),
+                        }
+                self.frames_skipped += 1
             return {"processed": False, "changed": False, "skipped": True}
         self.last_sig = sig
         self.frames_processed += 1
 
-        res = scan_note_frame(
-            norm,
-            view_type=view_type,
-            avatar_matcher=self.avatar_matcher,
-            ocr_engine=self.ocr_engine,
-            known_friends=self.known_friends,
-            tab_override=tab_override,
-            sort_desc=sort_desc,
-            filter_off=filter_off,
-        )
+        # 兼容单测中 mock 替换 scan_note_frame（旧 mock 可能不接受 defer_ocr 关键字）
+        scan_kw: dict = {
+            "view_type": view_type,
+            "avatar_matcher": self.avatar_matcher,
+            "ocr_engine": self.ocr_engine,
+            "known_friends": self.known_friends,
+            "tab_override": tab_override,
+            "sort_desc": sort_desc,
+            "filter_off": filter_off,
+        }
+        if self.async_ocr:
+            scan_kw["defer_ocr"] = True
+        try:
+            res = scan_note_frame(norm, **scan_kw)
+        except TypeError:
+            scan_kw.pop("defer_ocr", None)
+            res = scan_note_frame(norm, **scan_kw)
+
         if not res.get("valid"):
             return {"processed": True, "changed": False, "valid": False, "frame_result": res}
 
         vt = str(res.get("view_type") or "")
-        self.active_view = vt
         changed = False
 
         # 详情弹窗单独入 detail_updates，不影响任何列表连续性锁
         if vt == "train_note_detail_view":
-            det = res.get("detail_note")
-            if isinstance(det, dict):
-                self.detail_updates.append(det)
-                changed = True
+            with self._lock:
+                self.active_view = vt
+                det = res.get("detail_note")
+                if isinstance(det, dict):
+                    self.detail_updates.append(det)
+                    changed = True
+                snap = self.status_snapshot()
             return {
                 "processed": True,
                 "changed": changed,
                 "valid": True,
                 "view_type": vt,
                 "frame_result": res,
-                "status": self.status_snapshot(),
+                "status": snap,
             }
 
         bucket = str(res.get("bucket") or "own")
         if bucket not in self.buckets:
             bucket = "own"
-        self.active_tab = bucket
-        bstate = self.buckets[bucket]
-        cards = res.get("cards") or []
-        cur_keys = {_card_session_key(bucket, c) for c in cards}
 
-        # ── 防误杀铁律 ①：重叠连续性锁 + 连通分量自愈（Overlap Continuity Guard） ──
-        prev_keys = set(bstate.last_frame_keys)
-        was_broken = bstate.continuity_broken
-        if bstate.frames_seen > 0 and prev_keys and cur_keys and cur_keys != prev_keys:
-            # 已发生有效滚屏（显然不止一屏），必须立刻清除首帧 single_screen_complete，防止半途退出误核销！
-            bstate.single_screen_complete = False
-        is_broken = self._update_clusters(bstate, cur_keys)
-        if is_broken:
-            bstate.continuity_broken = True
-            bstate.continuity_recovered = False
-            bstate.continuity_warning = (
-                f"检测到【{self._bucket_label(bucket)}】滑太快出现断层，请往回微滚半行接上；"
-                "接上前暂不触发核销误删。"
-            )
-            if not was_broken:
-                changed = True
-        else:
-            if was_broken:
-                bstate.continuity_broken = False
-                bstate.continuity_warning = ""
-                bstate.continuity_recovered = True
-                changed = True
+        # ── 毫秒级像素滚动位移追踪（Visual Odometry）：仅对实机 4 线布局启用，彻底杜绝骨架伪相关 ──
+        is_real_layout = str(res.get("layout_mode") or "") == "real_4line"
+        vp_info = _extract_viewport_strip(norm, vt, bucket) if is_real_layout else None
+        scroll_dy = 0.0
+        scroll_ncc = 0.0
+        scroll_mad = 255.0
+        pixel_continuous = False
 
-        # ── 品质降序防呆检测 ──
-        if sort_desc and filter_off and self._detect_frame_mixed_order(cards, self.min_rank):
-            bstate.mixed_order_detected = True
-            bstate.order_warning = (
-                f"检测到【{self._bucket_label(bucket)}】金卡与红/彩混排，请先点【品质排序(降序)】再滑（当前仅增量不核销）。"
-            )
-            changed = True
+        with self._lock:
+            prev_active_tab = self.active_tab
+            tab_switched = bool(prev_active_tab is not None and prev_active_tab != bucket)
+            if tab_switched and prev_active_tab in self.buckets:
+                # 离开已扫完亮绿的旧桶时自动锁绿，防止后续误点切回被游戏重置回顶部的新帧反手打黄
+                if self.is_bucket_authoritative(prev_active_tab):
+                    self.buckets[prev_active_tab].locked_green = True
 
-        bstate.frames_seen += 1
-        if cur_keys:
-            bstate.last_frame_keys = cur_keys
+            self.active_view = vt
+            self.active_tab = bucket
+            bstate = self.buckets[bucket]
 
-        if vt == "formation_train_note_select_view":
-            bstate.saw_from_formation = True
-        if vt == "friend_main_view_v2":
-            bstate.incremental_only_sources = True
-
-        # ── 纯新手首屏兜底：若第 1 帧就已经露出金/低阶卡，说明彩+红不足一屏，顺手收下首屏 5 阶金卡 ──
-        has_gold_or_lower = any(1 <= int(c.get("rank") or 0) < self.min_rank for c in cards)
-        if bstate.frames_seen == 1 and self.include_gold_for_newbie and has_gold_or_lower:
-            bstate.newbie_gold_mode = True
-
-        # ── 彩+红过滤（新手首屏模式额外收 5 阶金卡） ──
-        for c in cards:
-            rk = int(c.get("rank") or 0)
-            keep = (
-                rk >= self.min_rank
-                or rk <= 0
-                or (bstate.newbie_gold_mode and rk == 5)
-            )
-            if keep and self._merge_card_into_bucket(bstate, c):
+            # 跨 Tab 重进保护（实机切走再切回同一 Tab 时，游戏会自动把列表重置回最顶部）：
+            # 1) 若目标桶已扫完亮绿（locked_green 或 authoritative），锁住既有绿灯成果不再破坏连通性；
+            # 2) 若目标桶此前只拍到半拉子未完成（frames_seen > 0 且未亮绿），自动清空旧残帧从顶部干净起跑，彻底杜绝「已在顶部却报断层死锁」！
+            if bstate.locked_green or (tab_switched and self.is_bucket_authoritative(bucket)):
+                bstate.locked_green = True
+                snap_locked = self.status_snapshot()
+                return {
+                    "processed": True,
+                    "changed": bool(tab_switched),
+                    "valid": True,
+                    "view_type": vt,
+                    "bucket": bucket,
+                    "bucket_locked_green": True,
+                    "continuity_broken": False,
+                    "continuity_warning": "",
+                    "continuity_recovered": False,
+                    "mixed_order_detected": False,
+                    "order_warning": "",
+                    "scroll_dy": 0.0,
+                    "scroll_ncc": 0.0,
+                    "pixel_continuous": False,
+                    "frame_result": res,
+                    "status": snap_locked,
+                }
+            if tab_switched and bstate.frames_seen > 0 and not self.is_bucket_authoritative(bucket):
+                bstate.reset()
+                prefix = f"{bucket}:"
+                self._ocr_submitted_fps = {t for t in self._ocr_submitted_fps if not t.startswith(prefix)}
+                self._stat_ocr_submitted_keys = {t for t in self._stat_ocr_submitted_keys if not t.startswith(prefix)}
                 changed = True
 
-        if res.get("reached_gold_boundary") or res.get("reached_low_score_cutoff"):
-            bstate.reached_cutoff = True
-            bstate.gold_boundary_seen = True
-            changed = True
-        if at_list_bottom:
-            bstate.at_list_bottom = True
-            changed = True
+            bstate.unmatched_slots_total += int(res.get("unmatched_slots") or 0)
 
-        cap = int(res.get("full_screen_capacity") or 0)
-        # 仅借用桶在首帧一屏不满且未滚动时允许记录 single_screen_complete；
-        # own 桶严格要求滑到金卡边界或明确触底，严禁仅因单帧缺卡绕过核销门禁！
-        if (
-            bucket in ("friend", "guild")
-            and bstate.frames_seen == 1
-            and cap > 0
-            and 0 < len(cards) < cap
-            and vt == "formation_train_note_select_view"
-        ):
-            bstate.single_screen_complete = True
+            cards = self._canonicalize_borrow_cards(bstate, res.get("cards") or [])
+            # 区分「目标高阶卡（彩+红，或新手首屏金）」与「纯边界低阶卡（<=5阶）」：
+            # 仅让有效目标卡参与连通分量维护，彻底杜绝滑到最底纯紫/金卡区或未入库低阶卡漂移时
+            # 劈出永无法桥接的幽灵孤立块把高阶池死锁在断层！
+            # （特例：若还没见过金卡边界、画面又毫无重叠地突然全变成低阶卡，仍记断层防止跳漏整段红卡）
+            cur_all_keys = {_card_session_key(bucket, c) for c in cards}
+            cur_keep_keys = {
+                _card_session_key(bucket, c)
+                for c in cards
+                if not c.get("is_stranger_assist")
+                and (
+                    int(c.get("rank") or 0) >= self.min_rank
+                    or int(c.get("rank") or 0) <= 0
+                    or (bstate.newbie_gold_mode and int(c.get("rank") or 0) == 5)
+                )
+            }
+            prev_keys = set(bstate.last_frame_keys)
+            has_card_overlap = bool(prev_keys and cur_all_keys and (prev_keys & cur_all_keys))
+
+            if vp_info is not None:
+                cur_strip, px_per_row, max_cont_dy = vp_info
+                if (
+                    bstate.last_viewport_strip is not None
+                    and bstate.last_viewport_view == vt
+                    and bstate.frames_seen > 0
+                ):
+                    scroll_dy, scroll_ncc, scroll_mad = _estimate_viewport_scroll_dy_ncc(
+                        bstate.last_viewport_strip,
+                        cur_strip,
+                        px_per_row_1080=px_per_row,
+                    )
+                    # 四重防伪铁锁：
+                    # ① RGB_NCC >= 0.82 且 RGB_MAD <= 15.0（实机同块像素滚屏 ~0.88~0.99 / MAD<10；跨屏骨架撞车 ~0.65 / MAD>25）；
+                    # ② 位移在视口真实重叠范围内 (|dy| <= max_cont_dy)；
+                    # ③ 若完整卡片零重叠，必须存在真实滚动位移 (|dy| >= 60px)，杜绝 dy≈0 原地换页伪桥接！
+                    if (
+                        scroll_ncc >= 0.82
+                        and scroll_mad <= 15.0
+                        and abs(scroll_dy) <= max_cont_dy
+                        and (has_card_overlap or abs(scroll_dy) >= 60.0)
+                    ):
+                        pixel_continuous = True
+                bstate.last_viewport_strip = cur_strip
+                bstate.last_viewport_view = vt
+                bstate.last_scroll_dy = scroll_dy
+                bstate.last_scroll_ncc = scroll_ncc
+
+            # 决定本帧用于维护连通分量的 key 集合：
+            # - 有高阶目标卡时，仅用高阶目标卡（若本帧全为已进入纯低阶边界区的卡，像素连续或已过边界则不再劈新块）
+            if cur_keep_keys:
+                cur_keys = cur_keep_keys
+            elif bstate.gold_boundary_seen or pixel_continuous or has_card_overlap:
+                cur_keys = set()
+            else:
+                cur_keys = cur_all_keys
+
+            # ── 防误杀铁律 ①：物理像素位移追踪 + 卡片重叠连通分量（彻底消除好友/协会 4 个 4 个滑假断层） ──
+            was_broken = bstate.continuity_broken
+            if bstate.frames_seen > 0 and prev_keys and cur_all_keys and cur_all_keys != prev_keys:
+                # 已发生有效滚屏（显然不止一屏），必须立刻清除首帧 single_screen_complete，防止半途退出误核销！
+                bstate.single_screen_complete = False
+            if cur_keys:
+                cluster_keys = (cur_keys | prev_keys) if (pixel_continuous and prev_keys) else cur_keys
+                is_broken = self._update_clusters(bstate, cluster_keys)
+            else:
+                is_broken = bstate.continuity_broken
+            if is_broken:
+                bstate.continuity_broken = True
+                bstate.continuity_recovered = False
+                gap_hint = self._describe_continuity_gap(bstate, cards)
+                if gap_hint:
+                    bstate.continuity_warning = (
+                        f"检测到【{self._bucket_label(bucket)}】在 {gap_hint} 之间滑太快出现断层，"
+                        "请滚回这两张卡之间微滚桥接；接上前暂不触发核销误删。"
+                    )
+                else:
+                    bstate.continuity_warning = (
+                        f"检测到【{self._bucket_label(bucket)}】滑太快出现断层，请往回微滚半行接上；"
+                        "接上前暂不触发核销误删。"
+                    )
+                if not was_broken:
+                    changed = True
+            else:
+                if was_broken:
+                    bstate.continuity_broken = False
+                    bstate.continuity_warning = ""
+                    bstate.continuity_recovered = True
+                    changed = True
+
+            # ── 品质降序防呆检测（支持多帧确认 + 切回品质排序后自动自愈） ──
+            frame_mixed = bool(sort_desc and filter_off and self._detect_frame_mixed_order(cards, self.min_rank))
+            bstate.last_frame_had_mixed = frame_mixed
+            if frame_mixed:
+                bstate.mixed_order_streak += 1
+                bstate.clean_order_streak = 0
+                if bstate.mixed_order_streak >= self.mixed_order_confirm_frames:
+                    if not bstate.mixed_order_detected:
+                        changed = True
+                    bstate.mixed_order_detected = True
+                    bstate.order_warning = (
+                        f"检测到【{self._bucket_label(bucket)}】金卡与红/彩混排，请先点【品质排序(降序)】再滑（当前仅增量不核销）。"
+                    )
+            else:
+                bstate.mixed_order_streak = 0
+                if cards:
+                    bstate.clean_order_streak += 1
+                    if (
+                        bstate.mixed_order_detected
+                        and self.mixed_order_confirm_frames >= 2
+                        and bstate.clean_order_streak >= self.mixed_order_confirm_frames
+                    ):
+                        bstate.mixed_order_detected = False
+                        bstate.order_warning = ""
+                        changed = True
+
+            bstate.frames_seen += 1
+            if cur_keys:
+                bstate.last_frame_keys = cur_keys
+            bstate.last_frame_cards = [_clean_card_for_store(c) for c in cards]
+
+            if vt == "formation_train_note_select_view":
+                bstate.saw_from_formation = True
+            if vt == "friend_main_view_v2":
+                bstate.incremental_only_sources = True
+
+            # ── 边界检测多帧防抖：单帧滚屏残影闪现不提前终止，需连续确认或停稳帧确认 ──
+            frame_boundary = bool(res.get("reached_gold_boundary") or res.get("reached_low_score_cutoff"))
+            bstate.last_frame_had_boundary = frame_boundary
+            if frame_boundary:
+                bstate.boundary_streak += 1
+                if bstate.boundary_streak >= self.boundary_confirm_frames:
+                    if not bstate.gold_boundary_seen:
+                        changed = True
+                    bstate.reached_cutoff = True
+                    bstate.gold_boundary_seen = True
+            else:
+                if not bstate.gold_boundary_seen:
+                    bstate.boundary_streak = 0
+
+            # ── 纯新手首屏兜底：若第 1 帧就稳定露出金/低阶卡，说明彩+红不足一屏，顺手收下首屏 5 阶金卡 ──
+            has_gold_or_lower = any(1 <= int(c.get("rank") or 0) < self.min_rank for c in cards)
+            if (
+                self.include_gold_for_newbie
+                and has_gold_or_lower
+                and (
+                    (self.boundary_confirm_frames <= 1 and bstate.frames_seen == 1)
+                    or (self.boundary_confirm_frames > 1 and bstate.frames_seen <= 2 and bstate.gold_boundary_seen)
+                )
+            ):
+                bstate.newbie_gold_mode = True
+
+            # ── 彩+红过滤（新手首屏模式额外收 5 阶金卡；运动门禁过滤真残影，绝不误杀静态清晰真卡） ──
+            motion_px = abs(scroll_dy) if (pixel_continuous and scroll_ncc >= 0.78) else 0.0
+            next_pending: dict[str, dict] = {}
+            async_ocr_jobs: list[tuple[str, dict]] = []
+            for c in cards:
+                if c.get("is_stranger_assist"):
+                    bstate.stranger_keys_skipped.add(_card_session_key(bucket, c))
+                    continue
+                rk = int(c.get("rank") or 0)
+                keep = (
+                    rk >= self.min_rank
+                    or rk <= 0
+                    or (bstate.newbie_gold_mode and rk == 5)
+                )
+                if not keep:
+                    continue
+                ckey = _card_session_key(bucket, c)
+                if (
+                    self.debounce_ghost_cards
+                    and ckey not in bstate.cards
+                    and ckey not in bstate.pending_cards
+                    and self._is_suspicious_single_frame_card(c, motion_px=motion_px)
+                ):
+                    next_pending[ckey] = _clean_card_for_store(c)
+                    if c.get("_nick_crop") is not None or c.get("_stat_crops") is not None:
+                        async_ocr_jobs.append((ckey, c))
+                    continue
+                if self._merge_card_into_bucket(bstate, c):
+                    changed = True
+                if c.get("_nick_crop") is not None or c.get("_stat_crops") is not None:
+                    async_ocr_jobs.append((ckey, c))
+            bstate.pending_cards = next_pending
+
+            if at_list_bottom:
+                bstate.at_list_bottom = True
+                changed = True
+            else:
+                frame_bottom = bool(res.get("frame_at_bottom"))
+                bstate.last_frame_had_bottom = frame_bottom
+                if frame_bottom and not bstate.continuity_broken and not bstate.mixed_order_detected:
+                    bstate.bottom_streak += 1
+                    if bstate.bottom_streak >= self.boundary_confirm_frames:
+                        if not bstate.at_list_bottom:
+                            changed = True
+                        bstate.at_list_bottom = True
+                elif not bstate.at_list_bottom:
+                    bstate.bottom_streak = 0
+
+            cap = int(res.get("full_screen_capacity") or 0)
+            clipped_cnt = int(res.get("clipped_slots") or 0)
+            unmatched_cnt = int(res.get("unmatched_slots") or 0)
+            # 仅借用桶在首帧一屏不满、未滚动且上下无残卡/无漏槽时允许记录 single_screen_complete；
+            # own 桶严格要求滑到金卡边界或明确触底，严禁仅因单帧缺卡或半行裁剪绕过核销门禁！
+            if (
+                bucket in ("friend", "guild")
+                and bstate.frames_seen == 1
+                and cap > 0
+                and 0 < len(cards) < cap
+                and clipped_cnt == 0
+                and unmatched_cnt == 0
+                and vt == "formation_train_note_select_view"
+            ):
+                bstate.single_screen_complete = True
+
+            cont_broken = bstate.continuity_broken
+            cont_warn = bstate.continuity_warning
+            cont_rec = bstate.continuity_recovered
+            mix_det = bstate.mixed_order_detected
+            ord_warn = bstate.order_warning
+            snap = self.status_snapshot()
+
+        # 投递慢轨异步 OCR（锁外入队，零阻塞主循环）
+        for ckey, c_raw in async_ocr_jobs:
+            self._enqueue_async_ocr(bucket, ckey, c_raw)
 
         return {
             "processed": True,
@@ -3155,18 +4994,53 @@ class NoteVisualScanSession:
             "valid": True,
             "view_type": vt,
             "bucket": bucket,
-            "continuity_broken": bstate.continuity_broken,
-            "continuity_warning": bstate.continuity_warning,
-            "continuity_recovered": bstate.continuity_recovered,
-            "mixed_order_detected": bstate.mixed_order_detected,
-            "order_warning": bstate.order_warning,
+            "continuity_broken": cont_broken,
+            "continuity_warning": cont_warn,
+            "continuity_recovered": cont_rec,
+            "mixed_order_detected": mix_det,
+            "order_warning": ord_warn,
+            "scroll_dy": scroll_dy,
+            "scroll_ncc": scroll_ncc,
+            "pixel_continuous": pixel_continuous,
             "frame_result": res,
-            "status": self.status_snapshot(),
+            "status": snap,
         }
 
     @staticmethod
     def _bucket_label(bucket: str) -> str:
         return {"own": "我的", "friend": "好友", "guild": "协会"}.get(bucket, bucket)
+
+    @staticmethod
+    def _describe_continuity_gap(bstate: _BucketState, cur_cards: list[dict]) -> str:
+        """定位连续性断层的具体两张分界卡（如「白神 655」↔「希雅 629」），方便玩家一眼知道滚回哪儿桥接。"""
+        if len(bstate.card_clusters) < 2:
+            return ""
+        lookup: dict[str, dict] = {}
+        lookup.update(bstate.pending_cards)
+        lookup.update(bstate.cards)
+        for c in cur_cards or []:
+            lookup[_card_session_key(bstate.name, c)] = c
+
+        spans: list[tuple[tuple[int, int], str, tuple[int, int], str]] = []
+        for cl in bstate.card_clusters:
+            cl_cards = [lookup[k] for k in cl if k in lookup]
+            if not cl_cards:
+                continue
+            cl_cards.sort(key=lambda x: (int(x.get("rank") or 0), int(x.get("score") or 0)), reverse=True)
+            hi = cl_cards[0]
+            lo = cl_cards[-1]
+            hi_lbl = f"「{hi.get('actor_name') or hi.get('actor_id')} {int(hi.get('score') or 0)}」"
+            lo_lbl = f"「{lo.get('actor_name') or lo.get('actor_id')} {int(lo.get('score') or 0)}」"
+            spans.append((
+                (int(hi.get("rank") or 0), int(hi.get("score") or 0)),
+                hi_lbl,
+                (int(lo.get("rank") or 0), int(lo.get("score") or 0)),
+                lo_lbl,
+            ))
+        if len(spans) < 2:
+            return ""
+        spans.sort(key=lambda x: x[0], reverse=True)
+        return f"{spans[0][3]} ↔ {spans[1][1]}"
 
     def is_bucket_authoritative(self, bucket: str) -> bool:
         """
@@ -3205,84 +5079,99 @@ class NoteVisualScanSession:
 
     def get_three_lights_status(self) -> dict:
         """返回 `[我的 / 好友 / 协会]` 三颗独立状态灯（绿/黄/灰）摘要。"""
-        lights: dict[str, dict] = {}
-        for bname in ("own", "friend", "guild"):
-            bs = self.buckets[bname]
-            auth = self.is_bucket_authoritative(bname)
-            tc = bs.tier_counts()
-            if auth:
-                light = "green"
-                state_text = "已扫完(彩+红)" if not bs.newbie_gold_mode else "已扫完(含首屏金)"
-            elif bs.mixed_order_detected:
-                light = "yellow"
-                state_text = "请切品质排序"
-            elif bs.continuity_broken:
-                light = "yellow"
-                state_text = "断层·往回微滚"
-            elif bname == "own" and bs.saw_from_formation and not self.cur_main_actor_id and bs.cards:
-                light = "yellow"
-                state_text = "缺主练角色ID(仅增量)"
-            elif bs.cards:
-                light = "yellow"
-                state_text = "跟拍中"
-            else:
-                light = "gray"
-                state_text = "未扫描"
-            lights[bname] = {
-                "bucket": bname,
-                "label": self._bucket_label(bname),
-                "light": light,
-                "state_text": state_text,
-                "count": len(bs.cards),
+        with self._lock:
+            lights: dict[str, dict] = {}
+            for bname in ("own", "friend", "guild"):
+                bs = self.buckets[bname]
+                auth = self.is_bucket_authoritative(bname)
+                tc = bs.tier_counts()
+                if auth:
+                    light = "green"
+                    state_text = "已扫完(彩+红)" if not bs.newbie_gold_mode else "已扫完(含首屏金)"
+                elif bs.mixed_order_detected:
+                    light = "yellow"
+                    state_text = "请切品质排序"
+                elif bs.continuity_broken:
+                    light = "yellow"
+                    state_text = "断层·往回微滚"
+                elif bname == "own" and bs.saw_from_formation and not self.cur_main_actor_id and bs.cards:
+                    light = "yellow"
+                    state_text = "缺主练角色ID(仅增量)"
+                elif bs.cards:
+                    light = "yellow"
+                    state_text = "跟拍中"
+                else:
+                    light = "gray"
+                    state_text = "未扫描"
+                lights[bname] = {
+                    "bucket": bname,
+                    "label": self._bucket_label(bname),
+                    "light": light,
+                    "state_text": state_text,
+                    "count": len(bs.cards),
+                    "rainbow_count": tc["rainbow"],
+                    "red_count": tc["red"],
+                    "gold_count": tc["gold"],
+                    "frames_seen": bs.frames_seen,
+                    "authoritative_sweep": auth,
+                    "gold_boundary_seen": bs.gold_boundary_seen,
+                    "newbie_gold_mode": bs.newbie_gold_mode,
+                    "continuity_broken": bs.continuity_broken,
+                    "continuity_warning": bs.continuity_warning,
+                    "continuity_recovered": bs.continuity_recovered,
+                    "mixed_order_detected": bs.mixed_order_detected,
+                    "order_warning": bs.order_warning,
+                    "unmatched_slots": bs.unmatched_slots_total,
+                    "stranger_skipped_count": len(bs.stranger_keys_skipped),
+                    "committed": bs.committed,
+                }
+            return lights
+
+    def total_tier_counts(self) -> dict[str, int]:
+        with self._lock:
+            out = {"rainbow": 0, "red": 0, "gold": 0, "other": 0}
+            for bs in self.buckets.values():
+                tc = bs.tier_counts()
+                for k in out:
+                    out[k] += tc[k]
+            return out
+
+    def snapshot_bucket_cards(self, bucket: str) -> list[dict]:
+        """线程安全地返回指定桶内所有卡片浅拷贝列表（剥离私有字段，供 Dashboard 状态轮询并发读取）。"""
+        with self._lock:
+            bs = self.buckets.get(bucket)
+            if bs is None:
+                return []
+            return [_clean_card_for_store(c) for c in bs.cards.values()]
+
+    def status_snapshot(self) -> dict:
+        with self._lock:
+            tc = self.total_tier_counts()
+            order_warn = ""
+            for bs in self.buckets.values():
+                if bs.order_warning:
+                    order_warn = bs.order_warning
+                    break
+            return {
+                "active_view": self.active_view,
+                "active_tab": self.active_tab,
+                "cur_main_actor_id": self.cur_main_actor_id,
+                "min_rank": self.min_rank,
+                "frames_processed": self.frames_processed,
+                "frames_skipped": self.frames_skipped,
+                "continuity_broken": self.continuity_broken,
+                "mixed_order_detected": self.mixed_order_detected,
+                "order_warning": order_warn,
+                "detail_updates_count": len(self.detail_updates),
+                "three_lights": self.get_three_lights_status(),
+                "counts": {k: len(v.cards) for k, v in self.buckets.items()},
+                "tier_counts": tc,
                 "rainbow_count": tc["rainbow"],
                 "red_count": tc["red"],
                 "gold_count": tc["gold"],
-                "frames_seen": bs.frames_seen,
-                "authoritative_sweep": auth,
-                "gold_boundary_seen": bs.gold_boundary_seen,
-                "newbie_gold_mode": bs.newbie_gold_mode,
-                "continuity_broken": bs.continuity_broken,
-                "continuity_warning": bs.continuity_warning,
-                "continuity_recovered": bs.continuity_recovered,
-                "mixed_order_detected": bs.mixed_order_detected,
-                "order_warning": bs.order_warning,
-                "committed": bs.committed,
+                "pending_ocr_count": int(self._ocr_queue.unfinished_tasks) if self.async_ocr else 0,
+                "unmatched_slots_total": sum(int(v.unmatched_slots_total) for v in self.buckets.values()),
             }
-        return lights
-
-    def total_tier_counts(self) -> dict[str, int]:
-        out = {"rainbow": 0, "red": 0, "gold": 0, "other": 0}
-        for bs in self.buckets.values():
-            tc = bs.tier_counts()
-            for k in out:
-                out[k] += tc[k]
-        return out
-
-    def status_snapshot(self) -> dict:
-        tc = self.total_tier_counts()
-        order_warn = ""
-        for bs in self.buckets.values():
-            if bs.order_warning:
-                order_warn = bs.order_warning
-                break
-        return {
-            "active_view": self.active_view,
-            "active_tab": self.active_tab,
-            "cur_main_actor_id": self.cur_main_actor_id,
-            "min_rank": self.min_rank,
-            "frames_processed": self.frames_processed,
-            "frames_skipped": self.frames_skipped,
-            "continuity_broken": self.continuity_broken,
-            "mixed_order_detected": self.mixed_order_detected,
-            "order_warning": order_warn,
-            "detail_updates_count": len(self.detail_updates),
-            "three_lights": self.get_three_lights_status(),
-            "counts": {k: len(v.cards) for k, v in self.buckets.items()},
-            "tier_counts": tc,
-            "rainbow_count": tc["rainbow"],
-            "red_count": tc["red"],
-            "gold_count": tc["gold"],
-        }
 
     def commit_to_pool(
         self,
@@ -3293,6 +5182,7 @@ class NoteVisualScanSession:
     ) -> dict:
         """
         将各桶跟拍结果与详情弹窗词条按三层真值融合规则独立提交至 `note_advisor.merge_visual_note_scan()`：
+        - 提交前自动排空后台异步 OCR 队列，保障好友/协会真名完整落盘；
         - 严格独立提交 own / friend / guild 桶（铁律 ③）；
         - 在开局选笔记页扫到的 own 桶自动传入 `exempt_actor_ids=[cur_main_actor_id]`（铁律 ②）；
         - 任意断层或混排桶强制 `authoritative_sweep=False`（铁律 ①）；
@@ -3301,66 +5191,70 @@ class NoteVisualScanSession:
         """
         import note_advisor
 
+        # 排空后台慢轨异步 OCR，确保写入前好友/协会真名与全三桶正面属性/上限完整回填落盘
+        self.flush_async_ocr(timeout=10.0)
+
         target_buckets = list(buckets) if buckets is not None else ["own", "friend", "guild"]
         use_date = sweep_date or self.sweep_date
         per_bucket_res: dict[str, dict] = {}
         any_committed = False
 
-        for bname in target_buckets:
-            bstate = self.buckets.get(bname)
-            if bstate is None:
-                continue
-            cards = list(bstate.cards.values())
-            dets = list(self.detail_updates) if bname == "own" else []
-            if not cards and not dets:
-                continue
+        with self._lock:
+            for bname in target_buckets:
+                bstate = self.buckets.get(bname)
+                if bstate is None:
+                    continue
+                cards = [_clean_card_for_store(c) for c in bstate.cards.values()]
+                dets = list(self.detail_updates) if bname == "own" else []
+                if not cards and not dets:
+                    continue
 
-            auth = self.is_bucket_authoritative(bname)
-            exempt_ids: list[int] = []
-            # 防误杀铁律 ②：开局选笔记会自动隐藏主练角色自己的笔记，核销时铁律豁免！
-            if bname == "own" and bstate.saw_from_formation and self.cur_main_actor_id:
-                exempt_ids = [int(self.cur_main_actor_id)]
+                auth = self.is_bucket_authoritative(bname)
+                exempt_ids: list[int] = []
+                # 防误杀铁律 ②：开局选笔记会自动隐藏主练角色自己的笔记，核销时铁律豁免！
+                if bname == "own" and bstate.saw_from_formation and self.cur_main_actor_id:
+                    exempt_ids = [int(self.cur_main_actor_id)]
 
-            res = note_advisor.merge_visual_note_scan(
-                cards,
-                bucket=bname,
-                detail_updates=dets,
-                authoritative_sweep=auth,
-                continuity_broken=bool(bstate.continuity_broken or bstate.mixed_order_detected),
-                exempt_actor_ids=exempt_ids,
-                low_score_cutoff=LOW_SCORE_CUTOFF,
-                min_sweep_rank=self.min_rank,
-                sweep_date=use_date,
-                pool_file=pool_file,
-            )
-            per_bucket_res[bname] = res
-            if res.get("ok"):
-                any_committed = True
-                if auth:
-                    bstate.committed = True
+                res = note_advisor.merge_visual_note_scan(
+                    cards,
+                    bucket=bname,
+                    detail_updates=dets,
+                    authoritative_sweep=auth,
+                    continuity_broken=bool(bstate.continuity_broken or bstate.mixed_order_detected),
+                    exempt_actor_ids=exempt_ids,
+                    low_score_cutoff=LOW_SCORE_CUTOFF,
+                    min_sweep_rank=self.min_rank,
+                    sweep_date=use_date,
+                    pool_file=pool_file,
+                )
+                per_bucket_res[bname] = res
+                if res.get("ok"):
+                    any_committed = True
+                    if auth:
+                        bstate.committed = True
 
-        # 若仅有详情弹窗更新且 own 未在目标桶中，仍融合详情
-        if self.detail_updates and "own" not in per_bucket_res:
-            res_det = note_advisor.merge_visual_note_scan(
-                [],
-                bucket="own",
-                detail_updates=list(self.detail_updates),
-                authoritative_sweep=False,
-                continuity_broken=False,
-                min_sweep_rank=self.min_rank,
-                sweep_date=use_date,
-                pool_file=pool_file,
-            )
-            per_bucket_res["detail"] = res_det
-            if res_det.get("ok"):
-                any_committed = True
+            # 若仅有详情弹窗更新且 own 未在目标桶中，仍融合详情
+            if self.detail_updates and "own" not in per_bucket_res:
+                res_det = note_advisor.merge_visual_note_scan(
+                    [],
+                    bucket="own",
+                    detail_updates=list(self.detail_updates),
+                    authoritative_sweep=False,
+                    continuity_broken=False,
+                    min_sweep_rank=self.min_rank,
+                    sweep_date=use_date,
+                    pool_file=pool_file,
+                )
+                per_bucket_res["detail"] = res_det
+                if res_det.get("ok"):
+                    any_committed = True
 
-        return {
-            "ok": any_committed,
-            "buckets": per_bucket_res,
-            "three_lights": self.get_three_lights_status(),
-            "tier_counts": self.total_tier_counts(),
-        }
+            return {
+                "ok": any_committed,
+                "buckets": per_bucket_res,
+                "three_lights": self.get_three_lights_status(),
+                "tier_counts": self.total_tier_counts(),
+            }
 
 
 def scan_single_note_image_and_commit(
@@ -3519,6 +5413,10 @@ def run_live_note_scan_cli(
     sess = NoteVisualScanSession(
         cur_main_actor_id=cur_main_actor_id,
         known_friends=known_friends,
+        boundary_confirm_frames=2,
+        mixed_order_confirm_frames=2,
+        debounce_ghost_cards=True,
+        async_ocr=True,
     )
     poll = max(0.10, min(2.0, float(interval_sec or 0.15)))
     deadline = time.time() + max(15.0, float(max_duration_sec or 150.0))
@@ -3613,7 +5511,9 @@ def run_live_note_scan_cli(
         if commit and has_data:
             merge_res = sess.commit_to_pool(pool_file=pool_file)
         elif has_data:
+            sess.flush_async_ocr(timeout=5.0)
             merge_res = {"ok": True, "dry_run": True}
+        sess.close()
 
         done_phase = "done" if has_data else "idle"
         hud_badges.publish_live_scan_hud_state(

@@ -83,8 +83,8 @@ def _atomic_write_json(path: str, payload: Any) -> None:
 
 
 def load_equip_overrides() -> dict:
-    """读取用户本地手动器材纠偏配置 config/equip_overrides.json。"""
-    default = {"owned_overrides": {}, "excluded_cfg_ids": []}
+    """读取用户本地手动器材纠偏配置 config/equip_overrides.json（保留云同步 _lww_meta 墓碑）。"""
+    default: dict = {"owned_overrides": {}, "excluded_cfg_ids": []}
     if not os.path.isfile(EQUIP_OVERRIDES_FILE):
         return default
     try:
@@ -99,20 +99,29 @@ def load_equip_overrides() -> dict:
                 ks = str(k).strip()
                 if not ks.isdigit() or not isinstance(v, dict):
                     continue
-                owned_clean[ks] = {
+                item = {
                     "cfg_id": int(ks),
                     "level": max(1, min(50, int(v.get("level", 50) or 50))),
                     "break_level": max(0, min(4, int(v.get("break_level", 4) if v.get("break_level") is not None else 4))),
                     "awake_level": max(0, min(3, int(v.get("awake_level", 0) or 0))),
                     "updated_at": str(v.get("updated_at") or ""),
                 }
+                if v.get("_updated_at") is not None:
+                    item["_updated_at"] = v["_updated_at"]
+                owned_clean[ks] = item
         excl_raw = raw.get("excluded_cfg_ids")
         excl_clean = sorted({
             str(x).strip()
             for x in (excl_raw if isinstance(excl_raw, list) else [])
             if str(x).strip().isdigit() and str(x).strip() not in owned_clean
         }, key=int)
-        return {"owned_overrides": owned_clean, "excluded_cfg_ids": excl_clean}
+        out: dict = {"owned_overrides": owned_clean, "excluded_cfg_ids": excl_clean}
+        if isinstance(raw.get("_lww_meta"), dict):
+            out["_lww_meta"] = {
+                str(mk): (dict(mv) if isinstance(mv, dict) else mv)
+                for mk, mv in raw["_lww_meta"].items()
+            }
+        return out
     except Exception:
         return default
 
@@ -148,6 +157,8 @@ def set_equip_override(
         ov = load_equip_overrides()
         owned_map = dict(ov["owned_overrides"])
         excl_set = set(ov["excluded_cfg_ids"])
+        lww_meta = dict(ov.get("_lww_meta") or {}) if isinstance(ov.get("_lww_meta"), dict) else {}
+        now_ts = round(time.time(), 3)
         if owned:
             excl_set.discard(cfg_str)
             owned_map[cfg_str] = {
@@ -156,13 +167,17 @@ def set_equip_override(
                 "break_level": br,
                 "awake_level": aw,
                 "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "_updated_at": now_ts,
             }
+            lww_meta[cfg_str] = {"mode": "owned", "_updated_at": now_ts, "_deleted": False}
         else:
             owned_map.pop(cfg_str, None)
             excl_set.add(cfg_str)
+            lww_meta[cfg_str] = {"mode": "excluded", "_updated_at": now_ts, "_deleted": False}
         _save_equip_overrides({
             "owned_overrides": owned_map,
             "excluded_cfg_ids": sorted(excl_set, key=int),
+            "_lww_meta": lww_meta,
         })
     return {
         "ok": True,
@@ -175,7 +190,7 @@ def set_equip_override(
 
 
 def clear_equip_override(cfg_id: int | str) -> dict:
-    """清除指定器材的手动纠偏，恢复为日志自动识别结果。"""
+    """清除指定器材的手动纠偏，恢复为日志自动识别结果，并写入云同步清除墓碑。"""
     cfg_str = str(cfg_id).strip()
     if not cfg_str.isdigit():
         return {"ok": False, "error": f"无效器材 ID: {cfg_id}"}
@@ -183,13 +198,19 @@ def clear_equip_override(cfg_id: int | str) -> dict:
         ov = load_equip_overrides()
         owned_map = dict(ov["owned_overrides"])
         excl_set = set(ov["excluded_cfg_ids"])
+        lww_meta = dict(ov.get("_lww_meta") or {}) if isinstance(ov.get("_lww_meta"), dict) else {}
         changed = (cfg_str in owned_map) or (cfg_str in excl_set)
         owned_map.pop(cfg_str, None)
         excl_set.discard(cfg_str)
-        _save_equip_overrides({
+        if changed:
+            lww_meta[cfg_str] = {"mode": "cleared", "_updated_at": round(time.time(), 3), "_deleted": True}
+        payload: dict = {
             "owned_overrides": owned_map,
             "excluded_cfg_ids": sorted(excl_set, key=int),
-        })
+        }
+        if lww_meta:
+            payload["_lww_meta"] = lww_meta
+        _save_equip_overrides(payload)
     return {"ok": True, "cfg_id": int(cfg_str), "cleared": changed}
 
 
@@ -436,6 +457,8 @@ def _scan_single_equip_log(
     dirty_by_key: dict[str, dict] = {}
     has_relevant_data = False
 
+    cur_line_ts = round(float(log_mtime), 3)
+
     def _record_card(aw: int, br: int, cid: int, cfg: int, lv: int) -> None:
         if cid <= 0 or cfg <= 0:
             return
@@ -448,7 +471,10 @@ def _scan_single_equip_log(
                 "level": lv,
                 "break_level": br,
                 "awake_level": aw,
+                "log_seen_at": max(cur_line_ts, float((prev or {}).get("log_seen_at") or 0.0)),
             }
+        elif cur_line_ts > float(prev.get("log_seen_at") or 0.0):
+            prev["log_seen_at"] = cur_line_ts
 
     def _record_dirty(ev_key: str, line_ts: float) -> None:
         nonlocal has_relevant_data
@@ -541,6 +567,8 @@ def _scan_single_equip_log(
 
     with open(lp, "r", encoding="utf-8", errors="ignore") as f:
         for line in f:
+            if line.startswith("[") or line.startswith("\ufeff["):
+                cur_line_ts = round(float(_parse_log_line_ts(line, log_mtime)), 3)
             if pending_borrow_active and not in_sup:
                 pending_borrow_gap += 1
                 if pending_borrow_gap > 15:
@@ -732,10 +760,16 @@ def sync_equip_pool(
         effective_force = bool(force_rescan or auto_migrate)
 
         id_to_name: dict[int, str] = {}
+        id_to_rarity: dict[int, str] = {}
         for k, eq in (guide_db.get("equipments") or {}).items():
             if isinstance(eq, dict):
                 eid = int(eq.get("id") or k)
                 id_to_name[eid] = str(eq.get("name") or f"器材{eid}")
+                id_to_rarity[eid] = str(eq.get("rarity") or "").upper()
+
+        last_sweep_mtime = float(cached.get("last_authoritative_sweep_mtime") or 0.0)
+        if auto_migrate:
+            last_sweep_mtime = 0.0
 
         confirmed_own_cids: set[int] = set()
         confirmed_borrow_cids: set[int] = set()
@@ -780,12 +814,15 @@ def sync_equip_pool(
                     except Exception:
                         pass
 
-        # 保留既有缓存里已确认的 card_id（若为 schema v2 下的 force_rescan，仍保留纯视觉扫入的未上场 SSR）
+        # 保留既有缓存里已确认的 card_id（若为 schema v2 下的 force_rescan 且已有权威视觉盘点，保留视觉在库卡防止旧日志复活已核销卡）
         if effective_force:
             owned_resolved = {}
             if not auto_migrate:
                 for k, v in (cached.get("owned_cards") or {}).items():
-                    if isinstance(v, dict) and v.get("source") == "visual_scan":
+                    if isinstance(v, dict) and (
+                        v.get("source") == "visual_scan"
+                        or (last_sweep_mtime > 0.0 and float(v.get("visual_seen_at") or 0.0) > 0.0)
+                    ):
                         owned_resolved[str(k)] = dict(v)
         else:
             owned_resolved = {
@@ -900,12 +937,26 @@ def sync_equip_pool(
                     prev["borrow_friend"] = nick
             elif cid in confirmed_own_cids:
                 prev = owned_resolved.get(cfg_str)
+                card_rarity = id_to_rarity.get(int(info["cfg_id"]), "")
+                log_seen_at = float(info.get("log_seen_at") or 0.0)
+                # 存在性时间水印：若该 SSR 已在更新的完整视觉盘点中被证伪不在库，严禁旧日志复活！
+                if (
+                    prev is None
+                    and last_sweep_mtime > 0.0
+                    and (not card_rarity or card_rarity == "SSR")
+                    and log_seen_at > 0.0
+                    and log_seen_at <= last_sweep_mtime
+                ):
+                    continue
                 prev_src = str((prev or {}).get("source") or "")
-                # 日志真实 card_id 永远升格覆盖视觉占位条目（source=="visual_scan"），并保留更高的等级/破觉
+                # 日志真实 card_id 永远升格覆盖视觉占位条目（source=="visual_scan"），若视觉曾漏读等级(level_verified=False)则以日志真值为准
                 if not prev or prev_src == "visual_scan":
                     merged_entry = dict(info)
                     if prev:
-                        merged_entry["level"] = max(int(merged_entry.get("level") or 0), int(prev.get("level") or 0))
+                        if prev.get("level_verified") is False:
+                            merged_entry["level"] = int(info.get("level") or prev.get("level") or 50)
+                        else:
+                            merged_entry["level"] = max(int(merged_entry.get("level") or 0), int(prev.get("level") or 0))
                         merged_entry["break_level"] = max(int(merged_entry.get("break_level") or 0), int(prev.get("break_level") or 0))
                         merged_entry["awake_level"] = max(int(merged_entry.get("awake_level") or 0), int(prev.get("awake_level") or 0))
                         if prev.get("visual_seen_at"):
@@ -920,6 +971,8 @@ def sync_equip_pool(
                     if prev.get("visual_seen_at"):
                         merged_entry["visual_seen_at"] = prev["visual_seen_at"]
                     owned_resolved[cfg_str] = merged_entry
+                elif log_seen_at > float(prev.get("log_seen_at") or 0.0):
+                    prev["log_seen_at"] = log_seen_at
             # 两者皆无（极端残缺日志）：不盲目写入 owned_resolved，避免借用卡污染自有池
 
         # 去重并按时间排序保留最近 20 条库存变动脏标事件
@@ -936,7 +989,6 @@ def sync_equip_pool(
             key=lambda x: (float(x.get("mtime") or 0.0), str(x.get("log") or ""), str(x.get("event") or "")),
         )[-20:]
 
-        last_sweep_mtime = float(cached.get("last_authoritative_sweep_mtime") or 0.0)
         freshness = compute_equip_freshness(dirty_sorted, last_sweep_mtime)
         existing_lenders = (
             dict(cached.get("borrow_lenders"))
@@ -959,6 +1011,8 @@ def sync_equip_pool(
             "last_authoritative_sweep_mtime": last_sweep_mtime,
             "freshness": freshness,
         }
+        if isinstance(cached.get("authoritative_sweep_owned_ids"), list) and last_sweep_mtime > 0.0:
+            raw_result["authoritative_sweep_owned_ids"] = list(cached["authoritative_sweep_owned_ids"])
         try:
             _atomic_write_json(EQUIP_POOL_FILE, raw_result)
             _CACHED_DATA = None
@@ -1033,7 +1087,9 @@ def merge_visual_equip_scan(
                 continue
             seen_ssr_cfg_ids.add(cid)
             cfg_str = str(cid)
-            lv = max(1, min(50, int(card.get("level") or 50)))
+            lv_detected = bool(card.get("level_detected", True))
+            raw_lv = int(card.get("level") or 0)
+            lv = max(1, min(50, raw_lv if raw_lv > 0 else 50))
             aw = max(0, min(3, int(card.get("awake_level") or 0)))
             br = max(0, min(4, int(card.get("break_level") or 0)))
             br_verified = bool(card.get("break_verified", False))
@@ -1041,7 +1097,7 @@ def merge_visual_equip_scan(
 
             prev = owned_cards.get(cfg_str)
             if prev is None:
-                owned_cards[cfg_str] = {
+                entry_new: dict = {
                     "card_id": 0,
                     "cfg_id": cid,
                     "name": name,
@@ -1051,11 +1107,16 @@ def merge_visual_equip_scan(
                     "source": "visual_scan",
                     "visual_seen_at": now_ts,
                 }
+                if not lv_detected:
+                    entry_new["level_verified"] = False
+                owned_cards[cfg_str] = entry_new
                 added.append(cid)
             else:
                 changed_item = False
-                if lv > int(prev.get("level") or 0):
+                # 仅当真正识别出画面等级时才更新等级，避免漏读默认 50 锁死已有真实低等级
+                if lv_detected and (prev.get("level_verified") is False or lv > int(prev.get("level") or 0)):
                     prev["level"] = lv
+                    prev.pop("level_verified", None)
                     changed_item = True
                 if aw > int(prev.get("awake_level") or 0):
                     prev["awake_level"] = aw
@@ -1110,6 +1171,7 @@ def merge_visual_equip_scan(
                     owned_cards.pop(cfg_str, None)
                     removed.append(eid)
             raw["last_authoritative_sweep_mtime"] = now_ts
+            raw["authoritative_sweep_owned_ids"] = sorted(str(x) for x in seen_ssr_cfg_ids)
 
         dirty_events = [ev for ev in (raw.get("dirty_events") or []) if isinstance(ev, dict)]
         last_sweep_mtime = float(raw.get("last_authoritative_sweep_mtime") or 0.0)

@@ -790,6 +790,44 @@ class TestP1BCP2Integration(unittest.TestCase):
                 f"{fn_name} 不应将 ctypes 绑定为局部变量",
             )
 
+    def test_dashboard_clear_visual_notes_endpoint(self) -> None:
+        """端到端测试：POST /api/notes/clear-visual 仅清视觉临时笔记且保留日志真值。"""
+        import dashboard_server as ds
+        import note_advisor as na
+
+        with tempfile.TemporaryDirectory() as td:
+            pool_file = os.path.join(td, "note_pool.json")
+            with open(pool_file, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "owned_actors": [1007],
+                        "own_notes": {
+                            "123456": {"note_id": "123456", "actor_id": 1007, "actor_name": "闪堂", "rank": 7, "score": 617, "precision_layer": "log_gt"},
+                            "v_own_err": {"note_id": "v_own_err", "actor_id": 1007, "actor_name": "闪堂", "rank": 6, "score": 310, "precision_layer": "visual_front"},
+                        },
+                        "borrowed_notes": {},
+                        "archived_ids": [],
+                    },
+                    f,
+                    ensure_ascii=False,
+                )
+
+            orig_pool = ds.NOTE_POOL_FILE
+            orig_vcache = na.NOTE_VISUAL_CACHE_FILE
+            ds.NOTE_POOL_FILE = pool_file
+            na.NOTE_VISUAL_CACHE_FILE = os.path.join(td, "note_visual_cache.json")
+            try:
+                engine = ds.DashboardEngine()
+                res = engine.clear_visual_notes(bucket="own")
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["total_removed"], 1)
+                with open(pool_file, "r", encoding="utf-8") as f:
+                    after = json.load(f)
+                self.assertEqual(list(after["own_notes"].keys()), ["123456"])
+            finally:
+                ds.NOTE_POOL_FILE = orig_pool
+                na.NOTE_VISUAL_CACHE_FILE = orig_vcache
+
 
 if __name__ == "__main__":
     unittest.main()
