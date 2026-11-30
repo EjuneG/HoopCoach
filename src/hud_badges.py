@@ -915,10 +915,18 @@ def build_badges_for_mode(
                     "tail": False,
                     "font_scale": 0.92 if wk_shop_txt else 0.88,
                 })
+            note_egg_tr = wk.get("note_egg_alert")
+            ne_tr_prefix = ""
+            if note_egg_tr:
+                ne_tr_short = note_egg_tr.get("short_text") or "🌈扭蛋出笔记继承"
+                ne_tr_color = "#C026D3" if note_egg_tr.get("can_buy") else "#D97706"
+                ne_tr_prefix = f"<span foreground='{ne_tr_color}'>{html.escape(ne_tr_short)}</span>｜"
             if show_train:
-                trough_line = f"{wk.get('day_tag', '周六')}｜{strip_markup_to_clean_text(wk.get('best_compact', ''))}"
+                trough_line = f"{ne_tr_prefix}{wk.get('day_tag', '周六')}｜{strip_markup_to_clean_text(wk.get('best_compact', ''))}"
             elif wk_shop_txt:
-                trough_line = f"商店｜<span foreground='#E03A12'>{html.escape(wk_shop_txt)}</span>"
+                trough_line = f"{ne_tr_prefix}商店｜<span foreground='#E03A12'>{html.escape(wk_shop_txt)}</span>"
+            elif ne_tr_prefix:
+                trough_line = ne_tr_prefix.rstrip("｜")
         else:
             scored = last_turn_scored or []
             train_only = [x for x in scored if 1 <= int(x.get("idx", 0)) <= 6]
@@ -1060,9 +1068,10 @@ def build_badges_for_mode(
         "weekend_park",
         "weekend_restaurant",
     ):
-        if mode not in ("weekend_main", "weekend_map") and not show_weekend:
-            return [], ""
         wk = last_wk_adv
+        note_egg_alert = wk.get("note_egg_alert") if wk else None
+        if mode not in ("weekend_main", "weekend_map") and not show_weekend and not note_egg_alert:
+            return [], ""
         if wk:
             best_ev = float(wk.get("best_ev", 0.0))
             best_act = wk.get("best_act") or (8, 19)
@@ -1083,7 +1092,7 @@ def build_badges_for_mode(
                     "font_scale": 1.0 if wk_shop_txt else 0.90,
                 })
 
-            if mode in ("weekend_main", "weekend_map") and not show_weekend:
+            if mode in ("weekend_main", "weekend_map") and not show_weekend and not note_egg_alert:
                 if specs:
                     shop_msg = wk.get("hud_free_tip") or wk.get("hud_shop_tip") or "右上角商店有可买好货"
                     active_cid = extract_active_char_id(state)
@@ -1150,12 +1159,21 @@ def build_badges_for_mode(
                     bldg_cands.append(("park_outing", lbl_p, pv["total_ev"]))
 
                 bldg_cands.sort(key=lambda x: x[2], reverse=True)
-                if bldg_cands:
+                gasha_badged = False
+                if bldg_cands and show_weekend:
                     top_b_ev = bldg_cands[0][2]
                     for r_i, (b_key, b_lbl, b_ev) in enumerate(bldg_cands[:2]):
                         bc = wm_a.get(b_key)
                         if not bc:
                             continue
+                        if b_key == "street_gashapon":
+                            gasha_badged = True
+                            if note_egg_alert:
+                                b_lbl = (
+                                    "笔记继承彩蛋"
+                                    if note_egg_alert.get("can_buy")
+                                    else f"笔记继承·差{note_egg_alert.get('short_gold', 0)}金"
+                                )
                         if r_i == 0:
                             specs.append({
                                 "left": f"★ EV {b_ev:.0f}",
@@ -1168,7 +1186,7 @@ def build_badges_for_mode(
                             })
                         elif show_sec:
                             diff_b = max(0.0, top_b_ev - b_ev)
-                            if diff_b < 45.0:
+                            if diff_b < 45.0 or (b_key == "street_gashapon" and note_egg_alert):
                                 specs.append({
                                     "left": f"EV {b_ev:.0f}",
                                     "right": b_lbl,
@@ -1178,6 +1196,20 @@ def build_badges_for_mode(
                                     "style": "second",
                                     "tail": True,
                                 })
+                # 任何情况下，只要扭蛋刷出 #82 笔记继承彩蛋，大地图扭蛋机强制挂额外提示角标
+                if note_egg_alert and not gasha_badged:
+                    gc_map = wm_a.get("street_gashapon")
+                    if gc_map:
+                        can_b = bool(note_egg_alert.get("can_buy"))
+                        specs.append({
+                            "left": "彩蛋必看" if can_b else f"需{note_egg_alert.get('price', 120)}金",
+                            "right": "笔记继承" if can_b else f"笔记继承·差{note_egg_alert.get('short_gold', 0)}金",
+                            "rx": gc_map["rx"],
+                            "ry": gc_map["ry"] - 0.068,
+                            "anchor": "bottom_center",
+                            "style": "best" if can_b else "warn",
+                            "tail": True,
+                        })
 
             elif mode == "weekend_gashapon":
                 g_opts = anc.get("gashapon_screen", {}).get("options", {})
@@ -1185,16 +1217,25 @@ def build_badges_for_mode(
                 gold_now = int(state.get("gold", 0))
                 afford = [x for x in g_list if gold_now >= x["price"]]
                 ranked_g = afford + [x for x in g_list if gold_now < x["price"]]
+                shown_g_idxs = set()
                 if ranked_g:
                     top_gev = ranked_g[0]["ev"]
                     for r_i, g_it in enumerate(ranked_g[: (3 if show_sec else 1)]):
                         gc = g_opts.get(str(g_it["idx"]))
                         if not gc:
                             continue
+                        is_note_egg = int(g_it.get("cfg_id", 0)) == 82
+                        if not show_weekend and not is_note_egg:
+                            continue
                         g_top_ry = float(gc.get("top_edge_ry", gc["ry"] - 0.230))
                         can_buy = gold_now >= g_it["price"]
-                        stag = strip_markup_to_clean_text(g_it.get("short_tag", ""))[:12]
+                        stag = (
+                            "笔记继承彩蛋"
+                            if is_note_egg
+                            else strip_markup_to_clean_text(g_it.get("short_tag", ""))[:12]
+                        )
                         if r_i == 0 and can_buy:
+                            shown_g_idxs.add(int(g_it["idx"]))
                             specs.append({
                                 "left": f"★ EV {g_it['ev']:.0f}·净{g_it.get('net_ev', g_it['ev']):.0f}",
                                 "right": stag or "首选扭蛋",
@@ -1204,7 +1245,8 @@ def build_badges_for_mode(
                                 "style": "best",
                                 "tail": True,
                             })
-                        elif not can_buy and (r_i == 0 or show_sec):
+                        elif not can_buy and (r_i == 0 or show_sec or is_note_egg):
+                            shown_g_idxs.add(int(g_it["idx"]))
                             specs.append({
                                 "left": f"需{g_it['price']}金",
                                 "right": stag or "金币不足",
@@ -1215,18 +1257,36 @@ def build_badges_for_mode(
                                 "tail": True,
                                 "font_scale": 0.90,
                             })
-                        elif can_buy and show_sec:
+                        elif can_buy and (show_sec or is_note_egg):
                             diff_g = max(0.0, top_gev - g_it["ev"])
-                            if r_i == 1 or diff_g <= 25.0:
+                            if r_i == 1 or diff_g <= 25.0 or is_note_egg:
+                                shown_g_idxs.add(int(g_it["idx"]))
                                 specs.append({
                                     "left": f"EV {g_it['ev']:.0f}·净{g_it.get('net_ev', g_it['ev']):.0f}",
                                     "right": stag or "备选扭蛋",
                                     "rx": gc["rx"],
                                     "ry": g_top_ry,
                                     "anchor": "bottom_center",
-                                    "style": "second",
+                                    "style": "best" if is_note_egg else "second",
                                     "tail": True,
                                 })
+                # 兜底：若 #82 笔记继承彩蛋因 show_sec=False 排在后面未被绘制，强制单独补挂角标
+                if note_egg_alert:
+                    ne_idx = int(note_egg_alert.get("idx", 0))
+                    if ne_idx and ne_idx not in shown_g_idxs:
+                        gc = g_opts.get(str(ne_idx))
+                        if gc:
+                            g_top_ry = float(gc.get("top_edge_ry", gc["ry"] - 0.230))
+                            can_b = bool(note_egg_alert.get("can_buy"))
+                            specs.append({
+                                "left": f"★ EV {note_egg_alert['ev']:.0f}" if can_b else f"需{note_egg_alert['price']}金",
+                                "right": "笔记继承彩蛋" if can_b else f"笔记继承·差{note_egg_alert['short_gold']}金",
+                                "rx": gc["rx"],
+                                "ry": g_top_ry,
+                                "anchor": "bottom_center",
+                                "style": "best" if can_b else "warn",
+                                "tail": True,
+                            })
 
             elif mode == "weekend_minigame":
                 m_opts = anc.get("minigame_screen", anc.get("gashapon_screen", {})).get("options", {})
@@ -1348,7 +1408,12 @@ def build_badges_for_mode(
 
             day_s = strip_markup_to_clean_text(wk.get("day_tag", "周末")).split("(")[0][:6]
             best_c = strip_markup_to_clean_text(wk.get("best_compact") or "")[:36]
-            trough_line = f"{day_s}｜{best_c}"
+            if note_egg_alert:
+                ne_short = note_egg_alert.get("short_text") or "🌈扭蛋出笔记继承"
+                ne_color = "#C026D3" if note_egg_alert.get("can_buy") else "#D97706"
+                trough_line = f"<span foreground='{ne_color}'>{html.escape(ne_short)}</span>｜{day_s}｜{best_c}"
+            else:
+                trough_line = f"{day_s}｜{best_c}"
 
     elif mode == "skill_choice":
         if not show_skill:

@@ -7480,6 +7480,33 @@ def evaluate_weekend_and_shop(state: dict, strategy: dict):
         lookahead_parts.append(arch["note"])
     lookahead_line = " | ".join(lookahead_parts)
 
+    # 任何情况下，只要当回合扭蛋池刷出 #82『笔记继承』彩蛋，都单独生成最高优先级警报（不受金币/首选/流派限制）
+    note_egg_alert = None
+    note_egg_items = [x for x in scored_gashapon if int(x.get("cfg_id", 0)) == 82]
+    if note_egg_items:
+        ne = note_egg_items[0]
+        ne_price = int(ne.get("price", 120))
+        ne_idx = int(ne.get("idx", 1))
+        ne_can_buy = gold >= ne_price
+        ne_short = max(0, ne_price - gold)
+        if ne_can_buy:
+            ne_text = f"🌈📜 彩蛋警报：扭蛋刷出【笔记继承】(#{ne_idx}·{ne_price}金，务必优先拿！)"
+            ne_short_text = f"🌈扭蛋出笔记继承(#{ne_idx}·{ne_price}金)"
+        else:
+            ne_text = f"🌈📜 彩蛋警报：扭蛋刷出【笔记继承】(#{ne_idx}·需{ne_price}金，当前差{ne_short}金！)"
+            ne_short_text = f"🌈扭蛋出笔记继承(差{ne_short}金)"
+        note_egg_alert = {
+            "idx": ne_idx,
+            "cfg_id": 82,
+            "price": ne_price,
+            "can_buy": ne_can_buy,
+            "short_gold": ne_short,
+            "ev": float(ne.get("ev", 0.0)),
+            "net_ev": float(ne.get("net_ev", 0.0)),
+            "text": ne_text,
+            "short_text": ne_short_text,
+        }
+
     return {
         "ps": ps,
         "ps_max": ps_cap,
@@ -7495,6 +7522,8 @@ def evaluate_weekend_and_shop(state: dict, strategy: dict):
         "hud_lookahead": sched_ctx.get("hud_lookahead", ""),
         "hud_free_tip": hud_free_tip,
         "hud_shop_tip": hud_shop_tip,
+        "note_egg_alert": note_egg_alert,
+        "hud_note_egg_tip": note_egg_alert["text"] if note_egg_alert else "",
         "scored_gashapon": scored_gashapon,
         "scored_minigame": scored_minigame,
         "has_weekend_train": has_weekend_train,
@@ -8214,6 +8243,8 @@ def print_weekend_advice(state: dict, wk: dict, title_prefix: str = "🌴 【周
             for i, t in enumerate(wk["scored_sat_trains"][:3])
         )
         print(f"  🏋️ 周六加训(耗体-80%): {tr_strs}")
+    if wk.get("note_egg_alert"):
+        print(f"  {wk['note_egg_alert']['text']}")
     if wk["scored_gashapon"]:
         g_strs = " | ".join(
             f"{'👑' if i == 0 else ''}{g['short']}" for i, g in enumerate(wk["scored_gashapon"])
@@ -11543,6 +11574,12 @@ class FloatingHUD:
                     )
 
         tip_lines = []
+        note_egg_alert = wk.get("note_egg_alert")
+        if note_egg_alert:
+            ne_fg = "#f472b6" if note_egg_alert.get("can_buy") else "#fb923c"
+            tip_lines.append(
+                f"<span size='small' foreground='{ne_fg}' weight='bold'>{html.escape(note_egg_alert['text'])}</span>"
+            )
         if has_wt and best_act[0] != 0 and wk.get("second_train_item"):
             t2_i = wk["second_train_item"]
             d_t2 = max(0.0, best_ev - float(t2_i.get("route_ev", t2_i["score"])))
@@ -11579,7 +11616,12 @@ class FloatingHUD:
             if has_wt
             else f"<span foreground='#c084fc' weight='bold'>🌴{day_esc}</span>"
         )
-        mini = f"{mini_hdr}  <span foreground='#4ade80' weight='bold'>👑{best_c}</span>"
+        ne_mini = (
+            f"  <span foreground='#f472b6' weight='bold'>{html.escape(note_egg_alert['short_text'])}</span>"
+            if note_egg_alert
+            else ""
+        )
+        mini = f"{mini_hdr}  <span foreground='#4ade80' weight='bold'>👑{best_c}</span>{ne_mini}"
         self.set_markup("\n".join(lines), mini_summary=mini, tip_markup="\n".join(tip_lines), refresh_now=False)
         self.refresh_scene_overlay(state)
 

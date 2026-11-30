@@ -1745,6 +1745,12 @@ class WindowsFloatingHUD:
                     )
 
         tip_lines = []
+        note_egg_alert = wk.get("note_egg_alert")
+        if note_egg_alert:
+            ne_fg = "#f472b6" if note_egg_alert.get("can_buy") else "#fb923c"
+            tip_lines.append(
+                f"<span foreground='{ne_fg}' weight='bold'>{html.escape(note_egg_alert['text'])}</span>"
+            )
         if has_wt and best_act[0] != 0 and wk.get("second_train_item"):
             t2_i = wk["second_train_item"]
             d_t2 = max(0.0, best_ev - float(t2_i.get("route_ev", t2_i["score"])))
@@ -1777,7 +1783,12 @@ class WindowsFloatingHUD:
             if has_wt
             else f"<span foreground='#c084fc' weight='bold'>🌴{day_esc}</span>"
         )
-        mini = f"{mini_hdr}  <span foreground='#4ade80' weight='bold'>👑{best_c}</span>"
+        ne_mini = (
+            f"  <span foreground='#f472b6' weight='bold'>{html.escape(note_egg_alert['short_text'])}</span>"
+            if note_egg_alert
+            else ""
+        )
+        mini = f"{mini_hdr}  <span foreground='#4ade80' weight='bold'>👑{best_c}</span>{ne_mini}"
         self.set_markup("\n".join(lines), mini_summary=mini, tip_markup="\n".join(tip_lines))
 
     def render_turn(self, state: dict, scored: list, extra_tip: str = ""):

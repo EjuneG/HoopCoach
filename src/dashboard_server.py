@@ -362,6 +362,12 @@ class DashboardEngine:
                     "weekend_match_pct": float(r.get("weekend_match_pct") or 0.0),
                     "store_buys": int(r.get("store_buys") or 0),
                     "slot_machines": int(r.get("slot_machines") or 0),
+                    "slot_success_count": int(r.get("slot_success_count") or 0),
+                    "slot_fail_count": int(r.get("slot_fail_count") or 0),
+                    "note_egg_seen": r.get("note_egg_seen") if r.get("note_egg_seen") is not None else None,
+                    "note_egg_seen_count": int(r.get("note_egg_seen_count") or 0),
+                    "note_egg_picked_count": int(r.get("note_egg_picked_count") or 0),
+                    "note_egg_rounds": list(r.get("note_egg_rounds") or []),
                     "note_scores": list(r.get("note_scores") or []),
                 })
 
@@ -1799,6 +1805,16 @@ class DashboardEngine:
             merged["has_archive"] = True
             merged["weekday_timeline"] = detail.get("weekday_timeline") or []
             merged["weekend_timeline"] = detail.get("weekend_timeline") or []
+            merged["slot_machine_results"] = detail.get("slot_machine_results") or []
+            if detail.get("note_egg_seen") is not None:
+                merged["note_egg_seen"] = bool(detail.get("note_egg_seen"))
+                merged["note_egg_seen_count"] = int(detail.get("note_egg_seen_count") or 0)
+                merged["note_egg_picked_count"] = int(detail.get("note_egg_picked_count") or 0)
+                merged["note_egg_rounds"] = list(detail.get("note_egg_rounds") or [])
+            if "slot_success_count" in detail:
+                merged["slot_success_count"] = int(detail.get("slot_success_count") or 0)
+            if "slot_fail_count" in detail:
+                merged["slot_fail_count"] = int(detail.get("slot_fail_count") or 0)
             merged["top_suboptimal_turns"] = detail.get("top_suboptimal_turns") or []
             merged["story_choices"] = detail.get("story_choices") or []
             merged["equip_max_turns"] = detail.get("equip_max_turns") or merged.get("equip_max_turns") or {}
@@ -1817,6 +1833,7 @@ class DashboardEngine:
             merged["has_archive"] = False
             merged["weekday_timeline"] = []
             merged["weekend_timeline"] = []
+            merged["slot_machine_results"] = []
             merged["top_suboptimal_turns"] = []
             merged["story_choices"] = []
 
