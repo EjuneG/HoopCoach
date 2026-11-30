@@ -774,6 +774,22 @@ class TestP1BCP2Integration(unittest.TestCase):
         finally:
             sc.capture_game_frame = orig_cap
 
+    def test_screen_capture_win32_helpers_do_not_shadow_ctypes(self) -> None:
+        """回归测试：防止函数体内局部 `import ctypes.wintypes` 遮蔽模块级 `ctypes` 导致 UnboundLocalError。"""
+        import screen_capture as sc
+
+        for fn_name in (
+            "_find_windows_game_hwnd",
+            "_capture_windows_hwnd_printwindow",
+            "_capture_windows_hwnd_imagegrab",
+        ):
+            fn = getattr(sc, fn_name)
+            self.assertNotIn(
+                "ctypes",
+                fn.__code__.co_varnames,
+                f"{fn_name} 不应将 ctypes 绑定为局部变量",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

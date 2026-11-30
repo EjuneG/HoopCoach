@@ -506,6 +506,25 @@ class TestNoteVisualScannerFourViews(unittest.TestCase):
             c = Image.new("RGB", (160, 200), (120, 125, 130))
             _draw_card_border(c, 0, 0, 160, 200, rank)
             self.assertEqual(nvs.classify_note_border_rank(c), rank)
+        # 偏橙金框带少量红边（如立绘暖色渗边）仍应按主导色相判为 5 阶金而非 6 阶红
+        c_gold_warm = Image.new("RGB", (160, 200), (120, 125, 130))
+        _draw_card_border(c_gold_warm, 0, 0, 160, 200, 5)
+        dr_gw = ImageDraw.Draw(c_gold_warm)
+        dr_gw.rectangle((0, 0, 159, 6), fill=(235, 68, 52))
+        self.assertEqual(nvs.classify_note_border_rank(c_gold_warm), 5)
+        # 6 阶红框带少量青蓝底栏+金色角标渗色，不应被误判为 7 阶彩框
+        c_red_bleed = Image.new("RGB", (160, 200), (120, 125, 130))
+        _draw_card_border(c_red_bleed, 0, 0, 160, 200, 6)
+        dr_rb = ImageDraw.Draw(c_red_bleed)
+        dr_rb.rectangle((0, 193, 95, 199), fill=(48, 192, 245))
+        dr_rb.rectangle((96, 193, 159, 199), fill=(250, 198, 42))
+        self.assertEqual(nvs.classify_note_border_rank(c_red_bleed), 6)
+        # 510~599 分的明确 6 阶红框不应被强判为 7 阶彩；实机 506 分彩框应保留 7 阶彩；<400 分极端误触彩框不抬 7 阶
+        self.assertEqual(nvs.resolve_real_note_rank(534, 6), 6)
+        self.assertEqual(nvs.resolve_real_note_rank(506, 7), 7)
+        self.assertEqual(nvs.resolve_real_note_rank(350, 7), 6)
+        self.assertEqual(nvs.resolve_real_note_rank(380, 5), 5)
+        self.assertEqual(nvs.resolve_real_note_rank(617, 7), 7)
 
         # 4. 6 属性色块与金框上限区分
         strip = Image.new("RGB", (240, 44), (242, 245, 250))

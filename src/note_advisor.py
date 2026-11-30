@@ -1124,6 +1124,8 @@ def _merge_note_three_layer(
 
         if incoming.get("last_seen"):
             merged["last_seen"] = incoming["last_seen"]
+        if int(incoming.get("rank") or 0) > 0:
+            merged["rank"] = int(incoming["rank"])
         if int(incoming.get("entry_num") or 0) > int(merged.get("entry_num") or 0):
             merged["entry_num"] = int(incoming["entry_num"])
 

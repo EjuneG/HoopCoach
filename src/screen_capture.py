@@ -37,6 +37,8 @@ if SCRIPT_DIR not in sys.path:
 from hud_badges import compute_game_content_box
 
 IS_WINDOWS = sys.platform == "win32"
+if IS_WINDOWS:
+    import ctypes.wintypes  # noqa: F401
 
 GAME_TITLE_KEYWORDS = (
     "篮球少女",
@@ -231,11 +233,16 @@ def _find_windows_game_hwnd() -> Optional[int]:
         return None
     try:
         user32 = ctypes.windll.user32
-        found: list[tuple[int, int]] = []
+        own_pid = os.getpid()
+        found: list[tuple[int, int, int]] = []
 
         @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
         def _enum_cb(hwnd, _lparam):
             if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+                return True
+            pid = ctypes.c_ulong(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if int(pid.value) == own_pid:
                 return True
             length = user32.GetWindowTextLengthW(hwnd)
             if length <= 0 or length > 256:
@@ -256,7 +263,6 @@ def _find_windows_game_hwnd() -> Optional[int]:
                         found.append((prio, area, int(hwnd)))
             return True
 
-        import ctypes.wintypes  # noqa: F401
         user32.EnumWindows(_enum_cb, 0)
         if not found:
             return None
@@ -270,7 +276,6 @@ def _capture_windows_hwnd_printwindow(hwnd: int):
     """使用 Win32 PrintWindow(PW_RENDERFULLCONTENT=2) 抓取客户区图像（可穿透遮挡）。"""
     if not IS_WINDOWS or Image is None or not hwnd:
         return None
-    import ctypes.wintypes
 
     user32 = ctypes.windll.user32
     gdi32 = ctypes.windll.gdi32
@@ -363,7 +368,6 @@ def _capture_windows_hwnd_imagegrab(hwnd: int):
     if not IS_WINDOWS or ImageGrab is None or not hwnd:
         return None
     try:
-        import ctypes.wintypes
         user32 = ctypes.windll.user32
         crect = ctypes.wintypes.RECT()
         if not user32.GetClientRect(hwnd, ctypes.byref(crect)):
