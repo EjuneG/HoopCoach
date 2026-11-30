@@ -128,6 +128,156 @@ def _extract_opening_note_scores(seg: str) -> list[int]:
     return []
 
 
+def _extract_slot_machine_results(seg: str, lc) -> list[dict]:
+    """按时间顺序提取单局每次经理转盘（老虎机）的成功/失败与实际入账奖励明细。"""
+    token_re = re.compile(
+        r"(\[EDU_MODEL\] 更新育成数据\s*\{(?:\n.*?\n\}|[^\n]*\})"
+        r"|request_call:\s+education\.cs_select_edu_slot_machines\s*\{[^\n]*\}"
+        r"|dispatch:\s+education\.cs_select_edu_slot_machines\s*\{(?:\n.*?\n\}|[^\n]*\})\s*)",
+        re.S,
+    )
+    cur_state = lc.make_initial_state()
+    results: list[dict] = []
+    last_slot_id: int | None = None
+    pending: dict | None = None
+
+    def _finalize_pending(pend: dict, after_state: dict | None) -> dict:
+        idx_no = len(results) + 1
+        rr = pend.get("reward_result")
+        slot_id = pend.get("slot_id")
+        exp_round = int(pend.get("exp_round") or 0)
+        parts: list[str] = []
+        reward_type = "other"
+        primary_stat_id = None
+        primary_stat_name = ""
+        primary_delta = 0
+        primary_before = None
+        primary_after = None
+        gold_delta = 0
+        ps_delta = 0
+        focus_ups: list[str] = []
+        milestones: list[str] = []
+
+        if after_state is not None:
+            b_props = pend["before_props"]
+            a_props = after_state.get("props") or {}
+            stat_changes = []
+            for sid in range(101, 107):
+                bv = b_props.get(sid)
+                av = a_props.get(sid)
+                if bv is not None and av is not None and int(av) != int(bv):
+                    stat_changes.append((sid, int(av) - int(bv), int(bv), int(av)))
+            stat_changes.sort(key=lambda x: abs(x[1]), reverse=True)
+            if stat_changes:
+                reward_type = "stat"
+                primary_stat_id, primary_delta, primary_before, primary_after = stat_changes[0]
+                primary_stat_name = lc.STAT_NAMES.get(primary_stat_id, str(primary_stat_id))
+                for sid, dv, bv, _av in stat_changes:
+                    sname = lc.STAT_NAMES.get(sid, str(sid))
+                    sign = "+" if dv > 0 else ""
+                    half_tag = ""
+                    if rr is True and bv >= 1200 and 45 <= dv <= 55:
+                        half_tag = "(折半)"
+                    parts.append(f"{sname} {sign}{dv}{half_tag}")
+
+            gold_delta = int(after_state.get("gold", 0)) - int(pend.get("before_gold", 0))
+            if gold_delta != 0:
+                if reward_type == "other":
+                    reward_type = "gold"
+                parts.append(f"金币 {'+' if gold_delta > 0 else ''}{gold_delta}")
+
+            ps_delta = int(after_state.get("ps", 0)) - int(pend.get("before_ps", 0))
+            if ps_delta != 0:
+                if reward_type == "other":
+                    reward_type = "ps"
+                parts.append(f"体力 {'+' if ps_delta > 0 else ''}{ps_delta}")
+
+            b_focus = pend.get("before_focus") or {}
+            a_focus = after_state.get("focus_levels") or {}
+            for ft in range(1, 7):
+                blv = int(b_focus.get(ft, 0) or 0)
+                alv = int(a_focus.get(ft, 0) or 0)
+                if blv > 0 and alv > blv:
+                    focus_ups.append(f"{lc.TRAIN_NAMES.get(ft, str(ft))}Lv{alv}")
+            if focus_ups:
+                parts.append("设施↑" + "/".join(focus_ups))
+
+            b_states = pend.get("before_states") or set()
+            a_states = after_state.get("active_states") or set()
+            if 465 in a_states and 465 not in b_states:
+                milestones.append("器材增益1")
+            if 466 in a_states and 466 not in b_states:
+                milestones.append("器材增益2")
+            if milestones:
+                parts.append("解锁" + "/".join(milestones))
+
+        if not parts:
+            if rr is False:
+                summary = "小奖/无属性变动"
+            elif rr is True:
+                summary = "已满上限/队友加成"
+            else:
+                summary = "无详细变动"
+        else:
+            summary = " · ".join(parts)
+
+        return {
+            "index": idx_no,
+            "exp_round": exp_round,
+            "slot_id": slot_id,
+            "reward_result": rr,
+            "reward_type": reward_type,
+            "stat_id": primary_stat_id,
+            "stat_name": primary_stat_name,
+            "delta": primary_delta,
+            "before": primary_before,
+            "after": primary_after,
+            "gold_delta": gold_delta,
+            "ps_delta": ps_delta,
+            "focus_ups": focus_ups,
+            "milestones": milestones,
+            "summary": summary,
+        }
+
+    for m in token_re.finditer(seg):
+        tok = m.group(1)
+        if tok.startswith("[EDU_MODEL]"):
+            if pending is not None:
+                # 跳过空的 [EDU_MODEL] 更新育成数据 {}
+                if re.search(r"更新育成数据\s*\{\s*\}\s*$", tok):
+                    continue
+                lc.update_state_from_token(cur_state, tok)
+                results.append(_finalize_pending(pending, cur_state))
+                pending = None
+            else:
+                lc.update_state_from_token(cur_state, tok)
+        elif tok.startswith("request_call:"):
+            if pending is not None:
+                results.append(_finalize_pending(pending, None))
+                pending = None
+            sm = re.search(r"(?:slot_id|slot_machine_id)\s*=\s*(\d+)", tok)
+            last_slot_id = int(sm.group(1)) if sm else None
+        elif tok.startswith("dispatch:"):
+            if pending is not None:
+                results.append(_finalize_pending(pending, None))
+            rm = re.search(r"reward_result\s*=\s*(true|false)", tok)
+            rr_val = (rm.group(1) == "true") if rm else None
+            pending = {
+                "slot_id": last_slot_id,
+                "reward_result": rr_val,
+                "exp_round": int(cur_state.get("exp_round") or 0),
+                "before_props": dict(cur_state.get("props") or {}),
+                "before_gold": int(cur_state.get("gold") or 0),
+                "before_ps": int(cur_state.get("ps") or 0),
+                "before_focus": dict(cur_state.get("focus_levels") or {}),
+                "before_states": set(cur_state.get("active_states") or set()),
+            }
+
+    if pending is not None:
+        results.append(_finalize_pending(pending, None))
+    return results
+
+
 def sanitize_run_id(log_tag: str) -> str:
     """将 log_tag 转换为安全紧凑的文件名 ID。"""
     s = log_tag.replace("___log.txt", "").replace(".txt", "").replace("➔", "__to__").replace("#", "_r")
@@ -304,10 +454,12 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
 
     suboptimal_list.sort(key=lambda x: x["ev_loss"], reverse=True)
 
-    # 2. 周末出行逐回合轨迹与商店/扭蛋明细
+    # 2. 周末出行逐回合轨迹与商店/扭蛋明细（同时统计是否出现过 #82 笔记继承彩蛋）
     bldg_dist = Counter()
     wk_match = 0
     weekend_timeline = []
+    note_egg_rounds: list[int] = []
+    note_egg_picked_count = 0
 
     for wt in wk_turns:
         b_id, s_id = wt["chosen_act"]
@@ -322,14 +474,20 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
         if is_match:
             wk_match += 1
 
+        g_pool = st.get("gashapon_list", []) or []
+        has_note_egg = any(int(g.get("cfg_id", 0)) == 82 for g in g_pool)
+        if has_note_egg:
+            note_egg_rounds.append(int(st.get("exp_round", 0) or 0))
+
         gasha_picked = None
         if b_id == 6 and wt.get("chosen_gasha_idx"):
             g_idx = wt["chosen_gasha_idx"]
-            g_pool = st.get("gashapon_list", [])
             if 1 <= g_idx <= len(g_pool):
                 g_cfg = g_pool[g_idx - 1].get("cfg_id")
                 g_note = lc.GASHAPON_CFG_NOTES.get(g_cfg, f"扭蛋#{g_cfg}")
                 gasha_picked = {"index": g_idx, "cfg_id": g_cfg, "desc": g_note}
+                if int(g_cfg or 0) == 82:
+                    note_egg_picked_count += 1
 
         chosen_bldg_str = (
             f"周六加训·{lc.TRAIN_NAMES.get(s_id, str(s_id))}"
@@ -349,11 +507,12 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
             "best_headline": wk_adv.get("headline", ""),
             "best_ev": best_ev,
             "is_match": is_match,
+            "has_note_egg": has_note_egg,
             "gasha_picked": gasha_picked,
             "bought_items": wt.get("bought_items", []),
         })
 
-    # 3. 其它全局统计（老虎机、社团三选一、开局笔记、剧情分支）
+    # 3. 其它全局统计（老虎机/经理转盘结果、社团三选一、开局笔记、剧情分支）
     blds = [int(x) for x in re.findall(r"request_call:\s+education\.cs_select_team_building\s*\{\s*index\s*=\s*(\d+)", seg)]
     buys = len(re.findall(r"request_call:\s+education\.cs_buy_edu_item", seg))
     slot_picks = [
@@ -364,6 +523,9 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
         )
     ]
     slots = len(re.findall(r"request_call:\s+education\.cs_select_edu_slot_machines", seg))
+    slot_results = _extract_slot_machine_results(seg, lc)
+    slot_success_count = sum(1 for x in slot_results if x.get("reward_result") is True)
+    slot_fail_count = sum(1 for x in slot_results if x.get("reward_result") is False)
     note_scores = _extract_opening_note_scores(seg)
     lineup_str = lc.format_lineup_summary(final_st) or "未知阵容"
     log_tag = (
@@ -448,12 +610,19 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
         "store_buys": buys,
         "slot_machines": slots,
         "slot_machine_ids": slot_picks,
+        "slot_success_count": slot_success_count,
+        "slot_fail_count": slot_fail_count,
+        "note_egg_seen": bool(note_egg_rounds),
+        "note_egg_seen_count": len(note_egg_rounds),
+        "note_egg_picked_count": note_egg_picked_count,
+        "note_egg_rounds": note_egg_rounds,
         "note_scores": note_scores[:3],
     }
 
     detail = dict(summary)
     detail["weekday_timeline"] = weekday_timeline
     detail["weekend_timeline"] = weekend_timeline
+    detail["slot_machine_results"] = slot_results
     detail["top_suboptimal_turns"] = suboptimal_list[:8]
     detail["story_choices"] = [
         {"ev_id": s["ev_id"], "ev_name": s["ev_name"], "chosen_branch": s["chosen_branch"]}
@@ -462,7 +631,7 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
     return {"summary": summary, "detail": detail}
 
 
-MANIFEST_SCHEMA_VERSION = 5
+MANIFEST_SCHEMA_VERSION = 7
 
 
 def _parse_archive_sort_key(run_id: str, log_name: str = "") -> tuple:

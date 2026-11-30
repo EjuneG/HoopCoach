@@ -688,6 +688,83 @@
   }
 
   /* ==================== 视图 2：单局复盘 & 双局对比 ==================== */
+  function noteEggIconSvg(kind) {
+    if (kind === "picked") {
+      // 实心笔记 + 右上角闪耀星芒
+      return (
+        '<svg class="note-egg-svg" viewBox="0 0 18 18" width="14" height="14" aria-hidden="true">' +
+        '<path fill="currentColor" d="M3.2 2.8A1.6 1.6 0 0 1 4.8 1.2h6.1c.9 0 1.6.7 1.6 1.6v11.6a1.4 1.4 0 0 1-1.4 1.4H4.8a1.6 1.6 0 0 1-1.6-1.6V2.8Z"/>' +
+        '<path fill="none" stroke="var(--surface, #fff)" stroke-width="1.3" stroke-linecap="round" d="M5.6 5.4h4.2M5.6 8.2h4.2M5.6 11h2.6"/>' +
+        '<path fill="currentColor" d="M14.3 1.2l.55 1.65 1.65.55-1.65.55-.55 1.65-.55-1.65-1.65-.55 1.65-.55.55-1.65Z"/>' +
+        '</svg>'
+      );
+    }
+    if (kind === "missed") {
+      // 实心笔记 + 右上角感叹号
+      return (
+        '<svg class="note-egg-svg" viewBox="0 0 18 18" width="14" height="14" aria-hidden="true">' +
+        '<path fill="currentColor" d="M3.2 2.8A1.6 1.6 0 0 1 4.8 1.2h6.1c.9 0 1.6.7 1.6 1.6v11.6a1.4 1.4 0 0 1-1.4 1.4H4.8a1.6 1.6 0 0 1-1.6-1.6V2.8Z"/>' +
+        '<path fill="none" stroke="var(--surface, #fff)" stroke-width="1.3" stroke-linecap="round" d="M5.6 5.4h4.2M5.6 8.2h4.2M5.6 11h2.6"/>' +
+        '<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M14.8 2.2v3.3"/>' +
+        '<circle cx="14.8" cy="7.6" r="1.05" fill="currentColor"/>' +
+        '</svg>'
+      );
+    }
+    if (kind === "none") {
+      // 空心浅灰笔记 + 斜杠
+      return (
+        '<svg class="note-egg-svg" viewBox="0 0 18 18" width="14" height="14" aria-hidden="true">' +
+        '<rect x="3.4" y="2.2" width="10.2" height="13.4" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.4"/>' +
+        '<path fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" d="M6 5.8h4.8M6 8.6h4.2M6 11.4h3"/>' +
+        '<path fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" d="M2.2 15.2L15.4 2.4"/>' +
+        '</svg>'
+      );
+    }
+    // 旧归档未统计：虚线笔记 + 问号
+    return (
+      '<svg class="note-egg-svg" viewBox="0 0 18 18" width="14" height="14" aria-hidden="true">' +
+      '<rect x="3.4" y="2.2" width="10.2" height="13.4" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-dasharray="2.2 1.8"/>' +
+      '<text x="8.5" y="11.6" text-anchor="middle" font-size="8.5" font-weight="700" fill="currentColor">?</text>' +
+      '</svg>'
+    );
+  }
+
+  function renderNoteEggBadge(r, compact) {
+    const seen = r && r.note_egg_seen;
+    const seenCnt = Number((r && r.note_egg_seen_count) || 0);
+    const pickedCnt = Number((r && r.note_egg_picked_count) || 0);
+    const rounds = Array.isArray(r && r.note_egg_rounds) ? r.note_egg_rounds : [];
+    const rTxt = rounds.length ? `（出现在 ${rounds.map((x) => "R" + x).join("、")}）` : "";
+    if (seen === true) {
+      if (pickedCnt > 0) {
+        const cntS = seenCnt > 1 ? `×${seenCnt}` : "";
+        const tip = `本局扭蛋刷出笔记继承彩蛋 ${seenCnt || 1} 次，已抽取 ${pickedCnt} 次${rTxt}`;
+        if (compact) {
+          const sup = seenCnt > 1 ? `<span class="note-egg-cnt">${seenCnt}</span>` : "";
+          return `<span class="note-egg-icon-badge is-picked" title="${esc(tip)}" aria-label="${esc(tip)}">${noteEggIconSvg("picked")}${sup}</span>`;
+        }
+        return `<span class="badge badge-purple badge-with-icon" title="${esc(tip)}">${noteEggIconSvg("picked")}<span>出笔记继承彩蛋${cntS ? " " + cntS : ""}</span></span>`;
+      }
+      const tip = `本局扭蛋刷出笔记继承彩蛋 ${seenCnt || 1} 次，但未抽取${rTxt}`;
+      if (compact) {
+        return `<span class="note-egg-icon-badge is-missed" title="${esc(tip)}" aria-label="${esc(tip)}">${noteEggIconSvg("missed")}</span>`;
+      }
+      return `<span class="badge badge-orange badge-with-icon" title="${esc(tip)}">${noteEggIconSvg("missed")}<span>出笔记继承彩蛋(未抽)</span></span>`;
+    }
+    if (seen === false) {
+      const tip = "本局扭蛋未刷出笔记继承彩蛋";
+      if (compact) {
+        return `<span class="note-egg-icon-badge is-none" title="${esc(tip)}" aria-label="${esc(tip)}">${noteEggIconSvg("none")}</span>`;
+      }
+      return `<span class="badge badge-muted badge-with-icon" title="${esc(tip)}">${noteEggIconSvg("none")}<span>未出笔记继承彩蛋</span></span>`;
+    }
+    const tip = "旧归档未统计笔记继承彩蛋，点击「同步日志」可补齐";
+    if (compact) {
+      return `<span class="note-egg-icon-badge is-unknown" title="${esc(tip)}" aria-label="${esc(tip)}">${noteEggIconSvg("unknown")}</span>`;
+    }
+    return `<span class="badge badge-muted badge-with-icon" title="${esc(tip)}">${noteEggIconSvg("unknown")}<span>笔记继承未统计</span></span>`;
+  }
+
   function renderRunsList() {
     const ov = state.overview;
     if (!ov) return;
@@ -727,7 +804,10 @@
           <div class="run-item-info">
             <div class="run-item-top">
               <span class="run-item-name">${esc(r.main_name)} <span style="font-weight:400;color:var(--text-dim)">${esc(r.main_pos)}</span></span>
-              <span class="run-item-score num ${isRecord ? "is-record" : ""}">${r.final_rank.toLocaleString()}</span>
+              <span class="run-item-right">
+                ${renderNoteEggBadge(r, true)}
+                <span class="run-item-score num ${isRecord ? "is-record" : ""}">${r.final_rank.toLocaleString()}</span>
+              </span>
             </div>
             <div class="run-item-sub">
               <span>${esc(r.date_label)}</span>
@@ -950,8 +1030,9 @@
             </div>
           </div>
           <div style="text-align:right">
-            <div style="display:flex;align-items:center;justify-content:flex-end;gap:8px">
+            <div style="display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap">
               ${recordBadge}
+              ${renderNoteEggBadge(d, false)}
               <div class="run-hero-score num ${isRecordRun ? "is-record" : ""}">${d.final_rank.toLocaleString()}</div>
             </div>
             <div class="panel-sub">六维总和 ${d.stat_sum.toLocaleString()}</div>
@@ -985,8 +1066,8 @@
             <div class="metric-box-val num">${d.crit_maxed_by_t12} / ${d.crit_maxed_by_t15} <span style="font-size:12px;color:var(--text-dim)">(共${d.crit_equip_total})</span></div>
           </div>
           <div class="metric-box">
-            <div class="metric-box-label">商店买 / 扭蛋次</div>
-            <div class="metric-box-val num">${d.store_buys} / ${d.slot_machines}</div>
+            <div class="metric-box-label">商店买 / 经理转盘</div>
+            <div class="metric-box-val num">${d.store_buys} / ${d.slot_machines}${(Number(d.slot_success_count || 0) + Number(d.slot_fail_count || 0)) > 0 ? ` <span style="font-size:12px;color:var(--text-dim)">(${d.slot_success_count}中${d.slot_fail_count}黑)</span>` : ""}</div>
           </div>
           <div class="metric-box">
             <div class="metric-box-label">携带笔记总分</div>
@@ -1003,6 +1084,60 @@
         <div class="stats-grid">${statsHtml}</div>
         ${eqHtml}
       </section>
+
+      ${(() => {
+        const slotList = Array.isArray(d.slot_machine_results) ? d.slot_machine_results : [];
+        const totalSlots = slotList.length || Number(d.slot_machines || 0);
+        if (totalSlots <= 0) return "";
+        if (!slotList.length) {
+          return `
+            <section class="panel">
+              <div class="panel-head">
+                <h3 class="panel-title">经理转盘记录</h3>
+                <span class="panel-sub">共 ${totalSlots} 次 · 旧归档未记录明细，点击顶部「同步日志」可补齐</span>
+              </div>
+            </section>
+          `;
+        }
+        const succCnt = slotList.filter((x) => x.reward_result === true).length;
+        const failCnt = slotList.filter((x) => x.reward_result === false).length;
+        const statGainSum = slotList.reduce((acc, x) => acc + (x.reward_type === "stat" && Number(x.delta || 0) > 0 ? Number(x.delta) : 0), 0);
+        const goldGainSum = slotList.reduce((acc, x) => acc + (Number(x.gold_delta || 0) > 0 ? Number(x.gold_delta) : 0), 0);
+        const sumParts = [`共 ${slotList.length} 次`, `成功 ${succCnt} / 失败 ${failCnt}`];
+        if (statGainSum > 0) sumParts.push(`累计属性 +${statGainSum}`);
+        if (goldGainSum > 0) sumParts.push(`累计金币 +${goldGainSum}`);
+        return `
+          <section class="panel">
+            <div class="panel-head">
+              <h3 class="panel-title">经理转盘记录</h3>
+              <span class="panel-sub">${esc(sumParts.join(" · "))}</span>
+            </div>
+            <div class="slot-results-grid">
+              ${slotList.map((s) => {
+                const isOk = s.reward_result === true;
+                const isFail = s.reward_result === false;
+                const cls = isOk ? "is-ok" : (isFail ? "is-fail" : "");
+                const stBadge = isOk
+                  ? '<span class="badge badge-green">成功</span>'
+                  : (isFail ? '<span class="badge badge-red">失败</span>' : '<span class="badge badge-muted">未知</span>');
+                const rndTag = Number(s.exp_round || 0) > 0 ? `R${s.exp_round}` : "";
+                const tip = s.before != null && s.after != null
+                  ? `第 ${s.index} 次转盘${rndTag ? " (" + rndTag + ")" : ""}：${s.stat_name || ""} ${s.before} → ${s.after}`
+                  : `第 ${s.index} 次转盘${rndTag ? " (" + rndTag + ")" : ""}：${s.summary || ""}`;
+                return `
+                  <div class="slot-result-chip ${cls}" title="${esc(tip)}">
+                    <div class="slot-result-head">
+                      <span class="slot-result-idx num">#${s.index}${rndTag ? " · " + rndTag : ""}</span>
+                      ${stBadge}
+                    </div>
+                    <div class="slot-result-body">${esc(s.summary || "—")}</div>
+                  </div>
+                `;
+              }).join("")}
+            </div>
+          </section>
+        `;
+      })()}
 
       <section class="panel">
         <div class="panel-head">
@@ -1052,7 +1187,8 @@
       ]] : []),
       ["器材 T15 满级数", a.crit_maxed_by_t15, b.crit_maxed_by_t15, b.crit_maxed_by_t15 - a.crit_maxed_by_t15, false],
       ["商店购买数", a.store_buys, b.store_buys, b.store_buys - a.store_buys, false],
-      ["扭蛋次数", a.slot_machines, b.slot_machines, b.slot_machines - a.slot_machines, false],
+      ["经理转盘", `${a.slot_machines}${Number(a.slot_success_count || 0) + Number(a.slot_fail_count || 0) > 0 ? ` (${a.slot_success_count}中${a.slot_fail_count}黑)` : ""}`, `${b.slot_machines}${Number(b.slot_success_count || 0) + Number(b.slot_fail_count || 0) > 0 ? ` (${b.slot_success_count}中${b.slot_fail_count}黑)` : ""}`, b.slot_machines - a.slot_machines, false],
+      ["笔记继承彩蛋", a.note_egg_seen === true ? `有 (${a.note_egg_seen_count || 1}次)` : (a.note_egg_seen === false ? "无" : "未统计"), b.note_egg_seen === true ? `有 (${b.note_egg_seen_count || 1}次)` : (b.note_egg_seen === false ? "无" : "未统计"), Number(b.note_egg_seen_count || 0) - Number(a.note_egg_seen_count || 0), false],
     ];
 
     area.innerHTML = `

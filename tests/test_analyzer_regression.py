@@ -260,6 +260,99 @@ class TestAnalyzerRegression(unittest.TestCase):
                 self.assertEqual(run["note_scores"], [680, 610, 620])
                 self.assertEqual(run["slot_machine_ids"], [62])
 
+    def test_note_egg_extra_alert_in_all_situations(self):
+        import hud_badges as hb
+
+        strategy = lc.load_strategy()
+        st = lc.make_initial_state()
+        st["exp_round"] = 13
+        st["round"] = 9
+        st["round_type"] = 2
+        st["weekend_day"] = 1
+        st["ps"] = 80
+        st["ps_max"] = 120
+        st["gold"] = 40  # 故意不足 120 金，测试缺钱也必提示
+        st["gashapon_list"] = [
+            {"idx": 1, "cfg_id": 109, "price": 60, "mates": 0},
+            {"idx": 2, "cfg_id": 82, "price": 120, "mates": 1},
+            {"idx": 3, "cfg_id": 110, "price": 60, "mates": 0},
+        ]
+        st["weekend_selections"] = {
+            17: {"sel_id": 17, "status": 1},
+            19: {"sel_id": 19, "ps_cost": 0, "base_gold": 60, "tips_gold": 20, "total_gold": 80, "status": 1},
+            20: {"sel_id": 20, "ps_cost": 20, "base_gold": 90, "tips_gold": 30, "total_gold": 120, "status": 1},
+        }
+        wk = lc.evaluate_weekend_and_shop(st, strategy)
+        alert = wk.get("note_egg_alert")
+        self.assertIsNotNone(alert)
+        self.assertEqual(alert["idx"], 2)
+        self.assertFalse(alert["can_buy"])
+        self.assertEqual(alert["short_gold"], 80)
+        self.assertIn("笔记继承", alert["text"])
+
+        # 即使关闭 secondary 与 weekend 开关，大地图与扭蛋三选一仍必须强提示笔记继承彩蛋
+        cfg_min = {"show_secondary": False, "show_weekend": False, "show_shop": False}
+        specs_map, trough_map = hb.build_badges_for_mode(
+            "weekend_map", st, last_wk_adv=wk, hud_config=cfg_min
+        )
+        self.assertIn("笔记继承", trough_map)
+        self.assertTrue(any("笔记继承" in sp.get("right", "") for sp in specs_map))
+
+        specs_gasha, trough_gasha = hb.build_badges_for_mode(
+            "weekend_gashapon", st, last_wk_adv=wk, hud_config=cfg_min
+        )
+        self.assertIn("笔记继承", trough_gasha)
+        self.assertTrue(any("笔记继承" in sp.get("right", "") for sp in specs_gasha))
+
+    def test_slot_machine_results_parsing_stat_half_fail_and_gold(self):
+        seg = "\n".join([
+            "[EDU_MODEL] 更新育成数据 {",
+            "  experience_round = 10,",
+            "  currency_list = { {key = 1,value = 100} },",
+            "  initactor = {",
+            "    property_tbl = { {key = 101,value = 1250}, {key = 102,value = 500}, {key = 103,value = 400}, {key = 104,value = 400}, {key = 105,value = 600}, {key = 106,value = 500} },",
+            "    ps = 90",
+            "  }",
+            "}",
+            # Spin 1: 成功 +102 运控（包含实机同款 edu_slot_machines_effect = {...} 嵌套大括号）
+            "request_call:    education.cs_select_edu_slot_machines    {slot_id = 63}",
+            "dispatch:    education.cs_select_edu_slot_machines    {\n  code = 0,\n  edu_slot_machines_effect = {...},\n  result = true,\n  reward_result = true\n}",
+            "[EDU_MODEL] 更新育成数据 {}",
+            "[EDU_MODEL] 更新育成数据 {\n  initactor = {\n    property_tbl = { {key = 105,value = 702} }\n  }\n}",
+            # Spin 2: 失败 +12 防守
+            "request_call:    education.cs_select_edu_slot_machines    {slot_id = 63}",
+            "dispatch:    education.cs_select_edu_slot_machines    {\n  code = 0,\n  edu_slot_machines_effect = {...},\n  result = true,\n  reward_result = false\n}",
+            "[EDU_MODEL] 更新育成数据 {\n  initactor = {\n    property_tbl = { {key = 103,value = 412} }\n  }\n}",
+            # Spin 3: 成功且 >=1200 折半 +51 投射
+            "request_call:    education.cs_select_edu_slot_machines    {slot_id = 63}",
+            "dispatch:    education.cs_select_edu_slot_machines    {\n  code = 0,\n  edu_slot_machines_effect = {...},\n  result = true,\n  reward_result = true\n}",
+            "[EDU_MODEL] 更新育成数据 {\n  initactor = {\n    property_tbl = { {key = 101,value = 1301} }\n  }\n}",
+            # Spin 4: 成功 金币 +80
+            "request_call:    education.cs_select_edu_slot_machines    {slot_id = 63}",
+            "dispatch:    education.cs_select_edu_slot_machines    {\n  code = 0,\n  edu_slot_machines_effect = {...},\n  result = true,\n  reward_result = true\n}",
+            "[EDU_MODEL] 更新育成数据 {\n  currency_list = { {key = 1,value = 180} }\n}",
+        ])
+        res = az._extract_slot_machine_results(seg, lc)
+        self.assertEqual(len(res), 4)
+        self.assertTrue(res[0]["reward_result"])
+        self.assertEqual(res[0]["stat_name"], "运控")
+        self.assertEqual(res[0]["delta"], 102)
+        self.assertIn("运控 +102", res[0]["summary"])
+
+        self.assertFalse(res[1]["reward_result"])
+        self.assertEqual(res[1]["stat_name"], "防守")
+        self.assertEqual(res[1]["delta"], 12)
+
+        self.assertTrue(res[2]["reward_result"])
+        self.assertEqual(res[2]["stat_name"], "投射")
+        self.assertEqual(res[2]["delta"], 51)
+        self.assertIn("折半", res[2]["summary"])
+
+        self.assertTrue(res[3]["reward_result"])
+        self.assertEqual(res[3]["reward_type"], "gold")
+        self.assertEqual(res[3]["gold_delta"], 80)
+        self.assertIn("金币 +80", res[3]["summary"])
+
 
 if __name__ == "__main__":
     unittest.main()
