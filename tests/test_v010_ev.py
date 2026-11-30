@@ -769,6 +769,103 @@ class TestV010EVCore(unittest.TestCase):
             self.assertIn(mid, lc.STORE_ITEM_CATALOG)
             self.assertEqual(lc.STORE_ITEM_CATALOG[mid]["cat"], "teammate")
 
+    # ------------------------------------------------------------------
+    # 17. 街机小游戏：地狱以下自动最高满额计算 + 区分自动最高 vs 手动/地狱
+    # ------------------------------------------------------------------
+    def test_17_minigame_auto_max_and_hell_distinction(self):
+        # 1) 中后期(第4周起)默认已点满场外升级：地狱以下简单/普通/困难 100% 满额计价；第1周保留原版 early_mg_scale 折现
+        st_w4 = _make_base_state(exp_round=27, round_no=20, ps=110, gold=200)
+        st_w4["round_type"] = 2
+        st_w4["weekend_day"] = 1
+        st_w4["props"] = {k: 900 for k in range(101, 107)}
+        st_w4["minigame_list"] = [
+            {"idx": 1, "game_id": 1, "price": 60, "mates": 0},   # 投射·简单 +60
+            {"idx": 2, "game_id": 2, "price": 80, "mates": 0},   # 投射·普通 +70
+            {"idx": 3, "game_id": 3, "price": 100, "mates": 0},  # 投射·困难 +100
+        ]
+        ev_easy, name_easy, _ = lc.calc_minigame_dynamic_ev(1, 60, 0, st_w4, self.strategy)
+        ev_norm, name_norm, _ = lc.calc_minigame_dynamic_ev(2, 80, 0, st_w4, self.strategy)
+        ev_hard, name_hard, _ = lc.calc_minigame_dynamic_ev(3, 100, 0, st_w4, self.strategy)
+        self.assertAlmostEqual(ev_easy, 60.0, delta=0.5)
+        self.assertAlmostEqual(ev_norm, 70.0, delta=0.5)
+        self.assertAlmostEqual(ev_hard, 100.0, delta=0.5)
+        self.assertIn("自动", name_easy)
+        self.assertIn("自动", name_hard)
+
+        # 第1周保留原版前期折现(未打折 0.78 / 打折 0.86)
+        st_w1 = _make_base_state(exp_round=6, round_no=5, ps=110, gold=200)
+        st_w1["round_type"] = 2
+        st_w1["weekend_day"] = 1
+        st_w1["props"] = {k: 400 for k in range(101, 107)}
+        st_w1["minigame_list"] = [dict(x) for x in st_w4["minigame_list"]]
+        ev_hard_w1, _, _ = lc.calc_minigame_dynamic_ev(3, 100, 0, st_w1, self.strategy)
+        ev_hard_w1_disc, _, _ = lc.calc_minigame_dynamic_ev(3, 50, 0, st_w1, self.strategy)
+        self.assertAlmostEqual(ev_hard_w1, 78.0, delta=0.5)
+        self.assertAlmostEqual(ev_hard_w1_disc, 86.0, delta=0.5)
+
+        # 2) 地狱/特级难度(gid=4)即使场外升级满级(510级)，仍明确区分是手动(非自动最高)
+        st_w4["edu_enhance_total_lv"] = 510
+        st_w4["minigame_auto_unlocked"] = True
+        ev_hell, name_hell, _ = lc.calc_minigame_dynamic_ev(4, 150, 0, st_w4, self.strategy)
+        is_auto_h, mode_h, is_hell_h = lc.get_minigame_auto_status(4, 150, st_w4)
+        self.assertFalse(is_auto_h)
+        self.assertEqual(mode_h, "hell_manual")
+        self.assertTrue(is_hell_h)
+        self.assertIn("特级", name_hell)
+        self.assertIn("手动", name_hell)
+        self.assertAlmostEqual(ev_hell, round(150.0 * lc.MINIGAME_HELL_MANUAL_EXPECTED_RATIO, 1), delta=0.5)
+
+        # 3) 日志行自动探测场外升级与 qmodel/manual 模式切换
+        st_log = lc.make_initial_state()
+        st_log["exp_round"] = 27
+        st_log["round"] = 20
+        st_log["props"] = {k: 900 for k in range(101, 107)}
+        lc.update_ui_state_from_line(st_log, "dispatch: edu_enhance.sc_edu_enhance_choice_lv {")
+        lc.update_ui_state_from_line(st_log, "  total_lv = 55")
+        self.assertEqual(st_log["edu_enhance_total_lv"], 55)
+        self.assertFalse(st_log["minigame_auto_unlocked"])
+        ev_hard_manual, name_hard_manual, _ = lc.calc_minigame_dynamic_ev(3, 100, 0, st_log, self.strategy)
+        self.assertIn("手动", name_hard_manual)
+        self.assertAlmostEqual(ev_hard_manual, round(100.0 * lc.MINIGAME_MANUAL_EXPECTED_RATIO, 1), delta=0.5)
+
+        # 实机观测到 qmodel_view 后立刻切换为自动最高
+        lc.update_ui_state_from_line(
+            st_log,
+            "[UIManager] <color=cyan>OpenUIView</color> 100 true mini_game.shoot_ball.view.shoot_ball_qmodel_view",
+        )
+        self.assertTrue(st_log["minigame_auto_unlocked"])
+        ev_hard_auto, name_hard_auto, _ = lc.calc_minigame_dynamic_ev(3, 100, 0, st_log, self.strategy)
+        self.assertIn("自动", name_hard_auto)
+        self.assertAlmostEqual(ev_hard_auto, 100.0, delta=0.5)
+
+        # 4) scored_minigame 输出包含 auto_max / auto_mode / is_hell 结构化字段
+        st_w4["minigame_list"].append({"idx": 4, "game_id": 4, "price": 150, "mates": 0})
+        st_w4["weekend_selections"] = {
+            19: {"sel_id": 19, "ps_cost": 0, "base_gold": 60, "tips_gold": 20, "total_gold": 80, "status": 1},
+            20: {"sel_id": 20, "ps_cost": -25, "base_gold": 110, "tips_gold": 30, "total_gold": 140, "status": 1},
+            17: {"sel_id": 17, "status": 1}, 6: {"sel_id": 6, "status": 3},
+            13: {"sel_id": 13, "status": 1}, 14: {"sel_id": 14, "status": 1},
+        }
+        wk = lc.evaluate_weekend_and_shop(st_w4, self.strategy)
+        by_gid = {m["game_id"]: m for m in wk["scored_minigame"]}
+        self.assertTrue(by_gid[3]["auto_max"])
+        self.assertEqual(by_gid[3]["auto_mode"], "auto_max")
+        self.assertFalse(by_gid[3]["is_hell"])
+        self.assertFalse(by_gid[4]["auto_max"])
+        self.assertEqual(by_gid[4]["auto_mode"], "hell_manual")
+        self.assertTrue(by_gid[4]["is_hell"])
+
+        # 5) 周日盲盒街机估值：部分维度 >=1200 折半时，3选1择优期望应高于 6维均匀简单平均
+        st_mix = _make_base_state(exp_round=27, round_no=20, ps=100, gold=200)
+        st_mix["props"] = {101: 1400, 102: 1400, 103: 1400, 104: 800, 105: 800, 106: 800}
+        blind_ev = lc.estimate_blind_sunday_minigame_ev(st_mix, self.strategy, disc_active=True)
+        naive_avg = (
+            0.50 * sum(lc.calc_minigame_dynamic_ev(g, 50, 0, st_mix, self.strategy)[0] for g in (3, 9, 12, 21, 33, 36)) / 6.0
+            + 0.50 * sum(lc.calc_minigame_dynamic_ev(g, 40, 0, st_mix, self.strategy)[0] for g in (2, 8, 11, 20, 32, 35)) / 6.0
+            + 3.2
+        )
+        self.assertGreater(blind_ev, naive_avg)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

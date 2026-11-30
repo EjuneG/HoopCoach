@@ -1243,7 +1243,7 @@ def build_badges_for_mode(
                             continue
                         m_top_ry = float(mc.get("top_edge_ry", mc["ry"] - 0.230))
                         can_buy_m = gold_now >= m_it["price"]
-                        stag = strip_markup_to_clean_text(m_it.get("short_tag", ""))[:12]
+                        stag = strip_markup_to_clean_text(m_it.get("short_tag", ""))[:16]
                         if r_i == 0 and can_buy_m:
                             specs.append({
                                 "left": f"★ EV {m_it['ev']:.0f}·净{m_it.get('net_ev', m_it['ev']):.0f}",

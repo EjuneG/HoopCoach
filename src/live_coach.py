@@ -707,27 +707,33 @@ GASHAPON_CFG_NOTES = {
     10151: {"score": 40, "instant_gold": 300, "tag": "💰预支300金+永久打工金币-60(state:447)", "short": "💰得300金(打工-60)"},
 }
 
-# 3号建筑·电玩小游戏 (edu_mini_games_state_data) 全量配置字典（场外升级后自动结算必拿满额：简单60/普通70/困难100/特级全维各+25共150）
+# 3号建筑·电玩小游戏 (edu_mini_games_state_data) 全量配置字典
+# 场外育成升级(edu_enhance total_lv>=120 / 实测 qmodel 自动结算)后，地狱/特级以下(简单/普通/困难)均默认自动最高收益：
+# 简单 +60 / 普通 +70 / 困难 +100；地狱/特级(cfg_id=4, 150金)全维各 +25(共+150)仍需手动游玩。
+MINIGAME_AUTO_UNLOCK_ENHANCE_LV = 120
+MINIGAME_MANUAL_EXPECTED_RATIO = 0.82
+MINIGAME_HELL_MANUAL_EXPECTED_RATIO = 0.88
+
 MINIGAME_CFG_CATALOG = {
-    1:  {"stat": 101, "tier": "简单", "range": "60",        "base_gain": 60,  "orig_price": 60,  "short": "投射·简单"},
-    2:  {"stat": 101, "tier": "普通", "range": "70",        "base_gain": 70,  "orig_price": 80,  "short": "投射·普通"},
-    3:  {"stat": 101, "tier": "困难", "range": "100",       "base_gain": 100, "orig_price": 100, "short": "投射·困难"},
-    4:  {"stat": 0,   "tier": "特级", "range": "全维+25",   "base_gain": 150, "orig_price": 150, "short": "🌟全维·特级"},
-    7:  {"stat": 102, "tier": "简单", "range": "60",        "base_gain": 60,  "orig_price": 60,  "short": "弹跳·简单"},
-    8:  {"stat": 102, "tier": "普通", "range": "70",        "base_gain": 70,  "orig_price": 80,  "short": "弹跳·普通"},
-    9:  {"stat": 102, "tier": "困难", "range": "100",       "base_gain": 100, "orig_price": 100, "short": "弹跳·困难"},
-    10: {"stat": 103, "tier": "简单", "range": "60",        "base_gain": 60,  "orig_price": 60,  "short": "防守·简单"},
-    11: {"stat": 103, "tier": "普通", "range": "70",        "base_gain": 70,  "orig_price": 80,  "short": "防守·普通"},
-    12: {"stat": 103, "tier": "困难", "range": "100",       "base_gain": 100, "orig_price": 100, "short": "防守·困难"},
-    19: {"stat": 106, "tier": "简单", "range": "60",        "base_gain": 60,  "orig_price": 60,  "short": "意识·简单"},
-    20: {"stat": 106, "tier": "普通", "range": "70",        "base_gain": 70,  "orig_price": 80,  "short": "意识·普通"},
-    21: {"stat": 106, "tier": "困难", "range": "100",       "base_gain": 100, "orig_price": 100, "short": "意识·困难"},
-    31: {"stat": 104, "tier": "简单", "range": "60",        "base_gain": 60,  "orig_price": 60,  "short": "体能·简单"},
-    32: {"stat": 104, "tier": "普通", "range": "70",        "base_gain": 70,  "orig_price": 80,  "short": "体能·普通"},
-    33: {"stat": 104, "tier": "困难", "range": "100",       "base_gain": 100, "orig_price": 100, "short": "体能·困难"},
-    34: {"stat": 105, "tier": "简单", "range": "60",        "base_gain": 60,  "orig_price": 60,  "short": "运控·简单"},
-    35: {"stat": 105, "tier": "普通", "range": "70",        "base_gain": 70,  "orig_price": 80,  "short": "运控·普通"},
-    36: {"stat": 105, "tier": "困难", "range": "100",       "base_gain": 100, "orig_price": 100, "short": "运控·困难"},
+    1:  {"stat": 101, "tier": "简单", "range": "60",        "base_gain": 60,  "orig_price": 60,  "is_hell": False, "short": "投射·简单"},
+    2:  {"stat": 101, "tier": "普通", "range": "70",        "base_gain": 70,  "orig_price": 80,  "is_hell": False, "short": "投射·普通"},
+    3:  {"stat": 101, "tier": "困难", "range": "100",       "base_gain": 100, "orig_price": 100, "is_hell": False, "short": "投射·困难"},
+    4:  {"stat": 0,   "tier": "地狱", "range": "全维+25",   "base_gain": 150, "orig_price": 150, "is_hell": True,  "short": "🌟全维·特级"},
+    7:  {"stat": 102, "tier": "简单", "range": "60",        "base_gain": 60,  "orig_price": 60,  "is_hell": False, "short": "弹跳·简单"},
+    8:  {"stat": 102, "tier": "普通", "range": "70",        "base_gain": 70,  "orig_price": 80,  "is_hell": False, "short": "弹跳·普通"},
+    9:  {"stat": 102, "tier": "困难", "range": "100",       "base_gain": 100, "orig_price": 100, "is_hell": False, "short": "弹跳·困难"},
+    10: {"stat": 103, "tier": "简单", "range": "60",        "base_gain": 60,  "orig_price": 60,  "is_hell": False, "short": "防守·简单"},
+    11: {"stat": 103, "tier": "普通", "range": "70",        "base_gain": 70,  "orig_price": 80,  "is_hell": False, "short": "防守·普通"},
+    12: {"stat": 103, "tier": "困难", "range": "100",       "base_gain": 100, "orig_price": 100, "is_hell": False, "short": "防守·困难"},
+    19: {"stat": 106, "tier": "简单", "range": "60",        "base_gain": 60,  "orig_price": 60,  "is_hell": False, "short": "意识·简单"},
+    20: {"stat": 106, "tier": "普通", "range": "70",        "base_gain": 70,  "orig_price": 80,  "is_hell": False, "short": "意识·普通"},
+    21: {"stat": 106, "tier": "困难", "range": "100",       "base_gain": 100, "orig_price": 100, "is_hell": False, "short": "意识·困难"},
+    31: {"stat": 104, "tier": "简单", "range": "60",        "base_gain": 60,  "orig_price": 60,  "is_hell": False, "short": "体能·简单"},
+    32: {"stat": 104, "tier": "普通", "range": "70",        "base_gain": 70,  "orig_price": 80,  "is_hell": False, "short": "体能·普通"},
+    33: {"stat": 104, "tier": "困难", "range": "100",       "base_gain": 100, "orig_price": 100, "is_hell": False, "short": "体能·困难"},
+    34: {"stat": 105, "tier": "简单", "range": "60",        "base_gain": 60,  "orig_price": 60,  "is_hell": False, "short": "运控·简单"},
+    35: {"stat": 105, "tier": "普通", "range": "70",        "base_gain": 70,  "orig_price": 80,  "is_hell": False, "short": "运控·普通"},
+    36: {"stat": 105, "tier": "困难", "range": "100",       "base_gain": 100, "orig_price": 100, "is_hell": False, "short": "运控·困难"},
 }
 
 
@@ -3721,6 +3727,9 @@ def make_initial_state():
         "note_stat_sum": 175,
         "note_cap_sum": 161,
         "minigame_list": [],
+        "edu_enhance_total_lv": None,
+        "minigame_auto_unlocked": None,
+        "last_minigame_gid": None,
         "main_char_id": None,
         "teammate_char_ids": [],
         "char_talents": {},
@@ -3786,6 +3795,9 @@ def clone_state_snapshot(state: dict) -> dict:
         "note_stat_sum": state.get("note_stat_sum", 175),
         "note_cap_sum": state.get("note_cap_sum", 161),
         "minigame_list": [dict(x) for x in state.get("minigame_list", [])],
+        "edu_enhance_total_lv": state.get("edu_enhance_total_lv"),
+        "minigame_auto_unlocked": state.get("minigame_auto_unlocked"),
+        "last_minigame_gid": state.get("last_minigame_gid"),
         "main_char_id": state.get("main_char_id"),
         "teammate_char_ids": list(state.get("teammate_char_ids", [])),
         "char_talents": {k: dict(v) for k, v in state.get("char_talents", {}).items()},
@@ -4521,6 +4533,14 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
                     _ui_views_discard_suffix(views, "edu_train_loading_view", "common_loading_view")
                 elif vname.endswith("education_skill_choice_view_v2") and state.get("cur_skill_choices"):
                     skill_popup_ready = True
+                elif vname.endswith(("shoot_ball_qmodel_view", "puzzle_qmodel_view")):
+                    # 实机观测到快速/自动结算界面：100% 实锤已解锁地狱以下小游戏自动最高收益
+                    state["minigame_auto_unlocked"] = True
+                elif vname.endswith(("shoot_ball_game_view", "puzzle_main_view")):
+                    # 仅当当前进行的不是地狱难度(gid!=4)且打开了手动界面时，才判定尚未解锁/未启用自动最高
+                    last_gid = state.get("last_minigame_gid")
+                    if last_gid is not None and not MINIGAME_CFG_CATALOG.get(int(last_gid), {}).get("is_hell", False):
+                        state["minigame_auto_unlocked"] = False
                 elif "ui_education_formation_main_player_panel" in vname and not state.get("ycjm_scene"):
                     pass
             else:
@@ -4564,6 +4584,30 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
         if "education.cs_event_finish" in line:
             _ui_views_discard_suffix(views, "story_view", "story_popup_view", "story_end_transition_view")
 
+    # 4b. 场外育成升级项 (edu_enhance) 总等级监听：用于自动区分玩家是否已解锁地狱以下街机小游戏『自动最高』
+    if "edu_enhance.sc_edu_enhance_choice_lv" in line or "edu_enhance.cs_edu_enhance_lv_up" in line:
+        state["_in_edu_enhance_block"] = True
+    if state.get("_in_edu_enhance_block"):
+        tlv_m = re.search(r"total_lv\s*=\s*(\d+)", line)
+        if tlv_m:
+            tlv = int(tlv_m.group(1))
+            state["edu_enhance_total_lv"] = tlv
+            if tlv >= MINIGAME_AUTO_UNLOCK_ENHANCE_LV:
+                state["minigame_auto_unlocked"] = True
+            elif tlv < 100 and state.get("minigame_auto_unlocked") is None:
+                state["minigame_auto_unlocked"] = False
+            state["_in_edu_enhance_block"] = False
+        elif line.strip() == "}":
+            state["_in_edu_enhance_block"] = False
+
+    if state.get("_in_mg_state20_block"):
+        gid_m = re.search(r"game_cfg_id\s*=\s*(\d+)", line)
+        if gid_m:
+            state["last_minigame_gid"] = int(gid_m.group(1))
+            state["_in_mg_state20_block"] = False
+        elif line.strip() == "}":
+            state["_in_mg_state20_block"] = False
+
     # 5. [EDU_MODEL]_SwitchState 状态机（22=选技能，104=周末外出大地图，11=扭蛋三选一，14=街机三选一，105=建筑确认框）
     if "[EDU_MODEL]_SwitchState" in line:
         enter_m = re.search(r"进入状态:\s*(\d+)", line)
@@ -4571,6 +4615,12 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
         if enter_m:
             st_id = int(enter_m.group(1))
             state["edu_state_id"] = st_id
+            if st_id == 20:
+                state["_in_mg_state20_block"] = True
+                gid_m = re.search(r"game_cfg_id\s*=\s*(\d+)", line)
+                if gid_m:
+                    state["last_minigame_gid"] = int(gid_m.group(1))
+                    state["_in_mg_state20_block"] = False
             if st_id in (1, 104):
                 state["in_story_choice"] = False
                 _ui_views_discard_suffix(views, *_STALE_MODAL_CLEANUP_SUFFIXES, "edu_train_loading_view", "common_loading_view")
@@ -5186,41 +5236,78 @@ def calc_gashapon_dynamic_ev(
     return total_ev, short_tag, ps_gain
 
 
+def get_minigame_auto_status(gid: int, price: int, state: dict) -> tuple[bool, str, bool]:
+    """
+    区分当前街机小游戏机台是否为『自动最高收益』：
+    返回 (is_auto_max, auto_mode, is_hell)
+    - 地狱/特级难度 (gid==4 或未知 >=150金): 即使场外升级满级，实机仍需进入手动游玩界面 -> (False, "hell_manual", True)
+    - 地狱难度以下 (简单/普通/困难):
+      - 若已解锁自动结算 (minigame_auto_unlocked=True，或 edu_enhance_total_lv>=120，或未观测到登录/手动证据时的当前版本默认 True):
+        -> (True, "auto_max", False)，必拿满额最高收益（简单+60 / 普通+70 / 困难+100）
+      - 若实锤未解锁自动结算 (minigame_auto_unlocked=False 或 0<=edu_enhance_total_lv<100):
+        -> (False, "manual", False)，按手动期望系数折算
+    """
+    meta = MINIGAME_CFG_CATALOG.get(gid)
+    is_hell = bool(meta.get("is_hell", False)) if meta else (price >= 150)
+    if is_hell:
+        return False, "hell_manual", True
+
+    unlocked = state.get("minigame_auto_unlocked") if isinstance(state, dict) else None
+    if isinstance(unlocked, bool):
+        auto_unlocked = unlocked
+    else:
+        tlv = state.get("edu_enhance_total_lv") if isinstance(state, dict) else None
+        if isinstance(tlv, (int, float)):
+            auto_unlocked = int(tlv) >= MINIGAME_AUTO_UNLOCK_ENHANCE_LV
+        else:
+            # 当前游戏阶段默认已点满场外升级项，地狱以下均为自动最高
+            auto_unlocked = True
+
+    if auto_unlocked:
+        return True, "auto_max", False
+    return False, "manual", False
+
+
 def calc_minigame_dynamic_ev(gid: int, price: int, mates: int, state: dict, strategy: dict) -> tuple[float, str, str]:
     """
-    计算 3号建筑·电玩小游戏的真实有效属性当量 (EV)（场外升级后自动结算必拿满额）：
-    - 简单(60金/打折30~48金): 必拿主属性 +60
-    - 普通(80金/打折40~64金): 必拿主属性 +70
-    - 困难(100金/打折50~80金): 必拿主属性 +100
-    - 特级(cfg_id=4, 150金/打折75~120金): 全六维各 +25 (合计 +150)！
-    - 驻留队友 (👥×1): 触发 teammate_effect 给主角随机推荐/单维 +10 属性 + 默契提升（前期约 +12 EV/人）
+    计算 3号建筑·电玩小游戏的真实有效属性当量 (EV)：
+    - 地狱难度以下（简单60 / 普通70 / 困难100）：
+      - 自动最高 (auto_max=True)：按满额收益计算（前 2~3 周保留原有防提前撞 1200 墙与留钱博扭蛋的 early_mg_scale 折现）；
+      - 手动未解锁 (auto_mode="manual")：按手动期望系数 (MINIGAME_MANUAL_EXPECTED_RATIO) 折算；
+    - 地狱/特级难度 (cfg_id=4, 150金，全六维各+25共+150)：
+      - 实机仍需手动游玩 (auto_mode="hell_manual")，按手动期望系数 (MINIGAME_HELL_MANUAL_EXPECTED_RATIO) 折算；
+    - 驻留队友 (👥×1): 触发 teammate_effect 给主角随机推荐/单维 +10 属性 + 默契提升。
     """
     props = state.get("props", {})
     prop_max = state.get("prop_max", {})
-    growth_rates = state.get("growth_rates", {})
     active_states = state.get("active_states", set())
     round_num = state.get("round", 1)
-    is_early = round_num <= 12
-    w = strategy["weights"]
-    base_w_map = w["stat_base_value"]
-    growth_scale = float(w.get("growth_rate_synergy_scale", 0.35))
-    iso_106_mult = float(w.get("isolated_106_catchup_extra_mult", 1.08))
-    stamina_104_decay = float(w.get("stamina_104_early_decay_ratio", 0.85))
 
     meta = MINIGAME_CFG_CATALOG.get(gid)
     if not meta:
-        tier_s = "困难" if price >= 80 else ("普通" if price >= 60 else "简单")
-        base_g = 100 if price >= 80 else (80 if price >= 60 else 60)
-        meta = {"stat": 0, "tier": tier_s, "range": str(base_g), "base_gain": base_g, "orig_price": price, "short": f"小游戏#{gid}"}
+        is_hell_fb = price >= 150
+        tier_s = "地狱" if is_hell_fb else ("困难" if price >= 80 else ("普通" if price >= 60 else "简单"))
+        base_g = 150 if is_hell_fb else (100 if price >= 80 else (70 if price >= 60 else 60))
+        meta = {
+            "stat": 0,
+            "tier": tier_s,
+            "range": str(base_g),
+            "base_gain": base_g,
+            "orig_price": price,
+            "is_hell": is_hell_fb,
+            "short": f"小游戏#{gid}",
+        }
 
+    is_auto_max, auto_mode, is_hell = get_minigame_auto_status(gid, price, state)
     st_id = meta["stat"]
     base_gain = float(meta["base_gain"])
     orig_price = int(meta["orig_price"])
-    short_name = meta["short"]
+    mode_suffix = "·自动" if is_auto_max else "·手动"
+    short_name = f"{meta['short']}{mode_suffix}"
 
     rem_trains = get_remaining_trains(state)
-    if st_id == 0 and gid == 4:
-        # 全维特级小游戏：按六维分别计算扣除 >=1200 折半与上限截断后的真实有效属性当量
+    if st_id == 0 and (gid == 4 or is_hell):
+        # 全维地狱/特级小游戏：按六维分别计算扣除 >=1200 折半与上限截断后的真实有效属性当量
         per_dim = base_gain / 6.0
         stat_ev = 0.0
         real_tot = 0
@@ -5242,6 +5329,12 @@ def calc_minigame_dynamic_ev(gid: int, price: int, mates: int, state: dict, stra
             short_name = f"{short_name}(实+{real_g})"
     else:
         stat_ev = base_gain
+
+    # 区分自动最高 vs 手动游玩：仅非自动最高时按手动期望折算；地狱以下自动最高 100% 拿满不打折
+    if auto_mode == "hell_manual":
+        stat_ev *= MINIGAME_HELL_MANUAL_EXPECTED_RATIO
+    elif auto_mode == "manual":
+        stat_ev *= MINIGAME_MANUAL_EXPECTED_RATIO
 
     # 若持有扭蛋『小游戏强化/+』对应真实状态（state_id 338:+20体能 / 339:+30体能 / 367:+60体能）
     extra_mg_sta = (
@@ -5278,6 +5371,29 @@ def calc_minigame_dynamic_ev(gid: int, price: int, mates: int, state: dict, stra
 
     disc_tag = f"折{price}金" if price < orig_price else f"{price}金"
     return total_ev, short_name, disc_tag
+
+
+def estimate_blind_sunday_minigame_ev(state: dict, strategy: dict, disc_active: bool = False) -> float:
+    """
+    估算周日未开牌 3 选 1 街机池的期望 EV（6 维随机出 3 台，玩家从中择优 1 台）。
+    使用 3 选 1 顺序统计量期望（而非 6 维均匀简单平均），并按当前自动/手动状态计价。
+    """
+    hard_p = 50 if disc_active else 100
+    norm_p = 40 if disc_active else 80
+    hard_evs = sorted(
+        (calc_minigame_dynamic_ev(gid_k, hard_p, 0, state, strategy)[0] for gid_k in (3, 9, 12, 21, 33, 36)),
+        reverse=True,
+    )
+    norm_evs = sorted(
+        (calc_minigame_dynamic_ev(gid_k, norm_p, 0, state, strategy)[0] for gid_k in (2, 8, 11, 20, 32, 35)),
+        reverse=True,
+    )
+    # 6 选 3 无放回取最大值的精确概率权重：C(5,2)/C(6,3)=10/20, C(4,2)/20=6/20, C(3,2)/20=3/20, C(2,2)/20=1/20
+    best_of_3_w = (0.50, 0.30, 0.15, 0.05, 0.0, 0.0)
+    exp_hard = sum(v * w for v, w in zip(hard_evs, best_of_3_w))
+    exp_norm = sum(v * w for v, w in zip(norm_evs, best_of_3_w))
+    # 周日 3 台机台大概率至少刷出 1 台困难档 (~65%)，否则取普通档最优 (~35%)，附带少量队友驻留期望 +3.2
+    return round(0.65 * exp_hard + 0.35 * exp_norm + 3.2, 1)
 
 
 def calc_shop_bond_item_ev(
@@ -6197,6 +6313,7 @@ def evaluate_weekend_and_shop(state: dict, strategy: dict):
         price = mg["price"]
         total_mates = mg["mates"]
         ui_slot = mg_idx_to_ui_slot.get(int(mg["idx"]), int(mg["idx"]))
+        is_auto_max, auto_mode, is_hell = get_minigame_auto_status(gid, price, state)
         mg_ev, mg_name, disc_tag = calc_minigame_dynamic_ev(gid, price, total_mates, state, strategy)
         if arch_mg_mult != 1.0 and next_week_trains > 0:
             mg_ev = round(mg_ev * arch_mg_mult, 1)
@@ -6208,6 +6325,9 @@ def evaluate_weekend_and_shop(state: dict, strategy: dict):
             "game_id": gid,
             "price": price,
             "mates": total_mates,
+            "auto_max": is_auto_max,
+            "auto_mode": auto_mode,
+            "is_hell": is_hell,
             "score": mg_ev,
             "ev": mg_ev,
             "net_ev": net_mg_ev,
@@ -6604,9 +6724,7 @@ def evaluate_weekend_and_shop(state: dict, strategy: dict):
                     if mg_spec_active:
                         sun_mg_ev_a4 = best_mg["ev"]
                     else:
-                        avg_hard = sum(calc_minigame_dynamic_ev(gid_k, 100, 0, state, strategy)[0] for gid_k in (3, 9, 12, 21, 33, 36)) / 6.0
-                        avg_norm = sum(calc_minigame_dynamic_ev(gid_k, 80, 0, state, strategy)[0] for gid_k in (2, 8, 11, 20, 32, 35)) / 6.0
-                        sun_mg_ev_a4 = round(0.50 * avg_hard + 0.50 * avg_norm + 3.2, 1)
+                        sun_mg_ev_a4 = estimate_blind_sunday_minigame_ev(state, strategy, disc_active=mg_disc_active)
                     sun_mg_lbl_a4 = mg_today_str if mg_spec_active else (f"🎮{mg_disc_tag}周日街机" if mg_disc_active else "🎮周日街机")
                     rem_after_sun_mg = gold_after_sat - sun_mg_cost_a4
                     inv_a4 = plan_shop_investments(rem_after_sun_mg)
@@ -6767,9 +6885,7 @@ def evaluate_weekend_and_shop(state: dict, strategy: dict):
                     if best_mg and mg_spec_active:
                         sun_mg_ev_b3 = best_mg["ev"]
                     else:
-                        avg_hard_b3 = sum(calc_minigame_dynamic_ev(gid_k, 100, 0, state, strategy)[0] for gid_k in (3, 9, 12, 21, 33, 36)) / 6.0
-                        avg_norm_b3 = sum(calc_minigame_dynamic_ev(gid_k, 80, 0, state, strategy)[0] for gid_k in (2, 8, 11, 20, 32, 35)) / 6.0
-                        sun_mg_ev_b3 = round(0.50 * avg_hard_b3 + 0.50 * avg_norm_b3 + 3.2, 1)
+                        sun_mg_ev_b3 = estimate_blind_sunday_minigame_ev(state, strategy, disc_active=mg_disc_active)
                     sun_mg_lbl_b3 = mg_today_str if (best_mg and mg_spec_active) else f"🎮{mg_disc_tag}周日街机(约45金)"
                     rem_after_mg_b3 = gold_after_w - sun_mg_cost_b3
                     inv_b3 = plan_shop_investments(rem_after_mg_b3)
@@ -6874,9 +6990,7 @@ def evaluate_weekend_and_shop(state: dict, strategy: dict):
                         if best_mg and mg_spec_active:
                             sun_mg_ev_d3 = best_mg["ev"]
                         else:
-                            avg_hard_d3 = sum(calc_minigame_dynamic_ev(gid_k, 100, 0, state, strategy)[0] for gid_k in (3, 9, 12, 21, 33, 36)) / 6.0
-                            avg_norm_d3 = sum(calc_minigame_dynamic_ev(gid_k, 80, 0, state, strategy)[0] for gid_k in (2, 8, 11, 20, 32, 35)) / 6.0
-                            sun_mg_ev_d3 = round(0.50 * avg_hard_d3 + 0.50 * avg_norm_d3 + 3.2, 1)
+                            sun_mg_ev_d3 = estimate_blind_sunday_minigame_ev(state, strategy, disc_active=mg_disc_active)
                         sun_mg_lbl_d3 = mg_today_str if (best_mg and mg_spec_active) else f"🎮{mg_disc_tag}周日街机(约45金)"
                         rem_after_mg_d3 = gold - sun_mg_cost_d3
                         inv_d3 = plan_shop_investments(rem_after_mg_d3)
@@ -7020,15 +7134,7 @@ def evaluate_weekend_and_shop(state: dict, strategy: dict):
                         if best_mg and mg_spec_active:
                             sun_mg_ev_e3 = best_mg["ev"]
                         else:
-                            avg_hard_e3 = sum(
-                                calc_minigame_dynamic_ev(gid_k, 100, 0, state, strategy)[0]
-                                for gid_k in (3, 9, 12, 21, 33, 36)
-                            ) / 6.0
-                            avg_norm_e3 = sum(
-                                calc_minigame_dynamic_ev(gid_k, 80, 0, state, strategy)[0]
-                                for gid_k in (2, 8, 11, 20, 32, 35)
-                            ) / 6.0
-                            sun_mg_ev_e3 = round(0.50 * avg_hard_e3 + 0.50 * avg_norm_e3 + 3.2, 1)
+                            sun_mg_ev_e3 = estimate_blind_sunday_minigame_ev(state, strategy, disc_active=mg_disc_active)
                         sun_mg_lbl_e3 = (
                             mg_today_str if (best_mg and mg_spec_active) else f"🎮{mg_disc_tag}周日街机(约45金)"
                         )
@@ -12290,7 +12396,11 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
                     pending_event_learn = None
                     last_rendered_skill_sig = None
                     skill_state_buf[0] = ""
+                    prev_enhance_lv = state.get("edu_enhance_total_lv")
+                    prev_mg_auto = state.get("minigame_auto_unlocked")
                     fresh = make_initial_state()
+                    fresh["edu_enhance_total_lv"] = prev_enhance_lv
+                    fresh["minigame_auto_unlocked"] = prev_mg_auto
                     state.clear()
                     state.update(fresh)
                     print("\n🎉 检测到新的一局育成开始！状态已重置。")
