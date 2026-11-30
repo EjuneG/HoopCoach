@@ -963,6 +963,69 @@ class TestV010EVCore(unittest.TestCase):
         st_gt["active_gold_task"] = {"status": 1, "target": 650, "deadline_round": 31}
         self.assertFalse(lc.eval_shop_bond_buy_advice(1111, 100, st_gt, strategy=self.strategy)["recommend"])
 
+    # ------------------------------------------------------------------
+    # 22. 周日划船特活取消穷鬼惩罚双标豁免 + 已买 #82 笔记彩蛋自动解除 120 金底仓
+    # ------------------------------------------------------------------
+    def test_22_sunday_boating_no_double_standard_and_note_egg_bought(self):
+        # 1) 实机复现：W3 周日(海滩前夕 ER=21) ps=57/130、gold=42、哨子事件已弹完、划船特活(status=3) + 野餐/划船各 1 队友
+        #    无论本局是否已买 #82 笔记彩蛋，外出野餐(+90体➔130)都必须稳赢划船特活(+30体➔87) >= 10 EV
+        base_sels = {
+            17: {"sel_id": 17, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
+            19: {"sel_id": 19, "status": 1, "ps_cost": 0, "base_gold": 60, "tips_gold": 20, "total_gold": 80},
+            20: {"sel_id": 20, "status": 1, "ps_cost": -25, "base_gold": 110, "tips_gold": 30, "total_gold": 140},
+            6: {"sel_id": 6, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
+            13: {"sel_id": 13, "status": 3, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
+            14: {"sel_id": 14, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
+        }
+        st_w3_sun = _make_base_state(exp_round=21, round_no=21, ps=57, gold=42)
+        st_w3_sun["round_type"] = 2
+        st_w3_sun["weekend_day"] = 2
+        st_w3_sun["fired_70"] = True
+        st_w3_sun["fired_71"] = True
+        st_w3_sun["props"] = {101: 1160, 102: 1269, 103: 855, 104: 1255, 105: 841, 106: 927}
+        st_w3_sun["weekend_selections"] = dict(base_sels)
+        st_w3_sun["weekend_teammates"] = {14: 1, 13: 1, 19: 1, 20: 1}
+
+        for bought in (False, True):
+            st_case = lc.clone_state_snapshot(st_w3_sun)
+            st_case["note_egg_bought"] = bought
+            wk = lc.evaluate_weekend_and_shop(st_case, self.strategy)
+            ev_rest = wk["act_ev_map"][(1, 14)]["total_ev"]
+            ev_out = wk["act_ev_map"][(1, 13)]["total_ev"]
+            self.assertEqual(wk["best_act"], (1, 14), f"note_egg_bought={bought} 时 57 体进海滩必须首选野餐，实际: {wk['headline']}")
+            self.assertGreater(ev_rest - ev_out, 12.0, f"note_egg_bought={bought} 时野餐应稳压划船特活: {ev_rest} vs {ev_out}")
+
+        # 2) 已买 #82 后：解除 120 金刚需斜率与周日盲盒彩蛋笔记溢价，且周日低金不打工不再倒扣 -16.0
+        st_unbought = lc.clone_state_snapshot(st_w3_sun)
+        st_unbought["note_egg_bought"] = False
+        st_bought = lc.clone_state_snapshot(st_w3_sun)
+        st_bought["note_egg_bought"] = True
+        self.assertLess(lc.calc_keep_gold_ev(120, st_bought), lc.calc_keep_gold_ev(120, st_unbought) - 15.0)
+        self.assertLess(
+            lc.calc_sunday_blind_gasha_ev(120, st_bought)["tier4_ev"],
+            lc.calc_sunday_blind_gasha_ev(120, st_unbought)["tier4_ev"] - 20.0,
+        )
+        # W2 周日 50 金（原本刚好踩中 <50 的 120 金防踏空线）在已买笔记后留钱斜率明显下降
+        st_w2_nb = _make_base_state(exp_round=14, round_no=12, ps=100, gold=40)
+        st_w2_b = lc.clone_state_snapshot(st_w2_nb)
+        st_w2_b["note_egg_bought"] = True
+        self.assertLess(lc.calc_keep_gold_ev(50, st_w2_b), lc.calc_keep_gold_ev(50, st_w2_nb) - 8.0)
+
+        # 3) 日志状态机自动识别 pending_team_building_list = { {cfg_id = 82} }，且跨新局(experience_round=1)自动清零
+        st_tok = lc.make_initial_state()
+        self.assertFalse(st_tok["note_egg_bought"])
+        lc.update_state_from_token(st_tok, "experience_round = 7\npending_team_building_list = { {cfg_id = 82} }")
+        self.assertTrue(st_tok["note_egg_bought"])
+        lc.update_state_from_token(st_tok, "experience_round = 1")
+        self.assertFalse(st_tok["note_egg_bought"])
+
+        # 4) 划船特活单次 +40 属性在 1180 处应按单次跨 1200 折半(实 +30)，不得按 2*(+20)=+40 虚高
+        st_1180 = lc.clone_state_snapshot(st_w3_sun)
+        st_1180["props"] = {k: 1180 for k in range(101, 107)}
+        st_1180["weekend_teammates"] = {}
+        wk_1180 = lc.evaluate_weekend_and_shop(st_1180, self.strategy)
+        self.assertIn("实+30", wk_1180["act_ev_map"][(1, 13)]["compact"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

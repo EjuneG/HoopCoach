@@ -3735,6 +3735,7 @@ def make_initial_state():
         "weekend_day": 0,  # 0=平时, 1=周六(周末第1动), 2=周日(周末第2动)
         "fired_70": False,
         "fired_71": False,
+        "note_egg_bought": False,
         "mgr_energy": 0,
         "mgr_explosive": 0,
         "mgr_max_explosive": 99,
@@ -3801,6 +3802,7 @@ def clone_state_snapshot(state: dict) -> dict:
         "weekend_day": state.get("weekend_day", 0),
         "fired_70": state.get("fired_70", False),
         "fired_71": state.get("fired_71", False),
+        "note_egg_bought": bool(state.get("note_egg_bought", False)),
         "mgr_energy": state.get("mgr_energy", 0),
         "mgr_explosive": state.get("mgr_explosive", 0),
         "mgr_max_explosive": state.get("mgr_max_explosive", 99),
@@ -4110,6 +4112,11 @@ def update_state_from_token(state: dict, tok: str):
     erm = re.search(r"\bexperience_round\s*=\s*(\d+)", tok)
     if erm:
         exp_r_new = int(erm.group(1))
+        prev_exp_r = int(state.get("exp_round", 0) or 0)
+        if exp_r_new <= 2 and prev_exp_r >= 5:
+            state["note_egg_bought"] = False
+            state["fired_70"] = False
+            state["fired_71"] = False
         state["exp_round"] = exp_r_new
         if exp_r_new >= 49:
             # 毕业决赛日 (R49)：强制清除末周周六(R48，含百目鬼周六加训)残留的周末出行状态
@@ -4134,6 +4141,14 @@ def update_state_from_token(state: dict, tok: str):
             state["weekend_train_cmds"] = []
             if state.get("round_type") == 2:
                 state["round_type"] = 0
+
+    # 检测本局是否已购入 #82『直接计算一次笔记』彩蛋（单局限 1 次；购入后服务端下发 pending_team_building_list = { {cfg_id = 82} }）
+    if "pending_team_building_list" in tok and re.search(
+        r"pending_team_building_list\s*=\s*\{\s*(?:\[\d+\]\s*=\s*)?\{[^}]*\bcfg_id\s*=\s*82\b",
+        tok,
+        re.S,
+    ):
+        state["note_egg_bought"] = True
 
     # 提取当前持有金币 (currency_list 中 key = 1)
     cm = re.search(r"currency_list\s*=\s*\{\s*(?:\[\d+\]\s*=\s*)?\{key\s*=\s*1,\s*value\s*=\s*(\d+)\}", tok)
@@ -5611,7 +5626,17 @@ def calc_keep_gold_ev(rem_gold: float, state: dict, is_final_single_weekend: boo
         g2 = max(0.0, min(g, tier2_cap) - tier1_cap)
         g3 = max(0.0, g - max(tier1_cap, tier2_cap))
         return round((g1 * 0.28 + g2 * 0.16 + g3 * 0.08) * (1.0 + (arch_gold_mult - 1.0) * 0.5), 1)
+    note_egg_bought = bool(state.get("note_egg_bought", False))
     if week_no == 3:
+        if note_egg_bought:
+            # 本局已买过 #82 彩蛋笔记（单局限 1 次）：不再需要为它硬攒 120 金，仅保留海滩周买药/普通周转金的平滑估价
+            need_base = max(0.0, 60.0 - sat_allow)
+            buf_cap = need_base + 80.0
+            g0 = min(g, need_base)
+            g1 = max(0.0, min(g, buf_cap) - need_base)
+            g2 = max(0.0, min(g, 220.0) - buf_cap)
+            g3 = max(0.0, g - max(220.0, buf_cap))
+            return round((g0 * 0.42 + g1 * 0.32 + g2 * 0.22 + g3 * 0.14) * arch_gold_mult, 1)
         # 第3周周日(R21)特例：下周是第4周海滩合宿(R22)，周一无比赛(+0金)！必须直接带足 120 金出周日，下周六才有 120 金买彩蛋笔记
         need_120 = max(0.0, 120.0 - sat_allow)
         buf_cap = need_120 + 60.0
@@ -5622,8 +5647,12 @@ def calc_keep_gold_ev(rem_gold: float, state: dict, is_final_single_weekend: boo
         return round((g0 * 0.56 + g1 * 0.38 + g2 * 0.26 + g3 * 0.18) * arch_gold_mult, 1)
     # 第1、2、4、5周：下周一均有比赛固定 +70 金！留 50 金即可在下周六凑满 120 金（50+70=120），50~120 金为平日买药/T0道具及连抽缓冲
     passive_next = 70.0 + sat_allow
-    need_120 = max(0.0, 120.0 - passive_next)  # 无周六补助时为 50 金；有 80/110 金周六补助时为 0 金！
-    buf_cap = need_120 + (45.0 if (sat_allow >= 80.0 and week_no >= 4) else 70.0)
+    need_120 = 0.0 if note_egg_bought else max(0.0, 120.0 - passive_next)  # 已买笔记或有 80/110 金周六补助时无需凑 120 金！
+    buf_cap = (
+        (45.0 if (sat_allow >= 80.0 and week_no >= 4) else 90.0)
+        if note_egg_bought
+        else (need_120 + (45.0 if (sat_allow >= 80.0 and week_no >= 4) else 70.0))
+    )
     g0 = min(g, need_120)
     g1 = max(0.0, min(g, buf_cap) - need_120)
     g2 = max(0.0, min(g, 200.0) - buf_cap)
@@ -5634,6 +5663,8 @@ def calc_keep_gold_ev(rem_gold: float, state: dict, is_final_single_weekend: boo
     w_mult = 1.0 if week_no <= 4 else 0.88
     # 第5周：>200 金的富余部分边际价值显著下降（实测第6周周末常攒 500+、R48 余 700+ 金花不完），g3 系数 0.18 ➔ 0.11（折后约 0.10/金）
     g3_rate = 0.18 if week_no <= 4 else 0.11
+    if note_egg_bought:
+        return round((g1 * 0.38 + g2 * 0.26 + g3 * g3_rate) * w_mult * arch_gold_mult, 1)
     return round((g0 * 0.62 + g1 * 0.40 + g2 * 0.28 + g3 * g3_rate) * w_mult * arch_gold_mult, 1)
 
 
@@ -5664,8 +5695,11 @@ def calc_sunday_blind_gasha_ev(
     high_roll_t3 = 12.0 if rem_turns >= 14 else (8.0 if rem_turns >= 10 else (3.0 if rem_turns >= 4 else 0.0))
     high_roll_t2 = 6.0 if rem_turns >= 14 else (3.0 if rem_turns >= 10 else 0.0)
     arch_g_mult = float(detect_lineup_archetype(state).get("gasha_ev_mult", 1.0))
-    # 82 号彩蛋笔记在任何流派都保底 100% 原值，仅对非笔记扭蛋池按流派微调
-    tier4_ev = round(0.16 * note_ev + (0.74 * 112.0 + 0.10 * 12.0 + 5.6 + high_roll_t4) * arch_g_mult, 1)
+    # 82 号彩蛋笔记在任何流派都保底 100% 原值，仅对非笔记扭蛋池按流派微调；本局已购入 #82 后彩蛋池不再计入笔记溢价
+    if bool(state.get("note_egg_bought", False)):
+        tier4_ev = round((0.90 * 112.0 + 0.10 * 12.0 + 5.6 + high_roll_t4 * 0.7) * arch_g_mult, 1)
+    else:
+        tier4_ev = round(0.16 * note_ev + (0.74 * 112.0 + 0.10 * 12.0 + 5.6 + high_roll_t4) * arch_g_mult, 1)
 
     c1, c2, c3, c4 = (30, 40, 50, 60) if gasha_discount else (60, 80, 100, 120)
     tier_specs = {
@@ -6525,18 +6559,18 @@ def evaluate_weekend_and_shop(state: dict, strategy: dict):
 
     rest_est_gain = 70 + rest_mates * 20
     rest_short = f"🧺外出野餐(+{rest_est_gain}体" + (f"·👥{rest_mates})" if rest_mates else ")")
-    out_20_pairs = [
-        calc_stat_gain_ev(k, 20, props, prop_max, strategy, round_num, True, rem_trains_now)
-        for k in range(101, 107)
-    ]
-    out_20_ev = sum(p[0] for p in out_20_pairs) / 6.0
-    out_20_real = sum(p[1] for p in out_20_pairs) / 6.0
     out_mult = 2 if out_spec_active else 1
     out_base_raw = 20 * out_mult
-    out_base_stat_ev = round(out_20_ev * out_mult, 1)
+    out_base_pairs = [
+        calc_stat_gain_ev(k, out_base_raw, props, prop_max, strategy, round_num, True, rem_trains_now)
+        for k in range(101, 107)
+    ]
+    out_base_ev_avg = sum(p[0] for p in out_base_pairs) / 6.0
+    out_base_real_avg = sum(p[1] for p in out_base_pairs) / 6.0
+    out_base_stat_ev = round(out_base_ev_avg, 1)
     out_mate_raw = out_mates * 10
     out_raw_total = out_base_raw + out_mate_raw
-    out_real_total = int(round(out_20_real * out_mult + out_mates * mate_10_real))
+    out_real_total = int(round(out_base_real_avg + out_mates * mate_10_real))
     out_stat_str = f"+{out_base_raw}+{out_mate_raw}属" if out_mates > 0 else f"+{out_base_raw}属"
     if out_real_total < out_raw_total:
         out_stat_str += f"·实+{out_real_total}"
@@ -6544,7 +6578,7 @@ def evaluate_weekend_and_shop(state: dict, strategy: dict):
         f"🚣{'🔥划船特活' if out_spec_active else '公园划船'}(+30体{out_stat_str}"
         + (f"·👥{out_mates})" if out_mates else ")")
     )
-    out_no_mate_real = int(round(out_20_real * out_mult))
+    out_no_mate_real = int(round(out_base_real_avg))
     out_no_mate_stat_str = f"+{out_base_raw}属" + (f"·实+{out_no_mate_real}" if out_no_mate_real < out_base_raw else "")
     sun_out_no_mate_short = f"🚣{'🔥划船特活' if out_spec_active else '公园划船'}(+30体{out_no_mate_stat_str})"
     # 仅当体力真正低于下周安全底线 safe_ps_floor 时才将外出野餐纳入备选，杜绝中高体力(如70~100体)纯回体空过
@@ -7540,12 +7574,13 @@ def evaluate_weekend_and_shop(state: dict, strategy: dict):
                 })
 
         # 外出野餐 / 公园划船 (+ 可用现钱购买商店高优道具)
-        # 注意：除第4周海滩合宿(week_no==3的下一周)周一无比赛外，其余周一比赛固定+70金；若周日结束现钱+下周一比赛金 < 120金且放弃打工，下周六将买不起120金彩蛋笔记
+        # 注意：除第4周海滩合宿(week_no==3的下一周)周一无比赛外，其余周一比赛固定+70金；若尚未买过 #82 彩蛋笔记，周日结束现钱+下周一比赛金 < 120金且放弃打工会导致下周六买不起 120金彩蛋笔记
         mon_match_gold = 0 if week_no == 3 else (210 if week_no >= 6 else 70)
         act_st_now = state.get("active_states", set())
         sat_allow_now = 110 if 492 in act_st_now else (80 if 323 in act_st_now else (40 if 322 in act_st_now else 0))
         broke_floor_120 = max(0, 120 - mon_match_gold - sat_allow_now)  # W1/2/4/5为50金，W3(进海滩前)为120金
-        no_work_broke_pen = (16.0 if (week_no <= 5 and gold < broke_floor_120) else 0.0)
+        note_egg_bought_now = bool(state.get("note_egg_bought", False))
+        no_work_broke_pen = (0.0 if note_egg_bought_now else (16.0 if (week_no <= 5 and gold < broke_floor_120) else 0.0))
         if next_week_trains > 0:
             inv_r = plan_shop_investments(gold)
             w_r = inv_r["w_gain"]
@@ -7570,7 +7605,8 @@ def evaluate_weekend_and_shop(state: dict, strategy: dict):
             out_ps_ev = v_ps_delta(ps, min(ps_cap, ps + out_gain), extra_w_gain=w_o)
             stat_o = plan_final_shop_stats(gold - inv_o["cost"])
             rem_g_o = gold - inv_o["cost"] - stat_o["cost"]
-            out_broke_pen = (0.0 if out_spec_active else no_work_broke_pen)
+            # 划船特活同样为 0 金收入，不再豁免 no_work_broke_pen，杜绝低金低体时双标反杀外出野餐
+            out_broke_pen = no_work_broke_pen
             ev_out = round(
                 inv_o["ev"] + out_ps_ev + out_base_stat_ev + out_mates * mate_stat_10_ev + stat_o["ev"] + keep_gold_ev(rem_g_o) - out_broke_pen,
                 1,

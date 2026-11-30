@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "updated_at": "2026-11-30T17:30:21+08:00",
+  "updated_at": "2026-12-01T03:38:48+08:00",
   "notes": "《篮球少女：飞跃巅峰》全量技能真值库（同步自 hoopgirls.live/data/skills.json 并关联 characters.json）。包含普通技/动作蓝卡/高级金技/红色进化彩技/角色固有与专属被动，附带上下位覆盖链、职责位置偏好与双维进攻触发域。",
   "skills": {
     "200101": {
@@ -1661,7 +1661,8 @@
       ],
       "preferred_roles": [
         "防守者"
-      ]
+      ],
+      "skill_trigger_domain": "defense_action"
     },
     "210029": {
       "skill_id": 210029,
@@ -1681,7 +1682,8 @@
       ],
       "preferred_roles": [
         "防守者"
-      ]
+      ],
+      "skill_trigger_domain": "defense_action"
     },
     "210030": {
       "skill_id": 210030,
@@ -1701,7 +1703,8 @@
       ],
       "preferred_roles": [
         "防守者"
-      ]
+      ],
+      "skill_trigger_domain": "defense_action"
     },
     "210036": {
       "skill_id": 210036,
@@ -1907,7 +1910,8 @@
       "net_score_delta_on_upgrade": 25,
       "preferred_roles": [
         "防守者"
-      ]
+      ],
+      "skill_trigger_domain": "defense_action"
     },
     "210047": {
       "skill_id": 210047,
@@ -1928,7 +1932,8 @@
       "net_score_delta_on_upgrade": 25,
       "preferred_roles": [
         "防守者"
-      ]
+      ],
+      "skill_trigger_domain": "defense_action"
     },
     "210048": {
       "skill_id": 210048,
@@ -1949,7 +1954,8 @@
       "net_score_delta_on_upgrade": 25,
       "preferred_roles": [
         "防守者"
-      ]
+      ],
+      "skill_trigger_domain": "defense_action"
     },
     "210049": {
       "skill_id": 210049,
@@ -3539,7 +3545,6 @@
         210146
       ],
       "preferred_roles": [
-        "组织者",
         "得分手"
       ]
     },
@@ -3832,7 +3837,6 @@
       ],
       "net_score_delta_on_upgrade": 25,
       "preferred_roles": [
-        "组织者",
         "得分手"
       ]
     },
@@ -3993,7 +3997,6 @@
       "level": 1,
       "skill_group": 210155,
       "preferred_roles": [
-        "组织者",
         "得分手"
       ],
       "skill_trigger_domain": "shot_action",
@@ -4015,7 +4018,6 @@
       "level": 1,
       "skill_group": 210156,
       "preferred_roles": [
-        "组织者",
         "得分手"
       ],
       "skill_trigger_domain": "shot_action",
@@ -4073,7 +4075,6 @@
       "level": 2,
       "skill_group": 210159,
       "preferred_roles": [
-        "组织者",
         "得分手"
       ],
       "skill_trigger_domain": "shot_action",
@@ -4225,8 +4226,7 @@
       "level": 2,
       "skill_group": 210175,
       "preferred_roles": [
-        "组织者",
-        "防守者"
+        "组织者"
       ]
     },
     "210176": {
@@ -4243,8 +4243,7 @@
       "level": 2,
       "skill_group": 210176,
       "preferred_roles": [
-        "组织者",
-        "防守者"
+        "组织者"
       ]
     },
     "210177": {
@@ -4295,7 +4294,6 @@
       "level": 1,
       "skill_group": 210179,
       "preferred_roles": [
-        "组织者",
         "得分手"
       ],
       "skill_trigger_domain": "shot_action",
@@ -4317,7 +4315,6 @@
       "level": 1,
       "skill_group": 210180,
       "preferred_roles": [
-        "组织者",
         "得分手"
       ],
       "skill_trigger_domain": "shot_action",
@@ -4375,7 +4372,6 @@
       "level": 2,
       "skill_group": 210183,
       "preferred_roles": [
-        "组织者",
         "得分手"
       ],
       "skill_trigger_domain": "shot_action",
@@ -5912,9 +5908,6 @@
       "skill_group": 210269,
       "replaced_by_skill_ids": [
         210271
-      ],
-      "preferred_roles": [
-        "防守者"
       ]
     },
     "210270": {
@@ -5950,10 +5943,7 @@
       "replaces_skill_ids": [
         210269
       ],
-      "net_score_delta_on_upgrade": 25,
-      "preferred_roles": [
-        "防守者"
-      ]
+      "net_score_delta_on_upgrade": 25
     },
     "210272": {
       "skill_id": 210272,
@@ -6072,7 +6062,8 @@
       ],
       "preferred_roles": [
         "防守者"
-      ]
+      ],
+      "skill_trigger_domain": "defense_action"
     },
     "210278": {
       "skill_id": 210278,
@@ -6094,7 +6085,8 @@
       "net_score_delta_on_upgrade": 25,
       "preferred_roles": [
         "防守者"
-      ]
+      ],
+      "skill_trigger_domain": "defense_action"
     },
     "210279": {
       "skill_id": 210279,
@@ -6114,7 +6106,8 @@
       ],
       "preferred_roles": [
         "防守者"
-      ]
+      ],
+      "skill_trigger_domain": "defense_action"
     },
     "210280": {
       "skill_id": 210280,
@@ -6135,7 +6128,8 @@
       "net_score_delta_on_upgrade": 25,
       "preferred_roles": [
         "防守者"
-      ]
+      ],
+      "skill_trigger_domain": "defense_action"
     },
     "210281": {
       "skill_id": 210281,
@@ -6155,7 +6149,8 @@
       ],
       "preferred_roles": [
         "防守者"
-      ]
+      ],
+      "skill_trigger_domain": "defense_action"
     },
     "210282": {
       "skill_id": 210282,
@@ -6176,7 +6171,8 @@
       "net_score_delta_on_upgrade": 25,
       "preferred_roles": [
         "防守者"
-      ]
+      ],
+      "skill_trigger_domain": "defense_action"
     },
     "210283": {
       "skill_id": 210283,
@@ -6578,8 +6574,7 @@
         210343
       ],
       "preferred_roles": [
-        "篮板手",
-        "防守者"
+        "篮板手"
       ]
     },
     "210305": {
@@ -6658,9 +6653,6 @@
       "replaced_by_skill_ids": [
         210347
       ],
-      "preferred_roles": [
-        "得分手"
-      ],
       "preferred_style": "速度"
     },
     "210309": {
@@ -6679,9 +6671,6 @@
       "replaced_by_skill_ids": [
         210348
       ],
-      "preferred_roles": [
-        "得分手"
-      ],
       "preferred_style": "力量"
     },
     "210310": {
@@ -6699,9 +6688,6 @@
       "skill_group": 210310,
       "replaced_by_skill_ids": [
         210349
-      ],
-      "preferred_roles": [
-        "得分手"
       ],
       "preferred_style": "技巧"
     },
@@ -6774,9 +6760,6 @@
       "skill_group": 210314,
       "replaced_by_skill_ids": [
         210353
-      ],
-      "preferred_roles": [
-        "得分手"
       ]
     },
     "210315": {
@@ -6896,8 +6879,7 @@
         210360
       ],
       "preferred_roles": [
-        "组织者",
-        "得分手"
+        "组织者"
       ]
     },
     "210322": {
@@ -7342,8 +7324,7 @@
       ],
       "net_score_delta_on_upgrade": 25,
       "preferred_roles": [
-        "篮板手",
-        "防守者"
+        "篮板手"
       ]
     },
     "210344": {
@@ -7426,9 +7407,6 @@
         210308
       ],
       "net_score_delta_on_upgrade": 25,
-      "preferred_roles": [
-        "得分手"
-      ],
       "preferred_style": "速度"
     },
     "210348": {
@@ -7448,9 +7426,6 @@
         210309
       ],
       "net_score_delta_on_upgrade": 25,
-      "preferred_roles": [
-        "得分手"
-      ],
       "preferred_style": "力量"
     },
     "210349": {
@@ -7470,9 +7445,6 @@
         210310
       ],
       "net_score_delta_on_upgrade": 25,
-      "preferred_roles": [
-        "得分手"
-      ],
       "preferred_style": "技巧"
     },
     "210350": {
@@ -7548,10 +7520,7 @@
       "replaces_skill_ids": [
         210314
       ],
-      "net_score_delta_on_upgrade": 25,
-      "preferred_roles": [
-        "得分手"
-      ]
+      "net_score_delta_on_upgrade": 25
     },
     "210354": {
       "skill_id": 210354,
@@ -7676,8 +7645,7 @@
       ],
       "net_score_delta_on_upgrade": 25,
       "preferred_roles": [
-        "组织者",
-        "得分手"
+        "组织者"
       ]
     },
     "210361": {
@@ -7989,9 +7957,6 @@
       "skill_group": 210376,
       "replaced_by_skill_ids": [
         210377
-      ],
-      "preferred_roles": [
-        "防守者"
       ]
     },
     "210377": {
@@ -8010,10 +7975,7 @@
       "replaces_skill_ids": [
         210376
       ],
-      "net_score_delta_on_upgrade": 25,
-      "preferred_roles": [
-        "防守者"
-      ]
+      "net_score_delta_on_upgrade": 25
     },
     "210378": {
       "skill_id": 210378,
@@ -8050,6 +8012,9 @@
       "skill_group": 210379,
       "replaced_by_skill_ids": [
         210381
+      ],
+      "preferred_roles": [
+        "得分手"
       ]
     },
     "210380": {
@@ -8089,7 +8054,10 @@
       "replaces_skill_ids": [
         210379
       ],
-      "net_score_delta_on_upgrade": 25
+      "net_score_delta_on_upgrade": 25,
+      "preferred_roles": [
+        "得分手"
+      ]
     },
     "210382": {
       "skill_id": 210382,
@@ -8178,13 +8146,18 @@
         210396
       ],
       "net_score_delta_on_upgrade": 25,
+      "is_action_card": true,
       "preferred_roles": [
         "得分手"
       ],
       "preferred_attrs": [
-        "投射",
-        "弹跳"
+        "弹跳",
+        "投射"
       ],
+      "action_attr_weights": {
+        "弹跳": 80,
+        "投射": 40
+      },
       "skill_trigger_domain": "shot_action",
       "stance_zone": "mid",
       "shot_actions": [
@@ -8208,6 +8181,7 @@
         210397
       ],
       "net_score_delta_on_upgrade": 25,
+      "is_action_card": true,
       "preferred_roles": [
         "得分手"
       ],
@@ -8215,6 +8189,10 @@
         "弹跳",
         "体能"
       ],
+      "action_attr_weights": {
+        "弹跳": 80,
+        "体能": 40
+      },
       "skill_trigger_domain": "shot_action",
       "shot_actions": [
         "dunk"
@@ -8237,6 +8215,7 @@
         210398
       ],
       "net_score_delta_on_upgrade": 25,
+      "is_action_card": true,
       "preferred_roles": [
         "得分手"
       ],
@@ -8244,6 +8223,10 @@
         "投射",
         "运控"
       ],
+      "action_attr_weights": {
+        "投射": 80,
+        "运控": 40
+      },
       "skill_trigger_domain": "shot_action",
       "stance_zone": "far",
       "shot_actions": [
@@ -8267,6 +8250,7 @@
         210399
       ],
       "net_score_delta_on_upgrade": 25,
+      "is_action_card": true,
       "preferred_roles": [
         "得分手"
       ],
@@ -8274,6 +8258,10 @@
         "投射",
         "弹跳"
       ],
+      "action_attr_weights": {
+        "投射": 80,
+        "弹跳": 40
+      },
       "skill_trigger_domain": "shot_action",
       "shot_actions": [
         "mid_shot"
@@ -8296,13 +8284,19 @@
         210400
       ],
       "net_score_delta_on_upgrade": 25,
+      "is_action_card": true,
       "preferred_roles": [
         "防守者"
       ],
       "preferred_attrs": [
         "防守",
         "运控"
-      ]
+      ],
+      "action_attr_weights": {
+        "防守": 80,
+        "运控": 40
+      },
+      "skill_trigger_domain": "defense_action"
     },
     "210391": {
       "skill_id": 210391,
@@ -8397,7 +8391,7 @@
     "210396": {
       "skill_id": 210396,
       "name": "转体上篮",
-      "rarity": "白",
+      "rarity": "蓝",
       "quality": 1,
       "role_tag": "通用",
       "desc": "获得转体上篮动作，动作威力：弹跳*70%+投射*30%",
@@ -8410,13 +8404,18 @@
       "replaced_by_skill_ids": [
         210386
       ],
+      "is_action_card": true,
       "preferred_roles": [
         "得分手"
       ],
       "preferred_attrs": [
-        "投射",
-        "弹跳"
+        "弹跳",
+        "投射"
       ],
+      "action_attr_weights": {
+        "弹跳": 70,
+        "投射": 30
+      },
       "skill_trigger_domain": "shot_action",
       "shot_actions": [
         "layup"
@@ -8425,7 +8424,7 @@
     "210397": {
       "skill_id": 210397,
       "name": "快速扣篮",
-      "rarity": "白",
+      "rarity": "蓝",
       "quality": 1,
       "role_tag": "通用",
       "desc": "获得快速扣篮动作，动作威力：弹跳*70%+运控*30%",
@@ -8438,6 +8437,7 @@
       "replaced_by_skill_ids": [
         210387
       ],
+      "is_action_card": true,
       "preferred_roles": [
         "得分手"
       ],
@@ -8445,6 +8445,10 @@
         "弹跳",
         "运控"
       ],
+      "action_attr_weights": {
+        "弹跳": 70,
+        "运控": 30
+      },
       "skill_trigger_domain": "shot_action",
       "shot_actions": [
         "dunk"
@@ -8453,7 +8457,7 @@
     "210398": {
       "skill_id": 210398,
       "name": "快速三分",
-      "rarity": "白",
+      "rarity": "蓝",
       "quality": 1,
       "role_tag": "通用",
       "desc": "获得快速三分动作，动作威力：投射*70%+运控*30%",
@@ -8466,6 +8470,7 @@
       "replaced_by_skill_ids": [
         210388
       ],
+      "is_action_card": true,
       "preferred_roles": [
         "得分手"
       ],
@@ -8473,6 +8478,10 @@
         "投射",
         "运控"
       ],
+      "action_attr_weights": {
+        "投射": 70,
+        "运控": 30
+      },
       "skill_trigger_domain": "shot_action",
       "shot_actions": [
         "three"
@@ -8481,7 +8490,7 @@
     "210399": {
       "skill_id": 210399,
       "name": "快速中投",
-      "rarity": "白",
+      "rarity": "蓝",
       "quality": 1,
       "role_tag": "通用",
       "desc": "获得快速中投动作，动作威力：投射*70%+运控*30%",
@@ -8494,6 +8503,7 @@
       "replaced_by_skill_ids": [
         210389
       ],
+      "is_action_card": true,
       "preferred_roles": [
         "得分手"
       ],
@@ -8501,6 +8511,10 @@
         "投射",
         "运控"
       ],
+      "action_attr_weights": {
+        "投射": 70,
+        "运控": 30
+      },
       "skill_trigger_domain": "shot_action",
       "shot_actions": [
         "mid_shot"
@@ -8509,7 +8523,7 @@
     "210400": {
       "skill_id": 210400,
       "name": "快速盖帽",
-      "rarity": "白",
+      "rarity": "蓝",
       "quality": 1,
       "role_tag": "通用",
       "desc": "获得快速盖帽动作，动作威力：防守*70%+运控*30%",
@@ -8522,18 +8536,24 @@
       "replaced_by_skill_ids": [
         210390
       ],
+      "is_action_card": true,
       "preferred_roles": [
         "防守者"
       ],
       "preferred_attrs": [
         "防守",
         "运控"
-      ]
+      ],
+      "action_attr_weights": {
+        "防守": 70,
+        "运控": 30
+      },
+      "skill_trigger_domain": "defense_action"
     },
     "210401": {
       "skill_id": 210401,
       "name": "无惧重围",
-      "rarity": "白",
+      "rarity": "蓝",
       "quality": 1,
       "role_tag": "通用",
       "desc": "获得转身上篮动作，动作威力：弹跳*80%+投射*40%\n获得技能效果：进攻回合，位于篮下和近距离，高概率小幅提升抗干扰能力，持续1回合",
@@ -8546,13 +8566,18 @@
       "replaced_by_skill_ids": [
         210391
       ],
+      "is_action_card": true,
       "preferred_roles": [
         "得分手"
       ],
       "preferred_attrs": [
-        "投射",
-        "弹跳"
+        "弹跳",
+        "投射"
       ],
+      "action_attr_weights": {
+        "弹跳": 80,
+        "投射": 40
+      },
       "skill_trigger_domain": "shot_action",
       "stance_zone": "near",
       "shot_actions": [
@@ -8562,7 +8587,7 @@
     "210402": {
       "skill_id": 210402,
       "name": "气盛如虹",
-      "rarity": "白",
+      "rarity": "蓝",
       "quality": 1,
       "role_tag": "通用",
       "desc": "获得风车扣篮动作，动作威力：弹跳*80%+运控*40%\n获得技能效果：得分后，下次自己的持球进攻回合，克制效果小幅得到提升，持续1回合",
@@ -8575,6 +8600,7 @@
       "replaced_by_skill_ids": [
         210392
       ],
+      "is_action_card": true,
       "preferred_roles": [
         "得分手"
       ],
@@ -8582,6 +8608,10 @@
         "弹跳",
         "运控"
       ],
+      "action_attr_weights": {
+        "弹跳": 80,
+        "运控": 40
+      },
       "skill_trigger_domain": "shot_action",
       "shot_actions": [
         "dunk"
@@ -8590,7 +8620,7 @@
     "210403": {
       "skill_id": 210403,
       "name": "从容一箭",
-      "rarity": "白",
+      "rarity": "蓝",
       "quality": 1,
       "role_tag": "通用",
       "desc": "获得急速三分动作，动作威力：投射*80%+运控*40%\n获得技能效果：进攻回合，位于三分线和远距离，高概率小幅提升抗干扰能力，持续1回合",
@@ -8603,6 +8633,7 @@
       "replaced_by_skill_ids": [
         210393
       ],
+      "is_action_card": true,
       "preferred_roles": [
         "得分手"
       ],
@@ -8610,6 +8641,10 @@
         "投射",
         "运控"
       ],
+      "action_attr_weights": {
+        "投射": 80,
+        "运控": 40
+      },
       "skill_trigger_domain": "shot_action",
       "stance_zone": "far",
       "shot_actions": [
@@ -8619,7 +8654,7 @@
     "210404": {
       "skill_id": 210404,
       "name": "渐入佳境",
-      "rarity": "白",
+      "rarity": "蓝",
       "quality": 1,
       "role_tag": "通用",
       "desc": "获得漂移中投动作，动作威力：投射*80%+运控*40%\n获得技能效果：得分后，下次自己的持球进攻回合，小幅提升投射属性，持续1回合",
@@ -8632,6 +8667,7 @@
       "replaced_by_skill_ids": [
         210394
       ],
+      "is_action_card": true,
       "preferred_roles": [
         "得分手"
       ],
@@ -8639,6 +8675,10 @@
         "投射",
         "运控"
       ],
+      "action_attr_weights": {
+        "投射": 80,
+        "运控": 40
+      },
       "skill_trigger_domain": "shot_action",
       "shot_actions": [
         "mid_shot"
@@ -8647,7 +8687,7 @@
     "210405": {
       "skill_id": 210405,
       "name": "掌落无声",
-      "rarity": "白",
+      "rarity": "蓝",
       "quality": 1,
       "role_tag": "通用",
       "desc": "获得急速盖帽动作，动作威力：防守*80%+运控*40%\n获得技能效果：防守回合，高概率小幅提升盖帽威力，持续1回合",
@@ -8660,13 +8700,19 @@
       "replaced_by_skill_ids": [
         210395
       ],
+      "is_action_card": true,
       "preferred_roles": [
         "防守者"
       ],
       "preferred_attrs": [
         "防守",
         "运控"
-      ]
+      ],
+      "action_attr_weights": {
+        "防守": 80,
+        "运控": 40
+      },
+      "skill_trigger_domain": "defense_action"
     },
     "210406": {
       "skill_id": 210406,
@@ -8734,9 +8780,6 @@
       "skill_group": 210409,
       "replaced_by_skill_ids": [
         210419
-      ],
-      "preferred_roles": [
-        "得分手"
       ]
     },
     "210410": {
@@ -8754,9 +8797,6 @@
       "skill_group": 210410,
       "replaced_by_skill_ids": [
         210420
-      ],
-      "preferred_roles": [
-        "得分手"
       ]
     },
     "210411": {
@@ -8920,10 +8960,7 @@
       "replaces_skill_ids": [
         210409
       ],
-      "net_score_delta_on_upgrade": 25,
-      "preferred_roles": [
-        "得分手"
-      ]
+      "net_score_delta_on_upgrade": 25
     },
     "210420": {
       "skill_id": 210420,
@@ -8941,10 +8978,7 @@
       "replaces_skill_ids": [
         210410
       ],
-      "net_score_delta_on_upgrade": 25,
-      "preferred_roles": [
-        "得分手"
-      ]
+      "net_score_delta_on_upgrade": 25
     },
     "210421": {
       "skill_id": 210421,
@@ -9151,6 +9185,7 @@
       "pt_cost": 20,
       "level": 3,
       "skill_group": 210387,
+      "is_action_card": true,
       "preferred_roles": [
         "得分手"
       ],
@@ -9158,6 +9193,10 @@
         "弹跳",
         "体能"
       ],
+      "action_attr_weights": {
+        "弹跳": 90,
+        "体能": 50
+      },
       "skill_trigger_domain": "shot_action",
       "shot_actions": [
         "dunk"
@@ -9176,6 +9215,7 @@
       "pt_cost": 20,
       "level": 3,
       "skill_group": 210389,
+      "is_action_card": true,
       "preferred_roles": [
         "得分手"
       ],
@@ -9183,6 +9223,10 @@
         "投射",
         "弹跳"
       ],
+      "action_attr_weights": {
+        "投射": 90,
+        "弹跳": 50
+      },
       "skill_trigger_domain": "shot_action",
       "shot_actions": [
         "mid_shot"
@@ -9328,9 +9372,13 @@
       "level": 1,
       "skill_group": 210442,
       "preferred_attrs": [
-        "弹跳",
-        "防守"
-      ]
+        "防守",
+        "弹跳"
+      ],
+      "action_attr_weights": {
+        "防守": 100,
+        "弹跳": 20
+      }
     },
     "210448": {
       "skill_id": 210448,
@@ -9347,7 +9395,10 @@
       "skill_group": 210448,
       "preferred_attrs": [
         "投射"
-      ]
+      ],
+      "action_attr_weights": {
+        "投射": 120
+      }
     },
     "210449": {
       "skill_id": 210449,
@@ -9368,6 +9419,9 @@
       "preferred_attrs": [
         "投射"
       ],
+      "action_attr_weights": {
+        "投射": 120
+      },
       "skill_trigger_domain": "shot_action",
       "shot_actions": [
         "three"
@@ -9475,7 +9529,6 @@
       ],
       "owner_char_id": 1002,
       "preferred_roles": [
-        "防守者",
         "得分手"
       ]
     },
@@ -9498,7 +9551,6 @@
       "net_score_delta_on_upgrade": 100,
       "owner_char_id": 1002,
       "preferred_roles": [
-        "防守者",
         "得分手"
       ]
     },
@@ -10072,7 +10124,11 @@
       "preferred_attrs": [
         "投射",
         "运控"
-      ]
+      ],
+      "action_attr_weights": {
+        "投射": 60,
+        "运控": 60
+      }
     },
     "1014001": {
       "skill_id": 1014001,
@@ -10786,7 +10842,6 @@
       ],
       "owner_char_id": 1030,
       "preferred_roles": [
-        "防守者",
         "得分手"
       ]
     },
@@ -10809,7 +10864,6 @@
       "net_score_delta_on_upgrade": 100,
       "owner_char_id": 1030,
       "preferred_roles": [
-        "防守者",
         "得分手"
       ]
     },
@@ -11449,7 +11503,11 @@
       "preferred_attrs": [
         "弹跳",
         "防守"
-      ]
+      ],
+      "action_attr_weights": {
+        "弹跳": 100,
+        "防守": 40
+      }
     },
     "1046002": {
       "skill_id": 1046002,
@@ -11479,7 +11537,11 @@
       "preferred_attrs": [
         "弹跳",
         "防守"
-      ]
+      ],
+      "action_attr_weights": {
+        "弹跳": 100,
+        "防守": 40
+      }
     },
     "1046003": {
       "skill_id": 1046003,
@@ -11507,7 +11569,11 @@
       "preferred_attrs": [
         "弹跳",
         "防守"
-      ]
+      ],
+      "action_attr_weights": {
+        "弹跳": 100,
+        "防守": 40
+      }
     },
     "1046004": {
       "skill_id": 1046004,
@@ -11533,7 +11599,11 @@
       "preferred_attrs": [
         "弹跳",
         "防守"
-      ]
+      ],
+      "action_attr_weights": {
+        "弹跳": 100,
+        "防守": 40
+      }
     },
     "1046005": {
       "skill_id": 1046005,
@@ -11563,7 +11633,11 @@
       "preferred_attrs": [
         "弹跳",
         "防守"
-      ]
+      ],
+      "action_attr_weights": {
+        "弹跳": 100,
+        "防守": 80
+      }
     },
     "1999001": {
       "skill_id": 1999001,
@@ -11787,9 +11861,6 @@
         2005002
       ],
       "owner_char_id": 1005,
-      "preferred_roles": [
-        "得分手"
-      ],
       "preferred_style": "速度",
       "preferred_attrs": [
         "意识"
@@ -11811,9 +11882,6 @@
       ],
       "net_score_delta_on_upgrade": 0,
       "owner_char_id": 1005,
-      "preferred_roles": [
-        "得分手"
-      ],
       "preferred_style": "速度",
       "preferred_attrs": [
         "意识"
@@ -11883,9 +11951,13 @@
         "得分手"
       ],
       "preferred_attrs": [
-        "弹跳",
-        "运控"
-      ]
+        "运控",
+        "弹跳"
+      ],
+      "action_attr_weights": {
+        "运控": 100,
+        "弹跳": 20
+      }
     },
     "2007002": {
       "skill_id": 2007002,
@@ -11907,9 +11979,13 @@
         "得分手"
       ],
       "preferred_attrs": [
-        "弹跳",
-        "运控"
-      ]
+        "运控",
+        "弹跳"
+      ],
+      "action_attr_weights": {
+        "运控": 100,
+        "弹跳": 20
+      }
     },
     "2008001": {
       "skill_id": 2008001,
@@ -12830,8 +12906,7 @@
       ],
       "owner_char_id": 1023,
       "preferred_roles": [
-        "组织者",
-        "得分手"
+        "组织者"
       ],
       "preferred_attrs": [
         "意识"
@@ -12858,8 +12933,7 @@
       ],
       "owner_char_id": 1023,
       "preferred_roles": [
-        "组织者",
-        "得分手"
+        "组织者"
       ],
       "preferred_attrs": [
         "意识"
@@ -12886,8 +12960,7 @@
       ],
       "owner_char_id": 1023,
       "preferred_roles": [
-        "组织者",
-        "得分手"
+        "组织者"
       ],
       "preferred_attrs": [
         "意识"
@@ -12912,8 +12985,7 @@
       "net_score_delta_on_upgrade": 0,
       "owner_char_id": 1023,
       "preferred_roles": [
-        "组织者",
-        "得分手"
+        "组织者"
       ],
       "preferred_attrs": [
         "意识"
@@ -13242,7 +13314,6 @@
       ],
       "owner_char_id": 1031,
       "preferred_roles": [
-        "防守者",
         "得分手"
       ],
       "preferred_attrs": [
@@ -13266,7 +13337,6 @@
       "net_score_delta_on_upgrade": 0,
       "owner_char_id": 1031,
       "preferred_roles": [
-        "防守者",
         "得分手"
       ],
       "preferred_attrs": [
@@ -13856,9 +13926,13 @@
       "level": 1,
       "skill_group": 4000010,
       "preferred_attrs": [
-        "弹跳",
-        "运控"
-      ]
+        "运控",
+        "弹跳"
+      ],
+      "action_attr_weights": {
+        "运控": 100,
+        "弹跳": 20
+      }
     },
     "4000020": {
       "skill_id": 4000020,
@@ -13876,9 +13950,13 @@
         "组织者"
       ],
       "preferred_attrs": [
-        "投射",
-        "体能"
-      ]
+        "体能",
+        "投射"
+      ],
+      "action_attr_weights": {
+        "体能": 100,
+        "投射": 20
+      }
     },
     "4000110": {
       "skill_id": 4000110,
@@ -13893,9 +13971,13 @@
       "level": 1,
       "skill_group": 4000110,
       "preferred_attrs": [
-        "弹跳",
-        "运控"
-      ]
+        "运控",
+        "弹跳"
+      ],
+      "action_attr_weights": {
+        "运控": 90,
+        "弹跳": 20
+      }
     },
     "4000140": {
       "skill_id": 4000140,
@@ -13915,7 +13997,11 @@
       "preferred_attrs": [
         "弹跳",
         "体能"
-      ]
+      ],
+      "action_attr_weights": {
+        "弹跳": 100,
+        "体能": 20
+      }
     },
     "4000141": {
       "skill_id": 4000141,
@@ -13935,7 +14021,11 @@
       "preferred_attrs": [
         "弹跳",
         "体能"
-      ]
+      ],
+      "action_attr_weights": {
+        "弹跳": 110,
+        "体能": 20
+      }
     },
     "4000142": {
       "skill_id": 4000142,
@@ -13955,7 +14045,11 @@
       "preferred_attrs": [
         "弹跳",
         "体能"
-      ]
+      ],
+      "action_attr_weights": {
+        "弹跳": 110,
+        "体能": 30
+      }
     },
     "4000170": {
       "skill_id": 4000170,
@@ -13972,7 +14066,11 @@
       "preferred_attrs": [
         "投射",
         "体能"
-      ]
+      ],
+      "action_attr_weights": {
+        "投射": 90,
+        "体能": 20
+      }
     },
     "4000171": {
       "skill_id": 4000171,
@@ -13989,7 +14087,11 @@
       "preferred_attrs": [
         "投射",
         "体能"
-      ]
+      ],
+      "action_attr_weights": {
+        "投射": 90,
+        "体能": 20
+      }
     },
     "4000172": {
       "skill_id": 4000172,
@@ -14006,7 +14108,11 @@
       "preferred_attrs": [
         "投射",
         "体能"
-      ]
+      ],
+      "action_attr_weights": {
+        "投射": 90,
+        "体能": 20
+      }
     },
     "5000020": {
       "skill_id": 5000020,
@@ -14168,9 +14274,6 @@
       "short_desc": "比赛开始时，大幅提升全队意识属性",
       "level": 1,
       "skill_group": 5000030,
-      "preferred_roles": [
-        "防守者"
-      ],
       "preferred_attrs": [
         "意识"
       ]
@@ -14251,10 +14354,7 @@
       "source": "hoopgirls.live:skills.json",
       "short_desc": "看破概率和看破抵抗+1%",
       "level": 1,
-      "skill_group": 6100101,
-      "preferred_roles": [
-        "防守者"
-      ]
+      "skill_group": 6100101
     },
     "6100102": {
       "skill_id": 6100102,
@@ -14266,10 +14366,7 @@
       "source": "hoopgirls.live:skills.json",
       "short_desc": "看破概率和看破抵抗+2%",
       "level": 1,
-      "skill_group": 6100102,
-      "preferred_roles": [
-        "防守者"
-      ]
+      "skill_group": 6100102
     },
     "6100103": {
       "skill_id": 6100103,
@@ -14281,10 +14378,7 @@
       "source": "hoopgirls.live:skills.json",
       "short_desc": "看破概率和看破抵抗+3%",
       "level": 1,
-      "skill_group": 6100103,
-      "preferred_roles": [
-        "防守者"
-      ]
+      "skill_group": 6100103
     },
     "6100104": {
       "skill_id": 6100104,
@@ -14296,10 +14390,7 @@
       "source": "hoopgirls.live:skills.json",
       "short_desc": "看破概率和看破抵抗+4%",
       "level": 1,
-      "skill_group": 6100104,
-      "preferred_roles": [
-        "防守者"
-      ]
+      "skill_group": 6100104
     },
     "6100105": {
       "skill_id": 6100105,
@@ -14311,10 +14402,7 @@
       "source": "hoopgirls.live:skills.json",
       "short_desc": "看破概率和看破抵抗+5%",
       "level": 1,
-      "skill_group": 6100105,
-      "preferred_roles": [
-        "防守者"
-      ]
+      "skill_group": 6100105
     },
     "6100106": {
       "skill_id": 6100106,
@@ -14326,10 +14414,7 @@
       "source": "hoopgirls.live:skills.json",
       "short_desc": "看破概率和看破抵抗+6%",
       "level": 1,
-      "skill_group": 6100106,
-      "preferred_roles": [
-        "防守者"
-      ]
+      "skill_group": 6100106
     },
     "6100107": {
       "skill_id": 6100107,
@@ -14341,10 +14426,7 @@
       "source": "hoopgirls.live:skills.json",
       "short_desc": "看破概率和看破抵抗+7%",
       "level": 1,
-      "skill_group": 6100107,
-      "preferred_roles": [
-        "防守者"
-      ]
+      "skill_group": 6100107
     },
     "6200101": {
       "skill_id": 6200101,
@@ -14770,10 +14852,7 @@
       "source": "hoopgirls.live:skills.json",
       "short_desc": "看破概率+2%",
       "level": 1,
-      "skill_group": 6400101,
-      "preferred_roles": [
-        "防守者"
-      ]
+      "skill_group": 6400101
     },
     "6400102": {
       "skill_id": 6400102,
@@ -14785,10 +14864,7 @@
       "source": "hoopgirls.live:skills.json",
       "short_desc": "看破概率+4%",
       "level": 1,
-      "skill_group": 6400102,
-      "preferred_roles": [
-        "防守者"
-      ]
+      "skill_group": 6400102
     },
     "6400103": {
       "skill_id": 6400103,
@@ -14800,10 +14876,7 @@
       "source": "hoopgirls.live:skills.json",
       "short_desc": "看破概率+6%",
       "level": 1,
-      "skill_group": 6400103,
-      "preferred_roles": [
-        "防守者"
-      ]
+      "skill_group": 6400103
     },
     "6500101": {
       "skill_id": 6500101,
@@ -14815,10 +14888,7 @@
       "source": "hoopgirls.live:skills.json",
       "short_desc": "看破概率+2%",
       "level": 1,
-      "skill_group": 6500101,
-      "preferred_roles": [
-        "防守者"
-      ]
+      "skill_group": 6500101
     },
     "6500102": {
       "skill_id": 6500102,
@@ -14830,10 +14900,7 @@
       "source": "hoopgirls.live:skills.json",
       "short_desc": "看破概率+4%",
       "level": 1,
-      "skill_group": 6500102,
-      "preferred_roles": [
-        "防守者"
-      ]
+      "skill_group": 6500102
     },
     "6500103": {
       "skill_id": 6500103,
@@ -14845,10 +14912,7 @@
       "source": "hoopgirls.live:skills.json",
       "short_desc": "看破概率+6%",
       "level": 1,
-      "skill_group": 6500103,
-      "preferred_roles": [
-        "防守者"
-      ]
+      "skill_group": 6500103
     },
     "6600101": {
       "skill_id": 6600101,
@@ -15364,10 +15428,7 @@
       "source": "hoopgirls.live:skills.json",
       "short_desc": "看破概率+4%",
       "level": 1,
-      "skill_group": 7800101,
-      "preferred_roles": [
-        "防守者"
-      ]
+      "skill_group": 7800101
     },
     "7800102": {
       "skill_id": 7800102,
@@ -15379,10 +15440,7 @@
       "source": "hoopgirls.live:skills.json",
       "short_desc": "看破概率+8%",
       "level": 1,
-      "skill_group": 7800102,
-      "preferred_roles": [
-        "防守者"
-      ]
+      "skill_group": 7800102
     },
     "7800103": {
       "skill_id": 7800103,
@@ -15394,10 +15452,7 @@
       "source": "hoopgirls.live:skills.json",
       "short_desc": "看破概率+12%",
       "level": 1,
-      "skill_group": 7800103,
-      "preferred_roles": [
-        "防守者"
-      ]
+      "skill_group": 7800103
     },
     "7900101": {
       "skill_id": 7900101,
@@ -15486,7 +15541,11 @@
       "preferred_attrs": [
         "投射",
         "运控"
-      ]
+      ],
+      "action_attr_weights": {
+        "投射": 60,
+        "运控": 60
+      }
     },
     "102800201": {
       "skill_id": 102800201,

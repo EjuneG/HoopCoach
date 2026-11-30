@@ -31,16 +31,22 @@ RARITY_BASE_SCORE = {
     "SSR": 112.0,
     "金": 94.0,
     "SR": 94.0,
-    "蓝": 78.0,
+    # 2026-12-01 校准：蓝动作卡与白技同属 quality=1 / rank=25 / pt_cost=10，且总威力系数仅 100%（与自带基础卡同级），
+    # 不再给予虚高 +18 基础分，避免跨职责蓝防卡凭基础分碾压核心白技。
+    "蓝": 60.0,
     "银": 74.0,
     "白": 60.0,
     "未知": 50.0,
 }
 
-# 实战核心白技/通用技微调权重（仅对已核实技能生效）
+# 实战核心白技/通用技微调权重（仅对已核实技能生效；看破系经 74 场实机回放验证场均触发 ~2.1 次，高于前期加持 ~0.57 次）
 SKILL_PRACTICAL_BONUS = {
     "速度优势": 6.0,
     "力量优势": 6.0,
+    "看破擅长": 2.5,
+    "看破提升": 2.5,
+    "看破增强": 2.5,
+    "看破精通": 2.5,
     "前期加持": 2.0,
 }
 
@@ -622,7 +628,7 @@ def get_char_role_tags(char_id: int) -> set[str]:
 
 
 def _get_char_profile(char_id: int) -> dict[str, Any]:
-    """提取球员的职责、适性位置、球风与主练属性画像；未知 char_id 时返回宽松默认画像（不做位置误杀）。"""
+    """提取球员的职责、适性位置、球风、主练属性、身高与看破联动画像；未知 char_id 时返回宽松默认画像（不做位置误杀）。"""
     roles = get_char_role_tags(char_id)
     profile: dict[str, Any] = {
         "known_char": False,
@@ -631,6 +637,8 @@ def _get_char_profile(char_id: int) -> dict[str, Any]:
         "primary_positions": set(),
         "style": "",
         "recommend_attrs": set(),
+        "height_cm": 0,
+        "foresee_synergy": False,
     }
     try:
         cid = int(char_id)
@@ -661,6 +669,16 @@ def _get_char_profile(char_id: int) -> dict[str, Any]:
         a = str(attr).strip()
         if a:
             profile["recommend_attrs"].add(a)
+    try:
+        profile["height_cm"] = int(char_obj.get("height_cm") or 0)
+    except (TypeError, ValueError):
+        profile["height_cm"] = 0
+
+    ult_text, ext_text = _extract_char_skill_texts(char_obj)
+    for seg in (ult_text, ext_text):
+        if "看破" in seg and not any(k in seg for k in ("我方小前", "我方中锋", "我方大前", "我方任意队友", "全队")):
+            profile["foresee_synergy"] = True
+            break
     return profile
 
 
@@ -812,6 +830,51 @@ def _evaluate_offense_fit(
     return "neutral", delta, 0.0, note, 0.6
 
 
+_SELF_FORESEE_SKILL_NAMES = frozenset({"看破擅长", "看破提升", "看破增强", "看破精通"})
+
+
+def _evaluate_defense_action_fit(
+    entry: dict[str, Any],
+    char_profile: dict[str, Any],
+    skill_mode: str,
+) -> tuple[str, float, str]:
+    """
+    评估防守类蓝动作卡（100% 系数，自动战斗带 choose_score +1200 强锁出牌）对当前球员的实战适配度。
+    - 本职防守者：无惩罚，照常按本职动作卡推荐；
+    - 非防守者 + 外线矮个（非 C/PF 且身高 <176cm）拿盖帽蓝卡：combat 判 mismatch(-18) 避坑，score 轻扣(-4)；
+    - 其余非防守者拿蓝防卡：combat 轻扣(-6) 提示防卡抢牌风险。
+    """
+    if not entry or not char_profile.get("known_char"):
+        return "neutral", 0.0, ""
+    if str(entry.get("rarity") or "") != "蓝":
+        return "neutral", 0.0, ""
+    domain = str(entry.get("skill_trigger_domain") or "").strip()
+    name = str(entry.get("name") or "")
+    if domain != "defense_action" and not (
+        entry.get("is_action_card") and any(k in name for k in ("盖帽", "抢断", "盯防"))
+    ):
+        return "neutral", 0.0, ""
+
+    char_roles = char_profile.get("roles") or set()
+    if "防守者" in char_roles:
+        return "neutral", 0.0, ""
+
+    is_combat = skill_mode == "combat"
+    primary_pos = set(char_profile.get("primary_positions") or ())
+    height_cm = int(char_profile.get("height_cm") or 0)
+    is_block_card = "盖帽" in name
+    is_short_perimeter = (not (primary_pos & {"C", "PF"})) and (0 < height_cm < 176)
+
+    if is_block_card and is_short_perimeter:
+        if is_combat:
+            return "mismatch", -18.0, "矮个盖帽慎选"
+        return "neutral", -4.0, "盖帽偏弱"
+
+    if is_combat:
+        return "neutral", -6.0, "防卡抢牌慎选"
+    return "neutral", 0.0, ""
+
+
 def _score_single_card(
     slot_idx: int,
     card: dict[str, Any],
@@ -842,6 +905,12 @@ def _score_single_card(
         pref_roles = [str(r).strip() for r in (entry.get("preferred_roles") or ()) if str(r).strip()]
         pref_style = str(entry.get("preferred_style") or "").strip()
         pref_attrs = [str(a).strip() for a in (entry.get("preferred_attrs") or ()) if str(a).strip()]
+        action_attr_weights = {
+            str(k).strip(): int(v)
+            for k, v in (entry.get("action_attr_weights") or {}).items()
+            if str(k).strip()
+        }
+        is_action_card = bool(entry.get("is_action_card"))
     else:
         skill_name = f"技能#{skill_id}" if skill_id > 0 else "未知技能"
         role_tag = "未知"
@@ -855,6 +924,8 @@ def _score_single_card(
         pref_roles = []
         pref_style = ""
         pref_attrs = []
+        action_attr_weights = {}
+        is_action_card = False
 
     is_exact_dup = skill_id > 0 and skill_id in learned_set
     is_superseded = bool(replaced_by_ids and any(uid in learned_set for uid in replaced_by_ids))
@@ -917,6 +988,16 @@ def _score_single_card(
             offense_profile or {},
             mode,
         )
+        if offense_fit == "neutral" and offense_delta == 0.0 and not fit_note:
+            def_fit, def_delta, def_note = _evaluate_defense_action_fit(
+                entry or {},
+                char_profile,
+                mode,
+            )
+            if def_fit != "neutral" or def_delta != 0.0 or def_note:
+                offense_fit = def_fit
+                offense_delta = def_delta
+                fit_note = def_note
         # 2026-12-01 76 场实战回放校准：非得分手（纯组织/防守/篮板）携带得分手进攻技不会空转，
         # 但触发频次仅 0.20~0.94 次/场，远低于本职核心金技（1.7~6.1 次/场）；
         # 故仅折减非得分手的正向进攻加分与位置进攻加成，保持「跨品质金压白照常拿、同品质本职稳压得分技」，
@@ -936,8 +1017,43 @@ def _score_single_card(
         if pref_style and char_profile.get("style") == pref_style:
             synergy_bonus += 3.5
             parts.append(f"契合{pref_style}流")
-        if pref_attrs and (set(pref_attrs) & set(char_profile.get("recommend_attrs") or ())):
+
+        rec_attrs = set(char_profile.get("recommend_attrs") or ())
+        missed_primary_action_attr = False
+        primary_action_attrs: list[str] = []
+        if action_attr_weights and rec_attrs:
+            max_w = max(action_attr_weights.values())
+            primary_action_attrs = [a for a, w in action_attr_weights.items() if w >= max_w]
+            if set(primary_action_attrs) & rec_attrs:
+                synergy_bonus += 3.0
+            else:
+                missed_primary_action_attr = True
+                if set(action_attr_weights.keys()) & rec_attrs:
+                    # 仅沾到 30%~40% 副系数（如力量扣篮佐久间沾到漂移中投的弹跳*40%），不再给满额 +3.0
+                    synergy_bonus += 0.5
+        elif pref_attrs and (set(pref_attrs) & rec_attrs):
             synergy_bonus += 3.0
+
+        # 2026-12-01 实战模式校准：外学进攻行为卡带自动战斗 choose_score +1200 强锁出牌优先级；
+        # 若该动作卡仅属次级出手（非核心）且 70%~90% 主属性不在球员推荐属性内（如力量扣篮佐久间拿投射*80%漂移中投），
+        # 实战模式下给予抢牌折减，避免力压看破提升等 T0 通用金被动（score 冲分模式不受影响）。
+        if (
+            mode == "combat"
+            and is_action_card
+            and str((entry or {}).get("skill_trigger_domain") or "") == "shot_action"
+            and offense_fit == "secondary"
+            and missed_primary_action_attr
+        ):
+            offense_delta = round(offense_delta - 8.0, 2)
+            fit_note = f"副系行为卡·吃{'/'.join(primary_action_attrs)}"
+
+        if skill_name in _SELF_FORESEE_SKILL_NAMES:
+            if char_profile.get("foresee_synergy"):
+                synergy_bonus += 8.0
+                parts.insert(0, "契合看破机制")
+            elif "防守者" in char_roles:
+                synergy_bonus += 4.0
+                parts.append("契合防守看破")
 
         upgrade_overwrite_adj = -14.0 if upgrades_learned else 0.0
         practical_bonus = SKILL_PRACTICAL_BONUS.get(skill_name, 0.0)

@@ -81,6 +81,46 @@ class TestSkillCatalogV2Rules(unittest.TestCase):
         self.assertEqual(e388.get("shot_actions"), ["three"])
         self.assertEqual(e388.get("stance_zone"), "far")
 
+    def test_root_catalog_six_systemic_fixes(self):
+        # 1) 助攻/传球给「得分人」的辅助技必须纯归组织者，不得因「得分」子串串台得分手
+        for sid in (210321, 210360, 210319, 210358, 210318, 210357, 2023001):
+            entry = sa.get_skill_entry(sid)
+            self.assertIsNotNone(entry, f"missing {sid}")
+            self.assertEqual(entry.get("preferred_roles"), ["组织者"], f"{sid} roles={entry.get('preferred_roles')}")
+
+        # 2) 公测 5 张蓝动作卡(210396~210400)必须标 rarity="蓝" + is_action_card=True；掌落无声(210390)标 defense_action
+        for sid in (210396, 210397, 210398, 210399, 210400):
+            entry = sa.get_skill_entry(sid)
+            self.assertEqual(entry.get("rarity"), "蓝", f"{sid} should be 蓝")
+            self.assertTrue(entry.get("is_action_card"), f"{sid} should be is_action_card")
+        self.assertEqual(sa.get_skill_entry(210400).get("skill_trigger_domain"), "defense_action")
+        self.assertEqual(sa.get_skill_entry(210390).get("skill_trigger_domain"), "defense_action")
+        self.assertTrue(sa.get_skill_entry(210389).get("is_action_card"))
+
+        # 3) 攻防双端通用的回合开始/上下半场选卡威力技归为空(通用)，不再硬挂得分手
+        for sid in (210308, 210309, 210310, 210314, 210347, 210348, 210349, 210353, 210409, 210410, 210419, 210420):
+            self.assertFalse(sa.get_skill_entry(sid).get("preferred_roles"), f"{sid} should be 通用")
+
+        # 4) 进攻专注/进攻抗干扰(210379/210381)补回得分手；防守篮板擅长/磁铁(210304/210343)纯归篮板手
+        for sid in (210379, 210381):
+            self.assertEqual(sa.get_skill_entry(sid).get("preferred_roles"), ["得分手"], f"{sid}")
+        for sid in (210304, 210343):
+            self.assertEqual(sa.get_skill_entry(sid).get("preferred_roles"), ["篮板手"], f"{sid}")
+
+        # 5) 动作卡主副属性权重按系数降序排列：无惧重围(弹跳*80%+投射*40%)、渐入佳境(投射*80%+弹跳*40%)
+        e386 = sa.get_skill_entry(210386)
+        self.assertEqual(e386.get("preferred_attrs"), ["弹跳", "投射"])
+        self.assertEqual(e386.get("action_attr_weights"), {"弹跳": 80, "投射": 40})
+        e389 = sa.get_skill_entry(210389)
+        self.assertEqual(e389.get("preferred_attrs"), ["投射", "弹跳"])
+        self.assertEqual(e389.get("action_attr_weights"), {"投射": 80, "弹跳": 40})
+
+        # 6) 老池多职责串台修复：接球快投/挡拆三分/快攻扣篮纯得分手，抢断/盖帽快攻狂热纯组织者
+        for sid in (210127, 210146, 210155, 210156, 210179, 210180):
+            self.assertEqual(sa.get_skill_entry(sid).get("preferred_roles"), ["得分手"], f"{sid}")
+        for sid in (210175, 210176):
+            self.assertEqual(sa.get_skill_entry(sid).get("preferred_roles"), ["组织者"], f"{sid}")
+
 
 class TestCharOffenseProfiles(unittest.TestCase):
     """第 2 刀：全游 49 角色画像零异常与重点角色语义校验。"""
@@ -225,6 +265,44 @@ class TestSkillAdvisorV2DualMode(unittest.TestCase):
             self.assertGreater(m[210296]["score"], m[210295]["score"])
             self.assertGreater(m[210293]["score"], m[201701]["score"])
 
+    def test_masaki_foresee_beats_blue_block_and_defender_kept(self):
+        # 2026-12-01 实机复现与 74 场回放校准：
+        # 1) 技能库：蓝防卡 210030 标 defense_action；自身看破技 210376/210377 放开全职责通用
+        e_blk = sa.get_skill_entry(210030)
+        self.assertEqual(e_blk.get("skill_trigger_domain"), "defense_action")
+        for sid in (210376, 210377, 210269, 210271):
+            self.assertFalse(sa.get_skill_entry(sid).get("preferred_roles"))
+
+        # 2) 看破机制联动自动识别：真崎(1030)/阵野(1031)/林原(1039) 为 True，龙宫寺(1002 仅队友光环) 为 False
+        for cid in (1030, 1031, 1039):
+            self.assertTrue(sa._get_char_profile(cid)["foresee_synergy"], f"cid={cid}")
+        self.assertFalse(sa._get_char_profile(1002)["foresee_synergy"])
+
+        # 3) 真崎(1030) 面对 [灵活盖帽 210030, 看破擅长 210376, 前期加持 210413]：双模式均 看破擅长 > 前期加持 > 灵活盖帽
+        for mode in ("score", "combat"):
+            m = self._eval_map(1030, [210030, 210376, 210413], skill_mode=mode)
+            self.assertEqual(m[210376]["rank"], 1, f"mode={mode}")
+            self.assertEqual(m[210413]["rank"], 2, f"mode={mode}")
+            self.assertEqual(m[210030]["rank"], 3, f"mode={mode}")
+            self.assertIn("看破机制", m[210376]["reason"])
+            if mode == "combat":
+                self.assertEqual(m[210030]["offense_fit"], "mismatch")
+                self.assertEqual(m[210030]["style_key"], "mismatch")
+                self.assertIn("矮个盖帽慎选", m[210030]["reason"])
+
+        # 4) 契合真崎主攻的进攻蓝卡(203401 灵活突破)仍稳压看破擅长；金卡看破提升(210377)压前期赋能(210423)
+        for mode in ("score", "combat"):
+            m_atk = self._eval_map(1030, [203401, 210376], skill_mode=mode)
+            self.assertGreater(m_atk[203401]["score"], m_atk[210376]["score"], f"mode={mode}")
+            m_gold = self._eval_map(1030, [210377, 210423], skill_mode=mode)
+            self.assertGreater(m_gold[210377]["score"], m_gold[210423]["score"], f"mode={mode}")
+
+        # 5) 不误伤纯防守者高个内线(1006 洺瑶 184cm 防守者)：灵活盖帽不判错配且高于前期加持
+        for mode in ("score", "combat"):
+            m_def = self._eval_map(1006, [210030, 210413], skill_mode=mode)
+            self.assertEqual(m_def[210030]["offense_fit"], "neutral", f"mode={mode}")
+            self.assertGreater(m_def[210030]["score"], m_def[210413]["score"], f"mode={mode}")
+
     def test_xiya_near_stance_core_beats_far(self):
         # 希雅(1046 篮下禁区双塔 C)：近框擅长(210295) 核心 > 中投好手(210293) 次级 > 远投擅长(210296) 错配
         for mode in ("score", "combat"):
@@ -291,6 +369,38 @@ class TestSkillAdvisorV2DualMode(unittest.TestCase):
         # 5) 实战模式下，千圣本职白技(篮板擅长 210411) 仍稳压完全空转的错配金卡(三分精通 205201)
         m_chisato_combat = self._eval_map(1021, [210411, 205201], skill_mode="combat")
         self.assertGreater(m_chisato_combat[210411]["score"], m_chisato_combat[205201]["score"])
+
+    def test_sakuma_assist_and_secondary_action_card_calibration(self):
+        # 实机截图 1：佐久间(1020) 面对 [节奏掌控 210360, 前期赋能 210423, 快速中投 210399]
+        # 双模式下 前期赋能(通用金) 均稳压 节奏掌控(组织金) 与 快速中投(蓝动作卡)
+        for mode in ("score", "combat"):
+            m1 = self._eval_map(1020, [210360, 210423, 210399], skill_mode=mode)
+            self.assertEqual(m1[210423]["rank"], 1, f"mode={mode}")
+            self.assertIn("跨职责", m1[210360]["reason"])
+            self.assertEqual(m1[210399]["rarity"], "蓝")
+
+        # 实机截图 2：佐久间(1020 力量扣篮 弹跳+体能) 面对 [看破提升 210377, 渐入佳境 210389, 后段稳固 210418]
+        # combat 实战模式：看破提升(T0通用金) 压过 副系吃80%投射行为卡渐入佳境；score 评分模式：渐入佳境仍可优先
+        m2_combat = self._eval_map(1020, [210377, 210389, 210418], skill_mode="combat")
+        self.assertEqual(m2_combat[210377]["rank"], 1)
+        self.assertGreater(m2_combat[210377]["score"], m2_combat[210389]["score"])
+        self.assertIn("副系行为卡", m2_combat[210389]["reason"])
+
+        m2_score = self._eval_map(1020, [210377, 210389, 210418], skill_mode="score")
+        self.assertGreater(m2_score[210389]["score"], m2_score[210377]["score"])
+
+        # 不误伤：1) 佐久间拿主吃弹跳*80%的无惧重围(210386)仍高于看破提升；2) 中投核心百目鬼(1013)拿渐入佳境仍稳居第一
+        m_layup = self._eval_map(1020, [210386, 210377], skill_mode="combat")
+        self.assertGreater(m_layup[210386]["score"], m_layup[210377]["score"])
+        m_domeki = self._eval_map(1013, [210389, 210377], skill_mode="combat")
+        self.assertGreater(m_domeki[210389]["score"], m_domeki[210377]["score"])
+
+        # 公测真蓝卡 210400 快速盖帽 对 166cm 非防守者真崎(1030) 在 combat 下正确触发「矮个盖帽慎选」
+        m_masaki_blk = self._eval_map(1030, [210400, 210376, 210413], skill_mode="combat")
+        self.assertEqual(m_masaki_blk[210376]["rank"], 1)
+        self.assertEqual(m_masaki_blk[210400]["rank"], 3)
+        self.assertEqual(m_masaki_blk[210400]["offense_fit"], "mismatch")
+        self.assertIn("矮个盖帽慎选", m_masaki_blk[210400]["reason"])
 
     def test_backward_compat_default_mode_and_reason_prefix(self):
         # 默认不传 skill_mode 等价于 "score"；核心结论前置适配 HUD [:10] 截断
