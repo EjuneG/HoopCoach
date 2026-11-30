@@ -926,20 +926,33 @@ def classify_note_border_rank(card_img) -> int:
         elif s < 0.16 and v >= 0.65:
             silver_white += 1
 
-    # 7 阶彩框：边框同时包含 >= 3 种高饱和色相（红/金/青蓝/紫等虹彩渐变）
-    active_hues = [k for k, cnt in hue_buckets.items() if (cnt / total) >= 0.07]
-    if len(active_hues) >= 3:
+    # 7 阶彩框：边框同时包含 >= 3 种高饱和色相（红/金/青蓝/紫等虹彩渐变），
+    # 且整体高饱和占比 >= 40%、单一主导色相不超过饱和像素的 58%（防止单色红/金卡叠加底栏青蓝或立绘渗边误判为彩框）
+    sat_total = sum(hue_buckets.values())
+    active_hues = [k for k, cnt in hue_buckets.items() if (cnt / total) >= 0.09]
+    if (
+        len(active_hues) >= 3
+        and sat_total > 0
+        and (sat_total / total) >= 0.40
+        and (max(hue_buckets.values()) / float(sat_total)) <= 0.58
+    ):
         return 7
-    if hue_buckets["red"] / total >= 0.14:
-        return 6
-    if hue_buckets["gold"] / total >= 0.14:
-        return 5
-    if hue_buckets["purple"] / total >= 0.14:
-        return 4
-    if hue_buckets["cyan_blue"] / total >= 0.14:
-        return 3
-    if hue_buckets["green"] / total >= 0.14:
-        return 2
+    # 单色边框按主导色相（占比最高且 >= 14%）判别，避免偏橙金框被红通道误抢占为 6 阶红
+    best_rank = 0
+    best_ratio = 0.0
+    for h_key, h_rank in (
+        ("red", 6),
+        ("gold", 5),
+        ("purple", 4),
+        ("cyan_blue", 3),
+        ("green", 2),
+    ):
+        ratio = hue_buckets[h_key] / total
+        if ratio >= 0.14 and ratio > best_ratio:
+            best_ratio = ratio
+            best_rank = h_rank
+    if best_rank:
+        return best_rank
     if silver_white / total >= 0.35:
         return 1
     return 0
@@ -961,15 +974,19 @@ def calibrate_rank_from_score(score: int, border_rank: int = 0) -> int:
 
 def resolve_real_note_rank(score: int, border_rank: int) -> int:
     """
-    实机品阶优先判定：游戏内 5 阶金框可达 376+ 分、6 阶红框可低至 302 分，
-    因此实机扫描检测到明确彩色外框时优先信任 border_rank（>=510 必为 7 阶彩）。
+    实机品阶优先判定：
+    - 游戏内 5 阶金框可达 376+ 分、6 阶红框可达 510~590+ 分也可低至 302 分，7 阶彩实机可低至 500 左右（甚至 450+）；
+    - 检测到明确单色外框 (2~6) 时优先信任 border_rank（仅当 >=600 分才兜底判 7 阶彩，绝不把 510~599 分的 6 阶红强行改写为 7 阶彩）；
+    - 检测到 7 阶彩框（已要求 3 色相+高饱和+无单一主色垄断）时信任 7 阶彩（仅拦截 <400 分的极端误触）。
     """
     sc = int(score or 0)
     br = int(border_rank or 0)
-    if sc >= 510:
+    if sc >= 600:
         return 7
-    if 2 <= br <= 7:
+    if 2 <= br <= 6:
         return br
+    if br == 7:
+        return 7 if sc >= 400 else calibrate_rank_from_score(sc, border_rank=0)
     return calibrate_rank_from_score(sc, border_rank=br)
 
 
@@ -1495,6 +1512,9 @@ def _scan_real_note_card(
 
     # 3. 实机边框品阶优先判定（先品阶、后评分）
     border_rank = classify_note_border_rank(card_img)
+    # 6阶红/7阶彩卡实机评分不可能 < 200；若出现（如滚屏残影导致 OCR 漏读首位，455->55），直接丢弃该异常读数，待邻帧稳定补齐
+    if border_rank >= 6 and int(score) < 200:
+        return None
     rank = resolve_real_note_rank(score, border_rank)
 
     return {
@@ -1774,10 +1794,12 @@ def scan_note_bag_frame(
                     sc = int(c["score"])
                     rk = int(c["rank"])
                     min_score = sc if min_score == 0 else min(min_score, sc)
-                    # 品质降序（彩 -> 红 -> 金 -> 紫）下，一露出 5 阶金框及以下即到达彩+红截止边界
+                    # 品质降序（彩 -> 红 -> 金 -> 紫）下，一露出 5 阶金框及以下即到达彩+红截止边界；
+                    # 仅当边框未判出红/彩（border_rank == 0）时才用低分兜底，避免单张红卡 OCR 漏位误触发提前停止
+                    br = int(c.get("border_rank") or 0)
                     if sort_desc and filter_off and (
                         (1 <= rk <= 5)
-                        or sc < min(280, int(low_score_cutoff))
+                        or (br == 0 and sc < min(280, int(low_score_cutoff)))
                     ):
                         reached_cutoff = True
         if cards:
@@ -1927,9 +1949,10 @@ def scan_formation_select_frame(
                             sc = int(c["score"])
                             rk = int(c["rank"])
                             min_score_real = sc if min_score_real == 0 else min(min_score_real, sc)
+                            br = int(c.get("border_rank") or 0)
                             if sort_desc and filter_off and (
                                 (1 <= rk <= 5)
-                                or sc < min(280, int(low_score_cutoff))
+                                or (br == 0 and sc < min(280, int(low_score_cutoff)))
                             ):
                                 reached_cutoff_real = True
                 if cards_real:
@@ -2001,9 +2024,10 @@ def scan_formation_select_frame(
                         sc = int(c["score"])
                         rk = int(c["rank"])
                         min_score_real = sc if min_score_real == 0 else min(min_score_real, sc)
+                        br = int(c.get("border_rank") or 0)
                         if sort_desc and filter_off and (
                             (1 <= rk <= 5)
-                            or sc < min(280, int(low_score_cutoff))
+                            or (br == 0 and sc < min(280, int(low_score_cutoff)))
                         ):
                             reached_cutoff_real = True
                 if cards_real:
@@ -2968,6 +2992,8 @@ class NoteVisualScanSession:
         品质降序（彩 -> 红 -> 金 -> 紫）下，同一画面按 (row, col) 从上到下、从左到右排列时，
         绝不会出现「前面已是金/紫（<=5阶），后面又冒出红/彩（>=6阶）」。
         若出现则说明用户未切「品质排序」（例如按评分或获取时间排序）。
+        为避免高分 5 阶金卡（340~390 分）因边框略淡回退到评分估算误判为 6 阶红而触发误报，
+        要求倒挂的高阶卡必须边框确认为 >= min_rank（或评分 >= 420）。
         """
         if len(cards) < 2:
             return False
@@ -2980,7 +3006,10 @@ class NoteVisualScanSession:
             if rk < min_rank:
                 saw_lower = True
             elif saw_lower and rk >= min_rank:
-                return True
+                br = int(c.get("border_rank") or 0)
+                sc = int(c.get("score") or 0)
+                if br >= min_rank or sc >= 420:
+                    return True
         return False
 
     def feed_image(
