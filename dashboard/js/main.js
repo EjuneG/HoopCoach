@@ -1,0 +1,638 @@
+import { state, hooks } from "./state.js";
+import { $, esc, setConnBadge, renderMarkdown } from "./utils.js";
+import { loadCoreData } from "./api.js";
+import { renderOverview, renderTrendChart, renderCloudSyncPanel } from "./view_overview.js";
+import { renderRunsList, selectRun, renderRunCompare } from "./view_runs.js";
+import { initBoxControls, loadPlanner, renderPlannerNotes, renderPlannerEquips } from "./view_planner.js";
+import {
+  _clearEquipLiveTimer,
+  _clearNoteLiveTimer,
+  _pollEquipLiveScan,
+  _pollNoteLiveScan,
+  renderBoxSubTab,
+} from "./view_box.js";
+import { startLiveLoop, stopLiveLoop, pollLiveNow } from "./view_live.js";
+import {
+  findBestAutoPairForCore,
+  ensureCompatReady,
+  openCompatForCore,
+  openCompatReverseForNote,
+  renderCompatView,
+  openQuickPicker,
+  closeQuickPicker,
+  getPickerFilteredItems,
+  renderQuickPicker,
+} from "./view_compat.js";
+
+function switchView(viewName) {
+  state.view = viewName;
+  document.querySelectorAll(".nav-btn").forEach((btn) => {
+    const active = btn.dataset.view === viewName;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+  });
+  document.querySelectorAll(".view-panel").forEach((p) => {
+    p.classList.toggle("active", p.id === "view-" + viewName);
+  });
+  if (viewName === "runs" && !state.selectedRunId && state.overview && state.overview.runs.length) {
+    const latest = state.overview.runs[state.overview.runs.length - 1];
+    selectRun(latest.run_id);
+  }
+  if (viewName === "box") {
+    if (!state.plannerData) {
+      loadPlanner();
+    }
+    if (state.online && state.equipLiveScan.active && !state.equipLiveScan.timer) {
+      _pollEquipLiveScan();
+      state.equipLiveScan.timer = setInterval(_pollEquipLiveScan, 550);
+    }
+    if (state.online && state.noteLiveScan.active && !state.noteLiveScan.timer) {
+      _pollNoteLiveScan();
+      state.noteLiveScan.timer = setInterval(_pollNoteLiveScan, 450);
+    }
+  } else {
+    _clearEquipLiveTimer();
+    _clearNoteLiveTimer();
+  }
+  if (viewName === "compat") {
+    ensureCompatReady();
+  }
+  if (viewName === "plans") {
+    renderPlansView();
+  }
+  if (viewName === "live") {
+    pollLiveNow();
+    startLiveLoop();
+  } else {
+    stopLiveLoop();
+  }
+}
+
+function renderPlansView() {
+  const listEl = $("plans-list");
+  const detailEl = $("plans-detail-area");
+  const pillEl = $("plans-count-pill");
+  if (!listEl || !detailEl) return;
+
+  const plans = state.plans || [];
+  if (pillEl) pillEl.textContent = `${plans.length} 份`;
+
+  if (!plans.length) {
+    listEl.innerHTML = `<div class="empty-state">data/plans/ 或 docs/ 下暂无计划与攻略文档</div>`;
+    detailEl.innerHTML = `<div class="panel empty-state">把计划写进 data/plans/*.md 后点击右上角刷新即可显示</div>`;
+    return;
+  }
+
+  if (!state.selectedPlanId || !plans.some((p) => p.id === state.selectedPlanId)) {
+    state.selectedPlanId = plans[0].id;
+  }
+
+  listEl.innerHTML = plans.map((p) => {
+    const active = p.id === state.selectedPlanId;
+    const badgeCls = p.kind === "plan" ? "badge-accent" : "badge-gold";
+    return `
+      <div class="plan-card ${active ? "active" : ""}" data-plan-id="${esc(p.id)}">
+        <div class="plan-card-top">
+          <span class="badge ${badgeCls}">${esc(p.tag)}</span>
+          <span class="plan-status">${esc(p.status)}</span>
+        </div>
+        <div class="plan-card-title">${esc(p.title)}</div>
+        <div class="plan-card-summary">${esc(p.summary || "")}</div>
+        <div class="plan-card-meta">
+          <span>${esc(p.rel_path)}</span>
+          <span>${esc(p.updated_at)}</span>
+        </div>
+      </div>
+    `;
+  }).join("");
+
+  listEl.querySelectorAll("[data-plan-id]").forEach((el) => {
+    el.addEventListener("click", () => {
+      state.selectedPlanId = el.dataset.planId;
+      renderPlansView();
+    });
+  });
+
+  const cur = plans.find((p) => p.id === state.selectedPlanId) || plans[0];
+  const hasChars = (cur.related_chars || []).length > 0;
+  const charsRailHtml = hasChars
+    ? `
+      <aside class="panel plan-chars-rail" aria-label="快捷直达配装器">
+        <div class="plan-chars-rail-head">
+          <span class="plan-chars-rail-title">快捷直达配装器</span>
+          <span class="panel-sub">${cur.related_chars.length} 位</span>
+        </div>
+        <div class="plan-chars-bar">
+          ${cur.related_chars.map((c) => `
+            <button type="button" class="plan-char-chip" data-jump-char="${c.char_id}" title="直达 ${esc(c.name)} 配装器">
+              ${c.head_url ? `<img src="${esc(c.head_url)}" alt="${esc(c.name)}" />` : ""}
+              <span class="chip-name">${esc(c.name)}</span>
+              <span class="chip-pos">${esc(c.position)}</span>
+            </button>
+          `).join("")}
+        </div>
+      </aside>
+    `
+    : "";
+
+  detailEl.innerHTML = `
+    <div class="plan-doc-shell ${hasChars ? "has-rail" : ""}">
+      <article class="panel plan-doc-panel">
+        <div class="plan-doc-head">
+          <div class="plan-doc-badges">
+            <span class="badge ${cur.kind === "plan" ? "badge-accent" : "badge-gold"}">${esc(cur.tag)}</span>
+            <span class="badge badge-green">${esc(cur.status)}</span>
+            <span class="panel-sub">文件：<code>${esc(cur.rel_path)}</code> · 更新：${esc(cur.updated_at)}</span>
+          </div>
+        </div>
+        <div class="md-body">${renderMarkdown(cur.markdown)}</div>
+      </article>
+      ${charsRailHtml}
+    </div>
+  `;
+
+  detailEl.querySelectorAll("[data-jump-char]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const cid = Number(btn.dataset.jumpChar);
+      if (!cid) return;
+      state.plannerCharId = cid;
+      const sel = $("planner-char-select");
+      if (sel) sel.value = String(cid);
+      switchView("box");
+      loadPlanner();
+    });
+  });
+}
+
+const ICON_SUN_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>';
+const ICON_MOON_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
+
+function updateThemeButton(theme) {
+  const btn = $("btn-theme");
+  if (!btn) return;
+  const isDark = theme === "dark";
+  btn.innerHTML = isDark ? ICON_SUN_SVG : ICON_MOON_SVG;
+  btn.title = isDark ? "切换亮色校园主题" : "切换深色护眼主题";
+  btn.setAttribute("aria-label", btn.title);
+}
+
+function bindEvents() {
+  document.querySelectorAll(".nav-btn").forEach((btn) => {
+    btn.addEventListener("click", () => switchView(btn.dataset.view));
+  });
+
+  $("btn-theme").addEventListener("click", () => {
+    const cur = document.documentElement.getAttribute("data-theme") || "light";
+    const next = cur === "dark" ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", next);
+    try { localStorage.setItem("lqsn_dash_theme_v1", next); } catch (_) {}
+    updateThemeButton(next);
+    renderTrendChart();
+  });
+
+  let resizeTimer = null;
+  window.addEventListener("resize", () => {
+    if (state.view !== "overview") return;
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => renderTrendChart(), 120);
+  });
+
+  // 若浏览器保留了旧作战室标签页，应用重启后切回标签页时自动重连在线服务
+  if (window.location && /^https?:$/i.test(window.location.protocol)) {
+    let reconnectBusy = false;
+    const tryAutoReconnect = async () => {
+      if (state.online || state.refreshing || reconnectBusy) return;
+      reconnectBusy = true;
+      try {
+        state.runDetailCache = {};
+        await loadCoreData();
+        if (state.online) {
+          if (state.view === "live") startLiveLoop();
+          if (state.view === "box") loadPlanner();
+          if (state.view === "runs" && state.selectedRunId) selectRun(state.selectedRunId);
+        }
+      } finally {
+        reconnectBusy = false;
+      }
+    };
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") tryAutoReconnect();
+    });
+    window.addEventListener("focus", tryAutoReconnect);
+  }
+
+  const btnExportDiag = $("btn-export-diag");
+  if (btnExportDiag) {
+    btnExportDiag.addEventListener("click", () => {
+      if (!state.online) {
+        alert("当前为离线静态快照模式，请通过桌面控制台启动本地作战室后再导出诊断包。");
+        return;
+      }
+      window.location.href = "/api/export-diag";
+    });
+  }
+
+  const btnCopyAiPrompt = $("btn-copy-ai-prompt");
+  if (btnCopyAiPrompt) {
+    btnCopyAiPrompt.addEventListener("click", async () => {
+      const promptEl = $("ai-collab-prompt-text");
+      const tipEl = $("ai-collab-copy-tip");
+      const txt = promptEl ? promptEl.textContent.trim() : "";
+      if (!txt) return;
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(txt);
+        } else {
+          const ta = document.createElement("textarea");
+          ta.value = txt;
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          document.body.removeChild(ta);
+        }
+        if (tipEl) tipEl.textContent = "✅ 已复制！直接粘贴发给你的 AI Agent 即可";
+      } catch (_) {
+        if (tipEl) tipEl.textContent = "请手动选中上方提示词复制";
+      }
+    });
+  }
+
+  $("btn-refresh-all").addEventListener("click", async () => {
+    if (state.refreshing) return;
+    const btn = $("btn-refresh-all");
+    state.refreshing = true;
+    if (btn) {
+      btn.disabled = true;
+      btn.classList.add("is-spinning");
+    }
+    let refreshInfo = null;
+    try {
+      if (state.online) {
+        setConnBadge(true, "正在扫描战绩与同步归档…");
+        try {
+          const resp = await fetch("/api/refresh", { method: "POST", cache: "no-store" });
+          if (resp.ok) {
+            refreshInfo = await resp.json();
+          }
+        } catch (_) {}
+      }
+      state.runDetailCache = {};
+      state.plannerData = null;
+      state.compatRevData = null;
+      await loadCoreData();
+      if (state.view === "runs") {
+        const allRuns = (state.overview && state.overview.runs) || [];
+        if (state.compareIds.length === 2) {
+          renderRunCompare(state.compareIds[0], state.compareIds[1]);
+        } else if (refreshInfo && refreshInfo.new_runs > 0 && allRuns.length) {
+          selectRun(allRuns[allRuns.length - 1].run_id);
+        } else if (state.selectedRunId && allRuns.some((r) => r.run_id === state.selectedRunId)) {
+          selectRun(state.selectedRunId);
+        } else if (allRuns.length) {
+          selectRun(allRuns[allRuns.length - 1].run_id);
+        }
+      }
+      if (state.view === "box") await loadPlanner();
+      if (state.view === "compat") ensureCompatReady();
+      if (state.view === "live") pollLiveNow();
+
+      if (refreshInfo && refreshInfo.runs_error) {
+        setConnBadge(false, "扫描异常：" + refreshInfo.runs_error);
+      } else if (refreshInfo && refreshInfo.new_runs > 0) {
+        setConnBadge(true, `✓ 新增 ${refreshInfo.new_runs} 局 · 共 ${refreshInfo.runs_total} 局 (${refreshInfo.refreshed_at || ""})`);
+      } else if (refreshInfo && refreshInfo.runs_scanned) {
+        setConnBadge(true, `✓ 已同步 ${refreshInfo.runs_total} 局 (${refreshInfo.refreshed_at || ""})`);
+      } else if (state.online) {
+        setConnBadge(true, "✓ 已刷新归档与角色池");
+      }
+    } finally {
+      if (btn) {
+        btn.classList.remove("is-spinning");
+        btn.disabled = false;
+      }
+      state.refreshing = false;
+    }
+  });
+
+  // 趋势图控制
+  $("trend-char-filter").addEventListener("change", (e) => {
+    state.trendChar = e.target.value;
+    renderTrendChart();
+  });
+  $("trend-range-seg").querySelectorAll(".seg-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      $("trend-range-seg").querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
+      b.classList.add("active");
+      state.trendLimit = Number(b.dataset.limit || 0);
+      renderTrendChart();
+    });
+  });
+
+  // 单局筛选
+  $("run-search").addEventListener("input", (e) => {
+    state.runSearch = e.target.value;
+    renderRunsList();
+  });
+  $("run-char-filter").addEventListener("change", (e) => {
+    state.runChar = e.target.value;
+    renderRunsList();
+  });
+  const sortRankEl = $("run-sort-rank");
+  if (sortRankEl) {
+    sortRankEl.addEventListener("change", (e) => {
+      state.runSortByRank = e.target.checked;
+      renderRunsList();
+    });
+  }
+  $("btn-clear-compare").addEventListener("click", () => {
+    state.compareIds = [];
+    renderRunsList();
+    if (state.selectedRunId) selectRun(state.selectedRunId);
+  });
+
+  // 配对器控制
+  $("planner-char-select").addEventListener("change", (e) => {
+    state.plannerCharId = Number(e.target.value);
+    loadPlanner();
+  });
+  const plannerQuickBtn = $("btn-planner-quick-pick");
+  if (plannerQuickBtn) {
+    plannerQuickBtn.addEventListener("click", () => {
+      openQuickPicker({
+        target: "planner",
+        title: "极速选择配装目标角色",
+        allowNotes: false,
+        onPick: (picked) => {
+          state.plannerCharId = Number(picked.char.id);
+          $("planner-char-select").value = String(state.plannerCharId);
+          loadPlanner();
+        },
+      });
+    });
+  }
+  $("planner-focus-select").addEventListener("change", (e) => {
+    state.plannerFocus = e.target.value;
+    loadPlanner();
+  });
+  $("planner-mode-seg").querySelectorAll(".seg-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      $("planner-mode-seg").querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
+      b.classList.add("active");
+      state.plannerMode = b.dataset.mode;
+      loadPlanner();
+    });
+  });
+  $("planner-note-tab").querySelectorAll(".seg-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      $("planner-note-tab").querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
+      b.classList.add("active");
+      state.plannerNoteTab = b.dataset.ntab;
+      renderPlannerNotes();
+    });
+  });
+  $("planner-equip-tab").querySelectorAll(".seg-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      $("planner-equip-tab").querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
+      b.classList.add("active");
+      state.plannerEquipTab = b.dataset.etab;
+      renderPlannerEquips();
+    });
+  });
+
+  // Box 下半区控制
+  $("box-sub-seg").querySelectorAll(".seg-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      $("box-sub-seg").querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
+      b.classList.add("active");
+      state.boxSubTab = b.dataset.btab;
+      renderBoxSubTab();
+    });
+  });
+  $("box-search").addEventListener("input", (e) => {
+    state.boxSearch = e.target.value;
+    renderBoxSubTab();
+  });
+
+  // 相性查询沙盒与工作台控制
+  $("btn-compat-autofill").addEventListener("click", () => {
+    const [sA, sB] = findBestAutoPairForCore(state.compatCoreId);
+    state.compatSlotA = sA;
+    state.compatSlotB = sB;
+    renderCompatView();
+  });
+  $("btn-compat-swap").addEventListener("click", () => {
+    const tmp = state.compatSlotA;
+    state.compatSlotA = state.compatSlotB;
+    state.compatSlotB = tmp;
+    renderCompatView();
+  });
+  $("btn-compat-clear").addEventListener("click", () => {
+    state.compatSlotA = null;
+    state.compatSlotB = null;
+    renderCompatView();
+  });
+  $("compat-mode-seg").querySelectorAll("[data-cmode]").forEach((b) => {
+    b.addEventListener("click", () => {
+      state.compatSubMode = b.dataset.cmode;
+      renderCompatView();
+    });
+  });
+
+  // 极速选人 / 选笔记浮层控制
+  $("btn-picker-close").addEventListener("click", closeQuickPicker);
+  $("compat-picker-modal").addEventListener("click", (e) => {
+    if (e.target === $("compat-picker-modal")) closeQuickPicker();
+  });
+  $("picker-source-seg").querySelectorAll(".seg-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      state.picker.source = b.dataset.psrc;
+      $("picker-source-seg").querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
+      b.classList.add("active");
+      renderQuickPicker();
+      $("picker-search-input").focus();
+    });
+  });
+  $("picker-search-input").addEventListener("input", (e) => {
+    state.picker.search = e.target.value;
+    renderQuickPicker();
+  });
+  $("picker-search-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      const items = getPickerFilteredItems();
+      if (items.length) {
+        e.preventDefault();
+        const picked = items[0];
+        const cb = state.picker.onPick;
+        closeQuickPicker();
+        if (cb) cb(picked);
+      }
+    }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && state.picker.open) {
+      closeQuickPicker();
+    }
+  });
+
+  // 多端加密漫游设置交互（默认关闭 · 自愿开启）
+  const cloudGenBtn = $("btn-cloud-gen-pass");
+  const cloudSaveBtn = $("btn-cloud-save");
+  const cloudSyncBtn = $("btn-cloud-sync-now");
+  const cloudMsg = $("cloud-sync-status-msg");
+  const setCloudMsg = (txt) => {
+    if (!cloudMsg) return;
+    cloudMsg.dataset.sticky = "1";
+    cloudMsg.textContent = txt;
+  };
+  if (cloudGenBtn) {
+    cloudGenBtn.addEventListener("click", async () => {
+      cloudGenBtn.disabled = true;
+      try {
+        const resp = await fetch("/api/cloud-sync/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ generate_passphrase: true, save_generated: false }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (resp.ok && data && data.generated_passphrase) {
+          const passInp = $("cloud-sync-passphrase");
+          if (passInp) passInp.value = data.generated_passphrase;
+          const chk = $("cloud-sync-enabled");
+          if (chk) chk.checked = true;
+          setCloudMsg(`已生成口令「${data.generated_passphrase}」，请记下后点「保存设置」生效。`);
+        }
+      } catch (err) {
+        setCloudMsg("生成口令失败：" + (err && err.message ? err.message : err));
+      } finally {
+        cloudGenBtn.disabled = false;
+      }
+    });
+  }
+  if (cloudSaveBtn) {
+    cloudSaveBtn.addEventListener("click", async () => {
+      cloudSaveBtn.disabled = true;
+      try {
+        const enabled = Boolean($("cloud-sync-enabled")?.checked);
+        const passphrase = ($("cloud-sync-passphrase")?.value || "").trim();
+        const endpoint = ($("cloud-sync-endpoint")?.value || "").trim();
+        const payload = { enabled };
+        if (passphrase) payload.passphrase = passphrase;
+        if (endpoint) payload.endpoint = endpoint;
+        const resp = await fetch("/api/cloud-sync/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (resp.ok && data && data.ok) {
+          state.cloudSync = data.status;
+          renderCloudSyncPanel(data.status);
+          setCloudMsg(enabled ? "已保存多端加密漫游设置，可点「立即同步」验证。" : "已关闭多端加密漫游。");
+        } else {
+          setCloudMsg((data && data.error) ? `保存失败：${data.error}` : "保存失败");
+        }
+      } catch (err) {
+        setCloudMsg("保存失败：" + (err && err.message ? err.message : err));
+      } finally {
+        cloudSaveBtn.disabled = false;
+      }
+    });
+  }
+  if (cloudSyncBtn) {
+    cloudSyncBtn.addEventListener("click", async () => {
+      cloudSyncBtn.disabled = true;
+      setCloudMsg("正在端到端加密同步中…");
+      try {
+        const resp = await fetch("/api/cloud-sync/sync-now", { method: "POST" });
+        const data = await resp.json().catch(() => ({}));
+        if (data && data.cloud_status) {
+          state.cloudSync = data.cloud_status;
+          renderCloudSyncPanel(data.cloud_status);
+        }
+        if (resp.ok && data && data.ok) {
+          await loadCoreData();
+          setCloudMsg(`同步成功 · 版本 v${data.version || 0}（${(data.size_bytes || 0)} 字节密文）`);
+        } else {
+          setCloudMsg((data && data.error) ? `同步失败：${data.error}` : "同步失败，请检查口令与网络");
+        }
+      } catch (err) {
+        setCloudMsg("同步失败：" + (err && err.message ? err.message : err));
+      } finally {
+        cloudSyncBtn.disabled = false;
+      }
+    });
+  }
+
+  // 在「笔记与配装」页支持直接 Ctrl+V 贴图：SSR 器材池识器材，自备/好友笔记识笔记
+  window.addEventListener("paste", (e) => {
+    if (!state.online || state.view !== "box") return;
+    const isEquipTab = state.boxSubTab === "equips";
+    const isNoteTab = state.boxSubTab === "own_notes" || state.boxSubTab === "bor_notes";
+    if (!isEquipTab && !isNoteTab) return;
+    if (isEquipTab && typeof state._runVisualEquipScan !== "function") return;
+    if (isNoteTab && typeof state._runVisualNoteScan !== "function") return;
+    const items = (e.clipboardData && e.clipboardData.items) || [];
+    for (const it of items) {
+      if (it.type && it.type.startsWith("image/")) {
+        const blob = it.getAsFile();
+        if (!blob) continue;
+        e.preventDefault();
+        const reader = new FileReader();
+        reader.onload = () => {
+          if (typeof reader.result === "string") {
+            if (isEquipTab) {
+              state._runVisualEquipScan({ image_base64: reader.result }, "检测到剪贴板截图，正在识别器材库…");
+            } else {
+              state._runVisualNoteScan({ image_b64: reader.result }, "检测到剪贴板截图，正在识别笔记页…");
+            }
+          }
+        };
+        reader.readAsDataURL(blob);
+        break;
+      }
+    }
+  });
+
+  // Live 控制
+  $("live-poll-seg").querySelectorAll(".seg-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      $("live-poll-seg").querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
+      b.classList.add("active");
+      state.livePollMs = Number(b.dataset.ms || 0);
+      startLiveLoop();
+    });
+  });
+  $("btn-live-now").addEventListener("click", pollLiveNow);
+}
+
+Object.assign(hooks, {
+  switchView,
+  selectRun,
+  loadPlanner,
+  ensureCompatReady,
+  renderPlansView,
+  renderOverview,
+  renderRunsList,
+  initBoxControls,
+  renderCloudSyncPanel,
+  openCompatForCore,
+  openCompatReverseForNote,
+  renderBoxSubTab,
+  stopLiveLoop,
+  clearEquipLiveTimer: _clearEquipLiveTimer,
+  clearNoteLiveTimer: _clearNoteLiveTimer,
+});
+
+function boot() {
+  const curTheme = document.documentElement.getAttribute("data-theme") || "light";
+  document.documentElement.setAttribute("data-theme", curTheme);
+  updateThemeButton(curTheme);
+  bindEvents();
+  loadCoreData();
+}
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", boot);
+} else {
+  boot();
+}

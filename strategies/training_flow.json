@@ -36,13 +36,13 @@
     "supactor_head_mid_late": 11.0,
     "supactor_gold_bonus": 0.5,
     "supactor_rainbow_bonus": 2.0,
-    "equip_card_click_rate": 0.26,
-    "equip_rainbow_harvest_prob": 0.22,
+    "equip_card_click_rate": 0.24,
+    "equip_rainbow_harvest_prob": 0.13,
     "equip_rainbow_realized_delta": 56.0,
-    "equip_gold_realized_delta": 3.5,
-    "equip_option_turn_discount": 0.98,
+    "equip_gold_realized_delta": 35.0,
+    "equip_option_turn_discount": 1.0,
     "supactor_noncrit_head_scale": 1.0,
-    "equip_option_notes": "v0.10.1 校准：实机 50 组单彩爆面板均值 +39.5 且拿 #1 时相对次优非彩爆格净超额均值 +123 EV；将折现由过激的 0.95 回调至 0.98（保留 0..91 严格单调且避免把开局 0~39 熟误杀至 6~15 EV），并将 Δ_rb 温和回调至 56.0 / Δ_gd=3.5，继续保留多满彩竞争递减(1.00/0.88/0.76/0.65)与彩圈人头分去重(2.0/0.5)",
+    "equip_option_notes": "v0.14.2（2026-12-01 415训实机反事实统计 × 6,000局配对蒙特卡洛校准）：修正旧版把任意合训率 0.22 当作彩爆收割率、以及金爆 Δ_gd=3.5 严重低估导致 70→100 冲线与 W2~W4 熟练度扭蛋虚高 2~4 倍的偏差；实测未满卡点击率 q=0.235、满彩单卡有效彩爆收割率 p≈0.13、金爆占彩爆 ~62% 净增（Δ_rb=56.0 / Δ_gd=35.0），叠加前/中/后期底数阶段权重（0.62→1.00→1.12）与多卡并发竞争递减，全周期扭蛋/商店拟合 RMSE 压至 5.8 EV",
     "teammate_head_bonus": 0.0,
     "teammate_3plus_synergy_bonus": 0.0,
     "teammate_skill_mult_by_count": {
@@ -52,7 +52,7 @@
       "3": 2.45,
       "4": 2.85
     },
-    "manager_unit_bar_ev": 40.0,
+    "manager_unit_bar_ev": 28.5,
     "manager_no_whistle_0_1_bonus": 22.5,
     "manager_no_whistle_burst_bonus": 22.5,
     "manager_sync_2bar_save_turn_bonus": 15.0,
@@ -74,7 +74,7 @@
     "cap_proximity_decay_start_ratio": 0.92,
     "cap_overflow_multiplier": 0.25,
     "under_cap_catchup_bonus": 1.1,
-    "manager_bar_notes": "v0.10.0：随队友合训倍率校准至实收真值(245%~384%)，同步将 manager_unit_bar_ev 回调至 40.0、同框省回合奖调至 15.0/26.0（匹配老虎机+102与3/6/9爆乘区放大），4份实机日志哨子同框保留率 95.2%（未触顶非末训 97.5%）"
+    "manager_bar_notes": "v0.14.2（2026-12-01 70组实机三联台报价 × 60,000次蒙特卡洛校准）：0维过1200老虎机最优挑台期望 85.4（单格基准 28.5 EV），引擎按当前六维过1200维数动态折算至 43.0（14.3 EV/格），并叠加实测 3/6/9 爆提前解锁复利（前期约37.0→海滩5爆约30.5→过9爆后期约19.4 EV/格），保留同框省回合奖 15.0/26.0"
   },
   "risk_control": {
     "max_acceptable_fail_rate": 15,

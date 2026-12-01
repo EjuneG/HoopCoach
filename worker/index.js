@@ -28,9 +28,11 @@ const PV_RATE_MAX_REQ = 30;
 const SYNC_RATE_MAX_REQ = 30;
 const MANIFEST_CACHE_TTL_SEC = 180;
 const VISITOR_RETENTION_DAYS = 90;
+const SYNC_SLOT_RETENTION_DAYS = 180;
+const SYNC_PRUNE_INTERVAL_MS = 6 * 3600 * 1000;
 
 const SLOT_ID_RE = /^[0-9a-f]{64}$/;
-const BASE64_RE = /^[A-Za-z0-9+/=_-]+$/;
+const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{4})$/;
 
 const DEFAULT_SITE_ORIGINS = [
   "https://ejuneg.github.io",
@@ -39,6 +41,7 @@ const DEFAULT_SITE_ORIGINS = [
 const ipBuckets = new Map();
 const pvIpBuckets = new Map();
 const syncIpBuckets = new Map();
+let lastSyncPruneMs = 0;
 
 const CATEGORY_META = {
   bug: { prefix: "[Bug]", label: "🐛 Bug 反馈", ghLabels: ["bug", "from-app"] },
@@ -169,6 +172,20 @@ export async function computeDailyHash(ip, day, scope, salt = "") {
   return hex.slice(0, 24);
 }
 
+function logWorkerError(event, err, extra = {}) {
+  try {
+    console.error(
+      JSON.stringify({
+        event,
+        error: sanitizeText(err && err.message ? err.message : String(err || "unknown")),
+        ...extra,
+      })
+    );
+  } catch {
+    // 忽略日志序列化失败，避免影响主响应
+  }
+}
+
 function timingSafeEqual(a, b) {
   const sa = String(a || "");
   const sb = String(b || "");
@@ -203,18 +220,15 @@ async function recordAppCheck(env, clientIp, version, nowMs = Date.now()) {
   try {
     const day = getBeijingDay(nowMs);
     const visitorHash = await computeDailyHash(clientIp, day, "app", env.STATS_SALT);
-    await env.STATS_DB.batch([
-      env.STATS_DB.prepare(
-        "INSERT INTO app_daily_visitors (day, visitor_hash, version, checks) VALUES (?1, ?2, ?3, 1) " +
-          "ON CONFLICT(day, visitor_hash) DO UPDATE SET version = excluded.version, checks = checks + 1"
-      ).bind(day, visitorHash, version),
-      env.STATS_DB.prepare(
-        "INSERT INTO app_daily_summary (day, version, checks) VALUES (?1, ?2, 1) " +
-          "ON CONFLICT(day, version) DO UPDATE SET checks = checks + 1"
-      ).bind(day, version),
-    ]);
-  } catch {
+    await env.STATS_DB.prepare(
+      "INSERT INTO app_daily_visitors (day, visitor_hash, version, checks) VALUES (?1, ?2, ?3, 1) " +
+        "ON CONFLICT(day, visitor_hash) DO UPDATE SET version = excluded.version, checks = checks + 1"
+    )
+      .bind(day, visitorHash, version)
+      .run();
+  } catch (err) {
     // 统计写入失败绝不影响更新清单正常返回
+    logWorkerError("record_app_check_failed", err);
   }
 }
 
@@ -249,8 +263,9 @@ async function recordSiteEvent(env, clientIp, eventType, detail, nowMs = Date.no
           "ON CONFLICT(day, event_key) DO UPDATE SET count = count + 1"
       ).bind(day, refKey),
     ]);
-  } catch {
+  } catch (err) {
     // 统计写入失败静默忽略
+    logWorkerError("record_site_event_failed", err);
   }
 }
 
@@ -320,8 +335,9 @@ async function handleManifestRequest(request, env, ctx) {
           },
         });
       }
-    } catch {
+    } catch (err) {
       // 缓存不可用时直接回源
+      logWorkerError("manifest_cache_read_failed", err);
     }
   }
 
@@ -369,9 +385,9 @@ async function handleSitePvRequest(request, env, ctx) {
   let payload = {};
   try {
     const txt = await request.text();
-    if (txt && txt.length <= MAX_PV_BYTES) {
+    if (txt && new TextEncoder().encode(txt).byteLength <= MAX_PV_BYTES) {
       const parsed = JSON.parse(txt);
-      if (parsed && typeof parsed === "object") {
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         payload = parsed;
       }
     }
@@ -418,37 +434,50 @@ async function handleStatsRequest(request, env, ctx) {
   const today = getBeijingDay(nowMs);
   const startDay = getBeijingDay(nowMs - (days - 1) * 86400 * 1000);
   const pruneBefore = getBeijingDay(nowMs - VISITOR_RETENTION_DAYS * 86400 * 1000);
+  const syncPruneBefore = new Date(nowMs - SYNC_SLOT_RETENTION_DAYS * 86400 * 1000).toISOString();
 
-  // 顺手异步清理超过 90 天的临时哈希行，保持数据最小化留存
+  // 顺手异步清理超过 90 天的临时哈希行及超过 180 天的陈旧云漫游槽位，保持数据最小化留存
   const pruneTask = env.STATS_DB.batch([
     env.STATS_DB.prepare("DELETE FROM app_daily_visitors WHERE day < ?1").bind(pruneBefore),
     env.STATS_DB.prepare("DELETE FROM site_daily_visitors WHERE day < ?1").bind(pruneBefore),
-  ]).catch(() => {});
+    env.STATS_DB.prepare("DELETE FROM sync_slots WHERE updated_at < ?1").bind(syncPruneBefore),
+  ]).catch((err) => {
+    logWorkerError("stats_prune_failed", err);
+  });
   if (ctx && typeof ctx.waitUntil === "function") {
     ctx.waitUntil(pruneTask);
   }
 
-  const [appDailyRes, appVerRes, siteDailyRes, siteEventsRes] = await env.STATS_DB.batch([
-    env.STATS_DB.prepare(
-      "SELECT day, COUNT(*) AS dau, COALESCE(SUM(checks), 0) AS checks " +
-        "FROM app_daily_visitors WHERE day >= ?1 GROUP BY day ORDER BY day DESC"
-    ).bind(startDay),
-    env.STATS_DB.prepare(
-      "SELECT day, version, COUNT(*) AS users, COALESCE(SUM(checks), 0) AS checks " +
-        "FROM app_daily_visitors WHERE day >= ?1 GROUP BY day, version ORDER BY day DESC, users DESC"
-    ).bind(startDay),
-    env.STATS_DB.prepare(
-      "SELECT day, " +
-        "SUM(CASE WHEN views > 0 THEN 1 ELSE 0 END) AS uv, " +
-        "COALESCE(SUM(views), 0) AS pv, " +
-        "SUM(CASE WHEN downloads > 0 THEN 1 ELSE 0 END) AS dl_users, " +
-        "COALESCE(SUM(downloads), 0) AS dl_clicks " +
-        "FROM site_daily_visitors WHERE day >= ?1 GROUP BY day ORDER BY day DESC"
-    ).bind(startDay),
-    env.STATS_DB.prepare(
-      "SELECT day, event_key, count FROM site_daily_events WHERE day >= ?1 ORDER BY day DESC, count DESC"
-    ).bind(startDay),
-  ]);
+  let appDailyRes;
+  let appVerRes;
+  let siteDailyRes;
+  let siteEventsRes;
+  try {
+    [appDailyRes, appVerRes, siteDailyRes, siteEventsRes] = await env.STATS_DB.batch([
+      env.STATS_DB.prepare(
+        "SELECT day, COUNT(*) AS dau, COALESCE(SUM(checks), 0) AS checks " +
+          "FROM app_daily_visitors WHERE day >= ?1 GROUP BY day ORDER BY day DESC"
+      ).bind(startDay),
+      env.STATS_DB.prepare(
+        "SELECT day, version, COUNT(*) AS users, COALESCE(SUM(checks), 0) AS checks " +
+          "FROM app_daily_visitors WHERE day >= ?1 GROUP BY day, version ORDER BY day DESC, users DESC"
+      ).bind(startDay),
+      env.STATS_DB.prepare(
+        "SELECT day, " +
+          "SUM(CASE WHEN views > 0 THEN 1 ELSE 0 END) AS uv, " +
+          "COALESCE(SUM(views), 0) AS pv, " +
+          "SUM(CASE WHEN downloads > 0 THEN 1 ELSE 0 END) AS dl_users, " +
+          "COALESCE(SUM(downloads), 0) AS dl_clicks " +
+          "FROM site_daily_visitors WHERE day >= ?1 GROUP BY day ORDER BY day DESC"
+      ).bind(startDay),
+      env.STATS_DB.prepare(
+        "SELECT day, event_key, count FROM site_daily_events WHERE day >= ?1 ORDER BY day DESC, count DESC"
+      ).bind(startDay),
+    ]);
+  } catch (err) {
+    logWorkerError("stats_query_failed", err);
+    return jsonResp({ ok: false, error: "stats_query_error" }, 500, { "Cache-Control": "no-store" });
+  }
 
   const appVersionsByDay = new Map();
   for (const row of appVerRes.results || []) {
@@ -601,23 +630,30 @@ async function createGitHubIssue(env, { title, body, labels }) {
     "Content-Type": "application/json",
   };
 
-  let resp = await fetch(url, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({ title, body, labels }),
-  });
-
-  // 若目标仓库尚未创建某些自定义 label 导致 422，自动降级为不带 labels 重试一次
-  if (resp.status === 422 && labels && labels.length) {
+  let resp;
+  try {
     resp = await fetch(url, {
       method: "POST",
       headers,
-      body: JSON.stringify({ title, body }),
+      body: JSON.stringify({ title, body, labels }),
     });
+
+    // 若目标仓库尚未创建某些自定义 label 导致 422，自动降级为不带 labels 重试一次
+    if (resp.status === 422 && labels && labels.length) {
+      resp = await fetch(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ title, body }),
+      });
+    }
+  } catch (err) {
+    logWorkerError("github_issue_fetch_failed", err);
+    return { ok: false, status: 502, error: "GitHub API 网络请求失败" };
   }
 
   if (!resp.ok) {
     const errTxt = (await resp.text()).slice(0, 300);
+    logWorkerError("github_issue_http_error", `status=${resp.status}`);
     return { ok: false, status: 502, error: `GitHub API 返回 ${resp.status}: ${errTxt}` };
   }
 
@@ -634,8 +670,35 @@ export function isValidSlotId(slot) {
   return typeof slot === "string" && SLOT_ID_RE.test(slot);
 }
 
+export function isValidBase64(b64) {
+  return typeof b64 === "string" && b64.length >= 4 && b64.length % 4 === 0 && STRICT_BASE64_RE.test(b64);
+}
+
 export function resetSyncRateLimits() {
   syncIpBuckets.clear();
+  lastSyncPruneMs = 0;
+}
+
+export async function pruneStaleSyncSlots(db, ctx, nowMs = Date.now(), force = false) {
+  if (!db) return false;
+  if (!force && nowMs - lastSyncPruneMs < SYNC_PRUNE_INTERVAL_MS) {
+    return false;
+  }
+  lastSyncPruneMs = nowMs;
+  const cutoffIso = new Date(nowMs - SYNC_SLOT_RETENTION_DAYS * 86400 * 1000).toISOString();
+  const task = db
+    .prepare("DELETE FROM sync_slots WHERE updated_at < ?1")
+    .bind(cutoffIso)
+    .run()
+    .catch((err) => {
+      logWorkerError("sync_prune_failed", err);
+    });
+  if (ctx && typeof ctx.waitUntil === "function") {
+    ctx.waitUntil(task);
+    return true;
+  }
+  await task;
+  return true;
 }
 
 async function fetchSyncSlotRow(db, slotId) {
@@ -677,12 +740,13 @@ async function handleSyncGetRequest(request, env) {
       200,
       noStore
     );
-  } catch {
+  } catch (err) {
+    logWorkerError("sync_get_failed", err, { slot_prefix: slotId.slice(0, 8) });
     return jsonResp({ ok: false, error: "sync_storage_error" }, 500, noStore);
   }
 }
 
-async function handleSyncPutRequest(request, env) {
+async function handleSyncPutRequest(request, env, ctx) {
   const noStore = { "Cache-Control": "no-store" };
   const clientIp = getClientIp(request);
   if (!checkRateLimitBucket(syncIpBuckets, clientIp, SYNC_RATE_MAX_REQ)) {
@@ -747,7 +811,7 @@ async function handleSyncPutRequest(request, env) {
       noStore
     );
   }
-  if (!BASE64_RE.test(payloadB64)) {
+  if (!isValidBase64(payloadB64)) {
     return jsonResp({ ok: false, error: "invalid_payload_b64" }, 400, noStore);
   }
 
@@ -761,6 +825,7 @@ async function handleSyncPutRequest(request, env) {
         )
           .bind(slotId, payloadB64, sizeBytes, updatedAt)
           .run();
+        await pruneStaleSyncSlots(env.STATS_DB, ctx);
         return jsonResp(
           {
             ok: true,
@@ -771,7 +836,7 @@ async function handleSyncPutRequest(request, env) {
           200,
           noStore
         );
-      } catch {
+      } catch (insertErr) {
         const cur = await fetchSyncSlotRow(env.STATS_DB, slotId);
         if (cur) {
           return jsonResp(
@@ -786,6 +851,7 @@ async function handleSyncPutRequest(request, env) {
             noStore
           );
         }
+        logWorkerError("sync_insert_failed", insertErr, { slot_prefix: slotId.slice(0, 8) });
         return jsonResp({ ok: false, error: "sync_storage_error" }, 500, noStore);
       }
     }
@@ -797,6 +863,7 @@ async function handleSyncPutRequest(request, env) {
       .run();
     const changes = Number(updateRes?.meta?.changes ?? updateRes?.changes ?? 0);
     if (changes > 0) {
+      await pruneStaleSyncSlots(env.STATS_DB, ctx);
       return jsonResp(
         {
           ok: true,
@@ -834,7 +901,8 @@ async function handleSyncPutRequest(request, env) {
       409,
       noStore
     );
-  } catch {
+  } catch (err) {
+    logWorkerError("sync_put_failed", err, { slot_prefix: slotId.slice(0, 8) });
     return jsonResp({ ok: false, error: "sync_storage_error" }, 500, noStore);
   }
 }
@@ -879,7 +947,7 @@ export default {
         return handleSyncGetRequest(request, env);
       }
       if (request.method === "PUT") {
-        return handleSyncPutRequest(request, env);
+        return handleSyncPutRequest(request, env, ctx);
       }
       return jsonResp({ ok: false, error: "Method Not Allowed" }, 405);
     }
@@ -891,7 +959,7 @@ export default {
     const expectedKey = (env.APP_KEY || "").trim();
     if (expectedKey) {
       const gotKey = (request.headers.get("X-App-Key") || "").trim();
-      if (gotKey !== expectedKey) {
+      if (!timingSafeEqual(gotKey, expectedKey)) {
         return jsonResp({ ok: false, error: "Unauthorized app key" }, 403);
       }
     }
@@ -902,7 +970,7 @@ export default {
     }
 
     const contentLen = Number(request.headers.get("Content-Length") || "0");
-    if (contentLen > MAX_PAYLOAD_BYTES) {
+    if (Number.isFinite(contentLen) && contentLen > MAX_PAYLOAD_BYTES) {
       return jsonResp({ ok: false, error: "提交数据超过大小上限 (120 KB)" }, 413);
     }
 
@@ -912,7 +980,7 @@ export default {
     } catch {
       return jsonResp({ ok: false, error: "无法读取请求正文" }, 400);
     }
-    if (rawText.length > MAX_PAYLOAD_BYTES) {
+    if (new TextEncoder().encode(rawText).byteLength > MAX_PAYLOAD_BYTES) {
       return jsonResp({ ok: false, error: "提交数据超过大小上限 (120 KB)" }, 413);
     }
 
@@ -922,7 +990,7 @@ export default {
     } catch {
       return jsonResp({ ok: false, error: "请求体不是合法 JSON" }, 400);
     }
-    if (!payload || typeof payload !== "object") {
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
       return jsonResp({ ok: false, error: "无效的请求体" }, 400);
     }
 
@@ -954,5 +1022,23 @@ export default {
       },
       201
     );
+  },
+
+  async scheduled(event, env, ctx) {
+    if (!env || !env.STATS_DB) return;
+    const nowMs = Date.now();
+    const pruneBefore = getBeijingDay(nowMs - VISITOR_RETENTION_DAYS * 86400 * 1000);
+    const pruneTask = env.STATS_DB.batch([
+      env.STATS_DB.prepare("DELETE FROM app_daily_visitors WHERE day < ?1").bind(pruneBefore),
+      env.STATS_DB.prepare("DELETE FROM site_daily_visitors WHERE day < ?1").bind(pruneBefore),
+    ]).catch((err) => {
+      logWorkerError("scheduled_visitor_prune_failed", err);
+    });
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(pruneTask);
+    } else {
+      await pruneTask;
+    }
+    await pruneStaleSyncSlots(env.STATS_DB, ctx, nowMs, true);
   },
 };

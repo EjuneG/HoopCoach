@@ -26,45 +26,27 @@ import sys
 import zipfile
 
 
-# 允许进入轻量热更包的纯只读业务源码白名单
-PATCH_SRC_FILES = (
-    "src/analyzer.py",
-    "src/bootstrap.py",
-    "src/cloud_sync.py",
-    "src/dashboard_server.py",
-    "src/equip_visual_scanner.py",
-    "src/equipment_advisor.py",
-    "src/hud_badges.py",
-    "src/issue_reporter.py",
-    "src/live_coach.py",
-    "src/local_ocr.py",
-    "src/log_mirror.py",
-    "src/note_advisor.py",
-    "src/note_visual_scanner.py",
-    "src/platform_compat.py",
-    "src/screen_capture.py",
-    "src/skill_advisor.py",
-    "src/updater.py",
-    "src/win_diegetic_hud.py",
-    "src/win_launcher.py",
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_RELEASE_MANIFEST_PATH = os.path.join(_REPO_ROOT, "packaging", "release_manifest.json")
+
+
+def _load_release_manifest() -> dict:
+    with open(_RELEASE_MANIFEST_PATH, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+_RELEASE_MANIFEST = _load_release_manifest()
+
+# 允许进入轻量热更包的纯只读业务源码白名单（单一真值来源：packaging/release_manifest.json）
+PATCH_SRC_FILES = tuple(_RELEASE_MANIFEST["public_src_files"])
+
+PATCH_STATIC_DATA_FILES = tuple(
+    p
+    for p in _RELEASE_MANIFEST["public_static_files"]
+    if p.startswith("data/") and p.endswith(".json") and not p.startswith("data/hoopgirls/")
 )
 
-PATCH_STATIC_DATA_FILES = (
-    "data/equipment_guide_db.json",
-    "data/event_choices.json",
-    "data/skill_catalog.json",
-    "data/verified_mechanics.json",
-)
-
-PATCH_HOOPGIRLS_JSON = (
-    "data/hoopgirls/characters.json",
-    "data/hoopgirls/equipments.json",
-    "data/hoopgirls/guides.json",
-    "data/hoopgirls/inheritance.json",
-    "data/hoopgirls/inheritance_rules.json",
-    "data/hoopgirls/prototypes.json",
-    "data/hoopgirls/states.json",
-)
+PATCH_HOOPGIRLS_JSON = tuple(_RELEASE_MANIFEST["public_hoopgirls_json"])
 
 ASSET_SUBDIRS = (
     "data/hoopgirls/heads",

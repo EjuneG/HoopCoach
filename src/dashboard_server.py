@@ -46,12 +46,11 @@ import live_coach as lc
 import note_advisor
 import platform_compat
 import skill_advisor
+import storage_io
 from log_mirror import LiveLogMirror
 
-try:
-    import decision_bridge
-except ImportError:
-    decision_bridge = None
+# 纯只读模式与冻结自动化模块彻底解耦（保留只读占位属性以兼容公开仓自检断言）
+decision_bridge = None
 
 BASE_DIR = platform_compat.BASE_DIR
 DATA_DIR = os.path.join(BASE_DIR, "data")
@@ -249,12 +248,15 @@ class DashboardEngine:
         self._archive_index: dict[str, str] = {}
         self._archive_dir_mtime: float = -1.0
         self._pool_sync_lock = threading.Lock()
+        self._live_scan_start_lock = threading.RLock()
         self._live_scan_lock = threading.RLock()
         self._equip_live_scan: dict[str, Any] = {
             "active": False,
             "stop_event": None,
             "thread": None,
             "session": None,
+            "lease_token": None,
+            "finalized": False,
             "started_at": 0.0,
             "finished_at": 0.0,
             "before_cfgs": set(),
@@ -268,6 +270,8 @@ class DashboardEngine:
             "stop_event": None,
             "thread": None,
             "session": None,
+            "lease_token": None,
+            "finalized": False,
             "started_at": 0.0,
             "finished_at": 0.0,
             "before_own": 0,
@@ -1093,6 +1097,7 @@ class DashboardEngine:
                 "rainbow_count": int(snap.get("rainbow_count") or 0),
                 "red_count": int(snap.get("red_count") or 0),
                 "gold_count": int(snap.get("gold_count") or 0),
+                "min_rank": int(snap.get("min_rank") or 6),
                 "continuity_broken": bool(snap.get("continuity_broken")),
                 "mixed_order_detected": bool(snap.get("mixed_order_detected")),
                 "three_lights": snap.get("three_lights") or {},
@@ -1112,116 +1117,175 @@ class DashboardEngine:
         except Exception as exc:
             return {"ok": False, "error": f"视觉识别模块加载失败：{exc}"}
 
-        # 避免与笔记跟拍并行争抢窗口抓屏
-        if self._note_live_scan.get("active"):
-            self.stop_note_live_scan(commit=True)
+        with self._live_scan_start_lock:
+            # 锁内检查同作战室是否正在进行笔记跟拍，若是则先有序收尾再切换
+            with self._live_scan_lock:
+                if self._equip_live_scan.get("active"):
+                    return self._build_equip_live_snapshot(self._equip_live_scan)
+                note_active = bool(self._note_live_scan.get("active"))
+            if note_active:
+                self.stop_note_live_scan(commit=True)
 
-        with self._live_scan_lock:
-            if self._equip_live_scan.get("active"):
-                return self._build_equip_live_snapshot(self._equip_live_scan)
+            with self._live_scan_lock:
+                if self._equip_live_scan.get("active"):
+                    return self._build_equip_live_snapshot(self._equip_live_scan)
 
-            pool_before = _safe_read_json(EQUIP_POOL_FILE, {})
-            owned_before = pool_before.get("owned_cards") or {}
-            before_cfgs: set[int] = set()
-            for k, v in owned_before.items():
-                cid = int((v or {}).get("cfg_id") or (k if str(k).isdigit() else 0)) if isinstance(v, dict) else (int(k) if str(k).isdigit() else 0)
-                if cid > 0:
-                    before_cfgs.add(cid)
+                ok_slot, lease_token, holder = storage_io.acquire_live_scan_slot(
+                    "dashboard",
+                    "equip",
+                    label="作战室器材库跟拍",
+                )
+                if not ok_slot:
+                    holder_lbl = str((holder or {}).get("label") or (holder or {}).get("owner") or "其他跟拍会话")
+                    return {
+                        "ok": False,
+                        "conflict": True,
+                        "active": False,
+                        "active_owner": holder,
+                        "error": f"当前已有跟拍任务正在运行（{holder_lbl}），请等待完成或先停止该跟拍后再试。",
+                    }
 
-            stop_evt = threading.Event()
-            session = equip_visual_scanner.EquipVisualScanSession()
-            self._equip_live_scan.update({
-                "active": True,
-                "stop_event": stop_evt,
-                "session": session,
-                "started_at": time.time(),
-                "finished_at": 0.0,
-                "before_cfgs": before_cfgs,
-                "valid_frames": 0,
-                "auto_stopped": False,
-                "last_error": "",
-                "commit_result": None,
-            })
-            init_snap = self._build_equip_live_snapshot(self._equip_live_scan)
-            self._publish_hud_live_scan("equip", init_snap)
+                try:
+                    pool_before = _safe_read_json(EQUIP_POOL_FILE, {})
+                    owned_before = pool_before.get("owned_cards") or {}
+                    before_cfgs: set[int] = set()
+                    for k, v in owned_before.items():
+                        cid = int((v or {}).get("cfg_id") or (k if str(k).isdigit() else 0)) if isinstance(v, dict) else (int(k) if str(k).isdigit() else 0)
+                        if cid > 0:
+                            before_cfgs.add(cid)
 
-            def _worker() -> None:
-                poll = max(0.10, min(2.0, float(interval_sec or 0.20)))
-                deadline = time.time() + max(10.0, float(max_duration_sec or 120.0))
-                last_pub = time.monotonic()
-                while not stop_evt.is_set():
-                    t_loop = time.monotonic()
-                    if time.time() >= deadline:
-                        self._finalize_equip_live_scan(auto_stopped=True, commit=True)
-                        return
-                    try:
-                        img = screen_capture.capture_game_frame()
-                        need_pub = (time.monotonic() - last_pub) >= 1.2
-                        if img is None:
-                            with self._live_scan_lock:
-                                self._equip_live_scan["last_error"] = "未检测到可见的《篮球少女》游戏窗口，请切到游戏并打开器材库。"
-                                snap_now = self._build_equip_live_snapshot(self._equip_live_scan)
-                            if need_pub:
-                                self._publish_hud_live_scan("equip", snap_now)
-                                last_pub = time.monotonic()
-                        else:
-                            feed = session.feed_image(img)
-                            with self._live_scan_lock:
-                                self._equip_live_scan["last_error"] = ""
-                                if feed.get("valid"):
-                                    self._equip_live_scan["valid_frames"] = int(self._equip_live_scan.get("valid_frames") or 0) + 1
-                                snap_now = self._build_equip_live_snapshot(self._equip_live_scan)
-                            if feed.get("changed") or need_pub:
-                                self._publish_hud_live_scan("equip", snap_now)
-                                last_pub = time.monotonic()
-                            # 滑过 SR 紫框且至少识别过 1 张 SSR -> 自动核销收尾！
-                            if session.reached_sr_boundary and len(session.ssr_cards) >= 1:
-                                self._finalize_equip_live_scan(auto_stopped=True, commit=True)
-                                return
-                    except Exception as exc:
-                        with self._live_scan_lock:
-                            self._equip_live_scan["last_error"] = f"跟拍帧异常：{exc}"
-                    sleep_left = max(0.03, poll - (time.monotonic() - t_loop))
-                    stop_evt.wait(sleep_left)
+                    stop_evt = threading.Event()
+                    session = equip_visual_scanner.EquipVisualScanSession()
+                    self._equip_live_scan.update({
+                        "active": True,
+                        "stop_event": stop_evt,
+                        "session": session,
+                        "lease_token": lease_token,
+                        "finalized": False,
+                        "started_at": time.time(),
+                        "finished_at": 0.0,
+                        "before_cfgs": before_cfgs,
+                        "valid_frames": 0,
+                        "auto_stopped": False,
+                        "last_error": "",
+                        "commit_result": None,
+                    })
+                    init_snap = self._build_equip_live_snapshot(self._equip_live_scan)
+                    self._publish_hud_live_scan("equip", init_snap)
 
-            t = threading.Thread(target=_worker, name="dashboard-equip-live-scan", daemon=True)
-            self._equip_live_scan["thread"] = t
-            t.start()
-            return init_snap
+                    my_token = lease_token
 
-    def _finalize_equip_live_scan(self, *, auto_stopped: bool, commit: bool) -> dict[str, Any]:
+                    def _worker() -> None:
+                        poll = max(0.10, min(2.0, float(interval_sec or 0.20)))
+                        deadline = time.time() + max(10.0, float(max_duration_sec or 120.0))
+                        last_pub = time.monotonic()
+                        finalized_by_worker = False
+                        try:
+                            while not stop_evt.is_set():
+                                t_loop = time.monotonic()
+                                if time.time() >= deadline:
+                                    finalized_by_worker = True
+                                    self._finalize_equip_live_scan(auto_stopped=True, commit=True, expected_token=my_token)
+                                    return
+                                try:
+                                    img = screen_capture.capture_game_frame()
+                                    need_pub = (time.monotonic() - last_pub) >= 1.2
+                                    if img is None:
+                                        with self._live_scan_lock:
+                                            if self._equip_live_scan.get("lease_token") != my_token:
+                                                return
+                                            self._equip_live_scan["last_error"] = "未检测到可见的《篮球少女》游戏窗口，请切到游戏并打开器材库。"
+                                            snap_now = self._build_equip_live_snapshot(self._equip_live_scan)
+                                        if need_pub:
+                                            self._publish_hud_live_scan("equip", snap_now)
+                                            last_pub = time.monotonic()
+                                    else:
+                                        feed = session.feed_image(img)
+                                        with self._live_scan_lock:
+                                            if self._equip_live_scan.get("lease_token") != my_token:
+                                                return
+                                            self._equip_live_scan["last_error"] = ""
+                                            if feed.get("valid"):
+                                                self._equip_live_scan["valid_frames"] = int(self._equip_live_scan.get("valid_frames") or 0) + 1
+                                            snap_now = self._build_equip_live_snapshot(self._equip_live_scan)
+                                        if feed.get("changed") or need_pub:
+                                            self._publish_hud_live_scan("equip", snap_now)
+                                            last_pub = time.monotonic()
+                                        # 滑过 SR 紫框且至少识别过 1 张 SSR -> 自动核销收尾！
+                                        if session.reached_sr_boundary and len(session.ssr_cards) >= 1:
+                                            finalized_by_worker = True
+                                            self._finalize_equip_live_scan(auto_stopped=True, commit=True, expected_token=my_token)
+                                            return
+                                except Exception as exc:
+                                    with self._live_scan_lock:
+                                        if self._equip_live_scan.get("lease_token") == my_token:
+                                            self._equip_live_scan["last_error"] = f"跟拍帧异常：{exc}"
+                                sleep_left = max(0.03, poll - (time.monotonic() - t_loop))
+                                stop_evt.wait(sleep_left)
+                        finally:
+                            if not finalized_by_worker and not stop_evt.is_set():
+                                self._finalize_equip_live_scan(auto_stopped=False, commit=False, expected_token=my_token)
+
+                    t = threading.Thread(target=_worker, name="dashboard-equip-live-scan", daemon=True)
+                    self._equip_live_scan["thread"] = t
+                    t.start()
+                    return init_snap
+                except Exception:
+                    self._equip_live_scan["active"] = False
+                    self._equip_live_scan["lease_token"] = None
+                    storage_io.release_live_scan_slot(lease_token)
+                    raise
+
+    def _finalize_equip_live_scan(
+        self,
+        *,
+        auto_stopped: bool,
+        commit: bool,
+        expected_token: Optional[str] = None,
+    ) -> dict[str, Any]:
         with self._live_scan_lock:
             st = self._equip_live_scan
+            cur_token = st.get("lease_token")
+            if expected_token is not None and cur_token != expected_token:
+                return self._build_equip_live_snapshot(st, include_sync=True)
+            if st.get("finalized"):
+                return self._build_equip_live_snapshot(st, include_sync=True)
             stop_evt = st.get("stop_event")
             if stop_evt is not None:
                 stop_evt.set()
             sess = st.get("session")
             already_committed = bool(st.get("commit_result") and st["commit_result"].get("ok"))
+            st["finalized"] = True
             st["active"] = False
             st["finished_at"] = time.time()
             if auto_stopped:
                 st["auto_stopped"] = True
+            lease_token = cur_token
 
-        commit_res = None
-        if commit and sess is not None and not already_committed and (sess.ssr_cards or sess.detail_updates):
-            try:
-                commit_res = sess.commit_to_pool()
-            except Exception as exc:
-                commit_res = {"ok": False, "error": str(exc)}
-            with self._live_scan_lock:
-                self._equip_live_scan["commit_result"] = commit_res
-            if commit_res and commit_res.get("ok"):
-                self.invalidate_caches()
+        try:
+            commit_res = None
+            if commit and sess is not None and not already_committed and (sess.ssr_cards or sess.detail_updates):
                 try:
-                    export_static_snapshot(self)
-                except Exception:
-                    pass
-                self._trigger_cloud_push_background()
+                    commit_res = sess.commit_to_pool()
+                except Exception as exc:
+                    commit_res = {"ok": False, "error": str(exc)}
+                with self._live_scan_lock:
+                    if self._equip_live_scan.get("lease_token") == lease_token:
+                        self._equip_live_scan["commit_result"] = commit_res
+                if commit_res and commit_res.get("ok"):
+                    self.invalidate_caches()
+                    try:
+                        export_static_snapshot(self)
+                    except Exception:
+                        pass
+                    self._trigger_cloud_push_background()
 
-        with self._live_scan_lock:
-            final_snap = self._build_equip_live_snapshot(self._equip_live_scan, include_sync=True)
-        self._publish_hud_live_scan("equip", final_snap)
-        return final_snap
+            with self._live_scan_lock:
+                final_snap = self._build_equip_live_snapshot(self._equip_live_scan, include_sync=True)
+            self._publish_hud_live_scan("equip", final_snap)
+            return final_snap
+        finally:
+            storage_io.release_live_scan_slot(lease_token)
 
     def get_equip_live_scan_status(self) -> dict[str, Any]:
         with self._live_scan_lock:
@@ -1232,11 +1296,12 @@ class DashboardEngine:
         with self._live_scan_lock:
             stop_evt = self._equip_live_scan.get("stop_event")
             t = self._equip_live_scan.get("thread")
+            cur_token = self._equip_live_scan.get("lease_token")
             if stop_evt is not None:
                 stop_evt.set()
         if t is not None and t.is_alive() and t is not threading.current_thread():
             t.join(timeout=1.5)
-        return self._finalize_equip_live_scan(auto_stopped=False, commit=commit)
+        return self._finalize_equip_live_scan(auto_stopped=False, commit=commit, expected_token=cur_token)
 
     def _build_note_live_snapshot(self, state_dict: dict[str, Any], *, include_sync: bool = False) -> dict[str, Any]:
         sess = state_dict.get("session")
@@ -1305,7 +1370,17 @@ class DashboardEngine:
 
         commit_res = state_dict.get("commit_result") if isinstance(state_dict.get("commit_result"), dict) else None
         green_buckets = [tab_labels[k] for k in ("own", "friend", "guild") if (three_lights.get(k) or {}).get("light") == "green"]
-        tier_summary = f"彩 {rainbow_count} · 红 {red_count}" + (f" · 金 {gold_count}" if gold_count > 0 else "")
+        min_rank = int(snap.get("min_rank") or state_dict.get("min_rank") or 6)
+        if min_rank not in (5, 6, 7):
+            min_rank = 6
+        mode_lbl = "仅彩" if min_rank >= 7 else ("彩+红+金" if min_rank <= 5 else "彩+红")
+        cutoff_lbl = "红卡" if min_rank >= 7 else ("紫卡" if min_rank <= 5 else "金卡")
+        tier_parts = [f"彩 {rainbow_count}"]
+        if min_rank <= 6 or red_count > 0:
+            tier_parts.append(f"红 {red_count}")
+        if min_rank <= 5 or gold_count > 0:
+            tier_parts.append(f"金 {gold_count}")
+        tier_summary = " · ".join(tier_parts)
 
         if active:
             if last_error:
@@ -1313,20 +1388,21 @@ class DashboardEngine:
                 phase_hint = last_error
             elif mixed_order_detected:
                 phase_state = "warn"
-                phase_hint = order_warning or "检测到金卡与红/彩混排，请先点【品质排序（降序）】再滑（当前仅安全增量入库）。"
+                phase_hint = order_warning or f"检测到低品质与{mode_lbl}笔记混排，请先点【品质排序（降序）】再滑（当前仅安全增量入库）。"
             elif continuity_broken:
                 phase_state = "warn"
                 phase_hint = continuity_warning or "滑太快出现断层，请往回微滚半行接上（接上后会自动恢复绿灯）。"
             elif total_cards == 0:
                 phase_state = "scanning"
-                phase_hint = "已开启彩+红高频跟拍！切回游戏先点【品质排序（降序）】，往下滑至露出金卡即自动完成（新手首屏带金卡会顺手一起收）。"
+                extra_newbie = "（新手首屏带金卡会顺手一起收）" if min_rank == 6 else ""
+                phase_hint = f"已开启【{mode_lbl}】高频跟拍！切回游戏先点【品质排序（降序）】，往下滑至露出{cutoff_lbl}即自动完成{extra_newbie}。"
             elif active_view == "formation_train_note_select_view":
                 done_txt = f"已扫完【{'/'.join(green_buckets)}】栏；" if green_buckets else ""
                 phase_state = "scanning"
-                phase_hint = f"正在跟拍（{active_view_label} · {tier_summary}）：{done_txt}露金卡即自动亮绿，可切下一栏或随时点「停止并保存」。"
+                phase_hint = f"正在跟拍（{active_view_label} · {tier_summary}）：{done_txt}露{cutoff_lbl}即自动亮绿，可切下一栏或随时点「停止并保存」。"
             else:
                 phase_state = "scanning"
-                phase_hint = f"正在跟拍（{active_view_label or '笔记页'} · {tier_summary}）：往下滑至露出 5 阶金卡即自动完成，或随时点「停止并保存」。"
+                phase_hint = f"正在跟拍（{active_view_label or '笔记页'} · {tier_summary}）：往下滑至露出{cutoff_lbl}即自动完成，或随时点「停止并保存」。"
         else:
             if commit_res and commit_res.get("ok") and (total_cards > 0 or int(snap.get("detail_updates_count") or 0) > 0):
                 phase_state = "done"
@@ -1342,6 +1418,7 @@ class DashboardEngine:
         out: dict[str, Any] = {
             "ok": True,
             "active": active,
+            "min_rank": min_rank,
             "phase_state": phase_state,
             "phase_hint": phase_hint,
             "elapsed_sec": elapsed,
@@ -1379,145 +1456,216 @@ class DashboardEngine:
         *,
         view_type: str = "auto",
         cur_main_actor_id: Optional[int] = None,
+        min_rank: Optional[int] = None,
         interval_sec: float = 0.15,
         max_duration_sec: float = 150.0,
     ) -> dict[str, Any]:
-        """开启笔记页后台高频只读跟拍（只录彩+红，露金卡自动停；新手首屏顺手收金卡），并实时推送游戏内 HUD。"""
+        """开启笔记页后台高频只读跟拍（按用户品阶偏好：仅彩 / 默认彩+红 / 彩+红+金），并实时推送游戏内 HUD。"""
         try:
             import note_visual_scanner
             import screen_capture
         except Exception as exc:
             return {"ok": False, "error": f"笔记视觉识别模块加载失败：{exc}"}
 
-        if self._equip_live_scan.get("active"):
-            self.stop_equip_live_scan(commit=True)
+        if min_rank is None:
+            try:
+                min_rank = int(lc.load_hud_config().get("note_scan_min_rank") or 6)
+            except Exception:
+                min_rank = 6
+        use_min_rank = int(min_rank) if int(min_rank) in (5, 6, 7) else 6
 
-        with self._live_scan_lock:
-            if self._note_live_scan.get("active"):
-                return self._build_note_live_snapshot(self._note_live_scan)
+        with self._live_scan_start_lock:
+            with self._live_scan_lock:
+                if self._note_live_scan.get("active"):
+                    return self._build_note_live_snapshot(self._note_live_scan)
+                equip_active = bool(self._equip_live_scan.get("active"))
+            if equip_active:
+                self.stop_equip_live_scan(commit=True)
 
-            stop_evt = threading.Event()
-            known_friends = self._collect_known_friends()
-            session = note_visual_scanner.NoteVisualScanSession(
-                cur_main_actor_id=cur_main_actor_id,
-                known_friends=known_friends,
-                boundary_confirm_frames=2,
-                mixed_order_confirm_frames=2,
-                debounce_ghost_cards=True,
-                async_ocr=True,
-            )
-            self._note_live_scan.update({
-                "active": True,
-                "stop_event": stop_evt,
-                "session": session,
-                "started_at": time.time(),
-                "finished_at": 0.0,
-                "valid_frames": 0,
-                "auto_stopped": False,
-                "last_error": "",
-                "commit_result": None,
-            })
-            init_snap = self._build_note_live_snapshot(self._note_live_scan)
-            self._publish_hud_live_scan("note", init_snap)
+            with self._live_scan_lock:
+                if self._note_live_scan.get("active"):
+                    return self._build_note_live_snapshot(self._note_live_scan)
 
-            def _worker() -> None:
-                poll = max(0.10, min(2.0, float(interval_sec or 0.15)))
-                deadline = time.time() + max(15.0, float(max_duration_sec or 150.0))
-                vt = str(view_type or "auto").strip() or "auto"
-                last_pub = time.monotonic()
-                while not stop_evt.is_set():
-                    t_loop = time.monotonic()
-                    if time.time() >= deadline:
-                        self._finalize_note_live_scan(auto_stopped=True, commit=True)
-                        return
-                    try:
-                        img = screen_capture.capture_game_frame()
-                        need_pub = (time.monotonic() - last_pub) >= 1.2
-                        if img is None:
-                            with self._live_scan_lock:
-                                self._note_live_scan["last_error"] = "未检测到可见的《篮球少女》游戏窗口，请切到游戏笔记页。"
-                                snap_now = self._build_note_live_snapshot(self._note_live_scan)
-                            if need_pub:
-                                self._publish_hud_live_scan("note", snap_now)
-                                last_pub = time.monotonic()
-                        else:
-                            feed = session.feed_image(img, view_type=vt)
-                            with self._live_scan_lock:
-                                self._note_live_scan["last_error"] = ""
-                                if feed.get("valid"):
-                                    self._note_live_scan["valid_frames"] = int(self._note_live_scan.get("valid_frames") or 0) + 1
-                                snap_now = self._build_note_live_snapshot(self._note_live_scan)
-                            if feed.get("changed") or feed.get("continuity_broken") or feed.get("mixed_order_detected") or need_pub:
-                                self._publish_hud_live_scan("note", snap_now)
-                                last_pub = time.monotonic()
-                            # 笔记背包露出金卡边界且未断层/未混排 -> 自动完成收尾！
-                            if (
-                                session.active_view == "train_note_main_view_v2"
-                                and session.is_bucket_authoritative("own")
-                                and len(session.buckets["own"].cards) >= 1
-                            ):
-                                self._finalize_note_live_scan(auto_stopped=True, commit=True)
-                                return
-                            # 选笔记三栏若三个桶全绿 -> 自动完成收尾！
-                            if (
-                                session.active_view == "formation_train_note_select_view"
-                                and all(session.is_bucket_authoritative(b) for b in ("own", "friend", "guild"))
-                            ):
-                                self._finalize_note_live_scan(auto_stopped=True, commit=True)
-                                return
-                    except Exception as exc:
-                        with self._live_scan_lock:
-                            self._note_live_scan["last_error"] = f"跟拍帧异常：{exc}"
-                    sleep_left = max(0.03, poll - (time.monotonic() - t_loop))
-                    stop_evt.wait(sleep_left)
+                ok_slot, lease_token, holder = storage_io.acquire_live_scan_slot(
+                    "dashboard",
+                    "note",
+                    label="作战室笔记跟拍",
+                )
+                if not ok_slot:
+                    holder_lbl = str((holder or {}).get("label") or (holder or {}).get("owner") or "其他跟拍会话")
+                    return {
+                        "ok": False,
+                        "conflict": True,
+                        "active": False,
+                        "active_owner": holder,
+                        "error": f"当前已有跟拍任务正在运行（{holder_lbl}），请等待完成或先停止该跟拍后再试。",
+                    }
 
-            t = threading.Thread(target=_worker, name="dashboard-note-live-scan", daemon=True)
-            self._note_live_scan["thread"] = t
-            t.start()
-            return init_snap
+                try:
+                    stop_evt = threading.Event()
+                    known_friends = self._collect_known_friends()
+                    session = note_visual_scanner.NoteVisualScanSession(
+                        cur_main_actor_id=cur_main_actor_id,
+                        known_friends=known_friends,
+                        min_rank=use_min_rank,
+                        include_gold_for_newbie=(use_min_rank == 6),
+                        boundary_confirm_frames=2,
+                        mixed_order_confirm_frames=2,
+                        debounce_ghost_cards=True,
+                        async_ocr=True,
+                    )
+                    self._note_live_scan.update({
+                        "active": True,
+                        "stop_event": stop_evt,
+                        "session": session,
+                        "min_rank": use_min_rank,
+                        "lease_token": lease_token,
+                        "finalized": False,
+                        "started_at": time.time(),
+                        "finished_at": 0.0,
+                        "valid_frames": 0,
+                        "auto_stopped": False,
+                        "last_error": "",
+                        "commit_result": None,
+                    })
+                    init_snap = self._build_note_live_snapshot(self._note_live_scan)
+                    self._publish_hud_live_scan("note", init_snap)
 
-    def _finalize_note_live_scan(self, *, auto_stopped: bool, commit: bool) -> dict[str, Any]:
+                    my_token = lease_token
+
+                    def _worker() -> None:
+                        poll = max(0.10, min(2.0, float(interval_sec or 0.15)))
+                        deadline = time.time() + max(15.0, float(max_duration_sec or 150.0))
+                        vt = str(view_type or "auto").strip() or "auto"
+                        last_pub = time.monotonic()
+                        finalized_by_worker = False
+                        try:
+                            while not stop_evt.is_set():
+                                t_loop = time.monotonic()
+                                if time.time() >= deadline:
+                                    finalized_by_worker = True
+                                    self._finalize_note_live_scan(auto_stopped=True, commit=True, expected_token=my_token)
+                                    return
+                                try:
+                                    img = screen_capture.capture_game_frame()
+                                    need_pub = (time.monotonic() - last_pub) >= 1.2
+                                    if img is None:
+                                        with self._live_scan_lock:
+                                            if self._note_live_scan.get("lease_token") != my_token:
+                                                return
+                                            self._note_live_scan["last_error"] = "未检测到可见的《篮球少女》游戏窗口，请切到游戏笔记页。"
+                                            snap_now = self._build_note_live_snapshot(self._note_live_scan)
+                                        if need_pub:
+                                            self._publish_hud_live_scan("note", snap_now)
+                                            last_pub = time.monotonic()
+                                    else:
+                                        feed = session.feed_image(img, view_type=vt)
+                                        with self._live_scan_lock:
+                                            if self._note_live_scan.get("lease_token") != my_token:
+                                                return
+                                            self._note_live_scan["last_error"] = ""
+                                            if feed.get("valid"):
+                                                self._note_live_scan["valid_frames"] = int(self._note_live_scan.get("valid_frames") or 0) + 1
+                                            snap_now = self._build_note_live_snapshot(self._note_live_scan)
+                                        if feed.get("changed") or feed.get("continuity_broken") or feed.get("mixed_order_detected") or need_pub:
+                                            self._publish_hud_live_scan("note", snap_now)
+                                            last_pub = time.monotonic()
+                                        # 笔记背包露出金卡边界且未断层/未混排 -> 自动完成收尾！
+                                        if (
+                                            session.active_view == "train_note_main_view_v2"
+                                            and session.is_bucket_authoritative("own")
+                                            and len(session.buckets["own"].cards) >= 1
+                                        ):
+                                            finalized_by_worker = True
+                                            self._finalize_note_live_scan(auto_stopped=True, commit=True, expected_token=my_token)
+                                            return
+                                        # 选笔记三栏若三个桶全绿 -> 自动完成收尾！
+                                        if (
+                                            session.active_view == "formation_train_note_select_view"
+                                            and all(session.is_bucket_authoritative(b) for b in ("own", "friend", "guild"))
+                                        ):
+                                            finalized_by_worker = True
+                                            self._finalize_note_live_scan(auto_stopped=True, commit=True, expected_token=my_token)
+                                            return
+                                except Exception as exc:
+                                    with self._live_scan_lock:
+                                        if self._note_live_scan.get("lease_token") == my_token:
+                                            self._note_live_scan["last_error"] = f"跟拍帧异常：{exc}"
+                                sleep_left = max(0.03, poll - (time.monotonic() - t_loop))
+                                stop_evt.wait(sleep_left)
+                        finally:
+                            if not finalized_by_worker and not stop_evt.is_set():
+                                self._finalize_note_live_scan(auto_stopped=False, commit=False, expected_token=my_token)
+
+                    t = threading.Thread(target=_worker, name="dashboard-note-live-scan", daemon=True)
+                    self._note_live_scan["thread"] = t
+                    t.start()
+                    return init_snap
+                except Exception:
+                    self._note_live_scan["active"] = False
+                    self._note_live_scan["lease_token"] = None
+                    storage_io.release_live_scan_slot(lease_token)
+                    raise
+
+    def _finalize_note_live_scan(
+        self,
+        *,
+        auto_stopped: bool,
+        commit: bool,
+        expected_token: Optional[str] = None,
+    ) -> dict[str, Any]:
         with self._live_scan_lock:
             st = self._note_live_scan
+            cur_token = st.get("lease_token")
+            if expected_token is not None and cur_token != expected_token:
+                return self._build_note_live_snapshot(st, include_sync=True)
+            if st.get("finalized"):
+                return self._build_note_live_snapshot(st, include_sync=True)
             stop_evt = st.get("stop_event")
             if stop_evt is not None:
                 stop_evt.set()
             sess = st.get("session")
             already_committed = bool(st.get("commit_result") and st["commit_result"].get("ok"))
+            st["finalized"] = True
             st["active"] = False
             st["finished_at"] = time.time()
             if auto_stopped:
                 st["auto_stopped"] = True
+            lease_token = cur_token
 
-        commit_res = None
-        has_data = bool(
-            sess is not None
-            and (any(len(b.cards) > 0 for b in sess.buckets.values()) or len(sess.detail_updates) > 0)
-        )
-        if commit and sess is not None and not already_committed and has_data:
-            try:
-                commit_res = sess.commit_to_pool(pool_file=NOTE_POOL_FILE)
-            except Exception as exc:
-                commit_res = {"ok": False, "error": str(exc)}
-            with self._live_scan_lock:
-                self._note_live_scan["commit_result"] = commit_res
-            if commit_res and commit_res.get("ok"):
-                self.invalidate_caches()
+        try:
+            commit_res = None
+            has_data = bool(
+                sess is not None
+                and (any(len(b.cards) > 0 for b in sess.buckets.values()) or len(sess.detail_updates) > 0)
+            )
+            if commit and sess is not None and not already_committed and has_data:
                 try:
-                    export_static_snapshot(self)
+                    commit_res = sess.commit_to_pool(pool_file=NOTE_POOL_FILE)
+                except Exception as exc:
+                    commit_res = {"ok": False, "error": str(exc)}
+                with self._live_scan_lock:
+                    if self._note_live_scan.get("lease_token") == lease_token:
+                        self._note_live_scan["commit_result"] = commit_res
+                if commit_res and commit_res.get("ok"):
+                    self.invalidate_caches()
+                    try:
+                        export_static_snapshot(self)
+                    except Exception:
+                        pass
+                    self._trigger_cloud_push_background()
+            if sess is not None and hasattr(sess, "close"):
+                try:
+                    sess.close()
                 except Exception:
                     pass
-                self._trigger_cloud_push_background()
-        if sess is not None and hasattr(sess, "close"):
-            try:
-                sess.close()
-            except Exception:
-                pass
 
-        with self._live_scan_lock:
-            final_snap = self._build_note_live_snapshot(self._note_live_scan, include_sync=True)
-        self._publish_hud_live_scan("note", final_snap)
-        return final_snap
+            with self._live_scan_lock:
+                final_snap = self._build_note_live_snapshot(self._note_live_scan, include_sync=True)
+            self._publish_hud_live_scan("note", final_snap)
+            return final_snap
+        finally:
+            storage_io.release_live_scan_slot(lease_token)
 
     def get_note_live_scan_status(self) -> dict[str, Any]:
         with self._live_scan_lock:
@@ -1528,11 +1676,34 @@ class DashboardEngine:
         with self._live_scan_lock:
             stop_evt = self._note_live_scan.get("stop_event")
             t = self._note_live_scan.get("thread")
+            cur_token = self._note_live_scan.get("lease_token")
             if stop_evt is not None:
                 stop_evt.set()
         if t is not None and t.is_alive() and t is not threading.current_thread():
             t.join(timeout=1.5)
-        return self._finalize_note_live_scan(auto_stopped=False, commit=commit)
+        return self._finalize_note_live_scan(auto_stopped=False, commit=commit, expected_token=cur_token)
+
+    def close_live_scans(self, *, commit: bool = False) -> None:
+        """退出收口：停止作战室全部活跃视觉跟拍线程并释放跨模块互斥槽位。"""
+        with self._live_scan_lock:
+            equip_active = bool(self._equip_live_scan.get("active")) or (
+                self._equip_live_scan.get("thread") is not None
+                and self._equip_live_scan["thread"].is_alive()
+            )
+            note_active = bool(self._note_live_scan.get("active")) or (
+                self._note_live_scan.get("thread") is not None
+                and self._note_live_scan["thread"].is_alive()
+            )
+        if equip_active:
+            try:
+                self.stop_equip_live_scan(commit=commit)
+            except Exception:
+                pass
+        if note_active:
+            try:
+                self.stop_note_live_scan(commit=commit)
+            except Exception:
+                pass
 
     def get_cloud_sync_status(self, docs_dir: Optional[str] = None) -> dict[str, Any]:
         """返回严格脱敏后的云漫游配置与账号锚点探测状态（绝不泄露明文口令或原始 UID）。"""
@@ -2100,11 +2271,20 @@ class DashboardEngine:
         if eq_fr.get("state") == "dirty" and eq_fr.get("dirty_reasons"):
             eq_fr["hint"] = f"检测到近期{'、'.join(eq_fr['dirty_reasons'][:3])}，点击「跟拍对齐」自动核销更新。"
 
+        cur_hud_cfg = lc.load_hud_config()
+        try:
+            note_scan_min_rank = int(cur_hud_cfg.get("note_scan_min_rank") or 6)
+        except Exception:
+            note_scan_min_rank = 6
+        if note_scan_min_rank not in (5, 6, 7):
+            note_scan_min_rank = 6
+
         return {
             "characters": characters,
             "own_notes": own_notes,
             "borrowed_notes": bor_notes,
             "note_buckets": self._build_note_buckets_status(note_pool),
+            "note_scan_min_rank": note_scan_min_rank,
             "equip_freshness": eq_fr,
             "owned_equips": owned_equips,
             "borrowed_equips": borrowed_equips,
@@ -2263,16 +2443,24 @@ class DashboardEngine:
         }
 
     def get_hud_config(self) -> dict:
-        """读取当前 HUD 配置（含 skill_mode），供作战室与控制台双向同步。"""
+        """读取当前 HUD 配置（含 skill_mode 与 note_scan_min_rank），供作战室与控制台双向同步。"""
         cfg = lc.load_hud_config()
+        raw_mr = cfg.get("note_scan_min_rank", 6)
+        try:
+            mr = int(raw_mr)
+        except Exception:
+            mr = 6
+        if mr not in (5, 6, 7):
+            mr = 6
         return {
             "ok": True,
             "skill_mode": skill_advisor.normalize_skill_mode(cfg.get("skill_mode")),
+            "note_scan_min_rank": mr,
             "config": cfg,
         }
 
     def update_hud_config(self, patch: dict) -> dict:
-        """安全更新 HUD 配置（如 skill_mode）并落盘至 config/hud_config.json。"""
+        """安全更新 HUD 配置（如 skill_mode / note_scan_min_rank）并落盘至 config/hud_config.json。"""
         if not isinstance(patch, dict):
             return {"ok": False, "error": "请求体必须为 JSON 对象"}
         cfg = lc.load_hud_config()
@@ -2281,14 +2469,24 @@ class DashboardEngine:
             if raw_mode not in ("score", "combat"):
                 return {"ok": False, "error": "skill_mode 仅支持 score 或 combat"}
             cfg["skill_mode"] = raw_mode
+        if "note_scan_min_rank" in patch:
+            try:
+                mr = int(patch.get("note_scan_min_rank"))
+            except Exception:
+                return {"ok": False, "error": "note_scan_min_rank 仅支持 5（彩红金）、6（彩红）或 7（仅彩）"}
+            if mr not in (5, 6, 7):
+                return {"ok": False, "error": "note_scan_min_rank 仅支持 5（彩红金）、6（彩红）或 7（仅彩）"}
+            cfg["note_scan_min_rank"] = mr
         if "diegetic_mode" in patch:
             cfg["diegetic_mode"] = bool(patch["diegetic_mode"])
         if "follow_game_focus" in patch:
             cfg["follow_game_focus"] = bool(patch["follow_game_focus"])
         saved = lc.save_hud_config(cfg)
+        self.invalidate_caches()
         return {
             "ok": True,
             "skill_mode": skill_advisor.normalize_skill_mode(saved.get("skill_mode")),
+            "note_scan_min_rank": int(saved.get("note_scan_min_rank") or 6),
             "config": saved,
         }
 
@@ -2566,6 +2764,17 @@ class LiveMonitor:
                 self.tailer = None
                 self.attached = False
 
+    def close(self) -> None:
+        """退出收口：安全关闭底层只读日志 tailer，释放文件句柄。"""
+        with self._lock:
+            if self.tailer is not None:
+                try:
+                    self.tailer.close()
+                except Exception:
+                    pass
+                self.tailer = None
+            self.attached = False
+
     def _ensure_attached(self) -> None:
         if not self.log_dir or not os.path.isdir(self.log_dir):
             self.last_error = f"未找到游戏日志目录: {self.log_dir}"
@@ -2591,7 +2800,7 @@ class LiveMonitor:
             ps = subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True, timeout=1.5)
             txt = ps.stdout or ""
             out["game_running"] = ("LQSN" in txt and (".exe" in txt or "wine" in txt or "proton" in txt.lower()))
-            out["driver_running"] = ("auto_driver.py" in txt)
+            out["driver_running"] = False
             out["hud_running"] = ("live_coach.py" in txt)
         except Exception:
             pass
@@ -2704,13 +2913,7 @@ class LiveMonitor:
                             "ps_cost": int(item.get("ps_cost", 0)),
                             "tags": list(item.get("tags") or [])[:4],
                         })
-                if strat and decision_bridge is not None and hasattr(decision_bridge, "decide_next_action"):
-                    dec = decision_bridge.decide_next_action(
-                        st, self.tailer.last_train_cmds, strat, self.coords_cfg
-                    )
-                    if isinstance(dec, dict):
-                        next_action_summary = dec.get("reason") or dec.get("label") or dec.get("action") or ""
-                elif train_top:
+                if train_top:
                     top0 = train_top[0]
                     next_action_summary = f"推荐训练：{top0['name']} (EV {top0['ev']:.0f})"
                 elif round_type == 2 and strat and hasattr(lc, "evaluate_weekend_and_shop"):
@@ -2798,12 +3001,120 @@ def export_static_snapshot(engine: DashboardEngine) -> str:
     return out_js
 
 
+_LOCAL_HOST_SET = {"127.0.0.1", "localhost", "::1"}
+
+
+class PayloadTooLargeError(ValueError):
+    """HTTP 请求体超出最大允许字节数。"""
+
+
+class InvalidJsonError(ValueError):
+    """HTTP 请求体不是合法的 UTF-8 JSON 对象。"""
+
+
+def _parse_local_host_header(raw_host: str) -> Optional[tuple[str, Optional[int]]]:
+    """解析并校验 Host 头是否为本机回环地址（127.0.0.1 / localhost / [::1]）。"""
+    s = str(raw_host or "").strip().lower()
+    if not s or any(ch in s for ch in ("@", "/", "\\", " ", "\t", "\r", "\n")):
+        return None
+    if s.startswith("["):
+        m = re.fullmatch(r"\[([^\]]+)\](?::(\d+))?", s)
+        if not m:
+            return None
+        host = m.group(1)
+        port_str = m.group(2)
+    else:
+        if s.count(":") > 1:
+            return None
+        if ":" in s:
+            host, port_str = s.split(":", 1)
+        else:
+            host, port_str = s, None
+    if host not in _LOCAL_HOST_SET:
+        return None
+    port: Optional[int] = None
+    if port_str is not None:
+        if not port_str.isdigit():
+            return None
+        port = int(port_str)
+        if port < 1 or port > 65535:
+            return None
+    return host, port
+
+
+def _is_local_origin_or_referer(raw_url: str, server_port: Optional[int]) -> bool:
+    """校验 Origin 或 Referer 是否同源匹配本机回环 HTTP 地址。"""
+    s = str(raw_url or "").strip()
+    if not s or s.lower() == "null":
+        return False
+    try:
+        parsed = urllib.parse.urlparse(s)
+    except Exception:
+        return False
+    if (parsed.scheme or "").lower() != "http":
+        return False
+    host = (parsed.hostname or "").lower().strip("[]")
+    if host not in _LOCAL_HOST_SET:
+        return False
+    try:
+        req_port = parsed.port
+    except ValueError:
+        return False
+    effective_port = req_port if req_port is not None else 80
+    if effective_port < 1 or effective_port > 65535:
+        return False
+    if server_port is not None and server_port > 0 and effective_port != server_port:
+        return False
+    return True
+
+
 def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
     class DashboardHandler(BaseHTTPRequestHandler):
+        def setup(self) -> None:
+            try:
+                conn = getattr(self, "connection", None)
+                if conn is not None and hasattr(conn, "settimeout"):
+                    conn.settimeout(15.0)
+            except Exception:
+                pass
+            super().setup()
+
         def log_message(self, fmt: str, *args: Any) -> None:
             # 保持终端安静，只在出错时打印
             if args and len(args) >= 2 and str(args[1]).startswith(("4", "5")):
                 sys.stderr.write(f"[Dashboard] {self.address_string()} - {fmt % args}\n")
+
+        def _get_server_port(self) -> Optional[int]:
+            srv = getattr(self, "server", None)
+            addr = getattr(srv, "server_address", None)
+            if isinstance(addr, (tuple, list)) and len(addr) >= 2:
+                try:
+                    p = int(addr[1])
+                    return p if p > 0 else None
+                except (ValueError, TypeError):
+                    return None
+            return None
+
+        def _verify_local_request(self, is_write: bool = False) -> bool:
+            raw_host = (self.headers.get("Host") or "").strip()
+            if _parse_local_host_header(raw_host) is None:
+                self._send_json({"ok": False, "error": "禁止非本机 Host 访问"}, HTTPStatus.FORBIDDEN)
+                return False
+            if is_write:
+                server_port = self._get_server_port()
+                origin = (self.headers.get("Origin") or "").strip()
+                referer = (self.headers.get("Referer") or "").strip()
+                sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+                if origin and not _is_local_origin_or_referer(origin, server_port):
+                    self._send_json({"ok": False, "error": "拒绝跨站写请求 (Origin)"}, HTTPStatus.FORBIDDEN)
+                    return False
+                if referer and not _is_local_origin_or_referer(referer, server_port):
+                    self._send_json({"ok": False, "error": "拒绝跨站写请求 (Referer)"}, HTTPStatus.FORBIDDEN)
+                    return False
+                if not origin and not referer and sec_fetch_site == "cross-site":
+                    self._send_json({"ok": False, "error": "拒绝跨站写请求 (Sec-Fetch-Site)"}, HTTPStatus.FORBIDDEN)
+                    return False
+            return True
 
         def _send_json(self, data: Any, status: int = HTTPStatus.OK) -> None:
             body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -2814,6 +3125,19 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
             self.end_headers()
             self.wfile.write(body)
 
+        _STATIC_MIME_OVERRIDES = {
+            ".js": "application/javascript",
+            ".mjs": "application/javascript",
+            ".css": "text/css",
+            ".html": "text/html",
+            ".htm": "text/html",
+            ".json": "application/json",
+            ".svg": "image/svg+xml",
+            ".png": "image/png",
+            ".webp": "image/webp",
+            ".ico": "image/x-icon",
+        }
+
         def _send_file(self, base_dir: str, rel_path: str) -> None:
             rel_clean = urllib.parse.unquote(rel_path).lstrip("/")
             full = os.path.realpath(os.path.join(base_dir, rel_clean))
@@ -2821,7 +3145,10 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
             if not (full == base_real or full.startswith(base_real + os.sep)) or not os.path.isfile(full):
                 self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
                 return
-            ctype, _ = mimetypes.guess_type(full)
+            ext = os.path.splitext(full)[1].lower()
+            ctype = self._STATIC_MIME_OVERRIDES.get(ext)
+            if not ctype:
+                ctype, _ = mimetypes.guess_type(full)
             if not ctype:
                 ctype = "application/octet-stream"
             if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
@@ -2836,20 +3163,51 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
             self.wfile.write(raw)
 
         def _read_json_body(self, max_bytes: int = 65536) -> dict:
+            raw_cl = self.headers.get("Content-Length")
+            if raw_cl is None or str(raw_cl).strip() == "":
+                return {}
             try:
-                length = int(self.headers.get("Content-Length") or "0")
-            except ValueError:
+                length = int(str(raw_cl).strip())
+            except (ValueError, TypeError) as exc:
+                raise InvalidJsonError("无效的 Content-Length") from exc
+            if length < 0:
+                raise InvalidJsonError("无效的 Content-Length")
+            if length == 0:
                 return {}
-            if length <= 0 or length > max_bytes:
-                return {}
+            if length > max_bytes:
+                raise PayloadTooLargeError(f"请求体过大，上限 {max_bytes} 字节")
             try:
                 raw = self.rfile.read(length)
-                obj = json.loads(raw.decode("utf-8"))
-                return obj if isinstance(obj, dict) else {}
-            except Exception:
+            except Exception as exc:
+                raise InvalidJsonError("读取请求体失败") from exc
+            if len(raw) > max_bytes:
+                raise PayloadTooLargeError(f"请求体过大，上限 {max_bytes} 字节")
+            if not raw:
                 return {}
+            try:
+                obj = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise InvalidJsonError("请求体不是合法 JSON") from exc
+            if not isinstance(obj, dict):
+                raise InvalidJsonError("请求体必须为 JSON 对象")
+            return obj
 
         def do_POST(self) -> None:
+            if not self._verify_local_request(is_write=True):
+                return
+            try:
+                self._handle_post()
+            except PayloadTooLargeError as e:
+                self.close_connection = True
+                self._send_json({"ok": False, "error": str(e) or "请求体过大"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+            except InvalidJsonError as e:
+                self._send_json({"ok": False, "error": str(e) or "无效的 JSON 请求体"}, HTTPStatus.BAD_REQUEST)
+            except (ValueError, TypeError):
+                self._send_json({"ok": False, "error": "请求参数格式错误"}, HTTPStatus.BAD_REQUEST)
+            except Exception:
+                self._send_json({"ok": False, "error": "本地服务处理请求失败"}, HTTPStatus.INTERNAL_SERVER_ERROR)
+
+        def _handle_post(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             if parsed.path == "/api/hud-config":
                 body = self._read_json_body()
@@ -2983,11 +3341,21 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
                     t_aid = getattr(live_monitor.tailer, "cur_main_actor_id", None)
                     if t_aid:
                         cur_aid = int(t_aid)
+                raw_mr = body.get("min_rank")
+                req_min_rank = None
+                if raw_mr is not None and str(raw_mr).strip() != "":
+                    try:
+                        cand_mr = int(raw_mr)
+                        if cand_mr in (5, 6, 7):
+                            req_min_rank = cand_mr
+                    except Exception:
+                        pass
                 interval_sec = float(body.get("interval_sec") or 0.2)
                 max_dur = float(body.get("max_duration_sec") or 150.0)
                 res = engine.start_note_live_scan(
                     view_type=view_type,
                     cur_main_actor_id=cur_aid,
+                    min_rank=req_min_rank,
                     interval_sec=interval_sec,
                     max_duration_sec=max_dur,
                 )
@@ -3015,6 +3383,8 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
             self.send_error(HTTPStatus.NOT_FOUND)
 
         def do_GET(self) -> None:
+            if not self._verify_local_request(is_write=False):
+                return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
@@ -3122,7 +3492,7 @@ def build_dashboard_diagnostic_zip_bytes(
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("diagnostic_env.json", json.dumps(diag_env, indent=2, ensure_ascii=False) + "\n")
         # 脱敏战绩摘要表（不含个人路径）
-        safe_runs = ir._sanitize_recursive(runs)
+        safe_runs = ir.sanitize_recursive(runs)
         zf.writestr("detailed_runs_sanitized.json", json.dumps(safe_runs, indent=2, ensure_ascii=False) + "\n")
 
         manifest_fp = os.path.join(RUNS_DIR, "archive_manifest.json")
@@ -3149,7 +3519,7 @@ def build_dashboard_diagnostic_zip_bytes(
             if detail:
                 zf.writestr(
                     f"sample_archives/{rid}.json",
-                    json.dumps(ir._sanitize_recursive(detail), indent=2, ensure_ascii=False) + "\n",
+                    json.dumps(ir.sanitize_recursive(detail), indent=2, ensure_ascii=False) + "\n",
                 )
 
         # 提取最新 2 份日志中所有 new_rank 周围协议上下文（快速核对是否混入非育成协议）
@@ -3183,7 +3553,7 @@ def build_dashboard_diagnostic_zip_bytes(
                 if compact:
                     zf.writestr("latest_run_compact_log.txt", compact)
 
-        err_txt = ir._read_sanitized_runtime_error_log(max_chars=8000)
+        err_txt = ir.read_sanitized_runtime_error_log(max_chars=8000)
         if err_txt:
             zf.writestr("runtime_error_sanitized.log", err_txt)
 

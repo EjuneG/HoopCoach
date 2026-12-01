@@ -23,6 +23,16 @@ import sys
 import time
 from typing import Callable, Optional
 
+_SRC_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
+try:
+    import game_constants
+    import storage_io
+except ImportError:  # pragma: no cover
+    from src import game_constants, storage_io
+
 
 # ── 共享日系校园篮球番视觉规范（Design Tokens · 双平台同源） ──
 HUD_PAPER_RGB = (248 / 255.0, 252 / 255.0, 255 / 255.0)  # #F8FCFF 奶白底
@@ -278,23 +288,50 @@ DEFAULT_HUD_ANCHORS = {
 # 向后兼容别名
 DEFAULT_DIEGETIC_ANCHORS = DEFAULT_HUD_ANCHORS
 
-DEFAULT_STAT_NAMES = {
-    101: "投射",
-    102: "弹跳",
-    103: "防守",
-    104: "体能",
-    105: "运控",
-    106: "意识",
-}
+DEFAULT_STAT_NAMES = dict(game_constants.STAT_NAMES)
 
-SHORT_STAT_LABELS = (
-    (101, "投"),
-    (102, "弹"),
-    (103, "防"),
-    (104, "体"),
-    (105, "运"),
-    (106, "意"),
+SHORT_STAT_LABELS = tuple(
+    (sid, game_constants.STAT_SHORT_NAMES[sid]) for sid in game_constants.STAT_IDS
 )
+
+# 依赖注入回调注册表（由上层参谋/军师按需注册，hud_badges 自身零反向导入，严格保持 DAG）
+_REGISTERED_CALLBACKS: dict[str, object] = {}
+
+
+def register_hud_badge_callbacks(**callbacks) -> None:
+    """由上层模块注册可选回调（如 `format_weekday_hud_tips_fn`、`get_whistle_step_fn` 等），避免反向 import。"""
+    for k, v in callbacks.items():
+        if v is not None:
+            _REGISTERED_CALLBACKS[str(k)] = v
+
+
+def get_registered_hud_callback(name: str, default=None):
+    return _REGISTERED_CALLBACKS.get(str(name), default)
+
+
+def _deep_merge_anchors(base_d: dict, override_d: dict) -> dict:
+    out = dict(base_d)
+    for k, v in (override_d or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge_anchors(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def load_ui_anchor_coords(coords_file: Optional[str] = None) -> dict:
+    """只读读取 config/button_coords.json 并与内置归一化锚点兜底合并（严禁写回改动配置文件）。"""
+    merged = _deep_merge_anchors({}, DEFAULT_HUD_ANCHORS)
+    target = coords_file or os.path.join(storage_io.get_base_dir(), "config", "button_coords.json")
+    if target and os.path.exists(target):
+        try:
+            with open(target, "r", encoding="utf-8") as f:
+                disk_cfg = json.load(f)
+            if isinstance(disk_cfg, dict):
+                merged = _deep_merge_anchors(merged, disk_cfg)
+        except Exception as exc:
+            storage_io.log_throttled_error("hud_badges.load_ui_anchor_coords", exc, context=target)
+    return merged
 
 
 def extract_six_stats(state: Optional[dict]) -> list[tuple[int, str, int]]:
@@ -572,23 +609,12 @@ def build_weekday_trough_line(
     check_lineup_and_equip_synergy_fn: Optional[Callable] = None,
 ) -> str:
     """构建顶栏第 4 原生槽精简情报（不重复抄写顶栏已有的体力与金币，仅展示哨子熟练度与关键防忘提醒）。"""
-    if format_weekday_hud_tips_fn is None or get_whistle_step_fn is None:
-        try:
-            import live_coach as _lc
-
-            if format_weekday_hud_tips_fn is None:
-                format_weekday_hud_tips_fn = _lc.format_weekday_hud_tips
-            if get_whistle_step_fn is None:
-                get_whistle_step_fn = _lc.get_whistle_step
-        except Exception:
-            pass
+    if format_weekday_hud_tips_fn is None:
+        format_weekday_hud_tips_fn = get_registered_hud_callback("format_weekday_hud_tips_fn")
+    if get_whistle_step_fn is None:
+        get_whistle_step_fn = get_registered_hud_callback("get_whistle_step_fn")
     if check_lineup_and_equip_synergy_fn is None:
-        try:
-            from equipment_advisor import check_lineup_and_equip_synergy as _chk_syn
-
-            check_lineup_and_equip_synergy_fn = _chk_syn
-        except Exception:
-            pass
+        check_lineup_and_equip_synergy_fn = get_registered_hud_callback("check_lineup_and_equip_synergy_fn")
 
     raw_tips = format_weekday_hud_tips_fn(state, scored, include_shop=include_shop) if format_weekday_hud_tips_fn else []
     tag = f"{int(state.get('round', 1)):02d}训"
@@ -687,6 +713,952 @@ def _extract_weekend_shop_badge_text(wk: Optional[dict]) -> str:
     return " · ".join(parts[:2])
 
 
+def _build_badges_empty(ctx: dict) -> tuple[list[dict], str]:
+    return [], ""
+
+
+def _build_badges_ycjm01(ctx: dict) -> tuple[list[dict], str]:
+    state = ctx["state"]
+    anc = ctx["anc"]
+    snames = ctx["snames"]
+    show_train = ctx["show_train"]
+    show_shop = ctx["show_shop"]
+    show_sec = ctx["show_sec"]
+    scored = ctx["last_turn_scored"] or []
+
+    specs: list[dict] = []
+    trough_line = ""
+    main_a = anc.get("main_screen", {})
+    tr_btn = main_a.get("train_entry", {"rx": 0.840, "ry": 0.868, "top_edge_ry": 0.790})
+    rs_btn = main_a.get("rest_entry", {"rx": 0.880, "ry": 0.648, "top_edge_ry": 0.614})
+    sh_btn = main_a.get("shop_entry", {"rx": 0.920, "ry": 0.165, "badge_rx": 0.862, "badge_ry": 0.215})
+    tr_top_ry = float(tr_btn.get("top_edge_ry", 0.790))
+    rs_top_ry = float(rs_btn.get("top_edge_ry", 0.614))
+
+    if show_train and scored:
+        best = scored[0]
+        if best.get("idx", 0) == 0:
+            specs.append({
+                "left": f"★ EV {best['score']:.0f}",
+                "right": "休息回体",
+                "rx": rs_btn["rx"] - 0.015,
+                "ry": rs_top_ry,
+                "anchor": "bottom_center",
+                "style": "best",
+                "tail": True,
+            })
+            if show_sec and len(scored) > 1:
+                s2 = scored[1]
+                diff = max(0.0, best["score"] - s2["score"])
+                if diff <= 30.0:
+                    specs.append({
+                        "left": f"EV {s2['score']:.0f}",
+                        "right": format_train_subject_markup(
+                            s2, state, stat_names=snames, style_key="second", include_tag=False
+                        ),
+                        "rx": tr_btn["rx"],
+                        "ry": tr_top_ry,
+                        "anchor": "bottom_center",
+                        "style": "second",
+                        "tail": True,
+                    })
+        else:
+            train_alts = [x for x in scored[1:] if 1 <= int(x.get("idx", 0)) <= 6]
+            close_t2 = (
+                train_alts[0]
+                if (show_sec and train_alts and (best["score"] - train_alts[0]["score"]) <= 22.0)
+                else None
+            )
+            right_txt = format_train_subject_markup(
+                best, state, stat_names=snames, style_key="best", include_tag=True
+            )
+            primary_rx = (tr_btn["rx"] + 0.032) if close_t2 else tr_btn["rx"]
+            specs.append({
+                "left": f"★ EV {best['score']:.0f}",
+                "right": right_txt,
+                "rx": primary_rx,
+                "ry": tr_top_ry,
+                "anchor": "bottom_center",
+                "style": "best",
+                "tail": True,
+            })
+            if close_t2:
+                specs.append({
+                    "left": f"EV {close_t2['score']:.0f}",
+                    "right": format_train_subject_markup(
+                        close_t2, state, stat_names=snames, style_key="second", include_tag=False
+                    ),
+                    "style": "second",
+                    "tail": False,
+                    "font_scale": 0.92,
+                    "left_of_prev": True,
+                })
+            rest_item = next((x for x in scored[1:] if x.get("idx", 0) == 0), None)
+            if show_sec and rest_item and (best["score"] - rest_item["score"]) <= 22.0:
+                specs.append({
+                    "left": f"EV {rest_item['score']:.0f}",
+                    "right": "休息回体",
+                    "rx": rs_btn["rx"] - 0.015,
+                    "ry": rs_top_ry,
+                    "anchor": "bottom_center",
+                    "style": "second",
+                    "tail": True,
+                    "font_scale": 0.92,
+                })
+
+    extract_shop_fn = ctx["extract_weekday_shop_badge_fn"]
+    shop_badge = extract_shop_fn(state, scored) if (show_shop and extract_shop_fn) else ""
+    if show_shop:
+        clean_sh = strip_markup_to_clean_text(shop_badge) if shop_badge else ""
+        specs.append({
+            "left": "商店",
+            "right": clean_sh or "暂无必买",
+            "rx": float(sh_btn.get("badge_rx", sh_btn["rx"] - 0.058)),
+            "ry": float(sh_btn.get("badge_ry", sh_btn["ry"] + 0.045)),
+            "anchor": "right",
+            "style": "shop" if clean_sh else "muted",
+            "tail": False,
+            "font_scale": 1.0 if clean_sh else 0.90,
+        })
+    if show_train:
+        trough_line = build_weekday_trough_line(
+            state,
+            scored,
+            include_shop=False,
+            format_weekday_hud_tips_fn=ctx["format_weekday_hud_tips_fn"],
+            get_whistle_step_fn=ctx["get_whistle_step_fn"],
+            check_lineup_and_equip_synergy_fn=ctx["check_lineup_and_equip_synergy_fn"],
+        )
+    elif shop_badge:
+        trough_line = f"商店｜<span foreground='#E03A12'>{html.escape(strip_markup_to_clean_text(shop_badge))}</span>"
+    return specs, trough_line
+
+
+def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
+    state = ctx["state"]
+    anc = ctx["anc"]
+    snames = ctx["snames"]
+    show_train = ctx["show_train"]
+    show_shop = ctx["show_shop"]
+    show_sec = ctx["show_sec"]
+    last_wk_adv = ctx["last_wk_adv"]
+
+    if not show_train and not show_shop:
+        return [], ""
+
+    specs: list[dict] = []
+    trough_line = ""
+    tr_a = anc.get("train_screen", {})
+    btns = tr_a.get("buttons", {})
+    right_rx = float(tr_a.get("badge_right_rx", 0.742))
+    tr_shop_a = tr_a.get("shop_badge", {"rx": 0.972, "ry": 0.118})
+
+    if int(state.get("round_type", 1) or 1) == 2 and last_wk_adv and last_wk_adv.get("scored_sat_trains"):
+        wk = last_wk_adv
+        sat_trains = wk.get("scored_sat_trains") or []
+        top_ev = float(wk.get("best_ev", sat_trains[0].get("route_ev", sat_trains[0]["score"])))
+        if show_train:
+            max_n = 3 if show_sec else 1
+            for rank_i, t_item in enumerate(sat_trains[:max_n]):
+                b_coord = btns.get(str(t_item["idx"]))
+                if not b_coord:
+                    continue
+                t_ev = float(t_item.get("route_ev", t_item["score"]))
+                if rank_i == 0:
+                    r_txt = format_train_subject_markup(
+                        t_item, state, stat_names=snames, style_key="best", include_tag=True
+                    )
+                    specs.append({
+                        "left": f"★ EV {t_ev:.0f}",
+                        "right": r_txt,
+                        "rx": right_rx,
+                        "ry": b_coord["ry"],
+                        "anchor": "right",
+                        "style": "best",
+                    })
+                elif show_sec:
+                    diff = max(0.0, top_ev - t_ev)
+                    if diff <= 32.0:
+                        r_txt = format_train_subject_markup(
+                            t_item, state, stat_names=snames, style_key="second", include_tag=True
+                        )
+                        specs.append({
+                            "left": f"EV {t_ev:.0f}",
+                            "right": r_txt,
+                            "rx": right_rx,
+                            "ry": b_coord["ry"],
+                            "anchor": "right",
+                            "style": "second",
+                        })
+        wk_shop_txt = _extract_weekend_shop_badge_text(wk) if show_shop else ""
+        if show_shop:
+            specs.append({
+                "left": "商店",
+                "right": wk_shop_txt or "暂无必买",
+                "rx": float(tr_shop_a.get("rx", 0.972)),
+                "ry": float(tr_shop_a.get("ry", 0.118)),
+                "anchor": "right",
+                "style": "shop" if wk_shop_txt else "muted",
+                "tail": False,
+                "font_scale": 0.92 if wk_shop_txt else 0.88,
+            })
+        note_egg_tr = wk.get("note_egg_alert")
+        ne_tr_prefix = ""
+        if note_egg_tr:
+            ne_tr_short = note_egg_tr.get("short_text") or "🌈扭蛋出笔记继承"
+            ne_tr_color = "#C026D3" if note_egg_tr.get("can_buy") else "#D97706"
+            ne_tr_prefix = f"<span foreground='{ne_tr_color}'>{html.escape(ne_tr_short)}</span>｜"
+        if show_train:
+            trough_line = f"{ne_tr_prefix}{wk.get('day_tag', '周六')}｜{strip_markup_to_clean_text(wk.get('best_compact', ''))}"
+        elif wk_shop_txt:
+            trough_line = f"{ne_tr_prefix}商店｜<span foreground='#E03A12'>{html.escape(wk_shop_txt)}</span>"
+        elif ne_tr_prefix:
+            trough_line = ne_tr_prefix.rstrip("｜")
+        return specs, trough_line
+
+    scored = ctx["last_turn_scored"] or []
+    train_only = [x for x in scored if 1 <= int(x.get("idx", 0)) <= 6]
+    rest_top = bool(scored and scored[0].get("idx", 0) == 0)
+    ref_top_ev = scored[0]["score"] if scored else (train_only[0]["score"] if train_only else 0.0)
+    if show_train:
+        max_n = 3 if show_sec else 1
+        for rank_i, item in enumerate(train_only[:max_n]):
+            b_coord = btns.get(str(item["idx"]))
+            if not b_coord:
+                continue
+            if rank_i == 0 and not rest_top:
+                r_txt = format_train_subject_markup(
+                    item, state, stat_names=snames, style_key="best", include_tag=True
+                )
+                specs.append({
+                    "left": f"★ EV {item['score']:.0f}",
+                    "right": r_txt,
+                    "rx": right_rx,
+                    "ry": b_coord["ry"],
+                    "anchor": "right",
+                    "style": "best",
+                })
+            else:
+                diff = max(0.0, ref_top_ev - item["score"])
+                if rank_i == 0 and rest_top:
+                    specs.append({
+                        "left": f"EV {item['score']:.0f}",
+                        "right": format_train_subject_markup(
+                            item,
+                            state,
+                            stat_names=snames,
+                            style_key="warn",
+                            include_tag=False,
+                            suffix_warn="退回休息更赚",
+                        ),
+                        "rx": right_rx,
+                        "ry": b_coord["ry"],
+                        "anchor": "right",
+                        "style": "warn",
+                    })
+                elif show_sec and diff <= 32.0:
+                    r_txt = format_train_subject_markup(
+                        item, state, stat_names=snames, style_key="second", include_tag=True
+                    )
+                    specs.append({
+                        "left": f"EV {item['score']:.0f}",
+                        "right": r_txt,
+                        "rx": right_rx,
+                        "ry": b_coord["ry"],
+                        "anchor": "right",
+                        "style": "second",
+                    })
+    extract_shop_fn = ctx["extract_weekday_shop_badge_fn"]
+    shop_badge = extract_shop_fn(state, scored) if (show_shop and extract_shop_fn) else ""
+    if show_shop:
+        clean_sh = strip_markup_to_clean_text(shop_badge) if shop_badge else ""
+        specs.append({
+            "left": "商店",
+            "right": clean_sh or "暂无必买",
+            "rx": float(tr_shop_a.get("rx", 0.972)),
+            "ry": float(tr_shop_a.get("ry", 0.118)),
+            "anchor": "right",
+            "style": "shop" if clean_sh else "muted",
+            "tail": False,
+            "font_scale": 0.92 if clean_sh else 0.88,
+        })
+    if not show_train:
+        if shop_badge:
+            trough_line = f"商店｜<span foreground='#E03A12'>{html.escape(strip_markup_to_clean_text(shop_badge))}</span>"
+    elif rest_top and scored:
+        trough_line = (
+            f"{int(state.get('round', 1)):02d}训｜"
+            f"<span foreground='#F03E5A'>低体高危：建议退回点休息 (EV {scored[0]['score']:.0f})</span>"
+        )
+    else:
+        trough_line = build_weekday_trough_line(
+            state,
+            scored,
+            include_shop=False,
+            format_weekday_hud_tips_fn=ctx["format_weekday_hud_tips_fn"],
+            get_whistle_step_fn=ctx["get_whistle_step_fn"],
+            check_lineup_and_equip_synergy_fn=ctx["check_lineup_and_equip_synergy_fn"],
+        )
+    return specs, trough_line
+
+
+def _build_badges_story_choice(ctx: dict) -> tuple[list[dict], str]:
+    if not ctx["show_story"]:
+        return [], ""
+    adv = ctx["last_story_adv"]
+    if not adv:
+        return [], ""
+    anc = ctx["anc"]
+    show_sec = ctx["show_sec"]
+    specs: list[dict] = []
+    s_opts = adv.get("scored_options") or []
+    st_a = anc.get("story_screen", {})
+    n_opts = max(len(s_opts), len(adv.get("opt_lines") or []))
+    opt_map = st_a.get("three_options", {}) if n_opts >= 3 else st_a.get("two_options", {})
+    if s_opts:
+        top_ev = s_opts[0]["ev"]
+        for rank_i, item in enumerate(s_opts[:3]):
+            b_key = str(item.get("b_idx", rank_i + 1))
+            oc = opt_map.get(b_key) or opt_map.get(str(rank_i + 1))
+            if not oc:
+                continue
+            eff_short = strip_markup_to_clean_text(item.get("effects") or "")[:16]
+            if rank_i == 0:
+                specs.append({
+                    "left": f"★ EV {item['ev']:.0f}",
+                    "right": eff_short or "推荐选项",
+                    "rx": oc["rx"],
+                    "ry": oc["ry"] - 0.045,
+                    "anchor": "bottom_center",
+                    "style": "best",
+                    "tail": True,
+                })
+            elif show_sec:
+                diff = max(0.0, top_ev - item["ev"])
+                specs.append({
+                    "left": f"EV {item['ev']:.0f}",
+                    "right": eff_short or "备选选项",
+                    "rx": oc["rx"],
+                    "ry": oc["ry"] - 0.045,
+                    "anchor": "bottom_center",
+                    "style": "second" if diff < 35.0 else "muted",
+                    "tail": True,
+                    "font_scale": 0.92,
+                })
+    ev_t = strip_markup_to_clean_text(adv.get("ev_name", "事件"))[:6]
+    rec_1 = strip_markup_to_clean_text(
+        (adv.get("recommendation") or "").splitlines()[0] if adv.get("recommendation") else ""
+    )
+    return specs, f"{ev_t}｜{rec_1}"
+
+
+def _prepare_weekend_context(ctx: dict, mode: str) -> tuple[Optional[dict], list[dict], Optional[tuple[list[dict], str]]]:
+    wk = ctx["last_wk_adv"]
+    note_egg_alert = wk.get("note_egg_alert") if wk else None
+    show_weekend = ctx["show_weekend"]
+    show_shop = ctx["show_shop"]
+    anc = ctx["anc"]
+
+    if mode not in ("weekend_main", "weekend_map") and not show_weekend and not note_egg_alert:
+        return None, [], ([], "")
+    if not wk:
+        return None, [], ([], "")
+
+    specs: list[dict] = []
+    sh_btn = anc.get("main_screen", {}).get(
+        "shop_entry", {"rx": 0.920, "ry": 0.165, "badge_rx": 0.862, "badge_ry": 0.215}
+    )
+    if show_shop and mode in ("weekend_main", "weekend_map"):
+        wk_shop_txt = _extract_weekend_shop_badge_text(wk)
+        specs.append({
+            "left": "商店",
+            "right": wk_shop_txt or "暂无必买",
+            "rx": float(sh_btn.get("badge_rx", 0.862)),
+            "ry": float(sh_btn.get("badge_ry", 0.215)),
+            "anchor": "right",
+            "style": "shop" if wk_shop_txt else "muted",
+            "font_scale": 1.0 if wk_shop_txt else 0.90,
+        })
+
+    if mode in ("weekend_main", "weekend_map") and not show_weekend and not note_egg_alert:
+        if specs:
+            shop_msg = wk.get("hud_free_tip") or wk.get("hud_shop_tip") or "右上角商店有可买好货"
+            return None, specs, (
+                specs,
+                f"商店｜<span foreground='#E03A12'>{html.escape(strip_markup_to_clean_text(shop_msg))}</span>",
+            )
+        return None, [], ([], "")
+
+    return wk, specs, None
+
+
+def _format_weekend_trough(wk: dict) -> str:
+    note_egg_alert = wk.get("note_egg_alert")
+    day_s = strip_markup_to_clean_text(wk.get("day_tag", "周末")).split("(")[0][:6]
+    best_c = strip_markup_to_clean_text(wk.get("best_compact") or "")[:36]
+    if note_egg_alert:
+        ne_short = note_egg_alert.get("short_text") or "🌈扭蛋出笔记继承"
+        ne_color = "#C026D3" if note_egg_alert.get("can_buy") else "#D97706"
+        return f"<span foreground='{ne_color}'>{html.escape(ne_short)}</span>｜{day_s}｜{best_c}"
+    return f"{day_s}｜{best_c}"
+
+
+def _build_badges_weekend_main(ctx: dict) -> tuple[list[dict], str]:
+    wk, specs, early = _prepare_weekend_context(ctx, "weekend_main")
+    if early is not None:
+        return early
+    assert wk is not None
+    state = ctx["state"]
+    anc = ctx["anc"]
+    snames = ctx["snames"]
+    best_ev = float(wk.get("best_ev", 0.0))
+    best_act = wk.get("best_act") or (8, 19)
+    wm_a = anc.get("weekend_map", {})
+    entry_btn = wm_a.get("entry_btn", {"rx": 0.837, "ry": 0.856, "top_edge_ry": 0.790})
+    tr_btn = anc.get("main_screen", {}).get("train_entry", {"rx": 0.840, "ry": 0.868, "top_edge_ry": 0.790})
+    has_wt = bool(wk.get("has_weekend_train") and wk.get("best_train_opt"))
+    if has_wt and best_act[0] == 0:
+        top_t = wk["best_train_opt"]["train_item"]
+        specs.append({
+            "left": f"★ EV {best_ev:.0f}",
+            "right": format_train_subject_markup(
+                top_t, state, stat_names=snames, style_key="best", include_tag=False, prefix="加训·"
+            ),
+            "rx": tr_btn["rx"],
+            "ry": float(tr_btn.get("top_edge_ry", 0.790)),
+            "anchor": "bottom_center",
+            "style": "best",
+            "tail": True,
+        })
+    else:
+        act_lbl = {6: "扭蛋机", 3: "街机", 8: "餐厅打工", 1: "公园出行"}.get(best_act[0], "周末外出")
+        specs.append({
+            "left": f"★ EV {best_ev:.0f}",
+            "right": f"外出·{act_lbl}",
+            "rx": entry_btn["rx"],
+            "ry": float(entry_btn.get("top_edge_ry", 0.790)),
+            "anchor": "bottom_center",
+            "style": "best",
+            "tail": True,
+        })
+    return specs, _format_weekend_trough(wk)
+
+
+def _build_badges_weekend_map(ctx: dict) -> tuple[list[dict], str]:
+    wk, specs, early = _prepare_weekend_context(ctx, "weekend_map")
+    if early is not None:
+        return early
+    assert wk is not None
+    anc = ctx["anc"]
+    show_weekend = ctx["show_weekend"]
+    show_sec = ctx["show_sec"]
+    act_ev_map = wk.get("act_ev_map") or {}
+    note_egg_alert = wk.get("note_egg_alert")
+    wm_a = anc.get("weekend_map", {})
+
+    bldg_cands = []
+    w_opts = [(k, act_ev_map[k]) for k in ((8, 19), (8, 20)) if k in act_ev_map]
+    if w_opts:
+        bk, bv = max(w_opts, key=lambda x: x[1]["total_ev"])
+        bldg_cands.append(("restaurant_work", "重度打工" if bk[1] == 20 else "轻度打工", bv["total_ev"]))
+    if (3, 6) in act_ev_map:
+        bldg_cands.append(("arcade_game", "街机小游戏", act_ev_map[(3, 6)]["total_ev"]))
+    if (6, 17) in act_ev_map:
+        bldg_cands.append(("street_gashapon", "扭蛋机", act_ev_map[(6, 17)]["total_ev"]))
+    p_opts = [(k, act_ev_map[k]) for k in ((1, 14), (1, 13)) if k in act_ev_map]
+    if p_opts:
+        pk, pv = max(p_opts, key=lambda x: x[1]["total_ev"])
+        bldg_cands.append(("park_outing", "野餐回体" if pk[1] == 14 else "划船散心", pv["total_ev"]))
+
+    bldg_cands.sort(key=lambda x: x[2], reverse=True)
+    gasha_badged = False
+    if bldg_cands and show_weekend:
+        top_b_ev = bldg_cands[0][2]
+        for r_i, (b_key, b_lbl, b_ev) in enumerate(bldg_cands[:2]):
+            bc = wm_a.get(b_key)
+            if not bc:
+                continue
+            if b_key == "street_gashapon":
+                gasha_badged = True
+                if note_egg_alert:
+                    b_lbl = (
+                        "笔记继承彩蛋"
+                        if note_egg_alert.get("can_buy")
+                        else f"笔记继承·差{note_egg_alert.get('short_gold', 0)}金"
+                    )
+            if r_i == 0:
+                specs.append({
+                    "left": f"★ EV {b_ev:.0f}",
+                    "right": b_lbl,
+                    "rx": bc["rx"],
+                    "ry": bc["ry"] - 0.068,
+                    "anchor": "bottom_center",
+                    "style": "best",
+                    "tail": True,
+                })
+            elif show_sec:
+                diff_b = max(0.0, top_b_ev - b_ev)
+                if diff_b < 45.0 or (b_key == "street_gashapon" and note_egg_alert):
+                    specs.append({
+                        "left": f"EV {b_ev:.0f}",
+                        "right": b_lbl,
+                        "rx": bc["rx"],
+                        "ry": bc["ry"] - 0.068,
+                        "anchor": "bottom_center",
+                        "style": "second",
+                        "tail": True,
+                    })
+    if note_egg_alert and not gasha_badged:
+        gc_map = wm_a.get("street_gashapon")
+        if gc_map:
+            can_b = bool(note_egg_alert.get("can_buy"))
+            specs.append({
+                "left": "彩蛋必看" if can_b else f"需{note_egg_alert.get('price', 120)}金",
+                "right": "笔记继承" if can_b else f"笔记继承·差{note_egg_alert.get('short_gold', 0)}金",
+                "rx": gc_map["rx"],
+                "ry": gc_map["ry"] - 0.068,
+                "anchor": "bottom_center",
+                "style": "best" if can_b else "warn",
+                "tail": True,
+            })
+    return specs, _format_weekend_trough(wk)
+
+
+def _build_badges_weekend_gashapon(ctx: dict) -> tuple[list[dict], str]:
+    wk, specs, early = _prepare_weekend_context(ctx, "weekend_gashapon")
+    if early is not None:
+        return early
+    assert wk is not None
+    state = ctx["state"]
+    anc = ctx["anc"]
+    show_weekend = ctx["show_weekend"]
+    show_sec = ctx["show_sec"]
+    note_egg_alert = wk.get("note_egg_alert")
+
+    g_opts = anc.get("gashapon_screen", {}).get("options", {})
+    g_list = wk.get("scored_gashapon") or []
+    gold_now = int(state.get("gold", 0))
+    afford = [x for x in g_list if gold_now >= x["price"]]
+    ranked_g = afford + [x for x in g_list if gold_now < x["price"]]
+    shown_g_idxs = set()
+    if ranked_g:
+        top_gev = ranked_g[0]["ev"]
+        for r_i, g_it in enumerate(ranked_g[: (3 if show_sec else 1)]):
+            gc = g_opts.get(str(g_it["idx"]))
+            if not gc:
+                continue
+            is_note_egg = int(g_it.get("cfg_id", 0)) == 82
+            if not show_weekend and not is_note_egg:
+                continue
+            g_top_ry = float(gc.get("top_edge_ry", gc["ry"] - 0.230))
+            can_buy = gold_now >= g_it["price"]
+            stag = (
+                "笔记继承彩蛋"
+                if is_note_egg
+                else strip_markup_to_clean_text(g_it.get("short_tag", ""))[:12]
+            )
+            if r_i == 0 and can_buy:
+                shown_g_idxs.add(int(g_it["idx"]))
+                specs.append({
+                    "left": f"★ EV {g_it['ev']:.0f}·净{g_it.get('net_ev', g_it['ev']):.0f}",
+                    "right": stag or "首选扭蛋",
+                    "rx": gc["rx"],
+                    "ry": g_top_ry,
+                    "anchor": "bottom_center",
+                    "style": "best",
+                    "tail": True,
+                })
+            elif not can_buy and (r_i == 0 or show_sec or is_note_egg):
+                shown_g_idxs.add(int(g_it["idx"]))
+                specs.append({
+                    "left": f"需{g_it['price']}金",
+                    "right": stag or "金币不足",
+                    "rx": gc["rx"],
+                    "ry": g_top_ry,
+                    "anchor": "bottom_center",
+                    "style": "warn",
+                    "tail": True,
+                    "font_scale": 0.90,
+                })
+            elif can_buy and (show_sec or is_note_egg):
+                diff_g = max(0.0, top_gev - g_it["ev"])
+                if r_i == 1 or diff_g <= 25.0 or is_note_egg:
+                    shown_g_idxs.add(int(g_it["idx"]))
+                    specs.append({
+                        "left": f"EV {g_it['ev']:.0f}·净{g_it.get('net_ev', g_it['ev']):.0f}",
+                        "right": stag or "备选扭蛋",
+                        "rx": gc["rx"],
+                        "ry": g_top_ry,
+                        "anchor": "bottom_center",
+                        "style": "best" if is_note_egg else "second",
+                        "tail": True,
+                    })
+    if note_egg_alert:
+        ne_idx = int(note_egg_alert.get("idx", 0))
+        if ne_idx and ne_idx not in shown_g_idxs:
+            gc = g_opts.get(str(ne_idx))
+            if gc:
+                g_top_ry = float(gc.get("top_edge_ry", gc["ry"] - 0.230))
+                can_b = bool(note_egg_alert.get("can_buy"))
+                specs.append({
+                    "left": f"★ EV {note_egg_alert['ev']:.0f}" if can_b else f"需{note_egg_alert['price']}金",
+                    "right": "笔记继承彩蛋" if can_b else f"笔记继承·差{note_egg_alert['short_gold']}金",
+                    "rx": gc["rx"],
+                    "ry": g_top_ry,
+                    "anchor": "bottom_center",
+                    "style": "best" if can_b else "warn",
+                    "tail": True,
+                })
+    return specs, _format_weekend_trough(wk)
+
+
+def _build_badges_weekend_minigame(ctx: dict) -> tuple[list[dict], str]:
+    wk, specs, early = _prepare_weekend_context(ctx, "weekend_minigame")
+    if early is not None:
+        return early
+    assert wk is not None
+    state = ctx["state"]
+    anc = ctx["anc"]
+    show_sec = ctx["show_sec"]
+
+    m_opts = anc.get("minigame_screen", anc.get("gashapon_screen", {})).get("options", {})
+    m_list = wk.get("scored_minigame") or []
+    gold_now = int(state.get("gold", 0))
+    afford_m = [x for x in m_list if gold_now >= x["price"]]
+    ranked_m = afford_m + [x for x in m_list if gold_now < x["price"]]
+    if ranked_m:
+        top_mev = ranked_m[0]["ev"]
+        for r_i, m_it in enumerate(ranked_m[: (3 if show_sec else 1)]):
+            ui_slot = int(m_it.get("ui_slot") or m_it["idx"])
+            mc = m_opts.get(str(ui_slot))
+            if not mc:
+                continue
+            m_top_ry = float(mc.get("top_edge_ry", mc["ry"] - 0.230))
+            can_buy_m = gold_now >= m_it["price"]
+            stag = strip_markup_to_clean_text(m_it.get("short_tag", ""))[:12]
+            if r_i == 0 and can_buy_m:
+                specs.append({
+                    "left": f"★ EV {m_it['ev']:.0f}·净{m_it.get('net_ev', m_it['ev']):.0f}",
+                    "right": stag or "首选街机",
+                    "rx": mc["rx"],
+                    "ry": m_top_ry,
+                    "anchor": "bottom_center",
+                    "style": "best",
+                    "tail": True,
+                })
+            elif not can_buy_m and (r_i == 0 or show_sec):
+                specs.append({
+                    "left": f"需{m_it['price']}金",
+                    "right": stag or "金币不足",
+                    "rx": mc["rx"],
+                    "ry": m_top_ry,
+                    "anchor": "bottom_center",
+                    "style": "warn",
+                    "tail": True,
+                    "font_scale": 0.90,
+                })
+            elif can_buy_m and show_sec:
+                diff_m = max(0.0, top_mev - m_it["ev"])
+                if r_i == 1 or diff_m <= 25.0:
+                    specs.append({
+                        "left": f"EV {m_it['ev']:.0f}·净{m_it.get('net_ev', m_it['ev']):.0f}",
+                        "right": stag or "备选街机",
+                        "rx": mc["rx"],
+                        "ry": m_top_ry,
+                        "anchor": "bottom_center",
+                        "style": "second",
+                        "tail": True,
+                    })
+    return specs, _format_weekend_trough(wk)
+
+
+def _build_badges_weekend_park(ctx: dict) -> tuple[list[dict], str]:
+    wk, specs, early = _prepare_weekend_context(ctx, "weekend_park")
+    if early is not None:
+        return early
+    assert wk is not None
+    anc = ctx["anc"]
+    show_sec = ctx["show_sec"]
+    act_ev_map = wk.get("act_ev_map") or {}
+
+    pk_a = anc.get("park_screen", {})
+    pk_cands = []
+    if (1, 14) in act_ev_map:
+        pk_cands.append(("picnic", "野餐回体", act_ev_map[(1, 14)]["total_ev"]))
+    if (1, 13) in act_ev_map:
+        pk_cands.append(("boat", "划船散心", act_ev_map[(1, 13)]["total_ev"]))
+    pk_cands.sort(key=lambda x: x[2], reverse=True)
+    for r_i, (pk_k, pk_lbl, pk_ev) in enumerate(pk_cands[:2]):
+        pc = pk_a.get(pk_k)
+        if not pc:
+            continue
+        if r_i == 0:
+            specs.append({
+                "left": f"★ EV {pk_ev:.0f}",
+                "right": pk_lbl,
+                "rx": pc["rx"],
+                "ry": pc["ry"] - 0.115,
+                "anchor": "bottom_center",
+                "style": "best",
+                "tail": True,
+            })
+        elif show_sec:
+            specs.append({
+                "left": f"EV {pk_ev:.0f}",
+                "right": pk_lbl,
+                "rx": pc["rx"],
+                "ry": pc["ry"] - 0.115,
+                "anchor": "bottom_center",
+                "style": "second",
+                "tail": True,
+            })
+    return specs, _format_weekend_trough(wk)
+
+
+def _build_badges_weekend_restaurant(ctx: dict) -> tuple[list[dict], str]:
+    wk, specs, early = _prepare_weekend_context(ctx, "weekend_restaurant")
+    if early is not None:
+        return early
+    assert wk is not None
+    anc = ctx["anc"]
+    show_sec = ctx["show_sec"]
+    act_ev_map = wk.get("act_ev_map") or {}
+
+    rs_a = anc.get("restaurant_screen", {})
+    rs_cands = []
+    if (8, 19) in act_ev_map:
+        rs_cands.append(("light", "轻度打工", act_ev_map[(8, 19)]["total_ev"]))
+    if (8, 20) in act_ev_map:
+        rs_cands.append(("heavy", "重度打工", act_ev_map[(8, 20)]["total_ev"]))
+    rs_cands.sort(key=lambda x: x[2], reverse=True)
+    for r_i, (rk_k, rk_lbl, rk_ev) in enumerate(rs_cands[:2]):
+        rc = rs_a.get(rk_k)
+        if not rc:
+            continue
+        if r_i == 0:
+            specs.append({
+                "left": f"★ EV {rk_ev:.0f}",
+                "right": rk_lbl,
+                "rx": rc["rx"],
+                "ry": rc["ry"] - 0.115,
+                "anchor": "bottom_center",
+                "style": "best",
+                "tail": True,
+            })
+        elif show_sec:
+            specs.append({
+                "left": f"EV {rk_ev:.0f}",
+                "right": rk_lbl,
+                "rx": rc["rx"],
+                "ry": rc["ry"] - 0.115,
+                "anchor": "bottom_center",
+                "style": "second",
+                "tail": True,
+            })
+    return specs, _format_weekend_trough(wk)
+
+
+def _build_badges_skill_choice(ctx: dict) -> tuple[list[dict], str]:
+    if not ctx["show_skill"]:
+        return [], ""
+    state = ctx["state"]
+    anc = ctx["anc"]
+    hud_config = ctx["hud_config"]
+    show_sec = ctx["show_sec"]
+    get_char_role_tags_fn = ctx["get_char_role_tags_fn"]
+    sk_evals = ctx["last_skill_evals"] or []
+
+    specs: list[dict] = []
+    sk_mode_raw = (
+        (sk_evals[0].get("skill_mode") if sk_evals and isinstance(sk_evals[0], dict) else None)
+        or (hud_config.get("skill_mode") if isinstance(hud_config, dict) else None)
+        or "score"
+    )
+    sk_mode = "combat" if str(sk_mode_raw).strip().lower() == "combat" else "score"
+    mode_tag = "⚔️实战" if sk_mode == "combat" else "🏆评分"
+    mode_color = "#E03A12" if sk_mode == "combat" else "#1B5BFF"
+
+    slot_uncertain = any(bool(x.get("slot_uncertain") or x.get("is_unknown")) for x in sk_evals)
+    if not slot_uncertain:
+        sk_opts = anc.get("skill_choice_screen", {}).get("options", {})
+        for item in sk_evals[:3]:
+            s_idx = int(item.get("slot_idx", 0))
+            sc = sk_opts.get(str(s_idx + 1))
+            if not sc:
+                continue
+            st_key = item.get("style_key") or "second"
+            if st_key == "second" and sk_mode == "combat" and item.get("offense_fit") == "mismatch":
+                st_key = "mismatch"
+            if not show_sec and st_key == "second":
+                continue
+            btxt = strip_markup_to_clean_text(item.get("badge_text") or "")
+            sname = strip_markup_to_clean_text(item.get("skill_name") or "")
+            l_txt = f"★ {btxt or '首选'}" if st_key == "best" else (btxt or "备选")
+            r_txt = (
+                sname
+                if (sname and not item.get("is_unknown"))
+                else strip_markup_to_clean_text(item.get("reason") or "")[:10]
+            )
+            specs.append({
+                "left": l_txt,
+                "right": r_txt,
+                "rx": sc["rx"],
+                "ry": sc["ry"] - 0.195,
+                "anchor": "bottom_center",
+                "style": st_key,
+                "tail": True,
+            })
+    stats_markup = format_six_stats_strip(state, dark_bg=False)
+    if stats_markup:
+        sb_cfg = anc.get("skill_choice_screen", {}).get("stats_bar") or {"rx": 0.500, "ry": 0.858}
+        specs.append({
+            "left": "当前六维",
+            "right": f"<span foreground='{mode_color}'>{mode_tag}</span>｜{stats_markup}",
+            "rx": float(sb_cfg.get("rx", 0.500)),
+            "ry": float(sb_cfg.get("ry", 0.858)),
+            "anchor": "bottom_center",
+            "style": "second",
+            "tail": False,
+            "font_scale": 0.92,
+        })
+    roles = sorted(get_char_role_tags_fn(int(state.get("main_char_id") or 0)) - {"通用"})
+    role_str = "/".join(roles) if roles else "通用"
+    known_ranked = sorted(
+        [x for x in sk_evals if not x.get("is_unknown") and not x.get("is_learned") and x.get("role_match", True)],
+        key=lambda x: int(x.get("rank") or 99),
+    )
+    top_sk = next((x for x in sk_evals if x.get("rank") == 1), None)
+    if slot_uncertain:
+        if known_ranked:
+            k0 = known_ranked[0]
+            trough_line = (
+                f"{mode_tag}·选技({role_str})｜已知优选：【{k0['skill_name']}】· "
+                f"{strip_markup_to_clean_text(k0.get('reason', ''))[:16]}（含未收录卡免贴错位）"
+            )
+        else:
+            trough_line = f"{mode_tag}·选技({role_str})｜含未收录技能，请按卡面[{role_str}/通用]与品质选"
+    elif top_sk:
+        trough_line = (
+            f"{mode_tag}·选技({role_str})｜首选：{top_sk['skill_name']} · "
+            f"{strip_markup_to_clean_text(top_sk.get('reason', ''))[:24]}"
+        )
+    else:
+        trough_line = f"{mode_tag}·选技({role_str})｜识别比对中"
+    return specs, trough_line
+
+
+def _build_badges_match_ready(ctx: dict) -> tuple[list[dict], str]:
+    state = ctx["state"]
+    anc = ctx["anc"]
+    catalog = ctx["catalog"]
+    show_shop = ctx["show_shop"]
+
+    specs: list[dict] = []
+    main_a = anc.get("main_screen", {})
+    tr_btn = main_a.get("train_entry", {"rx": 0.840, "ry": 0.868, "top_edge_ry": 0.790})
+    sh_btn = main_a.get("shop_entry", {"rx": 0.920, "ry": 0.165, "badge_rx": 0.862, "badge_ry": 0.215})
+    is_final_match = int(state.get("exp_round", 0) or 0) >= 49
+    match_tag = "决赛日" if is_final_match else "比赛日"
+
+    gold_now = int(state.get("gold", 0) or 0)
+    s_items = state.get("store_items") or []
+    buyable_final = []
+    free_items = []
+    for it in s_items:
+        iid, inum, iprice = int(it.get("id", 0)), int(it.get("num", 0)), int(it.get("price", 0))
+        if inum <= 0:
+            continue
+        if iprice == 0:
+            free_items.append(catalog.get(iid, {}).get("short", f"#{iid}"))
+        elif is_final_match and iprice <= gold_now:
+            meta_i = catalog.get(iid, {})
+            if meta_i.get("type") in ("stat", "stat_special"):
+                buyable_final.append((meta_i.get("short", f"#{iid}"), iprice))
+
+    need_shop = False
+    if show_shop and free_items:
+        need_shop = True
+        specs.append({
+            "left": "商店",
+            "right": f"0金领{free_items[0]}",
+            "rx": float(sh_btn.get("badge_rx", 0.862)),
+            "ry": float(sh_btn.get("badge_ry", 0.215)),
+            "anchor": "right",
+            "style": "shop",
+        })
+    elif show_shop and is_final_match and buyable_final:
+        need_shop = True
+        specs.append({
+            "left": "决赛清仓",
+            "right": f"花光{gold_now}金买属性",
+            "rx": float(sh_btn.get("badge_rx", 0.862)),
+            "ry": float(sh_btn.get("badge_ry", 0.215)),
+            "anchor": "right",
+            "style": "shop",
+        })
+
+    specs.append({
+        "left": f"★ {match_tag}",
+        "right": "扫完商店 → 开赛" if need_shop else "直接开赛",
+        "rx": tr_btn["rx"],
+        "ry": float(tr_btn.get("top_edge_ry", 0.790)),
+        "anchor": "bottom_center",
+        "style": "best",
+        "tail": True,
+    })
+    trough_line = (
+        f"{match_tag}｜先清商店花光{gold_now}金再开赛"
+        if (is_final_match and need_shop)
+        else (f"{match_tag}｜0金免费领完直接开赛" if need_shop else f"{match_tag}｜点击右下角开始比赛")
+    )
+    return specs, trough_line
+
+
+def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
+    if not ctx["show_shop"]:
+        return [], ""
+    state = ctx["state"]
+    last_wk_adv = ctx["last_wk_adv"]
+    if int(state.get("exp_round", 0) or 0) >= 49:
+        gold_now = int(state.get("gold", 0) or 0)
+        return [], f"决赛前清仓｜余{gold_now}金优先全买属性书/特调"
+    if int(state.get("round_type", 1) or 1) == 2 and last_wk_adv:
+        shop_s = strip_markup_to_clean_text(last_wk_adv.get("shop_one_line", "按路线预算选购"))[:40]
+        return [], f"商店｜{shop_s}"
+    scored = ctx["last_turn_scored"] or []
+    shop_tip_fn = ctx["format_weekday_shop_tip_fn"]
+    shop_tip_s = (
+        shop_tip_fn(
+            state,
+            best_ev=(scored[0]["score"] if scored else None),
+            strategy=ctx["strategy"],
+            scored_cmds=scored,
+        )
+        if shop_tip_fn
+        else ""
+    )
+    clean_s = strip_markup_to_clean_text(shop_tip_s)[:40] if shop_tip_s else "当前无必买道具，省钱备战周末扭蛋"
+    return [], f"商店｜{clean_s}"
+
+
+MODE_BADGE_BUILDERS: dict[str, Callable[[dict], tuple[list[dict], str]]] = {
+    "hidden": _build_badges_empty,
+    "initactor": _build_badges_empty,
+    "ycjm01": _build_badges_ycjm01,
+    "ycjm02": _build_badges_ycjm02,
+    "story_choice": _build_badges_story_choice,
+    "weekend_main": _build_badges_weekend_main,
+    "weekend_map": _build_badges_weekend_map,
+    "weekend_gashapon": _build_badges_weekend_gashapon,
+    "weekend_minigame": _build_badges_weekend_minigame,
+    "weekend_park": _build_badges_weekend_park,
+    "weekend_restaurant": _build_badges_weekend_restaurant,
+    "skill_choice": _build_badges_skill_choice,
+    "match_ready": _build_badges_match_ready,
+    "store": _build_badges_store,
+}
+
+
 def build_badges_for_mode(
     mode: str,
     state: dict,
@@ -708,889 +1680,42 @@ def build_badges_for_mode(
     get_char_role_tags_fn: Optional[Callable] = None,
 ) -> tuple[list[dict], str]:
     """
-    纯函数：根据当前视图模式与 hud_config 开关返回风格 B (badge_specs, trough_markup_override)。
+    纯函数：根据当前视图模式与 hud_config 开关通过 MODE_BADGE_BUILDERS 返回风格 B (badge_specs, trough_markup_override)。
     """
-    if (
-        stat_names is None
-        or store_item_catalog is None
-        or extract_weekday_shop_badge_fn is None
-        or format_weekday_hud_tips_fn is None
-        or format_weekday_shop_tip_fn is None
-        or get_whistle_step_fn is None
-    ):
-        try:
-            import live_coach as _lc
+    builder = MODE_BADGE_BUILDERS.get(mode)
+    if builder is None:
+        return [], ""
 
-            if stat_names is None:
-                stat_names = _lc.STAT_NAMES
-            if store_item_catalog is None:
-                store_item_catalog = _lc.STORE_ITEM_CATALOG
-            if extract_weekday_shop_badge_fn is None:
-                extract_weekday_shop_badge_fn = _lc.extract_weekday_shop_badge
-            if format_weekday_hud_tips_fn is None:
-                format_weekday_hud_tips_fn = _lc.format_weekday_hud_tips
-            if format_weekday_shop_tip_fn is None:
-                format_weekday_shop_tip_fn = _lc.format_weekday_shop_tip
-            if get_whistle_step_fn is None:
-                get_whistle_step_fn = _lc.get_whistle_step
-        except Exception:
-            pass
-    if get_char_role_tags_fn is None:
-        try:
-            from skill_advisor import get_char_role_tags as _get_roles
+    ctx = {
+        "state": state,
+        "hud_config": hud_config,
+        "anc": anchors or DEFAULT_HUD_ANCHORS,
+        "strategy": strategy,
+        "last_turn_scored": last_turn_scored,
+        "last_wk_adv": last_wk_adv,
+        "last_story_adv": last_story_adv,
+        "last_skill_evals": last_skill_evals,
+        "snames": stat_names or get_registered_hud_callback("stat_names") or DEFAULT_STAT_NAMES,
+        "catalog": (store_item_catalog if store_item_catalog is not None else get_registered_hud_callback("store_item_catalog")) or {},
+        "extract_weekday_shop_badge_fn": extract_weekday_shop_badge_fn or get_registered_hud_callback("extract_weekday_shop_badge_fn"),
+        "format_weekday_hud_tips_fn": format_weekday_hud_tips_fn or get_registered_hud_callback("format_weekday_hud_tips_fn"),
+        "format_weekday_shop_tip_fn": format_weekday_shop_tip_fn or get_registered_hud_callback("format_weekday_shop_tip_fn"),
+        "get_whistle_step_fn": get_whistle_step_fn or get_registered_hud_callback("get_whistle_step_fn"),
+        "check_lineup_and_equip_synergy_fn": check_lineup_and_equip_synergy_fn or get_registered_hud_callback("check_lineup_and_equip_synergy_fn"),
+        "get_char_role_tags_fn": get_char_role_tags_fn or get_registered_hud_callback("get_char_role_tags_fn") or (lambda _cid: {"通用"}),
+        "show_train": _is_rec_enabled(hud_config, "train"),
+        "show_story": _is_rec_enabled(hud_config, "story"),
+        "show_weekend": _is_rec_enabled(hud_config, "weekend"),
+        "show_shop": _is_rec_enabled(hud_config, "shop"),
+        "show_skill": _is_rec_enabled(hud_config, "skill"),
+        "show_sec": _is_rec_enabled(hud_config, "secondary"),
+    }
 
-            get_char_role_tags_fn = _get_roles
-        except Exception:
-            get_char_role_tags_fn = lambda _cid: {"通用"}
-
-    snames = stat_names or DEFAULT_STAT_NAMES
-    catalog = store_item_catalog or {}
-
-    specs: list[dict] = []
-    trough_line = ""
-    anc = anchors or DEFAULT_HUD_ANCHORS
-    show_train = _is_rec_enabled(hud_config, "train")
-    show_story = _is_rec_enabled(hud_config, "story")
-    show_weekend = _is_rec_enabled(hud_config, "weekend")
-    show_shop = _is_rec_enabled(hud_config, "shop")
-    show_skill = _is_rec_enabled(hud_config, "skill")
-    show_sec = _is_rec_enabled(hud_config, "secondary")
-
-    if mode == "ycjm01":
-        scored = last_turn_scored or []
-        main_a = anc.get("main_screen", {})
-        tr_btn = main_a.get("train_entry", {"rx": 0.840, "ry": 0.868, "top_edge_ry": 0.790})
-        rs_btn = main_a.get("rest_entry", {"rx": 0.880, "ry": 0.648, "top_edge_ry": 0.614})
-        sh_btn = main_a.get("shop_entry", {"rx": 0.920, "ry": 0.165, "badge_rx": 0.862, "badge_ry": 0.215})
-        tr_top_ry = float(tr_btn.get("top_edge_ry", 0.790))
-        rs_top_ry = float(rs_btn.get("top_edge_ry", 0.614))
-
-        if show_train and scored:
-            best = scored[0]
-            if best.get("idx", 0) == 0:
-                specs.append({
-                    "left": f"★ EV {best['score']:.0f}",
-                    "right": "休息回体",
-                    "rx": rs_btn["rx"] - 0.015,
-                    "ry": rs_top_ry,
-                    "anchor": "bottom_center",
-                    "style": "best",
-                    "tail": True,
-                })
-                if show_sec and len(scored) > 1:
-                    s2 = scored[1]
-                    diff = max(0.0, best["score"] - s2["score"])
-                    if diff <= 30.0:
-                        specs.append({
-                            "left": f"EV {s2['score']:.0f}",
-                            "right": format_train_subject_markup(
-                                s2, state, stat_names=snames, style_key="second", include_tag=False
-                            ),
-                            "rx": tr_btn["rx"],
-                            "ry": tr_top_ry,
-                            "anchor": "bottom_center",
-                            "style": "second",
-                            "tail": True,
-                        })
-            else:
-                train_alts = [x for x in scored[1:] if 1 <= int(x.get("idx", 0)) <= 6]
-                close_t2 = (
-                    train_alts[0]
-                    if (show_sec and train_alts and (best["score"] - train_alts[0]["score"]) <= 22.0)
-                    else None
-                )
-                right_txt = format_train_subject_markup(
-                    best, state, stat_names=snames, style_key="best", include_tag=True
-                )
-                primary_rx = (tr_btn["rx"] + 0.032) if close_t2 else tr_btn["rx"]
-                specs.append({
-                    "left": f"★ EV {best['score']:.0f}",
-                    "right": right_txt,
-                    "rx": primary_rx,
-                    "ry": tr_top_ry,
-                    "anchor": "bottom_center",
-                    "style": "best",
-                    "tail": True,
-                })
-                if close_t2:
-                    specs.append({
-                        "left": f"EV {close_t2['score']:.0f}",
-                        "right": format_train_subject_markup(
-                            close_t2, state, stat_names=snames, style_key="second", include_tag=False
-                        ),
-                        "style": "second",
-                        "tail": False,
-                        "font_scale": 0.92,
-                        "left_of_prev": True,
-                    })
-                rest_item = next((x for x in scored[1:] if x.get("idx", 0) == 0), None)
-                if show_sec and rest_item and (best["score"] - rest_item["score"]) <= 22.0:
-                    specs.append({
-                        "left": f"EV {rest_item['score']:.0f}",
-                        "right": "休息回体",
-                        "rx": rs_btn["rx"] - 0.015,
-                        "ry": rs_top_ry,
-                        "anchor": "bottom_center",
-                        "style": "second",
-                        "tail": True,
-                        "font_scale": 0.92,
-                    })
-
-        shop_badge = (
-            extract_weekday_shop_badge_fn(state, scored)
-            if (show_shop and extract_weekday_shop_badge_fn)
-            else ""
-        )
-        if show_shop:
-            clean_sh = strip_markup_to_clean_text(shop_badge) if shop_badge else ""
-            specs.append({
-                "left": "商店",
-                "right": clean_sh or "暂无必买",
-                "rx": float(sh_btn.get("badge_rx", sh_btn["rx"] - 0.058)),
-                "ry": float(sh_btn.get("badge_ry", sh_btn["ry"] + 0.045)),
-                "anchor": "right",
-                "style": "shop" if clean_sh else "muted",
-                "tail": False,
-                "font_scale": 1.0 if clean_sh else 0.90,
-            })
-        if show_train:
-            trough_line = build_weekday_trough_line(
-                state,
-                scored,
-                include_shop=False,
-                format_weekday_hud_tips_fn=format_weekday_hud_tips_fn,
-                get_whistle_step_fn=get_whistle_step_fn,
-                check_lineup_and_equip_synergy_fn=check_lineup_and_equip_synergy_fn,
-            )
-        elif shop_badge:
-            trough_line = f"商店｜<span foreground='#E03A12'>{html.escape(strip_markup_to_clean_text(shop_badge))}</span>"
-
-    elif mode == "ycjm02":
-        if not show_train and not show_shop:
-            return [], ""
-        tr_a = anc.get("train_screen", {})
-        btns = tr_a.get("buttons", {})
-        right_rx = float(tr_a.get("badge_right_rx", 0.742))
-        tr_shop_a = tr_a.get("shop_badge", {"rx": 0.972, "ry": 0.118})
-
-        if int(state.get("round_type", 1) or 1) == 2 and last_wk_adv and last_wk_adv.get("scored_sat_trains"):
-            wk = last_wk_adv
-            sat_trains = wk.get("scored_sat_trains") or []
-            top_ev = float(wk.get("best_ev", sat_trains[0].get("route_ev", sat_trains[0]["score"])))
-            if show_train:
-                max_n = 3 if show_sec else 1
-                for rank_i, t_item in enumerate(sat_trains[:max_n]):
-                    b_coord = btns.get(str(t_item["idx"]))
-                    if not b_coord:
-                        continue
-                    t_ev = float(t_item.get("route_ev", t_item["score"]))
-                    if rank_i == 0:
-                        r_txt = format_train_subject_markup(
-                            t_item, state, stat_names=snames, style_key="best", include_tag=True
-                        )
-                        specs.append({
-                            "left": f"★ EV {t_ev:.0f}",
-                            "right": r_txt,
-                            "rx": right_rx,
-                            "ry": b_coord["ry"],
-                            "anchor": "right",
-                            "style": "best",
-                        })
-                    elif show_sec:
-                        diff = max(0.0, top_ev - t_ev)
-                        if diff <= 32.0:
-                            r_txt = format_train_subject_markup(
-                                t_item, state, stat_names=snames, style_key="second", include_tag=True
-                            )
-                            specs.append({
-                                "left": f"EV {t_ev:.0f}",
-                                "right": r_txt,
-                                "rx": right_rx,
-                                "ry": b_coord["ry"],
-                                "anchor": "right",
-                                "style": "second",
-                            })
-            wk_shop_txt = _extract_weekend_shop_badge_text(wk) if show_shop else ""
-            if show_shop:
-                specs.append({
-                    "left": "商店",
-                    "right": wk_shop_txt or "暂无必买",
-                    "rx": float(tr_shop_a.get("rx", 0.972)),
-                    "ry": float(tr_shop_a.get("ry", 0.118)),
-                    "anchor": "right",
-                    "style": "shop" if wk_shop_txt else "muted",
-                    "tail": False,
-                    "font_scale": 0.92 if wk_shop_txt else 0.88,
-                })
-            note_egg_tr = wk.get("note_egg_alert")
-            ne_tr_prefix = ""
-            if note_egg_tr:
-                ne_tr_short = note_egg_tr.get("short_text") or "🌈扭蛋出笔记继承"
-                ne_tr_color = "#C026D3" if note_egg_tr.get("can_buy") else "#D97706"
-                ne_tr_prefix = f"<span foreground='{ne_tr_color}'>{html.escape(ne_tr_short)}</span>｜"
-            if show_train:
-                trough_line = f"{ne_tr_prefix}{wk.get('day_tag', '周六')}｜{strip_markup_to_clean_text(wk.get('best_compact', ''))}"
-            elif wk_shop_txt:
-                trough_line = f"{ne_tr_prefix}商店｜<span foreground='#E03A12'>{html.escape(wk_shop_txt)}</span>"
-            elif ne_tr_prefix:
-                trough_line = ne_tr_prefix.rstrip("｜")
-        else:
-            scored = last_turn_scored or []
-            train_only = [x for x in scored if 1 <= int(x.get("idx", 0)) <= 6]
-            rest_top = bool(scored and scored[0].get("idx", 0) == 0)
-            ref_top_ev = scored[0]["score"] if scored else (train_only[0]["score"] if train_only else 0.0)
-            if show_train:
-                max_n = 3 if show_sec else 1
-                for rank_i, item in enumerate(train_only[:max_n]):
-                    b_coord = btns.get(str(item["idx"]))
-                    if not b_coord:
-                        continue
-                    if rank_i == 0 and not rest_top:
-                        r_txt = format_train_subject_markup(
-                            item, state, stat_names=snames, style_key="best", include_tag=True
-                        )
-                        specs.append({
-                            "left": f"★ EV {item['score']:.0f}",
-                            "right": r_txt,
-                            "rx": right_rx,
-                            "ry": b_coord["ry"],
-                            "anchor": "right",
-                            "style": "best",
-                        })
-                    else:
-                        diff = max(0.0, ref_top_ev - item["score"])
-                        if rank_i == 0 and rest_top:
-                            specs.append({
-                                "left": f"EV {item['score']:.0f}",
-                                "right": format_train_subject_markup(
-                                    item,
-                                    state,
-                                    stat_names=snames,
-                                    style_key="warn",
-                                    include_tag=False,
-                                    suffix_warn="退回休息更赚",
-                                ),
-                                "rx": right_rx,
-                                "ry": b_coord["ry"],
-                                "anchor": "right",
-                                "style": "warn",
-                            })
-                        elif show_sec and diff <= 32.0:
-                            r_txt = format_train_subject_markup(
-                                item, state, stat_names=snames, style_key="second", include_tag=True
-                            )
-                            specs.append({
-                                "left": f"EV {item['score']:.0f}",
-                                "right": r_txt,
-                                "rx": right_rx,
-                                "ry": b_coord["ry"],
-                                "anchor": "right",
-                                "style": "second",
-                            })
-            shop_badge = (
-                extract_weekday_shop_badge_fn(state, scored)
-                if (show_shop and extract_weekday_shop_badge_fn)
-                else ""
-            )
-            if show_shop:
-                clean_sh = strip_markup_to_clean_text(shop_badge) if shop_badge else ""
-                specs.append({
-                    "left": "商店",
-                    "right": clean_sh or "暂无必买",
-                    "rx": float(tr_shop_a.get("rx", 0.972)),
-                    "ry": float(tr_shop_a.get("ry", 0.118)),
-                    "anchor": "right",
-                    "style": "shop" if clean_sh else "muted",
-                    "tail": False,
-                    "font_scale": 0.92 if clean_sh else 0.88,
-                })
-            if not show_train:
-                if shop_badge:
-                    trough_line = f"商店｜<span foreground='#E03A12'>{html.escape(strip_markup_to_clean_text(shop_badge))}</span>"
-            elif rest_top and scored:
-                trough_line = (
-                    f"{int(state.get('round', 1)):02d}训｜"
-                    f"<span foreground='#F03E5A'>低体高危：建议退回点休息 (EV {scored[0]['score']:.0f})</span>"
-                )
-            else:
-                trough_line = build_weekday_trough_line(
-                    state,
-                    scored,
-                    include_shop=False,
-                    format_weekday_hud_tips_fn=format_weekday_hud_tips_fn,
-                    get_whistle_step_fn=get_whistle_step_fn,
-                    check_lineup_and_equip_synergy_fn=check_lineup_and_equip_synergy_fn,
-                )
-
-    elif mode == "story_choice":
-        if not show_story:
-            return [], ""
-        adv = last_story_adv
-        if adv:
-            s_opts = adv.get("scored_options") or []
-            st_a = anc.get("story_screen", {})
-            n_opts = max(len(s_opts), len(adv.get("opt_lines") or []))
-            opt_map = st_a.get("three_options", {}) if n_opts >= 3 else st_a.get("two_options", {})
-            if s_opts:
-                top_ev = s_opts[0]["ev"]
-                for rank_i, item in enumerate(s_opts[:3]):
-                    b_key = str(item.get("b_idx", rank_i + 1))
-                    oc = opt_map.get(b_key) or opt_map.get(str(rank_i + 1))
-                    if not oc:
-                        continue
-                    eff_short = strip_markup_to_clean_text(item.get("effects") or "")[:16]
-                    if rank_i == 0:
-                        specs.append({
-                            "left": f"★ EV {item['ev']:.0f}",
-                            "right": eff_short or "推荐选项",
-                            "rx": oc["rx"],
-                            "ry": oc["ry"] - 0.045,
-                            "anchor": "bottom_center",
-                            "style": "best",
-                            "tail": True,
-                        })
-                    elif show_sec:
-                        diff = max(0.0, top_ev - item["ev"])
-                        specs.append({
-                            "left": f"EV {item['ev']:.0f}",
-                            "right": eff_short or "备选选项",
-                            "rx": oc["rx"],
-                            "ry": oc["ry"] - 0.045,
-                            "anchor": "bottom_center",
-                            "style": "second" if diff < 35.0 else "muted",
-                            "tail": True,
-                            "font_scale": 0.92,
-                        })
-            ev_t = strip_markup_to_clean_text(adv.get("ev_name", "事件"))[:6]
-            rec_1 = strip_markup_to_clean_text(
-                (adv.get("recommendation") or "").splitlines()[0] if adv.get("recommendation") else ""
-            )
-            trough_line = f"{ev_t}｜{rec_1}"
-
-    elif mode in (
-        "weekend_main",
-        "weekend_map",
-        "weekend_gashapon",
-        "weekend_minigame",
-        "weekend_park",
-        "weekend_restaurant",
-    ):
-        wk = last_wk_adv
-        note_egg_alert = wk.get("note_egg_alert") if wk else None
-        if mode not in ("weekend_main", "weekend_map") and not show_weekend and not note_egg_alert:
-            return [], ""
-        if wk:
-            best_ev = float(wk.get("best_ev", 0.0))
-            best_act = wk.get("best_act") or (8, 19)
-            act_ev_map = wk.get("act_ev_map") or {}
-            sh_btn = anc.get("main_screen", {}).get(
-                "shop_entry", {"rx": 0.920, "ry": 0.165, "badge_rx": 0.862, "badge_ry": 0.215}
-            )
-
-            if show_shop and mode in ("weekend_main", "weekend_map"):
-                wk_shop_txt = _extract_weekend_shop_badge_text(wk)
-                specs.append({
-                    "left": "商店",
-                    "right": wk_shop_txt or "暂无必买",
-                    "rx": float(sh_btn.get("badge_rx", 0.862)),
-                    "ry": float(sh_btn.get("badge_ry", 0.215)),
-                    "anchor": "right",
-                    "style": "shop" if wk_shop_txt else "muted",
-                    "font_scale": 1.0 if wk_shop_txt else 0.90,
-                })
-
-            if mode in ("weekend_main", "weekend_map") and not show_weekend and not note_egg_alert:
-                if specs:
-                    shop_msg = wk.get("hud_free_tip") or wk.get("hud_shop_tip") or "右上角商店有可买好货"
-                    active_cid = extract_active_char_id(state)
-                    if active_cid is not None:
-                        for sp in specs:
-                            sp.setdefault("char_id", active_cid)
-                    return specs, f"商店｜<span foreground='#E03A12'>{html.escape(strip_markup_to_clean_text(shop_msg))}</span>"
-                return [], ""
-
-            if mode == "weekend_main":
-                wm_a = anc.get("weekend_map", {})
-                entry_btn = wm_a.get("entry_btn", {"rx": 0.837, "ry": 0.856, "top_edge_ry": 0.790})
-                tr_btn = anc.get("main_screen", {}).get(
-                    "train_entry", {"rx": 0.840, "ry": 0.868, "top_edge_ry": 0.790}
-                )
-                has_wt = bool(wk.get("has_weekend_train") and wk.get("best_train_opt"))
-                if has_wt and best_act[0] == 0:
-                    top_t = wk["best_train_opt"]["train_item"]
-                    specs.append({
-                        "left": f"★ EV {best_ev:.0f}",
-                        "right": format_train_subject_markup(
-                            top_t, state, stat_names=snames, style_key="best", include_tag=False, prefix="加训·"
-                        ),
-                        "rx": tr_btn["rx"],
-                        "ry": float(tr_btn.get("top_edge_ry", 0.790)),
-                        "anchor": "bottom_center",
-                        "style": "best",
-                        "tail": True,
-                    })
-                else:
-                    act_lbl_map = {
-                        6: "扭蛋机",
-                        3: "街机",
-                        8: "餐厅打工",
-                        1: "公园出行",
-                    }
-                    act_lbl = act_lbl_map.get(best_act[0], "周末外出")
-                    specs.append({
-                        "left": f"★ EV {best_ev:.0f}",
-                        "right": f"外出·{act_lbl}",
-                        "rx": entry_btn["rx"],
-                        "ry": float(entry_btn.get("top_edge_ry", 0.790)),
-                        "anchor": "bottom_center",
-                        "style": "best",
-                        "tail": True,
-                    })
-
-            elif mode == "weekend_map":
-                wm_a = anc.get("weekend_map", {})
-                bldg_cands = []
-                w_opts = [(k, act_ev_map[k]) for k in ((8, 19), (8, 20)) if k in act_ev_map]
-                if w_opts:
-                    bk, bv = max(w_opts, key=lambda x: x[1]["total_ev"])
-                    lbl = "重度打工" if bk[1] == 20 else "轻度打工"
-                    bldg_cands.append(("restaurant_work", lbl, bv["total_ev"]))
-                if (3, 6) in act_ev_map:
-                    bldg_cands.append(("arcade_game", "街机小游戏", act_ev_map[(3, 6)]["total_ev"]))
-                if (6, 17) in act_ev_map:
-                    bldg_cands.append(("street_gashapon", "扭蛋机", act_ev_map[(6, 17)]["total_ev"]))
-                p_opts = [(k, act_ev_map[k]) for k in ((1, 14), (1, 13)) if k in act_ev_map]
-                if p_opts:
-                    pk, pv = max(p_opts, key=lambda x: x[1]["total_ev"])
-                    lbl_p = "野餐回体" if pk[1] == 14 else "划船散心"
-                    bldg_cands.append(("park_outing", lbl_p, pv["total_ev"]))
-
-                bldg_cands.sort(key=lambda x: x[2], reverse=True)
-                gasha_badged = False
-                if bldg_cands and show_weekend:
-                    top_b_ev = bldg_cands[0][2]
-                    for r_i, (b_key, b_lbl, b_ev) in enumerate(bldg_cands[:2]):
-                        bc = wm_a.get(b_key)
-                        if not bc:
-                            continue
-                        if b_key == "street_gashapon":
-                            gasha_badged = True
-                            if note_egg_alert:
-                                b_lbl = (
-                                    "笔记继承彩蛋"
-                                    if note_egg_alert.get("can_buy")
-                                    else f"笔记继承·差{note_egg_alert.get('short_gold', 0)}金"
-                                )
-                        if r_i == 0:
-                            specs.append({
-                                "left": f"★ EV {b_ev:.0f}",
-                                "right": b_lbl,
-                                "rx": bc["rx"],
-                                "ry": bc["ry"] - 0.068,
-                                "anchor": "bottom_center",
-                                "style": "best",
-                                "tail": True,
-                            })
-                        elif show_sec:
-                            diff_b = max(0.0, top_b_ev - b_ev)
-                            if diff_b < 45.0 or (b_key == "street_gashapon" and note_egg_alert):
-                                specs.append({
-                                    "left": f"EV {b_ev:.0f}",
-                                    "right": b_lbl,
-                                    "rx": bc["rx"],
-                                    "ry": bc["ry"] - 0.068,
-                                    "anchor": "bottom_center",
-                                    "style": "second",
-                                    "tail": True,
-                                })
-                # 任何情况下，只要扭蛋刷出 #82 笔记继承彩蛋，大地图扭蛋机强制挂额外提示角标
-                if note_egg_alert and not gasha_badged:
-                    gc_map = wm_a.get("street_gashapon")
-                    if gc_map:
-                        can_b = bool(note_egg_alert.get("can_buy"))
-                        specs.append({
-                            "left": "彩蛋必看" if can_b else f"需{note_egg_alert.get('price', 120)}金",
-                            "right": "笔记继承" if can_b else f"笔记继承·差{note_egg_alert.get('short_gold', 0)}金",
-                            "rx": gc_map["rx"],
-                            "ry": gc_map["ry"] - 0.068,
-                            "anchor": "bottom_center",
-                            "style": "best" if can_b else "warn",
-                            "tail": True,
-                        })
-
-            elif mode == "weekend_gashapon":
-                g_opts = anc.get("gashapon_screen", {}).get("options", {})
-                g_list = wk.get("scored_gashapon") or []
-                gold_now = int(state.get("gold", 0))
-                afford = [x for x in g_list if gold_now >= x["price"]]
-                ranked_g = afford + [x for x in g_list if gold_now < x["price"]]
-                shown_g_idxs = set()
-                if ranked_g:
-                    top_gev = ranked_g[0]["ev"]
-                    for r_i, g_it in enumerate(ranked_g[: (3 if show_sec else 1)]):
-                        gc = g_opts.get(str(g_it["idx"]))
-                        if not gc:
-                            continue
-                        is_note_egg = int(g_it.get("cfg_id", 0)) == 82
-                        if not show_weekend and not is_note_egg:
-                            continue
-                        g_top_ry = float(gc.get("top_edge_ry", gc["ry"] - 0.230))
-                        can_buy = gold_now >= g_it["price"]
-                        stag = (
-                            "笔记继承彩蛋"
-                            if is_note_egg
-                            else strip_markup_to_clean_text(g_it.get("short_tag", ""))[:12]
-                        )
-                        if r_i == 0 and can_buy:
-                            shown_g_idxs.add(int(g_it["idx"]))
-                            specs.append({
-                                "left": f"★ EV {g_it['ev']:.0f}·净{g_it.get('net_ev', g_it['ev']):.0f}",
-                                "right": stag or "首选扭蛋",
-                                "rx": gc["rx"],
-                                "ry": g_top_ry,
-                                "anchor": "bottom_center",
-                                "style": "best",
-                                "tail": True,
-                            })
-                        elif not can_buy and (r_i == 0 or show_sec or is_note_egg):
-                            shown_g_idxs.add(int(g_it["idx"]))
-                            specs.append({
-                                "left": f"需{g_it['price']}金",
-                                "right": stag or "金币不足",
-                                "rx": gc["rx"],
-                                "ry": g_top_ry,
-                                "anchor": "bottom_center",
-                                "style": "warn",
-                                "tail": True,
-                                "font_scale": 0.90,
-                            })
-                        elif can_buy and (show_sec or is_note_egg):
-                            diff_g = max(0.0, top_gev - g_it["ev"])
-                            if r_i == 1 or diff_g <= 25.0 or is_note_egg:
-                                shown_g_idxs.add(int(g_it["idx"]))
-                                specs.append({
-                                    "left": f"EV {g_it['ev']:.0f}·净{g_it.get('net_ev', g_it['ev']):.0f}",
-                                    "right": stag or "备选扭蛋",
-                                    "rx": gc["rx"],
-                                    "ry": g_top_ry,
-                                    "anchor": "bottom_center",
-                                    "style": "best" if is_note_egg else "second",
-                                    "tail": True,
-                                })
-                # 兜底：若 #82 笔记继承彩蛋因 show_sec=False 排在后面未被绘制，强制单独补挂角标
-                if note_egg_alert:
-                    ne_idx = int(note_egg_alert.get("idx", 0))
-                    if ne_idx and ne_idx not in shown_g_idxs:
-                        gc = g_opts.get(str(ne_idx))
-                        if gc:
-                            g_top_ry = float(gc.get("top_edge_ry", gc["ry"] - 0.230))
-                            can_b = bool(note_egg_alert.get("can_buy"))
-                            specs.append({
-                                "left": f"★ EV {note_egg_alert['ev']:.0f}" if can_b else f"需{note_egg_alert['price']}金",
-                                "right": "笔记继承彩蛋" if can_b else f"笔记继承·差{note_egg_alert['short_gold']}金",
-                                "rx": gc["rx"],
-                                "ry": g_top_ry,
-                                "anchor": "bottom_center",
-                                "style": "best" if can_b else "warn",
-                                "tail": True,
-                            })
-
-            elif mode == "weekend_minigame":
-                m_opts = anc.get("minigame_screen", anc.get("gashapon_screen", {})).get("options", {})
-                m_list = wk.get("scored_minigame") or []
-                gold_now = int(state.get("gold", 0))
-                afford_m = [x for x in m_list if gold_now >= x["price"]]
-                ranked_m = afford_m + [x for x in m_list if gold_now < x["price"]]
-                if ranked_m:
-                    top_mev = ranked_m[0]["ev"]
-                    for r_i, m_it in enumerate(ranked_m[: (3 if show_sec else 1)]):
-                        ui_slot = int(m_it.get("ui_slot") or m_it["idx"])
-                        mc = m_opts.get(str(ui_slot))
-                        if not mc:
-                            continue
-                        m_top_ry = float(mc.get("top_edge_ry", mc["ry"] - 0.230))
-                        can_buy_m = gold_now >= m_it["price"]
-                        stag = strip_markup_to_clean_text(m_it.get("short_tag", ""))[:12]
-                        if r_i == 0 and can_buy_m:
-                            specs.append({
-                                "left": f"★ EV {m_it['ev']:.0f}·净{m_it.get('net_ev', m_it['ev']):.0f}",
-                                "right": stag or "首选街机",
-                                "rx": mc["rx"],
-                                "ry": m_top_ry,
-                                "anchor": "bottom_center",
-                                "style": "best",
-                                "tail": True,
-                            })
-                        elif not can_buy_m and (r_i == 0 or show_sec):
-                            specs.append({
-                                "left": f"需{m_it['price']}金",
-                                "right": stag or "金币不足",
-                                "rx": mc["rx"],
-                                "ry": m_top_ry,
-                                "anchor": "bottom_center",
-                                "style": "warn",
-                                "tail": True,
-                                "font_scale": 0.90,
-                            })
-                        elif can_buy_m and show_sec:
-                            diff_m = max(0.0, top_mev - m_it["ev"])
-                            if r_i == 1 or diff_m <= 25.0:
-                                specs.append({
-                                    "left": f"EV {m_it['ev']:.0f}·净{m_it.get('net_ev', m_it['ev']):.0f}",
-                                    "right": stag or "备选街机",
-                                    "rx": mc["rx"],
-                                    "ry": m_top_ry,
-                                    "anchor": "bottom_center",
-                                    "style": "second",
-                                    "tail": True,
-                                })
-
-            elif mode == "weekend_park":
-                pk_a = anc.get("park_screen", {})
-                pk_cands = []
-                if (1, 14) in act_ev_map:
-                    pk_cands.append(("picnic", "野餐回体", act_ev_map[(1, 14)]["total_ev"]))
-                if (1, 13) in act_ev_map:
-                    pk_cands.append(("boat", "划船散心", act_ev_map[(1, 13)]["total_ev"]))
-                pk_cands.sort(key=lambda x: x[2], reverse=True)
-                if pk_cands:
-                    for r_i, (pk_k, pk_lbl, pk_ev) in enumerate(pk_cands[:2]):
-                        pc = pk_a.get(pk_k)
-                        if not pc:
-                            continue
-                        if r_i == 0:
-                            specs.append({
-                                "left": f"★ EV {pk_ev:.0f}",
-                                "right": pk_lbl,
-                                "rx": pc["rx"],
-                                "ry": pc["ry"] - 0.115,
-                                "anchor": "bottom_center",
-                                "style": "best",
-                                "tail": True,
-                            })
-                        elif show_sec:
-                            specs.append({
-                                "left": f"EV {pk_ev:.0f}",
-                                "right": pk_lbl,
-                                "rx": pc["rx"],
-                                "ry": pc["ry"] - 0.115,
-                                "anchor": "bottom_center",
-                                "style": "second",
-                                "tail": True,
-                            })
-
-            elif mode == "weekend_restaurant":
-                rs_a = anc.get("restaurant_screen", {})
-                rs_cands = []
-                if (8, 19) in act_ev_map:
-                    rs_cands.append(("light", "轻度打工", act_ev_map[(8, 19)]["total_ev"]))
-                if (8, 20) in act_ev_map:
-                    rs_cands.append(("heavy", "重度打工", act_ev_map[(8, 20)]["total_ev"]))
-                rs_cands.sort(key=lambda x: x[2], reverse=True)
-                if rs_cands:
-                    for r_i, (rk_k, rk_lbl, rk_ev) in enumerate(rs_cands[:2]):
-                        rc = rs_a.get(rk_k)
-                        if not rc:
-                            continue
-                        if r_i == 0:
-                            specs.append({
-                                "left": f"★ EV {rk_ev:.0f}",
-                                "right": rk_lbl,
-                                "rx": rc["rx"],
-                                "ry": rc["ry"] - 0.115,
-                                "anchor": "bottom_center",
-                                "style": "best",
-                                "tail": True,
-                            })
-                        elif show_sec:
-                            specs.append({
-                                "left": f"EV {rk_ev:.0f}",
-                                "right": rk_lbl,
-                                "rx": rc["rx"],
-                                "ry": rc["ry"] - 0.115,
-                                "anchor": "bottom_center",
-                                "style": "second",
-                                "tail": True,
-                            })
-
-            day_s = strip_markup_to_clean_text(wk.get("day_tag", "周末")).split("(")[0][:6]
-            best_c = strip_markup_to_clean_text(wk.get("best_compact") or "")[:36]
-            if note_egg_alert:
-                ne_short = note_egg_alert.get("short_text") or "🌈扭蛋出笔记继承"
-                ne_color = "#C026D3" if note_egg_alert.get("can_buy") else "#D97706"
-                trough_line = f"<span foreground='{ne_color}'>{html.escape(ne_short)}</span>｜{day_s}｜{best_c}"
-            else:
-                trough_line = f"{day_s}｜{best_c}"
-
-    elif mode == "skill_choice":
-        if not show_skill:
-            return [], ""
-        sk_evals = last_skill_evals or []
-        sk_mode_raw = (
-            (sk_evals[0].get("skill_mode") if sk_evals and isinstance(sk_evals[0], dict) else None)
-            or (hud_config.get("skill_mode") if isinstance(hud_config, dict) else None)
-            or "score"
-        )
-        sk_mode = "combat" if str(sk_mode_raw).strip().lower() == "combat" else "score"
-        mode_tag = "⚔️实战" if sk_mode == "combat" else "🏆评分"
-        mode_color = "#E03A12" if sk_mode == "combat" else "#1B5BFF"
-
-        slot_uncertain = any(bool(x.get("slot_uncertain") or x.get("is_unknown")) for x in sk_evals)
-        if not slot_uncertain:
-            sk_opts = anc.get("skill_choice_screen", {}).get("options", {})
-            for item in sk_evals[:3]:
-                s_idx = int(item.get("slot_idx", 0))
-                sc = sk_opts.get(str(s_idx + 1))
-                if not sc:
-                    continue
-                st_key = item.get("style_key") or "second"
-                if st_key == "second" and sk_mode == "combat" and item.get("offense_fit") == "mismatch":
-                    st_key = "mismatch"
-                if not show_sec and st_key == "second":
-                    continue
-                btxt = strip_markup_to_clean_text(item.get("badge_text") or "")
-                sname = strip_markup_to_clean_text(item.get("skill_name") or "")
-                l_txt = f"★ {btxt or '首选'}" if st_key == "best" else (btxt or "备选")
-                r_txt = (
-                    sname
-                    if (sname and not item.get("is_unknown"))
-                    else strip_markup_to_clean_text(item.get("reason") or "")[:10]
-                )
-                specs.append({
-                    "left": l_txt,
-                    "right": r_txt,
-                    "rx": sc["rx"],
-                    "ry": sc["ry"] - 0.195,
-                    "anchor": "bottom_center",
-                    "style": st_key,
-                    "tail": True,
-                })
-        stats_markup = format_six_stats_strip(state, dark_bg=False)
-        if stats_markup:
-            sb_cfg = anc.get("skill_choice_screen", {}).get("stats_bar") or {"rx": 0.500, "ry": 0.858}
-            specs.append({
-                "left": "当前六维",
-                "right": f"<span foreground='{mode_color}'>{mode_tag}</span>｜{stats_markup}",
-                "rx": float(sb_cfg.get("rx", 0.500)),
-                "ry": float(sb_cfg.get("ry", 0.858)),
-                "anchor": "bottom_center",
-                "style": "second",
-                "tail": False,
-                "font_scale": 0.92,
-            })
-        roles = sorted(get_char_role_tags_fn(int(state.get("main_char_id") or 0)) - {"通用"})
-        role_str = "/".join(roles) if roles else "通用"
-        known_ranked = sorted(
-            [x for x in sk_evals if not x.get("is_unknown") and not x.get("is_learned") and x.get("role_match", True)],
-            key=lambda x: int(x.get("rank") or 99),
-        )
-        top_sk = next((x for x in sk_evals if x.get("rank") == 1), None)
-        if slot_uncertain:
-            if known_ranked:
-                k0 = known_ranked[0]
-                trough_line = (
-                    f"{mode_tag}·选技({role_str})｜已知优选：【{k0['skill_name']}】· "
-                    f"{strip_markup_to_clean_text(k0.get('reason', ''))[:16]}（含未收录卡免贴错位）"
-                )
-            else:
-                trough_line = f"{mode_tag}·选技({role_str})｜含未收录技能，请按卡面[{role_str}/通用]与品质选"
-        elif top_sk:
-            trough_line = (
-                f"{mode_tag}·选技({role_str})｜首选：{top_sk['skill_name']} · "
-                f"{strip_markup_to_clean_text(top_sk.get('reason', ''))[:24]}"
-            )
-        else:
-            trough_line = f"{mode_tag}·选技({role_str})｜识别比对中"
-
-    elif mode == "match_ready":
-        main_a = anc.get("main_screen", {})
-        tr_btn = main_a.get("train_entry", {"rx": 0.840, "ry": 0.868, "top_edge_ry": 0.790})
-        sh_btn = main_a.get("shop_entry", {"rx": 0.920, "ry": 0.165, "badge_rx": 0.862, "badge_ry": 0.215})
-        is_final_match = int(state.get("exp_round", 0) or 0) >= 49
-        match_tag = "决赛日" if is_final_match else "比赛日"
-
-        gold_now = int(state.get("gold", 0) or 0)
-        s_items = state.get("store_items") or []
-        buyable_final = []
-        free_items = []
-        for it in s_items:
-            iid, inum, iprice = int(it.get("id", 0)), int(it.get("num", 0)), int(it.get("price", 0))
-            if inum <= 0:
-                continue
-            if iprice == 0:
-                free_items.append(catalog.get(iid, {}).get("short", f"#{iid}"))
-            elif is_final_match and iprice <= gold_now:
-                meta_i = catalog.get(iid, {})
-                if meta_i.get("type") in ("stat", "stat_special"):
-                    buyable_final.append((meta_i.get("short", f"#{iid}"), iprice))
-
-        need_shop = False
-        if show_shop and free_items:
-            need_shop = True
-            specs.append({
-                "left": "商店",
-                "right": f"0金领{free_items[0]}",
-                "rx": float(sh_btn.get("badge_rx", 0.862)),
-                "ry": float(sh_btn.get("badge_ry", 0.215)),
-                "anchor": "right",
-                "style": "shop",
-            })
-        elif show_shop and is_final_match and buyable_final:
-            need_shop = True
-            specs.append({
-                "left": "决赛清仓",
-                "right": f"花光{gold_now}金买属性",
-                "rx": float(sh_btn.get("badge_rx", 0.862)),
-                "ry": float(sh_btn.get("badge_ry", 0.215)),
-                "anchor": "right",
-                "style": "shop",
-            })
-
-        specs.append({
-            "left": f"★ {match_tag}",
-            "right": "扫完商店 → 开赛" if need_shop else "直接开赛",
-            "rx": tr_btn["rx"],
-            "ry": float(tr_btn.get("top_edge_ry", 0.790)),
-            "anchor": "bottom_center",
-            "style": "best",
-            "tail": True,
-        })
-        trough_line = (
-            f"{match_tag}｜先清商店花光{gold_now}金再开赛"
-            if (is_final_match and need_shop)
-            else (f"{match_tag}｜0金免费领完直接开赛" if need_shop else f"{match_tag}｜点击右下角开始比赛")
-        )
-
-    elif mode == "store":
-        if not show_shop:
-            return [], ""
-        if int(state.get("exp_round", 0) or 0) >= 49:
-            gold_now = int(state.get("gold", 0) or 0)
-            trough_line = f"决赛前清仓｜余{gold_now}金优先全买属性书/特调"
-        elif int(state.get("round_type", 1) or 1) == 2 and last_wk_adv:
-            wk = last_wk_adv
-            shop_s = strip_markup_to_clean_text(wk.get("shop_one_line", "按路线预算选购"))[:40]
-            trough_line = f"商店｜{shop_s}"
-        else:
-            scored = last_turn_scored or []
-            shop_tip_s = (
-                format_weekday_shop_tip_fn(
-                    state,
-                    best_ev=(scored[0]["score"] if scored else None),
-                    strategy=strategy,
-                    scored_cmds=scored,
-                )
-                if format_weekday_shop_tip_fn
-                else ""
-            )
-            clean_s = strip_markup_to_clean_text(shop_tip_s)[:40] if shop_tip_s else "当前无必买道具，省钱备战周末扭蛋"
-            trough_line = f"商店｜{clean_s}"
-
+    specs, trough_line = builder(ctx)
     active_cid = extract_active_char_id(state)
     if active_cid is not None:
         for sp in specs:
             sp.setdefault("char_id", active_cid)
-
     return specs, trough_line
 
 
@@ -1789,13 +1914,12 @@ class PredictiveViewState:
 
 # ── 跨端游戏内「实时跟拍 HUD 胶囊」状态共享与角标构造器 ──
 
-_LIVE_SCAN_HUD_CACHE: dict[str, tuple[float, int, Optional[dict]]] = {}
+_LIVE_SCAN_HUD_CACHE: dict[str, tuple[int, int, Optional[dict]]] = {}
 
 
 def get_live_scan_hud_state_path() -> str:
-    """返回跨进程/跨入口共享的游戏内跟拍 HUD 状态文件路径（纯本地只读状态文件）。"""
-    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(repo_root, "data", "live_scan_hud_state.json")
+    """返回跨进程/跨入口共享的游戏内跟拍 HUD 状态文件路径（纯本地只读状态文件，兼容冻结态与源码态）。"""
+    return os.path.join(storage_io.get_base_dir(), "data", "live_scan_hud_state.json")
 
 
 def publish_live_scan_hud_state(
@@ -1817,11 +1941,7 @@ def publish_live_scan_hud_state(
     payload["updated_at"] = round(now, 3)
     payload["expires_at"] = round(now + ttl, 3)
     try:
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        tmp = f"{target}.{os.getpid()}.tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False)
-        os.replace(tmp, target)
+        storage_io.atomic_write_json(target, payload, indent=None, ensure_ascii=False)
     except Exception:
         pass
 
@@ -1830,8 +1950,9 @@ def clear_live_scan_hud_state(path: Optional[str] = None) -> None:
     """立即清除游戏内跟拍 HUD 胶囊状态。"""
     target = path or get_live_scan_hud_state_path()
     try:
-        if os.path.exists(target):
-            os.remove(target)
+        with storage_io.path_lock(target):
+            if os.path.exists(target):
+                os.remove(target)
     except Exception:
         pass
     _LIVE_SCAN_HUD_CACHE.pop(target, None)
@@ -1851,16 +1972,17 @@ def read_active_live_scan_hud_state(
         return None
     cached = _LIVE_SCAN_HUD_CACHE.get(target)
     data: Optional[dict]
-    if cached is not None and cached[0] == st.st_mtime and cached[1] == st.st_size:
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
         data = cached[2]
     else:
         try:
-            with open(target, "r", encoding="utf-8") as f:
-                raw = json.load(f)
+            with storage_io.path_lock(target):
+                with open(target, "r", encoding="utf-8") as f:
+                    raw = json.load(f)
             data = raw if isinstance(raw, dict) else None
         except Exception:
             data = None
-        _LIVE_SCAN_HUD_CACHE[target] = (st.st_mtime, st.st_size, data)
+        _LIVE_SCAN_HUD_CACHE[target] = (st.st_mtime_ns, st.st_size, data)
     if not isinstance(data, dict):
         return None
     expires_at = float(data.get("expires_at") or 0.0)
@@ -1904,6 +2026,24 @@ def build_live_scan_badge_specs(scan_state: Optional[dict]) -> list[dict]:
     active = bool(scan_state.get("active"))
     phase = str(scan_state.get("phase_state") or ("scanning" if active else "done"))
 
+    if kind == "rainbow_capture":
+        msg = str(scan_state.get("message") or "").strip()
+        if not msg:
+            return []
+        is_enrich = bool(scan_state.get("is_detail_enrich"))
+        left = "词条补全" if is_enrich else "出彩入库"
+        clean_msg = msg.lstrip("✨ ").strip()
+        right = f"<span foreground='#0f766e' weight='bold'>{html.escape(clean_msg)}</span>"
+        return [{
+            "rx": 0.500,
+            "ry": 0.056,
+            "anchor": "center",
+            "style": "shop",
+            "left": left,
+            "right": right,
+            "live_scan": True,
+        }]
+
     if kind == "equip":
         ssr_cnt = int(scan_state.get("ssr_count") or 0)
         new_cnt = int(scan_state.get("new_count") or 0)
@@ -1936,23 +2076,28 @@ def build_live_scan_badge_specs(scan_state: Optional[dict]) -> list[dict]:
             "live_scan": True,
         }]
 
-    # 默认：笔记跟拍（只录彩+红，新手首屏顺手收金）
+    # 笔记跟拍（按用户选择的品阶下限 min_rank: 7=仅彩 / 6=彩+红 / 5=彩+红+金）
     rainbow = int(scan_state.get("rainbow_count") or 0)
     red = int(scan_state.get("red_count") or 0)
     gold = int(scan_state.get("gold_count") or 0)
+    min_rank = int(scan_state.get("min_rank") or 6)
+    if min_rank not in (5, 6, 7):
+        min_rank = 6
     total = int(scan_state.get("total_cards") or (rainbow + red + gold))
     broken = bool(scan_state.get("continuity_broken"))
     mixed = bool(scan_state.get("mixed_order_detected"))
     active_view = str(scan_state.get("active_view") or "")
     three_lights = scan_state.get("three_lights") or {}
 
-    tier_bits = [
-        f"<span foreground='#d97706' weight='bold'>彩{rainbow}</span>",
-        f"<span foreground='#dc2626' weight='bold'>红{red}</span>",
-    ]
-    if gold > 0:
+    tier_bits = [f"<span foreground='#d97706' weight='bold'>彩{rainbow}</span>"]
+    if min_rank <= 6 or red > 0:
+        tier_bits.append(f"<span foreground='#dc2626' weight='bold'>红{red}</span>")
+    if min_rank <= 5 or gold > 0:
         tier_bits.append(f"<span foreground='#b45309'>金{gold}</span>")
     tier_mk = " · ".join(tier_bits)
+
+    mode_left = "跟拍仅彩" if min_rank >= 7 else ("彩红金" if min_rank <= 5 else "跟拍彩红")
+    cutoff_name = "红卡" if min_rank >= 7 else ("紫卡" if min_rank <= 5 else "金卡")
 
     lights_mk = ""
     if active_view == "formation_train_note_select_view":
@@ -1983,16 +2128,16 @@ def build_live_scan_badge_specs(scan_state: Optional[dict]) -> list[dict]:
         )
     elif total == 0:
         style = "unknown"
-        left = "跟拍彩红"
+        left = mode_left
         right = (
             "<span foreground='#1e3a5f' weight='bold'>先点【品质降序】</span>  "
-            "<span foreground='#435370'>往下滑到露出金卡即自动停</span>"
+            f"<span foreground='#435370'>往下滑到露出{cutoff_name}即自动停</span>"
         )
     else:
         style = "second"
-        left = "跟拍彩红"
+        left = mode_left
         ok_tag = "<span foreground='#0f766e' weight='bold'>✓衔接正常</span>"
-        tip = "切下栏或露金卡停" if active_view == "formation_train_note_select_view" else "露金卡自动停"
+        tip = f"切下栏或露{cutoff_name}停" if active_view == "formation_train_note_select_view" else f"露{cutoff_name}自动停"
         right = f"{tier_mk}  {ok_tag}{lights_mk}  <span foreground='#6c7d9c'>{tip}</span>"
 
     return [{

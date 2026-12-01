@@ -28,19 +28,29 @@ import traceback
 from typing import Iterable
 
 # 显式引入所有业务模块会用到的标准库与第三方核心依赖，确保 PyInstaller 稳定打入 _internal/
+import atexit  # noqa: F401
 import base64  # noqa: F401
+import collections  # noqa: F401
 import concurrent.futures  # noqa: F401
+import contextlib  # noqa: F401
 import copy  # noqa: F401
+import ctypes.wintypes  # noqa: F401
+import dataclasses  # noqa: F401
+import datetime  # noqa: F401
 import difflib  # noqa: F401
+import faulthandler  # noqa: F401
 import getpass  # noqa: F401
 import glob  # noqa: F401
 import hashlib  # noqa: F401
 import hmac  # noqa: F401
 import html  # noqa: F401
+import http  # noqa: F401
+import http.client  # noqa: F401
 import http.server  # noqa: F401
 import io  # noqa: F401
 import math  # noqa: F401
 import mimetypes  # noqa: F401
+import pathlib  # noqa: F401
 import platform  # noqa: F401
 import queue  # noqa: F401
 import re  # noqa: F401
@@ -55,6 +65,7 @@ import unicodedata  # noqa: F401
 import urllib.error  # noqa: F401
 import urllib.parse  # noqa: F401
 import urllib.request  # noqa: F401
+import uuid  # noqa: F401
 import webbrowser  # noqa: F401
 import zipfile  # noqa: F401
 import zlib  # noqa: F401
@@ -77,6 +88,9 @@ IS_FROZEN = bool(getattr(sys, "frozen", False))
 
 STAGING_DIR_NAME = "_update_staging"
 BACKUP_DIR_NAME = "_update_backup"
+PENDING_VERIFY_NAME = ".pending_verify"
+ROLLBACK_STATE_FILE = "_update_rollback.json"
+DEFAULT_GITHUB_REPO = "EjuneG/HoopCoach"
 SINGLE_INSTANCE_MUTEX_NAME = "Local\\HoopCoach_SingleInstance_Mutex"
 MAIN_WINDOW_TITLE = "HoopCoach · 实时军师"
 
@@ -248,6 +262,23 @@ def acquire_single_instance_mutex(
     except Exception:
         return True, None
 
+
+def _release_single_instance_mutex() -> None:
+    """释放当前进程持有的单实例互斥锁，避免回滚重拉旧版时撞锁退出。"""
+    global _MUTEX_HANDLE
+    handle = _MUTEX_HANDLE
+    _MUTEX_HANDLE = None
+    if not IS_WINDOWS or not handle:
+        return
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = ctypes.c_int
+        k32.CloseHandle(handle)
+    except Exception:
+        pass
+
+
 # 绝对受保护的用户个人数据路径（相对 BASE_DIR，统一使用 '/' 分隔、小写比较）
 PROTECTED_REL_PATHS = (
     "config/hud_config.json",
@@ -262,6 +293,7 @@ PROTECTED_REL_PATHS = (
     "data/plans",
     "data/note_pool.json",
     "data/note_visual_cache.json",
+    "data/live_scan_hud_state.json",
     "data/equip_pool.json",
     "data/account_snapshot.json",
     "data/daily_queue.json",
@@ -340,13 +372,114 @@ def _remove_path_quiet(path: str) -> None:
         pass
 
 
+def _resolve_safe_target(base_dir: str, rel_path: str) -> str | None:
+    """校验相对路径安全且不跨越 base_dir 边界，合法则返回规范目标绝对路径。"""
+    norm = rel_path.replace("\\", "/").strip("/")
+    if not norm or norm.startswith("..") or ".." in norm.split("/") or os.path.isabs(norm):
+        return None
+    base_abs = os.path.abspath(base_dir)
+    dst_abs = os.path.abspath(os.path.join(base_abs, norm))
+    if not dst_abs.startswith(base_abs + os.sep):
+        return None
+    return dst_abs
+
+
+def has_pending_update_backup(base_dir: str) -> bool:
+    """判断是否存在等待启动验证的热更备份。"""
+    backup_dir = os.path.join(base_dir, BACKUP_DIR_NAME)
+    pending_file = os.path.join(backup_dir, PENDING_VERIFY_NAME)
+    return os.path.isdir(backup_dir) and os.path.isfile(pending_file)
+
+
+def mark_boot_verified(base_dir: str) -> bool:
+    """确认新版业务模块已成功导入并完成初始化后，清理热更待验证备份。"""
+    backup_dir = os.path.join(base_dir, BACKUP_DIR_NAME)
+    if not os.path.isdir(backup_dir):
+        return False
+    _remove_path_quiet(backup_dir)
+    return True
+
+
+def rollback_pending_update(base_dir: str, error_detail: str = "") -> tuple[bool, str]:
+    """
+    当热更后首次启动导入/初始化失败时，将 `_update_backup/` 原路还原回热更前版本，
+    删除新增文件与 `src/__pycache__`，清理 `.pending_verify` 防止无限重启循环并记录回滚状态。
+    """
+    backup_dir = os.path.join(base_dir, BACKUP_DIR_NAME)
+    pending_file = os.path.join(backup_dir, PENDING_VERIFY_NAME)
+    if not (os.path.isdir(backup_dir) and os.path.isfile(pending_file)):
+        return False, "未找到待验证的热更备份"
+
+    pending_meta: dict = {}
+    try:
+        with open(pending_file, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+        if isinstance(loaded, dict):
+            pending_meta = loaded
+    except Exception:
+        pending_meta = {}
+
+    target_version = str(pending_meta.get("target_version") or "").strip()
+    created_new = pending_meta.get("created_new")
+    removed_new = 0
+    if isinstance(created_new, list):
+        for rel in created_new:
+            if not isinstance(rel, str) or is_protected_relpath(rel):
+                continue
+            dst_abs = _resolve_safe_target(base_dir, rel)
+            if dst_abs and os.path.isfile(dst_abs):
+                _remove_path_quiet(dst_abs)
+                removed_new += 1
+
+    restored = 0
+    for root, dirs, files in os.walk(backup_dir):
+        dirs[:] = [d for d in dirs if d != "__pycache__"]
+        for fn in files:
+            src_abs = os.path.join(root, fn)
+            rel = os.path.relpath(src_abs, backup_dir).replace("\\", "/")
+            if rel == PENDING_VERIFY_NAME or is_protected_relpath(rel):
+                continue
+            dst_abs = _resolve_safe_target(base_dir, rel)
+            if not dst_abs:
+                continue
+            try:
+                os.makedirs(os.path.dirname(dst_abs), exist_ok=True)
+                shutil.copy2(src_abs, dst_abs)
+                restored += 1
+            except Exception:
+                pass
+
+    _remove_path_quiet(os.path.join(base_dir, "src", "__pycache__"))
+    _remove_path_quiet(pending_file)
+    _remove_path_quiet(backup_dir)
+
+    try:
+        rollback_state = {
+            "rolled_back": True,
+            "failed_version": target_version,
+            "restored_files": restored,
+            "removed_new_files": removed_new,
+            "rolled_back_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "error_summary": _basic_sanitize(error_detail[-600:]) if error_detail else "",
+        }
+        with open(os.path.join(base_dir, ROLLBACK_STATE_FILE), "w", encoding="utf-8") as f:
+            json.dump(rollback_state, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+    except Exception:
+        pass
+
+    ver_hint = f"（失败版本：{target_version}）" if target_version else ""
+    return True, f"新版启动异常，已自动回滚至更新前版本{ver_hint}，恢复 {restored} 个文件。"
+
+
 def apply_staged_patch_update(base_dir: str) -> tuple[bool, str]:
     """
     原子应用位于 `<base_dir>/_update_staging/payload/` 的轻量热更包：
     1. 逐文件备份被覆盖的旧文件到 `_update_backup/`；
     2. 严格跳过 `PROTECTED_REL_PATHS`，确保用户配置、游戏目录记忆与历史战绩零损失；
     3. 如更新过程中任一步失败，立即自动回滚已修改文件；
-    4. 成功后清理 `_update_staging/` 与 `src/__pycache__/`，避免旧字节码缓存污染。
+    4. 成功后清理 `_update_staging/` 与 `src/__pycache__/`，并在 `_update_backup/` 写入 `.pending_verify`，
+       待新版本成功导入并完成启动初始化后再清理备份。
     """
     staging_dir = os.path.join(base_dir, STAGING_DIR_NAME)
     ready_file = os.path.join(staging_dir, "ready.json")
@@ -372,12 +505,10 @@ def apply_staged_patch_update(base_dir: str) -> tuple[bool, str]:
 
     try:
         for rel, src_abs in _iter_payload_files(payload_dir):
-            if not rel or rel.startswith("..") or os.path.isabs(rel):
-                continue
             if is_protected_relpath(rel):
                 continue
-            dst_abs = os.path.normpath(os.path.join(base_dir, rel))
-            if not os.path.abspath(dst_abs).startswith(os.path.abspath(base_dir) + os.sep):
+            dst_abs = _resolve_safe_target(base_dir, rel)
+            if not dst_abs:
                 continue
 
             if os.path.exists(dst_abs):
@@ -394,8 +525,18 @@ def apply_staged_patch_update(base_dir: str) -> tuple[bool, str]:
         # 清理旧 .pyc 缓存，防止导入旧字节码
         _remove_path_quiet(os.path.join(base_dir, "src", "__pycache__"))
         _remove_path_quiet(staging_dir)
-        _remove_path_quiet(backup_dir)
+
         ver = str(meta.get("target_version") or "").strip()
+        pending_meta = {
+            "target_version": ver,
+            "backed_up": backed_up,
+            "created_new": created_new,
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        with open(os.path.join(backup_dir, PENDING_VERIFY_NAME), "w", encoding="utf-8") as f:
+            json.dump(pending_meta, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+
         return True, f"已成功热更新至 {ver}" if ver else "已完成热更新"
     except Exception as e:
         # 自动回滚
@@ -411,6 +552,7 @@ def apply_staged_patch_update(base_dir: str) -> tuple[bool, str]:
             except Exception:
                 pass
         _remove_path_quiet(staging_dir)
+        _remove_path_quiet(backup_dir)
         return False, f"热更新失败并已自动回滚：{e}"
 
 
@@ -436,17 +578,13 @@ def _basic_sanitize(text: str) -> str:
     return out
 
 
-def build_fatal_error_report(base_dir: str, title: str, detail: str) -> dict:
-    """构造启动致命崩溃的脱敏上报数据包（供崩溃窗与单元测试复用）。"""
-    src_dir = os.path.join(base_dir, "src")
-    for p in (base_dir, src_dir):
-        if os.path.isdir(p) and p not in sys.path:
-            sys.path.insert(0, p)
-
+def _read_app_meta(base_dir: str) -> dict:
+    """安全读取 config/app_meta.json（失败静默返回默认字典）。"""
     meta = {
         "app_name": "HoopCoach",
         "version": "unknown",
         "github_repo": "",
+        "manifest_proxy_url": "",
         "feedback_worker_url": "",
         "feedback_app_key": "",
     }
@@ -461,6 +599,79 @@ def build_fatal_error_report(base_dir: str, title: str, detail: str) -> dict:
                         meta[k] = disk[k].strip()
         except Exception:
             pass
+    return meta
+
+
+def build_latest_release_url(base_dir: str, github_repo: str = "") -> str:
+    """根据参数或 config/app_meta.json 构造 GitHub Releases 最新版下载页直链。"""
+    repo = str(github_repo or "").strip().strip("/")
+    if "/" not in repo:
+        repo = str(_read_app_meta(base_dir).get("github_repo") or "").strip().strip("/")
+    if "/" not in repo:
+        repo = DEFAULT_GITHUB_REPO
+    return f"https://github.com/{repo}/releases/latest"
+
+
+def fetch_manifest_notice(base_dir: str, timeout: float = 1.8) -> str:
+    """
+    轻量拉取 manifest_proxy_url / manifest 中的紧急公告行 `notice`。
+    严格限制短超时（<= 2.0s），任何网络或解析异常 100% 静默降级返回空串，绝不二次抛错。
+    """
+    try:
+        budget = min(2.0, max(0.2, float(timeout)))
+        deadline = time.monotonic() + budget
+        meta = _read_app_meta(base_dir)
+        proxy_url = str(meta.get("manifest_proxy_url") or "").strip()
+        repo = str(meta.get("github_repo") or "").strip().strip("/") or DEFAULT_GITHUB_REPO
+
+        urls: list[str] = []
+        if proxy_url.startswith(("https://", "http://")):
+            urls.append(proxy_url)
+        if "/" in repo:
+            gh_manifest = f"https://github.com/{repo}/releases/latest/download/manifest.json"
+            if gh_manifest not in urls:
+                urls.append(gh_manifest)
+
+        for url in urls:
+            rem = deadline - time.monotonic()
+            if rem < 0.15:
+                break
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "User-Agent": "HoopCoach-Bootstrap/1.0",
+                    "Accept": "application/json, */*",
+                    "Cache-Control": "no-cache",
+                },
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=rem) as resp:
+                    status = getattr(resp, "status", 200)
+                    if status and int(status) >= 400:
+                        continue
+                    raw = resp.read(128 * 1024)
+                parsed = json.loads(raw.decode("utf-8", errors="replace"))
+                if isinstance(parsed, dict):
+                    notice_raw = parsed.get("notice")
+                    if isinstance(notice_raw, str) and notice_raw.strip():
+                        one_line = " ".join(notice_raw.strip().splitlines()).strip()
+                        return _basic_sanitize(one_line)[:240]
+                    return ""
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return ""
+
+
+def build_fatal_error_report(base_dir: str, title: str, detail: str) -> dict:
+    """构造启动致命崩溃的脱敏上报数据包（供崩溃窗与单元测试复用）。"""
+    src_dir = os.path.join(base_dir, "src")
+    for p in (base_dir, src_dir):
+        if os.path.isdir(p) and p not in sys.path:
+            sys.path.insert(0, p)
+
+    meta = _read_app_meta(base_dir)
 
     sanitize_fn = _basic_sanitize
     diag_info = {
@@ -479,7 +690,11 @@ def build_fatal_error_report(base_dir: str, title: str, detail: str) -> dict:
 
         sanitize_fn = ir.sanitize_text
         diag_info = ir.collect_diagnostic_info({"active_view_mode": "startup", "hud_mode": "bootstrap"})
-        meta.update(ir.load_app_meta())
+        ir_meta = ir.load_app_meta()
+        if isinstance(ir_meta, dict):
+            for k, v in ir_meta.items():
+                if isinstance(v, str) and v.strip() and not str(meta.get(k) or "").strip():
+                    meta[k] = v.strip()
     except Exception:
         pass
 
@@ -497,6 +712,7 @@ def build_fatal_error_report(base_dir: str, title: str, detail: str) -> dict:
         f"程序启动阶段发生致命异常：**{clean_title}**\n\n"
         f"脱敏堆栈：\n```text\n{summary_clip}\n```"
     )
+    latest_release_url = build_latest_release_url(base_dir, meta.get("github_repo", ""))
     return {
         "category": "crash",
         "title": report_title,
@@ -506,6 +722,8 @@ def build_fatal_error_report(base_dir: str, title: str, detail: str) -> dict:
         "worker_url": meta.get("feedback_worker_url", ""),
         "app_key": meta.get("feedback_app_key", ""),
         "github_repo": meta.get("github_repo", ""),
+        "manifest_proxy_url": meta.get("manifest_proxy_url", ""),
+        "latest_release_url": latest_release_url,
         "version": meta.get("version", "unknown"),
     }
 
@@ -534,13 +752,14 @@ def _show_fatal_error(base_dir: str, title: str, detail: str) -> None:
         pass
 
     report = build_fatal_error_report(base_dir, title, detail)
+    latest_url = str(report.get("latest_release_url") or build_latest_release_url(base_dir))
 
     if tk is not None:
         try:
             root = tk.Tk()
             root.title(f"{title} — HoopCoach")
-            root.geometry("580x440")
-            root.minsize(500, 380)
+            root.geometry("680x470")
+            root.minsize(620, 400)
             root.configure(bg="#F3F8FF")
 
             top = tk.Frame(root, bg="#FFF0F3", highlightbackground="#E11D48", highlightthickness=1, padx=14, pady=10)
@@ -555,14 +774,27 @@ def _show_fatal_error(base_dir: str, title: str, detail: str) -> None:
             ).pack(fill="x")
             tk.Label(
                 top,
-                text="完整日志已写入本机 bootstrap_error.log；可一键免登发送脱敏错误报告帮助修复。",
+                text="完整日志已写入本机 bootstrap_error.log；可一键免登发送脱敏错误报告，或前往 GitHub 下载最新版覆盖修复。",
                 bg="#FFF0F3",
                 fg="#4B5E82",
                 font=("Microsoft YaHei UI", 9),
                 anchor="w",
-                wraplength=520,
+                wraplength=620,
                 justify="left",
             ).pack(fill="x", pady=(4, 0))
+
+            notice_bar = tk.Frame(root, bg="#FEF3C7", highlightbackground="#F59E0B", highlightthickness=1, padx=12, pady=6)
+            notice_lbl = tk.Label(
+                notice_bar,
+                text="",
+                bg="#FEF3C7",
+                fg="#92400E",
+                font=("Microsoft YaHei UI", 9, "bold"),
+                anchor="w",
+                wraplength=620,
+                justify="left",
+            )
+            notice_lbl.pack(fill="x")
 
             txt_wrap = tk.Frame(root, bg="#FFFFFF", highlightbackground="#C8DAF5", highlightthickness=1)
             txt_wrap.pack(fill="both", expand=True, padx=14, pady=(0, 10))
@@ -582,6 +814,31 @@ def _show_fatal_error(base_dir: str, title: str, detail: str) -> None:
 
             var_status = tk.StringVar(value=f"日志位置：{log_path}")
             submitting = [False]
+
+            def _open_latest_release() -> None:
+                try:
+                    webbrowser.open(latest_url)
+                    var_status.set(f"🌐 已在浏览器打开发布页：{latest_url}")
+                except Exception:
+                    var_status.set(f"请手动访问下载最新版：{latest_url}")
+
+            def _load_notice_async() -> None:
+                notice = fetch_manifest_notice(base_dir, timeout=1.8)
+                if not notice:
+                    return
+                try:
+                    def _apply_notice() -> None:
+                        try:
+                            notice_lbl.configure(text=f"📢 紧急公告：{notice}")
+                            notice_bar.pack(fill="x", padx=14, pady=(0, 8), before=txt_wrap)
+                        except Exception:
+                            pass
+
+                    root.after(0, _apply_notice)
+                except Exception:
+                    pass
+
+            threading.Thread(target=_load_notice_async, daemon=True).start()
 
             def _fallback_github_or_copy() -> None:
                 fallback_md = f"### {report['title']}\n\n{report['description']}\n"
@@ -678,6 +935,21 @@ def _show_fatal_error(base_dir: str, title: str, detail: str) -> None:
 
             tk.Button(
                 bar,
+                text="🌐 前往 GitHub 下载最新版",
+                command=_open_latest_release,
+                bg="#1D4ED8",
+                fg="#FFFFFF",
+                activebackground="#1E40AF",
+                activeforeground="#FFFFFF",
+                relief="flat",
+                font=("Microsoft YaHei UI", 9, "bold"),
+                padx=10,
+                pady=7,
+                cursor="hand2",
+            ).pack(side="left", padx=(0, 8))
+
+            tk.Button(
+                bar,
                 text="📂 打开日志目录",
                 command=lambda: _open_log_location(log_path, base_dir),
                 bg="#FFFFFF",
@@ -715,7 +987,7 @@ def _show_fatal_error(base_dir: str, title: str, detail: str) -> None:
                 fg="#4B5E82",
                 font=("Microsoft YaHei UI", 8),
                 anchor="w",
-                wraplength=548,
+                wraplength=640,
                 justify="left",
             ).pack(fill="x", padx=14, pady=(0, 12))
 
@@ -730,26 +1002,123 @@ def _show_fatal_error(base_dir: str, title: str, detail: str) -> None:
             root.withdraw()
             messagebox.showerror(
                 title,
-                f"{report['sanitized_detail'][:900]}\n\n完整错误日志已写入：\n{log_path}",
+                f"{report['sanitized_detail'][:900]}\n\n完整错误日志已写入：\n{log_path}\n\n下载地址：{latest_url}",
                 parent=root,
             )
             root.destroy()
             return
         except Exception:
             pass
-    sys.stderr.write(f"{title}\n{detail}\n")
+    sys.stderr.write(f"{title}\n{detail}\n下载最新版：{latest_url}\n")
 
 
 def _cleanup_stale_backup(base_dir: str) -> None:
+    """清理不含 `.pending_verify` 的陈旧残留备份目录；保留待启动验证的备份以便崩溃自动回滚。"""
     bak = os.path.join(base_dir, BACKUP_DIR_NAME)
-    if os.path.isdir(bak):
+    pending = os.path.join(bak, PENDING_VERIFY_NAME)
+    if os.path.isdir(bak) and not os.path.isfile(pending):
         _remove_path_quiet(bak)
+
+
+def _notify_rollback_and_relaunch(base_dir: str, rollback_msg: str, err_tb: str) -> None:
+    """回滚完成后记录日志、提示用户并安全重拉旧版（仅冻结态且防无限重启）。"""
+    log_path = os.path.join(base_dir, "bootstrap_error.log")
+    try:
+        with open(log_path, "w", encoding="utf-8") as f:
+            f.write(f"[AutoRollback] {rollback_msg}\n\n{err_tb}")
+    except Exception:
+        pass
+
+    if IS_FROZEN:
+        if messagebox is not None and tk is not None:
+            try:
+                root = tk.Tk()
+                root.withdraw()
+                messagebox.showwarning(
+                    "HoopCoach · 已自动回滚",
+                    f"{rollback_msg}\n\n即将自动重新启动旧版本；详细原因已保存至 bootstrap_error.log。",
+                    parent=root,
+                )
+                root.destroy()
+            except Exception:
+                pass
+        try:
+            kwargs: dict = {"cwd": base_dir, "close_fds": True}
+            if IS_WINDOWS:
+                kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0)
+            subprocess.Popen([sys.executable, "--rollback-restarted"], **kwargs)
+            return
+        except Exception:
+            pass
+
+    sys.stderr.write(f"[HoopCoach] {rollback_msg}\n{err_tb}\n")
+
+
+def launch_with_boot_guard(
+    base_dir: str,
+    rollback_restarted: bool = False,
+    launcher_fn=None,
+) -> int:
+    """
+    带启动健康检查与热更自动回滚的入口调度：
+    - 成功 `import win_launcher` 并完成初始化后调用 `mark_boot_verified(base_dir)` 清理 `_update_backup/`；
+    - 若导入或初始化阶段抛异常且存在 `_update_backup/.pending_verify`（且非回滚后二次重启），
+      自动调用 `rollback_pending_update(base_dir)` 恢复旧版、清理标记并重拉旧版；
+    - 若无待验证备份或已处于回滚重启态，则展示崩溃自救窗并返回 1。
+    """
+    verified = [False]
+
+    def _mark_verified_once() -> None:
+        if not verified[0]:
+            verified[0] = True
+            mark_boot_verified(base_dir)
+
+    try:
+        if launcher_fn is not None:
+            launcher_fn()
+            _mark_verified_once()
+        else:
+            import win_launcher
+
+            app_cls = getattr(win_launcher, "LQSNCoachDesktopApp", None)
+            orig_run = getattr(app_cls, "run", None) if app_cls is not None else None
+            if app_cls is not None and callable(orig_run):
+                def _guarded_run(self_app, *a, **kw):
+                    app_cls.run = orig_run
+                    _mark_verified_once()
+                    return orig_run(self_app, *a, **kw)
+
+                app_cls.run = _guarded_run
+                try:
+                    win_launcher.main(skip_startup_guards=True)
+                finally:
+                    if getattr(app_cls, "run", None) is _guarded_run:
+                        app_cls.run = orig_run
+            else:
+                win_launcher.main(skip_startup_guards=True)
+            _mark_verified_once()
+        return 0
+    except Exception:
+        err_tb = traceback.format_exc()
+        if not rollback_restarted and has_pending_update_backup(base_dir):
+            rb_ok, rb_msg = rollback_pending_update(base_dir, error_detail=err_tb)
+            if rb_ok:
+                _release_single_instance_mutex()
+                _notify_rollback_and_relaunch(base_dir, rb_msg, err_tb)
+                return 0
+        _show_fatal_error(
+            base_dir,
+            "HoopCoach 启动失败",
+            err_tb,
+        )
+        return 1
 
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--apply-staged-update", action="store_true")
     parser.add_argument("--wait-pid", type=int, default=0)
+    parser.add_argument("--rollback-restarted", action="store_true")
     args, _unknown = parser.parse_known_args(argv)
 
     base_dir = get_base_dir()
@@ -764,9 +1133,9 @@ def main(argv: list[str] | None = None) -> None:
         # 压缩包内直跑防呆（仅正常启动时检测，避免误伤热更重启）
         if warn_if_archive_temp_run(base_dir):
             sys.exit(0)
-        # 若存在上次遗留的就绪热更包（仅在冻结态安全应用，不触碰源码开发仓）
+        # 若存在上次遗留的就绪热更包（仅在冻结态且非回滚重启时安全应用）
         ready_file = os.path.join(base_dir, STAGING_DIR_NAME, "ready.json")
-        if IS_FROZEN and os.path.isfile(ready_file):
+        if IS_FROZEN and not args.rollback_restarted and os.path.isfile(ready_file):
             apply_staged_patch_update(base_dir)
         else:
             _cleanup_stale_backup(base_dir)
@@ -781,17 +1150,9 @@ def main(argv: list[str] | None = None) -> None:
         if os.path.isdir(p) and p not in sys.path:
             sys.path.insert(0, p)
 
-    try:
-        import win_launcher
-
-        win_launcher.main(skip_startup_guards=True)
-    except Exception:
-        _show_fatal_error(
-            base_dir,
-            "HoopCoach 启动失败",
-            traceback.format_exc(),
-        )
-        sys.exit(1)
+    rc = launch_with_boot_guard(base_dir, rollback_restarted=bool(args.rollback_restarted))
+    if rc != 0:
+        sys.exit(rc)
 
 
 if __name__ == "__main__":

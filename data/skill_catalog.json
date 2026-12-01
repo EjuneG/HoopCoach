@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "updated_at": "2026-12-01T03:38:48+08:00",
+  "updated_at": "2026-12-01T19:27:17+08:00",
   "notes": "《篮球少女：飞跃巅峰》全量技能真值库（同步自 hoopgirls.live/data/skills.json 并关联 characters.json）。包含普通技/动作蓝卡/高级金技/红色进化彩技/角色固有与专属被动，附带上下位覆盖链、职责位置偏好与双维进攻触发域。",
   "skills": {
     "200101": {
@@ -1721,8 +1721,7 @@
       "skill_group": 210036,
       "replaced_by_skill_ids": [
         210039
-      ],
-      "preferred_style": "速度"
+      ]
     },
     "210037": {
       "skill_id": 210037,
@@ -1739,8 +1738,7 @@
       "skill_group": 210037,
       "replaced_by_skill_ids": [
         210040
-      ],
-      "preferred_style": "力量"
+      ]
     },
     "210038": {
       "skill_id": 210038,
@@ -1757,8 +1755,7 @@
       "skill_group": 210038,
       "replaced_by_skill_ids": [
         210041
-      ],
-      "preferred_style": "技巧"
+      ]
     },
     "210039": {
       "skill_id": 210039,
@@ -1776,8 +1773,7 @@
       "replaces_skill_ids": [
         210036
       ],
-      "net_score_delta_on_upgrade": 25,
-      "preferred_style": "速度"
+      "net_score_delta_on_upgrade": 25
     },
     "210040": {
       "skill_id": 210040,
@@ -1795,8 +1791,7 @@
       "replaces_skill_ids": [
         210037
       ],
-      "net_score_delta_on_upgrade": 25,
-      "preferred_style": "力量"
+      "net_score_delta_on_upgrade": 25
     },
     "210041": {
       "skill_id": 210041,
@@ -1814,8 +1809,7 @@
       "replaces_skill_ids": [
         210038
       ],
-      "net_score_delta_on_upgrade": 25,
-      "preferred_style": "技巧"
+      "net_score_delta_on_upgrade": 25
     },
     "210042": {
       "skill_id": 210042,
@@ -4801,8 +4795,7 @@
       "skill_group": 210216,
       "replaced_by_skill_ids": [
         210219
-      ],
-      "preferred_style": "速度"
+      ]
     },
     "210217": {
       "skill_id": 210217,
@@ -4819,8 +4812,7 @@
       "skill_group": 210217,
       "replaced_by_skill_ids": [
         210220
-      ],
-      "preferred_style": "力量"
+      ]
     },
     "210218": {
       "skill_id": 210218,
@@ -4837,8 +4829,7 @@
       "skill_group": 210218,
       "replaced_by_skill_ids": [
         210221
-      ],
-      "preferred_style": "技巧"
+      ]
     },
     "210219": {
       "skill_id": 210219,
@@ -4856,8 +4847,7 @@
       "replaces_skill_ids": [
         210216
       ],
-      "net_score_delta_on_upgrade": 25,
-      "preferred_style": "速度"
+      "net_score_delta_on_upgrade": 25
     },
     "210220": {
       "skill_id": 210220,
@@ -4875,8 +4865,7 @@
       "replaces_skill_ids": [
         210217
       ],
-      "net_score_delta_on_upgrade": 25,
-      "preferred_style": "力量"
+      "net_score_delta_on_upgrade": 25
     },
     "210221": {
       "skill_id": 210221,
@@ -4894,8 +4883,7 @@
       "replaces_skill_ids": [
         210218
       ],
-      "net_score_delta_on_upgrade": 25,
-      "preferred_style": "技巧"
+      "net_score_delta_on_upgrade": 25
     },
     "210222": {
       "skill_id": 210222,
@@ -6706,8 +6694,7 @@
       "skill_group": 210311,
       "replaced_by_skill_ids": [
         210350
-      ],
-      "preferred_style": "速度"
+      ]
     },
     "210312": {
       "skill_id": 210312,
@@ -6724,8 +6711,7 @@
       "skill_group": 210312,
       "replaced_by_skill_ids": [
         210351
-      ],
-      "preferred_style": "力量"
+      ]
     },
     "210313": {
       "skill_id": 210313,
@@ -6742,8 +6728,7 @@
       "skill_group": 210313,
       "replaced_by_skill_ids": [
         210352
-      ],
-      "preferred_style": "技巧"
+      ]
     },
     "210314": {
       "skill_id": 210314,
@@ -7463,8 +7448,7 @@
       "replaces_skill_ids": [
         210311
       ],
-      "net_score_delta_on_upgrade": 25,
-      "preferred_style": "速度"
+      "net_score_delta_on_upgrade": 25
     },
     "210351": {
       "skill_id": 210351,
@@ -7482,8 +7466,7 @@
       "replaces_skill_ids": [
         210312
       ],
-      "net_score_delta_on_upgrade": 25,
-      "preferred_style": "力量"
+      "net_score_delta_on_upgrade": 25
     },
     "210352": {
       "skill_id": 210352,
@@ -7501,8 +7484,7 @@
       "replaces_skill_ids": [
         210313
       ],
-      "net_score_delta_on_upgrade": 25,
-      "preferred_style": "技巧"
+      "net_score_delta_on_upgrade": 25
     },
     "210353": {
       "skill_id": 210353,
@@ -12637,7 +12619,6 @@
         2017002
       ],
       "owner_char_id": 1017,
-      "preferred_style": "速度",
       "preferred_attrs": [
         "防守",
         "弹跳"
@@ -12659,7 +12640,6 @@
       ],
       "net_score_delta_on_upgrade": 0,
       "owner_char_id": 1017,
-      "preferred_style": "速度",
       "preferred_attrs": [
         "防守",
         "弹跳"

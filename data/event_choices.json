@@ -26,7 +26,7 @@
     "name": "器材加成-70熟练度",
     "branches": {
       "1": {
-        "count": 88,
+        "count": 90,
         "effect_id": 41004181,
         "ps": 40,
         "coins": 0,
@@ -45,7 +45,7 @@
         "random_max_prop": 80
       },
       "3": {
-        "count": 39,
+        "count": 41,
         "effect_id": 41004183,
         "ps": 0,
         "coins": 40,
@@ -59,7 +59,7 @@
     "name": "器材加成-100熟练度",
     "branches": {
       "1": {
-        "count": 85,
+        "count": 88,
         "effect_id": 41004184,
         "ps": 70,
         "coins": 0,
@@ -68,7 +68,7 @@
         "label": "选项1(超大幅回体⚡+70)"
       },
       "2": {
-        "count": 15,
+        "count": 16,
         "effect_id": 41004185,
         "ps": 0,
         "coins": 0,
@@ -166,7 +166,7 @@
     "name": "闪堂加练事件",
     "branches": {
       "1": {
-        "count": 8,
+        "count": 9,
         "effect_id": 392,
         "ps": 10,
         "coins": 0,
@@ -175,7 +175,7 @@
         "label": "选项1(婉拒加练·⚡精力+10)"
       },
       "2": {
-        "count": 1,
+        "count": 2,
         "effect_id": 439,
         "ps": 0,
         "coins": 0,
@@ -191,7 +191,7 @@
     "name": "皆川加练事件",
     "branches": {
       "1": {
-        "count": 2,
+        "count": 3,
         "effect_id": 392,
         "ps": 10,
         "coins": 0,
@@ -577,7 +577,7 @@
     "name": "与路人的闲聊",
     "branches": {
       "1": {
-        "count": 30,
+        "count": 31,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -677,7 +677,7 @@
     "name": "免费会员",
     "branches": {
       "1": {
-        "count": 31,
+        "count": 32,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -686,7 +686,7 @@
         "label": "选项1(上/左·稳回精力)"
       },
       "2": {
-        "count": 4,
+        "count": 5,
         "effect_id": 7128,
         "ps": 0,
         "coins": 0,
@@ -751,7 +751,7 @@
     "name": "广播站支持",
     "branches": {
       "1": {
-        "count": 31,
+        "count": 32,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -900,7 +900,7 @@
     "name": "柠檬攻击",
     "branches": {
       "1": {
-        "count": 45,
+        "count": 46,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -974,7 +974,7 @@
     "name": "智械危机",
     "branches": {
       "1": {
-        "count": 22,
+        "count": 23,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1023,7 +1023,7 @@
     "name": "理事长的神秘理疗",
     "branches": {
       "1": {
-        "count": 76,
+        "count": 78,
         "effect_id": 401,
         "ps": 10,
         "coins": 0,
@@ -1044,7 +1044,7 @@
         "label": "选项2(🎲50%随机1项+30/50%⚡-10)"
       },
       "3": {
-        "count": 25,
+        "count": 26,
         "effect_id": 405,
         "ps": 0,
         "coins": 0,
@@ -1074,7 +1074,7 @@
     "name": "模拟器,启动！",
     "branches": {
       "1": {
-        "count": 16,
+        "count": 19,
         "effect_id": 1,
         "ps": 0,
         "coins": 0,
@@ -1151,7 +1151,7 @@
     "name": "海边的波子汽水",
     "branches": {
       "1": {
-        "count": 27,
+        "count": 29,
         "effect_id": null,
         "ps": 60,
         "coins": 0,
@@ -1180,7 +1180,7 @@
         "max_props": {}
       },
       "2": {
-        "count": 2,
+        "count": 4,
         "effect_id": 118,
         "ps": 0,
         "coins": 0,
@@ -1195,7 +1195,7 @@
     "name": "记者来访",
     "branches": {
       "1": {
-        "count": 41,
+        "count": 43,
         "effect_id": 614,
         "ps": 0,
         "coins": 0,
@@ -1206,8 +1206,8 @@
         "label": "选项1(稳拿💪体能+10)"
       },
       "2": {
-        "count": 65,
-        "effect_id": 615,
+        "count": 66,
+        "effect_id": 616,
         "ps": 0,
         "coins": 0,
         "props": {
@@ -1350,7 +1350,7 @@
     "name": "惊人的速度",
     "branches": {
       "1": {
-        "count": 21,
+        "count": 22,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1535,7 +1535,7 @@
     "name": "提桶开干？",
     "branches": {
       "1": {
-        "count": 7,
+        "count": 8,
         "effect_id": null,
         "ps": 0,
         "coins": 0,
@@ -1586,7 +1586,7 @@
     "name": "脱落的篮网",
     "branches": {
       "1": {
-        "count": 7,
+        "count": 8,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1609,7 +1609,7 @@
     "name": "训练计划是",
     "branches": {
       "1": {
-        "count": 14,
+        "count": 16,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1622,7 +1622,7 @@
     "name": "平台变更",
     "branches": {
       "1": {
-        "count": 20,
+        "count": 21,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1645,7 +1645,7 @@
     "name": "成绩提升！",
     "branches": {
       "1": {
-        "count": 7,
+        "count": 8,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1681,7 +1681,7 @@
     "name": "错配的Bgm",
     "branches": {
       "1": {
-        "count": 12,
+        "count": 14,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1689,7 +1689,7 @@
         "max_props": {}
       },
       "2": {
-        "count": 5,
+        "count": 6,
         "effect_id": 7205,
         "ps": 0,
         "coins": 0,
@@ -1704,7 +1704,7 @@
     "name": "心理辅导",
     "branches": {
       "1": {
-        "count": 7,
+        "count": 9,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1727,7 +1727,7 @@
     "name": "优质水果",
     "branches": {
       "1": {
-        "count": 7,
+        "count": 9,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1763,7 +1763,7 @@
     "name": "网购失误",
     "branches": {
       "1": {
-        "count": 11,
+        "count": 12,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1786,7 +1786,7 @@
     "name": "素材储备",
     "branches": {
       "1": {
-        "count": 4,
+        "count": 5,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1799,7 +1799,7 @@
     "name": "钥匙遗失",
     "branches": {
       "1": {
-        "count": 12,
+        "count": 14,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1822,7 +1822,7 @@
     "name": "篮球事故",
     "branches": {
       "1": {
-        "count": 13,
+        "count": 15,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1845,7 +1845,7 @@
     "name": "死神之名",
     "branches": {
       "1": {
-        "count": 13,
+        "count": 15,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1858,7 +1858,7 @@
     "name": "合宿延长",
     "branches": {
       "1": {
-        "count": 12,
+        "count": 13,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -2030,6 +2030,16 @@
         "coins": 0,
         "props": {},
         "max_props": {}
+      },
+      "2": {
+        "count": 1,
+        "effect_id": 7184,
+        "ps": 0,
+        "coins": 0,
+        "props": {},
+        "max_props": {
+          "104": 30
+        }
       }
     }
   },
@@ -2047,7 +2057,7 @@
         "max_props": {}
       },
       "1": {
-        "count": 2,
+        "count": 3,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -2110,7 +2120,7 @@
     "name": "追寻踪迹",
     "branches": {
       "1": {
-        "count": 1,
+        "count": 3,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,

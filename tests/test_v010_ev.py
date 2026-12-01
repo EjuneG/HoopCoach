@@ -170,16 +170,16 @@ class TestV010EVCore(unittest.TestCase):
         self.assertLessEqual(w["supactor_rainbow_bonus"], 3.0)
         self.assertLessEqual(w["supactor_gold_bonus"], 1.5)
 
-        # 单调性检验：同等 rem_after 下，cur_t=0..91 严格不减，杜绝 cur_t=65 > cur_t=91 倒挂，且区间合理（前期有存在感、峰值<=45 EV）
+        # v0.14.2 实机校准检验：415 训实证 70~99 熟金爆已拿走彩爆 ~62% 净增（Δ_rb=56 / Δ_gd=35），
+        # 故白圈区 (0..65) 冲 70 门槛价值显著高于金爆区 (78..91) 金升彩边际，且单张白圈期权峰值合理收敛 (<=32 EV)
         for rem in (28, 24, 18, 12, 6):
-            evs = [lc.calc_equip_trammel_option_ev(ct, 13, rem, w)["ev"] for ct in (0, 13, 26, 39, 52, 65, 78, 91)]
-            for i in range(len(evs) - 1):
-                self.assertLessEqual(
-                    evs[i], evs[i + 1],
-                    f"rem={rem} 处发生单调性倒挂: {list(zip((0,13,26,39,52,65,78,91), evs))}",
-                )
-            self.assertLessEqual(max(evs), 45.0, f"单张白圈期权不应虚高超过 45 EV: {evs}")
-        # 前期开局 rem=28 时，0 熟暴击卡应回弹至合理起步区间 (>=12 EV)，避免被 0.95 折现误杀
+            evs = {ct: lc.calc_equip_trammel_option_ev(ct, 13, rem, w)["ev"] for ct in (0, 13, 26, 39, 52, 65, 78, 91)}
+            self.assertLessEqual(max(evs.values()), 32.0, f"rem={rem} 单张白圈期权不应虚高超过 32 EV: {evs}")
+            # 65熟(跨70进金爆) 应显著高于 78/91熟(已在金爆区仅冲100)
+            self.assertGreater(evs[65], evs[78], f"rem={rem} 65熟跨70金爆应高于78熟: {evs}")
+            self.assertGreater(evs[65], evs[91], f"rem={rem} 65熟跨70金爆应高于91熟: {evs}")
+            self.assertLessEqual(evs[91], 16.0, f"rem={rem} 91熟金升彩边际不应虚高: {evs}")
+        # 前期开局 rem=28 时，0 熟暴击卡保持合理起步存在感 (>=12 EV)
         ev_early_0 = lc.calc_equip_trammel_option_ev(0, 13, 28, w)["ev"]
         self.assertGreaterEqual(ev_early_0, 12.0)
 
@@ -487,13 +487,13 @@ class TestV010EVCore(unittest.TestCase):
         self.assertIn("⚠️倍率溢出", sc1["hud_tags"])
 
     # ------------------------------------------------------------------
-    # 11. 望月体力线前置买药提醒（无需进商店 / 0% 失败率也亮灯）
+    # 11. 望月体力线前置买药提醒（无需进商店 / 0% 失败率且不破 120 金底仓时亮灯）
     # ------------------------------------------------------------------
     def test_11_wangyue_ps_threshold_shop_alert_without_entering_shop(self):
-        st = _make_base_state(exp_round=17, round_no=11, ps=58, gold=120)
+        st = _make_base_state(exp_round=17, round_no=11, ps=58, gold=150)
         st["main_char_id"] = 1046
         st["teammate_char_ids"] = [1007, 1012, 1013, 1030]
-        # 望月 Lv3 -> 60体线；当前 58 体已跌破但训练 0% 失败率
+        # 望月 Lv3 -> 60体线；当前 58 体已跌破但训练 0% 失败率，且买完 30 金药仍保 120 金底仓
         st["char_talents"] = {1012: {101201: 3}}
         st["store_items"] = [{"id": 1001, "num": 1, "price": 30}]
         cmd_ok = _make_cmd(2, {102: 38, 106: 14}, mate_ids=[1007], mate_count=1, fail_rate=0, ps=-20)
@@ -505,6 +505,13 @@ class TestV010EVCore(unittest.TestCase):
         self.assertTrue(any("保望月" in line for line in hud_tips), f"HUD 未提示保望月买药: {hud_tips}")
         shop_tip = lc.format_weekday_shop_tip(st, scored_cmds=scored, strategy=self.strategy)
         self.assertIn("望月", shop_tip)
+
+        # 若仅有 120 金且未买 #82 彩蛋笔记、0% 失败率，则优先保 120 金底仓；买过 #82 后立刻解除底仓恢复提示
+        st_120 = lc.clone_state_snapshot(st)
+        st_120["gold"] = 120
+        self.assertEqual(lc.extract_weekday_shop_badge(st_120, scored), "")
+        st_120["note_egg_bought"] = True
+        self.assertIn("保望月", lc.extract_weekday_shop_badge(st_120, scored))
 
     # ------------------------------------------------------------------
     # 12. 望月无药烂回合提前休息 vs 有药不乱休 vs 好回合不乱休
@@ -562,13 +569,13 @@ class TestV010EVCore(unittest.TestCase):
         self.assertLess(ev26, ev27, f"紫档随机2件(26)不应高于金档全队(27): {ev26} vs {ev27}")
 
     # ------------------------------------------------------------------
-    # 14. 独立右上角商店微窗在 ycjm01/ycjm02 常驻 + 望月本训后破线外显 + 顶栏解耦防覆盖
+    # 14. 独立右上角商店微窗在 ycjm01/ycjm02 常驻 + 望月精准破线才提醒(严禁早一回合催买药) + 顶栏解耦
     # ------------------------------------------------------------------
-    def test_14_independent_shop_hud_ycjm02_and_wangyue_prebreak(self):
+    def test_14_independent_shop_hud_ycjm02_and_wangyue_exact_threshold(self):
         import hud_badges as hb
 
-        # 场景 A：望月 60 体线，当前 66 体（尚未破线，但本训 -20 体后下训将跌破 60 体，且下训无免费回体）
-        st = _make_base_state(exp_round=17, round_no=11, ps=66, gold=140)
+        # 场景 A：望月 Lv3 (60体线)，当前 66 体（尚未破线，虽本训 -20 后将跌破，但本回合被动生效中且 0% 失败率 -> 绝不早一回合催买药）
+        st = _make_base_state(exp_round=17, round_no=11, ps=66, gold=180)
         st["main_char_id"] = 1046
         st["teammate_char_ids"] = [1007, 1012, 1013, 1030]
         st["char_talents"] = {1012: {101201: 3}}
@@ -579,55 +586,51 @@ class TestV010EVCore(unittest.TestCase):
         cmd_ok = _make_cmd(2, {102: 38, 106: 14}, mate_ids=[1007], mate_count=1, fail_rate=0, ps=-20)
         scored = lc.score_training_turn(st, [cmd_ok], self.strategy)
 
-        # 1) 不点进商店，badge 与 hud_tips 均应直接给出「保下训望月」提醒
-        badge_txt = lc.extract_weekday_shop_badge(st, scored)
-        self.assertIn("保下训望月", badge_txt)
-        hud_tips = lc.format_weekday_hud_tips(st, scored, include_shop=True)
-        self.assertTrue(any("防破望月" in t for t in hud_tips), f"外部 HUD 漏掉本训后破线提醒: {hud_tips}")
+        # 1) 未破线时绝不提前一回合催买药
+        self.assertEqual(lc.extract_weekday_shop_badge(st, scored), "")
+        self.assertFalse(any("精力饮料" in t for t in lc.format_weekday_hud_tips(st, scored, include_shop=True)))
+        self.assertNotIn("精力饮料", lc.format_weekday_shop_tip(st, scored_cmds=scored, strategy=self.strategy))
 
-        # 2) ycjm02 训练界面必须出现独立薄荷绿商店微窗（位于右上角 ry=0.118，不与按钮冲突），且顶栏干净保留 Buff/哨子
-        specs_02, trough_02 = hb.build_badges_for_mode("ycjm02", st, last_turn_scored=scored)
-        shop_specs_02 = [sp for sp in specs_02 if sp.get("style") == "shop"]
-        self.assertEqual(len(shop_specs_02), 1, f"ycjm02 缺少独立商店提示微窗: {specs_02}")
-        self.assertIn("保下训望月", shop_specs_02[0]["right"])
-        self.assertLess(shop_specs_02[0]["ry"], 0.16, "ycjm02 商店微窗应位于右上角留白区，避免与1号训练按钮重叠")
-        self.assertNotIn("保下训望月", trough_02, "已有独立商店微窗时，顶栏第4槽应与商店提示解耦")
-
-        # 3) 若回退单行顶栏模式（include_shop=True），望月「先买」关键字也不得被哨子70回体前瞻覆盖
+        # 2) 当真正跌破 60 体线（ps=56 < 60）且买完不破 120 金底仓时，ycjm02 独立商店微窗立刻精准亮灯且顶栏解耦
         st_below = lc.clone_state_snapshot(st)
         st_below["ps"] = 56
+        scored_below = lc.score_training_turn(st_below, [cmd_ok], self.strategy)
+        badge_below = lc.extract_weekday_shop_badge(st_below, scored_below)
+        self.assertIn("保望月60体", badge_below)
+        specs_02, trough_02 = hb.build_badges_for_mode("ycjm02", st_below, last_turn_scored=scored_below)
+        shop_specs_02 = [sp for sp in specs_02 if sp.get("style") == "shop"]
+        self.assertEqual(len(shop_specs_02), 1, f"ycjm02 缺少独立商店提示微窗: {specs_02}")
+        self.assertIn("保望月60体", shop_specs_02[0]["right"])
+        self.assertLess(shop_specs_02[0]["ry"], 0.16, "ycjm02 商店微窗应位于右上角留白区，避免与1号训练按钮重叠")
+        self.assertNotIn("保望月60体", trough_02, "已有独立商店微窗时，顶栏第4槽应与商店提示解耦")
+
+        # 3) 若回退单行顶栏模式（include_shop=True），望月「先买」关键字也不得被哨子70回体前瞻覆盖
         st_below["supactor_trammel"] = {11004: 75}
-        trough_fallback = hb.build_weekday_trough_line(st_below, scored, include_shop=True)
+        trough_fallback = hb.build_weekday_trough_line(st_below, scored_below, include_shop=True)
         self.assertIn("保望月", trough_fallback, f"单行顶栏兜底模式望月买药被覆盖: {trough_fallback}")
 
-        # 4) 复现周五 (ER=5, day_idx=4) ps=68、望月55体线、最优训练 -28体 (训完仅剩40体)，外部商店微窗必须主动提示买药
-        st_fri = _make_base_state(exp_round=5, round_no=5, ps=68, gold=200)
-        st_fri["main_char_id"] = 1007
-        st_fri["teammate_char_ids"] = [1046, 1012, 1013, 1030]
-        st_fri["char_talents"] = {1012: {101201: 7}}  # 望月 55 体线
-        st_fri["store_items"] = [
-            {"id": 1002, "num": 2, "price": 50},
-            {"id": 1201, "num": 1, "price": 60},
-        ]
-        cmd_fri = _make_cmd(4, {104: 42, 102: 12}, mate_ids=[1046], mate_count=1, fail_rate=0, ps=-28)
-        scored_fri = lc.score_training_turn(st_fri, [cmd_fri], self.strategy)
-        badge_fri = lc.extract_weekday_shop_badge(st_fri, scored_fri)
-        self.assertIn("保下训望月", badge_fri, f"周五训完剩40体未提示保望月买药: {badge_fri}")
+        # 4) 复现实机 58 体现场：望月 Lv7 (55体线) 当前 58 体、0% 失败率 -> 严禁提前一回合提示买精力药；跌至 54 体时立刻提醒
+        st_58 = _make_base_state(exp_round=5, round_no=5, ps=58, gold=200)
+        st_58["main_char_id"] = 1007
+        st_58["teammate_char_ids"] = [1046, 1012, 1013, 1030]
+        st_58["char_talents"] = {1012: {101201: 7}}  # 望月 55 体线
+        st_58["store_items"] = [{"id": 1001, "num": 2, "price": 30}]
+        cmd_58 = _make_cmd(4, {104: 42, 102: 12}, mate_ids=[1046], mate_count=1, fail_rate=0, ps=-18)
+        scored_58 = lc.score_training_turn(st_58, [cmd_58], self.strategy)
+        self.assertEqual(lc.extract_weekday_shop_badge(st_58, scored_58), "", "58体>=望月55体线且0%失败率时不得早一回合催买药")
+        self.assertNotIn("精力饮料", lc.format_weekday_shop_tip(st_58, scored_cmds=scored_58, strategy=self.strategy))
 
-        # 5) 复现第5周周五 (ER=33) 百目鬼+望月阵容：下周一R36许愿+40体在周六加训之后，不可阻断周五买药保周六加训望月被动
+        st_54 = lc.clone_state_snapshot(st_58)
+        st_54["ps"] = 54
+        scored_54 = lc.score_training_turn(st_54, [cmd_58], self.strategy)
+        self.assertIn("保望月55体", lc.extract_weekday_shop_badge(st_54, scored_54))
+
+        # 5) 第5周周五 (ER=33) 百目鬼+望月：weekday_next_turn_heal 保持 0（R36许愿在周六加训之后）
         st_er33 = _make_base_state(exp_round=33, round_no=26, ps=76, gold=180)
         st_er33["main_char_id"] = 1013  # 百目鬼
         st_er33["teammate_char_ids"] = [1046, 1012, 1007, 1030]
-        st_er33["char_talents"] = {1012: {101201: 7}}  # 望月 55 体线
-        st_er33["store_items"] = [
-            {"id": 1001, "num": 1, "price": 30},
-            {"id": 1162, "num": 1, "price": 40},
-        ]
-        cmd_er33 = _make_cmd(4, {104: 48, 102: 14}, mate_ids=[1046], mate_count=1, fail_rate=0, ps=-32)
-        scored_er33 = lc.score_training_turn(st_er33, [cmd_er33], self.strategy)
+        st_er33["char_talents"] = {1012: {101201: 7}}
         self.assertEqual(lc.get_upcoming_schedule_context(st_er33)["weekday_next_turn_heal"], 0)
-        badge_er33 = lc.extract_weekday_shop_badge(st_er33, scored_er33)
-        self.assertIn("保下训望月", badge_er33, f"第5周周五百目鬼+望月训完剩44体未提示买药: {badge_er33}")
 
         # 6) 无必买项时，独立商店微窗仍常驻显示「商店｜暂无必买」(style="muted")
         st_idle = _make_base_state(exp_round=2, round_no=2, ps=100, gold=120)
@@ -752,8 +755,10 @@ class TestV010EVCore(unittest.TestCase):
         self.assertIn("必买特训牛奶+", badge_milk)
 
         scored_crit = [{"idx": 1, "name": "投射", "score": 110.0, "cmd": {"gold_count": 1, "rainbow_count": 0, "total_stat_gain": 60, "ps": -20, "fail_rate": 0}}]
-        eb1 = lc.eval_equip_boost_shop_advice("equip_boost_free", lc.STORE_ITEM_CATALOG[1181], 100, st_milk, scored_crit, 9, 1)
-        eb2 = lc.eval_equip_boost_shop_advice("equip_boost_free", lc.STORE_ITEM_CATALOG[1182], 130, st_milk, scored_crit, 9, 1)
+        st_eb = lc.clone_state_snapshot(st_milk)
+        st_eb["gold"] = 240  # R09 底仓 90 金，240 金买 130 金指导书+ 仍保 120 金底仓
+        eb1 = lc.eval_equip_boost_shop_advice("equip_boost_free", lc.STORE_ITEM_CATALOG[1181], 100, st_eb, scored_crit, 9, 1)
+        eb2 = lc.eval_equip_boost_shop_advice("equip_boost_free", lc.STORE_ITEM_CATALOG[1182], 130, st_eb, scored_crit, 9, 1)
         self.assertTrue(eb1["recommend"] and eb2["recommend"])
         self.assertGreater(eb2["now_boost"], eb1["now_boost"])
 
@@ -917,7 +922,7 @@ class TestV010EVCore(unittest.TestCase):
     # 21. 商店器材手册 (+5/+10/+15) 离散 +13 台阶校准与防空转误推
     # ------------------------------------------------------------------
     def test_21_shop_bond_manual_discrete_step_calibration(self):
-        # 1) 典型开局 (25/40/40/38 + 哨子 0)：+5 全员省 0 训应被跳过，+10 省 4 训应为必买
+        # 1) 典型开局 (25/40/40/38 + 哨子 0)：+5 全员省 0 训应被跳过；+10 省 4 训在手里仅 135 金(买完跌破 120 金底仓)时暂缓，余钱充足(225金)或已买#82笔记时应为必买
         st_r01 = _make_base_state(exp_round=1, round_no=1, ps=130, gold=135)
         st_r01["supactor_trammel"] = {11004: 0, 32003: 25, 16004: 40, 35002: 40, 31001: 38}
         st_r01["store_items"] = [
@@ -927,29 +932,35 @@ class TestV010EVCore(unittest.TestCase):
         b5 = lc.calc_shop_bond_item_ev(1113, 80, st_r01, strategy=self.strategy)
         b10 = lc.calc_shop_bond_item_ev(1111, 100, st_r01, strategy=self.strategy)
         self.assertEqual(b5["saved_clicks"], 0)
-        self.assertLess(b5["ev"], 20.0)
+        # 40+5=45 可提前 1 训跨 70 金爆但仍亏本 (net_ev < 0)，绝不推荐买
+        self.assertLess(b5["ev"], 40.0)
         self.assertEqual(b10["saved_clicks"], 4)
-        self.assertGreater(b10["ev"], 100.0)
+        self.assertGreater(b10["ev"], 90.0)
 
         adv5 = lc.eval_shop_bond_buy_advice(1113, 80, st_r01, strategy=self.strategy)
-        adv10 = lc.eval_shop_bond_buy_advice(1111, 100, st_r01, strategy=self.strategy)
+        adv10_tight = lc.eval_shop_bond_buy_advice(1111, 100, st_r01, strategy=self.strategy)
         self.assertFalse(adv5["recommend"])
+        self.assertFalse(adv10_tight["recommend"], "第1周仅135金买100金手册会跌破120金底仓，必须暂缓")
+
+        st_r01_rich = dict(st_r01)
+        st_r01_rich["gold"] = 225
+        adv10 = lc.eval_shop_bond_buy_advice(1111, 100, st_r01_rich, strategy=self.strategy)
         self.assertTrue(adv10["recommend"])
         self.assertEqual(adv10["level"], "必买")
 
         # 仅有 1113 时，平日/HUD/顶栏均不该弹出推荐
-        st_only5 = dict(st_r01)
+        st_only5 = dict(st_r01_rich)
         st_only5["store_items"] = [{"id": 1113, "price": 80, "num": 1}]
         self.assertNotIn("器材手册", lc.format_weekday_shop_tip(st_only5, []))
         self.assertFalse(any("器材手册" in line for line in lc.format_weekday_hud_tips(st_only5, [])))
 
-        # 2) 真卡线神局 (95/82/69)：+5 实省 3 训，应精准触发推荐
-        st_clutch = _make_base_state(exp_round=10, round_no=7, ps=100, gold=180)
+        # 2) 真卡线神局 (95/82/69)：+5 实省 3 训，且 200 金买 80 金仍稳保 120 金底仓，应精准触发推荐
+        st_clutch = _make_base_state(exp_round=10, round_no=7, ps=100, gold=200)
         st_clutch["supactor_trammel"] = {11004: 50, 32003: 95, 16004: 82, 35002: 69, 31001: 40}
         adv5_clutch = lc.eval_shop_bond_buy_advice(1113, 80, st_clutch, strategy=self.strategy)
         self.assertEqual(adv5_clutch["b_info"]["saved_clicks"], 3)
         self.assertTrue(adv5_clutch["recommend"])
-        self.assertEqual(adv5_clutch["level"], "必买")
+        self.assertIn(adv5_clutch["level"], ("推荐", "必买"))
 
         # 3) 单哨跨 70 但 4 张暴击卡已全满：80 金换 ~10 EV 亏本，严禁绕过性价比强推
         st_w_only = _make_base_state(exp_round=10, round_no=7, ps=100, gold=180)
@@ -1025,6 +1036,97 @@ class TestV010EVCore(unittest.TestCase):
         st_1180["weekend_teammates"] = {}
         wk_1180 = lc.evaluate_weekend_and_shop(st_1180, self.strategy)
         self.assertIn("实+30", wk_1180["act_ev_map"][(1, 13)]["compact"])
+
+    # ------------------------------------------------------------------
+    # 23. 第 1 周 120 金底仓护金 + 周六加训禁买牛奶 + 望月/克拉丽丝官方表精确阈值
+    # ------------------------------------------------------------------
+    def test_23_w1_120_gold_reserve_and_exact_talent_thresholds(self):
+        # 1) 第 1 周 R01/R02 手里 120 金，商店有特训牛奶+(60金) / 同心护符(100金)：买完会跌破 120 金底仓，三处出口均不得喊买
+        for er in (1, 2, 4):
+            st_w1 = _make_base_state(exp_round=er, round_no=er, ps=120, gold=120)
+            st_w1["teammate_char_ids"] = [1007, 1012, 1013, 1030]
+            st_w1["store_items"] = [
+                {"id": 1192, "num": 1, "price": 60},
+                {"id": 21010, "num": 1, "price": 100},
+            ]
+            self.assertEqual(lc.get_weekday_gold_reserve(st_w1)[0], 120)
+            self.assertEqual(lc.extract_weekday_shop_badge(st_w1, []), "")
+            self.assertNotIn("特训牛奶", lc.format_weekday_shop_tip(st_w1, []))
+            self.assertFalse(any("特训牛奶" in x for x in lc.format_weekday_hud_tips(st_w1, [])))
+
+        # 2) 第 1 周 R03 事件加钱到 200 金：买 60 金特训牛奶+ 后仍余 140 >= 120，正常推荐「必买特训牛奶+」
+        st_w1_rich = _make_base_state(exp_round=3, round_no=3, ps=106, gold=200)
+        st_w1_rich["teammate_char_ids"] = [1007, 1012, 1013, 1030]
+        st_w1_rich["store_items"] = [{"id": 1192, "num": 1, "price": 60}]
+        self.assertIn("必买特训牛奶+", lc.extract_weekday_shop_badge(st_w1_rich, []))
+
+        # 3) 第 1 周 R06 周六百目鬼加训（即便有 200 金）严禁推荐多日 Buff（特训牛奶+）
+        st_sat = _make_base_state(exp_round=6, round_no=6, ps=70, gold=200)
+        st_sat["teammate_char_ids"] = [1007, 1012, 1013, 1030]
+        st_sat["store_items"] = [{"id": 1192, "num": 1, "price": 60}, {"id": 1001, "num": 1, "price": 30}]
+        self.assertEqual(lc.extract_weekday_shop_badge(st_sat, []), "")
+
+        # 4) count_training_days_in_window 正确计入第 1 周周一 (R01)
+        self.assertEqual(lc.count_training_days_in_window(1, 4, has_sat_train=False), 4)
+
+        # 5) 望月(1012) & 克拉丽丝(1009) Lv1..Lv7 官方 characters.json 精确查表核验
+        expected_1012 = {1: 65, 2: 63, 3: 60, 4: 59, 5: 57, 6: 56, 7: 55}
+        for lv, exp_th in expected_1012.items():
+            s = _make_base_state()
+            s["teammate_char_ids"] = [1012]
+            s["char_talents"] = {1012: {101201: lv}}
+            self.assertEqual(lc.get_lineup_ps_threshold(s)[0], exp_th, f"望月 Lv{lv} 阈值应为 {exp_th}")
+
+        expected_1009 = {1: 60, 2: 58, 3: 55, 4: 53, 5: 50, 6: 47, 7: 45}
+        for lv, exp_th in expected_1009.items():
+            s = _make_base_state()
+            s["teammate_char_ids"] = [1009]
+            s["char_talents"] = {1009: {100901: lv}}
+            self.assertEqual(lc.get_lineup_ps_threshold(s)[0], exp_th, f"克拉丽丝 Lv{lv} 阈值应为 {exp_th}")
+
+    # ------------------------------------------------------------------
+    # 26. 熟练度扭蛋 (#25/#26/#27/#99/#100) v0.14.2 实机校准防回退守卫
+    # ------------------------------------------------------------------
+    def test_26_trammel_gasha_v0142_empirical_calibration(self):
+        # 1) #99/#100 目录描述与估价均不得含虚构的「全训主属性+2」
+        self.assertNotIn("主属性+2", lc.GASHAPON_CFG_NOTES[99]["tag"])
+        self.assertNotIn("主属性+2", lc.GASHAPON_CFG_NOTES[100]["tag"])
+
+        # 2) W1 周六：#27/#100 强但严禁反超 120 金 #82 笔记彩蛋，且 #100 严格小于 2*#99（无放回竞争递减）
+        st_w1 = _make_base_state(exp_round=6, round_no=6, ps=90, gold=200)
+        st_w1["round_type"] = 2
+        st_w1["teammate_char_ids"] = [1007, 1012, 1013, 1046]
+        st_w1["supactor_trammel"] = {11002: 20, 32003: 25, 16002: 35, 16003: 20, 11004: 0}
+        st_w1["note_stat_sum"] = 195
+        st_w1["note_cap_sum"] = 200
+        ev82_w1, _, _ = lc.calc_gashapon_dynamic_ev(82, 120, 0, st_w1, strategy=self.strategy)
+        ev100_w1, _, _ = lc.calc_gashapon_dynamic_ev(100, 100, 0, st_w1, strategy=self.strategy)
+        ev99_w1, _, _ = lc.calc_gashapon_dynamic_ev(99, 80, 0, st_w1, strategy=self.strategy)
+        ev27_w1, _, _ = lc.calc_gashapon_dynamic_ev(27, 100, 0, st_w1, strategy=self.strategy)
+        self.assertLess(ev100_w1, ev82_w1, f"W1 #100 不应反超 #82 笔记彩蛋: {ev100_w1} vs {ev82_w1}")
+        self.assertLess(ev27_w1, ev82_w1, f"W1 #27 不应反超 #82 笔记彩蛋: {ev27_w1} vs {ev82_w1}")
+        self.assertLess(ev100_w1, 2.0 * ev99_w1, f"#100 应体现双卡并发递减: {ev100_w1} vs 2*{ev99_w1}")
+        self.assertTrue(140.0 <= ev100_w1 <= 220.0, f"W1 #100 应在实机区间 [140,220]: {ev100_w1}")
+        self.assertTrue(150.0 <= ev27_w1 <= 225.0, f"W1 #27 应在实机区间 [150,225]: {ev27_w1}")
+
+        # 3) W2 周日 2 已满实盘局面 [100,100,74,59,65哨]：#99 应回落至 ~30 EV（杜绝旧版 122 EV 虚高）
+        st_w2_2m = _make_base_state(exp_round=14, round_no=10, ps=90, gold=200)
+        st_w2_2m["round_type"] = 2
+        st_w2_2m["teammate_char_ids"] = [1007, 1012, 1013, 1046]
+        st_w2_2m["supactor_trammel"] = {11002: 100, 32003: 100, 16002: 74, 16003: 59, 11004: 65}
+        ev99_2m, _, _ = lc.calc_gashapon_dynamic_ev(99, 80, 0, st_w2_2m, strategy=self.strategy)
+        ev100_2m, _, _ = lc.calc_gashapon_dynamic_ev(100, 100, 0, st_w2_2m, strategy=self.strategy)
+        self.assertTrue(20.0 <= ev99_2m <= 48.0, f"W2 已有2满时 #99 应在 [20,48]: {ev99_2m}")
+        self.assertTrue(45.0 <= ev100_2m <= 85.0, f"W2 已有2满时 #100 应在 [45,85]: {ev100_2m}")
+
+        # 4) W3 周六全队已进金爆区 [72,77,87,59,65哨]：#27 必须明显低于 W1（消除旧版 W3 340 > W1 245 倒挂）
+        st_w3 = _make_base_state(exp_round=20, round_no=14, ps=90, gold=200)
+        st_w3["round_type"] = 2
+        st_w3["teammate_char_ids"] = [1007, 1012, 1013, 1046]
+        st_w3["supactor_trammel"] = {11002: 72, 32003: 77, 16002: 87, 16003: 59, 11004: 65}
+        ev27_w3, _, _ = lc.calc_gashapon_dynamic_ev(27, 100, 0, st_w3, strategy=self.strategy)
+        self.assertLess(ev27_w3, ev27_w1, f"W3 #27 不应反超 W1: {ev27_w3} vs {ev27_w1}")
+        self.assertTrue(80.0 <= ev27_w3 <= 140.0, f"W3 全队70+时 #27 应在 [80,140]: {ev27_w3}")
 
 
 if __name__ == "__main__":

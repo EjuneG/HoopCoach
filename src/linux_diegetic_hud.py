@@ -1,0 +1,3006 @@
+#!/usr/bin/env python3
+"""
+linux_diegetic_hud.py — Linux GTK3/Cairo 贴身角标池 (BadgePillWindow)、顶栏悬浮窗 (FloatingHUD) 与实时监听主循环 (watch_live)。
+单向分层 L3e：继承 HUDControllerBase，复用 coach_catalogs / edu_state_machine / ev_engine / run_replayer。
+"""
+
+from __future__ import annotations
+
+import atexit
+import faulthandler
+import glob
+import html
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+import traceback
+from typing import Optional
+
+import storage_io
+from coach_catalogs import (
+    BASE_DIR,
+    DEFAULT_FOCUS_STAT,
+    HUD_CONFIG_FILE,
+    HUD_FALLBACK_LOG,
+    HUD_PID_FILE,
+    HUD_RECOMMENDATION_SPECS,
+    SHARED_TEMPLATE_NO_PERSIST_TYPES,
+    SHORT_STAT_NAMES,
+    STAT_NAMES,
+    STORE_ITEM_CATALOG,
+    SafeOutputStream,
+    get_effective_hud_config_file,
+    get_effective_log_dir,
+    is_hud_rec_enabled,
+    load_event_db,
+    load_hud_config,
+    load_strategy,
+    load_ui_anchor_coords,
+    normalize_focus_dict,
+    normalize_skill_mode,
+    save_event_db,
+    save_hud_config,
+)
+from edu_log_parser import apply_facility_book_purchase, parse_train_cmd_block
+from edu_state_machine import (
+    compute_active_hud_view_mode,
+    make_initial_state,
+    replay_ui_state_from_text,
+    update_state_from_token,
+    update_ui_state_from_line,
+)
+from equipment_advisor import check_lineup_and_equip_synergy
+from ev_engine import (
+    classify_shared_story_event,
+    evaluate_story_event,
+    evaluate_weekend_and_shop,
+    extract_weekday_shop_badge,
+    format_hud_turn_header,
+    format_weekday_hud_tips,
+    format_weekday_shop_tip,
+    get_whistle_step,
+    score_training_turn,
+)
+from hud_badges import (
+    ACCENT_PALETTES as SHARED_ACCENT_PALETTES,
+    DEFAULT_HUD_ANCHORS,
+    HUD_CHAMPION_GOLD_RGB,
+    HUD_INK_STROKE_RGBA,
+    HUD_PAPER_RGB,
+    HUD_SHADOW_RGBA,
+    HUD_SKY_BLUE_RGB,
+    HUD_TEXT_INK,
+    PREDICT_YCJM02_TIMEOUT_SEC,
+    PredictiveViewState,
+    build_badges_for_mode as shared_build_badges_for_mode,
+    build_live_scan_badge_specs,
+    build_predictive_state_token,
+    compute_badge_position,
+    compute_game_content_box,
+    extract_active_char_id,
+    format_six_stats_strip,
+    hit_test_train_back_click,
+    hit_test_train_entry_click,
+    read_active_live_scan_hud_state,
+    resolve_badge_markups,
+    resolve_q_avatar_path,
+    split_legacy_markup,
+)
+from hud_controller_base import HUDControllerBase
+from note_advisor import (
+    capture_game_screenshot,
+    format_character_note_advice_hud_markup,
+    format_character_note_advice_terminal,
+    load_static_db as load_note_static_db,
+    recommend_notes_for_character,
+    scan_notes_from_screen,
+    screenshot_diff_score,
+    sync_note_and_actor_pool,
+)
+from platform_compat import IS_WINDOWS
+from run_replayer import collect_current_run_segments, print_weekend_advice
+from screen_capture import query_game_window_display_and_xid, query_game_window_xid
+from skill_advisor import (
+    evaluate_skill_choices,
+    get_char_role_tags,
+    has_unknown_skills,
+    learn_unknown_skills_from_window_async,
+)
+from win_floating_hud import WindowsFloatingHUD
+
+_RUN_SETTLED_CALLBACK = None
+
+
+def register_run_settled_callback(callback) -> None:
+    """注册育成结算完成后的可选回调（避免 live_coach 反向导入 analyzer）。"""
+    global _RUN_SETTLED_CALLBACK
+    _RUN_SETTLED_CALLBACK = callback if callable(callback) else None
+
+
+def get_run_settled_callback():
+    return _RUN_SETTLED_CALLBACK
+
+
+_SafeOutputStream = SafeOutputStream
+_apply_facility_book_purchase = apply_facility_book_purchase
+_collect_current_run_segments = collect_current_run_segments
+_normalize_focus_dict = normalize_focus_dict
+_normalize_skill_mode = normalize_skill_mode
+
+
+class BadgePillWindow:
+    """
+    轻量级单枚按钮贴身徽章微窗 (Gtk.WindowType.POPUP · 风格B 清爽奶白斜切章)：
+    - 复刻游戏左上角『7天 | 赢得比赛』与『休息』按钮视觉语言：奶白底板 #F8FCFF + 左侧斜切色块 + 深藏青粗黑体字 + 可选底部指向尖角
+    - 自适应紧贴文字尺寸（绝不创建全屏 RGBA 大窗，100% 保护 275Hz Direct Scanout 帧率）
+    - 空 cairo.Region 实现 100% 鼠标点击穿透
+    """
+
+    ACCENT_PALETTES = SHARED_ACCENT_PALETTES
+
+    def __init__(self, Gtk, Gdk, cairo, Pango, gdk_display):
+        import gi
+        gi.require_version("PangoCairo", "1.0")
+        from gi.repository import GLib, PangoCairo
+
+        self.Gtk = Gtk
+        self.Gdk = Gdk
+        self.GLib = GLib
+        self.cairo = cairo
+        self.Pango = Pango
+        self.PangoCairo = PangoCairo
+        self._gdk_display = gdk_display
+        self.style_key = "best"
+        self._left_markup = ""
+        self._right_markup = ""
+        self._with_tail = False
+        self._font_pt = 13.5
+        self._card_geom = (120, 32, 48, 20, 20, 0)
+        self._render_sig = None
+        self._visible = False
+        self._closing = False
+        self._last_pos: Optional[tuple[int, int]] = None
+        self._last_size: Optional[tuple[int, int]] = None
+        self._pending_reveal = False
+        self._reveal_src_id = None
+
+        self.win = Gtk.Window(type=Gtk.WindowType.POPUP)
+        self.win.set_title("LQSNBadgePill")
+        self.win.set_keep_above(True)
+        self.win.set_accept_focus(False)
+        self.win.set_focus_on_map(False)
+        self.win.set_decorated(False)
+        self.win.set_resizable(False)
+        self.win.set_app_paintable(True)
+
+        screen = self.win.get_screen()
+        visual = screen.get_rgba_visual() if screen else None
+        if visual and screen.is_composited():
+            self.win.set_visual(visual)
+
+        self.canvas = Gtk.DrawingArea()
+        self.canvas.show()
+        self.win.add(self.canvas)
+
+        self.win.connect("draw", self._on_draw)
+        self.win.connect("delete-event", lambda *_a: True)
+        self.win.connect("realize", self._apply_click_through)
+        self.win.connect("size-allocate", self._apply_click_through)
+        self.Gtk.Widget.set_opacity(self.win, 0.0)
+        self.win.move(-8192, -8192)
+
+    def _apply_click_through(self, *_args):
+        if self._closing:
+            return
+        gdk_win = self.win.get_window()
+        if not gdk_win:
+            return
+        empty_reg = self.cairo.Region(self.cairo.RectangleInt(0, 0, 0, 0))
+        if self._gdk_display:
+            self._gdk_display.error_trap_push()
+        try:
+            gdk_win.input_shape_combine_region(empty_reg, 0, 0)
+        finally:
+            if self._gdk_display:
+                self._gdk_display.error_trap_pop_ignored()
+
+    def _measure_size(self) -> tuple[int, int]:
+        """仅测量文字尺寸并更新 _card_geom，不提前 resize 窗口，避免在旧坐标先拉伸再移动引发瞬移漂移。"""
+        surf = self.cairo.ImageSurface(self.cairo.FORMAT_ARGB32, 8, 8)
+        cr = self.cairo.Context(surf)
+        weight_l = "Black" if self.style_key == "best" else "Bold"
+        weight_r = "Black" if self.style_key == "best" else "Bold"
+
+        lay_l = self.PangoCairo.create_layout(cr)
+        lay_l.set_font_description(self.Pango.FontDescription(f"Noto Sans CJK SC {weight_l} {self._font_pt:.1f}"))
+        lay_l.set_markup(self._left_markup, -1)
+        _, log_l = lay_l.get_pixel_extents()
+
+        has_right = bool(self._right_markup.strip())
+        if has_right:
+            lay_r = self.PangoCairo.create_layout(cr)
+            lay_r.set_font_description(self.Pango.FontDescription(f"Noto Sans CJK SC {weight_r} {self._font_pt:.1f}"))
+            lay_r.set_markup(self._right_markup, -1)
+            _, log_r = lay_r.get_pixel_extents()
+            rw, rh = log_r.width, log_r.height
+        else:
+            rw, rh = 0, 0
+
+        lw, lh = log_l.width, log_l.height
+        pad_l_x = max(10, round(self._font_pt * 0.82))
+        slant = max(8, round(self._font_pt * 0.65)) if has_right else 0
+        pad_r_x = max(11, round(self._font_pt * 0.92)) if has_right else pad_l_x
+        pad_y = max(5, round(self._font_pt * 0.38))
+
+        card_h = max(lh, rh) + pad_y * 2
+        if has_right:
+            left_w = int(lw + pad_l_x * 2 + slant * 0.5)
+            card_w = int(left_w + rw + pad_r_x + 5)
+        else:
+            left_w = int(lw + pad_l_x * 2)
+            card_w = left_w
+
+        tail_h = 6 if self._with_tail else 0
+        # 预留四周透明描边 + 2px 轻硬偏移阴影余量，确保圆角与底部尖角 100% 不被窗口裁剪
+        win_w = max(40, card_w + 8)
+        win_h = max(24, card_h + tail_h + 8)
+        self._card_geom = (card_w, card_h, left_w, lh, rh, tail_h, pad_l_x, slant, has_right)
+        return win_w, win_h
+
+    def _cancel_reveal_timer(self):
+        src_id = getattr(self, "_reveal_src_id", None)
+        if src_id is not None:
+            self._reveal_src_id = None
+            try:
+                self.GLib.source_remove(src_id)
+            except Exception:
+                pass
+
+    def _reveal_if_pending(self):
+        self._reveal_src_id = None
+        if self._closing or not self._visible:
+            self._pending_reveal = False
+            return False
+        if self._pending_reveal:
+            self._pending_reveal = False
+            if self._gdk_display:
+                self._gdk_display.error_trap_push()
+            try:
+                self.Gtk.Widget.set_opacity(self.win, 1.0)
+                gdk_win = self.win.get_window()
+                if gdk_win:
+                    gdk_win.raise_()
+            finally:
+                if self._gdk_display:
+                    self._gdk_display.error_trap_pop_ignored()
+        return False
+
+    def _on_draw(self, widget, cr):
+        cr.set_operator(self.cairo.OPERATOR_CLEAR)
+        cr.paint()
+        if self._closing or not self._visible:
+            return True
+        cr.set_operator(self.cairo.OPERATOR_OVER)
+        import math
+
+        card_w, card_h, left_w, lh, rh, tail_h, pad_l_x, slant, has_right = self._card_geom
+        x0, y0 = 2.5, 2.5
+        rad = min(9.5, card_h / 2.0)
+        tail_w = 12.0
+        tail_x = x0 + card_w * 0.5
+
+        def _card_path(ox: float, oy: float):
+            r = min(rad, card_w / 2.0, card_h / 2.0)
+            cr.new_sub_path()
+            cr.arc(ox + card_w - r, oy + r, r, -math.pi / 2, 0)
+            cr.arc(ox + card_w - r, oy + card_h - r, r, 0, math.pi / 2)
+            if tail_h > 0:
+                tx0 = max(ox + r + 3, min(ox + card_w - r - tail_w - 3, ox + card_w * 0.5 - tail_w / 2.0))
+                tx1 = tx0 + tail_w
+                cr.line_to(tx1, oy + card_h)
+                cr.line_to((tx0 + tx1) * 0.5, oy + card_h + tail_h)
+                cr.line_to(tx0, oy + card_h)
+            cr.arc(ox + r, oy + card_h - r, r, math.pi / 2, math.pi)
+            cr.arc(ox + r, oy + r, r, math.pi, 3 * math.pi / 2)
+            cr.close_path()
+
+        pal = self.ACCENT_PALETTES.get(self.style_key, self.ACCENT_PALETTES["second"])
+        g_top, g_bot, border_rgba, _, _ = pal
+
+        # 1. 轻巧 2px 硬偏移漫画贴纸阴影 (#142342)
+        cr.save()
+        _card_path(x0 + 2.0, y0 + 2.0)
+        cr.set_source_rgba(*HUD_SHADOW_RGBA)
+        cr.fill()
+        cr.restore()
+
+        # 2. 画纸奶白主体底板 (#F8FCFF)
+        _card_path(x0, y0)
+        cr.set_source_rgba(HUD_PAPER_RGB[0], HUD_PAPER_RGB[1], HUD_PAPER_RGB[2], 0.99)
+        cr.fill_preserve()
+
+        # 3. 左侧热血斜切渐变色块 + 冠军金/天蓝斜切饰条 + 右端极淡斜向速度线
+        cr.save()
+        cr.clip()
+        cr.new_path()
+        slant_top_x = x0 + left_w + slant * 0.5
+        slant_bot_x = x0 + left_w - slant * 0.5
+        if has_right:
+            cr.move_to(x0 - 2, y0 - 2)
+            cr.line_to(slant_top_x, y0 - 2)
+            cr.line_to(slant_bot_x, y0 + card_h + tail_h + 2)
+            cr.line_to(x0 - 2, y0 + card_h + tail_h + 2)
+        else:
+            cr.rectangle(x0 - 2, y0 - 2, card_w + 4, card_h + tail_h + 4)
+        cr.close_path()
+        grad = self.cairo.LinearGradient(0, y0, 0, y0 + card_h)
+        grad.add_color_stop_rgb(0.0, *g_top)
+        grad.add_color_stop_rgb(1.0, *g_bot)
+        cr.set_source(grad)
+        cr.fill()
+
+        if has_right and self.style_key in ("best", "second"):
+            trim_w = 3.2 if self.style_key == "best" else 2.0
+            trim_rgb = HUD_CHAMPION_GOLD_RGB if self.style_key == "best" else HUD_SKY_BLUE_RGB
+            cr.new_path()
+            cr.move_to(slant_top_x - 0.5, y0 - 2)
+            cr.line_to(slant_top_x + trim_w, y0 - 2)
+            cr.line_to(slant_bot_x + trim_w, y0 + card_h + tail_h + 2)
+            cr.line_to(slant_bot_x - 0.5, y0 + card_h + tail_h + 2)
+            cr.close_path()
+            cr.set_source_rgba(trim_rgb[0], trim_rgb[1], trim_rgb[2], 0.96)
+            cr.fill()
+
+        if has_right:
+            slope = max(6.0, slant * 0.85)
+            right_edge = x0 + card_w
+            for offset_r, thick, alpha in ((5.5, 3.8, 0.11), (13.0, 2.4, 0.08), (19.5, 1.5, 0.055)):
+                tx_s = right_edge - offset_r + slope * 0.35
+                bx_s = right_edge - offset_r - slope * 0.65
+                cr.new_path()
+                cr.move_to(tx_s, y0 - 2)
+                cr.line_to(tx_s + thick, y0 - 2)
+                cr.line_to(bx_s + thick, y0 + card_h + 2)
+                cr.line_to(bx_s, y0 + card_h + 2)
+                cr.close_path()
+                cr.set_source_rgba(g_top[0], g_top[1], g_top[2], alpha)
+                cr.fill()
+        cr.restore()
+
+        # 4. 1.5px 深墨蓝细描边 (#142342)
+        _card_path(x0, y0)
+        cr.set_source_rgba(*border_rgba)
+        cr.set_line_width(1.5)
+        cr.set_line_join(self.cairo.LINE_JOIN_ROUND)
+        cr.stroke()
+
+        # 5. 左右分区粗黑体文字
+        weight_c = "Black" if self.style_key == "best" else "Bold"
+        fdesc = self.Pango.FontDescription(f"Noto Sans CJK SC {weight_c} {self._font_pt:.1f}")
+
+        lay_l = self.PangoCairo.create_layout(cr)
+        lay_l.set_font_description(fdesc)
+        lay_l.set_markup(self._left_markup, -1)
+        cr.move_to(x0 + pad_l_x, y0 + (card_h - lh) * 0.5 - 0.5)
+        self.PangoCairo.show_layout(cr, lay_l)
+
+        if has_right:
+            lay_r = self.PangoCairo.create_layout(cr)
+            lay_r.set_font_description(fdesc)
+            lay_r.set_markup(self._right_markup, -1)
+            extra_gap = 7 if self.style_key == "best" else 5
+            cr.move_to(x0 + left_w + extra_gap, y0 + (card_h - rh) * 0.5 - 0.5)
+            self.PangoCairo.show_layout(cr, lay_r)
+        if self._pending_reveal and self._visible:
+            # 首次新帧已绘制完毕，立刻在 idle 揭开透明度，杜绝旧位置/旧内容闪烁
+            self.GLib.idle_add(self._reveal_if_pending)
+        return True
+
+    @classmethod
+    def _split_legacy_markup(cls, markup: str, style_key: str) -> tuple[str, str]:
+        return split_legacy_markup(markup, style_key)
+
+    def show_at(
+        self,
+        markup: str = "",
+        rect: tuple = None,
+        rx: float = 0.5,
+        ry: float = 0.5,
+        anchor: str = "right",
+        style_key: str = "best",
+        dx_px: int = 0,
+        dy_px: int = 0,
+        left_markup: str = "",
+        right_markup: str = "",
+        with_tail: bool = False,
+        font_scale: float = 1.0,
+        left_of_box: tuple = None,
+    ) -> Optional[tuple[int, int, int, int]]:
+        if self._closing or not rect:
+            return None
+        content_rect = compute_game_content_box(rect) or rect
+        gx, gy, gw, gh = content_rect
+        lm, rm = resolve_badge_markups(
+            left_markup=left_markup,
+            right_markup=right_markup,
+            markup=markup,
+            style_key=style_key,
+        )
+
+        base_pt = 14.2 if style_key == "best" else 13.0
+        scale = max(0.82, min(1.32, (gh / 1080.0) * font_scale))
+        f_pt = round(base_pt * scale, 1)
+
+        sig = (lm, rm, style_key, bool(with_tail), f_pt)
+        need_redraw = sig != self._render_sig
+        if need_redraw:
+            self._render_sig = sig
+            self.style_key = style_key
+            self._left_markup = lm
+            self._right_markup = rm
+            self._with_tail = bool(with_tail)
+            self._font_pt = f_pt
+            pw, ph = self._measure_size()
+        else:
+            pw = max(40, self._card_geom[0] + 8)
+            ph = max(24, self._card_geom[1] + self._card_geom[5] + 8)
+
+        tx, ty, pw, ph = compute_badge_position(
+            content_rect,
+            pw=pw,
+            ph=ph,
+            rx=rx,
+            ry=ry,
+            anchor=anchor,
+            dx_px=dx_px,
+            dy_px=dy_px,
+            left_of_box=left_of_box,
+            min_top_y=30,
+        )
+
+        was_hidden = (not self._visible) or (not self.win.get_visible())
+        pos_changed = self._last_pos is None or abs(self._last_pos[0] - tx) > 1 or abs(self._last_pos[1] - ty) > 1
+        size_changed = self._last_size is None or self._last_size != (pw, ph)
+        if not need_redraw and not pos_changed and not size_changed and not was_hidden and not self._pending_reveal:
+            return (tx, ty, pw, ph)
+
+        big_jump = (
+            self._last_pos is not None
+            and self._last_pos[0] > -4000
+            and (abs(self._last_pos[0] - tx) > 48 or abs(self._last_pos[1] - ty) > 48)
+        )
+        defer_reveal = bool(need_redraw and (was_hidden or big_jump))
+
+        if self._gdk_display:
+            self._gdk_display.error_trap_push()
+        try:
+            if defer_reveal:
+                self._cancel_reveal_timer()
+                self._pending_reveal = True
+                self.Gtk.Widget.set_opacity(self.win, 0.0)
+            else:
+                self._cancel_reveal_timer()
+                self._pending_reveal = False
+
+            if size_changed:
+                self.canvas.set_size_request(pw, ph)
+
+            gdk_win = self.win.get_window()
+            if gdk_win is not None:
+                # 单次原子 move_resize 提交，彻底杜绝先改尺寸再移动引发的横向漂移抽搐
+                if pos_changed or size_changed:
+                    gdk_win.move_resize(tx, ty, pw, ph)
+                    self.win.move(tx, ty)
+                    if size_changed:
+                        self.win.resize(pw, ph)
+            else:
+                # 首次映射前先定位再 show_all，杜绝在 (-8192, -8192) 触发 XMapWindow 导致 cosmic-comp 丢窗
+                self.win.move(tx, ty)
+                self.win.resize(pw, ph)
+
+            if was_hidden:
+                self.win.show_all()
+                gdk_win = self.win.get_window()
+                if gdk_win is not None:
+                    gdk_win.move_resize(tx, ty, pw, ph)
+
+            self._visible = True
+            self._last_pos = (tx, ty)
+            self._last_size = (pw, ph)
+
+            if need_redraw or was_hidden:
+                self.canvas.queue_draw()
+                self.win.queue_draw()
+
+            if defer_reveal:
+                # 45ms 兜底显形，避免极端情况下未收到 expose 导致长时间透明
+                self._reveal_src_id = self.GLib.timeout_add(45, self._reveal_if_pending)
+            else:
+                self.Gtk.Widget.set_opacity(self.win, 1.0)
+
+            gdk_win = self.win.get_window()
+            if gdk_win:
+                gdk_win.raise_()
+            self._apply_click_through()
+        finally:
+            if self._gdk_display:
+                self._gdk_display.error_trap_pop_ignored()
+        return (tx, ty, pw, ph)
+
+    def hide_pill(self):
+        if self._closing or not self._visible:
+            return
+        self._cancel_reveal_timer()
+        self._pending_reveal = False
+        self._visible = False
+        self._last_pos = (-8192, -8192)
+        if self._gdk_display:
+            self._gdk_display.error_trap_push()
+        try:
+            # 保持映射并透明移至屏外 + 置空点击区，避免高频 XUnmapWindow/XMapWindow 引发 cosmic-comp 丢窗
+            self.Gtk.Widget.set_opacity(self.win, 0.0)
+            self.win.move(-8192, -8192)
+            self.win.queue_draw()
+            self._apply_click_through()
+        finally:
+            if self._gdk_display:
+                self._gdk_display.error_trap_pop_ignored()
+
+    def destroy_cleanly(self):
+        if self._closing:
+            return
+        self._cancel_reveal_timer()
+        self._pending_reveal = False
+        self._closing = True
+        self._visible = False
+        try:
+            self.win.queue_draw()
+            self.win.resize(1, 1)
+            self.win.move(-4096, -4096)
+            gdk_win = self.win.get_window()
+            if gdk_win:
+                gdk_win.hide()
+            self.win.hide()
+            self.win.destroy()
+        except Exception:
+            pass
+
+
+class FloatingHUD(HUDControllerBase):
+    BADGE_POOL_SIZE = 8
+
+    def __init__(self, strategy: dict, auto_play: bool, hud_config: Optional[dict] = None):
+        os.environ["GDK_BACKEND"] = "x11"
+        if "DISPLAY" not in os.environ:
+            os.environ["DISPLAY"] = ":1"
+        import cairo
+        import gi
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("Gdk", "3.0")
+        gi.require_version("GdkPixbuf", "2.0")
+        from gi.repository import Gtk, Gdk, GdkPixbuf, GLib, Pango
+
+        self.cairo = cairo
+        self.Gtk = Gtk
+        self.Gdk = Gdk
+        self.GdkPixbuf = GdkPixbuf
+        self.GLib = GLib
+        self.Pango = Pango
+        from collections import OrderedDict as _OrderedDict
+        self._pixbuf_cache = {}
+        self._q_avatar_pixbuf_cache = _OrderedDict()
+        self._active_char_id = None
+        self.equip_icons_data = []
+
+        self._init_controller_base(
+            strategy=strategy,
+            auto_play=auto_play,
+            stat_names=STAT_NAMES,
+            hud_config=hud_config if hud_config is not None else load_hud_config(),
+            anchors=load_ui_anchor_coords(),
+            get_whistle_step_fn=get_whistle_step,
+            note_markup_fn=format_character_note_advice_hud_markup,
+            compute_view_mode_fn=compute_active_hud_view_mode,
+            format_turn_header_fn=format_hud_turn_header,
+            format_weekday_tips_fn=format_weekday_hud_tips,
+            format_weekday_shop_tip_fn=format_weekday_shop_tip,
+            extract_weekday_shop_badge_fn=extract_weekday_shop_badge,
+            check_synergy_fn=check_lineup_and_equip_synergy,
+            get_char_role_tags_fn=get_char_role_tags,
+            store_item_catalog=STORE_ITEM_CATALOG,
+        )
+
+        # 默认开启「原生按钮贴身角标 + 底部深海蓝槽迷你防忘条」模式；右键点击左侧 🏀 小把手可一键热切换经典卡片模式
+        self.diegetic_mode = True
+        self._active_view_mode = "ycjm01"
+        self._last_turn_extra_tip = ""
+        self._last_note_scan_badge = ""
+        self._last_note_scan_status = ""
+
+        # 主窗口：POPUP (override_redirect=True)，在角标模式下作为底部深海蓝槽迷你条，经典模式下作为右上角紧凑卡片
+        self.win = Gtk.Window(type=Gtk.WindowType.POPUP)
+        self.win.set_title("🏀 星奈育成军师 HUD")
+        self.win.set_keep_above(True)
+        self.win.set_accept_focus(False)
+        self.win.set_focus_on_map(False)
+        self.win.set_decorated(False)
+        self.win.set_resizable(False)
+        self.win.set_app_paintable(True)
+
+        screen = self.win.get_screen()
+        visual = screen.get_rgba_visual() if screen else None
+        if visual and screen.is_composited():
+            self.win.set_visual(visual)
+
+        self.win.connect("draw", self._on_draw_bg)
+        self.win.connect("delete-event", lambda *_a: True)
+
+        self.collapsed = False
+        self.full_markup = ""
+        self.tip_markup = ""
+        self.trough_markup = "待命｜进入选人或育成自动贴标"
+        self.mini_markup = "<span foreground='#FFB703' weight='bold'>★ 星奈待命</span>"
+        self.custom_offset = None          # 经典卡片模式相对游戏左上角偏移
+        self.trough_custom_offset = None   # 底部深海蓝槽模式相对游戏左上角偏移
+        self.manual_pos = None
+        self.drag_active = False
+        self.drag_start_root = (0, 0)
+        self.drag_start_win = (0, 0)
+        self.last_game_rect = None
+        self.on_auto_scan_cb = None
+        self.on_focus_changed_cb = None
+        self._prev_btn1 = False
+        self._prev_btn2 = False
+        self._prev_btn3 = False
+        self._last_btn1_press_ts = 0.0
+        self._last_btn1_press_pos = (0, 0)
+        self._last_toggle_ts = 0.0
+        self._last_scan_ts = 0.0
+        self._last_focus_toggle_ts = 0.0
+        self._closing = False
+        self._last_rect_query_ts = 0.0
+        self._gdk_display = self.win.get_display()
+        # 常驻开启根级 GDK X11 异步错误陷阱（深度始终 >= 1），防止 cosmic-comp Xwayland 在高频 POPUP 显隐/改尺寸时
+        # 偶发异步 BadWindow/BadDrawable 落入 GTK 内部帧循环触发 C 层 _exit(1) 导致 HUD 莫名静默退出
+        self._root_x11_trap_active = False
+        if self._gdk_display:
+            self._gdk_display.error_trap_push()
+            self._root_x11_trap_active = True
+        self._gdk_root = screen.get_root_window() if screen else None
+        seat = self._gdk_display.get_default_seat() if self._gdk_display else None
+        self._gdk_pointer = seat.get_pointer() if seat else None
+
+        # 预分配 8 枚点击穿透微窗池 + 1 枚独立跟拍状态胶囊（与育成角标完全解耦）
+        self.badge_pool = [
+            BadgePillWindow(Gtk, Gdk, cairo, Pango, self._gdk_display)
+            for _ in range(self.BADGE_POOL_SIZE)
+        ]
+        self._live_scan_pill = BadgePillWindow(Gtk, Gdk, cairo, Pango, self._gdk_display)
+        self._live_scan_sig = None
+        self._active_badge_specs = []
+
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+
+        drag_mask = (
+            Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+            | Gdk.EventMask.POINTER_MOTION_MASK
+            | Gdk.EventMask.BUTTON1_MOTION_MASK
+        )
+        self.header_ev = Gtk.EventBox()
+        self.header_ev.set_visible_window(False)
+        self.header_ev.set_size_request(-1, 26)
+        self.header_ev.add_events(drag_mask)
+        self.header_ev.connect("button-press-event", self._on_header_press)
+        self.header_ev.connect("button-release-event", self._on_header_release)
+        self.header_ev.connect("motion-notify-event", self._on_header_motion)
+
+        header_hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        header_hbox.set_margin_start(6)
+        header_hbox.set_margin_end(8)
+        header_hbox.set_margin_top(4)
+        header_hbox.set_margin_bottom(4)
+
+        self.header_avatar = Gtk.Image()
+        self.header_avatar.set_no_show_all(True)
+        header_hbox.pack_start(self.header_avatar, False, False, 0)
+
+        self.slot_tag_label = Gtk.Label()
+        self.slot_tag_label.set_no_show_all(True)
+        self.slot_tag_label.set_xalign(0.5)
+        self.slot_tag_label.set_yalign(0.5)
+        self.slot_tag_label.set_margin_start(9)
+        self.slot_tag_label.set_margin_end(9)
+        self.slot_tag_label.set_margin_top(2)
+        self.slot_tag_label.set_margin_bottom(2)
+        header_hbox.pack_start(self.slot_tag_label, False, False, 0)
+
+        self.header_label = Gtk.Label()
+        self.header_label.set_xalign(0.0)
+        self.header_label.set_yalign(0.5)
+        header_hbox.pack_start(self.header_label, True, True, 0)
+
+        self.focus_btn_label = Gtk.Label()
+        self.focus_btn_label.set_no_show_all(True)
+        self.focus_btn_label.set_xalign(0.5)
+        self.focus_btn_label.set_yalign(0.5)
+        self.focus_btn_label.set_margin_start(8)
+        self.focus_btn_label.set_margin_end(8)
+        self.focus_btn_label.set_margin_top(2)
+        self.focus_btn_label.set_margin_bottom(2)
+        header_hbox.pack_end(self.focus_btn_label, False, False, 0)
+
+        self.header_ev.add(header_hbox)
+        vbox.pack_start(self.header_ev, False, False, 0)
+
+        self.rows_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.rows_box.set_margin_start(12)
+        self.rows_box.set_margin_end(14)
+        self.rows_box.set_margin_top(5)
+        self.rows_box.set_margin_bottom(6)
+        vbox.pack_start(self.rows_box, False, False, 0)
+
+        self.equip_strip_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.equip_strip_box.set_no_show_all(True)
+        self.equip_strip_box.set_margin_start(12)
+        self.equip_strip_box.set_margin_end(14)
+        self.equip_strip_box.set_margin_top(0)
+        self.equip_strip_box.set_margin_bottom(6)
+        vbox.pack_start(self.equip_strip_box, False, False, 0)
+
+        self.tip_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        self.tip_box.set_no_show_all(True)
+        self.tip_box.set_margin_start(12)
+        self.tip_box.set_margin_end(14)
+        self.tip_box.set_margin_top(4)
+        self.tip_box.set_margin_bottom(6)
+        self.tip_label = Gtk.Label()
+        self.tip_label.set_xalign(0.0)
+        self.tip_label.set_yalign(0.5)
+        self.tip_label.set_line_wrap(True)
+        self.tip_label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.tip_label.set_max_width_chars(56)
+        self.tip_box.pack_start(self.tip_label, False, False, 0)
+        vbox.pack_start(self.tip_box, False, False, 0)
+
+        self.win.add(vbox)
+        self.win.connect("size-allocate", self._on_size_allocate)
+
+        self.slot_tag_text = "星奈"
+        mode_str = "🤖自动代打" if auto_play else "实时军师"
+        self._update_header(
+            f"<span weight='bold' foreground='#fbbf24'>🏀 星奈 · {mode_str}</span>  "
+            f"<span size='x-small' foreground='#7dd3fc'>右键切原生贴标</span>"
+        )
+        init_body = "<span foreground='#cbd5e1'>⏳ 监听中，进入选人或育成自动贴标</span>"
+        init_tip = "<span foreground='#94a3b8'>右键左侧标签热切『原生贴身角标 / 经典卡片』</span>"
+        self.set_markup(
+            init_body,
+            mini_summary="🏀 星奈待命",
+            tip_markup=init_tip,
+            trough_summary="待命｜进入选人或育成自动贴标",
+        )
+
+        self.win.move(1280, 72)
+        self.win.show_all()
+        while Gtk.events_pending():
+            Gtk.main_iteration()
+        self.sync_position_and_raise(force=True)
+        while Gtk.events_pending():
+            Gtk.main_iteration()
+        GLib.timeout_add(400, self.sync_position_and_raise)
+        GLib.timeout_add(160, self._sync_live_scan_overlay)
+        if self._gdk_display:
+            GLib.timeout_add_seconds(30, self._rotate_root_x11_trap)
+        if self._gdk_root and self._gdk_pointer:
+            GLib.timeout_add(25, self._poll_x11_pointer)
+
+    def _rotate_root_x11_trap(self):
+        """无缝轮换根级 X11 错误陷阱（先 push 新陷阱再 pop_ignored 旧陷阱，确保陷阱深度任何瞬间绝不归零）。"""
+        if getattr(self, "_closing", False) or not self._gdk_display:
+            return False
+        try:
+            self._gdk_display.error_trap_push()
+            if self._root_x11_trap_active:
+                self._gdk_display.error_trap_pop_ignored()
+            self._root_x11_trap_active = True
+        except Exception:
+            pass
+        return True
+
+    def hide_all_badges(self):
+        self._active_badge_specs = []
+        for pill in self.badge_pool:
+            pill.hide_pill()
+
+    def _apply_badge_specs(self, specs: list):
+        """将计算出的风格B角标规格投射到微窗复用池（支持 left_of_prev 自动无重叠并排）。"""
+        self._active_badge_specs = list(specs or [])
+        if getattr(self, "_closing", False) or not self.diegetic_mode or self._scene_hidden:
+            for pill in self.badge_pool:
+                pill.hide_pill()
+            return
+        rect = self.last_game_rect or self._query_game_rect()
+        if not rect:
+            for pill in self.badge_pool:
+                pill.hide_pill()
+            return
+        self.last_game_rect = rect
+        prev_box = None
+        for idx, pill in enumerate(self.badge_pool):
+            if idx < len(self._active_badge_specs):
+                sp = self._active_badge_specs[idx]
+                prev_box = pill.show_at(
+                    markup=sp.get("markup", ""),
+                    rect=rect,
+                    rx=sp.get("rx", 0.5),
+                    ry=sp.get("ry", 0.5),
+                    anchor=sp.get("anchor", "right"),
+                    style_key=sp.get("style", "best"),
+                    dx_px=sp.get("dx", 0),
+                    dy_px=sp.get("dy", 0),
+                    left_markup=sp.get("left", ""),
+                    right_markup=sp.get("right", ""),
+                    with_tail=bool(sp.get("tail", False)),
+                    font_scale=float(sp.get("font_scale", 1.0)),
+                    left_of_box=(prev_box if sp.get("left_of_prev") else None),
+                )
+            else:
+                pill.hide_pill()
+
+    def _on_draw_bg(self, widget, cr):
+        if getattr(self, "_closing", False) or self._scene_hidden:
+            cr.set_operator(self.cairo.OPERATOR_CLEAR)
+            cr.paint()
+            return True
+        import math
+
+        cr.set_operator(self.cairo.OPERATOR_CLEAR)
+        cr.paint()
+        cr.set_operator(self.cairo.OPERATOR_OVER)
+
+        alloc = widget.get_allocation()
+        w, h = max(4, alloc.width), max(4, alloc.height)
+        is_initactor_card = self.diegetic_mode and (self._active_view_mode == "initactor") and bool(
+            self.equip_icons_data or self.full_markup
+        )
+        is_native_slot = self.diegetic_mode and not is_initactor_card
+
+        def _rounded_rect_path(x0, y0, rw, rh, rad):
+            rad = min(rad, rw / 2.0, rh / 2.0)
+            cr.new_sub_path()
+            cr.arc(x0 + rw - rad, y0 + rad, rad, -math.pi / 2, 0)
+            cr.arc(x0 + rw - rad, y0 + rh - rad, rad, 0, math.pi / 2)
+            cr.arc(x0 + rad, y0 + rh - rad, rad, math.pi / 2, math.pi)
+            cr.arc(x0 + rad, y0 + rad, rad, math.pi, 3 * math.pi / 2)
+            cr.close_path()
+
+        if is_native_slot:
+            # 顶栏漫画贴纸胶囊（与 Windows Pillow 同源：奶白底 #F8FCFF + 1.5px #142342 描边 + 2px 硬阴影 + 速度线）
+            pw = max(4.0, w - 4.0)
+            ph = max(4.0, h - 4.0)
+            r = min(12.0, ph / 2.0)
+
+            # 1. 轻巧 2px 硬偏移阴影
+            _rounded_rect_path(3.0, 3.0, pw, ph, r)
+            cr.set_source_rgba(*HUD_SHADOW_RGBA)
+            cr.fill()
+
+            # 2. 画纸奶白主体底板 (#F8FCFF / 底槽 #F5F8FF)
+            _rounded_rect_path(1.0, 1.0, pw, ph, r)
+            if self._uses_bottom_trough():
+                cr.set_source_rgba(245 / 255.0, 248 / 255.0, 255 / 255.0, 0.98)
+            else:
+                cr.set_source_rgba(HUD_PAPER_RGB[0], HUD_PAPER_RGB[1], HUD_PAPER_RGB[2], 0.99)
+            cr.fill_preserve()
+
+            # 3. 右端极淡斜向漫画速度线
+            cr.save()
+            cr.clip()
+            slope = 7.0
+            right_edge = 1.0 + pw
+            for offset_r, thick, alpha in ((5.5, 3.6, 0.10), (13.0, 2.2, 0.075), (19.5, 1.4, 0.05)):
+                tx_s = right_edge - offset_r + slope * 0.35
+                bx_s = right_edge - offset_r - slope * 0.65
+                cr.new_path()
+                cr.move_to(tx_s, 0.0)
+                cr.line_to(tx_s + thick, 0.0)
+                cr.line_to(bx_s + thick, ph + 2.0)
+                cr.line_to(bx_s, ph + 2.0)
+                cr.close_path()
+                cr.set_source_rgba(27 / 255.0, 91 / 255.0, 255 / 255.0, alpha)
+                cr.fill()
+            cr.restore()
+
+            # 4. 1.5px 深墨蓝细描边 (#142342)
+            _rounded_rect_path(1.0, 1.0, pw, ph, r)
+            cr.set_source_rgba(*HUD_INK_STROKE_RGBA)
+            cr.set_line_width(1.5)
+            cr.set_line_join(self.cairo.LINE_JOIN_ROUND)
+            cr.stroke()
+
+            if self.slot_tag_label.get_visible():
+                ta = self.slot_tag_label.get_allocation()
+                tx = max(4.0, ta.x - 7.0)
+                ty = 4.5
+                tw = max(36.0, ta.width + 15.0)
+                th = max(16.0, ph - 7.0)
+                slant_t = 6.0
+                cr.save()
+                cr.new_path()
+                t_r = min(6.5, th / 2.0)
+                cr.arc(tx + t_r, ty + t_r, t_r, math.pi, 3 * math.pi / 2)
+                cr.line_to(tx + tw, ty)
+                cr.line_to(tx + tw - slant_t, ty + th)
+                cr.arc(tx + t_r, ty + th - t_r, t_r, math.pi / 2, math.pi)
+                cr.close_path()
+                grad_t = self.cairo.LinearGradient(0, ty, 0, ty + th)
+                grad_t.add_color_stop_rgb(0.0, 27 / 255.0, 91 / 255.0, 255 / 255.0)
+                grad_t.add_color_stop_rgb(1.0, 17 / 255.0, 57 / 255.0, 166 / 255.0)
+                cr.set_source(grad_t)
+                cr.fill()
+                cr.restore()
+            if self.focus_btn_label.get_visible():
+                fa = self.focus_btn_label.get_allocation()
+                if fa.width > 6:
+                    fc = _normalize_focus_dict((self.hud_config or {}).get("focus"))
+                    is_on = fc["stat"] is not None
+                    fx = max(4.0, fa.x - 6.0)
+                    fy = 4.5
+                    fw = min(pw - fx - 3.0, max(32.0, fa.width + 12.0))
+                    fh = max(16.0, ph - 7.0)
+                    _rounded_rect_path(fx, fy, fw, fh, min(7.5, fh / 2.0))
+                    if is_on:
+                        grad_f = self.cairo.LinearGradient(0, fy, 0, fy + fh)
+                        grad_f.add_color_stop_rgb(0.0, 255 / 255.0, 81 / 255.0, 38 / 255.0)
+                        grad_f.add_color_stop_rgb(1.0, 224 / 255.0, 58 / 255.0, 18 / 255.0)
+                        cr.set_source(grad_f)
+                        cr.fill_preserve()
+                        cr.set_source_rgba(*HUD_INK_STROKE_RGBA)
+                        cr.set_line_width(1.1)
+                        cr.stroke()
+                    else:
+                        cr.set_source_rgba(234 / 255.0, 241 / 255.0, 255 / 255.0, 0.92)
+                        cr.fill_preserve()
+                        cr.set_source_rgba(20 / 255.0, 35 / 255.0, 66 / 255.0, 0.45)
+                        cr.set_line_width(1.0)
+                        cr.stroke()
+            return False
+
+        # 经典紧凑悬浮卡片模式 & 选人编队多行展开面板
+        r = 10.5
+        _rounded_rect_path(0.6, 0.6, max(2, w - 1.2), max(2, h - 1.2), r)
+        grad = self.cairo.LinearGradient(0, 0, 0, h)
+        grad.add_color_stop_rgba(0.0, 26 / 255.0, 46 / 255.0, 74 / 255.0, 0.92)
+        grad.add_color_stop_rgba(1.0, 34 / 255.0, 58 / 255.0, 92 / 255.0, 0.94)
+        cr.set_source(grad)
+        cr.fill_preserve()
+
+        cr.save()
+        cr.clip()
+        if (not self.collapsed or is_initactor_card) and h > 30:
+            h_alloc = self.header_ev.get_allocation()
+            hdr_h = max(26, h_alloc.height if h_alloc.height > 1 else 26)
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.055)
+            cr.rectangle(0, 0, w, hdr_h)
+            cr.fill()
+
+            cr.set_source_rgba(125 / 255.0, 211 / 255.0, 252 / 255.0, 0.18)
+            cr.set_line_width(1.0)
+            cr.move_to(0, hdr_h + 0.5)
+            cr.line_to(w, hdr_h + 0.5)
+            cr.stroke()
+
+            if self.tip_box.get_visible():
+                t_alloc = self.tip_box.get_allocation()
+                if t_alloc.y > hdr_h + 4:
+                    div_y = t_alloc.y - 4
+                    cr.set_source_rgba(56 / 255.0, 189 / 255.0, 248 / 255.0, 0.075)
+                    cr.rectangle(0, div_y, w, h - div_y)
+                    cr.fill()
+                    cr.set_source_rgba(125 / 255.0, 211 / 255.0, 252 / 255.0, 0.18)
+                    cr.set_line_width(1.0)
+                    cr.move_to(10, div_y + 0.5)
+                    cr.line_to(w - 10, div_y + 0.5)
+                    cr.stroke()
+        cr.restore()
+
+        _rounded_rect_path(0.6, 0.6, max(2, w - 1.2), max(2, h - 1.2), r)
+        cr.set_source_rgba(125 / 255.0, 211 / 255.0, 252 / 255.0, 0.46)
+        cr.set_line_width(1.15)
+        cr.stroke()
+
+        if self.focus_btn_label.get_visible():
+            fa = self.focus_btn_label.get_allocation()
+            if fa.width > 6:
+                fc = _normalize_focus_dict((self.hud_config or {}).get("focus"))
+                is_on = fc["stat"] is not None
+                fx = max(4.0, fa.x - 5.0)
+                fy = max(3.0, fa.y - 2.0)
+                fw = min(w - fx - 5.0, max(30.0, fa.width + 10.0))
+                fh = max(16.0, fa.height + 4.0)
+                _rounded_rect_path(fx, fy, fw, fh, fh / 2.0)
+                if is_on:
+                    grad_f = self.cairo.LinearGradient(0, fy, 0, fy + fh)
+                    grad_f.add_color_stop_rgb(0.0, 245 / 255.0, 158 / 255.0, 11 / 255.0)
+                    grad_f.add_color_stop_rgb(1.0, 217 / 255.0, 119 / 255.0, 6 / 255.0)
+                    cr.set_source(grad_f)
+                    cr.fill()
+                else:
+                    cr.set_source_rgba(148 / 255.0, 163 / 255.0, 184 / 255.0, 0.16)
+                    cr.fill_preserve()
+                    cr.set_source_rgba(148 / 255.0, 163 / 255.0, 184 / 255.0, 0.36)
+                    cr.set_line_width(0.9)
+                    cr.stroke()
+        return False
+
+    def _get_diegetic_handle_width(self, alloc) -> int:
+        if self.slot_tag_label.get_visible():
+            ta = self.slot_tag_label.get_allocation()
+            if ta.width > 8:
+                return min(alloc.width, max(54, ta.x + ta.width + 10))
+        return min(68, max(36, alloc.width))
+
+    def _get_focus_btn_rect(self, alloc) -> Optional[tuple[int, int, int, int]]:
+        """返回右侧专项偏科小开关在主窗体内的可点击矩形 (x, y, w, h)。"""
+        if not self.focus_btn_label.get_visible():
+            return None
+        fa = self.focus_btn_label.get_allocation()
+        if fa.width <= 4 or fa.height <= 4:
+            return None
+        fx = max(0, int(fa.x) - 7)
+        fy = 0 if self.diegetic_mode else max(0, int(fa.y) - 3)
+        fw = min(max(1, alloc.width - fx), int(fa.width) + 14)
+        fh = alloc.height if self.diegetic_mode else min(max(1, alloc.height - fy), int(fa.height) + 6)
+        return (fx, fy, fw, fh)
+
+    def _on_size_allocate(self, widget, alloc):
+        """
+        动态裁剪鼠标可点击输入区域：
+        - 原生贴身角标模式 (diegetic_mode=True)：左侧天蓝小胶囊标签 + 右侧🎯特化小开关接收鼠标事件，中间文字 100% 穿透！
+        - 经典紧凑卡片模式 (diegetic_mode=False)：仅顶部标题栏（含右侧🎯小开关）可点击/拖拽，正文区 100% 穿透！
+        """
+        if getattr(self, "_closing", False):
+            return
+        gdk_win = self.win.get_window()
+        if not gdk_win:
+            return
+        if self._scene_hidden:
+            reg = self.cairo.Region(self.cairo.RectangleInt(0, 0, 0, 0))
+        elif self.diegetic_mode:
+            handle_w = self._get_diegetic_handle_width(alloc)
+            reg = self.cairo.Region(self.cairo.RectangleInt(0, 0, handle_w, alloc.height))
+            f_rect = self._get_focus_btn_rect(alloc)
+            if f_rect:
+                fx, fy, fw, fh = f_rect
+                reg.union(self.cairo.RectangleInt(fx, fy, fw, fh))
+        else:
+            h_alloc = self.header_ev.get_allocation()
+            raw_hdr_h = max(30, h_alloc.height if h_alloc.height > 1 else 30)
+            header_h = alloc.height if self.collapsed else min(raw_hdr_h, alloc.height)
+            reg = self.cairo.Region(self.cairo.RectangleInt(0, 0, alloc.width, header_h))
+        if self._gdk_display:
+            self._gdk_display.error_trap_push()
+        try:
+            gdk_win.input_shape_combine_region(reg, 0, 0)
+        finally:
+            if self._gdk_display:
+                self._gdk_display.error_trap_pop_ignored()
+
+    def close_cleanly(self, quit_main_loop: bool = True):
+        """
+        优雅卸载主窗口与全部 8 枚卫星徽章微窗：
+        显式执行透明重绘 + move(-4096,-4096) + XUnmapWindow(gdk_win.hide) + GDK flush/sync，
+        确保 275Hz cosmic-comp 合成器图层 100% 零残影卸载。
+        """
+        if getattr(self, "_closing", False):
+            return
+        self._closing = True
+        self._cancel_pred_timeout()
+        try:
+            if self._gdk_display:
+                self._gdk_display.error_trap_push()
+            for pill in getattr(self, "badge_pool", ()):
+                pill.destroy_cleanly()
+            if getattr(self, "_live_scan_pill", None) is not None:
+                self._live_scan_pill.destroy_cleanly()
+            self.win.queue_draw()
+            self.win.resize(1, 1)
+            self.win.move(-4096, -4096)
+            while self.Gtk.events_pending():
+                self.Gtk.main_iteration_do(False)
+            gdk_win = self.win.get_window()
+            if gdk_win:
+                gdk_win.hide()
+            self.win.hide()
+            if self._gdk_display:
+                self._gdk_display.flush()
+                self._gdk_display.sync()
+            time.sleep(0.06)
+            while self.Gtk.events_pending():
+                self.Gtk.main_iteration_do(False)
+            self.win.destroy()
+            if self._gdk_display:
+                self._gdk_display.flush()
+                self._gdk_display.sync()
+                self._gdk_display.error_trap_pop_ignored()
+                if getattr(self, "_root_x11_trap_active", False):
+                    self._root_x11_trap_active = False
+                    self._gdk_display.error_trap_pop_ignored()
+        except Exception:
+            pass
+        if quit_main_loop:
+            try:
+                if self.Gtk.main_level() > 0:
+                    self.Gtk.main_quit()
+            except Exception:
+                pass
+
+    def toggle_diegetic_mode_debounced(self):
+        """右键点击 🏀 小把手：在『原生贴身角标 + 底部槽迷你条』与『经典紧凑悬浮卡片』间一键热切。"""
+        now = time.time()
+        if now - self._last_toggle_ts < 0.25:
+            return
+        self._last_toggle_ts = now
+        self.diegetic_mode = not self.diegetic_mode
+        if not self.diegetic_mode:
+            self.collapsed = False
+            self.hide_all_badges()
+        if self._active_view_mode == "initactor" and self._last_note_adv:
+            self.render_note_selection(self._last_note_adv, self._last_note_scan_badge, self._last_note_scan_status)
+        elif self._last_state is not None:
+            self.refresh_scene_overlay(self._last_state)
+        else:
+            self._apply_current_markup()
+
+    def _toggle_collapse_debounced(self):
+        now = time.time()
+        if now - self._last_toggle_ts < 0.25:
+            return
+        self._last_toggle_ts = now
+        self.collapsed = not self.collapsed
+        self._apply_current_markup()
+
+    def _trigger_scan_debounced(self):
+        now = time.time()
+        if now - self._last_scan_ts < 1.0:
+            return
+        self._last_scan_ts = now
+        if self.on_auto_scan_cb:
+            self.on_auto_scan_cb()
+
+    def _toggle_focus_debounced(self, cycle: bool = False):
+        """点击 HUD 顶栏右侧 🎯 小开关：左键一键开/关特化（默认投射），右键六维循环切换，实时落盘并 0 延迟重算角标。"""
+        now = time.time()
+        if now - self._last_focus_toggle_ts < 0.28:
+            return
+        self._last_focus_toggle_ts = now
+        cfg = load_hud_config()
+        fc = _normalize_focus_dict(cfg.get("focus"))
+        if cycle:
+            cur_st = fc["stat"]
+            if cur_st is None:
+                fc["stat"] = fc["last_stat"] or DEFAULT_FOCUS_STAT
+            elif cur_st >= 106:
+                fc["stat"] = None
+            else:
+                fc["stat"] = cur_st + 1
+            if fc["stat"] is not None:
+                fc["last_stat"] = fc["stat"]
+        else:
+            if fc["stat"] is not None:
+                fc["stat"] = None
+            else:
+                fc["stat"] = fc["last_stat"] or DEFAULT_FOCUS_STAT
+        cfg["focus"] = fc
+        saved = save_hud_config(cfg)
+        self.hud_config = saved
+        if fc["stat"] is not None:
+            st_nm = STAT_NAMES.get(fc["stat"], str(fc["stat"]))
+            print(f"\n🎯 [HUD小开关] 已开启【{st_nm}特化】 (倍率 ×{fc['bonus']:.2f})，正在重算当前界面推荐...")
+        else:
+            print("\n⚪ [HUD小开关] 已关闭专项特化，切回纯评分模式，正在重算当前界面推荐...")
+        if self.on_focus_changed_cb:
+            self.on_focus_changed_cb(saved)
+        else:
+            self.set_hud_config(saved, state=self._last_state)
+
+    def _update_focus_btn_label(self):
+        """刷新顶栏右侧 🎯 专项特化小开关文案与配色。"""
+        fc = _normalize_focus_dict((self.hud_config or {}).get("focus"))
+        is_on = fc["stat"] is not None
+        st_id = fc["stat"] if is_on else (fc["last_stat"] or DEFAULT_FOCUS_STAT)
+        short_1 = SHORT_STAT_NAMES.get(st_id, "投")
+        full_2 = STAT_NAMES.get(st_id, "投射")
+        is_initactor = self.diegetic_mode and (self._active_view_mode == "initactor") and bool(
+            self.equip_icons_data or self.full_markup
+        )
+        is_native_slot = self.diegetic_mode and not is_initactor
+        if is_native_slot:
+            gh = self.last_game_rect[3] if self.last_game_rect else 1080
+            scale = max(0.84, min(1.30, gh / 1080.0))
+            pt_f = round(10.8 * scale, 1)
+            if is_on:
+                mk = f"<span font_desc='Noto Sans CJK SC Black {pt_f}' foreground='#FFFFFF'>◆ {html.escape(full_2)}</span>"
+            else:
+                mk = f"<span font_desc='Noto Sans CJK SC Bold {pt_f}' foreground='#435370'>◆ {html.escape(short_1)}</span>"
+        else:
+            if is_on:
+                mk = f"<span size='x-small' weight='bold' foreground='#FFFFFF'>◆ {html.escape(full_2)}</span>"
+            else:
+                mk = f"<span size='x-small' foreground='#94A3B8'>◆ {html.escape(short_1)}关</span>"
+        self.focus_btn_label.set_markup(mk)
+        self.focus_btn_label.show()
+
+    # ── HUDControllerBase Linux GTK 平台薄适配钩子 ──
+
+    def _schedule_timer_ms(self, delay_ms: int, callback):
+        return self.GLib.timeout_add(delay_ms, callback)
+
+    def _cancel_timer(self, job) -> None:
+        self.GLib.source_remove(job)
+
+    def _on_header_avatar_char(self, char_id: Optional[int]) -> None:
+        self._set_header_avatar_by_char(char_id)
+
+    def _on_scene_hidden(self) -> None:
+        self._set_scene_hidden(True)
+
+    def _on_scene_initactor(self, note_enabled: bool) -> None:
+        if not note_enabled:
+            self._set_scene_hidden(True)
+            return
+        self.hide_all_badges()
+        self._set_scene_hidden(False, refresh_markup=False)
+        self._apply_current_markup(sync_badges=False)
+
+    def _on_scene_badges_ready(self, mode: str, state: dict, specs: list[dict], trough_line: str) -> None:
+        if trough_line:
+            self.trough_markup = trough_line
+        self._set_scene_hidden(False, refresh_markup=False)
+        self._set_header_avatar_by_char(extract_active_char_id(state))
+        if not self.diegetic_mode:
+            self.hide_all_badges()
+            self._apply_current_markup(sync_badges=False)
+            return
+        self._active_badge_specs = list(specs or [])
+        self._apply_current_markup(sync_badges=False)
+        self._apply_badge_specs(specs)
+
+    def _on_scene_fallback(self, mode: str, state: dict) -> None:
+        self._set_scene_hidden(False, refresh_markup=False)
+        self._apply_current_markup(sync_badges=False)
+
+    def _live_scan_overlay_allowed(self, game_hwnd: int, rect, force: bool):
+        pill = getattr(self, "_live_scan_pill", None)
+        if pill is None:
+            return False, None
+        now = time.time()
+        if force or self.last_game_rect is None or (now - self._last_rect_query_ts >= 1.2):
+            self._last_rect_query_ts = now
+            q_rect = self._query_game_rect()
+            if q_rect:
+                self.last_game_rect = q_rect
+        eff_rect = rect or self.last_game_rect
+        return (bool(eff_rect), eff_rect)
+
+    def _is_live_scan_badge_visible(self) -> bool:
+        pill = getattr(self, "_live_scan_pill", None)
+        return bool(pill is not None and getattr(pill, "_visible", False))
+
+    def _show_live_scan_badge(self, spec: dict, rect: tuple[int, int, int, int], scan_state: dict) -> None:
+        pill = getattr(self, "_live_scan_pill", None)
+        if pill is None:
+            return
+        pill.show_at(
+            markup=spec.get("markup", ""),
+            rect=rect,
+            rx=spec.get("rx", 0.5),
+            ry=spec.get("ry", 0.056),
+            anchor=spec.get("anchor", "center"),
+            style_key=spec.get("style", "second"),
+            left_markup=spec.get("left", ""),
+            right_markup=spec.get("right", ""),
+            with_tail=False,
+            font_scale=1.0,
+        )
+
+    def _hide_live_scan_badge(self) -> None:
+        pill = getattr(self, "_live_scan_pill", None)
+        if pill is not None:
+            pill.hide_pill()
+
+    def _raise_live_scan_badge_if_needed(self) -> None:
+        pill = getattr(self, "_live_scan_pill", None)
+        if pill is not None and pill._visible and not pill._closing:
+            if not pill.win.get_visible():
+                pill.win.show_all()
+            if not getattr(pill, "_pending_reveal", False):
+                self.Gtk.Widget.set_opacity(pill.win, 1.0)
+            pw_gdk = pill.win.get_window()
+            if pw_gdk:
+                pw_gdk.raise_()
+
+    def _on_note_selection_before_render(self, adv: dict, scan_badge: str, scan_status_line: str) -> bool:
+        self._last_note_scan_badge = scan_badge
+        self._last_note_scan_status = scan_status_line
+        self._active_view_mode = "initactor"
+        if not self._rec_enabled("note"):
+            self._set_scene_hidden(True)
+            return False
+        self._set_scene_hidden(False)
+        self.hide_all_badges()
+        return True
+
+    def _build_note_selection_header(self, cname: str, pos: str, scan_badge: str) -> str:
+        badge_html = f"  <span size='x-small' foreground='#4ade80'>{html.escape(scan_badge)}</span>" if scan_badge else ""
+        return (
+            f"<span weight='bold' foreground='#38bdf8'>🏀 📒 选人配装</span>  "
+            f"<span foreground='#f8fafc' weight='bold'>{cname}</span>"
+            f"<span size='small' foreground='#94a3b8'>({pos})</span>"
+            f"{badge_html}  <span size='x-small' foreground='#7dd3fc'>双击🏀扫笔记 · 右键切卡片</span>"
+        )
+
+    def _finish_rendered_scene(
+        self,
+        markup_str: str,
+        *,
+        mini_summary: str,
+        tip_markup: str = "",
+        trough_summary: Optional[str] = None,
+        equip_icons: Optional[list] = None,
+        refresh_state: Optional[dict] = None,
+    ) -> None:
+        self.set_markup(
+            markup_str,
+            mini_summary=mini_summary,
+            equip_icons=equip_icons,
+            tip_markup=tip_markup,
+            trough_summary=trough_summary,
+            refresh_now=(refresh_state is None),
+        )
+        if refresh_state is not None:
+            self.refresh_scene_overlay(refresh_state)
+
+    def _poll_x11_pointer(self):
+        """25ms GDK X11 根窗口指针轮询：支持全屏游戏下 🏀 把手拖拽、右侧🎯小开关热切、左键双击扫笔记、右键热切角标/卡片模式。"""
+        if getattr(self, "_closing", False) or not self._gdk_root or not self._gdk_pointer:
+            return False
+        if self._scene_hidden:
+            return True
+        try:
+            if self._gdk_display:
+                self._gdk_display.error_trap_push()
+            try:
+                _, px, py, mask = self._gdk_root.get_device_position(self._gdk_pointer)
+                mval = int(mask)
+                btn1 = bool(mval & int(self.Gdk.ModifierType.BUTTON1_MASK))
+                btn2 = bool(mval & int(self.Gdk.ModifierType.BUTTON2_MASK))
+                btn3 = bool(mval & int(self.Gdk.ModifierType.BUTTON3_MASK))
+
+                wx, wy = self.win.get_position()
+                alloc = self.win.get_allocation()
+                if self.diegetic_mode:
+                    hit_w = self._get_diegetic_handle_width(alloc)
+                    hit_h = alloc.height
+                else:
+                    h_alloc = self.header_ev.get_allocation()
+                    hit_w = alloc.width
+                    hit_h = alloc.height if self.collapsed else max(30, h_alloc.height if h_alloc.height > 1 else 30)
+
+                f_rect = self._get_focus_btn_rect(alloc)
+                in_focus_btn = bool(
+                    f_rect
+                    and (wx + f_rect[0] - 2 <= px <= wx + f_rect[0] + f_rect[2] + 2)
+                    and (wy + f_rect[1] - 2 <= py <= wy + f_rect[1] + f_rect[3] + 2)
+                )
+                in_interactive = (not in_focus_btn) and (wx - 3 <= px <= wx + hit_w + 3) and (wy - 3 <= py <= wy + hit_h + 3)
+                in_left_ball = (not in_focus_btn) and (wx - 3 <= px <= wx + max(56, hit_w)) and (wy - 3 <= py <= wy + hit_h + 3)
+
+                if btn1 and not self._prev_btn1:
+                    if in_focus_btn:
+                        self.drag_active = False
+                        self._toggle_focus_debounced(cycle=False)
+                    elif in_interactive:
+                        now = time.time()
+                        if (
+                            now - self._last_btn1_press_ts <= 0.40
+                            and abs(px - self._last_btn1_press_pos[0]) <= 8
+                            and abs(py - self._last_btn1_press_pos[1]) <= 8
+                        ):
+                            self.drag_active = False
+                            self._last_btn1_press_ts = 0.0
+                            self._trigger_scan_debounced()
+                        else:
+                            self._last_btn1_press_ts = now
+                            self._last_btn1_press_pos = (px, py)
+                            self.drag_active = True
+                            self.drag_start_root = (px, py)
+                            self.drag_start_win = (wx, wy)
+                    elif (
+                        self.diegetic_mode
+                        and self._last_state is not None
+                        and self.last_game_rect
+                        and self._active_view_mode in ("ycjm01", "weekend_main")
+                        and not (self._pred_view.is_active() and self._pred_view.target_mode == "ycjm02")
+                        and hit_test_train_entry_click(
+                            self._active_view_mode,
+                            self._last_state,
+                            self.last_game_rect,
+                            px,
+                            py,
+                            self.anchors,
+                        )
+                    ):
+                        self._trigger_predictive_ycjm02(self._active_view_mode)
+                    elif (
+                        self.diegetic_mode
+                        and self._last_state is not None
+                        and self.last_game_rect
+                        and self._active_view_mode == "ycjm02"
+                        and hit_test_train_back_click(
+                            self._active_view_mode,
+                            self._last_state,
+                            self.last_game_rect,
+                            px,
+                            py,
+                            self.anchors,
+                        )
+                    ):
+                        self._trigger_predictive_train_back()
+                elif btn1 and self.drag_active:
+                    dx = px - self.drag_start_root[0]
+                    dy = py - self.drag_start_root[1]
+                    nx = max(0, self.drag_start_win[0] + dx)
+                    ny = max(0, self.drag_start_win[1] + dy)
+                    if nx != wx or ny != wy:
+                        self.win.move(nx, ny)
+                        self.manual_pos = (nx, ny)
+                        if self.last_game_rect:
+                            gx, gy, _, _ = self.last_game_rect
+                            if self.diegetic_mode:
+                                if self._uses_bottom_trough():
+                                    self.trough_custom_offset = (nx - gx, ny - gy)
+                                else:
+                                    self._top_slot_custom_offset = (nx - gx, ny - gy)
+                            else:
+                                self.custom_offset = (nx - gx, ny - gy)
+                elif not btn1 and self.drag_active:
+                    self.drag_active = False
+                    wx, wy = self.win.get_position()
+                    self.manual_pos = (wx, wy)
+                    if self.last_game_rect:
+                        gx, gy, _, _ = self.last_game_rect
+                        if self.diegetic_mode:
+                            if self._uses_bottom_trough():
+                                self.trough_custom_offset = (wx - gx, wy - gy)
+                            else:
+                                self._top_slot_custom_offset = (wx - gx, wy - gy)
+                        else:
+                            self.custom_offset = (wx - gx, wy - gy)
+            finally:
+                if self._gdk_display:
+                    self._gdk_display.error_trap_pop_ignored()
+
+            if btn3 and not self._prev_btn3:
+                if in_focus_btn:
+                    self._toggle_focus_debounced(cycle=True)
+                elif in_interactive:
+                    if self.diegetic_mode or in_left_ball:
+                        self.toggle_diegetic_mode_debounced()
+                    else:
+                        self._toggle_collapse_debounced()
+
+            if btn2 and not self._prev_btn2 and in_interactive:
+                self._trigger_scan_debounced()
+
+            self._prev_btn1 = btn1
+            self._prev_btn2 = btn2
+            self._prev_btn3 = btn3
+        except Exception:
+            pass
+        return True
+
+    def _on_header_press(self, widget, event):
+        alloc = self.win.get_allocation()
+        f_rect = self._get_focus_btn_rect(alloc)
+        in_focus = bool(
+            f_rect
+            and (f_rect[0] - 2 <= event.x <= f_rect[0] + f_rect[2] + 2)
+            and (f_rect[1] - 2 <= event.y <= f_rect[1] + f_rect[3] + 2)
+        )
+        if in_focus:
+            if event.button == 1:
+                self._toggle_focus_debounced(cycle=False)
+                return True
+            elif event.button == 3:
+                self._toggle_focus_debounced(cycle=True)
+                return True
+        if event.button == 2 or (event.button == 1 and event.type == self.Gdk.EventType._2BUTTON_PRESS):
+            self.drag_active = False
+            self._trigger_scan_debounced()
+            return True
+        if event.button == 1:
+            self.drag_active = True
+            self.drag_start_root = (int(event.x_root), int(event.y_root))
+            wx, wy = self.win.get_position()
+            self.drag_start_win = (wx, wy)
+            return True
+        elif event.button == 3:
+            if self.diegetic_mode or event.x <= 68:
+                self.toggle_diegetic_mode_debounced()
+            else:
+                self._toggle_collapse_debounced()
+            return True
+        return False
+
+    def _on_header_release(self, widget, event):
+        if event.button == 1 and self.drag_active:
+            self.drag_active = False
+            wx, wy = self.win.get_position()
+            self.manual_pos = (wx, wy)
+            if self.last_game_rect:
+                gx, gy, _, _ = self.last_game_rect
+                if self.diegetic_mode:
+                    if self._uses_bottom_trough():
+                        self.trough_custom_offset = (wx - gx, wy - gy)
+                    else:
+                        self._top_slot_custom_offset = (wx - gx, wy - gy)
+                else:
+                    self.custom_offset = (wx - gx, wy - gy)
+            return True
+        return False
+
+    def _on_header_motion(self, widget, event):
+        if self.drag_active:
+            dx = int(event.x_root) - self.drag_start_root[0]
+            dy = int(event.y_root) - self.drag_start_root[1]
+            nx = max(0, self.drag_start_win[0] + dx)
+            ny = max(0, self.drag_start_win[1] + dy)
+            self.win.move(nx, ny)
+            self.manual_pos = (nx, ny)
+            if self.last_game_rect:
+                gx, gy, _, _ = self.last_game_rect
+                if self.diegetic_mode:
+                    if self._uses_bottom_trough():
+                        self.trough_custom_offset = (nx - gx, ny - gy)
+                    else:
+                        self._top_slot_custom_offset = (nx - gx, ny - gy)
+                else:
+                    self.custom_offset = (nx - gx, ny - gy)
+            return True
+        return False
+
+    def _query_game_rect(self):
+        try:
+            out = subprocess.check_output(
+                ["xwininfo", "-name", "篮球少女：飞跃巅峰"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=0.35,
+            )
+            if "IsViewable" not in out:
+                return None
+            mx = re.search(r"Absolute upper-left X:\s+(-?\d+)", out)
+            my = re.search(r"Absolute upper-left Y:\s+(-?\d+)", out)
+            mw = re.search(r"Width:\s+(\d+)", out)
+            mh = re.search(r"Height:\s+(\d+)", out)
+            if mx and my and mw and mh:
+                return (int(mx.group(1)), int(my.group(1)), int(mw.group(1)), int(mh.group(1)))
+        except subprocess.TimeoutExpired:
+            return self.last_game_rect
+        except Exception:
+            pass
+        return self.last_game_rect
+
+    def sync_position_and_raise(self, force=False, sync_badges: Optional[bool] = None):
+        if getattr(self, "_closing", False):
+            return False
+        try:
+            self._sync_live_scan_overlay(force=force)
+            # 400ms 守护自愈：若底层 state 真实视图模式与当前 HUD 缓存模式/显隐失步（如跨行批次切换后），立即自动重刷对齐
+            if (
+                not force
+                and not getattr(self, "_in_scene_refresh", False)
+                and self._last_state is not None
+            ):
+                live_mode = self._resolve_effective_view_mode(
+                    compute_active_hud_view_mode(self._last_state),
+                    self._last_state,
+                )
+                if live_mode != self._active_view_mode or (live_mode == "hidden" and not self._scene_hidden):
+                    self.refresh_scene_overlay(self._last_state)
+                    return True
+            if self._scene_hidden:
+                if self._gdk_display:
+                    self._gdk_display.error_trap_push()
+                try:
+                    self.Gtk.Widget.set_opacity(self.win, 0.0)
+                    cur_x, cur_y = self.win.get_position()
+                    if cur_x > -4000 or cur_y > -4000:
+                        self.win.move(-8192, -8192)
+                finally:
+                    if self._gdk_display:
+                        self._gdk_display.error_trap_pop_ignored()
+                return True
+            if self.drag_active:
+                return True
+            now = time.time()
+            prev_rect = self.last_game_rect
+            if force or (now - self._last_rect_query_ts >= 1.2):
+                self._last_rect_query_ts = now
+                rect = self._query_game_rect()
+            else:
+                rect = self.last_game_rect
+            try:
+                _, nat_req = self.win.get_preferred_size()
+                pref_w, pref_h = nat_req.width, nat_req.height
+            except Exception:
+                pref_w, pref_h = 0, 0
+            alloc = self.win.get_allocation()
+            hud_w = max(40, int(pref_w)) if pref_w > 40 else (alloc.width if alloc.width > 40 else 280)
+            hud_h = max(20, int(pref_h)) if pref_h > 18 else (alloc.height if alloc.height > 18 else 36)
+
+            if self._gdk_display:
+                self._gdk_display.error_trap_push()
+            try:
+                if rect:
+                    self.last_game_rect = rect
+                    content_rect = compute_game_content_box(rect) or rect
+                    gx, gy, gw, gh = content_rect
+                    if self.diegetic_mode:
+                        use_bot = self._uses_bottom_trough()
+                        cust_off = self.trough_custom_offset if use_bot else getattr(self, "_top_slot_custom_offset", None)
+                        if cust_off is not None:
+                            dx, dy = cust_off
+                            target_x = max(0, gx + dx)
+                            target_y = max(30, gy + dy)
+                        elif use_bot:
+                            tr_cfg = self.anchors.get("bottom_trough", {"rx": 0.530, "ry": 0.915})
+                            cx = int(gx + gw * float(tr_cfg.get("rx", 0.530)))
+                            cy = int(gy + gh * float(tr_cfg.get("ry", 0.915)))
+                            target_x = max(gx + 8, min(gx + gw - hud_w - 8, cx - hud_w // 2))
+                            target_y = max(34, min(gy + gh - hud_h - 4, cy - hud_h // 2))
+                        else:
+                            # 嵌入顶部纯白状态栏『¥ 120』与右侧『3x』之间的天然空槽 (rx=0.665, ry=0.042)
+                            ts_cfg = self.anchors.get("top_bar_slot", {"rx": 0.665, "ry": 0.042})
+                            cx = int(gx + gw * float(ts_cfg.get("rx", 0.665)))
+                            cy = int(gy + gh * float(ts_cfg.get("ry", 0.042)))
+                            min_x = int(gx + gw * 0.582)
+                            max_x = max(min_x, int(gx + gw * 0.748) - hud_w)
+                            target_x = max(min_x, min(max_x, cx - hud_w // 2))
+                            target_y = max(30, min(gy + gh - hud_h - 4, cy - hud_h // 2))
+                    else:
+                        if self.custom_offset is not None:
+                            dx, dy = self.custom_offset
+                            target_x = max(0, gx + dx)
+                            target_y = max(38, gy + dy)
+                        else:
+                            margin_r, margin_t = 14, 10
+                            target_x = max(0, gx + gw - hud_w - margin_r)
+                            target_y = max(38, gy + margin_t)
+                    cur_x, cur_y = self.win.get_position()
+                    cur_w, cur_h = self.win.get_size()
+                    need_geom = (
+                        force
+                        or abs(cur_x - target_x) > 2
+                        or abs(cur_y - target_y) > 2
+                        or abs(cur_w - hud_w) > 1
+                        or abs(cur_h - hud_h) > 1
+                    )
+                    if need_geom:
+                        gdk_w = self.win.get_window()
+                        if gdk_w is not None:
+                            gdk_w.move_resize(target_x, target_y, hud_w, hud_h)
+                        if abs(cur_w - hud_w) > 1 or abs(cur_h - hud_h) > 1:
+                            self.win.resize(hud_w, hud_h)
+                        self.win.move(target_x, target_y)
+                    should_sync_badges = (
+                        bool(sync_badges)
+                        if sync_badges is not None
+                        else bool(rect != prev_rect)
+                    )
+                    if self.diegetic_mode and self._active_badge_specs and should_sync_badges:
+                        self._apply_badge_specs(self._active_badge_specs)
+                elif self.manual_pos is not None:
+                    cur_x, cur_y = self.win.get_position()
+                    tx, ty = self.manual_pos
+                    if force or abs(cur_x - tx) > 2 or abs(cur_y - ty) > 2:
+                        self.win.move(tx, ty)
+                elif force:
+                    if self.diegetic_mode:
+                        self.win.move(1280, 72)
+                    else:
+                        self.win.move(1980, 40)
+
+                if not self.win.get_visible():
+                    self.win.show()
+                self.Gtk.Widget.set_opacity(self.win, 1.0)
+                gdk_win = self.win.get_window()
+                if gdk_win:
+                    if hasattr(gdk_win, "is_viewable") and not gdk_win.is_viewable():
+                        self.win.show()
+                    gdk_win.raise_()
+                if self.diegetic_mode:
+                    for pill in self.badge_pool[: len(self._active_badge_specs)]:
+                        if pill._visible and not pill._closing:
+                            if not pill.win.get_visible():
+                                pill.win.show_all()
+                            if not getattr(pill, "_pending_reveal", False):
+                                self.Gtk.Widget.set_opacity(pill.win, 1.0)
+                            pw_gdk = pill.win.get_window()
+                            if pw_gdk:
+                                if hasattr(pw_gdk, "is_viewable") and not pw_gdk.is_viewable():
+                                    pill.win.show_all()
+                                pw_gdk.raise_()
+            finally:
+                if self._gdk_display:
+                    self._gdk_display.error_trap_pop_ignored()
+        except Exception:
+            pass
+        return True
+
+    def _load_scaled_pixbuf(self, path: str, size: int = 22):
+        if not path or not os.path.exists(path):
+            return None
+        key = (path, size)
+        if key not in self._pixbuf_cache:
+            try:
+                self._pixbuf_cache[key] = self.GdkPixbuf.Pixbuf.new_from_file_at_scale(path, size, size, True)
+            except Exception:
+                self._pixbuf_cache[key] = None
+        return self._pixbuf_cache[key]
+
+    def _build_q_avatar_pixbuf(self, char_id: Optional[int], size: int = 24):
+        """懒加载并 LRU 缓存带 1.5px #142342 描边环的 24×24 圆形 Q 版小头像，缺失时平滑降级几何星徽。"""
+        import math
+
+        sz = max(18, int(size))
+        norm_cid = None
+        if char_id is not None:
+            try:
+                v = int(char_id)
+                if v > 0:
+                    norm_cid = v
+            except (TypeError, ValueError):
+                norm_cid = None
+        key = (norm_cid, sz)
+        cached = self._q_avatar_pixbuf_cache.get(key)
+        if cached is not None:
+            self._q_avatar_pixbuf_cache.move_to_end(key)
+            return cached
+
+        pb_out = None
+        try:
+            surf = self.cairo.ImageSurface(self.cairo.FORMAT_ARGB32, sz, sz)
+            cr = self.cairo.Context(surf)
+            cx, cy = sz * 0.5, sz * 0.5
+            r_in = max(4.0, sz * 0.5 - 1.2)
+            path = resolve_q_avatar_path(norm_cid)
+            drawn_img = False
+            if path and os.path.isfile(path):
+                try:
+                    raw_pb = self.GdkPixbuf.Pixbuf.new_from_file_at_scale(path, sz, sz, False)
+                    if raw_pb is not None:
+                        cr.save()
+                        cr.arc(cx, cy, r_in, 0, 2 * math.pi)
+                        cr.clip()
+                        cr.set_source_rgb(*HUD_PAPER_RGB)
+                        cr.paint()
+                        self.Gdk.cairo_set_source_pixbuf(cr, raw_pb, 0, 0)
+                        cr.paint()
+                        cr.restore()
+                        drawn_img = True
+                except Exception:
+                    drawn_img = False
+            if not drawn_img:
+                cr.save()
+                cr.arc(cx, cy, r_in, 0, 2 * math.pi)
+                cr.clip()
+                grad = self.cairo.LinearGradient(0, 0, 0, sz)
+                grad.add_color_stop_rgb(0.0, 27 / 255.0, 91 / 255.0, 255 / 255.0)
+                grad.add_color_stop_rgb(1.0, 17 / 255.0, 57 / 255.0, 166 / 255.0)
+                cr.set_source(grad)
+                cr.paint()
+                cr.move_to(sz * 0.58, 0)
+                cr.line_to(sz, 0)
+                cr.line_to(sz * 0.72, sz)
+                cr.line_to(sz * 0.34, sz)
+                cr.close_path()
+                cr.set_source_rgba(255 / 255.0, 81 / 255.0, 38 / 255.0, 0.70)
+                cr.fill()
+                # 冠军金五角星
+                r_o, r_s = sz * 0.31, sz * 0.135
+                cr.new_path()
+                for i in range(10):
+                    ang = -math.pi * 0.5 + i * (math.pi / 5.0)
+                    rr = r_o if (i % 2 == 0) else r_s
+                    px, py = cx + rr * math.cos(ang), cy + rr * math.sin(ang)
+                    if i == 0:
+                        cr.move_to(px, py)
+                    else:
+                        cr.line_to(px, py)
+                cr.close_path()
+                cr.set_source_rgb(*HUD_CHAMPION_GOLD_RGB)
+                cr.fill()
+                cr.restore()
+            # 1.5px 深墨蓝细描边环 (#142342)
+            cr.arc(cx, cy, sz * 0.5 - 0.85, 0, 2 * math.pi)
+            cr.set_source_rgba(*HUD_INK_STROKE_RGBA)
+            cr.set_line_width(1.5)
+            cr.stroke()
+            pb_out = self.Gdk.pixbuf_get_from_surface(surf, 0, 0, sz, sz)
+        except Exception:
+            pb_out = None
+
+        if pb_out is not None:
+            self._q_avatar_pixbuf_cache[key] = pb_out
+            if len(self._q_avatar_pixbuf_cache) > 64:
+                self._q_avatar_pixbuf_cache.popitem(last=False)
+        return pb_out
+
+    def _set_header_avatar_by_char(self, char_id: Optional[int]):
+        self._active_char_id = char_id
+        try:
+            is_initactor = self.diegetic_mode and (self._active_view_mode == "initactor") and bool(
+                self.equip_icons_data or self.full_markup
+            )
+            if self.diegetic_mode and not is_initactor:
+                pb = self._build_q_avatar_pixbuf(char_id, size=24)
+                if pb is not None:
+                    self.header_avatar.set_from_pixbuf(pb)
+                    self.header_avatar.show()
+                    return
+        except Exception:
+            pass
+        self.header_avatar.hide()
+
+
+    @staticmethod
+    def _clean_train_highlight_tag(tags: list) -> str:
+        """角标在专项特化改写排名、或出现极高价值关键节点（哨冲/必爆/满彩）时附加简短后缀，常规回合只净显所练属性。"""
+        for t in tags or ():
+            clean = t
+            for ic in ("👑", "🥈", "🥉", "🔥", "✨", "⚡", "🎺", "⚠️", "🚨", "🎯", "*"):
+                clean = clean.replace(ic, "")
+            clean = clean.strip()
+            if "特化" in clean or clean == "原评#1":
+                return clean[:12]
+        for t in tags or ():
+            clean = t
+            for ic in ("👑", "🥈", "🥉", "🔥", "✨", "⚡", "🎺", "⚠️", "🚨", "*"):
+                clean = clean.replace(ic, "")
+            clean = re.sub(r"\([^)]*\)", "", clean).strip()
+            if any(k in clean for k in ("哨冲", "必爆", "满格", "满彩")):
+                return clean[:6]
+        return ""
+
+    @classmethod
+    def _format_train_subject_markup(
+        cls,
+        item: dict,
+        state: Optional[dict] = None,
+        style_key: str = "best",
+        include_tag: bool = True,
+        prefix: str = "",
+        suffix_warn: str = "",
+    ) -> str:
+        """
+        格式化训练按钮右侧说明：直接干脆显示当前所练单项主属性（如 防守、意识、弹跳），
+        不显示副属性，也不再展示冗余的『差 XX 分』或『合训≈+XX』。
+        """
+        idx = int((item or {}).get("idx", 0) or 0)
+        if idx == 0:
+            return html.escape(f"{prefix}休息回体")
+        props = (state or {}).get("props") or {}
+        prop_max = (state or {}).get("prop_max") or {}
+
+        main_id = 100 + idx
+        main_name = STAT_NAMES.get(main_id, cls._short_cmd_label(item.get("name", "")))
+        if prop_max and (int(prop_max.get(main_id, 9999)) - int(props.get(main_id, 0))) <= 0:
+            main_part = f"{html.escape(main_name)}(满)"
+        else:
+            main_part = html.escape(main_name)
+
+        pref_part = html.escape(prefix) if prefix else ""
+        base_mk = f"{pref_part}{main_part}"
+
+        if suffix_warn:
+            return f"{base_mk} · {html.escape(suffix_warn)}"
+
+        if include_tag:
+            key_tag = cls._clean_train_highlight_tag((item or {}).get("hud_tags") or [])
+            if key_tag:
+                tag_fg = "#B45309" if style_key == "best" else "#0369A1"
+                return f"{base_mk}<span size='88%' foreground='{tag_fg}'> · {html.escape(key_tag)}</span>"
+        return base_mk
+
+    @staticmethod
+    def _clean_plain_pill_reason(tags: list, max_items: int = 1) -> str:
+        """提取适合风格B奶白右侧色块的干净人话词条（去除冗余 Emoji 与杂乱星号）。"""
+        if not tags:
+            return ""
+        picked = []
+        for t in tags:
+            clean = t
+            for ic in ("👑", "🥈", "🥉", "🔥", "✨", "⚡", "🎺", "⚠️", "🚨", "*"):
+                clean = clean.replace(ic, "")
+            clean = clean.strip()
+            if not clean or "合训" in clean:
+                continue
+            if any(k in clean for k in ("哨冲", "必爆", "满格", "满彩", "彩×", "差1升", "50%爆", "同框")):
+                picked.append(clean)
+            if len(picked) >= max_items:
+                break
+        if not picked and tags:
+            for t0 in tags:
+                c0 = t0
+                for ic in ("👑", "🥈", "🥉", "🔥", "✨", "⚡", "🎺", "*"):
+                    c0 = c0.replace(ic, "")
+                if c0.strip() and "合训" not in c0:
+                    picked.append(c0.strip())
+                    break
+        return " · ".join(picked[:max_items])
+
+    @staticmethod
+    def _strip_markup_to_clean_text(raw_markup: str) -> str:
+        txt = re.sub(r"<[^>]+>", "", raw_markup or "")
+        txt = html.unescape(txt)
+        for ic in ("🏀", "👑", "🥈", "🥉", "🛒", "🎁", "⚡", "💰", "🎺", "🌴", "📖", "🎯"):
+            txt = txt.replace(ic, "")
+        return re.sub(r"\s+", " ", txt).strip(" ·|")
+
+    def _rebuild_rows_box(self, max_chars: int = 46):
+        for child in list(self.rows_box.get_children()):
+            self.rows_box.remove(child)
+        row_lines = [ln for ln in (self.full_markup or "").splitlines() if ln.strip()]
+        for ln in row_lines:
+            lbl = self.Gtk.Label()
+            lbl.set_xalign(0.0)
+            lbl.set_yalign(0.5)
+            lbl.set_line_wrap(True)
+            lbl.set_line_wrap_mode(self.Pango.WrapMode.WORD_CHAR)
+            lbl.set_max_width_chars(max_chars)
+            lbl.set_markup(ln)
+            lbl.show()
+            self.rows_box.pack_start(lbl, False, False, 0)
+
+    def _rebuild_equip_strip(self):
+        for child in list(self.equip_strip_box.get_children()):
+            self.equip_strip_box.remove(child)
+        has_tip = bool((self.tip_markup or "").strip()) and not self.diegetic_mode
+        if (not self.diegetic_mode and self.collapsed) or not self.equip_icons_data:
+            self.equip_strip_box.hide()
+            self.rows_box.set_margin_bottom(5 if has_tip else 7)
+            return
+        shown = 0
+        for item in self.equip_icons_data[:5]:
+            chip = self.Gtk.Box(orientation=self.Gtk.Orientation.HORIZONTAL, spacing=3)
+            pb = self._load_scaled_pixbuf(item.get("icon_path", ""), size=22)
+            if pb is not None:
+                img = self.Gtk.Image.new_from_pixbuf(pb)
+                chip.pack_start(img, False, False, 0)
+            lbl = self.Gtk.Label()
+            nm = html.escape(item.get("name", "")[:4])
+            pref = html.escape(item.get("pref", "")[:1])
+            if item.get("is_borrow"):
+                lbl.set_markup(f"<span size='x-small' foreground='#34d399'><b>借{nm}</b></span>")
+            elif item.get("active", True):
+                lbl.set_markup(f"<span size='x-small' foreground='#e2e8f0'><b>{nm}</b>({pref})</span>")
+            else:
+                lbl.set_markup(f"<span size='x-small' foreground='#94a3b8'>{nm}[白]</span>")
+            chip.pack_start(lbl, False, False, 0)
+            chip.show_all()
+            self.equip_strip_box.pack_start(chip, False, False, 0)
+            shown += 1
+        if shown > 0:
+            self.rows_box.set_margin_bottom(3)
+            self.equip_strip_box.set_margin_bottom(5 if has_tip else 6)
+            self.equip_strip_box.show()
+        else:
+            self.rows_box.set_margin_bottom(5 if has_tip else 7)
+            self.equip_strip_box.hide()
+
+    def _update_header(self, header_markup: str):
+        self._last_header = header_markup
+        if not self.diegetic_mode and not self.collapsed:
+            self.header_label.set_markup(header_markup)
+
+    def _set_scene_hidden(self, hidden: bool, refresh_markup: bool = True):
+        if self._scene_hidden == hidden:
+            if hidden:
+                self.hide_all_badges()
+            return
+        self._scene_hidden = hidden
+        if hidden:
+            self.drag_active = False
+            self.hide_all_badges()
+            if self._gdk_display:
+                self._gdk_display.error_trap_push()
+            try:
+                # 保持窗口映射并透明移至屏外 + 置空点击区，避免 cosmic-comp 高频 unmap/map 导致丢窗
+                self.Gtk.Widget.set_opacity(self.win, 0.0)
+                self.win.move(-8192, -8192)
+                gdk_win = self.win.get_window()
+                if gdk_win:
+                    empty_reg = self.cairo.Region(self.cairo.RectangleInt(0, 0, 0, 0))
+                    gdk_win.input_shape_combine_region(empty_reg, 0, 0)
+                self.win.queue_draw()
+            finally:
+                if self._gdk_display:
+                    self._gdk_display.error_trap_pop_ignored()
+        else:
+            if refresh_markup:
+                self._apply_current_markup(sync_badges=False)
+            if self._gdk_display:
+                self._gdk_display.error_trap_push()
+            try:
+                if not self.win.get_visible():
+                    self.win.show()
+                self.Gtk.Widget.set_opacity(self.win, 1.0)
+                self._on_size_allocate(self.win, self.win.get_allocation())
+                gdk_win = self.win.get_window()
+                if gdk_win:
+                    gdk_win.raise_()
+            finally:
+                if self._gdk_display:
+                    self._gdk_display.error_trap_pop_ignored()
+
+    def _format_native_slot_labels(self, raw_trough: str):
+        """将『标签｜正文』格式化进顶栏浅冰灰原生第4槽（自动按游戏窗口高度缩放字号）。"""
+        gh = self.last_game_rect[3] if self.last_game_rect else 1080
+        scale = max(0.84, min(1.30, gh / 1080.0))
+        pt_tag = round(12.6 * scale, 1)
+        pt_body = round(12.8 * scale, 1)
+
+        if "｜" in (raw_trough or ""):
+            tag_s, body_s = raw_trough.split("｜", 1)
+        else:
+            plain = self._strip_markup_to_clean_text(raw_trough)
+            tag_s, body_s = "星奈", (plain or "军师待命")
+
+        tag_clean = self._strip_markup_to_clean_text(tag_s)[:8] or "星奈"
+        self.slot_tag_label.set_markup(
+            f"<span font_desc='Noto Sans CJK SC Black {pt_tag}' foreground='#FFFFFF'>{html.escape(tag_clean)}</span>"
+        )
+        self.slot_tag_label.show()
+
+        # 若 body_s 已带显式深色系 span 则直接包裹字号，否则自动着深墨蓝并高亮关键数字
+        if "<span" in body_s and any(
+            c in body_s for c in (HUD_TEXT_INK, "#1B5BFF", "#E03A12", "#F03E5A", "#253B52", "#1E88E5", "#C2410C", "#B91C1C")
+        ):
+            body_mk = f"<span font_desc='Noto Sans CJK SC Bold {pt_body}'>{body_s}</span>"
+        else:
+            b_clean = self._strip_markup_to_clean_text(body_s)[:44]
+            b_esc = html.escape(b_clean)
+            b_esc = re.sub(
+                r"(\d+/\d+|EV\s*\d+|\+\d+)",
+                r"<span foreground='#1B5BFF'>\1</span>",
+                b_esc,
+            )
+            fg_main = "#F03E5A" if ("⚠️" in body_s or "高危" in b_clean or "空转" in b_clean) else HUD_TEXT_INK
+            body_mk = f"<span font_desc='Noto Sans CJK SC Bold {pt_body}' foreground='{fg_main}'>{b_esc}</span>"
+        self.header_label.set_markup(body_mk)
+
+    def _apply_current_markup(self, sync_badges: bool = False):
+        if getattr(self, "_closing", False):
+            return
+        if self._scene_hidden:
+            return
+
+        if self.diegetic_mode:
+            is_initactor = (self._active_view_mode == "initactor") and bool(self.equip_icons_data or self.full_markup)
+            if is_initactor:
+                self.slot_tag_label.hide()
+                self.header_label.set_markup(self.trough_markup)
+                self._rebuild_rows_box(max_chars=66)
+                self.rows_box.show()
+                self._rebuild_equip_strip()
+                self.tip_box.hide()
+            else:
+                self._format_native_slot_labels(self.trough_markup)
+                self.rows_box.hide()
+                self.equip_strip_box.hide()
+                self.tip_box.hide()
+        else:
+            self.slot_tag_label.hide()
+            if self.collapsed:
+                self.header_label.set_markup(
+                    f"{self.mini_markup}  <span size='x-small' foreground='#7dd3fc'>▸</span>"
+                )
+                self.rows_box.hide()
+                self.equip_strip_box.hide()
+                self.tip_box.hide()
+            else:
+                self.header_label.set_markup(getattr(self, "_last_header", "🏀 星奈 · 实时军师"))
+                self._rebuild_rows_box(max_chars=46)
+                self.rows_box.show()
+                self._rebuild_equip_strip()
+                tip_clean = (self.tip_markup or "").strip()
+                if tip_clean:
+                    self.tip_label.set_markup(tip_clean)
+                    self.tip_label.show()
+                    self.tip_box.show()
+                else:
+                    self.tip_box.hide()
+
+        self._update_focus_btn_label()
+        # 由 sync_position_and_raise 统一按最新 preferred_size 原子 move_resize，杜绝顶栏胶囊先缩放再偏移回弹
+        self.sync_position_and_raise(force=True, sync_badges=sync_badges)
+        if self._gdk_display:
+            self._gdk_display.error_trap_push()
+        try:
+            self.win.queue_draw()
+        finally:
+            if self._gdk_display:
+                self._gdk_display.error_trap_pop_ignored()
+        self.GLib.idle_add(self._idle_redraw_and_raise)
+
+    def _idle_redraw_and_raise(self):
+        if getattr(self, "_closing", False):
+            return False
+        try:
+            if not self._scene_hidden:
+                self.win.queue_draw()
+                self.sync_position_and_raise(force=False, sync_badges=False)
+        except Exception:
+            pass
+        return False
+
+    def set_markup(
+        self,
+        markup_str: str,
+        mini_summary: str = None,
+        equip_icons: list = None,
+        tip_markup: str = "",
+        trough_summary: str = None,
+        refresh_now: bool = True,
+    ):
+        self.full_markup = markup_str
+        self.tip_markup = tip_markup or ""
+        self.equip_icons_data = list(equip_icons) if equip_icons else []
+        if mini_summary:
+            self.mini_markup = mini_summary
+        if trough_summary:
+            self.trough_markup = trough_summary
+        elif mini_summary:
+            self.trough_markup = mini_summary
+        if refresh_now:
+            self._apply_current_markup(sync_badges=False)
+
+
+    # -----------------------------------------------------------------
+    # 6 大场景贴身角标计算与一键联动刷新 (refresh_scene_overlay · 风格B)
+    # -----------------------------------------------------------------
+
+    @staticmethod
+    def _short_cmd_label(name: str) -> str:
+        """从 '2号·弹跳' 提炼短名 '弹跳' 用于近分并排副章。"""
+        if "·" in (name or ""):
+            return name.split("·", 1)[1].strip()
+        return (name or "").strip()
+
+
+def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
+    if not IS_WINDOWS:
+        try:
+            faulthandler.enable(all_threads=True)
+        except Exception:
+            pass
+        sys.stdout = _SafeOutputStream(sys.stdout, HUD_FALLBACK_LOG)
+        sys.stderr = _SafeOutputStream(sys.stderr, HUD_FALLBACK_LOG)
+        for _ign_sig in ("SIGHUP", "SIGPIPE"):
+            if hasattr(signal, _ign_sig):
+                try:
+                    signal.signal(getattr(signal, _ign_sig), signal.SIG_IGN)
+                except Exception:
+                    pass
+        try:
+            with open(HUD_PID_FILE, "w", encoding="utf-8") as _pf:
+                _pf.write(f"{os.getpid()}\n")
+        except Exception:
+            pass
+
+        def _cleanup_pid_file():
+            try:
+                if os.path.exists(HUD_PID_FILE):
+                    with open(HUD_PID_FILE, "r", encoding="utf-8") as _pf:
+                        if _pf.read().strip() == str(os.getpid()):
+                            os.remove(HUD_PID_FILE)
+            except Exception:
+                pass
+
+        atexit.register(_cleanup_pid_file)
+
+    strategy = load_strategy(strategy_name)
+    event_db = load_event_db()
+    hud_cfg = load_hud_config()
+    hud_cfg_mtime = os.path.getmtime(get_effective_hud_config_file()) if os.path.exists(get_effective_hud_config_file()) else 0.0
+
+    active_log_dir = get_effective_log_dir(interactive_on_missing=True)
+    logs = sorted(glob.glob(os.path.join(active_log_dir, "*.txt")))
+    if not logs:
+        print(f"未找到游戏日志（当前查找目录: {active_log_dir}）。请先启动游戏或检查 config/local_paths.json。")
+        return
+    latest_log = logs[-1]
+    print(f"📡 实时军师 HUD 模式已启动！当前流派：【{strategy['name']}】")
+    disabled_init = [k for k, *_ in HUD_RECOMMENDATION_SPECS if not is_hud_rec_enabled(hud_cfg, k)]
+    if disabled_init:
+        print(f"⚙️ 当前已关闭的 HUD 推荐：{', '.join(disabled_init)}（可用 hud on/off/cfg 随时切换）")
+    print(f"📂 正在监听最新日志：{os.path.basename(latest_log)}（原生贴身角标 + 底部深海蓝槽 HUD 已就绪）...")
+
+    state = make_initial_state()
+
+    hud = None
+    if use_gui:
+        try:
+            if IS_WINDOWS:
+                hud = WindowsFloatingHUD(
+                    strategy,
+                    auto_play,
+                    STAT_NAMES,
+                    get_whistle_step,
+                    format_character_note_advice_hud_markup,
+                    hud_config=hud_cfg,
+                    compute_view_mode_fn=compute_active_hud_view_mode,
+                    format_turn_header_fn=format_hud_turn_header,
+                    format_weekday_tips_fn=format_weekday_hud_tips,
+                    format_weekday_shop_tip_fn=format_weekday_shop_tip,
+                    extract_weekday_shop_badge_fn=extract_weekday_shop_badge,
+                    check_synergy_fn=check_lineup_and_equip_synergy,
+                    get_char_role_tags_fn=get_char_role_tags,
+                    store_item_catalog=STORE_ITEM_CATALOG,
+                )
+            else:
+                hud = FloatingHUD(strategy, auto_play, hud_config=hud_cfg)
+        except Exception as e:
+            print(f"⚠️ GUI 悬浮窗初始化失败 ({e})，回退为纯终端模式。")
+            hud = None
+
+    f = open(latest_log, "r", encoding="utf-8", errors="ignore")
+    tail_text = f.read()
+    history_prefix, cur_seg, found_start = _collect_current_run_segments(logs, tail_text)
+    full_run_seg = (history_prefix + "\n" + cur_seg) if history_prefix else cur_seg
+
+    last_init_cmds = None
+    for m in re.finditer(
+        r"(\[EDU_MODEL\] 更新育成数据\s*\{(?:\n.*?\n\}|[^\n]*\})|request_call:\s+education\.(?:cs_train|cs_buy_edu_item)\s*\{[^\n]*\})",
+        cur_seg,
+        re.S,
+    ):
+        tok = m.group(0)
+        if tok.startswith("request_call:"):
+            if "cs_train" in tok:
+                cm = re.search(r"cmd_idx\s*=\s*(\d+)", tok)
+                if cm:
+                    c_idx = int(cm.group(1))
+                    if 1 <= c_idx <= 6:
+                        state["train_counts"][c_idx] = state["train_counts"].get(c_idx, 0) + 1
+            elif "cs_buy_edu_item" in tok:
+                bm = re.search(r"store_item_id\s*=\s*(\d+)", tok)
+                if bm:
+                    _apply_facility_book_purchase(state, int(bm.group(1)))
+            continue
+        update_state_from_token(state, tok)
+        if "train_cmds" in tok and "train_cmds = {}" not in tok:
+            c = parse_train_cmd_block(tok)
+            if len(c) == 6:
+                last_init_cmds = c
+
+    for sm in re.finditer(r"\[EDU_MODEL\]_LoadStory:\s+(\d+)\s+([^\s\t\r\n]+)", full_run_seg):
+        ev_id = sm.group(1)
+        state["cur_story"] = (ev_id, sm.group(2))
+        if ev_id == "70":
+            state["fired_70"] = True
+        elif ev_id == "71":
+            state["fired_71"] = True
+
+    # 计算已完成平时行动总次数（兼顾从头开局与中途 cs_restore_education 续玩恢复的局，含平时休息 cs_decide）
+    level_base_clicks = {1: 0, 2: 3, 3: 7, 4: 12, 5: 18}
+    fac_total_clicks = sum(
+        level_base_clicks.get(state["focus_levels"].get(k, 1), 0) + state["train_counts"].get(k, 0)
+        for k in range(1, 7)
+    )
+    log_train_clicks = len(re.findall(r"request_call:\s+education\.cs_train", full_run_seg))
+    log_rest_clicks = len(re.findall(r"request_call:\s+education\.cs_decide\s*\{decide_type\s*=\s*2\}", full_run_seg))
+    if found_start:
+        state["round"] = log_train_clicks + log_rest_clicks + 1
+    else:
+        state["round"] = max(log_train_clicks + log_rest_clicks, fac_total_clicks + log_rest_clicks) + 1
+
+    # 检查启动瞬间是否正停留在「开局选人编队界面」、「事件二选一」、「选技能三选一」、「周末出行界面」或「训练界面」
+    note_chars, note_rules, note_rel_scores, note_entries_cat = load_note_static_db()
+    note_pool = sync_note_and_actor_pool(note_chars, note_entries_cat)
+
+    pre_matches = list(
+        re.finditer(
+            r"request_call:\s+education\.cs_edu_initactor_record\s*\{initactor_cfg_id\s*=\s*(\d+)\}",
+            tail_text,
+        )
+    )
+    last_pre_edu_pos = pre_matches[-1].start() if pre_matches else -1
+    last_start_edu_pos = max(
+        tail_text.rfind("education.cs_start_education"),
+        tail_text.rfind("education.cs_restore_education"),
+    )
+    last_end_edu_pos = tail_text.rfind("education.cs_end_education")
+
+    # 回放当前育成段（或选人段）的精确 UI 场景栈，恢复 ycjm01/ycjm02/商店/选技能/过场锁状态
+    if last_pre_edu_pos > max(last_start_edu_pos, last_end_edu_pos):
+        replay_ui_state_from_text(state, tail_text[max(0, last_pre_edu_pos - 4096):])
+    else:
+        replay_ui_state_from_text(state, cur_seg)
+        if last_init_cmds and cur_seg.rfind("train_cmds = {") > max(
+            cur_seg.rfind("education.cs_train"), cur_seg.rfind("education.cs_decide")
+        ):
+            state["train_anim_lock"] = False
+
+    last_choice_pos = cur_seg.rfind("[SCENARIO]进入选择节点")
+    last_branch_req_pos = cur_seg.rfind("education.cs_event_branch")
+    last_train_req_pos = max(cur_seg.rfind("education.cs_train"), cur_seg.rfind("education.cs_decide"))
+    last_cmds_pos = cur_seg.rfind("train_cmds = {")
+    last_wk_pos = cur_seg.rfind("team_building_list = {")
+
+    cur_pre_edu_cid = None
+    auto_scan_running = False
+    last_rendered_skill_sig = None
+    skill_state_buf = [""]
+    note_pool_mtime = os.path.getmtime(os.path.join(BASE_DIR, "data", "note_pool.json")) if os.path.exists(os.path.join(BASE_DIR, "data", "note_pool.json")) else 0.0
+    rainbow_auto_capture = None
+    try:
+        from note_scan_session import RainbowNoteAutoCaptureController
+
+        def _on_linux_rainbow_captured(info: dict) -> None:
+            msg = str((info or {}).get("message") or "").strip()
+            if msg:
+                print(f"\n{msg}")
+
+        rainbow_auto_capture = RainbowNoteAutoCaptureController(
+            owner="linux_hud",
+            on_captured=_on_linux_rainbow_captured,
+        )
+    except Exception:
+        rainbow_auto_capture = None
+
+    def trigger_skill_choice_advice(force: bool = False):
+        nonlocal last_rendered_skill_sig
+        sk_list = state.get("cur_skill_choices") or []
+        if not sk_list:
+            return
+        cur_skill_mode = _normalize_skill_mode(hud_cfg.get("skill_mode"))
+        sig = (cur_skill_mode, tuple(int(c.get("skill_id", 0)) for c in sk_list))
+        if not force and sig == last_rendered_skill_sig:
+            if hud and hasattr(hud, "refresh_scene_overlay"):
+                hud.refresh_scene_overlay(state)
+            return
+        last_rendered_skill_sig = sig
+        cid = int(state.get("main_char_id") or 0)
+        evals = evaluate_skill_choices(
+            cid,
+            sk_list,
+            learned_skills=state.get("learned_skills", set()),
+            note_pool=note_pool,
+            skill_mode=cur_skill_mode,
+        )
+        roles = sorted(get_char_role_tags(cid) - {"通用"})
+        role_lbl = "/".join(roles) if roles else "通用"
+        mode_lbl = "⚔️实战优先" if cur_skill_mode == "combat" else "🏆评分优先"
+        print("\n" + "-" * 78)
+        print(f"🎯 【育成技能三选一参谋 · {mode_lbl} · 球员职责[{role_lbl}]】")
+        for it in evals:
+            print(
+                f"  槽位#{it['slot_idx']+1} {it['badge_text']} 👉 【{it['skill_name']}】(ID:{it['skill_id']}, 评分:{it['score']}) — {it['reason']}"
+            )
+        print("-" * 78)
+        if hud and hasattr(hud, "render_skill_choice"):
+            hud.render_skill_choice(state, evals)
+
+        if has_unknown_skills(sk_list):
+            disp, wid = query_game_window_display_and_xid()
+            if wid:
+                def _on_skill_learned(_learned_map):
+                    def _ui_refresh():
+                        cur_sk = state.get("cur_skill_choices") or []
+                        if not cur_sk:
+                            return False
+                        new_evals = evaluate_skill_choices(
+                            int(state.get("main_char_id") or 0),
+                            cur_sk,
+                            learned_skills=state.get("learned_skills", set()),
+                            note_pool=note_pool,
+                            skill_mode=_normalize_skill_mode(hud_cfg.get("skill_mode")),
+                        )
+                        print("✨ [技能视觉自学习] 新技能已识别入库，实时热刷新三选一角标：")
+                        for nit in new_evals:
+                            print(
+                                f"  槽位#{nit['slot_idx']+1} {nit['badge_text']} 👉 【{nit['skill_name']}】 — {nit['reason']}"
+                            )
+                        if hud and hasattr(hud, "render_skill_choice"):
+                            hud.render_skill_choice(state, new_evals)
+                        return False
+
+                    if hud and hasattr(hud, "GLib"):
+                        hud.GLib.idle_add(_ui_refresh)
+                    else:
+                        _ui_refresh()
+
+                learn_unknown_skills_from_window_async(wid, sk_list, on_learned_cb=_on_skill_learned, display=disp or None)
+
+    def trigger_hud_auto_scan():
+        nonlocal auto_scan_running, note_pool, note_pool_mtime
+        if auto_scan_running:
+            return
+        auto_scan_running = True
+
+        def _bg():
+            nonlocal auto_scan_running, note_pool, note_pool_mtime
+            try:
+                note_pool = sync_note_and_actor_pool(note_chars, note_entries_cat)
+                pool_f = os.path.join(BASE_DIR, "data", "note_pool.json")
+                if os.path.exists(pool_f):
+                    note_pool_mtime = os.path.getmtime(pool_f)
+                if cur_pre_edu_cid and hud:
+                    adv_n = recommend_notes_for_character(
+                        cur_pre_edu_cid, note_chars, note_rules, note_rel_scores, note_pool
+                    )
+                    hud.GLib.idle_add(hud.render_note_selection, adv_n, "✅日志已同步", "纯只读模式：已从游戏日志刷新笔记池")
+            finally:
+                auto_scan_running = False
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    last_train_cmds = last_init_cmds
+
+    def recompute_current_scene_for_config(new_cfg: dict):
+        nonlocal hud_cfg, hud_cfg_mtime
+        hud_cfg = new_cfg
+        if os.path.exists(get_effective_hud_config_file()):
+            try:
+                hud_cfg_mtime = os.path.getmtime(get_effective_hud_config_file())
+            except Exception:
+                pass
+        if hud:
+            hud.hud_config = hud_cfg
+        try:
+            cur_mode = compute_active_hud_view_mode(state)
+            if cur_mode == "skill_choice" and state.get("cur_skill_choices"):
+                trigger_skill_choice_advice(force=True)
+                return
+            if cur_mode == "story_choice" and state.get("cur_story") and state["cur_story"][0]:
+                ev_id_c, ev_name_c = state["cur_story"]
+                adv_c = evaluate_story_event(ev_id_c, ev_name_c, state, strategy, event_db)
+                if hud:
+                    hud.render_story_choice(state, adv_c)
+                return
+            if state.get("round_type") == 2 and (state.get("gashapon_list") or state.get("mini_game_list") or state.get("weekend_train_cmds")):
+                wk_c = evaluate_weekend_and_shop(state, strategy)
+                if hud:
+                    hud.render_weekend_advice(state, wk_c)
+                return
+            if state.get("round_type", 1) == 1 and last_train_cmds and len(last_train_cmds) == 6:
+                scored_c = score_training_turn(state, last_train_cmds, strategy)
+                shop_tip_c = format_weekday_shop_tip(
+                    state, best_ev=scored_c[0]["score"], strategy=strategy, scored_cmds=scored_c
+                )
+                if hud:
+                    hud.render_turn(state, scored_c, shop_tip_c)
+                return
+        except Exception as rec_err:
+            print(f"⚠️ [热切换重算异常] {rec_err}")
+        if hud and hasattr(hud, "set_hud_config"):
+            hud.set_hud_config(hud_cfg, state=state)
+
+    if hud:
+        hud.on_auto_scan_cb = trigger_hud_auto_scan
+        hud.on_focus_changed_cb = recompute_current_scene_for_config
+
+    # 预先填充当前回合的底层训练/周末缓存（即使此刻叠加打开了商店或选技能弹窗，关弹窗瞬间也有完整数据可回显）
+    try:
+        if state.get("round_type") == 2 and last_wk_pos >= 0:
+            wk_init = evaluate_weekend_and_shop(state, strategy)
+            if hud and hasattr(hud, "_last_wk_adv"):
+                hud._last_wk_adv = wk_init
+        elif last_init_cmds and last_cmds_pos > last_train_req_pos:
+            scored_init = score_training_turn(state, last_init_cmds, strategy)
+            if hud and hasattr(hud, "_last_turn_scored"):
+                hud._last_turn_scored = scored_init
+
+        init_mode = compute_active_hud_view_mode(state)
+        if last_pre_edu_pos > max(last_start_edu_pos, last_end_edu_pos) and pre_matches and state.get("pre_edu_char_id"):
+            pre_cid = int(pre_matches[-1].group(1))
+            cur_pre_edu_cid = pre_cid
+            adv_note = recommend_notes_for_character(pre_cid, note_chars, note_rules, note_rel_scores, note_pool)
+            print("\n" + format_character_note_advice_terminal(adv_note))
+            if hud:
+                hud.render_note_selection(adv_note, "", "")
+        elif init_mode == "skill_choice" and state.get("cur_skill_choices"):
+            trigger_skill_choice_advice(force=True)
+        elif init_mode == "story_choice" or (last_choice_pos > max(last_branch_req_pos, last_cmds_pos, last_wk_pos) and state.get("in_story_choice")):
+            ev_id, ev_name = state["cur_story"]
+            adv = evaluate_story_event(ev_id, ev_name, state, strategy, event_db)
+            print(f"\n📖 【事件选项决策：《{ev_name}》(ID:{ev_id})】当前精力: {state['ps']}/130")
+            for ol in adv["opt_lines"]:
+                print(f"  {ol}")
+            print(f"  {adv['recommendation']}\n")
+            if hud:
+                hud.render_story_choice(state, adv)
+        elif state.get("round_type") == 2 and last_wk_pos >= 0:
+            wk_adv = evaluate_weekend_and_shop(state, strategy)
+            print_weekend_advice(state, wk_adv)
+            if hud:
+                hud.render_weekend_advice(state, wk_adv)
+        elif last_init_cmds and last_cmds_pos > last_train_req_pos:
+            scored = score_training_turn(state, last_init_cmds, strategy)
+            shop_tip = format_weekday_shop_tip(state, best_ev=scored[0]["score"], strategy=strategy, scored_cmds=scored)
+            if hud:
+                hud.render_turn(state, scored, shop_tip)
+        elif hud and hasattr(hud, "refresh_scene_overlay"):
+            hud.refresh_scene_overlay(state)
+    except Exception as init_err:
+        print(f"⚠️ [星奈军师] 启动初始面板恢复异常（已忽略并继续监听）: {init_err}")
+
+    buf = ""
+    pending_event_learn = None  # {ev_id, ev_name, br_idx, snap_ps, snap_gold, snap_props, snap_max, eff_id}
+
+    def finalize_event_learn():
+        nonlocal pending_event_learn
+        if not pending_event_learn:
+            return
+        info = pending_event_learn
+        pending_event_learn = None
+        ev_id = str(info["ev_id"])
+        ev_name = info["ev_name"]
+        # R10 集训、R36 许愿、角色/经理技能事件 100% 由通用模板托管，禁止按角色重复回写脏条目
+        if classify_shared_story_event(ev_id, ev_name, state=state) in SHARED_TEMPLATE_NO_PERSIST_TYPES:
+            return
+        br_idx = str(info["br_idx"])
+        d_ps = state["ps"] - info["snap_ps"]
+        d_gold = state.get("gold", 0) - info["snap_gold"]
+        d_props = {
+            str(k): state["props"][k] - info["snap_props"].get(k, 0)
+            for k in state["props"]
+            if 0 < abs(state["props"][k] - info["snap_props"].get(k, 0)) < 250
+        }
+        d_max = {
+            str(k): state["prop_max"][k] - info["snap_max"].get(k, 0)
+            for k in state["prop_max"]
+            if 0 < abs(state["prop_max"][k] - info["snap_max"].get(k, 0)) < 250
+        }
+        rec = event_db.setdefault(ev_id, {"name": ev_name, "branches": {}})
+        rec["name"] = ev_name
+        br_entry = rec["branches"].setdefault(
+            br_idx,
+            {"count": 0, "effect_id": info.get("eff_id"), "ps": 0, "coins": 0, "props": {}, "max_props": {}},
+        )
+        br_entry["count"] = int(br_entry.get("count", 0)) + 1
+        if info.get("eff_id") is not None:
+            br_entry["effect_id"] = info["eff_id"]
+        has_any_gain = bool(
+            br_entry.get("props")
+            or br_entry.get("random_prop")
+            or br_entry.get("max_props")
+            or br_entry.get("random_max_prop")
+        )
+        if d_ps < 0 and not d_props and not d_max and has_any_gain:
+            br_entry["fail_ps"] = min(int(br_entry.get("fail_ps", 0) or 0), d_ps)
+            br_entry["ps"] = 0
+            br_entry.setdefault("win_rate", 0.50)
+        elif d_ps == 0 and (d_props or d_max) and int(br_entry.get("ps", 0) or 0) < 0 and not br_entry.get("props") and not br_entry.get("random_prop"):
+            br_entry["fail_ps"] = int(br_entry["ps"])
+            br_entry["ps"] = 0
+            br_entry.setdefault("win_rate", 0.50)
+        elif d_ps != 0 and abs(d_ps) > abs(br_entry.get("ps", 0)) and not br_entry.get("fail_ps"):
+            br_entry["ps"] = d_ps
+        if d_gold != 0 and abs(d_gold) > abs(br_entry.get("coins", 0)):
+            br_entry["coins"] = d_gold
+        if len(d_props) == 1 and "许愿" not in ev_name:
+            pk, pv = next(iter(d_props.items()))
+            if pv > 0 and (br_entry.get("random_prop") or (br_entry.get("props") and pk not in br_entry["props"])):
+                prev_p = max((abs(int(v)) for v in br_entry.get("props", {}).values()), default=0)
+                br_entry["random_prop"] = max(int(br_entry.get("random_prop", 0) or 0), prev_p, pv)
+                br_entry["props"] = {}
+                br_entry.pop("est_stat_ev", None)
+            elif abs(pv) > abs(br_entry.setdefault("props", {}).get(pk, 0)):
+                br_entry["props"][pk] = pv
+                br_entry.pop("est_stat_ev", None)
+        else:
+            for pk, pv in d_props.items():
+                if abs(pv) > abs(br_entry.setdefault("props", {}).get(pk, 0)):
+                    br_entry["props"][pk] = pv
+                    br_entry.pop("est_stat_ev", None)
+
+        if len(d_max) == 1:
+            mk, mv = next(iter(d_max.items()))
+            eid_int = int(ev_id) if ev_id.isdigit() else 0
+            if mv > 0 and (
+                eid_int in (70, 71)
+                or br_entry.get("random_max_prop")
+                or (br_entry.get("max_props") and mk not in br_entry["max_props"])
+            ):
+                prev_m = max((abs(int(v)) for v in br_entry.get("max_props", {}).values()), default=0)
+                br_entry["random_max_prop"] = max(int(br_entry.get("random_max_prop", 0) or 0), prev_m, mv)
+                br_entry["max_props"] = {}
+                br_entry.pop("est_stat_ev", None)
+            elif abs(mv) > abs(br_entry.setdefault("max_props", {}).get(mk, 0)):
+                br_entry["max_props"][mk] = mv
+                br_entry.pop("est_stat_ev", None)
+        else:
+            for mk, mv in d_max.items():
+                if abs(mv) > abs(br_entry.setdefault("max_props", {}).get(mk, 0)):
+                    br_entry["max_props"][mk] = mv
+                    br_entry.pop("est_stat_ev", None)
+        save_event_db(event_db)
+
+    last_cfg_check_ts = 0.0
+    last_dir_scan_ts = 0.0
+    last_dir_mtime = -1.0
+    last_pool_check_ts = 0.0
+
+    def poll_log():
+        nonlocal f, latest_log, buf, pending_event_learn
+        nonlocal cur_pre_edu_cid, note_pool, note_pool_mtime, last_rendered_skill_sig
+        nonlocal hud_cfg, hud_cfg_mtime, last_train_cmds
+        nonlocal last_cfg_check_ts, last_dir_scan_ts, last_dir_mtime, last_pool_check_ts
+        if hud and getattr(hud, "_closing", False):
+            return False
+        try:
+            now_mono = time.monotonic()
+            if (now_mono - last_cfg_check_ts) >= 0.35:
+                last_cfg_check_ts = now_mono
+                cur_cfg_mtime = os.path.getmtime(get_effective_hud_config_file()) if os.path.exists(get_effective_hud_config_file()) else 0.0
+                if cur_cfg_mtime != hud_cfg_mtime:
+                    hud_cfg_mtime = cur_cfg_mtime
+                    hud_cfg = load_hud_config()
+                    disabled_k = [k for k, *_ in HUD_RECOMMENDATION_SPECS if not is_hud_rec_enabled(hud_cfg, k)]
+                    fc_now = _normalize_focus_dict(hud_cfg.get("focus"))
+                    fc_desc = f"🎯{STAT_NAMES.get(fc_now['stat'], fc_now['stat'])}特化(×{fc_now['bonus']:.2f})" if fc_now["stat"] else "纯评分模式"
+                    sk_mode_desc = "⚔️实战优先" if _normalize_skill_mode(hud_cfg.get("skill_mode")) == "combat" else "🏆评分优先"
+                    print(f"\n⚙️ [HUD配置热更新] 模式: {fc_desc} | 选技: {sk_mode_desc} | 已关闭推荐: {', '.join(disabled_k) if disabled_k else '无（全部开启）'}")
+                    recompute_current_scene_for_config(hud_cfg)
+
+            try:
+                cur_dir_mtime = os.stat(active_log_dir).st_mtime if active_log_dir else -1.0
+            except OSError:
+                cur_dir_mtime = -1.0
+            if cur_dir_mtime != last_dir_mtime or (now_mono - last_dir_scan_ts) >= 1.5:
+                last_dir_mtime = cur_dir_mtime
+                last_dir_scan_ts = now_mono
+                newest_logs = sorted(glob.glob(os.path.join(active_log_dir, "*.txt")))
+                if newest_logs and newest_logs[-1] != latest_log:
+                    latest_log = newest_logs[-1]
+                    print(f"\n🔄 检测到新开启的游戏日志：{os.path.basename(latest_log)}，已自动切换监听！")
+                    f.close()
+                    f = open(latest_log, "r", encoding="utf-8", errors="ignore")
+                    buf = ""
+                    skill_state_buf[0] = ""
+
+            ui_mode_dirty = False
+
+            while True:
+                line = f.readline()
+                if not line:
+                    break
+                if "[EDU_MODEL] 更新育成数据" in line:
+                    buf = line
+                elif buf:
+                    buf += line
+                    if len(buf) > 250000:
+                        buf = ""
+
+                ui_ev = update_ui_state_from_line(state, line, skill_state_buf)
+                if rainbow_auto_capture is not None and ("[UIManager]" in line or "note." in line):
+                    try:
+                        rainbow_auto_capture.feed_log_line(line)
+                    except Exception:
+                        pass
+                if ui_ev["changed"]:
+                    ui_mode_dirty = True
+                if not state.get("cur_skill_choices"):
+                    last_rendered_skill_sig = None
+                elif ui_ev["skill_popup_ready"] and compute_active_hud_view_mode(state) == "skill_choice":
+                    trigger_skill_choice_advice(force=False)
+                    ui_mode_dirty = False
+
+                if "request_call:" in line and "education.cs_edu_initactor_record" in line:
+                    pre_m = re.search(r"initactor_cfg_id\s*=\s*(\d+)", line)
+                    if pre_m:
+                        pre_cid = int(pre_m.group(1))
+                        cur_pre_edu_cid = pre_cid
+                        state["pre_edu_char_id"] = pre_cid
+                        note_pool = sync_note_and_actor_pool(note_chars, note_entries_cat)
+                        pool_f = os.path.join(BASE_DIR, "data", "note_pool.json")
+                        if os.path.exists(pool_f):
+                            note_pool_mtime = os.path.getmtime(pool_f)
+                        adv_note = recommend_notes_for_character(pre_cid, note_chars, note_rules, note_rel_scores, note_pool)
+                        print("\n" + format_character_note_advice_terminal(adv_note))
+                        if hud:
+                            hud.render_note_selection(adv_note, "", "")
+                            ui_mode_dirty = False
+
+                if "request_call:" in line and "education.cs_start_education" in line:
+                    cur_pre_edu_cid = None
+                    pending_event_learn = None
+                    last_rendered_skill_sig = None
+                    skill_state_buf[0] = ""
+                    fresh = make_initial_state()
+                    state.clear()
+                    state.update(fresh)
+                    print("\n🎉 检测到新的一局育成开始！状态已重置。")
+                    if hud:
+                        if hasattr(hud, "hide_all_badges"):
+                            hud.hide_all_badges()
+                        hud._update_header(
+                            "<span weight='bold' foreground='#fbbf24'>🏀 星奈 · 实时军师</span>"
+                        )
+                        hud.set_markup(
+                            "<span foreground='#4ade80' weight='bold'>🎉 新局开启，等待第 01 训面板...</span>",
+                            mini_summary="🏀 新局待命",
+                        )
+                        if hasattr(hud, "refresh_scene_overlay"):
+                            hud.refresh_scene_overlay(state)
+                        ui_mode_dirty = False
+
+                if "dispatch:" in line and "education.sc_education_result" in line:
+                    state["_in_edu_result_block"] = True
+                elif state.get("_in_edu_result_block") and line.strip() == "}":
+                    state["_in_edu_result_block"] = False
+
+                if ("request_call:" in line and "education.cs_end_education" in line) or (
+                    state.get("_in_edu_result_block")
+                    and "new_rank =" in line
+                    and re.search(r"new_rank\s*=\s*(\d+)\b", line)
+                ):
+                    rk_m = re.search(r"new_rank\s*=\s*(\d+)", line)
+                    if rk_m and 1000 <= int(rk_m.group(1)) <= 20000 and not state.get("_settled_archived"):
+                        state["_settled_archived"] = True
+                        settled_rk = int(rk_m.group(1))
+                        def _bg_archive(rk_val=settled_rk):
+                            try:
+                                cb = _RUN_SETTLED_CALLBACK
+                                if callable(cb):
+                                    cb(strategy_name=strategy_name, final_rank=rk_val)
+                                else:
+                                    analyzer_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "analyzer.py")
+                                    if os.path.isfile(analyzer_py) and not getattr(sys, "frozen", False):
+                                        subprocess.run(
+                                            [sys.executable, analyzer_py, "--strategy", str(strategy_name)],
+                                            stdout=subprocess.DEVNULL,
+                                            stderr=subprocess.PIPE,
+                                            text=True,
+                                            timeout=60,
+                                            check=False,
+                                        )
+                                print(
+                                    f"\n💾 [战绩自动归档] 本局（最终评分 {rk_val}）已触发战绩归档（detailed_runs.json）！"
+                                )
+                            except Exception as ex:
+                                storage_io.log_throttled_error("live_coach.bg_archive", ex)
+                                print(f"⚠️ [战绩自动归档] 归档异常: {ex}")
+                        threading.Thread(target=_bg_archive, daemon=True).start()
+
+                if "request_call:" in line and "education.cs_train" in line:
+                    cm_t = re.search(r"cmd_idx\s*=\s*(\d+)", line)
+                    if cm_t:
+                        c_idx = int(cm_t.group(1))
+                        if 1 <= c_idx <= 6:
+                            state["train_counts"][c_idx] = state["train_counts"].get(c_idx, 0) + 1
+                    state["round"] = state.get("round", 1) + 1
+
+                if "request_call:" in line and "education.cs_decide" in line and "decide_type = 2" in line:
+                    state["round"] = state.get("round", 1) + 1
+
+                if "request_call:" in line and "education.cs_buy_edu_item" in line:
+                    bm_i = re.search(r"store_item_id\s*=\s*(\d+)", line)
+                    if bm_i:
+                        _apply_facility_book_purchase(state, int(bm_i.group(1)))
+
+                if "[EDU_MODEL]_LoadStory:" in line:
+                    finalize_event_learn()
+                    sm = re.search(r"\[EDU_MODEL\]_LoadStory:\s+(\d+)\s+([^\s\t\r\n]+)", line)
+                    if sm:
+                        ev_id = sm.group(1)
+                        state["cur_story"] = (ev_id, sm.group(2))
+                        if ev_id == "70":
+                            state["fired_70"] = True
+                        elif ev_id == "71":
+                            state["fired_71"] = True
+
+                if "request_call:" in line and "education.cs_event_branch" in line:
+                    bm = re.search(r"branch_idx\s*=\s*(\d+)", line)
+                    if bm and state.get("cur_story"):
+                        pending_event_learn = {
+                            "ev_id": state["cur_story"][0],
+                            "ev_name": state["cur_story"][1],
+                            "br_idx": bm.group(1),
+                            "snap_ps": state["ps"],
+                            "snap_gold": state.get("gold", 0),
+                            "snap_props": dict(state["props"]),
+                            "snap_max": dict(state["prop_max"]),
+                            "eff_id": None,
+                        }
+
+                if "[SCENARIO]触发事件效果:" in line and pending_event_learn:
+                    efm = re.search(r"\[SCENARIO\]触发事件效果:\s*(\d+)", line)
+                    if efm:
+                        pending_event_learn["eff_id"] = int(efm.group(1))
+
+                if "[EDU_MODEL]_SwitchState 离开状态:" in line and re.search(r"离开状态:\s+2\b", line):
+                    finalize_event_learn()
+
+                if "[SCENARIO]进入选择节点" in line:
+                    ev_id, ev_name = state["cur_story"]
+                    adv = evaluate_story_event(ev_id, ev_name, state, strategy, event_db)
+                    print("\n" + "-" * 78)
+                    print(f"📖 【事件选项决策：《{ev_name}》(ID:{ev_id})】当前精力: {state['ps']}/130")
+                    for ol in adv["opt_lines"]:
+                        print(f"  {ol}")
+                    print(f"  {adv['recommendation']}")
+                    print("-" * 78)
+                    if hud:
+                        hud.render_story_choice(state, adv)
+                        ui_mode_dirty = False
+
+                em_match = (
+                    re.search(r"\[EDU_MODEL\] 更新育成数据\s*\{(?:\n.*?\n\}|[^\n]*\})\s*$", buf, re.S)
+                    if (buf and line.rstrip().endswith("}"))
+                    else None
+                )
+                if em_match:
+                    tok = em_match.group(0)
+                    buf = ""
+                    prev_m_tok = compute_active_hud_view_mode(state)
+                    update_state_from_token(state, tok)
+                    if compute_active_hud_view_mode(state) != prev_m_tok:
+                        ui_mode_dirty = True
+
+                    # 周末出行回合：当收到扭蛋/街机池下发，或在周末期间购买了商店道具引起货架/体力/金币/周六加训面板变化时，实时刷新周末参谋面板
+                    if state.get("round_type") == 2 and (
+                        "team_building_list" in tok
+                        or "edu_mini_games_state_data" in tok
+                        or ("edu_store_info" in tok and "items_data" in tok)
+                        or ("train_cmds" in tok and "train_cmds = {}" not in tok and bool(state.get("gashapon_list")))
+                    ):
+                        wk_adv = evaluate_weekend_and_shop(state, strategy)
+                        title_p = (
+                            "🛒 【周末商店购买后 · 实时重算参谋】"
+                            if "edu_store_info" in tok and "team_building_list" not in tok
+                            else ("⚡ 【周六加训 / 外出 & 商店全局参谋】" if wk_adv.get("has_weekend_train") else "🌴 【周末出行 & 商店全局参谋】")
+                        )
+                        print_weekend_advice(state, wk_adv, title_prefix=title_p)
+                        if hud:
+                            hud.render_weekend_advice(state, wk_adv)
+                            ui_mode_dirty = False
+
+                    if state.get("round_type", 1) == 1 and "train_cmds" in tok and "train_cmds = {}" not in tok:
+                        cmds = parse_train_cmd_block(tok)
+                        if len(cmds) == 6:
+                            last_train_cmds = cmds
+                            is_shop_refresh = "edu_store_info" in tok and "round_type" not in tok
+                            scored = score_training_turn(state, cmds, strategy)
+                            shop_tip = format_weekday_shop_tip(
+                                state, best_ev=scored[0]["score"], strategy=strategy, scored_cmds=scored
+                            )
+                            _, w3_badge = get_whistle_step(state)
+                            props_str = " ".join(f"{STAT_NAMES[k]}:{v}" for k, v in sorted(state["props"].items()))
+                            tag_prefix = "🛒 【商店购买后面板重算 · " if is_shop_refresh else "🏀 【"
+                            print("\n" + "=" * 84)
+                            print(
+                                f"{tag_prefix}第 {state['round']:02d} 训】体力:{state['ps']} | 金币:{state.get('gold', 0)} | 经理:{state['mgr_energy']}/3格 已爆:{state['mgr_explosive']}次 ({w3_badge})"
+                            )
+                            print(f"📊 当前六维：{props_str}")
+                            for rank_i, item in enumerate(scored[:3], 1):
+                                mark = "👑 首选" if rank_i == 1 else f"#{rank_i} 备选"
+                                print(f"  {mark} 👉 【{item['name']}】 (EV: {item['score']}) — {item['reasons']}")
+                            if shop_tip:
+                                print(f"  {shop_tip}")
+                            print("=" * 84)
+
+                            if hud:
+                                hud.render_turn(state, scored, shop_tip)
+                                ui_mode_dirty = False
+
+            if hud and hasattr(hud, "refresh_scene_overlay"):
+                final_batch_mode = compute_active_hud_view_mode(state)
+                eff_batch_mode = (
+                    hud._resolve_effective_view_mode(final_batch_mode, state)
+                    if hasattr(hud, "_resolve_effective_view_mode")
+                    else final_batch_mode
+                )
+                mode_desynced = eff_batch_mode != getattr(hud, "_active_view_mode", None)
+                if ui_mode_dirty or mode_desynced:
+                    if final_batch_mode == "skill_choice" and state.get("cur_skill_choices"):
+                        trigger_skill_choice_advice(force=False)
+                    else:
+                        hud.refresh_scene_overlay(state)
+
+            if cur_pre_edu_cid and (now_mono - last_pool_check_ts) >= 0.25:
+                last_pool_check_ts = now_mono
+                pool_f = os.path.join(BASE_DIR, "data", "note_pool.json")
+                if os.path.exists(pool_f):
+                    cur_mtime = os.path.getmtime(pool_f)
+                    if cur_mtime > note_pool_mtime + 0.05:
+                        note_pool_mtime = cur_mtime
+                        note_pool = sync_note_and_actor_pool(note_chars, note_entries_cat)
+                        adv_note = recommend_notes_for_character(
+                            cur_pre_edu_cid, note_chars, note_rules, note_rel_scores, note_pool
+                        )
+                        print("\n" + format_character_note_advice_terminal(adv_note))
+                        if hud:
+                            hud.render_note_selection(adv_note, "✅库存已刷新", "")
+        except Exception as e:
+            print(f"⚠️ [星奈军师] 实时日志解析异常（已自动恢复继续监听）: {e}")
+        return True
+
+    if hud:
+        def _graceful_quit(*_args):
+            print(f"\n🛑 [{time.strftime('%H:%M:%S')}] 收到退出信号，正在优雅卸载星奈 HUD...")
+            if hud:
+                hud.close_cleanly(quit_main_loop=True)
+            return False
+
+        atexit.register(lambda: hud.close_cleanly(quit_main_loop=False))
+        if not IS_WINDOWS and hasattr(hud.GLib, "unix_signal_add"):
+            for _qsig in (signal.SIGTERM, signal.SIGINT):
+                try:
+                    hud.GLib.unix_signal_add(hud.GLib.PRIORITY_HIGH, int(_qsig), _graceful_quit)
+                except Exception:
+                    signal.signal(_qsig, _graceful_quit)
+        else:
+            for _qsig in (signal.SIGTERM, signal.SIGINT):
+                try:
+                    signal.signal(_qsig, _graceful_quit)
+                except Exception:
+                    pass
+
+        hud.GLib.timeout_add(25, poll_log)
+        try:
+            hud.Gtk.main()
+        except KeyboardInterrupt:
+            pass
+        except Exception as main_err:
+            import traceback
+            print(f"\n❌ [{time.strftime('%H:%M:%S')}] Gtk.main 异常退出: {main_err}")
+            traceback.print_exc()
+        finally:
+            if rainbow_auto_capture is not None:
+                try:
+                    rainbow_auto_capture.close()
+                except Exception:
+                    pass
+            hud.close_cleanly(quit_main_loop=False)
+            try:
+                f.close()
+            except Exception:
+                pass
+    else:
+        stop_loop = False
+
+        def _stop_cli(*_args):
+            nonlocal stop_loop
+            stop_loop = True
+
+        for _qsig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                signal.signal(_qsig, _stop_cli)
+            except Exception:
+                pass
+        try:
+            while not stop_loop:
+                poll_log()
+                time.sleep(0.05)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            if rainbow_auto_capture is not None:
+                try:
+                    rainbow_auto_capture.close()
+                except Exception:
+                    pass
+            try:
+                f.close()
+            except Exception:
+                pass

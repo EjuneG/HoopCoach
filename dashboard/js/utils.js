@@ -1,0 +1,276 @@
+// DOM 工具、HTML 转义、头像与 Markdown 渲染基础模块
+export function $(id) {
+  return document.getElementById(id);
+}
+
+export function esc(str) {
+  return String(str == null ? "" : str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+export function avatarHtml(src, name, cls) {
+  const c = cls ? "avatar " + cls : "avatar";
+  if (src) {
+    return `<img class="${c}" src="${esc(src)}" alt="${esc(name || "")}" loading="lazy" onerror="this.style.display='none'" />`;
+  }
+  const ch = (name || "?").slice(0, 1);
+  return `<span class="${c} avatar-fallback">${esc(ch)}</span>`;
+}
+
+export function equipIcoHtml(src, name, extraCls) {
+  const cls = extraCls ? `equip-ico ${extraCls}` : "equip-ico";
+  if (src) {
+    return `<img class="${cls}" src="${esc(src)}" alt="${esc(name || "")}" loading="lazy" onerror="this.style.display='none'" />`;
+  }
+  return `<span class="${cls} avatar-fallback">${esc((name || "器").slice(0, 1))}</span>`;
+}
+
+export function formatEquipTier(communityTier, statTier, fallback = "") {
+  const ct = String(communityTier || "").trim();
+  if (ct && ct !== "未上榜") return ct;
+  const st = String(statTier || "").trim();
+  if (st) return `面板 ${st}档`;
+  return fallback;
+}
+
+const NOTE_TIER_META = {
+  7: { name: "彩", cls: "badge-note-rainbow", color: "var(--note-rainbow-text, var(--purple))" },
+  6: { name: "红", cls: "badge-note-red", color: "var(--red)" },
+  5: { name: "金", cls: "badge-note-gold", color: "var(--gold-text)" },
+  4: { name: "紫", cls: "badge-note-purple", color: "var(--purple)" },
+  3: { name: "蓝", cls: "badge-note-blue", color: "var(--accent)" },
+  2: { name: "绿", cls: "badge-note-green", color: "var(--green)" },
+  1: { name: "白", cls: "badge-note-white", color: "var(--text-muted)" },
+};
+
+export function noteTierName(rank) {
+  const r = Number(rank || 0);
+  if (r >= 7) return "彩";
+  const m = NOTE_TIER_META[r];
+  return m ? m.name : "";
+}
+
+export function noteTierBadgeClass(rank) {
+  const r = Number(rank || 0);
+  if (r >= 7) return NOTE_TIER_META[7].cls;
+  const m = NOTE_TIER_META[r];
+  return m ? m.cls : "badge-muted";
+}
+
+export function noteTierTextColor(rank) {
+  const r = Number(rank || 0);
+  if (r >= 7) return NOTE_TIER_META[7].color;
+  const m = NOTE_TIER_META[r];
+  return m ? m.color : "var(--text-muted)";
+}
+
+export function noteTierBadgeHtml(rank, score = null, suffix = "") {
+  const r = Number(rank || 0);
+  const name = noteTierName(r);
+  if (!name) return "";
+  const cls = noteTierBadgeClass(r);
+  const hasScore = score !== null && score !== undefined && score !== "";
+  const label = hasScore ? `${name} ${score}${suffix}` : `${name}${suffix}`;
+  return `<span class="badge ${cls}" title="${esc(`${name}品质`)}">${esc(label)}</span>`;
+}
+
+export function setConnBadge(online, text) {
+  const el = $("conn-badge");
+  if (!el) return;
+  el.textContent = text;
+  el.className = "conn-badge " + (online ? "ok" : "offline");
+}
+
+export function computeRunRecords(ov) {
+  const runs = (ov && ov.runs) || [];
+  let bestRun = null;
+  const posBestIds = new Set();
+  const charBestMap = {};
+  for (const r of runs) {
+    if (!r || !(r.final_rank > 0)) continue;
+    if (!bestRun || r.final_rank > bestRun.final_rank) bestRun = r;
+    const key = r.main_char_id || r.main_name;
+    if (key && (!charBestMap[key] || r.final_rank > charBestMap[key].final_rank)) {
+      charBestMap[key] = r;
+    }
+  }
+  for (const p of (ov && ov.positions) || []) {
+    if (p && p.best_rank > 0 && p.best_run_id) posBestIds.add(p.best_run_id);
+  }
+  const charBestIds = new Set(Object.values(charBestMap).map((r) => r.run_id));
+  return {
+    globalBestId: bestRun ? bestRun.run_id : "",
+    globalBestRun: bestRun,
+    posBestIds,
+    charBestIds,
+  };
+}
+
+let _noteUndoTimer = null;
+export function showNoteUndoToast(text, onUndo) {
+  let el = document.getElementById("note-undo-toast");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "note-undo-toast";
+    el.className = "note-undo-toast";
+    el.setAttribute("role", "status");
+    document.body.appendChild(el);
+  }
+  if (_noteUndoTimer) {
+    clearTimeout(_noteUndoTimer);
+    _noteUndoTimer = null;
+  }
+  el.innerHTML = `<span>${esc(text)}</span>${typeof onUndo === "function" ? '<button type="button" class="note-undo-btn">撤销</button>' : ""}`;
+  if (typeof onUndo === "function") {
+    const btn = el.querySelector(".note-undo-btn");
+    if (btn) {
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        el.classList.remove("visible");
+        try {
+          await onUndo();
+        } catch (_) {}
+      });
+    }
+  }
+  requestAnimationFrame(() => el.classList.add("visible"));
+  _noteUndoTimer = setTimeout(() => {
+    el.classList.remove("visible");
+    _noteUndoTimer = null;
+  }, typeof onUndo === "function" ? 6000 : 2800);
+}
+
+export function renderInlineMd(raw) {
+  let s = esc(raw);
+  s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+  s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  s = s.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+  s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, text, href) => {
+    const safe = /^https?:\/\//i.test(href) ? href : "#";
+    return safe === "#" ? `<span>${text}</span>` : `<a href="${safe}" target="_blank" rel="noopener">${text}</a>`;
+  });
+  return s;
+}
+
+export function renderMarkdown(mdText) {
+  if (!mdText) return "";
+  // 去掉 HTML 元信息注释块
+  const cleaned = String(mdText).replace(/<!--[\s\S]*?-->/g, "").replace(/\r\n/g, "\n");
+  const lines = cleaned.split("\n");
+  const out = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trim = line.trim();
+
+    if (!trim) {
+      i += 1;
+      continue;
+    }
+
+    // 代码块
+    if (trim.startsWith("```")) {
+      const lang = trim.slice(3).trim();
+      const buf = [];
+      i += 1;
+      while (i < lines.length && !lines[i].trim().startsWith("```")) {
+        buf.push(lines[i]);
+        i += 1;
+      }
+      i += 1;
+      out.push(`<pre class="md-pre"><code data-lang="${esc(lang)}">${esc(buf.join("\n"))}</code></pre>`);
+      continue;
+    }
+
+    // 分隔线
+    if (/^-{3,}$/.test(trim) || /^\*{3,}$/.test(trim)) {
+      out.push("<hr class=\"md-hr\" />");
+      i += 1;
+      continue;
+    }
+
+    // 标题
+    const hm = trim.match(/^(#{1,4})\s+(.+)$/);
+    if (hm) {
+      const lvl = hm[1].length;
+      out.push(`<h${lvl} class="md-h${lvl}">${renderInlineMd(hm[2])}</h${lvl}>`);
+      i += 1;
+      continue;
+    }
+
+    // 引用块
+    if (trim.startsWith(">")) {
+      const qbuf = [];
+      while (i < lines.length && lines[i].trim().startsWith(">")) {
+        qbuf.push(lines[i].trim().replace(/^>\s?/, ""));
+        i += 1;
+      }
+      out.push(`<blockquote class="md-quote">${qbuf.map((x) => renderInlineMd(x)).join("<br/>")}</blockquote>`);
+      continue;
+    }
+
+    // 表格
+    if (trim.includes("|") && i + 1 < lines.length && /^\s*\|?[\s:\-|]+\|[\s:\-|]*$/.test(lines[i + 1])) {
+      const parseRow = (row) => row.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+      const headers = parseRow(line);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].trim().includes("|") && lines[i].trim() !== "") {
+        rows.push(parseRow(lines[i]));
+        i += 1;
+      }
+      const thead = `<thead><tr>${headers.map((h) => `<th>${renderInlineMd(h)}</th>`).join("")}</tr></thead>`;
+      const tbody = `<tbody>${rows.map((r) => `<tr>${headers.map((_, idx) => `<td>${renderInlineMd(r[idx] || "")}</td>`).join("")}</tr>`).join("")}</tbody>`;
+      out.push(`<div class="md-table-wrap"><table class="md-table">${thead}${tbody}</table></div>`);
+      continue;
+    }
+
+    // 无序 / 任务列表
+    if (/^[-*+]\s+/.test(trim)) {
+      const items = [];
+      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+        const itemRaw = lines[i].replace(/^\s*[-*+]\s+/, "");
+        const chk = itemRaw.match(/^\[( |x|X)\]\s+(.*)$/);
+        if (chk) {
+          const done = chk[1].toLowerCase() === "x";
+          items.push(`<li class="md-task ${done ? "done" : ""}"><span class="md-chk">${done ? "☑" : "☐"}</span><span>${renderInlineMd(chk[2])}</span></li>`);
+        } else {
+          items.push(`<li>${renderInlineMd(itemRaw)}</li>`);
+        }
+        i += 1;
+      }
+      out.push(`<ul class="md-ul">${items.join("")}</ul>`);
+      continue;
+    }
+
+    // 有序列表
+    if (/^\d+\.\s+/.test(trim)) {
+      const items = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        items.push(`<li>${renderInlineMd(lines[i].replace(/^\s*\d+\.\s+/, ""))}</li>`);
+        i += 1;
+      }
+      out.push(`<ol class="md-ol">${items.join("")}</ol>`);
+      continue;
+    }
+
+    // 普通段落
+    const pbuf = [trim];
+    i += 1;
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !/^(#{1,4}\s|```|>|[-*+]\s|\d+\.\s|---+$)/.test(lines[i].trim())
+    ) {
+      pbuf.push(lines[i].trim());
+      i += 1;
+    }
+    out.push(`<p class="md-p">${renderInlineMd(pbuf.join(" "))}</p>`);
+  }
+  return out.join("\n");
+}

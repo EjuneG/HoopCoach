@@ -25,6 +25,7 @@ for _d in (SRC_DIR, TESTS_DIR):
         sys.path.insert(0, _d)
 
 import analyzer as az  # noqa: E402
+from helpers import DummyHUD as _DummyHud, DummyVar as _DummyVar, FakeUrlopenResponse  # noqa: E402
 import hud_badges as hb  # noqa: E402
 import live_coach as lc  # noqa: E402
 from log_mirror import LiveLogMirror  # noqa: E402
@@ -426,23 +427,13 @@ class TestReportedBugfixes(unittest.TestCase):
             # 验证 Worker 直投封装（mock urllib.request.urlopen）
             captured = {}
 
-            class _FakeResp:
-                def __enter__(self):
-                    return self
-
-                def __exit__(self, *args):
-                    return False
-
-                def read(self):
-                    return json.dumps(
-                        {"ok": True, "issue_number": 42, "issue_url": "https://github.com/EjuneG/HoopCoach/issues/42"}
-                    ).encode("utf-8")
-
             def _fake_urlopen(req, timeout=15.0):
                 captured["url"] = req.full_url
                 captured["headers"] = dict(req.header_items())
                 captured["body"] = json.loads(req.data.decode("utf-8"))
-                return _FakeResp()
+                return FakeUrlopenResponse(
+                    {"ok": True, "issue_number": 42, "issue_url": "https://github.com/EjuneG/HoopCoach/issues/42"}
+                )
 
             with patch.object(ir.urllib.request, "urlopen", side_effect=_fake_urlopen):
                 ok, res = ir.submit_feedback_via_worker(
@@ -626,31 +617,6 @@ class TestReportedBugfixes(unittest.TestCase):
                 self.assertTrue(mirror.attach_latest())
                 self.assertEqual(len(mirror.last_train_cmds), 6)
 
-                class _DummyVar:
-                    def __init__(self, v=""):
-                        self.v = v
-
-                    def set(self, v):
-                        self.v = str(v)
-
-                    def get(self):
-                        return self.v
-
-                class _DummyHud:
-                    def __init__(self):
-                        self._last_turn_scored = None
-                        self._last_wk_adv = None
-                        self._last_story_adv = None
-                        self._last_skill_evals = None
-                        self.turn_renders = []
-
-                    def render_turn(self, state, scored, extra_tip=""):
-                        self._last_turn_scored = scored
-                        self.turn_renders.append((int(state.get("exp_round") or 0), scored[0]["idx"]))
-
-                    def refresh_scene_overlay(self, state):
-                        pass
-
                 app = wl.LQSNCoachDesktopApp.__new__(wl.LQSNCoachDesktopApp)
                 app.mirror = mirror
                 app.hud = _DummyHud()
@@ -758,7 +724,7 @@ class TestReportedBugfixes(unittest.TestCase):
         try:
             with (
                 patch.object(wl.pc, "resolve_game_dirs", return_value=("", "")),
-                patch.object(wl.pc, "WindowsFloatingHUD", return_value=MagicMock(diegetic_mode=True)),
+                patch.object(wl, "WindowsFloatingHUD", return_value=MagicMock(diegetic_mode=True)),
                 patch.object(wl.LQSNCoachDesktopApp, "_prompt_first_time_dir", lambda self: None),
                 patch.object(wl.LQSNCoachDesktopApp, "_start_check_updates", lambda self, silent=True: None),
             ):

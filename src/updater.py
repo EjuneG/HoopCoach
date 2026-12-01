@@ -67,6 +67,7 @@ DEFAULT_MIRROR_PREFIXES: tuple[str, ...] = (
 PROTECTED_REL_PATHS: tuple[str, ...] = (
     "config/hud_config.json",
     "config/local_paths.json",
+    "config/cloud_sync.json",
     "config/button_coords.json",
     "config/lobby_coords.json",
     "config/training_goal.yaml",
@@ -76,6 +77,7 @@ PROTECTED_REL_PATHS: tuple[str, ...] = (
     "data/plans",
     "data/note_pool.json",
     "data/note_visual_cache.json",
+    "data/live_scan_hud_state.json",
     "data/equip_pool.json",
     "data/account_snapshot.json",
     "data/daily_queue.json",
@@ -804,7 +806,7 @@ def stage_update(
 
 
 def _build_windows_full_update_script(base_dir: str, payload_dir: str, exe_path: str, pid: int) -> str:
-    """仅在罕见的底层壳版本升级（mode == 'full'）时生成隐藏过渡脚本。"""
+    """仅在罕见的底层壳版本升级（mode == 'full'）时生成隐藏过渡脚本（含备份回滚与旧字节码清理）。"""
     ps_script = os.path.join(tempfile.gettempdir(), f"hoopcoach_full_update_{pid}.ps1")
     protected_ps = ", ".join(f"'{p.lower()}'" for p in PROTECTED_REL_PATHS)
     content = f"""
@@ -814,6 +816,8 @@ $baseDir = '{base_dir.replace("'", "''")}'
 $payloadDir = '{payload_dir.replace("'", "''")}'
 $exePath = '{exe_path.replace("'", "''")}'
 $protected = @({protected_ps})
+$backupDir = Join-Path $baseDir '_update_backup'
+$stagingDir = Join-Path $baseDir '{STAGING_DIR_NAME}'
 
 for ($i = 0; $i -lt 120; $i++) {{
     if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{ break }}
@@ -821,22 +825,71 @@ for ($i = 0; $i -lt 120; $i++) {{
 }}
 Start-Sleep -Milliseconds 350
 
-Get-ChildItem -Path $payloadDir -Recurse -File | ForEach-Object {{
-    $rel = $_.FullName.Substring($payloadDir.Length).TrimStart('\\', '/').Replace('\\', '/')
-    $low = $rel.ToLowerInvariant()
-    $skip = $false
-    foreach ($p in $protected) {{
-        if ($low -eq $p -or $low.StartsWith($p + '/')) {{ $skip = $true; break }}
+if (Test-Path $backupDir) {{
+    Remove-Item -Path $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+}}
+New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
+
+$backedUp = New-Object System.Collections.Generic.List[string]
+$createdNew = New-Object System.Collections.Generic.List[string]
+
+try {{
+    $ErrorActionPreference = 'Stop'
+    Get-ChildItem -Path $payloadDir -Recurse -File | ForEach-Object {{
+        $rel = $_.FullName.Substring($payloadDir.Length).TrimStart('\\', '/').Replace('\\', '/')
+        $low = $rel.ToLowerInvariant()
+        $skip = $false
+        foreach ($p in $protected) {{
+            if ($low -eq $p -or $low.StartsWith($p + '/')) {{ $skip = $true; break }}
+        }}
+        if (-not $skip) {{
+            $dst = Join-Path $baseDir $rel
+            if (Test-Path $dst) {{
+                $bak = Join-Path $backupDir $rel
+                $bakDir = Split-Path -Parent $bak
+                if (-not (Test-Path $bakDir)) {{ New-Item -ItemType Directory -Force -Path $bakDir -ErrorAction Stop | Out-Null }}
+                Copy-Item -Path $dst -Destination $bak -Force -ErrorAction Stop
+                $backedUp.Add($rel)
+            }} else {{
+                $createdNew.Add($rel)
+            }}
+            $dstDir = Split-Path -Parent $dst
+            if (-not (Test-Path $dstDir)) {{ New-Item -ItemType Directory -Force -Path $dstDir -ErrorAction Stop | Out-Null }}
+            Copy-Item -Path $_.FullName -Destination $dst -Force -ErrorAction Stop
+        }}
     }}
-    if (-not $skip) {{
+
+    $pycacheDir = Join-Path (Join-Path $baseDir 'src') '__pycache__'
+    if (Test-Path $pycacheDir) {{
+        Remove-Item -Path $pycacheDir -Recurse -Force -ErrorAction SilentlyContinue
+    }}
+    Remove-Item -Path $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+}} catch {{
+    $ErrorActionPreference = 'Continue'
+    foreach ($rel in $createdNew) {{
         $dst = Join-Path $baseDir $rel
-        $dstDir = Split-Path -Parent $dst
-        if (-not (Test-Path $dstDir)) {{ New-Item -ItemType Directory -Force -Path $dstDir | Out-Null }}
-        Copy-Item -Path $_.FullName -Destination $dst -Force
+        if (Test-Path $dst) {{
+            Remove-Item -Path $dst -Force -ErrorAction SilentlyContinue
+        }}
     }}
+    foreach ($rel in $backedUp) {{
+        $bak = Join-Path $backupDir $rel
+        $dst = Join-Path $baseDir $rel
+        if (Test-Path $bak) {{
+            $dstDir = Split-Path -Parent $dst
+            if (-not (Test-Path $dstDir)) {{ New-Item -ItemType Directory -Force -Path $dstDir | Out-Null }}
+            Copy-Item -Path $bak -Destination $dst -Force -ErrorAction SilentlyContinue
+        }}
+    }}
+    Remove-Item -Path $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path $exePath) {{
+        Start-Process -FilePath $exePath -WorkingDirectory $baseDir
+    }}
+    Remove-Item -Path $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
+    exit 1
 }}
 
-Remove-Item -Path (Join-Path $baseDir '{STAGING_DIR_NAME}') -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -Path $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
 if (Test-Path $exePath) {{
     Start-Process -FilePath $exePath -WorkingDirectory $baseDir
 }}

@@ -1,0 +1,1199 @@
+#!/usr/bin/env python3
+"""
+edu_state_machine.py — 育成状态机、日志增量解析与 14 视图模式裁决。
+单向分层 L3b：仅依赖标准库、edu_log_parser 与 coach_catalogs。
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Optional
+
+from coach_catalogs import CHARACTER_DB
+from edu_log_parser import parse_train_cmd_block
+
+
+def get_ps_max(state: Optional[dict], extra: int = 0) -> int:
+    """获取当前真实精力上限 ps_cap（默认 130；吃到 #107 破限蛋后可升至 140+），严禁硬编码 130。"""
+    raw_cap = int((state or {}).get("ps_max", 130) or 130)
+    return max(130, raw_cap) + int(extra)
+
+
+def infer_exp_round(state: dict) -> int:
+    """
+    获取或从当前已完成训练次数推断 1..49 的日程回合 (experience_round)：
+    - 第1周(R01-07): 5训(R01-05, 周一无比赛) + 周末(R06-07)
+    - 第2周(R08-14): R08周一比赛(+70金) + 4训(R09-12, 其中R10必出集训三选一) + 周末(R13-14)
+    - 第3周(R15-21): R15周一比赛(+70金) + 4训(R16-19) + 周末(R20-21)
+    - 第4周(R22-28 海边合宿): 5训(R22-26, 周一无比赛+0金, R24必出合宿回体活动) + 周末(R27-28)
+    - 第5周(R29-35): R29周一比赛(+70金) + 4训(R30-33) + 周末(R34-35)
+    - 第6周(R36-42): R36必出许愿三选一+周一比赛(+70金, 无训练) + 4训(R37-40) + 周末(R41-42)
+    - 第7周(R43-49 决赛周): R43比赛(+70金) + R44第27训 + R45比赛(+70金) + R46第28训 + R47比赛(+70金) + R48最后周末 + R49毕业
+    """
+    exp_r = int(state.get("exp_round", 0) or 0)
+    if 1 <= exp_r <= 49:
+        return exp_r
+    t_no = max(1, int(state.get("round", 1)))
+    rt = int(state.get("round_type", 1))
+    wk_day = int(state.get("weekend_day", 1) or 1)
+    if rt == 2:
+        # 根据已完成训练数 state['round']-1 映射所属周末
+        done = max(0, t_no - 1)
+        if done <= 6:
+            return 5 + wk_day
+        elif done <= 10:
+            return 12 + wk_day
+        elif done <= 14:
+            return 19 + wk_day
+        elif done <= 19:
+            return 26 + wk_day
+        elif done <= 23:
+            return 33 + wk_day
+        elif done <= 26:
+            return 40 + wk_day
+        else:
+            return 48
+    train_to_exp = {
+        1: 1, 2: 2, 3: 3, 4: 4, 5: 5,
+        6: 9, 7: 10, 8: 11, 9: 12,
+        10: 16, 11: 17, 12: 18, 13: 19,
+        14: 22, 15: 23, 16: 24, 17: 25, 18: 26,
+        19: 30, 20: 31, 21: 32, 22: 33,
+        23: 37, 24: 38, 25: 39, 26: 40,
+        27: 44, 28: 46,
+    }
+    return train_to_exp.get(min(28, t_no), 46)
+
+
+def make_initial_state():
+    return {
+        "props": {101: 200, 102: 200, 103: 200, 104: 200, 105: 200, 106: 200},
+        "prop_max": {101: 1575, 102: 1800, 103: 1575, 104: 1625, 105: 1615, 106: 1575},
+        "growth_rates": {101: 0, 102: 0, 103: 0, 104: 0, 105: 0, 106: 0},
+        "focus_levels": {1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1},
+        "base_focus_levels": {1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1},
+        "train_counts": {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0},
+        "train_up_need": {1: 3, 2: 3, 3: 3, 4: 3, 5: 3, 6: 3},
+        "rank": 0,
+        "ps": 130,
+        "ps_max": 130,
+        "gold": 0,
+        "round": 1,
+        "exp_round": 1,
+        "left_round": 7,
+        "round_type": 1,
+        "rest_status": True,
+        "weekend_day": 0,  # 0=平时, 1=周六(周末第1动), 2=周日(周末第2动)
+        "fired_70": False,
+        "fired_71": False,
+        "note_egg_bought": False,
+        "mgr_energy": 0,
+        "mgr_explosive": 0,
+        "mgr_max_explosive": 99,
+        "active_states": set(),
+        "state_rounds": {},
+        "active_gold_task": None,
+        "cur_story": ("unknown", "未知事件"),
+        "store_open": False,
+        "store_items": [],
+        "weekend_selections": {},
+        "weekend_teammates": {},
+        "weekend_special": {},
+        "gashapon_list": [],
+        "gasha_weights": {1: 39, 2: 30, 3: 25, 4: 5},
+        "supactor_trammel": {},
+        "supactor_card_trammel": {},
+        "supactor_card_to_cfg": {},
+        "whistle_awake_level": 3,
+        "whistle_break_level": 4,
+        "whistle_effects": set(),
+        "note_stat_sum": 175,
+        "note_cap_sum": 161,
+        "minigame_list": [],
+        "main_char_id": None,
+        "teammate_char_ids": [],
+        "char_talents": {},
+        "train_with_team_cnt": 0,
+        "weekend_train": False,
+        "weekend_train_cmds": [],
+        # 原生 UI 场景与叠层视图状态机字段
+        "ycjm_scene": "",
+        "is_beach_scene": False,
+        "active_ui_views": set(),
+        "in_story_choice": False,
+        "cur_skill_choices": [],
+        "learned_skills": set(),
+        "train_anim_lock": False,
+        "edu_state_id": 0,
+        "weekend_map_open": False,
+        "travel_sub_scene": "",
+        "pre_edu_char_id": None,
+    }
+
+
+def clone_state_snapshot(state: dict) -> dict:
+    """深拷贝当前育成状态快照，确保平时训练、周末出行与剧情事件复盘拥有 100% 完整的上下文。"""
+    return {
+        "props": dict(state.get("props", {})),
+        "prop_max": dict(state.get("prop_max", {})),
+        "growth_rates": dict(state.get("growth_rates", {})),
+        "focus_levels": dict(state.get("focus_levels", {})),
+        "base_focus_levels": dict(state.get("base_focus_levels", state.get("focus_levels", {}))),
+        "train_counts": dict(state.get("train_counts", {})),
+        "train_up_need": dict(state.get("train_up_need", {})),
+        "rank": state.get("rank", 0),
+        "ps": state.get("ps", 130),
+        "ps_max": get_ps_max(state),
+        "gold": state.get("gold", 0),
+        "round": state.get("round", 1),
+        "exp_round": state.get("exp_round", 1),
+        "left_round": state.get("left_round", 7),
+        "round_type": state.get("round_type", 1),
+        "rest_status": state.get("rest_status", True),
+        "weekend_day": state.get("weekend_day", 0),
+        "fired_70": state.get("fired_70", False),
+        "fired_71": state.get("fired_71", False),
+        "note_egg_bought": bool(state.get("note_egg_bought", False)),
+        "mgr_energy": state.get("mgr_energy", 0),
+        "mgr_explosive": state.get("mgr_explosive", 0),
+        "mgr_max_explosive": state.get("mgr_max_explosive", 99),
+        "active_states": set(state.get("active_states", set())),
+        "state_rounds": dict(state.get("state_rounds", {})),
+        "cur_story": state.get("cur_story", ("unknown", "未知事件")),
+        "store_open": state.get("store_open", False),
+        "store_items": [dict(x) for x in state.get("store_items", [])],
+        "weekend_selections": {k: dict(v) for k, v in state.get("weekend_selections", {}).items()},
+        "weekend_teammates": dict(state.get("weekend_teammates", {})),
+        "weekend_special": dict(state.get("weekend_special", {})),
+        "gashapon_list": [dict(x) for x in state.get("gashapon_list", [])],
+        "gasha_weights": dict(state.get("gasha_weights", {})),
+        "supactor_trammel": dict(state.get("supactor_trammel", {})),
+        "supactor_card_trammel": dict(state.get("supactor_card_trammel", {})),
+        "supactor_card_to_cfg": dict(state.get("supactor_card_to_cfg", {})),
+        "whistle_awake_level": state.get("whistle_awake_level", 3),
+        "whistle_break_level": state.get("whistle_break_level", 4),
+        "whistle_effects": set(state.get("whistle_effects", set())),
+        "note_stat_sum": state.get("note_stat_sum", 175),
+        "note_cap_sum": state.get("note_cap_sum", 161),
+        "minigame_list": [dict(x) for x in state.get("minigame_list", [])],
+        "main_char_id": state.get("main_char_id"),
+        "teammate_char_ids": list(state.get("teammate_char_ids", [])),
+        "char_talents": {k: dict(v) for k, v in state.get("char_talents", {}).items()},
+        "train_with_team_cnt": state.get("train_with_team_cnt", 0),
+        "weekend_train": bool(state.get("weekend_train", False)),
+        "weekend_train_cmds": [
+            {
+                **c,
+                "gains": dict(c.get("gains", {})),
+                "sup_cards": [dict(sc) for sc in c.get("sup_cards", [])],
+                "mate_ids": list(c.get("mate_ids", [])),
+            }
+            for c in state.get("weekend_train_cmds", [])
+        ],
+        "ycjm_scene": state.get("ycjm_scene", ""),
+        "is_beach_scene": bool(state.get("is_beach_scene", False)),
+        "active_ui_views": set(state.get("active_ui_views", set())),
+        "in_story_choice": bool(state.get("in_story_choice", False)),
+        "cur_skill_choices": [dict(x) for x in state.get("cur_skill_choices", [])],
+        "learned_skills": set(state.get("learned_skills", set())),
+        "train_anim_lock": bool(state.get("train_anim_lock", False)),
+        "edu_state_id": int(state.get("edu_state_id", 0) or 0),
+        "weekend_map_open": bool(state.get("weekend_map_open", False)),
+        "travel_sub_scene": state.get("travel_sub_scene", ""),
+        "pre_edu_char_id": state.get("pre_edu_char_id"),
+    }
+
+
+def update_state_from_token(state: dict, tok: str):
+    """从单个 EDU_MODEL 更新育成数据块中提取最新属性、成长率、设施训练次数、经理能量、金币、支援卡熟练度(trammel)、笔记词条、商店货架与周末建筑/扭蛋数据。"""
+    em = re.search(
+        r"edu_manager\s*=\s*\{energy_cnt\s*=\s*(\d+),explosive_cnt\s*=\s*(\d+),max_explosive_cnt\s*=\s*(\d+)\}",
+        tok,
+    )
+    if em:
+        state["mgr_energy"] = int(em.group(1))
+        state["mgr_explosive"] = int(em.group(2))
+        raw_max = int(em.group(3))
+        state["mgr_max_explosive"] = 99 if raw_max >= 1000 else raw_max
+
+    for sid_m in re.finditer(r"operating_status\s*=\s*(\d+),\s*round_num\s*=\s*(\d+),\s*state_id\s*=\s*(\d+)", tok):
+        op_st, r_num, sid = int(sid_m.group(1)), int(sid_m.group(2)), int(sid_m.group(3))
+        if r_num > 0 and op_st in (1, 3):
+            state["active_states"].add(sid)
+            state.setdefault("state_rounds", {})[sid] = r_num
+        else:
+            state["active_states"].discard(sid)
+            state.get("state_rounds", {}).pop(sid, None)
+
+    # 提取角色心愿攒钱挑战任务 (龙宫寺心叶 task_cfg_id: 113=200金, 114=350金, 115=500金, 116=650金；固定于 R31 第5周周三验收)
+    if "task_list" in tok:
+        if re.search(r"task_list\s*=\s*\{\s*\}", tok):
+            state["active_gold_task"] = None
+        else:
+            _gold_task_targets = {113: 200, 114: 350, 115: 500, 116: 650}
+            _tm = re.search(
+                r"left_round\s*=\s*(\d+),\s*task_cfg_id\s*=\s*(\d+),\s*task_progress\s*=\s*(\d+),\s*task_status\s*=\s*(\d+)",
+                tok,
+            )
+            if _tm:
+                _lr, _tid, _tprog, _tst = int(_tm.group(1)), int(_tm.group(2)), int(_tm.group(3)), int(_tm.group(4))
+                if _tid in _gold_task_targets:
+                    if _tst == 1 and _lr > 0:
+                        state["active_gold_task"] = {
+                            "id": _tid,
+                            "target": _gold_task_targets[_tid],
+                            "progress": _tprog,
+                            "left_round": _lr,
+                            "deadline_round": 31,
+                            "status": _tst,
+                        }
+                    else:
+                        state["active_gold_task"] = None
+
+    # 提取 6 项训练当前设施等级 (focus_levels)、级内次数 (train_counts) 与升下一级步长 (train_up_need_counts)
+    flm = re.search(r"focus_levels\s*=\s*\{((?:\s*(?:\[\d+\]\s*=\s*)?\{[^}]*\},?)+)\s*\}", tok, re.S)
+    if flm:
+        _erm_fl = re.search(r"\bexperience_round\s*=\s*(\d+)", tok)
+        _er_fl = int(_erm_fl.group(1)) if _erm_fl else infer_exp_round(state)
+        _in_beach_fl = 22 <= _er_fl <= 26
+        parsed_fl = {}
+        for kv in re.finditer(r"key\s*=\s*(\d+),\s*value\s*=\s*(\d+)", flm.group(1)):
+            k, v = int(kv.group(1)), int(kv.group(2))
+            if 1 <= k <= 6 and 1 <= v <= 5:
+                state["focus_levels"][k] = v
+                parsed_fl[k] = v
+        # 非海滩周同步记录真实基础设施等级，供海滩 R22~R26 评估海滩后常规收割复利
+        if parsed_fl and not _in_beach_fl:
+            base_fl = state.setdefault("base_focus_levels", {1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1})
+            for k, v in parsed_fl.items():
+                base_fl[k] = v
+
+    tcm = re.search(r"train_counts\s*=\s*\{((?:\s*(?:\[\d+\]\s*=\s*)?\{[^}]*\},?)+)\s*\}", tok, re.S)
+    if tcm:
+        has_fl = bool(flm) or any(lv > 1 for lv in state.get("focus_levels", {}).values())
+        for kv in re.finditer(r"key\s*=\s*(\d+),\s*value\s*=\s*(\d+)", tcm.group(1)):
+            k, v = int(kv.group(1)), int(kv.group(2))
+            if 1 <= k <= 6 and 0 <= v <= 60:
+                if has_fl:
+                    state["train_counts"][k] = v
+                else:
+                    state["train_counts"][k] = max(state["train_counts"].get(k, 0), v)
+
+    tum = re.search(r"train_up_need_counts\s*=\s*\{((?:\s*(?:\[\d+\]\s*=\s*)?\{[^}]*\},?)+)\s*\}", tok, re.S)
+    if tum:
+        for kv in re.finditer(r"key\s*=\s*(\d+),\s*value\s*=\s*(\d+)", tum.group(1)):
+            k, v = int(kv.group(1)), int(kv.group(2))
+            if 1 <= k <= 6 and 1 <= v <= 10:
+                state["train_up_need"][k] = v
+
+    # 提取支援卡/器材熟练度与星级/突破 (supactor_dict / supactor_borrow_info / edu_common_effect_info 双重映射，兼容增量更新与中途续玩)
+    if "supactor_dict" in tok or "supactor_borrow_info" in tok or "supactor_data" in tok:
+        full_awk_matches = list(
+            re.finditer(
+                r"awake_level\s*=\s*(\d+),\s*break_level\s*=\s*(\d+),\s*card_id\s*=\s*(\d+),\s*cfg_id\s*=\s*(\d+)",
+                tok,
+            )
+        )
+        # 若单块内含完整开局/恢复器材列表 (>=3 张完整配置)，先清旧映射防止上一局残留器材混入体检
+        if len(full_awk_matches) >= 3:
+            state["supactor_card_to_cfg"] = {}
+        for awk_m in full_awk_matches:
+            awk_lv, brk_lv, cid, cfg_id = (
+                int(awk_m.group(1)),
+                int(awk_m.group(2)),
+                int(awk_m.group(3)),
+                int(awk_m.group(4)),
+            )
+            state["supactor_card_to_cfg"][cid] = cfg_id
+            if cfg_id == 11004:
+                state["whistle_awake_level"] = awk_lv
+                state["whistle_break_level"] = brk_lv
+                state["supactor_trammel"].setdefault(11004, 0)
+        for cm_cfg in re.finditer(r"card_id\s*=\s*(\d+),\s*cfg_id\s*=\s*(\d+)", tok):
+            cid, cfg_id = int(cm_cfg.group(1)), int(cm_cfg.group(2))
+            state["supactor_card_to_cfg"][cid] = cfg_id
+            if cfg_id == 11004:
+                state["supactor_trammel"].setdefault(11004, 0)
+        for sm_c in re.finditer(r"card_id\s*=\s*(\d+),(?:[^{}]|\{[^{}]*\})*?trammel\s*=\s*(\d+)", tok, re.S):
+            card_id, tram = int(sm_c.group(1)), int(sm_c.group(2))
+            state["supactor_card_trammel"][card_id] = tram
+            cfg_id = state["supactor_card_to_cfg"].get(card_id, card_id)
+            state["supactor_trammel"][cfg_id] = tram
+
+    # 从 edu_common_effect_info 中反推哨子(11004)的 card_id、觉醒星级(10109..10111)与满破三倍经验词条(11004154)
+    if "edu_common_effect_info" in tok and ("11004" in tok or "10109" in tok or "10110" in tok or "10111" in tok):
+        for ef_m in re.finditer(
+            r"effect_cfg_id\s*=\s*(11004\d+|10109|10110|10111)\b.*?source_data\s*=\s*\{source_id\s*=\s*(\d+),\s*source_type\s*=\s*1\}",
+            tok,
+            re.S,
+        ):
+            ef_id, src_cid = int(ef_m.group(1)), int(ef_m.group(2))
+            state["supactor_card_to_cfg"][src_cid] = 11004
+            state.setdefault("whistle_effects", set()).add(ef_id)
+            if src_cid in state["supactor_card_trammel"]:
+                state["supactor_trammel"][11004] = max(
+                    state["supactor_trammel"].get(11004, 0),
+                    state["supactor_card_trammel"][src_cid],
+                )
+            else:
+                state["supactor_trammel"].setdefault(11004, 0)
+            if ef_id == 10111:
+                state["whistle_awake_level"] = 3
+            elif ef_id == 10110:
+                state["whistle_awake_level"] = max(state.get("whistle_awake_level", 0), 2)
+            elif ef_id == 10109:
+                state["whistle_awake_level"] = max(state.get("whistle_awake_level", 0), 1)
+            elif ef_id == 11004154:
+                state["whistle_break_level"] = 4
+
+    if "company_supactor_tbl" in tok:
+        for sup_blk in re.finditer(r"company_supactor_tbl\s*=\s*\{([^}]*)\}", tok):
+            for r_m in re.finditer(r"key\s*=\s*(\d+),\s*value\s*=\s*([1-9]\d*)", sup_blk.group(1)):
+                cid_r = int(r_m.group(1))
+                val_r = int(r_m.group(2))
+                cfg_id_r = state["supactor_card_to_cfg"].get(cid_r, cid_r)
+                if val_r >= 2:
+                    # value=2 为 100 满熟练度彩爆
+                    state["supactor_card_trammel"][cid_r] = 100
+                    state["supactor_trammel"][cfg_id_r] = 100
+                elif val_r == 1:
+                    # value=1 为 70~99 熟练度金爆（绝不可覆写为 100，仅在中途续玩未知熟练度时兜底 >=70）
+                    cur_c = state["supactor_card_trammel"].get(cid_r, 0)
+                    if cur_c < 70:
+                        state["supactor_card_trammel"][cid_r] = 70
+                    if cfg_id_r in state["supactor_trammel"] and state["supactor_trammel"][cfg_id_r] < 70:
+                        state["supactor_trammel"][cfg_id_r] = 70
+
+    # 提取开局携带的 3 本笔记属性与上限词条总和 (用于精确计算 ID:82『直接计算一次笔记』彩蛋的本局真值)
+    if "edu_note_list" in tok and "entry_type" in tok:
+        st_sum = 0
+        cap_sum = 0
+        for em_n in re.finditer(
+            r"entry_type\s*=\s*([12]),\s*entry_value\s*=\s*\{property_id\s*=\s*\d+,\s*property_value\s*=\s*(\d+)\}",
+            tok,
+        ):
+            etype, eval_v = int(em_n.group(1)), int(em_n.group(2))
+            if etype == 1:
+                st_sum += eval_v
+            elif etype == 2:
+                cap_sum += eval_v
+        if st_sum > 0 or cap_sum > 0:
+            state["note_stat_sum"] = st_sum
+            state["note_cap_sum"] = cap_sum
+
+    # 提取主角角色 ID、天赋等级、六维属性与原生属性成长率（兼容 6 维多行全量刷新与单维局部刷新，排除队友的 team_mate_map）
+    im = re.search(r"(?:^|\s)initactor\s*=\s*\{(.*?)(?=\n  \w+\s*=|\n\})", tok, re.M | re.S)
+    if im:
+        init_blk = im.group(1)
+        cid_m = re.search(r"\bcfg_id\s*=\s*(\d+)", init_blk)
+        if cid_m:
+            mcid = int(cid_m.group(1))
+            if mcid in CHARACTER_DB or mcid >= 1000:
+                state["main_char_id"] = mcid
+                t_m = re.search(r"talent_tbl\s*=\s*\{((?:\s*(?:\[\d+\]\s*=\s*)?\{[^}]*\},?)+)\s*\}", init_blk, re.S)
+                if t_m:
+                    tmap = state["char_talents"].setdefault(mcid, {})
+                    for kv in re.finditer(r"key\s*=\s*(\d+),\s*value\s*=\s*(\d+)", t_m.group(1)):
+                        tmap[int(kv.group(1))] = int(kv.group(2))
+
+    # 提取 4 名陪练队友的角色 ID 与各自天赋/心结等级 (team_mate_map)
+    if "team_mate_map" in tok and "team_mate_map = {}" not in tok:
+        tm_m = re.search(r"team_mate_map\s*=\s*\{(.*?)\n    \}", tok, re.S)
+        if tm_m:
+            tm_blk = tm_m.group(1)
+            found_tm_ids = []
+            for entry_m in re.finditer(
+                r"cfg_id\s*=\s*(\d+).*?talent_tbl\s*=\s*\{((?:\s*(?:\[\d+\]\s*=\s*)?\{[^}]*\},?)+)\s*\}",
+                tm_blk,
+                re.S,
+            ):
+                tcid = int(entry_m.group(1))
+                if tcid not in found_tm_ids:
+                    found_tm_ids.append(tcid)
+                tmap = state["char_talents"].setdefault(tcid, {})
+                for kv in re.finditer(r"key\s*=\s*(\d+),\s*value\s*=\s*(\d+)", entry_m.group(2)):
+                    tmap[int(kv.group(1))] = int(kv.group(2))
+            if found_tm_ids:
+                state["teammate_char_ids"] = found_tm_ids
+
+    twm = re.search(r"\btrain_with_team_cnt\s*=\s*(\d+)", tok)
+    if twm:
+        state["train_with_team_cnt"] = int(twm.group(1))
+
+    sub = im.group(1) if im else (tok if "team_mate_map" not in tok and "company_teammate_tbl" not in tok else "")
+    if sub:
+        ptm = re.search(r"property_tbl\s*=\s*\{((?:\s*(?:\[\d+\]\s*=\s*)?\{[^}]*\},?)+)\s*\}", sub, re.S)
+        if ptm:
+            for kv in re.finditer(r"key\s*=\s*(\d+),\s*value\s*=\s*(\d+)", ptm.group(1)):
+                k, v = int(kv.group(1)), int(kv.group(2))
+                if 101 <= k <= 106:
+                    state["props"][k] = v
+
+        grm = re.search(r"property_growth_rate_tbl\s*=\s*\{((?:\s*(?:\[\d+\]\s*=\s*)?\{[^}]*\},?)+)\s*\}", sub, re.S)
+        if grm:
+            for kv in re.finditer(r"key\s*=\s*(\d+),\s*value\s*=\s*(\d+)", grm.group(1)):
+                k, v = int(kv.group(1)), int(kv.group(2))
+                if 101 <= k <= 106:
+                    state["growth_rates"][k] = v
+
+    mm = re.search(r"property_max_tbl\s*=\s*\{((?:\s*(?:\[\d+\]\s*=\s*)?\{[^}]*\},?)+)\s*\}", tok, re.S)
+    if mm:
+        for kv in re.finditer(r"key\s*=\s*(\d+),\s*value\s*=\s*(\d+)", mm.group(1)):
+            k, v = int(kv.group(1)), int(kv.group(2))
+            if 101 <= k <= 106:
+                state["prop_max"][k] = v
+
+    rm = re.search(r"\brank\s*=\s*(\d+)", tok)
+    if rm and "team_mate_map" not in tok:
+        state["rank"] = int(rm.group(1))
+
+    # 匹配独立 ps 更新（如 {ps = 120} 或多行块顶层 2 空格缩进的 ps = 65），排除 train_cmds 内部的 6 空格 ps = 4
+    psm = re.search(r"(?:^  ps\s*=\s*(\d+)|\{\s*ps\s*=\s*(\d+)\s*\})", tok, re.M)
+    if psm:
+        val_str = psm.group(1) or psm.group(2)
+        state["ps"] = int(val_str)
+
+    psmax_m = re.search(r"\bps_max\s*=\s*(\d+)", tok)
+    if psmax_m:
+        pm_val = int(psmax_m.group(1))
+        if 100 <= pm_val <= 300:
+            state["ps_max"] = pm_val
+
+    # 提取 1..49 真实日程回合 (experience_round) 与距下一场比赛剩余回合 (left_round)
+    erm = re.search(r"\bexperience_round\s*=\s*(\d+)", tok)
+    if erm:
+        exp_r_new = int(erm.group(1))
+        prev_exp_r = int(state.get("exp_round", 0) or 0)
+        if exp_r_new <= 2 and prev_exp_r >= 5:
+            state["note_egg_bought"] = False
+            state["fired_70"] = False
+            state["fired_71"] = False
+        state["exp_round"] = exp_r_new
+        if exp_r_new >= 49:
+            # 毕业决赛日 (R49)：强制清除末周周六(R48，含百目鬼周六加训)残留的周末出行状态
+            state["weekend_day"] = 0
+            state["weekend_train"] = False
+            state["weekend_train_cmds"] = []
+            state["weekend_map_open"] = False
+            state["travel_sub_scene"] = ""
+            if state.get("round_type") == 2:
+                state["round_type"] = 0
+        elif state.get("round_type") == 2 and exp_r_new > 0 and (exp_r_new % 7 in (0, 6)):
+            state["weekend_day"] = 2 if (exp_r_new % 7 == 0) else 1
+            if state["weekend_day"] == 2:
+                state["weekend_train"] = False
+                state["weekend_train_cmds"] = []
+
+    lrm = re.search(r"\bleft_round\s*=\s*(\d+)", tok)
+    if lrm:
+        state["left_round"] = int(lrm.group(1))
+        if state["left_round"] == 0 and int(state.get("exp_round", 0) or 0) >= 49:
+            state["weekend_train"] = False
+            state["weekend_train_cmds"] = []
+            if state.get("round_type") == 2:
+                state["round_type"] = 0
+
+    # 检测本局是否已购入 #82『直接计算一次笔记』彩蛋（单局限 1 次；购入后服务端下发 pending_team_building_list = { {cfg_id = 82} }）
+    if "pending_team_building_list" in tok and re.search(
+        r"pending_team_building_list\s*=\s*\{\s*(?:\[\d+\]\s*=\s*)?\{[^}]*\bcfg_id\s*=\s*82\b",
+        tok,
+        re.S,
+    ):
+        state["note_egg_bought"] = True
+
+    # 提取当前持有金币 (currency_list 中 key = 1)
+    cm = re.search(r"currency_list\s*=\s*\{\s*(?:\[\d+\]\s*=\s*)?\{key\s*=\s*1,\s*value\s*=\s*(\d+)\}", tok)
+    if cm:
+        state["gold"] = int(cm.group(1))
+
+    rsm = re.search(r"\brest_status\s*=\s*(true|false)", tok)
+    if rsm:
+        state["rest_status"] = rsm.group(1) == "true"
+
+    rtm = re.search(r"\bround_type\s*=\s*(\d+)", tok)
+    if rtm:
+        rt_val = int(rtm.group(1))
+        state["round_type"] = rt_val
+        if rt_val == 1:
+            state["weekend_day"] = 0
+            state["weekend_train"] = False
+            state["weekend_train_cmds"] = []
+        elif rt_val == 2:
+            exp_r_cur = int(state.get("exp_round", 0) or 0)
+            if exp_r_cur > 0 and (exp_r_cur % 7 in (0, 6)):
+                state["weekend_day"] = 2 if (exp_r_cur % 7 == 0) else 1
+            elif "building_selection_list" in tok and "building_selection_list = {}" not in tok:
+                state["weekend_day"] = min(2, state.get("weekend_day", 0) + 1)
+            elif state.get("weekend_day", 0) == 0:
+                state["weekend_day"] = 1
+            if state.get("weekend_day") == 2:
+                state["weekend_train"] = False
+                state["weekend_train_cmds"] = []
+
+    # 提取商店货架商品 (edu_store_info)
+    if "edu_store_info" in tok and "items_data" in tok:
+        op_m = re.search(r"edu_store_open_status\s*=\s*(true|false)", tok)
+        if op_m:
+            state["store_open"] = op_m.group(1) == "true"
+        items_m = re.search(r"items_data\s*=\s*\{(.*?)\}\s*,\s*(?:store_common_effect_list|weight_distribution)", tok, re.S)
+        if not items_m:
+            items_m = re.search(r"items_data\s*=\s*\{(.*?)\n    \}", tok, re.S)
+        if items_m:
+            store_items = []
+            for im_item in re.finditer(
+                r"edu_item_id\s*=\s*(\d+),\s*edu_item_num\s*=\s*(\d+),\s*edu_item_price\s*=\s*\{\s*(?:\[\d+\]\s*=\s*)?\{key\s*=\s*1,\s*value\s*=\s*(\d+)\}",
+                items_m.group(1),
+            ):
+                iid, inum, iprice = int(im_item.group(1)), int(im_item.group(2)), int(im_item.group(3))
+                store_items.append({"id": iid, "num": inum, "price": iprice})
+            state["store_items"] = store_items
+
+    # 提取周末队友驻留分布 (weekend_teammate_activity)
+    if "weekend_teammate_activity" in tok and "weekend_teammate_activity = {}" not in tok:
+        wt_m = re.search(r"weekend_teammate_activity\s*=\s*\{(.*?)\}\s*,\s*work_cnt", tok, re.S)
+        if wt_m:
+            w_mates = {}
+            for blk in re.finditer(r"selection_cfg_id\s*=\s*(\d+),\s*teammate_data_list\s*=\s*\{(.*?)\}\s*\}", wt_m.group(1), re.S):
+                sel_id = int(blk.group(1))
+                cnt = len(re.findall(r"teammate_cfg_id\s*=\s*\d+", blk.group(2)))
+                if cnt > 0:
+                    w_mates[sel_id] = cnt
+            state["weekend_teammates"] = w_mates
+    elif "weekend_teammate_activity = {}" in tok:
+        state["weekend_teammates"] = {}
+
+    # 提取周末建筑分支详情 (building_selection_list) 与周末单次特殊活动 (edu_activity_data)
+    if "building_selection_list" in tok and "building_selection_list = {}" not in tok:
+        if "team_building_list" not in tok:
+            state["gashapon_list"] = []
+        if "edu_mini_games_state_data" not in tok:
+            state["minigame_list"] = []
+        bs_m = re.search(r"building_selection_list\s*=\s*\{(.*?)\}\s*,\s*edu_activity_data", tok, re.S)
+        if bs_m:
+            sels = {}
+            for sm_blk in re.finditer(
+                r"selection_consume_ps\s*=\s*(-?\d+).*?selection_id\s*=\s*(\d+),\s*selection_status\s*=\s*(\d+),\s*work_data\s*=\s*\{(.*?)\n      \}",
+                bs_m.group(1),
+                re.S,
+            ):
+                ps_cost = int(sm_blk.group(1))
+                sel_id = int(sm_blk.group(2))
+                status = int(sm_blk.group(3))
+                w_raw = sm_blk.group(4) or ""
+                base_gold = 0
+                tips_gold = 0
+                w_lvl = 1
+                bm_g = re.search(r"all_work_currency\s*=\s*\{\s*(?:\[\d+\]\s*=\s*)?\{key\s*=\s*1,\s*value\s*=\s*(\d+)\}", w_raw)
+                if bm_g:
+                    base_gold = int(bm_g.group(1))
+                tm_g = re.search(r"work_tips\s*=\s*\{\s*(?:\[\d+\]\s*=\s*)?\{key\s*=\s*1,\s*value\s*=\s*(\d+)\}", w_raw)
+                if tm_g:
+                    tips_gold = int(tm_g.group(1))
+                lm_g = re.search(r"work_level\s*=\s*(\d+)", w_raw)
+                if lm_g:
+                    w_lvl = int(lm_g.group(1))
+                # status=1 为常规可用，status=2(8折特价)/3(特级机台或散心双倍)/4(打工急招2倍) 均为周末单次特殊活动激活态！
+                if status > 0:
+                    sels[sel_id] = {
+                        "sel_id": sel_id,
+                        "status": status,
+                        "is_urgent": status == 4,
+                        "ps_cost": ps_cost,
+                        "base_gold": base_gold,
+                        "tips_gold": tips_gold,
+                        "total_gold": base_gold + tips_gold,
+                        "work_level": w_lvl,
+                    }
+            state["weekend_selections"] = sels
+
+    if "edu_activity_data" in tok:
+        ead_m = re.search(
+            r"edu_activity_data\s*=\s*\{\s*edu_common_effect_list\s*=\s*\{.*?\}(?:,\s*selection_cfg_id\s*=\s*(\d+),\s*special_activity_id\s*=\s*(\d+))?\s*\}",
+            tok,
+            re.S,
+        )
+        if ead_m:
+            if ead_m.group(1) and ead_m.group(2):
+                state["weekend_special"] = {
+                    "sel_id": int(ead_m.group(1)),
+                    "act_id": int(ead_m.group(2)),
+                }
+            else:
+                state["weekend_special"] = {}
+
+    # 提取周末 6号建筑·扭蛋机三选一池与档位刷新权重 (edu_team_building_data，精准锚定 team_building_refresh_cnt 后的 weight_distribution，防与商店权重混淆)
+    if "team_building_list" in tok:
+        wd_m = re.search(
+            r"team_building_refresh_cnt\s*=\s*\d+,\s*weight_distribution\s*=\s*\{((?:\s*\[\d+\]\s*=\s*\{[^}]*\},?)+)\s*\}",
+            tok,
+            re.S,
+        )
+        if wd_m:
+            w_dist = {}
+            for km in re.finditer(r"key\s*=\s*(\d+),\s*value\s*=\s*(\d+)", wd_m.group(1)):
+                k_w, v_w = int(km.group(1)), int(km.group(2))
+                if 1 <= k_w <= 4:
+                    w_dist[k_w] = v_w
+            if w_dist:
+                state["gasha_weights"] = w_dist
+
+        tb_m = re.search(r"team_building_list\s*=\s*\{(.*?)\}\s*,\s*team_building_refresh_cnt", tok, re.S)
+        if tb_m:
+            g_list = []
+            for idx_i, gm in enumerate(
+                re.finditer(
+                    r"price\s*=\s*\{\s*(?:\[\d+\]\s*=\s*)?\{key\s*=\s*1,\s*value\s*=\s*(\d+)\}\s*\},\s*team_building_cfg_id\s*=\s*(\d+),\s*teammate_data_list\s*=\s*\{(.*?)\}",
+                    tb_m.group(1),
+                    re.S,
+                ),
+                1,
+            ):
+                price = int(gm.group(1))
+                cid = int(gm.group(2))
+                mates = len(re.findall(r"teammate_cfg_id\s*=\s*\d+", gm.group(3)))
+                g_list.append({"idx": idx_i, "cfg_id": cid, "price": price, "mates": mates})
+            if g_list:
+                state["gashapon_list"] = g_list
+
+    # 提取百目鬼『周末加训』标识 (weekend_train) 与周六 6 大训练面板 (weekend_train_cmds)
+    wt_flag_m = re.search(r"\bweekend_train\s*=\s*(true|false)", tok)
+    if wt_flag_m:
+        is_wt = wt_flag_m.group(1) == "true"
+        state["weekend_train"] = is_wt
+        if not is_wt:
+            state["weekend_train_cmds"] = []
+    if "train_cmds" in tok and "train_cmds = {}" not in tok:
+        if state.get("round_type") == 2 or state.get("weekend_train"):
+            wt_cmds = parse_train_cmd_block(tok)
+            if len(wt_cmds) == 6:
+                state["weekend_train_cmds"] = wt_cmds
+                if state.get("weekend_day", 1) == 1:
+                    state["weekend_train"] = True
+    elif "train_cmds = {}" in tok and state.get("round_type") == 2:
+        state["weekend_train_cmds"] = []
+
+    # 提取已学技能列表 (available_skills = { 6800103, ... } 或增量 [idx] = skill_id)
+    if "available_skills" in tok:
+        learned = state.setdefault("learned_skills", set())
+        for ask_m in re.finditer(r"available_skills\s*=\s*\{([^}]*)\}", tok):
+            cleaned_sk = re.sub(r"\[\d+\]\s*=\s*", " ", ask_m.group(1))
+            for sid_str in re.findall(r"\b(\d{5,9})\b", cleaned_sk):
+                sid_i = int(sid_str)
+                if sid_i > 0:
+                    learned.add(sid_i)
+
+    # 当下发新一轮 6 项训练面板或新周末建筑/扭蛋面板时，解除训练过渡动画锁；日期推进时收起旧周末地图标记
+    if "train_cmds" in tok and "train_cmds = {}" not in tok:
+        state["train_anim_lock"] = False
+    if erm:
+        state["weekend_map_open"] = False
+        state["travel_sub_scene"] = ""
+
+    # 提取周末 3号建筑·电玩小游戏三选一池 (edu_mini_games_state_data -> games_list)
+    if "edu_mini_games_state_data" in tok and "games_list" in tok:
+        mg_m = re.search(r"games_list\s*=\s*\{(.*?)\}\s*,\s*mini_game_params", tok, re.S)
+        if mg_m:
+            m_list = []
+            for idx_i, mm_g in enumerate(
+                re.finditer(
+                    r"game_cfg_id\s*=\s*(\d+),\s*price\s*=\s*\{\s*(?:\[\d+\]\s*=\s*)?\{key\s*=\s*1,\s*value\s*=\s*(\d+)\}\s*\},\s*teammate_data_list\s*=\s*\{(.*?)\}",
+                    mg_m.group(1),
+                    re.S,
+                ),
+                1,
+            ):
+                gid = int(mm_g.group(1))
+                price = int(mm_g.group(2))
+                mates = len(re.findall(r"teammate_cfg_id\s*=\s*\d+", mm_g.group(3)))
+                m_list.append({"idx": idx_i, "game_id": gid, "price": price, "mates": mates})
+            if m_list:
+                state["minigame_list"] = m_list
+
+
+_OCCLUDING_UI_VIEW_SUFFIXES = (
+    "edu_train_loading_view",
+    "common_loading_view",
+    "slot_machine_view",
+    "effect_animation_popup_view",
+    "education_match_prepare_view_v4",
+    "match_result_main_view",
+    "education_manager_transition_view",
+    "story_end_transition_view",
+    "edu_item_select_result_view",
+    "education_skill_choice_result",
+    "shoot_ball_qmodel_view",
+    "puzzle_qmodel_view",
+    "edu_agenda_week_summarize_view",
+    "education_final_settlement_view",
+    "edu_settlement_view",
+)
+
+
+# 部分瞬态动画/剧情/小游戏弹窗被引擎直接销毁时不打印 CloseUIView；回到主待命状态(1/104)或切入训练场景时主动回收防永久锁死隐藏
+_STALE_MODAL_CLEANUP_SUFFIXES = (
+    "effect_animation_popup_view",
+    "education_match_prepare_view_v4",
+    "match_result_main_view",
+    "education_manager_transition_view",
+    "story_end_transition_view",
+    "story_view",
+    "story_popup_view",
+    "edu_item_select_result_view",
+    "education_skill_choice_result",
+    "shoot_ball_qmodel_view",
+    "puzzle_qmodel_view",
+    "edu_agenda_week_summarize_view",
+    "education_match_reward_pop_view",
+    "education_target_success_view",
+    "task_success_view",
+    "education_note_effect_view",
+    "education_event_result_pop_view_v2",
+    "lottery_result_view",
+    "mechanism_close_view",
+)
+
+
+def _ui_views_has(active_views: set, *suffixes: str) -> bool:
+    if not active_views:
+        return False
+    for v in active_views:
+        vs = str(v).strip()
+        for suf in suffixes:
+            if vs == suf or vs.endswith("." + suf):
+                return True
+    return False
+
+
+def _ui_views_discard_suffix(active_views: set, *suffixes: str) -> bool:
+    removed = False
+    for v in list(active_views):
+        vs = str(v).strip()
+        if any(vs == suf or vs.endswith("." + suf) for suf in suffixes):
+            active_views.discard(v)
+            removed = True
+    return removed
+
+
+def parse_skill_state_block(block_text: str) -> list[dict]:
+    """解析 [EDU_MODEL]_SwitchState 进入状态: 22 的 skill_list 三张候选卡字典。"""
+    if not block_text or "skill_id" not in block_text:
+        return []
+    sl_m = re.search(r"skill_list\s*=\s*\{(.*)\}", block_text, re.S)
+    body = sl_m.group(1) if sl_m else block_text
+    cards = []
+    for item_m in re.finditer(r"\{([^{}]*\bskill_id\s*=\s*\d+[^{}]*)\}", body):
+        raw = item_m.group(1)
+        kv_map = {}
+        for kv in re.finditer(r"(\w+)\s*=\s*(-?\d+)", raw):
+            kv_map[kv.group(1)] = int(kv.group(2))
+        sid = kv_map.get("skill_id", 0)
+        if sid > 0:
+            cards.append({
+                "note_id": kv_map.get("note_id", 0),
+                "refresh_cnt": kv_map.get("refresh_cnt", 0),
+                "skill_id": sid,
+                "skill_lib_type": kv_map.get("skill_lib_type", 0),
+                "supactor_card_id": kv_map.get("supactor_card_id", 0),
+            })
+    return cards
+
+
+def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] = None) -> dict:
+    """
+    增量维护育成 UI 场景、打开的 UIView 集合、剧情选择节点、选技能三选一池与动画遮挡锁。
+    skill_buf: 可选单元素列表 [""]，用于跨行拼接 _SwitchState 进入状态: 22 { ... }。
+    返回 {"changed": bool, "skill_popup_ready": bool}。
+    """
+    prev_mode = compute_active_hud_view_mode(state)
+    skill_popup_ready = False
+    views = state.setdefault("active_ui_views", set())
+    learned = state.setdefault("learned_skills", set())
+
+    # 0. 处理跨行的 _SwitchState 进入状态: 22 { skill_list = ... }
+    if skill_buf is not None and skill_buf[0]:
+        skill_buf[0] += line
+        if skill_buf[0].count("{") > 0 and skill_buf[0].count("}") >= skill_buf[0].count("{"):
+            parsed_cards = parse_skill_state_block(skill_buf[0])
+            skill_buf[0] = ""
+            if parsed_cards:
+                state["cur_skill_choices"] = parsed_cards
+                skill_popup_ready = True
+        elif len(skill_buf[0]) > 16384:
+            skill_buf[0] = ""
+
+    # 1. [SceneMgr] 场景激活切换：ycjm01(一级主界面) <-> ycjm02(二级6项训练界面) & hbyc01(海滩合宿夏日特训单场景)
+    if "[SceneMgr]" in line:
+        if "SetActiveScene:" in line:
+            if "ycjm01" in line:
+                state["ycjm_scene"] = "ycjm01"
+                state["is_beach_scene"] = False
+            elif "ycjm02" in line:
+                state["ycjm_scene"] = "ycjm02"
+                state["is_beach_scene"] = False
+                state["weekend_map_open"] = False
+                state["in_story_choice"] = False
+                _ui_views_discard_suffix(
+                    views,
+                    *_STALE_MODAL_CLEANUP_SUFFIXES,
+                    "edu_train_loading_view",
+                    "common_loading_view",
+                    "edu_store_view",
+                )
+                state["store_open"] = False
+            elif "hbyc01" in line or "夏日特训" in line:
+                state["ycjm_scene"] = "ycjm01"
+                state["is_beach_scene"] = True
+                state["weekend_map_open"] = False
+            elif "主界面场景" in line or "大厅" in line or "bsjm" in line:
+                state["ycjm_scene"] = ""
+                state["is_beach_scene"] = False
+        elif "UnloadSceneFinish:" in line:
+            if "hbyc01" in line or "夏日特训" in line:
+                state["is_beach_scene"] = False
+                if not _ui_views_has(views, "education_train_view_v3"):
+                    state["ycjm_scene"] = ""
+            elif not state.get("is_beach_scene"):
+                if "ycjm01" in line and state.get("ycjm_scene") == "ycjm01":
+                    state["ycjm_scene"] = ""
+                elif "ycjm02" in line and state.get("ycjm_scene") == "ycjm02":
+                    state["ycjm_scene"] = ""
+
+    # 1b. 海滩合宿(hbyc01)无独立 ycjm02 场景，点『训练』进入6按钮面板时会触发 Toggle 状态切换 _s_set_isOn
+    if (
+        state.get("is_beach_scene")
+        and "UnityEngineUIToggleWrap:_s_set_isOn" in line
+        and not state.get("train_anim_lock")
+        and (_ui_views_has(views, "education_train_view_v3") or state.get("ycjm_scene") == "ycjm01")
+    ):
+        state["ycjm_scene"] = "ycjm02"
+        _ui_views_discard_suffix(views, *_STALE_MODAL_CLEANUP_SUFFIXES, "edu_train_loading_view", "common_loading_view")
+
+    # 1c. [CameraStack] 提前捕获 ycjm01 <-> ycjm02 切镜信号（比 SetActiveScene 早 ~20 行，降低 4KB 日志分块刷盘的切位延迟）
+    if (
+        "[CameraStack]ResetBaseCamera:" in line
+        and not state.get("is_beach_scene")
+        and not state.get("train_anim_lock")
+        and not state.get("store_open")
+        and not state.get("in_story_choice")
+    ):
+        if "=> [EduSceneCamera2-1]" in line and state.get("ycjm_scene") == "ycjm01":
+            state["ycjm_scene"] = "ycjm02"
+            state["weekend_map_open"] = False
+            _ui_views_discard_suffix(
+                views,
+                *_STALE_MODAL_CLEANUP_SUFFIXES,
+                "edu_train_loading_view",
+                "common_loading_view",
+                "edu_store_view",
+            )
+        elif "=> [EduSceneCamera1-1]" in line and state.get("ycjm_scene") == "ycjm02":
+            state["ycjm_scene"] = "ycjm01"
+
+    # 2. [UIManager] OpenUIView / CloseUIView / HideUIView / CloseAll 精确入栈出栈（兼容带 <color=cyan> 与纯文本）
+    if "[UIManager]" in line and "CloseAll" in line:
+        views.clear()
+        state["in_story_choice"] = False
+        state["store_open"] = False
+        state["cur_skill_choices"] = []
+        state["travel_sub_scene"] = ""
+        if not state.get("ycjm_scene"):
+            state["pre_edu_char_id"] = None
+    elif "[UIManager]" in line and ("OpenUIView" in line or "CloseUIView" in line or "HideUIView" in line):
+        um = re.search(
+            r"(OpenUIView|CloseUIView|HideUIView)(?:</color>|:)?\s+(?:\d+\s+(?:(?:true|false)\s+)?)?((?:ui\.view\.|mini_game\.)[^\s,;\]]+)",
+            line,
+        )
+        if not um:
+            um = re.search(r"(OpenUIView|CloseUIView|HideUIView)(?:</color>|:)?\s+([a-zA-Z0-9_.]+)", line)
+        if um:
+            act_op, vname = um.group(1), um.group(2).strip()
+            if act_op == "OpenUIView":
+                views.add(vname)
+                if vname.endswith("edu_store_view"):
+                    state["store_open"] = True
+                elif vname.endswith("education_train_view_v3"):
+                    if int(state.get("edu_state_id", 0) or 0) in (0, 1, 104):
+                        state["train_anim_lock"] = False
+                        _ui_views_discard_suffix(views, *_STALE_MODAL_CLEANUP_SUFFIXES, "edu_train_loading_view", "common_loading_view")
+                    if state.get("is_beach_scene"):
+                        state["ycjm_scene"] = "ycjm01"
+                elif vname.endswith("education_note_effect_view"):
+                    _ui_views_discard_suffix(views, "edu_train_loading_view", "common_loading_view")
+                elif vname.endswith("education_skill_choice_view_v2") and state.get("cur_skill_choices"):
+                    skill_popup_ready = True
+                elif "ui_education_formation_main_player_panel" in vname and not state.get("ycjm_scene"):
+                    pass
+            else:
+                views.discard(vname)
+                short_v = vname.rsplit(".", 1)[-1]
+                _ui_views_discard_suffix(views, short_v)
+                if short_v == "story_view":
+                    state["in_story_choice"] = False
+                elif short_v == "education_skill_choice_view_v2":
+                    state["cur_skill_choices"] = []
+                    if state.get("edu_state_id") == 22:
+                        state["edu_state_id"] = 1
+                elif short_v == "edu_store_view":
+                    state["store_open"] = False
+                    if state.get("is_beach_scene"):
+                        state["ycjm_scene"] = "ycjm01"
+                elif short_v == "edu_train_loading_view":
+                    if state.get("is_beach_scene"):
+                        state["ycjm_scene"] = "ycjm01"
+                elif short_v == "edu_travel_selection_info_view":
+                    state["travel_sub_scene"] = ""
+                elif "ui_education_formation_main_player_panel" in short_v:
+                    if not any("education.formation" in x for x in views):
+                        state["pre_edu_char_id"] = None
+
+    # 3. 音频环境辅助定位周末子面板（公园 / 餐厅 / 返回周末一级界面）
+    if "PostAMBEvent:" in line:
+        if "育成训练-公园" in line:
+            state["travel_sub_scene"] = "park"
+        elif "育成训练-餐厅" in line:
+            state["travel_sub_scene"] = "restaurant"
+        elif "育成训练-周末主界面" in line:
+            state["weekend_map_open"] = False
+            state["travel_sub_scene"] = ""
+
+    # 4. 剧情分支节点进出
+    if "[SCENARIO]进入选择节点" in line:
+        state["in_story_choice"] = True
+    if "request_call:" in line and ("education.cs_event_branch" in line or "education.cs_event_finish" in line):
+        state["in_story_choice"] = False
+        if "education.cs_event_finish" in line:
+            _ui_views_discard_suffix(views, "story_view", "story_popup_view", "story_end_transition_view")
+
+    # 5. [EDU_MODEL]_SwitchState 状态机（22=选技能，104=周末外出大地图，11=扭蛋三选一，14=街机三选一，105=建筑确认框）
+    if "[EDU_MODEL]_SwitchState" in line:
+        enter_m = re.search(r"进入状态:\s*(\d+)", line)
+        leave_m = re.search(r"离开状态:\s*(\d+)", line)
+        if enter_m:
+            st_id = int(enter_m.group(1))
+            state["edu_state_id"] = st_id
+            if st_id in (1, 104):
+                state["in_story_choice"] = False
+                _ui_views_discard_suffix(views, *_STALE_MODAL_CLEANUP_SUFFIXES, "edu_train_loading_view", "common_loading_view")
+                if st_id == 104:
+                    state["weekend_map_open"] = True
+                    state["travel_sub_scene"] = ""
+            elif st_id == 15:
+                _ui_views_discard_suffix(views, "edu_train_loading_view", "common_loading_view")
+            elif st_id in (2, 16, 101, 110):
+                state["store_open"] = False
+                _ui_views_discard_suffix(views, "edu_store_view", "puzzle_qmodel_view", "shoot_ball_qmodel_view")
+                if st_id == 16:
+                    # 比赛日待开赛态（每周周一比赛日 & 决赛日 R49）：清除周末残留与训练过场锁，防误判为周末外出
+                    state["train_anim_lock"] = False
+                    state["in_story_choice"] = False
+                    state["weekend_day"] = 0
+                    state["weekend_train"] = False
+                    state["weekend_train_cmds"] = []
+                    state["weekend_map_open"] = False
+                    state["travel_sub_scene"] = ""
+                    if state.get("round_type") == 2:
+                        state["round_type"] = 0
+                    _ui_views_discard_suffix(views, *_STALE_MODAL_CLEANUP_SUFFIXES, "edu_train_loading_view", "common_loading_view")
+            elif st_id == 5:
+                state["ycjm_scene"] = ""
+                state["is_beach_scene"] = False
+                state["train_anim_lock"] = False
+            elif st_id == 105:
+                if "building_id = 1" in line:
+                    state["travel_sub_scene"] = "park"
+                elif "building_id = 8" in line:
+                    state["travel_sub_scene"] = "restaurant"
+            elif st_id == 22:
+                if "skill_id" in line and line.count("}") >= line.count("{") and line.count("{") > 0:
+                    parsed_cards = parse_skill_state_block(line)
+                    if parsed_cards:
+                        state["cur_skill_choices"] = parsed_cards
+                        skill_popup_ready = True
+                elif skill_buf is not None:
+                    skill_buf[0] = line
+        elif leave_m:
+            lv_id = int(leave_m.group(1))
+            if lv_id == 2:
+                state["in_story_choice"] = False
+                _ui_views_discard_suffix(views, "story_view", "story_popup_view", "story_end_transition_view")
+            elif lv_id == 22:
+                state["cur_skill_choices"] = []
+                _ui_views_discard_suffix(views, "education_skill_choice_view_v2")
+            if state.get("edu_state_id") == lv_id:
+                state["edu_state_id"] = 0
+
+    # 6. 网络请求与数据锁（训练点击锁、选技能提交、选人配装、开局/结束重置）
+    if "[EDU_MODEL]UnlockData" in line:
+        state["train_anim_lock"] = False
+
+    if "request_call:" in line:
+        if "education.cs_edu_initactor_record" in line:
+            pm = re.search(r"initactor_cfg_id\s*=\s*(\d+)", line)
+            if pm:
+                state["pre_edu_char_id"] = int(pm.group(1))
+        elif "education.cs_match" in line:
+            state["store_open"] = False
+            _ui_views_discard_suffix(views, "edu_store_view")
+        elif "education.cs_start_education" in line or "education.cs_restore_education" in line:
+            state["pre_edu_char_id"] = None
+            state["train_anim_lock"] = False
+            state["in_story_choice"] = False
+            state["cur_skill_choices"] = []
+            _ui_views_discard_suffix(views, *_OCCLUDING_UI_VIEW_SUFFIXES)
+        elif "education.cs_end_education" in line:
+            state["pre_edu_char_id"] = None
+            state["ycjm_scene"] = ""
+            state["is_beach_scene"] = False
+            state["in_story_choice"] = False
+            state["cur_skill_choices"] = []
+            views.clear()
+        elif "education.cs_train" in line or "education.cs_decide" in line:
+            state["train_anim_lock"] = True
+            if "education.cs_train" in line and state.get("ycjm_scene") == "ycjm02":
+                # 提交训练后过场动画结束必然回到一级主界面（平日 ycjm01 / 周末主界面），提前复位避免下回合解锁先闪左面再跳上面
+                state["ycjm_scene"] = "ycjm01"
+        elif "education.cs_edu_choice_skill" in line:
+            sk_m = re.search(r"skill_id\s*=\s*(\d+)", line)
+            if sk_m:
+                sid_chosen = int(sk_m.group(1))
+                if sid_chosen > 0:
+                    learned.add(sid_chosen)
+            state["cur_skill_choices"] = []
+            _ui_views_discard_suffix(views, "education_skill_choice_view_v2")
+            if state.get("edu_state_id") == 22:
+                state["edu_state_id"] = 1
+        elif "education.cs_select_team_building" in line or "education.cs_start_games" in line:
+            state["train_anim_lock"] = True
+            _ui_views_discard_suffix(views, "edu_item_select_view", "mini_game_choose_view")
+        elif "education.cs_select_edu_activity" in line:
+            # 选餐厅打工或公园出行直接发起结算；选6号扭蛋或3号街机会紧接着弹子面板
+            if "building_cfg_id = 6" not in line and "building_cfg_id = 3" not in line:
+                state["train_anim_lock"] = True
+                state["weekend_map_open"] = False
+                state["travel_sub_scene"] = ""
+                _ui_views_discard_suffix(views, "edu_travel_selection_info_view")
+
+    new_mode = compute_active_hud_view_mode(state)
+    return {
+        "changed": (new_mode != prev_mode) or skill_popup_ready,
+        "skill_popup_ready": skill_popup_ready,
+        "mode": new_mode,
+    }
+
+
+def replay_ui_state_from_text(state: dict, text: str) -> None:
+    """对给定日志片段逐行回放 UI 场景与叠层状态机。"""
+    if not text:
+        return
+    sk_buf = [""]
+    for ln in text.splitlines(True):
+        update_ui_state_from_line(state, ln, sk_buf)
+
+
+def compute_active_hud_view_mode(state: dict) -> str:
+    """
+    纯函数：根据当前 state 裁决 HUD 应该呈现的精确视图模式。
+    返回值枚举：
+      - "hidden"             : 过场动画/加载/老虎机/比赛/纯对话剧情(无选项)/训练结算锁/大厅闲置（100% 零遮挡）
+      - "skill_choice"       : 育成选技能三选一弹窗 (education_skill_choice_view_v2)
+      - "story_choice"       : 剧情事件二选一/三选一分支节点 (story_view + in_story_choice)
+      - "store"              : 育成商店内部 (edu_store_view)
+      - "initactor"          : 开局选人编队笔记与本命器材配装界面
+      - "weekend_gashapon"   : 周末 6号扭蛋机三选一界面
+      - "weekend_minigame"   : 周末 3号街机小游戏三选一界面
+      - "weekend_park"       : 周末 1号公园散步/划船/野餐三选一界面
+      - "weekend_restaurant" : 周末 8号餐厅轻度/重度打工二选一界面
+      - "ycjm02"             : 平日或周六加训二级面板（右侧 1~6 号训练按钮界面）
+      - "weekend_map"        : 周末出行大地图（餐厅/街机/扭蛋/公园四大建筑）
+      - "weekend_main"       : 周末一级主界面（右下外出/加训入口 + 右上商店入口）
+      - "match_ready"        : 比赛日待开赛主界面（周一目标赛 & 末周决赛 R49，右下开赛 + 右上商店）
+      - "ycjm01"             : 平日一级主界面（右下训练入口 + 右侧休息入口 + 右上商店入口）
+    """
+    if not isinstance(state, dict):
+        return "hidden"
+    views = state.get("active_ui_views") or set()
+
+    # 1. 强遮挡过场/动画/加载/老虎机/比赛界面 -> 100% 隐藏
+    if _ui_views_has(views, *_OCCLUDING_UI_VIEW_SUFFIXES):
+        return "hidden"
+
+    # 2. 选技能三选一弹窗（优先级高于栈底的 story_view 与 train_anim_lock）
+    if _ui_views_has(views, "education_skill_choice_view_v2") or (
+        int(state.get("edu_state_id", 0) or 0) == 22 and bool(state.get("cur_skill_choices"))
+    ):
+        return "skill_choice"
+
+    # 3. 剧情视图：仅在进入选择节点时显示选项角标，纯剧情对话 100% 隐藏防挡台词
+    if _ui_views_has(views, "story_view"):
+        return "story_choice" if state.get("in_story_choice") else "hidden"
+    if state.get("in_story_choice"):
+        return "story_choice"
+
+    # 4. 商店弹窗打开中
+    if _ui_views_has(views, "edu_store_view"):
+        return "store"
+
+    # 5. 开局选人编队界面
+    if state.get("pre_edu_char_id") and not state.get("ycjm_scene"):
+        return "initactor"
+
+    # 6. 点击训练/休息/建筑后至下一回合数据解锁前的过场过渡锁
+    if state.get("train_anim_lock"):
+        return "hidden"
+
+    # 7. 周末出行子面板（扭蛋 / 街机 / 公园 / 餐厅）
+    if _ui_views_has(views, "edu_item_select_view", "gashapon_screen", "edu_gashapon_view") or (
+        state.get("round_type") == 2 and int(state.get("edu_state_id", 0) or 0) == 11 and state.get("gashapon_list")
+    ):
+        return "weekend_gashapon"
+
+    if _ui_views_has(views, "mini_game_choose_view", "minigame_screen") or (
+        state.get("round_type") == 2 and int(state.get("edu_state_id", 0) or 0) == 14 and state.get("minigame_list")
+    ):
+        return "weekend_minigame"
+
+    if _ui_views_has(views, "park_screen", "edu_park_view"):
+        return "weekend_park"
+    if _ui_views_has(views, "edu_travel_selection_info_view"):
+        sub_sc = state.get("travel_sub_scene", "")
+        if sub_sc == "park":
+            return "weekend_park"
+        if sub_sc == "restaurant":
+            return "weekend_restaurant"
+        return "weekend_park"
+
+    # 8. 育成一级/二级主场景、比赛日与周末地图
+    ycjm = state.get("ycjm_scene", "")
+    in_edu_main = bool(ycjm in ("ycjm01", "ycjm02") or _ui_views_has(views, "education_train_view_v3"))
+    if not in_edu_main and not _ui_views_has(views, "weekend_map"):
+        return "hidden"
+
+    # 比赛日待开赛主界面（edu_state_id == 16 或 R49 决赛且 left_round == 0）：
+    # 优先级高于 round_type == 2，彻底杜绝末周带百目鬼周六加训后或周日跨周一开赛时误判为周末出行
+    edu_st = int(state.get("edu_state_id", 0) or 0)
+    if edu_st == 16 or (
+        int(state.get("exp_round", 0) or 0) >= 49 and int(state.get("left_round", 1)) == 0
+    ):
+        return "match_ready"
+
+    # 纯剧情衔接/结算动画/老虎机/笔记继承等非待命态（已排除前文的 story_choice / skill_choice / store）-> 保持隐藏防过场闪现
+    if edu_st in (2, 3, 4, 5, 7, 8, 10, 15, 18, 20, 21, 111, 113, 114, 117):
+        return "hidden"
+
+    if int(state.get("round_type", 1) or 1) == 2:
+        if ycjm == "ycjm02" and state.get("weekend_train"):
+            return "ycjm02"
+        if _ui_views_has(views, "weekend_map") or state.get("weekend_map_open") or int(state.get("edu_state_id", 0) or 0) == 104:
+            return "weekend_map"
+        return "weekend_main"
+
+    if ycjm == "ycjm02":
+        return "ycjm02"
+    return "ycjm01"
+
+
+# 公开符号别名（供同仓模块零私有导入引用）
+OCCLUDING_UI_VIEW_SUFFIXES = _OCCLUDING_UI_VIEW_SUFFIXES
+STALE_MODAL_CLEANUP_SUFFIXES = _STALE_MODAL_CLEANUP_SUFFIXES
+ui_views_has = _ui_views_has
+ui_views_discard_suffix = _ui_views_discard_suffix

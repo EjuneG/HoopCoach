@@ -186,16 +186,19 @@ def sanitize_text(text: str) -> str:
     return out
 
 
-def _sanitize_recursive(obj):
+def sanitize_recursive(obj):
     if isinstance(obj, str):
         return sanitize_text(obj)
     if isinstance(obj, dict):
-        return {str(k): _sanitize_recursive(v) for k, v in obj.items()}
+        return {str(k): sanitize_recursive(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
-        return [_sanitize_recursive(v) for v in obj]
+        return [sanitize_recursive(v) for v in obj]
     if isinstance(obj, set):
-        return sorted(_sanitize_recursive(list(obj)), key=lambda x: str(x))
+        return sorted(sanitize_recursive(list(obj)), key=lambda x: str(x))
     return obj
+
+
+_sanitize_recursive = sanitize_recursive
 
 
 def _detect_screen_and_dpi() -> tuple[str, float]:
@@ -409,7 +412,7 @@ def extract_compact_run_log(log_path: str, max_chars: int = 24000) -> str:
         return f"# 提取精简日志失败: {sanitize_text(str(e))}\n"
 
 
-def _read_sanitized_runtime_error_log(error_log_path: str = "", max_chars: int = 5000) -> str:
+def read_sanitized_runtime_error_log(error_log_path: str = "", max_chars: int = 5000) -> str:
     path = error_log_path or os.path.join(pc.BASE_DIR, "runtime_error.log")
     if not path or not os.path.isfile(path):
         return ""
@@ -426,6 +429,9 @@ def _read_sanitized_runtime_error_log(error_log_path: str = "", max_chars: int =
         return clean + ("\n" if clean else "")
     except Exception:
         return ""
+
+
+_read_sanitized_runtime_error_log = read_sanitized_runtime_error_log
 
 
 def capture_window_screenshot_png(game_rect: Optional[tuple[int, int, int, int]] = None) -> bytes:

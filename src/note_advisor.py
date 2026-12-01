@@ -38,6 +38,11 @@ if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
 from platform_compat import BASE_DIR, resolve_game_dirs
+try:
+    import game_constants
+    import storage_io
+except ImportError:  # pragma: no cover
+    from src import game_constants, storage_io
 
 try:
     from local_ocr import nickname_fingerprint_distance as _nick_fp_distance
@@ -56,15 +61,8 @@ NOTE_VISUAL_CACHE_FILE = os.path.join(BASE_DIR, "data", "note_visual_cache.json"
 NOTE_OVERRIDES_FILE = os.path.join(BASE_DIR, "config", "note_overrides.json")
 GEMINI_API_BIN = os.path.expanduser("~/.local/bin/gemini-api")
 
-STAT_NAMES = {
-    101: "投射",
-    102: "弹跳",
-    103: "防守",
-    104: "体能",
-    105: "运控",
-    106: "意识",
-}
-STAT_NAME_TO_ID = {v: k for k, v in STAT_NAMES.items()}
+STAT_NAMES = dict(game_constants.STAT_NAMES)
+STAT_NAME_TO_ID = dict(game_constants.STAT_NAME_TO_ID)
 
 
 def get_char_rec_stat_ids(char_obj: dict) -> list[int]:
@@ -106,8 +104,9 @@ def _load_note_overrides_raw() -> dict:
     if not NOTE_OVERRIDES_FILE or not os.path.isfile(NOTE_OVERRIDES_FILE):
         return base
     try:
-        with open(NOTE_OVERRIDES_FILE, "r", encoding="utf-8") as f:
-            raw = json.load(f)
+        with storage_io.path_lock(NOTE_OVERRIDES_FILE):
+            with open(NOTE_OVERRIDES_FILE, "r", encoding="utf-8") as f:
+                raw = json.load(f)
         if isinstance(raw, dict):
             base["archived_own_note_ids"] = [
                 str(x).strip() for x in (raw.get("archived_own_note_ids") or []) if str(x).strip()
@@ -132,33 +131,36 @@ def _load_note_overrides_raw() -> dict:
 def _remove_manual_borrow_overrides(note_ids: Iterable[str], *, now_ts: Optional[float] = None) -> list[str]:
     """当完整视觉核销证实历史手动借用条已不在列表中时，从 config/note_overrides.json 清理并写入删除墓碑。"""
     targets = {str(x).strip() for x in (note_ids or ()) if str(x).strip()}
-    if not targets or not NOTE_OVERRIDES_FILE or not os.path.isfile(NOTE_OVERRIDES_FILE):
+    if not targets or not NOTE_OVERRIDES_FILE:
         return []
-    raw_ov = _load_note_overrides_raw()
-    mbo = raw_ov.get("manual_borrow_overrides")
-    if not isinstance(mbo, dict) or not mbo:
-        return []
-    removed_keys: list[str] = []
-    ts_val = round(float(now_ts if now_ts is not None else time.time()), 3)
-    lww = raw_ov.setdefault("_lww_meta", {})
-    if not isinstance(lww, dict):
-        lww = {}
-        raw_ov["_lww_meta"] = lww
-    mb_meta = lww.setdefault("manual_borrow", {})
-    if not isinstance(mb_meta, dict):
-        mb_meta = {}
-        lww["manual_borrow"] = mb_meta
-    for k in list(mbo.keys()):
-        if str(k).strip() in targets:
-            mbo.pop(k, None)
-            mb_meta[str(k).strip()] = {"_updated_at": ts_val, "_deleted": True}
-            removed_keys.append(str(k).strip())
-    if removed_keys:
-        try:
-            _atomic_write_json(NOTE_OVERRIDES_FILE, raw_ov)
-        except Exception:
-            pass
-    return removed_keys
+    with storage_io.path_lock(NOTE_OVERRIDES_FILE):
+        if not os.path.isfile(NOTE_OVERRIDES_FILE):
+            return []
+        raw_ov = _load_note_overrides_raw()
+        mbo = raw_ov.get("manual_borrow_overrides")
+        if not isinstance(mbo, dict) or not mbo:
+            return []
+        removed_keys: list[str] = []
+        ts_val = round(float(now_ts if now_ts is not None else time.time()), 3)
+        lww = raw_ov.setdefault("_lww_meta", {})
+        if not isinstance(lww, dict):
+            lww = {}
+            raw_ov["_lww_meta"] = lww
+        mb_meta = lww.setdefault("manual_borrow", {})
+        if not isinstance(mb_meta, dict):
+            mb_meta = {}
+            lww["manual_borrow"] = mb_meta
+        for k in list(mbo.keys()):
+            if str(k).strip() in targets:
+                mbo.pop(k, None)
+                mb_meta[str(k).strip()] = {"_updated_at": ts_val, "_deleted": True}
+                removed_keys.append(str(k).strip())
+        if removed_keys:
+            try:
+                _atomic_write_json(NOTE_OVERRIDES_FILE, raw_ov)
+            except Exception:
+                pass
+        return removed_keys
 
 
 def _load_note_overrides() -> tuple[set[str], dict[str, dict]]:
@@ -280,7 +282,7 @@ def archive_note(note_id: str, bucket: str = "auto") -> dict:
     if not nid:
         return {"ok": False, "error": "缺少 note_id"}
 
-    with _CACHE_LOCK:
+    with _CACHE_LOCK, storage_io.multi_path_lock([NOTE_POOL_CACHE_FILE, NOTE_OVERRIDES_FILE]):
         pool: dict = {}
         if os.path.exists(NOTE_POOL_CACHE_FILE):
             try:
@@ -362,7 +364,7 @@ def unarchive_note(
         return {"ok": False, "error": "缺少 note_id"}
 
     restored_from_snapshot = False
-    with _CACHE_LOCK:
+    with _CACHE_LOCK, storage_io.multi_path_lock([NOTE_POOL_CACHE_FILE, NOTE_OVERRIDES_FILE]):
         raw_ov = _load_note_overrides_raw()
         changed = False
         now_ts = round(time.time(), 3)
@@ -449,31 +451,25 @@ def _resolve_active_game_dirs(
 
 
 def _atomic_write_json(path: str, payload: dict) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-    os.replace(tmp_path, path)
+    storage_io.atomic_write_json(path, payload, indent=2, ensure_ascii=False)
 
 
 def load_static_db():
-    chars = {}
-    if os.path.exists(CHAR_DB_FILE):
-        with open(CHAR_DB_FILE, "r", encoding="utf-8") as f:
-            for c in json.load(f):
-                if c.get("kind") == "player" and "id" in c:
-                    chars[int(c["id"])] = c
+    chars = game_constants.load_characters_by_id(path=CHAR_DB_FILE, players_only=True)
 
     rules = {}
     rel_scores = {}
     entries_catalog = {}
     if os.path.exists(INHERIT_RULES_FILE):
-        with open(INHERIT_RULES_FILE, "r", encoding="utf-8") as f:
-            rules = json.load(f)
-        for cid_str, obj in rules.get("character_relationship_scores", {}).items():
-            rel_scores[int(cid_str)] = {int(k): int(v) for k, v in obj.get("scores", {}).items()}
-        for e in rules.get("entries", []):
-            entries_catalog[int(e["entry_id"])] = e
+        try:
+            with open(INHERIT_RULES_FILE, "r", encoding="utf-8") as f:
+                rules = json.load(f)
+            for cid_str, obj in rules.get("character_relationship_scores", {}).items():
+                rel_scores[int(cid_str)] = {int(k): int(v) for k, v in obj.get("scores", {}).items()}
+            for e in rules.get("entries", []):
+                entries_catalog[int(e["entry_id"])] = e
+        except Exception as exc:
+            storage_io.log_throttled_error("note_advisor.load_inherit_rules", exc, context=INHERIT_RULES_FILE)
 
     return chars, rules, rel_scores, entries_catalog
 
@@ -598,7 +594,7 @@ def sync_note_and_actor_pool(
     - min_kept_rank: 自动回收设置保留的最低品阶（默认 5 阶金）
     按日志 (mtime, size) 增量缓存，避免重复全盘读取历史大日志，并与 data/note_pool.json 原子持久化。
     """
-    with _CACHE_LOCK:
+    with _CACHE_LOCK, storage_io.multi_path_lock([NOTE_POOL_CACHE_FILE, NOTE_OVERRIDES_FILE, NOTE_VISUAL_CACHE_FILE]):
         active_docs_dir, active_log_dir = _resolve_active_game_dirs(docs_dir=docs_dir, log_dir=log_dir)
         has_valid_docs = bool(active_docs_dir and os.path.isdir(active_docs_dir))
         has_valid_logs = bool(active_log_dir and os.path.isdir(active_log_dir))
@@ -1053,6 +1049,7 @@ def sync_note_and_actor_pool(
             "scanned_logs": scanned_logs,
             "dirty_events": dirty_sorted,
             "last_authoritative_sweep_mtime": float(cached.get("last_authoritative_sweep_mtime") or 0.0),
+            "settlement_auto_captured_mtime": float(cached.get("settlement_auto_captured_mtime") or 0.0),
             "bucket_sweeps": bucket_sweeps,
             "nickname_bindings": nickname_bindings,
             "soft_archived_own": soft_archived_own,
@@ -1069,8 +1066,9 @@ def sync_note_and_actor_pool(
 def _load_visual_cache() -> dict:
     if os.path.exists(NOTE_VISUAL_CACHE_FILE):
         try:
-            with open(NOTE_VISUAL_CACHE_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
+            with storage_io.path_lock(NOTE_VISUAL_CACHE_FILE):
+                with open(NOTE_VISUAL_CACHE_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
                 if isinstance(data, dict):
                     return data
         except Exception:
@@ -1080,9 +1078,7 @@ def _load_visual_cache() -> dict:
 
 def _save_visual_cache(cache: dict) -> None:
     try:
-        os.makedirs(os.path.dirname(NOTE_VISUAL_CACHE_FILE), exist_ok=True)
-        with open(NOTE_VISUAL_CACHE_FILE, "w", encoding="utf-8") as f:
-            json.dump(cache, f, ensure_ascii=False, indent=2)
+        storage_io.atomic_write_json(NOTE_VISUAL_CACHE_FILE, cache, indent=2, ensure_ascii=False)
     except Exception:
         pass
 
@@ -1522,12 +1518,37 @@ def compute_note_freshness(pool: dict) -> dict:
         float(pool.get("last_authoritative_sweep_mtime") or 0.0),
         float((bucket_sweeps.get("own") or {}).get("mtime") or 0.0),
     )
+    settlement_cap_ts = float(pool.get("settlement_auto_captured_mtime") or 0.0)
     friend_sweep_ts = float((bucket_sweeps.get("friend") or {}).get("mtime") or 0.0)
     guild_sweep_ts = float((bucket_sweeps.get("guild") or {}).get("mtime") or 0.0)
 
+    # 完赛结算分解仅增不减（不消耗旧笔记）；若已无遮挡自动抓帧确认完毕，
+    # 则豁免该次完赛分解的 edu_end_note_breakdown_view 及其同批伴生的 note.sc_note_decompose_info（<=15s），
+    # 但笔记页主动合成/回收旧笔记的脏标绝不豁免。
+    settlement_ev_ts_list = [
+        float(ev.get("mtime") or 0.0)
+        for ev in dirty_events
+        if isinstance(ev, dict) and str(ev.get("event") or "") == "edu_end_note_breakdown_view"
+    ]
+
+    def _is_settled_by_auto_capture(ev: dict) -> bool:
+        if settlement_cap_ts <= 0.0:
+            return False
+        ev_name = str(ev.get("event") or "")
+        ev_ts = float(ev.get("mtime") or 0.0)
+        if ev_ts > settlement_cap_ts + 15.0:
+            return False
+        if ev_name == "edu_end_note_breakdown_view":
+            return True
+        if ev_name == "note.sc_note_decompose_info":
+            return any(abs(ev_ts - st_ts) <= 15.0 for st_ts in settlement_ev_ts_list)
+        return False
+
     unverified = [
         ev for ev in dirty_events
-        if isinstance(ev, dict) and float(ev.get("mtime") or 0.0) > own_sweep_ts
+        if isinstance(ev, dict)
+        and float(ev.get("mtime") or 0.0) > own_sweep_ts
+        and not _is_settled_by_auto_capture(ev)
     ]
     reasons: list[str] = []
     for ev in reversed(unverified):
@@ -1707,7 +1728,7 @@ def merge_visual_note_scan(
     now_tag = time.strftime("visual_%m_%d_%H_%M")
     exempt_set = {int(x) for x in (exempt_actor_ids or ()) if int(x) > 0}
 
-    with _CACHE_LOCK:
+    with _CACHE_LOCK, storage_io.multi_path_lock([target_file, NOTE_OVERRIDES_FILE]):
         chars_map = chars if chars is not None else load_static_db()[0]
         override_archived, _ = _load_note_overrides()
 
@@ -2190,6 +2211,137 @@ def merge_visual_note_scan(
         }
 
 
+def upsert_visual_own_notes(
+    scanned_notes: Optional[list[dict]] = None,
+    *,
+    detail_updates: Optional[list[dict]] = None,
+    only_rank_min: int = 7,
+    mark_settlement_clean: bool = False,
+    settlement_clean_ts: Optional[float] = None,
+    chars: Optional[dict] = None,
+    pool_file: Optional[str] = None,
+) -> dict:
+    """
+    纯增量收录新产出的自有笔记（默认仅收录 7 阶彩笔记，用于完赛结算分解 & 笔记页分解/合成自动入库）：
+    1. 红线 1（不动水印、绝不核销）：严格禁止更新 `bucket_sweeps["own"]` / `last_authoritative_sweep_mtime`，
+       绝不删除任何既有笔记；
+    2. 红线 2（品阶与物理下界护栏）：仅收录 `rank >= only_rank_min`（`only_rank_min >= 7` 时强制要求 `score >= 420` 防假彩）；
+    3. 红线 3（同卡去重与详情原地补全）：复用 `merge_visual_note_scan` 三层真值融合，永不覆盖 Layer 1 `log_gt`；
+       `detail_updates` 仅原地补全已在 `own_notes` 中存在（或本批刚入库）的同 `(actor_id, score)` 满足品阶门槛的自有卡，
+       严禁误新建借用卡或低阶卡；
+    4. 红线 4（诚实处理脏标）：仅当 `mark_settlement_clean=True`（完赛结算分解无遮挡稳态抓帧完毕）时更新
+       `settlement_auto_captured_mtime`，避免完赛分解无故翻黄，而笔记页消耗旧卡的脏标绝不清除。
+    """
+    target_file = pool_file or NOTE_POOL_CACHE_FILE
+    min_rk = max(1, int(only_rank_min or 7))
+
+    def _passes_rank_guard(card: object) -> bool:
+        if not isinstance(card, dict):
+            return False
+        aid = int(card.get("actor_id") or 0)
+        sc = int(card.get("score") or 0)
+        rk = int(card.get("rank") or 0)
+        if aid <= 0 or sc <= 0 or rk < min_rk:
+            return False
+        if min_rk >= 7 and sc < 420:
+            return False
+        return True
+
+    filtered_notes = [dict(c) for c in (scanned_notes or []) if _passes_rank_guard(c)]
+
+    # 详情更新：仅允许原地补全已存在于 own_notes（或本批 filtered_notes）中的高阶自有卡
+    filtered_details: list[dict] = []
+    if detail_updates:
+        existing_own_pairs: set[tuple[int, int]] = {
+            (int(c.get("actor_id") or 0), int(c.get("score") or 0))
+            for c in filtered_notes
+        }
+        if os.path.exists(target_file):
+            try:
+                with storage_io.path_lock(target_file):
+                    with open(target_file, "r", encoding="utf-8") as f:
+                        cur_pool = json.load(f)
+                if isinstance(cur_pool, dict):
+                    for n in (cur_pool.get("own_notes") or {}).values():
+                        if isinstance(n, dict) and int(n.get("rank") or 0) >= min_rk:
+                            existing_own_pairs.add((int(n.get("actor_id") or 0), int(n.get("score") or 0)))
+            except Exception:
+                pass
+        for det in detail_updates:
+            if not _passes_rank_guard(det):
+                continue
+            if str(det.get("friend") or "").strip():
+                continue
+            pair = (int(det.get("actor_id") or 0), int(det.get("score") or 0))
+            if pair in existing_own_pairs:
+                filtered_details.append(dict(det))
+
+    res: dict = {
+        "ok": True,
+        "bucket": "own",
+        "authoritative_sweep": False,
+        "added": [],
+        "updated": [],
+        "removed": [],
+        "accepted_cards": filtered_notes,
+        "detail_applied": len(filtered_details),
+    }
+
+    if filtered_notes or filtered_details:
+        merge_res = merge_visual_note_scan(
+            filtered_notes,
+            bucket="own",
+            detail_updates=filtered_details,
+            authoritative_sweep=False,
+            continuity_broken=True,
+            chars=chars,
+            pool_file=target_file,
+        )
+        res.update(merge_res)
+        res["accepted_cards"] = filtered_notes
+        res["detail_applied"] = len(filtered_details)
+        if not res.get("ok"):
+            return res
+
+    if mark_settlement_clean:
+        ts_val = round(float(settlement_clean_ts if settlement_clean_ts is not None else time.time()), 3)
+        with _CACHE_LOCK, storage_io.path_lock(target_file):
+            pool = {
+                "owned_actors": [],
+                "own_notes": {},
+                "borrowed_notes": {},
+                "min_kept_rank": 5,
+                "archived_ids": [],
+                "scanned_logs": {},
+                "dirty_events": [],
+                "last_authoritative_sweep_mtime": 0.0,
+                "settlement_auto_captured_mtime": 0.0,
+                "bucket_sweeps": {},
+                "nickname_bindings": {},
+                "soft_archived_own": {},
+                "soft_archived_borrowed": {},
+            }
+            if os.path.exists(target_file):
+                try:
+                    with open(target_file, "r", encoding="utf-8") as f:
+                        loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        pool.update(loaded)
+                except Exception:
+                    pass
+            prev_ts = float(pool.get("settlement_auto_captured_mtime") or 0.0)
+            pool["settlement_auto_captured_mtime"] = max(prev_ts, ts_val)
+            pool["freshness"] = compute_note_freshness(pool)
+            try:
+                _atomic_write_json(target_file, pool)
+            except Exception as exc:
+                return {"ok": False, "error": f"write_failed:{exc}"}
+            res["freshness"] = pool["freshness"]
+            res["settlement_auto_captured_mtime"] = pool["settlement_auto_captured_mtime"]
+
+    return res
+
+
 def clear_visual_notes(
     *,
     bucket: str = "all",
@@ -2213,7 +2365,7 @@ def clear_visual_notes(
     if nid_req and not nid_req.startswith("v_"):
         return {"ok": False, "error": "not_visual_note: 仅允许清理视觉扫描临时笔记 (v_*)，日志真值受保护"}
 
-    with _CACHE_LOCK:
+    with _CACHE_LOCK, storage_io.multi_path_lock([target_file, vcache_file]):
         pool: dict = {
             "owned_actors": [],
             "own_notes": {},
@@ -2859,25 +3011,12 @@ def scan_notes_scrolling(
     countdown_sec: float = 0.0,
     progress_cb=None,
 ) -> dict:
-    """公开只读版不包含模拟鼠标翻页；如私有环境存在 note_auto_scanner 则委托其执行。"""
-    try:
-        _mod = __import__("note_auto_scanner")
-        _private_scan = _mod.scan_notes_scrolling
-
-        return _private_scan(
-            pages=pages,
-            chars=chars,
-            entries_catalog=entries_catalog,
-            auto_tabs=auto_tabs,
-            countdown_sec=countdown_sec,
-            progress_cb=progress_cb,
-        )
-    except Exception:
-        return {
-            "ok": False,
-            "error": "当前为 100% 纯只读版，不包含模拟鼠标翻页；打开游戏笔记页即可通过只读日志自动同步笔记池。",
-            "updated_count": 0,
-        }
+    """纯只读模式保留签名占位：不包含任何模拟鼠标翻页逻辑，请使用只读日志或实时跟拍同步笔记池。"""
+    return {
+        "ok": False,
+        "error": "当前为 100% 纯只读版，不包含模拟鼠标翻页；打开游戏笔记页即可通过只读日志或实时跟拍自动同步笔记池。",
+        "updated_count": 0,
+    }
 
 
 def evaluate_compatibility(core_id: int, note1: dict, note2: dict, rel_scores: dict, rules: dict, rec_stats: Optional[list] = None) -> dict:
@@ -3029,7 +3168,7 @@ def recommend_auto_train_breeders(
 ) -> dict:
     """
     基于社区实测铁律「自动训练不会产出第二位置词条」，结合全量 rel_scores 相性矩阵，
-    为目标核心球员 core_id 找出最适合每天自动训练 5 把定向刷 7 阶彩笔记的「原生同位置 + 最高契合度」种马。
+    为目标核心球员 core_id 找出最适合每天自动训练 3 把定向刷 7 阶彩笔记的「原生同位置 + 最高契合度」种马。
     """
     char_obj = chars.get(int(core_id), {})
     best_pos = str(char_obj.get("best_pos") or "").strip()
@@ -3081,7 +3220,7 @@ def recommend_auto_train_breeders(
         "same_pos_owned": same_pos_owned[:top_k],
         "same_pos_all": same_pos_all[:top_k],
         "tip": (
-            f"自动训练不出第二位置词条；每天自动 5 把原生同位({pos_code or '同位置'})最高契合种马，单卡 8500+ 记录成绩约 5% 出彩且天然免转位！"
+            f"自动训练不出第二位置词条；满级托管每天限 3 把，优先刷原生同位({pos_code or '同位置'})最高契合种马，单卡 8500+ 记录成绩约 5% 出彩且天然免转位！"
         ),
     }
 
@@ -3091,7 +3230,7 @@ def format_auto_breeder_terminal(core_id: int, chars: dict, rel_scores: dict, po
     ab = recommend_auto_train_breeders(core_id, chars, rel_scores, pool, top_k=6)
     lines = [
         "=" * 90,
-        f"🤖 【自动 5 把刷彩笔记 · 原生同位置最优种马榜】目标核心：{ab['core_name']} (ID:{ab['core_id']} · {ab['best_pos']})",
+        f"🤖 【自动 3 把刷彩笔记 · 原生同位置最优种马榜】目标核心：{ab['core_name']} (ID:{ab['core_id']} · {ab['best_pos']})",
         f"📌 机制依据：{ab['tip']}",
         "-" * 90,
     ]
@@ -3367,7 +3506,7 @@ def format_character_note_advice_terminal(adv: dict) -> str:
     ab_owned = ab.get("same_pos_owned") or []
     ab_all = ab.get("same_pos_all") or []
     if ab_owned or ab_all:
-        lines.append(f"\n🤖 四、自动训练 5 把刷彩笔记最佳种马（原生同位 {ab.get('pos_code', '')} · 自动训练不出第二位置词条，免洗转位）：")
+        lines.append(f"\n🤖 四、自动训练 3 把刷彩笔记最佳种马（原生同位 {ab.get('pos_code', '')} · 自动训练不出第二位置词条，免洗转位）：")
         if ab_owned:
             own_s = " / ".join(
                 f"【{x['actor_name']}】(关系+{x['rel_to_core']}"
@@ -4163,7 +4302,7 @@ def analyze_breeding_cycle(chars: dict, rules: dict, rel_scores: dict, pool: dic
         )
 
     lines.append("\n🤖 五、自动刷彩种马铁律 & 修订避坑提示：")
-    lines.append("  • 自动训练不出第二位置词条：定向给主力刷 7 阶彩笔记时，优先自动 5 把【原生同位置 + 高契合度】种马（可用 `--auto-breeder <角色名>` 一键查榜）。")
+    lines.append("  • 自动训练不出第二位置词条：定向给主力刷 7 阶彩笔记时，优先用每日 3 把托管刷【原生同位置 + 高契合度】种马（可用 `--auto-breeder <角色名>` 一键查榜）。")
     lines.append(f"  • {NOTE_REVISION_WARNING}")
     lines.append("=" * 94)
     return "\n".join(lines)
@@ -4307,7 +4446,7 @@ def resolve_character_id(query: str, chars: dict) -> Optional[int]:
 def main():
     parser = argparse.ArgumentParser(description="LQSNCoach — 开局笔记最优配对参谋 & 种马养成循环规划器")
     parser.add_argument("--char", "-c", type=str, help="查询指定球员（名字或ID）的开局最优笔记组合")
-    parser.add_argument("--auto-breeder", "-b", type=str, help="查询指定目标球员最适合自动训练 5 把刷彩笔记的「原生同位置+最高契合」种马榜")
+    parser.add_argument("--auto-breeder", "-b", type=str, help="查询指定目标球员最适合每日 3 把自动训练刷彩笔记的「原生同位置+最高契合」种马榜")
     parser.add_argument("--note", "-n", type=str, help="查询指定单本笔记（按分数如511/666、角色名或ID）能激活的所有角色真值表")
     parser.add_argument("--plan", "-p", action="store_true", help="运行「下一位练哪个角色（为了刷笔记）」养成循环战略规划器")
     parser.add_argument("--pool", action="store_true", help="查看当前已同步的自备笔记池与好友借用笔记池明细")

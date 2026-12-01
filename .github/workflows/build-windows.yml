@@ -39,20 +39,12 @@ jobs:
       - name: Verify pure read-only source tree
         shell: pwsh
         run: |
-          $forbidden = @(
-            "src/auto_driver.py",
-            "src/char_wishes.py",
-            "src/lobby_driver.py",
-            "src/decision_bridge.py",
-            "src/strategy_planner.py"
-          )
-          foreach ($f in $forbidden) {
-            if (Test-Path $f) {
-              Write-Error "Forbidden automation file detected in public repo: $f"
-              exit 1
-            }
-          }
-          python -m py_compile src/bootstrap.py src/updater.py src/win_launcher.py src/platform_compat.py src/hud_badges.py src/win_diegetic_hud.py src/issue_reporter.py src/live_coach.py src/log_mirror.py src/dashboard_server.py src/analyzer.py src/note_advisor.py src/equipment_advisor.py src/skill_advisor.py scripts/build_update_bundle.py
+          python -c 'import json, os, py_compile, sys; mf = json.load(open("packaging/release_manifest.json", encoding="utf-8")); bad = [p for p in mf["private_forbidden_paths"] if os.path.exists(p)]; assert not bad, f"Forbidden paths detected: {bad}"; files = list(mf["public_src_files"]) + ["scripts/build_update_bundle.py"]; [py_compile.compile(p, doraise=True) for p in files]; print(f"Verified {len(files)} public Python files cleanly.")'
+
+      - name: Run public core unit tests
+        shell: pwsh
+        run: |
+          python scripts/run_tests.py --fast --jobs 1 -v
 
       - name: Build HoopCoach.exe runtime shell (onedir)
         shell: pwsh
@@ -71,12 +63,19 @@ jobs:
 
           # 平铺纯只读业务源码（与运行时壳分离，后续 99% 更新仅替换此处 ~0.6 MB）
           Copy-Item -Path "src/*.py" -Destination "$out/src/" -Force
-          Copy-Item -Path "config/hud_config.json" -Destination "$out/config/hud_config.json" -Force
+          if (Test-Path "config/hud_config.json") {
+            Copy-Item -Path "config/hud_config.json" -Destination "$out/config/hud_config.json" -Force
+          } elseif (Test-Path "config/hud_config.example.json") {
+            Copy-Item -Path "config/hud_config.example.json" -Destination "$out/config/hud_config.json" -Force
+          }
           if (Test-Path "config/app_meta.json") {
             Copy-Item -Path "config/app_meta.json" -Destination "$out/config/app_meta.json" -Force
           }
           Copy-Item -Path "strategies/*.json" -Destination "$out/strategies/" -Force
           Copy-Item -Path "dashboard/*" -Destination "$out/dashboard/" -Recurse -Force
+          if (Test-Path "$out/dashboard/data") {
+            Remove-Item -Path "$out/dashboard/data" -Recurse -Force
+          }
 
           $staticDataFiles = @(
             "data/equipment_guide_db.json",
@@ -167,6 +166,11 @@ jobs:
           echo "ZIP_NAME=$zipName" >> $env:GITHUB_ENV
           echo "PATCH_NAME=$patchName" >> $env:GITHUB_ENV
           echo "RELEASE_VER=$ver" >> $env:GITHUB_ENV
+
+      - name: Post-build smoke verification
+        shell: pwsh
+        run: |
+          python -c 'import json, os, re, sys; mf = json.load(open("packaging/release_manifest.json", encoding="utf-8")); out = "dist/HoopCoach"; assert os.path.isfile(os.path.join(out, "HoopCoach.exe")), "Missing HoopCoach.exe"; missing = [p for p in mf["public_src_files"] if not os.path.isfile(os.path.join(out, p))]; assert not missing, f"Missing flat src files: {missing}"; forbidden = [p for p in mf["private_forbidden_paths"] if os.path.exists(os.path.join(out, p))]; assert not forbidden, f"Forbidden files in dist: {forbidden}"; biz_mods = {os.path.splitext(os.path.basename(p))[0] for p in mf["public_src_files"] if p != "src/bootstrap.py"} | {os.path.splitext(os.path.basename(p))[0] for p in mf["private_forbidden_paths"] if p.startswith("src/") and p.endswith(".py")}; toc = "build/lqsncoach/PYZ-00.toc"; toc_txt = open(toc, encoding="utf-8", errors="ignore").read() if os.path.isfile(toc) else ""; leaked = sorted(m for m in biz_mods if re.search(rf"[\x27\x22]{re.escape(m)}[\x27\x22]", toc_txt)); assert not leaked, f"Business/private modules leaked into PYZ TOC: {leaked}"; print("Post-build smoke verification passed.")'
 
       - name: Upload Windows Zip Artifact
         uses: actions/upload-artifact@v4

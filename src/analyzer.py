@@ -16,7 +16,12 @@ import threading
 from collections import Counter
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from edu_log_parser import parse_train_cmd_block  # noqa: F401 (re-export 兼容)
 from platform_compat import BASE_DIR, resolve_game_dirs
+try:
+    import storage_io
+except ImportError:  # pragma: no cover
+    from src import storage_io
 
 _, LOG_DIR = resolve_game_dirs(interactive_on_missing=True)
 _INITIAL_LOG_DIR = LOG_DIR
@@ -37,71 +42,6 @@ BUILDING_NAMES = {
     7: "商店",
     8: "打工",
 }
-
-
-def parse_train_cmd_block(block_text: str):
-    """
-    从包含 train_cmds 的 [EDU_MODEL] 更新育成数据 块中提取 6 个训练按钮的完整面板数据。
-    使用按 train_type = 1..6 切分的方式，避免嵌套花括号导致正则提前截断。
-    """
-    tc_pos = block_text.find("train_cmds = {")
-    if tc_pos == -1:
-        return []
-    sub = block_text[tc_pos:]
-
-    item_re = re.compile(
-        r"before_bonus_property_tbl\s*=\s*\{(.*?)\},\s*company_supactor_tbl\s*=\s*\{(.*?)\},\s*company_teammate_tbl\s*=\s*\{(.*?)\},\s*fail_rate\s*=\s*(\d+),\s*idx\s*=\s*(\d+),\s*is_edu_manager\s*=\s*(true|false),\s*ps\s*=\s*(-?\d+),\s*pt\s*=\s*(-?\d+),\s*train_type\s*=\s*(\d+)",
-        re.S,
-    )
-    cmds = []
-    for m in item_re.finditer(sub):
-        props_raw = m.group(1)
-        sups_raw = m.group(2)
-        mates_raw = m.group(3)
-        fail_rate = int(m.group(4))
-        idx = int(m.group(5))
-        is_mgr = m.group(6) == "true"
-        ps_cost = int(m.group(7))
-        pt_gain = int(m.group(8))
-
-        gains = {}
-        for pm in re.finditer(r"key\s*=\s*(\d+),\s*value\s*=\s*(-?\d+)", props_raw):
-            gains[int(pm.group(1))] = int(pm.group(2))
-
-        sup_cards = [
-            {"card_id": int(km.group(1)), "val": int(km.group(2))}
-            for km in re.finditer(r"key\s*=\s*(\d+),\s*value\s*=\s*(\d+)", sups_raw)
-        ]
-        sup_count = len(sup_cards)
-        gold_count = sum(1 for sc in sup_cards if sc["val"] == 1)
-        rainbow_count = sum(1 for sc in sup_cards if sc["val"] >= 2)
-        mate_ids = [int(x) for x in re.findall(r"teammate_id\s*=\s*(\d+)", mates_raw)]
-        mate_count = len(mate_ids)
-
-        mate_extra_gains = 0
-        for pm in re.finditer(r"key\s*=\s*(\d+),\s*value\s*=\s*(-?\d+)", mates_raw):
-            k, v = int(pm.group(1)), int(pm.group(2))
-            if 101 <= k <= 106:
-                gains[k] = gains.get(k, 0) + v
-                mate_extra_gains += v
-
-        cmds.append({
-            "idx": idx,
-            "gains": gains,
-            "total_stat_gain": sum(gains.values()),
-            "mate_extra_gains": mate_extra_gains,
-            "sup_cards": sup_cards,
-            "sup_count": sup_count,
-            "gold_count": gold_count,
-            "rainbow_count": rainbow_count,
-            "mate_ids": mate_ids,
-            "mate_count": mate_count,
-            "is_manager": is_mgr,
-            "fail_rate": fail_rate,
-            "ps": ps_cost,
-            "pt": pt_gain,
-        })
-    return cmds
 
 
 def _extract_opening_note_scores(seg: str) -> list[int]:
@@ -919,8 +859,7 @@ def _extract_all_runs_locked(
 
         summ = res_built["summary"]
         detail = res_built["detail"]
-        with open(arch_file, "w", encoding="utf-8") as af:
-            json.dump(detail, af, indent=2, ensure_ascii=False)
+        storage_io.atomic_write_json(arch_file, detail, indent=2, ensure_ascii=False)
         all_summaries.append(summ)
         runs_order.append(run_id)
         runs_meta.append({"run_id": run_id, "log": item["log"], "end_log": item["end_log"]})
@@ -977,15 +916,13 @@ def _extract_all_runs_locked(
         )
 
     sorted_by_rank = sorted(all_summaries, key=lambda r: r["final_rank"], reverse=True)
-    with open(OUT_PATH, "w", encoding="utf-8") as f:
-        json.dump(sorted_by_rank, f, indent=2, ensure_ascii=False)
+    storage_io.atomic_write_json(OUT_PATH, sorted_by_rank, indent=2, ensure_ascii=False)
 
     manifest["schema_version"] = MANIFEST_SCHEMA_VERSION
     manifest["log_meta"] = cur_log_meta
     manifest["runs_order"] = runs_order
     manifest["runs_meta"] = runs_meta
-    with open(MANIFEST_PATH, "w", encoding="utf-8") as f:
-        json.dump(manifest, f, indent=2, ensure_ascii=False)
+    storage_io.atomic_write_json(MANIFEST_PATH, manifest, indent=2, ensure_ascii=False)
 
     return all_summaries
 

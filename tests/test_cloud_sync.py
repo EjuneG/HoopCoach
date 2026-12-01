@@ -183,7 +183,7 @@ class TestPassphraseAndAccountAnchor(unittest.TestCase):
             self.assertEqual(len(parts), 3)
             self.assertIn(parts[0], cs.PASSPHRASE_PREFIX_WORDS)
             self.assertIn(parts[1], cs.PASSPHRASE_ACTION_WORDS)
-            self.assertRegex(parts[2], r"^\d{4}$")
+            self.assertRegex(parts[2], r"^[2-9A-HJ-KM-NP-Z]{6}$")
 
         self.assertEqual(
             cs.normalize_passphrase("  北空 － 三分 — ８４２１  "),

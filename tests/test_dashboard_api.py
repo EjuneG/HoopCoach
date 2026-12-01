@@ -1,0 +1,510 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+test_dashboard_api.py — 作战室 HTTP API 全盲区路由、安全防护与多线程并发压力单测
+
+覆盖（全隔离临时目录，零污染本机 config/ 与 data/，且可在公开仓独立运行）：
+1. 原未测的 13 个 HTTP 路由：
+   - GET  /api/run/<run_id>（正常 / 404 / 路径穿越）
+   - GET  /api/live
+   - GET  /api/export-diag（ZIP 完整性与脱敏内容）
+   - POST /api/notes/archive & POST /api/notes/unarchive
+   - POST /api/equips/visual-scan（mock 识别）
+   - 6 个实时跟拍路由：/api/equips/live-scan/{start,status,stop} & /api/notes/live-scan/{start,status,stop}（含跨端互斥冲突）
+   - GET  /assets/heads/<name> & GET /assets/equips/<name>（正常 / 404 / 路径穿越拒绝）
+2. 安全与异常处理：Host DNS Rebinding 403、Origin/Referer/Sec-Fetch-Site CSRF 403、非法 JSON 400、超长 Body 413、非法入参类型 400；
+3. 多线程并发读写池/配置压力测试：并发打 POST/GET /api/hud-config 与 notes archive/unarchive，断言零 500、零 JSON 损坏、无锁死。
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
+import http.client
+import http.server
+import io
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from unittest import mock
+import zipfile
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+for p in (ROOT_DIR, os.path.join(ROOT_DIR, "src")):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import cloud_sync
+import dashboard_server as ds
+import equip_visual_scanner
+import hud_badges
+import live_coach as lc
+import note_advisor
+import screen_capture
+import storage_io
+
+
+class _DummyLiveMonitor:
+    def __init__(self, log_dir: str):
+        self.log_dir = log_dir
+        self.tailer = None
+
+    def get_snapshot(self) -> dict:
+        return {
+            "active": True,
+            "round": 12,
+            "exp_round": 20,
+            "ps": 85,
+            "gold": 140,
+            "hud_mode": "ycjm01",
+        }
+
+
+def _raw_http_request(
+    port: int,
+    method: str,
+    path: str,
+    body: bytes | str | None = None,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10.0)
+    try:
+        req_headers = {"Host": f"127.0.0.1:{port}"}
+        if headers:
+            req_headers.update(headers)
+        raw_body = body.encode("utf-8") if isinstance(body, str) else body
+        if raw_body is not None and "Content-Type" not in req_headers:
+            req_headers["Content-Type"] = "application/json"
+        conn.request(method, path, body=raw_body, headers=req_headers)
+        resp = conn.getresponse()
+        data = resp.read()
+        resp_hdrs = {k.lower(): v for k, v in resp.getheaders()}
+        return resp.status, resp_hdrs, data
+    finally:
+        conn.close()
+
+
+class TestDashboardApiAndConcurrency(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory(prefix="hc_dash_api_")
+        self.base_dir = self._td.name
+        self.cfg_dir = os.path.join(self.base_dir, "config")
+        self.data_dir = os.path.join(self.base_dir, "data")
+        self.runs_dir = os.path.join(self.data_dir, "runs")
+        self.archive_dir = os.path.join(self.runs_dir, "archive")
+        self.plans_dir = os.path.join(self.data_dir, "plans")
+        self.heads_dir = os.path.join(self.data_dir, "hoopgirls", "heads")
+        self.equips_dir = os.path.join(self.data_dir, "hoopgirls", "equipment_icons")
+        self.logs_dir = os.path.join(self.base_dir, "Logs")
+        for d in (
+            self.cfg_dir,
+            self.runs_dir,
+            self.archive_dir,
+            self.plans_dir,
+            self.heads_dir,
+            self.equips_dir,
+            self.logs_dir,
+        ):
+            os.makedirs(d, exist_ok=True)
+
+        self.hud_cfg_path = os.path.join(self.cfg_dir, "hud_config.json")
+        self.note_ov_path = os.path.join(self.cfg_dir, "note_overrides.json")
+        self.note_pool_path = os.path.join(self.data_dir, "note_pool.json")
+        self.note_cache_path = os.path.join(self.data_dir, "note_visual_cache.json")
+        self.detailed_runs_path = os.path.join(self.runs_dir, "detailed_runs.json")
+        self.hud_scan_state_path = os.path.join(self.data_dir, "live_scan_hud_state.json")
+
+        with open(self.hud_cfg_path, "w", encoding="utf-8") as f:
+            json.dump({"diegetic_mode": True, "skill_mode": "score", "recommendations": {"train": True}}, f)
+        with open(self.note_ov_path, "w", encoding="utf-8") as f:
+            json.dump({"archived": {}, "manual_notes": []}, f)
+        with open(self.note_pool_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "own": [{"note_id": "n_1001", "char_id": 1001, "score": 88, "entries": []}],
+                    "friend": [],
+                    "guild": [],
+                },
+                f,
+            )
+        with open(self.detailed_runs_path, "w", encoding="utf-8") as f:
+            json.dump(
+                [
+                    {
+                        "run_id": "run_001",
+                        "seq_no": 1,
+                        "char_id": 1001,
+                        "final_rank": 15200,
+                        "log": "run_001___log.txt",
+                        "final_stats": {"101": 1200, "102": 1100},
+                    }
+                ],
+                f,
+            )
+        with open(os.path.join(self.archive_dir, "run_001.json"), "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "run_id": "run_001",
+                    "final_stats": {"101": 1200, "102": 1100, "103": 900, "104": 800, "105": 700, "106": 650},
+                    "prop_max": {"101": 1600, "102": 1600, "103": 1600, "104": 1500, "105": 1500, "106": 1500},
+                    "weekday_timeline": [{"round": 1, "action": "train_101"}],
+                    "weekend_timeline": [],
+                },
+                f,
+            )
+        with open(os.path.join(self.heads_dir, "char_1001.png"), "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\nHEAD_PNG_OK")
+        with open(os.path.join(self.equips_dir, "equip_11001.png"), "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\nEQUIP_PNG_OK")
+
+        self._stack = contextlib.ExitStack()
+        self._stack.enter_context(mock.patch.object(ds, "RUNS_DIR", self.runs_dir))
+        self._stack.enter_context(mock.patch.object(ds, "ARCHIVE_DIR", self.archive_dir))
+        self._stack.enter_context(mock.patch.object(ds, "DETAILED_RUNS_FILE", self.detailed_runs_path))
+        self._stack.enter_context(mock.patch.object(ds, "PLANS_DIR", self.plans_dir))
+        self._stack.enter_context(mock.patch.object(ds, "NOTE_POOL_FILE", self.note_pool_path))
+        self._stack.enter_context(mock.patch.object(ds, "HEADS_DIR", self.heads_dir))
+        self._stack.enter_context(mock.patch.object(ds, "EQUIP_ICONS_DIR", self.equips_dir))
+        self._stack.enter_context(mock.patch.object(ds, "export_static_snapshot", return_value=None))
+        self._stack.enter_context(mock.patch.object(lc, "CONFIG_DIR", self.cfg_dir))
+        self._stack.enter_context(mock.patch.object(lc, "HUD_CONFIG_FILE", self.hud_cfg_path))
+        self._stack.enter_context(mock.patch.object(note_advisor, "NOTE_OVERRIDES_FILE", self.note_ov_path))
+        self._stack.enter_context(mock.patch.object(note_advisor, "NOTE_POOL_CACHE_FILE", self.note_cache_path))
+        self._stack.enter_context(mock.patch.object(storage_io, "get_base_dir", return_value=self.base_dir))
+        self._stack.enter_context(mock.patch.object(hud_badges, "get_live_scan_hud_state_path", return_value=self.hud_scan_state_path))
+        self._stack.enter_context(
+            mock.patch.object(cloud_sync, "CLOUD_SYNC_CONFIG_FILE", os.path.join(self.cfg_dir, "cloud_sync.json"))
+        )
+        self._stack.enter_context(mock.patch.object(ds.DashboardEngine, "_trigger_cloud_push_background", return_value=None))
+
+        storage_io.LIVE_SCAN_COORDINATOR.reset()
+        self.engine = ds.DashboardEngine()
+        self.engine.set_game_dirs(docs_dir=self.base_dir, log_dir=self.logs_dir)
+        self.monitor = _DummyLiveMonitor(self.logs_dir)
+        handler = ds.make_handler(self.engine, self.monitor)
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.port = self.srv.server_address[1]
+        self._srv_thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self._srv_thread.start()
+
+    def tearDown(self) -> None:
+        try:
+            self.engine.close_live_scans(commit=False)
+        except Exception:
+            pass
+        storage_io.LIVE_SCAN_COORDINATOR.reset()
+        self.srv.shutdown()
+        self.srv.server_close()
+        self._srv_thread.join(timeout=3.0)
+        self._stack.close()
+        self._td.cleanup()
+
+    def test_run_detail_live_export_diag_and_assets_routes(self):
+        # 1. GET /api/run/<run_id> (合法 / 不存在 / 路径穿越)
+        st, _, raw = _raw_http_request(self.port, "GET", "/api/run/run_001")
+        self.assertEqual(st, 200)
+        detail = json.loads(raw.decode("utf-8"))
+        self.assertEqual(detail["run_id"], "run_001")
+        self.assertTrue(detail["has_archive"])
+        self.assertEqual(detail["final_stats"]["101"], 1200)
+
+        st404, _, _ = _raw_http_request(self.port, "GET", "/api/run/nonexistent_run")
+        self.assertEqual(st404, 404)
+
+        st_trav, _, _ = _raw_http_request(self.port, "GET", "/api/run/%2e%2e/%2e%2e/config/hud_config")
+        self.assertEqual(st_trav, 404)
+
+        # 2. GET /api/live
+        st_live, _, raw_live = _raw_http_request(self.port, "GET", "/api/live")
+        self.assertEqual(st_live, 200)
+        live = json.loads(raw_live.decode("utf-8"))
+        self.assertEqual(live["hud_mode"], "ycjm01")
+        self.assertEqual(live["round"], 12)
+
+        # 3. GET /api/export-diag
+        st_diag, hdrs, zbytes = _raw_http_request(self.port, "GET", "/api/export-diag")
+        self.assertEqual(st_diag, 200)
+        self.assertIn("application/zip", hdrs.get("content-type", ""))
+        with zipfile.ZipFile(io.BytesIO(zbytes), "r") as zf:
+            names = set(zf.namelist())
+            self.assertIn("diagnostic_env.json", names)
+            self.assertIn("detailed_runs_sanitized.json", names)
+
+        # 4. GET /assets/heads/<file> & /assets/equips/<file> (合法 / 404 / 路径穿越)
+        st_h, hdr_h, raw_h = _raw_http_request(self.port, "GET", "/assets/heads/char_1001.png")
+        self.assertEqual(st_h, 200)
+        self.assertIn("image/png", hdr_h.get("content-type", ""))
+        self.assertEqual(raw_h, b"\x89PNG\r\n\x1a\nHEAD_PNG_OK")
+
+        st_e, _, raw_e = _raw_http_request(self.port, "GET", "/assets/equips/equip_11001.png")
+        self.assertEqual(st_e, 200)
+        self.assertEqual(raw_e, b"\x89PNG\r\n\x1a\nEQUIP_PNG_OK")
+
+        st_missing, _, _ = _raw_http_request(self.port, "GET", "/assets/heads/missing_9999.png")
+        self.assertEqual(st_missing, 404)
+
+        st_escape, _, _ = _raw_http_request(self.port, "GET", "/assets/heads/%2e%2e/%2e%2e/%2e%2e/config/hud_config.json")
+        self.assertEqual(st_escape, 404)
+
+    def test_notes_archive_unarchive_and_equips_visual_scan(self):
+        # 缺少 note_id -> 400
+        st_bad, _, _ = _raw_http_request(self.port, "POST", "/api/notes/archive", json.dumps({}))
+        self.assertEqual(st_bad, 400)
+
+        # 归档并撤销归档
+        st_arc, _, raw_arc = _raw_http_request(
+            self.port,
+            "POST",
+            "/api/notes/archive",
+            json.dumps({"note_id": "n_1001", "source": "own"}),
+        )
+        self.assertEqual(st_arc, 200)
+        self.assertTrue(json.loads(raw_arc.decode("utf-8"))["ok"])
+
+        with open(self.note_ov_path, "r", encoding="utf-8") as f:
+            ov = json.load(f)
+        self.assertIn("n_1001", str(ov))
+
+        st_unarc_bad, _, _ = _raw_http_request(self.port, "POST", "/api/notes/unarchive", json.dumps({}))
+        self.assertEqual(st_unarc_bad, 400)
+
+        st_unarc, _, raw_unarc = _raw_http_request(
+            self.port,
+            "POST",
+            "/api/notes/unarchive",
+            json.dumps({"note_id": "n_1001"}),
+        )
+        self.assertEqual(st_unarc, 200)
+        self.assertTrue(json.loads(raw_unarc.decode("utf-8"))["ok"])
+
+        # POST /api/equips/visual-scan（空参 400 + mock 识别 200）
+        st_ev_empty, _, _ = _raw_http_request(self.port, "POST", "/api/equips/visual-scan", json.dumps({}))
+        self.assertEqual(st_ev_empty, 400)
+
+        with (
+            mock.patch.object(screen_capture, "load_image_from_base64", return_value=object()),
+            mock.patch.object(
+                equip_visual_scanner,
+                "scan_single_image_and_commit",
+                return_value={"ok": True, "recognized_count": 2, "added_count": 1},
+            ),
+        ):
+            st_ev_ok, _, raw_ev = _raw_http_request(
+                self.port,
+                "POST",
+                "/api/equips/visual-scan",
+                json.dumps({"image_base64": "ZmFrZQ=="}),
+            )
+        self.assertEqual(st_ev_ok, 200)
+        self.assertEqual(json.loads(raw_ev.decode("utf-8"))["recognized_count"], 2)
+
+    def test_six_live_scan_routes_and_mutual_exclusion(self):
+        with mock.patch.object(screen_capture, "capture_game_frame", return_value=None):
+            # 1. 启动器材实时跟拍 -> 查状态 -> 停止器材跟拍
+            st_s, _, raw_s = _raw_http_request(
+                self.port, "POST", "/api/equips/live-scan/start", json.dumps({"interval_sec": 0.2})
+            )
+            self.assertEqual(st_s, 200)
+            self.assertTrue(json.loads(raw_s.decode("utf-8"))["active"])
+
+            st_q, _, raw_q = _raw_http_request(self.port, "GET", "/api/equips/live-scan/status")
+            self.assertEqual(st_q, 200)
+            self.assertTrue(json.loads(raw_q.decode("utf-8"))["active"])
+
+            st_stop, _, raw_stop = _raw_http_request(
+                self.port, "POST", "/api/equips/live-scan/stop", json.dumps({"commit": False})
+            )
+            self.assertEqual(st_stop, 200)
+            self.assertFalse(json.loads(raw_stop.decode("utf-8"))["active"])
+
+            # 2. 启动笔记实时跟拍 -> 查状态 -> 停止笔记跟拍
+            st_ns, _, raw_ns = _raw_http_request(
+                self.port, "POST", "/api/notes/live-scan/start", json.dumps({"view_type": "auto", "interval_sec": 0.2})
+            )
+            self.assertEqual(st_ns, 200)
+            self.assertTrue(json.loads(raw_ns.decode("utf-8"))["active"])
+
+            st_nq, _, raw_nq = _raw_http_request(self.port, "GET", "/api/notes/live-scan/status")
+            self.assertEqual(st_nq, 200)
+            self.assertTrue(json.loads(raw_nq.decode("utf-8"))["active"])
+
+            st_nstop, _, raw_nstop = _raw_http_request(
+                self.port, "POST", "/api/notes/live-scan/stop", json.dumps({"commit": False})
+            )
+            self.assertEqual(st_nstop, 200)
+            self.assertFalse(json.loads(raw_nstop.decode("utf-8"))["active"])
+
+            # 3. 跨端互斥冲突：桌面端持有全局跟拍槽位时，作战室启动器材/笔记跟拍均返回 400 conflict=True
+            ok_slot, tok, _ = storage_io.acquire_live_scan_slot("win_launcher", "note", label="桌面端笔记跟拍")
+            self.assertTrue(ok_slot)
+            try:
+                st_c1, _, raw_c1 = _raw_http_request(
+                    self.port, "POST", "/api/equips/live-scan/start", json.dumps({"interval_sec": 0.2})
+                )
+                self.assertEqual(st_c1, 400)
+                self.assertTrue(json.loads(raw_c1.decode("utf-8")).get("conflict"))
+
+                st_c2, _, raw_c2 = _raw_http_request(
+                    self.port, "POST", "/api/notes/live-scan/start", json.dumps({"view_type": "auto"})
+                )
+                self.assertEqual(st_c2, 400)
+                self.assertTrue(json.loads(raw_c2.decode("utf-8")).get("conflict"))
+            finally:
+                storage_io.release_live_scan_slot(tok)
+
+    def test_security_headers_and_error_status_codes(self):
+        # DNS Rebinding Host 拦截 -> 403
+        st_host, _, _ = _raw_http_request(self.port, "GET", "/api/live", headers={"Host": "evil.attacker.com:8765"})
+        self.assertEqual(st_host, 403)
+
+        # CSRF Origin / Referer / Sec-Fetch-Site -> 403
+        st_org, _, _ = _raw_http_request(
+            self.port,
+            "POST",
+            "/api/hud-config",
+            json.dumps({"diegetic_mode": False}),
+            headers={"Origin": "https://evil.example.com"},
+        )
+        self.assertEqual(st_org, 403)
+
+        st_sfs, _, _ = _raw_http_request(
+            self.port,
+            "POST",
+            "/api/hud-config",
+            json.dumps({"diegetic_mode": False}),
+            headers={"Sec-Fetch-Site": "cross-site"},
+        )
+        self.assertEqual(st_sfs, 403)
+
+        # 非法 JSON -> 400
+        st_bad_json, _, _ = _raw_http_request(self.port, "POST", "/api/hud-config", b"{broken json")
+        self.assertEqual(st_bad_json, 400)
+
+        # 超长 Body -> 413
+        big_payload = json.dumps({"pad": "x" * 70000})
+        st_big, _, _ = _raw_http_request(self.port, "POST", "/api/hud-config", big_payload)
+        self.assertEqual(st_big, 413)
+
+        # 非法参数类型 -> 400
+        st_type, _, _ = _raw_http_request(
+            self.port,
+            "POST",
+            "/api/equips/override",
+            json.dumps({"cfg_id": 11001, "owned": True, "level": "not-an-int"}),
+        )
+        self.assertEqual(st_type, 400)
+
+    def test_multithreaded_concurrent_config_and_pool_stress(self):
+        errors: list[str] = []
+        err_lock = threading.Lock()
+
+        def _worker(tid: int) -> None:
+            for step in range(15):
+                try:
+                    if step % 4 == 0:
+                        st, _, raw = _raw_http_request(
+                            self.port,
+                            "POST",
+                            "/api/hud-config",
+                            json.dumps({"diegetic_mode": (tid + step) % 2 == 0, "focus": {"stat": 101}}),
+                        )
+                        if st != 200 or not json.loads(raw.decode("utf-8")).get("ok"):
+                            with err_lock:
+                                errors.append(f"hud-config post status={st}")
+                    elif step % 4 == 1:
+                        st, _, raw = _raw_http_request(self.port, "GET", "/api/hud-config")
+                        if st != 200 or not isinstance(json.loads(raw.decode("utf-8")), dict):
+                            with err_lock:
+                                errors.append(f"hud-config get status={st}")
+                    elif step % 4 == 2:
+                        st, _, raw = _raw_http_request(
+                            self.port,
+                            "POST",
+                            "/api/notes/archive",
+                            json.dumps({"note_id": "n_1001", "source": "own"}),
+                        )
+                        if st not in (200, 400):
+                            with err_lock:
+                                errors.append(f"archive status={st}")
+                    else:
+                        st, _, raw = _raw_http_request(
+                            self.port,
+                            "POST",
+                            "/api/notes/unarchive",
+                            json.dumps({"note_id": "n_1001"}),
+                        )
+                        if st not in (200, 400):
+                            with err_lock:
+                                errors.append(f"unarchive status={st}")
+                except Exception as exc:
+                    with err_lock:
+                        errors.append(f"exc={exc}")
+
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            futs = [pool.submit(_worker, i) for i in range(12)]
+            for fut in futs:
+                fut.result(timeout=20.0)
+
+        self.assertEqual(errors, [], f"并发压力测试出现错误: {errors}")
+
+        # 磁盘 JSON 必须完整可解析、无残留 .tmp 文件
+        with open(self.hud_cfg_path, "r", encoding="utf-8") as f:
+            self.assertIsInstance(json.load(f), dict)
+        with open(self.note_ov_path, "r", encoding="utf-8") as f:
+            self.assertIsInstance(json.load(f), dict)
+        leftover_tmps = [fn for fn in os.listdir(self.cfg_dir) if fn.endswith(".tmp")]
+        self.assertEqual(leftover_tmps, [])
+
+    def test_static_es_module_js_mime_immune_to_registry_pollution(self):
+        """Windows 注册表将 .js 污染为 text/plain 时，ES Modules 仍必须返回 application/javascript。"""
+        with mock.patch.object(
+            ds.mimetypes,
+            "guess_type",
+            return_value=("text/plain", None),
+        ):
+            st_js, hdr_js, _ = _raw_http_request(self.port, "GET", "/js/main.js")
+            self.assertEqual(st_js, 200)
+            ct_js = hdr_js.get("content-type", "").lower()
+            self.assertTrue(
+                ct_js.startswith("application/javascript"),
+                f"ES Module 脚本必须强制 application/javascript，实际: {ct_js}",
+            )
+
+            st_css, hdr_css, _ = _raw_http_request(self.port, "GET", "/css/style.css")
+            self.assertEqual(st_css, 200)
+            ct_css = hdr_css.get("content-type", "").lower()
+            self.assertTrue(ct_css.startswith("text/css"), f"样式表 MIME 异常: {ct_css}")
+
+    def test_note_scan_min_rank_hud_config_and_box_roundtrip(self):
+        """验证跟拍品阶偏好 (7仅彩 / 6彩红 / 5彩红金) 经 /api/hud-config 校验落盘并透传至 /api/box 与跟拍启动。"""
+        st0, _, raw0 = _raw_http_request(self.port, "GET", "/api/hud-config")
+        self.assertEqual(st0, 200)
+        self.assertEqual(json.loads(raw0.decode("utf-8"))["note_scan_min_rank"], 6)
+
+        # 非法值返回 400
+        st_bad, _, _ = _raw_http_request(self.port, "POST", "/api/hud-config", json.dumps({"note_scan_min_rank": 3}))
+        self.assertEqual(st_bad, 400)
+
+        # 切换为仅彩 (7) 并校验 /api/box 透传与跟拍启动生效
+        st7, _, raw7 = _raw_http_request(self.port, "POST", "/api/hud-config", json.dumps({"note_scan_min_rank": 7}))
+        self.assertEqual(st7, 200)
+        self.assertEqual(json.loads(raw7.decode("utf-8"))["note_scan_min_rank"], 7)
+
+        st_box, _, raw_box = _raw_http_request(self.port, "GET", "/api/box")
+        self.assertEqual(st_box, 200)
+        self.assertEqual(json.loads(raw_box.decode("utf-8"))["note_scan_min_rank"], 7)
+
+        with mock.patch.object(screen_capture, "capture_game_frame", return_value=None):
+            st_ns, _, raw_ns = _raw_http_request(self.port, "POST", "/api/notes/live-scan/start", json.dumps({"interval_sec": 0.2}))
+            self.assertEqual(st_ns, 200)
+            ns_data = json.loads(raw_ns.decode("utf-8"))
+            self.assertEqual(ns_data["min_rank"], 7)
+            self.assertIn("仅彩", ns_data["phase_hint"])
+            _raw_http_request(self.port, "POST", "/api/notes/live-scan/stop", json.dumps({"commit": False}))
+
+
+if __name__ == "__main__":
+    unittest.main()

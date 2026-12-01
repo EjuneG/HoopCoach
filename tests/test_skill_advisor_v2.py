@@ -121,6 +121,36 @@ class TestSkillCatalogV2Rules(unittest.TestCase):
         for sid in (210175, 210176):
             self.assertEqual(sa.get_skill_entry(sid).get("preferred_roles"), ["组织者"], f"{sid}")
 
+    def test_invariant_enemy_style_counter_never_tagged_preferred_style(self):
+        # 全库结构性不变量守卫：凡是「对方/对位使用某色卡」或「降低对位某色卡威力」的敌方反制技，严禁误标 preferred_style
+        catalog = sa.reload_skill_catalog().get("skills") or {}
+        enemy_style_markers = (
+            "对方使用速卡",
+            "对方使用力卡",
+            "对方使用技卡",
+            "对位球员使用速卡",
+            "对位球员使用力卡",
+            "对位球员使用技卡",
+            "降低对位球员速卡",
+            "降低对位球员力卡",
+            "降低对位球员技卡",
+        )
+        checked = 0
+        for sid_str, entry in catalog.items():
+            desc = str(entry.get("desc") or "")
+            if any(m in desc for m in enemy_style_markers):
+                checked += 1
+                self.assertFalse(
+                    entry.get("preferred_style"),
+                    f"敌方反制技 {sid_str}({entry.get('name')}) 不得误标 preferred_style={entry.get('preferred_style')}",
+                )
+        self.assertGreaterEqual(checked, 18)
+
+        # 同时确认「自身使用」克制增强/加深仍正确保留 preferred_style
+        self.assertEqual(sa.get_skill_entry(202501).get("preferred_style"), "速度")
+        self.assertEqual(sa.get_skill_entry(210004).get("preferred_style"), "力量")
+        self.assertEqual(sa.get_skill_entry(210005).get("preferred_style"), "技巧")
+
 
 class TestCharOffenseProfiles(unittest.TestCase):
     """第 2 刀：全游 49 角色画像零异常与重点角色语义校验。"""
@@ -401,6 +431,77 @@ class TestSkillAdvisorV2DualMode(unittest.TestCase):
         self.assertEqual(m_masaki_blk[210400]["rank"], 3)
         self.assertEqual(m_masaki_blk[210400]["offense_fit"], "mismatch")
         self.assertIn("矮个盖帽慎选", m_masaki_blk[210400]["reason"])
+
+    def test_shando_style_card_and_dual_restricted_stance_invariants(self):
+        # 2026-12-01 实机截图复现 & 79 场回放校准：
+        # 1) 闪堂(1007 速度型) 面对 [速度强势 210325, 千锤百炼 210427, 转体上篮 210396]：双模式均为 速度强势 稳居第 1
+        for mode in ("score", "combat"):
+            m = self._eval_map(1007, [210325, 210427, 210396], skill_mode=mode)
+            self.assertEqual(m[210325]["rank"], 1, f"mode={mode}")
+            self.assertGreater(m[210325]["score"], m[210427]["score"], f"mode={mode}")
+            self.assertGreater(m[210427]["score"], m[210396]["score"], f"mode={mode}")
+            if mode == "combat":
+                self.assertIn("跨色[技巧卡]", m[210427]["reason"])
+
+        # 2) 双限站位防倒挂不变量：限中距的 千锤百炼(210427)/稳步精进(210426) 对任何角色绝不得反超无距离限制的 技术强势(210327)/技术优势(210288)
+        for cid in (1007, 1013, 1020, 1011, 1046):
+            for mode in ("score", "combat"):
+                mg = self._eval_map(cid, [210327, 210427], skill_mode=mode)
+                self.assertGreater(
+                    mg[210327]["score"],
+                    mg[210427]["score"],
+                    f"cid={cid} mode={mode}: 技术强势必须高于限距版千锤百炼",
+                )
+                mw = self._eval_map(cid, [210288, 210426], skill_mode=mode)
+                self.assertGreater(
+                    mw[210288]["score"],
+                    mw[210426]["score"],
+                    f"cid={cid} mode={mode}: 技术优势必须高于限距版稳步精进",
+                )
+
+        # 3) 全卡色站位核(中投大师 210332) 对中距核心仍稳压单色全场金卡；远距羽田(1011)拿千锤百炼仍触发站位避坑
+        for cid, same_style_gold in ((1007, 210325), (1013, 210327)):
+            for mode in ("score", "combat"):
+                m = self._eval_map(cid, [210332, same_style_gold, 210427], skill_mode=mode)
+                self.assertGreater(m[210332]["score"], m[same_style_gold]["score"], f"cid={cid} mode={mode}")
+        mh = self._eval_map(1011, [210427, 210327], skill_mode="combat")
+        self.assertGreater(mh[210327]["score"], mh[210427]["score"])
+
+        # 4) 三色流派白/金卡完全对称不变量（消灭历史 速度优势/力量优势 无条件 +6 偏置）
+        for cid, own_w, other_w1, other_w2 in (
+            (1007, 210286, 210287, 210288),  # 速度闪堂
+            (1020, 210287, 210286, 210288),  # 力量佐久间
+            (1013, 210288, 210286, 210287),  # 技巧百目鬼
+        ):
+            for mode in ("score", "combat"):
+                m = self._eval_map(cid, [own_w, other_w1, other_w2], skill_mode=mode)
+                self.assertGreater(m[own_w]["score"], m[other_w1]["score"], f"cid={cid} mode={mode}")
+                self.assertGreater(m[own_w]["score"], m[other_w2]["score"], f"cid={cid} mode={mode}")
+
+        # 5) 「全能」标签角色（希雅 1046）不触发三原色跨色误扣
+        mx = self._eval_map(1046, [210325, 210326, 210327], skill_mode="combat")
+        self.assertEqual(mx[210325]["score"], mx[210326]["score"])
+        self.assertEqual(mx[210326]["score"], mx[210327]["score"])
+        for sid in (210325, 210326, 210327):
+            self.assertNotIn("跨色", mx[sid]["reason"])
+
+        # 6) 2026-12-01 皆川(1017 技巧·纯组织) 实机截图校准：[速度强势 210325, 步步为营 210321, 前期加持 210413]
+        #    combat 实战模式：本职白技 步步为营(1.32次/场) 稳压 非得分手+跨色准空转金 速度强势(~0.20次/场，标 mismatch)；
+        #    score 评分模式：速度强势 仍压 步步为营 保 +25 总评；且不误伤本色金(技术强势 210327) 与 动作金(无惧重围 210386)。
+        mm_combat = self._eval_map(1017, [210325, 210321, 210413], skill_mode="combat")
+        self.assertEqual(mm_combat[210321]["rank"], 1)
+        self.assertGreater(mm_combat[210321]["score"], mm_combat[210325]["score"])
+        self.assertEqual(mm_combat[210325]["offense_fit"], "mismatch")
+        self.assertEqual(mm_combat[210325]["style_key"], "mismatch")
+        self.assertIn("跨色准空转", mm_combat[210325]["reason"])
+
+        mm_score = self._eval_map(1017, [210325, 210321, 210413], skill_mode="score")
+        self.assertEqual(mm_score[210325]["rank"], 1)
+        self.assertGreater(mm_score[210325]["score"], mm_score[210321]["score"])
+
+        mm_keep = self._eval_map(1017, [210327, 210386, 210321], skill_mode="combat")
+        self.assertGreater(mm_keep[210327]["score"], mm_keep[210321]["score"])
+        self.assertGreater(mm_keep[210386]["score"], mm_keep[210321]["score"])
 
     def test_backward_compat_default_mode_and_reason_prefix(self):
         # 默认不传 skill_mode 等价于 "score"；核心结论前置适配 HUD [:10] 截断

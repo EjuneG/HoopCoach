@@ -2,7 +2,7 @@
 """
 回归测试：2026-11-23 贴吧社区情报 Fact-Check 4 项反哺升级验证
 覆盖：
-1. note_advisor：自动 5 把刷彩笔记「原生同位置+最高契合」种马推荐 + 修订避坑铁律
+1. note_advisor：自动 3 把刷彩笔记「原生同位置+最高契合」种马推荐 + 修订避坑铁律
 2. equipment_advisor：冲评分向 vs PVP 实战偏科集中 (2+2 / 3+1) 双视角与阵型诊断
 3. live_coach：5 人阵容流派感知 (训练流零副作用 / 白神商店流 / 野上+羽濑川扭蛋流 / 小游戏流)
 4. verified_mechanics：build_mechanics_db 新机制入库验证
@@ -59,7 +59,7 @@ class TestTiebaFeedbackUpgrades(unittest.TestCase):
         self.assertIn("auto_breeders", adv)
         self.assertIn("仅保留共同拥有的词条", adv["revision_warning"])
         txt = na.format_character_note_advice_terminal(adv)
-        self.assertIn("自动训练 5 把刷彩笔记最佳种马", txt)
+        self.assertIn("自动训练 3 把刷彩笔记最佳种马", txt)
         self.assertIn("笔记修订避坑", txt)
 
     def test_equipment_dual_perspective_score_vs_pvp(self):
@@ -306,16 +306,16 @@ class TestTiebaFeedbackUpgrades(unittest.TestCase):
                 os.utime(np_path, (2000.0, 2000.0))
                 self.assertEqual(sa._lookup_note_skill_star(99001, None), 3)
 
-        # display 优先级：显式参数 > live_coach.query_game_window_display_and_xid() > 环境变量 DISPLAY（不再硬编码 :1）
+        # display 优先级：显式参数 > screen_capture.query_game_window_display_and_xid() > 环境变量 DISPLAY（不再硬编码 :1）
         with (
-            mock.patch.object(lc, "query_game_window_display_and_xid", return_value=(":20", "0xabc")),
+            mock.patch.object(sa.screen_capture, "query_game_window_display_and_xid", return_value=(":20", "0xabc")),
             mock.patch.dict(os.environ, {"DISPLAY": ":0"}, clear=False),
         ):
             self.assertEqual(sa._resolve_capture_display(":9"), ":9")
             self.assertEqual(sa._resolve_capture_display(None), ":20")
 
         with (
-            mock.patch.object(lc, "query_game_window_display_and_xid", return_value=("", "")),
+            mock.patch.object(sa.screen_capture, "query_game_window_display_and_xid", return_value=("", "")),
             mock.patch.dict(os.environ, {"DISPLAY": ":0"}, clear=False),
         ):
             self.assertEqual(sa._resolve_capture_display(None), ":0")
@@ -327,7 +327,7 @@ class TestTiebaFeedbackUpgrades(unittest.TestCase):
             raise sa.subprocess.CalledProcessError(1, cmd)
 
         with (
-            mock.patch.object(lc, "query_game_window_display_and_xid", return_value=("", "")),
+            mock.patch.object(sa.screen_capture, "query_game_window_display_and_xid", return_value=("", "")),
             mock.patch.dict(os.environ, {}, clear=True),
             mock.patch.object(sa.time, "sleep", return_value=None),
             mock.patch.object(sa.subprocess, "run", side_effect=fake_run),

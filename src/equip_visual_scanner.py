@@ -38,7 +38,19 @@ if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 from platform_compat import BASE_DIR
-from screen_capture import _img_pixels, capture_game_frame, normalize_game_frame
+from screen_capture import capture_game_frame, normalize_game_frame
+from visual_primitives import (
+    DIGIT_BITMAPS_12X16,
+    compute_frame_signature,
+    compute_raw_thumb_signature,
+    count_gold_column_blobs,
+    detect_border_dark_background,
+    frames_similar,
+    img_pixels,
+    match_height_ui_scale,
+    raw_thumbs_similar,
+    segment_and_read_digits_12x16,
+)
 
 ICONS_DIR = os.path.join(BASE_DIR, "data", "hoopgirls", "equipment_icons")
 GUIDE_DB_FILE = os.path.join(BASE_DIR, "data", "equipment_guide_db.json")
@@ -81,219 +93,8 @@ SUPPORT_SELECT_CARD_H_RY = 0.220
 SUPPORT_MATCH_MIN_SCORE = 0.52
 SUPPORT_MATCH_MIN_GAP = 0.040
 
-# ── 内置 12×16 粗斜体 `0-9` 点阵字模（含实机真字模 0/4/5，零外部字体依赖） ──
-_DIGIT_BITMAPS_12X16: dict[str, list[str]] = {
-    "0": [
-        ".....####...",
-        "...########.",
-        "..##########",
-        "..####..####",
-        ".####....###",
-        ".###.....###",
-        "####.....###",
-        "####.....###",
-        "####....####",
-        "####....####",
-        "###.....###.",
-        "####....###.",
-        "####...####.",
-        "##########..",
-        ".########...",
-        "..######....",
-    ],
-    "1": [
-        "......#####.",
-        ".....#####..",
-        "...#######..",
-        "...#######..",
-        "...#..####..",
-        "......####..",
-        "......###...",
-        "......###...",
-        "......###...",
-        ".....####...",
-        ".....####...",
-        ".....###....",
-        ".....###....",
-        ".##########.",
-        "############",
-        "###########.",
-    ],
-    "2": [
-        ".....#####..",
-        "...########.",
-        "...#########",
-        "..###...####",
-        "....#....###",
-        "........####",
-        "........###.",
-        ".......###..",
-        ".....####...",
-        "....####....",
-        "...####.....",
-        "..####......",
-        ".####.......",
-        ".#########..",
-        "##########..",
-        "##########..",
-    ],
-    "3": [
-        "....######..",
-        "...########.",
-        "..##########",
-        "..###...####",
-        ".........###",
-        "........###.",
-        ".......####.",
-        ".....####...",
-        "....######..",
-        "......####..",
-        ".......####.",
-        "........###.",
-        "####...####.",
-        "##########..",
-        ".########...",
-        "..######....",
-    ],
-    "4": [
-        "........####",
-        ".......#####",
-        "......######",
-        ".....#######",
-        "....#######.",
-        "...###..###.",
-        "...###..###.",
-        "..###...###.",
-        ".###...####.",
-        "####...####.",
-        "############",
-        "############",
-        "###########.",
-        ".......###..",
-        ".......###..",
-        ".......###..",
-    ],
-    "5": [
-        "...#########",
-        "...#########",
-        "...#########",
-        "...###......",
-        "..###.......",
-        "..####......",
-        "..########..",
-        ".##########.",
-        "..##########",
-        "........####",
-        "........####",
-        "........###.",
-        ".......####.",
-        "##########..",
-        "#########...",
-        "#######.....",
-    ],
-    "6": [
-        ".....#####..",
-        "...########.",
-        "..##########",
-        "..###....###",
-        ".####.......",
-        ".###........",
-        "####.#####..",
-        "###########.",
-        "#####..####.",
-        "####....###.",
-        "###.....###.",
-        "###.....###.",
-        "####...####.",
-        ".#########..",
-        ".########...",
-        "..######....",
-    ],
-    "7": [
-        "############",
-        "############",
-        "###########.",
-        ".......####.",
-        ".......###..",
-        "......###...",
-        ".....###....",
-        "....####....",
-        "....###.....",
-        "...###......",
-        "..####......",
-        "..###.......",
-        ".####.......",
-        ".###........",
-        ".###........",
-        "####........",
-    ],
-    "8": [
-        "....######..",
-        "...########.",
-        "..####..####",
-        "..###....###",
-        "..###....###",
-        "..###...####",
-        "...########.",
-        "...######...",
-        "..########..",
-        ".###...####.",
-        "####....###.",
-        "###.....###.",
-        "####...####.",
-        "#####.####..",
-        ".#########..",
-        "..######....",
-    ],
-    "9": [
-        "....#####...",
-        "...########.",
-        "..#########.",
-        "..###...####",
-        ".###.....###",
-        ".###.....###",
-        ".###....####",
-        ".####..#####",
-        "..##########",
-        "...########.",
-        "........###.",
-        ".......####.",
-        "###....###..",
-        "#########...",
-        ".########...",
-        "..#####.....",
-    ],
-}
-
-
-def _build_digit_vectors() -> dict[str, list[float]]:
-    out: dict[str, list[float]] = {}
-    for d, rows in _DIGIT_BITMAPS_12X16.items():
-        bits = [1.0 if ch == "#" else 0.0 for row in rows for ch in row]
-        mean = sum(bits) / len(bits)
-        z = [b - mean for b in bits]
-        norm = math.sqrt(sum(v * v for v in z)) or 1.0
-        out[d] = [v / norm for v in z]
-    return out
-
-
-_DIGIT_VECS = _build_digit_vectors()
-
-
-def _match_digit_12x16(bits: list[float]) -> tuple[str, float, float]:
-    mean = sum(bits) / len(bits)
-    z = [b - mean for b in bits]
-    norm = math.sqrt(sum(v * v for v in z)) or 1.0
-    best_sc, best_d = -1.0, "?"
-    second_sc = -1.0
-    for d, tvec in _DIGIT_VECS.items():
-        sc = sum((zv / norm) * tv for zv, tv in zip(z, tvec))
-        if sc > best_sc:
-            second_sc = best_sc
-            best_sc, best_d = sc, d
-        elif sc > second_sc:
-            second_sc = sc
-    return best_d, best_sc, best_sc - second_sc
+# ── 复用 visual_primitives 公共 12×16 点阵字模（保留模块级别名兼容既有测试） ──
+_DIGIT_BITMAPS_12X16 = DIGIT_BITMAPS_12X16
 
 
 def _infer_min_break_from_level(level: int) -> int:
@@ -352,7 +153,7 @@ class EquipIconMatcher:
             try:
                 with Image.open(p) as raw_im:
                     t = raw_im.convert("RGBA").resize((self.size, self.size), resample)
-                pxs = _img_pixels(t)
+                pxs = img_pixels(t)
                 idxs: list[int] = []
                 vals: list[float] = []
                 for idx, (r, g, b, a) in enumerate(pxs):
@@ -374,7 +175,7 @@ class EquipIconMatcher:
             return None
         resample = getattr(getattr(Image, "Resampling", Image), "BILINEAR", 2)
         c = crop_img.convert("RGB").resize((self.size, self.size), resample)
-        cpx = _img_pixels(c)
+        cpx = img_pixels(c)
         best = (-1.0, 0, "", "")
         second = -1.0
         for cid, (name, rarity, idxs, tnorm) in self.templates.items():
@@ -417,17 +218,8 @@ def get_default_matcher() -> EquipIconMatcher:
 
 
 def _ui_scale(w: int, h: int) -> tuple[float, float, float]:
-    """
-    计算器材库 UI 的缩放比例与宽屏右锚定偏移：
-    - 标准 16:9（w ≈ h*16/9）下：sx == sy == h/1080，right_shift == 0；
-    - 无黑边宽屏（w > h*16/9，如 2560×1372 / 3440×1440）下：
-      游戏按高度等比缩放（Unity Match Height），左侧货架贴左锚定，右侧详情面板贴右锚定（右移 right_shift）。
-    """
-    sy = h / 1080.0
-    w_ref = h * (16.0 / 9.0)
-    if w > w_ref * 1.015:
-        return sy, sy, float(w - w_ref)
-    return w / 1920.0, sy, 0.0
+    """委托 visual_primitives.match_height_ui_scale 计算器材库缩放比例与宽屏右锚定偏移。"""
+    return match_height_ui_scale(w, h)
 
 
 def _detect_grid_row_lv_ys_at_x(img, col0_x: int, sx: float, sy: float) -> list[int]:
@@ -553,31 +345,18 @@ def _detect_grid_awake_stars(img, cx: int, y_lv: int) -> int:
     x1 = min(w, int(round(cx + 175 * sx)))
     y0 = max(0, int(round(y_lv + 260 * sy)))
     y1 = min(h, int(round(y_lv + 312 * sy)))
-    if x1 <= x0 or y1 <= y0:
-        return 0
-    px = img.load()
-    min_col_h = max(5, int(round(11 * sy)))
-    profile: list[int] = []
-    for x in range(x0, x1):
-        cnt = 0
-        for y in range(y0, y1):
-            r, g, b = px[x, y]
-            if r > 200 and g > 140 and b < 130 and (r - b) > 90:
-                cnt += 1
-        profile.append(cnt)
-
-    # 聚出连续达到 min_col_h 的金星峰团
-    blobs: list[tuple[int, int, int]] = []
-    for i, c in enumerate(profile):
-        if c >= min_col_h:
-            if not blobs or i - blobs[-1][1] > max(3, int(round(6 * sx))):
-                blobs.append((i, i, c))
-            else:
-                blobs[-1] = (blobs[-1][0], i, max(blobs[-1][2], c))
-
-    min_w = max(2, int(round(5 * sx)))
-    valid = [b for b in blobs if (b[1] - b[0] + 1) >= min_w]
-    return min(3, len(valid))
+    return count_gold_column_blobs(
+        img,
+        x0,
+        y0,
+        x1,
+        y1,
+        pixel_pred=lambda r, g, b: r > 200 and g > 140 and b < 130 and (r - b) > 90,
+        min_col_height=max(5, int(round(11 * sy))),
+        max_gap=max(3, int(round(6 * sx))),
+        min_blob_width=max(2, int(round(5 * sx))),
+        max_count=3,
+    )
 
 
 def _read_grid_lv_number(img, cx: int, y_lv: int) -> Optional[int]:
@@ -604,35 +383,20 @@ def _read_grid_lv_number(img, cx: int, y_lv: int) -> Optional[int]:
                 col_counts[x] += 1
 
     # 粗体数字主体每列至少 5px 深像素，可彻底排除卡框/角色立绘边缘 1~2px 杂点粘连
-    min_col = max(2, int(round(4.5 * sy)))
-    spans: list[tuple[int, int]] = []
-    for x, c in enumerate(col_counts):
-        if c >= min_col:
-            if not spans or x - spans[-1][1] > max(1, int(round(1.5 * sx))):
-                spans.append((x, x))
-            else:
-                spans[-1] = (spans[-1][0], x)
-
-    min_dw = max(3, int(round(5 * sx)))
-    min_dh = max(8, int(round(14 * sy)))
-    resample = getattr(getattr(Image, "Resampling", Image), "BILINEAR", 2)
-    digits: list[str] = []
-    for s, e in spans:
-        if (e - s + 1) < min_dw:
-            continue
-        sub_m = mask.crop((s, 0, e + 1, sh))
-        bb = sub_m.getbbox()
-        if not bb or (bb[3] - bb[1]) < min_dh:
-            continue
-        dc = sub_m.crop(bb).resize((12, 16), resample)
-        bits = [1.0 if v > 110 else 0.0 for v in _img_pixels(dc)]
-        d, sc, _gap = _match_digit_12x16(bits)
-        if sc >= 0.45 and d.isdigit():
-            digits.append(d)
-
+    digits, _ = segment_and_read_digits_12x16(
+        mask,
+        col_counts,
+        min_col=max(2, int(round(4.5 * sy))),
+        max_gap=max(1, int(round(1.5 * sx))),
+        min_dw=max(3, int(round(5 * sx))),
+        min_dh=max(8, int(round(14 * sy))),
+        min_score=0.45,
+        include_variants=False,
+        binarize_input=True,
+    )
     if not digits or len(digits) > 2:
         return None
-    val = int("".join(digits))
+    val = int(digits)
     if 1 <= val <= 50:
         return val
     return None
@@ -705,14 +469,25 @@ def _scan_detail_panel(img, matcher: EquipIconMatcher) -> Optional[dict]:
 
 def _compute_frame_signature(img) -> bytes:
     """生成 24×14 轻量灰度签名用于跳过静止重复帧（耗时 < 1ms）。"""
-    return bytes(_img_pixels(img.convert("L").resize((24, 14))))
+    return compute_frame_signature(img)
+
+
+def _compute_raw_thumb_sig(img) -> Optional[tuple[int, int, bytes]]:
+    """对原始未归一化帧做超低成本 48×27 最近邻灰度采样签名（<0.15ms）。"""
+    return compute_raw_thumb_signature(img)
+
+
+def _raw_thumbs_similar(
+    sig_a: Optional[tuple[int, int, bytes]],
+    sig_b: Optional[tuple[int, int, bytes]],
+    threshold: float = 0.8,
+    max_cell_diff: int = 5,
+) -> bool:
+    return raw_thumbs_similar(sig_a, sig_b, threshold=threshold, max_cell_diff=max_cell_diff)
 
 
 def _frames_similar(sig_a: Optional[bytes], sig_b: bytes, threshold: float = 2.2) -> bool:
-    if sig_a is None or len(sig_a) != len(sig_b):
-        return False
-    diff = sum(abs(a - b) for a, b in zip(sig_a, sig_b)) / float(len(sig_a))
-    return diff < threshold
+    return frames_similar(sig_a, sig_b, threshold=threshold)
 
 
 def scan_equipment_frame(img, matcher: Optional[EquipIconMatcher] = None) -> dict:
@@ -820,6 +595,7 @@ class EquipVisualScanSession:
         self.frames_processed = 0
         self.frames_skipped = 0
         self.last_sig: Optional[bytes] = None
+        self._last_raw_sig: Optional[tuple[int, int, bytes]] = None
         # cfg_id -> best observed dict
         self.ssr_cards: dict[int, dict] = {}
         self.detail_updates: dict[int, dict] = {}
@@ -830,11 +606,17 @@ class EquipVisualScanSession:
     def feed_image(self, img, *, force: bool = False) -> dict:
         if img is None:
             return {"processed": False, "changed": False}
+        raw_sig = _compute_raw_thumb_sig(img)
+        if not force and _raw_thumbs_similar(self._last_raw_sig, raw_sig):
+            self.frames_skipped += 1
+            return {"processed": False, "changed": False, "skipped": True}
         norm = normalize_game_frame(img)
         sig = _compute_frame_signature(norm)
         if not force and _frames_similar(self.last_sig, sig):
+            self._last_raw_sig = raw_sig
             self.frames_skipped += 1
             return {"processed": False, "changed": False, "skipped": True}
+        self._last_raw_sig = raw_sig
         self.last_sig = sig
         self.frames_processed += 1
 
@@ -989,13 +771,7 @@ def _read_support_level_crop(lv_crop) -> Optional[int]:
     if sw < 16 or sh < 10:
         return None
     spx = rgb.load()
-    # 自动判断背景明暗以决定二值化前景极性
-    border_lum = []
-    for x in range(0, sw, max(1, sw // 12)):
-        for y in (0, sh - 1):
-            r, g, b = spx[x, y]
-            border_lum.append(0.299 * r + 0.587 * g + 0.114 * b)
-    dark_bg = (sum(border_lum) / float(len(border_lum) or 1)) < 128.0
+    dark_bg = detect_border_dark_background(rgb)
 
     mask = Image.new("L", (sw, sh), 0)
     mpx = mask.load()
@@ -1009,36 +785,21 @@ def _read_support_level_crop(lv_crop) -> Optional[int]:
                 mpx[x, y] = 255
                 col_counts[x] += 1
 
-    min_col = max(2, int(round(sh * 0.18)))
-    spans: list[tuple[int, int]] = []
-    for x, c in enumerate(col_counts):
-        if c >= min_col:
-            if not spans or x - spans[-1][1] > max(1, int(round(sw * 0.015))):
-                spans.append((x, x))
-            else:
-                spans[-1] = (spans[-1][0], x)
-
-    resample = getattr(getattr(Image, "Resampling", Image), "BILINEAR", 2)
-    digits: list[str] = []
-    min_dw = max(3, int(round(sw * 0.03)))
-    min_dh = max(6, int(round(sh * 0.30)))
-    for s, e in spans:
-        if (e - s + 1) < min_dw:
-            continue
-        sub_m = mask.crop((s, 0, e + 1, sh))
-        bb = sub_m.getbbox()
-        if not bb or (bb[3] - bb[1]) < min_dh:
-            continue
-        dc = sub_m.crop(bb).resize((12, 16), resample)
-        bits = [1.0 if v > 110 else 0.0 for v in _img_pixels(dc)]
-        d, sc, _gap = _match_digit_12x16(bits)
-        if sc >= 0.45 and d.isdigit():
-            digits.append(d)
-
+    digits, _ = segment_and_read_digits_12x16(
+        mask,
+        col_counts,
+        min_col=max(2, int(round(sh * 0.18))),
+        max_gap=max(1, int(round(sw * 0.015))),
+        min_dw=max(3, int(round(sw * 0.03))),
+        min_dh=max(6, int(round(sh * 0.30))),
+        min_score=0.45,
+        include_variants=False,
+        binarize_input=True,
+    )
     if not digits:
         return None
     # 兼容前导 "LV." 误入杂质时仅取末尾 1~2 位数字
-    tail = "".join(digits[-2:])
+    tail = digits[-2:]
     try:
         val = int(tail)
         if 1 <= val <= 50:
@@ -1056,25 +817,18 @@ def _detect_support_awake_stars(star_crop) -> int:
     sw, sh = rgb.size
     if sw < 12 or sh < 6:
         return 0
-    px = rgb.load()
-    gold_cols = []
-    for x in range(sw):
-        cnt = 0
-        for y in range(sh):
-            r, g, b = px[x, y]
-            if r > 220 and g > 165 and b < 95 and (r - b) > 120:
-                cnt += 1
-        gold_cols.append(cnt)
-    min_h = max(2, int(round(sh * 0.25)))
-    spans: list[tuple[int, int]] = []
-    for x, c in enumerate(gold_cols):
-        if c >= min_h:
-            if not spans or x - spans[-1][1] > max(2, int(round(sw * 0.04))):
-                spans.append((x, x))
-            else:
-                spans[-1] = (spans[-1][0], x)
-    valid = [sp for sp in spans if (sp[1] - sp[0] + 1) >= max(2, int(round(sw * 0.04)))]
-    return min(3, len(valid))
+    return count_gold_column_blobs(
+        rgb,
+        0,
+        0,
+        sw,
+        sh,
+        pixel_pred=lambda r, g, b: r > 220 and g > 165 and b < 95 and (r - b) > 120,
+        min_col_height=max(2, int(round(sh * 0.25))),
+        max_gap=max(2, int(round(sw * 0.04))),
+        min_blob_width=max(2, int(round(sw * 0.04))),
+        max_count=3,
+    )
 
 
 def _detect_support_break_pips(pip_crop) -> int:
@@ -1085,25 +839,18 @@ def _detect_support_break_pips(pip_crop) -> int:
     sw, sh = rgb.size
     if sw < 16 or sh < 6:
         return 0
-    px = rgb.load()
-    gold_cols = []
-    for x in range(sw):
-        cnt = 0
-        for y in range(sh):
-            r, g, b = px[x, y]
-            if r > 205 and g > 150 and b < 90 and (r - b) > 105:
-                cnt += 1
-        gold_cols.append(cnt)
-    min_h = max(2, int(round(sh * 0.22)))
-    spans: list[tuple[int, int]] = []
-    for x, c in enumerate(gold_cols):
-        if c >= min_h:
-            if not spans or x - spans[-1][1] > max(2, int(round(sw * 0.03))):
-                spans.append((x, x))
-            else:
-                spans[-1] = (spans[-1][0], x)
-    valid = [sp for sp in spans if (sp[1] - sp[0] + 1) >= max(2, int(round(sw * 0.03)))]
-    return min(4, len(valid))
+    return count_gold_column_blobs(
+        rgb,
+        0,
+        0,
+        sw,
+        sh,
+        pixel_pred=lambda r, g, b: r > 205 and g > 150 and b < 90 and (r - b) > 105,
+        min_col_height=max(2, int(round(sh * 0.22))),
+        max_gap=max(2, int(round(sw * 0.03))),
+        min_blob_width=max(2, int(round(sw * 0.03))),
+        max_count=4,
+    )
 
 
 def scan_support_select_frame(
@@ -1158,7 +905,7 @@ def scan_support_select_frame(
             icon_crop = card_crop.crop((ix0, iy0, ix0 + side, iy0 + side))
             # 跳过纯色/低对比度空白槽位，防止不满一屏时误匹配空背景
             gray_small = icon_crop.convert("L").resize((16, 16))
-            g_vals = _img_pixels(gray_small)
+            g_vals = img_pixels(gray_small)
             if not g_vals or (max(g_vals) - min(g_vals)) < 24:
                 continue
             matched = m.match(icon_crop, min_score=SUPPORT_MATCH_MIN_SCORE, min_gap=SUPPORT_MATCH_MIN_GAP)
@@ -1258,17 +1005,24 @@ class SupportSelectScanSession:
         self.frames_processed = 0
         self.frames_skipped = 0
         self.last_sig: Optional[bytes] = None
+        self._last_raw_sig: Optional[tuple[int, int, bytes]] = None
         # (cfg_id, lender_name) -> best observed entry
         self.lender_items: dict[tuple[int, str], dict] = {}
 
     def feed_image(self, img, *, force: bool = False) -> dict:
         if img is None:
             return {"processed": False, "changed": False, "valid": False}
+        raw_sig = _compute_raw_thumb_sig(img)
+        if not force and _raw_thumbs_similar(self._last_raw_sig, raw_sig):
+            self.frames_skipped += 1
+            return {"processed": False, "changed": False, "skipped": True}
         norm = normalize_game_frame(img)
         sig = _compute_frame_signature(norm)
         if not force and _frames_similar(self.last_sig, sig):
+            self._last_raw_sig = raw_sig
             self.frames_skipped += 1
             return {"processed": False, "changed": False, "skipped": True}
+        self._last_raw_sig = raw_sig
         self.last_sig = sig
         self.frames_processed += 1
 

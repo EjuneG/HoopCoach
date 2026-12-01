@@ -18,6 +18,7 @@ import time
 from collections import deque
 from typing import Optional
 
+from edu_log_parser import apply_facility_book_purchase
 import live_coach as lc
 
 # 库存变动脏标事件表：(日志关键字, 域 equip|note, 人类可读提示)
@@ -34,7 +35,7 @@ INVENTORY_DIRTY_MARKERS: tuple[tuple[str, str, str], ...] = (
 )
 
 
-# 只读视觉跟拍视图名 -> state 布尔开关键映射（P1-A 器材库 + P1-B 笔记三池 + P1-C 选器材借卡大佬）
+# 只读视觉跟拍视图名 -> state 布尔开关键映射（P1-A 器材库 + P1-B 笔记三池 + P1-C 选器材借卡大佬 + 出彩自动入库）
 TRACKED_VISUAL_VIEW_FLAGS: dict[str, str] = {
     "equipment_main_view": "in_equipment_view",
     "train_note_main_view_v2": "in_note_bag_view",
@@ -42,6 +43,11 @@ TRACKED_VISUAL_VIEW_FLAGS: dict[str, str] = {
     "train_note_detail_view": "in_note_detail_view",
     "friend_main_view_v2": "in_friend_view",
     "formation_support_select_view_v2": "in_support_select_view",
+    "train_note_trans_result_view": "in_note_trans_result_view",
+    "education_end_reward_view": "in_edu_end_reward_view",
+    "education_auto_end_reward_view": "in_edu_auto_end_reward_view",
+    "edu_end_note_breakdown_view": "in_edu_end_breakdown_view",
+    "activity_edu_extra_pt_reward_view": "in_activity_extra_pt_popup",
 }
 
 NOTE_VISUAL_VIEWS: frozenset[str] = frozenset({
@@ -49,6 +55,15 @@ NOTE_VISUAL_VIEWS: frozenset[str] = frozenset({
     "formation_train_note_select_view",
     "train_note_detail_view",
     "friend_main_view_v2",
+})
+
+RAINBOW_AUTO_CAPTURE_VIEWS: frozenset[str] = frozenset({
+    "train_note_trans_result_view",
+    "education_end_reward_view",
+    "education_auto_end_reward_view",
+    "edu_end_note_breakdown_view",
+    "activity_edu_extra_pt_reward_view",
+    "train_note_detail_view",
 })
 
 
@@ -312,11 +327,11 @@ class LiveLogMirror:
                             "buy_num": int(bm.group(1)),
                             "store_item_id": iid,
                         }
-                        lc._apply_facility_book_purchase(self.state, iid)
+                        apply_facility_book_purchase(self.state, iid)
                     else:
                         bm_i = re.search(r"store_item_id\s*=\s*(\d+)", line)
                         if bm_i:
-                            lc._apply_facility_book_purchase(self.state, int(bm_i.group(1)))
+                            apply_facility_book_purchase(self.state, int(bm_i.group(1)))
                 elif rpc_name == "education.cs_train":
                     self.state["store_buy_pending"] = False
                     self.state["slot_machine_pending"] = False
@@ -347,6 +362,15 @@ class LiveLogMirror:
                         self._set_train_cmds([])
                 if record_events:
                     events.append({"kind": "rpc", "name": rpc_name})
+
+        # 监听笔记分解/合成回包（供出 7 阶彩自动入库精准触发）
+        if "dispatch:" in line and "note." in line:
+            nm_rpc = re.search(
+                r"(note\.(?:cs_batch_note_trans_finalactors|cs_compound_note|cs_batch_compound_note))",
+                line,
+            )
+            if nm_rpc and record_events:
+                events.append({"kind": "note_rpc", "name": nm_rpc.group(1)})
 
         # 监听器材与笔记库存变动脏标（供实时提醒与 P1 画面盘点联动）
         if (

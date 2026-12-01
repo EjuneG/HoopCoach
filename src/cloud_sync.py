@@ -22,6 +22,7 @@ import glob
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -41,6 +42,10 @@ if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
 from platform_compat import BASE_DIR, resolve_game_dirs  # noqa: E402
+try:
+    import storage_io  # noqa: E402
+except ImportError:  # pragma: no cover
+    from src import storage_io  # noqa: E402
 
 # =====================================================================
 # 常量与异常定义（暴露路径常量便于热更保护与公开导出脱敏集成）
@@ -48,6 +53,7 @@ from platform_compat import BASE_DIR, resolve_game_dirs  # noqa: E402
 
 CLOUD_SYNC_CONFIG_RELPATH = "config/cloud_sync.json"
 CLOUD_SYNC_CONFIG_FILE = os.path.join(BASE_DIR, "config", "cloud_sync.json")
+CLOUD_SYNC_CONFIG_FILE_MODE = 0o600
 APP_META_FILE = os.path.join(BASE_DIR, "config", "app_meta.json")
 
 DEFAULT_WORKER_BASE_URL = "https://hoopcoach.ejuneg6.workers.dev"
@@ -68,14 +74,15 @@ MAC_LEN = 32
 MAX_SYNC_PAYLOAD_BYTES = 128 * 1024
 MAX_DECOMPRESSED_BYTES = 4 * 1024 * 1024
 
-_SYNC_IO_LOCK = threading.Lock()
+_SYNC_IO_LOCK = threading.RLock()
 _SLOT_ID_RE = re.compile(r"^[0-9a-f]{64}$")
 _UID_SAFE_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
 _LOG_TS_RE = re.compile(r"^(\d{2})_(\d{2})___(\d{2})_(\d{2})_(\d{2})")
 _VISUAL_TS_RE = re.compile(r"visual_(\d{2})_(\d{2})(?:_(\d{2})_(\d{2}))?")
 
-# 易读中文漫游口令词库（篮球少女主题）
+# 易读中文漫游口令词库（篮球少女主题，各 64 词 + 6 位无歧义字母数字混合后缀 -> 熵值 ~41.7 bits >= 40 bits）
 PASSPHRASE_PREFIX_WORDS = (
+    # 原有 16 词（保持向后兼容）
     "北空",
     "伊澄",
     "樱海",
@@ -92,9 +99,59 @@ PASSPHRASE_PREFIX_WORDS = (
     "晨曦",
     "流火",
     "凌霄",
+    # 扩充 48 词（共 64 词）
+    "赤焰",
+    "碧波",
+    "银翼",
+    "绯樱",
+    "霜刃",
+    "雷鸣",
+    "霓虹",
+    "极光",
+    "曙光",
+    "苍穹",
+    "岚影",
+    "翠羽",
+    "金羽",
+    "炽光",
+    "惊雷",
+    "追风",
+    "逐月",
+    "踏雪",
+    "凌波",
+    "破晓",
+    "繁星",
+    "银河",
+    "彩云",
+    "朝露",
+    "晚霞",
+    "飞燕",
+    "苍鹰",
+    "白鹿",
+    "玉衡",
+    "天枢",
+    "瑶光",
+    "开阳",
+    "炽阳",
+    "皓月",
+    "清风",
+    "细雨",
+    "鸣蝉",
+    "初雪",
+    "枫红",
+    "兰亭",
+    "晴岚",
+    "沧海",
+    "青羽",
+    "紫电",
+    "玄冰",
+    "烈风",
+    "景明",
+    "嘉禾",
 )
 
 PASSPHRASE_ACTION_WORDS = (
+    # 原有 16 词（保持向后兼容）
     "三分",
     "扣篮",
     "绝杀",
@@ -111,7 +168,60 @@ PASSPHRASE_ACTION_WORDS = (
     "连胜",
     "制胜",
     "全能",
+    # 扩充 48 词（共 64 词）
+    "抛投",
+    "急停",
+    "变向",
+    "补篮",
+    "补扣",
+    "暴扣",
+    "远投",
+    "中投",
+    "勾手",
+    "擦板",
+    "妙传",
+    "助攻",
+    "策应",
+    "挡拆",
+    "联防",
+    "协防",
+    "盯防",
+    "封盖",
+    "截断",
+    "运球",
+    "控场",
+    "压哨",
+    "反击",
+    "追分",
+    "领跑",
+    "翻盘",
+    "冲刺",
+    "飞跃",
+    "起跳",
+    "滞空",
+    "滑翔",
+    "转身",
+    "撤步",
+    "欧洲步",
+    "挑篮",
+    "干拔",
+    "跳投",
+    "罚球",
+    "跳球",
+    "争球",
+    "突分",
+    "顺下",
+    "切入",
+    "空切",
+    "追帽",
+    "血帽",
+    "绝平",
+    "夺冠",
 )
+
+# 去除易混淆字符 (0/O/1/I/L) 的 31 字符字母数字表，6 位混合熵 = 6 * log2(31) ≈ 29.73 bits，总熵 ≈ 41.73 bits
+PASSPHRASE_SUFFIX_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
+PASSPHRASE_SUFFIX_LEN = 6
 
 # 仅允许同步的无路径安全偏好键白名单（与 config/hud_config.json 对齐）
 SAFE_PREF_TOP_KEYS = (
@@ -186,37 +296,22 @@ class SyncKeys:
 # 通用工具：原子落盘、时间戳解析、端点规范化
 # =====================================================================
 
-def _atomic_write_json(path: str, payload: Any) -> None:
-    parent = os.path.dirname(path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}"
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2, ensure_ascii=False)
-            f.flush()
-            try:
-                os.fsync(f.fileno())
-            except OSError:
-                pass
-        os.replace(tmp_path, path)
-    finally:
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+def _atomic_write_json(path: str, payload: Any, *, mode: Optional[int] = None) -> None:
+    storage_io.atomic_write_json(
+        path,
+        payload,
+        indent=2,
+        ensure_ascii=False,
+        mode=mode,
+        fsync=True,
+    )
 
 
 def _read_json_dict(path: str) -> dict:
-    if not path or not os.path.isfile(path):
+    if not path:
         return {}
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+    data, status = storage_io.read_json_safe(path, default={}, locked=True)
+    return data if (status == "ok" and isinstance(data, dict)) else {}
 
 
 def _now_iso() -> str:
@@ -365,12 +460,25 @@ def detect_account_uid(
 # 漫游口令工具
 # =====================================================================
 
+def estimate_passphrase_entropy_bits() -> float:
+    """计算当前默认随机口令生成空间的理论信息熵（bits）。"""
+    space = (
+        len(PASSPHRASE_PREFIX_WORDS)
+        * len(PASSPHRASE_ACTION_WORDS)
+        * (len(PASSPHRASE_SUFFIX_ALPHABET) ** PASSPHRASE_SUFFIX_LEN)
+    )
+    return math.log2(space) if space > 0 else 0.0
+
+
 def generate_passphrase() -> str:
-    """生成易读、跨端易手打的高熵中文漫游口令（如 `北空-三分-8421`）。"""
+    """生成易读、跨端易手打的高熵中文漫游口令（如 `北空-三分-7K9M4X`，熵值 >= 40 bits）。"""
     w1 = secrets.choice(PASSPHRASE_PREFIX_WORDS)
     w2 = secrets.choice(PASSPHRASE_ACTION_WORDS)
-    num = secrets.randbelow(9000) + 1000
-    return f"{w1}-{w2}-{num}"
+    suffix = "".join(
+        secrets.choice(PASSPHRASE_SUFFIX_ALPHABET)
+        for _ in range(PASSPHRASE_SUFFIX_LEN)
+    )
+    return f"{w1}-{w2}-{suffix}"
 
 
 def normalize_passphrase(raw: str) -> str:
@@ -468,8 +576,8 @@ def save_cloud_sync_config(
     merged["last_sync_version"] = max(0, int(merged.get("last_sync_version") or 0))
     if not merged.get("device_id"):
         merged["device_id"] = secrets.token_hex(6)
-    with _SYNC_IO_LOCK:
-        _atomic_write_json(path, merged)
+    with _SYNC_IO_LOCK, storage_io.path_lock(path):
+        _atomic_write_json(path, merged, mode=CLOUD_SYNC_CONFIG_FILE_MODE)
     return merged
 
 
@@ -511,29 +619,31 @@ def configure_cloud_sync(
     base_dir: Optional[str] = None,
 ) -> dict:
     """便捷更新并保存云漫游配置；切换口令或账号时自动重置 `last_sync_version` 防止跨槽位冲突。"""
-    cfg = load_cloud_sync_config(config_path=config_path, base_dir=base_dir)
-    prev_pass = cfg["passphrase"]
-    prev_uid_ov = cfg["account_uid_override"]
-    if enabled is not None:
-        cfg["enabled"] = bool(enabled)
-    if passphrase is not None:
-        cfg["passphrase"] = normalize_passphrase(passphrase)
-    if endpoint is not None:
-        cfg["endpoint"] = normalize_sync_endpoint(endpoint, base_dir=base_dir)
-    if account_uid_override is not None:
-        cfg["account_uid_override"] = _normalize_uid(account_uid_override) or ""
-        if cfg["account_uid_override"]:
-            cfg["account_uid_hint"] = mask_account_uid(cfg["account_uid_override"])
-    if auto_sync_on_startup is not None:
-        cfg["auto_sync_on_startup"] = bool(auto_sync_on_startup)
-    if auto_push_on_change is not None:
-        cfg["auto_push_on_change"] = bool(auto_push_on_change)
-    if cfg["passphrase"] != prev_pass or cfg["account_uid_override"] != prev_uid_ov:
-        cfg["last_sync_version"] = 0
-        cfg["last_sync_at"] = ""
-        cfg["last_sync_status"] = "idle"
-        cfg["last_error"] = ""
-    return save_cloud_sync_config(cfg, config_path=config_path, base_dir=base_dir)
+    path = _resolve_config_path(config_path=config_path, base_dir=base_dir)
+    with _SYNC_IO_LOCK, storage_io.path_lock(path):
+        cfg = load_cloud_sync_config(config_path=config_path, base_dir=base_dir)
+        prev_pass = cfg["passphrase"]
+        prev_uid_ov = cfg["account_uid_override"]
+        if enabled is not None:
+            cfg["enabled"] = bool(enabled)
+        if passphrase is not None:
+            cfg["passphrase"] = normalize_passphrase(passphrase)
+        if endpoint is not None:
+            cfg["endpoint"] = normalize_sync_endpoint(endpoint, base_dir=base_dir)
+        if account_uid_override is not None:
+            cfg["account_uid_override"] = _normalize_uid(account_uid_override) or ""
+            if cfg["account_uid_override"]:
+                cfg["account_uid_hint"] = mask_account_uid(cfg["account_uid_override"])
+        if auto_sync_on_startup is not None:
+            cfg["auto_sync_on_startup"] = bool(auto_sync_on_startup)
+        if auto_push_on_change is not None:
+            cfg["auto_push_on_change"] = bool(auto_push_on_change)
+        if cfg["passphrase"] != prev_pass or cfg["account_uid_override"] != prev_uid_ov:
+            cfg["last_sync_version"] = 0
+            cfg["last_sync_at"] = ""
+            cfg["last_sync_status"] = "idle"
+            cfg["last_error"] = ""
+        return save_cloud_sync_config(cfg, config_path=config_path, base_dir=base_dir)
 
 
 # =====================================================================
@@ -2082,19 +2192,25 @@ def _strip_local_only_pool_fields(pool: dict) -> dict:
 def collect_local_sync_bundle(base_dir: Optional[str] = None) -> dict:
     """从本地 data/ 与 config/ 收集零隐私同步包（自动剥离本机路径、日志索引与凭据）。"""
     root = base_dir or BASE_DIR
-    note_pool_raw = _read_json_dict(os.path.join(root, "data", "note_pool.json"))
-    equip_pool_raw = _read_json_dict(os.path.join(root, "data", "equip_pool.json"))
-    note_ov_raw = _read_json_dict(os.path.join(root, "config", "note_overrides.json"))
-    equip_ov_raw = _read_json_dict(os.path.join(root, "config", "equip_overrides.json"))
+    note_pool_path = os.path.join(root, "data", "note_pool.json")
+    equip_pool_path = os.path.join(root, "data", "equip_pool.json")
+    note_ov_path = os.path.join(root, "config", "note_overrides.json")
+    equip_ov_path = os.path.join(root, "config", "equip_overrides.json")
     hud_cfg_path = os.path.join(root, "config", "hud_config.json")
-    hud_cfg_raw = _read_json_dict(hud_cfg_path)
 
-    hud_mtime = 0.0
-    if os.path.isfile(hud_cfg_path):
-        try:
-            hud_mtime = round(float(os.path.getmtime(hud_cfg_path)), 3)
-        except OSError:
-            hud_mtime = 0.0
+    with storage_io.multi_path_lock([note_pool_path, equip_pool_path, note_ov_path, equip_ov_path, hud_cfg_path]):
+        note_pool_raw = _read_json_dict(note_pool_path)
+        equip_pool_raw = _read_json_dict(equip_pool_path)
+        note_ov_raw = _read_json_dict(note_ov_path)
+        equip_ov_raw = _read_json_dict(equip_ov_path)
+        hud_cfg_raw = _read_json_dict(hud_cfg_path)
+
+        hud_mtime = 0.0
+        if os.path.isfile(hud_cfg_path):
+            try:
+                hud_mtime = round(float(os.path.getmtime(hud_cfg_path)), 3)
+            except OSError:
+                hud_mtime = 0.0
 
     prefs_input: dict[str, Any] = {"hud_config": hud_cfg_raw}
     if hud_mtime > 0:
@@ -2130,10 +2246,27 @@ def apply_sync_bundle_to_local(bundle: dict, base_dir: Optional[str] = None) -> 
     root = base_dir or BASE_DIR
     written: list[str] = []
 
-    with _SYNC_IO_LOCK:
+    note_pool_path = os.path.join(root, "data", "note_pool.json")
+    equip_pool_path = os.path.join(root, "data", "equip_pool.json")
+    note_ov_path = os.path.join(root, "config", "note_overrides.json")
+    equip_ov_path = os.path.join(root, "config", "equip_overrides.json")
+    hud_path = os.path.join(root, "config", "hud_config.json")
+
+    lock_paths: list[str] = []
+    if isinstance(bundle.get("note_pool"), dict):
+        lock_paths.append(note_pool_path)
+    if isinstance(bundle.get("equip_pool"), dict):
+        lock_paths.append(equip_pool_path)
+    if isinstance(bundle.get("note_overrides"), dict):
+        lock_paths.append(note_ov_path)
+    if isinstance(bundle.get("equip_overrides"), dict):
+        lock_paths.append(equip_ov_path)
+    if isinstance(bundle.get("preferences"), dict):
+        lock_paths.append(hud_path)
+
+    with _SYNC_IO_LOCK, storage_io.multi_path_lock(lock_paths):
         # 1. data/note_pool.json
         if isinstance(bundle.get("note_pool"), dict):
-            note_pool_path = os.path.join(root, "data", "note_pool.json")
             existing_np = _read_json_dict(note_pool_path)
             new_np = copy.deepcopy(bundle["note_pool"])
             if isinstance(existing_np.get("scanned_logs"), dict):
@@ -2145,7 +2278,6 @@ def apply_sync_bundle_to_local(bundle: dict, base_dir: Optional[str] = None) -> 
 
         # 2. data/equip_pool.json
         if isinstance(bundle.get("equip_pool"), dict):
-            equip_pool_path = os.path.join(root, "data", "equip_pool.json")
             existing_ep = _read_json_dict(equip_pool_path)
             new_ep = copy.deepcopy(bundle["equip_pool"])
             if isinstance(existing_ep.get("scanned_logs"), dict):
@@ -2161,29 +2293,34 @@ def apply_sync_bundle_to_local(bundle: dict, base_dir: Optional[str] = None) -> 
 
         # 3. config/note_overrides.json
         if isinstance(bundle.get("note_overrides"), dict):
-            note_ov_path = os.path.join(root, "config", "note_overrides.json")
             _atomic_write_json(note_ov_path, bundle["note_overrides"])
             written.append("config/note_overrides.json")
 
         # 4. config/equip_overrides.json
         if isinstance(bundle.get("equip_overrides"), dict):
-            equip_ov_path = os.path.join(root, "config", "equip_overrides.json")
             _atomic_write_json(equip_ov_path, bundle["equip_overrides"])
             written.append("config/equip_overrides.json")
 
-        # 5. config/hud_config.json（仅覆写白名单安全偏好，不破坏本机其他设置）
+        # 5. config/hud_config.json（仅覆写白名单安全偏好，不破坏本机其他设置；遇损坏 JSON 不静默覆盖）
         if isinstance(bundle.get("preferences"), dict):
             safe_prefs = extract_safe_preferences(bundle["preferences"])
             hud_updates = safe_prefs.get("hud_config") or {}
             if hud_updates:
-                hud_path = os.path.join(root, "config", "hud_config.json")
-                existing_hud = _read_json_dict(hud_path)
-                merged_hud = dict(existing_hud)
-                for k, v in hud_updates.items():
-                    if k in SAFE_PREF_TOP_KEYS:
-                        merged_hud[k] = copy.deepcopy(v)
-                _atomic_write_json(hud_path, merged_hud)
-                written.append("config/hud_config.json")
+                existing_hud, hud_status = storage_io.read_json_safe(hud_path, default={}, locked=False)
+                if hud_status != "corrupt":
+                    merged_hud = dict(existing_hud) if isinstance(existing_hud, dict) else {}
+                    for k, v in hud_updates.items():
+                        if k in SAFE_PREF_TOP_KEYS:
+                            merged_hud[k] = copy.deepcopy(v)
+                    storage_io.atomic_write_json(
+                        hud_path,
+                        merged_hud,
+                        indent=2,
+                        ensure_ascii=False,
+                        trailing_newline=True,
+                        fsync=True,
+                    )
+                    written.append("config/hud_config.json")
 
     return {"ok": True, "written": written}
 
@@ -2472,20 +2609,37 @@ def _update_config_after_sync(
     config_path: Optional[str] = None,
     base_dir: Optional[str] = None,
 ) -> None:
+    """在路径锁内重读最新磁盘配置后增量更新同步状态字段，消除旧配置快照覆盖并发用户修改。"""
     try:
-        next_cfg = dict(cfg)
-        if uid:
-            next_cfg["account_uid_hint"] = mask_account_uid(uid)
-        if version is not None and version >= 0:
-            next_cfg["last_sync_version"] = int(version)
-        if ok:
-            next_cfg["last_sync_at"] = updated_at or _now_iso()
-            next_cfg["last_sync_status"] = status_label or "synced"
-            next_cfg["last_error"] = ""
-        else:
-            next_cfg["last_sync_status"] = status_label or "error"
-            next_cfg["last_error"] = str(error or "")[:240]
-        save_cloud_sync_config(next_cfg, config_path=config_path, base_dir=base_dir)
+        path = _resolve_config_path(config_path=config_path, base_dir=base_dir)
+        with _SYNC_IO_LOCK, storage_io.path_lock(path):
+            disk_exists = os.path.isfile(path)
+            if disk_exists:
+                next_cfg = load_cloud_sync_config(config_path=config_path, base_dir=base_dir)
+            else:
+                next_cfg = dict(cfg) if isinstance(cfg, dict) else _default_cloud_sync_config(base_dir=base_dir)
+
+            # 若同步进行期间用户切换了口令或账号锚点，旧槽位的同步结果不再覆写新槽位状态
+            if disk_exists and isinstance(cfg, dict):
+                orig_pass = normalize_passphrase(cfg.get("passphrase") or "")
+                orig_uid_ov = _normalize_uid(cfg.get("account_uid_override")) or ""
+                if (orig_pass and next_cfg.get("passphrase") != orig_pass) or (
+                    next_cfg.get("account_uid_override") != orig_uid_ov
+                ):
+                    return
+
+            if uid:
+                next_cfg["account_uid_hint"] = mask_account_uid(uid)
+            if version is not None and version >= 0:
+                next_cfg["last_sync_version"] = int(version)
+            if ok:
+                next_cfg["last_sync_at"] = updated_at or _now_iso()
+                next_cfg["last_sync_status"] = status_label or "synced"
+                next_cfg["last_error"] = ""
+            else:
+                next_cfg["last_sync_status"] = status_label or "error"
+                next_cfg["last_error"] = str(error or "")[:240]
+            save_cloud_sync_config(next_cfg, config_path=config_path, base_dir=base_dir)
     except Exception:
         pass
 

@@ -15,34 +15,17 @@ from unittest import mock
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC_DIR = os.path.join(ROOT_DIR, "src")
-if SRC_DIR not in sys.path:
-    sys.path.insert(0, SRC_DIR)
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+for _p in (SRC_DIR, TESTS_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import bootstrap
+from helpers import DummyRoot as _DummyRoot, DummyVar as _DummyVar
 import issue_reporter
 import live_coach as lc
 import platform_compat as pc
 import win_launcher
-
-
-class _DummyVar:
-    def __init__(self, value="") -> None:
-        self._val = value
-
-    def get(self):
-        return self._val
-
-    def set(self, val) -> None:
-        self._val = val
-
-
-class _DummyRoot:
-    def __init__(self) -> None:
-        self.after_calls: list[tuple[int, object]] = []
-
-    def after(self, ms, cb):
-        self.after_calls.append((ms, cb))
-        return f"after_{len(self.after_calls)}"
 
 
 class TestAutoErrorReporting(unittest.TestCase):

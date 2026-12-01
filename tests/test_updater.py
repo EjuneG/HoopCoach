@@ -525,6 +525,11 @@ class TestUpdaterEndToEnd(unittest.TestCase):
             boot_src = f.read()
         with open(os.path.join(ROOT_DIR, "packaging", "lqsncoach.spec"), "r", encoding="utf-8") as f:
             spec_src = f.read()
+        manifest_path = os.path.join(ROOT_DIR, "packaging", "release_manifest.json")
+        spec_hidden_set: set[str] | None = None
+        if "release_manifest.json" in spec_src and os.path.isfile(manifest_path):
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                spec_hidden_set = set(json.load(f).get("frozen_hidden_imports") or [])
 
         def _collect_imports(tree: ast.AST) -> tuple[set[str], set[str]]:
             top_mods: set[str] = set()
@@ -571,7 +576,10 @@ class TestUpdaterEndToEnd(unittest.TestCase):
             for sm in sub_mods:
                 if sm not in boot_subs:
                     missing_subs_boot.add(sm)
-                if f'"{sm}"' not in spec_src and f"'{sm}'" not in spec_src:
+                if spec_hidden_set is not None:
+                    if sm not in spec_hidden_set:
+                        missing_subs_spec.add(sm)
+                elif f'"{sm}"' not in spec_src and f"'{sm}'" not in spec_src:
                     missing_subs_spec.add(sm)
 
         self.assertEqual(missing, set(), f"以下模块未在 src/bootstrap.py 显式引入，可能导致冻结壳缺包: {missing}")

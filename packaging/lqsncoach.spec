@@ -17,6 +17,7 @@ PyInstaller --onedir 壳肉分离绿色目录包构建配置（Windows 纯只读
 2. 显式排除一切自动化点击驱动模块，确保产物 100% 纯只读零侵入。
 """
 
+import json
 import os
 from PyInstaller.building.build_main import Analysis, PYZ, EXE, COLLECT
 
@@ -24,74 +25,27 @@ SPEC_DIR = os.path.dirname(os.path.abspath(SPEC))
 ROOT_DIR = os.path.dirname(SPEC_DIR)
 SRC_DIR = os.path.join(ROOT_DIR, "src")
 ICON_PATH = os.path.join(SPEC_DIR, "assets", "hoopcoach.ico")
+RELEASE_MANIFEST_PATH = os.path.join(SPEC_DIR, "release_manifest.json")
 
-# 运行时壳必须预装的标准库与第三方依赖（确保平铺的 src/*.py 零缺包）
-hiddenimports = [
-    "PIL",
-    "PIL.Image",
-    "PIL.ImageChops",
-    "PIL.ImageDraw",
-    "PIL.ImageFilter",
-    "PIL.ImageFont",
-    "PIL.ImageGrab",
-    "PIL.ImageTk",
-    "tkinter",
-    "tkinter.ttk",
-    "tkinter.font",
-    "tkinter.filedialog",
-    "tkinter.messagebox",
-    "base64",
-    "concurrent.futures",
-    "ctypes",
-    "ctypes.wintypes",
-    "difflib",
-    "getpass",
-    "glob",
-    "hashlib",
-    "html",
-    "http.server",
-    "io",
-    "mimetypes",
-    "platform",
-    "socket",
-    "ssl",
-    "tempfile",
-    "urllib.error",
-    "urllib.parse",
-    "urllib.request",
-    "webbrowser",
-    "zipfile",
-]
+with open(RELEASE_MANIFEST_PATH, "r", encoding="utf-8") as _mf_f:
+    _RELEASE_MANIFEST = json.load(_mf_f)
+
+# 运行时壳必须预装的标准库与第三方依赖（单一真值来源：packaging/release_manifest.json）
+hiddenimports = list(_RELEASE_MANIFEST["frozen_hidden_imports"])
 
 # 排除业务模块（使其平铺在外部 src/ 以支持 ~0.6 MB 轻量热更新）+ 排除一切私有自动化模块
-excludes = [
-    # 业务模块（平铺在目录外部 src/）
-    "analyzer",
-    "dashboard_server",
-    "equipment_advisor",
-    "hud_badges",
-    "issue_reporter",
-    "live_coach",
-    "log_mirror",
-    "note_advisor",
-    "platform_compat",
-    "skill_advisor",
-    "updater",
-    "win_diegetic_hud",
-    "win_launcher",
-    # 私有/自动化模块（严禁进入公开包）
-    "auto_driver",
-    "char_wishes",
-    "lobby_driver",
-    "decision_bridge",
-    "strategy_planner",
-    "box_scanner",
-    # 非 Windows / 测试依赖
-    "gi",
-    "cairo",
-    "pytest",
-    "unittest",
+_public_business_mods = [
+    os.path.splitext(os.path.basename(p))[0]
+    for p in _RELEASE_MANIFEST["public_src_files"]
+    if p != "src/bootstrap.py"
 ]
+_private_src_mods = [
+    os.path.splitext(os.path.basename(p))[0]
+    for p in _RELEASE_MANIFEST["private_forbidden_paths"]
+    if p.startswith("src/") and p.endswith(".py")
+]
+_extra_excludes = list(_RELEASE_MANIFEST.get("spec_extra_excludes") or ["gi", "cairo", "pytest", "unittest"])
+excludes = _public_business_mods + _private_src_mods + _extra_excludes
 
 a = Analysis(
     [os.path.join(SRC_DIR, "bootstrap.py")],

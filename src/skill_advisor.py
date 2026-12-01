@@ -12,11 +12,24 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 from typing import Any, Callable
 
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_SRC_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
+try:
+    import game_constants
+    import hud_badges
+    import screen_capture
+    import storage_io
+except ImportError:  # pragma: no cover
+    from src import game_constants, hud_badges, screen_capture, storage_io
+
+BASE_DIR = storage_io.get_base_dir()
 CATALOG_PATH = os.path.join(BASE_DIR, "data", "skill_catalog.json")
 CHARS_PATH = os.path.join(BASE_DIR, "data", "hoopgirls", "characters.json")
 NOTE_POOL_PATH = os.path.join(BASE_DIR, "data", "note_pool.json")
@@ -40,9 +53,8 @@ RARITY_BASE_SCORE = {
 }
 
 # 实战核心白技/通用技微调权重（仅对已核实技能生效；看破系经 74 场实机回放验证场均触发 ~2.1 次，高于前期加持 ~0.57 次）
+# 注：速度优势/力量优势等单色卡威力技已交由 _evaluate_style_card_fit 按角色流派统一打分，不再无条件加权。
 SKILL_PRACTICAL_BONUS = {
-    "速度优势": 6.0,
-    "力量优势": 6.0,
     "看破擅长": 2.5,
     "看破提升": 2.5,
     "看破增强": 2.5,
@@ -72,17 +84,7 @@ def _load_chars_by_id() -> dict[int, dict[str, Any]]:
     global _CACHED_CHARS_BY_ID
     if _CACHED_CHARS_BY_ID is not None:
         return _CACHED_CHARS_BY_ID
-    chars_by_id: dict[int, dict[str, Any]] = {}
-    if os.path.exists(CHARS_PATH):
-        with open(CHARS_PATH, "r", encoding="utf-8") as f:
-            raw = json.load(f)
-        items = raw.values() if isinstance(raw, dict) else raw
-        for c in items:
-            if isinstance(c, dict) and c.get("id") is not None:
-                try:
-                    chars_by_id[int(c["id"])] = c
-                except (TypeError, ValueError):
-                    pass
+    chars_by_id = game_constants.load_characters_by_id(path=CHARS_PATH)
     _CACHED_CHARS_BY_ID = chars_by_id
     return chars_by_id
 
@@ -102,8 +104,8 @@ def _load_default_note_pool() -> dict[str, Any]:
                     _CACHED_NOTE_POOL = json.load(f)
                     _CACHED_NOTE_POOL_MTIME = cur_mtime
                     return _CACHED_NOTE_POOL
-            except Exception:
-                pass
+            except Exception as exc:
+                storage_io.log_throttled_error("skill_advisor.load_note_pool", exc, context=NOTE_POOL_PATH)
         elif _CACHED_NOTE_POOL is not None and _CACHED_NOTE_POOL_MTIME == -1.0:
             return _CACHED_NOTE_POOL
         _CACHED_NOTE_POOL = {}
@@ -783,10 +785,19 @@ def _evaluate_offense_fit(
 
     is_combat = skill_mode == "combat"
     is_stance_primary = domain == "stance_zone"
+    # 「站位 + 单色卡」双重限制技（如 千锤百炼/稳步精进：在中距离仅提升技卡威力）在机制上窄于无距离限制的同色卡技（如 技术强势），
+    # 严禁发放全卡色站位技（中投大师/近框舞者/远程部署）的 +14~+16 核心大奖，避免「限制越苛刻分越高」的倒挂；
+    # 站位空转（fit_val < 0.25）时仍完整保留避坑惩罚。
+    is_style_restricted_stance = bool(
+        is_stance_primary and str(entry.get("preferred_style") or "").strip()
+    )
     zone_cn = _STANCE_ZONE_CN.get(stance_zone, "")
     act_cn = _SHOT_ACTION_CN.get(best_act, "")
 
     if fit_val >= 0.75:
+        if is_style_restricted_stance:
+            delta = -1.5 if is_combat else -0.5
+            return "secondary", delta, 0.0, "", 1.0
         offense_fit = "core"
         if is_combat:
             delta = 14.0 + (fit_val - 0.75) * 8.0  # +14.0 ~ +16.0
@@ -796,6 +807,9 @@ def _evaluate_offense_fit(
         return offense_fit, round(delta, 2), 0.0, note, 1.0
 
     if fit_val >= 0.35:
+        if is_style_restricted_stance:
+            delta = -5.0 if is_combat else -2.0
+            return "secondary", delta, 0.0, f"{zone_cn}限距偏窄", 1.0
         offense_fit = "secondary"
         if is_combat:
             delta = 1.5 + (fit_val - 0.35) * 3.0  # +1.5 ~ +2.7
@@ -831,6 +845,39 @@ def _evaluate_offense_fit(
 
 
 _SELF_FORESEE_SKILL_NAMES = frozenset({"看破擅长", "看破提升", "看破增强", "看破精通"})
+_CARD_STYLES = frozenset({"速度", "力量", "技巧"})
+
+
+def _evaluate_style_card_fit(
+    pref_style: str,
+    char_profile: dict[str, Any],
+    skill_mode: str,
+    *,
+    is_offense_only_passive: bool = False,
+) -> tuple[float, str, bool, bool]:
+    """
+    评估「自身单色卡威力/克制增强」技能（preferred_style ∈ {速度, 力量, 技巧}）与角色主卡色流派的契合度。
+    返回: (style_delta, note, prepend_note, is_mismatch)
+    - 79 场本地实机回放实锤：力量型力卡占比 65.3%、技巧型技卡占比 55.5%、核心速度手速卡占比 41%~50%（闪堂速 49.9% vs 技 17.1%）。
+    - 同流派给足正向加分（combat +8.0 / score +4.5）；明确跨色卡给合理折减（combat -6.0 / score -1.5）；
+    - 「非得分手 + 明确跨色」的纯进攻单色被动（如技巧纯组织皆川拿速度强势，实机有效命中仅 ~0.20 次/场），
+      在 combat 实战模式下视同准空转重罚（-26.0 并标 mismatch），使本职白技（如步步为营 1.32 次/场）稳压之；
+      score 评分模式仍保留金卡冲总评；「全能 / 球商」等非三原色标签角色不触发跨色误扣。
+    """
+    if not pref_style or pref_style not in _CARD_STYLES or not char_profile.get("known_char"):
+        return 0.0, "", False, False
+    char_style = str(char_profile.get("style") or "").strip()
+    is_combat = skill_mode == "combat"
+    if char_style == pref_style:
+        return (8.0 if is_combat else 4.5), f"契合{pref_style}流", False, False
+    if char_style in _CARD_STYLES:
+        if is_combat:
+            char_roles = char_profile.get("roles") or set()
+            if is_offense_only_passive and ("得分手" not in char_roles):
+                return -26.0, f"跨色准空转[{pref_style}卡]", True, True
+            return -6.0, f"跨色[{pref_style}卡]", True, False
+        return -1.5, "", False, False
+    return 0.0, "", False, False
 
 
 def _evaluate_defense_action_fit(
@@ -1014,9 +1061,22 @@ def _score_single_card(
             synergy_bonus += pos_add
             if pos_add >= 3.0:
                 parts.append("位置额外加成")
-        if pref_style and char_profile.get("style") == pref_style:
-            synergy_bonus += 3.5
-            parts.append(f"契合{pref_style}流")
+        is_offense_only_style_passive = (not is_action_card) and (pref_roles == ["得分手"])
+        style_delta, style_note, prepend_style_note, style_mismatch = _evaluate_style_card_fit(
+            pref_style,
+            char_profile,
+            mode,
+            is_offense_only_passive=is_offense_only_style_passive,
+        )
+        if style_delta != 0.0:
+            synergy_bonus += style_delta
+        if style_mismatch and offense_fit != "mismatch":
+            offense_fit = "mismatch"
+        if style_note:
+            if prepend_style_note:
+                parts.insert(0, style_note)
+            else:
+                parts.append(style_note)
 
         rec_attrs = set(char_profile.get("recommend_attrs") or ())
         missed_primary_action_attr = False
@@ -1274,28 +1334,22 @@ def _persist_learned_skills(new_entries: dict[str, dict[str, Any]]) -> dict[int,
         catalog["updated_at"] = _now_iso()
         catalog["skills"] = dict(sorted(skills_map.items(), key=lambda kv: int(kv[0])))
 
-        os.makedirs(os.path.dirname(CATALOG_PATH), exist_ok=True)
-        tmp_path = f"{CATALOG_PATH}.tmp.{os.getpid()}"
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(catalog, f, ensure_ascii=False, indent=2)
-        os.replace(tmp_path, CATALOG_PATH)
+        storage_io.atomic_write_json(CATALOG_PATH, catalog, indent=2, ensure_ascii=False)
         _CACHED_CATALOG = catalog
         _CACHED_CATALOG_MTIME = os.path.getmtime(CATALOG_PATH)
     return written
 
 
 def _resolve_capture_display(display: str | None = None) -> str:
-    """解析截图使用的 DISPLAY：显式参数 > live_coach.query_game_window_display_and_xid() > 环境变量 DISPLAY。"""
+    """解析截图使用的 DISPLAY：显式参数 > screen_capture.query_game_window_display_and_xid() > 环境变量 DISPLAY。"""
     if display:
         return str(display)
     try:
-        import live_coach as _lc
-
-        disp, _ = _lc.query_game_window_display_and_xid()
+        disp, _ = screen_capture.query_game_window_display_and_xid()
         if disp:
             return str(disp)
-    except Exception:
-        pass
+    except Exception as exc:
+        storage_io.log_throttled_error("skill_advisor.resolve_display", exc)
     return str(os.environ.get("DISPLAY") or "").strip()
 
 
@@ -1383,10 +1437,10 @@ def _probe_and_learn_sync(
         if learned_map and on_learned_cb is not None:
             try:
                 on_learned_cb(learned_map)
-            except Exception:
-                pass
-    except Exception:
-        pass
+            except Exception as exc:
+                storage_io.log_throttled_error("skill_advisor.on_learned_cb", exc)
+    except Exception as exc:
+        storage_io.log_throttled_error("skill_advisor.probe_and_learn", exc, context=f"wid={wid}")
     finally:
         with _INFLIGHT_LOCK:
             _IS_LEARNING = False
@@ -1438,3 +1492,6 @@ def learn_unknown_skills_from_window_async(
     )
     t.start()
     return True
+
+
+hud_badges.register_hud_badge_callbacks(get_char_role_tags_fn=get_char_role_tags)

@@ -33,7 +33,8 @@ import zipfile
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC_DIR = os.path.join(ROOT_DIR, "src")
 SCRIPTS_DIR = os.path.join(ROOT_DIR, "scripts")
-for p in (SRC_DIR, SCRIPTS_DIR):
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+for p in (SRC_DIR, SCRIPTS_DIR, TESTS_DIR):
     if p not in sys.path:
         sys.path.insert(0, p)
 
@@ -49,6 +50,7 @@ try:
     import export_public_repo  # noqa: E402
 except ImportError:
     export_public_repo = None  # 公开仓内不含私有导出脚本
+from helpers import http_json_request as _http_json  # noqa: E402
 import issue_reporter as ir  # noqa: E402
 import local_ocr  # noqa: E402
 from log_mirror import LiveLogMirror  # noqa: E402
@@ -213,21 +215,6 @@ def _build_synthetic_note_bag_b64(cards: list[dict], width: int = 1920, height: 
     buf = io.BytesIO()
     canvas.save(buf, format="PNG")
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
-
-
-def _http_json(url: str, method: str = "GET", payload: dict | None = None) -> tuple[int, dict]:
-    data = None
-    headers = {"Accept": "application/json"}
-    if payload is not None:
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        headers["Content-Type"] = "application/json; charset=utf-8"
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return int(resp.status), json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as err:
-        raw = err.read().decode("utf-8", errors="replace")
-        return int(err.code), json.loads(raw) if raw.strip() else {}
 
 
 class TestP1BCP2Integration(unittest.TestCase):
@@ -610,7 +597,7 @@ class TestP1BCP2Integration(unittest.TestCase):
                 self.assertEqual(code_cfg, 200)
                 self.assertTrue(cfg_res["ok"])
                 gen_pass = cfg_res.get("generated_passphrase", "")
-                self.assertRegex(gen_pass, r"^.+-.+-\d{4}$")
+                self.assertRegex(gen_pass, r"^.+-.+-[2-9A-HJ-KM-NP-Z]{6}$")
 
                 # 5. 再次 GET /api/cloud-sync/status：绝对不可泄露明文口令！
                 code_st2, st1 = _http_json(f"{base_url}/api/cloud-sync/status")
@@ -730,12 +717,15 @@ class TestP1BCP2Integration(unittest.TestCase):
             if export_public_repo is not None:
                 self.assertIn(mod, export_public_repo.PUBLIC_SRC_FILES)
         if export_public_repo is not None:
+            public_files = set(export_public_repo.PUBLIC_STATIC_FILES) | set(
+                getattr(export_public_repo, "PUBLIC_TESTS", ())
+            )
             for tfile in (
                 "tests/test_note_visual_scanner.py",
                 "tests/test_cloud_sync.py",
                 "tests/test_integration_p1bc_p2.py",
             ):
-                self.assertIn(tfile, export_public_repo.PUBLIC_STATIC_FILES)
+                self.assertIn(tfile, public_files)
             self.assertIn("config/cloud_sync.json", export_public_repo.FORBIDDEN_PATHS)
 
     def test_dashboard_live_scan_start_status_stop_endpoints(self) -> None:

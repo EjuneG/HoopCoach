@@ -9,12 +9,7 @@ CREATE TABLE IF NOT EXISTS app_daily_visitors (
   PRIMARY KEY (day, visitor_hash)
 );
 
-CREATE TABLE IF NOT EXISTS app_daily_summary (
-  day TEXT NOT NULL,
-  version TEXT NOT NULL,
-  checks INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (day, version)
-);
+-- 注：app_daily_summary 已合并由 app_daily_visitors 聚合统计，不再单独冗余写入。
 
 CREATE TABLE IF NOT EXISTS site_daily_visitors (
   day TEXT NOT NULL,

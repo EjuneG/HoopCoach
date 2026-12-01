@@ -29,53 +29,22 @@ import unittest
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC_DIR = os.path.join(ROOT_DIR, "src")
-if SRC_DIR not in sys.path:
-    sys.path.insert(0, SRC_DIR)
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+for _p in (SRC_DIR, TESTS_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import analyzer
 import bootstrap
 import dashboard_server
 import equipment_advisor as ea
+from helpers import DummyHUD as _DummyHUD, DummyVar as _DummyVar, FakeTk
 import issue_reporter
 import live_coach as lc
 import note_advisor as na
 import platform_compat as pc
 import updater
 import win_launcher
-
-
-class _DummyVar:
-    def __init__(self, value="") -> None:
-        self._val = value
-
-    def get(self):
-        return self._val
-
-    def set(self, val) -> None:
-        self._val = val
-
-
-class _DummyHUD:
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, tuple]] = []
-
-    def render_note_selection(self, adv, scan_badge="", scan_status_line="") -> None:
-        self.calls.append(("render_note_selection", (adv, scan_badge, scan_status_line)))
-
-    def render_skill_choice(self, state, evals) -> None:
-        self.calls.append(("render_skill_choice", (state, evals)))
-
-    def render_story_choice(self, state, adv) -> None:
-        self.calls.append(("render_story_choice", (state, adv)))
-
-    def render_weekend_advice(self, state, wk) -> None:
-        self.calls.append(("render_weekend_advice", (state, wk)))
-
-    def render_turn(self, state, scored, shop_tip="") -> None:
-        self.calls.append(("render_turn", (state, scored, shop_tip)))
-
-    def refresh_scene_overlay(self, state) -> None:
-        self.calls.append(("refresh_scene_overlay", (state,)))
 
 
 def _make_sample_train_cmds() -> list[dict]:
@@ -437,23 +406,18 @@ class TestWinLauncherReadiness(unittest.TestCase):
         except ImportError:
             return
 
-        captured = {}
-
-        class _FakeTk:
-            @staticmethod
-            def PhotoImage(data=None):
-                captured["data"] = data
-                return ("fake-photo", len(data or ""))
+        fake_tk = FakeTk()
 
         img = Image.new("RGBA", (8, 8), (255, 81, 38, 255))
         orig_tk = win_launcher.tk
         orig_imagetk = sys.modules.get("PIL.ImageTk")
-        win_launcher.tk = _FakeTk
+        win_launcher.tk = fake_tk
         sys.modules["PIL.ImageTk"] = None  # type: ignore[assignment]
         try:
             photo = win_launcher._pil_to_tk_photo(img)
             self.assertIsNotNone(photo)
-            self.assertTrue(isinstance(captured.get("data"), str) and len(captured["data"]) > 20)
+            captured_data = fake_tk.captured.get("data")
+            self.assertTrue(isinstance(captured_data, str) and len(captured_data) > 20)
         finally:
             win_launcher.tk = orig_tk
             if orig_imagetk is None:

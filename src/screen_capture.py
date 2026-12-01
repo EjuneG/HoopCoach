@@ -22,6 +22,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from typing import Optional
 
@@ -36,6 +37,7 @@ if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 from hud_badges import compute_game_content_box
+from visual_primitives import img_pixels
 
 IS_WINDOWS = sys.platform == "win32"
 if IS_WINDOWS:
@@ -75,20 +77,12 @@ _LINUX_WID_CACHE: tuple[float, Optional[str]] = (0.0, None)
 _LINUX_WID_CACHE_TTL_SEC = 4.0
 
 
-def _img_pixels(img):
-    """兼容 Pillow 12~14+ 的扁平像素读取，避免 getdata() 废弃警告。"""
-    fn = getattr(img, "get_flattened_data", None)
-    if callable(fn):
-        return list(fn())
-    return list(img.getdata())
-
-
 def _is_mostly_black(img) -> bool:
     """快速抽样检测抓屏图像是否全黑（如部分 DX11/独占全屏下 PrintWindow 失效）。"""
     if img is None:
         return True
     small = img.convert("RGB").resize((24, 14))
-    pxs = _img_pixels(small)
+    pxs = img_pixels(small)
     if not pxs:
         return True
     non_black = sum(1 for (r, g, b) in pxs if (r + g + b) > 18)
@@ -230,12 +224,55 @@ def load_image_from_base64(data_str: str):
     return normalize_game_frame(im)
 
 
-def _find_windows_game_hwnd() -> Optional[int]:
-    """Windows 下查找《篮球少女》顶层可见游戏窗口句柄（纯只读 EnumWindows）。"""
+_WIN_HWND_CACHE_LOCK = threading.Lock()
+_WIN_HWND_CACHE_TTL_SEC = 3.0
+_WIN_HWND_CACHE: dict[str, object] = {"hwnd": None, "ts": 0.0}
+
+
+def invalidate_windows_hwnd_cache() -> None:
+    """清空 Windows 游戏窗口 HWND 缓存（窗口重建/抓取失败时立即回退全系统枚举）。"""
+    with _WIN_HWND_CACHE_LOCK:
+        _WIN_HWND_CACHE["hwnd"] = None
+        _WIN_HWND_CACHE["ts"] = 0.0
+
+
+def _is_windows_hwnd_valid(hwnd: int, user32=None) -> bool:
+    """校验缓存的 Windows HWND 是否仍存活、可见、未最小化且具备有效客户区尺寸。"""
+    if not hwnd:
+        return False
+    try:
+        u32 = user32 if user32 is not None else ctypes.windll.user32
+        if hasattr(u32, "IsWindow") and not u32.IsWindow(hwnd):
+            return False
+        if not u32.IsWindowVisible(hwnd) or u32.IsIconic(hwnd):
+            return False
+        if hasattr(ctypes, "wintypes") and hasattr(ctypes.wintypes, "RECT") and hasattr(u32, "GetClientRect"):
+            rect = ctypes.wintypes.RECT()
+            if u32.GetClientRect(hwnd, ctypes.byref(rect)):
+                area = max(0, rect.right - rect.left) * max(0, rect.bottom - rect.top)
+                if area < 640 * 360:
+                    return False
+        return True
+    except Exception:
+        return False
+
+
+def _find_windows_game_hwnd(*, use_cache: bool = True, cache_ttl_sec: float = _WIN_HWND_CACHE_TTL_SEC) -> Optional[int]:
+    """Windows 下查找《篮球少女》顶层可见游戏窗口句柄（带短 TTL 有效性缓存，失效回退纯只读 EnumWindows）。"""
     if not IS_WINDOWS:
         return None
     try:
         user32 = ctypes.windll.user32
+        now = time.monotonic()
+        if use_cache and cache_ttl_sec > 0:
+            with _WIN_HWND_CACHE_LOCK:
+                cached_hwnd = _WIN_HWND_CACHE.get("hwnd")
+                cached_ts = float(_WIN_HWND_CACHE.get("ts") or 0.0)
+            if cached_hwnd and (now - cached_ts) < cache_ttl_sec:
+                if _is_windows_hwnd_valid(int(cached_hwnd), user32=user32):
+                    return int(cached_hwnd)
+                invalidate_windows_hwnd_cache()
+
         own_pid = os.getpid()
         found: list[tuple[int, int, int]] = []
 
@@ -268,9 +305,14 @@ def _find_windows_game_hwnd() -> Optional[int]:
 
         user32.EnumWindows(_enum_cb, 0)
         if not found:
+            invalidate_windows_hwnd_cache()
             return None
         found.sort(reverse=True)
-        return found[0][2]
+        chosen = found[0][2]
+        with _WIN_HWND_CACHE_LOCK:
+            _WIN_HWND_CACHE["hwnd"] = chosen
+            _WIN_HWND_CACHE["ts"] = time.monotonic()
+        return chosen
     except Exception:
         return None
 
@@ -512,6 +554,14 @@ def capture_game_frame(hwnd: Optional[int] = None):
         raw = _capture_windows_hwnd_printwindow(target)
         if raw is None:
             raw = _capture_windows_hwnd_imagegrab(target)
+        if raw is None and hwnd is None:
+            # 若命中了旧缓存 HWND 导致抓帧失败，立即失效缓存并重查一次
+            invalidate_windows_hwnd_cache()
+            fresh_target = _find_windows_game_hwnd(use_cache=False)
+            if fresh_target and fresh_target != target:
+                raw = _capture_windows_hwnd_printwindow(fresh_target)
+                if raw is None:
+                    raw = _capture_windows_hwnd_imagegrab(fresh_target)
         if raw is None:
             return None
         return normalize_game_frame(raw)
@@ -520,3 +570,50 @@ def capture_game_frame(hwnd: Optional[int] = None):
     if raw is None:
         return None
     return normalize_game_frame(raw)
+
+
+def query_game_window_display_and_xid() -> tuple[str, str]:
+    """通过 xwininfo 只读获取当前可见游戏窗口 (display, XID)，优先自动适配独立 Xwayland 沙盒（如 :20）。"""
+    displays: list[str] = []
+    env_disp = (os.environ.get("LQSN_DISPLAY") or "").strip()
+    if env_disp:
+        displays.append(env_disp if env_disp.startswith(":") else f":{env_disp}")
+    sandbox_nums: list[int] = []
+    try:
+        for entry in os.listdir("/tmp/.X11-unix"):
+            if entry.startswith("X") and entry[1:].isdigit():
+                num = int(entry[1:])
+                if num not in (0, 1):
+                    sandbox_nums.append(num)
+    except Exception:
+        pass
+    for num in sorted(sandbox_nums):
+        d = f":{num}"
+        if d not in displays:
+            displays.append(d)
+    for d in (os.environ.get("DISPLAY") or ":1", ":1", ":0"):
+        if d and d not in displays:
+            displays.append(d)
+
+    for disp in displays:
+        try:
+            out = subprocess.check_output(
+                ["env", f"DISPLAY={disp}", "xwininfo", "-name", "篮球少女：飞跃巅峰"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=0.25,
+            )
+            if "IsViewable" not in out:
+                continue
+            m = re.search(r"Window id:\s+(0x[0-9a-fA-F]+|\d+)", out)
+            if m:
+                return disp, m.group(1)
+        except Exception:
+            continue
+    return "", ""
+
+
+def query_game_window_xid() -> str:
+    """通过 xwininfo 只读获取当前可见游戏窗口 XID（供选技能视觉自学习小图抓取使用）。"""
+    _, wid = query_game_window_display_and_xid()
+    return wid

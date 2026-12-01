@@ -1,0 +1,1148 @@
+#!/usr/bin/env python3
+"""
+coach_catalogs.py — 育成静态配表、设施常数、事件/商店/扭蛋/街机目录与 HUD 配置管理。
+单向分层 L3a：仅依赖标准库、storage_io、game_constants、platform_compat 与 hud_badges。
+严禁在模块导入阶段调用 resolve_game_dirs(interactive_on_missing=True) 触发弹窗。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+from typing import Optional
+
+import game_constants
+import storage_io
+from hud_badges import (
+    DEFAULT_HUD_ANCHORS,
+    load_ui_anchor_coords as shared_load_ui_anchor_coords,
+)
+from platform_compat import (
+    BASE_DIR,
+    IS_WINDOWS,
+    resolve_game_dirs,
+)
+
+# 仅执行非交互静态/注册表默认探测，彻底杜绝导入期弹窗副作用
+_, LOG_DIR = resolve_game_dirs(interactive_on_missing=False)
+STRATEGY_DIR = os.path.join(BASE_DIR, "strategies")
+CONFIG_DIR = os.path.join(BASE_DIR, "config")
+COORDS_FILE = os.path.join(CONFIG_DIR, "button_coords.json")
+HUD_CONFIG_FILE = os.path.join(CONFIG_DIR, "hud_config.json")
+EVENTS_FILE = os.path.join(BASE_DIR, "data", "event_choices.json")
+CHAR_DB_FILE = os.path.join(BASE_DIR, "data", "hoopgirls", "characters.json")
+HUD_PID_FILE = os.path.join(tempfile.gettempdir(), "lqsn_hud.pid")
+HUD_FALLBACK_LOG = os.path.join(tempfile.gettempdir(), "lqsn_hud.log")
+
+_FACADE_BRIDGE = None
+_DEFAULT_HUD_CONFIG_FILE = HUD_CONFIG_FILE
+_DEFAULT_CONFIG_DIR = CONFIG_DIR
+_DEFAULT_LOG_DIR = LOG_DIR
+_DEFAULT_EVENTS_FILE = EVENTS_FILE
+
+
+def register_facade_config_bridge(facade_module) -> None:
+    """供 live_coach 薄门面注册自身模块引用，使旧测试对 live_coach.HUD_CONFIG_FILE 等变量的 monkeypatch 100% 透明生效。"""
+    global _FACADE_BRIDGE
+    _FACADE_BRIDGE = facade_module
+
+
+def get_effective_hud_config_file() -> str:
+    bridge = _FACADE_BRIDGE
+    if bridge is not None:
+        val = getattr(bridge, "HUD_CONFIG_FILE", _DEFAULT_HUD_CONFIG_FILE)
+        if val != _DEFAULT_HUD_CONFIG_FILE:
+            return val
+        cfg_dir = getattr(bridge, "CONFIG_DIR", _DEFAULT_CONFIG_DIR)
+        if cfg_dir != _DEFAULT_CONFIG_DIR:
+            return os.path.join(cfg_dir, "hud_config.json")
+    return HUD_CONFIG_FILE
+
+
+def get_effective_events_file() -> str:
+    bridge = _FACADE_BRIDGE
+    if bridge is not None:
+        val = getattr(bridge, "EVENTS_FILE", _DEFAULT_EVENTS_FILE)
+        if val != _DEFAULT_EVENTS_FILE:
+            return val
+    return EVENTS_FILE
+
+
+def get_effective_log_dir(interactive_on_missing: bool = False) -> str:
+    global LOG_DIR
+    bridge = _FACADE_BRIDGE
+    if bridge is not None:
+        val = getattr(bridge, "LOG_DIR", _DEFAULT_LOG_DIR)
+        if val != _DEFAULT_LOG_DIR:
+            return val
+    if LOG_DIR and os.path.isdir(LOG_DIR):
+        return LOG_DIR
+    if interactive_on_missing:
+        _, resolved = resolve_game_dirs(interactive_on_missing=True)
+        if resolved:
+            LOG_DIR = resolved
+            if bridge is not None and getattr(bridge, "LOG_DIR", _DEFAULT_LOG_DIR) == _DEFAULT_LOG_DIR:
+                setattr(bridge, "LOG_DIR", resolved)
+            return resolved
+    return LOG_DIR
+
+
+class _SafeOutputStream:
+    """防止后台守护化或关闭 Kitty 终端后 stdout/stderr 触发 EIO/BrokenPipeError 导致进程退出。"""
+
+    def __init__(self, primary, fallback_path: str = HUD_FALLBACK_LOG):
+        self._primary = primary
+        self._fallback_path = fallback_path
+        self._fallback_fp = None
+
+    def _open_fallback(self):
+        if self._fallback_fp is None:
+            try:
+                self._fallback_fp = open(self._fallback_path, "a", encoding="utf-8", buffering=1)
+            except Exception:
+                self._fallback_fp = False
+        return self._fallback_fp if self._fallback_fp else None
+
+    def write(self, s):
+        if self._primary is not None:
+            try:
+                return self._primary.write(s)
+            except (BrokenPipeError, OSError):
+                self._primary = None
+        fb = self._open_fallback()
+        if fb is not None:
+            try:
+                return fb.write(s)
+            except Exception:
+                pass
+        return len(s) if isinstance(s, str) else 0
+
+    def flush(self):
+        if self._primary is not None:
+            try:
+                self._primary.flush()
+                return
+            except (BrokenPipeError, OSError):
+                self._primary = None
+        fb = self._open_fallback()
+        if fb is not None:
+            try:
+                fb.flush()
+            except Exception:
+                pass
+
+    def __getattr__(self, name):
+        return getattr(self._primary, name)
+
+
+def _load_character_db() -> dict:
+    return game_constants.load_characters_by_id(path=CHAR_DB_FILE)
+
+
+CHARACTER_DB = _load_character_db()
+
+
+STAT_NAMES = dict(game_constants.STAT_NAMES)
+
+
+TRAIN_NAMES = {
+    0: "💤休息",
+    1: "1号·投射",
+    2: "2号·弹跳",
+    3: "3号·防守",
+    4: "4号·体能",
+    5: "5号·运控",
+    6: "6号·意识",
+}
+
+
+# 精选高频球星卡/剧情事件精确选项说明（结合历史日志 effect_id 与实机文本）
+KNOWN_EVENT_NOTES = {
+    "100050": {
+        "name": "免费会员",
+        "options": {
+            "1": "左【课余进行力量训练】👉 ⚡精力 +10",
+            "2": "右【学习力量训练知识】👉 💚获得体能(104) +15~20",
+        },
+    },
+    "400105": {
+        "name": "理事长的神秘理疗",
+        "options": {
+            "1": "选项1 👉 ⚡精力 +10（100%稳健回体）",
+            "2": "选项2 👉 🎲约50%随机1项属性+30 / 50%失败⚡精力-10",
+            "3": "选项3 👉 🎲约50%随机1项属性+31 / 50%失败⚡精力-10",
+        },
+    },
+    "5200093": {
+        "name": "记者来访",
+        "options": {
+            "1": "选项1(左) 👉 常规属性/羁绊",
+            "2": "选项2(右) 👉 投射/弹跳/体能属性加成（历史偏好 26:19）",
+        },
+    },
+}
+
+
+# 商店道具全量字典（基于全量历史日志 cs_buy_edu_item 实测效果、state_id 持续天数与游戏内真实名称归类）
+STORE_ITEM_CATALOG = {
+    # 0金白嫖类
+    1151: {"name": "老板的赠礼", "cat": "free", "ps": 0, "tier": "T0", "desc": "🎁0金白嫖道具(必买)"},
+    1152: {"name": "老板的赠礼+", "cat": "free", "ps": 0, "tier": "T0", "desc": "🎁0金白嫖道具(必买)"},
+    # 体力恢复药水系列（⚠️ 实测铁律：1161/1162/1163 怪味饮料为 50% 概率赌狗药，成功回 +30/+60/+90 体，失败 +0 体！
+    # 1001~1003/1141~1142/1201~1202 为 100% 必回体，其中 1201/1202 苦味饮料实测会倒扣属性，1141/1142 酸奶附带属性加成）
+    1161: {"name": "怪味饮料", "cat": "stamina", "ps": 15, "max_ps": 30, "is_gamble": True, "tier": "T2", "desc": "🎲50%概率+30体/50%+0(期望+15体，20~25金赌狗饮)"},
+    1162: {"name": "怪味饮料+", "cat": "stamina", "ps": 30, "max_ps": 60, "is_gamble": True, "tier": "T1", "desc": "🎲50%概率+60体/50%+0(期望+30体，35~40金赌狗饮)"},
+    1163: {"name": "怪味饮料++", "cat": "stamina", "ps": 45, "max_ps": 90, "is_gamble": True, "tier": "T1", "desc": "🎲50%概率+90体/50%+0(期望+45体，45~50金赌狗饮)"},
+    1201: {"name": "苦味饮料", "cat": "stamina", "ps": 80, "stat_delta": -10, "tier": "T1", "desc": "⚡精力+80但扣属性(55~60金高回体大药)"},
+    1202: {"name": "苦味饮料+", "cat": "stamina", "ps": 100, "stat_delta": -15, "tier": "T1", "desc": "⚡精力+100但扣属性(90~100金满体大药)"},
+    1001: {"name": "精力饮料", "cat": "stamina", "ps": 20, "tier": "T1", "desc": "⚡精力+20/瓶(25~30金)"},
+    1002: {"name": "精力饮料+", "cat": "stamina", "ps": 45, "tier": "T1", "desc": "⚡精力+45(45~50金)"},
+    1003: {"name": "精力饮料++", "cat": "stamina", "ps": 70, "tier": "T1", "desc": "⚡精力+70(65~70金)"},
+    1141: {"name": "酸奶", "cat": "stamina", "ps": 60, "stat_delta": 10, "tier": "T1", "desc": "⚡精力+60+属性(95~100金)"},
+    1142: {"name": "酸奶+", "cat": "stamina", "ps": 100, "stat_delta": 20, "tier": "T1", "desc": "⚡精力+100+属性(125~130金)"},
+    # 支援卡/器材熟练度提升系列（实测仅增加全体未满器材 trammel，不会重洗当前回合合训站位）
+    1113: {"name": "器材手册", "cat": "bond", "trammel_gain": 5, "ps": 0, "tier": "T2", "desc": "🔧全器材熟练度+5(75~80金，非多卡卡线省训勿买)"},
+    1111: {"name": "器材手册+", "cat": "bond", "trammel_gain": 10, "ps": 0, "tier": "T1", "desc": "🔧全器材熟练度+10(95~100金)"},
+    1112: {"name": "器材手册++", "cat": "bond", "trammel_gain": 15, "ps": 0, "tier": "T1", "desc": "🔧全器材熟练度+15(105~110金)"},
+    # 队友全属性提升系列（大师课程：所有队友全属性 +5 / +10 / +20）
+    1171: {"name": "大师课程", "cat": "teammate", "ps": 0, "tier": "T2", "desc": "👥所有队友全属性+5(60金)"},
+    1172: {"name": "大师课程+", "cat": "teammate", "ps": 0, "tier": "T2", "desc": "👥所有队友全属性+10(100金)"},
+    1173: {"name": "大师课程++", "cat": "teammate", "ps": 0, "tier": "T2", "desc": "👥所有队友全属性+20(130金)"},
+    # 持续回合增益 Buff 系列（注意：N天按自然日含周末/比赛日倒计时，周二/周三买吃满训练，周五/周末买会空转浪费！）
+    21010: {
+        "name": "同心护符",
+        "cat": "buff",
+        "subcat": "teammate_emoji",
+        "state_id": 420,
+        "days": 5,
+        "ps": 0,
+        "tier": "T0",
+        "desc": "🧧5天内全队友训练表情+5%加成(100金，周二/三买吃满3~4训)",
+    },
+    20010: {
+        "name": "训练教学",
+        "cat": "buff",
+        "subcat": "equip_boost_ps",
+        "state_id": 337,
+        "crit_bonus_pct": 40,
+        "days": 3,
+        "ps": 0,
+        "tier": "T0",
+        "desc": "💿3天内器材/彩圈训练加成+40%·耗体+10%(95~100金)",
+    },
+    20020: {
+        "name": "训练教学+",
+        "cat": "buff",
+        "subcat": "equip_boost_ps",
+        "state_id": 337,
+        "crit_bonus_pct": 40,
+        "days": 4,
+        "ps": 0,
+        "tier": "T0",
+        "desc": "💿4天内器材/彩圈训练加成+40%·耗体+10%(115~120金)",
+    },
+    1181: {
+        "name": "器材指导书",
+        "cat": "buff",
+        "subcat": "equip_boost_free",
+        "state_id": 301,
+        "crit_bonus_pct": 20,
+        "days": 3,
+        "ps": 0,
+        "tier": "T1",
+        "desc": "📘3天内器材暴击加成+20%·不加耗体(100金)",
+    },
+    1182: {
+        "name": "器材指导书+",
+        "cat": "buff",
+        "subcat": "equip_boost_free",
+        "state_id": 302,
+        "crit_bonus_pct": 30,
+        "days": 4,
+        "ps": 0,
+        "tier": "T1",
+        "desc": "📘4天内器材暴击加成+30%·不加耗体(130金)",
+    },
+    1191: {
+        "name": "特训牛奶",
+        "cat": "buff",
+        "subcat": "ps_discount",
+        "state_id": 303,
+        "discount_pct": 40,
+        "days": 3,
+        "ps": 0,
+        "tier": "T0",
+        "desc": "🔥3天内训练耗体减免40%(50金，3训省~27体)",
+    },
+    1192: {
+        "name": "特训牛奶+",
+        "cat": "buff",
+        "subcat": "ps_discount",
+        "state_id": 304,
+        "discount_pct": 60,
+        "days": 4,
+        "ps": 0,
+        "tier": "T0",
+        "desc": "🔥4天内训练耗体减免60%(60金，4训省~54体)",
+    },
+    1131: {
+        "name": "神之庇佑",
+        "cat": "buff",
+        "subcat": "zero_fail",
+        "state_id": 205,
+        "days": 2,
+        "ps": 0,
+        "tier": "T1",
+        "desc": "🔰2天内训练失败率锁0%(65~70金，仅低体强点大彩圈时买)",
+    },
+    1132: {
+        "name": "神之庇佑+",
+        "cat": "buff",
+        "subcat": "zero_fail",
+        "state_id": 205,
+        "days": 3,
+        "ps": 0,
+        "tier": "T1",
+        "desc": "🔰3天内训练失败率锁0%(95~100金，仅低体强点大彩圈时买)",
+    },
+    1133: {
+        "name": "神之庇佑++",
+        "cat": "buff",
+        "subcat": "zero_fail",
+        "state_id": 205,
+        "days": 4,
+        "ps": 0,
+        "tier": "T1",
+        "desc": "🔰4天内训练失败率锁0%(120金，仅低体强点大彩圈时买)",
+    },
+    1121: {"name": "大乐透", "cat": "gold", "ps": 0, "tier": "T2", "desc": "💰随机开出金币(55~60金)"},
+    # 训练设施直升书系列
+    13010: {"name": "1号投射设施书I", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 1, "desc": "📈1号投射训练等级+1"},
+    13020: {"name": "1号投射设施书II", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 1, "desc": "📈1号投射训练等级+2"},
+    14010: {"name": "2号弹跳设施书I", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 2, "desc": "📈2号弹跳训练等级+1"},
+    14020: {"name": "2号弹跳设施书II", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 2, "desc": "📈2号弹跳训练等级+2"},
+    15010: {"name": "3号防守设施书I", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 3, "desc": "📈3号防守训练等级+1"},
+    15020: {"name": "3号防守设施书II", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 3, "desc": "📈3号防守训练等级+2"},
+    16010: {"name": "4号体能设施书I", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 4, "desc": "📈4号体能训练等级+1"},
+    16020: {"name": "4号体能设施书II", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 4, "desc": "📈4号体能训练等级+2"},
+    17010: {"name": "5号运控设施书I", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 5, "desc": "📈5号运控训练等级+1"},
+    17020: {"name": "5号运控设施书II", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 5, "desc": "📈5号运控训练等级+2"},
+    18010: {"name": "6号意识设施书I", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 6, "desc": "📈6号意识训练等级+1"},
+    18020: {"name": "6号意识设施书II", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 6, "desc": "📈6号意识训练等级+2"},
+    # 六维属性直加秘籍与特调饮料系列（基础值均为 <1200 时的面板原值；单维 >=1200 时触发 is_property_discount 折半 //2，触及 property_max_tbl 硬截断归零）
+    1021: {"name": "全能饮料", "cat": "stat", "mode": "all_6", "stat": 0, "per_stat": 3, "gain": 18, "tier": "T1", "desc": "🍹全属性+3(六维共+18, 70金)"},
+    1022: {"name": "全能饮料+", "cat": "stat", "mode": "all_6", "stat": 0, "per_stat": 6, "gain": 36, "tier": "T1", "desc": "🍹全属性+6(六维共+36, 110金)"},
+    1023: {"name": "全能饮料++", "cat": "stat", "mode": "all_6", "stat": 0, "per_stat": 10, "gain": 60, "tier": "T1", "desc": "🍹全属性+10(六维共+60, 150金)"},
+    1031: {"name": "双维特调饮", "cat": "stat", "mode": "rec_2", "stat": 0, "per_stat": 10, "gain": 20, "tier": "T1", "desc": "🍹双属性各+10(共+20, 60金)"},
+    1032: {"name": "双维特调饮+", "cat": "stat", "mode": "rec_2", "stat": 0, "per_stat": 20, "gain": 40, "tier": "T1", "desc": "🍹双属性各+20(共+40, 100金)"},
+    1033: {"name": "双维特调饮++", "cat": "stat", "mode": "rec_2", "stat": 0, "per_stat": 30, "gain": 60, "tier": "T1", "desc": "🍹双属性各+30(共+60, 130金)"},
+    1041: {"name": "随机属性饮", "cat": "stat", "mode": "rand_1", "stat": 0, "gain": 10, "tier": "T2", "desc": "✨随机1个属性+10(30金)"},
+    1042: {"name": "随机属性饮+", "cat": "stat", "mode": "rand_1", "stat": 0, "gain": 20, "tier": "T2", "desc": "✨随机1个属性+20(50金)"},
+    1043: {"name": "随机属性饮++", "cat": "stat", "mode": "rand_1", "stat": 0, "gain": 30, "tier": "T2", "desc": "✨随机1个属性+30(60金)"},
+    12031: {"name": "特调专属饮料", "cat": "stat", "mode": "rec_1", "stat": 0, "gain": 20, "tier": "T1", "desc": "🍹随机1个推荐属性+20(60金)"},
+    12032: {"name": "特调专属饮料+", "cat": "stat", "mode": "rec_1", "stat": 0, "gain": 40, "tier": "T1", "desc": "🍹随机1个推荐属性+40(100金)"},
+    12033: {"name": "特调专属饮料++", "cat": "stat", "mode": "rec_1", "stat": 0, "gain": 60, "tier": "T1", "desc": "🍹随机1个推荐属性+60(130金)"},
+    13031: {"name": "专属双维饮料", "cat": "stat", "mode": "rec_2", "stat": 0, "per_stat": 10, "gain": 20, "tier": "T1", "desc": "🍹2个推荐属性各+10(共+20, 60金)"},
+    13032: {"name": "专属双维饮料+", "cat": "stat", "mode": "rec_2", "stat": 0, "per_stat": 20, "gain": 40, "tier": "T1", "desc": "🍹2个推荐属性各+20(共+40, 100金)"},
+    13033: {"name": "专属双维饮料++", "cat": "stat", "mode": "rec_2", "stat": 0, "per_stat": 25, "gain": 50, "tier": "T1", "desc": "🍹2个推荐属性各+25(共+50, 130金)"},
+    1051: {"name": "投射秘籍", "cat": "stat", "mode": "single", "stat": 101, "gain": 20, "tier": "T2", "desc": "💪投射+20"},
+    1052: {"name": "投射秘籍+", "cat": "stat", "mode": "single", "stat": 101, "gain": 40, "tier": "T2", "desc": "💪投射+40"},
+    1053: {"name": "投射秘籍++", "cat": "stat", "mode": "single", "stat": 101, "gain": 60, "tier": "T2", "desc": "💪投射+60"},
+    1061: {"name": "弹跳秘籍", "cat": "stat", "mode": "single", "stat": 102, "gain": 20, "tier": "T1", "desc": "💪弹跳+20"},
+    1062: {"name": "弹跳秘籍+", "cat": "stat", "mode": "single", "stat": 102, "gain": 40, "tier": "T1", "desc": "💪弹跳+40"},
+    1063: {"name": "弹跳秘籍++", "cat": "stat", "mode": "single", "stat": 102, "gain": 60, "tier": "T1", "desc": "💪弹跳+60"},
+    1071: {"name": "防守秘籍", "cat": "stat", "mode": "single", "stat": 103, "gain": 20, "tier": "T1", "desc": "💪防守+20"},
+    1072: {"name": "防守秘籍+", "cat": "stat", "mode": "single", "stat": 103, "gain": 40, "tier": "T1", "desc": "💪防守+40"},
+    1073: {"name": "防守秘籍++", "cat": "stat", "mode": "single", "stat": 103, "gain": 60, "tier": "T1", "desc": "💪防守+60"},
+    1081: {"name": "运控秘籍", "cat": "stat", "mode": "single", "stat": 105, "gain": 20, "tier": "T2", "desc": "💪运控+20"},
+    1082: {"name": "运控秘籍+", "cat": "stat", "mode": "single", "stat": 105, "gain": 40, "tier": "T2", "desc": "💪运控+40"},
+    1083: {"name": "运控秘籍++", "cat": "stat", "mode": "single", "stat": 105, "gain": 60, "tier": "T2", "desc": "💪运控+60"},
+    1091: {"name": "体能秘籍", "cat": "stat", "mode": "single", "stat": 104, "gain": 20, "tier": "T1", "desc": "💪体能+20"},
+    1092: {"name": "体能秘籍+", "cat": "stat", "mode": "single", "stat": 104, "gain": 40, "tier": "T1", "desc": "💪体能+40"},
+    1093: {"name": "体能秘籍++", "cat": "stat", "mode": "single", "stat": 104, "gain": 60, "tier": "T1", "desc": "💪体能+60"},
+    1101: {"name": "意识秘籍", "cat": "stat", "mode": "single", "stat": 106, "gain": 20, "tier": "T1", "desc": "💪意识+20"},
+    1102: {"name": "意识秘籍+", "cat": "stat", "mode": "single", "stat": 106, "gain": 40, "tier": "T1", "desc": "💪意识+40"},
+    1103: {"name": "意识秘籍++", "cat": "stat", "mode": "single", "stat": 106, "gain": 60, "tier": "T1", "desc": "💪意识+60"},
+    22010: {"name": "投射小补给", "cat": "stat", "mode": "single", "stat": 101, "gain": 10, "tier": "T2", "desc": "💪投射+10"},
+    22011: {"name": "投射中补给", "cat": "stat", "mode": "single", "stat": 101, "gain": 20, "tier": "T2", "desc": "💪投射+20"},
+    22012: {"name": "投射大补给", "cat": "stat", "mode": "single", "stat": 101, "gain": 30, "tier": "T2", "desc": "💪投射+30"},
+    22020: {"name": "弹跳小补给", "cat": "stat", "mode": "single", "stat": 102, "gain": 10, "tier": "T1", "desc": "💪弹跳+10"},
+    22021: {"name": "弹跳中补给", "cat": "stat", "mode": "single", "stat": 102, "gain": 20, "tier": "T1", "desc": "💪弹跳+20"},
+    22022: {"name": "弹跳大补给", "cat": "stat", "mode": "single", "stat": 102, "gain": 30, "tier": "T1", "desc": "💪弹跳+30"},
+    22030: {"name": "防守小补给", "cat": "stat", "mode": "single", "stat": 103, "gain": 10, "tier": "T1", "desc": "💪防守+10"},
+    22031: {"name": "防守中补给", "cat": "stat", "mode": "single", "stat": 103, "gain": 20, "tier": "T1", "desc": "💪防守+20"},
+    22032: {"name": "防守大补给", "cat": "stat", "mode": "single", "stat": 103, "gain": 30, "tier": "T1", "desc": "💪防守+30"},
+    22040: {"name": "运控小补给", "cat": "stat", "mode": "single", "stat": 105, "gain": 10, "tier": "T2", "desc": "💪运控+10"},
+    22041: {"name": "运控中补给", "cat": "stat", "mode": "single", "stat": 105, "gain": 20, "tier": "T2", "desc": "💪运控+20"},
+    22042: {"name": "运控大补给", "cat": "stat", "mode": "single", "stat": 105, "gain": 30, "tier": "T2", "desc": "💪运控+30"},
+    22050: {"name": "体能小补给", "cat": "stat", "mode": "single", "stat": 104, "gain": 10, "tier": "T1", "desc": "💪体能+10"},
+    22051: {"name": "体能中补给", "cat": "stat", "mode": "single", "stat": 104, "gain": 20, "tier": "T1", "desc": "💪体能+20"},
+    22052: {"name": "体能大补给", "cat": "stat", "mode": "single", "stat": 104, "gain": 30, "tier": "T1", "desc": "💪体能+30"},
+    22060: {"name": "意识小补给", "cat": "stat", "mode": "single", "stat": 106, "gain": 10, "tier": "T1", "desc": "💪意识+10"},
+    22061: {"name": "意识中补给", "cat": "stat", "mode": "single", "stat": 106, "gain": 20, "tier": "T1", "desc": "💪意识+20"},
+    22062: {"name": "意识大补给", "cat": "stat", "mode": "single", "stat": 106, "gain": 30, "tier": "T1", "desc": "💪意识+30"},
+}
+
+
+STAT_NAME_TO_ID = {v: k for k, v in STAT_NAMES.items()}
+
+
+def get_char_rec_stats(state: dict) -> list[int]:
+    """获取当前育成主角的 2 项推荐属性 ID (101..106)，用于计算『特调专属饮料(12031~12033)』与『专属双维饮料(13031~13033)』的真实命中属性。"""
+    mcid = int(state.get("main_char_id", 0) or 0)
+    rec_names = CHARACTER_DB.get(mcid, {}).get("recommend_base_attr", [])
+    rec_ids = [STAT_NAME_TO_ID[nm] for nm in rec_names if nm in STAT_NAME_TO_ID]
+    if len(rec_ids) >= 2:
+        return rec_ids[:2]
+    props = state.get("props", {})
+    prop_max = state.get("prop_max", {})
+    ranked = sorted(range(101, 107), key=lambda k: (prop_max.get(k, 1600), props.get(k, 200)), reverse=True)
+    for k in ranked:
+        if k not in rec_ids:
+            rec_ids.append(k)
+        if len(rec_ids) == 2:
+            break
+    return rec_ids
+
+
+FIXED_STAT_BASE_W = {101: 1.00, 102: 1.00, 103: 1.00, 104: 1.00, 105: 1.00, 106: 1.00}
+
+
+DEFAULT_FOCUS_STAT = 101
+
+
+DEFAULT_FOCUS_BONUS = 1.35
+
+
+_ACTIVE_FOCUS_CFG = {
+    "stat": None,
+    "bonus": DEFAULT_FOCUS_BONUS,
+    "last_stat": DEFAULT_FOCUS_STAT,
+}
+
+
+_ACTIVE_FOCUS_SOURCE_SIG: Optional[tuple[str, Optional[tuple[int, int]], int]] = None
+
+
+_EQUIP_PREF_STAT_CACHE: Optional[dict[int, int]] = None
+
+
+FOCUS_STAT_ALIASES = {
+    "101": 101, "投射": 101, "投": 101, "shoot": 101, "shooting": 101, "ts": 101,
+    "102": 102, "弹跳": 102, "弹": 102, "jump": 102, "tt": 102,
+    "103": 103, "防守": 103, "防": 103, "def": 103, "defense": 103, "fs": 103,
+    "104": 104, "体能": 104, "体": 104, "sta": 104, "stamina": 104, "tn": 104,
+    "105": 105, "运控": 105, "运": 105, "ctrl": 105, "dribble": 105, "yk": 105,
+    "106": 106, "意识": 106, "意": 106, "iq": 106, "sense": 106, "ys": 106,
+}
+
+
+def _normalize_focus_dict(raw_focus) -> dict:
+    """规范化专项偏科配置：{stat: int|None, bonus: float, last_stat: int}。"""
+    stat_val = None
+    bonus_val = DEFAULT_FOCUS_BONUS
+    last_stat_val = DEFAULT_FOCUS_STAT
+    if isinstance(raw_focus, dict):
+        rs = raw_focus.get("stat")
+        if rs is not None and str(rs).strip() != "":
+            try:
+                si = int(rs)
+                if 101 <= si <= 106:
+                    stat_val = si
+            except Exception:
+                pass
+        rl = raw_focus.get("last_stat")
+        if rl is not None:
+            try:
+                li = int(rl)
+                if 101 <= li <= 106:
+                    last_stat_val = li
+            except Exception:
+                pass
+        if stat_val is not None:
+            last_stat_val = stat_val
+        rb = raw_focus.get("bonus")
+        if rb is not None:
+            try:
+                bf = float(rb)
+                if 1.05 <= bf <= 2.00:
+                    bonus_val = round(bf, 2)
+            except Exception:
+                pass
+    return {"stat": stat_val, "bonus": bonus_val, "last_stat": last_stat_val}
+
+
+SHOP_BUFF_STATE_META = {
+    420: {"icon": "🧧", "name": "同心护符", "short": "🧧同心"},
+    337: {"icon": "💿", "name": "训练教学", "short": "💿教学"},
+    301: {"icon": "📘", "name": "指导书", "short": "📘指导"},
+    302: {"icon": "📘", "name": "指导书+", "short": "📘指导+"},
+    303: {"icon": "🔥", "name": "特训牛奶", "short": "🔥牛奶"},
+    304: {"icon": "🔥", "name": "特训牛奶+", "short": "🔥牛奶+"},
+    205: {"icon": "🔰", "name": "必定成功", "short": "🔰0失败"},
+}
+
+
+# 6号建筑·扭蛋机 (UI_Panel_Education_Travel_Gashapon) 奖池评分与效果字典
+GASHAPON_CFG_NOTES = {
+    # 0~20金 新手/特惠福利扭蛋
+    20003: {"score": 98, "tag": "🌟T0特惠神蛋(弹跳+20/体能+20+全训主属性+2)", "short": "🌟T0特惠神蛋"},
+    20002: {"score": 95, "tag": "🌟T0特惠扭蛋(10金高性价比)", "short": "🌟10金特惠蛋"},
+    20001: {"score": 95, "tag": "🎁0金福利扭蛋", "short": "🎁0金福利蛋"},
+    20013: {"score": 95, "tag": "🎁0金福利扭蛋", "short": "🎁0金扭蛋"},
+    20022: {"score": 95, "tag": "🎁0金福利扭蛋", "short": "🎁0金扭蛋"},
+    # 120金 彩蛋系列（严格区分：82读笔记T0神蛋 vs 113~118六维定向+100彩蛋 vs 76随机换位置主控0属性）
+    82:  {"score": 98, "tag": "📜直接计算一次笔记(120金T0真神彩蛋)", "short": "📜计算一次笔记"},
+    76:  {"score": 25, "tag": "🔄球员位置(随机得1新位置+队友大涨·主控0属性)", "short": "🔄随机换位置(主控0属性)"},
+    113: {"score": 88, "stat": 101, "gain": 100, "orig_price": 120, "tag": "🌈投射彩蛋(投射+100+队友大涨)", "short": "🌈投射+100彩蛋"},
+    114: {"score": 92, "stat": 102, "gain": 100, "orig_price": 120, "tag": "🌈弹跳彩蛋(弹跳+100+队友大涨)", "short": "🌈弹跳+100彩蛋"},
+    115: {"score": 90, "stat": 103, "gain": 100, "orig_price": 120, "tag": "🌈防守彩蛋(防守+100+队友大涨)", "short": "🌈防守+100彩蛋"},
+    116: {"score": 86, "stat": 104, "gain": 100, "orig_price": 120, "tag": "🌈体能彩蛋(体能+100+队友大涨)", "short": "🌈体能+100彩蛋"},
+    117: {"score": 86, "stat": 105, "gain": 100, "orig_price": 120, "tag": "🌈运控彩蛋(运控+100+队友大涨)", "short": "🌈运控+100彩蛋"},
+    118: {"score": 91, "stat": 106, "gain": 100, "orig_price": 120, "tag": "🌈意识彩蛋(意识+100+队友大涨)", "short": "🌈意识+100彩蛋"},
+    # 精力与持续回体系列（107当场满体+上限+10；22/23/24为持续4天每天结束回10/20/30体）
+    107: {"score": 92, "tag": "⚡T0破限满体蛋(体力上限+10且当场回满)", "short": "⚡满体+上限10", "ps_gain": 95},
+    24:  {"score": 85, "tag": "⚡4天每日回30体(state:308,共+120体)", "short": "⚡4天日回30体", "ps_gain": 30, "daily_ps": 30},
+    23:  {"score": 82, "tag": "⚡4天每日回20体(state:307,共+80体)", "short": "⚡4天日回20体", "ps_gain": 20, "daily_ps": 20},
+    22:  {"score": 76, "tag": "⚡4天每日回10体(state:306,共+40体)", "short": "⚡4天日回10体", "ps_gain": 10, "daily_ps": 10},
+    # 周六零用钱补助系列（58/59/60 -> state:322/323/492，越早买返钱越多，末周买0收益）
+    60:  {"score": 90, "sat_gold": 110, "tag": "💰周六补助++(后续每周六+110金)", "short": "💰每周六+110金"},
+    59:  {"score": 82, "sat_gold": 80,  "tag": "💰周六补助+(后续每周六+80金)", "short": "💰每周六+80金"},
+    58:  {"score": 70, "sat_gold": 40,  "tag": "💰周六补助(后续每周六+40金)", "short": "💰每周六+40金"},
+    # 器材熟练度与永久训练乘区系列（2026-12-01 实机日志核验：#99/#100 仅随机将 1/2 件未满器材拉满 100 熟，不挂载全训主属性+2状态）
+    100: {"score": 88, "tag": "🔥熟练度暴涨+(随机2件未满器材直满100)", "short": "🔥熟练度暴涨+"},
+    99:  {"score": 82, "tag": "🔥熟练度暴涨(随机1件未满器材直满100)", "short": "🔥熟练度暴涨"},
+    30:  {"score": 90, "tag": "🔥器材暴击++(永久器材暴击+20%+队友大涨)", "short": "🔥器材暴击++"},
+    29:  {"score": 80, "tag": "🔥器材暴击+(永久器材暴击+10%+队友中涨)", "short": "🔥器材暴击+"},
+    28:  {"score": 68, "tag": "🔥器材暴击(永久器材暴击+5%+队友小涨)", "short": "🔥器材暴击"},
+    33:  {"score": 88, "tag": "💪训练增强++(永久每训+3主属性+队友大涨)", "short": "💪训练增强++"},
+    32:  {"score": 76, "tag": "💪训练增强+(永久每训+2主属性+队友中涨)", "short": "💪训练增强+"},
+    31:  {"score": 58, "tag": "💪训练增强(永久每训+1主属性+队友小涨)", "short": "💪训练增强"},
+    # 延迟满足与小游戏强化
+    98:  {"score": 90, "tag": "⏳蓄势待发+(5天后全队全属性+20)", "short": "⏳5天全维+20"},
+    97:  {"score": 84, "tag": "⏳蓄势待发(5天后全队全属性+13)", "short": "⏳5天全维+13"},
+    95:  {"score": 71, "tag": "🎮小游戏强化(后续每次小游戏+20体能)", "short": "🎮小游戏+20体能"},
+    96:  {"score": 78, "tag": "🎮小游戏强化+(后续每次小游戏+30体能)", "short": "🎮小游戏+30体能"},
+    # 训练设施等级提升 + 对应属性直加系列（40~45蓝档Lv+1/+20；46~51紫档Lv+2/+30；52~57金档Lv+3/+40，日志11_06实测核验）
+    52:  {"score": 84, "stat": 101, "gain": 40, "foc_idx": 1, "foc_up": 3, "tag": "📈投射升级包++(1号Lv+3&投射+40)", "short": "📈1号投射Lv+3&+40"},
+    53:  {"score": 88, "stat": 102, "gain": 40, "foc_idx": 2, "foc_up": 3, "tag": "📈弹跳升级包++(2号Lv+3&弹跳+40)", "short": "📈2号弹跳Lv+3&+40"},
+    54:  {"score": 86, "stat": 103, "gain": 40, "foc_idx": 3, "foc_up": 3, "tag": "📈防守升级包++(3号Lv+3&防守+40)", "short": "📈3号防守Lv+3&+40"},
+    55:  {"score": 83, "stat": 104, "gain": 40, "foc_idx": 4, "foc_up": 3, "tag": "📈体能升级包++(4号Lv+3&体能+40)", "short": "📈4号体能Lv+3&+40"},
+    56:  {"score": 82, "stat": 105, "gain": 40, "foc_idx": 5, "foc_up": 3, "tag": "📈运控升级包++(5号Lv+3&运控+40)", "short": "📈5号运控Lv+3&+40"},
+    57:  {"score": 87, "stat": 106, "gain": 40, "foc_idx": 6, "foc_up": 3, "tag": "📈意识升级包++(6号Lv+3&意识+40)", "short": "📈6号意识Lv+3&+40"},
+    46:  {"score": 74, "stat": 101, "gain": 30, "foc_idx": 1, "foc_up": 2, "tag": "📈投射升级包+(1号Lv+2&投射+30)", "short": "📈1号投射Lv+2&+30"},
+    47:  {"score": 77, "stat": 102, "gain": 30, "foc_idx": 2, "foc_up": 2, "tag": "📈弹跳升级包+(2号Lv+2&弹跳+30)", "short": "📈2号弹跳Lv+2&+30"},
+    48:  {"score": 76, "stat": 103, "gain": 30, "foc_idx": 3, "foc_up": 2, "tag": "📈防守升级包+(3号Lv+2&防守+30)", "short": "📈3号防守Lv+2&+30"},
+    49:  {"score": 74, "stat": 104, "gain": 30, "foc_idx": 4, "foc_up": 2, "tag": "📈体能升级包+(4号Lv+2&体能+30)", "short": "📈4号体能Lv+2&+30"},
+    50:  {"score": 73, "stat": 105, "gain": 30, "foc_idx": 5, "foc_up": 2, "tag": "📈运控升级包+(5号Lv+2&运控+30)", "short": "📈5号运控Lv+2&+30"},
+    51:  {"score": 76, "stat": 106, "gain": 30, "foc_idx": 6, "foc_up": 2, "tag": "📈意识升级包+(6号Lv+2&意识+30)", "short": "📈6号意识Lv+2&+30"},
+    40:  {"score": 65, "stat": 101, "gain": 20, "foc_idx": 1, "foc_up": 1, "tag": "📈投射升级包(1号Lv+1&投射+20)", "short": "📈1号投射Lv+1&+20"},
+    41:  {"score": 68, "stat": 102, "gain": 20, "foc_idx": 2, "foc_up": 1, "tag": "📈弹跳升级包(2号Lv+1&弹跳+20)", "short": "📈2号弹跳Lv+1&+20"},
+    42:  {"score": 67, "stat": 103, "gain": 20, "foc_idx": 3, "foc_up": 1, "tag": "📈防守升级包(3号Lv+1&防守+20)", "short": "📈3号防守Lv+1&+20"},
+    43:  {"score": 65, "stat": 104, "gain": 20, "foc_idx": 4, "foc_up": 1, "tag": "📈体能升级包(4号Lv+1&体能+20)", "short": "📈4号体能Lv+1&+20"},
+    44:  {"score": 64, "stat": 105, "gain": 20, "foc_idx": 5, "foc_up": 1, "tag": "📈运控升级包(5号Lv+1&运控+20)", "short": "📈5号运控Lv+1&+20"},
+    45:  {"score": 67, "stat": 106, "gain": 20, "foc_idx": 6, "foc_up": 1, "tag": "📈意识升级包(6号Lv+1&意识+20)", "short": "📈6号意识Lv+1&+20"},
+    # 六维单属性直加与高爆发锁训系列（场外满级实测：16~21金档+72；10~15紫档+48；4~9蓝档+30；106金档随机单维+80；104/105为+250但封锁后续训练获取）
+    106: {"score": 82, "stat": 0,   "gain": 80,  "orig_price": 100, "tag": "✨随机单属性+80(100金)", "short": "✨随机单维+80"},
+    105: {"score": 84, "stat": 103, "gain": 250, "lock_train_stat": 103, "orig_price": 100, "tag": "⚡防守暴涨(防守+250但主力不再能从训练获得防守+队友大涨)", "short": "⚡防守+250(锁训)"},
+    104: {"score": 84, "stat": 106, "gain": 250, "lock_train_stat": 106, "orig_price": 100, "tag": "⚡意识暴涨(意识+250但主力不再能从训练获得意识+队友大涨)", "short": "⚡意识+250(锁训)"},
+    16:  {"score": 80, "stat": 101, "gain": 72, "orig_price": 100, "tag": "✨投射大幅提升(投射+72)", "short": "✨投射+72"},
+    17:  {"score": 84, "stat": 102, "gain": 72, "orig_price": 100, "tag": "✨弹跳大幅提升(弹跳+72)", "short": "✨弹跳+72"},
+    18:  {"score": 82, "stat": 103, "gain": 72, "orig_price": 100, "tag": "✨防守大幅提升(防守+72)", "short": "✨防守+72"},
+    19:  {"score": 81, "stat": 104, "gain": 72, "orig_price": 100, "tag": "✨体能大幅提升(体能+72)", "short": "✨体能+72"},
+    20:  {"score": 79, "stat": 105, "gain": 72, "orig_price": 100, "tag": "✨运控大幅提升(运控+72)", "short": "✨运控+72"},
+    21:  {"score": 83, "stat": 106, "gain": 72, "orig_price": 100, "tag": "✨意识大幅提升(意识+72)", "short": "✨意识+72"},
+    10:  {"score": 72, "stat": 101, "gain": 48, "orig_price": 80,  "tag": "🟣投射中幅提升(投射+48)", "short": "🟣投射+48"},
+    11:  {"score": 75, "stat": 102, "gain": 48, "orig_price": 80,  "tag": "🟣弹跳中幅提升(弹跳+48)", "short": "🟣弹跳+48"},
+    12:  {"score": 74, "stat": 103, "gain": 48, "orig_price": 80,  "tag": "🟣防守中幅提升(防守+48)", "short": "🟣防守+48"},
+    13:  {"score": 73, "stat": 104, "gain": 48, "orig_price": 80,  "tag": "🟣体能中幅提升(体能+48)", "short": "🟣体能+48"},
+    14:  {"score": 72, "stat": 105, "gain": 48, "orig_price": 80,  "tag": "🟣运控中幅提升(运控+48)", "short": "🟣运控+48"},
+    15:  {"score": 74, "stat": 106, "gain": 48, "orig_price": 80,  "tag": "🟣意识中幅提升(意识+48)", "short": "🟣意识+48"},
+    4:   {"score": 62, "stat": 101, "gain": 30, "orig_price": 60,  "tag": "🔵投射增加(投射+30)", "short": "🔵投射+30"},
+    5:   {"score": 65, "stat": 102, "gain": 30, "orig_price": 60,  "tag": "🔵弹跳增加(弹跳+30)", "short": "🔵弹跳+30"},
+    6:   {"score": 64, "stat": 103, "gain": 30, "orig_price": 60,  "tag": "🔵防守增加(防守+30)", "short": "🔵防守+30"},
+    7:   {"score": 63, "stat": 104, "gain": 30, "orig_price": 60,  "tag": "🔵体能增加(体能+30)", "short": "🔵体能+30"},
+    8:   {"score": 62, "stat": 105, "gain": 30, "orig_price": 60,  "tag": "🔵运控增加(运控+30)", "short": "🔵运控+30"},
+    9:   {"score": 64, "stat": 106, "gain": 30, "orig_price": 60,  "tag": "🔵意识增加(意识+30)", "short": "🔵意识+30"},
+    1:   {"score": 64, "stat": 0,   "gain": 35, "orig_price": 60,  "tag": "🔵多维属性小幅提升", "short": "🔵多维+35"},
+    2:   {"score": 70, "stat": 0,   "gain": 50, "orig_price": 80,  "tag": "🟣多维属性中幅提升", "short": "🟣多维+50"},
+    3:   {"score": 74, "stat": 0,   "gain": 60, "orig_price": 100, "tag": "✨全属性增加++(主力全属性+10+队友大涨)", "short": "✨全维+60"},
+    25:  {"score": 68, "trammel_gain": 30, "trammel_rand_n": 1, "tag": "🔥器材熟练度(随机1件器材熟练度+30)", "short": "🔥随机1器材熟练+30"},
+    26:  {"score": 76, "trammel_gain": 30, "trammel_rand_n": 2, "tag": "🔥器材熟练度+(随机2件器材熟练度+30)", "short": "🔥随机2器材熟练+30"},
+    27:  {"score": 92, "trammel_all": 30, "tag": "🔥器材熟练度++(全器材熟练度+30)", "short": "🔥全器材熟练+30"},
+    109: {"score": 63, "stat": 0,   "gain": 32, "tag": "🔵基础属性扭蛋(60金)", "short": "🔵属性+32"},
+    110: {"score": 63, "stat": 0,   "gain": 32, "tag": "🔵基础属性扭蛋(60金)", "short": "🔵属性+32"},
+    111: {"score": 63, "stat": 0,   "gain": 32, "tag": "🔵基础属性扭蛋(60金)", "short": "🔵属性+32"},
+    112: {"score": 63, "stat": 0,   "gain": 32, "tag": "🔵基础属性扭蛋(60金)", "short": "🔵属性+32"},
+    # 带负面代价的特训/惩罚类扭蛋（1119~1124扣大量体力升训练等级；10151永久打工收益-60）
+    1119: {"score": 45, "foc_idx": 1, "foc_up": 1, "ps_gain": -45, "tag": "⚠️耗体特训(1号投射Lv+1但扣45~60体)", "short": "⚠️1号Lv+1(扣45体)"},
+    1120: {"score": 45, "foc_idx": 2, "foc_up": 1, "ps_gain": -40, "tag": "⚠️耗体特训(2号弹跳Lv+1但扣35~45体)", "short": "⚠️2号Lv+1(扣40体)"},
+    1121: {"score": 45, "foc_idx": 3, "foc_up": 1, "ps_gain": -40, "tag": "⚠️耗体特训(3号防守Lv+1但扣体)", "short": "⚠️3号Lv+1(扣40体)"},
+    1122: {"score": 45, "foc_idx": 4, "foc_up": 1, "ps_gain": -40, "tag": "⚠️耗体特训(4号体能Lv+1但扣体)", "short": "⚠️4号Lv+1(扣40体)"},
+    1123: {"score": 45, "foc_idx": 5, "foc_up": 1, "ps_gain": -40, "tag": "⚠️耗体特训(5号运控Lv+1但扣体)", "short": "⚠️5号Lv+1(扣40体)"},
+    1124: {"score": 45, "foc_idx": 6, "foc_up": 1, "ps_gain": -40, "tag": "⚠️耗体特训(6号意识Lv+1但扣体)", "short": "⚠️6号Lv+1(扣40体)"},
+    1125: {"score": 55, "stat": 0, "gain": 35, "tag": "🔵特训扭蛋(60金)", "short": "🔵特训+35"},
+    1126: {"score": 66, "stat": 0, "gain": 50, "tag": "🟣特训扭蛋(80金)", "short": "🟣特训+50"},
+    1127: {"score": 76, "stat": 0, "gain": 75, "tag": "✨双维特训扭蛋(100金)", "short": "✨双维+75"},
+    10143: {"score": 45, "stat": 0, "gain": 50, "tag": "⚠️带负面状态属性扭蛋(100金)", "short": "⚠️属性+50(带负面)"},
+    10144: {"score": 45, "stat": 0, "gain": 50, "tag": "⚠️带负面状态属性扭蛋(100金)", "short": "⚠️属性+50(带负面)"},
+    10151: {"score": 40, "instant_gold": 300, "tag": "💰预支300金+永久打工金币-60(state:447)", "short": "💰得300金(打工-60)"},
+}
+
+
+# 3号建筑·电玩小游戏 (edu_mini_games_state_data) 全量配置字典（场外升级后自动结算必拿满额：简单60/普通70/困难100/特级全维各+25共150）
+MINIGAME_CFG_CATALOG = {
+    1:  {"stat": 101, "tier": "简单", "range": "60",        "base_gain": 60,  "orig_price": 60,  "short": "投射·简单"},
+    2:  {"stat": 101, "tier": "普通", "range": "70",        "base_gain": 70,  "orig_price": 80,  "short": "投射·普通"},
+    3:  {"stat": 101, "tier": "困难", "range": "100",       "base_gain": 100, "orig_price": 100, "short": "投射·困难"},
+    4:  {"stat": 0,   "tier": "特级", "range": "全维+25",   "base_gain": 150, "orig_price": 150, "short": "🌟全维·特级"},
+    7:  {"stat": 102, "tier": "简单", "range": "60",        "base_gain": 60,  "orig_price": 60,  "short": "弹跳·简单"},
+    8:  {"stat": 102, "tier": "普通", "range": "70",        "base_gain": 70,  "orig_price": 80,  "short": "弹跳·普通"},
+    9:  {"stat": 102, "tier": "困难", "range": "100",       "base_gain": 100, "orig_price": 100, "short": "弹跳·困难"},
+    10: {"stat": 103, "tier": "简单", "range": "60",        "base_gain": 60,  "orig_price": 60,  "short": "防守·简单"},
+    11: {"stat": 103, "tier": "普通", "range": "70",        "base_gain": 70,  "orig_price": 80,  "short": "防守·普通"},
+    12: {"stat": 103, "tier": "困难", "range": "100",       "base_gain": 100, "orig_price": 100, "short": "防守·困难"},
+    19: {"stat": 106, "tier": "简单", "range": "60",        "base_gain": 60,  "orig_price": 60,  "short": "意识·简单"},
+    20: {"stat": 106, "tier": "普通", "range": "70",        "base_gain": 70,  "orig_price": 80,  "short": "意识·普通"},
+    21: {"stat": 106, "tier": "困难", "range": "100",       "base_gain": 100, "orig_price": 100, "short": "意识·困难"},
+    31: {"stat": 104, "tier": "简单", "range": "60",        "base_gain": 60,  "orig_price": 60,  "short": "体能·简单"},
+    32: {"stat": 104, "tier": "普通", "range": "70",        "base_gain": 70,  "orig_price": 80,  "short": "体能·普通"},
+    33: {"stat": 104, "tier": "困难", "range": "100",       "base_gain": 100, "orig_price": 100, "short": "体能·困难"},
+    34: {"stat": 105, "tier": "简单", "range": "60",        "base_gain": 60,  "orig_price": 60,  "short": "运控·简单"},
+    35: {"stat": 105, "tier": "普通", "range": "70",        "base_gain": 70,  "orig_price": 80,  "short": "运控·普通"},
+    36: {"stat": 105, "tier": "困难", "range": "100",       "base_gain": 100, "orig_price": 100, "short": "运控·困难"},
+}
+
+
+def load_strategy(name="training_flow"):
+    path = os.path.join(STRATEGY_DIR, f"{name}.json")
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def load_event_db():
+    ev_file = get_effective_events_file()
+    if os.path.exists(ev_file):
+        try:
+            with open(ev_file, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception as exc:
+            storage_io.log_throttled_error("live_coach.load_event_db", exc, context=ev_file)
+    return {}
+
+
+def save_event_db(event_db: dict):
+    ev_file = get_effective_events_file()
+    try:
+        storage_io.atomic_write_json(ev_file, event_db, indent=2, ensure_ascii=False)
+    except Exception as exc:
+        storage_io.log_throttled_error("live_coach.save_event_db", exc, context=ev_file)
+
+
+_EQUIP_POOL_CACHE = {"mtime": 0.0, "whistle_awake": 1}
+
+
+def _get_whistle_awake_level() -> int:
+    """读取玩家自有/助战『支援口哨(11004)』的觉醒星级（≥1星解锁器材事件上限突破总计 80+130=210 点）。"""
+    pool_path = os.path.join(BASE_DIR, "data", "equip_pool.json")
+    try:
+        if os.path.exists(pool_path):
+            mt = os.path.getmtime(pool_path)
+            if mt != _EQUIP_POOL_CACHE["mtime"]:
+                with open(pool_path, "r", encoding="utf-8") as f:
+                    ep = json.load(f)
+                best_aw = -1
+                for sec in ("owned_cards", "borrowed_cards"):
+                    c11004 = (ep.get(sec) or {}).get("11004")
+                    if isinstance(c11004, dict):
+                        best_aw = max(best_aw, int(c11004.get("awake_level", 0) or 0))
+                if best_aw >= 0:
+                    _EQUIP_POOL_CACHE["whistle_awake"] = best_aw
+                _EQUIP_POOL_CACHE["mtime"] = mt
+    except Exception:
+        pass
+    return _EQUIP_POOL_CACHE["whistle_awake"]
+
+
+# 100% 由通用模板托管、无需按角色重复落盘至 data/event_choices.json 的事件类别
+SHARED_TEMPLATE_NO_PERSIST_TYPES = frozenset({"camp_r10", "wish_r36", "skill_event"})
+
+
+SHORT_STAT_NAMES = {101: "投", 102: "弹", 103: "防", 104: "体", 105: "运", 106: "意"}
+
+
+def get_char_short_name(cid: int) -> str:
+    ch = CHARACTER_DB.get(cid)
+    return ch.get("short_name", str(cid)) if ch else str(cid)
+
+
+def format_lineup_summary(state: dict) -> str:
+    main_id = state.get("main_char_id")
+    tm_ids = [c for c in state.get("teammate_char_ids", []) if c != main_id]
+    if not main_id and not tm_ids:
+        return ""
+    main_str = f"⭐{get_char_short_name(main_id)}" if main_id else ""
+    tm_str = "/".join(get_char_short_name(c) for c in tm_ids[:4])
+    if main_str and tm_str:
+        return f"{main_str}+{tm_str}"
+    return main_str or tm_str
+
+
+# 官方 characters.json 精确精力阈值查表（Lv1..Lv7）
+_MOCHIZUKI_PS_THRESH_BY_LV = {1: 65, 2: 63, 3: 60, 4: 59, 5: 57, 6: 56, 7: 55}
+
+
+_CLARICE_PS_THRESH_BY_LV = {1: 60, 2: 58, 3: 55, 4: 53, 5: 50, 6: 47, 7: 45}
+
+
+# ---------------------------------------------------------------------------
+# P5 训练设施等级同口径复利模型 (v0.9.0)
+# ---------------------------------------------------------------------------
+FACILITY_UPGRADE_STEPS = {1: 3, 2: 4, 3: 5, 4: 5}
+
+
+# 各级跃升 (Lv1->2, Lv2->3, Lv3->4, Lv4->5) 裸面板主/副属性增量与体力变化
+FACILITY_MAIN_DELTA_NORMAL = {1: 3.0, 2: 3.2, 3: 3.4, 4: 2.9}
+
+
+FACILITY_SUB_DELTA_NORMAL = {1: 1.1, 2: 1.1, 3: 1.1, 4: 0.9}
+
+
+FACILITY_PS_COST_DELTA_NORMAL = {1: 2.0, 2: 2.5, 3: 2.2, 4: 2.2}
+
+
+FACILITY_MAIN_DELTA_IDX6 = {1: 3.0, 2: 2.9, 3: 2.4, 4: 2.1}
+
+
+FACILITY_SUB_DELTA_IDX6 = {1: 1.0, 2: 0.9, 3: 0.8, 4: 0.7}
+
+
+# 实测 6 号意识回体：Lv1(+4) -> Lv2(+4) -> Lv3(+5) -> Lv4(+5) -> Lv5(+6)
+FACILITY_PS_HEAL_DELTA_IDX6 = {1: 0.0, 2: 1.0, 3: 0.0, 4: 1.0}
+
+
+FACILITY_STAT_TOPOLOGY = {
+    1: (101, 105),  # 1号投射: 主投射, 副运控（循环A: 101->105->103->101）
+    2: (102, 106),  # 2号弹跳: 主弹跳, 副意识（循环B: 102->106->104->102，301/301次实机train_cmds实锤）
+    3: (103, 101),  # 3号防守: 主防守, 副投射（循环A）
+    4: (104, 102),  # 4号体能: 主体能, 副弹跳（循环B）
+    5: (105, 103),  # 5号运控: 主运控, 副防守（循环A）
+    6: (106, 104),  # 6号意识: 主意识, 副体能（循环B）
+}
+
+
+DEFAULT_P5_FACILITY_WEIGHTS = {
+    "facility_base_click_rate": 0.167,
+    "facility_click_rate_min": 0.10,
+    "facility_click_rate_max": 0.25,
+    "facility_click_prior_turns": 15.0,
+    "facility_harvest_bonus_mult": 1.75,
+    "facility_stamina_opp_cost": 1.05,
+    "facility_idx6_heal_ev_per_ps": 1.15,
+    "facility_max_lookahead_levels": 2,
+}
+
+
+# 纯功能/友人型器材（无「金色友情训练属性加值」，不会触发金圈/彩圈暴击）：11004 支援口哨、11005 篮球吱神
+NON_CRIT_EQUIPMENT_IDS = {11004, 11005}
+
+
+DEFAULT_DIEGETIC_ANCHORS = DEFAULT_HUD_ANCHORS
+
+
+def _deep_merge_coords(base_d: dict, override_d: dict) -> dict:
+    out = dict(base_d)
+    for k, v in (override_d or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge_coords(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def load_ui_anchor_coords() -> dict:
+    """只读读取 config/button_coords.json 并与内置归一化锚点兜底合并（严禁写回改动配置文件）。"""
+    return shared_load_ui_anchor_coords(coords_file=COORDS_FILE)
+
+
+HUD_RECOMMENDATION_SPECS = [
+    ("train", "训练推荐", "平日/周六加训的一级/二级训练与休息角标及哨子体力提示", ("train", "training", "训练", "平日", "xl")),
+    ("story", "剧情选项", "剧情二选一/三选一分支选项优先级角标与底部推荐", ("story", "event", "剧情", "事件", "选项", "jq")),
+    ("weekend", "周末出行", "周末大地图/扭蛋/街机/公园/餐厅角标与路线", ("weekend", "wk", "outing", "周末", "出行", "扭蛋", "街机", "zm")),
+    ("shop", "商店好货", "商店内部参谋、右上角🛒角标与顺路买药提醒", ("shop", "store", "商店", "买药", "好货", "sd")),
+    ("skill", "选技能", "育成技能三选一契合度角标与底部推荐", ("skill", "skills", "技能", "选技能", "jn")),
+    ("note", "开局选人", "开局选人编队界面笔记配对与本命器材条", ("note", "notes", "equip", "initactor", "选人", "笔记", "器材", "配装", "bj")),
+    ("secondary", "次选优先级", "各界面 🥈/🥉 次选对比角标（关闭后仅保留 👑 首选与 ⚠️ 警告）", ("secondary", "second", "alt", "priority", "次选", "备选", "优先级", "cx")),
+]
+
+
+_HUD_REC_ALIAS_MAP = {}
+for _rk, _rlabel, _rdesc, _raliases in HUD_RECOMMENDATION_SPECS:
+    _HUD_REC_ALIAS_MAP[_rk] = _rk
+    _HUD_REC_ALIAS_MAP[_rlabel] = _rk
+    for _ra in _raliases:
+        _HUD_REC_ALIAS_MAP[_ra.lower()] = _rk
+
+
+def _get_equip_pref_stat(cfg_id: int) -> int:
+    """懒加载器材 cfg_id -> 擅长训练属性 ID (101..106) 映射，供专项特化联动器材彩圈期权使用。"""
+    global _EQUIP_PREF_STAT_CACHE
+    if _EQUIP_PREF_STAT_CACHE is None:
+        mp: dict[int, int] = {}
+        guide_f = os.path.join(BASE_DIR, "data", "equipment_guide_db.json")
+        try:
+            if os.path.exists(guide_f):
+                with open(guide_f, "r", encoding="utf-8") as f:
+                    gd = json.load(f)
+                for k_s, eq in (gd.get("equipments") or {}).items():
+                    pref_nm = str(eq.get("preferred_training") or "").strip()
+                    st_id = STAT_NAME_TO_ID.get(pref_nm, 0)
+                    if st_id and str(k_s).isdigit():
+                        mp[int(k_s)] = st_id
+        except Exception as exc:
+            storage_io.log_throttled_error("live_coach.get_equip_pref_stat", exc, context=guide_f)
+        _EQUIP_PREF_STAT_CACHE = mp
+    return _EQUIP_PREF_STAT_CACHE.get(int(cfg_id), 0)
+
+
+def _sync_active_focus_from_cfg(
+    cfg: Optional[dict],
+    *,
+    source_sig: Optional[tuple[str, Optional[tuple[int, int]], int]] = None,
+) -> dict:
+    global _ACTIVE_FOCUS_SOURCE_SIG
+    cfg_file = get_effective_hud_config_file()
+    norm = _normalize_focus_dict((cfg or {}).get("focus") if isinstance(cfg, dict) else None)
+    _ACTIVE_FOCUS_CFG.update(norm)
+    sig = (
+        source_sig
+        if source_sig is not None
+        else storage_io.get_hud_config_stat_sig(cfg_file)
+    )
+    _ACTIVE_FOCUS_SOURCE_SIG = sig
+    bridge = _FACADE_BRIDGE
+    if bridge is not None:
+        setattr(bridge, "_ACTIVE_FOCUS_SOURCE_SIG", sig)
+    return dict(_ACTIVE_FOCUS_CFG)
+
+
+def _refresh_active_focus_if_stale() -> None:
+    """按 HUD_CONFIG_FILE 的 (norm_path, (mtime_ns, size), version) 签名检测跨模块配置变动，自动失效陈旧缓存。"""
+    global _ACTIVE_FOCUS_SOURCE_SIG
+    bridge = _FACADE_BRIDGE
+    cur_cached_sig = _ACTIVE_FOCUS_SOURCE_SIG
+    if bridge is not None:
+        bridge_sig = getattr(bridge, "_ACTIVE_FOCUS_SOURCE_SIG", cur_cached_sig)
+        if bridge_sig is None:
+            cur_cached_sig = None
+            _ACTIVE_FOCUS_SOURCE_SIG = None
+    cfg_file = get_effective_hud_config_file()
+    cur_sig = storage_io.get_hud_config_stat_sig(cfg_file)
+    if cur_cached_sig == cur_sig:
+        return
+    cfg = storage_io.load_hud_config_safe(
+        cfg_file,
+        default_factory=get_default_hud_config,
+        normalizer=_normalize_hud_config_dict,
+    )
+    _sync_active_focus_from_cfg(cfg, source_sig=cur_sig)
+
+
+def get_active_focus(strategy: Optional[dict] = None) -> tuple[Optional[int], float]:
+    """获取当前生效的专项偏科配置 (focus_stat_id | None, bonus_mult)。支持 strategy['_focus_override'] 做纯总评双轨基准。"""
+    if isinstance(strategy, dict) and "_focus_override" in strategy:
+        ov = strategy["_focus_override"]
+        if isinstance(ov, tuple) and len(ov) == 2:
+            st, bn = ov
+            if st is not None and 101 <= int(st) <= 106:
+                return int(st), float(bn)
+            return None, 1.0
+        return None, 1.0
+    _refresh_active_focus_if_stale()
+    st = _ACTIVE_FOCUS_CFG.get("stat")
+    if st is not None and 101 <= int(st) <= 106:
+        return int(st), float(_ACTIVE_FOCUS_CFG.get("bonus", DEFAULT_FOCUS_BONUS))
+    return None, 1.0
+
+
+def get_default_hud_config() -> dict:
+    """返回默认 HUD 推荐开关与专项特化配置（默认关闭专项偏科，不改变任何原有评分）。"""
+    return {
+        "diegetic_mode": True,
+        "skill_mode": "score",
+        "note_scan_min_rank": 6,
+        "auto_check_updates": True,
+        "show_changelog_after_update": True,
+        "last_seen_changelog_version": "",
+        "strategy_name": "training_flow",
+        "follow_game_focus": True,
+        "recommendations": {key: True for key, *_ in HUD_RECOMMENDATION_SPECS},
+        "focus": {
+            "stat": None,
+            "bonus": DEFAULT_FOCUS_BONUS,
+            "last_stat": DEFAULT_FOCUS_STAT,
+        },
+    }
+
+
+def _normalize_skill_mode(val: object) -> str:
+    m = str(val or "").strip().lower()
+    return m if m in ("score", "combat") else "score"
+
+
+def _normalize_note_scan_min_rank(val: object) -> int:
+    try:
+        rk = int(val)
+    except Exception:
+        return 6
+    return rk if rk in (5, 6, 7) else 6
+
+
+def _normalize_hud_config_dict(raw: Optional[dict]) -> dict:
+    """将磁盘或调用方传入的配置字典与默认开关合并规范化。"""
+    normalized = get_default_hud_config()
+    if not isinstance(raw, dict):
+        return normalized
+    if "diegetic_mode" in raw:
+        normalized["diegetic_mode"] = bool(raw["diegetic_mode"])
+    if "skill_mode" in raw:
+        normalized["skill_mode"] = _normalize_skill_mode(raw.get("skill_mode"))
+    if "note_scan_min_rank" in raw:
+        normalized["note_scan_min_rank"] = _normalize_note_scan_min_rank(raw.get("note_scan_min_rank"))
+    if "auto_check_updates" in raw:
+        normalized["auto_check_updates"] = bool(raw["auto_check_updates"])
+    if "show_changelog_after_update" in raw:
+        normalized["show_changelog_after_update"] = bool(raw["show_changelog_after_update"])
+    if isinstance(raw.get("last_seen_changelog_version"), str):
+        normalized["last_seen_changelog_version"] = raw["last_seen_changelog_version"].strip()
+    if isinstance(raw.get("strategy_name"), str) and raw["strategy_name"].strip():
+        normalized["strategy_name"] = raw["strategy_name"].strip()
+    if "follow_game_focus" in raw:
+        normalized["follow_game_focus"] = bool(raw["follow_game_focus"])
+    recs = raw.get("recommendations", raw)
+    if isinstance(recs, dict):
+        for key, *_ in HUD_RECOMMENDATION_SPECS:
+            if key in recs:
+                normalized["recommendations"][key] = bool(recs[key])
+    if "focus" in raw:
+        normalized["focus"] = _normalize_focus_dict(raw.get("focus"))
+    return normalized
+
+
+def is_hud_rec_enabled(cfg: Optional[dict], key: str) -> bool:
+    """判断指定类别的 HUD 推荐是否开启。"""
+    if not isinstance(cfg, dict):
+        return True
+    recs = cfg.get("recommendations", cfg)
+    if not isinstance(recs, dict):
+        return True
+    return bool(recs.get(key, True))
+
+
+def resolve_hud_rec_keys(raw_items: list[str]) -> tuple[list[str], list[str]]:
+    """把 CLI 传入的英文/中文/逗号分隔开关名解析为规范 key 列表，返回 (keys, unknown_tokens)。"""
+    keys = []
+    unknown = []
+    for raw in raw_items or []:
+        for tok in str(raw).replace("，", ",").split(","):
+            t = tok.strip().lower()
+            if not t:
+                continue
+            if t in ("all", "全部", "所有", "*"):
+                for k, *_ in HUD_RECOMMENDATION_SPECS:
+                    if k not in keys:
+                        keys.append(k)
+                continue
+            mapped = _HUD_REC_ALIAS_MAP.get(t)
+            if mapped:
+                if mapped not in keys:
+                    keys.append(mapped)
+            else:
+                unknown.append(tok.strip())
+    return keys, unknown
+
+
+def print_hud_config_summary(cfg: Optional[dict] = None, header_note: str = ""):
+    """以清爽表格打印当前 HUD 推荐开关配置与 CLI 快捷用法。"""
+    cur = cfg if isinstance(cfg, dict) else load_hud_config()
+    if header_note:
+        print(header_note)
+    print(f"⚙️ 星奈 HUD 推荐开关配置 ({HUD_CONFIG_FILE})：")
+    for key, label, desc, _ in HUD_RECOMMENDATION_SPECS:
+        enabled = is_hud_rec_enabled(cur, key)
+        mark = "✅ 开" if enabled else "⛔ 关"
+        print(f"  {mark}  {key:<10} [{label}]  — {desc}")
+    fc = _normalize_focus_dict(cur.get("focus"))
+    if fc["stat"] is not None:
+        st_nm = STAT_NAMES.get(fc["stat"], str(fc["stat"]))
+        print(f"\n🎯 专项偏科模式：✅ 开启【{st_nm}特化】 (倍率 ×{fc['bonus']:.2f} · 局内可点 HUD 顶栏小开关随时切换)")
+    else:
+        last_nm = STAT_NAMES.get(fc["last_stat"], "投射")
+        print(f"\n🎯 专项偏科模式：⚪ 关闭（纯评分模式 · 默认记忆目标: {last_nm}，倍率 ×{fc['bonus']:.2f}）")
+    print("\n💡 快捷切换（后台运行中的 HUD 会自动热刷新，无需重启）：")
+    print("  hud focus 投射      开启投射专项特化（支持六维任意属性，如 投射/弹跳/防守/体能/运控/意识）")
+    print("  hud focus off       关闭专项特化，切回纯评分模式")
+    print("  hud on <项...>      开启指定推荐（如: hud on story / hud on all）")
+    print("  hud off <项...>     关闭指定推荐（如: hud off story / hud off 剧情 次选）")
+    print("  hud toggle <项...>  反转开关状态（如: hud toggle story shop）")
+    print("  hud only <项...>    仅开启指定几项、其余关闭（如: hud only train skill）")
+    print("  hud cfg reset       全部恢复默认开启（并关闭专项特化）")
+
+
+def apply_hud_focus_cli_action(raw_args: Optional[list[str]] = None) -> int:
+    """处理 CLI 专项偏科设置（如 hud focus 投射 / hud focus off / hud focus 投射 1.4）。"""
+    cfg = load_hud_config()
+    fc = _normalize_focus_dict(cfg.get("focus"))
+    args = [str(a).strip() for a in (raw_args or []) if str(a).strip()]
+
+    if not args or args[0].lower() in ("show", "status", "ls"):
+        if fc["stat"] is not None:
+            st_nm = STAT_NAMES.get(fc["stat"], str(fc["stat"]))
+            print(f"🎯 当前专项特化：✅ 开启【{st_nm}】 (倍率 ×{fc['bonus']:.2f})")
+        else:
+            last_nm = STAT_NAMES.get(fc["last_stat"], "投射")
+            print(f"🎯 当前专项特化：⚪ 关闭（纯评分模式 · 默认一键开启目标: {last_nm}，倍率 ×{fc['bonus']:.2f}）")
+        print("💡 用法: hud focus 投射 | hud focus off | hud focus 投射 1.4")
+        return 0
+
+    tok0 = args[0].lower()
+    if tok0 in ("off", "none", "0", "关", "关闭", "清空", "reset", "clear"):
+        fc["stat"] = None
+        if len(args) >= 2:
+            try:
+                bf = float(args[1])
+                if 1.05 <= bf <= 2.0:
+                    fc["bonus"] = round(bf, 2)
+            except Exception:
+                pass
+        cfg["focus"] = fc
+        save_hud_config(cfg)
+        print("⚪ 已关闭专项偏科模式，切回纯总评最优推荐（HUD 自动热刷新）。")
+        return 0
+
+    if tok0 in ("on", "开", "开启"):
+        fc["stat"] = fc["last_stat"] or DEFAULT_FOCUS_STAT
+    elif tok0 in ("toggle", "sw", "切换"):
+        fc["stat"] = None if fc["stat"] is not None else (fc["last_stat"] or DEFAULT_FOCUS_STAT)
+    elif tok0 in FOCUS_STAT_ALIASES:
+        fc["stat"] = FOCUS_STAT_ALIASES[tok0]
+        fc["last_stat"] = fc["stat"]
+    else:
+        print(f"❌ 无法识别的属性名: {args[0]}")
+        print("   可用属性: 投射 / 弹跳 / 防守 / 体能 / 运控 / 意识（或 off 关闭）")
+        return 1
+
+    if len(args) >= 2:
+        try:
+            bf = float(args[1])
+            if not (1.05 <= bf <= 2.0):
+                print("❌ 倍率需在 1.05 ~ 2.00 之间（推荐默认 1.35）。")
+                return 1
+            fc["bonus"] = round(bf, 2)
+        except Exception:
+            print(f"❌ 无效倍率参数: {args[1]}（请输入 1.05 ~ 2.00 之间的数字）")
+            return 1
+
+    cfg["focus"] = fc
+    save_hud_config(cfg)
+    if fc["stat"] is not None:
+        st_nm = STAT_NAMES.get(fc["stat"], str(fc["stat"]))
+        print(f"🎯 已开启【{st_nm}特化】模式（倍率 ×{fc['bonus']:.2f}，HUD 自动热刷新并重算当局角标）。")
+    else:
+        print("⚪ 已关闭专项偏科模式，切回纯总评模式（HUD 自动热刷新）。")
+    return 0
+
+
+def apply_hud_config_cli_action(action: str, items: Optional[list[str]] = None) -> int:
+    """处理 CLI 对 HUD 推荐开关的查询或修改请求，返回进程退出码。"""
+    if action == "show":
+        print_hud_config_summary(load_hud_config())
+        return 0
+    if action == "reset":
+        saved = save_hud_config(get_default_hud_config())
+        print_hud_config_summary(saved, header_note="♻️ 已重置全部 HUD 推荐开关为默认开启。")
+        return 0
+
+    keys, unknown = resolve_hud_rec_keys(items or [])
+    if unknown:
+        valid = ", ".join(f"{k}({lbl})" for k, lbl, *_ in HUD_RECOMMENDATION_SPECS)
+        print(f"❌ 未知推荐项: {', '.join(unknown)}")
+        print(f"   可用项: {valid} 或 all")
+        return 1
+    if not keys:
+        print("❌ 请至少指定一个推荐项（例如: story / train / weekend / shop / skill / note / secondary / all）。")
+        return 1
+
+    cfg = load_hud_config()
+    recs = cfg["recommendations"]
+    if action == "on":
+        for k in keys:
+            recs[k] = True
+        note = f"✅ 已开启: {', '.join(keys)}"
+    elif action == "off":
+        for k in keys:
+            recs[k] = False
+        note = f"⛔ 已关闭: {', '.join(keys)}"
+    elif action == "toggle":
+        for k in keys:
+            recs[k] = not bool(recs.get(k, True))
+        note = f"🔄 已切换: {', '.join(keys)}"
+    elif action == "only":
+        key_set = set(keys)
+        for k, *_ in HUD_RECOMMENDATION_SPECS:
+            recs[k] = k in key_set
+        note = f"🎯 已设为仅开启: {', '.join(keys)}"
+    else:
+        print(f"❌ 不支持的操作: {action}")
+        return 1
+
+    saved = save_hud_config(cfg)
+    print_hud_config_summary(saved, header_note=note)
+    return 0
+
+
+def load_hud_config() -> dict:
+    """读取 config/hud_config.json 并与默认开关合并；带路径锁、mtime 校验与防损坏覆写，同时同步全局专项偏科状态。"""
+    cfg_file = get_effective_hud_config_file()
+    cfg = storage_io.load_hud_config_safe(
+        cfg_file,
+        default_factory=get_default_hud_config,
+        normalizer=_normalize_hud_config_dict,
+    )
+    _sync_active_focus_from_cfg(cfg)
+    return cfg
+
+
+def save_hud_config(cfg: dict) -> dict:
+    """规范化并带路径锁原子持久化 HUD 推荐开关与专项偏科配置到 config/hud_config.json。"""
+    cfg_file = get_effective_hud_config_file()
+    normalized = storage_io.save_hud_config_atomic(
+        cfg if isinstance(cfg, dict) else {},
+        cfg_file,
+        normalizer=_normalize_hud_config_dict,
+        trailing_newline=True,
+    )
+    _sync_active_focus_from_cfg(normalized)
+    return normalized
+
+
+# 公开符号别名（供同仓其他模块无私有导入地引用；旧 _xxx 名称仅在模块内部与 live_coach 门面本地兼容）
+SafeOutputStream = _SafeOutputStream
+load_character_db = _load_character_db
+ACTIVE_FOCUS_CFG = _ACTIVE_FOCUS_CFG
+ACTIVE_FOCUS_SOURCE_SIG = _ACTIVE_FOCUS_SOURCE_SIG
+EQUIP_PREF_STAT_CACHE = _EQUIP_PREF_STAT_CACHE
+normalize_focus_dict = _normalize_focus_dict
+sync_active_focus_from_cfg = _sync_active_focus_from_cfg
+refresh_active_focus_if_stale = _refresh_active_focus_if_stale
+get_equip_pref_stat = _get_equip_pref_stat
+EQUIP_POOL_CACHE = _EQUIP_POOL_CACHE
+get_whistle_awake_level = _get_whistle_awake_level
+MOCHIZUKI_PS_THRESH_BY_LV = _MOCHIZUKI_PS_THRESH_BY_LV
+CLARICE_PS_THRESH_BY_LV = _CLARICE_PS_THRESH_BY_LV
+deep_merge_coords = _deep_merge_coords
+HUD_REC_ALIAS_MAP = _HUD_REC_ALIAS_MAP
+normalize_skill_mode = _normalize_skill_mode
+normalize_hud_config_dict = _normalize_hud_config_dict

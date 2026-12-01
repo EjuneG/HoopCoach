@@ -76,8 +76,10 @@ import live_coach as lc
 from log_mirror import LiveLogMirror, NOTE_VISUAL_VIEWS
 import note_advisor
 import platform_compat as pc
-from skill_advisor import evaluate_skill_choices
+from skill_advisor import evaluate_skill_choices, get_char_role_tags
+import storage_io
 import updater
+from win_floating_hud import WindowsFloatingHUD
 
 
 STRATEGY_OPTIONS = [
@@ -212,21 +214,19 @@ def load_launcher_ui_prefs(base_dir: Optional[str] = None) -> dict:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
         return data if isinstance(data, dict) else {}
-    except Exception:
+    except Exception as exc:
+        storage_io.log_throttled_error("win_launcher.load_launcher_ui_prefs", exc, context=path)
         return {}
 
 
 def save_launcher_ui_prefs(prefs: dict, base_dir: Optional[str] = None) -> None:
-    """保存桌面控制台轻量 UI 偏好到 config/launcher_ui.json（静默容错）。"""
+    """保存桌面控制台轻量 UI 偏好到 config/launcher_ui.json（原子写 + 节流告警）。"""
     root = base_dir or pc.BASE_DIR
     path = os.path.join(root, _LAUNCHER_PREFS_REL)
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(prefs, f, ensure_ascii=False, indent=2)
-            f.write("\n")
-    except Exception:
-        pass
+        storage_io.atomic_write_json(path, prefs, indent=2)
+    except Exception as exc:
+        storage_io.log_throttled_error("win_launcher.save_launcher_ui_prefs", exc, context=path)
 
 
 def discover_mascot_stickers(base_dir: Optional[str] = None) -> list[dict]:
@@ -389,6 +389,7 @@ class LQSNCoachDesktopApp:
         self._equip_scan_stop = threading.Event()
         self._equip_scan_thread: Optional[threading.Thread] = None
         self._equip_scan_active = False
+        self._equip_scan_session = None
         self._note_scan_stop = threading.Event()
         self._note_scan_thread: Optional[threading.Thread] = None
         self._note_scan_active = False
@@ -398,6 +399,8 @@ class LQSNCoachDesktopApp:
         self._support_scan_stop = threading.Event()
         self._support_scan_thread: Optional[threading.Thread] = None
         self._support_scan_active = False
+        self._support_scan_session = None
+        self._rainbow_auto_capture = None
         self._cloud_sync_lock = threading.Lock()
         self._cloud_push_last_ts: float = 0.0
         self._latest_update_res = None
@@ -521,7 +524,7 @@ class LQSNCoachDesktopApp:
         self._refresh_recs_summary()
 
         # 在同一 Tk 主循环下挂载游戏内悬浮 HUD（Toplevel + 分层角标池）
-        self.hud = pc.WindowsFloatingHUD(
+        self.hud = WindowsFloatingHUD(
             strategy=self.strategy,
             auto_play=False,
             stat_names=lc.STAT_NAMES,
@@ -531,6 +534,14 @@ class LQSNCoachDesktopApp:
             master=self.root,
             follow_game_focus=self.var_follow_focus.get(),
             diegetic_mode=(self.var_diegetic_mode.get() == "diegetic"),
+            compute_view_mode_fn=lc.compute_active_hud_view_mode,
+            format_turn_header_fn=lc.format_hud_turn_header,
+            format_weekday_tips_fn=lc.format_weekday_hud_tips,
+            format_weekday_shop_tip_fn=lc.format_weekday_shop_tip,
+            extract_weekday_shop_badge_fn=lc.extract_weekday_shop_badge,
+            check_synergy_fn=equipment_advisor.check_lineup_and_equip_synergy,
+            get_char_role_tags_fn=get_char_role_tags,
+            store_item_catalog=lc.STORE_ITEM_CATALOG,
         )
         self.hud.on_diegetic_changed_cb = self._on_hud_diegetic_synced
         self.var_diegetic_mode.set("diegetic" if self.hud.diegetic_mode else "compact")
@@ -2301,8 +2312,8 @@ class LQSNCoachDesktopApp:
         self.hud_cfg["diegetic_mode"] = bool(is_diegetic)
         try:
             self.hud_cfg = lc.save_hud_config(self.hud_cfg)
-        except Exception:
-            pass
+        except Exception as exc:
+            storage_io.log_throttled_error("win_launcher.save_hud_config", exc)
         self._sync_mode_segment_styles()
         self._refresh_hud_hint_text()
 
@@ -3025,6 +3036,7 @@ class LQSNCoachDesktopApp:
                             self._stop_support_select_follow()
                         elif ek == "rpc" and en == "education.cs_end_education":
                             self._trigger_cloud_push_async(reason="edu_end")
+                    self._handle_rainbow_auto_capture_events(evs)
                     self._render_current_state(force=False)
         except Exception as e:
             self._record_runtime_error("日志轮询", e)
@@ -3269,8 +3281,21 @@ class LQSNCoachDesktopApp:
             self.var_live_preview.set("○ 当前处于大厅 / 剧情 / 过场界面，游戏内浮窗已自动隐藏")
 
     def _start_equip_visual_follow(self) -> None:
-        """进入游戏「器材库」界面时启动外部只读 P1-A 无感跟拍线程（零模拟点击、零内存读取）。"""
+        """进入游戏「器材库」界面时启动外部只读 P1-A 无感跟拍线程（零模拟点击、零内存读取，与作战室跟拍严格互斥）。"""
         if self._closing or self._equip_scan_active:
+            return
+        ok_slot, lease_token, holder = storage_io.acquire_live_scan_slot(
+            "win_launcher",
+            "equip",
+            label="桌面端器材库自动跟拍",
+        )
+        if not ok_slot:
+            if holder and holder.get("owner") != "win_launcher":
+                lbl = str(holder.get("label") or holder.get("owner") or "作战室跟拍")
+                try:
+                    self.var_scan_status.set(f"◆ 当前已有跟拍进行中（{lbl}），已避免重复抓屏")
+                except Exception:
+                    pass
             return
         self._equip_scan_stop.clear()
         self._equip_scan_active = True
@@ -3280,11 +3305,13 @@ class LQSNCoachDesktopApp:
             pass
 
         def _worker() -> None:
+            sess = None
             try:
                 import equip_visual_scanner
                 import screen_capture
 
                 sess = equip_visual_scanner.EquipVisualScanSession()
+                self._equip_scan_session = sess
                 last_commit_count = 0
                 while not self._closing and not self._equip_scan_stop.is_set():
                     try:
@@ -3317,8 +3344,8 @@ class LQSNCoachDesktopApp:
                                         self.root.after(0, lambda m=msg: self.var_scan_status.set(m))
                                     except Exception:
                                         pass
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        storage_io.log_throttled_error("win_launcher.equip_visual_follow", exc)
                     self._equip_scan_stop.wait(0.45)
 
                 # 离开器材库时若尚未完整核销但识别到了 SSR，执行纯增量安全落盘（绝不误删）
@@ -3342,11 +3369,23 @@ class LQSNCoachDesktopApp:
                             except Exception:
                                 pass
             finally:
+                if sess is not None and hasattr(sess, "close"):
+                    try:
+                        sess.close()
+                    except Exception:
+                        pass
+                self._equip_scan_session = None
                 self._equip_scan_active = False
+                storage_io.release_live_scan_slot(lease_token)
 
-        t = threading.Thread(target=_worker, name="equip-visual-follow", daemon=True)
-        self._equip_scan_thread = t
-        t.start()
+        try:
+            t = threading.Thread(target=_worker, name="equip-visual-follow", daemon=True)
+            self._equip_scan_thread = t
+            t.start()
+        except Exception:
+            self._equip_scan_active = False
+            storage_io.release_live_scan_slot(lease_token)
+            raise
 
     def _stop_equip_visual_follow(self) -> None:
         self._equip_scan_stop.set()
@@ -3574,8 +3613,21 @@ class LQSNCoachDesktopApp:
         self._stop_note_visual_follow()
 
     def _start_note_visual_follow(self, view_name: str = "auto") -> None:
-        """进入游戏笔记 / 好友视图时启动后台只读 P1-B 无感跟拍线程（零模拟键鼠、零内存读取）。"""
+        """进入游戏笔记 / 好友视图时启动后台只读 P1-B 无感跟拍线程（零模拟键鼠、零内存读取，与作战室跟拍严格互斥）。"""
         if self._closing or self._note_scan_active:
+            return
+        ok_slot, lease_token, holder = storage_io.acquire_live_scan_slot(
+            "win_launcher",
+            "note",
+            label="桌面端笔记自动跟拍",
+        )
+        if not ok_slot:
+            if holder and holder.get("owner") != "win_launcher":
+                lbl = str(holder.get("label") or holder.get("owner") or "作战室跟拍")
+                try:
+                    self.var_scan_status.set(f"◆ 当前已有跟拍进行中（{lbl}），已避免重复抓屏")
+                except Exception:
+                    pass
             return
         self._note_scan_stop.clear()
         self._note_scan_active = True
@@ -3586,6 +3638,7 @@ class LQSNCoachDesktopApp:
             pass
 
         def _worker() -> None:
+            sess = None
             try:
                 import note_visual_scanner
                 import screen_capture
@@ -3614,8 +3667,8 @@ class LQSNCoachDesktopApp:
                                     self.root.after(0, lambda m=msg: self.var_scan_status.set(m))
                                 except Exception:
                                     pass
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        storage_io.log_throttled_error("win_launcher.note_visual_follow", exc)
                     self._note_scan_stop.wait(0.45)
 
                 # 离开笔记相关视图后自动收尾提交（三桶独立核销 + 4 道防误杀铁律）
@@ -3637,24 +3690,43 @@ class LQSNCoachDesktopApp:
                         except Exception:
                             pass
             finally:
+                if sess is not None and hasattr(sess, "close"):
+                    try:
+                        sess.close()
+                    except Exception:
+                        pass
                 self._note_scan_session = None
                 self._note_scan_active = False
+                storage_io.release_live_scan_slot(lease_token)
 
-        t = threading.Thread(target=_worker, name="note-visual-follow", daemon=True)
-        self._note_scan_thread = t
-        t.start()
+        try:
+            t = threading.Thread(target=_worker, name="note-visual-follow", daemon=True)
+            self._note_scan_thread = t
+            t.start()
+        except Exception:
+            self._note_scan_active = False
+            storage_io.release_live_scan_slot(lease_token)
+            raise
 
     def _stop_note_visual_follow(self) -> None:
         self._note_scan_stop.set()
 
     def _start_support_select_follow(self) -> None:
-        """进入开局选器材借卡页 (`formation_support_select_view_v2`) 时顺路启动 P1-C 借卡大佬只读识别。"""
+        """进入开局选器材借卡页 (`formation_support_select_view_v2`) 时顺路启动 P1-C 借卡大佬只读识别（与作战室跟拍互斥）。"""
         if self._closing or self._support_scan_active:
+            return
+        ok_slot, lease_token, _holder = storage_io.acquire_live_scan_slot(
+            "win_launcher",
+            "support",
+            label="桌面端借卡顺路识别",
+        )
+        if not ok_slot:
             return
         self._support_scan_stop.clear()
         self._support_scan_active = True
 
         def _worker() -> None:
+            sess = None
             try:
                 import equip_visual_scanner
                 import screen_capture
@@ -3662,13 +3734,14 @@ class LQSNCoachDesktopApp:
                 sess = equip_visual_scanner.SupportSelectScanSession(
                     known_friends=self._collect_known_friend_names(),
                 )
+                self._support_scan_session = sess
                 while not self._closing and not self._support_scan_stop.is_set():
                     try:
                         frame = screen_capture.capture_game_frame()
                         if frame is not None:
                             sess.feed_image(frame)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        storage_io.log_throttled_error("win_launcher.support_select_follow", exc)
                     self._support_scan_stop.wait(0.55)
 
                 if not self._closing and sess.lender_items:
@@ -3687,14 +3760,95 @@ class LQSNCoachDesktopApp:
                         except Exception:
                             pass
             finally:
+                if sess is not None and hasattr(sess, "close"):
+                    try:
+                        sess.close()
+                    except Exception:
+                        pass
+                self._support_scan_session = None
                 self._support_scan_active = False
+                storage_io.release_live_scan_slot(lease_token)
 
-        t = threading.Thread(target=_worker, name="support-select-follow", daemon=True)
-        self._support_scan_thread = t
-        t.start()
+        try:
+            t = threading.Thread(target=_worker, name="support-select-follow", daemon=True)
+            self._support_scan_thread = t
+            t.start()
+        except Exception:
+            self._support_scan_active = False
+            storage_io.release_live_scan_slot(lease_token)
+            raise
 
     def _stop_support_select_follow(self) -> None:
         self._support_scan_stop.set()
+
+    def _get_rainbow_auto_capture(self):
+        if self._rainbow_auto_capture is None:
+            try:
+                import note_scan_session
+
+                self._rainbow_auto_capture = note_scan_session.RainbowNoteAutoCaptureController(
+                    owner="win_launcher",
+                    on_captured=self._on_rainbow_note_captured,
+                )
+            except Exception as exc:
+                storage_io.log_throttled_error("win_launcher.init_rainbow_auto_capture", exc)
+                return None
+        return self._rainbow_auto_capture
+
+    def _handle_rainbow_auto_capture_events(self, evs: list[dict]) -> None:
+        if self._closing or not evs:
+            return
+        # 快速过滤：仅含相关视图或 note_rpc 事件时才进入控制器
+        relevant = [
+            ev for ev in evs
+            if isinstance(ev, dict)
+            and (
+                ev.get("kind") == "note_rpc"
+                or (
+                    ev.get("kind") in ("view_open", "view_close")
+                    and str(ev.get("name") or "") in (
+                        "train_note_trans_result_view",
+                        "education_end_reward_view",
+                        "education_auto_end_reward_view",
+                        "edu_end_note_breakdown_view",
+                        "activity_edu_extra_pt_reward_view",
+                        "favor_level_up_view",
+                        "message_box_view",
+                        "train_note_detail_view",
+                        "formation_train_note_select_view",
+                        "friend_main_view_v2",
+                    )
+                )
+            )
+        ]
+        if not relevant:
+            return
+        ctrl = self._get_rainbow_auto_capture()
+        if ctrl is None:
+            return
+        try:
+            st = self.mirror.state if self.mirror is not None else None
+            ctrl.handle_events(relevant, mirror_state=st)
+        except Exception as exc:
+            storage_io.log_throttled_error("win_launcher.rainbow_auto_capture", exc)
+
+    def _on_rainbow_note_captured(self, info: dict) -> None:
+        if self._closing or not isinstance(info, dict):
+            return
+        self._note_pool_mtime = -2.0
+        if self._dashboard_engine is not None:
+            try:
+                self._dashboard_engine.invalidate_caches()
+            except Exception:
+                pass
+        self._trigger_cloud_push_async(reason="rainbow_auto_capture")
+        msg = str(info.get("message") or "").strip()
+        if msg:
+            try:
+                self.root.after(0, lambda m=msg: self.var_scan_status.set(m))
+                self.root.after(0, lambda m=msg: self.var_live_preview.set(m))
+            except Exception:
+                pass
 
     def _start_cloud_pull_async(self) -> None:
         """启动时后台静默拉取并合并云漫游数据（默认关闭，仅用户开启后才发网络请求，绝不阻塞 UI）。"""
@@ -3707,7 +3861,8 @@ class LQSNCoachDesktopApp:
             with self._cloud_sync_lock:
                 try:
                     res = cloud_sync.pull_and_merge_if_enabled(docs_dir=self.docs_dir)
-                except Exception:
+                except Exception as exc:
+                    storage_io.log_throttled_error("win_launcher.cloud_pull", exc)
                     return
             if self._closing or not isinstance(res, dict) or res.get("skipped"):
                 return
@@ -3715,13 +3870,13 @@ class LQSNCoachDesktopApp:
                 self._note_pool_mtime = -2.0
                 try:
                     equipment_advisor.load_equip_data(force_reload=True)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    storage_io.log_throttled_error("win_launcher.cloud_pull.reload_equip", exc)
                 if self._dashboard_engine is not None:
                     try:
                         self._dashboard_engine.invalidate_caches()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        storage_io.log_throttled_error("win_launcher.cloud_pull.invalidate_caches", exc)
                 ver = int(res.get("version") or 0)
                 msg = f"● 多端云漫游已合并最新数据（版本 v{ver}）"
                 try:
@@ -3746,34 +3901,108 @@ class LQSNCoachDesktopApp:
             with self._cloud_sync_lock:
                 try:
                     cloud_sync.push_if_enabled(docs_dir=self.docs_dir)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    storage_io.log_throttled_error("win_launcher.cloud_push", exc, context=reason)
 
         threading.Thread(target=_worker, name=f"cloud-sync-push-{reason or 'auto'}", daemon=True).start()
 
     def _on_close(self) -> None:
-        if self._closing:
+        if getattr(self, "_closing", False):
             return
         self._closing = True
-        self._equip_scan_stop.set()
-        self._note_scan_stop.set()
-        self._support_scan_stop.set()
-        try:
-            self.hud.close_cleanly(quit_main_loop=False)
-        except Exception:
-            pass
-        if self.mirror is not None:
-            self.mirror.close()
-        if self._dashboard_srv is not None:
+
+        poll_job = getattr(self, "_live_scan_poll_job", None)
+        if poll_job is not None and getattr(self, "root", None) is not None:
             try:
-                self._dashboard_srv.shutdown()
-                self._dashboard_srv.server_close()
+                self.root.after_cancel(poll_job)
             except Exception:
                 pass
-        try:
-            self.root.destroy()
-        except Exception:
-            pass
+            self._live_scan_poll_job = None
+
+        for stop_attr in ("_equip_scan_stop", "_note_scan_stop", "_support_scan_stop"):
+            evt = getattr(self, stop_attr, None)
+            if evt is not None:
+                try:
+                    evt.set()
+                except Exception:
+                    pass
+
+        # 先收口作战室活跃跟拍线程（不阻塞提交）
+        dash_eng = getattr(self, "_dashboard_engine", None)
+        if dash_eng is not None and hasattr(dash_eng, "close_live_scans"):
+            try:
+                dash_eng.close_live_scans(commit=False)
+            except Exception:
+                pass
+
+        # 短超时 join 桌面端后台跟拍线程，避免退出卡死 UI
+        cur_thread = threading.current_thread()
+        for t_attr in ("_equip_scan_thread", "_note_scan_thread", "_support_scan_thread"):
+            th = getattr(self, t_attr, None)
+            if th is not None and th is not cur_thread and th.is_alive():
+                try:
+                    th.join(timeout=0.8)
+                except Exception:
+                    pass
+
+        # 显式关闭可能仍挂在实例上的视觉扫描会话（释放异步 OCR 队列与工作线程）
+        for sess_attr in ("_note_scan_session", "_equip_scan_session", "_support_scan_session", "_rainbow_auto_capture"):
+            sess = getattr(self, sess_attr, None)
+            if sess is not None:
+                try:
+                    if hasattr(sess, "close"):
+                        sess.close()
+                except Exception:
+                    pass
+                setattr(self, sess_attr, None)
+
+        # 关闭作战室日志监控器的 tailer 句柄
+        dash_mon = getattr(self, "_dashboard_monitor", None)
+        if dash_mon is not None:
+            try:
+                if hasattr(dash_mon, "close"):
+                    dash_mon.close()
+                elif getattr(dash_mon, "tailer", None) is not None:
+                    dash_mon.tailer.close()
+            except Exception:
+                pass
+
+        hud = getattr(self, "hud", None)
+        if hud is not None:
+            try:
+                hud.close_cleanly(quit_main_loop=False)
+            except Exception:
+                pass
+        mirror = getattr(self, "mirror", None)
+        if mirror is not None:
+            try:
+                mirror.close()
+            except Exception:
+                pass
+        dash_srv = getattr(self, "_dashboard_srv", None)
+        if dash_srv is not None:
+            try:
+                dash_srv.shutdown()
+                dash_srv.server_close()
+            except Exception:
+                pass
+
+        # 若已加载本地 OCR 引擎，有序关闭常驻子进程
+        ocr_mod = sys.modules.get("local_ocr")
+        if ocr_mod is not None:
+            eng = getattr(ocr_mod, "_DEFAULT_OCR_ENGINE", None)
+            if eng is not None and hasattr(eng, "close"):
+                try:
+                    eng.close()
+                except Exception:
+                    pass
+
+        root = getattr(self, "root", None)
+        if root is not None:
+            try:
+                root.destroy()
+            except Exception:
+                pass
 
     def run(self) -> None:
         self.root.mainloop()
@@ -3782,15 +4011,13 @@ class LQSNCoachDesktopApp:
 def main(skip_startup_guards: bool = False) -> None:
     if not skip_startup_guards:
         try:
-            import bootstrap
-
-            if bootstrap.warn_if_archive_temp_run(pc.BASE_DIR):
+            if pc.warn_if_archive_temp_run(pc.BASE_DIR):
                 return
-            acquired, _mutex_handle = bootstrap.acquire_single_instance_mutex()
+            acquired, _mutex_handle = pc.acquire_single_instance_mutex()
             if not acquired:
                 return
-        except Exception:
-            pass
+        except Exception as exc:
+            storage_io.log_throttled_error("win_launcher.startup_guards", exc)
     app = LQSNCoachDesktopApp()
     app.run()
 

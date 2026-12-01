@@ -22,6 +22,12 @@ if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
 from platform_compat import BASE_DIR, resolve_game_dirs
+try:
+    import game_constants
+    import hud_badges
+    import storage_io
+except ImportError:  # pragma: no cover
+    from src import game_constants, hud_badges, storage_io
 
 GUIDE_DB_FILE = os.path.join(BASE_DIR, "data", "equipment_guide_db.json")
 EQUIP_POOL_FILE = os.path.join(BASE_DIR, "data", "equip_pool.json")
@@ -39,8 +45,8 @@ EQUIP_DIRTY_EVENT_LABELS = {
     "card.cs_supactor_break_upgrade": "器材突破",
 }
 
-STAT_NAMES = {101: "投射", 102: "弹跳", 103: "防守", 104: "体能", 105: "运控", 106: "意识"}
-TRAIN_NAME_TO_ID = {v: k for k, v in STAT_NAMES.items()}
+STAT_NAMES = dict(game_constants.STAT_NAMES)
+TRAIN_NAME_TO_ID = dict(game_constants.STAT_NAME_TO_ID)
 
 COMMUNITY_TIER_SCORE = {
     "夯": 34.0,
@@ -73,13 +79,7 @@ def _file_mtime(path: str) -> float:
 
 
 def _atomic_write_json(path: str, payload: Any) -> None:
-    parent = os.path.dirname(path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2, ensure_ascii=False)
-    os.replace(tmp_path, path)
+    storage_io.atomic_write_json(path, payload, indent=2, ensure_ascii=False)
 
 
 def load_equip_overrides() -> dict:
@@ -88,8 +88,9 @@ def load_equip_overrides() -> dict:
     if not os.path.isfile(EQUIP_OVERRIDES_FILE):
         return default
     try:
-        with open(EQUIP_OVERRIDES_FILE, "r", encoding="utf-8") as f:
-            raw = json.load(f)
+        with storage_io.path_lock(EQUIP_OVERRIDES_FILE):
+            with open(EQUIP_OVERRIDES_FILE, "r", encoding="utf-8") as f:
+                raw = json.load(f)
         if not isinstance(raw, dict):
             return default
         owned_raw = raw.get("owned_overrides")
@@ -153,7 +154,7 @@ def set_equip_override(
     br = max(0, min(4, int(break_level)))
     aw = max(0, min(3, int(awake_level)))
 
-    with _SYNC_LOCK:
+    with _SYNC_LOCK, storage_io.path_lock(EQUIP_OVERRIDES_FILE):
         ov = load_equip_overrides()
         owned_map = dict(ov["owned_overrides"])
         excl_set = set(ov["excluded_cfg_ids"])
@@ -194,7 +195,7 @@ def clear_equip_override(cfg_id: int | str) -> dict:
     cfg_str = str(cfg_id).strip()
     if not cfg_str.isdigit():
         return {"ok": False, "error": f"无效器材 ID: {cfg_id}"}
-    with _SYNC_LOCK:
+    with _SYNC_LOCK, storage_io.path_lock(EQUIP_OVERRIDES_FILE):
         ov = load_equip_overrides()
         owned_map = dict(ov["owned_overrides"])
         excl_set = set(ov["excluded_cfg_ids"])
@@ -327,28 +328,26 @@ def load_equip_data(force_reload: bool = False) -> tuple[dict, dict, dict]:
     if _CACHED_DATA is not None and not force_reload and _CACHED_MTIMES == cur_mtimes:
         return _CACHED_DATA
 
+    guide_db = {"equipments": {}}
     if os.path.exists(GUIDE_DB_FILE):
-        with open(GUIDE_DB_FILE, encoding="utf-8") as f:
-            guide_db = json.load(f)
-    else:
-        guide_db = {"equipments": {}}
+        try:
+            with open(GUIDE_DB_FILE, encoding="utf-8") as f:
+                loaded_gd = json.load(f)
+            if isinstance(loaded_gd, dict):
+                guide_db = loaded_gd
+        except Exception as exc:
+            storage_io.log_throttled_error("equipment_advisor.load_guide_db", exc, context=GUIDE_DB_FILE)
+    raw_equip_pool = {"owned_cards": {}, "borrowed_cards": {}}
     if os.path.exists(EQUIP_POOL_FILE):
-        with open(EQUIP_POOL_FILE, encoding="utf-8") as f:
-            raw_equip_pool = json.load(f)
-    else:
-        raw_equip_pool = {"owned_cards": {}, "borrowed_cards": {}}
+        try:
+            with open(EQUIP_POOL_FILE, encoding="utf-8") as f:
+                loaded_ep = json.load(f)
+            if isinstance(loaded_ep, dict):
+                raw_equip_pool = loaded_ep
+        except Exception as exc:
+            storage_io.log_throttled_error("equipment_advisor.load_equip_pool", exc, context=EQUIP_POOL_FILE)
     equip_pool = apply_equip_overrides(raw_equip_pool, guide_db)
-    if os.path.exists(CHARS_FILE):
-        with open(CHARS_FILE, encoding="utf-8") as f:
-            raw_chars = json.load(f)
-    else:
-        raw_chars = []
-    chars_list = raw_chars.values() if isinstance(raw_chars, dict) else raw_chars
-    chars_by_id = {
-        int(c["id"]): c
-        for c in chars_list
-        if isinstance(c, dict) and c.get("kind") == "player"
-    }
+    chars_by_id = game_constants.load_characters_by_id(path=CHARS_FILE, players_only=True)
     _CACHED_DATA = (guide_db, equip_pool, chars_by_id)
     _CACHED_MTIMES = cur_mtimes
     return _CACHED_DATA
@@ -720,7 +719,7 @@ def sync_equip_pool(
     检测到旧版无 schema_version<2 缓存时自动洗白重建；返回值实时叠加 config/equip_overrides.json。
     """
     global _CACHED_DATA, _CACHED_MTIMES
-    with _SYNC_LOCK:
+    with _SYNC_LOCK, storage_io.multi_path_lock([EQUIP_POOL_FILE, EQUIP_OVERRIDES_FILE]):
         active_docs_dir, active_log_dir = _resolve_equip_sync_dirs(docs_dir=docs_dir, log_dir=log_dir)
         has_valid_docs = bool(active_docs_dir and os.path.isdir(active_docs_dir))
         has_valid_logs = bool(active_log_dir and os.path.isdir(active_log_dir))
@@ -1039,7 +1038,7 @@ def merge_visual_equip_scan(
     target_file = pool_file or EQUIP_POOL_FILE
     now_ts = round(time.time(), 3)
 
-    with _SYNC_LOCK:
+    with _SYNC_LOCK, storage_io.multi_path_lock([target_file, EQUIP_POOL_FILE, EQUIP_OVERRIDES_FILE]):
         guide_db, _, _ = load_equip_data()
         eq_map = guide_db.get("equipments") or {}
         id_to_meta: dict[int, dict] = {}
@@ -1214,7 +1213,7 @@ def merge_visual_borrow_lenders(
     target_file = pool_file or EQUIP_POOL_FILE
     now_ts = round(time.time(), 3)
 
-    with _SYNC_LOCK:
+    with _SYNC_LOCK, storage_io.multi_path_lock([target_file, EQUIP_POOL_FILE, EQUIP_OVERRIDES_FILE]):
         guide_db, _, _ = load_equip_data()
         eq_map = guide_db.get("equipments") or {}
         id_to_meta: dict[int, dict] = {}
@@ -1542,12 +1541,10 @@ def _resolve_focus_stat_name(focus_stat: Any = _UNSET) -> str:
 def _load_active_focus_stat_name() -> str:
     """读取 config/hud_config.json 中当前开启的专项偏科属性名（关闭时返回空串）。"""
     try:
-        if os.path.exists(HUD_CONFIG_FILE):
-            with open(HUD_CONFIG_FILE, "r", encoding="utf-8") as f:
-                cfg = json.load(f)
-            fc = cfg.get("focus") if isinstance(cfg, dict) else None
-            if isinstance(fc, dict) and fc.get("stat") is not None:
-                return STAT_NAMES.get(int(fc["stat"]), "")
+        cfg = storage_io.load_hud_config_safe(HUD_CONFIG_FILE)
+        fc = cfg.get("focus") if isinstance(cfg, dict) else None
+        if isinstance(fc, dict) and fc.get("stat") is not None:
+            return STAT_NAMES.get(int(fc["stat"]), "")
     except Exception:
         pass
     return ""
@@ -2238,6 +2235,11 @@ def main():
         print(f"❌ 未找到匹配角色：{args.char}")
         sys.exit(1)
     print(format_terminal_report(cid, mode=args.mode))
+
+
+hud_badges.register_hud_badge_callbacks(
+    check_lineup_and_equip_synergy_fn=check_lineup_and_equip_synergy,
+)
 
 
 if __name__ == "__main__":

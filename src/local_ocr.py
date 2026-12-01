@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+from collections import OrderedDict
 import hashlib
 import json
 import os
@@ -36,7 +37,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
-from screen_capture import _img_pixels
+from visual_primitives import img_pixels
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -420,7 +421,7 @@ def compute_nickname_strip_fingerprint(img, *, prefix: str = "v_nick_") -> str:
         if mx or my:
             gray = gray.crop((mx, my, w - mx, h - my))
 
-        pxs = _img_pixels(gray)
+        pxs = img_pixels(gray)
         if not pxs:
             return ""
         lo = min(pxs)
@@ -440,7 +441,7 @@ def compute_nickname_strip_fingerprint(img, *, prefix: str = "v_nick_") -> str:
         resample = getattr(getattr(Image, "Resampling", Image), "BILINEAR", 2)
         # 32-bit 水平梯度 dHash (9x4)
         h_img = stretched.resize((9, 4), resample)
-        h_px = _img_pixels(h_img)
+        h_px = img_pixels(h_img)
         bits = 0
         for row in range(4):
             base = row * 9
@@ -449,7 +450,7 @@ def compute_nickname_strip_fingerprint(img, *, prefix: str = "v_nick_") -> str:
 
         # 32-bit 垂直梯度 dHash (8x5)
         v_img = stretched.resize((8, 5), resample)
-        v_px = _img_pixels(v_img)
+        v_px = img_pixels(v_img)
         for row in range(4):
             r0 = row * 8
             r1 = (row + 1) * 8
@@ -761,10 +762,38 @@ class _PersistentWinRtOcrWorker:
                     proc.kill()
                 except Exception:
                     pass
+                try:
+                    proc.wait(timeout=0.2)
+                except Exception:
+                    pass
+            for pipe in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
 
     def close(self) -> None:
-        with self._lock:
-            self._close_locked()
+        try:
+            atexit.unregister(self.close)
+        except Exception:
+            pass
+        acquired = self._lock.acquire(timeout=0.3)
+        if acquired:
+            try:
+                self._close_locked()
+            finally:
+                self._lock.release()
+        else:
+            # 另一线程可能正阻塞在 stdout.readline()，直接强杀子进程解除阻塞，避免 close() 永久卡死
+            self._ready = False
+            proc = self._proc
+            self._proc = None
+            if proc is not None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
 
 
 def _tight_crop_single_line_text(rgb_img):
@@ -1009,13 +1038,16 @@ class LocalOcrEngine:
         self.timeout = float(timeout)
         self.use_persistent_winrt = bool(use_persistent_winrt)
         self._winrt_disabled_reason: str = ""
-        self._nick_ocr_cache: dict[str, dict] = {}
+        self._nick_ocr_cache: OrderedDict[str, dict] = OrderedDict()
+        self._nick_cache_max_size: int = 512
         self._cache_lock = threading.Lock()
+        self._worker_init_lock = threading.Lock()
         self._winrt_worker: Optional[_PersistentWinRtOcrWorker] = None
 
     def close(self) -> None:
-        worker = self._winrt_worker
-        self._winrt_worker = None
+        with self._worker_init_lock:
+            worker = self._winrt_worker
+            self._winrt_worker = None
         if worker is not None:
             worker.close()
 
@@ -1081,10 +1113,14 @@ class LocalOcrEngine:
 
         res: Optional[dict] = None
         if self.use_persistent_winrt:
-            if self._winrt_worker is None:
-                self._winrt_worker = _PersistentWinRtOcrWorker()
-                atexit.register(self._winrt_worker.close)
-            res = self._winrt_worker.recognize(img, lang=use_lang, timeout=use_timeout)
+            worker = self._winrt_worker
+            if worker is None:
+                with self._worker_init_lock:
+                    if self._winrt_worker is None:
+                        self._winrt_worker = _PersistentWinRtOcrWorker()
+                        atexit.register(self._winrt_worker.close)
+                    worker = self._winrt_worker
+            res = worker.recognize(img, lang=use_lang, timeout=use_timeout)
         if res is None:
             res = _winrt_ocr_image(img, lang=use_lang, timeout=use_timeout)
         if not res.get("ok") and res.get("error") in ("ocr_language_unavailable", "FileNotFoundError"):
@@ -1110,15 +1146,19 @@ class LocalOcrEngine:
         if fp and self.backend is None:
             with self._cache_lock:
                 cached = self._nick_ocr_cache.get(fp)
+                if cached is not None:
+                    self._nick_ocr_cache.move_to_end(fp)
         if cached is not None:
             ocr_res = cached
         else:
             ocr_res = self.recognize_text(img, lang=lang, single_line=True)
             if fp and self.backend is None and ocr_res.get("backend") not in ("unavailable", "none"):
                 with self._cache_lock:
-                    if len(self._nick_ocr_cache) >= 512:
-                        self._nick_ocr_cache.clear()
                     self._nick_ocr_cache[fp] = ocr_res
+                    self._nick_ocr_cache.move_to_end(fp)
+                    max_sz = max(1, int(self._nick_cache_max_size or 512))
+                    while len(self._nick_ocr_cache) > max_sz:
+                        self._nick_ocr_cache.popitem(last=False)
         raw_text = clean_ocr_text(ocr_res.get("text") or "")
 
         # 过滤掉纯占位词（如 "好友助战" / "COACH"）
@@ -1172,13 +1212,18 @@ class LocalOcrEngine:
 
 
 _DEFAULT_OCR_ENGINE: Optional[LocalOcrEngine] = None
+_DEFAULT_OCR_ENGINE_LOCK = threading.Lock()
 
 
 def get_default_ocr_engine() -> LocalOcrEngine:
     global _DEFAULT_OCR_ENGINE
-    if _DEFAULT_OCR_ENGINE is None:
-        _DEFAULT_OCR_ENGINE = LocalOcrEngine()
-    return _DEFAULT_OCR_ENGINE
+    eng = _DEFAULT_OCR_ENGINE
+    if eng is None:
+        with _DEFAULT_OCR_ENGINE_LOCK:
+            if _DEFAULT_OCR_ENGINE is None:
+                _DEFAULT_OCR_ENGINE = LocalOcrEngine()
+            eng = _DEFAULT_OCR_ENGINE
+    return eng
 
 
 def recognize_text(

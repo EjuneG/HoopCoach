@@ -422,13 +422,30 @@ def _infer_role_and_affinity(
                 preferred_roles.append("得分手")
 
     # 6. 球风流派偏好（速度 / 力量 / 技巧）
+    # 仅针对「自身出对应色卡生效」的技能（如 速卡威力/使用速卡/速克制增强·加深）；
+    # 严禁将「对方/对位使用某色卡」或「降低对位某色卡威力」的敌方反制技误标为自身流派！
+    is_enemy_style_counter = any(
+        k in desc
+        for k in (
+            "对方使用速卡",
+            "对方使用力卡",
+            "对方使用技卡",
+            "对位球员使用速卡",
+            "对位球员使用力卡",
+            "对位球员使用技卡",
+            "降低对位球员速卡",
+            "降低对位球员力卡",
+            "降低对位球员技卡",
+        )
+    )
     preferred_style = ""
-    if any(k in full for k in ("速卡", "速度优势", "速度强势", "快速启动", "电光石火", "速克制")):
-        preferred_style = "速度"
-    elif any(k in full for k in ("力卡", "力量优势", "力量强势", "力克制")):
-        preferred_style = "力量"
-    elif any(k in full for k in ("技卡", "技术优势", "稳步精进", "千锤百炼", "技克制")):
-        preferred_style = "技巧"
+    if not is_enemy_style_counter:
+        if any(k in full for k in ("速卡", "速度优势", "速度强势", "快速启动", "电光石火", "速克制")):
+            preferred_style = "速度"
+        elif any(k in full for k in ("力卡", "力量优势", "力量强势", "力克制")):
+            preferred_style = "力量"
+        elif any(k in full for k in ("技卡", "技术优势", "稳步精进", "千锤百炼", "技克制")):
+            preferred_style = "技巧"
 
     # 7. 关联六维属性偏好与动作威力主副系数
     preferred_attrs, action_attr_weights = _extract_preferred_attrs_and_weights(name, desc, short_desc)
