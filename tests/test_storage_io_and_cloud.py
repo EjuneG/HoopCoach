@@ -112,7 +112,8 @@ class TestStorageIoPrimitives(unittest.TestCase):
 
             errors: list[Exception] = []
             stop_readers = threading.Event()
-            read_ok_count = 0
+            safe_read_ok_count = 0
+            raw_read_ok_count = 0
 
             def _writer(wid: int) -> None:
                 try:
@@ -124,33 +125,57 @@ class TestStorageIoPrimitives(unittest.TestCase):
                 except Exception as exc:  # pragma: no cover
                     errors.append(exc)
 
-            def _reader() -> None:
-                nonlocal read_ok_count
+            def _safe_reader() -> None:
+                nonlocal safe_read_ok_count
                 try:
                     while not stop_readers.is_set():
-                        with open(target, "r", encoding="utf-8") as f:
-                            obj = json.load(f)
+                        obj, status = storage_io.read_json_safe(target, default=None, locked=False)
+                        if status != "ok":
+                            raise AssertionError(f"read_json_safe 返回异常状态: {status!r}")
                         if not isinstance(obj, dict) or "writer" not in obj or "seq" not in obj:
                             raise AssertionError(f"读到异常结构: {obj!r}")
-                        read_ok_count += 1
+                        safe_read_ok_count += 1
                 except Exception as exc:  # pragma: no cover
                     errors.append(exc)
 
-            readers = [threading.Thread(target=_reader) for _ in range(2)]
+            def _raw_reader() -> None:
+                nonlocal raw_read_ok_count
+                try:
+                    while not stop_readers.is_set():
+                        try:
+                            with open(target, "r", encoding="utf-8") as f:
+                                raw_text = f.read()
+                        except PermissionError:
+                            # Windows 并发 os.replace 瞬态打开冲突：短退避后重试，绝不吞 JSON 撕裂错误
+                            time.sleep(0.001)
+                            continue
+                        obj = json.loads(raw_text)
+                        if not isinstance(obj, dict) or "writer" not in obj or "seq" not in obj:
+                            raise AssertionError(f"读到异常结构: {obj!r}")
+                        raw_read_ok_count += 1
+                        time.sleep(0.0005)
+                except Exception as exc:  # pragma: no cover
+                    errors.append(exc)
+
+            readers = [
+                threading.Thread(target=_safe_reader),
+                threading.Thread(target=_raw_reader),
+            ]
             writers = [threading.Thread(target=_writer, args=(i,)) for i in range(6)]
             for r in readers:
                 r.start()
             for w in writers:
                 w.start()
             for w in writers:
-                w.join(timeout=15.0)
+                w.join(timeout=20.0)
                 self.assertFalse(w.is_alive())
             stop_readers.set()
             for r in readers:
                 r.join(timeout=5.0)
 
             self.assertEqual(errors, [])
-            self.assertGreater(read_ok_count, 0)
+            self.assertGreater(safe_read_ok_count, 0)
+            self.assertGreater(raw_read_ok_count, 0)
             with open(target, "r", encoding="utf-8") as f:
                 final_obj = json.load(f)
             self.assertIn("writer", final_obj)
@@ -158,6 +183,79 @@ class TestStorageIoPrimitives(unittest.TestCase):
             # 严禁残留任何 .tmp 临时文件
             leftovers = [name for name in os.listdir(os.path.dirname(target)) if name.endswith(".tmp")]
             self.assertEqual(leftovers, [])
+
+    def test_atomic_write_retries_transient_permission_error_on_replace(self):
+        """模拟 Windows 并发读锁导致 os.replace 瞬态 PermissionError，退避重试后应成功落盘且无 .tmp 残留。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "retry_ok.json")
+            real_replace = os.replace
+            calls = {"n": 0}
+
+            def _flaky_replace(src: str, dst: str) -> None:
+                calls["n"] += 1
+                if calls["n"] <= 2:
+                    raise PermissionError(13, "Access is denied")
+                real_replace(src, dst)
+
+            with mock.patch("os.replace", side_effect=_flaky_replace), mock.patch.object(
+                storage_io.time, "sleep"
+            ) as mock_sleep:
+                storage_io.atomic_write_json(target, {"ok": True, "tries": 3})
+
+            self.assertEqual(calls["n"], 3)
+            self.assertEqual(mock_sleep.call_count, 2)
+            with open(target, "r", encoding="utf-8") as f:
+                self.assertEqual(json.load(f), {"ok": True, "tries": 3})
+            self.assertEqual([n for n in os.listdir(tmp) if n.endswith(".tmp")], [])
+
+    def test_atomic_write_raises_after_exhausting_permission_error_retries_and_cleans_tmp(self):
+        """持续 PermissionError 耗尽重试后必须如实抛错，并在 finally 中清理 .tmp 文件。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "retry_exhausted.json")
+            with mock.patch(
+                "os.replace", side_effect=PermissionError(13, "Access is denied")
+            ) as mock_replace, mock.patch.object(storage_io.time, "sleep"):
+                with self.assertRaises(PermissionError):
+                    storage_io.atomic_write_json(target, {"k": "v"})
+            self.assertEqual(mock_replace.call_count, storage_io._WIN_LOCK_RETRY_ATTEMPTS)
+            self.assertFalse(os.path.exists(target))
+            self.assertEqual(os.listdir(tmp), [])
+
+    def test_read_json_safe_retries_transient_permission_error_without_masking_corrupt(self):
+        """read_json_safe 遇瞬态 PermissionError 应短重试并成功读出；遇真损坏 JSON 必须立即返回 corrupt 不重试。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            ok_path = os.path.join(tmp, "ok.json")
+            storage_io.atomic_write_json(ok_path, {"v": 42})
+
+            real_open = open
+            calls = {"n": 0}
+
+            def _flaky_open(file, mode="r", *args, **kwargs):
+                if os.path.abspath(str(file)) == os.path.abspath(ok_path) and "r" in mode:
+                    calls["n"] += 1
+                    if calls["n"] <= 2:
+                        raise PermissionError(13, "Permission denied")
+                return real_open(file, mode, *args, **kwargs)
+
+            with mock.patch("builtins.open", side_effect=_flaky_open), mock.patch.object(
+                storage_io.time, "sleep"
+            ) as mock_sleep:
+                data, status = storage_io.read_json_safe(ok_path, default={}, locked=False)
+
+            self.assertEqual(status, "ok")
+            self.assertEqual(data, {"v": 42})
+            self.assertEqual(calls["n"], 3)
+            self.assertEqual(mock_sleep.call_count, 2)
+
+            # 真损坏 JSON 绝不重试也绝不误判为 ok
+            bad_path = os.path.join(tmp, "corrupt.json")
+            with open(bad_path, "w", encoding="utf-8") as f:
+                f.write('{"broken": ')
+            with mock.patch.object(storage_io.time, "sleep") as mock_sleep_bad:
+                bad_data, bad_status = storage_io.read_json_safe(bad_path, default={"fb": 1}, locked=False)
+            self.assertEqual(bad_status, "corrupt")
+            self.assertEqual(bad_data, {"fb": 1})
+            self.assertEqual(mock_sleep_bad.call_count, 0)
 
     def test_atomic_write_cleans_tmp_on_replace_failure(self):
         with tempfile.TemporaryDirectory() as tmp:

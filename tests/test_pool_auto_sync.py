@@ -691,18 +691,20 @@ class TestPoolAutoSync(unittest.TestCase):
             with open(dirty_log, "w", encoding="utf-8") as f:
                 f.write("[18:00:01] request_call:    note.cs_compound_note    {}\n")
                 f.write("[18:00:02] dispatch:    card.sc_add_supactor    {}\n")
+            newer_ts = time.time() + 10.0
+            os.utime(dirty_log, (newer_ts, newer_ts))
 
             note_cache = os.path.join(tmp, "note_pool.json")
             equip_cache = os.path.join(tmp, "equip_pool.json")
             note_ov = os.path.join(tmp, "note_overrides.json")
             equip_ov = os.path.join(tmp, "equip_overrides.json")
 
-            # 验证 LiveLogMirror 实时捕获库存脏标
-            mirror = log_mirror.LiveLogMirror(log_dir)
-            self.assertTrue(mirror.attach_latest())
-            self.assertIn("note.cs_compound_note", mirror.inventory_dirty_flags)
-            self.assertIn("card.sc_add_supactor", mirror.inventory_dirty_flags)
-            mirror.close()
+            # 验证 LiveLogMirror 实时捕获库存脏标，并通过上下文管理器确保任何异常前均释放文件句柄
+            with log_mirror.LiveLogMirror(log_dir) as mirror:
+                self.assertTrue(mirror.attach_latest())
+                self.assertEqual(os.path.basename(mirror.log_path or ""), "11_29___18_00_00___log.txt")
+                self.assertIn("note.cs_compound_note", mirror.inventory_dirty_flags)
+                self.assertIn("card.sc_add_supactor", mirror.inventory_dirty_flags)
 
             with (
                 patch.object(note_advisor, "NOTE_POOL_CACHE_FILE", note_cache),
@@ -792,8 +794,35 @@ class TestPoolAutoSync(unittest.TestCase):
                     self.assertIn(11002, {e["cfg_id"] for e in box3["owned_equips"]})
                     self.assertNotIn(35002, {e["cfg_id"] for e in box3["owned_equips"]})
                 finally:
+                    live_mon.close()
                     srv.shutdown()
                     srv.server_close()
+
+    def test_log_mirror_equal_mtime_tiebreak_and_context_manager_cleanup(self):
+        """同 mtime 时按日志文件名确定性选最新，且异常退出 with 时必定释放底层句柄（防 Windows WinError 32）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            old_log = os.path.join(tmp, "11_27___13_00_00___log.txt")
+            new_log = os.path.join(tmp, "11_29___18_00_00___log.txt")
+            with open(old_log, "w", encoding="utf-8") as f:
+                f.write("[13:00:00] heartbeat\n")
+            with open(new_log, "w", encoding="utf-8") as f:
+                f.write("[18:00:01] request_call:    note.cs_compound_note    {}\n")
+            # 显式将两份日志设为完全一致的 mtime，模拟 Windows 粗粒度时钟同刻写入
+            same_ts = time.time() - 60.0
+            os.utime(old_log, (same_ts, same_ts))
+            os.utime(new_log, (same_ts, same_ts))
+
+            holder = None
+            with self.assertRaises(RuntimeError):
+                with log_mirror.LiveLogMirror(tmp) as mirror:
+                    holder = mirror
+                    self.assertTrue(mirror.attach_latest())
+                    self.assertEqual(os.path.basename(mirror.log_path or ""), "11_29___18_00_00___log.txt")
+                    self.assertIn("note.cs_compound_note", mirror.inventory_dirty_flags)
+                    self.assertIsNotNone(mirror.fp)
+                    raise RuntimeError("simulated test assertion failure")
+            self.assertIsNotNone(holder)
+            self.assertIsNone(holder.fp)
 
 
 if __name__ == "__main__":

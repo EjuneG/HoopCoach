@@ -135,13 +135,33 @@ class LiveLogMirror:
                 pass
             self.fp = None
 
+    def __enter__(self) -> "LiveLogMirror":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
     def _find_latest_log(self) -> Optional[str]:
         if not self.log_dir or not os.path.isdir(self.log_dir):
             return None
         files = glob.glob(os.path.join(self.log_dir, "*.txt"))
         if not files:
             return None
-        return max(files, key=os.path.getmtime)
+
+        def _sort_key(p: str) -> tuple[int, str]:
+            try:
+                mt_ns = int(os.stat(p).st_mtime_ns)
+            except OSError:
+                mt_ns = -1
+            return (mt_ns, os.path.basename(p))
+
+        return max(files, key=_sort_key)
 
     _FAST_SKIP_PREFIXES = (
         "\t",

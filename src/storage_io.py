@@ -45,6 +45,66 @@ _HUD_CACHE_GUARD = threading.Lock()
 _HUD_CONFIG_CACHE: dict[str, tuple[Optional[tuple[int, int]], int, dict]] = {}
 _HUD_CONFIG_VERSIONS: dict[str, int] = {}
 
+_WIN_LOCK_RETRY_ATTEMPTS = 25
+_WIN_LOCK_RETRY_BASE_DELAY = 0.003
+_WIN_LOCK_RETRY_MAX_DELAY = 0.05
+_WIN_TRANSIENT_WINERRORS = (5, 32, 33)
+
+
+def _is_transient_lock_error(exc: BaseException) -> bool:
+    """识别 Windows 并发读写/替换瞬态锁冲突（PermissionError 或 WinError 5/32/33）。"""
+    if isinstance(exc, PermissionError):
+        return True
+    if isinstance(exc, OSError):
+        if getattr(exc, "winerror", None) in _WIN_TRANSIENT_WINERRORS:
+            return True
+    return False
+
+
+def _replace_with_retry(
+    src: str,
+    dst: str,
+    *,
+    max_attempts: int = _WIN_LOCK_RETRY_ATTEMPTS,
+    base_delay: float = _WIN_LOCK_RETRY_BASE_DELAY,
+    max_delay: float = _WIN_LOCK_RETRY_MAX_DELAY,
+) -> None:
+    """跨平台安全 `os.replace`：遇 Windows 瞬态 PermissionError/共享锁冲突时短退避重试。"""
+    attempts = max(1, int(max_attempts))
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            if attempt + 1 >= attempts or not _is_transient_lock_error(exc):
+                raise
+            delay = min(max_delay, base_delay * (attempt + 1))
+            if delay > 0:
+                time.sleep(delay)
+
+
+def _read_text_with_retry(
+    path: str,
+    *,
+    encoding: str = "utf-8",
+    max_attempts: int = _WIN_LOCK_RETRY_ATTEMPTS,
+    base_delay: float = _WIN_LOCK_RETRY_BASE_DELAY,
+    max_delay: float = _WIN_LOCK_RETRY_MAX_DELAY,
+) -> str:
+    """读取文本并在遇 Windows 瞬态 PermissionError/共享锁冲突时短退避重试（绝不掩盖损坏内容）。"""
+    attempts = max(1, int(max_attempts))
+    for attempt in range(attempts):
+        try:
+            with open(path, "r", encoding=encoding) as f:
+                return f.read()
+        except OSError as exc:
+            if attempt + 1 >= attempts or not _is_transient_lock_error(exc):
+                raise
+            delay = min(max_delay, base_delay * (attempt + 1))
+            if delay > 0:
+                time.sleep(delay)
+    raise PermissionError(f"Failed to read {path} after {attempts} attempts")
+
 
 def normalize_lock_path(path: str | os.PathLike[str]) -> str:
     """将任意路径规范化为跨模块一致的锁分桶键。"""
@@ -175,7 +235,7 @@ def atomic_write_bytes(
                             os.fsync(f.fileno())
                         except OSError:
                             pass
-            os.replace(tmp_path, abs_target)
+            _replace_with_retry(tmp_path, abs_target)
             _bump_path_version_on_write(norm_key)
         finally:
             if os.path.exists(tmp_path):
@@ -238,8 +298,10 @@ def read_json_safe(
         if not target or not os.path.exists(target):
             return (_clone_json_obj(default), "missing")
         try:
-            with open(target, "r", encoding="utf-8") as f:
-                return (json.load(f), "ok")
+            raw = _read_text_with_retry(target, encoding="utf-8")
+            return (json.loads(raw), "ok")
+        except FileNotFoundError:
+            return (_clone_json_obj(default), "missing")
         except Exception:
             return (_clone_json_obj(default), "corrupt")
 
@@ -317,8 +379,8 @@ def load_hud_config_safe(
             return normalizer(raw_copy) if callable(normalizer) else raw_copy
 
         try:
-            with open(target, "r", encoding="utf-8") as f:
-                loaded = json.load(f)
+            raw = _read_text_with_retry(target, encoding="utf-8")
+            loaded = json.loads(raw)
             if not isinstance(loaded, dict):
                 raise ValueError("hud_config root must be a JSON object")
             fresh_raw = _clone_json_obj(loaded)
