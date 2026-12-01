@@ -453,6 +453,68 @@ export function renderSingleRunDetail(d) {
       `;
     })()}
 
+    ${(() => {
+      const hasSpField = d.note_superpower_trigger_stars != null || Array.isArray(d.note_superpower_events);
+      const spEvents = Array.isArray(d.note_superpower_events) ? d.note_superpower_events : [];
+      const trigStars = Number(d.note_superpower_trigger_stars || 0);
+      const trigCnt = Number(d.note_superpower_trigger_count || 0);
+      const carryStars = Number(d.note_superpower_carry_stars || 0);
+      const carryCnt = Number(d.note_superpower_carry_count || 0);
+      const statGain = Number(d.note_superpower_stat_gain || 0);
+      const settleCnt = spEvents.length || Number(d.note_superpower_settle_count || 0);
+      if (!hasSpField) {
+        return `
+          <section class="panel">
+            <div class="panel-head">
+              <h3 class="panel-title">笔记 · 经理的超能力</h3>
+              <span class="panel-sub">早期历史归档（原始游戏日志已被清理，无法回溯；现存日志与后续新局均已自动统计）</span>
+            </div>
+          </section>
+        `;
+      }
+      if (carryStars <= 0 && trigStars <= 0 && settleCnt <= 0) return "";
+      const sumParts = [
+        `触发总星数 ${trigStars}★`,
+        `触发 ${trigCnt} 次`,
+      ];
+      if (statGain > 0) sumParts.push(`累计全六维 +${statGain}`);
+      if (carryStars > 0) sumParts.push(`开局携带 ${carryStars}★ (${carryCnt}条)`);
+      if (settleCnt > 0) sumParts.push(`共 ${settleCnt} 次笔记结算`);
+      return `
+        <section class="panel">
+          <div class="panel-head">
+            <h3 class="panel-title">笔记 · 经理的超能力</h3>
+            <span class="panel-sub">${esc(sumParts.join(" · "))}</span>
+          </div>
+          ${spEvents.length ? `
+            <div class="slot-results-grid">
+              ${spEvents.map((ev) => {
+                const hit = Number(ev.stars || 0) > 0;
+                const cls = hit ? "is-ok" : "";
+                const badge = hit
+                  ? `<span class="badge badge-green">+${ev.stars}★</span>`
+                  : '<span class="badge badge-muted">0★ 未触发</span>';
+                const rndTag = Number(ev.exp_round || 0) > 0 ? `R${ev.exp_round}` : "";
+                const items = Array.isArray(ev.items) ? ev.items : [];
+                const bodyTxt = hit
+                  ? `${items.map((x) => `${x.star}★(全+${x.per_stat})`).join(" + ")} · 共+${ev.stat_gain}`
+                  : "本次笔记传承未触发经理的超能力";
+                return `
+                  <div class="slot-result-chip ${cls}">
+                    <div class="slot-result-head">
+                      <span class="slot-result-idx num">第${ev.index}次传承${rndTag ? " · " + rndTag : ""}</span>
+                      ${badge}
+                    </div>
+                    <div class="slot-result-body">${esc(bodyTxt)}</div>
+                  </div>
+                `;
+              }).join("")}
+            </div>
+          ` : `<div class="empty-tip">本局共触发 ${trigStars}★（${trigCnt} 次）</div>`}
+        </section>
+      `;
+    })()}
+
     <section class="panel">
       <div class="panel-head">
         <h3 class="panel-title">主要分歧回合</h3>
@@ -503,6 +565,7 @@ export async function renderRunCompare(idA, idB) {
     ["商店购买数", a.store_buys, b.store_buys, b.store_buys - a.store_buys, false],
     ["经理转盘", `${a.slot_machines}${Number(a.slot_success_count || 0) + Number(a.slot_fail_count || 0) > 0 ? ` (${a.slot_success_count}中${a.slot_fail_count}黑)` : ""}`, `${b.slot_machines}${Number(b.slot_success_count || 0) + Number(b.slot_fail_count || 0) > 0 ? ` (${b.slot_success_count}中${b.slot_fail_count}黑)` : ""}`, b.slot_machines - a.slot_machines, false],
     ["笔记继承彩蛋", a.note_egg_seen === true ? `有 (${a.note_egg_seen_count || 1}次)` : (a.note_egg_seen === false ? "无" : "未统计"), b.note_egg_seen === true ? `有 (${b.note_egg_seen_count || 1}次)` : (b.note_egg_seen === false ? "无" : "未统计"), Number(b.note_egg_seen_count || 0) - Number(a.note_egg_seen_count || 0), false],
+    ["经理的超能力", a.note_superpower_trigger_stars != null ? `${a.note_superpower_trigger_stars}★ (${a.note_superpower_trigger_count || 0}次/+${a.note_superpower_stat_gain || 0})` : "未统计", b.note_superpower_trigger_stars != null ? `${b.note_superpower_trigger_stars}★ (${b.note_superpower_trigger_count || 0}次/+${b.note_superpower_stat_gain || 0})` : "未统计", Number(b.note_superpower_trigger_stars || 0) - Number(a.note_superpower_trigger_stars || 0), false],
   ];
 
   area.innerHTML = `

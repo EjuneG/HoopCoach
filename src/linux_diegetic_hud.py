@@ -2868,7 +2868,11 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
                         title_p = (
                             "🛒 【周末商店购买后 · 实时重算参谋】"
                             if "edu_store_info" in tok and "team_building_list" not in tok
-                            else ("⚡ 【周六加训 / 外出 & 商店全局参谋】" if wk_adv.get("has_weekend_train") else "🌴 【周末出行 & 商店全局参谋】")
+                            else (
+                                ("⚡ 【周日加训 / 外出 & 商店全局参谋】" if int(state.get("weekend_day", 1) or 1) == 2 else "⚡ 【周六加训 / 外出 & 商店全局参谋】")
+                                if wk_adv.get("has_weekend_train")
+                                else "🌴 【周末出行 & 商店全局参谋】"
+                            )
                         )
                         print_weekend_advice(state, wk_adv, title_prefix=title_p)
                         if hud:

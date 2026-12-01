@@ -574,7 +574,7 @@ class TestV010EVCore(unittest.TestCase):
     def test_14_independent_shop_hud_ycjm02_and_wangyue_exact_threshold(self):
         import hud_badges as hb
 
-        # 场景 A：望月 Lv3 (60体线)，当前 66 体（尚未破线，虽本训 -20 后将跌破，但本回合被动生效中且 0% 失败率 -> 绝不早一回合催买药）
+        # 场景 A：望月 Lv3 (60体线)，当前 66 体且本训 -20 ➔ 46 < 60（训练后体力不足导致望月被动无法触发），商店有稳定药且不破底仓 -> 必须提示先买药保训后望月
         st = _make_base_state(exp_round=17, round_no=11, ps=66, gold=180)
         st["main_char_id"] = 1046
         st["teammate_char_ids"] = [1007, 1012, 1013, 1030]
@@ -586,10 +586,17 @@ class TestV010EVCore(unittest.TestCase):
         cmd_ok = _make_cmd(2, {102: 38, 106: 14}, mate_ids=[1007], mate_count=1, fail_rate=0, ps=-20)
         scored = lc.score_training_turn(st, [cmd_ok], self.strategy)
 
-        # 1) 未破线时绝不提前一回合催买药
-        self.assertEqual(lc.extract_weekday_shop_badge(st, scored), "")
-        self.assertFalse(any("精力饮料" in t for t in lc.format_weekday_hud_tips(st, scored, include_shop=True)))
-        self.assertNotIn("精力饮料", lc.format_weekday_shop_tip(st, scored_cmds=scored, strategy=self.strategy))
+        # 1) 本训扣体后将跌破望月60体线（66-20=46<60）时，三处出口统一提醒先买稳定体力药保训后望月
+        self.assertIn("保训后望月60体", lc.extract_weekday_shop_badge(st, scored))
+        self.assertTrue(any("保训后望月60体" in t for t in lc.format_weekday_hud_tips(st, scored, include_shop=True)))
+        self.assertIn("保训后望月", lc.format_weekday_shop_tip(st, scored_cmds=scored, strategy=self.strategy))
+
+        # 1b) 若训练后仍 >= 60体（例如 80-20=60），绝不误催买药
+        st_safe = lc.clone_state_snapshot(st)
+        st_safe["ps"] = 80
+        scored_safe = lc.score_training_turn(st_safe, [cmd_ok], self.strategy)
+        self.assertEqual(lc.extract_weekday_shop_badge(st_safe, scored_safe), "")
+        self.assertNotIn("精力饮料", lc.format_weekday_shop_tip(st_safe, scored_cmds=scored_safe, strategy=self.strategy))
 
         # 2) 当真正跌破 60 体线（ps=56 < 60）且买完不破 120 金底仓时，ycjm02 独立商店微窗立刻精准亮灯且顶栏解耦
         st_below = lc.clone_state_snapshot(st)
@@ -609,16 +616,17 @@ class TestV010EVCore(unittest.TestCase):
         trough_fallback = hb.build_weekday_trough_line(st_below, scored_below, include_shop=True)
         self.assertIn("保望月", trough_fallback, f"单行顶栏兜底模式望月买药被覆盖: {trough_fallback}")
 
-        # 4) 复现实机 58 体现场：望月 Lv7 (55体线) 当前 58 体、0% 失败率 -> 严禁提前一回合提示买精力药；跌至 54 体时立刻提醒
-        st_58 = _make_base_state(exp_round=5, round_no=5, ps=58, gold=200)
+        # 4) 复现实机 56 体 (ER=33, -20体->36) 与 78 体 (ER=39, -25体->53) 现场：望月 Lv7 (55体线)，商店有稳定药且钱足时必须提示保训后望月55体
+        st_58 = _make_base_state(exp_round=33, round_no=26, ps=56, gold=111)
+        st_58["note_egg_bought"] = True
         st_58["main_char_id"] = 1007
         st_58["teammate_char_ids"] = [1046, 1012, 1013, 1030]
         st_58["char_talents"] = {1012: {101201: 7}}  # 望月 55 体线
-        st_58["store_items"] = [{"id": 1001, "num": 2, "price": 30}]
-        cmd_58 = _make_cmd(4, {104: 42, 102: 12}, mate_ids=[1046], mate_count=1, fail_rate=0, ps=-18)
+        st_58["store_items"] = [{"id": 1001, "num": 1, "price": 30}]
+        cmd_58 = _make_cmd(4, {104: 42, 102: 12}, mate_ids=[1046], mate_count=1, fail_rate=0, ps=-20)
         scored_58 = lc.score_training_turn(st_58, [cmd_58], self.strategy)
-        self.assertEqual(lc.extract_weekday_shop_badge(st_58, scored_58), "", "58体>=望月55体线且0%失败率时不得早一回合催买药")
-        self.assertNotIn("精力饮料", lc.format_weekday_shop_tip(st_58, scored_cmds=scored_58, strategy=self.strategy))
+        self.assertIn("保训后望月55体", lc.extract_weekday_shop_badge(st_58, scored_58))
+        self.assertIn("保训后望月", lc.format_weekday_shop_tip(st_58, scored_cmds=scored_58, strategy=self.strategy))
 
         st_54 = lc.clone_state_snapshot(st_58)
         st_54["ps"] = 54
@@ -1066,8 +1074,15 @@ class TestV010EVCore(unittest.TestCase):
         st_sat["store_items"] = [{"id": 1192, "num": 1, "price": 60}, {"id": 1001, "num": 1, "price": 30}]
         self.assertEqual(lc.extract_weekday_shop_badge(st_sat, []), "")
 
-        # 4) count_training_days_in_window 正确计入第 1 周周一 (R01)
+        # 4) count_training_days_in_window 正确计入第 1 周周一 (R01) 与海边合宿周一 (R22)，且 R22 商店有特训牛奶+ 且钱足时三处出口必提示
         self.assertEqual(lc.count_training_days_in_window(1, 4, has_sat_train=False), 4)
+        self.assertGreaterEqual(lc.count_training_days_in_window(22, 4, has_sat_train=False), 3)
+        st_beach_mon = _make_base_state(exp_round=22, round_no=14, ps=111, gold=252)
+        st_beach_mon["teammate_char_ids"] = [1007, 1012, 1013, 1046]
+        st_beach_mon["store_items"] = [{"id": 1192, "num": 1, "price": 60}]
+        self.assertIn("特训牛奶+", lc.extract_weekday_shop_badge(st_beach_mon, []))
+        self.assertIn("特训牛奶+", lc.format_weekday_shop_tip(st_beach_mon, scored_cmds=[], strategy=self.strategy))
+        self.assertTrue(any("特训牛奶+" in x for x in lc.format_weekday_hud_tips(st_beach_mon, [])))
 
         # 5) 望月(1012) & 克拉丽丝(1009) Lv1..Lv7 官方 characters.json 精确查表核验
         expected_1012 = {1: 65, 2: 63, 3: 60, 4: 59, 5: 57, 6: 56, 7: 55}
@@ -1127,6 +1142,132 @@ class TestV010EVCore(unittest.TestCase):
         ev27_w3, _, _ = lc.calc_gashapon_dynamic_ev(27, 100, 0, st_w3, strategy=self.strategy)
         self.assertLess(ev27_w3, ev27_w1, f"W3 #27 不应反超 W1: {ev27_w3} vs {ev27_w1}")
         self.assertTrue(80.0 <= ev27_w3 <= 140.0, f"W3 全队70+时 #27 应在 [80,140]: {ev27_w3}")
+
+    # ------------------------------------------------------------------
+    # 27. 2星百目鬼周末任意日(周六/周日)加训联合 DP 与周日实机解析回归
+    # ------------------------------------------------------------------
+    def test_27_doumeki_star2_sunday_train_strategy(self):
+        def _mk_wt_cmds(base_main=30, base_sub=12, teammates_on_btn1=None, crit_on_btn1=False):
+            cmds = []
+            for idx in range(1, 7):
+                m_sid, s_sid = lc.FACILITY_STAT_TOPOLOGY[idx]
+                m_val = base_main + (25 if (idx == 1 and crit_on_btn1) else 0)
+                s_val = base_sub + (10 if (idx == 1 and crit_on_btn1) else 0)
+                mates = list(teammates_on_btn1 or []) if idx == 1 else []
+                sup_cards = [{"card_id": 11002, "val": 2 if (idx == 1 and crit_on_btn1) else 0}] if idx == 1 else []
+                cmds.append(_make_cmd(
+                    idx,
+                    {m_sid: m_val, s_sid: s_val},
+                    ps=4 if idx == 6 else -5,
+                    mate_ids=mates,
+                    mate_count=len(mates),
+                    is_manager=(idx == 1 and crit_on_btn1),
+                    sup_cards=sup_cards,
+                    sup_count=len(sup_cards),
+                    gold_count=1 if (idx == 1 and crit_on_btn1) else 0,
+                ))
+            return cmds
+
+        base_sels = {
+            19: {"ps_cost": 0, "status": 1, "base_gold": 70, "tips_gold": 0},
+            20: {"ps_cost": -25, "status": 1, "base_gold": 120, "tips_gold": 0},
+            14: {"ps_cost": 70, "status": 1, "base_gold": 0, "tips_gold": 0},
+            13: {"ps_cost": 30, "status": 1, "base_gold": 0, "tips_gold": 0},
+            17: {"ps_cost": 0, "status": 1, "base_gold": 0, "tips_gold": 0},
+            6: {"ps_cost": 0, "status": 1, "base_gold": 0, "tips_gold": 0},
+        }
+
+        # 1) 星级门槛：1星百目鬼不解锁周日留训，2星百目鬼(10132)解锁
+        st_star1 = _make_base_state(exp_round=13, round_no=9, ps=90, gold=180)
+        st_star1["round_type"] = 2
+        st_star1["weekend_day"] = 1
+        st_star1["weekend_train"] = True
+        st_star1["teammate_char_ids"] = [1007, 1012, 1013, 1046]
+        st_star1["char_talents"] = {1013: {10131: 1}}
+        st_star1["weekend_selections"] = dict(base_sels)
+        st_star1["gashapon_list"] = [
+            {"idx": 1, "cfg_id": 82, "price": 120, "mates": 1},
+            {"idx": 2, "cfg_id": 11, "price": 60, "mates": 0},
+            {"idx": 3, "cfg_id": 12, "price": 60, "mates": 0},
+        ]
+        st_star1["weekend_train_cmds"] = _mk_wt_cmds(base_main=40, base_sub=16, teammates_on_btn1=[1007])
+        self.assertFalse(lc.has_doumeki_star2(st_star1))
+        wk_s1 = lc.evaluate_weekend_and_shop(st_star1, self.strategy)
+        self.assertNotIn("留待周日加训", wk_s1["headline"])
+
+        # 2) 场景1：周六限时 #82 彩蛋笔记 + 普通加训面板 ➔ 2星百目鬼首选『①周六 抽#82 ➔ ②周日 留待周日加训』
+        st_star2 = lc.clone_state_snapshot(st_star1)
+        st_star2["char_talents"] = {1013: {10131: 1, 10132: 1}}
+        self.assertTrue(lc.has_doumeki_star2(st_star2))
+        wk_s2_note = lc.evaluate_weekend_and_shop(st_star2, self.strategy)
+        self.assertEqual(wk_s2_note["best_act"], (6, 17), f"2星百目鬼遇周六#82应先抽蛋再周日加训，实际: {wk_s2_note['headline']}")
+        self.assertIn("留待周日加训", wk_s2_note["headline"])
+
+        # 3) 场景2：周六烂训练池(全白圈低分) + 轻度打工 ➔ 2星百目鬼选择周六先外出、周日重刷加训
+        st_bad_pool = lc.clone_state_snapshot(st_star2)
+        st_bad_pool["gold"] = 80
+        st_bad_pool["gashapon_list"] = [
+            {"idx": 1, "cfg_id": 11, "price": 60, "mates": 0},
+            {"idx": 2, "cfg_id": 12, "price": 60, "mates": 0},
+            {"idx": 3, "cfg_id": 13, "price": 60, "mates": 0},
+        ]
+        st_bad_pool["weekend_train_cmds"] = _mk_wt_cmds(base_main=22, base_sub=8, teammates_on_btn1=[])
+        wk_bad = lc.evaluate_weekend_and_shop(st_bad_pool, self.strategy)
+        self.assertNotEqual(wk_bad["best_act"][0], 0, f"周六极烂训练池应先外出留待周日重刷加训，实际: {wk_bad['headline']}")
+        self.assertIn("留待周日加训", wk_bad["headline"])
+
+        # 4) 场景3：周六大爆训练池(4人+经理+金爆) + 无神蛋 ➔ 2星百目鬼坚定周六立刻加训
+        st_boom = lc.clone_state_snapshot(st_bad_pool)
+        st_boom["weekend_train_cmds"] = _mk_wt_cmds(
+            base_main=55, base_sub=24, teammates_on_btn1=[1007, 1012, 1013, 1046], crit_on_btn1=True
+        )
+        wk_boom = lc.evaluate_weekend_and_shop(st_boom, self.strategy)
+        self.assertEqual(wk_boom["best_act"][0], 0, f"周六大爆面板必须立刻周六加训，实际: {wk_boom['headline']}")
+
+        # 5) 多日训练 Buff 周六到期时，周日盲盒加训期望自动扣减
+        st_buff_exp = lc.clone_state_snapshot(st_star2)
+        st_buff_exp["active_states"] = {337, 420}
+        st_buff_exp["state_rounds"] = {337: 1, 420: 1}
+        dist_no_buff = lc.estimate_sunday_blind_train_dist(st_star2, 2, 90)
+        dist_exp_buff = lc.estimate_sunday_blind_train_dist(st_buff_exp, 2, 90)
+        self.assertGreater(dist_exp_buff["buff_expire_pen"], 30.0)
+        self.assertLess(dist_exp_buff["mean_ev"], dist_no_buff["mean_ev"] - 30.0)
+
+        # 6) 周日实机日志解析不误清空 weekend_train，且从开局效果表 effect_cfg_id=1013002 自动识别 2 星百目鬼
+        st_tok = lc.make_initial_state()
+        st_tok["teammate_char_ids"] = [1007, 1012, 1013, 1046]
+        lc.update_state_from_token(
+            st_tok,
+            "effect_cfg_id = 1013002, effect_unique_id = 990659995432832, is_set = true, source_data = {source_id = 1013,source_type = 3}",
+        )
+        self.assertTrue(lc.has_doumeki_star2(st_tok), "应从实机 EDU_MODEL 效果表 1013002 自动识别 2 星百目鬼")
+        lc.update_state_from_token(st_tok, "experience_round = 13\nround_type = 2\nweekend_train = true")
+        self.assertEqual(st_tok["weekend_day"], 1)
+        self.assertTrue(st_tok["weekend_train"])
+        # 周六选了外出进入周日(ER=14)，服务端同包下发 weekend_train = true
+        lc.update_state_from_token(st_tok, "experience_round = 14\nround_type = 2\nweekend_train = true")
+        self.assertEqual(st_tok["weekend_day"], 2)
+        self.assertTrue(st_tok["weekend_train"])
+
+        st_sun = lc.clone_state_snapshot(st_star2)
+        st_sun["exp_round"] = 14
+        st_sun["weekend_day"] = 2
+        st_sun["weekend_train"] = True
+        st_sun["ps"] = 70
+        st_sun["gold"] = 100
+        st_sun["store_items"] = [{"id": 1002, "num": 1, "price": 50}]  # 精力饮料+ (+45体)
+        st_sun["gashapon_list"] = [
+            {"idx": 1, "cfg_id": 11, "price": 60, "mates": 0},
+            {"idx": 2, "cfg_id": 12, "price": 60, "mates": 0},
+            {"idx": 3, "cfg_id": 13, "price": 60, "mates": 0},
+        ]
+        st_sun["weekend_train_cmds"] = _mk_wt_cmds(base_main=45, base_sub=18, teammates_on_btn1=[1007, 1012])
+        wk_sun = lc.evaluate_weekend_and_shop(st_sun, self.strategy)
+        self.assertTrue(wk_sun["has_weekend_train"])
+        self.assertIn("周日(2/2·可加训)", wk_sun["day_tag"])
+        self.assertEqual(wk_sun["best_act"][0], 0, f"常规周日好面板应首选周日加训，实际: {wk_sun['headline']}")
+        self.assertIn("周日加训", wk_sun["headline"])
+        self.assertTrue(any(b["id"] == 1002 for b in wk_sun["recommended_shop_buys"]), "周日加训应自动搭配买药补体进下周")
 
 
 if __name__ == "__main__":

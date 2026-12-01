@@ -502,6 +502,169 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
             self.assertGreater(img.height, 24)
             self.assertLess(img.height, 60)
 
+    def test_stacked_independent_shop_pills_and_trough_no_overwrite(self) -> None:
+        import live_coach as lc
+
+        # 1) 同时命中「0金免费领 + 买药保训后望月 + 必买特训牛奶+」时，三项均保留并拆成右上角 3 枚独立纵向堆叠胶囊
+        st = lc.make_initial_state()
+        st["exp_round"] = 22
+        st["round"] = 14
+        st["round_type"] = 1
+        st["ps"] = 66
+        st["gold"] = 260
+        st["teammate_char_ids"] = [1007, 1012, 1013, 1046]
+        st["char_talents"] = {1012: {101201: 7}}
+        st["supactor_trammel"] = {11004: 65}
+        st["active_states"] = {420}
+        st["state_rounds"] = {420: 3}
+        st["store_items"] = [
+            {"id": 1151, "num": 1, "price": 0},
+            {"id": 1001, "num": 1, "price": 30},
+            {"id": 1192, "num": 1, "price": 60},
+        ]
+        cmd = {
+            "idx": 2,
+            "gains": {102: 45, 106: 18},
+            "total_stat_gain": 63,
+            "mate_extra_gains": 0,
+            "sup_cards": [],
+            "sup_count": 0,
+            "gold_count": 0,
+            "rainbow_count": 0,
+            "mate_ids": [1007],
+            "mate_count": 1,
+            "is_manager": False,
+            "fail_rate": 0,
+            "ps": -20,
+            "pt": 10,
+        }
+        strat = lc.load_strategy("training_flow")
+        scored = lc.score_training_turn(st, [cmd], strat)
+
+        badge_str = lc.extract_weekday_shop_badge(st, scored)
+        self.assertIn("0金免费领", badge_str)
+        self.assertIn("保训后望月55体", badge_str)
+        self.assertIn("特训牛奶+", badge_str)
+
+        for mode in ("ycjm01", "ycjm02"):
+            specs, trough = hud_badges.build_badges_for_mode(
+                mode,
+                st,
+                last_turn_scored=scored,
+                hud_config={"recommendations": {"train": True, "shop": True, "secondary": True}},
+            )
+            shop_specs = [sp for sp in specs if sp.get("style") == "shop"]
+            self.assertEqual(len(shop_specs), 3, f"{mode} 应拆分为 3 枚独立胶囊(买药/商店/免费): {shop_specs}")
+            self.assertEqual([sp["left"] for sp in shop_specs], ["买药", "商店", "免费"])
+            # 纵向堆叠 ry 严格递增，互不重叠
+            self.assertLess(shop_specs[0]["ry"], shop_specs[1]["ry"])
+            self.assertLess(shop_specs[1]["ry"], shop_specs[2]["ry"])
+            # 2) 顶栏情报槽同时保留「哨子进度 65/100」与「生效 Buff 同心3天」，不再互相吞掉
+            self.assertIn("65/100", trough, f"{mode} 顶栏不应被 Buff 吞掉哨子进度: {trough}")
+            self.assertIn("同心3天", trough, f"{mode} 顶栏应同步显示生效 Buff: {trough}")
+
+        # 3) 极限全成立：平日 5 项商店提示(免费 + 买药 + 牛奶+ + 同心 + 教学) + 哨75/100 + ID70前瞻 + 生效Buff 全部保留无截断
+        st_full = lc.clone_state_snapshot(st)
+        st_full["gold"] = 500
+        st_full["active_states"] = {304}
+        st_full["state_rounds"] = {304: 2}
+        st_full["supactor_trammel"] = {11004: 75, 11002: 85, 32003: 80}
+        st_full["store_items"] = [
+            {"id": 1151, "num": 1, "price": 0},
+            {"id": 1001, "num": 1, "price": 30},
+            {"id": 1191, "num": 1, "price": 50},
+            {"id": 21010, "num": 1, "price": 100},
+            {"id": 1182, "num": 1, "price": 130},
+        ]
+        cmd_crit = dict(
+            cmd,
+            gains={102: 85, 106: 35},
+            total_stat_gain=120,
+            sup_cards=[{"card_id": 11002, "val": 2}],
+            sup_count=1,
+            gold_count=1,
+            rainbow_count=1,
+        )
+        scored_full = lc.score_training_turn(st_full, [cmd_crit], strat)
+        badge_full = lc.extract_weekday_shop_badge(st_full, scored_full)
+        for kw in ("0金免费领", "保训后望月55体", "特训牛奶", "同心护符", "器材指导书+"):
+            self.assertIn(kw, badge_full, f"全成立时不应吞掉 {kw}: {badge_full}")
+        specs_f, trough_f = hud_badges.build_badges_for_mode("ycjm02", st_full, last_turn_scored=scored_full)
+        self.assertIn("75/100", trough_f)
+        self.assertIn("下训ID70+40体", trough_f)
+        self.assertIn("牛奶+2天", trough_f)
+        shop_f = [sp for sp in specs_f if sp.get("style") == "shop"]
+        self.assertGreaterEqual(len(shop_f), 4, f"5项商店提示应纵向拆出至少4枚胶囊: {shop_f}")
+
+        # 4) 周末全成立：#82 笔记继承彩蛋 + 0金免费 + 买药 + 商店投资 ➔ weekend_main / 周末 ycjm02 均生成独立「彩蛋」+ 商店分轨胶囊
+        wk_mock = {
+            "day_tag": "第2周·周六(1/2·可加训)",
+            "best_ev": 520.0,
+            "best_act": (6, 17),
+            "best_compact": "①周六 🎰扭蛋【📜计算一次笔记】(120金) ➔ ②周日 🏋️留待周日加训(看池机动·少训险12%)",
+            "has_weekend_train": True,
+            "best_train_opt": {"act": (0, 2), "total_ev": 430.0, "train_item": scored[0]},
+            "scored_sat_trains": scored,
+            "note_egg_alert": {"idx": 1, "price": 120, "can_buy": True, "short_gold": 0, "ev": 235.0, "short_text": "🌈扭蛋出笔记继承"},
+            "recommended_shop_buys": [
+                {"id": 1151, "count": 1, "cat": "free", "reason": "0金免费领取"},
+                {"id": 1002, "count": 1, "cat": "stamina", "reason": "周末回体(精力饮料+)"},
+                {"id": 1112, "count": 1, "cat": "bond", "reason": "周末投资(全器材熟+15)"},
+            ],
+        }
+        st_wk = lc.clone_state_snapshot(st)
+        st_wk["round_type"] = 2
+        st_wk["weekend_day"] = 1
+        st_wk["weekend_train"] = True
+        for wk_mode in ("weekend_main", "ycjm02"):
+            w_specs, w_trough = hud_badges.build_badges_for_mode(wk_mode, st_wk, last_wk_adv=wk_mock)
+            side_lefts = [sp["left"] for sp in w_specs if sp.get("left") in ("彩蛋", "买药", "商店", "免费")]
+            self.assertEqual(side_lefts, ["彩蛋", "买药", "商店", "免费"], f"{wk_mode} 应独立堆叠4轨胶囊: {w_specs}")
+            side_rys = [sp["ry"] for sp in w_specs if sp.get("left") in ("彩蛋", "买药", "商店", "免费")]
+            self.assertEqual(side_rys, sorted(side_rys))
+            self.assertGreater(side_rys[-1] - side_rys[0], 0.10)
+            self.assertIn("留待周日加训", w_trough, f"{wk_mode} 顶栏不应截断2星百目鬼两步路线: {w_trough}")
+
+        # 5) 回归截图现场：hud_shop_tip 含道具后缀「+」与括号内「+」「·」时不得切碎，且周日单步不标「两天」
+        wk_tip_only = {
+            "day_tag": "第5周·周日(2/2)",
+            "is_two_day_plan": False,
+            "best_ev": 143.0,
+            "best_act": (3, 6),
+            "best_compact": "🎮街机【意识·简单】(60金)",
+            "hud_shop_tip": "商店好货：防守秘籍+(100金+40防守·实+39)",
+            "recommended_shop_buys": [],
+        }
+        w_sp_t, _ = hud_badges.build_badges_for_mode("weekend_main", st_wk, last_wk_adv=wk_tip_only)
+        shop_t_pills = [sp for sp in w_sp_t if sp.get("left") == "商店"]
+        self.assertEqual(len(shop_t_pills), 1, f"完整单个商品不得被切碎为多枚胶囊: {shop_t_pills}")
+        self.assertEqual(shop_t_pills[0]["right"], "防守秘籍+(100金+40防守·实+39)")
+        best_sun_pill = next(sp for sp in w_sp_t if sp.get("style") == "best")
+        self.assertEqual(best_sun_pill["left"], "★ EV 143")
+
+        # 6) 周六两步规划明确标明「两天EV」并在右章提示当步单独 EV「(今+xxx)」
+        wk_two_day = {
+            "day_tag": "第3周·周六(1/2·可加训)",
+            "is_two_day_plan": True,
+            "best_ev": 447.0,
+            "best_act": (1, 14),
+            "best_compact": "①周六 🧺外出野餐(+70体) ➔ ②周日 🏋️留待周日加训(看池机动)",
+            "act_ev_map": {
+                (1, 14): {"total_ev": 447.0, "sat_ev": 110.0, "compact": "①周六 🧺外出野餐(+70体) ➔ ②周日 🏋️留待周日加训"},
+                (6, 17): {"total_ev": 420.0, "sat_ev": 95.0, "compact": "①周六 🎰扭蛋 ➔ ②周日 🏋️留待周日加训"},
+            },
+            "recommended_shop_buys": [],
+        }
+        wm_specs, _ = hud_badges.build_badges_for_mode("weekend_main", st_wk, last_wk_adv=wk_two_day)
+        best_sat_main = next(sp for sp in wm_specs if sp.get("style") == "best")
+        self.assertEqual(best_sat_main["left"], "★ 两天447")
+        self.assertIn("(今+110)", best_sat_main["right"])
+
+        wmap_specs, _ = hud_badges.build_badges_for_mode("weekend_map", st_wk, last_wk_adv=wk_two_day)
+        best_sat_map = next(sp for sp in wmap_specs if sp.get("style") == "best")
+        self.assertEqual(best_sat_map["left"], "★ 两天447")
+        self.assertIn("(今+110)", best_sat_map["right"])
+
 
 if __name__ == "__main__":
     unittest.main()

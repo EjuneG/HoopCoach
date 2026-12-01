@@ -374,6 +374,12 @@ class DashboardEngine:
                     "note_egg_picked_count": int(r.get("note_egg_picked_count") or 0),
                     "note_egg_rounds": list(r.get("note_egg_rounds") or []),
                     "note_scores": list(r.get("note_scores") or []),
+                    "note_superpower_carry_stars": r.get("note_superpower_carry_stars") if "note_superpower_carry_stars" in r else None,
+                    "note_superpower_carry_count": int(r.get("note_superpower_carry_count") or 0),
+                    "note_superpower_trigger_stars": r.get("note_superpower_trigger_stars") if "note_superpower_trigger_stars" in r else None,
+                    "note_superpower_trigger_count": int(r.get("note_superpower_trigger_count") or 0),
+                    "note_superpower_stat_gain": int(r.get("note_superpower_stat_gain") or 0),
+                    "note_superpower_settle_count": int(r.get("note_superpower_settle_count") or 0),
                 })
 
             # 统一按真实对局时间升序排列（修复历史补扫日志 seq_no 乱序），并重编展示序号
@@ -2047,6 +2053,14 @@ class DashboardEngine:
                 merged["note_egg_seen_count"] = int(detail.get("note_egg_seen_count") or 0)
                 merged["note_egg_picked_count"] = int(detail.get("note_egg_picked_count") or 0)
                 merged["note_egg_rounds"] = list(detail.get("note_egg_rounds") or [])
+            if "note_superpower_trigger_stars" in detail or "note_superpower_events" in detail:
+                merged["note_superpower_carry_stars"] = int(detail.get("note_superpower_carry_stars") or 0)
+                merged["note_superpower_carry_count"] = int(detail.get("note_superpower_carry_count") or 0)
+                merged["note_superpower_trigger_stars"] = int(detail.get("note_superpower_trigger_stars") or 0)
+                merged["note_superpower_trigger_count"] = int(detail.get("note_superpower_trigger_count") or 0)
+                merged["note_superpower_stat_gain"] = int(detail.get("note_superpower_stat_gain") or 0)
+                merged["note_superpower_settle_count"] = int(detail.get("note_superpower_settle_count") or 0)
+                merged["note_superpower_events"] = list(detail.get("note_superpower_events") or [])
             if "slot_success_count" in detail:
                 merged["slot_success_count"] = int(detail.get("slot_success_count") or 0)
             if "slot_fail_count" in detail:

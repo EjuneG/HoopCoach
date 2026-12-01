@@ -641,6 +641,20 @@ def build_weekday_trough_line(
         except Exception:
             pass
 
+    # 提取常驻哨子紧凑进度（独立分槽，不再被回体前瞻或生效 Buff 覆盖）
+    whistle_slot = ""
+    if get_whistle_step_fn:
+        try:
+            _, w3_badge = get_whistle_step_fn(state)
+            w_clean = strip_markup_to_clean_text(w3_badge)
+            m_w = re.search(r"(\d+/\d+)", w_clean)
+            if m_w:
+                cur_w_val = int(m_w.group(1).split("/")[0])
+                if cur_w_val < 100 or not state.get("fired_71", False):
+                    whistle_slot = f"哨<span foreground='#1B5BFF'>{m_w.group(1)}</span>"
+        except Exception:
+            pass
+
     if raw_tips:
         clean_tips = [strip_markup_to_clean_text(t) for t in raw_tips if strip_markup_to_clean_text(t)]
         shop_tip = next(
@@ -652,24 +666,35 @@ def build_weekday_trough_line(
             "",
         )
         non_shop_tip = next((t for t in clean_tips if t != shop_tip), "")
+
+        def _compact_status_text(txt: str) -> str:
+            if not txt:
+                return ""
+            segs = [s.strip() for s in txt.split("·") if s.strip()]
+            out_s: list[str] = []
+            for seg in segs:
+                if "哨子达70" in seg or "必弹ID70" in seg:
+                    out_s.append("下训ID70+40体")
+                elif "哨子满100" in seg or "必弹ID71" in seg:
+                    out_s.append("下训ID71+70体")
+                elif "集训" in seg and "+30体" in seg:
+                    out_s.append("下训集训+30体")
+                elif "合宿" in seg and "回" in seg:
+                    out_s.append("下训合宿回体")
+                elif "许愿" in seg and "+40体" in seg:
+                    out_s.append("下周许愿+40体")
+                else:
+                    out_s.append(seg)
+            return " · ".join(out_s)
+
         if shop_tip and non_shop_tip:
-            # 商店提示不再被 70/100 熟事件或普通 Buff 覆盖：优先亮商店提醒，若同时有关键回体前瞻则精简双显
-            short_ev = ""
-            if "ID70" in non_shop_tip or "哨子达70" in non_shop_tip:
-                short_ev = "下训哨70(+40体)"
-            elif "ID71" in non_shop_tip or "哨子满100" in non_shop_tip:
-                short_ev = "下训哨100(+70体)"
-            elif "集训" in non_shop_tip:
-                short_ev = "下训集训+30体"
-            elif "合宿" in non_shop_tip:
-                short_ev = "下训合宿回体"
-            elif "许愿" in non_shop_tip:
-                short_ev = "下周许愿+40体"
-            chosen = f"{shop_tip[:22]} · {short_ev}" if short_ev else shop_tip[:38]
+            compact_non_shop = _compact_status_text(non_shop_tip)
+            chosen = f"{shop_tip} · {compact_non_shop}" if compact_non_shop else shop_tip
         else:
-            chosen = (shop_tip or clean_tips[0])[:38]
-        color = "#E03A12" if any(k in chosen for k in ("必买", "先买", "顺手买", "免费", "急救", "低体可买", "哨", "集训", "海滩", "许愿")) else HUD_TEXT_INK
-        return f"{tag}｜<span foreground='{color}'>{html.escape(chosen)}</span>"
+            chosen = shop_tip if shop_tip else _compact_status_text(clean_tips[0])
+        color = "#E03A12" if any(k in chosen for k in ("必买", "先买", "顺手买", "免费", "急救", "低体可买", "哨", "ID70", "ID71", "集训", "海滩", "合宿", "许愿")) else HUD_TEXT_INK
+        w_prefix = f"{whistle_slot}｜" if whistle_slot else ""
+        return f"{tag}｜{w_prefix}<span foreground='{color}'>{html.escape(chosen)}</span>"
 
     if get_whistle_step_fn:
         _, w3_badge = get_whistle_step_fn(state)
@@ -683,6 +708,204 @@ def build_weekday_trough_line(
         return f"{tag}｜<span foreground='{HUD_TEXT_INK}'>{w_esc}</span>"
 
     return f"{tag}｜<span foreground='{HUD_TEXT_INK}'>实时参谋就绪</span>"
+
+
+def _build_stacked_shop_specs(
+    shop_badge: str,
+    *,
+    rx: float,
+    ry: float,
+    font_scale_active: float = 1.0,
+    font_scale_muted: float = 0.90,
+    step_ry: float = 0.044,
+) -> list[dict]:
+    """
+    将平日商店提示按语义分轨（免费 / 买药 / 商店Buff与熟练度）拆分为右上角独立纵向堆叠胶囊，
+    避免买药保望月、0金免费领与必买特训牛奶/同心护符挤在同一条里互相吞掉。
+    """
+    clean_sh = strip_markup_to_clean_text(shop_badge) if shop_badge else ""
+    if not clean_sh:
+        return [{
+            "left": "商店",
+            "right": "暂无必买",
+            "rx": rx,
+            "ry": ry,
+            "anchor": "right",
+            "style": "muted",
+            "tail": False,
+            "font_scale": font_scale_muted,
+        }]
+
+    raw_parts = [p.strip() for p in clean_sh.split("·") if p.strip()]
+    free_parts: list[str] = []
+    pot_parts: list[str] = []
+    item_parts: list[str] = []
+    for p in raw_parts:
+        if "免费" in p:
+            free_parts.append(p)
+        elif any(k in p for k in ("保望月", "保训后", "保克拉", "低体买")):
+            pot_parts.append(p)
+        else:
+            item_parts.append(p)
+
+    grouped: list[tuple[str, str]] = []
+    if pot_parts:
+        grouped.append(("买药", " · ".join(pot_parts)))
+    if item_parts:
+        # 商店 Buff/熟练度最多 2 项合 1 枚，超 2 项另起独立胶囊，绝不吞掉
+        for i in range(0, len(item_parts), 2):
+            grouped.append(("商店", " · ".join(item_parts[i:i + 2])))
+    if free_parts:
+        grouped.append(("免费", " · ".join(free_parts)))
+
+    if not grouped:
+        grouped = [("商店", clean_sh)]
+
+    out_specs: list[dict] = []
+    for idx, (lbl, txt) in enumerate(grouped):
+        out_specs.append({
+            "left": lbl,
+            "right": txt,
+            "rx": rx,
+            "ry": round(ry + idx * step_ry, 4),
+            "anchor": "right",
+            "style": "shop",
+            "tail": False,
+            "font_scale": font_scale_active,
+        })
+    return out_specs
+
+
+def _build_weekend_stacked_side_specs(
+    wk: Optional[dict],
+    *,
+    rx: float,
+    ry: float,
+    show_shop: bool = True,
+    include_note_egg: bool = True,
+    font_scale_active: float = 0.96,
+    font_scale_muted: float = 0.88,
+    step_ry: float = 0.044,
+) -> list[dict]:
+    """
+    构建周末右上角独立纵向堆叠胶囊：
+    1. 刷出 #82 笔记继承彩蛋时（include_note_egg=True），栈顶独立生成醒目「彩蛋」胶囊（不与顶栏路线互挤）；
+    2. 商店提示按「买药 / 商店 / 免费」分轨独立纵向堆叠，取消 2 条和 22 字截断，全成立时全部显示。
+    """
+    if not isinstance(wk, dict):
+        return []
+    grouped: list[tuple[str, str, str]] = []  # (left, right, style)
+
+    note_egg_alert = wk.get("note_egg_alert") if include_note_egg else None
+    if note_egg_alert:
+        can_b = bool(note_egg_alert.get("can_buy"))
+        price_n = int(note_egg_alert.get("price", 120) or 120)
+        short_g = int(note_egg_alert.get("short_gold", 0) or 0)
+        ne_right = f"笔记继承({price_n}金)" if can_b else f"笔记继承·差{short_g}金"
+        grouped.append(("彩蛋", ne_right, "best" if can_b else "warn"))
+
+    if show_shop:
+        rec_buys = wk.get("recommended_shop_buys") or []
+        free_items: list[str] = []
+        pot_items: list[str] = []
+        shop_items: list[str] = []
+
+        def _extract_paren_label(reason: str, fallback: str) -> str:
+            m = re.search(r"\(([^)]+)\)", reason or "")
+            return m.group(1).strip() if m else (reason or fallback).strip()
+
+        if rec_buys:
+            for b in rec_buys:
+                cat = str(b.get("cat") or "")
+                rsn = strip_markup_to_clean_text(str(b.get("reason") or ""))
+                if cat == "free":
+                    free_items.append("0金免费领")
+                elif cat == "stamina":
+                    pot_items.append(_extract_paren_label(rsn, "体力药"))
+                else:
+                    shop_items.append(_extract_paren_label(rsn, "商店好货"))
+        else:
+            free_t = strip_markup_to_clean_text(wk.get("hud_free_tip") or "")
+            if free_t:
+                m_free = re.search(r"【([^】]+)】", free_t)
+                free_items.append(f"0金领{m_free.group(1)}" if m_free else "0金免费领")
+            shop_t = strip_markup_to_clean_text(wk.get("hud_shop_tip") or "")
+            if shop_t:
+                cleaned = re.sub(r"^商店好货[：:]\s*", "", shop_t).strip()
+                if cleaned:
+                    # 仅按括号外的分隔符（顿号、斜杠、带空格加号）切分，严禁切碎道具名后缀「+」或括号内「(100金+40防守·实+39)」
+                    segs: list[str] = []
+                    buf: list[str] = []
+                    depth = 0
+                    i_ch = 0
+                    n_ch = len(cleaned)
+                    while i_ch < n_ch:
+                        ch = cleaned[i_ch]
+                        if ch in "（(":
+                            depth += 1
+                            buf.append(ch)
+                        elif ch in "）)":
+                            depth = max(0, depth - 1)
+                            buf.append(ch)
+                        elif depth == 0 and ch in "、/":
+                            seg_s = "".join(buf).strip()
+                            if seg_s:
+                                segs.append(seg_s)
+                            buf = []
+                        elif depth == 0 and cleaned[i_ch:i_ch + 3] == " + ":
+                            seg_s = "".join(buf).strip()
+                            if seg_s:
+                                segs.append(seg_s)
+                            buf = []
+                            i_ch += 2
+                        else:
+                            buf.append(ch)
+                        i_ch += 1
+                    tail_s = "".join(buf).strip()
+                    if tail_s:
+                        segs.append(tail_s)
+                    for seg_c in segs:
+                        if any(k in seg_c for k in ("饮料", "酸奶")) or re.search(r"\+\d+体", seg_c):
+                            pot_items.append(seg_c)
+                        else:
+                            shop_items.append(seg_c)
+            elif "🛒" in (wk.get("best_compact") or ""):
+                bc = wk.get("best_compact") or ""
+                m_buy = re.search(r"🛒([^+➔→|]+)", bc)
+                if m_buy:
+                    buy_s = strip_markup_to_clean_text(m_buy.group(1)).strip()
+                    if buy_s:
+                        shop_items.append(buy_s)
+
+        # 去重保序
+        free_items = list(dict.fromkeys(free_items))
+        pot_items = list(dict.fromkeys(pot_items))
+        shop_items = list(dict.fromkeys(shop_items))
+
+        if pot_items:
+            grouped.append(("买药", " · ".join(pot_items), "shop"))
+        if shop_items:
+            for i in range(0, len(shop_items), 2):
+                grouped.append(("商店", " · ".join(shop_items[i:i + 2]), "shop"))
+        if free_items:
+            grouped.append(("免费", " · ".join(free_items), "shop"))
+
+        if not (pot_items or shop_items or free_items):
+            grouped.append(("商店", "暂无必买", "muted"))
+
+    out_specs: list[dict] = []
+    for idx, (lbl, txt, sty) in enumerate(grouped):
+        out_specs.append({
+            "left": lbl,
+            "right": txt,
+            "rx": rx,
+            "ry": round(ry + idx * step_ry, 4),
+            "anchor": "right",
+            "style": sty,
+            "tail": False,
+            "font_scale": font_scale_muted if sty == "muted" else font_scale_active,
+        })
+    return out_specs
 
 
 def _extract_weekend_shop_badge_text(wk: Optional[dict]) -> str:
@@ -809,17 +1032,16 @@ def _build_badges_ycjm01(ctx: dict) -> tuple[list[dict], str]:
     extract_shop_fn = ctx["extract_weekday_shop_badge_fn"]
     shop_badge = extract_shop_fn(state, scored) if (show_shop and extract_shop_fn) else ""
     if show_shop:
-        clean_sh = strip_markup_to_clean_text(shop_badge) if shop_badge else ""
-        specs.append({
-            "left": "商店",
-            "right": clean_sh or "暂无必买",
-            "rx": float(sh_btn.get("badge_rx", sh_btn["rx"] - 0.058)),
-            "ry": float(sh_btn.get("badge_ry", sh_btn["ry"] + 0.045)),
-            "anchor": "right",
-            "style": "shop" if clean_sh else "muted",
-            "tail": False,
-            "font_scale": 1.0 if clean_sh else 0.90,
-        })
+        specs.extend(
+            _build_stacked_shop_specs(
+                shop_badge,
+                rx=float(sh_btn.get("badge_rx", sh_btn["rx"] - 0.058)),
+                ry=float(sh_btn.get("badge_ry", sh_btn["ry"] + 0.045)),
+                font_scale_active=1.0,
+                font_scale_muted=0.90,
+                step_ry=0.044,
+            )
+        )
     if show_train:
         trough_line = build_weekday_trough_line(
             state,
@@ -857,6 +1079,8 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
         wk = last_wk_adv
         sat_trains = wk.get("scored_sat_trains") or []
         top_ev = float(wk.get("best_ev", sat_trains[0].get("route_ev", sat_trains[0]["score"])))
+        is_two_day_tr = bool(wk.get("is_two_day_plan"))
+        act_map_tr = wk.get("act_ev_map") or {}
         if show_train:
             max_n = 3 if show_sec else 1
             for rank_i, t_item in enumerate(sat_trains[:max_n]):
@@ -864,12 +1088,14 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
                 if not b_coord:
                     continue
                 t_ev = float(t_item.get("route_ev", t_item["score"]))
+                sat_one_ev = (act_map_tr.get((0, int(t_item["idx"]))) or {}).get("sat_ev", t_item.get("score"))
+                sat_sfx = f" (今{sat_one_ev:+.0f})" if (is_two_day_tr and sat_one_ev is not None) else ""
                 if rank_i == 0:
                     r_txt = format_train_subject_markup(
                         t_item, state, stat_names=snames, style_key="best", include_tag=True
-                    )
+                    ) + sat_sfx
                     specs.append({
-                        "left": f"★ EV {t_ev:.0f}",
+                        "left": f"★ 两天{t_ev:.0f}" if is_two_day_tr else f"★ EV {t_ev:.0f}",
                         "right": r_txt,
                         "rx": right_rx,
                         "ry": b_coord["ry"],
@@ -881,9 +1107,9 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
                     if diff <= 32.0:
                         r_txt = format_train_subject_markup(
                             t_item, state, stat_names=snames, style_key="second", include_tag=True
-                        )
+                        ) + sat_sfx
                         specs.append({
-                            "left": f"EV {t_ev:.0f}",
+                            "left": f"两天{t_ev:.0f}" if is_two_day_tr else f"EV {t_ev:.0f}",
                             "right": r_txt,
                             "rx": right_rx,
                             "ry": b_coord["ry"],
@@ -891,17 +1117,19 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
                             "style": "second",
                         })
         wk_shop_txt = _extract_weekend_shop_badge_text(wk) if show_shop else ""
-        if show_shop:
-            specs.append({
-                "left": "商店",
-                "right": wk_shop_txt or "暂无必买",
-                "rx": float(tr_shop_a.get("rx", 0.972)),
-                "ry": float(tr_shop_a.get("ry", 0.118)),
-                "anchor": "right",
-                "style": "shop" if wk_shop_txt else "muted",
-                "tail": False,
-                "font_scale": 0.92 if wk_shop_txt else 0.88,
-            })
+        if show_shop or wk.get("note_egg_alert"):
+            specs.extend(
+                _build_weekend_stacked_side_specs(
+                    wk,
+                    rx=float(tr_shop_a.get("rx", 0.972)),
+                    ry=float(tr_shop_a.get("ry", 0.118)),
+                    show_shop=show_shop,
+                    include_note_egg=True,
+                    font_scale_active=0.92,
+                    font_scale_muted=0.88,
+                    step_ry=0.042,
+                )
+            )
         note_egg_tr = wk.get("note_egg_alert")
         ne_tr_prefix = ""
         if note_egg_tr:
@@ -971,17 +1199,16 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
     extract_shop_fn = ctx["extract_weekday_shop_badge_fn"]
     shop_badge = extract_shop_fn(state, scored) if (show_shop and extract_shop_fn) else ""
     if show_shop:
-        clean_sh = strip_markup_to_clean_text(shop_badge) if shop_badge else ""
-        specs.append({
-            "left": "商店",
-            "right": clean_sh or "暂无必买",
-            "rx": float(tr_shop_a.get("rx", 0.972)),
-            "ry": float(tr_shop_a.get("ry", 0.118)),
-            "anchor": "right",
-            "style": "shop" if clean_sh else "muted",
-            "tail": False,
-            "font_scale": 0.92 if clean_sh else 0.88,
-        })
+        specs.extend(
+            _build_stacked_shop_specs(
+                shop_badge,
+                rx=float(tr_shop_a.get("rx", 0.972)),
+                ry=float(tr_shop_a.get("ry", 0.118)),
+                font_scale_active=0.92,
+                font_scale_muted=0.88,
+                step_ry=0.042,
+            )
+        )
     if not show_train:
         if shop_badge:
             trough_line = f"商店｜<span foreground='#E03A12'>{html.escape(strip_markup_to_clean_text(shop_badge))}</span>"
@@ -1068,17 +1295,19 @@ def _prepare_weekend_context(ctx: dict, mode: str) -> tuple[Optional[dict], list
     sh_btn = anc.get("main_screen", {}).get(
         "shop_entry", {"rx": 0.920, "ry": 0.165, "badge_rx": 0.862, "badge_ry": 0.215}
     )
-    if show_shop and mode in ("weekend_main", "weekend_map"):
-        wk_shop_txt = _extract_weekend_shop_badge_text(wk)
-        specs.append({
-            "left": "商店",
-            "right": wk_shop_txt or "暂无必买",
-            "rx": float(sh_btn.get("badge_rx", 0.862)),
-            "ry": float(sh_btn.get("badge_ry", 0.215)),
-            "anchor": "right",
-            "style": "shop" if wk_shop_txt else "muted",
-            "font_scale": 1.0 if wk_shop_txt else 0.90,
-        })
+    if (show_shop or (mode == "weekend_main" and note_egg_alert)) and mode in ("weekend_main", "weekend_map"):
+        specs.extend(
+            _build_weekend_stacked_side_specs(
+                wk,
+                rx=float(sh_btn.get("badge_rx", 0.862)),
+                ry=float(sh_btn.get("badge_ry", 0.215)),
+                show_shop=show_shop,
+                include_note_egg=(mode == "weekend_main"),
+                font_scale_active=1.0,
+                font_scale_muted=0.90,
+                step_ry=0.044,
+            )
+        )
 
     if mode in ("weekend_main", "weekend_map") and not show_weekend and not note_egg_alert:
         if specs:
@@ -1095,7 +1324,7 @@ def _prepare_weekend_context(ctx: dict, mode: str) -> tuple[Optional[dict], list
 def _format_weekend_trough(wk: dict) -> str:
     note_egg_alert = wk.get("note_egg_alert")
     day_s = strip_markup_to_clean_text(wk.get("day_tag", "周末")).split("(")[0][:6]
-    best_c = strip_markup_to_clean_text(wk.get("best_compact") or "")[:36]
+    best_c = strip_markup_to_clean_text(wk.get("best_compact") or "")[:56]
     if note_egg_alert:
         ne_short = note_egg_alert.get("short_text") or "🌈扭蛋出笔记继承"
         ne_color = "#C026D3" if note_egg_alert.get("can_buy") else "#D97706"
@@ -1113,6 +1342,11 @@ def _build_badges_weekend_main(ctx: dict) -> tuple[list[dict], str]:
     snames = ctx["snames"]
     best_ev = float(wk.get("best_ev", 0.0))
     best_act = wk.get("best_act") or (8, 19)
+    is_two_day = bool(wk.get("is_two_day_plan"))
+    act_ev_map_m = wk.get("act_ev_map") or {}
+    sat_cur_ev = (act_ev_map_m.get(best_act) or {}).get("sat_ev")
+    sat_cur_sfx = f"(今{sat_cur_ev:+.0f})" if (is_two_day and sat_cur_ev is not None) else ""
+    left_main_ev = f"★ 两天{best_ev:.0f}" if is_two_day else f"★ EV {best_ev:.0f}"
     wm_a = anc.get("weekend_map", {})
     entry_btn = wm_a.get("entry_btn", {"rx": 0.837, "ry": 0.856, "top_edge_ry": 0.790})
     tr_btn = anc.get("main_screen", {}).get("train_entry", {"rx": 0.840, "ry": 0.868, "top_edge_ry": 0.790})
@@ -1120,10 +1354,10 @@ def _build_badges_weekend_main(ctx: dict) -> tuple[list[dict], str]:
     if has_wt and best_act[0] == 0:
         top_t = wk["best_train_opt"]["train_item"]
         specs.append({
-            "left": f"★ EV {best_ev:.0f}",
+            "left": left_main_ev,
             "right": format_train_subject_markup(
                 top_t, state, stat_names=snames, style_key="best", include_tag=False, prefix="加训·"
-            ),
+            ) + sat_cur_sfx,
             "rx": tr_btn["rx"],
             "ry": float(tr_btn.get("top_edge_ry", 0.790)),
             "anchor": "bottom_center",
@@ -1133,8 +1367,8 @@ def _build_badges_weekend_main(ctx: dict) -> tuple[list[dict], str]:
     else:
         act_lbl = {6: "扭蛋机", 3: "街机", 8: "餐厅打工", 1: "公园出行"}.get(best_act[0], "周末外出")
         specs.append({
-            "left": f"★ EV {best_ev:.0f}",
-            "right": f"外出·{act_lbl}",
+            "left": left_main_ev,
+            "right": f"外出·{act_lbl}{sat_cur_sfx}",
             "rx": entry_btn["rx"],
             "ry": float(entry_btn.get("top_edge_ry", 0.790)),
             "anchor": "bottom_center",
@@ -1154,27 +1388,28 @@ def _build_badges_weekend_map(ctx: dict) -> tuple[list[dict], str]:
     show_sec = ctx["show_sec"]
     act_ev_map = wk.get("act_ev_map") or {}
     note_egg_alert = wk.get("note_egg_alert")
+    is_two_day_map = bool(wk.get("is_two_day_plan"))
     wm_a = anc.get("weekend_map", {})
 
     bldg_cands = []
     w_opts = [(k, act_ev_map[k]) for k in ((8, 19), (8, 20)) if k in act_ev_map]
     if w_opts:
         bk, bv = max(w_opts, key=lambda x: x[1]["total_ev"])
-        bldg_cands.append(("restaurant_work", "重度打工" if bk[1] == 20 else "轻度打工", bv["total_ev"]))
+        bldg_cands.append(("restaurant_work", "重度打工" if bk[1] == 20 else "轻度打工", bv["total_ev"], bv.get("sat_ev")))
     if (3, 6) in act_ev_map:
-        bldg_cands.append(("arcade_game", "街机小游戏", act_ev_map[(3, 6)]["total_ev"]))
+        bldg_cands.append(("arcade_game", "街机小游戏", act_ev_map[(3, 6)]["total_ev"], act_ev_map[(3, 6)].get("sat_ev")))
     if (6, 17) in act_ev_map:
-        bldg_cands.append(("street_gashapon", "扭蛋机", act_ev_map[(6, 17)]["total_ev"]))
+        bldg_cands.append(("street_gashapon", "扭蛋机", act_ev_map[(6, 17)]["total_ev"], act_ev_map[(6, 17)].get("sat_ev")))
     p_opts = [(k, act_ev_map[k]) for k in ((1, 14), (1, 13)) if k in act_ev_map]
     if p_opts:
         pk, pv = max(p_opts, key=lambda x: x[1]["total_ev"])
-        bldg_cands.append(("park_outing", "野餐回体" if pk[1] == 14 else "划船散心", pv["total_ev"]))
+        bldg_cands.append(("park_outing", "野餐回体" if pk[1] == 14 else "划船散心", pv["total_ev"], pv.get("sat_ev")))
 
     bldg_cands.sort(key=lambda x: x[2], reverse=True)
     gasha_badged = False
     if bldg_cands and show_weekend:
         top_b_ev = bldg_cands[0][2]
-        for r_i, (b_key, b_lbl, b_ev) in enumerate(bldg_cands[:2]):
+        for r_i, (b_key, b_lbl, b_ev, b_sat_ev) in enumerate(bldg_cands[:2]):
             bc = wm_a.get(b_key)
             if not bc:
                 continue
@@ -1186,10 +1421,11 @@ def _build_badges_weekend_map(ctx: dict) -> tuple[list[dict], str]:
                         if note_egg_alert.get("can_buy")
                         else f"笔记继承·差{note_egg_alert.get('short_gold', 0)}金"
                     )
+            sat_b_sfx = f"(今{b_sat_ev:+.0f})" if (is_two_day_map and b_sat_ev is not None) else ""
             if r_i == 0:
                 specs.append({
-                    "left": f"★ EV {b_ev:.0f}",
-                    "right": b_lbl,
+                    "left": f"★ 两天{b_ev:.0f}" if is_two_day_map else f"★ EV {b_ev:.0f}",
+                    "right": f"{b_lbl}{sat_b_sfx}",
                     "rx": bc["rx"],
                     "ry": bc["ry"] - 0.068,
                     "anchor": "bottom_center",
@@ -1200,8 +1436,8 @@ def _build_badges_weekend_map(ctx: dict) -> tuple[list[dict], str]:
                 diff_b = max(0.0, top_b_ev - b_ev)
                 if diff_b < 45.0 or (b_key == "street_gashapon" and note_egg_alert):
                     specs.append({
-                        "left": f"EV {b_ev:.0f}",
-                        "right": b_lbl,
+                        "left": f"两天{b_ev:.0f}" if is_two_day_map else f"EV {b_ev:.0f}",
+                        "right": f"{b_lbl}{sat_b_sfx}",
                         "rx": bc["rx"],
                         "ry": bc["ry"] - 0.068,
                         "anchor": "bottom_center",

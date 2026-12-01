@@ -353,6 +353,50 @@ class TestAnalyzerRegression(unittest.TestCase):
         self.assertEqual(res[3]["gold_delta"], 80)
         self.assertIn("金币 +80", res[3]["summary"])
 
+    def test_extract_note_superpower_stats(self):
+        seg = "\n".join([
+            "[EDU_MODEL] 更新育成数据 {",
+            "  experience_round = 1,",
+            "  borrow_note_info = { note_data = { entry = {",
+            "    [1] = { entry_id = 314, entry_star_id = 3, entry_type = 103 }",
+            "  } } },",
+            "  edu_note_list = { {",
+            "    note_data = { entry = {",
+            "      [1] = { entry_id = 314, entry_star_id = 3, entry_type = 103 },",
+            "      [2] = { entry_id = 315, entry_star_id = 2, entry_type = 103 }",
+            "    } }",
+            "  } }",
+            "}",
+            "[EDU_MODEL] 更新育成数据 { experience_round = 14 }",
+            "[EDU_MODEL]_SwitchState 进入状态:    15    {",
+            "  note_effect_result_list = { {",
+            "    note_effect_list = {",
+            "      [1] = { effect_type = 7, effect_value = 50, entry_id = 314, is_discount = false, star_id = 3 },",
+            "      [2] = { effect_type = 7, effect_value = 45, entry_id = 314, is_discount = false, star_id = 3 }",
+            "    }",
+            "  } }",
+            "}",
+            "[EDU_MODEL] 更新育成数据 { experience_round = 28 }",
+            "[EDU_MODEL]_SwitchState 进入状态:    15    {",
+            "  note_effect_result_list = { {",
+            "    note_effect_list = {",
+            "      [1] = { effect_key = 101, effect_type = 1, effect_value = 14, entry_id = 10022, is_discount = false, star_id = 2 }",
+            "    }",
+            "  } }",
+            "}",
+        ])
+        sp = az._extract_note_superpower_stats(seg)
+        self.assertEqual(sp["carry_count"], 2)
+        self.assertEqual(sp["carry_stars"], 5)
+        self.assertEqual(sp["settle_count"], 2)
+        self.assertEqual(sp["trigger_count"], 2)
+        self.assertEqual(sp["trigger_stars"], 6)
+        self.assertEqual(sp["total_stat_gain"], (50 + 45) * 6)
+        self.assertEqual(sp["events"][0]["exp_round"], 14)
+        self.assertEqual(sp["events"][0]["stars"], 6)
+        self.assertEqual(sp["events"][1]["exp_round"], 28)
+        self.assertEqual(sp["events"][1]["stars"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
