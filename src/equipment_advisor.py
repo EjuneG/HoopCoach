@@ -2141,6 +2141,26 @@ def resolve_char_query(query: str, chars_by_id: dict) -> Optional[int]:
     return None
 
 
+def get_equip_verification_notice(eq: Optional[dict]) -> tuple[bool, str]:
+    """
+    判断器材是否包含未实机核验的字段（定位标签语义推断或动作卡属性色待核验）。
+    返回 (needs_verify, human_hint)。
+    """
+    if not isinstance(eq, dict):
+        return False, ""
+    tag_inf = bool(eq.get("tag_inferred", False))
+    style = str(eq.get("action_card_style") or "").strip()
+    style_pending = style == "待核验"
+    if not tag_inf and not style_pending:
+        return False, ""
+    reasons = []
+    if tag_inf:
+        reasons.append("定位标签为语义推断")
+    if style_pending:
+        reasons.append("动作卡属性色(速/技/力)待实机截图确认")
+    return True, "；".join(reasons) + "，实战/圣山配装请以游戏内详情页为准"
+
+
 def format_terminal_report(core_id: int, mode: str = "score", focus_stat: Any = _UNSET) -> str:
     rec = recommend_equipments_for_character(core_id, mode=mode, focus_stat=focus_stat)
     c = rec["character"]
@@ -2165,11 +2185,13 @@ def format_terminal_report(core_id: int, mode: str = "score", focus_stat: Any = 
         lender_tag = f"·可借:{'/'.join(item.get('borrow_friends') or [])}" if (not oinfo and item.get("borrow_friends")) else ""
         lv_str = f"Lv.{oinfo['level']} {oinfo['break_level']}破" if oinfo else f"好友满破3觉{lender_tag}"
         sev = item["skill_eval"]
+        needs_v, v_hint = get_equip_verification_notice(eq)
+        v_tag = " [待核验]" if needs_v else ""
         lines.append(
-            f"  #{i} [{lv_str}] {eq['name']} (主练:{eq['preferred_training']} | 满级三维:{eq['lv50_composite']}·{eq['stat_tier']}档 | 实战榜:{eq['community_tier']})"
+            f"  #{i} [{lv_str}] {eq['name']}{v_tag} (主练:{eq['preferred_training']} | 满级三维:{eq['lv50_composite']}·{eq['stat_tier']}档 | 实战榜:{eq['community_tier']})"
         )
         lines.append(
-            f"     └─ {sev['badge']} | 金技『{eq['skill_name']}』：{eq['skill_summary']}"
+            f"     └─ {sev['badge']} | 金技『{eq['skill_name']}』：{eq['skill_summary']}" + (f" （⚠️ {v_hint}）" if needs_v else "")
         )
     if rec["owned_benched"]:
         lines.append("  🚫 建议本局轮休换下：")
@@ -2182,11 +2204,13 @@ def format_terminal_report(core_id: int, mode: str = "score", focus_stat: Any = 
     for i, item in enumerate(rec["bis_loadout"], 1):
         eq = item["equip"]
         sev = item["skill_eval"]
+        needs_v, v_hint = get_equip_verification_notice(eq)
+        v_tag = " [待核验]" if needs_v else ""
         lines.append(
-            f"  👑 #{i} {eq['name']} (主练:{eq['preferred_training']} | 满级属性:+{eq['lv50_stat']} 综合{eq['lv50_composite']}·{eq['stat_tier']}档 | 实战:{eq['community_tier']})"
+            f"  👑 #{i} {eq['name']}{v_tag} (主练:{eq['preferred_training']} | 满级属性:+{eq['lv50_stat']} 综合{eq['lv50_composite']}·{eq['stat_tier']}档 | 实战:{eq['community_tier']})"
         )
         lines.append(
-            f"     └─ {sev['badge']} | 金技『{eq['skill_name']}』：{eq['community_note']}"
+            f"     └─ {sev['badge']} | 金技『{eq['skill_name']}』：{eq['community_note']}" + (f" （⚠️ {v_hint}）" if needs_v else "")
         )
 
     def _fmt_compact_cards(loadout: list[dict]) -> str:

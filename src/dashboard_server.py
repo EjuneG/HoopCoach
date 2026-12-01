@@ -40,6 +40,7 @@ SRC_DIR = os.path.join(BASE_DIR, "src")
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
+import analyzer
 import cloud_sync
 import equipment_advisor
 import live_coach as lc
@@ -116,6 +117,7 @@ CHAR_PINYIN_HINTS: dict[int, str] = {
     1030: "zhenqi zq huishi hs shengfeiluosi sfls",
     1032: "xiandou xd yueqi yq cangqi cq",
     1033: "woyun wy zhenzhou zz cangqi cq",
+    1036: "hege hg chuxiao cx hegechuxiao hgcx waka cangqi cq",
     1037: "yeshang ys long l shengshan ss",
     1038: "jiangqi jq qianhongsha qhs yeming ym",
     1039: "linyuan ly shuli sl qinglan ql",
@@ -195,24 +197,56 @@ def _parse_account_diamonds() -> dict[str, str]:
     return res
 
 
-def _parse_run_date_label(run_id: str, log_name: str = "") -> str:
-    src = run_id or log_name
+def _parse_run_date_label(
+    run_id: str,
+    log_name: str = "",
+    *,
+    end_log: str = "",
+    ended_at: str = "",
+    started_at: str = "",
+) -> str:
+    for ts in (ended_at, started_at):
+        s = str(ts or "").strip()
+        m_ts = re.match(r"(\d{2})-(\d{2})\s+(\d{2}):(\d{2})", s)
+        if m_ts:
+            return f"{m_ts.group(1)}-{m_ts.group(2)} {m_ts.group(3)}:{m_ts.group(4)}"
+    rid = str(run_id or "")
+    lg = str(log_name or "")
+    elg = str(end_log or "")
+    # 无真实行级时间戳的旧跨日志归档：优先取完赛所在日志名的时间（比开局日志更接近完赛时刻）
+    if elg and elg != lg:
+        m_end = re.match(r"(\d{2})_(\d{2})___(\d{2})_(\d{2})", elg)
+        if m_end:
+            return f"{m_end.group(1)}-{m_end.group(2)} {m_end.group(3)}:{m_end.group(4)}"
+    if "__to__" in rid:
+        right = rid.split("__to__", 1)[1]
+        m_end = re.match(r"(\d{2})_(\d{2})___(\d{2})_(\d{2})", right)
+        if m_end:
+            return f"{m_end.group(1)}-{m_end.group(2)} {m_end.group(3)}:{m_end.group(4)}"
+    src = rid or lg
     m = re.match(r"(\d{2})_(\d{2})___(\d{2})_(\d{2})", src)
     if m:
         return f"{m.group(1)}-{m.group(2)} {m.group(3)}:{m.group(4)}"
     return src[:16]
 
 
-def _parse_run_sort_key(run_id: str, log_name: str = "", run_index: int = 0) -> tuple:
-    src = run_id or log_name
-    m = re.match(r"(\d{2})_(\d{2})___(\d{2})_(\d{2})_(\d{2})(?:_r(\d+))?", src)
-    if m:
-        mo, dy, hh, mm, ss = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4)), int(m.group(5))
-        ridx = int(m.group(6)) if m.group(6) else int(run_index or 0)
-        # 兼容跨年（若出现 01~03 月接在 10~12 月之后，这里统一按 10~12 -> 01~09 序）
-        yr_ord = 0 if mo >= 9 else 1
-        return (yr_ord, mo, dy, hh, mm, ss, ridx, src)
-    return (9, 99, 99, 99, 99, 99, int(run_index or 0), src)
+def _parse_run_sort_key(
+    run_id: str,
+    log_name: str = "",
+    run_index: int = 0,
+    *,
+    end_log: str = "",
+    ended_at: str = "",
+    started_at: str = "",
+) -> tuple:
+    return analyzer.parse_archive_sort_key(
+        run_id,
+        log_name,
+        end_log=end_log,
+        run_index=run_index,
+        ended_at=ended_at,
+        started_at=started_at,
+    )
 
 
 def _extract_main_name(lineup: str) -> str:
@@ -328,11 +362,28 @@ class DashboardEngine:
                 stats_clean = {str(sid): int(fstats.get(str(sid), fstats.get(sid, 0)) or 0) for sid in STAT_IDS}
                 caps_clean = {str(sid): int(pmax.get(str(sid), pmax.get(sid, 1500)) or 1500) for sid in STAT_IDS}
 
+                log_name = str(r.get("log") or "")
+                end_log = str(r.get("end_log") or log_name)
+                run_index = int(r.get("run_index") or 0)
+                started_at = str(r.get("started_at") or "")
+                ended_at = str(r.get("ended_at") or "")
+
                 enriched.append({
                     "seq_no": int(r.get("seq_no") or (idx + 1)),
                     "run_id": run_id,
-                    "date_label": _parse_run_date_label(run_id, str(r.get("log") or "")),
-                    "log": r.get("log", ""),
+                    "date_label": _parse_run_date_label(
+                        run_id,
+                        log_name,
+                        end_log=end_log,
+                        ended_at=ended_at,
+                        started_at=started_at,
+                    ),
+                    "log": log_name,
+                    "end_log": end_log,
+                    "run_index": run_index,
+                    "started_at": started_at,
+                    "ended_at": ended_at,
+                    "time_estimated": not bool(ended_at or started_at),
                     "final_rank": int(r.get("final_rank") or 0),
                     "lineup": r.get("lineup", ""),
                     "main_name": main_name,
@@ -374,10 +425,25 @@ class DashboardEngine:
                     "note_egg_picked_count": int(r.get("note_egg_picked_count") or 0),
                     "note_egg_rounds": list(r.get("note_egg_rounds") or []),
                     "note_scores": list(r.get("note_scores") or []),
+                    "note_superpower_carry_stars": r.get("note_superpower_carry_stars") if "note_superpower_carry_stars" in r else None,
+                    "note_superpower_carry_count": int(r.get("note_superpower_carry_count") or 0),
+                    "note_superpower_trigger_stars": r.get("note_superpower_trigger_stars") if "note_superpower_trigger_stars" in r else None,
+                    "note_superpower_trigger_count": int(r.get("note_superpower_trigger_count") or 0),
+                    "note_superpower_stat_gain": int(r.get("note_superpower_stat_gain") or 0),
+                    "note_superpower_settle_count": int(r.get("note_superpower_settle_count") or 0),
                 })
 
-            # 统一按真实对局时间升序排列（修复历史补扫日志 seq_no 乱序），并重编展示序号
-            enriched.sort(key=lambda x: _parse_run_sort_key(x["run_id"], x.get("log", "")))
+            # 统一按真实对局时间升序排列（修复历史补扫日志与跨日志 seq_no 乱序），并重编展示序号
+            enriched.sort(
+                key=lambda x: _parse_run_sort_key(
+                    x["run_id"],
+                    x.get("log", ""),
+                    int(x.get("run_index") or 0),
+                    end_log=str(x.get("end_log") or ""),
+                    ended_at=str(x.get("ended_at") or ""),
+                    started_at=str(x.get("started_at") or ""),
+                )
+            )
             for i, item in enumerate(enriched, start=1):
                 item["seq_no"] = i
             self._runs_cache = enriched
@@ -2038,6 +2104,19 @@ class DashboardEngine:
             pmax = detail.get("prop_max") or merged.get("prop_max") or {}
             merged["final_stats"] = {str(s): int(fstats.get(str(s), fstats.get(s, 0)) or 0) for s in STAT_IDS}
             merged["prop_max"] = {str(s): int(pmax.get(str(s), pmax.get(s, 1500)) or 1500) for s in STAT_IDS}
+            if detail.get("started_at") and not merged.get("started_at"):
+                merged["started_at"] = str(detail.get("started_at") or "")
+            if detail.get("ended_at") and not merged.get("ended_at"):
+                merged["ended_at"] = str(detail.get("ended_at") or "")
+            if detail.get("ended_at") or detail.get("started_at"):
+                merged["time_estimated"] = False
+                merged["date_label"] = _parse_run_date_label(
+                    str(merged.get("run_id") or run_id),
+                    str(merged.get("log") or ""),
+                    end_log=str(merged.get("end_log") or detail.get("end_log") or ""),
+                    ended_at=str(merged.get("ended_at") or ""),
+                    started_at=str(merged.get("started_at") or ""),
+                )
             merged["has_archive"] = True
             merged["weekday_timeline"] = detail.get("weekday_timeline") or []
             merged["weekend_timeline"] = detail.get("weekend_timeline") or []
@@ -2047,6 +2126,14 @@ class DashboardEngine:
                 merged["note_egg_seen_count"] = int(detail.get("note_egg_seen_count") or 0)
                 merged["note_egg_picked_count"] = int(detail.get("note_egg_picked_count") or 0)
                 merged["note_egg_rounds"] = list(detail.get("note_egg_rounds") or [])
+            if "note_superpower_trigger_stars" in detail or "note_superpower_events" in detail:
+                merged["note_superpower_carry_stars"] = int(detail.get("note_superpower_carry_stars") or 0)
+                merged["note_superpower_carry_count"] = int(detail.get("note_superpower_carry_count") or 0)
+                merged["note_superpower_trigger_stars"] = int(detail.get("note_superpower_trigger_stars") or 0)
+                merged["note_superpower_trigger_count"] = int(detail.get("note_superpower_trigger_count") or 0)
+                merged["note_superpower_stat_gain"] = int(detail.get("note_superpower_stat_gain") or 0)
+                merged["note_superpower_settle_count"] = int(detail.get("note_superpower_settle_count") or 0)
+                merged["note_superpower_events"] = list(detail.get("note_superpower_events") or [])
             if "slot_success_count" in detail:
                 merged["slot_success_count"] = int(detail.get("slot_success_count") or 0)
             if "slot_fail_count" in detail:
@@ -2186,6 +2273,7 @@ class DashboardEngine:
         def _serialize_equip_card(cid_str: str, info: dict, is_borrow: bool) -> dict:
             cfg_id = int(info.get("cfg_id") or cid_str)
             meta = self._get_equip_meta(cfg_id)
+            needs_verify, verify_hint = equipment_advisor.get_equip_verification_notice(meta)
             return {
                 "cfg_id": cfg_id,
                 "name": info.get("name") or meta.get("name") or str(cfg_id),
@@ -2196,6 +2284,10 @@ class DashboardEngine:
                 "awake_level": int(info.get("awake_level") or 0),
                 "preferred_training": meta.get("preferred_training", ""),
                 "official_tag": meta.get("official_tag", ""),
+                "tag_inferred": bool(meta.get("tag_inferred", False)),
+                "action_card_style": str(meta.get("action_card_style") or ""),
+                "needs_verify": needs_verify,
+                "verify_hint": verify_hint,
                 "stat_tier": meta.get("stat_tier", ""),
                 "community_tier": meta.get("community_tier", ""),
                 "skill_name": meta.get("skill_name", ""),
@@ -2249,6 +2341,7 @@ class DashboardEngine:
             if not meta.get("released", False) or meta.get("rarity") != "SSR":
                 continue
             ow = owned_info_by_cfg.get(eid)
+            needs_verify, verify_hint = equipment_advisor.get_equip_verification_notice(meta)
             all_ssr_equips.append({
                 "cfg_id": eid,
                 "name": meta.get("name") or f"器材{eid}",
@@ -2257,6 +2350,10 @@ class DashboardEngine:
                 "community_tier": meta.get("community_tier", ""),
                 "stat_tier": meta.get("stat_tier", ""),
                 "skill_name": meta.get("skill_name", ""),
+                "tag_inferred": bool(meta.get("tag_inferred", False)),
+                "action_card_style": str(meta.get("action_card_style") or ""),
+                "needs_verify": needs_verify,
+                "verify_hint": verify_hint,
                 "owned": eid in owned_cfg_set,
                 "level": int(ow["level"]) if ow else 50,
                 "break_level": int(ow["break_level"]) if ow else 4,
@@ -2367,12 +2464,17 @@ class DashboardEngine:
                 cid_eq = int(eq.get("id") or 0)
                 se = it.get("skill_eval") or {}
                 oi = it.get("owned_info") or {}
+                needs_verify, verify_hint = equipment_advisor.get_equip_verification_notice(eq)
                 out.append({
                     "id": cid_eq,
                     "name": eq.get("name", ""),
                     "icon": _equip_icon_url(cid_eq, self.equip_icon_map, eq.get("icon_file", "")),
                     "preferred_training": eq.get("preferred_training", ""),
                     "official_tag": eq.get("official_tag", ""),
+                    "tag_inferred": bool(eq.get("tag_inferred", False)),
+                    "action_card_style": str(eq.get("action_card_style") or ""),
+                    "needs_verify": needs_verify,
+                    "verify_hint": verify_hint,
                     "stat_tier": eq.get("stat_tier", ""),
                     "community_tier": eq.get("community_tier", ""),
                     "skill_name": eq.get("skill_name", ""),
@@ -2574,6 +2676,9 @@ class DashboardEngine:
             item["head"] = _head_url(item.get("actor_id"), self.head_map)
         for tri in breeding.get("triangles") or []:
             for mem in tri.get("members") or []:
+                mem["head"] = _head_url(mem.get("actor_id"), self.head_map)
+        for loop in breeding.get("same_pos_loops") or []:
+            for mem in loop.get("members") or []:
                 mem["head"] = _head_url(mem.get("actor_id"), self.head_map)
         for st in breeding.get("stepping_stones") or []:
             st["target_head"] = _head_url(st.get("target_id"), self.head_map)

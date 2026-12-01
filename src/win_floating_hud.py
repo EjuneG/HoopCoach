@@ -106,6 +106,8 @@ class WindowsFloatingHUD(HUDControllerBase):
     """
 
     _append_equip_summary_to_note_markup = True
+    BADGE_POOL_SIZE = 14
+    HIDE_DEBOUNCE_MS = 80
 
     def __init__(
         self,
@@ -187,9 +189,10 @@ class WindowsFloatingHUD(HUDControllerBase):
         self.body_win.attributes("-alpha", 0.90)
         self.body_win.configure(bg="#f59e0b")
 
-        # 方案 A 原生抗锯齿分层穿透角标池（10 枚）+ 1 枚独立跟拍状态胶囊（解耦育成与跟拍）
-        self.badge_pool = Win32BadgePool(size=10)
+        # 方案 A 原生抗锯齿分层穿透角标池（14 枚，支持双轨分栏）+ 1 枚独立跟拍状态胶囊（解耦育成与跟拍）
+        self.badge_pool = Win32BadgePool(size=self.BADGE_POOL_SIZE)
         self._live_scan_badge = Win32LayeredBadgeWindow()
+        self._pending_hide_job = None
         self.trough_markup = "待命｜进入选人或育成自动贴标"
         self._top_slot_custom_offset = None
         self._trough_custom_offset = None
@@ -291,7 +294,61 @@ class WindowsFloatingHUD(HUDControllerBase):
             if not self.diegetic_mode:
                 self.hide_all_badges()
 
+    def _cancel_deferred_hide(self) -> None:
+        job = getattr(self, "_pending_hide_job", None)
+        if job is not None:
+            self._pending_hide_job = None
+            try:
+                self._cancel_timer(job)
+            except Exception:
+                pass
+
+    def _set_scene_hidden(self, hidden: bool) -> None:
+        if not hidden:
+            self._cancel_deferred_hide()
+        self._scene_hidden = bool(hidden)
+        if self._scene_hidden:
+            self.hide_all_badges()
+            self.sync_position_and_raise(force=True)
+
+    def _commit_deferred_hide(self) -> bool:
+        self._pending_hide_job = None
+        if getattr(self, "_closing", False):
+            return False
+        if self._active_view_mode == "hidden" or getattr(self, "_scene_suppressed_by_config", False):
+            self._set_scene_hidden(True)
+        return False
+
+    def _on_scene_hidden(self) -> None:
+        if self._scene_hidden:
+            self._cancel_deferred_hide()
+            self.hide_all_badges()
+            return
+        if getattr(self, "_closing", False):
+            self._set_scene_hidden(True)
+            return
+        # 80ms 隐藏防抖：合并过场毫秒级 SHOW<->HIDDEN 瞬闪，对齐 Linux 端体验
+        if getattr(self, "_pending_hide_job", None) is None:
+            try:
+                self._pending_hide_job = self._schedule_timer_ms(
+                    self.HIDE_DEBOUNCE_MS,
+                    self._commit_deferred_hide,
+                )
+            except Exception:
+                self._pending_hide_job = None
+                self._set_scene_hidden(True)
+
+    def _on_scene_initactor(self, note_enabled: bool) -> None:
+        if not note_enabled:
+            self._on_scene_hidden()
+            return
+        self._cancel_deferred_hide()
+        self._scene_hidden = False
+        self.hide_all_badges()
+        self._apply_current_markup()
+
     def _on_scene_badges_ready(self, mode: str, state: dict, specs: list[dict], trough_line: str) -> None:
+        self._cancel_deferred_hide()
         self._scene_hidden = False
         self._active_badge_specs = list(specs or [])
         if trough_line:
@@ -303,6 +360,11 @@ class WindowsFloatingHUD(HUDControllerBase):
             mode == "ycjm01" or (mode == "weekend_main" and bool(state.get("weekend_train")))
         ):
             self._schedule_prewarm_ycjm02(state)
+
+    def _on_scene_fallback(self, mode: str, state: dict) -> None:
+        self._cancel_deferred_hide()
+        self._scene_hidden = False
+        self._apply_current_markup()
 
     def _live_scan_overlay_allowed(
         self,
@@ -561,6 +623,7 @@ class WindowsFloatingHUD(HUDControllerBase):
         if self._closing:
             return
         self._closing = True
+        self._cancel_deferred_hide()
         self._cancel_pred_timeout()
         self._cancel_prewarm_job()
         try:

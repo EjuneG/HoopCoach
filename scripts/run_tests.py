@@ -191,7 +191,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if jobs > 1 and len(files) > 1:
         shards = _partition_files(files, jobs)
-        print(f"=== LQSNCoach 测试运行 ({mode}, {len(files)} files, {len(shards)} shards) ===")
+        print(f"=== LQSNCoach 测试运行 ({mode}, {len(files)} files, {len(shards)} shards) ===", flush=True)
         t0 = time.monotonic()
         with ThreadPoolExecutor(max_workers=len(shards)) as pool:
             results = list(pool.map(lambda sh: _run_shard_subprocess(sh, args.verbose), shards))
@@ -202,16 +202,18 @@ def main(argv: list[str] | None = None) -> int:
         any_fail = any(r[0] != 0 for r in results)
         for idx, (rc, _ran, _skip, out) in enumerate(results):
             if rc != 0 or args.verbose:
-                print(f"--- Shard {idx + 1}/{len(shards)} (rc={rc}) ---")
-                print(out.rstrip())
+                print(f"--- Shard {idx + 1}/{len(shards)} (rc={rc}) ---", flush=True)
+                print(out.rstrip(), flush=True)
         status_word = "FAILED" if any_fail else "OK"
         print(
-            f"=== 完成 ({mode}): {status_word} | ran={total_ran}, skipped={total_skipped}, elapsed={elapsed:.2f}s ==="
+            f"=== 完成 ({mode}): {status_word} | ran={total_ran}, skipped={total_skipped}, elapsed={elapsed:.2f}s ===",
+            flush=True,
         )
         return 1 if any_fail else 0
 
+    print(f"=== LQSNCoach 测试加载 ({mode}, {len(files)} files) ===", flush=True)
     suite, files = build_suite(mode)
-    print(f"=== LQSNCoach 测试运行 ({mode}, {len(files)} files) ===")
+    print(f"=== LQSNCoach 测试运行 ({mode}, {len(files)} files) ===", flush=True)
     t0 = time.monotonic()
     runner = unittest.TextTestRunner(verbosity=2 if args.verbose else 1)
     result = runner.run(suite)
@@ -219,7 +221,8 @@ def main(argv: list[str] | None = None) -> int:
     skipped = len(result.skipped)
     failed = len(result.failures) + len(result.errors)
     print(
-        f"=== 完成 ({mode}): ran={result.testsRun}, failed={failed}, skipped={skipped}, elapsed={elapsed:.2f}s ==="
+        f"=== 完成 ({mode}): ran={result.testsRun}, failed={failed}, skipped={skipped}, elapsed={elapsed:.2f}s ===",
+        flush=True,
     )
     return 0 if result.wasSuccessful() else 1
 

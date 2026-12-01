@@ -416,6 +416,26 @@ def update_state_from_token(state: dict, tok: str):
             if found_tm_ids:
                 state["teammate_char_ids"] = found_tm_ids
 
+    # 实机 team_mate_map.talent_tbl 不下发 5 位心结 ID，改从开局 EDU_MODEL 效果表 (同项含 source_id = 1013) 精准识别百目鬼 1星/2星心结：
+    # - 1星心结(10131): effect_cfg_id = 1013001 / 1013011
+    # - 2星心结(10132): effect_cfg_id = 1013002 / 1013012 / 1013022 / 100430 (解锁周六/周日任选一天加训 + 表情bonus+5%)
+    if "effect_cfg_id" in tok and "source_id = 1013" in tok:
+        # 严格限定 effect_cfg_id 与 source_data = {source_id = 1013} 处于同一效果子项内，防止 100430 等通用段号跨项串台
+        if re.search(
+            r"effect_cfg_id\s*=\s*(?:1013002|1013012|1013022|100430)\b[^{}]*source_data\s*=\s*\{[^{}]*\bsource_id\s*=\s*1013\b",
+            tok,
+            re.S,
+        ):
+            tmap_1013 = state["char_talents"].setdefault(1013, {})
+            tmap_1013[10131] = 1
+            tmap_1013[10132] = 1
+        elif re.search(
+            r"effect_cfg_id\s*=\s*(?:1013001|1013011)\b[^{}]*source_data\s*=\s*\{[^{}]*\bsource_id\s*=\s*1013\b",
+            tok,
+            re.S,
+        ):
+            state["char_talents"].setdefault(1013, {})[10131] = 1
+
     twm = re.search(r"\btrain_with_team_cnt\s*=\s*(\d+)", tok)
     if twm:
         state["train_with_team_cnt"] = int(twm.group(1))
@@ -479,8 +499,10 @@ def update_state_from_token(state: dict, tok: str):
             if state.get("round_type") == 2:
                 state["round_type"] = 0
         elif state.get("round_type") == 2 and exp_r_new > 0 and (exp_r_new % 7 in (0, 6)):
+            prev_wk_day = int(state.get("weekend_day", 0) or 0)
             state["weekend_day"] = 2 if (exp_r_new % 7 == 0) else 1
-            if state["weekend_day"] == 2:
+            if state["weekend_day"] == 2 and prev_wk_day != 2:
+                # 跨入周日时先清掉周六残留面板，实际是否可周日加训由同包/后续下发的 weekend_train 与 train_cmds 决定（2星百目鬼周六未加训时周日仍可加训）
                 state["weekend_train"] = False
                 state["weekend_train_cmds"] = []
 
@@ -519,6 +541,7 @@ def update_state_from_token(state: dict, tok: str):
             state["weekend_train"] = False
             state["weekend_train_cmds"] = []
         elif rt_val == 2:
+            prev_wk_day = int(state.get("weekend_day", 0) or 0)
             exp_r_cur = int(state.get("exp_round", 0) or 0)
             if exp_r_cur > 0 and (exp_r_cur % 7 in (0, 6)):
                 state["weekend_day"] = 2 if (exp_r_cur % 7 == 0) else 1
@@ -526,7 +549,7 @@ def update_state_from_token(state: dict, tok: str):
                 state["weekend_day"] = min(2, state.get("weekend_day", 0) + 1)
             elif state.get("weekend_day", 0) == 0:
                 state["weekend_day"] = 1
-            if state.get("weekend_day") == 2:
+            if state.get("weekend_day") == 2 and prev_wk_day != 2:
                 state["weekend_train"] = False
                 state["weekend_train_cmds"] = []
 
@@ -655,7 +678,7 @@ def update_state_from_token(state: dict, tok: str):
             if g_list:
                 state["gashapon_list"] = g_list
 
-    # 提取百目鬼『周末加训』标识 (weekend_train) 与周六 6 大训练面板 (weekend_train_cmds)
+    # 提取百目鬼『周末加训』标识 (weekend_train) 与周末 6 大训练面板 (weekend_train_cmds，含 2 星百目鬼周日加训)
     wt_flag_m = re.search(r"\bweekend_train\s*=\s*(true|false)", tok)
     if wt_flag_m:
         is_wt = wt_flag_m.group(1) == "true"
@@ -667,7 +690,7 @@ def update_state_from_token(state: dict, tok: str):
             wt_cmds = parse_train_cmd_block(tok)
             if len(wt_cmds) == 6:
                 state["weekend_train_cmds"] = wt_cmds
-                if state.get("weekend_day", 1) == 1:
+                if not (wt_flag_m and wt_flag_m.group(1) == "false"):
                     state["weekend_train"] = True
     elif "train_cmds = {}" in tok and state.get("round_type") == 2:
         state["weekend_train_cmds"] = []
@@ -832,6 +855,8 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
                 state["is_beach_scene"] = False
                 state["weekend_map_open"] = False
                 state["in_story_choice"] = False
+                if int(state.get("edu_state_id", 0) or 0) == 2:
+                    state["edu_state_id"] = 1
                 _ui_views_discard_suffix(
                     views,
                     *_STALE_MODAL_CLEANUP_SUFFIXES,
@@ -1016,10 +1041,14 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
             if lv_id == 2:
                 state["in_story_choice"] = False
                 _ui_views_discard_suffix(views, "story_view", "story_popup_view", "story_end_transition_view")
+                # 实机 100% 在「离开状态: 2」后紧跟下发「进入状态: <next_id>」（73% 仍为 4/7/8/21/111 等隐藏过渡态），
+                # 保持 edu_state_id=2 至下一状态显式接管，避免剧情结束瞬间闪出假 ycjm01 触发高频 SHOW<->HIDDEN 震荡
             elif lv_id == 22:
                 state["cur_skill_choices"] = []
                 _ui_views_discard_suffix(views, "education_skill_choice_view_v2")
-            if state.get("edu_state_id") == lv_id:
+                if state.get("edu_state_id") == lv_id:
+                    state["edu_state_id"] = 0
+            elif state.get("edu_state_id") == lv_id:
                 state["edu_state_id"] = 0
 
     # 6. 网络请求与数据锁（训练点击锁、选技能提交、选人配装、开局/结束重置）

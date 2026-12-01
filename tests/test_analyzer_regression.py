@@ -353,6 +353,173 @@ class TestAnalyzerRegression(unittest.TestCase):
         self.assertEqual(res[3]["gold_delta"], 80)
         self.assertIn("金币 +80", res[3]["summary"])
 
+    def test_extract_note_superpower_stats(self):
+        seg = "\n".join([
+            "[EDU_MODEL] 更新育成数据 {",
+            "  experience_round = 1,",
+            "  borrow_note_info = { note_data = { entry = {",
+            "    [1] = { entry_id = 314, entry_star_id = 3, entry_type = 103 }",
+            "  } } },",
+            "  edu_note_list = { {",
+            "    note_data = { entry = {",
+            "      [1] = { entry_id = 314, entry_star_id = 3, entry_type = 103 },",
+            "      [2] = { entry_id = 315, entry_star_id = 2, entry_type = 103 }",
+            "    } }",
+            "  } }",
+            "}",
+            "[EDU_MODEL] 更新育成数据 { experience_round = 14 }",
+            "[EDU_MODEL]_SwitchState 进入状态:    15    {",
+            "  note_effect_result_list = { {",
+            "    note_effect_list = {",
+            "      [1] = { effect_type = 7, effect_value = 50, entry_id = 314, is_discount = false, star_id = 3 },",
+            "      [2] = { effect_type = 7, effect_value = 45, entry_id = 314, is_discount = false, star_id = 3 }",
+            "    }",
+            "  } }",
+            "}",
+            "[EDU_MODEL] 更新育成数据 { experience_round = 28 }",
+            "[EDU_MODEL]_SwitchState 进入状态:    15    {",
+            "  note_effect_result_list = { {",
+            "    note_effect_list = {",
+            "      [1] = { effect_key = 101, effect_type = 1, effect_value = 14, entry_id = 10022, is_discount = false, star_id = 2 }",
+            "    }",
+            "  } }",
+            "}",
+        ])
+        sp = az._extract_note_superpower_stats(seg)
+        self.assertEqual(sp["carry_count"], 2)
+        self.assertEqual(sp["carry_stars"], 5)
+        self.assertEqual(sp["settle_count"], 2)
+        self.assertEqual(sp["trigger_count"], 2)
+        self.assertEqual(sp["trigger_stars"], 6)
+        self.assertEqual(sp["total_stat_gain"], (50 + 45) * 6)
+        self.assertEqual(sp["events"][0]["exp_round"], 14)
+        self.assertEqual(sp["events"][0]["stars"], 6)
+        self.assertEqual(sp["events"][1]["exp_round"], 28)
+        self.assertEqual(sp["events"][1]["stars"], 0)
+
+    def test_extract_run_timestamps_ignores_post_settlement_idle_tail(self):
+        seg = "\n".join([
+            "[12-01 17:16:49]:[INFO]    [NETWORK]    request_call:    education.cs_start_education    {initactor_cfg_id = 1046}",
+            "[12-01 17:30:10]:[INFO]    [EDU_MODEL] 更新育成数据 { experience_round = 12 }",
+            "[12-01 17:45:43]:[INFO]    [NETWORK]    request_call:    education.cs_end_education    nil",
+            "[12-01 17:45:43]:[INFO]    [NETWORK]    dispatch:    education.sc_education_result    {",
+            "  new_rank = 9902,",
+            "}",
+            # 模拟完赛后在大厅挂机数小时的无关日志，不得拖偏 ended_at
+            "[12-01 23:59:59]:[INFO]    [LOBBY]    idle heartbeat",
+        ])
+        started_at, ended_at = az._extract_run_timestamps(seg)
+        self.assertEqual(started_at, "12-01 17:16:49")
+        self.assertEqual(ended_at, "12-01 17:45:43")
+
+    def test_same_log_multi_runs_and_cross_log_strict_chronological_order(self):
+        def _timed_run(start_ts: str, end_ts: str, rank: int, split_at_end: bool = False):
+            body = _make_synthetic_run_text()
+            body = body.replace(
+                "request_call:    education.cs_start_education",
+                f"[{start_ts}]:[INFO]    request_call:    education.cs_start_education",
+                1,
+            )
+            result_line = f"[{end_ts}]:[INFO]    dispatch:    education.sc_education_result    {{\n  new_rank = {rank},\n}}\n"
+            idx_res = body.rfind("new_rank = 9650")
+            self.assertGreater(idx_res, 0)
+            prefix = body[:idx_res]
+            if split_at_end:
+                return prefix, result_line
+            return prefix + result_line
+
+        r1 = _timed_run("12-01 17:16:49", "12-01 17:45:43", 9902)
+        r2 = _timed_run("12-01 19:13:09", "12-01 19:37:49", 9618)
+        r3_head, r3_tail = _timed_run("12-01 20:24:06", "12-02 02:13:08", 9514, split_at_end=True)
+        r4 = _timed_run("12-02 02:20:25", "12-02 02:42:11", 9888)
+
+        with tempfile.TemporaryDirectory() as td:
+            log_dir = os.path.join(td, "Logs")
+            runs_dir = os.path.join(td, "runs")
+            arch_dir = os.path.join(runs_dir, "archive")
+            os.makedirs(log_dir, exist_ok=True)
+
+            p1 = os.path.join(log_dir, "12_01___16_45_51___log.txt")
+            p2 = os.path.join(log_dir, "12_02___00_38_04___log.txt")
+            with open(p1, "w", encoding="utf-8") as f:
+                f.write(r1 + "\n" + r2 + "\n" + r3_head)
+            with open(p2, "w", encoding="utf-8") as f:
+                f.write(r3_tail + "\n" + r4)
+            os.utime(p1, (1700000100, 1700000100))
+            os.utime(p2, (1700000200, 1700000200))
+
+            with (
+                patch.object(az, "LOG_DIR", log_dir),
+                patch.object(az, "RUNS_DIR", runs_dir),
+                patch.object(az, "ARCHIVE_DIR", arch_dir),
+                patch.object(az, "MANIFEST_PATH", os.path.join(runs_dir, "archive_manifest.json")),
+                patch.object(az, "OUT_PATH", os.path.join(runs_dir, "detailed_runs.json")),
+            ):
+                runs = az.extract_all_runs(force_rebuild=True)
+
+        self.assertEqual(len(runs), 4)
+        self.assertEqual(
+            [r["run_id"] for r in runs],
+            [
+                "12_01___16_45_51_r1",
+                "12_01___16_45_51_r2",
+                "12_01___16_45_51__to__12_02___00_38_04",
+                "12_02___00_38_04_r1",
+            ],
+        )
+        self.assertEqual([r["seq_no"] for r in runs], [1, 2, 3, 4])
+        self.assertEqual(
+            [r["ended_at"] for r in runs],
+            ["12-01 17:45:43", "12-01 19:37:49", "12-02 02:13:08", "12-02 02:42:11"],
+        )
+        self.assertEqual(runs[2]["started_at"], "12-01 20:24:06")
+
+    def test_legacy_archive_sort_key_and_dashboard_date_label(self):
+        import dashboard_server as ds
+
+        legacy_items = [
+            {"run_id": "12_02___00_38_04_r1", "log": "12_02___00_38_04___log.txt", "end_log": "12_02___00_38_04___log.txt", "run_index": 1},
+            {"run_id": "12_01___16_45_51__to__12_02___00_38_04", "log": "12_01___16_45_51___log.txt", "end_log": "12_02___00_38_04___log.txt", "run_index": 5},
+            {"run_id": "12_01___16_45_51_r4", "log": "12_01___16_45_51___log.txt", "end_log": "12_01___16_45_51___log.txt", "run_index": 4},
+            {"run_id": "12_01___16_45_51_r1", "log": "12_01___16_45_51___log.txt", "end_log": "12_01___16_45_51___log.txt", "run_index": 1},
+        ]
+        legacy_items.sort(
+            key=lambda x: ds._parse_run_sort_key(
+                x["run_id"],
+                x["log"],
+                x["run_index"],
+                end_log=x["end_log"],
+            )
+        )
+        self.assertEqual(
+            [x["run_id"] for x in legacy_items],
+            [
+                "12_01___16_45_51_r1",
+                "12_01___16_45_51_r4",
+                "12_01___16_45_51__to__12_02___00_38_04",
+                "12_02___00_38_04_r1",
+            ],
+        )
+        # 无真实行级时间戳的旧跨日志归档应展示完赛所在日志时间
+        self.assertEqual(
+            ds._parse_run_date_label(
+                "12_01___16_45_51__to__12_02___00_38_04",
+                "12_01___16_45_51___log.txt",
+                end_log="12_02___00_38_04___log.txt",
+            ),
+            "12-02 00:38",
+        )
+        # 有真实完赛时间戳时，优先展示精确到分的完赛时间
+        self.assertEqual(
+            ds._parse_run_date_label(
+                "12_01___16_45_51_r4",
+                "12_01___16_45_51___log.txt",
+                ended_at="12-01 20:14:14",
+                started_at="12-01 19:59:09",
+            ),
+            "12-01 20:14",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

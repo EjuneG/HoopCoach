@@ -262,6 +262,9 @@ export function renderPlannerEquips() {
     const extraLendersHint = (it.is_borrow && bFriends.length > 1)
       ? ` · 可借：${bFriends.slice(0, 3).join(" / ")}`
       : "";
+    const verifyBadge = it.needs_verify
+      ? `<span class="badge" style="opacity:.82" title="${esc(it.verify_hint || "部分字段待实机详情截图核验")}">待核验</span>`
+      : "";
     return `
     <div class="equip-row-card ${it.is_borrow ? "borrow" : ""}">
       ${equipIcoHtml(it.icon, it.name)}
@@ -271,6 +274,7 @@ export function renderPlannerEquips() {
           <span class="badge">${esc(it.preferred_training)}</span>
           ${borrowBadge}
           <span class="badge ${it.skill_ok ? "badge-green" : "badge-red"}">${it.skill_ok ? "金技生效" : "金技空转"}</span>
+          ${verifyBadge}
         </div>
         <div class="equip-row-sub">${esc(it.skill_name || "")} · ${esc(it.train_match || "")} · ${esc(formatEquipTier(it.community_tier, it.stat_tier, "SSR"))}${esc(extraLendersHint)}</div>
       </div>

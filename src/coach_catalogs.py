@@ -878,6 +878,7 @@ def get_default_hud_config() -> dict:
         "last_seen_changelog_version": "",
         "strategy_name": "training_flow",
         "follow_game_focus": True,
+        "minimize_to_tray": True,
         "recommendations": {key: True for key, *_ in HUD_RECOMMENDATION_SPECS},
         "focus": {
             "stat": None,
@@ -921,6 +922,8 @@ def _normalize_hud_config_dict(raw: Optional[dict]) -> dict:
         normalized["strategy_name"] = raw["strategy_name"].strip()
     if "follow_game_focus" in raw:
         normalized["follow_game_focus"] = bool(raw["follow_game_focus"])
+    if "minimize_to_tray" in raw:
+        normalized["minimize_to_tray"] = bool(raw["minimize_to_tray"])
     recs = raw.get("recommendations", raw)
     if isinstance(recs, dict):
         for key, *_ in HUD_RECOMMENDATION_SPECS:

@@ -505,6 +505,34 @@ class TestDashboardApiAndConcurrency(unittest.TestCase):
             self.assertIn("仅彩", ns_data["phase_hint"])
             _raw_http_request(self.port, "POST", "/api/notes/live-scan/stop", json.dumps({"commit": False}))
 
+    def test_equip_verification_notice_and_new_pool_metadata(self):
+        """验证器材待核验提示透传（/api/box & /api/planner）与 12.3 新池官方真值。"""
+        st_box, _, raw_box = _raw_http_request(self.port, "GET", "/api/box")
+        self.assertEqual(st_box, 200)
+        box = json.loads(raw_box.decode("utf-8"))
+        ssr_by_id = {int(x["cfg_id"]): x for x in (box.get("all_ssr_equips") or [])}
+        # 12.3 新卡：官方定位已核销 (tag_inferred=False)，但动作卡属性色仍待实机确认 -> needs_verify=True
+        for cid in (33002, 36001):
+            self.assertIn(cid, ssr_by_id)
+            self.assertFalse(ssr_by_id[cid]["tag_inferred"])
+            self.assertEqual(ssr_by_id[cid]["action_card_style"], "待核验")
+            self.assertTrue(ssr_by_id[cid]["needs_verify"])
+            self.assertIn("动作卡属性色", ssr_by_id[cid]["verify_hint"])
+        # 已完全实机验真的动作卡不应误标待核验
+        for cid in (31003, 34003):
+            self.assertIn(cid, ssr_by_id)
+            self.assertFalse(ssr_by_id[cid]["needs_verify"])
+
+        # /api/planner 同步透传 needs_verify / verify_hint，且 1036 和歌初咲已开放查询
+        st_pl, _, raw_pl = _raw_http_request(self.port, "GET", "/api/planner?char_id=1036")
+        self.assertEqual(st_pl, 200)
+        pl = json.loads(raw_pl.decode("utf-8"))
+        self.assertEqual(pl["character"]["id"], 1036)
+        self.assertIn("和歌", pl["character"]["show_name"])
+        for it in (pl["equipments"].get("bis_loadout") or []):
+            self.assertIn("needs_verify", it)
+            self.assertIn("verify_hint", it)
+
 
 if __name__ == "__main__":
     unittest.main()

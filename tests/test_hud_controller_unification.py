@@ -181,6 +181,176 @@ class TestHudControllerUnification(unittest.TestCase):
             self.assertLessEqual(os.path.getsize(log_path), 400)
         storage_io.reset_error_log_throttle()
 
+    def test_story_leave_state2_no_transient_show_bounce(self):
+        """离开状态: 2 后保持 hidden 至下一进入状态接管，杜绝剧情→过场瞬间闪出假 ycjm01。"""
+        st = live_coach.make_initial_state()
+        st["ycjm_scene"] = "ycjm01"
+        st["round_type"] = 1
+        st["edu_state_id"] = 2
+        st["active_ui_views"].add("ui.view.story.story_view")
+        self.assertEqual(live_coach.compute_active_hud_view_mode(st), "hidden")
+
+        # 离开状态: 2 清除 story_view 与 in_story_choice，但保留 edu_state_id=2 等待紧随的 进入状态: 4/7/111/1
+        ev_lv = live_coach.update_ui_state_from_line(
+            st,
+            "[12-02 02:31:31]:[INFO][EDU_MODEL]_SwitchState 离开状态:    2\n",
+        )
+        self.assertEqual(st["edu_state_id"], 2)
+        self.assertEqual(ev_lv["mode"], "hidden")
+        self.assertEqual(live_coach.compute_active_hud_view_mode(st), "hidden")
+
+        # 紧随进入过渡态 111 仍保持 hidden
+        ev_111 = live_coach.update_ui_state_from_line(
+            st,
+            "[12-02 02:31:31]:[INFO][EDU_MODEL]_SwitchState 进入状态:    111\n",
+        )
+        self.assertEqual(ev_111["mode"], "hidden")
+
+        # 正式进入待命态 1 后才单调切为 ycjm01
+        ev_1 = live_coach.update_ui_state_from_line(
+            st,
+            "[12-02 02:31:31]:[INFO][EDU_MODEL]_SwitchState 进入状态:    1    {\n",
+        )
+        self.assertEqual(ev_1["mode"], "ycjm01")
+
+        # 兜底：若极端日志缺失 进入状态: 1 而直接 SetActiveScene ycjm02，也能自动脱困恢复 ycjm02
+        st["edu_state_id"] = 2
+        ev_fb = live_coach.update_ui_state_from_line(
+            st,
+            "[12-02 02:31:33]:[INFO][SceneMgr]SetActiveScene:    育成二级界面场景    ycjm02_001_Pack\n",
+        )
+        self.assertEqual(st["edu_state_id"], 1)
+        self.assertEqual(ev_fb["mode"], "ycjm02")
+
+    def test_linux_hud_deferred_hide_debounce_and_config_suppression(self):
+        """验证 80ms 延迟隐藏防抖：短暂 SHOW->HIDDEN->SHOW 取消隐藏不甩屏外；持久 hidden 到时才隐藏，且区分配置抑制。"""
+        hud = object.__new__(live_coach.FloatingHUD)
+        hud._init_controller_base(
+            hud_config={"diegetic_mode": True, "recommendations": {"train": True, "story": False}}
+        )
+        hud._pending_hide_src_id = None
+        hud.diegetic_mode = True
+        hud.trough_markup = ""
+
+        scheduled: list[tuple[int, int, object]] = []
+        cancelled: list[int] = []
+        hidden_calls: list[bool] = []
+        badge_hides: list[int] = []
+
+        def _sched(delay_ms, cb):
+            tid = len(scheduled) + 1
+            scheduled.append((tid, delay_ms, cb))
+            return tid
+
+        hud._schedule_timer_ms = _sched
+        hud._cancel_timer = lambda tid: cancelled.append(tid)
+        hud._set_scene_hidden = lambda h, refresh_markup=True: (
+            setattr(hud, "_scene_hidden", bool(h)),
+            hidden_calls.append(bool(h)),
+        )
+        hud.hide_all_badges = lambda: badge_hides.append(1)
+        hud._set_header_avatar_by_char = lambda _cid: None
+        hud._apply_current_markup = lambda sync_badges=False: None
+        hud._apply_badge_specs = lambda _specs: None
+
+        # 1. 瞬态 hidden -> 80ms 内立刻恢复 SHOW：隐藏定时器被取消，0 次执行 _set_scene_hidden(True)
+        hud._active_view_mode = "hidden"
+        hud._scene_suppressed_by_config = False
+        hud._on_scene_hidden()
+        self.assertEqual(len(scheduled), 1)
+        self.assertEqual(scheduled[0][1], live_coach.FloatingHUD.HIDE_DEBOUNCE_MS)
+        self.assertFalse(hud._scene_hidden)
+        self.assertEqual(hidden_calls, [])
+
+        hud._active_view_mode = "ycjm01"
+        hud._on_scene_badges_ready("ycjm01", {"round": 22}, [{"left": "L", "right": "R"}], "22训｜ok")
+        self.assertEqual(cancelled, [1])
+        self.assertIsNone(hud._pending_hide_src_id)
+        self.assertNotIn(True, hidden_calls)
+
+        # 2. 持久 hidden 到时触发 _commit_deferred_hide 才真正执行 _set_scene_hidden(True)
+        hud._active_view_mode = "hidden"
+        hud._scene_suppressed_by_config = False
+        hud._on_scene_hidden()
+        self.assertEqual(len(scheduled), 2)
+        cb_hide = scheduled[1][2]
+        cb_hide()
+        self.assertTrue(hud._scene_hidden)
+        self.assertIn(True, hidden_calls)
+
+        # 3. story 推荐关闭时进入 story_choice，refresh_scene_overlay 应标记 _scene_suppressed_by_config=True
+        st_story = live_coach.make_initial_state()
+        st_story["ycjm_scene"] = "ycjm01"
+        st_story["in_story_choice"] = True
+        st_story["active_ui_views"].add("ui.view.story.story_view")
+        hud._compute_view_mode_fn = live_coach.compute_active_hud_view_mode
+        hud.refresh_scene_overlay(st_story)
+        self.assertEqual(hud._active_view_mode, "story_choice")
+        self.assertTrue(hud._scene_suppressed_by_config)
+
+    def test_windows_hud_deferred_hide_debounce_and_config_suppression(self):
+        """验证 WindowsFloatingHUD 同样具备 80ms 延迟隐藏防抖、配置抑制与退出清理。"""
+        hud = object.__new__(win_floating_hud.WindowsFloatingHUD)
+        hud._init_controller_base(
+            hud_config={"diegetic_mode": True, "recommendations": {"train": True, "story": False, "note": False}}
+        )
+        hud._pending_hide_job = None
+        hud.diegetic_mode = True
+        hud.pil_available = True
+        hud.trough_markup = ""
+        hud.last_game_rect = None
+        hud._prewarm_job = None
+
+        scheduled: list[tuple[int, int, object]] = []
+        cancelled: list[int] = []
+        badge_hides: list[int] = []
+        sync_calls: list[bool] = []
+
+        def _sched(delay_ms, cb):
+            tid = len(scheduled) + 1
+            scheduled.append((tid, delay_ms, cb))
+            return tid
+
+        hud._schedule_timer_ms = _sched
+        hud._cancel_timer = lambda tid: cancelled.append(tid)
+        hud.hide_all_badges = lambda: badge_hides.append(1)
+        hud.sync_position_and_raise = lambda force=False, sync_badges=None: sync_calls.append(bool(force))
+        hud._apply_current_markup = lambda sync_badges=True: None
+        hud._schedule_prewarm_ycjm02 = lambda _state: None
+
+        # 1. 瞬态 hidden -> 80ms 内回到 ycjm01，不触发隐藏且取消定时器
+        hud._active_view_mode = "hidden"
+        hud._scene_suppressed_by_config = False
+        hud._on_scene_hidden()
+        self.assertEqual(len(scheduled), 1)
+        self.assertEqual(scheduled[0][1], win_floating_hud.WindowsFloatingHUD.HIDE_DEBOUNCE_MS)
+        self.assertFalse(hud._scene_hidden)
+        self.assertEqual(sync_calls, [])
+
+        hud._active_view_mode = "ycjm01"
+        hud._on_scene_badges_ready("ycjm01", {"round": 10}, [{"left": "L", "right": "R"}], "10训｜ok")
+        self.assertEqual(cancelled, [1])
+        self.assertIsNone(hud._pending_hide_job)
+        self.assertFalse(hud._scene_hidden)
+
+        # 2. 持久 hidden 到时后真正隐藏并同步窗口状态
+        hud._active_view_mode = "hidden"
+        hud._on_scene_hidden()
+        self.assertEqual(len(scheduled), 2)
+        scheduled[1][2]()
+        self.assertTrue(hud._scene_hidden)
+        self.assertTrue(bool(badge_hides))
+        self.assertEqual(sync_calls, [True])
+
+        # 3. 选人推荐关闭时进入 initactor 走配置抑制，触发延迟隐藏
+        hud._scene_hidden = False
+        hud._active_view_mode = "initactor"
+        hud._scene_suppressed_by_config = True
+        hud._on_scene_initactor(False)
+        self.assertEqual(len(scheduled), 3)
+        scheduled[2][2]()
+        self.assertTrue(hud._scene_hidden)
+
 
 if __name__ == "__main__":
     unittest.main()

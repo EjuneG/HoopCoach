@@ -1419,9 +1419,9 @@
       "preferred_training": "防守",
       "stat_id": 103,
       "official_tag": "防守者/动作",
-      "tag_inferred": true,
+      "tag_inferred": false,
       "skill_name": "掌落无声",
-      "skill_summary": "获急速盖帽动作，提升盖帽威力",
+      "skill_summary": "获急速盖帽动作(防守*80%+弹跳*40%，防回提自己与小前干扰；3★升红技掌落无声+ 90%+50%兼提分卫)",
       "action_card_style": "待核验",
       "lv50_stat": 40,
       "lv50_friendship": 30,
@@ -1429,7 +1429,7 @@
       "lv50_composite": 120,
       "stat_tier": "A",
       "community_tier": "未上榜",
-      "community_note": "A档50初始熟练第一，解锁急速盖帽+盖帽威力提升（动作卡属性待实机截图确认）"
+      "community_note": "社区54件榜未收录，按满级三维与技能定位评估"
     },
     "33003": {
       "id": 33003,
@@ -1595,9 +1595,9 @@
       "preferred_training": "意识",
       "stat_id": 106,
       "official_tag": "得分手/动作",
-      "tag_inferred": true,
+      "tag_inferred": false,
       "skill_name": "从容一箭",
-      "skill_summary": "获急速三分动作，远距离抗干扰提升",
+      "skill_summary": "获灵巧三分动作(投射*80%+意识*40%，三分得分后按意识差提抢板成功率；3★出现率+30%)",
       "action_card_style": "待核验",
       "lv50_stat": 90,
       "lv50_friendship": 30,
@@ -1605,7 +1605,7 @@
       "lv50_composite": 145,
       "stat_tier": "S",
       "community_tier": "未上榜",
-      "community_note": "S档90意识，解锁急速三分+远距抗干扰（动作卡属性待实机截图确认）"
+      "community_note": "社区54件榜未收录，按满级三维与技能定位评估"
     },
     "36002": {
       "id": 36002,

@@ -3596,13 +3596,195 @@ def format_character_note_advice_hud_markup(adv: dict, scan_status_line: str = "
     return "\n".join(lines)
 
 
+SAME_POS_ORDER = ("PG", "SG", "SF", "PF", "C")
+SAME_POS_CN_NAMES = {
+    "PG": "控卫",
+    "SG": "分卫",
+    "SF": "小前",
+    "PF": "大前",
+    "C": "中锋",
+}
+
+
+def _primary_pos_code(char_obj: dict) -> str:
+    raw = str((char_obj or {}).get("best_pos") or "").strip()
+    return raw.split()[0].upper() if raw else ""
+
+
+def compute_same_pos_loops(
+    chars: dict,
+    rel_scores: dict,
+    owned_ids: list[int],
+    best_own_by_char: dict[int, dict],
+    is_empty_pool: bool,
+    per_pos_limit: int = 3,
+) -> tuple[list[dict], dict[str, list[dict]]]:
+    """
+    基于 rel_scores 真值矩阵，按 PG / SG / SF / PF / C 分桶搜索「同位闭环刷彩组合」：
+    - 在 owned_ids（空池冷启动时已回退为全图鉴 released=True）中搜索「目标角色 C ← 原生同位置搭档 A + 搭档 B」；
+    - 要求至少 1 名目标同位角色满足基础裸相性 rel(C, A) + rel(C, B) >= 30（优）；
+    - 优先级：纯同位 3 人互喂闭环 > 2 同位 + 1 桥接 3 人互喂闭环 > 双同位互喂核 > 单向同位优档配对。
+    返回 (flat_list, by_pos_dict)，两者共享同一组 dict 对象以便后端统一注入头像 URL。
+    """
+    owned_ids = sorted({int(x) for x in owned_ids if int(x) in chars})
+    pos_of = {cid: _primary_pos_code(chars.get(cid, {})) for cid in owned_ids}
+    all_loops: list[dict] = []
+    by_pos: dict[str, list[dict]] = {p: [] for p in SAME_POS_ORDER}
+
+    for pos in SAME_POS_ORDER:
+        pos_ids = [cid for cid in owned_ids if pos_of.get(cid) == pos]
+        if len(pos_ids) < 2:
+            continue
+
+        cands = []
+        for i, a in enumerate(pos_ids):
+            for j in range(i + 1, len(pos_ids)):
+                b = pos_ids[j]
+                for c in owned_ids:
+                    if c in (a, b):
+                        continue
+                    c_is_same = pos_of.get(c) == pos
+                    if c_is_same and c < b:
+                        continue
+
+                    sa = int(rel_scores.get(a, {}).get(b, 0)) + int(rel_scores.get(a, {}).get(c, 0))
+                    sb = int(rel_scores.get(b, {}).get(a, 0)) + int(rel_scores.get(b, {}).get(c, 0))
+                    sc = int(rel_scores.get(c, {}).get(a, 0)) + int(rel_scores.get(c, {}).get(b, 0))
+
+                    triple_scores = ((a, sa), (b, sb), (c, sc))
+                    same_scores = [sx for x, sx in triple_scores if pos_of.get(x) == pos]
+                    same_ge30 = sum(1 for sx in same_scores if sx >= 30)
+                    if same_ge30 == 0:
+                        continue
+
+                    same_cnt = 3 if c_is_same else 2
+                    all_ge30 = sa >= 30 and sb >= 30 and sc >= 30
+                    if same_cnt == 3 and all_ge30:
+                        tier = 4
+                    elif all_ge30:
+                        tier = 3
+                    elif same_ge30 >= 2:
+                        tier = 2
+                    else:
+                        tier = 1
+
+                    min_s = min(sa, sb, sc)
+                    avg_s = (sa + sb + sc) / 3.0
+                    cands.append((
+                        tier,
+                        same_cnt,
+                        min(same_scores),
+                        min_s,
+                        avg_s,
+                        max(same_scores),
+                        a,
+                        b,
+                        c,
+                        sa,
+                        sb,
+                        sc,
+                    ))
+
+        cands.sort(key=lambda x: (-x[0], -x[1], -x[2], -x[3], -x[4], -x[5], x[6], x[7], x[8]))
+
+        seen_sets: list[set[int]] = []
+        picked_for_pos: list[dict] = []
+        for tier, same_cnt, _min_same, min_s, avg_s, _max_same, a, b, c, sa, sb, sc in cands:
+            # 若已有 ≥2 组互喂闭环或双同位互喂核，不再用单向搭档稀释列表
+            if tier == 1 and len(picked_for_pos) >= 2:
+                continue
+            member_set = {a, b, c}
+            if member_set in seen_sets:
+                continue
+            if sum(1 for prev in seen_sets if len(prev & member_set) >= 2) >= 2:
+                continue
+            seen_sets.append(member_set)
+
+            members = []
+            for mid, mcompat in ((a, sa), (b, sb), (c, sc)):
+                own_n = best_own_by_char.get(mid)
+                m_pos = pos_of.get(mid, "")
+                members.append({
+                    "actor_id": mid,
+                    "name": chars[mid]["short_name"],
+                    "pos": m_pos,
+                    "compat_from_others": mcompat,
+                    "has_own": own_n is not None,
+                    "own_score": int(own_n["score"]) if own_n else 0,
+                    "own_rank": int(own_n["rank"]) if own_n else 0,
+                    "is_same_pos": m_pos == pos,
+                })
+            # 同位核心排前面，跨位桥接排最后
+            members.sort(key=lambda m: (0 if m["is_same_pos"] else 1, -m["compat_from_others"], m["actor_id"]))
+
+            missing = [m["name"] for m in members if not m["has_own"]]
+            have = [f"{m['name']}({m['own_score']})" for m in members if m["has_own"]]
+
+            if tier >= 3:
+                loop_type = "mutual_same_pos"
+                loop_label = "纯同位闭环" if tier == 4 else "同位互喂闭环"
+            else:
+                loop_type = "same_pos_core"
+                if tier == 2:
+                    loop_label = "纯同位双核" if same_cnt == 3 else "双同位互喂核"
+                else:
+                    loop_label = "同位优档配对"
+
+            if is_empty_pool:
+                status = "reference"
+                tip = (
+                    "空池全图鉴参考（3人互喂皆达 ≥30 优，自动 3 把同位刷彩免转位）"
+                    if loop_type == "mutual_same_pos"
+                    else "空池全图鉴参考（同位核心达 ≥30 优，自动 3 把同位刷彩免转位）"
+                )
+            elif len(missing) == 0:
+                status = "complete"
+                tip = "全员已有自备笔记，可随时同位轮换冲 7 阶彩！"
+            elif len(missing) == 1:
+                status = "near"
+                tip = f"仅差 {missing[0]} 即可闭环"
+            else:
+                status = "open"
+                tip = f"待开拓（先用过渡笔记练出 {missing[0]} 启动）"
+
+            core_targets = [m["name"] for m in members if m["is_same_pos"] and m["compat_from_others"] >= 30]
+            if not core_targets:
+                core_targets = [m["name"] for m in members if m["is_same_pos"]]
+            target_hint = " / ".join(core_targets[:2])
+            support_tip = f"托管陪练位建议塞入目标角色（如 {target_hint}），抬高分解产出对应专属契合词条概率"
+
+            entry = {
+                "pos": pos,
+                "loop_type": loop_type,
+                "loop_label": loop_label,
+                "same_pos_count": same_cnt,
+                "members": members,
+                "min_compat": min_s,
+                "avg_compat": round(avg_s, 1),
+                "missing": missing,
+                "have": have,
+                "status": status,
+                "tip": tip,
+                "support_tip": support_tip,
+            }
+            picked_for_pos.append(entry)
+            if len(picked_for_pos) >= per_pos_limit:
+                break
+
+        by_pos[pos] = picked_for_pos
+        all_loops.extend(picked_for_pos)
+
+    return all_loops, by_pos
+
+
 def compute_breeding_cycle_data(chars: dict, rules: dict, rel_scores: dict, pool: dict) -> dict:
     """
     结构化计算种马/刷笔记养成循环规划数据（供作战室前端与 CLI 共用）：
     - hub_ranking: 刷笔记枢纽角色 Top 12（下游辐射 × 当前可喂饱度 × 笔记缺口）
     - triangles: 黄金三角互哺圈（A ⇄ B ⇄ C 天生保底 ≥32 分）
+    - same_pos_loops: 按 PG/SG/SF/PF/C 分桶的同位闭环刷彩规划组合（同步提供 same_pos_loops_by_pos）
     - stepping_stones: 卡手角色两步铺路反推链（当前纯自备 <35 分的主力）
-    兼容空池冷启动：未同步个人池时自动基于全图鉴已实装角色计算枢纽与黄金三角。
+    兼容空池冷启动：未同步个人池时自动基于全图鉴已实装角色计算枢纽、黄金三角与同位闭环。
     """
     raw_owned_ids = [
         int(x) for x in pool.get("owned_actors", [])
@@ -3840,14 +4022,98 @@ def compute_breeding_cycle_data(chars: dict, rules: dict, rel_scores: dict, pool
                 stepping_stones.append(best_bridge)
         stepping_stones.sort(key=lambda x: (-x["gain"], -x["proj_2star"]))
 
+    # 2.5 按 PG/SG/SF/PF/C 分桶的同位闭环刷彩规划
+    same_pos_loops, same_pos_loops_by_pos = compute_same_pos_loops(
+        chars, rel_scores, owned_ids, best_own_by_char, is_empty_pool
+    )
+
     return {
         "is_empty_pool": is_empty_pool,
         "owned_count": len(owned_ids),
         "note_covered_count": len(best_own_by_char),
         "hub_ranking": ranking[:12],
         "triangles": triangles,
+        "same_pos_loops": same_pos_loops,
+        "same_pos_loops_by_pos": same_pos_loops_by_pos,
         "stepping_stones": stepping_stones[:8],
     }
+
+
+def format_same_pos_loop_plan(
+    chars: dict,
+    rules: dict,
+    rel_scores: dict,
+    pool: dict,
+    pos_filter: Optional[str] = None,
+    breeding: Optional[dict] = None,
+) -> str:
+    """输出按 PG / SG / SF / PF / C 分桶的「同位闭环刷彩规划器」终端可读报告。"""
+    norm_pos: Optional[str] = None
+    if pos_filter is not None and str(pos_filter).strip():
+        norm_pos = str(pos_filter).strip().upper()
+        if norm_pos not in SAME_POS_ORDER:
+            return f"⚠️ 无效的位置参数『{pos_filter}』，请使用以下之一：{' / '.join(SAME_POS_ORDER)}"
+
+    br = breeding if isinstance(breeding, dict) and "same_pos_loops" in breeding else compute_breeding_cycle_data(
+        chars, rules, rel_scores, pool
+    )
+    by_pos = br.get("same_pos_loops_by_pos") or {}
+    is_empty = bool(br.get("is_empty_pool"))
+    mode_tag = "空池冷启动 · 全图鉴参考" if is_empty else f"个人池（已解锁 {br.get('owned_count', 0)} 人 · 自备覆盖 {br.get('note_covered_count', 0)} 人）"
+    pos_scope = f"筛选位置：{norm_pos}（{SAME_POS_CN_NAMES[norm_pos]}）" if norm_pos else "全部位置（PG / SG / SF / PF / C）"
+
+    lines = [
+        "=" * 94,
+        "♻️ 【篮球少女 · 同位闭环刷彩规划器 (Same-Position Rainbow Loop Planner)】",
+        f"📊 模式：{mode_tag} | {pos_scope}",
+        "📌 机制铁律：自动训练不出第二位置词条，每日 3 把满级托管优先刷原生同位 ≥30【优】闭环，天然免转位！",
+        "=" * 94,
+    ]
+
+    status_tags = {
+        "complete": "✅已闭环",
+        "near": "⚡仅差1人",
+        "reference": "🌐全图鉴参考",
+        "open": "🔨待开拓",
+    }
+    target_positions = (norm_pos,) if norm_pos else SAME_POS_ORDER
+    total_shown = 0
+
+    for pos in target_positions:
+        loops = by_pos.get(pos)
+        if loops is None:
+            loops = [lp for lp in (br.get("same_pos_loops") or []) if lp.get("pos") == pos]
+        cn = SAME_POS_CN_NAMES.get(pos, pos)
+        lines.append(f"\n🏀 [{pos} · {cn}] 同位刷彩规划（共 {len(loops)} 组）：")
+        if not loops:
+            lines.append("  （当前已解锁池在该位置暂无满足 ≥30【优】基础裸相性的同位刷彩组合）")
+            continue
+
+        for idx, lp in enumerate(loops, 1):
+            total_shown += 1
+            st_lbl = status_tags.get(lp.get("status", ""), lp.get("status", ""))
+            type_lbl = lp.get("loop_label") or ("同位互喂闭环" if lp.get("loop_type") == "mutual_same_pos" else "同位优档配对")
+            member_parts = []
+            for m in lp.get("members") or []:
+                pos_mark = "同位" if m.get("is_same_pos") else f"桥·{m.get('pos', '')}"
+                own_str = (
+                    f"{QUALITY_NAMES.get(int(m.get('own_rank') or 0), '')}{m.get('own_score', 0)}"
+                    if m.get("has_own")
+                    else "缺自备"
+                )
+                member_parts.append(f"{m['name']}[{pos_mark}](练她+{m['compat_from_others']}|{own_str})")
+            lines.append(
+                f"  #{idx} [{type_lbl}] [{st_lbl}] 保底 {lp['min_compat']}分 / 均分 {lp['avg_compat']}分"
+            )
+            lines.append(f"     ├─ 成员：{' ⇄ '.join(member_parts)}")
+            lines.append(f"     ├─ 💡 {lp['support_tip']}")
+            lines.append(f"     └─ 📌 {lp['tip']}")
+
+    if total_shown == 0:
+        lines.append("\n⚠️ 当前筛选范围暂无可用同位闭环组合，建议先扩充该位置同位球员或去掉 --pos 查看全位置方案。")
+    lines.append(f"\n{NOTE_REVISION_WARNING}")
+    lines.append("=" * 94)
+    return "\n".join(lines)
 
 
 def compute_single_note_activation_data(
@@ -4449,6 +4715,8 @@ def main():
     parser.add_argument("--auto-breeder", "-b", type=str, help="查询指定目标球员最适合每日 3 把自动训练刷彩笔记的「原生同位置+最高契合」种马榜")
     parser.add_argument("--note", "-n", type=str, help="查询指定单本笔记（按分数如511/666、角色名或ID）能激活的所有角色真值表")
     parser.add_argument("--plan", "-p", action="store_true", help="运行「下一位练哪个角色（为了刷笔记）」养成循环战略规划器")
+    parser.add_argument("--loop-plan", action="store_true", help="运行按 PG/SG/SF/PF/C 分桶的「同位闭环刷彩规划器」（可搭配 --pos 筛选）")
+    parser.add_argument("--pos", type=str, default=None, help="搭配 --loop-plan 使用，筛选指定位置（PG/SG/SF/PF/C）")
     parser.add_argument("--pool", action="store_true", help="查看当前已同步的自备笔记池与好友借用笔记池明细")
     parser.add_argument("--scan", "-s", nargs="?", const="", default=None, help="直接截取当前游戏画面（或指定图片路径）识别自备/借用笔记并更新笔记池")
     parser.add_argument("--scan-scroll", type=int, nargs="?", const=10, default=None, metavar="PAGES", help="在当前打开的列表先归零到顶，再向下自动拖拽翻页到底连续扫描（默认最多 10 页）")
@@ -4515,6 +4783,10 @@ def main():
             print(f"⚠️ 未找到匹配的球员：{args.auto_breeder}")
             return
         print(format_auto_breeder_terminal(cid, chars, rel_scores, pool))
+        return
+
+    if args.loop_plan:
+        print(format_same_pos_loop_plan(chars, rules, rel_scores, pool, pos_filter=args.pos))
         return
 
     if args.char:

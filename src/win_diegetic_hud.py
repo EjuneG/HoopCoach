@@ -1328,9 +1328,9 @@ class Win32LayeredBadgeWindow:
 
 
 class Win32BadgePool:
-    """复用 10 枚 Win32LayeredBadgeWindow 的角标池，支持 left_of_prev 防重叠与一键全隐。"""
+    """复用 14 枚 Win32LayeredBadgeWindow 的角标池，支持 left_of_prev 防重叠与一键全隐。"""
 
-    def __init__(self, size: int = 10) -> None:
+    def __init__(self, size: int = 14) -> None:
         self.size = max(1, int(size))
         self.windows: list[Win32LayeredBadgeWindow] = [
             Win32LayeredBadgeWindow() for _ in range(self.size)

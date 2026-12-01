@@ -86,6 +86,7 @@ class HUDControllerBase:
         self._active_badge_specs: list[dict] = []
         self._in_scene_refresh: bool = False
         self._scene_hidden: bool = False
+        self._scene_suppressed_by_config: bool = False
         self._closing: bool = False
 
         self._pred_view = hud_badges.PredictiveViewState(
@@ -311,11 +312,14 @@ class HUDControllerBase:
             self._active_view_mode = mode
 
             if mode == "hidden":
+                self._scene_suppressed_by_config = False
                 self._on_scene_hidden()
                 return
 
             if mode == "initactor":
-                self._on_scene_initactor(self._rec_enabled("note"))
+                note_enabled = self._rec_enabled("note")
+                self._scene_suppressed_by_config = not note_enabled
+                self._on_scene_initactor(note_enabled)
                 return
 
             if (
@@ -324,11 +328,14 @@ class HUDControllerBase:
             ):
                 specs, trough_line = self._build_badges_for_mode(mode, state)
                 if not specs and not trough_line:
+                    self._scene_suppressed_by_config = True
                     self._on_scene_hidden()
                     return
+                self._scene_suppressed_by_config = False
                 self._on_scene_badges_ready(mode, state, specs, trough_line)
                 return
 
+            self._scene_suppressed_by_config = False
             self._on_scene_fallback(mode, state)
         finally:
             self._in_scene_refresh = False

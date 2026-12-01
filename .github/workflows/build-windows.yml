@@ -17,9 +17,11 @@ permissions:
 jobs:
   build-windows:
     runs-on: windows-latest
+    timeout-minutes: 20
     env:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
+      PYTHONUNBUFFERED: "1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -42,9 +44,10 @@ jobs:
           python -c 'import json, os, py_compile, sys; mf = json.load(open("packaging/release_manifest.json", encoding="utf-8")); bad = [p for p in mf["private_forbidden_paths"] if os.path.exists(p)]; assert not bad, f"Forbidden paths detected: {bad}"; files = list(mf["public_src_files"]) + ["scripts/build_update_bundle.py"]; [py_compile.compile(p, doraise=True) for p in files]; print(f"Verified {len(files)} public Python files cleanly.")'
 
       - name: Run public core unit tests
+        timeout-minutes: 10
         shell: pwsh
         run: |
-          python scripts/run_tests.py --fast --jobs 1 -v
+          python -u scripts/run_tests.py --fast --jobs 1 -v
 
       - name: Build HoopCoach.exe runtime shell (onedir)
         shell: pwsh

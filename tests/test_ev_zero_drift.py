@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC_DIR = os.path.join(PROJECT_ROOT, "src")
@@ -200,38 +201,57 @@ class TestEVZeroDriftAndModularSplit(unittest.TestCase):
         self.assertTrue(bool(reason_w1))
 
     def test_import_live_coach_has_no_interactive_popup_side_effect(self) -> None:
-        """隔离进程导入 live_coach 与 5 个新模块时，绝不调用 resolve_game_dirs(interactive_on_missing=True)。"""
+        """隔离进程导入全量公开 src/*.py 模块时，绝不调用 resolve_game_dirs(interactive_on_missing=True) 或触发 GUI 弹窗。"""
         probe_code = """
+import importlib
+import json
+import os
 import sys
-sys.path.insert(0, %r)
+
+root_dir = %r
+src_dir = %r
+sys.path.insert(0, src_dir)
 import platform_compat as pc
 
 calls = []
-orig_resolve = pc.resolve_game_dirs
 
 def guarded_resolve(*args, **kwargs):
-    calls.append((args, dict(kwargs)))
-    if kwargs.get("interactive_on_missing", False):
+    interactive = args[0] if args else kwargs.get("interactive_on_missing", True)
+    calls.append((args, dict(kwargs), bool(interactive)))
+    if interactive:
         raise AssertionError("forbidden interactive_on_missing=True during module import!")
     return ("", "")
 
+def guarded_prompt(*args, **kwargs):
+    raise AssertionError("forbidden _prompt_user_for_game_dir() during module import!")
+
 pc.resolve_game_dirs = guarded_resolve
+pc._prompt_user_for_game_dir = guarded_prompt
 
-import coach_catalogs
-import edu_state_machine
-import ev_engine
-import run_replayer
-import linux_diegetic_hud
-import live_coach
+manifest_path = os.path.join(root_dir, "packaging", "release_manifest.json")
+with open(manifest_path, "r", encoding="utf-8") as f:
+    mf = json.load(f)
 
-assert all(not kw.get("interactive_on_missing", False) for _a, kw in calls), calls
-print("OK_NO_IMPORT_POPUP", len(calls))
-""" % (SRC_DIR,)
+mods = [
+    os.path.splitext(os.path.basename(rel))[0]
+    for rel in mf.get("public_src_files", [])
+    if rel.startswith("src/") and rel.endswith(".py")
+]
+assert "analyzer" in mods and "live_coach" in mods, mods
+
+for mod_name in mods:
+    if mod_name == "platform_compat":
+        continue
+    importlib.import_module(mod_name)
+
+assert all(not interactive for _a, _kw, interactive in calls), calls
+print("OK_NO_IMPORT_POPUP", len(mods), len(calls))
+""" % (PROJECT_ROOT, SRC_DIR)
         proc = subprocess.run(
             [sys.executable, "-c", probe_code],
             capture_output=True,
             text=True,
-            timeout=20,
+            timeout=25,
             check=False,
         )
         self.assertEqual(
@@ -240,6 +260,28 @@ print("OK_NO_IMPORT_POPUP", len(calls))
             f"导入期触发了禁止的交互弹窗或报错:\nstdout={proc.stdout}\nstderr={proc.stderr}",
         )
         self.assertIn("OK_NO_IMPORT_POPUP", proc.stdout)
+
+    def test_resolve_game_dirs_suppresses_gui_prompt_in_ci_env(self) -> None:
+        """CI / 无头环境下，即使误传 interactive_on_missing=True 也绝不弹出 Windows 目录选择器。"""
+        import platform_compat as pc
+
+        with (
+            mock.patch.object(pc, "IS_WINDOWS", True),
+            mock.patch.object(pc, "get_saved_local_paths", return_value=None),
+            mock.patch.object(pc, "_auto_scan_windows_game_dirs", return_value=None),
+            mock.patch.object(
+                pc,
+                "_prompt_user_for_game_dir",
+                side_effect=AssertionError("CI 环境下严禁调用 _prompt_user_for_game_dir"),
+            ),
+            mock.patch.dict(
+                os.environ,
+                {"CI": "true", "LQSN_LOG_DIR": "", "LQSN_GAME_DIR": ""},
+                clear=False,
+            ),
+        ):
+            docs_dir, log_dir = pc.resolve_game_dirs(interactive_on_missing=True)
+            self.assertEqual((docs_dir, log_dir), ("", ""))
 
     def test_hud_badges_mode_builders_and_low_cyclomatic_complexity(self) -> None:
         """验证 build_badges_for_mode 已拆分为 14 场景 MODE_BADGE_BUILDERS 且圈复杂度 < 25。"""

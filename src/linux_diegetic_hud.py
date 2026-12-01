@@ -571,7 +571,8 @@ class BadgePillWindow:
 
 
 class FloatingHUD(HUDControllerBase):
-    BADGE_POOL_SIZE = 8
+    BADGE_POOL_SIZE = 14
+    HIDE_DEBOUNCE_MS = 80
 
     def __init__(self, strategy: dict, auto_play: bool, hud_config: Optional[dict] = None):
         os.environ["GDK_BACKEND"] = "x11"
@@ -662,6 +663,7 @@ class FloatingHUD(HUDControllerBase):
         self._last_scan_ts = 0.0
         self._last_focus_toggle_ts = 0.0
         self._closing = False
+        self._pending_hide_src_id = None
         self._last_rect_query_ts = 0.0
         self._gdk_display = self.win.get_display()
         # 常驻开启根级 GDK X11 异步错误陷阱（深度始终 >= 1），防止 cosmic-comp Xwayland 在高频 POPUP 显隐/改尺寸时
@@ -1100,6 +1102,7 @@ class FloatingHUD(HUDControllerBase):
         if getattr(self, "_closing", False):
             return
         self._closing = True
+        self._cancel_deferred_hide()
         self._cancel_pred_timeout()
         try:
             if self._gdk_display:
@@ -1247,18 +1250,50 @@ class FloatingHUD(HUDControllerBase):
     def _on_header_avatar_char(self, char_id: Optional[int]) -> None:
         self._set_header_avatar_by_char(char_id)
 
+    def _cancel_deferred_hide(self) -> None:
+        src_id = getattr(self, "_pending_hide_src_id", None)
+        if src_id is not None:
+            self._pending_hide_src_id = None
+            try:
+                self._cancel_timer(src_id)
+            except Exception:
+                pass
+
+    def _commit_deferred_hide(self) -> bool:
+        self._pending_hide_src_id = None
+        if getattr(self, "_closing", False):
+            return False
+        if self._active_view_mode == "hidden" or getattr(self, "_scene_suppressed_by_config", False):
+            self._set_scene_hidden(True)
+        return False
+
     def _on_scene_hidden(self) -> None:
-        self._set_scene_hidden(True)
+        if self._scene_hidden:
+            self._cancel_deferred_hide()
+            self.hide_all_badges()
+            return
+        if getattr(self, "_closing", False):
+            self._set_scene_hidden(True)
+            return
+        # 80ms 隐藏防抖：合并 1 秒内毫秒级过场 SHOW<->HIDDEN 震荡，避免整组 POPUP 反复甩去 (-8192,-8192) 在 COSMIC Xwayland 掉层/卡透明
+        if getattr(self, "_pending_hide_src_id", None) is None:
+            try:
+                self._pending_hide_src_id = self._schedule_timer_ms(self.HIDE_DEBOUNCE_MS, self._commit_deferred_hide)
+            except Exception:
+                self._pending_hide_src_id = None
+                self._set_scene_hidden(True)
 
     def _on_scene_initactor(self, note_enabled: bool) -> None:
         if not note_enabled:
-            self._set_scene_hidden(True)
+            self._on_scene_hidden()
             return
+        self._cancel_deferred_hide()
         self.hide_all_badges()
         self._set_scene_hidden(False, refresh_markup=False)
         self._apply_current_markup(sync_badges=False)
 
     def _on_scene_badges_ready(self, mode: str, state: dict, specs: list[dict], trough_line: str) -> None:
+        self._cancel_deferred_hide()
         if trough_line:
             self.trough_markup = trough_line
         self._set_scene_hidden(False, refresh_markup=False)
@@ -1272,6 +1307,7 @@ class FloatingHUD(HUDControllerBase):
         self._apply_badge_specs(specs)
 
     def _on_scene_fallback(self, mode: str, state: dict) -> None:
+        self._cancel_deferred_hide()
         self._set_scene_hidden(False, refresh_markup=False)
         self._apply_current_markup(sync_badges=False)
 
@@ -1330,8 +1366,11 @@ class FloatingHUD(HUDControllerBase):
         self._last_note_scan_status = scan_status_line
         self._active_view_mode = "initactor"
         if not self._rec_enabled("note"):
-            self._set_scene_hidden(True)
+            self._scene_suppressed_by_config = True
+            self._on_scene_hidden()
             return False
+        self._scene_suppressed_by_config = False
+        self._cancel_deferred_hide()
         self._set_scene_hidden(False)
         self.hide_all_badges()
         return True
@@ -1612,7 +1651,17 @@ class FloatingHUD(HUDControllerBase):
                     compute_active_hud_view_mode(self._last_state),
                     self._last_state,
                 )
-                if live_mode != self._active_view_mode or (live_mode == "hidden" and not self._scene_hidden):
+                need_hidden_heal = (
+                    live_mode == "hidden"
+                    and not self._scene_hidden
+                    and getattr(self, "_pending_hide_src_id", None) is None
+                )
+                need_visible_heal = (
+                    live_mode != "hidden"
+                    and self._scene_hidden
+                    and not getattr(self, "_scene_suppressed_by_config", False)
+                )
+                if live_mode != self._active_view_mode or need_hidden_heal or need_visible_heal:
                     self.refresh_scene_overlay(self._last_state)
                     return True
             if self._scene_hidden:
@@ -1685,8 +1734,10 @@ class FloatingHUD(HUDControllerBase):
                             target_y = max(38, gy + margin_t)
                     cur_x, cur_y = self.win.get_position()
                     cur_w, cur_h = self.win.get_size()
+                    returning_from_offscreen = cur_x <= -4000 or cur_y <= -4000
                     need_geom = (
                         force
+                        or returning_from_offscreen
                         or abs(cur_x - target_x) > 2
                         or abs(cur_y - target_y) > 2
                         or abs(cur_w - hud_w) > 1
@@ -1699,6 +1750,9 @@ class FloatingHUD(HUDControllerBase):
                         if abs(cur_w - hud_w) > 1 or abs(cur_h - hud_h) > 1:
                             self.win.resize(hud_w, hud_h)
                         self.win.move(target_x, target_y)
+                        if returning_from_offscreen:
+                            self._on_size_allocate(self.win, self.win.get_allocation())
+                            self.win.queue_draw()
                     should_sync_badges = (
                         bool(sync_badges)
                         if sync_badges is not None
@@ -1730,6 +1784,16 @@ class FloatingHUD(HUDControllerBase):
                         if pill._visible and not pill._closing:
                             if not pill.win.get_visible():
                                 pill.win.show_all()
+                            px, py = pill.win.get_position()
+                            if (px <= -4000 or py <= -4000) and pill._last_pos and pill._last_pos[0] > -4000:
+                                tx_p, ty_p = pill._last_pos
+                                pw_p, ph_p = pill._last_size or pill.win.get_size()
+                                pw_gdk_fix = pill.win.get_window()
+                                if pw_gdk_fix is not None:
+                                    pw_gdk_fix.move_resize(tx_p, ty_p, pw_p, ph_p)
+                                pill.win.move(tx_p, ty_p)
+                                pill.canvas.queue_draw()
+                                pill.win.queue_draw()
                             if not getattr(pill, "_pending_reveal", False):
                                 self.Gtk.Widget.set_opacity(pill.win, 1.0)
                             pw_gdk = pill.win.get_window()
@@ -1740,8 +1804,8 @@ class FloatingHUD(HUDControllerBase):
             finally:
                 if self._gdk_display:
                     self._gdk_display.error_trap_pop_ignored()
-        except Exception:
-            pass
+        except Exception as exc:
+            storage_io.log_throttled_error("linux_hud.sync_position_and_raise", exc)
         return True
 
     def _load_scaled_pixbuf(self, path: str, size: int = 22):
@@ -2011,6 +2075,8 @@ class FloatingHUD(HUDControllerBase):
             self.header_label.set_markup(header_markup)
 
     def _set_scene_hidden(self, hidden: bool, refresh_markup: bool = True):
+        if not hidden:
+            self._cancel_deferred_hide()
         if self._scene_hidden == hidden:
             if hidden:
                 self.hide_all_badges()
@@ -2034,21 +2100,10 @@ class FloatingHUD(HUDControllerBase):
                 if self._gdk_display:
                     self._gdk_display.error_trap_pop_ignored()
         else:
+            # 严禁在主窗仍停留在 (-8192, -8192) 时提前拉高透明度/raise；
+            # 统一由 _apply_current_markup -> sync_position_and_raise 先 move_resize 回屏内，再亮透明度、恢复输入区并重绘
             if refresh_markup:
                 self._apply_current_markup(sync_badges=False)
-            if self._gdk_display:
-                self._gdk_display.error_trap_push()
-            try:
-                if not self.win.get_visible():
-                    self.win.show()
-                self.Gtk.Widget.set_opacity(self.win, 1.0)
-                self._on_size_allocate(self.win, self.win.get_allocation())
-                gdk_win = self.win.get_window()
-                if gdk_win:
-                    gdk_win.raise_()
-            finally:
-                if self._gdk_display:
-                    self._gdk_display.error_trap_pop_ignored()
 
     def _format_native_slot_labels(self, raw_trough: str):
         """将『标签｜正文』格式化进顶栏浅冰灰原生第4槽（自动按游戏窗口高度缩放字号）。"""
@@ -2476,7 +2531,7 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
                 if hud:
                     hud.render_story_choice(state, adv_c)
                 return
-            if state.get("round_type") == 2 and (state.get("gashapon_list") or state.get("mini_game_list") or state.get("weekend_train_cmds")):
+            if state.get("round_type") == 2 and (state.get("gashapon_list") or state.get("minigame_list") or state.get("weekend_train_cmds")):
                 wk_c = evaluate_weekend_and_shop(state, strategy)
                 if hud:
                     hud.render_weekend_advice(state, wk_c)
@@ -2868,7 +2923,11 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
                         title_p = (
                             "🛒 【周末商店购买后 · 实时重算参谋】"
                             if "edu_store_info" in tok and "team_building_list" not in tok
-                            else ("⚡ 【周六加训 / 外出 & 商店全局参谋】" if wk_adv.get("has_weekend_train") else "🌴 【周末出行 & 商店全局参谋】")
+                            else (
+                                ("⚡ 【周日加训 / 外出 & 商店全局参谋】" if int(state.get("weekend_day", 1) or 1) == 2 else "⚡ 【周六加训 / 外出 & 商店全局参谋】")
+                                if wk_adv.get("has_weekend_train")
+                                else "🌴 【周末出行 & 商店全局参谋】"
+                            )
                         )
                         print_weekend_advice(state, wk_adv, title_prefix=title_p)
                         if hud:

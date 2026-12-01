@@ -79,6 +79,21 @@ export function renderNoteEggBadge(r, compact) {
   return `<span class="badge badge-muted badge-with-icon" title="${esc(tip)}">${noteEggIconSvg("unknown")}<span>笔记继承未统计</span></span>`;
 }
 
+function formatRunTimeRange(d) {
+  const s = String((d && d.started_at) || "").trim();
+  const e = String((d && d.ended_at) || "").trim();
+  const sHm = s.length >= 11 ? s.slice(0, 11) : "";
+  const eHm = e.length >= 11 ? e.slice(0, 11) : "";
+  if (sHm && eHm) {
+    if (sHm === eHm) return eHm;
+    if (sHm.slice(0, 5) === eHm.slice(0, 5)) {
+      return `${sHm} → ${eHm.slice(6)}`;
+    }
+    return `${sHm} → ${eHm}`;
+  }
+  return (d && d.date_label) || "";
+}
+
 export function renderRunsList() {
   const ov = state.overview;
   if (!ov) return;
@@ -86,17 +101,18 @@ export function renderRunsList() {
   const kw = state.runSearch.trim().toLowerCase();
   const list = ov.runs
     .slice()
-    .reverse()
     .filter((r) => {
       if (state.runChar && r.main_name !== state.runChar) return false;
       if (kw) {
-        const hay = `${r.main_name} ${r.lineup} ${r.date_label} ${r.final_rank}`.toLowerCase();
+        const hay = `${r.main_name} ${r.lineup} ${r.date_label} ${r.started_at || ""} ${r.ended_at || ""} #${r.seq_no} ${r.final_rank}`.toLowerCase();
         if (!hay.includes(kw)) return false;
       }
       return true;
     });
   if (state.runSortByRank) {
     list.sort((a, b) => (b.final_rank - a.final_rank) || (b.seq_no - a.seq_no));
+  } else {
+    list.sort((a, b) => b.seq_no - a.seq_no);
   }
 
   // 更新对比状态栏
@@ -111,6 +127,12 @@ export function renderRunsList() {
     const isActive = state.compareIds.length < 2 && state.selectedRunId === r.run_id;
     const isChecked = state.compareIds.includes(r.run_id);
     const isRecord = rec.posBestIds.has(r.run_id) || rec.charBestIds.has(r.run_id);
+    const timeLabel = r.time_estimated && Number(r.run_index || 0) > 1
+      ? `${r.date_label} #${r.run_index}`
+      : r.date_label;
+    const timeTip = r.ended_at || r.started_at
+      ? `第 ${r.seq_no} 局 · ${formatRunTimeRange(r)}`
+      : `第 ${r.seq_no} 局 · 旧归档按日志时间排序`;
     return `
       <div class="run-item ${isActive ? "active" : ""}" data-rid="${esc(r.run_id)}">
         <input type="checkbox" class="cmp-chk" data-rid="${esc(r.run_id)}" ${isChecked ? "checked" : ""} title="勾选加入双局对比" />
@@ -124,7 +146,7 @@ export function renderRunsList() {
             </span>
           </div>
           <div class="run-item-sub">
-            <span>${esc(r.date_label)}</span>
+            <span title="${esc(timeTip)}">${esc(timeLabel)}</span>
             <span>吻合 ${r.coach_match_pct.toFixed(0)}% · T15 ${r.crit_maxed_by_t15}/${r.crit_equip_total}</span>
           </div>
         </div>
@@ -338,7 +360,7 @@ export function renderSingleRunDetail(d) {
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
               <h2 class="panel-title" style="font-size:18px">${esc(d.main_name)}</h2>
               <span class="badge">${esc(d.main_pos || "?")}</span>
-              <span class="panel-sub" style="margin:0">${esc(d.date_label)} · #${d.seq_no}</span>
+              <span class="panel-sub" style="margin:0">${esc(formatRunTimeRange(d))} · #${d.seq_no}</span>
             </div>
             <div class="panel-sub" style="margin-top:4px">${esc(d.lineup)}</div>
           </div>
@@ -453,6 +475,68 @@ export function renderSingleRunDetail(d) {
       `;
     })()}
 
+    ${(() => {
+      const hasSpField = d.note_superpower_trigger_stars != null || Array.isArray(d.note_superpower_events);
+      const spEvents = Array.isArray(d.note_superpower_events) ? d.note_superpower_events : [];
+      const trigStars = Number(d.note_superpower_trigger_stars || 0);
+      const trigCnt = Number(d.note_superpower_trigger_count || 0);
+      const carryStars = Number(d.note_superpower_carry_stars || 0);
+      const carryCnt = Number(d.note_superpower_carry_count || 0);
+      const statGain = Number(d.note_superpower_stat_gain || 0);
+      const settleCnt = spEvents.length || Number(d.note_superpower_settle_count || 0);
+      if (!hasSpField) {
+        return `
+          <section class="panel">
+            <div class="panel-head">
+              <h3 class="panel-title">笔记 · 经理的超能力</h3>
+              <span class="panel-sub">早期历史归档（原始游戏日志已被清理，无法回溯；现存日志与后续新局均已自动统计）</span>
+            </div>
+          </section>
+        `;
+      }
+      if (carryStars <= 0 && trigStars <= 0 && settleCnt <= 0) return "";
+      const sumParts = [
+        `触发总星数 ${trigStars}★`,
+        `触发 ${trigCnt} 次`,
+      ];
+      if (statGain > 0) sumParts.push(`累计全六维 +${statGain}`);
+      if (carryStars > 0) sumParts.push(`开局携带 ${carryStars}★ (${carryCnt}条)`);
+      if (settleCnt > 0) sumParts.push(`共 ${settleCnt} 次笔记结算`);
+      return `
+        <section class="panel">
+          <div class="panel-head">
+            <h3 class="panel-title">笔记 · 经理的超能力</h3>
+            <span class="panel-sub">${esc(sumParts.join(" · "))}</span>
+          </div>
+          ${spEvents.length ? `
+            <div class="slot-results-grid">
+              ${spEvents.map((ev) => {
+                const hit = Number(ev.stars || 0) > 0;
+                const cls = hit ? "is-ok" : "";
+                const badge = hit
+                  ? `<span class="badge badge-green">+${ev.stars}★</span>`
+                  : '<span class="badge badge-muted">0★ 未触发</span>';
+                const rndTag = Number(ev.exp_round || 0) > 0 ? `R${ev.exp_round}` : "";
+                const items = Array.isArray(ev.items) ? ev.items : [];
+                const bodyTxt = hit
+                  ? `${items.map((x) => `${x.star}★(全+${x.per_stat})`).join(" + ")} · 共+${ev.stat_gain}`
+                  : "本次笔记传承未触发经理的超能力";
+                return `
+                  <div class="slot-result-chip ${cls}">
+                    <div class="slot-result-head">
+                      <span class="slot-result-idx num">第${ev.index}次传承${rndTag ? " · " + rndTag : ""}</span>
+                      ${badge}
+                    </div>
+                    <div class="slot-result-body">${esc(bodyTxt)}</div>
+                  </div>
+                `;
+              }).join("")}
+            </div>
+          ` : `<div class="empty-tip">本局共触发 ${trigStars}★（${trigCnt} 次）</div>`}
+        </section>
+      `;
+    })()}
+
     <section class="panel">
       <div class="panel-head">
         <h3 class="panel-title">主要分歧回合</h3>
@@ -503,6 +587,7 @@ export async function renderRunCompare(idA, idB) {
     ["商店购买数", a.store_buys, b.store_buys, b.store_buys - a.store_buys, false],
     ["经理转盘", `${a.slot_machines}${Number(a.slot_success_count || 0) + Number(a.slot_fail_count || 0) > 0 ? ` (${a.slot_success_count}中${a.slot_fail_count}黑)` : ""}`, `${b.slot_machines}${Number(b.slot_success_count || 0) + Number(b.slot_fail_count || 0) > 0 ? ` (${b.slot_success_count}中${b.slot_fail_count}黑)` : ""}`, b.slot_machines - a.slot_machines, false],
     ["笔记继承彩蛋", a.note_egg_seen === true ? `有 (${a.note_egg_seen_count || 1}次)` : (a.note_egg_seen === false ? "无" : "未统计"), b.note_egg_seen === true ? `有 (${b.note_egg_seen_count || 1}次)` : (b.note_egg_seen === false ? "无" : "未统计"), Number(b.note_egg_seen_count || 0) - Number(a.note_egg_seen_count || 0), false],
+    ["经理的超能力", a.note_superpower_trigger_stars != null ? `${a.note_superpower_trigger_stars}★ (${a.note_superpower_trigger_count || 0}次/+${a.note_superpower_stat_gain || 0})` : "未统计", b.note_superpower_trigger_stars != null ? `${b.note_superpower_trigger_stars}★ (${b.note_superpower_trigger_count || 0}次/+${b.note_superpower_stat_gain || 0})` : "未统计", Number(b.note_superpower_trigger_stars || 0) - Number(a.note_superpower_trigger_stars || 0), false],
   ];
 
   area.innerHTML = `

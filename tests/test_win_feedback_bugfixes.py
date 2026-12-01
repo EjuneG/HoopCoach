@@ -796,6 +796,33 @@ class TestReportedBugfixes(unittest.TestCase):
                 except Exception:
                     pass
 
+    def test_minigame_tie_breaker_uses_game_cfg_id_ascending(self):
+        """2026-12-02 实机回归：两张同价同难度困难小游戏平手时按 game_cfg_id 升序排布，角标不贴反。"""
+        state = lc.make_initial_state()
+        state["round_type"] = 2
+        state["exp_round"] = 27
+        state["weekend_day"] = 1
+        state["ps"] = 100
+        state["gold"] = 200
+        # 复现 12-02 02:35 实机：投射已过 1200 折半(实+50)，防守未过 1200(实+62)
+        state["props"] = {101: 1250, 102: 900, 103: 1175, 104: 800, 105: 900, 106: 900}
+        state["prop_max"] = {101: 1800, 102: 1800, 103: 1800, 104: 1800, 105: 1800, 106: 1800}
+        state["minigame_list"] = [
+            {"idx": 1, "game_id": 12, "price": 100, "mates": 0},  # 防守·困难 (画面右卡 slot 3)
+            {"idx": 2, "game_id": 3, "price": 100, "mates": 0},   # 投射·困难 (画面中卡 slot 2)
+            {"idx": 3, "game_id": 31, "price": 60, "mates": 0},   # 体能·简单 (画面左卡 slot 1)
+        ]
+        strat = lc.load_strategy("training_flow")
+        wk = lc.evaluate_weekend_and_shop(state, strat)
+        slot_by_gid = {int(m["game_id"]): int(m["ui_slot"]) for m in wk["scored_minigame"]}
+        self.assertEqual(slot_by_gid, {31: 1, 3: 2, 12: 3})
+
+        specs, _ = hb.build_badges_for_mode("weekend_minigame", state, last_wk_adv=wk)
+        m_opts = hb.DEFAULT_HUD_ANCHORS["minigame_screen"]["options"]
+        by_rx = {round(float(sp["rx"]), 4): str(sp.get("right") or "") for sp in specs}
+        self.assertIn("投射", by_rx.get(round(float(m_opts["2"]["rx"]), 4), ""))
+        self.assertIn("防守", by_rx.get(round(float(m_opts["3"]["rx"]), 4), ""))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -23,7 +23,7 @@ try:
 except ImportError:  # pragma: no cover
     from src import storage_io
 
-_, LOG_DIR = resolve_game_dirs(interactive_on_missing=True)
+_, LOG_DIR = resolve_game_dirs(interactive_on_missing=False)
 _INITIAL_LOG_DIR = LOG_DIR
 _EXTRACT_LOCK = threading.Lock()
 RUNS_DIR = os.path.join(BASE_DIR, "data", "runs")
@@ -44,28 +44,112 @@ BUILDING_NAMES = {
 }
 
 
+MANAGER_SUPERPOWER_ENTRY_IDS = (314, 315, 316, 317)
+
+
+def _extract_braced_block(seg: str, brace_start: int, max_len: int = 300000) -> str:
+    depth = 0
+    limit = min(len(seg), brace_start + max_len)
+    for i in range(brace_start, limit):
+        ch = seg[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return seg[brace_start : i + 1]
+    return ""
+
+
 def _extract_opening_note_scores(seg: str) -> list[int]:
     """定位当局首个含 edu_note_list 的 [EDU_MODEL] 块，提取 note_score（避免 45KB 截断与重复计数）。"""
     for m in re.finditer(r"\[EDU_MODEL\][^\n]*\{", seg):
-        brace_start = m.end() - 1
-        depth = 0
-        end_pos = -1
-        limit = min(len(seg), brace_start + 300000)
-        for i in range(brace_start, limit):
-            ch = seg[i]
-            if ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    end_pos = i + 1
-                    break
-        if end_pos == -1:
+        blk = _extract_braced_block(seg, m.end() - 1, max_len=300000)
+        if not blk:
             continue
-        blk = seg[brace_start:end_pos]
         if ("edu_note_list" in blk or "borrow_note_info" in blk) and "note_score" in blk:
             return [int(x) for x in re.findall(r"note_score\s*=\s*(\d+)", blk)]
     return []
+
+
+def _extract_note_superpower_stats(seg: str) -> dict:
+    """
+    精确统计单局笔记词条『经理的超能力』(entry_id = 314/315/316/317) 的：
+    - 开局 3 本笔记携带条数与总星数 (carry_count / carry_stars)；
+    - 局内每次笔记传承结算 (SwitchState 15 -> note_effect_result_list) 的实际触发次数、总星数与全六维累计属性收益。
+    """
+    carry_count = 0
+    carry_stars = 0
+    for m in re.finditer(r"\[EDU_MODEL\][^\n]*\{", seg):
+        blk = _extract_braced_block(seg, m.end() - 1, max_len=300000)
+        if not blk or "edu_note_list" not in blk:
+            continue
+        # 仅扫描 edu_note_list 子块（已完整包含自备+借用笔记，避免把外层 borrow_note_info 重复统计一遍）
+        enl_m = re.search(r"edu_note_list\s*=\s*\{", blk)
+        if not enl_m:
+            continue
+        enl_blk = _extract_braced_block(blk, enl_m.end() - 1, max_len=200000)
+        if not enl_blk:
+            continue
+        for em in re.finditer(
+            r"entry_id\s*=\s*(314|315|316|317)\b\s*,\s*entry_star_id\s*=\s*(\d+)",
+            enl_blk,
+            re.S,
+        ):
+            carry_count += 1
+            carry_stars += int(em.group(2))
+        break
+
+    # 按时间顺序遍历每次 SwitchState 15（笔记传承结算），同时记录结算时所在的 experience_round
+    er_positions = [(m.start(), int(m.group(1))) for m in re.finditer(r"\bexperience_round\s*=\s*(\d+)", seg)]
+    er_idx = 0
+    cur_er = 0
+    events: list[dict] = []
+    trigger_count = 0
+    trigger_stars = 0
+    total_stat_gain = 0
+
+    for m in re.finditer(r"\[EDU_MODEL\]_SwitchState\s+进入状态:\s*15\s*\{", seg):
+        pos = m.start()
+        while er_idx < len(er_positions) and er_positions[er_idx][0] < pos:
+            cur_er = er_positions[er_idx][1]
+            er_idx += 1
+        blk = _extract_braced_block(seg, m.end() - 1, max_len=80000)
+        if not blk or "note_effect_result_list" not in blk:
+            continue
+        items: list[dict] = []
+        for hm in re.finditer(
+            r"effect_value\s*=\s*(\d+)\s*,\s*entry_id\s*=\s*(314|315|316|317)\b[^}]*?star_id\s*=\s*(\d+)",
+            blk,
+            re.S,
+        ):
+            per_stat = int(hm.group(1))
+            eid = int(hm.group(2))
+            star = int(hm.group(3))
+            items.append({"entry_id": eid, "star": star, "per_stat": per_stat})
+        ev_stars = sum(x["star"] for x in items)
+        ev_stat_gain = sum(x["per_stat"] * 6 for x in items)
+        trigger_count += len(items)
+        trigger_stars += ev_stars
+        total_stat_gain += ev_stat_gain
+        events.append({
+            "index": len(events) + 1,
+            "exp_round": cur_er,
+            "count": len(items),
+            "stars": ev_stars,
+            "stat_gain": ev_stat_gain,
+            "items": items,
+        })
+
+    return {
+        "carry_count": carry_count,
+        "carry_stars": carry_stars,
+        "trigger_count": trigger_count,
+        "trigger_stars": trigger_stars,
+        "total_stat_gain": total_stat_gain,
+        "settle_count": len(events),
+        "events": events,
+    }
 
 
 def _extract_slot_machine_results(seg: str, lc) -> list[dict]:
@@ -216,6 +300,64 @@ def _extract_slot_machine_results(seg: str, lc) -> list[dict]:
     if pending is not None:
         results.append(_finalize_pending(pending, None))
     return results
+
+
+_LOG_LINE_TS_RE = re.compile(r"\[(\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\]")
+
+
+def _extract_last_ts_near(text: str, pos: int, lookback: int = 512) -> str:
+    """提取文本中 pos 所在行（若该行无时间戳则向前回溯 lookback 字符）的真实日志时间戳。"""
+    if not text or pos < 0:
+        return ""
+    line_start = text.rfind("\n", 0, pos) + 1
+    line_end = text.find("\n", pos)
+    if line_end == -1:
+        line_end = len(text)
+    m_line = _LOG_LINE_TS_RE.search(text, line_start, line_end)
+    if m_line:
+        return " ".join(m_line.group(1).split())
+    lo = max(0, line_start - lookback)
+    last_ts = ""
+    for m in _LOG_LINE_TS_RE.finditer(text, lo, line_start):
+        last_ts = m.group(1)
+    return " ".join(last_ts.split()) if last_ts else ""
+
+
+def _extract_run_timestamps(seg: str) -> tuple[str, str]:
+    """
+    从单局日志切片 seg 中提取精确到秒的真实开打时间 started_at 与真实完赛时间 ended_at（MM-DD HH:MM:SS）。
+    - started_at 锚定在 cs_start_education 所在行（退回段首 4KB 内首个时间戳）；
+    - ended_at 严格锚定在 sc_education_result / cs_end_education / 最后一帧 [EDU_MODEL]，
+      绝不被完赛后游戏大厅挂机数小时的尾部日志拖偏。
+    """
+    if not seg:
+        return "", ""
+
+    started_at = ""
+    m_start = re.search(r"request_call:\s+education\.cs_start_education", seg)
+    if m_start:
+        started_at = _extract_last_ts_near(seg, m_start.start(), lookback=256)
+    if not started_at:
+        m_first = _LOG_LINE_TS_RE.search(seg, 0, min(len(seg), 4096))
+        if m_first:
+            started_at = " ".join(m_first.group(1).split())
+
+    ended_at = ""
+    for pat in (
+        r"education\.sc_education_result",
+        r"request_call:\s+education\.cs_end_education",
+        r"\[EDU_MODEL\]",
+    ):
+        last_m = None
+        for m in re.finditer(pat, seg):
+            last_m = m
+        if last_m is not None:
+            ts = _extract_last_ts_near(seg, last_m.start(), lookback=512)
+            if ts:
+                ended_at = ts
+                break
+
+    return started_at, ended_at
 
 
 def sanitize_run_id(log_tag: str) -> str:
@@ -467,6 +609,8 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
     slot_success_count = sum(1 for x in slot_results if x.get("reward_result") is True)
     slot_fail_count = sum(1 for x in slot_results if x.get("reward_result") is False)
     note_scores = _extract_opening_note_scores(seg)
+    note_superpower = _extract_note_superpower_stats(seg)
+    started_at, ended_at = _extract_run_timestamps(seg)
     lineup_str = lc.format_lineup_summary(final_st) or "未知阵容"
     log_tag = (
         f"{item['log']}➔{item['end_log']}"
@@ -512,6 +656,8 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
         "end_log": item["end_log"],
         "log_tag": log_tag,
         "run_index": item["run_index"],
+        "started_at": started_at,
+        "ended_at": ended_at,
         "final_rank": final_rank,
         "lineup": lineup_str,
         "final_stats": {str(k): v for k, v in final_stats.items()},
@@ -557,12 +703,19 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
         "note_egg_picked_count": note_egg_picked_count,
         "note_egg_rounds": note_egg_rounds,
         "note_scores": note_scores[:3],
+        "note_superpower_carry_stars": note_superpower["carry_stars"],
+        "note_superpower_carry_count": note_superpower["carry_count"],
+        "note_superpower_trigger_stars": note_superpower["trigger_stars"],
+        "note_superpower_trigger_count": note_superpower["trigger_count"],
+        "note_superpower_stat_gain": note_superpower["total_stat_gain"],
+        "note_superpower_settle_count": note_superpower["settle_count"],
     }
 
     detail = dict(summary)
     detail["weekday_timeline"] = weekday_timeline
     detail["weekend_timeline"] = weekend_timeline
     detail["slot_machine_results"] = slot_results
+    detail["note_superpower_events"] = note_superpower["events"]
     detail["top_suboptimal_turns"] = suboptimal_list[:8]
     detail["story_choices"] = [
         {"ev_id": s["ev_id"], "ev_name": s["ev_name"], "chosen_branch": s["chosen_branch"]}
@@ -571,18 +724,93 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
     return {"summary": summary, "detail": detail}
 
 
-MANIFEST_SCHEMA_VERSION = 7
+MANIFEST_SCHEMA_VERSION = 9
 
 
-def _parse_archive_sort_key(run_id: str, log_name: str = "") -> tuple:
-    src = run_id or log_name or ""
-    m = re.match(r"(\d{2})_(\d{2})___(\d{2})_(\d{2})_(\d{2})(?:_r(\d+))?", src)
-    if m:
-        mo, dy, hh, mm, ss = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4)), int(m.group(5))
-        ridx = int(m.group(6)) if m.group(6) else 0
-        yr_ord = 0 if mo >= 9 else 1
-        return (yr_ord, mo, dy, hh, mm, ss, ridx, src)
-    return (9, 99, 99, 99, 99, 99, 0, src)
+def parse_run_timestamp_tuple(ts: str) -> tuple[int, int, int, int, int, int] | None:
+    """解析 'MM-DD HH:MM:SS'、'MM-DD HH:MM' 或日志名 'MM_DD___HH_MM_SS' 为可比较时间元组。"""
+    s = str(ts or "").strip()
+    if not s:
+        return None
+    m = re.match(r"(\d{2})-(\d{2})\s+(\d{2}):(\d{2})(?::(\d{2}))?", s)
+    if not m:
+        m = re.match(r"(\d{2})_(\d{2})___(\d{2})_(\d{2})(?:_(\d{2}))?", s)
+    if not m:
+        return None
+    mo, dy, hh, mm = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+    ss = int(m.group(5)) if m.group(5) else 0
+    # 兼容跨年（若出现 01~08 月接在 09~12 月之后，统一按 09~12 -> 01~08 序）
+    yr_ord = 0 if mo >= 9 else 1
+    return (yr_ord, mo, dy, hh, mm, ss)
+
+
+def parse_archive_sort_key(
+    run_id: str,
+    log_name: str = "",
+    *,
+    end_log: str = "",
+    run_index: int = 0,
+    ended_at: str = "",
+    started_at: str = "",
+) -> tuple:
+    """
+    统一对局真实时间升序键（严格按完赛时间排序）：
+    1. 优先使用单局真实结算时间戳 ended_at（精确到秒）；
+    2. 次选单局真实开打时间戳 started_at；
+    3. 兜底旧归档（无行级时间戳）：
+       - 跨日志续打局（end_log != log 或 run_id 含 __to__）结算必发生在 end_log 首个新局 (_r1) 之前，
+         因此锚定在 end_log 时间戳且 phase=0，严格排在 log_rN 之后、end_log_r1 之前；
+       - 同日志局锚定在 log/run_id 时间戳，phase=1，按 run_index 严格保序。
+    """
+    rid = str(run_id or "")
+    lg = str(log_name or "")
+    elg = str(end_log or "")
+    m_ridx = re.search(r"_r(\d+)$", rid)
+    ridx = int(m_ridx.group(1)) if m_ridx else int(run_index or 0)
+
+    is_cross = bool((elg and lg and elg != lg) or ("__to__" in rid))
+    start_src = lg
+    end_src = elg
+    if "__to__" in rid:
+        left, right = rid.split("__to__", 1)
+        if not start_src:
+            start_src = left
+        if not end_src:
+            end_src = right
+    elif not start_src:
+        start_src = rid
+
+    end_ts = parse_run_timestamp_tuple(ended_at)
+    start_ts = parse_run_timestamp_tuple(started_at)
+    end_log_ts = parse_run_timestamp_tuple(end_src) if end_src else None
+    start_log_ts = parse_run_timestamp_tuple(start_src) or parse_run_timestamp_tuple(rid)
+
+    if end_ts is not None:
+        primary = end_ts
+        phase = 1
+        tie_ridx = ridx
+    elif start_ts is not None:
+        primary = start_ts
+        phase = 1
+        tie_ridx = ridx
+    elif is_cross and end_log_ts is not None:
+        primary = end_log_ts
+        phase = 0
+        tie_ridx = 0
+    elif start_log_ts is not None:
+        primary = start_log_ts
+        phase = 1
+        tie_ridx = ridx
+    else:
+        primary = (9, 99, 99, 99, 99, 99)
+        phase = 9
+        tie_ridx = ridx
+
+    fallback_start = start_ts or start_log_ts or primary
+    return (primary, phase, tie_ridx, fallback_start, rid)
+
+
+_parse_archive_sort_key = parse_archive_sort_key
 
 
 def _is_plausible_archived_run(arch_data: dict) -> bool:
@@ -723,7 +951,7 @@ def _extract_all_runs_locked(
                 except Exception:
                     return False, False
                 m_start = re.search(r"request_call:\s+education\.cs_start_education", txt)
-                prefix = txt[:m_start.start()] if m_start else txt
+                prefix = txt[:txt.rfind("\n", 0, m_start.start()) + 1] if m_start else txt
                 has_cont = any(
                     k in prefix
                     for k in ("cs_restore_education", "education.cs_", "education.sc_education_result", "[EDU_MODEL]")
@@ -792,7 +1020,10 @@ def _extract_all_runs_locked(
             txt = f.read()
         if not txt:
             continue
-        starts = [m.start() for m in re.finditer(r"request_call:\s+education\.cs_start_education", txt)]
+        starts = [
+            txt.rfind("\n", 0, m.start()) + 1
+            for m in re.finditer(r"request_call:\s+education\.cs_start_education", txt)
+        ]
         prefix = txt[:starts[0]] if starts else txt
         if (
             prefix
@@ -898,7 +1129,16 @@ def _extract_all_runs_locked(
     # 统一按真实对局时间升序重排并重编 seq_no，保证历史召回局与新解析局时间线一致
     if all_summaries:
         combined = list(zip(all_summaries, runs_order, runs_meta))
-        combined.sort(key=lambda t: _parse_archive_sort_key(t[1], t[2].get("log", "")))
+        combined.sort(
+            key=lambda t: _parse_archive_sort_key(
+                t[1],
+                t[2].get("log", "") or t[0].get("log", ""),
+                end_log=t[2].get("end_log", "") or t[0].get("end_log", ""),
+                run_index=int(t[0].get("run_index") or 0),
+                ended_at=str(t[0].get("ended_at") or ""),
+                started_at=str(t[0].get("started_at") or ""),
+            )
+        )
         all_summaries = []
         runs_order = []
         runs_meta = []
@@ -977,6 +1217,12 @@ def print_learning_report(runs: list[dict]):
                 f"    └ 🌈暴击器材满彩: {r['crit_maxed_total']}/{r.get('crit_equip_total', '?')} 张 "
                 f"(T12前 {r.get('crit_maxed_by_t12', 0)} · T15前 {r.get('crit_maxed_by_t15', 0)}) | 满彩训次 {emt_s}"
             )
+        if r.get("note_superpower_carry_stars", 0) > 0 or r.get("note_superpower_trigger_stars", 0) > 0:
+            print(
+                f"    └ ✨笔记·经理的超能力: 触发 {r.get('note_superpower_trigger_stars', 0)}★ "
+                f"({r.get('note_superpower_trigger_count', 0)}次 / 累计全六维 +{r.get('note_superpower_stat_gain', 0)} · "
+                f"开局携带 {r.get('note_superpower_carry_stars', 0)}★)"
+            )
 
     print("\n🏆 【历史 Top 5 高分神局标杆】")
     for r in top_runs:
@@ -1043,5 +1289,9 @@ if __name__ == "__main__":
     parser.add_argument("--strategy", default="training_flow", help="策略名称")
     parser.add_argument("--rebuild", action="store_true", help="强制重新扫描全部原始日志并重建 archive/")
     args = parser.parse_args()
+    if not _resolve_active_log_dir():
+        _, _prompted_log_dir = resolve_game_dirs(interactive_on_missing=True)
+        if _prompted_log_dir:
+            LOG_DIR = _prompted_log_dir
     runs = extract_all_runs(strategy_name=args.strategy, force_rebuild=args.rebuild)
     print_learning_report(runs)

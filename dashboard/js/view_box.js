@@ -828,7 +828,7 @@ export function renderBoxSubTab() {
               ${selItem ? `
                 ${selItem.icon ? `<img src="${esc(selItem.icon)}" alt="${esc(selItem.name)}" />` : ""}
                 <span>${esc(selItem.name)}</span>
-                <span style="font-weight:500;color:var(--text-muted)">${esc(selItem.preferred_training || "通用")} · ${esc(formatEquipTier(selItem.community_tier, selItem.stat_tier, "SSR"))}</span>
+                <span style="font-weight:500;color:var(--text-muted)">${esc(selItem.preferred_training || "通用")} · ${esc(formatEquipTier(selItem.community_tier, selItem.stat_tier, "SSR"))}${selItem.needs_verify ? " · 待核验" : ""}</span>
               ` : `<span style="color:var(--text-muted)">请从下方图鉴点选 SSR 器材（双击直接补录）</span>`}
             </span>
             <div class="equip-manual-add-controls">
@@ -901,6 +901,7 @@ export function renderBoxSubTab() {
                   ${e.preferred_training ? `<span class="badge">${esc(e.preferred_training)}</span>` : ""}
                   <span class="badge ${e.is_borrow ? "badge-gold" : "badge-blue"}">${esc(statusText)} · Lv.${e.level} · ${e.break_level}破 · ${e.awake_level}觉</span>
                   ${tierLabel ? `<span class="badge">${esc(tierLabel)}</span>` : ""}
+                  ${e.needs_verify ? `<span class="badge" style="opacity:.82" title="${esc(e.verify_hint || "部分字段待实机详情截图核验")}">待核验</span>` : ""}
                   ${e.manual_override ? '<span class="badge badge-purple">手动纠偏</span>' : ""}
                 </div>
                 <div class="equip-row-sub">${e.skill_name ? `${esc(e.skill_name)}：${esc(e.skill_summary)}` : "已同步至个人器材池"}</div>
@@ -969,7 +970,7 @@ export function renderBoxSubTab() {
           grid.querySelectorAll(".equip-picker-tile").forEach((t) => t.classList.toggle("selected", Number(t.dataset.cid) === cid));
           const pill = $("equip-picker-selected-pill");
           if (pill) {
-            pill.innerHTML = `${item.icon ? `<img src="${esc(item.icon)}" alt="${esc(item.name)}" />` : ""}<span>${esc(item.name)}</span><span style="font-weight:500;color:var(--text-muted)">${esc(item.preferred_training || "通用")} · ${esc(formatEquipTier(item.community_tier, item.stat_tier, "SSR"))}</span>`;
+            pill.innerHTML = `${item.icon ? `<img src="${esc(item.icon)}" alt="${esc(item.name)}" />` : ""}<span>${esc(item.name)}</span><span style="font-weight:500;color:var(--text-muted)">${esc(item.preferred_training || "通用")} · ${esc(formatEquipTier(item.community_tier, item.stat_tier, "SSR"))}${item.needs_verify ? " · 待核验" : ""}</span>`;
           }
           const addBtnEl = $("btn-equip-add-own");
           if (addBtnEl) addBtnEl.disabled = false;

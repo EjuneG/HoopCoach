@@ -52337,9 +52337,9 @@
       "和歌初咲",
       "和歌·初咲"
     ],
-    "released": false,
-    "quality_level": 3,
-    "quality_name": "SSR(常驻)",
+    "released": true,
+    "quality_level": 4,
+    "quality_name": "SSR(限定UP)",
     "star_level": 3,
     "school": "私立苍骑学园",
     "grade": "二年级",
@@ -52361,8 +52361,8 @@
     "role_type": [
       "防守者"
     ],
-    "career_title": "防守大闸",
-    "edu_stream": "商店流",
+    "career_title": "内线大闸 / 盖帽封锁",
+    "edu_stream": "扭蛋流",
     "recommend_train": [
       "防守",
       "弹跳"

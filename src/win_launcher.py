@@ -80,6 +80,7 @@ from skill_advisor import evaluate_skill_choices, get_char_role_tags
 import storage_io
 import updater
 from win_floating_hud import WindowsFloatingHUD
+from win_tray import WinTrayIcon
 
 
 STRATEGY_OPTIONS = [
@@ -382,6 +383,9 @@ class LQSNCoachDesktopApp:
         self._use_bold_cjk = self._detect_bold_cjk_support()
 
         self._closing = False
+        self._tray_icon: Optional[WinTrayIcon] = None
+        self._tray_hint_shown = False
+        self._hud_enabled_flag = True
         self._attaching_log = False
         self._syncing_pools = False
         self._scanning_runs = False
@@ -479,6 +483,9 @@ class LQSNCoachDesktopApp:
         self.var_follow_focus = tk.BooleanVar(
             value=bool(self.hud_cfg.get("follow_game_focus", True))
         )
+        self.var_minimize_to_tray = tk.BooleanVar(
+            value=bool(self.hud_cfg.get("minimize_to_tray", True))
+        )
         self.var_auto_check_updates = tk.BooleanVar(
             value=bool(self.hud_cfg.get("auto_check_updates", True))
         )
@@ -549,6 +556,7 @@ class LQSNCoachDesktopApp:
         self._sync_skill_mode_segment_styles()
         self._refresh_hud_hint_text()
         self._apply_initial_window_geometry()
+        self._init_system_tray()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -1923,6 +1931,23 @@ class LQSNCoachDesktopApp:
             font=self._font(9),
             anchor="w",
             cursor="hand2",
+        ).pack(fill="x", pady=(0, 4))
+
+        tk.Checkbutton(
+            s2,
+            text=" 关闭窗口时最小化到系统托盘（保持 HUD 与出彩自动入库运行）",
+            variable=self.var_minimize_to_tray,
+            command=self._on_toggle_minimize_to_tray,
+            bg=THEME["surface"],
+            fg=THEME["ink"],
+            selectcolor=THEME["well"],
+            activebackground=THEME["surface_hover"],
+            activeforeground=THEME["blue"],
+            bd=0,
+            highlightthickness=0,
+            font=self._font(9),
+            anchor="w",
+            cursor="hand2",
         ).pack(fill="x", pady=(0, 10))
 
         dir_row = tk.Frame(s2, bg=THEME["surface"])
@@ -2266,6 +2291,7 @@ class LQSNCoachDesktopApp:
     def _on_toggle_hud(self) -> None:
         enabled = not self.var_hud_enabled.get()
         self.var_hud_enabled.set(enabled)
+        self._hud_enabled_flag = bool(enabled)
         self.hud.set_user_enabled(enabled)
         if enabled:
             self.btn_toggle_hud.configure(
@@ -2451,7 +2477,7 @@ class LQSNCoachDesktopApp:
             updater.open_update_dialog(
                 self.root,
                 self._latest_update_res,
-                on_restart_required=self._on_close,
+                on_restart_required=lambda: self._on_close(force_quit=True),
             )
             return
         self._start_check_updates(silent=False)
@@ -2515,7 +2541,7 @@ class LQSNCoachDesktopApp:
                 updater.open_update_dialog(
                     self.root,
                     res,
-                    on_restart_required=self._on_close,
+                    on_restart_required=lambda: self._on_close(force_quit=True),
                 )
         else:
             self._sync_update_buttons(
@@ -2529,7 +2555,7 @@ class LQSNCoachDesktopApp:
                 updater.open_update_dialog(
                     self.root,
                     res,
-                    on_restart_required=self._on_close,
+                    on_restart_required=lambda: self._on_close(force_quit=True),
                 )
 
     def _on_toggle_follow_focus(self) -> None:
@@ -2540,6 +2566,94 @@ class LQSNCoachDesktopApp:
             self.hud_cfg = lc.save_hud_config(self.hud_cfg)
         except Exception:
             pass
+
+    def _on_toggle_minimize_to_tray(self) -> None:
+        val = bool(self.var_minimize_to_tray.get())
+        self.hud_cfg["minimize_to_tray"] = val
+        try:
+            self.hud_cfg = lc.save_hud_config(self.hud_cfg)
+            if os.path.exists(lc.HUD_CONFIG_FILE):
+                self._hud_cfg_mtime = os.path.getmtime(lc.HUD_CONFIG_FILE)
+        except Exception:
+            pass
+
+    def _is_hud_enabled_flag(self) -> bool:
+        """供系统托盘后台线程安全读取当前 HUD 启停状态（不触碰 Tk 变量）。"""
+        return bool(getattr(self, "_hud_enabled_flag", True))
+
+    def _dispatch_from_tray(self, fn) -> None:
+        """将系统托盘线程的菜单/左键事件通过 root.after(0, ...) 安全切回 Tk 主线程。"""
+        if getattr(self, "_closing", False):
+            return
+        root = getattr(self, "root", None)
+        if root is None:
+            return
+        try:
+            root.after(0, fn)
+        except Exception:
+            pass
+
+    def _restore_from_tray(self) -> None:
+        """从系统托盘唤起并置顶控制台主窗（须在 Tk 主线程执行）。"""
+        if getattr(self, "_closing", False):
+            return
+        root = getattr(self, "root", None)
+        if root is None:
+            return
+        try:
+            root.deiconify()
+        except Exception:
+            pass
+        try:
+            root.lift()
+        except Exception:
+            pass
+        try:
+            root.focus_force()
+        except Exception:
+            pass
+
+    def _init_system_tray(self) -> None:
+        """初始化 Windows 系统托盘（非 Windows 自动优雅降级为安全 no-op）。"""
+        if not pc.IS_WINDOWS:
+            self._tray_icon = None
+            return
+        try:
+            tray = WinTrayIcon(
+                tooltip="HoopCoach · 实时军师",
+                base_dir=pc.BASE_DIR,
+                on_show=lambda: self._dispatch_from_tray(self._restore_from_tray),
+                on_toggle_hud=lambda: self._dispatch_from_tray(self._on_toggle_hud),
+                on_open_dashboard=lambda: self._dispatch_from_tray(self._on_open_dashboard),
+                on_quit=lambda: self._dispatch_from_tray(lambda: self._on_close(force_quit=True)),
+                is_hud_enabled=self._is_hud_enabled_flag,
+            )
+            if tray.start():
+                self._tray_icon = tray
+            else:
+                tray.stop()
+                self._tray_icon = None
+        except Exception as exc:
+            storage_io.log_throttled_error("win_launcher.init_system_tray", exc)
+            self._tray_icon = None
+
+    def _should_minimize_to_tray(self) -> bool:
+        """判断当前点击关闭按钮是否应隐藏至系统托盘（保留 HUD 与出彩自动入库）。"""
+        if not pc.IS_WINDOWS:
+            return False
+        tray = getattr(self, "_tray_icon", None)
+        if tray is None or not bool(getattr(tray, "available", False)):
+            return False
+        var_min = getattr(self, "var_minimize_to_tray", None)
+        if var_min is not None:
+            try:
+                return bool(var_min.get())
+            except Exception:
+                pass
+        cfg = getattr(self, "hud_cfg", None)
+        if isinstance(cfg, dict):
+            return bool(cfg.get("minimize_to_tray", True))
+        return True
 
     def _on_reset_hud_pos(self) -> None:
         self.hud.reset_position()
@@ -2990,6 +3104,14 @@ class LQSNCoachDesktopApp:
         old_sm = str(self.hud_cfg.get("skill_mode", "score")).strip().lower()
         new_sm = str(new_cfg.get("skill_mode", "score")).strip().lower()
         self.hud_cfg = new_cfg
+        var_min = getattr(self, "var_minimize_to_tray", None)
+        if var_min is not None:
+            new_min = bool(new_cfg.get("minimize_to_tray", True))
+            try:
+                if bool(var_min.get()) != new_min:
+                    var_min.set(new_min)
+            except Exception:
+                pass
         if new_sm != old_sm or self.var_skill_mode.get() != new_sm:
             self.var_skill_mode.set("combat" if new_sm == "combat" else "score")
             self._sync_skill_mode_segment_styles()
@@ -3906,10 +4028,38 @@ class LQSNCoachDesktopApp:
 
         threading.Thread(target=_worker, name=f"cloud-sync-push-{reason or 'auto'}", daemon=True).start()
 
-    def _on_close(self) -> None:
+    def _on_close(self, force_quit: bool = False) -> None:
         if getattr(self, "_closing", False):
             return
+        if not force_quit and self._should_minimize_to_tray():
+            root = getattr(self, "root", None)
+            if root is not None:
+                try:
+                    root.withdraw()
+                except Exception:
+                    pass
+            if not getattr(self, "_tray_hint_shown", False):
+                self._tray_hint_shown = True
+                tray = getattr(self, "_tray_icon", None)
+                if tray is not None and hasattr(tray, "show_balloon"):
+                    try:
+                        tray.show_balloon(
+                            "HoopCoach · 实时军师",
+                            "HoopCoach 已最小化到托盘，实时角标与出彩自动入库仍在后台运行",
+                        )
+                    except Exception:
+                        pass
+            return
+
         self._closing = True
+
+        tray = getattr(self, "_tray_icon", None)
+        if tray is not None:
+            try:
+                tray.stop()
+            except Exception:
+                pass
+            self._tray_icon = None
 
         poll_job = getattr(self, "_live_scan_poll_job", None)
         if poll_job is not None and getattr(self, "root", None) is not None:

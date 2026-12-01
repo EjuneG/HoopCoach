@@ -32,7 +32,8 @@
     "src/visual_primitives.py",
     "src/win_diegetic_hud.py",
     "src/win_floating_hud.py",
-    "src/win_launcher.py"
+    "src/win_launcher.py",
+    "src/win_tray.py"
   ],
   "private_forbidden_paths": [
     "src/auto_driver.py",
@@ -115,6 +116,7 @@
     "tests/test_visual_primitives.py",
     "tests/test_win_feedback_bugfixes.py",
     "tests/test_win_launcher_readiness.py",
+    "tests/test_win_tray.py",
     "tests/test_v0120_stranger_friendly.py"
   ],
   "protected_rel_paths": [

@@ -1196,6 +1196,83 @@ export function renderCompatBreeding() {
     </div>
   ` : "";
 
+  const samePosAll = Array.isArray(br.same_pos_loops) ? br.same_pos_loops : [];
+  const loopPosList = ["PG", "SG", "SF", "PF", "C"];
+  const activeLoopPos = state.compatLoopPos || "ALL";
+  const loopPosCounts = {};
+  for (const p of loopPosList) loopPosCounts[p] = 0;
+  for (const lp of samePosAll) {
+    if (lp && lp.pos && loopPosCounts[lp.pos] != null) loopPosCounts[lp.pos] += 1;
+  }
+  const filteredLoops = activeLoopPos === "ALL"
+    ? samePosAll
+    : samePosAll.filter((lp) => lp.pos === activeLoopPos);
+
+  const samePosHtml = samePosAll.length ? `
+    <div style="margin-bottom:18px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px">
+        <h3 class="sub-title" style="margin:0">♻️ 同位闭环刷彩规划（原生同位 ≥30 优档互喂，自动 3 把刷彩天然免转位）</h3>
+        <div class="pill-group" role="group" aria-label="同位闭环位置筛选">
+          <button type="button" class="filter-pill ${activeLoopPos === "ALL" ? "active" : ""}" data-loop-pos="ALL">全部 (${samePosAll.length})</button>
+          ${loopPosList.map((p) => `<button type="button" class="filter-pill ${activeLoopPos === p ? "active" : ""}" data-loop-pos="${p}">${p}${loopPosCounts[p] ? ` (${loopPosCounts[p]})` : ""}</button>`).join("")}
+        </div>
+      </div>
+      ${filteredLoops.length ? `
+        <div class="triangle-grid" style="margin-bottom:0">
+          ${filteredLoops.map((lp) => {
+            const stBadge = lp.status === "complete"
+              ? '<span class="badge badge-green">已闭环</span>'
+              : lp.status === "near"
+              ? '<span class="badge badge-gold">仅差1人</span>'
+              : lp.status === "reference"
+              ? '<span class="badge badge-blue">全图鉴参考</span>'
+              : '<span class="badge">待开拓</span>';
+            const typeBadge = lp.loop_type === "mutual_same_pos"
+              ? `<span class="badge badge-purple">${esc(lp.loop_label || "同位互喂闭环")}</span>`
+              : `<span class="badge">${esc(lp.loop_label || "同位优档配对")}</span>`;
+            const members = lp.members || [];
+            return `
+              <div class="triangle-card ${lp.status === "complete" ? "is-complete" : ""}">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-weight:700;font-size:13px">
+                    <span class="badge badge-blue">${esc(lp.pos)}</span>
+                    ${typeBadge}
+                    <span>保底 <span style="color:${lp.min_compat >= 30 ? "var(--green)" : "var(--gold-text)"}">${lp.min_compat}</span> / 均 ${lp.avg_compat}</span>
+                  </div>
+                  ${stBadge}
+                </div>
+                <div class="triangle-members">
+                  ${members.map((m, mi) => {
+                    const others = members.filter((_, oi) => oi !== mi).map((o) => o.actor_id);
+                    const tierHtml = m.has_own
+                      ? (noteTierBadgeHtml(m.own_rank, m.own_score) || `<span style="font-size:10.5px;font-weight:600;color:${noteTierTextColor(m.own_rank)}">${esc(noteTierName(m.own_rank))} ${m.own_score}</span>`)
+                      : '<span style="font-size:10.5px;color:var(--text-dim)">缺自备</span>';
+                    const posPillStyle = m.is_same_pos
+                      ? "font-size:10px;padding:0 4px;border-radius:4px;background:color-mix(in srgb, var(--accent) 16%, transparent);color:var(--accent);font-weight:600"
+                      : "font-size:10px;padding:0 4px;border-radius:4px;background:var(--surface-2);color:var(--text-dim)";
+                    return `
+                      <div class="triangle-member" data-tri-load="${m.actor_id}:${others[0]}:${others[1]}" title="点击以${esc(m.name)}为主力载入配对试算沙盒">
+                        ${avatarHtml(m.head, m.name, "avatar-sm")}
+                        <div style="font-weight:700;font-size:12.5px;display:flex;align-items:center;justify-content:center;gap:3px;flex-wrap:wrap;max-width:100%">
+                          <span>${esc(m.name)}</span>
+                          <span style="${posPillStyle}">${esc(m.pos)}</span>
+                        </div>
+                        <div style="font-size:11px;color:${m.compat_from_others >= 30 ? "var(--accent)" : "var(--text-muted)"}">练她 +${m.compat_from_others}</div>
+                        <div style="display:flex;align-items:center;justify-content:center;max-width:100%">${tierHtml}</div>
+                      </div>
+                    `;
+                  }).join("")}
+                </div>
+                ${lp.support_tip ? `<div style="font-size:11.5px;line-height:1.45;padding:6px 9px;border-radius:7px;background:var(--surface-2);border:1px solid var(--border);color:var(--text-muted)">💡 ${esc(lp.support_tip)}</div>` : ""}
+                <div class="panel-sub" style="margin:0">${esc(lp.tip || "")}</div>
+              </div>
+            `;
+          }).join("")}
+        </div>
+      ` : `<div class="empty-state" style="padding:18px 12px">当前角色池在 ${esc(activeLoopPos)} 位置暂无满足 ≥30 优档的同位刷彩组合，可切回「全部」查看其他位置</div>`}
+    </div>
+  ` : "";
+
   const hubs = br.hub_ranking || [];
   const hubHtml = hubs.length ? `
     <h3 class="sub-title" style="margin-bottom:10px">★ 刷笔记枢纽角色 Top 10（综合 下游辐射广度 × 当前可喂饱度 × 笔记缺口）</h3>
@@ -1242,7 +1319,14 @@ export function renderCompatBreeding() {
     ? `<div class="compat-hint-banner" style="margin-top:16px">${esc(state.compat.revision_warning)}</div>`
     : "";
 
-  host.innerHTML = triHtml + hubHtml + stepHtml + warnHtml;
+  host.innerHTML = triHtml + samePosHtml + hubHtml + stepHtml + warnHtml;
+
+  host.querySelectorAll("[data-loop-pos]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.compatLoopPos = btn.dataset.loopPos || "ALL";
+      renderCompatBreeding();
+    });
+  });
 
   host.querySelectorAll("[data-tri-load]").forEach((el) => {
     el.addEventListener("click", () => {

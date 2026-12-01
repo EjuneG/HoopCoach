@@ -270,13 +270,22 @@ def choose_game_dir_via_dialog(parent=None) -> Optional[tuple[str, str]]:
     return res
 
 
+def _is_ci_or_headless_prompts_disabled() -> bool:
+    """CI 或显式无头环境下严禁弹出任何阻塞式 GUI 对话框。"""
+    for env_key in ("CI", "GITHUB_ACTIONS", "HOOPCOACH_NO_GUI_PROMPTS"):
+        val = str(os.environ.get(env_key) or "").strip().lower()
+        if val in ("1", "true", "yes", "on"):
+            return True
+    return False
+
+
 def resolve_game_dirs(interactive_on_missing: bool = True) -> tuple[str, str]:
     """
     返回 (DOCS_DIR, LOG_DIR)：
     1. 优先读取环境变量 LQSN_LOG_DIR / LQSN_GAME_DIR
     2. 其次读取 config/local_paths.json
     3. Linux 下默认使用本机已知路径
-    4. Windows 下先自动扫描常见安装位置，找不到时（可选）弹出文件夹选择框并保存至 config/local_paths.json
+    4. Windows 下先自动扫描常见安装位置，找不到时（可选，且非 CI/无头环境）弹出文件夹选择框并保存至 config/local_paths.json
     """
     for env_key in ("LQSN_LOG_DIR", "LQSN_GAME_DIR"):
         env_val = os.environ.get(env_key)
@@ -298,7 +307,7 @@ def resolve_game_dirs(interactive_on_missing: bool = True) -> tuple[str, str]:
             _save_local_paths(scanned[0], scanned[1])
             return scanned
 
-        if interactive_on_missing:
+        if interactive_on_missing and not _is_ci_or_headless_prompts_disabled():
             chosen = _prompt_user_for_game_dir()
             if chosen:
                 _save_local_paths(chosen[0], chosen[1])
