@@ -1,5 +1,5 @@
 import { STAT_LIST, state } from "./state.js";
-import { $, esc, avatarHtml, equipIcoHtml, computeRunRecords } from "./utils.js";
+import { $, esc, avatarHtml, equipIcoHtml, computeRunRecords, noteTierName } from "./utils.js";
 import { apiGet } from "./api.js";
 
 export function noteEggIconSvg(kind) {
@@ -396,8 +396,10 @@ export function renderSingleRunDetail(d) {
       const spCnt = Math.max(0, Math.min(6, Number(spStars[idx] || 0)));
       const rk = Number(ranks[idx] || 0);
       const colorRank = rk >= 1 ? Math.min(7, rk) : 5;
+      const rkName = noteTierName(rk);
+      const starTip = `${rkName ? `${rkName}阶笔记 · ` : ""}经理的超能力 ${spCnt}★`;
       const starsHtml = spCnt > 0
-        ? `<span class="note-stars rank-${colorRank}" aria-label="超能力${spCnt}星">${"★".repeat(spCnt)}</span>`
+        ? `<span class="note-stars rank-${colorRank}" title="${esc(starTip)}" aria-label="${esc(starTip)}">${"★".repeat(spCnt)}</span>`
         : "";
       return `<span class="note-score-item"><span>${sc}</span>${starsHtml}</span>`;
     });

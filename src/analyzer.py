@@ -793,7 +793,7 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
     return {"summary": summary, "detail": detail}
 
 
-MANIFEST_SCHEMA_VERSION = 12
+MANIFEST_SCHEMA_VERSION = 10
 
 
 def parse_run_timestamp_tuple(ts: str) -> tuple[int, int, int, int, int, int] | None:

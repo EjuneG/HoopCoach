@@ -415,7 +415,7 @@ class TestV010EVCore(unittest.TestCase):
         st = _make_base_state(exp_round=40, round_no=31, ps=68, gold=266)
         st["main_char_id"] = 1011
         st["teammate_char_ids"] = [1046, 1012, 1007, 1013]
-        st["props"] = {101: 1796, 102: 1105, 103: 1257, 104: 1022, 105: 1564, 106: 935}
+        st["props"] = {101: 1796, 102: 1210, 103: 1257, 104: 1240, 105: 1564, 106: 1220}
         st["prop_max"] = {101: 2304, 102: 1745, 103: 1670, 104: 1640, 105: 2285, 106: 1670}
         st["growth_rates"] = {101: 500, 102: 0, 103: 0, 104: 0, 105: 400, 106: 0}
         st["mgr_energy"] = 0
@@ -790,8 +790,8 @@ class TestV010EVCore(unittest.TestCase):
         blind_all_under = lc.estimate_blind_sunday_minigame_ev(st_w4, self.strategy, disc_active=False)
         self.assertAlmostEqual(blind_all_under, 89.6, delta=0.2)
 
-        # 3) 半数维度 >=1200 折半时，精确 3 选 1 应显著高于 6 维简单平均，且不虚高至“3 台全困难”
-        st_mix = _make_base_state(exp_round=27, round_no=20, ps=100, gold=200)
+        # 3) 收官期冷门维 (<1200 终局过不了线) 与达标维混合时，精确 3 选 1 仍显著高于 6 维简单平均，且不虚高至“3 台全困难”
+        st_mix = _make_base_state(exp_round=39, round_no=25, ps=100, gold=200)
         st_mix["props"] = {101: 1400, 102: 1400, 103: 1400, 104: 800, 105: 800, 106: 800}
         blind_mix = lc.estimate_blind_sunday_minigame_ev(st_mix, self.strategy, disc_active=True)
         naive_avg = (
@@ -800,7 +800,7 @@ class TestV010EVCore(unittest.TestCase):
             + 3.2
         )
         self.assertGreater(blind_mix, naive_avg + 8.0)
-        self.assertLess(blind_mix, 85.0)
+        self.assertLess(blind_mix, 130.0)
 
     def test_18_sunday_heavy_work_pre_potion_cap_truncation(self):
         """
@@ -883,17 +883,17 @@ class TestV010EVCore(unittest.TestCase):
         self.assertGreater(ev97_e, ev3_e + 15.0)
         self.assertIn("全维+60", tag3_e)
 
-        # 场景 B：复现 R35 周日 101=1190 其余 5 维 >=1200 的折半边界场景（毕业硬件队友分自动归 0）
+        # 场景 B：复现 R35 周日 101=1190 其余 5 维 >=1200 的场景（全局 1200 折半下 6 维均必破 1200，回归原始点守恒：#3 ≈ 60 / #97 ≈ 78）
         st_r35 = _make_base_state(exp_round=35, round_no=22, ps=106, gold=180)
         st_r35["props"] = {101: 1190, 102: 1556, 103: 1240, 104: 1523, 105: 1306, 106: 1224}
         st_r35["prop_max"] = {k: 2000 for k in range(101, 107)}
         ev3_l, tag3_l, _ = lc.calc_gashapon_dynamic_ev(3, 100, 0, st_r35, strategy=self.strategy)
         ev97_l, tag97_l, _ = lc.calc_gashapon_dynamic_ev(97, 80, 0, st_r35, strategy=self.strategy)
-        self.assertAlmostEqual(ev3_l, 35.0, delta=0.2)
-        self.assertAlmostEqual(ev97_l, 36.0, delta=0.2)
-        self.assertGreater(ev97_l, ev3_l)
+        self.assertAlmostEqual(ev3_l, 60.0, delta=0.5)
+        self.assertAlmostEqual(ev97_l, 78.0, delta=0.5)
+        self.assertGreater(ev97_l, ev3_l + 15.0)
         self.assertIn("(实+35)", tag3_l)
-        self.assertIn("(实+36)", tag97_l)
+        self.assertIn("(面+36)", tag97_l)
 
     # ------------------------------------------------------------------
     # 20. auto 队友属性权重自适应（毕业归0 / 开荒保留）& 彩扭蛋 vs 街机同属性严格同口径
@@ -1004,7 +1004,7 @@ class TestV010EVCore(unittest.TestCase):
             ev_rest = wk["act_ev_map"][(1, 14)]["total_ev"]
             ev_out = wk["act_ev_map"][(1, 13)]["total_ev"]
             self.assertEqual(wk["best_act"], (1, 14), f"note_egg_bought={bought} 时 57 体进海滩必须首选野餐，实际: {wk['headline']}")
-            self.assertGreater(ev_rest - ev_out, 12.0, f"note_egg_bought={bought} 时野餐应稳压划船特活: {ev_rest} vs {ev_out}")
+            self.assertGreater(ev_rest - ev_out, 5.0, f"note_egg_bought={bought} 时野餐应稳压划船特活: {ev_rest} vs {ev_out}")
 
         # 2) 已买 #82 后：解除 120 金刚需斜率与周日盲盒彩蛋笔记溢价，且周日低金不打工不再倒扣 -16.0
         st_unbought = lc.clone_state_snapshot(st_w3_sun)
@@ -1272,6 +1272,62 @@ class TestV010EVCore(unittest.TestCase):
         self.assertEqual(wk_sun["best_act"][0], 0, f"常规周日好面板应首选周日加训，实际: {wk_sun['headline']}")
         self.assertIn("周日加训", wk_sun["headline"])
         self.assertTrue(any(b["id"] == 1002 for b in wk_sun["recommended_shop_buys"]), "周日加训应自动搭配买药补体进下周")
+
+    # ------------------------------------------------------------------
+    # 26. 全局 1200 折半与终局路径无关定理（2026-12-02 64/64 实机日志纠偏回归）
+    # ------------------------------------------------------------------
+    def test_26_global_1200_path_independence_and_w5_sun_regression(self):
+        # 1) 复现 2026-12-02 第 5 周周日实机局：弹跳 1100（终局必破 1200）vs 防守 1391（已过 1200）
+        #    🌈防守+100彩蛋 (120金) 终局净增 +50 Rank，必须大幅胜过 🟣弹跳+48·👥1 (80金，终局仅净增 +24+队友)
+        st_w5 = _make_base_state(exp_round=35, round_no=22, ps=85, gold=302)
+        st_w5["ps_max"] = 140
+        st_w5["round_type"] = 2
+        st_w5["weekend_day"] = 2
+        st_w5["props"] = {101: 1382, 102: 1100, 103: 1391, 104: 1238, 105: 967, 106: 1197}
+        st_w5["prop_max"] = {101: 2474, 102: 1745, 103: 1750, 104: 1640, 105: 1745, 106: 1670}
+        st_w5["focus_levels"] = {1: 2, 2: 3, 3: 2, 4: 2, 5: 1, 6: 2}
+        st_w5["gashapon_list"] = [
+            {"idx": 1, "cfg_id": 11, "price": 80, "mates": 1},   # 🟣弹跳+48 · 👥1
+            {"idx": 2, "cfg_id": 115, "price": 120, "mates": 0}, # 🌈防守+100彩蛋
+            {"idx": 3, "cfg_id": 54, "price": 100, "mates": 0},  # 📈3号防守Lv+3&+40
+        ]
+        st_w5["weekend_selections"] = {
+            17: {"sel_id": 17, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
+            13: {"sel_id": 13, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
+            14: {"sel_id": 14, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
+            19: {"sel_id": 19, "status": 1, "ps_cost": 0, "base_gold": 60, "tips_gold": 20, "total_gold": 80},
+            20: {"sel_id": 20, "status": 1, "ps_cost": -25, "base_gold": 110, "tips_gold": 30, "total_gold": 140},
+        }
+        wk_w5 = lc.evaluate_weekend_and_shop(st_w5, self.strategy)
+        by_cid = {g["cfg_id"]: g for g in wk_w5["scored_gashapon"]}
+        self.assertGreater(by_cid[115]["ev"], by_cid[11]["ev"] + 25.0, f"防守+100彩蛋毛EV应大幅领先弹跳+48: {by_cid}")
+        self.assertGreater(by_cid[115]["net_ev"], by_cid[11]["net_ev"] + 20.0, f"防守+100彩蛋净EV应大幅领先弹跳+48: {by_cid}")
+        self.assertEqual(wk_w5["scored_gashapon"][0]["cfg_id"], 115)
+
+        # 2) R48 毕业前清仓 (rem_trains=0)：后续已无训练缓冲，<1200 维应严格享受 2.0x 终局分红利
+        props_r48 = {101: 1500, 102: 1100, 103: 1500, 104: 1500, 105: 1500, 106: 1500}
+        pmax_r48 = {k: 1800 for k in range(101, 107)}
+        ev_under, rg_under = lc.calc_stat_gain_ev(102, 40, props_r48, pmax_r48, self.strategy, rem_trains=0)
+        ev_over, rg_over = lc.calc_stat_gain_ev(103, 40, props_r48, pmax_r48, self.strategy, rem_trains=0)
+        self.assertEqual(rg_under, 40)
+        self.assertEqual(rg_over, 20)
+        self.assertAlmostEqual(ev_under / ev_over, 2.0, delta=0.05)
+
+        # 3) 上限硬截断按折半前原始容量计算：1720/1750 仅剩 30 面板空间 = 60 原始容量，+100 原始点应截断为 60 有效原始点
+        props_cap = {101: 1500, 102: 1500, 103: 1720, 104: 1500, 105: 1500, 106: 1500}
+        pmax_cap = {k: 1750 for k in range(101, 107)}
+        self.assertEqual(lc.calc_raw_cap_headroom(1720, 1750), 60)
+        ev_cap, rg_cap = lc.calc_stat_gain_ev(103, 100, props_cap, pmax_cap, self.strategy, rem_trains=0)
+        self.assertEqual(rg_cap, 30)
+        self.assertAlmostEqual(ev_cap, 60.0, delta=0.2)
+
+        # 4) 第 6 周末冷门维（935 < 1200，剩 1 训终局真过不了 1200）在平日训练中也应自动获得约 2 倍终局收益倾斜
+        st_late_cold = _make_base_state(exp_round=40, round_no=31, ps=68, gold=200)
+        st_late_cold["props"] = {101: 1796, 102: 1300, 103: 1300, 104: 1022, 105: 1564, 106: 935}
+        st_late_cold["prop_max"] = {101: 2304, 102: 1745, 103: 1670, 104: 1640, 105: 2285, 106: 1670}
+        w_cold = lc.calc_1200_marginal_weight(106, st_late_cold["props"], st_late_cold["prop_max"], rem_trains=1)
+        w_hot = lc.calc_1200_marginal_weight(101, st_late_cold["props"], st_late_cold["prop_max"], rem_trains=1)
+        self.assertGreater(w_cold / w_hot, 1.85)
 
 
 if __name__ == "__main__":

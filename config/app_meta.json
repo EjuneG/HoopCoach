@@ -1,11 +1,11 @@
 {
   "app_name": "HoopCoach",
-  "version": "v0.15.1",
+  "version": "v0.15.2",
   "runtime_version": "rt1",
   "github_repo": "EjuneG/HoopCoach",
   "custom_mirrors": [],
   "manifest_proxy_url": "https://hoopcoach.ejuneg6.workers.dev/manifest.json",
   "feedback_worker_url": "https://hoopcoach.ejuneg6.workers.dev",
   "feedback_app_key": "",
-  "release_notes": "HoopCoach v0.15.1 — 热修 Windows 选人热同步异常、64 位抓屏溢出与高 DPI 反馈弹窗\n\n- **🐛 修复选人页外部配置热同步报错 (#14)**：补全 `HUDControllerBase` 中 `_last_note_scan_badge` / `_last_note_scan_status` 初始化与保存，解决 Windows 下停留在开局选人界面时同步 HUD 配置触发 `AttributeError` 的问题。\n- **🖥️ 修复 Windows 64 位视觉抓屏句柄溢出**：为 `screen_capture.py` 补齐全部 64 位安全的 Win32 `user32`/`gdi32` 函数签名并加固异常回退，彻底根治开启贴身角标时器材/借卡/出彩自动入库抓屏触发 `OverflowError: int too long to convert` 的静默失效问题。\n- **🪟 修复高 DPI 下反馈与图例弹窗找不到提交按钮**：按屏幕 DPI 与可用工作区动态适配反馈弹窗与图例弹窗尺寸，优先将底部按钮栏与状态栏固定在窗口底边，并在矮屏/高缩放下启用表单滚轮滚动，确保「免登一键提交」按钮始终完整可见。\n- **🔒 脱敏增强**：自动报错与诊断日志同步将自定义安装目录脱敏为 `<APP_DIR>`；保持 `rt1` 运行壳不变，`v0.15.0` 及老版本一键 ~0.6 MB 热更直升。"
+  "release_notes": "HoopCoach v0.15.2 — 全局 1200 折半扭蛋 EV 大纠偏 + 社区 PR #15 表情一致复盘与携带笔记修复\n\n- **⚖️ 修复扭蛋 / 训练 / 老虎机 1200 折半 EV 误判**：基于实机日志统一「全局 1200 折半 + 终局路径无关」估值口径——平时训练与固定加点同步过 1200 折半，彻底解决中后期已过 1200 的 `+100` 彩蛋被错砍一半反输给 `<1200` 紫蛋的问题；同步校准经理老虎机单格势能、延迟满足蛋（`#97`/`#98`）、小游戏、剧情事件与收官冷门短板维 2× 终局红利。\n- **📊 复盘页新增训练表情一致统计与五档信号条（感谢 @FBTOY PR #15）**：解析 `sc_train_result_end` 表情一致倍率，在单局复盘与双局对比中展示一致率与历史五档信号条；顶部指标栏重排为 4 列均衡网格（窄屏自动满行不落单）。\n- **🐛 修复携带笔记重复算成 3 本 & 升级品阶星级展示（PR #15）**：修复 `_extract_opening_notes` 把 `borrow_note_info` 重复计入导致显示 3 本笔记的旧 Bug，新增经理超能力品阶纯星星展示与悬停提示（归档 schema 升级至 `v10`，下次同步自动补齐历史数据）。\n- **⚡ 零打扰轻量热更**：保持 `rt1` 运行壳不变，`v0.15.x` 及老版本打开即可一键 ~0.6 MB 热更直升。"
 }

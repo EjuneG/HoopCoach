@@ -9,7 +9,13 @@
  * 5. `GET/PUT /api/sync`：零知识端到端加密多端云漫游盲存接口（128 KB 上限、IP 限流与版本号乐观锁）。
  *
  * 需要在 Cloudflare Worker -> Settings -> Variables and Secrets 中配置：
- * - GITHUB_TOKEN (Secret): Fine-grained PAT，仅授予目标仓库 Issues: Read and write 权限
+ * - GitHub 鉴权（二选一，优先使用 GitHub App Bot 身份发帖，显示为 `<app>[bot]`）：
+ *   1) GitHub App（推荐，带官方 [bot] 徽章、不挂个人账号）：
+ *      - GITHUB_APP_ID              (Text/Secret): GitHub App ID
+ *      - GITHUB_APP_INSTALLATION_ID (Text/Secret): 安装到目标仓库后的 Installation ID
+ *      - GITHUB_APP_PRIVATE_KEY     (Secret)     : GitHub App RSA 私钥 PEM（自动兼容 PKCS#1 与 PKCS#8）
+ *   2) Fine-grained PAT（向后兼容回退）：
+ *      - GITHUB_TOKEN               (Secret)     : 仅授予目标仓库 Issues: Read and write 权限
  * - GITHUB_REPO  (Text)  : 目标公开仓库，如 "EjuneG/HoopCoach"
  * - APP_KEY      (Text, 可选): 若配置，则校验反馈请求头 X-App-Key 防止无关扫描
  * - STATS_KEY    (Secret, 可选): 保护 GET /stats 接口的管理员密钥
@@ -42,6 +48,16 @@ const ipBuckets = new Map();
 const pvIpBuckets = new Map();
 const syncIpBuckets = new Map();
 let lastSyncPruneMs = 0;
+
+// GitHub App Installation Token 内存缓存（按 appId:installationId 索引，提前 120 秒刷新）
+const githubAppTokenCache = new Map();
+const GITHUB_APP_TOKEN_REFRESH_MARGIN_MS = 120 * 1000;
+const PKCS8_RSA_ALGO_HEADER = new Uint8Array([
+  0x02, 0x01, 0x00, // INTEGER 0 (version)
+  0x30, 0x0d, // SEQUENCE (AlgorithmIdentifier)
+  0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, // OID 1.2.840.113549.1.1.1 (rsaEncryption)
+  0x05, 0x00, // NULL
+]);
 
 const CATEGORY_META = {
   bug: { prefix: "[Bug]", label: "🐛 Bug 反馈", ghLabels: ["bug", "from-app"] },
@@ -611,40 +627,251 @@ function buildIssueBody(payload, catMeta) {
   return body;
 }
 
+function bytesToBase64Url(bytes) {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function base64ToBytes(b64) {
+  const clean = String(b64 || "").replace(/\s+/g, "");
+  const bin = atob(clean);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+function encodeAsn1Length(len) {
+  if (len < 0x80) {
+    return new Uint8Array([len]);
+  }
+  const octets = [];
+  let n = len;
+  while (n > 0) {
+    octets.unshift(n & 0xff);
+    n >>>= 8;
+  }
+  return new Uint8Array([0x80 | octets.length, ...octets]);
+}
+
+/**
+ * 将 GitHub App 默认下载的 PKCS#1 RSA 私钥 DER 包装为 Web Crypto 所需的 PKCS#8 DER。
+ */
+export function pkcs1DerToPkcs8Der(pkcs1Bytes) {
+  const keyBytes = pkcs1Bytes instanceof Uint8Array ? pkcs1Bytes : new Uint8Array(pkcs1Bytes);
+  const octLen = encodeAsn1Length(keyBytes.length);
+  const innerLen = PKCS8_RSA_ALGO_HEADER.length + 1 + octLen.length + keyBytes.length;
+  const seqLen = encodeAsn1Length(innerLen);
+  const out = new Uint8Array(1 + seqLen.length + innerLen);
+  let offset = 0;
+  out[offset++] = 0x30; // SEQUENCE
+  out.set(seqLen, offset);
+  offset += seqLen.length;
+  out.set(PKCS8_RSA_ALGO_HEADER, offset);
+  offset += PKCS8_RSA_ALGO_HEADER.length;
+  out[offset++] = 0x04; // OCTET STRING
+  out.set(octLen, offset);
+  offset += octLen.length;
+  out.set(keyBytes, offset);
+  return out;
+}
+
+function parsePrivateKeyPemToPkcs8(rawPem) {
+  const normalized = String(rawPem || "")
+    .replace(/\\r\\n/g, "\n")
+    .replace(/\\n/g, "\n")
+    .trim();
+  if (!normalized) {
+    throw new Error("GITHUB_APP_PRIVATE_KEY is empty");
+  }
+  const pkcs8Match = normalized.match(/-----BEGIN PRIVATE KEY-----([\s\S]+?)-----END PRIVATE KEY-----/);
+  if (pkcs8Match) {
+    return base64ToBytes(pkcs8Match[1]);
+  }
+  const pkcs1Match = normalized.match(/-----BEGIN RSA PRIVATE KEY-----([\s\S]+?)-----END RSA PRIVATE KEY-----/);
+  if (pkcs1Match) {
+    return pkcs1DerToPkcs8Der(base64ToBytes(pkcs1Match[1]));
+  }
+  throw new Error("Unsupported PEM format (expected PKCS#1 or PKCS#8 RSA private key)");
+}
+
+export function hasGitHubAppConfig(env) {
+  if (!env) return false;
+  return Boolean(
+    String(env.GITHUB_APP_ID || "").trim() &&
+      String(env.GITHUB_APP_INSTALLATION_ID || "").trim() &&
+      String(env.GITHUB_APP_PRIVATE_KEY || "").trim()
+  );
+}
+
+export function resetGitHubAppTokenCache() {
+  githubAppTokenCache.clear();
+}
+
+/**
+ * 使用 Web Crypto (RSASSA-PKCS1-v1_5 + SHA-256) 签发 GitHub App JWT（有效期 9 分钟）。
+ */
+export async function signGitHubAppJwt(appId, privateKeyPem, nowMs = Date.now()) {
+  const iss = String(appId || "").trim();
+  if (!iss) {
+    throw new Error("GITHUB_APP_ID is empty");
+  }
+  const pkcs8Der = parsePrivateKeyPemToPkcs8(privateKeyPem);
+  const cryptoKey = await crypto.subtle.importKey(
+    "pkcs8",
+    pkcs8Der,
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const nowSec = Math.floor(nowMs / 1000);
+  const headerB64 = bytesToBase64Url(new TextEncoder().encode(JSON.stringify({ alg: "RS256", typ: "JWT" })));
+  const payloadB64 = bytesToBase64Url(
+    new TextEncoder().encode(
+      JSON.stringify({
+        iat: nowSec - 60,
+        exp: nowSec + 540,
+        iss,
+      })
+    )
+  );
+  const signingInput = `${headerB64}.${payloadB64}`;
+  const sigBuf = await crypto.subtle.sign(
+    "RSASSA-PKCS1-v1_5",
+    cryptoKey,
+    new TextEncoder().encode(signingInput)
+  );
+  const sigB64 = bytesToBase64Url(new Uint8Array(sigBuf));
+  return `${signingInput}.${sigB64}`;
+}
+
+async function fetchGitHubAppInstallationToken(env, { forceRefresh = false, nowMs = Date.now() } = {}) {
+  const appId = String(env.GITHUB_APP_ID || "").trim();
+  const installationId = String(env.GITHUB_APP_INSTALLATION_ID || "").trim();
+  const privateKeyPem = String(env.GITHUB_APP_PRIVATE_KEY || "").trim();
+  const cacheKey = `${appId}:${installationId}`;
+
+  if (!forceRefresh) {
+    const cached = githubAppTokenCache.get(cacheKey);
+    if (cached && cached.expiresAtMs - nowMs > GITHUB_APP_TOKEN_REFRESH_MARGIN_MS) {
+      return { ok: true, token: cached.token, mode: "github_app", cacheKey };
+    }
+  }
+
+  let jwt;
+  try {
+    jwt = await signGitHubAppJwt(appId, privateKeyPem, nowMs);
+  } catch (err) {
+    logWorkerError("github_app_jwt_sign_failed", err);
+    return { ok: false, status: 500, error: "GitHub App 私钥配置无效，无法签发 JWT" };
+  }
+
+  const tokenUrl = `https://api.github.com/app/installations/${encodeURIComponent(installationId)}/access_tokens`;
+  let resp;
+  try {
+    resp = await fetch(tokenUrl, {
+      method: "POST",
+      headers: {
+        Accept: "application/vnd.github+json",
+        Authorization: `Bearer ${jwt}`,
+        "User-Agent": "HoopCoach-Feedback-Worker/1.0",
+        "X-GitHub-Api-Version": "2022-11-28",
+      },
+    });
+  } catch (err) {
+    logWorkerError("github_app_token_fetch_failed", err);
+    return { ok: false, status: 502, error: "获取 GitHub App 令牌网络失败" };
+  }
+
+  if (!resp.ok) {
+    const errTxt = (await resp.text()).slice(0, 200);
+    logWorkerError("github_app_token_http_error", `status=${resp.status}`);
+    return { ok: false, status: 502, error: `GitHub App 令牌交换失败 (${resp.status}): ${sanitizeText(errTxt)}` };
+  }
+
+  let data;
+  try {
+    data = await resp.json();
+  } catch {
+    return { ok: false, status: 502, error: "GitHub App 令牌响应解析失败" };
+  }
+  const token = String((data && data.token) || "").trim();
+  if (!token) {
+    return { ok: false, status: 502, error: "GitHub App 未返回有效访问令牌" };
+  }
+  const parsedExp = Date.parse((data && data.expires_at) || "");
+  const expiresAtMs = Number.isFinite(parsedExp) ? parsedExp : nowMs + 50 * 60 * 1000;
+  githubAppTokenCache.set(cacheKey, { token, expiresAtMs });
+  return { ok: true, token, mode: "github_app", cacheKey };
+}
+
+export async function resolveGitHubAuthToken(env, opts = {}) {
+  if (hasGitHubAppConfig(env)) {
+    return fetchGitHubAppInstallationToken(env, opts);
+  }
+  const pat = String((env && env.GITHUB_TOKEN) || "").trim();
+  if (pat) {
+    return { ok: true, token: pat, mode: "pat", cacheKey: null };
+  }
+  return {
+    ok: false,
+    status: 500,
+    error: "服务端未配置 GitHub App 凭据或 GITHUB_TOKEN Secret",
+  };
+}
+
 async function createGitHubIssue(env, { title, body, labels }) {
   const repo = (env.GITHUB_REPO || "").trim().replace(/^\/+|\/+$/g, "");
   if (!/^[A-Za-z0-9_.\-]+\/[A-Za-z0-9_.\-]+$/.test(repo)) {
     return { ok: false, status: 500, error: "服务端未配置合法的 GITHUB_REPO" };
   }
-  const token = (env.GITHUB_TOKEN || "").trim();
-  if (!token) {
-    return { ok: false, status: 500, error: "服务端未配置 GITHUB_TOKEN Secret" };
+
+  let auth = await resolveGitHubAuthToken(env);
+  if (!auth.ok) {
+    return auth;
   }
 
   const url = `https://api.github.com/repos/${repo}/issues`;
-  const headers = {
+  const buildHeaders = (token) => ({
     Accept: "application/vnd.github+json",
     Authorization: `Bearer ${token}`,
     "User-Agent": "HoopCoach-Feedback-Worker/1.0",
     "X-GitHub-Api-Version": "2022-11-28",
     "Content-Type": "application/json",
+  });
+
+  const postIssue = async (token, withLabels) => {
+    const reqBody = withLabels && labels && labels.length ? { title, body, labels } : { title, body };
+    return fetch(url, {
+      method: "POST",
+      headers: buildHeaders(token),
+      body: JSON.stringify(reqBody),
+    });
   };
 
   let resp;
   try {
-    resp = await fetch(url, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ title, body, labels }),
-    });
+    resp = await postIssue(auth.token, true);
+
+    // 若缓存的 GitHub App Installation Token 提前失效，强制刷新一次并重试
+    if (resp.status === 401 && auth.mode === "github_app") {
+      if (auth.cacheKey) {
+        githubAppTokenCache.delete(auth.cacheKey);
+      }
+      auth = await resolveGitHubAuthToken(env, { forceRefresh: true });
+      if (!auth.ok) {
+        return auth;
+      }
+      resp = await postIssue(auth.token, true);
+    }
 
     // 若目标仓库尚未创建某些自定义 label 导致 422，自动降级为不带 labels 重试一次
     if (resp.status === 422 && labels && labels.length) {
-      resp = await fetch(url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ title, body }),
-      });
+      resp = await postIssue(auth.token, false);
     }
   } catch (err) {
     logWorkerError("github_issue_fetch_failed", err);
@@ -654,7 +881,7 @@ async function createGitHubIssue(env, { title, body, labels }) {
   if (!resp.ok) {
     const errTxt = (await resp.text()).slice(0, 300);
     logWorkerError("github_issue_http_error", `status=${resp.status}`);
-    return { ok: false, status: 502, error: `GitHub API 返回 ${resp.status}: ${errTxt}` };
+    return { ok: false, status: 502, error: `GitHub API 返回 ${resp.status}: ${sanitizeText(errTxt)}` };
   }
 
   const created = await resp.json();
@@ -663,6 +890,7 @@ async function createGitHubIssue(env, { title, body, labels }) {
     status: 201,
     issue_number: created.number,
     issue_url: created.html_url,
+    auth_mode: auth.mode,
   };
 }
 
@@ -917,11 +1145,15 @@ export default {
     }
 
     if (request.method === "GET" && (path === "/" || path === "/health")) {
+      const appConfigured = hasGitHubAppConfig(env);
+      const patConfigured = Boolean((env.GITHUB_TOKEN || "").trim());
       return jsonResp({
         ok: true,
         service: "hoopcoach-edge-relay",
         repo_configured: Boolean((env.GITHUB_REPO || "").trim()),
-        token_configured: Boolean((env.GITHUB_TOKEN || "").trim()),
+        auth_mode: appConfigured ? "github_app" : patConfigured ? "pat" : "none",
+        github_app_configured: appConfigured,
+        token_configured: appConfigured || patConfigured,
         app_key_required: Boolean((env.APP_KEY || "").trim()),
         stats_db_configured: Boolean(env.STATS_DB),
         stats_key_configured: Boolean((env.STATS_KEY || "").trim()),

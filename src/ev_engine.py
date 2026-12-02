@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import html
 import json
+import math
 import re
 from typing import Optional
 
@@ -59,10 +60,11 @@ _apply_facility_book_purchase = apply_facility_book_purchase
 
 def calc_real_stat_gain(cur_v: int, max_v: int, raw_gain: float, apply_1200_discount: bool = True) -> int:
     """
-    计算游戏内真实的单次属性增加量：
+    计算游戏内当场面板真实的单次属性增加量：
     1. 属性上限硬截断 (property_max_tbl)：已达或超过 max_v 的部分直接归零（+0）；
-    2. 1200 属性折半线 (is_property_discount)：所有 sub_type=20 的固定属性获取（商店道具/街机/扭蛋/事件），
-       在当前属性 <1200 的区间享受 100% 收益，跨过或处于 >=1200 的区间收益向下取整折半 (// 2)。
+    2. 全局 1200 属性折半线 (2026-12-02 64/64 实机日志实锤)：
+       平时训练（含彩圈乘区）与所有 sub_type=20 固定属性获取（商店道具/街机/扭蛋/事件/老虎机/驻留队友）
+       统一在当前属性 <1200 区间享受 100% 面板入账，跨过或处于 >=1200 区间向下取整折半 (// 2)。
     """
     if raw_gain <= 0 or cur_v >= max_v:
         return 0
@@ -76,6 +78,83 @@ def calc_real_stat_gain(cur_v: int, max_v: int, raw_gain: float, apply_1200_disc
     return min(eff, max(0, max_v - cur_v))
 
 
+def calc_raw_cap_headroom(cur_v: int, max_v: int) -> int:
+    """
+    计算从当前面板值 cur_v 填满上限 max_v 最多可吸收的「折半前原始属性点」容量：
+    - max_v <= 1200：全程不折半，容量 = max_v - cur_v；
+    - cur_v >= 1200：每 2 点原始属性才占 1 点上限空间，容量 = (max_v - cur_v) * 2；
+    - 跨 1200 区间：1200 以下按 1:1，1200 以上按 2:1。
+    """
+    if cur_v >= max_v:
+        return 0
+    if max_v <= 1200:
+        return max_v - cur_v
+    if cur_v >= 1200:
+        return (max_v - cur_v) * 2
+    return (1200 - cur_v) + (max_v - 1200) * 2
+
+
+def estimate_under_1200_final_prob(
+    cur_v: int,
+    max_v: int,
+    rem_trains: int,
+    raw_gain: float = 0.0,
+) -> float:
+    """
+    基于全局 1200 折半与「终局路径无关定理」（2026-12-02 64/64 实机日志 + 50 局 7,011 回合样本拟合）：
+    估算某维属性在毕业结算时仍停留在 <1200（即本次加点能真实保留 1.0x 终局分而非 0.5x）的概率 p_under：
+    - cur_v >= 1200：已过线，终局必 >=1200 → 0.0；
+    - max_v <= 1200：上限不超 1200，绝不会折半 → 1.0；
+    - rem_trains <= 0（R48 毕业前最后清仓，后续无训练挤出 1200 缓冲）：精确按本次落在 <1200 的占比计算；
+    - 一般情况：用实测拟合参数 (mu = 40*rem + 10, sigma = max(40, 32*sqrt(rem)), Brier=0.0651) 平滑计算。
+    """
+    if cur_v >= 1200:
+        return 0.0
+    if max_v <= 1200:
+        return 1.0
+    if rem_trains <= 0:
+        if raw_gain <= 0:
+            return 1.0
+        below = max(0.0, min(float(raw_gain), float(1200 - cur_v)))
+        return below / float(raw_gain)
+    mid_gap = max(0.0, 1200.0 - (float(cur_v) + 0.5 * max(0.0, float(raw_gain))))
+    if mid_gap <= 0.0:
+        return 0.0
+    mu = 40.0 * float(rem_trains) + 10.0
+    sigma = max(40.0, 32.0 * math.sqrt(float(rem_trains)))
+    z = max(-12.0, min(12.0, (mid_gap - mu) / sigma))
+    return 1.0 / (1.0 + math.exp(-z))
+
+
+def calc_1200_marginal_weight(
+    st_id: int,
+    props: dict,
+    prop_max: dict,
+    rem_trains: int,
+    raw_gain: float = 0.0,
+) -> float:
+    """
+    将各维的终局 1200 边际收益 m_k = 1.0 + P(终局<1200) 相对当前六维均值 mean_m 归一化：
+    - 1 EV 锚定为「本局常规属性产出的 1 点原始属性当量」；
+    - 六维均必破 1200、开局全 200 或全上限 <=1200 时均严格收敛为 1.000（与训练/体力/设施/老虎机严格同尺）；
+    - 第 5 周 1100 弹跳（95% 必破 1200）与 1391 防守同权，彻底消除「未过线虚高 2 倍」误导；
+    - 第 6 周真过不了 1200 的冷门短板维与 R48 毕业清仓自动享受高达 2.0x 终局红利。
+    """
+    m_vals = []
+    for k in range(101, 107):
+        cv = int(props.get(k, 200))
+        mv = int(prop_max.get(k, 1600))
+        m_vals.append(1.0 + estimate_under_1200_final_prob(cv, mv, rem_trains, 0.0))
+    mean_m = sum(m_vals) / 6.0 if m_vals else 1.0
+    cur_v = int(props.get(st_id, 200))
+    max_v = int(prop_max.get(st_id, 1600))
+    # 仅在 rem_trains <= 0（毕业前 R48 清仓，无后续训练缓冲）按精确跨 1200 占比算 raw_gain；
+    # 其余回合与 mean_m 保持严格同口径边际评估（raw_gain=0.0），确保全六维相同时严格等于 1.000。
+    eff_probe = raw_gain if rem_trains <= 0 else 0.0
+    m_target = 1.0 + estimate_under_1200_final_prob(cur_v, max_v, rem_trains, eff_probe)
+    return m_target / max(1e-6, mean_m)
+
+
 def calc_stat_gain_ev(
     st_id: int,
     raw_gain: float,
@@ -87,10 +166,14 @@ def calc_stat_gain_ev(
     rem_trains: int = 10,
 ) -> tuple[float, int]:
     """
-    统一将原始固定属性加点 raw_gain（扭蛋/街机小游戏/商店属性道具/剧情固定加点）转化为 (有效属性当量 EV, 真实入账属性点 real_gain)：
-    - 超出当前上限 max_v 的溢出部分直接截断为 0（0 EV）；
-    - 若 apply_1200_discount=True，自动扣除 >=1200 折半损耗；
-    - 扭蛋、街机与商店统一使用 FIXED_STAT_BASE_W 温和权重，不叠加平日训练的 1.35x 追赶膨胀系数（防止固定白板属性虚高碾压滚雪球扭蛋）；
+    统一将原始固定属性加点 raw_gain（扭蛋/街机小游戏/商店属性道具/剧情固定加点）转化为
+    (终局边际等效属性当量 EV, 当场面板真实入账属性点 real_gain)：
+    - real_gain 严格反映点下去这一瞬间面板实际增加的点数（含 >=1200 折半与上限截断，供界面提示与属性递推）；
+    - EV 采用「全局 1200 折半 + 终局路径无关定理」统一口径：
+      * 先按 calc_raw_cap_headroom() 截断超出上限 max_v 的溢出原始点；
+      * 再乘以相对六维均值的终局 1200 边际权重 calc_1200_marginal_weight()（终局必过 1200 维度约 1.0x，
+        真过不了 1200 的收官短板维或 R48 清仓自动升至最高 2.0x）；
+      * 若 apply_1200_discount=False（如 1152 老板的赠礼+ 真正免折半），在过线区享 2.0/mean_m 真实双倍价值；
     - 若开启专项偏科 (focus_stat == st_id)，对目标属性叠乘特化倍率并适度放宽衰减线（溢出仍严格归 0）；
     - 若后续仍有训练回合 (rem_trains > 0) 且逼近上限 (>=92%)，附加防溢出衰减系数；仅在中后期 (rem_trains <= 10) 真短板 (<45%上限) 时给予温和补齐倾斜。
     """
@@ -99,6 +182,20 @@ def calc_stat_gain_ev(
     real_gain = calc_real_stat_gain(cur_v, max_v, raw_gain, apply_1200_discount=apply_1200_discount)
     if real_gain <= 0:
         return 0.0, 0
+    if apply_1200_discount:
+        eff_raw = min(float(raw_gain), float(calc_raw_cap_headroom(cur_v, max_v)))
+        if eff_raw <= 0.0:
+            return 0.0, 0
+        w_1200 = calc_1200_marginal_weight(st_id, props, prop_max, rem_trains, raw_gain=eff_raw)
+    else:
+        eff_raw = float(real_gain)
+        m_vals = [
+            1.0 + estimate_under_1200_final_prob(int(props.get(k, 200)), int(prop_max.get(k, 1600)), rem_trains, 0.0)
+            for k in range(101, 107)
+        ]
+        mean_m = sum(m_vals) / 6.0 if m_vals else 1.0
+        w_1200 = 2.0 / max(1e-6, mean_m)
+
     focus_st, focus_bonus = get_active_focus(strategy)
     is_focus_stat = bool(focus_st and int(st_id) == focus_st)
     strat_stat_w = ((strategy or {}).get("weights") or {}).get("stat_base_value") or {}
@@ -106,7 +203,7 @@ def calc_stat_gain_ev(
     if is_focus_stat:
         bw = bw * focus_bonus
     if rem_trains <= 0:
-        return round(real_gain * bw, 1), real_gain
+        return round(eff_raw * w_1200 * bw, 1), real_gain
 
     ratio = (cur_v + real_gain * 0.5) / max(1, max_v)
     decay_thresh = 0.94 if is_focus_stat else 0.92
@@ -116,7 +213,7 @@ def calc_stat_gain_ev(
         prox_mult = 1.08
     else:
         prox_mult = 1.0
-    return round(real_gain * bw * prox_mult, 1), real_gain
+    return round(eff_raw * w_1200 * bw * prox_mult, 1), real_gain
 
 
 def classify_shared_story_event(ev_id: str, ev_name: str, state: dict = None) -> Optional[str]:
@@ -661,17 +758,19 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
             if val > 0:
                 real_v = calc_real_stat_gain(cur_v, max_v, val, apply_1200_discount=(val >= 10))
                 all6_real_total += real_v
+                eff_raw_v = min(float(val), float(calc_raw_cap_headroom(cur_v, max_v)))
+                w_1200_v = calc_1200_marginal_weight(kid, props, prop_max, rem_trains, raw_gain=eff_raw_v) if (val >= 10) else 1.0
                 ratio = cur_v / max(1, max_v)
-                if real_v <= 0:
+                if real_v <= 0 or eff_raw_v <= 0:
                     mult = 0.0
                 elif ratio >= (0.94 if is_focus_k else 0.90):
                     mult = 0.62
                 elif kid in lowest_two_ids and ratio < 0.55 and not (100001 <= eid_num <= 100200) and not is_all6_uniform:
                     mult = 0.94  # 大额短板事件保留高价值
                 else:
-                    # 剧情白板固定加点不提供器材熟练度/吹哨/设施升级复利，且会提早撞上 1200 折半墙，按 0.72 折现
+                    # 剧情白板固定加点不提供器材熟练度/吹哨/设施升级复利，按 0.72 折现
                     mult = 0.72 if rem_trains >= 6 else 0.85
-                ev_score += real_v * base_w * mult * win_rate
+                ev_score += eff_raw_v * w_1200_v * base_w * mult * win_rate
                 if not is_all6_uniform:
                     if real_v <= 0:
                         eff_parts.append(f"💪{st_nm}+{val}(⚠️已满+0)")
@@ -700,9 +799,11 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
                 max_v = prop_max.get(kid, 1600)
                 real_v = calc_real_stat_gain(cur_v, max_v, b_rand_prop, apply_1200_discount=(b_rand_prop >= 10))
                 rand_real_vals.append(real_v)
+                eff_raw_r = min(float(b_rand_prop), float(calc_raw_cap_headroom(cur_v, max_v)))
+                w_1200_r = calc_1200_marginal_weight(kid, props, prop_max, rem_trains, raw_gain=eff_raw_r) if (b_rand_prop >= 10) else 1.0
                 ratio = cur_v / max(1, max_v)
-                mult = 0.0 if real_v <= 0 else (0.62 if ratio >= 0.90 else (0.72 if rem_trains >= 6 else 0.85))
-                rand_p_evs.append(real_v * base_w * mult)
+                mult = 0.0 if (real_v <= 0 or eff_raw_r <= 0) else (0.62 if ratio >= 0.90 else (0.72 if rem_trains >= 6 else 0.85))
+                rand_p_evs.append(eff_raw_r * w_1200_r * base_w * mult)
             ev_score += (sum(rand_p_evs) / 6.0) * win_rate
             avg_real = sum(rand_real_vals) / 6.0
             real_note = f"(均实+{avg_real:.0f})" if avg_real < b_rand_prop - 1.5 else ""
@@ -1275,21 +1376,25 @@ def calc_lineup_ps_passive_turn_ev(state: dict, strategy: Optional[dict] = None)
 
 def estimate_potion_stat_ev(meta: dict, state: Optional[dict] = None) -> float:
     """
-    估算体力恢复药水附带的属性增减期望 EV：
-    - 1201/1202 苦味饮料：实测倒扣随机属性 (-10/-15)，不享受 1200 折半豁免，按全额负 EV 计入隐性成本；
-    - 1141/1142 酸奶：实测附带随机属性加点，按当前六维 ≥1200 比例平滑折算 1200 折半期望。
+    估算体力恢复药水附带的属性增减期望 EV（统一原始属性当量口径）：
+    - 1201/1202 苦味饮料：实测倒扣随机属性 (-10/-15)，按全额负 EV 计入隐性成本；
+    - 1141/1142 酸奶：随机六维加点，按未触上限维数比例折算（六维均值的终局 1200 权重恒为 1.0）。
     """
     raw_delta = float((meta or {}).get("stat_delta", 0) or 0)
     if raw_delta == 0.0:
         return 0.0
     if raw_delta < 0.0:
         return raw_delta
-    props = (state or {}).get("properties") or {}
-    if props:
-        over_cnt = sum(1 for sid in (101, 102, 103, 104, 105, 106) if int(props.get(sid, 0) or 0) >= 1200)
-        eff_mult = 1.0 - 0.5 * (over_cnt / 6.0)
+    props = (state or {}).get("props") or (state or {}).get("properties") or {}
+    prop_max = (state or {}).get("prop_max") or {}
+    if props and prop_max:
+        open_cnt = sum(
+            1 for sid in (101, 102, 103, 104, 105, 106)
+            if int(props.get(sid, 0) or 0) < int(prop_max.get(sid, 1600) or 1600)
+        )
+        eff_mult = open_cnt / 6.0
     else:
-        eff_mult = 0.75
+        eff_mult = 1.0
     return round(raw_delta * eff_mult, 1)
 
 
@@ -2354,7 +2459,8 @@ def _score_single_training_cmd(cmd: dict, state: dict, strategy: dict, turn_ctx:
     reasons = []
     hud_tags = []
 
-    # 1. 属性收益计算（考虑属性上限硬截断防溢出 + 六维等权底盘 + 角色原生成长率 + 短板追赶 + 专项特化偏向）
+    # 1. 属性收益计算（考虑上限硬截断防溢出 + 全局统一 1200 终局边际权重 + 六维等权底盘 + 角色原生成长率 + 短板追赶 + 专项特化偏向）
+    rem_trains_stat = max(0, get_remaining_trains(state) - 1)
     stat_ev = 0.0
     real_total_gain = 0
     for st_id, val in gains.items():
@@ -2369,6 +2475,7 @@ def _score_single_training_cmd(cmd: dict, state: dict, strategy: dict, turn_ctx:
         real_total_gain += real_val
         ratio = cur_v / max(1, max_v)
         st_name = STAT_NAMES.get(st_id, str(st_id))
+        w_1200_tr = calc_1200_marginal_weight(st_id, props, prop_max, rem_trains_stat, raw_gain=float(real_val) * 2.2)
 
         # 角色原生成长率加成（如 value=500 即 +5.0%）
         g_rate = growth_rates.get(st_id, 0) / 10000.0
@@ -2402,7 +2509,7 @@ def _score_single_training_cmd(cmd: dict, state: dict, strategy: dict, turn_ctx:
         else:
             mult = 1.0
 
-        stat_ev += real_val * base_w * mult * growth_mult
+        stat_ev += real_val * base_w * w_1200_tr * mult * growth_mult
 
     score += stat_ev
     if real_total_gain < cmd["total_stat_gain"]:
@@ -2632,16 +2739,21 @@ def _score_single_training_cmd(cmd: dict, state: dict, strategy: dict, turn_ctx:
             ms_early_unit = 0.0
             ms_tag = ""
 
-        # 每格能量边际守恒势函数（2026-12-01 实机 70 组三联台 61/62/63 报价 × 1200 折半校准）：
-        # - 0/6 维过 1200 时最优挑台单次期望 85.4（单格 28.5 EV），随六维陆续跨过 1200 折半墙（sub_type=20）递减至 6/6 维 43.0（单格 14.3 EV）：
-        #   实测保留率表 [85.4, 80.8, 73.6, 70.0, 59.8, 56.7, 43.0] / 85.4；
+        # 每格能量边际守恒势函数（2026-12-02 全局 1200 折半纠偏统一口径）：
+        # - 平时训练与老虎机同步过 1200 折半，因此在统一原始属性当量尺度下，老虎机单格基准保持 28.5 EV，
+        #   不再随六维过 1200 错误腰斩至 14.3 EV；仅对已触上限 (cur >= max) 的维度按未满比例折算防溢出；
         # - 前中期 (rem_after >= 5)：溢出能量 100% 保留且后续必能凑满，每 1 格价值严格恒定为 bar_ev，
         #   故 0➔1、1➔2、普通 2➔3 完全平权，仅跨 3/6/9 爆享 ms_early_unit 早鸟被动复利，同框享省回合压缩效率奖；
         # - 收官期 (rem_after < 5)：未凑满 3 格的留存散装能量面临毕业清零风险（第28训 rem_after=0 时未爆能量严格归零，2➔3 救活沉没格数兑现整管老虎机）。
         base_unit_bar_ev = float(w.get("manager_unit_bar_ev", 28.5))
-        ge1200_cnt = sum(1 for st_k in (101, 102, 103, 104, 105, 106) if int(props.get(st_k, 200)) >= 1200)
-        slot_1200_ret_tbl = (1.000, 0.946, 0.862, 0.820, 0.700, 0.664, 0.504)
-        unit_bar_ev = base_unit_bar_ev * slot_1200_ret_tbl[min(6, max(0, ge1200_cnt))]
+        open_dim_cnt = sum(
+            1 for st_k in (101, 102, 103, 104, 105, 106)
+            if int(props.get(st_k, 200)) < int(prop_max.get(st_k, 1600))
+        )
+        # 3 选 1 机台可规避少量满顶维：保留率 = 1 - (满顶比例)^3
+        capped_ratio = (6 - open_dim_cnt) / 6.0
+        slot_cap_ret = max(0.0, 1.0 - (capped_ratio ** 3))
+        unit_bar_ev = base_unit_bar_ev * slot_cap_ret
         if whistle_step == 1 and not whistle_on_cmd:
             unit_bar_ev += 2.0  # 全卡组无哨子时单格保底微调
         bar_ev = unit_bar_ev + per_bar_milestone
@@ -3562,25 +3674,26 @@ def calc_gashapon_dynamic_ev(
         )
         base_ev = rem_turns * (stat_per_turn * 2.85) + high_roll_train_bonus + 4.0 * mate_w
     elif cid in (97, 98):
-        # 延迟满足(97,80金: 5天后全队全属性+13 => 主角6维各+13) / 98(100金: 5天后全维各+20)
-        # 注意：5天后结算时属于固定属性加点(sub_type=20)，当时已 >=1200（或当前 >=1020 5天后必破1200）的维度会被折半！
+        # 延迟满足(97,80金: 5天后全队全属性+13 => 主角6维各+13原始) / 98(100金: 5天后全维各+20原始)
+        # 2026-12-02 统一终局边际口径：5 天后推演属性仅用于防触上限截断与剩余回合计算，不再因跨 1200 错误腰斩！
         if rem_turns >= 4:
             per_d = 13.0 if cid == 97 else 20.0
             stat_ev_97 = 0.0
             real_tot_97 = 0
-            # 5天（含1场周一比赛+4次训练）全六维合计约涨 360~420 点，分摊到单维的期望增量约为 +65 点（旧版写 +180 相当于假设4训涨1080点，导致1050+的属性被全部误判折半）
             proj_delta = 65 if rem_turns >= 6 else 35
+            proj_props = {
+                k: min(int(prop_max.get(k, 1600)), int(props.get(k, 200)) + proj_delta)
+                for k in range(101, 107)
+            }
+            rem_after_97 = max(0, rem_turns - 4)
             for k in range(101, 107):
-                proj_cur = int(props.get(k, 200)) + proj_delta
-                proj_props = dict(props)
-                proj_props[k] = min(int(prop_max.get(k, 1600)), proj_cur)
                 ev_k, rk = calc_stat_gain_ev(
-                    k, per_d, proj_props, prop_max, g_strat, round_num=round_num, apply_1200_discount=True, rem_trains=rem_turns
+                    k, per_d, proj_props, prop_max, g_strat, round_num=round_num, apply_1200_discount=True, rem_trains=rem_after_97
                 )
                 stat_ev_97 += ev_k
                 real_tot_97 += rk
             if real_tot_97 < int(round(per_d * 6)):
-                short_tag = f"{short_tag}(实+{real_tot_97})"
+                short_tag = f"{short_tag}(面+{real_tot_97})"
             base_ev = round(stat_ev_97 + 4.0 * mate_w, 1)
         else:
             base_ev = round(2.0 + 10.0 * mate_w, 1)  # 剩余不足4训时可能毕业前无法触发5天结算
@@ -3683,8 +3796,9 @@ def calc_gashapon_dynamic_ev(
         else:
             base_ev = 34.0
 
-    under_1200_cnt = sum(1 for k in range(101, 107) if props.get(k, 200) < 1200)
-    mate_unit_ev = round(5.5 + 5.5 * (under_1200_cnt / 6.0) + 1.0, 1)
+    # 驻留队友每人提供 +10 原始随机属性（六维均值终局 1200 权重恒为 1.0，仅扣满上限溢出）+ 默契微调
+    open_dim_cnt = sum(1 for k in range(101, 107) if props.get(k, 200) < prop_max.get(k, 1600))
+    mate_unit_ev = round(10.0 * (open_dim_cnt / 6.0) + 1.0, 1)
     total_ev = round(base_ev + mates * mate_unit_ev, 1)
     return total_ev, short_tag, ps_gain
 
@@ -3752,9 +3866,9 @@ def calc_minigame_dynamic_ev(gid: int, price: int, mates: int, state: dict, stra
         )
         stat_ev += ev_mg_sta
 
-    # 街机驻留队友每人提供推荐/单维 +10 属性（若该维 >=1200 则折半为 +5）+ 队友默契提升
-    under_1200_cnt = sum(1 for k in range(101, 107) if props.get(k, 200) < 1200)
-    mate_unit_ev = round(6.0 + 5.5 * (under_1200_cnt / 6.0) + 1.0, 1)
+    # 街机驻留队友每人提供推荐/单维 +10 原始属性（统一终局边际口径，仅扣满上限溢出）+ 队友默契提升
+    open_dim_cnt = sum(1 for k in range(101, 107) if props.get(k, 200) < prop_max.get(k, 1600))
+    mate_unit_ev = round(10.0 * (open_dim_cnt / 6.0) + 1.5, 1)
     mate_ev = mates * mate_unit_ev
     # 前后期侧重：前2~3周纯单维固定直加无长期复利且易过早撞 1200 折半墙，与纯单维属性扭蛋共享同一折现口径
     if gid != 4:

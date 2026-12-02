@@ -121,6 +121,7 @@ from edu_state_machine import (  # noqa: E402
 from equipment_advisor import check_lineup_and_equip_synergy  # noqa: E402
 from ev_engine import (  # noqa: E402
     build_future_train_harvest_mask,
+    calc_1200_marginal_weight,
     calc_early_flat_stat_scale,
     calc_equip_trammel_option_ev,
     calc_facility_compound_option_ev,
@@ -130,6 +131,7 @@ from ev_engine import (  # noqa: E402
     calc_lineup_ps_passive_turn_ev,
     calc_lineup_teammate_ev,
     calc_minigame_dynamic_ev,
+    calc_raw_cap_headroom,
     calc_real_stat_gain,
     calc_shop_bond_item_ev,
     calc_shop_facility_book_p5_ev,
@@ -137,6 +139,7 @@ from ev_engine import (  # noqa: E402
     calc_stat_gain_ev,
     calc_sunday_blind_gasha_ev,
     estimate_sunday_blind_train_dist,
+    estimate_under_1200_final_prob,
     classify_shared_story_event,
     count_maxed_crit_cards,
     count_training_days_in_window,
