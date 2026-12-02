@@ -36,3 +36,12 @@ plan_summary: 一句话总结当前冲分或刷彩笔记优先级
 
 - `plan_chars` 填角色数字 ID（可在 `data/hoopgirls/characters.json` 查到，逗号分隔）。
 - 写完后提醒玩家在作战室右上角点一下「刷新」即可看到新计划。
+
+## 代码修复与 Pull Request 守则（面向外部贡献者与 AI 助手）
+
+当你受命修复本仓库的 Issue（尤其是带 `auto-report` / `from-app` 标签的客户端报错）时，请遵守：
+
+1. **运行完整单元测试验收**：提交 PR 前务必运行 `python3 -m unittest discover -s tests -p "test_*.py" -v`，确保现有单测全绿，并为修复的 Bug 补充最小可复现回归测试。
+2. **保持热更新外壳兼容（零新三方依赖优先）**：Windows 便携包采用壳肉分离（`HoopCoach.exe` 冻结 Python 3.12 + Tk + Pillow），日常修复优先仅使用 Python 标准库与现有依赖，**不要随意引入新三方包**，也不要随意修改 `packaging/release_manifest.json` 的 `runtime_version`。
+3. **跨平台与 Windows 64 位安全**：涉及 Win32 `ctypes` 调用必须显式声明 `argtypes`/`restype`（兼容 64 位句柄，防 `OverflowError`）；涉及 Tkinter 弹窗需考虑 1080p 150% 高 DPI 防截断；涉及日志/反馈上报必须保持用户名、路径与 Token 脱敏。
+4. **严禁触碰反作弊红线**：绝不添加进程内存读取、DLL 注入、资源包篡改或模拟键鼠点击逻辑。
