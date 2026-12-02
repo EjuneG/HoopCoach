@@ -61,15 +61,69 @@ def _extract_braced_block(seg: str, brace_start: int, max_len: int = 300000) -> 
     return ""
 
 
-def _extract_opening_note_scores(seg: str) -> list[int]:
-    """定位当局首个含 edu_note_list 的 [EDU_MODEL] 块，提取 note_score（避免 45KB 截断与重复计数）。"""
+def _extract_opening_notes(seg: str) -> tuple[list[int], list[int], list[int]]:
+    """
+    定位当局首个含 edu_note_list 的 [EDU_MODEL] 块，仅从 edu_note_list 子块逐本提取
+    (note_score, note_rank, superpower_star)，避免将外层 borrow_note_info 重复统计成 3 本。
+    其中 superpower_star 为该本笔记内『经理的超能力』(entry_id 314~317) 的星级之和（未携带为 0）。
+    """
     for m in re.finditer(r"\[EDU_MODEL\][^\n]*\{", seg):
         blk = _extract_braced_block(seg, m.end() - 1, max_len=300000)
-        if not blk:
+        if not blk or "note_score" not in blk:
             continue
-        if ("edu_note_list" in blk or "borrow_note_info" in blk) and "note_score" in blk:
-            return [int(x) for x in re.findall(r"note_score\s*=\s*(\d+)", blk)]
-    return []
+        if "edu_note_list" not in blk and "borrow_note_info" not in blk:
+            continue
+        scan_blk = blk
+        enl_m = re.search(r"edu_note_list\s*=\s*\{", blk)
+        if enl_m:
+            sub = _extract_braced_block(blk, enl_m.end() - 1, max_len=200000)
+            if sub and "note_score" in sub:
+                scan_blk = sub
+        scores: list[int] = []
+        ranks: list[int] = []
+        sp_stars: list[int] = []
+        note_blocks = list(re.finditer(r"note_data\s*=\s*\{", scan_blk))
+        if note_blocks:
+            for nm in note_blocks:
+                nblk = _extract_braced_block(scan_blk, nm.end() - 1, max_len=100000)
+                if not nblk:
+                    continue
+                sm = re.search(r"\bnote_score\s*=\s*(\d+)", nblk)
+                if not sm:
+                    continue
+                scores.append(int(sm.group(1)))
+                rm = re.search(r"\bnote_rank\s*=\s*(\d+)", nblk)
+                ranks.append(int(rm.group(1)) if rm else 0)
+                sp_star = sum(
+                    int(em.group(2))
+                    for em in re.finditer(
+                        r"entry_id\s*=\s*(314|315|316|317)\b\s*,\s*entry_star_id\s*=\s*(\d+)",
+                        nblk,
+                        re.S,
+                    )
+                )
+                sp_stars.append(sp_star)
+        else:
+            for sm in re.finditer(r"\bnote_score\s*=\s*(\d+)", scan_blk):
+                scores.append(int(sm.group(1)))
+                before_ctx = scan_blk[max(0, sm.start() - 160) : sm.start()]
+                rm_before = list(re.finditer(r"\bnote_rank\s*=\s*(\d+)", before_ctx))
+                if rm_before:
+                    ranks.append(int(rm_before[-1].group(1)))
+                else:
+                    after_ctx = scan_blk[sm.end() : min(len(scan_blk), sm.end() + 80)]
+                    rm_after = re.search(r"\bnote_rank\s*=\s*(\d+)", after_ctx)
+                    ranks.append(int(rm_after.group(1)) if rm_after else 0)
+                sp_stars.append(0)
+        if scores:
+            return scores, ranks, sp_stars
+    return [], [], []
+
+
+def _extract_opening_note_scores(seg: str) -> list[int]:
+    """兼容旧接口：提取开局携带笔记分数列表。"""
+    scores, _, _ = _extract_opening_notes(seg)
+    return scores
 
 
 def _extract_note_superpower_stats(seg: str) -> dict:
@@ -419,6 +473,8 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
     train_actual_stat_est_sum = 0.0
     train_luck_turns = 0
     train_fail_count = 0
+    train_bingo_count = 0
+    train_coop_turns = 0
     train_dist = Counter()
     weekday_train_dist = Counter()
     weekday_timeline = []
@@ -438,7 +494,13 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
         # 并做上限截断，避免因隐藏固定加点在日志中不可见导致系统性偏负）
         expected_bonus_pct = round(float(chosen.get("expected_bonus_pct", 100.0)), 1) if (chosen and 1 <= c_idx <= 6) else 0.0
         actual_bonus_pct = t.get("actual_bonus_pct")
+        actual_bingo_multi = t.get("actual_bingo_multi")
+        is_bingo = t.get("is_bingo")
         train_failed = bool(t.get("train_failed", False))
+        if 1 <= c_idx <= 6 and not train_failed and is_bingo is not None:
+            train_coop_turns += 1
+            if is_bingo:
+                train_bingo_count += 1
         expected_stat_gain = 0.0
         actual_stat_gain_est = None
         stat_luck_diff = None
@@ -507,6 +569,8 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
             "expected_stat_gain": expected_stat_gain,
             "expected_bonus_pct": expected_bonus_pct,
             "actual_bonus_pct": actual_bonus_pct,
+            "actual_bingo_multi": actual_bingo_multi,
+            "is_bingo": is_bingo,
             "actual_stat_gain_est": actual_stat_gain_est,
             "stat_luck_diff": stat_luck_diff,
             "train_failed": train_failed,
@@ -608,7 +672,7 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
     slot_results = _extract_slot_machine_results(seg, lc)
     slot_success_count = sum(1 for x in slot_results if x.get("reward_result") is True)
     slot_fail_count = sum(1 for x in slot_results if x.get("reward_result") is False)
-    note_scores = _extract_opening_note_scores(seg)
+    note_scores, note_ranks, note_sp_stars = _extract_opening_notes(seg)
     note_superpower = _extract_note_superpower_stats(seg)
     started_at, ended_at = _extract_run_timestamps(seg)
     lineup_str = lc.format_lineup_summary(final_st) or "未知阵容"
@@ -689,6 +753,9 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
         "train_luck_diff": round(train_actual_stat_est_sum - train_expected_stat_sum, 1),
         "train_fail_count": train_fail_count,
         "train_luck_turns": train_luck_turns,
+        "train_bingo_count": train_bingo_count,
+        "train_coop_turns": train_coop_turns,
+        "train_bingo_pct": round(train_bingo_count / train_coop_turns * 100, 1) if train_coop_turns > 0 else 0.0,
         "weekend_count": len(wk_turns),
         "weekend_match_pct": round(wk_match / max(1, len(wk_turns)) * 100, 1),
         "building_dist": {str(k): v for k, v in bldg_dist.items()},
@@ -703,6 +770,8 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
         "note_egg_picked_count": note_egg_picked_count,
         "note_egg_rounds": note_egg_rounds,
         "note_scores": note_scores[:3],
+        "note_ranks": note_ranks[:3],
+        "note_superpower_stars": note_sp_stars[:3],
         "note_superpower_carry_stars": note_superpower["carry_stars"],
         "note_superpower_carry_count": note_superpower["carry_count"],
         "note_superpower_trigger_stars": note_superpower["trigger_stars"],
@@ -724,7 +793,7 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
     return {"summary": summary, "detail": detail}
 
 
-MANIFEST_SCHEMA_VERSION = 9
+MANIFEST_SCHEMA_VERSION = 12
 
 
 def parse_run_timestamp_tuple(ts: str) -> tuple[int, int, int, int, int, int] | None:

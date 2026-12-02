@@ -154,10 +154,14 @@ def parse_state_and_turns_from_text(text: str, return_final_state: bool = False)
                     continue
                 code_m = re.search(r"\bcode\s*=\s*(-?\d+)", tok)
                 bonus_m = re.search(r"\btotal_bonus\s*=\s*(\d+)", tok)
+                multi_m = re.search(r"\bmulti\s*=\s*(\d+)", tok)
                 code_val = int(code_m.group(1)) if code_m else 0
                 bonus_val = int(bonus_m.group(1)) if bonus_m else 100
+                multi_val = int(multi_m.group(1)) if multi_m else None
                 turns[-1]["train_failed"] = (code_val != 0)
                 turns[-1]["actual_bonus_pct"] = 0 if code_val != 0 else bonus_val
+                turns[-1]["actual_bingo_multi"] = None if code_val != 0 else multi_val
+                turns[-1]["is_bingo"] = None if (code_val != 0 or multi_val is None) else (multi_val > 100)
             continue
         if tok.startswith("[EDU_MODEL]_LoadStory:"):
             sm = re.search(r"\[EDU_MODEL\]_LoadStory:\s+(\d+)\s+([^\s\t\r\n]+)", tok)
