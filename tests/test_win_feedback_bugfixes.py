@@ -823,6 +823,184 @@ class TestReportedBugfixes(unittest.TestCase):
         self.assertIn("投射", by_rx.get(round(float(m_opts["2"]["rx"]), 4), ""))
         self.assertIn("防守", by_rx.get(round(float(m_opts["3"]["rx"]), 4), ""))
 
+    def test_issue14_hud_controller_base_set_hud_config_in_initactor_without_attr_error(self):
+        """Issue #14 回归：WindowsFloatingHUD 停在 initactor 时触发 set_hud_config 不得缺 _last_note_scan_badge。"""
+        import hud_controller_base
+
+        class _MinimalWinLikeHUD(hud_controller_base.HUDControllerBase):
+            def __init__(self):
+                self._init_controller_base(
+                    hud_config={"diegetic_mode": True, "recommendations": {"note": True}},
+                    note_markup_fn=lambda adv, scan_status_line="": f"NOTE:{adv['character']['short_name']}|{scan_status_line}",
+                )
+                self.headers = []
+                self.markups = []
+
+            def _update_header(self, header_markup: str) -> None:
+                self.headers.append(header_markup)
+
+            def set_markup(self, markup_str: str, **kwargs) -> None:
+                self.markups.append(markup_str)
+
+            def hide_all_badges(self) -> None:
+                pass
+
+            def _apply_current_markup(self, sync_badges=None) -> None:
+                pass
+
+            def sync_position_and_raise(self, force: bool = False, sync_badges=None):
+                pass
+
+        hud = _MinimalWinLikeHUD()
+        self.assertEqual(hud._last_note_scan_badge, "")
+        self.assertEqual(hud._last_note_scan_status, "")
+
+        adv = {
+            "character": {"id": 1022, "short_name": "测试球员", "best_pos": "SG"},
+            "borrow_combos": [],
+            "pure_own_combos": [],
+            "equip_icon_items": [],
+        }
+        hud._active_view_mode = "initactor"
+        hud.render_note_selection(adv, scan_badge="跟拍就绪", scan_status_line="已收录12张")
+        self.assertEqual(hud._last_note_scan_badge, "跟拍就绪")
+        self.assertEqual(hud._last_note_scan_status, "已收录12张")
+
+        # 模拟外部修改 hud_config.json 触发 set_hud_config 热同步（不应抛 AttributeError）
+        hud.set_hud_config({"diegetic_mode": True, "recommendations": {"note": True}})
+        self.assertGreaterEqual(len(hud.headers), 2)
+        self.assertIn("跟拍就绪", hud.headers[-1])
+        self.assertIn("已收录12张", hud.markups[-1])
+
+    def test_issue14_screen_capture_win32_64bit_handles_safe_and_fallback(self):
+        """Issue #14 runtime_error 回归：64 位 GDI 句柄不得炸 OverflowError 穿透 capture_game_frame，且清理不漏。"""
+        import ctypes
+        import types
+        import screen_capture
+
+        cleaned = {"select": 0, "del_obj": 0, "del_dc": 0, "rel_dc": 0}
+
+        class _FakeRect(ctypes.Structure):
+            _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long), ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+        class _FakePoint(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+        class _FakeUser32:
+            def GetWindowRect(self, _hwnd, ref):
+                ref._obj.right, ref._obj.bottom = 1280, 720
+                return 1
+
+            def GetClientRect(self, _hwnd, ref):
+                ref._obj.right, ref._obj.bottom = 1280, 720
+                return 1
+
+            def ClientToScreen(self, _hwnd, ref):
+                ref._obj.x, ref._obj.y = 0, 0
+                return 1
+
+            def GetWindowDC(self, _hwnd):
+                return 0xFFFFFFFF92011234
+
+            def PrintWindow(self, _hwnd, _dc, _flag):
+                raise ctypes.ArgumentError("argument 2: OverflowError: int too long to convert")
+
+            def ReleaseDC(self, _hwnd, _dc):
+                cleaned["rel_dc"] += 1
+                return 1
+
+        class _FakeGdi32:
+            def CreateCompatibleDC(self, _dc):
+                return 0xFFFFFFFF88001122
+
+            def CreateCompatibleBitmap(self, _dc, _w, _h):
+                return 0xFFFFFFFF77003344
+
+            def SelectObject(self, _dc, _obj):
+                cleaned["select"] += 1
+                return 0xFFFFFFFF66005566
+
+            def DeleteObject(self, _obj):
+                cleaned["del_obj"] += 1
+                return 1
+
+            def DeleteDC(self, _dc):
+                cleaned["del_dc"] += 1
+                return 1
+
+        fake_windll = types.SimpleNamespace(user32=_FakeUser32(), gdi32=_FakeGdi32())
+        fake_wintypes = types.SimpleNamespace(
+            RECT=_FakeRect,
+            POINT=_FakePoint,
+            DWORD=ctypes.c_ulong,
+            LONG=ctypes.c_long,
+            WORD=ctypes.c_ushort,
+        )
+
+        # 1) PrintWindow 内部报错必须被吞掉返回 None，同时完整释放 GDI 句柄
+        with patch.object(screen_capture, "IS_WINDOWS", True), \
+             patch.object(ctypes, "windll", fake_windll, create=True), \
+             patch.object(ctypes, "wintypes", fake_wintypes, create=True):
+            res = screen_capture._capture_windows_hwnd_printwindow(0x1234)
+            self.assertIsNone(res)
+            self.assertEqual(cleaned, {"select": 2, "del_obj": 1, "del_dc": 1, "rel_dc": 1})
+
+            # 2) capture_game_frame 应顺利回退到 _capture_windows_hwnd_imagegrab 而非抛异常
+            sentinel_img = screen_capture.Image.new("RGB", (640, 360), (80, 90, 100)) if screen_capture.Image else None
+            with patch.object(screen_capture, "_capture_windows_hwnd_imagegrab", return_value=sentinel_img) as m_fb:
+                out = screen_capture.capture_game_frame(hwnd=0x1234)
+                if sentinel_img is not None:
+                    self.assertIsNotNone(out)
+                    m_fb.assert_called_once()
+
+    def test_issue14_feedback_dialog_high_dpi_geometry_and_bottom_pinned(self):
+        """Issue #14 fbtoy 回归：高 DPI（4K 1.5x / 1080p 1.5x / 矮屏）弹窗尺寸自适应且底部提交栏优先固定。"""
+        import inspect
+        import issue_reporter
+
+        # 1. 4K @ 1.5x（fbtoy 实机环境：3840x2160 @ 1.5x）应按 DPI 放大，不再被写死 580x690 挤掉按钮
+        w4k, h4k, mw4k, mh4k = issue_reporter.compute_feedback_dialog_geometry(
+            1.5, 3840, 2100, has_auto_banner=True
+        )
+        self.assertGreater(w4k, 700)
+        self.assertGreater(h4k, 900)
+        self.assertLessEqual(mw4k, w4k)
+        self.assertLessEqual(mh4k, h4k)
+
+        # 2. 1080p @ 1.5x 与 768p 矮屏均严格限幅在屏幕可用工作区内
+        w1080, h1080, _, _ = issue_reporter.compute_feedback_dialog_geometry(
+            1.5, 1920, 1032, has_auto_banner=True
+        )
+        self.assertLessEqual(w1080, 1920 - 40)
+        self.assertLessEqual(h1080, 1032 - 48)
+
+        w768, h768, mw768, mh768 = issue_reporter.compute_feedback_dialog_geometry(
+            1.25, 1366, 720, has_auto_banner=True
+        )
+        self.assertLessEqual(h768, 720 - 48)
+        self.assertLessEqual(mh768, h768)
+        self.assertLessEqual(mw768, w768)
+
+        # 3. 布局顺序守卫：底部固定栏 footer_wrap 必须在中间表单 body_wrap 之前 pack(side="bottom")
+        src = inspect.getsource(issue_reporter.open_feedback_dialog)
+        idx_footer = src.index('footer_wrap.pack(side="bottom"')
+        idx_body = src.index('body_wrap.pack(side="top", fill="both", expand=True')
+        self.assertLess(idx_footer, idx_body, "底部按钮栏必须早于中间可伸缩表单 pack(side='bottom')")
+
+    def test_issue14_sanitize_text_redacts_custom_app_dir(self):
+        """脱敏增强：非 Users 盘自定义路径（如 E:\\dev\\HoopCoach\\HoopCoach）同步脱敏为 <APP_DIR>。"""
+        import issue_reporter
+        import platform_compat as pc
+
+        with patch.object(pc, "BASE_DIR", r"E:\dev\HoopCoach\HoopCoach"), \
+             patch.object(pc, "IS_WINDOWS", True):
+            raw = 'File "e:\\dev\\HoopCoach\\HoopCoach\\src\\win_launcher.py", line 3126'
+            cleaned = issue_reporter.sanitize_text(raw)
+            self.assertNotIn("E:\\dev", cleaned)
+            self.assertNotIn("e:\\dev", cleaned)
+            self.assertIn("<APP_DIR>", cleaned)
+            self.assertIn("win_launcher.py", cleaned)
+
 
 if __name__ == "__main__":
     unittest.main()

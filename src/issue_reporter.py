@@ -124,6 +124,23 @@ def sanitize_text(text: str) -> str:
         return ""
     out = str(text)
 
+    # 0. 优先脱敏程序安装目录（避免非 Users 盘符下的自定义路径如 E:\dev\HoopCoach 暴露）
+    try:
+        raw_base = str(getattr(pc, "BASE_DIR", "") or "").strip()
+        if raw_base:
+            if re.match(r"^[A-Za-z]:[\\/]", raw_base):
+                base_dir = raw_base.rstrip("\\/")
+            else:
+                base_dir = os.path.abspath(raw_base).rstrip("\\/")
+            if len(base_dir) >= 4 and base_dir not in ("/", "~", "\\"):
+                base_variants = {base_dir, base_dir.replace("\\", "/"), base_dir.replace("/", "\\")}
+                flags = re.IGNORECASE if (pc.IS_WINDOWS or re.match(r"^[A-Za-z]:[\\/]", base_dir)) else 0
+                for bpath in sorted(base_variants, key=len, reverse=True):
+                    if len(bpath) >= 4:
+                        out = re.sub(re.escape(bpath), "<APP_DIR>", out, flags=flags)
+    except Exception:
+        pass
+
     # 1. 优先脱敏当前系统家目录绝对路径
     try:
         home_dir = os.path.expanduser("~")
@@ -779,6 +796,76 @@ def reveal_file_in_explorer(file_path: str) -> None:
         pass
 
 
+def compute_feedback_dialog_geometry(
+    dpi_scale: float,
+    avail_w: int,
+    avail_h: int,
+    *,
+    has_auto_banner: bool = False,
+) -> tuple[int, int, int, int]:
+    """
+    按当前 DPI 缩放比与屏幕可用工作区计算反馈弹窗的 `(init_w, init_h, min_w, min_h)`：
+    - 1.0x 下保持 580x680（自动报错横幅 580x730）的清爽尺寸；
+    - 1.5x/2.0x 高 DPI 下同步放大物理像素尺寸，同时严格限幅在屏幕可用工作区内，
+      避免按钮栏在 4K 150% 或 1080p 150% 屏幕上被裁切。
+    """
+    dpi = max(1.0, min(3.0, float(dpi_scale or 1.0)))
+    aw = max(480, int(avail_w or 1280))
+    ah = max(480, int(avail_h or 800))
+
+    scale_w = 1.0 + (dpi - 1.0) * 0.62
+    scale_h = 1.0 + (dpi - 1.0) * 0.72
+
+    base_w = 580
+    base_h = 735 if has_auto_banner else 685
+    max_w = max(460, aw - 40)
+    max_h = max(460, ah - 48)
+
+    init_w = min(int(round(base_w * scale_w)), max_w)
+    init_h = min(int(round(base_h * scale_h)), max_h)
+    min_w = min(int(round(500 * scale_w)), init_w)
+    min_h = min(int(round(460 * scale_h)), init_h)
+    return init_w, init_h, min_w, min_h
+
+
+def _detect_tk_dpi_and_work_area(win) -> tuple[float, int, int]:
+    """读取当前 Tk 缩放比与除去任务栏后的屏幕可用工作区宽高（物理像素）。"""
+    dpi_scale = 1.0
+    try:
+        tk_scaling = float(win.tk.call("tk", "scaling") or (96.0 / 72.0))
+        dpi_scale = max(1.0, min(3.0, tk_scaling / (96.0 / 72.0)))
+    except Exception:
+        dpi_scale = 1.0
+
+    avail_w = 1440
+    avail_h = 900
+    try:
+        avail_w = int(win.winfo_screenwidth() or 1440)
+        avail_h = int(win.winfo_screenheight() or 900)
+    except Exception:
+        pass
+
+    if pc.IS_WINDOWS:
+        try:
+            class _WinRect(ctypes.Structure):
+                _fields_ = [
+                    ("left", ctypes.c_long),
+                    ("top", ctypes.c_long),
+                    ("right", ctypes.c_long),
+                    ("bottom", ctypes.c_long),
+                ]
+
+            rect = _WinRect()
+            if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
+                rw = int(rect.right - rect.left)
+                rh = int(rect.bottom - rect.top)
+                if rw >= 480 and rh >= 420:
+                    avail_w, avail_h = rw, rh
+        except Exception:
+            pass
+    return dpi_scale, avail_w, avail_h
+
+
 def open_feedback_dialog(
     parent,
     get_context_fn: Optional[Callable[[], dict]] = None,
@@ -790,7 +877,7 @@ def open_feedback_dialog(
     auto_error_banner: str = "",
     show_mute_session_cb: Optional[Callable[[bool], None]] = None,
 ):
-    """打开「反馈 Bug / 提建议 / 自动报错」快捷弹窗（亮色校园篮球番主题，支持 Worker 免登直投 + 现场包）。"""
+    """打开「反馈 Bug / 提建议 / 自动报错」快捷弹窗（亮色校园篮球番主题，高 DPI 自适应 + 底栏常驻 + 按需滚动）。"""
     if tk is None:
         raise RuntimeError("当前环境缺少 tkinter")
 
@@ -824,8 +911,17 @@ def open_feedback_dialog(
 
     dlg = tk.Toplevel(parent)
     dlg.title("程序异常一键上报 — HoopCoach" if auto_error_banner else "反馈 Bug / 提改进建议 — HoopCoach")
-    dlg.geometry("580x690" if auto_error_banner else "580x655")
-    dlg.minsize(520, 580)
+    dpi_scale, avail_w, avail_h = _detect_tk_dpi_and_work_area(dlg)
+    init_w, init_h, min_w, min_h = compute_feedback_dialog_geometry(
+        dpi_scale,
+        avail_w,
+        avail_h,
+        has_auto_banner=bool(auto_error_banner),
+    )
+    pos_x = max(16, (avail_w - init_w) // 2)
+    pos_y = max(16, (avail_h - init_h) // 2)
+    dlg.geometry(f"{init_w}x{init_h}+{pos_x}+{pos_y}")
+    dlg.minsize(min_w, min_h)
     dlg.configure(bg=C_BG)
     dlg.transient(parent)
     try:
@@ -852,10 +948,11 @@ def open_feedback_dialog(
     )
     exported_zip = [""]
     submitting = [False]
+    wrap_targets: list[tuple[object, int]] = []
 
-    # 顶栏
+    # 1. 顶栏（固定在顶部）
     hdr = tk.Frame(dlg, bg=C_BG)
-    hdr.pack(fill="x", padx=16, pady=(14, 8))
+    hdr.pack(side="top", fill="x", padx=16, pady=(14, 8))
     tk.Label(
         hdr,
         text="程序异常一键上报" if auto_error_banner else "反馈 Bug / 提改进建议",
@@ -883,8 +980,8 @@ def open_feedback_dialog(
             padx=10,
             pady=7,
         )
-        banner.pack(fill="x", padx=16, pady=(0, 8))
-        tk.Label(
+        banner.pack(side="top", fill="x", padx=16, pady=(0, 8))
+        lbl_banner = tk.Label(
             banner,
             text=sanitize_text(auto_error_banner),
             bg=C_ERR_BG,
@@ -892,12 +989,72 @@ def open_feedback_dialog(
             font=("Microsoft YaHei UI", 8, "bold"),
             anchor="w",
             justify="left",
-            wraplength=520,
-        ).pack(fill="x")
+            wraplength=max(360, init_w - 60),
+        )
+        lbl_banner.pack(fill="x")
+        wrap_targets.append((lbl_banner, 60))
 
-    # 卡片主体
-    card = tk.Frame(dlg, bg=C_CARD, highlightbackground=C_BORDER, highlightthickness=1)
-    card.pack(fill="both", expand=True, padx=16, pady=(0, 10))
+    # 2. 底部固定栏（必须在中间表单之前 pack(side="bottom")，确保任何 DPI/屏幕高度下提交按钮永不被挤出）
+    footer_wrap = tk.Frame(dlg, bg=C_BG)
+    footer_wrap.pack(side="bottom", fill="x", padx=16, pady=(6, 12))
+
+    lbl_status = tk.Label(
+        footer_wrap,
+        textvariable=var_status,
+        bg=C_BG,
+        fg=C_MUTED,
+        font=("Microsoft YaHei UI", 8),
+        anchor="w",
+        justify="left",
+        wraplength=max(360, init_w - 40),
+    )
+    lbl_status.pack(side="bottom", fill="x", pady=(6, 0))
+    wrap_targets.append((lbl_status, 40))
+
+    btn_bar = tk.Frame(footer_wrap, bg=C_BG)
+    btn_bar.pack(side="bottom", fill="x")
+
+    # 3. 中间表单区（Canvas + 按需滚动条，高 DPI 或矮屏时可平滑滚动）
+    body_wrap = tk.Frame(dlg, bg=C_BG)
+    body_wrap.pack(side="top", fill="both", expand=True, padx=16, pady=(0, 4))
+
+    scroll_canvas = tk.Canvas(body_wrap, bg=C_BG, bd=0, highlightthickness=0)
+    v_scroll = tk.Scrollbar(body_wrap, orient="vertical", command=scroll_canvas.yview)
+    scroll_canvas.configure(yscrollcommand=v_scroll.set)
+    scroll_canvas.pack(side="left", fill="both", expand=True)
+
+    card = tk.Frame(scroll_canvas, bg=C_CARD, highlightbackground=C_BORDER, highlightthickness=1)
+    card_win_id = scroll_canvas.create_window((0, 0), window=card, anchor="nw")
+    scroll_shown = [False]
+
+    def _sync_scroll_layout(_event=None) -> None:
+        try:
+            cw = max(320, scroll_canvas.winfo_width())
+            ch = max(120, scroll_canvas.winfo_height())
+            req_h = card.winfo_reqheight()
+            need_scroll = req_h > (ch + 2)
+            if need_scroll and not scroll_shown[0]:
+                v_scroll.pack(side="right", fill="y", padx=(4, 0))
+                scroll_shown[0] = True
+                cw = max(320, scroll_canvas.winfo_width())
+            elif not need_scroll and scroll_shown[0]:
+                v_scroll.pack_forget()
+                scroll_shown[0] = False
+                scroll_canvas.yview_moveto(0.0)
+                cw = max(320, scroll_canvas.winfo_width())
+            scroll_canvas.itemconfigure(card_win_id, width=cw, height=max(ch, req_h))
+            scroll_canvas.configure(scrollregion=(0, 0, cw, max(ch, req_h)))
+            dlg_w = max(420, dlg.winfo_width() or init_w)
+            for widget, pad in wrap_targets:
+                try:
+                    widget.configure(wraplength=max(260, dlg_w - pad))
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    card.bind("<Configure>", _sync_scroll_layout)
+    scroll_canvas.bind("<Configure>", _sync_scroll_layout)
 
     # 1. 反馈类型（2×2 整齐网格）
     tk.Label(
@@ -1001,7 +1158,7 @@ def open_feedback_dialog(
     ent_note.pack(fill="x", padx=12, pady=(0, 8), ipady=4)
 
     # 5. 现场诊断信息选项
-    tk.Checkbutton(
+    chk_diag = tk.Checkbutton(
         card,
         text="附带自动脱敏的环境信息、内存状态快照与本局精简日志（不含本机路径或账号）",
         variable=var_include_diag,
@@ -1012,9 +1169,13 @@ def open_feedback_dialog(
         activeforeground=C_BLUE,
         font=("Microsoft YaHei UI", 8),
         anchor="w",
-    ).pack(fill="x", padx=10, pady=(0, 2))
+        justify="left",
+        wraplength=max(320, init_w - 86),
+    )
+    chk_diag.pack(fill="x", padx=10, pady=(0, 2))
+    wrap_targets.append((chk_diag, 86))
 
-    tk.Checkbutton(
+    chk_shot = tk.Checkbutton(
         card,
         text="导出本地现场包时顺带截取当前游戏窗口画面（仅保存在本机 zip，不自动上传）",
         variable=var_include_shot,
@@ -1025,10 +1186,14 @@ def open_feedback_dialog(
         activeforeground=C_BLUE,
         font=("Microsoft YaHei UI", 8),
         anchor="w",
-    ).pack(fill="x", padx=10, pady=(0, 4))
+        justify="left",
+        wraplength=max(320, init_w - 86),
+    )
+    chk_shot.pack(fill="x", padx=10, pady=(0, 4))
+    wrap_targets.append((chk_shot, 86))
 
     if callable(show_mute_session_cb):
-        tk.Checkbutton(
+        chk_mute = tk.Checkbutton(
             card,
             text="本次运行不再自动弹出异常提示（仍可在控制台红条手动上报）",
             variable=var_mute_session,
@@ -1040,7 +1205,11 @@ def open_feedback_dialog(
             activeforeground=C_ERR_FG,
             font=("Microsoft YaHei UI", 8, "bold"),
             anchor="w",
-        ).pack(fill="x", padx=10, pady=(0, 4))
+            justify="left",
+            wraplength=max(320, init_w - 86),
+        )
+        chk_mute.pack(fill="x", padx=10, pady=(0, 4))
+        wrap_targets.append((chk_mute, 86))
 
     env_preview = (
         f"版本 {diag_info['version']} · {diag_info['os']} · 屏幕 {diag_info['screen_resolution']} "
@@ -1048,7 +1217,7 @@ def open_feedback_dialog(
         f"HUD {'贴身角标' if diag_info['hud_mode'] == 'diegetic_badges' else '紧凑浮窗'} · "
         f"场景 {diag_info['active_view_mode']} (第{diag_info['round']}训/R{diag_info['exp_round']})"
     )
-    tk.Label(
+    lbl_env = tk.Label(
         card,
         text=env_preview,
         bg=C_WELL,
@@ -1056,10 +1225,30 @@ def open_feedback_dialog(
         font=("Microsoft YaHei UI", 8),
         anchor="w",
         justify="left",
-        wraplength=520,
+        wraplength=max(320, init_w - 76),
         padx=8,
         pady=6,
-    ).pack(fill="x", padx=12, pady=(2, 10))
+    )
+    lbl_env.pack(fill="x", padx=12, pady=(2, 10))
+    wrap_targets.append((lbl_env, 76))
+
+    def _on_mousewheel(event) -> None:
+        if not scroll_shown[0]:
+            return
+        if getattr(event, "widget", None) is txt_desc:
+            return
+        delta = getattr(event, "delta", 0)
+        if delta:
+            step = -1 if delta > 0 else 1
+            scroll_canvas.yview_scroll(step, "units")
+        elif getattr(event, "num", None) == 4:
+            scroll_canvas.yview_scroll(-1, "units")
+        elif getattr(event, "num", None) == 5:
+            scroll_canvas.yview_scroll(1, "units")
+
+    dlg.bind("<MouseWheel>", _on_mousewheel)
+    dlg.bind("<Button-4>", _on_mousewheel)
+    dlg.bind("<Button-5>", _on_mousewheel)
 
     def _copy_to_clipboard(text: str) -> None:
         try:
@@ -1199,9 +1388,7 @@ def open_feedback_dialog(
             ):
                 _fallback_open_github()
 
-    # 底部按钮栏
-    btn_bar = tk.Frame(dlg, bg=C_BG)
-    btn_bar.pack(fill="x", padx=16, pady=(0, 6))
+    # 填充已固定在底部的按钮栏
     tk.Button(
         btn_bar,
         text="📦 导出完整现场包",
@@ -1252,15 +1439,5 @@ def open_feedback_dialog(
     )
     btn_submit.pack(side="right", fill="x", expand=True)
 
-    tk.Label(
-        dlg,
-        textvariable=var_status,
-        bg=C_BG,
-        fg=C_MUTED,
-        font=("Microsoft YaHei UI", 8),
-        anchor="w",
-        justify="left",
-        wraplength=540,
-    ).pack(fill="x", padx=16, pady=(0, 12))
-
+    dlg.after(30, _sync_scroll_layout)
     return dlg

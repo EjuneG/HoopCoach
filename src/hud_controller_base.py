@@ -81,6 +81,8 @@ class HUDControllerBase:
         self._last_story_adv: Optional[dict] = None
         self._last_skill_evals: Optional[list] = None
         self._last_note_adv: Optional[dict] = None
+        self._last_note_scan_badge: str = ""
+        self._last_note_scan_status: str = ""
 
         self._active_view_mode: str = "ready"
         self._active_badge_specs: list[dict] = []
@@ -241,8 +243,8 @@ class HUDControllerBase:
         if self._active_view_mode == "initactor" and self._last_note_adv:
             self.render_note_selection(
                 self._last_note_adv,
-                self._last_note_scan_badge,
-                self._last_note_scan_status,
+                getattr(self, "_last_note_scan_badge", ""),
+                getattr(self, "_last_note_scan_status", ""),
             )
             return
         st = state or self._last_state
@@ -852,6 +854,8 @@ class HUDControllerBase:
         scan_status_line: str = "",
     ) -> None:
         self._last_note_adv = adv
+        self._last_note_scan_badge = str(scan_badge or "")
+        self._last_note_scan_status = str(scan_status_line or "")
         if not self._on_note_selection_before_render(adv, scan_badge, scan_status_line):
             return
         c = adv["character"]

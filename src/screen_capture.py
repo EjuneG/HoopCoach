@@ -229,6 +229,72 @@ _WIN_HWND_CACHE_TTL_SEC = 3.0
 _WIN_HWND_CACHE: dict[str, object] = {"hwnd": None, "ts": 0.0}
 
 
+def _set_ctypes_sig(dll, fn_name: str, argtypes: list, restype) -> None:
+    """安全配置 Win32 ctypes 函数签名（跳过单测 mock 方法，避免 64 位句柄按 32 位 c_int 转换溢出）。"""
+    if dll is None:
+        return
+    fn = getattr(dll, fn_name, None)
+    if fn is None:
+        return
+    # 仅对真实 ctypes 函数指针设置签名（普通 Python 函数/绑定方法在单测 mock 下跳过）
+    cfunc_cls = getattr(ctypes, "_CFuncPtr", None)
+    if cfunc_cls is not None and not isinstance(fn, cfunc_cls):
+        return
+    try:
+        fn.argtypes = argtypes
+        fn.restype = restype
+    except Exception:
+        pass
+
+
+def _configure_win32_capture_apis(user32=None, gdi32=None) -> None:
+    """统一为 64 位 Windows 抓屏相关 Win32 API 补全 64 位安全签名，防止 HDC/HBITMAP 句柄 OverflowError。"""
+    if not IS_WINDOWS:
+        return
+    wt = getattr(ctypes, "wintypes", None)
+    if wt is None:
+        return
+    hwnd_t = getattr(wt, "HWND", ctypes.c_void_p)
+    hdc_t = getattr(wt, "HDC", ctypes.c_void_p)
+    hbmp_t = getattr(wt, "HBITMAP", ctypes.c_void_p)
+    hgdi_t = getattr(wt, "HGDIOBJ", ctypes.c_void_p)
+    bool_t = getattr(wt, "BOOL", ctypes.c_int)
+    uint_t = getattr(wt, "UINT", ctypes.c_uint)
+    dword_t = getattr(wt, "DWORD", ctypes.c_ulong)
+    lpwstr_t = getattr(wt, "LPWSTR", ctypes.c_wchar_p)
+    rect_t = getattr(wt, "RECT", None)
+    point_t = getattr(wt, "POINT", None)
+
+    if user32 is not None:
+        _set_ctypes_sig(user32, "IsWindow", [hwnd_t], bool_t)
+        _set_ctypes_sig(user32, "IsWindowVisible", [hwnd_t], bool_t)
+        _set_ctypes_sig(user32, "IsIconic", [hwnd_t], bool_t)
+        _set_ctypes_sig(user32, "GetWindowThreadProcessId", [hwnd_t, ctypes.POINTER(dword_t)], dword_t)
+        _set_ctypes_sig(user32, "GetWindowTextLengthW", [hwnd_t], ctypes.c_int)
+        _set_ctypes_sig(user32, "GetWindowTextW", [hwnd_t, lpwstr_t, ctypes.c_int], ctypes.c_int)
+        if rect_t is not None and isinstance(rect_t, type) and issubclass(rect_t, ctypes.Structure):
+            _set_ctypes_sig(user32, "GetWindowRect", [hwnd_t, ctypes.POINTER(rect_t)], bool_t)
+            _set_ctypes_sig(user32, "GetClientRect", [hwnd_t, ctypes.POINTER(rect_t)], bool_t)
+        if point_t is not None and isinstance(point_t, type) and issubclass(point_t, ctypes.Structure):
+            _set_ctypes_sig(user32, "ClientToScreen", [hwnd_t, ctypes.POINTER(point_t)], bool_t)
+        _set_ctypes_sig(user32, "GetWindowDC", [hwnd_t], hdc_t)
+        _set_ctypes_sig(user32, "ReleaseDC", [hwnd_t, hdc_t], ctypes.c_int)
+        _set_ctypes_sig(user32, "PrintWindow", [hwnd_t, hdc_t, uint_t], bool_t)
+
+    if gdi32 is not None:
+        _set_ctypes_sig(gdi32, "CreateCompatibleDC", [hdc_t], hdc_t)
+        _set_ctypes_sig(gdi32, "CreateCompatibleBitmap", [hdc_t, ctypes.c_int, ctypes.c_int], hbmp_t)
+        _set_ctypes_sig(gdi32, "SelectObject", [hdc_t, hgdi_t], hgdi_t)
+        _set_ctypes_sig(
+            gdi32,
+            "GetDIBits",
+            [hdc_t, hbmp_t, uint_t, uint_t, ctypes.c_void_p, ctypes.c_void_p, uint_t],
+            ctypes.c_int,
+        )
+        _set_ctypes_sig(gdi32, "DeleteObject", [hgdi_t], bool_t)
+        _set_ctypes_sig(gdi32, "DeleteDC", [hdc_t], bool_t)
+
+
 def invalidate_windows_hwnd_cache() -> None:
     """清空 Windows 游戏窗口 HWND 缓存（窗口重建/抓取失败时立即回退全系统枚举）。"""
     with _WIN_HWND_CACHE_LOCK:
@@ -263,6 +329,7 @@ def _find_windows_game_hwnd(*, use_cache: bool = True, cache_ttl_sec: float = _W
         return None
     try:
         user32 = ctypes.windll.user32
+        _configure_win32_capture_apis(user32=user32)
         now = time.monotonic()
         if use_cache and cache_ttl_sec > 0:
             with _WIN_HWND_CACHE_LOCK:
@@ -318,12 +385,13 @@ def _find_windows_game_hwnd(*, use_cache: bool = True, cache_ttl_sec: float = _W
 
 
 def _capture_windows_hwnd_printwindow(hwnd: int):
-    """使用 Win32 PrintWindow(PW_RENDERFULLCONTENT=2) 抓取客户区图像（可穿透遮挡）。"""
+    """使用 Win32 PrintWindow(PW_RENDERFULLCONTENT=2) 抓取客户区图像（可穿透遮挡，64 位句柄安全）。"""
     if not IS_WINDOWS or Image is None or not hwnd:
         return None
 
     user32 = ctypes.windll.user32
     gdi32 = ctypes.windll.gdi32
+    _configure_win32_capture_apis(user32=user32, gdi32=gdi32)
 
     class BITMAPINFOHEADER(ctypes.Structure):
         _fields_ = [
@@ -343,31 +411,38 @@ def _capture_windows_hwnd_printwindow(hwnd: int):
     class BITMAPINFO(ctypes.Structure):
         _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", ctypes.wintypes.DWORD * 3)]
 
-    wrect = ctypes.wintypes.RECT()
-    crect = ctypes.wintypes.RECT()
-    if not user32.GetWindowRect(hwnd, ctypes.byref(wrect)):
-        return None
-    if not user32.GetClientRect(hwnd, ctypes.byref(crect)):
-        return None
-    win_w = wrect.right - wrect.left
-    win_h = wrect.bottom - wrect.top
-    cli_w = crect.right - crect.left
-    cli_h = crect.bottom - crect.top
-    if win_w < 320 or win_h < 200 or cli_w < 320 or cli_h < 180:
-        return None
-
-    pt = ctypes.wintypes.POINT(0, 0)
-    user32.ClientToScreen(hwnd, ctypes.byref(pt))
-    off_x = max(0, pt.x - wrect.left)
-    off_y = max(0, pt.y - wrect.top)
-
-    hwnd_dc = user32.GetWindowDC(hwnd)
-    if not hwnd_dc:
-        return None
-    mem_dc = gdi32.CreateCompatibleDC(hwnd_dc)
-    hbmp = gdi32.CreateCompatibleBitmap(hwnd_dc, win_w, win_h)
+    hwnd_dc = None
+    mem_dc = None
+    hbmp = None
     old_obj = None
     try:
+        wrect = ctypes.wintypes.RECT()
+        crect = ctypes.wintypes.RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(wrect)):
+            return None
+        if not user32.GetClientRect(hwnd, ctypes.byref(crect)):
+            return None
+        win_w = wrect.right - wrect.left
+        win_h = wrect.bottom - wrect.top
+        cli_w = crect.right - crect.left
+        cli_h = crect.bottom - crect.top
+        if win_w < 320 or win_h < 200 or cli_w < 320 or cli_h < 180:
+            return None
+
+        pt = ctypes.wintypes.POINT(0, 0)
+        user32.ClientToScreen(hwnd, ctypes.byref(pt))
+        off_x = max(0, pt.x - wrect.left)
+        off_y = max(0, pt.y - wrect.top)
+
+        hwnd_dc = user32.GetWindowDC(hwnd)
+        if not hwnd_dc:
+            return None
+        mem_dc = gdi32.CreateCompatibleDC(hwnd_dc)
+        if not mem_dc:
+            return None
+        hbmp = gdi32.CreateCompatibleBitmap(hwnd_dc, win_w, win_h)
+        if not hbmp:
+            return None
         old_obj = gdi32.SelectObject(mem_dc, hbmp)
         # PW_RENDERFULLCONTENT = 2 (Windows 8.1+ DWM 完整内容，穿透遮挡窗口)
         ok = user32.PrintWindow(hwnd, mem_dc, 2)
@@ -398,14 +473,29 @@ def _capture_windows_hwnd_printwindow(hwnd: int):
         if _is_mostly_black(cli_img):
             return None
         return cli_img
+    except Exception:
+        return None
     finally:
-        if old_obj:
-            gdi32.SelectObject(mem_dc, old_obj)
+        if old_obj and mem_dc:
+            try:
+                gdi32.SelectObject(mem_dc, old_obj)
+            except Exception:
+                pass
         if hbmp:
-            gdi32.DeleteObject(hbmp)
+            try:
+                gdi32.DeleteObject(hbmp)
+            except Exception:
+                pass
         if mem_dc:
-            gdi32.DeleteDC(mem_dc)
-        user32.ReleaseDC(hwnd, hwnd_dc)
+            try:
+                gdi32.DeleteDC(mem_dc)
+            except Exception:
+                pass
+        if hwnd_dc:
+            try:
+                user32.ReleaseDC(hwnd, hwnd_dc)
+            except Exception:
+                pass
 
 
 def _capture_windows_hwnd_imagegrab(hwnd: int):
@@ -414,6 +504,7 @@ def _capture_windows_hwnd_imagegrab(hwnd: int):
         return None
     try:
         user32 = ctypes.windll.user32
+        _configure_win32_capture_apis(user32=user32)
         crect = ctypes.wintypes.RECT()
         if not user32.GetClientRect(hwnd, ctypes.byref(crect)):
             return None

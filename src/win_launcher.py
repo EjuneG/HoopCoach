@@ -2680,13 +2680,21 @@ class LQSNCoachDesktopApp:
         self._render_current_state(force=True)
 
     def _on_open_quickstart_legend(self) -> None:
-        """打开 1 屏清爽的「上手与角标图例」卡片窗。"""
+        """打开 1 屏清爽的「上手与角标图例」卡片窗（高 DPI 自适应 + 底栏常驻）。"""
         if tk is None:
             return
         dlg = tk.Toplevel(self.root)
         dlg.title("上手与角标图例 — HoopCoach")
-        dlg.geometry("510x475")
-        dlg.minsize(460, 420)
+        dpi = max(1.0, min(3.0, float(getattr(self, "_dpi_scale", 1.0) or 1.0)))
+        avail_w, avail_h = self._get_screen_work_area()
+        scale_w = 1.0 + (dpi - 1.0) * 0.60
+        scale_h = 1.0 + (dpi - 1.0) * 0.68
+        init_w = min(int(round(520 * scale_w)), max(440, avail_w - 40))
+        init_h = min(int(round(500 * scale_h)), max(420, avail_h - 48))
+        pos_x = max(16, (avail_w - init_w) // 2)
+        pos_y = max(16, (avail_h - init_h) // 2)
+        dlg.geometry(f"{init_w}x{init_h}+{pos_x}+{pos_y}")
+        dlg.minsize(min(int(round(460 * scale_w)), init_w), min(int(round(420 * scale_h)), init_h))
         dlg.configure(bg=THEME["bg"])
         dlg.transient(self.root)
         try:
@@ -2695,7 +2703,7 @@ class LQSNCoachDesktopApp:
             pass
 
         top = tk.Frame(dlg, bg=THEME["surface"])
-        top.pack(fill="x")
+        top.pack(side="top", fill="x")
         tk.Label(
             top,
             text="? 1 分钟上手与角标图例",
@@ -2708,8 +2716,28 @@ class LQSNCoachDesktopApp:
         ).pack(fill="x")
         tk.Frame(top, bg=THEME["ink"], height=2).pack(fill="x")
 
+        # 底部确认按钮优先固定，防止高 DPI / 小屏被正文挤出窗外
+        btn_wrap = tk.Frame(dlg, bg=THEME["bg"])
+        btn_wrap.pack(side="bottom", fill="x", pady=(6, 14))
+        tk.Button(
+            btn_wrap,
+            text="知道了",
+            command=dlg.destroy,
+            bg=THEME["primary"],
+            fg="#FFFFFF",
+            activebackground=THEME["primary_hover"],
+            activeforeground="#FFFFFF",
+            relief="flat",
+            highlightbackground=THEME["ink"],
+            highlightthickness=2,
+            font=self._font(9, bold=True),
+            padx=22,
+            pady=6,
+            cursor="hand2",
+        ).pack()
+
         body = tk.Frame(dlg, bg=THEME["bg"])
-        body.pack(fill="both", expand=True, padx=16, pady=12)
+        body.pack(side="top", fill="both", expand=True, padx=16, pady=(12, 4))
 
         sections = [
             (
@@ -2733,6 +2761,7 @@ class LQSNCoachDesktopApp:
             ),
         ]
 
+        wrap_w = max(320, init_w - 88)
         for bar_col, title_txt, desc_txt in sections:
             card = tk.Frame(
                 body,
@@ -2760,25 +2789,8 @@ class LQSNCoachDesktopApp:
                 font=self._font(8),
                 anchor="w",
                 justify="left",
-                wraplength=435,
+                wraplength=wrap_w,
             ).pack(fill="x")
-
-        tk.Button(
-            dlg,
-            text="知道了",
-            command=dlg.destroy,
-            bg=THEME["primary"],
-            fg="#FFFFFF",
-            activebackground=THEME["primary_hover"],
-            activeforeground="#FFFFFF",
-            relief="flat",
-            highlightbackground=THEME["ink"],
-            highlightthickness=2,
-            font=self._font(9, bold=True),
-            padx=22,
-            pady=6,
-            cursor="hand2",
-        ).pack(pady=(0, 14))
 
     def _on_focus_changed(self, _event=None) -> None:
         sel_stat = self.var_focus_stat.get()
