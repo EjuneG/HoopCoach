@@ -1306,9 +1306,21 @@ html, body {
 
 .metric-strip {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 10px;
   margin-top: 14px;
+}
+
+@media (max-width: 1180px) {
+  .metric-strip {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .metric-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 .metric-box {
@@ -1316,6 +1328,11 @@ html, body {
   border: var(--subcard-border);
   border-radius: 10px;
   padding: 10px 12px;
+  min-width: 0;
+}
+
+.metric-box-wide {
+  grid-column: span 2;
 }
 
 .metric-box-label {
@@ -1323,6 +1340,76 @@ html, body {
   font-weight: 700;
   color: var(--text-muted);
 }
+
+/* 表情一致五档信号条（1=超低 2=偏低 3=平均 4=偏高 5=超高） */
+.bingo-meter {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 14px;
+  margin-left: 6px;
+  vertical-align: -1px;
+}
+
+.bingo-meter i {
+  display: block;
+  width: 3px;
+  border-radius: 1.5px;
+  background: rgba(148, 163, 184, 0.24);
+}
+
+.bingo-meter i:nth-child(1) { height: 4px; }
+.bingo-meter i:nth-child(2) { height: 6.5px; }
+.bingo-meter i:nth-child(3) { height: 9px; }
+.bingo-meter i:nth-child(4) { height: 11.5px; }
+.bingo-meter i:nth-child(5) { height: 14px; }
+
+.bingo-meter.tier-5 i.on { background: #10b981; box-shadow: 0 0 4px rgba(16, 185, 129, 0.55); }
+.bingo-meter.tier-4 i.on { background: #34d399; }
+.bingo-meter.tier-3 i.on { background: #eab308; }
+.bingo-meter.tier-2 i.on { background: #f97316; }
+.bingo-meter.tier-1 i.on { background: #ef4444; }
+
+/* 携带笔记分数与纯星星品质示意 */
+.note-scores-row {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.note-score-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.note-score-sep {
+  color: var(--text-dim);
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.note-stars {
+  display: inline-flex;
+  align-items: center;
+  font-size: 13px;
+  line-height: 1;
+  letter-spacing: 0.5px;
+}
+
+.note-stars.rank-7 {
+  background: linear-gradient(90deg, #f472b6, #a78bfa, #38bdf8, #34d399, #fbbf24);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.note-stars.rank-6 { color: var(--red, #ef4444); }
+.note-stars.rank-5 { color: var(--gold-text, #f59e0b); }
+.note-stars.rank-4 { color: var(--purple, #a855f7); }
+.note-stars.rank-3 { color: var(--accent, #3b82f6); }
+.note-stars.rank-2 { color: var(--green, #22c55e); }
+.note-stars.rank-1 { color: var(--text-dim, #94a3b8); }
 
 .slot-results-grid {
   display: grid;

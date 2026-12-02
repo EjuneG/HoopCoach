@@ -414,6 +414,9 @@ class DashboardEngine:
                     "train_luck_diff": float(r.get("train_luck_diff") or 0.0),
                     "train_fail_count": int(r.get("train_fail_count") or 0),
                     "train_luck_turns": int(r.get("train_luck_turns") or 0),
+                    "train_bingo_count": int(r.get("train_bingo_count") or 0),
+                    "train_coop_turns": int(r.get("train_coop_turns") or 0),
+                    "train_bingo_pct": float(r.get("train_bingo_pct") or 0.0),
                     "weekend_count": int(r.get("weekend_count") or 0),
                     "weekend_match_pct": float(r.get("weekend_match_pct") or 0.0),
                     "store_buys": int(r.get("store_buys") or 0),
@@ -425,6 +428,8 @@ class DashboardEngine:
                     "note_egg_picked_count": int(r.get("note_egg_picked_count") or 0),
                     "note_egg_rounds": list(r.get("note_egg_rounds") or []),
                     "note_scores": list(r.get("note_scores") or []),
+                    "note_ranks": list(r.get("note_ranks") or []),
+                    "note_superpower_stars": list(r.get("note_superpower_stars") or []),
                     "note_superpower_carry_stars": r.get("note_superpower_carry_stars") if "note_superpower_carry_stars" in r else None,
                     "note_superpower_carry_count": int(r.get("note_superpower_carry_count") or 0),
                     "note_superpower_trigger_stars": r.get("note_superpower_trigger_stars") if "note_superpower_trigger_stars" in r else None,
@@ -2152,6 +2157,14 @@ class DashboardEngine:
                 merged["train_luck_diff"] = float(detail.get("train_luck_diff") or 0.0)
                 merged["train_fail_count"] = int(detail.get("train_fail_count") or 0)
                 merged["train_luck_turns"] = int(detail.get("train_luck_turns") or 0)
+            if detail.get("train_coop_turns"):
+                merged["train_bingo_count"] = int(detail.get("train_bingo_count") or 0)
+                merged["train_coop_turns"] = int(detail.get("train_coop_turns") or 0)
+                merged["train_bingo_pct"] = float(detail.get("train_bingo_pct") or 0.0)
+            if "note_ranks" in detail:
+                merged["note_ranks"] = list(detail.get("note_ranks") or [])
+            if "note_superpower_stars" in detail:
+                merged["note_superpower_stars"] = list(detail.get("note_superpower_stars") or [])
         else:
             merged["has_archive"] = False
             merged["weekday_timeline"] = []

@@ -315,7 +315,10 @@ export function renderSingleRunDetail(d) {
                   const diffCls = diffVal >= 10 ? "diff-pos" : diffVal <= -10 ? "diff-neg" : "";
                   const diffTxt = (diffVal >= 0 ? "+" : "") + Math.round(diffVal);
                   const actTxt = t.train_failed ? '<span class="diff-neg">失败</span>' : String(Math.round(Number(t.actual_stat_gain_est)));
-                  const tip = `实出倍率 ${t.actual_bonus_pct ?? "?"}% vs 期望倍率 ${t.expected_bonus_pct ?? "?"}%`;
+                  const bingoTip = t.is_bingo === true
+                    ? ` · 表情一致${t.actual_bingo_multi ? " " + (Number(t.actual_bingo_multi) / 100).toFixed(2) + "×" : ""}`
+                    : (t.is_bingo === false ? " · 表情未一致" : "");
+                  const tip = `实出倍率 ${t.actual_bonus_pct ?? "?"}% vs 期望倍率 ${t.expected_bonus_pct ?? "?"}%${bingoTip}`;
                   luckCell = `<td title="${esc(tip)}">${actTxt} / ${Math.round(Number(t.expected_stat_gain))} <span class="${diffCls}">(${diffTxt})</span></td>`;
                 } else {
                   luckCell = '<td style="color:var(--text-dim)">—</td>';
@@ -339,7 +342,72 @@ export function renderSingleRunDetail(d) {
     </details>
   ` : "";
 
-  const notesStr = (d.note_scores || []).length ? d.note_scores.join(" + ") : "—";
+  // 计算全局历史有效合训对局的表情一致率均值与标准差，用于划分五档（超高/偏高/平均/偏低/超低）
+  const bingoStats = (() => {
+    const allRuns = (state.overview && Array.isArray(state.overview.runs)) ? state.overview.runs : [];
+    const pcts = allRuns
+      .filter((r) => Number(r.train_coop_turns || 0) > 0)
+      .map((r) => Number(r.train_bingo_pct ?? (Number(r.train_bingo_count || 0) / Number(r.train_coop_turns) * 100)));
+    if (pcts.length < 3) {
+      return { avg: 55.0, std: 10.0, count: pcts.length };
+    }
+    const avg = pcts.reduce((a, b) => a + b, 0) / pcts.length;
+    const variance = pcts.reduce((a, b) => a + Math.pow(b - avg, 2), 0) / pcts.length;
+    return { avg, std: Math.sqrt(variance), count: pcts.length };
+  })();
+
+  const renderBingoMeter = (pct) => {
+    const delta = pct - bingoStats.avg;
+    const step = Math.max(4.0, Math.min(10.0, bingoStats.std * 0.55));
+    let tier = 3;
+    let label = "平均";
+    if (delta >= step * 1.5) {
+      tier = 5; label = "超高";
+    } else if (delta >= step * 0.5) {
+      tier = 4; label = "偏高";
+    } else if (delta <= -step * 1.5) {
+      tier = 1; label = "超低";
+    } else if (delta <= -step * 0.5) {
+      tier = 2; label = "偏低";
+    }
+    const bars = [1, 2, 3, 4, 5].map((i) => `<i class="${i <= tier ? "on" : ""}"></i>`).join("");
+    const diffStr = `${delta >= 0 ? "+" : ""}${delta.toFixed(1)}pp`;
+    return {
+      tier,
+      label,
+      diffStr,
+      html: `<span class="bingo-meter tier-${tier}" aria-label="${label}">${bars}</span>`,
+    };
+  };
+
+  // 携带笔记渲染：修复历史旧归档 3 项重复分数；星星数量表示经理的超能力星级（0 星不展示），星星颜色表示笔记品阶
+  const renderNotesHtml = () => {
+    let scores = Array.isArray(d.note_scores) ? d.note_scores.map((x) => Number(x)).filter((x) => x > 0) : [];
+    const ranks = Array.isArray(d.note_ranks) ? d.note_ranks.map((x) => Number(x || 0)) : [];
+    const spStars = Array.isArray(d.note_superpower_stars) ? d.note_superpower_stars.map((x) => Number(x || 0)) : [];
+    // 兼容未重建的旧归档：若无 note_ranks 且长度为 3 且存在借用重复项，去重为两本
+    if (scores.length === 3 && ranks.length === 0) {
+      if (scores[0] === scores[2]) scores = [scores[1], scores[0]];
+      else if (scores[0] === scores[1]) scores = [scores[0], scores[2]];
+      else if (scores[1] === scores[2]) scores = [scores[0], scores[1]];
+    }
+    if (!scores.length) return "—";
+    const items = scores.slice(0, 2).map((sc, idx) => {
+      const spCnt = Math.max(0, Math.min(6, Number(spStars[idx] || 0)));
+      const rk = Number(ranks[idx] || 0);
+      const colorRank = rk >= 1 ? Math.min(7, rk) : 5;
+      const starsHtml = spCnt > 0
+        ? `<span class="note-stars rank-${colorRank}" aria-label="超能力${spCnt}星">${"★".repeat(spCnt)}</span>`
+        : "";
+      return `<span class="note-score-item"><span>${sc}</span>${starsHtml}</span>`;
+    });
+    return `<span class="note-scores-row">${items.join('<span class="note-score-sep">+</span>')}</span>`;
+  };
+  const notesHtml = renderNotesHtml();
+  const hasLuckBox = Number(d.train_luck_turns || 0) > 0;
+  const hasBingoBox = Number(d.train_coop_turns || 0) > 0;
+  const totalMetricBoxes = 5 + (hasLuckBox ? 1 : 0) + (hasBingoBox ? 1 : 0);
+  const notesWideCls = (totalMetricBoxes % 4 === 3) ? " metric-box-wide" : "";
   const rec = computeRunRecords(state.overview);
   let recordBadge = "";
   if (d.run_id && d.run_id === rec.globalBestId) {
@@ -397,6 +465,23 @@ export function renderSingleRunDetail(d) {
             </div>
           `;
         })() : ""}
+        ${hasBingoBox ? (() => {
+          const bCnt = Number(d.train_bingo_count || 0);
+          const cTurns = Number(d.train_coop_turns || 0);
+          const bPct = Number(d.train_bingo_pct ?? (cTurns > 0 ? (bCnt / cTurns * 100) : 0));
+          const totalTrains = Number(d.train_count || cTurns);
+          const soloCnt = Math.max(0, totalTrains - cTurns - Number(d.train_fail_count || 0));
+          const soloTxt = soloCnt > 0 ? `，另有 ${soloCnt} 训单人无同伴` : "";
+          const meter = renderBingoMeter(bPct);
+          const avgSrc = bingoStats.count >= 3 ? `历史 ${bingoStats.count} 局均值 ${bingoStats.avg.toFixed(1)}%` : `基准均值 ${bingoStats.avg.toFixed(1)}%`;
+          const bTip = `全员表情一致 ${bCnt} 次 / 有效合训 ${cTurns} 训（总训练 ${totalTrains} 训${soloTxt}），一致率 ${bPct.toFixed(1)}% · 档位：${meter.label}（较${avgSrc} ${meter.diffStr}）`;
+          return `
+            <div class="metric-box" title="${esc(bTip)}">
+              <div class="metric-box-label">表情一致</div>
+              <div class="metric-box-val num">${bCnt}/${cTurns} <span style="font-size:12px;color:var(--text-dim)">(${bPct.toFixed(1)}%)</span>${meter.html}</div>
+            </div>
+          `;
+        })() : ""}
         <div class="metric-box">
           <div class="metric-box-label">器材 T12 / T15 满</div>
           <div class="metric-box-val num">${d.crit_maxed_by_t12} / ${d.crit_maxed_by_t15} <span style="font-size:12px;color:var(--text-dim)">(共${d.crit_equip_total})</span></div>
@@ -405,9 +490,9 @@ export function renderSingleRunDetail(d) {
           <div class="metric-box-label">商店买 / 经理转盘</div>
           <div class="metric-box-val num">${d.store_buys} / ${d.slot_machines}${(Number(d.slot_success_count || 0) + Number(d.slot_fail_count || 0)) > 0 ? ` <span style="font-size:12px;color:var(--text-dim)">(${d.slot_success_count}中${d.slot_fail_count}黑)</span>` : ""}</div>
         </div>
-        <div class="metric-box">
+        <div class="metric-box${notesWideCls}">
           <div class="metric-box-label">携带笔记总分</div>
-          <div class="metric-box-val num">${esc(notesStr)}</div>
+          <div class="metric-box-val num">${notesHtml}</div>
         </div>
       </div>
     </section>
@@ -581,6 +666,13 @@ export async function renderRunCompare(idA, idB) {
       (Number(a.train_luck_diff || 0) >= 0 ? "+" : "") + Math.round(Number(a.train_luck_diff || 0)),
       (Number(b.train_luck_diff || 0) >= 0 ? "+" : "") + Math.round(Number(b.train_luck_diff || 0)),
       Math.round(Number(b.train_luck_diff || 0) - Number(a.train_luck_diff || 0)),
+      false,
+    ]] : []),
+    ...(Number(a.train_coop_turns || 0) > 0 && Number(b.train_coop_turns || 0) > 0 ? [[
+      "表情一致",
+      `${Number(a.train_bingo_count || 0)} / ${Number(a.train_coop_turns || 0)} (${Number(a.train_bingo_pct || 0).toFixed(1)}%)`,
+      `${Number(b.train_bingo_count || 0)} / ${Number(b.train_coop_turns || 0)} (${Number(b.train_bingo_pct || 0).toFixed(1)}%)`,
+      Number(b.train_bingo_pct || 0) - Number(a.train_bingo_pct || 0),
       false,
     ]] : []),
     ["器材 T15 满级数", a.crit_maxed_by_t15, b.crit_maxed_by_t15, b.crit_maxed_by_t15 - a.crit_maxed_by_t15, false],

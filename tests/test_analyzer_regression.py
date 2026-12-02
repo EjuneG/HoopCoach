@@ -183,8 +183,8 @@ class TestAnalyzerRegression(unittest.TestCase):
         self.assertEqual(s["slot_machine_ids"], [63, 61])
         self.assertEqual(s["slot_machines"], 2)
 
-        # 2. note_scores 不受 45KB 截断且只采首块
-        self.assertEqual(s["note_scores"], [690, 606, 685])
+        # 2. note_scores 不受 45KB 截断且仅采 edu_note_list 两本（排除 borrow_note_info 重复）
+        self.assertEqual(s["note_scores"], [606, 685])
 
         # 3. equip_max_turns 消除晚记 1 训偏移，且记录 equip_max_rounds
         self.assertEqual(s["equip_max_turns"]["16001"], 3)
@@ -257,7 +257,7 @@ class TestAnalyzerRegression(unittest.TestCase):
                 self.assertEqual(run["end_log"], "01_01___01_00_00___log.txt")
                 self.assertEqual(run["train_count"], 16)
                 self.assertEqual(run["final_rank"], 9123)
-                self.assertEqual(run["note_scores"], [680, 610, 620])
+                self.assertEqual(run["note_scores"], [610, 620])
                 self.assertEqual(run["slot_machine_ids"], [62])
 
     def test_note_egg_extra_alert_in_all_situations(self):
@@ -519,6 +519,77 @@ class TestAnalyzerRegression(unittest.TestCase):
             ),
             "12-01 20:14",
         )
+
+    def test_train_bingo_stats_from_sc_train_result_end(self):
+        parts = ["request_call:    education.cs_start_education    {}"]
+        # 10 次成功合训 + 表情一致 (multi = 200)
+        for r in range(1, 11):
+            parts.append(_make_train_cmds_block(exp_round=r, round_type=1, highlight_idx=1))
+            parts.append("request_call:    education.cs_train    {cmd_idx = 1}")
+            parts.append("dispatch:    education.sc_train_result_end    {\n  cmd_idx = 1,\n  code = 0,\n  multi = 200,\n  total_bonus = 344,\n}")
+        # 3 次成功合训 + 表情未一致 (multi = 100)
+        for r in range(11, 14):
+            parts.append(_make_train_cmds_block(exp_round=r, round_type=1, highlight_idx=2))
+            parts.append("request_call:    education.cs_train    {cmd_idx = 2}")
+            parts.append("dispatch:    education.sc_train_result_end    {\n  cmd_idx = 2,\n  code = 0,\n  multi = 100,\n  total_bonus = 189,\n}")
+        # 1 次单人无同伴训练 (无 multi)
+        parts.append(_make_train_cmds_block(exp_round=14, round_type=1, highlight_idx=3))
+        parts.append("request_call:    education.cs_train    {cmd_idx = 3}")
+        parts.append("dispatch:    education.sc_train_result_end    {\n  cmd_idx = 3,\n  code = 0,\n}")
+        # 1 次训练失败 (code = 1 且带 multi，不应计入合训或一致)
+        parts.append(_make_train_cmds_block(exp_round=15, round_type=1, highlight_idx=4))
+        parts.append("request_call:    education.cs_train    {cmd_idx = 4}")
+        parts.append("dispatch:    education.sc_train_result_end    {\n  cmd_idx = 4,\n  code = 1,\n  multi = 235,\n  total_bonus = 451,\n}")
+        parts.append("dispatch:    education.sc_education_result    {\n  new_rank = 9500,\n}")
+        seg = "\n".join(parts)
+
+        item = {
+            "log": "12_02___12_00_00___log.txt",
+            "end_log": "12_02___12_00_00___log.txt",
+            "run_index": 1,
+            "seg": seg,
+        }
+        res = az.build_single_run_archive(item, seq_no=1, lc=lc, strategy=lc.load_strategy())
+        self.assertIsNotNone(res)
+        summary = res["summary"]
+        timeline = res["detail"]["weekday_timeline"]
+
+        self.assertEqual(summary["train_count"], 15)
+        self.assertEqual(summary["train_bingo_count"], 10)
+        self.assertEqual(summary["train_coop_turns"], 13)
+        self.assertEqual(summary["train_bingo_pct"], 76.9)
+        self.assertEqual(summary["train_fail_count"], 1)
+
+        self.assertEqual(timeline[0]["actual_bingo_multi"], 200)
+        self.assertIs(timeline[0]["is_bingo"], True)
+        self.assertEqual(timeline[10]["actual_bingo_multi"], 100)
+        self.assertIs(timeline[10]["is_bingo"], False)
+        self.assertIsNone(timeline[13]["actual_bingo_multi"])
+        self.assertIsNone(timeline[13]["is_bingo"])
+        self.assertIsNone(timeline[14]["actual_bingo_multi"])
+        self.assertIsNone(timeline[14]["is_bingo"])
+
+    def test_opening_notes_dedup_borrow_and_extract_ranks(self):
+        seg = (
+            "[EDU_MODEL] 更新育成数据 {\n"
+            "  borrow_note_info = {\n"
+            "    note_data = {\n"
+            "      entry = { [1] = { entry_id = 315, entry_star_id = 2 } },\n"
+            "      note_id = 991209751663513,\n"
+            "      note_rank = 7,\n"
+            "      note_score = 617,\n"
+            "    },\n"
+            "  },\n"
+            "  edu_note_list = {\n"
+            "    { note_data = { entry = { [1] = { entry_id = 314, entry_star_id = 3 } }, note_id = 981314143807747, note_rank = 7, note_score = 717 } },\n"
+            "    { note_data = { entry = { [1] = { entry_id = 10022, entry_star_id = 2 } }, note_id = 991209751663513, note_rank = 6, note_score = 617 } },\n"
+            "  },\n"
+            "}\n"
+        )
+        scores, ranks, sp_stars = az._extract_opening_notes(seg)
+        self.assertEqual(scores, [717, 617])
+        self.assertEqual(ranks, [7, 6])
+        self.assertEqual(sp_stars, [3, 0])
 
 
 if __name__ == "__main__":
