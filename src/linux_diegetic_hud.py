@@ -45,7 +45,11 @@ from coach_catalogs import (
     save_event_db,
     save_hud_config,
 )
-from edu_log_parser import apply_facility_book_purchase, parse_train_cmd_block
+from edu_log_parser import (
+    apply_facility_book_purchase,
+    extract_complete_edu_model_token,
+    parse_train_cmd_block,
+)
 from edu_state_machine import (
     compute_active_hud_view_mode,
     make_initial_state,
@@ -102,7 +106,7 @@ from note_advisor import (
     sync_note_and_actor_pool,
 )
 from platform_compat import IS_WINDOWS
-from run_replayer import collect_current_run_segments, print_weekend_advice
+from run_replayer import collect_current_run_segments, iter_startup_edu_tokens, print_weekend_advice
 from screen_capture import query_game_window_display_and_xid, query_game_window_xid
 from skill_advisor import (
     evaluate_skill_choices,
@@ -2357,12 +2361,7 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
     full_run_seg = (history_prefix + "\n" + cur_seg) if history_prefix else cur_seg
 
     last_init_cmds = None
-    for m in re.finditer(
-        r"(\[EDU_MODEL\] 更新育成数据\s*\{(?:\n.*?\n\}|[^\n]*\})|request_call:\s+education\.(?:cs_train|cs_buy_edu_item)\s*\{[^\n]*\})",
-        cur_seg,
-        re.S,
-    ):
-        tok = m.group(0)
+    for tok in iter_startup_edu_tokens(cur_seg):
         if tok.startswith("request_call:"):
             if "cs_train" in tok:
                 cm = re.search(r"cmd_idx\s*=\s*(\d+)", tok)
@@ -2933,13 +2932,8 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
                         hud.render_story_choice(state, adv)
                         ui_mode_dirty = False
 
-                em_match = (
-                    re.search(r"\[EDU_MODEL\] 更新育成数据\s*\{(?:\n.*?\n\}|[^\n]*\})\s*$", buf, re.S)
-                    if (buf and line.rstrip().endswith("}"))
-                    else None
-                )
-                if em_match:
-                    tok = em_match.group(0)
+                tok = extract_complete_edu_model_token(buf, line) if buf else None
+                if tok:
                     buf = ""
                     prev_m_tok = compute_active_hud_view_mode(state)
                     update_state_from_token(state, tok)

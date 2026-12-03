@@ -478,12 +478,56 @@ class TestSkillAdvisorV2DualMode(unittest.TestCase):
                 self.assertGreater(m[own_w]["score"], m[other_w1]["score"], f"cid={cid} mode={mode}")
                 self.assertGreater(m[own_w]["score"], m[other_w2]["score"], f"cid={cid} mode={mode}")
 
-        # 5) 「全能」标签角色（希雅 1046）不触发三原色跨色误扣
-        mx = self._eval_map(1046, [210325, 210326, 210327], skill_mode="combat")
-        self.assertEqual(mx[210325]["score"], mx[210326]["score"])
-        self.assertEqual(mx[210326]["score"], mx[210327]["score"])
-        for sid in (210325, 210326, 210327):
-            self.assertNotIn("跨色", mx[sid]["reason"])
+        # 5) 2026-12-04 90 场实机回放校准：「全能/球商」并非三色等价，由三维潜力+大招/实机出牌决定；
+        #    定位符合但属性/色卡不符时（得分手与防守者对称生效），双模式下同品质均低于稳效通用技（耐力恢复/后段稳固）。
+        #    5a) 希雅(1046 全能 C 得分手/防守者，130 场实机攻 力49.5%/技42.4%/速8.1%，防 盖帽78.1%/盯防10.7%/抢断8.9%)
+        for mode in ("combat", "score"):
+            mx_shot = self._eval_map(1046, [210007, 210325, 210418], skill_mode=mode)
+            self.assertEqual(mx_shot[210325]["rank"], 3, f"希雅截图场景 mode={mode}: 速度强势必须垫底")
+            self.assertGreater(mx_shot[210007]["score"], mx_shot[210325]["score"], f"mode={mode}")
+            self.assertGreater(mx_shot[210418]["score"], mx_shot[210325]["score"], f"mode={mode}")
+            if mode == "combat":
+                self.assertEqual(mx_shot[210325]["offense_fit"], "mismatch")
+                self.assertEqual(mx_shot[210325]["style_key"], "mismatch")
+                self.assertIn("属性不符[速度卡]", mx_shot[210325]["reason"])
+
+            mx_all = self._eval_map(
+                1046,
+                [210326, 210249, 210007, 210418, 210327, 210325, 210250, 210274, 210339, 210370, 210373],
+                skill_mode=mode,
+            )
+            # 主色力量/盖帽稳居第一梯队 > 通用金 > 跨色/非主防/非主属性
+            self.assertGreater(mx_all[210326]["score"], mx_all[210007]["score"], f"mode={mode}")
+            self.assertGreater(mx_all[210249]["score"], mx_all[210007]["score"], f"mode={mode}")
+            for bad_sid in (210325, 210327, 210250, 210274, 210339, 210370, 210373):
+                self.assertGreater(
+                    mx_all[210007]["score"],
+                    mx_all[bad_sid]["score"],
+                    f"希雅 mode={mode}: 通用金耐力恢复必须高于不契合属性的 {bad_sid}",
+                )
+
+            # 希雅白技同品质：[前期加持, 后段稳定, 速度优势] -> 速度优势垫底
+            mx_w = self._eval_map(1046, [210413, 210408, 210286], skill_mode=mode)
+            self.assertEqual(mx_w[210286]["rank"], 3, f"希雅白技 mode={mode}")
+
+        #    5b) 全能外线 PG 防守者 白神(1045，速55%/技32%/力13%) 与 全能重炮 PF 野上(1037，技72%/力20%/速8%)
+        for mode in ("combat", "score"):
+            ms_def = self._eval_map(1045, [210250, 210007, 210249, 210338, 210048], skill_mode=mode)
+            self.assertGreater(ms_def[210250]["score"], ms_def[210007]["score"], f"白神 mode={mode}")
+            for bad_sid in (210249, 210338, 210048):
+                self.assertGreater(ms_def[210007]["score"], ms_def[bad_sid]["score"], f"白神 mode={mode} sid={bad_sid}")
+            mn_off = self._eval_map(1037, [210327, 210007, 210325], skill_mode=mode)
+            self.assertGreater(mn_off[210327]["score"], mn_off[210007]["score"], f"野上 mode={mode}")
+            self.assertGreater(mn_off[210007]["score"], mn_off[210325]["score"], f"野上 mode={mode}")
+
+        #    5c) 三原色得分手通用对称：佐久间(力)/百目鬼(技)/羽田(技) 跨弱色金技均低于同品质通用金，但 score 下仍高于低品质白技
+        for cid, bad_gold, own_white in ((1020, 210325, 210287), (1013, 210325, 210288), (1011, 210326, 210288)):
+            for mode in ("combat", "score"):
+                mg = self._eval_map(cid, [210007, 210418, bad_gold], skill_mode=mode)
+                self.assertGreater(mg[210007]["score"], mg[bad_gold]["score"], f"cid={cid} mode={mode}")
+                self.assertGreater(mg[210418]["score"], mg[bad_gold]["score"], f"cid={cid} mode={mode}")
+            ms_cross = self._eval_map(cid, [bad_gold, own_white], skill_mode="score")
+            self.assertGreater(ms_cross[bad_gold]["score"], ms_cross[own_white]["score"], f"cid={cid} score 保总评")
 
         # 6) 2026-12-01 皆川(1017 技巧·纯组织) 实机截图校准：[速度强势 210325, 步步为营 210321, 前期加持 210413]
         #    combat 实战模式：本职白技 步步为营(1.32次/场) 稳压 非得分手+跨色准空转金 速度强势(~0.20次/场，标 mismatch)；

@@ -447,7 +447,8 @@ class TestV010EVCore(unittest.TestCase):
         )
         scored = lc.score_training_turn(st, [cmd_shoot, cmd_iq], self.strategy)
         self.assertEqual(scored[0]["idx"], 1, f"W6周五彩爆+希雅应胜过单经理意识: {scored}")
-        self.assertGreater(scored[0]["score"] - scored[1]["score"], 1.5)
+        # W6 金币按第 7 周双店边际校准后，70金神之庇佑机会成本高于 11.2 EV 风险，走真实风险兜底但投射仍稳胜 (>1.0 EV)
+        self.assertGreater(scored[0]["score"] - scored[1]["score"], 1.0)
 
         # 即使商店没有任何药水/神之庇佑，45体对应风险也仅 ~11 EV（非旧版虚高 -56 EV），投射依然稳稳胜出
         st_empty = lc.clone_state_snapshot(st)
@@ -1515,6 +1516,81 @@ class TestV010EVCore(unittest.TestCase):
         gasha_unseen_ev = float((wk_unseen["act_ev_map"].get((6, 17)) or {}).get("total_ev", 0.0))
         gasha_seen_ev = float((wk_seen["act_ev_map"].get((6, 17)) or {}).get("total_ev", 0.0))
         self.assertLess(abs(gasha_seen_ev - gasha_unseen_ev), 35.0, "不得对周六高 EV 彩蛋施加 -55 EV 拍脑袋硬罚")
+
+    # ------------------------------------------------------------------
+    # 30. 第 6 周双店留金校准（留钱进第 7 周挑 store_id=14/23）+ O(1) 日志块检测与倒序按需回放
+    # ------------------------------------------------------------------
+    def test_30_w6_two_store_keep_gold_and_fast_replayer(self):
+        # 1) W6 周日 260 金遇到 0.333 EV/金 便宜小件（意识秘籍/专属双维/随机饮），应留金进第 7 周两轮商店，绝不抢购
+        st_w6 = _make_base_state(exp_round=42, round_no=26, ps=95, gold=260)
+        st_w6["round_type"] = 2
+        st_w6["weekend_day"] = 2
+        st_w6["props"] = {k: 1350 for k in range(101, 107)}
+        st_w6["prop_max"] = {k: 2100 for k in range(101, 107)}
+        st_w6["gashapon_list"] = [{"idx": 1, "cfg_id": 115, "price": 120, "mates": 0}]  # 🌈防守+100
+        st_w6["store_items"] = [
+            {"id": 1101, "num": 2, "price": 60},   # 意识秘籍 (+20, 0.333)
+            {"id": 13031, "num": 2, "price": 60},  # 专属双维饮料 (+20, 0.333)
+            {"id": 1041, "num": 2, "price": 30},   # 随机属性饮 (+10, 0.333)
+        ]
+        wk_cheap = lc.evaluate_weekend_and_shop(st_w6, self.strategy)
+        self.assertEqual(
+            wk_cheap["recommended_shop_buys"],
+            [],
+            f"W6周日260金不应购买 0.333 EV/金便宜小件，应留金看第7周双店: {wk_cheap['recommended_shop_buys']}",
+        )
+        self.assertEqual(wk_cheap["hud_shop_tip"], "")
+
+        # 2) 若 W6 周日货架刷出 0.462 EV/金 的 ++ 精品大件（130金+60），在买完扭蛋仍有余金时仍应果断入手
+        st_w6_hi = lc.clone_state_snapshot(st_w6)
+        st_w6_hi["gold"] = 300
+        st_w6_hi["store_items"] = [
+            {"id": 1073, "num": 1, "price": 130},  # 防守秘籍++ (+60, 0.462)
+            {"id": 1101, "num": 2, "price": 60},   # 意识秘籍 (+20, 0.333)
+        ]
+        wk_steal = lc.evaluate_weekend_and_shop(st_w6_hi, self.strategy)
+        bought_ids = [int(b["id"]) for b in wk_steal["recommended_shop_buys"]]
+        self.assertIn(1073, bought_ids, f"W6周日刷出 0.462 EV/金 ++ 大件仍应推荐购入: {wk_steal['recommended_shop_buys']}")
+        self.assertNotIn(1101, bought_ids, f"同店 0.333 便宜小件不应顺手搭买: {wk_steal['recommended_shop_buys']}")
+
+        # 3) W6 calc_keep_gold_ev 在整数网格 [0, 900] 严格单调递增且满足离散凹性 (Δ²V <= 0)
+        vals_w6 = [lc.calc_keep_gold_ev(g, st_w6) for g in range(0, 901)]
+        for g in range(1, 900):
+            d1 = round(vals_w6[g] - vals_w6[g - 1], 6)
+            d2 = round(vals_w6[g + 1] - vals_w6[g], 6)
+            self.assertGreater(d1, 0.0)
+            self.assertLessEqual(round(d2 - d1, 6), 1e-9, f"W6 keep_gold 离散凹性违背于 g={g}: d1={d1}, d2={d2}")
+
+        # 4) O(1) extract_complete_edu_model_token 严格跳过缩进嵌套 `}`，并精准捕获多行/单行块
+        import edu_log_parser as elp
+        buf_multi = "[12-03 23:00:00][EDU_MODEL] 更新育成数据 {\n  a = {\n    b = 1\n  }\n"
+        self.assertIsNone(elp.extract_complete_edu_model_token(buf_multi, "  }\n"))
+        buf_done = buf_multi + "}\n"
+        tok_done = elp.extract_complete_edu_model_token(buf_done, "}\n")
+        self.assertIsNotNone(tok_done)
+        self.assertTrue(tok_done.startswith("[EDU_MODEL] 更新育成数据 {") and tok_done.endswith("}"))
+        line_single = "[12-03 23:00:01][EDU_MODEL] 更新育成数据 { ps = 80 }\n"
+        self.assertEqual(
+            elp.extract_complete_edu_model_token(line_single, line_single),
+            "[EDU_MODEL] 更新育成数据 { ps = 80 }",
+        )
+
+        # 5) 倒序按需回放 extract_recent_stitched_run_segments：跨日志续玩拼接准确且跳过更早无关日志
+        import tempfile
+        import run_replayer as rr
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "10_01___00_00_00___log.txt"), "w", encoding="utf-8") as f0:
+                f0.write("request_call: education.cs_start_education {}\nrequest_call: education.cs_train {cmd_idx = 1}\n")
+            with open(os.path.join(td, "12_01___00_00_00___log.txt"), "w", encoding="utf-8") as f1:
+                f1.write("request_call: education.cs_start_education {}\nrequest_call: education.cs_train {cmd_idx = 2}\n")
+            with open(os.path.join(td, "12_02___00_00_00___log.txt"), "w", encoding="utf-8") as f2:
+                f2.write("request_call: education.cs_restore_education {}\nrequest_call: education.cs_train {cmd_idx = 3}\n")
+            rec1 = rr.extract_recent_stitched_run_segments(td, need_runs=1, require_train=True)
+            self.assertEqual(len(rec1), 1)
+            self.assertEqual(rec1[0]["log"], "12_01___00_00_00___log.txt")
+            self.assertEqual(rec1[0]["end_log"], "12_02___00_00_00___log.txt")
+            self.assertIn("cmd_idx = 2", rec1[0]["seg"])
+            self.assertIn("cmd_idx = 3", rec1[0]["seg"])
 
 
 if __name__ == "__main__":

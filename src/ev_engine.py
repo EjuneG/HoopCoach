@@ -4541,17 +4541,23 @@ def calc_keep_gold_ev(rem_gold: float, state: dict, is_final_single_weekend: boo
     arch = detect_lineup_archetype(state)
     arch_gold_mult = float(arch.get("keep_gold_mult", 1.0))
     if week_no >= 6:
+        # 第 7 周（R43~R48）实机含 2 轮独立商店：前半 store_id=14 (R43~44) + 周三刷新毕业终店 store_id=23 (R45~48)；
+        # 实机多局配对双店背包边际收益（统一锚定 1 EV = 0.5 终局 Rank 原始属性标尺）：
+        # - 总 W7 金币 <= 510（R48 终动 120~150 金 + 两店高性价比 +/++ 大件 ~360 金，含 0.40~0.50 EV/金档）：边际 0.40 EV/金，
+        #   防止 W6 周日抢购 0.333~0.400 常规书，保留预算进 W7 挑两轮店里的 +/++ 大件与短板维；
+        # - 总 W7 金币 510~850（两店 0.333 常规属性书消化区）：边际 0.35 EV/金（W6 刷出 +/++ 大件或未过 1200 短板维仍可买）；
+        # - 总 W7 金币 > 850（两店趋于饱和溢出）：边际衰减至 0.22 EV/金，允许提前清仓常规属性书避免带进结算浪费。
         passive_w7 = 210.0 + sat_allow  # 下周3场比赛(3×70=210金) + R48周六补助
         extra_store_cap = 140.0 if arch.get("archetype") == "store" else 0.0
-        tier1_cap = max(0.0, 260.0 + extra_store_cap - passive_w7)  # 刚需缺口（凑够R48的120金扭蛋/街机 + 商店高优属性道具）
-        tier2_cap = max(0.0, 390.0 + extra_store_cap - passive_w7)  # 次级商店属性书消化上限
+        tier1_cap = max(0.0, 510.0 + extra_store_cap - passive_w7)
+        tier2_cap = max(0.0, 850.0 + extra_store_cap - passive_w7)
         g1 = min(g, tier1_cap)
         g2 = max(0.0, min(g, tier2_cap) - tier1_cap)
         g3 = max(0.0, g - max(tier1_cap, tier2_cap))
         m_w6 = 1.0 + (arch_gold_mult - 1.0) * 0.5
-        r1 = round(0.28 * m_w6, 2)
-        r2 = round(0.16 * m_w6, 2)
-        r3 = round(0.08 * m_w6, 2)
+        r1 = round(0.40 * m_w6, 2)
+        r2 = round(0.35 * m_w6, 2)
+        r3 = round(0.22 * m_w6, 2)
         return round(g1 * r1 + g2 * r2 + g3 * r3, 2)
     note_egg_done = is_note_egg_exhausted(state)
     if week_no == 3:
@@ -5581,28 +5587,44 @@ def _build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dic
         _dfs_pot(0, avail_gold, base_dist, 0.0, 0, 0, 0, [])
 
         ps_dist, cur_v, stat_ev_acc, cost_g, best_picks = best_state
-        picked = []
+        # 实机喝药顺序铁律：同时含 50% 赌狗怪味饮料与稳定精力药时，必先赌怪味饮料（赌中即停省钱），未中再补稳药
+        ordered_picks = sorted(
+            best_picks,
+            key=lambda pair: (0 if bool(pair[0].get("is_gamble", False)) else 1),
+        )
+        gamble_parts = []
+        safe_parts = []
         picked_items = []
-        for st_it, take_n in best_picks:
+        for st_it, take_n in ordered_picks:
             is_gamb = bool(st_it.get("is_gamble", False))
             step_max_p = int(st_it.get("max_ps", st_it["ps"]))
             step_exp_p = int(st_it["ps"])
             cnt_s = f"×{take_n}" if take_n > 1 else ""
             if is_gamb:
-                picked.append(f"{st_it['name']}{cnt_s}(🎲赌+{step_max_p*take_n}/0·均+{step_exp_p*take_n}体)")
+                gamble_parts.append(f"{st_it['name']}{cnt_s}(50%+{step_max_p*take_n}/0体)")
             else:
-                picked.append(f"{st_it['name']}{cnt_s}(+{step_exp_p*take_n}体)")
+                safe_parts.append(f"{st_it['name']}{cnt_s}(+{step_exp_p*take_n}体)")
             picked_items.append({
                 "id": st_it["id"],
                 "count": take_n,
                 "cat": "stamina",
-                "reason": f"周末回体({st_it['name']}{cnt_s})",
+                "is_gamble": is_gamb,
+                "reason": f"{'先赌回体' if is_gamb else '周末回体'}({st_it['name']}{cnt_s})",
             })
+        if gamble_parts and safe_parts:
+            pot_str = f"先赌{'+'.join(gamble_parts)}→未中补{'+'.join(safe_parts)}"
+        elif gamble_parts:
+            pot_str = "+".join(
+                f"{st_it['name']}{f'×{take_n}' if take_n > 1 else ''}(🎲50%赌+{int(st_it.get('max_ps', st_it['ps']))*take_n}/0·均+{int(st_it['ps'])*take_n}体)"
+                for st_it, take_n in ordered_picks
+            )
+        else:
+            pot_str = "+".join(safe_parts)
         exp_end_p = sum(p_k * pr for p_k, pr in ps_dist.items())
         exp_fin_p = sum(p_k * pr for p_k, pr in _shift_dist_real(ps_dist).items())
         eff_gain = max(0, int(round(exp_end_p - start_p)))
         res_pot = {
-            "str": "+".join(picked),
+            "str": pot_str,
             "ps_gain": eff_gain,
             "final_ps": int(round(exp_fin_p)),
             "cost": cost_g,
@@ -8165,12 +8187,19 @@ def _format_weekend_summary_and_badges(
                     f"🥈 外出次选(EV:{second_outing_opt['total_ev']:.0f}, -{diff_out2:.0f})：{second_outing_opt['compact']}"
                 )
 
-    # 汇总单行商店速览（不拆多行，直接标出每件道具的动态 EV 与熟练度收益标签）
+    # 汇总单行商店货架速览（供终端复盘查看当前货架余量与动态 EV；商店内 HUD 推荐统一读 recommended_shop_buys）
     shop_parts = []
     if free_items:
         shop_parts.append("🎁0金:" + "/".join(x["name"] for x in free_items))
     if stamina_items:
-        shop_parts.append("⚡" + "/".join(f"{x['name']}×{x['num']}({x['price']}金+{x['ps']}体)" for x in stamina_items[:2]))
+        st_strs = []
+        for x in stamina_items[:2]:
+            if x.get("is_gamble"):
+                ps_s = f"50%+{x.get('max_ps', x['ps'] * 2)}/0体"
+            else:
+                ps_s = f"+{x['ps']}体"
+            st_strs.append(f"{x['name']}×{x['num']}({x['price']}金{ps_s})")
+        shop_parts.append("⚡" + "/".join(st_strs))
     else:
         shop_parts.append("⚡无药")
     if value_items:
@@ -8182,7 +8211,7 @@ def _format_weekend_summary_and_badges(
             else:
                 v_strs.append(f"{x['name']}({x['price']}金)")
         shop_parts.append("🌟" + "/".join(v_strs))
-    shop_one_line = "🛒 商店: " + " | ".join(shop_parts)
+    shop_one_line = "🛒 商店货架: " + " | ".join(shop_parts)
 
     hud_free_tip = ("🎁 商店有 0金【" + " / ".join(x["name"] for x in free_items) + "】先领") if free_items else ""
     hud_shop_tip = ""
@@ -8195,7 +8224,7 @@ def _format_weekend_summary_and_badges(
     is_final_wk_tip = bool(ctx.get("is_final_single_weekend", False))
     for x in value_items[:2]:
         if x.get("cat") == "stat" and not (
-            allow_weekend_stat_buy or is_final_wk_tip or int(x.get("id", 0)) in rec_shop_ids
+            int(x.get("id", 0)) in rec_shop_ids or is_final_wk_tip
         ):
             continue
         if (

@@ -170,11 +170,25 @@ def has_education_result(text: str) -> bool:
     return bool(extract_education_result_ranks(text))
 
 
+_RE_STARTUP_ANCHOR = re.compile(
+    r"\[EDU_MODEL\] 更新育成数据\s*\{"
+    r"|request_call:\s+education\.(?:cs_train|cs_buy_edu_item)\s*\{[^\n]*\}"
+)
+
+
+def iter_startup_edu_tokens(text: str):
+    """零回溯扫描当前育成段内的 EDU_MODEL 块与训练/购店请求（替代 HUD 冷启动慢正则）。"""
+    for tok, _ in _iter_anchored_tokens(text, _RE_STARTUP_ANCHOR, allow_cr=False):
+        yield tok
+
+
 def extract_stitched_run_segments(log_dir: str = LOG_DIR) -> list[dict]:
     """
     按时间顺序扫描全部日志文件，以 cs_start_education 为新局起点，
     并将跨日志文件通过 cs_restore_education 续玩的半局自动拼接到上一局未结算的轨迹中。
     """
+    if not log_dir or not os.path.isdir(log_dir):
+        return []
     logs = sorted(glob.glob(os.path.join(log_dir, "*.txt")))
     stitched = []
 
@@ -217,6 +231,95 @@ def extract_stitched_run_segments(log_dir: str = LOG_DIR) -> list[dict]:
             })
 
     return stitched
+
+
+def extract_recent_stitched_run_segments(
+    log_dir: str = LOG_DIR,
+    need_runs: int = 1,
+    *,
+    require_train: bool = True,
+) -> list[dict]:
+    """
+    倒序按需扫描最近日志文件，仅读取凑够 `need_runs` 局（含跨日志续玩自动拼接）所需的尾部 1~N 份日志，
+    避免 `--replay-latest` 在数百 MB 历史日志目录中全量读入所有旧日志导致高内存与卡顿。
+    返回按时间升序排列的已拼接对局列表（末尾即为最新局）。
+    """
+    if not log_dir or not os.path.isdir(log_dir):
+        return []
+    logs = sorted(glob.glob(os.path.join(log_dir, "*.txt")))
+    if not logs:
+        return []
+    target_n = max(1, int(need_runs))
+
+    def _is_cont_prefix(txt_pre: str) -> bool:
+        return bool(
+            txt_pre
+            and (
+                "cs_restore_education" in txt_pre
+                or "education.cs_train" in txt_pre
+                or "education.sc_education_result" in txt_pre
+                or "new_rank" in txt_pre
+            )
+        )
+
+    collected: list[dict] = []
+    # 待向更早日志拼接的续玩后缀：tuple(suffix_text, end_log_name)
+    pending_suffix: tuple[str, str] | None = None
+
+    for lp in reversed(logs):
+        with open(lp, "r", encoding="utf-8", errors="ignore") as f:
+            txt = f.read()
+        if not txt:
+            continue
+        base_name = os.path.basename(lp)
+        starts = [m.start() for m in re.finditer(r"request_call:\s+education\.cs_start_education", txt)]
+        prefix = txt[:starts[0]] if starts else txt
+
+        file_runs: list[dict] = []
+        for i, st in enumerate(starts):
+            ed = starts[i + 1] if i + 1 < len(starts) else len(txt)
+            seg = txt[st:ed]
+            file_runs.append({
+                "log": base_name,
+                "end_log": base_name,
+                "run_index": i + 1,
+                "seg": seg,
+                "has_settled": has_education_result(seg),
+            })
+
+        if pending_suffix is not None:
+            suf_txt, suf_end_log = pending_suffix
+            if file_runs:
+                if not file_runs[-1]["has_settled"]:
+                    file_runs[-1]["seg"] += "\n" + suf_txt
+                    file_runs[-1]["end_log"] = suf_end_log
+                    if has_education_result(file_runs[-1]["seg"]):
+                        file_runs[-1]["has_settled"] = True
+                pending_suffix = None
+            else:
+                # 整份文件无新开局，把本文件作为更早的续玩中段合并后继续往回找起点
+                if _is_cont_prefix(prefix):
+                    pending_suffix = (prefix + "\n" + suf_txt, suf_end_log)
+                continue
+
+        if file_runs:
+            collected = file_runs + collected
+
+        # 若本文件开头还有跨日续玩前缀，先挂起到 pending_suffix（仅在仍需更多局时继续往回读）
+        if pending_suffix is None and _is_cont_prefix(prefix):
+            pending_suffix = (prefix, base_name)
+
+        matched_cnt = (
+            sum(1 for r in collected if "education.cs_train" in r["seg"])
+            if require_train
+            else len(collected)
+        )
+        if matched_cnt >= target_n:
+            break
+
+    if require_train:
+        return [r for r in collected if "education.cs_train" in r["seg"]]
+    return collected
 
 
 def parse_state_and_turns_from_text(text: str, return_final_state: bool = False):
@@ -712,12 +815,13 @@ def parse_run_all_from_text(text: str) -> tuple[list, dict, list, list]:
 def replay_last_run(strategy_name="training_flow", run_offset: int = 1):
     strategy = load_strategy(strategy_name)
     event_db = load_event_db()
-    stitched = [r for r in extract_stitched_run_segments(LOG_DIR) if "education.cs_train" in r["seg"]]
+    need_n = max(1, int(run_offset))
+    stitched = extract_recent_stitched_run_segments(LOG_DIR, need_runs=need_n, require_train=True)
     if not stitched:
         print("未找到包含训练记录的育成对局。")
         return
 
-    idx = max(0, len(stitched) - max(1, int(run_offset)))
+    idx = max(0, len(stitched) - need_n)
     target = stitched[idx]
     seg = target["seg"]
     log_label = (
@@ -726,9 +830,7 @@ def replay_last_run(strategy_name="training_flow", run_offset: int = 1):
         else f"{target['log']}#{target['run_index']}"
     )
 
-    turns, final_st = parse_state_and_turns_from_text(seg, return_final_state=True)
-    wk_turns = parse_weekend_turns_from_text(seg)
-    story_turns = parse_story_turns_from_text(seg)
+    turns, final_st, wk_turns, story_turns = parse_run_all_from_text(seg)
 
     res_ranks = extract_education_result_ranks(seg)
     final_rank = res_ranks[-1] if res_ranks else final_st.get("rank", 0)

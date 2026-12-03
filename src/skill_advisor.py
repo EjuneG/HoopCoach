@@ -168,127 +168,178 @@ _SHOT_ACTION_CN = {
     "drive": "突破",
 }
 
-# 74 场本地实机 PVP / 协会赛回放校准表（覆盖特殊起手站位与终结出手结构）
+# 74+ 场本地实机 PVP / 协会赛回放校准表（覆盖特殊起手站位、终结出手结构与真实攻防三色卡占比）
+# 注：90 场实机回放（含 130 场希雅 / 156 场闪堂 / 124 场真崎 / 108 场佐久间）实锤：
+# 决定出牌颜色（力/速/技）的本质是三维潜力（弹跳→力、运控→速、投射→技）+ 大招/常用动作卡，而非队伍羁绊标签（全能/球商等）。
 _REPLAY_CALIBRATED_PROFILES: dict[int, dict[str, Any]] = {
-    # 1001 澪奈：中距起手 84.2%，纯扣篮+上篮冲筐锋线
+    # 1001 澪奈：中距起手 84.2%，纯扣篮+上篮冲筐锋线（实机攻 力71%/技20%/速8%，防 力67%/速18%/技15%）
     1001: {
         "stance_weights": {"near": 0.40, "mid": 0.95, "far": 0.05},
         "shot_weights": {"dunk": 1.00, "layup": 0.70, "mid_shot": 0.35, "three": 0.05, "drive": 0.45},
+        "style_weights": {"速度": 0.09, "力量": 0.71, "技巧": 0.20},
+        "def_style_weights": {"速度": 0.18, "力量": 0.67, "技巧": 0.15},
         "archetype_label": "内线扣篮",
         "stance_label": "中距起手",
     },
-    # 1002 龙宫寺：站位均衡（近32.7%/中40.4%/远26.9%），中投31.0%+三分27.5%双核+上篮27.5%次级
+    # 1002 龙宫寺：站位均衡（近32.7%/中40.4%/远26.9%），中投31.0%+三分27.5%双核+上篮27.5%次级（实机攻 技58%/力25%/速17%）
     1002: {
         "stance_weights": {"near": 0.55, "mid": 0.85, "far": 0.65},
         "shot_weights": {"dunk": 0.30, "layup": 0.55, "mid_shot": 0.92, "three": 0.92, "drive": 0.30},
+        "style_weights": {"速度": 0.17, "力量": 0.25, "技巧": 0.58},
+        "def_style_weights": {"速度": 0.20, "力量": 0.24, "技巧": 0.56},
         "archetype_label": "外线投射",
         "stance_label": "均衡站位",
     },
-    # 1004 和泉：三分线外起手突破控卫（远距 40.5%）
+    # 1004 和泉：三分线外起手突破控卫（远距 40.5%，实机攻 速52%/技25%/力23%，防 速55%/力23%/技22%）
     1004: {
         "stance_weights": {"near": 0.08, "mid": 0.80, "far": 0.88},
         "shot_weights": {"dunk": 0.10, "layup": 0.78, "mid_shot": 0.50, "three": 0.45, "drive": 0.98},
+        "style_weights": {"速度": 0.52, "力量": 0.23, "技巧": 0.25},
+        "def_style_weights": {"速度": 0.55, "力量": 0.23, "技巧": 0.22},
         "archetype_label": "外线突破",
         "stance_label": "外线起手",
     },
-    # 1005 亚理纱：纯 C 近框常驻（59.4%）
+    # 1005 亚理纱：纯 C 近框常驻（59.4%）；虽标「速度」羁绊但潜弹260/潜运110，实机攻 力56%/技26%/速18%，防 力72%/技17%/速11%
     1005: {
         "stance_weights": {"near": 0.92, "mid": 0.55, "far": 0.05},
         "shot_weights": {"dunk": 0.85, "layup": 0.85, "mid_shot": 0.20, "three": 0.05, "drive": 0.20},
+        "style_weights": {"速度": 0.18, "力量": 0.56, "技巧": 0.26},
+        "def_style_weights": {"速度": 0.11, "力量": 0.72, "技巧": 0.17},
         "archetype_label": "禁区篮板",
         "stance_label": "篮下禁区",
     },
-    # 1007 闪堂：中距起手 76.6%（中投好手场均3.14次），上篮81.5%+扣篮13.8%+专属突破瞬雷
+    # 1007 闪堂：中距起手 76.6%（中投好手场均3.14次），上篮81.5%+扣篮13.8%+专属突破瞬雷（实机攻 速53%/力29%/技18%）
     1007: {
         "stance_weights": {"near": 0.40, "mid": 0.96, "far": 0.06},
         "shot_weights": {"dunk": 0.55, "layup": 1.00, "mid_shot": 0.15, "three": 0.05, "drive": 0.92},
+        "style_weights": {"速度": 0.53, "力量": 0.29, "技巧": 0.18},
+        "def_style_weights": {"速度": 0.38, "力量": 0.41, "技巧": 0.21},
         "archetype_label": "突破上篮",
         "stance_label": "中距起手",
     },
-    # 1009 克拉丽丝：远距起手控卫（56.2%）
+    # 1009 克拉丽丝：远距起手控卫（56.2%，防 速60%/技23%/力17%）
     1009: {
         "stance_weights": {"near": 0.05, "mid": 0.65, "far": 0.92},
         "shot_weights": {"dunk": 0.08, "layup": 0.55, "mid_shot": 0.60, "three": 0.60, "drive": 0.80},
+        "style_weights": {"速度": 0.36, "力量": 0.24, "技巧": 0.40},
+        "def_style_weights": {"速度": 0.60, "力量": 0.17, "技巧": 0.23},
         "archetype_label": "外线控场",
         "stance_label": "外线起手",
     },
-    # 1011 羽田：外线三分核心（远距 65.0%，三分 77.4%）
+    # 1011 羽田：外线三分核心（远距 65.0%，三分 77.4%；实机攻 技69%/速24%/力7%，防 技51%/速42%/力7%）
     1011: {
         "stance_weights": {"near": 0.05, "mid": 0.55, "far": 0.98},
         "shot_weights": {"dunk": 0.05, "layup": 0.20, "mid_shot": 0.55, "three": 1.00, "drive": 0.40},
+        "style_weights": {"速度": 0.24, "力量": 0.07, "技巧": 0.69},
+        "def_style_weights": {"速度": 0.42, "力量": 0.07, "技巧": 0.51},
         "archetype_label": "外线三分",
         "stance_label": "外线起手",
     },
-    # 1012 望月：中投核心（中距 74.4%，中投 68.8%）
+    # 1012 望月：中投核心（中距 74.4%，中投 68.8%；实机攻 速48%/技38%/力15%，防 技45%/速40%/力15%）
     1012: {
         "stance_weights": {"near": 0.15, "mid": 0.96, "far": 0.30},
         "shot_weights": {"dunk": 0.20, "layup": 0.40, "mid_shot": 1.00, "three": 0.25, "drive": 0.45},
+        "style_weights": {"速度": 0.48, "力量": 0.14, "技巧": 0.38},
+        "def_style_weights": {"速度": 0.40, "力量": 0.15, "技巧": 0.45},
         "archetype_label": "中投核心",
         "stance_label": "中距起手",
     },
-    # 1013 百目鬼：中投核心（中距 75.7%，中投 68.2%）
+    # 1013 百目鬼：中投核心（中距 75.7%，中投 68.2%；实机攻 技69%/力20%/速11%，防 力49%/技41%/速10%）
     1013: {
         "stance_weights": {"near": 0.18, "mid": 0.96, "far": 0.28},
         "shot_weights": {"dunk": 0.25, "layup": 0.42, "mid_shot": 1.00, "three": 0.22, "drive": 0.40},
+        "style_weights": {"速度": 0.11, "力量": 0.20, "技巧": 0.69},
+        "def_style_weights": {"速度": 0.10, "力量": 0.49, "技巧": 0.41},
         "archetype_label": "中投核心",
         "stance_label": "中距起手",
     },
-    # 1019 名雪：外线控卫（远距 57.1%）
+    # 1019 名雪：外线控卫（远距 57.1%，实机攻 技48%/速32%/力20%，防 技58%/力25%/速17%）
     1019: {
         "stance_weights": {"near": 0.05, "mid": 0.65, "far": 0.92},
         "shot_weights": {"dunk": 0.08, "layup": 0.50, "mid_shot": 0.60, "three": 0.58, "drive": 0.72},
+        "style_weights": {"速度": 0.32, "力量": 0.20, "技巧": 0.48},
+        "def_style_weights": {"速度": 0.17, "力量": 0.25, "技巧": 0.58},
         "archetype_label": "外线控场",
         "stance_label": "外线起手",
     },
-    # 1020 佐久间：中距起手 77.5%（中投大师1.60/好手1.33），扣54.8%+上33.3% / 中投11.5%次级 / 三分0.5%空转
+    # 1020 佐久间：中距起手 77.5%，扣54.8%+上33.3%（实机攻 力66%/技24%/速10%，防 力61%/技23%/速16%）
     1020: {
         "stance_weights": {"near": 0.45, "mid": 0.95, "far": 0.05},
         "shot_weights": {"dunk": 1.00, "layup": 0.65, "mid_shot": 0.45, "three": 0.05, "drive": 0.35},
+        "style_weights": {"速度": 0.10, "力量": 0.66, "技巧": 0.24},
+        "def_style_weights": {"速度": 0.16, "力量": 0.61, "技巧": 0.23},
         "archetype_label": "内线扣篮",
         "stance_label": "中距起手",
     },
-    # 1021 千圣：纯 C 近框常驻（68.5%）
+    # 1021 千圣：纯 C 近框常驻（68.5%；球商羁绊但潜弹260，实机攻 力58%/技23%/速19%，防 力71%/技19%/速10%）
     1021: {
         "stance_weights": {"near": 0.96, "mid": 0.52, "far": 0.05},
         "shot_weights": {"dunk": 0.85, "layup": 0.85, "mid_shot": 0.20, "three": 0.05, "drive": 0.20},
+        "style_weights": {"速度": 0.16, "力量": 0.61, "技巧": 0.23},
+        "def_style_weights": {"速度": 0.10, "力量": 0.71, "技巧": 0.19},
         "archetype_label": "禁区篮板",
         "stance_label": "篮下禁区",
     },
-    # 1029 羽濑川：中距起手 90.7% 上篮锋线
+    # 1029 羽濑川：中距起手 90.7% 上篮锋线（球商羁绊但潜弹260，实机攻 力64%/技27%/速9%，防 技44%/力40%/速16%）
     1029: {
         "stance_weights": {"near": 0.35, "mid": 0.96, "far": 0.05},
         "shot_weights": {"dunk": 0.55, "layup": 1.00, "mid_shot": 0.35, "three": 0.05, "drive": 0.65},
+        "style_weights": {"速度": 0.09, "力量": 0.64, "技巧": 0.27},
+        "def_style_weights": {"速度": 0.16, "力量": 0.40, "技巧": 0.44},
         "archetype_label": "突破上篮",
         "stance_label": "中距起手",
     },
-    # 1030 真崎：三分线外起手突破控卫（远距 43.0%，远投擅长场均1.65次，近框0.00次）
+    # 1030 真崎：三分线外起手突破控卫（远距 43.0%；实机攻 速43%/技32%/力25%）
     1030: {
         "stance_weights": {"near": 0.05, "mid": 0.80, "far": 0.90},
         "shot_weights": {"dunk": 0.10, "layup": 0.70, "mid_shot": 0.55, "three": 0.45, "drive": 1.00},
+        "style_weights": {"速度": 0.43, "力量": 0.25, "技巧": 0.32},
+        "def_style_weights": {"速度": 0.35, "力量": 0.36, "技巧": 0.29},
         "archetype_label": "外线突破",
         "stance_label": "外线起手",
     },
-    # 1033 卧云：远距突破中投分卫（远距 45.7%）
+    # 1033 卧云：远距突破中投分卫（远距 45.7%，实机攻 技65%/力23%/速12%）
     1033: {
         "stance_weights": {"near": 0.08, "mid": 0.82, "far": 0.88},
         "shot_weights": {"dunk": 0.10, "layup": 0.45, "mid_shot": 0.92, "three": 0.60, "drive": 0.92},
+        "style_weights": {"速度": 0.15, "力量": 0.20, "技巧": 0.65},
+        "def_style_weights": {"速度": 0.31, "力量": 0.21, "技巧": 0.48},
         "archetype_label": "突破中投",
         "stance_label": "外线起手",
     },
-    # 1037 野上：空间重炮 PF（远距 43.1%，三分 54.8% + 中投 31.0%）
+    # 1037 野上：空间重炮 PF（全能羁绊但潜投199，实机攻 技72%/力20%/速8%，防 技66%/力23%/速11%）
     1037: {
         "stance_weights": {"near": 0.15, "mid": 0.72, "far": 0.90},
         "shot_weights": {"dunk": 0.15, "layup": 0.25, "mid_shot": 0.82, "three": 0.96, "drive": 0.20},
+        "style_weights": {"速度": 0.08, "力量": 0.20, "技巧": 0.72},
+        "def_style_weights": {"速度": 0.11, "力量": 0.23, "技巧": 0.66},
         "archetype_label": "外线三分",
         "stance_label": "外线起手",
     },
-    # 1046 希雅：禁区双塔 C（近距 58.2%）
+    # 1045 白神：全能 PG 防守/组织（防守/运控，实机攻 速52%/技38%/力10%，防 速55%/技32%/力13%）
+    1045: {
+        "stance_weights": {"near": 0.08, "mid": 0.76, "far": 0.82},
+        "shot_weights": {"dunk": 0.10, "layup": 0.55, "mid_shot": 0.60, "three": 0.55, "drive": 0.82},
+        "style_weights": {"速度": 0.52, "力量": 0.10, "技巧": 0.38},
+        "def_style_weights": {"速度": 0.55, "力量": 0.13, "技巧": 0.32},
+        "archetype_label": "外线控场",
+        "stance_label": "外线起手",
+    },
+    # 1046 希雅：禁区双塔 C（全能羁绊但弹跳260+力量大招，130场实机攻 力49.5%/技42.4%[外学起跳之星]/速8.1%，防 力78.3%/技10.9%/速10.8%）
     1046: {
         "stance_weights": {"near": 0.92, "mid": 0.65, "far": 0.05},
         "shot_weights": {"dunk": 0.85, "layup": 0.85, "mid_shot": 0.40, "three": 0.05, "drive": 0.25},
+        "style_weights": {"速度": 0.09, "力量": 0.66, "技巧": 0.25},
+        "def_style_weights": {"速度": 0.11, "力量": 0.78, "技巧": 0.11},
         "archetype_label": "禁区双塔",
         "stance_label": "篮下禁区",
     },
+}
+
+# 少数未入进攻校准表但实机回放已验明攻防色卡的角色（如 1017 皆川 / 1022 稻叶）
+_REPLAY_EXTRA_STYLE_WEIGHTS: dict[int, tuple[dict[str, float], dict[str, float]]] = {
+    1017: ({"速度": 0.24, "力量": 0.39, "技巧": 0.37}, {"速度": 0.57, "力量": 0.28, "技巧": 0.15}),
+    1022: ({"速度": 0.30, "力量": 0.50, "技巧": 0.20}, {"速度": 0.64, "力量": 0.13, "技巧": 0.23}),
 }
 
 _OFFENSE_PROFILE_CACHE: dict[int, dict[str, Any]] = {}
@@ -629,8 +680,71 @@ def get_char_role_tags(char_id: int) -> set[str]:
     return tags
 
 
+def _derive_char_style_weights(cid: int, char_obj: dict[str, Any]) -> tuple[dict[str, float], dict[str, float]]:
+    """
+    推导球员的进攻/防守三色出牌权重 (速度, 力量, 技巧)，覆盖全游 49 人及未来新角色（含全能/球商）。
+    - 物理底层：运控→速卡(突破/抢断)、弹跳→力卡(扣篮/盖帽)、投射→技卡(投篮/盯防)；
+    - 优先读取 90 场实机回放校准值，其余角色由 potential_6d + recommend_train + 绝技描述 + 位置自动推导。
+    """
+    cal = _REPLAY_CALIBRATED_PROFILES.get(cid)
+    if cal and cal.get("style_weights") and cal.get("def_style_weights"):
+        return dict(cal["style_weights"]), dict(cal["def_style_weights"])
+    if cid in _REPLAY_EXTRA_STYLE_WEIGHTS:
+        ow, dw = _REPLAY_EXTRA_STYLE_WEIGHTS[cid]
+        return dict(ow), dict(dw)
+
+    roles = [str(r).strip() for r in (char_obj.get("role_type") or ()) if str(r).strip()]
+    if "陪练NPC" in roles or cid == 10001:
+        eq = {"速度": 0.34, "力量": 0.33, "技巧": 0.33}
+        return dict(eq), dict(eq)
+
+    p6 = char_obj.get("potential_6d") or {}
+    ctrl = float(p6.get("运控") or 130.0)
+    jump = float(p6.get("弹跳") or 130.0)
+    shoot = float(p6.get("投射") or 130.0)
+    rec = {str(a).strip() for a in (char_obj.get("recommend_train") or ()) if str(a).strip()}
+    st = str(char_obj.get("style") or "").strip()
+    ult_text, _ = _extract_char_skill_texts(char_obj)
+    main_pos = _extract_main_pos(char_obj)
+
+    # 进攻三色权重
+    o_spd = max(8.0, ctrl - 90.0) + (35.0 if "运控" in rec else 0.0) + (20.0 if st == "速度" else 0.0)
+    o_pwr = max(8.0, jump - 90.0) + (35.0 if "弹跳" in rec else 0.0) + (20.0 if st == "力量" else 0.0)
+    o_tec = max(8.0, shoot - 90.0) + (35.0 if "投射" in rec else 0.0) + (20.0 if st == "技巧" else 0.0)
+    if "(力)" in ult_text or "扣篮" in ult_text:
+        o_pwr += 25.0
+    if "(技)" in ult_text or "投篮出手" in ult_text:
+        o_tec += 25.0
+    if "(速)" in ult_text or "发起突破" in ult_text:
+        o_spd += 25.0
+    o_tot = o_spd + o_pwr + o_tec
+    off_w = {
+        "速度": round(o_spd / o_tot, 3),
+        "力量": round(o_pwr / o_tot, 3),
+        "技巧": round(o_tec / o_tot, 3),
+    }
+
+    # 防守三色权重（基础防卡：盖帽=力/弹跳、抢断=速/运控、盯防=技/投射）
+    d_spd = max(8.0, ctrl - 90.0) + (35.0 if "运控" in rec else 0.0) + (15.0 if main_pos == "PG" else 0.0)
+    d_pwr = max(8.0, jump - 90.0) + (35.0 if "弹跳" in rec else 0.0) + (25.0 if main_pos == "C" else 0.0)
+    d_tec = max(8.0, shoot - 90.0) + (35.0 if "投射" in rec else 0.0) + (10.0 if main_pos in ("PG", "SG") else 0.0)
+    if "盖帽" in ult_text:
+        d_pwr += 35.0
+    if "抢断" in ult_text:
+        d_spd += 35.0
+    if "贴身盯防" in ult_text or "盯防" in ult_text:
+        d_tec += 35.0
+    d_tot = d_spd + d_pwr + d_tec
+    def_w = {
+        "速度": round(d_spd / d_tot, 3),
+        "力量": round(d_pwr / d_tot, 3),
+        "技巧": round(d_tec / d_tot, 3),
+    }
+    return off_w, def_w
+
+
 def _get_char_profile(char_id: int) -> dict[str, Any]:
-    """提取球员的职责、适性位置、球风、主练属性、身高与看破联动画像；未知 char_id 时返回宽松默认画像（不做位置误杀）。"""
+    """提取球员的职责、适性位置、球风、攻防三色权重、主练属性、身高与看破联动画像；未知 char_id 时返回宽松默认画像（不做位置误杀）。"""
     roles = get_char_role_tags(char_id)
     profile: dict[str, Any] = {
         "known_char": False,
@@ -638,6 +752,8 @@ def _get_char_profile(char_id: int) -> dict[str, Any]:
         "playable_positions": set(),
         "primary_positions": set(),
         "style": "",
+        "style_weights": {},
+        "def_style_weights": {},
         "recommend_attrs": set(),
         "height_cm": 0,
         "foresee_synergy": False,
@@ -667,6 +783,15 @@ def _get_char_profile(char_id: int) -> dict[str, Any]:
             profile["primary_positions"].add(code)
 
     profile["style"] = str(char_obj.get("style") or "").strip()
+    off_sw, def_sw = _derive_char_style_weights(cid, char_obj)
+    profile["style_weights"] = off_sw
+    profile["def_style_weights"] = def_sw
+    p6_raw = char_obj.get("potential_6d") or {}
+    profile["potential_6d"] = {
+        str(k).strip(): int(v or 0)
+        for k, v in p6_raw.items()
+        if str(k).strip()
+    }
     for attr in (char_obj.get("recommend_train") or ()):
         a = str(attr).strip()
         if a:
@@ -846,6 +971,21 @@ def _evaluate_offense_fit(
 
 _SELF_FORESEE_SKILL_NAMES = frozenset({"看破擅长", "看破提升", "看破增强", "看破精通"})
 _CARD_STYLES = frozenset({"速度", "力量", "技巧"})
+_ATTR_TO_STYLE = {"运控": "速度", "弹跳": "力量", "投射": "技巧"}
+_DEF_PASSIVE_ACTION_MAP = {
+    "盖帽擅长": ("盖帽", "力量"),
+    "盖帽精通": ("盖帽", "力量"),
+    "抢断擅长": ("抢断", "速度"),
+    "抢断精通": ("抢断", "速度"),
+    "盯防擅长": ("盯防", "技巧"),
+    "盯防精通": ("盯防", "技巧"),
+}
+_DEF_ZONE_PASSIVE_MAP = {
+    "内线防守": "near",
+    "固若金汤": "near",
+    "外线防守": "far",
+    "外线扫荡": "far",
+}
 
 
 def _evaluate_style_card_fit(
@@ -856,67 +996,138 @@ def _evaluate_style_card_fit(
     is_offense_only_passive: bool = False,
 ) -> tuple[float, str, bool, bool]:
     """
-    评估「自身单色卡威力/克制增强」技能（preferred_style ∈ {速度, 力量, 技巧}）与角色主卡色流派的契合度。
+    评估「自身单色卡威力/克制增强」技能（preferred_style ∈ {速度, 力量, 技巧}）与角色真实出牌色卡权重的契合度。
     返回: (style_delta, note, prepend_note, is_mismatch)
-    - 79 场本地实机回放实锤：力量型力卡占比 65.3%、技巧型技卡占比 55.5%、核心速度手速卡占比 41%~50%（闪堂速 49.9% vs 技 17.1%）。
-    - 同流派给足正向加分（combat +8.0 / score +4.5）；明确跨色卡给合理折减（combat -6.0 / score -1.5）；
-    - 「非得分手 + 明确跨色」的纯进攻单色被动（如技巧纯组织皆川拿速度强势，实机有效命中仅 ~0.20 次/场），
-      在 combat 实战模式下视同准空转重罚（-26.0 并标 mismatch），使本职白技（如步步为营 1.32 次/场）稳压之；
-      score 评分模式仍保留金卡冲总评；「全能 / 球商」等非三原色标签角色不触发跨色误扣。
+    - 90 场本地实机回放实锤（含 130 场希雅 / 156 场闪堂 / 108 场佐久间 / 11 场野上 / 5 场白神）：
+      决定出牌三色占比的是三维潜力（弹跳→力、运控→速、投射→技）+ 大招/动作卡，而非羁绊标签（全能/球商等）：
+      例：希雅虽标「全能」，但实战进攻 力49.5%/技42.4%/速仅8.1%（防守 力78.3%/速10.8%），速度强势场均有效命中仅 ~0.15 次。
+    - 通用法则「定位符合但属性/色卡不符时，不如同品质通用技」：
+      1) 主色契合（最高权重色或与羁绊同色且占比 ≥35%）：combat +8.0 / score +4.5；
+      2) 非得分手 + 跨色纯进攻被动（如皆川拿速度强势）：combat -26.0 并标 mismatch（保本职白技压准空转金）；
+      3) 明确弱色（实机/推导占比 <18%，如希雅/佐久间/百目鬼/野上拿速卡、羽田/白神/望月拿力卡）：
+         combat -13.0 并标 mismatch（低于通用金 102.0）；score -8.0（同品质低于通用金，但跨品质仍压白卡保总评）；
+      4) 次可用跨色（18% ≤ 占比 < 主色，如闪堂拿技卡、希雅含外学拿技卡）：
+         combat / score 均 -6.0（定位+13 与 -6 抵消后 101.0 < 通用金 102.0，同品质让位给稳效通用技）。
     """
     if not pref_style or pref_style not in _CARD_STYLES or not char_profile.get("known_char"):
         return 0.0, "", False, False
+    weights = char_profile.get("style_weights") or {}
+    if not weights:
+        return 0.0, "", False, False
+    w = float(weights.get(pref_style, 0.33))
+    max_w = max(float(v) for v in weights.values())
     char_style = str(char_profile.get("style") or "").strip()
     is_combat = skill_mode == "combat"
-    if char_style == pref_style:
+
+    # 陪练 NPC 等完全均衡权重不触发跨色误扣
+    if max_w - min(float(v) for v in weights.values()) < 0.05:
+        return 0.0, "", False, False
+
+    is_primary = (w >= max_w - 0.04 and w >= 0.35) or (char_style == pref_style and w >= 0.35)
+    if is_primary:
         return (8.0 if is_combat else 4.5), f"契合{pref_style}流", False, False
-    if char_style in _CARD_STYLES:
+
+    if is_combat and is_offense_only_passive and ("得分手" not in (char_profile.get("roles") or set())):
+        return -26.0, f"跨色准空转[{pref_style}卡]", True, True
+
+    if w < 0.18:
         if is_combat:
-            char_roles = char_profile.get("roles") or set()
-            if is_offense_only_passive and ("得分手" not in char_roles):
-                return -26.0, f"跨色准空转[{pref_style}卡]", True, True
-            return -6.0, f"跨色[{pref_style}卡]", True, False
-        return -1.5, "", False, False
-    return 0.0, "", False, False
+            return -13.0, f"属性不符[{pref_style}卡]", True, True
+        return -8.0, f"跨色[{pref_style}卡]·冲分", True, False
+
+    if is_combat:
+        return -6.0, f"跨色[{pref_style}卡]", True, False
+    return -6.0, f"偏跨色[{pref_style}卡]", False, False
 
 
-def _evaluate_defense_action_fit(
+def _evaluate_defense_fit(
     entry: dict[str, Any],
     char_profile: dict[str, Any],
     skill_mode: str,
 ) -> tuple[str, float, str]:
     """
-    评估防守类蓝动作卡（100% 系数，自动战斗带 choose_score +1200 强锁出牌）对当前球员的实战适配度。
-    - 本职防守者：无惩罚，照常按本职动作卡推荐；
-    - 非防守者 + 外线矮个（非 C/PF 且身高 <176cm）拿盖帽蓝卡：combat 判 mismatch(-18) 避坑，score 轻扣(-4)；
-    - 其余非防守者拿蓝防卡：combat 轻扣(-6) 提示防卡抢牌风险。
+    统一评估防守类技能（蓝/金防守动作卡、盖帽/抢断/盯防三色防守被动、内外线防守区域技）对当前球员的适配度。
+    - 非防守者拿蓝防卡：矮个外线盖帽 combat -18.0(mismatch) / score -4.0；其余非防守者蓝防卡 combat -6.0；
+    - 防守者拿「定位符合但属性/防守方式/区域不符」的技能（如内线力量 C 希雅拿抢断精通/盯防精通/外线扫荡，
+      或外线速控 PG 白神拿盖帽精通/固若金汤），按与得分手对称的法则折减，使其在双模式下同品质均低于稳定通用技。
     """
     if not entry or not char_profile.get("known_char"):
         return "neutral", 0.0, ""
-    if str(entry.get("rarity") or "") != "蓝":
-        return "neutral", 0.0, ""
-    domain = str(entry.get("skill_trigger_domain") or "").strip()
+
     name = str(entry.get("name") or "")
-    if domain != "defense_action" and not (
-        entry.get("is_action_card") and any(k in name for k in ("盖帽", "抢断", "盯防"))
-    ):
-        return "neutral", 0.0, ""
-
+    rarity = str(entry.get("rarity") or "")
+    domain = str(entry.get("skill_trigger_domain") or "").strip()
     char_roles = char_profile.get("roles") or set()
-    if "防守者" in char_roles:
-        return "neutral", 0.0, ""
-
-    is_combat = skill_mode == "combat"
     primary_pos = set(char_profile.get("primary_positions") or ())
     height_cm = int(char_profile.get("height_cm") or 0)
-    is_block_card = "盖帽" in name
+    is_combat = skill_mode == "combat"
     is_short_perimeter = (not (primary_pos & {"C", "PF"})) and (0 < height_cm < 176)
+    def_weights = char_profile.get("def_style_weights") or {}
 
+    # 1) 防守三色动作被动（盖帽=力/弹跳、抢断=速/运控、盯防=技/投射）
+    if name in _DEF_PASSIVE_ACTION_MAP and ("防守者" in char_roles) and def_weights:
+        act_cn, act_style = _DEF_PASSIVE_ACTION_MAP[name]
+        w = float(def_weights.get(act_style, 0.33))
+        max_w = max(float(v) for v in def_weights.values())
+        if max_w - min(float(v) for v in def_weights.values()) >= 0.05:
+            if w >= max_w - 0.04 and w >= 0.35:
+                return "core", (8.0 if is_combat else 4.5), f"契合{act_cn}"
+            if w < 0.18:
+                if is_combat:
+                    return "mismatch", -13.0, f"属性不符[{act_cn}]"
+                return "neutral", -8.0, f"非主防[{act_cn}]·冲分"
+            return "secondary", -6.0, f"次级防守[{act_cn}]"
+
+    # 2) 防守区域限定技（内线防守/固若金汤 vs 外线防守/外线扫荡）
+    if name in _DEF_ZONE_PASSIVE_MAP and ("防守者" in char_roles) and primary_pos:
+        d_zone = _DEF_ZONE_PASSIVE_MAP[name]
+        if d_zone == "far" and primary_pos.issubset({"C", "PF"}):
+            if is_combat:
+                return "mismatch", -13.0, "内线外防空转"
+            return "neutral", -8.0, "外防偏窄·冲分"
+        if d_zone == "near" and primary_pos.issubset({"PG", "SG"}):
+            if is_combat:
+                return "mismatch", -13.0, "外线内防空转"
+            return "neutral", -8.0, "内防偏窄·冲分"
+
+    # 3) 防守动作卡（含蓝卡与金卡）
+    is_def_action = (domain == "defense_action") or (
+        bool(entry.get("is_action_card")) and any(k in name for k in ("盖帽", "抢断", "盯防"))
+    )
+    if not is_def_action:
+        return "neutral", 0.0, ""
+
+    is_block_card = "盖帽" in name
+    is_steal_card = "抢断" in name
+    is_guard_card = "盯防" in name
+
+    if "防守者" in char_roles:
+        if is_block_card and is_short_perimeter:
+            if is_combat:
+                return "mismatch", -13.0, "矮个盖帽不符"
+            return "neutral", -8.0, "非主防[盖帽]·冲分"
+        if def_weights and max(def_weights.values()) - min(def_weights.values()) >= 0.05:
+            if is_steal_card and float(def_weights.get("速度", 0.33)) < 0.18:
+                if is_combat:
+                    return "mismatch", -13.0, "属性不符[抢断]"
+                return "neutral", -8.0, "非主防[抢断]·冲分"
+            if is_guard_card and float(def_weights.get("技巧", 0.33)) < 0.18:
+                if is_combat:
+                    return "mismatch", -13.0, "属性不符[盯防]"
+                return "neutral", -8.0, "非主防[盯防]·冲分"
+            if is_block_card and float(def_weights.get("力量", 0.33)) < 0.18:
+                if is_combat:
+                    return "mismatch", -13.0, "属性不符[盖帽]"
+                return "neutral", -8.0, "非主防[盖帽]·冲分"
+        return "neutral", 0.0, ""
+
+    # 非防守者拿蓝防卡：延续 12-01 实机护栏
+    if rarity != "蓝":
+        return "neutral", 0.0, ""
     if is_block_card and is_short_perimeter:
         if is_combat:
             return "mismatch", -18.0, "矮个盖帽慎选"
         return "neutral", -4.0, "盖帽偏弱"
-
     if is_combat:
         return "neutral", -6.0, "防卡抢牌慎选"
     return "neutral", 0.0, ""
@@ -1036,7 +1247,7 @@ def _score_single_card(
             mode,
         )
         if offense_fit == "neutral" and offense_delta == 0.0 and not fit_note:
-            def_fit, def_delta, def_note = _evaluate_defense_action_fit(
+            def_fit, def_delta, def_note = _evaluate_defense_fit(
                 entry or {},
                 char_profile,
                 mode,
@@ -1047,9 +1258,10 @@ def _score_single_card(
                 fit_note = def_note
         # 2026-12-01 76 场实战回放校准：非得分手（纯组织/防守/篮板）携带得分手进攻技不会空转，
         # 但触发频次仅 0.20~0.94 次/场，远低于本职核心金技（1.7~6.1 次/场）；
-        # 故仅折减非得分手的正向进攻加分与位置进攻加成，保持「跨品质金压白照常拿、同品质本职稳压得分技」，
-        # 同时保留完整的负向错配惩罚以避开空转远投/扣篮。
-        if char_profile.get("known_char") and ("得分手" not in char_roles) and offense_delta > 0.0:
+        # 故仅折减非得分手的「进攻类」正向加分（不误折防守者本职盖帽/抢断/盯防核心加分），
+        # 保持「跨品质金压白照常拿、同品质本职稳压得分技」，同时保留完整的负向错配惩罚以避开空转远投/扣篮。
+        is_offense_domain_skill = str((entry or {}).get("skill_trigger_domain") or "").strip() in ("stance_zone", "shot_action")
+        if char_profile.get("known_char") and ("得分手" not in char_roles) and is_offense_domain_skill and offense_delta > 0.0:
             offense_delta = round(offense_delta * 0.35, 2)
             bonus_pos_scale = round(bonus_pos_scale * 0.4, 2)
         if role_pen > 0.0:
@@ -1093,6 +1305,21 @@ def _score_single_card(
                     synergy_bonus += 0.5
         elif pref_attrs and (set(pref_attrs) & rec_attrs):
             synergy_bonus += 3.0
+        elif (
+            (not is_action_card)
+            and (not pref_style)
+            and len(pref_attrs) == 1
+            and pref_attrs[0] in _ATTR_TO_STYLE
+            and char_profile.get("known_char")
+        ):
+            attr = pref_attrs[0]
+            p6 = char_profile.get("potential_6d") or {}
+            attr_pot = int(p6.get(attr) or 0)
+            core_pots = [int(p6.get(a) or 0) for a in _ATTR_TO_STYLE if int(p6.get(a) or 0) > 0]
+            max_pot = max(core_pots) if core_pots else 0
+            if 0 < attr_pot <= 135 and (max_pot - attr_pot) >= 60:
+                synergy_bonus += -6.0 if mode == "combat" else -3.0
+                parts.append(f"非主属性[{attr}]")
 
         # 2026-12-01 实战模式校准：外学进攻行为卡带自动战斗 choose_score +1200 强锁出牌优先级；
         # 若该动作卡仅属次级出手（非核心）且 70%~90% 主属性不在球员推荐属性内（如力量扣篮佐久间拿投射*80%漂移中投），

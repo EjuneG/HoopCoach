@@ -776,6 +776,138 @@ def _build_stacked_shop_specs(
     return out_specs
 
 
+def _extract_reason_paren_label(reason: str, fallback: str) -> str:
+    m = re.search(r"\(([^)]+)\)", reason or "")
+    return m.group(1).strip() if m else (reason or fallback).strip()
+
+
+def _shorten_buy_tag(reason: str) -> str:
+    inner = _extract_reason_paren_label(strip_markup_to_clean_text(reason or ""), "")
+    if not inner:
+        return ""
+    m_real = re.search(r"实\+\d+", inner)
+    if m_real:
+        return m_real.group(0)
+    return inner[:10]
+
+
+def _filter_available_rec_buys(rec_buys: list, state: Optional[dict]) -> list:
+    if not rec_buys:
+        return []
+    s_items = (state or {}).get("store_items") or []
+    if not s_items:
+        return list(rec_buys)
+    avail_map = {int(it.get("id", 0) or 0): int(it.get("num", 0) or 0) for it in s_items}
+    out = []
+    for b in rec_buys:
+        iid = int(b.get("id", 0) or 0)
+        if iid and iid in avail_map and avail_map[iid] <= 0:
+            continue
+        out.append(b)
+    return out
+
+
+def _format_rec_buys_for_hud(
+    rec_buys: list,
+    catalog: Optional[dict] = None,
+    state: Optional[dict] = None,
+    *,
+    compact: bool = False,
+) -> str:
+    """将 DP 算出的 recommended_shop_buys 格式化为进店前/进店后同源的一致文案（赌狗药必排在稳药前并明示先赌后补）。"""
+    cat_map = catalog if catalog is not None else (get_registered_hud_callback("store_item_catalog") or {})
+    filtered = _filter_available_rec_buys(rec_buys, state)
+    if not filtered:
+        return ""
+    price_map = {
+        int(it.get("id", 0) or 0): int(it.get("price", 0) or 0)
+        for it in ((state or {}).get("store_items") or [])
+        if int(it.get("num", 0) or 0) > 0
+    }
+    free_buys = []
+    gamble_pots = []
+    safe_pots = []
+    other_buys = []
+    for b in filtered:
+        iid = int(b.get("id", 0) or 0)
+        cat = str(b.get("cat") or "")
+        meta = cat_map.get(iid, {})
+        if cat == "free":
+            free_buys.append(b)
+        elif cat == "stamina":
+            is_gamb = bool(b.get("is_gamble") or meta.get("is_gamble"))
+            (gamble_pots if is_gamb else safe_pots).append(b)
+        else:
+            other_buys.append(b)
+
+    total_n = len(free_buys) + len(gamble_pots) + len(safe_pots) + len(other_buys)
+    concise = total_n >= 3
+
+    def _name_of(b: dict, fallback: str) -> str:
+        iid = int(b.get("id", 0) or 0)
+        meta = cat_map.get(iid, {})
+        nm = str(meta.get("name") or "").strip()
+        if nm:
+            return nm
+        return _extract_reason_paren_label(strip_markup_to_clean_text(str(b.get("reason") or "")), fallback)
+
+    def _fmt_pot(b: dict, is_gamb: bool) -> str:
+        iid = int(b.get("id", 0) or 0)
+        cnt = max(1, int(b.get("count", 1) or 1))
+        cnt_s = f"×{cnt}" if cnt > 1 else ""
+        nm = _name_of(b, "体力药")
+        if compact:
+            return f"{nm}{cnt_s}"
+        meta = cat_map.get(iid, {})
+        price = price_map.get(iid)
+        p_s = f"{price * cnt}金" if (price is not None and price > 0) else ""
+        if is_gamb:
+            max_p = int(meta.get("max_ps") or (int(meta.get("ps", 0) or 0) * 2))
+            g_s = f"50%+{max_p * cnt}/0体" if max_p > 0 else "50%赌体"
+            detail = "·".join(x for x in (p_s, g_s) if x)
+        else:
+            ps_v = int(meta.get("ps", 0) or 0)
+            g_s = f"+{ps_v * cnt}体" if ps_v > 0 else ""
+            detail = f"{p_s}{g_s}" if (p_s and g_s) else (p_s or g_s)
+        return f"{nm}{cnt_s}({detail})" if detail else f"{nm}{cnt_s}"
+
+    def _fmt_other(b: dict) -> str:
+        iid = int(b.get("id", 0) or 0)
+        cnt = max(1, int(b.get("count", 1) or 1))
+        cnt_s = f"×{cnt}" if cnt > 1 else ""
+        nm = _name_of(b, "商店好货")
+        if compact:
+            return f"{nm}{cnt_s}"
+        price = price_map.get(iid)
+        p_s = f"{price * cnt}金" if (price is not None and price > 0) else ""
+        tag = "" if concise else _shorten_buy_tag(str(b.get("reason") or ""))
+        if tag and tag == nm:
+            tag = ""
+        detail = "·".join(x for x in (p_s, tag) if x)
+        return f"{nm}{cnt_s}({detail})" if detail else f"{nm}{cnt_s}"
+
+    parts: list[str] = []
+    for b in free_buys:
+        nm = _name_of(b, "0金免费")
+        parts.append(f"0金领{nm}" if nm != "0金免费" else "0金免费领")
+
+    if gamble_pots and safe_pots:
+        g_txt = "+".join(_fmt_pot(b, True) for b in gamble_pots)
+        s_txt = "+".join(_fmt_pot(b, False) for b in safe_pots)
+        parts.append(f"先赌{g_txt}→未中补{s_txt}")
+    elif gamble_pots:
+        g_txt = "+".join(_fmt_pot(b, True) for b in gamble_pots)
+        parts.append(g_txt if compact else f"赌{g_txt}")
+    elif safe_pots:
+        parts.append("+".join(_fmt_pot(b, False) for b in safe_pots))
+
+    for b in other_buys:
+        parts.append(_fmt_other(b))
+
+    parts = list(dict.fromkeys(p for p in parts if p))
+    return ("+" if compact else " + ").join(parts)
+
+
 def _build_weekend_stacked_side_specs(
     wk: Optional[dict],
     *,
@@ -786,6 +918,7 @@ def _build_weekend_stacked_side_specs(
     font_scale_active: float = 0.96,
     font_scale_muted: float = 0.88,
     step_ry: float = 0.044,
+    catalog: Optional[dict] = None,
 ) -> list[dict]:
     """
     构建周末右上角独立纵向堆叠胶囊：
@@ -794,6 +927,7 @@ def _build_weekend_stacked_side_specs(
     """
     if not isinstance(wk, dict):
         return []
+    cat_map = catalog if catalog is not None else (get_registered_hud_callback("store_item_catalog") or {})
     grouped: list[tuple[str, str, str]] = []  # (left, right, style)
 
     note_egg_alert = wk.get("note_egg_alert") if include_note_egg else None
@@ -810,20 +944,34 @@ def _build_weekend_stacked_side_specs(
         pot_items: list[str] = []
         shop_items: list[str] = []
 
-        def _extract_paren_label(reason: str, fallback: str) -> str:
-            m = re.search(r"\(([^)]+)\)", reason or "")
-            return m.group(1).strip() if m else (reason or fallback).strip()
-
         if rec_buys:
+            gamble_pot_lbls: list[str] = []
+            safe_pot_lbls: list[str] = []
             for b in rec_buys:
+                iid = int(b.get("id", 0) or 0)
+                cnt = max(1, int(b.get("count", 1) or 1))
+                cnt_s = f"×{cnt}" if cnt > 1 else ""
                 cat = str(b.get("cat") or "")
                 rsn = strip_markup_to_clean_text(str(b.get("reason") or ""))
+                meta = cat_map.get(iid, {})
+                nm = str(meta.get("name") or "").strip()
                 if cat == "free":
-                    free_items.append("0金免费领")
+                    free_items.append(f"0金领{nm}" if nm else "0金免费领")
                 elif cat == "stamina":
-                    pot_items.append(_extract_paren_label(rsn, "体力药"))
+                    is_gamb = bool(b.get("is_gamble") or meta.get("is_gamble"))
+                    lbl = f"{nm}{cnt_s}" if nm else _extract_reason_paren_label(rsn, "体力药")
+                    (gamble_pot_lbls if is_gamb else safe_pot_lbls).append(lbl)
                 else:
-                    shop_items.append(_extract_paren_label(rsn, "商店好货"))
+                    if nm:
+                        short_t = _shorten_buy_tag(rsn)
+                        shop_items.append(f"{nm}{cnt_s}({short_t})" if (short_t and short_t != nm) else f"{nm}{cnt_s}")
+                    else:
+                        shop_items.append(_extract_reason_paren_label(rsn, "商店好货"))
+            if gamble_pot_lbls and safe_pot_lbls:
+                pot_items.append(f"先赌{'+'.join(gamble_pot_lbls)}→未中补{'+'.join(safe_pot_lbls)}")
+            else:
+                pot_items.extend(gamble_pot_lbls)
+                pot_items.extend(safe_pot_lbls)
         else:
             free_t = strip_markup_to_clean_text(wk.get("hud_free_tip") or "")
             if free_t:
@@ -1128,6 +1276,7 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
                     font_scale_active=0.92,
                     font_scale_muted=0.88,
                     step_ry=0.042,
+                    catalog=ctx["catalog"],
                 )
             )
         note_egg_tr = wk.get("note_egg_alert")
@@ -1306,6 +1455,7 @@ def _prepare_weekend_context(ctx: dict, mode: str) -> tuple[Optional[dict], list
                 font_scale_active=1.0,
                 font_scale_muted=0.90,
                 step_ry=0.044,
+                catalog=ctx["catalog"],
             )
         )
 
@@ -1321,10 +1471,71 @@ def _prepare_weekend_context(ctx: dict, mode: str) -> tuple[Optional[dict], list
     return wk, specs, None
 
 
-def _format_weekend_trough(wk: dict) -> str:
+def _extract_weekend_single_action_tail(raw_bc: str) -> tuple[str, str]:
+    """
+    拆分周末单步路线 `raw_bc` 中的前置商店段与核心行动段（兼容多段 ` + ` 商店组合与尾置 ` + 下周一...`）。
+    返回 `(shop_head, action_tail)`；若不具备前置商店段则返回 `("", raw_bc)`。
+    """
+    if not raw_bc or "➔" in raw_bc or " + " not in raw_bc:
+        return "", raw_bc
+    segs = [s.strip() for s in raw_bc.split(" + ") if s.strip()]
+    if len(segs) < 2:
+        return "", raw_bc
+    act_markers = ("抽扭蛋", "扭蛋", "街机", "打工", "散心", "划船", "野餐", "休息", "加训", "盲盒", "看池")
+    act_idx = -1
+    for i in range(1, len(segs)):
+        if any(m in segs[i] for m in act_markers) and not segs[i].startswith("下周一"):
+            act_idx = i
+            break
+    if act_idx < 1:
+        if any(
+            k in segs[0]
+            for k in ("买", "领", "先赌", "秘籍", "饮料", "饮", "手册", "设施", "酸奶", "庇佑", "护符", "牛奶", "补给")
+        ):
+            act_idx = len(segs) - 1
+            if act_idx >= 1 and segs[act_idx].startswith("下周一"):
+                act_idx -= 1
+    if act_idx < 1:
+        return "", raw_bc
+    return " + ".join(segs[:act_idx]).strip(), " + ".join(segs[act_idx:]).strip()
+
+
+def _format_weekend_trough(wk: dict, catalog: Optional[dict] = None) -> str:
     note_egg_alert = wk.get("note_egg_alert")
     day_s = strip_markup_to_clean_text(wk.get("day_tag", "周末")).split("(")[0][:6]
-    best_c = strip_markup_to_clean_text(wk.get("best_compact") or "")[:56]
+    raw_bc = strip_markup_to_clean_text(wk.get("best_compact") or "")
+    rec_buys = wk.get("recommended_shop_buys") or []
+    # 周末顶栏正文仅约 44 字：含商店买单时始终把「核心行动」置顶，商店退居尾部精简播报
+    # （多件店货时收束为「逛店买N件」，具体逐条明细由下方堆叠「商店/买药」胶囊与店内顶栏承接），
+    # 彻底杜绝多件商店明细把后面真正要执行的行动挤出截断线。
+    if rec_buys:
+        total_cnt = sum(max(1, int(b.get("count", 1) or 1)) for b in rec_buys)
+        compact_buy = _format_rec_buys_for_hud(rec_buys, catalog=catalog, compact=True)
+        if "➔" not in raw_bc:
+            shop_head, act_tail = _extract_weekend_single_action_tail(raw_bc)
+            if shop_head and act_tail:
+                if compact_buy and len(rec_buys) <= 2 and len(f"{act_tail} · 买{compact_buy}") <= 44:
+                    raw_bc = f"{act_tail} · 买{compact_buy}"
+                elif compact_buy and len(rec_buys) == 1:
+                    raw_bc = f"{act_tail} · 买{compact_buy}"
+                else:
+                    raw_bc = f"{act_tail} · 逛店买{total_cnt}件"
+        elif len(raw_bc) > 42:
+            # 两天连招若周六/周日某段前置了长串商店明细，压缩为「买N件+」保住两天行动可见
+            legs = [p.strip() for p in raw_bc.split("➔")]
+            new_legs = []
+            for leg in legs:
+                if " + " in leg:
+                    m_pfx = re.match(r"^(①周六|②周日)\s+", leg)
+                    pfx = m_pfx.group(0) if m_pfx else ""
+                    body_leg = leg[len(pfx):].strip() if pfx else leg
+                    s_h, a_t = _extract_weekend_single_action_tail(body_leg)
+                    if s_h and a_t:
+                        new_legs.append(f"{pfx}{a_t}(先逛店)")
+                        continue
+                new_legs.append(leg)
+            raw_bc = " ➔ ".join(new_legs)
+    best_c = raw_bc[:56]
     if note_egg_alert:
         ne_short = note_egg_alert.get("short_text") or "🌈扭蛋出笔记继承"
         ne_color = "#C026D3" if note_egg_alert.get("can_buy") else "#D97706"
@@ -1375,7 +1586,7 @@ def _build_badges_weekend_main(ctx: dict) -> tuple[list[dict], str]:
             "style": "best",
             "tail": True,
         })
-    return specs, _format_weekend_trough(wk)
+    return specs, _format_weekend_trough(wk, catalog=ctx["catalog"])
 
 
 def _build_badges_weekend_map(ctx: dict) -> tuple[list[dict], str]:
@@ -1457,7 +1668,7 @@ def _build_badges_weekend_map(ctx: dict) -> tuple[list[dict], str]:
                 "style": "best" if can_b else "warn",
                 "tail": True,
             })
-    return specs, _format_weekend_trough(wk)
+    return specs, _format_weekend_trough(wk, catalog=ctx["catalog"])
 
 
 def _build_badges_weekend_gashapon(ctx: dict) -> tuple[list[dict], str]:
@@ -1545,7 +1756,7 @@ def _build_badges_weekend_gashapon(ctx: dict) -> tuple[list[dict], str]:
                     "style": "best" if can_b else "warn",
                     "tail": True,
                 })
-    return specs, _format_weekend_trough(wk)
+    return specs, _format_weekend_trough(wk, catalog=ctx["catalog"])
 
 
 def _build_badges_weekend_minigame(ctx: dict) -> tuple[list[dict], str]:
@@ -1605,7 +1816,7 @@ def _build_badges_weekend_minigame(ctx: dict) -> tuple[list[dict], str]:
                         "style": "second",
                         "tail": True,
                     })
-    return specs, _format_weekend_trough(wk)
+    return specs, _format_weekend_trough(wk, catalog=ctx["catalog"])
 
 
 def _build_badges_weekend_park(ctx: dict) -> tuple[list[dict], str]:
@@ -1648,7 +1859,7 @@ def _build_badges_weekend_park(ctx: dict) -> tuple[list[dict], str]:
                 "style": "second",
                 "tail": True,
             })
-    return specs, _format_weekend_trough(wk)
+    return specs, _format_weekend_trough(wk, catalog=ctx["catalog"])
 
 
 def _build_badges_weekend_restaurant(ctx: dict) -> tuple[list[dict], str]:
@@ -1691,7 +1902,7 @@ def _build_badges_weekend_restaurant(ctx: dict) -> tuple[list[dict], str]:
                 "style": "second",
                 "tail": True,
             })
-    return specs, _format_weekend_trough(wk)
+    return specs, _format_weekend_trough(wk, catalog=ctx["catalog"])
 
 
 def _build_badges_skill_choice(ctx: dict) -> tuple[list[dict], str]:
@@ -1805,11 +2016,12 @@ def _build_badges_match_ready(ctx: dict) -> tuple[list[dict], str]:
         if inum <= 0:
             continue
         if iprice == 0:
-            free_items.append(catalog.get(iid, {}).get("short", f"#{iid}"))
+            meta_f = catalog.get(iid, {})
+            free_items.append(meta_f.get("name") or meta_f.get("short") or f"#{iid}")
         elif is_final_match and iprice <= gold_now:
             meta_i = catalog.get(iid, {})
-            if meta_i.get("type") in ("stat", "stat_special"):
-                buyable_final.append((meta_i.get("short", f"#{iid}"), iprice))
+            if meta_i.get("cat") == "stat" or meta_i.get("type") in ("stat", "stat_special"):
+                buyable_final.append((meta_i.get("name") or meta_i.get("short") or f"#{iid}", iprice))
 
     need_shop = False
     if show_shop and free_items:
@@ -1855,13 +2067,50 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
         return [], ""
     state = ctx["state"]
     last_wk_adv = ctx["last_wk_adv"]
+    catalog = ctx["catalog"]
     if int(state.get("exp_round", 0) or 0) >= 49:
         gold_now = int(state.get("gold", 0) or 0)
+        s_items = state.get("store_items") or []
+        final_names: list[str] = []
+        for it in s_items:
+            iid, inum, iprice = int(it.get("id", 0) or 0), int(it.get("num", 0) or 0), int(it.get("price", 0) or 0)
+            if inum <= 0 or iprice > gold_now:
+                continue
+            meta_i = catalog.get(iid, {})
+            if iprice == 0 or meta_i.get("cat") == "stat" or meta_i.get("type") in ("stat", "stat_special"):
+                nm = str(meta_i.get("name") or meta_i.get("short") or f"#{iid}")
+                if nm not in final_names:
+                    final_names.append(nm)
+        if final_names:
+            return [], f"决赛清仓｜余{gold_now}金买：{'/'.join(final_names[:3])}"
         return [], f"决赛前清仓｜余{gold_now}金优先全买属性书/特调"
     if int(state.get("round_type", 1) or 1) == 2 and last_wk_adv:
-        shop_s = strip_markup_to_clean_text(last_wk_adv.get("shop_one_line", "按路线预算选购"))[:40]
-        return [], f"商店｜{shop_s}"
+        # 商店内推荐严格与进店前同源：直接消费 DP 产出的 recommended_shop_buys，绝不再把货架库存 shop_one_line 当推荐展示
+        rec_buys = last_wk_adv.get("recommended_shop_buys") or []
+        rec_txt = _format_rec_buys_for_hud(rec_buys, catalog=catalog, state=state, compact=False)
+        if rec_txt:
+            return [], f"商店｜推荐买：{rec_txt}"
+        free_t = strip_markup_to_clean_text(last_wk_adv.get("hud_free_tip") or "")
+        shop_t = strip_markup_to_clean_text(last_wk_adv.get("hud_shop_tip") or "")
+        fallback_parts = []
+        if free_t:
+            m_free = re.search(r"【([^】]+)】", free_t)
+            fallback_parts.append(f"0金领{m_free.group(1)}" if m_free else "0金免费领")
+        if shop_t:
+            cleaned_tip = re.sub(r"^商店好货[：:]\s*", "", shop_t).strip()
+            if cleaned_tip:
+                fallback_parts.append(cleaned_tip)
+        if fallback_parts:
+            return [], f"商店｜推荐买：{' + '.join(fallback_parts)}"
+        return [], "商店｜本回合无必买道具，留金按路线行动"
     scored = ctx["last_turn_scored"] or []
+    # 平日商店同样与进店前右上角角标严格同源，避免 format_weekday_shop_tip 前置 Buff/日程文字挤掉真实推荐
+    extract_shop_fn = ctx["extract_weekday_shop_badge_fn"]
+    badge_s = extract_shop_fn(state, scored) if extract_shop_fn else ""
+    if badge_s:
+        clean_b = strip_markup_to_clean_text(badge_s)
+        if clean_b:
+            return [], f"商店｜推荐买：{clean_b}"
     shop_tip_fn = ctx["format_weekday_shop_tip_fn"]
     shop_tip_s = (
         shop_tip_fn(
@@ -1873,8 +2122,19 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
         if shop_tip_fn
         else ""
     )
-    clean_s = strip_markup_to_clean_text(shop_tip_s)[:40] if shop_tip_s else "当前无必买道具，省钱备战周末扭蛋"
-    return [], f"商店｜{clean_s}"
+    if shop_tip_s:
+        # 仅保留真实购买建议段，剔除纯 Buff 状态或日程前瞻提示
+        raw_segs = [seg.strip() for seg in re.split(r"\s*\|\s*", shop_tip_s) if seg.strip()]
+        buy_segs = [
+            strip_markup_to_clean_text(seg)
+            for seg in raw_segs
+            if any(k in seg for k in ("买", "0金", "囤药", "商店【"))
+            and not seg.lstrip("💡 ").startswith(("✨Buff", "📅", "⏳", "🚫"))
+        ]
+        buy_segs = [s for s in buy_segs if s]
+        if buy_segs:
+            return [], f"商店｜推荐买：{' · '.join(buy_segs)}"
+    return [], "商店｜当前无必买道具，留金备战周末"
 
 
 MODE_BADGE_BUILDERS: dict[str, Callable[[dict], tuple[list[dict], str]]] = {

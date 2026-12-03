@@ -669,6 +669,169 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
         self.assertEqual(best_sat_map["left"], "★ 两天447")
         self.assertIn("(今+110)", best_sat_map["right"])
 
+    def test_store_mode_consistency_and_gamble_potion_order(self):
+        """回归第6周周日 93/130 实机现场：进商店前后推荐严格同源、不把货架库存当推荐、赌狗药排在稳药前并明示先赌后补。"""
+        import live_coach as lc
+
+        st = lc.make_initial_state()
+        st["round_type"] = 2
+        st["exp_round"] = 42
+        st["weekend_day"] = 2
+        st["ps"] = 93
+        st["ps_max"] = 130
+        st["gold"] = 684
+        st["store_items"] = [
+            {"id": 1101, "num": 2, "price": 60},  # 意识秘籍
+            {"id": 1061, "num": 2, "price": 60},  # 弹跳秘籍
+            {"id": 1002, "num": 2, "price": 50},  # 精力饮料+
+            {"id": 1162, "num": 1, "price": 40},  # 怪味饮料+
+        ]
+        wk_adv = {
+            "day_tag": "第6周·周日(2/2)",
+            "is_two_day_plan": False,
+            "best_ev": 184.0,
+            "best_act": (6, 17),
+            "best_compact": "🛒意识秘籍(60金·+20意识·实+19)+弹跳秘籍(60金·+20弹跳·实+10) + 🎰抽扭蛋【🌈投射+100彩蛋(实+50)】(120金)",
+            "shop_one_line": "🛒 商店货架: ⚡精力饮料+×2(50金+45体)/怪味饮料+×1(40金50%+60/0体) | 🌟意识秘籍(60金)",
+            "recommended_shop_buys": [
+                {"id": 1101, "count": 1, "cat": "stat", "reason": "周末投资(+20意识·实+19)"},
+                {"id": 1061, "count": 1, "cat": "stat", "reason": "周末投资(+20弹跳·实+10)"},
+            ],
+            "hud_free_tip": "",
+            "hud_shop_tip": "",
+        }
+        w_specs, w_trough = hud_badges.build_badges_for_mode(
+            "weekend_main", st, last_wk_adv=wk_adv, store_item_catalog=lc.STORE_ITEM_CATALOG
+        )
+        _, s_trough = hud_badges.build_badges_for_mode(
+            "store", st, last_wk_adv=wk_adv, store_item_catalog=lc.STORE_ITEM_CATALOG
+        )
+        # 1) 进店后严格显示 recommended_shop_buys，绝不泄出货架上的精力饮料+×2 / 怪味饮料+×1
+        self.assertIn("意识秘籍(60金·实+19)", s_trough)
+        self.assertIn("弹跳秘籍(60金·实+10)", s_trough)
+        self.assertNotIn("精力饮料", s_trough)
+        self.assertNotIn("怪味饮料", s_trough)
+        self.assertNotIn("商店｜商店:", s_trough)
+        # 2) 进店前右上角胶囊与顶栏同时展示道具名和后续扭蛋动作（且核心行动置顶不被商店挤掉）
+        shop_pill = next(sp for sp in w_specs if sp.get("left") == "商店")
+        self.assertIn("意识秘籍", shop_pill["right"])
+        self.assertIn("弹跳秘籍", shop_pill["right"])
+        self.assertIn("买意识秘籍+弹跳秘籍", w_trough)
+        self.assertIn("抽扭蛋", w_trough)
+        w_body = w_trough.split("｜", 1)[1]
+        self.assertTrue(w_body.startswith(("🎰抽扭蛋", "抽扭蛋")), f"周末顶栏应把核心行动置顶防 44 字截断: {w_trough}")
+        self.assertLessEqual(len(w_body), 44)
+
+        # 2b) 多件店货(>=3件)且含多段 ` + ` 前置买单时：行动恒置顶、店货自动收束为「逛店买N件」，绝不裁掉行动
+        wk_many = dict(
+            wk_adv,
+            best_compact=(
+                "🛒意识秘籍(60金·+20意识·实+10)+专属双维饮料(60金·双推+20·实+10)+随机属性饮(30金·随机+10·实均+5)"
+                " + 精力饮料+(+45体)"
+                " + 🎰抽扭蛋【🌈投射+100彩蛋(实+50)】(120金)"
+            ),
+            recommended_shop_buys=[
+                {"id": 1101, "count": 1, "cat": "stat", "reason": "周末投资(+20意识·实+10)"},
+                {"id": 13031, "count": 1, "cat": "stat", "reason": "周末投资(双推+20·实+10)"},
+                {"id": 1041, "count": 1, "cat": "stat", "reason": "周末投资(随机+10·实均+5)"},
+                {"id": 1002, "count": 1, "cat": "stamina", "reason": "周末回体(精力饮料+)"},
+            ],
+        )
+        _, many_trough = hud_badges.build_badges_for_mode(
+            "weekend_main", st, last_wk_adv=wk_many, store_item_catalog=lc.STORE_ITEM_CATALOG
+        )
+        many_body = many_trough.split("｜", 1)[1]
+        self.assertTrue(
+            many_body.startswith(("🎰抽扭蛋【🌈投射+100彩蛋(实+50)】(120金)", "抽扭蛋【投射+100彩蛋(实+50)】(120金)")),
+            f"多件店货时核心行动应完整置顶: {many_trough}",
+        )
+        self.assertIn("逛店买4件", many_body)
+        self.assertNotIn("精力饮料+", many_body)
+        self.assertLessEqual(len(many_body), 44)
+
+        # 3) 周末无推荐买单时，商店内明确提示留金，不回退到货架库存药水
+        wk_empty = dict(wk_adv, recommended_shop_buys=[])
+        _, s_empty = hud_badges.build_badges_for_mode(
+            "store", st, last_wk_adv=wk_empty, store_item_catalog=lc.STORE_ITEM_CATALOG
+        )
+        self.assertIn("无必买", s_empty)
+        self.assertNotIn("精力饮料", s_empty)
+
+        # 4) 赌狗怪味饮料 + 稳定精力饮料同时推荐时：先赌后补，且在引擎与 HUD 中保持同序
+        wk_mix = dict(
+            wk_adv,
+            recommended_shop_buys=[
+                {"id": 1002, "count": 1, "cat": "stamina", "reason": "周末回体(精力饮料+)"},
+                {"id": 1162, "count": 1, "cat": "stamina", "reason": "先赌回体(怪味饮料+)"},
+            ],
+        )
+        m_specs, _ = hud_badges.build_badges_for_mode(
+            "weekend_main", st, last_wk_adv=wk_mix, store_item_catalog=lc.STORE_ITEM_CATALOG
+        )
+        _, m_store = hud_badges.build_badges_for_mode(
+            "store", st, last_wk_adv=wk_mix, store_item_catalog=lc.STORE_ITEM_CATALOG
+        )
+        pot_pill = next(sp for sp in m_specs if sp.get("left") == "买药")
+        self.assertIn("先赌怪味饮料+→未中补精力饮料+", pot_pill["right"])
+        self.assertIn("先赌怪味饮料+(40金·50%+60/0体)→未中补精力饮料+(50金+45体)", m_store)
+
+        # 5) EV 引擎 plan_shop_potions 混选赌狗药与稳药时，items[0] 必为赌狗药且文案明示「先赌…→未中补…」
+        import ev_engine as ev
+        st_low = lc.make_initial_state()
+        st_low["round_type"] = 2
+        st_low["exp_round"] = 20
+        st_low["weekend_day"] = 2
+        st_low["ps"] = 30
+        st_low["ps_max"] = 130
+        st_low["gold"] = 300
+        st_low["store_items"] = [
+            {"id": 1002, "num": 1, "price": 50},  # 精力饮料+ (+45)
+            {"id": 1162, "num": 1, "price": 35},  # 怪味饮料+ (50%+60/0)
+        ]
+        strat = lc.load_strategy()
+        shop_ctx = ev._build_weekend_shop_optimizer(
+            st_low,
+            strat,
+            {
+                "ps": 30,
+                "ps_cap": 130,
+                "gold": 300,
+                "props": st_low["props"],
+                "prop_max": st_low["prop_max"],
+                "round_num": 10,
+                "wk_day": 2,
+                "sched_ctx": ev.get_upcoming_schedule_context(st_low),
+                "arch": ev.detect_lineup_archetype(st_low, strat),
+                "arch_shop_stat_buy": False,
+                "week_no": 3,
+                "next_week_trains": 5,
+                "is_final_single_weekend": False,
+                "gold_keep_unit_ev": 0.30,
+                "note_egg_exhausted": True,
+            },
+        )
+        pot_mix = shop_ctx["plan_shop_potions"](30, 300, allow_gamble=True)
+        pot_ids = [it["id"] for it in pot_mix["items"]]
+        self.assertEqual(pot_ids, [1162, 1002], f"30/130 低体混买药水应同时入选且赌狗药排首位: {pot_mix}")
+        self.assertIn("先赌怪味饮料+", pot_mix["str"])
+        self.assertIn("→未中补精力饮料+", pot_mix["str"])
+
+        # 6) 平日商店与进店前角标同源（不被前置 Buff/日程文案挤掉）
+        st_wd = lc.make_initial_state()
+        st_wd["round_type"] = 1
+        st_wd["exp_round"] = 9
+        st_wd["ps"] = 85
+        st_wd["gold"] = 250
+        _, wd_store = hud_badges.build_badges_for_mode(
+            "store",
+            st_wd,
+            store_item_catalog=lc.STORE_ITEM_CATALOG,
+            extract_weekday_shop_badge_fn=lambda _s, _sc: "🛒 刷店前买精力饮料×2(60金)",
+            format_weekday_shop_tip_fn=lambda _s, **_kw: "💡 ✨Buff:同心护符(3天) | 📅明日R10集训回+30体 | 🛒明日刷店囤药",
+        )
+        self.assertIn("推荐买：刷店前买精力饮料×2(60金)", wd_store)
+        self.assertNotIn("Buff", wd_store)
+
 
 if __name__ == "__main__":
     unittest.main()

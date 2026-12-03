@@ -12,8 +12,8 @@
         "label": "选项1(稳回精力⚡+10)"
       },
       "2": {
-        "count": 15,
-        "effect_id": 397,
+        "count": 16,
+        "effect_id": 396,
         "ps": 30,
         "coins": 0,
         "props": {},
@@ -26,7 +26,7 @@
     "name": "器材加成-70熟练度",
     "branches": {
       "1": {
-        "count": 94,
+        "count": 96,
         "effect_id": 41004181,
         "ps": 40,
         "coins": 0,
@@ -45,7 +45,7 @@
         "random_max_prop": 80
       },
       "3": {
-        "count": 41,
+        "count": 42,
         "effect_id": 41004183,
         "ps": 0,
         "coins": 40,
@@ -59,7 +59,7 @@
     "name": "器材加成-100熟练度",
     "branches": {
       "1": {
-        "count": 92,
+        "count": 95,
         "effect_id": 41004184,
         "ps": 70,
         "coins": 0,
@@ -175,7 +175,7 @@
         "label": "选项1(婉拒加练·⚡精力+10)"
       },
       "2": {
-        "count": 2,
+        "count": 4,
         "effect_id": 439,
         "ps": 0,
         "coins": 0,
@@ -440,7 +440,7 @@
         "est_stat_ev": 18.0
       },
       "2": {
-        "count": 11,
+        "count": 12,
         "effect_id": 392,
         "ps": 10,
         "coins": 0,
@@ -503,7 +503,7 @@
     "name": "绝杀登屏",
     "branches": {
       "1": {
-        "count": 41,
+        "count": 42,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -577,7 +577,7 @@
     "name": "与路人的闲聊",
     "branches": {
       "1": {
-        "count": 34,
+        "count": 35,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -677,7 +677,7 @@
     "name": "免费会员",
     "branches": {
       "1": {
-        "count": 33,
+        "count": 34,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -751,7 +751,7 @@
     "name": "广播站支持",
     "branches": {
       "1": {
-        "count": 32,
+        "count": 33,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -776,7 +776,7 @@
     "name": "奶茶与蛋白粉",
     "branches": {
       "1": {
-        "count": 15,
+        "count": 16,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -785,7 +785,7 @@
         "label": "选项1(上/左·稳回精力)"
       },
       "2": {
-        "count": 4,
+        "count": 5,
         "effect_id": 7145,
         "ps": 0,
         "coins": 0,
@@ -900,7 +900,7 @@
     "name": "柠檬攻击",
     "branches": {
       "1": {
-        "count": 46,
+        "count": 47,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -949,7 +949,7 @@
     "name": "柠檬汁整蛊",
     "branches": {
       "1": {
-        "count": 16,
+        "count": 17,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1023,7 +1023,7 @@
     "name": "理事长的神秘理疗",
     "branches": {
       "1": {
-        "count": 79,
+        "count": 80,
         "effect_id": 401,
         "ps": 10,
         "coins": 0,
@@ -1045,8 +1045,8 @@
         "random_rec_prop": true
       },
       "3": {
-        "count": 28,
-        "effect_id": 404,
+        "count": 30,
+        "effect_id": 405,
         "ps": 0,
         "coins": 0,
         "props": {},
@@ -1076,7 +1076,7 @@
     "name": "模拟器,启动！",
     "branches": {
       "1": {
-        "count": 21,
+        "count": 23,
         "effect_id": 1,
         "ps": 0,
         "coins": 0,
@@ -1153,7 +1153,7 @@
     "name": "海边的波子汽水",
     "branches": {
       "1": {
-        "count": 32,
+        "count": 34,
         "effect_id": null,
         "ps": 60,
         "coins": 0,
@@ -1174,7 +1174,7 @@
     "name": "平板支撑",
     "branches": {
       "1": {
-        "count": 14,
+        "count": 15,
         "effect_id": 1126,
         "ps": 30,
         "coins": 0,
@@ -1208,8 +1208,8 @@
         "label": "选项1(稳拿💪体能+10)"
       },
       "2": {
-        "count": 67,
-        "effect_id": 615,
+        "count": 69,
+        "effect_id": 616,
         "ps": 0,
         "coins": 0,
         "props": {
@@ -1303,7 +1303,7 @@
     "name": "古典乐爱好者",
     "branches": {
       "1": {
-        "count": 19,
+        "count": 20,
         "effect_id": null,
         "ps": 0,
         "coins": 0,
@@ -1588,7 +1588,7 @@
     "name": "脱落的篮网",
     "branches": {
       "1": {
-        "count": 8,
+        "count": 9,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1611,7 +1611,7 @@
     "name": "训练计划是",
     "branches": {
       "1": {
-        "count": 18,
+        "count": 19,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1624,7 +1624,7 @@
     "name": "平台变更",
     "branches": {
       "1": {
-        "count": 21,
+        "count": 23,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1683,7 +1683,7 @@
     "name": "错配的Bgm",
     "branches": {
       "1": {
-        "count": 15,
+        "count": 18,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1706,7 +1706,7 @@
     "name": "心理辅导",
     "branches": {
       "1": {
-        "count": 9,
+        "count": 10,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1729,7 +1729,7 @@
     "name": "优质水果",
     "branches": {
       "1": {
-        "count": 10,
+        "count": 12,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1801,7 +1801,7 @@
     "name": "钥匙遗失",
     "branches": {
       "1": {
-        "count": 15,
+        "count": 17,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1824,7 +1824,7 @@
     "name": "篮球事故",
     "branches": {
       "1": {
-        "count": 17,
+        "count": 18,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -2026,7 +2026,7 @@
     "name": "最快的第一步",
     "branches": {
       "1": {
-        "count": 4,
+        "count": 5,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -2122,12 +2122,22 @@
     "name": "追寻踪迹",
     "branches": {
       "1": {
-        "count": 5,
+        "count": 6,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
         "props": {},
         "max_props": {}
+      },
+      "2": {
+        "count": 1,
+        "effect_id": 7162,
+        "ps": 0,
+        "coins": 0,
+        "props": {},
+        "max_props": {
+          "105": 30
+        }
       }
     }
   },

@@ -18,7 +18,7 @@ import time
 from collections import deque
 from typing import Optional
 
-from edu_log_parser import apply_facility_book_purchase
+from edu_log_parser import apply_facility_book_purchase, extract_complete_edu_model_token
 import live_coach as lc
 
 # 库存变动脏标事件表：(日志关键字, 域 equip|note, 人类可读提示)
@@ -496,29 +496,27 @@ class LiveLogMirror:
                 self._set_cur_main_actor_id(int(am_any.group(1)))
         token_updated = False
 
-        if self._edu_buf and line.rstrip().endswith("}"):
-            em = re.search(r"\[EDU_MODEL\] 更新育成数据\s*\{(?:\n.*?\n\}|[^\n]*\})\s*$", self._edu_buf, re.S)
-            if em:
-                tok = em.group(0)
-                self._edu_buf = ""
-                prev_exp_round = int(self.state.get("exp_round") or 0)
-                lc.update_state_from_token(self.state, tok)
-                if self.state.get("main_char_id"):
-                    self._set_cur_main_actor_id(int(self.state["main_char_id"]))
-                cur_exp_round = int(self.state.get("exp_round") or 0)
-                cur_round_type = int(self.state.get("round_type", 1) or 1)
-                token_updated = True
-                if "edu_store_info" in tok and self.state.get("store_open") is False:
-                    self.state["store_buy_pending"] = False
-                if "train_cmds = {}" in tok:
-                    self._set_train_cmds([])
-                elif cur_round_type == 1 and "train_cmds" in tok:
-                    cmds = lc.parse_train_cmd_block(tok)
-                    if len(cmds) == 6:
-                        self._set_train_cmds(cmds)
-                elif cur_round_type != 1 or (prev_exp_round > 0 and cur_exp_round != prev_exp_round):
-                    # 跨天推进或切入周末/比赛日而当前包尚未携带新平日 train_cmds 时，清空前一天残留训练面板
-                    self._set_train_cmds([])
+        tok = extract_complete_edu_model_token(self._edu_buf, line) if self._edu_buf else None
+        if tok:
+            self._edu_buf = ""
+            prev_exp_round = int(self.state.get("exp_round") or 0)
+            lc.update_state_from_token(self.state, tok)
+            if self.state.get("main_char_id"):
+                self._set_cur_main_actor_id(int(self.state["main_char_id"]))
+            cur_exp_round = int(self.state.get("exp_round") or 0)
+            cur_round_type = int(self.state.get("round_type", 1) or 1)
+            token_updated = True
+            if "edu_store_info" in tok and self.state.get("store_open") is False:
+                self.state["store_buy_pending"] = False
+            if "train_cmds = {}" in tok:
+                self._set_train_cmds([])
+            elif cur_round_type == 1 and "train_cmds" in tok:
+                cmds = lc.parse_train_cmd_block(tok)
+                if len(cmds) == 6:
+                    self._set_train_cmds(cmds)
+            elif cur_round_type != 1 or (prev_exp_round > 0 and cur_exp_round != prev_exp_round):
+                # 跨天推进或切入周末/比赛日而当前包尚未携带新平日 train_cmds 时，清空前一天残留训练面板
+                self._set_train_cmds([])
 
         if record_events and (ui_res.get("changed") or ui_res.get("skill_popup_ready") or token_updated):
             events.append({"kind": "state_changed", "mode": ui_res.get("mode", "")})

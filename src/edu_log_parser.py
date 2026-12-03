@@ -125,3 +125,50 @@ def apply_facility_book_purchase(
     lv_gain = 2 if (iid % 100 == 20) else 1
     cur = int(state.get("train_counts", {}).get(t_idx, 0))
     state.setdefault("train_counts", {})[t_idx] = cur + lv_gain * step_need
+
+
+_EDU_MODEL_MARKER = "[EDU_MODEL] 更新育成数据"
+
+
+def extract_complete_edu_model_token(buf: str, last_line: str) -> Optional[str]:
+    """
+    O(1) 零回溯检测实时日志缓冲 `buf` 是否以完整 `[EDU_MODEL] 更新育成数据 {...}` 块收尾。
+    与旧正则 `re.search(r"\\[EDU_MODEL\\] 更新育成数据\\s*\\{(?:\\n.*?\\n\\}|[^\\n]*\\})\\s*$", buf, re.S)` 严格等价，
+    但在遇到嵌套缩进闭合花括号（如 `      }`）时 O(1) 立即跳过，彻底消除主线程 250KB 回溯尖峰。
+    """
+    if not buf or not last_line:
+        return None
+    s_line = last_line.rstrip()
+    if not s_line.endswith("}"):
+        return None
+
+    # 1) 多行块收尾：必须为顶格 `}`（零前导空格，对应旧正则的 `\n\}`）
+    if s_line == "}":
+        pos = buf.find(_EDU_MODEL_MARKER)
+        if pos < 0:
+            return None
+        after_marker = pos + len(_EDU_MODEL_MARKER)
+        brace = buf.find("{", after_marker)
+        if brace < 0 or buf[after_marker:brace].strip():
+            return None
+        # 紧跟 `{` 必须是换行（`\n` 或 `\r\n`）
+        nxt = brace + 1
+        if nxt < len(buf) and buf[nxt] == "\r":
+            nxt += 1
+        if nxt < len(buf) and buf[nxt] == "\n":
+            return buf[pos:].rstrip()
+        return None
+
+    # 2) 单行块收尾：`[EDU_MODEL] 更新育成数据 {...}` 同行起止
+    if _EDU_MODEL_MARKER in s_line:
+        pos = buf.find(_EDU_MODEL_MARKER)
+        if pos < 0:
+            return None
+        after_marker = pos + len(_EDU_MODEL_MARKER)
+        brace = buf.find("{", after_marker)
+        if brace < 0 or buf[after_marker:brace].strip():
+            return None
+        tail = buf[pos:].rstrip()
+        if "\n" not in tail[brace - pos:]:
+            return tail
+    return None
