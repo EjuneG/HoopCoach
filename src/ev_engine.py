@@ -615,6 +615,20 @@ def has_doumeki_star2(state: dict) -> bool:
     return tmap.get(10132, 0) > 0 or tmap.get("10132", 0) > 0
 
 
+def is_note_egg_exhausted(state: dict) -> bool:
+    """
+    判定本局是否已出现过或已购入 #82『直接计算一次笔记』彩蛋。
+    目前无证据表明一局内会出现两次笔记彩蛋：一旦本局已刷出过（含当回合扭蛋池正展示 #82）或已购入，
+    后续将取消一切以「留金币买笔记彩蛋」为目的的策略倾向（当回合对眼前这颗 #82 本身的购买推荐不受影响）。
+    """
+    if not isinstance(state, dict):
+        return False
+    if bool(state.get("note_egg_bought", False)) or bool(state.get("note_egg_seen", False)):
+        return True
+    g_list = state.get("gashapon_list") or []
+    return any(int(item.get("cfg_id", 0) or 0) == 82 for item in g_list)
+
+
 def get_stamina_unit_ev(state: dict, ps_override: int = None) -> float:
     """
     全局统一的 1 点不溢出精力（体力）边际有效属性当量 (EV)：
@@ -4031,7 +4045,7 @@ def get_weekday_gold_reserve(state: dict) -> tuple[int, str]:
         task_reserve = max(0, target - passive_match - passive_sat - passive_camp)
 
     note_reserve = 0
-    if not bool(state.get("note_egg_bought", False)) and week_no <= 5:
+    if not is_note_egg_exhausted(state) and week_no <= 5:
         sat_pending = sat_allow if day_idx < 5 else 0
         fixed_before_sat = 30 if exp_r == 9 else 0
         note_reserve = max(0, 120 - sat_pending - fixed_before_sat)
@@ -4161,10 +4175,10 @@ def calc_keep_gold_ev(rem_gold: float, state: dict, is_final_single_weekend: boo
         g2 = max(0.0, min(g, tier2_cap) - tier1_cap)
         g3 = max(0.0, g - max(tier1_cap, tier2_cap))
         return round((g1 * 0.28 + g2 * 0.16 + g3 * 0.08) * (1.0 + (arch_gold_mult - 1.0) * 0.5), 1)
-    note_egg_bought = bool(state.get("note_egg_bought", False))
+    note_egg_done = is_note_egg_exhausted(state)
     if week_no == 3:
-        if note_egg_bought:
-            # 本局已买过 #82 彩蛋笔记（单局限 1 次）：不再需要为它硬攒 120 金，仅保留海滩周买药/普通周转金的平滑估价
+        if note_egg_done:
+            # 本局已出现/购入 #82 彩蛋笔记（无证据表明一局出现2次）：不再为它硬攒 120 金，仅保留海滩周买药/普通周转金的平滑估价
             need_base = max(0.0, 60.0 - sat_allow)
             buf_cap = need_base + 80.0
             g0 = min(g, need_base)
@@ -4182,10 +4196,10 @@ def calc_keep_gold_ev(rem_gold: float, state: dict, is_final_single_weekend: boo
         return round((g0 * 0.56 + g1 * 0.38 + g2 * 0.26 + g3 * 0.18) * arch_gold_mult, 1)
     # 第1、2、4、5周：下周一均有比赛固定 +70 金！留 50 金即可在下周六凑满 120 金（50+70=120），50~120 金为平日买药/T0道具及连抽缓冲
     passive_next = 70.0 + sat_allow
-    need_120 = 0.0 if note_egg_bought else max(0.0, 120.0 - passive_next)  # 已买笔记或有 80/110 金周六补助时无需凑 120 金！
+    need_120 = 0.0 if note_egg_done else max(0.0, 120.0 - passive_next)  # 已出现笔记或有 80/110 金周六补助时无需凑 120 金！
     buf_cap = (
         (45.0 if (sat_allow >= 80.0 and week_no >= 4) else 90.0)
-        if note_egg_bought
+        if note_egg_done
         else (need_120 + (45.0 if (sat_allow >= 80.0 and week_no >= 4) else 70.0))
     )
     g0 = min(g, need_120)
@@ -4198,7 +4212,7 @@ def calc_keep_gold_ev(rem_gold: float, state: dict, is_final_single_weekend: boo
     w_mult = 1.0 if week_no <= 4 else 0.88
     # 第5周：>200 金的富余部分边际价值显著下降（实测第6周周末常攒 500+、R48 余 700+ 金花不完），g3 系数 0.18 ➔ 0.11（折后约 0.10/金）
     g3_rate = 0.18 if week_no <= 4 else 0.11
-    if note_egg_bought:
+    if note_egg_done:
         return round((g1 * 0.38 + g2 * 0.26 + g3 * g3_rate) * w_mult * arch_gold_mult, 1)
     return round((g0 * 0.62 + g1 * 0.40 + g2 * 0.28 + g3 * g3_rate) * w_mult * arch_gold_mult, 1)
 
@@ -4230,8 +4244,8 @@ def calc_sunday_blind_gasha_ev(
     high_roll_t3 = 12.0 if rem_turns >= 14 else (8.0 if rem_turns >= 10 else (3.0 if rem_turns >= 4 else 0.0))
     high_roll_t2 = 6.0 if rem_turns >= 14 else (3.0 if rem_turns >= 10 else 0.0)
     arch_g_mult = float(detect_lineup_archetype(state).get("gasha_ev_mult", 1.0))
-    # 82 号彩蛋笔记在任何流派都保底 100% 原值，仅对非笔记扭蛋池按流派微调；本局已购入 #82 后彩蛋池不再计入笔记溢价
-    if bool(state.get("note_egg_bought", False)):
+    # 82 号彩蛋笔记在任何流派都保底 100% 原值，仅对非笔记扭蛋池按流派微调；本局已出现/购入 #82 后彩蛋池不再计入笔记溢价
+    if is_note_egg_exhausted(state):
         tier4_ev = round((0.90 * 112.0 + 0.10 * 12.0 + 5.6 + high_roll_t4 * 0.7) * arch_g_mult, 1)
     else:
         tier4_ev = round(0.16 * note_ev + (0.74 * 112.0 + 0.10 * 12.0 + 5.6 + high_roll_t4) * arch_g_mult, 1)
@@ -5413,6 +5427,8 @@ def _solve_weekend_dp_routes(
     if wk_day == 1 and not is_final_single_weekend:
         routes = []
         can_doumeki_sun_train = has_weekend_train and has_doumeki_star2(state)
+        note_egg_done_wk = is_note_egg_exhausted(state)
+        protect_sun_note_egg = can_doumeki_sun_train and (not note_egg_done_wk) and (week_no <= 5)
 
         def _append_sunday_train_joint_route(
             route_prefix: str,
@@ -5530,7 +5546,7 @@ def _solve_weekend_dp_routes(
             hr_t3 = 12.0 if rem_turns_g >= 14 else (8.0 if rem_turns_g >= 10 else (3.0 if rem_turns_g >= 4 else 0.0))
             hr_t2 = 6.0 if rem_turns_g >= 14 else (3.0 if rem_turns_g >= 10 else 0.0)
             arch_g_m = float(detect_lineup_archetype(state).get("gasha_ev_mult", 1.0))
-            if bool(state.get("note_egg_bought", False)):
+            if note_egg_done_wk:
                 t4_ev_g = round((0.90 * 112.0 + 0.10 * 12.0 + 5.6 + hr_t4 * 0.7) * arch_g_m, 1)
             else:
                 t4_ev_g = round(0.16 * note_ev_g + (0.74 * 112.0 + 0.10 * 12.0 + 5.6 + hr_t4) * arch_g_m, 1)
@@ -5591,7 +5607,20 @@ def _solve_weekend_dp_routes(
                                 exp_sun_tot += p_joint * best_non_tr
                                 skip_train_prob += p_joint
 
-            tot_ev_j = round(eff_sat_ev + exp_sun_tot, 1)
+            # 2星百目鬼灵活加训护金：本局尚未出现 #82 彩蛋笔记且 W1~W5 时，避免周六花钱打穿周日 120 金(特价60金)彩蛋笔记底仓；
+            # 若周六通过打工把资金从 <120 补足到 >=120，则给予温和的彩蛋解锁激励。
+            note_egg_guard_adj = 0.0
+            note_egg_guard_tag = ""
+            if protect_sun_note_egg:
+                sun_egg_floor = c4
+                if gold >= sun_egg_floor > gold_sun:
+                    note_egg_guard_adj = -55.0
+                    note_egg_guard_tag = f"·⚠️破{sun_egg_floor}金笔记线"
+                elif gold < sun_egg_floor <= gold_sun:
+                    note_egg_guard_adj = 18.0
+                    note_egg_guard_tag = f"·凑足{sun_egg_floor}金等笔记"
+
+            tot_ev_j = round(eff_sat_ev + exp_sun_tot + note_egg_guard_adj, 1)
             skip_pct = int(round(skip_train_prob * 100.0))
             shop_j_parts = [x for x in (inv_t["str"], pot_t["str"]) if x]
             shop_j_pre = f"🛒{'+'.join(shop_j_parts)} + " if shop_j_parts else ""
@@ -5600,8 +5629,9 @@ def _solve_weekend_dp_routes(
                 "key": f"{route_prefix}_sun_train",
                 "sat_family": sat_family,
                 "total_ev": tot_ev_j,
-                "compact": f"①周六 {sat_str} ➔ ②周日 {shop_j_pre}🏋️留待周日加训(看池机动{risk_tag})",
+                "compact": f"①周六 {sat_str} ➔ ②周日 {shop_j_pre}🏋️留待周日加训(看池机动{risk_tag}{note_egg_guard_tag})",
                 "skip_train_prob": round(skip_train_prob, 3),
+                "_note_egg_guarded": True,
             })
 
         def _append_sunday_work_routes(
@@ -5859,7 +5889,7 @@ def _solve_weekend_dp_routes(
             pot_c2 = plan_shop_potions(ps, gold_after_mg)
             rem_for_sun_g = gold_after_mg - pot_c2["cost"]
             min_gasha_c2 = 30 if gasha_disc_active else 60
-            high_gasha_c2 = 50 if gasha_disc_active else 100
+            high_gasha_c2 = (60 if gasha_disc_active else 120) if (not note_egg_done_wk and week_no <= 5) else (50 if gasha_disc_active else 100)
             if gold_after_mg >= min_gasha_c2:
                 best_ev_c2 = -1e9
                 best_compact_c2 = ""
@@ -6202,7 +6232,7 @@ def _solve_weekend_dp_routes(
                 pot_e2 = plan_shop_potions(ps_after_t, gold_after_t, extra_w_gain=t_w_gain)
                 rem_for_sun_e2 = gold_after_t - pot_e2["cost"]
                 min_gasha_e2 = 30 if gasha_disc_active else 60
-                high_gasha_e2 = 50 if gasha_disc_active else 100
+                high_gasha_e2 = (60 if gasha_disc_active else 120) if (not note_egg_done_wk and week_no <= 5) else (50 if gasha_disc_active else 100)
                 if gold_after_t >= min_gasha_e2:
                     best_ev_e2 = -1e9
                     best_compact_e2 = ""
@@ -6354,6 +6384,24 @@ def _solve_weekend_dp_routes(
                 "total_ev": round(wl_ev_direct + keep_gold_ev(gold + wl_today_gold), 1),
                 "compact": f"①周六 {wl_short} ➔ ②周日 视刷出池子行动",
             })
+
+        if protect_sun_note_egg:
+            for r_item in routes:
+                if r_item.get("_note_egg_guarded"):
+                    continue
+                fam = r_item.get("sat_family", "")
+                if fam == "sat_gasha" and best_gasha:
+                    sun_egg_floor = 120  # 周六抽蛋消耗了本周扭蛋特价，周日刷出 #82 需 120 金
+                    g_after = gold - int(best_gasha.get("price", 0) or 0)
+                    if gold >= sun_egg_floor > g_after:
+                        r_item["total_ev"] = round(float(r_item["total_ev"]) - 55.0, 1)
+                        r_item["compact"] = f"{r_item['compact']} (⚠️破{sun_egg_floor}金笔记线)"
+                elif fam == "sat_minigame" and best_mg:
+                    sun_egg_floor = 60 if gasha_disc_active else 120
+                    g_after = gold - mg_cost
+                    if gold >= sun_egg_floor > g_after:
+                        r_item["total_ev"] = round(float(r_item["total_ev"]) - 55.0, 1)
+                        r_item["compact"] = f"{r_item['compact']} (⚠️破{sun_egg_floor}金笔记线)"
 
         routes.sort(key=lambda r: r["total_ev"], reverse=True)
         top_route = routes[0]
@@ -6608,8 +6656,8 @@ def _solve_weekend_dp_routes(
         act_st_now = state.get("active_states", set())
         sat_allow_now = 110 if 492 in act_st_now else (80 if 323 in act_st_now else (40 if 322 in act_st_now else 0))
         broke_floor_120 = max(0, 120 - mon_match_gold - sat_allow_now)  # W1/2/4/5为50金，W3(进海滩前)为120金
-        note_egg_bought_now = bool(state.get("note_egg_bought", False))
-        no_work_broke_pen = (0.0 if note_egg_bought_now else (16.0 if (week_no <= 5 and gold < broke_floor_120) else 0.0))
+        note_egg_done_now = is_note_egg_exhausted(state)
+        no_work_broke_pen = (0.0 if note_egg_done_now else (16.0 if (week_no <= 5 and gold < broke_floor_120) else 0.0))
         if next_week_trains > 0:
             inv_r = plan_shop_investments(gold)
             w_r = inv_r["w_gain"]

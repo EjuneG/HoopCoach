@@ -87,6 +87,7 @@ def make_initial_state():
         "fired_70": False,
         "fired_71": False,
         "note_egg_bought": False,
+        "note_egg_seen": False,
         "mgr_energy": 0,
         "mgr_explosive": 0,
         "mgr_max_explosive": 99,
@@ -154,6 +155,7 @@ def clone_state_snapshot(state: dict) -> dict:
         "fired_70": state.get("fired_70", False),
         "fired_71": state.get("fired_71", False),
         "note_egg_bought": bool(state.get("note_egg_bought", False)),
+        "note_egg_seen": bool(state.get("note_egg_seen", False)),
         "mgr_energy": state.get("mgr_energy", 0),
         "mgr_explosive": state.get("mgr_explosive", 0),
         "mgr_max_explosive": state.get("mgr_max_explosive", 99),
@@ -486,6 +488,8 @@ def update_state_from_token(state: dict, tok: str):
         prev_exp_r = int(state.get("exp_round", 0) or 0)
         if exp_r_new <= 2 and prev_exp_r >= 5:
             state["note_egg_bought"] = False
+            state["note_egg_seen"] = False
+            state["gashapon_list"] = []
             state["fired_70"] = False
             state["fired_71"] = False
         state["exp_round"] = exp_r_new
@@ -522,6 +526,7 @@ def update_state_from_token(state: dict, tok: str):
         re.S,
     ):
         state["note_egg_bought"] = True
+        state["note_egg_seen"] = True
 
     # 提取当前持有金币 (currency_list 中 key = 1)
     cm = re.search(r"currency_list\s*=\s*\{\s*(?:\[\d+\]\s*=\s*)?\{key\s*=\s*1,\s*value\s*=\s*(\d+)\}", tok)
@@ -677,6 +682,8 @@ def update_state_from_token(state: dict, tok: str):
                 g_list.append({"idx": idx_i, "cfg_id": cid, "price": price, "mates": mates})
             if g_list:
                 state["gashapon_list"] = g_list
+                if any(int(item.get("cfg_id", 0) or 0) == 82 for item in g_list):
+                    state["note_egg_seen"] = True
 
     # 提取百目鬼『周末加训』标识 (weekend_train) 与周末 6 大训练面板 (weekend_train_cmds，含 2 星百目鬼周日加训)
     wt_flag_m = re.search(r"\bweekend_train\s*=\s*(true|false)", tok)
@@ -1068,6 +1075,10 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
             state["train_anim_lock"] = False
             state["in_story_choice"] = False
             state["cur_skill_choices"] = []
+            if "education.cs_start_education" in line:
+                state["note_egg_bought"] = False
+                state["note_egg_seen"] = False
+                state["gashapon_list"] = []
             _ui_views_discard_suffix(views, *_OCCLUDING_UI_VIEW_SUFFIXES)
         elif "education.cs_end_education" in line:
             state["pre_edu_char_id"] = None

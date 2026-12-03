@@ -1313,6 +1313,108 @@ class TestV010EVCore(unittest.TestCase):
         self.assertEqual(rg_over, 20)
         self.assertAlmostEqual(ev_under / ev_over, 2.0, delta=0.05)
 
+    # ------------------------------------------------------------------
+    # 28. 百目鬼2星灵活加训保120金等周日彩蛋笔记 + 已刷出过笔记彩蛋后全面取消留金倾向
+    # ------------------------------------------------------------------
+    def test_28_doumeki_star2_reserve_120_gold_and_note_egg_seen_disables_all_reserve(self):
+        # 1) 日志解析：扭蛋池出现 #82（即便未买下，note_egg_bought=False）即置位 note_egg_seen=True；新局重置
+        st_tok = lc.make_initial_state()
+        self.assertFalse(st_tok["note_egg_seen"])
+        self.assertFalse(lc.is_note_egg_exhausted(st_tok))
+        lc.update_state_from_token(
+            st_tok,
+            "experience_round = 13\nround_type = 2\n"
+            "team_building_list = { "
+            "[1] = { price = { [1] = {key = 1, value = 120} }, team_building_cfg_id = 82, teammate_data_list = {} }, "
+            "[2] = { price = { [1] = {key = 1, value = 60} }, team_building_cfg_id = 11, teammate_data_list = {} } "
+            "}, team_building_refresh_cnt = 0",
+        )
+        self.assertTrue(st_tok["note_egg_seen"])
+        self.assertFalse(st_tok["note_egg_bought"])
+        self.assertTrue(lc.is_note_egg_exhausted(st_tok))
+        # 新开一局(experience_round=1)自动清零
+        lc.update_state_from_token(st_tok, "experience_round = 1")
+        self.assertFalse(st_tok["note_egg_seen"])
+        self.assertFalse(lc.is_note_egg_exhausted(st_tok))
+
+        # 2) 已出现过笔记彩蛋（note_egg_seen=True, note_egg_bought=False）时，全面取消一切留金买笔记彩蛋的策略倾向
+        st_w1_unseen = _make_base_state(exp_round=2, round_no=2, ps=120, gold=120)
+        st_w1_seen = lc.clone_state_snapshot(st_w1_unseen)
+        st_w1_seen["note_egg_seen"] = True
+        self.assertEqual(lc.get_weekday_gold_reserve(st_w1_unseen)[0], 120)
+        self.assertEqual(lc.get_weekday_gold_reserve(st_w1_seen), (0, ""))
+
+        st_w3_unseen = _make_base_state(exp_round=21, round_no=21, ps=90, gold=120)
+        st_w3_seen = lc.clone_state_snapshot(st_w3_unseen)
+        st_w3_seen["note_egg_seen"] = True
+        st_w3_bought = lc.clone_state_snapshot(st_w3_unseen)
+        st_w3_bought["note_egg_bought"] = True
+        self.assertEqual(lc.calc_keep_gold_ev(120, st_w3_seen), lc.calc_keep_gold_ev(120, st_w3_bought))
+        self.assertLess(lc.calc_keep_gold_ev(120, st_w3_seen), lc.calc_keep_gold_ev(120, st_w3_unseen) - 15.0)
+        self.assertEqual(
+            lc.calc_sunday_blind_gasha_ev(120, st_w3_seen)["tier4_ev"],
+            lc.calc_sunday_blind_gasha_ev(120, st_w3_bought)["tier4_ev"],
+        )
+        self.assertLess(
+            lc.calc_sunday_blind_gasha_ev(120, st_w3_seen)["tier4_ev"],
+            lc.calc_sunday_blind_gasha_ev(120, st_w3_unseen)["tier4_ev"] - 20.0,
+        )
+
+        # 3) 百目鬼2星灵活加训护金：周六手握 140 金、本局未见笔记彩蛋，扭蛋池有 80 金普通蛋（花完只剩 60 < 120）
+        #    -> 不应第一天就把钱花到 <120 金导致周日买不起笔记彩蛋，应保留 >=120 金进周日（加训/打工/野餐）
+        cmds_mid = []
+        for idx in range(1, 7):
+            m_sid, s_sid = lc.FACILITY_STAT_TOPOLOGY[idx]
+            cmds_mid.append(_make_cmd(
+                idx,
+                {m_sid: 30, s_sid: 12},
+                ps=4 if idx == 6 else -5,
+                mate_ids=[1007] if idx == 1 else [],
+                mate_count=1 if idx == 1 else 0,
+            ))
+        base_sels = {
+            19: {"ps_cost": 0, "status": 1, "base_gold": 70, "tips_gold": 0},
+            20: {"ps_cost": -25, "status": 1, "base_gold": 120, "tips_gold": 0},
+            14: {"ps_cost": 70, "status": 1, "base_gold": 0, "tips_gold": 0},
+            13: {"ps_cost": 30, "status": 1, "base_gold": 0, "tips_gold": 0},
+            17: {"ps_cost": 0, "status": 1, "base_gold": 0, "tips_gold": 0},
+            6: {"ps_cost": 0, "status": 1, "base_gold": 0, "tips_gold": 0},
+        }
+        st_d2 = _make_base_state(exp_round=13, round_no=9, ps=95, gold=140)
+        st_d2["round_type"] = 2
+        st_d2["weekend_day"] = 1
+        st_d2["weekend_train"] = True
+        st_d2["teammate_char_ids"] = [1007, 1012, 1013, 1046]
+        st_d2["char_talents"] = {1013: {10131: 1, 10132: 1}}
+        st_d2["weekend_selections"] = dict(base_sels)
+        st_d2["gashapon_list"] = [
+            {"idx": 1, "cfg_id": 115, "price": 120, "mates": 1},  # 非#82普通120金彩蛋，花完只剩20金 < 120
+            {"idx": 2, "cfg_id": 11, "price": 80, "mates": 0},
+            {"idx": 3, "cfg_id": 12, "price": 60, "mates": 0},
+        ]
+        st_d2["weekend_train_cmds"] = cmds_mid
+
+        wk_guard = lc.evaluate_weekend_and_shop(st_d2, self.strategy)
+        self.assertNotEqual(
+            wk_guard["best_act"][0],
+            6,
+            f"未出现笔记彩蛋且2星百目鬼周六仅140金时，不得第一天花钱打穿120金底仓，实际: {wk_guard['headline']}",
+        )
+        gasha_route_guard = wk_guard["act_ev_map"].get((6, 17)) or {}
+        self.assertIn("破120金笔记线", gasha_route_guard.get("compact", ""))
+
+        # 4) 同一局面若本局已出现过笔记彩蛋 (note_egg_seen=True)，则取消 120 金护金惩罚，放手抽高EV彩蛋
+        st_d2_seen = lc.clone_state_snapshot(st_d2)
+        st_d2_seen["note_egg_seen"] = True
+        wk_seen = lc.evaluate_weekend_and_shop(st_d2_seen, self.strategy)
+        gasha_route_seen = wk_seen["act_ev_map"].get((6, 17)) or {}
+        self.assertNotIn("破120金笔记线", gasha_route_seen.get("compact", ""))
+        self.assertGreater(
+            float(gasha_route_seen.get("total_ev", 0.0)),
+            float(gasha_route_guard.get("total_ev", 0.0)) + 30.0,
+            "已出现过笔记彩蛋后，周六抽非笔记蛋不应再被扣 120 金护金惩罚",
+        )
+
         # 3) 上限硬截断按折半前原始容量计算：1720/1750 仅剩 30 面板空间 = 60 原始容量，+100 原始点应截断为 60 有效原始点
         props_cap = {101: 1500, 102: 1500, 103: 1720, 104: 1500, 105: 1500, 106: 1500}
         pmax_cap = {k: 1750 for k in range(101, 107)}
