@@ -272,11 +272,10 @@ def _configure_win32_capture_apis(user32=None, gdi32=None) -> None:
         _set_ctypes_sig(user32, "GetWindowThreadProcessId", [hwnd_t, ctypes.POINTER(dword_t)], dword_t)
         _set_ctypes_sig(user32, "GetWindowTextLengthW", [hwnd_t], ctypes.c_int)
         _set_ctypes_sig(user32, "GetWindowTextW", [hwnd_t, lpwstr_t, ctypes.c_int], ctypes.c_int)
-        if rect_t is not None and isinstance(rect_t, type) and issubclass(rect_t, ctypes.Structure):
-            _set_ctypes_sig(user32, "GetWindowRect", [hwnd_t, ctypes.POINTER(rect_t)], bool_t)
-            _set_ctypes_sig(user32, "GetClientRect", [hwnd_t, ctypes.POINTER(rect_t)], bool_t)
-        if point_t is not None and isinstance(point_t, type) and issubclass(point_t, ctypes.Structure):
-            _set_ctypes_sig(user32, "ClientToScreen", [hwnd_t, ctypes.POINTER(point_t)], bool_t)
+        # 使用 c_void_p 接收 RECT/POINT 结构体指针，既保证 64 位句柄安全，又避免污染进程全局 user32 导致其他模块自定义结构报 ArgumentError
+        _set_ctypes_sig(user32, "GetWindowRect", [hwnd_t, ctypes.c_void_p], bool_t)
+        _set_ctypes_sig(user32, "GetClientRect", [hwnd_t, ctypes.c_void_p], bool_t)
+        _set_ctypes_sig(user32, "ClientToScreen", [hwnd_t, ctypes.c_void_p], bool_t)
         _set_ctypes_sig(user32, "GetWindowDC", [hwnd_t], hdc_t)
         _set_ctypes_sig(user32, "ReleaseDC", [hwnd_t, hdc_t], ctypes.c_int)
         _set_ctypes_sig(user32, "PrintWindow", [hwnd_t, hdc_t, uint_t], bool_t)

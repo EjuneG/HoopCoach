@@ -1001,6 +1001,168 @@ class TestReportedBugfixes(unittest.TestCase):
             self.assertIn("<APP_DIR>", cleaned)
             self.assertIn("win_launcher.py", cleaned)
 
+    def test_enter_training_hud_visibility_self_heal_and_topmost(self):
+        """回归：进入训练(ycjm01 / ycjm02)时清理残留遮挡态，Windows HUD 具备显隐自愈与周期置顶保活。"""
+        import edu_state_machine as esm
+        import win_floating_hud as wfh
+
+        # 1) 从加载/剧情进入育成主界面 ycjm01：自动清理残留 loading 与 edu_state_id=2，不卡在 hidden
+        st = esm.make_initial_state()
+        st["active_ui_views"] = {"ui.view.edu_train_loading_view", "ui.view.common_loading_view"}
+        st["edu_state_id"] = 2
+        st["train_anim_lock"] = False
+        esm.update_ui_state_from_line(st, "[SceneMgr] SetActiveScene: ycjm01")
+        self.assertEqual(esm.compute_active_hud_view_mode(st), "ycjm01")
+
+        # 2) 进入 6 选 1 训练界面 ycjm02（即使有残留 train_anim_lock / loading / edu_state_id=2）稳定返回 ycjm02
+        st2 = esm.make_initial_state()
+        st2["ycjm_scene"] = "ycjm01"
+        st2["edu_state_id"] = 2
+        st2["train_anim_lock"] = True
+        st2["active_ui_views"] = {"ui.view.edu_train_loading_view"}
+        esm.update_ui_state_from_line(st2, "[SceneMgr] SetActiveScene: ycjm02")
+        self.assertFalse(st2["train_anim_lock"])
+        self.assertEqual(esm.compute_active_hud_view_mode(st2), "ycjm02")
+
+        # 3) CameraStack 提前切镜到 EduSceneCamera2-1 时同样清掉残留 edu_state_id=2
+        st3 = esm.make_initial_state()
+        st3["ycjm_scene"] = "ycjm01"
+        st3["edu_state_id"] = 2
+        esm.update_ui_state_from_line(st3, "[CameraStack]ResetBaseCamera: [EduSceneCamera1-1] => [EduSceneCamera2-1]")
+        self.assertEqual(esm.compute_active_hud_view_mode(st3), "ycjm02")
+
+        # 4) WindowsFloatingHUD.sync_position_and_raise 具备失步自愈（_scene_hidden=True 但真实模式已是 ycjm02 时自动拉回）
+        #    以及在贴图未变时调用 badge_pool.ensure_topmost() 保活 Z-order
+        class _DummyWin:
+            def __init__(self):
+                self._visible = True
+
+        class _DummyBadgePool:
+            def __init__(self):
+                self.windows = [_DummyWin()]
+                self.topmost_calls = 0
+                self.apply_calls = 0
+
+            def get_hwnds(self):
+                return set()
+
+            def apply_specs(self, specs, rect):
+                self.apply_calls += 1
+
+            def ensure_topmost(self):
+                self.topmost_calls += 1
+
+            def hide_all(self):
+                pass
+
+        class _DummyTkRoot:
+            def update_idletasks(self):
+                pass
+
+            def winfo_reqwidth(self):
+                return 260
+
+            def winfo_reqheight(self):
+                return 30
+
+            def winfo_x(self):
+                return 100
+
+            def winfo_y(self):
+                return 20
+
+            def geometry(self, _g):
+                pass
+
+        hud = wfh.WindowsFloatingHUD.__new__(wfh.WindowsFloatingHUD)
+        hud._closing = False
+        hud.drag_active = False
+        hud.user_enabled = True
+        hud.follow_game_focus = False
+        hud.diegetic_mode = True
+        hud._active_view_mode = "hidden"
+        hud._scene_hidden = True
+        hud._scene_suppressed_by_config = False
+        hud._in_scene_refresh = False
+        hud._pending_hide_job = None
+        hud._last_state = st2
+        hud._is_shown = True
+        hud.collapsed = False
+        hud._header_hwnd = 0
+        hud._body_hwnd = 0
+        hud._cached_game_hwnd = 0
+        hud.last_game_rect = (0, 0, 1920, 1080)
+        hud.anchors = {}
+        hud._top_slot_custom_offset = None
+        hud._trough_custom_offset = None
+        hud.custom_offset = None
+        hud.manual_pos = None
+        hud._active_badge_specs = [{"left": "★", "right": "测试", "rx": 0.74, "ry": 0.3}]
+        hud.badge_pool = _DummyBadgePool()
+        hud.root = _DummyTkRoot()
+        hud._compute_view_mode = esm.compute_active_hud_view_mode
+        hud._resolve_effective_view_mode = lambda real_mode, _s=None: real_mode
+        hud._sync_live_scan_overlay = lambda *_a, **_kw: None
+        hud._set_windows_visible = lambda *_a, **_kw: None
+        hud._uses_bottom_trough = lambda: False
+
+        refreshed = []
+        hud.refresh_scene_overlay = lambda s: refreshed.append(s)
+        with patch.object(wfh, "IS_WINDOWS", False):
+            hud.sync_position_and_raise(force=False)
+        self.assertEqual(len(refreshed), 1, "当真实模式为 ycjm02 但 _scene_hidden=True 时应自动自愈重刷")
+
+        # 自愈完成后处于可见 ycjm02，下一次周期同步即使贴图未变也应调用 ensure_topmost 保活
+        hud._scene_hidden = False
+        hud._active_view_mode = "ycjm02"
+        with patch.object(wfh, "IS_WINDOWS", True), \
+             patch.object(wfh, "win32_find_game_hwnd", return_value=12345), \
+             patch.object(wfh, "win32_query_game_rect", return_value=(0, 0, 1920, 1080)):
+            hud.sync_position_and_raise(force=False)
+        self.assertEqual(hud.badge_pool.topmost_calls, 1, "可见状态下周期同步应保活角标 HWND_TOPMOST")
+
+    def test_screen_capture_win32_sig_does_not_break_hud_game_rect(self):
+        """回归：选器材页触发 screen_capture._configure_win32_capture_apis 后，platform_compat.win32_query_game_rect 不得因 LP_RECT 冲突返回 None。"""
+        import ctypes
+        import platform_compat as pc
+        import screen_capture as sc
+
+        if not pc.IS_WINDOWS:
+            self.skipTest("仅在 Windows 平台验证 user32 ctypes 签名兼容性")
+
+        import ctypes.wintypes as wt
+        self.assertIs(pc._RECT, wt.RECT)
+        self.assertIs(pc._POINT, wt.POINT)
+
+        user32 = ctypes.windll.user32
+        gdi32 = ctypes.windll.gdi32
+        sc._configure_win32_capture_apis(user32, gdi32)
+
+        desktop_hwnd = int(user32.GetDesktopWindow())
+        self.assertGreater(desktop_hwnd, 0)
+
+        # 1) platform_compat._RECT / _POINT 必须与已配置签名的 user32 完全兼容
+        crect = pc._RECT()
+        self.assertTrue(bool(user32.GetClientRect(desktop_hwnd, ctypes.byref(crect))))
+        self.assertGreater(crect.right - crect.left, 100)
+        pt = pc._POINT(0, 0)
+        user32.ClientToScreen(desktop_hwnd, ctypes.byref(pt))
+
+        # 2) 即使其他模块传入自定义 ctypes.Structure RECT，c_void_p 签名也绝不抛 ArgumentError
+        class _CustomRect(ctypes.Structure):
+            _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long), ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+        r_custom = _CustomRect()
+        self.assertTrue(bool(user32.GetWindowRect(desktop_hwnd, ctypes.byref(r_custom))))
+        self.assertGreater(r_custom.right - r_custom.left, 100)
+
+        # 3) win32_query_game_rect 在配置完抓屏 API 后依然正常返回客户区矩形
+        with patch.object(pc, "win32_find_game_hwnd", return_value=desktop_hwnd):
+            rect = pc.win32_query_game_rect()
+        self.assertIsNotNone(rect)
+        self.assertGreater(rect[2], 100)
+        self.assertGreater(rect[3], 100)
+
 
 if __name__ == "__main__":
     unittest.main()
