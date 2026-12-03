@@ -304,8 +304,11 @@ class TestV010EVCore(unittest.TestCase):
         st_95["props"][101] = 1615  # 1615/1700 = 0.95 > 0.94
         cmd_small = _make_cmd(1, {101: 20}, ps=0)
         sc_95 = next(x for x in lc.score_training_turn(st_95, [cmd_small], strat_foc) if x["idx"] == 1)["score"]
-        # 若未触发衰减会是 20*1.15=23.0；触发 0.65 衰减后为 20*1.15*0.65=14.95
-        self.assertLess(sc_95, 17.0)
+        # 若未触发衰减会是 20*1.15=23.0；C0 平滑线性衰减在 95% 处(t=1/6, mult=0.925)为 21.3，98% 处深度衰减 < 17.0
+        self.assertLess(sc_95, 22.5)
+        st_95["props"][101] = 1666  # 1666/1700 = 0.98
+        sc_98 = next(x for x in lc.score_training_turn(st_95, [cmd_small], strat_foc) if x["idx"] == 1)["score"]
+        self.assertLess(sc_98, 17.0)
 
         # 5d. calc_facility_level_step_net_ev & evaluate_story_event 同样无 max(bw, 1.15) 硬抬底
         d_b = lc.calc_facility_level_step_net_ev(1, 1, st, strat_base)
@@ -836,7 +839,12 @@ class TestV010EVCore(unittest.TestCase):
         wk_w2_sun = lc.evaluate_weekend_and_shop(st_w2_sun, self.strategy)
         ev_wh_w2 = wk_w2_sun["act_ev_map"][(8, 20)]["total_ev"]
         ev_rest_w2 = wk_w2_sun["act_ev_map"][(1, 14)]["total_ev"]
-        self.assertLess(ev_wh_w2, 98.0, f"W2 周日苦味+重打工不得按终态130虚高，实际: {wk_w2_sun['act_ev_map'][(8, 20)]}")
+        # 剥离终态留金基线后，纯当回合净增量（先喝苦味溢41体再重打工终态105体）严控 < 26 EV，绝不得按错序终态 130 虚高
+        self.assertLess(
+            ev_wh_w2 - lc.calc_keep_gold_ev(107 - 60 + 120, st_w2_sun),
+            26.0,
+            f"W2 周日苦味+重打工不得按终态130虚高，实际: {wk_w2_sun['act_ev_map'][(8, 20)]}",
+        )
         self.assertLess(ev_wh_w2 - ev_rest_w2, 8.0)
 
         # 2) W2 周日高体 + 苦味饮料：先喝药会被 130 上限截断、扣 10 属性，完全亏本，绝不推荐先买苦味饮料；

@@ -1461,6 +1461,111 @@ html, body {
   line-height: 1.3;
 }
 
+/* 复盘次级明细折叠面板（经理转盘 / 经理的超能力） */
+.panel.run-fold-panel {
+  padding: 0;
+  overflow: hidden;
+}
+
+.run-fold-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 18px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  transition: background-color 0.14s ease;
+}
+
+.run-fold-summary::-webkit-details-marker {
+  display: none;
+}
+
+.run-fold-summary:hover {
+  background: var(--surface-2);
+}
+
+.run-fold-summary-static {
+  cursor: default;
+}
+
+.run-fold-summary-static:hover {
+  background: transparent;
+}
+
+.run-fold-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  min-width: 0;
+  flex: 1;
+}
+
+.run-fold-left .panel-title::before {
+  content: "";
+  width: 4px;
+  height: 15px;
+  border-radius: 2px;
+  background: var(--accent);
+  transform: skewX(-12deg);
+  flex-shrink: 0;
+}
+
+.run-fold-meta {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  line-height: 1.4;
+  min-width: 0;
+}
+
+.run-fold-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-muted);
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  transition: color 0.14s ease, border-color 0.14s ease;
+}
+
+.run-fold-summary:hover .run-fold-toggle {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+}
+
+.run-fold-toggle-txt::after {
+  content: "展开明细";
+}
+
+details.run-fold-panel[open] .run-fold-toggle-txt::after {
+  content: "收起";
+}
+
+.run-fold-chevron {
+  transition: transform 0.18s ease;
+}
+
+details.run-fold-panel[open] .run-fold-chevron {
+  transform: rotate(180deg);
+}
+
+.run-fold-body {
+  padding: 0 18px 16px;
+  border-top: 1px dashed var(--border);
+}
+
+.run-fold-body .slot-results-grid {
+  margin-top: 12px;
+}
+
 .metric-box-val {
   font-size: 17px;
   font-weight: 800;

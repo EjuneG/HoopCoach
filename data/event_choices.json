@@ -1039,21 +1039,23 @@
         "props": {},
         "max_props": {},
         "random_prop": 30,
-        "win_rate": 0.5,
+        "win_rate": 0.6,
         "fail_ps": -10,
-        "label": "选项2(🎲50%随机1项+30/50%⚡-10)"
+        "label": "选项2(🎲60%推荐属性+30/40%⚡-10)",
+        "random_rec_prop": true
       },
       "3": {
         "count": 28,
-        "effect_id": 405,
+        "effect_id": 404,
         "ps": 0,
         "coins": 0,
         "props": {},
         "max_props": {},
-        "random_prop": 31,
-        "win_rate": 0.5,
+        "random_prop": 60,
+        "win_rate": 0.3,
         "fail_ps": -10,
-        "label": "选项3(🎲50%随机1项+31/50%⚡-10)"
+        "label": "选项3(🎲30%推荐属性+60/70%⚡-10)",
+        "random_rec_prop": true
       }
     }
   },

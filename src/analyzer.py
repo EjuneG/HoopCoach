@@ -206,14 +206,51 @@ def _extract_note_superpower_stats(seg: str) -> dict:
     }
 
 
+_RE_SLOT_ANCHOR = re.compile(
+    r"\[EDU_MODEL\] 更新育成数据\s*\{"
+    r"|request_call:\s+education\.cs_select_edu_slot_machines\s*\{[^\n]*\}"
+    r"|dispatch:\s+education\.cs_select_edu_slot_machines\s*\{"
+)
+_RE_EMPTY_EDU_UPDATE = re.compile(r"更新育成数据\s*\{\s*\}\s*$")
+_RE_SLOT_ID = re.compile(r"(?:slot_id|slot_machine_id)\s*=\s*(\d+)")
+_RE_REWARD_RESULT = re.compile(r"reward_result\s*=\s*(true|false)")
+
+
+def _iter_slot_tokens(seg: str):
+    pos = 0
+    n = len(seg)
+    search = _RE_SLOT_ANCHOR.search
+    while pos < n:
+        m = search(seg, pos)
+        if m is None:
+            break
+        s, e = m.start(), m.end()
+        if seg[e - 1] == "{" and (seg.startswith("[EDU_MODEL]", s) or seg.startswith("dispatch:", s)):
+            if e < n and seg[e] == "\n":
+                close = seg.find("\n}", e)
+                if close != -1:
+                    end = close + 2
+                    yield seg[s:end]
+                    pos = end
+                    continue
+                pos = e
+                continue
+            nl = seg.find("\n", e)
+            line_end = n if nl == -1 else nl
+            rbrace = seg.rfind("}", e, line_end)
+            if rbrace != -1:
+                end = rbrace + 1
+                yield seg[s:end]
+                pos = end
+            else:
+                pos = e
+        else:
+            yield seg[s:e]
+            pos = e
+
+
 def _extract_slot_machine_results(seg: str, lc) -> list[dict]:
     """按时间顺序提取单局每次经理转盘（老虎机）的成功/失败与实际入账奖励明细。"""
-    token_re = re.compile(
-        r"(\[EDU_MODEL\] 更新育成数据\s*\{(?:\n.*?\n\}|[^\n]*\})"
-        r"|request_call:\s+education\.cs_select_edu_slot_machines\s*\{[^\n]*\}"
-        r"|dispatch:\s+education\.cs_select_edu_slot_machines\s*\{(?:\n.*?\n\}|[^\n]*\})\s*)",
-        re.S,
-    )
     cur_state = lc.make_initial_state()
     results: list[dict] = []
     last_slot_id: int | None = None
@@ -317,12 +354,11 @@ def _extract_slot_machine_results(seg: str, lc) -> list[dict]:
             "summary": summary,
         }
 
-    for m in token_re.finditer(seg):
-        tok = m.group(1)
+    for tok in _iter_slot_tokens(seg):
         if tok.startswith("[EDU_MODEL]"):
             if pending is not None:
                 # 跳过空的 [EDU_MODEL] 更新育成数据 {}
-                if re.search(r"更新育成数据\s*\{\s*\}\s*$", tok):
+                if _RE_EMPTY_EDU_UPDATE.search(tok):
                     continue
                 lc.update_state_from_token(cur_state, tok)
                 results.append(_finalize_pending(pending, cur_state))
@@ -333,12 +369,12 @@ def _extract_slot_machine_results(seg: str, lc) -> list[dict]:
             if pending is not None:
                 results.append(_finalize_pending(pending, None))
                 pending = None
-            sm = re.search(r"(?:slot_id|slot_machine_id)\s*=\s*(\d+)", tok)
+            sm = _RE_SLOT_ID.search(tok)
             last_slot_id = int(sm.group(1)) if sm else None
         elif tok.startswith("dispatch:"):
             if pending is not None:
                 results.append(_finalize_pending(pending, None))
-            rm = re.search(r"reward_result\s*=\s*(true|false)", tok)
+            rm = _RE_REWARD_RESULT.search(tok)
             rr_val = (rm.group(1) == "true") if rm else None
             pending = {
                 "slot_id": last_slot_id,
@@ -428,11 +464,16 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
         return None
     final_rank = res[-1]
 
-    turns, final_st = lc.parse_state_and_turns_from_text(seg, return_final_state=True)
-    if len(turns) < 15:
-        return None
-    wk_turns = lc.parse_weekend_turns_from_text(seg)
-    story_turns = lc.parse_story_turns_from_text(seg)
+    if hasattr(lc, "parse_run_all_from_text"):
+        turns, final_st, wk_turns, story_turns = lc.parse_run_all_from_text(seg)
+        if len(turns) < 15:
+            return None
+    else:
+        turns, final_st = lc.parse_state_and_turns_from_text(seg, return_final_state=True)
+        if len(turns) < 15:
+            return None
+        wk_turns = lc.parse_weekend_turns_from_text(seg)
+        story_turns = lc.parse_story_turns_from_text(seg)
 
     # 精确结算六维与上限
     final_stats = {int(k): int(v) for k, v in final_st.get("props", {}).items()}

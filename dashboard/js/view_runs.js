@@ -2,6 +2,60 @@ import { STAT_LIST, state } from "./state.js";
 import { $, esc, avatarHtml, equipIcoHtml, computeRunRecords, noteTierName } from "./utils.js";
 import { apiGet } from "./api.js";
 
+const RUN_FOLD_PREF_KEY = "lqsn_dash_run_folds_v1";
+
+function loadRunFoldPrefs() {
+  try {
+    const raw = localStorage.getItem(RUN_FOLD_PREF_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function saveRunFoldPref(key, isOpen) {
+  try {
+    const prefs = loadRunFoldPrefs();
+    prefs[key] = Boolean(isOpen);
+    localStorage.setItem(RUN_FOLD_PREF_KEY, JSON.stringify(prefs));
+  } catch (_) {}
+}
+
+function renderCollapsibleRunPanel({ foldKey, title, summaryText, bodyHtml, isOpen }) {
+  if (!bodyHtml) {
+    return `
+      <section class="panel run-fold-panel run-fold-panel-static">
+        <div class="run-fold-summary run-fold-summary-static">
+          <div class="run-fold-left">
+            <h3 class="panel-title">${esc(title)}</h3>
+            <span class="run-fold-meta">${esc(summaryText)}</span>
+          </div>
+        </div>
+      </section>
+    `;
+  }
+  return `
+    <details class="panel run-fold-panel" data-fold-key="${esc(foldKey)}"${isOpen ? " open" : ""}>
+      <summary class="run-fold-summary">
+        <div class="run-fold-left">
+          <h3 class="panel-title">${esc(title)}</h3>
+          <span class="run-fold-meta">${esc(summaryText)}</span>
+        </div>
+        <span class="run-fold-toggle" aria-hidden="true">
+          <span class="run-fold-toggle-txt"></span>
+          <svg class="run-fold-chevron" viewBox="0 0 16 16" width="14" height="14">
+            <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M4 6l4 4 4-4"/>
+          </svg>
+        </span>
+      </summary>
+      <div class="run-fold-body">
+        ${bodyHtml}
+      </div>
+    </details>
+  `;
+}
+
 export function noteEggIconSvg(kind) {
   if (kind === "picked") {
     // 实心笔记 + 右上角闪耀星芒
@@ -421,6 +475,122 @@ export function renderSingleRunDetail(d) {
   }
   const isRecordRun = Boolean(recordBadge);
 
+  const foldPrefs = loadRunFoldPrefs();
+
+  const slotPanelHtml = (() => {
+    const slotList = Array.isArray(d.slot_machine_results) ? d.slot_machine_results : [];
+    const totalSlots = slotList.length || Number(d.slot_machines || 0);
+    if (totalSlots <= 0) return "";
+    if (!slotList.length) {
+      return renderCollapsibleRunPanel({
+        foldKey: "slot_results",
+        title: "经理转盘记录",
+        summaryText: `共 ${totalSlots} 次 · 旧归档未记录明细，点击顶部「同步日志」可补齐`,
+        bodyHtml: "",
+        isOpen: false,
+      });
+    }
+    const succCnt = slotList.filter((x) => x.reward_result === true).length;
+    const failCnt = slotList.filter((x) => x.reward_result === false).length;
+    const statGainSum = slotList.reduce((acc, x) => acc + (x.reward_type === "stat" && Number(x.delta || 0) > 0 ? Number(x.delta) : 0), 0);
+    const goldGainSum = slotList.reduce((acc, x) => acc + (Number(x.gold_delta || 0) > 0 ? Number(x.gold_delta) : 0), 0);
+    const sumParts = [`共 ${slotList.length} 次`, `成功 ${succCnt} / 失败 ${failCnt}`];
+    if (statGainSum > 0) sumParts.push(`累计属性 +${statGainSum}`);
+    if (goldGainSum > 0) sumParts.push(`累计金币 +${goldGainSum}`);
+    const bodyHtml = `
+      <div class="slot-results-grid">
+        ${slotList.map((s) => {
+          const isOk = s.reward_result === true;
+          const isFail = s.reward_result === false;
+          const cls = isOk ? "is-ok" : (isFail ? "is-fail" : "");
+          const stBadge = isOk
+            ? '<span class="badge badge-green">成功</span>'
+            : (isFail ? '<span class="badge badge-red">失败</span>' : '<span class="badge badge-muted">未知</span>');
+          const rndTag = Number(s.exp_round || 0) > 0 ? `R${s.exp_round}` : "";
+          const tip = s.before != null && s.after != null
+            ? `第 ${s.index} 次转盘${rndTag ? " (" + rndTag + ")" : ""}：${s.stat_name || ""} ${s.before} → ${s.after}`
+            : `第 ${s.index} 次转盘${rndTag ? " (" + rndTag + ")" : ""}：${s.summary || ""}`;
+          return `
+            <div class="slot-result-chip ${cls}" title="${esc(tip)}">
+              <div class="slot-result-head">
+                <span class="slot-result-idx num">#${s.index}${rndTag ? " · " + rndTag : ""}</span>
+                ${stBadge}
+              </div>
+              <div class="slot-result-body">${esc(s.summary || "—")}</div>
+            </div>
+          `;
+        }).join("")}
+      </div>
+    `;
+    return renderCollapsibleRunPanel({
+      foldKey: "slot_results",
+      title: "经理转盘记录",
+      summaryText: sumParts.join(" · "),
+      bodyHtml,
+      isOpen: Boolean(foldPrefs.slot_results),
+    });
+  })();
+
+  const superpowerPanelHtml = (() => {
+    const hasSpField = d.note_superpower_trigger_stars != null || Array.isArray(d.note_superpower_events);
+    const spEvents = Array.isArray(d.note_superpower_events) ? d.note_superpower_events : [];
+    const trigStars = Number(d.note_superpower_trigger_stars || 0);
+    const trigCnt = Number(d.note_superpower_trigger_count || 0);
+    const carryStars = Number(d.note_superpower_carry_stars || 0);
+    const carryCnt = Number(d.note_superpower_carry_count || 0);
+    const statGain = Number(d.note_superpower_stat_gain || 0);
+    const settleCnt = spEvents.length || Number(d.note_superpower_settle_count || 0);
+    if (!hasSpField) {
+      return renderCollapsibleRunPanel({
+        foldKey: "note_superpower",
+        title: "笔记 · 经理的超能力",
+        summaryText: "早期历史归档（原始游戏日志已被清理，无法回溯；现存日志与后续新局均已自动统计）",
+        bodyHtml: "",
+        isOpen: false,
+      });
+    }
+    if (carryStars <= 0 && trigStars <= 0 && settleCnt <= 0) return "";
+    const sumParts = [
+      `触发总星数 ${trigStars}★`,
+      `触发 ${trigCnt} 次`,
+    ];
+    if (statGain > 0) sumParts.push(`累计全六维 +${statGain}`);
+    if (carryStars > 0) sumParts.push(`开局携带 ${carryStars}★ (${carryCnt}条)`);
+    if (settleCnt > 0) sumParts.push(`共 ${settleCnt} 次笔记结算`);
+    const bodyHtml = spEvents.length ? `
+      <div class="slot-results-grid">
+        ${spEvents.map((ev) => {
+          const hit = Number(ev.stars || 0) > 0;
+          const cls = hit ? "is-ok" : "";
+          const badge = hit
+            ? `<span class="badge badge-green">+${ev.stars}★</span>`
+            : '<span class="badge badge-muted">0★ 未触发</span>';
+          const rndTag = Number(ev.exp_round || 0) > 0 ? `R${ev.exp_round}` : "";
+          const items = Array.isArray(ev.items) ? ev.items : [];
+          const bodyTxt = hit
+            ? `${items.map((x) => `${x.star}★(全+${x.per_stat})`).join(" + ")} · 共+${ev.stat_gain}`
+            : "本次笔记传承未触发经理的超能力";
+          return `
+            <div class="slot-result-chip ${cls}">
+              <div class="slot-result-head">
+                <span class="slot-result-idx num">第${ev.index}次传承${rndTag ? " · " + rndTag : ""}</span>
+                ${badge}
+              </div>
+              <div class="slot-result-body">${esc(bodyTxt)}</div>
+            </div>
+          `;
+        }).join("")}
+      </div>
+    ` : "";
+    return renderCollapsibleRunPanel({
+      foldKey: "note_superpower",
+      title: "笔记 · 经理的超能力",
+      summaryText: sumParts.join(" · "),
+      bodyHtml,
+      isOpen: Boolean(foldPrefs.note_superpower),
+    });
+  })();
+
   area.innerHTML = `
     <section class="panel">
       <div class="run-hero">
@@ -508,122 +678,6 @@ export function renderSingleRunDetail(d) {
       ${eqHtml}
     </section>
 
-    ${(() => {
-      const slotList = Array.isArray(d.slot_machine_results) ? d.slot_machine_results : [];
-      const totalSlots = slotList.length || Number(d.slot_machines || 0);
-      if (totalSlots <= 0) return "";
-      if (!slotList.length) {
-        return `
-          <section class="panel">
-            <div class="panel-head">
-              <h3 class="panel-title">经理转盘记录</h3>
-              <span class="panel-sub">共 ${totalSlots} 次 · 旧归档未记录明细，点击顶部「同步日志」可补齐</span>
-            </div>
-          </section>
-        `;
-      }
-      const succCnt = slotList.filter((x) => x.reward_result === true).length;
-      const failCnt = slotList.filter((x) => x.reward_result === false).length;
-      const statGainSum = slotList.reduce((acc, x) => acc + (x.reward_type === "stat" && Number(x.delta || 0) > 0 ? Number(x.delta) : 0), 0);
-      const goldGainSum = slotList.reduce((acc, x) => acc + (Number(x.gold_delta || 0) > 0 ? Number(x.gold_delta) : 0), 0);
-      const sumParts = [`共 ${slotList.length} 次`, `成功 ${succCnt} / 失败 ${failCnt}`];
-      if (statGainSum > 0) sumParts.push(`累计属性 +${statGainSum}`);
-      if (goldGainSum > 0) sumParts.push(`累计金币 +${goldGainSum}`);
-      return `
-        <section class="panel">
-          <div class="panel-head">
-            <h3 class="panel-title">经理转盘记录</h3>
-            <span class="panel-sub">${esc(sumParts.join(" · "))}</span>
-          </div>
-          <div class="slot-results-grid">
-            ${slotList.map((s) => {
-              const isOk = s.reward_result === true;
-              const isFail = s.reward_result === false;
-              const cls = isOk ? "is-ok" : (isFail ? "is-fail" : "");
-              const stBadge = isOk
-                ? '<span class="badge badge-green">成功</span>'
-                : (isFail ? '<span class="badge badge-red">失败</span>' : '<span class="badge badge-muted">未知</span>');
-              const rndTag = Number(s.exp_round || 0) > 0 ? `R${s.exp_round}` : "";
-              const tip = s.before != null && s.after != null
-                ? `第 ${s.index} 次转盘${rndTag ? " (" + rndTag + ")" : ""}：${s.stat_name || ""} ${s.before} → ${s.after}`
-                : `第 ${s.index} 次转盘${rndTag ? " (" + rndTag + ")" : ""}：${s.summary || ""}`;
-              return `
-                <div class="slot-result-chip ${cls}" title="${esc(tip)}">
-                  <div class="slot-result-head">
-                    <span class="slot-result-idx num">#${s.index}${rndTag ? " · " + rndTag : ""}</span>
-                    ${stBadge}
-                  </div>
-                  <div class="slot-result-body">${esc(s.summary || "—")}</div>
-                </div>
-              `;
-            }).join("")}
-          </div>
-        </section>
-      `;
-    })()}
-
-    ${(() => {
-      const hasSpField = d.note_superpower_trigger_stars != null || Array.isArray(d.note_superpower_events);
-      const spEvents = Array.isArray(d.note_superpower_events) ? d.note_superpower_events : [];
-      const trigStars = Number(d.note_superpower_trigger_stars || 0);
-      const trigCnt = Number(d.note_superpower_trigger_count || 0);
-      const carryStars = Number(d.note_superpower_carry_stars || 0);
-      const carryCnt = Number(d.note_superpower_carry_count || 0);
-      const statGain = Number(d.note_superpower_stat_gain || 0);
-      const settleCnt = spEvents.length || Number(d.note_superpower_settle_count || 0);
-      if (!hasSpField) {
-        return `
-          <section class="panel">
-            <div class="panel-head">
-              <h3 class="panel-title">笔记 · 经理的超能力</h3>
-              <span class="panel-sub">早期历史归档（原始游戏日志已被清理，无法回溯；现存日志与后续新局均已自动统计）</span>
-            </div>
-          </section>
-        `;
-      }
-      if (carryStars <= 0 && trigStars <= 0 && settleCnt <= 0) return "";
-      const sumParts = [
-        `触发总星数 ${trigStars}★`,
-        `触发 ${trigCnt} 次`,
-      ];
-      if (statGain > 0) sumParts.push(`累计全六维 +${statGain}`);
-      if (carryStars > 0) sumParts.push(`开局携带 ${carryStars}★ (${carryCnt}条)`);
-      if (settleCnt > 0) sumParts.push(`共 ${settleCnt} 次笔记结算`);
-      return `
-        <section class="panel">
-          <div class="panel-head">
-            <h3 class="panel-title">笔记 · 经理的超能力</h3>
-            <span class="panel-sub">${esc(sumParts.join(" · "))}</span>
-          </div>
-          ${spEvents.length ? `
-            <div class="slot-results-grid">
-              ${spEvents.map((ev) => {
-                const hit = Number(ev.stars || 0) > 0;
-                const cls = hit ? "is-ok" : "";
-                const badge = hit
-                  ? `<span class="badge badge-green">+${ev.stars}★</span>`
-                  : '<span class="badge badge-muted">0★ 未触发</span>';
-                const rndTag = Number(ev.exp_round || 0) > 0 ? `R${ev.exp_round}` : "";
-                const items = Array.isArray(ev.items) ? ev.items : [];
-                const bodyTxt = hit
-                  ? `${items.map((x) => `${x.star}★(全+${x.per_stat})`).join(" + ")} · 共+${ev.stat_gain}`
-                  : "本次笔记传承未触发经理的超能力";
-                return `
-                  <div class="slot-result-chip ${cls}">
-                    <div class="slot-result-head">
-                      <span class="slot-result-idx num">第${ev.index}次传承${rndTag ? " · " + rndTag : ""}</span>
-                      ${badge}
-                    </div>
-                    <div class="slot-result-body">${esc(bodyTxt)}</div>
-                  </div>
-                `;
-              }).join("")}
-            </div>
-          ` : `<div class="empty-tip">本局共触发 ${trigStars}★（${trigCnt} 次）</div>`}
-        </section>
-      `;
-    })()}
-
     <section class="panel">
       <div class="panel-head">
         <h3 class="panel-title">主要分歧回合</h3>
@@ -632,7 +686,17 @@ export function renderSingleRunDetail(d) {
       ${subHtml}
       ${timelineHtml}
     </section>
+
+    ${slotPanelHtml}
+
+    ${superpowerPanelHtml}
   `;
+
+  area.querySelectorAll("details.run-fold-panel[data-fold-key]").forEach((el) => {
+    el.addEventListener("toggle", () => {
+      saveRunFoldPref(el.dataset.foldKey, el.open);
+    });
+  });
 }
 
 export async function renderRunCompare(idA, idB) {

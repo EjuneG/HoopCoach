@@ -4374,8 +4374,10 @@ def analyze_breeding_cycle(chars: dict, rules: dict, rel_scores: dict, pool: dic
     # 二、评估每位已拥有角色作为「下一位刷笔记目标」的综合战略价值
     # 综合价值 = 下游枢纽辐射价值 (Downstream Hub) × 上游当前可启动性 (Upstream Readiness) × 边际紧迫度 (Marginal Need)
     ranking = []
+    adv_cache: dict[int, dict] = {}
     for x in owned_ids:
         adv_x = recommend_notes_for_character(x, chars, rules, rel_scores, pool)
+        adv_cache[x] = adv_x
         best_2own = adv_x["pure_own_combos"][0] if adv_x["pure_own_combos"] else None
         best_1b = adv_x["borrow_combos"][0] if adv_x["borrow_combos"] else None
 
@@ -4512,7 +4514,7 @@ def analyze_breeding_cycle(chars: dict, rules: dict, rel_scores: dict, pool: dic
     lines.append("\n🗺️ 四、卡手角色「两步铺路反推链」（当前纯自备相性 <35 分的球员，先练哪位种马最赚？）：")
     stepping_stones = []
     for target in owned_ids:
-        adv_t = recommend_notes_for_character(target, chars, rules, rel_scores, pool)
+        adv_t = adv_cache.get(target) or recommend_notes_for_character(target, chars, rules, rel_scores, pool)
         cur_c = adv_t["pure_own_combos"][0]["total_compat"] if adv_t["pure_own_combos"] else 0
         if cur_c >= 35:
             continue
@@ -4526,7 +4528,7 @@ def analyze_breeding_cycle(chars: dict, rules: dict, rel_scores: dict, pool: dic
             r_tb = int(rel_scores.get(target, {}).get(bridge, 0))
             if r_tb < 15:
                 continue
-            adv_b = recommend_notes_for_character(bridge, chars, rules, rel_scores, pool)
+            adv_b = adv_cache.get(bridge) or recommend_notes_for_character(bridge, chars, rules, rel_scores, pool)
             b_own_c = adv_b["pure_own_combos"][0]["total_compat"] if adv_b["pure_own_combos"] else 0
             if b_own_c < 34:
                 continue

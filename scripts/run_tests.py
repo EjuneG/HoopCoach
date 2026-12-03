@@ -32,7 +32,6 @@ PRIVATE_ONLY_TESTS = {
     "test_phase15_driver.py",
     "test_phase2_snapshot.py",
     "test_phase3_planner.py",
-    "test_phase4_lobby.py",
     "test_public_packaging.py",
 }
 

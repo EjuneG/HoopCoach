@@ -41,11 +41,96 @@ _EDU_RESULT_BLOCK_RE = re.compile(
     r"education\.sc_education_result\s*\{(.*?)\n\}",
     re.S,
 )
-
-
 _NON_EDU_NEW_RANK_CTX_RE = re.compile(
     r"(?:card\.sc_team_rank_reward|pvp\.cs_challenge_pvp|old_rank\s*=|home_pvp_score\s*=|total_point\s*=|new_mark\s*=|reward_idx_list\s*=)"
 )
+
+# 预编译离线重放高频词法正则（消除每局重复 re.compile 与逐 token re.search 缓存查找）
+_RE_LOAD_STORY = re.compile(r"\[EDU_MODEL\]_LoadStory:\s+(\d+)\s+([^\s\t\r\n]+)")
+_RE_CMD_IDX = re.compile(r"\bcmd_idx\s*=\s*(\d+)")
+_RE_CODE_VAL = re.compile(r"\bcode\s*=\s*(-?\d+)")
+_RE_TOTAL_BONUS = re.compile(r"\btotal_bonus\s*=\s*(\d+)")
+_RE_MULTI_VAL = re.compile(r"\bmulti\s*=\s*(\d+)")
+_RE_STORE_ITEM_ID = re.compile(r"store_item_id\s*=\s*(\d+)")
+_RE_ACTIVITY_IDS = re.compile(r"building_cfg_id\s*=\s*(\d+),selection_cfg_id\s*=\s*(\d+)")
+_RE_NEXT_ACT_OR_EXIT = re.compile(r"request_call:\s+education\.(cs_train|cs_select_edu_activity|cs_exit_state)")
+_RE_SELECT_TEAM_BLDG_IDX = re.compile(r"request_call:\s+education\.cs_select_team_building\s*\{\s*index\s*=\s*(\d+)")
+_RE_BRANCH_IDX = re.compile(r"branch_idx\s*=\s*(\d+)")
+
+# 极速非回溯锚点扫描正则（替代 dotall .*? 回溯大正则）
+_RE_TURN_ANCHOR = re.compile(
+    r"\[EDU_MODEL\] 更新育成数据\s*\{"
+    r"|\[EDU_MODEL\]_LoadStory:\s+\d+\s+[^\s\t\r\n]+"
+    r"|request_call:\s+education\.(?:cs_train|cs_decide|cs_buy_edu_item)\s*\{[^\r\n]*\}"
+    r"|dispatch:\s+education\.sc_train_result_end\s*\{"
+)
+_RE_WK_ANCHOR = re.compile(
+    r"\[EDU_MODEL\] 更新育成数据\s*\{"
+    r"|\[EDU_MODEL\]_LoadStory:\s+\d+\s+[^\s\t\r\n]+"
+    r"|request_call:\s+education\.(?:cs_train|cs_decide|cs_select_edu_activity|cs_buy_edu_item|cs_exit_state)\s*\{[^\n]*\}"
+)
+_RE_STORY_ANCHOR = re.compile(
+    r"\[EDU_MODEL\] 更新育成数据\s*\{"
+    r"|\[EDU_MODEL\]_LoadStory:\s+\d+\s+[^\s\t\r\n]+"
+    r"|\[SCENARIO\]进入选择节点"
+    r"|request_call:\s+education\.(?:cs_train|cs_decide|cs_buy_edu_item|cs_event_branch)\s*\{[^\n]*\}"
+)
+_RE_ALL_ANCHOR = re.compile(
+    r"\[EDU_MODEL\] 更新育成数据\s*\{"
+    r"|\[EDU_MODEL\]_LoadStory:\s+\d+\s+[^\s\t\r\n]+"
+    r"|\[SCENARIO\]进入选择节点"
+    r"|request_call:\s+education\.(?:cs_train|cs_decide|cs_select_edu_activity|cs_buy_edu_item|cs_exit_state|cs_event_branch)\s*\{[^\r\n]*\}"
+    r"|dispatch:\s+education\.sc_train_result_end\s*\{"
+)
+
+
+def _extract_brace_token_fast(text: str, start: int, brace_end: int, allow_cr: bool = True) -> tuple[str | None, int]:
+    r"""
+    与原正则 `(?:\r?\n.*?\r?\n\}|[^\r\n]*\})` 或 `(?:\n.*?\n\}|[^\n]*\})` 100% 等价的零回溯扫描。
+    返回 (matched_token_or_None, next_search_pos)。
+    """
+    n = len(text)
+    if brace_end < n:
+        ch = text[brace_end]
+        if ch == "\n" or (allow_cr and ch == "\r" and brace_end + 1 < n and text[brace_end + 1] == "\n"):
+            # 多行块：找首个 \n}（或 \r\n}）
+            close = text.find("\n}", brace_end)
+            if close != -1:
+                end = close + 2
+                return text[start:end], end
+            return None, brace_end
+    # 单行块：在当前行内贪婪匹配至最后一个 '}'
+    nl = text.find("\n", brace_end)
+    line_end = n if nl == -1 else nl
+    if allow_cr and line_end > brace_end and text[line_end - 1] == "\r":
+        line_end -= 1
+    rbrace = text.rfind("}", brace_end, line_end)
+    if rbrace != -1:
+        end = rbrace + 1
+        return text[start:end], end
+    return None, brace_end
+
+
+def _iter_anchored_tokens(text: str, anchor_re: re.Pattern[str], allow_cr: bool = True):
+    """按严格顺序产出 (tok, end_pos)，行为与旧 `token_re.finditer(text)` 100% 等价。"""
+    pos = 0
+    n = len(text)
+    search = anchor_re.search
+    while pos < n:
+        m = search(text, pos)
+        if m is None:
+            break
+        s, e = m.start(), m.end()
+        if text[e - 1] == "{" and (text.startswith("[EDU_MODEL]", s) or text.startswith("dispatch:", s)):
+            tok, nxt = _extract_brace_token_fast(text, s, e, allow_cr=allow_cr)
+            if tok is not None:
+                yield tok, nxt
+                pos = nxt
+            else:
+                pos = e
+        else:
+            yield text[s:e], e
+            pos = e
 
 
 def extract_education_result_ranks(text: str) -> list[int]:
@@ -137,24 +222,18 @@ def extract_stitched_run_segments(log_dir: str = LOG_DIR) -> list[dict]:
 def parse_state_and_turns_from_text(text: str, return_final_state: bool = False):
     state = make_initial_state()
     turns = []
-
-    token_re = re.compile(
-        r"(\[EDU_MODEL\] 更新育成数据\s*\{(?:\r?\n.*?\r?\n\}|[^\r\n]*\})|\[EDU_MODEL\]_LoadStory:\s+\d+\s+[^\s\t\r\n]+|request_call:\s+education\.(?:cs_train|cs_decide|cs_buy_edu_item)\s*\{[^\r\n]*\}|dispatch:\s+education\.sc_train_result_end\s*\{(?:\r?\n.*?\r?\n\}|[^\r\n]*\}))",
-        re.S,
-    )
     last_cmds = None
     bought_in_weekday = []
 
-    for m in token_re.finditer(text):
-        tok = m.group(1)
+    for tok, _ in _iter_anchored_tokens(text, _RE_TURN_ANCHOR, allow_cr=True):
         if tok.startswith("dispatch:"):
             if turns and turns[-1].get("actual_bonus_pct") is None and 1 <= turns[-1]["chosen_idx"] <= 6:
-                cm_res = re.search(r"\bcmd_idx\s*=\s*(\d+)", tok)
+                cm_res = _RE_CMD_IDX.search(tok)
                 if cm_res and int(cm_res.group(1)) != turns[-1]["chosen_idx"]:
                     continue
-                code_m = re.search(r"\bcode\s*=\s*(-?\d+)", tok)
-                bonus_m = re.search(r"\btotal_bonus\s*=\s*(\d+)", tok)
-                multi_m = re.search(r"\bmulti\s*=\s*(\d+)", tok)
+                code_m = _RE_CODE_VAL.search(tok)
+                bonus_m = _RE_TOTAL_BONUS.search(tok)
+                multi_m = _RE_MULTI_VAL.search(tok)
                 code_val = int(code_m.group(1)) if code_m else 0
                 bonus_val = int(bonus_m.group(1)) if bonus_m else 100
                 multi_val = int(multi_m.group(1)) if multi_m else None
@@ -164,7 +243,7 @@ def parse_state_and_turns_from_text(text: str, return_final_state: bool = False)
                 turns[-1]["is_bingo"] = None if (code_val != 0 or multi_val is None) else (multi_val > 100)
             continue
         if tok.startswith("[EDU_MODEL]_LoadStory:"):
-            sm = re.search(r"\[EDU_MODEL\]_LoadStory:\s+(\d+)\s+([^\s\t\r\n]+)", tok)
+            sm = _RE_LOAD_STORY.search(tok)
             if sm:
                 ev_id = sm.group(1)
                 state["cur_story"] = (ev_id, sm.group(2))
@@ -175,7 +254,7 @@ def parse_state_and_turns_from_text(text: str, return_final_state: bool = False)
             continue
         if tok.startswith("request_call:"):
             if "cs_buy_edu_item" in tok:
-                bm = re.search(r"store_item_id\s*=\s*(\d+)", tok)
+                bm = _RE_STORE_ITEM_ID.search(tok)
                 if bm:
                     iid = int(bm.group(1))
                     _apply_facility_book_purchase(state, iid)
@@ -187,7 +266,7 @@ def parse_state_and_turns_from_text(text: str, return_final_state: bool = False)
             if "cs_decide" in tok and "decide_type = 2" in tok:
                 chosen_idx = 0
             else:
-                cm = re.search(r"cmd_idx\s*=\s*(\d+)", tok)
+                cm = _RE_CMD_IDX.search(tok)
                 if cm:
                     chosen_idx = int(cm.group(1))
             if chosen_idx is not None and last_cmds:
@@ -259,18 +338,13 @@ def print_weekend_advice(state: dict, wk: dict, title_prefix: str = "🌴 【周
 def parse_weekend_turns_from_text(text: str):
     state = make_initial_state()
     weekend_turns = []
-    token_re = re.compile(
-        r"(\[EDU_MODEL\] 更新育成数据\s*\{(?:\n.*?\n\}|[^\n]*\})|\[EDU_MODEL\]_LoadStory:\s+\d+\s+[^\s\t\r\n]+|request_call:\s+education\.(?:cs_train|cs_decide|cs_select_edu_activity|cs_buy_edu_item|cs_exit_state)\s*\{[^\n]*\})",
-        re.S,
-    )
     pending_weekend_snapshot = None
     pre_shop_snapshot = None
     bought_in_turn = []
 
-    for m in token_re.finditer(text):
-        tok = m.group(1)
+    for tok, end_pos in _iter_anchored_tokens(text, _RE_WK_ANCHOR, allow_cr=False):
         if tok.startswith("[EDU_MODEL]_LoadStory:"):
-            sm = re.search(r"\[EDU_MODEL\]_LoadStory:\s+(\d+)\s+([^\s\t\r\n]+)", tok)
+            sm = _RE_LOAD_STORY.search(tok)
             if sm:
                 ev_id = sm.group(1)
                 state["cur_story"] = (ev_id, sm.group(2))
@@ -281,7 +355,7 @@ def parse_weekend_turns_from_text(text: str):
             continue
         if tok.startswith("request_call:"):
             if "cs_train" in tok:
-                cm = re.search(r"cmd_idx\s*=\s*(\d+)", tok)
+                cm = _RE_CMD_IDX.search(tok)
                 c_idx = int(cm.group(1)) if cm else None
                 if c_idx and 1 <= c_idx <= 6:
                     state["train_counts"][c_idx] = state["train_counts"].get(c_idx, 0) + 1
@@ -302,7 +376,7 @@ def parse_weekend_turns_from_text(text: str):
                 state["round"] = state.get("round", 1) + 1
                 bought_in_turn = []
             elif "cs_buy_edu_item" in tok:
-                bm = re.search(r"store_item_id\s*=\s*(\d+)", tok)
+                bm = _RE_STORE_ITEM_ID.search(tok)
                 if bm:
                     iid = int(bm.group(1))
                     _apply_facility_book_purchase(state, iid)
@@ -310,24 +384,18 @@ def parse_weekend_turns_from_text(text: str):
                         inm = STORE_ITEM_CATALOG.get(iid, {}).get("name", f"道具#{iid}")
                         bought_in_turn.append(f"{inm}({iid})")
             elif "cs_select_edu_activity" in tok and pending_weekend_snapshot:
-                am = re.search(r"building_cfg_id\s*=\s*(\d+),selection_cfg_id\s*=\s*(\d+)", tok)
+                am = _RE_ACTIVITY_IDS.search(tok)
                 if am:
                     b_id, s_id = int(am.group(1)), int(am.group(2))
                     # 检查是否只是点进 6号扭蛋/3号街机看一眼就 cs_exit_state 秒退
-                    after_s = text[m.end():m.end() + 12000]
-                    nxt_c = re.search(
-                        r"request_call:\s+education\.(cs_train|cs_select_edu_activity|cs_exit_state)",
-                        after_s,
-                    )
+                    after_s = text[end_pos:end_pos + 12000]
+                    nxt_c = _RE_NEXT_ACT_OR_EXIT.search(after_s)
                     if nxt_c and "cs_exit_state" in nxt_c.group(0):
                         continue
                     chosen_gasha_idx = None
                     if b_id == 6:
                         bound_end = nxt_c.start() if nxt_c else len(after_s)
-                        gbm = re.search(
-                            r"request_call:\s+education\.cs_select_team_building\s*\{\s*index\s*=\s*(\d+)",
-                            after_s[:bound_end],
-                        )
+                        gbm = _RE_SELECT_TEAM_BLDG_IDX.search(after_s[:bound_end])
                         if gbm:
                             chosen_gasha_idx = int(gbm.group(1))
                     weekend_turns.append({
@@ -368,16 +436,11 @@ def parse_story_turns_from_text(text: str):
     """提取一局中触发的带选项节点 ([SCENARIO]进入选择节点 + cs_event_branch) 及其当时状态快照。"""
     state = make_initial_state()
     story_turns = []
-    token_re = re.compile(
-        r"(\[EDU_MODEL\] 更新育成数据\s*\{(?:\n.*?\n\}|[^\n]*\})|\[EDU_MODEL\]_LoadStory:\s+\d+\s+[^\s\t\r\n]+|\[SCENARIO\]进入选择节点|request_call:\s+education\.(?:cs_train|cs_decide|cs_buy_edu_item|cs_event_branch)\s*\{[^\n]*\})",
-        re.S,
-    )
     pending_story_snap = None
 
-    for m in token_re.finditer(text):
-        tok = m.group(1)
+    for tok, _ in _iter_anchored_tokens(text, _RE_STORY_ANCHOR, allow_cr=False):
         if tok.startswith("[EDU_MODEL]_LoadStory:"):
-            sm = re.search(r"\[EDU_MODEL\]_LoadStory:\s+(\d+)\s+([^\s\t\r\n]+)", tok)
+            sm = _RE_LOAD_STORY.search(tok)
             if sm:
                 ev_id = sm.group(1)
                 state["cur_story"] = (ev_id, sm.group(2))
@@ -392,7 +455,7 @@ def parse_story_turns_from_text(text: str):
             continue
         if tok.startswith("request_call:"):
             if "cs_train" in tok:
-                cm = re.search(r"cmd_idx\s*=\s*(\d+)", tok)
+                cm = _RE_CMD_IDX.search(tok)
                 if cm:
                     c_idx = int(cm.group(1))
                     if 1 <= c_idx <= 6:
@@ -401,11 +464,11 @@ def parse_story_turns_from_text(text: str):
             elif "cs_decide" in tok and "decide_type = 2" in tok:
                 state["round"] = state.get("round", 1) + 1
             elif "cs_buy_edu_item" in tok:
-                bm = re.search(r"store_item_id\s*=\s*(\d+)", tok)
+                bm = _RE_STORE_ITEM_ID.search(tok)
                 if bm:
                     _apply_facility_book_purchase(state, int(bm.group(1)))
             elif "cs_event_branch" in tok:
-                bm = re.search(r"branch_idx\s*=\s*(\d+)", tok)
+                bm = _RE_BRANCH_IDX.search(tok)
                 if bm and state.get("cur_story"):
                     snap = pending_story_snap or clone_state_snapshot(state)
                     story_turns.append({
@@ -418,6 +481,232 @@ def parse_story_turns_from_text(text: str):
         else:
             update_state_from_token(state, tok)
     return story_turns
+
+
+def parse_run_all_from_text(text: str) -> tuple[list, dict, list, list]:
+    """
+    单趟扫描同时提取 (turns, final_state, weekend_turns, story_turns)，
+    避免 analyzer.py / replay_last_run 对同一局 10~15 MB 文本重复扫描 3 遍与重复更新状态机 3 遍。
+    输出与分别调用 parse_state_and_turns_from_text / parse_weekend_turns_from_text / parse_story_turns_from_text
+    保持 100% 字节级一致。
+    """
+    state = make_initial_state()
+    turns = []
+    weekend_turns = []
+    story_turns = []
+
+    last_cmds = None
+    bought_in_weekday = []
+    pending_weekend_snapshot = None
+    pre_shop_snapshot = None
+    bought_in_wk = []
+    pending_story_snap = None
+    # 独立追踪 turns 与 wk/story 在极罕见无 last_cmds 时的 round 与 train_counts 差异
+    wk_round = 1
+    wk_train_counts = dict(state["train_counts"])
+    turn_round = 1
+    turn_train_counts = dict(state["train_counts"])
+
+    for tok, end_pos in _iter_anchored_tokens(text, _RE_ALL_ANCHOR, allow_cr=True):
+
+        if tok.startswith("dispatch:"):
+            if turns and turns[-1].get("actual_bonus_pct") is None and 1 <= turns[-1]["chosen_idx"] <= 6:
+                cm_res = _RE_CMD_IDX.search(tok)
+                if cm_res and int(cm_res.group(1)) != turns[-1]["chosen_idx"]:
+                    continue
+                code_m = _RE_CODE_VAL.search(tok)
+                bonus_m = _RE_TOTAL_BONUS.search(tok)
+                multi_m = _RE_MULTI_VAL.search(tok)
+                code_val = int(code_m.group(1)) if code_m else 0
+                bonus_val = int(bonus_m.group(1)) if bonus_m else 100
+                multi_val = int(multi_m.group(1)) if multi_m else None
+                turns[-1]["train_failed"] = (code_val != 0)
+                turns[-1]["actual_bonus_pct"] = 0 if code_val != 0 else bonus_val
+                turns[-1]["actual_bingo_multi"] = None if code_val != 0 else multi_val
+                turns[-1]["is_bingo"] = None if (code_val != 0 or multi_val is None) else (multi_val > 100)
+            continue
+
+        if tok.startswith("[EDU_MODEL]_LoadStory:"):
+            sm = _RE_LOAD_STORY.search(tok)
+            if sm:
+                ev_id = sm.group(1)
+                state["cur_story"] = (ev_id, sm.group(2))
+                if ev_id == "70":
+                    state["fired_70"] = True
+                elif ev_id == "71":
+                    state["fired_71"] = True
+            pending_story_snap = None
+            continue
+
+        if tok == "[SCENARIO]进入选择节点":
+            state["round"] = wk_round
+            state["train_counts"] = dict(wk_train_counts)
+            pending_story_snap = clone_state_snapshot(state)
+            continue
+
+        if tok.startswith("request_call:"):
+            if "cs_buy_edu_item" in tok:
+                bm = _RE_STORE_ITEM_ID.search(tok)
+                if bm:
+                    iid = int(bm.group(1))
+                    state["train_counts"] = turn_train_counts
+                    _apply_facility_book_purchase(state, iid)
+                    state["train_counts"] = wk_train_counts
+                    _apply_facility_book_purchase(state, iid)
+                    inm = STORE_ITEM_CATALOG.get(iid, {}).get("name", f"道具#{iid}")
+                    if state.get("round_type", 1) == 1:
+                        bought_in_weekday.append(f"{inm}({iid})")
+                    elif state.get("round_type") == 2:
+                        bought_in_wk.append(f"{inm}({iid})")
+                continue
+
+            if "cs_event_branch" in tok:
+                bm = _RE_BRANCH_IDX.search(tok)
+                if bm and state.get("cur_story"):
+                    if pending_story_snap is not None:
+                        snap = pending_story_snap
+                    else:
+                        state["round"] = wk_round
+                        state["train_counts"] = dict(wk_train_counts)
+                        snap = clone_state_snapshot(state)
+                    story_turns.append({
+                        "ev_id": str(state["cur_story"][0]),
+                        "ev_name": state["cur_story"][1],
+                        "chosen_branch": str(bm.group(1)),
+                        "state": snap,
+                    })
+                    pending_story_snap = None
+                continue
+
+            if "cs_select_edu_activity" in tok:
+                if pending_weekend_snapshot:
+                    am = _RE_ACTIVITY_IDS.search(tok)
+                    if am:
+                        b_id, s_id = int(am.group(1)), int(am.group(2))
+                        after_s = text[end_pos:end_pos + 12000]
+                        nxt_c = _RE_NEXT_ACT_OR_EXIT.search(after_s)
+                        if nxt_c and "cs_exit_state" in nxt_c.group(0):
+                            continue
+                        chosen_gasha_idx = None
+                        if b_id == 6:
+                            bound_end = nxt_c.start() if nxt_c else len(after_s)
+                            gbm = _RE_SELECT_TEAM_BLDG_IDX.search(after_s[:bound_end])
+                            if gbm:
+                                chosen_gasha_idx = int(gbm.group(1))
+                        weekend_turns.append({
+                            "wk_no": len(weekend_turns) + 1,
+                            "state": pending_weekend_snapshot,
+                            "pre_shop_state": pre_shop_snapshot or pending_weekend_snapshot,
+                            "chosen_act": (b_id, s_id),
+                            "chosen_gasha_idx": chosen_gasha_idx,
+                            "bought_items": list(bought_in_wk),
+                        })
+                        pending_weekend_snapshot = None
+                        pre_shop_snapshot = None
+                        bought_in_wk = []
+                continue
+
+            if "cs_exit_state" in tok:
+                continue
+
+            # cs_train / cs_decide
+            is_train = "cs_train" in tok
+            is_rest = ("cs_decide" in tok and "decide_type = 2" in tok)
+            chosen_idx = 0 if is_rest else None
+            c_idx = None
+            if not is_rest:
+                cm = _RE_CMD_IDX.search(tok)
+                if cm:
+                    c_idx = int(cm.group(1))
+                    chosen_idx = c_idx
+
+            # 1) turns 轨迹
+            if chosen_idx is not None and last_cmds:
+                state["round"] = turn_round
+                state["train_counts"] = dict(turn_train_counts)
+                snap = clone_state_snapshot(state)
+                snap["round"] = len(turns) + 1
+                turns.append({
+                    "turn_no": len(turns) + 1,
+                    "state": snap,
+                    "cmds": last_cmds,
+                    "chosen_idx": chosen_idx,
+                    "is_weekend_train": bool(snap.get("round_type") == 2 or snap.get("weekend_train")),
+                    "bought_items": list(bought_in_weekday),
+                })
+                if 1 <= chosen_idx <= 6:
+                    turn_train_counts[chosen_idx] = turn_train_counts.get(chosen_idx, 0) + 1
+                turn_round = len(turns) + 1
+                last_cmds = None
+                bought_in_weekday = []
+
+            # 2) weekend & story 共享的 wk_round / wk_train_counts 推进
+            if is_train:
+                if c_idx and 1 <= c_idx <= 6:
+                    wk_train_counts[c_idx] = wk_train_counts.get(c_idx, 0) + 1
+                if state.get("round_type") == 2 and pending_weekend_snapshot and c_idx:
+                    weekend_turns.append({
+                        "wk_no": len(weekend_turns) + 1,
+                        "state": pending_weekend_snapshot,
+                        "pre_shop_state": pre_shop_snapshot or pending_weekend_snapshot,
+                        "chosen_act": (0, c_idx),
+                        "chosen_gasha_idx": None,
+                        "bought_items": list(bought_in_wk),
+                    })
+                    pending_weekend_snapshot = None
+                    pre_shop_snapshot = None
+                wk_round += 1
+                bought_in_wk = []
+            elif is_rest:
+                wk_round += 1
+                bought_in_wk = []
+        else:
+            # [EDU_MODEL] 更新育成数据
+            state["round"] = wk_round
+            state["train_counts"] = wk_train_counts
+            had_tc = "train_counts" in tok
+            if had_tc:
+                prev_turn_tc = dict(turn_train_counts)
+                prev_fl = dict(state.get("focus_levels", {}))
+            update_state_from_token(state, tok)
+            if had_tc:
+                # 若 tok 含 train_counts，同步按原规则更新 turn_train_counts
+                has_fl = ("focus_levels" in tok) or any(lv > 1 for lv in prev_fl.values()) or any(
+                    lv > 1 for lv in state.get("focus_levels", {}).values()
+                )
+                for k_tc, v_tc in wk_train_counts.items():
+                    if has_fl:
+                        turn_train_counts[k_tc] = v_tc
+                    else:
+                        turn_train_counts[k_tc] = max(prev_turn_tc.get(k_tc, 0), v_tc)
+
+            if state.get("round_type") == 2:
+                bought_in_weekday = []
+                if "team_building_list" in tok and pre_shop_snapshot is None:
+                    pre_snap = clone_state_snapshot(state)
+                    pre_snap["round_type"] = 2
+                    pre_snap["weekend_day"] = state.get("weekend_day", 1) or 1
+                    pre_shop_snapshot = pre_snap
+                if "team_building_list" in tok or pending_weekend_snapshot is not None:
+                    snap = clone_state_snapshot(state)
+                    snap["round_type"] = 2
+                    snap["weekend_day"] = state.get("weekend_day", 1) or 1
+                    pending_weekend_snapshot = snap
+            elif state.get("round_type") == 1:
+                pending_weekend_snapshot = None
+                pre_shop_snapshot = None
+                bought_in_wk = []
+
+            if "train_cmds" in tok and "train_cmds = {}" not in tok:
+                cmds = parse_train_cmd_block(tok)
+                if len(cmds) == 6:
+                    last_cmds = cmds
+            elif "train_cmds = {}" in tok:
+                last_cmds = None
+
+    state["round"] = turn_round
+    state["train_counts"] = dict(turn_train_counts)
+    return turns, clone_state_snapshot(state), weekend_turns, story_turns
 
 
 def replay_last_run(strategy_name="training_flow", run_offset: int = 1):
