@@ -366,17 +366,21 @@ def _prompt_user_for_game_dir() -> Optional[tuple[str, str]]:
 # Windows 原生只读窗口探测 & 悬浮窗样式辅助（纯 user32 只读查询 + 自窗样式）
 # =====================================================================
 
-class _POINT(ctypes.Structure):
-    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+if IS_WINDOWS:
+    import ctypes.wintypes as _wintypes
+    _POINT = _wintypes.POINT
+    _RECT = _wintypes.RECT
+else:
+    class _POINT(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
-
-class _RECT(ctypes.Structure):
-    _fields_ = [
-        ("left", ctypes.c_long),
-        ("top", ctypes.c_long),
-        ("right", ctypes.c_long),
-        ("bottom", ctypes.c_long),
-    ]
+    class _RECT(ctypes.Structure):
+        _fields_ = [
+            ("left", ctypes.c_long),
+            ("top", ctypes.c_long),
+            ("right", ctypes.c_long),
+            ("bottom", ctypes.c_long),
+        ]
 
 
 def win32_find_game_hwnd(window_title: str = "篮球少女：飞跃巅峰") -> int:
@@ -458,7 +462,7 @@ def win32_query_game_rect(window_title: str = "篮球少女：飞跃巅峰") -> 
 
 
 def win32_is_foreground_in(allowed_hwnds: set[int]) -> bool:
-    """只读检查当前前台激活窗口（或其根属主）是否属于允许集合（例如游戏窗口或 HUD 自身）。"""
+    """只读检查当前前台激活窗口（或其根属主/同游戏进程辅助窗）是否属于允许集合（例如游戏窗口或 HUD 自身）。"""
     if not IS_WINDOWS:
         return True
     try:
@@ -470,9 +474,47 @@ def win32_is_foreground_in(allowed_hwnds: set[int]) -> bool:
             return True
         GA_ROOT = 2
         root_fg = int(user32.GetAncestor(fg, GA_ROOT) or 0)
-        return root_fg in allowed_hwnds
+        if root_fg in allowed_hwnds:
+            return True
+        # 兼容 Unity 切场景/无边框全屏/弹窗时前台短暂落到同游戏进程辅助窗的情况（严格排除本进程主控台）
+        own_pid = os.getpid()
+        fg_pid = ctypes.c_ulong(0)
+        user32.GetWindowThreadProcessId(fg, ctypes.byref(fg_pid))
+        fg_pid_val = int(fg_pid.value)
+        if fg_pid_val and fg_pid_val != own_pid:
+            for h in allowed_hwnds:
+                if not h:
+                    continue
+                h_pid = ctypes.c_ulong(0)
+                user32.GetWindowThreadProcessId(int(h), ctypes.byref(h_pid))
+                if int(h_pid.value) == fg_pid_val:
+                    return True
+        return False
     except Exception:
         return True
+
+
+def win32_ensure_topmost(hwnd: int) -> None:
+    """在不抢占前台焦点的前提下，将指定窗口重新提升至 HWND_TOPMOST Z 序顶层。"""
+    if not IS_WINDOWS or not hwnd:
+        return
+    try:
+        user32 = ctypes.windll.user32
+        HWND_TOPMOST = -1
+        SWP_NOSIZE = 0x0001
+        SWP_NOMOVE = 0x0002
+        SWP_NOACTIVATE = 0x0010
+        user32.SetWindowPos(
+            int(hwnd),
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    except Exception:
+        pass
 
 
 def win32_query_cursor_and_lbutton() -> Optional[tuple[int, int, bool]]:

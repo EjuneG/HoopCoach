@@ -850,11 +850,22 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
             if "ycjm01" in line:
                 state["ycjm_scene"] = "ycjm01"
                 state["is_beach_scene"] = False
+                state["store_open"] = False
+                if int(state.get("edu_state_id", 0) or 0) == 2 and not state.get("in_story_choice"):
+                    state["edu_state_id"] = 1
+                _ui_views_discard_suffix(
+                    views,
+                    *_STALE_MODAL_CLEANUP_SUFFIXES,
+                    "edu_train_loading_view",
+                    "common_loading_view",
+                    "edu_store_view",
+                )
             elif "ycjm02" in line:
                 state["ycjm_scene"] = "ycjm02"
                 state["is_beach_scene"] = False
                 state["weekend_map_open"] = False
                 state["in_story_choice"] = False
+                state["train_anim_lock"] = False
                 if int(state.get("edu_state_id", 0) or 0) == 2:
                     state["edu_state_id"] = 1
                 _ui_views_discard_suffix(
@@ -904,6 +915,8 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
         if "=> [EduSceneCamera2-1]" in line and state.get("ycjm_scene") == "ycjm01":
             state["ycjm_scene"] = "ycjm02"
             state["weekend_map_open"] = False
+            if int(state.get("edu_state_id", 0) or 0) == 2:
+                state["edu_state_id"] = 1
             _ui_views_discard_suffix(
                 views,
                 *_STALE_MODAL_CLEANUP_SUFFIXES,
@@ -937,7 +950,12 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
                 if vname.endswith("edu_store_view"):
                     state["store_open"] = True
                 elif vname.endswith("education_train_view_v3"):
-                    if int(state.get("edu_state_id", 0) or 0) in (0, 1, 104):
+                    cur_est = int(state.get("edu_state_id", 0) or 0)
+                    if cur_est in (0, 1, 104) or (
+                        cur_est == 2 and not state.get("in_story_choice") and not _ui_views_has(views, "story_view")
+                    ):
+                        if cur_est == 2:
+                            state["edu_state_id"] = 1
                         state["train_anim_lock"] = False
                         _ui_views_discard_suffix(views, *_STALE_MODAL_CLEANUP_SUFFIXES, "edu_train_loading_view", "common_loading_view")
                     if state.get("is_beach_scene"):

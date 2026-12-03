@@ -1302,6 +1302,22 @@ class Win32LayeredBadgeWindow:
                 self._visible = True
         return (tx, ty, pw, ph)
 
+    def ensure_topmost(self) -> None:
+        if self._closing or not self._visible or not IS_WINDOWS or not self.hwnd:
+            return
+        try:
+            _user32.SetWindowPos(
+                self.hwnd,
+                _HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE,
+            )
+        except Exception:
+            pass
+
     def hide(self) -> None:
         if self._closing or not self._visible:
             return
@@ -1363,6 +1379,11 @@ class Win32BadgePool:
             else:
                 win.hide()
         return boxes
+
+    def ensure_topmost(self) -> None:
+        for win in self.windows:
+            if win._visible:
+                win.ensure_topmost()
 
     def prewarm_specs(
         self,

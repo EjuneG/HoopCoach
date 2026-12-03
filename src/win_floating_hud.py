@@ -30,6 +30,7 @@ try:
     from platform_compat import (
         IS_WINDOWS,
         win32_apply_overlay_styles,
+        win32_ensure_topmost,
         win32_find_game_hwnd,
         win32_is_foreground_in,
         win32_query_cursor_and_lbutton,
@@ -43,6 +44,7 @@ except ImportError:  # pragma: no cover
     from src.platform_compat import (
         IS_WINDOWS,
         win32_apply_overlay_styles,
+        win32_ensure_topmost,
         win32_find_game_hwnd,
         win32_is_foreground_in,
         win32_query_cursor_and_lbutton,
@@ -590,6 +592,8 @@ class WindowsFloatingHUD(HUDControllerBase):
                     self.root.deiconify()
                     self._header_hwnd = win32_apply_overlay_styles(self.root, click_through=False)
                 self.root.attributes("-topmost", True)
+                if IS_WINDOWS and self._header_hwnd:
+                    win32_ensure_topmost(self._header_hwnd)
             else:
                 if self.root.state() != "withdrawn":
                     self.root.withdraw()
@@ -599,6 +603,8 @@ class WindowsFloatingHUD(HUDControllerBase):
                     self.body_win.deiconify()
                     self._body_hwnd = win32_apply_overlay_styles(self.body_win, click_through=True)
                 self.body_win.attributes("-topmost", True)
+                if IS_WINDOWS and self._body_hwnd:
+                    win32_ensure_topmost(self._body_hwnd)
             else:
                 if self.body_win.state() != "withdrawn":
                     self.body_win.withdraw()
@@ -754,6 +760,30 @@ class WindowsFloatingHUD(HUDControllerBase):
         # 独立同步游戏内顶部「跟拍 HUD 胶囊」（即使当前在笔记页/器材库等 _scene_hidden 画面也能实时提示！）
         self._sync_live_scan_overlay(game_hwnd, rect, force=force)
 
+        # 守护自愈（对齐 Linux 端）：若底层 state 真实视图模式与当前 HUD 缓存模式/显隐失步（如进训练切场景跨批次落盘后），立即自动重刷拉回
+        if (
+            not force
+            and not getattr(self, "_in_scene_refresh", False)
+            and self._last_state is not None
+        ):
+            live_mode = self._resolve_effective_view_mode(
+                self._compute_view_mode(self._last_state),
+                self._last_state,
+            )
+            need_hidden_heal = (
+                live_mode == "hidden"
+                and not self._scene_hidden
+                and getattr(self, "_pending_hide_job", None) is None
+            )
+            need_visible_heal = (
+                live_mode != "hidden"
+                and self._scene_hidden
+                and not getattr(self, "_scene_suppressed_by_config", False)
+            )
+            if live_mode != self._active_view_mode or need_hidden_heal or need_visible_heal:
+                self.refresh_scene_overlay(self._last_state)
+                return True
+
         # 1. 用户关闭或过场隐身 → 全隐藏（含角标池）
         if not self.user_enabled or self._scene_hidden:
             self._set_windows_visible(False, False)
@@ -841,6 +871,9 @@ class WindowsFloatingHUD(HUDControllerBase):
                 )
                 if need_reapply:
                     self.badge_pool.apply_specs(self._active_badge_specs, rect)
+                else:
+                    # 场景切换（如进入训练 ycjm02）时游戏窗口可能压盖分层角标，周期性保活 HWND_TOPMOST
+                    self.badge_pool.ensure_topmost()
             else:
                 self.badge_pool.hide_all()
         else:
