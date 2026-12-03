@@ -253,9 +253,12 @@ class LiveLogMirror:
                 self.fp.seek(start_off - 1)
                 if self.fp.read(1) != "\n":
                     self.fp.readline()
-        # 一次性快进读取历史行，精准恢复当前育成状态（快进时跳过纯 Unity/XLua 堆栈噪声行）
+        # 一次性快进读取历史行，精准恢复当前育成状态（快进时跳过纯 Unity/XLua 堆栈噪声行；末尾未换行残片暂存待后续 poll 拼齐）
         skip_pfx = self._FAST_SKIP_PREFIXES
         for line in self.fp:
+            if not line.endswith("\n") and len(self._partial_line) + len(line) < 65536:
+                self._partial_line += line
+                break
             if not self._edu_buf and not self._skill_buf[0]:
                 if not line or line.startswith(skip_pfx) or "cs_heartbeat" in line:
                     continue

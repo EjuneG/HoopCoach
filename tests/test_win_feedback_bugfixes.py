@@ -796,32 +796,122 @@ class TestReportedBugfixes(unittest.TestCase):
                 except Exception:
                     pass
 
-    def test_minigame_tie_breaker_uses_game_cfg_id_ascending(self):
-        """2026-12-02 实机回归：两张同价同难度困难小游戏平手时按 game_cfg_id 升序排布，角标不贴反。"""
-        state = lc.make_initial_state()
-        state["round_type"] = 2
-        state["exp_round"] = 27
-        state["weekend_day"] = 1
-        state["ps"] = 100
-        state["gold"] = 200
-        # 复现 12-02 02:35 实机：投射已过 1200 折半(实+50)，防守未过 1200(实+62)
-        state["props"] = {101: 1250, 102: 900, 103: 1175, 104: 800, 105: 900, 106: 900}
-        state["prop_max"] = {101: 1800, 102: 1800, 103: 1800, 104: 1800, 105: 1800, 106: 1800}
-        state["minigame_list"] = [
-            {"idx": 1, "game_id": 12, "price": 100, "mates": 0},  # 防守·困难 (画面右卡 slot 3)
-            {"idx": 2, "game_id": 3, "price": 100, "mates": 0},   # 投射·困难 (画面中卡 slot 2)
-            {"idx": 3, "game_id": 31, "price": 60, "mates": 0},   # 体能·简单 (画面左卡 slot 1)
-        ]
-        strat = lc.load_strategy("training_flow")
-        wk = lc.evaluate_weekend_and_shop(state, strat)
-        slot_by_gid = {int(m["game_id"]): int(m["ui_slot"]) for m in wk["scored_minigame"]}
-        self.assertEqual(slot_by_gid, {31: 1, 3: 2, 12: 3})
+    def test_minigame_ui_slot_matches_lua_table_sort_all_real_cases(self):
+        """2026-11-16 ~ 2026-12-03 五组实机回归：小游戏槽位严格复现 Lua table.sort 单档不稳定快排（含 3≺12≺36≺3 环）。"""
+        import ev_engine
 
-        specs, _ = hb.build_badges_for_mode("weekend_minigame", state, last_wk_adv=wk)
+        # 5 组实机日志 games_list -> 屏幕左到右 game_id 顺序（全部 5/5 命中）
+        real_cases = [
+            (
+                "2026-11-16 [H1,H2,L] 首尾交换翻转平手项",
+                [
+                    {"idx": 1, "game_id": 36, "price": 100, "mates": 0},
+                    {"idx": 2, "game_id": 12, "price": 100, "mates": 0},
+                    {"idx": 3, "game_id": 32, "price": 80, "mates": 0},
+                ],
+                [32, 12, 36],
+            ),
+            (
+                "2026-11-17 异价乱序",
+                [
+                    {"idx": 1, "game_id": 35, "price": 40, "mates": 0},
+                    {"idx": 2, "game_id": 21, "price": 50, "mates": 0},
+                    {"idx": 3, "game_id": 34, "price": 30, "mates": 0},
+                ],
+                [34, 35, 21],
+            ),
+            (
+                "2026-12-01 异价乱序",
+                [
+                    {"idx": 1, "game_id": 11, "price": 65, "mates": 0},
+                    {"idx": 2, "game_id": 19, "price": 45, "mates": 0},
+                    {"idx": 3, "game_id": 3, "price": 85, "mates": 0},
+                ],
+                [19, 11, 3],
+            ),
+            (
+                "2026-12-02 [H1,H2,L] 首尾交换翻转平手项 (3 ≺ 12)",
+                [
+                    {"idx": 1, "game_id": 12, "price": 100, "mates": 0},
+                    {"idx": 2, "game_id": 3, "price": 100, "mates": 0},
+                    {"idx": 3, "game_id": 31, "price": 60, "mates": 0},
+                ],
+                [31, 3, 12],
+            ),
+            (
+                "2026-12-03 [L,H1,H2] 无交换保原序 (36 ≺ 3)",
+                [
+                    {"idx": 1, "game_id": 10, "price": 60, "mates": 0},
+                    {"idx": 2, "game_id": 36, "price": 100, "mates": 0},
+                    {"idx": 3, "game_id": 3, "price": 100, "mates": 0},
+                ],
+                [10, 36, 3],
+            ),
+        ]
+        for label, mg_list, expected_gids in real_cases:
+            ordered = [int(m["game_id"]) for m in ev_engine.sort_minigames_for_ui(mg_list)]
+            self.assertEqual(ordered, expected_gids, msg=label)
+
+        # 补充验证 [H, L1, L2] 同样触发首尾交换翻转 L1/L2，而 [H1, L, H2] / [L1, H, L2] / 全同档保原序
+        self.assertEqual(
+            [int(m["game_id"]) for m in ev_engine.sort_minigames_for_ui([
+                {"idx": 1, "game_id": 3, "price": 100, "mates": 0},
+                {"idx": 2, "game_id": 10, "price": 60, "mates": 0},
+                {"idx": 3, "game_id": 31, "price": 60, "mates": 0},
+            ])],
+            [31, 10, 3],
+        )
+        self.assertEqual(
+            [int(m["game_id"]) for m in ev_engine.sort_minigames_for_ui([
+                {"idx": 1, "game_id": 36, "price": 100, "mates": 0},
+                {"idx": 2, "game_id": 10, "price": 60, "mates": 0},
+                {"idx": 3, "game_id": 3, "price": 100, "mates": 0},
+            ])],
+            [10, 36, 3],
+        )
+
+        # 端到端角标位置校验：12-02 实机 ([12, 3, 31] -> 中卡投射3、右卡防守12) & 12-03 实机 ([10, 36, 3] -> 中卡运控36、右卡投射3)
+        strat = lc.load_strategy("training_flow")
         m_opts = hb.DEFAULT_HUD_ANCHORS["minigame_screen"]["options"]
-        by_rx = {round(float(sp["rx"]), 4): str(sp.get("right") or "") for sp in specs}
-        self.assertIn("投射", by_rx.get(round(float(m_opts["2"]["rx"]), 4), ""))
-        self.assertIn("防守", by_rx.get(round(float(m_opts["3"]["rx"]), 4), ""))
+
+        for mg_list, exp_slots, exp_mid, exp_right in [
+            (
+                [
+                    {"idx": 1, "game_id": 12, "price": 100, "mates": 0},
+                    {"idx": 2, "game_id": 3, "price": 100, "mates": 0},
+                    {"idx": 3, "game_id": 31, "price": 60, "mates": 0},
+                ],
+                {31: 1, 3: 2, 12: 3},
+                "投射",
+                "防守",
+            ),
+            (
+                [
+                    {"idx": 1, "game_id": 10, "price": 60, "mates": 0},
+                    {"idx": 2, "game_id": 36, "price": 100, "mates": 0},
+                    {"idx": 3, "game_id": 3, "price": 100, "mates": 0},
+                ],
+                {10: 1, 36: 2, 3: 3},
+                "运控",
+                "投射",
+            ),
+        ]:
+            state = lc.make_initial_state()
+            state["round_type"] = 2
+            state["exp_round"] = 27
+            state["weekend_day"] = 1
+            state["ps"] = 100
+            state["gold"] = 200
+            state["props"] = {101: 1250, 102: 900, 103: 1175, 104: 800, 105: 900, 106: 900}
+            state["prop_max"] = {101: 1800, 102: 1800, 103: 1800, 104: 1800, 105: 1800, 106: 1800}
+            state["minigame_list"] = mg_list
+            wk = lc.evaluate_weekend_and_shop(state, strat)
+            slot_by_gid = {int(m["game_id"]): int(m["ui_slot"]) for m in wk["scored_minigame"]}
+            self.assertEqual(slot_by_gid, exp_slots)
+            specs, _ = hb.build_badges_for_mode("weekend_minigame", state, last_wk_adv=wk)
+            by_rx = {round(float(sp["rx"]), 4): str(sp.get("right") or "") for sp in specs}
+            self.assertIn(exp_mid, by_rx.get(round(float(m_opts["2"]["rx"]), 4), ""))
+            self.assertIn(exp_right, by_rx.get(round(float(m_opts["3"]["rx"]), 4), ""))
 
     def test_issue14_hud_controller_base_set_hud_config_in_initactor_without_attr_error(self):
         """Issue #14 回归：WindowsFloatingHUD 停在 initactor 时触发 set_hud_config 不得缺 _last_note_scan_badge。"""
@@ -1014,6 +1104,14 @@ class TestReportedBugfixes(unittest.TestCase):
         esm.update_ui_state_from_line(st, "[SceneMgr] SetActiveScene: ycjm01")
         self.assertEqual(esm.compute_active_hud_view_mode(st), "ycjm01")
 
+        # 1b) 若剧情对话 story_view 仍处于活跃展示且 edu_state_id==2，切入 ycjm01 不得误清 story_view
+        st_story = esm.make_initial_state()
+        st_story["active_ui_views"] = {"ui.view.story_view", "ui.view.common_loading_view"}
+        st_story["edu_state_id"] = 2
+        esm.update_ui_state_from_line(st_story, "[SceneMgr] SetActiveScene: ycjm01")
+        self.assertEqual(st_story["edu_state_id"], 2)
+        self.assertIn("ui.view.story_view", st_story["active_ui_views"])
+
         # 2) 进入 6 选 1 训练界面 ycjm02（即使有残留 train_anim_lock / loading / edu_state_id=2）稳定返回 ycjm02
         st2 = esm.make_initial_state()
         st2["ycjm_scene"] = "ycjm01"
@@ -1031,8 +1129,7 @@ class TestReportedBugfixes(unittest.TestCase):
         esm.update_ui_state_from_line(st3, "[CameraStack]ResetBaseCamera: [EduSceneCamera1-1] => [EduSceneCamera2-1]")
         self.assertEqual(esm.compute_active_hud_view_mode(st3), "ycjm02")
 
-        # 4) WindowsFloatingHUD.sync_position_and_raise 具备失步自愈（_scene_hidden=True 但真实模式已是 ycjm02 时自动拉回）
-        #    以及在贴图未变时调用 badge_pool.ensure_topmost() 保活 Z-order
+        # 4) WindowsFloatingHUD.sync_position_and_raise 具备失步自愈与周期置顶保活
         class _DummyWin:
             def __init__(self):
                 self._visible = True
@@ -1112,7 +1209,6 @@ class TestReportedBugfixes(unittest.TestCase):
             hud.sync_position_and_raise(force=False)
         self.assertEqual(len(refreshed), 1, "当真实模式为 ycjm02 但 _scene_hidden=True 时应自动自愈重刷")
 
-        # 自愈完成后处于可见 ycjm02，下一次周期同步即使贴图未变也应调用 ensure_topmost 保活
         hud._scene_hidden = False
         hud._active_view_mode = "ycjm02"
         with patch.object(wfh, "IS_WINDOWS", True), \
@@ -1141,14 +1237,12 @@ class TestReportedBugfixes(unittest.TestCase):
         desktop_hwnd = int(user32.GetDesktopWindow())
         self.assertGreater(desktop_hwnd, 0)
 
-        # 1) platform_compat._RECT / _POINT 必须与已配置签名的 user32 完全兼容
         crect = pc._RECT()
         self.assertTrue(bool(user32.GetClientRect(desktop_hwnd, ctypes.byref(crect))))
         self.assertGreater(crect.right - crect.left, 100)
         pt = pc._POINT(0, 0)
         user32.ClientToScreen(desktop_hwnd, ctypes.byref(pt))
 
-        # 2) 即使其他模块传入自定义 ctypes.Structure RECT，c_void_p 签名也绝不抛 ArgumentError
         class _CustomRect(ctypes.Structure):
             _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long), ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
 
@@ -1156,7 +1250,6 @@ class TestReportedBugfixes(unittest.TestCase):
         self.assertTrue(bool(user32.GetWindowRect(desktop_hwnd, ctypes.byref(r_custom))))
         self.assertGreater(r_custom.right - r_custom.left, 100)
 
-        # 3) win32_query_game_rect 在配置完抓屏 API 后依然正常返回客户区矩形
         with patch.object(pc, "win32_find_game_hwnd", return_value=desktop_hwnd):
             rect = pc.win32_query_game_rect()
         self.assertIsNotNone(rect)

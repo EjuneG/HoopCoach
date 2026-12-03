@@ -170,6 +170,7 @@ from ev_engine import (  # noqa: E402
     get_whistle_step,
     has_doumeki_in_lineup,
     has_doumeki_star2,
+    is_note_egg_exhausted,
     infer_event_branches,
     resolve_effective_focus_levels,
     score_training_turn,

@@ -494,18 +494,34 @@ def win32_is_foreground_in(allowed_hwnds: set[int]) -> bool:
         return True
 
 
+_WIN32_USER32_SAFE = None
+
+
 def win32_ensure_topmost(hwnd: int) -> None:
-    """在不抢占前台焦点的前提下，将指定窗口重新提升至 HWND_TOPMOST Z 序顶层。"""
+    """在不抢占前台焦点的前提下，将指定窗口重新提升至 HWND_TOPMOST Z 序顶层（64位句柄安全，不污染全局 user32）。"""
     if not IS_WINDOWS or not hwnd:
         return
     try:
-        user32 = ctypes.windll.user32
-        HWND_TOPMOST = -1
+        global _WIN32_USER32_SAFE
+        if _WIN32_USER32_SAFE is None:
+            u32 = ctypes.WinDLL("user32", use_last_error=True)
+            u32.SetWindowPos.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint,
+            ]
+            u32.SetWindowPos.restype = ctypes.c_int
+            _WIN32_USER32_SAFE = u32
+        HWND_TOPMOST = ctypes.c_void_p(-1)
         SWP_NOSIZE = 0x0001
         SWP_NOMOVE = 0x0002
         SWP_NOACTIVATE = 0x0010
-        user32.SetWindowPos(
-            int(hwnd),
+        _WIN32_USER32_SAFE.SetWindowPos(
+            ctypes.c_void_p(int(hwnd)),
             HWND_TOPMOST,
             0,
             0,

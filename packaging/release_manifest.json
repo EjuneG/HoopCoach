@@ -100,6 +100,7 @@
     "tests/test_dashboard_compat.py",
     "tests/test_engineering_guards.py",
     "tests/test_equip_visual_scanner.py",
+    "tests/test_ev_audit_fixes.py",
     "tests/test_ev_zero_drift.py",
     "tests/test_hud_controller_unification.py",
     "tests/test_hud_render.py",

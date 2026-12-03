@@ -2240,6 +2240,41 @@ class FloatingHUD(HUDControllerBase):
         return (name or "").strip()
 
 
+def read_complete_log_lines(fp, partial_line: str = "", max_partial_len: int = 65536) -> tuple[list[str], str]:
+    """
+    从增量追加的日志句柄读取所有以 '\\n' 结尾的完整行，并将末尾未换行的半截行暂存返回。
+    防止游戏引擎（Unity StreamWriter）按 4KB/8KB 块刷盘时在行中截断，导致 CloseUIView / _SwitchState 漏匹配。
+    """
+    complete: list[str] = []
+    carry = partial_line or ""
+    while True:
+        chunk = fp.readline()
+        if not chunk:
+            break
+        if not chunk.endswith("\n") and len(carry) + len(chunk) < max_partial_len:
+            carry += chunk
+            break
+        line = (carry + chunk) if carry else chunk
+        carry = ""
+        complete.append(line)
+    return complete, carry
+
+
+def split_trailing_partial_line(text: str, max_partial_len: int = 65536) -> tuple[str, str]:
+    """拆分一次性快读文本末尾可能尚未写完换行符的半截行，留给后续增量监听拼齐。"""
+    if not text or text.endswith("\n"):
+        return text, ""
+    nl_pos = text.rfind("\n")
+    if nl_pos < 0:
+        if len(text) < max_partial_len:
+            return "", text
+        return text, ""
+    tail_part = text[nl_pos + 1:]
+    if len(tail_part) < max_partial_len:
+        return text[:nl_pos + 1], tail_part
+    return text, ""
+
+
 def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
     if not IS_WINDOWS:
         try:
@@ -2317,7 +2352,7 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
             hud = None
 
     f = open(latest_log, "r", encoding="utf-8", errors="ignore")
-    tail_text = f.read()
+    tail_text, partial_line = split_trailing_partial_line(f.read())
     history_prefix, cur_seg, found_start = _collect_current_run_segments(logs, tail_text)
     full_run_seg = (history_prefix + "\n" + cur_seg) if history_prefix else cur_seg
 
@@ -2696,7 +2731,7 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
     last_pool_check_ts = 0.0
 
     def poll_log():
-        nonlocal f, latest_log, buf, pending_event_learn
+        nonlocal f, latest_log, buf, partial_line, pending_event_learn
         nonlocal cur_pre_edu_cid, note_pool, note_pool_mtime, last_rendered_skill_sig
         nonlocal hud_cfg, hud_cfg_mtime, last_train_cmds
         nonlocal last_cfg_check_ts, last_dir_scan_ts, last_dir_mtime, last_pool_check_ts
@@ -2731,14 +2766,13 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
                     f.close()
                     f = open(latest_log, "r", encoding="utf-8", errors="ignore")
                     buf = ""
+                    partial_line = ""
                     skill_state_buf[0] = ""
 
             ui_mode_dirty = False
 
-            while True:
-                line = f.readline()
-                if not line:
-                    break
+            new_lines, partial_line = read_complete_log_lines(f, partial_line)
+            for line in new_lines:
                 if "[EDU_MODEL] 更新育成数据" in line:
                     buf = line
                 elif buf:

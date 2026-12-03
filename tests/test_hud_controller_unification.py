@@ -351,6 +351,122 @@ class TestHudControllerUnification(unittest.TestCase):
         scheduled[2][2]()
         self.assertTrue(hud._scene_hidden)
 
+    def test_partial_log_line_stitching_linux_and_mirror(self):
+        """回归测试：4KB/8KB 刷盘在 CloseUIView / _SwitchState 行中截断时，双端均能完整拼齐不漏匹配。"""
+        import edu_state_machine as esm
+        import linux_diegetic_hud as ldh
+        import log_mirror
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_file = os.path.join(tmpdir, "12_02___22_00_00___log.txt")
+            # 构造启动瞬间恰好在 CloseUIView slot_machine_view 中间截断的日志
+            part1 = (
+                "[12-02 22:19:21]:[INFO][EDU_MODEL]_SwitchState 进入状态:    21    {}\n"
+                "[12-02 22:19:21]:[INFO] [ @ui_mgr.lua:763 ][UIManager] <color=cyan>OpenUIView</color>    1    true    ui.view.education.slot_machine_view\n"
+                "[12-02 22:19:22]:[INFO] [ @ui_mgr.lua:1354 ][UIManager] <color=cyan>CloseUIView</color>    2    ui.view.education.slot_mach"
+            )
+            part2 = (
+                "ine_view    PopUpRoot    0    UI_Panel_Education_Slot.prefab\n"
+                "[12-02 22:19:34]:[INFO][E"
+            )
+            part3 = (
+                "DU_MODEL]_SwitchState 进入状态:    1    {}\n"
+                "[12-02 22:19:34]:[INFO] [ @ui_mgr.lua:763 ][UIManager] <color=cyan>OpenUIView</color>    3    true    ui.view.education.education_train_view_v3\n"
+                "[12-02 22:19:39]:[INFO][SceneMgr]SetActiveScene:    育成二级界面场景    ycjm02_001_Pack\n"
+            )
+            with open(log_file, "w", encoding="utf-8") as wf:
+                wf.write(part1)
+
+            # 1) 验证 Linux 端 split_trailing_partial_line + read_complete_log_lines
+            state = esm.make_initial_state()
+            with open(log_file, "r", encoding="utf-8") as rf:
+                head_txt, carry = ldh.split_trailing_partial_line(rf.read())
+                self.assertIn("slot_mach", carry)
+                esm.replay_ui_state_from_text(state, head_txt)
+                self.assertEqual(esm.compute_active_hud_view_mode(state), "hidden")
+
+                with open(log_file, "a", encoding="utf-8") as af:
+                    af.write(part2)
+                lines2, carry = ldh.read_complete_log_lines(rf, carry)
+                self.assertEqual(len(lines2), 1)
+                self.assertIn("slot_machine_view", lines2[0])
+                self.assertEqual(carry, "[12-02 22:19:34]:[INFO][E")
+                for ln in lines2:
+                    esm.update_ui_state_from_line(state, ln)
+                self.assertNotIn("ui.view.education.slot_machine_view", state["active_ui_views"])
+
+                with open(log_file, "a", encoding="utf-8") as af:
+                    af.write(part3)
+                lines3, carry = ldh.read_complete_log_lines(rf, carry)
+                self.assertEqual(carry, "")
+                self.assertEqual(len(lines3), 3)
+                for ln in lines3:
+                    esm.update_ui_state_from_line(state, ln)
+                self.assertEqual(state["edu_state_id"], 1)
+                self.assertEqual(esm.compute_active_hud_view_mode(state), "ycjm02")
+
+            # 2) 验证 Windows 端 LiveLogMirror 在 attach_latest() 撞上半截行 + poll() 拼齐后同样 0 漏行
+            log_file_w = os.path.join(tmpdir, "12_02___22_05_00___log.txt")
+            with open(log_file_w, "w", encoding="utf-8") as wf:
+                wf.write(part1)
+            mirror = log_mirror.LiveLogMirror(log_dir=tmpdir)
+            try:
+                self.assertTrue(mirror.attach_latest())
+                self.assertEqual(esm.compute_active_hud_view_mode(mirror.state), "hidden")
+                with open(log_file_w, "a", encoding="utf-8") as af:
+                    af.write(part2)
+                mirror.poll()
+                self.assertNotIn("ui.view.education.slot_machine_view", mirror.state["active_ui_views"])
+                with open(log_file_w, "a", encoding="utf-8") as af:
+                    af.write(part3)
+                mirror.poll()
+                self.assertEqual(mirror.state["edu_state_id"], 1)
+                self.assertEqual(esm.compute_active_hud_view_mode(mirror.state), "ycjm02")
+            finally:
+                mirror.close()
+
+    def test_stale_slot_machine_view_auto_heals_and_state24_stays_hidden(self):
+        """回归测试：残留 slot_machine_view 在回到主界面时自动清理绝不永久锁死；state=24 炒股期间零假闪。"""
+        import edu_state_machine as esm
+
+        # 1. 所有非加载类的遮挡视图均须覆盖在自愈清理表内
+        non_loading_occluding = set(esm.OCCLUDING_UI_VIEW_SUFFIXES) - {
+            "edu_train_loading_view",
+            "common_loading_view",
+        }
+        self.assertTrue(
+            non_loading_occluding.issubset(set(esm.STALE_MODAL_CLEANUP_SUFFIXES)),
+            f"存在未纳入自愈清理表的强遮挡弹窗: {non_loading_occluding - set(esm.STALE_MODAL_CLEANUP_SUFFIXES)}",
+        )
+
+        # 2. 即使 slot_machine_view 未收到 CloseUIView，回到 state=1 / ycjm01 / ycjm02 也能自愈显形
+        for trigger_line, expected_mode in (
+            ("[12-02 22:19:34]:[INFO][EDU_MODEL]_SwitchState 进入状态:    1    {}\n", "ycjm01"),
+            ("[12-02 22:19:34]:[INFO][SceneMgr]SetActiveScene:    育成一级界面场景    ycjm01_001_Pack\n", "ycjm01"),
+            ("[12-02 22:19:39]:[INFO][SceneMgr]SetActiveScene:    育成二级界面场景    ycjm02_001_Pack\n", "ycjm02"),
+        ):
+            st = esm.make_initial_state()
+            st["ycjm_scene"] = "ycjm01"
+            st["edu_state_id"] = 1 if "SetActiveScene" in trigger_line else 21
+            st["active_ui_views"].add("ui.view.education.slot_machine_view")
+            self.assertEqual(esm.compute_active_hud_view_mode(st), "hidden")
+            esm.update_ui_state_from_line(st, trigger_line)
+            self.assertNotIn("ui.view.education.slot_machine_view", st["active_ui_views"])
+            self.assertEqual(esm.compute_active_hud_view_mode(st), expected_mode)
+
+        # 3. 经理炒股小玩法 (edu_state_id == 24) 期间反复开关 story_view / effect_animation_popup_view 全程保持 hidden
+        st24 = esm.make_initial_state()
+        st24["ycjm_scene"] = "ycjm01"
+        for ln in (
+            "[12-02 22:18:15]:[INFO][EDU_MODEL]_SwitchState 进入状态:    24    {\n",
+            "[12-02 22:18:15]:[INFO] [ @ui_mgr.lua:763 ][UIManager] <color=cyan>OpenUIView</color>    1    true    ui.view.story.story_end_transition_view\n",
+            "[12-02 22:18:16]:[INFO] [ @ui_mgr.lua:1354 ][UIManager] <color=cyan>CloseUIView</color>    2    ui.view.story.story_end_transition_view    TopRoot    2    p\n",
+            "[12-02 22:18:46]:[INFO] [ @ui_mgr.lua:1354 ][UIManager] <color=cyan>CloseUIView</color>    3    ui.view.story.story_view    NormalRoot    0    p\n",
+            "[12-02 22:18:47]:[INFO] [ @ui_mgr.lua:1354 ][UIManager] <color=cyan>CloseUIView</color>    4    ui.view.education.effect_animation_popup_view    TipsRoot    3    p\n",
+        ):
+            esm.update_ui_state_from_line(st24, ln)
+            self.assertEqual(esm.compute_active_hud_view_mode(st24), "hidden")
+
 
 if __name__ == "__main__":
     unittest.main()

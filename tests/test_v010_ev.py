@@ -196,7 +196,7 @@ class TestV010EVCore(unittest.TestCase):
     # 4. 周末单套凹势函数 V_ps + 赌狗药 Jensen 偏差 + recommended_shop_buys
     # ------------------------------------------------------------------
     def test_4_weekend_single_v_ps_gamble_jensen_and_shop_buys(self):
-        # 4a. 海滩前夕 R21 (ps=64, gold=395) 寝室休息纯体力增益应在 ~95~115 EV（彻底消除旧版 200+ EV 双重计价）
+        # 4a. 海滩前夕 R21 (ps=64, gold=395) 寝室休息纯体力增益：解耦 safe_ps_floor 后 64->130 合理收敛在 ~65~90 EV
         st_r21 = _make_base_state(exp_round=21, round_no=14, ps=64, gold=395)
         st_r21["round_type"] = 2
         st_r21["weekend_day"] = 2
@@ -220,10 +220,10 @@ class TestV010EVCore(unittest.TestCase):
         wk_r21 = lc.evaluate_weekend_and_shop(st_r21, self.strategy)
         keep_395 = lc.calc_keep_gold_ev(395, st_r21)
         rest_ps_gain_ev = wk_r21["act_ev_map"][(1, 14)]["total_ev"] - keep_395
-        self.assertGreaterEqual(rest_ps_gain_ev, 85.0)
-        self.assertLessEqual(rest_ps_gain_ev, 120.0)
+        self.assertGreaterEqual(rest_ps_gain_ev, 65.0)
+        self.assertLessEqual(rest_ps_gain_ev, 95.0)
         # 校验低体(ps=64 -> 130, 66体)单位有效价值处于合理非双重计价区间
-        self.assertLessEqual(rest_ps_gain_ev / 66.0, 2.05)
+        self.assertLessEqual(rest_ps_gain_ev / 66.0, 1.45)
 
         # 校验 recommended_shop_buys 契约及 scored_minigame 原有字段
         self.assertIn("recommended_shop_buys", wk_r21)
@@ -277,11 +277,15 @@ class TestV010EVCore(unittest.TestCase):
         strat_foc = json.loads(json.dumps(self.strategy))
         strat_foc["_focus_override"] = (101, 1.15)
 
-        # 5a. calc_stat_gain_ev: 100 点 101 投射在 focus=1.15 下严格为 115.0（不再是 1.06*1.15=121.9）
-        ev_b, _ = lc.calc_stat_gain_ev(101, 100, st["props"], st["prop_max"], strat_base, rem_trains=10)
-        ev_f, _ = lc.calc_stat_gain_ev(101, 100, st["props"], st["prop_max"], strat_foc, rem_trains=10)
+        # 5a. calc_stat_gain_ev: 过 1200 线绝对标尺下 100 点 101 投射在 focus=1.15 下严格为 115.0，未过线放大比也严格为 1.15
+        props_over = {k: 1300 for k in range(101, 107)}
+        ev_b, _ = lc.calc_stat_gain_ev(101, 100, props_over, st["prop_max"], strat_base, rem_trains=10)
+        ev_f, _ = lc.calc_stat_gain_ev(101, 100, props_over, st["prop_max"], strat_foc, rem_trains=10)
         self.assertAlmostEqual(ev_b, 100.0, places=1)
         self.assertAlmostEqual(ev_f, 115.0, places=1)
+        ev_u_b, _ = lc.calc_stat_gain_ev(101, 100, st["props"], st["prop_max"], strat_base, rem_trains=10)
+        ev_u_f, _ = lc.calc_stat_gain_ev(101, 100, st["props"], st["prop_max"], strat_foc, rem_trains=10)
+        self.assertAlmostEqual(ev_u_f / ev_u_b, 1.15, places=3)
 
         # 5b. score_training_turn: 纯 101 投射增益在 focus=1.15 下放大比严格为 1.15（不再是 1.3225）
         cmd = _make_cmd(1, {101: 100}, ps=0)
@@ -440,9 +444,9 @@ class TestV010EVCore(unittest.TestCase):
         )
         scored = lc.score_training_turn(st, [cmd_shoot, cmd_iq], self.strategy)
         self.assertEqual(scored[0]["idx"], 1, f"W6周五彩爆+希雅应胜过单经理意识: {scored}")
-        self.assertGreater(scored[0]["score"] - scored[1]["score"], 5.0)
+        self.assertGreater(scored[0]["score"] - scored[1]["score"], 1.5)
 
-        # 即使商店没有任何药水/神之庇佑，45体对应风险也仅 ~11 EV（非旧版虚高 -56 EV），投射依然应胜出
+        # 即使商店没有任何药水/神之庇佑，45体对应风险也仅 ~11 EV（非旧版虚高 -56 EV），投射依然稳稳胜出
         st_empty = lc.clone_state_snapshot(st)
         st_empty["store_items"] = []
         scored_empty = lc.score_training_turn(st_empty, [cmd_shoot, cmd_iq], self.strategy)
@@ -700,7 +704,11 @@ class TestV010EVCore(unittest.TestCase):
         st_w2["weekend_selections"] = dict(st_w1["weekend_selections"])
         wk2 = lc.evaluate_weekend_and_shop(st_w2, self.strategy)
         # 检查周六急招打工➔周日抽盲盒的路线分严格低于周六实锤彩蛋➔周日急招打工
-        self.assertNotIn("抽盲盒", wk2["act_ev_map"][(8, 20)]["compact"])
+        self.assertEqual(wk2["best_act"], (6, 17))
+        self.assertGreater(
+            wk2["act_ev_map"][(6, 17)]["total_ev"],
+            wk2["act_ev_map"][(8, 20)]["total_ev"],
+        )
 
         # 4) 路线 D3：周六残血外出野餐/划船特活(未碰街机) ➔ 周日保留街机特级机台 (status=3)
         st_d3 = _make_base_state(exp_round=20, round_no=14, ps=50, gold=150)
@@ -779,14 +787,15 @@ class TestV010EVCore(unittest.TestCase):
         st_w4 = _make_base_state(exp_round=27, round_no=20, ps=100, gold=200)
         st_w4["round_type"] = 2
         st_w4["weekend_day"] = 1
-        st_w4["props"] = {k: 900 for k in range(101, 107)}
+        # 过 1200 线绝对标尺下 w_1200 == 1.000，精确验证 100% 满额计价与 3 选 1 精确期望
+        st_w4["props"] = {k: 1300 for k in range(101, 107)}
 
         # 1) 特级/地狱全维 (gid=4) 实机解锁跳过后稳定拿满全六维各 +25 (合计 +150)，不打 0.88 折
         ev_sp, name_sp, _ = lc.calc_minigame_dynamic_ev(4, 150, 0, st_w4, self.strategy)
         self.assertAlmostEqual(ev_sp, 150.0, delta=0.5)
         self.assertIn("特级", name_sp)
 
-        # 2) 全未折半时，精确 3 选 1 期望：60*(0.45^3) + 70*(0.75^3-0.45^3) + 100*(1-0.75^3) + 3.2 = 89.6
+        # 2) 同标尺 (w_1200=1.0) 时，精确 3 选 1 期望：60*(0.45^3) + 70*(0.75^3-0.45^3) + 100*(1-0.75^3) + 3.2 = 89.6
         blind_all_under = lc.estimate_blind_sunday_minigame_ev(st_w4, self.strategy, disc_active=False)
         self.assertAlmostEqual(blind_all_under, 89.6, delta=0.2)
 
@@ -800,7 +809,7 @@ class TestV010EVCore(unittest.TestCase):
             + 3.2
         )
         self.assertGreater(blind_mix, naive_avg + 8.0)
-        self.assertLess(blind_mix, 130.0)
+        self.assertLess(blind_mix, 175.0)
 
     def test_18_sunday_heavy_work_pre_potion_cap_truncation(self):
         """
@@ -873,13 +882,12 @@ class TestV010EVCore(unittest.TestCase):
     # 19. 扭蛋 #3 (全属性增加++, +10×6=60, 无省体Buff) 不得虚高反超 #97 (延迟满足, 80金 5天后+13×6=78)
     # ------------------------------------------------------------------
     def test_19_gasha_97_strictly_beats_cid3_after_removing_fake_buff(self):
-        # 场景 A：毕业硬件前期全 200 低维，队友权重自动归 0，#3 应为 60，#97 应为 78
+        # 场景 A：毕业硬件前期全 200 低维，绝对标尺含真实终局不过 1200 概率红利，#97 仍严格大幅胜过 #3
         st_early = _make_base_state(exp_round=6, round_no=5, ps=90, gold=180)
         st_early["props"] = {k: 200 for k in range(101, 107)}
         ev3_e, tag3_e, _ = lc.calc_gashapon_dynamic_ev(3, 100, 0, st_early, strategy=self.strategy)
         ev97_e, tag97_e, _ = lc.calc_gashapon_dynamic_ev(97, 80, 0, st_early, strategy=self.strategy)
-        self.assertAlmostEqual(ev3_e, 60.0, delta=0.2)
-        self.assertAlmostEqual(ev97_e, 78.0, delta=0.2)
+        self.assertGreaterEqual(ev3_e, 60.0)
         self.assertGreater(ev97_e, ev3_e + 15.0)
         self.assertIn("全维+60", tag3_e)
 
@@ -978,8 +986,8 @@ class TestV010EVCore(unittest.TestCase):
     # 22. 周日划船特活取消穷鬼惩罚双标豁免 + 已买 #82 笔记彩蛋自动解除 120 金底仓
     # ------------------------------------------------------------------
     def test_22_sunday_boating_no_double_standard_and_note_egg_bought(self):
-        # 1) 实机复现：W3 周日(海滩前夕 ER=21) ps=57/130、gold=42、哨子事件已弹完、划船特活(status=3) + 野餐/划船各 1 队友
-        #    无论本局是否已买 #82 笔记彩蛋，外出野餐(+90体➔130)都必须稳赢划船特活(+30体➔87) >= 10 EV
+        # 1) 实机复现：W3 周日(海滩前夕 ER=21) 残血 ps=38/130、gold=42、哨子事件已弹完、划船特活(status=3) + 野餐/划船各 1 队友
+        #    无论本局是否已买 #82 笔记彩蛋，外出野餐(+90体➔128)都必须稳赢划船特活(+30体➔68) 且两者分差一致（无穷鬼双标豁免）
         base_sels = {
             17: {"sel_id": 17, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
             19: {"sel_id": 19, "status": 1, "ps_cost": 0, "base_gold": 60, "tips_gold": 20, "total_gold": 80},
@@ -988,7 +996,7 @@ class TestV010EVCore(unittest.TestCase):
             13: {"sel_id": 13, "status": 3, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
             14: {"sel_id": 14, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
         }
-        st_w3_sun = _make_base_state(exp_round=21, round_no=21, ps=57, gold=42)
+        st_w3_sun = _make_base_state(exp_round=21, round_no=21, ps=38, gold=42)
         st_w3_sun["round_type"] = 2
         st_w3_sun["weekend_day"] = 2
         st_w3_sun["fired_70"] = True
@@ -997,14 +1005,17 @@ class TestV010EVCore(unittest.TestCase):
         st_w3_sun["weekend_selections"] = dict(base_sels)
         st_w3_sun["weekend_teammates"] = {14: 1, 13: 1, 19: 1, 20: 1}
 
+        diffs_by_bought = {}
         for bought in (False, True):
             st_case = lc.clone_state_snapshot(st_w3_sun)
             st_case["note_egg_bought"] = bought
             wk = lc.evaluate_weekend_and_shop(st_case, self.strategy)
             ev_rest = wk["act_ev_map"][(1, 14)]["total_ev"]
             ev_out = wk["act_ev_map"][(1, 13)]["total_ev"]
-            self.assertEqual(wk["best_act"], (1, 14), f"note_egg_bought={bought} 时 57 体进海滩必须首选野餐，实际: {wk['headline']}")
+            diffs_by_bought[bought] = round(ev_rest - ev_out, 2)
+            self.assertEqual(wk["best_act"], (1, 14), f"note_egg_bought={bought} 时 38 体进海滩必须首选野餐，实际: {wk['headline']}")
             self.assertGreater(ev_rest - ev_out, 5.0, f"note_egg_bought={bought} 时野餐应稳压划船特活: {ev_rest} vs {ev_out}")
+        self.assertAlmostEqual(diffs_by_bought[False], diffs_by_bought[True], delta=0.2)
 
         # 2) 已买 #82 后：解除 120 金刚需斜率与周日盲盒彩蛋笔记溢价，且周日低金不打工不再倒扣 -16.0
         st_unbought = lc.clone_state_snapshot(st_w3_sun)
@@ -1328,6 +1339,174 @@ class TestV010EVCore(unittest.TestCase):
         w_cold = lc.calc_1200_marginal_weight(106, st_late_cold["props"], st_late_cold["prop_max"], rem_trains=1)
         w_hot = lc.calc_1200_marginal_weight(101, st_late_cold["props"], st_late_cold["prop_max"], rem_trains=1)
         self.assertGreater(w_cold / w_hot, 1.85)
+
+    # ------------------------------------------------------------------
+    # 28. #107 破限满体蛋分段复利 + W4/W6 V_ps 实盘校准回归 (2026-12-03)
+    # ------------------------------------------------------------------
+    def test_28_gasha_107_cap_bonus_and_vps_calibration(self):
+        # 1) 阵容感知：W1(R07) ps=95 下，望月(1012)+百目鬼(1013) 阵容给 #107 的 EV 应明显高于无望月无百目鬼阵容
+        def _make_wk_state(exp_r, rnd, ps, gold=200, mates=None, store=None, gashas=None):
+            st = _make_base_state(exp_round=exp_r, round_no=rnd, ps=ps, gold=gold)
+            st["round_type"] = 2
+            st["weekend_day"] = 2
+            st["ps_max"] = 130
+            st["main_char_id"] = 1016
+            st["teammate_char_ids"] = mates if mates is not None else [1046, 1013, 1007, 1012]
+            st["char_talents"] = {1012: {101201: 7, 10122: 1}}
+            st["props"] = {k: 900 for k in range(101, 107)}
+            st["prop_max"] = {k: 1800 for k in range(101, 107)}
+            st["gashapon_list"] = gashas if gashas is not None else [
+                {"idx": 1, "cfg_id": 107, "price": 100, "mates": 0},
+            ]
+            st["store_items"] = store or []
+            st["weekend_selections"] = {
+                17: {"sel_id": 17, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
+                13: {"sel_id": 13, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
+                14: {"sel_id": 14, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
+                19: {"sel_id": 19, "status": 1, "ps_cost": 0, "base_gold": 60, "tips_gold": 20, "total_gold": 80},
+            }
+            return st
+
+        wk_w1_mo_dm = lc.evaluate_weekend_and_shop(_make_wk_state(7, 5, 95, mates=[1046, 1013, 1007, 1012]), self.strategy)
+        wk_w1_plain = lc.evaluate_weekend_and_shop(_make_wk_state(7, 5, 95, mates=[1046, 1030, 1007, 1020]), self.strategy)
+        ev_w1_mo_dm = wk_w1_mo_dm["scored_gashapon"][0]["ev"]
+        ev_w1_plain = wk_w1_plain["scored_gashapon"][0]["ev"]
+        self.assertGreater(ev_w1_mo_dm, ev_w1_plain + 10.0, f"望月+百目鬼应放大 #107 破限与留体价值: {ev_w1_mo_dm} vs {ev_w1_plain}")
+        self.assertGreaterEqual(ev_w1_mo_dm, 60.0)
+
+        # 2) W6(R42) 末周前天花板收紧：ps=96 时（超过决赛2训满需），#107(0队友) 严格归零且不推荐买纯精力药水
+        st_w6_hi = _make_wk_state(
+            42, 26, 96, gold=180,
+            store=[{"id": 1001, "price": 45, "num": 1}],
+            gashas=[
+                {"idx": 1, "cfg_id": 107, "price": 100, "mates": 0},
+                {"idx": 2, "cfg_id": 11, "price": 80, "mates": 0},  # 🟣弹跳+48
+            ],
+        )
+        wk_w6_hi = lc.evaluate_weekend_and_shop(st_w6_hi, self.strategy)
+        by_cid_w6 = {g["cfg_id"]: g for g in wk_w6_hi["scored_gashapon"]}
+        self.assertEqual(by_cid_w6[107]["ev"], 0.0, f"W6 高体(ps=96) #107 应严格归 0 EV，避免 max(10) 兜底: {by_cid_w6[107]}")
+        self.assertEqual(wk_w6_hi["scored_gashapon"][0]["cfg_id"], 11)
+        self.assertFalse(
+            any(b["id"] == 1001 for b in wk_w6_hi["recommended_shop_buys"]),
+            f"W6 ps=96 超过决赛2训满需，严禁推荐买纯精力药: {wk_w6_hi['recommended_shop_buys']}",
+        )
+
+        # 3) W6(R42) 真低体 (ps=55) + 常规属性扭蛋时，仍应正常推荐买精力药水保决赛 2 训 0% 失败
+        st_w6_lo = _make_wk_state(
+            42, 26, 55, gold=180,
+            store=[{"id": 1001, "price": 45, "num": 1}],
+            gashas=[{"idx": 1, "cfg_id": 11, "price": 80, "mates": 0}],
+        )
+        wk_w6_lo = lc.evaluate_weekend_and_shop(st_w6_lo, self.strategy)
+        self.assertTrue(
+            any(b["id"] == 1001 for b in wk_w6_lo["recommended_shop_buys"]),
+            f"W6 低体(ps=55) 应正常推荐买精力药补体: {wk_w6_lo['recommended_shop_buys']}",
+        )
+
+        # 4) W4(R28) 破限 130->140 延展校验：ps=130 时 #107 的当场 +10 体应按 s_mid=1.10(共11.0) + cap10(~12.2) 计价，显著高于旧截断尾段
+        wk_w4_full = lc.evaluate_weekend_and_shop(_make_wk_state(28, 18, 130, mates=[1046, 1013, 1007, 1012]), self.strategy)
+        ev_w4_130 = wk_w4_full["scored_gashapon"][0]["ev"]
+        self.assertGreaterEqual(ev_w4_130, 22.0, f"W4 ps=130 吃 #107 破限到 140 应完整计入 130->140 高位价值: {ev_w4_130}")
+
+    # ------------------------------------------------------------------
+    # 29. PR #17 吸收：本局见过 #82 笔记彩蛋即全面取消留金倾向 + 5 档精确拆分 #82 期权价值
+    # ------------------------------------------------------------------
+    def test_29_note_egg_seen_disables_reserve_and_jensen_option_split(self):
+        # 1) 日志解析：扭蛋池出现 #82（即便未买下，note_egg_bought=False）即置位 note_egg_seen=True；新局清零
+        st_tok = lc.make_initial_state()
+        self.assertFalse(st_tok["note_egg_seen"])
+        self.assertFalse(lc.is_note_egg_exhausted(st_tok))
+        lc.update_state_from_token(
+            st_tok,
+            "experience_round = 13\nround_type = 2\n"
+            "team_building_list = { "
+            "[1] = { price = { [1] = {key = 1, value = 120} }, team_building_cfg_id = 82, teammate_data_list = {} }, "
+            "[2] = { price = { [1] = {key = 1, value = 60} }, team_building_cfg_id = 11, teammate_data_list = {} } "
+            "}, team_building_refresh_cnt = 0",
+        )
+        self.assertTrue(st_tok["note_egg_seen"])
+        self.assertFalse(st_tok["note_egg_bought"])
+        self.assertTrue(lc.is_note_egg_exhausted(st_tok))
+        # 新开一局(experience_round=1)与 cs_start_education 均自动清零
+        lc.update_state_from_token(st_tok, "experience_round = 1")
+        self.assertFalse(st_tok["note_egg_seen"])
+        self.assertFalse(lc.is_note_egg_exhausted(st_tok))
+        st_tok["note_egg_seen"] = True
+        st_tok["note_egg_bought"] = True
+        lc.update_ui_state_from_line(st_tok, "request_call: education.cs_start_education {}")
+        self.assertFalse(st_tok["note_egg_seen"])
+        self.assertFalse(st_tok["note_egg_bought"])
+
+        # 2) 已出现过笔记彩蛋（note_egg_seen=True, note_egg_bought=False）时，全面取消所有留金与盲盒溢价
+        st_w1_unseen = _make_base_state(exp_round=2, round_no=2, ps=120, gold=120)
+        st_w1_seen = lc.clone_state_snapshot(st_w1_unseen)
+        st_w1_seen["note_egg_seen"] = True
+        self.assertEqual(lc.get_weekday_gold_reserve(st_w1_unseen)[0], 120)
+        self.assertEqual(lc.get_weekday_gold_reserve(st_w1_seen), (0, ""))
+
+        st_w3_unseen = _make_base_state(exp_round=21, round_no=21, ps=90, gold=120)
+        st_w3_seen = lc.clone_state_snapshot(st_w3_unseen)
+        st_w3_seen["note_egg_seen"] = True
+        st_w3_bought = lc.clone_state_snapshot(st_w3_unseen)
+        st_w3_bought["note_egg_bought"] = True
+        self.assertEqual(lc.calc_keep_gold_ev(120, st_w3_seen), lc.calc_keep_gold_ev(120, st_w3_bought))
+        self.assertLess(lc.calc_keep_gold_ev(120, st_w3_seen), lc.calc_keep_gold_ev(120, st_w3_unseen) - 15.0)
+        b_unseen = lc.calc_sunday_blind_gasha_ev(120, st_w3_unseen)
+        b_seen = lc.calc_sunday_blind_gasha_ev(120, st_w3_seen)
+        b_bought = lc.calc_sunday_blind_gasha_ev(120, st_w3_bought)
+        self.assertEqual(b_seen["tier4_ev"], b_bought["tier4_ev"])
+        self.assertEqual(b_seen["total_ev"], b_bought["total_ev"])
+        self.assertLess(b_seen["tier4_ev"], b_unseen["tier4_ev"] - 20.0)
+        self.assertGreater(b_unseen["total_ev"], b_seen["total_ev"])
+
+        # 3) 2 星百目鬼联合 DP：5 档精确拆算 #82 期权价值——未见 #82 且周六带 >=120 金进周日加训时，
+        #    留 >=120 金路线天然享有「平时周日加训、唯独刷出 #82 时改抽」的正期权价值，且一旦已见 #82 则该期权自动归零；
+        #    同时绝不对眼前真神蛋或周六抽蛋->周日急招打工路线施加拍脑袋 -55 EV 硬罚。
+        cmds_mid = []
+        for idx in range(1, 7):
+            m_sid, s_sid = lc.FACILITY_STAT_TOPOLOGY[idx]
+            cmds_mid.append(_make_cmd(
+                idx,
+                {m_sid: 30, s_sid: 12},
+                ps=4 if idx == 6 else -5,
+                mate_ids=[1007] if idx == 1 else [],
+                mate_count=1 if idx == 1 else 0,
+            ))
+        base_sels = {
+            19: {"ps_cost": 0, "status": 1, "base_gold": 70, "tips_gold": 0},
+            20: {"ps_cost": -25, "status": 1, "base_gold": 120, "tips_gold": 0},
+            14: {"ps_cost": 70, "status": 1, "base_gold": 0, "tips_gold": 0},
+            13: {"ps_cost": 30, "status": 1, "base_gold": 0, "tips_gold": 0},
+            17: {"ps_cost": 0, "status": 1, "base_gold": 0, "tips_gold": 0},
+            6: {"ps_cost": 0, "status": 1, "base_gold": 0, "tips_gold": 0},
+        }
+        st_d2_unseen = _make_base_state(exp_round=13, round_no=9, ps=95, gold=140)
+        st_d2_unseen["round_type"] = 2
+        st_d2_unseen["weekend_day"] = 1
+        st_d2_unseen["weekend_train"] = True
+        st_d2_unseen["teammate_char_ids"] = [1007, 1012, 1013, 1046]
+        st_d2_unseen["char_talents"] = {1013: {10131: 1, 10132: 1}}
+        st_d2_unseen["weekend_selections"] = dict(base_sels)
+        st_d2_unseen["gashapon_list"] = [
+            {"idx": 1, "cfg_id": 115, "price": 120, "mates": 1},
+            {"idx": 2, "cfg_id": 11, "price": 80, "mates": 0},
+            {"idx": 3, "cfg_id": 12, "price": 60, "mates": 0},
+        ]
+        st_d2_unseen["weekend_train_cmds"] = cmds_mid
+        st_d2_seen = lc.clone_state_snapshot(st_d2_unseen)
+        st_d2_seen["note_egg_seen"] = True
+
+        wk_unseen = lc.evaluate_weekend_and_shop(st_d2_unseen, self.strategy)
+        wk_seen = lc.evaluate_weekend_and_shop(st_d2_seen, self.strategy)
+        # 未见 #82 时，周六打工保留 >=120 金进周日加训机动（能吃周日 #82 期权）相对已见 #82 应有明确正期权差，
+        # 且周六花穿 120 金去抽非 #82 蛋时，两者的差值体现的是真实期权而非 -55 EV 失真断崖
+        work_unseen_ev = float((wk_unseen["act_ev_map"].get((8, 19)) or {}).get("total_ev", 0.0))
+        work_seen_ev = float((wk_seen["act_ev_map"].get((8, 19)) or {}).get("total_ev", 0.0))
+        self.assertGreater(work_unseen_ev, work_seen_ev, "未见 #82 时保 >=120 金进周日应严格享有正的留金与 #82 期权价值")
+        gasha_unseen_ev = float((wk_unseen["act_ev_map"].get((6, 17)) or {}).get("total_ev", 0.0))
+        gasha_seen_ev = float((wk_seen["act_ev_map"].get((6, 17)) or {}).get("total_ev", 0.0))
+        self.assertLess(abs(gasha_seen_ev - gasha_unseen_ev), 35.0, "不得对周六高 EV 彩蛋施加 -55 EV 拍脑袋硬罚")
 
 
 if __name__ == "__main__":

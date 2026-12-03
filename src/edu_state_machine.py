@@ -87,6 +87,7 @@ def make_initial_state():
         "fired_70": False,
         "fired_71": False,
         "note_egg_bought": False,
+        "note_egg_seen": False,
         "mgr_energy": 0,
         "mgr_explosive": 0,
         "mgr_max_explosive": 99,
@@ -154,6 +155,7 @@ def clone_state_snapshot(state: dict) -> dict:
         "fired_70": state.get("fired_70", False),
         "fired_71": state.get("fired_71", False),
         "note_egg_bought": bool(state.get("note_egg_bought", False)),
+        "note_egg_seen": bool(state.get("note_egg_seen", False)),
         "mgr_energy": state.get("mgr_energy", 0),
         "mgr_explosive": state.get("mgr_explosive", 0),
         "mgr_max_explosive": state.get("mgr_max_explosive", 99),
@@ -255,7 +257,7 @@ def update_state_from_token(state: dict, tok: str):
     if flm:
         _erm_fl = re.search(r"\bexperience_round\s*=\s*(\d+)", tok)
         _er_fl = int(_erm_fl.group(1)) if _erm_fl else infer_exp_round(state)
-        _in_beach_fl = 22 <= _er_fl <= 26
+        _in_beach_fl = 22 <= _er_fl <= 25
         parsed_fl = {}
         for kv in re.finditer(r"key\s*=\s*(\d+),\s*value\s*=\s*(\d+)", flm.group(1)):
             k, v = int(kv.group(1)), int(kv.group(2))
@@ -486,6 +488,8 @@ def update_state_from_token(state: dict, tok: str):
         prev_exp_r = int(state.get("exp_round", 0) or 0)
         if exp_r_new <= 2 and prev_exp_r >= 5:
             state["note_egg_bought"] = False
+            state["note_egg_seen"] = False
+            state["gashapon_list"] = []
             state["fired_70"] = False
             state["fired_71"] = False
         state["exp_round"] = exp_r_new
@@ -522,6 +526,7 @@ def update_state_from_token(state: dict, tok: str):
         re.S,
     ):
         state["note_egg_bought"] = True
+        state["note_egg_seen"] = True
 
     # 提取当前持有金币 (currency_list 中 key = 1)
     cm = re.search(r"currency_list\s*=\s*\{\s*(?:\[\d+\]\s*=\s*)?\{key\s*=\s*1,\s*value\s*=\s*(\d+)\}", tok)
@@ -677,6 +682,8 @@ def update_state_from_token(state: dict, tok: str):
                 g_list.append({"idx": idx_i, "cfg_id": cid, "price": price, "mates": mates})
             if g_list:
                 state["gashapon_list"] = g_list
+                if any(int(item.get("cfg_id", 0) or 0) == 82 for item in g_list):
+                    state["note_egg_seen"] = True
 
     # 提取百目鬼『周末加训』标识 (weekend_train) 与周末 6 大训练面板 (weekend_train_cmds，含 2 星百目鬼周日加训)
     wt_flag_m = re.search(r"\bweekend_train\s*=\s*(true|false)", tok)
@@ -752,8 +759,10 @@ _OCCLUDING_UI_VIEW_SUFFIXES = (
 )
 
 
-# 部分瞬态动画/剧情/小游戏弹窗被引擎直接销毁时不打印 CloseUIView；回到主待命状态(1/104)或切入训练场景时主动回收防永久锁死隐藏
+# 部分瞬态动画/剧情/老虎机/小游戏弹窗被引擎直接销毁或跨 4KB 刷盘截断时未匹配 CloseUIView；
+# 回到主待命状态(1/104)、打开主训练视图或切入主/二级训练场景时主动回收防永久锁死隐藏
 _STALE_MODAL_CLEANUP_SUFFIXES = (
+    "slot_machine_view",
     "effect_animation_popup_view",
     "education_match_prepare_view_v4",
     "match_result_main_view",
@@ -766,6 +775,10 @@ _STALE_MODAL_CLEANUP_SUFFIXES = (
     "shoot_ball_qmodel_view",
     "puzzle_qmodel_view",
     "edu_agenda_week_summarize_view",
+    "education_final_settlement_view",
+    "edu_settlement_view",
+    "edu_stock_settlement_view",
+    "edu_stock_choice_view",
     "education_match_reward_pop_view",
     "education_target_success_view",
     "task_success_view",
@@ -851,15 +864,25 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
                 state["ycjm_scene"] = "ycjm01"
                 state["is_beach_scene"] = False
                 state["store_open"] = False
-                if int(state.get("edu_state_id", 0) or 0) == 2 and not state.get("in_story_choice"):
+                cur_est = int(state.get("edu_state_id", 0) or 0)
+                in_active_story = bool(state.get("in_story_choice")) or _ui_views_has(views, "story_view")
+                if cur_est == 2 and not in_active_story:
                     state["edu_state_id"] = 1
-                _ui_views_discard_suffix(
-                    views,
-                    *_STALE_MODAL_CLEANUP_SUFFIXES,
-                    "edu_train_loading_view",
-                    "common_loading_view",
-                    "edu_store_view",
-                )
+                if in_active_story and cur_est == 2:
+                    _ui_views_discard_suffix(
+                        views,
+                        "edu_train_loading_view",
+                        "common_loading_view",
+                        "edu_store_view",
+                    )
+                else:
+                    _ui_views_discard_suffix(
+                        views,
+                        *_STALE_MODAL_CLEANUP_SUFFIXES,
+                        "edu_train_loading_view",
+                        "common_loading_view",
+                        "edu_store_view",
+                    )
             elif "ycjm02" in line:
                 state["ycjm_scene"] = "ycjm02"
                 state["is_beach_scene"] = False
@@ -1086,6 +1109,10 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
             state["train_anim_lock"] = False
             state["in_story_choice"] = False
             state["cur_skill_choices"] = []
+            if "education.cs_start_education" in line:
+                state["note_egg_bought"] = False
+                state["note_egg_seen"] = False
+                state["gashapon_list"] = []
             _ui_views_discard_suffix(views, *_OCCLUDING_UI_VIEW_SUFFIXES)
         elif "education.cs_end_education" in line:
             state["pre_edu_char_id"] = None
@@ -1223,8 +1250,8 @@ def compute_active_hud_view_mode(state: dict) -> str:
     ):
         return "match_ready"
 
-    # 纯剧情衔接/结算动画/老虎机/笔记继承等非待命态（已排除前文的 story_choice / skill_choice / store）-> 保持隐藏防过场闪现
-    if edu_st in (2, 3, 4, 5, 7, 8, 10, 15, 18, 20, 21, 111, 113, 114, 117):
+    # 纯剧情衔接/结算动画/老虎机/炒股/笔记继承等非待命态（已排除前文的 story_choice / skill_choice / store）-> 保持隐藏防过场闪现
+    if edu_st in (2, 3, 4, 5, 7, 8, 10, 15, 18, 20, 21, 24, 111, 113, 114, 117):
         return "hidden"
 
     if int(state.get("round_type", 1) or 1) == 2:
