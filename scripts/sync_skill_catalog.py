@@ -46,6 +46,26 @@ VERIFIED_SKILL_OVERRIDES: dict[int, dict[str, Any]] = {
     210377: {"preferred_roles": []},  # 实机截图确认：看破提升 = 通用（金）
     210389: {"is_action_card": True, "preferred_roles": ["得分手"]},  # 实机截图确认：渐入佳境 = 得分手·行为卡（金）
     210418: {"preferred_roles": []},  # 实机截图确认：后段稳固 = 通用（金）
+    # 2026-12-04 12/3 新池实机详情截图打假旧测试服拆包（旧拆包误标副属性为运控*40%）：
+    210388: {
+        "is_action_card": True,
+        "preferred_roles": ["得分手"],
+        "preferred_attrs": ["投射", "意识"],
+        "action_attr_weights": {"投射": 80, "意识": 40},
+        "skill_trigger_domain": "shot_action",
+        "shot_actions": ["three"],
+        "desc": "获得灵巧三分动作[技]，动作威力：投射*80%+意识*40%\n获得技能效果：三分/中投得分后，大概率中幅提升抢篮板成功率（意识高于对位人越多加成越高），持续2分钟",
+        "short_desc": "获得[技]灵巧三分动作(投射80%+意识40%)\n三分/中投得分后提抢板率",
+    },
+    210390: {
+        "is_action_card": True,
+        "preferred_roles": ["防守者"],
+        "preferred_attrs": ["防守", "弹跳"],
+        "action_attr_weights": {"防守": 80, "弹跳": 40},
+        "skill_trigger_domain": "defense_action",
+        "desc": "获得急速盖帽动作[速]，动作威力：防守*80%+弹跳*40%（3★掌落无声+ 90%+50%）\n获得技能效果：防守回合，中概率中幅提升自己及我方分卫和小前干扰能力，持续1回合",
+        "short_desc": "获得[速]急速盖帽动作(防守80%+弹跳40%)\n防守回合提自己与分卫/小前干扰",
+    },
 }
 
 

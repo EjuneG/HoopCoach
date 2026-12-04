@@ -1,6 +1,6 @@
 # 📚 《篮球少女：飞跃巅峰》已验证底层机制与 EV 数据库 (Verified Mechanics DB)
 
-> **最后更新时间**：`2026-12-04 15:13` | **生成脚本**：[`scripts/build_mechanics_db.py`](../scripts/build_mechanics_db.py) | **可视化网页版**：[`docs/mechanics_db.html`](mechanics_db.html)
+> **最后更新时间**：`2026-12-04 15:46` | **生成脚本**：[`scripts/build_mechanics_db.py`](../scripts/build_mechanics_db.py) | **可视化网页版**：[`docs/mechanics_db.html`](mechanics_db.html)
 > ⚠️ **AI 铁律**：凡回答搭档关于道具/扭蛋/训练等级/赛程/事件收益的问题，**第一步必须直读本文件**；本文件已收录的实测数据严禁再去 `Logs/*.txt` 重复跑脚本考古！每次新完成 Fact-Check 必须同步更新 `scripts/build_mechanics_db.py` 并重新生成本文件与 HTML。
 
 ---

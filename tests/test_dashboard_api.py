@@ -511,13 +511,18 @@ class TestDashboardApiAndConcurrency(unittest.TestCase):
         self.assertEqual(st_box, 200)
         box = json.loads(raw_box.decode("utf-8"))
         ssr_by_id = {int(x["cfg_id"]): x for x in (box.get("all_ssr_equips") or [])}
-        # 12.3 新卡：官方定位已核销 (tag_inferred=False)，但动作卡属性色仍待实机确认 -> needs_verify=True
-        for cid in (33002, 36001):
+        # 12.3 新卡：官方定位与动作卡属性色均已按实机满级详情图核销（神谕之牌=速，千金一掷=技）
+        for cid, exp_style in ((33002, "速"), (36001, "技")):
             self.assertIn(cid, ssr_by_id)
             self.assertFalse(ssr_by_id[cid]["tag_inferred"])
-            self.assertEqual(ssr_by_id[cid]["action_card_style"], "待核验")
-            self.assertTrue(ssr_by_id[cid]["needs_verify"])
-            self.assertIn("动作卡属性色", ssr_by_id[cid]["verify_hint"])
+            self.assertEqual(ssr_by_id[cid]["action_card_style"], exp_style)
+            self.assertFalse(ssr_by_id[cid]["needs_verify"])
+        # 尚未核销的旧动作卡 SSR 仍须透传 needs_verify=True 与待核验提示
+        for cid in (13001, 13004):
+            if cid in ssr_by_id:
+                self.assertEqual(ssr_by_id[cid]["action_card_style"], "待核验")
+                self.assertTrue(ssr_by_id[cid]["needs_verify"])
+                self.assertIn("动作卡属性色", ssr_by_id[cid]["verify_hint"])
         # 已完全实机验真的动作卡不应误标待核验
         for cid in (31003, 34003):
             self.assertIn(cid, ssr_by_id)
