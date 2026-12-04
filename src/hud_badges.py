@@ -1362,9 +1362,17 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
         if shop_badge:
             trough_line = f"商店｜<span foreground='#E03A12'>{html.escape(strip_markup_to_clean_text(shop_badge))}</span>"
     elif rest_top and scored:
+        has_any_fail = any(int((x.get("cmd") or {}).get("fail_rate", 0) or 0) > 0 for x in train_only)
+        has_sat_risk = any("周六加训低体风险" in str(x.get("reasons") or "") for x in train_only)
+        if not has_any_fail and has_sat_risk:
+            rest_prefix = "保周六加训"
+        elif not has_any_fail:
+            rest_prefix = "蓄力更赚"
+        else:
+            rest_prefix = "低体高危"
         trough_line = (
             f"{int(state.get('round', 1)):02d}训｜"
-            f"<span foreground='#F03E5A'>低体高危：建议退回点休息 (EV {scored[0]['score']:.0f})</span>"
+            f"<span foreground='#F03E5A'>{rest_prefix}：建议退回点休息 (EV {scored[0]['score']:.0f})</span>"
         )
     else:
         trough_line = build_weekday_trough_line(

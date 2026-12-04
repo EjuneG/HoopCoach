@@ -586,8 +586,8 @@ GASHAPON_CFG_NOTES = {
     1125: {"score": 55, "stat": 0, "gain": 35, "tag": "🔵特训扭蛋(60金)", "short": "🔵特训+35"},
     1126: {"score": 66, "stat": 0, "gain": 50, "tag": "🟣特训扭蛋(80金)", "short": "🟣特训+50"},
     1127: {"score": 76, "stat": 0, "gain": 75, "tag": "✨双维特训扭蛋(100金)", "short": "✨双维+75"},
-    10143: {"score": 45, "stat": 0, "gain": 50, "tag": "⚠️带负面状态属性扭蛋(100金)", "short": "⚠️属性+50(带负面)"},
-    10144: {"score": 45, "stat": 0, "gain": 50, "tag": "⚠️带负面状态属性扭蛋(100金)", "short": "⚠️属性+50(带负面)"},
+    10143: {"score": 78, "stat": 106, "gain": 100, "lock_train_stat": 106, "lock_train_days": 7, "orig_price": 100, "tag": "⚡意识猛增(意识+100但接下来1周不再能从训练获得意识+队友大涨)", "short": "⚡意识+100(锁1周)"},
+    10144: {"score": 78, "stat": 103, "gain": 100, "lock_train_stat": 103, "lock_train_days": 7, "orig_price": 100, "tag": "⚡防守猛增(防守+100但接下来1周不再能从训练获得防守+队友大涨)", "short": "⚡防守+100(锁1周)"},
     10151: {"score": 40, "instant_gold": 300, "tag": "💰预支300金+永久打工金币-60(state:447)", "short": "💰得300金(打工-60)"},
 }
 

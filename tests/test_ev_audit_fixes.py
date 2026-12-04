@@ -1596,6 +1596,367 @@ class TestInvariantCut4WeekendDPAndMechanics(unittest.TestCase):
                         self.assertLessEqual(d, prev_d + 0.02, f"R{exp_r} cap={ps_cap} p={p} 破坏凹性: {d} > {prev_d}")
                     prev_d = d
 
+    def test_mochizuki_sakuma_teammate_physics_calibration(self) -> None:
+        """2026-12-04 297 训实机核销回归：望月按含主控总人数满额+8%/人、佐久间/龙宫寺不重复计入 before_bonus 且断档代价精准。"""
+        cmd_2m = _make_cmd(
+            1, {101: 32, 105: 13}, ps=-22, mate_ids=[1030, 1046], mate_count=2, is_manager=False
+        )
+        base_talents = {
+            1007: {100701: 7}, 1030: {103001: 7}, 1046: {104601: 7}, 1013: {101301: 7},
+            1012: {101201: 7}, 1020: {102001: 7}, 1002: {100201: 7},
+        }
+
+        # 1) 望月(1012) ps>=55 较 ps<55 必须产生清晰的总人数×5%×Bingo 倍率阶跃（且 0★ 陪练与主控倍率严格相等，不打 7 折）
+        st_mo_hi = _make_state(exp_round=16, round_no=11, ps=80)
+        st_mo_hi["main_char_id"] = 1007
+        st_mo_hi["teammate_char_ids"] = [1007, 1030, 1046, 1013, 1012]
+        st_mo_hi["char_talents"] = base_talents
+        st_mo_lo = lc.clone_state_snapshot(st_mo_hi)
+        st_mo_lo["ps"] = 50
+        # 严格控制变量对照：同样 5 人（羽田+真崎+希雅+百目鬼+望月），仅互换主控与陪练（羽田无合训倍率天赋）
+        st_mo_peer = lc.clone_state_snapshot(st_mo_hi)
+        st_mo_peer["main_char_id"] = 1011
+        st_mo_peer["teammate_char_ids"] = [1011, 1030, 1046, 1013, 1012]
+        st_mo_main = lc.clone_state_snapshot(st_mo_peer)
+        st_mo_main["main_char_id"] = 1012
+
+        sc_hi = next(x for x in lc.score_training_turn(st_mo_hi, [cmd_2m], self.strategy) if x["idx"] == 1)
+        sc_lo = next(x for x in lc.score_training_turn(st_mo_lo, [cmd_2m], self.strategy) if x["idx"] == 1)
+        sc_peer = next(x for x in lc.score_training_turn(st_mo_peer, [cmd_2m], self.strategy) if x["idx"] == 1)
+        sc_main = next(x for x in lc.score_training_turn(st_mo_main, [cmd_2m], self.strategy) if x["idx"] == 1)
+        self.assertGreater(sc_hi["expected_bonus_pct"], sc_lo["expected_bonus_pct"] + 25.0)
+        self.assertEqual(sc_peer["expected_bonus_pct"], sc_main["expected_bonus_pct"])
+
+        # 2) 佐久间(1020) 与龙宫寺(1002) 主属性加点已预写入 before_bonus_property_tbl，同面板下不得再凭空多加 flat_main_add
+        st_sk = lc.clone_state_snapshot(st_mo_hi)
+        st_sk["teammate_char_ids"] = [1007, 1030, 1046, 1013, 1020]
+        st_lg = lc.clone_state_snapshot(st_mo_hi)
+        st_lg["teammate_char_ids"] = [1007, 1030, 1046, 1013, 1002]
+        st_plain = lc.clone_state_snapshot(st_mo_hi)
+        st_plain["teammate_char_ids"] = [1007, 1030, 1046, 1013, 1011]
+
+        sc_sk = next(x for x in lc.score_training_turn(st_sk, [cmd_2m], self.strategy) if x["idx"] == 1)
+        sc_lg = next(x for x in lc.score_training_turn(st_lg, [cmd_2m], self.strategy) if x["idx"] == 1)
+        sc_pl = next(x for x in lc.score_training_turn(st_plain, [cmd_2m], self.strategy) if x["idx"] == 1)
+        self.assertAlmostEqual(sc_sk["expected_stat_gain"], sc_pl["expected_stat_gain"], delta=0.5)
+        self.assertAlmostEqual(sc_lg["expected_stat_gain"], sc_pl["expected_stat_gain"], delta=0.5)
+
+        # 3) 同真实面板下，带望月(ps>=55) 的期望倍率必须显著高于无望月/佐久间（约 +45~+65 pp）
+        self.assertGreater(sc_hi["expected_bonus_pct"] - sc_sk["expected_bonus_pct"], 40.0)
+        self.assertLess(sc_hi["expected_bonus_pct"] - sc_sk["expected_bonus_pct"], 80.0)
+
+        # 4) 望月断档 1 回合 EV 损失随阶段平稳递增且落在实机精确区间 (12~22 EV)
+        ev_early = ev_engine.calc_lineup_ps_passive_turn_ev(dict(st_mo_hi, round=5))["turn_loss_ev"]
+        ev_mid = ev_engine.calc_lineup_ps_passive_turn_ev(dict(st_mo_hi, round=15))["turn_loss_ev"]
+        ev_late = ev_engine.calc_lineup_ps_passive_turn_ev(dict(st_mo_hi, round=25))["turn_loss_ev"]
+        self.assertTrue(12.0 <= ev_early < ev_mid < ev_late <= 22.0, (ev_early, ev_mid, ev_late))
+
+    def test_10143_10144_weekly_lock_train_gacha(self) -> None:
+        """2026-12-04 实机卡面核销回归：10143(意识猛增)/10144(防守猛增) 为 +100 锁 1 周，而非旧占位 +50。"""
+        m_10143 = lc.GASHAPON_CFG_NOTES[10143]
+        m_10144 = lc.GASHAPON_CFG_NOTES[10144]
+        self.assertEqual((m_10143["stat"], m_10143["gain"], m_10143["lock_train_stat"], m_10143["lock_train_days"]), (106, 100, 106, 7))
+        self.assertEqual((m_10144["stat"], m_10144["gain"], m_10144["lock_train_stat"], m_10144["lock_train_days"]), (103, 100, 103, 7))
+
+        # 1) W6 周日仅剩 2 训，过 1200 后 10143/10144 应明显优于普通 +72 金蛋，且标签明示 +100 与 锁1周
+        st_w6 = _make_wk_state(exp_round=42, weekend_day=2, ps=100, gold=200)
+        st_w6["props"] = {k: 1300 for k in range(101, 107)}
+        st_w6["prop_max"] = {k: 1600 for k in range(101, 107)}
+        ev_21, _, _ = lc.calc_gashapon_dynamic_ev(21, 100, 0, st_w6, self.strategy)
+        ev_143, tag_143, _ = lc.calc_gashapon_dynamic_ev(10143, 100, 0, st_w6, self.strategy)
+        ev_144, tag_144, _ = lc.calc_gashapon_dynamic_ev(10144, 100, 0, st_w6, self.strategy)
+        self.assertIn("意识+100", tag_143)
+        self.assertIn("锁1周", tag_143)
+        self.assertIn("防守+100", tag_144)
+        self.assertGreater(ev_143, ev_21 + 12.0)
+        self.assertAlmostEqual(ev_143, ev_144, delta=0.1)
+
+        # 2) R48 毕业日无后续训练，锁训损失清零，拿满 100 EV 且标「无负」
+        st_r48 = lc.clone_state_snapshot(st_w6)
+        st_r48["round"] = 48
+        st_r48["exp_round"] = 48
+        ev_r48, tag_r48, _ = lc.calc_gashapon_dynamic_ev(10143, 100, 0, st_r48, self.strategy)
+        self.assertAlmostEqual(ev_r48, 100.0, delta=0.5)
+        self.assertIn("无负", tag_r48)
+
+        # 3) 已满上限 1600 归零避坑
+        st_cap = lc.clone_state_snapshot(st_w6)
+        st_cap["props"][106] = 1600
+        ev_cap, tag_cap, _ = lc.calc_gashapon_dynamic_ev(10143, 100, 0, st_cap, self.strategy)
+        self.assertAlmostEqual(ev_cap, 0.0, delta=0.1)
+        self.assertIn("已满+0", tag_cap)
+
+        # 4) 主训副带被锁维度（2号弹跳副带106意识）惩罚应严于非关键主训（1号投射）
+        st_w2 = _make_wk_state(exp_round=14, weekend_day=2, ps=100, gold=200)
+        st_w2["props"] = {k: 700 for k in range(101, 107)}
+        st_w2["prop_max"] = {k: 1600 for k in range(101, 107)}
+        strat_shoot = dict(self.strategy, _focus_override=(101, 1.3))
+        strat_jump = dict(self.strategy, _focus_override=(102, 1.3))
+        ev_nonkey, _, _ = lc.calc_gashapon_dynamic_ev(10143, 100, 0, st_w2, strat_shoot)
+        ev_subkey, _, _ = lc.calc_gashapon_dynamic_ev(10143, 100, 0, st_w2, strat_jump)
+        self.assertGreater(ev_nonkey, ev_subkey + 10.0)
+
+    def test_skill_event_always_picks_skill_even_at_low_ps(self):
+        """实盘回归：角色/经理技能事件无论体力多低均恒首选拿技能，绝不放弃技能换 +10 体力。"""
+        for ev_id, ev_name, exp_r, ps in (
+            ("5300276", "角色技能事件", 12, 40),
+            ("5300226", "经理技能事件", 22, 25),
+        ):
+            st = _make_state(exp_round=exp_r, round_no=exp_r, ps=ps, gold=200)
+            res = lc.evaluate_story_event(ev_id, ev_name, st, self.strategy, {})
+            self.assertEqual(res["scored_options"][0]["b_idx"], "2")
+            self.assertTrue(res["scored_options"][0].get("must_pick_skill"))
+            self.assertIn("必选", res["recommendation"])
+            self.assertIn("补体", res["recommendation"])
+
+    def test_w5_tuesday_reserves_same_shop_potion_cash_for_boost_book(self):
+        """实盘回归：第 5 周周二 R30 (69体/172金/+110周六补助) 货架同有 70金精力饮料++ 与 130金器材指导书+，
+        必须预留 70 金稳药现金流并拦截器材指导书+，防止次日 R31 断体买不起药。"""
+        st = _make_state(exp_round=30, round_no=20, ps=69, gold=172)
+        st["round_type"] = 1
+        st["active_states"] = {492}  # 周六 +110 补助（周六才发，救不了 R31 断体）
+        st["teammate_char_ids"] = [1012, 1013, 1011, 1008]
+        st["store_items"] = [
+            {"id": 1003, "num": 1, "price": 70},
+            {"id": 1182, "num": 1, "price": 130},
+        ]
+        scored_crit = [{
+            "idx": 2,
+            "name": "2号·弹跳",
+            "score": 146.8,
+            "cmd": {"idx": 2, "ps": -25, "fail_rate": 0, "gold_count": 1, "rainbow_count": 0, "total_stat_gain": 65},
+        }]
+        pot_res, pot_reason = lc.calc_weekday_shop_potion_reserve(st, scored_cmds=scored_crit)
+        self.assertEqual(pot_res, 70)
+        self.assertIn("精力饮料++", pot_reason)
+
+        eb = lc.eval_equip_boost_shop_advice("equip_boost_free", lc.STORE_ITEM_CATALOG[1182], 130, st, scored_crit, 30, 1)
+        self.assertFalse(eb["recommend"])
+        self.assertNotIn("器材指导书+", lc.format_weekday_shop_tip(st, self.strategy, scored_cmds=scored_crit))
+        self.assertNotIn("器材指导书+", lc.extract_weekday_shop_badge(st, scored_crit))
+
+        # 资金宽裕（买完 130 金书后仍够留 70 金稳药 + 10 金底仓）时正常推荐
+        st_rich = lc.clone_state_snapshot(st)
+        st_rich["gold"] = 240
+        eb_rich = lc.eval_equip_boost_shop_advice("equip_boost_free", lc.STORE_ITEM_CATALOG[1182], 130, st_rich, scored_crit, 30, 1)
+        self.assertTrue(eb_rich["recommend"])
+
+    def test_weekend_sat_train_headline_surfaces_fail_rate(self):
+        """实盘回归：周六百目鬼低体加训无药清零失败率时，顶栏主路线标题必须显式标出 ⚠️X%失败；
+        若商店有稳药先喝清零失败率，则不再误标失败率。"""
+        st = _make_wk_state(
+            exp_round=13,
+            weekend_day=1,
+            ps=40,
+            gold=212,
+            store_items=[{"id": 1113, "num": 1, "price": 80}],
+            gashapon_list=[{"idx": 1, "cfg_id": 11, "price": 80, "mates": 0}],
+        )
+        st["teammate_char_ids"] = [1012, 1013, 1011, 1008]
+        st["weekend_train"] = True
+        st["weekend_train_cmds"] = [
+            _make_cmd(
+                1,
+                {101: 110, 105: 35},
+                ps=-5,
+                fail_rate=20,
+                sup_cards=[{"card_id": 11002, "val": 2}],
+                sup_count=1,
+                gold_count=0,
+                rainbow_count=1,
+                mate_ids=[1012, 1011],
+                mate_count=2,
+                is_manager=True,
+            ),
+            _make_cmd(2, {102: 20}, ps=-4, fail_rate=20),
+            _make_cmd(3, {103: 20}, ps=-4, fail_rate=20),
+            _make_cmd(4, {104: 20}, ps=-4, fail_rate=20),
+            _make_cmd(5, {105: 20}, ps=-4, fail_rate=20),
+            _make_cmd(6, {106: 20}, ps=4, fail_rate=0),
+        ]
+        wk = lc.evaluate_weekend_and_shop(st, self.strategy)
+        self.assertIn("加训【1号·投射】", wk["headline"])
+        self.assertIn("⚠️20%失败", wk["headline"])
+        self.assertIn("⚠️20%失败", wk["best_compact"])
+
+        # 若商店有稳药先喝清零失败率，则主标题转为先买药且不再标 ⚠️20%失败
+        st_pot = lc.clone_state_snapshot(st)
+        st_pot["store_items"] = [{"id": 1001, "num": 1, "price": 25}]
+        wk_pot = lc.evaluate_weekend_and_shop(st_pot, self.strategy)
+        self.assertIn("加训【1号·投射】", wk_pot["headline"])
+        self.assertNotIn("⚠️20%失败", wk_pot["headline"])
+
+    def test_friday_sat_dm_risk_covers_cmd6_and_exempts_star2_and_multiday_shield(self):
+        """实盘回归（R26 0体神之庇佑最后1天）：
+        1) 周五次日百目鬼周六加训低体风险必须统一覆盖 1~6 号全部训练（含 6号·意识 完训后仍 <49 体），不再漏扣；
+        2) 若 6号·意识 回体后达到 >=49 体（如 46+4=50），安全豁免；
+        3) 2★ 百目鬼在常规周 (R26) 可周六休整/周日加训而豁免，但决赛周五 R46 (R48 无周日) 仍须扣减；
+        4) 多日神之庇佑 (state_id=205, round_num>=2) 明日周六仍锁 0% 失败时自动豁免。"""
+        st = _make_state(exp_round=26, round_no=18, ps=0, gold=56)
+        st["teammate_char_ids"] = [1030, 1046, 1012, 1013]
+        st["main_char_id"] = 1007
+        st["active_states"] = {205, 465}
+        st["state_rounds"] = {205: 1, 465: 993}  # 神之庇佑仅剩本日最后1回合，周六失效
+        st["store_items"] = [{"id": 1131, "num": 0, "price": 70}]  # 商店无药且庇佑售罄
+        cmds = [
+            _make_cmd(1, {101: 33, 105: 15}, ps=-18, fail_rate=0),
+            _make_cmd(2, {102: 21, 106: 10}, ps=-23, fail_rate=0),
+            _make_cmd(
+                3, {103: 30, 101: 13}, ps=-27, fail_rate=0,
+                sup_cards=[{"card_id": 758663032125779, "val": 2}],
+                sup_count=1, rainbow_count=1, mate_ids=[1030, 1046], mate_count=2,
+            ),
+            _make_cmd(4, {104: 18, 102: 10}, ps=-23, fail_rate=0, mate_ids=[1013], mate_count=1),
+            _make_cmd(5, {105: 16, 103: 8}, ps=-18, fail_rate=0),
+            _make_cmd(
+                6, {106: 19, 104: 9}, ps=4, fail_rate=0,
+                mate_ids=[1012], mate_count=1, is_manager=True,
+            ),
+        ]
+
+        # 1) 0★ 百目鬼 + 0体 + 庇佑剩1回合：3号与6号均须扣周六加训低体风险，休息稳居第1并标明保周六加训
+        sc = ev_engine.score_training_turn(st, cmds, self.strategy)
+        by_idx = {x["idx"]: x for x in sc}
+        self.assertEqual(sc[0]["idx"], 0)
+        self.assertIn("保周六加训", by_idx[0]["hud_tags"])
+        self.assertIn("周六加训低体风险", by_idx[3]["reasons"])
+        self.assertIn("周六加训低体风险", by_idx[6]["reasons"])
+        self.assertLess(by_idx[6]["score"], by_idx[0]["score"] - 50.0)
+
+        # 2) ps=46 时点 6号 (+4 -> 50 >= 49) 不触发周六风险，而 3号 (-27 -> 19 < 49) 仍触发
+        st_46 = lc.clone_state_snapshot(st)
+        st_46["ps"] = 46
+        by_46 = {x["idx"]: x for x in ev_engine.score_training_turn(st_46, cmds, self.strategy)}
+        self.assertNotIn("周六加训低体风险", by_46[6]["reasons"])
+        self.assertIn("周六加训低体风险", by_46[3]["reasons"])
+
+        # 3) 2★ 百目鬼在常规周五 R26 豁免（可周日加训），但决赛周五 R46（R48无周日）仍不豁免
+        st_s2 = lc.clone_state_snapshot(st)
+        st_s2["char_talents"] = {1013: {10131: 1, 10132: 1}}
+        by_s2 = {x["idx"]: x for x in ev_engine.score_training_turn(st_s2, cmds, self.strategy)}
+        self.assertNotIn("周六加训低体风险", by_s2[3]["reasons"])
+        self.assertNotIn("周六加训低体风险", by_s2[6]["reasons"])
+
+        st_s2_r46 = lc.clone_state_snapshot(st_s2)
+        st_s2_r46["exp_round"] = 46
+        st_s2_r46["round"] = 28
+        by_s2_r46 = {x["idx"]: x for x in ev_engine.score_training_turn(st_s2_r46, cmds, self.strategy)}
+        self.assertIn("周六加训低体风险", by_s2_r46[3]["reasons"])
+        self.assertIn("周六加训低体风险", by_s2_r46[6]["reasons"])
+
+        # 4) 神之庇佑剩 >=2 回合（覆盖明日周六）时自动豁免周六低体风险
+        st_sh2 = lc.clone_state_snapshot(st)
+        st_sh2["state_rounds"] = {205: 2, 465: 993}
+        by_sh2 = {x["idx"]: x for x in ev_engine.score_training_turn(st_sh2, cmds, self.strategy)}
+        self.assertNotIn("周六加训低体风险", by_sh2[3]["reasons"])
+        self.assertNotIn("周六加训低体风险", by_sh2[6]["reasons"])
+
+
+class TestW1CashflowAndShantangStockFixes(unittest.TestCase):
+    """回归验证：W1 跨周留金无倒挂 + 低体入下周药费挤出 + 急招小费翻倍 + 闪堂电炒股现金流保护。"""
+
+    def setUp(self) -> None:
+        self.strategy = lc.load_strategy("training_flow")
+        self.strategy["_focus_override"] = (None, 1.0)
+
+    def test_w1_keep_gold_no_inversion_and_low_ps_crowdout_concave(self) -> None:
+        st_w1 = _make_wk_state(exp_round=7, round_no=5, ps=68, gold=150, weekend_day=2)
+        st_w1["main_char_id"] = 1001
+        st_w1["active_states"] = set()
+        st_w6 = lc.clone_state_snapshot(st_w1)
+        st_w6["exp_round"] = 42
+        st_w6["round"] = 30
+
+        # 1) W1 常规留金区间 (50~400金) 全程严格不低于 W6（根治 W1 300/400 金反低于 W6 的跨周倒挂）
+        for g in (50, 100, 200, 300, 400):
+            self.assertGreater(
+                ev_engine.calc_keep_gold_ev(g, st_w1),
+                ev_engine.calc_keep_gold_ev(g, st_w6),
+                f"W1 keep_gold({g}) 应严格高于 W6",
+            )
+
+        # 2) 低体药费挤出（带望月 safe_ps_floor=74）：低体卡底仓(g=50, end_ps=68)受罚、高金(g=200)零罚、不奖低体、全网格离散凹无锯齿
+        st_w1["teammate_char_ids"] = [1012]
+        kg_hi_ps_50 = ev_engine.calc_keep_gold_ev(50, st_w1, end_ps=85)
+        kg_lo_ps_50 = ev_engine.calc_keep_gold_ev(50, st_w1, end_ps=68)
+        self.assertLess(kg_lo_ps_50, kg_hi_ps_50 - 6.0)
+        self.assertEqual(
+            ev_engine.calc_keep_gold_ev(200, st_w1, end_ps=68),
+            ev_engine.calc_keep_gold_ev(200, st_w1, end_ps=85),
+        )
+        vals = [ev_engine.calc_keep_gold_ev(g, st_w1, end_ps=68) for g in range(0, 401)]
+        for g in range(1, 400):
+            self.assertGreater(vals[g], vals[g - 1])
+            self.assertLessEqual(round(vals[g + 1] - 2 * vals[g] + vals[g - 1], 6), 1e-9)
+
+    def test_w1_sunday_potion_heavy_work_beats_gasha_98_generic_and_shantang(self) -> None:
+        # 复现 2026-12-05 实机 W1 周日场景：ER=7, ps=68, gold=150, 重急招 + 2 瓶 30 金精力药 + 扭蛋 #98(100金)
+        st = _make_wk_state(
+            exp_round=7, round_no=5, ps=68, gold=150, weekend_day=2,
+            store_items=[
+                {"id": 1113, "num": 1, "price": 80},
+                {"id": 1001, "num": 2, "price": 30},
+            ],
+        )
+        st["props"] = {101: 720, 102: 657, 103: 433, 104: 426, 105: 597, 106: 342}
+        st["prop_max"] = {101: 1857, 102: 2270, 103: 1871, 104: 1680, 105: 2170, 106: 1695}
+        st["teammate_char_ids"] = [1030, 1046, 1012, 1013]
+        st["supactor_trammel"] = {11004: 26, 11002: 92, 32003: 51, 16003: 46, 35002: 66}
+        st["weekend_selections"][20] = {
+            "sel_id": 20, "status": 4, "is_urgent": True, "ps_cost": -25,
+            "base_gold": 220, "tips_gold": 30, "total_gold": 250,
+        }
+        st["weekend_teammates"] = {19: 1, 13: 3}
+        st["gashapon_list"] = [
+            {"idx": 1, "cfg_id": 28, "price": 60, "mates": 0},
+            {"idx": 2, "cfg_id": 48, "price": 80, "mates": 0},
+            {"idx": 3, "cfg_id": 98, "price": 100, "mates": 0},
+        ]
+
+        # 1) 通用角色（非闪堂、无 396 炒股状态）：吃药 + 急招重打工也必须稳压 #98 扭蛋
+        st_gen = lc.clone_state_snapshot(st)
+        st_gen["main_char_id"] = 1001
+        st_gen["active_states"] = set()
+        adv_gen = lc.evaluate_weekend_and_shop(st_gen, self.strategy)
+        self.assertEqual(adv_gen["best_act"], (8, 20), f"通用局应首选吃药+急招重打工: {adv_gen['headline']}")
+        self.assertGreater(
+            adv_gen["act_ev_map"][(8, 20)]["total_ev"],
+            adv_gen["act_ev_map"][(6, 17)]["total_ev"] + 15.0,
+        )
+
+        # 2) 闪堂电 (1007 + state 396)：留金保护进一步拉开差距且主动留钱不买低性价比 80 金手册
+        st_st = lc.clone_state_snapshot(st)
+        st_st["main_char_id"] = 1007
+        st_st["active_states"] = {396}
+        adv_st = lc.evaluate_weekend_and_shop(st_st, self.strategy)
+        self.assertEqual(adv_st["best_act"], (8, 20))
+        self.assertGreater(
+            adv_st["act_ev_map"][(8, 20)]["total_ev"] - adv_st["act_ev_map"][(6, 17)]["total_ev"],
+            50.0,
+        )
+        self.assertEqual([b["id"] for b in adv_st["recommended_shop_buys"]], [1001])
+
+        # 3) 闪堂电 W2 周日刷出 120 金 #82 笔记彩蛋时仍稳买 #82；W5 周末 (ER=35 >= 32) 自动解除炒股留金保护
+        st_w2_82 = lc.clone_state_snapshot(st_st)
+        st_w2_82["exp_round"] = 14
+        st_w2_82["round"] = 10
+        st_w2_82["ps"] = 72
+        st_w2_82["gold"] = 325
+        st_w2_82["gashapon_list"] = [{"idx": 1, "cfg_id": 82, "price": 120, "mates": 0}]
+        adv_w2 = lc.evaluate_weekend_and_shop(st_w2_82, self.strategy)
+        self.assertEqual(adv_w2["best_act"], (6, 17))
+
+        st_w5_st = lc.clone_state_snapshot(st_st)
+        st_w5_st["exp_round"] = 35
+        st_w5_st["round"] = 25
+        st_w5_gen = lc.clone_state_snapshot(st_w5_st)
+        st_w5_gen["main_char_id"] = 1001
+        st_w5_gen["active_states"] = set()
+        self.assertEqual(
+            ev_engine.calc_keep_gold_ev(250, st_w5_st),
+            ev_engine.calc_keep_gold_ev(250, st_w5_gen),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

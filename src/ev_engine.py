@@ -376,6 +376,7 @@ def _infer_event_branches(ev_id: str, ev_name: str, event_db: dict, state: dict 
             "label": "选项1(维持原计划·⚡精力+10)" if is_mgr_skill else "选项1(婉拒邀请·⚡精力+10)",
         })
         existing["1"].pop("est_stat_ev", None)
+        existing["1"].pop("must_pick_skill", None)
 
         existing.setdefault("2", {"count": 0, "effect_id": None, "ps": 0, "coins": 0, "props": {}, "max_props": {}})
         existing["2"].update({
@@ -383,7 +384,8 @@ def _infer_event_branches(ev_id: str, ev_name: str, event_db: dict, state: dict 
             "coins": 0,
             "props": {},
             "max_props": {},
-            "est_stat_ev": 15.0,
+            "est_stat_ev": 80.0,
+            "must_pick_skill": True,
             "label": "选项2(临时改练法·获得随机比赛技能)" if is_mgr_skill else "选项2(热情答应·获得随机比赛技能)",
         })
     elif shared_kind == "extra_train":
@@ -1121,12 +1123,15 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
                 eff_parts.append(f"📈{STAT_NAMES.get(kid, str(kid))}上限+{val}")
 
         # 4. 尚未观测到具体单项但已知加属性/上限/技能的分支期望 EV
+        must_pick_skill = bool(b_info.get("must_pick_skill", False))
         if est_stat_ev > 0 and not b_props and not b_max and not b_rand_max and not b_rand_prop:
             ev_score += est_stat_ev
-            if 100001 <= (int(ev_id) if str(ev_id).isdigit() else 0) <= 100200:
+            if must_pick_skill:
+                eff_parts.append("🎯必拿角色/比赛技能（稀缺不可替代，绝不换+10体）")
+            elif 100001 <= (int(ev_id) if str(ev_id).isdigit() else 0) <= 100200:
                 eff_parts.append("💪单维属性+20(或上限+15)")
             elif "技能" in label or classify_shared_story_event(str(ev_id), ev_name, state=state) == "skill_event":
-                eff_parts.append(f"🎯获得随机比赛技能(约+{est_stat_ev:.1f}EV)")
+                eff_parts.append("🎯必拿角色/比赛技能")
             elif b_ps < 0:
                 eff_parts.append(f"💪比赛/属性收益(约+{est_stat_ev:.0f}EV)")
             else:
@@ -1158,6 +1163,7 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
             "ev": round(ev_score, 1),
             "effects": "，".join(eff_parts),
             "count": cnt,
+            "must_pick_skill": must_pick_skill,
         })
 
     # 仅当至少有 2 个可比分支（或单分支有明确非零 EV）时输出 EV 排序榜单
@@ -1165,13 +1171,22 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
     opt_lines = []
 
     if has_meaningful_ev:
-        scored_options.sort(key=lambda x: x["ev"], reverse=True)
+        scored_options.sort(key=lambda x: (1 if x.get("must_pick_skill") else 0, x["ev"]), reverse=True)
         best = scored_options[0]
         for rank_i, item in enumerate(scored_options):
             badge = "👑首选" if rank_i == 0 else (f"🥈备选" if rank_i == 1 else f"#{rank_i+1}备选")
-            opt_lines.append(f"{badge} 👉 {item['title']} (EV: {item['ev']:.1f}) — {item['effects']}")
+            if item.get("must_pick_skill"):
+                opt_lines.append(f"{badge} 👉 {item['title']} (必选技能) — {item['effects']}")
+            else:
+                opt_lines.append(f"{badge} 👉 {item['title']} (EV: {item['ev']:.1f}) — {item['effects']}")
 
-        if len(scored_options) >= 2:
+        if best.get("must_pick_skill"):
+            low_ps_hint = " · 拿完注意补体" if ps <= 55 else ""
+            recommended_choice = (
+                f"👑 必选【{best['title']}】！\n"
+                f"   └ 理由：{best['effects']}（当前精力 {ps}/{ps_cap}{low_ps_hint}）"
+            )
+        elif len(scored_options) >= 2:
             diff = best["ev"] - scored_options[1]["ev"]
             recommended_choice = (
                 f"👑 推荐点【{best['title']}】(EV: {best['ev']:.1f}，领先次选 +{diff:.1f} EV)！\n"
@@ -1593,8 +1608,10 @@ def get_lineup_ps_threshold(state: dict) -> tuple[int, str]:
 def calc_lineup_ps_passive_turn_ev(state: dict, strategy: Optional[dict] = None) -> dict:
     """
     按当前阵容实际合训倍率，精确估算望月(1012) / 克拉丽丝(1009)精力阈值被动断档 1 回合的真实 EV 损失：
-    - 望月(1012)：精力 >= th 时全表情基础 Bonus +5%/人，★2 心结精力 >=55 额外主属性基础 +2（均吃 Bingo 独立乘区放大）；
-    - 克拉丽丝(1009)：精力 >= th 时全表情基础 Bonus +4%/人。
+    - 2026-12-04 实机日志零误差核销：望月(1012) 0★ 陪练核心天赋 100% 满额生效（不打 7 折），
+      且按含主控与经理在内的总人数 N_total = 1 + typical_mates 逐人叠加（ps >= th 额外 +5%/人，
+      ★2 心结精力 >=55 额外主属性基础 +2），整体吃 Bingo 独立乘区放大；
+    - 克拉丽丝(1009)：精力 >= th 时按总人数全表情基础 Bonus +4%/人。
     """
     th, lbl = get_lineup_ps_threshold(state)
     if th <= 0:
@@ -1607,32 +1624,24 @@ def calc_lineup_ps_passive_turn_ev(state: dict, strategy: Optional[dict] = None)
         lineup_set.add(main_cid)
     char_talents = state.get("char_talents", {}) or {}
 
-    def _r_scale(cid: int) -> float:
-        if cid == main_cid:
-            return 1.0
-        lv = int(char_talents.get(cid, {}).get(cid * 100 + 1, 5))
-        return {1: 0.70, 2: 0.75, 3: 0.80, 4: 0.85, 5: 0.90}.get(min(5, max(1, lv)), 0.85)
-
-    # 估算当前阶段典型合训的面板底数与 Bingo 期望倍率
+    # 估算当前阶段典型合训的裸面板底数（主+副）、拉人后总人数（含主控）与 Bingo 期望倍率
     round_num = int(state.get("round", 1) or 1)
-    typical_panel = 38.0 if round_num <= 10 else (56.0 if round_num <= 20 else 64.0)
+    typical_panel = 36.0 if round_num <= 10 else (47.0 if round_num <= 20 else 54.0)
     has_pull = (1046 in lineup_set) or (1035 in lineup_set)
-    typical_mates = 2.6 if has_pull else 1.8
-    bingo_factor = 1.65 if (1007 in lineup_set or 1030 in lineup_set or 1031 in lineup_set) else 1.28
+    typical_total_people = 3.68 if has_pull else 2.50
+    bingo_factor = 1.82 if (1007 in lineup_set or 1030 in lineup_set or 1031 in lineup_set) else 1.28
 
     if 1012 in lineup_set:
-        scale = _r_scale(1012)
         has_hk2 = int(char_talents.get(1012, {}).get(10122, 0)) > 0
-        # 全表情基础 Bonus +4.5%~5%/人，乘以在场人数与 Bingo 独立乘区
-        emoji_ev = typical_panel * (0.045 * scale * typical_mates) * bingo_factor
-        # ★2 心结：精力 >=55 额外主属性 +2（进 total_bonus 乘区）
-        hk2_ev = (2.0 * scale * 2.4) if has_hk2 else 0.0
-        loss_ev = round(max(12.0, min(40.0, emoji_ev + hk2_ev)), 1)
+        # 实机零误差核销：精力 >= th 时含主控在内全员每人额外 +5% 表情 Bonus（不打 7 折），整体吃 Bingo 乘区
+        emoji_ev = typical_panel * (0.05 * typical_total_people) * bingo_factor
+        # ★2 心结：精力 >=55 额外主属性 +2（进 total_bonus 乘区，望月局均值约 2.95x）
+        hk2_ev = (2.0 * 2.95) if has_hk2 else 0.0
+        loss_ev = round(max(12.0, min(42.0, emoji_ev + hk2_ev)), 1)
         return {"thresh": th, "label": lbl, "char_name": "望月", "turn_loss_ev": loss_ev}
 
-    scale = _r_scale(1009)
-    emoji_ev = typical_panel * (0.04 * scale * typical_mates) * bingo_factor
-    loss_ev = round(max(9.0, min(30.0, emoji_ev)), 1)
+    emoji_ev = typical_panel * (0.04 * typical_total_people) * bingo_factor
+    loss_ev = round(max(9.0, min(32.0, emoji_ev)), 1)
     return {"thresh": th, "label": lbl, "char_name": "克拉丽丝", "turn_loss_ev": loss_ev}
 
 
@@ -1866,11 +1875,14 @@ def calc_lineup_teammate_ev(
     1) 经理在场 (is_mgr=True) 在训练结算中完全视作 1 名在场同伴（与主控组成 >=2 人合训，头顶自带表情气泡）！
        即使按钮上 0 名队友、仅站了经理 (mate_cnt=0, is_mgr=True)，也 100% 触发『队友训练』、希雅拉人（此时场下 4 名队友全空可拉）、
        佐久间主副属性固定加点与全员同表情共鸣 (Bingo)；当 1 名队友 + 经理同框时，直接视为 2 名同伴在场！
-    2) 只要触发『队友训练』，5人阵容 (lineup_set) 中所有角色的育成天赋与心结均全局无差别生效
-       （主控 100%，陪练队友按 as_teammate_ratio 70%~90% 折算），无需该角色本人站在此训练按钮上 (mate_ids)！
+    2) 只要触发『队友训练』，5人阵容 (lineup_set) 中所有角色的育成天赋与心结均全局无差别生效，无需该角色本人站在此训练按钮上 (mate_ids)！
+       2026-12-04 实机 297 训逐包零误差核销：
+       - 望月(1012) 0★ 陪练核心天赋 100% 满额生效（不打 7 折），且按含主控与经理在内的总人数 N_total = min(6, 1 + eff_mates) 逐人累加（常驻 +3%/人，ps>=th 再 +5%/人，合计 +8%/人）；
+       - 佐久间(1020) / 龙宫寺(1002) 的主属性固定加点（+3/+2 及概率 +2）同样 0★ 满额生效，且服务端已预先写入 before_bonus_property_tbl (cmd["gains"])，严禁在 flat_main_add 中重复计价！
+       - 实机 47 训纯净验证 actual_delta / (total_bonus/100) - before_bonus ≈ 0，不存在额外的表情固定底数加值。
     - 希雅(1046) / 出羽(1035) 在阵容中：任意队友/经理训练均可触发额外拉入 1~3 名场下队友（扩编人数 + 触发多人表情共鸣）
-    - 佐久间(1020) / 龙宫寺(1002) 在阵容中：任意队友/经理训练额外增加训练主属性 (+2~3，且 40%~55% 概率再+2) 与副属性底数（进乘区放大）
-    - 望月(1012) / 克拉丽丝(1009) 在阵容中：全部表情基础 Bonus 提升 (+3%~+8%/人) 及望月★2基础值+2
+    - 佐久间(1020) / 龙宫寺(1002) 在阵容中：主属性加点已预写入 before_bonus（吃满 total_bonus 乘区），仅 ★2 结算期心结另计
+    - 望月(1012) / 克拉丽丝(1009) 在阵容中：全部表情基础 Bonus 满额提升 (+3%~+8%/人，含主控与经理) 及望月★2基础值+2
     - 闪堂(1007) 在阵容中：全部表情一致触发概率提升 (+15%~+25%) 及哭脸/平常脸升级
     - 真崎(1030) / 阵野(1031) 在阵容中：全部表情一致时的额外独立乘区倍率 (+25%~+45%)
     - 澪奈(1001) 在阵容中：队友训练时 Bonus 最终值放大 (+20%~+30%)
@@ -2088,50 +2100,43 @@ def calc_lineup_teammate_ev(
                 prob_reach_3plus = max(prob_reach_3plus, min(1.0, p_1035 * 0.45))
             tag_notes.append(f"出羽拉人(+{pulled_1035:.1f}人)")
 
-    eff_mates = min(4.5, head_cnt + exp_pulled)
+    eff_mates = min(5.0, head_cnt + exp_pulled)
+    eff_total_people = min(6.0, 1.0 + eff_mates)  # 含主控 + 同伴 + 拉人 + 经理（实机 multi=285 对应 6 人满编）
 
-    # 2. 队友训练专属『主/副属性基础加值』（佐久间 1020 / 龙宫寺 1002 / 望月 1012 全局天赋 + 在场同伴头顶表情基础加值 flat_property_add_by_emoji）
-    #    统一交由 _eval_per_dim_teammate_ev 逐维用 calc_raw_cap_headroom 与共享单维权重计价，消除旧 _unit_stat_ev 补短/成长率双计。
-    # teammate_bonus_rule: 每名在场同伴头顶冒表情时自带基础属性加值 (emoji_1 笑脸 +2~4, emoji_2 平常脸 +1~2)
-    high_bonus_on_btn = sum(1 for mid in mate_ids if mid in (1007, 1013, 1020))
-    emoji_flat_per_mate = 1.05 if eff_mates < 1.8 else 1.25
-    flat_main_add = eff_mates * emoji_flat_per_mate + high_bonus_on_btn * 0.60
-    flat_sub_add = eff_mates * (0.28 if head_cnt == 1 else 0.45)
-    if 1020 in lineup_set:
-        scale_1020 = _role_scale(1020)
-        lv_1020 = _get_talent_lv(1020, 102001, 5)
-        prob_extra2 = 0.40 + 0.025 * (min(7, max(1, lv_1020)) - 1)
-        flat_main_add += (3.0 + prob_extra2 * 2.0) * scale_1020
-        if _has_hk(1020, 2):
-            flat_sub_add += (0.50 * 2.0) * scale_1020
-    if 1002 in lineup_set:
-        scale_1002 = _role_scale(1002)
-        lv_1002 = _get_talent_lv(1002, 100201, 5)
-        prob_extra2_1002 = 0.40 + 0.025 * (min(7, max(1, lv_1002)) - 1)
-        flat_main_add += (2.0 + prob_extra2_1002 * 2.0) * scale_1002
+    # 2. 队友训练专属『主/副属性基础加值』（2026-12-04 实机日志零误差核销纠偏）：
+    #    - 实机 47 训无 1200 折半纯净回合验证 actual_delta / (total_bonus/100) - before_bonus ≈ 0，
+    #      不存在结算期额外的表情固定底数加值；
+    #    - 佐久间(1020) 与龙宫寺(1002) 核心天赋的固定主属性加点（+3/+2 及概率 +2）已由服务端预先写入
+    #      before_bonus_property_tbl (即 cmd["gains"])，严禁在此重复累加造成双重计价！
+    #    - 仅保留尚未证实预写入预览面板的高星心结附加值。
+    flat_main_add = 0.0
+    flat_sub_add = 0.0
+    if 1020 in lineup_set and _has_hk(1020, 2):
+        flat_sub_add += 0.50 * 2.0
     if 1012 in lineup_set and ps >= 55 and _has_hk(1012, 2):
-        flat_main_add += 2.0 * _role_scale(1012)
+        flat_main_add += 2.0
 
-    # 3. 计算表情基础 Bonus 与『全部表情一致』(Bingo) 独立总乘区期望倍率（v0.10.0 按 4 份实机日志 sc_train_result_end.total_bonus 1-to-1 校准）：
+    # 3. 计算表情基础 Bonus 与『全部表情一致』(Bingo) 独立总乘区期望倍率（2026-12-04 297 训实机零误差核销）：
     # 实机底层结算铁律：total_bonus = (1 + base_emoji_bonus) × (bingo_mult if Bingo else 1.0)
-    # 此前旧版误将 bingo_mult 仅乘在 base_emoji_bonus 上而漏乘底数 1.0，导致 1/2/3 同伴倍率系统性低估 80~120 pp！
-    per_mate_bonus = 0.165 + (0.05 if has_tongxin else 0.0)
+    # base_emoji_bonus 按含主控与经理在内的总人数 N_total = min(6, 1 + eff_mates) 逐人累加：
+    # - 每人裸表情基础 Bonus 均值 ≈ 9.5%（实机 0%/10%/20% 三档均值）；
+    # - 望月透(1012) 0★ 陪练 100% 满额生效（不打 7 折）：常驻 +3%/人，ps>=th 再 +5%/人（合计 +8%/人）；
+    # - 克拉丽丝(1009) 同源按总人数满额 +4%/人（ps>=th）；百目鬼(1013) ★2 周六加训 +5%/人；同心护符 +5%/人。
+    per_person_bonus = 0.095 + (0.05 if has_tongxin else 0.0)
     if 1012 in lineup_set:
-        scale_1012 = _role_scale(1012)
         lv_1012 = max(1, min(7, int(_get_talent_lv(1012, 101201, 4))))
         ps_thresh = _MOCHIZUKI_PS_THRESH_BY_LV[lv_1012]
-        wangyue_add = (0.025 + (0.045 if ps >= ps_thresh else 0.0)) * scale_1012
-        per_mate_bonus += wangyue_add
+        per_person_bonus += 0.03 + (0.05 if ps >= ps_thresh else 0.0)
     if 1009 in lineup_set:
         lv_1009 = max(1, min(7, int(_get_talent_lv(1009, 100901, 5))))
         ps_thresh_1009 = _CLARICE_PS_THRESH_BY_LV[lv_1009]
         if ps >= ps_thresh_1009:
-            per_mate_bonus += 0.04 * _role_scale(1009)
+            per_person_bonus += 0.04
     if 1013 in lineup_set and (state.get("weekend_train") or state.get("round_type") == 2) and _has_hk(1013, 2):
         # 百目鬼 ★2 心结：在周六加训中，全部表情属性加成额外 +5%（★1/★2 的固定加点已包含在面板基础值中）
-        per_mate_bonus += 0.05 * _role_scale(1013)
+        per_person_bonus += 0.05
 
-    base_emoji_bonus = 0.06 + eff_mates * per_mate_bonus + extra_pull_bonus_pct + high_bonus_on_btn * 0.02
+    base_emoji_bonus = eff_total_people * per_person_bonus + extra_pull_bonus_pct
 
     # 『全部表情一致』(Bingo)：主控 + 至少 1 名同伴（队友或经理，总人数 >= 2）即可触发全员同表情共鸣
     if head_cnt == 1:
@@ -3207,8 +3212,14 @@ def _score_single_training_cmd(cmd: dict, state: dict, strategy: dict, turn_ctx:
     thresh_label = ps_passive_info["label"]
     passive_turn_loss = ps_passive_info["turn_loss_ev"]
     ps_cap_tr = get_ps_max(state)
+    safe_pots_avail = [
+        it for it in state.get("store_items", [])
+        if it["id"] in (1001, 1002, 1003, 1201, 1202, 1141, 1142) and it["num"] > 0 and state.get("gold", 0) >= it["price"]
+    ]
+    ps_after_turn = cur_ps
     if ps_cost < 0:
         ps_after_cost = max(0, cur_ps + ps_cost)
+        ps_after_turn = ps_after_cost
         score += calc_stamina_potential_delta(
             cur_ps,
             ps_after_cost,
@@ -3221,10 +3232,6 @@ def _score_single_training_cmd(cmd: dict, state: dict, strategy: dict, turn_ctx:
         # 若本训扣体后会导致下一训跌破望月透(55~65体)/克拉丽丝的精力被动门槛，按真实合训倍率计入下训断档损失
         # （周五含百目鬼时次日为周末可选外出/买药，由下方周六加训风险统一刻画，避免与 V_ps 低体溢价三层叠扣）
         next_ps_est = cur_ps + ps_cost + next_heal
-        safe_pots_avail = [
-            it for it in state.get("store_items", [])
-            if it["id"] in (1001, 1002, 1003, 1201, 1202, 1141, 1142) and it["num"] > 0 and state.get("gold", 0) >= it["price"]
-        ]
         has_safe_pot = bool(safe_pots_avail)
         if (
             lineup_ps_thresh > 0
@@ -3245,40 +3252,12 @@ def _score_single_training_cmd(cmd: dict, state: dict, strategy: dict, turn_ctx:
             reasons.append(f"下训破{thresh_label}(-{drop_pen:.0f})")
             if not has_safe_pot:
                 hud_tags.append(f"破{lineup_ps_thresh}体被动")
-        # 百目鬼周六加训前瞻（纯 EV 计价，绝不写死硬拦）：
-        # 实机 19 组低体周六加训样本证实：周六加训耗体 -80%(-4~-6体)，49+体基本 0% 失败，43~48体均值仅 ~7% 失败；
-        # 且放弃周六加训改外出/6号意识的净机会成本约为 ~160 EV（非归零 280 EV）。
-        # 若商店此刻有买得起的稳定精力药或神之庇佑(1131/1132/1133，2~4天锁0%失败)，风险封顶为对应金币机会成本。
-        if is_fri_before_sat_dm and next_ps_est < 49:
-            if next_ps_est <= 25:
-                sat_fail_p = 0.55
-            elif next_ps_est <= 35:
-                sat_fail_p = 0.35
-            elif next_ps_est <= 42:
-                sat_fail_p = 0.18
-            else:
-                sat_fail_p = 0.07
-            sat_risk_ev = min(95.0, 160.0 * sat_fail_p)
-            safe_shields_avail = [
-                it for it in state.get("store_items", [])
-                if it["id"] in (1131, 1132, 1133) and it["num"] > 0 and state.get("gold", 0) >= it["price"]
-            ]
-            sat_mitigators = safe_pots_avail + safe_shields_avail
-            if sat_mitigators:
-                cheapest_mit = min(sat_mitigators, key=lambda it: it["price"])
-                g_now = float(state.get("gold", 0) or 0)
-                mit_opp = max(8.0, calc_keep_gold_ev(g_now, state) - calc_keep_gold_ev(max(0.0, g_now - cheapest_mit["price"]), state))
-                sat_risk_ev = min(sat_risk_ev, mit_opp)
-            if sat_risk_ev >= 8.0:
-                score -= sat_risk_ev
-                reasons.append(f"周六加训低体风险-{sat_risk_ev:.0f}")
-                if sat_risk_ev >= 45.0:
-                    hud_tags.append(f"周六险-{sat_risk_ev:.0f}")
     elif ps_cost > 0:
         # 6号·意识训练：与 1~5 号扣体、平时休息、周末 DP 严格共享同一凹势函数 calc_stamina_potential_delta，
         # 自动感知 ps_max=140 破限与 W6/R44/R46 封顶，彻底删除旧 cur_ps>=118 (-16)/-10/+6 硬台阶
         eff_heal = min(ps_cost, max(0, ps_cap_tr - cur_ps))
         ps_after_heal = min(ps_cap_tr, cur_ps + ps_cost)
+        ps_after_turn = ps_after_heal
         score += calc_stamina_potential_delta(
             cur_ps,
             ps_after_heal,
@@ -3303,6 +3282,49 @@ def _score_single_training_cmd(cmd: dict, state: dict, strategy: dict, turn_ctx:
             hud_tags.append(f"实回+{eff_heal}体")
         else:
             reasons.append(f"回体+{ps_cost}")
+
+    # 百目鬼周六加训前瞻（统一覆盖 1~6 号全部训练，含低体点 6号·意识后次日仍 <49 体的情形）：
+    # - 实机 19 组低体周六加训样本证实：周六加训耗体 -80%(-4~-6体)，49+体基本 0% 失败，43~48体均值仅 ~7% 失败；
+    #   放弃周六加训改外出/6号意识的净机会成本约为 ~160 EV（非归零 280 EV）。
+    # - 豁免 1：2★ 百目鬼在常规周 (exp_r_now < 46) 可周六休整/周日加训，不损失百目鬼加训日（R46→R48 决赛周无周日，仍需防炸）；
+    # - 豁免 2：当前已挂载多日神之庇佑 (state_id=205) 且剩余回合 >= 2，明日周六加训仍锁 0% 失败；
+    # - 封顶：若商店此刻有买得起的稳定精力药或神之庇佑 (1131/1132/1133)，风险封顶为对应金币机会成本。
+    sat_ps_est = ps_after_turn + next_heal
+    can_defer_dm_to_sun = has_doumeki_star2(state) and (exp_r_now < 46)
+    has_sat_zero_fail_shield = (
+        205 in (state.get("active_states") or ())
+        and int((state.get("state_rounds") or {}).get(205, 0) or 0) >= 2
+    )
+    if (
+        is_fri_before_sat_dm
+        and not can_defer_dm_to_sun
+        and not has_sat_zero_fail_shield
+        and sat_ps_est < 49
+    ):
+        if sat_ps_est <= 25:
+            sat_fail_p = 0.55
+        elif sat_ps_est <= 35:
+            sat_fail_p = 0.35
+        elif sat_ps_est <= 42:
+            sat_fail_p = 0.18
+        else:
+            sat_fail_p = 0.07
+        sat_risk_ev = min(95.0, 160.0 * sat_fail_p)
+        safe_shields_avail = [
+            it for it in state.get("store_items", [])
+            if it["id"] in (1131, 1132, 1133) and it["num"] > 0 and state.get("gold", 0) >= it["price"]
+        ]
+        sat_mitigators = safe_pots_avail + safe_shields_avail
+        if sat_mitigators:
+            cheapest_mit = min(sat_mitigators, key=lambda it: it["price"])
+            g_now = float(state.get("gold", 0) or 0)
+            mit_opp = max(8.0, calc_keep_gold_ev(g_now, state) - calc_keep_gold_ev(max(0.0, g_now - cheapest_mit["price"]), state))
+            sat_risk_ev = min(sat_risk_ev, mit_opp)
+        if sat_risk_ev >= 8.0:
+            score -= sat_risk_ev
+            reasons.append(f"周六加训低体风险-{sat_risk_ev:.0f}")
+            if sat_risk_ev >= 45.0:
+                hud_tags.append(f"周六险-{sat_risk_ev:.0f}")
 
     raw_zero_fail_score = round(score, 1)
     non_ps_score = pre_ps_score
@@ -3422,7 +3444,16 @@ def _score_weekday_rest_candidate(
         rest_reasons.append(f"1~5号高危失败率，攒体下回合爆发优于低效{best_train['idx']}号({best_train['score']:.1f})")
         rest_hud_tags.append("攒体防炸")
     elif ps <= 55 and next_heal == 0:
-        rest_reasons.append("低体安全蓄力防炸训练")
+        is_zero_fail_today = bool(cmds) and all(int(c.get("fail_rate", 0) or 0) == 0 for c in cmds)
+        has_sat_risk_any = any("周六加训低体风险" in str(x.get("reasons") or "") for x in scored)
+        if is_zero_fail_today and has_sat_risk_any:
+            rest_reasons.append("本日0失败但明日周六加训低体高危，提前蓄力更赚")
+            rest_hud_tags.append("保周六加训")
+        elif is_zero_fail_today:
+            rest_reasons.append("本日0失败但低体蓄力更赚")
+            rest_hud_tags.append("蓄力更赚")
+        else:
+            rest_reasons.append("低体安全蓄力防炸训练")
     else:
         rest_reasons.append("当前精力充足无需休息")
 
@@ -4162,37 +4193,54 @@ def calc_gashapon_dynamic_ev(
         elif ps_gain < 0:
             # 扣体扭蛋 (#1119~1124) 统一走凹势函数差分（自然为负），严禁外层 max(0.0) 截断翻正
             ps_delta_ev = calc_stamina_potential_delta(ps, max(0, ps + ps_gain), state, is_weekend=True)
-        if cid in (10143, 10144):
-            penalty_ev += 18.0 * rem_ratio
         if g_meta and g_meta.get("lock_train_stat"):
-            # 104(意识暴涨+250/state:344) / 105(防守暴涨+250/state:345)：主力永久不再能从训练中获得该维属性
+            # 104/105 (意识/防守暴涨+250 · 永久锁训 state:344/345) 与 10143/10144 (意识/防守猛增+100 · 锁训1周)
             # 统一使用 calc_raw_cap_headroom 原始容量口径，并透传 g_strat 修复漏传 strategy 问题
             lock_st = int(g_meta["lock_train_stat"])
+            lock_days = int(g_meta.get("lock_train_days", 0) or 0)
             lock_cur = int(props.get(lock_st, 200))
             lock_max = int(prop_max.get(lock_st, 1600))
             lock_real_g = calc_real_stat_gain(lock_cur, lock_max, gain, apply_1200_discount=True)
             raw_headroom_after = calc_raw_cap_headroom(min(lock_max, lock_cur + lock_real_g), lock_max)
             focus_st_l, _ = get_active_focus(g_strat)
             rec_stats_l = get_char_rec_stats(state)
-            is_key_lock = (focus_st_l == lock_st) or (lock_st in rec_stats_l)
-            per_turn_lock = 11.5 if is_key_lock else 7.5
+            # 2号弹跳副带106意识、5号运控副带103防守，主训副属性被锁同样属核心受影响维度
+            focus_sub_l = FACILITY_STAT_TOPOLOGY.get(
+                {101: 1, 102: 2, 103: 3, 104: 4, 105: 5, 106: 6}.get(focus_st_l, 0), (0, 0)
+            )[1]
+            is_key_lock = (focus_st_l == lock_st) or (focus_sub_l == lock_st) or (lock_st in rec_stats_l)
+            if lock_days > 0:
+                eff_lock_turns = min(
+                    rem_turns,
+                    count_training_days_in_window(
+                        exp_r + 1,
+                        max(0, lock_days - 1),
+                        has_sat_train=has_doumeki_in_lineup(state),
+                    ),
+                )
+                per_turn_lock = 10.5 if is_key_lock else 6.5
+            else:
+                eff_lock_turns = rem_turns
+                per_turn_lock = 11.5 if is_key_lock else 7.5
             lock_loss = min(
                 raw_headroom_after * 0.55,
-                rem_turns * per_turn_lock * min(1.0, raw_headroom_after / 650.0),
+                eff_lock_turns * per_turn_lock * min(1.0, raw_headroom_after / 650.0),
             )
             penalty_ev += lock_loss
             st_nm_l = STAT_NAMES.get(lock_st, str(lock_st))
+            gain_int = int(round(gain))
+            lock_lbl = f"锁{max(1, lock_days // 7)}周" if lock_days > 0 else "锁训"
             if lock_real_g <= 0:
-                short_tag = f"⚡{st_nm_l}+250(⚠️已满+0)"
-            elif rem_turns <= 0 or lock_loss < 8.0:
-                real_part = f"实+{lock_real_g}·" if lock_real_g < int(gain) else ""
-                short_tag = f"⚡{st_nm_l}+250({real_part}无负)"
+                short_tag = f"⚡{st_nm_l}+{gain_int}(⚠️已满+0)"
+            elif eff_lock_turns <= 0 or lock_loss < 8.0:
+                real_part = f"实+{lock_real_g}·" if lock_real_g < gain_int else ""
+                short_tag = f"⚡{st_nm_l}+{gain_int}({real_part}无负)"
             else:
-                real_part = f"实+{lock_real_g}·" if lock_real_g < int(gain) else ""
-                short_tag = f"⚡{st_nm_l}+250({real_part}锁训-{lock_loss:.0f})"
+                real_part = f"实+{lock_real_g}·" if lock_real_g < gain_int else ""
+                short_tag = f"⚡{st_nm_l}+{gain_int}({real_part}{lock_lbl}-{lock_loss:.0f})"
 
         # 队友属性微调分 (2~4 EV) 按 get_teammate_stat_weight() 自动衰减：开荒新手保留，毕业冲分自动归 0
-        is_gold_tier = orig_p >= 95 or cid in (3, 16, 17, 18, 19, 20, 21, 52, 53, 54, 55, 56, 57, 104, 105, 106, 1127)
+        is_gold_tier = orig_p >= 95 or cid in (3, 16, 17, 18, 19, 20, 21, 52, 53, 54, 55, 56, 57, 104, 105, 106, 1127, 10143, 10144)
         raw_mate_boost = 4.0 if (orig_p >= 115 or cid in (113, 114, 115, 116, 117, 118)) else (3.0 if is_gold_tier else 2.0)
         tie_mate_boost = round(raw_mate_boost * mate_w, 2)
         raw_base_ev = stat_ev + fac_ev + ps_delta_ev + tie_mate_boost - penalty_ev
@@ -4457,6 +4505,91 @@ def get_weekday_gold_reserve(state: dict) -> tuple[int, str]:
     return 0, ""
 
 
+def calc_weekday_shop_potion_reserve(
+    state: dict,
+    scored_cmds: Optional[list] = None,
+) -> tuple[int, str]:
+    """
+    计算平日商店中「本周剩余连训几乎必然需要喝掉的同店救命稳药」现金流预留金 (reserve_gold, reason)：
+    - 独立于 get_weekday_gold_reserve()（后者管跨周 120 金笔记 / 650 金任务底仓，买药本身可花该预算）；
+    - 仅约束平日非省体/非急救类大件（器材指导书/教程、同心护符、器材手册等），防止周二/周三买完 130 金书后
+      手头余额打穿同店 70 金精力饮料++，导致次日断体买不起药被迫休息或训练失败；
+    - 即使持有周六 +110 金补助（R34 才发），周三 R31 仍救不了急，故此处按「周六发钱前」纯现金流判定。
+    """
+    if state.get("round_type", 1) != 1:
+        return 0, ""
+    store_items = state.get("store_items") or []
+    if not store_items:
+        return 0, ""
+    exp_r = infer_exp_round(state)
+    # R09(store_id=8 次日 R10 刷新) 与 R44(store_id=14 次日 R45 刷新) 货架药水次日即清空，
+    # 无法留到后天救命（且 R10 必有 +30 体集训），不应作为未来连训的预留金锁死同店手册/道具
+    if exp_r >= 46 or exp_r in (9, 44):
+        return 0, ""
+
+    gold = int(state.get("gold", 0) or 0)
+    ps = int(state.get("ps", 130) or 0)
+    day_idx = (exp_r - 1) % 7 if exp_r > 0 else 1  # 0=周一..4=周五
+    has_sat = has_doumeki_in_lineup(state)
+
+    if exp_r >= 43:
+        rem_normal = 1 if exp_r == 44 else 0
+        rem_sat = 1 if (has_sat and exp_r < 46) else 0
+    else:
+        rem_normal = max(0, 4 - day_idx)
+        rem_sat = 1 if has_sat else 0
+
+    if (rem_normal + rem_sat) <= 0:
+        return 0, ""
+
+    # 货架上存在买得起的稳定补体药（排除 50% 赌狗怪味饮料）
+    safe_pots = []
+    for it in store_items:
+        if int(it.get("num", 0) or 0) <= 0:
+            continue
+        meta = STORE_ITEM_CATALOG.get(it.get("id"))
+        if not meta or meta.get("cat") != "stamina" or meta.get("is_gamble"):
+            continue
+        pot_ps = int(meta.get("ps", 0) or 0)
+        pot_price = int(it.get("price", 0) or 0)
+        if pot_ps > 0 and 0 < pot_price <= gold:
+            safe_pots.append((pot_price, pot_ps, meta.get("name", "精力药")))
+    if not safe_pots:
+        return 0, ""
+
+    sched_ctx = get_upcoming_schedule_context(state)
+    free_heal = int(sched_ctx.get("weekday_next_turn_heal", 0) or 0)
+    # 若本周稍后还有确定性免费回体（如周一/周二看 R10+30 或海滩周一/周二看 R24+25），避免过度保守
+    if exp_r < 9 and ((exp_r - 1) // 7 == 1):
+        free_heal += 30
+    elif exp_r == 22:
+        free_heal += 25
+
+    best_train = next((x for x in (scored_cmds or []) if x.get("idx", 0) != 0), None)
+    if best_train and best_train.get("cmd"):
+        cur_burn = max(0, -int(best_train["cmd"].get("ps", -22) or 0))
+    else:
+        cur_burn = 30 if (22 <= exp_r <= 26) else 22
+
+    act_st = state.get("active_states", set())
+    milk_mult = 0.55 if (303 in act_st or 304 in act_st) else 1.0
+    per_turn_burn = (30 if (22 <= exp_r <= 26) else 22) * milk_mult
+    proj_burn = cur_burn + int(round(rem_normal * per_turn_burn)) + rem_sat * 5
+
+    lineup_th, _ = get_lineup_ps_threshold(state)
+    safe_floor = max(55, int(lineup_th or 0))
+    proj_end_ps = ps + free_heal - proj_burn
+    if proj_end_ps >= safe_floor:
+        return 0, ""
+
+    deficit = safe_floor - proj_end_ps
+    # 优先预留足够覆盖缺口（至少 45 体档或最大可用档）里最便宜的稳药，确保关键时刻买得起
+    need_pot_ps = min(deficit, 45)
+    enough_pots = [p for p in safe_pots if p[1] >= need_pot_ps]
+    chosen = min(enough_pots, key=lambda x: (x[0], -x[1])) if enough_pots else min(safe_pots, key=lambda x: (x[0], -x[1]))
+    return chosen[0], f"留药钱({chosen[2]})"
+
+
 def eval_shop_bond_buy_advice(
     iid: int,
     price: int,
@@ -4485,7 +4618,8 @@ def eval_shop_bond_buy_advice(
         and exp_r <= int(gold_task.get("deadline_round", 31) or 31)
     )
     gold_reserve, _ = get_weekday_gold_reserve(state)
-    breaks_reserve = (gold - p) < gold_reserve
+    pot_reserve, _ = calc_weekday_shop_potion_reserve(state)
+    breaks_reserve = (gold - p) < (gold_reserve + pot_reserve)
     if week_no <= 4:
         gold_unit_ev = 0.40 if gold >= 240 else 0.48
     elif week_no <= 6:
@@ -4522,21 +4656,69 @@ def calc_shop_facility_item_ev(iid: int, price: int, state: dict, strategy: dict
     return calc_shop_facility_book_p5_ev(iid, state, strategy, cur_lv_override=cur_lv_override)
 
 
-def calc_keep_gold_ev(rem_gold: float, state: dict, is_final_single_weekend: bool = False) -> float:
+def _eval_keep_gold_pw4(
+    g: float,
+    c0: float,
+    c1: float,
+    c2: float,
+    r0: float,
+    r1: float,
+    r2: float,
+    r3: float,
+    pot_reserve: float = 0.0,
+) -> float:
     """
-    计算周末结束带入下周的留存金币真实期望价值（围绕「下周六保120金抽T0彩蛋笔记#82」与平日商店周转金定价）：
+    计算四段凹折线留金价值；当传入低体药费挤出量 pot_reserve > 0 时，将第一段底仓右移至 c0' = c0 + pot_reserve
+    并减去常数偏移 Δ = F_shift(c0') - F_base(c0')：
+    - 对 g >= c0' 且 c0' <= c1：精确与基准曲线重合（钱够买下周药且不跌穿 120 金底仓，零惩罚）；
+    - 对 g < c0'：平滑扣减 (r0 - r1) * min(pot_reserve, c0' - g)（低体且低金被下周药费挤穿 120 金底仓）；
+    - 关于 g 严格单调递增、全局严格凹（常数平移不改导数与二阶差分）、整数网格零离散锯齿；
+    - 关于 end_ps 单调非减（绝不奖励低体）。
+    """
+    def _pw4(x: float, k0: float, k1: float, k2: float) -> float:
+        g0 = min(x, k0)
+        g1 = max(0.0, min(x, k1) - k0)
+        g2 = max(0.0, min(x, k2) - k1)
+        g3 = max(0.0, x - max(k2, k1))
+        return g0 * r0 + g1 * r1 + g2 * r2 + g3 * r3
+
+    if pot_reserve <= 0.0 or c0 <= 0.0 or r0 <= r1:
+        return round(_pw4(g, c0, c1, c2), 2)
+    c0_eff = c0 + pot_reserve
+    c1_eff = max(c1, c0_eff)
+    c2_eff = max(c2, c1_eff)
+    shift_offset = _pw4(c0_eff, c0_eff, c1_eff, c2_eff) - _pw4(c0_eff, c0, c1, c2)
+    return round(_pw4(g, c0_eff, c1_eff, c2_eff) - shift_offset, 2)
+
+
+def calc_keep_gold_ev(
+    rem_gold: float,
+    state: dict,
+    is_final_single_weekend: bool = False,
+    *,
+    end_ps: Optional[int] = None,
+    safe_ps_floor: Optional[int] = None,
+) -> float:
+    """
+    计算周末结束带入下周的留存金币真实期望价值（围绕「下周六保120金抽T0彩蛋笔记#82」、跨周时间价值一致性、
+    低体入下周刚性药费挤出与闪堂电/龙宫寺角色专属心愿现金流定价）：
     - 毕业前最后周末 (R48, is_final_single_weekend=True)：后续0回合，留存金币价值为 0；
     - 周一比赛固定 +70 金规律（除第1周 R01 与第4周海滩合宿 R22 无比赛外，第2/3/5/6周的周一 R08/R15/R29/R36 均有比赛固定 +70 金）：
       * 第1、2、4、5周周末结束：下周一比赛保底 +70 金（另加周六补助 state 322/323/492）。
         因此周日结束留足 `need_120 = max(0, 120 - 70 - sat_allow)`（无补助时即 **50金**）即可保底凑够下周六 **120金** 买彩蛋笔记；
-        `50~120金` 区间则提供平日商店买药/买T0器材书的周转缓冲（或下周六抽完80金蛋后周日靠打工再凑120金）。
+        若传入终态体力 `end_ps` 且低于下周安全底线，额外计入刚性药费挤出（防买药后跌破下周 120 金底仓）。
       * 第3周周末结束 (R21 ➔ 进入第4周海滩合宿 R22)：**海滩周一 R22 无比赛（+0金）**！
         因此必须在第3周周日结束时直接留足 **120金**（减去周六补助），才能在第4周周六 (R27) 握有 120 金防踏空彩蛋笔记！
-    - 第6周周末 (R41-42)：下周固定3场比赛保底 +210 金，叠加周六补助后被动进账高达 210~320 金，按分段饱和递减计价。
+    - 闪堂电 (1007) 炒股心愿 (state_id=396)：实机固定于 W1/W2/W3/W5 周四 (ER=4/11/18/32) 选股（W4 海滩跳过、W6 ER=39 只结算不买股），
+      W2 股价最高达 200~260 金、W5 压轴档达 300~360 金，因此在 ER < 32 时抬升中段流动资金仓位与斜率，ER >= 32 自动解除。
+    - 第6周周末 (R41-42)：下周固定3场比赛保底 +210 金，叠加两轮独立商店 (store_id=14+23) 按 0.40/0.35/0.22 分段递减计价；
+      W1~W4 富余金币下界严格不低于 W6 对应区间，消除早周金币反不如末周值钱的跨周倒挂。
     """
-    if is_final_single_weekend or rem_gold <= 0:
+    if is_final_single_weekend:
         return 0.0
-    g = float(rem_gold)
+    g = max(0.0, float(rem_gold))
+    if g <= 0.0 and end_ps is None:
+        return 0.0
     gold_task = state.get("active_gold_task")
     exp_r_now = infer_exp_round(state)
     deadline_r = int((gold_task or {}).get("deadline_round", 31) or 31)
@@ -4547,6 +4729,8 @@ def calc_keep_gold_ev(rem_gold: float, state: dict, is_final_single_weekend: boo
         and gold_task.get("status") == 1
         and exp_r_now <= deadline_r
     ):
+        if g <= 0.0:
+            return 0.0
         target = float(gold_task.get("target", 650))
         # 固定于 R31(第5周周三)验收：仅扣减 R31 前必拿的周一比赛 +70 金 (R08/R15/R29，海滩 R22 无比赛) 与周六补助 (R06/13/20/27)
         passive_match = sum(70.0 for mr in (8, 15, 29) if exp_r_now < mr <= deadline_r)
@@ -4571,6 +4755,8 @@ def calc_keep_gold_ev(rem_gold: float, state: dict, is_final_single_weekend: boo
     arch = detect_lineup_archetype(state)
     arch_gold_mult = float(arch.get("keep_gold_mult", 1.0))
     if week_no >= 6:
+        if g <= 0.0:
+            return 0.0
         # 第 7 周（R43~R48）实机含 2 轮独立商店：前半 store_id=14 (R43~44) + 周三刷新毕业终店 store_id=23 (R45~48)；
         # 实机多局配对双店背包边际收益（统一锚定 1 EV = 0.5 终局 Rank 原始属性标尺）：
         # - 总 W7 金币 <= 510（R48 终动 120~150 金 + 两店高性价比 +/++ 大件 ~360 金，含 0.40~0.50 EV/金档）：边际 0.40 EV/金，
@@ -4590,65 +4776,109 @@ def calc_keep_gold_ev(rem_gold: float, state: dict, is_final_single_weekend: boo
         r3 = round(0.22 * m_w6, 2)
         return round(g1 * r1 + g2 * r2 + g3 * r3, 2)
     note_egg_done = is_note_egg_exhausted(state)
+    high_sat_printer = (sat_allow >= 80.0 and week_no >= 4)
+    # 低体入下周刚性药费挤出（仅在尚未消耗 #82 且非印钞机窗口、显式传入终态体力 end_ps 时生效）：
+    # 带着低体进下周（如 68 体 < 74+4）平日必买 1~2 瓶精力药(30~60金)，会直接挤占下周 120 金 #82 笔记底仓。
+    pot_reserve = 0.0
+    if (end_ps is not None) and (not note_egg_done) and (not high_sat_printer):
+        safe_floor_kg = (
+            int(safe_ps_floor)
+            if safe_ps_floor is not None
+            else int(get_upcoming_schedule_context(state).get("safe_ps_floor", 74) or 74)
+        )
+        ps_gap_kg = max(0, (safe_floor_kg + 4) - int(end_ps))
+        if ps_gap_kg > 0:
+            pot_reserve = min(60.0, round(ps_gap_kg * 2.5, 1))
+
+    # 闪堂电 (1007) 专属心愿炒股现金流保护（state_id=396 炒股气泡激活且仍有后续选股轮次 ER<32）：
+    # 4 局实机日志实锤选股回合固定在 ER=4/11/18/32（W2 最高档达 200~260 金，W5 压轴档达 300~360 金；ER=39 只结算不买股）。
+    is_shantang_stock = (
+        int(state.get("main_char_id") or 0) == 1007
+        and 396 in act_st
+        and exp_r_now < 32
+        and not high_sat_printer
+    )
+    if is_shantang_stock:
+        if week_no == 3:
+            need_120 = 0.0 if note_egg_done else max(0.0, 120.0 - sat_allow)
+            stock_cap = max(need_120 + 80.0, 280.0 - sat_allow)
+            mid_cap = stock_cap + 120.0
+            r0 = round(0.78 * arch_gold_mult, 2)
+            r1 = round(0.62 * arch_gold_mult, 2)
+            r2 = round(0.40 * arch_gold_mult, 2)
+            r3 = round(0.22 * arch_gold_mult, 2)
+        else:
+            passive_next = 70.0 + sat_allow
+            need_120 = 0.0 if note_egg_done else max(0.0, 120.0 - passive_next)
+            stock_base = 260.0 if week_no == 4 else 220.0
+            stock_cap = max(need_120 + 80.0, stock_base - sat_allow)
+            mid_cap = stock_cap + 120.0
+            r0 = round(0.85 * arch_gold_mult, 2)
+            r1 = round(0.62 * arch_gold_mult, 2)
+            r2 = round(0.40 * arch_gold_mult, 2)
+            r3 = round((0.24 if week_no <= 2 else 0.22) * arch_gold_mult, 2)
+        return _eval_keep_gold_pw4(g, need_120, stock_cap, mid_cap, r0, r1, r2, r3, pot_reserve=pot_reserve)
+
     if week_no == 3:
         if note_egg_done:
-            # 本局已出现/购入 #82 彩蛋笔记（无证据表明一局出现 2 次）：不再需要为它硬攒 120 金，仅保留海滩周买药/普通周转金的平滑估价
+            # 本局已出现/购入 #82 彩蛋笔记（无证据表明一局出现 2 次）：不再需要为它硬攒 120 金，仅保留海滩周买药/跨周消费平滑估价
             need_base = max(0.0, 60.0 - sat_allow)
             buf_cap = need_base + 80.0
-            g0 = min(g, need_base)
-            g1 = max(0.0, min(g, buf_cap) - need_base)
-            g2 = max(0.0, min(g, 220.0) - buf_cap)
-            g3 = max(0.0, g - max(220.0, buf_cap))
+            mid_cap = max(buf_cap + 80.0, 240.0)
             r0 = round(0.46 * arch_gold_mult, 2)
             r1 = round(0.34 * arch_gold_mult, 2)
-            r2 = round(0.24 * arch_gold_mult, 2)
-            r3 = round(0.14 * arch_gold_mult, 2)
-            return round(g0 * r0 + g1 * r1 + g2 * r2 + g3 * r3, 2)
+            r2 = round(0.26 * arch_gold_mult, 2)
+            r3 = round(0.18 * arch_gold_mult, 2)
+            return _eval_keep_gold_pw4(g, need_base, buf_cap, mid_cap, r0, r1, r2, r3)
         # 第3周周日(R21)特例：下周是第4周海滩合宿(R22)，周一无比赛(+0金)！必须直接带足 120 金出周日，下周六才有 120 金买彩蛋笔记
         need_120 = max(0.0, 120.0 - sat_allow)
-        buf_cap = need_120 + 60.0
-        g0 = min(g, need_120)
-        g1 = max(0.0, min(g, buf_cap) - need_120)
-        g2 = max(0.0, min(g, 240.0) - buf_cap)
-        g3 = max(0.0, g - max(240.0, buf_cap))
-        r0 = round(0.72 * arch_gold_mult, 2)
-        r1 = round(0.44 * arch_gold_mult, 2)
-        r2 = round(0.28 * arch_gold_mult, 2)
-        r3 = round(0.18 * arch_gold_mult, 2)
-        return round(g0 * r0 + g1 * r1 + g2 * r2 + g3 * r3, 2)
+        buf_cap = need_120 + 70.0
+        mid_cap = max(buf_cap + 80.0, 280.0)
+        r0 = round(0.76 * arch_gold_mult, 2)
+        r1 = round(0.46 * arch_gold_mult, 2)
+        r2 = round(0.32 * arch_gold_mult, 2)
+        r3 = round(0.22 * arch_gold_mult, 2)
+        return _eval_keep_gold_pw4(g, need_120, buf_cap, mid_cap, r0, r1, r2, r3, pot_reserve=pot_reserve)
     # 第1、2、4、5周：下周一均有比赛固定 +70 金！留 50 金即可在下周六凑满 120 金（50+70=120），50~120 金为平日买药/T0道具及连抽缓冲
     passive_next = 70.0 + sat_allow
     need_120 = 0.0 if note_egg_done else max(0.0, 120.0 - passive_next)  # 已出现笔记或有 80/110 金周六补助时无需凑 120 金！
-    buf_cap = (
-        (45.0 if (sat_allow >= 80.0 and week_no >= 4) else 90.0)
-        if note_egg_done
-        else (need_120 + (45.0 if (sat_allow >= 80.0 and week_no >= 4) else 70.0))
-    )
-    g0 = min(g, need_120)
-    g1 = max(0.0, min(g, buf_cap) - need_120)
-    g2 = max(0.0, min(g, 200.0) - buf_cap)
-    g3 = max(0.0, g - max(200.0, buf_cap))
-    if sat_allow >= 80.0 and week_no >= 4:
+    if high_sat_printer:
         # 已持有『每周六+80/+110金』印钞机且进入第4~5周：后续被动金币高达 370~600 金，严防继续打工屯钱导致 R48 爆仓作废
+        buf_cap = 45.0 if note_egg_done else (need_120 + 45.0)
+        mid_cap = max(200.0, buf_cap)
         r0 = round(0.50 * arch_gold_mult, 2)
         r1 = round(0.24 * arch_gold_mult, 2)
         r2 = round(0.12 * arch_gold_mult, 2)
         r3 = round(0.05 * arch_gold_mult, 2)
-        return round(g0 * r0 + g1 * r1 + g2 * r2 + g3 * r3, 2)
-    w_mult = 1.0 if week_no <= 4 else 0.88
-    # 第5周：>200 金的富余部分边际价值显著下降（实测第6周周末常攒 500+、R48 余 700+ 金花不完），g3 系数 0.18 ➔ 0.11（折后约 0.10/金）
-    g3_rate = 0.18 if week_no <= 4 else 0.11
-    m_eff = w_mult * arch_gold_mult
+        return _eval_keep_gold_pw4(g, need_120, buf_cap, mid_cap, r0, r1, r2, r3)
+    buf_cap = 90.0 if note_egg_done else (need_120 + 70.0)
+    if week_no <= 4:
+        if note_egg_done:
+            mid_cap = 200.0
+            r1 = round(0.42 * arch_gold_mult, 2)
+            r2 = round(0.28 * arch_gold_mult, 2)
+            r3 = round(0.19 * arch_gold_mult, 2)
+            return _eval_keep_gold_pw4(g, 0.0, buf_cap, mid_cap, r1, r1, r2, r3)
+        mid_cap = 220.0 if week_no <= 2 else 240.0
+        r2_base = 0.30 if week_no <= 2 else 0.31
+        g3_base = 0.28 if week_no <= 2 else 0.22
+        r0 = round(0.85 * arch_gold_mult, 2)
+        r1 = round(0.48 * arch_gold_mult, 2)
+        r2 = round(r2_base * arch_gold_mult, 2)
+        r3 = round(g3_base * arch_gold_mult, 2)
+        return _eval_keep_gold_pw4(g, need_120, buf_cap, mid_cap, r0, r1, r2, r3, pot_reserve=pot_reserve)
+    # 第5周（仅剩 W6 + W7 双店）：适当低于 W1~W4 以防过度打工，但保持与 W6 双店衔接
+    mid_cap = 220.0
     if note_egg_done:
-        r1 = round(0.42 * m_eff, 2)
-        r2 = round(0.28 * m_eff, 2)
-        r3 = round(g3_rate * m_eff, 2)
-        return round(g1 * r1 + g2 * r2 + g3 * r3, 2)
-    r0 = round(0.85 * m_eff, 2)
-    r1 = round(0.48 * m_eff, 2)
-    r2 = round(0.30 * m_eff, 2)
-    r3 = round(g3_rate * m_eff, 2)
-    return round(g0 * r0 + g1 * r1 + g2 * r2 + g3 * r3, 2)
+        r1 = round(0.38 * arch_gold_mult, 2)
+        r2 = round(0.26 * arch_gold_mult, 2)
+        r3 = round(0.14 * arch_gold_mult, 2)
+        return _eval_keep_gold_pw4(g, 0.0, buf_cap, mid_cap, r1, r1, r2, r3)
+    r0 = round(0.76 * arch_gold_mult, 2)
+    r1 = round(0.44 * arch_gold_mult, 2)
+    r2 = round(0.28 * arch_gold_mult, 2)
+    r3 = round(0.15 * arch_gold_mult, 2)
+    return _eval_keep_gold_pw4(g, need_120, buf_cap, mid_cap, r0, r1, r2, r3, pot_reserve=pot_reserve)
 
 
 def calc_sunday_blind_gasha_ev(
@@ -4712,7 +4942,11 @@ def calc_sunday_blind_gasha_ev(
 
     pivot_ev = float(sunday_pivot["sunday_ev"]) if sunday_pivot else 0.0
     after_gasha_shop = sunday_pivot.get("after_gasha_shop", {}) if sunday_pivot else {}
-    keep_budget_ev = calc_keep_gold_ev(budget, state, is_final_single_weekend=False)
+    base_end_ps = sunday_pivot.get("base_end_ps") if sunday_pivot else None
+    piv_safe_floor = sunday_pivot.get("safe_ps_floor") if sunday_pivot else None
+    keep_budget_ev = calc_keep_gold_ev(
+        budget, state, is_final_single_weekend=False, end_ps=base_end_ps, safe_ps_floor=piv_safe_floor
+    )
 
     # 预计算每档可执行时的总 EV / 机台 EV / 终态余金，避免在 5^3 循环内重复算 calc_keep_gold_ev
     tier_eval = {}
@@ -4721,10 +4955,19 @@ def calc_sunday_blind_gasha_ev(
         if spec["cost"] <= budget:
             rem = budget - spec["cost"]
             st_rem = state_after_82 if spec["is_note"] else state
-            rem_keep_ev = calc_keep_gold_ev(rem, st_rem, is_final_single_weekend=False)
+            rem_keep_ev = calc_keep_gold_ev(
+                rem, st_rem, is_final_single_weekend=False, end_ps=base_end_ps, safe_ps_floor=piv_safe_floor
+            )
             extra_shop = after_gasha_shop.get(rem)
             if extra_shop:
-                after_shop_keep = calc_keep_gold_ev(rem - extra_shop["cost"], st_rem, is_final_single_weekend=False)
+                after_end_ps = extra_shop.get("end_ps", base_end_ps)
+                after_shop_keep = calc_keep_gold_ev(
+                    rem - extra_shop["cost"],
+                    st_rem,
+                    is_final_single_weekend=False,
+                    end_ps=after_end_ps,
+                    safe_ps_floor=piv_safe_floor,
+                )
                 shop_net = extra_shop["ev"] - (rem_keep_ev - after_shop_keep)
             else:
                 shop_net = 0.0
@@ -4906,10 +5149,18 @@ def _build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dic
     _kg_cache: dict[tuple, float] = {}
     _vps_single_cache: dict[tuple, float] = {}
 
-    def keep_gold_ev(rem_g: float, *, note_egg_bought: Optional[bool] = None) -> float:
+    _sched_safe_floor = int(sched_ctx.get("safe_ps_floor", 74) or 74)
+
+    def keep_gold_ev(
+        rem_g: float,
+        *,
+        note_egg_bought: Optional[bool] = None,
+        end_ps: Optional[int] = None,
+    ) -> float:
         nonlocal _state_note_bought_cache
         use_nb = bool(note_egg_bought is True and not is_note_egg_exhausted(state))
-        ck = (rem_g, use_nb)
+        ep_key = None if end_ps is None else int(end_ps)
+        ck = (rem_g, use_nb, ep_key)
         cached = _kg_cache.get(ck)
         if cached is not None:
             return cached
@@ -4917,9 +5168,21 @@ def _build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dic
             if _state_note_bought_cache is None:
                 _state_note_bought_cache = dict(state)
                 _state_note_bought_cache["note_egg_bought"] = True
-            val = calc_keep_gold_ev(rem_g, _state_note_bought_cache, is_final_single_weekend=is_final_single_weekend)
+            val = calc_keep_gold_ev(
+                rem_g,
+                _state_note_bought_cache,
+                is_final_single_weekend=is_final_single_weekend,
+                end_ps=ep_key,
+                safe_ps_floor=_sched_safe_floor,
+            )
         else:
-            val = calc_keep_gold_ev(rem_g, state, is_final_single_weekend=is_final_single_weekend)
+            val = calc_keep_gold_ev(
+                rem_g,
+                state,
+                is_final_single_weekend=is_final_single_weekend,
+                end_ps=ep_key,
+                safe_ps_floor=_sched_safe_floor,
+            )
         _kg_cache[ck] = val
         return val
 
@@ -5538,9 +5801,13 @@ def _build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dic
                 "items": [],
             }
 
-        base_v = _v_ps_dist(_shift_dist_val(base_dist), extra_w_gain=extra_w_gain, cap_override=cap)
+        base_dist_fin = _shift_dist_val(base_dist)
+        base_v = _v_ps_dist(base_dist_fin, extra_w_gain=extra_w_gain, cap_override=cap)
         end_gold_base = max(0, int(avail_gold)) + max(0, int(extra_gold_after or 0))
-        base_keep_ev = keep_gold_ev(end_gold_base, note_egg_bought=note_egg_bought)
+        base_keep_ev = sum(
+            pr * keep_gold_ev(end_gold_base, note_egg_bought=note_egg_bought, end_ps=p_k)
+            for p_k, pr in base_dist_fin.items()
+        )
 
         # 精确小背包 DFS：最大化全局目标 (ΔV_ps + stat_ev + KeepGold(rem_gold_end) - KeepGold(init_gold_end))
         # 商店药水通常 1~5 种、总库存极小，自然兼顾稳定药与 50% 赌狗药两点分布卷积，彻底消除顺序贪心次优
@@ -5575,8 +5842,14 @@ def _build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dic
             nonlocal best_key, best_state
             if idx >= n_pots:
                 if cost_acc > 0:
-                    v_now = _v_ps_dist(_shift_dist_val(cur_dist), extra_w_gain=extra_w_gain, cap_override=cap)
-                    gold_opp = base_keep_ev - keep_gold_ev(max(0, end_gold_base - cost_acc), note_egg_bought=note_egg_bought)
+                    cur_dist_fin = _shift_dist_val(cur_dist)
+                    v_now = _v_ps_dist(cur_dist_fin, extra_w_gain=extra_w_gain, cap_override=cap)
+                    rem_end_g = max(0, end_gold_base - cost_acc)
+                    cur_keep_ev = sum(
+                        pr * keep_gold_ev(rem_end_g, note_egg_bought=note_egg_bought, end_ps=p_k)
+                        for p_k, pr in cur_dist_fin.items()
+                    )
+                    gold_opp = base_keep_ev - cur_keep_ev
                     net_obj = round((v_now - base_v) + stat_acc - gold_opp, 2)
                     cand_key = (net_obj, -gamble_cnt, -cost_acc, -tot_cnt)
                     if net_obj > 0.5 and cand_key > best_key:
@@ -5928,6 +6201,10 @@ def _build_weekend_action_candidates(state: dict, strategy: dict, ctx: dict, sho
     wh_base = int(work_heavy.get("base_gold", 0) or max(110, work_heavy.get("total_gold", 140) - 30))
     wl_tips = int(work_light.get("tips_gold", 20) or 20)
     wh_tips = int(work_heavy.get("tips_gold", 30) or 30)
+    # 实机日志核销 (edu_weekend_activity_data.work_effect)：急招(status==4)时小费同样同步翻倍(30->60，实收 220+60=280 金)，
+    # 而客户端预估字段 tips_gold 仍报未翻倍基数 (20/30)，故急招有效分支按 2 倍小费计价。
+    wl_tips_urg = wl_tips * 2 if (wl_urgent and wl_tips <= 25) else wl_tips
+    wh_tips_urg = wh_tips * 2 if (wh_urgent and wh_tips <= 40) else wh_tips
 
     # 当日保底到手金币 = 面板基础工资(急招已翻倍) + 驻留队友每人固定 +10 金；随机小费与急招暴富期权计入直接 EV
     # 注意：打工驻留队友的 +10 金已计入 wl_today_gold/wh_today_gold，额外仅触发队友自身默契提升(sub_type=29, 约+4.0 EV/人)
@@ -5940,15 +6217,16 @@ def _build_weekend_action_candidates(state: dict, strategy: dict, ctx: dict, sho
     mate_stat_10_ev = round(mate_10_ev_stat + 1.0, 1)
     wl_today_gold = wl_base + wl_mates * 10
     wh_today_gold = wh_base + wh_mates * 10
-    wl_tip_ev = round(wl_tips * 0.6 * gold_keep_unit_ev + (8.0 if (wl_urgent and next_week_trains > 0) else 0.0), 1)
-    wh_tip_ev = round(wh_tips * 0.6 * gold_keep_unit_ev + (12.0 if (wh_urgent and next_week_trains > 0) else 0.0), 1)
+    wl_tip_ev = round(wl_tips_urg * 0.6 * gold_keep_unit_ev + (8.0 if (wl_urgent and next_week_trains > 0) else 0.0), 1)
+    wh_tip_ev = round(wh_tips_urg * 0.6 * gold_keep_unit_ev + (12.0 if (wh_urgent and next_week_trains > 0) else 0.0), 1)
 
     work_arch_add = arch_work_bonus if next_week_trains > 0 else 0.0
     wl_ev_direct = round(wl_mates * 4.0 + (0.0 if next_week_trains == 0 else 4.5) + wl_tip_ev + work_arch_add, 1)
 
     def _calc_wh_dir_ev(mates_cnt: int, is_urg: bool, extra_w_gain: int = 0, start_ps: int = ps, cap_override: Optional[int] = None) -> float:
         ps_ev_d = 0.0 if next_week_trains == 0 else v_ps_delta(start_ps, max(0, start_ps - 25), extra_w_gain=extra_w_gain, cap_override=cap_override)
-        t_ev = round(wh_tips * 0.6 * gold_keep_unit_ev + (12.0 if (is_urg and next_week_trains > 0) else 0.0), 1)
+        eff_tips = wh_tips_urg if is_urg else wh_tips
+        t_ev = round(eff_tips * 0.6 * gold_keep_unit_ev + (12.0 if (is_urg and next_week_trains > 0) else 0.0), 1)
         return round(mates_cnt * 4.0 + (0.0 if next_week_trains == 0 else 4.5) + t_ev + work_arch_add + ps_ev_d, 1)
 
     wh_ev_direct = _calc_wh_dir_ev(wh_mates, wh_urgent, extra_w_gain=0, start_ps=ps)
@@ -6110,7 +6388,11 @@ def _build_weekend_action_candidates(state: dict, strategy: dict, ctx: dict, sho
                 comb_cost = inv_rem["cost"] + pot_rem["cost"]
                 comb_ev = round(inv_rem["ev"] + pot_rem["ev"], 1)
                 if comb_cost > 0:
-                    after_map[rem_after_g] = {"cost": comb_cost, "ev": comb_ev}
+                    after_map[rem_after_g] = {
+                        "cost": comb_cost,
+                        "ev": comb_ev,
+                        "end_ps": min(cap_eff, int(pot_rem["final_ps"]) + regen_ps_bonus),
+                    }
 
         sun_wl_base = (sun_wl_after_work_ev if work_consumed else sun_wl_keep_ev) if next_week_trains > 0 else 0.0
         pot_l_piv = (
@@ -6128,7 +6410,11 @@ def _build_weekend_action_candidates(state: dict, strategy: dict, ctx: dict, sho
             )
         )
         rem_end = sun_morning_gold - inv_p["cost"] - pot_l_piv["cost"] + sun_work_gold
-        sunday_ev = round(inv_p["ev"] + pot_l_piv["ev"] + sun_wl_base + keep_gold_ev(rem_end, note_egg_bought=note_egg_bought), 1)
+        end_ps_l_piv = min(cap_eff, int(pot_l_piv["final_ps"]) + regen_ps_bonus)
+        sunday_ev = round(
+            inv_p["ev"] + pot_l_piv["ev"] + sun_wl_base + keep_gold_ev(rem_end, note_egg_bought=note_egg_bought, end_ps=end_ps_l_piv),
+            1,
+        )
 
         # 第 1 周商店 (store_id=8) 跨周日不刷新：周日打完轻打工拿到钱后，下周一仍可买走当周高优商店道具与药水
         if store_persists_after_sun and (not inv_already_bought or not pot_already_bought):
@@ -6148,11 +6434,16 @@ def _build_weekend_action_candidates(state: dict, strategy: dict, ctx: dict, sho
                 )
             )
             if inv_post_l["cost"] + pot_post_l["cost"] > 0:
+                end_ps_post_l = min(cap_eff, int(pot_post_l["final_ps"]) + regen_ps_bonus)
                 ev_post_l = round(
                     inv_post_l["ev"]
                     + pot_post_l["ev"]
                     + sun_wl_base
-                    + keep_gold_ev(bud_post_l - inv_post_l["cost"] - pot_post_l["cost"], note_egg_bought=note_egg_bought),
+                    + keep_gold_ev(
+                        bud_post_l - inv_post_l["cost"] - pot_post_l["cost"],
+                        note_egg_bought=note_egg_bought,
+                        end_ps=end_ps_post_l,
+                    ),
                     1,
                 )
                 if ev_post_l > sunday_ev:
@@ -6184,8 +6475,12 @@ def _build_weekend_action_candidates(state: dict, strategy: dict, ctx: dict, sho
             )
             rem_h_pre = sun_morning_gold - inv_h_pre["cost"] - pot_h_pre["cost"] + sun_wh_keep_gold
             wh_dir_pre = _calc_wh_dir_ev(0, True, extra_w_gain=tot_w_pre, start_ps=ps_sun_eff, cap_override=cap_eff)
+            end_ps_h_pre = min(
+                cap_eff,
+                (max(0, ps_sun_eff - 25) if pot_already_bought else int(pot_h_pre["final_ps"])) + regen_ps_bonus,
+            )
             ev_h_piv = round(
-                inv_h_pre["ev"] + wh_dir_pre + pot_h_pre["ev"] + keep_gold_ev(rem_h_pre, note_egg_bought=note_egg_bought),
+                inv_h_pre["ev"] + wh_dir_pre + pot_h_pre["ev"] + keep_gold_ev(rem_h_pre, note_egg_bought=note_egg_bought, end_ps=end_ps_h_pre),
                 1,
             )
             # 仅第 1 周商店跨周日不刷新，允许先重打工扣 25 体领工资、下周一再买药
@@ -6208,8 +6503,12 @@ def _build_weekend_action_candidates(state: dict, strategy: dict, ctx: dict, sho
                 )
                 wh_dir_post = _calc_wh_dir_ev(0, True, extra_w_gain=tot_w_post, start_ps=ps_sun_eff, cap_override=cap_eff)
                 rem_post_h = bud_post_h - inv_post_h["cost"] - pot_post_h["cost"]
+                end_ps_post_h = min(
+                    cap_eff,
+                    (max(0, ps_sun_eff - 25) if pot_already_bought else int(pot_post_h["final_ps"])) + regen_ps_bonus,
+                )
                 ev_h_post = round(
-                    inv_post_h["ev"] + wh_dir_post + pot_post_h["ev"] + keep_gold_ev(rem_post_h, note_egg_bought=note_egg_bought),
+                    inv_post_h["ev"] + wh_dir_post + pot_post_h["ev"] + keep_gold_ev(rem_post_h, note_egg_bought=note_egg_bought, end_ps=end_ps_post_h),
                     1,
                 )
                 if ev_h_post > ev_h_piv:
@@ -6217,7 +6516,13 @@ def _build_weekend_action_candidates(state: dict, strategy: dict, ctx: dict, sho
             if ev_h_piv > sunday_ev:
                 sunday_ev = ev_h_piv
 
-        res_piv = {"sunday_ev": sunday_ev, "inv": inv_p, "after_gasha_shop": after_map}
+        res_piv = {
+            "sunday_ev": sunday_ev,
+            "inv": inv_p,
+            "after_gasha_shop": after_map,
+            "base_end_ps": min(cap_eff, ps_sun_eff + regen_ps_bonus),
+            "safe_ps_floor": int(sched_ctx.get("safe_ps_floor", 74) or 74),
+        }
         _piv_cache[piv_ck] = res_piv
         return res_piv
 
@@ -6474,12 +6779,13 @@ def _solve_weekend_dp_routes(
                 cap_override=cap_after_sat,
             )
             rem_g_t = gold_sun - inv_t["cost"] - pot_t["cost"]
+            end_ps_t = min(cap_after_sat, int(pot_t["final_ps"]) + max(0, int(regen_ps_bonus or 0)))
             train_shop_and_keep = (
                 sat_ev_delta_train
                 + train_ps_ev
                 + inv_t["ev"]
                 + pot_t["ev"]
-                + keep_gold_ev(rem_g_t, note_egg_bought=note_egg_bought)
+                + keep_gold_ev(rem_g_t, note_egg_bought=note_egg_bought, end_ps=end_ps_t)
             )
             sun_train_tiers = [
                 (p_k, raw_ev_k + train_shop_and_keep)
@@ -6512,12 +6818,14 @@ def _solve_weekend_dp_routes(
                 out_ev_p = v_ps_delta(
                     ps_sun, min(cap_after_sat, ps_sun + out_gain_p), extra_w_gain=tot_w_t, cap_override=cap_after_sat
                 ) + (out_base_stat_ev if sun_out_spec_avail else 0.0)
-                best_park_p = out_ev_p if (sun_out_spec_avail and out_ev_p >= rest_ev_p) else rest_ev_p
+                use_out_p = bool(sun_out_spec_avail and out_ev_p >= rest_ev_p)
+                best_park_p = out_ev_p if use_out_p else rest_ev_p
+                park_end_ps = min(cap_after_sat, ps_sun + (out_gain_p if use_out_p else rest_gain_p))
                 park_tot = (
                     sat_ev_delta_train
                     + inv_t["ev"]
                     + best_park_p
-                    + keep_gold_ev(gold_sun - inv_t["cost"], note_egg_bought=note_egg_bought)
+                    + keep_gold_ev(gold_sun - inv_t["cost"], note_egg_bought=note_egg_bought, end_ps=park_end_ps)
                 )
                 if park_tot > non_train_pivot:
                     non_train_pivot = park_tot
@@ -6546,7 +6854,11 @@ def _solve_weekend_dp_routes(
                         + sun_mg_ev_p
                         + inv_mg_p["ev"]
                         + pot_mg_p["ev"]
-                        + keep_gold_ev(rem_after_mg_p - inv_mg_p["cost"] - pot_mg_p["cost"], note_egg_bought=note_egg_bought)
+                        + keep_gold_ev(
+                            rem_after_mg_p - inv_mg_p["cost"] - pot_mg_p["cost"],
+                            note_egg_bought=note_egg_bought,
+                            end_ps=min(cap_after_sat, int(pot_mg_p["final_ps"]) + max(0, int(regen_ps_bonus or 0))),
+                        )
                     )
                     if mg_tot > non_train_pivot:
                         non_train_pivot = mg_tot
@@ -6616,7 +6928,11 @@ def _solve_weekend_dp_routes(
                         + tev
                         + inv_g["ev"]
                         + pot_g["ev"]
-                        + keep_gold_ev(rem_after_c - inv_g["cost"] - pot_g["cost"], note_egg_bought=note_ovr_tk)
+                        + keep_gold_ev(
+                            rem_after_c - inv_g["cost"] - pot_g["cost"],
+                            note_egg_bought=note_ovr_tk,
+                            end_ps=min(cap_after_sat, int(pot_g["final_ps"]) + max(0, int(regen_ps_bonus or 0))),
+                        )
                     )
                 else:
                     tier_tot_cache[tk] = -1e9
@@ -6693,8 +7009,9 @@ def _solve_weekend_dp_routes(
                 note_egg_bought=note_egg_bought,
             )
             rem_gold_l = gold_for_pot_sw - pot_sw_l["cost"] + sun_wl_keep_gold
+            end_ps_sw_l = min(cap_eff, int(pot_sw_l["final_ps"]) + max(0, int(regen_ps_bonus or 0)))
             ev_sw_l = round(
-                sat_ev + inv_sw["ev"] + sun_wl_keep_ev + pot_sw_l["ev"] + keep_gold_ev(rem_gold_l, note_egg_bought=note_egg_bought),
+                sat_ev + inv_sw["ev"] + sun_wl_keep_ev + pot_sw_l["ev"] + keep_gold_ev(rem_gold_l, note_egg_bought=note_egg_bought, end_ps=end_ps_sw_l),
                 1,
             )
             shop_l_parts = [x for x in (inv_sw["str"], pot_sw_l["str"]) if x]
@@ -6714,8 +7031,9 @@ def _solve_weekend_dp_routes(
                     note_egg_bought=note_egg_bought,
                 )
                 rem_post_l = bud_post_l - inv_post_l["cost"] - pot_post_l["cost"]
+                end_ps_post_l2 = min(cap_eff, int(pot_post_l["final_ps"]) + max(0, int(regen_ps_bonus or 0)))
                 ev_post_l = round(
-                    sat_ev + inv_post_l["ev"] + sun_wl_keep_ev + pot_post_l["ev"] + keep_gold_ev(rem_post_l, note_egg_bought=note_egg_bought),
+                    sat_ev + inv_post_l["ev"] + sun_wl_keep_ev + pot_post_l["ev"] + keep_gold_ev(rem_post_l, note_egg_bought=note_egg_bought, end_ps=end_ps_post_l2),
                     1,
                 )
                 if ev_post_l > ev_sw_l + 0.1:
@@ -6769,8 +7087,9 @@ def _solve_weekend_dp_routes(
                         )
                         rem_gold_h = gold_for_pot_h - pot_sw_h["cost"] + sun_wh_keep_gold
                         sun_wh_dir_ev = _calc_wh_dir_ev(0, True, extra_w_gain=tot_w_sw_h, start_ps=ps_sun_start, cap_override=cap_eff)
+                        end_ps_sw_h = min(cap_eff, int(pot_sw_h["final_ps"]) + max(0, int(regen_ps_bonus or 0)))
                         best_ev_h = round(
-                            sat_ev + inv_sw_h["ev"] + sun_wh_dir_ev + pot_sw_h["ev"] + keep_gold_ev(rem_gold_h, note_egg_bought=note_egg_bought),
+                            sat_ev + inv_sw_h["ev"] + sun_wh_dir_ev + pot_sw_h["ev"] + keep_gold_ev(rem_gold_h, note_egg_bought=note_egg_bought, end_ps=end_ps_sw_h),
                             1,
                         )
                         shop_h_parts = [x for x in (inv_sw_h["str"], pot_sw_h["str"]) if x]
@@ -6791,8 +7110,9 @@ def _solve_weekend_dp_routes(
                             )
                             rem_post_h = bud_post_h - inv_post_h["cost"] - pot_post_h["cost"]
                             sun_wh_dir_post = _calc_wh_dir_ev(0, True, extra_w_gain=tot_w_post_h, start_ps=ps_sun_start, cap_override=cap_eff)
+                            end_ps_post_h2 = min(cap_eff, int(pot_post_h["final_ps"]) + max(0, int(regen_ps_bonus or 0)))
                             ev_post_h = round(
-                                sat_ev + inv_post_h["ev"] + sun_wh_dir_post + pot_post_h["ev"] + keep_gold_ev(rem_post_h, note_egg_bought=note_egg_bought),
+                                sat_ev + inv_post_h["ev"] + sun_wh_dir_post + pot_post_h["ev"] + keep_gold_ev(rem_post_h, note_egg_bought=note_egg_bought, end_ps=end_ps_post_h2),
                                 1,
                             )
                             if ev_post_h > best_ev_h + 0.1:
@@ -6811,8 +7131,9 @@ def _solve_weekend_dp_routes(
                         tot_w_ap = base_w_gain + inv_after_pot["w_gain"]
                         sun_wh_dir_ap = _calc_wh_dir_ev(0, True, extra_w_gain=tot_w_ap, start_ps=ps_boosted, cap_override=cap_eff)
                         rem_ap = gold_after_pot + sun_wh_keep_gold - inv_after_pot["cost"]
+                        end_ps_ap = min(cap_eff, max(0, ps_boosted - 25) + max(0, int(regen_ps_bonus or 0)))
                         ev_ap = round(
-                            sat_ev + pot_pre_wh["ev"] + inv_after_pot["ev"] + sun_wh_dir_ap + keep_gold_ev(rem_ap, note_egg_bought=note_egg_bought),
+                            sat_ev + pot_pre_wh["ev"] + inv_after_pot["ev"] + sun_wh_dir_ap + keep_gold_ev(rem_ap, note_egg_bought=note_egg_bought, end_ps=end_ps_ap),
                             1,
                         )
                         if ev_ap > best_ev_h:
@@ -6930,11 +7251,13 @@ def _solve_weekend_dp_routes(
                 if out_spec_active and (ps_after_sat + 30 >= sched_ctx["safe_ps_floor"]) and out_ev >= rest_ev:
                     sun_act_str = sun_out_no_mate_short
                     sun_r_ev = out_ev
+                    end_ps_a2 = min(g_cap_sat, ps_after_sat + out_gain)
                 else:
                     sun_act_str = "🧺外出野餐(+70体)"
                     sun_r_ev = rest_ev
+                    end_ps_a2 = min(g_cap_sat, ps_after_sat + rest_gain)
                 rem_g_a2 = gold_after_sat - inv_a2["cost"]
-                ev_a2 = round(g_cand["ev"] + inv_a2["ev"] + sun_r_ev + keep_gold_ev(rem_g_a2, note_egg_bought=note_ovr_a), 1)
+                ev_a2 = round(g_cand["ev"] + inv_a2["ev"] + sun_r_ev + keep_gold_ev(rem_g_a2, note_egg_bought=note_ovr_a, end_ps=end_ps_a2), 1)
                 inv_pre_a2 = f"🛒{inv_a2['str']} + " if inv_a2["str"] else ""
                 routes.append({
                     "key": f"sat_gasha_{g_cand['idx']}_sun_rest",
@@ -7001,8 +7324,9 @@ def _solve_weekend_dp_routes(
                         cap_override=g_cap_sat, regen_ps_bonus=g_regen_sat, note_egg_bought=note_ovr_a,
                     )
                     rem_g_a4 = rem_after_sun_mg - inv_a4["cost"] - pot_a4["cost"]
+                    end_ps_a4 = min(g_cap_sat, int(pot_a4["final_ps"]) + g_regen_sat)
                     ev_a4 = round(
-                        g_cand["ev"] + sun_mg_ev_a4 + inv_a4["ev"] + pot_a4["ev"] + keep_gold_ev(rem_g_a4, note_egg_bought=note_ovr_a),
+                        g_cand["ev"] + sun_mg_ev_a4 + inv_a4["ev"] + pot_a4["ev"] + keep_gold_ev(rem_g_a4, note_egg_bought=note_ovr_a, end_ps=end_ps_a4),
                         1,
                     )
                     shop_a4_parts = [x for x in (inv_a4["str"], pot_a4["str"]) if x]
@@ -7092,11 +7416,13 @@ def _solve_weekend_dp_routes(
                 if out_spec_active and (ps + 30 >= sched_ctx["safe_ps_floor"]) and out_ev_c3 >= rest_ev_c3:
                     sun_act_c3 = sun_out_no_mate_short
                     sun_ev_c3 = out_ev_c3
+                    end_ps_c3 = min(ps_cap, ps + out_gain_c3)
                 else:
                     sun_act_c3 = "🧺外出野餐(+70体)"
                     sun_ev_c3 = rest_ev_c3
+                    end_ps_c3 = min(ps_cap, ps + rest_gain_c3)
                 rem_g_c3 = gold_after_mg - inv_c3["cost"]
-                ev_c3 = round(m_cand["ev"] + inv_c3["ev"] + sun_ev_c3 + keep_gold_ev(rem_g_c3), 1)
+                ev_c3 = round(m_cand["ev"] + inv_c3["ev"] + sun_ev_c3 + keep_gold_ev(rem_g_c3, end_ps=end_ps_c3), 1)
                 inv_pre_c3 = f"🛒{inv_c3['str']} + " if inv_c3["str"] else ""
                 routes.append({
                     "key": f"sat_mg_{m_cand['idx']}_sun_rest",
@@ -7210,7 +7536,7 @@ def _solve_weekend_dp_routes(
                         if w_mode == "heavy" else w_dir_ev_base
                     )
                     ev_b3 = round(
-                        w_dir_ev_b3 + sun_mg_ev_b3 + inv_b3["ev"] + pot_b3["ev"] + keep_gold_ev(rem_g_b3),
+                        w_dir_ev_b3 + sun_mg_ev_b3 + inv_b3["ev"] + pot_b3["ev"] + keep_gold_ev(rem_g_b3, end_ps=pot_b3["final_ps"]),
                         1,
                     )
                     shop_b3_parts = [x for x in (inv_b3["str"], pot_b3["str"]) if x]
@@ -7237,11 +7563,13 @@ def _solve_weekend_dp_routes(
                 if out_spec_active and (ps_after_w + 30 >= sched_ctx["safe_ps_floor"]) and sun_out_ev >= sun_rest_ev:
                     sun_act_b2 = sun_out_no_mate_short
                     sun_r_ev_b2 = sun_out_ev
+                    end_ps_b2 = min(ps_cap, ps_after_w + sun_out_gain)
                 else:
                     sun_act_b2 = "🧺外出野餐(+70体)"
                     sun_r_ev_b2 = sun_rest_ev
+                    end_ps_b2 = min(ps_cap, ps_after_w + sun_rest_gain)
                 rem_g_b2 = gold_after_w - inv_b2["cost"]
-                ev_b2 = round(w_dir_ev_b2 + inv_b2["ev"] + sun_r_ev_b2 + keep_gold_ev(rem_g_b2), 1)
+                ev_b2 = round(w_dir_ev_b2 + inv_b2["ev"] + sun_r_ev_b2 + keep_gold_ev(rem_g_b2, end_ps=end_ps_b2), 1)
                 inv_pre_b2 = f"🛒{inv_b2['str']} + " if inv_b2["str"] else ""
                 routes.append({
                     "key": f"sat_work_{w_mode}_sun_rest",
@@ -7350,7 +7678,7 @@ def _solve_weekend_dp_routes(
                         pot_d3 = plan_shop_potions(ps_after_r, rem_after_mg_d3 - inv_d3["cost"], extra_w_gain=inv_d3["w_gain"], cap_override=ps_cap_sat)
                         rem_g_d3 = rem_after_mg_d3 - inv_d3["cost"] - pot_d3["cost"]
                         ev_d3 = round(
-                            sat_r_ev + sun_mg_ev_d3 + inv_d3["ev"] + pot_d3["ev"] + keep_gold_ev(rem_g_d3),
+                            sat_r_ev + sun_mg_ev_d3 + inv_d3["ev"] + pot_d3["ev"] + keep_gold_ev(rem_g_d3, end_ps=pot_d3["final_ps"]),
                             1,
                         )
                         shop_d3_parts = [x for x in (inv_d3["str"], pot_d3["str"]) if x]
@@ -7404,7 +7732,8 @@ def _solve_weekend_dp_routes(
                 sat_base_non_ps = float(t_item.get("non_ps_score", t_item["score"]))
                 sat_t_ev = round(sat_base_non_ps + sat_ps_ev, 1)
                 ps_lbl_t = f"+{ps_delta}体" if ps_delta > 0 else f"{ps_delta}体"
-                sat_t_str = f"🏋️加训【{t_item['name']}】({ps_lbl_t})"
+                fail_lbl_sat = f"·⚠️{t_fail_sat}%失败" if t_fail_sat > 0 else ""
+                sat_t_str = f"🏋️加训【{t_item['name']}】({ps_lbl_t}{fail_lbl_sat})"
                 sat_fam_key = f"sat_train_{t_idx}"
                 sat_pre_counts: Optional[dict[int, int]] = None
 
@@ -7540,7 +7869,7 @@ def _solve_weekend_dp_routes(
                             + sun_mg_ev_e3
                             + inv_e3["ev"]
                             + pot_e3["ev"]
-                            + keep_gold_ev(rem_g_e3),
+                            + keep_gold_ev(rem_g_e3, end_ps=pot_e3["final_ps"]),
                             1,
                         )
                         shop_e3_parts = [x for x in (inv_e3["str"], pot_e3["str"]) if x]
@@ -7569,12 +7898,14 @@ def _solve_weekend_dp_routes(
                     if out_spec_active and (ps_after_t + 30 >= sched_ctx["safe_ps_floor"]) and out_ev_e4 >= rest_ev_e4:
                         sun_act_e4 = sun_out_no_mate_short
                         sun_ev_e4 = out_ev_e4
+                        end_ps_e4 = min(ps_cap, ps_after_t + out_gain_e4)
                     else:
                         sun_act_e4 = "🧺外出野餐(+70体)"
                         sun_ev_e4 = rest_ev_e4
+                        end_ps_e4 = min(ps_cap, ps_after_t + rest_gain_e4)
                     rem_g_e4 = gold_after_t - inv_e4["cost"]
                     ev_e4 = round(
-                        sat_t_ev + inv_e4["ev"] + sun_ev_e4 + keep_gold_ev(rem_g_e4),
+                        sat_t_ev + inv_e4["ev"] + sun_ev_e4 + keep_gold_ev(rem_g_e4, end_ps=end_ps_e4),
                         1,
                     )
                     inv_pre_e4 = f"🛒{inv_e4['str']} + " if inv_e4["str"] else ""
@@ -7741,8 +8072,9 @@ def _solve_weekend_dp_routes(
                 rem_shop_g = shop_bud_g - inv_g["cost"] - pot_s["cost"]
                 stat_s = plan_final_shop_stats(rem_shop_g)
                 left_g = rem_shop_g - stat_s["cost"] + g_inst_g
+                end_ps_g = max(0, min(g_cap_s, int(pot_s["final_ps"]) + g_regen_s))
                 tot_ev = round(
-                    g_item["ev"] + inv_g["ev"] + pot_s["ev"] + stat_s["ev"] + keep_gold_ev(left_g, note_egg_bought=note_ovr_sun),
+                    g_item["ev"] + inv_g["ev"] + pot_s["ev"] + stat_s["ev"] + keep_gold_ev(left_g, note_egg_bought=note_ovr_sun, end_ps=end_ps_g),
                     1,
                 )
                 shop_pre = " + ".join(x for x in (inv_g["str"], pot_s["str"], stat_s["str"]) if x)
@@ -7765,8 +8097,9 @@ def _solve_weekend_dp_routes(
                         note_egg_bought=note_ovr_sun,
                     )
                     left_gp = bud_g_post - inv_g_post["cost"] - pot_g_post["cost"]
+                    end_ps_gp = max(0, min(g_cap_s, int(pot_g_post["final_ps"]) + g_regen_s))
                     ev_gp = round(
-                        g_item["ev"] + inv_g_post["ev"] + pot_g_post["ev"] + keep_gold_ev(left_gp, note_egg_bought=note_ovr_sun),
+                        g_item["ev"] + inv_g_post["ev"] + pot_g_post["ev"] + keep_gold_ev(left_gp, note_egg_bought=note_ovr_sun, end_ps=end_ps_gp),
                         1,
                     )
                     if ev_gp > tot_ev + 0.1:
@@ -7792,7 +8125,7 @@ def _solve_weekend_dp_routes(
                 stat_m = plan_final_shop_stats(left_g_m)
                 left_g_m -= stat_m["cost"]
                 tot_ev_m = round(
-                    mg_item["ev"] + inv_m["ev"] + pot_m["ev"] + stat_m["ev"] + keep_gold_ev(left_g_m),
+                    mg_item["ev"] + inv_m["ev"] + pot_m["ev"] + stat_m["ev"] + keep_gold_ev(left_g_m, end_ps=pot_m["final_ps"]),
                     1,
                 )
                 shop_pre_m = " + ".join(x for x in (inv_m["str"], pot_m["str"], stat_m["str"]) if x)
@@ -7815,7 +8148,7 @@ def _solve_weekend_dp_routes(
             stat_w = plan_final_shop_stats(gold - inv_w["cost"] - pot_w["cost"])
             left_g_w -= stat_w["cost"]
             ev_w = round(
-                inv_w["ev"] + wl_ev_direct + pot_w["ev"] + stat_w["ev"] + keep_gold_ev(left_g_w),
+                inv_w["ev"] + wl_ev_direct + pot_w["ev"] + stat_w["ev"] + keep_gold_ev(left_g_w, end_ps=pot_w["final_ps"]),
                 1,
             )
             shop_pre_w = " + ".join(x for x in (inv_w["str"], pot_w["str"], stat_w["str"]) if x)
@@ -7828,7 +8161,7 @@ def _solve_weekend_dp_routes(
                 pot_w_post = plan_shop_potions(ps, bud_w_post - inv_w_post["cost"], extra_w_gain=inv_w_post["w_gain"])
                 left_w_post = bud_w_post - inv_w_post["cost"] - pot_w_post["cost"]
                 ev_w_post = round(
-                    inv_w_post["ev"] + wl_ev_direct + pot_w_post["ev"] + keep_gold_ev(left_w_post),
+                    inv_w_post["ev"] + wl_ev_direct + pot_w_post["ev"] + keep_gold_ev(left_w_post, end_ps=pot_w_post["final_ps"]),
                     1,
                 )
                 if ev_w_post > ev_w + 0.1:
@@ -7865,7 +8198,7 @@ def _solve_weekend_dp_routes(
                 stat_wh = plan_final_shop_stats(gold - inv_wh["cost"] - pot_wh["cost"])
                 left_g_wh -= stat_wh["cost"]
                 best_ev_wh = round(
-                    inv_wh["ev"] + wh_dir_ev_sun + pot_wh["ev"] + stat_wh["ev"] + keep_gold_ev(left_g_wh),
+                    inv_wh["ev"] + wh_dir_ev_sun + pot_wh["ev"] + stat_wh["ev"] + keep_gold_ev(left_g_wh, end_ps=fin_ps_wh),
                     1,
                 )
                 shop_pre_wh = " + ".join(x for x in (inv_wh["str"], pot_wh["str"], stat_wh["str"]) if x)
@@ -7883,7 +8216,7 @@ def _solve_weekend_dp_routes(
                     left_wh_post = bud_wh_post - inv_wh_post["cost"] - pot_wh_post["cost"]
                     wh_dir_ev_post = _calc_wh_dir_ev(wh_mates, wh_urgent, extra_w_gain=w_wh_post, start_ps=ps)
                     ev_wh_post = round(
-                        inv_wh_post["ev"] + wh_dir_ev_post + pot_wh_post["ev"] + keep_gold_ev(left_wh_post),
+                        inv_wh_post["ev"] + wh_dir_ev_post + pot_wh_post["ev"] + keep_gold_ev(left_wh_post, end_ps=fin_ps_wh_post),
                         1,
                     )
                     if best_ev_wh is None or ev_wh_post > best_ev_wh + 0.1:
@@ -7910,7 +8243,12 @@ def _solve_weekend_dp_routes(
             rest_gain = min(70 + rest_mates * 20, max(0, ps_cap_sun - ps))
             rest_ps_ev = v_ps_delta(ps, min(ps_cap_sun, ps + rest_gain), extra_w_gain=w_r, cap_override=ps_cap_sun)
             ev_rest = round(
-                inv_r["ev"] + rest_ps_ev + rest_mates * rest_mate_bond_ev - weekend_rest_opp_pen - no_work_broke_pen + keep_gold_ev(gold - inv_r["cost"]),
+                inv_r["ev"]
+                + rest_ps_ev
+                + rest_mates * rest_mate_bond_ev
+                - weekend_rest_opp_pen
+                - no_work_broke_pen
+                + keep_gold_ev(gold - inv_r["cost"], end_ps=min(ps_cap_sun, ps + rest_gain)),
                 1,
             )
             inv_pre_r = f"🛒{inv_r['str']} + " if inv_r["str"] else ""
@@ -7930,7 +8268,13 @@ def _solve_weekend_dp_routes(
             # 划船特活同样为 0 金收入，不再豁免 no_work_broke_pen，杜绝低金低体时双标反杀外出野餐
             out_broke_pen = no_work_broke_pen
             ev_out = round(
-                inv_o["ev"] + out_ps_ev + out_base_stat_ev + out_mates * mate_stat_10_ev + stat_o["ev"] + keep_gold_ev(rem_g_o) - out_broke_pen,
+                inv_o["ev"]
+                + out_ps_ev
+                + out_base_stat_ev
+                + out_mates * mate_stat_10_ev
+                + stat_o["ev"]
+                + keep_gold_ev(rem_g_o, end_ps=min(ps_cap, ps + out_gain))
+                - out_broke_pen,
                 1,
             )
             shop_pre_o = " + ".join(x for x in (inv_o["str"], stat_o["str"]) if x)
@@ -7953,8 +8297,9 @@ def _solve_weekend_dp_routes(
                     ps_delta = int(t_cmd_f.get("ps", 0))
                     t_fail_f = int(t_cmd_f.get("fail_rate", 0) or 0)
                     ps_lbl_t = f"+{ps_delta}体" if ps_delta > 0 else f"{ps_delta}体"
+                    fail_lbl_f = f"·⚠️{t_fail_f}%失败" if t_fail_f > 0 else ""
                     tot_ev_t = round(float(t_item.get("non_ps_score", t_item["score"])) + stat_t_final["ev"], 1)
-                    compact_tf = f"{pot_txt_tf}🏋️加训【{t_item['name']}】({ps_lbl_t})"
+                    compact_tf = f"{pot_txt_tf}🏋️加训【{t_item['name']}】({ps_lbl_t}{fail_lbl_f})"
                     buys_tf = list(stat_t_final["items"])
                     # 毕业前最后一次加训若低体有失败率，显式尝试先喝买得起的 1~2 瓶稳药清零失败率
                     if t_fail_f > 0 and ps < 50 and gold > 0:
@@ -8021,7 +8366,7 @@ def _solve_weekend_dp_routes(
                         + t_ps_ev_sun
                         + inv_t_sun["ev"]
                         + pot_t_sun["ev"]
-                        + keep_gold_ev(rem_g_t_sun),
+                        + keep_gold_ev(rem_g_t_sun, end_ps=pot_t_sun["final_ps"]),
                         1,
                     )
                     best_pot_t_sun = pot_t_sun
@@ -8042,7 +8387,7 @@ def _solve_weekend_dp_routes(
                                 + t_ps_res
                                 + inv_after_res["ev"]
                                 + pot_rescue["ev"]
-                                + keep_gold_ev(gold - pot_rescue["cost"] - inv_after_res["cost"]),
+                                + keep_gold_ev(gold - pot_rescue["cost"] - inv_after_res["cost"], end_ps=pot_rescue["final_ps"]),
                                 1,
                             )
                             if ev_res > tot_ev_t:
@@ -8061,7 +8406,7 @@ def _solve_weekend_dp_routes(
                                     + v_ps_delta(ps, ps_res_fin, extra_w_gain=w_res)
                                     + res_sun["stat_ev"]
                                     + inv_after_res["ev"]
-                                    + keep_gold_ev(gold - res_sun["cost"] - inv_after_res["cost"]),
+                                    + keep_gold_ev(gold - res_sun["cost"] - inv_after_res["cost"], end_ps=ps_res_fin),
                                     1,
                                 )
                                 if ev_res > tot_ev_t:
@@ -8071,10 +8416,16 @@ def _solve_weekend_dp_routes(
                     shop_pre_t = " + ".join(x for x in (best_inv_t_sun["str"], best_pot_t_sun["str"]) if x)
                     pot_txt_t = f"🛒{shop_pre_t} + " if shop_pre_t else ""
                     ps_lbl_t = f"+{ps_delta}体" if ps_delta > 0 else f"{ps_delta}体"
+                    final_safe_gain_sun = sum(
+                        int(STORE_ITEM_CATALOG.get(it_p["id"], {}).get("ps", 0)) * int(it_p.get("count", 1))
+                        for it_p in (best_pot_t_sun.get("items") or [])
+                        if not STORE_ITEM_CATALOG.get(it_p["id"], {}).get("is_gamble", False)
+                    )
+                    fail_lbl_sun = f"·⚠️{t_fail_sun}%失败" if (t_fail_sun > 0 and ps + final_safe_gain_sun < 50) else ""
                     sun_options.append({
                         "act": (0, t_idx),
                         "total_ev": tot_ev_t,
-                        "compact": f"{pot_txt_t}🏋️周日加训【{t_item['name']}】({ps_lbl_t})",
+                        "compact": f"{pot_txt_t}🏋️周日加训【{t_item['name']}】({ps_lbl_t}{fail_lbl_sun})",
                         "shop_buys": list(best_inv_t_sun["items"]) + list(best_pot_t_sun["items"]),
                     })
 
@@ -8528,7 +8879,8 @@ def eval_equip_boost_shop_advice(
         "icon": "💿" if subcat == "equip_boost_ps" else "📘",
     }
     gold_reserve, _ = get_weekday_gold_reserve(state)
-    spendable_gold = gold - gold_reserve
+    pot_reserve, _ = calc_weekday_shop_potion_reserve(state, scored_cmds=scored_cmds)
+    spendable_gold = gold - gold_reserve - pot_reserve
     if spendable_gold < price or not has_crit_capable:
         return res
 
@@ -8539,12 +8891,28 @@ def eval_equip_boost_shop_advice(
             res["friday_trap"] = True
         return res
 
+    # 将面板原始属性增幅换算为统一 EV 标尺（锚定 1 EV = 0.5 终局 Rank），全周期统一校验金币机会成本
+    props_eb = state.get("props", {})
+    prop_max_eb = state.get("prop_max", {})
+    rem_tr_eb = get_remaining_trains(state)
+    avg_w1200 = sum(
+        calc_1200_marginal_weight(sid_k, props_eb, prop_max_eb, rem_tr_eb)
+        for sid_k in (101, 102, 103, 104, 105, 106)
+    ) / 6.0
+    if exp_r >= 43:
+        gold_opp = _calc_finals_weekday_buff_gold_opp(gold, price, state)
+    else:
+        gold_opp = round(calc_keep_gold_ev(gold, state) - calc_keep_gold_ev(max(0, gold - price), state), 1)
+
     if subcat == "equip_boost_ps":
         if ps >= 78 and (rainbow_cnt >= 1 or (gold_cnt >= 1 and panel_gain >= 36)):
             crit_pct = int(meta.get("crit_bonus_pct", 40) or 40)
             now_b = max(6, int(round(panel_gain * (crit_pct * 0.0065))))
-            est_ev = now_b + max(0, cov_trains - 1) * 8.0
-            if exp_r >= 43 and est_ev <= _calc_finals_weekday_buff_gold_opp(gold, price, state) + 2.0:
+            now_ev_raw = max(float(now_b), panel_gain * (crit_pct * 0.008))
+            est_raw = now_ev_raw + max(0, cov_trains - 1) * max(11.0, crit_pct * 0.38)
+            est_ev = est_raw * avg_w1200
+            min_margin = 2.0 if exp_r >= 43 else 0.0
+            if est_ev <= gold_opp + min_margin:
                 return res
             res["recommend"] = True
             if cov_trains < 3:
@@ -8554,8 +8922,11 @@ def eval_equip_boost_shop_advice(
         if crit_cnt >= 1:
             crit_pct = int(meta.get("crit_bonus_pct", 20) or 20)
             now_b = max(5, int(round(panel_gain * (crit_pct * 0.0065))))
-            est_ev = now_b + max(0, cov_trains - 1) * 5.0
-            if exp_r >= 43 and est_ev <= _calc_finals_weekday_buff_gold_opp(gold, price, state) + 2.0:
+            now_ev_raw = max(float(now_b), panel_gain * (crit_pct * 0.008))
+            est_raw = now_ev_raw + max(0, cov_trains - 1) * max(9.5, crit_pct * 0.45)
+            est_ev = est_raw * avg_w1200
+            min_margin = 2.0 if exp_r >= 43 else 0.0
+            if est_ev <= gold_opp + min_margin:
                 return res
             res["recommend"] = True
             res["now_boost"] = now_b
@@ -8786,7 +9157,9 @@ def format_weekday_shop_tip(state: dict, best_ev: float = None, strategy: dict =
 
         # 2. 望月/克拉丽丝精力被动门槛买药优先提醒 + 常规低体药水提醒（实机已证望月按训前精力判定，仅当回合已破线或真有失败风险时提示，绝不提前一回合误催）
         gold_reserve, reserve_reason = get_weekday_gold_reserve(state)
+        pot_reserve, _ = calc_weekday_shop_potion_reserve(state, scored_cmds=scored_cmds)
         spendable_gold = gold - gold_reserve
+        non_pot_spendable = gold - gold_reserve - pot_reserve
         ps_passive_info = calc_lineup_ps_passive_turn_ev(state, strategy)
         lineup_th = ps_passive_info["thresh"]
         th_lbl = ps_passive_info["label"]
@@ -8850,7 +9223,7 @@ def format_weekday_shop_tip(state: dict, best_ev: float = None, strategy: dict =
                 now_bonus = max(3, int(round(panel_gain * 0.05 * eff_mates_now * (1.25 if eff_mates_now >= 1.8 else 1.0)))) if eff_mates_now >= 1 else 0
                 est_ev = now_bonus * 1.15 + max(0, cov_trains - 1) * 11.5
                 finals_ok = (exp_r < 43) or (est_ev > _calc_finals_weekday_buff_gold_opp(gold, price, state) + 2.0)
-                if spendable_gold >= price and day_idx != 5 and finals_ok:
+                if non_pot_spendable >= price and day_idx != 5 and finals_ok:
                     if cov_trains >= 3 and (eff_mates_now >= 1 or gold >= 160):
                         now_s = f"，本训即+{now_bonus}属性" if now_bonus > 0 else ""
                         tips.append(f"🛒必买【🧧{meta['name']}({price}金)】(5天覆{cov_trains}训全队友表情+5%{now_s}/总约+{est_ev:.0f}EV)")
@@ -8996,7 +9369,9 @@ def format_weekday_hud_tips(state: dict, scored_cmds: list = None, include_shop:
             shop_alerts.append("🎁 商店有 0金免费道具")
 
         gold_reserve, reserve_reason = get_weekday_gold_reserve(state)
+        pot_reserve, _ = calc_weekday_shop_potion_reserve(state, scored_cmds=scored_cmds)
         spendable_gold = gold - gold_reserve
+        non_pot_spendable = gold - gold_reserve - pot_reserve
         ps_passive_info = calc_lineup_ps_passive_turn_ev(state)
         lineup_th = ps_passive_info["thresh"]
         passive_char = ps_passive_info["char_name"]
@@ -9057,7 +9432,7 @@ def format_weekday_hud_tips(state: dict, scored_cmds: list = None, include_shop:
                 now_b_h = max(3, int(round(panel_gain_h * 0.05 * eff_mates_now * (1.25 if eff_mates_now >= 1.8 else 1.0)))) if eff_mates_now >= 1 else 0
                 est_ev_h = now_b_h * 1.15 + max(0, cov_trains - 1) * 11.5
                 finals_ok_h = (exp_r < 43) or (est_ev_h > _calc_finals_weekday_buff_gold_opp(gold, price, state) + 2.0)
-                if spendable_gold >= price and day_idx != 5 and finals_ok_h:
+                if non_pot_spendable >= price and day_idx != 5 and finals_ok_h:
                     if cov_trains >= 3 and (eff_mates_now >= 1 or gold >= 160):
                         shop_alerts.append(f"🛒 必买【{meta['name']} {price}金】覆{cov_trains}训")
                     elif cov_trains >= 2 and (day_idx != 4 or has_sat) and eff_mates_now >= 1.8 and gold >= 150:
@@ -9166,7 +9541,9 @@ def extract_weekday_shop_badge(state: dict, scored_cmds: list = None) -> str:
 
     # 1. 望月/克拉丽丝精力被动门槛前置买药预警（实机已证按训前精力判定，仅当回合已真正破线时提示，绝不提前一回合误催；兼顾120金底仓）
     gold_reserve, _ = get_weekday_gold_reserve(state)
+    pot_reserve, _ = calc_weekday_shop_potion_reserve(state, scored_cmds=scored_cmds)
     spendable_gold = gold - gold_reserve
+    non_pot_spendable = gold - gold_reserve - pot_reserve
     ps_passive_info = calc_lineup_ps_passive_turn_ev(state)
     lineup_th = ps_passive_info["thresh"]
     passive_char = ps_passive_info["char_name"]
@@ -9225,7 +9602,7 @@ def extract_weekday_shop_badge(state: dict, scored_cmds: list = None) -> str:
             now_b_b = max(3, int(round(panel_gain_b * 0.05 * eff_mates_now * (1.25 if eff_mates_now >= 1.8 else 1.0)))) if eff_mates_now >= 1 else 0
             est_ev_b = now_b_b * 1.15 + max(0, cov_trains - 1) * 11.5
             finals_ok_b = (exp_r < 43) or (est_ev_b > _calc_finals_weekday_buff_gold_opp(gold, price, state) + 2.0)
-            if spendable_gold >= price and day_idx != 5 and finals_ok_b and (
+            if non_pot_spendable >= price and day_idx != 5 and finals_ok_b and (
                 (cov_trains >= 3 and (eff_mates_now >= 1 or gold >= 160))
                 or (cov_trains >= 2 and (day_idx != 4 or has_sat) and eff_mates_now >= 1.8 and gold >= 150)
             ):

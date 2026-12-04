@@ -832,6 +832,36 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
         self.assertIn("推荐买：刷店前买精力饮料×2(60金)", wd_store)
         self.assertNotIn("Buff", wd_store)
 
+        # 7) 0失败护盾下因保周六加训/蓄力推荐休息时，训练页顶栏不再误写「低体高危」
+        st_tr = lc.make_initial_state()
+        st_tr["round"] = 18
+        st_tr["round_type"] = 1
+        st_tr["exp_round"] = 26
+        st_tr["ps"] = 0
+        sc_sat = [
+            {"idx": 0, "name": "💤休息", "score": 137.5, "cmd": {"idx": 0, "fail_rate": 0}, "reasons": "本日0失败但明日周六加训低体高危"},
+            {"idx": 6, "name": "6号·意识", "score": 36.6, "cmd": {"idx": 6, "fail_rate": 0, "gains": {106: 19}}, "reasons": "周六加训低体风险-88", "hud_tags": ["周六险-88"]},
+            {"idx": 3, "name": "3号·防守", "score": 31.1, "cmd": {"idx": 3, "fail_rate": 0, "gains": {103: 30}}, "reasons": "周六加训低体风险-88", "hud_tags": ["周六险-88"]},
+        ]
+        _, tr_sat = hud_badges.build_badges_for_mode("ycjm02", st_tr, last_turn_scored=sc_sat)
+        self.assertIn("保周六加训：建议退回点休息", tr_sat)
+        self.assertNotIn("低体高危", tr_sat)
+
+        sc_save = [
+            {"idx": 0, "name": "💤休息", "score": 137.5, "cmd": {"idx": 0, "fail_rate": 0}, "reasons": "本日0失败但低体蓄力更赚"},
+            {"idx": 6, "name": "6号·意识", "score": 124.6, "cmd": {"idx": 6, "fail_rate": 0, "gains": {106: 19}}, "reasons": "回体+4", "hud_tags": []},
+        ]
+        _, tr_save = hud_badges.build_badges_for_mode("ycjm02", st_tr, last_turn_scored=sc_save)
+        self.assertIn("蓄力更赚：建议退回点休息", tr_save)
+        self.assertNotIn("低体高危", tr_save)
+
+        sc_fail = [
+            {"idx": 0, "name": "💤休息", "score": 112.0, "cmd": {"idx": 0, "fail_rate": 0}, "reasons": "低体安全蓄力防炸训练"},
+            {"idx": 3, "name": "3号·防守", "score": -10.0, "cmd": {"idx": 3, "fail_rate": 28, "gains": {103: 22}}, "reasons": "⚠️失败率28%", "hud_tags": []},
+        ]
+        _, tr_fail = hud_badges.build_badges_for_mode("ycjm02", st_tr, last_turn_scored=sc_fail)
+        self.assertIn("低体高危：建议退回点休息", tr_fail)
+
 
 if __name__ == "__main__":
     unittest.main()

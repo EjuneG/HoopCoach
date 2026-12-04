@@ -1024,7 +1024,9 @@ class TestV010EVCore(unittest.TestCase):
             diffs_by_bought[bought] = round(ev_rest - ev_out, 2)
             self.assertEqual(wk["best_act"], (1, 14), f"note_egg_bought={bought} 时 38 体进海滩必须首选野餐，实际: {wk['headline']}")
             self.assertGreater(ev_rest - ev_out, 5.0, f"note_egg_bought={bought} 时野餐应稳压划船特活: {ev_rest} vs {ev_out}")
-        self.assertAlmostEqual(diffs_by_bought[False], diffs_by_bought[True], delta=0.2)
+        # 未买 #82 时，划船特活结束仅 68 体 + 42 金进海滩会被下周刚性药费进一步挤穿 120 金底仓，
+        # 因此野餐相对划船的领先优势应 >= 已买 #82 时（彻底杜绝旧版只罚野餐、豁免划船的倒挂双标）
+        self.assertGreaterEqual(diffs_by_bought[False], diffs_by_bought[True] - 0.2)
 
         # 2) 已买 #82 后：解除 120 金刚需斜率与周日盲盒彩蛋笔记溢价，且周日低金不打工不再倒扣 -16.0
         st_unbought = lc.clone_state_snapshot(st_w3_sun)
