@@ -215,6 +215,31 @@ export function findBestAutoPairForCore(coreId) {
   return [null, null];
 }
 
+let _compatLiveSyncInFlight = false;
+
+function getLiveMainCharId(liveData = state.liveLast) {
+  const cid = Number(liveData && liveData.ok && liveData.edu && liveData.edu.main_char_id);
+  return cid && getCompatChar(cid) ? cid : 0;
+}
+
+export function syncCompatCoreFromLive(liveData = state.liveLast, shouldRender = true) {
+  if (state.compatCoreManual || !state.compat) return false;
+  const liveCid = getLiveMainCharId(liveData);
+  if (!liveCid) return false;
+  const changed = Number(state.compatCoreId) !== liveCid;
+  if (!changed && (state.compatSlotA || state.compatSlotB)) {
+    return false;
+  }
+  state.compatCoreId = liveCid;
+  const [sA, sB] = findBestAutoPairForCore(liveCid);
+  state.compatSlotA = sA;
+  state.compatSlotB = sB;
+  if (shouldRender && state.view === "compat") {
+    renderCompatView();
+  }
+  return changed;
+}
+
 export function ensureCompatReady() {
   syncCompatModeSeg();
   if (!state.compat) {
@@ -227,6 +252,8 @@ export function ensureCompatReady() {
     if (brEl) brEl.innerHTML = loadingHtml;
     return;
   }
+  // 玩家尚未手动指定主力时，优先尝试自动对齐实时面板里的当前角色
+  syncCompatCoreFromLive(state.liveLast, false);
   if (!getCompatChar(state.compatCoreId) && state.compat.characters.length) {
     state.compatCoreId = state.compat.characters[0].id;
   }
@@ -245,10 +272,26 @@ export function ensureCompatReady() {
     state.compatRevActorId = state.compat.characters[0].id;
   }
   renderCompatView();
+
+  // 在线且未手动改过主力时，静默刷新一次 /api/live，确保换局或首开直切相性页也能自动对上最新角色
+  if (state.online && !state.compatCoreManual && !_compatLiveSyncInFlight) {
+    _compatLiveSyncInFlight = true;
+    apiGet("/api/live").then((d) => {
+      state.liveLast = d;
+      const navDot = $("nav-live-dot");
+      if (navDot) {
+        navDot.className = "live-indicator " + (d.status === "running_edu" ? "online" : (d.status === "lobby" || d.status === "settlement") ? "idle" : "");
+      }
+      syncCompatCoreFromLive(d, state.view === "compat");
+    }).catch(() => {}).finally(() => {
+      _compatLiveSyncInFlight = false;
+    });
+  }
 }
 
 export function openCompatForCore(charId, autoFill) {
   state.compatCoreId = Number(charId);
+  state.compatCoreManual = true;
   if (autoFill && state.compat) {
     const [sA, sB] = findBestAutoPairForCore(state.compatCoreId);
     state.compatSlotA = sA;
@@ -445,6 +488,7 @@ export function renderCompatSandbox() {
           allowNotes: false,
           onPick: (picked) => {
             state.compatCoreId = Number(picked.char.id);
+            state.compatCoreManual = true;
             renderCompatView();
           },
         });
@@ -1128,6 +1172,7 @@ export function bindReverseControls(host) {
       const pNote = findCompatNoteById(pnid);
       const slotB = pNote ? makeNoteSlot(pNote) : makeSimSlot(paid, 0);
       state.compatCoreId = coreId;
+      state.compatCoreManual = true;
       state.compatSlotA = slotA;
       state.compatSlotB = slotB;
       state.compatSubMode = "forward";
@@ -1141,6 +1186,7 @@ export function bindReverseControls(host) {
       const coreId = Number(card.dataset.revSetcore);
       const curNote = state.compatRevType === "note" ? findCompatNoteById(state.compatRevNoteId) : null;
       state.compatCoreId = coreId;
+      state.compatCoreManual = true;
       state.compatSlotA = curNote ? makeNoteSlot(curNote) : makeSimSlot(state.compatRevActorId, state.compatRevStar);
       state.compatSlotB = null;
       state.compatSubMode = "forward";
@@ -1332,6 +1378,7 @@ export function renderCompatBreeding() {
     el.addEventListener("click", () => {
       const [cId, aId, bId] = el.dataset.triLoad.split(":").map(Number);
       state.compatCoreId = cId;
+      state.compatCoreManual = true;
       const nA = getBestNoteForActor(aId, true);
       const nB = getBestNoteForActor(bId, true);
       state.compatSlotA = nA ? makeNoteSlot(nA) : makeSimSlot(aId, 0);

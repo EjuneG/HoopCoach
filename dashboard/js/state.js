@@ -33,6 +33,7 @@ export const state = {
   boxSearch: "",
   compat: null,
   compatCoreId: 1002,
+  compatCoreManual: false,
   compatSlotA: null,
   compatSlotB: null,
   compatSubMode: "forward",

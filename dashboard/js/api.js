@@ -57,9 +57,13 @@ export async function loadCoreData() {
   // 在线时静默探测一次 live 状态与云漫游状态
   if (state.online) {
     apiGet("/api/live").then((d) => {
+      state.liveLast = d;
       const navDot = $("nav-live-dot");
       if (navDot) {
         navDot.className = "live-indicator " + (d.status === "running_edu" ? "online" : (d.status === "lobby" || d.status === "settlement") ? "idle" : "");
+      }
+      if (state.view === "compat") {
+        hooks.syncCompatCoreFromLive?.(d, true);
       }
     }).catch(() => {});
     loadCloudSyncStatus();

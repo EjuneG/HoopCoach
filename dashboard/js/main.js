@@ -15,6 +15,7 @@ import { startLiveLoop, stopLiveLoop, pollLiveNow } from "./view_live.js";
 import {
   findBestAutoPairForCore,
   ensureCompatReady,
+  syncCompatCoreFromLive,
   openCompatForCore,
   openCompatReverseForNote,
   renderCompatView,
@@ -610,6 +611,7 @@ Object.assign(hooks, {
   selectRun,
   loadPlanner,
   ensureCompatReady,
+  syncCompatCoreFromLive,
   renderPlansView,
   renderOverview,
   renderRunsList,
