@@ -1540,6 +1540,62 @@ class TestInvariantCut4WeekendDPAndMechanics(unittest.TestCase):
         st_r5["exp_round"] = 5
         self.assertIsNone(lc.eval_weekday_store_refresh_potion_buy(st_r5, st_r5["store_items"], scored_cmds=scored))
 
+    def test_weekday_weekend_vps_decoupling_and_story_stamina_calibration(self) -> None:
+        """Issue #18 回归：周中刚性连训 5 段曲线与周末弹性补给曲线解耦，修正 W1/W5/W6 周中错位与哨子自身前瞻保护。"""
+        # 1) W6 周一许愿 (R36，后接 4 训+决赛 2 训)：不得再误套 W6 周末 2 训低斜率；50~80 体稳选 +40 体，>=95 体切双推 +20
+        for ps_heal in (50, 65, 80):
+            st_w6_wish = _make_state(exp_round=36, round_no=22, ps=ps_heal)
+            st_w6_wish["props"] = {k: 1350 for k in range(101, 107)}
+            res = lc.evaluate_story_event("81035", "许愿", st_w6_wish, self.strategy, {})
+            self.assertEqual(
+                res["scored_options"][0]["b_idx"],
+                "2",
+                f"R36 许愿 ps={ps_heal} 必须稳选 +40 体: {res['scored_options']}",
+            )
+        st_w6_high = _make_state(exp_round=36, round_no=22, ps=95)
+        st_w6_high["props"] = {k: 1350 for k in range(101, 107)}
+        res_hi = lc.evaluate_story_event("81035", "许愿", st_w6_high, self.strategy, {})
+        self.assertEqual(res_hi["scored_options"][0]["b_idx"], "1", f"R36 许愿 ps=95 应切双推+20防溢出: {res_hi['scored_options']}")
+
+        # 2) 周中健康缓冲区 (75~95) 显著高于对应周末药水曲线，同时周末仍守住 <=1.05 低斜率防 87 体乱买药
+        for wd_r, wk_r in ((4, 6), (31, 34), (38, 41)):
+            st_wd = _make_state(exp_round=wd_r, round_no=10, ps=85)
+            st_wd["round_type"] = 1
+            st_wk = _make_state(exp_round=wk_r, round_no=10, ps=85)
+            st_wk["round_type"] = 2
+            d_wd = ev_engine.calc_stamina_potential_delta(80, 90, st_wd, is_weekend=False)
+            d_wk = ev_engine.calc_stamina_potential_delta(80, 90, st_wk, is_weekend=True)
+            self.assertGreater(d_wd, d_wk + 3.5, f"周中 R{wd_r} 应显著高于周末 R{wk_r}: wd={d_wd} vs wk={d_wk}")
+            self.assertLessEqual(d_wk, 10.6)
+
+        # 3) 400105 理事长的神秘理疗：80 体中段稳选 +10 体，110+ 满血区再赌推荐属性
+        st_med = _make_state(exp_round=11, round_no=7, ps=80)
+        st_med["main_char_id"] = 1013
+        res_med = lc.evaluate_story_event("400105", "理事长的神秘理疗", st_med, self.strategy, {})
+        self.assertEqual(res_med["scored_options"][0]["b_idx"], "1", f"80体理疗应稳选回体: {res_med['scored_options']}")
+
+        # 4) 哨子 70/100 熟事件本体防御保护：即使调用方尚未提前置 fired_70/71=True，不得把自身回体算进 next_heal 误判溢出
+        st_70_unfired = _make_state(exp_round=17, round_no=11, ps=75)
+        st_70_unfired["supactor_trammel"] = {11004: 75}
+        st_70_unfired["fired_70"] = False
+        st_70_fired = dict(st_70_unfired, fired_70=True)
+        ev_unfired = {o["b_idx"]: o["ev"] for o in lc.evaluate_story_event("70", "器材加成-70熟练度", st_70_unfired, self.strategy, {})["scored_options"]}
+        ev_fired = {o["b_idx"]: o["ev"] for o in lc.evaluate_story_event("70", "器材加成-70熟练度", st_70_fired, self.strategy, {})["scored_options"]}
+        self.assertEqual(ev_unfired["1"], ev_fired["1"], f"哨子70熟本体回体不得受自身 next_heal 自我右移压低: {ev_unfired} vs {ev_fired}")
+
+        # 5) 五段周中曲线全周次(含 R40 周五)与双上限(130/140)严格单调非减且凹
+        for exp_r in (2, 11, 17, 23, 31, 36, 38, 40):
+            for ps_cap in (130, 140):
+                st_c = _make_state(exp_round=exp_r, round_no=12, ps=80)
+                st_c["ps_max"] = ps_cap
+                prev_d = None
+                for p in range(0, ps_cap):
+                    d = ev_engine.calc_stamina_potential(p + 1, st_c, is_weekend=False) - ev_engine.calc_stamina_potential(p, st_c, is_weekend=False)
+                    self.assertGreaterEqual(d, -1e-6)
+                    if prev_d is not None:
+                        self.assertLessEqual(d, prev_d + 0.02, f"R{exp_r} cap={ps_cap} p={p} 破坏凹性: {d} > {prev_d}")
+                    prev_d = d
+
 
 if __name__ == "__main__":
     unittest.main()

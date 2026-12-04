@@ -693,11 +693,14 @@ def calc_stamina_potential(
     is_weekend: Optional[bool] = None,
 ) -> float:
     """
-    全引擎唯一严格凹形体力势函数 V_ps(ps)（统一驱动平日扣体、6号回体、平时休息、剧情事件与周末 DP）：
-    - 彻底解耦「真实低体失败/逼休区 (<55 / 55~75)」与「下周 4 训不休息线 safe_ps_floor」，
-      根治 87/130 健康安全区间被按 1.60~1.80 EV/体 算价的严重扭曲；
+    全引擎唯一凹形体力势函数 V_ps(ps)（统一驱动平日扣体、6号回体、平时休息、剧情事件与周末 DP）：
+    - 周末 (wk_mode=True)：彻底解耦「真实低体失败/逼休区 (<55 / 55~75)」与「下周 4 训不休息线 safe_ps_floor」，
+      锚定商店药水与周末弹性补给，根治 87/130 健康安全区间被按 1.60~1.80 EV/体 算价与决赛前满血买药的扭曲；
+    - 周中 (wk_mode=False)：按 105 局实盘全 7 周精确 Bellman DP 校准，采用五段非递增斜率 (55 / 75 / 95 / cap-12)
+      并按真实周中连训链分档（W4 海滩 / W3·W5·W6 无回体硬仗含 R36 许愿 / W1·W2 常规 / W6 周五 R40 决赛前夕），
+      根治周中刚性连训误套周末药水底价与 W6 周中 (R36~R39) 误用决赛 2 训斜率导致的精力严重降权；
     - 同步感知动态 ps_max (130/140 破限)、W6/R44/R46 剩余训封顶归零、以及平日下训前固定回体事件 next_heal；
-    - 严格满足边际斜率非递增 (s_danger >= s_warn >= s_mid >= s_hi >= 0)，保证单调性、严格凹性与 Telescoping 零重复计价。
+    - 全分支严格满足边际斜率非递增与拐点单调，保证全局单调非减、凹性与同回合 Telescoping 零重复计价。
     """
     exp_r = infer_exp_round(state)
     round_num = int(state.get("round", 1) or 1)
@@ -727,7 +730,10 @@ def calc_stamina_potential(
         lineup_cids.add(state.get("main_char_id"))
     has_mo_or_cl = (1012 in lineup_cids) or (1009 in lineup_cids)
 
-    # 2. 确定四段拐点 (0 <= b1 <= b2 <= b3 <= cap) 与非递增斜率 (s1 >= s2 >= s3 >= s4 >= 0)
+    # 2. 确定分段拐点与非递增斜率（周中五段刚性连训曲线 vs 周末四段弹性补给曲线）
+    use_five_seg = False
+    b4 = cap
+    s5 = 0.0
     if not wk_mode and exp_r in (46, 47) and has_dm:
         # 百目鬼 R46/R47 训后仅剩 R48 省体周六加训（耗体 -4~-6，50+ 体 0% 失败）
         b1, b2, b3 = min(cap, 38), min(cap, 50), min(cap, 56)
@@ -742,23 +748,16 @@ def calc_stamina_potential(
             t_r44 = min(cap, 70 + mo_add)
             b1, b2, b3 = min(cap, 55), t_r44, t_r44
             s1, s2, s3, s4 = 1.30, 0.85, 0.0, 0.0
-    else:
+    elif wk_mode:
+        # 周末模式：保持清醒的药水/周末行动弹性补给曲线（0 <= b1 <= b2 <= b3 <= cap，s1 >= s2 >= s3 >= s4 >= 0）
         b1 = min(cap, 55)
         b2 = min(cap, 75)
-        if wk_mode:
-            raw_target = int(ctx.get("target_pot_ps", 110))
-            if cap > ps_cap and week_no in (2, 3, 4) and not ctx.get("queued_id70") and not ctx.get("queued_id71"):
-                raw_target += (cap - ps_cap)
-            b3 = min(cap, max(b2, raw_target))
-        else:
-            if exp_r == 40:
-                # W6 周五：下周决赛仅 2 训，超封顶线溢出归零
-                raw_target = 96 + (6 if has_mo_or_cl else 0)
-                b3 = min(cap, max(b2, raw_target))
-            else:
-                b3 = min(cap, max(b2, cap - 12))
+        raw_target = int(ctx.get("target_pot_ps", 110))
+        if cap > ps_cap and week_no in (2, 3, 4) and not ctx.get("queued_id70") and not ctx.get("queued_id71"):
+            raw_target += (cap - ps_cap)
+        b3 = min(cap, max(b2, raw_target))
 
-        if week_no == 3 or (not wk_mode and 22 <= exp_r <= 26):
+        if week_no == 3:
             s1, s2, s3, s4 = 1.65, 1.35, 1.05, 0.42
         elif week_no == 4:
             s1, s2, s3, s4 = 1.50, 1.15, 0.98, 0.38
@@ -772,16 +771,34 @@ def calc_stamina_potential(
             # week_no == 6（进决赛仅剩 2 训，超出 target_ps 完全溢出归零）
             s1, s2, s3, s4 = 1.30, 0.95, 0.70, 0.00
 
-        if wk_mode:
-            if ctx.get("queued_id71"):
-                s4 = min(s4, 0.22)
-            elif ctx.get("queued_id70"):
-                s4 = min(s4, 0.28)
+        if ctx.get("queued_id71"):
+            s4 = min(s4, 0.22)
+        elif ctx.get("queued_id70"):
+            s4 = min(s4, 0.28)
+    else:
+        # 周中模式 (R01~R40)：按 105 局实盘全 7 周 Bellman DP 校准的五段刚性连训凹势曲线
+        # 拐点 0 <= 55 <= 75 <= 95 <= b4 <= cap，斜率 s1 >= s2 >= s3 >= s4 >= s5 >= 0：
+        # - 0~55: 高危断体/失败悬崖区；55~75: 失败边缘+望月断档区；75~95: 1训即掉险核心续航区；
+        # - 95~b4: 健康蓄水区；b4~cap: 近顶防溢出区（R40 周五进决赛仅剩 2 训，超线归零）
+        use_five_seg = True
+        b1 = min(cap, 55)
+        b2 = min(cap, 75)
+        b3 = min(cap, 95)
+        if exp_r == 40:
+            raw_target = 96 + (6 if has_mo_or_cl else 0)
+            b4 = min(cap, max(b3, raw_target))
+            s1, s2, s3, s4, s5 = 1.30, 0.95, 0.70, 0.70, 0.00
         else:
-            if exp_r == 40:
-                s4 = 0.0
+            b4 = min(cap, max(b3, cap - 12))
+            if 22 <= exp_r <= 26:
+                # W4 海滩全 Lv5 高耗体 5 训
+                s1, s2, s3, s4, s5 = 1.90, 1.65, 1.45, 1.15, 0.35
+            elif (15 <= exp_r <= 19) or (29 <= exp_r <= 33) or (36 <= exp_r <= 39):
+                # W3 / W5 / W6 周中无回体高 Lv 4 训（含 R36 许愿本身，后接 4 训 + 决赛 2 训）
+                s1, s2, s3, s4, s5 = 1.80, 1.58, 1.38, 1.05, 0.32
             else:
-                s4 = min(s4, 0.28)
+                # W1 (R01~R05 连续 5 训) / W2 (R08~R12 常规周中)
+                s1, s2, s3, s4, s5 = 1.75, 1.52, 1.30, 1.00, 0.30
 
     # 3. 平日若下回合训练前必有免费回体事件 (R10+30/R24+25/R36+40/ID70+40/ID71+70)，
     #    将有效评估水位自然上移至 min(cap, ps + 0.80 * next_heal)，保持严格凹且满体自动趋零防溢出
@@ -800,7 +817,12 @@ def calc_stamina_potential(
         v += (min(x, b2) - b1) * s2
     if x > b2:
         v += (min(x, b3) - b2) * s3
-    if x > b3:
+    if use_five_seg:
+        if x > b3:
+            v += (min(x, b4) - b3) * s4
+        if x > b4:
+            v += (x - b4) * s5
+    elif x > b3:
         v += (x - b3) * s4
     return round(v, 2)
 
@@ -904,8 +926,16 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
     )
     prio_names = " > ".join(STAT_NAMES[k] for k in core_prio[:4])
 
+    # 防御保护：评估哨子 70/100 熟事件本体时，若调用方尚未提前置 fired_70/71=True，
+    # 严禁把事件本身即将发放的回体算进 weekday_next_turn_heal 造成自身水位右移误判溢出
+    ps_eval_state = state
+    if (eid_num == 70 or "70熟练度" in ev_name) and not state.get("fired_70", False):
+        ps_eval_state = dict(state, fired_70=True)
+    elif (eid_num == 71 or "100熟练度" in ev_name) and not state.get("fired_71", False):
+        ps_eval_state = dict(state, fired_71=True)
+
     # 使用全局统一的精力边际价值标尺（低体高溢价、海滩周提权、高体防溢出）
-    ps_unit_ev = get_stamina_unit_ev(state, ps_override=ps)
+    ps_unit_ev = get_stamina_unit_ev(ps_eval_state, ps_override=ps)
 
     # 龙宫寺心愿攒钱挑战 (task 113~116: 200/350/500/650金，固定于 R31 第5周周三验收) 激活且未达标时：
     # 卡片事件(+10精力)与日常回体享有额外续航溢价，避免周末被迫寝室休息而丢掉打工位；直接给金币也按高折现计价
@@ -945,7 +975,7 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
         if b_ps > 0:
             eff_ps = min(b_ps, max(0, ps_cap - ps))
             over_ps = b_ps - eff_ps
-            ps_delta_ev = calc_stamina_potential_delta(ps, min(ps_cap, ps + b_ps), state)
+            ps_delta_ev = calc_stamina_potential_delta(ps, min(ps_cap, ps + b_ps), ps_eval_state)
             # 龙宫寺攒钱心愿期：未溢出的回体享有续航溢价，优先选 +10 精力保住周末打工位
             gold_task_ps_bonus = (eff_ps * 0.95) if (gold_task_active and eff_ps > 0) else 0.0
             ev_score += ps_delta_ev + gold_task_ps_bonus
@@ -954,7 +984,7 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
             else:
                 eff_parts.append(f"⚡精力+{b_ps}(➔{ps + eff_ps})")
         elif b_ps < 0:
-            ps_delta_ev = calc_stamina_potential_delta(ps, max(0, ps + b_ps), state)
+            ps_delta_ev = calc_stamina_potential_delta(ps, max(0, ps + b_ps), ps_eval_state)
             ev_score += ps_delta_ev
             eff_parts.append(f"⚡精力{b_ps}(➔{max(0, ps + b_ps)})")
 
@@ -1037,7 +1067,7 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
         # 2.5 概率分支失败扣体期望与残血防爆惩罚 (fail_ps < 0, 如 400105 理疗2/3 与 5200094 神秘的梦2/3)
         if win_rate < 1.0 and fail_ps < 0:
             fail_prob = max(0.0, 1.0 - win_rate)
-            fail_ps_ev = calc_stamina_potential_delta(ps, max(0, ps + fail_ps), state)
+            fail_ps_ev = calc_stamina_potential_delta(ps, max(0, ps + fail_ps), ps_eval_state)
             low_ps_risk_unit = 8.0 if (ps + fail_ps < 55) else (3.0 if ps < 70 else 0.0)
             ev_score += fail_prob * (fail_ps_ev - low_ps_risk_unit)
             eff_parts.append(f"{int(round(fail_prob * 100))}%失败⚡{fail_ps}(➔{max(0, ps + fail_ps)})")
