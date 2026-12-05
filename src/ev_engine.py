@@ -4925,6 +4925,8 @@ def calc_sunday_blind_gasha_ev(
     state: dict,
     sunday_pivot: dict = None,
     gasha_discount: bool = False,
+    *,
+    _keep_gold_fn=None,
 ) -> dict:
     """
     基于 edu_team_building_data.weight_distribution (如场外升满后 {1:35, 2:30, 3:25, 4:9})，
@@ -4983,9 +4985,13 @@ def calc_sunday_blind_gasha_ev(
     after_gasha_shop = sunday_pivot.get("after_gasha_shop", {}) if sunday_pivot else {}
     base_end_ps = sunday_pivot.get("base_end_ps") if sunday_pivot else None
     piv_safe_floor = sunday_pivot.get("safe_ps_floor") if sunday_pivot else None
-    keep_budget_ev = calc_keep_gold_ev(
-        budget, state, is_final_single_weekend=False, end_ps=base_end_ps, safe_ps_floor=piv_safe_floor
-    )
+
+    if _keep_gold_fn is not None:
+        keep_budget_ev = _keep_gold_fn(budget, note_egg_bought=False, end_ps=base_end_ps)
+    else:
+        keep_budget_ev = calc_keep_gold_ev(
+            budget, state, is_final_single_weekend=False, end_ps=base_end_ps, safe_ps_floor=piv_safe_floor
+        )
 
     # 预计算每档可执行时的总 EV / 机台 EV / 终态余金，避免在 5^3 循环内重复算 calc_keep_gold_ev
     tier_eval = {}
@@ -4993,20 +4999,30 @@ def calc_sunday_blind_gasha_ev(
         spec = tier_specs[t]
         if spec["cost"] <= budget:
             rem = budget - spec["cost"]
-            st_rem = state_after_82 if spec["is_note"] else state
-            rem_keep_ev = calc_keep_gold_ev(
-                rem, st_rem, is_final_single_weekend=False, end_ps=base_end_ps, safe_ps_floor=piv_safe_floor
-            )
+            is_note_t = bool(spec["is_note"])
+            if _keep_gold_fn is not None:
+                rem_keep_ev = _keep_gold_fn(rem, note_egg_bought=is_note_t, end_ps=base_end_ps)
+            else:
+                st_rem = state_after_82 if is_note_t else state
+                rem_keep_ev = calc_keep_gold_ev(
+                    rem, st_rem, is_final_single_weekend=False, end_ps=base_end_ps, safe_ps_floor=piv_safe_floor
+                )
             extra_shop = after_gasha_shop.get(rem)
             if extra_shop:
                 after_end_ps = extra_shop.get("end_ps", base_end_ps)
-                after_shop_keep = calc_keep_gold_ev(
-                    rem - extra_shop["cost"],
-                    st_rem,
-                    is_final_single_weekend=False,
-                    end_ps=after_end_ps,
-                    safe_ps_floor=piv_safe_floor,
-                )
+                if _keep_gold_fn is not None:
+                    after_shop_keep = _keep_gold_fn(
+                        rem - extra_shop["cost"], note_egg_bought=is_note_t, end_ps=after_end_ps
+                    )
+                else:
+                    st_rem = state_after_82 if is_note_t else state
+                    after_shop_keep = calc_keep_gold_ev(
+                        rem - extra_shop["cost"],
+                        st_rem,
+                        is_final_single_weekend=False,
+                        end_ps=after_end_ps,
+                        safe_ps_floor=piv_safe_floor,
+                    )
                 shop_net = extra_shop["ev"] - (rem_keep_ev - after_shop_keep)
             else:
                 shop_net = 0.0
@@ -5016,41 +5032,71 @@ def calc_sunday_blind_gasha_ev(
         else:
             tier_eval[t] = (-1e9, 0.0, budget)
 
-    exp_total = 0.0
-    exp_machine_ev = 0.0
-    exp_left_gold = 0.0
-    pivot_prob = 0.0
+    base_comb_tot = max(keep_budget_ev, pivot_ev)
+    base_used_pivot = pivot_ev > keep_budget_ev
+    above_tiers = [
+        (tier_eval[t][0], tier_eval[t][1], tier_eval[t][2], probs_5[t])
+        for t in active_tiers
+        if probs_5[t] > 0.0 and tier_eval[t][0] > base_comb_tot
+    ]
+    above_tots = [x[0] for x in above_tiers]
 
-    for t1 in active_tiers:
-        p1 = probs_5[t1]
-        if p1 <= 0:
-            continue
-        for t2 in active_tiers:
-            p2 = probs_5[t2]
-            if p2 <= 0:
+    if len(above_tots) == len(set(above_tots)):
+        # O(K) 精确顺序统计量 CDF 差分（3 台独立同分布取最大者，数学上 100% 恒等于 5^3 穷举）
+        p_base = sum(probs_5[t] for t in active_tiers if probs_5[t] > 0.0 and tier_eval[t][0] <= base_comb_tot)
+        p_base3 = p_base * p_base * p_base
+        exp_total = p_base3 * base_comb_tot
+        exp_machine_ev = 0.0
+        exp_left_gold = p_base3 * budget
+        pivot_prob = p_base3 if base_used_pivot else 0.0
+        cum_p = p_base
+        cum_p3 = p_base3
+        above_tiers.sort(key=lambda x: x[0])
+        for cand_tot, cand_m, cand_r, pt in above_tiers:
+            nxt_p = cum_p + pt
+            nxt_p3 = nxt_p * nxt_p * nxt_p
+            win_p = nxt_p3 - cum_p3
+            exp_total += win_p * cand_tot
+            exp_machine_ev += win_p * cand_m
+            exp_left_gold += win_p * cand_r
+            cum_p = nxt_p
+            cum_p3 = nxt_p3
+    else:
+        exp_total = 0.0
+        exp_machine_ev = 0.0
+        exp_left_gold = 0.0
+        pivot_prob = 0.0
+
+        for t1 in active_tiers:
+            p1 = probs_5[t1]
+            if p1 <= 0:
                 continue
-            p12 = p1 * p2
-            for t3 in active_tiers:
-                p3 = probs_5[t3]
-                if p3 <= 0:
+            for t2 in active_tiers:
+                p2 = probs_5[t2]
+                if p2 <= 0:
                     continue
-                p_comb = p12 * p3
-                best_comb_tot = max(keep_budget_ev, pivot_ev)
-                used_pivot = pivot_ev > keep_budget_ev
-                best_m_ev = 0.0
-                best_rem = budget
-                for t in (t1, t2, t3):
-                    cand_tot, cand_m, cand_r = tier_eval[t]
-                    if cand_tot > best_comb_tot:
-                        best_comb_tot = cand_tot
-                        best_m_ev = cand_m
-                        best_rem = cand_r
-                        used_pivot = False
-                if used_pivot:
-                    pivot_prob += p_comb
-                exp_total += p_comb * best_comb_tot
-                exp_machine_ev += p_comb * best_m_ev
-                exp_left_gold += p_comb * best_rem
+                p12 = p1 * p2
+                for t3 in active_tiers:
+                    p3 = probs_5[t3]
+                    if p3 <= 0:
+                        continue
+                    p_comb = p12 * p3
+                    best_comb_tot = base_comb_tot
+                    used_pivot = base_used_pivot
+                    best_m_ev = 0.0
+                    best_rem = budget
+                    for t in (t1, t2, t3):
+                        cand_tot, cand_m, cand_r = tier_eval[t]
+                        if cand_tot > best_comb_tot:
+                            best_comb_tot = cand_tot
+                            best_m_ev = cand_m
+                            best_rem = cand_r
+                            used_pivot = False
+                    if used_pivot:
+                        pivot_prob += p_comb
+                    exp_total += p_comb * best_comb_tot
+                    exp_machine_ev += p_comb * best_m_ev
+                    exp_left_gold += p_comb * best_rem
 
     p4 = probs[4]
     p_rainbow_pct = round((1.0 - (1.0 - p4) ** 3) * 100.0, 1) if budget >= c4 else 0.0
@@ -5195,6 +5241,12 @@ def _build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dic
     _vps_single_cache: dict[tuple, float] = {}
 
     _sched_safe_floor = int(sched_ctx.get("safe_ps_floor", 74) or 74)
+    _note_egg_exhausted_base = is_note_egg_exhausted(state)
+    _act_st_kg = state.get("active_states", set())
+    _sat_allow_kg = 110.0 if 492 in _act_st_kg else (80.0 if 323 in _act_st_kg else (40.0 if 322 in _act_st_kg else 0.0))
+    _high_sat_printer_kg = (_sat_allow_kg >= 80.0 and week_no >= 4)
+    _ep_hi_cutoff = _sched_safe_floor + 4
+    _ep_lo_cutoff = _sched_safe_floor - 20
 
     def keep_gold_ev(
         rem_g: float,
@@ -5203,9 +5255,21 @@ def _build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dic
         end_ps: Optional[int] = None,
     ) -> float:
         nonlocal _state_note_bought_cache
-        use_nb = bool(note_egg_bought is True and not is_note_egg_exhausted(state))
-        ep_key = None if end_ps is None else int(end_ps)
-        ck = (rem_g, use_nb, ep_key)
+        if is_final_single_weekend:
+            return 0.0
+        g_key = 0.0 if rem_g <= 0 else float(rem_g)
+        use_nb = bool(note_egg_bought is True and not _note_egg_exhausted_base)
+        if end_ps is None or _note_egg_exhausted_base or use_nb or _high_sat_printer_kg or week_no >= 6:
+            ep_key = None
+        else:
+            ep_i = int(end_ps)
+            if ep_i >= _ep_hi_cutoff:
+                ep_key = None
+            elif ep_i <= _ep_lo_cutoff:
+                ep_key = _ep_lo_cutoff
+            else:
+                ep_key = ep_i
+        ck = (g_key, use_nb, ep_key)
         cached = _kg_cache.get(ck)
         if cached is not None:
             return cached
@@ -5214,7 +5278,7 @@ def _build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dic
                 _state_note_bought_cache = dict(state)
                 _state_note_bought_cache["note_egg_bought"] = True
             val = calc_keep_gold_ev(
-                rem_g,
+                g_key,
                 _state_note_bought_cache,
                 is_final_single_weekend=is_final_single_weekend,
                 end_ps=ep_key,
@@ -5222,7 +5286,7 @@ def _build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dic
             )
         else:
             val = calc_keep_gold_ev(
-                rem_g,
+                g_key,
                 state,
                 is_final_single_weekend=is_final_single_weekend,
                 end_ps=ep_key,
@@ -5630,7 +5694,8 @@ def _build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dic
         if is_final_single_weekend or avail_gold <= 0 or not inv_candidates:
             return {"str": "", "cost": 0, "ev": 0.0, "net_ev": 0.0, "w_gain": 0, "items": []}
 
-        inv_ck = (int(avail_gold), int(extra_gold_after or 0), note_egg_bought)
+        use_nb_inv = bool(note_egg_bought is True and not _note_egg_exhausted_base)
+        inv_ck = (int(avail_gold), int(extra_gold_after or 0), use_nb_inv)
         cached_inv = _inv_plan_cache.get(inv_ck)
         if cached_inv is not None:
             return cached_inv
@@ -5815,10 +5880,11 @@ def _build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dic
                 "items": [],
             }
 
+        use_nb_pot = bool(note_egg_bought is True and not _note_egg_exhausted_base)
         excl_ck = tuple(sorted((int(k), int(v)) for k, v in (exclude_item_counts or {}).items() if v))
         pot_ck = (
             start_p, int(avail_gold), int(extra_w_gain or 0), cap, post_d,
-            bool(allow_gamble), regen_b, int(extra_gold_after or 0), excl_ck, note_egg_bought,
+            bool(allow_gamble), regen_b, int(extra_gold_after or 0), excl_ck, use_nb_pot,
         )
         cached_pot = _pot_plan_cache.get(pot_ck)
         if cached_pot is not None:
@@ -7337,12 +7403,16 @@ def _solve_weekend_dp_routes(
                     regen_ps_bonus=regen_ps_bonus, exclude_item_counts=exclude_item_counts,
                     note_egg_bought=note_egg_bought,
                 )
-                blind_one = calc_sunday_blind_gasha_ev(budget_in, state_in, sunday_pivot=piv_one, gasha_discount=gasha_disc)
+                _kg_one = keep_gold_ev if state_in is state else None
+                blind_one = calc_sunday_blind_gasha_ev(
+                    budget_in, state_in, sunday_pivot=piv_one, gasha_discount=gasha_disc, _keep_gold_fn=_kg_one
+                )
                 return float(blind_one["total_ev"]), piv_one
             tot_pr = sum(max(0.0, float(pr)) for pr in ps_dist_in.values())
             exp_tot = 0.0
             rep_piv = None
             best_pr = -1.0
+            _kg_dist = keep_gold_ev if state_in is state else None
             for p_k, pr_raw in ps_dist_in.items():
                 pr = max(0.0, float(pr_raw)) / max(1e-9, tot_pr)
                 if pr <= 0.0:
@@ -7354,7 +7424,9 @@ def _solve_weekend_dp_routes(
                     regen_ps_bonus=regen_ps_bonus, exclude_item_counts=exclude_item_counts,
                     note_egg_bought=note_egg_bought,
                 )
-                blind_k = calc_sunday_blind_gasha_ev(budget_in, state_in, sunday_pivot=piv_k, gasha_discount=gasha_disc)
+                blind_k = calc_sunday_blind_gasha_ev(
+                    budget_in, state_in, sunday_pivot=piv_k, gasha_discount=gasha_disc, _keep_gold_fn=_kg_dist
+                )
                 exp_tot += pr * float(blind_k["total_ev"])
                 if pr > best_pr:
                     best_pr = pr
@@ -7446,7 +7518,10 @@ def _solve_weekend_dp_routes(
                         work_consumed=False, ps_sun_start=ps_after_sat, cap_after_sat=g_cap_sat,
                         pot_already_bought=False, regen_ps_bonus=g_regen_sat, note_egg_bought=note_ovr_a,
                     )
-                    blind_a3_def = calc_sunday_blind_gasha_ev(gold_after_sat, state_sun_a, sunday_pivot=piv_a3_def, gasha_discount=False)
+                    blind_a3_def = calc_sunday_blind_gasha_ev(
+                        gold_after_sat, state_sun_a, sunday_pivot=piv_a3_def, gasha_discount=False,
+                        _keep_gold_fn=(keep_gold_ev if state_sun_a is state else None),
+                    )
                     ev_a3_def = round(g_cand["ev"] + blind_a3_def["total_ev"], 1)
                     if ev_a3_def > best_ev_a3:
                         best_ev_a3 = ev_a3_def
@@ -7546,7 +7621,10 @@ def _solve_weekend_dp_routes(
                         gold_after_mg, 0, sun_work_gold=sun_wl_keep_gold, gasha_disc=gasha_disc_active,
                         work_consumed=False, ps_sun_start=ps, pot_already_bought=False,
                     )
-                    blind_c2_def = calc_sunday_blind_gasha_ev(gold_after_mg, state, sunday_pivot=piv_c2_def, gasha_discount=gasha_disc_active)
+                    blind_c2_def = calc_sunday_blind_gasha_ev(
+                        gold_after_mg, state, sunday_pivot=piv_c2_def, gasha_discount=gasha_disc_active,
+                        _keep_gold_fn=keep_gold_ev,
+                    )
                     ev_c2_def = round(m_cand["ev"] + blind_c2_def["total_ev"], 1)
                     if ev_c2_def > best_ev_c2:
                         best_ev_c2 = ev_c2_def
@@ -7654,7 +7732,8 @@ def _solve_weekend_dp_routes(
                     work_consumed=True, ps_sun_start=ps_after_w, pot_already_bought=False,
                 )
                 blind_b_def = calc_sunday_blind_gasha_ev(
-                    gold_after_w, state, sunday_pivot=piv_b_def, gasha_discount=gasha_disc_active
+                    gold_after_w, state, sunday_pivot=piv_b_def, gasha_discount=gasha_disc_active,
+                    _keep_gold_fn=keep_gold_ev,
                 )
                 ev_b_def = round(w_dir_ev_base + blind_b_def["total_ev"], 1)
                 if ev_b_def > ev_b:
@@ -7800,7 +7879,8 @@ def _solve_weekend_dp_routes(
                             pot_already_bought=False,
                         )
                         blind_d2_def = calc_sunday_blind_gasha_ev(
-                            gold, state, sunday_pivot=piv_d2_def, gasha_discount=gasha_disc_active
+                            gold, state, sunday_pivot=piv_d2_def, gasha_discount=gasha_disc_active,
+                            _keep_gold_fn=keep_gold_ev,
                         )
                         ev_d2_def = round(sat_r_ev + blind_d2_def["total_ev"], 1)
                         if ev_d2_def > best_ev_d2:
@@ -8026,7 +8106,8 @@ def _solve_weekend_dp_routes(
                                 exclude_item_counts=sat_pre_counts,
                             )
                             blind_e2_def = calc_sunday_blind_gasha_ev(
-                                gold_after_t, state, sunday_pivot=piv_e2_def, gasha_discount=gasha_disc_active
+                                gold_after_t, state, sunday_pivot=piv_e2_def, gasha_discount=gasha_disc_active,
+                                _keep_gold_fn=keep_gold_ev,
                             )
                             ev_e2_def = round(sat_t_ev + blind_e2_def["total_ev"], 1)
                             if ev_e2_def > best_ev_e2:
