@@ -2928,6 +2928,161 @@ class TestRainbowNoteAutoCapture(unittest.TestCase):
             self.assertNotIn("start:detail_enrich", blocked_acts)
             mirror.close()
 
+    def test_header_top_clip_guard_and_own_cross_frame_clone_dedupe(self):
+        """
+        回归验证（545 澪奈误认近江分身根治）：
+        1. 顶部滑入白栏被截断的彩卡会被 `_is_card_top_clipped_by_header` 与 `bag_clip_y0=190@1080p` 双重拦截；
+        2. 仓库 `card_avatars/` 不含早期带框脏模板，且即使模拟旧热更残留脏文件也会被 SHA-256 守卫跳过；
+        3. `own` 桶中同一实体卡跨帧分裂成不同角色（同 rank/score/stat/cap 且从未同帧共现）时按票数+贴纸+置信度择优去重；
+        4. 若两张同分同属性不同角色真卡曾在同一帧共现（`co_seen_pairs`），绝不误删；
+        5. `merge_visual_note_scan` 兜底：同批已命中 `log_gt` 真卡时，跳过顺序在前的跨角色同指纹 `v_own_*` 分身。
+        """
+        from unittest import mock
+        import note_card_parser as ncp
+
+        # 1. 仓库已清理 4 张早期带框脏图，且 SHA-256 守卫表完整
+        for legacy_name in ("1003_近江.png", "1004_和泉.png", "1007_闪堂.png", "1046_希雅.png"):
+            self.assertFalse(
+                os.path.exists(os.path.join(ncp.CARD_AVATARS_DIR, legacy_name)),
+                f"早期带框脏图 {legacy_name} 应已从仓库移除",
+            )
+        self.assertEqual(len(ncp.LEGACY_DIRTY_CARD_AVATAR_SHA256_PREFIXES), 4)
+
+        # 2. `_is_card_top_clipped_by_header`：完整彩卡返回 False，顶部 22% 被白栏截断返回 True
+        full_card = Image.new("RGB", (260, 290), (252, 253, 255))
+        _draw_card_border(full_card, 0, 0, 260, 290, 7)
+        self.assertFalse(ncp._is_card_top_clipped_by_header(full_card))
+        clipped_card = full_card.copy()
+        clipped_card.paste(Image.new("RGB", (260, 64), (248, 251, 254)), (0, 0))
+        self.assertTrue(ncp._is_card_top_clipped_by_header(clipped_card))
+
+        # 3. `own` 桶跨帧角色抖动去重（1001 澪奈 545 vs 单帧误认分身 1003 近江 545）
+        with tempfile.TemporaryDirectory() as tmp:
+            pool_file = os.path.join(tmp, "note_pool.json")
+            sess = nvs.NoteVisualScanSession(
+                min_rank=7,
+                boundary_confirm_frames=1,
+                mixed_order_confirm_frames=1,
+                debounce_ghost_cards=False,
+                async_ocr=False,
+            )
+            f1_res = {
+                "valid": True,
+                "view_type": "train_note_main_view_v2",
+                "bucket": "own",
+                "layout_mode": "classic",
+                "reached_gold_boundary": False,
+                "reached_low_score_cutoff": False,
+                "cards": [
+                    {
+                        "actor_id": 1001, "actor_name": "澪奈", "score": 545, "rank": 7, "border_rank": 7,
+                        "stat_bonuses": {"104": 81}, "cap_bonuses": {"106": 148}, "position_sticker": "SF",
+                        "confidence": 0.75, "row": 0, "col": 0,
+                    },
+                    {
+                        "actor_id": 1030, "actor_name": "真崎", "score": 650, "rank": 7, "border_rank": 7,
+                        "stat_bonuses": {"106": 87}, "cap_bonuses": {"101": 157}, "position_sticker": "PG",
+                        "confidence": 0.87, "row": 0, "col": 1,
+                    },
+                ],
+            }
+            f2_res = {
+                "valid": True,
+                "view_type": "train_note_main_view_v2",
+                "bucket": "own",
+                "layout_mode": "classic",
+                "reached_gold_boundary": True,
+                "reached_low_score_cutoff": True,
+                "cards": [
+                    # 模拟滚屏某帧把 545 澪奈误认成了 1003 近江（同分同双属性、无贴纸、低置信度）
+                    {
+                        "actor_id": 1003, "actor_name": "近江", "score": 545, "rank": 7, "border_rank": 7,
+                        "stat_bonuses": {"104": 81}, "cap_bonuses": {"106": 148}, "position_sticker": "",
+                        "confidence": 0.62, "row": 0, "col": 0,
+                    },
+                    {
+                        "actor_id": 1030, "actor_name": "真崎", "score": 650, "rank": 7, "border_rank": 7,
+                        "stat_bonuses": {"106": 87}, "cap_bonuses": {"101": 157}, "position_sticker": "PG",
+                        "confidence": 0.87, "row": 0, "col": 1,
+                    },
+                    {
+                        "actor_id": 1011, "actor_name": "羽田", "score": 420, "rank": 6, "border_rank": 6,
+                        "confidence": 0.82, "row": 1, "col": 0,
+                    },
+                ],
+            }
+            img1 = Image.new("RGB", (64, 36), (10, 20, 30))
+            img2 = Image.new("RGB", (64, 36), (80, 90, 100))
+            with mock.patch.object(nvs, "scan_note_frame", side_effect=[f1_res, f2_res]):
+                sess.feed_image(img1, view_type="train_note_main_view_v2")
+                sess.feed_image(img2, view_type="train_note_main_view_v2")
+            own_cards = sess.snapshot_bucket_cards("own")
+            aids = sorted(int(c["actor_id"]) for c in own_cards)
+            self.assertEqual(aids, [1001, 1030], "单帧误认分身 1003 近江应被跨帧同指纹去重自动淘汰")
+            sess.commit_to_pool(pool_file=pool_file)
+            p_after = na.load_note_pool(pool_file)
+            self.assertEqual(len(p_after["own_notes"]), 2)
+
+            # 4. 同帧共现白名单保护：两张同分同属性不同角色真卡在同一帧一起出现时绝不误删
+            sess_co = nvs.NoteVisualScanSession(
+                min_rank=7,
+                boundary_confirm_frames=1,
+                mixed_order_confirm_frames=1,
+                debounce_ghost_cards=False,
+                async_ocr=False,
+            )
+            f_co = {
+                "valid": True,
+                "view_type": "train_note_main_view_v2",
+                "bucket": "own",
+                "layout_mode": "classic",
+                "reached_gold_boundary": True,
+                "reached_low_score_cutoff": True,
+                "cards": [
+                    {
+                        "actor_id": 1001, "actor_name": "澪奈", "score": 545, "rank": 7, "border_rank": 7,
+                        "stat_bonuses": {"104": 81}, "cap_bonuses": {"106": 148}, "position_sticker": "SF",
+                        "confidence": 0.78, "row": 0, "col": 0,
+                    },
+                    {
+                        "actor_id": 1003, "actor_name": "近江", "score": 545, "rank": 7, "border_rank": 7,
+                        "stat_bonuses": {"104": 81}, "cap_bonuses": {"106": 148}, "position_sticker": "PG",
+                        "confidence": 0.76, "row": 0, "col": 1,
+                    },
+                ],
+            }
+            with mock.patch.object(nvs, "scan_note_frame", return_value=f_co):
+                sess_co.feed_image(img1, view_type="train_note_main_view_v2")
+            self.assertEqual(sorted(int(c["actor_id"]) for c in sess_co.snapshot_bucket_cards("own")), [1001, 1003])
+
+            # 5. `merge_visual_note_scan` 入库兜底：已有 log_gt 真卡 1001 澪奈 545，顺序在前的 1003 近江分身绝不建 v_own_*
+            pool_file2 = os.path.join(tmp, "note_pool_gt.json")
+            with open(pool_file2, "w", encoding="utf-8") as f:
+                json.dump({
+                    "owned_actors": [1001, 1003],
+                    "own_notes": {
+                        "1001655111715509": {
+                            "note_id": 1001655111715509, "actor_id": 1001, "actor_name": "澪奈",
+                            "rank": 7, "score": 545, "precision_layer": "log_gt",
+                            "stat_bonuses": {"104": 81}, "cap_bonuses": {"106": 148},
+                        }
+                    },
+                    "borrowed_notes": {},
+                    "archived_ids": [],
+                }, f, ensure_ascii=False)
+            na.merge_visual_note_scan(
+                [
+                    {"actor_id": 1003, "actor_name": "近江", "rank": 7, "score": 545, "stat_bonuses": {"104": 81}, "cap_bonuses": {"106": 148}},
+                    {"actor_id": 1001, "actor_name": "澪奈", "rank": 7, "score": 545, "stat_bonuses": {"104": 81}, "cap_bonuses": {"106": 148}, "position_sticker": "SF"},
+                ],
+                bucket="own",
+                authoritative_sweep=True,
+                continuity_broken=False,
+                pool_file=pool_file2,
+            )
+            p_gt = na.load_note_pool(pool_file2)
+            self.assertEqual(list(p_gt["own_notes"].keys()), ["1001655111715509"])
+
 
 if __name__ == "__main__":
     unittest.main()

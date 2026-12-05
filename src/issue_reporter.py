@@ -892,19 +892,24 @@ def open_feedback_dialog(
     worker_url = str(meta.get("feedback_worker_url") or "").strip()
     app_key = str(meta.get("feedback_app_key") or "").strip()
 
-    C_BG = "#F3F8FF"
+    C_BG = "#F5F8FF"
     C_CARD = "#FFFFFF"
-    C_WELL = "#EBF3FF"
-    C_BORDER = "#C8DAF5"
-    C_INK = "#142342"
-    C_MUTED = "#4B5E82"
+    C_WELL = "#EAF1FF"
+    C_WELL_HOVER = "#DCE7FF"
+    C_BORDER = "#1D2F55"
+    C_INPUT_BORDER = "#B9CCF0"
+    C_DIVIDER = "#DCE6FA"
+    C_INK = "#101B33"
+    C_MUTED = "#435370"
     C_BLUE = "#1B5BFF"
-    C_BLUE_DARK = "#1242C4"
-    C_ORANGE = "#FF5A1F"
-    C_ORANGE_DARK = "#DE440C"
+    C_BLUE_DARK = "#1139A6"
+    C_ORANGE = "#FF5126"
+    C_ORANGE_DARK = "#E03A12"
+    C_GOLD = "#FFB703"
     C_ERR_BG = "#FFF0F3"
     C_ERR_BORDER = "#E11D48"
     C_ERR_FG = "#9F1239"
+    font_family = "Microsoft YaHei UI" if pc.IS_WINDOWS else "Noto Sans CJK SC"
 
     valid_cats = {k for k, *_ in ISSUE_CATEGORIES}
     init_cat = initial_category if initial_category in valid_cats else "bug"
@@ -950,25 +955,48 @@ def open_feedback_dialog(
     submitting = [False]
     wrap_targets: list[tuple[object, int]] = []
 
-    # 1. 顶栏（固定在顶部）
-    hdr = tk.Frame(dlg, bg=C_BG)
-    hdr.pack(side="top", fill="x", padx=16, pady=(14, 8))
+    # 0. 顶部 3 色校园运动彩带（与主控制台 / 更新日志完全一致）
+    ribbon = tk.Frame(dlg, bg=C_BLUE, height=4)
+    ribbon.pack(side="top", fill="x")
+    ribbon.pack_propagate(False)
+    tk.Frame(ribbon, bg=C_BLUE).place(relx=0.0, rely=0.0, relwidth=0.52, relheight=1.0)
+    tk.Frame(ribbon, bg=C_ORANGE).place(relx=0.52, rely=0.0, relwidth=0.30, relheight=1.0)
+    tk.Frame(ribbon, bg=C_GOLD).place(relx=0.82, rely=0.0, relwidth=0.18, relheight=1.0)
+
+    # 1. 白底顶栏 + 2px 墨蓝底线（固定在顶部）
+    hdr_shell = tk.Frame(dlg, bg=C_CARD)
+    hdr_shell.pack(side="top", fill="x")
+    hdr = tk.Frame(hdr_shell, bg=C_CARD)
+    hdr.pack(fill="x", padx=16, pady=(12, 10))
+    tk.Frame(hdr_shell, bg=C_INK, height=2).pack(fill="x")
+
+    tk.Label(
+        hdr,
+        text="异常上报" if auto_error_banner else "FEEDBACK",
+        bg=C_ERR_BORDER if auto_error_banner else C_GOLD,
+        fg="#FFFFFF" if auto_error_banner else C_INK,
+        font=(font_family, 8, "bold"),
+        padx=7,
+        pady=2,
+        highlightbackground=C_INK,
+        highlightthickness=1,
+    ).pack(side="left", padx=(0, 8))
     tk.Label(
         hdr,
         text="程序异常一键上报" if auto_error_banner else "反馈 Bug / 提改进建议",
-        bg=C_BG,
+        bg=C_CARD,
         fg=C_ERR_FG if auto_error_banner else C_INK,
-        font=("Microsoft YaHei UI", 13, "bold"),
+        font=(font_family, 12, "bold"),
     ).pack(side="left")
     badge_txt = f"{meta['version']} · 免登直投" if worker_url else f"{meta['version']} · 自动脱敏"
     tk.Label(
         hdr,
         text=badge_txt,
-        bg="#DCE9FF",
+        bg=C_WELL,
         fg=C_BLUE_DARK,
-        font=("Microsoft YaHei UI", 8, "bold"),
-        padx=9,
-        pady=3,
+        font=(font_family, 8, "bold"),
+        padx=8,
+        pady=2,
     ).pack(side="right")
 
     if auto_error_banner:
@@ -980,13 +1008,13 @@ def open_feedback_dialog(
             padx=10,
             pady=7,
         )
-        banner.pack(side="top", fill="x", padx=16, pady=(0, 8))
+        banner.pack(side="top", fill="x", padx=16, pady=(8, 0))
         lbl_banner = tk.Label(
             banner,
             text=sanitize_text(auto_error_banner),
             bg=C_ERR_BG,
             fg=C_ERR_FG,
-            font=("Microsoft YaHei UI", 8, "bold"),
+            font=(font_family, 8, "bold"),
             anchor="w",
             justify="left",
             wraplength=max(360, init_w - 60),
@@ -995,15 +1023,18 @@ def open_feedback_dialog(
         wrap_targets.append((lbl_banner, 60))
 
     # 2. 底部固定栏（必须在中间表单之前 pack(side="bottom")，确保任何 DPI/屏幕高度下提交按钮永不被挤出）
-    footer_wrap = tk.Frame(dlg, bg=C_BG)
-    footer_wrap.pack(side="bottom", fill="x", padx=16, pady=(6, 12))
+    footer_wrap = tk.Frame(dlg, bg=C_CARD)
+    footer_wrap.pack(side="bottom", fill="x")
+    tk.Frame(footer_wrap, bg=C_DIVIDER, height=1).pack(side="top", fill="x")
+    footer_inner = tk.Frame(footer_wrap, bg=C_CARD)
+    footer_inner.pack(fill="x", padx=16, pady=(8, 12))
 
     lbl_status = tk.Label(
-        footer_wrap,
+        footer_inner,
         textvariable=var_status,
-        bg=C_BG,
+        bg=C_CARD,
         fg=C_MUTED,
-        font=("Microsoft YaHei UI", 8),
+        font=(font_family, 8),
         anchor="w",
         justify="left",
         wraplength=max(360, init_w - 40),
@@ -1011,27 +1042,30 @@ def open_feedback_dialog(
     lbl_status.pack(side="bottom", fill="x", pady=(6, 0))
     wrap_targets.append((lbl_status, 40))
 
-    btn_bar = tk.Frame(footer_wrap, bg=C_BG)
+    btn_bar = tk.Frame(footer_inner, bg=C_CARD)
     btn_bar.pack(side="bottom", fill="x")
 
-    # 3. 中间表单区（Canvas + 按需滚动条，高 DPI 或矮屏时可平滑滚动）
+    # 3. 中间表单区（Canvas + 按需滚动条，漫画硬阴影白卡）
     body_wrap = tk.Frame(dlg, bg=C_BG)
-    body_wrap.pack(side="top", fill="both", expand=True, padx=16, pady=(0, 4))
+    body_wrap.pack(side="top", fill="both", expand=True, padx=16, pady=(10, 10))
 
     scroll_canvas = tk.Canvas(body_wrap, bg=C_BG, bd=0, highlightthickness=0)
     v_scroll = tk.Scrollbar(body_wrap, orient="vertical", command=scroll_canvas.yview)
     scroll_canvas.configure(yscrollcommand=v_scroll.set)
     scroll_canvas.pack(side="left", fill="both", expand=True)
 
-    card = tk.Frame(scroll_canvas, bg=C_CARD, highlightbackground=C_BORDER, highlightthickness=1)
-    card_win_id = scroll_canvas.create_window((0, 0), window=card, anchor="nw")
+    card_shadow = tk.Frame(scroll_canvas, bg=C_BORDER)
+    card = tk.Frame(card_shadow, bg=C_CARD, highlightbackground=C_BORDER, highlightthickness=1)
+    card.pack(fill="both", expand=True, padx=(0, 3), pady=(0, 3))
+    tk.Frame(card, bg=C_BLUE, height=3).pack(fill="x")
+    card_win_id = scroll_canvas.create_window((0, 0), window=card_shadow, anchor="nw")
     scroll_shown = [False]
 
     def _sync_scroll_layout(_event=None) -> None:
         try:
             cw = max(320, scroll_canvas.winfo_width())
             ch = max(120, scroll_canvas.winfo_height())
-            req_h = card.winfo_reqheight()
+            req_h = card_shadow.winfo_reqheight()
             need_scroll = req_h > (ch + 2)
             if need_scroll and not scroll_shown[0]:
                 v_scroll.pack(side="right", fill="y", padx=(4, 0))
@@ -1053,6 +1087,7 @@ def open_feedback_dialog(
         except Exception:
             pass
 
+    card_shadow.bind("<Configure>", _sync_scroll_layout)
     card.bind("<Configure>", _sync_scroll_layout)
     scroll_canvas.bind("<Configure>", _sync_scroll_layout)
 
@@ -1062,7 +1097,7 @@ def open_feedback_dialog(
         text="1. 反馈类型",
         bg=C_CARD,
         fg=C_BLUE_DARK,
-        font=("Microsoft YaHei UI", 9, "bold"),
+        font=(font_family, 9, "bold"),
         anchor="w",
     ).pack(fill="x", padx=12, pady=(10, 4))
     cat_grid = tk.Frame(card, bg=C_CARD)
@@ -1081,10 +1116,12 @@ def open_feedback_dialog(
             selectcolor=C_WELL,
             activebackground=C_CARD,
             activeforeground=C_BLUE,
-            font=("Microsoft YaHei UI", 9),
+            bd=0,
+            highlightthickness=0,
+            font=(font_family, 9),
             anchor="w",
             cursor="hand2",
-        ).grid(row=r_c, column=c_c, sticky="w", padx=(0, 10), pady=1)
+        ).grid(row=r_c, column=c_c, sticky="w", padx=(0, 10), pady=2)
 
     # 2. 简短标题
     tk.Label(
@@ -1092,7 +1129,7 @@ def open_feedback_dialog(
         text="2. 简短标题（必填）",
         bg=C_CARD,
         fg=C_BLUE_DARK,
-        font=("Microsoft YaHei UI", 9, "bold"),
+        font=(font_family, 9, "bold"),
         anchor="w",
     ).pack(fill="x", padx=12, pady=(2, 4))
     ent_title = tk.Entry(
@@ -1102,9 +1139,9 @@ def open_feedback_dialog(
         fg=C_INK,
         insertbackground=C_INK,
         relief="flat",
-        highlightbackground=C_BORDER,
+        highlightbackground=C_INPUT_BORDER,
         highlightthickness=1,
-        font=("Microsoft YaHei UI", 10),
+        font=(font_family, 10),
     )
     ent_title.pack(fill="x", padx=12, pady=(0, 8), ipady=5)
 
@@ -1114,7 +1151,7 @@ def open_feedback_dialog(
         text="3. 问题描述 / 复现步骤 / 改进想法",
         bg=C_CARD,
         fg=C_BLUE_DARK,
-        font=("Microsoft YaHei UI", 9, "bold"),
+        font=(font_family, 9, "bold"),
         anchor="w",
     ).pack(fill="x", padx=12, pady=(0, 4))
     txt_desc = tk.Text(
@@ -1123,9 +1160,9 @@ def open_feedback_dialog(
         fg=C_INK,
         insertbackground=C_INK,
         relief="flat",
-        highlightbackground=C_BORDER,
+        highlightbackground=C_INPUT_BORDER,
         highlightthickness=1,
-        font=("Microsoft YaHei UI", 9),
+        font=(font_family, 9),
         height=6,
         wrap="word",
         padx=8,
@@ -1141,7 +1178,7 @@ def open_feedback_dialog(
         text="4. 联系方式 / 昵称（选填，便于修复后回复）",
         bg=C_CARD,
         fg=C_BLUE_DARK,
-        font=("Microsoft YaHei UI", 9, "bold"),
+        font=(font_family, 9, "bold"),
         anchor="w",
     ).pack(fill="x", padx=12, pady=(0, 4))
     ent_note = tk.Entry(
@@ -1151,9 +1188,9 @@ def open_feedback_dialog(
         fg=C_INK,
         insertbackground=C_INK,
         relief="flat",
-        highlightbackground=C_BORDER,
+        highlightbackground=C_INPUT_BORDER,
         highlightthickness=1,
-        font=("Microsoft YaHei UI", 9),
+        font=(font_family, 9),
     )
     ent_note.pack(fill="x", padx=12, pady=(0, 8), ipady=4)
 
@@ -1167,12 +1204,14 @@ def open_feedback_dialog(
         selectcolor=C_WELL,
         activebackground=C_CARD,
         activeforeground=C_BLUE,
-        font=("Microsoft YaHei UI", 8),
+        bd=0,
+        highlightthickness=0,
+        font=(font_family, 8),
         anchor="w",
         justify="left",
         wraplength=max(320, init_w - 86),
     )
-    chk_diag.pack(fill="x", padx=10, pady=(0, 2))
+    chk_diag.pack(fill="x", padx=12, pady=(0, 3))
     wrap_targets.append((chk_diag, 86))
 
     chk_shot = tk.Checkbutton(
@@ -1184,12 +1223,14 @@ def open_feedback_dialog(
         selectcolor=C_WELL,
         activebackground=C_CARD,
         activeforeground=C_BLUE,
-        font=("Microsoft YaHei UI", 8),
+        bd=0,
+        highlightthickness=0,
+        font=(font_family, 8),
         anchor="w",
         justify="left",
         wraplength=max(320, init_w - 86),
     )
-    chk_shot.pack(fill="x", padx=10, pady=(0, 4))
+    chk_shot.pack(fill="x", padx=12, pady=(0, 5))
     wrap_targets.append((chk_shot, 86))
 
     if callable(show_mute_session_cb):
@@ -1203,12 +1244,14 @@ def open_feedback_dialog(
             selectcolor=C_ERR_BG,
             activebackground=C_CARD,
             activeforeground=C_ERR_FG,
-            font=("Microsoft YaHei UI", 8, "bold"),
+            bd=0,
+            highlightthickness=0,
+            font=(font_family, 8, "bold"),
             anchor="w",
             justify="left",
             wraplength=max(320, init_w - 86),
         )
-        chk_mute.pack(fill="x", padx=10, pady=(0, 4))
+        chk_mute.pack(fill="x", padx=12, pady=(0, 5))
         wrap_targets.append((chk_mute, 86))
 
     env_preview = (
@@ -1222,7 +1265,7 @@ def open_feedback_dialog(
         text=env_preview,
         bg=C_WELL,
         fg=C_MUTED,
-        font=("Microsoft YaHei UI", 8),
+        font=(font_family, 8),
         anchor="w",
         justify="left",
         wraplength=max(320, init_w - 76),
@@ -1388,56 +1431,69 @@ def open_feedback_dialog(
             ):
                 _fallback_open_github()
 
-    # 填充已固定在底部的按钮栏
-    tk.Button(
+    # 填充已固定在底部的按钮栏（对齐校园漫画风：次按钮浅蓝+墨蓝框，主按钮高饱和炽橙/宝蓝 + hover 变色）
+    btn_zip = tk.Button(
         btn_bar,
         text="📦 导出完整现场包",
         command=_on_export_zip,
-        bg="#FFFFFF",
+        bg=C_WELL,
         fg=C_INK,
-        activebackground="#E2EEFF",
-        activeforeground=C_BLUE_DARK,
+        activebackground=C_WELL_HOVER,
+        activeforeground=C_INK,
         relief="flat",
+        bd=0,
         highlightbackground=C_BORDER,
         highlightthickness=1,
-        font=("Microsoft YaHei UI", 9),
+        font=(font_family, 9),
         padx=10,
-        pady=7,
+        pady=6,
         cursor="hand2",
-    ).pack(side="left", padx=(0, 8))
+    )
+    btn_zip.pack(side="left", padx=(0, 8))
+    btn_zip.bind("<Enter>", lambda _e: btn_zip.configure(bg=C_WELL_HOVER))
+    btn_zip.bind("<Leave>", lambda _e: btn_zip.configure(bg=C_WELL))
 
-    tk.Button(
+    btn_copy = tk.Button(
         btn_bar,
         text="📋 复制精简诊断摘要",
         command=_on_copy_chat,
-        bg="#FFFFFF",
+        bg=C_WELL,
         fg=C_INK,
-        activebackground="#E2EEFF",
-        activeforeground=C_BLUE_DARK,
+        activebackground=C_WELL_HOVER,
+        activeforeground=C_INK,
         relief="flat",
+        bd=0,
         highlightbackground=C_BORDER,
         highlightthickness=1,
-        font=("Microsoft YaHei UI", 9),
+        font=(font_family, 9),
         padx=10,
-        pady=7,
+        pady=6,
         cursor="hand2",
-    ).pack(side="left", padx=(0, 8))
+    )
+    btn_copy.pack(side="left", padx=(0, 8))
+    btn_copy.bind("<Enter>", lambda _e: btn_copy.configure(bg=C_WELL_HOVER))
+    btn_copy.bind("<Leave>", lambda _e: btn_copy.configure(bg=C_WELL))
 
+    submit_bg = C_ORANGE if worker_url else C_BLUE
+    submit_hover = C_ORANGE_DARK if worker_url else C_BLUE_DARK
     btn_submit = tk.Button(
         btn_bar,
         text="🚀 免登一键提交" if worker_url else "🚀 打开 GitHub 提交",
         command=_on_submit_primary,
-        bg=C_ORANGE if worker_url else C_BLUE,
+        bg=submit_bg,
         fg="#FFFFFF",
-        activebackground=C_ORANGE_DARK if worker_url else C_BLUE_DARK,
+        activebackground=submit_hover,
         activeforeground="#FFFFFF",
         relief="flat",
-        font=("Microsoft YaHei UI", 9, "bold"),
+        bd=0,
+        font=(font_family, 9, "bold"),
         padx=12,
         pady=7,
         cursor="hand2",
     )
     btn_submit.pack(side="right", fill="x", expand=True)
+    btn_submit.bind("<Enter>", lambda _e: btn_submit.configure(bg=submit_hover) if str(btn_submit["state"]) == "normal" else None)
+    btn_submit.bind("<Leave>", lambda _e: btn_submit.configure(bg=submit_bg) if str(btn_submit["state"]) == "normal" else None)
 
     dlg.after(30, _sync_scroll_layout)
     return dlg

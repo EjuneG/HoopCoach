@@ -1,4 +1,4 @@
-import { state } from "./state.js";
+import { state, hooks } from "./state.js";
 import { $, esc, avatarHtml, equipIcoHtml } from "./utils.js";
 import { apiGet } from "./api.js";
 
@@ -26,6 +26,8 @@ export async function pollLiveNow() {
   try {
     const data = await apiGet("/api/live");
     state.liveLast = data;
+    hooks.syncCompatCoreFromLive?.(data, false);
+    hooks.syncPlannerCharFromLive?.(data, false);
     renderLive(data);
   } catch (err) {
     $("live-status-label").textContent = "读取实时状态失败";

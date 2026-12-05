@@ -11,13 +11,14 @@ import json
 import os
 import sys
 import tempfile
-from typing import Optional
+from typing import Callable, Optional
 
 import game_constants
 import storage_io
 from hud_badges import (
     DEFAULT_HUD_ANCHORS,
     load_ui_anchor_coords as shared_load_ui_anchor_coords,
+    normalize_hud_positions,
 )
 from platform_compat import (
     BASE_DIR,
@@ -502,11 +503,11 @@ GASHAPON_CFG_NOTES = {
     116: {"score": 86, "stat": 104, "gain": 100, "orig_price": 120, "tag": "🌈体能彩蛋(体能+100+队友大涨)", "short": "🌈体能+100彩蛋"},
     117: {"score": 86, "stat": 105, "gain": 100, "orig_price": 120, "tag": "🌈运控彩蛋(运控+100+队友大涨)", "short": "🌈运控+100彩蛋"},
     118: {"score": 91, "stat": 106, "gain": 100, "orig_price": 120, "tag": "🌈意识彩蛋(意识+100+队友大涨)", "short": "🌈意识+100彩蛋"},
-    # 精力与持续回体系列（107当场满体+上限+10；22/23/24为持续4天每天结束回10/20/30体）
+    # 精力与持续回体系列（107当场满体+上限+10；22/23/24实机20/20样本实锤：当场立刻回40/60/90体 + 挂state:306/307/308持续5天每日结束回10/20/30体）
     107: {"score": 92, "tag": "⚡T0破限满体蛋(体力上限+10且当场回满)", "short": "⚡满体+上限10", "ps_gain": 95},
-    24:  {"score": 85, "tag": "⚡4天每日回30体(state:308,共+120体)", "short": "⚡4天日回30体", "ps_gain": 30, "daily_ps": 30},
-    23:  {"score": 82, "tag": "⚡4天每日回20体(state:307,共+80体)", "short": "⚡4天日回20体", "ps_gain": 20, "daily_ps": 20},
-    22:  {"score": 76, "tag": "⚡4天每日回10体(state:306,共+40体)", "short": "⚡4天日回10体", "ps_gain": 10, "daily_ps": 10},
+    24:  {"score": 88, "tag": "⚡立回90体+5天日回30体(state:308)", "short": "⚡立回90+日回30", "ps_gain": 90, "daily_ps": 30},
+    23:  {"score": 84, "tag": "⚡立回60体+5天日回20体(state:307)", "short": "⚡立回60+日回20", "ps_gain": 60, "daily_ps": 20},
+    22:  {"score": 80, "tag": "⚡立回40体+5天日回10体(state:306)", "short": "⚡立回40+日回10", "ps_gain": 40, "daily_ps": 10},
     # 周六零用钱补助系列（58/59/60 -> state:322/323/492，越早买返钱越多，末周买0收益）
     60:  {"score": 90, "sat_gold": 110, "tag": "💰周六补助++(后续每周六+110金)", "short": "💰每周六+110金"},
     59:  {"score": 82, "sat_gold": 80,  "tag": "💰周六补助+(后续每周六+80金)", "short": "💰每周六+80金"},
@@ -879,6 +880,7 @@ def get_default_hud_config() -> dict:
         "strategy_name": "training_flow",
         "follow_game_focus": True,
         "minimize_to_tray": True,
+        "hud_positions": {},
         "recommendations": {key: True for key, *_ in HUD_RECOMMENDATION_SPECS},
         "focus": {
             "stat": None,
@@ -924,6 +926,8 @@ def _normalize_hud_config_dict(raw: Optional[dict]) -> dict:
         normalized["follow_game_focus"] = bool(raw["follow_game_focus"])
     if "minimize_to_tray" in raw:
         normalized["minimize_to_tray"] = bool(raw["minimize_to_tray"])
+    if "hud_positions" in raw:
+        normalized["hud_positions"] = normalize_hud_positions(raw.get("hud_positions"))
     recs = raw.get("recommendations", raw)
     if isinstance(recs, dict):
         for key, *_ in HUD_RECOMMENDATION_SPECS:
@@ -968,30 +972,264 @@ def resolve_hud_rec_keys(raw_items: list[str]) -> tuple[list[str], list[str]]:
 
 
 def print_hud_config_summary(cfg: Optional[dict] = None, header_note: str = ""):
-    """以清爽表格打印当前 HUD 推荐开关配置与 CLI 快捷用法。"""
+    """以清爽表格打印当前 HUD 样式、模式与推荐开关配置。"""
     cur = cfg if isinstance(cfg, dict) else load_hud_config()
     if header_note:
         print(header_note)
-    print(f"⚙️ 星奈 HUD 推荐开关配置 ({HUD_CONFIG_FILE})：")
-    for key, label, desc, _ in HUD_RECOMMENDATION_SPECS:
-        enabled = is_hud_rec_enabled(cur, key)
-        mark = "✅ 开" if enabled else "⛔ 关"
-        print(f"  {mark}  {key:<10} [{label}]  — {desc}")
+    is_diegetic = bool(cur.get("diegetic_mode", True))
+    style_str = "🏷️ 贴身角标 (badge)" if is_diegetic else "🃏 紧凑卡片 (card)"
+    sk_mode = _normalize_skill_mode(cur.get("skill_mode"))
+    skill_str = "⚔️ 实战优先 (combat)" if sk_mode == "combat" else "🏆 评分优先 (score)"
     fc = _normalize_focus_dict(cur.get("focus"))
     if fc["stat"] is not None:
         st_nm = STAT_NAMES.get(fc["stat"], str(fc["stat"]))
-        print(f"\n🎯 专项偏科模式：✅ 开启【{st_nm}特化】 (倍率 ×{fc['bonus']:.2f} · 局内可点 HUD 顶栏小开关随时切换)")
+        focus_str = f"🎯 {st_nm}特化 (×{fc['bonus']:.2f})"
     else:
         last_nm = STAT_NAMES.get(fc["last_stat"], "投射")
-        print(f"\n🎯 专项偏科模式：⚪ 关闭（纯评分模式 · 默认记忆目标: {last_nm}，倍率 ×{fc['bonus']:.2f}）")
-    print("\n💡 快捷切换（后台运行中的 HUD 会自动热刷新，无需重启）：")
-    print("  hud focus 投射      开启投射专项特化（支持六维任意属性，如 投射/弹跳/防守/体能/运控/意识）")
-    print("  hud focus off       关闭专项特化，切回纯评分模式")
-    print("  hud on <项...>      开启指定推荐（如: hud on story / hud on all）")
-    print("  hud off <项...>     关闭指定推荐（如: hud off story / hud off 剧情 次选）")
-    print("  hud toggle <项...>  反转开关状态（如: hud toggle story shop）")
-    print("  hud only <项...>    仅开启指定几项、其余关闭（如: hud only train skill）")
-    print("  hud cfg reset       全部恢复默认开启（并关闭专项特化）")
+        focus_str = f"⚪ 关闭（纯评分 · 记忆: {last_nm}）"
+
+    print(f"⚙️ 星奈 HUD 当前配置 ({get_effective_hud_config_file()})：")
+    print(f"  [s] HUD 样式 ：{style_str}")
+    print(f"  [m] 选技模式 ：{skill_str}")
+    print(f"  [f] 专项特化 ：{focus_str}")
+    print("── 推荐开关 ──")
+    for idx, (key, label, desc, _) in enumerate(HUD_RECOMMENDATION_SPECS, start=1):
+        enabled = is_hud_rec_enabled(cur, key)
+        mark = "✅ 开" if enabled else "⛔ 关"
+        print(f"  [{idx}] {mark}  {key:<10} [{label}]  — {desc}")
+    print("\n💡 快捷切换（全部实时热生效，无需重启 HUD）：")
+    print("  hud set               进入交互式数字开关菜单（最省心，免记参数）")
+    print("  hud style [贴身|卡片]  一键切换贴身角标 / 紧凑卡片样式")
+    print("  hud skill [实战|评分]  一键切换实战优先 / 评分优先选技")
+    print("  hud focus [属性|off]   开启/关闭六维专项特化（如: hud focus 投射）")
+    print("  hud on/off <项...>     开关单项推荐（如: hud off 剧情 / hud on all）")
+
+
+def apply_hud_style_cli_action(raw_args: Optional[list[str]] = None) -> int:
+    """处理 CLI HUD 样式切换（贴身角标 diegetic_mode=True ↔ 紧凑卡片 diegetic_mode=False）。"""
+    cfg = load_hud_config()
+    cur_diegetic = bool(cfg.get("diegetic_mode", True))
+    args = [str(a).strip() for a in (raw_args or []) if str(a).strip()]
+
+    if args and args[0].lower() in ("show", "status", "ls"):
+        cur_lbl = "🏷️ 贴身角标 (badge)" if cur_diegetic else "🃏 紧凑卡片 (card)"
+        print(f"🎨 当前 HUD 样式：{cur_lbl}")
+        print("💡 用法: hud style（直接切换）| hud style 贴身 | hud style 卡片")
+        return 0
+
+    if not args or args[0].lower() in ("toggle", "sw", "切换"):
+        next_diegetic = not cur_diegetic
+    else:
+        tok = args[0].lower()
+        if tok in ("diegetic", "badge", "badges", "pin", "贴身", "角标", "贴身角标", "原生", "1", "on", "true"):
+            next_diegetic = True
+        elif tok in ("compact", "card", "classic", "float", "floating", "卡片", "紧凑", "经典", "经典卡片", "紧凑卡片", "2", "off", "false"):
+            next_diegetic = False
+        else:
+            print(f"❌ 无法识别的 HUD 样式: {args[0]}")
+            print("   可用样式: 贴身 / 卡片（或 badge / card，不带参数直接切换）")
+            return 1
+
+    cfg["diegetic_mode"] = next_diegetic
+    save_hud_config(cfg)
+    if next_diegetic:
+        print("🏷️ HUD 样式已切为【贴身角标】（后台 HUD 自动热切换，无需重启）。")
+    else:
+        print("🃏 HUD 样式已切为【紧凑卡片】（后台 HUD 自动热切换，无需重启）。")
+    return 0
+
+
+def apply_hud_skill_mode_cli_action(raw_args: Optional[list[str]] = None) -> int:
+    """处理 CLI 选技模式切换（实战优先 combat ↔ 评分优先 score）。"""
+    cfg = load_hud_config()
+    cur_mode = _normalize_skill_mode(cfg.get("skill_mode"))
+    args = [str(a).strip() for a in (raw_args or []) if str(a).strip()]
+
+    if args and args[0].lower() in ("show", "status", "ls"):
+        cur_lbl = "⚔️ 实战优先 (combat)" if cur_mode == "combat" else "🏆 评分优先 (score)"
+        print(f"🎯 当前选技模式：{cur_lbl}")
+        print("💡 用法: hud skill（直接切换）| hud skill 实战 | hud skill 评分")
+        return 0
+
+    if not args or args[0].lower() in ("toggle", "sw", "切换"):
+        next_mode = "score" if cur_mode == "combat" else "combat"
+    else:
+        tok = args[0].lower()
+        if tok in ("combat", "fight", "pvp", "battle", "实战", "打架", "实战优先"):
+            next_mode = "combat"
+        elif tok in ("score", "rating", "rank", "评分", "冲分", "评分优先"):
+            next_mode = "score"
+        else:
+            print(f"❌ 无法识别的选技模式: {args[0]}")
+            print("   可用模式: 实战 / 评分（或 combat / score，不带参数直接切换）")
+            return 1
+
+    cfg["skill_mode"] = next_mode
+    save_hud_config(cfg)
+    if next_mode == "combat":
+        print("⚔️ 选技模式已切为【实战优先】（后台 HUD 自动热刷新）。")
+    else:
+        print("🏆 选技模式已切为【评分优先】（后台 HUD 自动热刷新）。")
+    return 0
+
+
+def run_hud_config_interactive_menu(input_fn: Optional[Callable[[str], str]] = None) -> int:
+    """交互式 HUD 实时设置面板（零外部依赖，修改即落盘并触发后台 HUD 热刷新）。"""
+    if input_fn is None and not sys.stdin.isatty():
+        print_hud_config_summary(load_hud_config())
+        return 0
+
+    reader = input_fn or input
+    focus_cycle_order = list(STAT_NAMES.keys())
+    spec_keys = [spec[0] for spec in HUD_RECOMMENDATION_SPECS]
+    spec_labels = {spec[0]: spec[1] for spec in HUD_RECOMMENDATION_SPECS}
+    banner = ""
+
+    def _render(cur_cfg: dict, note: str = "") -> None:
+        is_diegetic = bool(cur_cfg.get("diegetic_mode", True))
+        style_now = "🏷️ 贴身角标" if is_diegetic else "🃏 紧凑卡片"
+        style_alt = "紧凑卡片" if is_diegetic else "贴身角标"
+        sk_mode = _normalize_skill_mode(cur_cfg.get("skill_mode"))
+        sk_now = "⚔️ 实战优先" if sk_mode == "combat" else "🏆 评分优先"
+        sk_alt = "评分优先" if sk_mode == "combat" else "实战优先"
+        fc = _normalize_focus_dict(cur_cfg.get("focus"))
+        if fc["stat"] is not None:
+            fc_now = f"🎯 {STAT_NAMES.get(fc['stat'], str(fc['stat']))}特化 (×{fc['bonus']:.2f})"
+        else:
+            fc_now = "⚪ 关闭（纯评分）"
+
+        print("\n⚙️ 星奈 HUD 实时设置（改完立即热生效，直接回车退出）")
+        print("──────────────────────────────────────────────")
+        if note:
+            print(f"  {note}")
+            print("──────────────────────────────────────────────")
+        print(f"  [s] HUD 样式 ：{style_now}   (↔ {style_alt})")
+        print(f"  [m] 选技模式 ：{sk_now}   (↔ {sk_alt})")
+        print(f"  [f] 专项特化 ：{fc_now}   (敲 f 轮换 / f 投射 / f 关)")
+        print("── 推荐开关 ──────────────────────────────────")
+        for idx, (key, label, _, _) in enumerate(HUD_RECOMMENDATION_SPECS, start=1):
+            mark = "✅ 开" if is_hud_rec_enabled(cur_cfg, key) else "⛔ 关"
+            print(f"  [{idx}] {mark}  {label:<6} ({key})")
+        print("──────────────────────────────────────────────")
+        print("  输入编号或指令（支持组合，如 2 6 / s m / f 投射 / all / reset / 回车退出）")
+
+    while True:
+        cfg = load_hud_config()
+        _render(cfg, banner)
+        banner = ""
+        try:
+            raw = reader("👉 切换项: ")
+        except (EOFError, KeyboardInterrupt):
+            print("\n👋 设置已保存。")
+            return 0
+
+        text = str(raw or "").strip()
+        if not text or text.lower() in ("q", "quit", "exit", "0", "退出"):
+            print("👋 设置已保存。")
+            return 0
+
+        tokens = [t for t in text.replace("，", " ").replace(",", " ").split() if t]
+        if not tokens:
+            print("👋 设置已保存。")
+            return 0
+
+        changes: list[str] = []
+        errors: list[str] = []
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            tl = tok.lower()
+            if tl in ("r", "reset", "重置", "恢复默认"):
+                cfg = get_default_hud_config()
+                changes.append("全部恢复默认")
+                i += 1
+                continue
+            if tl in ("all", "allon", "全开", "全部开启"):
+                for k in spec_keys:
+                    cfg["recommendations"][k] = True
+                changes.append("推荐项全开")
+                i += 1
+                continue
+            if tl in ("alloff", "全关", "全部关闭"):
+                for k in spec_keys:
+                    cfg["recommendations"][k] = False
+                changes.append("推荐项全关")
+                i += 1
+                continue
+            if tl in ("s", "style", "样式"):
+                cfg["diegetic_mode"] = not bool(cfg.get("diegetic_mode", True))
+                changes.append("样式→" + ("贴身角标" if cfg["diegetic_mode"] else "紧凑卡片"))
+                i += 1
+                continue
+            if tl in ("m", "mode", "选技", "选技模式"):
+                cur_sk = _normalize_skill_mode(cfg.get("skill_mode"))
+                next_sk = "score" if cur_sk == "combat" else "combat"
+                cfg["skill_mode"] = next_sk
+                changes.append("选技→" + ("实战优先" if next_sk == "combat" else "评分优先"))
+                i += 1
+                continue
+            if tl in ("f", "focus", "特化"):
+                fc = _normalize_focus_dict(cfg.get("focus"))
+                next_tok = tokens[i + 1].lower() if (i + 1) < len(tokens) else ""
+                if next_tok in ("off", "none", "0", "关", "关闭", "clear"):
+                    fc["stat"] = None
+                    cfg["focus"] = fc
+                    changes.append("特化→关闭")
+                    i += 2
+                    continue
+                if next_tok in FOCUS_STAT_ALIASES:
+                    fc["stat"] = FOCUS_STAT_ALIASES[next_tok]
+                    fc["last_stat"] = fc["stat"]
+                    cfg["focus"] = fc
+                    changes.append(f"特化→{STAT_NAMES.get(fc['stat'], fc['stat'])}")
+                    i += 2
+                    continue
+                # 不带目标属性时：关闭 -> 投射 -> 弹跳 -> 防守 -> 体能 -> 运控 -> 意识 -> 关闭 循环
+                if fc["stat"] is None:
+                    fc["stat"] = focus_cycle_order[0]
+                    fc["last_stat"] = fc["stat"]
+                    changes.append(f"特化→{STAT_NAMES.get(fc['stat'], fc['stat'])}")
+                else:
+                    try:
+                        pos = focus_cycle_order.index(fc["stat"])
+                    except ValueError:
+                        pos = -1
+                    if pos + 1 < len(focus_cycle_order):
+                        fc["stat"] = focus_cycle_order[pos + 1]
+                        fc["last_stat"] = fc["stat"]
+                        changes.append(f"特化→{STAT_NAMES.get(fc['stat'], fc['stat'])}")
+                    else:
+                        fc["stat"] = None
+                        changes.append("特化→关闭")
+                cfg["focus"] = fc
+                i += 1
+                continue
+            if tok.isdigit():
+                idx = int(tok)
+                if 1 <= idx <= len(spec_keys):
+                    k = spec_keys[idx - 1]
+                    nxt = not bool(cfg["recommendations"].get(k, True))
+                    cfg["recommendations"][k] = nxt
+                    changes.append(f"{spec_labels[k]}→{'开' if nxt else '关'}")
+                    i += 1
+                    continue
+            mapped = _HUD_REC_ALIAS_MAP.get(tl)
+            if mapped:
+                nxt = not bool(cfg["recommendations"].get(mapped, True))
+                cfg["recommendations"][mapped] = nxt
+                changes.append(f"{spec_labels[mapped]}→{'开' if nxt else '关'}")
+                i += 1
+                continue
+            errors.append(tok)
+            i += 1
+
+        if changes:
+            save_hud_config(cfg)
+            banner = "✅ 已热更新：" + "、".join(changes)
+            if errors:
+                banner += f"（忽略未知项: {', '.join(errors)}）"
+        elif errors:
+            banner = f"⚠️ 未识别输入: {', '.join(errors)}（可敲 s / m / f / 1~{len(spec_keys)} / 回车退出）"
 
 
 def apply_hud_focus_cli_action(raw_args: Optional[list[str]] = None) -> int:

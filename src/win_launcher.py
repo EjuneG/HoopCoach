@@ -551,6 +551,7 @@ class LQSNCoachDesktopApp:
             store_item_catalog=lc.STORE_ITEM_CATALOG,
         )
         self.hud.on_diegetic_changed_cb = self._on_hud_diegetic_synced
+        self.hud.on_positions_changed_cb = self._on_hud_positions_synced
         self.var_diegetic_mode.set("diegetic" if self.hud.diegetic_mode else "compact")
         self._sync_mode_segment_styles()
         self._sync_skill_mode_segment_styles()
@@ -2309,11 +2310,11 @@ class LQSNCoachDesktopApp:
     def _refresh_hud_hint_text(self) -> None:
         if self.var_diegetic_mode.get() == "diegetic":
             self.var_hud_hint.set(
-                "鼠标完全穿透 · 过场与切窗自动隐身（建议游戏设为无边框窗口化）"
+                "长按浮窗 0.5s 解锁拖动（自动记住位置） · 贴身角标 100% 鼠标点穿"
             )
         else:
             self.var_hud_hint.set(
-                "按住顶栏拖动 · 右键折叠 · 正文区鼠标直接点穿游戏"
+                "长按顶栏 0.5s 解锁拖动（自动记住位置） · 右键折叠 · 正文鼠标点穿"
             )
 
     def _on_diegetic_mode_changed(self) -> None:
@@ -2654,6 +2655,13 @@ class LQSNCoachDesktopApp:
         if isinstance(cfg, dict):
             return bool(cfg.get("minimize_to_tray", True))
         return True
+
+    def _on_hud_positions_synced(self, positions: dict) -> None:
+        self.hud_cfg["hud_positions"] = dict(positions or {})
+        try:
+            self.hud_cfg = lc.save_hud_config(self.hud_cfg)
+        except Exception as exc:
+            storage_io.log_throttled_error("win_launcher.save_hud_positions", exc)
 
     def _on_reset_hud_pos(self) -> None:
         self.hud.reset_position()

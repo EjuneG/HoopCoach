@@ -12,6 +12,7 @@ note_card_parser.py — 笔记头像匹配、单卡正面属性/位置贴纸识�
 from __future__ import annotations
 
 import glob
+import hashlib
 import json
 import math
 import os
@@ -50,6 +51,15 @@ HEADS_DIR = os.path.join(BASE_DIR, "data", "hoopgirls", "heads")
 CARD_AVATARS_DIR = os.path.join(BASE_DIR, "data", "hoopgirls", "card_avatars")
 CHAR_DB_FILE = os.path.join(BASE_DIR, "data", "hoopgirls", "characters.json")
 INHERIT_RULES_FILE = os.path.join(BASE_DIR, "data", "hoopgirls", "inheritance_rules.json")
+
+# 早期 v0.9.1 遗留的 4 张带粗彩框/文字/蓝罩脏截图 SHA-256 前缀：
+# 即使老用户通过增量热更新升级后磁盘仍残存旧 PNG，也绝不加载污染多模板匹配。
+LEGACY_DIRTY_CARD_AVATAR_SHA256_PREFIXES = frozenset({
+    "8269e4f0eed463e6",  # legacy dirty 1003_近江.png
+    "8dc8808264efd46b",  # legacy dirty 1004_和泉.png
+    "6228539234e9396a",  # legacy dirty 1007_闪堂.png
+    "b010a14325546d4a",  # legacy dirty 1046_希雅.png
+})
 
 # ── 核销与匹配阈值常量 ──
 MIN_KEEP_RANK = 6  # 默认只记录 7阶彩 + 6阶红；露出 5阶金框即触发截止边界
@@ -499,6 +509,13 @@ class CharacterAvatarMatcher:
                 m = re.match(r"(\d+)(?:_(.+))?\.png$", os.path.basename(p))
                 if not m:
                     continue
+                try:
+                    with open(p, "rb") as _f:
+                        _sha16 = hashlib.sha256(_f.read()).hexdigest()[:16]
+                    if _sha16 in LEGACY_DIRTY_CARD_AVATAR_SHA256_PREFIXES:
+                        continue
+                except Exception:
+                    continue
                 aid = int(m.group(1))
                 if aid not in self.chars_by_id and m.group(2):
                     self.chars_by_id[aid] = {"id": aid, "short_name": m.group(2).split("_")[0]}
@@ -842,6 +859,50 @@ def read_score_number(crop_img, *, min_val: int = 50, max_val: int = 1200) -> Op
                 best_val = val
                 best_sc = avg_sc
     return best_val
+
+
+def _is_card_top_clipped_by_header(card_img) -> bool:
+    """
+    物理残卡防线：检测彩色边框卡片的顶边是否已滑入列表上方白色标题栏被截断。
+    当顶边几乎全是低饱和纯白/浅灰（>=88%），而卡片底边仍存在明显彩色边框（>=25%）时，
+    说明卡片顶部（含头像与右上位置贴纸）已被视口上缘裁切，必须拦截避免误认与幽灵分身。
+    """
+    if Image is None or card_img is None:
+        return False
+    rgb = card_img.convert("RGB")
+    w, h = rgb.size
+    if w < 24 or h < 24:
+        return False
+    px = rgb.load()
+    bh = max(2, min(8, int(round(h * 0.035))))
+    x0 = max(1, int(round(w * 0.08)))
+    x1 = min(w - 1, int(round(w * 0.92)))
+    if x1 <= x0:
+        return False
+    step_x = max(1, (x1 - x0) // 28)
+
+    top_total = 0
+    top_white = 0
+    for y in range(0, bh):
+        for x in range(x0, x1, step_x):
+            r, g, b = px[x, y]
+            _, s, v = _rgb_to_hsv_simple(r, g, b)
+            top_total += 1
+            if s <= 0.08 and v >= 0.90:
+                top_white += 1
+    if top_total == 0 or (top_white / float(top_total)) < 0.88:
+        return False
+
+    bot_total = 0
+    bot_vivid = 0
+    for y in range(max(0, h - bh), h):
+        for x in range(x0, x1, step_x):
+            r, g, b = px[x, y]
+            _, s, v = _rgb_to_hsv_simple(r, g, b)
+            bot_total += 1
+            if s >= 0.30 and v >= 0.40:
+                bot_vivid += 1
+    return bot_total > 0 and (bot_vivid / float(bot_total)) >= 0.25
 
 
 def classify_note_border_rank(card_img) -> int:
@@ -1920,6 +1981,8 @@ def _scan_real_note_card(
         return None
 
     card_img = img.crop((lx, ty, rx, by))
+    if _is_card_top_clipped_by_header(card_img):
+        return None
     is_gray = detect_card_borrowed_gray(card_img)
 
     # 1. 底部评分区（青蓝渐变底或纯白底，右下角灰蓝数字；右边界严守在卡片内侧绝不踩彩色外框）
@@ -2342,8 +2405,8 @@ def scan_note_bag_frame(
         max_card_by = 0
         last_card_h = 0
         expected_w = REAL_BAG_BOX_W_1080 * sx
-        bag_clip_y0 = int(round(112.0 * sy))
-        bag_clip_y1 = int(round(990.0 * sy))
+        bag_clip_y0 = int(round(190.0 * sy))
+        bag_clip_y1 = int(round(946.0 * sy))
         for r_idx, (y1, y2, y3, y4) in enumerate(bag_rows):
             col_spans = _detect_stat_box_cols_on_row(
                 norm,
@@ -2356,11 +2419,18 @@ def scan_note_bag_frame(
             for c_idx, (bx0, bx1) in enumerate(col_spans[:6]):
                 bw = bx1 - bx0 + 1
                 # 检查是否落在视口完整范围内（边缘残卡不计为漏识别）
+                est_lx = int(round(bx0 - 0.032 * bw))
+                est_cw = int(round(1.070 * bw))
                 est_ty = int(round(y1 - 0.587 * bw))
-                est_by = est_ty + int(round(1.186 * bw))
+                est_ch = int(round(1.186 * bw))
+                est_by = est_ty + est_ch
                 if est_ty < bag_clip_y0 or est_by > bag_clip_y1:
                     if est_by > bag_clip_y1:
                         clipped_bottom_slots += 1
+                    continue
+                if est_lx >= 0 and (est_lx + est_cw) <= w and _is_card_top_clipped_by_header(
+                    norm.crop((est_lx, est_ty, est_lx + est_cw, est_by))
+                ):
                     continue
                 c = _scan_real_note_card(
                     norm, bx0, bw, y1, y4, am,
@@ -2559,11 +2629,18 @@ def scan_formation_select_frame(
                         if bx0 < right_x0:
                             continue
                         bw = bx1 - bx0 + 1
+                        est_lx = int(round(bx0 - 0.032 * bw))
+                        est_cw = int(round(1.070 * bw))
                         est_ty = int(round(y1 - 0.587 * bw))
-                        est_by = est_ty + int(round(1.186 * bw))
+                        est_ch = int(round(1.186 * bw))
+                        est_by = est_ty + est_ch
                         if est_ty < own_clip_y0 or est_by > own_clip_y1:
                             if est_by > own_clip_y1:
                                 clipped_bottom_slots += 1
+                            continue
+                        if est_lx >= 0 and (est_lx + est_cw) <= w and _is_card_top_clipped_by_header(
+                            norm.crop((est_lx, est_ty, est_lx + est_cw, est_by))
+                        ):
                             continue
                         c = _scan_real_note_card(
                             norm, bx0, bw, y1, y4, am,
@@ -2665,12 +2742,20 @@ def scan_formation_select_frame(
                         if bx0 < right_x0:
                             continue
                         bw = bx1 - bx0 + 1
+                        est_lx = int(round(bx0 - 0.032 * bw))
+                        est_cw = int(round(1.070 * bw))
                         est_ty = int(round(y1 - 0.587 * bw))
-                        est_by = est_ty + int(round(1.186 * bw))
+                        est_ch = int(round(1.186 * bw))
+                        est_by = est_ty + est_ch
                         if est_ty < fr_clip_y0 or est_by > fr_clip_y1:
                             clipped_slots += 1
                             if est_by > fr_clip_y1:
                                 clipped_bottom_slots += 1
+                            continue
+                        if est_lx >= 0 and (est_lx + est_cw) <= w and _is_card_top_clipped_by_header(
+                            norm.crop((est_lx, est_ty, est_lx + est_cw, est_by))
+                        ):
+                            clipped_slots += 1
                             continue
                         c = _scan_real_note_card(
                             norm, bx0, bw, y1, y4, am,

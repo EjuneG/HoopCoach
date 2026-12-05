@@ -17,6 +17,7 @@ from __future__ import annotations
 import glob
 import html
 import json
+import math
 import os
 import re
 import sys
@@ -287,6 +288,36 @@ DEFAULT_HUD_ANCHORS = {
 
 # 向后兼容别名
 DEFAULT_DIEGETIC_ANCHORS = DEFAULT_HUD_ANCHORS
+
+# 支持用户长按解锁拖动并按相对比例持久化的 4 个主浮窗槽位
+HUD_POSITION_SLOTS: tuple[str, ...] = (
+    "top_bar_slot",
+    "bottom_trough",
+    "initactor",
+    "compact_card",
+)
+
+
+def normalize_hud_positions(raw: object) -> dict[str, dict[str, float]]:
+    """规范化用户自定义浮窗相对位置（按游戏有效内容盒归一化 rx/ry，换分辨率自动等比跟手）。"""
+    out: dict[str, dict[str, float]] = {}
+    if not isinstance(raw, dict):
+        return out
+    for slot in HUD_POSITION_SLOTS:
+        item = raw.get(slot)
+        if not isinstance(item, dict):
+            continue
+        try:
+            rx = float(item.get("rx"))
+            ry = float(item.get("ry"))
+        except Exception:
+            continue
+        if not (math.isfinite(rx) and math.isfinite(ry)):
+            continue
+        rx = round(max(0.02, min(0.98, rx)), 4)
+        ry = round(max(0.005, min(0.98, ry)), 4)
+        out[slot] = {"rx": rx, "ry": ry}
+    return out
 
 DEFAULT_STAT_NAMES = dict(game_constants.STAT_NAMES)
 
@@ -908,6 +939,13 @@ def _format_rec_buys_for_hud(
     return ("+" if compact else " + ").join(parts)
 
 
+def _extract_current_step_compact(bc: str) -> str:
+    """仅截取周末当前步路线文本（遇两天连招的 '➔ ②' / '→ ②' 时截断，防止周六商店角标误抓周日备选购物）。"""
+    if not bc:
+        return ""
+    return re.split(r"\s*[➔→]\s*②", bc, maxsplit=1)[0]
+
+
 def _build_weekend_stacked_side_specs(
     wk: Optional[dict],
     *,
@@ -1017,8 +1055,8 @@ def _build_weekend_stacked_side_specs(
                             pot_items.append(seg_c)
                         else:
                             shop_items.append(seg_c)
-            elif "🛒" in (wk.get("best_compact") or ""):
-                bc = wk.get("best_compact") or ""
+            elif "🛒" in _extract_current_step_compact(wk.get("best_compact") or ""):
+                bc = _extract_current_step_compact(wk.get("best_compact") or "")
                 m_buy = re.search(r"🛒([^+➔→|]+)", bc)
                 if m_buy:
                     buy_s = strip_markup_to_clean_text(m_buy.group(1)).strip()
@@ -1071,8 +1109,8 @@ def _extract_weekend_shop_badge_text(wk: Optional[dict]) -> str:
         cleaned = re.sub(r"^商店好货[：:]\s*", "", shop_t).strip()
         if cleaned:
             parts.append(cleaned[:22])
-    elif "🛒" in (wk.get("best_compact") or ""):
-        bc = wk.get("best_compact") or ""
+    elif "🛒" in _extract_current_step_compact(wk.get("best_compact") or ""):
+        bc = _extract_current_step_compact(wk.get("best_compact") or "")
         m_buy = re.search(r"🛒([^+➔→|]+)", bc)
         if m_buy:
             buy_s = strip_markup_to_clean_text(m_buy.group(1))[:22]

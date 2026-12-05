@@ -73,6 +73,8 @@ from coach_catalogs import (  # noqa: E402
     TRAIN_NAMES,
     apply_hud_config_cli_action,
     apply_hud_focus_cli_action,
+    apply_hud_skill_mode_cli_action,
+    apply_hud_style_cli_action,
     deep_merge_coords,
     format_lineup_summary,
     get_active_focus,
@@ -95,6 +97,7 @@ from coach_catalogs import (  # noqa: E402
     print_hud_config_summary,
     refresh_active_focus_if_stale,
     resolve_hud_rec_keys,
+    run_hud_config_interactive_menu,
     save_event_db,
     save_hud_config,
     sync_active_focus_from_cfg,
@@ -304,7 +307,10 @@ def main() -> None:
     parser.add_argument("--strategy", default="training_flow", help="流派策略文件名（不含.json）")
     parser.add_argument("--replay-latest", nargs="?", const=1, type=int, metavar="N", help="复盘倒数第 N 局育成决策（默认 1 为最近一局）")
     parser.add_argument("--no-gui", action="store_true", help="仅使用终端输出，不弹出屏幕置顶悬浮窗")
-    parser.add_argument("--config", action="store_true", help="查看当前 HUD 推荐开关状态")
+    parser.add_argument("--config", action="store_true", help="查看当前 HUD 样式与推荐开关状态")
+    parser.add_argument("--set", action="store_true", help="打开交互式 HUD 实时设置面板")
+    parser.add_argument("--style", nargs="*", metavar="MODE", help="切换或设置 HUD 样式（贴身/卡片，不带参直接切换）")
+    parser.add_argument("--skill-mode", nargs="*", metavar="MODE", help="切换或设置选技模式（实战/评分，不带参直接切换）")
     parser.add_argument("--on", nargs="*", metavar="ITEM", help="开启指定 HUD 推荐项并保存（支持中英文名或 all）")
     parser.add_argument("--off", nargs="*", metavar="ITEM", help="关闭指定 HUD 推荐项并保存（支持中英文名或 all）")
     parser.add_argument("--toggle", nargs="*", metavar="ITEM", help="反转指定 HUD 推荐项开关并保存")
@@ -315,6 +321,12 @@ def main() -> None:
 
     if args.reset_config:
         sys.exit(apply_hud_config_cli_action("reset"))
+    elif args.set:
+        sys.exit(run_hud_config_interactive_menu())
+    elif args.style is not None:
+        sys.exit(apply_hud_style_cli_action(args.style))
+    elif args.skill_mode is not None:
+        sys.exit(apply_hud_skill_mode_cli_action(args.skill_mode))
     elif args.focus is not None:
         sys.exit(apply_hud_focus_cli_action(args.focus))
     elif args.on is not None:

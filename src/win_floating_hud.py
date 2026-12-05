@@ -25,8 +25,9 @@ if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
 try:
+    import game_constants
     import hud_badges
-    from hud_controller_base import HUDControllerBase
+    from hud_controller_base import HUDControllerBase, HoldToDragController
     from platform_compat import (
         IS_WINDOWS,
         win32_apply_overlay_styles,
@@ -37,10 +38,16 @@ try:
         win32_query_game_rect,
     )
     import storage_io
-    from win_diegetic_hud import PIL_AVAILABLE, Win32BadgePool, Win32LayeredBadgeWindow
+    from win_diegetic_hud import (
+        PIL_AVAILABLE,
+        Win32BadgePool,
+        Win32LayeredBadgeWindow,
+        load_q_avatar_rgba,
+        render_trough_pill_rgba,
+    )
 except ImportError:  # pragma: no cover
-    from src import hud_badges, storage_io
-    from src.hud_controller_base import HUDControllerBase
+    from src import game_constants, hud_badges, storage_io
+    from src.hud_controller_base import HUDControllerBase, HoldToDragController
     from src.platform_compat import (
         IS_WINDOWS,
         win32_apply_overlay_styles,
@@ -50,7 +57,57 @@ except ImportError:  # pragma: no cover
         win32_query_cursor_and_lbutton,
         win32_query_game_rect,
     )
-    from src.win_diegetic_hud import PIL_AVAILABLE, Win32BadgePool, Win32LayeredBadgeWindow
+    from src.win_diegetic_hud import (
+        PIL_AVAILABLE,
+        Win32BadgePool,
+        Win32LayeredBadgeWindow,
+        load_q_avatar_rgba,
+        render_trough_pill_rgba,
+    )
+
+# 统一校园漫画硬边亮色 Design Tokens（与 Linux GTK / 桌面控制台同源）
+_WIN_BORDER_INK = "#142342"
+_WIN_PAPER_BG = "#F8FCFF"
+_WIN_HEADER_BG = "#EEF4FF"
+_WIN_TIP_BG = "#EAF1FF"
+_WIN_DIVIDER = "#D6E3FA"
+_WIN_TEXT_INK = "#101B33"
+_WIN_TEXT_MUTED = "#435370"
+_WIN_BLUE = "#1B5BFF"
+_WIN_ORANGE = "#FF5126"
+_WIN_GOLD = "#FFB703"
+_WIN_PILL_KEY = "#010203"
+_WIN_FONT_FAMILY = "Microsoft YaHei UI" if IS_WINDOWS else "Noto Sans CJK SC"
+
+
+def _pil_rgba_to_tk_photo(img, bg_hex: Optional[str] = None, transparent_key_hex: Optional[str] = None):
+    """将 Pillow RGBA 图像安全转换为 Tkinter ImageTk.PhotoImage，可选透明键色去毛边合成。"""
+    if not PIL_AVAILABLE or img is None:
+        return None
+    try:
+        from PIL import Image, ImageTk
+
+        rgba = img.convert("RGBA")
+        if transparent_key_hex:
+            # 将有效不透明/描边/阴影像素合在深墨蓝 (#142342) 底上，外缘纯透明区域填透明键色，杜绝品红毛边
+            kr = int(transparent_key_hex[1:3], 16)
+            kg = int(transparent_key_hex[3:5], 16)
+            kb = int(transparent_key_hex[5:7], 16)
+            ink_bg = Image.new("RGBA", rgba.size, (20, 35, 66, 255))
+            comp = Image.alpha_composite(ink_bg, rgba).convert("RGB")
+            alpha_mask = rgba.getchannel("A").point(lambda a: 255 if a >= 96 else 0)
+            out_rgb = Image.new("RGB", rgba.size, (kr, kg, kb))
+            out_rgb.paste(comp, (0, 0), alpha_mask)
+            return ImageTk.PhotoImage(out_rgb)
+        if bg_hex:
+            br = int(bg_hex[1:3], 16)
+            bg_g = int(bg_hex[3:5], 16)
+            bb = int(bg_hex[5:7], 16)
+            flat = Image.new("RGBA", rgba.size, (br, bg_g, bb, 255))
+            return ImageTk.PhotoImage(Image.alpha_composite(flat, rgba).convert("RGB"))
+        return ImageTk.PhotoImage(rgba)
+    except Exception:
+        return None
 
 
 class _TkGLibShim:
@@ -107,7 +164,7 @@ class WindowsFloatingHUD(HUDControllerBase):
       * 正文窗口 (self.body_win)：紧贴顶栏正下方，设 WS_EX_TRANSPARENT 100% 鼠标点击穿透
     """
 
-    _append_equip_summary_to_note_markup = True
+    _append_equip_summary_to_note_markup = not PIL_AVAILABLE
     BADGE_POOL_SIZE = 14
     HIDE_DEBOUNCE_MS = 80
 
@@ -175,21 +232,21 @@ class WindowsFloatingHUD(HUDControllerBase):
         self.user_enabled = True
         self._is_shown = True
 
-        # 主根窗 = 紧凑顶栏 / 贴身模式单行状态胶囊（可拖拽、可右键切换、不抢焦点）
+        # 主根窗 = 紧凑顶栏 / 贴身模式高清抗锯齿漫画状态胶囊（可长按拖拽、不抢焦点）
         self.root = tk.Tk() if master is None else tk.Toplevel(master)
         self.root.title("HoopCoach · 实时军师 HUD")
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
-        self.root.attributes("-alpha", 0.94)
-        self.root.configure(bg="#f59e0b")
+        self.root.attributes("-alpha", 0.97)
+        self.root.configure(bg=_WIN_BORDER_INK)
 
-        # 独立正文子窗 = 100% 鼠标点击穿透
+        # 独立正文子窗 = 100% 鼠标点击穿透（奶白画纸 + 深墨蓝硬描边）
         self.body_win = tk.Toplevel(self.root)
         self.body_win.title("HoopCoach HUD 正文")
         self.body_win.overrideredirect(True)
         self.body_win.attributes("-topmost", True)
-        self.body_win.attributes("-alpha", 0.90)
-        self.body_win.configure(bg="#f59e0b")
+        self.body_win.attributes("-alpha", 0.96)
+        self.body_win.configure(bg=_WIN_BORDER_INK)
 
         # 方案 A 原生抗锯齿分层穿透角标池（14 枚，支持双轨分栏）+ 1 枚独立跟拍状态胶囊（解耦育成与跟拍）
         self.badge_pool = Win32BadgePool(size=self.BADGE_POOL_SIZE)
@@ -199,6 +256,18 @@ class WindowsFloatingHUD(HUDControllerBase):
         self._top_slot_custom_offset = None
         self._trough_custom_offset = None
         self.on_diegetic_changed_cb = None
+        self.on_positions_changed_cb = None
+        self._drag_ctrl = HoldToDragController()
+        self._drag_anim_job = None
+        self._drag_base_pos: Optional[tuple[int, int]] = None
+        self._drag_visual_mode: str = "idle"  # idle | arming | unlocked | snapped | saved_flash
+        self._active_char_id: Optional[int] = None
+        self.equip_icons_data: list = []
+        self._slot_pill_photo = None
+        self._header_avatar_photo = None
+        self._equip_strip_photos: list = []
+        self._using_pill_visual: bool = False
+        self._transparent_key_active: bool = False
 
         self.GLib = _TkGLibShim(self.root)
         self.Gtk = _TkGtkShim(self.root)
@@ -206,7 +275,7 @@ class WindowsFloatingHUD(HUDControllerBase):
         self.collapsed = False
         self.full_markup = ""
         self.tip_markup = ""
-        self.mini_markup = "<span foreground='#fbbf24' weight='bold'>🏀 HoopCoach 待命中...</span>"
+        self.mini_markup = "<span foreground='#1B5BFF' weight='bold'>★ HoopCoach 待命中...</span>"
         self.custom_offset = None
         self.manual_pos = None
         self.drag_active = False
@@ -222,49 +291,134 @@ class WindowsFloatingHUD(HUDControllerBase):
         self._header_hwnd = 0
         self._body_hwnd = 0
 
-        # 顶栏布局
-        self.header_inner = tk.Frame(self.root, bg="#1e293b", bd=0, highlightthickness=0)
-        self.header_inner.pack(fill="both", expand=True, padx=2, pady=(2, 1))
+        # 顶部 3px 校园运动三色彩带（仅卡片模式显示）
+        self._ribbon_frame = tk.Frame(self.root, bg=_WIN_BLUE, height=3, bd=0, highlightthickness=0)
+        self._ribbon_frame.pack(fill="x", padx=2, pady=(2, 0))
+        self._ribbon_frame.pack_propagate(False)
+        tk.Frame(self._ribbon_frame, bg=_WIN_BLUE).place(relx=0.0, rely=0.0, relwidth=0.52, relheight=1.0)
+        tk.Frame(self._ribbon_frame, bg=_WIN_ORANGE).place(relx=0.52, rely=0.0, relwidth=0.30, relheight=1.0)
+        tk.Frame(self._ribbon_frame, bg=_WIN_GOLD).place(relx=0.82, rely=0.0, relwidth=0.18, relheight=1.0)
+
+        # 顶栏容器
+        self.header_inner = tk.Frame(self.root, bg=_WIN_HEADER_BG, bd=0, highlightthickness=0)
+        self.header_inner.pack(fill="both", expand=True, padx=2, pady=(0, 1))
+
+        # 1) 贴身顶栏/底槽专用：2× 超采样抗锯齿漫画状态胶囊视图（Pillow 渲染）
+        self._slot_pill_lbl = tk.Label(
+            self.header_inner,
+            bg=_WIN_HEADER_BG,
+            bd=0,
+            highlightthickness=0,
+            cursor="hand2",
+        )
+        self._slot_pill_lbl.bind("<ButtonPress-1>", self._on_header_press)
+        self._slot_pill_lbl.bind("<ButtonRelease-1>", self._on_header_release)
+        self._slot_pill_lbl.bind("<B1-Motion>", self._on_header_motion)
+        self._slot_pill_lbl.bind("<ButtonPress-3>", self._on_header_right_click)
+
+        # 2) 选人配装 / 经典卡片专用：浅冰蓝漫画标题栏（Q版小头像 + 富文本标题 + 右侧专项特化胶囊）
+        self._card_header_row = tk.Frame(self.header_inner, bg=_WIN_HEADER_BG, bd=0, highlightthickness=0)
+        self._card_header_row.pack(fill="x", expand=True)
+
+        self._header_avatar_lbl = tk.Label(
+            self._card_header_row,
+            bg=_WIN_HEADER_BG,
+            bd=0,
+            highlightthickness=0,
+            cursor="hand2",
+        )
+        self._header_avatar_lbl.bind("<ButtonPress-1>", self._on_header_press)
+        self._header_avatar_lbl.bind("<ButtonRelease-1>", self._on_header_release)
+        self._header_avatar_lbl.bind("<B1-Motion>", self._on_header_motion)
+        self._header_avatar_lbl.bind("<ButtonPress-3>", self._on_header_right_click)
 
         self.header_text = tk.Text(
-            self.header_inner,
-            bg="#1e293b",
-            fg="#f8fafc",
-            font=("Microsoft YaHei UI", 10),
+            self._card_header_row,
+            bg=_WIN_HEADER_BG,
+            fg=_WIN_TEXT_INK,
+            font=(_WIN_FONT_FAMILY, 10),
             bd=0,
             highlightthickness=0,
             wrap="none",
             height=1,
-            width=46,
+            width=54,
             padx=8,
-            pady=4,
-            cursor="fleur",
+            pady=5,
+            cursor="hand2",
         )
-        self.header_text.pack(fill="x", expand=True)
+        self.header_text.pack(side="left", fill="x", expand=True)
         self.header_text.bind("<ButtonPress-1>", self._on_header_press)
         self.header_text.bind("<ButtonRelease-1>", self._on_header_release)
         self.header_text.bind("<B1-Motion>", self._on_header_motion)
         self.header_text.bind("<ButtonPress-3>", self._on_header_right_click)
 
-        # 正文布局（独立穿透窗）
-        self.body_inner = tk.Frame(self.body_win, bg="#121726", bd=0, highlightthickness=0)
+        self._focus_pill_lbl = tk.Label(
+            self._card_header_row,
+            text="◆ 投",
+            bg="#FFFFFF",
+            fg=_WIN_TEXT_MUTED,
+            font=(_WIN_FONT_FAMILY, 8, "bold"),
+            padx=7,
+            pady=2,
+            highlightbackground="#7E90B0",
+            highlightthickness=1,
+            cursor="hand2",
+        )
+        self._focus_pill_lbl.pack(side="right", padx=(4, 8), pady=3)
+        self._focus_pill_lbl.bind("<ButtonPress-1>", self._on_focus_pill_click)
+        self._focus_pill_lbl.bind("<ButtonPress-3>", self._on_focus_pill_right_click)
+
+        # 底部 3px 蓄力进度与状态动效光条（空闲时与底色一致无缝隐身）
+        self._hold_bar_canvas = tk.Canvas(
+            self.header_inner,
+            height=3,
+            bg=_WIN_HEADER_BG,
+            bd=0,
+            highlightthickness=0,
+        )
+        self._hold_bar_canvas.pack(fill="x", side="bottom")
+        self._hold_bar_canvas.bind("<ButtonPress-1>", self._on_header_press)
+        self._hold_bar_canvas.bind("<ButtonRelease-1>", self._on_header_release)
+        self._hold_bar_canvas.bind("<B1-Motion>", self._on_header_motion)
+
+        # 正文布局（独立穿透窗：奶白画纸 + 器材图标条 + 底部浅蓝提示槽）
+        self.body_inner = tk.Frame(self.body_win, bg=_WIN_PAPER_BG, bd=0, highlightthickness=0)
         self.body_inner.pack(fill="both", expand=True, padx=2, pady=(0, 2))
+
+        tk.Frame(self.body_inner, bg=_WIN_DIVIDER, height=1, bd=0, highlightthickness=0).pack(fill="x")
 
         self.body_text = tk.Text(
             self.body_inner,
-            bg="#121726",
-            fg="#e2e8f0",
-            font=("Microsoft YaHei UI", 10),
+            bg=_WIN_PAPER_BG,
+            fg=_WIN_TEXT_INK,
+            font=(_WIN_FONT_FAMILY, 10),
             bd=0,
             highlightthickness=0,
             wrap="word",
             height=4,
-            width=46,
+            width=54,
             padx=10,
             pady=6,
             cursor="arrow",
         )
         self.body_text.pack(fill="both", expand=True)
+
+        self._equip_strip_frame = tk.Frame(self.body_inner, bg=_WIN_PAPER_BG, bd=0, highlightthickness=0)
+        self._tip_divider = tk.Frame(self.body_inner, bg=_WIN_DIVIDER, height=1, bd=0, highlightthickness=0)
+        self._tip_text = tk.Text(
+            self.body_inner,
+            bg=_WIN_TIP_BG,
+            fg=_WIN_TEXT_MUTED,
+            font=(_WIN_FONT_FAMILY, 9),
+            bd=0,
+            highlightthickness=0,
+            wrap="word",
+            height=1,
+            width=54,
+            padx=10,
+            pady=5,
+            cursor="arrow",
+        )
 
         # 绑定 Win32 不抢焦点 + 正文穿透扩展样式
         self.root.update_idletasks()
@@ -273,10 +427,14 @@ class WindowsFloatingHUD(HUDControllerBase):
         self._body_hwnd = win32_apply_overlay_styles(self.body_win, click_through=True)
 
         mode_str = "实时军师"
-        self._update_header(f"<span weight='bold' foreground='#fbbf24'>🏀 HoopCoach · {mode_str}</span>")
-        init_body = "<span foreground='#cbd5e1'>⏳ 监听中，进入选人或育成自动刷新</span>"
-        init_tip = "<span foreground='#94a3b8'>按住顶栏拖动  ·  右键折叠/切模式  ·  正文鼠标穿透</span>"
-        self.set_markup(init_body, mini_summary="🏀 HoopCoach 待命", tip_markup=init_tip)
+        self._update_header(f"<span weight='bold' foreground='#1B5BFF'>★ HoopCoach · {mode_str}</span>")
+        init_body = "<span foreground='#334155'>监听中，进入选人或育成自动刷新</span>"
+        init_tip = "<span foreground='#526585'>长按顶栏 0.5s 解锁拖动（自动记住位置） · 右键折叠 · 正文鼠标穿透</span>"
+        self.set_markup(
+            init_body,
+            mini_summary="<span foreground='#1B5BFF' weight='bold'>★ HoopCoach 待命</span>",
+            tip_markup=init_tip,
+        )
         self.sync_position_and_raise(force=True)
         self.GLib.timeout_add(150, self.sync_position_and_raise)
         if IS_WINDOWS:
@@ -473,7 +631,28 @@ class WindowsFloatingHUD(HUDControllerBase):
         self._top_slot_custom_offset = None
         self._trough_custom_offset = None
         self.manual_pos = None
+        ctrl = getattr(self, "_drag_ctrl", None)
+        if ctrl is not None:
+            ctrl.cancel()
+        self.drag_active = False
+        self._clear_saved_positions_in_cfg()
+        self._restore_normal_drag_visuals()
         self.sync_position_and_raise(force=True)
+
+    def _persist_hud_positions_hook(self, positions: dict[str, dict[str, float]]) -> None:
+        cb = getattr(self, "on_positions_changed_cb", None)
+        if callable(cb):
+            try:
+                cb(dict(positions))
+                return
+            except Exception as exc:
+                storage_io.log_throttled_error("win_floating_hud.on_positions_changed", exc)
+        fallback = hud_badges.get_registered_hud_callback("save_hud_positions")
+        if callable(fallback):
+            try:
+                fallback(dict(positions))
+            except Exception as exc:
+                storage_io.log_throttled_error("win_floating_hud.save_hud_positions", exc)
 
     def hide_all_badges(self):
         self._active_badge_specs = []
@@ -618,9 +797,13 @@ class WindowsFloatingHUD(HUDControllerBase):
         try:
             self.root.update_idletasks()
             self.body_win.update_idletasks()
-            hw = max(self.root.winfo_width(), self.root.winfo_reqwidth(), 360)
+            req_hw = max(self.root.winfo_reqwidth(), 360)
+            req_bw = self.body_win.winfo_reqwidth()
+            hw = max(self.root.winfo_width(), req_hw, req_bw, 360)
             hh = max(self.root.winfo_height(), self.root.winfo_reqheight(), 28)
             bh = max(self.body_win.winfo_reqheight(), 48)
+            if abs(self.root.winfo_width() - hw) > 2:
+                self.root.geometry(f"{hw}x{hh}+{hx}+{hy}")
             self.body_win.geometry(f"{hw}x{bh}+{hx}+{hy + hh}")
         except Exception:
             pass
@@ -632,6 +815,7 @@ class WindowsFloatingHUD(HUDControllerBase):
         self._cancel_deferred_hide()
         self._cancel_pred_timeout()
         self._cancel_prewarm_job()
+        self._cancel_drag_anim_job()
         try:
             self.badge_pool.destroy_all()
             try:
@@ -654,13 +838,263 @@ class WindowsFloatingHUD(HUDControllerBase):
         except Exception:
             pass
 
-    def _render_pango_to_text_widget(self, widget, markup_str: str, is_header: bool = False):
+    def _on_header_avatar_char(self, char_id: Optional[int]) -> None:
+        self._active_char_id = char_id
+        self._refresh_header_avatar_widget()
+
+    def _get_focus_pill_state(self) -> tuple[bool, str, str]:
+        cfg = getattr(self, "hud_config", None) or {}
+        fc = cfg.get("focus") if isinstance(cfg, dict) else {}
+        if not isinstance(fc, dict):
+            fc = {}
+        raw_st = fc.get("stat")
+        is_on = raw_st is not None
+        st_id = raw_st if is_on else (fc.get("last_stat") or 101)
+        try:
+            st_id_i = int(st_id)
+        except (TypeError, ValueError):
+            st_id_i = 101
+        short_1 = game_constants.SHORT_STAT_NAMES.get(st_id_i, "投")
+        full_2 = (self.stat_names or game_constants.STAT_NAMES).get(st_id_i, "投射")
+        return (is_on, short_1, full_2)
+
+    def _refresh_focus_pill_widget(self) -> None:
+        lbl = getattr(self, "_focus_pill_lbl", None)
+        if lbl is None:
+            return
+        try:
+            is_on, short_1, full_2 = self._get_focus_pill_state()
+            if is_on:
+                lbl.configure(
+                    text=f"◆ {full_2}",
+                    bg=_WIN_ORANGE,
+                    fg="#FFFFFF",
+                    highlightbackground=_WIN_BORDER_INK,
+                    highlightthickness=1,
+                )
+            else:
+                lbl.configure(
+                    text=f"◆ {short_1}",
+                    bg="#FFFFFF",
+                    fg=_WIN_TEXT_MUTED,
+                    highlightbackground="#7E90B0",
+                    highlightthickness=1,
+                )
+        except Exception:
+            pass
+
+    def _toggle_focus_from_pill(self, cycle: bool = False) -> None:
+        cb = getattr(self, "on_focus_changed_cb", None)
+        cfg = dict(getattr(self, "hud_config", None) or {})
+        raw_fc = cfg.get("focus") if isinstance(cfg.get("focus"), dict) else {}
+        cur_st = raw_fc.get("stat")
+        last_st = raw_fc.get("last_stat") or 101
+        bonus = float(raw_fc.get("bonus") or 1.25)
+        if cycle:
+            if cur_st is None:
+                new_st = last_st
+            elif int(cur_st) >= 106:
+                new_st = None
+            else:
+                new_st = int(cur_st) + 1
+            if new_st is not None:
+                last_st = new_st
+        else:
+            new_st = None if cur_st is not None else last_st
+        cfg["focus"] = {"stat": new_st, "last_stat": last_st, "bonus": bonus}
+        self.hud_config = cfg
+        self._refresh_focus_pill_widget()
+        if callable(cb):
+            try:
+                cb(cfg)
+                return
+            except Exception as exc:
+                storage_io.log_throttled_error("win_floating_hud.on_focus_changed", exc)
+        self.set_hud_config(cfg, state=getattr(self, "_last_state", None))
+
+    def _on_focus_pill_click(self, _event=None):
+        self._toggle_focus_from_pill(cycle=False)
+        return "break"
+
+    def _on_focus_pill_right_click(self, _event=None):
+        self._toggle_focus_from_pill(cycle=True)
+        return "break"
+
+    def _refresh_header_avatar_widget(self) -> None:
+        lbl = getattr(self, "_header_avatar_lbl", None)
+        if lbl is None:
+            return
+        if not self.pil_available:
+            try:
+                lbl.pack_forget()
+            except Exception:
+                pass
+            return
+        try:
+            av = load_q_avatar_rgba(getattr(self, "_active_char_id", None), size_px=24, ring_width_px=2)
+            photo = _pil_rgba_to_tk_photo(av, bg_hex=_WIN_HEADER_BG)
+            if photo is not None:
+                self._header_avatar_photo = photo
+                lbl.configure(image=photo, bg=_WIN_HEADER_BG)
+                if not lbl.winfo_ismapped():
+                    lbl.pack(side="left", padx=(7, 0), pady=2, before=self.header_text)
+                return
+        except Exception:
+            pass
+        try:
+            lbl.pack_forget()
+        except Exception:
+            pass
+
+    def _set_root_transparent_key(self, enabled: bool) -> None:
+        want = bool(enabled and IS_WINDOWS)
+        if getattr(self, "_transparent_key_active", False) == want:
+            return
+        self._transparent_key_active = want
+        try:
+            self.root.attributes("-transparentcolor", _WIN_PILL_KEY if want else "")
+        except Exception:
+            self._transparent_key_active = False
+
+    def _render_native_slot_pill(self, trough_str: str) -> bool:
+        lbl = getattr(self, "_slot_pill_lbl", None)
+        if lbl is None or not self.pil_available:
+            return False
+        try:
+            gh = self.last_game_rect[3] if self.last_game_rect else 1080
+            is_on, _s1, full_2 = self._get_focus_pill_state()
+            focus_badge = f"◆ {full_2}" if is_on else ""
+            img = render_trough_pill_rgba(
+                trough_str or "HoopCoach｜实时参谋就绪",
+                dpi_scale=1.0,
+                gh=gh,
+                is_bottom=self._uses_bottom_trough(),
+                focus_badge=focus_badge,
+                char_id=getattr(self, "_active_char_id", None),
+                show_avatar=True,
+            )
+            if IS_WINDOWS:
+                photo = _pil_rgba_to_tk_photo(img, transparent_key_hex=_WIN_PILL_KEY)
+                bg_c = _WIN_PILL_KEY
+            else:
+                photo = _pil_rgba_to_tk_photo(img, bg_hex=_WIN_PAPER_BG)
+                bg_c = _WIN_PAPER_BG
+            if photo is None:
+                return False
+            self._slot_pill_photo = photo
+            lbl.configure(image=photo, bg=bg_c)
+            return True
+        except Exception:
+            return False
+
+    def _rebuild_equip_strip_widget(self) -> None:
+        frame = getattr(self, "_equip_strip_frame", None)
+        if frame is None:
+            return
+        for child in list(frame.winfo_children()):
+            try:
+                child.destroy()
+            except Exception:
+                pass
+        self._equip_strip_photos = []
+        items = list(getattr(self, "equip_icons_data", None) or [])
+        try:
+            frame.pack_forget()
+        except Exception:
+            pass
+        if not items or not self.pil_available:
+            return
+        try:
+            from PIL import Image
+
+            shown = 0
+            for item in items[:5]:
+                chip = self.tk.Frame(
+                    frame,
+                    bg="#EEF4FF",
+                    highlightbackground="#CBD8F0",
+                    highlightthickness=1,
+                    padx=3,
+                    pady=2,
+                )
+                chip.pack(side="left", padx=(0, 4), pady=(1, 4))
+                icon_path = str(item.get("icon_path") or "")
+                if icon_path and os.path.isfile(icon_path):
+                    try:
+                        with Image.open(icon_path) as im:
+                            im_r = im.convert("RGBA").resize((19, 19), Image.Resampling.LANCZOS)
+                            ph = _pil_rgba_to_tk_photo(im_r, bg_hex="#EEF4FF")
+                            if ph is not None:
+                                self._equip_strip_photos.append(ph)
+                                self.tk.Label(chip, image=ph, bg="#EEF4FF", bd=0).pack(side="left", padx=(0, 2))
+                    except Exception:
+                        pass
+                nm = str(item.get("name") or "")[:4]
+                pref = str(item.get("pref") or "")[:1]
+                if item.get("is_borrow"):
+                    txt = f"借{nm}"
+                    fg = "#047857"
+                    wt = "bold"
+                elif item.get("active", True):
+                    txt = f"{nm}({pref})" if pref else nm
+                    fg = _WIN_TEXT_INK
+                    wt = "bold"
+                else:
+                    txt = f"{nm}[白]"
+                    fg = "#64748B"
+                    wt = "normal"
+                self.tk.Label(
+                    chip,
+                    text=txt,
+                    bg="#EEF4FF",
+                    fg=fg,
+                    font=(_WIN_FONT_FAMILY, 8, wt),
+                    bd=0,
+                ).pack(side="left")
+                shown += 1
+            if shown > 0:
+                frame.pack(fill="x", padx=10, pady=(0, 4))
+        except Exception:
+            try:
+                frame.pack_forget()
+            except Exception:
+                pass
+
+    def _render_tip_widget(self) -> None:
+        div = getattr(self, "_tip_divider", None)
+        tip_w = getattr(self, "_tip_text", None)
+        if div is None or tip_w is None:
+            return
+        try:
+            div.pack_forget()
+            tip_w.pack_forget()
+        except Exception:
+            pass
+        tip_clean = (getattr(self, "tip_markup", "") or "").strip()
+        if not tip_clean:
+            return
+        try:
+            self._render_pango_to_text_widget(tip_w, tip_clean, is_header=False, base_pt=9, min_rows=1)
+            div.pack(fill="x")
+            tip_w.pack(fill="x")
+        except Exception:
+            pass
+
+    def _render_pango_to_text_widget(
+        self,
+        widget,
+        markup_str: str,
+        is_header: bool = False,
+        *,
+        base_pt: int = 10,
+        min_rows: int = 2,
+    ):
         widget.configure(state="normal")
         widget.delete("1.0", "end")
 
         token_re = re.compile(r"(<span\b[^>]*>|</span>|<b>|</b>)", re.I)
         parts = token_re.split(markup_str or "")
-        style_stack = [{"fg": "#f8fafc" if is_header else "#e2e8f0", "bold": False}]
+        style_stack = [{"fg": _WIN_TEXT_INK, "bold": False, "pt": base_pt}]
         tag_counter = 0
 
         for part in parts:
@@ -674,6 +1108,10 @@ class WindowsFloatingHUD(HUDControllerBase):
                     cur["fg"] = fg_m.group(1)
                 if "weight='bold'" in low or 'weight="bold"' in low:
                     cur["bold"] = True
+                if "size='x-small'" in low or 'size="x-small"' in low:
+                    cur["pt"] = max(8, base_pt - 2)
+                elif "size='small'" in low or 'size="small"' in low:
+                    cur["pt"] = max(8, base_pt - 1)
                 style_stack.append(cur)
             elif low == "</span>":
                 if len(style_stack) > 1:
@@ -690,7 +1128,7 @@ class WindowsFloatingHUD(HUDControllerBase):
                 st = style_stack[-1]
                 tag_name = f"t_{tag_counter}"
                 tag_counter += 1
-                font_spec = ("Microsoft YaHei UI", 10, "bold") if st["bold"] else ("Microsoft YaHei UI", 10)
+                font_spec = (_WIN_FONT_FAMILY, st["pt"], "bold") if st["bold"] else (_WIN_FONT_FAMILY, st["pt"])
                 widget.tag_configure(tag_name, foreground=st["fg"], font=font_spec)
                 widget.insert("end", txt, (tag_name,))
 
@@ -698,37 +1136,319 @@ class WindowsFloatingHUD(HUDControllerBase):
             raw_lines = widget.get("1.0", "end-1c").splitlines()
             est_rows = 0
             for ln in raw_lines:
-                est_rows += max(1, (len(ln) + 42) // 44)
-            widget.configure(height=max(2, min(24, est_rows)))
+                est_rows += max(1, (len(ln) + 46) // 48)
+            widget.configure(height=max(min_rows, min(24, est_rows)))
         widget.configure(state="disabled")
 
+    def _cancel_drag_anim_job(self):
+        job = getattr(self, "_drag_anim_job", None)
+        if job is not None:
+            self._drag_anim_job = None
+            try:
+                self.root.after_cancel(job)
+            except Exception:
+                pass
+
+    def _normal_border_and_bar_colors(self) -> tuple[str, str]:
+        if self._is_native_slot_mode():
+            if getattr(self, "_using_pill_visual", False):
+                bg_k = _WIN_PILL_KEY if IS_WINDOWS else _WIN_PAPER_BG
+                return (bg_k, bg_k)
+            return (_WIN_BORDER_INK, _WIN_PAPER_BG)
+        return (_WIN_BORDER_INK, _WIN_HEADER_BG)
+
+    def _draw_hold_bar(self, progress: float, fill_color: str, track_color: Optional[str] = None) -> None:
+        canvas = getattr(self, "_hold_bar_canvas", None)
+        if canvas is None:
+            return
+        try:
+            _, normal_bg = self._normal_border_and_bar_colors()
+            bg = track_color if track_color is not None else normal_bg
+            canvas.configure(bg=bg)
+            canvas.delete("all")
+            if progress > 0.0:
+                w = max(canvas.winfo_width(), self.root.winfo_width(), self.root.winfo_reqwidth(), 220)
+                fill_w = max(2, int(round(w * min(1.0, progress))))
+                canvas.create_rectangle(0, 0, fill_w, 3, fill=fill_color, outline="")
+        except Exception:
+            pass
+
+    def _restore_normal_drag_visuals(self) -> None:
+        self._drag_visual_mode = "idle"
+        self._drag_base_pos = None
+        try:
+            border_c, bar_bg = self._normal_border_and_bar_colors()
+            self.root.configure(bg=border_c)
+            self.root.attributes("-alpha", 0.99 if getattr(self, "_using_pill_visual", False) else 0.97)
+            self.body_win.attributes("-alpha", 0.96)
+            self.header_text.configure(cursor="hand2")
+            pill_lbl = getattr(self, "_slot_pill_lbl", None)
+            if pill_lbl is not None:
+                pill_lbl.configure(cursor="hand2")
+            self._draw_hold_bar(0.0, bar_bg, track_color=bar_bg)
+        except Exception:
+            pass
+
+    def _render_drag_status_header(self, snapped: bool) -> None:
+        try:
+            if self._is_native_slot_mode():
+                if getattr(self, "_using_pill_visual", False):
+                    trough_s = (
+                        "已居中｜拖动调位 · 松手自动保存"
+                        if snapped
+                        else "拖动中｜移至理想位置 · 松手保存"
+                    )
+                    if self._render_native_slot_pill(trough_s):
+                        return
+                if snapped:
+                    mk = (
+                        "<span foreground='#0369A1' weight='bold'>[已居中]</span> "
+                        "<span foreground='#101B33' weight='bold'>拖动调位 · 松手自动保存</span>"
+                    )
+                else:
+                    mk = (
+                        "<span foreground='#B45309' weight='bold'>[拖动中]</span> "
+                        "<span foreground='#101B33' weight='bold'>移至理想位置 · 松手保存</span>"
+                    )
+            else:
+                if snapped:
+                    mk = "<span foreground='#0369A1' weight='bold'>◆ 已居中对齐 · 松手自动保存位置</span>"
+                else:
+                    mk = "<span foreground='#E03A12' weight='bold'>◆ 拖动调位中 · 松手自动保存位置</span>"
+            self._render_pango_to_text_widget(self.header_text, mk, is_header=True)
+        except Exception:
+            pass
+
+    def _apply_drag_visual_frame(self) -> None:
+        ctrl = getattr(self, "_drag_ctrl", None)
+        if ctrl is None:
+            return
+        vs = ctrl.get_visual_state()
+        phase = vs["phase"]
+        progress = float(vs["progress"])
+        snapped = bool(vs["snapped_center"])
+        pop_dy = int(vs["unlock_pop_dy"])
+
+        if phase == "arming":
+            self._drag_visual_mode = "arming"
+            if progress > 0.0:
+                fill_c = "#FF5126" if progress >= 0.78 else "#1B5BFF"
+                self._draw_hold_bar(progress, fill_c, track_color="#DCE7FF")
+            else:
+                _, bar_bg = self._normal_border_and_bar_colors()
+                self._draw_hold_bar(0.0, bar_bg, track_color=bar_bg)
+        elif phase == "receding":
+            self._drag_visual_mode = "receding"
+            if progress > 0.0:
+                self._draw_hold_bar(progress, "#60A5FA", track_color="#E8F0FE")
+            else:
+                self._restore_normal_drag_visuals()
+        elif phase == "unlocked":
+            want_mode = "snapped" if snapped else "unlocked"
+            border_c = "#06B6D4" if snapped else ("#FF5126" if self._is_native_slot_mode() else "#1B5BFF")
+            try:
+                if not getattr(self, "_using_pill_visual", False):
+                    self.root.configure(bg=border_c)
+                self.root.attributes("-alpha", 0.88)
+                self.body_win.attributes("-alpha", 0.84)
+                self.header_text.configure(cursor="fleur")
+                pill_lbl = getattr(self, "_slot_pill_lbl", None)
+                if pill_lbl is not None:
+                    pill_lbl.configure(cursor="fleur")
+            except Exception:
+                pass
+            self._draw_hold_bar(1.0, border_c, track_color=border_c)
+            if self._drag_visual_mode != want_mode:
+                self._drag_visual_mode = want_mode
+                self._render_drag_status_header(snapped)
+            if self._drag_base_pos is not None:
+                bx, by = self._drag_base_pos
+                ny = max(0, by + pop_dy)
+                try:
+                    self.root.geometry(f"+{bx}+{ny}")
+                    if not self.collapsed and not self._is_native_slot_mode():
+                        self._sync_body_geometry(bx, ny)
+                except Exception:
+                    pass
+        elif phase == "saved_flash":
+            if self._drag_visual_mode != "saved_flash":
+                self._drag_visual_mode = "saved_flash"
+                try:
+                    self.root.configure(bg="#22c55e")
+                    self.root.attributes("-alpha", 0.94)
+                    self.body_win.attributes("-alpha", 0.90)
+                    self.header_text.configure(cursor="hand2")
+                except Exception:
+                    pass
+            self._draw_hold_bar(float(vs["flash_alpha"]), "#22c55e")
+        else:
+            if self._drag_visual_mode != "idle":
+                self._restore_normal_drag_visuals()
+
+    def _schedule_drag_anim_tick(self) -> None:
+        self._cancel_drag_anim_job()
+        ctrl = getattr(self, "_drag_ctrl", None)
+        if ctrl is None or not ctrl.needs_anim_tick() or self._closing:
+            return
+        try:
+            self._drag_anim_job = self.root.after(16, self._on_drag_anim_tick)
+        except Exception:
+            self._drag_anim_job = None
+
+    def _on_drag_anim_tick(self) -> None:
+        self._drag_anim_job = None
+        if self._closing:
+            return
+        ctrl = getattr(self, "_drag_ctrl", None)
+        if ctrl is None:
+            return
+        ev = ctrl.tick()
+        if ev == "just_unlocked":
+            self.drag_active = True
+            self._drag_base_pos = (self.root.winfo_x(), self.root.winfo_y())
+        elif ev in ("flash_done", "recede_done"):
+            self._restore_normal_drag_visuals()
+            return
+        self._apply_drag_visual_frame()
+        if ctrl.needs_anim_tick():
+            self._schedule_drag_anim_tick()
+
     def _on_header_press(self, event):
-        self.drag_active = True
+        ctrl = getattr(self, "_drag_ctrl", None)
+        wx, wy = self.root.winfo_x(), self.root.winfo_y()
         self.drag_start_root = (event.x_root, event.y_root)
-        self.drag_start_win = (self.root.winfo_x(), self.root.winfo_y())
+        self.drag_start_win = (wx, wy)
+        if ctrl is not None:
+            ctrl.begin_press(event.x_root, event.y_root, wx, wy)
+            self.drag_active = False
+            self._drag_base_pos = (wx, wy)
+            self._apply_drag_visual_frame()
+            self._schedule_drag_anim_tick()
+        else:
+            self.drag_active = True
         return "break"
 
     def _on_header_release(self, event):
-        if self.drag_active:
-            self.drag_active = False
-            wx, wy = self.root.winfo_x(), self.root.winfo_y()
-            w = max(self.root.winfo_width(), self.root.winfo_reqwidth(), 220)
+        ctrl = getattr(self, "_drag_ctrl", None)
+        was_unlocked = ctrl.finish_release() if ctrl is not None else bool(self.drag_active)
+        self.drag_active = False
+        if was_unlocked:
+            bx, by = self._drag_base_pos if self._drag_base_pos is not None else (self.root.winfo_x(), self.root.winfo_y())
+            self._drag_base_pos = None
+            try:
+                self.root.geometry(f"+{bx}+{by}")
+            except Exception:
+                pass
+            native_slot = self._is_native_slot_mode()
+            w = max(self.root.winfo_width(), self.root.winfo_reqwidth(), 220 if native_slot else 360)
+            h = max(self.root.winfo_height(), self.root.winfo_reqheight(), 28)
             if self.last_game_rect:
-                gx, gy, gw, _gh = hud_badges.compute_game_content_box(self.last_game_rect) or self.last_game_rect
-                if self._is_native_slot_mode():
+                content_rect = hud_badges.compute_game_content_box(self.last_game_rect) or self.last_game_rect
+                slot = self._get_active_position_slot(native_slot)
+                self._save_slot_position(slot, bx, by, content_rect, w, h)
+                # 清掉旧内存像素偏移，统一以归一化 hud_positions 为准
+                if native_slot:
                     if self._uses_bottom_trough():
-                        self._trough_custom_offset = (wx - gx, wy - gy)
+                        self._trough_custom_offset = None
                     else:
-                        self._top_slot_custom_offset = (wx - gx, wy - gy)
+                        self._top_slot_custom_offset = None
                 else:
-                    self.custom_offset = ((gx + gw) - (wx + w), wy - gy)
+                    self.custom_offset = None
             else:
-                self.manual_pos = (wx, wy)
-            if not self._is_native_slot_mode():
-                self._sync_body_geometry(wx, wy)
+                self.manual_pos = (bx, by)
+            if not native_slot:
+                self._sync_body_geometry(bx, by)
+            # 还原业务顶栏文案并播放松手落锁绿闪
+            self._restore_header_after_drag()
+            self._apply_drag_visual_frame()
+            self._schedule_drag_anim_tick()
+        else:
+            self._drag_base_pos = None
+            if ctrl is not None and ctrl.needs_anim_tick():
+                self._apply_drag_visual_frame()
+                self._schedule_drag_anim_tick()
+            else:
+                self._cancel_drag_anim_job()
+                self._restore_normal_drag_visuals()
         return "break"
 
+    def _restore_header_after_drag(self) -> None:
+        try:
+            if self._is_native_slot_mode():
+                raw_t = self.trough_markup or "HoopCoach｜实时参谋就绪"
+                if getattr(self, "_using_pill_visual", False) and self._render_native_slot_pill(raw_t):
+                    return
+                if "｜" in raw_t:
+                    tag_s, body_s = raw_t.split("｜", 1)
+                else:
+                    tag_s, body_s = "HoopCoach", hud_badges.strip_markup_to_clean_text(raw_t)
+                tag_clean = hud_badges.strip_markup_to_clean_text(tag_s)[:10] or "HoopCoach"
+                body_clean = hud_badges.strip_markup_to_clean_text(body_s)[:36]
+                slot_mk = (
+                    f"<span foreground='#1B5BFF' weight='bold'>[{html.escape(tag_clean)}]</span> "
+                    f"<span foreground='#101B33' weight='bold'>{html.escape(body_clean)}</span>"
+                )
+                self._render_pango_to_text_widget(self.header_text, slot_mk, is_header=True)
+            elif self.collapsed:
+                self._render_pango_to_text_widget(
+                    self.header_text,
+                    f"{self.mini_markup}  <span foreground='#526585'>▸</span>",
+                    is_header=True,
+                )
+            else:
+                self._render_pango_to_text_widget(
+                    self.header_text,
+                    getattr(self, "_last_header", "<span weight='bold' foreground='#1B5BFF'>★ HoopCoach · 实时军师</span>"),
+                    is_header=True,
+                )
+        except Exception:
+            pass
+
     def _on_header_motion(self, event):
+        ctrl = getattr(self, "_drag_ctrl", None)
+        if ctrl is not None:
+            state = ctrl.update_pointer(event.x_root, event.y_root)
+            if state == "cancelled":
+                self.drag_active = False
+                self._drag_base_pos = None
+                if ctrl.needs_anim_tick():
+                    self._apply_drag_visual_frame()
+                    self._schedule_drag_anim_tick()
+                else:
+                    self._cancel_drag_anim_job()
+                    self._restore_normal_drag_visuals()
+                return "break"
+            if state == "just_unlocked":
+                self.drag_active = True
+                self._drag_base_pos = (self.root.winfo_x(), self.root.winfo_y())
+                self._apply_drag_visual_frame()
+                return "break"
+            if state == "dragging":
+                self.drag_active = True
+                native_slot = self._is_native_slot_mode()
+                hud_w = max(self.root.winfo_width(), self.root.winfo_reqwidth(), 220 if native_slot else 360)
+                hud_h = max(self.root.winfo_height(), self.root.winfo_reqheight(), 28)
+                content_rect = (
+                    hud_badges.compute_game_content_box(self.last_game_rect) or self.last_game_rect
+                    if self.last_game_rect
+                    else None
+                )
+                nx, ny, _snapped = ctrl.compute_drag_pos(
+                    event.x_root,
+                    event.y_root,
+                    content_rect,
+                    hud_w,
+                    hud_h,
+                    min_y_pad=4,
+                )
+                self._drag_base_pos = (nx, ny)
+                vs = ctrl.get_visual_state()
+                draw_y = max(0, ny + int(vs["unlock_pop_dy"]))
+                self.root.geometry(f"+{nx}+{draw_y}")
+                if not self.collapsed and not native_slot:
+                    self._sync_body_geometry(nx, draw_y)
+                self._apply_drag_visual_frame()
+            return "break"
         if self.drag_active:
             dx = event.x_root - self.drag_start_root[0]
             dy = event.y_root - self.drag_start_root[1]
@@ -740,9 +1460,8 @@ class WindowsFloatingHUD(HUDControllerBase):
         return "break"
 
     def _on_header_right_click(self, event):
-        if self.diegetic_mode:
-            self.set_diegetic_mode(False)
-        else:
+        # 切换「贴身角标 / 紧凑浮窗」风格收归控制台；浮窗右键仅在紧凑模式下折叠/展开正文，杜绝误触切风格
+        if not self._is_native_slot_mode() and self._active_view_mode != "initactor":
             self.collapsed = not self.collapsed
             self._apply_current_markup()
         return "break"
@@ -750,7 +1469,8 @@ class WindowsFloatingHUD(HUDControllerBase):
     def sync_position_and_raise(self, force=False, sync_badges: Optional[bool] = None):
         if self._closing:
             return False
-        if self.drag_active:
+        drag_ctrl = getattr(self, "_drag_ctrl", None)
+        if self.drag_active or (drag_ctrl is not None and (drag_ctrl.is_arming() or drag_ctrl.is_unlocked())):
             return True
 
         game_hwnd = win32_find_game_hwnd() if IS_WINDOWS else 0
@@ -821,12 +1541,16 @@ class WindowsFloatingHUD(HUDControllerBase):
             self.last_game_rect = rect
             content_rect = hud_badges.compute_game_content_box(rect) or rect
             gx, gy, gw, gh = content_rect
+            slot_key = self._get_active_position_slot(native_slot)
+            saved_xy = self._resolve_saved_slot_xy(slot_key, content_rect, hud_w, hud_h, min_y_pad=4)
             if native_slot:
                 use_bot = self._uses_bottom_trough()
                 cust_off = self._trough_custom_offset if use_bot else self._top_slot_custom_offset
                 if cust_off is not None:
                     target_x = max(0, gx + cust_off[0])
                     target_y = max(0, gy + cust_off[1])
+                elif saved_xy is not None:
+                    target_x, target_y = saved_xy
                 elif use_bot:
                     tr_cfg = self.anchors.get("bottom_trough", {"rx": 0.500, "ry": 0.915})
                     cx = int(gx + gw * float(tr_cfg.get("rx", 0.500)))
@@ -848,6 +1572,8 @@ class WindowsFloatingHUD(HUDControllerBase):
                     margin_r, margin_t = self.custom_offset
                     target_x = max(0, gx + gw - hud_w - margin_r)
                     target_y = max(0, gy + margin_t)
+                elif saved_xy is not None:
+                    target_x, target_y = saved_xy
                 elif self._active_view_mode == "initactor":
                     min_x = gx + 8
                     max_x = max(min_x, gx + gw - hud_w - 8)
@@ -903,47 +1629,94 @@ class WindowsFloatingHUD(HUDControllerBase):
             self._render_pango_to_text_widget(self.header_text, header_markup, is_header=True)
 
     def _apply_current_markup(self, sync_badges: Optional[bool] = True):
+        ribbon = getattr(self, "_ribbon_frame", None)
+        pill_lbl = getattr(self, "_slot_pill_lbl", None)
+        card_row = getattr(self, "_card_header_row", None)
         if self._is_native_slot_mode():
-            self.root.configure(bg="#9ec2d8")
-            self.header_inner.configure(bg="#d8e5ed")
-            self.header_text.configure(bg="#d8e5ed", fg="#253b52", width=36)
             raw_t = self.trough_markup or "HoopCoach｜实时参谋就绪"
-            if "｜" in raw_t:
-                tag_s, body_s = raw_t.split("｜", 1)
+            rendered_pill = self._render_native_slot_pill(raw_t)
+            self._using_pill_visual = rendered_pill
+            if rendered_pill and pill_lbl is not None:
+                self._set_root_transparent_key(True)
+                bg_k = _WIN_PILL_KEY if IS_WINDOWS else _WIN_PAPER_BG
+                self.root.configure(bg=bg_k)
+                self.root.attributes("-alpha", 0.99)
+                if ribbon is not None:
+                    ribbon.pack_forget()
+                self.header_inner.configure(bg=bg_k)
+                self.header_inner.pack_configure(padx=0, pady=0)
+                if card_row is not None:
+                    card_row.pack_forget()
+                pill_lbl.pack(side="top")
+                if getattr(self, "_drag_visual_mode", "idle") == "idle":
+                    self._draw_hold_bar(0.0, bg_k, track_color=bg_k)
             else:
-                tag_s, body_s = "HoopCoach", hud_badges.strip_markup_to_clean_text(raw_t)
-            tag_clean = hud_badges.strip_markup_to_clean_text(tag_s)[:10] or "HoopCoach"
-            body_clean = hud_badges.strip_markup_to_clean_text(body_s)[:36]
-            slot_mk = (
-                f"<span foreground='#0284c7' weight='bold'>[{html.escape(tag_clean)}]</span> "
-                f"<span foreground='#1e3a5f' weight='bold'>{html.escape(body_clean)}</span>"
-            )
-            est_w = max(24, min(52, len(tag_clean) * 2 + len(body_clean) * 2 + 4))
-            self.header_text.configure(width=est_w)
-            self._render_pango_to_text_widget(self.header_text, slot_mk, is_header=True)
+                self._set_root_transparent_key(False)
+                self.root.configure(bg=_WIN_BORDER_INK)
+                self.root.attributes("-alpha", 0.97)
+                if ribbon is not None:
+                    ribbon.pack_forget()
+                self.header_inner.configure(bg=_WIN_PAPER_BG)
+                self.header_inner.pack_configure(padx=2, pady=2)
+                if pill_lbl is not None:
+                    pill_lbl.pack_forget()
+                if card_row is not None and not card_row.winfo_ismapped():
+                    card_row.pack(fill="x", expand=True)
+                self.header_text.configure(bg=_WIN_PAPER_BG, fg=_WIN_TEXT_INK, width=36)
+                if getattr(self, "_drag_visual_mode", "idle") == "idle":
+                    self._draw_hold_bar(0.0, _WIN_PAPER_BG, track_color=_WIN_PAPER_BG)
+                if "｜" in raw_t:
+                    tag_s, body_s = raw_t.split("｜", 1)
+                else:
+                    tag_s, body_s = "HoopCoach", hud_badges.strip_markup_to_clean_text(raw_t)
+                tag_clean = hud_badges.strip_markup_to_clean_text(tag_s)[:10] or "HoopCoach"
+                body_clean = hud_badges.strip_markup_to_clean_text(body_s)[:36]
+                slot_mk = (
+                    f"<span foreground='#1B5BFF' weight='bold'>[{html.escape(tag_clean)}]</span> "
+                    f"<span foreground='#101B33' weight='bold'>{html.escape(body_clean)}</span>"
+                )
+                est_w = max(24, min(52, len(tag_clean) * 2 + len(body_clean) * 2 + 4))
+                self.header_text.configure(width=est_w)
+                self._render_pango_to_text_widget(self.header_text, slot_mk, is_header=True)
+                self._refresh_header_avatar_widget()
+                self._refresh_focus_pill_widget()
             self._set_windows_visible(self._is_shown, False)
         else:
-            self.root.configure(bg="#f59e0b")
-            self.header_inner.configure(bg="#1e293b")
-            self.header_text.configure(bg="#1e293b", fg="#f8fafc", width=46)
+            self._using_pill_visual = False
+            self._set_root_transparent_key(False)
+            self.root.configure(bg=_WIN_BORDER_INK)
+            self.root.attributes("-alpha", 0.97)
+            self.body_win.configure(bg=_WIN_BORDER_INK)
+            self.body_win.attributes("-alpha", 0.96)
+            if pill_lbl is not None:
+                pill_lbl.pack_forget()
+            if ribbon is not None and not ribbon.winfo_ismapped():
+                ribbon.pack(fill="x", padx=2, pady=(2, 0), before=self.header_inner)
+            self.header_inner.configure(bg=_WIN_HEADER_BG)
+            self.header_inner.pack_configure(padx=2, pady=(0, 1))
+            if card_row is not None and not card_row.winfo_ismapped():
+                card_row.pack(fill="x", expand=True)
+            self.header_text.configure(bg=_WIN_HEADER_BG, fg=_WIN_TEXT_INK, width=54)
+            self._refresh_header_avatar_widget()
+            self._refresh_focus_pill_widget()
+            if getattr(self, "_drag_visual_mode", "idle") == "idle":
+                self._draw_hold_bar(0.0, _WIN_HEADER_BG, track_color=_WIN_HEADER_BG)
             if self.collapsed:
                 self._render_pango_to_text_widget(
                     self.header_text,
-                    f"{self.mini_markup}  <span foreground='#64748b'>▸</span>",
+                    f"{self.mini_markup}  <span foreground='#526585'>▸</span>",
                     is_header=True,
                 )
                 self._set_windows_visible(self._is_shown, False)
             else:
                 self._render_pango_to_text_widget(
                     self.header_text,
-                    getattr(self, "_last_header", "🏀 HoopCoach · 实时军师"),
+                    getattr(self, "_last_header", "<span weight='bold' foreground='#1B5BFF'>★ HoopCoach · 实时军师</span>"),
                     is_header=True,
                 )
-                combined = self.full_markup
-                tip_clean = (getattr(self, "tip_markup", "") or "").strip()
-                if tip_clean:
-                    combined = f"{combined}\n{tip_clean}" if combined else tip_clean
-                self._render_pango_to_text_widget(self.body_text, combined, is_header=False)
+                self._render_pango_to_text_widget(self.body_text, self.full_markup, is_header=False)
+                self._rebuild_equip_strip_widget()
+                self._render_tip_widget()
         self.sync_position_and_raise(force=True, sync_badges=sync_badges)
 
     def set_markup(
@@ -956,6 +1729,7 @@ class WindowsFloatingHUD(HUDControllerBase):
     ):
         self.full_markup = markup_str
         self.tip_markup = tip_markup or ""
+        self.equip_icons_data = list(equip_icons) if equip_icons else []
         if mini_summary:
             self.mini_markup = mini_summary
         self._apply_current_markup(sync_badges=sync_badges)

@@ -19,8 +19,10 @@ hud_controller_base.py — Linux GTK FloatingHUD 与 Windows Tkinter WindowsFloa
 from __future__ import annotations
 
 import html
+import math
 import os
 import sys
+import time
 from typing import Any, Callable, Optional
 
 _SRC_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -33,6 +35,248 @@ try:
     import storage_io
 except ImportError:  # pragma: no cover
     from src import game_constants, hud_badges, storage_io
+
+
+# ── 长按蓄力解锁拖动状态机常量（Windows Tk & Linux GTK 双端共享）──
+HUD_HOLD_QUIET_MS: int = 140        # 前 140ms 静默，覆盖常规点击/双击零闪屏
+HUD_HOLD_UNLOCK_MS: int = 520       # 按住满 520ms（蓄力展示 380ms）触发解锁
+HUD_HOLD_RECEDE_MS: int = 180       # 蓄力未满松手时平滑退条回缩时长（消除闪灭感）
+HUD_HOLD_MOVE_TOLERANCE_PX: int = 8 # 蓄力期间手抖容差（超过则取消蓄力）
+HUD_UNLOCK_POP_MS: int = 180        # 解锁瞬间上浮轻弹时长
+HUD_CENTER_SNAP_PX: int = 12        # 拖近水平中线 ±12px 自动轻磁吸居中
+HUD_SAVE_FLASH_MS: int = 480        # 松手落锁后绿光提示持续时长
+
+
+class HoldToDragController:
+    """
+    跨平台 HUD「长按蓄力解锁 → 微弹高亮微透明拖动 → 中线磁吸 → 松手落锁绿闪」纯状态机。
+    蓄力未满松手时自动进入平滑退条回缩态（receding），避免短按闪灭感。
+    无任何 GUI 依赖，支持注入 monotonic 时间源以便确定性单测。
+    """
+
+    def __init__(
+        self,
+        *,
+        quiet_ms: int = HUD_HOLD_QUIET_MS,
+        unlock_ms: int = HUD_HOLD_UNLOCK_MS,
+        recede_ms: int = HUD_HOLD_RECEDE_MS,
+        move_tolerance_px: int = HUD_HOLD_MOVE_TOLERANCE_PX,
+        unlock_pop_ms: int = HUD_UNLOCK_POP_MS,
+        center_snap_px: int = HUD_CENTER_SNAP_PX,
+        save_flash_ms: int = HUD_SAVE_FLASH_MS,
+        now_fn: Optional[Callable[[], float]] = None,
+    ) -> None:
+        self.quiet_sec = max(0.0, float(quiet_ms) / 1000.0)
+        self.unlock_sec = max(self.quiet_sec + 0.08, float(unlock_ms) / 1000.0)
+        self.recede_sec = max(0.05, float(recede_ms) / 1000.0)
+        self.move_tolerance_px = max(2, int(move_tolerance_px))
+        self.unlock_pop_sec = max(0.05, float(unlock_pop_ms) / 1000.0)
+        self.center_snap_px = max(0, int(center_snap_px))
+        self.save_flash_sec = max(0.1, float(save_flash_ms) / 1000.0)
+        self._now = now_fn if callable(now_fn) else time.monotonic
+
+        self.phase: str = "idle"  # idle | arming | receding | unlocked | saved_flash
+        self.press_ts: float = 0.0
+        self.unlock_ts: float = 0.0
+        self.flash_ts: float = 0.0
+        self.recede_ts: float = 0.0
+        self.recede_start_progress: float = 0.0
+        self.press_root: tuple[int, int] = (0, 0)
+        self.cur_root: tuple[int, int] = (0, 0)
+        self.drag_anchor_root: tuple[int, int] = (0, 0)
+        self.drag_anchor_win: tuple[int, int] = (0, 0)
+        self.snapped_center: bool = False
+        self.moved_while_unlocked: bool = False
+
+    def is_arming(self) -> bool:
+        return self.phase == "arming"
+
+    def is_unlocked(self) -> bool:
+        return self.phase == "unlocked"
+
+    def needs_anim_tick(self) -> bool:
+        return self.phase in ("arming", "receding", "unlocked", "saved_flash")
+
+    def _compute_arming_progress(self, ts: float) -> float:
+        elapsed = max(0.0, ts - self.press_ts)
+        if elapsed <= self.quiet_sec:
+            return 0.0
+        span = max(0.01, self.unlock_sec - self.quiet_sec)
+        raw = min(1.0, (elapsed - self.quiet_sec) / span)
+        # 先稳步起步、后段加速蓄满（ease-in），彻底消除短按起步猛冲的闪屏感
+        return raw ** 1.55
+
+    def _enter_recede_or_idle(self, ts: float) -> str:
+        prog = self._compute_arming_progress(ts) if self.phase == "arming" else 0.0
+        self.snapped_center = False
+        self.moved_while_unlocked = False
+        if prog > 0.02:
+            self.phase = "receding"
+            self.recede_ts = ts
+            self.recede_start_progress = prog
+            return "receding"
+        self.phase = "idle"
+        self.recede_start_progress = 0.0
+        return "idle"
+
+    def begin_press(
+        self,
+        root_x: int,
+        root_y: int,
+        win_x: int,
+        win_y: int,
+        now: Optional[float] = None,
+    ) -> None:
+        ts = self._now() if now is None else float(now)
+        self.phase = "arming"
+        self.press_ts = ts
+        self.unlock_ts = 0.0
+        self.recede_start_progress = 0.0
+        self.press_root = (int(root_x), int(root_y))
+        self.cur_root = (int(root_x), int(root_y))
+        self.drag_anchor_root = (int(root_x), int(root_y))
+        self.drag_anchor_win = (int(win_x), int(win_y))
+        self.snapped_center = False
+        self.moved_while_unlocked = False
+
+    def cancel(self) -> None:
+        self.phase = "idle"
+        self.recede_start_progress = 0.0
+        self.snapped_center = False
+        self.moved_while_unlocked = False
+
+    def update_pointer(
+        self,
+        root_x: int,
+        root_y: int,
+        now: Optional[float] = None,
+    ) -> str:
+        ts = self._now() if now is None else float(now)
+        rx, ry = int(root_x), int(root_y)
+        self.cur_root = (rx, ry)
+        if self.phase == "arming":
+            dx = rx - self.press_root[0]
+            dy = ry - self.press_root[1]
+            if dx * dx + dy * dy > self.move_tolerance_px * self.move_tolerance_px:
+                self._enter_recede_or_idle(ts)
+                return "cancelled"
+            if ts - self.press_ts >= self.unlock_sec:
+                self.phase = "unlocked"
+                self.unlock_ts = ts
+                self.drag_anchor_root = (rx, ry)
+                return "just_unlocked"
+            return "arming"
+        if self.phase == "unlocked":
+            return "dragging"
+        return self.phase
+
+    def tick(self, now: Optional[float] = None) -> str:
+        ts = self._now() if now is None else float(now)
+        if self.phase == "arming":
+            if ts - self.press_ts >= self.unlock_sec:
+                self.phase = "unlocked"
+                self.unlock_ts = ts
+                self.drag_anchor_root = self.cur_root
+                return "just_unlocked"
+            return "arming"
+        if self.phase == "receding":
+            if ts - self.recede_ts >= self.recede_sec:
+                self.phase = "idle"
+                self.recede_start_progress = 0.0
+                return "recede_done"
+            return "receding"
+        if self.phase == "saved_flash":
+            if ts - self.flash_ts >= self.save_flash_sec:
+                self.phase = "idle"
+                return "flash_done"
+            return "saved_flash"
+        return self.phase
+
+    def compute_drag_pos(
+        self,
+        root_x: int,
+        root_y: int,
+        content_rect: Optional[tuple[int, int, int, int]],
+        hud_w: int,
+        hud_h: int,
+        *,
+        min_y_pad: int = 4,
+    ) -> tuple[int, int, bool]:
+        dx = int(root_x) - self.drag_anchor_root[0]
+        dy = int(root_y) - self.drag_anchor_root[1]
+        if abs(dx) >= 2 or abs(dy) >= 2:
+            self.moved_while_unlocked = True
+        nx = max(0, self.drag_anchor_win[0] + dx)
+        ny = max(0, self.drag_anchor_win[1] + dy)
+        snapped = False
+        if content_rect and content_rect[2] > 0 and content_rect[3] > 0:
+            gx, gy, gw, gh = content_rect
+            min_x = gx + 8
+            max_x = max(min_x, gx + gw - max(1, int(hud_w)) - 8)
+            min_y = max(0, gy + int(min_y_pad))
+            max_y = max(min_y, gy + gh - max(1, int(hud_h)) - 4)
+            nx = max(min_x, min(max_x, nx))
+            ny = max(min_y, min(max_y, ny))
+            center_x = max(min_x, min(max_x, gx + (gw - int(hud_w)) // 2))
+            if self.center_snap_px > 0 and abs(nx - center_x) <= self.center_snap_px:
+                nx = center_x
+                snapped = True
+        self.snapped_center = snapped
+        return nx, ny, snapped
+
+    def finish_release(self, now: Optional[float] = None) -> bool:
+        """松开左键；已解锁态返回 True 触发落盘绿闪，蓄力未满若已露条则平滑退条回缩。"""
+        ts = self._now() if now is None else float(now)
+        if self.phase == "unlocked":
+            self.phase = "saved_flash"
+            self.flash_ts = ts
+            self.snapped_center = False
+            return True
+        if self.phase == "arming":
+            self._enter_recede_or_idle(ts)
+            return False
+        self.cancel()
+        return False
+
+    def get_visual_state(self, now: Optional[float] = None) -> dict[str, Any]:
+        ts = self._now() if now is None else float(now)
+        progress = 0.0
+        unlock_pop_dy = 0
+        flash_alpha = 0.0
+        bar_alpha = 1.0
+        if self.phase == "arming":
+            progress = self._compute_arming_progress(ts)
+            # 起步前 20% 同步淡入，杜绝突兀硬切出现
+            bar_alpha = min(1.0, 0.35 + 0.65 * min(1.0, progress / 0.25)) if progress > 0.0 else 0.0
+        elif self.phase == "receding":
+            since_rec = max(0.0, ts - self.recede_ts)
+            if since_rec < self.recede_sec:
+                rem = max(0.0, 1.0 - (since_rec / self.recede_sec))
+                ease = rem * rem
+                progress = self.recede_start_progress * ease
+                bar_alpha = 0.75 * rem
+            else:
+                progress = 0.0
+                bar_alpha = 0.0
+        elif self.phase == "unlocked":
+            progress = 1.0
+            bar_alpha = 1.0
+            since_unlock = max(0.0, ts - self.unlock_ts)
+            if since_unlock < self.unlock_pop_sec:
+                t = since_unlock / self.unlock_pop_sec
+                unlock_pop_dy = -int(round(3.0 * math.sin(math.pi * t)))
+        elif self.phase == "saved_flash":
+            since_flash = max(0.0, ts - self.flash_ts)
+            if since_flash < self.save_flash_sec:
+                flash_alpha = max(0.0, 1.0 - (since_flash / self.save_flash_sec))
+        return {
+            "phase": self.phase,
+            "progress": progress,
+            "bar_alpha": bar_alpha,
+            "unlock_pop_dy": unlock_pop_dy,
+            "snapped_center": self.snapped_center,
+            "flash_alpha": flash_alpha,
+        }
 
 
 class HUDControllerBase:
@@ -199,12 +443,10 @@ class HUDControllerBase:
         return True
 
     def _build_note_selection_header(self, cname: str, pos: str, scan_badge: str) -> str:
-        badge_html = f"  <span foreground='#4ade80'>{html.escape(scan_badge)}</span>" if scan_badge else ""
         return (
-            f"<span weight='bold' foreground='#38bdf8'>📒 选人配装</span>  "
-            f"<span foreground='#f8fafc' weight='bold'>{cname}</span>"
-            f"<span foreground='#94a3b8'>({pos})</span>"
-            f"{badge_html}"
+            f"<span weight='bold' foreground='#1B5BFF'>★ 选人配装</span>  "
+            f"<span foreground='#101B33' weight='bold'>{cname}</span>"
+            f"<span foreground='#435370'>({pos})</span>"
         )
 
     def _finish_rendered_scene(
@@ -236,6 +478,106 @@ class HUDControllerBase:
 
     def _uses_bottom_trough(self) -> bool:
         return self._active_view_mode in ("initactor", "skill_choice")
+
+    def _get_active_position_slot(self, is_native_slot: bool) -> str:
+        """返回当前显示形态对应的 4 槽位持久化键名。"""
+        if is_native_slot:
+            return "bottom_trough" if self._uses_bottom_trough() else "top_bar_slot"
+        if self._active_view_mode == "initactor":
+            return "initactor"
+        return "compact_card"
+
+    def _get_saved_hud_positions(self) -> dict[str, dict[str, float]]:
+        cfg = getattr(self, "hud_config", None)
+        if not isinstance(cfg, dict):
+            return {}
+        return hud_badges.normalize_hud_positions(cfg.get("hud_positions"))
+
+    def _resolve_saved_slot_xy(
+        self,
+        slot: str,
+        content_rect: tuple[int, int, int, int],
+        hud_w: int,
+        hud_h: int,
+        *,
+        min_y_pad: int = 4,
+    ) -> Optional[tuple[int, int]]:
+        """
+        根据持久化相对比例 (rx, ry) 还原当前窗口像素坐标：
+        - top_bar_slot / bottom_trough：按中心点 (rx, ry) 定位；
+        - initactor / compact_card：按水平中心 rx + 顶边 ry 定位（展开/折叠正文时顶边稳如泰山）。
+        """
+        saved = self._get_saved_hud_positions().get(slot)
+        if not saved or not content_rect or content_rect[2] <= 0 or content_rect[3] <= 0:
+            return None
+        gx, gy, gw, gh = content_rect
+        rx = float(saved["rx"])
+        ry = float(saved["ry"])
+        min_x = gx + 8
+        max_x = max(min_x, gx + gw - max(1, int(hud_w)) - 8)
+        cx = int(round(gx + gw * rx))
+        tx = max(min_x, min(max_x, cx - int(hud_w) // 2))
+        min_y = max(0, gy + int(min_y_pad))
+        max_y = max(min_y, gy + gh - max(1, int(hud_h)) - 4)
+        if slot in ("top_bar_slot", "bottom_trough"):
+            cy = int(round(gy + gh * ry))
+            ty = max(min_y, min(max_y, cy - int(hud_h) // 2))
+        else:
+            ty = max(min_y, min(max_y, int(round(gy + gh * ry))))
+        return (tx, ty)
+
+    def _encode_slot_relative_pos(
+        self,
+        slot: str,
+        win_x: int,
+        win_y: int,
+        content_rect: tuple[int, int, int, int],
+        hud_w: int,
+        hud_h: int,
+    ) -> Optional[dict[str, float]]:
+        """将当前浮窗像素坐标归一化为相对游戏内容盒的比例 {rx, ry}。"""
+        if not content_rect or content_rect[2] <= 0 or content_rect[3] <= 0:
+            return None
+        gx, gy, gw, gh = content_rect
+        rx = (int(win_x) + int(hud_w) / 2.0 - gx) / float(gw)
+        if slot in ("top_bar_slot", "bottom_trough"):
+            ry = (int(win_y) + int(hud_h) / 2.0 - gy) / float(gh)
+        else:
+            ry = (int(win_y) - gy) / float(gh)
+        norm = hud_badges.normalize_hud_positions({slot: {"rx": rx, "ry": ry}})
+        return norm.get(slot)
+
+    def _save_slot_position(
+        self,
+        slot: str,
+        win_x: int,
+        win_y: int,
+        content_rect: Optional[tuple[int, int, int, int]],
+        hud_w: int,
+        hud_h: int,
+    ) -> Optional[dict[str, float]]:
+        if not content_rect:
+            return None
+        rel = self._encode_slot_relative_pos(slot, win_x, win_y, content_rect, hud_w, hud_h)
+        if not rel:
+            return None
+        positions = self._get_saved_hud_positions()
+        positions[slot] = rel
+        if not isinstance(getattr(self, "hud_config", None), dict):
+            self.hud_config = {}
+        self.hud_config["hud_positions"] = positions
+        self._persist_hud_positions_hook(positions)
+        return rel
+
+    def _clear_saved_positions_in_cfg(self) -> None:
+        if not isinstance(getattr(self, "hud_config", None), dict):
+            self.hud_config = {}
+        self.hud_config["hud_positions"] = {}
+        self._persist_hud_positions_hook({})
+
+    def _persist_hud_positions_hook(self, positions: dict[str, dict[str, float]]) -> None:
+        """平台子类可覆写以持久化到 config/hud_config.json 并通知控制台。"""
+        return None
 
     def set_hud_config(self, new_cfg: dict, state: Optional[dict] = None) -> None:
         self.hud_config = dict(new_cfg or {})
@@ -474,19 +816,19 @@ class HUDControllerBase:
             return ""
         if muted:
             joined = " · ".join(html.escape(t) for t in tags[:2])
-            return f"  <span foreground='#64748b'>{joined}</span>"
+            return f"  <span foreground='#64748B'>{joined}</span>"
         spans = []
         for t in tags[:4]:
             esc = html.escape(t)
             if t.startswith(("⚠️", "🚨")):
-                spans.append(f"<span foreground='#fca5a5'>{esc}</span>")
+                spans.append(f"<span foreground='#BE123C' weight='bold'>{esc}</span>")
             elif any(k in t for k in ("哨冲", "必爆", "满格爆气", "满彩")):
-                spans.append(f"<span foreground='#fde047'>{esc}</span>")
+                spans.append(f"<span foreground='#B45309' weight='bold'>{esc}</span>")
             elif any(k in t for k in ("差1升", "50%爆", "冲3爆", "冲6爆", "冲9爆", "突破")):
-                spans.append(f"<span foreground='#93c5fd'>{esc}</span>")
+                spans.append(f"<span foreground='#1D4ED8'>{esc}</span>")
             else:
-                spans.append(f"<span foreground='#cbd5e1'>{esc}</span>")
-        sep = "<span foreground='#475569'> · </span>"
+                spans.append(f"<span foreground='#435370'>{esc}</span>")
+        sep = "<span foreground='#94A3B8'> · </span>"
         return f"  {sep.join(spans)}"
 
     def render_skill_choice(self, state: dict, skill_evals: list) -> None:
@@ -503,14 +845,14 @@ class HUDControllerBase:
                 storage_io.log_throttled_error("hud_controller.render_skill_roles", exc)
         role_str = "/".join(roles) if roles else "通用"
         self._update_header(
-            f"<span weight='bold' foreground='#38bdf8'>🎯 技能三选一 · 职责[{html.escape(role_str)}]</span>"
+            f"<span weight='bold' foreground='#1B5BFF'>★ 技能三选一 · 职责[{html.escape(role_str)}]</span>"
         )
         lines: list[str] = []
         try:
-            stats_strip = hud_badges.format_six_stats_strip(state, dark_bg=True)
+            stats_strip = hud_badges.format_six_stats_strip(state, dark_bg=False)
             if stats_strip:
                 lines.append(
-                    f"<span foreground='#94a3b8' weight='bold'>📊 当前六维</span>  {stats_strip}"
+                    f"<span foreground='#435370' weight='bold'>◆ 当前六维</span>  {stats_strip}"
                 )
         except Exception as exc:
             storage_io.log_throttled_error("hud_controller.format_six_stats", exc)
@@ -528,21 +870,21 @@ class HUDControllerBase:
             snm = html.escape(item.get("skill_name", ""))
             rsn = html.escape(item.get("reason", ""))
             color = (
-                "#4ade80"
+                "#E03A12"
                 if st_k == "best"
-                else ("#fca5a5" if st_k == "warn" else ("#94a3b8" if st_k == "dup" else "#7dd3fc"))
+                else ("#BE123C" if st_k == "warn" else ("#B45309" if st_k == "mismatch" else ("#64748B" if st_k == "dup" else "#1B5BFF")))
             )
             lines.append(
                 f"<span foreground='{color}' weight='bold'>{s_lbl} {btxt}</span>  "
-                f"<span foreground='#f8fafc' weight='bold'>{snm}</span>  "
-                f"<span foreground='#cbd5e1'>{rsn}</span>"
+                f"<span foreground='#101B33' weight='bold'>{snm}</span>  "
+                f"<span foreground='#435370'>{rsn}</span>"
             )
         top_sk = next((x for x in self._last_skill_evals if x.get("rank") == 1), None)
         mini = (
-            f"<span foreground='#38bdf8' weight='bold'>🎯选技能</span>  "
-            f"<span foreground='#4ade80' weight='bold'>{html.escape(top_sk['skill_name'])}</span>"
+            f"<span foreground='#1B5BFF' weight='bold'>★选技能</span>  "
+            f"<span foreground='#E03A12' weight='bold'>{html.escape(top_sk['skill_name'])}</span>"
             if top_sk
-            else "<span foreground='#38bdf8' weight='bold'>🎯选技能</span>"
+            else "<span foreground='#1B5BFF' weight='bold'>★选技能</span>"
         )
         self._finish_rendered_scene(
             "\n".join(lines),
@@ -557,7 +899,7 @@ class HUDControllerBase:
         self._on_header_avatar_char(hud_badges.extract_active_char_id(state))
         ev_title = html.escape(ev_advice["ev_name"])
         self._update_header(
-            f"<span weight='bold' foreground='#38bdf8'>📖 {ev_title}</span>"
+            f"<span weight='bold' foreground='#1B5BFF'>★ {ev_title}</span>"
         )
         lines: list[str] = []
         tip_str = ""
@@ -570,34 +912,34 @@ class HUDControllerBase:
                 e_esc = html.escape(item["effects"])
                 if i == 0:
                     lines.append(
-                        f"<span foreground='#4ade80' weight='bold'>👑 {t_esc}</span> "
-                        f"<span foreground='#86efac'>EV {item['ev']:.0f}</span>  "
-                        f"<span foreground='#e2e8f0'>{e_esc}</span>"
+                        f"<span foreground='#E03A12' weight='bold'>★ {t_esc}</span> "
+                        f"<span foreground='#047857' weight='bold'>EV {item['ev']:.0f}</span>  "
+                        f"<span foreground='#101B33'>{e_esc}</span>"
                     )
                 else:
                     diff = top_ev - item["ev"]
-                    badge = "🥈" if i == 1 else "🥉"
+                    badge = "◆" if i == 1 else "▸"
                     if diff >= 35:
                         lines.append(
-                            f"<span foreground='#64748b'>{badge} {t_esc}  -{diff:.0f} EV  {e_esc}</span>"
+                            f"<span foreground='#64748B'>{badge} {t_esc}  -{diff:.0f} EV  {e_esc}</span>"
                         )
                     else:
                         lines.append(
-                            f"<span foreground='#38bdf8' weight='bold'>{badge} {t_esc}</span> "
-                            f"<span foreground='#94a3b8'>-{diff:.0f} EV</span>  "
-                            f"<span foreground='#cbd5e1'>{e_esc}</span>"
+                            f"<span foreground='#1B5BFF' weight='bold'>{badge} {t_esc}</span> "
+                            f"<span foreground='#526585'>-{diff:.0f} EV</span>  "
+                            f"<span foreground='#334155'>{e_esc}</span>"
                         )
         else:
             for ol in ev_advice["opt_lines"]:
-                lines.append(f"<span foreground='#e2e8f0'>{html.escape(ol)}</span>")
+                lines.append(f"<span foreground='#101B33'>{html.escape(ol)}</span>")
             if ev_advice.get("recommendation"):
-                tip_str = f"<span foreground='#fde047'>{html.escape(ev_advice['recommendation'])}</span>"
+                tip_str = f"<span foreground='#B45309' weight='bold'>{html.escape(ev_advice['recommendation'])}</span>"
         first_rec_line = ev_advice["recommendation"].splitlines()[0]
         self._finish_rendered_scene(
             "\n".join(lines),
             mini_summary=(
-                f"<span foreground='#38bdf8' weight='bold'>📖 {ev_title}</span> "
-                f"<span foreground='#4ade80' weight='bold'>{html.escape(first_rec_line)}</span>"
+                f"<span foreground='#1B5BFF' weight='bold'>★ {ev_title}</span> "
+                f"<span foreground='#E03A12' weight='bold'>{html.escape(first_rec_line)}</span>"
             ),
             tip_markup=tip_str,
             refresh_state=state,
@@ -611,9 +953,9 @@ class HUDControllerBase:
         has_wt = bool(wk.get("has_weekend_train") and wk.get("best_train_opt"))
         show_sec = self._rec_enabled("secondary")
         if has_wt:
-            self._update_header(f"<span weight='bold' foreground='#fbbf24'>⚡ {day_esc}</span>")
+            self._update_header(f"<span weight='bold' foreground='#E03A12'>★ {day_esc}</span>")
         else:
-            self._update_header(f"<span weight='bold' foreground='#c084fc'>🌴 {day_esc}</span>")
+            self._update_header(f"<span weight='bold' foreground='#7C3AED'>★ {day_esc}</span>")
         best_c = html.escape(wk.get("best_compact") or wk.get("headline", ""))
         best_ev = float(wk.get("best_ev", 0.0))
         best_act = wk.get("best_act") or (8, 19)
@@ -629,42 +971,42 @@ class HUDControllerBase:
             if best_act[0] == 0:
                 tag_html = self._format_hud_tag_spans(top_t.get("hud_tags") or [], muted=False)
                 lines.append(
-                    f"<span foreground='#4ade80' weight='bold'>👑 加训</span> "
-                    f"<span foreground='#86efac'>EV {best_ev:.0f}</span>  "
-                    f"<span foreground='#f8fafc' weight='bold'>{best_c}</span>{tag_html}"
+                    f"<span foreground='#E03A12' weight='bold'>★ 加训</span> "
+                    f"<span foreground='#047857' weight='bold'>EV {best_ev:.0f}</span>  "
+                    f"<span foreground='#101B33' weight='bold'>{best_c}</span>{tag_html}"
                 )
                 if show_sec and t2_item:
                     diff_t2 = max(0.0, best_ev - float(t2_item.get("route_ev", t2_item["score"])))
                     ps_d2 = int(t2_item["cmd"].get("ps", 0))
                     ps_s2 = f"+{ps_d2}体" if ps_d2 > 0 else f"{ps_d2}体"
-                    t2_esc = html.escape(f"🏋️【{t2_item['name']}】({ps_s2})")
+                    t2_esc = html.escape(f"【{t2_item['name']}】({ps_s2})")
                     tag_html_2 = self._format_hud_tag_spans(t2_item.get("hud_tags") or [], muted=(diff_t2 >= 35.0))
                     if diff_t2 >= 35.0:
                         lines.append(
-                            f"<span foreground='#64748b'>🥈 次训  -{diff_t2:.0f} EV  {t2_esc}</span>{tag_html_2}"
+                            f"<span foreground='#64748B'>◆ 次训  -{diff_t2:.0f} EV  {t2_esc}</span>{tag_html_2}"
                         )
                     else:
                         lines.append(
-                            f"<span foreground='#38bdf8' weight='bold'>🥈 次训</span> "
-                            f"<span foreground='#94a3b8'>-{diff_t2:.0f} EV</span>  "
-                            f"<span foreground='#cbd5e1'>{t2_esc}</span>{tag_html_2}"
+                            f"<span foreground='#1B5BFF' weight='bold'>◆ 次训</span> "
+                            f"<span foreground='#526585'>-{diff_t2:.0f} EV</span>  "
+                            f"<span foreground='#334155'>{t2_esc}</span>{tag_html_2}"
                         )
                 if show_sec and out_opt:
                     diff_out = max(0.0, best_ev - float(out_opt["total_ev"]))
                     out_c = html.escape(out_opt["compact"])
                     if diff_out >= 35.0:
-                        lines.append(f"<span foreground='#94a3b8'>🌴 外出  -{diff_out:.0f} EV  {out_c}</span>")
+                        lines.append(f"<span foreground='#64748B'>▸ 外出  -{diff_out:.0f} EV  {out_c}</span>")
                     else:
                         lines.append(
-                            f"<span foreground='#c084fc' weight='bold'>🌴 外出</span> "
-                            f"<span foreground='#d8b4fe'>-{diff_out:.0f} EV</span>  "
-                            f"<span foreground='#e2e8f0'>{out_c}</span>"
+                            f"<span foreground='#7C3AED' weight='bold'>▸ 外出</span> "
+                            f"<span foreground='#6D28D9'>-{diff_out:.0f} EV</span>  "
+                            f"<span foreground='#1E293B'>{out_c}</span>"
                         )
             else:
                 lines.append(
-                    f"<span foreground='#4ade80' weight='bold'>👑 外出</span> "
-                    f"<span foreground='#86efac'>EV {best_ev:.0f}</span>  "
-                    f"<span foreground='#f8fafc' weight='bold'>{best_c}</span>"
+                    f"<span foreground='#E03A12' weight='bold'>★ 外出</span> "
+                    f"<span foreground='#047857' weight='bold'>EV {best_ev:.0f}</span>  "
+                    f"<span foreground='#101B33' weight='bold'>{best_c}</span>"
                 )
                 if show_sec:
                     diff_tr = max(0.0, best_ev - float(tr_opt["total_ev"]))
@@ -672,49 +1014,49 @@ class HUDControllerBase:
                     tag_html_tr = self._format_hud_tag_spans(top_t.get("hud_tags") or [], muted=(diff_tr >= 35.0))
                     if diff_tr >= 35.0:
                         lines.append(
-                            f"<span foreground='#94a3b8'>🏋️ 加训  -{diff_tr:.0f} EV  {tr_c}</span>{tag_html_tr}"
+                            f"<span foreground='#64748B'>▸ 加训  -{diff_tr:.0f} EV  {tr_c}</span>{tag_html_tr}"
                         )
                     else:
                         lines.append(
-                            f"<span foreground='#fbbf24' weight='bold'>🏋️ 加训</span> "
-                            f"<span foreground='#fde68a'>-{diff_tr:.0f} EV</span>  "
-                            f"<span foreground='#e2e8f0'>{tr_c}</span>{tag_html_tr}"
+                            f"<span foreground='#B45309' weight='bold'>▸ 加训</span> "
+                            f"<span foreground='#9A3412'>-{diff_tr:.0f} EV</span>  "
+                            f"<span foreground='#1E293B'>{tr_c}</span>{tag_html_tr}"
                         )
                     if out2_opt:
                         diff_o2 = max(0.0, best_ev - float(out2_opt["total_ev"]))
                         out2_c = html.escape(out2_opt["compact"])
                         if diff_o2 >= 35.0:
                             lines.append(
-                                f"<span foreground='#64748b'>🥈 外出次选  -{diff_o2:.0f} EV  {out2_c}</span>"
+                                f"<span foreground='#64748B'>◆ 外出次选  -{diff_o2:.0f} EV  {out2_c}</span>"
                             )
                         else:
                             lines.append(
-                                f"<span foreground='#38bdf8' weight='bold'>🥈 外出次选</span> "
-                                f"<span foreground='#94a3b8'>-{diff_o2:.0f} EV</span>  "
-                                f"<span foreground='#cbd5e1'>{out2_c}</span>"
+                                f"<span foreground='#1B5BFF' weight='bold'>◆ 外出次选</span> "
+                                f"<span foreground='#526585'>-{diff_o2:.0f} EV</span>  "
+                                f"<span foreground='#334155'>{out2_c}</span>"
                             )
         else:
             lines = [
-                f"<span foreground='#4ade80' weight='bold'>👑 首选</span> "
-                f"<span foreground='#86efac'>EV {best_ev:.0f}</span>  "
-                f"<span foreground='#f8fafc' weight='bold'>{best_c}</span>"
+                f"<span foreground='#E03A12' weight='bold'>★ 首选</span> "
+                f"<span foreground='#047857' weight='bold'>EV {best_ev:.0f}</span>  "
+                f"<span foreground='#101B33' weight='bold'>{best_c}</span>"
             ]
             if show_sec and alt_raw:
                 alt_c = html.escape(alt_raw)
                 diff_ev = float(wk.get("alt_diff_ev", 0.0))
                 if diff_ev >= 35.0:
-                    lines.append(f"<span foreground='#64748b'>🥈 次选  -{diff_ev:.0f} EV  {alt_c}</span>")
+                    lines.append(f"<span foreground='#64748B'>◆ 次选  -{diff_ev:.0f} EV  {alt_c}</span>")
                 else:
                     lines.append(
-                        f"<span foreground='#38bdf8' weight='bold'>🥈 次选</span> "
-                        f"<span foreground='#94a3b8'>-{diff_ev:.0f} EV</span>  "
-                        f"<span foreground='#cbd5e1'>{alt_c}</span>"
+                        f"<span foreground='#1B5BFF' weight='bold'>◆ 次选</span> "
+                        f"<span foreground='#526585'>-{diff_ev:.0f} EV</span>  "
+                        f"<span foreground='#334155'>{alt_c}</span>"
                     )
 
         tip_lines: list[str] = []
         note_egg_alert = wk.get("note_egg_alert")
         if note_egg_alert:
-            ne_fg = "#f472b6" if note_egg_alert.get("can_buy") else "#fb923c"
+            ne_fg = "#BE185D" if note_egg_alert.get("can_buy") else "#C2410C"
             tip_lines.append(
                 f"<span foreground='{ne_fg}' weight='bold'>{html.escape(note_egg_alert['text'])}</span>"
             )
@@ -722,16 +1064,16 @@ class HUDControllerBase:
             t2_i = wk["second_train_item"]
             d_t2 = max(0.0, best_ev - float(t2_i.get("route_ev", t2_i["score"])))
             tip_lines.append(
-                f"<span foreground='#fde68a'>🏋️ 次优加训：{html.escape(t2_i['name'])}(EV {t2_i.get('route_ev', t2_i['score']):.0f}, -{d_t2:.0f})</span>"
+                f"<span foreground='#B45309'>▸ 次优加训：{html.escape(t2_i['name'])}(EV {t2_i.get('route_ev', t2_i['score']):.0f}, -{d_t2:.0f})</span>"
             )
         if wk.get("hud_lookahead"):
             tip_lines.append(
-                f"<span foreground='#fcd34d' weight='bold'>{html.escape(wk['hud_lookahead'])}</span>"
+                f"<span foreground='#B45309' weight='bold'>{html.escape(wk['hud_lookahead'])}</span>"
             )
         shop_extra = [x for x in (wk.get("hud_free_tip", ""), wk.get("hud_shop_tip", "")) if x]
         if shop_extra and self._rec_enabled("shop"):
             tip_lines.append(
-                "<span foreground='#7dd3fc'>"
+                "<span foreground='#0369A1'>"
                 + "  ·  ".join(html.escape(x) for x in shop_extra)
                 + "</span>"
             )
@@ -742,20 +1084,20 @@ class HUDControllerBase:
             and ("扭蛋" in wk.get("best_compact", "") or "扭蛋" in alt_raw or wk.get("best_act") == (6, 17))
         ):
             tip_lines.append(
-                f"<span foreground='#f9a8d4'>🎰 扭蛋近分同档：{html.escape(g_list[1]['short'])}</span>"
+                f"<span foreground='#9333EA'>▸ 扭蛋近分同档：{html.escape(g_list[1]['short'])}</span>"
             )
 
         mini_hdr = (
-            f"<span foreground='#fbbf24' weight='bold'>⚡{day_esc}</span>"
+            f"<span foreground='#E03A12' weight='bold'>★{day_esc}</span>"
             if has_wt
-            else f"<span foreground='#c084fc' weight='bold'>🌴{day_esc}</span>"
+            else f"<span foreground='#7C3AED' weight='bold'>★{day_esc}</span>"
         )
         ne_mini = (
-            f"  <span foreground='#f472b6' weight='bold'>{html.escape(note_egg_alert['short_text'])}</span>"
+            f"  <span foreground='#BE185D' weight='bold'>{html.escape(note_egg_alert['short_text'])}</span>"
             if note_egg_alert
             else ""
         )
-        mini = f"{mini_hdr}  <span foreground='#4ade80' weight='bold'>👑{best_c}</span>{ne_mini}"
+        mini = f"{mini_hdr}  <span foreground='#047857' weight='bold'>{best_c}</span>{ne_mini}"
         self._finish_rendered_scene(
             "\n".join(lines),
             mini_summary=mini,
@@ -774,12 +1116,12 @@ class HUDControllerBase:
             hdr_str = (
                 hdr_fn(state)
                 if callable(hdr_fn)
-                else f"<span weight='bold' foreground='#fbbf24'>🏀 第{state['round']:02d}/28训</span>"
+                else f"<span weight='bold' foreground='#E03A12'>★ 第{state['round']:02d}/28训</span>"
             )
             tip_lines = list(tips_fn(state, scored, include_shop=show_shop)) if callable(tips_fn) else []
         except Exception as exc:
             storage_io.log_throttled_error("hud_controller.render_turn_header", exc)
-            hdr_str = f"<span weight='bold' foreground='#fbbf24'>🏀 第{state['round']:02d}/28训</span>"
+            hdr_str = f"<span weight='bold' foreground='#E03A12'>★ 第{state['round']:02d}/28训</span>"
             tip_lines = []
 
         self._update_header(hdr_str)
@@ -793,8 +1135,8 @@ class HUDControllerBase:
             if i == 0:
                 tag_html = self._format_hud_tag_spans(tags, muted=False)
                 lines.append(
-                    f"<span foreground='#4ade80' weight='bold'>👑 {name_esc}</span> "
-                    f"<span foreground='#86efac'>EV {item['score']:.0f}</span>"
+                    f"<span foreground='#E03A12' weight='bold'>★ {name_esc}</span> "
+                    f"<span foreground='#047857' weight='bold'>EV {item['score']:.0f}</span>"
                     f"{tag_html}"
                 )
             else:
@@ -802,18 +1144,18 @@ class HUDControllerBase:
                 if diff >= 35.0:
                     tag_html = self._format_hud_tag_spans(tags, muted=True)
                     lines.append(
-                        f"<span foreground='#64748b'>🥈 {name_esc}  -{diff:.0f} EV</span>{tag_html}"
+                        f"<span foreground='#64748B'>◆ {name_esc}  -{diff:.0f} EV</span>{tag_html}"
                     )
                 else:
                     tag_html = self._format_hud_tag_spans(tags, muted=False)
                     lines.append(
-                        f"<span foreground='#38bdf8' weight='bold'>🥈 {name_esc}</span> "
-                        f"<span foreground='#94a3b8'>-{diff:.0f} EV</span>"
+                        f"<span foreground='#1B5BFF' weight='bold'>◆ {name_esc}</span> "
+                        f"<span foreground='#526585'>-{diff:.0f} EV</span>"
                         f"{tag_html}"
                     )
 
         if extra_tip and show_shop:
-            tip_lines.append(f"<span foreground='#7dd3fc'>{html.escape(extra_tip)}</span>")
+            tip_lines.append(f"<span foreground='#0369A1'>{html.escape(extra_tip)}</span>")
 
         if int(state.get("round", 0)) == 1 and state.get("main_char_id"):
             syn_fn = self._resolve_cb(self._check_synergy_fn, "check_lineup_and_equip_synergy_fn")
@@ -826,18 +1168,18 @@ class HUDControllerBase:
                         cfg_ids,
                     )
                     for st_line in syn_tips[:2]:
-                        tip_lines.append(f"<span foreground='#fde047'>{html.escape(st_line)}</span>")
+                        tip_lines.append(f"<span foreground='#B45309'>{html.escape(st_line)}</span>")
                 except Exception as exc:
                     storage_io.log_throttled_error("hud_controller.render_turn_synergy", exc)
 
         if scored:
             best = scored[0]
             mini = (
-                f"<span foreground='#fbbf24' weight='bold'>🏀{state['round']:02d}训</span>  "
-                f"<span foreground='#4ade80' weight='bold'>👑{html.escape(best['name'])} (EV {best['score']:.0f})</span>"
+                f"<span foreground='#1B5BFF' weight='bold'>★{state['round']:02d}训</span>  "
+                f"<span foreground='#E03A12' weight='bold'>{html.escape(best['name'])} (EV {best['score']:.0f})</span>"
             )
         else:
-            mini = f"<span foreground='#fbbf24' weight='bold'>🏀{state['round']:02d}训</span>"
+            mini = f"<span foreground='#1B5BFF' weight='bold'>★{state['round']:02d}训</span>"
         trough_s = self._build_weekday_trough_line(state, scored, include_shop=show_shop)
         self._finish_rendered_scene(
             "\n".join(lines),
@@ -869,24 +1211,26 @@ class HUDControllerBase:
         equip_items = adv.get("equip_icon_items") or []
         if equip_items and getattr(self, "_append_equip_summary_to_note_markup", False):
             eq_names = " · ".join(
-                html.escape(str(it.get("label", ""))) for it in equip_items[:5] if it.get("label")
+                html.escape(str(it.get("label") or it.get("name", "")[:4]))
+                for it in equip_items[:5]
+                if (it.get("label") or it.get("name"))
             )
             if eq_names:
-                markup = f"{markup}\n<span foreground='#fbbf24' weight='bold'>🎽 本命器材</span>  {eq_names}"
+                markup = f"{markup}\n<span foreground='#B45309' weight='bold'>◆ 本命器材</span>  <span foreground='#101B33'>{eq_names}</span>"
         top_b = adv["borrow_combos"][0] if adv.get("borrow_combos") else None
         top_o = adv["pure_own_combos"][0] if adv.get("pure_own_combos") else None
         if top_b:
             mini = (
-                f"<span foreground='#38bdf8' weight='bold'>📒{cname}</span>  "
-                f"<span foreground='#4ade80' weight='bold'>👑借:{html.escape(top_b['note1']['actor_name'])}+{html.escape(top_b['note2']['actor_name'])}({top_b['total_compat']}分·{html.escape(top_b['rank_name'])})</span>"
+                f"<span foreground='#1B5BFF' weight='bold'>★{cname}</span>  "
+                f"<span foreground='#E03A12' weight='bold'>借:{html.escape(top_b['note1']['actor_name'])}+{html.escape(top_b['note2']['actor_name'])}({top_b['total_compat']}分·{html.escape(top_b['rank_name'])})</span>"
             )
         elif top_o:
             mini = (
-                f"<span foreground='#38bdf8' weight='bold'>📒{cname}</span>  "
-                f"<span foreground='#facc15' weight='bold'>💎自:{html.escape(top_o['note1']['actor_name'])}+{html.escape(top_o['note2']['actor_name'])}({top_o['total_compat']}分·{html.escape(top_o['rank_name'])})</span>"
+                f"<span foreground='#1B5BFF' weight='bold'>★{cname}</span>  "
+                f"<span foreground='#1B5BFF' weight='bold'>自:{html.escape(top_o['note1']['actor_name'])}+{html.escape(top_o['note2']['actor_name'])}({top_o['total_compat']}分·{html.escape(top_o['rank_name'])})</span>"
             )
         else:
-            mini = f"<span foreground='#38bdf8' weight='bold'>📒{cname} 配装推荐</span>"
+            mini = f"<span foreground='#1B5BFF' weight='bold'>★{cname} 配装推荐</span>"
         self._finish_rendered_scene(
             markup,
             mini_summary=mini,

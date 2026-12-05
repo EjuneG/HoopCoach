@@ -2436,6 +2436,7 @@ class DashboardEngine:
                 "total_cap_gain": int(c.get("total_cap_gain") or 0),
                 "eval_score": round(float(c["eval_score"]), 1),
                 "note1": {
+                    "note_id": str(n1.get("note_id") or ""),
                     "actor_id": a1,
                     "actor_name": n1.get("actor_name", ""),
                     "head": _head_url(a1, self.head_map),
@@ -2447,6 +2448,7 @@ class DashboardEngine:
                     "rel": int(c.get("r1") or 0),
                 },
                 "note2": {
+                    "note_id": str(n2.get("note_id") or ""),
                     "actor_id": a2,
                     "actor_name": n2.get("actor_name", ""),
                     "head": _head_url(a2, self.head_map),

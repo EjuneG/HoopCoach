@@ -1875,6 +1875,20 @@ def merge_visual_note_scan(
         valid_scanned_count = 0
 
         if bucket_norm == "own":
+            def _own_exact_stats_sig(note_obj: dict) -> Optional[tuple]:
+                sc = int(note_obj.get("score") or 0)
+                rk = int(note_obj.get("rank") or 0)
+                sb = note_obj.get("stat_bonuses") or {}
+                cb = note_obj.get("cap_bonuses") or {}
+                if sc <= 0 or not sb or not cb:
+                    return None
+                sb_sig = tuple(sorted((str(sk), int(sv)) for sk, sv in sb.items() if int(sv or 0) > 0))
+                cb_sig = tuple(sorted((str(ck), int(cv)) for ck, cv in cb.items() if int(cv or 0) > 0))
+                if not sb_sig or not cb_sig:
+                    return None
+                return (rk, sc, sb_sig, cb_sig)
+
+            deferred_new_own: list[tuple[str, dict]] = []
             for raw in scanned_notes or []:
                 layer = "visual_detail" if str((raw or {}).get("precision_layer") or "") == "visual_detail" else "visual_front"
                 inc = _build_incoming_note(raw, layer=layer, force_bucket="own")
@@ -1896,6 +1910,33 @@ def merge_visual_note_scan(
                             own_notes[sa_k] = dict(sa_note)
                         break
 
+                mkey = _find_matching_own_key(inc)
+                if mkey is not None:
+                    own_notes[mkey] = _merge_note_three_layer(
+                        mkey, own_notes[mkey], inc, incoming_layer=layer, bucket="own", now_ts=now_ts
+                    )
+                    seen_own_keys.add(mkey)
+                    if mkey not in updated and mkey not in added:
+                        updated.append(mkey)
+                else:
+                    deferred_new_own.append((layer, inc))
+
+            seen_gt_exact_sigs: dict[tuple, set[int]] = {}
+            for sk in seen_own_keys:
+                if str(sk).startswith("v_"):
+                    continue
+                sig = _own_exact_stats_sig(own_notes[sk])
+                if sig is not None:
+                    seen_gt_exact_sigs.setdefault(sig, set()).add(int(own_notes[sk].get("actor_id") or 0))
+
+            for layer, inc in deferred_new_own:
+                # 兜底防跨帧误认分身：若同批已命中日志真值卡，而本条纯正面新卡却与其拥有完全一致的
+                # (rank, score, stat_bonuses, cap_bonuses) 但角色不同，跳过不建 v_own_* 分身
+                if layer == "visual_front":
+                    inc_sig = _own_exact_stats_sig(inc)
+                    if inc_sig is not None and inc_sig in seen_gt_exact_sigs:
+                        if int(inc.get("actor_id") or 0) not in seen_gt_exact_sigs[inc_sig]:
+                            continue
                 mkey = _find_matching_own_key(inc)
                 if mkey is not None:
                     own_notes[mkey] = _merge_note_three_layer(
@@ -3528,7 +3569,7 @@ def format_character_note_advice_terminal(adv: dict) -> str:
 
 
 def format_character_note_advice_hud_markup(adv: dict, scan_status_line: str = "") -> str:
-    """生成用于右上角置顶悬浮窗 FloatingHUD 的 Pango Markup 富文本。"""
+    """生成用于选人配装悬浮卡片的 Pango Markup 富文本（亮底奶白画纸高对比色板）。"""
     c = adv["character"]
     rec_stats = adv["rec_stats"]
     lines = []
@@ -3538,22 +3579,22 @@ def format_character_note_advice_hud_markup(adv: dict, scan_status_line: str = "
         n1, nb = cb["note1"], cb["note2"]
         hl1 = html.escape(format_note_highlights(n1, rec_stats))
         hl2 = html.escape(format_note_highlights(nb, rec_stats))
-        badge_color = "#4ade80" if cb["total_compat"] < 42 else "#34d399"
+        badge_color = "#E03A12" if cb["total_compat"] >= 35 else "#047857"
         friend_s = html.escape(nb.get("friend", "助战"))
         lines.append(
-            f"<span weight='bold' foreground='{badge_color}'>👑 借用 {cb['total_compat']}分·{html.escape(cb['rank_name'])}</span>  "
-            f"<span foreground='#f8fafc'>自备<b>{html.escape(n1['actor_name'])}</b>({n1['score']}) + 借<b>{html.escape(nb['actor_name'])}</b>[{friend_s}]({nb['score']})</span>"
+            f"<span weight='bold' foreground='{badge_color}'>★ 借用 {cb['total_compat']}分·{html.escape(cb['rank_name'])}</span>  "
+            f"<span foreground='#101B33'>自备<b>{html.escape(n1['actor_name'])}</b>({n1['score']}) + 借<b>{html.escape(nb['actor_name'])}</b>[{friend_s}]({nb['score']})</span>"
         )
         lines.append(
-            f"<span size='small' foreground='#94a3b8'>   {hl1} · {hl2}</span>"
+            f"<span size='small' foreground='#435370'>   {hl1} · {hl2}</span>"
         )
 
     if adv["pure_own_combos"]:
         cb = adv["pure_own_combos"][0]
         n1, n2 = cb["note1"], cb["note2"]
         lines.append(
-            f"<span weight='bold' foreground='#fbbf24'>💎 自备 {cb['total_compat']}分·{html.escape(cb['rank_name'])}</span>  "
-            f"<span foreground='#cbd5e1'><b>{html.escape(n1['actor_name'])}</b>({n1['score']}) + <b>{html.escape(n2['actor_name'])}</b>({n2['score']})</span>"
+            f"<span weight='bold' foreground='#1B5BFF'>◆ 自备 {cb['total_compat']}分·{html.escape(cb['rank_name'])}</span>  "
+            f"<span foreground='#1E293B'><b>{html.escape(n1['actor_name'])}</b>({n1['score']}) + <b>{html.escape(n2['actor_name'])}</b>({n2['score']})</span>"
         )
 
     if not lines:
@@ -3562,20 +3603,20 @@ def format_character_note_advice_hud_markup(adv: dict, scan_status_line: str = "
             cb0 = gen_combos[0]
             n1, n2 = cb0["note1"], cb0["note2"]
             lines.append(
-                f"<span weight='bold' foreground='#4ade80'>🌐 通用推荐 {cb0['total_compat']}分·{html.escape(cb0['rank_name'])}</span>  "
-                f"<span foreground='#f8fafc'><b>{html.escape(n1['actor_name'])}</b> + <b>{html.escape(n2['actor_name'])}</b></span>"
-                f"<span size='small' foreground='#94a3b8'> (基础关系分，带专属契合更高)</span>"
+                f"<span weight='bold' foreground='#E03A12'>★ 通用推荐 {cb0['total_compat']}分·{html.escape(cb0['rank_name'])}</span>  "
+                f"<span foreground='#101B33'><b>{html.escape(n1['actor_name'])}</b> + <b>{html.escape(n2['actor_name'])}</b></span>"
+                f"<span size='small' foreground='#526585'> (基础关系分，带专属契合更高)</span>"
             )
             if len(gen_combos) > 1:
                 cb1 = gen_combos[1]
                 m1, m2 = cb1["note1"], cb1["note2"]
                 lines.append(
-                    f"<span weight='bold' foreground='#38bdf8'>🥈 备选搭档 {cb1['total_compat']}分·{html.escape(cb1['rank_name'])}</span>  "
-                    f"<span foreground='#cbd5e1'><b>{html.escape(m1['actor_name'])}</b> + <b>{html.escape(m2['actor_name'])}</b></span>"
+                    f"<span weight='bold' foreground='#1B5BFF'>◆ 备选搭档 {cb1['total_compat']}分·{html.escape(cb1['rank_name'])}</span>  "
+                    f"<span foreground='#334155'><b>{html.escape(m1['actor_name'])}</b> + <b>{html.escape(m2['actor_name'])}</b></span>"
                 )
         rec_str = html.escape(adv.get("rec_stats_str") or "主练属性")
         lines.append(
-            f"<span size='small' foreground='#94a3b8'>💡 暂未同步个人笔记池，已按全角色相性真值推荐 · 优先挑带「{rec_str}」上限词条的高分笔记</span>"
+            f"<span size='small' foreground='#526585'>▸ 暂未同步个人笔记池，已按全角色相性真值推荐 · 优先挑带「{rec_str}」上限词条的高分笔记</span>"
         )
 
     # 嵌入实机校准版本命器材 5选4 图标条与精简避坑提示
@@ -3590,7 +3631,7 @@ def format_character_note_advice_hud_markup(adv: dict, scan_status_line: str = "
         pass
 
     if scan_status_line and not scan_status_line.startswith("💡"):
-        eq_tips.insert(0, f"<span size='small' foreground='#34d399'>{html.escape(scan_status_line)}</span>")
+        eq_tips.insert(0, f"<span size='small' foreground='#047857'>{html.escape(scan_status_line)}</span>")
     adv["hud_tip_markup"] = "\n".join(eq_tips)
 
     return "\n".join(lines)

@@ -314,6 +314,7 @@ class BucketState:
         self.last_scroll_ncc: float = 0.0
         self.unmatched_slots_total: int = 0
         self.stranger_keys_skipped: set[str] = set()
+        self.co_seen_pairs: set[frozenset[str]] = set()
 
     def reset(self) -> None:
         self.cards.clear()
@@ -350,6 +351,7 @@ class BucketState:
         self.last_scroll_ncc = 0.0
         self.unmatched_slots_total = 0
         self.stranger_keys_skipped.clear()
+        self.co_seen_pairs.clear()
 
     def tier_counts(self) -> dict[str, int]:
         rainbow = 0
@@ -607,6 +609,8 @@ class NoteVisualScanSession:
                         ref_card = cands[0]
             if ref_card is not None:
                 self._merge_front_stats_fields(ref_card, stats_res)
+                if bucket == "own":
+                    self._dedupe_own_cross_frame_clones(bstate)
 
     def _apply_async_ocr_result(
         self,
@@ -784,6 +788,7 @@ class NoteVisualScanSession:
             bstate.next_seq += 1
             item = dict(clean_card)
             item["_seq"] = bstate.next_seq
+            item["_hits"] = 1
             if bstate.name in ("friend", "guild"):
                 item["_votes"] = {
                     (int(item.get("actor_id") or 0), int(item.get("score") or 0)): [
@@ -797,6 +802,7 @@ class NoteVisualScanSession:
             bstate.cards[key] = item
             return True
         changed = False
+        prev["_hits"] = int(prev.get("_hits") or 1) + 1
         prev_conf = float(prev.get("confidence") or 0.0)
         new_conf = float(clean_card.get("confidence") or 0.0)
         if new_conf > prev_conf:
@@ -814,6 +820,73 @@ class NoteVisualScanSession:
         if self._merge_front_stats_fields(prev, clean_card):
             changed = True
         return changed
+
+    @classmethod
+    def _dedupe_own_cross_frame_clones(cls, bstate: BucketState) -> int:
+        """
+        自有笔记桶（own）跨帧角色抖动防分身：
+        当两张不同 actor_id 的视觉卡拥有完全一致的 `(rank, score, stat_bonuses, cap_bonuses)`（双属性均非空）
+        且在整轮跟拍中从未在同一帧同时出现（`frozenset((k1, k2)) not in bstate.co_seen_pairs`）时，
+        必然是同一张实体卡在某帧发生头像误认分裂出的幽灵分身；按「命中帧数 > 带位置贴纸 > 置信度」择优保留真卡，
+        并同步归并连通块防止破坏滚动连续性。
+        """
+        if bstate.name != "own" or len(bstate.cards) < 2:
+            return 0
+        groups: dict[tuple, list[tuple[str, dict]]] = {}
+        for k, card in bstate.cards.items():
+            sc = int(card.get("score") or 0)
+            rk = int(card.get("rank") or 0)
+            sb = card.get("stat_bonuses") or {}
+            cb = card.get("cap_bonuses") or {}
+            if sc <= 0 or not sb or not cb:
+                continue
+            sb_sig = tuple(sorted((str(sk), int(sv)) for sk, sv in sb.items() if int(sv or 0) > 0))
+            cb_sig = tuple(sorted((str(ck), int(cv)) for ck, cv in cb.items() if int(cv or 0) > 0))
+            if not sb_sig or not cb_sig:
+                continue
+            sig = (rk, sc, sb_sig, cb_sig)
+            groups.setdefault(sig, []).append((k, card))
+
+        removed_cnt = 0
+        for entries in groups.values():
+            if len(entries) < 2:
+                continue
+            ordered = sorted(
+                entries,
+                key=lambda kv: (
+                    int(kv[1].get("_hits") or 1),
+                    1 if str(kv[1].get("position_sticker") or "").strip() else 0,
+                    float(kv[1].get("confidence") or 0.0),
+                    -int(kv[1].get("_seq") or 0),
+                ),
+                reverse=True,
+            )
+            kept: list[tuple[str, dict]] = []
+            for cand_k, cand_card in ordered:
+                cand_aid = int(cand_card.get("actor_id") or 0)
+                dup_winner_k: Optional[str] = None
+                for win_k, win_card in kept:
+                    if int(win_card.get("actor_id") or 0) == cand_aid:
+                        continue
+                    if frozenset((cand_k, win_k)) not in bstate.co_seen_pairs:
+                        dup_winner_k = win_k
+                        break
+                if dup_winner_k is not None:
+                    win_card = bstate.cards.get(dup_winner_k)
+                    if win_card is not None:
+                        cls._merge_front_stats_fields(win_card, cand_card)
+                    bstate.cards.pop(cand_k, None)
+                    for cl in bstate.card_clusters:
+                        if cand_k in cl:
+                            cl.discard(cand_k)
+                            cl.add(dup_winner_k)
+                    if cand_k in bstate.last_frame_keys:
+                        bstate.last_frame_keys.discard(cand_k)
+                        bstate.last_frame_keys.add(dup_winner_k)
+                    removed_cnt += 1
+                else:
+                    kept.append((cand_k, cand_card))
+        return removed_cnt
 
     @staticmethod
     def _update_clusters(bstate: BucketState, cur_keys: set[str]) -> bool:
@@ -1457,6 +1530,7 @@ class NoteVisualScanSession:
             motion_px = abs(scroll_dy) if (pixel_continuous and scroll_ncc >= 0.78) else 0.0
             next_pending: dict[str, dict] = {}
             async_ocr_jobs: list[tuple[str, dict]] = []
+            frame_merged_own_keys: list[str] = []
             for c in cards:
                 if c.get("is_stranger_assist"):
                     bstate.stranger_keys_skipped.add(card_session_key(bucket, c))
@@ -1482,8 +1556,18 @@ class NoteVisualScanSession:
                     continue
                 if self._merge_card_into_bucket(bstate, c):
                     changed = True
+                if bucket == "own":
+                    frame_merged_own_keys.append(ckey)
                 if c.get("_nick_crop") is not None or c.get("_stat_crops") is not None:
                     async_ocr_jobs.append((ckey, c))
+            if bucket == "own":
+                if len(frame_merged_own_keys) >= 2:
+                    uniq_fkeys = list(dict.fromkeys(frame_merged_own_keys))
+                    for i in range(len(uniq_fkeys)):
+                        for j in range(i + 1, len(uniq_fkeys)):
+                            bstate.co_seen_pairs.add(frozenset((uniq_fkeys[i], uniq_fkeys[j])))
+                if self._dedupe_own_cross_frame_clones(bstate) > 0:
+                    changed = True
             bstate.pending_cards = next_pending
 
             if at_list_bottom:
@@ -1754,6 +1838,8 @@ class NoteVisualScanSession:
                 bstate = self.buckets.get(bname)
                 if bstate is None:
                     continue
+                if bname == "own":
+                    self._dedupe_own_cross_frame_clones(bstate)
                 cards = [clean_card_for_store(c) for c in bstate.cards.values()]
                 dets = list(self.detail_updates) if bname == "own" else []
                 if not cards and not dets:

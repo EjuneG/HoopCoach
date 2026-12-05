@@ -196,7 +196,7 @@ class TestV010EVCore(unittest.TestCase):
     # 4. 周末单套凹势函数 V_ps + 赌狗药 Jensen 偏差 + recommended_shop_buys
     # ------------------------------------------------------------------
     def test_4_weekend_single_v_ps_gamble_jensen_and_shop_buys(self):
-        # 4a. 海滩前夕 R21 (ps=64, gold=395) 寝室休息纯体力增益：解耦 safe_ps_floor 后 64->130 合理收敛在 ~65~90 EV
+        # 4a. 海滩前夕 R21 (ps=64, gold=395, 无哨子兜底) 寝室休息纯体力增益：五段海滩防炸曲线下 64->130 合理收敛在 ~85~115 EV
         st_r21 = _make_base_state(exp_round=21, round_no=14, ps=64, gold=395)
         st_r21["round_type"] = 2
         st_r21["weekend_day"] = 2
@@ -220,10 +220,10 @@ class TestV010EVCore(unittest.TestCase):
         wk_r21 = lc.evaluate_weekend_and_shop(st_r21, self.strategy)
         keep_395 = lc.calc_keep_gold_ev(395, st_r21)
         rest_ps_gain_ev = wk_r21["act_ev_map"][(1, 14)]["total_ev"] - keep_395
-        self.assertGreaterEqual(rest_ps_gain_ev, 65.0)
-        self.assertLessEqual(rest_ps_gain_ev, 95.0)
-        # 校验低体(ps=64 -> 130, 66体)单位有效价值处于合理非双重计价区间
-        self.assertLessEqual(rest_ps_gain_ev / 66.0, 1.45)
+        self.assertGreaterEqual(rest_ps_gain_ev, 85.0)
+        self.assertLessEqual(rest_ps_gain_ev, 115.0)
+        # 校验低体(ps=64 -> 130, 66体)单位有效价值处于合理海滩防炸非双重计价区间
+        self.assertLessEqual(rest_ps_gain_ev / 66.0, 1.65)
 
         # 校验 recommended_shop_buys 契约及 scored_minigame 原有字段
         self.assertIn("recommended_shop_buys", wk_r21)

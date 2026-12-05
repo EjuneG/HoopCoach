@@ -467,6 +467,74 @@ class TestHudControllerUnification(unittest.TestCase):
             esm.update_ui_state_from_line(st24, ln)
             self.assertEqual(esm.compute_active_hud_view_mode(st24), "hidden")
 
+    def test_linux_hud_diegetic_mode_hot_reload_via_set_hud_config(self):
+        """验证 Linux FloatingHUD 收到配置热更新时，diegetic_mode 可实时切换并清理角标与缓存几何。"""
+        hud = object.__new__(live_coach.FloatingHUD)
+        hud._init_controller_base(
+            hud_config={"diegetic_mode": True, "recommendations": {"train": True}}
+        )
+        hud.diegetic_mode = True
+        hud.collapsed = True
+        hud._last_sync_geo = (10, 20, 300, 40)
+        badge_hides: list[int] = []
+        apply_calls: list[int] = []
+        draw_calls: list[int] = []
+
+        class _FakeWin:
+            def queue_draw(self):
+                draw_calls.append(1)
+
+        hud.win = _FakeWin()
+        hud.hide_all_badges = lambda: badge_hides.append(1)
+        hud._apply_current_markup = lambda sync_badges=None: apply_calls.append(1)
+
+        hud.set_hud_config({"diegetic_mode": False, "recommendations": {"train": True}})
+        self.assertFalse(hud.diegetic_mode)
+        self.assertFalse(hud.collapsed)
+        self.assertIsNone(hud._last_sync_geo)
+        self.assertEqual(badge_hides, [1])
+        self.assertEqual(draw_calls, [1])
+        self.assertEqual(apply_calls, [1])
+
+        hud.set_hud_config({"diegetic_mode": True, "recommendations": {"train": True}})
+        self.assertTrue(hud.diegetic_mode)
+        self.assertEqual(len(draw_calls), 2)
+
+    def test_cli_style_skill_mode_and_interactive_menu(self):
+        """验证 style/skill 短命令与交互式数字设置面板可热写配置且安全兜底。"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "hud_config.json")
+            orig_file = live_coach.HUD_CONFIG_FILE
+            live_coach.HUD_CONFIG_FILE = cfg_path
+            try:
+                # 1. style 翻转与指定
+                self.assertEqual(live_coach.apply_hud_style_cli_action(["卡片"]), 0)
+                self.assertFalse(live_coach.load_hud_config()["diegetic_mode"])
+                self.assertEqual(live_coach.apply_hud_style_cli_action([]), 0)
+                self.assertTrue(live_coach.load_hud_config()["diegetic_mode"])
+                self.assertEqual(live_coach.apply_hud_style_cli_action(["bad_style"]), 1)
+
+                # 2. skill_mode 翻转与指定
+                self.assertEqual(live_coach.apply_hud_skill_mode_cli_action(["实战"]), 0)
+                self.assertEqual(live_coach.load_hud_config()["skill_mode"], "combat")
+                self.assertEqual(live_coach.apply_hud_skill_mode_cli_action([]), 0)
+                self.assertEqual(live_coach.load_hud_config()["skill_mode"], "score")
+                self.assertEqual(live_coach.apply_hud_skill_mode_cli_action(["bad_mode"]), 1)
+
+                # 3. 交互式菜单组合输入（样式 + 选技 + 编号2剧情 + 特化投射 -> 空回车退出）
+                inputs = iter(["s m 2 f 投射", "f", "f 关", ""])
+                self.assertEqual(
+                    live_coach.run_hud_config_interactive_menu(input_fn=lambda _p: next(inputs)),
+                    0,
+                )
+                cfg = live_coach.load_hud_config()
+                self.assertFalse(cfg["diegetic_mode"])
+                self.assertEqual(cfg["skill_mode"], "combat")
+                self.assertFalse(cfg["recommendations"]["story"])
+                self.assertIsNone(cfg["focus"]["stat"])
+            finally:
+                live_coach.HUD_CONFIG_FILE = orig_file
+
 
 if __name__ == "__main__":
     unittest.main()

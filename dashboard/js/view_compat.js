@@ -217,17 +217,39 @@ export function findBestAutoPairForCore(coreId) {
 
 let _compatLiveSyncInFlight = false;
 
-function getLiveMainCharId(liveData = state.liveLast) {
-  const cid = Number(liveData && liveData.ok && liveData.edu && liveData.edu.main_char_id);
-  return cid && getCompatChar(cid) ? cid : 0;
+function getLiveMainCharInfo(liveData = state.liveLast) {
+  const edu = liveData && liveData.ok && liveData.edu ? liveData.edu : null;
+  const cid = Number(edu && edu.main_char_id);
+  const ch = cid ? getCompatChar(cid) : null;
+  if (!ch) return null;
+  return {
+    id: cid,
+    name: ch.short_name || String(edu.main_name || cid),
+    isRunning: liveData.status === "running_edu",
+  };
 }
 
 export function syncCompatCoreFromLive(liveData = state.liveLast, shouldRender = true) {
-  if (state.compatCoreManual || !state.compat) return false;
-  const liveCid = getLiveMainCharId(liveData);
-  if (!liveCid) return false;
+  if (!state.compat) return false;
+  const liveInfo = getLiveMainCharInfo(liveData);
+  if (!liveInfo) {
+    if (shouldRender && state.view === "compat" && state.compatSubMode === "forward") {
+      renderCompatSandbox();
+    }
+    return false;
+  }
+  if (state.compatCoreManual) {
+    if (shouldRender && state.view === "compat" && state.compatSubMode === "forward") {
+      renderCompatSandbox();
+    }
+    return false;
+  }
+  const liveCid = liveInfo.id;
   const changed = Number(state.compatCoreId) !== liveCid;
   if (!changed && (state.compatSlotA || state.compatSlotB)) {
+    if (shouldRender && state.view === "compat" && state.compatSubMode === "forward") {
+      renderCompatSandbox();
+    }
     return false;
   }
   state.compatCoreId = liveCid;
@@ -273,8 +295,8 @@ export function ensureCompatReady() {
   }
   renderCompatView();
 
-  // 在线且未手动改过主力时，静默刷新一次 /api/live，确保换局或首开直切相性页也能自动对上最新角色
-  if (state.online && !state.compatCoreManual && !_compatLiveSyncInFlight) {
+  // 在线时静默刷新一次 /api/live，确保换局或首开直切相性页也能自动对上最新角色/刷新「回到实时」提示
+  if (state.online && !_compatLiveSyncInFlight) {
     _compatLiveSyncInFlight = true;
     apiGet("/api/live").then((d) => {
       state.liveLast = d;
@@ -282,6 +304,7 @@ export function ensureCompatReady() {
       if (navDot) {
         navDot.className = "live-indicator " + (d.status === "running_edu" ? "online" : (d.status === "lobby" || d.status === "settlement") ? "idle" : "");
       }
+      hooks.syncPlannerCharFromLive?.(d, state.view === "box");
       syncCompatCoreFromLive(d, state.view === "compat");
     }).catch(() => {}).finally(() => {
       _compatLiveSyncInFlight = false;
@@ -297,6 +320,37 @@ export function openCompatForCore(charId, autoFill) {
     state.compatSlotA = sA;
     state.compatSlotB = sB;
   }
+  state.compatSubMode = "forward";
+  syncCompatModeSeg();
+  hooks.switchView?.("compat");
+  renderCompatView();
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+export function openCompatForCombo(charId, note1, note2) {
+  state.compatCoreId = Number(charId);
+  state.compatCoreManual = true;
+  const resolveSlot = (n) => {
+    if (!n || !n.actor_id) return null;
+    if (n.note_id) {
+      const exact = findCompatNoteById(n.note_id);
+      if (exact) return makeNoteSlot(exact);
+    }
+    const candidates = getAllCompatNotes().filter((x) =>
+      Number(x.actor_id) === Number(n.actor_id) &&
+      (!n.rank || Number(x.rank) === Number(n.rank)) &&
+      (!n.score || Number(x.score) === Number(n.score)) &&
+      String(x.friend || "") === String(n.friend || "")
+    );
+    if (candidates.length) return makeNoteSlot(candidates[0]);
+    if (n.rank) {
+      const fallbackNote = getBestNoteForActor(n.actor_id, !n.friend);
+      if (fallbackNote) return makeNoteSlot(fallbackNote);
+    }
+    return makeSimSlot(n.actor_id, 0);
+  };
+  state.compatSlotA = resolveSlot(note1);
+  state.compatSlotB = resolveSlot(note2);
   state.compatSubMode = "forward";
   syncCompatModeSeg();
   hooks.switchView?.("compat");
@@ -442,11 +496,21 @@ export function renderCompatSandbox() {
     `;
   };
 
+  const liveInfo = getLiveMainCharInfo(state.liveLast);
+  const isLiveCurrent = Boolean(core && liveInfo && liveInfo.id === Number(core.id));
+  const showBackToLive = Boolean(core && liveInfo && liveInfo.id !== Number(core.id));
+
   const coreHtml = core ? `
     <div class="sandbox-slot is-core">
       <div class="slot-head">
-        <span class="slot-label">育成主力 C</span>
-        <button class="mini-btn active" type="button" data-slot-open="core">▸ 换主力</button>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          <span class="slot-label">育成主力 C</span>
+          ${isLiveCurrent ? `<span class="badge badge-live" title="已自动对齐当前实时面板中的育成主力">● ${liveInfo.isRunning ? "实时对局" : "最近对局"}</span>` : ""}
+        </div>
+        <div style="display:flex;align-items:center;gap:5px">
+          ${showBackToLive ? `<button class="mini-btn is-live" type="button" id="btn-compat-back-live" title="切回实时面板中的当前主力（${esc(liveInfo.name)}）并恢复自动跟随">↺ ${esc(liveInfo.name)}</button>` : ""}
+          <button class="mini-btn active" type="button" data-slot-open="core">▸ 换主力</button>
+        </div>
       </div>
       <div class="slot-main" data-slot-open="core">
         ${avatarHtml(core.head, core.short_name, "avatar-lg")}
@@ -486,6 +550,7 @@ export function renderCompatSandbox() {
           target: "core",
           title: "选择育成主力 C",
           allowNotes: false,
+          currentId: state.compatCoreId,
           onPick: (picked) => {
             state.compatCoreId = Number(picked.char.id);
             state.compatCoreManual = true;
@@ -553,15 +618,24 @@ export function renderCompatSandbox() {
     });
   }
 
+  const backLiveBtn = $("btn-compat-back-live");
+  if (backLiveBtn && liveInfo) {
+    backLiveBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      state.compatCoreManual = false;
+      state.compatCoreId = liveInfo.id;
+      const [sA, sB] = findBestAutoPairForCore(liveInfo.id);
+      state.compatSlotA = sA;
+      state.compatSlotB = sB;
+      renderCompatView();
+    });
+  }
+
   const gotoPlanner = $("btn-compat-goto-planner");
   if (gotoPlanner && core) {
     gotoPlanner.addEventListener("click", (e) => {
       e.stopPropagation();
-      state.plannerCharId = core.id;
-      const sel = $("planner-char-select");
-      if (sel) sel.value = String(core.id);
-      hooks.switchView?.("box");
-      hooks.loadPlanner?.();
+      hooks.openPlannerForChar?.(core.id, { manual: true, scrollTop: true });
     });
   }
 
@@ -963,7 +1037,7 @@ export function renderCompatReverse() {
 
   const heroHtml = `
     <div class="reverse-hero">
-      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+      <div class="reverse-hero-pick" id="btn-rev-pick-hero" role="button" tabindex="0" title="点击打开极速选人 / 选笔记浮层">
         ${tn ? avatarHtml(tn.head, tn.actor_name, "avatar-lg") : ""}
         <div>
           <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;font-size:15px;font-weight:700">
@@ -973,7 +1047,7 @@ export function renderCompatReverse() {
             ${tn && tn.score ? noteTierBadgeHtml(tn.rank, tn.score, "分") : ""}
           </div>
           <div class="panel-sub" style="margin-top:3px">
-            ${tn ? `专属契合：${esc(tn.harmony_str || "无")} · ${esc(tn.highlights || "")}` : "点右侧按钮打开极速选人 / 选笔记浮层"}
+            ${tn ? `专属契合：${esc(tn.harmony_str || "无")} · ${esc(tn.highlights || "")}` : "点击头像或右侧按钮打开极速选人 / 选笔记浮层"}
           </div>
         </div>
       </div>
@@ -1104,28 +1178,40 @@ export function bindReverseControls(host) {
     });
   }
 
+  const openRevPicker = () => {
+    openQuickPicker({
+      target: "reverse",
+      title: "选择要反查的笔记或角色",
+      allowNotes: true,
+      defaultSource: (state.compat.own_notes || []).length ? "own" : "chars",
+      currentId: state.compatRevType === "actor" ? state.compatRevActorId : 0,
+      onPick: (picked) => {
+        if (picked.type === "note") {
+          state.compatRevType = "note";
+          state.compatRevNoteId = String(picked.note.note_id);
+          state.compatRevActorId = Number(picked.note.actor_id);
+        } else {
+          state.compatRevType = "actor";
+          state.compatRevNoteId = "";
+          state.compatRevActorId = Number(picked.char.id);
+        }
+        state.compatRevData = null;
+        loadCompatReverseData();
+      },
+    });
+  };
   const pickBtn = $("btn-rev-pick");
   if (pickBtn) {
-    pickBtn.addEventListener("click", () => {
-      openQuickPicker({
-        target: "reverse",
-        title: "选择要反查的笔记或角色",
-        allowNotes: true,
-        defaultSource: (state.compat.own_notes || []).length ? "own" : "chars",
-        onPick: (picked) => {
-          if (picked.type === "note") {
-            state.compatRevType = "note";
-            state.compatRevNoteId = String(picked.note.note_id);
-            state.compatRevActorId = Number(picked.note.actor_id);
-          } else {
-            state.compatRevType = "actor";
-            state.compatRevNoteId = "";
-            state.compatRevActorId = Number(picked.char.id);
-          }
-          state.compatRevData = null;
-          loadCompatReverseData();
-        },
-      });
+    pickBtn.addEventListener("click", openRevPicker);
+  }
+  const pickHero = $("btn-rev-pick-hero");
+  if (pickHero) {
+    pickHero.addEventListener("click", openRevPicker);
+    pickHero.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        openRevPicker();
+      }
     });
   }
 
@@ -1397,16 +1483,18 @@ export function renderCompatBreeding() {
 }
 
 export function openQuickPicker(opts) {
-  if (!state.compat) return;
+  const hasChars = Boolean((state.compat && state.compat.characters && state.compat.characters.length) || (state.box && state.box.characters && state.box.characters.length));
+  if (!hasChars) return;
   const pk = state.picker;
   pk.open = true;
   pk.target = opts.target || "core";
-  pk.allowNotes = Boolean(opts.allowNotes);
+  pk.allowNotes = Boolean(opts.allowNotes && state.compat);
   pk.source = pk.allowNotes && opts.defaultSource ? opts.defaultSource : "chars";
   pk.search = "";
   pk.pos = "ALL";
   pk.onlyOwned = false;
   pk.coreForRel = opts.coreForRel ? Number(opts.coreForRel) : null;
+  pk.currentId = opts.currentId ? Number(opts.currentId) : 0;
   pk.sortByRel = Boolean(pk.coreForRel);
   pk.onPick = opts.onPick || null;
 
@@ -1437,16 +1525,18 @@ export function closeQuickPicker() {
 
 export function getPickerFilteredItems() {
   const pk = state.picker;
-  if (!state.compat) return [];
+  const rawChars = (state.compat && state.compat.characters) || (state.box && state.box.characters) || [];
+  if (!rawChars.length) return [];
   const kw = pk.search.trim().toLowerCase();
   const coreId = pk.coreForRel;
 
   if (pk.source === "chars") {
-    let list = (state.compat.characters || []).map((c) => ({
+    let list = rawChars.map((c) => ({
       type: "char",
       char: c,
       rel: coreId ? getRelScore(coreId, c.id) : 0,
       isSameAsCore: Boolean(coreId && Number(coreId) === Number(c.id)),
+      isCurrent: Boolean(pk.currentId && Number(pk.currentId) === Number(c.id)),
     }));
     list = list.filter((it) => {
       if (pk.pos !== "ALL" && it.char.pos !== pk.pos) return false;
@@ -1542,14 +1632,15 @@ export function renderQuickPicker() {
         ${items.map((it, idx) => {
           const c = it.char;
           return `
-            <div class="picker-char-card ${idx === 0 ? "is-first" : ""} ${it.isSameAsCore ? "is-disabled" : ""}" data-pk-idx="${idx}">
+            <div class="picker-char-card ${idx === 0 ? "is-first" : ""} ${it.isCurrent ? "is-current" : ""} ${it.isSameAsCore ? "is-disabled" : ""}" data-pk-idx="${idx}">
               ${avatarHtml(c.head, c.short_name, "avatar-sm")}
               <div style="min-width:0;flex:1">
                 <div style="font-weight:700;font-size:13px;display:flex;align-items:center;gap:4px">
                   <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(c.short_name)}</span>
                   ${c.owned ? '<span style="color:var(--green);font-size:10px">★</span>' : ""}
+                  ${it.isCurrent ? '<span class="badge badge-blue" style="font-size:10px;padding:1px 5px">当前</span>' : ""}
                 </div>
-                <div style="font-size:11px;color:var(--text-muted)">${esc(c.pos)} · ${esc((c.school || "").slice(0, 4))}</div>
+                <div style="font-size:11px;color:var(--text-muted)">${esc(c.pos)}${c.school ? ` · ${esc(c.school.slice(0, 4))}` : (c.best_rank ? ` · ${c.best_rank}` : "")}</div>
               </div>
               ${pk.coreForRel ? `<span class="partner-rel-badge ${relBadgeClass(it.rel)}" style="font-size:12px;padding:2px 6px">+${it.rel}</span>` : ""}
             </div>

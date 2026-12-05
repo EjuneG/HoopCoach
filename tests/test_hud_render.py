@@ -862,6 +862,45 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
         _, tr_fail = hud_badges.build_badges_for_mode("ycjm02", st_tr, last_turn_scored=sc_fail)
         self.assertIn("低体高危：建议退回点休息", tr_fail)
 
+    def test_weekend_saturday_shop_badge_ignores_sunday_fallback_cart(self):
+        """周六两天规划 best_compact 仅在 '➔ ②周日' 备选中出现 🛒 时，周六商店角标不得跨日误抓。"""
+        import live_coach as lc
+        st = lc.make_initial_state()
+        st["round_type"] = 2
+        st["exp_round"] = 6
+        st["weekend_day"] = 1
+        st["gold"] = 120
+        st["ps"] = 77
+        wk_sat = {
+            "day_tag": "第1周·周六(1/2·可加训)",
+            "is_two_day_plan": True,
+            "best_ev": 263.1,
+            "best_act": (0, 1),
+            "best_compact": "①周六 🏋️加训【1号·投射】(-6体) ➔ ②周日 🎰抽盲盒(或🛒4号体能设施书I+💼打工)",
+            "recommended_shop_buys": [],
+            "hud_free_tip": "",
+            "hud_shop_tip": "",
+        }
+        w_specs, _ = hud_badges.build_badges_for_mode(
+            "weekend_main", st, last_wk_adv=wk_sat, store_item_catalog=lc.STORE_ITEM_CATALOG
+        )
+        shop_pill = next(sp for sp in w_specs if sp.get("left") == "商店")
+        self.assertEqual(shop_pill["right"], "暂无必买")
+        self.assertEqual(shop_pill["style"], "muted")
+        self.assertEqual(hud_badges._extract_weekend_shop_badge_text(wk_sat), "")
+
+        # 当步（①周六）本身包含 🛒 时仍正常抓取，且道具描述中的 'Lv2➔Lv3' 不会被误截断
+        wk_sat_buy = dict(
+            wk_sat,
+            best_compact="①周六 🛒4号体能设施书I(100金·Lv2➔Lv3) + 💼打工 ➔ ②周日 🎰抽盲盒",
+        )
+        w_specs_buy, _ = hud_badges.build_badges_for_mode(
+            "weekend_main", st, last_wk_adv=wk_sat_buy, store_item_catalog=lc.STORE_ITEM_CATALOG
+        )
+        shop_pill_buy = next(sp for sp in w_specs_buy if sp.get("left") == "商店")
+        self.assertIn("4号体能设施书I", shop_pill_buy["right"])
+        self.assertEqual(shop_pill_buy["style"], "shop")
+
 
 if __name__ == "__main__":
     unittest.main()

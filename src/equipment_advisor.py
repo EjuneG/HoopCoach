@@ -2069,13 +2069,18 @@ def format_equip_advice_hud_markup(core_id: int, focus_stat: Any = _UNSET) -> tu
     if used_owned:
         for item in rec["owned_loadout"]:
             eq = item["equip"]
+            is_b = bool(item.get("is_borrow", eq["id"] == 11004 and not item.get("owned_info")))
+            short_nm = str(eq["name"])[:4]
+            pref_c = str(eq["preferred_training"])[:1]
+            lbl_s = f"借{short_nm}" if is_b else (f"{short_nm}({pref_c})" if item["skill_eval"]["active"] else f"{short_nm}[白]")
             icon_items.append({
                 "id": eq["id"],
                 "name": eq["name"],
+                "label": lbl_s,
                 "pref": eq["preferred_training"],
                 "icon_path": item["icon_path"],
                 "active": item["skill_eval"]["active"],
-                "is_borrow": bool(item.get("is_borrow", eq["id"] == 11004 and not item.get("owned_info"))),
+                "is_borrow": is_b,
                 "borrow_lender": str(item.get("borrow_lender") or ""),
                 "borrow_friends": list(item.get("borrow_friends") or []),
             })
@@ -2085,19 +2090,24 @@ def format_equip_advice_hud_markup(core_id: int, focus_stat: Any = _UNSET) -> tu
             if not b0["skill_eval"]["active"]:
                 bnm = html.escape(b0["equip"]["name"])
                 lines.append(
-                    f"<span size='small' foreground='#fca5a5'>🎒 轮休：<b>{bnm}</b>(金技不适配)</span>"
+                    f"<span size='small' foreground='#BE123C'>▸ 轮休：<b>{bnm}</b>(金技不适配)</span>"
                 )
 
     if not icon_items and rec["bis_loadout"]:
         for item in rec["bis_loadout"][:5]:
             eq = item["equip"]
+            is_b = (eq["id"] == 11004)
+            short_nm = str(eq["name"])[:4]
+            pref_c = str(eq["preferred_training"])[:1]
+            lbl_s = f"借{short_nm}" if is_b else f"{short_nm}({pref_c})"
             icon_items.append({
                 "id": eq["id"],
                 "name": eq["name"],
+                "label": lbl_s,
                 "pref": eq["preferred_training"],
                 "icon_path": item["icon_path"],
                 "active": True,
-                "is_borrow": (eq["id"] == 11004),
+                "is_borrow": is_b,
                 "borrow_lender": str(item.get("borrow_lender") or ""),
                 "borrow_friends": list(item.get("borrow_friends") or []),
             })
@@ -2105,18 +2115,18 @@ def format_equip_advice_hud_markup(core_id: int, focus_stat: Any = _UNSET) -> tu
     if used_owned:
         active_pat = rec.get("owned_pattern") or {}
         if active_pat.get("tag"):
-            pat_col = "#34d399" if active_pat.get("archetype") in ("pvp_22", "pvp_31") else "#94a3b8"
+            pat_col = "#047857" if active_pat.get("archetype") in ("pvp_22", "pvp_31") else "#435370"
             lines.append(f"<span size='small' foreground='{pat_col}'>阵型：{html.escape(active_pat['tag'])}</span>")
     else:
         bis_pat = rec.get("bis_pattern") or {}
         pat_suffix = f" · 阵型：{html.escape(bis_pat['tag'])}" if bis_pat.get("tag") else ""
         lines.append(
-            f"<span size='small' foreground='#7dd3fc'>🎒 通用毕业 5 卡推荐（暂未同步个人器材池）{pat_suffix}</span>"
+            f"<span size='small' foreground='#1D4ED8'>▸ 通用毕业 5 卡推荐（暂未同步个人器材池）{pat_suffix}</span>"
         )
 
     if rec["wish_headline"]:
         wh_short = re.sub(r"（.*?）", "", rec["wish_headline"]).replace("星愿标签组合：首选", "星愿：").strip()
-        lines.append(f"<span size='small' foreground='#f9a8d4'>{html.escape(wh_short)}</span>")
+        lines.append(f"<span size='small' foreground='#9333EA'>{html.escape(wh_short)}</span>")
 
     cid = int(c.get("id", 0))
     for rule in rec["non_stacking_rules"]:
@@ -2124,7 +2134,7 @@ def format_equip_advice_hud_markup(core_id: int, focus_stat: Any = _UNSET) -> tu
             other_idx = 1 if rule["actors"][0] == cid else 0
             other_name = rule["names"][other_idx]
             lines.append(
-                f"<span size='small' foreground='#fde047'>⚠️ 避坑：与<b>{html.escape(other_name)}</b>『{html.escape(rule['talent'])}』不叠加</span>"
+                f"<span size='small' foreground='#B45309'>▸ 避坑：与<b>{html.escape(other_name)}</b>『{html.escape(rule['talent'])}』不叠加</span>"
             )
 
     return "\n".join(lines), icon_items

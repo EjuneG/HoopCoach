@@ -944,173 +944,195 @@ def launch_apply_and_restart(mode: str = "patch", base_dir: Optional[str] = None
 
 
 # ----------------------------------------------------------------------
-# Tkinter 更新对话框（与桌面小控制台深蓝卡片风统一）
+# Tkinter 更新对话框（亮色校园篮球漫画硬边风 · 与控制台/更新日志统一）
 # ----------------------------------------------------------------------
 
 def open_update_dialog(
     parent,
     check_res: UpdateCheckResult,
     on_restart_required: Optional[Callable[[], None]] = None,
-) -> None:
-    """弹出清爽的更新详情与一键更新进度窗口。"""
+    *,
+    theme: Optional[dict] = None,
+    grab_modal: bool = True,
+):
+    """弹出亮色校园篮球风的更新详情与一键更新进度窗口。"""
     if tk is None or ttk is None or messagebox is None:
-        return
+        return None
+
+    pal = dict(_CHANGELOG_THEME_DEFAULT)
+    if isinstance(theme, dict):
+        pal.update(theme)
+    font_family = "Microsoft YaHei UI" if pc.IS_WINDOWS else "Noto Sans CJK SC"
 
     win = tk.Toplevel(parent)
-    win.title("🏀 HoopCoach · 版本更新")
-    win.geometry("460x410")
-    win.minsize(430, 380)
-    win.configure(bg="#0f172a")
-    win.transient(parent)
-    win.grab_set()
+    win.title("HoopCoach · 版本更新")
+    win.geometry("516x500")
+    win.minsize(460, 430)
+    win.configure(bg=pal["bg"])
+    try:
+        win.transient(parent)
+    except Exception:
+        pass
+
+    # 居中到父窗口附近
+    try:
+        parent.update_idletasks()
+        pw = parent.winfo_width() or 548
+        ph = parent.winfo_height() or 640
+        px = parent.winfo_rootx()
+        py = parent.winfo_rooty()
+        dw, dh = 516, 500
+        x = max(24, px + (pw - dw) // 2)
+        y = max(24, py + (ph - dh) // 2)
+        win.geometry(f"{dw}x{dh}+{x}+{y}")
+    except Exception:
+        pass
+
+    if grab_modal:
+        try:
+            win.grab_set()
+        except Exception:
+            pass
 
     cancel_event = threading.Event()
     downloading = {"active": False}
 
-    # 顶栏
-    hdr = tk.Frame(win, bg="#0f172a")
-    hdr.pack(fill="x", padx=16, pady=(14, 8))
-    title_text = (
-        f"✨ 发现新版本 {check_res.latest_version}"
-        if check_res.has_update
-        else f"✅ 当前已是最新版本（{check_res.current_version}）"
-    )
-    tk.Label(
-        hdr,
-        text=title_text,
-        bg="#0f172a",
-        fg="#f8fafc",
-        font=("Microsoft YaHei UI", 12, "bold"),
-        anchor="w",
-    ).pack(side="left")
+    # ── 顶部 3 色运动彩带（与主控制台 / 更新日志完全一致） ──
+    ribbon = tk.Frame(win, bg=pal["blue"], height=4)
+    ribbon.pack(fill="x")
+    ribbon.pack_propagate(False)
+    tk.Frame(ribbon, bg=pal["blue"]).place(relx=0.0, rely=0.0, relwidth=0.52, relheight=1.0)
+    tk.Frame(ribbon, bg=pal["primary"]).place(relx=0.52, rely=0.0, relwidth=0.30, relheight=1.0)
+    tk.Frame(ribbon, bg=pal["gold"]).place(relx=0.82, rely=0.0, relwidth=0.18, relheight=1.0)
+
+    # ── 顶栏白底 + 2px 墨蓝分隔线 ──
+    hdr_shell = tk.Frame(win, bg=pal["surface"])
+    hdr_shell.pack(fill="x")
+    hdr = tk.Frame(hdr_shell, bg=pal["surface"])
+    hdr.pack(fill="x", padx=18, pady=(14, 12))
+    tk.Frame(hdr_shell, bg=pal["ink"], height=2).pack(fill="x")
+
+    hdr_top = tk.Frame(hdr, bg=pal["surface"])
+    hdr_top.pack(fill="x")
 
     if check_res.has_update:
         badge_txt = "⚡ 轻量热更" if check_res.mode == "patch" else "📦 完整更新"
-        badge_bg = "#14532d" if check_res.mode == "patch" else "#78350f"
-        badge_fg = "#86efac" if check_res.mode == "patch" else "#fde68a"
-        tk.Label(
-            hdr,
-            text=badge_txt,
-            bg=badge_bg,
-            fg=badge_fg,
-            font=("Microsoft YaHei UI", 8, "bold"),
-            padx=8,
-            pady=3,
-        ).pack(side="right")
-
-    # 版本与流量卡片
-    info_card = tk.Frame(win, bg="#1e293b", highlightbackground="#334155", highlightthickness=1)
-    info_card.pack(fill="x", padx=16, pady=(0, 10))
-
-    if check_res.has_update:
-        size_line = f"📦 本次需下载：{format_bytes(check_res.total_download_bytes)}"
-        if check_res.mode == "patch":
-            if check_res.missing_assets:
-                size_line += (
-                    f"（代码与数据 {format_bytes(check_res.patch_bytes)}"
-                    f" + {len(check_res.missing_assets)} 张新图 {format_bytes(check_res.missing_assets_bytes)}）"
-                )
-            else:
-                size_line += "（纯代码与数据，免重下程序壳与老图片）"
-        else:
-            size_line += "（包含底层运行库升级）"
-
-        summary_txt = (
-            f"当前版本：{check_res.current_version}   →   最新版本：{check_res.latest_version}\n"
-            f"{size_line}\n"
-            f"🛡️ 个人保护：游戏目录记忆、偏科配置与历史战绩 100% 原样保留"
-        )
+        badge_bg = pal["gold"] if check_res.mode == "patch" else "#FFE8DC"
+        badge_fg = pal["ink"]
     else:
-        summary_txt = (
-            f"当前版本：{check_res.current_version}（运行库 {check_res.current_runtime}）\n"
-            f"连接线路：{check_res.source_label or '已校验'}\n"
-            f"无需更新，放心使用即可～"
-        )
+        badge_txt = "已是最新"
+        badge_bg = "#D1FAE5"
+        badge_fg = "#065F46"
 
     tk.Label(
-        info_card,
-        text=summary_txt,
-        bg="#1e293b",
-        fg="#e2e8f0",
-        font=("Microsoft YaHei UI", 9),
-        justify="left",
-        anchor="w",
-        padx=12,
-        pady=10,
-        wraplength=405,
-    ).pack(fill="x")
-
-    # 更新说明
-    notes_lbl = tk.Label(
-        win,
-        text="📝 更新内容",
-        bg="#0f172a",
-        fg="#fbbf24",
-        font=("Microsoft YaHei UI", 9, "bold"),
-        anchor="w",
-    )
-    notes_lbl.pack(fill="x", padx=16, pady=(0, 4))
-
-    notes_box = tk.Text(
-        win,
-        bg="#1e293b",
-        fg="#cbd5e1",
-        font=("Microsoft YaHei UI", 9),
-        relief="flat",
-        highlightbackground="#334155",
+        hdr_top,
+        text=badge_txt,
+        bg=badge_bg,
+        fg=badge_fg,
+        font=(font_family, 8, "bold"),
+        padx=8,
+        pady=2,
+        highlightbackground=pal["ink"],
         highlightthickness=1,
-        height=7,
-        wrap="word",
-        padx=10,
-        pady=8,
-    )
-    notes_box.pack(fill="both", expand=True, padx=16, pady=(0, 10))
-    notes_box.insert("1.0", check_res.notes or "（本次发布未填写详细更新说明）")
-    notes_box.configure(state="disabled")
+    ).pack(side="left", padx=(0, 9))
 
-    # 进度区
-    var_prog_text = tk.StringVar(
-        value="提示：点击下方按钮才开始下载，绝不后台偷跑流量。" if check_res.has_update else ""
+    title_text = (
+        f"发现新版本 {check_res.latest_version}"
+        if check_res.has_update
+        else f"当前已是最新版本（{check_res.current_version}）"
     )
     tk.Label(
-        win,
-        textvariable=var_prog_text,
-        bg="#0f172a",
-        fg="#7dd3fc",
-        font=("Microsoft YaHei UI", 8),
+        hdr_top,
+        text=title_text,
+        bg=pal["surface"],
+        fg=pal["ink"],
+        font=(font_family, 12, "bold"),
         anchor="w",
-        wraplength=420,
-    ).pack(fill="x", padx=16, pady=(0, 4))
+    ).pack(side="left")
 
-    pbar = ttk.Progressbar(win, mode="determinate", maximum=100)
-    pbar.pack(fill="x", padx=16, pady=(0, 12))
+    ver_pill = (
+        f"{check_res.current_version} → {check_res.latest_version}"
+        if check_res.has_update
+        else f"运行库 {check_res.current_runtime}"
+    )
+    tk.Label(
+        hdr_top,
+        text=ver_pill,
+        bg=pal["well"],
+        fg=pal["text_secondary"],
+        font=(font_family, 8, "bold"),
+        padx=7,
+        pady=2,
+    ).pack(side="right")
 
-    # 底部按钮
-    btn_row = tk.Frame(win, bg="#0f172a")
-    btn_row.pack(fill="x", padx=16, pady=(0, 14))
+    sub_str = (
+        "点击下方按钮即可一键升级，游戏目录、偏科配置与历史战绩 100% 原样保留"
+        if check_res.has_update
+        else f"连接线路：{check_res.source_label or '已校验'} · 无需更新，放心使用即可～"
+    )
+    tk.Label(
+        hdr,
+        text=sub_str,
+        bg=pal["surface"],
+        fg=pal["muted"],
+        font=(font_family, 8),
+        anchor="w",
+    ).pack(fill="x", pady=(6, 0))
+
+    # ── 先锚定底栏（side="bottom"），确保进度条与更新按钮在任何分辨率下永不被挤出 ──
+    footer_shell = tk.Frame(win, bg=pal["surface"])
+    footer_shell.pack(side="bottom", fill="x")
+    tk.Frame(footer_shell, bg=pal["divider"], height=1).pack(fill="x")
+    footer = tk.Frame(footer_shell, bg=pal["surface"])
+    footer.pack(fill="x", padx=18, pady=(10, 14))
+
+    var_prog_text = tk.StringVar(
+        value="提示：点击下方按钮才开始下载，绝不后台偷跑流量。" if check_res.has_update else "本地程序与线上最新版本一致。"
+    )
+    tk.Label(
+        footer,
+        textvariable=var_prog_text,
+        bg=pal["surface"],
+        fg=pal["blue_deep"] if check_res.has_update else pal["muted"],
+        font=(font_family, 8),
+        anchor="w",
+        wraplength=468,
+    ).pack(fill="x", pady=(0, 5))
+
+    pbar = ttk.Progressbar(footer, mode="determinate", maximum=100)
+    pbar.pack(fill="x", pady=(0, 10))
+
+    btn_row = tk.Frame(footer, bg=pal["surface"])
+    btn_row.pack(fill="x")
 
     def _on_close_dialog() -> None:
         if downloading["active"]:
             cancel_event.set()
-        win.destroy()
+        try:
+            win.destroy()
+        except Exception:
+            pass
 
     win.protocol("WM_DELETE_WINDOW", _on_close_dialog)
 
     if check_res.has_update:
         btn_update = tk.Button(
             btn_row,
-            text=f"⬇️ 立即更新并重启（{format_bytes(check_res.total_download_bytes)}）",
-            bg="#15803d",
-            fg="#ffffff",
-            activebackground="#166534",
-            activeforeground="#ffffff",
+            text=f"立即更新并重启（{format_bytes(check_res.total_download_bytes)}）",
+            bg=pal["primary"],
+            fg="#FFFFFF",
+            activebackground="#E03A12",
+            activeforeground="#FFFFFF",
             relief="flat",
-            font=("Microsoft YaHei UI", 9, "bold"),
-            padx=12,
+            bd=0,
+            font=(font_family, 9, "bold"),
+            padx=14,
             pady=7,
             cursor="hand2",
         )
         btn_update.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        btn_update.bind("<Enter>", lambda _e: btn_update.configure(bg="#E03A12") if str(btn_update["state"]) == "normal" else None)
+        btn_update.bind("<Leave>", lambda _e: btn_update.configure(bg=pal["primary"]) if str(btn_update["state"]) == "normal" else None)
 
         def _start_download() -> None:
             if downloading["active"]:
@@ -1181,35 +1203,152 @@ def open_update_dialog(
     if check_res.release_page_url:
         import webbrowser
 
-        tk.Button(
+        btn_web = tk.Button(
             btn_row,
-            text="🌐 网页查看",
+            text="网页查看",
             command=lambda: webbrowser.open(check_res.release_page_url),
-            bg="#334155",
-            fg="#e2e8f0",
-            activebackground="#475569",
-            activeforeground="#ffffff",
+            bg=pal["secondary_btn"],
+            fg=pal["ink"],
+            activebackground=pal["secondary_btn_hover"],
+            activeforeground=pal["ink"],
             relief="flat",
-            font=("Microsoft YaHei UI", 9),
+            bd=0,
+            highlightbackground=pal["border"],
+            highlightthickness=1,
+            font=(font_family, 9),
+            padx=12,
+            pady=6,
+            cursor="hand2",
+        )
+        btn_web.pack(side="left", padx=(0, 8))
+        btn_web.bind("<Enter>", lambda _e: btn_web.configure(bg=pal["secondary_btn_hover"]))
+        btn_web.bind("<Leave>", lambda _e: btn_web.configure(bg=pal["secondary_btn"]))
+
+    btn_close = tk.Button(
+        btn_row,
+        text="稍后再说" if check_res.has_update else "知道了",
+        command=_on_close_dialog,
+        bg=pal["secondary_btn"] if check_res.has_update else pal["blue"],
+        fg=pal["ink"] if check_res.has_update else "#FFFFFF",
+        activebackground=pal["secondary_btn_hover"] if check_res.has_update else pal["blue_deep"],
+        activeforeground=pal["ink"] if check_res.has_update else "#FFFFFF",
+        relief="flat",
+        bd=0,
+        highlightbackground=pal["border"],
+        highlightthickness=1 if check_res.has_update else 0,
+        font=(font_family, 9, "normal" if check_res.has_update else "bold"),
+        padx=14 if check_res.has_update else 22,
+        pady=6,
+        cursor="hand2",
+    )
+    btn_close.pack(side="right")
+    if check_res.has_update:
+        btn_close.bind("<Enter>", lambda _e: btn_close.configure(bg=pal["secondary_btn_hover"]))
+        btn_close.bind("<Leave>", lambda _e: btn_close.configure(bg=pal["secondary_btn"]))
+    else:
+        btn_close.bind("<Enter>", lambda _e: btn_close.configure(bg=pal["blue_deep"]))
+        btn_close.bind("<Leave>", lambda _e: btn_close.configure(bg=pal["blue"]))
+
+    # ── 主体区：下载流量概览卡 + 漫画硬阴影更新说明白卡 ──
+    body_wrap = tk.Frame(win, bg=pal["bg"])
+    body_wrap.pack(fill="both", expand=True, padx=18, pady=(12, 10))
+
+    if check_res.has_update:
+        size_line = f"本次需下载：{format_bytes(check_res.total_download_bytes)}"
+        if check_res.mode == "patch":
+            if check_res.missing_assets:
+                size_line += (
+                    f"（代码与数据 {format_bytes(check_res.patch_bytes)}"
+                    f" + {len(check_res.missing_assets)} 张新图 {format_bytes(check_res.missing_assets_bytes)}）"
+                )
+            else:
+                size_line += "（轻量热更 · 免重下程序壳与老图片）"
+        else:
+            size_line += "（包含底层运行库升级）"
+
+        info_strip = tk.Frame(
+            body_wrap,
+            bg=pal["well"],
+            highlightbackground=pal["divider"],
+            highlightthickness=1,
+        )
+        info_strip.pack(fill="x", pady=(0, 10))
+        tk.Label(
+            info_strip,
+            text=f"◆ {size_line}",
+            bg=pal["well"],
+            fg=pal["ink"],
+            font=(font_family, 9, "bold"),
+            anchor="w",
+            justify="left",
             padx=10,
             pady=7,
-            cursor="hand2",
-        ).pack(side="left", padx=(0, 8))
+            wraplength=452,
+        ).pack(fill="x")
 
-    tk.Button(
-        btn_row,
-        text="稍后再说" if check_res.has_update else "关闭",
-        command=_on_close_dialog,
-        bg="#334155",
-        fg="#cbd5e1",
-        activebackground="#475569",
-        activeforeground="#ffffff",
+    shadow = tk.Frame(body_wrap, bg=pal["border"])
+    shadow.pack(fill="both", expand=True)
+    card = tk.Frame(
+        shadow,
+        bg=pal["surface"],
+        highlightbackground=pal["border"],
+        highlightthickness=1,
+    )
+    card.pack(fill="both", expand=True, padx=(0, 3), pady=(0, 3))
+    tk.Frame(card, bg=pal["blue"], height=3).pack(fill="x")
+
+    text_row = tk.Frame(card, bg=pal["surface"])
+    text_row.pack(fill="both", expand=True, padx=(10, 4), pady=8)
+
+    notes_box = tk.Text(
+        text_row,
+        bg=pal["surface"],
+        fg=pal["ink"],
+        font=(font_family, 9),
         relief="flat",
-        font=("Microsoft YaHei UI", 9),
-        padx=10,
-        pady=7,
-        cursor="hand2",
-    ).pack(side="right")
+        bd=0,
+        highlightthickness=0,
+        wrap="char",
+        height=8,
+        padx=6,
+        pady=4,
+        spacing1=2,
+        spacing2=3,
+        spacing3=4,
+        cursor="arrow",
+    )
+    sb = tk.Scrollbar(
+        text_row,
+        orient="vertical",
+        command=notes_box.yview,
+        bg=pal["well"],
+        troughcolor=pal["bg"],
+        activebackground=pal["blue"],
+        relief="flat",
+        width=10,
+    )
+    notes_box.configure(yscrollcommand=sb.set)
+    sb.pack(side="right", fill="y", padx=(4, 2))
+    notes_box.pack(side="left", fill="both", expand=True)
+
+    notes_box.tag_configure("headline", foreground=pal["ink"], font=(font_family, 10, "bold"), spacing3=6)
+    notes_box.tag_configure("section", foreground=pal["blue"], font=(font_family, 9, "bold"), spacing1=7, spacing3=3)
+    notes_box.tag_configure("bullet_dot", foreground=pal["primary"], font=(font_family, 8, "bold"))
+    notes_box.tag_configure("bullet", foreground=pal["text_secondary"], font=(font_family, 9), lmargin1=2, lmargin2=14)
+    notes_box.tag_configure("body", foreground=pal["text_secondary"], font=(font_family, 9))
+    notes_box.tag_configure("strong", foreground=pal["ink"], font=(font_family, 9, "bold"))
+    notes_box.tag_configure("code", foreground=pal["blue_deep"], background=pal["well"], font=(font_family, 8, "bold"))
+    notes_box.tag_configure("muted", foreground=pal["muted"], font=(font_family, 9))
+    notes_box.tag_configure("spacer", font=(font_family, 4))
+
+    _populate_changelog_text(
+        notes_box,
+        check_res.notes or "（本次发布未填写详细更新说明）",
+        check_res.latest_version or check_res.current_version,
+    )
+    notes_box.configure(state="disabled")
+    win.bind("<Escape>", lambda _e: _on_close_dialog())
+    return win
 
 
 # ----------------------------------------------------------------------

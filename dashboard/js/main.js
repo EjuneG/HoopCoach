@@ -3,7 +3,15 @@ import { $, esc, setConnBadge, renderMarkdown } from "./utils.js";
 import { loadCoreData } from "./api.js";
 import { renderOverview, renderTrendChart, renderCloudSyncPanel } from "./view_overview.js";
 import { renderRunsList, selectRun, renderRunCompare } from "./view_runs.js";
-import { initBoxControls, loadPlanner, renderPlannerNotes, renderPlannerEquips } from "./view_planner.js";
+import {
+  initBoxControls,
+  loadPlanner,
+  ensurePlannerReady,
+  syncPlannerCharFromLive,
+  openPlannerForChar,
+  renderPlannerNotes,
+  renderPlannerEquips,
+} from "./view_planner.js";
 import {
   _clearEquipLiveTimer,
   _clearNoteLiveTimer,
@@ -13,10 +21,13 @@ import {
 } from "./view_box.js";
 import { startLiveLoop, stopLiveLoop, pollLiveNow } from "./view_live.js";
 import {
+  getCompatChar,
+  charMatchesQuery,
   findBestAutoPairForCore,
   ensureCompatReady,
   syncCompatCoreFromLive,
   openCompatForCore,
+  openCompatForCombo,
   openCompatReverseForNote,
   renderCompatView,
   openQuickPicker,
@@ -40,9 +51,7 @@ function switchView(viewName) {
     selectRun(latest.run_id);
   }
   if (viewName === "box") {
-    if (!state.plannerData) {
-      loadPlanner();
-    }
+    ensurePlannerReady(false);
     if (state.online && state.equipLiveScan.active && !state.equipLiveScan.timer) {
       _pollEquipLiveScan();
       state.equipLiveScan.timer = setInterval(_pollEquipLiveScan, 550);
@@ -156,11 +165,7 @@ function renderPlansView() {
     btn.addEventListener("click", () => {
       const cid = Number(btn.dataset.jumpChar);
       if (!cid) return;
-      state.plannerCharId = cid;
-      const sel = $("planner-char-select");
-      if (sel) sel.value = String(cid);
-      switchView("box");
-      loadPlanner();
+      openPlannerForChar(cid, { manual: true, scrollTop: true });
     });
   });
 }
@@ -209,7 +214,7 @@ function bindEvents() {
         await loadCoreData();
         if (state.online) {
           if (state.view === "live") startLiveLoop();
-          if (state.view === "box") loadPlanner();
+          if (state.view === "box") ensurePlannerReady(true);
           if (state.view === "runs" && state.selectedRunId) selectRun(state.selectedRunId);
         }
       } finally {
@@ -293,7 +298,7 @@ function bindEvents() {
           selectRun(allRuns[allRuns.length - 1].run_id);
         }
       }
-      if (state.view === "box") await loadPlanner();
+      if (state.view === "box") ensurePlannerReady(true);
       if (state.view === "compat") ensureCompatReady();
       if (state.view === "live") pollLiveNow();
 
@@ -351,26 +356,7 @@ function bindEvents() {
     if (state.selectedRunId) selectRun(state.selectedRunId);
   });
 
-  // 配对器控制
-  $("planner-char-select").addEventListener("change", (e) => {
-    state.plannerCharId = Number(e.target.value);
-    loadPlanner();
-  });
-  const plannerQuickBtn = $("btn-planner-quick-pick");
-  if (plannerQuickBtn) {
-    plannerQuickBtn.addEventListener("click", () => {
-      openQuickPicker({
-        target: "planner",
-        title: "极速选择配装目标角色",
-        allowNotes: false,
-        onPick: (picked) => {
-          state.plannerCharId = Number(picked.char.id);
-          $("planner-char-select").value = String(state.plannerCharId);
-          loadPlanner();
-        },
-      });
-    });
-  }
+  // 配对器控制（角色切换统一收口至顶部角色卡片点击，与相性查询一致）
   $("planner-focus-select").addEventListener("change", (e) => {
     state.plannerFocus = e.target.value;
     loadPlanner();
@@ -610,6 +596,9 @@ Object.assign(hooks, {
   switchView,
   selectRun,
   loadPlanner,
+  ensurePlannerReady,
+  syncPlannerCharFromLive,
+  openPlannerForChar,
   ensureCompatReady,
   syncCompatCoreFromLive,
   renderPlansView,
@@ -617,8 +606,12 @@ Object.assign(hooks, {
   renderRunsList,
   initBoxControls,
   renderCloudSyncPanel,
+  getCompatChar,
+  charMatchesQuery,
   openCompatForCore,
+  openCompatForCombo,
   openCompatReverseForNote,
+  openQuickPicker,
   renderBoxSubTab,
   stopLiveLoop,
   clearEquipLiveTimer: _clearEquipLiveTimer,

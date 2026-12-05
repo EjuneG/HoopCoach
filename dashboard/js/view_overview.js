@@ -236,11 +236,7 @@ export function renderOverview() {
       el.addEventListener("click", () => {
         const cid = Number(el.dataset.cid);
         if (cid) {
-          state.plannerCharId = cid;
-          const sel = $("planner-char-select");
-          if (sel) sel.value = String(cid);
-          hooks.switchView?.("box");
-          hooks.loadPlanner?.();
+          hooks.openPlannerForChar?.(cid, { manual: true, scrollTop: true });
         }
       });
     });

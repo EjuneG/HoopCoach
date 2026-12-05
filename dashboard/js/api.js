@@ -62,9 +62,8 @@ export async function loadCoreData() {
       if (navDot) {
         navDot.className = "live-indicator " + (d.status === "running_edu" ? "online" : (d.status === "lobby" || d.status === "settlement") ? "idle" : "");
       }
-      if (state.view === "compat") {
-        hooks.syncCompatCoreFromLive?.(d, true);
-      }
+      hooks.syncCompatCoreFromLive?.(d, state.view === "compat");
+      hooks.syncPlannerCharFromLive?.(d, state.view === "box");
     }).catch(() => {});
     loadCloudSyncStatus();
   } else {

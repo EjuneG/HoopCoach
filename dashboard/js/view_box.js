@@ -323,9 +323,13 @@ export function renderBoxSubTab() {
 
   if (tab === "gap") {
     const hasOwnedAny = box.characters.some((c) => c.owned);
-    const visibleChars = box.characters.filter(
-      (c) => (hasOwnedAny ? c.owned : true) && (!kw || `${c.short_name} ${c.show_name} ${c.pos}`.toLowerCase().includes(kw))
-    );
+    const visibleChars = box.characters.filter((c) => {
+      if (hasOwnedAny && !c.owned) return false;
+      if (!kw) return true;
+      const compatChar = hooks.getCompatChar?.(c.id);
+      if (compatChar && hooks.charMatchesQuery?.(compatChar, kw)) return true;
+      return `${c.short_name} ${c.show_name} ${c.pos}`.toLowerCase().includes(kw);
+    });
     if (!visibleChars.length) {
       host.innerHTML = '<div class="empty-state">未找到匹配的角色</div>';
       return;
@@ -341,7 +345,7 @@ export function renderBoxSubTab() {
           <div class="gap-pos-label">${POS_LABEL[pos]}（${hasOwnedAny ? `${items.filter((x) => x.has_rainbow_note).length}/${items.length} 有彩笔记` : `共 ${items.length} 人`}）</div>
           <div class="gap-grid">
             ${items.map((c) => `
-              <div class="gap-card ${c.has_rainbow_note ? "has-rainbow" : c.own_note_count ? "" : "no-note"}" data-cid="${c.id}">
+              <div class="gap-card ${c.has_rainbow_note ? "has-rainbow" : c.own_note_count ? "" : "no-note"} ${Number(c.id) === Number(state.plannerCharId) ? "is-active" : ""}" data-cid="${c.id}">
                 ${avatarHtml(c.head, c.short_name)}
                 <div style="min-width:0;flex:1">
                   <div style="font-weight:600;font-size:13px">${esc(c.short_name)}</div>
@@ -360,10 +364,8 @@ export function renderBoxSubTab() {
 
     host.querySelectorAll(".gap-card[data-cid]").forEach((el) => {
       el.addEventListener("click", () => {
-        state.plannerCharId = Number(el.dataset.cid);
-        $("planner-char-select").value = String(state.plannerCharId);
-        hooks.loadPlanner?.();
-        window.scrollTo({ top: 0, behavior: "smooth" });
+        const cid = Number(el.dataset.cid);
+        if (cid) hooks.openPlannerForChar?.(cid, { manual: true, scrollTop: true });
       });
     });
     return;

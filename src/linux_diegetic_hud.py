@@ -10,6 +10,7 @@ import atexit
 import faulthandler
 import glob
 import html
+import math
 import os
 import re
 import signal
@@ -94,7 +95,7 @@ from hud_badges import (
     resolve_q_avatar_path,
     split_legacy_markup,
 )
-from hud_controller_base import HUDControllerBase
+from hud_controller_base import HUDControllerBase, HoldToDragController
 from note_advisor import (
     capture_game_screenshot,
     format_character_note_advice_hud_markup,
@@ -619,8 +620,8 @@ class FloatingHUD(HUDControllerBase):
             store_item_catalog=STORE_ITEM_CATALOG,
         )
 
-        # 默认开启「原生按钮贴身角标 + 底部深海蓝槽迷你防忘条」模式；右键点击左侧 🏀 小把手可一键热切换经典卡片模式
-        self.diegetic_mode = True
+        # 默认开启「原生按钮贴身角标 + 顶部/底部状态胶囊」模式（风格切换统一在控制台/配置中调整）
+        self.diegetic_mode = bool((self.hud_config or {}).get("diegetic_mode", True))
         self._active_view_mode = "ycjm01"
         self._last_turn_extra_tip = ""
         self._last_note_scan_badge = ""
@@ -655,6 +656,9 @@ class FloatingHUD(HUDControllerBase):
         self.drag_active = False
         self.drag_start_root = (0, 0)
         self.drag_start_win = (0, 0)
+        self._drag_ctrl = HoldToDragController()
+        self._drag_anim_src_id = None
+        self._drag_base_pos: Optional[tuple[int, int]] = None
         self.last_game_rect = None
         self.on_auto_scan_cb = None
         self.on_focus_changed_cb = None
@@ -708,8 +712,8 @@ class FloatingHUD(HUDControllerBase):
         header_hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         header_hbox.set_margin_start(6)
         header_hbox.set_margin_end(8)
-        header_hbox.set_margin_top(4)
-        header_hbox.set_margin_bottom(4)
+        header_hbox.set_margin_top(6)
+        header_hbox.set_margin_bottom(5)
 
         self.header_avatar = Gtk.Image()
         self.header_avatar.set_no_show_all(True)
@@ -719,8 +723,8 @@ class FloatingHUD(HUDControllerBase):
         self.slot_tag_label.set_no_show_all(True)
         self.slot_tag_label.set_xalign(0.5)
         self.slot_tag_label.set_yalign(0.5)
-        self.slot_tag_label.set_margin_start(9)
-        self.slot_tag_label.set_margin_end(9)
+        self.slot_tag_label.set_margin_start(8)
+        self.slot_tag_label.set_margin_end(11)
         self.slot_tag_label.set_margin_top(2)
         self.slot_tag_label.set_margin_bottom(2)
         header_hbox.pack_start(self.slot_tag_label, False, False, 0)
@@ -777,16 +781,16 @@ class FloatingHUD(HUDControllerBase):
         self.win.connect("size-allocate", self._on_size_allocate)
 
         self.slot_tag_text = "星奈"
-        mode_str = "🤖自动代打" if auto_play else "实时军师"
+        mode_str = "自动代打" if auto_play else "实时军师"
         self._update_header(
-            f"<span weight='bold' foreground='#fbbf24'>🏀 星奈 · {mode_str}</span>  "
-            f"<span size='x-small' foreground='#7dd3fc'>右键切原生贴标</span>"
+            f"<span weight='bold' foreground='#1B5BFF'>★ 星奈 · {mode_str}</span>  "
+            f"<span size='x-small' foreground='#526585'>长按 0.5s 调位</span>"
         )
-        init_body = "<span foreground='#cbd5e1'>⏳ 监听中，进入选人或育成自动贴标</span>"
-        init_tip = "<span foreground='#94a3b8'>右键左侧标签热切『原生贴身角标 / 经典卡片』</span>"
+        init_body = "<span foreground='#334155'>监听中，进入选人或育成自动贴标</span>"
+        init_tip = "<span foreground='#526585'>长按顶栏 0.5s 解锁拖动（自动记住位置） · 右键折叠</span>"
         self.set_markup(
             init_body,
-            mini_summary="🏀 星奈待命",
+            mini_summary="<span foreground='#1B5BFF' weight='bold'>★ 星奈待命</span>",
             tip_markup=init_tip,
             trough_summary="待命｜进入选人或育成自动贴标",
         )
@@ -975,74 +979,234 @@ class FloatingHUD(HUDControllerBase):
                         cr.set_source_rgba(20 / 255.0, 35 / 255.0, 66 / 255.0, 0.45)
                         cr.set_line_width(1.0)
                         cr.stroke()
+            self._draw_drag_overlay_fx(cr, pw, ph, r, x_off=1.0, y_off=1.0, is_native_slot=True)
             return False
 
-        # 经典紧凑悬浮卡片模式 & 选人编队多行展开面板
-        r = 10.5
-        _rounded_rect_path(0.6, 0.6, max(2, w - 1.2), max(2, h - 1.2), r)
-        grad = self.cairo.LinearGradient(0, 0, 0, h)
-        grad.add_color_stop_rgba(0.0, 26 / 255.0, 46 / 255.0, 74 / 255.0, 0.92)
-        grad.add_color_stop_rgba(1.0, 34 / 255.0, 58 / 255.0, 92 / 255.0, 0.94)
-        cr.set_source(grad)
+        # 选人配装展开卡片 & 经典紧凑悬浮卡片（统一升级为新版奶白画纸漫画硬边贴纸风）
+        pw = max(4.0, w - 4.0)
+        ph = max(4.0, h - 4.0)
+        r = min(11.0, ph / 2.0)
+
+        # 1. 轻巧 2px 硬偏移阴影（与顶栏胶囊/角标同源）
+        _rounded_rect_path(3.0, 3.0, pw, ph, r)
+        cr.set_source_rgba(*HUD_SHADOW_RGBA)
+        cr.fill()
+
+        # 2. 画纸奶白主体底板 (#F8FCFF)
+        _rounded_rect_path(1.0, 1.0, pw, ph, r)
+        cr.set_source_rgba(HUD_PAPER_RGB[0], HUD_PAPER_RGB[1], HUD_PAPER_RGB[2], 0.985)
         cr.fill_preserve()
 
+        # 3. 卡片内部裁切层：顶部 3 色校园运动彩带 + 浅冰蓝标题栏 + 右端漫画速度线 + 底部浅蓝提示槽
         cr.save()
         cr.clip()
-        if (not self.collapsed or is_initactor_card) and h > 30:
-            h_alloc = self.header_ev.get_allocation()
-            hdr_h = max(26, h_alloc.height if h_alloc.height > 1 else 26)
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.055)
-            cr.rectangle(0, 0, w, hdr_h)
+
+        # 顶部 3px 校园运动三色彩带（运动宝蓝 52% / 炽热橙红 30% / 冠军金 18%）
+        ribbon_h = 3.2
+        cr.set_source_rgb(27 / 255.0, 91 / 255.0, 255 / 255.0)
+        cr.rectangle(1.0, 1.0, pw * 0.52, ribbon_h)
+        cr.fill()
+        cr.set_source_rgb(255 / 255.0, 81 / 255.0, 38 / 255.0)
+        cr.rectangle(1.0 + pw * 0.52, 1.0, pw * 0.30, ribbon_h)
+        cr.fill()
+        cr.set_source_rgb(255 / 255.0, 183 / 255.0, 3 / 255.0)
+        cr.rectangle(1.0 + pw * 0.82, 1.0, pw * 0.18 + 1.0, ribbon_h)
+        cr.fill()
+
+        h_alloc = self.header_ev.get_allocation()
+        hdr_h = max(30.0, float(h_alloc.height) if h_alloc.height > 1 else 32.0)
+        is_expanded_card = (not self.collapsed or is_initactor_card) and h > 36
+
+        # 浅冰蓝标题衬底
+        cr.set_source_rgba(238 / 255.0, 244 / 255.0, 255 / 255.0, 0.96)
+        cr.rectangle(1.0, 1.0 + ribbon_h, pw, max(20.0, hdr_h - ribbon_h + 1.0))
+        cr.fill()
+
+        # 标题栏右端极淡 3 条斜向漫画速度线
+        slope = 7.0
+        right_edge = 1.0 + pw
+        hdr_bottom = 1.0 + hdr_h + 1.0
+        for offset_r, thick, alpha in ((6.0, 3.6, 0.095), (13.5, 2.2, 0.07), (20.0, 1.4, 0.045)):
+            tx_s = right_edge - offset_r + slope * 0.35
+            bx_s = right_edge - offset_r - slope * 0.65
+            cr.new_path()
+            cr.move_to(tx_s, 1.0 + ribbon_h)
+            cr.line_to(tx_s + thick, 1.0 + ribbon_h)
+            cr.line_to(bx_s + thick, hdr_bottom)
+            cr.line_to(bx_s, hdr_bottom)
+            cr.close_path()
+            cr.set_source_rgba(27 / 255.0, 91 / 255.0, 255 / 255.0, alpha)
             cr.fill()
 
-            cr.set_source_rgba(125 / 255.0, 211 / 255.0, 252 / 255.0, 0.18)
-            cr.set_line_width(1.0)
-            cr.move_to(0, hdr_h + 0.5)
-            cr.line_to(w, hdr_h + 0.5)
+        if is_expanded_card:
+            # 标题栏底部分隔线
+            cr.set_source_rgba(20 / 255.0, 35 / 255.0, 66 / 255.0, 0.18)
+            cr.set_line_width(1.1)
+            cr.move_to(1.0, hdr_bottom)
+            cr.line_to(1.0 + pw, hdr_bottom)
             cr.stroke()
 
+            # 底部提示槽 (#EEF4FF 浅冰蓝底 + 细分割线)
             if self.tip_box.get_visible():
                 t_alloc = self.tip_box.get_allocation()
                 if t_alloc.y > hdr_h + 4:
-                    div_y = t_alloc.y - 4
-                    cr.set_source_rgba(56 / 255.0, 189 / 255.0, 248 / 255.0, 0.075)
-                    cr.rectangle(0, div_y, w, h - div_y)
+                    div_y = float(t_alloc.y) - 4.0
+                    cr.set_source_rgba(234 / 255.0, 241 / 255.0, 255 / 255.0, 0.88)
+                    cr.rectangle(1.0, div_y, pw, max(0.0, 1.0 + ph - div_y))
                     cr.fill()
-                    cr.set_source_rgba(125 / 255.0, 211 / 255.0, 252 / 255.0, 0.18)
+                    cr.set_source_rgba(20 / 255.0, 35 / 255.0, 66 / 255.0, 0.14)
                     cr.set_line_width(1.0)
-                    cr.move_to(10, div_y + 0.5)
-                    cr.line_to(w - 10, div_y + 0.5)
+                    cr.move_to(10.0, div_y + 0.5)
+                    cr.line_to(pw - 9.0, div_y + 0.5)
                     cr.stroke()
         cr.restore()
 
-        _rounded_rect_path(0.6, 0.6, max(2, w - 1.2), max(2, h - 1.2), r)
-        cr.set_source_rgba(125 / 255.0, 211 / 255.0, 252 / 255.0, 0.46)
-        cr.set_line_width(1.15)
-        cr.stroke()
+        # 4. 左侧斜切宝蓝标签块（如「选人配装」「经典卡片」）
+        if self.slot_tag_label.get_visible():
+            ta = self.slot_tag_label.get_allocation()
+            if ta.width > 6:
+                tx = max(5.0, float(ta.x) - 6.0)
+                ty = max(6.5, float(ta.y) - 1.5)
+                tw = max(36.0, float(ta.width) + 14.0)
+                th = max(18.0, float(ta.height) + 3.0)
+                slant_t = 6.0
+                cr.save()
+                cr.new_path()
+                t_r = min(6.0, th / 2.0)
+                cr.arc(tx + t_r, ty + t_r, t_r, math.pi, 3 * math.pi / 2)
+                cr.line_to(tx + tw, ty)
+                cr.line_to(tx + tw - slant_t, ty + th)
+                cr.arc(tx + t_r, ty + th - t_r, t_r, math.pi / 2, math.pi)
+                cr.close_path()
+                grad_t = self.cairo.LinearGradient(0, ty, 0, ty + th)
+                grad_t.add_color_stop_rgb(0.0, 27 / 255.0, 91 / 255.0, 255 / 255.0)
+                grad_t.add_color_stop_rgb(1.0, 17 / 255.0, 57 / 255.0, 166 / 255.0)
+                cr.set_source(grad_t)
+                cr.fill()
+                cr.restore()
 
+        # 5. 右侧新版专项特化胶囊开关（统一奶白/炽橙漫画胶囊风格）
         if self.focus_btn_label.get_visible():
             fa = self.focus_btn_label.get_allocation()
             if fa.width > 6:
                 fc = _normalize_focus_dict((self.hud_config or {}).get("focus"))
                 is_on = fc["stat"] is not None
-                fx = max(4.0, fa.x - 5.0)
-                fy = max(3.0, fa.y - 2.0)
-                fw = min(w - fx - 5.0, max(30.0, fa.width + 10.0))
-                fh = max(16.0, fa.height + 4.0)
-                _rounded_rect_path(fx, fy, fw, fh, fh / 2.0)
+                fx = max(4.0, float(fa.x) - 6.0)
+                fy = max(7.0, float(fa.y) - 1.0)
+                fw = min(pw - fx - 4.0, max(32.0, float(fa.width) + 12.0))
+                fh = max(18.0, float(fa.height) + 2.0)
+                _rounded_rect_path(fx, fy, fw, fh, min(7.0, fh / 2.0))
                 if is_on:
                     grad_f = self.cairo.LinearGradient(0, fy, 0, fy + fh)
-                    grad_f.add_color_stop_rgb(0.0, 245 / 255.0, 158 / 255.0, 11 / 255.0)
-                    grad_f.add_color_stop_rgb(1.0, 217 / 255.0, 119 / 255.0, 6 / 255.0)
+                    grad_f.add_color_stop_rgb(0.0, 255 / 255.0, 81 / 255.0, 38 / 255.0)
+                    grad_f.add_color_stop_rgb(1.0, 224 / 255.0, 58 / 255.0, 18 / 255.0)
                     cr.set_source(grad_f)
-                    cr.fill()
-                else:
-                    cr.set_source_rgba(148 / 255.0, 163 / 255.0, 184 / 255.0, 0.16)
                     cr.fill_preserve()
-                    cr.set_source_rgba(148 / 255.0, 163 / 255.0, 184 / 255.0, 0.36)
-                    cr.set_line_width(0.9)
+                    cr.set_source_rgba(*HUD_INK_STROKE_RGBA)
+                    cr.set_line_width(1.1)
                     cr.stroke()
+                else:
+                    cr.set_source_rgba(255 / 255.0, 255 / 255.0, 255 / 255.0, 0.96)
+                    cr.fill_preserve()
+                    cr.set_source_rgba(20 / 255.0, 35 / 255.0, 66 / 255.0, 0.48)
+                    cr.set_line_width(1.0)
+                    cr.stroke()
+
+        # 6. 1.5px 深墨蓝外描边 (#142342)
+        _rounded_rect_path(1.0, 1.0, pw, ph, r)
+        cr.set_source_rgba(*HUD_INK_STROKE_RGBA)
+        cr.set_line_width(1.5)
+        cr.set_line_join(self.cairo.LINE_JOIN_ROUND)
+        cr.stroke()
+
+        self._draw_drag_overlay_fx(cr, pw, ph, r, x_off=1.0, y_off=1.0, is_native_slot=False)
         return False
+
+    def _draw_drag_overlay_fx(
+        self,
+        cr,
+        bw: float,
+        bh: float,
+        rad: float,
+        *,
+        x_off: float,
+        y_off: float,
+        is_native_slot: bool,
+    ) -> None:
+        """绘制长按蓄力进度光条、解锁发光虚线边框（含中线磁吸变色）与松手落锁绿闪。"""
+        ctrl = getattr(self, "_drag_ctrl", None)
+        if ctrl is None:
+            return
+        vs = ctrl.get_visual_state()
+        phase = vs["phase"]
+        if phase == "idle":
+            return
+
+        def _rrect(x0, y0, rw, rh, rr):
+            rr = min(rr, rw / 2.0, rh / 2.0)
+            cr.new_sub_path()
+            cr.arc(x0 + rw - rr, y0 + rr, rr, -math.pi / 2, 0)
+            cr.arc(x0 + rw - rr, y0 + rh - rr, rr, 0, math.pi / 2)
+            cr.arc(x0 + rr, y0 + rh - rr, rr, math.pi / 2, math.pi)
+            cr.arc(x0 + rr, y0 + rr, rr, math.pi, 3 * math.pi / 2)
+            cr.close_path()
+
+        progress = float(vs["progress"])
+        bar_alpha = float(vs.get("bar_alpha", 1.0))
+        snapped = bool(vs["snapped_center"])
+        flash_alpha = float(vs["flash_alpha"])
+
+        if phase in ("arming", "receding") and progress > 0.0 and bar_alpha > 0.0:
+            cr.save()
+            _rrect(x_off, y_off, bw, bh, rad)
+            cr.clip()
+            bar_h = 3.5
+            bar_y = y_off + bh - bar_h
+            # 清晰全宽浅蓝底槽，让玩家一眼看清终点在哪里（引导长按而非闪屏）
+            track_a = (0.30 if is_native_slot else 0.34) * bar_alpha
+            cr.set_source_rgba(20 / 255.0, 35 / 255.0, 66 / 255.0, track_a)
+            cr.rectangle(x_off, bar_y, bw, bar_h)
+            cr.fill()
+            fill_w = max(3.0, bw * progress)
+            grad = self.cairo.LinearGradient(x_off, bar_y, x_off + bw, bar_y)
+            if phase == "receding":
+                grad.add_color_stop_rgba(0.0, 96 / 255.0, 165 / 255.0, 250 / 255.0, 0.85 * bar_alpha)
+                grad.add_color_stop_rgba(1.0, 56 / 255.0, 189 / 255.0, 248 / 255.0, 0.90 * bar_alpha)
+            else:
+                grad.add_color_stop_rgba(0.0, 27 / 255.0, 91 / 255.0, 255 / 255.0, 0.92 * bar_alpha)
+                grad.add_color_stop_rgba(0.75, 59 / 255.0, 130 / 255.0, 246 / 255.0, 0.96 * bar_alpha)
+                grad.add_color_stop_rgba(1.0, 255 / 255.0, 81 / 255.0, 38 / 255.0, 0.98 * bar_alpha)
+            cr.set_source(grad)
+            cr.rectangle(x_off, bar_y, fill_w, bar_h)
+            cr.fill()
+            cr.restore()
+        elif phase == "unlocked":
+            cr.save()
+            _rrect(x_off, y_off, bw, bh, rad)
+            if snapped:
+                cr.set_source_rgba(6 / 255.0, 182 / 255.0, 212 / 255.0, 0.96)
+            elif is_native_slot:
+                cr.set_source_rgba(245 / 255.0, 158 / 255.0, 11 / 255.0, 0.96)
+            else:
+                cr.set_source_rgba(56 / 255.0, 189 / 255.0, 248 / 255.0, 0.96)
+            cr.set_line_width(2.2)
+            cr.set_dash([7.0, 4.0], 0.0)
+            cr.stroke()
+            if snapped:
+                mid_x = x_off + bw / 2.0
+                cr.set_dash([], 0.0)
+                cr.set_line_width(2.4)
+                cr.move_to(mid_x - 10.0, y_off + 2.0)
+                cr.line_to(mid_x + 10.0, y_off + 2.0)
+                cr.stroke()
+            cr.restore()
+        elif phase == "saved_flash" and flash_alpha > 0.0:
+            cr.save()
+            _rrect(x_off, y_off, bw, bh, rad)
+            cr.set_source_rgba(34 / 255.0, 197 / 255.0, 94 / 255.0, 0.92 * flash_alpha)
+            cr.set_line_width(2.4)
+            cr.stroke()
+            cr.restore()
 
     def _get_diegetic_handle_width(self, alloc) -> int:
         if self.slot_tag_label.get_visible():
@@ -1077,13 +1241,9 @@ class FloatingHUD(HUDControllerBase):
             return
         if self._scene_hidden:
             reg = self.cairo.Region(self.cairo.RectangleInt(0, 0, 0, 0))
-        elif self.diegetic_mode:
-            handle_w = self._get_diegetic_handle_width(alloc)
-            reg = self.cairo.Region(self.cairo.RectangleInt(0, 0, handle_w, alloc.height))
-            f_rect = self._get_focus_btn_rect(alloc)
-            if f_rect:
-                fx, fy, fw, fh = f_rect
-                reg.union(self.cairo.RectangleInt(fx, fy, fw, fh))
+        elif self._is_native_slot_mode():
+            # 贴身模式整条状态胶囊均支持长按 0.35s 解锁拖动（右侧🎯特化开关继续独立响应短按）
+            reg = self.cairo.Region(self.cairo.RectangleInt(0, 0, max(1, alloc.width), max(1, alloc.height)))
         else:
             h_alloc = self.header_ev.get_allocation()
             raw_hdr_h = max(30, h_alloc.height if h_alloc.height > 1 else 30)
@@ -1108,6 +1268,7 @@ class FloatingHUD(HUDControllerBase):
         self._closing = True
         self._cancel_deferred_hide()
         self._cancel_pred_timeout()
+        self._cancel_drag_anim_timer()
         try:
             if self._gdk_display:
                 self._gdk_display.error_trap_push()
@@ -1217,29 +1378,20 @@ class FloatingHUD(HUDControllerBase):
             self.set_hud_config(saved, state=self._last_state)
 
     def _update_focus_btn_label(self):
-        """刷新顶栏右侧 🎯 专项特化小开关文案与配色。"""
+        """刷新顶栏/卡片右侧专项特化小开关文案与配色（双形态统一新版漫画胶囊样式）。"""
         fc = _normalize_focus_dict((self.hud_config or {}).get("focus"))
         is_on = fc["stat"] is not None
         st_id = fc["stat"] if is_on else (fc["last_stat"] or DEFAULT_FOCUS_STAT)
         short_1 = SHORT_STAT_NAMES.get(st_id, "投")
         full_2 = STAT_NAMES.get(st_id, "投射")
-        is_initactor = self.diegetic_mode and (self._active_view_mode == "initactor") and bool(
-            self.equip_icons_data or self.full_markup
-        )
-        is_native_slot = self.diegetic_mode and not is_initactor
-        if is_native_slot:
-            gh = self.last_game_rect[3] if self.last_game_rect else 1080
-            scale = max(0.84, min(1.30, gh / 1080.0))
-            pt_f = round(10.8 * scale, 1)
-            if is_on:
-                mk = f"<span font_desc='Noto Sans CJK SC Black {pt_f}' foreground='#FFFFFF'>◆ {html.escape(full_2)}</span>"
-            else:
-                mk = f"<span font_desc='Noto Sans CJK SC Bold {pt_f}' foreground='#435370'>◆ {html.escape(short_1)}</span>"
+        gh = self.last_game_rect[3] if self.last_game_rect else 1080
+        scale = max(0.84, min(1.30, gh / 1080.0))
+        is_native = self._is_native_slot_mode()
+        pt_f = round((10.8 if is_native else 9.6) * scale, 1)
+        if is_on:
+            mk = f"<span font_desc='Noto Sans CJK SC Black {pt_f}' foreground='#FFFFFF'>◆ {html.escape(full_2)}</span>"
         else:
-            if is_on:
-                mk = f"<span size='x-small' weight='bold' foreground='#FFFFFF'>◆ {html.escape(full_2)}</span>"
-            else:
-                mk = f"<span size='x-small' foreground='#94A3B8'>◆ {html.escape(short_1)}关</span>"
+            mk = f"<span font_desc='Noto Sans CJK SC Bold {pt_f}' foreground='#435370'>◆ {html.escape(short_1)}</span>"
         self.focus_btn_label.set_markup(mk)
         self.focus_btn_label.show()
 
@@ -1253,6 +1405,21 @@ class FloatingHUD(HUDControllerBase):
 
     def _on_header_avatar_char(self, char_id: Optional[int]) -> None:
         self._set_header_avatar_by_char(char_id)
+
+    def _on_hud_config_applied(self, new_cfg: dict) -> None:
+        if "diegetic_mode" in new_cfg:
+            want = bool(new_cfg["diegetic_mode"])
+            if want != self.diegetic_mode:
+                self.diegetic_mode = want
+                if not self.diegetic_mode:
+                    self.collapsed = False
+                    self.hide_all_badges()
+                try:
+                    self._last_sync_geo = None
+                    if hasattr(self, "win") and self.win is not None:
+                        self.win.queue_draw()
+                except Exception:
+                    pass
 
     def _cancel_deferred_hide(self) -> None:
         src_id = getattr(self, "_pending_hide_src_id", None)
@@ -1380,12 +1547,9 @@ class FloatingHUD(HUDControllerBase):
         return True
 
     def _build_note_selection_header(self, cname: str, pos: str, scan_badge: str) -> str:
-        badge_html = f"  <span size='x-small' foreground='#4ade80'>{html.escape(scan_badge)}</span>" if scan_badge else ""
         return (
-            f"<span weight='bold' foreground='#38bdf8'>🏀 📒 选人配装</span>  "
-            f"<span foreground='#f8fafc' weight='bold'>{cname}</span>"
-            f"<span size='small' foreground='#94a3b8'>({pos})</span>"
-            f"{badge_html}  <span size='x-small' foreground='#7dd3fc'>双击🏀扫笔记 · 右键切卡片</span>"
+            f"<span foreground='#101B33' weight='bold'>{cname}</span>"
+            f"<span size='small' foreground='#435370'>({pos})</span>"
         )
 
     def _finish_rendered_scene(
@@ -1409,8 +1573,205 @@ class FloatingHUD(HUDControllerBase):
         if refresh_state is not None:
             self.refresh_scene_overlay(refresh_state)
 
+    def _is_native_slot_mode(self) -> bool:
+        is_initactor_card = (
+            self.diegetic_mode
+            and (self._active_view_mode == "initactor")
+            and bool(self.equip_icons_data or self.full_markup)
+        )
+        return bool(self.diegetic_mode and not is_initactor_card)
+
+    def _persist_hud_positions_hook(self, positions: dict[str, dict[str, float]]) -> None:
+        try:
+            cfg = load_hud_config()
+            cfg["hud_positions"] = dict(positions)
+            saved = save_hud_config(cfg)
+            self.hud_config = saved
+        except Exception as exc:
+            storage_io.log_throttled_error("linux_diegetic_hud.save_hud_positions", exc)
+
+    def reset_position(self) -> None:
+        self.custom_offset = None
+        self.trough_custom_offset = None
+        self._top_slot_custom_offset = None
+        self.manual_pos = None
+        ctrl = getattr(self, "_drag_ctrl", None)
+        if ctrl is not None:
+            ctrl.cancel()
+        self.drag_active = False
+        self._drag_base_pos = None
+        self._cancel_drag_anim_timer()
+        self._clear_saved_positions_in_cfg()
+        try:
+            self.Gtk.Widget.set_opacity(self.win, 1.0)
+            self.win.queue_draw()
+        except Exception:
+            pass
+        self.sync_position_and_raise(force=True)
+
+    def _cancel_drag_anim_timer(self) -> None:
+        src_id = getattr(self, "_drag_anim_src_id", None)
+        if src_id is not None:
+            self._drag_anim_src_id = None
+            try:
+                self.GLib.source_remove(src_id)
+            except Exception:
+                pass
+
+    def _ensure_drag_anim_timer(self) -> None:
+        if getattr(self, "_drag_anim_src_id", None) is not None or getattr(self, "_closing", False):
+            return
+        ctrl = getattr(self, "_drag_ctrl", None)
+        if ctrl is None or not ctrl.needs_anim_tick():
+            return
+        try:
+            self._drag_anim_src_id = self.GLib.timeout_add(16, self._on_drag_anim_tick)
+        except Exception:
+            self._drag_anim_src_id = None
+
+    def _apply_linux_drag_frame(self) -> None:
+        ctrl = getattr(self, "_drag_ctrl", None)
+        if ctrl is None:
+            return
+        vs = ctrl.get_visual_state()
+        phase = vs["phase"]
+        try:
+            if phase == "unlocked":
+                self.Gtk.Widget.set_opacity(self.win, 0.85)
+                if self._drag_base_pos is not None:
+                    bx, by = self._drag_base_pos
+                    self.win.move(bx, max(0, by + int(vs["unlock_pop_dy"])))
+            else:
+                if not self._scene_hidden:
+                    self.Gtk.Widget.set_opacity(self.win, 1.0)
+            self.win.queue_draw()
+        except Exception:
+            pass
+
+    def _on_drag_anim_tick(self) -> bool:
+        if getattr(self, "_closing", False):
+            self._drag_anim_src_id = None
+            return False
+        ctrl = getattr(self, "_drag_ctrl", None)
+        if ctrl is None:
+            self._drag_anim_src_id = None
+            return False
+        ev = ctrl.tick()
+        if ev == "just_unlocked":
+            self.drag_active = True
+            wx, wy = self.win.get_position()
+            self._drag_base_pos = (wx, wy)
+        elif ev in ("flash_done", "recede_done"):
+            self._apply_linux_drag_frame()
+            self._drag_anim_src_id = None
+            return False
+        self._apply_linux_drag_frame()
+        if not ctrl.needs_anim_tick():
+            self._drag_anim_src_id = None
+            return False
+        return True
+
+    def _begin_hold_press(self, root_x: int, root_y: int) -> None:
+        ctrl = getattr(self, "_drag_ctrl", None)
+        if ctrl is None:
+            return
+        if ctrl.phase in ("arming", "unlocked"):
+            return
+        wx, wy = self.win.get_position()
+        self.drag_start_root = (int(root_x), int(root_y))
+        self.drag_start_win = (wx, wy)
+        self._drag_base_pos = (wx, wy)
+        self.drag_active = False
+        ctrl.begin_press(root_x, root_y, wx, wy)
+        self._apply_linux_drag_frame()
+        self._ensure_drag_anim_timer()
+
+    def _update_hold_pointer(self, root_x: int, root_y: int) -> None:
+        ctrl = getattr(self, "_drag_ctrl", None)
+        if ctrl is None or ctrl.phase not in ("arming", "unlocked"):
+            return
+        state = ctrl.update_pointer(root_x, root_y)
+        if state == "cancelled":
+            self.drag_active = False
+            self._drag_base_pos = None
+            self._apply_linux_drag_frame()
+            if ctrl.needs_anim_tick():
+                self._ensure_drag_anim_timer()
+            else:
+                self._cancel_drag_anim_timer()
+            return
+        if state == "just_unlocked":
+            self.drag_active = True
+            wx, wy = self.win.get_position()
+            self._drag_base_pos = (wx, wy)
+            self._apply_linux_drag_frame()
+            return
+        if state == "dragging":
+            self.drag_active = True
+            alloc = self.win.get_allocation()
+            hud_w = max(40, alloc.width)
+            hud_h = max(20, alloc.height)
+            content_rect = (
+                compute_game_content_box(self.last_game_rect) or self.last_game_rect
+                if self.last_game_rect
+                else None
+            )
+            nx, ny, _snapped = ctrl.compute_drag_pos(
+                root_x,
+                root_y,
+                content_rect,
+                hud_w,
+                hud_h,
+                min_y_pad=30,
+            )
+            self._drag_base_pos = (nx, ny)
+            self.manual_pos = (nx, ny)
+            vs = ctrl.get_visual_state()
+            draw_y = max(0, ny + int(vs["unlock_pop_dy"]))
+            self.win.move(nx, draw_y)
+            self.win.queue_draw()
+
+    def _finish_hold_release(self) -> None:
+        ctrl = getattr(self, "_drag_ctrl", None)
+        if ctrl is None:
+            self.drag_active = False
+            return
+        if ctrl.phase not in ("arming", "unlocked"):
+            return
+        was_unlocked = ctrl.finish_release()
+        self.drag_active = False
+        if was_unlocked:
+            bx, by = self._drag_base_pos if self._drag_base_pos is not None else self.win.get_position()
+            self._drag_base_pos = None
+            self.win.move(bx, by)
+            self.manual_pos = (bx, by)
+            native_slot = self._is_native_slot_mode()
+            alloc = self.win.get_allocation()
+            hud_w = max(40, alloc.width)
+            hud_h = max(20, alloc.height)
+            if self.last_game_rect:
+                content_rect = compute_game_content_box(self.last_game_rect) or self.last_game_rect
+                slot = self._get_active_position_slot(native_slot)
+                self._save_slot_position(slot, bx, by, content_rect, hud_w, hud_h)
+                if native_slot:
+                    if self._uses_bottom_trough():
+                        self.trough_custom_offset = None
+                    else:
+                        self._top_slot_custom_offset = None
+                else:
+                    self.custom_offset = None
+            self._apply_linux_drag_frame()
+            self._ensure_drag_anim_timer()
+        else:
+            self._drag_base_pos = None
+            self._apply_linux_drag_frame()
+            if ctrl.needs_anim_tick():
+                self._ensure_drag_anim_timer()
+            else:
+                self._cancel_drag_anim_timer()
+
     def _poll_x11_pointer(self):
-        """25ms GDK X11 根窗口指针轮询：支持全屏游戏下 🏀 把手拖拽、右侧🎯小开关热切、左键双击扫笔记、右键热切角标/卡片模式。"""
+        """25ms GDK X11 根窗口指针轮询：支持全屏游戏下长按 0.35s 解锁拖拽、右侧🎯小开关热切、左键双击扫笔记与紧凑模式右键折叠。"""
         if getattr(self, "_closing", False) or not self._gdk_root or not self._gdk_pointer:
             return False
         if self._scene_hidden:
@@ -1427,8 +1788,8 @@ class FloatingHUD(HUDControllerBase):
 
                 wx, wy = self.win.get_position()
                 alloc = self.win.get_allocation()
-                if self.diegetic_mode:
-                    hit_w = self._get_diegetic_handle_width(alloc)
+                if self._is_native_slot_mode():
+                    hit_w = alloc.width
                     hit_h = alloc.height
                 else:
                     h_alloc = self.header_ev.get_allocation()
@@ -1442,10 +1803,10 @@ class FloatingHUD(HUDControllerBase):
                     and (wy + f_rect[1] - 2 <= py <= wy + f_rect[1] + f_rect[3] + 2)
                 )
                 in_interactive = (not in_focus_btn) and (wx - 3 <= px <= wx + hit_w + 3) and (wy - 3 <= py <= wy + hit_h + 3)
-                in_left_ball = (not in_focus_btn) and (wx - 3 <= px <= wx + max(56, hit_w)) and (wy - 3 <= py <= wy + hit_h + 3)
 
                 if btn1 and not self._prev_btn1:
                     if in_focus_btn:
+                        self._drag_ctrl.cancel()
                         self.drag_active = False
                         self._toggle_focus_debounced(cycle=False)
                     elif in_interactive:
@@ -1455,15 +1816,14 @@ class FloatingHUD(HUDControllerBase):
                             and abs(px - self._last_btn1_press_pos[0]) <= 8
                             and abs(py - self._last_btn1_press_pos[1]) <= 8
                         ):
+                            self._drag_ctrl.cancel()
                             self.drag_active = False
                             self._last_btn1_press_ts = 0.0
                             self._trigger_scan_debounced()
                         else:
                             self._last_btn1_press_ts = now
                             self._last_btn1_press_pos = (px, py)
-                            self.drag_active = True
-                            self.drag_start_root = (px, py)
-                            self.drag_start_win = (wx, wy)
+                            self._begin_hold_press(px, py)
                     elif (
                         self.diegetic_mode
                         and self._last_state is not None
@@ -1495,36 +1855,10 @@ class FloatingHUD(HUDControllerBase):
                         )
                     ):
                         self._trigger_predictive_train_back()
-                elif btn1 and self.drag_active:
-                    dx = px - self.drag_start_root[0]
-                    dy = py - self.drag_start_root[1]
-                    nx = max(0, self.drag_start_win[0] + dx)
-                    ny = max(0, self.drag_start_win[1] + dy)
-                    if nx != wx or ny != wy:
-                        self.win.move(nx, ny)
-                        self.manual_pos = (nx, ny)
-                        if self.last_game_rect:
-                            gx, gy, _, _ = self.last_game_rect
-                            if self.diegetic_mode:
-                                if self._uses_bottom_trough():
-                                    self.trough_custom_offset = (nx - gx, ny - gy)
-                                else:
-                                    self._top_slot_custom_offset = (nx - gx, ny - gy)
-                            else:
-                                self.custom_offset = (nx - gx, ny - gy)
-                elif not btn1 and self.drag_active:
-                    self.drag_active = False
-                    wx, wy = self.win.get_position()
-                    self.manual_pos = (wx, wy)
-                    if self.last_game_rect:
-                        gx, gy, _, _ = self.last_game_rect
-                        if self.diegetic_mode:
-                            if self._uses_bottom_trough():
-                                self.trough_custom_offset = (wx - gx, wy - gy)
-                            else:
-                                self._top_slot_custom_offset = (wx - gx, wy - gy)
-                        else:
-                            self.custom_offset = (wx - gx, wy - gy)
+                elif btn1 and self._drag_ctrl.phase in ("arming", "unlocked"):
+                    self._update_hold_pointer(px, py)
+                elif not btn1 and self._drag_ctrl.phase in ("arming", "unlocked"):
+                    self._finish_hold_release()
             finally:
                 if self._gdk_display:
                     self._gdk_display.error_trap_pop_ignored()
@@ -1532,11 +1866,9 @@ class FloatingHUD(HUDControllerBase):
             if btn3 and not self._prev_btn3:
                 if in_focus_btn:
                     self._toggle_focus_debounced(cycle=True)
-                elif in_interactive:
-                    if self.diegetic_mode or in_left_ball:
-                        self.toggle_diegetic_mode_debounced()
-                    else:
-                        self._toggle_collapse_debounced()
+                elif in_interactive and not self._is_native_slot_mode() and self._active_view_mode != "initactor":
+                    # 风格切换收归工具/配置，浮窗右键仅在紧凑卡片模式下折叠/展开正文
+                    self._toggle_collapse_debounced()
 
             if btn2 and not self._prev_btn2 and in_interactive:
                 self._trigger_scan_debounced()
@@ -1564,57 +1896,28 @@ class FloatingHUD(HUDControllerBase):
                 self._toggle_focus_debounced(cycle=True)
                 return True
         if event.button == 2 or (event.button == 1 and event.type == self.Gdk.EventType._2BUTTON_PRESS):
+            self._drag_ctrl.cancel()
             self.drag_active = False
             self._trigger_scan_debounced()
             return True
         if event.button == 1:
-            self.drag_active = True
-            self.drag_start_root = (int(event.x_root), int(event.y_root))
-            wx, wy = self.win.get_position()
-            self.drag_start_win = (wx, wy)
+            self._begin_hold_press(int(event.x_root), int(event.y_root))
             return True
         elif event.button == 3:
-            if self.diegetic_mode or event.x <= 68:
-                self.toggle_diegetic_mode_debounced()
-            else:
+            if not self._is_native_slot_mode() and self._active_view_mode != "initactor":
                 self._toggle_collapse_debounced()
             return True
         return False
 
     def _on_header_release(self, widget, event):
-        if event.button == 1 and self.drag_active:
-            self.drag_active = False
-            wx, wy = self.win.get_position()
-            self.manual_pos = (wx, wy)
-            if self.last_game_rect:
-                gx, gy, _, _ = self.last_game_rect
-                if self.diegetic_mode:
-                    if self._uses_bottom_trough():
-                        self.trough_custom_offset = (wx - gx, wy - gy)
-                    else:
-                        self._top_slot_custom_offset = (wx - gx, wy - gy)
-                else:
-                    self.custom_offset = (wx - gx, wy - gy)
+        if event.button == 1 and self._drag_ctrl.phase in ("arming", "unlocked"):
+            self._finish_hold_release()
             return True
         return False
 
     def _on_header_motion(self, widget, event):
-        if self.drag_active:
-            dx = int(event.x_root) - self.drag_start_root[0]
-            dy = int(event.y_root) - self.drag_start_root[1]
-            nx = max(0, self.drag_start_win[0] + dx)
-            ny = max(0, self.drag_start_win[1] + dy)
-            self.win.move(nx, ny)
-            self.manual_pos = (nx, ny)
-            if self.last_game_rect:
-                gx, gy, _, _ = self.last_game_rect
-                if self.diegetic_mode:
-                    if self._uses_bottom_trough():
-                        self.trough_custom_offset = (nx - gx, ny - gy)
-                    else:
-                        self._top_slot_custom_offset = (nx - gx, ny - gy)
-                else:
-                    self.custom_offset = (nx - gx, ny - gy)
+        if self._drag_ctrl.phase in ("arming", "unlocked"):
+            self._update_hold_pointer(int(event.x_root), int(event.y_root))
             return True
         return False
 
@@ -1680,7 +1983,8 @@ class FloatingHUD(HUDControllerBase):
                     if self._gdk_display:
                         self._gdk_display.error_trap_pop_ignored()
                 return True
-            if self.drag_active:
+            drag_ctrl = getattr(self, "_drag_ctrl", None)
+            if self.drag_active or (drag_ctrl is not None and (drag_ctrl.is_arming() or drag_ctrl.is_unlocked())):
                 return True
             now = time.time()
             prev_rect = self.last_game_rect
@@ -1705,13 +2009,18 @@ class FloatingHUD(HUDControllerBase):
                     self.last_game_rect = rect
                     content_rect = compute_game_content_box(rect) or rect
                     gx, gy, gw, gh = content_rect
-                    if self.diegetic_mode:
+                    native_slot = self._is_native_slot_mode()
+                    slot_key = self._get_active_position_slot(native_slot)
+                    saved_xy = self._resolve_saved_slot_xy(slot_key, content_rect, hud_w, hud_h, min_y_pad=30)
+                    if native_slot:
                         use_bot = self._uses_bottom_trough()
                         cust_off = self.trough_custom_offset if use_bot else getattr(self, "_top_slot_custom_offset", None)
                         if cust_off is not None:
                             dx, dy = cust_off
                             target_x = max(0, gx + dx)
                             target_y = max(30, gy + dy)
+                        elif saved_xy is not None:
+                            target_x, target_y = saved_xy
                         elif use_bot:
                             tr_cfg = self.anchors.get("bottom_trough", {"rx": 0.500, "ry": 0.915})
                             cx = int(gx + gw * float(tr_cfg.get("rx", 0.500)))
@@ -1734,6 +2043,8 @@ class FloatingHUD(HUDControllerBase):
                             dx, dy = self.custom_offset
                             target_x = max(0, gx + dx)
                             target_y = max(38, gy + dy)
+                        elif saved_xy is not None:
+                            target_x, target_y = saved_xy
                         elif self._active_view_mode == "initactor":
                             min_x = gx + 8
                             max_x = max(min_x, gx + gw - hud_w - 8)
@@ -1921,15 +2232,11 @@ class FloatingHUD(HUDControllerBase):
     def _set_header_avatar_by_char(self, char_id: Optional[int]):
         self._active_char_id = char_id
         try:
-            is_initactor = self.diegetic_mode and (self._active_view_mode == "initactor") and bool(
-                self.equip_icons_data or self.full_markup
-            )
-            if self.diegetic_mode and not is_initactor:
-                pb = self._build_q_avatar_pixbuf(char_id, size=24)
-                if pb is not None:
-                    self.header_avatar.set_from_pixbuf(pb)
-                    self.header_avatar.show()
-                    return
+            pb = self._build_q_avatar_pixbuf(char_id, size=24)
+            if pb is not None:
+                self.header_avatar.set_from_pixbuf(pb)
+                self.header_avatar.show()
+                return
         except Exception:
             pass
         self.header_avatar.hide()
@@ -2047,10 +2354,10 @@ class FloatingHUD(HUDControllerBase):
     def _rebuild_equip_strip(self):
         for child in list(self.equip_strip_box.get_children()):
             self.equip_strip_box.remove(child)
-        has_tip = bool((self.tip_markup or "").strip()) and not self.diegetic_mode
+        has_tip = bool((self.tip_markup or "").strip())
         if (not self.diegetic_mode and self.collapsed) or not self.equip_icons_data:
             self.equip_strip_box.hide()
-            self.rows_box.set_margin_bottom(5 if has_tip else 7)
+            self.rows_box.set_margin_bottom(5 if has_tip else 8)
             return
         shown = 0
         for item in self.equip_icons_data[:5]:
@@ -2063,21 +2370,24 @@ class FloatingHUD(HUDControllerBase):
             nm = html.escape(item.get("name", "")[:4])
             pref = html.escape(item.get("pref", "")[:1])
             if item.get("is_borrow"):
-                lbl.set_markup(f"<span size='x-small' foreground='#34d399'><b>借{nm}</b></span>")
+                lbl.set_markup(f"<span size='x-small' foreground='#047857'><b>借{nm}</b></span>")
             elif item.get("active", True):
-                lbl.set_markup(f"<span size='x-small' foreground='#e2e8f0'><b>{nm}</b>({pref})</span>")
+                lbl.set_markup(
+                    f"<span size='x-small' foreground='#101B33'><b>{nm}</b></span>"
+                    f"<span size='x-small' foreground='#435370'>({pref})</span>"
+                )
             else:
-                lbl.set_markup(f"<span size='x-small' foreground='#94a3b8'>{nm}[白]</span>")
+                lbl.set_markup(f"<span size='x-small' foreground='#64748B'>{nm}[白]</span>")
             chip.pack_start(lbl, False, False, 0)
             chip.show_all()
             self.equip_strip_box.pack_start(chip, False, False, 0)
             shown += 1
         if shown > 0:
-            self.rows_box.set_margin_bottom(3)
-            self.equip_strip_box.set_margin_bottom(5 if has_tip else 6)
+            self.rows_box.set_margin_bottom(4)
+            self.equip_strip_box.set_margin_bottom(6 if has_tip else 8)
             self.equip_strip_box.show()
         else:
-            self.rows_box.set_margin_bottom(5 if has_tip else 7)
+            self.rows_box.set_margin_bottom(5 if has_tip else 8)
             self.equip_strip_box.hide()
 
     def _update_header(self, header_markup: str):
@@ -2161,29 +2471,55 @@ class FloatingHUD(HUDControllerBase):
         if self.diegetic_mode:
             is_initactor = (self._active_view_mode == "initactor") and bool(self.equip_icons_data or self.full_markup)
             if is_initactor:
-                self.slot_tag_label.hide()
+                gh = self.last_game_rect[3] if self.last_game_rect else 1080
+                scale = max(0.84, min(1.30, gh / 1080.0))
+                pt_tag = round(11.6 * scale, 1)
+                self.slot_tag_label.set_markup(
+                    f"<span font_desc='Noto Sans CJK SC Black {pt_tag}' foreground='#FFFFFF'>选人配装</span>"
+                )
+                self.slot_tag_label.show()
+                self._set_header_avatar_by_char(self._active_char_id)
                 self.header_label.set_markup(self.trough_markup)
                 self._rebuild_rows_box(max_chars=66)
                 self.rows_box.show()
                 self._rebuild_equip_strip()
-                self.tip_box.hide()
+                tip_lines = [ln for ln in (self.tip_markup or "").splitlines() if ln.strip()]
+                if tip_lines:
+                    self.tip_label.set_markup("\n".join(tip_lines[:2]))
+                    self.tip_label.show()
+                    self.tip_box.show()
+                else:
+                    self.tip_box.hide()
             else:
                 self._format_native_slot_labels(self.trough_markup)
                 self.rows_box.hide()
                 self.equip_strip_box.hide()
                 self.tip_box.hide()
         else:
-            self.slot_tag_label.hide()
+            self._set_header_avatar_by_char(self._active_char_id)
             if self.collapsed:
+                self.slot_tag_label.hide()
                 self.header_label.set_markup(
-                    f"{self.mini_markup}  <span size='x-small' foreground='#7dd3fc'>▸</span>"
+                    f"{self.mini_markup}  <span size='x-small' foreground='#526585'>▸</span>"
                 )
                 self.rows_box.hide()
                 self.equip_strip_box.hide()
                 self.tip_box.hide()
             else:
-                self.header_label.set_markup(getattr(self, "_last_header", "🏀 星奈 · 实时军师"))
-                self._rebuild_rows_box(max_chars=46)
+                if self._active_view_mode == "initactor":
+                    gh = self.last_game_rect[3] if self.last_game_rect else 1080
+                    scale = max(0.84, min(1.30, gh / 1080.0))
+                    pt_tag = round(11.6 * scale, 1)
+                    self.slot_tag_label.set_markup(
+                        f"<span font_desc='Noto Sans CJK SC Black {pt_tag}' foreground='#FFFFFF'>选人配装</span>"
+                    )
+                    self.slot_tag_label.show()
+                else:
+                    self.slot_tag_label.hide()
+                self.header_label.set_markup(
+                    getattr(self, "_last_header", "<span weight='bold' foreground='#1B5BFF'>★ 星奈 · 实时军师</span>")
+                )
+                self._rebuild_rows_box(max_chars=50)
                 self.rows_box.show()
                 self._rebuild_equip_strip()
                 tip_clean = (self.tip_markup or "").strip()
@@ -2561,6 +2897,8 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
                 pass
         if hud:
             hud.hud_config = hud_cfg
+            if hasattr(hud, "_on_hud_config_applied"):
+                hud._on_hud_config_applied(hud_cfg)
         try:
             cur_mode = compute_active_hud_view_mode(state)
             if cur_mode == "skill_choice" and state.get("cur_skill_choices"):
@@ -2755,7 +3093,8 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
                     fc_now = _normalize_focus_dict(hud_cfg.get("focus"))
                     fc_desc = f"🎯{STAT_NAMES.get(fc_now['stat'], fc_now['stat'])}特化(×{fc_now['bonus']:.2f})" if fc_now["stat"] else "纯评分模式"
                     sk_mode_desc = "⚔️实战优先" if _normalize_skill_mode(hud_cfg.get("skill_mode")) == "combat" else "🏆评分优先"
-                    print(f"\n⚙️ [HUD配置热更新] 模式: {fc_desc} | 选技: {sk_mode_desc} | 已关闭推荐: {', '.join(disabled_k) if disabled_k else '无（全部开启）'}")
+                    style_desc = "🏷️贴身角标" if bool(hud_cfg.get("diegetic_mode", True)) else "🃏紧凑卡片"
+                    print(f"\n⚙️ [HUD配置热更新] 样式: {style_desc} | 模式: {fc_desc} | 选技: {sk_mode_desc} | 已关闭推荐: {', '.join(disabled_k) if disabled_k else '无（全部开启）'}")
                     recompute_current_scene_for_config(hud_cfg)
 
             try:

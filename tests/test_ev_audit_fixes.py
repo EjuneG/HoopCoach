@@ -270,18 +270,32 @@ class TestCut2UnifiedStaminaPotentialAndFailRate(unittest.TestCase):
         self.strategy["_focus_override"] = (None, 1.0)
 
     def test_p0_4_vps_decoupled_from_safe_floor_and_globally_concave(self) -> None:
-        # 1) 第 27 回合 (W4 周六含望月, floor_ps=96) 与 W3 海滩前夕：87/130 健康安全区斜率 <= 1.05（绝不再是 1.60/1.80）
-        for exp_r, max_slope in ((27, 1.00), (20, 1.06)):
-            st = _make_state(exp_round=exp_r, round_no=18, ps=87)
-            st["round_type"] = 2
-            st["weekend_day"] = 1
-            st["teammate_char_ids"] = [1046, 1012, 1007, 1013]
-            slope_87 = ev_engine.calc_stamina_potential_delta(86, 87, st, is_weekend=True)
-            self.assertLessEqual(slope_87, max_slope, f"exp_r={exp_r} ps=87 健康区斜率过高: {slope_87}")
-            self.assertGreaterEqual(slope_87, 0.70, f"exp_r={exp_r} ps=87 健康区斜率过低: {slope_87}")
-            # 9 点体力差 (82 -> 91) 不再拉开旧版 14.4~16.2 EV
-            delta_9 = ev_engine.calc_stamina_potential_delta(82, 91, st, is_weekend=True)
-            self.assertLessEqual(delta_9, 9.6)
+        # 1) 第 27 回合 (W4 周六含望月, floor_ps=96) 保持清醒健康区斜率 <= 1.00；
+        #    第 20 回合 (W3 海滩前夕)：有哨子排队 (queued_id70) 时保持 <= 1.06 防溢出，无哨子裸打海滩 5 训时切入五段海滩防炸曲线 (1.60)
+        st_w4 = _make_state(exp_round=27, round_no=18, ps=87)
+        st_w4["round_type"] = 2
+        st_w4["weekend_day"] = 1
+        st_w4["teammate_char_ids"] = [1046, 1012, 1007, 1013]
+        slope_87_w4 = ev_engine.calc_stamina_potential_delta(86, 87, st_w4, is_weekend=True)
+        self.assertLessEqual(slope_87_w4, 1.00, f"exp_r=27 ps=87 健康区斜率过高: {slope_87_w4}")
+        self.assertGreaterEqual(slope_87_w4, 0.70, f"exp_r=27 ps=87 健康区斜率过低: {slope_87_w4}")
+        delta_9_w4 = ev_engine.calc_stamina_potential_delta(82, 91, st_w4, is_weekend=True)
+        self.assertLessEqual(delta_9_w4, 9.6)
+
+        st_w3_q = _make_state(exp_round=20, round_no=14, ps=87)
+        st_w3_q["round_type"] = 2
+        st_w3_q["weekend_day"] = 1
+        st_w3_q["teammate_char_ids"] = [1046, 1012, 1007, 1013]
+        st_w3_q["supactor_trammel"] = {11004: 80}
+        st_w3_q["fired_70"] = False
+        slope_87_w3q = ev_engine.calc_stamina_potential_delta(86, 87, st_w3_q, is_weekend=True)
+        self.assertLessEqual(slope_87_w3q, 1.06, f"W3 有哨子排队时 ps=87 应保持清醒斜率: {slope_87_w3q}")
+
+        st_w3_bare = lc.clone_state_snapshot(st_w3_q)
+        st_w3_bare["fired_70"] = True
+        st_w3_bare["fired_71"] = True
+        slope_87_w3b = ev_engine.calc_stamina_potential_delta(86, 87, st_w3_bare, is_weekend=True)
+        self.assertAlmostEqual(slope_87_w3b, 1.60, delta=0.02, msg=f"W3 无哨子进海滩 ps=87 应切入海滩防炸斜率: {slope_87_w3b}")
 
         # 2) 全局严格凹性与非递减性：覆盖 W1~W6 周末与平日、ps_max=130/140
         for exp_r, is_wk in ((6, True), (13, True), (20, True), (27, True), (34, True), (41, True), (10, False), (23, False), (38, False)):
@@ -550,7 +564,8 @@ class TestCut3WeekendShopGachaDP(unittest.TestCase):
         self.assertLessEqual(pot_post["final_ps"], 90, f"周日先喝药(封顶130)再扣40体终态不得超90: {pot_post}")
 
     def test_p0_9_regen_gacha_and_10151_gold_transfer(self) -> None:
-        # 1) #24 (4天日回+30体)：不重复多扣 -21.7 EV，且通过 regen_ps_bonus 压制后续重复买药
+        # 1) #22/#23/#24 (实机20/20样本实锤：立回 40/60/90 体 + 5天日回 10/20/30 体)：
+        #    不重复多扣，且通过 regen_ps_bonus 压制后续重复买药
         st_24 = _make_wk_state(
             exp_round=13, round_no=9, ps=80, gold=200, weekend_day=1,
             store_items=[{"id": 1001, "price": 25, "num": 2}],
@@ -558,14 +573,51 @@ class TestCut3WeekendShopGachaDP(unittest.TestCase):
         )
         wk_24 = lc.evaluate_weekend_and_shop(st_24, self.strategy)
         g24 = wk_24["scored_gashapon"][0]
-        self.assertEqual(g24["ps_gain"], 30)
+        self.assertEqual(g24["ps_gain"], 90)
         self.assertEqual(g24["regen_ps_bonus"], 45)
-        self.assertGreater(g24["ev"], 60.0, f"#24 四天日回+30体 EV 不得被旧表多扣 -21.7: {g24}")
+        self.assertGreater(g24["ev"], 85.0, f"#24 立回90+5天日回30体在80体应有强劲正EV: {g24}")
         shop_24 = _build_shop_opt(st_24, self.strategy)
         pot_no_reg = shop_24["plan_shop_potions"](75, 100, regen_ps_bonus=0)
         pot_with_reg = shop_24["plan_shop_potions"](75, 100, regen_ps_bonus=45)
         self.assertLessEqual(pot_with_reg["cost"], pot_no_reg["cost"])
         self.assertEqual(pot_with_reg["cost"], 0, f"已有45点持续回体缓冲时不应再买药双计: {pot_with_reg}")
+
+        # 1b) W3 周日 (R21) 75 体无药无哨子进海滩：#22 立回40+日回10 > 公园回满 > 街机困难(100金+100投射)；
+        #     而满血 125 体或有哨子 ID70 排队时，街机困难稳压回体防溢出
+        st_beach = _make_wk_state(
+            exp_round=21, round_no=14, ps=75, gold=274, weekend_day=2,
+            store_items=[],
+            gashapon_list=[
+                {"idx": 1, "cfg_id": 22, "price": 60, "mates": 0},
+                {"idx": 2, "cfg_id": 1, "price": 60, "mates": 0},
+            ],
+        )
+        st_beach["teammate_char_ids"] = [1030, 1012, 1013, 1007, 1046]
+        st_beach["props"] = {101: 935, 102: 1229, 103: 1416, 104: 753, 105: 1257, 106: 965}
+        st_beach["note_egg_seen"] = True
+        st_beach["note_egg_bought"] = True
+        st_beach["supactor_trammel"] = {11004: 100}
+        st_beach["fired_70"] = True
+        st_beach["fired_71"] = True
+        st_beach["minigame_list"] = [{"idx": 1, "game_id": 3, "price": 100, "mates": 0}]
+        wk_b_22 = lc.evaluate_weekend_and_shop(st_beach, self.strategy)
+        self.assertEqual(wk_b_22["best_act"], (6, 17), f"R21 75体无药遇#22神蛋应首选扭蛋: {wk_b_22['act_ev_map']}")
+        self.assertGreater(
+            wk_b_22["act_ev_map"][(1, 14)]["total_ev"],
+            wk_b_22["act_ev_map"][(3, 6)]["total_ev"],
+            f"R21 75体无药无哨子进海滩，公园回满应压过街机困难: {wk_b_22['act_ev_map']}",
+        )
+        # 有哨子 ID70 排队在海滩周二必回+40体时，75 体不应盲目去公园而应选街机困难
+        st_beach_q70 = lc.clone_state_snapshot(st_beach)
+        st_beach_q70["fired_70"] = False
+        st_beach_q70["gashapon_list"] = [{"idx": 1, "cfg_id": 1, "price": 60, "mates": 0}]
+        wk_b_q70 = lc.evaluate_weekend_and_shop(st_beach_q70, self.strategy)
+        self.assertEqual(wk_b_q70["best_act"], (3, 6), f"有哨子ID70兜底时75体应选街机而非纯回体: {wk_b_q70['act_ev_map']}")
+        # 满血 125 体遇 #22 不虚高，稳选街机困难
+        st_beach_full = lc.clone_state_snapshot(st_beach)
+        st_beach_full["ps"] = 125
+        wk_b_full = lc.evaluate_weekend_and_shop(st_beach_full, self.strategy)
+        self.assertEqual(wk_b_full["best_act"], (3, 6), f"满血125体不得盲选#22压过街机困难: {wk_b_full['act_ev_map']}")
 
         # 2) #10151 (预支300金)：状态转移写入 instant_gold=300，在 650 金任务期净 EV 强劲为正（根治旧版 -83 EV）
         st_10151 = _make_wk_state(
@@ -1955,6 +2007,131 @@ class TestW1CashflowAndShantangStockFixes(unittest.TestCase):
         self.assertEqual(
             ev_engine.calc_keep_gold_ev(250, st_w5_st),
             ev_engine.calc_keep_gold_ev(250, st_w5_gen),
+        )
+
+    def test_weekend_train_pre_drink_activates_mochizuki_and_clarice_passive(self) -> None:
+        # 复现 2026-12-06 实机 W5 周六场景：ER=34, ps=52, gold=285, 望月透 Lv7(55体线),
+        # 商店有酸奶(1141, 100金+60体), 周末扭蛋 5 折，3号防守为彩圈+双队友(-6体, 0%失败)。
+        st = _make_wk_state(
+            exp_round=34,
+            round_no=24,
+            ps=52,
+            gold=285,
+            weekend_day=1,
+            store_items=[
+                {"id": 1141, "num": 1, "price": 100},
+                {"id": 1051, "num": 1, "price": 60},
+            ],
+            gashapon_list=[{"idx": 1, "cfg_id": 11, "price": 40, "mates": 0}],
+        )
+        st["main_char_id"] = 1007
+        st["teammate_char_ids"] = [1030, 1046, 1012, 1013]
+        st["char_talents"] = {
+            1007: {100701: 7},
+            1030: {103001: 7},
+            1046: {104601: 7},
+            1012: {101201: 7},
+            1013: {101301: 7},
+        }
+        st["weekend_selections"][17]["status"] = 2  # 扭蛋 5 折
+        st["weekend_train"] = True
+        st["weekend_train_cmds"] = [
+            _make_cmd(1, {101: 29, 105: 14}, ps=-4, fail_rate=0),
+            _make_cmd(2, {102: 36, 106: 15}, ps=-5, fail_rate=0, mate_ids=[1046], mate_count=1),
+            _make_cmd(
+                3, {103: 55, 101: 21}, ps=-6, fail_rate=0,
+                mate_ids=[1013, 1030], mate_count=2, rainbow_count=1,
+            ),
+            _make_cmd(4, {104: 35, 102: 19}, ps=-4, fail_rate=0),
+            _make_cmd(5, {105: 31, 103: 12}, ps=-5, fail_rate=0, mate_ids=[1012], mate_count=1, is_manager=True),
+            _make_cmd(6, {106: 32, 104: 14}, ps=5, fail_rate=0),
+        ]
+
+        # 1) 望月 55 体线：周六必须先喝酸奶再加训【3号·防守】，且商店推荐同步高亮 1141
+        adv = lc.evaluate_weekend_and_shop(st, self.strategy)
+        self.assertEqual(adv["best_act"], (0, 3))
+        sat_leg, sun_leg = adv["best_compact"].split("➔")
+        self.assertIn("酸奶", sat_leg, f"周六应先喝酸奶激活望月被动: {adv['best_compact']}")
+        self.assertNotIn("酸奶", sun_leg, f"周六已喝酸奶，周日不得重复出现酸奶: {adv['best_compact']}")
+        self.assertEqual([b["id"] for b in adv["recommended_shop_buys"]], [1141])
+        self.assertIn("望月55体线", adv["recommended_shop_buys"][0]["reason"])
+
+        # 与不给酸奶对照：先喝酸奶激活望月被动应明显多赚 (>+20 EV 净差，含买药体能差)
+        st_no_pot = lc.clone_state_snapshot(st)
+        st_no_pot["store_items"] = [{"id": 1051, "num": 1, "price": 60}]
+        adv_no_pot = lc.evaluate_weekend_and_shop(st_no_pot, self.strategy)
+        self.assertGreater(adv["best_ev"] - adv_no_pot["best_ev"], 45.0)
+
+        # 2) 同时存在 30 金小药(+10体) 与 100 金酸奶(+60体) 时：周六直接喝酸奶(100金)，不买小药+周日再买酸奶(130金)
+        st_two_pots = lc.clone_state_snapshot(st)
+        st_two_pots["store_items"] = [
+            {"id": 1001, "num": 1, "price": 30},
+            {"id": 1141, "num": 1, "price": 100},
+        ]
+        adv_two = lc.evaluate_weekend_and_shop(st_two_pots, self.strategy)
+        self.assertEqual([b["id"] for b in adv_two["recommended_shop_buys"]], [1141])
+
+        # 3) 0 队友 0 经理的单人加训（且 0% 失败率）：望月被动本就不生效，不应在周六无谓提前买药
+        st_solo = lc.clone_state_snapshot(st)
+        st_solo["weekend_train_cmds"] = [
+            _make_cmd(1, {101: 29, 105: 14}, ps=-4, fail_rate=0),
+            _make_cmd(2, {102: 20, 106: 10}, ps=-5, fail_rate=0),
+            _make_cmd(3, {103: 90, 101: 40}, ps=-6, fail_rate=0, rainbow_count=1),
+            _make_cmd(4, {104: 20, 102: 10}, ps=-4, fail_rate=0),
+            _make_cmd(5, {105: 20, 103: 10}, ps=-5, fail_rate=0),
+            _make_cmd(6, {106: 20, 104: 10}, ps=5, fail_rate=0),
+        ]
+        adv_solo = lc.evaluate_weekend_and_shop(st_solo, self.strategy)
+        if adv_solo["best_act"] == (0, 3):
+            self.assertEqual(adv_solo["recommended_shop_buys"], [], f"单人训不触发望月，不应周六提前买药: {adv_solo['best_compact']}")
+
+        # 4) 克拉丽丝 (1009, Lv1 60体线) 在 ps=56 时同样触发周六先喝酸奶再加训
+        st_cl = lc.clone_state_snapshot(st)
+        st_cl["ps"] = 56
+        st_cl["teammate_char_ids"] = [1030, 1046, 1009, 1013]
+        st_cl["char_talents"] = {
+            1007: {100701: 7},
+            1030: {103001: 7},
+            1046: {104601: 7},
+            1009: {100901: 1},  # Lv1 -> 60体线
+            1013: {101301: 7},
+        }
+        adv_cl = lc.evaluate_weekend_and_shop(st_cl, self.strategy)
+        self.assertEqual(adv_cl["best_act"], (0, 3))
+        self.assertEqual([b["id"] for b in adv_cl["recommended_shop_buys"]], [1141])
+        self.assertIn("克拉丽丝60体线", adv_cl["recommended_shop_buys"][0]["reason"])
+
+        # 5) 末周 R48 单动加训：52体/120金，商店有 30 金精力饮料(+10体) + 60 金属性书(+20)
+        #    先花 30 金买药激活望月(+26 EV) + 买 60 金属性书，远胜省下 30 金干点低倍率训练
+        st_r48 = lc.clone_state_snapshot(st)
+        st_r48["exp_round"] = 48
+        st_r48["round"] = 33
+        st_r48["gold"] = 120
+        st_r48["store_items"] = [
+            {"id": 1001, "num": 1, "price": 30},
+            {"id": 1051, "num": 1, "price": 60},
+        ]
+        adv_r48 = lc.evaluate_weekend_and_shop(st_r48, self.strategy)
+        self.assertEqual(adv_r48["best_act"], (0, 3))
+        buy_ids_r48 = [b["id"] for b in adv_r48["recommended_shop_buys"]]
+        self.assertIn(1001, buy_ids_r48, f"R48 末训应先买 30 金精力饮料激活望月被动: {adv_r48['best_compact']}")
+        self.assertIn(1051, buy_ids_r48)
+
+        # 6) 周日 2★ 百目鬼留训 (ER=35, ps=52)：先喝酸奶计入望月被动抬升，总 EV 显著高于已过线但未增幅的旧估值
+        st_sun = lc.clone_state_snapshot(st)
+        st_sun["exp_round"] = 35
+        st_sun["weekend_day"] = 2
+        st_sun["char_talents"][1013][10132] = 1  # 2★ 百目鬼
+        adv_sun = lc.evaluate_weekend_and_shop(st_sun, self.strategy)
+        st_sun_high = lc.clone_state_snapshot(st_sun)
+        st_sun_high["ps"] = 58  # 已经在望月 55 体线上方，但同场也喝酸奶
+        adv_sun_high = lc.evaluate_weekend_and_shop(st_sun_high, self.strategy)
+        # 两者的 3 号加训都以 >=55 体执行，终局差仅来自 6 点起始体力势差（约 ~6~10 EV），绝不应再差出 26+ EV 望月漏算缺口
+        diff_sun = adv_sun_high["act_ev_map"][(0, 3)]["total_ev"] - adv_sun["act_ev_map"][(0, 3)]["total_ev"]
+        self.assertLess(
+            diff_sun,
+            15.0,
+            f"周日 52 体先喝酸奶应已计入望月被动抬升，与 58 体差应仅剩少量体力势差而非 26+ 断档: diff={diff_sun:.1f}",
         )
 
 

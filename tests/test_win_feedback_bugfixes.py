@@ -959,7 +959,8 @@ class TestReportedBugfixes(unittest.TestCase):
         # 模拟外部修改 hud_config.json 触发 set_hud_config 热同步（不应抛 AttributeError）
         hud.set_hud_config({"diegetic_mode": True, "recommendations": {"note": True}})
         self.assertGreaterEqual(len(hud.headers), 2)
-        self.assertIn("跟拍就绪", hud.headers[-1])
+        self.assertEqual(hud._last_note_scan_badge, "跟拍就绪")
+        self.assertIn("测试球员", hud.headers[-1])
         self.assertIn("已收录12张", hud.markups[-1])
 
     def test_issue14_screen_capture_win32_64bit_handles_safe_and_fallback(self):
@@ -1357,6 +1358,237 @@ class TestReportedBugfixes(unittest.TestCase):
         self.assertEqual(hud.root._x, (1920 - 280) // 2)
         self.assertGreater(hud.root._y, 70, "训练置顶浮窗顶边应明显低于顶部金币状态栏")
         self.assertLess(hud.root._y, 130, "训练置顶浮窗不应下移过多遮挡主画面")
+
+    def test_hold_to_drag_state_machine_and_center_snap(self):
+        """回归：140ms 静默零闪屏、520ms 先慢后快蓄力解锁、未满松手平滑退条回缩、解锁微弹、中线磁吸与松手绿闪。"""
+        from hud_controller_base import HoldToDragController
+
+        clock = [10.0]
+        ctrl = HoldToDragController(now_fn=lambda: clock[0])
+
+        # 1. 普通短点（<=140ms）松手：零进度、直接归 idle 不闪条
+        ctrl.begin_press(500, 100, 400, 80)
+        self.assertTrue(ctrl.is_arming())
+        clock[0] = 10.12  # 静默期内进度恒为 0
+        self.assertEqual(ctrl.get_visual_state()["progress"], 0.0)
+        self.assertFalse(ctrl.finish_release())
+        self.assertEqual(ctrl.phase, "idle")
+
+        # 2. 半蓄力（300ms）松手：先慢后快蓄力中，松手进入平滑退条回缩（receding）而非瞬间闪灭
+        clock[0] = 12.0
+        ctrl.begin_press(500, 100, 400, 80)
+        clock[0] = 12.30  # 超静默 160ms，尚未满 520ms
+        mid_prog = ctrl.get_visual_state()["progress"]
+        self.assertGreater(mid_prog, 0.05)
+        self.assertLess(mid_prog, 0.40)  # ease-in 起步克制不猛冲
+        self.assertFalse(ctrl.finish_release())
+        self.assertEqual(ctrl.phase, "receding")
+        clock[0] = 12.39  # 退条中段应平滑缩小
+        rec_prog = ctrl.get_visual_state()["progress"]
+        self.assertGreater(rec_prog, 0.0)
+        self.assertLess(rec_prog, mid_prog)
+        clock[0] = 12.50  # 180ms 退条完成回 idle
+        self.assertEqual(ctrl.tick(), "recede_done")
+        self.assertEqual(ctrl.phase, "idle")
+
+        # 3. 蓄力中途移动超过容差（8px）立即取消
+        clock[0] = 15.0
+        ctrl.begin_press(500, 100, 400, 80)
+        clock[0] = 15.10
+        self.assertEqual(ctrl.update_pointer(520, 100), "cancelled")
+        self.assertEqual(ctrl.phase, "idle")
+
+        # 4. 完整长按 520ms 解锁 + 上浮微弹 + 中线磁吸 + 松手绿闪落锁
+        clock[0] = 20.0
+        ctrl.begin_press(500, 100, 400, 80)
+        clock[0] = 20.53
+        self.assertEqual(ctrl.tick(), "just_unlocked")
+        self.assertTrue(ctrl.is_unlocked())
+        clock[0] = 20.61  # 解锁后 80ms 处于上浮轻弹期
+        self.assertLess(ctrl.get_visual_state()["unlock_pop_dy"], 0)
+
+        # 1920x1080 下宽度 280 的中线位置 x = (1920 - 280) // 2 = 820；移到 826（偏 6px <= 12px）应磁吸到 820
+        nx, ny, snapped = ctrl.compute_drag_pos(
+            500 + (826 - 400),
+            100 + (150 - 80),
+            (0, 0, 1920, 1080),
+            280,
+            32,
+        )
+        self.assertTrue(snapped)
+        self.assertEqual(nx, 820)
+        self.assertEqual(ny, 150)
+
+        # 移远离开中线应解除磁吸
+        nx2, _ny2, snapped2 = ctrl.compute_drag_pos(
+            500 + (600 - 400),
+            100 + (150 - 80),
+            (0, 0, 1920, 1080),
+            280,
+            32,
+        )
+        self.assertFalse(snapped2)
+        self.assertEqual(nx2, 600)
+
+        # 松手返回 True（触发持久化）并切入 saved_flash，超时后回归 idle
+        self.assertTrue(ctrl.finish_release())
+        self.assertEqual(ctrl.phase, "saved_flash")
+        self.assertGreater(ctrl.get_visual_state()["flash_alpha"], 0.5)
+        clock[0] = 21.10
+        self.assertEqual(ctrl.tick(), "flash_done")
+        self.assertEqual(ctrl.phase, "idle")
+
+    def test_hud_positions_normalization_resolution_scaling_and_reset(self):
+        """回归：hud_positions 白名单规范化、跨分辨率等比还原与 reset_position 清空持久化。"""
+        import coach_catalogs as cc
+        import hud_badges as hb
+        import win_floating_hud as wfh
+
+        norm_cfg = cc._normalize_hud_config_dict({
+            "hud_positions": {
+                "top_bar_slot": {"rx": 0.25, "ry": 0.15},
+                "initactor": {"rx": 1.5, "ry": -0.3},  # 越界应自动钳位
+                "unknown_slot": {"rx": 0.5, "ry": 0.5},  # 非白名单丢弃
+                "compact_card": {"rx": "bad", "ry": 0.2},  # 非法值丢弃
+            }
+        })
+        hp = norm_cfg["hud_positions"]
+        self.assertIn("top_bar_slot", hp)
+        self.assertEqual(hp["top_bar_slot"], {"rx": 0.25, "ry": 0.15})
+        self.assertEqual(hp["initactor"], {"rx": 0.98, "ry": 0.005})
+        self.assertNotIn("unknown_slot", hp)
+        self.assertNotIn("compact_card", hp)
+
+        # 构造轻量 HUD 验证 1080p 保存 -> 2560x1440 等比还原 -> reset_position 清空
+        class _DummyTkRoot:
+            def __init__(self, reqw=280, reqh=32):
+                self._reqw = reqw
+                self._reqh = reqh
+                self._x = 0
+                self._y = 0
+
+            def update_idletasks(self):
+                pass
+
+            def winfo_reqwidth(self):
+                return self._reqw
+
+            def winfo_reqheight(self):
+                return self._reqh
+
+            def winfo_x(self):
+                return self._x
+
+            def winfo_y(self):
+                return self._y
+
+            def geometry(self, spec):
+                if spec.startswith("+"):
+                    parts = spec[1:].split("+")
+                    self._x = int(parts[0])
+                    self._y = int(parts[1])
+
+        class _DummyBadgePool:
+            def hide_all(self):
+                pass
+
+            def get_hwnds(self):
+                return set()
+
+            def apply_specs(self, _specs, _rect):
+                pass
+
+            def ensure_topmost(self):
+                pass
+
+        persisted_log = []
+        hud = object.__new__(wfh.WindowsFloatingHUD)
+        hud._closing = False
+        hud.drag_active = False
+        hud.user_enabled = True
+        hud.diegetic_mode = True
+        hud.follow_game_focus = False
+        hud._scene_hidden = False
+        hud._scene_suppressed_by_config = False
+        hud._in_scene_refresh = False
+        hud._pending_hide_job = None
+        hud._last_state = None
+        hud._is_shown = True
+        hud.collapsed = False
+        hud._header_hwnd = 0
+        hud._body_hwnd = 0
+        hud._cached_game_hwnd = 0
+        hud.last_game_rect = None
+        hud.hud_config = {"diegetic_mode": True, "hud_positions": {}}
+        hud.anchors = hb.load_ui_anchor_coords(coords_file="__nonexistent_coords__.json")
+        hud._top_slot_custom_offset = None
+        hud._trough_custom_offset = None
+        hud.custom_offset = None
+        hud.manual_pos = None
+        hud._active_badge_specs = []
+        hud.badge_pool = _DummyBadgePool()
+        hud._sync_live_scan_overlay = lambda *_a, **_kw: None
+        hud._set_windows_visible = lambda *_a, **_kw: None
+        hud._sync_body_geometry = lambda *_a, **_kw: None
+        hud.on_positions_changed_cb = lambda pos: persisted_log.append(dict(pos))
+        hud._active_view_mode = "ycjm02"
+        hud.root = _DummyTkRoot(reqw=280, reqh=32)
+
+        # 在 1920x1080 将训练顶栏拖到左上区域 (x=340, y=146 -> 中心 rx=0.25, ry=0.15)
+        rel = hud._save_slot_position("top_bar_slot", 340, 146, (0, 0, 1920, 1080), 280, 32)
+        self.assertIsNotNone(rel)
+        self.assertAlmostEqual(rel["rx"], 0.25, places=3)
+        self.assertAlmostEqual(rel["ry"], 0.15, places=3)
+        self.assertEqual(len(persisted_log), 1)
+
+        # 切换到 2560x1440 分辨率应按相对比例精准还原 (cx=640 -> x=500, cy=216 -> y=200)
+        with patch.object(wfh, "IS_WINDOWS", True), \
+             patch.object(wfh, "win32_find_game_hwnd", return_value=12345), \
+             patch.object(wfh, "win32_query_game_rect", return_value=(0, 0, 2560, 1440)):
+            hud.sync_position_and_raise(force=True)
+        self.assertEqual(hud.root._x, 500)
+        self.assertEqual(hud.root._y, 200)
+
+        # 复位后清空持久化并回到 2560x1440 默认水平居中
+        with patch.object(wfh, "IS_WINDOWS", True), \
+             patch.object(wfh, "win32_find_game_hwnd", return_value=12345), \
+             patch.object(wfh, "win32_query_game_rect", return_value=(0, 0, 2560, 1440)):
+            hud.reset_position()
+        self.assertEqual(hud.hud_config["hud_positions"], {})
+        self.assertEqual(persisted_log[-1], {})
+        self.assertEqual(hud.root._x, (2560 - 280) // 2)
+
+    def test_hud_right_click_no_longer_toggles_diegetic_style(self):
+        """回归：风格切换收归控制台，浮窗右键不再误触切换贴身/紧凑模式；仅紧凑模式右键折叠。"""
+        import win_floating_hud as wfh
+
+        hud = object.__new__(wfh.WindowsFloatingHUD)
+        hud.diegetic_mode = True
+        hud._active_view_mode = "ycjm02"
+        hud.collapsed = False
+        apply_calls = []
+        hud._apply_current_markup = lambda *_a, **_kw: apply_calls.append(1)
+
+        # 贴身模式右键：绝不切换 diegetic_mode，也不折叠
+        hud._on_header_right_click(None)
+        self.assertTrue(hud.diegetic_mode)
+        self.assertFalse(hud.collapsed)
+        self.assertEqual(len(apply_calls), 0)
+
+        # 选人卡片右键：不折叠、不切风格
+        hud._active_view_mode = "initactor"
+        hud._on_header_right_click(None)
+        self.assertTrue(hud.diegetic_mode)
+        self.assertFalse(hud.collapsed)
+        self.assertEqual(len(apply_calls), 0)
+
+        # 紧凑卡片模式右键：仅折叠/展开正文，不切风格
+        hud.diegetic_mode = False
+        hud._active_view_mode = "ycjm02"
+        hud._on_header_right_click(None)
+        self.assertFalse(hud.diegetic_mode)
+        self.assertTrue(hud.collapsed)
+        self.assertEqual(len(apply_calls), 1)
 
 
 if __name__ == "__main__":
