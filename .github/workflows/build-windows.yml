@@ -123,15 +123,24 @@ jobs:
             }
           }
 
-          # 读取 runtime_version 与 tag 注释作为更新日志
+          # 读取 runtime_version 与更新日志（单一真值优先：config/app_meta.json.release_notes -> annotated tag -> 最新 commit）
           $rtVer = "rt1"
+          $metaNotes = ""
           if (Test-Path "config/app_meta.json") {
-            $metaObj = Get-Content "config/app_meta.json" -Raw | ConvertFrom-Json
+            $metaObj = Get-Content "config/app_meta.json" -Raw -Encoding UTF8 | ConvertFrom-Json
             if ($metaObj.runtime_version) { $rtVer = $metaObj.runtime_version }
+            if ($metaObj.release_notes) {
+              $metaVer = if ($metaObj.version) { "$($metaObj.version)".Trim() } else { "" }
+              if ((-not $metaVer) -or ($metaVer -eq $ver)) {
+                $metaNotes = "$($metaObj.release_notes)".Trim()
+              }
+            }
           }
           $notesFile = "dist/release_notes.txt"
-          if ("${{ github.ref_type }}" -eq "tag") {
-            $tagNotes = (git tag -l --format="%(contents)" "${{ github.ref_name }}" | Out-String).Trim()
+          if ($metaNotes) {
+            Set-Content -Path $notesFile -Value $metaNotes -Encoding UTF8
+          } elseif ("${{ github.ref_type }}" -eq "tag") {
+            $tagNotes = (git for-each-ref --format="%(contents)" "refs/tags/${{ github.ref_name }}" | Out-String).Trim()
             if ($tagNotes) {
               Set-Content -Path $notesFile -Value $tagNotes -Encoding UTF8
             }
