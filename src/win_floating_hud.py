@@ -828,30 +828,45 @@ class WindowsFloatingHUD(HUDControllerBase):
                     target_x = max(0, gx + cust_off[0])
                     target_y = max(0, gy + cust_off[1])
                 elif use_bot:
-                    tr_cfg = self.anchors.get("bottom_trough", {"rx": 0.530, "ry": 0.915})
-                    cx = int(gx + gw * float(tr_cfg.get("rx", 0.530)))
+                    tr_cfg = self.anchors.get("bottom_trough", {"rx": 0.500, "ry": 0.915})
+                    cx = int(gx + gw * float(tr_cfg.get("rx", 0.500)))
                     cy = int(gy + gh * float(tr_cfg.get("ry", 0.915)))
-                    target_x = max(gx + 8, min(gx + gw - hud_w - 8, cx - hud_w // 2))
+                    min_x = gx + 8
+                    max_x = max(min_x, gx + gw - hud_w - 8)
+                    target_x = max(min_x, min(max_x, cx - hud_w // 2))
                     target_y = max(gy + 4, min(gy + gh - hud_h - 4, cy - hud_h // 2))
                 else:
-                    ts_cfg = self.anchors.get("top_bar_slot", {"rx": 0.665, "ry": 0.042})
-                    cx = int(gx + gw * float(ts_cfg.get("rx", 0.665)))
-                    cy = int(gy + gh * float(ts_cfg.get("ry", 0.042)))
-                    min_x = int(gx + gw * 0.560)
-                    max_x = max(min_x, int(gx + gw * 0.800) - hud_w)
+                    ts_cfg = self.anchors.get("top_bar_slot", {"rx": 0.500, "ry": 0.095})
+                    cx = int(gx + gw * float(ts_cfg.get("rx", 0.500)))
+                    cy = int(gy + gh * float(ts_cfg.get("ry", 0.095)))
+                    min_x = gx + 8
+                    max_x = max(min_x, gx + gw - hud_w - 8)
                     target_x = max(min_x, min(max_x, cx - hud_w // 2))
                     target_y = max(gy + 4, min(gy + gh - hud_h - 4, cy - hud_h // 2))
             else:
-                margin_r, margin_t = self.custom_offset if self.custom_offset is not None else (14, 12)
-                target_x = max(0, gx + gw - hud_w - margin_r)
-                target_y = max(0, gy + margin_t)
+                if self.custom_offset is not None:
+                    margin_r, margin_t = self.custom_offset
+                    target_x = max(0, gx + gw - hud_w - margin_r)
+                    target_y = max(0, gy + margin_t)
+                elif self._active_view_mode == "initactor":
+                    min_x = gx + 8
+                    max_x = max(min_x, gx + gw - hud_w - 8)
+                    target_x = max(min_x, min(max_x, gx + (gw - hud_w) // 2))
+                    target_y = max(0, gy + 12)
+                else:
+                    margin_r, margin_t = (14, 12)
+                    target_x = max(0, gx + gw - hud_w - margin_r)
+                    target_y = max(0, gy + margin_t)
             if force or abs(self.root.winfo_x() - target_x) > 3 or abs(self.root.winfo_y() - target_y) > 3:
                 self.root.geometry(f"+{target_x}+{target_y}")
                 moved = True
         elif force and self.manual_pos is None:
             sw = self.root.winfo_screenwidth()
-            target_x = max(0, sw - hud_w - 30)
-            target_y = 40
+            if self._active_view_mode == "initactor" or native_slot:
+                target_x = max(0, (sw - hud_w) // 2)
+            else:
+                target_x = max(0, sw - hud_w - 30)
+            target_y = 96 if native_slot else 40
             self.root.geometry(f"+{target_x}+{target_y}")
             moved = True
 
