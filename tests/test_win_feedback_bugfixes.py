@@ -1256,6 +1256,108 @@ class TestReportedBugfixes(unittest.TestCase):
         self.assertGreater(rect[2], 100)
         self.assertGreater(rect[3], 100)
 
+    def test_hud_default_positions_initactor_centered_and_training_shifted_down(self):
+        """回归：选人阶段弹窗默认水平居中；进入训练后置顶浮窗默认水平居中且竖直下移避开顶部金币栏。"""
+        import hud_badges as hb
+        import win_floating_hud as wfh
+
+        class _DummyTkRoot:
+            def __init__(self, reqw=360, reqh=32):
+                self._reqw = reqw
+                self._reqh = reqh
+                self._x = 0
+                self._y = 0
+                self.geoms = []
+
+            def update_idletasks(self):
+                pass
+
+            def winfo_reqwidth(self):
+                return self._reqw
+
+            def winfo_reqheight(self):
+                return self._reqh
+
+            def winfo_x(self):
+                return self._x
+
+            def winfo_y(self):
+                return self._y
+
+            def geometry(self, spec):
+                self.geoms.append(spec)
+                if spec.startswith("+"):
+                    parts = spec[1:].split("+")
+                    self._x = int(parts[0])
+                    self._y = int(parts[1])
+
+        class _DummyBadgePool:
+            def hide_all(self):
+                pass
+
+            def get_hwnds(self):
+                return set()
+
+            def apply_specs(self, _specs, _rect):
+                pass
+
+            def ensure_topmost(self):
+                pass
+
+        # 1. 验证默认锚点配置
+        top_slot = hb.DEFAULT_HUD_ANCHORS["top_bar_slot"]
+        self.assertAlmostEqual(top_slot["rx"], 0.500, places=3)
+        self.assertGreaterEqual(top_slot["ry"], 0.085)
+
+        hud = object.__new__(wfh.WindowsFloatingHUD)
+        hud._closing = False
+        hud.drag_active = False
+        hud.user_enabled = True
+        hud.diegetic_mode = True
+        hud.follow_game_focus = False
+        hud._scene_hidden = False
+        hud._scene_suppressed_by_config = False
+        hud._in_scene_refresh = False
+        hud._pending_hide_job = None
+        hud._last_state = None
+        hud._is_shown = True
+        hud.collapsed = False
+        hud._header_hwnd = 0
+        hud._body_hwnd = 0
+        hud._cached_game_hwnd = 0
+        hud.last_game_rect = None
+        hud.anchors = hb.load_ui_anchor_coords(coords_file="__nonexistent_coords__.json")
+        hud._top_slot_custom_offset = None
+        hud._trough_custom_offset = None
+        hud.custom_offset = None
+        hud.manual_pos = None
+        hud._active_badge_specs = []
+        hud.badge_pool = _DummyBadgePool()
+        hud._sync_live_scan_overlay = lambda *_a, **_kw: None
+        hud._set_windows_visible = lambda *_a, **_kw: None
+        hud._sync_body_geometry = lambda *_a, **_kw: None
+
+        # 2. 选人阶段 (initactor)：1920x1080 下宽度 400 的弹窗应默认水平居中 x = (1920 - 400) // 2 = 760
+        hud._active_view_mode = "initactor"
+        hud.root = _DummyTkRoot(reqw=400, reqh=32)
+        with patch.object(wfh, "IS_WINDOWS", True), \
+             patch.object(wfh, "win32_find_game_hwnd", return_value=12345), \
+             patch.object(wfh, "win32_query_game_rect", return_value=(0, 0, 1920, 1080)):
+            hud.sync_position_and_raise(force=True)
+        self.assertEqual(hud.root._x, (1920 - 400) // 2)
+        self.assertEqual(hud.root._y, 12)
+
+        # 3. 进入训练后 (ycjm02)：1920x1080 下宽度 280、高 32 的置顶浮窗应默认水平居中且竖直下移避开顶部金币栏（顶边 > 70px）
+        hud._active_view_mode = "ycjm02"
+        hud.root = _DummyTkRoot(reqw=280, reqh=32)
+        with patch.object(wfh, "IS_WINDOWS", True), \
+             patch.object(wfh, "win32_find_game_hwnd", return_value=12345), \
+             patch.object(wfh, "win32_query_game_rect", return_value=(0, 0, 1920, 1080)):
+            hud.sync_position_and_raise(force=True)
+        self.assertEqual(hud.root._x, (1920 - 280) // 2)
+        self.assertGreater(hud.root._y, 70, "训练置顶浮窗顶边应明显低于顶部金币状态栏")
+        self.assertLess(hud.root._y, 130, "训练置顶浮窗不应下移过多遮挡主画面")
+
 
 if __name__ == "__main__":
     unittest.main()

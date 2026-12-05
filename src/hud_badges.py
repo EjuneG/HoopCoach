@@ -281,8 +281,8 @@ DEFAULT_HUD_ANCHORS = {
         },
         "stats_bar": {"rx": 0.500, "ry": 0.858},
     },
-    "top_bar_slot": {"rx": 0.665, "ry": 0.042},
-    "bottom_trough": {"rx": 0.530, "ry": 0.915},
+    "top_bar_slot": {"rx": 0.500, "ry": 0.095},
+    "bottom_trough": {"rx": 0.500, "ry": 0.915},
 }
 
 # 向后兼容别名

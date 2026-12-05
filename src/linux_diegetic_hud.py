@@ -1713,18 +1713,20 @@ class FloatingHUD(HUDControllerBase):
                             target_x = max(0, gx + dx)
                             target_y = max(30, gy + dy)
                         elif use_bot:
-                            tr_cfg = self.anchors.get("bottom_trough", {"rx": 0.530, "ry": 0.915})
-                            cx = int(gx + gw * float(tr_cfg.get("rx", 0.530)))
+                            tr_cfg = self.anchors.get("bottom_trough", {"rx": 0.500, "ry": 0.915})
+                            cx = int(gx + gw * float(tr_cfg.get("rx", 0.500)))
                             cy = int(gy + gh * float(tr_cfg.get("ry", 0.915)))
-                            target_x = max(gx + 8, min(gx + gw - hud_w - 8, cx - hud_w // 2))
+                            min_x = gx + 8
+                            max_x = max(min_x, gx + gw - hud_w - 8)
+                            target_x = max(min_x, min(max_x, cx - hud_w // 2))
                             target_y = max(34, min(gy + gh - hud_h - 4, cy - hud_h // 2))
                         else:
-                            # 嵌入顶部纯白状态栏『¥ 120』与右侧『3x』之间的天然空槽 (rx=0.665, ry=0.042)
-                            ts_cfg = self.anchors.get("top_bar_slot", {"rx": 0.665, "ry": 0.042})
-                            cx = int(gx + gw * float(ts_cfg.get("rx", 0.665)))
-                            cy = int(gy + gh * float(ts_cfg.get("ry", 0.042)))
-                            min_x = int(gx + gw * 0.582)
-                            max_x = max(min_x, int(gx + gw * 0.748) - hud_w)
+                            # 训练置顶浮窗：默认水平居中并下移至顶部状态栏下方，避免遮挡金币信息 (rx=0.500, ry=0.095)
+                            ts_cfg = self.anchors.get("top_bar_slot", {"rx": 0.500, "ry": 0.095})
+                            cx = int(gx + gw * float(ts_cfg.get("rx", 0.500)))
+                            cy = int(gy + gh * float(ts_cfg.get("ry", 0.095)))
+                            min_x = gx + 8
+                            max_x = max(min_x, gx + gw - hud_w - 8)
                             target_x = max(min_x, min(max_x, cx - hud_w // 2))
                             target_y = max(30, min(gy + gh - hud_h - 4, cy - hud_h // 2))
                     else:
@@ -1732,6 +1734,11 @@ class FloatingHUD(HUDControllerBase):
                             dx, dy = self.custom_offset
                             target_x = max(0, gx + dx)
                             target_y = max(38, gy + dy)
+                        elif self._active_view_mode == "initactor":
+                            min_x = gx + 8
+                            max_x = max(min_x, gx + gw - hud_w - 8)
+                            target_x = max(min_x, min(max_x, gx + (gw - hud_w) // 2))
+                            target_y = max(38, gy + 10)
                         else:
                             margin_r, margin_t = 14, 10
                             target_x = max(0, gx + gw - hud_w - margin_r)
