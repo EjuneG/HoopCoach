@@ -1,14 +1,11 @@
 {
   "diegetic_mode": true,
   "skill_mode": "score",
-  "note_scan_min_rank": 6,
   "auto_check_updates": true,
   "show_changelog_after_update": true,
   "last_seen_changelog_version": "",
   "strategy_name": "training_flow",
   "follow_game_focus": true,
-  "minimize_to_tray": true,
-  "hud_positions": {},
   "recommendations": {
     "train": true,
     "story": true,

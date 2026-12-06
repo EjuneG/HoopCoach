@@ -3210,7 +3210,7 @@ def _scan_real_note_detail_popup(
     if score is None:
         return None
 
-    # 3. 顶部左侧角色半身立绘（头顶发色 + 球衣领口色）
+    # 3. 顶部左侧角色半身立绘（头顶发色 + 球衣领口色）+ 右上评分上方角色名 OCR 优先裁决
     pt_x0 = max(0, int(round(cx - 210.0 * sx)))
     pt_x1 = min(w, int(round(cx - 55.0 * sx)))
     pt_y0 = max(0, int(round(162.0 * sy)))
@@ -3225,6 +3225,17 @@ def _scan_real_note_detail_popup(
         min_gap=REAL_HIST_MATCH_MIN_GAP,
         mask_tl_badge=False,
     )
+    name_match = None
+    if ocr_engine is not None:
+        # 实机详情弹窗角色名位于「评分: XXX」(y=230..290) 正上方，左起 cx+20 兼容 4 字长名且避开右上锁图标
+        name_crop = norm.crop((
+            max(0, int(round(cx + 20.0 * sx))),
+            max(0, int(round(175.0 * sy))),
+            min(w, int(round(cx + 255.0 * sx))),
+            min(h, int(round(245.0 * sy))),
+        ))
+        name_match = _recognize_trans_popup_actor_name(name_crop, ocr_engine, avatar_matcher.chars_by_id)
+    av_match = _resolve_popup_actor_match(av_match, name_match)
     if not av_match:
         return None
 
@@ -3750,30 +3761,181 @@ def _extract_score_from_crop(
 
 
 def _match_actor_by_name_text(text: str, chars_by_id: dict[int, dict]) -> Optional[dict]:
-    """根据弹窗右上角色白字 OCR 精确匹配全服角色表（用于与立绘直方图交叉校验或救场）。"""
+    """
+    根据弹窗右上角色白字 OCR 精确匹配全服角色表（用于与立绘直方图交叉校验或作为主证）。
+    同时覆盖 `short_name`、`show_name`、`aliases` 与兼容字段 `name`，并区分 `exact` 精确命中与 `sub` 子串命中：
+    - 单字文本仅允许 `exact` 命中，禁止走 `sub` 防止未实装单字名（如 `1043 林`）与多字角色（如 `1039 林原`）误撞；
+    - 当已实装角色与未实装角色同时命中时，优先保留已实装角色避免内鬼挤成多候选。
+    """
     clean = re.sub(r"[\s·•・\.\-_]+", "", str(text or "")).strip()
-    if len(clean) < 2 or not chars_by_id:
+    if not clean or not chars_by_id:
         return None
-    exact_hits: list[tuple[int, str]] = []
-    sub_hits: list[tuple[int, str]] = []
+    exact_hits: list[tuple[int, str, bool]] = []
+    sub_hits: list[tuple[int, str, bool]] = []
     for aid, info in chars_by_id.items():
+        if not isinstance(info, dict):
+            continue
         short_n = str(info.get("short_name") or "").strip()
-        full_n = str(info.get("name") or "").strip()
-        for nm in (short_n, full_n):
-            if not nm or len(nm) < 2:
+        show_n = str(info.get("show_name") or "").strip()
+        legacy_n = str(info.get("name") or "").strip()
+        aliases = info.get("aliases")
+        cand_names: list[str] = [short_n, show_n, legacy_n]
+        if isinstance(aliases, (list, tuple)):
+            cand_names.extend(str(a or "").strip() for a in aliases)
+        display_name = short_n or show_n or legacy_n or str(aid)
+        is_released = info.get("released") is not False
+
+        matched_exact = False
+        matched_sub = False
+        seen_clean: set[str] = set()
+        for nm in cand_names:
+            if not nm:
                 continue
             nm_clean = re.sub(r"[\s·•・\.\-_]+", "", nm)
+            if not nm_clean or nm_clean in seen_clean:
+                continue
+            seen_clean.add(nm_clean)
             if clean == nm_clean:
-                exact_hits.append((int(aid), short_n or full_n))
+                matched_exact = True
                 break
-            if len(nm_clean) >= 2 and (nm_clean in clean or clean in nm_clean):
-                sub_hits.append((int(aid), short_n or full_n))
-                break
-    picked = exact_hits if exact_hits else (sub_hits if len(sub_hits) == 1 else [])
-    if len(picked) == 1:
-        aid, aname = picked[0]
-        return {"actor_id": aid, "actor_name": aname, "confidence": 0.95, "template_source": "ocr_name"}
+            if len(clean) >= 2 and len(nm_clean) >= 2 and (nm_clean in clean or clean in nm_clean):
+                matched_sub = True
+        if matched_exact:
+            exact_hits.append((int(aid), display_name, is_released))
+        elif matched_sub:
+            sub_hits.append((int(aid), display_name, is_released))
+
+    def _narrow_unique(hits: list[tuple[int, str, bool]]) -> Optional[tuple[int, str]]:
+        if len(hits) == 1:
+            return hits[0][0], hits[0][1]
+        if len(hits) > 1:
+            rel_only = [h for h in hits if h[2]]
+            if len(rel_only) == 1:
+                return rel_only[0][0], rel_only[0][1]
+        return None
+
+    exact_pick = _narrow_unique(exact_hits)
+    if exact_pick is not None:
+        aid, aname = exact_pick
+        return {
+            "actor_id": aid,
+            "actor_name": aname,
+            "confidence": 0.95,
+            "template_source": "ocr_name",
+            "match_kind": "exact",
+        }
+    sub_pick = _narrow_unique(sub_hits)
+    if sub_pick is not None:
+        aid, aname = sub_pick
+        return {
+            "actor_id": aid,
+            "actor_name": aname,
+            "confidence": 0.92,
+            "template_source": "ocr_name",
+            "match_kind": "sub",
+        }
     return None
+
+
+def _recognize_trans_popup_actor_name(
+    name_crop,
+    ocr_engine: Optional[LocalOcrEngine],
+    chars_by_id: dict[int, dict],
+) -> Optional[dict]:
+    """
+    识别单卡传承结果弹窗右上白字角色名：
+    - 兼容 `text` 为空时回退拼接 `lines`；
+    - 若原裁片在彩卡高亮光束背景下首次未命中，自动追加 1 次 2× 放大对比度增强重试。
+    """
+    if ocr_engine is None or name_crop is None or not chars_by_id:
+        return None
+
+    def _run_once(crop_im) -> Optional[dict]:
+        try:
+            nres = ocr_engine.recognize_text(crop_im)
+        except Exception:
+            return None
+        if not isinstance(nres, dict):
+            return None
+        txt = str(nres.get("text") or "").strip()
+        if not txt and nres.get("lines"):
+            txt = " ".join(str(x) for x in nres["lines"] if str(x or "").strip())
+        matched = _match_actor_by_name_text(txt, chars_by_id)
+        if matched is None:
+            return None
+        raw_conf = nres.get("confidence")
+        if raw_conf is not None:
+            try:
+                f_conf = float(raw_conf)
+                if f_conf > 0.0:
+                    matched["ocr_confidence"] = f_conf
+            except (TypeError, ValueError):
+                pass
+        return matched
+
+    first = _run_once(name_crop)
+    if first is not None:
+        return first
+
+    # 首次未命中时做一次轻量 2× 放大 + 纯 PIL.Image 线性对比度拉伸重试，提升彩卡亮底白字检出率（零新增子模块依赖）
+    if Image is not None and hasattr(name_crop, "size") and hasattr(name_crop, "resize"):
+        try:
+            cw, ch = name_crop.size
+            if cw >= 20 and ch >= 12:
+                resample = getattr(getattr(Image, "Resampling", Image), "BICUBIC", 3)
+                up = name_crop.resize((cw * 2, ch * 2), resample).convert("RGB")
+                extrema = up.getextrema()
+                if extrema and len(extrema) == 3:
+                    luts: list[int] = []
+                    for lo, hi in extrema:
+                        span = max(1, int(hi) - int(lo))
+                        if span < 245:
+                            luts.extend(
+                                max(0, min(255, int(round((v - lo) * 255.0 / span))))
+                                for v in range(256)
+                            )
+                        else:
+                            luts.extend(range(256))
+                    up = up.point(luts)
+                return _run_once(up)
+        except Exception:
+            return None
+    return None
+
+
+def _resolve_popup_actor_match(
+    av_match: Optional[dict],
+    name_match: Optional[dict],
+) -> Optional[dict]:
+    """
+    合并居中大弹窗（单卡传承结果弹窗 / 笔记详情弹窗）的「立绘直方图」与「右上角色名 OCR」裁决：
+    - 精确命中全服角色名（exact）时无条件优先采信角色名，杜绝 HSV 直方图近邻（毒岛/清水 vs 野上等）反压；
+    - 仅当角色名为模糊子串命中且 OCR 显式给出极低置信度(<0.60)，同时立绘直方图压倒性胜出(>=0.88 且 gap>=0.08)时才保留直方图；
+    - 无 OCR 或未命中时平滑回退立绘直方图。
+    """
+    if av_match is None:
+        return name_match
+    if name_match is None:
+        return av_match
+    if av_match.get("actor_id") == name_match.get("actor_id"):
+        merged = dict(av_match)
+        merged["confidence"] = max(
+            float(av_match.get("confidence") or 0.0),
+            float(name_match.get("confidence") or 0.95),
+        )
+        return merged
+    n_kind = str(name_match.get("match_kind") or "exact")
+    n_ocr_conf = name_match.get("ocr_confidence")
+    av_conf = float(av_match.get("confidence") or 0.0)
+    av_gap = float(av_match.get("gap") or 0.0)
+    keep_hist = (
+        n_kind != "exact"
+        and n_ocr_conf is not None
+        and float(n_ocr_conf) < 0.60
+        and av_conf >= 0.88
+        and av_gap >= 0.08
+    )
+    return av_match if keep_hist else name_match
 
 
 def _read_two_stat_rows_ocr(
@@ -4101,14 +4263,8 @@ def _scan_real_note_trans_single_popup(
             min(w, int(round(cx + 225.0 * sx))),
             min(h, int(round(420.0 * sy))),
         ))
-        nres = ocr_engine.recognize_text(name_crop)
-        name_match = _match_actor_by_name_text(str(nres.get("text") or ""), avatar_matcher.chars_by_id)
-    if av_match is None and name_match is not None:
-        av_match = name_match
-    elif av_match is not None and name_match is not None and av_match["actor_id"] != name_match["actor_id"]:
-        # 立绘低置信而 OCR 精确命中唯一角色短名时，优先信角色名
-        if float(av_match.get("confidence") or 0.0) < 0.72:
-            av_match = name_match
+        name_match = _recognize_trans_popup_actor_name(name_crop, ocr_engine, avatar_matcher.chars_by_id)
+    av_match = _resolve_popup_actor_match(av_match, name_match)
     if not av_match:
         return None
 

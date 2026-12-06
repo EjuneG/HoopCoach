@@ -56,6 +56,10 @@ class TestHudDesignTokensAndSpecs(unittest.TestCase):
     def test_extract_active_char_id_and_specs_carry_char_id(self) -> None:
         self.assertEqual(hud_badges.extract_active_char_id({"main_char_id": 1002}), 1002)
         self.assertEqual(hud_badges.extract_active_char_id({"pre_edu_char_id": "1046"}), 1046)
+        self.assertEqual(
+            hud_badges.extract_active_char_id({"main_char_id": 1007, "pre_edu_char_id": 1030}),
+            1030,
+        )
         self.assertIsNone(hud_badges.extract_active_char_id({"main_char_id": 0}))
         self.assertIsNone(hud_badges.extract_active_char_id(None))
 
@@ -900,6 +904,281 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
         shop_pill_buy = next(sp for sp in w_specs_buy if sp.get("left") == "商店")
         self.assertIn("4号体能设施书I", shop_pill_buy["right"])
         self.assertEqual(shop_pill_buy["style"], "shop")
+
+    def test_weekend_train_anchor_and_bidirectional_back_guard_issue21(self):
+        """回归 Issue #21：周末主界面加训角标锚定右中 sat_train_btn，大地图与加训页均具双向退回防呆。"""
+        import live_coach as lc
+
+        st = lc.make_initial_state()
+        st["round_type"] = 2
+        st["exp_round"] = 35
+        st["weekend_day"] = 2
+        st["weekend_train"] = True
+        st["ps"] = 85
+        st["gold"] = 180
+
+        train_item_1 = {
+            "idx": 1,
+            "name": "投射",
+            "prop_id": 101,
+            "score": 280.4,
+            "route_ev": 280.4,
+            "reasons": "彩圈",
+            "gain_dict": {101: 68},
+        }
+        train_item_2 = {
+            "idx": 2,
+            "name": "弹跳",
+            "prop_id": 102,
+            "score": 165.0,
+            "route_ev": 165.0,
+            "reasons": "",
+            "gain_dict": {102: 34},
+        }
+
+        # 1) 周日加训更优（EV 280.4 vs 划船 EV 98.9）
+        wk_sun_train = {
+            "day_tag": "第5周·周日(2/2·可加训)",
+            "is_two_day_plan": False,
+            "has_weekend_train": True,
+            "best_ev": 280.4,
+            "best_act": (0, 1),
+            "best_compact": "🏋️加训【1号·投射】",
+            "best_train_opt": {"act": (0, 1), "total_ev": 280.4, "train_item": train_item_1},
+            "scored_sat_trains": [train_item_1, train_item_2],
+            "act_ev_map": {
+                (0, 1): {"total_ev": 280.4, "sat_ev": 280.4},
+                (1, 13): {"total_ev": 98.9, "sat_ev": 98.9},
+                (8, 19): {"total_ev": 72.0, "sat_ev": 72.0},
+            },
+            "recommended_shop_buys": [],
+        }
+
+        # 1a) DEFAULT_HUD_ANCHORS["weekend_map"] 含 sat_train_btn 且 weekend_main 加训角标准确贴在右中而非右下外出键
+        sat_anc = hud_badges.DEFAULT_HUD_ANCHORS["weekend_map"]["sat_train_btn"]
+        self.assertAlmostEqual(sat_anc["rx"], 0.860, places=3)
+        self.assertAlmostEqual(sat_anc["top_edge_ry"], 0.614, places=3)
+
+        main_specs, _ = hud_badges.build_badges_for_mode("weekend_main", st, last_wk_adv=wk_sun_train)
+        best_main = next(sp for sp in main_specs if sp.get("style") == "best")
+        self.assertAlmostEqual(best_main["rx"], 0.860, places=3)
+        self.assertAlmostEqual(best_main["ry"], 0.614, places=3)
+        self.assertNotAlmostEqual(best_main["ry"], 0.790, places=2)
+        self.assertIn("加训", best_main["right"])
+
+        # 1b) 自定义 anchors 仅填 sat_train_btn.rx/ry 省略 top_edge_ry 时自动推导 top_edge_ry
+        custom_anc = {
+            "weekend_map": {
+                "entry_btn": {"rx": 0.837, "ry": 0.856, "top_edge_ry": 0.790},
+                "sat_train_btn": {"rx": 0.865, "ry": 0.660},
+            }
+        }
+        main_specs_c, _ = hud_badges.build_badges_for_mode(
+            "weekend_main", st, last_wk_adv=wk_sun_train, anchors=custom_anc
+        )
+        best_main_c = next(sp for sp in main_specs_c if sp.get("style") == "best")
+        self.assertAlmostEqual(best_main_c["rx"], 0.865, places=3)
+        self.assertAlmostEqual(best_main_c["ry"], 0.609, places=3)
+
+        # 1c) weekend_map 在加训更优时严禁出现 style="best" 或 "★" 建筑角标，最高建筑降级 warn 并提示退回加训
+        map_specs, _ = hud_badges.build_badges_for_mode("weekend_map", st, last_wk_adv=wk_sun_train)
+        bldg_specs = [sp for sp in map_specs if sp.get("left") not in ("商店", "买药", "免费", "彩蛋")]
+        self.assertTrue(bldg_specs)
+        self.assertFalse(any(sp.get("style") == "best" for sp in bldg_specs), f"加训更优时大地图不应标 best: {bldg_specs}")
+        self.assertFalse(any("★" in str(sp.get("left", "")) for sp in bldg_specs), f"加训更优时大地图不应带★: {bldg_specs}")
+        top_bldg = bldg_specs[0]
+        self.assertEqual(top_bldg["style"], "warn")
+        self.assertEqual(top_bldg["left"], "EV 99")
+        self.assertIn("划船散心", top_bldg["right"])
+        self.assertIn("退回加训(280)", top_bldg["right"])
+
+        # 1d) 周日加训更优时进入 ycjm02 仍正常给最高加训标金色 ★
+        tr_specs_best, _ = hud_badges.build_badges_for_mode("ycjm02", st, last_wk_adv=wk_sun_train)
+        tr_main_best = [sp for sp in tr_specs_best if sp.get("anchor") == "right"]
+        self.assertEqual(tr_main_best[0]["style"], "best")
+        self.assertIn("★", tr_main_best[0]["left"])
+
+        # 2) 周六两天规划加训更优时 weekend_map 同样降级 warn 并提示退回加训更优
+        wk_sat_two_day = dict(
+            wk_sun_train,
+            day_tag="第5周·周六(1/2·可加训)",
+            is_two_day_plan=True,
+            best_ev=395.0,
+            act_ev_map={
+                (0, 1): {"total_ev": 395.0, "sat_ev": 210.0},
+                (1, 13): {"total_ev": 260.0, "sat_ev": 98.9},
+            },
+        )
+        map_specs_2d, _ = hud_badges.build_badges_for_mode("weekend_map", st, last_wk_adv=wk_sat_two_day)
+        bldg_2d = [sp for sp in map_specs_2d if sp.get("left") not in ("商店", "买药", "免费", "彩蛋")]
+        self.assertEqual(bldg_2d[0]["style"], "warn")
+        self.assertEqual(bldg_2d[0]["left"], "两天260")
+        self.assertIn("退回加训更优", bldg_2d[0]["right"])
+
+        # 3) 对称防呆：周末可加训但外出扭蛋更优（best_act=(6, 17), EV 340 vs 加训 EV 210）
+        train_item_low = dict(train_item_1, score=210.0, route_ev=210.0)
+        wk_out_best = {
+            "day_tag": "第5周·周日(2/2·可加训)",
+            "is_two_day_plan": False,
+            "has_weekend_train": True,
+            "best_ev": 340.0,
+            "best_act": (6, 17),
+            "best_compact": "🎰抽扭蛋【彩蛋】",
+            "best_train_opt": {"act": (0, 1), "total_ev": 210.0, "train_item": train_item_low},
+            "scored_sat_trains": [train_item_low, train_item_2],
+            "act_ev_map": {
+                (6, 17): {"total_ev": 340.0, "sat_ev": 340.0},
+                (1, 13): {"total_ev": 98.9, "sat_ev": 98.9},
+            },
+            "recommended_shop_buys": [],
+        }
+        # 3a) weekend_main 锚定在右下外出按钮 entry_btn (0.837, 0.790)
+        main_out_specs, _ = hud_badges.build_badges_for_mode("weekend_main", st, last_wk_adv=wk_out_best)
+        best_out_main = next(sp for sp in main_out_specs if sp.get("style") == "best")
+        self.assertAlmostEqual(best_out_main["rx"], 0.837, places=3)
+        self.assertAlmostEqual(best_out_main["ry"], 0.790, places=3)
+        self.assertIn("外出·扭蛋机", best_out_main["right"])
+
+        # 3b) weekend_map 正常给扭蛋机标金色 ★
+        map_out_specs, _ = hud_badges.build_badges_for_mode("weekend_map", st, last_wk_adv=wk_out_best)
+        bldg_out = [sp for sp in map_out_specs if sp.get("left") not in ("商店", "买药", "免费", "彩蛋")]
+        self.assertEqual(bldg_out[0]["style"], "best")
+        self.assertIn("★ EV 340", bldg_out[0]["left"])
+
+        # 3c) 进入 ycjm02 时最高加训降级为 warn 且提示退回扭蛋(340)，绝不误标金色 ★
+        tr_out_specs, _ = hud_badges.build_badges_for_mode("ycjm02", st, last_wk_adv=wk_out_best)
+        tr_out_rows = [sp for sp in tr_out_specs if sp.get("anchor") == "right"]
+        self.assertTrue(tr_out_rows)
+        self.assertFalse(any(sp.get("style") == "best" for sp in tr_out_rows))
+        self.assertFalse(any("★" in str(sp.get("left", "")) for sp in tr_out_rows))
+        self.assertEqual(tr_out_rows[0]["style"], "warn")
+        self.assertEqual(tr_out_rows[0]["left"], "EV 210")
+        self.assertIn("退回扭蛋(340)", tr_out_rows[0]["right"])
+
+    def test_weekend_outing_state_machine_and_park_restaurant_badges(self):
+        """回归周末外出全链路：AMB_SCENE_WEEKEND 直落大地图、公园/餐厅免确认框即时切屏、圆圈下方锚定与零日志热区。"""
+        import edu_state_machine as esm
+
+        st = esm.make_initial_state()
+        st["round_type"] = 2
+        st["exp_round"] = 35
+        st["weekend_day"] = 2
+        st["ycjm_scene"] = "ycjm01"
+
+        # 1) 无加训周末/周日进场发 AMB_SCENE_WEEKEND 直接落大地图 weekend_map（不再误回 weekend_main）
+        r1 = esm.update_ui_state_from_line(
+            st, "[12-07 02:52:40]:[INFO][AudioMgr] PostAMBEvent:    育成训练-周末主界面    AMB_SCENE_WEEKEND"
+        )
+        self.assertEqual(r1["mode"], "weekend_map")
+
+        # 2) 从大地图进扭蛋机再点返回，发 AMB_SCENE_WEEKEND 精准回到 weekend_map
+        esm.update_ui_state_from_line(st, "[INFO][EDU_MODEL]_SwitchState 进入状态:    104    {")
+        esm.update_ui_state_from_line(st, "[INFO][EDU_MODEL]_SwitchState 进入状态:    11    {}")
+        r_g = esm.update_ui_state_from_line(
+            st, "[UIManager] <color=cyan>OpenUIView</color>    1    true    ui.view.education.edu_item.edu_item_select_view"
+        )
+        self.assertEqual(r_g["mode"], "weekend_gashapon")
+        esm.update_ui_state_from_line(
+            st, "[UIManager] <color=cyan>CloseUIView</color>    1    ui.view.education.edu_item.edu_item_select_view"
+        )
+        esm.update_ui_state_from_line(st, "[INFO][EDU_MODEL]_SwitchState 进入状态:    1    {")
+        r_back_map = esm.update_ui_state_from_line(
+            st, "[12-07 02:52:45]:[INFO][AudioMgr] PostAMBEvent:    育成训练-周末主界面    AMB_SCENE_WEEKEND"
+        )
+        self.assertEqual(r_back_map["mode"], "weekend_map")
+
+        # 3) 点公园进三圆圈（无 edu_travel_selection_info_view），PostAMBEvent: 公园 立即切 weekend_park
+        esm.update_ui_state_from_line(st, "[INFO][EDU_MODEL]_SwitchState 进入状态:    104    {")
+        esm.update_ui_state_from_line(st, "[INFO][EDU_MODEL]_SwitchState 进入状态:    1    {")
+        r_pk = esm.update_ui_state_from_line(
+            st, "[12-07 02:52:46]:[INFO][AudioMgr] PostAMBEvent:    育成训练-公园    AMB_SCENE_PARK_NATURAL"
+        )
+        self.assertEqual(r_pk["mode"], "weekend_park")
+
+        # 4) 公园三圆圈标签锚定在绿字正下方 (anchor=top_center, tail=False, ry≈0.626)，绝不遮挡顶部头像气泡
+        wk_park_best = {
+            "day_tag": "第5周·周日",
+            "is_two_day_plan": False,
+            "best_ev": 106.0,
+            "best_act": (1, 13),
+            "best_compact": "划船特活(+30体+40属)",
+            "act_ev_map": {
+                (1, 13): {"total_ev": 106.0, "sat_ev": 106.0},
+                (1, 14): {"total_ev": 68.0, "sat_ev": 68.0},
+                (3, 6): {"total_ev": 80.0, "sat_ev": 80.0},
+            },
+            "recommended_shop_buys": [],
+        }
+        pk_specs, _ = hud_badges.build_badges_for_mode("weekend_park", st, last_wk_adv=wk_park_best)
+        pk_pills = [sp for sp in pk_specs if sp.get("left") not in ("商店", "买药", "免费", "彩蛋")]
+        self.assertEqual(len(pk_pills), 2)
+        self.assertEqual(pk_pills[0]["style"], "best")
+        self.assertIn("划船散心", pk_pills[0]["right"])
+        self.assertEqual(pk_pills[0]["anchor"], "top_center")
+        self.assertFalse(pk_pills[0]["tail"])
+        self.assertAlmostEqual(pk_pills[0]["rx"], 0.503, places=3)
+        self.assertAlmostEqual(pk_pills[0]["ry"], 0.626, places=3)
+        self.assertEqual(pk_pills[1]["style"], "second")
+        self.assertIn("野餐回体", pk_pills[1]["right"])
+        self.assertAlmostEqual(pk_pills[1]["rx"], 0.715, places=3)
+
+        # 验证 top_center 锚点向下展开（ty == gy + gh * ry）
+        tx, ty, pw, ph = hud_badges.compute_badge_position(
+            (40, 19, 1621, 912), pw=180, ph=34, rx=0.503, ry=0.626, anchor="top_center"
+        )
+        self.assertEqual(ty, int(19 + 912 * 0.626))
+        self.assertEqual(tx, int(40 + 1621 * 0.503) - 90)
+
+        # 5) 点击圆圈弹出确认详情窗 edu_travel_selection_info_view -> 仍为 weekend_park，但自动隐藏圆圈贴身标防遮挡；
+        #    关闭确认详情窗后不清空 travel_sub_scene，稳稳保持 weekend_park 且圆圈角标立刻恢复
+        r_pop = esm.update_ui_state_from_line(
+            st, "[UIManager] <color=cyan>OpenUIView</color>    2    true    ui.view.education.travel.edu_travel_selection_info_view"
+        )
+        self.assertEqual(r_pop["mode"], "weekend_park")
+        pop_specs, _ = hud_badges.build_badges_for_mode("weekend_park", st, last_wk_adv=wk_park_best)
+        self.assertFalse(
+            any(sp.get("anchor") == "top_center" for sp in pop_specs),
+            f"确认弹窗打开时应隐藏圆圈贴身角标: {pop_specs}",
+        )
+        r_close_pop = esm.update_ui_state_from_line(
+            st, "[UIManager] <color=cyan>CloseUIView</color>    2    ui.view.education.travel.edu_travel_selection_info_view"
+        )
+        self.assertEqual(r_close_pop["mode"], "weekend_park")
+        self.assertEqual(st.get("travel_sub_scene"), "park")
+        restored_specs, _ = hud_badges.build_badges_for_mode("weekend_park", st, last_wk_adv=wk_park_best)
+        self.assertEqual(len([sp for sp in restored_specs if sp.get("anchor") == "top_center"]), 2)
+
+        # 6) 若在公园内但扭蛋更优 -> 最高项降级 warn 提示退回扭蛋，严禁误标 ★
+        wk_gasha_best = dict(wk_park_best, best_ev=240.0, best_act=(6, 17))
+        pk_warn_specs, _ = hud_badges.build_badges_for_mode("weekend_park", st, last_wk_adv=wk_gasha_best)
+        pk_warn_pills = [sp for sp in pk_warn_specs if sp.get("anchor") == "top_center"]
+        self.assertEqual(pk_warn_pills[0]["style"], "warn")
+        self.assertNotIn("★", pk_warn_pills[0]["left"])
+        self.assertIn("退回扭蛋(240)", pk_warn_pills[0]["right"])
+
+        # 7) 切到餐厅 -> PostAMBEvent: 餐厅 立刻切 weekend_restaurant 且角标在圆圈下方
+        r_rest = esm.update_ui_state_from_line(
+            st, "[12-07 02:55:34]:[INFO][AudioMgr] PostAMBEvent:    育成训练-餐厅    AMB_SCENE_RESTAURANT_NOISE"
+        )
+        self.assertEqual(r_rest["mode"], "weekend_restaurant")
+
+        # 8) 带百目鬼周六切回 ycjm01 清除周末地图与子场景残留，且点击热区命中「外出」与右上「返回」
+        r_sat = esm.update_ui_state_from_line(st, "[INFO][SceneMgr]SetActiveScene:    育成一级界面场景    ycjm01_001_Pack")
+        st["weekend_train"] = True
+        self.assertEqual(r_sat["mode"], "weekend_main")
+        self.assertFalse(st["weekend_map_open"])
+        self.assertEqual(st["travel_sub_scene"], "")
+
+        rect = (0, 0, 1600, 900)
+        # 右下「外出」按钮热区命中，上方「加训」按钮不误触发
+        self.assertTrue(hud_badges.hit_test_weekend_outing_entry_click("weekend_main", st, rect, int(1600 * 0.84), int(900 * 0.86)))
+        self.assertFalse(hud_badges.hit_test_weekend_outing_entry_click("weekend_main", st, rect, int(1600 * 0.86), int(900 * 0.66)))
+        # 公园/餐厅/带加训大地图右上角「返回」热区命中
+        self.assertTrue(hud_badges.hit_test_weekend_back_click("weekend_park", st, rect, int(1600 * 0.95), int(900 * 0.05)))
+        self.assertTrue(hud_badges.hit_test_weekend_back_click("weekend_restaurant", st, rect, int(1600 * 0.95), int(900 * 0.05)))
+        self.assertTrue(hud_badges.hit_test_weekend_back_click("weekend_map", st, rect, int(1600 * 0.95), int(900 * 0.05)))
+        st_no_wt = dict(st, weekend_train=False)
+        self.assertFalse(hud_badges.hit_test_weekend_back_click("weekend_map", st_no_wt, rect, int(1600 * 0.95), int(900 * 0.05)))
 
 
 if __name__ == "__main__":

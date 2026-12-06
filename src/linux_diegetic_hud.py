@@ -90,6 +90,8 @@ from hud_badges import (
     format_six_stats_strip,
     hit_test_train_back_click,
     hit_test_train_entry_click,
+    hit_test_weekend_back_click,
+    hit_test_weekend_outing_entry_click,
     read_active_live_scan_hud_state,
     resolve_badge_markups,
     resolve_q_avatar_path,
@@ -1855,6 +1857,37 @@ class FloatingHUD(HUDControllerBase):
                         )
                     ):
                         self._trigger_predictive_train_back()
+                    elif (
+                        self.diegetic_mode
+                        and self._last_state is not None
+                        and self.last_game_rect
+                        and self._active_view_mode == "weekend_main"
+                        and not (self._pred_view.is_active() and self._pred_view.target_mode == "weekend_map")
+                        and hit_test_weekend_outing_entry_click(
+                            self._active_view_mode,
+                            self._last_state,
+                            self.last_game_rect,
+                            px,
+                            py,
+                            self.anchors,
+                        )
+                    ):
+                        self._trigger_predictive_weekend_outing()
+                    elif (
+                        self.diegetic_mode
+                        and self._last_state is not None
+                        and self.last_game_rect
+                        and self._active_view_mode in ("weekend_park", "weekend_restaurant", "weekend_map")
+                        and hit_test_weekend_back_click(
+                            self._active_view_mode,
+                            self._last_state,
+                            self.last_game_rect,
+                            px,
+                            py,
+                            self.anchors,
+                        )
+                    ):
+                        self._trigger_predictive_weekend_back(self._active_view_mode)
                 elif btn1 and self._drag_ctrl.phase in ("arming", "unlocked"):
                     self._update_hold_pointer(px, py)
                 elif not btn1 and self._drag_ctrl.phase in ("arming", "unlocked"):

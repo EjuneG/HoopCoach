@@ -616,9 +616,10 @@ def update_state_from_token(state: dict, tok: str):
                 state["ps_max"] = pm_val
 
     # 提取 1..49 真实日程回合 (experience_round) 与距下一场比赛剩余回合 (left_round)
+    prev_exp_r_for_reset = int(state.get("exp_round", 0) or 0)
     if erm:
         exp_r_new = int(erm.group(1))
-        prev_exp_r = int(state.get("exp_round", 0) or 0)
+        prev_exp_r = prev_exp_r_for_reset
         if exp_r_new <= 2 and prev_exp_r >= 5:
             state["note_egg_bought"] = False
             state["note_egg_seen"] = False
@@ -832,8 +833,8 @@ def update_state_from_token(state: dict, tok: str):
                 if sid_i > 0:
                     learned.add(sid_i)
 
-    # 日期推进时收起旧周末地图标记
-    if erm:
+    # 日期推进时收起旧周末地图标记（仅真正跨回合推进才清空，防同回合买道具刷包误清大地图/公园状态）
+    if erm and int(state.get("exp_round", 0) or 0) != prev_exp_r_for_reset:
         state["weekend_map_open"] = False
         state["travel_sub_scene"] = ""
 
@@ -1022,6 +1023,8 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
                 state["ycjm_scene"] = "ycjm01"
                 state["is_beach_scene"] = False
                 state["store_open"] = False
+                state["weekend_map_open"] = False
+                state["travel_sub_scene"] = ""
                 cur_est = int(state.get("edu_state_id", 0) or 0)
                 in_active_story = bool(state.get("in_story_choice")) or _ui_views_has(views, "story_view")
                 if cur_est == 2 and not in_active_story:
@@ -1045,6 +1048,7 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
                 state["ycjm_scene"] = "ycjm02"
                 state["is_beach_scene"] = False
                 state["weekend_map_open"] = False
+                state["travel_sub_scene"] = ""
                 state["in_story_choice"] = False
                 state["train_anim_lock"] = False
                 if int(state.get("edu_state_id", 0) or 0) == 2:
@@ -1061,9 +1065,12 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
                 state["ycjm_scene"] = "ycjm01"
                 state["is_beach_scene"] = True
                 state["weekend_map_open"] = False
+                state["travel_sub_scene"] = ""
             elif "主界面场景" in line or "大厅" in line or "bsjm" in line:
                 state["ycjm_scene"] = ""
                 state["is_beach_scene"] = False
+                state["weekend_map_open"] = False
+                state["travel_sub_scene"] = ""
         elif "UnloadSceneFinish:" in line:
             if "hbyc01" in line or "夏日特训" in line:
                 state["is_beach_scene"] = False
@@ -1096,6 +1103,7 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
         if "=> [EduSceneCamera2-1]" in line and state.get("ycjm_scene") == "ycjm01":
             state["ycjm_scene"] = "ycjm02"
             state["weekend_map_open"] = False
+            state["travel_sub_scene"] = ""
             if int(state.get("edu_state_id", 0) or 0) == 2:
                 state["edu_state_id"] = 1
             _ui_views_discard_suffix(
@@ -1114,6 +1122,7 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
         state["in_story_choice"] = False
         state["store_open"] = False
         state["cur_skill_choices"] = []
+        state["weekend_map_open"] = False
         state["travel_sub_scene"] = ""
         if not state.get("ycjm_scene"):
             state["pre_edu_char_id"] = None
@@ -1162,19 +1171,23 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
                     if state.get("is_beach_scene"):
                         state["ycjm_scene"] = "ycjm01"
                 elif short_v == "edu_travel_selection_info_view":
-                    state["travel_sub_scene"] = ""
+                    # 实机中该视图是点击公园/餐厅圆圈后弹出的确认详情框，关闭后人仍在公园/餐厅三/二选一界面，绝不可清空 travel_sub_scene
+                    pass
                 elif "ui_education_formation_main_player_panel" in short_v:
                     if not any("education.formation" in x for x in views):
                         state["pre_edu_char_id"] = None
 
-    # 3. 音频环境辅助定位周末子面板（公园 / 餐厅 / 返回周末一级界面）
+    # 3. 音频环境精确锚定周末外出层级（实机铁证：无加训周末开场及从扭蛋/街机退出时均发「周末主界面」直落 4 建筑大地图；
+    #    进公园/餐厅三/二选一圆圈界面时不弹新 UIView，直接发「公园/餐厅」AMB 事件）
     if "PostAMBEvent:" in line:
         if "育成训练-公园" in line:
+            state["weekend_map_open"] = True
             state["travel_sub_scene"] = "park"
         elif "育成训练-餐厅" in line:
+            state["weekend_map_open"] = True
             state["travel_sub_scene"] = "restaurant"
         elif "育成训练-周末主界面" in line:
-            state["weekend_map_open"] = False
+            state["weekend_map_open"] = True
             state["travel_sub_scene"] = ""
 
     # 4. 剧情分支节点进出
@@ -1219,6 +1232,8 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
                 state["ycjm_scene"] = ""
                 state["is_beach_scene"] = False
                 state["train_anim_lock"] = False
+                state["weekend_map_open"] = False
+                state["travel_sub_scene"] = ""
             elif st_id == 105:
                 if "building_id = 1" in line:
                     state["travel_sub_scene"] = "park"
@@ -1275,6 +1290,8 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
             state["is_beach_scene"] = False
             state["in_story_choice"] = False
             state["cur_skill_choices"] = []
+            state["weekend_map_open"] = False
+            state["travel_sub_scene"] = ""
             views.clear()
         elif "education.cs_train" in line or "education.cs_decide" in line:
             state["train_anim_lock"] = True
@@ -1293,6 +1310,8 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
                 state["edu_state_id"] = 1
         elif "education.cs_select_team_building" in line or "education.cs_start_games" in line:
             state["train_anim_lock"] = True
+            state["weekend_map_open"] = False
+            state["travel_sub_scene"] = ""
             _ui_views_discard_suffix(views, "edu_item_select_view", "mini_game_choose_view")
         elif "education.cs_select_edu_activity" in line:
             # 选餐厅打工或公园出行直接发起结算；选6号扭蛋或3号街机会紧接着弹子面板
@@ -1420,7 +1439,11 @@ def compute_active_hud_view_mode(state: dict) -> str:
     ycjm = state.get("ycjm_scene", "")
     has_train_v3 = bool(short_views and "education_train_view_v3" in short_views)
     has_wk_map = bool(short_views and "weekend_map" in short_views)
-    if ycjm not in ("ycjm01", "ycjm02") and not has_train_v3 and not has_wk_map:
+    has_wk_scene = bool(
+        int(state.get("round_type", 1) or 1) == 2
+        and (state.get("weekend_map_open") or state.get("travel_sub_scene"))
+    )
+    if ycjm not in ("ycjm01", "ycjm02") and not has_train_v3 and not has_wk_map and not has_wk_scene:
         return "hidden"
 
     # 比赛日待开赛主界面（edu_state_id == 16 或 R49 决赛且 left_round == 0）：
@@ -1438,6 +1461,11 @@ def compute_active_hud_view_mode(state: dict) -> str:
     if int(state.get("round_type", 1) or 1) == 2:
         if ycjm == "ycjm02" and state.get("weekend_train"):
             return "ycjm02"
+        sub_sc = state.get("travel_sub_scene", "")
+        if sub_sc == "park":
+            return "weekend_park"
+        if sub_sc == "restaurant":
+            return "weekend_restaurant"
         if has_wk_map or state.get("weekend_map_open") or edu_st == 104:
             return "weekend_map"
         return "weekend_main"

@@ -538,6 +538,115 @@ class TestDashboardApiAndConcurrency(unittest.TestCase):
             self.assertIn("needs_verify", it)
             self.assertIn("verify_hint", it)
 
+    def test_live_monitor_run_end_and_pre_edu_char_switch(self):
+        """回归测试：上一局（闪堂 1007）结算返回大厅并在编队页改选真崎（1030）后，/api/live 必须退出局内并刷新为真崎，严禁残留闪堂数据。"""
+        log_path = os.path.join(self.logs_dir, "12_06___17_02_18___log.txt")
+        with open(log_path, "w", encoding="utf-8") as f:
+            f.write("[12-06 17:03:00]:[INFO][UIManager] <color=cyan>OpenUIView</color>    1    true    ui.view.lobby.lobby_main_view\n")
+
+        mon = ds.LiveMonitor(self.engine)
+        mon.set_log_dir(self.logs_dir)
+        fake_procs = {"game_running": True, "driver_running": False, "hud_running": True}
+        try:
+            with mock.patch.object(mon, "_detect_processes", return_value=fake_procs):
+                # 1. 初入大厅（未开局）：绝不可把 make_initial_state 的 exp_round=1 误判为 running_edu
+                snap0 = mon.get_snapshot()
+                self.assertEqual(snap0["status"], "lobby")
+                self.assertIsNone(snap0["edu"]["main_char_id"])
+                self.assertEqual(snap0["edu"]["exp_round"], 0)
+
+                # 2. 开局闪堂（1007）进入局内
+                with open(log_path, "a", encoding="utf-8") as f:
+                    f.write(
+                        "[12-06 17:41:05]:[INFO]    [NETWORK]    request_call:    education.cs_start_education    {initactor_cfg_id = 1007}\n"
+                        "[12-06 17:41:06]:[INFO][EDU_MODEL] 更新育成数据    {\n"
+                        "  experience_round = 49,\n"
+                        "  left_round = 0,\n"
+                        "  round_type = 1,\n"
+                        "  ps = 66,\n"
+                        "  initactor = {\n"
+                        "    cfg_id = 1007,\n"
+                        "    rank = 9757\n"
+                        "  }\n"
+                        "}\n"
+                    )
+                snap1 = mon.get_snapshot()
+                self.assertEqual(snap1["status"], "running_edu")
+                self.assertEqual(snap1["edu"]["main_char_id"], 1007)
+                self.assertEqual(snap1["edu"]["rank"], 9757)
+                self.assertEqual(snap1["edu"]["exp_round"], 49)
+
+                # 3. 闪堂完赛结算（含 cs_end_education 后的结算尾包与结算页）
+                with open(log_path, "a", encoding="utf-8") as f:
+                    f.write(
+                        "[12-06 17:59:11]:[INFO][EDU_MODEL]_SwitchState 进入状态:    5    {}\n"
+                        "[12-06 17:59:11]:[INFO]    [NETWORK]    request_call:    education.cs_end_education    nil\n"
+                        "[12-06 17:59:11]:[INFO][EDU_MODEL] 更新育成数据    {\n"
+                        "  initactor = {\n"
+                        "    rank = 9757\n"
+                        "  }\n"
+                        "}\n"
+                        "[12-06 17:59:11]:[INFO]    [NETWORK]    dispatch:    education.sc_education_result    {new_rank = 9757}\n"
+                        "[12-06 17:59:18]:[INFO][UIManager] <color=cyan>OpenUIView</color>    10    true    ui.view.education.edu_end.education_end_reward_view\n"
+                    )
+                snap2 = mon.get_snapshot()
+                self.assertEqual(snap2["status"], "settlement")
+                self.assertEqual(snap2["edu"]["main_char_id"], 1007)
+
+                # 4. 关闭结算页回到大厅：必须脱离 running_edu 且不再残留闪堂数据
+                with open(log_path, "a", encoding="utf-8") as f:
+                    f.write(
+                        "[12-06 17:59:27]:[INFO][UIManager] <color=cyan>CloseUIView</color>    11    ui.view.education.edu_end.education_end_reward_view\n"
+                        "[12-06 17:59:27]:[INFO][UIManager] <color=cyan>OpenUIView</color>    12    true    ui.view.lobby.lobby_main_view\n"
+                    )
+                snap3 = mon.get_snapshot()
+                self.assertEqual(snap3["status"], "lobby")
+                self.assertIsNone(snap3["edu"]["main_char_id"])
+                self.assertEqual(snap3["edu"]["rank"], 0)
+                self.assertEqual(snap3["edu"]["exp_round"], 0)
+                self.assertEqual(snap3["edu"]["stats"], [])
+
+                # 5. 进入编队选人并改选真崎（1030），再进入选队友界面
+                with open(log_path, "a", encoding="utf-8") as f:
+                    f.write(
+                        "[12-06 19:33:36]:[INFO][UIManager] <color=cyan>OpenUIView</color>    20    true    ui.view.education.formation.ui_education_formation_main_player_panel_v2\n"
+                        "[12-06 19:33:36]:[INFO]    [NETWORK]    request_call:    education.cs_edu_initactor_record    {initactor_cfg_id = 1002}\n"
+                        "[12-06 19:33:54]:[INFO]    [NETWORK]    request_call:    education.cs_edu_initactor_record    {initactor_cfg_id = 1030}\n"
+                        "[12-06 19:33:57]:[INFO][UIManager] <color=cyan>OpenUIView</color>    21    true    ui.view.education.formation.ui_education_formation_teammate_panel_v2\n"
+                    )
+                snap4 = mon.get_snapshot()
+                self.assertEqual(snap4["status"], "lobby")
+                self.assertTrue(snap4["edu"]["is_pre_edu"])
+                self.assertEqual(snap4["edu"]["main_char_id"], 1030)
+                self.assertEqual(snap4["edu"]["rank"], 0)
+                self.assertEqual(snap4["edu"]["exp_round"], 0)
+                self.assertEqual(snap4["edu"]["equips"], [])
+                self.assertIn("备战选人", snap4["status_label"])
+
+                # 6. 真崎正式开局：切回 running_edu 并更新为真崎对局
+                with open(log_path, "a", encoding="utf-8") as f:
+                    f.write(
+                        "[12-06 19:45:00]:[INFO]    [NETWORK]    request_call:    education.cs_start_education    {initactor_cfg_id = 1030}\n"
+                        "[12-06 19:45:01]:[INFO][EDU_MODEL] 更新育成数据    {\n"
+                        "  experience_round = 1,\n"
+                        "  left_round = 7,\n"
+                        "  round_type = 1,\n"
+                        "  ps = 130,\n"
+                        "  initactor = {\n"
+                        "    cfg_id = 1030,\n"
+                        "    rank = 1200\n"
+                        "  }\n"
+                        "}\n"
+                    )
+                snap5 = mon.get_snapshot()
+                self.assertEqual(snap5["status"], "running_edu")
+                self.assertFalse(snap5["edu"]["is_pre_edu"])
+                self.assertEqual(snap5["edu"]["main_char_id"], 1030)
+                self.assertEqual(snap5["edu"]["rank"], 1200)
+                self.assertEqual(snap5["edu"]["exp_round"], 1)
+        finally:
+            mon.close()
+
 
 if __name__ == "__main__":
     unittest.main()

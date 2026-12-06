@@ -733,6 +733,31 @@ class WindowsFloatingHUD(HUDControllerBase):
                     self.anchors,
                 ):
                     self._trigger_predictive_train_back()
+                elif (
+                    self._active_view_mode == "weekend_main"
+                    and not (self._pred_view.is_active() and self._pred_view.target_mode == "weekend_map")
+                    and hud_badges.hit_test_weekend_outing_entry_click(
+                        self._active_view_mode,
+                        self._last_state,
+                        self.last_game_rect,
+                        px,
+                        py,
+                        self.anchors,
+                    )
+                ):
+                    self._trigger_predictive_weekend_outing()
+                elif (
+                    self._active_view_mode in ("weekend_park", "weekend_restaurant", "weekend_map")
+                    and hud_badges.hit_test_weekend_back_click(
+                        self._active_view_mode,
+                        self._last_state,
+                        self.last_game_rect,
+                        px,
+                        py,
+                        self.anchors,
+                    )
+                ):
+                    self._trigger_predictive_weekend_back(self._active_view_mode)
             self._prev_win32_btn1 = btn1
         except Exception as exc:
             storage_io.log_throttled_error("win_floating_hud.poll_pointer", exc)

@@ -2956,8 +2956,23 @@ class LiveMonitor:
             weekend_day = int(st.get("weekend_day") or 0)
             active_views = sorted(list(st.get("active_ui_views") or []))
 
-            in_end_view = any("end_reward" in v or "edu_settlement" in v for v in active_views)
-            in_edu = (exp_round > 0 and not in_end_view)
+            in_end_view = any(
+                ("end_reward" in v or "edu_settlement" in v or "edu_end." in v or "edu_end_" in v)
+                for v in active_views
+            )
+            pre_cid = st.get("pre_edu_char_id")
+            if hasattr(self.tailer, "has_edu_run"):
+                has_edu_run = bool(getattr(self.tailer, "has_edu_run", False))
+                run_ended = bool(getattr(self.tailer, "run_ended", False))
+                in_edu = bool(has_edu_run and not run_ended and not in_end_view)
+            else:
+                in_edu = bool(
+                    st.get("main_char_id")
+                    and exp_round > 0
+                    and not in_end_view
+                    and int(st.get("edu_state_id") or 0) != 5
+                    and not pre_cid
+                )
 
             if not procs["game_running"] and idle_sec > 180:
                 status = "offline"
@@ -2972,8 +2987,59 @@ class LiveMonitor:
                 status = "lobby"
                 status_label = "大厅 / 准备开局"
 
-            # 主力与队友信息
-            main_cid = st.get("main_char_id") or st.get("pre_edu_char_id")
+            # 大厅 / 备战选人态：彻底隔离上局残留数据，优先展示新选主力（pre_edu_char_id）
+            if status == "lobby" or (status == "offline" and not in_edu and not in_end_view):
+                is_pre_edu = bool(pre_cid)
+                main_cid = int(pre_cid) if is_pre_edu else None
+                main_obj = self.engine.chars.get(main_cid, {}) if main_cid else {}
+                main_name = main_obj.get("short_name", str(main_cid)) if main_cid else "未开局"
+                if status == "lobby" and is_pre_edu:
+                    status_label = f"备战选人 · {main_name}"
+                return {
+                    "ok": True,
+                    "status": status,
+                    "status_label": status_label,
+                    "timestamp": time.strftime("%H:%M:%S"),
+                    "log_file": os.path.basename(log_path),
+                    "idle_sec": idle_sec,
+                    "processes": procs,
+                    "edu": {
+                        "main_char_id": main_cid,
+                        "main_name": main_name,
+                        "main_pos": self.engine._char_pos_code(main_cid) if main_cid else "",
+                        "main_head": _head_url(main_cid, self.engine.head_map) if main_cid else "",
+                        "is_pre_edu": is_pre_edu,
+                        "teammates": [],
+                        "rank": 0,
+                        "exp_round": 0,
+                        "left_round": 0,
+                        "week_no": 0,
+                        "day_label": "备战中" if is_pre_edu else "大厅",
+                        "round_type": "备战" if is_pre_edu else "大厅",
+                        "ps": 0,
+                        "ps_max": 130,
+                        "gold": 0,
+                        "mgr_energy": 0,
+                        "mgr_explosive": 0,
+                        "mgr_max_explosive": 0,
+                        "is_beach": False,
+                        "store_open": False,
+                        "cur_story": [],
+                        "active_views": active_views[-6:],
+                        "stats": [],
+                        "equips": [],
+                        "train_top": [],
+                        "next_action": (
+                            f"已选定主力「{main_name}」，完成笔记与器材编队并开始育成后自动切入实时对局…"
+                            if is_pre_edu
+                            else "当前处于游戏大厅，进入育成选人或开始新对局后自动同步…"
+                        ),
+                    },
+                    "recent_lines": list(self.tailer.recent_lines)[-18:],
+                }
+
+            # 主力与队友信息（局内或结算页展示本局数据）
+            main_cid = st.get("main_char_id") or pre_cid
             main_obj = self.engine.chars.get(int(main_cid), {}) if main_cid else {}
             teammates = []
             for tcid in st.get("teammate_char_ids") or []:
@@ -3060,6 +3126,7 @@ class LiveMonitor:
                     "main_name": main_obj.get("short_name", "未识别"),
                     "main_pos": self.engine._char_pos_code(int(main_cid)) if main_cid else "",
                     "main_head": _head_url(int(main_cid), self.engine.head_map) if main_cid else "",
+                    "is_pre_edu": False,
                     "teammates": teammates,
                     "rank": int(st.get("rank") or 0),
                     "exp_round": exp_round,

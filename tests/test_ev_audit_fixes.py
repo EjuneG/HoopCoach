@@ -1793,6 +1793,73 @@ class TestInvariantCut4WeekendDPAndMechanics(unittest.TestCase):
         eb_rich = lc.eval_equip_boost_shop_advice("equip_boost_free", lc.STORE_ITEM_CATALOG[1182], 130, st_rich, scored_crit, 30, 1)
         self.assertTrue(eb_rich["recommend"])
 
+    def test_equip_boost_multiplier_and_high_ps_potion_reserve_no_false_block(self):
+        """实盘回归：
+        1) 周二满体(130体)且货架仅含扣属性苦味饮料(1201)时，绝不误锁药钱拦截器材指导教程；
+        2) 周三健康体力(93体，近2训不破安全线)有精力饮料+时，不误锁药钱拦截 100 金教程；
+        3) eval_equip_boost_shop_advice 必须计入当回合队友/经理合训倍率 expected_bonus_pct，
+           且保持「当回合最优训无暴击圈严禁推荐」铁律。"""
+        # 1) W6 周二 ER=37 130 满体 + 60金苦味饮料 + 100金器材指导教程
+        st_w6 = _make_state(exp_round=37, round_no=25, ps=130, gold=120)
+        st_w6["round_type"] = 1
+        st_w6["note_egg_seen"] = True
+        st_w6["teammate_char_ids"] = [1012, 1013, 1046, 1007]
+        st_w6["store_items"] = [
+            {"id": 1201, "num": 1, "price": 60},   # 苦味饮料（扣属性，不纳入稳药预留）
+            {"id": 20010, "num": 1, "price": 100},  # 器材指导教程
+        ]
+        scored_w6 = [{
+            "idx": 3,
+            "name": "3号·防守",
+            "score": 124.6,
+            "expected_bonus_pct": 250.0,
+            "cmd": {"idx": 3, "ps": -18, "fail_rate": 0, "gold_count": 1, "rainbow_count": 0, "total_stat_gain": 42},
+        }]
+        pot_res_w6, _ = lc.calc_weekday_shop_potion_reserve(st_w6, scored_cmds=scored_w6)
+        self.assertEqual(pot_res_w6, 0)
+        eb_w6 = lc.eval_equip_boost_shop_advice("equip_boost_ps", lc.STORE_ITEM_CATALOG[20010], 100, st_w6, scored_w6, 37, 1)
+        self.assertTrue(eb_w6["recommend"])
+        self.assertGreater(eb_w6["est_ev"], eb_w6["gold_opp"])
+
+        # 2) W5 周三 ER=31 93体 233金（含120底仓）+ 50金精力饮料+ + 100金教程：
+        #    常规阵容(安全线55) 近2训后 93-18-22=53 >= 50 不误锁；有望月(59体线) 95体不误锁、85体则正确留药保线
+        st_w5 = _make_state(exp_round=31, round_no=21, ps=93, gold=233)
+        st_w5["round_type"] = 1
+        st_w5["teammate_char_ids"] = [1008, 1013, 1046, 1030]
+        st_w5["store_items"] = [
+            {"id": 1002, "num": 1, "price": 50},
+            {"id": 20010, "num": 1, "price": 100},
+        ]
+        scored_w5 = [{
+            "idx": 2,
+            "name": "2号·弹跳",
+            "score": 174.7,
+            "expected_bonus_pct": 280.0,
+            "cmd": {"idx": 2, "ps": -18, "fail_rate": 0, "gold_count": 0, "rainbow_count": 1, "total_stat_gain": 65},
+        }]
+        pot_res_w5, _ = lc.calc_weekday_shop_potion_reserve(st_w5, scored_cmds=scored_w5)
+        self.assertEqual(pot_res_w5, 0)
+        eb_w5 = lc.eval_equip_boost_shop_advice("equip_boost_ps", lc.STORE_ITEM_CATALOG[20010], 100, st_w5, scored_w5, 31, 2)
+        self.assertTrue(eb_w5["recommend"])
+
+        st_w5_mz = lc.clone_state_snapshot(st_w5)
+        st_w5_mz["teammate_char_ids"] = [1012, 1013, 1046, 1030]  # 望月 59 体线
+        st_w5_mz["ps"] = 95
+        self.assertEqual(lc.calc_weekday_shop_potion_reserve(st_w5_mz, scored_cmds=scored_w5)[0], 0)
+        st_w5_mz["ps"] = 85
+        self.assertEqual(lc.calc_weekday_shop_potion_reserve(st_w5_mz, scored_cmds=scored_w5)[0], 50)
+
+        # 3) 当回合最优训无暴击圈时严禁推荐（防止买入当回合空转 1 天）
+        scored_no_crit = [{
+            "idx": 2,
+            "name": "2号·弹跳",
+            "score": 150.0,
+            "expected_bonus_pct": 280.0,
+            "cmd": {"idx": 2, "ps": -18, "fail_rate": 0, "gold_count": 0, "rainbow_count": 0, "total_stat_gain": 60},
+        }]
+        eb_nc = lc.eval_equip_boost_shop_advice("equip_boost_free", lc.STORE_ITEM_CATALOG[1182], 130, st_w5, scored_no_crit, 31, 2)
+        self.assertFalse(eb_nc["recommend"])
+
     def test_weekend_sat_train_headline_surfaces_fail_rate(self):
         """实盘回归：周六百目鬼低体加训无药清零失败率时，顶栏主路线标题必须显式标出 ⚠️X%失败；
         若商店有稳药先喝清零失败率，则不再误标失败率。"""

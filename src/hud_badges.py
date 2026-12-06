@@ -111,10 +111,10 @@ ACCENT_PALETTES = {
 
 
 def extract_active_char_id(state: Optional[dict]) -> Optional[int]:
-    """从育成状态中提取当前主练/预选角色 char_id（如 1002 龙宫寺、1046 希雅）。"""
+    """从育成状态中提取当前主练/预选角色 char_id（如 1002 龙宫寺、1046 希雅）；选人编队期 pre_edu_char_id 优先于上局残留 main_char_id。"""
     if not isinstance(state, dict):
         return None
-    for key in ("main_char_id", "pre_edu_char_id", "char_id"):
+    for key in ("pre_edu_char_id", "main_char_id", "char_id"):
         raw = state.get(key)
         if raw is None or raw == "":
             continue
@@ -246,6 +246,7 @@ DEFAULT_HUD_ANCHORS = {
     },
     "weekend_map": {
         "entry_btn": {"rx": 0.837, "ry": 0.856, "top_edge_ry": 0.790},
+        "sat_train_btn": {"rx": 0.860, "ry": 0.665, "top_edge_ry": 0.614},
         "restaurant_work": {"rx": 0.178, "ry": 0.595},
         "arcade_game": {"rx": 0.465, "ry": 0.360},
         "street_gashapon": {"rx": 0.560, "ry": 0.785},
@@ -266,13 +267,13 @@ DEFAULT_HUD_ANCHORS = {
         }
     },
     "park_screen": {
-        "walk": {"rx": 0.295, "ry": 0.452},
-        "boat": {"rx": 0.501, "ry": 0.451},
-        "picnic": {"rx": 0.705, "ry": 0.452},
+        "walk": {"rx": 0.291, "ry": 0.465, "bottom_edge_ry": 0.626},
+        "boat": {"rx": 0.503, "ry": 0.465, "bottom_edge_ry": 0.626},
+        "picnic": {"rx": 0.715, "ry": 0.465, "bottom_edge_ry": 0.626},
     },
     "restaurant_screen": {
-        "light": {"rx": 0.365, "ry": 0.452},
-        "heavy": {"rx": 0.635, "ry": 0.452},
+        "light": {"rx": 0.398, "ry": 0.450, "bottom_edge_ry": 0.626},
+        "heavy": {"rx": 0.602, "ry": 0.450, "bottom_edge_ry": 0.626},
     },
     "skill_choice_screen": {
         "options": {
@@ -480,6 +481,9 @@ def compute_badge_position(
         if anchor == "bottom_center":
             tx = ax - pw // 2
             ty = ay - ph + 2
+        elif anchor == "top_center":
+            tx = ax - pw // 2
+            ty = ay
         elif anchor == "center":
             tx = ax - pw // 2
             ty = ay - ph // 2
@@ -1267,6 +1271,11 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
         top_ev = float(wk.get("best_ev", sat_trains[0].get("route_ev", sat_trains[0]["score"])))
         is_two_day_tr = bool(wk.get("is_two_day_plan"))
         act_map_tr = wk.get("act_ev_map") or {}
+        best_act_tr = wk.get("best_act")
+        outing_is_best = bool(best_act_tr and int(best_act_tr[0]) != 0)
+        out_lbl_tr = {6: "扭蛋", 3: "街机", 8: "打工", 1: "公园"}.get(
+            int(best_act_tr[0]) if best_act_tr else -1, "外出"
+        )
         if show_train:
             max_n = 3 if show_sec else 1
             for rank_i, t_item in enumerate(sat_trains[:max_n]):
@@ -1276,7 +1285,7 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
                 t_ev = float(t_item.get("route_ev", t_item["score"]))
                 sat_one_ev = (act_map_tr.get((0, int(t_item["idx"]))) or {}).get("sat_ev", t_item.get("score"))
                 sat_sfx = f" (今{sat_one_ev:+.0f})" if (is_two_day_tr and sat_one_ev is not None) else ""
-                if rank_i == 0:
+                if rank_i == 0 and not outing_is_best:
                     r_txt = format_train_subject_markup(
                         t_item, state, stat_names=snames, style_key="best", include_tag=True
                     ) + sat_sfx
@@ -1287,6 +1296,28 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
                         "ry": b_coord["ry"],
                         "anchor": "right",
                         "style": "best",
+                    })
+                elif rank_i == 0 and outing_is_best:
+                    warn_sfx = (
+                        f"退回{out_lbl_tr}({top_ev:.0f})"
+                        if (not is_two_day_tr and top_ev > t_ev + 0.5)
+                        else f"退回{out_lbl_tr}更优"
+                    )
+                    r_txt = format_train_subject_markup(
+                        t_item,
+                        state,
+                        stat_names=snames,
+                        style_key="warn",
+                        include_tag=False,
+                        suffix_warn=warn_sfx,
+                    )
+                    specs.append({
+                        "left": f"两天{t_ev:.0f}" if is_two_day_tr else f"EV {t_ev:.0f}",
+                        "right": r_txt,
+                        "rx": right_rx,
+                        "ry": b_coord["ry"],
+                        "anchor": "right",
+                        "style": "warn",
                     })
                 elif show_sec:
                     diff = max(0.0, top_ev - t_ev)
@@ -1481,7 +1512,7 @@ def _prepare_weekend_context(ctx: dict, mode: str) -> tuple[Optional[dict], list
     show_shop = ctx["show_shop"]
     anc = ctx["anc"]
 
-    if mode not in ("weekend_main", "weekend_map") and not show_weekend and not note_egg_alert:
+    if mode not in ("weekend_main", "weekend_map", "weekend_park", "weekend_restaurant") and not show_weekend and not note_egg_alert:
         return None, [], ([], "")
     if not wk:
         return None, [], ([], "")
@@ -1490,7 +1521,12 @@ def _prepare_weekend_context(ctx: dict, mode: str) -> tuple[Optional[dict], list
     sh_btn = anc.get("main_screen", {}).get(
         "shop_entry", {"rx": 0.920, "ry": 0.165, "badge_rx": 0.862, "badge_ry": 0.215}
     )
-    if (show_shop or (mode == "weekend_main" and note_egg_alert)) and mode in ("weekend_main", "weekend_map"):
+    if (show_shop or (mode == "weekend_main" and note_egg_alert)) and mode in (
+        "weekend_main",
+        "weekend_map",
+        "weekend_park",
+        "weekend_restaurant",
+    ):
         specs.extend(
             _build_weekend_stacked_side_specs(
                 wk,
@@ -1505,7 +1541,7 @@ def _prepare_weekend_context(ctx: dict, mode: str) -> tuple[Optional[dict], list
             )
         )
 
-    if mode in ("weekend_main", "weekend_map") and not show_weekend and not note_egg_alert:
+    if mode in ("weekend_main", "weekend_map", "weekend_park", "weekend_restaurant") and not show_weekend and not note_egg_alert:
         if specs:
             shop_msg = wk.get("hud_free_tip") or wk.get("hud_shop_tip") or "右上角商店有可买好货"
             return None, specs, (
@@ -1606,7 +1642,9 @@ def _build_badges_weekend_main(ctx: dict) -> tuple[list[dict], str]:
     left_main_ev = f"★ 两天{best_ev:.0f}" if is_two_day else f"★ EV {best_ev:.0f}"
     wm_a = anc.get("weekend_map", {})
     entry_btn = wm_a.get("entry_btn", {"rx": 0.837, "ry": 0.856, "top_edge_ry": 0.790})
-    tr_btn = anc.get("main_screen", {}).get("train_entry", {"rx": 0.840, "ry": 0.868, "top_edge_ry": 0.790})
+    sat_btn = wm_a.get("sat_train_btn") or {"rx": 0.860, "ry": 0.665, "top_edge_ry": 0.614}
+    sat_rx = float(sat_btn.get("rx", 0.860))
+    sat_top_ry = float(sat_btn.get("top_edge_ry", float(sat_btn.get("ry", 0.665)) - 0.051))
     has_wt = bool(wk.get("has_weekend_train") and wk.get("best_train_opt"))
     if has_wt and best_act[0] == 0:
         top_t = wk["best_train_opt"]["train_item"]
@@ -1615,8 +1653,8 @@ def _build_badges_weekend_main(ctx: dict) -> tuple[list[dict], str]:
             "right": format_train_subject_markup(
                 top_t, state, stat_names=snames, style_key="best", include_tag=False, prefix="加训·"
             ) + sat_cur_sfx,
-            "rx": tr_btn["rx"],
-            "ry": float(tr_btn.get("top_edge_ry", 0.790)),
+            "rx": sat_rx,
+            "ry": sat_top_ry,
             "anchor": "bottom_center",
             "style": "best",
             "tail": True,
@@ -1646,6 +1684,9 @@ def _build_badges_weekend_map(ctx: dict) -> tuple[list[dict], str]:
     act_ev_map = wk.get("act_ev_map") or {}
     note_egg_alert = wk.get("note_egg_alert")
     is_two_day_map = bool(wk.get("is_two_day_plan"))
+    best_act_map = wk.get("best_act") or (8, 19)
+    best_ev_map = float(wk.get("best_ev", 0.0))
+    train_is_best = bool(best_act_map and int(best_act_map[0]) == 0)
     wm_a = anc.get("weekend_map", {})
 
     bldg_cands = []
@@ -1679,7 +1720,7 @@ def _build_badges_weekend_map(ctx: dict) -> tuple[list[dict], str]:
                         else f"笔记继承·差{note_egg_alert.get('short_gold', 0)}金"
                     )
             sat_b_sfx = f"(今{b_sat_ev:+.0f})" if (is_two_day_map and b_sat_ev is not None) else ""
-            if r_i == 0:
+            if r_i == 0 and not train_is_best:
                 specs.append({
                     "left": f"★ 两天{b_ev:.0f}" if is_two_day_map else f"★ EV {b_ev:.0f}",
                     "right": f"{b_lbl}{sat_b_sfx}",
@@ -1687,6 +1728,21 @@ def _build_badges_weekend_map(ctx: dict) -> tuple[list[dict], str]:
                     "ry": bc["ry"] - 0.068,
                     "anchor": "bottom_center",
                     "style": "best",
+                    "tail": True,
+                })
+            elif r_i == 0 and train_is_best:
+                back_sfx = (
+                    f"退回加训({best_ev_map:.0f})"
+                    if (not is_two_day_map and best_ev_map > b_ev + 0.5)
+                    else "退回加训更优"
+                )
+                specs.append({
+                    "left": f"两天{b_ev:.0f}" if is_two_day_map else f"EV {b_ev:.0f}",
+                    "right": f"{b_lbl}{sat_b_sfx}·{back_sfx}",
+                    "rx": bc["rx"],
+                    "ry": bc["ry"] - 0.068,
+                    "anchor": "bottom_center",
+                    "style": "warn",
                     "tail": True,
                 })
             elif show_sec:
@@ -1865,45 +1921,87 @@ def _build_badges_weekend_minigame(ctx: dict) -> tuple[list[dict], str]:
     return specs, _format_weekend_trough(wk, catalog=ctx["catalog"])
 
 
+def _is_travel_confirm_popup_open(state: Optional[dict]) -> bool:
+    """判断公园/餐厅点击圆圈后的居中确认详情窗 (edu_travel_selection_info_view) 是否正处于打开态。"""
+    if not isinstance(state, dict):
+        return False
+    views = state.get("active_ui_views") or ()
+    for v in views:
+        vs = v.strip() if isinstance(v, str) else str(v).strip()
+        if vs == "edu_travel_selection_info_view" or vs.endswith(".edu_travel_selection_info_view"):
+            return True
+    return False
+
+
 def _build_badges_weekend_park(ctx: dict) -> tuple[list[dict], str]:
     wk, specs, early = _prepare_weekend_context(ctx, "weekend_park")
     if early is not None:
         return early
     assert wk is not None
+    state = ctx["state"]
+    if _is_travel_confirm_popup_open(state) or not ctx["show_weekend"]:
+        return specs, _format_weekend_trough(wk, catalog=ctx["catalog"])
     anc = ctx["anc"]
     show_sec = ctx["show_sec"]
     act_ev_map = wk.get("act_ev_map") or {}
+    is_two_day = bool(wk.get("is_two_day_plan"))
+    best_act = wk.get("best_act") or (8, 19)
+    best_ev = float(wk.get("best_ev", 0.0))
+    park_is_best = bool(best_act and int(best_act[0]) == 1)
+    other_lbl = {0: "加训", 6: "扭蛋", 3: "街机", 8: "打工"}.get(
+        int(best_act[0]) if best_act else -1, "大地图"
+    )
 
     pk_a = anc.get("park_screen", {})
     pk_cands = []
     if (1, 14) in act_ev_map:
-        pk_cands.append(("picnic", "野餐回体", act_ev_map[(1, 14)]["total_ev"]))
+        pk_cands.append(("picnic", "野餐回体", act_ev_map[(1, 14)]["total_ev"], act_ev_map[(1, 14)].get("sat_ev")))
     if (1, 13) in act_ev_map:
-        pk_cands.append(("boat", "划船散心", act_ev_map[(1, 13)]["total_ev"]))
+        pk_cands.append(("boat", "划船散心", act_ev_map[(1, 13)]["total_ev"], act_ev_map[(1, 13)].get("sat_ev")))
+    if (1, 12) in act_ev_map:
+        pk_cands.append(("walk", "散步赚金", act_ev_map[(1, 12)]["total_ev"], act_ev_map[(1, 12)].get("sat_ev")))
     pk_cands.sort(key=lambda x: x[2], reverse=True)
-    for r_i, (pk_k, pk_lbl, pk_ev) in enumerate(pk_cands[:2]):
+    for r_i, (pk_k, pk_lbl, pk_ev, pk_sat_ev) in enumerate(pk_cands[:2]):
         pc = pk_a.get(pk_k)
         if not pc:
             continue
-        if r_i == 0:
+        # 锚定在圆圈+绿字收益正下方的草地空白带，彻底避开圆圈顶部的队友头像气泡、标题横幅与火焰特活角标
+        pk_bot_ry = float(pc.get("bottom_edge_ry", float(pc.get("ry", 0.465)) + 0.161))
+        sat_sfx = f"(今{pk_sat_ev:+.0f})" if (is_two_day and pk_sat_ev is not None) else ""
+        if r_i == 0 and park_is_best:
             specs.append({
-                "left": f"★ EV {pk_ev:.0f}",
-                "right": pk_lbl,
+                "left": f"★ 两天{pk_ev:.0f}" if is_two_day else f"★ EV {pk_ev:.0f}",
+                "right": f"{pk_lbl}{sat_sfx}",
                 "rx": pc["rx"],
-                "ry": pc["ry"] - 0.115,
-                "anchor": "bottom_center",
+                "ry": pk_bot_ry,
+                "anchor": "top_center",
                 "style": "best",
-                "tail": True,
+                "tail": False,
+            })
+        elif r_i == 0 and not park_is_best:
+            back_sfx = (
+                f"退回{other_lbl}({best_ev:.0f})"
+                if (not is_two_day and best_ev > pk_ev + 0.5)
+                else f"退回{other_lbl}更优"
+            )
+            specs.append({
+                "left": f"两天{pk_ev:.0f}" if is_two_day else f"EV {pk_ev:.0f}",
+                "right": f"{pk_lbl}{sat_sfx}·{back_sfx}",
+                "rx": pc["rx"],
+                "ry": pk_bot_ry,
+                "anchor": "top_center",
+                "style": "warn",
+                "tail": False,
             })
         elif show_sec:
             specs.append({
-                "left": f"EV {pk_ev:.0f}",
-                "right": pk_lbl,
+                "left": f"两天{pk_ev:.0f}" if is_two_day else f"EV {pk_ev:.0f}",
+                "right": f"{pk_lbl}{sat_sfx}",
                 "rx": pc["rx"],
-                "ry": pc["ry"] - 0.115,
-                "anchor": "bottom_center",
+                "ry": pk_bot_ry,
+                "anchor": "top_center",
                 "style": "second",
-                "tail": True,
+                "tail": False,
             })
     return specs, _format_weekend_trough(wk, catalog=ctx["catalog"])
 
@@ -1913,40 +2011,67 @@ def _build_badges_weekend_restaurant(ctx: dict) -> tuple[list[dict], str]:
     if early is not None:
         return early
     assert wk is not None
+    state = ctx["state"]
+    if _is_travel_confirm_popup_open(state) or not ctx["show_weekend"]:
+        return specs, _format_weekend_trough(wk, catalog=ctx["catalog"])
     anc = ctx["anc"]
     show_sec = ctx["show_sec"]
     act_ev_map = wk.get("act_ev_map") or {}
+    is_two_day = bool(wk.get("is_two_day_plan"))
+    best_act = wk.get("best_act") or (8, 19)
+    best_ev = float(wk.get("best_ev", 0.0))
+    rest_is_best = bool(best_act and int(best_act[0]) == 8)
+    other_lbl = {0: "加训", 6: "扭蛋", 3: "街机", 1: "公园"}.get(
+        int(best_act[0]) if best_act else -1, "大地图"
+    )
 
     rs_a = anc.get("restaurant_screen", {})
     rs_cands = []
     if (8, 19) in act_ev_map:
-        rs_cands.append(("light", "轻度打工", act_ev_map[(8, 19)]["total_ev"]))
+        rs_cands.append(("light", "轻度打工", act_ev_map[(8, 19)]["total_ev"], act_ev_map[(8, 19)].get("sat_ev")))
     if (8, 20) in act_ev_map:
-        rs_cands.append(("heavy", "重度打工", act_ev_map[(8, 20)]["total_ev"]))
+        rs_cands.append(("heavy", "重度打工", act_ev_map[(8, 20)]["total_ev"], act_ev_map[(8, 20)].get("sat_ev")))
     rs_cands.sort(key=lambda x: x[2], reverse=True)
-    for r_i, (rk_k, rk_lbl, rk_ev) in enumerate(rs_cands[:2]):
+    for r_i, (rk_k, rk_lbl, rk_ev, rk_sat_ev) in enumerate(rs_cands[:2]):
         rc = rs_a.get(rk_k)
         if not rc:
             continue
-        if r_i == 0:
+        rk_bot_ry = float(rc.get("bottom_edge_ry", float(rc.get("ry", 0.450)) + 0.176))
+        sat_sfx = f"(今{rk_sat_ev:+.0f})" if (is_two_day and rk_sat_ev is not None) else ""
+        if r_i == 0 and rest_is_best:
             specs.append({
-                "left": f"★ EV {rk_ev:.0f}",
-                "right": rk_lbl,
+                "left": f"★ 两天{rk_ev:.0f}" if is_two_day else f"★ EV {rk_ev:.0f}",
+                "right": f"{rk_lbl}{sat_sfx}",
                 "rx": rc["rx"],
-                "ry": rc["ry"] - 0.115,
-                "anchor": "bottom_center",
+                "ry": rk_bot_ry,
+                "anchor": "top_center",
                 "style": "best",
-                "tail": True,
+                "tail": False,
+            })
+        elif r_i == 0 and not rest_is_best:
+            back_sfx = (
+                f"退回{other_lbl}({best_ev:.0f})"
+                if (not is_two_day and best_ev > rk_ev + 0.5)
+                else f"退回{other_lbl}更优"
+            )
+            specs.append({
+                "left": f"两天{rk_ev:.0f}" if is_two_day else f"EV {rk_ev:.0f}",
+                "right": f"{rk_lbl}{sat_sfx}·{back_sfx}",
+                "rx": rc["rx"],
+                "ry": rk_bot_ry,
+                "anchor": "top_center",
+                "style": "warn",
+                "tail": False,
             })
         elif show_sec:
             specs.append({
-                "left": f"EV {rk_ev:.0f}",
-                "right": rk_lbl,
+                "left": f"两天{rk_ev:.0f}" if is_two_day else f"EV {rk_ev:.0f}",
+                "right": f"{rk_lbl}{sat_sfx}",
                 "rx": rc["rx"],
-                "ry": rc["ry"] - 0.115,
-                "anchor": "bottom_center",
+                "ry": rk_bot_ry,
+                "anchor": "top_center",
                 "style": "second",
-                "tail": True,
+                "tail": False,
             })
     return specs, _format_weekend_trough(wk, catalog=ctx["catalog"])
 
@@ -2354,6 +2479,90 @@ def hit_test_train_back_click(
     if mode != "ycjm02" or not game_rect or not isinstance(state, dict):
         return False
     if state.get("train_anim_lock") or state.get("store_open") or state.get("in_story_choice"):
+        return False
+    content_rect = compute_game_content_box(game_rect) or game_rect
+    gx, gy, gw, gh = content_rect
+    if gw <= 0 or gh <= 0:
+        return False
+    nrx = (float(px) - float(gx)) / float(gw)
+    nry = (float(py) - float(gy)) / float(gh)
+    if not (0.0 <= nrx <= 1.0 and 0.0 <= nry <= 1.0):
+        return False
+
+    anc = anchors or DEFAULT_HUD_ANCHORS
+    back_btn = (anc.get("train_screen") or {}).get("back_btn") or {"rx": 0.950, "ry": 0.045}
+    brx = float(back_btn.get("rx", 0.950))
+    bry = float(back_btn.get("ry", 0.045))
+    x_min = max(0.895, brx - 0.055)
+    x_max = min(0.995, brx + 0.045)
+    y_min = max(0.008, bry - 0.035)
+    y_max = min(0.095, bry + 0.048)
+    return (x_min <= nrx <= x_max) and (y_min <= nry <= y_max)
+
+
+def hit_test_weekend_outing_entry_click(
+    mode: str,
+    state: Optional[dict],
+    game_rect: Optional[tuple[int, int, int, int]],
+    px: int,
+    py: int,
+    anchors: Optional[dict] = None,
+) -> bool:
+    """
+    判断屏幕坐标 (px, py) 是否落在周末一级主界面 (weekend_main) 右下「外出」按钮热区内，
+    用于带百目鬼周六点「外出」展开 4 栋建筑大地图（游戏零日志）时零延迟预切至 weekend_map。
+    """
+    if mode != "weekend_main" or not game_rect or not isinstance(state, dict):
+        return False
+    if state.get("train_anim_lock") or state.get("store_open") or state.get("in_story_choice"):
+        return False
+    content_rect = compute_game_content_box(game_rect) or game_rect
+    gx, gy, gw, gh = content_rect
+    if gw <= 0 or gh <= 0:
+        return False
+    nrx = (float(px) - float(gx)) / float(gw)
+    nry = (float(py) - float(gy)) / float(gh)
+    if not (0.0 <= nrx <= 1.0 and 0.0 <= nry <= 1.0):
+        return False
+
+    anc = anchors or DEFAULT_HUD_ANCHORS
+    ent_btn = (anc.get("weekend_map") or {}).get("entry_btn") or {
+        "rx": 0.837,
+        "ry": 0.856,
+        "top_edge_ry": 0.790,
+    }
+    erx = float(ent_btn.get("rx", 0.837))
+    ery = float(ent_btn.get("ry", 0.856))
+    top_ry = float(ent_btn.get("top_edge_ry", 0.790))
+    x_min = max(0.730, erx - 0.105)
+    x_max = min(0.968, erx + 0.125)
+    y_min = max(0.775, top_ry - 0.005)
+    y_max = min(0.960, ery + 0.090)
+    return (x_min <= nrx <= x_max) and (y_min <= nry <= y_max)
+
+
+def hit_test_weekend_back_click(
+    mode: str,
+    state: Optional[dict],
+    game_rect: Optional[tuple[int, int, int, int]],
+    px: int,
+    py: int,
+    anchors: Optional[dict] = None,
+) -> bool:
+    """
+    判断屏幕坐标 (px, py) 是否落在周末外出子界面 (weekend_park / weekend_restaurant)
+    或带百目鬼周六大地图 (weekend_map + weekend_train) 右上角「返回」按钮热区内，
+    用于游戏返回不打日志时瞬间退回上一层（公园/餐厅 -> weekend_map；周六大地图 -> weekend_main）。
+    """
+    if not game_rect or not isinstance(state, dict):
+        return False
+    if mode not in ("weekend_park", "weekend_restaurant") and not (
+        mode == "weekend_map" and bool(state.get("weekend_train"))
+    ):
+        return False
+    if state.get("train_anim_lock") or state.get("store_open") or state.get("in_story_choice"):
+        return False
+    if _is_travel_confirm_popup_open(state):
         return False
     content_rect = compute_game_content_box(game_rect) or game_rect
     gx, gy, gw, gh = content_rect

@@ -39,6 +39,7 @@ function getLiveMainCharInfo(liveData = state.liveLast) {
     id: cid,
     name: meta.short_name || String(edu.main_name || cid),
     isRunning: liveData.status === "running_edu",
+    isPreEdu: Boolean(edu.is_pre_edu),
   };
 }
 
@@ -247,7 +248,7 @@ function renderPlannerBanner(c, opts = {}) {
             <span class="char-banner-name">${esc(c.show_name || c.short_name || meta.show_name || meta.short_name)}</span>
             <span class="badge badge-blue">${esc(c.best_pos || meta.best_pos || c.pos || meta.pos || "?")}</span>
             ${meta.owned ? '<span class="badge badge-green">已拥有</span>' : '<span class="badge">图鉴</span>'}
-            ${isLiveCurrent ? `<span class="badge badge-live" title="已自动对齐当前实时面板中的育成主力">● ${liveInfo.isRunning ? "实时对局" : "最近对局"}</span>` : ""}
+            ${isLiveCurrent ? `<span class="badge badge-live" title="已自动对齐当前实时面板中的育成主力">● ${liveInfo.isRunning ? "实时对局" : liveInfo.isPreEdu ? "备战选人" : "最近对局"}</span>` : ""}
             <span class="mini-btn active char-banner-switch-pill">▸ 换人</span>
           </div>
           <div class="panel-sub">${esc(subBits.join(" · ") || "点击切换目标角色")}</div>

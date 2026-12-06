@@ -229,6 +229,7 @@ function getLiveMainCharInfo(liveData = state.liveLast) {
     id: cid,
     name: ch.short_name || String(edu.main_name || cid),
     isRunning: liveData.status === "running_edu",
+    isPreEdu: Boolean(edu.is_pre_edu),
   };
 }
 
@@ -509,7 +510,7 @@ export function renderCompatSandbox() {
       <div class="slot-head">
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
           <span class="slot-label">育成主力 C</span>
-          ${isLiveCurrent ? `<span class="badge badge-live" title="已自动对齐当前实时面板中的育成主力">● ${liveInfo.isRunning ? "实时对局" : "最近对局"}</span>` : ""}
+          ${isLiveCurrent ? `<span class="badge badge-live" title="已自动对齐当前实时面板中的育成主力">● ${liveInfo.isRunning ? "实时对局" : liveInfo.isPreEdu ? "备战选人" : "最近对局"}</span>` : ""}
         </div>
         <div style="display:flex;align-items:center;gap:5px">
           ${showBackToLive ? `<button class="mini-btn is-live" type="button" id="btn-compat-back-live" title="切回实时面板中的当前主力（${esc(liveInfo.name)}）并恢复自动跟随">↺ ${esc(liveInfo.name)}</button>` : ""}

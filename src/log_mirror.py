@@ -77,6 +77,8 @@ class LiveLogMirror:
         self.state = lc.make_initial_state()
         self._init_visual_mirror_state()
         self.cur_main_actor_id: Optional[int] = None
+        self.has_edu_run: bool = False
+        self.run_ended: bool = False
         self.last_train_cmds: list = []
         self.train_cmds_seq: int = 0
         self._skill_buf = [""]
@@ -206,6 +208,8 @@ class LiveLogMirror:
         """开新局 (education.cs_start_education) 时彻底清空上一局残留状态（器材映射/哨子事件标记/训次/商店等）。"""
         preserved_aid = None if clear_main_actor else self.cur_main_actor_id
         self.state = lc.make_initial_state()
+        self.has_edu_run = False
+        self.run_ended = False
         if clear_main_actor:
             self.cur_main_actor_id = None
         self._init_visual_mirror_state(preserve_main_actor_id=preserved_aid)
@@ -334,10 +338,14 @@ class LiveLogMirror:
                 rpc_name = rm_all.group(1)
                 if rpc_name == "education.cs_start_education":
                     self._reset_for_new_run()
+                    self.has_edu_run = True
+                    self.run_ended = False
                     am_start = re.search(r"(?:initactor_cfg_id|actor_cfg_id|actor_id)\s*=\s*(\d+)", line)
                     if am_start:
                         self._set_cur_main_actor_id(int(am_start.group(1)))
                 elif rpc_name == "education.cs_edu_initactor_record":
+                    if self.has_edu_run:
+                        self.run_ended = True
                     am_init = re.search(r"initactor_cfg_id\s*=\s*(\d+)", line)
                     if am_init:
                         self._set_cur_main_actor_id(int(am_init.group(1)))
@@ -381,10 +389,19 @@ class LiveLogMirror:
                 ):
                     self.state["store_buy_pending"] = False
                     self.state["slot_machine_pending"] = False
+                    if rpc_name == "education.cs_end_education":
+                        self.run_ended = True
+                    elif rpc_name == "education.cs_restore_education":
+                        self.has_edu_run = True
+                        self.run_ended = False
                     if rpc_name != "education.cs_restore_education":
                         self._set_train_cmds([])
                 if record_events:
                     events.append({"kind": "rpc", "name": rpc_name})
+
+        # 监听育成正式结算回包（确保正常完赛/提前放弃均将 run_ended 置位，防回大厅后误判仍在局内）
+        if "dispatch:" in line and "education.sc_education_result" in line:
+            self.run_ended = True
 
         # 监听笔记分解/合成回包（供出 7 阶彩自动入库精准触发）
         if "dispatch:" in line and "note." in line:
@@ -453,6 +470,9 @@ class LiveLogMirror:
                 op, vn = um.group(1), um.group(2).rsplit(".", 1)[-1]
                 if vn == "edu_store_view" and op in ("OpenUIView", "CloseUIView", "HideUIView"):
                     self.state["store_buy_pending"] = False
+                if vn == "education_train_view_v3" and op == "OpenUIView":
+                    self.has_edu_run = True
+                    self.run_ended = False
                 if vn == "slot_machine_view" and op in ("CloseUIView", "HideUIView"):
                     self.state["slot_machine_pending"] = False
                 if vn in TRACKED_VISUAL_VIEW_FLAGS:
@@ -473,6 +493,11 @@ class LiveLogMirror:
             if em:
                 st_val = int(em.group(1))
                 self.state["store_buy_pending"] = False
+                if st_val == 5:
+                    self.run_ended = True
+                elif st_val > 0:
+                    self.has_edu_run = True
+                    self.run_ended = False
                 if st_val != 21:
                     self.state["slot_machine_pending"] = False
                 if record_events:
@@ -486,6 +511,9 @@ class LiveLogMirror:
                 self._edu_buf = ""
 
         ui_res = lc.update_ui_state_from_line(self.state, line, self._skill_buf)
+        if self.state.get("ycjm_scene") in ("ycjm01", "ycjm02"):
+            self.has_edu_run = True
+            self.run_ended = False
         if self.state.get("pre_edu_char_id"):
             self._set_cur_main_actor_id(int(self.state["pre_edu_char_id"]))
         elif self.state.get("main_char_id"):
@@ -501,7 +529,15 @@ class LiveLogMirror:
             self._edu_buf = ""
             prev_exp_round = int(self.state.get("exp_round") or 0)
             lc.update_state_from_token(self.state, tok)
-            if self.state.get("main_char_id"):
+            if not self.run_ended and (
+                "experience_round" in tok
+                or "train_cmds" in tok
+                or "round_type" in tok
+            ):
+                self.has_edu_run = True
+            if self.state.get("pre_edu_char_id"):
+                self._set_cur_main_actor_id(int(self.state["pre_edu_char_id"]))
+            elif self.state.get("main_char_id"):
                 self._set_cur_main_actor_id(int(self.state["main_char_id"]))
             cur_exp_round = int(self.state.get("exp_round") or 0)
             cur_round_type = int(self.state.get("round_type", 1) or 1)

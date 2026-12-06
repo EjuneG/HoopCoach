@@ -756,6 +756,43 @@ class HUDControllerBase:
                     self._pred_timeout_job = None
         self.refresh_scene_overlay(self._last_state)
 
+    def _trigger_predictive_weekend_outing(self) -> None:
+        """带百目鬼周六在 weekend_main 点击右下「外出」时（游戏零日志），零延迟预切至 weekend_map。"""
+        if getattr(self, "_closing", False) or self._last_state is None or not self._last_wk_adv:
+            return
+        tok = hud_badges.build_predictive_state_token(self._last_state)
+        self._pred_view.arm(from_mode="weekend_main", target_mode="weekend_map", token=tok)
+        self._cancel_pred_timeout()
+        if self._pred_view.timeout_sec is not None:
+            timeout_ms = int(round(self._pred_view.timeout_sec * 1000)) + 30
+            try:
+                self._pred_timeout_job = self._schedule_timer_ms(timeout_ms, self._on_pred_timeout)
+            except Exception:
+                self._pred_timeout_job = None
+        self.refresh_scene_overlay(self._last_state)
+
+    def _trigger_predictive_weekend_back(self, from_mode: str) -> None:
+        """在公园/餐厅或带百目鬼周六大地图点击右上「返回」（游戏零日志）时，瞬间退回上一层。"""
+        if getattr(self, "_closing", False) or self._last_state is None:
+            return
+        tok = hud_badges.build_predictive_state_token(self._last_state)
+        if from_mode in ("weekend_park", "weekend_restaurant"):
+            # 清空本地子场景缓存，确保退回大地图后逛商店再关商店也不会回弹进旧子场景
+            self._last_state["travel_sub_scene"] = ""
+            self._last_state["weekend_map_open"] = True
+            self._pred_view.clear()
+            self._cancel_pred_timeout()
+        elif from_mode == "weekend_map" and bool(self._last_state.get("weekend_train")):
+            if self._pred_view.is_active() and self._pred_view.target_mode == "weekend_map":
+                self._pred_view.clear()
+                self._cancel_pred_timeout()
+            else:
+                self._last_state["weekend_map_open"] = False
+                self._last_state["travel_sub_scene"] = ""
+                self._pred_view.arm(from_mode="weekend_map", target_mode="weekend_main", token=tok)
+                self._cancel_pred_timeout()
+        self.refresh_scene_overlay(self._last_state)
+
     # ── 共享跨入口实时跟拍 HUD 胶囊同步 ──
 
     def _sync_live_scan_overlay(

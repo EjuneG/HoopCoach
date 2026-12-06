@@ -3083,6 +3083,191 @@ class TestRainbowNoteAutoCapture(unittest.TestCase):
             p_gt = na.load_note_pool(pool_file2)
             self.assertEqual(list(p_gt["own_notes"].keys()), ["1001655111715509"])
 
+    def test_trans_single_popup_ocr_name_overrides_hist_neighbor_issue20(self):
+        """回归 Issue #20：单卡传承结果弹窗右上白字角色名精确命中时必须压过 HSV 直方图近邻（毒岛 vs 野上）。"""
+        from unittest import mock
+        import note_card_parser as ncp
+
+        chars = {
+            1018: {
+                "id": 1018,
+                "short_name": "毒岛",
+                "show_name": "毒岛 黛也",
+                "aliases": ["毒岛", "毒岛 黛也", "毒岛黛也", "毒岛·黛也"],
+                "released": True,
+            },
+            1037: {
+                "id": 1037,
+                "short_name": "野上",
+                "show_name": "野上 泷",
+                "aliases": ["野上", "野上 泷"],
+                "released": True,
+            },
+            1039: {
+                "id": 1039,
+                "short_name": "林原",
+                "show_name": "林原 树里",
+                "aliases": ["林原", "林原 树里"],
+                "released": True,
+            },
+            1043: {
+                "id": 1043,
+                "short_name": "林",
+                "show_name": "林珠铃",
+                "aliases": ["林", "林珠铃"],
+                "released": False,
+            },
+        }
+
+        # 1. `_match_actor_by_name_text` 覆盖 show_name / aliases / 单字防误撞
+        m_short = ncp._match_actor_by_name_text("毒岛", chars)
+        self.assertEqual((m_short["actor_id"], m_short["match_kind"]), (1018, "exact"))
+        m_show = ncp._match_actor_by_name_text("毒岛 黛也", chars)
+        self.assertEqual((m_show["actor_id"], m_show["match_kind"]), (1018, "exact"))
+        m_alias = ncp._match_actor_by_name_text("毒岛·黛也", chars)
+        self.assertEqual((m_alias["actor_id"], m_alias["match_kind"]), (1018, "exact"))
+        m_linyuan = ncp._match_actor_by_name_text("林原", chars)
+        self.assertEqual((m_linyuan["actor_id"], m_linyuan["match_kind"]), (1039, "exact"))
+        m_lin = ncp._match_actor_by_name_text("林", chars)
+        self.assertEqual((m_lin["actor_id"], m_lin["match_kind"]), (1043, "exact"))
+
+        # 构造最小合规 1920x1080 单卡传承弹窗画布（外围暗遮罩 + 中部 4 条暗横线）
+        def _make_trans_popup_canvas():
+            im = Image.new("RGB", (1920, 1080), (60, 65, 72))
+            draw = ImageDraw.Draw(im)
+            # 卡片亮底区
+            draw.rectangle((715, 300, 1205, 960), fill=(246, 240, 245))
+            # 基础属性 4 条暗水平线（h1=40, gap=12, h2=40）
+            for ly in (557, 597, 609, 649):
+                draw.line((745, ly, 1175, ly), fill=(35, 38, 45), width=2)
+            return im
+
+        class _FakeMatcher:
+            def __init__(self, hist_ret):
+                self.chars_by_id = chars
+                self._hist_ret = hist_ret
+
+            def ensure_loaded(self):
+                pass
+
+            def match_color_hist(self, *args, **kwargs):
+                return dict(self._hist_ret) if self._hist_ret is not None else None
+
+        class _SeqOcr:
+            def __init__(self, name_responses):
+                self._name_responses = list(name_responses)
+                self.name_calls = 0
+
+            def recognize_text(self, crop):
+                cw, ch = crop.size
+                # name_crop 约 190x95（重试 2x 后约 380x190），与词条整块区（~420x250+）明显区分
+                if cw <= 400 and ch <= 210 and self._name_responses:
+                    self.name_calls += 1
+                    return self._name_responses.pop(0)
+                return {"ok": True, "text": "", "lines": [], "confidence": 0.0}
+
+        canvas = _make_trans_popup_canvas()
+
+        # 2. 复现毒岛 630 分被野上高分近邻 (0.82 >= 0.72) 误抢：OCR 精确命中「毒岛」应压倒直方图
+        hist_nogami = {"actor_id": 1037, "actor_name": "野上", "confidence": 0.82, "gap": 0.05, "template_source": "color_hist"}
+        ocr_exact = _SeqOcr([{"ok": True, "text": "毒岛", "lines": ["毒岛"], "confidence": 0.99}])
+        with mock.patch.object(ncp, "_extract_score_from_crop", return_value=630), \
+             mock.patch.object(ncp, "classify_note_border_rank", return_value=7):
+            res = ncp._scan_real_note_trans_single_popup(
+                canvas,
+                avatar_matcher=_FakeMatcher(hist_nogami),
+                ocr_engine=ocr_exact,
+                read_stats=False,
+            )
+        self.assertIsNotNone(res)
+        self.assertEqual(res["cards"][0]["actor_id"], 1018)
+        self.assertEqual(res["cards"][0]["actor_name"], "毒岛")
+        self.assertEqual(ocr_exact.name_calls, 1)
+
+        # 3. 首次彩卡亮底未读出 → 触发 2x 放大增强重试并用 lines 兜底读出「毒岛 黛也」
+        ocr_retry = _SeqOcr([
+            {"ok": True, "text": "", "lines": [], "confidence": 0.0},
+            {"ok": True, "text": "", "lines": ["毒岛 黛也"], "confidence": 0.96},
+        ])
+        with mock.patch.object(ncp, "_extract_score_from_crop", return_value=630), \
+             mock.patch.object(ncp, "classify_note_border_rank", return_value=7):
+            res_retry = ncp._scan_real_note_trans_single_popup(
+                canvas,
+                avatar_matcher=_FakeMatcher(hist_nogami),
+                ocr_engine=ocr_retry,
+                read_stats=False,
+            )
+        self.assertIsNotNone(res_retry)
+        self.assertEqual(res_retry["cards"][0]["actor_id"], 1018)
+        self.assertEqual(ocr_retry.name_calls, 2)
+
+        # 4. 极低置信模糊子串 + 压倒性直方图守卫：保留直方图
+        hist_overwhelm = {"actor_id": 1037, "actor_name": "野上", "confidence": 0.91, "gap": 0.12, "template_source": "color_hist"}
+        ocr_noisy_sub = _SeqOcr([{"ok": True, "text": "噪点毒岛杂字", "lines": ["噪点毒岛杂字"], "confidence": 0.45}])
+        with mock.patch.object(ncp, "_extract_score_from_crop", return_value=630), \
+             mock.patch.object(ncp, "classify_note_border_rank", return_value=7):
+            res_guard = ncp._scan_real_note_trans_single_popup(
+                canvas,
+                avatar_matcher=_FakeMatcher(hist_overwhelm),
+                ocr_engine=ocr_noisy_sub,
+                read_stats=False,
+            )
+        self.assertIsNotNone(res_guard)
+        self.assertEqual(res_guard["cards"][0]["actor_id"], 1037)
+
+        # 5. 无 OCR 引擎时照旧回退直方图保持兼容
+        with mock.patch.object(ncp, "_extract_score_from_crop", return_value=630), \
+             mock.patch.object(ncp, "classify_note_border_rank", return_value=7):
+            res_no_ocr = ncp._scan_real_note_trans_single_popup(
+                canvas,
+                avatar_matcher=_FakeMatcher(hist_nogami),
+                ocr_engine=None,
+                read_stats=False,
+            )
+        self.assertIsNotNone(res_no_ocr)
+        self.assertEqual(res_no_ocr["cards"][0]["actor_id"], 1037)
+
+        # 6. 同理覆盖笔记详情弹窗 `_scan_real_note_detail_popup`（如 1023 清水被 1037 野上 0.79 抢认，右上「清水」精确拉回）
+        chars_with_shimizu = {
+            **chars,
+            1023: {
+                "id": 1023,
+                "short_name": "清水",
+                "show_name": "清水 万里",
+                "aliases": ["清水", "清水 万里"],
+                "released": True,
+            },
+        }
+        detail_canvas = Image.new("RGB", (1920, 1080), (60, 65, 72))
+        ddraw = ImageDraw.Draw(detail_canvas)
+        ddraw.rectangle((678, 142, 1242, 922), fill=(246, 240, 245))
+        for ly in (430, 480, 500, 550):
+            ddraw.line((730, ly, 1190, ly), fill=(35, 38, 45), width=2)
+
+        class _DetailMatcher(_FakeMatcher):
+            def __init__(self, hist_ret):
+                super().__init__(hist_ret)
+                self.chars_by_id = chars_with_shimizu
+
+        class _DetailOcr:
+            def recognize_text(self, crop):
+                cw, ch = crop.size
+                if cw <= 260 and ch <= 90:
+                    return {"ok": True, "text": "清水", "lines": ["清水"], "confidence": 0.999}
+                return {"ok": True, "text": "雨森契合 ★", "lines": ["雨森契合 ★"], "confidence": 0.95}
+
+        with mock.patch.object(ncp, "read_score_number", return_value=647), \
+             mock.patch.object(ncp, "classify_note_border_rank", return_value=7):
+            det_res = ncp._scan_real_note_detail_popup(
+                detail_canvas,
+                avatar_matcher=_DetailMatcher(hist_nogami),
+                ocr_engine=_DetailOcr(),
+            )
+        self.assertIsNotNone(det_res)
+        self.assertEqual(det_res["detail_note"]["actor_id"], 1023)
+        self.assertEqual(det_res["detail_note"]["actor_name"], "清水")
+        self.assertEqual(det_res["detail_note"]["score"], 647)
+
 
 if __name__ == "__main__":
     unittest.main()

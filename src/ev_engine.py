@@ -41,6 +41,7 @@ from coach_catalogs import (
     get_char_short_name,
     get_equip_pref_stat,
     get_whistle_awake_level,
+    load_strategy,
 )
 from edu_log_parser import apply_facility_book_purchase
 from edu_state_machine import (
@@ -4581,13 +4582,18 @@ def calc_weekday_shop_potion_reserve(
     if (rem_normal + rem_sat) <= 0:
         return 0, ""
 
-    # 货架上存在买得起的稳定补体药（排除 50% 赌狗怪味饮料）
+    # 货架上存在买得起的无负属性稳定补体药（排除 50% 赌狗怪味饮料与扣属性苦味饮料）
     safe_pots = []
     for it in store_items:
         if int(it.get("num", 0) or 0) <= 0:
             continue
         meta = STORE_ITEM_CATALOG.get(it.get("id"))
-        if not meta or meta.get("cat") != "stamina" or meta.get("is_gamble"):
+        if (
+            not meta
+            or meta.get("cat") != "stamina"
+            or meta.get("is_gamble")
+            or int(meta.get("stat_delta", 0) or 0) < 0
+        ):
             continue
         pot_ps = int(meta.get("ps", 0) or 0)
         pot_price = int(it.get("price", 0) or 0)
@@ -4597,12 +4603,7 @@ def calc_weekday_shop_potion_reserve(
         return 0, ""
 
     sched_ctx = get_upcoming_schedule_context(state)
-    free_heal = int(sched_ctx.get("weekday_next_turn_heal", 0) or 0)
-    # 若本周稍后还有确定性免费回体（如周一/周二看 R10+30 或海滩周一/周二看 R24+25），避免过度保守
-    if exp_r < 9 and ((exp_r - 1) // 7 == 1):
-        free_heal += 30
-    elif exp_r == 22:
-        free_heal += 25
+    next_heal = int(sched_ctx.get("weekday_next_turn_heal", 0) or 0)
 
     best_train = next((x for x in (scored_cmds or []) if x.get("idx", 0) != 0), None)
     if best_train and best_train.get("cmd"):
@@ -4613,15 +4614,19 @@ def calc_weekday_shop_potion_reserve(
     act_st = state.get("active_states", set())
     milk_mult = 0.55 if (303 in act_st or 304 in act_st) else 1.0
     per_turn_burn = (30 if (22 <= exp_r <= 26) else 22) * milk_mult
-    proj_burn = cur_burn + int(round(rem_normal * per_turn_burn)) + rem_sat * 5
 
+    # 仅防范近 1~2 训内的真实刚性断体（避免周二满体 130 被机械连扣 4 训误锁 50~70 金药钱；
+    # 周二/周三起还有 6 号意识回体与随机回体事件缓冲，只需确保「次日不破线」且「近 2 训后不明显跌穿安全线」）
     lineup_th, _ = get_lineup_ps_threshold(state)
     safe_floor = max(55, int(lineup_th or 0))
-    proj_end_ps = ps + free_heal - proj_burn
-    if proj_end_ps >= safe_floor:
+    ps_after_cur = ps + next_heal - cur_burn
+    near_normal = min(rem_normal, 1)
+    near_sat = 1 if (rem_normal == 0 and rem_sat > 0) else 0
+    proj_end_ps = ps_after_cur - int(round(near_normal * per_turn_burn)) - near_sat * 5
+    if ps_after_cur >= safe_floor and proj_end_ps >= safe_floor - 5:
         return 0, ""
 
-    deficit = safe_floor - proj_end_ps
+    deficit = max(safe_floor - ps_after_cur, safe_floor - proj_end_ps)
     # 优先预留足够覆盖缺口（至少 45 体档或最大可用档）里最便宜的稳药，确保关键时刻买得起
     need_pot_ps = min(deficit, 45)
     enough_pots = [p for p in safe_pots if p[1] >= need_pot_ps]
@@ -4693,6 +4698,85 @@ def eval_shop_bond_buy_advice(
 def calc_shop_facility_item_ev(iid: int, price: int, state: dict, strategy: dict, cur_lv_override: int | None = None) -> dict:
     """计算商店『训练设施直升书I/II』(13010..18020, +1/+2级) 的 P5 同口径动态复利 EV。"""
     return calc_shop_facility_book_p5_ev(iid, state, strategy, cur_lv_override=cur_lv_override)
+
+
+_DEFAULT_STRATEGY_CACHE: Optional[dict] = None
+
+
+def _get_default_strategy() -> dict:
+    """惰性缓存默认 training_flow 策略，确保未显式传 strategy 的平日商店入口与周末 DP 权重 100% 同源。"""
+    global _DEFAULT_STRATEGY_CACHE
+    if _DEFAULT_STRATEGY_CACHE is None:
+        try:
+            _DEFAULT_STRATEGY_CACHE = load_strategy()
+        except Exception:
+            _DEFAULT_STRATEGY_CACHE = {}
+    return _DEFAULT_STRATEGY_CACHE
+
+
+def eval_shop_facility_buy_advice(
+    iid: int,
+    price: int,
+    state: dict,
+    strategy: Optional[dict] = None,
+    scored_cmds: Optional[list] = None,
+) -> dict:
+    """
+    [待测 · EV 推荐行为改动 · 下一大版本暂不推公开仓]
+    统一商店『训练设施直升书I/II』(13010..18020) 的平日/HUD/顶栏购买建议判据：
+    - 复用 P5 设施复利模型 calc_shop_facility_book_p5_ev() 与周末 DP 同源非线性边际金价 calc_keep_gold_ev()；
+    - 严守 650 金任务、120 金彩蛋笔记底仓 (get_weekday_gold_reserve) 与本周剩余连训刚需稳药预留金 (calc_weekday_shop_potion_reserve)；
+    - 要求净收益 net_ev >= 3.0 才推荐（>= 12.0 标「必买」），防止边缘抖动与跨周底仓击穿。
+    """
+    meta = STORE_ITEM_CATALOG.get(iid) or {}
+    p = max(1, int(price or 0))
+    gold = int(state.get("gold", 0) or 0)
+    if meta.get("cat") != "facility" or int(price or 0) <= 0:
+        return {
+            "recommend": False,
+            "level": "",
+            "ev": 0.0,
+            "net_ev": 0.0,
+            "gold_opp": 0.0,
+            "f_info": {"ev": 0.0, "eff_lv": 0, "rem_non_beach": 0, "tag": ""},
+        }
+
+    strat_eff = strategy if strategy is not None else _get_default_strategy()
+    f_info = calc_shop_facility_book_p5_ev(iid, state, strat_eff)
+    f_ev = float(f_info.get("ev", 0.0) or 0.0)
+    eff_lv = int(f_info.get("eff_lv", 0) or 0)
+    exp_r = infer_exp_round(state)
+
+    gold_task = state.get("active_gold_task")
+    has_gold_task = bool(
+        gold_task
+        and gold_task.get("status") == 1
+        and exp_r <= int(gold_task.get("deadline_round", 31) or 31)
+    )
+    gold_reserve, _ = get_weekday_gold_reserve(state)
+    pot_reserve, _ = calc_weekday_shop_potion_reserve(state, scored_cmds=scored_cmds)
+    breaks_reserve = (gold < p) or ((gold - p) < (gold_reserve + pot_reserve))
+
+    gold_opp = round(
+        calc_keep_gold_ev(gold, state) - calc_keep_gold_ev(max(0, gold - p), state),
+        2,
+    )
+    net_ev = round(f_ev - gold_opp, 1)
+
+    recommend = False
+    level = ""
+    if eff_lv > 0 and f_ev >= 4.0 and not has_gold_task and not breaks_reserve and net_ev >= 3.0:
+        recommend = True
+        level = "必买" if net_ev >= 12.0 else "推荐"
+
+    return {
+        "recommend": recommend,
+        "level": level,
+        "ev": f_ev,
+        "net_ev": net_ev,
+        "gold_opp": gold_opp,
+        "f_info": f_info,
+    }
 
 
 def _eval_keep_gold_pw4(
@@ -9227,7 +9311,8 @@ def eval_equip_boost_shop_advice(
             res["friday_trap"] = True
         return res
 
-    # 将面板原始属性增幅换算为统一 EV 标尺（锚定 1 EV = 0.5 终局 Rank），全周期统一校验金币机会成本
+    # 将实机暴击预览面板增幅 × 队友/经理合训倍率 (total_bonus) 换算为统一 EV 标尺（锚定 1 EV = 0.5 终局 Rank），
+    # 再与全周期留金机会成本同尺比价；实机 8 组同回合快照标定：+20%/+30%/+40% 对应预览面板增幅约 +14.6%/+21.9%/+29.2%
     props_eb = state.get("props", {})
     prop_max_eb = state.get("prop_max", {})
     rem_tr_eb = get_remaining_trains(state)
@@ -9240,14 +9325,56 @@ def eval_equip_boost_shop_advice(
     else:
         gold_opp = round(calc_keep_gold_ev(gold, state) - calc_keep_gold_ev(max(0, gold - price), state), 1)
 
+    # 当回合合训倍率：优先复用 score_training_turn 产出的 expected_bonus_pct；仅无字段的简化测试桩按在场同伴估算
+    if best_train and "expected_bonus_pct" in best_train:
+        now_bonus_mult = max(1.0, min(4.5, float(best_train.get("expected_bonus_pct") or 100.0) / 100.0))
+    elif best_cmd and ("mate_count" in best_cmd or "is_manager" in best_cmd):
+        has_comp_now = int(best_cmd.get("mate_count", 0) or 0) > 0 or bool(best_cmd.get("is_manager"))
+        now_bonus_mult = 2.2 if has_comp_now else 1.0
+    else:
+        now_bonus_mult = 1.8
+    p_succ_now = max(0.0, 1.0 - min(100, max(0, int(best_cmd.get("fail_rate", 0) or 0))) / 100.0)
+
+    # 后续 (cov_trains - 1) 训暴击触发率与期望合训倍率（随卡组可暴击器材数与共鸣核心动态标定，留足保守余量）
+    eff_crit_cnt = max(1, crit_ready_cnt) if tracked_cnt > 0 else 2
+    p_crit_fut = {1: 0.40, 2: 0.58, 3: 0.72}.get(eff_crit_cnt, 0.80)
+    if exp_r <= 14:
+        stage_panel = 44.0
+    elif exp_r <= 21:
+        stage_panel = 54.0
+    elif exp_r <= 26:
+        stage_panel = 72.0
+    else:
+        stage_panel = 60.0
+    fut_base_panel = 0.65 * stage_panel + 0.35 * min(95.0, max(32.0, float(panel_gain)))
+
+    lineup_all_eb = set(state.get("teammate_char_ids") or []) | (
+        {state["main_char_id"]} if state.get("main_char_id") else set()
+    )
+    synergy_hits = sum(1 for cid in (1046, 1035, 1007, 1012, 1030, 1031, 1001) if cid in lineup_all_eb)
+    fut_bonus_mult = min(2.55, 1.95 + 0.15 * synergy_hits)
+
     if subcat == "equip_boost_ps":
         if ps >= 78 and (rainbow_cnt >= 1 or (gold_cnt >= 1 and panel_gain >= 36)):
             crit_pct = int(meta.get("crit_bonus_pct", 40) or 40)
-            now_b = max(6, int(round(panel_gain * (crit_pct * 0.0065))))
-            now_ev_raw = max(float(now_b), panel_gain * (crit_pct * 0.008))
-            est_raw = now_ev_raw + max(0, cov_trains - 1) * max(11.0, crit_pct * 0.38)
-            est_ev = est_raw * avg_w1200
+            panel_delta_ratio = crit_pct * 0.0073
+            now_panel_delta = panel_gain * panel_delta_ratio
+            now_b = max(6, int(round(now_panel_delta)))
+            now_ev_raw = now_panel_delta * now_bonus_mult * p_succ_now
+            fut_per_turn_raw = p_crit_fut * (fut_base_panel * panel_delta_ratio) * fut_bonus_mult
+            est_raw = now_ev_raw + max(0, cov_trains - 1) * fut_per_turn_raw
+            # 实事求是扣除 state=337 所有训练精力消耗 +10% 的真实体力代价（约 2.5~3 体/训）
+            best_ps_cost = int(best_cmd.get("ps", -22) or 0)
+            extra_ps = int(round((0.0 if best_ps_cost >= 0 else 3.0) + max(0, cov_trains - 1) * 2.5))
+            ps_pen_ev = (
+                calc_stamina_potential_delta(max(0, ps - extra_ps), ps, state, is_weekend=False)
+                if extra_ps > 0
+                else 0.0
+            )
+            est_ev = round(est_raw * avg_w1200 - ps_pen_ev, 1)
             min_margin = 2.0 if exp_r >= 43 else 0.0
+            res["est_ev"] = est_ev
+            res["gold_opp"] = gold_opp
             if est_ev <= gold_opp + min_margin:
                 return res
             res["recommend"] = True
@@ -9257,11 +9384,16 @@ def eval_equip_boost_shop_advice(
     elif subcat == "equip_boost_free":
         if crit_cnt >= 1:
             crit_pct = int(meta.get("crit_bonus_pct", 20) or 20)
-            now_b = max(5, int(round(panel_gain * (crit_pct * 0.0065))))
-            now_ev_raw = max(float(now_b), panel_gain * (crit_pct * 0.008))
-            est_raw = now_ev_raw + max(0, cov_trains - 1) * max(9.5, crit_pct * 0.45)
-            est_ev = est_raw * avg_w1200
+            panel_delta_ratio = crit_pct * 0.0073
+            now_panel_delta = panel_gain * panel_delta_ratio
+            now_b = max(5, int(round(now_panel_delta)))
+            now_ev_raw = now_panel_delta * now_bonus_mult * p_succ_now
+            fut_per_turn_raw = p_crit_fut * (fut_base_panel * panel_delta_ratio) * fut_bonus_mult
+            est_raw = now_ev_raw + max(0, cov_trains - 1) * fut_per_turn_raw
+            est_ev = round(est_raw * avg_w1200, 1)
             min_margin = 2.0 if exp_r >= 43 else 0.0
+            res["est_ev"] = est_ev
+            res["gold_opp"] = gold_opp
             if est_ev <= gold_opp + min_margin:
                 return res
             res["recommend"] = True
@@ -9295,17 +9427,27 @@ def eval_weekday_store_refresh_potion_buy(
     wk_next_heal = int(sched_ctx.get("weekday_next_turn_heal", 0) or 0)
     gold_reserve, _ = get_weekday_gold_reserve(state)
 
-    # 若同店尚有更高优先级的推荐熟练度手册 (1111/1112/1113) 未买，先为其预留预算，避免买药挤爆手册钱
+    # 若同店尚有更高优先级的推荐熟练度手册 (1111/1112/1113) 或设施升级书 (13010..18020) 未买，先为其预留预算，避免买药挤爆大件钱
     priority_shop_reserve = 0
-    bond_cands = []
+    prio_cands = []
     for it in store_items:
-        if int(it.get("num", 0) or 0) > 0 and it.get("id") in (1113, 1111, 1112) and gold >= int(it.get("price", 0) or 0):
-            adv = eval_shop_bond_buy_advice(it["id"], it["price"], state)
+        if int(it.get("num", 0) or 0) <= 0:
+            continue
+        iid_p = int(it.get("id", 0) or 0)
+        price_p = int(it.get("price", 0) or 0)
+        if price_p <= 0 or gold < price_p:
+            continue
+        if iid_p in (1113, 1111, 1112):
+            adv = eval_shop_bond_buy_advice(iid_p, price_p, state)
             if adv["recommend"]:
-                bond_cands.append((adv["net_ev"], int(it["price"])))
-    if bond_cands:
-        bond_cands.sort(key=lambda x: -x[0])
-        priority_shop_reserve = bond_cands[0][1]
+                prio_cands.append((adv["net_ev"], price_p))
+        elif (STORE_ITEM_CATALOG.get(iid_p) or {}).get("cat") == "facility":
+            adv_f = eval_shop_facility_buy_advice(iid_p, price_p, state, scored_cmds=scored_cmds)
+            if adv_f["recommend"]:
+                prio_cands.append((adv_f["net_ev"], price_p))
+    if prio_cands:
+        prio_cands.sort(key=lambda x: -x[0])
+        priority_shop_reserve = prio_cands[0][1]
 
     effective_reserve = gold_reserve + priority_shop_reserve
     if gold <= effective_reserve:
@@ -9629,10 +9771,32 @@ def format_weekday_shop_tip(state: dict, best_ev: float = None, strategy: dict =
                 tips.append(f"🔥商店【{meta['name']}({best_it['price']}金 EV:{best_b['ev']:.0f}·{best_b['tag']})】必买")
             else:
                 tips.append(f"🔧商店【{meta['name']}({best_it['price']}金 EV:{best_b['ev']:.0f}·{best_b['tag']})】高性价比")
+
+        # 5. [待测] 平日训练设施升级书 (13010..18020)：与周末 DP 同口径 P5 复利 + 非线性留金机会成本，严守底仓与药水预留
+        fac_cands = []
+        for it in store_items:
+            meta_f = STORE_ITEM_CATALOG.get(it["id"])
+            if meta_f and meta_f.get("cat") == "facility" and gold >= it["price"]:
+                adv_f = eval_shop_facility_buy_advice(it["id"], it["price"], state, strategy=strategy, scored_cmds=scored_cmds)
+                if adv_f["recommend"]:
+                    fac_cands.append((adv_f["net_ev"], it, adv_f))
+        if fac_cands:
+            fac_cands.sort(key=lambda x: -x[0])
+            _, best_fit, best_fadv = fac_cands[0]
+            best_f = best_fadv["f_info"]
+            meta_f = STORE_ITEM_CATALOG[best_fit["id"]]
+            tips.append(
+                f"📈商店【{meta_f['name']}({best_fit['price']}金 EV:{best_f['ev']:.0f}·{best_f['tag']}·净+{best_fadv['net_ev']:.0f}EV)】{best_fadv['level']}"
+            )
     return ("💡 " + " | ".join(tips)) if tips else ""
 
 
-def format_weekday_hud_tips(state: dict, scored_cmds: list = None, include_shop: bool = True) -> list[str]:
+def format_weekday_hud_tips(
+    state: dict,
+    scored_cmds: list = None,
+    include_shop: bool = True,
+    strategy: Optional[dict] = None,
+) -> list[str]:
     """
     为清爽版 HUD 底部提示栏提炼极简『防忘与行动提醒』（平时没事时不显示，仅在有回体节点/必买道具/0金福利时出现）。
     返回带 Pango 颜色标签的单行短句列表。
@@ -9818,6 +9982,20 @@ def format_weekday_hud_tips(state: dict, scored_cmds: list = None, include_shop:
             icon = "🔥" if best_adv["level"] == "必买" else "🔧"
             shop_alerts.append(f"{icon} 商店【{meta['name']} {best_it['price']}金】({best_b['tag']})")
 
+        fac_cands_h = []
+        for it in store_items:
+            meta_f = STORE_ITEM_CATALOG.get(it["id"])
+            if meta_f and meta_f.get("cat") == "facility" and gold >= it["price"]:
+                adv_f = eval_shop_facility_buy_advice(it["id"], it["price"], state, strategy=strategy, scored_cmds=scored_cmds)
+                if adv_f["recommend"]:
+                    fac_cands_h.append((adv_f["net_ev"], it, adv_f))
+        if fac_cands_h:
+            fac_cands_h.sort(key=lambda x: -x[0])
+            _, best_fit, best_fadv = fac_cands_h[0]
+            best_f = best_fadv["f_info"]
+            meta_f = STORE_ITEM_CATALOG[best_fit["id"]]
+            shop_alerts.append(f"📈 商店【{meta_f['name']} {best_fit['price']}金】({best_f['tag']})")
+
         if not shop_alerts and friday_buff_trap:
             shop_alerts.append("⏳ 周五勿买多日Buff(周末空转)")
 
@@ -9829,7 +10007,11 @@ def format_weekday_hud_tips(state: dict, scored_cmds: list = None, include_shop:
     return hud_lines
 
 
-def extract_weekday_shop_badge(state: dict, scored_cmds: list = None) -> str:
+def extract_weekday_shop_badge(
+    state: dict,
+    scored_cmds: list = None,
+    strategy: Optional[dict] = None,
+) -> str:
     """
     提取右上角独立「商店提示微窗」的好货摘要（按买药/商店/免费独立分轨保留，无必买/高优道具时返回空串，绝不误报打扰）。
     包含：0金免费领、望月/克拉丽丝体力线前置买药（仅当回合已破线）、常规低体买药、必买/推荐 Buff、冲哨/满彩熟练度与特调饮+。
@@ -9973,6 +10155,19 @@ def extract_weekday_shop_badge(state: dict, scored_cmds: list = None) -> str:
         bond_cands.sort(key=lambda x: -x[0])
         best_it = bond_cands[0][1]
         alerts.append(f"🛒 {STORE_ITEM_CATALOG[best_it['id']]['name'][:6]}({best_it['price']}金)")
+
+    # 5. [待测] 平日训练设施升级书（与周末 DP 同口径 P5 复利 + 非线性留金机会成本，严守底仓与药水预留）
+    fac_cands_b = []
+    for it in store_items:
+        meta_f = STORE_ITEM_CATALOG.get(it["id"])
+        if meta_f and meta_f.get("cat") == "facility" and gold >= it["price"]:
+            adv_f = eval_shop_facility_buy_advice(it["id"], it["price"], state, strategy=strategy, scored_cmds=scored_cmds)
+            if adv_f["recommend"]:
+                fac_cands_b.append((adv_f["net_ev"], it))
+    if fac_cands_b:
+        fac_cands_b.sort(key=lambda x: -x[0])
+        best_fit = fac_cands_b[0][1]
+        alerts.append(f"🛒 {STORE_ITEM_CATALOG[best_fit['id']]['name']}({best_fit['price']}金)")
 
     return " · ".join(alerts)
 

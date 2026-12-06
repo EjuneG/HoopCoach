@@ -1594,6 +1594,59 @@ class TestV010EVCore(unittest.TestCase):
             self.assertIn("cmd_idx = 2", rec1[0]["seg"])
             self.assertIn("cmd_idx = 3", rec1[0]["seg"])
 
+    # ------------------------------------------------------------------
+    # 31. [待测] 平日商店设施升级书同口径推荐（2026-12-06 希雅 W2 周一 R08 回归）
+    # ------------------------------------------------------------------
+    def test_31_weekday_shop_facility_book_advice(self):
+        # 1) W1 R01 120金：触发 120 金底仓保护且净 EV 为负，绝不推荐买 100 金设施书
+        st_r1 = _make_base_state(exp_round=1, round_no=1, ps=130, gold=120)
+        st_r1["main_char_id"] = 1046
+        st_r1["teammate_char_ids"] = [1012, 1013, 1030, 1007]
+        st_r1["focus_levels"] = {1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1}
+        st_r1["store_items"] = [{"id": 16010, "num": 1, "price": 100}]
+        adv_r1 = lc.eval_shop_facility_buy_advice(16010, 100, st_r1, strategy=self.strategy)
+        self.assertFalse(adv_r1["recommend"])
+        self.assertEqual(lc.extract_weekday_shop_badge(st_r1), "")
+
+        # 2) W2 R08 260金（还原 2026-12-06 希雅实机：社团建筑已升4号体能至Lv2，货架保留16010）：与周末 DP 同口径净赚 >3 EV，三端一致推荐
+        st_r8 = _make_base_state(exp_round=8, round_no=7, ps=71, gold=260)
+        st_r8["main_char_id"] = 1046
+        st_r8["teammate_char_ids"] = [1012, 1013, 1030, 1007]
+        st_r8["props"] = {101: 517, 102: 602, 103: 832, 104: 353, 105: 592, 106: 520}
+        st_r8["prop_max"] = {101: 1710, 102: 2270, 103: 2095, 104: 1818, 105: 1770, 106: 1834}
+        st_r8["focus_levels"] = {1: 2, 2: 1, 3: 1, 4: 2, 5: 1, 6: 1}
+        st_r8["train_counts"] = {1: 2, 2: 0, 3: 1, 4: 0, 5: 2, 6: 1}
+        st_r8["train_up_need"] = {1: 4, 2: 3, 3: 3, 4: 4, 5: 3, 6: 3}
+        st_r8["store_items"] = [{"id": 16010, "num": 1, "price": 100}]
+        adv_r8 = lc.eval_shop_facility_buy_advice(16010, 100, st_r8, strategy=self.strategy)
+        self.assertTrue(adv_r8["recommend"], f"W2 R08 260金 4号体能Lv2➔3 应推荐: {adv_r8}")
+        self.assertGreaterEqual(adv_r8["net_ev"], 3.0)
+        badge_r8 = lc.extract_weekday_shop_badge(st_r8)
+        tip_r8 = lc.format_weekday_shop_tip(st_r8, strategy=self.strategy)
+        hud_r8 = lc.format_weekday_hud_tips(st_r8)
+        self.assertIn("4号体能设施书I", badge_r8)
+        self.assertIn("4号体能设施书I", tip_r8)
+        self.assertTrue(any("4号体能设施书I" in line for line in hud_r8))
+
+        # 3) 存在未达标 650 金任务、或同店需留救命稳药钱击穿底仓时，严禁推荐
+        st_task = lc.clone_state_snapshot(st_r8)
+        st_task["active_gold_task"] = {"status": 1, "deadline_round": 31}
+        self.assertFalse(lc.eval_shop_facility_buy_advice(16010, 100, st_task, strategy=self.strategy)["recommend"])
+
+        st_pot_tight = lc.clone_state_snapshot(st_r8)
+        st_pot_tight["gold"] = 250  # 120底仓 + 50稳药预留 = 170，买100书剩150 < 170
+        st_pot_tight["ps"] = 50
+        st_pot_tight["store_items"] = [
+            {"id": 16010, "num": 1, "price": 100},
+            {"id": 1002, "num": 1, "price": 50},
+        ]
+        self.assertFalse(lc.eval_shop_facility_buy_advice(16010, 100, st_pot_tight, strategy=self.strategy)["recommend"])
+
+        # 4) 设施已满 Lv5 或末周无剩余非海滩训时坚决不推
+        st_lv5 = lc.clone_state_snapshot(st_r8)
+        st_lv5["focus_levels"][4] = 5
+        self.assertFalse(lc.eval_shop_facility_buy_advice(16010, 100, st_lv5, strategy=self.strategy)["recommend"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
