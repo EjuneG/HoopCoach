@@ -1,5 +1,5 @@
 import { state, hooks } from "./state.js";
-import { $, esc, setConnBadge, renderMarkdown } from "./utils.js";
+import { $, esc, setConnBadge, renderMarkdown, syncSlidingPill, syncAllSliders, triggerTempClass } from "./utils.js";
 import { loadCoreData } from "./api.js";
 import { renderOverview, renderTrendChart, renderCloudSyncPanel } from "./view_overview.js";
 import { renderRunsList, selectRun, renderRunCompare } from "./view_runs.js";
@@ -46,6 +46,8 @@ function switchView(viewName) {
   document.querySelectorAll(".view-panel").forEach((p) => {
     p.classList.toggle("active", p.id === "view-" + viewName);
   });
+  syncSlidingPill(document.querySelector(".main-nav"), ".nav-btn.active");
+  requestAnimationFrame(() => syncAllSliders(true));
   if (viewName === "runs" && !state.selectedRunId && state.overview && state.overview.runs.length) {
     const latest = state.overview.runs[state.overview.runs.length - 1];
     selectRun(latest.run_id);
@@ -160,6 +162,7 @@ function renderPlansView() {
       ${charsRailHtml}
     </div>
   `;
+  triggerTempClass(detailEl, "detail-fade-in", 220);
 
   detailEl.querySelectorAll("[data-jump-char]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -187,17 +190,40 @@ function bindEvents() {
     btn.addEventListener("click", () => switchView(btn.dataset.view));
   });
 
-  $("btn-theme").addEventListener("click", () => {
+  $("btn-theme").addEventListener("click", (e) => {
+    const btn = $("btn-theme");
     const cur = document.documentElement.getAttribute("data-theme") || "light";
     const next = cur === "dark" ? "light" : "dark";
-    document.documentElement.setAttribute("data-theme", next);
-    try { localStorage.setItem("lqsn_dash_theme_v1", next); } catch (_) {}
-    updateThemeButton(next);
-    renderTrendChart();
+    const applyTheme = () => {
+      document.documentElement.setAttribute("data-theme", next);
+      try { localStorage.setItem("lqsn_dash_theme_v1", next); } catch (_) {}
+      updateThemeButton(next);
+      triggerTempClass(btn, "is-theme-pop", 280);
+      renderTrendChart();
+    };
+    const reduceMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (!reduceMotion && typeof document.startViewTransition === "function") {
+      const rect = btn.getBoundingClientRect();
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      const endR = Math.hypot(Math.max(cx, window.innerWidth - cx), Math.max(cy, window.innerHeight - cy));
+      try {
+        const vt = document.startViewTransition(() => applyTheme());
+        vt.ready.then(() => {
+          document.documentElement.animate(
+            { clipPath: [`circle(0px at ${cx}px ${cy}px)`, `circle(${endR}px at ${cx}px ${cy}px)`] },
+            { duration: 300, easing: "cubic-bezier(0.22, 1, 0.36, 1)", pseudoElement: "::view-transition-new(root)" }
+          );
+        }).catch(() => {});
+        return;
+      } catch (_) {}
+    }
+    applyTheme();
   });
 
   let resizeTimer = null;
   window.addEventListener("resize", () => {
+    syncAllSliders(true);
     if (state.view !== "overview") return;
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => renderTrendChart(), 120);
@@ -257,6 +283,15 @@ function bindEvents() {
           document.body.removeChild(ta);
         }
         if (tipEl) tipEl.textContent = "✅ 已复制！直接粘贴发给你的 AI Agent 即可";
+        const origLabel = btnCopyAiPrompt.dataset.origLabel || btnCopyAiPrompt.textContent;
+        btnCopyAiPrompt.dataset.origLabel = origLabel;
+        btnCopyAiPrompt.textContent = "✓ 已复制提示词";
+        btnCopyAiPrompt.classList.add("is-copied");
+        clearTimeout(btnCopyAiPrompt._copyResetTimer);
+        btnCopyAiPrompt._copyResetTimer = setTimeout(() => {
+          btnCopyAiPrompt.textContent = origLabel;
+          btnCopyAiPrompt.classList.remove("is-copied");
+        }, 1600);
       } catch (_) {
         if (tipEl) tipEl.textContent = "请手动选中上方提示词复制";
       }
@@ -327,8 +362,10 @@ function bindEvents() {
   });
   $("trend-range-seg").querySelectorAll(".seg-btn").forEach((b) => {
     b.addEventListener("click", () => {
-      $("trend-range-seg").querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
+      const seg = $("trend-range-seg");
+      seg.querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
       b.classList.add("active");
+      syncSlidingPill(seg);
       state.trendLimit = Number(b.dataset.limit || 0);
       renderTrendChart();
     });
@@ -363,24 +400,30 @@ function bindEvents() {
   });
   $("planner-mode-seg").querySelectorAll(".seg-btn").forEach((b) => {
     b.addEventListener("click", () => {
-      $("planner-mode-seg").querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
+      const seg = $("planner-mode-seg");
+      seg.querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
       b.classList.add("active");
+      syncSlidingPill(seg);
       state.plannerMode = b.dataset.mode;
       loadPlanner();
     });
   });
   $("planner-note-tab").querySelectorAll(".seg-btn").forEach((b) => {
     b.addEventListener("click", () => {
-      $("planner-note-tab").querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
+      const seg = $("planner-note-tab");
+      seg.querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
       b.classList.add("active");
+      syncSlidingPill(seg);
       state.plannerNoteTab = b.dataset.ntab;
       renderPlannerNotes();
     });
   });
   $("planner-equip-tab").querySelectorAll(".seg-btn").forEach((b) => {
     b.addEventListener("click", () => {
-      $("planner-equip-tab").querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
+      const seg = $("planner-equip-tab");
+      seg.querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
       b.classList.add("active");
+      syncSlidingPill(seg);
       state.plannerEquipTab = b.dataset.etab;
       renderPlannerEquips();
     });
@@ -389,8 +432,10 @@ function bindEvents() {
   // Box 下半区控制
   $("box-sub-seg").querySelectorAll(".seg-btn").forEach((b) => {
     b.addEventListener("click", () => {
-      $("box-sub-seg").querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
+      const seg = $("box-sub-seg");
+      seg.querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
       b.classList.add("active");
+      syncSlidingPill(seg);
       state.boxSubTab = b.dataset.btab;
       renderBoxSubTab();
     });
@@ -432,9 +477,11 @@ function bindEvents() {
   });
   $("picker-source-seg").querySelectorAll(".seg-btn").forEach((b) => {
     b.addEventListener("click", () => {
+      const seg = $("picker-source-seg");
       state.picker.source = b.dataset.psrc;
-      $("picker-source-seg").querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
+      seg.querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
       b.classList.add("active");
+      syncSlidingPill(seg);
       renderQuickPicker();
       $("picker-search-input").focus();
     });
@@ -583,8 +630,10 @@ function bindEvents() {
   // Live 控制
   $("live-poll-seg").querySelectorAll(".seg-btn").forEach((b) => {
     b.addEventListener("click", () => {
-      $("live-poll-seg").querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
+      const seg = $("live-poll-seg");
+      seg.querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
       b.classList.add("active");
+      syncSlidingPill(seg);
       state.livePollMs = Number(b.dataset.ms || 0);
       startLiveLoop();
     });
@@ -623,6 +672,10 @@ function boot() {
   document.documentElement.setAttribute("data-theme", curTheme);
   updateThemeButton(curTheme);
   bindEvents();
+  requestAnimationFrame(() => syncAllSliders(true));
+  if (document.fonts && document.fonts.ready) {
+    document.fonts.ready.then(() => syncAllSliders(true)).catch(() => {});
+  }
   loadCoreData();
 }
 

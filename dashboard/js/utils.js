@@ -274,3 +274,53 @@ export function renderMarkdown(mdText) {
   }
   return out.join("\n");
 }
+
+/* ---------- 轻量级滑动胶囊指示器（主导航 / 分段开关 / 模式 Tab 共享） ---------- */
+export function syncSlidingPill(container, activeSelector = ".active", { immediate = false } = {}) {
+  if (!container) return;
+  const activeEl = container.querySelector(activeSelector);
+  let pill = container.querySelector(":scope > .slide-indicator");
+  if (!activeEl || !container.offsetWidth || !activeEl.offsetWidth) {
+    if (pill) pill.classList.remove("is-ready");
+    container.classList.remove("has-slider");
+    return;
+  }
+  const firstMount = !pill;
+  if (!pill) {
+    pill = document.createElement("span");
+    pill.className = "slide-indicator";
+    pill.setAttribute("aria-hidden", "true");
+    container.insertBefore(pill, container.firstChild);
+  }
+  const skipAnim = immediate || firstMount;
+  if (skipAnim) pill.classList.add("no-anim");
+  const x = activeEl.offsetLeft;
+  const y = activeEl.offsetTop;
+  const w = activeEl.offsetWidth;
+  const h = activeEl.offsetHeight;
+  pill.style.width = `${w}px`;
+  pill.style.height = `${h}px`;
+  pill.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+  container.classList.add("has-slider");
+  pill.classList.add("is-ready");
+  if (skipAnim) {
+    void pill.offsetWidth;
+    pill.classList.remove("no-anim");
+  }
+}
+
+export function syncAllSliders(immediate = false) {
+  document.querySelectorAll(".main-nav, .seg, .compat-mode-tabs").forEach((el) => {
+    if (!el.offsetWidth) return;
+    syncSlidingPill(el, ".active", { immediate });
+  });
+}
+
+export function triggerTempClass(el, cls, durationMs = 300) {
+  if (!el) return;
+  el.classList.remove(cls);
+  void el.offsetWidth;
+  el.classList.add(cls);
+  clearTimeout(el._hcTempTimer);
+  el._hcTempTimer = setTimeout(() => el.classList.remove(cls), durationMs);
+}

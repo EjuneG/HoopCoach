@@ -1,5 +1,5 @@
 import { STAT_LIST, state } from "./state.js";
-import { $, esc, avatarHtml, equipIcoHtml, computeRunRecords, noteTierName } from "./utils.js";
+import { $, esc, avatarHtml, equipIcoHtml, computeRunRecords, noteTierName, triggerTempClass } from "./utils.js";
 import { apiGet } from "./api.js";
 
 const RUN_FOLD_PREF_KEY = "lqsn_dash_run_folds_v1";
@@ -697,6 +697,7 @@ export function renderSingleRunDetail(d) {
       saveRunFoldPref(el.dataset.foldKey, el.open);
     });
   });
+  triggerTempClass(area, "detail-fade-in", 220);
 }
 
 export async function renderRunCompare(idA, idB) {

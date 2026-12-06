@@ -78,6 +78,11 @@
   --shadow: 3px 3px 0 #101b33;
   --radius: 14px;
   --radius-sm: 9px;
+  --ease-snappy: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --dur-press: 85ms;
+  --dur-fast: 150ms;
+  --dur-med: 210ms;
 }
 
 [data-theme="dark"] {
@@ -4281,4 +4286,338 @@ details.fold-block summary:hover {
   .brand-tag, .conn-badge { display: none; }
   .modal-backdrop { padding: 8px; }
   .picker-char-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* ==========================================================================
+   轻量级微交互与实体触感系统（漫画卡片 × 实体拨杆手感）
+   ========================================================================== */
+
+/* 1. 滑动胶囊指示器（主导航 / 分段开关 / 相性模式大 Tab） */
+.main-nav,
+.seg,
+.compat-mode-tabs {
+  position: relative;
+}
+
+.main-nav > .nav-btn,
+.seg > .seg-btn,
+.compat-mode-tabs > .compat-mode-btn {
+  position: relative;
+  z-index: 1;
+}
+
+.slide-indicator {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  pointer-events: none;
+  opacity: 0;
+  will-change: transform, width, height;
+  transition:
+    transform 200ms var(--ease-snappy),
+    width 190ms var(--ease-snappy),
+    height 190ms var(--ease-snappy),
+    opacity 120ms ease;
+}
+
+.slide-indicator.is-ready {
+  opacity: 1;
+}
+
+.slide-indicator.no-anim {
+  transition: none !important;
+}
+
+.main-nav > .slide-indicator {
+  border-radius: 8px;
+  background: var(--nav-active-bg);
+  border: 1.5px solid var(--border-strong);
+  box-shadow: var(--nav-active-shadow);
+  transition:
+    transform 210ms cubic-bezier(0.22, 1.06, 0.36, 1),
+    width 190ms var(--ease-snappy),
+    height 190ms var(--ease-snappy),
+    opacity 120ms ease;
+}
+
+.main-nav.has-slider > .nav-btn.active {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.seg > .slide-indicator {
+  border-radius: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: 0 1px 3px rgba(16, 27, 51, 0.14);
+  transition:
+    transform 200ms cubic-bezier(0.26, 1.15, 0.48, 1),
+    width 185ms var(--ease-snappy),
+    height 185ms var(--ease-snappy),
+    opacity 120ms ease;
+}
+
+[data-theme="light"] .seg > .slide-indicator {
+  background: var(--ink);
+  border-color: var(--ink);
+}
+
+.seg.has-slider > .seg-btn.active,
+[data-theme="light"] .seg.has-slider > .seg-btn.active {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.compat-mode-tabs > .slide-indicator {
+  border-radius: 11px;
+  background: var(--nav-active-bg);
+  border: 1.5px solid var(--border-strong);
+  box-shadow: var(--nav-active-shadow);
+  transition:
+    transform 185ms var(--ease-snappy),
+    width 185ms var(--ease-snappy),
+    height 185ms var(--ease-snappy),
+    opacity 110ms ease;
+}
+
+.compat-mode-tabs.has-slider > .compat-mode-btn.active,
+.compat-mode-tabs.has-slider > .compat-mode-btn.active:hover,
+.compat-mode-tabs.has-slider > .compat-mode-btn.active:active {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  transform: none;
+}
+
+/* 2. 全站实体按压手感（硬阴影下压贴地 / 扁平项轻压缩） */
+.nav-btn:active,
+.seg-btn:active {
+  transform: scale(0.96);
+}
+
+.compat-mode-btn:not(.active):active {
+  transform: scale(0.99);
+}
+
+.pos-card:active:not(.is-empty),
+.goal-card:active,
+.plan-card:active,
+.plan-char-chip:active {
+  transform: translate(1.5px, 1.5px) !important;
+  box-shadow: 1px 1px 0 var(--border-strong) !important;
+}
+
+.run-item:active,
+.picker-char-card:active,
+.picker-note-card:active,
+.mini-btn:active,
+.chk-pill:active,
+.link-btn:active {
+  transform: scale(0.982);
+}
+
+.mini-btn,
+.chk-pill,
+.link-btn,
+.plan-char-chip {
+  transition: transform var(--dur-press) var(--ease-snappy), background var(--dur-fast) ease, border-color var(--dur-fast) ease, color var(--dur-fast) ease, box-shadow var(--dur-fast) ease;
+}
+
+/* 3. 主视图 / 子面板 / 详情切换轻上浮淡入（短脆 165ms） */
+@keyframes hcPanelEnter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes hcSubPaneFade {
+  from {
+    opacity: 0;
+    transform: translateY(2px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.view-panel.active {
+  animation: hcPanelEnter 165ms var(--ease-snappy);
+}
+
+.compat-pane.active {
+  animation: hcSubPaneFade 135ms var(--ease-snappy);
+}
+
+.detail-fade-in {
+  animation: hcPanelEnter 155ms var(--ease-snappy);
+}
+
+/* 4. 全局极速选人 / 选笔记浮层（缩放淡入淡出，随时可打断） */
+.modal-backdrop {
+  opacity: 0;
+  transition: opacity 165ms var(--ease-snappy);
+}
+
+.modal-backdrop.is-open {
+  opacity: 1;
+}
+
+.modal-backdrop .modal-dialog {
+  opacity: 0;
+  transform: translateY(10px) scale(0.965);
+  transition: transform 200ms var(--ease-spring), opacity 160ms var(--ease-snappy);
+  will-change: transform, opacity;
+}
+
+.modal-backdrop.is-open .modal-dialog {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+
+/* 5. 折叠面板内容展开轻滑入 */
+@keyframes hcFoldReveal {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+details[open] > .run-fold-body,
+details[open] > .cloud-sync-body,
+details[open] > .ai-collab-body,
+details[open] > .equip-picker-drawer-body,
+details[open] > .cloud-sync-adv-inner {
+  animation: hcFoldReveal 180ms var(--ease-snappy);
+}
+
+/* 6. 相性沙盒填槽 / 互换 / 达标徽章微反馈 */
+@keyframes hcSlotPop {
+  0% {
+    transform: scale(0.965);
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 45%, transparent);
+  }
+  55% {
+    transform: scale(1.018);
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 26%, transparent), var(--card-shadow-sm);
+  }
+  100% {
+    transform: scale(1);
+    box-shadow: var(--card-shadow-sm);
+  }
+}
+
+@keyframes hcBadgePop {
+  0% { transform: scale(0.88); }
+  60% { transform: scale(1.08); }
+  100% { transform: scale(1); }
+}
+
+.sandbox-slot.is-popping {
+  animation: hcSlotPop 280ms var(--ease-spring);
+}
+
+.compat-result-bar.is-tier-pop .compat-tier-badge,
+.compat-result-bar.is-tier-pop .compat-score-num {
+  animation: hcBadgePop 260ms var(--ease-spring);
+}
+
+.compat-meter-fill {
+  transition: width 260ms var(--ease-snappy);
+}
+
+/* 7. 走势图节点微放大 & 提示框丝滑跟随 */
+.chart-dot {
+  transform-box: fill-box;
+  transform-origin: center;
+  transition: transform 140ms var(--ease-spring), stroke-width 140ms ease;
+}
+
+.chart-dot:hover {
+  transform: scale(1.38);
+  stroke-width: 2.2;
+}
+
+.chart-tooltip {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  transition:
+    left 110ms var(--ease-snappy),
+    top 110ms var(--ease-snappy),
+    opacity 120ms ease,
+    transform 130ms var(--ease-snappy);
+}
+
+.chart-tooltip.hidden {
+  display: block !important;
+  opacity: 0;
+  transform: translateY(4px) scale(0.97);
+  pointer-events: none;
+}
+
+/* 8. 主题切换图标微旋 & View Transition 圆形扩散（渐进增强） */
+@keyframes hcThemeSpin {
+  0% { transform: rotate(-75deg) scale(0.76); opacity: 0.6; }
+  100% { transform: rotate(0deg) scale(1); opacity: 1; }
+}
+
+#btn-theme.is-theme-pop svg {
+  animation: hcThemeSpin 260ms var(--ease-spring);
+}
+
+.action-btn.is-copied {
+  background: var(--green) !important;
+  color: #ffffff !important;
+  border-color: var(--border-strong) !important;
+  animation: hcBadgePop 220ms var(--ease-spring);
+}
+
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+/* 9. 实时在线绿点柔和呼吸（纯 transform + opacity 合成层，零重绘） */
+@keyframes hcLiveBreath {
+  0% { transform: scale(1); opacity: 0.62; }
+  70%, 100% { transform: scale(2.3); opacity: 0; }
+}
+
+.live-indicator.online {
+  position: relative;
+  overflow: visible;
+}
+
+.live-indicator.online::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: var(--mint);
+  pointer-events: none;
+  will-change: transform, opacity;
+  animation: hcLiveBreath 2.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+/* 10. 无障碍：尊重系统「减弱动态效果」偏好 */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

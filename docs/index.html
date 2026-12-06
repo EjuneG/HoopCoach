@@ -499,6 +499,7 @@
     }
 
     .stage-tabs {
+      position: relative;
       display: flex;
       align-items: center;
       gap: 8px;
@@ -507,23 +508,54 @@
       border-bottom: 2px solid var(--ink);
     }
 
+    .stage-slider {
+      position: absolute;
+      top: 0;
+      left: 0;
+      z-index: 0;
+      border-radius: 9px;
+      background: var(--ink);
+      border: 2px solid var(--ink);
+      box-shadow: 2px 2px 0 var(--orange);
+      pointer-events: none;
+      opacity: 0;
+      will-change: transform, width, height;
+      transition:
+        transform 240ms cubic-bezier(0.34, 1.56, 0.64, 1),
+        width 200ms cubic-bezier(0.22, 1, 0.36, 1),
+        height 200ms cubic-bezier(0.22, 1, 0.36, 1),
+        opacity 120ms ease;
+    }
+
+    .stage-slider.is-ready { opacity: 1; }
+    .stage-slider.no-anim { transition: none !important; }
+
     .stage-tab {
+      position: relative;
+      z-index: 1;
       padding: 6px 13px;
       border-radius: 9px;
       font-size: 12.5px;
       font-weight: 800;
       color: var(--ink-soft);
       border: 2px solid transparent;
-      transition: all 0.15s ease;
+      transition: color 0.15s ease, background 0.15s ease, transform 0.09s ease;
     }
 
     .stage-tab:hover { color: var(--ink); background: rgba(255, 255, 255, 0.7); }
+    .stage-tab:active { transform: scale(0.95); }
 
     .stage-tab.active {
       background: var(--ink);
       color: var(--white);
       border-color: var(--ink);
       box-shadow: 2px 2px 0 var(--orange);
+    }
+
+    .stage-tabs.has-slider .stage-tab.active {
+      background: transparent;
+      border-color: transparent;
+      box-shadow: none;
     }
 
     .stage-body {
@@ -596,8 +628,36 @@
     .lead-mint { background: linear-gradient(135deg, #059669, #10b981); }
     .lead-gray { background: linear-gradient(135deg, #475569, #64748b); }
 
+    @keyframes siteSceneIn {
+      from { opacity: 0; transform: translateY(7px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    @keyframes mascotPop {
+      0% { transform: scale(0.84) rotate(5deg); }
+      55% { transform: scale(1.11) rotate(-5deg); }
+      100% { transform: scale(1) rotate(0deg); }
+    }
+
+    @keyframes bubblePop {
+      0% { opacity: 0.4; transform: translateY(5px) scale(0.92); }
+      65% { opacity: 1; transform: translateY(-2px) scale(1.04); }
+      100% { opacity: 1; transform: translateY(0) scale(1); }
+    }
+
+    .mascot-peek img.is-pop {
+      animation: mascotPop 270ms cubic-bezier(0.34, 1.56, 0.64, 1);
+    }
+
+    .mascot-bubble.is-pop {
+      animation: bubblePop 240ms cubic-bezier(0.34, 1.56, 0.64, 1);
+    }
+
     .scene-panel { display: none; flex-direction: column; gap: 14px; }
-    .scene-panel.active { display: flex; }
+    .scene-panel.active {
+      display: flex;
+      animation: siteSceneIn 185ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
 
     .scene-char-row {
       display: flex;
@@ -919,17 +979,38 @@
     }
 
     .gallery-tabs {
+      position: relative;
       display: grid;
       grid-template-columns: repeat(4, 1fr);
       border-bottom: 2.5px solid var(--ink);
       background: #eef4ff;
     }
 
+    .g-tab-bar {
+      position: absolute;
+      left: 0;
+      bottom: 0;
+      height: 3.5px;
+      background: var(--orange);
+      z-index: 3;
+      pointer-events: none;
+      opacity: 0;
+      will-change: transform, width;
+      transition:
+        transform 200ms cubic-bezier(0.22, 1, 0.36, 1),
+        width 190ms cubic-bezier(0.22, 1, 0.36, 1),
+        opacity 120ms ease;
+    }
+
+    .g-tab-bar.is-ready { opacity: 1; }
+    .g-tab-bar.no-anim { transition: none !important; }
+
     .g-tab {
+      position: relative;
       padding: 15px 14px;
       text-align: left;
       border-right: 2px solid rgba(16, 27, 51, 0.14);
-      transition: background 0.15s ease;
+      transition: background 0.15s ease, color 0.15s ease, transform 0.09s ease;
       display: flex;
       flex-direction: column;
       gap: 2px;
@@ -937,6 +1018,7 @@
 
     .g-tab:last-child { border-right: none; }
     .g-tab:hover { background: rgba(255, 255, 255, 0.75); }
+    .g-tab:active { transform: scale(0.985); }
 
     .g-tab.active {
       background: var(--ink);
@@ -975,6 +1057,12 @@
       font-size: 15px;
       font-weight: 700;
       color: var(--ink-soft);
+      transition: opacity 140ms ease, transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .gallery-caption.is-swapping {
+      opacity: 0;
+      transform: translateY(3px);
     }
 
     .zoom-hint {
@@ -988,6 +1076,7 @@
       background: var(--paper-2);
       border: 1.5px solid var(--ink);
       color: var(--ink);
+      transition: transform 0.14s ease, background 0.14s ease;
     }
 
     .gallery-frame {
@@ -1005,10 +1094,16 @@
       height: auto;
       border-radius: 8px;
       border: 1.5px solid rgba(16, 27, 51, 0.14);
-      transition: transform 0.2s ease;
+      transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease;
     }
 
-    .gallery-frame:hover img { transform: scale(1.008); }
+    .gallery-frame img.is-swapping {
+      opacity: 0;
+      transform: scale(0.992);
+    }
+
+    .gallery-frame:hover img:not(.is-swapping) { transform: scale(1.008); }
+    .gallery-frame:active img { transform: scale(0.995); }
 
     /* ── 3 步上手战术区 ── */
     .quickstart-box {
@@ -1161,21 +1256,30 @@
       color: var(--muted);
     }
 
-    /* ── 灯箱放大 ── */
+    /* ── 灯箱放大（缩放淡入淡出） ── */
     .lightbox {
       position: fixed;
       inset: 0;
       z-index: 100;
-      display: none;
+      display: flex;
       background: rgba(10, 18, 36, 0.88);
       backdrop-filter: blur(6px);
       align-items: center;
       justify-content: center;
       padding: 24px;
       cursor: zoom-out;
+      opacity: 0;
+      visibility: hidden;
+      pointer-events: none;
+      transition: opacity 175ms cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 175ms;
     }
 
-    .lightbox.open { display: flex; }
+    .lightbox.open {
+      opacity: 1;
+      visibility: visible;
+      pointer-events: auto;
+      transition: opacity 175ms cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 0s;
+    }
 
     .lightbox img {
       max-width: 95vw;
@@ -1183,6 +1287,42 @@
       border-radius: 14px;
       border: 3px solid var(--white);
       box-shadow: 0 24px 70px rgba(0, 0, 0, 0.65);
+      transform: scale(0.93) translateY(8px);
+      opacity: 0;
+      transition: transform 220ms cubic-bezier(0.34, 1.56, 0.64, 1), opacity 170ms ease;
+    }
+
+    .lightbox.open img {
+      transform: scale(1) translateY(0);
+      opacity: 1;
+    }
+
+    /* ── 卡片一次性轻滚动入场 ── */
+    .reveal-ready {
+      opacity: 0;
+      transform: translateY(12px);
+      transition: opacity 280ms cubic-bezier(0.22, 1, 0.36, 1), transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .reveal-ready.is-visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    .bento-card:active {
+      transform: translate(1.5px, 1.5px);
+      box-shadow: 2px 2px 0 var(--ink);
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+      }
+      .marquee-track { animation: none !important; }
+      .reveal-ready { opacity: 1 !important; transform: none !important; }
     }
 
     /* ── 响应式 ── */
@@ -1586,7 +1726,32 @@
     `).join("");
     track.innerHTML = renderStickers() + renderStickers();
 
-    // 2. 首屏互动 HUD 战术板切换
+    // 2. 首屏互动 HUD 战术板切换（带实体滑块胶囊）
+    const stageTabsBox = document.querySelector(".stage-tabs");
+    const syncStageSlider = (immediate = false) => {
+      if (!stageTabsBox) return;
+      const activeBtn = stageTabsBox.querySelector(".stage-tab.active");
+      let slider = stageTabsBox.querySelector(":scope > .stage-slider");
+      if (!activeBtn || !activeBtn.offsetWidth) return;
+      const firstMount = !slider;
+      if (!slider) {
+        slider = document.createElement("span");
+        slider.className = "stage-slider";
+        slider.setAttribute("aria-hidden", "true");
+        stageTabsBox.insertBefore(slider, stageTabsBox.firstChild);
+      }
+      const skip = immediate || firstMount;
+      if (skip) slider.classList.add("no-anim");
+      slider.style.width = `${activeBtn.offsetWidth}px`;
+      slider.style.height = `${activeBtn.offsetHeight}px`;
+      slider.style.transform = `translate3d(${activeBtn.offsetLeft}px, ${activeBtn.offsetTop}px, 0)`;
+      stageTabsBox.classList.add("has-slider");
+      slider.classList.add("is-ready");
+      if (skip) {
+        void slider.offsetWidth;
+        slider.classList.remove("no-anim");
+      }
+    };
     document.querySelectorAll(".stage-tab").forEach((btn) => {
       btn.addEventListener("click", () => {
         document.querySelectorAll(".stage-tab").forEach((b) => {
@@ -1597,10 +1762,11 @@
         btn.classList.add("active");
         btn.setAttribute("aria-selected", "true");
         document.getElementById("scene-" + btn.dataset.scene).classList.add("active");
+        syncStageSlider(false);
       });
     });
 
-    // 3. 实机截图 Tab 画廊
+    // 3. 实机截图 Tab 画廊（静默预热 + 无闪烁淡入切图 + 橙色滑动底线）
     const shots = [
       {
         src: "assets/screenshots/hud_live_demo.webp",
@@ -1623,10 +1789,39 @@
         caption: "28 训逐回合回看。"
       }
     ];
+    shots.slice(1).forEach((s) => {
+      const pre = new Image();
+      pre.src = s.src;
+    });
+    const gTabsBox = document.querySelector(".gallery-tabs");
+    const syncGalleryBar = (immediate = false) => {
+      if (!gTabsBox) return;
+      const activeTab = gTabsBox.querySelector(".g-tab.active");
+      let bar = gTabsBox.querySelector(":scope > .g-tab-bar");
+      if (!activeTab || !activeTab.offsetWidth) return;
+      const firstMount = !bar;
+      if (!bar) {
+        bar = document.createElement("span");
+        bar.className = "g-tab-bar";
+        bar.setAttribute("aria-hidden", "true");
+        gTabsBox.appendChild(bar);
+      }
+      const skip = immediate || firstMount;
+      if (skip) bar.classList.add("no-anim");
+      bar.style.width = `${activeTab.offsetWidth}px`;
+      bar.style.transform = `translate3d(${activeTab.offsetLeft}px, ${activeTab.offsetTop + activeTab.offsetHeight - 3.5}px, 0)`;
+      bar.classList.add("is-ready");
+      if (skip) {
+        void bar.offsetWidth;
+        bar.classList.remove("no-anim");
+      }
+    };
     const gImg = document.getElementById("gallery-img");
     const gCap = document.getElementById("gallery-caption");
+    let gallerySwapSeq = 0;
     document.querySelectorAll(".g-tab").forEach((tab) => {
       tab.addEventListener("click", () => {
+        if (tab.classList.contains("active")) return;
         const item = shots[Number(tab.dataset.shot)];
         document.querySelectorAll(".g-tab").forEach((t) => {
           t.classList.remove("active");
@@ -1634,25 +1829,57 @@
         });
         tab.classList.add("active");
         tab.setAttribute("aria-selected", "true");
-        gImg.src = item.src;
-        gImg.alt = item.alt;
-        gCap.textContent = item.caption;
+        syncGalleryBar(false);
+        const seq = ++gallerySwapSeq;
+        gImg.classList.add("is-swapping");
+        gCap.classList.add("is-swapping");
+        setTimeout(() => {
+          if (seq !== gallerySwapSeq) return;
+          const finishIn = () => {
+            if (seq !== gallerySwapSeq) return;
+            requestAnimationFrame(() => {
+              gImg.classList.remove("is-swapping");
+              gCap.classList.remove("is-swapping");
+            });
+          };
+          gCap.textContent = item.caption;
+          gImg.alt = item.alt;
+          gImg.onload = finishIn;
+          gImg.onerror = finishIn;
+          gImg.src = item.src;
+          if (gImg.complete) finishIn();
+        }, 115);
       });
     });
 
-    // 4. 灯箱放大预览
+    const syncAllSiteSliders = (immediate = true) => {
+      syncStageSlider(immediate);
+      syncGalleryBar(immediate);
+    };
+    requestAnimationFrame(() => syncAllSiteSliders(true));
+    window.addEventListener("resize", () => syncAllSiteSliders(true));
+    if (document.fonts && document.fonts.ready) {
+      document.fonts.ready.then(() => syncAllSiteSliders(true)).catch(() => {});
+    }
+
+    // 4. 灯箱放大预览（缩放淡入/收起 + aria-hidden 同步）
     const lb = document.getElementById("lightbox");
     const lbImg = document.getElementById("lightbox-img");
+    const closeLightbox = () => {
+      lb.classList.remove("open");
+      lb.setAttribute("aria-hidden", "true");
+    };
     document.getElementById("gallery-frame").addEventListener("click", () => {
       lbImg.src = gImg.src;
+      lb.setAttribute("aria-hidden", "false");
       lb.classList.add("open");
     });
-    lb.addEventListener("click", () => lb.classList.remove("open"));
+    lb.addEventListener("click", closeLightbox);
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") lb.classList.remove("open");
+      if (e.key === "Escape") closeLightbox();
     });
 
-    // 5. 看板娘 Q 版贴纸点击换人彩蛋
+    // 5. 看板娘 Q 版贴纸点击换人彩蛋（Q 弹换卡 + 气泡弹跳）
     const mascotBtn = document.getElementById("mascot-peek");
     const mascotImg = document.getElementById("mascot-img");
     const mascotBubble = document.getElementById("mascot-bubble");
@@ -1668,6 +1895,13 @@
     ];
     let lastMascotIdx = 0;
     let lastLineIdx = -1;
+    const replayPop = (el, cls, ms) => {
+      el.classList.remove(cls);
+      void el.offsetWidth;
+      el.classList.add(cls);
+      clearTimeout(el._popTimer);
+      el._popTimer = setTimeout(() => el.classList.remove(cls), ms);
+    };
     mascotBtn.addEventListener("click", () => {
       let idx = Math.floor(Math.random() * stickers.length);
       if (idx === lastMascotIdx) idx = (idx + 1) % stickers.length;
@@ -1679,7 +1913,30 @@
       mascotImg.src = `assets/site/q_${picked.id}.png`;
       mascotImg.alt = `${picked.name} Q版贴纸`;
       mascotBubble.innerHTML = `${picked.name}：${mascotLines[lIdx]}`;
+      replayPop(mascotImg, "is-pop", 290);
+      replayPop(mascotBubble, "is-pop", 260);
     });
+
+    // 5.5 功能卡片与三步上手一次性轻入场（尊重 prefers-reduced-motion）
+    (function () {
+      const reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      if (reduce || typeof IntersectionObserver !== "function") return;
+      const targets = Array.from(document.querySelectorAll(".bento-card, .step-card"));
+      if (!targets.length) return;
+      targets.forEach((el, idx) => {
+        el.classList.add("reveal-ready");
+        el.style.transitionDelay = `${(idx % 4) * 45}ms`;
+      });
+      const io = new IntersectionObserver((entries) => {
+        entries.forEach((entry) => {
+          if (!entry.isIntersecting) return;
+          entry.target.classList.add("is-visible");
+          setTimeout(() => { entry.target.style.transitionDelay = ""; }, 420);
+          io.unobserve(entry.target);
+        });
+      }, { threshold: 0.12, rootMargin: "0px 0px -24px 0px" });
+      targets.forEach((el) => io.observe(el));
+    })();
 
     // 6. 自动拉取最新 Windows 整包直链与版本号（失败时静默回退 Releases 页）
     fetch("https://api.github.com/repos/EjuneG/HoopCoach/releases/latest")

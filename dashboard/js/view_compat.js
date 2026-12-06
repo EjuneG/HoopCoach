@@ -1,5 +1,8 @@
 import { POS_ORDER, HARMONY_BONUS_DEFAULT, state, hooks } from "./state.js";
-import { $, esc, avatarHtml, noteTierName, noteTierBadgeHtml, noteTierTextColor } from "./utils.js";
+import { $, esc, avatarHtml, noteTierName, noteTierBadgeHtml, noteTierTextColor, syncSlidingPill, triggerTempClass } from "./utils.js";
+
+let _prevSandboxSig = null;
+let _pickerCloseTimer = null;
 import { apiGet } from "./api.js";
 
 export function getCompatChar(cid) {
@@ -386,6 +389,7 @@ export function syncCompatModeSeg() {
       b.classList.toggle("active", isActive);
       b.setAttribute("aria-selected", isActive ? "true" : "false");
     });
+    syncSlidingPill(seg, "[data-cmode].active");
   }
   const panes = {
     forward: $("compat-pane-forward"),
@@ -422,7 +426,7 @@ export function renderCompatSandbox() {
     const label = which === "A" ? "笔记槽位 A" : "笔记槽位 B";
     if (!slot || !slot.actorId) {
       return `
-        <div class="sandbox-slot is-empty" data-slot-open="${which}">
+        <div class="sandbox-slot is-empty" data-slot-key="${which}" data-slot-open="${which}">
           <div class="slot-head">
             <span class="slot-label">${label}</span>
             <span class="badge">空槽</span>
@@ -468,7 +472,7 @@ export function renderCompatSandbox() {
       `;
 
     return `
-      <div class="sandbox-slot ${warnCls}">
+      <div class="sandbox-slot ${warnCls}" data-slot-key="${which}">
         <div class="slot-head">
           <span class="slot-label">${label}</span>
           <div style="display:flex;align-items:center;gap:6px">
@@ -501,7 +505,7 @@ export function renderCompatSandbox() {
   const showBackToLive = Boolean(core && liveInfo && liveInfo.id !== Number(core.id));
 
   const coreHtml = core ? `
-    <div class="sandbox-slot is-core">
+    <div class="sandbox-slot is-core" data-slot-key="core">
       <div class="slot-head">
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
           <span class="slot-label">育成主力 C</span>
@@ -539,6 +543,22 @@ export function renderCompatSandbox() {
     ${renderPartnerSlot("A", slotA, cA)}
     ${renderPartnerSlot("B", slotB, cB)}
   `;
+
+  const curSig = {
+    core: core ? Number(core.id) : 0,
+    A: slotA ? `${slotA.mode}:${slotA.actorId}:${slotA.note ? slotA.note.note_id : ""}:${slotA.star || 0}` : "",
+    B: slotB ? `${slotB.mode}:${slotB.actorId}:${slotB.note ? slotB.note.note_id : ""}:${slotB.star || 0}` : "",
+  };
+  if (_prevSandboxSig) {
+    for (const k of ["core", "A", "B"]) {
+      if (_prevSandboxSig[k] !== curSig[k]) {
+        const slotEl = $("compat-sandbox-slots").querySelector(`[data-slot-key="${k}"]`);
+        if (slotEl) triggerTempClass(slotEl, "is-popping", 300);
+      }
+    }
+  }
+  const prevLevel = _prevSandboxSig ? _prevSandboxSig.level : null;
+  _prevSandboxSig = { ...curSig, level: null };
 
   // 绑定沙盒槽位交互
   $("compat-sandbox-slots").querySelectorAll("[data-slot-open]").forEach((el) => {
@@ -707,6 +727,12 @@ export function renderCompatSandbox() {
 
     <div class="compat-hint-banner ${esc(hintCls)}">${esc(hintText)}</div>
   `;
+  if (_prevSandboxSig) {
+    _prevSandboxSig.level = ev.level;
+    if (prevLevel !== null && ev.level !== prevLevel && totalCompat >= 30) {
+      triggerTempClass($("compat-result-bar"), "is-tier-pop", 280);
+    }
+  }
 }
 
 export function renderCompatForward() {
@@ -1513,14 +1539,32 @@ export function openQuickPicker(opts) {
 
   const inp = $("picker-search-input");
   inp.value = "";
-  $("compat-picker-modal").classList.remove("hidden");
+  const modal = $("compat-picker-modal");
+  clearTimeout(_pickerCloseTimer);
+  _pickerCloseTimer = null;
+  modal.classList.remove("hidden");
   renderQuickPicker();
+  requestAnimationFrame(() => {
+    modal.classList.add("is-open");
+    if (pk.allowNotes) syncSlidingPill(srcSeg, ".seg-btn.active", { immediate: true });
+  });
   setTimeout(() => inp.focus(), 20);
 }
 
 export function closeQuickPicker() {
   state.picker.open = false;
-  $("compat-picker-modal").classList.add("hidden");
+  const modal = $("compat-picker-modal");
+  if (!modal) return;
+  modal.classList.remove("is-open");
+  clearTimeout(_pickerCloseTimer);
+  const reduceMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (reduceMotion) {
+    modal.classList.add("hidden");
+    return;
+  }
+  _pickerCloseTimer = setTimeout(() => {
+    if (!state.picker.open) modal.classList.add("hidden");
+  }, 190);
 }
 
 export function getPickerFilteredItems() {

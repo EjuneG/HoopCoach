@@ -425,6 +425,47 @@ class TestWinLauncherReadiness(unittest.TestCase):
             else:
                 sys.modules["PIL.ImageTk"] = orig_imagetk
 
+    def test_preview_mode_and_motion_primitives(self) -> None:
+        """校验桌面控制台动效原语（色阶插值/缓动）与 --preview 隔离零写盘。"""
+        self.assertEqual(win_launcher._lerp_hex("#000000", "#FFFFFF", 0.0), "#000000")
+        self.assertEqual(win_launcher._lerp_hex("#000000", "#FFFFFF", 1.0), "#FFFFFF")
+        self.assertEqual(win_launcher._lerp_hex("#000000", "#FFFFFF", 0.5), "#808080")
+        self.assertAlmostEqual(win_launcher._ease_out_cubic(0.0), 0.0, places=4)
+        self.assertAlmostEqual(win_launcher._ease_out_cubic(1.0), 1.0, places=4)
+        self.assertGreater(win_launcher._ease_out_back(0.65), 1.0)
+
+        dummy_hud = win_launcher._PreviewDummyHUD(diegetic_mode=True)
+        self.assertTrue(dummy_hud.set_diegetic_mode(True))
+        self.assertFalse(dummy_hud.set_diegetic_mode(False))
+        dummy_hud.set_user_enabled(False)
+        self.assertFalse(dummy_hud.user_enabled)
+
+        with tempfile.TemporaryDirectory(prefix="hoopcoach_preview_iso_") as tmp_dir:
+            orig_base = pc.BASE_DIR
+            pc.BASE_DIR = tmp_dir
+            try:
+                app = object.__new__(win_launcher.LQSNCoachDesktopApp)
+                app._preview_mode = True
+                app.hud_cfg = {"skill_mode": "combat"}
+                saved = app._save_hud_cfg()
+                self.assertEqual(saved["skill_mode"], "combat")
+                self.assertFalse(os.path.exists(os.path.join(tmp_dir, "config", "hud_config.json")))
+
+                items = win_launcher.discover_mascot_stickers(ROOT_DIR)
+                if len(items) >= 2:
+                    app._mascot_items = items[:2]
+                    app._mascot_index = 0
+                    app._mascot_btn = None
+                    app._mascot_quip_bubble = None
+                    app._mascot_quip_after_id = None
+                    app.root = None
+                    app.var_mascot_name = _DummyVar("")
+                    app.var_mascot_quip = _DummyVar("")
+                    app._on_rotate_mascot()
+                    self.assertFalse(os.path.exists(os.path.join(tmp_dir, "config", "launcher_ui.json")))
+            finally:
+                pc.BASE_DIR = orig_base
+
 
 if __name__ == "__main__":
     unittest.main()
