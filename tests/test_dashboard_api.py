@@ -95,6 +95,7 @@ class TestDashboardApiAndConcurrency(unittest.TestCase):
         self.data_dir = os.path.join(self.base_dir, "data")
         self.runs_dir = os.path.join(self.data_dir, "runs")
         self.archive_dir = os.path.join(self.runs_dir, "archive")
+        self.battles_dir = os.path.join(self.data_dir, "battles")
         self.plans_dir = os.path.join(self.data_dir, "plans")
         self.heads_dir = os.path.join(self.data_dir, "hoopgirls", "heads")
         self.equips_dir = os.path.join(self.data_dir, "hoopgirls", "equipment_icons")
@@ -163,6 +164,7 @@ class TestDashboardApiAndConcurrency(unittest.TestCase):
         self._stack = contextlib.ExitStack()
         self._stack.enter_context(mock.patch.object(ds, "RUNS_DIR", self.runs_dir))
         self._stack.enter_context(mock.patch.object(ds, "ARCHIVE_DIR", self.archive_dir))
+        self._stack.enter_context(mock.patch.object(ds, "BATTLES_DIR", self.battles_dir))
         self._stack.enter_context(mock.patch.object(ds, "DETAILED_RUNS_FILE", self.detailed_runs_path))
         self._stack.enter_context(mock.patch.object(ds, "PLANS_DIR", self.plans_dir))
         self._stack.enter_context(mock.patch.object(ds, "NOTE_POOL_FILE", self.note_pool_path))
@@ -646,6 +648,88 @@ class TestDashboardApiAndConcurrency(unittest.TestCase):
                 self.assertEqual(snap5["edu"]["exp_round"], 1)
         finally:
             mon.close()
+
+    def test_battles_api_routes_notes_and_security(self) -> None:
+        hm_log = os.path.join(self.logs_dir, "12_07___16_29_24___log.txt")
+        with open(hm_log, "w", encoding="utf-8") as f:
+            f.write(
+                "[12-07 17:23:44]:[INFO][NETWORK] dispatch: match_mirror.sc_point_challenge_match_result {\n"
+                "  chapter_id = 1003, level = 5, new_mark = true, new_rank = 188, ok = true, total_point = 266666\n"
+                "}\n"
+                "[12-07 17:23:46]:[INFO]InitBossBuffFx: 1003 15 6\n"
+                "[12-07 17:24:38]:[INFO]cutscene_boss_reduce.lua:31\n"
+                "[12-07 17:26:12]:[INFO][MATCH_DEBUG]MatchFinish: 43 42\n"
+            )
+        self.engine.set_game_dirs(os.path.join(self.base_dir, "empty_docs"), self.logs_dir)
+
+        code, _, raw = _raw_http_request(self.port, "GET", "/api/battles?sync=1")
+        self.assertEqual(code, 200)
+        body = json.loads(raw.decode("utf-8"))
+        self.assertEqual(body["counts"]["holy_mountain"], 1)
+        bid = body["battles"][0]["battle_id"]
+
+        # 单场详情
+        code, _, raw = _raw_http_request(self.port, "GET", f"/api/battle/{bid}")
+        self.assertEqual(code, 200)
+        detail = json.loads(raw.decode("utf-8"))
+        self.assertEqual(detail["total_point"], 266666)
+        self.assertEqual(detail["playback_status"], "full")
+
+        # 不存在与路径穿越拦截
+        code, _, _ = _raw_http_request(self.port, "GET", "/api/battle/not_exist_999")
+        self.assertEqual(code, 404)
+        code, _, _ = _raw_http_request(self.port, "GET", "/api/battle/%2e%2e/%2e%2e/secret")
+        self.assertEqual(code, 404)
+
+        # 保存自定义短标签
+        payload = json.dumps({"battle_id": bid, "note": "测试远野+3觉跳绳"}).encode("utf-8")
+        code, _, raw = _raw_http_request(
+            self.port,
+            "POST",
+            "/api/battles/note",
+            body=payload,
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(code, 200)
+        res = json.loads(raw.decode("utf-8"))
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["note"], "测试远野+3觉跳绳")
+
+        code, _, raw = _raw_http_request(self.port, "GET", f"/api/battle/{bid}")
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw.decode("utf-8"))["note"], "测试远野+3觉跳绳")
+
+        # 缺少/非法 battle_id 返回 400
+        bad_payload = json.dumps({"battle_id": "../bad", "note": "x"}).encode("utf-8")
+        code, _, _ = _raw_http_request(
+            self.port,
+            "POST",
+            "/api/battles/note",
+            body=bad_payload,
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(code, 400)
+
+        # 跨站 Origin CSRF 拦截返回 403
+        code, _, _ = _raw_http_request(
+            self.port,
+            "POST",
+            "/api/battles/note",
+            body=payload,
+            headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+        )
+        self.assertEqual(code, 403)
+
+        # 角色实战验收路由校验（合法整数返回 200 结构，非法参数返回 400）
+        code, _, raw = _raw_http_request(self.port, "GET", "/api/battles/char/1030")
+        self.assertEqual(code, 200)
+        cdata = json.loads(raw.decode("utf-8"))
+        self.assertEqual(cdata["char_id"], 1030)
+        self.assertIn("overall", cdata)
+        self.assertIn("versions", cdata)
+
+        code, _, _ = _raw_http_request(self.port, "GET", "/api/battles/char/not_an_id")
+        self.assertEqual(code, 400)
 
 
 if __name__ == "__main__":

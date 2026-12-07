@@ -1,10 +1,12 @@
 import { state, hooks } from "./state.js";
-import { $, esc, avatarHtml, equipIcoHtml } from "./utils.js";
+import { $, esc, avatarHtml, equipIcoHtml, syncSlidingPill } from "./utils.js";
 import { apiGet } from "./api.js";
+
+const KEEP_ALIVE_MS = 8000;
 
 export function startLiveLoop() {
   stopLiveLoop();
-  if (state.livePollMs > 0 && state.online) {
+  if (state.liveDrawerOpen && state.livePollMs > 0 && state.online) {
     state.liveTimer = setInterval(pollLiveNow, state.livePollMs);
   }
 }
@@ -16,50 +18,200 @@ export function stopLiveLoop() {
   }
 }
 
+export function startLiveKeepAlive() {
+  stopLiveKeepAlive();
+  if (!state.online) return;
+  state.liveKeepAliveTimer = setInterval(() => {
+    if (!state.online || state.liveDrawerOpen || document.visibilityState === "hidden") return;
+    pollLiveBackground();
+  }, KEEP_ALIVE_MS);
+}
+
+export function stopLiveKeepAlive() {
+  if (state.liveKeepAliveTimer) {
+    clearInterval(state.liveKeepAliveTimer);
+    state.liveKeepAliveTimer = null;
+  }
+}
+
+export function updateLivePulseUI(data) {
+  const btn = $("live-pulse-btn");
+  const dot = $("live-pulse-dot");
+  const textEl = $("conn-badge");
+  if (!btn || !dot || !textEl) return;
+
+  if (!state.online || !data) {
+    dot.className = "live-pulse-dot offline";
+    btn.className = "live-pulse-pill is-offline" + (state.liveDrawerOpen ? " is-open" : "");
+    if (!state.online) {
+      textEl.textContent = window.LQSN_DASHBOARD_SNAPSHOT ? "离线静态" : "未连接";
+    }
+    renderOverviewLiveBanner(null);
+    return;
+  }
+
+  const e = data.edu || {};
+  const isRun = data.status === "running_edu";
+  const isPre = data.status === "lobby" && Boolean(e.is_pre_edu && e.main_char_id);
+  const isSettle = data.status === "settlement";
+
+  let label = "大厅待命";
+  let dotCls = "live-pulse-dot idle";
+  let btnCls = "live-pulse-pill is-online";
+
+  if (isRun) {
+    const rd = e.exp_round ? `R${String(e.exp_round).padStart(2, "0")}` : "";
+    label = `育成中 · ${e.main_name || "对局"}${rd ? " " + rd : ""}`;
+    dotCls = "live-pulse-dot running";
+    btnCls += " is-running";
+  } else if (isPre) {
+    label = `备战选人 · ${e.main_name || ""}`;
+    dotCls = "live-pulse-dot prep";
+    btnCls += " is-prep";
+  } else if (isSettle) {
+    label = `结算中 · ${e.main_name || ""}`;
+    dotCls = "live-pulse-dot prep";
+  } else if (data.status === "offline") {
+    label = "实时待机";
+    dotCls = "live-pulse-dot idle";
+  }
+
+  dot.className = dotCls;
+  btn.className = btnCls + (state.liveDrawerOpen ? " is-open" : "");
+  // 正在执行全站刷新时不覆盖进度文案
+  if (!state.refreshing) {
+    textEl.textContent = label;
+  }
+  renderOverviewLiveBanner(data);
+}
+
+export function renderOverviewLiveBanner(data) {
+  const banner = $("overview-live-banner");
+  if (!banner) return;
+  if (!state.online || !data || data.status !== "running_edu" || !data.edu) {
+    banner.classList.add("hidden");
+    banner.innerHTML = "";
+    return;
+  }
+  const e = data.edu;
+  const rd = e.exp_round ? `R${String(e.exp_round).padStart(2, "0")}/49` : "";
+  banner.classList.remove("hidden");
+  banner.innerHTML = `
+    <span class="live-pulse-dot running" aria-hidden="true"></span>
+    <span class="ov-live-main">
+      <strong>育成进行中</strong>
+      <span>${esc(e.main_name || "主力")} ${e.main_pos ? `(${esc(e.main_pos)})` : ""}</span>
+      ${rd ? `<span class="badge badge-blue">${esc(rd)}</span>` : ""}
+      <span class="ov-live-kv">体 ${e.ps}/${e.ps_max} · 金 ${e.gold}${e.rank ? ` · 评 ${e.rank.toLocaleString()}` : ""}</span>
+    </span>
+    <span class="ov-live-cta">展开实时监测 →</span>
+  `;
+}
+
+export function openLiveDrawer() {
+  const backdrop = $("live-drawer-backdrop");
+  const btn = $("live-pulse-btn");
+  if (!backdrop) return;
+  state.liveDrawerOpen = true;
+  backdrop.classList.remove("hidden");
+  backdrop.setAttribute("aria-hidden", "false");
+  requestAnimationFrame(() => {
+    backdrop.classList.add("open");
+    syncSlidingPill($("live-poll-seg"), ".seg-btn.active", true);
+  });
+  if (btn) {
+    btn.setAttribute("aria-expanded", "true");
+    btn.classList.add("is-open");
+  }
+  pollLiveNow();
+  startLiveLoop();
+}
+
+export function closeLiveDrawer() {
+  const backdrop = $("live-drawer-backdrop");
+  const btn = $("live-pulse-btn");
+  state.liveDrawerOpen = false;
+  stopLiveLoop();
+  if (btn) {
+    btn.setAttribute("aria-expanded", "false");
+    btn.classList.remove("is-open");
+  }
+  if (!backdrop) return;
+  backdrop.classList.remove("open");
+  backdrop.setAttribute("aria-hidden", "true");
+  setTimeout(() => {
+    if (!state.liveDrawerOpen) backdrop.classList.add("hidden");
+  }, 200);
+}
+
+export function toggleLiveDrawer() {
+  if (state.liveDrawerOpen) closeLiveDrawer();
+  else openLiveDrawer();
+}
+
+export async function pollLiveBackground() {
+  if (!state.online) return;
+  try {
+    const data = await apiGet("/api/live");
+    state.liveLast = data;
+    updateLivePulseUI(data);
+    hooks.syncCompatCoreFromLive?.(data, state.view === "compat");
+    hooks.syncPlannerCharFromLive?.(data, state.view === "box");
+  } catch (_) {}
+}
+
 export async function pollLiveNow() {
   if (!state.online) {
-    $("live-status-label").textContent = "离线静态模式无法读取实时日志";
-    $("live-status-meta").textContent = "在终端运行 python3 src/dashboard_server.py 后访问 http://127.0.0.1:8765 即可启用";
-    $("live-main-body").innerHTML = '<div class="panel empty-state">请通过本地服务打开作战室以启用后台挂机监控</div>';
+    if ($("live-status-label")) $("live-status-label").textContent = "离线静态模式无法读取实时日志";
+    if ($("live-status-meta")) {
+      $("live-status-meta").textContent = "在终端运行 python3 src/dashboard_server.py 后访问 http://127.0.0.1:8765 即可启用";
+    }
+    if ($("live-main-body")) {
+      $("live-main-body").innerHTML = '<div class="panel empty-state">请通过本地服务打开作战室以启用实时育成监测</div>';
+    }
+    updateLivePulseUI(null);
     return;
   }
   try {
     const data = await apiGet("/api/live");
     state.liveLast = data;
-    hooks.syncCompatCoreFromLive?.(data, false);
-    hooks.syncPlannerCharFromLive?.(data, false);
+    updateLivePulseUI(data);
+    hooks.syncCompatCoreFromLive?.(data, state.view === "compat");
+    hooks.syncPlannerCharFromLive?.(data, state.view === "box");
     renderLive(data);
   } catch (err) {
-    $("live-status-label").textContent = "读取实时状态失败";
-    $("live-status-meta").textContent = err.message;
+    if ($("live-status-label")) $("live-status-label").textContent = "读取实时状态失败";
+    if ($("live-status-meta")) $("live-status-meta").textContent = err.message;
   }
 }
 
 export function renderLive(data) {
   const dot = $("live-status-dot");
-  const navDot = $("nav-live-dot");
   const isRun = data.status === "running_edu";
   const isIdle = data.status === "lobby" || data.status === "settlement";
 
-  dot.className = "status-dot " + (isRun ? "running" : isIdle ? "lobby" : "");
-  navDot.className = "live-indicator " + (isRun ? "online" : isIdle ? "idle" : "");
-
-  $("live-status-label").textContent = data.status_label || "未知状态";
-  $("live-status-meta").textContent = data.log_file
-    ? `监听日志：${data.log_file} · 距上次写入 ${data.idle_sec}s · 更新于 ${data.timestamp}`
-    : (data.error || "暂无日志");
+  if (dot) dot.className = "status-dot " + (isRun ? "running" : isIdle ? "lobby" : "");
+  if ($("live-status-label")) $("live-status-label").textContent = data.status_label || "未知状态";
+  if ($("live-status-meta")) {
+    $("live-status-meta").textContent = data.log_file
+      ? `监听日志：${data.log_file} · 距上次写入 ${data.idle_sec}s · 更新于 ${data.timestamp}`
+      : (data.error || "暂无日志");
+  }
 
   const pr = data.processes || {};
   const driverBadgeHtml = pr.driver_running
     ? '<span class="badge badge-blue">托管 运行中</span>'
     : "";
-  $("live-proc-badges").innerHTML = `
-    <span class="badge ${pr.game_running ? "badge-green" : ""}">游戏 ${pr.game_running ? "运行中" : "未开"}</span>
-    ${driverBadgeHtml}
-    <span class="badge ${pr.hud_running ? "badge-purple" : ""}">HUD ${pr.hud_running ? "开" : "关"}</span>
-  `;
+  if ($("live-proc-badges")) {
+    $("live-proc-badges").innerHTML = `
+      <span class="badge ${pr.game_running ? "badge-green" : ""}">游戏 ${pr.game_running ? "运行中" : "未开"}</span>
+      ${driverBadgeHtml}
+      <span class="badge ${pr.hud_running ? "badge-purple" : ""}">HUD ${pr.hud_running ? "开" : "关"}</span>
+    `;
+  }
 
   const host = $("live-main-body");
+  if (!host) return;
   if (!data.ok || !data.edu) {
     host.innerHTML = `<div class="panel empty-state">${esc(data.error || "暂未捕获到育成状态")}</div>`;
     return;
@@ -91,39 +243,38 @@ export function renderLive(data) {
         </div>
       `
       : `
-        <div class="empty-state" style="padding:28px 16px">
+        <div class="empty-state" style="padding:24px 14px">
           <div style="font-size:15px;font-weight:700;margin-bottom:6px">${esc(data.status_label || "大厅 / 准备开局")}</div>
           <div class="panel-sub">上一局已结束或尚未开局；在游戏里进入育成选人界面后，这里与配装器 / 相性沙盒会自动切到新角色。</div>
         </div>
       `;
 
     host.innerHTML = `
-      <div class="live-grid">
+      <div class="live-drawer-stack">
         <section class="panel">${leftPanelHtml}</section>
-        <div style="display:flex;flex-direction:column;gap:14px">
-          <section class="panel">
-            <h3 class="panel-title" style="margin-bottom:10px">军师此刻判断</h3>
-            <div class="advice-callout">
-              ${esc(e.next_action || "等待进入育成编队或开始新一局…")}
-            </div>
-            ${e.active_views && e.active_views.length ? `<div class="panel-sub" style="margin-top:8px">当前界面：${esc(e.active_views.join(" / "))}</div>` : ""}
-          </section>
-        </div>
+        <section class="panel">
+          <h3 class="panel-title" style="margin-bottom:10px">军师此刻判断</h3>
+          <div class="advice-callout">
+            ${esc(e.next_action || "等待进入育成编队或开始新一局…")}
+          </div>
+          ${e.active_views && e.active_views.length ? `<div class="panel-sub" style="margin-top:8px">当前界面：${esc(e.active_views.join(" / "))}</div>` : ""}
+        </section>
+        <section class="panel">
+          <div class="panel-head" style="margin-bottom:8px">
+            <h3 class="panel-title">最新关键日志流</h3>
+            <span class="panel-sub">最近 ${(data.recent_lines || []).length} 条</span>
+          </div>
+          <div class="log-console">${esc((data.recent_lines || []).join("\n") || "暂无新事件")}</div>
+        </section>
       </div>
-
-      <section class="panel" style="margin-top:14px">
-        <div class="panel-head" style="margin-bottom:8px">
-          <h3 class="panel-title">最新关键日志流</h3>
-          <span class="panel-sub">最近 ${(data.recent_lines || []).length} 条</span>
-        </div>
-        <div class="log-console">${esc((data.recent_lines || []).join("\n") || "暂无新事件")}</div>
-      </section>
     `;
     if (isPre) {
       $("btn-live-open-planner")?.addEventListener("click", () => {
+        closeLiveDrawer();
         hooks.openPlannerForChar?.(e.main_char_id, { manual: false });
       });
       $("btn-live-open-compat")?.addEventListener("click", () => {
+        closeLiveDrawer();
         hooks.openCompatForCore?.(e.main_char_id, true);
       });
     }
@@ -175,7 +326,7 @@ export function renderLive(data) {
   ` : "";
 
   host.innerHTML = `
-    <div class="live-grid">
+    <div class="live-drawer-stack">
       <section class="panel">
         <div class="run-hero">
           <div class="run-hero-left">
@@ -186,12 +337,12 @@ export function renderLive(data) {
             </div>
           </div>
           <div style="text-align:right">
-            <div class="run-hero-score num" style="font-size:26px">${e.rank ? e.rank.toLocaleString() : "—"}</div>
+            <div class="run-hero-score num" style="font-size:24px">${e.rank ? e.rank.toLocaleString() : "—"}</div>
             <div class="panel-sub">当前预估分</div>
           </div>
         </div>
 
-        <div style="margin-top:14px">
+        <div style="margin-top:12px">
           <div style="display:flex;justify-content:space-between;font-size:13px">
             <span>当前体力</span>
             <strong class="num">${e.ps} / ${e.ps_max}</strong>
@@ -214,35 +365,33 @@ export function renderLive(data) {
           </div>
         </div>
 
-        <div style="margin-top:16px">
-          <h3 class="sub-title" style="margin-bottom:10px">实时六维与设施等级</h3>
+        <div style="margin-top:14px">
+          <h3 class="sub-title" style="margin-bottom:8px">实时六维与设施等级</h3>
           <div class="stats-grid">${statsHtml}</div>
         </div>
       </section>
 
-      <div style="display:flex;flex-direction:column;gap:14px">
-        <section class="panel">
-          <h3 class="panel-title" style="margin-bottom:10px">军师此刻判断</h3>
-          <div class="advice-callout">
-            ${esc(e.next_action || "等待下一回合状态更新…")}
-          </div>
-          ${e.active_views && e.active_views.length ? `<div class="panel-sub" style="margin-top:8px">当前界面：${esc(e.active_views.join(" / "))}</div>` : ""}
-          ${trainTopHtml}
-        </section>
+      <section class="panel">
+        <h3 class="panel-title" style="margin-bottom:10px">军师此刻判断</h3>
+        <div class="advice-callout">
+          ${esc(e.next_action || "等待下一回合状态更新…")}
+        </div>
+        ${e.active_views && e.active_views.length ? `<div class="panel-sub" style="margin-top:8px">当前界面：${esc(e.active_views.join(" / "))}</div>` : ""}
+        ${trainTopHtml}
+      </section>
 
-        <section class="panel">
-          <h3 class="panel-title" style="margin-bottom:4px">器材熟度进度</h3>
-          ${equipsHtml}
-        </section>
-      </div>
+      <section class="panel">
+        <h3 class="panel-title" style="margin-bottom:4px">器材熟度进度</h3>
+        ${equipsHtml}
+      </section>
+
+      <section class="panel">
+        <div class="panel-head" style="margin-bottom:8px">
+          <h3 class="panel-title">最新关键日志流</h3>
+          <span class="panel-sub">最近 ${(data.recent_lines || []).length} 条</span>
+        </div>
+        <div class="log-console">${esc((data.recent_lines || []).join("\n") || "暂无新事件")}</div>
+      </section>
     </div>
-
-    <section class="panel" style="margin-top:14px">
-      <div class="panel-head" style="margin-bottom:8px">
-        <h3 class="panel-title">最新关键日志流</h3>
-        <span class="panel-sub">最近 ${(data.recent_lines || []).length} 条</span>
-      </div>
-      <div class="log-console">${esc((data.recent_lines || []).join("\n") || "暂无新事件")}</div>
-    </section>
   `;
 }

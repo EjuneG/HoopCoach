@@ -5,6 +5,7 @@ import { loadCoreData } from "./api.js";
 export function renderOverview() {
   const ov = state.overview;
   if (!ov) return;
+  hooks.renderOverviewLiveBanner?.(state.liveLast);
   const k = ov.kpi;
   const rec = computeRunRecords(ov);
 

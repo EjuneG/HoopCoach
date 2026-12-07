@@ -41,6 +41,7 @@ if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
 import analyzer
+import battle_analyzer
 import cloud_sync
 import equipment_advisor
 import live_coach as lc
@@ -57,6 +58,7 @@ BASE_DIR = platform_compat.BASE_DIR
 DATA_DIR = os.path.join(BASE_DIR, "data")
 RUNS_DIR = os.path.join(DATA_DIR, "runs")
 ARCHIVE_DIR = os.path.join(RUNS_DIR, "archive")
+BATTLES_DIR = os.path.join(DATA_DIR, "battles")
 HEADS_DIR = os.path.join(DATA_DIR, "hoopgirls", "heads")
 EQUIP_ICONS_DIR = os.path.join(DATA_DIR, "hoopgirls", "equipment_icons")
 DASHBOARD_DIR = os.path.join(BASE_DIR, "dashboard")
@@ -565,6 +567,20 @@ class DashboardEngine:
         if not runs_scanned:
             runs_total = len(self._get_runs_enriched())
 
+        battles_info: dict[str, Any] = {}
+        try:
+            b_kwargs: dict[str, Any] = {
+                "data_dir": getattr(self, "battles_dir", None) or BATTLES_DIR,
+                "repo_root": BASE_DIR,
+            }
+            if active_docs:
+                b_kwargs["docs_root"] = active_docs
+            if active_logs:
+                b_kwargs["log_dir"] = active_logs
+            battles_info = battle_analyzer.sync_battles(**b_kwargs)
+        except Exception as e:
+            battles_info = {"ok": False, "error": str(e)}
+
         try:
             export_static_snapshot(self)
         except Exception:
@@ -577,10 +593,36 @@ class DashboardEngine:
             "runs_total": runs_total,
             "new_runs": new_runs,
             "sync": sync_info,
+            "battles": battles_info,
         }
         if runs_error:
             out["runs_error"] = runs_error
         return out
+
+    def get_battles(self, auto_sync: bool = False) -> dict[str, Any]:
+        bdir = getattr(self, "battles_dir", None) or BATTLES_DIR
+        b_kwargs: dict[str, Any] = {
+            "data_dir": bdir,
+            "repo_root": BASE_DIR,
+            "auto_sync": auto_sync,
+        }
+        if self.docs_dir:
+            b_kwargs["docs_root"] = self.docs_dir
+        if self.log_dir:
+            b_kwargs["log_dir"] = self.log_dir
+        return battle_analyzer.load_battles_overview(**b_kwargs)
+
+    def get_battle_detail(self, battle_id: str) -> Optional[dict[str, Any]]:
+        bdir = getattr(self, "battles_dir", None) or BATTLES_DIR
+        return battle_analyzer.load_battle_detail(battle_id, data_dir=bdir, repo_root=BASE_DIR)
+
+    def save_battle_note(self, battle_id: str, note: str) -> dict[str, Any]:
+        bdir = getattr(self, "battles_dir", None) or BATTLES_DIR
+        return battle_analyzer.save_battle_note(battle_id, note, data_dir=bdir)
+
+    def get_battle_char_stats(self, char_id: int) -> dict[str, Any]:
+        bdir = getattr(self, "battles_dir", None) or BATTLES_DIR
+        return battle_analyzer.build_character_combat_stats(char_id, data_dir=bdir, repo_root=BASE_DIR)
 
     def _get_all_equip_metas(self) -> dict[int, dict]:
         raw = self.equip_db.get("equipments") if isinstance(self.equip_db, dict) else None
@@ -3559,6 +3601,16 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
                 res = engine.update_cloud_sync_config(body)
                 self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
                 return
+            if parsed.path == "/api/battles/note":
+                body = self._read_json_body()
+                bid = str(body.get("battle_id") or "").strip()
+                note = str(body.get("note") or "")
+                if not bid or "/" in bid or "\\" in bid or ".." in bid:
+                    self._send_json({"ok": False, "error": "缺少有效 battle_id"}, HTTPStatus.BAD_REQUEST)
+                    return
+                res = engine.save_battle_note(bid, note)
+                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                return
             if parsed.path == "/api/cloud-sync/sync-now":
                 ld = getattr(live_monitor, "log_dir", None) or engine.log_dir
                 dd = engine.docs_dir or (
@@ -3605,6 +3657,25 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
                     return
                 if path == "/api/plans":
                     self._send_json(engine.get_plans())
+                    return
+                if path == "/api/battles":
+                    force_sync = (qs.get("sync") or ["0"])[0] in ("1", "true")
+                    self._send_json(engine.get_battles(auto_sync=force_sync))
+                    return
+                if path.startswith("/api/battles/char/"):
+                    cid_str = urllib.parse.unquote(path[len("/api/battles/char/"):]).strip("/")
+                    if not cid_str.isdigit():
+                        self._send_json({"error": "缺少有效 char_id"}, HTTPStatus.BAD_REQUEST)
+                        return
+                    self._send_json(engine.get_battle_char_stats(int(cid_str)))
+                    return
+                if path.startswith("/api/battle/"):
+                    bid = urllib.parse.unquote(path[len("/api/battle/"):]).strip("/")
+                    detail = engine.get_battle_detail(bid)
+                    if detail is None:
+                        self._send_json({"error": f"未找到战报 {bid}"}, HTTPStatus.NOT_FOUND)
+                    else:
+                        self._send_json(detail)
                     return
                 if path == "/api/compatibility/note_activation":
                     note_id = (qs.get("note_id") or [""])[0]

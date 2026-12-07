@@ -75,6 +75,7 @@ PROTECTED_REL_PATHS: tuple[str, ...] = (
     "config/equip_overrides.json",
     "data/runs",
     "data/plans",
+    "data/battles",
     "data/note_pool.json",
     "data/note_visual_cache.json",
     "data/live_scan_hud_state.json",

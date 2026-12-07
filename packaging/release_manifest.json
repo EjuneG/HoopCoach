@@ -2,6 +2,7 @@
   "schema": 1,
   "public_src_files": [
     "src/analyzer.py",
+    "src/battle_analyzer.py",
     "src/bootstrap.py",
     "src/cloud_sync.py",
     "src/coach_catalogs.py",
@@ -54,6 +55,7 @@
     "config/training_goal.yaml",
     "data/runs",
     "data/plans",
+    "data/battles",
     "data/note_pool.json",
     "data/live_scan_hud_state.json",
     "data/equip_pool.json",
@@ -94,6 +96,7 @@
   ],
   "public_tests": [
     "tests/test_analyzer_regression.py",
+    "tests/test_battle_analyzer.py",
     "tests/test_bootstrap_rollback.py",
     "tests/test_cloud_sync.py",
     "tests/test_dashboard_api.py",
@@ -131,6 +134,7 @@
     "config/equip_overrides.json",
     "data/runs",
     "data/plans",
+    "data/battles",
     "data/note_pool.json",
     "data/note_visual_cache.json",
     "data/live_scan_hud_state.json",

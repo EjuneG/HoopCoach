@@ -31,15 +31,18 @@ export async function loadCoreData() {
     hooks.clearEquipLiveTimer?.();
     hooks.clearNoteLiveTimer?.();
     hooks.stopLiveLoop?.();
+    hooks.stopLiveKeepAlive?.();
     const snap = window.LQSN_DASHBOARD_SNAPSHOT;
     if (snap) {
       state.overview = snap.overview;
       state.box = snap.box;
       state.compat = snap.compatibility || null;
       state.plans = (snap.plans && snap.plans.plans) || [];
-      setConnBadge(false, "离线快照模式");
+      setConnBadge(false, "离线静态");
+      hooks.updateLivePulseUI?.(null);
     } else {
-      setConnBadge(false, "未连接数据");
+      setConnBadge(false, "未连接");
+      hooks.updateLivePulseUI?.(null);
       return;
     }
   }
@@ -54,17 +57,18 @@ export async function loadCoreData() {
     hooks.renderPlansView?.();
   }
 
-  // 在线时静默探测一次 live 状态与云漫游状态
+  // 在线时静默探测一次 live 状态、启动 8s 低频保活与云漫游状态
   if (state.online) {
     apiGet("/api/live").then((d) => {
       state.liveLast = d;
-      const navDot = $("nav-live-dot");
-      if (navDot) {
-        navDot.className = "live-indicator " + (d.status === "running_edu" ? "online" : (d.status === "lobby" || d.status === "settlement") ? "idle" : "");
-      }
+      hooks.updateLivePulseUI?.(d);
       hooks.syncCompatCoreFromLive?.(d, state.view === "compat");
       hooks.syncPlannerCharFromLive?.(d, state.view === "box");
+      if (state.liveDrawerOpen) {
+        hooks.renderLive?.(d);
+      }
     }).catch(() => {});
+    hooks.startLiveKeepAlive?.();
     loadCloudSyncStatus();
   } else {
     const panel = $("cloud-sync-panel");

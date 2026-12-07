@@ -19,7 +19,20 @@ import {
   _pollNoteLiveScan,
   renderBoxSubTab,
 } from "./view_box.js";
-import { startLiveLoop, stopLiveLoop, pollLiveNow } from "./view_live.js";
+import { ensureBattlesReady, renderBattlesRoot, selectBattle } from "./view_battles.js";
+import {
+  startLiveLoop,
+  stopLiveLoop,
+  startLiveKeepAlive,
+  stopLiveKeepAlive,
+  pollLiveNow,
+  renderLive,
+  openLiveDrawer,
+  closeLiveDrawer,
+  toggleLiveDrawer,
+  updateLivePulseUI,
+  renderOverviewLiveBanner,
+} from "./view_live.js";
 import {
   getCompatChar,
   charMatchesQuery,
@@ -72,11 +85,8 @@ function switchView(viewName) {
   if (viewName === "plans") {
     renderPlansView();
   }
-  if (viewName === "live") {
-    pollLiveNow();
-    startLiveLoop();
-  } else {
-    stopLiveLoop();
+  if (viewName === "battles") {
+    hooks.ensureBattlesReady?.();
   }
 }
 
@@ -239,9 +249,11 @@ function bindEvents() {
         state.runDetailCache = {};
         await loadCoreData();
         if (state.online) {
-          if (state.view === "live") startLiveLoop();
+          if (state.liveDrawerOpen) startLiveLoop();
+          startLiveKeepAlive();
           if (state.view === "box") ensurePlannerReady(true);
           if (state.view === "runs" && state.selectedRunId) selectRun(state.selectedRunId);
+          if (state.view === "battles") hooks.ensureBattlesReady?.(true);
         }
       } finally {
         reconnectBusy = false;
@@ -320,6 +332,9 @@ function bindEvents() {
       state.runDetailCache = {};
       state.plannerData = null;
       state.compatRevData = null;
+      state.battlesData = null;
+      state.battleDetailCache = {};
+      state.battleCharCache = {};
       await loadCoreData();
       if (state.view === "runs") {
         const allRuns = (state.overview && state.overview.runs) || [];
@@ -335,16 +350,20 @@ function bindEvents() {
       }
       if (state.view === "box") ensurePlannerReady(true);
       if (state.view === "compat") ensureCompatReady();
-      if (state.view === "live") pollLiveNow();
+      if (state.view === "battles") hooks.ensureBattlesReady?.(true);
+      if (state.liveDrawerOpen) pollLiveNow();
 
       if (refreshInfo && refreshInfo.runs_error) {
         setConnBadge(false, "扫描异常：" + refreshInfo.runs_error);
       } else if (refreshInfo && refreshInfo.new_runs > 0) {
-        setConnBadge(true, `✓ 新增 ${refreshInfo.new_runs} 局 · 共 ${refreshInfo.runs_total} 局 (${refreshInfo.refreshed_at || ""})`);
+        setConnBadge(true, `✓ 新增 ${refreshInfo.new_runs} 局 (${refreshInfo.refreshed_at || ""})`);
+        setTimeout(() => { if (!state.refreshing && state.liveLast) updateLivePulseUI(state.liveLast); }, 3500);
       } else if (refreshInfo && refreshInfo.runs_scanned) {
-        setConnBadge(true, `✓ 已同步 ${refreshInfo.runs_total} 局 (${refreshInfo.refreshed_at || ""})`);
+        setConnBadge(true, `✓ 已同步 ${refreshInfo.runs_total} 局`);
+        setTimeout(() => { if (!state.refreshing && state.liveLast) updateLivePulseUI(state.liveLast); }, 2600);
       } else if (state.online) {
-        setConnBadge(true, "✓ 已刷新归档与角色池");
+        setConnBadge(true, "✓ 已刷新");
+        setTimeout(() => { if (!state.refreshing && state.liveLast) updateLivePulseUI(state.liveLast); }, 2200);
       }
     } finally {
       if (btn) {
@@ -503,8 +522,12 @@ function bindEvents() {
     }
   });
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && state.picker.open) {
-      closeQuickPicker();
+    if (e.key === "Escape") {
+      if (state.picker.open) {
+        closeQuickPicker();
+      } else if (state.liveDrawerOpen) {
+        closeLiveDrawer();
+      }
     }
   });
 
@@ -627,8 +650,23 @@ function bindEvents() {
     }
   });
 
-  // Live 控制
-  $("live-poll-seg").querySelectorAll(".seg-btn").forEach((b) => {
+  // Live 脉冲抽屉与轮询控制
+  $("live-pulse-btn")?.addEventListener("click", toggleLiveDrawer);
+  $("btn-live-drawer-close")?.addEventListener("click", closeLiveDrawer);
+  $("live-drawer-backdrop")?.addEventListener("click", (e) => {
+    if (e.target === $("live-drawer-backdrop")) closeLiveDrawer();
+  });
+  const ovLiveBanner = $("overview-live-banner");
+  if (ovLiveBanner) {
+    ovLiveBanner.addEventListener("click", openLiveDrawer);
+    ovLiveBanner.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        openLiveDrawer();
+      }
+    });
+  }
+  $("live-poll-seg")?.querySelectorAll(".seg-btn").forEach((b) => {
     b.addEventListener("click", () => {
       const seg = $("live-poll-seg");
       seg.querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
@@ -638,7 +676,7 @@ function bindEvents() {
       startLiveLoop();
     });
   });
-  $("btn-live-now").addEventListener("click", pollLiveNow);
+  $("btn-live-now")?.addEventListener("click", pollLiveNow);
 }
 
 Object.assign(hooks, {
@@ -663,6 +701,16 @@ Object.assign(hooks, {
   openQuickPicker,
   renderBoxSubTab,
   stopLiveLoop,
+  startLiveKeepAlive,
+  stopLiveKeepAlive,
+  updateLivePulseUI,
+  renderOverviewLiveBanner,
+  renderLive,
+  openLiveDrawer,
+  closeLiveDrawer,
+  ensureBattlesReady,
+  renderBattlesRoot,
+  selectBattle,
   clearEquipLiveTimer: _clearEquipLiveTimer,
   clearNoteLiveTimer: _clearNoteLiveTimer,
 });

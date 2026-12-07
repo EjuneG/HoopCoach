@@ -1,0 +1,14 @@
+{
+  "schema_version": 7,
+  "updated_at": 1796670855.9021258,
+  "docs_detected": true,
+  "logs_detected": true,
+  "source_watermarks": {
+    "log::/tmp/tmp4wqjyprr/Documents/Logs/11_28___12_30_00___log.txt": {
+      "mtime": 1796670855.8529944,
+      "size": 89779,
+      "battle_ids": []
+    }
+  },
+  "battles": []
+}

@@ -80,9 +80,16 @@ export function noteTierBadgeHtml(rank, score = null, suffix = "") {
 
 export function setConnBadge(online, text) {
   const el = $("conn-badge");
-  if (!el) return;
-  el.textContent = text;
-  el.className = "conn-badge " + (online ? "ok" : "offline");
+  const btn = $("live-pulse-btn");
+  const dot = $("live-pulse-dot");
+  if (el) el.textContent = text;
+  if (btn) {
+    btn.classList.toggle("is-online", Boolean(online));
+    btn.classList.toggle("is-offline", !online);
+  }
+  if (dot && !online) {
+    dot.className = "live-pulse-dot offline";
+  }
 }
 
 export function computeRunRecords(ov) {

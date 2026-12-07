@@ -41,19 +41,20 @@
 
       <nav class="main-nav" role="tablist" aria-label="主视图导航">
         <button class="nav-btn active" data-view="overview" role="tab" aria-selected="true" type="button">总览</button>
-        <button class="nav-btn" data-view="runs" role="tab" aria-selected="false" type="button">单局复盘</button>
+        <button class="nav-btn" data-view="runs" role="tab" aria-selected="false" type="button">育成复盘</button>
+        <button class="nav-btn" data-view="battles" role="tab" aria-selected="false" type="button">战斗复盘</button>
         <button class="nav-btn" data-view="box" role="tab" aria-selected="false" type="button">
           笔记与配装<span class="nav-attention-dot hidden" id="nav-box-dot" aria-hidden="true"></span>
         </button>
         <button class="nav-btn" data-view="compat" role="tab" aria-selected="false" type="button">相性查询</button>
         <button class="nav-btn" data-view="plans" role="tab" aria-selected="false" type="button">计划与攻略</button>
-        <button class="nav-btn" data-view="live" role="tab" aria-selected="false" type="button">
-          <span class="live-indicator" id="nav-live-dot"></span>实时面板
-        </button>
       </nav>
 
       <div class="topbar-actions">
-        <span class="conn-badge" id="conn-badge">连接中…</span>
+        <button id="live-pulse-btn" class="live-pulse-pill" type="button" aria-expanded="false" aria-controls="live-drawer" title="点击展开/收起实时育成监测抽屉">
+          <span class="live-pulse-dot" id="live-pulse-dot" aria-hidden="true"></span>
+          <span class="live-pulse-text" id="conn-badge">连接中…</span>
+        </button>
         <button id="btn-export-diag" class="icon-btn" type="button" title="导出脱敏战绩与日志诊断包（遇到数据异常时点此导出发给开发者）" aria-label="导出脱敏诊断包">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M8 2l1.88 1.88" />
@@ -83,6 +84,7 @@
   <main class="container">
     <!-- ==================== 视图 1：总览 ==================== -->
     <section id="view-overview" class="view-panel active">
+      <div id="overview-live-banner" class="overview-live-banner hidden" role="button" tabindex="0" title="点击展开实时育成抽屉"></div>
       <div class="kpi-grid" id="overview-kpis"></div>
 
       <section class="panel">
@@ -378,32 +380,43 @@
       </div>
     </section>
 
-    <!-- ==================== 视图 5：实时对局面板 ==================== -->
-    <section id="view-live" class="view-panel">
-      <section class="panel live-header-panel">
-        <div class="live-status-row">
-          <div class="live-status-left">
-            <span class="status-dot" id="live-status-dot"></span>
-            <div>
-              <div class="live-status-title" id="live-status-label">正在连接实时日志…</div>
-              <div class="panel-sub" id="live-status-meta">—</div>
-            </div>
-          </div>
-          <div class="head-controls">
-            <div class="proc-badges" id="live-proc-badges"></div>
-            <div class="seg" id="live-poll-seg">
-              <button type="button" class="seg-btn active" data-ms="2500">2.5s</button>
-              <button type="button" class="seg-btn" data-ms="5000">5s</button>
-              <button type="button" class="seg-btn" data-ms="0">暂停</button>
-            </div>
-            <button id="btn-live-now" class="action-btn" type="button">立即刷新</button>
-          </div>
-        </div>
-      </section>
-
-      <div id="live-main-body"></div>
+    <!-- ==================== 视图 3：战斗复盘 ==================== -->
+    <section id="view-battles" class="view-panel">
+      <div id="battles-root" class="battles-root">
+        <div class="panel empty-state">正在加载战斗复盘引擎…</div>
+      </div>
     </section>
   </main>
+
+  <!-- ==================== 顶栏右侧滑出：实时监测抽屉 ==================== -->
+  <div id="live-drawer-backdrop" class="live-drawer-backdrop hidden" aria-hidden="true">
+    <aside id="live-drawer" class="live-drawer" role="dialog" aria-modal="true" aria-labelledby="live-status-label">
+      <div class="live-drawer-head">
+        <div class="live-status-left">
+          <span class="status-dot" id="live-status-dot"></span>
+          <div>
+            <div class="live-status-title" id="live-status-label">正在连接实时日志…</div>
+            <div class="panel-sub" id="live-status-meta">—</div>
+          </div>
+        </div>
+        <button id="btn-live-drawer-close" class="icon-btn" type="button" title="收起实时抽屉 (Esc)" aria-label="收起实时抽屉">✕</button>
+      </div>
+
+      <div class="live-drawer-toolbar">
+        <div class="proc-badges" id="live-proc-badges"></div>
+        <div class="head-controls">
+          <div class="seg" id="live-poll-seg">
+            <button type="button" class="seg-btn active" data-ms="2500">2.5s</button>
+            <button type="button" class="seg-btn" data-ms="5000">5s</button>
+            <button type="button" class="seg-btn" data-ms="0">暂停</button>
+          </div>
+          <button id="btn-live-now" class="action-btn action-btn-sm" type="button">立即刷新</button>
+        </div>
+      </div>
+
+      <div id="live-main-body" class="live-drawer-body"></div>
+    </aside>
+  </div>
 
   <!-- ==================== 全局极速选人 / 选笔记浮层 ==================== -->
   <div id="compat-picker-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="picker-modal-title">

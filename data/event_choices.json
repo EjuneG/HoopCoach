@@ -12,7 +12,7 @@
         "label": "选项1(稳回精力⚡+10)"
       },
       "2": {
-        "count": 17,
+        "count": 18,
         "effect_id": 396,
         "ps": 30,
         "coins": 0,
@@ -26,7 +26,7 @@
     "name": "器材加成-70熟练度",
     "branches": {
       "1": {
-        "count": 103,
+        "count": 105,
         "effect_id": 41004181,
         "ps": 40,
         "coins": 0,
@@ -59,7 +59,7 @@
     "name": "器材加成-100熟练度",
     "branches": {
       "1": {
-        "count": 106,
+        "count": 107,
         "effect_id": 41004184,
         "ps": 70,
         "coins": 0,
@@ -78,7 +78,7 @@
         "random_max_prop": 130
       },
       "3": {
-        "count": 32,
+        "count": 33,
         "effect_id": 41004186,
         "ps": 0,
         "coins": 50,
@@ -512,7 +512,7 @@
         "label": "选项1(上/左·稳回精力)"
       },
       "2": {
-        "count": 4,
+        "count": 5,
         "effect_id": 7089,
         "ps": 0,
         "coins": 0,
@@ -602,7 +602,7 @@
     "name": "突然的凉风",
     "branches": {
       "1": {
-        "count": 28,
+        "count": 29,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -785,7 +785,7 @@
         "label": "选项1(上/左·稳回精力)"
       },
       "2": {
-        "count": 5,
+        "count": 6,
         "effect_id": 7145,
         "ps": 0,
         "coins": 0,
@@ -974,7 +974,7 @@
     "name": "智械危机",
     "branches": {
       "1": {
-        "count": 28,
+        "count": 29,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1023,7 +1023,7 @@
     "name": "理事长的神秘理疗",
     "branches": {
       "1": {
-        "count": 82,
+        "count": 84,
         "effect_id": 401,
         "ps": 10,
         "coins": 0,
@@ -1076,7 +1076,7 @@
     "name": "模拟器,启动！",
     "branches": {
       "1": {
-        "count": 31,
+        "count": 33,
         "effect_id": 1,
         "ps": 0,
         "coins": 0,
@@ -1153,7 +1153,7 @@
     "name": "海边的波子汽水",
     "branches": {
       "1": {
-        "count": 42,
+        "count": 44,
         "effect_id": null,
         "ps": 60,
         "coins": 0,
@@ -1182,12 +1182,12 @@
         "max_props": {}
       },
       "2": {
-        "count": 6,
+        "count": 7,
         "effect_id": 118,
         "ps": 0,
         "coins": 0,
         "props": {
-          "104": 15
+          "104": 30
         },
         "max_props": {}
       }
@@ -1208,7 +1208,7 @@
         "label": "选项1(稳拿💪体能+10)"
       },
       "2": {
-        "count": 74,
+        "count": 75,
         "effect_id": 616,
         "ps": 0,
         "coins": 0,
@@ -1352,7 +1352,7 @@
     "name": "惊人的速度",
     "branches": {
       "1": {
-        "count": 27,
+        "count": 29,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1596,7 +1596,7 @@
         "max_props": {}
       },
       "2": {
-        "count": 2,
+        "count": 3,
         "effect_id": 7201,
         "ps": 0,
         "coins": 0,
@@ -1624,7 +1624,7 @@
     "name": "平台变更",
     "branches": {
       "1": {
-        "count": 28,
+        "count": 29,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1655,7 +1655,7 @@
         "max_props": {}
       },
       "2": {
-        "count": 2,
+        "count": 3,
         "effect_id": 7106,
         "ps": 0,
         "coins": 0,
@@ -1683,7 +1683,7 @@
     "name": "错配的Bgm",
     "branches": {
       "1": {
-        "count": 24,
+        "count": 26,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1765,7 +1765,7 @@
     "name": "网购失误",
     "branches": {
       "1": {
-        "count": 20,
+        "count": 21,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1865,6 +1865,16 @@
         "ps": 10,
         "coins": 0,
         "props": {},
+        "max_props": {}
+      },
+      "2": {
+        "count": 1,
+        "effect_id": 7108,
+        "ps": 0,
+        "coins": 0,
+        "props": {
+          "106": 20
+        },
         "max_props": {}
       }
     }
@@ -2049,7 +2059,7 @@
     "name": "神秘的旧书",
     "branches": {
       "2": {
-        "count": 3,
+        "count": 4,
         "effect_id": 7094,
         "ps": 0,
         "coins": 0,
