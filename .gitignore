@@ -15,6 +15,7 @@ config/assets_state.json
 _update_staging/
 _update_backup/
 data/runs/
+data/battles/
 data/plans/
 data/note_pool.json
 data/note_visual_cache.json
