@@ -4214,7 +4214,7 @@ class LQSNCoachDesktopApp:
                 if wk:
                     self.hud.render_weekend_advice(state, wk)
                     self.var_live_preview.set(
-                        f"◆ {wk.get('day_tag', '周末')}：★ {wk.get('best_compact') or wk.get('headline', '')} (EV {wk.get('best_ev', 0):.0f})"
+                        f"◆ {wk.get('day_tag', '周末')}：★ {wk.get('best_compact') or wk.get('headline', '')} (EV {wk.get('net_best_ev', wk.get('best_ev', 0)):.0f})"
                     )
             except Exception as e:
                 self._record_runtime_error("周末决策推荐", e)
@@ -4847,10 +4847,18 @@ class LQSNCoachDesktopApp:
             and (
                 (ev.get("kind") == "inventory_dirty" and ev.get("domain") == "roster")
                 or (
+                    ev.get("kind") == "note_rpc"
+                    and str(ev.get("name") or "") == "note.cs_batch_note_trans_finalactors"
+                )
+                or (
                     ev.get("kind") in ("view_open", "view_close")
                     and str(ev.get("name") or "") in (
                         "finalactor_base_info_view_v2",
                         "edu_end_sign_actor_detail_view",
+                        "education_end_reward_view",
+                        "education_auto_end_reward_view",
+                        "edu_end_note_breakdown_view",
+                        "lobby_main_view",
                     )
                 )
             )

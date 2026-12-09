@@ -1004,6 +1004,8 @@ class HUDControllerBase:
             self._update_header(f"<span weight='bold' foreground='#7C3AED'>★ {day_esc}</span>")
         best_c = html.escape(wk.get("best_compact") or wk.get("headline", ""))
         best_ev = float(wk.get("best_ev", 0.0))
+        base_kg = float(wk.get("base_keep_gold_ev", 0.0) or 0.0)
+        best_ev_disp = float(wk.get("net_best_ev", best_ev - base_kg))
         best_act = wk.get("best_act") or (8, 19)
         alt_raw = wk.get("alt_compact", "")
 
@@ -1018,7 +1020,7 @@ class HUDControllerBase:
                 tag_html = self._format_hud_tag_spans(top_t.get("hud_tags") or [], muted=False)
                 lines.append(
                     f"<span foreground='#E03A12' weight='bold'>★ 加训</span> "
-                    f"<span foreground='#047857' weight='bold'>EV {best_ev:.0f}</span>  "
+                    f"<span foreground='#047857' weight='bold'>EV {best_ev_disp:.0f}</span>  "
                     f"<span foreground='#101B33' weight='bold'>{best_c}</span>{tag_html}"
                 )
                 if show_sec and t2_item:
@@ -1051,7 +1053,7 @@ class HUDControllerBase:
             else:
                 lines.append(
                     f"<span foreground='#E03A12' weight='bold'>★ 外出</span> "
-                    f"<span foreground='#047857' weight='bold'>EV {best_ev:.0f}</span>  "
+                    f"<span foreground='#047857' weight='bold'>EV {best_ev_disp:.0f}</span>  "
                     f"<span foreground='#101B33' weight='bold'>{best_c}</span>"
                 )
                 if show_sec:
@@ -1084,7 +1086,7 @@ class HUDControllerBase:
         else:
             lines = [
                 f"<span foreground='#E03A12' weight='bold'>★ 首选</span> "
-                f"<span foreground='#047857' weight='bold'>EV {best_ev:.0f}</span>  "
+                f"<span foreground='#047857' weight='bold'>EV {best_ev_disp:.0f}</span>  "
                 f"<span foreground='#101B33' weight='bold'>{best_c}</span>"
             ]
             if show_sec and alt_raw:
@@ -1108,9 +1110,11 @@ class HUDControllerBase:
             )
         if has_wt and best_act[0] != 0 and wk.get("second_train_item"):
             t2_i = wk["second_train_item"]
-            d_t2 = max(0.0, best_ev - float(t2_i.get("route_ev", t2_i["score"])))
+            t2_raw = float(t2_i.get("route_ev", t2_i["score"]))
+            t2_disp = float(t2_i.get("net_route_ev", t2_raw - base_kg))
+            d_t2 = max(0.0, best_ev - t2_raw)
             tip_lines.append(
-                f"<span foreground='#B45309'>▸ 次优加训：{html.escape(t2_i['name'])}(EV {t2_i.get('route_ev', t2_i['score']):.0f}, -{d_t2:.0f})</span>"
+                f"<span foreground='#B45309'>▸ 次优加训：{html.escape(t2_i['name'])}(EV {t2_disp:.0f}, -{d_t2:.0f})</span>"
             )
         if wk.get("hud_lookahead"):
             tip_lines.append(

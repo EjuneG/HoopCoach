@@ -230,6 +230,51 @@ class TestRosterPoolCore(unittest.TestCase):
         open_ev = next(e for e in evs_other if e.get("kind") == "view_open")
         self.assertTrue(open_ev.get("other_player"))
 
+    def test_archive_and_restore_roster_cards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pool_path = os.path.join(tmp, "roster_pool.json")
+            rp.merge_roster_sweep(
+                [
+                    {"actor_id": 1002, "score": 9939, "positions": ["PF"], "in_team": True},
+                    {"actor_id": 1002, "score": 9662, "positions": ["PF"], "in_team": False},
+                    {"actor_id": 1002, "score": 9407, "positions": ["PF"], "in_team": False},
+                ],
+                authoritative_sweep=False,
+                pool_path=pool_path,
+                auto_backfill=False,
+            )
+
+            # 1. 批量归档两张已分解卡
+            arch = rp.archive_roster_cards(
+                ["1002_9662_PF", "1002_9407_PF"],
+                reason="manual_decomposed",
+                pool_path=pool_path,
+            )
+            self.assertTrue(arch["ok"])
+            self.assertEqual(arch["archived_count"], 2)
+            self.assertEqual(arch["active_total"], 1)
+
+            summary = rp.summarize_roster_pool(pool_path=pool_path)
+            self.assertEqual(summary["counts"]["active"], 1)
+            self.assertEqual(summary["counts"]["archived"], 2)
+            self.assertEqual(len(summary["archived_cards"]), 2)
+            self.assertTrue(all(c["archived"] for c in summary["archived_cards"]))
+            self.assertEqual(summary["archived_cards"][0]["archive_reason"], "manual_decomposed")
+
+            # 2. 一键还原其中一张卡回现存球员库
+            rest = rp.restore_roster_card("1002_9662_PF", pool_path=pool_path)
+            self.assertTrue(rest["ok"])
+            self.assertTrue(rest["restored"])
+            self.assertEqual(rest["active_total"], 2)
+            self.assertEqual(rest["archived_total"], 1)
+            self.assertNotIn("archived_at", rest["card"])
+
+            # 3. 归档/还原不存在的卡应优雅返回 ok=False
+            bad_a = rp.archive_roster_cards("9999_1000_PG", pool_path=pool_path)
+            self.assertFalse(bad_a["ok"])
+            bad_r = rp.restore_roster_card("9999_1000_PG", pool_path=pool_path)
+            self.assertFalse(bad_r["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

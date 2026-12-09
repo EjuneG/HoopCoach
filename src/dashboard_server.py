@@ -1874,6 +1874,49 @@ class DashboardEngine:
             "roster_summary": _rp.summarize_roster_pool(),
         }
 
+    def archive_roster_cards(self, body: dict[str, Any]) -> dict[str, Any]:
+        import roster_pool as _rp
+
+        payload = body if isinstance(body, dict) else {}
+        keys = payload.get("card_keys")
+        if keys is None and payload.get("card_key"):
+            keys = [str(payload.get("card_key") or "")]
+        reason = str(payload.get("reason") or "manual_decomposed").strip() or "manual_decomposed"
+        res = _rp.archive_roster_cards(keys, reason=reason)
+        if not res.get("ok"):
+            return {
+                "ok": False,
+                "reason": res.get("reason") or "archive_failed",
+                "error": "未找到可移出的球员卡",
+            }
+        self.invalidate_caches()
+        return {
+            "ok": True,
+            "archived_count": int(res.get("archived_count") or 0),
+            "archived_cards": res.get("archived_cards") or [],
+            "roster_summary": _rp.summarize_roster_pool(res.get("pool")),
+        }
+
+    def restore_roster_card(self, body: dict[str, Any]) -> dict[str, Any]:
+        import roster_pool as _rp
+
+        payload = body if isinstance(body, dict) else {}
+        card_key = str(payload.get("card_key") or "").strip()
+        res = _rp.restore_roster_card(card_key)
+        if not res.get("ok"):
+            return {
+                "ok": False,
+                "reason": res.get("reason") or "restore_failed",
+                "error": "归档中未找到该球员卡",
+            }
+        self.invalidate_caches()
+        return {
+            "ok": True,
+            "restored": True,
+            "card": res.get("card"),
+            "roster_summary": _rp.summarize_roster_pool(res.get("pool")),
+        }
+
     def scan_roster_image(self, body: dict[str, Any]) -> dict[str, Any]:
         """接收单帧图片（本地路径或 base64），自动识别列表页或详情/结算页并安全增量入库。"""
         import base64
@@ -4101,6 +4144,16 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
                 return
             if parsed.path == "/api/roster/backfill":
                 res = engine.run_roster_backfill()
+                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                return
+            if parsed.path == "/api/roster/archive":
+                body = self._read_json_body()
+                res = engine.archive_roster_cards(body)
+                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                return
+            if parsed.path == "/api/roster/restore":
+                body = self._read_json_body()
+                res = engine.restore_roster_card(body)
                 self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
                 return
             if parsed.path == "/api/roster/image":

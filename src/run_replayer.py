@@ -417,7 +417,7 @@ def print_weekend_advice(state: dict, wk: dict, title_prefix: str = "🌴 【周
     print(f"  {wk['shop_one_line']}")
     if wk.get("has_weekend_train") and wk.get("scored_sat_trains"):
         tr_strs = " | ".join(
-            f"{'👑' if i == 0 else ''}{t['name']}(双日EV:{t.get('route_ev', t['score']):.0f}·{t['reasons']})"
+            f"{'👑' if i == 0 else ''}{t['name']}(双日EV:{t.get('net_route_ev', t.get('route_ev', t['score'])):.0f}·{t['reasons']})"
             for i, t in enumerate(wk["scored_sat_trains"][:3])
         )
         print(f"  🏋️ 周六加训(耗体-80%): {tr_strs}")

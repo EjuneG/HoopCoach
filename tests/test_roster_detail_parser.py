@@ -209,6 +209,100 @@ class TestRosterDetailParser(unittest.TestCase):
             finally:
                 ctrl.close()
 
+    def test_sign_view_staging_discard_on_breakdown_and_commit_on_keep(self) -> None:
+        from unittest import mock
+
+        fake_card = rp.normalize_roster_card({
+            "actor_id": 1002,
+            "actor_name": "龙宫寺",
+            "score": 9662,
+            "positions": ["PF"],
+            "stats_6d": {"101": 1400, "102": 1800, "103": 1600, "104": 1500, "105": 1300, "106": 1450},
+            "stats_source": "visual_detail",
+            "skill_ids": [1002001, 2002001, 210427],
+            "skills_source": "visual_detail",
+            "data_source": "visual_detail",
+        })
+        fake_parsed = {
+            "ok": True,
+            "skipped_below_threshold": False,
+            "skipped_other_player": False,
+            "is_own_card": True,
+            "view_kind": "edu_end_sign_actor_detail_view",
+            "raw_name": "龙宫寺",
+            "card": fake_card,
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pool_path = os.path.join(tmp, "roster_pool.json")
+            events_log: list[dict] = []
+            ctrl = rdp.RosterDetailAutoCaptureController(
+                owner="test_sign_staging",
+                pool_path=pool_path,
+                on_captured=lambda info: events_log.append(info),
+                capture_fn=lambda: None,
+            )
+            try:
+                with mock.patch.object(rdp, "scan_roster_detail_frame", return_value=fake_parsed), \
+                     mock.patch.object(rdp.hb, "publish_live_scan_hud_state"):
+                    # 场景 1：结算页打开 -> 暂存(不落盘) -> 进奖励页停抓屏 -> 分解成笔记 -> 退出结算，零入库且不误标脏
+                    ctrl.feed_log_line("[UIManager] OpenUIView 100 true ui.view.education.edu_end.edu_end_sign_actor_detail_view")
+                    sid1 = ctrl._sign_session["id"]
+                    r_stage = ctrl.process_frame_once("dummy_frame", view_hint="edu_end_sign_actor_detail_view", session_id=sid1)
+                    self.assertTrue(r_stage["ok"])
+                    self.assertTrue(r_stage.get("staged"))
+                    self.assertEqual(rp.load_roster_pool(pool_path)["active_roster"], [])
+
+                    ctrl.feed_log_line("[UIManager] OpenUIView 101 true ui.view.education.edu_end.education_end_reward_view")
+                    self.assertEqual(ctrl._active_view, "")
+
+                    ctrl.feed_log_line("[UIManager] OpenUIView 102 true ui.view.education.edu_end.edu_end_note_breakdown_view")
+                    ctrl.feed_log_line("[NETWORK] dispatch: note.cs_batch_note_trans_finalactors {finish_finalactor_card_ids = {...}}")
+                    ctrl.feed_log_line("[UIManager] CloseUIView 103 ui.view.education.edu_end.edu_end_note_breakdown_view")
+                    ctrl.feed_log_line("[UIManager] CloseUIView 104 ui.view.education.edu_end.edu_end_sign_actor_detail_view")
+
+                    pool1 = rp.load_roster_pool(pool_path)
+                    self.assertEqual(pool1["active_roster"], [])
+                    self.assertFalse(pool1["dirty"])
+                    self.assertTrue(any(e.get("action") == "discarded_decomposed" for e in events_log))
+
+                    # 场景 2：快手竞态——OCR 还没算完，玩家已经点分解并退出结算；晚到的 OCR 必须被直接丢弃
+                    ctrl.feed_log_line("[UIManager] OpenUIView 200 true ui.view.education.edu_end.edu_end_sign_actor_detail_view")
+                    sid2 = ctrl._sign_session["id"]
+                    ctrl.feed_log_line("[NETWORK] dispatch: note.cs_batch_note_trans_finalactors {finish_finalactor_card_ids = {...}}")
+                    ctrl.feed_log_line("[UIManager] CloseUIView 201 ui.view.education.edu_end.edu_end_sign_actor_detail_view")
+                    r_late = ctrl.process_frame_once("dummy_frame", view_hint="edu_end_sign_actor_detail_view", session_id=sid2)
+                    self.assertTrue(r_late.get("discarded_decomposed"))
+                    self.assertEqual(rp.load_roster_pool(pool_path)["active_roster"], [])
+
+                    # 场景 3：结算保留（未分解）——退出结算时正式落盘入库
+                    ctrl.feed_log_line("[UIManager] OpenUIView 300 true ui.view.education.edu_end.edu_end_sign_actor_detail_view")
+                    sid3 = ctrl._sign_session["id"]
+                    r_stage3 = ctrl.process_frame_once("dummy_frame", view_hint="edu_end_sign_actor_detail_view", session_id=sid3)
+                    self.assertTrue(r_stage3.get("staged"))
+                    self.assertEqual(rp.load_roster_pool(pool_path)["active_roster"], [])
+                    ctrl.feed_log_line("[UIManager] OpenUIView 301 true ui.view.education.edu_end.education_end_reward_view")
+                    ctrl.feed_log_line("[UIManager] CloseUIView 302 ui.view.education.edu_end.edu_end_sign_actor_detail_view")
+                    pool3 = rp.load_roster_pool(pool_path)
+                    self.assertEqual(len(pool3["active_roster"]), 1)
+                    self.assertEqual(pool3["active_roster"][0]["card_key"], "1002_9662_PF")
+
+                    # 场景 4：快手保留竞态——OCR 算完前已退出结算且未分解，算完后立即补交入库
+                    rp.archive_roster_cards("1002_9662_PF", pool_path=pool_path)
+                    ctrl.feed_log_line("[UIManager] OpenUIView 400 true ui.view.education.edu_end.edu_end_sign_actor_detail_view")
+                    sid4 = ctrl._sign_session["id"]
+                    ctrl.feed_log_line("[UIManager] CloseUIView 401 ui.view.education.edu_end.edu_end_sign_actor_detail_view")
+                    r_late_keep = ctrl.process_frame_once("dummy_frame", view_hint="edu_end_sign_actor_detail_view", session_id=sid4)
+                    self.assertTrue(r_late_keep["ok"])
+                    self.assertEqual(len(rp.load_roster_pool(pool_path)["active_roster"]), 1)
+
+                    # 场景 5：结算外在笔记页批量分解老卡 -> 正常标脏提醒
+                    ctrl.feed_log_line("[NETWORK] dispatch: note.cs_batch_note_trans_finalactors {finish_finalactor_card_ids = {...}}")
+                    pool5 = rp.load_roster_pool(pool_path)
+                    self.assertTrue(pool5["dirty"])
+            finally:
+                ctrl.close()
+
 
 if __name__ == "__main__":
     unittest.main()

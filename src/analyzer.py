@@ -654,9 +654,14 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
         bldg_dist[b_id] += 1
         wk_adv = lc.evaluate_weekend_and_shop(st, strategy)
         best_act = wk_adv.get("best_act")
-        best_ev = round(wk_adv.get("best_ev", 0.0), 1)
+        base_kg_ev = round(float(wk_adv.get("base_keep_gold_ev", 0.0) or 0.0), 1)
+        best_ev = round(float(wk_adv.get("net_best_ev", float(wk_adv.get("best_ev", 0.0)) - base_kg_ev)), 1)
         chosen_info = wk_adv.get("act_ev_map", {}).get((b_id, s_id))
-        chosen_ev = round(chosen_info["total_ev"], 1) if chosen_info else round(best_ev - 25.0, 1)
+        chosen_ev = (
+            round(float(chosen_info.get("net_total_ev", float(chosen_info["total_ev"]) - base_kg_ev)), 1)
+            if chosen_info
+            else round(best_ev - 25.0, 1)
+        )
         is_match = (b_id, s_id) == best_act or (best_ev - chosen_ev) <= 6.0
         if is_match:
             wk_match += 1

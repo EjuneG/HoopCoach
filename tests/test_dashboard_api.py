@@ -880,6 +880,59 @@ class TestDashboardApiAndConcurrency(unittest.TestCase):
                 ov = json.loads(raw_ov.decode("utf-8"))
                 self.assertEqual(ov["roster_summary"]["counts"]["active"], 2)
 
+    def test_roster_archive_and_restore_api(self):
+        import roster_pool as rp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_roster = os.path.join(tmp, "roster_pool_archive_api.json")
+            rp.merge_roster_sweep(
+                [
+                    {"actor_id": 1002, "score": 9939, "positions": ["PF"], "in_team": True},
+                    {"actor_id": 1002, "score": 9662, "positions": ["PF"], "in_team": False},
+                ],
+                authoritative_sweep=False,
+                pool_path=tmp_roster,
+                auto_backfill=False,
+            )
+            with mock.patch.object(rp, "ROSTER_POOL_PATH", tmp_roster):
+                # 1. 移出归档
+                st_a, _, raw_a = _raw_http_request(
+                    self.port,
+                    "POST",
+                    "/api/roster/archive",
+                    json.dumps({"card_key": "1002_9662_PF", "reason": "manual_decomposed"}),
+                )
+                self.assertEqual(st_a, 200)
+                body_a = json.loads(raw_a.decode("utf-8"))
+                self.assertTrue(body_a["ok"])
+                self.assertEqual(body_a["archived_count"], 1)
+                self.assertEqual(body_a["roster_summary"]["counts"]["active"], 1)
+                self.assertEqual(body_a["roster_summary"]["counts"]["archived"], 1)
+                self.assertEqual(body_a["roster_summary"]["archived_cards"][0]["card_key"], "1002_9662_PF")
+
+                # 2. 一键还原
+                st_r, _, raw_r = _raw_http_request(
+                    self.port,
+                    "POST",
+                    "/api/roster/restore",
+                    json.dumps({"card_key": "1002_9662_PF"}),
+                )
+                self.assertEqual(st_r, 200)
+                body_r = json.loads(raw_r.decode("utf-8"))
+                self.assertTrue(body_r["ok"])
+                self.assertTrue(body_r["restored"])
+                self.assertEqual(body_r["roster_summary"]["counts"]["active"], 2)
+                self.assertEqual(body_r["roster_summary"]["counts"]["archived"], 0)
+
+                # 3. 非法 card_key -> 400
+                st_bad, _, _ = _raw_http_request(
+                    self.port,
+                    "POST",
+                    "/api/roster/archive",
+                    json.dumps({"card_key": "9999_1000_PG"}),
+                )
+                self.assertEqual(st_bad, 400)
+
 
 if __name__ == "__main__":
     unittest.main()

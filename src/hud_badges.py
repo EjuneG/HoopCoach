@@ -1246,6 +1246,13 @@ def _build_badges_ycjm01(ctx: dict) -> tuple[list[dict], str]:
     return specs, trough_line
 
 
+def _wk_display_ev(wk: dict, raw_ev: float, net_ev: Optional[float] = None) -> float:
+    """统一读取周末净增 EV（扣除进周末前底仓留金势能），兼容未提供 net/base 字段的精简测试桩。"""
+    if net_ev is not None:
+        return float(net_ev)
+    return float(raw_ev) - float(wk.get("base_keep_gold_ev", 0.0) or 0.0)
+
+
 def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
     state = ctx["state"]
     anc = ctx["anc"]
@@ -1268,7 +1275,11 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
     if int(state.get("round_type", 1) or 1) == 2 and last_wk_adv and last_wk_adv.get("scored_sat_trains"):
         wk = last_wk_adv
         sat_trains = wk.get("scored_sat_trains") or []
-        top_ev = float(wk.get("best_ev", sat_trains[0].get("route_ev", sat_trains[0]["score"])))
+        top_ev = _wk_display_ev(
+            wk,
+            float(wk.get("best_ev", sat_trains[0].get("route_ev", sat_trains[0]["score"]))),
+            wk.get("net_best_ev"),
+        )
         is_two_day_tr = bool(wk.get("is_two_day_plan"))
         act_map_tr = wk.get("act_ev_map") or {}
         best_act_tr = wk.get("best_act")
@@ -1282,7 +1293,11 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
                 b_coord = btns.get(str(t_item["idx"]))
                 if not b_coord:
                     continue
-                t_ev = float(t_item.get("route_ev", t_item["score"]))
+                t_ev = _wk_display_ev(
+                    wk,
+                    float(t_item.get("route_ev", t_item["score"])),
+                    t_item.get("net_route_ev"),
+                )
                 sat_one_ev = (act_map_tr.get((0, int(t_item["idx"]))) or {}).get("sat_ev", t_item.get("score"))
                 sat_sfx = f" (今{sat_one_ev:+.0f})" if (is_two_day_tr and sat_one_ev is not None) else ""
                 if rank_i == 0 and not outing_is_best:
@@ -1633,7 +1648,7 @@ def _build_badges_weekend_main(ctx: dict) -> tuple[list[dict], str]:
     state = ctx["state"]
     anc = ctx["anc"]
     snames = ctx["snames"]
-    best_ev = float(wk.get("best_ev", 0.0))
+    best_ev = _wk_display_ev(wk, float(wk.get("best_ev", 0.0)), wk.get("net_best_ev"))
     best_act = wk.get("best_act") or (8, 19)
     is_two_day = bool(wk.get("is_two_day_plan"))
     act_ev_map_m = wk.get("act_ev_map") or {}
@@ -1685,7 +1700,7 @@ def _build_badges_weekend_map(ctx: dict) -> tuple[list[dict], str]:
     note_egg_alert = wk.get("note_egg_alert")
     is_two_day_map = bool(wk.get("is_two_day_plan"))
     best_act_map = wk.get("best_act") or (8, 19)
-    best_ev_map = float(wk.get("best_ev", 0.0))
+    best_ev_map = _wk_display_ev(wk, float(wk.get("best_ev", 0.0)), wk.get("net_best_ev"))
     train_is_best = bool(best_act_map and int(best_act_map[0]) == 0)
     wm_a = anc.get("weekend_map", {})
 
@@ -1693,15 +1708,17 @@ def _build_badges_weekend_map(ctx: dict) -> tuple[list[dict], str]:
     w_opts = [(k, act_ev_map[k]) for k in ((8, 19), (8, 20)) if k in act_ev_map]
     if w_opts:
         bk, bv = max(w_opts, key=lambda x: x[1]["total_ev"])
-        bldg_cands.append(("restaurant_work", "重度打工" if bk[1] == 20 else "轻度打工", bv["total_ev"], bv.get("sat_ev")))
+        bldg_cands.append(("restaurant_work", "重度打工" if bk[1] == 20 else "轻度打工", _wk_display_ev(wk, bv["total_ev"], bv.get("net_total_ev")), bv.get("sat_ev")))
     if (3, 6) in act_ev_map:
-        bldg_cands.append(("arcade_game", "街机小游戏", act_ev_map[(3, 6)]["total_ev"], act_ev_map[(3, 6)].get("sat_ev")))
+        mv = act_ev_map[(3, 6)]
+        bldg_cands.append(("arcade_game", "街机小游戏", _wk_display_ev(wk, mv["total_ev"], mv.get("net_total_ev")), mv.get("sat_ev")))
     if (6, 17) in act_ev_map:
-        bldg_cands.append(("street_gashapon", "扭蛋机", act_ev_map[(6, 17)]["total_ev"], act_ev_map[(6, 17)].get("sat_ev")))
+        gv = act_ev_map[(6, 17)]
+        bldg_cands.append(("street_gashapon", "扭蛋机", _wk_display_ev(wk, gv["total_ev"], gv.get("net_total_ev")), gv.get("sat_ev")))
     p_opts = [(k, act_ev_map[k]) for k in ((1, 14), (1, 13)) if k in act_ev_map]
     if p_opts:
         pk, pv = max(p_opts, key=lambda x: x[1]["total_ev"])
-        bldg_cands.append(("park_outing", "野餐回体" if pk[1] == 14 else "划船散心", pv["total_ev"], pv.get("sat_ev")))
+        bldg_cands.append(("park_outing", "野餐回体" if pk[1] == 14 else "划船散心", _wk_display_ev(wk, pv["total_ev"], pv.get("net_total_ev")), pv.get("sat_ev")))
 
     bldg_cands.sort(key=lambda x: x[2], reverse=True)
     gasha_badged = False
@@ -1946,7 +1963,7 @@ def _build_badges_weekend_park(ctx: dict) -> tuple[list[dict], str]:
     act_ev_map = wk.get("act_ev_map") or {}
     is_two_day = bool(wk.get("is_two_day_plan"))
     best_act = wk.get("best_act") or (8, 19)
-    best_ev = float(wk.get("best_ev", 0.0))
+    best_ev = _wk_display_ev(wk, float(wk.get("best_ev", 0.0)), wk.get("net_best_ev"))
     park_is_best = bool(best_act and int(best_act[0]) == 1)
     other_lbl = {0: "加训", 6: "扭蛋", 3: "街机", 8: "打工"}.get(
         int(best_act[0]) if best_act else -1, "大地图"
@@ -1955,11 +1972,14 @@ def _build_badges_weekend_park(ctx: dict) -> tuple[list[dict], str]:
     pk_a = anc.get("park_screen", {})
     pk_cands = []
     if (1, 14) in act_ev_map:
-        pk_cands.append(("picnic", "野餐回体", act_ev_map[(1, 14)]["total_ev"], act_ev_map[(1, 14)].get("sat_ev")))
+        v14 = act_ev_map[(1, 14)]
+        pk_cands.append(("picnic", "野餐回体", _wk_display_ev(wk, v14["total_ev"], v14.get("net_total_ev")), v14.get("sat_ev")))
     if (1, 13) in act_ev_map:
-        pk_cands.append(("boat", "划船散心", act_ev_map[(1, 13)]["total_ev"], act_ev_map[(1, 13)].get("sat_ev")))
+        v13 = act_ev_map[(1, 13)]
+        pk_cands.append(("boat", "划船散心", _wk_display_ev(wk, v13["total_ev"], v13.get("net_total_ev")), v13.get("sat_ev")))
     if (1, 12) in act_ev_map:
-        pk_cands.append(("walk", "散步赚金", act_ev_map[(1, 12)]["total_ev"], act_ev_map[(1, 12)].get("sat_ev")))
+        v12 = act_ev_map[(1, 12)]
+        pk_cands.append(("walk", "散步赚金", _wk_display_ev(wk, v12["total_ev"], v12.get("net_total_ev")), v12.get("sat_ev")))
     pk_cands.sort(key=lambda x: x[2], reverse=True)
     for r_i, (pk_k, pk_lbl, pk_ev, pk_sat_ev) in enumerate(pk_cands[:2]):
         pc = pk_a.get(pk_k)
@@ -2019,7 +2039,7 @@ def _build_badges_weekend_restaurant(ctx: dict) -> tuple[list[dict], str]:
     act_ev_map = wk.get("act_ev_map") or {}
     is_two_day = bool(wk.get("is_two_day_plan"))
     best_act = wk.get("best_act") or (8, 19)
-    best_ev = float(wk.get("best_ev", 0.0))
+    best_ev = _wk_display_ev(wk, float(wk.get("best_ev", 0.0)), wk.get("net_best_ev"))
     rest_is_best = bool(best_act and int(best_act[0]) == 8)
     other_lbl = {0: "加训", 6: "扭蛋", 3: "街机", 1: "公园"}.get(
         int(best_act[0]) if best_act else -1, "大地图"
@@ -2028,9 +2048,11 @@ def _build_badges_weekend_restaurant(ctx: dict) -> tuple[list[dict], str]:
     rs_a = anc.get("restaurant_screen", {})
     rs_cands = []
     if (8, 19) in act_ev_map:
-        rs_cands.append(("light", "轻度打工", act_ev_map[(8, 19)]["total_ev"], act_ev_map[(8, 19)].get("sat_ev")))
+        v19 = act_ev_map[(8, 19)]
+        rs_cands.append(("light", "轻度打工", _wk_display_ev(wk, v19["total_ev"], v19.get("net_total_ev")), v19.get("sat_ev")))
     if (8, 20) in act_ev_map:
-        rs_cands.append(("heavy", "重度打工", act_ev_map[(8, 20)]["total_ev"], act_ev_map[(8, 20)].get("sat_ev")))
+        v20 = act_ev_map[(8, 20)]
+        rs_cands.append(("heavy", "重度打工", _wk_display_ev(wk, v20["total_ev"], v20.get("net_total_ev")), v20.get("sat_ev")))
     rs_cands.sort(key=lambda x: x[2], reverse=True)
     for r_i, (rk_k, rk_lbl, rk_ev, rk_sat_ev) in enumerate(rs_cands[:2]):
         rc = rs_a.get(rk_k)

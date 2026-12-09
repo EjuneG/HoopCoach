@@ -1180,6 +1180,68 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
         st_no_wt = dict(st, weekend_train=False)
         self.assertFalse(hud_badges.hit_test_weekend_back_click("weekend_map", st_no_wt, rect, int(1600 * 0.95), int(900 * 0.05)))
 
+    def test_weekend_badges_display_normalized_net_ev(self):
+        """龙宫寺等高底仓局：贴身角标在主界面/地图/餐厅/公园/周六加训全部显示扣除底仓后的净增 EV。"""
+        import edu_state_machine as esm
+
+        st = esm.make_initial_state()
+        st["round_type"] = 2
+        st["exp_round"] = 27
+        st["weekend_day"] = 1
+        st["weekend_train"] = True
+        wk_ryu = {
+            "day_tag": "第4周·周六(1/2·可加训)",
+            "is_two_day_plan": True,
+            "best_act": (8, 19),
+            "best_ev": 1320.7,
+            "base_keep_gold_ev": 1089.0,
+            "net_best_ev": 231.7,
+            "best_compact": "①周六 💼轻打工(+60金) ➔ ②周日 💼轻打工(+60金)",
+            "has_weekend_train": True,
+            "scored_sat_trains": [
+                {
+                    "idx": 1,
+                    "name": "投射",
+                    "score": 82.0,
+                    "route_ev": 1240.0,
+                    "net_route_ev": 151.0,
+                    "cmd": {"idx": 1, "ps": -20, "fail_rate": 0, "gains": {101: 40}},
+                    "hud_tags": [],
+                }
+            ],
+            "best_train_opt": {
+                "act": (0, 1),
+                "total_ev": 1240.0,
+                "net_total_ev": 151.0,
+                "compact": "加训【投射】",
+                "train_item": {"idx": 1, "name": "投射", "score": 82.0, "route_ev": 1240.0, "net_route_ev": 151.0, "cmd": {"ps": -20}},
+            },
+            "act_ev_map": {
+                (8, 19): {"total_ev": 1320.7, "net_total_ev": 231.7, "sat_ev": 107.8, "compact": "轻打工"},
+                (8, 20): {"total_ev": 1295.0, "net_total_ev": 206.0, "sat_ev": 82.1, "compact": "重打工"},
+                (1, 14): {"total_ev": 1210.0, "net_total_ev": 121.0, "sat_ev": 18.0, "compact": "野餐"},
+                (0, 1): {"total_ev": 1240.0, "net_total_ev": 151.0, "sat_ev": 82.0, "compact": "加训【投射】"},
+            },
+        }
+        # 1) weekend_main
+        s_main, _ = hud_badges.build_badges_for_mode("weekend_main", st, last_wk_adv=wk_ryu)
+        self.assertTrue(any("两天232" in sp["left"] for sp in s_main), f"weekend_main 应展示净增 232 而非 1321: {s_main}")
+        # 2) weekend_map
+        s_map, _ = hud_badges.build_badges_for_mode("weekend_map", st, last_wk_adv=wk_ryu)
+        self.assertTrue(any("两天232" in sp["left"] for sp in s_map), f"weekend_map 应展示净增 232: {s_map}")
+        self.assertFalse(any("1321" in sp["left"] for sp in s_map))
+        # 3) weekend_restaurant
+        s_rest, _ = hud_badges.build_badges_for_mode("weekend_restaurant", st, last_wk_adv=wk_ryu)
+        self.assertTrue(any("两天232" in sp["left"] for sp in s_rest), f"weekend_restaurant 应展示净增 232: {s_rest}")
+        self.assertTrue(any("两天206" in sp["left"] for sp in s_rest), f"weekend_restaurant 次选应展示净增 206: {s_rest}")
+        # 4) weekend_park (单日降级提示退回打工括号内也应为净增 EV)
+        wk_sun_ryu = dict(wk_ryu, is_two_day_plan=False)
+        s_park, _ = hud_badges.build_badges_for_mode("weekend_park", st, last_wk_adv=wk_sun_ryu)
+        self.assertTrue(any("EV 121" in sp["left"] and "退回打工(232)" in sp["right"] for sp in s_park), f"weekend_park 应展示净增 121 与退回打工(232): {s_park}")
+        # 5) ycjm02 周六加训
+        s_tr, _ = hud_badges.build_badges_for_mode("ycjm02", st, last_wk_adv=wk_sun_ryu)
+        self.assertTrue(any("EV 151" in sp["left"] and "退回打工(232)" in sp["right"] for sp in s_tr), f"ycjm02 周末加训应展示净增 151 与退回打工(232): {s_tr}")
+
 
 if __name__ == "__main__":
     unittest.main()

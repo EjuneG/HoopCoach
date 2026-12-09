@@ -735,7 +735,17 @@ def calc_stamina_potential(
         lineup_cids.add(state.get("main_char_id"))
     has_mo_or_cl = (1012 in lineup_cids) or (1009 in lineup_cids)
 
-    # 2. 确定分段拐点与非递增斜率（周中五段刚性连训曲线 vs 周末四段弹性补给曲线）
+    # 2. 确定分段拐点与非递增斜率（周一~周四五段刚性连训曲线 vs 周末/周五衔接周末弹性补给曲线）
+    # - 常规周五 (exp_r ∈ {5,12,19,26,33}) 完训后即进入周末弹性补给体系，延续价值严格对齐本周末 V_wk(ps)
+    #   （周六百目鬼加训低体风险已由 score_training_turn 单独精准刻画），消除周五→周六跨日势能跳崖；
+    # - 平日挂载多日神之庇佑 (state_id=205, round_num>=2) 时，明日全训练锁 0% 失败，剥离 0~55 低体失败悬崖溢价 (s1=s2)。
+    is_fri_transition = (not wk_mode) and (exp_r in (5, 12, 19, 26, 33))
+    use_wk_curve = wk_mode or is_fri_transition
+    has_next_day_zero_fail_shield = (
+        (not wk_mode)
+        and (205 in (state.get("active_states") or ()))
+        and (int((state.get("state_rounds") or {}).get(205, 0) or 0) >= 2)
+    )
     use_five_seg = False
     b4 = cap
     s5 = 0.0
@@ -753,8 +763,8 @@ def calc_stamina_potential(
             t_r44 = min(cap, 70 + mo_add)
             b1, b2, b3 = min(cap, 55), t_r44, t_r44
             s1, s2, s3, s4 = 1.30, 0.85, 0.0, 0.0
-    elif wk_mode:
-        # 周末模式：保持清醒的药水/周末行动弹性补给曲线（单调非减严格凹，跨步 Telescoping 零双计）
+    elif use_wk_curve:
+        # 周末及常规周五衔接模式：保持清醒的药水/周末行动弹性补给曲线（单调非减严格凹，跨步 Telescoping 零双计）
         # 2026-12-06 实证校准：第 3 周周末 (R20/R21) 紧接海滩合宿 5 连训全 Lv5（均值耗体 31.1/中位数 35）且实测 6/7 局海滩商店
         # store_id=11 无回体药；当无排队哨子事件 (ID70/ID71) 兜底时，升级为五段海滩防炸曲线 (55/75/95/target_pot_ps)，
         # 根治 75 体进海滩前被 1.05 低斜率错误推去打街机裸奔进海滩；若有哨子排队兜底，则保持原四段清醒曲线防溢出。
@@ -790,7 +800,7 @@ def calc_stamina_potential(
             elif ctx.get("queued_id70"):
                 s4 = min(s4, 0.28)
     else:
-        # 周中模式 (R01~R40)：按 105 局实盘全 7 周 Bellman DP 校准的五段刚性连训凹势曲线
+        # 周中模式 (周一~周四 + R40 周五)：按 105 局实盘全 7 周 Bellman DP 校准的五段刚性连训凹势曲线
         # 拐点 0 <= 55 <= 75 <= 95 <= b4 <= cap，斜率 s1 >= s2 >= s3 >= s4 >= s5 >= 0：
         # - 0~55: 高危断体/失败悬崖区；55~75: 失败边缘+望月断档区；75~95: 1训即掉险核心续航区；
         # - 95~b4: 健康蓄水区；b4~cap: 近顶防溢出区（R40 周五进决赛仅剩 2 训，超线归零）
@@ -811,13 +821,17 @@ def calc_stamina_potential(
                 # W3 / W5 / W6 周中无回体高 Lv 4 训（含 R36 许愿本身，后接 4 训 + 决赛 2 训）
                 s1, s2, s3, s4, s5 = 1.80, 1.58, 1.38, 1.05, 0.32
             else:
-                # W1 (R01~R05 连续 5 训) / W2 (R08~R12 常规周中)
+                # W1 (R01~R04) / W2 (R08~R11 常规周中)
                 s1, s2, s3, s4, s5 = 1.75, 1.52, 1.30, 1.00, 0.30
 
-    # 3. 平日若下回合训练前必有免费回体事件 (R10+30/R24+25/R36+40/ID70+40/ID71+70)，
-    #    将有效评估水位自然上移至 min(cap, ps + 0.80 * next_heal)，保持严格凹且满体自动趋零防溢出
+    if has_next_day_zero_fail_shield and s1 > s2:
+        s1 = s2
+
+    # 3. 周中周一~周四若下回合训练前必有免费回体事件 (R10+30/R24+25/ID70+40/ID71+70)，
+    #    将有效评估水位自然上移至 min(cap, ps + 0.80 * next_heal)，保持严格凹且满体自动趋零防溢出；
+    #    常规周五已走周末延续曲线（内化下周初全部固定/哨子回体），不再重复平移防双计。
     x_raw = max(0, min(cap, int(ps)))
-    if not wk_mode:
+    if not use_wk_curve:
         next_heal = int(ctx.get("weekday_next_turn_heal", 0) or 0)
         if next_heal > 0:
             x = min(cap, x_raw + int(round(next_heal * 0.80)))
@@ -8025,6 +8039,10 @@ def _solve_weekend_dp_routes(
     has_weekend_train = ctx["has_weekend_train"]
     scored_sat_trains = ctx["scored_sat_trains"]
     keep_gold_ev = shop_ctx["keep_gold_ev"]
+    base_keep_gold_ev = round(float(keep_gold_ev(gold)), 1)
+
+    def _to_net_ev(raw_ev: float) -> float:
+        return round(float(raw_ev) - base_keep_gold_ev, 1)
     v_ps_delta = shop_ctx["v_ps_delta"]
     free_items = shop_ctx["free_items"]
     stamina_items = shop_ctx["stamina_items"]
@@ -9859,7 +9877,7 @@ def _solve_weekend_dp_routes(
         if alt_route is None and len(routes) > 1:
             alt_route = routes[1]
 
-        headline = f"👑 首选(两天EV:{top_route['total_ev']:.0f})：{top_route['compact']}"
+        headline = f"👑 首选(两天EV:{_to_net_ev(top_route['total_ev']):.0f})：{top_route['compact']}"
         alt_compact = ""
         alt_diff_ev = 0.0
         if alt_route:
@@ -9867,7 +9885,7 @@ def _solve_weekend_dp_routes(
             alt_compact = alt_route["compact"]
             alt_diff_ev = round(diff_ev, 1)
             plan_steps.append(
-                f"🥈 备选(两天EV:{alt_route['total_ev']:.0f}, -{diff_ev:.0f}{'·≈打平,按喜好选' if diff_ev <= 2.0 else ''})：{alt_route['compact']}"
+                f"🥈 备选(两天EV:{_to_net_ev(alt_route['total_ev']):.0f}, -{diff_ev:.0f}{'·≈打平,按喜好选' if diff_ev <= 2.0 else ''})：{alt_route['compact']}"
             )
 
         def _route_to_act(r_item: dict) -> tuple[int, int]:
@@ -9925,7 +9943,11 @@ def _solve_weekend_dp_routes(
         for r_item in routes:
             act_k = _route_to_act(r_item)
             if act_k not in act_ev_map or r_item["total_ev"] > act_ev_map[act_k]["total_ev"]:
-                entry_m = {"total_ev": r_item["total_ev"], "compact": r_item["compact"]}
+                entry_m = {
+                    "total_ev": r_item["total_ev"],
+                    "net_total_ev": _to_net_ev(r_item["total_ev"]),
+                    "compact": r_item["compact"],
+                }
                 sat_card = r_item.get("sat_card")
                 if sat_card is not None and "net_ev" in sat_card:
                     entry_m["sat_ev"] = round(float(sat_card["net_ev"]), 1)
@@ -10431,7 +10453,7 @@ def _solve_weekend_dp_routes(
 
         sun_options.sort(key=lambda x: x["total_ev"], reverse=True)
         top_sun = sun_options[0]
-        headline = f"👑 首选(EV:{top_sun['total_ev']:.0f})：{top_sun['compact']}"
+        headline = f"👑 首选(EV:{_to_net_ev(top_sun['total_ev']):.0f})：{top_sun['compact']}"
         alt_compact = ""
         alt_diff_ev = 0.0
         if len(sun_options) > 1:
@@ -10439,13 +10461,17 @@ def _solve_weekend_dp_routes(
             diff_s = top_sun["total_ev"] - alt_sun["total_ev"]
             alt_compact = alt_sun["compact"]
             alt_diff_ev = round(diff_s, 1)
-            plan_steps.append(f"🥈 备选(EV:{alt_sun['total_ev']:.0f}, -{diff_s:.0f}{'·≈打平,按喜好选' if diff_s <= 2.0 else ''})：{alt_sun['compact']}")
+            plan_steps.append(f"🥈 备选(EV:{_to_net_ev(alt_sun['total_ev']):.0f}, -{diff_s:.0f}{'·≈打平,按喜好选' if diff_s <= 2.0 else ''})：{alt_sun['compact']}")
 
         act_ev_map = {}
         for opt_item in sun_options:
             act_k = opt_item.get("act", (8, 19))
             if act_k not in act_ev_map or opt_item["total_ev"] > act_ev_map[act_k]["total_ev"]:
-                act_ev_map[act_k] = {"total_ev": opt_item["total_ev"], "compact": opt_item["compact"]}
+                act_ev_map[act_k] = {
+                    "total_ev": opt_item["total_ev"],
+                    "net_total_ev": _to_net_ev(opt_item["total_ev"]),
+                    "compact": opt_item["compact"],
+                }
         if (1, 13) in act_ev_map:
             act_ev_map[(1, 1)] = act_ev_map[(1, 13)]
         best_act = top_sun.get("act", (8, 19))
@@ -10464,6 +10490,8 @@ def _solve_weekend_dp_routes(
         "act_ev_map": act_ev_map,
         "best_act": best_act,
         "best_ev": best_ev,
+        "base_keep_gold_ev": base_keep_gold_ev,
+        "net_best_ev": _to_net_ev(best_ev),
         "best_compact": best_compact,
         "recommended_shop_buys": recommended_shop_buys,
     }
@@ -10500,6 +10528,8 @@ def _format_weekend_summary_and_badges(
     act_ev_map = dp_res["act_ev_map"]
     best_act = dp_res["best_act"]
     best_ev = dp_res["best_ev"]
+    base_keep_gold_ev = round(float(dp_res.get("base_keep_gold_ev", 0.0) or 0.0), 1)
+    net_best_ev = round(float(dp_res.get("net_best_ev", best_ev - base_keep_gold_ev)), 1)
     best_compact = dp_res["best_compact"]
     recommended_shop_buys = dp_res["recommended_shop_buys"]
 
@@ -10511,19 +10541,30 @@ def _format_weekend_summary_and_badges(
         for t_item in scored_sat_trains:
             r_info = act_ev_map.get((0, t_item["idx"]))
             t_item["route_ev"] = r_info["total_ev"] if r_info else t_item["score"]
+            t_item["net_route_ev"] = (
+                r_info["net_total_ev"]
+                if (r_info and "net_total_ev" in r_info)
+                else (round(r_info["total_ev"] - base_keep_gold_ev, 1) if r_info else t_item["score"])
+            )
             t_item["route_compact"] = r_info["compact"] if r_info else f"🏋️加训【{t_item['name']}】"
         scored_sat_trains.sort(key=lambda x: (x["route_ev"], x["score"]), reverse=True)
         top_t = scored_sat_trains[0]
         best_train_opt = {
             "act": (0, top_t["idx"]),
             "total_ev": top_t["route_ev"],
+            "net_total_ev": top_t["net_route_ev"],
             "compact": top_t["route_compact"],
             "train_item": top_t,
         }
         second_train_item = scored_sat_trains[1] if len(scored_sat_trains) > 1 else None
 
         outing_cands = [
-            {"act": ak, "total_ev": av["total_ev"], "compact": av["compact"]}
+            {
+                "act": ak,
+                "total_ev": av["total_ev"],
+                "net_total_ev": av.get("net_total_ev", round(av["total_ev"] - base_keep_gold_ev, 1)),
+                "compact": av["compact"],
+            }
             for ak, av in act_ev_map.items()
             if ak[0] != 0 and ak != (1, 1)
         ]
@@ -10536,26 +10577,26 @@ def _format_weekend_summary_and_badges(
             if second_train_item:
                 diff_t2 = round(best_ev - second_train_item["route_ev"], 1)
                 plan_steps.append(
-                    f"🥈 加训次选(EV:{second_train_item['route_ev']:.0f}, -{diff_t2:.0f})：{second_train_item['route_compact']} [{second_train_item['reasons']}]"
+                    f"🥈 加训次选(EV:{second_train_item['net_route_ev']:.0f}, -{diff_t2:.0f})：{second_train_item['route_compact']} [{second_train_item['reasons']}]"
                 )
             if best_outing_opt:
                 diff_out = round(best_ev - best_outing_opt["total_ev"], 1)
                 alt_compact = best_outing_opt["compact"]
                 alt_diff_ev = diff_out
                 plan_steps.append(
-                    f"🌴 外出最佳(EV:{best_outing_opt['total_ev']:.0f}, -{diff_out:.0f})：{best_outing_opt['compact']}"
+                    f"🌴 外出最佳(EV:{best_outing_opt['net_total_ev']:.0f}, -{diff_out:.0f})：{best_outing_opt['compact']}"
                 )
         else:
             diff_tr = round(best_ev - best_train_opt["total_ev"], 1)
             alt_compact = best_train_opt["compact"]
             alt_diff_ev = diff_tr
             plan_steps.append(
-                f"🏋️ 加训最佳(EV:{best_train_opt['total_ev']:.0f}, -{diff_tr:.0f})：{best_train_opt['compact']} [{top_t['reasons']}]"
+                f"🏋️ 加训最佳(EV:{best_train_opt['net_total_ev']:.0f}, -{diff_tr:.0f})：{best_train_opt['compact']} [{top_t['reasons']}]"
             )
             if second_outing_opt:
                 diff_out2 = round(best_ev - second_outing_opt["total_ev"], 1)
                 plan_steps.append(
-                    f"🥈 外出次选(EV:{second_outing_opt['total_ev']:.0f}, -{diff_out2:.0f})：{second_outing_opt['compact']}"
+                    f"🥈 外出次选(EV:{second_outing_opt['net_total_ev']:.0f}, -{diff_out2:.0f})：{second_outing_opt['compact']}"
                 )
 
     # 汇总单行商店货架速览（供终端复盘查看当前货架余量与动态 EV；商店内 HUD 推荐统一读 recommended_shop_buys）
@@ -10669,6 +10710,8 @@ def _format_weekend_summary_and_badges(
         "second_outing_opt": second_outing_opt,
         "best_act": best_act,
         "best_ev": best_ev,
+        "base_keep_gold_ev": base_keep_gold_ev,
+        "net_best_ev": net_best_ev,
         "best_compact": best_compact,
         "alt_compact": alt_compact,
         "alt_diff_ev": alt_diff_ev,
@@ -11605,8 +11648,14 @@ def format_weekday_shop_tip(state: dict, best_ev: float = None, strategy: dict =
                         )
                     elif max_top_fail >= 12 and not breaks_res:
                         tips.append(f"🛒急救必买【🔰{meta['name']}({price}金)】(强制锁0%失败率，低体稳吃{max_top_fail}%高危训练！)")
-                    elif day_idx == 4:
-                        late_buff_warn.append(f"🚫{meta['name']}当前0%失败率勿买")
+                    elif day_idx == 4 and price > 0:
+                        has_fri_sat_risk = (
+                            has_sat
+                            and not (has_doumeki_star2(state) and exp_r < 46)
+                            and any("周六加训低体风险" in str(x.get("reasons") or "") for x in (scored_cmds or []))
+                        )
+                        if not has_fri_sat_risk:
+                            late_buff_warn.append(f"🚫{meta['name']}当前0%失败率勿买")
 
         if late_buff_warn and len(tips) < 3:
             tips.append(late_buff_warn[0])

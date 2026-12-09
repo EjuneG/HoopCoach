@@ -6473,6 +6473,55 @@ details[open] > .cloud-sync-adv-inner {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  flex-wrap: wrap;
+}
+
+.roster-btn-archive {
+  color: #b91c1c;
+  border-color: rgba(220, 38, 38, 0.35);
+}
+.roster-btn-archive:hover {
+  background: rgba(220, 38, 38, 0.10);
+  border-color: rgba(220, 38, 38, 0.65);
+}
+:root[data-theme="dark"] .roster-btn-archive {
+  color: #fca5a5;
+  border-color: rgba(248, 113, 113, 0.42);
+}
+:root[data-theme="dark"] .roster-btn-archive:hover {
+  background: rgba(248, 113, 113, 0.16);
+}
+
+.roster-btn-restore,
+.roster-card-restore-btn {
+  color: #047857;
+  border-color: rgba(16, 185, 129, 0.45);
+}
+.roster-btn-restore:hover,
+.roster-card-restore-btn:hover {
+  background: rgba(16, 185, 129, 0.12);
+}
+:root[data-theme="dark"] .roster-btn-restore,
+:root[data-theme="dark"] .roster-card-restore-btn {
+  color: #6ee7b7;
+  border-color: rgba(52, 211, 153, 0.42);
+}
+
+.roster-card.is-archived {
+  opacity: 0.82;
+  border-style: dashed;
+}
+
+.roster-undo-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 12px;
+  margin-left: auto;
 }
 
 .roster-drawer-stats {

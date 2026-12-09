@@ -48,6 +48,14 @@ ROSTER_DETAIL_VIEWS: frozenset[str] = frozenset({
     "finalactor_base_info_view_v2",
     "edu_end_sign_actor_detail_view",
 })
+# 结算注册页被盖住或退出时的关联视图（用于停抓屏、追踪当场分解与退出确认入库）
+SIGN_STOP_CAPTURE_VIEWS: frozenset[str] = frozenset({
+    "education_end_reward_view",
+    "education_auto_end_reward_view",
+    "edu_end_note_breakdown_view",
+    "lobby_main_view",
+})
+ROSTER_WATCHED_VIEWS: frozenset[str] = ROSTER_DETAIL_VIEWS | SIGN_STOP_CAPTURE_VIEWS
 
 # `finalactor_base_info_view_v2` 六维数值 1920×1080 逻辑坐标 ROI
 DETAIL_STAT_ROIS_1080: dict[str, tuple[float, float, float, float]] = {
@@ -655,9 +663,14 @@ def scan_roster_detail_frame(
 class RosterDetailAutoCaptureController:
     """
     监听 `finalactor_base_info_view_v2` / `edu_end_sign_actor_detail_view` 打开与关闭信号：
-      - 玩家点开达标注册球员详情页时，自动延迟等待渲染稳态后只读抓帧补全；
-      - 停留期间若玩家滚动技能栏（画面缩略图发生变化），自动增量合并超出 12 格的隐藏技能；
-      - 同时监听 `roster` 域脏标事件（新签约/分解/编队变动），自动落盘标脏；
+      - `finalactor_base_info_view_v2`（玩家在球员库点开现存卡详情）：抓到即刻落盘入库，
+        停留期间若滚动技能栏自动增量合并；
+      - `edu_end_sign_actor_detail_view`（育成/托管结算注册页）：先暂存到结算会话，
+        切入奖励页时立刻停止多余抓屏；若结算期间玩家在 `edu_end_note_breakdown_view`
+        触发 `note.cs_batch_note_trans_finalactors` 当场分解成笔记，则直接丢弃暂存卡
+        （绝不污染现存球员库，且用会话序号免疫异步 OCR 竞态）；仅当退出结算且未分解时
+        才正式落盘入库并播报；
+      - 同时监听 `roster` 域脏标事件（新签约/事后批量分解/编队变动），自动落盘标脏；
       - 与主动列表跟拍通过 `storage_io.acquire_live_scan_slot` 互斥，绝不抢屏冲突。
     """
 
@@ -678,10 +691,13 @@ class RosterDetailAutoCaptureController:
 
         self._lock = threading.Lock()
         self._active_view: str = ""
+        self._active_session_id: int = 0
         self._stop_evt = threading.Event()
         self._worker: Optional[threading.Thread] = None
         self._last_captured_sig: Optional[Any] = None
         self._last_other_detail_rpc_ts: float = 0.0
+        self._sign_session_seq: int = 0
+        self._sign_session: Optional[dict[str, Any]] = None
         self._closed = False
 
     def close(self) -> None:
@@ -691,6 +707,24 @@ class RosterDetailAutoCaptureController:
         if w is not None and w.is_alive() and w is not threading.current_thread():
             try:
                 w.join(timeout=1.5)
+            except Exception:
+                pass
+        pending_card = None
+        with self._lock:
+            sess = self._sign_session
+            if (
+                sess is not None
+                and not sess.get("decomposed")
+                and not sess.get("committed")
+                and sess.get("card") is not None
+            ):
+                sess["closed"] = True
+                sess["committed"] = True
+                pending_card = dict(sess["card"])
+            self._sign_session = None
+        if pending_card is not None:
+            try:
+                self._commit_card_to_pool(pending_card)
             except Exception:
                 pass
 
@@ -713,7 +747,7 @@ class RosterDetailAutoCaptureController:
             )
             if m:
                 op, vn = m.group(1), m.group(2).rsplit(".", 1)[-1]
-                if vn in ROSTER_DETAIL_VIEWS:
+                if vn in ROSTER_WATCHED_VIEWS:
                     is_other = (
                         op == "OpenUIView"
                         and vn == "finalactor_base_info_view_v2"
@@ -723,14 +757,121 @@ class RosterDetailAutoCaptureController:
                     if is_other:
                         ev["other_player"] = True
                     evs.append(ev)
-        if "card.sc_add_finalactor" in line:
-            evs.append({"kind": "inventory_dirty", "domain": "roster", "label": "新签约/托管产出注册球员"})
-        elif "note.cs_batch_note_trans_finalactors" in line:
-            evs.append({"kind": "inventory_dirty", "domain": "roster", "label": "分解注册球员成笔记"})
-        elif "card.cs_multi_finalactor_group" in line:
-            evs.append({"kind": "inventory_dirty", "domain": "roster", "label": "更新出战编队"})
+        if "dispatch:" in line and "card.sc_add_finalactor" in line:
+            evs.append({
+                "kind": "inventory_dirty",
+                "domain": "roster",
+                "event": "card.sc_add_finalactor",
+                "label": "新签约/托管产出注册球员",
+            })
+        elif "dispatch:" in line and "note.cs_batch_note_trans_finalactors" in line:
+            evs.append({"kind": "note_rpc", "name": "note.cs_batch_note_trans_finalactors"})
+            evs.append({
+                "kind": "inventory_dirty",
+                "domain": "roster",
+                "event": "note.cs_batch_note_trans_finalactors",
+                "label": "分解注册球员成笔记",
+            })
+        elif "dispatch:" in line and "card.cs_multi_finalactor_group" in line:
+            evs.append({
+                "kind": "inventory_dirty",
+                "domain": "roster",
+                "event": "card.cs_multi_finalactor_group",
+                "label": "更新出战编队",
+            })
         if evs:
             self.handle_events(evs)
+
+    def _is_in_active_sign_session_locked(self) -> bool:
+        sess = self._sign_session
+        return bool(sess is not None and not sess.get("closed"))
+
+    def _handle_sign_breakdown_rpc(self) -> bool:
+        """
+        处理 `note.cs_batch_note_trans_finalactors` 分解回包。
+        若当前正处于结算会话中，直接标记已分解、丢弃暂存卡（若已提前落盘则撤回归档）
+        并返回 `True`（表示已被结算会话吸收，无需误标球员库脏位）。
+        """
+        discarded_card: Optional[dict[str, Any]] = None
+        rollback_key = ""
+        handled_in_session = False
+
+        with self._lock:
+            sess = self._sign_session
+            if sess is not None and not sess.get("closed"):
+                handled_in_session = True
+                already_decomposed = bool(sess.get("decomposed"))
+                sess["decomposed"] = True
+                if not already_decomposed:
+                    if sess.get("committed") and sess.get("committed_card_key"):
+                        rollback_key = str(sess.get("committed_card_key") or "")
+                    if sess.get("card") is not None:
+                        discarded_card = dict(sess["card"])
+                sess["card"] = None
+                if self._active_view == "edu_end_sign_actor_detail_view":
+                    self._active_view = ""
+                    self._stop_evt.set()
+
+        if not handled_in_session:
+            return False
+
+        if rollback_key:
+            try:
+                rp.archive_roster_cards(
+                    rollback_key,
+                    reason="edu_end_decomposed",
+                    pool_path=self.pool_path,
+                )
+            except Exception:
+                pass
+
+        if discarded_card is not None:
+            msg = f"{discarded_card.get('actor_name', '?')} {discarded_card.get('score', 0)} 已当场分解成笔记 · 未入球员库"
+            hb.publish_live_scan_hud_state(
+                {"kind": "roster_detail", "active": False, "phase_state": "done", "message": msg},
+                ttl_sec=4.0,
+            )
+            if callable(self.on_captured):
+                try:
+                    self.on_captured({
+                        "ok": True,
+                        "action": "discarded_decomposed",
+                        "card": discarded_card,
+                        "message": msg,
+                    })
+                except Exception:
+                    pass
+        return True
+
+    def _finalize_sign_session(self) -> Optional[dict[str, Any]]:
+        """退出结算会话时，若未分解且存在暂存卡，则正式落盘入库。"""
+        card_to_commit: Optional[dict[str, Any]] = None
+        target_sid = 0
+        with self._lock:
+            sess = self._sign_session
+            if sess is None:
+                return None
+            sess["closed"] = True
+            if (
+                not sess.get("decomposed")
+                and not sess.get("committed")
+                and sess.get("card") is not None
+            ):
+                sess["committed"] = True
+                target_sid = int(sess.get("id") or 0)
+                card_to_commit = dict(sess["card"])
+            if self._active_view == "edu_end_sign_actor_detail_view":
+                self._active_view = ""
+                self._stop_evt.set()
+
+        if card_to_commit is not None:
+            info = self._commit_card_to_pool(card_to_commit)
+            if info.get("ok") and info.get("card"):
+                with self._lock:
+                    if self._sign_session is not None and int(self._sign_session.get("id") or 0) == target_sid:
+                        self._sign_session["committed_card_key"] = str(info["card"].get("card_key") or "")
+            return info
+        return None
 
     def handle_events(self, events: list[dict[str, Any]], mirror_state: Optional[dict[str, Any]] = None) -> None:
         if self._closed or not events:
@@ -740,26 +881,74 @@ class RosterDetailAutoCaptureController:
                 continue
             kind = str(ev.get("kind") or "")
             name = str(ev.get("name") or "")
+
+            if kind == "note_rpc" and name == "note.cs_batch_note_trans_finalactors":
+                self._handle_sign_breakdown_rpc()
+                continue
+
             if kind == "inventory_dirty" and ev.get("domain") == "roster":
+                ev_marker = str(ev.get("event") or "")
+                if ev_marker == "note.cs_batch_note_trans_finalactors" or "分解" in str(ev.get("label") or ""):
+                    if self._handle_sign_breakdown_rpc():
+                        # 刚练完即当场分解，净变化为 0，不误标球员库脏位
+                        continue
                 try:
                     rp.mark_roster_dirty(str(ev.get("label") or "球员库变动"), pool_path=self.pool_path)
                 except Exception:
                     pass
                 continue
-            if kind == "view_open" and name in ROSTER_DETAIL_VIEWS:
-                if ev.get("other_player"):
-                    # 日志已实锤为查看他人展示球员，前置跳过，零抓屏零打扰
-                    self._stop_watch(name)
-                    continue
-                self._start_watch(name)
-            elif kind == "view_close" and name in ROSTER_DETAIL_VIEWS:
-                self._stop_watch(name)
 
-    def _start_watch(self, view_name: str) -> None:
+            if kind == "view_open":
+                if name == "finalactor_base_info_view_v2":
+                    if ev.get("other_player"):
+                        # 日志已实锤为查看他人展示球员，前置跳过，零抓屏零打扰
+                        self._stop_watch(name)
+                        continue
+                    self._start_watch(name, session_id=0)
+                elif name == "edu_end_sign_actor_detail_view":
+                    # 若前一次结算会话尚未关闭（如连续结算漏了 CloseUIView），先提交上一张未分解卡
+                    self._finalize_sign_session()
+                    with self._lock:
+                        self._sign_session_seq += 1
+                        sid = self._sign_session_seq
+                        self._sign_session = {
+                            "id": sid,
+                            "card": None,
+                            "decomposed": False,
+                            "closed": False,
+                            "committed": False,
+                            "committed_card_key": "",
+                            "in_breakdown_view": False,
+                            "opened_ts": time.monotonic(),
+                        }
+                    self._start_watch(name, session_id=sid)
+                elif name in ("education_end_reward_view", "education_auto_end_reward_view"):
+                    # 已切到奖励页，注册卡面已被遮挡，立刻停止多余抓屏，保持会话等待是否分解
+                    self._stop_watch("edu_end_sign_actor_detail_view")
+                elif name == "edu_end_note_breakdown_view":
+                    self._stop_watch("edu_end_sign_actor_detail_view")
+                    with self._lock:
+                        if self._sign_session is not None and not self._sign_session.get("closed"):
+                            self._sign_session["in_breakdown_view"] = True
+                elif name == "lobby_main_view":
+                    # 回到大厅作为结算退出的保险丝，未分解则正式落盘
+                    self._finalize_sign_session()
+            elif kind == "view_close":
+                if name == "finalactor_base_info_view_v2":
+                    self._stop_watch(name)
+                elif name == "edu_end_sign_actor_detail_view":
+                    self._finalize_sign_session()
+                elif name == "edu_end_note_breakdown_view":
+                    with self._lock:
+                        if self._sign_session is not None:
+                            self._sign_session["in_breakdown_view"] = False
+
+    def _start_watch(self, view_name: str, *, session_id: int = 0) -> None:
         with self._lock:
             if self._closed:
                 return
             self._active_view = view_name
+            self._active_session_id = int(session_id or 0)
             self._last_captured_sig = None
             self._stop_evt.clear()
             if self._worker is not None and self._worker.is_alive():
@@ -777,28 +966,7 @@ class RosterDetailAutoCaptureController:
                 self._active_view = ""
                 self._stop_evt.set()
 
-    def process_frame_once(self, frame: Any, *, view_hint: str = "") -> dict[str, Any]:
-        """单帧处理入口（便于单测与离线验证）。"""
-        pool = rp.load_roster_pool(self.pool_path)
-        cfg = pool.get("config") or rp.DEFAULT_ROSTER_CONFIG
-        if not cfg.get("auto_capture_detail", True):
-            return {"ok": False, "reason": "auto_capture_disabled"}
-
-        min_score = rp.resolve_cutoff_min_score(
-            str(cfg.get("detail_filter_tier") or cfg.get("cutoff_tier") or "SS"),
-            int(cfg.get("detail_min_score") or cfg.get("min_score") or 8500),
-        )
-        parsed = scan_roster_detail_frame(
-            frame,
-            view_hint=view_hint,
-            min_score_filter=min_score,
-            require_own_card=True,
-            ocr_engine=self.ocr_engine,
-        )
-        if not parsed.get("ok") or parsed.get("skipped_below_threshold") or parsed.get("skipped_other_player"):
-            return parsed
-
-        card = parsed["card"]
+    def _commit_card_to_pool(self, card: dict[str, Any]) -> dict[str, Any]:
         up = rp.upsert_roster_detail(card, pool_path=self.pool_path, auto_backfill=True)
         if not up.get("ok"):
             return up
@@ -826,6 +994,91 @@ class RosterDetailAutoCaptureController:
                 pass
         return info
 
+    def process_frame_once(
+        self,
+        frame: Any,
+        *,
+        view_hint: str = "",
+        session_id: int = 0,
+    ) -> dict[str, Any]:
+        """单帧处理入口（便于单测与离线验证）。"""
+        pool = rp.load_roster_pool(self.pool_path)
+        cfg = pool.get("config") or rp.DEFAULT_ROSTER_CONFIG
+        if not cfg.get("auto_capture_detail", True):
+            return {"ok": False, "reason": "auto_capture_disabled"}
+
+        min_score = rp.resolve_cutoff_min_score(
+            str(cfg.get("detail_filter_tier") or cfg.get("cutoff_tier") or "SS"),
+            int(cfg.get("detail_min_score") or cfg.get("min_score") or 8500),
+        )
+        parsed = scan_roster_detail_frame(
+            frame,
+            view_hint=view_hint,
+            min_score_filter=min_score,
+            require_own_card=True,
+            ocr_engine=self.ocr_engine,
+        )
+        if not parsed.get("ok") or parsed.get("skipped_below_threshold") or parsed.get("skipped_other_player"):
+            return parsed
+
+        card = parsed["card"]
+        resolved_view = str(parsed.get("view_kind") or view_hint or "")
+
+        # 结算注册页在活动会话内采用「暂存 → 退出未分解再提交」防污染策略
+        if resolved_view == "edu_end_sign_actor_detail_view":
+            commit_now_card: Optional[dict[str, Any]] = None
+            target_sid = 0
+            staged_card: Optional[dict[str, Any]] = None
+            discarded = False
+            use_staging = False
+
+            with self._lock:
+                sess = self._sign_session
+                if session_id > 0 or sess is not None:
+                    use_staging = True
+                    eff_sid = int(session_id or (sess.get("id") if sess is not None else 0))
+                    if sess is None or int(sess.get("id") or 0) != eff_sid:
+                        discarded = True
+                    elif sess.get("decomposed"):
+                        discarded = True
+                    else:
+                        if sess.get("card") is not None:
+                            merged_c = rp.merge_roster_cards(sess["card"], card, from_list=False)
+                        else:
+                            merged_c = card
+                        sess["card"] = merged_c
+                        staged_card = dict(merged_c)
+                        if sess.get("closed") and not sess.get("committed"):
+                            # 玩家手速极快，OCR 算完前已退出结算且未分解 → 立即补交入库
+                            sess["committed"] = True
+                            target_sid = eff_sid
+                            commit_now_card = dict(merged_c)
+
+            if use_staging:
+                if discarded:
+                    return {
+                        "ok": True,
+                        "action": "discarded_decomposed",
+                        "staged": False,
+                        "discarded_decomposed": True,
+                        "card": card,
+                    }
+                if commit_now_card is not None:
+                    info = self._commit_card_to_pool(commit_now_card)
+                    if info.get("ok") and info.get("card"):
+                        with self._lock:
+                            if self._sign_session is not None and int(self._sign_session.get("id") or 0) == target_sid:
+                                self._sign_session["committed_card_key"] = str(info["card"].get("card_key") or "")
+                    return info
+                return {
+                    "ok": True,
+                    "action": "staged",
+                    "staged": True,
+                    "card": staged_card or card,
+                }
+
+        return self._commit_card_to_pool(card)
+
     def _watch_loop(self) -> None:
         # 首次打开页面先等待 0.50s 动画淡入稳定
         if self._stop_evt.wait(0.50):
@@ -836,6 +1089,7 @@ class RosterDetailAutoCaptureController:
         while not self._stop_evt.is_set() and not self._closed and time.time() < deadline:
             with self._lock:
                 cur_view = self._active_view
+                cur_sid = self._active_session_id
             if not cur_view:
                 break
 
@@ -848,9 +1102,13 @@ class RosterDetailAutoCaptureController:
                         thumb = vp.compute_raw_thumb_signature(frame)
                         if self._last_captured_sig is None or not vp.raw_thumbs_similar(thumb, self._last_captured_sig):
                             self._last_captured_sig = thumb
-                            res = self.process_frame_once(frame, view_hint=cur_view)
-                            if res.get("skipped_below_threshold") or res.get("skipped_other_player"):
-                                # 不达标卡或他人展示/只读详情页直接退出本次监听，零打扰
+                            res = self.process_frame_once(frame, view_hint=cur_view, session_id=cur_sid)
+                            if (
+                                res.get("skipped_below_threshold")
+                                or res.get("skipped_other_player")
+                                or res.get("discarded_decomposed")
+                            ):
+                                # 不达标卡、他人详情页或已分解结算卡直接退出本次监听，零打扰
                                 break
                 except Exception as exc:
                     sio.log_throttled_error("roster_detail_auto_capture", exc)
@@ -883,6 +1141,8 @@ def _cli_main(argv: Optional[list[str]] = None) -> int:
 
 __all__ = [
     "ROSTER_DETAIL_VIEWS",
+    "SIGN_STOP_CAPTURE_VIEWS",
+    "ROSTER_WATCHED_VIEWS",
     "DETAIL_STAT_ROIS_1080",
     "SIGN_STAT_ROIS_1080",
     "classify_skill_circle_color",

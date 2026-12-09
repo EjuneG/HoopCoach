@@ -2202,6 +2202,206 @@ class TestW1CashflowAndShantangStockFixes(unittest.TestCase):
             f"周日 52 体先喝酸奶应已计入望月被动抬升，与 58 体差应仅剩少量体力势差而非 26+ 断档: diff={diff_sun:.1f}",
         )
 
+    def test_weekend_net_ev_normalizes_ryuguji_and_baseline_gold(self):
+        """周末展示口径统一扣除进周末前底仓留金势能 base_keep_gold_ev，消除龙宫寺 650 金心愿期 1200+ 虚胖，同时保持 raw best_ev 单调性与差值零漂移。"""
+        ryu_task = {"status": 1, "target": 650, "deadline_round": 31}
+
+        def _make_wk_state(er, wd, gold, active_task=None, weekend_train=False):
+            st = lc.make_initial_state()
+            st["main_char_id"] = 1002
+            st["teammate_char_ids"] = [1046, 1012, 1013, 1007]
+            st["exp_round"] = er
+            st["round"] = er
+            st["round_type"] = 2
+            st["weekend_day"] = wd
+            st["ps"] = 90
+            st["ps_max"] = 130
+            st["gold"] = gold
+            st["props"] = {k: 400 + er * 18 for k in range(101, 107)}
+            st["prop_max"] = {k: 1800 for k in range(101, 107)}
+            st["train_levels"] = {k: 3 for k in range(1, 7)}
+            st["store_items"] = [{"id": 1121, "num": 1, "price": 30}]
+            st["gashapon_list"] = [
+                {"idx": 1, "cfg_id": 11, "price": 60, "mates": 1},
+                {"idx": 2, "cfg_id": 16, "price": 120, "mates": 0},
+            ]
+            st["minigame_list"] = [{"idx": 1, "game_id": 1, "price": 60, "mates": 1}]
+            st["active_gold_task"] = active_task
+            if weekend_train:
+                st["weekend_train"] = True
+                st["weekend_train_cmds"] = [
+                    _make_cmd(
+                        i,
+                        {100 + i: 28},
+                        ps=-20 if i != 6 else 5,
+                        fail_rate=0,
+                        mate_count=2 if i == 1 else 0,
+                        mate_ids=[1046, 1012] if i == 1 else [],
+                    )
+                    for i in range(1, 7)
+                ]
+            return st
+
+        # 1) 龙宫寺 W4 周日 520 金 / 580 金：raw best_ev > 1200 且满足预算单调性，但 net_best_ev 与 headline 归一化至正常净增区间
+        st_520 = _make_wk_state(28, 2, 520, active_task=ryu_task)
+        st_580 = _make_wk_state(28, 2, 580, active_task=ryu_task)
+        wk_520 = lc.evaluate_weekend_and_shop(st_520, self.strategy)
+        wk_580 = lc.evaluate_weekend_and_shop(st_580, self.strategy)
+        self.assertGreater(wk_520["best_ev"], 1200.0)
+        self.assertGreaterEqual(wk_580["best_ev"], wk_520["best_ev"])
+        self.assertAlmostEqual(wk_520["net_best_ev"], round(wk_520["best_ev"] - wk_520["base_keep_gold_ev"], 1), places=1)
+        self.assertAlmostEqual(wk_580["net_best_ev"], round(wk_580["best_ev"] - wk_580["base_keep_gold_ev"], 1), places=1)
+        self.assertLess(wk_520["net_best_ev"], 150.0)
+        self.assertLess(wk_580["net_best_ev"], 80.0)
+        self.assertIn(f"EV:{wk_520['net_best_ev']:.0f}", wk_520["headline"])
+        self.assertIn(f"EV:{wk_580['net_best_ev']:.0f}", wk_580["headline"])
+        # 任意两动作的 raw 差值与 net 差值严格相等
+        acts_520 = list(wk_520["act_ev_map"].values())
+        self.assertGreaterEqual(len(acts_520), 2)
+        self.assertAlmostEqual(
+            acts_520[0]["total_ev"] - acts_520[1]["total_ev"],
+            acts_520[0]["net_total_ev"] - acts_520[1]["net_total_ev"],
+            places=1,
+        )
+
+        # 2) 周六带百目鬼加训 + 650 金任务：scored_sat_trains 同步输出 net_route_ev，与 base_keep_gold_ev 精确恒等
+        st_sat = _make_wk_state(27, 1, 460, active_task=ryu_task, weekend_train=True)
+        wk_sat = lc.evaluate_weekend_and_shop(st_sat, self.strategy)
+        self.assertGreater(wk_sat["base_keep_gold_ev"], 900.0)
+        self.assertLess(wk_sat["net_best_ev"], 350.0)
+        self.assertIn(f"两天EV:{wk_sat['net_best_ev']:.0f}", wk_sat["headline"])
+        top_tr = wk_sat["scored_sat_trains"][0]
+        self.assertAlmostEqual(
+            top_tr["net_route_ev"],
+            round(top_tr["route_ev"] - wk_sat["base_keep_gold_ev"], 1),
+            places=1,
+        )
+
+        # 3) R48 毕业末周：base_keep_gold_ev 严格为 0，net_best_ev == best_ev
+        st_r48 = _make_wk_state(48, 1, 300, active_task=None)
+        wk_r48 = lc.evaluate_weekend_and_shop(st_r48, self.strategy)
+        self.assertEqual(wk_r48["base_keep_gold_ev"], 0.0)
+        self.assertEqual(wk_r48["net_best_ev"], wk_r48["best_ev"])
+
+
+class TestFridayAndZeroFailShieldVpsFixes(unittest.TestCase):
+    """2026-12-09 实机 R33 回归：常规周五衔接周末延续势能 + 多日神之庇佑(state_id=205)剥离低体失败悬崖 + 0金/周五神之庇佑提示修正。"""
+
+    def setUp(self) -> None:
+        self.strategy = lc.load_strategy("training_flow")
+        self.strategy["_focus_override"] = (None, 1.0)
+
+    def test_friday_vps_matches_weekend_continuation_and_shield_strips_cliff_concavely(self) -> None:
+        # 1) 常规周五 (R05/R12/R19/R26/R33) 完训后进入本周末，V_ps 严格对齐本周末延续势能（零跨日跳崖）
+        for fri_r, sat_r in ((5, 6), (12, 13), (19, 20), (26, 27), (33, 34)):
+            for has_dm in (False, True):
+                mates = [1013, 1046, 1030, 1007] if has_dm else [1046, 1030, 1007, 1020]
+                st_fri = _make_state(exp_round=fri_r, round_no=15, ps=55)
+                st_fri["round_type"] = 1
+                st_fri["teammate_char_ids"] = mates
+                st_fri["supactor_trammel"] = {11004: 100}
+                st_fri["fired_70"] = True
+                st_fri["fired_71"] = True
+                st_sat = lc.clone_state_snapshot(st_fri)
+                st_sat["exp_round"] = sat_r
+                st_sat["round_type"] = 2
+                for p in (25, 55, 90, 130):
+                    v_fri = ev_engine.calc_stamina_potential(p, st_fri, is_weekend=False)
+                    v_sat = ev_engine.calc_stamina_potential(p, st_sat, is_weekend=True)
+                    self.assertEqual(
+                        v_fri, v_sat,
+                        f"周五 R{fri_r} (dm={has_dm}) p={p} 应严格对齐周六 R{sat_r} 延续势能: {v_fri} vs {v_sat}",
+                    )
+
+        # 2) 多日神之庇佑 (state_id=205, round_num>=2) 剥离 0~55 悬崖溢价 (s1=s2)；仅剩 1 天 (明日失效) 不剥离
+        st_r33 = _make_state(exp_round=33, round_no=26, ps=55)
+        st_r33["teammate_char_ids"] = [1030, 1007, 1013, 1046]
+        st_r33["supactor_trammel"] = {11004: 100}
+        st_r33["fired_70"] = True
+        st_r33["fired_71"] = True
+        d_no_shield = ev_engine.calc_stamina_potential_delta(55, 30, st_r33, is_weekend=False)
+        st_sh1 = lc.clone_state_snapshot(st_r33)
+        st_sh1["active_states"] = {205}
+        st_sh1["state_rounds"] = {205: 1}
+        d_sh1 = ev_engine.calc_stamina_potential_delta(55, 30, st_sh1, is_weekend=False)
+        st_sh2 = lc.clone_state_snapshot(st_r33)
+        st_sh2["active_states"] = {205}
+        st_sh2["state_rounds"] = {205: 2}
+        d_sh2 = ev_engine.calc_stamina_potential_delta(55, 30, st_sh2, is_weekend=False)
+        self.assertEqual(d_sh1, d_no_shield, "庇佑仅剩今日1回合时不得剥离次日悬崖溢价")
+        self.assertAlmostEqual(d_no_shield, -36.25, places=2)
+        self.assertAlmostEqual(d_sh2, -27.50, places=2)
+        # 55~130 健康段势能不受 205 低体悬崖剥离影响
+        self.assertEqual(
+            ev_engine.calc_stamina_potential_delta(55, 130, st_sh2, is_weekend=False),
+            ev_engine.calc_stamina_potential_delta(55, 130, st_r33, is_weekend=False),
+        )
+
+        # 3) 挂载 205(>=2天) 护盾时，全周次(含周中/周五/决赛)×双上限在整数网格严格单调非减且离散凹
+        for exp_r in (4, 5, 17, 19, 23, 26, 31, 33, 38, 40, 44, 46):
+            for ps_cap in (130, 140):
+                st_c = _make_state(exp_round=exp_r, round_no=15, ps=55)
+                st_c["ps_max"] = ps_cap
+                st_c["active_states"] = {205}
+                st_c["state_rounds"] = {205: 2}
+                vals = [ev_engine.calc_stamina_potential(p, st_c, is_weekend=False) for p in range(0, ps_cap + 1)]
+                for p in range(1, ps_cap):
+                    self.assertGreaterEqual(vals[p], vals[p - 1] - 1e-9)
+                    d2 = round(vals[p + 1] - 2 * vals[p] + vals[p - 1], 6)
+                    self.assertLessEqual(d2, 1e-9, f"205护盾 R{exp_r} cap={ps_cap} p={p} 破坏离散凹性: d2={d2}")
+
+    def test_r33_real_replay_with_205_shield_prefers_manager_coop_over_rest(self) -> None:
+        """实机 2026-12-09 14:16 R33 (ps=55, 挂0金2天神之庇佑) 复现：3号防守(希雅+经理合训)稳居第1，不再误推休息。"""
+        st = _make_state(exp_round=33, round_no=26, ps=55, gold=692)
+        st["main_char_id"] = 1002
+        st["teammate_char_ids"] = [1030, 1007, 1013, 1046]
+        st["supactor_trammel"] = {11004: 100}
+        st["fired_70"] = True
+        st["fired_71"] = True
+        st["mgr_charge"] = 1
+        st["active_states"] = {205, 465, 466, 492}
+        st["state_rounds"] = {205: 2, 465: 984, 466: 993, 492: 980}
+        cmds = [
+            _make_cmd(1, {101: 46, 105: 18}, ps=-20, fail_rate=0, rainbow_count=1, sup_count=2),
+            _make_cmd(2, {102: 23, 106: 14}, ps=-18, fail_rate=0, sup_count=2),
+            _make_cmd(3, {103: 22, 101: 10}, ps=-25, fail_rate=0, mate_ids=[1046], mate_count=1, is_manager=True),
+            _make_cmd(4, {104: 22, 102: 10}, ps=-23, fail_rate=0, mate_ids=[1030], mate_count=1, sup_count=1),
+            _make_cmd(5, {105: 18, 103: 9}, ps=-20, fail_rate=0),
+            _make_cmd(6, {106: 17, 104: 7}, ps=4, fail_rate=0, mate_ids=[1007, 1013], mate_count=2),
+        ]
+        sc = ev_engine.score_training_turn(st, cmds, self.strategy)
+        by_idx = {x["idx"]: x for x in sc}
+        self.assertEqual(sc[0]["idx"], 3, f"挂2天0失败护盾时 R33 应稳选3号防守合训: {sc[:4]}")
+        self.assertGreater(by_idx[3]["score"], by_idx[0]["score"] + 25.0)
+
+    def test_weekday_shop_tip_zero_fail_free_and_friday_sat_risk_guard(self) -> None:
+        """0金免费神之庇佑与周五存在周六百目鬼加训低体风险时，不得误报『🚫神之庇佑当前0%失败率勿买』。"""
+        st = _make_state(exp_round=33, round_no=26, ps=55, gold=692)
+        st["teammate_char_ids"] = [1030, 1007, 1013, 1046]
+        st["store_items"] = [{"id": 1131, "price": 0, "num": 1}]
+        cmds = [
+            _make_cmd(3, {103: 22, 101: 10}, ps=-25, fail_rate=0, mate_ids=[1046], mate_count=1, is_manager=True),
+            _make_cmd(6, {106: 17, 104: 7}, ps=4, fail_rate=0),
+        ]
+        sc = ev_engine.score_training_turn(st, cmds, self.strategy)
+        tip_free = ev_engine.format_weekday_shop_tip(st, scored_cmds=sc, strategy=self.strategy)
+        self.assertIn("0金免费道具", tip_free)
+        self.assertNotIn("神之庇佑当前0%失败率勿买", tip_free)
+
+        # 付费 70 金但周五有周六加训低体风险时，亦不误报勿买
+        st_sat_risk = lc.clone_state_snapshot(st)
+        st_sat_risk["store_items"] = [{"id": 1131, "price": 70, "num": 1}]
+        sc_sat = ev_engine.score_training_turn(st_sat_risk, cmds, self.strategy)
+        tip_sat = ev_engine.format_weekday_shop_tip(st_sat_risk, scored_cmds=sc_sat, strategy=self.strategy)
+        self.assertNotIn("神之庇佑当前0%失败率勿买", tip_sat)
+
+        # 周五高体(无周六低体风险) + 付费 70 金 + 0%失败率：照常提醒勿买
+        st_safe = lc.clone_state_snapshot(st_sat_risk)
+        st_safe["ps"] = 100
+        sc_safe = ev_engine.score_training_turn(st_safe, cmds, self.strategy)
+        tip_safe = ev_engine.format_weekday_shop_tip(st_safe, scored_cmds=sc_safe, strategy=self.strategy)
+        self.assertIn("神之庇佑当前0%失败率勿买", tip_safe)
+
 
 if __name__ == "__main__":
     unittest.main()

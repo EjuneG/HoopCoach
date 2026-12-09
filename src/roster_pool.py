@@ -807,7 +807,7 @@ def normalize_roster_card(raw: dict[str, Any]) -> dict[str, Any]:
     return card
 
 
-def _merge_two_cards(existing: dict[str, Any], incoming: dict[str, Any], *, from_list: bool = False) -> dict[str, Any]:
+def merge_roster_cards(existing: dict[str, Any], incoming: dict[str, Any], *, from_list: bool = False) -> dict[str, Any]:
     """合并同一张现存卡的已有信息与新采集信息，严格遵守各字段最高可信来源。"""
     base = normalize_roster_card(existing)
     inc = normalize_roster_card(incoming)
@@ -889,6 +889,9 @@ def _merge_two_cards(existing: dict[str, Any], incoming: dict[str, Any], *, from
     merged["data_source"] = _compute_best_data_source(merged)
     merged["completeness"] = compute_card_completeness(merged)
     return merged
+
+
+_merge_two_cards = merge_roster_cards
 
 
 def backfill_roster_cards(
@@ -1171,6 +1174,122 @@ def upsert_roster_detail(
         }
 
 
+def archive_roster_cards(
+    card_keys: Any,
+    *,
+    reason: str = "manual_decomposed",
+    pool_path: Optional[str] = None,
+) -> dict[str, Any]:
+    """
+    将指定 `card_key`（支持单条字符串或列表）从 `active_roster` 移入 `archived_roster`。
+    保留在归档列表中，支持随时经 `restore_roster_card` 一键撤销还原。
+    """
+    path = pool_path or ROSTER_POOL_PATH
+    if isinstance(card_keys, str):
+        raw_keys = [card_keys]
+    elif isinstance(card_keys, (list, tuple, set)):
+        raw_keys = [str(k or "") for k in card_keys]
+    else:
+        raw_keys = []
+    target_keys = {k.strip() for k in raw_keys if k and k.strip()}
+    if not target_keys:
+        return {"ok": False, "reason": "empty_card_keys", "archived_count": 0, "archived_cards": []}
+
+    reason_s = str(reason or "manual_decomposed").strip() or "manual_decomposed"
+    with sio.path_lock(path):
+        pool = load_roster_pool(path)
+        active = [normalize_roster_card(c) for c in (pool.get("active_roster") or [])]
+        existing_archived = list(pool.get("archived_roster") or [])
+
+        kept: list[dict[str, Any]] = []
+        moved: list[dict[str, Any]] = []
+        now_ts = _now_iso()
+        for c in active:
+            if str(c.get("card_key") or "") in target_keys:
+                arch_item = dict(c)
+                arch_item["in_team"] = False
+                arch_item["archived_at"] = now_ts
+                arch_item["archive_reason"] = reason_s
+                moved.append(arch_item)
+            else:
+                kept.append(c)
+
+        if not moved:
+            return {
+                "ok": False,
+                "reason": "card_not_found",
+                "archived_count": 0,
+                "archived_cards": [],
+                "active_total": len(active),
+                "pool": pool,
+            }
+
+        moved_keys = {str(c.get("card_key") or "") for c in moved}
+        dedup_archived = [c for c in existing_archived if str(c.get("card_key") or "") not in moved_keys]
+        pool["active_roster"] = kept
+        pool["archived_roster"] = moved + dedup_archived
+        saved = save_roster_pool(pool, path)
+        return {
+            "ok": True,
+            "archived_count": len(moved),
+            "archived_cards": moved,
+            "active_total": len(saved["active_roster"]),
+            "archived_total": len(saved["archived_roster"]),
+            "pool": saved,
+        }
+
+
+def restore_roster_card(
+    card_key: str,
+    *,
+    pool_path: Optional[str] = None,
+) -> dict[str, Any]:
+    """将归档中的指定 `card_key` 还原回 `active_roster`。"""
+    path = pool_path or ROSTER_POOL_PATH
+    key = str(card_key or "").strip()
+    if not key:
+        return {"ok": False, "reason": "empty_card_key"}
+
+    with sio.path_lock(path):
+        pool = load_roster_pool(path)
+        active = [normalize_roster_card(c) for c in (pool.get("active_roster") or [])]
+        archived = list(pool.get("archived_roster") or [])
+
+        found_idx = -1
+        for i, c in enumerate(archived):
+            if str(c.get("card_key") or "") == key:
+                found_idx = i
+                break
+        if found_idx < 0:
+            return {"ok": False, "reason": "archived_card_not_found", "pool": pool}
+
+        raw_item = dict(archived.pop(found_idx))
+        raw_item.pop("archived_at", None)
+        raw_item.pop("archive_reason", None)
+        restored = normalize_roster_card(raw_item)
+        restored["last_seen_ts"] = _now_iso()
+
+        ex_idx = _find_matching_card_index(active, restored)
+        if ex_idx >= 0:
+            active[ex_idx] = _merge_two_cards(active[ex_idx], restored, from_list=False)
+            card_out = active[ex_idx]
+        else:
+            active.append(restored)
+            card_out = restored
+
+        pool["active_roster"] = active
+        pool["archived_roster"] = archived
+        saved = save_roster_pool(pool, path)
+        return {
+            "ok": True,
+            "restored": True,
+            "card": card_out,
+            "active_total": len(saved["active_roster"]),
+            "archived_total": len(saved["archived_roster"]),
+            "pool": saved,
+        }
+
+
 def run_layer2_backfill_on_pool(
     *,
     pool_path: Optional[str] = None,
@@ -1245,6 +1364,22 @@ def summarize_roster_pool(
         key=lambda x: (-int(x.get("score") or 0), 0 if x.get("in_team") else 1, int(x.get("actor_id") or 0)),
     )
 
+    archived_cards: list[dict[str, Any]] = []
+    for raw_a in archived[:60]:
+        if not isinstance(raw_a, dict):
+            continue
+        ac = normalize_roster_card(raw_a)
+        ac_view = dict(ac)
+        ac_view["head"] = head_url_map.get(ac["actor_id"], "")
+        ac_view["pos_labels"] = [POS_CODE_TO_CN.get(p, p) for p in ac["positions"]]
+        ac_view["has_rainbow_pos"] = any(v == "rainbow" for v in (ac.get("pos_suit") or {}).values())
+        ac_view["has_gold_pos"] = any(v == "gold" for v in (ac.get("pos_suit") or {}).values())
+        ac_view["has_purple_pos"] = any(v == "purple" for v in (ac.get("pos_suit") or {}).values())
+        ac_view["archived"] = True
+        ac_view["archived_at"] = str(raw_a.get("archived_at") or "")
+        ac_view["archive_reason"] = str(raw_a.get("archive_reason") or "")
+        archived_cards.append(ac_view)
+
     return {
         "schema_version": int(data.get("schema_version") or SCHEMA_VERSION),
         "updated_at": str(data.get("updated_at") or ""),
@@ -1267,6 +1402,7 @@ def summarize_roster_pool(
         },
         "by_char_best": by_char_best,
         "cards": enriched_cards,
+        "archived_cards": archived_cards,
         "archived_count": len(archived),
     }
 
@@ -1308,9 +1444,12 @@ __all__ = [
     "collect_replay_card_truth",
     "collect_manual_run_truth",
     "normalize_roster_card",
+    "merge_roster_cards",
     "backfill_roster_cards",
     "merge_roster_sweep",
     "upsert_roster_detail",
+    "archive_roster_cards",
+    "restore_roster_card",
     "run_layer2_backfill_on_pool",
     "summarize_roster_pool",
 ]
