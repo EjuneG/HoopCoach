@@ -262,6 +262,37 @@ SAMPLE_HM_LOG = """\
 [12-07 17:35:22]:[INFO][MATCH_DEBUG]MatchFinish:    35    43
 \t...\\ui\\view\\match\\progress_opt\\match_skip_stage_manager.lua:621: in method 'ForceFinishMatch'
 [12-07 17:35:30]:[INFO][NETWORK]    request_call:    match_mirror.cs_get_point_challenge_rank    {chapter_id = 1003}
+[12-07 17:40:00]:[INFO][t=400ms][f=4]    [NETWORK]    dispatch:    match_mirror.sc_point_challenge_match_result    {
+  chapter_id = 1004,
+  level = 5,
+  new_mark = true,
+  new_rank = 180,
+  ok = true,
+  total_point = 213686
+}
+[12-07 17:40:02]:[INFO]InitBossBuffFx:    1004    20    6
+\t...\\ui\\view\\match\\progress_opt\\match_skip_stage_manager.lua:653: in method '_DoJumpTo'
+[12-07 17:40:15]:[INFO] [UIManager] OpenUIView 13076 ui.view.match.mainview.match_main_view
+\t...\\ui\\view\\match\\progress_opt\\match_skip_stage_manager.lua:653: in method '_DoJumpTo'
+[12-07 17:41:24]:[AudioMgr] PostEvent no such event UI_LEGEND_CHALLENGE_BREAK
+[12-07 17:42:35]:[INFO][MATCH_DEBUG]MatchFinish:    38    37
+\t...\\ui\\view\\match\\progress_opt\\match_skip_stage_manager.lua:621: in method 'ForceFinishMatch'
+[12-07 17:42:40]:[INFO][NETWORK]    request_call:    match_mirror.cs_get_point_challenge_rank    {chapter_id = 1004}
+[12-07 17:45:00]:[INFO][t=500ms][f=5]    [NETWORK]    dispatch:    match_mirror.sc_point_challenge_match_result    {
+  chapter_id = 1004,
+  level = 5,
+  new_mark = false,
+  new_rank = 210,
+  ok = true,
+  total_point = 260094
+}
+[12-07 17:45:02]:[INFO]InitBossBuffFx:    1004    20    6
+[12-07 17:45:12]:[INFO] [UIManager] OpenUIView 13076 ui.view.match.mainview.match_main_view
+[12-07 17:45:18]:[INFO] [UIManager] CloseUIView 13200
+\t...\\ui\\view\\match\\progress_opt\\match_skip_stage_manager.lua:653: in method '_DoJumpTo'
+[12-07 17:45:29]:[INFO][MATCH_DEBUG]MatchFinish:    43    43
+\t...\\ui\\view\\match\\progress_opt\\match_skip_stage_manager.lua:621: in method 'ForceFinishMatch'
+[12-07 17:45:35]:[INFO][NETWORK]    request_call:    match_mirror.cs_get_point_challenge_rank    {chapter_id = 1004}
 """
 
 
@@ -521,16 +552,18 @@ class TestBattleAnalyzer(unittest.TestCase):
 
             bdir = os.path.join(tmp, "battles_cache")
             res = ba.sync_battles(docs_root=None, log_dir=logs_dir, data_dir=bdir)
-            self.assertEqual(res["total"], 3)
+            self.assertEqual(res["total"], 5)
 
             ov = ba.load_battles_overview(data_dir=bdir)
             hm = [b for b in ov["battles"] if b["mode"] == "holy_mountain"]
-            self.assertEqual(len(hm), 3)
+            self.assertEqual(len(hm), 5)
 
             by_pt = {b["total_point"]: b for b in hm}
             full_loss = by_pt[274086]
             skip_win = by_pt[252176]
             skip_loss = by_pt[198000]
+            tail_skip_full = by_pt[213686]
+            mid_jump_skip = by_pt[260094]
 
             # 1) 完整播完但无 win_pop：即使 MatchFinish 为 43 42 也必须判负且不伪造比分；
             #    破盾时间对齐真正击碎瞬间 UI_LEGEND_CHALLENGE_BREAK (17:24:36 - 17:23:46 = 50s)，
@@ -568,8 +601,19 @@ class TestBattleAnalyzer(unittest.TestCase):
             assert skip_detail is not None
             self.assertFalse(any(a["code"] == "hm_zero_break" for a in skip_detail["alerts"]))
             self.assertTrue(any(a["code"] == "hm_loss" for a in skip_detail["alerts"]))
-            # same_boss_history 按同 Boss + 同难度归组（本样本 L5 共 2 场、L4 共 1 场）
+            # same_boss_history 按同 Boss + 同难度归组（本样本 1003 L5 共 2 场、L4 共 1 场）
             self.assertEqual(len(skip_detail["same_boss_history"]), 2)
+
+            # 4) 仅开场跳入场 + 终场过场按跳过（MatchFinish 38/37 + ForceFinishMatch，无战斗中 _DoJumpTo）：必须判 full
+            self.assertEqual(tail_skip_full["playback_status"], "full")
+            self.assertEqual(tail_skip_full["played_rounds"], 37)
+            self.assertEqual(tail_skip_full["total_rounds"], 37)
+            self.assertEqual(tail_skip_full["break_count"], 1)
+
+            # 5) 战斗中途 _DoJumpTo 跳回合到终盘（MatchFinish 43/43 但中途快进）：必须判 skipped
+            self.assertEqual(mid_jump_skip["playback_status"], "skipped")
+            self.assertEqual(mid_jump_skip["played_rounds"], 43)
+            self.assertEqual(mid_jump_skip["total_rounds"], 43)
 
             # 用户短标签持久化（超 40 字自动截断，空串清除）
             long_note = "换远野+3觉千金一掷测试首破节奏" + "x" * 50

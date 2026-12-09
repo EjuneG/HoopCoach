@@ -25,6 +25,9 @@
     "src/note_scan_session.py",
     "src/note_visual_scanner.py",
     "src/platform_compat.py",
+    "src/roster_detail_parser.py",
+    "src/roster_pool.py",
+    "src/roster_visual_scanner.py",
     "src/run_replayer.py",
     "src/screen_capture.py",
     "src/skill_advisor.py",
@@ -59,6 +62,7 @@
     "data/note_pool.json",
     "data/live_scan_hud_state.json",
     "data/equip_pool.json",
+    "data/roster_pool.json",
     "data/account_snapshot.json",
     "data/daily_queue.json",
     "dashboard/data",
@@ -68,6 +72,7 @@
     "strategies/training_flow.json",
     "strategies/store_flow.json",
     "strategies/gacha_flow.json",
+    "strategies/minigame_flow.json",
     "data/equipment_guide_db.json",
     "data/event_choices.json",
     "data/skill_catalog.json",
@@ -112,6 +117,9 @@
     "tests/test_note_visual_scanner.py",
     "tests/test_p0_web_and_scanner.py",
     "tests/test_pool_auto_sync.py",
+    "tests/test_roster_detail_parser.py",
+    "tests/test_roster_pool.py",
+    "tests/test_roster_visual_scanner.py",
     "tests/test_skill_advisor_v2.py",
     "tests/test_storage_io_and_cloud.py",
     "tests/test_tieba_feedback.py",
@@ -121,7 +129,8 @@
     "tests/test_win_feedback_bugfixes.py",
     "tests/test_win_launcher_readiness.py",
     "tests/test_win_tray.py",
-    "tests/test_v0120_stranger_friendly.py"
+    "tests/test_v0120_stranger_friendly.py",
+    "tests/test_non_training_archetypes.py"
   ],
   "protected_rel_paths": [
     "config/hud_config.json",
@@ -139,6 +148,7 @@
     "data/note_visual_cache.json",
     "data/live_scan_hud_state.json",
     "data/equip_pool.json",
+    "data/roster_pool.json",
     "data/account_snapshot.json",
     "data/daily_queue.json",
     "dashboard/data"

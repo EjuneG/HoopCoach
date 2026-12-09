@@ -3025,6 +3025,7 @@ def parse_detail_entry_lines(
     - 提取 适性 / 白因子 / 技能词条 -> `special_entries` & `skill_entries`
     """
     harmony_targets: dict[str, int] = {}
+    harmony_entries: dict[str, list[int]] = {}
     stat_bonuses: dict[str, int] = {}
     cap_bonuses: dict[str, int] = {}
     special_entries: list[dict] = []
@@ -3084,7 +3085,9 @@ def parse_detail_entry_lines(
                     if m_ch.get("matched"):
                         tid = alias_to_aid.get(m_ch["name"])
                 if tid:
-                    harmony_targets[str(tid)] = max(harmony_targets.get(str(tid), 0), star)
+                    tk = str(tid)
+                    harmony_entries.setdefault(tk, []).append(star)
+                    harmony_targets[tk] = max(harmony_targets.get(tk, 0), star)
             continue
 
         # 2. 属性上限
@@ -3133,11 +3136,15 @@ def parse_detail_entry_lines(
         else:
             skill_entries.append({"id": 0, "name": matched_name, "star": star, "type": 6})
 
+    bonus_map = {0: 0, 1: 2, 2: 5, 3: 10}
+    clean_entries = {k: sorted(v, reverse=True)[:10] for k, v in harmony_entries.items() if v}
     max_h_star = max(harmony_targets.values()) if harmony_targets else 0
+    max_h_bonus = max((sum(bonus_map.get(s, 0) for s in vs) for vs in clean_entries.values()), default=0)
     return {
         "harmony_targets": harmony_targets,
+        "harmony_entries": clean_entries,
         "harmony_star": max_h_star,
-        "harmony_bonus": {0: 0, 1: 2, 2: 5, 3: 10}.get(max_h_star, 0),
+        "harmony_bonus": max_h_bonus,
         "stat_bonuses": stat_bonuses,
         "cap_bonuses": cap_bonuses,
         "special_entries": special_entries,
@@ -3337,14 +3344,26 @@ def _scan_real_note_detail_popup(
                 )
                 if qm:
                     tid = str(qm["actor_id"])
+                    clamped_s = max(1, min(3, stars))
+                    parsed_entries.setdefault("harmony_entries", {}).setdefault(tid, []).append(clamped_s)
                     parsed_entries["harmony_targets"][tid] = max(
                         parsed_entries["harmony_targets"].get(tid, 0),
-                        min(3, stars),
+                        clamped_s,
                     )
         if parsed_entries["harmony_targets"]:
+            bonus_map = {0: 0, 1: 2, 2: 5, 3: 10}
+            he_clean = {
+                k: sorted(v, reverse=True)[:10]
+                for k, v in (parsed_entries.get("harmony_entries") or {}).items()
+                if v
+            }
+            parsed_entries["harmony_entries"] = he_clean
             max_h_star = max(parsed_entries["harmony_targets"].values())
             parsed_entries["harmony_star"] = max_h_star
-            parsed_entries["harmony_bonus"] = {0: 0, 1: 2, 2: 5, 3: 10}.get(max_h_star, 0)
+            parsed_entries["harmony_bonus"] = max(
+                (sum(bonus_map.get(s, 0) for s in vs) for vs in he_clean.values()),
+                default=bonus_map.get(max_h_star, 0),
+            )
 
     detail_note = {
         "actor_id": av_match["actor_id"],
@@ -4387,6 +4406,7 @@ def _scan_real_note_trans_single_popup(
         "detail_level": "detail",
         "ocr_lines": ocr_lines,
         "harmony_targets": dict(parsed_entries.get("harmony_targets") or {}),
+        "harmony_entries": {k: list(v) for k, v in (parsed_entries.get("harmony_entries") or {}).items()},
         "harmony_star": int(parsed_entries.get("harmony_star") or 0),
         "harmony_bonus": int(parsed_entries.get("harmony_bonus") or 0),
         "special_entries": list(parsed_entries.get("special_entries") or []),

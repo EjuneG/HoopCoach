@@ -1,5 +1,6 @@
 import { state, hooks } from "./state.js";
 import { $, setConnBadge } from "./utils.js";
+import { syncCelebrationState } from "./celebrations.js";
 
 export async function apiGet(url) {
   const resp = await fetch(url, { cache: "no-store" });
@@ -30,6 +31,7 @@ export async function loadCoreData() {
     state.online = false;
     hooks.clearEquipLiveTimer?.();
     hooks.clearNoteLiveTimer?.();
+    hooks.clearRosterLiveTimer?.();
     hooks.stopLiveLoop?.();
     hooks.stopLiveKeepAlive?.();
     const snap = window.LQSN_DASHBOARD_SNAPSHOT;
@@ -47,6 +49,7 @@ export async function loadCoreData() {
     }
   }
 
+  syncCelebrationState(state.overview, state.box);
   hooks.renderOverview?.();
   hooks.renderRunsList?.();
   hooks.initBoxControls?.();

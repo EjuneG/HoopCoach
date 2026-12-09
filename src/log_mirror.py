@@ -32,6 +32,9 @@ INVENTORY_DIRTY_MARKERS: tuple[tuple[str, str, str], ...] = (
     ("note.cs_batch_compound_note", "note", "批量合成笔记"),
     ("note.sc_note_decompose_info", "note", "分解笔记"),
     ("edu_end_note_breakdown_view", "note", "完赛产出/分解笔记"),
+    ("card.sc_add_finalactor", "roster", "新签约/托管产出注册球员"),
+    ("note.cs_batch_note_trans_finalactors", "roster", "分解注册球员成笔记"),
+    ("card.cs_multi_finalactor_group", "roster", "更新出战编队"),
 )
 
 
@@ -48,7 +51,16 @@ TRACKED_VISUAL_VIEW_FLAGS: dict[str, str] = {
     "education_auto_end_reward_view": "in_edu_auto_end_reward_view",
     "edu_end_note_breakdown_view": "in_edu_end_breakdown_view",
     "activity_edu_extra_pt_reward_view": "in_activity_extra_pt_popup",
+    "finalactor_select_list_view_v2": "in_roster_list_view",
+    "finalactor_base_info_view_v2": "in_roster_detail_view",
+    "edu_end_sign_actor_detail_view": "in_edu_end_sign_detail_view",
 }
+
+ROSTER_VISUAL_VIEWS: frozenset[str] = frozenset({
+    "finalactor_select_list_view_v2",
+    "finalactor_base_info_view_v2",
+    "edu_end_sign_actor_detail_view",
+})
 
 NOTE_VISUAL_VIEWS: frozenset[str] = frozenset({
     "train_note_main_view_v2",
@@ -90,6 +102,7 @@ class LiveLogMirror:
         self.recent_lines: deque[str] = deque(maxlen=45)
         self.recent_events: deque[dict] = deque(maxlen=60)
         self.inventory_dirty_flags: dict[str, dict] = {}
+        self._last_other_detail_rpc_ts: float = 0.0
 
     def _init_visual_mirror_state(self, preserve_main_actor_id: Optional[int] = None) -> None:
         for flag_key in TRACKED_VISUAL_VIEW_FLAGS.values():
@@ -108,6 +121,12 @@ class LiveLogMirror:
         if isinstance(active, (set, list, tuple)):
             return any(v in NOTE_VISUAL_VIEWS for v in active)
         return any(bool(self.state.get(TRACKED_VISUAL_VIEW_FLAGS[v])) for v in NOTE_VISUAL_VIEWS)
+
+    def is_in_any_roster_view(self) -> bool:
+        active = self.state.get("active_visual_views")
+        if isinstance(active, (set, list, tuple)):
+            return any(v in ROSTER_VISUAL_VIEWS for v in active)
+        return any(bool(self.state.get(TRACKED_VISUAL_VIEW_FLAGS[v])) for v in ROSTER_VISUAL_VIEWS)
 
     def clear_inventory_dirty_flags(self, domain: Optional[str] = None) -> None:
         if not domain:
@@ -436,6 +455,10 @@ class LiveLogMirror:
                             "label": label,
                         })
 
+        # 监听查看他人展示球员 RPC（用于紧随 OpenUIView finalactor_base_info_view_v2 前置识别他人详情）
+        if "cs_get_showcase_finalactor_detail" in line:
+            self._last_other_detail_rpc_ts = time.monotonic()
+
         if "[UIManager]BlockInput:" in line:
             bm = re.search(r"BlockInput:\s+(true|false)", line)
             if bm:
@@ -487,7 +510,14 @@ class LiveLogMirror:
                     else:
                         active_vis.discard(vn)
                 if record_events:
-                    events.append({"kind": "view_open" if op == "OpenUIView" else "view_close", "name": vn})
+                    ev_view: dict = {"kind": "view_open" if op == "OpenUIView" else "view_close", "name": vn}
+                    if (
+                        op == "OpenUIView"
+                        and vn == "finalactor_base_info_view_v2"
+                        and (time.monotonic() - self._last_other_detail_rpc_ts) <= 4.0
+                    ):
+                        ev_view["other_player"] = True
+                    events.append(ev_view)
         if "[EDU_MODEL]_SwitchState" in line:
             em = re.search(r"进入状态:\s*(\d+)", line)
             if em:

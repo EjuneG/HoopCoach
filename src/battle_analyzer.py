@@ -39,7 +39,7 @@ except Exception:
 from storage_io import atomic_write_json, path_lock, read_json_safe
 
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 MAX_LOGS_TO_SCAN = 12
 FORBIDDEN_DIR_NAMES = frozenset({"k3_pvp_replay"})
 PVP_MODES = ("arena", "group_pvp", "guild_war")
@@ -112,8 +112,8 @@ HOLY_MOUNTAIN_BOSSES: dict[int, dict[str, Any]] = {
         "break_style": "无属性",
         "break_icon": "○",
         "break_label": "【无属性】绝技",
-        "bonuses": ["胜场 +20%", "突破", "突分", "背打"],
-        "tip": "仅【无属性】绝技可破盾（克拉丽丝/皆川/春澄）；无尽双塔压板，C 位需高弹跳保胜场。",
+        "bonuses": ["胜场 +20%", "突破 +900", "背打 +300", "抢断 +300"],
+        "tip": "所有【无属性】绝技均可破盾（组织者配突分战术高效吃突破 +900）；无尽双塔压板，C 位需高弹跳保胜场。",
     },
 }
 
@@ -141,6 +141,7 @@ VERIFIED_ULT_STYLES: dict[int, str] = {
     1046: "力",  # 希雅
     # 【无属性】绝技（出羽期实机确认）
     1009: "无属性",  # 克拉丽丝
+    1016: "无属性",  # 雨森
     1017: "无属性",  # 皆川
     1025: "无属性",  # 春澄
 }
@@ -1699,7 +1700,22 @@ def _finalize_point_challenge_run(
     boss_head = _char_head_url(boss_cmeta)
 
     level_label = {4: "地狱", 5: "无尽"}.get(level, f"Lv.{level}" if level else "模拟战")
-    has_skip = bool(run.get("skipped"))
+    has_mid_jump = bool(run.get("mid_match_jump"))
+    has_force_finish = bool(run.get("force_finish")) or bool(run.get("skipped"))
+    raw_played_rounds = run.get("raw_played_rounds")
+    total_rounds_val = run.get("total_rounds")
+    # 仅在战斗中途实际跳回合丢日志时判为 skipped：
+    # 1) 进入正式比赛（match_main_view）后中途触发了 _DoJumpTo 跳关键回合；
+    # 2) 触发 ForceFinishMatch 且未播完全部回合（raw_played < total 或总回合未知）。
+    # 若从头播到尾（无战斗中 _DoJumpTo）且全部回合已走完（如终场过场按跳过打出 38/37），
+    # 战斗日志 100% 完整，仍按完整播片 full 归类。
+    finished_all_rounds = (
+        raw_played_rounds is not None
+        and total_rounds_val is not None
+        and total_rounds_val > 0
+        and raw_played_rounds >= total_rounds_val
+    )
+    has_skip = has_mid_jump or (has_force_finish and not finished_all_rounds)
     has_finish = bool(run.get("finished"))
     if has_skip:
         playback_status = "skipped"
@@ -1879,7 +1895,7 @@ def parse_point_challenge_from_log(
 
     try:
         with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
-            for line in f:
+            for lineno, line in enumerate(f, 1):
                 ts_val = _parse_log_line_ts(line, ref_year, ref_month)
                 if ts_val is not None:
                     last_ts = ts_val
@@ -1908,9 +1924,14 @@ def parse_point_challenge_from_log(
                                 "end_ts": last_ts,
                                 "crystal_layers": None,
                                 "played_rounds": None,
+                                "raw_played_rounds": None,
                                 "total_rounds": None,
                                 "win_pop": False,
                                 "preloading": False,
+                                "main_view_ts": None,
+                                "main_view_line": None,
+                                "mid_match_jump": False,
+                                "force_finish": False,
                                 "finished": False,
                                 "skipped": False,
                                 "source_name": source_name,
@@ -1956,6 +1977,22 @@ def parse_point_challenge_from_log(
                         cur["preloading"] = True
                     elif "match_main_view" in line:
                         cur["preloading"] = False
+                        if cur.get("main_view_line") is None:
+                            cur["main_view_line"] = lineno
+                            cur["main_view_ts"] = last_ts
+
+                # 2c. 战斗中途跳关键回合（_DoJumpTo）：
+                # 开场跳过跳球/入场动画会在 OpenUIView match_main_view 前后 0s / ~15 行内触发一次，不丢战斗日志；
+                # 正式开打之后（脱离入场窗口 >=1s 或 >30 行）再出现 _DoJumpTo 才是真中途快进跳回合。
+                if "in method '_DoJumpTo'" in line and "match_skip_stage_manager" in line:
+                    mv_line = cur.get("main_view_line")
+                    mv_ts = cur.get("main_view_ts")
+                    if mv_line is not None and (
+                        (lineno - mv_line) > 30
+                        or (mv_ts is not None and (last_ts - mv_ts) >= 1.0)
+                    ):
+                        cur["mid_match_jump"] = True
+                    continue
 
                 # 3. 圣山结晶清零破盾：优先捕获真正击碎瞬间的 UI_LEGEND_CHALLENGE_BREAK，
                 # 兼容兜底 2~3 秒后的 OpenUIView match_boss_debuff_pop_view / cutscene_boss_reduce；
@@ -2069,7 +2106,10 @@ def parse_point_challenge_from_log(
                     m_f = _RE_MATCH_FINISH.search(line)
                     if m_f:
                         played_r, total_r = int(m_f.group(1)), int(m_f.group(2))
-                        cur["played_rounds"] = min(played_r, total_r) if total_r > 0 else played_r
+                        prev_raw = cur.get("raw_played_rounds")
+                        raw_best = max(prev_raw, played_r) if prev_raw is not None else played_r
+                        cur["raw_played_rounds"] = raw_best
+                        cur["played_rounds"] = min(raw_best, total_r) if total_r > 0 else raw_best
                         cur["total_rounds"] = total_r if total_r > 0 else None
                         cur["finished"] = True
                         cur["end_ts"] = last_ts
@@ -2080,9 +2120,9 @@ def parse_point_challenge_from_log(
                     cur["win_pop"] = True
                     continue
 
-                # 7. 中途跳过判定 ForceFinishMatch（紧跟在 MatchFinish 后 1~50 行内）
+                # 7. ForceFinishMatch（可能来自中途强退，也可能来自所有回合播完后跳过终场过场）
                 if "ForceFinishMatch" in line and "match_skip_stage_manager" in line:
-                    cur["skipped"] = True
+                    cur["force_finish"] = True
                     cur["end_ts"] = last_ts
                     continue
 

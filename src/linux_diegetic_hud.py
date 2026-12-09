@@ -2698,6 +2698,8 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
         return
     latest_log = logs[-1]
     print(f"📡 实时军师 HUD 模式已启动！当前流派：【{strategy['name']}】")
+    if strategy.get("experimental"):
+        print("⚠️ 提示：当前所选流派尚未经过实机充分测试（仅训练流经多轮实测验证），请谨慎试用；欢迎通过 GitHub Issue 或控制台反馈入口分享实测建议一起共建！")
     disabled_init = [k for k, *_ in HUD_RECOMMENDATION_SPECS if not is_hud_rec_enabled(hud_cfg, k)]
     if disabled_init:
         print(f"⚙️ 当前已关闭的 HUD 推荐：{', '.join(disabled_init)}（可用 hud on/off/cfg 随时切换）")
@@ -2830,6 +2832,22 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
         )
     except Exception:
         rainbow_auto_capture = None
+
+    roster_detail_auto_capture = None
+    try:
+        from roster_detail_parser import RosterDetailAutoCaptureController
+
+        def _on_linux_roster_detail_captured(info: dict) -> None:
+            msg = str((info or {}).get("message") or "").strip()
+            if msg:
+                print(f"\n📋 {msg}")
+
+        roster_detail_auto_capture = RosterDetailAutoCaptureController(
+            owner="linux_hud",
+            on_captured=_on_linux_roster_detail_captured,
+        )
+    except Exception:
+        roster_detail_auto_capture = None
 
     def trigger_skill_choice_advice(force: bool = False):
         nonlocal last_rendered_skill_sig
@@ -3164,6 +3182,13 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
                         rainbow_auto_capture.feed_log_line(line)
                     except Exception:
                         pass
+                if roster_detail_auto_capture is not None and (
+                    "[UIManager]" in line or "finalactor" in line or "others_team" in line
+                ):
+                    try:
+                        roster_detail_auto_capture.feed_log_line(line)
+                    except Exception:
+                        pass
                 if ui_ev["changed"]:
                     ui_mode_dirty = True
                 if not state.get("cur_skill_choices"):
@@ -3437,6 +3462,11 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
                     rainbow_auto_capture.close()
                 except Exception:
                     pass
+            if roster_detail_auto_capture is not None:
+                try:
+                    roster_detail_auto_capture.close()
+                except Exception:
+                    pass
             hud.close_cleanly(quit_main_loop=False)
             try:
                 f.close()
@@ -3464,6 +3494,11 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
             if rainbow_auto_capture is not None:
                 try:
                     rainbow_auto_capture.close()
+                except Exception:
+                    pass
+            if roster_detail_auto_capture is not None:
+                try:
+                    roster_detail_auto_capture.close()
                 except Exception:
                     pass
             try:

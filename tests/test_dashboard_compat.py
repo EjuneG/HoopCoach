@@ -290,9 +290,95 @@ class TestDashboardCompatibility(unittest.TestCase):
                 act = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(act["ok"])
                 self.assertEqual(act["target_note"]["actor_id"], 1007)
+            with urllib.request.urlopen(
+                f"{url}/api/compatibility/note_activation?actor_id=1007&harmony_stars=3,1,1",
+                timeout=5,
+            ) as resp:
+                self.assertEqual(resp.status, 200)
+                act_multi = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(act_multi["ok"])
+                self.assertIn("3★+1★+1★", act_multi["source_tag"])
+                masaki_row = next((r for r in act_multi["static_rankings"] if r["char_id"] == 1030), None)
+                self.assertIsNotNone(masaki_row)
+                self.assertEqual(masaki_row["harmony_stars"], [3, 1, 1])
+                self.assertEqual(masaki_row["harmony_bonus"], 14)
+                self.assertEqual(masaki_row["single_contrib"], masaki_row["rel"] + 14)
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_multi_harmony_entries_stacking_end_to_end(self) -> None:
+        """同本笔记携带多条同角色专属契合（如 3★+1★+1★）全链路逐条累加回归守卫。"""
+        import cloud_sync
+        import note_card_parser as ncp
+
+        # 1. 明文日志 _parse_entries 解析 3★+1★+1★ 真崎契合 + 1★ 龙宫寺契合
+        entries_raw = (
+            "{entry_id = 501, entry_star_id = 3, entry_type = 5, entry_value = {harmony_initactor = 1030}}, "
+            "{entry_id = 501, entry_star_id = 1, entry_type = 5, entry_value = {harmony_initactor = 1030}}, "
+            "{entry_id = 501, entry_star_id = 1, entry_type = 5, entry_value = {harmony_initactor = 1030}}, "
+            "{entry_id = 501, entry_star_id = 1, entry_type = 5, entry_value = {harmony_initactor = 1002}}"
+        )
+        parsed = na._parse_entries(entries_raw, {}, self.chars)
+        self.assertEqual(parsed["harmony_targets"], {"1030": 3, "1002": 1})
+        self.assertEqual(parsed["harmony_entries"], {"1030": [3, 1, 1], "1002": [1]})
+        self.assertEqual(parsed["harmony_star"], 3)
+        self.assertEqual(parsed["harmony_bonus"], 14)
+
+        # 2. 视觉详情文本 parse_detail_entry_lines 同步累加
+        det = ncp.parse_detail_entry_lines(
+            ["真崎契合 3★", "真崎契合 1★", "真崎契合 1★", "投射上限 +150"],
+            self.chars,
+        )
+        self.assertEqual(det["harmony_targets"].get("1030"), 3)
+        self.assertEqual(det["harmony_entries"].get("1030"), [3, 1, 1])
+        self.assertEqual(det["harmony_bonus"], 14)
+
+        # 3. evaluate_compatibility 实算：闪堂(1007, 3★+1★+1★真崎) + 羽濑川(1029, 0★) 练真崎(1030) = 12+14+19 = 45 (极)
+        note_shando = {
+            "note_id": "990001",
+            "actor_id": 1007,
+            "actor_name": "闪堂",
+            "rank": 7,
+            "score": 600,
+            "harmony_targets": parsed["harmony_targets"],
+            "harmony_entries": parsed["harmony_entries"],
+            "cap_bonuses": {},
+            "stat_bonuses": {},
+        }
+        note_hase = {
+            "note_id": "990002",
+            "actor_id": 1029,
+            "actor_name": "羽濑川",
+            "rank": 7,
+            "score": 766,
+            "harmony_targets": {},
+            "cap_bonuses": {},
+            "stat_bonuses": {},
+        }
+        ev = na.evaluate_compatibility(1030, note_shando, note_hase, self.rel_scores, self.rules)
+        self.assertEqual(ev["r1"], 12)
+        self.assertEqual(ev["b1"], 14)
+        self.assertEqual(ev["stars1"], [3, 1, 1])
+        self.assertEqual(ev["r2"], 19)
+        self.assertEqual(ev["total_compat"], 45)
+        self.assertEqual(ev["rank_name"], "极")
+        self.assertIn("3★+1★+1★(+14)", na.format_harmony_targets(note_shando, self.chars, active_core_id=1030))
+
+        # 4. 旧数据无 harmony_entries 时向后兼容
+        legacy_note = {"actor_id": 1020, "actor_name": "佐久间", "rank": 7, "score": 587, "harmony_targets": {"1030": 2}}
+        self.assertEqual(na.get_note_harmony_stars(legacy_note, 1030), [2])
+        self.assertEqual(na.calc_harmony_bonus(na.get_note_harmony_stars(legacy_note, 1030)), 5)
+
+        # 5. 云同步合并保留多条 harmony_entries 且高星列表不被单星旧卡覆盖
+        _, merged = cloud_sync._merge_single_note(
+            "990001",
+            dict(note_shando, precision_layer="log_gt", last_seen="12_09___00_05_00___log.txt"),
+            "v_own_old",
+            {"note_id": "v_own_old", "actor_id": 1007, "score": 600, "harmony_targets": {"1030": 3}, "precision_layer": "visual_detail"},
+        )
+        self.assertEqual(merged["harmony_entries"]["1030"], [3, 1, 1])
+        self.assertEqual(merged["harmony_bonus"], 14)
 
 
 if __name__ == "__main__":

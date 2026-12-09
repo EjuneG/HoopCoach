@@ -46,6 +46,7 @@ export const state = {
   compatRevNoteId: "",
   compatRevActorId: 1007,
   compatRevStar: 0,
+  compatRevStars: [],
   compatRevPos: "ALL",
   compatRevOnlyOwned: false,
   compatRevData: null,
@@ -67,6 +68,7 @@ export const state = {
   liveTimer: null,
   liveKeepAliveTimer: null,
   liveDrawerOpen: false,
+  settingsDrawerOpen: false,
   liveLast: null,
   battlesData: null,
   battlesMode: "all",
@@ -111,6 +113,17 @@ export const state = {
     data: null,
     timer: null,
     dismissed: false,
+  },
+  rosterWallMode: "auto", // "auto" | "roster_best" | "roster_all" | "history"
+  rosterFilterPos: "ALL",
+  rosterFilterStyle: "ALL",
+  rosterFilterStatus: "ALL",
+  rosterFilterKw: "",
+  rosterSelectedKey: "",
+  rosterLiveScan: {
+    active: false,
+    data: null,
+    timer: null,
   },
 };
 

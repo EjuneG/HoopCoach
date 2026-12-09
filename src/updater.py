@@ -80,6 +80,7 @@ PROTECTED_REL_PATHS: tuple[str, ...] = (
     "data/note_visual_cache.json",
     "data/live_scan_hud_state.json",
     "data/equip_pool.json",
+    "data/roster_pool.json",
     "data/account_snapshot.json",
     "data/daily_queue.json",
     "dashboard/data",

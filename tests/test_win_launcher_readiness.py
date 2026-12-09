@@ -466,6 +466,23 @@ class TestWinLauncherReadiness(unittest.TestCase):
             finally:
                 pc.BASE_DIR = orig_base
 
+    def test_experimental_strategy_options_and_warning_metadata(self) -> None:
+        """校验控制台四流派选项（含小游戏流）、成熟度标注与实验流派警示元数据闭环。"""
+        opts = dict(win_launcher.STRATEGY_OPTIONS)
+        self.assertEqual(
+            set(opts.keys()),
+            {"training_flow", "store_flow", "gacha_flow", "minigame_flow"},
+        )
+        self.assertIn("已实测", opts["training_flow"])
+        for exp_key in ("store_flow", "gacha_flow", "minigame_flow"):
+            self.assertIn("实验", opts[exp_key])
+            self.assertIn("未实测", opts[exp_key])
+            strat = lc.load_strategy(exp_key)
+            self.assertTrue(lc.is_experimental_strategy(strat))
+            self.assertTrue(lc.is_experimental_strategy(exp_key))
+        self.assertFalse(lc.is_experimental_strategy("training_flow"))
+        self.assertFalse(lc.is_experimental_strategy(lc.load_strategy("training_flow")))
+
 
 if __name__ == "__main__":
     unittest.main()

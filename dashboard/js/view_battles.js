@@ -21,9 +21,9 @@ function modeLabel(mode) {
 function loadFoldPrefs() {
   try {
     const raw = localStorage.getItem(FOLD_KEY);
-    return raw ? JSON.parse(raw) : { timeline: false, advice: false, hmTrend: false };
+    return raw ? JSON.parse(raw) : { timeline: false };
   } catch (_) {
-    return { timeline: false, advice: false, hmTrend: false };
+    return { timeline: false };
   }
 }
 
@@ -535,45 +535,6 @@ export async function selectBattle(battleId) {
 }
 
 // ============================================================================
-// 独立「提升建议」折叠专区（与上方纯事实数据彻底隔离，默认收起）
-// ============================================================================
-
-function renderAdviceSection(alerts, isOpen = false) {
-  const list = Array.isArray(alerts) ? alerts : [];
-  if (!list.length) {
-    return `
-      <section class="panel battle-advice-empty">
-        <div class="battle-advice-empty-row">
-          <span class="battle-advice-title">💡 提升建议</span>
-          <span class="panel-sub">本场未检测到明显短板</span>
-        </div>
-      </section>
-    `;
-  }
-  return `
-    <details class="panel battle-fold-panel battle-advice-panel" id="battle-advice-fold" ${isOpen ? "open" : ""}>
-      <summary class="battle-fold-summary">
-        <span class="battle-advice-summary-left">
-          <span>💡 提升建议</span>
-          <span class="badge badge-muted">${list.length} 条参考</span>
-        </span>
-        <span class="panel-sub">点击展开 / 收起</span>
-      </summary>
-      <div class="battle-fold-body">
-        <div class="battle-alerts-list">
-          ${list.map((a) => `
-            <div class="battle-alert-item is-${esc(a.level || "warn")}">
-              <strong>${a.level === "danger" ? "•" : "•"} ${esc(a.title)}</strong>
-              <span>${esc(a.detail)}</span>
-            </div>
-          `).join("")}
-        </div>
-      </div>
-    </details>
-  `;
-}
-
-// ============================================================================
 // 竞技场 / 小组杯赛 BO3 / 协会赛三层战报详情
 // ============================================================================
 
@@ -652,7 +613,6 @@ function renderPvpDetail(host, d) {
               <div class="panel-sub">
                 ${esc(modeLabel(d.mode))} · ${esc(d.date_str)} · 战力 ${Number(d.my_team_rank || 0).toLocaleString()} vs ${Number(d.opp_team_rank || 0).toLocaleString()}
                 (${d.rank_diff >= 0 ? "+" : ""}${d.rank_diff})${esc(pvpScoreText)}
-                ${d.my_side === "away" ? " · 已自动校准客队视角" : ""}
               </div>
             </div>
           </div>
@@ -686,7 +646,6 @@ function renderPvpDetail(host, d) {
       <details class="panel battle-fold-panel" id="battle-timeline-fold" ${folds.timeline ? "open" : ""}>
         <summary class="battle-fold-summary">
           <span>📈 比分差 / 士气走势与回合战报流（共 ${(d.rounds || []).length} 回合）</span>
-          <span class="panel-sub">点击展开 / 收起</span>
         </summary>
         <div class="battle-fold-body">
           ${renderScoreMoraleSvg(d.timeline_points || [])}
@@ -700,9 +659,6 @@ function renderPvpDetail(host, d) {
           <div id="battle-rounds-list">${renderRoundsFlow(d.rounds || [])}</div>
         </div>
       </details>
-
-      <!-- 底部独立分区：提升建议（默认收起，不干扰主数据） -->
-      ${renderAdviceSection(d.alerts, Boolean(folds.advice))}
     </div>
   `;
 
@@ -774,10 +730,6 @@ function renderPvpDetail(host, d) {
 
   $("battle-timeline-fold")?.addEventListener("toggle", (e) => {
     saveFoldPref("timeline", e.target.open);
-  });
-
-  $("battle-advice-fold")?.addEventListener("toggle", (e) => {
-    saveFoldPref("advice", e.target.open);
   });
 
   requestAnimationFrame(() => {
@@ -1271,9 +1223,11 @@ function resolveCharHeadFallback(charId, explicitHead) {
 function renderHmTacticalAxisPanel(d) {
   const timeline = d.timeline || [];
   const isSkipped = d.playback_status === "skipped";
-  const skipProgressText = d.played_rounds != null && d.total_rounds != null
+  const skipProgressText = d.played_rounds != null && d.total_rounds != null && d.played_rounds < d.total_rounds
     ? `播至 ${d.played_rounds}/${d.total_rounds} 回合（约第 ${d.duration_sec || 0} 秒）`
-    : `约播至第 ${d.duration_sec || 0} 秒`;
+    : (d.played_rounds != null && d.total_rounds != null
+      ? `中途快进跳过部分回合（约播 ${d.duration_sec || 0} 秒）`
+      : `约播至第 ${d.duration_sec || 0} 秒`);
   const skipBannerHtml = isSkipped
     ? `
       <div class="hm-skip-notice">
@@ -1291,7 +1245,7 @@ function renderHmTacticalAxisPanel(d) {
       <div class="panel-head battle-axis-head">
         <div>
           <h3 class="panel-title">⏱ 战术节奏轴</h3>
-          <p class="panel-sub">大招 ×${d.ult_count || 0} · ${breakSummaryText}${d.max_step ? ` · 最高 Step ${d.max_step}` : ""}（播片期日志还原）</p>
+          <p class="panel-sub">大招 ×${d.ult_count || 0} · ${breakSummaryText}${d.max_step ? ` · 最高 Step ${d.max_step}` : ""}</p>
         </div>
         ${timeline.length ? `
           <div class="battle-axis-controls">
@@ -1508,9 +1462,7 @@ function renderHolyMountainDetail(host, d) {
   const boss = d.boss_info || {};
   const peers = d.same_boss_history || [];
   const isFull = d.playback_status === "full";
-  const folds = loadFoldPrefs();
   const recentPeers = peers.slice(-8).reverse();
-  const maxPeerPoint = peers.length ? Math.max(...peers.map((p) => Number(p.total_point || 0))) : 0;
 
   const verdictBadge = d.win === true
     ? `<span class="badge badge-green battle-verdict-badge">VICTORY · 胜</span>`
@@ -1564,7 +1516,7 @@ function renderHolyMountainDetail(host, d) {
       <section class="panel">
         <div class="panel-head" style="margin-bottom:10px">
           <div>
-            <h3 class="panel-title">同 Boss 多把对照${recentPeers.length > 1 ? `（最近 ${recentPeers.length} 把 · 点击行切换）` : ""}</h3>
+            <h3 class="panel-title">同 Boss 多把对照${recentPeers.length > 1 ? `（最近 ${recentPeers.length} 把）` : ""}</h3>
             <p class="panel-sub">${esc(boss.tip || "")}</p>
           </div>
         </div>
@@ -1596,22 +1548,6 @@ function renderHolyMountainDetail(host, d) {
 
       <!-- 第 3 层：⏱ 战术节奏轴（与 PVP 完全同款：双轨 + 头像汇总胶囊 + 带头像卡片流） -->
       ${renderHmTacticalAxisPanel(d)}
-
-      <!-- 第 4 层：底部折叠走势图（与 PVP 走势折叠区严格对齐，默认收起） -->
-      ${peers.length >= 2 ? `
-        <details class="panel battle-fold-panel" id="hm-trend-fold" ${folds.hmTrend ? "open" : ""}>
-          <summary class="battle-fold-summary">
-            <span>📈 同 Boss 凹分走势图（共 ${peers.length} 把 · 最高 ${maxPeerPoint.toLocaleString()} 分）</span>
-            <span class="panel-sub">点击展开 / 收起</span>
-          </summary>
-          <div class="battle-fold-body">
-            ${renderHolyMountainTrendSvg(peers, d.battle_id)}
-          </div>
-        </details>
-      ` : ""}
-
-      <!-- 底部独立分区：提升建议（三模式完全统一，默认收起） -->
-      ${renderAdviceSection(d.alerts, Boolean(folds.advice))}
     </div>
   `;
 
@@ -1663,65 +1599,10 @@ function renderHolyMountainDetail(host, d) {
     el.addEventListener("click", () => selectBattle(el.dataset.peerBid));
   });
 
-  $("hm-trend-fold")?.addEventListener("toggle", (e) => {
-    saveFoldPref("hmTrend", e.target.open);
-  });
-
-  $("battle-advice-fold")?.addEventListener("toggle", (e) => {
-    saveFoldPref("advice", e.target.open);
-  });
-
   requestAnimationFrame(() => {
     syncSlidingPill($("hm-axis-filter-seg"), ".seg-btn.active", true);
   });
 }
-
-function renderHolyMountainTrendSvg(peers, currentBid) {
-  if (!peers || peers.length < 2) return "";
-  const W = 680;
-  const H = 150;
-  const padL = 56;
-  const padR = 20;
-  const padT = 18;
-  const padB = 24;
-  const innerW = W - padL - padR;
-  const innerH = H - padT - padB;
-
-  const vals = peers.map((p) => Number(p.total_point || 0));
-  const minV = Math.min(...vals);
-  const maxV = Math.max(...vals);
-  const span = Math.max(10000, maxV - minV);
-  const yMin = Math.max(0, minV - span * 0.12);
-  const yMax = maxV + span * 0.12;
-
-  const xOf = (i) => padL + (peers.length === 1 ? innerW / 2 : (i / (peers.length - 1)) * innerW);
-  const yOf = (v) => padT + innerH - ((v - yMin) / (yMax - yMin)) * innerH;
-  const linePts = peers.map((p, i) => `${xOf(i).toFixed(1)},${yOf(p.total_point).toFixed(1)}`).join(" ");
-
-  return `
-    <div class="battle-chart-box" style="margin-top:12px">
-      <div class="battle-chart-legend">
-        <span>同 Boss 凹分走势（共 ${peers.length} 把 · 点击节点切场次）</span>
-        <span>最高 <strong class="num" style="color:var(--gold-text)">${maxV.toLocaleString()}</strong></span>
-      </div>
-      <svg viewBox="0 0 ${W} ${H}" class="battle-svg-chart" role="img" aria-label="圣山同 Boss 凹分走势图">
-        <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" stroke="var(--chart-grid)" stroke-width="1" />
-        <line x1="${padL}" y1="${padT + innerH}" x2="${W - padR}" y2="${padT + innerH}" stroke="var(--chart-grid)" stroke-width="1" />
-        <text x="4" y="${padT + 9}" fill="var(--chart-axis)" font-size="10">${Math.round(yMax / 1000)}k</text>
-        <text x="4" y="${padT + innerH}" fill="var(--chart-axis)" font-size="10">${Math.round(yMin / 1000)}k</text>
-        <polyline fill="none" stroke="var(--orange)" stroke-width="2.5" stroke-linejoin="round" points="${linePts}" />
-        ${peers.map((p, i) => {
-          const isCur = p.battle_id === currentBid;
-          const cx = xOf(i).toFixed(1);
-          const cy = yOf(p.total_point).toFixed(1);
-          const tip = `${p.date_str} · ${Number(p.total_point).toLocaleString()}分${p.new_rank ? " #" + p.new_rank : ""}${p.note ? " · " + p.note : ""}`;
-          return `<circle class="hm-chart-dot" data-peer-bid="${esc(p.battle_id)}" cx="${cx}" cy="${cy}" r="${isCur ? 6 : 4.2}" fill="${isCur ? "var(--gold)" : "var(--orange)"}" stroke="var(--ink)" stroke-width="${isCur ? 2 : 1.2}"><title>${esc(tip)}</title></circle>`;
-        }).join("")}
-      </svg>
-    </div>
-  `;
-}
-
 
 // ============================================================================
 // 视角 B：角色实战验收（按成卡指纹跨场聚合横比 + 反查跳转）
@@ -1756,10 +1637,7 @@ export function renderBattleCharWorkspace() {
   ws.innerHTML = `
     <section class="panel battle-char-picker-panel">
       <div class="panel-head" style="margin-bottom:10px">
-        <div>
-          <h3 class="panel-title">选择主力角色验货</h3>
-          <p class="panel-sub">按己方竞技场 / 小组杯赛 / 协会赛出战场次排序，自动按「评分 + 六维面板」指纹拆桶对比历史成卡</p>
-        </div>
+        <h3 class="panel-title">选择主力角色验货</h3>
         <input id="battle-char-filter-inp" class="ctrl-input" style="max-width:200px" type="search" placeholder="快速过滤角色名…" />
       </div>
       <div class="battle-char-strip" id="battle-char-strip">
@@ -1888,7 +1766,6 @@ async function loadAndRenderBattleCharDetail(charId) {
         <details class="battle-older-versions">
           <summary class="taxis-flow-summary">
             <span>展开更早的 ${olderVersions.length} 个历史成卡版本</span>
-            <span class="panel-sub">点击展开 / 收起</span>
           </summary>
           <div class="char-versions-list" style="margin-top:10px">
             ${olderVersions.map((v, i) => renderVersionCard(v, i + CHAR_VERSION_INIT)).join("")}
@@ -1919,10 +1796,7 @@ async function loadAndRenderBattleCharDetail(charId) {
 
       <section class="panel">
         <div class="panel-head" style="margin-bottom:12px">
-          <div>
-            <h3 class="panel-title">成卡版本横向验收（共 ${versions.length} 版）</h3>
-            <p class="panel-sub">按成卡评分与六维面板自动分桶，点击任一场次胶囊直接跳回单场战报详情</p>
-          </div>
+          <h3 class="panel-title">成卡版本横向验收（共 ${versions.length} 版）</h3>
         </div>
         <div class="char-versions-list">${versionsHtml}</div>
       </section>

@@ -1,0 +1,142 @@
+{
+  "name": "小游戏流 (Minigame Flow - 实验性模板)",
+  "archetype": "minigame",
+  "experimental": true,
+  "version": "0.15.0-exp",
+  "description": "v0.15.0-exp 实验性小游戏流底座：针对「四拖一」低合训倍率下调平日器材与设施乘区，凸显追经理老虎机与哨子同框；完整建模毒岛/稻叶加法底数 × 林原/绿川乘法倍率、稻叶+林原叠层复利期权、远野幸运台与常规周日街机双打路线（尚未经实机全量校准）",
+  "pre_game": {
+    "note_selection": {
+      "prefer_high_note_rank": true,
+      "min_star_for_core_stat": 3,
+      "core_stat_ids": [
+        101,
+        102,
+        103,
+        104,
+        105,
+        106
+      ],
+      "notes": "优先高分笔记并保证核心属性上限词条（entry_type=2）；104 体能受益于扭蛋 #95/#96 强化与高频电玩城加成，需同步留意 104 上限空间"
+    },
+    "equipment_team_building": {
+      "whistle_3star": true,
+      "preferred_indices_hint": "必带 3 星哨子（经理老虎机不吃合训倍率）；小游戏核优先稻叶(1022)/林原(1039)/毒岛(1018)/绿川(1015)/远野(1042)/五十岚(1028)/皆川(1017)"
+    }
+  },
+  "weights": {
+    "stat_base_value": {
+      "101": 1.0,
+      "102": 1.0,
+      "103": 1.0,
+      "104": 1.0,
+      "105": 1.0,
+      "106": 1.0
+    },
+    "stat_topology_notes": "六维严格 1:1 等权底盘与双三元闭环（101→105→103→101 与 102→106→104→102），统一按 1200 分段折半绝对标尺计价电玩城属性收益、叠层复利期权与 #95/#96 强化蛋",
+    "stamina_104_early_decay_ratio": 0.92,
+    "isolated_106_catchup_extra_mult": 1.0,
+    "growth_rate_synergy_scale": 0.0,
+    "supactor_head_early": 12.0,
+    "supactor_head_mid_late": 6.5,
+    "supactor_gold_bonus": 0.5,
+    "supactor_rainbow_bonus": 1.5,
+    "equip_card_click_rate": 0.22,
+    "equip_rainbow_harvest_prob": 0.11,
+    "equip_rainbow_realized_delta": 34.0,
+    "equip_gold_realized_delta": 21.0,
+    "equip_option_turn_discount": 1.0,
+    "supactor_noncrit_head_scale": 1.0,
+    "equip_option_notes": "v0.15.0-exp 四拖一低合训底座：回调平训器材与助教估值（Δ_rb=34.0/Δ_gd=21.0），避免虚高白圈压制 6 号意识回体与周末电玩城爆发",
+    "teammate_head_bonus": 0.0,
+    "teammate_3plus_synergy_bonus": 0.0,
+    "teammate_skill_mult_by_count": {
+      "0": 0.0,
+      "1": 0.45,
+      "2": 0.65,
+      "3": 1.0,
+      "4": 1.25
+    },
+    "manager_unit_bar_ev": 28.5,
+    "manager_no_whistle_0_1_bonus": 22.5,
+    "manager_no_whistle_burst_bonus": 22.5,
+    "manager_sync_2bar_save_turn_bonus": 0.0,
+    "manager_sync_3bar_save_turn_bonus": 0.0,
+    "manager_milestone_scale": 0.65,
+    "manager_base_bonus": 54.0,
+    "manager_3star_whistle_bonus": 71.5,
+    "manager_energy_2_guaranteed_burst_bonus": 71.5,
+    "manager_capped_11_bonus": 4.0,
+    "facility_base_click_rate": 0.167,
+    "facility_harvest_bonus_mult": 1.45,
+    "facility_stamina_opp_cost": 0.85,
+    "facility_idx6_heal_ev_per_ps": 1.05,
+    "facility_max_lookahead_levels": 2,
+    "high_roll_compound_mult": 1.12,
+    "dead_turn_whistle_ev_threshold": 95.0,
+    "weekday_rest_expected_ps_gain": 75,
+    "weekday_rest_ps_unit_ev": 1.05,
+    "cap_proximity_decay_start_ratio": 0.92,
+    "under_cap_catchup_bonus": 1.0,
+    "stamina_potential_scale_weekday": 0.76,
+    "stamina_potential_scale_weekend": 0.75,
+    "weekend_target_ps_offset": -12,
+    "friday_work_ps_floor": 0,
+    "lock_train_penalty_scale": 0.45,
+    "minigame_flat_add_fallback": 22.0,
+    "minigame_pct_mult_fallback": 1.22,
+    "manager_bar_notes": "老虎机单格固定 28.5 EV 不吃合训倍率，manager_milestone_scale=0.65；周六/周日双打街机几乎不额外耗体（friday_work_ps_floor=0），温和下调体力势能（0.76/0.75）以支撑高频电玩城现金流"
+  },
+  "risk_control": {
+    "max_acceptable_fail_rate": 15,
+    "fail_rate_penalty_per_pct": 3.5,
+    "hard_reject_fail_rate": 35
+  },
+  "weekend_activity_rules": {
+    "target_stamina_for_next_week": 93,
+    "gacha_cost_default": 60,
+    "fixed_schedule_lookahead": {
+      "r06_07_to_r10_camp": "第1周周末(R06-07)：R10 集训可选 +30 体或 +30 金；优先抢拿 #82 笔记与早期小游戏叠层（稻叶/林原），周中缺金可适度吃急招轻/重打工补街机费",
+      "r20_21_to_r24_summer_camp": "第3周周末(R20-21)：海边合宿自动回血+哨子排队，放开预算走「周六街机 + 周日街机」双打路线，顺手截取 #95/#96 小游戏体能蛋",
+      "r34_35_to_r36_wish": "第5周周末(R34-35)：下周一 R36 许愿事件可补 +40 体，保证 90~170 金现金流即可连刷两天街机冲叠层与高净值蓝/金机台",
+      "r41_42_finals_week": "第6周周末(R41-42)：第7周仅 2 训，叠层已接近或达到满层时优先挑单局期望最高的蓝/金机台与特级/5折街机",
+      "r48_graduation_weekend": "第7周最后周末(R48)：毕业前最后 1 动叠层期权归零，余钱优先对比特级/高星街机与高星属性扭蛋净 EV，花光全部金币"
+    },
+    "preferred_buildings": [
+      {
+        "building_cfg_id": 3,
+        "selection_cfg_id": 6,
+        "note": "3号建筑·街机小游戏（小游戏流核心：无特价时同样支持周六+周日双街机路线；受加法底数 × 乘法百分比加成后，45 金蓝台与 65 金金台性价比常优于 85 金紫台）"
+      },
+      {
+        "building_cfg_id": 6,
+        "selection_cfg_id": 17,
+        "note": "6号建筑·扭蛋机（重点截取 #82 笔记彩蛋与 #95/#96 小游戏+20/+30体能强化蛋，前期复利极高）"
+      },
+      {
+        "building_cfg_id": 8,
+        "selection_cfg_id": 19,
+        "note": "8号建筑·轻度打工（0 精力赚 60~80 金，急招翻倍时高效补充双街机所需门票费）"
+      },
+      {
+        "building_cfg_id": 8,
+        "selection_cfg_id": 20,
+        "note": "8号建筑·重度打工（精力充裕且遇到急招翻倍 280 金时用于蓄满后续多周双街机预算）"
+      },
+      {
+        "building_cfg_id": 1,
+        "selection_cfg_id": 14,
+        "note": "1号建筑·寝室休息（0 金回体，仅在无药且下周低体有高失败率风险时启用）"
+      }
+    ],
+    "caution_buildings": [
+      {
+        "building_cfg_id": 3,
+        "note": "有皆川降价或叠加高额加法底数时，切勿无脑迷信 85 金最高档位，优先比较各档机台的净 EV（收益扣除留金机会成本）"
+      },
+      {
+        "building_cfg_id": 6,
+        "note": "除 #82、#95/#96、#58~60 补助与 5 折特价大蛋外，避免高价盲抽普通扭蛋挤占双街机次数与稻叶/林原叠层"
+      }
+    ]
+  }
+}

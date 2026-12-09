@@ -87,6 +87,129 @@ QUALITY_NAMES = {
 
 HARMONY_BONUS_BY_STAR = {0: 0, 1: 2, 2: 5, 3: 10}
 
+
+def normalize_harmony_stars(raw) -> list[int]:
+    """将单星 int、星级列表或逗号串规整为降序 [1..3] 星级列表（支持同一笔记多条同角色契合累加）。"""
+    if raw is None or raw == "":
+        return []
+    out: list[int] = []
+    if isinstance(raw, (int, float)):
+        s = int(raw)
+        if 1 <= s <= 3:
+            out.append(s)
+    elif isinstance(raw, str):
+        for tok in re.split(r"[,+/\s]+", raw.strip()):
+            if tok.isdigit():
+                s = int(tok)
+                if 1 <= s <= 3:
+                    out.append(s)
+    elif isinstance(raw, (list, tuple)):
+        for item in raw:
+            try:
+                s = int(item)
+            except (TypeError, ValueError):
+                continue
+            if 1 <= s <= 3:
+                out.append(s)
+    out.sort(reverse=True)
+    return out[:10]
+
+
+def calc_harmony_bonus(stars_or_int) -> int:
+    """计算单角色单条或多条专属契合词条的累计加成（1★+2 / 2★+5 / 3★+10，同角色多条逐条累加）。"""
+    return sum(HARMONY_BONUS_BY_STAR.get(s, 0) for s in normalize_harmony_stars(stars_or_int))
+
+
+def format_harmony_stars_text(stars_or_int) -> str:
+    """将星级列表格式化为可读星标（如 [3,1,1] -> '3★+1★+1★'，[2] -> '2★'，[] -> '0★'）。"""
+    stars = normalize_harmony_stars(stars_or_int)
+    if not stars:
+        return "0★"
+    return "+".join(f"{s}★" for s in stars)
+
+
+def normalize_harmony_entries(note_or_entries, harmony_targets: Optional[dict] = None) -> dict[str, list[int]]:
+    """
+    提取并规整单本笔记的完整多条契合映射 {str(actor_id): [star_desc...]}。
+    兼容旧数据结构（仅有 harmony_targets: {tid: max_star} 时自动补齐为单元素列表）。
+    """
+    raw_entries = {}
+    raw_targets = harmony_targets if isinstance(harmony_targets, dict) else {}
+    if isinstance(note_or_entries, dict):
+        if isinstance(note_or_entries.get("harmony_entries"), dict):
+            raw_entries = note_or_entries.get("harmony_entries") or {}
+        if not raw_targets and isinstance(note_or_entries.get("harmony_targets"), dict):
+            raw_targets = note_or_entries.get("harmony_targets") or {}
+        if not raw_entries and not raw_targets and "actor_id" not in note_or_entries:
+            raw_entries = note_or_entries
+
+    out: dict[str, list[int]] = {}
+    for k, v in (raw_entries or {}).items():
+        stars = normalize_harmony_stars(v)
+        if stars:
+            out[str(k)] = stars
+    for k, v in (raw_targets or {}).items():
+        tk = str(k)
+        t_stars = normalize_harmony_stars(v)
+        if not t_stars:
+            continue
+        if tk not in out:
+            out[tk] = t_stars
+        elif max(t_stars) > max(out[tk]):
+            out[tk] = sorted(out[tk] + [max(t_stars)], reverse=True)[:10]
+    return out
+
+
+def get_note_harmony_stars(note: Optional[dict], target_id) -> list[int]:
+    """返回单本笔记命中目标角色 target_id 的全部专属契合星级列表（降序）。"""
+    if not isinstance(note, dict) or target_id is None:
+        return []
+    key = str(target_id)
+    he = note.get("harmony_entries")
+    if isinstance(he, dict) and key in he:
+        stars = normalize_harmony_stars(he.get(key))
+        if stars:
+            return stars
+    ht = note.get("harmony_targets")
+    if isinstance(ht, dict) and key in ht:
+        return normalize_harmony_stars(ht.get(key))
+    return []
+
+
+def summarize_harmony_map(harmony_entries: dict[str, list[int]]) -> tuple[dict[str, int], dict[str, list[int]], int, int]:
+    """从 harmony_entries 生成兼容旧版的 (harmony_targets, harmony_entries, max_star, max_bonus)。"""
+    clean_entries: dict[str, list[int]] = {}
+    targets: dict[str, int] = {}
+    max_star = 0
+    max_bonus = 0
+    for k, v in (harmony_entries or {}).items():
+        stars = normalize_harmony_stars(v)
+        if not stars:
+            continue
+        tk = str(k)
+        clean_entries[tk] = stars
+        targets[tk] = max(stars)
+        max_star = max(max_star, targets[tk])
+        max_bonus = max(max_bonus, calc_harmony_bonus(stars))
+    return targets, clean_entries, max_star, max_bonus
+
+
+def merge_harmony_maps(base_note: dict, incoming_note: dict) -> tuple[dict[str, int], dict[str, list[int]], int, int]:
+    """合并两份笔记的契合词条：同一目标保留累计加成更高者（同分保留更高最高星），100% 兼容旧 dict。"""
+    base_he = normalize_harmony_entries(base_note)
+    inc_he = normalize_harmony_entries(incoming_note)
+    merged_he = dict(base_he)
+    for tk, inc_stars in inc_he.items():
+        cur_stars = merged_he.get(tk)
+        if not cur_stars:
+            merged_he[tk] = list(inc_stars)
+        else:
+            cur_key = (calc_harmony_bonus(cur_stars), max(cur_stars), len(cur_stars))
+            inc_key = (calc_harmony_bonus(inc_stars), max(inc_stars), len(inc_stars))
+            if inc_key > cur_key:
+                merged_he[tk] = list(inc_stars)
+    return summarize_harmony_map(merged_he)
+
 # 可选本地私人笔记覆盖配置（存放在 config/note_overrides.json，公开分发包不含私人数据）
 ARCHIVED_OWN_NOTE_IDS: set[str] = set()
 ARCHIVED_BORROW_NOTE_IDS: set[str] = set()
@@ -475,8 +598,8 @@ def load_static_db():
 
 
 def _parse_entries(entries_raw: str, entries_catalog: dict, chars: Optional[dict] = None) -> dict:
-    """解析单本笔记中的所有词条，提取按目标角色绑定的契合度字典(harmony_targets)、属性加点、属性上限加点与特殊词条。"""
-    harmony_targets = {}   # {str(target_actor_id): star}
+    """解析单本笔记中的所有词条，提取按目标角色绑定的契合度字典(harmony_targets / harmony_entries)、属性加点、属性上限加点与特殊词条。"""
+    harmony_entries: dict[str, list[int]] = {}  # {str(target_actor_id): [star_desc...]}
     stat_bonuses = {}      # {101..106: sum_val}
     cap_bonuses = {}       # {101..106: sum_val}
     stat_stars = {}        # {101..106: sum_star}
@@ -495,9 +618,9 @@ def _parse_entries(entries_raw: str, entries_catalog: dict, chars: Optional[dict
 
         if eid == 501:
             hm = re.search(r"harmony_initactor\s*=\s*(\d+)", val_raw)
-            if hm:
+            if hm and 1 <= star <= 3:
                 t_aid = str(int(hm.group(1)))
-                harmony_targets[t_aid] = max(harmony_targets.get(t_aid, 0), star)
+                harmony_entries.setdefault(t_aid, []).append(star)
             continue
 
         pm = re.search(r"property_id\s*=\s*(\d+),\s*property_value\s*=\s*(-?\d+)", val_raw)
@@ -514,11 +637,12 @@ def _parse_entries(entries_raw: str, entries_catalog: dict, chars: Optional[dict
             ename = ecat.get("name", f"词条#{eid}").replace("${role_name}", "").replace("${skill_name}", "技能")
             special_entries.append({"entry_id": eid, "name": ename, "star": star, "type": etype})
 
-    max_h_star = max(harmony_targets.values()) if harmony_targets else 0
+    harmony_targets, clean_entries, max_h_star, max_h_bonus = summarize_harmony_map(harmony_entries)
     return {
         "harmony_targets": harmony_targets,
+        "harmony_entries": clean_entries,
         "harmony_star": max_h_star,
-        "harmony_bonus": HARMONY_BONUS_BY_STAR.get(max_h_star, 0),
+        "harmony_bonus": max_h_bonus,
         "stat_bonuses": {str(k): v for k, v in sorted(stat_bonuses.items())},
         "cap_bonuses": {str(k): v for k, v in sorted(cap_bonuses.items())},
         "stat_stars": {str(k): v for k, v in sorted(stat_stars.items())},
@@ -528,17 +652,18 @@ def _parse_entries(entries_raw: str, entries_catalog: dict, chars: Optional[dict
 
 
 def format_harmony_targets(note: dict, chars: dict, active_core_id: Optional[int] = None) -> str:
-    """将笔记携带的专属契合词条格式化为可读文本（如『闪堂契合2★(+5)/佐久间契合1★(+2)』）。"""
-    ht = note.get("harmony_targets", {})
-    if not ht:
+    """将笔记携带的专属契合词条格式化为可读文本（如『闪堂契合3★+1★+1★(+14)/佐久间契合1★(+2)』）。"""
+    he = normalize_harmony_entries(note)
+    if not he:
         return "无契合词条"
     parts = []
-    for tid_str, star in sorted(ht.items(), key=lambda kv: -int(kv[1])):
+    for tid_str, stars in sorted(he.items(), key=lambda kv: (-calc_harmony_bonus(kv[1]), -max(kv[1]), kv[0])):
         tid = int(tid_str)
         tname = chars.get(tid, {}).get("short_name", str(tid))
-        bonus = HARMONY_BONUS_BY_STAR.get(int(star), 0)
+        bonus = calc_harmony_bonus(stars)
+        star_txt = format_harmony_stars_text(stars)
         mark = "🎯" if (active_core_id is not None and tid == int(active_core_id)) else ""
-        parts.append(f"{mark}{tname}契合{star}★(+{bonus})")
+        parts.append(f"{mark}{tname}契合{star_txt}(+{bonus})")
     return "/".join(parts)
 
 
@@ -1095,11 +1220,13 @@ def _merge_note_details(existing: dict, incoming: dict) -> dict:
     for k in mutable_keys:
         if incoming.get(k):
             merged[k] = incoming[k]
-    if incoming.get("harmony_targets"):
-        ht = dict(merged.get("harmony_targets") or {})
-        ht.update({str(tk): int(tv) for tk, tv in incoming["harmony_targets"].items() if int(tv) > 0})
+    if incoming.get("harmony_targets") or incoming.get("harmony_entries"):
+        ht, he, max_h, max_b = merge_harmony_maps(merged, incoming)
         merged["harmony_targets"] = ht
-        merged["harmony_star"] = max(ht.values()) if ht else int(merged.get("harmony_star", 0))
+        if he:
+            merged["harmony_entries"] = he
+        merged["harmony_star"] = max_h if ht else int(merged.get("harmony_star", 0))
+        merged["harmony_bonus"] = max_b if ht else int(merged.get("harmony_bonus", 0))
     for dict_key in ("stat_bonuses", "cap_bonuses"):
         if incoming.get(dict_key):
             d = dict(merged.get(dict_key) or {})
@@ -1357,15 +1484,13 @@ def _merge_note_three_layer(
             if merged.get("source") in ("visual_front", "visual_scan", ""):
                 merged["source"] = "visual_detail"
 
-        if incoming.get("harmony_targets"):
-            ht = dict(merged.get("harmony_targets") or {})
-            for tk, tv in incoming["harmony_targets"].items():
-                if int(tv) > 0:
-                    ht[str(tk)] = max(int(ht.get(str(tk), 0)), int(tv))
+        if incoming.get("harmony_targets") or incoming.get("harmony_entries"):
+            ht, he, max_h, max_b = merge_harmony_maps(merged, incoming)
             merged["harmony_targets"] = ht
-            max_h = max(ht.values()) if ht else 0
+            if he:
+                merged["harmony_entries"] = he
             merged["harmony_star"] = max_h
-            merged["harmony_bonus"] = HARMONY_BONUS_BY_STAR.get(max_h, 0)
+            merged["harmony_bonus"] = max_b
 
         for dkey in ("stat_bonuses", "cap_bonuses"):
             if incoming.get(dkey):
@@ -1795,23 +1920,26 @@ def merge_visual_note_scan(
                 return None
             actor_name = str(raw.get("actor_name") or chars_map.get(aid, {}).get("short_name") or aid)
             rank = int(raw.get("rank") or (7 if score >= 510 else (6 if score >= 340 else (5 if score >= 250 else 4))))
-            ht = {str(k): int(v) for k, v in (raw.get("harmony_targets") or {}).items() if int(v) > 0}
+            ht, he, max_h, max_b = summarize_harmony_map(normalize_harmony_entries(raw))
             sb = {str(k): int(v) for k, v in (raw.get("stat_bonuses") or {}).items() if int(v) > 0}
             cb = {str(k): int(v) for k, v in (raw.get("cap_bonuses") or {}).items() if int(v) > 0}
-            max_h = max(ht.values()) if ht else int(raw.get("harmony_star") or 0)
+            if not ht:
+                max_h = int(raw.get("harmony_star") or 0)
+                max_b = int(raw.get("harmony_bonus") or HARMONY_BONUS_BY_STAR.get(max_h, 0))
             obj = {
                 "actor_id": aid,
                 "actor_name": actor_name,
                 "rank": rank,
                 "score": score,
-                "entry_num": int(raw.get("entry_num") or (len(sb) + len(cb) + len(ht) + len(raw.get("special_entries") or []))),
+                "entry_num": int(raw.get("entry_num") or (len(sb) + len(cb) + sum(len(v) for v in he.values()) + len(raw.get("special_entries") or []))),
                 "last_seen": str(raw.get("last_seen") or now_tag),
                 "source": layer,
                 "precision_layer": layer,
                 "visual_seen_at": now_ts,
                 "harmony_targets": ht,
+                "harmony_entries": he,
                 "harmony_star": max_h,
-                "harmony_bonus": HARMONY_BONUS_BY_STAR.get(max_h, 0),
+                "harmony_bonus": max_b,
                 "stat_bonuses": sb,
                 "cap_bonuses": cb,
                 "special_entries": list(raw.get("special_entries") or []),
@@ -2937,7 +3065,7 @@ def scan_notes_from_screen(
             else:
                 rank = 4
 
-            harmony_targets = {}
+            harmony_entries: dict[str, list[int]] = {}
             stat_bonuses = {}
             cap_bonuses = {}
             skill_entries = []
@@ -2951,7 +3079,7 @@ def scan_notes_from_screen(
                     target_prefix = ename.replace("契合", "").strip()
                     tid = resolve_character_id(target_prefix, chars)
                     if tid:
-                        harmony_targets[str(tid)] = max(harmony_targets.get(str(tid), 0), estar)
+                        harmony_entries.setdefault(str(tid), []).append(estar)
                 elif "上限" in ename:
                     for sid, sname in STAT_NAMES.items():
                         if sname in ename:
@@ -2967,6 +3095,7 @@ def scan_notes_from_screen(
                     if not matched_stat:
                         skill_entries.append({"id": 0, "name": ename, "star": estar, "type": 4})
 
+            harmony_targets, clean_entries, max_h_star, max_h_bonus = summarize_harmony_map(harmony_entries)
             note_obj = {
                 "note_id": f"v_{src}_{friend or 'self'}_{aid}_{score}",
                 "actor_id": aid,
@@ -2976,8 +3105,10 @@ def scan_notes_from_screen(
                 "entry_num": len(rn.get("entries") or []),
                 "last_seen": now_tag,
                 "source": "ocr",
-                "harmony_star": max(harmony_targets.values()) if harmony_targets else 0,
+                "harmony_star": max_h_star,
+                "harmony_bonus": max_h_bonus,
                 "harmony_targets": harmony_targets,
+                "harmony_entries": clean_entries,
                 "stat_bonuses": stat_bonuses,
                 "cap_bonuses": cap_bonuses,
                 "skill_entries": skill_entries,
@@ -3074,10 +3205,12 @@ def evaluate_compatibility(core_id: int, note1: dict, note2: dict, rel_scores: d
     rel_map = rel_scores.get(int(core_id), {})
     r1 = 0 if a1 == core_id else int(rel_map.get(a1, 0))
     r2 = 0 if a2 == core_id else int(rel_map.get(a2, 0))
-    s1 = int(note1.get("harmony_targets", {}).get(str(core_id), 0))
-    s2 = int(note2.get("harmony_targets", {}).get(str(core_id), 0))
-    b1 = HARMONY_BONUS_BY_STAR.get(s1, 0)
-    b2 = HARMONY_BONUS_BY_STAR.get(s2, 0)
+    stars1 = get_note_harmony_stars(note1, core_id)
+    stars2 = get_note_harmony_stars(note2, core_id)
+    s1 = max(stars1) if stars1 else 0
+    s2 = max(stars2) if stars2 else 0
+    b1 = calc_harmony_bonus(stars1)
+    b2 = calc_harmony_bonus(stars2)
 
     relation_total = r1 + r2
     harmony_bonus = b1 + b2
@@ -3173,6 +3306,8 @@ def evaluate_compatibility(core_id: int, note1: dict, note2: dict, rel_scores: d
         "r2": r2,
         "s1": s1,
         "s2": s2,
+        "stars1": stars1,
+        "stars2": stars2,
         "b1": b1,
         "b2": b2,
         "relation_total": relation_total,
@@ -3318,12 +3453,11 @@ def recommend_notes_for_character(core_id: int, chars: dict, rules: dict, rel_sc
 
     borrow_list = list(pool.get("borrowed_notes", {}).values())
 
-    # 数学等价无损剪枝：evaluate_compatibility 对每张笔记的相性贡献仅取决于 (actor_id, harmony_star)，
+    # 数学等价无损剪枝：evaluate_compatibility 对每张笔记的相性贡献仅取决于 (actor_id, harmony_bonus)，
     # 其余质量分 (score / matched_cap / total_cap / matched_stat) 严格线性可加。
-    # 因返回 Top 4 组合，同一 (actor_id, harmony_star) 桶内仅保留单卡质量分最高的 Top 4，
+    # 因返回 Top 4 组合，同一 (actor_id, harmony_bonus) 桶内仅保留单卡质量分最高的 Top 4，
     # 在大笔记池（视觉跟拍扫入数十上百张彩/红笔记）下可将配对量降一个数量级且 Top 4 结果 100% 严格等价。
     rec_set = set(int(x) for x in (rec_stats or []))
-    core_key = str(core_id)
 
     def _prune_by_actor_star(notes: list, keep_per_bucket: int = 4) -> list:
         if len(notes) <= 12:
@@ -3331,7 +3465,7 @@ def recommend_notes_for_character(core_id: int, chars: dict, rules: dict, rel_sc
         buckets: dict[tuple[int, int], list[tuple[float, int, dict]]] = {}
         for n in notes:
             aid = int(n["actor_id"])
-            h_star = int(n.get("harmony_targets", {}).get(core_key, 0))
+            h_bonus = calc_harmony_bonus(get_note_harmony_stars(n, core_id))
             sc = int(n.get("score", 0))
             m_cap = 0
             t_cap = 0
@@ -3345,7 +3479,7 @@ def recommend_notes_for_character(core_id: int, chars: dict, rules: dict, rel_sc
                 if int(k_str) in rec_set:
                     m_stat += int(v)
             q_val = sc * 0.175 + m_cap * 0.12 + t_cap * 0.05 + m_stat * 0.10
-            buckets.setdefault((aid, h_star), []).append((q_val, sc, n))
+            buckets.setdefault((aid, h_bonus), []).append((q_val, sc, n))
         pruned: list = []
         for items in buckets.values():
             if len(items) > keep_per_bucket:
@@ -3386,8 +3520,7 @@ def recommend_notes_for_character(core_id: int, chars: dict, rules: dict, rel_sc
     for n1 in own_list:
         aid = int(n1["actor_id"])
         r1 = 0 if aid == core_id else int(rel_map.get(aid, 0))
-        s1 = int(n1.get("harmony_targets", {}).get(str(core_id), 0))
-        b1 = HARMONY_BONUS_BY_STAR.get(s1, 0)
+        b1 = calc_harmony_bonus(get_note_harmony_stars(n1, core_id))
         v = (r1 + b1) * 15 + int(n1["score"]) * 0.2
         if v > best_single_val:
             best_single_val = v
@@ -3396,8 +3529,7 @@ def recommend_notes_for_character(core_id: int, chars: dict, rules: dict, rel_sc
     scout_targets = []
     if best_single_own:
         own_aid = int(best_single_own["actor_id"])
-        s1_own = int(best_single_own.get("harmony_targets", {}).get(str(core_id), 0))
-        b1_own = HARMONY_BONUS_BY_STAR.get(s1_own, 0)
+        b1_own = calc_harmony_bonus(get_note_harmony_stars(best_single_own, core_id))
         own_contrib = (0 if own_aid == core_id else int(rel_map.get(own_aid, 0))) + b1_own
         candidates = []
         for cid, cinfo in chars.items():
@@ -3497,8 +3629,8 @@ def format_character_note_advice_terminal(adv: dict) -> str:
         lines.append("🔥 一、顶配借用方案（1自备 + 1已记录好友助战，冲高分首选）：")
         for idx, cb in enumerate(adv["borrow_combos"][:3], 1):
             n1, nb = cb["note1"], cb["note2"]
-            h1 = f"专属契合{cb['s1']}★(+{cb['b1']})" if cb.get("b1") else "专属契合+0"
-            h2 = f"专属契合{cb['s2']}★(+{cb['b2']})" if cb.get("b2") else "专属契合+0"
+            h1 = f"专属契合{format_harmony_stars_text(cb.get('stars1') or cb.get('s1'))}(+{cb['b1']})" if cb.get("b1") else "专属契合+0"
+            h2 = f"专属契合{format_harmony_stars_text(cb.get('stars2') or cb.get('s2'))}(+{cb['b2']})" if cb.get("b2") else "专属契合+0"
             hl1 = format_note_highlights(n1, rec_stats)
             hl2 = format_note_highlights(nb, rec_stats)
             mark = "👑 首选" if idx == 1 else f"#{idx} 备选"
@@ -3517,8 +3649,8 @@ def format_character_note_advice_terminal(adv: dict) -> str:
         lines.append("\n💎 二、纯自备省额度方案（2本自备笔记，不耗每日3次借用额度）：")
         for idx, cb in enumerate(adv["pure_own_combos"][:3], 1):
             n1, n2 = cb["note1"], cb["note2"]
-            h1 = f"专属契合{cb['s1']}★(+{cb['b1']})" if cb.get("b1") else "专属契合+0"
-            h2 = f"专属契合{cb['s2']}★(+{cb['b2']})" if cb.get("b2") else "专属契合+0"
+            h1 = f"专属契合{format_harmony_stars_text(cb.get('stars1') or cb.get('s1'))}(+{cb['b1']})" if cb.get("b1") else "专属契合+0"
+            h2 = f"专属契合{format_harmony_stars_text(cb.get('stars2') or cb.get('s2'))}(+{cb['b2']})" if cb.get("b2") else "专属契合+0"
             hl1 = format_note_highlights(n1, rec_stats)
             hl2 = format_note_highlights(n2, rec_stats)
             mark = "⭐ 首选" if idx == 1 else f"#{idx} 备选"
@@ -4165,6 +4297,7 @@ def compute_single_note_activation_data(
     pool: dict,
     actor_id: Optional[int] = None,
     harmony_star: int = 0,
+    harmony_stars: Optional[object] = None,
 ) -> dict:
     """
     结构化计算「单本真实笔记」或「指定角色假设笔记」的反向激活真值表（100% 经 evaluate_compatibility 验算）：
@@ -4204,10 +4337,14 @@ def compute_single_note_activation_data(
     if target_note is None and actor_id is not None and int(actor_id) in chars:
         aid = int(actor_id)
         cinfo = chars[aid]
-        h_star = max(0, min(3, int(harmony_star or 0)))
-        ht = {str(cid): h_star for cid, c in chars.items() if cid != aid and c.get("released", True)} if h_star > 0 else {}
+        stars_list = normalize_harmony_stars(harmony_stars) if harmony_stars not in (None, "", []) else normalize_harmony_stars(harmony_star)
+        h_star = max(stars_list) if stars_list else 0
+        h_bonus = calc_harmony_bonus(stars_list)
+        h_label = format_harmony_stars_text(stars_list)
+        ht = {str(cid): h_star for cid, c in chars.items() if cid != aid and c.get("released", True)} if stars_list else {}
+        he = {str(cid): list(stars_list) for cid, c in chars.items() if cid != aid and c.get("released", True)} if stars_list else {}
         target_note = {
-            "note_id": f"virtual_{aid}_{h_star}",
+            "note_id": f"virtual_{aid}_{'_'.join(str(s) for s in stars_list) or '0'}",
             "actor_id": aid,
             "actor_name": cinfo.get("short_name", str(aid)),
             "rank": 0,
@@ -4215,12 +4352,14 @@ def compute_single_note_activation_data(
             "entry_num": 0,
             "friend": "",
             "harmony_targets": ht,
+            "harmony_entries": he,
             "harmony_star": h_star,
-            "harmony_bonus": HARMONY_BONUS_BY_STAR.get(h_star, 0),
+            "harmony_stars": stars_list,
+            "harmony_bonus": h_bonus,
             "stat_bonuses": {},
             "cap_bonuses": {},
         }
-        src_tag = f"角色推演 ({h_star}★契合)" if h_star > 0 else "角色基础推演"
+        src_tag = f"角色推演 ({h_label}契合)" if stars_list else "角色基础推演"
         is_virtual = True
         is_target_own = True
 
@@ -4268,9 +4407,11 @@ def compute_single_note_activation_data(
             "compat_tier_note": ev.get("compat_tier_note", ""),
             "r1": ev["r1"],
             "s1": ev["s1"],
+            "stars1": ev.get("stars1") or [],
             "b1": ev["b1"],
             "r2": ev["r2"],
             "s2": ev["s2"],
+            "stars2": ev.get("stars2") or [],
             "b2": ev["b2"],
             "avg_note_score": ev["avg_note_score"],
             "partner": {
@@ -4321,12 +4462,14 @@ def compute_single_note_activation_data(
     static_rankings = []
     t_pos = str(chars.get(t_aid, {}).get("best_pos") or "").split()[0] if chars.get(t_aid, {}).get("best_pos") else ""
     ht_map = target_note.get("harmony_targets") or {}
+    he_map = normalize_harmony_entries(target_note)
     for cid, c in chars.items():
         if cid == t_aid or not c.get("released", True):
             continue
         rel = int(rel_scores.get(cid, {}).get(t_aid, 0))
-        h_s = int(ht_map.get(str(cid), 0))
-        h_b = HARMONY_BONUS_BY_STAR.get(h_s, 0)
+        h_stars = get_note_harmony_stars(target_note, cid)
+        h_s = max(h_stars) if h_stars else 0
+        h_b = calc_harmony_bonus(h_stars)
         c_pos = str(c.get("best_pos") or "").split()[0] if c.get("best_pos") else ""
         static_rankings.append({
             "char_id": cid,
@@ -4336,11 +4479,14 @@ def compute_single_note_activation_data(
             "owned": cid in owned_ids,
             "rel": rel,
             "harmony_star": h_s,
+            "harmony_stars": h_stars,
+            "harmony_stars_text": format_harmony_stars_text(h_stars) if h_stars else "",
             "harmony_bonus": h_b,
             "single_contrib": rel + h_b,
         })
     static_rankings.sort(key=lambda x: (-x["single_contrib"], -x["rel"], -int(x["owned"]), x["char_id"]))
 
+    v_stars = normalize_harmony_stars(target_note.get("harmony_stars") if is_virtual else [])
     return {
         "ok": True,
         "is_virtual": is_virtual,
@@ -4355,7 +4501,8 @@ def compute_single_note_activation_data(
             "score": int(target_note.get("score") or 0),
             "friend": target_note.get("friend", ""),
             "harmony_targets": ht_map,
-            "harmony_str": format_harmony_targets(target_note, chars) if not is_virtual else (f"假设全角色 {target_note.get('harmony_star', 0)}★(+{target_note.get('harmony_bonus', 0)})" if target_note.get("harmony_star") else "0★ 基础关系分"),
+            "harmony_entries": he_map,
+            "harmony_str": format_harmony_targets(target_note, chars) if not is_virtual else (f"假设全角色 {format_harmony_stars_text(v_stars)}(+{calc_harmony_bonus(v_stars)})" if v_stars else "0★ 基础关系分"),
             "highlights": format_note_highlights(target_note) if not is_virtual else "虚拟角色单卡推演",
         },
         "own_activations": [_fmt_act(cid, ev) for _, _, cid, ev in own_activations[:20]],

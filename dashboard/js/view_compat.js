@@ -37,9 +37,48 @@ export function getRelScore(coreId, partnerId) {
   return Number(row[String(partnerId)] || 0);
 }
 
-export function getHarmonyBonus(star) {
+export function normalizeHarmonyStars(raw, maxLen = 6) {
+  if (raw === null || raw === undefined || raw === "") return [];
+  const arr = [];
+  if (Array.isArray(raw)) {
+    for (const v of raw) {
+      const s = Number(v);
+      if (Number.isInteger(s) && s >= 1 && s <= 3) arr.push(s);
+    }
+  } else if (typeof raw === "number") {
+    if (Number.isInteger(raw) && raw >= 1 && raw <= 3) arr.push(raw);
+  } else if (typeof raw === "string") {
+    for (const tok of raw.split(/[,+/\s]+/)) {
+      const s = Number(tok);
+      if (Number.isInteger(s) && s >= 1 && s <= 3) arr.push(s);
+    }
+  }
+  arr.sort((a, b) => b - a);
+  return arr.slice(0, maxLen);
+}
+
+export function getNoteHarmonyStars(note, coreId) {
+  if (!note || !coreId) return [];
+  const key = String(coreId);
+  const he = note.harmony_entries;
+  if (he && Object.prototype.hasOwnProperty.call(he, key)) {
+    const stars = normalizeHarmonyStars(he[key], 10);
+    if (stars.length) return stars;
+  }
+  const ht = note.harmony_targets || {};
+  return normalizeHarmonyStars(ht[key], 10);
+}
+
+export function formatHarmonyStars(raw) {
+  const stars = normalizeHarmonyStars(raw, 10);
+  if (!stars.length) return "0★";
+  return stars.map((s) => `${s}★`).join("+");
+}
+
+export function getHarmonyBonus(starOrStars) {
   const map = (state.compat && state.compat.rules && state.compat.rules.harmony_bonus_by_star) || HARMONY_BONUS_DEFAULT;
-  return Number(map[String(star)] ?? HARMONY_BONUS_DEFAULT[Number(star)] ?? 0);
+  const stars = normalizeHarmonyStars(starOrStars, 10);
+  return stars.reduce((acc, s) => acc + Number(map[String(s)] ?? HARMONY_BONUS_DEFAULT[s] ?? 0), 0);
 }
 
 export function charSearchHaystack(c) {
@@ -74,20 +113,28 @@ export function relBadgeClass(rel) {
 
 export function getSlotContribution(coreId, slot) {
   if (!slot || !slot.actorId) {
-    return { rel: 0, star: 0, bonus: 0, total: 0, isSameAsCore: false };
+    return { rel: 0, star: 0, stars: [], starsText: "0★", bonus: 0, total: 0, isSameAsCore: false };
   }
   const aid = Number(slot.actorId);
   const isSame = Number(coreId) === aid;
   const rel = isSame ? 0 : getRelScore(coreId, aid);
-  let star = 0;
+  let stars = [];
   if (slot.mode === "note" && slot.note) {
-    const ht = slot.note.harmony_targets || {};
-    star = Number(ht[String(coreId)] || 0);
+    stars = getNoteHarmonyStars(slot.note, coreId);
   } else {
-    star = Number(slot.star || 0);
+    stars = Array.isArray(slot.stars) ? normalizeHarmonyStars(slot.stars) : normalizeHarmonyStars(slot.star);
   }
-  const bonus = getHarmonyBonus(star);
-  return { rel, star, bonus, total: rel + bonus, isSameAsCore: isSame };
+  const star = stars.length ? Math.max(...stars) : 0;
+  const bonus = getHarmonyBonus(stars);
+  return {
+    rel,
+    star,
+    stars,
+    starsText: formatHarmonyStars(stars),
+    bonus,
+    total: rel + bonus,
+    isSameAsCore: isSame,
+  };
 }
 
 export function evaluateCompatNumbers(totalCompat) {
@@ -154,15 +201,18 @@ export function makeNoteSlot(noteObj) {
     actorId: Number(noteObj.actor_id),
     mode: "note",
     star: 0,
+    stars: [],
     note: noteObj,
   };
 }
 
-export function makeSimSlot(actorId, star) {
+export function makeSimSlot(actorId, starOrStars) {
+  const stars = normalizeHarmonyStars(starOrStars);
   return {
     actorId: Number(actorId),
     mode: "sim",
-    star: Number(star || 0),
+    star: stars.length ? Math.max(...stars) : 0,
+    stars,
     note: null,
   };
 }
@@ -448,25 +498,35 @@ export function renderCompatSandbox() {
       : '<span class="badge">自由模拟</span>';
     const scoreTag = isNote ? noteTierBadgeHtml(n.rank, n.score) : "";
 
+    const simStars = isNote ? [] : normalizeHarmonyStars(Array.isArray(slot.stars) ? slot.stars : slot.star);
+    const simBonus = getHarmonyBonus(simStars);
+    const simAtLimit = simStars.length >= 6;
     const footerHtml = isNote
       ? `
         <div class="slot-footer">
           <span style="font-size:11.5px;color:${contrib.bonus > 0 ? "var(--gold-text)" : "var(--text-dim)"}">
-            ${contrib.bonus > 0 ? `★ 命中主力契合 ${contrib.star}★ (+${contrib.bonus})` : "对当前主力无专属契合词条"}
+            ${contrib.bonus > 0 ? `★ 命中主力契合 ${esc(contrib.starsText)} (+${contrib.bonus})` : "对当前主力无专属契合词条"}
           </span>
           <div style="display:flex;gap:4px">
-            <button class="mini-btn" type="button" data-slot-tosim="${which}" title="切换为自由调节星级模拟">切模拟</button>
+            <button class="mini-btn" type="button" data-slot-tosim="${which}" title="切换为自由叠加多条契合模拟">切模拟</button>
             <button class="mini-btn" type="button" data-slot-clear="${which}" title="清空该槽位">×</button>
           </div>
         </div>
       `
       : `
-        <div class="slot-footer">
-          <div class="star-pills">
-            ${[0, 1, 2, 3].map((st) => {
-              const b = getHarmonyBonus(st);
-              return `<button type="button" class="star-pill ${Number(slot.star) === st ? "active" : ""}" data-slot-star="${which}:${st}">${st === 0 ? "0★" : `${st}★+${b}`}</button>`;
-            }).join("")}
+        <div class="slot-footer slot-footer-multi">
+          <div class="harmony-multi-ctrl">
+            <div class="star-pills">
+              ${[1, 2, 3].map((st) => {
+                const b = getHarmonyBonus(st);
+                return `<button type="button" class="star-pill star-pill-add" data-slot-add-star="${which}:${st}" ${simAtLimit ? "disabled" : ""} title="叠加一条 ${st}★ 专属契合 (+${b})">+${st}★</button>`;
+              }).join("")}
+            </div>
+            <div class="harmony-chip-bar">
+              ${simStars.length
+                ? `${simStars.map((st, idx) => `<button type="button" class="harmony-chip" data-slot-rm-star="${which}:${idx}" title="点击移除该条 ${st}★ 契合">${st}★<span>×</span></button>`).join("")}<span class="harmony-chip-sum">+${simBonus}</span>${simStars.length >= 2 ? `<button type="button" class="mini-btn harmony-clear-btn" data-slot-clear-stars="${which}" title="清空全部契合词条">清空</button>` : ""}`
+                : '<span class="harmony-chip-empty">0★（可多次点左侧叠加）</span>'}
+            </div>
           </div>
           <button class="mini-btn" type="button" data-slot-clear="${which}" title="清空该槽位">×</button>
         </div>
@@ -547,8 +607,8 @@ export function renderCompatSandbox() {
 
   const curSig = {
     core: core ? Number(core.id) : 0,
-    A: slotA ? `${slotA.mode}:${slotA.actorId}:${slotA.note ? slotA.note.note_id : ""}:${slotA.star || 0}` : "",
-    B: slotB ? `${slotB.mode}:${slotB.actorId}:${slotB.note ? slotB.note.note_id : ""}:${slotB.star || 0}` : "",
+    A: slotA ? `${slotA.mode}:${slotA.actorId}:${slotA.note ? slotA.note.note_id : ""}:${(slotA.stars || []).join(",") || slotA.star || 0}` : "",
+    B: slotB ? `${slotB.mode}:${slotB.actorId}:${slotB.note ? slotB.note.note_id : ""}:${(slotB.stars || []).join(",") || slotB.star || 0}` : "",
   };
   if (_prevSandboxSig) {
     for (const k of ["core", "A", "B"]) {
@@ -595,13 +655,47 @@ export function renderCompatSandbox() {
     });
   });
 
-  $("compat-sandbox-slots").querySelectorAll("[data-slot-star]").forEach((btn) => {
+  $("compat-sandbox-slots").querySelectorAll("[data-slot-add-star]").forEach((btn) => {
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
-      const [which, stStr] = btn.dataset.slotStar.split(":");
+      const [which, stStr] = btn.dataset.slotAddStar.split(":");
       const st = Number(stStr);
-      if (which === "A" && state.compatSlotA) state.compatSlotA.star = st;
-      if (which === "B" && state.compatSlotB) state.compatSlotB.star = st;
+      const sl = which === "A" ? state.compatSlotA : state.compatSlotB;
+      if (!sl || !(st >= 1 && st <= 3)) return;
+      const cur = normalizeHarmonyStars(Array.isArray(sl.stars) ? sl.stars : sl.star);
+      if (cur.length >= 6) return;
+      const next = normalizeHarmonyStars([...cur, st]);
+      sl.stars = next;
+      sl.star = next.length ? Math.max(...next) : 0;
+      renderCompatView();
+    });
+  });
+
+  $("compat-sandbox-slots").querySelectorAll("[data-slot-rm-star]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const [which, idxStr] = btn.dataset.slotRmStar.split(":");
+      const idx = Number(idxStr);
+      const sl = which === "A" ? state.compatSlotA : state.compatSlotB;
+      if (!sl) return;
+      const cur = normalizeHarmonyStars(Array.isArray(sl.stars) ? sl.stars : sl.star);
+      if (idx >= 0 && idx < cur.length) {
+        cur.splice(idx, 1);
+        sl.stars = cur;
+        sl.star = cur.length ? Math.max(...cur) : 0;
+        renderCompatView();
+      }
+    });
+  });
+
+  $("compat-sandbox-slots").querySelectorAll("[data-slot-clear-stars]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const which = btn.dataset.slotClearStars;
+      const sl = which === "A" ? state.compatSlotA : state.compatSlotB;
+      if (!sl) return;
+      sl.stars = [];
+      sl.star = 0;
       renderCompatView();
     });
   });
@@ -612,8 +706,8 @@ export function renderCompatSandbox() {
       const which = btn.dataset.slotTosim;
       const sl = which === "A" ? state.compatSlotA : state.compatSlotB;
       if (sl) {
-        const curStar = getSlotContribution(state.compatCoreId, sl).star;
-        const next = makeSimSlot(sl.actorId, curStar);
+        const curStars = getSlotContribution(state.compatCoreId, sl).stars;
+        const next = makeSimSlot(sl.actorId, curStars);
         if (which === "A") state.compatSlotA = next;
         else state.compatSlotB = next;
         renderCompatView();
@@ -903,10 +997,10 @@ export function computeReverseActivationOffline() {
   const ch = getCompatChar(aid);
   if (!ch) return null;
 
-  const hStar = Number(state.compatRevStar || 0);
-  const htMap = realNote ? (realNote.harmony_targets || {}) : {};
+  const revStars = normalizeHarmonyStars(Array.isArray(state.compatRevStars) && state.compatRevStars.length ? state.compatRevStars : state.compatRevStar);
+  const hStar = revStars.length ? Math.max(...revStars) : 0;
   const targetNote = realNote || {
-    note_id: `virtual_${aid}_${hStar}`,
+    note_id: `virtual_${aid}_${revStars.join("_") || "0"}`,
     actor_id: aid,
     actor_name: ch.short_name,
     pos: ch.pos,
@@ -915,7 +1009,8 @@ export function computeReverseActivationOffline() {
     score: 0,
     friend: "",
     harmony_targets: {},
-    harmony_str: hStar > 0 ? `假设全角色 ${hStar}★(+${getHarmonyBonus(hStar)})` : "0★ 基础关系分",
+    harmony_entries: {},
+    harmony_str: revStars.length ? `假设全角色 ${formatHarmonyStars(revStars)}(+${getHarmonyBonus(revStars)})` : "0★ 基础关系分",
     highlights: "离线虚拟角色单卡推演",
   };
 
@@ -931,11 +1026,13 @@ export function computeReverseActivationOffline() {
       for (const p of partners) {
         if (Number(p.actor_id) === Number(c.id)) continue;
         const r1 = getRelScore(c.id, aid);
-        const s1 = realNote ? Number(htMap[String(c.id)] || 0) : hStar;
-        const b1 = getHarmonyBonus(s1);
+        const stars1 = realNote ? getNoteHarmonyStars(realNote, c.id) : revStars;
+        const s1 = stars1.length ? Math.max(...stars1) : 0;
+        const b1 = getHarmonyBonus(stars1);
         const r2 = getRelScore(c.id, p.actor_id);
-        const s2 = Number((p.harmony_targets || {})[String(c.id)] || 0);
-        const b2 = getHarmonyBonus(s2);
+        const stars2 = getNoteHarmonyStars(p, c.id);
+        const s2 = stars2.length ? Math.max(...stars2) : 0;
+        const b2 = getHarmonyBonus(stars2);
         const tot = r1 + b1 + r2 + b2;
         const avgSc = (Number(targetNote.score || 0) + Number(p.score || 0)) / 2;
         if (!best || tot > best.total_compat || (tot === best.total_compat && avgSc > best.avg_note_score)) {
@@ -953,7 +1050,7 @@ export function computeReverseActivationOffline() {
             trig_min: ev.trigMin,
             trig_max: ev.trigMax,
             expected_triggers: ev.expected,
-            r1, s1, b1, r2, s2, b2,
+            r1, s1, stars1, b1, r2, s2, stars2, b2,
             avg_note_score: Number(avgSc.toFixed(1)),
             partner: p,
           };
@@ -968,8 +1065,9 @@ export function computeReverseActivationOffline() {
     .filter((c) => Number(c.id) !== aid)
     .map((c) => {
       const rel = getRelScore(c.id, aid);
-      const hs = realNote ? Number(htMap[String(c.id)] || 0) : hStar;
-      const hb = getHarmonyBonus(hs);
+      const hStars = realNote ? getNoteHarmonyStars(realNote, c.id) : revStars;
+      const hs = hStars.length ? Math.max(...hStars) : 0;
+      const hb = getHarmonyBonus(hStars);
       return {
         char_id: c.id,
         char_name: c.short_name,
@@ -979,6 +1077,8 @@ export function computeReverseActivationOffline() {
         owned: c.owned,
         rel,
         harmony_star: hs,
+        harmony_stars: hStars,
+        harmony_stars_text: hStars.length ? formatHarmonyStars(hStars) : "",
         harmony_bonus: hb,
         single_contrib: rel + hb,
       };
@@ -988,7 +1088,7 @@ export function computeReverseActivationOffline() {
   return {
     ok: true,
     is_virtual: !realNote,
-    source_tag: realNote ? (realNote.friend ? `借:${realNote.friend}` : "自备") : (hStar ? `角色推演 (${hStar}★)` : "角色基础推演"),
+    source_tag: realNote ? (realNote.friend ? `借:${realNote.friend}` : "自备") : (revStars.length ? `角色推演 (${formatHarmonyStars(revStars)})` : "角色基础推演"),
     is_target_own: isTargetOwn,
     target_note: targetNote,
     own_activations: calcList(ownPartners, 26),
@@ -1011,8 +1111,10 @@ export async function loadCompatReverseData() {
     if (state.compatRevType === "note" && state.compatRevNoteId) {
       qs.set("note_id", state.compatRevNoteId);
     } else {
+      const revStars = normalizeHarmonyStars(Array.isArray(state.compatRevStars) && state.compatRevStars.length ? state.compatRevStars : state.compatRevStar);
       qs.set("actor_id", String(state.compatRevActorId));
-      qs.set("harmony_star", String(state.compatRevStar));
+      qs.set("harmony_star", String(revStars.length ? Math.max(...revStars) : 0));
+      if (revStars.length) qs.set("harmony_stars", revStars.join(","));
     }
     state.compatRevData = await apiGet("/api/compatibility/note_activation?" + qs.toString());
   } catch (_) {
@@ -1054,10 +1156,20 @@ export function renderCompatReverse() {
   const d = state.compatRevData;
   const tn = d && d.target_note ? d.target_note : null;
 
+  const curRevStars = normalizeHarmonyStars(Array.isArray(state.compatRevStars) && state.compatRevStars.length ? state.compatRevStars : state.compatRevStar);
+  const curRevBonus = getHarmonyBonus(curRevStars);
+  const revAtLimit = curRevStars.length >= 6;
   const starBarHtml = (state.compatRevType === "actor")
     ? `
-      <div class="star-pills">
-        ${[0, 1, 2, 3].map((st) => `<button type="button" class="star-pill ${state.compatRevStar === st ? "active" : ""}" data-rev-star="${st}">${st === 0 ? "0★基础" : `假设${st}★+${getHarmonyBonus(st)}`}</button>`).join("")}
+      <div class="harmony-multi-ctrl is-reverse">
+        <div class="star-pills">
+          ${[1, 2, 3].map((st) => `<button type="button" class="star-pill star-pill-add" data-rev-add-star="${st}" ${revAtLimit ? "disabled" : ""} title="假设叠加一条 ${st}★ 专属契合 (+${getHarmonyBonus(st)})">+${st}★</button>`).join("")}
+        </div>
+        <div class="harmony-chip-bar">
+          ${curRevStars.length
+            ? `${curRevStars.map((st, idx) => `<button type="button" class="harmony-chip" data-rev-rm-star="${idx}" title="点击移除该条 ${st}★ 契合">${st}★<span>×</span></button>`).join("")}<span class="harmony-chip-sum">+${curRevBonus}</span>${curRevStars.length >= 2 ? '<button type="button" class="mini-btn harmony-clear-btn" data-rev-clear-stars="1" title="清空假设契合">清空</button>' : ""}`
+            : '<span class="harmony-chip-empty">0★基础（点左侧叠加）</span>'}
+        </div>
       </div>
     `
     : "";
@@ -1183,7 +1295,7 @@ export function renderCompatReverse() {
           <div class="partner-card-foot">
             <div class="partner-badges">
               ${s.same_pos ? '<span class="badge badge-blue">同位刷彩</span>' : ""}
-              ${s.harmony_bonus ? `<span class="badge badge-gold">${s.harmony_star}★契合</span>` : ""}
+              ${s.harmony_bonus ? `<span class="badge badge-gold">${esc(s.harmony_stars_text || `${s.harmony_star}★`)}契合</span>` : ""}
             </div>
             <span style="font-size:11px;color:var(--accent)">进试算 →</span>
           </div>
@@ -1252,9 +1364,37 @@ export function bindReverseControls(host) {
     });
   });
 
-  host.querySelectorAll("[data-rev-star]").forEach((btn) => {
+  host.querySelectorAll("[data-rev-add-star]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      state.compatRevStar = Number(btn.dataset.revStar);
+      const st = Number(btn.dataset.revAddStar);
+      const cur = normalizeHarmonyStars(Array.isArray(state.compatRevStars) && state.compatRevStars.length ? state.compatRevStars : state.compatRevStar);
+      if (!(st >= 1 && st <= 3) || cur.length >= 6) return;
+      const next = normalizeHarmonyStars([...cur, st]);
+      state.compatRevStars = next;
+      state.compatRevStar = next.length ? Math.max(...next) : 0;
+      state.compatRevData = null;
+      loadCompatReverseData();
+    });
+  });
+
+  host.querySelectorAll("[data-rev-rm-star]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.dataset.revRmStar);
+      const cur = normalizeHarmonyStars(Array.isArray(state.compatRevStars) && state.compatRevStars.length ? state.compatRevStars : state.compatRevStar);
+      if (idx >= 0 && idx < cur.length) {
+        cur.splice(idx, 1);
+        state.compatRevStars = cur;
+        state.compatRevStar = cur.length ? Math.max(...cur) : 0;
+        state.compatRevData = null;
+        loadCompatReverseData();
+      }
+    });
+  });
+
+  host.querySelectorAll("[data-rev-clear-stars]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.compatRevStars = [];
+      state.compatRevStar = 0;
       state.compatRevData = null;
       loadCompatReverseData();
     });
@@ -1281,7 +1421,8 @@ export function bindReverseControls(host) {
       const pnid = btn.dataset.pnid;
       const paid = Number(btn.dataset.paid);
       const curNote = state.compatRevType === "note" ? findCompatNoteById(state.compatRevNoteId) : null;
-      const slotA = curNote ? makeNoteSlot(curNote) : makeSimSlot(state.compatRevActorId, state.compatRevStar);
+      const revStars = normalizeHarmonyStars(Array.isArray(state.compatRevStars) && state.compatRevStars.length ? state.compatRevStars : state.compatRevStar);
+      const slotA = curNote ? makeNoteSlot(curNote) : makeSimSlot(state.compatRevActorId, revStars);
       const pNote = findCompatNoteById(pnid);
       const slotB = pNote ? makeNoteSlot(pNote) : makeSimSlot(paid, 0);
       state.compatCoreId = coreId;
@@ -1298,9 +1439,10 @@ export function bindReverseControls(host) {
     card.addEventListener("click", () => {
       const coreId = Number(card.dataset.revSetcore);
       const curNote = state.compatRevType === "note" ? findCompatNoteById(state.compatRevNoteId) : null;
+      const revStars = normalizeHarmonyStars(Array.isArray(state.compatRevStars) && state.compatRevStars.length ? state.compatRevStars : state.compatRevStar);
       state.compatCoreId = coreId;
       state.compatCoreManual = true;
-      state.compatSlotA = curNote ? makeNoteSlot(curNote) : makeSimSlot(state.compatRevActorId, state.compatRevStar);
+      state.compatSlotA = curNote ? makeNoteSlot(curNote) : makeSimSlot(state.compatRevActorId, revStars);
       state.compatSlotB = null;
       state.compatSubMode = "forward";
       renderCompatView();
@@ -1601,14 +1743,17 @@ export function getPickerFilteredItems() {
   let list = srcNotes.map((n) => {
     const ch = getCompatChar(n.actor_id);
     const rel = coreId ? getRelScore(coreId, n.actor_id) : 0;
-    const hStar = coreId ? Number((n.harmony_targets || {})[String(coreId)] || 0) : 0;
-    const hBonus = getHarmonyBonus(hStar);
+    const hStars = coreId ? getNoteHarmonyStars(n, coreId) : [];
+    const hStar = hStars.length ? Math.max(...hStars) : 0;
+    const hBonus = getHarmonyBonus(hStars);
     return {
       type: "note",
       note: n,
       char: ch,
       rel,
       hStar,
+      hStars,
+      hStarsText: hStars.length ? formatHarmonyStars(hStars) : "",
       hBonus,
       totalContrib: rel + hBonus,
     };
@@ -1708,7 +1853,7 @@ export function renderQuickPicker() {
                     <span class="badge">${esc(n.pos)}</span>
                     ${noteTierBadgeHtml(n.rank, n.score, "分")}
                     ${n.friend ? `<span class="badge badge-gold">借:${esc(n.friend)}</span>` : ""}
-                    ${it.hBonus > 0 ? `<span class="badge badge-green">★契合${it.hStar}★(+${it.hBonus})</span>` : ""}
+                    ${it.hBonus > 0 ? `<span class="badge badge-green">★契合${esc(it.hStarsText || `${it.hStar}★`)}(+${it.hBonus})</span>` : ""}
                   </div>
                   <div class="panel-sub" style="margin-top:2px">${esc(n.highlights || "—")}${n.harmony_str ? ` · ${esc(n.harmony_str)}` : ""}</div>
                 </div>

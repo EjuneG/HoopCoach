@@ -1,6 +1,12 @@
 import { POS_ORDER, POS_LABEL, state, hooks } from "./state.js";
 import { $, esc, avatarHtml, equipIcoHtml, formatEquipTier, noteTierName, noteTierBadgeHtml, noteTierTextColor, showNoteUndoToast } from "./utils.js";
 import { loadCoreData } from "./api.js";
+import {
+  getPendingRainbowNote,
+  getPendingCharRainbow,
+  consumePendingKeys,
+  flashHoloElement,
+} from "./celebrations.js";
 
 export function renderEquipLiveScanBarHtml(d) {
   if (!d || state.equipLiveScan.dismissed) return "";
@@ -344,11 +350,16 @@ export function renderBoxSubTab() {
         <div class="gap-pos-group">
           <div class="gap-pos-label">${POS_LABEL[pos]}（${hasOwnedAny ? `${items.filter((x) => x.has_rainbow_note).length}/${items.length} 有彩笔记` : `共 ${items.length} 人`}）</div>
           <div class="gap-grid">
-            ${items.map((c) => `
-              <div class="gap-card ${c.has_rainbow_note ? "has-rainbow" : c.own_note_count ? "" : "no-note"} ${Number(c.id) === Number(state.plannerCharId) ? "is-active" : ""}" data-cid="${c.id}">
+            ${items.map((c) => {
+              const hasNewRain = Boolean(c.has_rainbow_note && getPendingCharRainbow(c.id));
+              return `
+              <div class="gap-card ${c.has_rainbow_note ? "has-rainbow" : c.own_note_count ? "" : "no-note"} ${Number(c.id) === Number(state.plannerCharId) ? "is-active" : ""} ${hasNewRain ? "has-cel-pending" : ""}" data-cid="${c.id}">
                 ${avatarHtml(c.head, c.short_name)}
                 <div style="min-width:0;flex:1">
-                  <div style="font-weight:600;font-size:13px">${esc(c.short_name)}</div>
+                  <div style="font-weight:600;font-size:13px;display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+                    <span>${esc(c.short_name)}</span>
+                    ${hasNewRain ? '<span class="cel-new-pill cel-new-pill-rainbow">✦ 新彩</span>' : ""}
+                  </div>
                   <div style="font-size:11px;color:var(--text-muted)">
                     ${c.has_rainbow_note ? `<span style="color:${noteTierTextColor(7)};font-weight:700">彩 ${c.best_own_note_score}</span>` :
                       c.best_own_note_rank ? `<span style="color:${noteTierTextColor(c.best_own_note_rank)};font-weight:600">${esc(noteTierName(c.best_own_note_rank))} ${c.best_own_note_score}</span>` : "点击查通用配装"}
@@ -356,7 +367,8 @@ export function renderBoxSubTab() {
                   <div style="font-size:11px;color:var(--text-dim)">最高分 ${c.best_rank || "—"}</div>
                 </div>
               </div>
-            `).join("")}
+            `;
+            }).join("")}
           </div>
         </div>
       `;
@@ -365,6 +377,14 @@ export function renderBoxSubTab() {
     host.querySelectorAll(".gap-card[data-cid]").forEach((el) => {
       el.addEventListener("click", () => {
         const cid = Number(el.dataset.cid);
+        if (el.classList.contains("has-rainbow")) {
+          const wasNew = Boolean(getPendingCharRainbow(cid));
+          if (wasNew) {
+            el.classList.remove("has-cel-pending");
+            el.querySelectorAll(".cel-new-pill").forEach((n) => n.remove());
+          }
+          flashHoloElement(el, wasNew);
+        }
         if (cid) hooks.openPlannerForChar?.(cid, { manual: true, scrollTop: true });
       });
     });
@@ -603,10 +623,13 @@ export function renderBoxSubTab() {
             <tr><th>球员</th><th>品质</th><th>总分</th>${tab === "bor_notes" ? "<th>好友</th>" : ""}<th>词条亮点</th><th>来源</th><th>操作</th></tr>
           </thead>
           <tbody>
-            ${filtered.slice(0, 60).map((n) => `
-              <tr>
-                <td style="display:flex;align-items:center;gap:8px">${avatarHtml(n.head, n.actor_name, "avatar-sm")}<strong>${esc(n.actor_name)}</strong> <span style="color:var(--text-dim)">${esc(n.pos)}</span></td>
-                <td>${noteTierBadgeHtml(n.rank) || '<span class="badge badge-muted">—</span>'}</td>
+            ${filtered.slice(0, 60).map((n) => {
+              const isRainbow = Number(n.rank || 0) >= 7;
+              const isNewRain = tab === "own_notes" && isRainbow && Boolean(getPendingRainbowNote(n.note_id));
+              return `
+              <tr class="${isRainbow ? "note-row-rainbow" : ""} ${isNewRain ? "has-cel-pending" : ""}" data-note-id="${esc(n.note_id)}" data-aid="${Number(n.actor_id || 0)}">
+                <td style="display:flex;align-items:center;gap:8px">${avatarHtml(n.head, n.actor_name, "avatar-sm")}<strong>${esc(n.actor_name)}</strong> <span style="color:var(--text-dim)">${esc(n.pos)}</span>${isNewRain ? '<span class="cel-new-pill cel-new-pill-rainbow">✦ 新彩</span>' : ""}</td>
+                <td class="${isRainbow ? "note-tier-holo-cell" : ""}">${noteTierBadgeHtml(n.rank) || '<span class="badge badge-muted">—</span>'}</td>
                 <td style="font-weight:700">${n.score}</td>
                 ${tab === "bor_notes" ? `<td>${formatBorrowFriendCell(n)}</td>` : ""}
                 <td style="color:var(--text-muted);font-size:12px">${esc(n.highlights || "—")}</td>
@@ -618,12 +641,40 @@ export function renderBoxSubTab() {
                   </span>
                 </td>
               </tr>
-            `).join("")}
+            `;
+            }).join("")}
           </tbody>
         </table>
       </div>
     `;
     bindNoteToolbar();
+    // 7 阶彩笔记实体闪卡虹光：新入库首次查看自动闪光+彩星，平时点彩徽章也可轻闪回味
+    host.querySelectorAll("tr.note-row-rainbow").forEach((tr) => {
+      const nid = tr.dataset.noteId || "";
+      const aid = Number(tr.dataset.aid || 0);
+      const triggerNewNoteCelebrate = () => {
+        if (!nid || !getPendingRainbowNote(nid)) return;
+        const keys = [`note:${nid}`];
+        if (aid) keys.push(`char_rainbow:${aid}`);
+        consumePendingKeys(keys);
+        tr.classList.remove("has-cel-pending");
+        tr.querySelectorAll(".cel-new-pill").forEach((n) => n.remove());
+        flashHoloElement(tr, true);
+      };
+      if (tr.classList.contains("has-cel-pending")) {
+        tr.addEventListener("mouseenter", triggerNewNoteCelebrate, { once: true });
+        tr.addEventListener("click", triggerNewNoteCelebrate, { once: true });
+      }
+      const badge = tr.querySelector(".note-tier-holo-cell .badge-note-rainbow");
+      if (badge) {
+        badge.style.cursor = "pointer";
+        badge.title = "7 阶彩笔记（点击闪卡回味）";
+        badge.addEventListener("click", (e) => {
+          e.stopPropagation();
+          flashHoloElement(tr, true);
+        });
+      }
+    });
     host.querySelectorAll(".btn-note-rev").forEach((btn) => {
       btn.addEventListener("click", () => {
         hooks.openCompatReverseForNote?.(btn.dataset.nid, Number(btn.dataset.aid));
@@ -906,7 +957,7 @@ export function renderBoxSubTab() {
                   ${e.needs_verify ? `<span class="badge" style="opacity:.82" title="${esc(e.verify_hint || "部分字段待实机详情截图核验")}">待核验</span>` : ""}
                   ${e.manual_override ? '<span class="badge badge-purple">手动纠偏</span>' : ""}
                 </div>
-                <div class="equip-row-sub">${e.skill_name ? `${esc(e.skill_name)}：${esc(e.skill_summary)}` : "已同步至个人器材池"}</div>
+                ${e.skill_name ? `<div class="equip-row-sub">${esc(e.skill_name)}：${esc(e.skill_summary)}</div>` : ""}
               </div>
               ${opsHtml}
             </div>

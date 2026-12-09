@@ -1,7 +1,22 @@
 import { state, hooks } from "./state.js";
-import { $, esc, setConnBadge, renderMarkdown, syncSlidingPill, syncAllSliders, triggerTempClass } from "./utils.js";
+import { $, esc, setConnBadge, renderMarkdown, syncSlidingPill, syncAllSliders, triggerTempClass, showNoteUndoToast } from "./utils.js";
 import { loadCoreData } from "./api.js";
-import { renderOverview, renderTrendChart, renderCloudSyncPanel } from "./view_overview.js";
+import {
+  isCelebrationEnabled,
+  setCelebrationEnabled,
+  burstCelebration,
+  bindBrandBallEasterEgg,
+  exposeCelebrationHelpers,
+} from "./celebrations.js";
+import {
+  renderOverview,
+  renderTrendChart,
+  renderCloudSyncPanel,
+  pollRosterLiveScan,
+  stopRosterPollTimer,
+  startRosterPollTimer,
+  refreshRosterSummarySilently,
+} from "./view_overview.js";
 import { renderRunsList, selectRun, renderRunCompare } from "./view_runs.js";
 import {
   initBoxControls,
@@ -61,6 +76,14 @@ function switchView(viewName) {
   });
   syncSlidingPill(document.querySelector(".main-nav"), ".nav-btn.active");
   requestAnimationFrame(() => syncAllSliders(true));
+  if (viewName === "overview") {
+    if (state.online && state.rosterLiveScan && state.rosterLiveScan.active && !state.rosterLiveScan.timer) {
+      pollRosterLiveScan();
+      startRosterPollTimer();
+    } else if (state.online) {
+      refreshRosterSummarySilently();
+    }
+  }
   if (viewName === "runs" && !state.selectedRunId && state.overview && state.overview.runs.length) {
     const latest = state.overview.runs[state.overview.runs.length - 1];
     selectRun(latest.run_id);
@@ -186,6 +209,51 @@ function renderPlansView() {
 const ICON_SUN_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>';
 const ICON_MOON_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
 
+function syncCelebrationSettingControl(enabled) {
+  const chk = $("setting-celebration-enabled");
+  if (chk) chk.checked = Boolean(enabled);
+}
+
+function openSettingsDrawer() {
+  const backdrop = $("settings-drawer-backdrop");
+  const btn = $("btn-settings");
+  if (!backdrop) return;
+  if (state.liveDrawerOpen) {
+    closeLiveDrawer();
+  }
+  state.settingsDrawerOpen = true;
+  backdrop.classList.remove("hidden");
+  backdrop.setAttribute("aria-hidden", "false");
+  requestAnimationFrame(() => {
+    backdrop.classList.add("open");
+  });
+  if (btn) {
+    btn.setAttribute("aria-expanded", "true");
+    btn.classList.add("is-open");
+  }
+}
+
+function closeSettingsDrawer() {
+  const backdrop = $("settings-drawer-backdrop");
+  const btn = $("btn-settings");
+  state.settingsDrawerOpen = false;
+  if (btn) {
+    btn.setAttribute("aria-expanded", "false");
+    btn.classList.remove("is-open");
+  }
+  if (!backdrop) return;
+  backdrop.classList.remove("open");
+  backdrop.setAttribute("aria-hidden", "true");
+  setTimeout(() => {
+    if (!state.settingsDrawerOpen) backdrop.classList.add("hidden");
+  }, 200);
+}
+
+function toggleSettingsDrawer() {
+  if (state.settingsDrawerOpen) closeSettingsDrawer();
+  else openSettingsDrawer();
+}
+
 function updateThemeButton(theme) {
   const btn = $("btn-theme");
   if (!btn) return;
@@ -199,6 +267,27 @@ function bindEvents() {
   document.querySelectorAll(".nav-btn").forEach((btn) => {
     btn.addEventListener("click", () => switchView(btn.dataset.view));
   });
+
+  const celChk = $("setting-celebration-enabled");
+  if (celChk) {
+    celChk.addEventListener("change", () => {
+      const next = setCelebrationEnabled(celChk.checked);
+      syncCelebrationSettingControl(next);
+      showNoteUndoToast(next ? "已开启突破纪念彩蛋动效" : "已静默纪念彩蛋动效（保留静态纪念章）");
+    });
+  }
+  const celTestBtn = $("btn-setting-cel-test");
+  if (celTestBtn) {
+    celTestBtn.addEventListener("click", () => {
+      if (!isCelebrationEnabled()) {
+        showNoteUndoToast("当前已关闭动效，打开下方开关即可试放彩带");
+        return;
+      }
+      burstCelebration(celTestBtn, { palette: "gold", count: 32 });
+    });
+  }
+
+  bindBrandBallEasterEgg(document.querySelector(".brand-logo"));
 
   $("btn-theme").addEventListener("click", (e) => {
     const btn = $("btn-theme");
@@ -525,6 +614,8 @@ function bindEvents() {
     if (e.key === "Escape") {
       if (state.picker.open) {
         closeQuickPicker();
+      } else if (state.settingsDrawerOpen) {
+        closeSettingsDrawer();
       } else if (state.liveDrawerOpen) {
         closeLiveDrawer();
       }
@@ -650,15 +741,20 @@ function bindEvents() {
     }
   });
 
-  // Live 脉冲抽屉与轮询控制
+  // Live 脉冲抽屉、设置抽屉与轮询控制
   $("live-pulse-btn")?.addEventListener("click", toggleLiveDrawer);
   $("btn-live-drawer-close")?.addEventListener("click", closeLiveDrawer);
   $("live-drawer-backdrop")?.addEventListener("click", (e) => {
     if (e.target === $("live-drawer-backdrop")) closeLiveDrawer();
   });
+  $("btn-settings")?.addEventListener("click", toggleSettingsDrawer);
+  $("btn-settings-drawer-close")?.addEventListener("click", closeSettingsDrawer);
+  $("settings-drawer-backdrop")?.addEventListener("click", (e) => {
+    if (e.target === $("settings-drawer-backdrop")) closeSettingsDrawer();
+  });
   const ovLiveBanner = $("overview-live-banner");
   if (ovLiveBanner) {
-    ovLiveBanner.addEventListener("click", openLiveDrawer);
+    ovLiveBanner.addEventListener("click", () => openLiveDrawer());
     ovLiveBanner.addEventListener("keydown", (e) => {
       if (e.key === "Enter" || e.key === " ") {
         e.preventDefault();
@@ -708,18 +804,33 @@ Object.assign(hooks, {
   renderLive,
   openLiveDrawer,
   closeLiveDrawer,
+  openSettingsDrawer,
+  closeSettingsDrawer,
   ensureBattlesReady,
   renderBattlesRoot,
   selectBattle,
   clearEquipLiveTimer: _clearEquipLiveTimer,
   clearNoteLiveTimer: _clearNoteLiveTimer,
+  clearRosterLiveTimer: stopRosterPollTimer,
 });
 
 function boot() {
   const curTheme = document.documentElement.getAttribute("data-theme") || "light";
   document.documentElement.setAttribute("data-theme", curTheme);
   updateThemeButton(curTheme);
+  syncCelebrationSettingControl(isCelebrationEnabled());
+  exposeCelebrationHelpers();
   bindEvents();
+  window.addEventListener("focus", () => {
+    if (state.online && state.view === "overview") {
+      refreshRosterSummarySilently();
+    }
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && state.online && state.view === "overview") {
+      refreshRosterSummarySilently();
+    }
+  });
   requestAnimationFrame(() => syncAllSliders(true));
   if (document.fonts && document.fonts.ready) {
     document.fonts.ready.then(() => syncAllSliders(true)).catch(() => {});

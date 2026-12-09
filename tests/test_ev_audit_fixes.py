@@ -143,8 +143,8 @@ class TestCut1StatScaleAndCapTruncation(unittest.TestCase):
             prev_sc = sc
 
     def test_p0_3_legacy_multipliers_cleaned_and_story_event_unified(self) -> None:
-        # 1) 策略文件脏参数已清理（gacha_flow / store_flow 六维等权、rainbow<=2.0、catchup==1.0）
-        for sname in ("gacha_flow", "store_flow", "training_flow"):
+        # 1) 策略文件脏参数已清理（gacha_flow / store_flow / minigame_flow / training_flow 六维等权、rainbow<=2.0、catchup==1.0）
+        for sname in ("gacha_flow", "store_flow", "minigame_flow", "training_flow"):
             strat = lc.load_strategy(sname)
             w = strat["weights"]
             for k in range(101, 107):
@@ -1464,7 +1464,8 @@ class TestInvariantCut4WeekendDPAndMechanics(unittest.TestCase):
         self.assertEqual(wk_w3["recommended_shop_buys"], [])
         self.assertEqual(wk_w3["hud_shop_tip"], "")
 
-        # 3) 商店流（白神核）：W1 160 金面对 130 金弹跳秘籍++ 仍被校准后的 120 金底仓斜率拦住；W2 260 金溢出时正常买入
+        # 3) 显式商店流（白神核）：W1 160 金面对 130 金弹跳秘籍++ 仍被校准后的 120 金底仓斜率拦住；W2 260 金溢出时正常买入
+        store_strat = lc.load_strategy("store_flow")
         st_store_w1 = _make_wk_state(
             exp_round=7, round_no=7, ps=70, gold=160, weekend_day=2,
             store_items=[{"id": 1063, "price": 130, "num": 1}],
@@ -1474,7 +1475,7 @@ class TestInvariantCut4WeekendDPAndMechanics(unittest.TestCase):
         st_store_w1["main_char_id"] = 1045
         st_store_w1["teammate_char_ids"] = [1037, 1011, 1023, 1006]
         st_store_w1["note_egg_bought"] = False
-        shop_sw1 = _build_shop_opt(st_store_w1, self.strategy)
+        shop_sw1 = _build_shop_opt(st_store_w1, store_strat)
         self.assertEqual(shop_sw1["plan_shop_investments"](160)["cost"], 0)
 
         st_store_w2 = _make_wk_state(
@@ -1486,7 +1487,7 @@ class TestInvariantCut4WeekendDPAndMechanics(unittest.TestCase):
         st_store_w2["main_char_id"] = 1045
         st_store_w2["teammate_char_ids"] = [1037, 1011, 1023, 1006]
         st_store_w2["note_egg_bought"] = False
-        shop_sw2 = _build_shop_opt(st_store_w2, self.strategy)
+        shop_sw2 = _build_shop_opt(st_store_w2, store_strat)
         self.assertEqual(shop_sw2["plan_shop_investments"](260)["cost"], 130)
 
         # 4) W5 持有周六 +80 金印钞机 (state 323) & W6 清仓期：正常放行高 EV 纯属性书防爆仓

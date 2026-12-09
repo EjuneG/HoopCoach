@@ -84,11 +84,7 @@ from win_floating_hud import WindowsFloatingHUD
 from win_tray import WinTrayIcon
 
 
-STRATEGY_OPTIONS = [
-    ("training_flow", "训练流（均衡）"),
-    ("store_flow", "商店流"),
-    ("gacha_flow", "扭蛋流"),
-]
+STRATEGY_OPTIONS = list(lc.STRATEGY_OPTIONS)
 
 FOCUS_STAT_OPTIONS = [
     (None, "不偏科"),
@@ -540,6 +536,7 @@ class LQSNCoachDesktopApp:
         self._support_scan_active = False
         self._support_scan_session = None
         self._rainbow_auto_capture = None
+        self._roster_detail_auto_capture = None
         self._cloud_sync_lock = threading.Lock()
         self._cloud_push_last_ts: float = 0.0
         self._latest_update_res = None
@@ -2334,8 +2331,71 @@ class LQSNCoachDesktopApp:
         self._guard_combobox_wheel(cb_strat)
         self.cb_strategy = cb_strat
 
+        # 非训练流实验性提示条（选中商店流 / 扭蛋流 / 小游戏流时原地展开，不弹阻塞窗）
+        self._strategy_warn_frame = tk.Frame(
+            c2,
+            bg=THEME["gold_soft"],
+            highlightbackground=THEME["gold"],
+            highlightthickness=1,
+            padx=10,
+            pady=8,
+        )
+        self._lbl_strategy_warn = tk.Label(
+            self._strategy_warn_frame,
+            text="",
+            bg=THEME["gold_soft"],
+            fg=THEME["gold_fg"],
+            font=self._font(8.5),
+            justify="left",
+            anchor="w",
+            wraplength=390,
+        )
+        self._lbl_strategy_warn.pack(fill="x")
+        warn_btn_row = tk.Frame(self._strategy_warn_frame, bg=THEME["gold_soft"])
+        warn_btn_row.pack(fill="x", pady=(6, 0))
+        btn_strat_fb = tk.Button(
+            warn_btn_row,
+            text="提建议 / 反馈实测",
+            command=self._on_open_strategy_feedback,
+            bg=THEME["surface"],
+            fg=THEME["blue_deep"],
+            activebackground=THEME["feedback_hover"],
+            activeforeground=THEME["blue_deep"],
+            relief="flat",
+            bd=0,
+            highlightbackground=THEME["border_soft"],
+            highlightthickness=1,
+            font=self._font(8.5, bold=True),
+            padx=9,
+            pady=3,
+            cursor="hand2",
+        )
+        btn_strat_fb.pack(side="left")
+        self._bind_hover(btn_strat_fb, THEME["surface"], THEME["feedback_bg"])
+        btn_strat_reset = tk.Button(
+            warn_btn_row,
+            text="↩ 切回训练流",
+            command=self._on_reset_to_training_flow,
+            bg=THEME["gold_soft"],
+            fg=THEME["gold_fg"],
+            activebackground=THEME["warn_bg"],
+            activeforeground=THEME["ink"],
+            relief="flat",
+            bd=0,
+            highlightbackground=THEME["gold"],
+            highlightthickness=1,
+            font=self._font(8.5),
+            padx=9,
+            pady=3,
+            cursor="hand2",
+        )
+        btn_strat_reset.pack(side="left", padx=(8, 0))
+        self._bind_hover(btn_strat_reset, THEME["gold_soft"], "#FFEBB8")
+
         row_focus = tk.Frame(c2, bg=THEME["surface"])
         row_focus.pack(fill="x", pady=(0, 12))
+        self._row_focus = row_focus
+        self._refresh_strategy_warning()
         tk.Label(
             row_focus,
             text="偏科引导",
@@ -3336,8 +3396,58 @@ class LQSNCoachDesktopApp:
             if messagebox is not None:
                 messagebox.showerror("加载策略失败", str(e), parent=self.root)
             return
+        self._refresh_strategy_warning()
         self._flash_strategy_saved("✓ 流派已切换")
         self._render_current_state(force=True)
+
+    def _refresh_strategy_warning(self) -> None:
+        """非训练流时在流派行下方展示柔和暖黄实验提醒与反馈入口；切回训练流时自动收起。"""
+        frame = getattr(self, "_strategy_warn_frame", None)
+        lbl = getattr(self, "_lbl_strategy_warn", None)
+        if frame is None or lbl is None:
+            return
+        meta = lc.get_strategy_meta(self.strategy_name)
+        if meta.get("experimental"):
+            short_lbl = meta.get("short_label", "该流派")
+            lbl.configure(
+                text=(
+                    f"▲ 实验性流派提醒：「{short_lbl}」尚未经过实机充分测试，当前仅「训练流」经多轮实测验证靠谱，"
+                    f"请谨慎试用避免影响育成体验。如果你主玩该流派或有调优想法，"
+                    f"欢迎通过反馈入口 / GitHub Issue 分享思路或对局日志，一起完善工具！"
+                )
+            )
+            if not frame.winfo_ismapped():
+                row_focus = getattr(self, "_row_focus", None)
+                if row_focus is not None:
+                    frame.pack(fill="x", pady=(0, 12), before=row_focus)
+                else:
+                    frame.pack(fill="x", pady=(0, 12))
+        else:
+            if frame.winfo_ismapped():
+                frame.pack_forget()
+
+    def _on_reset_to_training_flow(self) -> None:
+        train_lbl = next((lbl for k, lbl in STRATEGY_OPTIONS if k == "training_flow"), STRATEGY_OPTIONS[0][1])
+        self.var_strategy.set(train_lbl)
+        self._on_strategy_changed()
+
+    def _on_open_strategy_feedback(self) -> None:
+        meta = lc.get_strategy_meta(self.strategy_name)
+        short_lbl = meta.get("short_label", "非训练流")
+        try:
+            issue_reporter.open_feedback_dialog(
+                self.root,
+                get_context_fn=self._get_feedback_context,
+                initial_category="feature",
+                initial_title=f"流派策略建议：{short_lbl}",
+                initial_description=(
+                    f"试用流派：{short_lbl} ({self.strategy_name})\n\n"
+                    "我的实测体验 / 建议调整的回合节奏或权重：\n"
+                ),
+            )
+        except Exception as e:
+            if messagebox is not None:
+                messagebox.showerror("无法打开反馈窗口", str(e), parent=self.root)
 
     def _on_open_quickstart_legend(self) -> None:
         """打开 1 屏清爽的「上手与角标图例」卡片窗（高 DPI 自适应 + 底栏常驻）。"""
@@ -3894,6 +4004,7 @@ class LQSNCoachDesktopApp:
                         elif ek == "rpc" and en == "education.cs_end_education":
                             self._trigger_cloud_push_async(reason="edu_end")
                     self._handle_rainbow_auto_capture_events(evs)
+                    self._handle_roster_detail_auto_capture_events(evs)
                     self._render_current_state(force=False)
         except Exception as e:
             self._record_runtime_error("日志轮询", e)
@@ -4713,6 +4824,64 @@ class LQSNCoachDesktopApp:
             except Exception:
                 pass
 
+    def _get_roster_detail_auto_capture(self):
+        if self._roster_detail_auto_capture is None:
+            try:
+                import roster_detail_parser
+
+                self._roster_detail_auto_capture = roster_detail_parser.RosterDetailAutoCaptureController(
+                    owner="win_launcher",
+                    on_captured=self._on_roster_detail_captured,
+                )
+            except Exception as exc:
+                storage_io.log_throttled_error("win_launcher.init_roster_detail_auto_capture", exc)
+                return None
+        return self._roster_detail_auto_capture
+
+    def _handle_roster_detail_auto_capture_events(self, evs: list[dict]) -> None:
+        if self._closing or not evs:
+            return
+        relevant = [
+            ev for ev in evs
+            if isinstance(ev, dict)
+            and (
+                (ev.get("kind") == "inventory_dirty" and ev.get("domain") == "roster")
+                or (
+                    ev.get("kind") in ("view_open", "view_close")
+                    and str(ev.get("name") or "") in (
+                        "finalactor_base_info_view_v2",
+                        "edu_end_sign_actor_detail_view",
+                    )
+                )
+            )
+        ]
+        if not relevant:
+            return
+        ctrl = self._get_roster_detail_auto_capture()
+        if ctrl is None:
+            return
+        try:
+            st = self.mirror.state if self.mirror is not None else None
+            ctrl.handle_events(relevant, mirror_state=st)
+        except Exception as exc:
+            storage_io.log_throttled_error("win_launcher.roster_detail_auto_capture", exc)
+
+    def _on_roster_detail_captured(self, info: dict) -> None:
+        if self._closing or not isinstance(info, dict):
+            return
+        if self._dashboard_engine is not None:
+            try:
+                self._dashboard_engine.invalidate_caches()
+            except Exception:
+                pass
+        msg = str(info.get("message") or "").strip()
+        if msg:
+            try:
+                self.root.after(0, lambda m=msg: self.var_scan_status.set(m))
+                self.root.after(0, lambda m=msg: self.var_live_preview.set(m))
+            except Exception:
+                pass
+
     def _start_cloud_pull_async(self) -> None:
         """启动时后台静默拉取并合并云漫游数据（默认关闭，仅用户开启后才发网络请求，绝不阻塞 UI）。"""
         if self._closing:
@@ -4843,7 +5012,7 @@ class LQSNCoachDesktopApp:
                     pass
 
         # 显式关闭可能仍挂在实例上的视觉扫描会话（释放异步 OCR 队列与工作线程）
-        for sess_attr in ("_note_scan_session", "_equip_scan_session", "_support_scan_session", "_rainbow_auto_capture"):
+        for sess_attr in ("_note_scan_session", "_equip_scan_session", "_support_scan_session", "_rainbow_auto_capture", "_roster_detail_auto_capture"):
             sess = getattr(self, sess_attr, None)
             if sess is not None:
                 try:

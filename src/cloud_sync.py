@@ -42,6 +42,7 @@ if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
 from platform_compat import BASE_DIR, resolve_game_dirs  # noqa: E402
+import note_advisor  # noqa: E402
 try:
     import storage_io  # noqa: E402
 except ImportError:  # pragma: no cover
@@ -1122,21 +1123,26 @@ def _merge_single_note(nid_a: str, note_a: dict, nid_b: str, note_b: dict) -> tu
         if not (p_is_gt and s_ls.startswith("visual")):
             merged["last_seen"] = s_ls
 
-    # harmony_targets（背面专属契合）：日志真值若已有则绝不降级；否则正向并集取高星
-    p_ht = {str(k): int(v) for k, v in (merged.get("harmony_targets") or {}).items() if int(v or 0) > 0}
-    s_ht = {str(k): int(v) for k, v in (secondary.get("harmony_targets") or {}).items() if int(v or 0) > 0}
-    if p_is_gt and p_ht:
-        merged["harmony_targets"] = p_ht
-    elif p_ht or s_ht:
-        ht = dict(p_ht)
-        for tk, tv in s_ht.items():
-            ht[tk] = max(ht.get(tk, 0), tv)
+    # harmony_targets / harmony_entries（背面专属契合，支持同目标多条累加）：日志真值若已有则绝不降级；否则正向并集取更高累计分
+    p_he = note_advisor.normalize_harmony_entries(merged)
+    s_he = note_advisor.normalize_harmony_entries(secondary)
+    if p_is_gt and p_he:
+        ht, he, max_h, max_b = note_advisor.summarize_harmony_map(p_he)
         merged["harmony_targets"] = ht
-    if merged.get("harmony_targets"):
-        merged["harmony_star"] = max(int(v) for v in merged["harmony_targets"].values())
+        if merged.get("harmony_entries") is not None or any(len(v) > 1 for v in he.values()):
+            merged["harmony_entries"] = he
+        merged["harmony_star"] = max_h
+        merged["harmony_bonus"] = max(max_b, int(merged.get("harmony_bonus") or 0))
+    elif p_he or s_he:
+        ht, he, max_h, max_b = note_advisor.merge_harmony_maps(merged, secondary)
+        merged["harmony_targets"] = ht
+        if merged.get("harmony_entries") is not None or secondary.get("harmony_entries") is not None or any(len(v) > 1 for v in he.values()):
+            merged["harmony_entries"] = he
+        merged["harmony_star"] = max_h
+        merged["harmony_bonus"] = max(max_b, int(merged.get("harmony_bonus") or 0), int(secondary.get("harmony_bonus") or 0))
     else:
         merged["harmony_star"] = max(int(merged.get("harmony_star") or 0), int(secondary.get("harmony_star") or 0))
-    merged["harmony_bonus"] = max(int(merged.get("harmony_bonus") or 0), int(secondary.get("harmony_bonus") or 0))
+        merged["harmony_bonus"] = max(int(merged.get("harmony_bonus") or 0), int(secondary.get("harmony_bonus") or 0))
 
     # 属性加点与上限加点
     for dict_key in ("stat_bonuses", "cap_bonuses", "stat_stars", "cap_stars"):

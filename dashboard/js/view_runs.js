@@ -1,6 +1,16 @@
 import { STAT_LIST, state } from "./state.js";
 import { $, esc, avatarHtml, equipIcoHtml, computeRunRecords, noteTierName, triggerTempClass } from "./utils.js";
 import { apiGet } from "./api.js";
+import {
+  getPendingCelebrationsForRun,
+  consumePendingKeys,
+  computeHistoricalHandoff,
+  formatHandoffSummary,
+  renderCelebrationStampHtml,
+  burstCelebration,
+  triggerStampPop,
+  bindStampReplayButtons,
+} from "./celebrations.js";
 
 const RUN_FOLD_PREF_KEY = "lqsn_dash_run_folds_v1";
 
@@ -181,6 +191,7 @@ export function renderRunsList() {
     const isActive = state.compareIds.length < 2 && state.selectedRunId === r.run_id;
     const isChecked = state.compareIds.includes(r.run_id);
     const isRecord = rec.posBestIds.has(r.run_id) || rec.charBestIds.has(r.run_id);
+    const hasPendingCel = getPendingCelebrationsForRun(r).length > 0;
     const timeLabel = r.time_estimated && Number(r.run_index || 0) > 1
       ? `${r.date_label} #${r.run_index}`
       : r.date_label;
@@ -188,12 +199,12 @@ export function renderRunsList() {
       ? `第 ${r.seq_no} 局 · ${formatRunTimeRange(r)}`
       : `第 ${r.seq_no} 局 · 旧归档按日志时间排序`;
     return `
-      <div class="run-item ${isActive ? "active" : ""}" data-rid="${esc(r.run_id)}">
+      <div class="run-item ${isActive ? "active" : ""} ${hasPendingCel ? "has-cel-pending" : ""}" data-rid="${esc(r.run_id)}">
         <input type="checkbox" class="cmp-chk" data-rid="${esc(r.run_id)}" ${isChecked ? "checked" : ""} title="勾选加入双局对比" />
         ${avatarHtml(r.main_head, r.main_name, "avatar-sm")}
         <div class="run-item-info">
           <div class="run-item-top">
-            <span class="run-item-name">${esc(r.main_name)} <span style="font-weight:400;color:var(--text-dim)">${esc(r.main_pos)}</span></span>
+            <span class="run-item-name">${esc(r.main_name)} <span style="font-weight:400;color:var(--text-dim)">${esc(r.main_pos)}</span>${hasPendingCel ? '<span class="cel-dot-mini" title="刚刷新纪录！点击查看庆祝">✦</span>' : ""}</span>
             <span class="run-item-right">
               ${renderNoteEggBadge(r, true)}
               <span class="run-item-score num ${isRecord ? "is-record" : ""}">${r.final_rank.toLocaleString()}</span>
@@ -252,19 +263,24 @@ export async function fetchRunDetail(runId) {
   return fallback ? Object.assign({ has_archive: false }, fallback) : null;
 }
 
+let _selectRunReqSeq = 0;
+
 export async function selectRun(runId) {
+  const reqSeq = ++_selectRunReqSeq;
   state.selectedRunId = runId;
   renderRunsList();
   const area = $("runs-detail-area");
   area.innerHTML = '<div class="panel empty-state">正在读取单局复盘数据…</div>';
   try {
     const d = await fetchRunDetail(runId);
+    if (reqSeq !== _selectRunReqSeq) return;
     if (!d) {
       area.innerHTML = '<div class="panel empty-state">未找到该局记录</div>';
       return;
     }
     renderSingleRunDetail(d);
   } catch (err) {
+    if (reqSeq !== _selectRunReqSeq) return;
     area.innerHTML = `<div class="panel empty-state">读取失败：${esc(err.message)}</div>`;
   }
 }
@@ -281,7 +297,7 @@ export function renderSingleRunDetail(d) {
     return `
       <div class="stat-row">
         <div class="stat-row-top">
-          <span class="stat-label">${esc(st.name)} ${isCap ? '<span class="badge badge-gold">撞顶</span>' : isShort ? '<span class="badge badge-red">短板</span>' : ""}</span>
+          <span class="stat-label">${esc(st.name)}</span>
           <span class="stat-num"><strong>${val}</strong> <span style="color:var(--text-dim)">/ ${cap}</span></span>
         </div>
         <div class="stat-track"><div class="stat-fill ${fillCls}" style="width:${pct}%"></div></div>
@@ -308,7 +324,7 @@ export function renderSingleRunDetail(d) {
   const subHtml = !d.has_archive
     ? '<p class="panel-sub">离线快照仅包含摘要；启动本地服务后可查看完整逐回合复盘。</p>'
     : subTurns.length === 0
-    ? '<div class="badge badge-green" style="padding:6px 12px">★ 本局决策与军师推荐高度一致，无显著 EV 分歧回合</div>'
+    ? '<p class="panel-sub">本局无显著 EV 分歧回合</p>'
     : `
       <div class="table-wrap">
         <table class="data-table">
@@ -465,15 +481,58 @@ export function renderSingleRunDetail(d) {
   const totalMetricBoxes = 5 + (hasLuckBox ? 1 : 0) + (hasBingoBox ? 1 : 0);
   const notesWideCls = (totalMetricBoxes % 4 === 3) ? " metric-box-wide" : "";
   const rec = computeRunRecords(state.overview);
+  const pendingRunCels = getPendingCelebrationsForRun(d);
+  const hasFreshBreakthrough = pendingRunCels.length > 0;
+  const handoffInfo = computeHistoricalHandoff(state.overview, d);
+  const handoffText = formatHandoffSummary(handoffInfo);
+
   let recordBadge = "";
+  let celPalette = "gold";
   if (d.run_id && d.run_id === rec.globalBestId) {
-    recordBadge = '<span class="badge badge-champ">★ 全号最高</span>';
+    const sub = handoffInfo && handoffInfo.delta > 0 ? `+${handoffInfo.delta}` : "";
+    recordBadge = renderCelebrationStampHtml({
+      label: "全号最高",
+      sub,
+      theme: "gold",
+      palette: "gold",
+      isFresh: hasFreshBreakthrough,
+    });
   } else if (d.run_id && rec.posBestIds.has(d.run_id)) {
-    recordBadge = `<span class="badge badge-champ">★ ${esc(d.main_pos || "同位")} 最高</span>`;
+    const sub = handoffInfo && handoffInfo.delta > 0 ? `+${handoffInfo.delta}` : "";
+    const posLbl = handoffInfo && handoffInfo.throne_change && hasFreshBreakthrough
+      ? `${d.main_pos || "同位"} 新王`
+      : `${d.main_pos || "同位"} 最高`;
+    recordBadge = renderCelebrationStampHtml({
+      label: posLbl,
+      sub,
+      theme: "gold",
+      palette: "gold",
+      isFresh: hasFreshBreakthrough,
+    });
   } else if (d.run_id && rec.charBestIds.has(d.run_id)) {
-    recordBadge = '<span class="badge badge-gold">★ 角色最高</span>';
+    const sub = handoffInfo && handoffInfo.delta > 0 ? `+${handoffInfo.delta}` : "";
+    recordBadge = renderCelebrationStampHtml({
+      label: "角色最高",
+      sub,
+      theme: "emerald",
+      palette: "emerald",
+      isFresh: hasFreshBreakthrough,
+    });
+    celPalette = "emerald";
+  } else if (hasFreshBreakthrough) {
+    const firstItem = pendingRunCels[0].item;
+    recordBadge = renderCelebrationStampHtml({
+      label: firstItem.kind === "pos_record" ? `${firstItem.pos || "同位"} 新纪录` : "突破新高",
+      sub: firstItem.delta > 0 ? `+${firstItem.delta}` : "",
+      theme: "gold",
+      palette: "gold",
+      isFresh: true,
+    });
   }
   const isRecordRun = Boolean(recordBadge);
+  const handoffBannerHtml = (isRecordRun && handoffText)
+    ? `<div class="celebration-handoff-bar${hasFreshBreakthrough ? " is-fresh" : ""}"><span class="celebration-handoff-dot" aria-hidden="true">✦</span><span>${esc(handoffText)}</span></div>`
+    : "";
 
   const foldPrefs = loadRunFoldPrefs();
 
@@ -614,6 +673,7 @@ export function renderSingleRunDetail(d) {
           <div class="panel-sub">六维总和 ${d.stat_sum.toLocaleString()}</div>
         </div>
       </div>
+      ${handoffBannerHtml}
 
       <div class="metric-strip">
         <div class="metric-box">
@@ -681,7 +741,6 @@ export function renderSingleRunDetail(d) {
     <section class="panel">
       <div class="panel-head">
         <h3 class="panel-title">主要分歧回合</h3>
-        <span class="panel-sub">按与军师首选的 EV 差值排序</span>
       </div>
       ${subHtml}
       ${timelineHtml}
@@ -697,6 +756,30 @@ export function renderSingleRunDetail(d) {
       saveRunFoldPref(el.dataset.foldKey, el.open);
     });
   });
+  bindStampReplayButtons(area);
+  if (hasFreshBreakthrough) {
+    consumePendingKeys(pendingRunCels.map((x) => x.key));
+    const listRow = document.querySelector(`.run-item[data-rid="${CSS.escape(d.run_id || "")}"]`);
+    if (listRow) {
+      listRow.classList.remove("has-cel-pending");
+      listRow.querySelectorAll(".cel-dot-mini").forEach((n) => n.remove());
+    }
+    if (d.main_pos) {
+      const posCard = document.querySelector(`.pos-card[data-pos="${CSS.escape(d.main_pos)}"]`);
+      if (posCard) {
+        posCard.classList.remove("has-cel-pending");
+        posCard.querySelectorAll(".cel-new-pill").forEach((n) => n.remove());
+      }
+    }
+    requestAnimationFrame(() => {
+      const stampEl = area.querySelector(".celebration-stamp");
+      if (stampEl) triggerStampPop(stampEl);
+      burstCelebration(stampEl || area.querySelector(".run-hero-score") || area, {
+        palette: celPalette,
+        count: 38,
+      });
+    });
+  }
   triggerTempClass(area, "detail-fade-in", 220);
 }
 

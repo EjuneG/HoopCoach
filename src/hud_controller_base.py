@@ -982,6 +982,15 @@ class HUDControllerBase:
             refresh_state=state,
         )
 
+    def _experimental_strategy_tip_markup(self) -> str:
+        exp_lbl = hud_badges.get_experimental_strategy_label(getattr(self, "strategy", None))
+        if not exp_lbl:
+            return ""
+        return (
+            f"<span foreground='#B45309' weight='bold'>⚠️ {html.escape(exp_lbl)}·未实测</span>  "
+            f"<span foreground='#64748B'>请谨慎试用 · 欢迎通过控制台反馈/Issue 共建</span>"
+        )
+
     def render_weekend_advice(self, state: dict, wk: dict) -> None:
         self._last_state = state
         self._last_wk_adv = wk
@@ -1124,6 +1133,10 @@ class HUDControllerBase:
                 f"<span foreground='#9333EA'>▸ 扭蛋近分同档：{html.escape(g_list[1]['short'])}</span>"
             )
 
+        exp_tip = self._experimental_strategy_tip_markup()
+        if exp_tip:
+            tip_lines.append(exp_tip)
+
         mini_hdr = (
             f"<span foreground='#E03A12' weight='bold'>★{day_esc}</span>"
             if has_wt
@@ -1208,6 +1221,10 @@ class HUDControllerBase:
                         tip_lines.append(f"<span foreground='#B45309'>{html.escape(st_line)}</span>")
                 except Exception as exc:
                     storage_io.log_throttled_error("hud_controller.render_turn_synergy", exc)
+
+        exp_tip = self._experimental_strategy_tip_markup()
+        if exp_tip:
+            tip_lines.append(exp_tip)
 
         if scored:
             best = scored[0]

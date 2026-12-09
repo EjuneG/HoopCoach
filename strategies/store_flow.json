@@ -1,23 +1,136 @@
 {
-  "name": "商店流 (Store Flow - 预留模板)",
-  "version": "0.1.0",
-  "description": "围绕代币获取（currency_list）、商店刷新与高性价比属性/Buff道具购买（cs_buy_edu_item）构建的流派策略",
+  "name": "商店流 (Store Flow - 实验性模板)",
+  "archetype": "store",
+  "experimental": true,
+  "version": "0.15.0-exp",
+  "description": "v0.15.0-exp 实验性商店流底座：针对「四拖一」低合训倍率（~165%）下调平日器材与设施乘区，突出追经理爆气老虎机与哨子同框；下调体力势能并保留周五打工体力保底与高留金斜率，围绕打折属性道具、白神 2★ 专属特货、羽田/清水升阶乘区与周末打工攒金决策构建（尚未经实机全量校准）",
+  "pre_game": {
+    "note_selection": {
+      "prefer_high_note_rank": true,
+      "min_star_for_core_stat": 3,
+      "core_stat_ids": [
+        101,
+        102,
+        103,
+        104,
+        105,
+        106
+      ],
+      "notes": "优先高分笔记并保证相性达标；商店流全属性书均衡采购，重点看重 3 星上限突破词条（entry_type=2）与高通用脚本词条数量"
+    },
+    "equipment_team_building": {
+      "whistle_3star": true,
+      "preferred_indices_hint": "必带 3 星哨子（经理老虎机不吃合训倍率，追经理+踩哨子是低合训阵容平日核心来源）；商店核优先白神(1045)/羽田(1011)/清水(1023)/洺瑶(1006)/降旗(1038)/和泉(1004)"
+    }
+  },
   "weights": {
-    "stat_base_value": {"101": 1.0, "102": 1.0, "103": 1.0, "104": 1.0, "105": 1.0, "106": 1.0},
-    "supactor_head_early": 18.0,
-    "supactor_head_mid_late": 10.0,
-    "supactor_rainbow_bonus": 2.0,
+    "stat_base_value": {
+      "101": 1.0,
+      "102": 1.0,
+      "103": 1.0,
+      "104": 1.0,
+      "105": 1.0,
+      "106": 1.0
+    },
+    "stat_topology_notes": "六维严格 1:1 等权底盘与双三元闭环（101→105→103→101 与 102→106→104→102），统一按 1200 分段折半绝对标尺与商店属性书净增同口径计价",
+    "stamina_104_early_decay_ratio": 0.92,
+    "isolated_106_catchup_extra_mult": 1.0,
+    "growth_rate_synergy_scale": 0.0,
+    "supactor_head_early": 12.0,
+    "supactor_head_mid_late": 6.5,
+    "supactor_gold_bonus": 0.5,
+    "supactor_rainbow_bonus": 1.5,
+    "equip_card_click_rate": 0.22,
+    "equip_rainbow_harvest_prob": 0.11,
+    "equip_rainbow_realized_delta": 34.0,
+    "equip_gold_realized_delta": 21.0,
+    "equip_option_turn_discount": 1.0,
+    "supactor_noncrit_head_scale": 1.0,
+    "equip_option_notes": "v0.15.0-exp 四拖一低合训底座：按实测均值合训倍率 ~165%（约训练流 ~299% 的 0.55~0.60x）物理折算器材彩/金爆（34.0/21.0）与助教人头权重，避免垃圾白圈虚高反压 6 号意识回体",
     "teammate_head_bonus": 0.0,
-    "manager_present_bonus_early_mid": 35.0,
-    "manager_present_bonus_final_turns": 10.0,
-    "stamina_cost_penalty_per_ps": 0.35,
+    "teammate_3plus_synergy_bonus": 0.0,
+    "teammate_skill_mult_by_count": {
+      "0": 0.0,
+      "1": 0.45,
+      "2": 0.65,
+      "3": 1.0,
+      "4": 1.25
+    },
+    "manager_unit_bar_ev": 28.5,
+    "manager_no_whistle_0_1_bonus": 22.5,
+    "manager_no_whistle_burst_bonus": 22.5,
+    "manager_sync_2bar_save_turn_bonus": 0.0,
+    "manager_sync_3bar_save_turn_bonus": 0.0,
+    "manager_milestone_scale": 0.65,
+    "manager_base_bonus": 54.0,
+    "manager_3star_whistle_bonus": 71.5,
+    "manager_energy_2_guaranteed_burst_bonus": 71.5,
+    "manager_capped_11_bonus": 4.0,
+    "facility_base_click_rate": 0.167,
+    "facility_harvest_bonus_mult": 1.45,
+    "facility_stamina_opp_cost": 0.85,
+    "facility_idx6_heal_ev_per_ps": 1.05,
+    "facility_max_lookahead_levels": 2,
+    "high_roll_compound_mult": 1.12,
+    "dead_turn_whistle_ev_threshold": 95.0,
+    "weekday_rest_expected_ps_gain": 75,
+    "weekday_rest_ps_unit_ev": 1.05,
     "cap_proximity_decay_start_ratio": 0.92,
-    "cap_overflow_multiplier": 0.25,
-    "under_cap_catchup_bonus": 1.0
+    "under_cap_catchup_bonus": 1.0,
+    "stamina_potential_scale_weekday": 0.72,
+    "stamina_potential_scale_weekend": 0.68,
+    "weekend_target_ps_offset": -18,
+    "friday_work_ps_floor": 55,
+    "lock_train_penalty_scale": 0.45,
+    "store_stat_ev_mult_fallback": 1.45,
+    "manager_bar_notes": "老虎机单格固定 28.5 EV 不吃合训倍率，在低合训流派中自然成为平日核心；仅按 manager_milestone_scale=0.65 折算经理高分红利并下调周中/周末体力势能（0.72/0.68）以让位重打工与买店资金"
   },
   "risk_control": {
     "max_acceptable_fail_rate": 15,
     "fail_rate_penalty_per_pct": 3.5,
     "hard_reject_fail_rate": 35
+  },
+  "weekend_activity_rules": {
+    "target_stamina_for_next_week": 87,
+    "gacha_cost_default": 60,
+    "fixed_schedule_lookahead": {
+      "r06_07_to_r10_camp": "第1周周末(R06-07)：store_id=8 延续至 R09，R10 集训可选 +30 体或 +30 金；商店流优先兼顾高回报打工攒钱与打折属性书/白神特货，保持 75+ 体即可过关",
+      "r20_21_to_r24_summer_camp": "第3周周末(R20-21)：下周海边合宿自动回血且哨子排队回体，商店流可适度压缩体力水位至 85~95，优先吃急招重打工并在进店后扫描折后属性书",
+      "r34_35_to_r36_wish": "第5周周末(R34-35)：下周一 R36 许愿事件可选 +40 体或 +50 金，优先利用周末打工换现扫清高性价比属性书与多件库存",
+      "r41_42_finals_week": "第6周周末(R41-42)：第7周仅 2 次训练，留足 70~80 体即可，其余预算全部向 R45 毕业终店倾斜",
+      "r48_graduation_weekend": "第7周最后周末(R48)：毕业前最后 1 动，留金价值归零；优先扫光终店全部超值属性秘籍与白神特货，余钱再梭哈扭蛋或街机"
+    },
+    "preferred_buildings": [
+      {
+        "building_cfg_id": 8,
+        "selection_cfg_id": 20,
+        "note": "8号建筑·重度打工（商店流核心资金来源：基础 110+30 小费=140 金，急招翻倍至 280 金；配合低体力目标可稳定将体力变现为商店属性书）"
+      },
+      {
+        "building_cfg_id": 8,
+        "selection_cfg_id": 19,
+        "note": "8号建筑·轻度打工（0 精力赚 60~80 金，急招翻倍至 130~160 金；低体无药时稳健补金买店）"
+      },
+      {
+        "building_cfg_id": 6,
+        "selection_cfg_id": 17,
+        "note": "6号建筑·扭蛋机（仅在出现 #82 笔记彩蛋、#58/#59/#60 周六补助或 5 折特价高星属性蛋时顺手截取）"
+      },
+      {
+        "building_cfg_id": 1,
+        "selection_cfg_id": 14,
+        "note": "1号建筑·寝室休息（0 金，仅在严重缺体且无平价稳药兜底时应急）"
+      }
+    ],
+    "caution_buildings": [
+      {
+        "building_cfg_id": 6,
+        "note": "商店流严防无特价盲抽普通扭蛋透支现金，破坏 W1~W5 买空商店属性书与白神特货（30001..30060）的 120 金底仓与折后扫货预算"
+      },
+      {
+        "building_cfg_id": 3,
+        "note": "无小游戏加成角色时不建议花 65~85 金去打常规街机，现金应集中用于高乘区属性书与多次买空库存"
+      }
+    ]
   }
 }

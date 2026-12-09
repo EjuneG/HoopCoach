@@ -1,6 +1,21 @@
-import { state, hooks } from "./state.js";
+import { state, hooks, STAT_LIST } from "./state.js";
 import { $, esc, avatarHtml, computeRunRecords } from "./utils.js";
 import { loadCoreData } from "./api.js";
+import {
+  syncCelebrationState,
+  getPendingPosCelebration,
+  getPendingCelebrationsForChar,
+  consumePendingKeys,
+  formatHandoffSummary,
+  renderCelebrationStampHtml,
+  burstCelebration,
+  triggerStampPop,
+  flashHoloElement,
+  bindStampReplayButtons,
+} from "./celebrations.js";
+
+let _activeRosterDrawerNote = null;
+let _rosterDrawerJustOpened = false;
 
 export function renderOverview() {
   const ov = state.overview;
@@ -10,11 +25,6 @@ export function renderOverview() {
   const rec = computeRunRecords(ov);
 
   // 1. 4 张 KPI 卡片
-  const delta10 = k.avg_rank_prev10 ? (k.avg_rank_recent10 - k.avg_rank_prev10).toFixed(0) : null;
-  const deltaHtml = delta10 !== null
-    ? `<span class="badge ${Number(delta10) >= 0 ? "badge-green" : "badge-red"}">${Number(delta10) >= 0 ? "+" : ""}${delta10} vs 前10局</span>`
-    : "";
-
   const bestChar = k.best_char || (rec.globalBestRun ? rec.globalBestRun.main_name : "");
   const bestPos = k.best_pos || (rec.globalBestRun ? rec.globalBestRun.main_pos : "");
   const bestHolderBadge = bestChar
@@ -29,12 +39,6 @@ export function renderOverview() {
   const avgPosAuto = k.pos_avg_auto_est || (coveredPos.length
     ? Math.round(coveredPos.reduce((s, p) => s + (p.auto_est || Math.round(p.best_rank * 0.97)), 0) / coveredPos.length)
     : 0);
-  const weakestPos = coveredPos.length
-    ? coveredPos.reduce((m, p) => (p.best_rank < m.best_rank ? p : m), coveredPos[0])
-    : null;
-  const posKpiBadge = coveredPos.length === 5 && weakestPos
-    ? `<span class="badge">短板 ${esc(weakestPos.pos)} ${weakestPos.best_rank.toLocaleString()}</span>`
-    : `<span class="badge">已覆盖 ${coveredPos.length} / 5 位</span>`;
 
   $("overview-kpis").innerHTML = `
     <div class="kpi-card">
@@ -45,17 +49,17 @@ export function renderOverview() {
     <div class="kpi-card">
       <div class="kpi-label">近 10 局均分</div>
       <div class="kpi-val">${k.avg_rank_recent10 ? Math.round(k.avg_rank_recent10).toLocaleString() : "—"}</div>
-      <div class="kpi-foot"><span>全历史均分 ${k.avg_rank_all ? Math.round(k.avg_rank_all).toLocaleString() : "—"}</span>${deltaHtml}</div>
+      <div class="kpi-foot"><span>全历史均分 ${k.avg_rank_all ? Math.round(k.avg_rank_all).toLocaleString() : "—"}</span></div>
     </div>
     <div class="kpi-card">
       <div class="kpi-label">5 位置底座均分</div>
       <div class="kpi-val">${avgPosBest ? avgPosBest.toLocaleString() : "—"}</div>
-      <div class="kpi-foot"><span>托管均估 ~${avgPosAuto ? avgPosAuto.toLocaleString() : "—"}</span>${posKpiBadge}</div>
+      <div class="kpi-foot"><span>托管均估 ~${avgPosAuto ? avgPosAuto.toLocaleString() : "—"}</span></div>
     </div>
     <div class="kpi-card">
       <div class="kpi-label">自备彩笔记</div>
       <div class="kpi-val kpi-val-purple">${k.rainbow_notes_count} <span style="font-size:14px;font-weight:600;font-style:normal;color:var(--text-muted)">(${k.rainbow_chars_count}人)</span></div>
-      <div class="kpi-foot"><span>总笔记 ${k.own_notes_total} 自备 · ${k.borrowed_notes_total} 好友</span>${k.diamonds ? `<span class="badge badge-blue">◆ ${esc(k.diamonds)}</span>` : ""}</div>
+      <div class="kpi-foot"><span>总笔记 ${k.own_notes_total} 自备 · ${k.borrowed_notes_total} 好友</span></div>
     </div>
   `;
 
@@ -73,11 +77,16 @@ export function renderOverview() {
     const hasRank = p.best_rank > 0;
     const pct = maxPosRank > 0 && hasRank ? Math.min(100, Math.round((p.best_rank / maxPosRank) * 100)) : 0;
     const isBest = maxPosRank > 0 && p.best_rank === maxPosRank;
-    const cardCls = !hasRank ? "is-empty" : isBest ? "is-best" : "";
+    const pendingPos = getPendingPosCelebration(p.pos);
+    const cardCls = [!hasRank ? "is-empty" : isBest ? "is-best" : "", pendingPos ? "has-cel-pending" : ""].filter(Boolean).join(" ");
+    const celBadge = pendingPos
+      ? `<span class="cel-new-pill" title="${esc(pendingPos.throne_change && pendingPos.prev_char ? `接棒 ${pendingPos.prev_char} +${pendingPos.delta}` : `刷新纪录 +${pendingPos.delta}`)}">✦ 新纪录</span>`
+      : "";
     return `
-      <div class="pos-card ${cardCls}" data-run-id="${esc(p.best_run_id)}">
+      <div class="pos-card ${cardCls}" data-run-id="${esc(p.best_run_id)}" data-pos="${esc(p.pos)}">
         <div class="pos-top">
           <span class="pos-code">${esc(p.pos)} · ${esc(p.pos_cn)}</span>
+          ${celBadge}
         </div>
         <div class="pos-who">
           ${avatarHtml(p.best_head, p.best_char)}
@@ -99,6 +108,7 @@ export function renderOverview() {
     el.addEventListener("click", () => {
       const rid = el.dataset.runId;
       if (rid) {
+        state.selectedRunId = rid;
         hooks.switchView?.("runs");
         hooks.selectRun?.(rid);
       }
@@ -122,7 +132,8 @@ export function renderOverview() {
   renderTrendChart();
 
   // 5. 本地数据就绪卡（0 战绩冷启动）或主力战绩速览墙（有战绩）
-  $("overview-updated").textContent = `快照同步 ${ov.generated_at || ""}`;
+  const updEl = $("overview-updated");
+  if (updEl) updEl.textContent = `快照同步 ${ov.generated_at || ""}`;
   $("overview-warnings").innerHTML = (ov.goal_warnings || [])
     .map((w) => `<div class="warn-banner">▲ ${esc(w)}</div>`)
     .join("");
@@ -136,11 +147,34 @@ export function renderOverview() {
     owned_equips: 0,
   };
   const charRecords = ov.char_records || [];
+  const rosterSummary = ov.roster_summary || null;
+  const rosterActiveCount = Number((rosterSummary && rosterSummary.counts && rosterSummary.counts.active) || 0);
+  const hasRosterPool = rosterActiveCount > 0;
   const titleEl = $("overview-bottom-title");
   const subEl = $("overview-bottom-sub");
   const bottomEl = $("overview-bottlenecks");
+  const filterBarEl = $("roster-filter-bar");
+  const drawerEl = $("roster-detail-drawer");
 
   syncAssetAttentionDots(sync);
+  renderRosterToolbar(rosterSummary);
+  renderRosterLiveScanBar();
+
+  let wallMode = state.rosterWallMode || "auto";
+  if (wallMode === "auto") {
+    wallMode = (rosterSummary && (rosterSummary.has_authoritative_sweep || hasRosterPool)) ? "roster_best" : "history";
+  }
+  if (!hasRosterPool && (wallMode === "roster_best" || wallMode === "roster_all")) {
+    wallMode = "history";
+  }
+
+  if (wallMode === "roster_best" || wallMode === "roster_all") {
+    renderRosterWall(rosterSummary, wallMode, { titleEl, subEl, bottomEl, filterBarEl, drawerEl });
+    return;
+  }
+
+  if (filterBarEl) filterBarEl.classList.add("hidden");
+  if (drawerEl) drawerEl.classList.add("hidden");
 
   if (k.total_runs === 0 || !charRecords.length) {
     if (titleEl) titleEl.textContent = "本地数据就绪状态";
@@ -205,28 +239,33 @@ export function renderOverview() {
     }
   } else {
     if (titleEl) titleEl.textContent = "主力战绩速览墙";
-    if (subEl) subEl.textContent = "按历史最高评分降序汇总各主力表现，点击卡片直达对应角色的笔记与配装";
+    if (subEl) subEl.textContent = "";
 
     bottomEl.className = "goal-grid";
     bottomEl.innerHTML = charRecords.map((c) => {
       const is10k = c.best_rank >= 10000;
       const pct = k.best_rank > 0 ? Math.min(100, Math.round((c.best_rank / k.best_rank) * 100)) : 0;
+      const pendingList = getPendingCelebrationsForChar(c.char_id, c.pos ? [c.pos] : []);
+      const hasNew = pendingList.length > 0;
+      const newBadge = hasNew
+        ? `<span class="cel-new-pill cel-new-pill-sm" title="点开查看新突破">✦ 新突破</span>`
+        : "";
       return `
-        <div class="goal-card" data-cid="${c.char_id || ""}">
+        <div class="goal-card ${hasNew ? "has-cel-pending" : ""}" data-cid="${c.char_id || ""}">
           <div class="goal-head">
             ${avatarHtml(c.head, c.name)}
             <div style="min-width:0;flex:1">
               <div class="goal-title">
                 <span>${esc(c.name)}</span>
                 ${c.pos ? `<span class="badge badge-blue">${esc(c.pos)}</span>` : ""}
-                ${c.has_rainbow_note ? '<span class="badge badge-note-rainbow">彩笔记</span>' : '<span class="badge">暂无彩笔记</span>'}
+                ${c.has_rainbow_note ? '<span class="badge badge-note-rainbow">彩笔记</span>' : ""}
+                ${newBadge}
               </div>
               <div class="goal-meta">均分 ${c.avg_rank ? c.avg_rank.toLocaleString() : "—"} · 累计 ${c.run_count} 局</div>
             </div>
           </div>
           <div class="goal-progress-row">
             <span class="num">最高 <strong style="color:${is10k ? "var(--gold-deep, var(--gold))" : "inherit"}">${c.best_rank ? c.best_rank.toLocaleString() : "—"}</strong></span>
-            <span class="panel-sub">点击查看配装 →</span>
           </div>
           <div class="pos-bar"><div class="pos-bar-fill" style="width:${pct}%;background:${is10k ? "var(--mint)" : "var(--accent)"}"></div></div>
         </div>
@@ -254,13 +293,36 @@ export function syncAssetAttentionDots(sync) {
     navDot.classList.toggle("hidden", !anyDirty);
     const navBtn = navDot.closest(".nav-btn");
     if (navBtn) {
-      navBtn.title = anyDirty && attn.summary ? `检测到资产变动：${attn.summary}（进入后可一键跟拍对齐）` : "";
+      navBtn.title = anyDirty
+        ? (attn.summary ? `检测到资产变动：${attn.summary}（进入后可一键跟拍对齐）` : "检测到笔记或器材库存变动（进入后可一键跟拍对齐）")
+        : "";
     }
   }
   const ownDot = $("sub-dot-own");
-  if (ownDot) ownDot.classList.toggle("hidden", !notesDirty);
+  if (ownDot) {
+    ownDot.classList.toggle("hidden", !notesDirty);
+    const ownBtn = ownDot.closest(".seg-btn");
+    if (ownBtn) {
+      const nReasons = Array.isArray(attn.notes_reasons) && attn.notes_reasons.length ? attn.notes_reasons.slice(0, 3).join("、") : "";
+      ownBtn.title = notesDirty
+        ? (attn.notes_hint || (nReasons ? `检测到近期${nReasons}，点此进入后可「跟拍对齐」同步最新自备笔记` : "检测到自备笔记变动，点此进入后可「跟拍对齐」同步最新库存"))
+        : "";
+    }
+  }
   const eqDot = $("sub-dot-equips");
-  if (eqDot) eqDot.classList.toggle("hidden", !equipsDirty);
+  if (eqDot) {
+    eqDot.classList.toggle("hidden", !equipsDirty);
+    const eqBtn = eqDot.closest(".seg-btn");
+    if (eqBtn) {
+      const eList = (Array.isArray(attn.equips_reasons) && attn.equips_reasons.length)
+        ? attn.equips_reasons
+        : ((sync && sync.equip_freshness && Array.isArray(sync.equip_freshness.dirty_reasons)) ? sync.equip_freshness.dirty_reasons : []);
+      const eReasons = eList.length ? eList.slice(0, 3).join("、") : "";
+      eqBtn.title = equipsDirty
+        ? (attn.equips_hint || (eReasons ? `检测到近期${eReasons}，点此进入后可「跟拍对齐」或手动补录核对` : ((sync && sync.equip_freshness && sync.equip_freshness.hint) || "检测到器材库存变动，点此进入后可「跟拍对齐」或手动补录核对")))
+        : "";
+    }
+  }
 }
 
 export async function triggerOverviewScan(btnEl, msgEl) {
@@ -467,6 +529,7 @@ export function renderTrendChart() {
     dot.addEventListener("mouseleave", () => tip.classList.add("hidden"));
     dot.addEventListener("click", () => {
       const r = runs[Number(dot.dataset.idx)];
+      state.selectedRunId = r.run_id;
       hooks.switchView?.("runs");
       hooks.selectRun?.(r.run_id);
     });
@@ -539,5 +602,664 @@ export function renderCloudSyncPanel(statusData) {
     } else {
       msgEl.textContent = "默认关闭，不产生任何网络请求。";
     }
+  }
+}
+
+/* ============================================================================
+ * 现存注册球员墙、跟拍控制栏与全盒筛选（事实展示，简洁克制）
+ * ========================================================================== */
+
+const ROSTER_POS_CN = { PG: "控卫", SG: "分卫", SF: "小前", PF: "大前", C: "中锋" };
+const ROSTER_SOURCE_LABEL = {
+  battle_replay: "战报真值",
+  manual_run: "育成日志",
+  visual_detail: "详情补全",
+  list_only: "列表跟拍",
+};
+
+function rosterTierBadgeClass(tier) {
+  const t = String(tier || "").toUpperCase();
+  if (t === "SSS") return "badge-roster-sss";
+  if (t === "SS+") return "badge-roster-ssp";
+  if (t === "SS") return "badge-roster-ss";
+  if (t === "S+") return "badge-roster-sp";
+  return "badge-blue";
+}
+
+function renderPosSuitBadges(card) {
+  const positions = Array.isArray(card.positions) ? card.positions : [];
+  const suit = (card.pos_suit && typeof card.pos_suit === "object") ? card.pos_suit : {};
+  if (!positions.length) return "";
+  const SUIT_NAME = { rainbow: "彩位", gold: "金位", purple: "紫位", gray: "灰位" };
+  return positions.map((p) => {
+    const lv = String(suit[p] || "");
+    const cls = lv === "rainbow"
+      ? "badge-pos-rainbow"
+      : (lv === "gold" ? "badge-pos-gold" : (lv === "purple" ? "badge-pos-purple" : "badge-pos-gray"));
+    const lbl = ROSTER_POS_CN[p] || p;
+    const suitTxt = SUIT_NAME[lv] ? ` · ${SUIT_NAME[lv]}` : "";
+    return `<span class="badge ${cls}" title="${esc(p)} 适性${esc(suitTxt)}">${esc(lbl)}</span>`;
+  }).join("");
+}
+
+function renderRosterToolbar(summary) {
+  const ctrlEl = $("overview-roster-controls");
+  if (!ctrlEl) return;
+
+  const hasRoster = Boolean(summary && summary.counts && summary.counts.active > 0);
+  const cfg = (summary && summary.config) || { cutoff_tier: "SS", min_score: 8500 };
+  const dirty = Boolean(summary && summary.dirty);
+  const dirtyTips = ((summary && summary.dirty_reasons) || []).map((r) => r.reason).filter(Boolean).join(" / ");
+  const isScanning = Boolean(state.rosterLiveScan && state.rosterLiveScan.active);
+
+  let curMode = state.rosterWallMode || "auto";
+  if (curMode === "auto") {
+    curMode = hasRoster ? "roster_best" : "history";
+  }
+
+  const segHtml = hasRoster ? `
+    <div class="seg" id="roster-wall-mode-seg">
+      <button type="button" class="seg-btn ${curMode === "roster_best" ? "active" : ""}" data-rmode="roster_best">现存主力</button>
+      <button type="button" class="seg-btn ${curMode === "roster_all" ? "active" : ""}" data-rmode="roster_all">现存全盒 (${summary.counts.active})</button>
+      <button type="button" class="seg-btn ${curMode === "history" ? "active" : ""}" data-rmode="history">历史战绩</button>
+    </div>
+  ` : "";
+
+  const dirtyHtml = dirty
+    ? `<span class="badge badge-warn" title="${esc(dirtyTips || "球员库发生变动")}">有新变动</span>`
+    : "";
+
+  const tierSelectHtml = state.online ? `
+    <select id="roster-cutoff-select" class="ctrl-select" title="跟拍收录与详情自动补全的最低段位（仅保留该段位及以上）">
+      ${["SSS", "SS+", "SS", "S+", "S"].map((t) =>
+        `<option value="${t}" ${cfg.cutoff_tier === t ? "selected" : ""}>≥ ${t}</option>`
+      ).join("")}
+    </select>
+  ` : "";
+
+  const scanBtnHtml = state.online ? `
+    <button type="button" class="action-btn ${isScanning ? "action-btn-danger" : "action-btn-primary"}" id="btn-roster-live-scan">
+      ${isScanning ? "⏹ 停止并入库" : "📷 跟拍注册球员"}
+    </button>
+  ` : "";
+
+  ctrlEl.innerHTML = `
+    ${dirtyHtml}
+    ${segHtml}
+    ${tierSelectHtml}
+    ${scanBtnHtml}
+  `;
+
+  ctrlEl.querySelectorAll("[data-rmode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.rosterWallMode = btn.dataset.rmode || "roster_best";
+      state.rosterSelectedKey = "";
+      renderOverview();
+    });
+  });
+
+  const selEl = $("roster-cutoff-select");
+  if (selEl) {
+    selEl.addEventListener("change", () => updateRosterCutoffTier(selEl.value));
+  }
+
+  const scanBtn = $("btn-roster-live-scan");
+  if (scanBtn) {
+    scanBtn.addEventListener("click", () => toggleRosterLiveScan());
+  }
+}
+
+async function updateRosterCutoffTier(tier) {
+  if (!state.online) return;
+  try {
+    const resp = await fetch("/api/roster/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cutoff_tier: tier, detail_filter_tier: tier }),
+    });
+    const data = await resp.json();
+    if (data && data.ok && state.overview) {
+      state.overview.roster_summary = data.roster_summary;
+      renderOverview();
+    }
+  } catch (err) {
+    console.warn("updateRosterCutoffTier failed:", err);
+  }
+}
+
+function renderRosterLiveScanBar() {
+  const bar = $("roster-live-scan-bar");
+  if (!bar) return;
+  const ls = state.rosterLiveScan;
+  const d = ls && ls.data;
+  if (!ls || (!ls.active && !(d && (d.committed || d.message || d.last_error)))) {
+    bar.classList.add("hidden");
+    bar.innerHTML = "";
+    return;
+  }
+
+  const active = Boolean(ls.active);
+  const committing = Boolean(active && d && (d.finalizing || d.phase_state === "committing"));
+  const cnt = Number((d && d.card_count) || 0);
+  const inTeam = Number((d && d.in_team_count) || 0);
+  const tier = (d && d.cutoff_tier) || "SS";
+  const minSc = Number((d && d.min_score) || 8500);
+  const defaultActiveMsg = (d && d.phase_state === "waiting")
+    ? `请切回游戏打开「注册球员」，慢滑至低于 ${tier}(${minSc}) 自动停`
+    : `已开启跟拍，慢滑至低于 ${tier}(${minSc}) 自动停`;
+  const msg = (d && (d.last_error || d.message)) || (active ? defaultActiveMsg : (d && d.committed ? "跟拍已完成入库" : "本次跟拍已停止"));
+  const commitRes = d && d.commit_result;
+  const doneDetail = (!active && commitRes && commitRes.ok)
+    ? ` · 新增 ${commitRes.added || 0} / 更新 ${commitRes.updated || 0}${commitRes.archived ? ` / 清理旧卡 ${commitRes.archived}` : ""}`
+    : "";
+  const badgeCls = active ? "badge-blue" : (d && d.committed ? "badge-green" : "badge-warn");
+  const badgeTxt = committing ? "入库中" : (active ? "跟拍中" : (d && d.committed ? "已入库" : "已停止"));
+
+  bar.className = `roster-scan-bar ${active ? "is-active" : "is-done"}`;
+  bar.innerHTML = `
+    <div class="roster-scan-bar-main">
+      <span class="badge ${badgeCls}">${badgeTxt}</span>
+      <span class="num">已收 <strong>${cnt}</strong> 张（编队 ${inTeam}）</span>
+      <span class="panel-sub">${esc(msg)}${esc(doneDetail)}</span>
+    </div>
+    ${!active ? '<button type="button" class="mini-btn" id="btn-roster-bar-close">收起</button>' : ""}
+  `;
+  const closeBtn = $("btn-roster-bar-close");
+  if (closeBtn) {
+    closeBtn.addEventListener("click", () => {
+      state.rosterLiveScan.data = null;
+      renderRosterLiveScanBar();
+    });
+  }
+}
+
+function _applyCompletedRosterScanData(data) {
+  if (data && data.roster_summary && state.overview) {
+    state.overview.roster_summary = data.roster_summary;
+    syncCelebrationState(state.overview, state.box);
+    const activeCnt = Number((data.roster_summary.counts && data.roster_summary.counts.active) || 0);
+    if (data.committed && activeCnt > 0 && (!state.rosterWallMode || state.rosterWallMode === "auto" || state.rosterWallMode === "history")) {
+      state.rosterWallMode = "roster_best";
+    }
+  }
+}
+
+async function toggleRosterLiveScan() {
+  if (!state.online) return;
+  const ls = state.rosterLiveScan;
+  if (ls.active) {
+    stopRosterPollTimer();
+    try {
+      const resp = await fetch("/api/roster/live-scan/stop", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ commit: true }),
+      });
+      const data = await resp.json();
+      ls.active = false;
+      ls.data = data;
+      _applyCompletedRosterScanData(data);
+      renderOverview();
+      if (data && (data.committed || !data.roster_summary)) {
+        await loadCoreData();
+      }
+    } catch (err) {
+      console.warn("stop roster live scan failed:", err);
+    }
+    return;
+  }
+
+  const sel = $("roster-cutoff-select");
+  const tier = sel ? sel.value : "SS";
+  try {
+    const resp = await fetch("/api/roster/live-scan/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cutoff_tier: tier, interval_sec: 0.15 }),
+    });
+    const data = await resp.json();
+    if (!data || !data.ok) {
+      ls.active = false;
+      ls.data = { message: (data && data.error) || "启动跟拍失败", committed: false };
+      renderRosterLiveScanBar();
+      return;
+    }
+    ls.active = Boolean(data.active);
+    ls.data = data;
+    renderOverview();
+    if (ls.active) {
+      startRosterPollTimer();
+    }
+  } catch (err) {
+    console.warn("start roster live scan failed:", err);
+  }
+}
+
+let _rosterPollInFlight = false;
+
+export function stopRosterPollTimer() {
+  if (state.rosterLiveScan && state.rosterLiveScan.timer) {
+    clearInterval(state.rosterLiveScan.timer);
+    state.rosterLiveScan.timer = null;
+  }
+}
+
+export async function pollRosterLiveScan() {
+  if (!state.online || _rosterPollInFlight) return;
+  _rosterPollInFlight = true;
+  try {
+    const resp = await fetch("/api/roster/live-scan/status", { cache: "no-store" });
+    const data = await resp.json();
+    state.rosterLiveScan.data = data;
+    if (!data || !data.active) {
+      state.rosterLiveScan.active = false;
+      stopRosterPollTimer();
+      _applyCompletedRosterScanData(data);
+      renderOverview();
+      if (data && (data.committed || !data.roster_summary)) {
+        await loadCoreData();
+      }
+    } else {
+      state.rosterLiveScan.active = true;
+      renderRosterLiveScanBar();
+    }
+  } catch (_) {
+    // 网络暂抖不打断轮询
+  } finally {
+    _rosterPollInFlight = false;
+  }
+}
+
+export function startRosterPollTimer() {
+  stopRosterPollTimer();
+  state.rosterLiveScan.timer = setInterval(pollRosterLiveScan, 450);
+}
+
+export async function refreshRosterSummarySilently() {
+  if (!state.online || !state.overview) return;
+  if (state.rosterLiveScan && state.rosterLiveScan.active) {
+    await pollRosterLiveScan();
+    return;
+  }
+  try {
+    const resp = await fetch("/api/roster", { cache: "no-store" });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    if (!data || !data.ok) return;
+    const prevTs = String((state.overview.roster_summary && state.overview.roster_summary.updated_at) || "");
+    const prevCnt = Number((state.overview.roster_summary && state.overview.roster_summary.counts && state.overview.roster_summary.counts.active) || 0);
+    const nextTs = String(data.updated_at || "");
+    const nextCnt = Number((data.counts && data.counts.active) || 0);
+    if (nextTs !== prevTs || nextCnt !== prevCnt) {
+      state.overview.roster_summary = data;
+      syncCelebrationState(state.overview, state.box);
+      if (state.view === "overview") {
+        renderOverview();
+      }
+    }
+  } catch (_) {}
+}
+
+function renderRosterWall(summary, mode, els) {
+  const { titleEl, subEl, bottomEl, filterBarEl, drawerEl } = els;
+  const counts = (summary && summary.counts) || {};
+  const allCards = (summary && summary.cards) || [];
+  const bestCards = (summary && summary.by_char_best) || [];
+  const isAll = mode === "roster_all";
+
+  if (titleEl) {
+    titleEl.textContent = isAll ? "现存注册球员全盒" : "现存主力球员墙";
+  }
+  if (subEl) {
+    const sweepLabel = summary.authoritative_sweep_ts
+      ? `核销于 ${String(summary.authoritative_sweep_ts).replace("T", " ").slice(5, 16)}`
+      : "增量收录";
+    subEl.textContent = `${counts.unique_chars || bestCards.length} 角色 · ${counts.active || allCards.length} 张现存 · ${counts.full || 0} 张含完整面板与技能 · ${sweepLabel}`;
+  }
+
+  // 全盒筛选条
+  if (filterBarEl) {
+    if (!isAll) {
+      filterBarEl.classList.add("hidden");
+      filterBarEl.innerHTML = "";
+    } else {
+      filterBarEl.classList.remove("hidden");
+      const posOpts = ["ALL", "PG", "SG", "SF", "PF", "C"];
+      const styleOpts = ["ALL", "全能", "技巧", "速度", "力量", "球商"];
+      const statusOpts = [
+        { v: "ALL", t: "全部状态" },
+        { v: "in_team", t: "编队中" },
+        { v: "full", t: "完整面板" },
+        { v: "needs_detail", t: "待补详情" },
+      ];
+      filterBarEl.innerHTML = `
+        <div class="roster-filter-group">
+          ${posOpts.map((p) => `<button type="button" class="mini-btn ${state.rosterFilterPos === p ? "active" : ""}" data-rfpos="${p}">${p === "ALL" ? "全位置" : (ROSTER_POS_CN[p] || p)}</button>`).join("")}
+        </div>
+        <div class="roster-filter-group">
+          ${styleOpts.map((s) => `<button type="button" class="mini-btn ${state.rosterFilterStyle === s ? "active" : ""}" data-rfstyle="${s}">${s === "ALL" ? "全流派" : s}</button>`).join("")}
+        </div>
+        <select id="roster-status-filter" class="ctrl-select">
+          ${statusOpts.map((o) => `<option value="${o.v}" ${state.rosterFilterStatus === o.v ? "selected" : ""}>${o.t}</option>`).join("")}
+        </select>
+        <input type="text" id="roster-kw-filter" class="ctrl-input" placeholder="搜角色名…" value="${esc(state.rosterFilterKw || "")}" />
+      `;
+      filterBarEl.querySelectorAll("[data-rfpos]").forEach((b) => {
+        b.addEventListener("click", () => {
+          state.rosterFilterPos = b.dataset.rfpos || "ALL";
+          renderOverview();
+        });
+      });
+      filterBarEl.querySelectorAll("[data-rfstyle]").forEach((b) => {
+        b.addEventListener("click", () => {
+          state.rosterFilterStyle = b.dataset.rfstyle || "ALL";
+          renderOverview();
+        });
+      });
+      const stSel = $("roster-status-filter");
+      if (stSel) {
+        stSel.addEventListener("change", () => {
+          state.rosterFilterStatus = stSel.value || "ALL";
+          renderOverview();
+        });
+      }
+      const kwInp = $("roster-kw-filter");
+      if (kwInp) {
+        kwInp.addEventListener("input", () => {
+          state.rosterFilterKw = kwInp.value || "";
+          renderOverview();
+        });
+      }
+    }
+  }
+
+  let list = isAll ? allCards.slice() : bestCards.slice();
+  if (isAll) {
+    if (state.rosterFilterPos && state.rosterFilterPos !== "ALL") {
+      list = list.filter((c) => (c.positions || []).includes(state.rosterFilterPos));
+    }
+    if (state.rosterFilterStyle && state.rosterFilterStyle !== "ALL") {
+      list = list.filter((c) => c.style === state.rosterFilterStyle);
+    }
+    if (state.rosterFilterStatus === "in_team") {
+      list = list.filter((c) => Boolean(c.in_team));
+    } else if (state.rosterFilterStatus === "full") {
+      list = list.filter((c) => c.completeness === "full");
+    } else if (state.rosterFilterStatus === "needs_detail") {
+      list = list.filter((c) => c.completeness !== "full");
+    }
+    const kw = String(state.rosterFilterKw || "").trim().toLowerCase();
+    if (kw) {
+      list = list.filter((c) => String(c.actor_name || "").toLowerCase().includes(kw));
+    }
+  }
+
+  const maxScore = list.length ? Math.max(...list.map((c) => Number(c.score || 0)), 10000) : 10000;
+
+  bottomEl.className = "goal-grid";
+  if (!list.length) {
+    bottomEl.innerHTML = `<div class="panel-sub" style="padding:18px 4px">当前筛选条件下暂无匹配球员。</div>`;
+  } else {
+    bottomEl.innerHTML = list.map((c) => {
+      const score = Number(c.score || 0);
+      const is10k = score >= 10000;
+      const pct = maxScore > 0 ? Math.min(100, Math.round((score / maxScore) * 100)) : 0;
+      const skCnt = (c.skill_ids || []).length;
+      const isSelected = state.rosterSelectedKey && state.rosterSelectedKey === c.card_key;
+      const copyHtml = (!isAll && Number(c.copy_count || 1) > 1)
+        ? `<span class="badge" title="现存同角色卡数">×${c.copy_count}</span>`
+        : "";
+      const teamHtml = c.in_team ? '<span class="badge badge-roster-team">编队中</span>' : "";
+      const pendingList = getPendingCelebrationsForChar(c.actor_id, c.positions || []);
+      const hasNewCel = pendingList.length > 0 && (!isAll || !c.card_key || pendingList.some((x) => !x.item.card_key || x.item.card_key === c.card_key));
+      const newCelBadge = hasNewCel
+        ? `<span class="cel-new-pill cel-new-pill-sm" title="点击展开庆祝本次突破">✦ 新突破</span>`
+        : "";
+      const footMeta = c.completeness === "full"
+        ? `<span>${skCnt} 技能 · ${esc(ROSTER_SOURCE_LABEL[c.data_source] || "完整")}</span>`
+        : `<span class="roster-need-detail">点开游戏详情自动补全</span>`;
+
+      return `
+        <div class="goal-card roster-card ${isSelected ? "is-selected" : ""} ${hasNewCel ? "has-cel-pending" : ""}" data-rkey="${esc(c.card_key)}" data-cid="${c.actor_id || ""}">
+          <div class="goal-head">
+            ${avatarHtml(c.head, c.actor_name)}
+            <div style="min-width:0;flex:1">
+              <div class="goal-title">
+                <span>${esc(c.actor_name || `#${c.actor_id}`)}</span>
+                <span class="badge ${rosterTierBadgeClass(c.tier)}">${esc(c.tier || "")}</span>
+                ${copyHtml}
+                ${teamHtml}
+                ${newCelBadge}
+              </div>
+              <div class="goal-meta roster-meta-pills">
+                ${renderPosSuitBadges(c)}
+                ${c.style ? `<span class="badge">${esc(c.style)}</span>` : ""}
+              </div>
+            </div>
+          </div>
+          <div class="goal-progress-row">
+            <span class="num"><strong style="color:${is10k ? "var(--gold-deep, var(--gold))" : "inherit"}">${score ? score.toLocaleString() : "—"}</strong></span>
+            <span class="panel-sub">${footMeta}</span>
+          </div>
+          <div class="pos-bar"><div class="pos-bar-fill" style="width:${pct}%;background:${is10k ? "var(--mint)" : "var(--accent)"}"></div></div>
+        </div>
+      `;
+    }).join("");
+
+    bottomEl.querySelectorAll(".roster-card[data-rkey]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const key = el.dataset.rkey || "";
+        const opening = state.rosterSelectedKey !== key;
+        state.rosterSelectedKey = opening ? key : "";
+        _rosterDrawerJustOpened = opening;
+        if (!opening) {
+          _activeRosterDrawerNote = null;
+        }
+        renderOverview();
+      });
+    });
+  }
+
+  renderRosterDetailDrawer(drawerEl, list, allCards);
+}
+
+function renderRosterDetailDrawer(drawerEl, visibleList, allCards) {
+  if (!drawerEl) return;
+  const key = state.rosterSelectedKey;
+  if (!key) {
+    drawerEl.classList.add("hidden");
+    drawerEl.innerHTML = "";
+    return;
+  }
+  const card = visibleList.find((c) => c.card_key === key) || allCards.find((c) => c.card_key === key);
+  if (!card) {
+    drawerEl.classList.add("hidden");
+    drawerEl.innerHTML = "";
+    return;
+  }
+
+  const rawStats = (card.stats_6d && Object.keys(card.stats_6d).length === 6) ? card.stats_6d : null;
+  const battleStats = (card.battle_stats_6d && Object.keys(card.battle_stats_6d).length === 6) ? card.battle_stats_6d : null;
+  const showStats = rawStats || battleStats;
+  const statsTag = rawStats
+    ? (card.stats_source === "manual_run" ? "裸卡六维 · 育成日志" : "裸卡六维 · 详情补全")
+    : (battleStats ? "实战六维 · 战报进场加成后" : "待点开游戏详情页补全六维");
+
+  const statsHtml = showStats ? `
+    <div class="roster-drawer-stats">
+      ${STAT_LIST.map((st) => `
+        <div class="roster-stat-cell">
+          <span class="roster-stat-lbl">${esc(st.name)}</span>
+          <span class="roster-stat-val num">${Number(showStats[st.id] || 0).toLocaleString()}</span>
+        </div>
+      `).join("")}
+    </div>
+  ` : `<p class="panel-sub">在游戏中点开该球员详情页（已开启自动监听）即可自动补齐裸卡六维与技能。</p>`;
+
+  const skillNames = card.skill_names || [];
+  const unverified = (card.unverified_skills || []).map((u) => u.raw_text || "").filter(Boolean);
+  const skillsHtml = (skillNames.length || unverified.length) ? `
+    <div class="roster-drawer-skills">
+      ${skillNames.map((n, idx) => {
+        const sid = (card.skill_ids || [])[idx] || 0;
+        const cls = sid >= 1000000 && sid < 2000000
+          ? "badge-note-rainbow"
+          : (sid >= 2000000 ? "badge-green" : "badge-blue");
+        return `<span class="badge ${cls}">${esc(n)}</span>`;
+      }).join("")}
+      ${unverified.map((u) => `<span class="badge">${esc(u)}（待核验）</span>`).join("")}
+    </div>
+  ` : `<p class="panel-sub">暂无技能记录</p>`;
+
+  // 检测该角色是否有刚突破尚未庆祝的纪录，点开抽屉即触发专属庆祝！
+  const pendingItems = getPendingCelebrationsForChar(card.actor_id, card.positions || []);
+  let freshEvent = null;
+  if (pendingItems.length > 0) {
+    const posEv = pendingItems.find((x) => x.item && x.item.kind === "pos_record");
+    const charEv = pendingItems.find((x) => x.item && x.item.kind === "char_pb");
+    const rainEv = pendingItems.find((x) => x.item && x.item.kind === "char_first_rainbow");
+    const primary = (posEv || charEv || rainEv).item;
+    let label = "突破新高";
+    let sub = "";
+    let theme = "gold";
+    let palette = "gold";
+    let handoffLine = "";
+    if (primary.kind === "pos_record") {
+      label = primary.throne_change ? `${primary.pos} 新王登顶` : `${primary.pos} 新纪录`;
+      sub = primary.delta > 0 ? `+${primary.delta}` : "";
+      handoffLine = formatHandoffSummary(Object.assign({ scope: "pos" }, primary));
+    } else if (primary.kind === "char_pb") {
+      label = primary.crossed_10k ? "首次破万" : (primary.tier_up ? primary.tier_up : "个人新高");
+      sub = primary.delta > 0 ? `+${primary.delta}` : "";
+      handoffLine = formatHandoffSummary(Object.assign({ scope: "char" }, primary));
+    } else if (primary.kind === "char_first_rainbow") {
+      label = "首获 7 阶彩笔记";
+      sub = primary.score ? `${primary.score} 分` : "";
+      theme = "rainbow";
+      palette = "rainbow";
+    }
+    freshEvent = {
+      card_key: card.card_key,
+      label,
+      sub,
+      theme,
+      palette,
+      handoffLine,
+      isRainbow: primary.kind === "char_first_rainbow",
+      keys: pendingItems.map((x) => x.key),
+    };
+    _activeRosterDrawerNote = freshEvent;
+    consumePendingKeys(freshEvent.keys);
+    // 同步消掉刚点中卡片上的未读角标
+    const openedCard = document.querySelector(`.roster-card[data-rkey="${CSS.escape(card.card_key)}"]`);
+    if (openedCard) {
+      openedCard.classList.remove("has-cel-pending");
+      openedCard.querySelectorAll(".cel-new-pill").forEach((n) => n.remove());
+    }
+  } else if (_activeRosterDrawerNote && _activeRosterDrawerNote.card_key !== card.card_key) {
+    _activeRosterDrawerNote = null;
+  }
+
+  // 若无未读，判断该卡本身是否是全队/位置领跑者，给一枚安静可点击回味的纪念章
+  const positions = (state.overview && state.overview.positions) || [];
+  const heldPos = positions.find((p) => p && p.best_char && p.best_char === card.actor_name && Number(p.best_rank || 0) > 0);
+  const topCardScore = allCards.reduce((m, c) => Math.max(m, Number(c.score || 0)), 0);
+  const isRosterTop = topCardScore > 0 && Number(card.score || 0) === topCardScore;
+
+  let stampHtml = "";
+  let handoffHtml = "";
+  const activeNote = _activeRosterDrawerNote && _activeRosterDrawerNote.card_key === card.card_key ? _activeRosterDrawerNote : null;
+  if (activeNote) {
+    stampHtml = renderCelebrationStampHtml({
+      label: activeNote.label,
+      sub: activeNote.sub,
+      theme: activeNote.theme,
+      palette: activeNote.palette,
+      isFresh: Boolean(freshEvent),
+    });
+    if (activeNote.handoffLine) {
+      handoffHtml = `<div class="celebration-handoff-bar"><span class="celebration-handoff-dot" aria-hidden="true">✦</span><span>${esc(activeNote.handoffLine)}</span></div>`;
+    }
+  } else if (isRosterTop) {
+    stampHtml = renderCelebrationStampHtml({
+      label: "现存全盒第一",
+      theme: "gold",
+      palette: "gold",
+    });
+  } else if (heldPos) {
+    stampHtml = renderCelebrationStampHtml({
+      label: `${heldPos.pos} 纪录保持`,
+      theme: "gold",
+      palette: "gold",
+    });
+  } else if (Number(card.score || 0) >= 11500) {
+    stampHtml = renderCelebrationStampHtml({
+      label: "SSS 殿堂卡",
+      theme: "rainbow",
+      palette: "rainbow",
+    });
+  }
+
+  drawerEl.classList.remove("hidden");
+  drawerEl.innerHTML = `
+    <div class="roster-drawer-head">
+      <div class="roster-drawer-title">
+        ${avatarHtml(card.head, card.actor_name)}
+        <strong>${esc(card.actor_name)}</strong>
+        <span class="badge ${rosterTierBadgeClass(card.tier)}">${esc(card.tier)} ${Number(card.score || 0).toLocaleString()}</span>
+        ${stampHtml}
+        ${renderPosSuitBadges(card)}
+        <span class="panel-sub">${esc(statsTag)}</span>
+      </div>
+      <div class="roster-drawer-actions">
+        <button type="button" class="mini-btn" id="btn-roster-goto-planner">查看笔记与配装 →</button>
+        <button type="button" class="mini-btn" id="btn-roster-close-drawer">关闭</button>
+      </div>
+    </div>
+    ${handoffHtml}
+    ${statsHtml}
+    ${skillsHtml}
+  `;
+
+  bindStampReplayButtons(drawerEl);
+  const shouldScrollDrawer = _rosterDrawerJustOpened;
+  _rosterDrawerJustOpened = false;
+  if (shouldScrollDrawer) {
+    requestAnimationFrame(() => {
+      drawerEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+  }
+  if (freshEvent) {
+    const fireDrawerFx = () => {
+      if (!document.body.contains(drawerEl) || drawerEl.classList.contains("hidden")) return;
+      const stampEl = drawerEl.querySelector(".celebration-stamp");
+      if (stampEl) triggerStampPop(stampEl);
+      burstCelebration(stampEl || drawerEl, { palette: freshEvent.palette || "gold", count: 36 });
+      if (freshEvent.isRainbow) {
+        flashHoloElement(drawerEl, false);
+      }
+    };
+    if (shouldScrollDrawer) {
+      setTimeout(fireDrawerFx, 240);
+    } else {
+      requestAnimationFrame(fireDrawerFx);
+    }
+  }
+
+  const gotoBtn = $("btn-roster-goto-planner");
+  if (gotoBtn) {
+    gotoBtn.addEventListener("click", () => {
+      if (card.actor_id) {
+        hooks.openPlannerForChar?.(Number(card.actor_id), { manual: true, scrollTop: true });
+      }
+    });
+  }
+  const closeBtn = $("btn-roster-close-drawer");
+  if (closeBtn) {
+    closeBtn.addEventListener("click", () => {
+      state.rosterSelectedKey = "";
+      _activeRosterDrawerNote = null;
+      renderOverview();
+    });
   }
 }

@@ -51,24 +51,9 @@
       </nav>
 
       <div class="topbar-actions">
-        <button id="live-pulse-btn" class="live-pulse-pill" type="button" aria-expanded="false" aria-controls="live-drawer" title="点击展开/收起实时育成监测抽屉">
+        <button id="live-pulse-btn" class="live-pulse-pill" type="button" aria-expanded="false" aria-controls="live-drawer" title="点击展开实时育成监测抽屉">
           <span class="live-pulse-dot" id="live-pulse-dot" aria-hidden="true"></span>
           <span class="live-pulse-text" id="conn-badge">连接中…</span>
-        </button>
-        <button id="btn-export-diag" class="icon-btn" type="button" title="导出脱敏战绩与日志诊断包（遇到数据异常时点此导出发给开发者）" aria-label="导出脱敏诊断包">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M8 2l1.88 1.88" />
-            <path d="M14.12 3.88L16 2" />
-            <path d="M9 7.13v-1a3.003 3.003 0 1 1 6 0v1" />
-            <path d="M12 20c-3.3 0-6-2.7-6-6v-3a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v3c0 3.3-2.7 6-6 6" />
-            <path d="M12 20v-9" />
-            <path d="M6.53 9C4.6 8.8 3 7.1 3 5" />
-            <path d="M6 13H2" />
-            <path d="M3 21c0-2.1 1.7-3.9 3.8-4" />
-            <path d="M20.97 5c0 2.1-1.6 3.8-3.5 4" />
-            <path d="M22 13h-4" />
-            <path d="M17.2 17c2.1.1 3.8 1.9 3.8 4" />
-          </svg>
         </button>
         <button id="btn-refresh-all" class="icon-btn" type="button" title="同步新完赛战绩与日志详情" aria-label="同步新完赛战绩与日志详情">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -77,6 +62,12 @@
           </svg>
         </button>
         <button id="btn-theme" class="icon-btn" type="button" title="切换深色/浅色主题" aria-label="切换深色/浅色主题"></button>
+        <button id="btn-settings" class="icon-btn" type="button" aria-expanded="false" aria-controls="settings-drawer" title="作战室设置" aria-label="作战室设置">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </svg>
+        </button>
       </div>
     </div>
   </header>
@@ -89,10 +80,7 @@
 
       <section class="panel">
         <div class="panel-head">
-          <div>
-            <h2 class="panel-title">5 位置最高评分底座</h2>
-            <p class="panel-sub">决定满级 10 级托管的同位置预估上限（×0.97），点击卡片直达对应纪录局复盘</p>
-          </div>
+          <h2 class="panel-title">5 位置最高评分底座</h2>
           <span class="pill" id="pos-base-summary">—</span>
         </div>
         <div class="pos-grid" id="overview-positions"></div>
@@ -100,10 +88,7 @@
 
       <section class="panel">
         <div class="panel-head">
-          <div>
-            <h2 class="panel-title">历史育成评分走势</h2>
-            <p class="panel-sub">悬停查看明细，点击任意节点跳入单局深度复盘</p>
-          </div>
+          <h2 class="panel-title">历史育成评分走势</h2>
           <div class="head-controls">
             <select id="trend-char-filter" class="ctrl-select">
               <option value="">全部主力</option>
@@ -125,49 +110,17 @@
         <div class="panel-head">
           <div>
             <h2 class="panel-title" id="overview-bottom-title">主力战绩速览墙</h2>
-            <p class="panel-sub" id="overview-bottom-sub">按历史最高评分降序汇总各主力表现，点击卡片直达对应角色的笔记与配装</p>
+            <p class="panel-sub" id="overview-bottom-sub"></p>
           </div>
-          <div class="head-controls">
+          <div class="head-controls" id="overview-roster-controls">
             <span class="panel-sub" id="overview-updated"></span>
           </div>
         </div>
+        <div id="roster-live-scan-bar" class="roster-scan-bar hidden"></div>
+        <div id="roster-filter-bar" class="roster-filter-bar hidden"></div>
         <div id="overview-warnings"></div>
         <div class="goal-grid" id="overview-bottlenecks"></div>
-      </section>
-
-      <section class="panel cloud-sync-panel" id="cloud-sync-panel">
-        <details class="cloud-sync-details" id="cloud-sync-details">
-          <summary class="cloud-sync-summary">
-            <span class="cloud-sync-title">☁️ 多端加密漫游</span>
-            <span class="cloud-sync-brief" id="cloud-sync-summary-badge">未开启 · 仅本机保存</span>
-          </summary>
-          <div class="cloud-sync-body" id="cloud-sync-body">
-            <p class="cloud-sync-desc">默认关闭 · 自愿开启后，本地用你的口令端到端加密同步笔记、器材池与偏科偏好，云端只存密文。</p>
-            <div class="cloud-sync-row">
-              <label class="chk-pill cloud-sync-toggle">
-                <input type="checkbox" id="cloud-sync-enabled" />
-                <span>开启多端自动漫游</span>
-              </label>
-              <span class="badge" id="cloud-sync-uid-badge">账号锚点探测中…</span>
-              <span class="panel-sub" id="cloud-sync-ver-meta"></span>
-            </div>
-            <div class="cloud-sync-row">
-              <input id="cloud-sync-passphrase" class="ctrl-input grow" type="text" placeholder="输入或生成漫游口令（例：北空-三分-8421，跨端填同一个即可）" autocomplete="off" />
-              <button type="button" class="action-btn" id="btn-cloud-gen-pass">🎲 随机口令</button>
-              <button type="button" class="action-btn action-btn-primary" id="btn-cloud-save">保存设置</button>
-              <button type="button" class="action-btn" id="btn-cloud-sync-now">🔄 立即同步</button>
-            </div>
-            <div class="cloud-sync-meta-row">
-              <span class="panel-sub" id="cloud-sync-status-msg"></span>
-              <details class="cloud-sync-adv">
-                <summary>自定义节点</summary>
-                <div class="cloud-sync-adv-inner">
-                  <input id="cloud-sync-endpoint" class="ctrl-input grow" type="url" placeholder="默认使用官方只读中转节点" autocomplete="off" />
-                </div>
-              </details>
-            </div>
-          </div>
-        </details>
+        <div id="roster-detail-drawer" class="roster-detail-drawer hidden"></div>
       </section>
     </section>
 
@@ -204,10 +157,7 @@
     <section id="view-box" class="view-panel">
       <section class="panel">
         <div class="panel-head">
-          <div>
-            <h2 class="panel-title">实盘开局配对器</h2>
-            <p class="panel-sub">基于本地自备笔记、好友可借笔记与自有 SSR 器材练度，实时计算最优开局组合</p>
-          </div>
+          <h2 class="panel-title">实盘开局配对器</h2>
           <div class="head-controls">
             <div class="seg" id="planner-mode-seg">
               <button type="button" class="seg-btn active" data-mode="score">冲评分</button>
@@ -388,7 +338,7 @@
     </section>
   </main>
 
-  <!-- ==================== 顶栏右侧滑出：实时监测抽屉 ==================== -->
+  <!-- ==================== 顶栏右侧滑出：实时育成监测抽屉 ==================== -->
   <div id="live-drawer-backdrop" class="live-drawer-backdrop hidden" aria-hidden="true">
     <aside id="live-drawer" class="live-drawer" role="dialog" aria-modal="true" aria-labelledby="live-status-label">
       <div class="live-drawer-head">
@@ -399,7 +349,7 @@
             <div class="panel-sub" id="live-status-meta">—</div>
           </div>
         </div>
-        <button id="btn-live-drawer-close" class="icon-btn" type="button" title="收起实时抽屉 (Esc)" aria-label="收起实时抽屉">✕</button>
+        <button id="btn-live-drawer-close" class="icon-btn" type="button" title="收起抽屉 (Esc)" aria-label="收起抽屉">✕</button>
       </div>
 
       <div class="live-drawer-toolbar">
@@ -415,6 +365,85 @@
       </div>
 
       <div id="live-main-body" class="live-drawer-body"></div>
+    </aside>
+  </div>
+
+  <!-- ==================== 顶栏右侧滑出：作战室设置抽屉 ==================== -->
+  <div id="settings-drawer-backdrop" class="live-drawer-backdrop hidden" aria-hidden="true">
+    <aside id="settings-drawer" class="live-drawer settings-drawer" role="dialog" aria-modal="true" aria-labelledby="settings-drawer-title">
+      <div class="live-drawer-head">
+        <div>
+          <div class="live-status-title" id="settings-drawer-title">作战室设置</div>
+          <div class="panel-sub">动效偏好、多端加密漫游与排查诊断</div>
+        </div>
+        <button id="btn-settings-drawer-close" class="icon-btn" type="button" title="关闭设置 (Esc)" aria-label="关闭设置">✕</button>
+      </div>
+
+      <div class="live-drawer-body drawer-settings-body">
+        <section class="drawer-setting-card">
+          <div class="drawer-setting-head">
+            <div class="drawer-setting-title-row">
+              <h3 class="drawer-setting-title">✦ 纪念彩蛋与动效</h3>
+              <button
+                type="button"
+                class="setting-help-tip"
+                aria-label="刷新位置/角色最高分或首次收获 7 阶彩笔记后，点开对应角色与复盘时触发轻彩带和闪卡光效（始终尊重系统「减少动态效果」设置）。"
+                data-tip="刷新位置/角色最高分或首次收获 7 阶彩笔记后，点开对应角色与复盘时触发轻彩带和闪卡光效（始终尊重系统「减少动态效果」设置）。"
+              >?</button>
+            </div>
+            <button type="button" class="mini-btn" id="btn-setting-cel-test">试放彩带</button>
+          </div>
+          <label class="chk-pill drawer-setting-toggle">
+            <input type="checkbox" id="setting-celebration-enabled" checked />
+            <span>开启突破纪念彩蛋动效</span>
+          </label>
+        </section>
+
+        <section class="drawer-setting-card cloud-sync-panel" id="cloud-sync-panel">
+          <div class="drawer-setting-head">
+            <h3 class="drawer-setting-title">☁️ 多端加密漫游</h3>
+            <span class="cloud-sync-brief" id="cloud-sync-summary-badge">未开启 · 仅本机保存</span>
+          </div>
+          <div class="cloud-sync-body drawer-cloud-body" id="cloud-sync-body">
+            <p class="cloud-sync-desc">默认关闭 · 自愿开启后，本地用你的口令端到端加密同步笔记、器材池与偏科偏好，云端只存密文。</p>
+            <div class="cloud-sync-row">
+              <label class="chk-pill cloud-sync-toggle">
+                <input type="checkbox" id="cloud-sync-enabled" />
+                <span>开启多端自动漫游</span>
+              </label>
+              <span class="badge" id="cloud-sync-uid-badge">账号锚点探测中…</span>
+              <span class="panel-sub" id="cloud-sync-ver-meta"></span>
+            </div>
+            <div class="cloud-sync-row">
+              <input id="cloud-sync-passphrase" class="ctrl-input grow" type="text" placeholder="输入或生成漫游口令（例：北空-三分-8421）" autocomplete="off" />
+              <button type="button" class="action-btn action-btn-sm" id="btn-cloud-gen-pass">🎲 随机口令</button>
+            </div>
+            <div class="cloud-sync-row">
+              <button type="button" class="action-btn action-btn-sm action-btn-primary" id="btn-cloud-save">保存设置</button>
+              <button type="button" class="action-btn action-btn-sm" id="btn-cloud-sync-now">🔄 立即同步</button>
+              <span class="panel-sub" id="cloud-sync-status-msg"></span>
+            </div>
+            <div class="cloud-sync-meta-row">
+              <details class="cloud-sync-adv">
+                <summary>自定义节点</summary>
+                <div class="cloud-sync-adv-inner">
+                  <input id="cloud-sync-endpoint" class="ctrl-input grow" type="url" placeholder="默认使用官方只读中转节点" autocomplete="off" />
+                </div>
+              </details>
+            </div>
+          </div>
+        </section>
+
+        <section class="drawer-setting-card">
+          <div class="drawer-setting-head">
+            <h3 class="drawer-setting-title">排查与诊断</h3>
+          </div>
+          <p class="drawer-setting-desc">导出脱敏后的战绩与日志摘要包；遇到数据识别异常或反馈问题时可一键打包发给开发者。</p>
+          <div class="drawer-setting-actions">
+            <button id="btn-export-diag" class="action-btn action-btn-sm" type="button">导出脱敏诊断包</button>
+          </div>
+        </section>
+      </div>
     </aside>
   </div>
 

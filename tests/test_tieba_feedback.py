@@ -128,42 +128,75 @@ class TestTiebaFeedbackUpgrades(unittest.TestCase):
         return st
 
     def test_live_coach_archetype_detection_and_weekend_tuning(self):
-        """验证流派自动识别（训练流中性零副作用 / 白神商店流 / 野上+羽濑川扭蛋流 / 小游戏流）与周末评估联动。"""
-        # 1. 经典训练流（真崎/闪堂/百目鬼/龙宫寺/希雅）-> 全中性
-        st_train = self._make_weekend_state(1002, [1030, 1007, 1013, 1046])
-        arch_train = lc.detect_lineup_archetype(st_train, self.strategy)
-        self.assertEqual(arch_train["archetype"], "training")
-        self.assertEqual(arch_train["keep_gold_mult"], 1.0)
-        self.assertEqual(arch_train["work_ev_bonus"], 0.0)
-        self.assertEqual(arch_train["gasha_ev_mult"], 1.0)
-        self.assertFalse(arch_train["shop_stat_weekend_buy"])
+        """验证流派安全收敛（默认训练流不因阵容暗改倍率；仅显式选择实验流派才启用对应倍率与警示）。"""
+        store_strat = lc.load_strategy("store_flow")
+        gacha_strat = lc.load_strategy("gacha_flow")
+        mg_strat = lc.load_strategy("minigame_flow")
 
-        # 2. 白神商店流（白神1045 + 羽田1011 + 清水1023 + 野上1037，练龙宫寺1002）
+        # 1. 默认训练流下，无论带训练核、白神商店核、野上扭蛋核还是小游戏核，倍率严格保持中性且不误标实验
+        st_train = self._make_weekend_state(1002, [1030, 1007, 1013, 1046])
         st_store = self._make_weekend_state(1002, [1045, 1011, 1023, 1037])
-        arch_store = lc.detect_lineup_archetype(st_store, self.strategy)
+        st_gacha = self._make_weekend_state(1002, [1037, 1029, 1021, 1032])
+        st_mg = self._make_weekend_state(1002, [1015, 1017, 1018, 1022])
+        for st_case, expected_detected in (
+            (st_train, "training"),
+            (st_store, "store"),
+            (st_gacha, "gacha"),
+            (st_mg, "minigame"),
+        ):
+            arch_default = lc.detect_lineup_archetype(st_case, self.strategy)
+            self.assertEqual(arch_default["archetype"], "training")
+            self.assertEqual(arch_default["detected_archetype"], expected_detected)
+            self.assertFalse(arch_default["is_experimental"])
+            self.assertEqual(arch_default["keep_gold_mult"], 1.0)
+            self.assertEqual(arch_default["work_ev_bonus"], 0.0)
+            self.assertEqual(arch_default["gasha_ev_mult"], 1.0)
+            self.assertEqual(arch_default["minigame_ev_mult"], 1.0)
+            self.assertFalse(arch_default["shop_stat_weekend_buy"])
+
+        # 2. 显式选择商店流（白神1045 + 羽田1011 + 清水1023 + 野上1037，练龙宫寺1002）
+        arch_store = lc.detect_lineup_archetype(st_store, store_strat)
         self.assertEqual(arch_store["archetype"], "store")
+        self.assertTrue(arch_store["is_experimental"])
+        self.assertIn("实验", arch_store["badge"])
         self.assertTrue(arch_store["shop_stat_weekend_buy"])
         self.assertGreater(arch_store["keep_gold_mult"], 1.2)
-        self.assertGreater(arch_store["work_ev_bonus"], 10.0)
+        self.assertEqual(arch_store["work_ev_bonus"], 4.0)
         self.assertLess(arch_store["gasha_ev_mult"], 1.0)
 
-        # 3. 野上+羽濑川扭蛋流（野上1037 + 羽濑川1029 + 千圣1021 + 先斗1032）
-        st_gacha = self._make_weekend_state(1002, [1037, 1029, 1021, 1032])
-        arch_gacha = lc.detect_lineup_archetype(st_gacha, self.strategy)
+        # 3. 显式选择扭蛋流与小游戏流
+        arch_gacha = lc.detect_lineup_archetype(st_gacha, gacha_strat)
         self.assertEqual(arch_gacha["archetype"], "gacha")
+        self.assertTrue(arch_gacha["is_experimental"])
+        self.assertIn("实验", arch_gacha["badge"])
         self.assertGreater(arch_gacha["gasha_ev_mult"], 1.05)
         self.assertGreater(arch_gacha["keep_gold_mult"], 1.1)
 
-        # 4. 商店流留钱边际价值 > 训练流；商店流在普通池中对打工权重更高
-        self.assertGreater(lc.calc_keep_gold_ev(100, st_store), lc.calc_keep_gold_ev(100, st_train))
-        res_store = lc.evaluate_weekend_and_shop(st_store, self.strategy)
-        res_gacha = lc.evaluate_weekend_and_shop(st_gacha, self.strategy)
+        arch_mg = lc.detect_lineup_archetype(st_mg, mg_strat)
+        self.assertEqual(arch_mg["archetype"], "minigame")
+        self.assertTrue(arch_mg["is_experimental"])
+        self.assertIn("实验", arch_mg["badge"])
+        self.assertGreater(arch_mg["minigame_ev_mult"], 1.1)
+
+        # 4. 显式商店流留钱边际价值 > 训练流；周末标题显式携带实验标记
+        self.assertGreater(
+            lc.calc_keep_gold_ev(100, st_store, strategy=store_strat),
+            lc.calc_keep_gold_ev(100, st_train, strategy=self.strategy),
+        )
+        res_store = lc.evaluate_weekend_and_shop(st_store, store_strat)
+        res_gacha = lc.evaluate_weekend_and_shop(st_gacha, gacha_strat)
+        res_mg = lc.evaluate_weekend_and_shop(st_mg, mg_strat)
         self.assertEqual(res_store["lineup_archetype"]["archetype"], "store")
         self.assertIn("商店流", res_store["day_tag"])
+        self.assertIn("实验", res_store["day_tag"])
         self.assertEqual(res_gacha["lineup_archetype"]["archetype"], "gacha")
         self.assertIn("扭蛋流", res_gacha["day_tag"])
+        self.assertIn("实验", res_gacha["day_tag"])
+        self.assertEqual(res_mg["lineup_archetype"]["archetype"], "minigame")
+        self.assertIn("小游戏流", res_mg["day_tag"])
+        self.assertIn("实验", res_mg["day_tag"])
 
-        # 5. 商店流遇到 #82 彩蛋笔记时依旧 100% 必拿，不被降温系数误伤
+        # 5. 显式商店流遇到 #82 彩蛋笔记时依旧 100% 必拿，不被降温系数误伤
         st_store_82 = self._make_weekend_state(
             1002,
             [1045, 1011, 1023, 1037],
@@ -174,9 +207,24 @@ class TestTiebaFeedbackUpgrades(unittest.TestCase):
                 {"idx": 3, "cfg_id": 1002, "price": 60, "mates": 0},
             ],
         )
-        res_store_82 = lc.evaluate_weekend_and_shop(st_store_82, self.strategy)
+        res_store_82 = lc.evaluate_weekend_and_shop(st_store_82, store_strat)
         self.assertEqual(res_store_82["best_act"], (6, 17))
         self.assertIn("笔记", res_store_82["best_compact"])
+
+        # 6. 贴身角标顶栏仅在实验流派时追加「未实测」实验提醒，训练流零噪音
+        import hud_badges
+        _, trough_train = hud_badges.build_badges_for_mode(
+            "ycjm01", st_train, strategy=self.strategy, last_turn_scored=[]
+        )
+        _, trough_store = hud_badges.build_badges_for_mode(
+            "ycjm01", st_store, strategy=store_strat, last_turn_scored=[]
+        )
+        _, trough_mg = hud_badges.build_badges_for_mode(
+            "ycjm01", st_mg, strategy=mg_strat, last_turn_scored=[]
+        )
+        self.assertNotIn("未实测", trough_train)
+        self.assertIn("商店流·未实测", trough_store)
+        self.assertIn("小游戏流·未实测", trough_mg)
 
     def test_verified_mechanics_db_contains_tieba_entries(self):
         """验证已验证机制库 JSON & Markdown 均已同步收录本次贴吧 Fact-Check 新条目。"""

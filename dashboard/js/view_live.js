@@ -112,6 +112,9 @@ export function openLiveDrawer() {
   const backdrop = $("live-drawer-backdrop");
   const btn = $("live-pulse-btn");
   if (!backdrop) return;
+  if (state.settingsDrawerOpen) {
+    hooks.closeSettingsDrawer?.();
+  }
   state.liveDrawerOpen = true;
   backdrop.classList.remove("hidden");
   backdrop.setAttribute("aria-hidden", "false");
@@ -185,6 +188,24 @@ export async function pollLiveNow() {
   }
 }
 
+function renderStrategyWarningHtml(edu) {
+  const s = edu && edu.strategy;
+  if (!s || !s.is_experimental) return "";
+  const shortLabel = s.short_label || "非训练流";
+  const repo = (s.github_repo || "EjuneG/HoopCoach").replace(/^\/+|\/+$/g, "");
+  const issueUrl = `https://github.com/${repo}/issues/new?title=${encodeURIComponent(`[建议] ${shortLabel}策略实测反馈`)}`;
+  return `
+    <div class="strategy-exp-banner" role="alert">
+      <div class="strategy-exp-title">⚠️ 实验性流派提醒：当前使用「${esc(shortLabel)}」（尚未实测）</div>
+      <div class="strategy-exp-desc">
+        目前仅<strong>训练流</strong>经过多轮实机测试验证，其余流派与小游戏策略仍为早期实验版，请谨慎试用。欢迎通过
+        <a href="${esc(issueUrl)}" target="_blank" rel="noopener noreferrer">GitHub Issue</a>
+        或桌面控制台反馈入口分享实测思路、建议或对局日志，一起参与工具建设！
+      </div>
+    </div>
+  `;
+}
+
 export function renderLive(data) {
   const dot = $("live-status-dot");
   const isRun = data.status === "running_edu";
@@ -251,6 +272,7 @@ export function renderLive(data) {
 
     host.innerHTML = `
       <div class="live-drawer-stack">
+        ${renderStrategyWarningHtml(e)}
         <section class="panel">${leftPanelHtml}</section>
         <section class="panel">
           <h3 class="panel-title" style="margin-bottom:10px">军师此刻判断</h3>
@@ -327,6 +349,7 @@ export function renderLive(data) {
 
   host.innerHTML = `
     <div class="live-drawer-stack">
+      ${renderStrategyWarningHtml(e)}
       <section class="panel">
         <div class="run-hero">
           <div class="run-hero-left">

@@ -617,10 +617,89 @@ MINIGAME_CFG_CATALOG = {
 }
 
 
+STRATEGY_CATALOG: dict[str, dict] = {
+    "training_flow": {
+        "key": "training_flow",
+        "archetype": "training",
+        "label": "训练流（均衡 · 已实测）",
+        "short_label": "训练流",
+        "experimental": False,
+    },
+    "store_flow": {
+        "key": "store_flow",
+        "archetype": "store",
+        "label": "商店流（实验性 · 未实测）",
+        "short_label": "商店流",
+        "experimental": True,
+    },
+    "gacha_flow": {
+        "key": "gacha_flow",
+        "archetype": "gacha",
+        "label": "扭蛋流（实验性 · 未实测）",
+        "short_label": "扭蛋流",
+        "experimental": True,
+    },
+    "minigame_flow": {
+        "key": "minigame_flow",
+        "archetype": "minigame",
+        "label": "小游戏流（实验性 · 未实测）",
+        "short_label": "小游戏流",
+        "experimental": True,
+    },
+}
+
+STRATEGY_OPTIONS: list[tuple[str, str]] = [
+    (k, meta["label"]) for k, meta in STRATEGY_CATALOG.items()
+]
+
+
+def get_strategy_meta(strategy_or_name=None) -> dict:
+    """统一解析策略名或策略字典对应的流派元数据（单一真值，默认回落训练流）。"""
+    key = ""
+    if isinstance(strategy_or_name, str):
+        key = strategy_or_name.strip()
+    elif isinstance(strategy_or_name, dict):
+        key = str(strategy_or_name.get("_strategy_key") or "").strip()
+        if not key:
+            arch = str(strategy_or_name.get("archetype") or "").strip().lower()
+            if arch in ("store", "gacha", "minigame", "training"):
+                key = {
+                    "training": "training_flow",
+                    "store": "store_flow",
+                    "gacha": "gacha_flow",
+                    "minigame": "minigame_flow",
+                }[arch]
+        if not key:
+            sname = str(strategy_or_name.get("name") or "")
+            if "商店流" in sname or "Store Flow" in sname:
+                key = "store_flow"
+            elif "扭蛋" in sname or "Gacha" in sname:
+                key = "gacha_flow"
+            elif "小游戏" in sname or "Minigame" in sname:
+                key = "minigame_flow"
+            else:
+                key = "training_flow"
+    meta = dict(STRATEGY_CATALOG.get(key) or STRATEGY_CATALOG["training_flow"])
+    if isinstance(strategy_or_name, dict) and "experimental" in strategy_or_name:
+        meta["experimental"] = bool(strategy_or_name["experimental"])
+    return meta
+
+
+def is_experimental_strategy(strategy_or_name=None) -> bool:
+    """判断给定流派（策略名或策略 dict）是否为尚未经过实机充分测试的实验流派。"""
+    return bool(get_strategy_meta(strategy_or_name).get("experimental", False))
+
+
 def load_strategy(name="training_flow"):
     path = os.path.join(STRATEGY_DIR, f"{name}.json")
     with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
+        data = json.load(f)
+    if isinstance(data, dict):
+        data["_strategy_key"] = str(name or "training_flow").strip() or "training_flow"
+        meta = get_strategy_meta(data)
+        data.setdefault("archetype", meta["archetype"])
+        data.setdefault("experimental", meta["experimental"])
+    return data
 
 
 def load_event_db():

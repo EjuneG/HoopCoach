@@ -231,6 +231,9 @@ def make_initial_state():
         "note_stat_sum": 175,
         "note_cap_sum": 161,
         "minigame_list": [],
+        "minigame_play_cnt": 0,
+        "store_spent_gold": 0,
+        "_store_gold_credit": 0,
         "main_char_id": None,
         "teammate_char_ids": [],
         "char_talents": {},
@@ -298,6 +301,9 @@ def clone_state_snapshot(state: dict) -> dict:
         "note_stat_sum": state.get("note_stat_sum", 175),
         "note_cap_sum": state.get("note_cap_sum", 161),
         "minigame_list": [dict(x) for x in state.get("minigame_list", [])],
+        "minigame_play_cnt": int(state.get("minigame_play_cnt", 0) or 0),
+        "store_spent_gold": int(state.get("store_spent_gold", 0) or 0),
+        "_store_gold_credit": int(state.get("_store_gold_credit", 0) or 0),
         "main_char_id": state.get("main_char_id"),
         "teammate_char_ids": list(state.get("teammate_char_ids", [])),
         "char_talents": {k: dict(v) for k, v in state.get("char_talents", {}).items()},
@@ -626,6 +632,9 @@ def update_state_from_token(state: dict, tok: str):
             state["gashapon_list"] = []
             state["fired_70"] = False
             state["fired_71"] = False
+            state["minigame_play_cnt"] = 0
+            state["store_spent_gold"] = 0
+            state["_store_gold_credit"] = 0
         state["exp_round"] = exp_r_new
         if exp_r_new >= 49:
             # 毕业决赛日 (R49)：强制清除末周周六(R48，含百目鬼周六加训)残留的周末出行状态
@@ -659,11 +668,29 @@ def update_state_from_token(state: dict, tok: str):
         state["note_egg_bought"] = True
         state["note_egg_seen"] = True
 
+    # 兼容直接喂入小游戏结算/启动 token 的轻量计数（实机 EDU_MODEL 不含以下请求名，避免与 update_ui_state_from_line 双计）
+    if (
+        "cs_start_games" in tok
+        or "cs_games_result" in tok
+        or "sc_games_result" in tok
+        or "edu_mini_games_result" in tok
+    ):
+        state["minigame_play_cnt"] = int(state.get("minigame_play_cnt", 0) or 0) + 1
+
     # 提取当前持有金币 (currency_list 中 key = 1)
+    # 严禁仅凭 state["store_open"] (其来自 edu_store_open_status=true 表示商店解锁而非弹窗打开) 误将抽扭蛋/小游戏扣金记为商店消费！
+    prev_gold_tok = int(state.get("gold", 0) or 0)
+    gold_spent_in_tok = 0
     if "currency_list" in tok:
         cm = _RE_CURRENCY.search(tok)
         if cm:
-            state["gold"] = int(cm.group(1))
+            new_gold_tok = int(cm.group(1))
+            state["gold"] = new_gold_tok
+            store_view_open = _ui_views_has(state.get("active_ui_views") or set(), "edu_store_view")
+            if new_gold_tok < prev_gold_tok and (store_view_open or "cs_buy_edu_item" in tok):
+                gold_spent_in_tok = prev_gold_tok - new_gold_tok
+                state["store_spent_gold"] = int(state.get("store_spent_gold", 0) or 0) + gold_spent_in_tok
+                state["_store_gold_credit"] = int(state.get("_store_gold_credit", 0) or 0) + gold_spent_in_tok
 
     if "rest_status" in tok:
         rsm = _RE_REST_STATUS.search(tok)
@@ -693,19 +720,70 @@ def update_state_from_token(state: dict, tok: str):
                     state["weekend_train_cmds"] = []
 
     # 提取商店货架商品 (edu_store_info)
+    inv_spent_in_tok = 0
     if "edu_store_info" in tok and "items_data" in tok:
         op_m = _RE_STORE_OPEN.search(tok)
         if op_m:
             state["store_open"] = op_m.group(1) == "true"
+            if not state["store_open"]:
+                state["_store_gold_credit"] = 0
         items_m = _RE_STORE_ITEMS_1.search(tok)
         if not items_m:
             items_m = _RE_STORE_ITEMS_2.search(tok)
         if items_m:
+            prev_items = state.get("store_items") or []
             store_items = []
             for im_item in _RE_STORE_ITEM.finditer(items_m.group(1)):
                 iid, inum, iprice = int(im_item.group(1)), int(im_item.group(2)), int(im_item.group(3))
                 store_items.append({"id": iid, "num": inum, "price": iprice})
+            if prev_items and store_items:
+                prev_ids = {int(x.get("id", 0) or 0) for x in prev_items}
+                new_ids = {int(x.get("id", 0) or 0) for x in store_items}
+                prev_map: dict[tuple[int, int], int] = {}
+                for x in prev_items:
+                    k_it = (int(x.get("id", 0) or 0), int(x.get("price", 0) or 0))
+                    prev_map[k_it] = prev_map.get(k_it, 0) + int(x.get("num", 0) or 0)
+                new_map: dict[tuple[int, int], int] = {}
+                for x in store_items:
+                    k_it = (int(x.get("id", 0) or 0), int(x.get("price", 0) or 0))
+                    new_map[k_it] = new_map.get(k_it, 0) + int(x.get("num", 0) or 0)
+                # 严格同店减库判定：无新商品上架 (new_ids <= prev_ids) 且无任何商品库存增加/新价位，防止跨周刷店将下架货误算为购买
+                is_same_store_buy = bool(
+                    new_ids <= prev_ids
+                    and all(new_cnt <= prev_map.get(k, 0) for k, new_cnt in new_map.items())
+                )
+                if is_same_store_buy:
+                    for (k_iid, k_price), old_cnt in prev_map.items():
+                        if k_price > 0:
+                            new_cnt = new_map.get((k_iid, k_price), 0)
+                            if old_cnt > new_cnt:
+                                inv_spent_in_tok += (old_cnt - new_cnt) * k_price
+                    if inv_spent_in_tok > 0:
+                        credit = int(state.get("_store_gold_credit", 0) or 0)
+                        used_credit = min(inv_spent_in_tok, credit)
+                        state["_store_gold_credit"] = credit - used_credit
+                        extra_inv_spent = inv_spent_in_tok - used_credit
+                        if extra_inv_spent > 0:
+                            state["store_spent_gold"] = int(state.get("store_spent_gold", 0) or 0) + extra_inv_spent
+                else:
+                    state["_store_gold_credit"] = 0
             state["store_items"] = store_items
+
+    # 兼容单测直接喂入 cs_buy_edu_item 请求（无 currency_list 与 items_data 变动时按货架单价兜底累加）
+    if "cs_buy_edu_item" in tok and gold_spent_in_tok == 0 and inv_spent_in_tok == 0:
+        m_bid = re.search(r"store_item_id\s*=\s*(\d+)", tok)
+        m_bnum = re.search(r"buy_num\s*=\s*(\d+)", tok)
+        m_bprice = re.search(r"price\s*=\s*(\d+)", tok)
+        buy_n = max(1, int(m_bnum.group(1))) if m_bnum else 1
+        unit_p = int(m_bprice.group(1)) if m_bprice else 0
+        if unit_p <= 0 and m_bid:
+            bid_val = int(m_bid.group(1))
+            for it in (state.get("store_items") or []):
+                if int(it.get("id", 0) or 0) == bid_val:
+                    unit_p = int(it.get("price", 0) or 0)
+                    break
+        if unit_p > 0:
+            state["store_spent_gold"] = int(state.get("store_spent_gold", 0) or 0) + unit_p * buy_n
 
     # 提取周末队友驻留分布 (weekend_teammate_activity)
     if "weekend_teammate_activity" in tok:
@@ -1121,6 +1199,7 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
         views.clear()
         state["in_story_choice"] = False
         state["store_open"] = False
+        state["_store_gold_credit"] = 0
         state["cur_skill_choices"] = []
         state["weekend_map_open"] = False
         state["travel_sub_scene"] = ""
@@ -1165,6 +1244,7 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
                         state["edu_state_id"] = 1
                 elif short_v == "edu_store_view":
                     state["store_open"] = False
+                    state["_store_gold_credit"] = 0
                     if state.get("is_beach_scene"):
                         state["ycjm_scene"] = "ycjm01"
                 elif short_v == "edu_train_loading_view":
@@ -1283,6 +1363,9 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
                 state["note_egg_bought"] = False
                 state["note_egg_seen"] = False
                 state["gashapon_list"] = []
+                state["minigame_play_cnt"] = 0
+                state["store_spent_gold"] = 0
+                state["_store_gold_credit"] = 0
             _ui_views_discard_suffix(views, *_OCCLUDING_UI_VIEW_SUFFIXES)
         elif "education.cs_end_education" in line:
             state["pre_edu_char_id"] = None
@@ -1309,6 +1392,8 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
             if state.get("edu_state_id") == 22:
                 state["edu_state_id"] = 1
         elif "education.cs_select_team_building" in line or "education.cs_start_games" in line:
+            if "education.cs_start_games" in line:
+                state["minigame_play_cnt"] = int(state.get("minigame_play_cnt", 0) or 0) + 1
             state["train_anim_lock"] = True
             state["weekend_map_open"] = False
             state["travel_sub_scene"] = ""

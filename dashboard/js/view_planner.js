@@ -1,6 +1,17 @@
 import { state, hooks } from "./state.js";
 import { $, esc, avatarHtml, equipIcoHtml, formatEquipTier, noteTierBadgeHtml } from "./utils.js";
 import { apiGet } from "./api.js";
+import {
+  getPendingCelebrationsForChar,
+  consumePendingKeys,
+  renderCelebrationStampHtml,
+  burstCelebration,
+  triggerStampPop,
+  flashHoloElement,
+  bindStampReplayButtons,
+} from "./celebrations.js";
+
+let _plannerCelebratedChar = null;
 
 let _plannerReqSeq = 0;
 let _plannerLiveSyncInFlight = false;
@@ -237,6 +248,55 @@ function renderPlannerBanner(c, opts = {}) {
   if (opts.loading) subBits.push("正在加载配装…");
 
   const pvpNote = opts.pvpNote || "";
+  const charPos = c.best_pos || meta.best_pos || c.pos || meta.pos || "";
+  const pendingItems = (!opts.loading && c.id) ? getPendingCelebrationsForChar(c.id, charPos ? [charPos] : []) : [];
+  let freshBannerEvent = null;
+  if (pendingItems.length > 0) {
+    const rainEv = pendingItems.find((x) => x.item && x.item.kind === "char_first_rainbow");
+    const posEv = pendingItems.find((x) => x.item && x.item.kind === "pos_record");
+    const charEv = pendingItems.find((x) => x.item && x.item.kind === "char_pb");
+    const primary = (rainEv || posEv || charEv).item;
+    let label = "新突破";
+    let sub = "";
+    let theme = "gold";
+    let palette = "gold";
+    if (primary.kind === "char_first_rainbow") {
+      label = "首获 7 阶彩笔记";
+      sub = primary.score ? `${primary.score}` : "";
+      theme = "rainbow";
+      palette = "rainbow";
+    } else if (primary.kind === "pos_record") {
+      label = `${primary.pos} 新纪录`;
+      sub = primary.delta > 0 ? `+${primary.delta}` : "";
+    } else {
+      label = primary.crossed_10k ? "首次破万" : "个人新高";
+      sub = primary.delta > 0 ? `+${primary.delta}` : "";
+    }
+    freshBannerEvent = {
+      cid: Number(c.id),
+      label,
+      sub,
+      theme,
+      palette,
+      isRainbow: primary.kind === "char_first_rainbow",
+    };
+    _plannerCelebratedChar = freshBannerEvent;
+    consumePendingKeys(pendingItems.map((x) => x.key));
+  } else if (_plannerCelebratedChar && _plannerCelebratedChar.cid !== Number(c.id)) {
+    _plannerCelebratedChar = null;
+  }
+
+  const activeBannerCel = _plannerCelebratedChar && _plannerCelebratedChar.cid === Number(c.id) ? _plannerCelebratedChar : null;
+  const bannerStampHtml = activeBannerCel
+    ? renderCelebrationStampHtml({
+        label: activeBannerCel.label,
+        sub: activeBannerCel.sub,
+        theme: activeBannerCel.theme,
+        palette: activeBannerCel.palette,
+        isFresh: Boolean(freshBannerEvent),
+      })
+    : "";
+
   host.innerHTML = `
     <div class="char-banner-main">
       <div class="char-banner-left char-banner-pick" id="btn-planner-pick-char" role="button" tabindex="0" title="点击打开极速选人浮层（支持中文 / 拼音首字母 / 位置秒搜）">
@@ -246,8 +306,9 @@ function renderPlannerBanner(c, opts = {}) {
         <div class="char-banner-meta">
           <div class="char-banner-title-row">
             <span class="char-banner-name">${esc(c.show_name || c.short_name || meta.show_name || meta.short_name)}</span>
-            <span class="badge badge-blue">${esc(c.best_pos || meta.best_pos || c.pos || meta.pos || "?")}</span>
+            <span class="badge badge-blue">${esc(charPos || "?")}</span>
             ${meta.owned ? '<span class="badge badge-green">已拥有</span>' : '<span class="badge">图鉴</span>'}
+            ${bannerStampHtml}
             ${isLiveCurrent ? `<span class="badge badge-live" title="已自动对齐当前实时面板中的育成主力">● ${liveInfo.isRunning ? "实时对局" : liveInfo.isPreEdu ? "备战选人" : "最近对局"}</span>` : ""}
             <span class="mini-btn active char-banner-switch-pill">▸ 换人</span>
           </div>
@@ -292,6 +353,17 @@ function renderPlannerBanner(c, opts = {}) {
       if (e.key === "Enter" || e.key === " ") {
         e.preventDefault();
         openPicker();
+      }
+    });
+  }
+  bindStampReplayButtons(host);
+  if (freshBannerEvent) {
+    requestAnimationFrame(() => {
+      const stampEl = host.querySelector(".celebration-stamp");
+      if (stampEl) triggerStampPop(stampEl);
+      burstCelebration(stampEl || host, { palette: freshBannerEvent.palette || "gold", count: 34 });
+      if (freshBannerEvent.isRainbow) {
+        flashHoloElement(host, false);
       }
     });
   }
@@ -426,7 +498,7 @@ export function renderPlannerNotes() {
           ${n.rank ? noteTierBadgeHtml(n.rank, n.score) : '<span class="badge">通用搭档</span>'}
           ${n.friend ? `<span class="badge badge-gold">借:${esc(n.friend)}</span>` : `<span class="badge">${esc(tag)}</span>`}
         </div>
-        <div class="note-mini-sub">相性 ${n.rel}${n.harmony_bonus ? `+${n.harmony_bonus}` : ""}${n.highlights ? ` · ${esc(n.highlights)}` : (isGenericFallback ? " · 基础关系分（带对应专属契合更高）" : " · 无高亮词条")}</div>
+        <div class="note-mini-sub">相性 ${n.rel}${n.harmony_bonus ? `+${n.harmony_bonus}` : ""}${n.highlights ? ` · ${esc(n.highlights)}` : (isGenericFallback ? " · 基础关系分" : "")}</div>
       </div>
     </div>
   `;

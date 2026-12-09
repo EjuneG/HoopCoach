@@ -2326,6 +2326,41 @@ MODE_BADGE_BUILDERS: dict[str, Callable[[dict], tuple[list[dict], str]]] = {
 }
 
 
+_EXPERIMENTAL_WARN_MODES = frozenset({
+    "ycjm01",
+    "ycjm02",
+    "story_choice",
+    "weekend_main",
+    "weekend_map",
+    "weekend_gashapon",
+    "weekend_minigame",
+    "weekend_park",
+    "weekend_restaurant",
+    "store",
+})
+
+
+def get_experimental_strategy_label(strategy: Optional[dict]) -> str:
+    """零外部依赖判断策略是否为未实测实验流派；若是返回短名称（如「商店流」），否则返回空串。"""
+    if not isinstance(strategy, dict):
+        return ""
+    explicit_exp = strategy.get("experimental")
+    if explicit_exp is False:
+        return ""
+    key = str(strategy.get("_strategy_key") or "").strip().lower()
+    arch = str(strategy.get("archetype") or "").strip().lower()
+    sname = str(strategy.get("name") or "")
+    if key == "store_flow" or arch == "store" or "商店流" in sname or "Store Flow" in sname:
+        return "商店流"
+    if key == "gacha_flow" or arch == "gacha" or "扭蛋" in sname or "Gacha" in sname:
+        return "扭蛋流"
+    if key == "minigame_flow" or arch == "minigame" or "小游戏" in sname or "Minigame" in sname:
+        return "小游戏流"
+    if explicit_exp is True:
+        return sname.split("(")[0].strip() or "实验流派"
+    return ""
+
+
 def build_badges_for_mode(
     mode: str,
     state: dict,
@@ -2379,6 +2414,14 @@ def build_badges_for_mode(
     }
 
     specs, trough_line = builder(ctx)
+    exp_lbl = get_experimental_strategy_label(strategy)
+    if exp_lbl and mode in _EXPERIMENTAL_WARN_MODES:
+        prefix = f"<span foreground='#B45309'>🧪{html.escape(exp_lbl)}·未实测</span>"
+        if trough_line:
+            if "未实测" not in trough_line and "实验" not in trough_line:
+                trough_line = f"{prefix}｜{trough_line}"
+        else:
+            trough_line = f"{prefix}｜谨慎参考"
     active_cid = extract_active_char_id(state)
     if active_cid is not None:
         for sp in specs:
@@ -2790,6 +2833,72 @@ def build_live_scan_badge_specs(scan_state: Optional[dict]) -> list[dict]:
             "ry": 0.056,
             "anchor": "center",
             "style": "shop",
+            "left": left,
+            "right": right,
+            "live_scan": True,
+        }]
+
+    if kind == "roster_detail":
+        msg = str(scan_state.get("message") or "").strip()
+        if not msg:
+            return []
+        left = "详情补全"
+        right = f"<span foreground='#0f766e' weight='bold'>{html.escape(msg)}</span>"
+        return [{
+            "rx": 0.500,
+            "ry": 0.056,
+            "anchor": "center",
+            "style": "shop",
+            "left": left,
+            "right": right,
+            "live_scan": True,
+        }]
+
+    if kind == "roster":
+        cnt = int(scan_state.get("card_count") or 0)
+        in_team = int(scan_state.get("in_team_count") or 0)
+        tier = str(scan_state.get("cutoff_tier") or "SS")
+        min_sc = int(scan_state.get("min_score") or 8500)
+        reached = bool(scan_state.get("cutoff_reached") or scan_state.get("bottom_reached"))
+        mixed = bool(scan_state.get("mixed_order_detected") or scan_state.get("filter_active"))
+        broken = bool(scan_state.get("continuity_broken"))
+        if phase == "done":
+            style = "shop"
+            left = "球员完工"
+            right = (
+                f"<span foreground='#0f766e' weight='bold'>✓ 已自动入库</span>  "
+                f"<b>{cnt} 张</b>（编队 {in_team}）"
+            )
+        elif phase == "committing":
+            style = "shop"
+            left = "正在入库"
+            right = f"<b>已收 {cnt} 张</b>  <span foreground='#0f766e'>正在核销并同步总览…</span>"
+        elif phase == "waiting":
+            style = "unknown"
+            left = "跟拍球员"
+            right = f"<span foreground='#435370'>请切回游戏打开「注册球员」，慢滑至低于 {html.escape(tier)}({min_sc}) 自动停</span>"
+        elif mixed:
+            style = "warn"
+            left = "注意筛选"
+            right = "<span foreground='#b45309'>请关「筛选 OFF」并保持「降序」，当前仅安全增量</span>"
+        elif broken:
+            style = "warn"
+            left = "滑太快啦"
+            right = f"<b>已收 {cnt} 张</b>  <span foreground='#b45309'>略微回滑慢滚即可完整核销</span>"
+        elif cnt == 0:
+            style = "second"
+            left = "跟拍球员"
+            right = f"<span foreground='#435370'>已开启跟拍 · 慢滑至低于 {html.escape(tier)}({min_sc}) 自动停</span>"
+        else:
+            style = "shop" if reached else "second"
+            left = f"已达{tier}" if reached else "跟拍球员"
+            tip = "正在核销入库…" if reached else f"编队置顶豁免 · 滑至低于 {tier}({min_sc}) 自动停"
+            right = f"<b>已收 {cnt} 张</b>  <span foreground='#6c7d9c'>{html.escape(tip)}</span>"
+        return [{
+            "rx": 0.500,
+            "ry": 0.056,
+            "anchor": "center",
+            "style": style,
             "left": left,
             "right": right,
             "live_scan": True,

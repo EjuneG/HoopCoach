@@ -317,6 +317,20 @@ class DashboardEngine:
             "last_error": "",
             "commit_result": None,
         }
+        self._roster_live_scan: dict[str, Any] = {
+            "active": False,
+            "finalizing": False,
+            "stop_event": None,
+            "thread": None,
+            "session": None,
+            "lease_token": None,
+            "finalized": False,
+            "started_at": 0.0,
+            "finished_at": 0.0,
+            "auto_stopped": False,
+            "last_error": "",
+            "commit_result": None,
+        }
         self.docs_dir: Optional[str] = None
         self.log_dir: Optional[str] = None
         self.strategy_name: str = "training_flow"
@@ -807,16 +821,32 @@ class DashboardEngine:
         notes_dirty = bool((note_buckets.get("own") or {}).get("state") == "dirty")
         equips_dirty = bool(eq_fr.get("state") == "dirty")
         attn_parts: list[str] = []
+        n_reasons: list[str] = []
+        e_reasons: list[str] = []
         if notes_dirty:
-            n_reasons = (npool.get("freshness") or {}).get("dirty_reasons") or ["笔记变动"]
+            n_reasons = list((npool.get("freshness") or {}).get("dirty_reasons") or ["笔记变动"])
             attn_parts.append(f"笔记（{'、'.join(n_reasons[:2])}）")
         if equips_dirty:
-            e_reasons = eq_fr.get("dirty_reasons") or ["器材变动"]
+            e_reasons = list(eq_fr.get("dirty_reasons") or ["器材变动"])
             attn_parts.append(f"器材（{'、'.join(e_reasons[:2])}）")
+        notes_hint = (
+            f"检测到近期{'、'.join(n_reasons[:3])}，点此进入后可「跟拍对齐」同步最新自备笔记"
+            if notes_dirty
+            else ""
+        )
+        equips_hint = (
+            f"检测到近期{'、'.join(e_reasons[:3])}，点此进入后可「跟拍对齐」或手动补录核对"
+            if equips_dirty
+            else ""
+        )
         asset_attention = {
             "dirty": bool(notes_dirty or equips_dirty),
             "notes_dirty": notes_dirty,
             "equips_dirty": equips_dirty,
+            "notes_reasons": n_reasons,
+            "equips_reasons": e_reasons,
+            "notes_hint": notes_hint,
+            "equips_hint": equips_hint,
             "summary": " · ".join(attn_parts),
         }
 
@@ -869,6 +899,12 @@ class DashboardEngine:
                 scan_err = str(e)
 
         pool_res = self.sync_local_pools(docs_dir=d_dir, log_dir=l_dir, force_rescan=force_rescan)
+        try:
+            import roster_pool as _rp
+
+            _rp.run_layer2_backfill_on_pool(docs_dir=d_dir)
+        except Exception:
+            pass
         self.invalidate_caches()
         sync_status = self._compute_sync_status(log_dir=l_dir)
         try:
@@ -1217,6 +1253,13 @@ class DashboardEngine:
                 "ssr_count": int(snap.get("ssr_count") or 0),
                 "new_count": int(snap.get("new_count") or 0),
                 "reached_sr_boundary": bool(snap.get("reached_sr_boundary")),
+                "cutoff_tier": str(snap.get("cutoff_tier") or "SS"),
+                "min_score": int(snap.get("min_score") or 8500),
+                "card_count": int(snap.get("card_count") or 0),
+                "in_team_count": int(snap.get("in_team_count") or 0),
+                "cutoff_reached": bool(snap.get("cutoff_reached")),
+                "bottom_reached": bool(snap.get("bottom_reached")),
+                "filter_active": bool(snap.get("filter_active")),
             }
             hud_badges.publish_live_scan_hud_state(payload)
         except Exception:
@@ -1231,13 +1274,16 @@ class DashboardEngine:
             return {"ok": False, "error": f"视觉识别模块加载失败：{exc}"}
 
         with self._live_scan_start_lock:
-            # 锁内检查同作战室是否正在进行笔记跟拍，若是则先有序收尾再切换
+            # 锁内检查同作战室是否正在进行笔记/注册球员跟拍，若是则先有序收尾再切换
             with self._live_scan_lock:
                 if self._equip_live_scan.get("active"):
                     return self._build_equip_live_snapshot(self._equip_live_scan)
                 note_active = bool(self._note_live_scan.get("active"))
+                roster_active = bool(self._roster_live_scan.get("active"))
             if note_active:
                 self.stop_note_live_scan(commit=True)
+            if roster_active:
+                self.stop_roster_live_scan(commit=True)
 
             with self._live_scan_lock:
                 if self._equip_live_scan.get("active"):
@@ -1592,8 +1638,11 @@ class DashboardEngine:
                 if self._note_live_scan.get("active"):
                     return self._build_note_live_snapshot(self._note_live_scan)
                 equip_active = bool(self._equip_live_scan.get("active"))
+                roster_active = bool(self._roster_live_scan.get("active"))
             if equip_active:
                 self.stop_equip_live_scan(commit=True)
+            if roster_active:
+                self.stop_roster_live_scan(commit=True)
 
             with self._live_scan_lock:
                 if self._note_live_scan.get("active"):
@@ -1796,6 +1845,405 @@ class DashboardEngine:
             t.join(timeout=1.5)
         return self._finalize_note_live_scan(auto_stopped=False, commit=commit, expected_token=cur_token)
 
+    def get_roster(self) -> dict[str, Any]:
+        import roster_pool as _rp
+
+        return {
+            "ok": True,
+            **_rp.summarize_roster_pool(),
+        }
+
+    def update_roster_config(self, body: dict[str, Any]) -> dict[str, Any]:
+        import roster_pool as _rp
+
+        pool = _rp.update_roster_config(body if isinstance(body, dict) else {})
+        self.invalidate_caches()
+        return {
+            "ok": True,
+            "config": pool.get("config"),
+            "roster_summary": _rp.summarize_roster_pool(pool),
+        }
+
+    def run_roster_backfill(self) -> dict[str, Any]:
+        import roster_pool as _rp
+
+        res = _rp.run_layer2_backfill_on_pool(docs_dir=self.docs_dir)
+        self.invalidate_caches()
+        return {
+            **res,
+            "roster_summary": _rp.summarize_roster_pool(),
+        }
+
+    def scan_roster_image(self, body: dict[str, Any]) -> dict[str, Any]:
+        """接收单帧图片（本地路径或 base64），自动识别列表页或详情/结算页并安全增量入库。"""
+        import base64
+        import io
+        from PIL import Image as _PilImage
+        import roster_detail_parser as _rdp
+        import roster_pool as _rp
+        import roster_visual_scanner as _rvs
+
+        data = body if isinstance(body, dict) else {}
+        img_obj = None
+        img_path = str(data.get("image_path") or "").strip()
+        b64_raw = str(data.get("image_base64") or "").strip()
+
+        if img_path and os.path.isfile(img_path):
+            with _PilImage.open(img_path) as im:
+                img_obj = im.convert("RGB")
+        elif b64_raw:
+            if "," in b64_raw and b64_raw.startswith("data:"):
+                b64_raw = b64_raw.split(",", 1)[1]
+            try:
+                raw_bytes = base64.b64decode(b64_raw)
+                with _PilImage.open(io.BytesIO(raw_bytes)) as im:
+                    img_obj = im.convert("RGB")
+            except Exception as exc:
+                return {"ok": False, "error": f"图片解码失败：{exc}"}
+        else:
+            return {"ok": False, "error": "缺少有效图片（image_path 或 image_base64）"}
+
+        mode = str(data.get("mode") or "auto").strip().lower()
+        # 1) 优先尝试详情/结算页识别
+        if mode in ("auto", "detail"):
+            det = _rdp.scan_roster_detail_frame(img_obj, min_score_filter=0, require_own_card=True)
+            if det.get("skipped_other_player"):
+                return {"ok": False, "error": "检测到这是他人展示或只读球员详情页（缺少左下角「标签」按钮），已自动跳过以免污染你的球员库"}
+            if det.get("ok") and not det.get("skipped_below_threshold"):
+                up = _rp.upsert_roster_detail(det["card"], docs_dir=self.docs_dir, auto_backfill=True)
+                self.invalidate_caches()
+                return {
+                    "ok": True,
+                    "detected_mode": det.get("view_kind") or "detail",
+                    "action": up.get("action"),
+                    "card": up.get("card"),
+                    "roster_summary": _rp.summarize_roster_pool(),
+                }
+            if mode == "detail":
+                return {"ok": False, "error": "未检测到注册球员详情页或结算页"}
+
+        # 2) 列表页单帧增量扫描（单帧不触发权威核销，绝不误删）
+        lst = _rvs.scan_roster_list_frame(img_obj, require_list_view=(mode == "auto"))
+        if not lst.get("ok") or not lst.get("cards"):
+            return {"ok": False, "error": "未在图片中识别到注册球员列表或详情页"}
+
+        cfg = _rp.load_roster_pool().get("config") or _rp.DEFAULT_ROSTER_CONFIG
+        cutoff_tier = str(data.get("cutoff_tier") or cfg.get("cutoff_tier") or "SS")
+        min_score = int(data.get("min_score") or cfg.get("min_score") or 8500)
+        eff_min = _rp.resolve_cutoff_min_score(cutoff_tier, min_score)
+        keep_cards = [c for c in lst["cards"] if c.get("in_team") or int(c.get("score") or 0) >= eff_min]
+        merged = _rp.merge_roster_sweep(
+            keep_cards,
+            authoritative_sweep=False,
+            cutoff_tier=cutoff_tier,
+            min_score=eff_min,
+            docs_dir=self.docs_dir,
+            auto_backfill=True,
+        )
+        self.invalidate_caches()
+        return {
+            "ok": True,
+            "detected_mode": "list_single_frame",
+            "scanned_count": len(keep_cards),
+            "added": merged.get("added", 0),
+            "updated": merged.get("updated", 0),
+            "roster_summary": _rp.summarize_roster_pool(merged.get("pool")),
+        }
+
+    def _build_roster_live_snapshot(self, st: dict[str, Any], *, include_summary: bool = False) -> dict[str, Any]:
+        sess = st.get("session")
+        base_snap = sess.get_status_snapshot() if sess is not None else {
+            "kind": "roster",
+            "active": False,
+            "phase_state": "idle",
+            "cutoff_tier": "SS",
+            "min_score": 8500,
+            "card_count": 0,
+            "in_team_count": 0,
+            "non_team_count": 0,
+            "frame_count": 0,
+            "valid_frame_count": 0,
+            "cutoff_reached": False,
+            "bottom_reached": False,
+            "can_authoritative_sweep": False,
+            "filter_active": False,
+            "mixed_order_detected": False,
+            "continuity_broken": False,
+            "completed": False,
+            "message": "",
+        }
+        finalizing = bool(st.get("finalizing"))
+        active = bool(st.get("active")) or finalizing
+        last_error = str(st.get("last_error") or "")
+        commit_ok = bool(st.get("commit_result") and st["commit_result"].get("ok"))
+        if finalizing:
+            phase_state = "committing"
+        elif active:
+            phase_state = "waiting" if last_error else str(base_snap.get("phase_state") or "scanning")
+        elif commit_ok:
+            phase_state = "done"
+        else:
+            phase_state = "idle"
+        out = dict(base_snap)
+        out.update({
+            "ok": True,
+            "active": active,
+            "finalizing": finalizing,
+            "phase_state": phase_state,
+            "auto_stopped": bool(st.get("auto_stopped")),
+            "last_error": last_error,
+            "started_at": float(st.get("started_at") or 0.0),
+            "finished_at": float(st.get("finished_at") or 0.0),
+            "committed": commit_ok,
+            "commit_result": {
+                k: v for k, v in (st.get("commit_result") or {}).items()
+                if k != "pool"
+            } if isinstance(st.get("commit_result"), dict) else None,
+        })
+        if finalizing:
+            out["message"] = "正在核销入库…"
+        elif not active and not commit_ok and float(st.get("started_at") or 0.0) > 0:
+            if int(base_snap.get("card_count") or 0) <= 0 and not last_error:
+                out["message"] = "本次跟拍已停止，暂未识别到注册球员卡；请打开游戏「注册球员」列表再试。"
+        if include_summary:
+            try:
+                import roster_pool as _rp
+
+                out["roster_summary"] = _rp.summarize_roster_pool()
+            except Exception:
+                pass
+        return out
+
+    def start_roster_live_scan(
+        self,
+        *,
+        cutoff_tier: Optional[str] = None,
+        min_score: Optional[int] = None,
+        interval_sec: float = 0.15,
+        max_duration_sec: float = 150.0,
+    ) -> dict[str, Any]:
+        """开启注册球员列表后台连续只读跟拍：滑至停扫线自动核销入库并停止。"""
+        try:
+            import roster_pool as _rp
+            import roster_visual_scanner as _rvs
+            import screen_capture
+        except Exception as exc:
+            return {"ok": False, "error": f"注册球员跟拍模块加载失败：{exc}"}
+
+        with self._live_scan_start_lock:
+            with self._live_scan_lock:
+                if self._roster_live_scan.get("active"):
+                    return self._build_roster_live_snapshot(self._roster_live_scan)
+                equip_active = bool(self._equip_live_scan.get("active"))
+                note_active = bool(self._note_live_scan.get("active"))
+            if equip_active:
+                self.stop_equip_live_scan(commit=True)
+            if note_active:
+                self.stop_note_live_scan(commit=True)
+
+            with self._live_scan_lock:
+                if self._roster_live_scan.get("active"):
+                    return self._build_roster_live_snapshot(self._roster_live_scan)
+
+                ok_slot, lease_token, holder = storage_io.acquire_live_scan_slot(
+                    "dashboard",
+                    "roster",
+                    label="作战室注册球员跟拍",
+                )
+                if not ok_slot:
+                    holder_lbl = str((holder or {}).get("label") or (holder or {}).get("owner") or "其他跟拍会话")
+                    return {
+                        "ok": False,
+                        "conflict": True,
+                        "active": False,
+                        "active_owner": holder,
+                        "error": f"当前已有跟拍任务正在运行（{holder_lbl}），请等待完成或先停止该跟拍后再试。",
+                    }
+
+                try:
+                    pool_cfg = (_rp.load_roster_pool().get("config") or _rp.DEFAULT_ROSTER_CONFIG)
+                    use_tier = str(cutoff_tier or pool_cfg.get("cutoff_tier") or "SS").strip().upper()
+                    use_min = int(min_score) if (min_score is not None and int(min_score) > 0) else int(pool_cfg.get("min_score") or 8500)
+                    use_min = _rp.resolve_cutoff_min_score(use_tier, use_min)
+
+                    stop_evt = threading.Event()
+                    session = _rvs.RosterVisualScanSession(
+                        cutoff_tier=use_tier,
+                        min_score=use_min,
+                        docs_dir=self.docs_dir,
+                        defer_layer2_hints=True,
+                    )
+                    self._roster_live_scan.update({
+                        "active": True,
+                        "finalizing": False,
+                        "stop_event": stop_evt,
+                        "session": session,
+                        "lease_token": lease_token,
+                        "finalized": False,
+                        "started_at": time.time(),
+                        "finished_at": 0.0,
+                        "auto_stopped": False,
+                        "last_error": "",
+                        "commit_result": None,
+                    })
+                    init_snap = self._build_roster_live_snapshot(self._roster_live_scan)
+                    self._publish_hud_live_scan("roster", init_snap)
+
+                    my_token = lease_token
+
+                    def _worker() -> None:
+                        poll = max(0.10, min(2.0, float(interval_sec or 0.15)))
+                        deadline = time.time() + max(15.0, float(max_duration_sec or 150.0))
+                        last_pub = time.monotonic()
+                        finalized_by_worker = False
+                        try:
+                            while not stop_evt.is_set():
+                                t_loop = time.monotonic()
+                                if time.time() >= deadline:
+                                    finalized_by_worker = True
+                                    self._finalize_roster_live_scan(auto_stopped=True, commit=True, expected_token=my_token)
+                                    return
+                                try:
+                                    img = screen_capture.capture_game_frame()
+                                    need_pub = (time.monotonic() - last_pub) >= 1.0
+                                    if img is None:
+                                        with self._live_scan_lock:
+                                            if self._roster_live_scan.get("lease_token") != my_token:
+                                                return
+                                            prev_err = self._roster_live_scan.get("last_error") or ""
+                                            err_msg = "未检测到可见的《篮球少女》游戏窗口，请切回游戏打开「注册球员」列表。"
+                                            self._roster_live_scan["last_error"] = err_msg
+                                            snap_now = self._build_roster_live_snapshot(self._roster_live_scan)
+                                        if need_pub or prev_err != err_msg:
+                                            self._publish_hud_live_scan("roster", snap_now)
+                                            last_pub = time.monotonic()
+                                    else:
+                                        st_frame = session.feed_image(img)
+                                        with self._live_scan_lock:
+                                            if self._roster_live_scan.get("lease_token") != my_token:
+                                                return
+                                            had_err = bool(self._roster_live_scan.get("last_error"))
+                                            self._roster_live_scan["last_error"] = ""
+                                            snap_now = self._build_roster_live_snapshot(self._roster_live_scan)
+                                        if st_frame.get("completed"):
+                                            self._publish_hud_live_scan("roster", snap_now)
+                                            finalized_by_worker = True
+                                            self._finalize_roster_live_scan(auto_stopped=True, commit=True, expected_token=my_token)
+                                            return
+                                        if (
+                                            st_frame.get("changed")
+                                            or had_err
+                                            or st_frame.get("continuity_broken")
+                                            or st_frame.get("mixed_order_detected")
+                                            or st_frame.get("filter_active")
+                                            or need_pub
+                                        ):
+                                            self._publish_hud_live_scan("roster", snap_now)
+                                            last_pub = time.monotonic()
+                                except Exception as exc:
+                                    with self._live_scan_lock:
+                                        if self._roster_live_scan.get("lease_token") == my_token:
+                                            self._roster_live_scan["last_error"] = f"跟拍帧异常：{exc}"
+                                elapsed = time.monotonic() - t_loop
+                                stop_evt.wait(max(0.02, poll - elapsed))
+                        finally:
+                            if not finalized_by_worker and not stop_evt.is_set():
+                                self._finalize_roster_live_scan(auto_stopped=False, commit=False, expected_token=my_token)
+
+                    t = threading.Thread(target=_worker, name="DashboardRosterLiveScan", daemon=True)
+                    self._roster_live_scan["thread"] = t
+                    t.start()
+                    return init_snap
+                except Exception as exc:
+                    self._roster_live_scan["active"] = False
+                    self._roster_live_scan["finalizing"] = False
+                    self._roster_live_scan["lease_token"] = None
+                    self._roster_live_scan["session"] = None
+                    storage_io.release_live_scan_slot(lease_token)
+                    return {"ok": False, "error": f"启动注册球员跟拍失败：{exc}"}
+
+    def _finalize_roster_live_scan(
+        self,
+        *,
+        auto_stopped: bool,
+        commit: bool,
+        expected_token: Optional[str] = None,
+    ) -> dict[str, Any]:
+        with self._live_scan_lock:
+            cur_token = self._roster_live_scan.get("lease_token")
+            if expected_token is not None and cur_token != expected_token:
+                return self._build_roster_live_snapshot(self._roster_live_scan, include_summary=True)
+            if self._roster_live_scan.get("finalized"):
+                return self._build_roster_live_snapshot(self._roster_live_scan, include_summary=True)
+            if self._roster_live_scan.get("finalizing"):
+                other_t = self._roster_live_scan.get("thread")
+            else:
+                other_t = None
+                # 落盘期间保持 active=True + finalizing=True，避免前端轮询提前看到 active=False 而拿到旧总览数据
+                self._roster_live_scan["finalizing"] = True
+                self._roster_live_scan["auto_stopped"] = bool(auto_stopped)
+                stop_evt = self._roster_live_scan.get("stop_event")
+                if stop_evt is not None:
+                    stop_evt.set()
+                sess = self._roster_live_scan.get("session")
+                lease_token = cur_token
+
+        if other_t is not None:
+            if other_t.is_alive() and other_t is not threading.current_thread():
+                other_t.join(timeout=6.0)
+            with self._live_scan_lock:
+                return self._build_roster_live_snapshot(self._roster_live_scan, include_summary=True)
+
+        try:
+            commit_res = None
+            if commit and sess is not None and len(sess.cards_by_key) > 0:
+                try:
+                    commit_res = sess.finalize_and_save()
+                except Exception as exc:
+                    commit_res = {"ok": False, "error": str(exc)}
+                if commit_res and commit_res.get("ok"):
+                    self.invalidate_caches()
+                    try:
+                        export_static_snapshot(self)
+                    except Exception:
+                        pass
+            with self._live_scan_lock:
+                if self._roster_live_scan.get("lease_token") == lease_token:
+                    self._roster_live_scan["commit_result"] = commit_res
+                    self._roster_live_scan["finalized"] = True
+                    self._roster_live_scan["finalizing"] = False
+                    self._roster_live_scan["active"] = False
+                    self._roster_live_scan["finished_at"] = time.time()
+                final_snap = self._build_roster_live_snapshot(self._roster_live_scan, include_summary=True)
+            self._publish_hud_live_scan("roster", final_snap)
+            return final_snap
+        except Exception:
+            with self._live_scan_lock:
+                if self._roster_live_scan.get("lease_token") == lease_token:
+                    self._roster_live_scan["finalized"] = True
+                    self._roster_live_scan["finalizing"] = False
+                    self._roster_live_scan["active"] = False
+                    self._roster_live_scan["finished_at"] = time.time()
+            raise
+        finally:
+            storage_io.release_live_scan_slot(lease_token)
+
+    def get_roster_live_scan_status(self) -> dict[str, Any]:
+        with self._live_scan_lock:
+            is_active = bool(self._roster_live_scan.get("active")) or bool(self._roster_live_scan.get("finalizing"))
+            return self._build_roster_live_snapshot(self._roster_live_scan, include_summary=not is_active)
+
+    def stop_roster_live_scan(self, *, commit: bool = True) -> dict[str, Any]:
+        with self._live_scan_lock:
+            stop_evt = self._roster_live_scan.get("stop_event")
+            t = self._roster_live_scan.get("thread")
+            cur_token = self._roster_live_scan.get("lease_token")
+            if stop_evt is not None:
+                stop_evt.set()
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=4.0)
+        return self._finalize_roster_live_scan(auto_stopped=False, commit=commit, expected_token=cur_token)
+
     def close_live_scans(self, *, commit: bool = False) -> None:
         """退出收口：停止作战室全部活跃视觉跟拍线程并释放跨模块互斥槽位。"""
         with self._live_scan_lock:
@@ -1807,6 +2255,10 @@ class DashboardEngine:
                 self._note_live_scan.get("thread") is not None
                 and self._note_live_scan["thread"].is_alive()
             )
+            roster_active = bool(self._roster_live_scan.get("active")) or (
+                self._roster_live_scan.get("thread") is not None
+                and self._roster_live_scan["thread"].is_alive()
+            )
         if equip_active:
             try:
                 self.stop_equip_live_scan(commit=commit)
@@ -1815,6 +2267,11 @@ class DashboardEngine:
         if note_active:
             try:
                 self.stop_note_live_scan(commit=commit)
+            except Exception:
+                pass
+        if roster_active:
+            try:
+                self.stop_roster_live_scan(commit=commit)
             except Exception:
                 pass
 
@@ -2093,10 +2550,17 @@ class DashboardEngine:
                 })
 
         sync_status = self._compute_sync_status(runs=runs, note_pool=note_pool, equip_pool=equip_pool)
+        try:
+            import roster_pool as _rp
+
+            roster_summary = _rp.summarize_roster_pool()
+        except Exception:
+            roster_summary = None
 
         return {
             "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "sync_status": sync_status,
+            "roster_summary": roster_summary,
             "char_records": char_records,
             "kpi": {
                 "total_runs": total_runs,
@@ -2252,7 +2716,8 @@ class DashboardEngine:
             aid = int(n.get("actor_id") or 0)
             cobj = self.chars.get(aid, {})
             highlights = note_advisor.format_note_highlights(n, note_advisor.get_char_rec_stat_ids(cobj) if cobj else None)
-            harmony_str = note_advisor.format_harmony_targets(n, self.chars) if n.get("harmony_targets") else ""
+            harmony_entries = note_advisor.normalize_harmony_entries(n)
+            harmony_str = note_advisor.format_harmony_targets(n, self.chars) if harmony_entries else ""
             nid_str = str(n.get("note_id") or "")
             last_seen = str(n.get("last_seen") or "")
             origin, synced_date = note_advisor.classify_note_origin(nid_str, last_seen)
@@ -2277,6 +2742,7 @@ class DashboardEngine:
                 "highlights": highlights,
                 "harmony_str": harmony_str,
                 "harmony_targets": {str(k): int(v) for k, v in (n.get("harmony_targets") or {}).items() if int(v) > 0},
+                "harmony_entries": harmony_entries,
                 "harmony_star": int(n.get("harmony_star") or 0),
                 "stat_bonuses": n.get("stat_bonuses") or {},
                 "cap_bonuses": n.get("cap_bonuses") or {},
@@ -2487,6 +2953,8 @@ class DashboardEngine:
                     "friend": n1.get("friend", ""),
                     "highlights": note_advisor.format_note_highlights(n1, rec_ids),
                     "harmony_bonus": int(c.get("b1") or 0),
+                    "harmony_stars": list(c.get("stars1") or []),
+                    "harmony_stars_text": note_advisor.format_harmony_stars_text(c.get("stars1") or []) if c.get("b1") else "",
                     "rel": int(c.get("r1") or 0),
                 },
                 "note2": {
@@ -2499,6 +2967,8 @@ class DashboardEngine:
                     "friend": n2.get("friend", ""),
                     "highlights": note_advisor.format_note_highlights(n2, rec_ids),
                     "harmony_bonus": int(c.get("b2") or 0),
+                    "harmony_stars": list(c.get("stars2") or []),
+                    "harmony_stars_text": note_advisor.format_harmony_stars_text(c.get("stars2") or []) if c.get("b2") else "",
                     "rel": int(c.get("r2") or 0),
                 },
             }
@@ -2868,6 +3338,7 @@ class DashboardEngine:
         note_id: str = "",
         actor_id: Optional[int] = None,
         harmony_star: int = 0,
+        harmony_stars: Optional[object] = None,
     ) -> dict:
         """单本笔记/单角色反向激活真值表（100% 复用 note_advisor.evaluate_compatibility）。"""
         note_pool = _safe_read_json(NOTE_POOL_FILE, {})
@@ -2879,6 +3350,7 @@ class DashboardEngine:
             note_pool,
             actor_id=actor_id,
             harmony_star=harmony_star,
+            harmony_stars=harmony_stars,
         )
         if not res.get("ok"):
             return res
@@ -2913,9 +3385,33 @@ class LiveMonitor:
         except Exception:
             self.coords_cfg = {}
         try:
-            self.strategy = lc.load_strategy("training_flow")
+            saved_strat = str((lc.load_hud_config() or {}).get("strategy_name") or "training_flow").strip()
+            self.strategy = lc.load_strategy(saved_strat)
         except Exception:
-            self.strategy = None
+            try:
+                self.strategy = lc.load_strategy("training_flow")
+            except Exception:
+                self.strategy = None
+
+    def _strategy_payload(self) -> dict:
+        meta = lc.get_strategy_meta(self.strategy)
+        github_repo = "EjuneG/HoopCoach"
+        try:
+            app_meta_p = os.path.join(BASE_DIR, "config", "app_meta.json")
+            if os.path.exists(app_meta_p):
+                with open(app_meta_p, "r", encoding="utf-8") as mf:
+                    am = json.load(mf)
+                    if isinstance(am, dict) and str(am.get("github_repo") or "").strip():
+                        github_repo = str(am["github_repo"]).strip()
+        except Exception:
+            pass
+        return {
+            "key": meta["key"],
+            "label": meta["label"],
+            "short_label": meta["short_label"],
+            "is_experimental": bool(meta.get("experimental", False)),
+            "github_repo": github_repo,
+        }
 
     def set_log_dir(self, log_dir: str) -> None:
         with self._lock:
@@ -3071,6 +3567,7 @@ class LiveMonitor:
                         "stats": [],
                         "equips": [],
                         "train_top": [],
+                        "strategy": self._strategy_payload(),
                         "next_action": (
                             f"已选定主力「{main_name}」，完成笔记与器材编队并开始育成后自动切入实时对局…"
                             if is_pre_edu
@@ -3189,6 +3686,7 @@ class LiveMonitor:
                     "stats": stats_list,
                     "equips": equips_progress,
                     "train_top": train_top,
+                    "strategy": self._strategy_payload(),
                     "next_action": next_action_summary,
                 },
                 "recent_lines": list(self.tailer.recent_lines)[-18:],
@@ -3596,6 +4094,43 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
                 res = engine.stop_note_live_scan(commit=commit)
                 self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
                 return
+            if parsed.path == "/api/roster/config":
+                body = self._read_json_body()
+                res = engine.update_roster_config(body)
+                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                return
+            if parsed.path == "/api/roster/backfill":
+                res = engine.run_roster_backfill()
+                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                return
+            if parsed.path == "/api/roster/image":
+                body = self._read_json_body()
+                res = engine.scan_roster_image(body)
+                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                return
+            if parsed.path in ("/api/roster/live-scan/start", "/api/roster/live_scan"):
+                body = self._read_json_body()
+                action = str(body.get("action") or "start").strip().lower()
+                if action == "stop":
+                    commit = True if body.get("commit") is None else bool(body.get("commit"))
+                    res = engine.stop_roster_live_scan(commit=commit)
+                else:
+                    raw_ms = body.get("min_score")
+                    req_ms = int(raw_ms) if (raw_ms is not None and str(raw_ms).strip().isdigit()) else None
+                    res = engine.start_roster_live_scan(
+                        cutoff_tier=body.get("cutoff_tier"),
+                        min_score=req_ms,
+                        interval_sec=float(body.get("interval_sec") or 0.15),
+                        max_duration_sec=float(body.get("max_duration_sec") or 150.0),
+                    )
+                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                return
+            if parsed.path == "/api/roster/live-scan/stop":
+                body = self._read_json_body()
+                commit = True if body.get("commit") is None else bool(body.get("commit"))
+                res = engine.stop_roster_live_scan(commit=commit)
+                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                return
             if parsed.path == "/api/cloud-sync/config":
                 body = self._read_json_body()
                 res = engine.update_cloud_sync_config(body)
@@ -3681,9 +4216,10 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
                     note_id = (qs.get("note_id") or [""])[0]
                     aid_str = (qs.get("actor_id") or [""])[0]
                     h_str = (qs.get("harmony_star") or ["0"])[0]
+                    hs_str = (qs.get("harmony_stars") or [""])[0]
                     aid = int(aid_str) if aid_str.isdigit() else None
                     h_star = int(h_str) if h_str.isdigit() else 0
-                    self._send_json(engine.get_note_activation(note_id=note_id, actor_id=aid, harmony_star=h_star))
+                    self._send_json(engine.get_note_activation(note_id=note_id, actor_id=aid, harmony_star=h_star, harmony_stars=hs_str))
                     return
                 if path == "/api/hud-config":
                     self._send_json(engine.get_hud_config())
@@ -3696,6 +4232,12 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
                     return
                 if path == "/api/notes/live-scan/status":
                     self._send_json(engine.get_note_live_scan_status())
+                    return
+                if path == "/api/roster":
+                    self._send_json(engine.get_roster())
+                    return
+                if path in ("/api/roster/live-scan/status", "/api/roster/live_scan"):
+                    self._send_json(engine.get_roster_live_scan_status())
                     return
                 if path == "/api/cloud-sync/status":
                     ld = getattr(live_monitor, "log_dir", None) or engine.log_dir

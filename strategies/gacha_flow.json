@@ -1,23 +1,136 @@
 {
-  "name": "扭蛋/摇奖流 (Gacha/Slot Flow - 预留模板)",
-  "version": "0.1.0",
-  "description": "围绕摇奖机（cs_select_edu_slot_machines）高频触发与联动器械构建的流派策略",
+  "name": "扭蛋/摇奖流 (Gacha/Slot Flow - 实验性模板)",
+  "archetype": "gacha",
+  "experimental": true,
+  "version": "0.15.0-exp",
+  "description": "v0.15.0-exp 实验性扭蛋流底座：针对「四拖一」低合训倍率下调平日器材与设施乘区，凸显追经理老虎机与哨子同框；按真实阵容建模千圣/先斗/卧云/和歌（12/3 实机扭蛋占星真值）/野上额外出行与羽濑川/春澄连抽弹药门禁，强化锁训爆发蛋与高额周末留金斜率（尚未经实机全量校准）",
+  "pre_game": {
+    "note_selection": {
+      "prefer_high_note_rank": true,
+      "min_star_for_core_stat": 3,
+      "core_stat_ids": [
+        101,
+        102,
+        103,
+        104,
+        105,
+        106
+      ],
+      "notes": "优先高分笔记并保证 3 星主属性上限词条（entry_type=2）不被扭蛋高爆发顶穿上限"
+    },
+    "equipment_team_building": {
+      "whistle_3star": true,
+      "preferred_indices_hint": "必带 3 星哨子（经理老虎机不吃合训倍率）；扭蛋核优先羽濑川(1029)/千圣(1021)/和歌(1036)/野上(1037)/卧云(1033)/先斗(1032)/春澄(1025)/近江(1003)"
+    }
+  },
   "weights": {
-    "stat_base_value": {"101": 1.0, "102": 1.0, "103": 1.0, "104": 1.0, "105": 1.0, "106": 1.0},
-    "supactor_head_early": 20.0,
-    "supactor_head_mid_late": 12.0,
-    "supactor_rainbow_bonus": 2.0,
+    "stat_base_value": {
+      "101": 1.0,
+      "102": 1.0,
+      "103": 1.0,
+      "104": 1.0,
+      "105": 1.0,
+      "106": 1.0
+    },
+    "stat_topology_notes": "六维严格 1:1 等权底盘与双三元闭环（101→105→103→101 与 102→106→104→102），统一按 1200 分段折半绝对标尺评估各类扭蛋直加属性与爆发蛋净收益",
+    "stamina_104_early_decay_ratio": 0.92,
+    "isolated_106_catchup_extra_mult": 1.0,
+    "growth_rate_synergy_scale": 0.0,
+    "supactor_head_early": 12.0,
+    "supactor_head_mid_late": 6.5,
+    "supactor_gold_bonus": 0.5,
+    "supactor_rainbow_bonus": 1.5,
+    "equip_card_click_rate": 0.22,
+    "equip_rainbow_harvest_prob": 0.11,
+    "equip_rainbow_realized_delta": 34.0,
+    "equip_gold_realized_delta": 21.0,
+    "equip_option_turn_discount": 1.0,
+    "supactor_noncrit_head_scale": 1.0,
+    "equip_option_notes": "v0.15.0-exp 四拖一低合训底座：下调平训器材彩/金爆（34.0/21.0）与助教人头分，大幅降低扭蛋流对 #104/#105 锁训爆发蛋的平训机会成本",
     "teammate_head_bonus": 0.0,
-    "manager_present_bonus_early_mid": 38.0,
-    "manager_present_bonus_final_turns": 10.0,
-    "stamina_cost_penalty_per_ps": 0.40,
+    "teammate_3plus_synergy_bonus": 0.0,
+    "teammate_skill_mult_by_count": {
+      "0": 0.0,
+      "1": 0.45,
+      "2": 0.65,
+      "3": 1.0,
+      "4": 1.25
+    },
+    "manager_unit_bar_ev": 28.5,
+    "manager_no_whistle_0_1_bonus": 22.5,
+    "manager_no_whistle_burst_bonus": 22.5,
+    "manager_sync_2bar_save_turn_bonus": 0.0,
+    "manager_sync_3bar_save_turn_bonus": 0.0,
+    "manager_milestone_scale": 0.65,
+    "manager_base_bonus": 54.0,
+    "manager_3star_whistle_bonus": 71.5,
+    "manager_energy_2_guaranteed_burst_bonus": 71.5,
+    "manager_capped_11_bonus": 4.0,
+    "facility_base_click_rate": 0.167,
+    "facility_harvest_bonus_mult": 1.45,
+    "facility_stamina_opp_cost": 0.85,
+    "facility_idx6_heal_ev_per_ps": 1.05,
+    "facility_max_lookahead_levels": 2,
+    "high_roll_compound_mult": 1.12,
+    "dead_turn_whistle_ev_threshold": 95.0,
+    "weekday_rest_expected_ps_gain": 75,
+    "weekday_rest_ps_unit_ev": 1.05,
     "cap_proximity_decay_start_ratio": 0.92,
-    "cap_overflow_multiplier": 0.25,
-    "under_cap_catchup_bonus": 1.0
+    "under_cap_catchup_bonus": 1.0,
+    "stamina_potential_scale_weekday": 0.75,
+    "stamina_potential_scale_weekend": 0.72,
+    "weekend_target_ps_offset": -14,
+    "friday_work_ps_floor": 35,
+    "lock_train_penalty_scale": 0.35,
+    "gasha_stat_ev_mult_fallback": 1.4,
+    "manager_bar_notes": "老虎机单格固定 28.5 EV 不吃合训倍率，manager_milestone_scale=0.65；下调锁训惩罚（0.35）与体力势能（0.75/0.72），缺现金（<260）时周五保留最低打工精力门槛（35）以供羽濑川/春澄连抽弹药"
   },
   "risk_control": {
     "max_acceptable_fail_rate": 15,
     "fail_rate_penalty_per_pct": 3.5,
     "hard_reject_fail_rate": 35
+  },
+  "weekend_activity_rules": {
+    "target_stamina_for_next_week": 91,
+    "gacha_cost_default": 60,
+    "fixed_schedule_lookahead": {
+      "r06_07_to_r10_camp": "第1周周末(R06-07)：R10 集训可选 +30 体或 +30 金；优先拿 #82 笔记彩蛋与 #58~60 补助蛋，低金无好池时靠急招打工蓄满连抽弹药",
+      "r20_21_to_r24_summer_camp": "第3周周末(R20-21)：下周海边自动回血+哨子排队，扭蛋流可放心将预算优先投入高乘区扭蛋与羽濑川连抽",
+      "r34_35_to_r36_wish": "第5周周末(R34-35)：下周一 R36 许愿事件可补 +40 体，周六/周日安心吃满高额属性扭蛋或锁训爆发蛋（#104/#105）",
+      "r41_42_finals_week": "第6周周末(R41-42)：第7周仅 2 训，低体力需求下优先保持足够连抽资金，避免进毕业周前被小额杂项抽干弹药",
+      "r48_graduation_weekend": "第7周最后周末(R48)：毕业前最后 1 动且锁训零负面，余钱 100% 梭哈 6 号建筑扭蛋机连抽并严守无冗余留金"
+    },
+    "preferred_buildings": [
+      {
+        "building_cfg_id": 6,
+        "selection_cfg_id": 17,
+        "note": "6号建筑·扭蛋机（扭蛋流核心：高现金弹药下触发羽濑川/春澄连抽链与和歌占星升阶，#104/#105 锁训爆发蛋在低合训底座下极高赚）"
+      },
+      {
+        "building_cfg_id": 8,
+        "selection_cfg_id": 20,
+        "note": "8号建筑·重度打工（缺弹药且无高优蛋/急招翻倍时用于快速补齐 260~380 金连抽底仓）"
+      },
+      {
+        "building_cfg_id": 8,
+        "selection_cfg_id": 19,
+        "note": "8号建筑·轻度打工（0 精力补金 60~80 金，低体缺钱时稳健过渡）"
+      },
+      {
+        "building_cfg_id": 1,
+        "selection_cfg_id": 14,
+        "note": "1号建筑·寝室休息（0 金回体，仅在无 #22~24 回体蛋且下周濒临断体时启用）"
+      }
+    ],
+    "caution_buildings": [
+      {
+        "building_cfg_id": 3,
+        "note": "手握充足现金或可触发连抽时，切勿让高价街机挤占 6 号扭蛋机回合与连抽弹药"
+      },
+      {
+        "building_cfg_id": 6,
+        "note": "未购入 #82 笔记彩蛋前，羽濑川/春澄连抽预算必须严格扣留 120 金底仓，严防周六连抽花光导致周日错过 #82"
+      }
+    ]
   }
 }

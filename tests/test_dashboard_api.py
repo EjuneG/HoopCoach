@@ -731,6 +731,155 @@ class TestDashboardApiAndConcurrency(unittest.TestCase):
         code, _, _ = _raw_http_request(self.port, "GET", "/api/battles/char/not_an_id")
         self.assertEqual(code, 400)
 
+    def test_roster_api_routes_and_live_scan_lifecycle(self):
+        import roster_pool as rp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_roster = os.path.join(tmp, "roster_pool_api_test.json")
+            with mock.patch.object(rp, "ROSTER_POOL_PATH", tmp_roster), mock.patch.object(
+                screen_capture, "capture_game_frame", return_value=None
+            ):
+                # 1. GET /api/overview 包含 roster_summary
+                st_ov, _, raw_ov = _raw_http_request(self.port, "GET", "/api/overview")
+                self.assertEqual(st_ov, 200)
+                ov = json.loads(raw_ov.decode("utf-8"))
+                self.assertIn("roster_summary", ov)
+
+                # 2. GET /api/roster & POST /api/roster/config
+                st_r, _, raw_r = _raw_http_request(self.port, "GET", "/api/roster")
+                self.assertEqual(st_r, 200)
+                self.assertTrue(json.loads(raw_r.decode("utf-8"))["ok"])
+
+                st_cfg, _, raw_cfg = _raw_http_request(
+                    self.port,
+                    "POST",
+                    "/api/roster/config",
+                    json.dumps({"cutoff_tier": "SS+"}),
+                )
+                self.assertEqual(st_cfg, 200)
+                cfg_res = json.loads(raw_cfg.decode("utf-8"))
+                self.assertEqual(cfg_res["config"]["cutoff_tier"], "SS+")
+                self.assertEqual(cfg_res["config"]["min_score"], 10500)
+
+                # 3. POST /api/roster/image 缺图返回 400
+                st_img, _, _ = _raw_http_request(self.port, "POST", "/api/roster/image", json.dumps({}))
+                self.assertEqual(st_img, 400)
+
+                # 4. 启动 -> 查状态 -> 停止 注册球员实时跟拍
+                st_start, _, raw_start = _raw_http_request(
+                    self.port,
+                    "POST",
+                    "/api/roster/live-scan/start",
+                    json.dumps({"cutoff_tier": "SS", "interval_sec": 0.2}),
+                )
+                self.assertEqual(st_start, 200)
+                self.assertTrue(json.loads(raw_start.decode("utf-8"))["active"])
+
+                st_stat, _, raw_stat = _raw_http_request(self.port, "GET", "/api/roster/live-scan/status")
+                self.assertEqual(st_stat, 200)
+                self.assertEqual(json.loads(raw_stat.decode("utf-8"))["kind"], "roster")
+
+                st_stop, _, raw_stop = _raw_http_request(
+                    self.port,
+                    "POST",
+                    "/api/roster/live-scan/stop",
+                    json.dumps({"commit": False}),
+                )
+                self.assertEqual(st_stop, 200)
+                self.assertFalse(json.loads(raw_stop.decode("utf-8"))["active"])
+
+    def test_roster_live_scan_stop_commit_persists_and_no_premature_inactive(self):
+        import time
+        import roster_pool as rp
+        import roster_visual_scanner as rvs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_roster = os.path.join(tmp, "roster_pool_commit_test.json")
+            commit_started = threading.Event()
+            allow_commit_finish = threading.Event()
+            orig_finalize = rvs.RosterVisualScanSession.finalize_and_save
+
+            def _delayed_finalize(sess_self, *args, **kwargs):
+                commit_started.set()
+                allow_commit_finish.wait(timeout=2.0)
+                return orig_finalize(sess_self, *args, **kwargs)
+
+            fake_scan_res = {
+                "ok": True,
+                "is_roster_list_page": True,
+                "footer": {"is_roster_list_page": True, "filter_off": True, "sort_desc": True},
+                "cards": [
+                    {"actor_id": 1046, "actor_name": "希雅", "score": 10514, "positions": ["C"], "in_team": True, "style": "全能"},
+                    {"actor_id": 1013, "actor_name": "百目鬼", "score": 10383, "positions": ["PG", "SF"], "in_team": True, "style": "技巧"},
+                ],
+            }
+
+            with mock.patch.object(rp, "ROSTER_POOL_PATH", tmp_roster), \
+                 mock.patch.object(screen_capture, "capture_game_frame", return_value="fake_frame"), \
+                 mock.patch.object(rvs, "load_and_prepare_frame", side_effect=lambda f: (f, rvs.FrameGeometry(1920, 1080))), \
+                 mock.patch.object(rvs, "extract_roster_viewport_strip", side_effect=lambda img, geo: img), \
+                 mock.patch.object(rvs.vp, "compute_raw_thumb_signature", side_effect=lambda img: img), \
+                 mock.patch.object(rvs.vp, "raw_thumbs_similar", return_value=False), \
+                 mock.patch.object(rvs.nss, "estimate_viewport_scroll_dy_ncc", return_value=(0.0, 0.99, 1.0)), \
+                 mock.patch.object(rvs, "scan_roster_list_frame", return_value=fake_scan_res), \
+                 mock.patch.object(rp, "collect_replay_card_truth", return_value={}), \
+                 mock.patch.object(rp, "collect_manual_run_truth", return_value={}):
+                # 1. 手动「停止并入库」必须真正落盘并返回最新 roster_summary（防止 worker finally 抢先 commit=False）
+                st_s, _, raw_s = _raw_http_request(
+                    self.port,
+                    "POST",
+                    "/api/roster/live-scan/start",
+                    json.dumps({"cutoff_tier": "SS", "interval_sec": 0.1}),
+                )
+                self.assertEqual(st_s, 200)
+                self.assertTrue(json.loads(raw_s.decode("utf-8"))["active"])
+
+                # 等待至少扫入 1 帧（2 张卡）
+                deadline = time.time() + 3.0
+                got_cards = 0
+                while time.time() < deadline:
+                    _, _, raw_st = _raw_http_request(self.port, "GET", "/api/roster/live-scan/status")
+                    got_cards = int(json.loads(raw_st.decode("utf-8")).get("card_count") or 0)
+                    if got_cards >= 2:
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(got_cards, 2)
+
+                # 在 finalize_and_save 落盘期间并发查 status，必须仍为 active=True / phase_state=committing
+                stop_box: dict = {}
+                with mock.patch.object(rvs.RosterVisualScanSession, "finalize_and_save", new=_delayed_finalize):
+                    def _do_stop():
+                        code, _, raw = _raw_http_request(
+                            self.port,
+                            "POST",
+                            "/api/roster/live-scan/stop",
+                            json.dumps({"commit": True}),
+                        )
+                        stop_box["code"] = code
+                        stop_box["body"] = json.loads(raw.decode("utf-8"))
+
+                    th = threading.Thread(target=_do_stop)
+                    th.start()
+                    self.assertTrue(commit_started.wait(timeout=3.0))
+                    _, _, raw_mid = _raw_http_request(self.port, "GET", "/api/roster/live-scan/status")
+                    mid = json.loads(raw_mid.decode("utf-8"))
+                    self.assertTrue(mid["active"])
+                    self.assertEqual(mid["phase_state"], "committing")
+                    allow_commit_finish.set()
+                    th.join(timeout=4.0)
+
+                self.assertEqual(stop_box.get("code"), 200)
+                stop_res = stop_box["body"]
+                self.assertFalse(stop_res["active"])
+                self.assertTrue(stop_res["committed"])
+                self.assertEqual(stop_res["roster_summary"]["counts"]["active"], 2)
+                self.assertTrue(os.path.isfile(tmp_roster))
+
+                # 随后查 /api/overview 立刻可见最新 2 名注册球员
+                _, _, raw_ov = _raw_http_request(self.port, "GET", "/api/overview")
+                ov = json.loads(raw_ov.decode("utf-8"))
+                self.assertEqual(ov["roster_summary"]["counts"]["active"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -138,7 +138,7 @@ def _sample_cmds(scale: float = 1.0) -> list[dict]:
 class TestEVZeroDriftAndModularSplit(unittest.TestCase):
     def setUp(self) -> None:
         self.strategies = {}
-        for name in ("training_flow", "store_flow", "gacha_flow"):
+        for name in ("training_flow", "store_flow", "gacha_flow", "minigame_flow"):
             s = lc.load_strategy(name)
             s["_focus_override"] = (None, 1.0)
             self.strategies[name] = s
