@@ -408,11 +408,17 @@ class TestWinLauncherReadiness(unittest.TestCase):
 
         fake_tk = FakeTk()
 
+        import PIL
+
         img = Image.new("RGBA", (8, 8), (255, 81, 38, 255))
         orig_tk = win_launcher.tk
         orig_imagetk = sys.modules.get("PIL.ImageTk")
+        has_pil_attr = hasattr(PIL, "ImageTk")
+        orig_pil_attr = getattr(PIL, "ImageTk", None)
         win_launcher.tk = fake_tk
         sys.modules["PIL.ImageTk"] = None  # type: ignore[assignment]
+        if has_pil_attr:
+            delattr(PIL, "ImageTk")
         try:
             photo = win_launcher._pil_to_tk_photo(img)
             self.assertIsNotNone(photo)
@@ -420,6 +426,8 @@ class TestWinLauncherReadiness(unittest.TestCase):
             self.assertTrue(isinstance(captured_data, str) and len(captured_data) > 20)
         finally:
             win_launcher.tk = orig_tk
+            if has_pil_attr:
+                setattr(PIL, "ImageTk", orig_pil_attr)
             if orig_imagetk is None:
                 sys.modules.pop("PIL.ImageTk", None)
             else:
