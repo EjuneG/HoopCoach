@@ -853,11 +853,12 @@ class LQSNCoachDesktopApp:
         except Exception:
             return True
 
-    def _font(self, size: int, bold: bool = False) -> tuple:
+    def _font(self, size: int | float, bold: bool = False) -> tuple:
+        safe_int = max(1, int(round(size)))
         if getattr(self, "_use_bold_cjk", True):
-            return (FONT_FAMILY, size, "bold") if bold else (FONT_FAMILY, size)
+            return (FONT_FAMILY, safe_int, "bold") if bold else (FONT_FAMILY, safe_int)
         # 无 Xft 的 X11 点阵 Tk 仅在 8~10pt 拥有完整 CJK 字形表
-        safe_size = min(10, max(8, size))
+        safe_size = min(10, max(8, safe_int))
         return (FONT_FAMILY, safe_size)
 
     def _resolve_initial_mascot_index(self) -> int:
@@ -2345,7 +2346,7 @@ class LQSNCoachDesktopApp:
             text="",
             bg=THEME["gold_soft"],
             fg=THEME["gold_fg"],
-            font=self._font(8.5),
+            font=self._font(8),
             justify="left",
             anchor="w",
             wraplength=390,
@@ -2365,7 +2366,7 @@ class LQSNCoachDesktopApp:
             bd=0,
             highlightbackground=THEME["border_soft"],
             highlightthickness=1,
-            font=self._font(8.5, bold=True),
+            font=self._font(8, bold=True),
             padx=9,
             pady=3,
             cursor="hand2",
@@ -2384,7 +2385,7 @@ class LQSNCoachDesktopApp:
             bd=0,
             highlightbackground=THEME["gold"],
             highlightthickness=1,
-            font=self._font(8.5),
+            font=self._font(8),
             padx=9,
             pady=3,
             cursor="hand2",

@@ -491,6 +491,72 @@ class TestWinLauncherReadiness(unittest.TestCase):
         self.assertFalse(lc.is_experimental_strategy("training_flow"))
         self.assertFalse(lc.is_experimental_strategy(lc.load_strategy("training_flow")))
 
+    def test_tkinter_font_sizes_are_strict_integers(self) -> None:
+        """防止 Tcl/Tk 因浮点字号触发启动崩溃（Issue #22）：静态审计 + _font 兜底校验。"""
+        bad_float_fonts: list[str] = []
+        for fname in ("win_launcher.py", "win_floating_hud.py"):
+            fpath = os.path.join(SRC_DIR, fname)
+            with open(fpath, "r", encoding="utf-8") as f:
+                tree = ast.parse(f.read(), filename=fpath)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    fn = node.func
+                    if isinstance(fn, ast.Attribute) and fn.attr == "_font" and node.args:
+                        arg0 = node.args[0]
+                        if isinstance(arg0, ast.Constant) and isinstance(arg0.value, float):
+                            bad_float_fonts.append(f"{fname}:{node.lineno} _font({arg0.value})")
+                    for kw in node.keywords:
+                        if kw.arg == "font" and isinstance(kw.value, ast.Tuple):
+                            for elt in kw.value.elts:
+                                if isinstance(elt, ast.Constant) and isinstance(elt.value, float):
+                                    bad_float_fonts.append(f"{fname}:{node.lineno} font tuple float {elt.value}")
+
+        self.assertEqual(bad_float_fonts, [], f"发现禁止向 Tkinter 传入的浮点字号: {bad_float_fonts}")
+
+        app = object.__new__(win_launcher.LQSNCoachDesktopApp)
+        for bold_cjk in (True, False):
+            app._use_bold_cjk = bold_cjk
+            for raw_size in (8, 8.5, 9.2, 0, -3):
+                spec = app._font(raw_size, bold=True)
+                self.assertIsInstance(spec[1], int)
+                self.assertGreaterEqual(spec[1], 1)
+
+    def test_preview_ui_real_tk_boot_smoke(self) -> None:
+        """有可用 Tk 显示环境时真实启动 --preview 控制台并切换实验流派提示条，拦截 UI 初始化 TclError。"""
+        tk_mod = win_launcher.tk
+        if tk_mod is None:
+            self.skipTest("当前 Python 环境未安装 tkinter")
+        # 仅在系统本身无 GUI 显示器时跳过；一旦探测窗可创建，后续任何 TclError 都必须判失败
+        try:
+            probe = tk_mod.Tk()
+            probe.withdraw()
+            probe.destroy()
+        except Exception as exc:
+            self.skipTest(f"当前环境无可用 Tk 显示器: {exc}")
+
+        app = win_launcher.LQSNCoachDesktopApp(preview_mode=True)
+        try:
+            app.root.withdraw()
+            app.root.update_idletasks()
+            # 验证非训练流提示条展开与切回训练流收起均无异常
+            store_lbl = dict(win_launcher.STRATEGY_OPTIONS)["store_flow"]
+            app.var_strategy.set(store_lbl)
+            app._on_strategy_changed()
+            app.root.update_idletasks()
+            self.assertEqual(app.strategy_name, "store_flow")
+            self.assertTrue(bool(app._strategy_warn_frame.winfo_manager()))
+
+            app._on_reset_to_training_flow()
+            app.root.update_idletasks()
+            self.assertEqual(app.strategy_name, "training_flow")
+            self.assertFalse(bool(app._strategy_warn_frame.winfo_manager()))
+        finally:
+            app._closing = True
+            try:
+                app.root.destroy()
+            except Exception:
+                pass
+
 
 if __name__ == "__main__":
     unittest.main()
