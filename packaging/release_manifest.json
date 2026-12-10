@@ -130,7 +130,8 @@
     "tests/test_win_launcher_readiness.py",
     "tests/test_win_tray.py",
     "tests/test_v0120_stranger_friendly.py",
-    "tests/test_non_training_archetypes.py"
+    "tests/test_non_training_archetypes.py",
+    "tests/test_nogami_and_gacha_chain.py"
   ],
   "protected_rel_paths": [
     "config/hud_config.json",

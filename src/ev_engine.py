@@ -2159,7 +2159,7 @@ def calc_gacha_lineup_profile(state: dict, strategy: Optional[dict]) -> dict:
     has_1037 = 1037 in lineup_set
     has_1037_s2 = has_1037 and _has_hk(1037, 2)
     is_nogami_extra_day = bool(
-        has_1037 and ((exp_r > 0 and exp_r % 7 == 5) or (has_1037_s2 and exp_r in (9, 16, 30)))
+        has_1037 and ((1 <= exp_r <= 42 and exp_r % 7 == 5) or (has_1037_s2 and exp_r in (9, 16, 30)))
     )
 
     gacha_stat_cids = lineup_set & {1021, 1032, 1033, 1036, 1029, 1025, 1003, 1027, 1037}
@@ -2191,7 +2191,10 @@ def calc_gacha_lineup_profile(state: dict, strategy: Optional[dict]) -> dict:
                 stat_mult += 0.03
         if is_nogami_extra_day:
             s_1037 = _role_scale(1037)
-            stat_mult += 0.25 * s_1037
+            # 核心天赋「首轮扭蛋全部为增强版」仅限首轮（或服务端显式标注 is_special_team_building=True）；
+            # 1★(+40%)/2★(+60%) 额外出行属性加成覆盖整日连抽。
+            if int(state.get("gasha_select_cnt", 0) or 0) == 0 or bool(state.get("gasha_is_special")):
+                stat_mult += 0.25 * s_1037
             if has_1037_s2:
                 stat_mult += 0.60 * s_1037
             elif _has_hk(1037, 1):
@@ -7455,6 +7458,38 @@ def sort_minigames_for_ui(minigames: list[dict]) -> list[dict]:
     )
 
 
+def format_gasha_weights_summary(state: Optional[dict]) -> str:
+    """将实时扭蛋池档位权重（蓝/紫/金/彩）格式化为紧凑单行摘要，供 HUD 卡片与顶栏实时展示。"""
+    w = (state or {}).get("gasha_weights") or {}
+    if not isinstance(w, dict) or not w:
+        return ""
+    vals = [int(w.get(k, w.get(str(k), 0)) or 0) for k in (1, 2, 3, 4)]
+    tot = sum(vals)
+    if tot <= 0:
+        return ""
+    if 95 <= tot <= 105:
+        return f"蓝{vals[0]}/紫{vals[1]}/金{vals[2]}/彩{vals[3]}"
+    pcts = [int(round(v * 100.0 / tot)) for v in vals]
+    return f"蓝{pcts[0]}%/紫{pcts[1]}%/金{pcts[2]}%/彩{pcts[3]}%"
+
+
+def _calc_nogami_weekday_gasha_mult(state: dict) -> float:
+    """非扭蛋流（如训练流带野上）在野上平日额外出行日时，按野上自身天赋/星级计算单颗属性蛋倍率。"""
+    _, lineup_set, _, _has_hk, _role_scale = _build_lineup_talent_readers(state)
+    mult = 1.0
+    if 1037 in lineup_set:
+        s_1037 = _role_scale(1037)
+        if int(state.get("gasha_select_cnt", 0) or 0) == 0 or bool(state.get("gasha_is_special")):
+            mult += 0.25 * s_1037
+        if _has_hk(1037, 2):
+            mult += 0.60 * s_1037
+        elif _has_hk(1037, 1):
+            mult += 0.40 * s_1037
+    elif bool(state.get("gasha_is_special")):
+        mult += 0.25
+    return round(min(2.0, max(1.0, mult)), 4)
+
+
 def _build_weekend_action_candidates(state: dict, strategy: dict, ctx: dict, shop_ctx: dict) -> dict:
     """阶段 2/4：周末候选动作生成与单动估值（6号扭蛋、3号街机、8号打工、1号公园及周日拐点上下文）。"""
     ps = ctx["ps"]
@@ -7515,6 +7550,13 @@ def _build_weekend_action_candidates(state: dict, strategy: dict, ctx: dict, sho
                 is_pure_state_egg = cid in (25, 26, 27, 28, 29, 30, 31, 32, 33, 95, 96, 99, 100, 10151)
                 if not is_pure_state_egg:
                     g_ev = round(g_ev * float(gasha_profile.get("stat_mult", 1.0)), 1)
+            elif ctx.get("is_weekday_outing"):
+                is_pure_state_egg = cid in (25, 26, 27, 28, 29, 30, 31, 32, 33, 95, 96, 99, 100, 10151)
+                nogami_m = _calc_nogami_weekday_gasha_mult(state)
+                if not is_pure_state_egg and nogami_m > 1.0:
+                    g_ev = round(g_ev * nogami_m, 1)
+                elif arch_gasha_mult != 1.0:
+                    g_ev = round(g_ev * arch_gasha_mult, 1)
             elif arch_gasha_mult != 1.0:
                 g_ev = round(g_ev * arch_gasha_mult, 1)
         if is_final_single_weekend:
@@ -8036,6 +8078,10 @@ def _solve_weekend_dp_routes(
     week_no = ctx["week_no"]
     next_week_trains = ctx["next_week_trains"]
     is_final_single_weekend = ctx["is_final_single_weekend"]
+    is_weekday_outing = bool(ctx.get("is_weekday_outing", False))
+    is_gasha_continue = bool(ctx.get("is_gasha_continue", False))
+    gasha_select_cnt = int(ctx.get("gasha_select_cnt", 0) or 0)
+    weekday_train_scored = ctx.get("weekday_train_scored") or []
     has_weekend_train = ctx["has_weekend_train"]
     scored_sat_trains = ctx["scored_sat_trains"]
     keep_gold_ev = shop_ctx["keep_gold_ev"]
@@ -8402,7 +8448,109 @@ def _solve_weekend_dp_routes(
 
         return [pair[1] for pair in dedup.values()]
 
-    if wk_day == 1 and not is_final_single_weekend:
+    gasha_continue_action = ""
+    if is_gasha_continue and scored_gashapon:
+        # 羽濑川 / 春澄触发「再买一个」连抽态：玩家正停在扭蛋三选一界面，仅在「买这 3 颗之一」或「放弃退出留金」间择优
+        cont_step = gasha_select_cnt + 1
+        stop_ev = round(base_keep_gold_ev, 1)
+        chain_all = list((gasha_profile or {}).get("chain_probs") or [])
+        rem_chain_profile = None
+        if arch_key_dp == "gacha" and chain_all and gasha_select_cnt < len(chain_all):
+            prev_p = float(chain_all[gasha_select_cnt - 1]) if gasha_select_cnt > 0 else 1.0
+            cond_chain = [
+                round(min(1.0, float(p) / max(1e-6, prev_p)), 4)
+                for p in chain_all[gasha_select_cnt:]
+            ]
+            if cond_chain:
+                rem_chain_profile = dict(gasha_profile)
+                rem_chain_profile["chain_probs"] = cond_chain
+
+        cont_options = []
+        for g_item in scored_gashapon:
+            price_c = int(g_item.get("price", 0) or 0)
+            g_inst_c = int(g_item.get("instant_gold", 0) or 0)
+            g_ps_c = int(g_item.get("ps_gain", 0) or 0)
+            g_regen_c = int(g_item.get("regen_ps_bonus", 0) or 0)
+            g_cap_c = max(ps_cap, int(g_item.get("ps_cap_after", ps_cap)))
+            note_ovr_c = True if (int(g_item.get("cfg_id", 0)) == 82 or is_note_egg_exhausted(state)) else None
+            end_ps_c = max(0, min(g_cap_c, ps + g_ps_c + g_regen_c))
+            if gold >= price_c:
+                rem_g_c = gold - price_c + g_inst_c
+                kg_after_c = keep_gold_ev(rem_g_c, note_egg_bought=note_ovr_c, end_ps=end_ps_c)
+                chain_tail_ev = 0.0
+                if rem_chain_profile and (gold - price_c) > 0:
+                    ch_ev_c, ch_cost_c = _eval_gacha_chain_addon(
+                        gold - price_c,
+                        state,
+                        strategy,
+                        keep_gold_ev,
+                        rem_chain_profile,
+                        gasha_disc=gasha_disc_active,
+                        note_egg_bought=note_ovr_c,
+                        is_sunday=True,
+                    )
+                    ch_cost_ci = min(gold - price_c, int(round(ch_cost_c)))
+                    if ch_ev_c > 0.0 and ch_cost_ci > 0:
+                        kg_c_diff = (
+                            kg_after_c
+                            - keep_gold_ev(max(0, rem_g_c - ch_cost_ci), note_egg_bought=note_ovr_c, end_ps=end_ps_c)
+                        )
+                        chain_tail_ev = max(0.0, ch_ev_c - kg_c_diff)
+                tot_c = round(float(g_item["ev"]) + chain_tail_ev + kg_after_c, 1)
+                net_c = round(tot_c - stop_ev, 1)
+                g_item["continue_net_ev"] = net_c
+                cont_options.append({
+                    "act": (6, 17),
+                    "g_item": g_item,
+                    "total_ev": tot_c,
+                    "net_ev": net_c,
+                    "compact": f"🎰连抽第{cont_step}颗：买{g_item['desc']}(净{net_c:+.0f})",
+                })
+            else:
+                g_item["continue_net_ev"] = round(float(g_item.get("net_ev", 0.0)), 1)
+
+        cont_options.sort(key=lambda x: (x["total_ev"], x["g_item"]["ev"]), reverse=True)
+        stop_reason = "金币不足" if not cont_options else "留金更优"
+        stop_opt = {
+            "act": (-1, 0),
+            "g_item": None,
+            "total_ev": stop_ev,
+            "net_ev": 0.0,
+            "compact": f"🛑 放弃连抽第{cont_step}颗（{stop_reason}·留{gold}金）",
+        }
+        all_cont = cont_options + [stop_opt]
+        all_cont.sort(key=lambda x: x["total_ev"], reverse=True)
+        # 刷出买得起的 #82 笔记彩蛋时恒优先购买
+        buyable_82 = next(
+            (x for x in cont_options if int((x.get("g_item") or {}).get("cfg_id", 0)) == 82),
+            None,
+        )
+        top_c = buyable_82 if buyable_82 is not None else all_cont[0]
+        alt_c = next((x for x in all_cont if x is not top_c), None)
+        gasha_continue_action = "buy" if top_c["act"] == (6, 17) else "stop"
+        best_act = top_c["act"]
+        best_ev = top_c["total_ev"]
+        best_compact = top_c["compact"]
+        headline = f"👑 连抽第{cont_step}颗(净EV:{_to_net_ev(best_ev):+.0f})：{best_compact}"
+        alt_compact = alt_c["compact"] if alt_c else ""
+        alt_diff_ev = round(max(0.0, best_ev - alt_c["total_ev"]), 1) if alt_c else 0.0
+        if alt_c:
+            plan_steps.append(f"🥈 备选(净EV:{_to_net_ev(alt_c['total_ev']):+.0f}, -{alt_diff_ev:.0f})：{alt_compact}")
+        act_ev_map = {
+            top_c["act"]: {
+                "total_ev": best_ev,
+                "net_total_ev": _to_net_ev(best_ev),
+                "compact": best_compact,
+            }
+        }
+        if alt_c and alt_c["act"] not in act_ev_map:
+            act_ev_map[alt_c["act"]] = {
+                "total_ev": alt_c["total_ev"],
+                "net_total_ev": _to_net_ev(alt_c["total_ev"]),
+                "compact": alt_compact,
+            }
+        recommended_shop_buys = []
+    elif wk_day == 1 and not is_final_single_weekend and not is_weekday_outing:
         routes = []
         can_doumeki_sun_train = has_weekend_train and has_doumeki_star2(state)
 
@@ -10259,6 +10407,50 @@ def _solve_weekend_dp_routes(
                 "shop_buys": list(inv_o["items"]) + list(stat_o["items"]),
             })
 
+        # 平日野上额外出行盲池兜底：若回合初尚未点进外出/扭蛋机（服务端尚未下发 gashapon_list），
+        # 按实时 gasha_weights + 野上首轮增强倍率估算盲抽扭蛋期望，提醒玩家可免费点进外出看池再决定是否退回训练
+        if is_weekday_outing and not scored_gashapon and gold >= 60:
+            blind_res = calc_sunday_blind_gasha_ev(
+                gold,
+                state,
+                None,
+                gasha_discount=gasha_disc_active,
+                _keep_gold_fn=keep_gold_ev,
+                strategy=strategy,
+                _gasha_profile=(gasha_profile if arch_key_dp == "gacha" else None),
+            )
+            blind_tot_ev = float(blind_res.get("total_ev", base_keep_gold_ev))
+            if arch_key_dp != "gacha":
+                nogami_m_b = _calc_nogami_weekday_gasha_mult(state)
+                if nogami_m_b > 1.0:
+                    blind_m_ev = float(blind_res.get("machine_ev", 0.0))
+                    blind_tot_ev = round(blind_tot_ev + blind_m_ev * (nogami_m_b - 1.0) * 0.72, 1)
+            sun_options.append({
+                "act": (6, 17),
+                "total_ev": round(blind_tot_ev, 1),
+                "compact": "🎰外出看野上增强扭蛋池(可退回训练)",
+                "shop_buys": [],
+            })
+
+        # 平日野上额外出行：将今日平日 6 项训练与休息同尺纳入 sun_options（训练不耗金，总 EV = 平日分 + 底仓留金势能）
+        if is_weekday_outing and weekday_train_scored:
+            for t_wd in weekday_train_scored:
+                t_idx_wd = int(t_wd.get("idx", 0))
+                t_ev_wd = round(float(t_wd.get("score", 0.0)) + base_keep_gold_ev, 1)
+                if t_idx_wd == 0:
+                    t_comp_wd = "😴平日休息回体"
+                else:
+                    t_cmd_wd = t_wd.get("cmd") or {}
+                    ps_d_wd = int(t_cmd_wd.get("ps", 0))
+                    ps_s_wd = f"+{ps_d_wd}体" if ps_d_wd > 0 else f"{ps_d_wd}体"
+                    t_comp_wd = f"🏋️平日训练【{t_wd['name']}】({ps_s_wd})"
+                sun_options.append({
+                    "act": (0, t_idx_wd),
+                    "total_ev": t_ev_wd,
+                    "compact": t_comp_wd,
+                    "shop_buys": [],
+                })
+
         # 百目鬼周末加训（含毕业前最后周六 R48 唯一1动，以及 2 星百目鬼常规周日 2/2 留训）
         if has_weekend_train and scored_sat_trains:
             if is_final_single_weekend:
@@ -10494,6 +10686,7 @@ def _solve_weekend_dp_routes(
         "net_best_ev": _to_net_ev(best_ev),
         "best_compact": best_compact,
         "recommended_shop_buys": recommended_shop_buys,
+        "gasha_continue_action": gasha_continue_action,
     }
 
 
@@ -10514,6 +10707,11 @@ def _format_weekend_summary_and_badges(
     week_no = ctx["week_no"]
     lookahead_notes = ctx["lookahead_notes"]
     has_weekend_train = ctx["has_weekend_train"]
+    is_weekday_outing = bool(ctx.get("is_weekday_outing", False))
+    is_gasha_continue = bool(ctx.get("is_gasha_continue", False))
+    gasha_select_cnt = int(ctx.get("gasha_select_cnt", 0) or 0)
+    gasha_continue_action = str(dp_res.get("gasha_continue_action", "") or "")
+    weekday_train_scored = ctx.get("weekday_train_scored") or []
     day_tag = ctx["day_tag"]
     scored_sat_trains = ctx["scored_sat_trains"]
     free_items = shop_ctx["free_items"]
@@ -10598,6 +10796,33 @@ def _format_weekend_summary_and_badges(
                 plan_steps.append(
                     f"🥈 外出次选(EV:{second_outing_opt['net_total_ev']:.0f}, -{diff_out2:.0f})：{second_outing_opt['compact']}"
                 )
+    elif is_weekday_outing and not is_gasha_continue:
+        if weekday_train_scored:
+            top_wd = weekday_train_scored[0]
+            top_wd_info = act_ev_map.get((0, int(top_wd.get("idx", 0))))
+            top_wd_tot = float(top_wd_info["total_ev"]) if top_wd_info else round(float(top_wd["score"]) + base_keep_gold_ev, 1)
+            best_train_opt = {
+                "act": (0, int(top_wd.get("idx", 0))),
+                "total_ev": top_wd_tot,
+                "net_total_ev": round(top_wd_tot - base_keep_gold_ev, 1),
+                "compact": top_wd_info["compact"] if top_wd_info else f"🏋️平日训练【{top_wd['name']}】",
+                "train_item": top_wd,
+            }
+            if len(weekday_train_scored) > 1:
+                second_train_item = weekday_train_scored[1]
+        outing_cands_wd = [
+            {
+                "act": ak,
+                "total_ev": av["total_ev"],
+                "net_total_ev": av.get("net_total_ev", round(av["total_ev"] - base_keep_gold_ev, 1)),
+                "compact": av["compact"],
+            }
+            for ak, av in act_ev_map.items()
+            if ak[0] > 0 and ak != (1, 1)
+        ]
+        outing_cands_wd.sort(key=lambda x: x["total_ev"], reverse=True)
+        best_outing_opt = outing_cands_wd[0] if outing_cands_wd else None
+        second_outing_opt = outing_cands_wd[1] if len(outing_cands_wd) > 1 else None
 
     # 汇总单行商店货架速览（供终端复盘查看当前货架余量与动态 EV；商店内 HUD 推荐统一读 recommended_shop_buys）
     shop_parts = []
@@ -10701,8 +10926,21 @@ def _format_weekend_summary_and_badges(
         "hud_note_egg_tip": note_egg_alert["text"] if note_egg_alert else "",
         "scored_gashapon": scored_gashapon,
         "scored_minigame": scored_minigame,
+        "gasha_weights": dict(state.get("gasha_weights") or {}),
+        "gasha_weights_summary": format_gasha_weights_summary(state),
+        "is_weekday_outing": is_weekday_outing,
+        "is_gasha_continue": bool(is_gasha_continue and scored_gashapon),
+        "gasha_select_cnt": gasha_select_cnt,
+        "gasha_continue_step": (gasha_select_cnt + 1) if (is_gasha_continue and scored_gashapon) else 1,
+        "gasha_continue_action": gasha_continue_action,
+        "gasha_is_special": bool(state.get("gasha_is_special", False)),
         "has_weekend_train": has_weekend_train,
-        "is_two_day_plan": bool(wk_day == 1 and not ctx.get("is_final_single_weekend", False)),
+        "is_two_day_plan": bool(
+            wk_day == 1
+            and not ctx.get("is_final_single_weekend", False)
+            and not is_weekday_outing
+            and not (is_gasha_continue and scored_gashapon)
+        ),
         "scored_sat_trains": scored_sat_trains,
         "best_train_opt": best_train_opt,
         "second_train_item": second_train_item,
@@ -10720,19 +10958,23 @@ def _format_weekend_summary_and_badges(
     }
 
 
-def evaluate_weekend_and_shop(state: dict, strategy: dict):
+def evaluate_weekend_and_shop(
+    state: dict,
+    strategy: dict,
+    *,
+    weekday_train_scored: Optional[list] = None,
+):
     """
     动态评估周末全行动与商店寻优（严格拆分为 4 段纯函数流水线）：
     1. `_build_weekend_shop_optimizer`: 商店货架盘点与药水/投资/属性书寻优器
     2. `_build_weekend_action_candidates`: 候选动作生成（扭蛋 / 街机 / 打工 / 公园）
-    3. `_solve_weekend_dp_routes`: 周六×周日双步 DP 与周日单步决策
+    3. `_solve_weekend_dp_routes`: 周六×周日双步 DP、周日单步、野上平日额外出行单步与连抽扭蛋裁决
     4. `_format_weekend_summary_and_badges`: 文案汇总、商店提示与角标返回载荷
     """
     """
-    周末出行 (round_type = 2) 参谋（统一有效属性当量 EV + 商店道具机会成本 & 周日明牌期权联合 DP）：
+    周末出行 (round_type = 2) 与野上平日额外出行 (round_type = 1) 参谋（统一有效属性当量 EV + 商店道具机会成本 & 周日明牌期权联合 DP）：
     严格区分【周六（第1/2动，行动后扭蛋与街机会刷新，但商店货架周六➔周日不刷新）】与【周日（第2/2动，周末最后1动）】，
-    结合当前器材熟练度缺口、下周必出事件（R10集训+30体、R24合宿+25体、R36许愿+40体、ID70/71器材三选一+40/+70体、决赛周2训/毕业周0训），
-    对【周六动作 + 周日动作 + 商店买药/买熟练度/买设施书/买属性】统一计算包含机会成本 (Opportunity Cost) 的总 EV 并给出 Top 方案。
+    同步支持【野上泷平日额外出行（单日单动与今日训练/休息同尺比价）】以及【羽濑川/春澄触发「再买一个」连续扭蛋实时裁决】。
     """
     ps = state.get("ps", 130)
     ps_cap = get_ps_max(state)
@@ -10740,7 +10982,18 @@ def evaluate_weekend_and_shop(state: dict, strategy: dict):
     props = state.get("props", {})
     prop_max = state.get("prop_max", {})
     round_num = state.get("round", 1)
-    wk_day = state.get("weekend_day", 1) or 1  # 1=周六(第1/2动), 2=周日(最后1动)
+    exp_r_raw = int(state.get("exp_round", 0) or 0)
+    is_weekday_outing = (
+        int(state.get("round_type", 2) or 2) == 1
+        and int(state.get("weekend_day", 0) or 0) == 0
+        and (exp_r_raw <= 0 or (exp_r_raw % 7 not in (0, 6)))
+    )
+    is_gasha_continue = bool(state.get("gasha_is_continue")) or int(state.get("gasha_select_cnt", 0) or 0) > 0
+    gasha_select_cnt = max(
+        int(state.get("gasha_select_cnt", 0) or 0),
+        1 if bool(state.get("gasha_is_continue")) else 0,
+    )
+    wk_day = 2 if is_weekday_outing else (state.get("weekend_day", 1) or 1)  # 1=周六(第1/2动), 2=周日(最后1动)
 
     sched_ctx = get_upcoming_schedule_context(state, strategy=strategy)
     arch = detect_lineup_archetype(state, strategy)
@@ -10751,13 +11004,20 @@ def evaluate_weekend_and_shop(state: dict, strategy: dict):
     week_no = sched_ctx["week_no"]
     next_week_trains = sched_ctx["next_week_trains"]
     lookahead_notes = sched_ctx["lookahead_notes"]
-    is_final_single_weekend = next_week_trains == 0
+    is_final_single_weekend = (next_week_trains == 0) and (not is_weekday_outing)
     has_weekend_train = (
-        bool(state.get("weekend_train"))
+        (not is_weekday_outing)
+        and bool(state.get("weekend_train"))
         and len(state.get("weekend_train_cmds") or []) == 6
         and (wk_day == 1 or (wk_day == 2 and not is_final_single_weekend))
     )
-    if is_final_single_weekend:
+    if is_gasha_continue and state.get("gashapon_list"):
+        day_base = f"扭蛋连抽·第{gasha_select_cnt + 1}颗"
+        day_tag = f"第{week_no}周·{day_base}"
+    elif is_weekday_outing:
+        day_base = "野上额外出行(可训/外出)" if weekday_train_scored else "野上额外出行"
+        day_tag = f"第{week_no}周·{day_base}"
+    elif is_final_single_weekend:
         day_base = "周六(加训/外出·仅1动)" if has_weekend_train else "周六(仅1动·无周日)"
         day_tag = f"第{week_no}周(末周)·{day_base}"
     else:
@@ -10768,7 +11028,7 @@ def evaluate_weekend_and_shop(state: dict, strategy: dict):
         day_tag = f"第{week_no}周·{day_base}"
     if arch.get("badge"):
         day_tag = f"{day_tag} · {arch['badge']}"
-    cur_label = "周六" if wk_day == 1 else "周日"
+    cur_label = "额外出行" if is_weekday_outing else ("周六" if wk_day == 1 else "周日")
     if is_final_single_weekend:
         gold_keep_unit_ev = 0.0
     elif arch.get("archetype", "training") == "training":
@@ -10804,6 +11064,10 @@ def evaluate_weekend_and_shop(state: dict, strategy: dict):
         "next_week_trains": next_week_trains,
         "lookahead_notes": lookahead_notes,
         "is_final_single_weekend": is_final_single_weekend,
+        "is_weekday_outing": is_weekday_outing,
+        "is_gasha_continue": is_gasha_continue,
+        "gasha_select_cnt": gasha_select_cnt,
+        "weekday_train_scored": list(weekday_train_scored or []),
         "has_weekend_train": has_weekend_train,
         "day_base": day_base,
         "day_tag": day_tag,

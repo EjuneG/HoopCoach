@@ -96,14 +96,16 @@ _RE_EDU_ACT_DATA = re.compile(
     re.S,
 )
 _RE_GASHA_WEIGHTS = re.compile(
-    r"team_building_refresh_cnt\s*=\s*\d+,\s*weight_distribution\s*=\s*\{((?:\s*\[\d+\]\s*=\s*\{[^}]*\},?)+)\s*\}",
+    r"weight_distribution\s*=\s*\{((?:\s*(?:\[\d+\]\s*=\s*)?\{[^}]*\},?)+)\s*\}",
     re.S,
 )
 _RE_TEAM_BLDG_LIST = re.compile(r"team_building_list\s*=\s*\{(.*?)\}\s*,\s*team_building_refresh_cnt", re.S)
-_RE_TEAM_BLDG_ITEM = re.compile(
-    r"price\s*=\s*\{\s*(?:\[\d+\]\s*=\s*)?\{key\s*=\s*1,\s*value\s*=\s*(\d+)\}\s*\},\s*team_building_cfg_id\s*=\s*(\d+),\s*teammate_data_list\s*=\s*\{(.*?)\}",
-    re.S,
-)
+_RE_TEAM_BLDG_CFG_ID = re.compile(r"\bteam_building_cfg_id\s*=\s*(\d+)")
+_RE_PRICE_VAL = re.compile(r"price\s*=\s*\{\s*(?:\[\d+\]\s*=\s*)?\{key\s*=\s*1,\s*value\s*=\s*(\d+)\}")
+_RE_GASHA_IS_CONTINUE = re.compile(r"\bis_continue\s*=\s*(true|false)")
+_RE_GASHA_SELECT_CNT = re.compile(r"\bselect_cnt\s*=\s*(\d+)")
+_RE_GASHA_IS_SPECIAL = re.compile(r"\bis_special_team_building\s*=\s*(true|false)")
+_RE_WEEKDAYS_ACTIVITY = re.compile(r"\bweekdays_activity\s*=\s*(true|false)")
 _RE_WEEKEND_TRAIN = re.compile(r"\bweekend_train\s*=\s*(true|false)")
 _RE_AVAIL_SKILLS = re.compile(r"available_skills\s*=\s*\{([^}]*)\}")
 _RE_BRACKET_ASSIGN = re.compile(r"\[\d+\]\s*=\s*")
@@ -125,12 +127,135 @@ _RE_SWITCH_LEAVE = re.compile(r"离开状态:\s*(\d+)")
 _RE_INITACTOR_CFG = re.compile(r"initactor_cfg_id\s*=\s*(\d+)")
 _RE_CHOICE_SKILL_ID = re.compile(r"skill_id\s*=\s*(\d+)")
 _UI_LINE_TRIGGER_SEARCH = re.compile(
-    r"\[(?:SceneMgr|UIManager|CameraStack\]ResetBaseCamera:|SCENARIO\]进入选择节点|EDU_MODEL\](?:_SwitchState|UnlockData))"
+    r"\[(?:SceneMgr|UIManager|CameraStack\]ResetBaseCamera:|SCENARIO\]进入选择节点|EDU_MODEL\](?:_SwitchState|UnlockData|UnlockState))"
     r"|request_call:|PostAMBEvent:|UnityEngineUIToggleWrap:_s_set_isOn"
 ).search
 
 _GOLD_TASK_TARGETS = {113: 200, 114: 350, 115: 500, 116: 650}
 _HIDDEN_EDU_STATE_IDS = frozenset((2, 3, 4, 5, 7, 8, 10, 15, 18, 20, 21, 24, 111, 113, 114, 117))
+
+
+def _extract_lua_table_body(text: str, key: str) -> Optional[str]:
+    """按括号平衡提取 Lua 字典块 `key = { ... }` 的内部正文（不受字段顺序或嵌套子表影响）。"""
+    if not text or key not in text:
+        return None
+    m = re.search(rf"\b{re.escape(key)}\s*=\s*\{{", text)
+    if not m:
+        return None
+    start = m.end()
+    depth = 1
+    n = len(text)
+    i = start
+    while i < n:
+        ch = text[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:i]
+        i += 1
+    return None
+
+
+def _iter_lua_top_tables(body: str):
+    """遍历 Lua 表正文内全部顶层 `{ ... }` 子表字符串（用于顺序无关解析列表项）。"""
+    if not body:
+        return
+    n = len(body)
+    i = 0
+    while i < n:
+        if body[i] == "{":
+            depth = 1
+            start = i + 1
+            i += 1
+            while i < n and depth > 0:
+                ch = body[i]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                i += 1
+            if depth == 0:
+                yield body[start : i - 1]
+        else:
+            i += 1
+
+
+def _parse_team_building_list_items(tb_body: str) -> list[dict]:
+    """从 team_building_list 正文解析全部扭蛋项（字段顺序无关，兼容 0 金免费蛋 price={}）。"""
+    g_list: list[dict] = []
+    idx_i = 0
+    for item_raw in _iter_lua_top_tables(tb_body):
+        cid_m = _RE_TEAM_BLDG_CFG_ID.search(item_raw)
+        if not cid_m:
+            continue
+        idx_i += 1
+        cid = int(cid_m.group(1))
+        pm = _RE_PRICE_VAL.search(item_raw)
+        price = int(pm.group(1)) if pm else 0
+        mates_body = _extract_lua_table_body(item_raw, "teammate_data_list") or ""
+        mates = len(_RE_TEAMMATE_CFG_ID.findall(mates_body))
+        g_list.append({"idx": idx_i, "cfg_id": cid, "price": price, "mates": mates})
+    return g_list
+
+
+def is_nogami_extra_outing_day(state: Optional[dict]) -> bool:
+    """
+    判定当前是否为 1037 野上 泷 的平日「额外出行」日程日：
+    - 核心天赋：常规周第 1~6 周的每个周五（R05/12/19/26/33/40）；
+    - 2★ 心结「更多出行！」（talent_id=10372）：额外解锁 R09/16/30。
+    仅在 round_type == 1（平日）且阵容含 1037 时返回 True；常规无野上阵容恒为 False。
+    """
+    if not isinstance(state, dict):
+        return False
+    if int(state.get("round_type", 1) or 1) != 1:
+        return False
+    main_id = state.get("main_char_id")
+    lineup = set(int(x) for x in (state.get("teammate_char_ids") or []) if x)
+    if main_id:
+        lineup.add(int(main_id))
+    if 1037 not in lineup:
+        return False
+    exp_r = infer_exp_round(state)
+    if not (1 <= exp_r <= 42):
+        return False
+    if exp_r % 7 == 5:
+        return True
+    ct = (state.get("char_talents") or {})
+    t_map = ct.get(1037) or ct.get("1037") or {}
+    has_s2 = int(t_map.get(10372, t_map.get("10372", 0)) or 0) > 0
+    return bool(has_s2 and exp_r in (9, 16, 30))
+
+
+def has_weekday_outing(state: Optional[dict]) -> bool:
+    """
+    判定当前平日回合（round_type == 1）是否处于「野上额外出行」可用/已进入态：
+    - 强信号：服务端下发 weekday_outing / 非空出行建筑 / 扭蛋或街机池 / 已进入大地图或出行子视图；
+    - 弱信号：阵容含野上泷且处于其额外出行日程日（应对回合初尚未下发出行包、点击外出后才下发的情况）。
+    常规无野上平日恒返回 False，严守训练流零回归。
+    """
+    if not isinstance(state, dict):
+        return False
+    if int(state.get("round_type", 1) or 1) != 1:
+        return False
+    if int(state.get("exp_round", 0) or 0) >= 49:
+        return False
+    if bool(state.get("weekday_outing")):
+        return True
+    if bool(state.get("weekend_map_open")) or bool(state.get("travel_sub_scene")):
+        return True
+    if int(state.get("edu_state_id", 0) or 0) in (11, 14, 104, 105):
+        return True
+    sels = state.get("weekend_selections") or {}
+    if any(int(k) in (1, 2, 3, 5, 6, 13, 14, 17, 19, 20) for k in sels):
+        return True
+    g_list = state.get("gashapon_list") or []
+    if any(int(x.get("cfg_id", 0) or 0) < 20000 for x in g_list):
+        return True
+    if state.get("minigame_list"):
+        return True
+    return is_nogami_extra_outing_day(state)
 
 
 def get_ps_max(state: Optional[dict], extra: int = 0) -> int:
@@ -222,6 +347,11 @@ def make_initial_state():
         "weekend_special": {},
         "gashapon_list": [],
         "gasha_weights": {1: 39, 2: 30, 3: 25, 4: 5},
+        "gasha_is_continue": False,
+        "gasha_select_cnt": 0,
+        "gasha_is_special": False,
+        "_gasha_bought_in_session": False,
+        "weekday_outing": False,
         "supactor_trammel": {},
         "supactor_card_trammel": {},
         "supactor_card_to_cfg": {},
@@ -292,6 +422,11 @@ def clone_state_snapshot(state: dict) -> dict:
         "weekend_special": dict(state.get("weekend_special", {})),
         "gashapon_list": [dict(x) for x in state.get("gashapon_list", [])],
         "gasha_weights": dict(state.get("gasha_weights", {})),
+        "gasha_is_continue": bool(state.get("gasha_is_continue", False)),
+        "gasha_select_cnt": int(state.get("gasha_select_cnt", 0) or 0),
+        "gasha_is_special": bool(state.get("gasha_is_special", False)),
+        "_gasha_bought_in_session": bool(state.get("_gasha_bought_in_session", False)),
+        "weekday_outing": bool(state.get("weekday_outing", False)),
         "supactor_trammel": dict(state.get("supactor_trammel", {})),
         "supactor_card_trammel": dict(state.get("supactor_card_trammel", {})),
         "supactor_card_to_cfg": dict(state.get("supactor_card_to_cfg", {})),
@@ -630,12 +765,34 @@ def update_state_from_token(state: dict, tok: str):
             state["note_egg_bought"] = False
             state["note_egg_seen"] = False
             state["gashapon_list"] = []
+            state["gasha_is_continue"] = False
+            state["gasha_select_cnt"] = 0
+            state["gasha_is_special"] = False
+            state["_gasha_bought_in_session"] = False
+            state["weekday_outing"] = False
             state["fired_70"] = False
             state["fired_71"] = False
             state["minigame_play_cnt"] = 0
             state["store_spent_gold"] = 0
             state["_store_gold_credit"] = 0
         state["exp_round"] = exp_r_new
+        if prev_exp_r > 0 and exp_r_new != prev_exp_r:
+            # 真正跨回合推进时先清掉上一回合残留的出行与连抽状态（若本包携带新回合出行数据，后文会立刻重新写入）
+            if "building_selection_list" not in tok:
+                state["weekend_selections"] = {}
+            if "weekend_teammate_activity" not in tok:
+                state["weekend_teammates"] = {}
+            if "edu_activity_data" not in tok:
+                state["weekend_special"] = {}
+            if "team_building_list" not in tok:
+                state["gashapon_list"] = []
+            if "edu_mini_games_state_data" not in tok:
+                state["minigame_list"] = []
+            state["gasha_is_continue"] = False
+            state["gasha_select_cnt"] = 0
+            state["gasha_is_special"] = False
+            state["_gasha_bought_in_session"] = False
+            state["weekday_outing"] = False
         if exp_r_new >= 49:
             # 毕业决赛日 (R49)：强制清除末周周六(R48，含百目鬼周六加训)残留的周末出行状态
             state["weekend_day"] = 0
@@ -700,12 +857,29 @@ def update_state_from_token(state: dict, tok: str):
     if "round_type" in tok:
         rtm = _RE_ROUND_TYPE.search(tok)
         if rtm:
+            prev_rt_val = int(state.get("round_type", 1) or 1)
             rt_val = int(rtm.group(1))
             state["round_type"] = rt_val
             if rt_val == 1:
                 state["weekend_day"] = 0
                 state["weekend_train"] = False
                 state["weekend_train_cmds"] = []
+                if prev_rt_val != 1:
+                    if "building_selection_list" not in tok:
+                        state["weekend_selections"] = {}
+                    if "weekend_teammate_activity" not in tok:
+                        state["weekend_teammates"] = {}
+                    if "edu_activity_data" not in tok:
+                        state["weekend_special"] = {}
+                    if "team_building_list" not in tok:
+                        state["gashapon_list"] = []
+                    if "edu_mini_games_state_data" not in tok:
+                        state["minigame_list"] = []
+                    state["gasha_is_continue"] = False
+                    state["gasha_select_cnt"] = 0
+                    state["gasha_is_special"] = False
+                    state["_gasha_bought_in_session"] = False
+                    state["weekday_outing"] = False
             elif rt_val == 2:
                 prev_wk_day = int(state.get("weekend_day", 0) or 0)
                 exp_r_cur = int(state.get("exp_round", 0) or 0)
@@ -842,6 +1016,15 @@ def update_state_from_token(state: dict, tok: str):
                         "work_level": w_lvl,
                     }
             state["weekend_selections"] = sels
+            if int(state.get("round_type", 1) or 1) == 1 and any(
+                int(k) in (1, 2, 3, 5, 6, 13, 14, 17, 19, 20) for k in sels
+            ):
+                state["weekday_outing"] = True
+
+    if "weekdays_activity" in tok:
+        wa_m = _RE_WEEKDAYS_ACTIVITY.search(tok)
+        if wa_m:
+            state["weekday_outing"] = wa_m.group(1) == "true"
 
     if "edu_activity_data" in tok:
         ead_m = _RE_EDU_ACT_DATA.search(tok)
@@ -854,31 +1037,74 @@ def update_state_from_token(state: dict, tok: str):
             else:
                 state["weekend_special"] = {}
 
-    # 提取周末 6号建筑·扭蛋机三选一池与档位刷新权重 (edu_team_building_data，精准锚定 team_building_refresh_cnt 后的 weight_distribution，防与商店权重混淆)
-    if "team_building_list" in tok:
-        if "weight_distribution" in tok:
-            wd_m = _RE_GASHA_WEIGHTS.search(tok)
-            if wd_m:
-                w_dist = {}
-                for km in _RE_KV_UINT.finditer(wd_m.group(1)):
-                    k_w, v_w = int(km.group(1)), int(km.group(2))
-                    if 1 <= k_w <= 4:
-                        w_dist[k_w] = v_w
-                if w_dist:
-                    state["gasha_weights"] = w_dist
+    # 提取 6号建筑·扭蛋机三选一池、实时档位刷新权重与连抽状态 (edu_team_building_data，括号平衡解析，防与商店权重混淆并兼容连抽局部刷新包)
+    if "edu_team_building_data" in tok or "team_building_list" in tok:
+        tb_scope = _extract_lua_table_body(tok, "edu_team_building_data")
+        if tb_scope is None and "team_building_list" in tok:
+            # 兼容精简测试桩（无外层 edu_team_building_data 包裹，截取 team_building_list 之后段落避免串入商店 weight_distribution）
+            tb_pos = tok.find("team_building_list")
+            tb_scope = tok[tb_pos:] if tb_pos >= 0 else tok
+        if tb_scope:
+            if "weight_distribution" in tb_scope:
+                wd_body = _extract_lua_table_body(tb_scope, "weight_distribution")
+                if not wd_body:
+                    wd_m = _RE_GASHA_WEIGHTS.search(tb_scope)
+                    wd_body = wd_m.group(1) if wd_m else None
+                if wd_body:
+                    w_dist = {}
+                    for km in _RE_KV_UINT.finditer(wd_body):
+                        k_w, v_w = int(km.group(1)), int(km.group(2))
+                        if 1 <= k_w <= 4:
+                            w_dist[k_w] = v_w
+                    if w_dist:
+                        state["gasha_weights"] = w_dist
 
-        tb_m = _RE_TEAM_BLDG_LIST.search(tok)
-        if tb_m:
-            g_list = []
-            for idx_i, gm in enumerate(_RE_TEAM_BLDG_ITEM.finditer(tb_m.group(1)), 1):
-                price = int(gm.group(1))
-                cid = int(gm.group(2))
-                mates = len(_RE_TEAMMATE_CFG_ID.findall(gm.group(3)))
-                g_list.append({"idx": idx_i, "cfg_id": cid, "price": price, "mates": mates})
-            if g_list:
-                state["gashapon_list"] = g_list
-                if any(int(item.get("cfg_id", 0) or 0) == 82 for item in g_list):
-                    state["note_egg_seen"] = True
+            ic_m = _RE_GASHA_IS_CONTINUE.search(tb_scope)
+            if ic_m:
+                state["gasha_is_continue"] = ic_m.group(1) == "true"
+            sc_m = _RE_GASHA_SELECT_CNT.search(tb_scope)
+            if sc_m:
+                state["gasha_select_cnt"] = int(sc_m.group(1))
+            sp_m = _RE_GASHA_IS_SPECIAL.search(tb_scope)
+            if sp_m:
+                state["gasha_is_special"] = sp_m.group(1) == "true"
+
+            if "team_building_list" in tb_scope:
+                tb_list_body = _extract_lua_table_body(tb_scope, "team_building_list")
+                if tb_list_body is None:
+                    tb_m = _RE_TEAM_BLDG_LIST.search(tb_scope)
+                    tb_list_body = tb_m.group(1) if tb_m else None
+                if tb_list_body is not None:
+                    g_list = _parse_team_building_list_items(tb_list_body)
+                    if g_list:
+                        prev_g_list = state.get("gashapon_list") or []
+                        state["gashapon_list"] = g_list
+                        if any(int(item.get("cfg_id", 0) or 0) == 82 for item in g_list):
+                            state["note_egg_seen"] = True
+                        if int(state.get("round_type", 1) or 1) == 1 and any(
+                            int(item.get("cfg_id", 0) or 0) < 20000 for item in g_list
+                        ):
+                            state["weekday_outing"] = True
+                        # 羽濑川/春澄触发「再买一个」连抽兜底识别：
+                        # 1) 服务端显式下发 is_continue=true 或 select_cnt >= 1；
+                        # 2) 或在已发过 cs_select_team_building 且未离开扭蛋态时收到了新一轮非空扭蛋列表
+                        if (
+                            state.get("gasha_is_continue")
+                            or int(state.get("gasha_select_cnt", 0) or 0) > 0
+                            or (
+                                state.get("_gasha_bought_in_session")
+                                and (
+                                    int(state.get("edu_state_id", 0) or 0) == 11
+                                    or _ui_views_has(state.get("active_ui_views") or set(), "edu_item_select_view")
+                                )
+                                and (g_list != prev_g_list or ic_m is None)
+                            )
+                        ):
+                            state["gasha_is_continue"] = True
+                            if int(state.get("gasha_select_cnt", 0) or 0) <= 0:
+                                state["gasha_select_cnt"] = 1
+                            # 若结算弹窗关闭后尚未收到 UnlockData，连抽新池到达即解锁（弹窗在时由 _OCCLUDING_SUFFIX_SET 负责自动隐藏）
+                            state["train_anim_lock"] = False
 
     # 提取百目鬼『周末加训』标识 (weekend_train) 与周末 6 大训练面板 (weekend_train_cmds，含 2 星百目鬼周日加训)
     wt_flag_m = _RE_WEEKEND_TRAIN.search(tok) if "weekend_train" in tok else None
@@ -1230,6 +1456,9 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
                     _ui_views_discard_suffix(views, "edu_train_loading_view", "common_loading_view")
                 elif vname.endswith("education_skill_choice_view_v2") and state.get("cur_skill_choices"):
                     skill_popup_ready = True
+                elif vname.endswith("edu_item_select_view") or vname.endswith("mini_game_choose_view"):
+                    if int(state.get("round_type", 1) or 1) == 1:
+                        state["weekday_outing"] = True
                 elif "ui_education_formation_main_player_panel" in vname and not state.get("ycjm_scene"):
                     pass
             else:
@@ -1247,6 +1476,16 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
                     state["_store_gold_credit"] = 0
                     if state.get("is_beach_scene"):
                         state["ycjm_scene"] = "ycjm01"
+                elif short_v == "edu_item_select_view":
+                    state["gasha_is_continue"] = False
+                    state["gasha_select_cnt"] = 0
+                    state["_gasha_bought_in_session"] = False
+                elif short_v == "edu_item_select_result_view":
+                    # 连抽（再买一个）结算弹窗关闭后，若 edu_item_select_view 仍在栈内且已处于连抽态，立刻解除过渡锁展示新池
+                    if _ui_views_has(views, "edu_item_select_view") and (
+                        state.get("gasha_is_continue") or int(state.get("gasha_select_cnt", 0) or 0) > 0
+                    ):
+                        state["train_anim_lock"] = False
                 elif short_v == "edu_train_loading_view":
                     if state.get("is_beach_scene"):
                         state["ycjm_scene"] = "ycjm01"
@@ -1263,12 +1502,18 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
         if "育成训练-公园" in line:
             state["weekend_map_open"] = True
             state["travel_sub_scene"] = "park"
+            if int(state.get("round_type", 1) or 1) == 1:
+                state["weekday_outing"] = True
         elif "育成训练-餐厅" in line:
             state["weekend_map_open"] = True
             state["travel_sub_scene"] = "restaurant"
+            if int(state.get("round_type", 1) or 1) == 1:
+                state["weekday_outing"] = True
         elif "育成训练-周末主界面" in line:
             state["weekend_map_open"] = True
             state["travel_sub_scene"] = ""
+            if int(state.get("round_type", 1) or 1) == 1:
+                state["weekday_outing"] = True
 
     # 4. 剧情分支节点进出
     if "[SCENARIO]进入选择节点" in line:
@@ -1291,6 +1536,11 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
                 if st_id == 104:
                     state["weekend_map_open"] = True
                     state["travel_sub_scene"] = ""
+                    if int(state.get("round_type", 1) or 1) == 1:
+                        state["weekday_outing"] = True
+            elif st_id in (11, 14):
+                if int(state.get("round_type", 1) or 1) == 1:
+                    state["weekday_outing"] = True
             elif st_id == 15:
                 _ui_views_discard_suffix(views, "edu_train_loading_view", "common_loading_view")
             elif st_id in (2, 16, 101, 110):
@@ -1334,6 +1584,13 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
                 _ui_views_discard_suffix(views, "story_view", "story_popup_view", "story_end_transition_view")
                 # 实机 100% 在「离开状态: 2」后紧跟下发「进入状态: <next_id>」（73% 仍为 4/7/8/21/111 等隐藏过渡态），
                 # 保持 edu_state_id=2 至下一状态显式接管，避免剧情结束瞬间闪出假 ycjm01 触发高频 SHOW<->HIDDEN 震荡
+            elif lv_id == 11:
+                state["gasha_is_continue"] = False
+                state["gasha_select_cnt"] = 0
+                state["_gasha_bought_in_session"] = False
+                _ui_views_discard_suffix(views, "edu_item_select_view")
+                if state.get("edu_state_id") == lv_id:
+                    state["edu_state_id"] = 0
             elif lv_id == 22:
                 state["cur_skill_choices"] = []
                 _ui_views_discard_suffix(views, "education_skill_choice_view_v2")
@@ -1344,6 +1601,10 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
 
     # 6. 网络请求与数据锁（训练点击锁、选技能提交、选人配装、开局/结束重置）
     if "[EDU_MODEL]UnlockData" in line:
+        state["train_anim_lock"] = False
+    elif "[EDU_MODEL]UnlockState" in line and (
+        state.get("gasha_is_continue") or int(state.get("gasha_select_cnt", 0) or 0) > 0
+    ):
         state["train_anim_lock"] = False
 
     if "request_call:" in line:
@@ -1363,6 +1624,11 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
                 state["note_egg_bought"] = False
                 state["note_egg_seen"] = False
                 state["gashapon_list"] = []
+                state["gasha_is_continue"] = False
+                state["gasha_select_cnt"] = 0
+                state["gasha_is_special"] = False
+                state["_gasha_bought_in_session"] = False
+                state["weekday_outing"] = False
                 state["minigame_play_cnt"] = 0
                 state["store_spent_gold"] = 0
                 state["_store_gold_credit"] = 0
@@ -1391,13 +1657,19 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
             _ui_views_discard_suffix(views, "education_skill_choice_view_v2")
             if state.get("edu_state_id") == 22:
                 state["edu_state_id"] = 1
-        elif "education.cs_select_team_building" in line or "education.cs_start_games" in line:
-            if "education.cs_start_games" in line:
-                state["minigame_play_cnt"] = int(state.get("minigame_play_cnt", 0) or 0) + 1
+        elif "education.cs_select_team_building" in line:
+            state["train_anim_lock"] = True
+            state["_gasha_bought_in_session"] = True
+            state["weekend_map_open"] = False
+            state["travel_sub_scene"] = ""
+            # 严禁在此处提前踢除 edu_item_select_view：正常单抽会由 CloseUIView/离开状态11 关闭；
+            # 羽濑川/春澄触发「再买一个」连抽时，edu_item_select_view 留在栈内原地刷新第 2~6 颗扭蛋。
+        elif "education.cs_start_games" in line:
+            state["minigame_play_cnt"] = int(state.get("minigame_play_cnt", 0) or 0) + 1
             state["train_anim_lock"] = True
             state["weekend_map_open"] = False
             state["travel_sub_scene"] = ""
-            _ui_views_discard_suffix(views, "edu_item_select_view", "mini_game_choose_view")
+            _ui_views_discard_suffix(views, "mini_game_choose_view")
         elif "education.cs_select_edu_activity" in line:
             # 选餐厅打工或公园出行直接发起结算；选6号扭蛋或3号街机会紧接着弹子面板
             if "building_cfg_id = 6" not in line and "building_cfg_id = 3" not in line:
@@ -1498,14 +1770,14 @@ def compute_active_hud_view_mode(state: dict) -> str:
     if state.get("train_anim_lock"):
         return "hidden"
 
-    # 7. 周末出行子面板（扭蛋 / 街机 / 公园 / 餐厅）
+    # 7. 出行子面板（扭蛋 / 街机 / 公园 / 餐厅；同时兼容周末 round_type=2 与野上平日额外出行 round_type=1）
     if (short_views and not short_views.isdisjoint(_GASHAPON_VIEW_SET)) or (
-        state.get("round_type") == 2 and int(state.get("edu_state_id", 0) or 0) == 11 and state.get("gashapon_list")
+        int(state.get("edu_state_id", 0) or 0) == 11 and state.get("gashapon_list")
     ):
         return "weekend_gashapon"
 
     if (short_views and not short_views.isdisjoint(_MINIGAME_VIEW_SET)) or (
-        state.get("round_type") == 2 and int(state.get("edu_state_id", 0) or 0) == 14 and state.get("minigame_list")
+        int(state.get("edu_state_id", 0) or 0) == 14 and state.get("minigame_list")
     ):
         return "weekend_minigame"
 
@@ -1525,7 +1797,7 @@ def compute_active_hud_view_mode(state: dict) -> str:
     has_train_v3 = bool(short_views and "education_train_view_v3" in short_views)
     has_wk_map = bool(short_views and "weekend_map" in short_views)
     has_wk_scene = bool(
-        int(state.get("round_type", 1) or 1) == 2
+        (int(state.get("round_type", 1) or 1) == 2 or bool(state.get("weekday_outing")))
         and (state.get("weekend_map_open") or state.get("travel_sub_scene"))
     )
     if ycjm not in ("ycjm01", "ycjm02") and not has_train_v3 and not has_wk_map and not has_wk_scene:
@@ -1555,8 +1827,16 @@ def compute_active_hud_view_mode(state: dict) -> str:
             return "weekend_map"
         return "weekend_main"
 
+    # 平日野上额外出行（round_type == 1）：若已点进外出大地图 / 公园 / 餐厅，切换对应出行视图；在训练界面或一级主界面保持 ycjm02/ycjm01
     if ycjm == "ycjm02":
         return "ycjm02"
+    sub_sc_wd = state.get("travel_sub_scene", "")
+    if sub_sc_wd == "park":
+        return "weekend_park"
+    if sub_sc_wd == "restaurant":
+        return "weekend_restaurant"
+    if has_wk_map or state.get("weekend_map_open") or edu_st == 104:
+        return "weekend_map"
     return "ycjm01"
 
 

@@ -782,14 +782,17 @@ class HUDControllerBase:
             self._last_state["weekend_map_open"] = True
             self._pred_view.clear()
             self._cancel_pred_timeout()
-        elif from_mode == "weekend_map" and bool(self._last_state.get("weekend_train")):
+        elif from_mode == "weekend_map" and (
+            bool(self._last_state.get("weekend_train")) or bool(self._last_state.get("weekday_outing"))
+        ):
+            back_target = "ycjm01" if int(self._last_state.get("round_type", 1) or 1) == 1 else "weekend_main"
             if self._pred_view.is_active() and self._pred_view.target_mode == "weekend_map":
                 self._pred_view.clear()
                 self._cancel_pred_timeout()
             else:
                 self._last_state["weekend_map_open"] = False
                 self._last_state["travel_sub_scene"] = ""
-                self._pred_view.arm(from_mode="weekend_map", target_mode="weekend_main", token=tok)
+                self._pred_view.arm(from_mode="weekend_map", target_mode=back_target, token=tok)
                 self._cancel_pred_timeout()
         self.refresh_scene_overlay(self._last_state)
 
@@ -997,8 +1000,12 @@ class HUDControllerBase:
         self._on_header_avatar_char(hud_badges.extract_active_char_id(state))
         day_esc = html.escape(wk["day_tag"])
         has_wt = bool(wk.get("has_weekend_train") and wk.get("best_train_opt"))
+        is_cont = bool(wk.get("is_gasha_continue"))
+        is_wd_out = bool(wk.get("is_weekday_outing"))
         show_sec = self._rec_enabled("secondary")
-        if has_wt:
+        if is_cont:
+            self._update_header(f"<span weight='bold' foreground='#9333EA'>🎰 {day_esc}</span>")
+        elif has_wt or is_wd_out:
             self._update_header(f"<span weight='bold' foreground='#E03A12'>★ {day_esc}</span>")
         else:
             self._update_header(f"<span weight='bold' foreground='#7C3AED'>★ {day_esc}</span>")
@@ -1009,7 +1016,45 @@ class HUDControllerBase:
         best_act = wk.get("best_act") or (8, 19)
         alt_raw = wk.get("alt_compact", "")
 
-        if has_wt:
+        if is_cont:
+            # 连抽扭蛋专属紧凑视图：直接铺出「买哪颗 vs 放弃留金」与全部 3 颗扭蛋实时净收益
+            cont_stop = str(wk.get("gasha_continue_action", "")) == "stop"
+            head_fg = "#B45309" if cont_stop else "#E03A12"
+            head_lbl = "🛑 建议停手" if cont_stop else "★ 继续购买"
+            lines = [
+                f"<span foreground='{head_fg}' weight='bold'>{head_lbl}</span> "
+                f"<span foreground='#047857' weight='bold'>净{best_ev_disp:+.0f}</span>  "
+                f"<span foreground='#101B33' weight='bold'>{best_c}</span>"
+            ]
+            gold_now_c = int(state.get("gold", 0) or 0)
+            g_sorted = sorted(
+                wk.get("scored_gashapon") or [],
+                key=lambda x: (
+                    1 if gold_now_c >= int(x.get("price", 0) or 0) else 0,
+                    float(x.get("continue_net_ev", x.get("net_ev", 0.0))),
+                    float(x.get("ev", 0.0)),
+                ),
+                reverse=True,
+            )
+            for idx_g, g_it in enumerate(g_sorted[:3]):
+                can_b = gold_now_c >= int(g_it.get("price", 0) or 0)
+                c_net = float(g_it.get("continue_net_ev", g_it.get("net_ev", 0.0)))
+                g_tag = html.escape(f"#{g_it['idx']} {g_it.get('short_tag', '')} ({g_it['price']}金)")
+                if not can_b:
+                    lines.append(f"<span foreground='#94A3B8'>○ {g_tag} · 金币不足</span>")
+                elif c_net > 0 and idx_g == 0 and not cont_stop:
+                    lines.append(
+                        f"<span foreground='#047857' weight='bold'>▸ {g_tag} · EV {g_it['ev']:.0f} · 净{c_net:+.0f}</span>"
+                    )
+                elif c_net > 0:
+                    lines.append(
+                        f"<span foreground='#1B5BFF'>◆ {g_tag} · EV {g_it['ev']:.0f} · 净{c_net:+.0f}</span>"
+                    )
+                else:
+                    lines.append(
+                        f"<span foreground='#64748B'>▸ {g_tag} · EV {g_it['ev']:.0f} · 净{c_net:+.0f}(不如留金)</span>"
+                    )
+        elif has_wt:
             tr_opt = wk["best_train_opt"]
             top_t = tr_opt["train_item"]
             t2_item = wk.get("second_train_item")
@@ -1128,8 +1173,21 @@ class HUDControllerBase:
                 + "</span>"
             )
         g_list = wk.get("scored_gashapon") or []
+        w_sum_tip = str(wk.get("gasha_weights_summary") or "")
+        if w_sum_tip and (
+            is_cont
+            or is_wd_out
+            or "扭蛋" in wk.get("best_compact", "")
+            or "扭蛋" in alt_raw
+            or wk.get("best_act") == (6, 17)
+        ):
+            spec_tag = " · ✨首轮全增强" if wk.get("gasha_is_special") else ""
+            tip_lines.append(
+                f"<span foreground='#7C3AED'>🎲 实时扭蛋池率：{html.escape(w_sum_tip)}{html.escape(spec_tag)}</span>"
+            )
         if (
-            len(g_list) > 1
+            not is_cont
+            and len(g_list) > 1
             and (g_list[0]["ev"] - g_list[1]["ev"]) <= 12.0
             and ("扭蛋" in wk.get("best_compact", "") or "扭蛋" in alt_raw or wk.get("best_act") == (6, 17))
         ):
@@ -1159,9 +1217,17 @@ class HUDControllerBase:
             refresh_state=state,
         )
 
-    def render_turn(self, state: dict, scored: list, extra_tip: str = "") -> None:
+    def render_turn(
+        self,
+        state: dict,
+        scored: list,
+        extra_tip: str = "",
+        weekday_outing_wk: Optional[dict] = None,
+    ) -> None:
         self._last_state = state
         self._last_turn_scored = scored
+        if weekday_outing_wk is not None:
+            self._last_wk_adv = weekday_outing_wk
         self._on_header_avatar_char(hud_badges.extract_active_char_id(state))
         show_shop = self._rec_enabled("shop")
         hdr_fn = self._resolve_cb(self._format_turn_header_fn, "format_hud_turn_header_fn")
@@ -1210,6 +1276,29 @@ class HUDControllerBase:
 
         if extra_tip and show_shop:
             tip_lines.append(f"<span foreground='#0369A1'>{html.escape(extra_tip)}</span>")
+
+        if isinstance(weekday_outing_wk, dict) and weekday_outing_wk.get("is_weekday_outing"):
+            wd_act = weekday_outing_wk.get("best_act") or (0, 0)
+            out_opt_wd = weekday_outing_wk.get("best_outing_opt")
+            wd_best_net = float(weekday_outing_wk.get("net_best_ev", 0.0))
+            if wd_act[0] > 0:
+                out_c_wd = html.escape(str(weekday_outing_wk.get("best_compact") or "野上额外出行"))
+                diff_vs_tr = max(0.0, wd_best_net - float(top_ev))
+                tip_lines.insert(
+                    0,
+                    f"<span foreground='#7C3AED' weight='bold'>🌴 野上额外出行更优(+{diff_vs_tr:.0f} EV)：{out_c_wd}</span>",
+                )
+            elif out_opt_wd:
+                out_c_wd = html.escape(str(out_opt_wd.get("compact") or "外出看扭蛋池"))
+                out_net_wd = float(out_opt_wd.get("net_total_ev", 0.0))
+                diff_out_wd = max(0.0, float(top_ev) - out_net_wd)
+                tip_lines.insert(
+                    0,
+                    f"<span foreground='#7C3AED'>🌴 野上可额外出行：-{diff_out_wd:.0f} EV · {out_c_wd}</span>",
+                )
+            w_sum_wd = str(weekday_outing_wk.get("gasha_weights_summary") or "")
+            if w_sum_wd:
+                tip_lines.append(f"<span foreground='#64748B'>🎲 扭蛋池率：{html.escape(w_sum_wd)}</span>")
 
         if int(state.get("round", 0)) == 1 and state.get("main_char_id"):
             syn_fn = self._resolve_cb(self._check_synergy_fn, "check_lineup_and_equip_synergy_fn")

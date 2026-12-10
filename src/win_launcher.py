@@ -4044,7 +4044,7 @@ class LQSNCoachDesktopApp:
         if not self.mirror or not self.mirror.last_train_cmds or len(self.mirror.last_train_cmds) != 6:
             if hasattr(self.hud, "_last_turn_scored"):
                 self.hud._last_turn_scored = None
-        if int(state.get("round_type") or 1) != 2:
+        if int(state.get("round_type") or 1) != 2 and not lc.has_weekday_outing(state):
             if hasattr(self.hud, "_last_wk_adv"):
                 self.hud._last_wk_adv = None
         if not state.get("cur_story"):
@@ -4079,6 +4079,13 @@ class LQSNCoachDesktopApp:
         weekend_sig = (
             int(state.get("weekend_day") or 0),
             bool(state.get("weekend_train", False)),
+            bool(state.get("weekday_outing", False)),
+            bool(state.get("weekend_map_open", False)),
+            str(state.get("travel_sub_scene") or ""),
+            bool(state.get("gasha_is_continue", False)),
+            int(state.get("gasha_select_cnt") or 0),
+            bool(state.get("gasha_is_special", False)),
+            tuple(sorted((state.get("gasha_weights") or {}).items())),
             wk_train_sig,
             repr(state.get("weekend_selections") or {}),
             repr(state.get("weekend_teammates") or {}),
@@ -4208,7 +4215,7 @@ class LQSNCoachDesktopApp:
             self.hud.refresh_scene_overlay(state)
             return
 
-        # 4. 周末 / 商店 / 扭蛋 / 街机 / 公园
+        # 4. 周末 / 商店 / 扭蛋 / 街机 / 公园（含扭蛋连抽态）
         if int(state.get("round_type") or 1) == 2 and int(state.get("exp_round") or 0) > 0:
             try:
                 wk = lc.evaluate_weekend_and_shop(state, self.strategy)
@@ -4221,6 +4228,61 @@ class LQSNCoachDesktopApp:
                 self._record_runtime_error("周末决策推荐", e)
             self.hud.refresh_scene_overlay(state)
             return
+
+        # 4b. 平日野上额外出行（round_type == 1）：同时比价平日 6 训与单动外出；点进大地图/扭蛋/街机/公园/餐厅或触发连抽时直接渲染外出参谋
+        is_wd_out_now = lc.has_weekday_outing(state) and int(state.get("exp_round") or 0) > 0
+        if is_wd_out_now:
+            scored_wd = None
+            shop_tip_wd = ""
+            if self.mirror.last_train_cmds and len(self.mirror.last_train_cmds) == 6:
+                try:
+                    scored_wd = lc.score_training_turn(state, self.mirror.last_train_cmds, self.strategy)
+                    best_ev_wd = scored_wd[0]["score"] if scored_wd else None
+                    shop_tip_wd = lc.format_weekday_shop_tip(
+                        state,
+                        best_ev=best_ev_wd,
+                        strategy=self.strategy,
+                        scored_cmds=scored_wd,
+                    )
+                except Exception as e:
+                    self._record_runtime_error("野上平日训练估值", e)
+            wk_wd = None
+            try:
+                wk_wd = lc.evaluate_weekend_and_shop(
+                    state,
+                    self.strategy,
+                    weekday_train_scored=scored_wd,
+                )
+            except Exception as e:
+                self._record_runtime_error("野上额外出行推荐", e)
+
+            in_outing_view = (
+                mode in ("weekend_map", "weekend_gashapon", "weekend_minigame", "weekend_park", "weekend_restaurant")
+                or bool(wk_wd and wk_wd.get("is_gasha_continue"))
+                or not scored_wd
+            )
+            if in_outing_view and wk_wd:
+                if scored_wd and hasattr(self.hud, "_last_turn_scored"):
+                    self.hud._last_turn_scored = scored_wd
+                self.hud.render_weekend_advice(state, wk_wd)
+                self.var_live_preview.set(
+                    f"◆ {wk_wd.get('day_tag', '野上额外出行')}：★ {wk_wd.get('best_compact') or wk_wd.get('headline', '')} (EV {wk_wd.get('net_best_ev', wk_wd.get('best_ev', 0)):.0f})"
+                )
+                self.hud.refresh_scene_overlay(state)
+                return
+            if scored_wd:
+                self.hud.render_turn(state, scored_wd, shop_tip_wd, weekday_outing_wk=wk_wd)
+                if wk_wd and (wk_wd.get("best_act") or (0, 0))[0] > 0:
+                    self.var_live_preview.set(
+                        f"◆ 第{int(state.get('round') or 0):02d}/28训 · 野上额外出行更优 ▶ ★ {wk_wd.get('best_compact', '')} (EV {wk_wd.get('net_best_ev', 0):.0f})"
+                    )
+                else:
+                    best = scored_wd[0]
+                    self.var_live_preview.set(
+                        f"◆ 第{int(state.get('round') or 0):02d}/28训(可野上外出) · 体{int(state.get('ps') or 0)} 金{int(state.get('gold') or 0)} ▶ ★ {best['name']} (EV {best['score']:.0f})"
+                    )
+                self.hud.refresh_scene_overlay(state)
+                return
 
         # 5. 平日训练 6 选 1
         if self.mirror.last_train_cmds and len(self.mirror.last_train_cmds) == 6:

@@ -1138,6 +1138,13 @@ def _build_badges_ycjm01(ctx: dict) -> tuple[list[dict], str]:
     show_shop = ctx["show_shop"]
     show_sec = ctx["show_sec"]
     scored = ctx["last_turn_scored"] or []
+    last_wk_adv = ctx.get("last_wk_adv")
+    wd_out_wk = (
+        last_wk_adv
+        if (isinstance(last_wk_adv, dict) and last_wk_adv.get("is_weekday_outing"))
+        else None
+    )
+    wd_out_best = bool(wd_out_wk and (wd_out_wk.get("best_act") or (0, 0))[0] > 0)
 
     specs: list[dict] = []
     trough_line = ""
@@ -1152,12 +1159,12 @@ def _build_badges_ycjm01(ctx: dict) -> tuple[list[dict], str]:
         best = scored[0]
         if best.get("idx", 0) == 0:
             specs.append({
-                "left": f"★ EV {best['score']:.0f}",
-                "right": "休息回体",
+                "left": f"EV {best['score']:.0f}" if wd_out_best else f"★ EV {best['score']:.0f}",
+                "right": "休息回体·野上外出更优" if wd_out_best else "休息回体",
                 "rx": rs_btn["rx"] - 0.015,
                 "ry": rs_top_ry,
                 "anchor": "bottom_center",
-                "style": "best",
+                "style": "warn" if wd_out_best else "best",
                 "tail": True,
             })
             if show_sec and len(scored) > 1:
@@ -1183,16 +1190,21 @@ def _build_badges_ycjm01(ctx: dict) -> tuple[list[dict], str]:
                 else None
             )
             right_txt = format_train_subject_markup(
-                best, state, stat_names=snames, style_key="best", include_tag=True
+                best,
+                state,
+                stat_names=snames,
+                style_key="warn" if wd_out_best else "best",
+                include_tag=not wd_out_best,
+                suffix_warn="野上外出更优" if wd_out_best else "",
             )
             primary_rx = (tr_btn["rx"] + 0.032) if close_t2 else tr_btn["rx"]
             specs.append({
-                "left": f"★ EV {best['score']:.0f}",
+                "left": f"EV {best['score']:.0f}" if wd_out_best else f"★ EV {best['score']:.0f}",
                 "right": right_txt,
                 "rx": primary_rx,
                 "ry": tr_top_ry,
                 "anchor": "bottom_center",
-                "style": "best",
+                "style": "warn" if wd_out_best else "best",
                 "tail": True,
             })
             if close_t2:
@@ -1233,14 +1245,30 @@ def _build_badges_ycjm01(ctx: dict) -> tuple[list[dict], str]:
             )
         )
     if show_train:
-        trough_line = build_weekday_trough_line(
-            state,
-            scored,
-            include_shop=False,
-            format_weekday_hud_tips_fn=ctx["format_weekday_hud_tips_fn"],
-            get_whistle_step_fn=ctx["get_whistle_step_fn"],
-            check_lineup_and_equip_synergy_fn=ctx["check_lineup_and_equip_synergy_fn"],
-        )
+        if wd_out_wk and wd_out_best:
+            out_ev_d = _wk_display_ev(wd_out_wk, float(wd_out_wk.get("best_ev", 0.0)), wd_out_wk.get("net_best_ev"))
+            out_comp_d = strip_markup_to_clean_text(wd_out_wk.get("best_compact") or "野上额外出行")[:36]
+            trough_line = (
+                f"<span foreground='#7C3AED' weight='bold'>🌴野上外出更优</span>｜"
+                f"EV {out_ev_d:.0f} {html.escape(out_comp_d)}"
+            )
+        else:
+            trough_line = build_weekday_trough_line(
+                state,
+                scored,
+                include_shop=False,
+                format_weekday_hud_tips_fn=ctx["format_weekday_hud_tips_fn"],
+                get_whistle_step_fn=ctx["get_whistle_step_fn"],
+                check_lineup_and_equip_synergy_fn=ctx["check_lineup_and_equip_synergy_fn"],
+            )
+            if wd_out_wk and wd_out_wk.get("best_outing_opt"):
+                o_opt = wd_out_wk["best_outing_opt"]
+                o_net = float(o_opt.get("net_total_ev", 0.0))
+                trough_line = (
+                    f"{trough_line}｜<span foreground='#7C3AED'>🌴野上可外出(EV {o_net:.0f})</span>"
+                    if trough_line
+                    else f"<span foreground='#7C3AED'>🌴野上可外出(EV {o_net:.0f})</span>"
+                )
     elif shop_badge:
         trough_line = f"商店｜<span foreground='#E03A12'>{html.escape(strip_markup_to_clean_text(shop_badge))}</span>"
     return specs, trough_line
@@ -1380,6 +1408,12 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
     scored = ctx["last_turn_scored"] or []
     train_only = [x for x in scored if 1 <= int(x.get("idx", 0)) <= 6]
     rest_top = bool(scored and scored[0].get("idx", 0) == 0)
+    wd_out_wk_02 = (
+        last_wk_adv
+        if (isinstance(last_wk_adv, dict) and last_wk_adv.get("is_weekday_outing"))
+        else None
+    )
+    wd_out_best_02 = bool(wd_out_wk_02 and (wd_out_wk_02.get("best_act") or (0, 0))[0] > 0)
     ref_top_ev = scored[0]["score"] if scored else (train_only[0]["score"] if train_only else 0.0)
     if show_train:
         max_n = 3 if show_sec else 1
@@ -1387,7 +1421,7 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
             b_coord = btns.get(str(item["idx"]))
             if not b_coord:
                 continue
-            if rank_i == 0 and not rest_top:
+            if rank_i == 0 and not rest_top and not wd_out_best_02:
                 r_txt = format_train_subject_markup(
                     item, state, stat_names=snames, style_key="best", include_tag=True
                 )
@@ -1401,7 +1435,8 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
                 })
             else:
                 diff = max(0.0, ref_top_ev - item["score"])
-                if rank_i == 0 and rest_top:
+                if rank_i == 0 and (rest_top or wd_out_best_02):
+                    warn_s_02 = "退回野上外出更优" if wd_out_best_02 else "退回休息更赚"
                     specs.append({
                         "left": f"EV {item['score']:.0f}",
                         "right": format_train_subject_markup(
@@ -1410,7 +1445,7 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
                             stat_names=snames,
                             style_key="warn",
                             include_tag=False,
-                            suffix_warn="退回休息更赚",
+                            suffix_warn=warn_s_02,
                         ),
                         "rx": right_rx,
                         "ry": b_coord["ry"],
@@ -1748,10 +1783,11 @@ def _build_badges_weekend_map(ctx: dict) -> tuple[list[dict], str]:
                     "tail": True,
                 })
             elif r_i == 0 and train_is_best:
+                back_lbl = "训练" if wk.get("is_weekday_outing") else "加训"
                 back_sfx = (
-                    f"退回加训({best_ev_map:.0f})"
+                    f"退回{back_lbl}({best_ev_map:.0f})"
                     if (not is_two_day_map and best_ev_map > b_ev + 0.5)
-                    else "退回加训更优"
+                    else f"退回{back_lbl}更优"
                 )
                 specs.append({
                     "left": f"两天{b_ev:.0f}" if is_two_day_map else f"EV {b_ev:.0f}",
@@ -1804,12 +1840,17 @@ def _build_badges_weekend_gashapon(ctx: dict) -> tuple[list[dict], str]:
     g_opts = anc.get("gashapon_screen", {}).get("options", {})
     g_list = wk.get("scored_gashapon") or []
     gold_now = int(state.get("gold", 0))
+    is_cont = bool(wk.get("is_gasha_continue"))
+    cont_step = int(wk.get("gasha_continue_step", 1) or 1)
+    cont_stop = is_cont and str(wk.get("gasha_continue_action", "")) == "stop"
     afford = [x for x in g_list if gold_now >= x["price"]]
+    if is_cont:
+        afford.sort(key=lambda x: (float(x.get("continue_net_ev", x.get("net_ev", 0.0))), float(x.get("ev", 0.0))), reverse=True)
     ranked_g = afford + [x for x in g_list if gold_now < x["price"]]
     shown_g_idxs = set()
     if ranked_g:
         top_gev = ranked_g[0]["ev"]
-        for r_i, g_it in enumerate(ranked_g[: (3 if show_sec else 1)]):
+        for r_i, g_it in enumerate(ranked_g[: (3 if (show_sec or is_cont) else 1)]):
             gc = g_opts.get(str(g_it["idx"]))
             if not gc:
                 continue
@@ -1818,15 +1859,21 @@ def _build_badges_weekend_gashapon(ctx: dict) -> tuple[list[dict], str]:
                 continue
             g_top_ry = float(gc.get("top_edge_ry", gc["ry"] - 0.230))
             can_buy = gold_now >= g_it["price"]
+            net_disp = float(g_it.get("continue_net_ev", g_it.get("net_ev", g_it["ev"]))) if is_cont else float(g_it.get("net_ev", g_it["ev"]))
             stag = (
                 "笔记继承彩蛋"
                 if is_note_egg
                 else strip_markup_to_clean_text(g_it.get("short_tag", ""))[:12]
             )
-            if r_i == 0 and can_buy:
+            if r_i == 0 and can_buy and not cont_stop:
                 shown_g_idxs.add(int(g_it["idx"]))
+                left_lbl = (
+                    f"★ 连抽#{cont_step}·净{net_disp:+.0f}"
+                    if is_cont
+                    else f"★ EV {g_it['ev']:.0f}·净{net_disp:.0f}"
+                )
                 specs.append({
-                    "left": f"★ EV {g_it['ev']:.0f}·净{g_it.get('net_ev', g_it['ev']):.0f}",
+                    "left": left_lbl,
                     "right": stag or "首选扭蛋",
                     "rx": gc["rx"],
                     "ry": g_top_ry,
@@ -1834,7 +1881,19 @@ def _build_badges_weekend_gashapon(ctx: dict) -> tuple[list[dict], str]:
                     "style": "best",
                     "tail": True,
                 })
-            elif not can_buy and (r_i == 0 or show_sec or is_note_egg):
+            elif can_buy and cont_stop:
+                shown_g_idxs.add(int(g_it["idx"]))
+                specs.append({
+                    "left": f"净{net_disp:+.0f}·可停",
+                    "right": stag or "留金更优",
+                    "rx": gc["rx"],
+                    "ry": g_top_ry,
+                    "anchor": "bottom_center",
+                    "style": "warn" if r_i == 0 else "muted",
+                    "tail": True,
+                    "font_scale": 0.92,
+                })
+            elif not can_buy and (r_i == 0 or show_sec or is_note_egg or is_cont):
                 shown_g_idxs.add(int(g_it["idx"]))
                 specs.append({
                     "left": f"需{g_it['price']}金",
@@ -1846,17 +1905,17 @@ def _build_badges_weekend_gashapon(ctx: dict) -> tuple[list[dict], str]:
                     "tail": True,
                     "font_scale": 0.90,
                 })
-            elif can_buy and (show_sec or is_note_egg):
+            elif can_buy and (show_sec or is_note_egg or is_cont):
                 diff_g = max(0.0, top_gev - g_it["ev"])
-                if r_i == 1 or diff_g <= 25.0 or is_note_egg:
+                if r_i == 1 or diff_g <= 25.0 or is_note_egg or is_cont:
                     shown_g_idxs.add(int(g_it["idx"]))
                     specs.append({
-                        "left": f"EV {g_it['ev']:.0f}·净{g_it.get('net_ev', g_it['ev']):.0f}",
+                        "left": f"EV {g_it['ev']:.0f}·净{net_disp:+.0f}" if is_cont else f"EV {g_it['ev']:.0f}·净{net_disp:.0f}",
                         "right": stag or "备选扭蛋",
                         "rx": gc["rx"],
                         "ry": g_top_ry,
                         "anchor": "bottom_center",
-                        "style": "best" if is_note_egg else "second",
+                        "style": "best" if is_note_egg else ("second" if net_disp > 0 else "muted"),
                         "tail": True,
                     })
     if note_egg_alert:
@@ -1875,7 +1934,11 @@ def _build_badges_weekend_gashapon(ctx: dict) -> tuple[list[dict], str]:
                     "style": "best" if can_b else "warn",
                     "tail": True,
                 })
-    return specs, _format_weekend_trough(wk, catalog=ctx["catalog"])
+    trough_g = _format_weekend_trough(wk, catalog=ctx["catalog"])
+    w_sum = str(wk.get("gasha_weights_summary") or "")
+    if w_sum and len(strip_markup_to_clean_text(trough_g)) <= 34:
+        trough_g = f"{trough_g}｜<span foreground='#64748B'>{html.escape(w_sum)}</span>"
+    return specs, trough_g
 
 
 def _build_badges_weekend_minigame(ctx: dict) -> tuple[list[dict], str]:
@@ -2622,7 +2685,7 @@ def hit_test_weekend_back_click(
     if not game_rect or not isinstance(state, dict):
         return False
     if mode not in ("weekend_park", "weekend_restaurant") and not (
-        mode == "weekend_map" and bool(state.get("weekend_train"))
+        mode == "weekend_map" and (bool(state.get("weekend_train")) or bool(state.get("weekday_outing")))
     ):
         return False
     if state.get("train_anim_lock") or state.get("store_open") or state.get("in_story_choice"):

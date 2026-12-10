@@ -3670,9 +3670,10 @@ class LiveMonitor:
             next_action_summary = ""
             try:
                 strat = self.strategy
+                scored_live = None
                 if strat and self.tailer.last_train_cmds and len(self.tailer.last_train_cmds) == 6:
-                    scored = lc.score_training_turn(st, self.tailer.last_train_cmds, strat)
-                    for item in (scored or [])[:3]:
+                    scored_live = lc.score_training_turn(st, self.tailer.last_train_cmds, strat)
+                    for item in (scored_live or [])[:3]:
                         train_top.append({
                             "idx": int(item.get("idx", 0)),
                             "name": item.get("name", ""),
@@ -3681,13 +3682,25 @@ class LiveMonitor:
                             "ps_cost": int(item.get("ps_cost", 0)),
                             "tags": list(item.get("tags") or [])[:4],
                         })
-                if train_top:
+                if (
+                    (round_type == 2 or (hasattr(lc, "has_weekday_outing") and lc.has_weekday_outing(st)))
+                    and strat
+                    and hasattr(lc, "evaluate_weekend_and_shop")
+                ):
+                    wk = lc.evaluate_weekend_and_shop(
+                        st,
+                        strat,
+                        weekday_train_scored=(scored_live if round_type == 1 else None),
+                    )
+                    if isinstance(wk, dict):
+                        if round_type == 2 or wk.get("is_gasha_continue") or (wk.get("best_act") or (0, 0))[0] > 0 or not train_top:
+                            next_action_summary = wk.get("best_compact") or wk.get("headline") or ""
+                        elif train_top:
+                            top0 = train_top[0]
+                            next_action_summary = f"推荐训练：{top0['name']} (EV {top0['ev']:.0f}) · 🌴可野上外出"
+                elif train_top:
                     top0 = train_top[0]
                     next_action_summary = f"推荐训练：{top0['name']} (EV {top0['ev']:.0f})"
-                elif round_type == 2 and strat and hasattr(lc, "evaluate_weekend_and_shop"):
-                    wk = lc.evaluate_weekend_and_shop(st, strat)
-                    if isinstance(wk, dict):
-                        next_action_summary = wk.get("best_compact") or wk.get("headline") or ""
             except Exception:
                 pass
 

@@ -53,6 +53,7 @@ from edu_log_parser import (
 )
 from edu_state_machine import (
     compute_active_hud_view_mode,
+    has_weekday_outing,
     make_initial_state,
     replay_ui_state_from_text,
     update_state_from_token,
@@ -2966,6 +2967,24 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
                 if hud:
                     hud.render_weekend_advice(state, wk_c)
                 return
+            if state.get("round_type", 1) == 1 and has_weekday_outing(state):
+                scored_c = (
+                    score_training_turn(state, last_train_cmds, strategy)
+                    if (last_train_cmds and len(last_train_cmds) == 6)
+                    else None
+                )
+                wk_c = evaluate_weekend_and_shop(state, strategy, weekday_train_scored=scored_c)
+                if hud:
+                    if scored_c and hasattr(hud, "_last_turn_scored"):
+                        hud._last_turn_scored = scored_c
+                    if cur_mode in ("weekend_map", "weekend_gashapon", "weekend_minigame", "weekend_park", "weekend_restaurant") or wk_c.get("is_gasha_continue") or not scored_c:
+                        hud.render_weekend_advice(state, wk_c)
+                    else:
+                        shop_tip_c = format_weekday_shop_tip(
+                            state, best_ev=scored_c[0]["score"], strategy=strategy, scored_cmds=scored_c
+                        )
+                        hud.render_turn(state, scored_c, shop_tip_c, weekday_outing_wk=wk_c)
+                return
             if state.get("round_type", 1) == 1 and last_train_cmds and len(last_train_cmds) == 6:
                 scored_c = score_training_turn(state, last_train_cmds, strategy)
                 shop_tip_c = format_weekday_shop_tip(
@@ -3021,8 +3040,21 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
         elif last_init_cmds and last_cmds_pos > last_train_req_pos:
             scored = score_training_turn(state, last_init_cmds, strategy)
             shop_tip = format_weekday_shop_tip(state, best_ev=scored[0]["score"], strategy=strategy, scored_cmds=scored)
+            wk_init_wd = (
+                evaluate_weekend_and_shop(state, strategy, weekday_train_scored=scored)
+                if has_weekday_outing(state)
+                else None
+            )
             if hud:
-                hud.render_turn(state, scored, shop_tip)
+                if wk_init_wd and (
+                    init_mode in ("weekend_map", "weekend_gashapon", "weekend_minigame", "weekend_park", "weekend_restaurant")
+                    or wk_init_wd.get("is_gasha_continue")
+                ):
+                    if hasattr(hud, "_last_turn_scored"):
+                        hud._last_turn_scored = scored
+                    hud.render_weekend_advice(state, wk_init_wd)
+                else:
+                    hud.render_turn(state, scored, shop_tip, weekday_outing_wk=wk_init_wd)
         elif hud and hasattr(hud, "refresh_scene_overlay"):
             hud.refresh_scene_overlay(state)
     except Exception as init_err:
@@ -3344,25 +3376,58 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
                     if compute_active_hud_view_mode(state) != prev_m_tok:
                         ui_mode_dirty = True
 
-                    # 周末出行回合：当收到扭蛋/街机池下发，或在周末期间购买了商店道具引起货架/体力/金币/周六加训面板变化时，实时刷新周末参谋面板
-                    if state.get("round_type") == 2 and (
-                        "team_building_list" in tok
-                        or "edu_mini_games_state_data" in tok
-                        or ("edu_store_info" in tok and "items_data" in tok)
-                        or ("train_cmds" in tok and "train_cmds = {}" not in tok and bool(state.get("gashapon_list")))
+                    # 周末出行回合 & 平日野上额外出行/扭蛋连抽实时刷新：
+                    if (
+                        state.get("round_type") == 2
+                        and (
+                            "team_building_list" in tok
+                            or "edu_team_building_data" in tok
+                            or "edu_mini_games_state_data" in tok
+                            or ("edu_store_info" in tok and "items_data" in tok)
+                            or ("train_cmds" in tok and "train_cmds = {}" not in tok and bool(state.get("gashapon_list")))
+                        )
+                    ) or (
+                        state.get("round_type", 1) == 1
+                        and has_weekday_outing(state)
+                        and (
+                            "team_building_list" in tok
+                            or "edu_team_building_data" in tok
+                            or "edu_mini_games_state_data" in tok
+                            or "building_selection_list" in tok
+                        )
+                        and "train_cmds" not in tok
                     ):
-                        wk_adv = evaluate_weekend_and_shop(state, strategy)
+                        scored_for_wd = (
+                            score_training_turn(state, last_train_cmds, strategy)
+                            if (state.get("round_type", 1) == 1 and last_train_cmds and len(last_train_cmds) == 6)
+                            else None
+                        )
+                        wk_adv = evaluate_weekend_and_shop(
+                            state,
+                            strategy,
+                            weekday_train_scored=scored_for_wd,
+                        )
                         title_p = (
-                            "🛒 【周末商店购买后 · 实时重算参谋】"
-                            if "edu_store_info" in tok and "team_building_list" not in tok
+                            f"🎰 【扭蛋连抽第{wk_adv.get('gasha_continue_step', 2)}颗 · 实时重算】"
+                            if wk_adv.get("is_gasha_continue")
                             else (
-                                ("⚡ 【周日加训 / 外出 & 商店全局参谋】" if int(state.get("weekend_day", 1) or 1) == 2 else "⚡ 【周六加训 / 外出 & 商店全局参谋】")
-                                if wk_adv.get("has_weekend_train")
-                                else "🌴 【周末出行 & 商店全局参谋】"
+                                "🌴 【野上额外出行 · 实时参谋】"
+                                if wk_adv.get("is_weekday_outing")
+                                else (
+                                    "🛒 【周末商店购买后 · 实时重算参谋】"
+                                    if "edu_store_info" in tok and "team_building_list" not in tok
+                                    else (
+                                        ("⚡ 【周日加训 / 外出 & 商店全局参谋】" if int(state.get("weekend_day", 1) or 1) == 2 else "⚡ 【周六加训 / 外出 & 商店全局参谋】")
+                                        if wk_adv.get("has_weekend_train")
+                                        else "🌴 【周末出行 & 商店全局参谋】"
+                                    )
+                                )
                             )
                         )
                         print_weekend_advice(state, wk_adv, title_prefix=title_p)
                         if hud:
+                            if scored_for_wd and hasattr(hud, "_last_turn_scored"):
+                                hud._last_turn_scored = scored_for_wd
                             hud.render_weekend_advice(state, wk_adv)
                             ui_mode_dirty = False
 
@@ -3375,6 +3440,11 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
                             shop_tip = format_weekday_shop_tip(
                                 state, best_ev=scored[0]["score"], strategy=strategy, scored_cmds=scored
                             )
+                            wk_wd_turn = (
+                                evaluate_weekend_and_shop(state, strategy, weekday_train_scored=scored)
+                                if has_weekday_outing(state)
+                                else None
+                            )
                             _, w3_badge = get_whistle_step(state)
                             props_str = " ".join(f"{STAT_NAMES[k]}:{v}" for k, v in sorted(state["props"].items()))
                             tag_prefix = "🛒 【商店购买后面板重算 · " if is_shop_refresh else "🏀 【"
@@ -3386,12 +3456,14 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
                             for rank_i, item in enumerate(scored[:3], 1):
                                 mark = "👑 首选" if rank_i == 1 else f"#{rank_i} 备选"
                                 print(f"  {mark} 👉 【{item['name']}】 (EV: {item['score']}) — {item['reasons']}")
+                            if wk_wd_turn and wk_wd_turn.get("best_outing_opt"):
+                                print(f"  🌴 野上额外出行对比 ▶ {wk_wd_turn.get('headline', '')}")
                             if shop_tip:
                                 print(f"  {shop_tip}")
                             print("=" * 84)
 
                             if hud:
-                                hud.render_turn(state, scored, shop_tip)
+                                hud.render_turn(state, scored, shop_tip, weekday_outing_wk=wk_wd_turn)
                                 ui_mode_dirty = False
 
             if hud and hasattr(hud, "refresh_scene_overlay"):
