@@ -26,7 +26,7 @@
     "name": "器材加成-70熟练度",
     "branches": {
       "1": {
-        "count": 111,
+        "count": 113,
         "effect_id": 41004181,
         "ps": 40,
         "coins": 0,
@@ -59,7 +59,7 @@
     "name": "器材加成-100熟练度",
     "branches": {
       "1": {
-        "count": 113,
+        "count": 115,
         "effect_id": 41004184,
         "ps": 70,
         "coins": 0,
@@ -125,12 +125,12 @@
         "label": "选项1(婉拒加练·⚡精力+10)"
       },
       "2": {
-        "count": 2,
+        "count": 3,
         "effect_id": 439,
         "ps": 0,
         "coins": 0,
         "props": {
-          "101": 5
+          "101": 10
         },
         "max_props": {},
         "label": "选项2(陪同加练·💪属性+5~10+队友成长)"
@@ -652,7 +652,7 @@
     "name": "恶劣天气",
     "branches": {
       "1": {
-        "count": 36,
+        "count": 37,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -826,7 +826,7 @@
     "name": "狗与早饭",
     "branches": {
       "1": {
-        "count": 2,
+        "count": 3,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1023,7 +1023,7 @@
     "name": "理事长的神秘理疗",
     "branches": {
       "1": {
-        "count": 86,
+        "count": 87,
         "effect_id": 401,
         "ps": 10,
         "coins": 0,
@@ -1102,7 +1102,7 @@
     "name": "陌生人来访",
     "branches": {
       "1": {
-        "count": 8,
+        "count": 9,
         "effect_id": 1,
         "ps": 0,
         "coins": 0,
@@ -1153,7 +1153,7 @@
     "name": "海边的波子汽水",
     "branches": {
       "1": {
-        "count": 48,
+        "count": 49,
         "effect_id": null,
         "ps": 60,
         "coins": 0,
@@ -1208,8 +1208,8 @@
         "label": "选项1(稳拿💪体能+10)"
       },
       "2": {
-        "count": 76,
-        "effect_id": 615,
+        "count": 78,
+        "effect_id": 616,
         "ps": 0,
         "coins": 0,
         "props": {
@@ -1254,8 +1254,8 @@
         "label": "选项2(🎲50%随机1项+30/50%⚡-10)"
       },
       "3": {
-        "count": 24,
-        "effect_id": 420,
+        "count": 26,
+        "effect_id": 418,
         "ps": 0,
         "coins": 0,
         "props": {
@@ -1434,7 +1434,7 @@
     "name": "保持优雅",
     "branches": {
       "1": {
-        "count": 4,
+        "count": 5,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1722,7 +1722,7 @@
         "max_props": {}
       },
       "2": {
-        "count": 8,
+        "count": 9,
         "effect_id": 7123,
         "ps": 0,
         "coins": 0,
@@ -1832,7 +1832,7 @@
     "name": "篮球事故",
     "branches": {
       "1": {
-        "count": 25,
+        "count": 26,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1855,7 +1855,7 @@
     "name": "死神之名",
     "branches": {
       "1": {
-        "count": 23,
+        "count": 24,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1966,7 +1966,7 @@
         "max_props": {}
       },
       "1": {
-        "count": 1,
+        "count": 2,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -2197,7 +2197,7 @@
     "name": "场馆争夺战",
     "branches": {
       "1": {
-        "count": 1,
+        "count": 2,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -2313,6 +2313,73 @@
         "ps": 20,
         "coins": 0,
         "props": {},
+        "max_props": {}
+      }
+    }
+  },
+  "20089": {
+    "name": "卧云加练事件",
+    "branches": {
+      "2": {
+        "count": 1,
+        "effect_id": 392,
+        "ps": 10,
+        "coins": 0,
+        "props": {},
+        "max_props": {}
+      }
+    }
+  },
+  "100120": {
+    "name": "被困危机",
+    "branches": {
+      "1": {
+        "count": 1,
+        "effect_id": 7000,
+        "ps": 10,
+        "coins": 0,
+        "props": {},
+        "max_props": {}
+      }
+    }
+  },
+  "100005": {
+    "name": "灯箱展示",
+    "branches": {
+      "1": {
+        "count": 1,
+        "effect_id": 7000,
+        "ps": 10,
+        "coins": 0,
+        "props": {},
+        "max_props": {}
+      }
+    }
+  },
+  "100031": {
+    "name": "会员卡办理",
+    "branches": {
+      "1": {
+        "count": 1,
+        "effect_id": 7000,
+        "ps": 10,
+        "coins": 0,
+        "props": {},
+        "max_props": {}
+      }
+    }
+  },
+  "100124": {
+    "name": "被卡住的球",
+    "branches": {
+      "2": {
+        "count": 1,
+        "effect_id": 7199,
+        "ps": 0,
+        "coins": 0,
+        "props": {
+          "101": 5
+        },
         "max_props": {}
       }
     }

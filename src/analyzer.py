@@ -667,7 +667,7 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
             wk_match += 1
 
         g_pool = st.get("gashapon_list", []) or []
-        has_note_egg = any(int(g.get("cfg_id", 0)) == 82 for g in g_pool)
+        has_note_egg = any(lc.is_note_egg_cfg_id(int(g.get("cfg_id", 0) or 0)) for g in g_pool)
         if has_note_egg:
             note_egg_rounds.append(int(st.get("exp_round", 0) or 0))
 
@@ -675,10 +675,11 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
         if b_id == 6 and wt.get("chosen_gasha_idx"):
             g_idx = wt["chosen_gasha_idx"]
             if 1 <= g_idx <= len(g_pool):
-                g_cfg = g_pool[g_idx - 1].get("cfg_id")
-                g_note = lc.GASHAPON_CFG_NOTES.get(g_cfg, f"扭蛋#{g_cfg}")
+                g_cfg = int(g_pool[g_idx - 1].get("cfg_id", 0) or 0)
+                base_g_cfg, _ = lc.normalize_gashapon_cfg_id(g_cfg)
+                g_note = lc.GASHAPON_CFG_NOTES.get(g_cfg) or lc.GASHAPON_CFG_NOTES.get(base_g_cfg) or f"扭蛋#{g_cfg}"
                 gasha_picked = {"index": g_idx, "cfg_id": g_cfg, "desc": g_note}
-                if int(g_cfg or 0) == 82:
+                if lc.is_note_egg_cfg_id(g_cfg):
                     note_egg_picked_count += 1
 
         chosen_bldg_str = (

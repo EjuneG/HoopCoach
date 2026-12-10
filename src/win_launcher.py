@@ -537,6 +537,7 @@ class LQSNCoachDesktopApp:
         self._support_scan_session = None
         self._rainbow_auto_capture = None
         self._roster_detail_auto_capture = None
+        self._gacha_chain_auto_capture = None
         self._cloud_sync_lock = threading.Lock()
         self._cloud_push_last_ts: float = 0.0
         self._latest_update_res = None
@@ -3412,19 +3413,19 @@ class LQSNCoachDesktopApp:
             short_lbl = meta.get("short_label", "该流派")
             lbl.configure(
                 text=(
-                    f"▲ 实验性流派提醒：「{short_lbl}」尚未经过实机充分测试，当前仅「训练流」经多轮实测验证靠谱，"
-                    f"请谨慎试用避免影响育成体验。如果你主玩该流派或有调优想法，"
-                    f"欢迎通过反馈入口 / GitHub Issue 分享思路或对局日志，一起完善工具！"
+                    f"▲ 实验版流派提醒：「{short_lbl}」仍处于持续校准阶段，数值与节奏可能不如「训练流」稳定，"
+                    f"欢迎抢先试用体验！如果你主玩该流派或发现估价偏差，"
+                    f"随时通过反馈入口 / GitHub Issue 分享思路或对局日志，一起把算法打磨得更准！"
                 )
             )
-            if not frame.winfo_ismapped():
+            if not frame.winfo_manager():
                 row_focus = getattr(self, "_row_focus", None)
                 if row_focus is not None:
                     frame.pack(fill="x", pady=(0, 12), before=row_focus)
                 else:
                     frame.pack(fill="x", pady=(0, 12))
         else:
-            if frame.winfo_ismapped():
+            if frame.winfo_manager():
                 frame.pack_forget()
 
     def _on_reset_to_training_flow(self) -> None:
@@ -4083,7 +4084,14 @@ class LQSNCoachDesktopApp:
             bool(state.get("weekend_map_open", False)),
             str(state.get("travel_sub_scene") or ""),
             bool(state.get("gasha_is_continue", False)),
+            bool(state.get("gasha_pool_stale", False)),
+            bool(state.get("gasha_spell_popup_open", False)),
+            int(state.get("gasha_chain_event_seq") or 0),
             int(state.get("gasha_select_cnt") or 0),
+            int(state.get("gasha_pending_cnt") or 0),
+            int(state.get("gasha_refresh_cnt") or 0),
+            int(state.get("gasha_refresh_price") or 0),
+            bool(state.get("gasha_refreshed_in_session", False)),
             bool(state.get("gasha_is_special", False)),
             tuple(sorted((state.get("gasha_weights") or {}).items())),
             wk_train_sig,
@@ -4154,6 +4162,7 @@ class LQSNCoachDesktopApp:
         self._last_rendered_sig = sig_str
         self._last_data_sig = data_sig_str
         self._last_rendered_mode = mode
+        self._sync_gacha_chain_auto_capture(state, mode)
         if fast_train_switch:
             self.hud.refresh_scene_overlay(state)
             return
@@ -4887,6 +4896,91 @@ class LQSNCoachDesktopApp:
             except Exception:
                 pass
 
+    def _get_gacha_chain_auto_capture(self):
+        ctrl = getattr(self, "_gacha_chain_auto_capture", None)
+        if ctrl is None:
+            try:
+                import gacha_visual_parser
+
+                def _is_pending(ev_seq: int) -> bool:
+                    if getattr(self, "_closing", False) or getattr(self, "mirror", None) is None:
+                        return False
+                    st = self.mirror.state
+                    return (
+                        bool(st.get("gasha_is_continue"))
+                        and bool(st.get("gasha_pool_stale"))
+                        and not bool(st.get("gasha_spell_popup_open"))
+                        and int(st.get("gasha_chain_event_seq", 0) or 0) == int(ev_seq)
+                        and lc.compute_active_hud_view_mode(st) == "weekend_gashapon"
+                    )
+
+                def _on_resolved(ev_seq: int, g_list: list[dict], meta: dict) -> None:
+                    root_w = getattr(self, "root", None)
+                    if getattr(self, "_closing", False) or root_w is None:
+                        return
+                    try:
+                        root_w.after(
+                            0,
+                            lambda s=int(ev_seq), gl=list(g_list), mt=dict(meta or {}): self._on_gacha_chain_ocr_resolved(
+                                s, gl, mt
+                            ),
+                        )
+                    except Exception:
+                        pass
+
+                def _get_parse_ctx(_ev_seq: int):
+                    if getattr(self, "_closing", False) or getattr(self, "mirror", None) is None:
+                        return None, None
+                    st = self.mirror.state
+                    return (
+                        [dict(x) for x in (st.get("gashapon_list") or ()) if isinstance(x, dict)],
+                        set(st.get("gasha_dirty_slots") or ()),
+                    )
+
+                ctrl = gacha_visual_parser.GachaChainAutoCaptureController(
+                    on_resolved=_on_resolved,
+                    is_event_still_pending=_is_pending,
+                    get_parse_context=_get_parse_ctx,
+                )
+                self._gacha_chain_auto_capture = ctrl
+            except Exception as exc:
+                storage_io.log_throttled_error("win_launcher.init_gacha_chain_auto_capture", exc)
+                return None
+        return ctrl
+
+    def _sync_gacha_chain_auto_capture(self, state: dict, mode: str) -> None:
+        if getattr(self, "_closing", False):
+            return
+        if (
+            mode == "weekend_gashapon"
+            and state.get("gasha_is_continue")
+            and state.get("gasha_pool_stale")
+            and not state.get("gasha_spell_popup_open")
+            and int(state.get("gasha_chain_event_seq", 0) or 0) > 0
+        ):
+            ctrl = self._get_gacha_chain_auto_capture()
+            if ctrl is not None:
+                ctrl.trigger_for_event(int(state.get("gasha_chain_event_seq", 0) or 0))
+        else:
+            ctrl = getattr(self, "_gacha_chain_auto_capture", None)
+            if ctrl is not None:
+                ctrl.cancel_pending()
+
+    def _on_gacha_chain_ocr_resolved(self, ev_seq: int, g_list: list[dict], meta: dict) -> None:
+        if getattr(self, "_closing", False) or getattr(self, "mirror", None) is None:
+            return
+        try:
+            import gacha_visual_parser
+
+            if gacha_visual_parser.apply_visual_gacha_pool_to_state(
+                self.mirror.state,
+                g_list,
+                expected_event_seq=ev_seq,
+            ):
+                self._render_current_state(force=True)
+        except Exception as exc:
+            storage_io.log_throttled_error("win_launcher.on_gacha_chain_ocr_resolved", exc)
+
     def _get_roster_detail_auto_capture(self):
         if self._roster_detail_auto_capture is None:
             try:
@@ -5083,7 +5177,7 @@ class LQSNCoachDesktopApp:
                     pass
 
         # 显式关闭可能仍挂在实例上的视觉扫描会话（释放异步 OCR 队列与工作线程）
-        for sess_attr in ("_note_scan_session", "_equip_scan_session", "_support_scan_session", "_rainbow_auto_capture", "_roster_detail_auto_capture"):
+        for sess_attr in ("_note_scan_session", "_equip_scan_session", "_support_scan_session", "_rainbow_auto_capture", "_roster_detail_auto_capture", "_gacha_chain_auto_capture"):
             sess = getattr(self, sess_attr, None)
             if sess is not None:
                 try:

@@ -69,6 +69,7 @@ from coach_catalogs import (  # noqa: E402
     STAT_NAME_TO_ID,
     STORE_ITEM_CATALOG,
     STRATEGY_CATALOG,
+    STRATEGY_CLI_ALIASES,
     STRATEGY_DIR,
     STRATEGY_OPTIONS,
     SafeOutputStream,
@@ -76,6 +77,7 @@ from coach_catalogs import (  # noqa: E402
     apply_hud_config_cli_action,
     apply_hud_focus_cli_action,
     apply_hud_skill_mode_cli_action,
+    apply_hud_strategy_cli_action,
     apply_hud_style_cli_action,
     deep_merge_coords,
     format_lineup_summary,
@@ -98,9 +100,11 @@ from coach_catalogs import (  # noqa: E402
     normalize_focus_dict,
     normalize_hud_config_dict,
     normalize_skill_mode,
+    normalize_strategy_name,
     print_hud_config_summary,
     refresh_active_focus_if_stale,
     resolve_hud_rec_keys,
+    resolve_strategy_name,
     run_hud_config_interactive_menu,
     save_event_db,
     save_hud_config,
@@ -163,6 +167,7 @@ from ev_engine import (  # noqa: E402
     eval_single_card_trammel_gain_ev,
     eval_weekday_store_refresh_potion_buy,
     evaluate_story_event,
+    evaluate_waka_divination_refresh,
     evaluate_weekend_and_shop,
     expected_harvest_turns_with_mask,
     extract_weekday_shop_badge,
@@ -183,8 +188,11 @@ from ev_engine import (  # noqa: E402
     get_whistle_step,
     has_doumeki_in_lineup,
     has_doumeki_star2,
+    is_note_egg_cfg_id,
     is_note_egg_exhausted,
+    is_shirakami_special_store_item,
     infer_event_branches,
+    normalize_gashapon_cfg_id,
     resolve_effective_focus_levels,
     score_training_turn,
 )
@@ -314,7 +322,8 @@ register_hud_badge_callbacks(
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--strategy", default="training_flow", help="流派策略文件名（不含.json）")
+    parser.add_argument("--strategy", default=None, help="流派策略文件名（不含.json，省略则读取 config/hud_config.json）")
+    parser.add_argument("--flow", nargs="*", metavar="FLOW", help="切换或查看育成流派（训练/商店/扭蛋/小游戏，写入配置热生效）")
     parser.add_argument("--replay-latest", nargs="?", const=1, type=int, metavar="N", help="复盘倒数第 N 局育成决策（默认 1 为最近一局）")
     parser.add_argument("--no-gui", action="store_true", help="仅使用终端输出，不弹出屏幕置顶悬浮窗")
     parser.add_argument("--config", action="store_true", help="查看当前 HUD 样式与推荐开关状态")
@@ -333,6 +342,8 @@ def main() -> None:
         sys.exit(apply_hud_config_cli_action("reset"))
     elif args.set:
         sys.exit(run_hud_config_interactive_menu())
+    elif args.flow is not None:
+        sys.exit(apply_hud_strategy_cli_action(args.flow))
     elif args.style is not None:
         sys.exit(apply_hud_style_cli_action(args.style))
     elif args.skill_mode is not None:
@@ -350,7 +361,8 @@ def main() -> None:
     elif args.config:
         sys.exit(apply_hud_config_cli_action("show"))
     elif args.replay_latest is not None:
-        replay_last_run(args.strategy, run_offset=args.replay_latest)
+        replay_strat = resolve_strategy_name(args.strategy) if args.strategy else "training_flow"
+        replay_last_run(replay_strat or args.strategy or "training_flow", run_offset=args.replay_latest)
     else:
         watch_live(args.strategy, auto_play=False, use_gui=not args.no_gui)
 

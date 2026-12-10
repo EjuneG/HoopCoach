@@ -68,7 +68,7 @@ _RE_PS_MAX = re.compile(r"\bps_max\s*=\s*(\d+)")
 _RE_EXP_ROUND = re.compile(r"\bexperience_round\s*=\s*(\d+)")
 _RE_LEFT_ROUND = re.compile(r"\bleft_round\s*=\s*(\d+)")
 _RE_PENDING_NOTE_EGG = re.compile(
-    r"pending_team_building_list\s*=\s*\{\s*(?:\[\d+\]\s*=\s*)?\{[^}]*\bcfg_id\s*=\s*82\b",
+    r"pending_team_building_list\s*=\s*\{.*?\bcfg_id\s*=\s*(?:82|1082|11082)\b",
     re.S,
 )
 _RE_CURRENCY = re.compile(r"currency_list\s*=\s*\{\s*(?:\[\d+\]\s*=\s*)?\{key\s*=\s*1,\s*value\s*=\s*(\d+)\}")
@@ -80,6 +80,9 @@ _RE_STORE_ITEMS_2 = re.compile(r"items_data\s*=\s*\{(.*?)\n    \}", re.S)
 _RE_STORE_ITEM = re.compile(
     r"edu_item_id\s*=\s*(\d+),\s*edu_item_num\s*=\s*(\d+),\s*edu_item_price\s*=\s*\{\s*(?:\[\d+\]\s*=\s*)?\{key\s*=\s*1,\s*value\s*=\s*(\d+)\}"
 )
+_RE_STORE_ITEM_ID = re.compile(r"\bedu_item_id\s*=\s*(\d+)")
+_RE_STORE_ITEM_NUM = re.compile(r"\bedu_item_num\s*=\s*(\d+)")
+_RE_STORE_ITEM_PRICE = re.compile(r"edu_item_price\s*=\s*\{\s*(?:\[\d+\]\s*=\s*)?\{key\s*=\s*1,\s*value\s*=\s*(\d+)\}")
 _RE_WK_TEAMMATE_ACT = re.compile(r"weekend_teammate_activity\s*=\s*\{(.*?)\}\s*,\s*work_cnt", re.S)
 _RE_WK_TEAMMATE_BLK = re.compile(r"selection_cfg_id\s*=\s*(\d+),\s*teammate_data_list\s*=\s*\{(.*?)\}\s*\}", re.S)
 _RE_TEAMMATE_CFG_ID = re.compile(r"teammate_cfg_id\s*=\s*\d+")
@@ -105,6 +108,11 @@ _RE_PRICE_VAL = re.compile(r"price\s*=\s*\{\s*(?:\[\d+\]\s*=\s*)?\{key\s*=\s*1,\
 _RE_GASHA_IS_CONTINUE = re.compile(r"\bis_continue\s*=\s*(true|false)")
 _RE_GASHA_SELECT_CNT = re.compile(r"\bselect_cnt\s*=\s*(\d+)")
 _RE_GASHA_IS_SPECIAL = re.compile(r"\bis_special_team_building\s*=\s*(true|false)")
+_RE_GASHA_REFRESH_CNT = re.compile(r"\bteam_building_refresh_cnt\s*=\s*(\d+)")
+_RE_GASHA_REFRESH_PRICE = re.compile(r"team_building_refresh_price\s*=\s*\{\s*(?:\[\d+\]\s*=\s*)?\{key\s*=\s*1,\s*value\s*=\s*(\d+)\}")
+_RE_IS_FINISH = re.compile(r"\bis_finish\s*=\s*(true|false)")
+_RE_TB_SELECT_IDX = re.compile(r"\bindex\s*=\s*(\d+)")
+_RE_TB_SELECT_CHOOSE = re.compile(r"\bis_choose\s*=\s*(true|false)")
 _RE_WEEKDAYS_ACTIVITY = re.compile(r"\bweekdays_activity\s*=\s*(true|false)")
 _RE_WEEKEND_TRAIN = re.compile(r"\bweekend_train\s*=\s*(true|false)")
 _RE_AVAIL_SKILLS = re.compile(r"available_skills\s*=\s*\{([^}]*)\}")
@@ -128,7 +136,8 @@ _RE_INITACTOR_CFG = re.compile(r"initactor_cfg_id\s*=\s*(\d+)")
 _RE_CHOICE_SKILL_ID = re.compile(r"skill_id\s*=\s*(\d+)")
 _UI_LINE_TRIGGER_SEARCH = re.compile(
     r"\[(?:SceneMgr|UIManager|CameraStack\]ResetBaseCamera:|SCENARIO\]进入选择节点|EDU_MODEL\](?:_SwitchState|UnlockData|UnlockState))"
-    r"|request_call:|PostAMBEvent:|UnityEngineUIToggleWrap:_s_set_isOn"
+    r"|request_call:|dispatch:\s+education\.(?:sc_team_building_effect|sc_switch_state)"
+    r"|PostAMBEvent:|UnityEngineUIToggleWrap:_s_set_isOn"
 ).search
 
 _GOLD_TASK_TARGETS = {113: 200, 114: 350, 115: 500, 116: 650}
@@ -198,6 +207,22 @@ def _parse_team_building_list_items(tb_body: str) -> list[dict]:
         mates = len(_RE_TEAMMATE_CFG_ID.findall(mates_body))
         g_list.append({"idx": idx_i, "cfg_id": cid, "price": price, "mates": mates})
     return g_list
+
+
+def _parse_store_items_data(items_body: str) -> list[dict]:
+    """从 edu_store_info.items_data 正文解析全部商品（顺序无关，兼容白神 0 金免费商品 edu_item_price={}）。"""
+    out: list[dict] = []
+    for item_raw in _iter_lua_top_tables(items_body):
+        id_m = _RE_STORE_ITEM_ID.search(item_raw)
+        if not id_m:
+            continue
+        iid = int(id_m.group(1))
+        num_m = _RE_STORE_ITEM_NUM.search(item_raw)
+        inum = int(num_m.group(1)) if num_m else 1
+        pm = _RE_STORE_ITEM_PRICE.search(item_raw)
+        iprice = int(pm.group(1)) if pm else 0
+        out.append({"id": iid, "num": inum, "price": iprice})
+    return out
 
 
 def is_nogami_extra_outing_day(state: Optional[dict]) -> bool:
@@ -350,7 +375,24 @@ def make_initial_state():
         "gasha_is_continue": False,
         "gasha_select_cnt": 0,
         "gasha_is_special": False,
+        "gasha_pool_stale": False,
+        "gasha_chain_event_seq": 0,
+        "gasha_spell_popup_open": False,
+        "gasha_last_bought_idx": 0,
+        "gasha_dirty_slots": set(),
+        "gasha_pending_cnt": 0,
+        "gasha_refresh_cnt": 0,
+        "gasha_refresh_price": 0,
+        "gasha_refreshed_in_session": False,
+        "waka_refresh_used_weeks": set(),
         "_gasha_bought_in_session": False,
+        "_gasha_pending_grew": False,
+        "_tb_effect_buf_active": False,
+        "_tb_effect_is_finish": None,
+        "_tb_select_req_buf_active": False,
+        "_tb_select_req_idx": 0,
+        "_tb_select_req_choose": None,
+        "_tb_switch_seen_after_buy": False,
         "weekday_outing": False,
         "supactor_trammel": {},
         "supactor_card_trammel": {},
@@ -425,7 +467,18 @@ def clone_state_snapshot(state: dict) -> dict:
         "gasha_is_continue": bool(state.get("gasha_is_continue", False)),
         "gasha_select_cnt": int(state.get("gasha_select_cnt", 0) or 0),
         "gasha_is_special": bool(state.get("gasha_is_special", False)),
+        "gasha_pool_stale": bool(state.get("gasha_pool_stale", False)),
+        "gasha_chain_event_seq": int(state.get("gasha_chain_event_seq", 0) or 0),
+        "gasha_spell_popup_open": bool(state.get("gasha_spell_popup_open", False)),
+        "gasha_last_bought_idx": int(state.get("gasha_last_bought_idx", 0) or 0),
+        "gasha_dirty_slots": set(state.get("gasha_dirty_slots", set()) or set()),
+        "gasha_pending_cnt": int(state.get("gasha_pending_cnt", 0) or 0),
+        "gasha_refresh_cnt": int(state.get("gasha_refresh_cnt", 0) or 0),
+        "gasha_refresh_price": int(state.get("gasha_refresh_price", 0) or 0),
+        "gasha_refreshed_in_session": bool(state.get("gasha_refreshed_in_session", False)),
+        "waka_refresh_used_weeks": set(state.get("waka_refresh_used_weeks", set()) or set()),
         "_gasha_bought_in_session": bool(state.get("_gasha_bought_in_session", False)),
+        "_gasha_pending_grew": bool(state.get("_gasha_pending_grew", False)),
         "weekday_outing": bool(state.get("weekday_outing", False)),
         "supactor_trammel": dict(state.get("supactor_trammel", {})),
         "supactor_card_trammel": dict(state.get("supactor_card_trammel", {})),
@@ -768,7 +821,17 @@ def update_state_from_token(state: dict, tok: str):
             state["gasha_is_continue"] = False
             state["gasha_select_cnt"] = 0
             state["gasha_is_special"] = False
+            state["gasha_pool_stale"] = False
+            state["gasha_pending_cnt"] = 0
+            state["gasha_refresh_cnt"] = 0
+            state["gasha_refresh_price"] = 0
+            state["gasha_refreshed_in_session"] = False
+            state["waka_refresh_used_weeks"] = set()
             state["_gasha_bought_in_session"] = False
+            state["_gasha_pending_grew"] = False
+            state["_tb_effect_buf_active"] = False
+            state["_tb_effect_is_finish"] = None
+            state["_tb_switch_seen_after_buy"] = False
             state["weekday_outing"] = False
             state["fired_70"] = False
             state["fired_71"] = False
@@ -791,7 +854,16 @@ def update_state_from_token(state: dict, tok: str):
             state["gasha_is_continue"] = False
             state["gasha_select_cnt"] = 0
             state["gasha_is_special"] = False
+            state["gasha_pool_stale"] = False
+            state["gasha_pending_cnt"] = 0
+            state["gasha_refresh_cnt"] = 0
+            state["gasha_refresh_price"] = 0
+            state["gasha_refreshed_in_session"] = False
             state["_gasha_bought_in_session"] = False
+            state["_gasha_pending_grew"] = False
+            state["_tb_effect_buf_active"] = False
+            state["_tb_effect_is_finish"] = None
+            state["_tb_switch_seen_after_buy"] = False
             state["weekday_outing"] = False
         if exp_r_new >= 49:
             # 毕业决赛日 (R49)：强制清除末周周六(R48，含百目鬼周六加训)残留的周末出行状态
@@ -820,10 +892,23 @@ def update_state_from_token(state: dict, tok: str):
                 if state.get("round_type") == 2:
                     state["round_type"] = 0
 
-    # 检测本局是否已购入 #82『直接计算一次笔记』彩蛋（单局限 1 次；购入后服务端下发 pending_team_building_list = { {cfg_id = 82} }）
-    if "pending_team_building_list" in tok and _RE_PENDING_NOTE_EGG.search(tok):
-        state["note_egg_bought"] = True
-        state["note_egg_seen"] = True
+    # 检测已购扭蛋列表 pending_team_building_list（#82/#1082/#11082 笔记彩蛋单局限 1 次；连抽期间实时同步已购颗数）
+    if "pending_team_building_list" in tok:
+        ptb_body = _extract_lua_table_body(tok, "pending_team_building_list")
+        if ptb_body is not None:
+            p_ids = [int(x) for x in _RE_CFG_ID.findall(ptb_body)]
+            prev_pcnt = int(state.get("gasha_pending_cnt", 0) or 0)
+            state["gasha_pending_cnt"] = len(p_ids)
+            if any(pid in (82, 1082, 11082) for pid in p_ids):
+                state["note_egg_bought"] = True
+                state["note_egg_seen"] = True
+            if len(p_ids) == 0:
+                state["_gasha_pending_grew"] = False
+            elif state.get("_gasha_bought_in_session") and len(p_ids) > prev_pcnt:
+                state["_gasha_pending_grew"] = True
+        elif _RE_PENDING_NOTE_EGG.search(tok):
+            state["note_egg_bought"] = True
+            state["note_egg_seen"] = True
 
     # 兼容直接喂入小游戏结算/启动 token 的轻量计数（实机 EDU_MODEL 不含以下请求名，避免与 update_ui_state_from_line 双计）
     if (
@@ -878,7 +963,21 @@ def update_state_from_token(state: dict, tok: str):
                     state["gasha_is_continue"] = False
                     state["gasha_select_cnt"] = 0
                     state["gasha_is_special"] = False
+                    state["gasha_pool_stale"] = False
+                    state["gasha_last_bought_idx"] = 0
+                    state["gasha_dirty_slots"] = set()
+                    state["gasha_pending_cnt"] = 0
+                    state["gasha_refresh_cnt"] = 0
+                    state["gasha_refresh_price"] = 0
+                    state["gasha_refreshed_in_session"] = False
                     state["_gasha_bought_in_session"] = False
+                    state["_gasha_pending_grew"] = False
+                    state["_tb_effect_buf_active"] = False
+                    state["_tb_effect_is_finish"] = None
+                    state["_tb_select_req_buf_active"] = False
+                    state["_tb_select_req_idx"] = 0
+                    state["_tb_select_req_choose"] = None
+                    state["_tb_switch_seen_after_buy"] = False
                     state["weekday_outing"] = False
             elif rt_val == 2:
                 prev_wk_day = int(state.get("weekend_day", 0) or 0)
@@ -893,23 +992,28 @@ def update_state_from_token(state: dict, tok: str):
                     state["weekend_train"] = False
                     state["weekend_train_cmds"] = []
 
-    # 提取商店货架商品 (edu_store_info)
+    # 提取商店货架商品 (edu_store_info，括号平衡顺序无关解析，兼容白神 0 金免费商品 edu_item_price = {})
     inv_spent_in_tok = 0
     if "edu_store_info" in tok and "items_data" in tok:
-        op_m = _RE_STORE_OPEN.search(tok)
+        store_scope = _extract_lua_table_body(tok, "edu_store_info") or tok
+        op_m = _RE_STORE_OPEN.search(store_scope)
         if op_m:
             state["store_open"] = op_m.group(1) == "true"
             if not state["store_open"]:
                 state["_store_gold_credit"] = 0
-        items_m = _RE_STORE_ITEMS_1.search(tok)
-        if not items_m:
-            items_m = _RE_STORE_ITEMS_2.search(tok)
-        if items_m:
+        items_body = _extract_lua_table_body(store_scope, "items_data")
+        if items_body is None:
+            items_m = _RE_STORE_ITEMS_1.search(store_scope)
+            if not items_m:
+                items_m = _RE_STORE_ITEMS_2.search(store_scope)
+            items_body = items_m.group(1) if items_m else None
+        if items_body is not None:
             prev_items = state.get("store_items") or []
-            store_items = []
-            for im_item in _RE_STORE_ITEM.finditer(items_m.group(1)):
-                iid, inum, iprice = int(im_item.group(1)), int(im_item.group(2)), int(im_item.group(3))
-                store_items.append({"id": iid, "num": inum, "price": iprice})
+            store_items = _parse_store_items_data(items_body)
+            if not store_items and "edu_item_id" in items_body:
+                for im_item in _RE_STORE_ITEM.finditer(items_body):
+                    iid, inum, iprice = int(im_item.group(1)), int(im_item.group(2)), int(im_item.group(3))
+                    store_items.append({"id": iid, "num": inum, "price": iprice})
             if prev_items and store_items:
                 prev_ids = {int(x.get("id", 0) or 0) for x in prev_items}
                 new_ids = {int(x.get("id", 0) or 0) for x in store_items}
@@ -1068,6 +1172,20 @@ def update_state_from_token(state: dict, tok: str):
             sp_m = _RE_GASHA_IS_SPECIAL.search(tb_scope)
             if sp_m:
                 state["gasha_is_special"] = sp_m.group(1) == "true"
+            rc_m = _RE_GASHA_REFRESH_CNT.search(tb_scope)
+            if rc_m:
+                new_rc = int(rc_m.group(1))
+                prev_rc = int(state.get("gasha_refresh_cnt", 0) or 0)
+                if new_rc > prev_rc:
+                    state["gasha_refreshed_in_session"] = True
+                    cur_wk_r = min(7, max(1, (infer_exp_round(state) - 1) // 7 + 1))
+                    state.setdefault("waka_refresh_used_weeks", set()).add(cur_wk_r)
+                state["gasha_refresh_cnt"] = new_rc
+            rp_m = _RE_GASHA_REFRESH_PRICE.search(tb_scope)
+            if rp_m:
+                state["gasha_refresh_price"] = int(rp_m.group(1))
+            elif "team_building_refresh_price = {}" in tb_scope:
+                state["gasha_refresh_price"] = 0
 
             if "team_building_list" in tb_scope:
                 tb_list_body = _extract_lua_table_body(tb_scope, "team_building_list")
@@ -1079,15 +1197,16 @@ def update_state_from_token(state: dict, tok: str):
                     if g_list:
                         prev_g_list = state.get("gashapon_list") or []
                         state["gashapon_list"] = g_list
-                        if any(int(item.get("cfg_id", 0) or 0) == 82 for item in g_list):
+                        state["gasha_pool_stale"] = False
+                        state["gasha_last_bought_idx"] = 0
+                        state["gasha_dirty_slots"] = set()
+                        if any(int(item.get("cfg_id", 0) or 0) in (82, 1082, 11082) for item in g_list):
                             state["note_egg_seen"] = True
                         if int(state.get("round_type", 1) or 1) == 1 and any(
                             int(item.get("cfg_id", 0) or 0) < 20000 for item in g_list
                         ):
                             state["weekday_outing"] = True
-                        # 羽濑川/春澄触发「再买一个」连抽兜底识别：
-                        # 1) 服务端显式下发 is_continue=true 或 select_cnt >= 1；
-                        # 2) 或在已发过 cs_select_team_building 且未离开扭蛋态时收到了新一轮非空扭蛋列表
+                        # 羽濑川/春澄触发「再买一个」连抽（或文班刷新出新池）兜底识别与即时解锁：
                         if (
                             state.get("gasha_is_continue")
                             or int(state.get("gasha_select_cnt", 0) or 0) > 0
@@ -1102,8 +1221,9 @@ def update_state_from_token(state: dict, tok: str):
                         ):
                             state["gasha_is_continue"] = True
                             if int(state.get("gasha_select_cnt", 0) or 0) <= 0:
-                                state["gasha_select_cnt"] = 1
-                            # 若结算弹窗关闭后尚未收到 UnlockData，连抽新池到达即解锁（弹窗在时由 _OCCLUDING_SUFFIX_SET 负责自动隐藏）
+                                state["gasha_select_cnt"] = max(1, int(state.get("gasha_pending_cnt", 0) or 0))
+                            state["train_anim_lock"] = False
+                        elif state.get("gasha_refreshed_in_session"):
                             state["train_anim_lock"] = False
 
     # 提取百目鬼『周末加训』标识 (weekend_train) 与周末 6 大训练面板 (weekend_train_cmds，含 2 星百目鬼周日加训)
@@ -1291,8 +1411,10 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
     返回 {"changed": bool, "skill_popup_ready": bool, "mode": str}。
     """
     has_skill_buf = skill_buf is not None and bool(skill_buf[0])
+    has_tb_buf = bool(state.get("_tb_effect_buf_active"))
+    has_tb_sel_buf = bool(state.get("_tb_select_req_buf_active"))
     # 极速快路径：98.8%+ 日志行不含任何 UI/状态机触发关键词，零状态变更、仅算一次 mode
-    if not has_skill_buf and _UI_LINE_TRIGGER_SEARCH(line) is None:
+    if not has_skill_buf and not has_tb_buf and not has_tb_sel_buf and _UI_LINE_TRIGGER_SEARCH(line) is None:
         if "active_ui_views" not in state:
             state["active_ui_views"] = set()
         if "learned_skills" not in state:
@@ -1307,6 +1429,72 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
     skill_popup_ready = False
     views = state.setdefault("active_ui_views", set())
     learned = state.setdefault("learned_skills", set())
+
+    def _activate_chained_gacha_unlock() -> None:
+        """实机铁证：羽濑川/春澄触发「再买一个」连抽时客户端保持 LockData 不解锁，且仅替换被买走的那 1 个槽位。"""
+        state["train_anim_lock"] = False
+        state["gasha_is_continue"] = True
+        state["gasha_select_cnt"] = max(
+            int(state.get("gasha_select_cnt", 0) or 0) + 1,
+            int(state.get("gasha_pending_cnt", 0) or 0),
+            1,
+        )
+        state["gasha_pool_stale"] = True
+        last_idx = int(state.get("gasha_last_bought_idx", 0) or 0)
+        cur_pool = state.get("gashapon_list") or []
+        dirty_set = set(state.get("gasha_dirty_slots") or ())
+        if 1 <= last_idx <= 3 and len(cur_pool) == 3:
+            dirty_set.add(last_idx)
+        else:
+            dirty_set = {1, 2, 3}
+        state["gasha_dirty_slots"] = dirty_set
+        state["gasha_chain_event_seq"] = int(state.get("gasha_chain_event_seq", 0) or 0) + 1
+        state["gasha_refreshed_in_session"] = False
+        state["_gasha_pending_grew"] = False
+
+    def _finalize_tb_select_req() -> None:
+        idx_v = int(state.get("_tb_select_req_idx", 0) or 0)
+        ch_v = state.get("_tb_select_req_choose")
+        if ch_v is False or idx_v <= 0:
+            state["gasha_last_bought_idx"] = 0
+        elif 1 <= idx_v <= 3:
+            state["gasha_last_bought_idx"] = idx_v
+        state["_tb_select_req_buf_active"] = False
+        state["_tb_select_req_idx"] = 0
+        state["_tb_select_req_choose"] = None
+
+    # 0b. 处理跨行 request_call: education.cs_select_team_building 内的 index / is_choose 字段
+    if has_tb_sel_buf:
+        im_tb = _RE_TB_SELECT_IDX.search(line)
+        if im_tb:
+            state["_tb_select_req_idx"] = int(im_tb.group(1))
+        cm_tb = _RE_TB_SELECT_CHOOSE.search(line)
+        if cm_tb:
+            state["_tb_select_req_choose"] = cm_tb.group(1) == "true"
+        if "}" in line or line.startswith("["):
+            _finalize_tb_select_req()
+
+    # 0a. 处理跨行 dispatch: education.sc_team_building_effect 内的 is_finish 字段
+    if has_tb_buf:
+        fm = _RE_IS_FINISH.search(line)
+        if fm:
+            is_fin = fm.group(1) == "true"
+            state["_tb_effect_buf_active"] = False
+            state["_tb_effect_is_finish"] = is_fin
+            if not is_fin and state.get("_gasha_bought_in_session"):
+                _activate_chained_gacha_unlock()
+            elif is_fin:
+                state["_gasha_pending_grew"] = False
+        elif line.strip() == "}" or line.startswith("["):
+            state["_tb_effect_buf_active"] = False
+            # 精简日志兜底：仅当 sc_team_building_effect 块闭合时未见 is_finish=true、未切状态且 pending 增长，才判定连抽
+            if (
+                state.get("_gasha_bought_in_session")
+                and state.get("_gasha_pending_grew")
+                and state.get("_tb_effect_is_finish") is not True
+                and not state.get("_tb_switch_seen_after_buy")
+            ):
+                _activate_chained_gacha_unlock()
 
     # 0. 处理跨行的 _SwitchState 进入状态: 22 { skill_list = ... }
     if has_skill_buf:
@@ -1459,6 +1647,13 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
                 elif vname.endswith("edu_item_select_view") or vname.endswith("mini_game_choose_view"):
                     if int(state.get("round_type", 1) or 1) == 1:
                         state["weekday_outing"] = True
+                elif vname.endswith("edu_spell_skill_view"):
+                    # 实机铁证：春澄/羽濑川/和歌触发连抽或「增强款/超增强款」现场升级时会弹技能特写横幅遮挡 2~3 秒；
+                    # 期间暂停抢跑 OCR 并保持旧池过期态，待 CloseUIView 关窗定型后再精准抓 1 帧！
+                    if state.get("gasha_is_continue") or _ui_views_has(views, "edu_item_select_view"):
+                        state["gasha_spell_popup_open"] = True
+                        if state.get("gasha_is_continue"):
+                            state["gasha_pool_stale"] = True
                 elif "ui_education_formation_main_player_panel" in vname and not state.get("ycjm_scene"):
                     pass
             else:
@@ -1479,7 +1674,29 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
                 elif short_v == "edu_item_select_view":
                     state["gasha_is_continue"] = False
                     state["gasha_select_cnt"] = 0
+                    state["gasha_pool_stale"] = False
+                    state["gasha_spell_popup_open"] = False
+                    state["gasha_last_bought_idx"] = 0
+                    state["gasha_dirty_slots"] = set()
+                    state["gasha_pending_cnt"] = 0
+                    state["gasha_refreshed_in_session"] = False
                     state["_gasha_bought_in_session"] = False
+                    state["_gasha_pending_grew"] = False
+                    state["_tb_effect_buf_active"] = False
+                    state["_tb_effect_is_finish"] = None
+                    state["_tb_select_req_buf_active"] = False
+                    state["_tb_select_req_idx"] = 0
+                    state["_tb_select_req_choose"] = None
+                    state["_tb_switch_seen_after_buy"] = False
+                elif short_v == "edu_spell_skill_view":
+                    state["gasha_spell_popup_open"] = False
+                    # 技能特写横幅关闭后（增强/超增强已定型且 3 卡完全露出），若仍在连抽态则推进事件号触发精准 OCR（不递增 select_cnt）
+                    if state.get("gasha_is_continue") and (
+                        _ui_views_has(views, "edu_item_select_view") or int(state.get("edu_state_id", 0) or 0) == 11
+                    ):
+                        state["train_anim_lock"] = False
+                        state["gasha_pool_stale"] = True
+                        state["gasha_chain_event_seq"] = int(state.get("gasha_chain_event_seq", 0) or 0) + 1
                 elif short_v == "edu_item_select_result_view":
                     # 连抽（再买一个）结算弹窗关闭后，若 edu_item_select_view 仍在栈内且已处于连抽态，立刻解除过渡锁展示新池
                     if _ui_views_has(views, "edu_item_select_view") and (
@@ -1587,7 +1804,19 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
             elif lv_id == 11:
                 state["gasha_is_continue"] = False
                 state["gasha_select_cnt"] = 0
+                state["gasha_pool_stale"] = False
+                state["gasha_last_bought_idx"] = 0
+                state["gasha_dirty_slots"] = set()
+                state["gasha_pending_cnt"] = 0
+                state["gasha_refreshed_in_session"] = False
                 state["_gasha_bought_in_session"] = False
+                state["_gasha_pending_grew"] = False
+                state["_tb_effect_buf_active"] = False
+                state["_tb_effect_is_finish"] = None
+                state["_tb_select_req_buf_active"] = False
+                state["_tb_select_req_idx"] = 0
+                state["_tb_select_req_choose"] = None
+                state["_tb_switch_seen_after_buy"] = False
                 _ui_views_discard_suffix(views, "edu_item_select_view")
                 if state.get("edu_state_id") == lv_id:
                     state["edu_state_id"] = 0
@@ -1627,7 +1856,22 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
                 state["gasha_is_continue"] = False
                 state["gasha_select_cnt"] = 0
                 state["gasha_is_special"] = False
+                state["gasha_pool_stale"] = False
+                state["gasha_last_bought_idx"] = 0
+                state["gasha_dirty_slots"] = set()
+                state["gasha_pending_cnt"] = 0
+                state["gasha_refresh_cnt"] = 0
+                state["gasha_refresh_price"] = 0
+                state["gasha_refreshed_in_session"] = False
+                state["waka_refresh_used_weeks"] = set()
                 state["_gasha_bought_in_session"] = False
+                state["_gasha_pending_grew"] = False
+                state["_tb_effect_buf_active"] = False
+                state["_tb_effect_is_finish"] = None
+                state["_tb_select_req_buf_active"] = False
+                state["_tb_select_req_idx"] = 0
+                state["_tb_select_req_choose"] = None
+                state["_tb_switch_seen_after_buy"] = False
                 state["weekday_outing"] = False
                 state["minigame_play_cnt"] = 0
                 state["store_spent_gold"] = 0
@@ -1660,10 +1904,31 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
         elif "education.cs_select_team_building" in line:
             state["train_anim_lock"] = True
             state["_gasha_bought_in_session"] = True
+            state["_gasha_pending_grew"] = False
+            state["_tb_effect_buf_active"] = False
+            state["_tb_effect_is_finish"] = None
+            state["_tb_switch_seen_after_buy"] = False
             state["weekend_map_open"] = False
             state["travel_sub_scene"] = ""
+            # 解析本次买走的槽位 index(1..3) 与 is_choose，供连抽单槽位增量 OCR 精准保留另外 2 张未变旧卡
+            state["gasha_last_bought_idx"] = 0
+            im_same = _RE_TB_SELECT_IDX.search(line)
+            cm_same = _RE_TB_SELECT_CHOOSE.search(line)
+            state["_tb_select_req_idx"] = int(im_same.group(1)) if im_same else 0
+            state["_tb_select_req_choose"] = (cm_same.group(1) == "true") if cm_same else None
+            if "}" in line:
+                _finalize_tb_select_req()
+            else:
+                state["_tb_select_req_buf_active"] = True
             # 严禁在此处提前踢除 edu_item_select_view：正常单抽会由 CloseUIView/离开状态11 关闭；
             # 羽濑川/春澄触发「再买一个」连抽时，edu_item_select_view 留在栈内原地刷新第 2~6 颗扭蛋。
+        elif "refresh_team_building" in line or "team_building_refresh" in line:
+            # 和歌初咲（文班）占卜刷新扭蛋货架：不锁死 HUD，标记全 3 卡待刷新并记录本轮已刷新（供 2★ 刷新后首购必升超增强估值）
+            state["gasha_refreshed_in_session"] = True
+            state["gasha_last_bought_idx"] = 0
+            state["gasha_dirty_slots"] = {1, 2, 3}
+            cur_wk_rf = min(7, max(1, (infer_exp_round(state) - 1) // 7 + 1))
+            state.setdefault("waka_refresh_used_weeks", set()).add(cur_wk_rf)
         elif "education.cs_start_games" in line:
             state["minigame_play_cnt"] = int(state.get("minigame_play_cnt", 0) or 0) + 1
             state["train_anim_lock"] = True
@@ -1677,6 +1942,23 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
                 state["weekend_map_open"] = False
                 state["travel_sub_scene"] = ""
                 _ui_views_discard_suffix(views, "edu_travel_selection_info_view")
+
+    if "dispatch:" in line:
+        if "education.sc_team_building_effect" in line:
+            state["_tb_effect_buf_active"] = True
+            state["_tb_effect_is_finish"] = None
+            fm_same = _RE_IS_FINISH.search(line)
+            if fm_same:
+                is_fin_s = fm_same.group(1) == "true"
+                state["_tb_effect_buf_active"] = False
+                state["_tb_effect_is_finish"] = is_fin_s
+                if not is_fin_s and state.get("_gasha_bought_in_session"):
+                    _activate_chained_gacha_unlock()
+                elif is_fin_s:
+                    state["_gasha_pending_grew"] = False
+        elif "education.sc_switch_state" in line:
+            if state.get("_gasha_bought_in_session"):
+                state["_tb_switch_seen_after_buy"] = True
 
     new_mode = compute_active_hud_view_mode(state)
     return {
@@ -1772,7 +2054,8 @@ def compute_active_hud_view_mode(state: dict) -> str:
 
     # 7. 出行子面板（扭蛋 / 街机 / 公园 / 餐厅；同时兼容周末 round_type=2 与野上平日额外出行 round_type=1）
     if (short_views and not short_views.isdisjoint(_GASHAPON_VIEW_SET)) or (
-        int(state.get("edu_state_id", 0) or 0) == 11 and state.get("gashapon_list")
+        int(state.get("edu_state_id", 0) or 0) == 11
+        and (state.get("gashapon_list") or state.get("gasha_is_continue"))
     ):
         return "weekend_gashapon"
 

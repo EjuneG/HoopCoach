@@ -412,10 +412,11 @@ class TestNogamiWeekdayExtraOuting(unittest.TestCase):
         self.assertFalse(wk_open["is_two_day_plan"])
         self.assertEqual(wk_open["best_act"], (6, 17))
 
-        # 4. 退回平日主界面（ycjm01）时，compact_card 与贴身角标均应醒目提示野上外出更优
+        # 4. 退回平日主界面（ycjm01）时，compact_card 与贴身角标均应醒目提示野上外出更优，且主卡第 1 行置顶展示外出
         hud = _DummyHud()
         hud.render_turn(st, scored_tr, "", weekday_outing_wk=wk_open)
         self.assertIn("野上额外出行更优", hud._tip)
+        self.assertIn("★ 🌴野上外出", hud._body.splitlines()[0])
         specs_01, trough_01 = hud_badges.build_badges_for_mode(
             "ycjm01",
             st,
@@ -425,6 +426,360 @@ class TestNogamiWeekdayExtraOuting(unittest.TestCase):
         )
         self.assertIn("野上外出更优", trough_01)
         self.assertTrue(any(sp.get("style") == "warn" and "野上外出更优" in sp.get("right", "") for sp in specs_01))
+
+
+class TestIssue24To26GachaWakaNogamiAndShiragami(unittest.TestCase):
+    """Issues #24/#25/#26 + #23 补充专项回归：锁包连抽、增强蛋、和歌占卜刷新、野上独立比价、白神商店提示。"""
+
+    def setUp(self) -> None:
+        self.gacha_strat = lc.load_strategy("gacha_flow")
+        self.store_strat = lc.load_strategy("store_flow")
+        self.train_strat = lc.load_strategy("training_flow")
+
+    def test_locked_chained_gacha_unlock_stale_pool_and_waka_refresh_recovery(self) -> None:
+        """复现 Issue #26 锁包连抽：LockData 下收到 is_finish=false + pending 增长立即解锁且绝不贴旧池 3 蛋角标，刷新吐新池后恢复精确角标。"""
+        st = sm.make_initial_state()
+        st["round_type"] = 2
+        st["weekend_day"] = 1
+        st["exp_round"] = 13
+        st["round"] = 9
+        st["ps"] = 63
+        st["gold"] = 266
+        st["main_char_id"] = 1029
+        st["teammate_char_ids"] = [1036, 1037, 1004, 1033]
+        st["char_talents"] = {
+            1029: {102901: 5, 10291: 1, 10292: 1},
+            1036: {103601: 5, 10361: 1, 10362: 1},
+            1037: {103701: 5, 10371: 1, 10372: 1},
+            1033: {103301: 5},
+        }
+        sm.update_ui_state_from_line(st, "[EDU_MODEL]_SwitchState 进入状态: 11 {}")
+        sm.update_ui_state_from_line(
+            st,
+            "[UIManager] <color=cyan>OpenUIView</color> 300 true ui.view.education.edu_item.edu_item_select_view",
+        )
+        sm.update_state_from_token(
+            st,
+            """[EDU_MODEL] 更新育成数据 {
+  edu_team_building_data = {
+    edu_team_building_state_data = {
+      is_special_team_building = false,
+      select_cnt = 0,
+      team_building_refresh_cnt = 0,
+      team_building_refresh_price = { {key = 1,value = 0} },
+      team_building_list = {
+        { price = { {key = 1,value = 65} }, team_building_cfg_id = 1018, teammate_data_list = {} },
+        { price = { {key = 1,value = 85} }, team_building_cfg_id = 11017, teammate_data_list = {} },
+        { price = { {key = 1,value = 45} }, team_building_cfg_id = 11012, teammate_data_list = {} }
+      }
+    },
+    is_continue = false
+  }
+}""",
+        )
+        self.assertEqual(sm.compute_active_hud_view_mode(st), "weekend_gashapon")
+
+        # 玩家买下第 1 颗增强蛋 1018 -> 客户端 LockData，期间不调用 UnlockData 且不打印新 team_building_list，
+        # 仅吐 currency_list、pending_team_building_list 和 sc_team_building_effect { is_finish = false }
+        sm.update_ui_state_from_line(st, "request_call: education.cs_select_team_building { idx = 1 }")
+        self.assertTrue(st["train_anim_lock"])
+        sm.update_ui_state_from_line(st, "[EDU_MODEL]LockData 锁育成数据")
+        sm.update_state_from_token(
+            st,
+            "[EDU_MODEL] 更新育成数据 {\n  currency_list = { {key = 1,value = 201} }\n}",
+        )
+        sm.update_state_from_token(
+            st,
+            "[EDU_MODEL] 更新育成数据 {\n  pending_team_building_list = { {cfg_id = 1018}, {cfg_id = 11017} }\n}",
+        )
+        sm.update_ui_state_from_line(st, "dispatch: education.sc_team_building_effect {")
+        sm.update_ui_state_from_line(st, "  is_finish = false")
+        sm.update_ui_state_from_line(st, "}")
+
+        # 必须立刻解锁 HUD，且标记 gasha_pool_stale=True 防错位贴旧池 3 蛋
+        self.assertFalse(st["train_anim_lock"])
+        self.assertTrue(st["gasha_is_continue"])
+        self.assertTrue(st["gasha_pool_stale"])
+        self.assertEqual(sm.compute_active_hud_view_mode(st), "weekend_gashapon")
+
+        wk_stale = ev.evaluate_weekend_and_shop(st, self.gacha_strat)
+        self.assertTrue(wk_stale["is_gasha_continue"])
+        self.assertTrue(wk_stale["gasha_pool_stale"])
+        self.assertTrue(wk_stale.get("continue_tier_guides"))
+        self.assertIsNotNone(wk_stale.get("waka_refresh_advice"))
+
+        hud = _DummyHud()
+        hud.render_weekend_advice(st, wk_stale)
+        self.assertIn("连抽色阶参考", hud._body)
+        self.assertIn("和歌", hud._tip)
+
+        specs_stale, trough_stale = hud_badges.build_badges_for_mode(
+            "weekend_gashapon", st, last_wk_adv=wk_stale, hud_config=hud._hud_config
+        )
+        self.assertEqual(specs_stale, [])
+        self.assertIn("连抽", trough_stale)
+
+        # 随后点和歌占卜刷新，服务端推新 team_building_list -> 自动清除 gasha_pool_stale 并恢复精确 3 蛋角标
+        sm.update_state_from_token(
+            st,
+            """[EDU_MODEL] 更新育成数据 {
+  edu_team_building_data = {
+    edu_team_building_state_data = {
+      select_cnt = 2,
+      team_building_refresh_cnt = 1,
+      team_building_list = {
+        { price = { {key = 1,value = 110} }, team_building_cfg_id = 1082, teammate_data_list = {} },
+        { price = { {key = 1,value = 60} }, team_building_cfg_id = 4, teammate_data_list = {} },
+        { price = { {key = 1,value = 80} }, team_building_cfg_id = 11, teammate_data_list = {} }
+      }
+    },
+    is_continue = true
+  }
+}""",
+        )
+        self.assertFalse(st["gasha_pool_stale"])
+        self.assertTrue(st["gasha_refreshed_in_session"])
+        self.assertTrue(st["note_egg_seen"])
+        wk_fresh = ev.evaluate_weekend_and_shop(st, self.gacha_strat)
+        self.assertFalse(wk_fresh["gasha_pool_stale"])
+        self.assertIsNotNone(wk_fresh.get("note_egg_alert"))
+        self.assertIsNone(wk_fresh.get("waka_refresh_advice"))
+        specs_fresh, _ = hud_badges.build_badges_for_mode(
+            "weekend_gashapon", st, last_wk_adv=wk_fresh, hud_config=hud._hud_config
+        )
+        self.assertGreaterEqual(len(specs_fresh), 1)
+        self.assertTrue(any("笔记继承" in sp.get("right", "") for sp in specs_fresh))
+
+    def test_enhanced_gashapon_id_normalization_and_ev_scaling(self) -> None:
+        """增强/超增强扭蛋 ID（1018/11017/11012/1082/11082）正确归一化与计价，不误伤 1119..1127/10143 等原生 ID。"""
+        self.assertEqual(ev.normalize_gashapon_cfg_id(1018), (18, 1))
+        self.assertEqual(ev.normalize_gashapon_cfg_id(11017), (17, 2))
+        self.assertEqual(ev.normalize_gashapon_cfg_id(11012), (12, 2))
+        self.assertEqual(ev.normalize_gashapon_cfg_id(1082), (82, 1))
+        self.assertEqual(ev.normalize_gashapon_cfg_id(11082), (82, 2))
+        self.assertTrue(ev.is_note_egg_cfg_id(82))
+        self.assertTrue(ev.is_note_egg_cfg_id(1082))
+        self.assertTrue(ev.is_note_egg_cfg_id(11082))
+        # 原生高位 ID 不得误拆
+        self.assertEqual(ev.normalize_gashapon_cfg_id(1124), (1124, 0))
+        self.assertEqual(ev.normalize_gashapon_cfg_id(10143), (10143, 0))
+
+        st = sm.make_initial_state()
+        st["exp_round"] = 13
+        st["round"] = 9
+        st["round_type"] = 2
+        st["gold"] = 200
+        ev_base, _, _ = ev.calc_gashapon_dynamic_ev(18, 80, 0, st, strategy=self.gacha_strat)
+        ev_enh, tag_enh, _ = ev.calc_gashapon_dynamic_ev(1018, 80, 0, st, strategy=self.gacha_strat)
+        ev_sup, tag_sup, _ = ev.calc_gashapon_dynamic_ev(11018, 80, 0, st, strategy=self.gacha_strat)
+        self.assertGreater(ev_enh, ev_base)
+        self.assertGreater(ev_sup, ev_enh)
+        self.assertIn("增强", tag_enh)
+        self.assertIn("超增强", tag_sup)
+
+    def test_waka_divination_refresh_and_nogami_360_gold_benchmark(self) -> None:
+        """和歌(1036)占卜刷新（360满弹药+烂池推荐、#82/1082硬保护）与野上平日重打工冲360基准对比训练。"""
+        st = sm.make_initial_state()
+        st["main_char_id"] = 1029
+        st["teammate_char_ids"] = [1036, 1037, 1004, 1033]
+        st["char_talents"] = {
+            1029: {102901: 5, 10291: 1, 10292: 1},
+            1036: {103601: 5, 10361: 1, 10362: 1},
+            1037: {103701: 5},
+            1033: {103301: 5},
+        }
+        st["exp_round"] = 12
+        st["round"] = 8
+        st["round_type"] = 1
+        st["ps"] = 95
+        st["ps_max"] = 130
+        st["weekday_outing"] = True
+        st["gasha_refresh_cnt"] = 0
+        st["gashapon_list"] = [
+            {"idx": 1, "cfg_id": 46, "price": 50, "bought": 0, "mates": 0, "is_manager": False},
+            {"idx": 2, "cfg_id": 47, "price": 50, "bought": 0, "mates": 0, "is_manager": False},
+            {"idx": 3, "cfg_id": 48, "price": 50, "bought": 0, "mates": 0, "is_manager": False},
+        ]
+        weak_scored = ev.score_training_turn(st, _make_dummy_train_cmds(gain_val=18), self.gacha_strat)
+
+        # 1) 120 金低弹药面对弱训练 -> 优先野上重打工冲 360 基准
+        st["gold"] = 120
+        wk_120 = ev.evaluate_weekend_and_shop(st, self.gacha_strat, weekday_train_scored=weak_scored)
+        self.assertEqual(wk_120["best_act"], (8, 20))
+        self.assertIn("冲360基准", wk_120["best_compact"])
+        self.assertEqual((wk_120.get("nogami_comparison") or {}).get("verdict"), "work")
+
+        # 2) 360 金满弹药面对弱蓝池 + W2 未刷 -> 推荐和歌占卜刷新
+        st["gold"] = 360
+        wk_360 = ev.evaluate_weekend_and_shop(st, self.gacha_strat, weekday_train_scored=weak_scored)
+        waka_360 = wk_360.get("waka_refresh_advice")
+        self.assertIsNotNone(waka_360)
+        self.assertTrue(waka_360["recommend"])
+        self.assertTrue(waka_360["high_ammo"])
+        self.assertIn("溢出", waka_360["urgency"])
+
+        # 3) 池内已有可买 #1082 增强笔记蛋 -> 严禁推荐刷新
+        st["gashapon_list"][0] = {"idx": 1, "cfg_id": 1082, "price": 110, "bought": 0, "mates": 0, "is_manager": False}
+        wk_note = ev.evaluate_weekend_and_shop(st, self.gacha_strat, weekday_train_scored=weak_scored)
+        waka_note = wk_note.get("waka_refresh_advice")
+        self.assertIsNotNone(waka_note)
+        self.assertFalse(waka_note["recommend"])
+
+    def test_shiragami_free_empty_price_and_2star_store_items_hints(self) -> None:
+        """白神(1045) 0★空价格表免费强力商品与 2★ 30金超强力商品：解析不丢失，平日/周末/商店弹窗均有明确提示。"""
+        st = sm.make_initial_state()
+        st["main_char_id"] = 1002
+        st["teammate_char_ids"] = [1045, 1011, 1006, 1038]
+        st["char_talents"] = {1045: {104501: 5, 10451: 1, 10452: 1}}
+        st["exp_round"] = 10
+        st["round"] = 7
+        st["round_type"] = 1
+        st["ps"] = 95
+        st["gold"] = 130
+
+        # 1) 状态机必须能解析 edu_item_price = {} 的白神 0★ 免费商品（旧正则会直接吞掉！）与字段乱序的 30 金商品
+        tok_store = """[EDU_MODEL] 更新育成数据 {
+  edu_store_info = {
+    edu_store_open_status = true,
+    items_data = {
+      { edu_item_id = 30001, edu_item_num = 1, edu_item_price = {} },
+      { edu_item_num = 1, edu_item_price = { {key = 1,value = 30} }, edu_item_id = 30008 }
+    }
+  }
+}"""
+        sm.update_state_from_token(st, tok_store)
+        by_id = {it["id"]: it for it in st["store_items"]}
+        self.assertIn(30001, by_id)
+        self.assertEqual(by_id[30001]["price"], 0)
+        self.assertIn(30008, by_id)
+        self.assertEqual(by_id[30008]["price"], 30)
+
+        # 2) 商店流平日三端提示：0★免费强力商品 + 2★ 30金超强力商品在 gold=130 时均清晰提示
+        scored = ev.score_training_turn(st, _make_dummy_train_cmds(gain_val=24), self.store_strat)
+        tip_s = ev.format_weekday_shop_tip(st, scored[0]["score"], self.store_strat, scored)
+        hud_s = "\n".join(ev.format_weekday_hud_tips(st, scored, include_shop=True, strategy=self.store_strat))
+        bdg_s = ev.extract_weekday_shop_badge(st, scored, strategy=self.store_strat)
+        self.assertIn("白神0金强力商品", tip_s)
+        self.assertIn("白神超强力商品#30008", tip_s)
+        self.assertIn("白神0金强力商品", hud_s)
+        self.assertIn("白神超强力商品#30008", hud_s)
+        self.assertIn("0金领白神特供", bdg_s)
+        self.assertIn("白神超强力商品#30008", bdg_s)
+
+        # 3) 周末商店弹窗推荐同源：周六 recommended_shop_buys 同时包含 0★免费与 2★ 30金商品
+        st_sat = dict(st, round_type=2, weekend_day=1, exp_round=13, round=9, gold=160)
+        wk_sat = ev.evaluate_weekend_and_shop(st_sat, self.store_strat)
+        rec_ids = {b["id"] for b in (wk_sat.get("recommended_shop_buys") or [])}
+        self.assertIn(30001, rec_ids)
+        self.assertIn(30008, rec_ids)
+        _, store_trough = hud_badges.build_badges_for_mode(
+            "store",
+            st_sat,
+            last_wk_adv=wk_sat,
+            hud_config={"recommendations": {"shop": True}},
+        )
+        self.assertIn("白神强力商品", store_trough)
+        self.assertIn("白神超强力商品", store_trough)
+
+    def test_stale_chain_low_gold_never_raises_name_error(self) -> None:
+        """实机回归(2026-12-11 W6周日剩103金/3金)：连抽过期池金币买不起彩蛋/任何蛋时严禁 NameError。"""
+        for g_rem in (103, 60, 3, 0):
+            with self.subTest(gold=g_rem):
+                st = sm.make_initial_state()
+                st["main_char_id"] = 1033
+                st["teammate_char_ids"] = [1029, 1032, 1021, 1025]
+                st["round_type"] = 2
+                st["weekend_day"] = 2
+                st["exp_round"] = 42
+                st["round"] = 28
+                st["ps"] = 95
+                st["gold"] = g_rem
+                st["gasha_is_continue"] = True
+                st["gasha_select_cnt"] = 1
+                st["gasha_pool_stale"] = True
+                st["gashapon_list"] = [
+                    {"idx": 1, "cfg_id": 1003, "price": 100, "bought": 0, "mates": 0, "is_manager": False},
+                    {"idx": 2, "cfg_id": 1117, "price": 120, "bought": 0, "mates": 0, "is_manager": False},
+                    {"idx": 3, "cfg_id": 1, "price": 60, "bought": 0, "mates": 0, "is_manager": False},
+                ]
+                wk = ev.evaluate_weekend_and_shop(st, self.gacha_strat)
+                self.assertTrue(wk.get("gasha_pool_stale"))
+                guides = wk.get("continue_tier_guides") or []
+                self.assertEqual(len(guides), 4)
+                if g_rem < 60:
+                    self.assertEqual(wk.get("gasha_continue_action"), "stop")
+
+    def test_gacha_teammate_full_scaling_sendo_independent_mult_and_rec_two_stats(self) -> None:
+        """实机零误差回归(2026-12-11)：千圣/羽濑川/先斗陪练核心满额、先斗独立乘区、#1127 定向两项推荐属性。"""
+        # 1) 卧云(1033) + 羽濑川(1029) + 千圣2★(1021) + 先斗2★(1032) + 春澄2★(1025)
+        st = sm.make_initial_state()
+        st["main_char_id"] = 1033
+        st["teammate_char_ids"] = [1029, 1032, 1021, 1025]
+        st["char_talents"] = {
+            1033: {103301: 1},
+            1029: {102901: 1},
+            1021: {102101: 1, 10212: 1},
+            1032: {103201: 1, 10322: 1},
+            1025: {102501: 1, 10252: 1},
+        }
+        st["round_type"] = 2
+        st["weekend_day"] = 2
+        st["exp_round"] = 28
+        st["round"] = 18
+        st["ps"] = 85
+        st["gold"] = 360
+        prof = ev.calc_gacha_lineup_profile(st, self.gacha_strat)
+        # 羽濑川陪练首次必触发连抽 100% 满额
+        self.assertEqual(prof["chain_probs"][0], 1.0)
+        # 常驻底数 = 1 + 0.25 + 0.08 + 0.03 + 0.03 = 1.39；先斗 Lv1 独立期望 ×1.12 -> 1.5568
+        self.assertAlmostEqual(prof["stat_mult_no_upgrade_chance"], round(1.39 * 1.12, 4), places=3)
+        # 已明牌增强倍率 = (1.39 + 0.15) × 1.12 = 1.7248（严格大于普通底数）
+        self.assertAlmostEqual(prof["enh_stat_mult"], round(1.54 * 1.12, 4), places=3)
+        self.assertGreater(prof["enh_stat_mult"], prof["stat_mult_no_upgrade_chance"] + 0.14)
+
+        # 2) #1127 推荐属性++：定向读取主控两项推荐属性（卧云=投射101/运控105；春澄=弹跳102/体能104）
+        st_woyun = dict(st)
+        st_woyun["exp_round"] = 48
+        st_woyun["round"] = 33
+        st_woyun["props"] = {101: 1500, 102: 800, 103: 800, 104: 800, 105: 1500, 106: 800}
+        st_woyun["prop_max"] = {k: 2000 for k in range(101, 107)}
+        ev_w, tag_w, _ = ev.calc_gashapon_dynamic_ev(1127, 100, 0, st_woyun, strategy=self.gacha_strat)
+
+        st_harusumi = dict(st_woyun, main_char_id=1025)
+        ev_h, tag_h, _ = ev.calc_gashapon_dynamic_ev(1127, 100, 0, st_harusumi, strategy=self.gacha_strat)
+        # R48 末周：卧云双推全过 1200 折半(实+36)，春澄双推均 <1200 全额吃满(实+72)，EV 应明显拉开！
+        self.assertIn("实+36", tag_w)
+        self.assertGreater(ev_h, ev_w + 25.0)
+
+    def test_replayer_skips_gacha_peek_exit_and_analyzer_counts_enhanced_1082(self) -> None:
+        """实机回归：进扭蛋机看池未买直接退出切街机不应误记成选扭蛋；1082 增强笔记蛋必须计入 note_egg_seen。"""
+        import run_replayer as rr
+
+        sample_log = """
+[EDU_MODEL] 更新育成数据 {
+  round_type = 2,
+  experience_round = 48,
+  left_round = 1,
+  currency_list = { {key = 1,value = 213} },
+  edu_team_building_data = {
+    edu_team_building_state_data = {
+      team_building_list = {
+        { price = { {key = 1,value = 120} }, team_building_cfg_id = 1082, teammate_data_list = {} },
+        { price = { {key = 1,value = 60} }, team_building_cfg_id = 1006, teammate_data_list = {} },
+        { price = { {key = 1,value = 80} }, team_building_cfg_id = 10, teammate_data_list = {} }
+      }
+    }
+  }
+}
+[12-11 00:53:33]:[INFO] request_call: education.cs_select_edu_activity {building_cfg_id = 6,selection_cfg_id = 17}
+""" + ("x" * 20000) + """
+[12-11 00:53:42]:[INFO] request_call: education.cs_select_edu_activity {building_cfg_id = 3,selection_cfg_id = 6}
+"""
+        wk_turns = rr.parse_weekend_turns_from_text(sample_log)
+        self.assertEqual(len(wk_turns), 1)
+        self.assertEqual(wk_turns[0]["chosen_act"], (3, 6))
+        g_pool = wk_turns[0]["state"]["gashapon_list"]
+        self.assertTrue(any(ev.is_note_egg_cfg_id(int(g.get("cfg_id", 0) or 0)) for g in g_pool))
 
 
 if __name__ == "__main__":

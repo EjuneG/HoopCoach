@@ -423,7 +423,18 @@ def print_weekend_advice(state: dict, wk: dict, title_prefix: str = "🌴 【周
         print(f"  🏋️ 周六加训(耗体-80%): {tr_strs}")
     if wk.get("note_egg_alert"):
         print(f"  {wk['note_egg_alert']['text']}")
-    if wk["scored_gashapon"]:
+    waka_r = wk.get("waka_refresh_advice")
+    if isinstance(waka_r, dict) and waka_r.get("available") and (waka_r.get("recommend") or wk.get("gasha_pool_stale")):
+        print(f"  {waka_r.get('reason') or waka_r.get('short_text', '')}")
+    if wk.get("is_gasha_continue") and wk.get("gasha_pool_stale"):
+        t_guides = wk.get("continue_tier_guides") or []
+        if t_guides:
+            t_str = " | ".join(
+                f"{tg['label']}({tg['price']}金·{'净' + format(tg['net_ev'], '+.0f') if tg['can_buy'] else '金币不足'})"
+                for tg in t_guides
+            )
+            print(f"  🎰 连抽色阶净EV参考: {t_str}")
+    elif wk["scored_gashapon"]:
         g_strs = " | ".join(
             f"{'👑' if i == 0 else ''}{g['short']}" for i, g in enumerate(wk["scored_gashapon"])
         )
@@ -490,8 +501,8 @@ def parse_weekend_turns_from_text(text: str):
                 am = _RE_ACTIVITY_IDS.search(tok)
                 if am:
                     b_id, s_id = int(am.group(1)), int(am.group(2))
-                    # 检查是否只是点进 6号扭蛋/3号街机看一眼就 cs_exit_state 秒退
-                    after_s = text[end_pos:end_pos + 12000]
+                    # 检查是否只是点进 6号扭蛋/3号街机看一眼就退出（含关窗未买再转选其它建筑）
+                    after_s = text[end_pos:end_pos + 180000]
                     nxt_c = _RE_NEXT_ACT_OR_EXIT.search(after_s)
                     if nxt_c and "cs_exit_state" in nxt_c.group(0):
                         continue
@@ -501,6 +512,9 @@ def parse_weekend_turns_from_text(text: str):
                         gbm = _RE_SELECT_TEAM_BLDG_IDX.search(after_s[:bound_end])
                         if gbm:
                             chosen_gasha_idx = int(gbm.group(1))
+                        elif nxt_c is not None:
+                            # 进了扭蛋机未发任何 cs_select_team_building 就发了下一次建筑/训练请求 -> 纯进门看池退出
+                            continue
                     weekend_turns.append({
                         "wk_no": len(weekend_turns) + 1,
                         "state": pending_weekend_snapshot,
@@ -686,7 +700,7 @@ def parse_run_all_from_text(text: str) -> tuple[list, dict, list, list]:
                     am = _RE_ACTIVITY_IDS.search(tok)
                     if am:
                         b_id, s_id = int(am.group(1)), int(am.group(2))
-                        after_s = text[end_pos:end_pos + 12000]
+                        after_s = text[end_pos:end_pos + 180000]
                         nxt_c = _RE_NEXT_ACT_OR_EXIT.search(after_s)
                         if nxt_c and "cs_exit_state" in nxt_c.group(0):
                             continue
@@ -696,6 +710,8 @@ def parse_run_all_from_text(text: str) -> tuple[list, dict, list, list]:
                             gbm = _RE_SELECT_TEAM_BLDG_IDX.search(after_s[:bound_end])
                             if gbm:
                                 chosen_gasha_idx = int(gbm.group(1))
+                            elif nxt_c is not None:
+                                continue
                         weekend_turns.append({
                             "wk_no": len(weekend_turns) + 1,
                             "state": pending_weekend_snapshot,

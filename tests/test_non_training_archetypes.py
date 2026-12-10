@@ -987,11 +987,17 @@ class TestNonTrainingArchetypes(unittest.TestCase):
         self.assertLess(adv_edge_r09["best"]["net_ev"], 6.0)
         self.assertIsNone(adv_edge_r10)
 
-        # 守 120 金底仓 & 650 金任务不推荐
-        st_low_gold = dict(st_wk_shop, gold=130)
+        # 守 120 金底仓（常规属性书 1061 严格拦截；白神 2★ 30金超强力商品 95 EV 在无 650 金任务时豁免底仓误拦截）& 650 金任务不推荐
+        st_low_gold_stat = dict(st_wk_shop, gold=130, store_items=[{"id": 1061, "num": 1, "price": 40}])
         self.assertIsNone(
-            ev.eval_weekday_store_stat_buy_advice(st_low_gold, st_low_gold["store_items"], strategy=st_strat)
+            ev.eval_weekday_store_stat_buy_advice(st_low_gold_stat, st_low_gold_stat["store_items"], strategy=st_strat)
         )
+        st_low_gold_shira = dict(st_wk_shop, gold=130)
+        adv_low_shira = ev.eval_weekday_store_stat_buy_advice(
+            st_low_gold_shira, st_low_gold_shira["store_items"], strategy=st_strat
+        )
+        self.assertIsNotNone(adv_low_shira)
+        self.assertEqual(adv_low_shira["best"]["id"], 30001)
         st_task = dict(st_wk_shop, active_gold_task={"status": 1, "target": 650, "deadline_round": 31})
         self.assertIsNone(
             ev.eval_weekday_store_stat_buy_advice(st_task, st_task["store_items"], strategy=st_strat)

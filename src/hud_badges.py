@@ -884,6 +884,8 @@ def _format_rec_buys_for_hud(
         nm = str(meta.get("name") or "").strip()
         if nm:
             return nm
+        if 30001 <= iid <= 30099:
+            return "白神强力商品" if str(b.get("cat") or "") == "free" else "白神超强力商品"
         return _extract_reason_paren_label(strip_markup_to_clean_text(str(b.get("reason") or "")), fallback)
 
     def _fmt_pot(b: dict, is_gamb: bool) -> str:
@@ -997,6 +999,8 @@ def _build_weekend_stacked_side_specs(
                 rsn = strip_markup_to_clean_text(str(b.get("reason") or ""))
                 meta = cat_map.get(iid, {})
                 nm = str(meta.get("name") or "").strip()
+                if not nm and 30001 <= iid <= 30099:
+                    nm = "白神强力商品" if cat == "free" else "白神超强力商品"
                 if cat == "free":
                     free_items.append(f"0金领{nm}" if nm else "0金免费领")
                 elif cat == "stamina":
@@ -1841,8 +1845,32 @@ def _build_badges_weekend_gashapon(ctx: dict) -> tuple[list[dict], str]:
     g_list = wk.get("scored_gashapon") or []
     gold_now = int(state.get("gold", 0))
     is_cont = bool(wk.get("is_gasha_continue"))
+    is_stale_pool = bool(wk.get("gasha_pool_stale"))
     cont_step = int(wk.get("gasha_continue_step", 1) or 1)
     cont_stop = is_cont and str(wk.get("gasha_continue_action", "")) == "stop"
+    waka_adv = wk.get("waka_refresh_advice") if isinstance(wk.get("waka_refresh_advice"), dict) else None
+    if is_cont and is_stale_pool:
+        # 连抽新池因游戏 LockData 折叠暂未打印明牌（且按需 OCR 尚未回填或降级）时，
+        # 严禁把上一轮旧 3 颗蛋的角标贴在新卡面上！
+        # 顶部栏瘦身控制在 ~32 字内，彻底消除右侧被位置标挤掉截断。
+        tier_guides = wk.get("continue_tier_guides") or []
+        short_tiers: list[str] = []
+        for tg in tier_guides:
+            if tg.get("can_buy") and tg.get("buy_ok"):
+                lbl_s = str(tg.get("label") or "").replace("蛋", "")
+                short_tiers.append(f"{lbl_s}{float(tg.get('net_ev', 0.0)):+.0f}")
+        has_waka_short = bool(waka_adv and waka_adv.get("short_text"))
+        if cont_stop or not short_tiers:
+            trough_stale = f"🎰连抽第{cont_step}颗·余{gold_now}金｜🛑留金停手"
+        else:
+            tier_cap = 2 if has_waka_short else 3
+            trough_stale = f"🎰连抽第{cont_step}颗·余{gold_now}金｜{'/'.join(short_tiers[:tier_cap])}"
+        if has_waka_short:
+            trough_stale = (
+                f"{trough_stale}｜<span foreground='#9333EA'>{html.escape(str(waka_adv['short_text']))}</span>"
+            )
+        return [], trough_stale
+
     afford = [x for x in g_list if gold_now >= x["price"]]
     if is_cont:
         afford.sort(key=lambda x: (float(x.get("continue_net_ev", x.get("net_ev", 0.0))), float(x.get("ev", 0.0))), reverse=True)
@@ -1854,7 +1882,7 @@ def _build_badges_weekend_gashapon(ctx: dict) -> tuple[list[dict], str]:
             gc = g_opts.get(str(g_it["idx"]))
             if not gc:
                 continue
-            is_note_egg = int(g_it.get("cfg_id", 0)) == 82
+            is_note_egg = int(g_it.get("cfg_id", 0) or 0) in (82, 1082, 11082)
             if not show_weekend and not is_note_egg:
                 continue
             g_top_ry = float(gc.get("top_edge_ry", gc["ry"] - 0.230))
@@ -1934,9 +1962,26 @@ def _build_badges_weekend_gashapon(ctx: dict) -> tuple[list[dict], str]:
                     "style": "best" if can_b else "warn",
                     "tail": True,
                 })
-    trough_g = _format_weekend_trough(wk, catalog=ctx["catalog"])
+    if is_cont:
+        # 连抽明牌顶栏瘦身防截断：优先保留核心动作与净收益（约 <=32 字）
+        if cont_stop or not afford:
+            trough_g = f"🎰连抽第{cont_step}颗｜🛑放弃停手(留{gold_now}金)"
+        else:
+            best_g = afford[0]
+            best_net = float(best_g.get("continue_net_ev", best_g.get("net_ev", 0.0)))
+            best_is_note = int(best_g.get("cfg_id", 0) or 0) in (82, 1082, 11082)
+            best_nm = (
+                "笔记继承彩蛋"
+                if best_is_note
+                else strip_markup_to_clean_text(best_g.get("short_tag", ""))[:13]
+            )
+            trough_g = f"🎰连抽#{cont_step}·买{best_nm}({best_g['price']}金·净{best_net:+.0f})"
+    else:
+        trough_g = _format_weekend_trough(wk, catalog=ctx["catalog"])
+    if waka_adv and waka_adv.get("recommend") and waka_adv.get("short_text"):
+        trough_g = f"<span foreground='#9333EA'>{html.escape(str(waka_adv['short_text']))}</span>｜{trough_g}"
     w_sum = str(wk.get("gasha_weights_summary") or "")
-    if w_sum and len(strip_markup_to_clean_text(trough_g)) <= 34:
+    if w_sum and len(strip_markup_to_clean_text(trough_g)) <= 24:
         trough_g = f"{trough_g}｜<span foreground='#64748B'>{html.escape(w_sum)}</span>"
     return specs, trough_g
 
@@ -2273,11 +2318,17 @@ def _build_badges_match_ready(ctx: dict) -> tuple[list[dict], str]:
             continue
         if iprice == 0:
             meta_f = catalog.get(iid, {})
-            free_items.append(meta_f.get("name") or meta_f.get("short") or f"#{iid}")
+            nm_f = meta_f.get("name") or meta_f.get("short") or ("白神强力商品" if 30001 <= iid <= 30099 else f"#{iid}")
+            free_items.append(nm_f)
         elif is_final_match and iprice <= gold_now:
             meta_i = catalog.get(iid, {})
-            if meta_i.get("cat") == "stat" or meta_i.get("type") in ("stat", "stat_special"):
-                buyable_final.append((meta_i.get("name") or meta_i.get("short") or f"#{iid}", iprice))
+            if (
+                meta_i.get("cat") == "stat"
+                or meta_i.get("type") in ("stat", "stat_special")
+                or (30001 <= iid <= 30099 and iprice <= 40)
+            ):
+                nm_i = meta_i.get("name") or meta_i.get("short") or ("白神超强力商品" if 30001 <= iid <= 30099 else f"#{iid}")
+                buyable_final.append((nm_i, iprice))
 
     need_shop = False
     if show_shop and free_items:
@@ -2333,8 +2384,13 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
             if inum <= 0 or iprice > gold_now:
                 continue
             meta_i = catalog.get(iid, {})
-            if iprice == 0 or meta_i.get("cat") == "stat" or meta_i.get("type") in ("stat", "stat_special"):
-                nm = str(meta_i.get("name") or meta_i.get("short") or f"#{iid}")
+            is_shira_sp = 30001 <= iid <= 30099 and iprice <= 40
+            if iprice == 0 or meta_i.get("cat") == "stat" or meta_i.get("type") in ("stat", "stat_special") or is_shira_sp:
+                nm = str(
+                    meta_i.get("name")
+                    or meta_i.get("short")
+                    or (("白神强力商品" if iprice == 0 else "白神超强力商品") if is_shira_sp else f"#{iid}")
+                )
                 if nm not in final_names:
                     final_names.append(nm)
         if final_names:
@@ -2426,7 +2482,7 @@ _EXPERIMENTAL_WARN_MODES = frozenset({
 
 
 def get_experimental_strategy_label(strategy: Optional[dict]) -> str:
-    """零外部依赖判断策略是否为未实测实验流派；若是返回短名称（如「商店流」），否则返回空串。"""
+    """零外部依赖判断策略是否为实验版流派；若是返回短名称（如「商店流」），否则返回空串。"""
     if not isinstance(strategy, dict):
         return ""
     explicit_exp = strategy.get("experimental")
@@ -2501,9 +2557,9 @@ def build_badges_for_mode(
     specs, trough_line = builder(ctx)
     exp_lbl = get_experimental_strategy_label(strategy)
     if exp_lbl and mode in _EXPERIMENTAL_WARN_MODES:
-        prefix = f"<span foreground='#B45309'>🧪{html.escape(exp_lbl)}·未实测</span>"
+        prefix = f"<span foreground='#B45309'>🧪{html.escape(exp_lbl)}·实验版</span>"
         if trough_line:
-            if "未实测" not in trough_line and "实验" not in trough_line:
+            if "实验版" not in trough_line and "实验" not in trough_line:
                 trough_line = f"{prefix}｜{trough_line}"
         else:
             trough_line = f"{prefix}｜谨慎参考"

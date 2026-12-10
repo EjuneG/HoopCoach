@@ -6,6 +6,7 @@
 [![纯只读零侵入](https://img.shields.io/badge/安全-纯只读_·_零注入-16a34a)](#safety)
 [![Windows 绿色免装](https://img.shields.io/badge/平台-Windows_免装_Python-2563eb)](#quickstart)
 [![增量更新](https://img.shields.io/badge/热更新-约_0.6_MB-d97706)](#quickstart)
+[![Discord 社区](https://img.shields.io/badge/Discord-交流与反馈-5865F2?logo=discord&logoColor=white)](https://discord.gg/h7N4PQKfF8)
 
 只读监听游戏本地日志，在游戏画面旁实时给出**训练收益排序、周末/商店/扭蛋决策、剧情与选技能建议、开局笔记相性计算与器材配装**，并附带本地网页版战绩复盘。
 
@@ -39,7 +40,7 @@
 - **出彩自动入库 & 自由切换**：结算/合成出 7 阶彩笔记自动记入本地笔记库并轻播报；可在「贴身角标」与「紧凑浮窗」间随时切换，自动适配常见屏幕比例。
 
 ### 2. 免命令行桌面控制台
-双击即用，随时热切育成流派（**训练流**经多轮实测推荐；商店流 / 扭蛋流 / 小游戏流为**实验性未实测**，请谨慎试用并欢迎通过 Issue / 反馈共建）、选技模式（评分 / 实战）与单属性偏科，或一键脱敏提交 Bug 反馈；关闭窗口默认**最小化到系统托盘**常驻后台，贴身角标与出彩自动入库不中断。
+双击即用，随时热切育成流派（**训练流**经多轮实测最稳；商店流 / 扭蛋流 / 小游戏流为**实验版**，欢迎抢先试用并通过 Issue / 反馈共建）、选技模式（评分 / 实战）与单属性偏科，或一键脱敏提交 Bug 反馈；关闭窗口默认**最小化到系统托盘**常驻后台，贴身角标与出彩自动入库不中断。
 
 ![HoopCoach 桌面小控制台](docs/assets/screenshots/desktop_console.png)
 
@@ -95,6 +96,12 @@ pyinstaller --noconfirm --clean packaging/lqsncoach.spec
 ```
 
 </details>
+
+---
+
+## 社区与反馈
+
+遇到贴身角标遮挡、游戏更新后识别异常，或者想交流流派策略、笔记配装与新功能建议，欢迎加入 **[HoopCoach Discord 社区](https://discord.gg/h7N4PQKfF8)** 直接发截图交流，也可以在桌面控制台一键脱敏反馈或提交 [GitHub Issue](https://github.com/EjuneG/HoopCoach/issues)。
 
 ---
 

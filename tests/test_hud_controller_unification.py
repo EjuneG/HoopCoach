@@ -521,13 +521,28 @@ class TestHudControllerUnification(unittest.TestCase):
                 self.assertEqual(live_coach.load_hud_config()["skill_mode"], "score")
                 self.assertEqual(live_coach.apply_hud_skill_mode_cli_action(["bad_mode"]), 1)
 
-                # 3. 交互式菜单组合输入（样式 + 选技 + 编号2剧情 + 特化投射 -> 空回车退出）
-                inputs = iter(["s m 2 f 投射", "f", "f 关", ""])
+                # 3. strategy / flow 切换与别名解析 + 轮换 + 非法兜底
+                self.assertEqual(live_coach.apply_hud_strategy_cli_action(["扭蛋"]), 0)
+                self.assertEqual(live_coach.load_hud_config()["strategy_name"], "gacha_flow")
+                self.assertEqual(live_coach.apply_hud_strategy_cli_action(["next"]), 0)
+                self.assertEqual(live_coach.load_hud_config()["strategy_name"], "minigame_flow")
+                self.assertEqual(live_coach.apply_hud_strategy_cli_action(["训练"]), 0)
+                self.assertEqual(live_coach.load_hud_config()["strategy_name"], "training_flow")
+                self.assertEqual(live_coach.apply_hud_strategy_cli_action([]), 0)
+                self.assertEqual(live_coach.apply_hud_strategy_cli_action(["bad_flow"]), 1)
+                self.assertEqual(
+                    live_coach.normalize_hud_config_dict({"strategy_name": "nonexistent_flow"})["strategy_name"],
+                    "training_flow",
+                )
+
+                # 4. 交互式菜单组合输入（流派 + 样式 + 选技 + 编号2剧情 + 特化投射 -> 轮换 -> 复位 -> 空回车退出）
+                inputs = iter(["g 扭蛋 s m 2 f 投射", "g", "f", "f 关", ""])
                 self.assertEqual(
                     live_coach.run_hud_config_interactive_menu(input_fn=lambda _p: next(inputs)),
                     0,
                 )
                 cfg = live_coach.load_hud_config()
+                self.assertEqual(cfg["strategy_name"], "minigame_flow")
                 self.assertFalse(cfg["diegetic_mode"])
                 self.assertEqual(cfg["skill_mode"], "combat")
                 self.assertFalse(cfg["recommendations"]["story"])

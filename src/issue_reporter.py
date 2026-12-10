@@ -90,6 +90,17 @@ _COMPACT_LOG_KEEP_KEYWORDS = (
     "cfg_id =",
     "trammel =",
     "edu_store_info =",
+    "edu_item_id =",
+    "edu_item_num =",
+    "edu_item_price =",
+    "edu_team_building_data =",
+    "edu_team_building_state_data =",
+    "team_building_refresh_",
+    "is_special_team_building =",
+    "is_continue =",
+    "select_cnt =",
+    "is_finish =",
+    "refresh_cnt =",
     "edu_manager =",
     "ps =",
     "currency_list =",
@@ -280,7 +291,14 @@ def build_state_snapshot(state: Optional[dict], extra: Optional[dict] = None) ->
         "cur_story": list(state["cur_story"]) if state.get("cur_story") else None,
         "in_story_choice": bool(state.get("in_story_choice", False)),
         "weekend_map_open": bool(state.get("weekend_map_open", False)),
+        "weekday_outing": bool(state.get("weekday_outing", False)),
         "travel_sub_scene": str(state.get("travel_sub_scene") or ""),
+        "gasha_is_continue": bool(state.get("gasha_is_continue", False)),
+        "gasha_pool_stale": bool(state.get("gasha_pool_stale", False)),
+        "gasha_select_cnt": int(state.get("gasha_select_cnt") or 0),
+        "gasha_refresh_cnt": int(state.get("gasha_refresh_cnt") or 0),
+        "gasha_refresh_price": int(state.get("gasha_refresh_price") or 0),
+        "gasha_refreshed_in_session": bool(state.get("gasha_refreshed_in_session", False)),
         "ycjm_scene": str(state.get("ycjm_scene") or ""),
         "active_ui_views": sorted(str(v) for v in (state.get("active_ui_views") or [])),
     }
@@ -1364,6 +1382,9 @@ def open_feedback_dialog(
         else:
             var_status.set("🚀 已在浏览器打开预填的 GitHub Issue 页面！")
 
+    last_submitted_sig: list = [None]
+    last_submitted_issue: list = [""]
+
     def _on_submit_primary() -> None:
         if not worker_url:
             _fallback_open_github()
@@ -1375,14 +1396,28 @@ def open_feedback_dialog(
             messagebox.showwarning("请填写标题", "先写一句简短标题（例如：70熟练度提示没消失），方便定位哦！", parent=dlg)
             ent_title.focus_set()
             return
-        submitting[0] = True
-        btn_submit.configure(state="disabled", text="提交中...")
-        var_status.set("⏳ 正在安全提交脱敏反馈与本局精简日志...")
-
         desc_s = txt_desc.get("1.0", "end-1c")
         cat_s = var_cat.get()
         inc_diag = var_include_diag.get()
         note_s = var_reporter_note.get().strip()
+        cur_sig = (cat_s, title_s, desc_s.strip(), note_s)
+        if last_submitted_sig[0] is not None:
+            if cur_sig == last_submitted_sig[0]:
+                messagebox.showinfo(
+                    "已提交成功，无需重复发送",
+                    f"这条反馈已成功生成 Issue #{last_submitted_issue[0]}，请勿重复点击哦！\n如要补充信息，可直接编辑标题/说明，或去刚才的 Issue 页面评论。",
+                    parent=dlg,
+                )
+                return
+            if not messagebox.askyesno(
+                "确认再次新建 Issue",
+                f"刚才已成功创建 Issue #{last_submitted_issue[0]}。\n检测到你修改了内容，是否要再新建一条独立的 Issue？",
+                parent=dlg,
+            ):
+                return
+        submitting[0] = True
+        btn_submit.configure(state="disabled", text="提交中...")
+        var_status.set("⏳ 正在安全提交脱敏反馈与本局精简日志...")
 
         def _worker():
             ok, res = submit_feedback_via_worker(
@@ -1398,28 +1433,34 @@ def open_feedback_dialog(
                 reporter_note=note_s,
                 app_key=app_key,
             )
-            dlg.after(0, lambda: _on_worker_done(ok, res))
+            dlg.after(0, lambda: _on_worker_done(ok, res, cur_sig))
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _on_worker_done(ok: bool, res: dict) -> None:
+    def _on_worker_done(ok: bool, res: dict, submitted_sig=None) -> None:
         submitting[0] = False
-        try:
-            btn_submit.configure(state="normal", text="🚀 免登一键提交")
-        except Exception:
-            return
         if ok:
             issue_no = res.get("issue_number", "")
             issue_url = str(res.get("issue_url") or "")
+            last_submitted_sig[0] = submitted_sig
+            last_submitted_issue[0] = str(issue_no or "")
+            try:
+                btn_submit.configure(state="normal", text=f"✅ 已提交 (#{issue_no})" if issue_no else "✅ 已提交")
+            except Exception:
+                return
             if issue_url:
                 _copy_to_clipboard(issue_url)
-            var_status.set(f"🎉 提交成功！已生成 Issue #{issue_no}（链接已复制）")
+            var_status.set(f"🎉 提交成功！已生成 Issue #{issue_no}（链接已复制，请勿重复提交）")
             msg = f"感谢反馈！已自动附上本局精简日志并创建 Issue #{issue_no}。\n\n{issue_url}"
             if exported_zip[0]:
                 msg += f"\n\n如想补充截图，打开链接后把桌面的 {os.path.basename(exported_zip[0])} 拖进去即可。"
             if issue_url and messagebox.askyesno("反馈提交成功", msg + "\n\n是否在浏览器打开查看这条 Issue？", parent=dlg):
                 webbrowser.open(issue_url)
         else:
+            try:
+                btn_submit.configure(state="normal", text="🚀 免登一键提交")
+            except Exception:
+                return
             err = res.get("error", "网络异常")
             var_status.set(f"⚠️ 直投失败（{err}），已为你准备备用提交方式")
             if messagebox.askyesno(

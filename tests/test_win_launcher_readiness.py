@@ -484,7 +484,7 @@ class TestWinLauncherReadiness(unittest.TestCase):
         self.assertIn("已实测", opts["training_flow"])
         for exp_key in ("store_flow", "gacha_flow", "minigame_flow"):
             self.assertIn("实验", opts[exp_key])
-            self.assertIn("未实测", opts[exp_key])
+            self.assertIn("实验版", opts[exp_key])
             strat = lc.load_strategy(exp_key)
             self.assertTrue(lc.is_experimental_strategy(strat))
             self.assertTrue(lc.is_experimental_strategy(exp_key))

@@ -525,7 +525,7 @@ class TestCut3WeekendShopGachaDP(unittest.TestCase):
         self.assertGreater(pot_cap140["ps_gain"], 0, f"破限 cap=140 应在 125 体继续补药延展至 140: {pot_cap140}")
 
     def test_p0_8_negative_ps_gacha_never_clamped_or_inverted(self) -> None:
-        # 1) #1120 (-40体 + 单维属性) 在全维已过 1200 时净 EV 必须真实反映扣体，绝不得截断为 0.0
+        # 1) #1120 精力转换-弹跳（2026-12-11 实机截图实锤：消耗所有精力换 2号Lv+2）在 ps=70 时必须真实反映 -70 耗体，绝不得截断为 0.0
         st = _make_wk_state(
             exp_round=13, round_no=9, ps=70, gold=200, weekend_day=1,
             store_items=[
@@ -533,13 +533,13 @@ class TestCut3WeekendShopGachaDP(unittest.TestCase):
                 {"id": 1002, "price": 45, "num": 1},
             ],
             gashapon_list=[
-                {"idx": 1, "cfg_id": 1120, "price": 60, "mates": 0},  # 扣40体+单维36
+                {"idx": 1, "cfg_id": 1120, "price": 60, "mates": 0},  # 消耗所有精力(-70体)+2号Lv+2
                 {"idx": 2, "cfg_id": 11, "price": 80, "mates": 0},    # 弹跳+48 (0扣体)
             ],
         )
         ev_1120, _, ps_1120 = lc.calc_gashapon_dynamic_ev(1120, 60, 0, st, strategy=self.strategy)
-        self.assertEqual(ps_1120, -40)
-        self.assertLess(ev_1120, 0.0, f"#1120 (-40体) 应保留真实负 EV，绝不能被 max(0.0) 截断翻正: {ev_1120}")
+        self.assertEqual(ps_1120, -70)
+        self.assertLess(ev_1120, 0.0, f"#1120 (耗光70体) 应保留真实负 EV，绝不能被 max(0.0) 截断翻正: {ev_1120}")
 
         # 2) 周六整局评估中，#1120 绝不能因买药反弹反超正常属性蛋 #11
         wk_sat = lc.evaluate_weekend_and_shop(st, self.strategy)

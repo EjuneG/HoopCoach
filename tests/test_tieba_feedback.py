@@ -211,7 +211,7 @@ class TestTiebaFeedbackUpgrades(unittest.TestCase):
         self.assertEqual(res_store_82["best_act"], (6, 17))
         self.assertIn("笔记", res_store_82["best_compact"])
 
-        # 6. 贴身角标顶栏仅在实验流派时追加「未实测」实验提醒，训练流零噪音
+        # 6. 贴身角标顶栏仅在实验流派时追加「实验版」提醒，训练流零噪音
         import hud_badges
         _, trough_train = hud_badges.build_badges_for_mode(
             "ycjm01", st_train, strategy=self.strategy, last_turn_scored=[]
@@ -222,9 +222,9 @@ class TestTiebaFeedbackUpgrades(unittest.TestCase):
         _, trough_mg = hud_badges.build_badges_for_mode(
             "ycjm01", st_mg, strategy=mg_strat, last_turn_scored=[]
         )
-        self.assertNotIn("未实测", trough_train)
-        self.assertIn("商店流·未实测", trough_store)
-        self.assertIn("小游戏流·未实测", trough_mg)
+        self.assertNotIn("实验版", trough_train)
+        self.assertIn("商店流·实验版", trough_store)
+        self.assertIn("小游戏流·实验版", trough_mg)
 
     def test_verified_mechanics_db_contains_tieba_entries(self):
         """验证已验证机制库 JSON & Markdown 均已同步收录本次贴吧 Fact-Check 新条目。"""

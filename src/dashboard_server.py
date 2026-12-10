@@ -3427,16 +3427,30 @@ class LiveMonitor:
                     self.coords_cfg = json.load(cf)
         except Exception:
             self.coords_cfg = {}
+        self._strategy_key: str = "training_flow"
+        self.strategy = None
+        self._sync_strategy_from_config(force=True)
+
+    def _sync_strategy_from_config(self, force: bool = False) -> None:
         try:
-            saved_strat = str((lc.load_hud_config() or {}).get("strategy_name") or "training_flow").strip()
+            saved_strat = str((lc.load_hud_config() or {}).get("strategy_name") or "training_flow").strip() or "training_flow"
+        except Exception:
+            saved_strat = "training_flow"
+        if not force and self.strategy is not None and saved_strat == self._strategy_key:
+            return
+        try:
             self.strategy = lc.load_strategy(saved_strat)
+            self._strategy_key = saved_strat
         except Exception:
             try:
                 self.strategy = lc.load_strategy("training_flow")
+                self._strategy_key = "training_flow"
             except Exception:
                 self.strategy = None
+                self._strategy_key = "training_flow"
 
     def _strategy_payload(self) -> dict:
+        self._sync_strategy_from_config()
         meta = lc.get_strategy_meta(self.strategy)
         github_repo = "EjuneG/HoopCoach"
         try:
@@ -3669,6 +3683,7 @@ class LiveMonitor:
             train_top = []
             next_action_summary = ""
             try:
+                self._sync_strategy_from_config()
                 strat = self.strategy
                 scored_live = None
                 if strat and self.tailer.last_train_cmds and len(self.tailer.last_train_cmds) == 6:
@@ -3693,11 +3708,15 @@ class LiveMonitor:
                         weekday_train_scored=(scored_live if round_type == 1 else None),
                     )
                     if isinstance(wk, dict):
+                        waka_tag = ""
+                        waka_r_d = wk.get("waka_refresh_advice")
+                        if isinstance(waka_r_d, dict) and waka_r_d.get("recommend") and waka_r_d.get("short_text"):
+                            waka_tag = f" · {waka_r_d['short_text']}"
                         if round_type == 2 or wk.get("is_gasha_continue") or (wk.get("best_act") or (0, 0))[0] > 0 or not train_top:
-                            next_action_summary = wk.get("best_compact") or wk.get("headline") or ""
+                            next_action_summary = (wk.get("best_compact") or wk.get("headline") or "") + waka_tag
                         elif train_top:
                             top0 = train_top[0]
-                            next_action_summary = f"推荐训练：{top0['name']} (EV {top0['ev']:.0f}) · 🌴可野上外出"
+                            next_action_summary = f"推荐训练：{top0['name']} (EV {top0['ev']:.0f}) · 🌴可野上外出{waka_tag}"
                 elif train_top:
                     top0 = train_top[0]
                     next_action_summary = f"推荐训练：{top0['name']} (EV {top0['ev']:.0f})"

@@ -990,7 +990,7 @@ class HUDControllerBase:
         if not exp_lbl:
             return ""
         return (
-            f"<span foreground='#B45309' weight='bold'>⚠️ {html.escape(exp_lbl)}·未实测</span>  "
+            f"<span foreground='#B45309' weight='bold'>🧪 {html.escape(exp_lbl)}·实验版</span>  "
             f"<span foreground='#64748B'>请谨慎试用 · 欢迎通过控制台反馈/Issue 共建</span>"
         )
 
@@ -1017,43 +1017,68 @@ class HUDControllerBase:
         alt_raw = wk.get("alt_compact", "")
 
         if is_cont:
-            # 连抽扭蛋专属紧凑视图：直接铺出「买哪颗 vs 放弃留金」与全部 3 颗扭蛋实时净收益
+            # 连抽扭蛋专属紧凑视图：
+            # - 若日志受 LockData 折叠未吐新 3 颗池 (gasha_pool_stale=True)，严禁展示上一轮旧蛋，改展示 4 色阶实时净收益与底仓指引；
+            # - 收到新池明牌 (或点和歌刷新同步明牌) 后，直接铺出「买哪颗 vs 放弃留金」与全部 3 颗实时净收益。
             cont_stop = str(wk.get("gasha_continue_action", "")) == "stop"
+            is_stale_pool = bool(wk.get("gasha_pool_stale"))
             head_fg = "#B45309" if cont_stop else "#E03A12"
-            head_lbl = "🛑 建议停手" if cont_stop else "★ 继续购买"
+            head_lbl = "🛑 建议停手" if cont_stop else ("🎰 连抽色阶参考" if is_stale_pool else "★ 继续购买")
+            ev_pill = "" if is_stale_pool else f"<span foreground='#047857' weight='bold'>净{best_ev_disp:+.0f}</span>  "
             lines = [
                 f"<span foreground='{head_fg}' weight='bold'>{head_lbl}</span> "
-                f"<span foreground='#047857' weight='bold'>净{best_ev_disp:+.0f}</span>  "
+                f"{ev_pill}"
                 f"<span foreground='#101B33' weight='bold'>{best_c}</span>"
             ]
-            gold_now_c = int(state.get("gold", 0) or 0)
-            g_sorted = sorted(
-                wk.get("scored_gashapon") or [],
-                key=lambda x: (
-                    1 if gold_now_c >= int(x.get("price", 0) or 0) else 0,
-                    float(x.get("continue_net_ev", x.get("net_ev", 0.0))),
-                    float(x.get("ev", 0.0)),
-                ),
-                reverse=True,
-            )
-            for idx_g, g_it in enumerate(g_sorted[:3]):
-                can_b = gold_now_c >= int(g_it.get("price", 0) or 0)
-                c_net = float(g_it.get("continue_net_ev", g_it.get("net_ev", 0.0)))
-                g_tag = html.escape(f"#{g_it['idx']} {g_it.get('short_tag', '')} ({g_it['price']}金)")
-                if not can_b:
-                    lines.append(f"<span foreground='#94A3B8'>○ {g_tag} · 金币不足</span>")
-                elif c_net > 0 and idx_g == 0 and not cont_stop:
-                    lines.append(
-                        f"<span foreground='#047857' weight='bold'>▸ {g_tag} · EV {g_it['ev']:.0f} · 净{c_net:+.0f}</span>"
-                    )
-                elif c_net > 0:
-                    lines.append(
-                        f"<span foreground='#1B5BFF'>◆ {g_tag} · EV {g_it['ev']:.0f} · 净{c_net:+.0f}</span>"
-                    )
-                else:
-                    lines.append(
-                        f"<span foreground='#64748B'>▸ {g_tag} · EV {g_it['ev']:.0f} · 净{c_net:+.0f}(不如留金)</span>"
-                    )
+            if is_stale_pool:
+                tier_guides = wk.get("continue_tier_guides") or []
+                if tier_guides:
+                    parts_t = []
+                    for tg in tier_guides[:4]:
+                        t_lbl = html.escape(str(tg.get("label", "")))
+                        t_p = int(tg.get("price", 0) or 0)
+                        t_net = float(tg.get("net_ev", 0.0))
+                        if not tg.get("can_buy"):
+                            parts_t.append(f"<span foreground='#94A3B8'>{t_lbl}({t_p}金·不足)</span>")
+                        elif tg.get("buy_ok"):
+                            parts_t.append(f"<span foreground='#047857' weight='bold'>{t_lbl}({t_p}金·净{t_net:+.0f})</span>")
+                        else:
+                            parts_t.append(f"<span foreground='#64748B'>{t_lbl}({t_p}金·净{t_net:+.0f})</span>")
+                    lines.append("  ·  ".join(parts_t[:2]))
+                    if len(parts_t) > 2:
+                        lines.append("  ·  ".join(parts_t[2:4]))
+                lines.append(
+                    "<span foreground='#64748B'>▸ 连抽新池被游戏锁包折叠，对照卡面品质选最高正净值；#82 笔记蛋必买</span>"
+                )
+            else:
+                gold_now_c = int(state.get("gold", 0) or 0)
+                g_sorted = sorted(
+                    wk.get("scored_gashapon") or [],
+                    key=lambda x: (
+                        1 if gold_now_c >= int(x.get("price", 0) or 0) else 0,
+                        float(x.get("continue_net_ev", x.get("net_ev", 0.0))),
+                        float(x.get("ev", 0.0)),
+                    ),
+                    reverse=True,
+                )
+                for idx_g, g_it in enumerate(g_sorted[:3]):
+                    can_b = gold_now_c >= int(g_it.get("price", 0) or 0)
+                    c_net = float(g_it.get("continue_net_ev", g_it.get("net_ev", 0.0)))
+                    g_tag = html.escape(f"#{g_it['idx']} {g_it.get('short_tag', '')} ({g_it['price']}金)")
+                    if not can_b:
+                        lines.append(f"<span foreground='#94A3B8'>○ {g_tag} · 金币不足</span>")
+                    elif c_net > 0 and idx_g == 0 and not cont_stop:
+                        lines.append(
+                            f"<span foreground='#047857' weight='bold'>▸ {g_tag} · EV {g_it['ev']:.0f} · 净{c_net:+.0f}</span>"
+                        )
+                    elif c_net > 0:
+                        lines.append(
+                            f"<span foreground='#1B5BFF'>◆ {g_tag} · EV {g_it['ev']:.0f} · 净{c_net:+.0f}</span>"
+                        )
+                    else:
+                        lines.append(
+                            f"<span foreground='#64748B'>▸ {g_tag} · EV {g_it['ev']:.0f} · 净{c_net:+.0f}(不如留金)</span>"
+                        )
         elif has_wt:
             tr_opt = wk["best_train_opt"]
             top_t = tr_opt["train_item"]
@@ -1128,6 +1153,56 @@ class HUDControllerBase:
                                 f"<span foreground='#526585'>-{diff_o2:.0f} EV</span>  "
                                 f"<span foreground='#334155'>{out2_c}</span>"
                             )
+        elif is_wd_out and wk.get("best_train_opt"):
+            tr_opt_wd = wk["best_train_opt"]
+            out_opt_wd = wk.get("best_outing_opt")
+            out2_opt_wd = wk.get("second_outing_opt")
+            lines = []
+            if best_act[0] == 0:
+                lines.append(
+                    f"<span foreground='#E03A12' weight='bold'>★ 平日训练</span> "
+                    f"<span foreground='#047857' weight='bold'>EV {best_ev_disp:.0f}</span>  "
+                    f"<span foreground='#101B33' weight='bold'>{best_c}</span>"
+                )
+                if show_sec and out_opt_wd:
+                    diff_out_w = max(0.0, best_ev - float(out_opt_wd["total_ev"]))
+                    out_c_w = html.escape(out_opt_wd["compact"])
+                    if diff_out_w >= 35.0:
+                        lines.append(f"<span foreground='#64748B'>▸ 野上外出  -{diff_out_w:.0f} EV  {out_c_w}</span>")
+                    else:
+                        lines.append(
+                            f"<span foreground='#7C3AED' weight='bold'>▸ 野上外出</span> "
+                            f"<span foreground='#6D28D9'>-{diff_out_w:.0f} EV</span>  "
+                            f"<span foreground='#1E293B'>{out_c_w}</span>"
+                        )
+            else:
+                lines.append(
+                    f"<span foreground='#7C3AED' weight='bold'>★ 野上外出</span> "
+                    f"<span foreground='#047857' weight='bold'>EV {best_ev_disp:.0f}</span>  "
+                    f"<span foreground='#101B33' weight='bold'>{best_c}</span>"
+                )
+                if show_sec:
+                    diff_tr_w = max(0.0, best_ev - float(tr_opt_wd["total_ev"]))
+                    tr_c_w = html.escape(tr_opt_wd["compact"])
+                    if diff_tr_w >= 35.0:
+                        lines.append(f"<span foreground='#64748B'>▸ 平日训练  -{diff_tr_w:.0f} EV  {tr_c_w}</span>")
+                    else:
+                        lines.append(
+                            f"<span foreground='#B45309' weight='bold'>▸ 平日训练</span> "
+                            f"<span foreground='#9A3412'>-{diff_tr_w:.0f} EV</span>  "
+                            f"<span foreground='#1E293B'>{tr_c_w}</span>"
+                        )
+                    if out2_opt_wd:
+                        diff_o2_w = max(0.0, best_ev - float(out2_opt_wd["total_ev"]))
+                        out2_c_w = html.escape(out2_opt_wd["compact"])
+                        if diff_o2_w >= 35.0:
+                            lines.append(f"<span foreground='#64748B'>◆ 外出次选  -{diff_o2_w:.0f} EV  {out2_c_w}</span>")
+                        else:
+                            lines.append(
+                                f"<span foreground='#1B5BFF' weight='bold'>◆ 外出次选</span> "
+                                f"<span foreground='#526585'>-{diff_o2_w:.0f} EV</span>  "
+                                f"<span foreground='#334155'>{out2_c_w}</span>"
+                            )
         else:
             lines = [
                 f"<span foreground='#E03A12' weight='bold'>★ 首选</span> "
@@ -1153,6 +1228,16 @@ class HUDControllerBase:
             tip_lines.append(
                 f"<span foreground='{ne_fg}' weight='bold'>{html.escape(note_egg_alert['text'])}</span>"
             )
+        waka_adv = wk.get("waka_refresh_advice")
+        if isinstance(waka_adv, dict) and waka_adv.get("available"):
+            if waka_adv.get("recommend"):
+                tip_lines.append(
+                    f"<span foreground='#9333EA' weight='bold'>{html.escape(str(waka_adv.get('reason') or waka_adv.get('short_text') or ''))}</span>"
+                )
+            elif is_cont and wk.get("gasha_pool_stale") and waka_adv.get("reason"):
+                tip_lines.append(
+                    f"<span foreground='#7C3AED'>{html.escape(str(waka_adv['reason']))}</span>"
+                )
         if has_wt and best_act[0] != 0 and wk.get("second_train_item"):
             t2_i = wk["second_train_item"]
             t2_raw = float(t2_i.get("route_ev", t2_i["score"]))
@@ -1249,44 +1334,73 @@ class HUDControllerBase:
         lines: list[str] = []
         top_ev = scored[0]["score"] if scored else 0.0
         show_sec = self._rec_enabled("secondary")
-        for i, item in enumerate(scored[: (2 if show_sec else 1)]):
-            name_esc = html.escape(item["name"])
-            tags = item.get("hud_tags") or []
-            if i == 0:
-                tag_html = self._format_hud_tag_spans(tags, muted=False)
-                lines.append(
-                    f"<span foreground='#E03A12' weight='bold'>★ {name_esc}</span> "
-                    f"<span foreground='#047857' weight='bold'>EV {item['score']:.0f}</span>"
-                    f"{tag_html}"
-                )
-            else:
-                diff = top_ev - item["score"]
-                if diff >= 35.0:
-                    tag_html = self._format_hud_tag_spans(tags, muted=True)
+        wd_out_active = bool(isinstance(weekday_outing_wk, dict) and weekday_outing_wk.get("is_weekday_outing"))
+        wd_out_act = (weekday_outing_wk.get("best_act") or (0, 0)) if wd_out_active else (0, 0)
+        wd_out_wins = bool(wd_out_active and wd_out_act[0] > 0)
+        if wd_out_wins:
+            out_c_top = html.escape(str(weekday_outing_wk.get("best_compact") or "野上额外出行"))
+            wd_net_top = float(weekday_outing_wk.get("net_best_ev", 0.0))
+            lines.append(
+                f"<span foreground='#7C3AED' weight='bold'>★ 🌴野上外出</span> "
+                f"<span foreground='#047857' weight='bold'>EV {wd_net_top:.0f}</span>  "
+                f"<span foreground='#101B33' weight='bold'>{out_c_top}</span>"
+            )
+            if show_sec and scored:
+                best_tr0 = scored[0]
+                diff_tr0 = max(0.0, wd_net_top - float(best_tr0["score"]))
+                name_tr0 = html.escape(best_tr0["name"])
+                tag_tr0 = self._format_hud_tag_spans(best_tr0.get("hud_tags") or [], muted=(diff_tr0 >= 35.0))
+                if diff_tr0 >= 35.0:
                     lines.append(
-                        f"<span foreground='#64748B'>◆ {name_esc}  -{diff:.0f} EV</span>{tag_html}"
+                        f"<span foreground='#64748B'>◆ 平日训练 {name_tr0}  -{diff_tr0:.0f} EV</span>{tag_tr0}"
                     )
                 else:
+                    lines.append(
+                        f"<span foreground='#B45309' weight='bold'>◆ 平日训练 {name_tr0}</span> "
+                        f"<span foreground='#526585'>-{diff_tr0:.0f} EV</span>{tag_tr0}"
+                    )
+        else:
+            for i, item in enumerate(scored[: (2 if show_sec else 1)]):
+                name_esc = html.escape(item["name"])
+                tags = item.get("hud_tags") or []
+                if i == 0:
                     tag_html = self._format_hud_tag_spans(tags, muted=False)
                     lines.append(
-                        f"<span foreground='#1B5BFF' weight='bold'>◆ {name_esc}</span> "
-                        f"<span foreground='#526585'>-{diff:.0f} EV</span>"
+                        f"<span foreground='#E03A12' weight='bold'>★ {name_esc}</span> "
+                        f"<span foreground='#047857' weight='bold'>EV {item['score']:.0f}</span>"
                         f"{tag_html}"
                     )
+                else:
+                    diff = top_ev - item["score"]
+                    if diff >= 35.0:
+                        tag_html = self._format_hud_tag_spans(tags, muted=True)
+                        lines.append(
+                            f"<span foreground='#64748B'>◆ {name_esc}  -{diff:.0f} EV</span>{tag_html}"
+                        )
+                    else:
+                        tag_html = self._format_hud_tag_spans(tags, muted=False)
+                        lines.append(
+                            f"<span foreground='#1B5BFF' weight='bold'>◆ {name_esc}</span> "
+                            f"<span foreground='#526585'>-{diff:.0f} EV</span>"
+                            f"{tag_html}"
+                        )
 
         if extra_tip and show_shop:
             tip_lines.append(f"<span foreground='#0369A1'>{html.escape(extra_tip)}</span>")
 
-        if isinstance(weekday_outing_wk, dict) and weekday_outing_wk.get("is_weekday_outing"):
-            wd_act = weekday_outing_wk.get("best_act") or (0, 0)
+        if wd_out_active:
             out_opt_wd = weekday_outing_wk.get("best_outing_opt")
             wd_best_net = float(weekday_outing_wk.get("net_best_ev", 0.0))
-            if wd_act[0] > 0:
+            ng_cmp = weekday_outing_wk.get("nogami_comparison") or {}
+            g_gap = int(ng_cmp.get("gold_gap_to_bench", 0) or 0)
+            g_bench = int(ng_cmp.get("gold_benchmark", 360) or 360)
+            bench_sfx = f"（距{g_bench}金基准差{g_gap}金）" if g_gap > 0 else f"（已达{g_bench}金满弹药）"
+            if wd_out_wins:
                 out_c_wd = html.escape(str(weekday_outing_wk.get("best_compact") or "野上额外出行"))
                 diff_vs_tr = max(0.0, wd_best_net - float(top_ev))
                 tip_lines.insert(
                     0,
-                    f"<span foreground='#7C3AED' weight='bold'>🌴 野上额外出行更优(+{diff_vs_tr:.0f} EV)：{out_c_wd}</span>",
+                    f"<span foreground='#7C3AED' weight='bold'>🌴 野上额外出行更优(+{diff_vs_tr:.0f} EV)：{out_c_wd}{html.escape(bench_sfx)}</span>",
                 )
             elif out_opt_wd:
                 out_c_wd = html.escape(str(out_opt_wd.get("compact") or "外出看扭蛋池"))
@@ -1294,7 +1408,7 @@ class HUDControllerBase:
                 diff_out_wd = max(0.0, float(top_ev) - out_net_wd)
                 tip_lines.insert(
                     0,
-                    f"<span foreground='#7C3AED'>🌴 野上可额外出行：-{diff_out_wd:.0f} EV · {out_c_wd}</span>",
+                    f"<span foreground='#7C3AED'>🌴 野上可额外出行：-{diff_out_wd:.0f} EV · {out_c_wd}{html.escape(bench_sfx)}</span>",
                 )
             w_sum_wd = str(weekday_outing_wk.get("gasha_weights_summary") or "")
             if w_sum_wd:
@@ -1319,7 +1433,13 @@ class HUDControllerBase:
         if exp_tip:
             tip_lines.append(exp_tip)
 
-        if scored:
+        if wd_out_wins:
+            out_mini = html.escape(str(weekday_outing_wk.get("best_compact") or "野上外出"))
+            mini = (
+                f"<span foreground='#7C3AED' weight='bold'>★{state['round']:02d}训·野上外出</span>  "
+                f"<span foreground='#047857' weight='bold'>{out_mini} (EV {float(weekday_outing_wk.get('net_best_ev', 0.0)):.0f})</span>"
+            )
+        elif scored:
             best = scored[0]
             mini = (
                 f"<span foreground='#1B5BFF' weight='bold'>★{state['round']:02d}训</span>  "

@@ -36,6 +36,7 @@ from coach_catalogs import (
     SafeOutputStream,
     get_effective_hud_config_file,
     get_effective_log_dir,
+    get_strategy_meta,
     is_hud_rec_enabled,
     load_event_db,
     load_hud_config,
@@ -43,6 +44,8 @@ from coach_catalogs import (
     load_ui_anchor_coords,
     normalize_focus_dict,
     normalize_skill_mode,
+    normalize_strategy_name,
+    resolve_strategy_name,
     save_event_db,
     save_hud_config,
 )
@@ -2656,7 +2659,7 @@ def split_trailing_partial_line(text: str, max_partial_len: int = 65536) -> tupl
     return text, ""
 
 
-def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
+def watch_live(strategy_name=None, auto_play=False, use_gui=True):
     if not IS_WINDOWS:
         try:
             faulthandler.enable(all_threads=True)
@@ -2687,9 +2690,20 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
 
         atexit.register(_cleanup_pid_file)
 
+    hud_cfg = load_hud_config()
+    if strategy_name is None or not str(strategy_name).strip():
+        strategy_name = normalize_strategy_name(hud_cfg.get("strategy_name"))
+    else:
+        resolved_arg = resolve_strategy_name(strategy_name)
+        strategy_name = resolved_arg or str(strategy_name).strip()
+        if resolved_arg and normalize_strategy_name(hud_cfg.get("strategy_name")) != resolved_arg:
+            hud_cfg["strategy_name"] = resolved_arg
+            try:
+                hud_cfg = save_hud_config(hud_cfg)
+            except Exception:
+                pass
     strategy = load_strategy(strategy_name)
     event_db = load_event_db()
-    hud_cfg = load_hud_config()
     hud_cfg_mtime = os.path.getmtime(get_effective_hud_config_file()) if os.path.exists(get_effective_hud_config_file()) else 0.0
 
     active_log_dir = get_effective_log_dir(interactive_on_missing=True)
@@ -2700,7 +2714,7 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
     latest_log = logs[-1]
     print(f"📡 实时军师 HUD 模式已启动！当前流派：【{strategy['name']}】")
     if strategy.get("experimental"):
-        print("⚠️ 提示：当前所选流派尚未经过实机充分测试（仅训练流经多轮实测验证），请谨慎试用；欢迎通过 GitHub Issue 或控制台反馈入口分享实测建议一起共建！")
+        print("🧪 提示：当前所选流派为实验版（持续实机校准中），欢迎抢先试用；如遇估价或提示异常，欢迎通过 GitHub Issue 或控制台反馈入口分享对局日志一起共建！")
     disabled_init = [k for k, *_ in HUD_RECOMMENDATION_SPECS if not is_hud_rec_enabled(hud_cfg, k)]
     if disabled_init:
         print(f"⚙️ 当前已关闭的 HUD 推荐：{', '.join(disabled_init)}（可用 hud on/off/cfg 随时切换）")
@@ -2850,6 +2864,44 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
     except Exception:
         roster_detail_auto_capture = None
 
+    gacha_chain_ocr_lock = threading.Lock()
+    pending_gacha_ocr_result: list[tuple[int, list[dict], dict]] = []
+    gacha_chain_auto_capture = None
+    try:
+        from gacha_visual_parser import (
+            GachaChainAutoCaptureController,
+            apply_visual_gacha_pool_to_state,
+        )
+
+        def _on_linux_gacha_chain_ocr_resolved(ev_seq: int, g_list: list[dict], meta: dict) -> None:
+            with gacha_chain_ocr_lock:
+                pending_gacha_ocr_result.clear()
+                pending_gacha_ocr_result.append((int(ev_seq), list(g_list), dict(meta or {})))
+
+        def _is_linux_gacha_chain_event_pending(ev_seq: int) -> bool:
+            return (
+                bool(state.get("gasha_is_continue"))
+                and bool(state.get("gasha_pool_stale"))
+                and not bool(state.get("gasha_spell_popup_open"))
+                and int(state.get("gasha_chain_event_seq", 0) or 0) == int(ev_seq)
+                and compute_active_hud_view_mode(state) == "weekend_gashapon"
+            )
+
+        def _get_linux_gacha_parse_ctx(_ev_seq: int):
+            return (
+                [dict(x) for x in (state.get("gashapon_list") or ()) if isinstance(x, dict)],
+                set(state.get("gasha_dirty_slots") or ()),
+            )
+
+        gacha_chain_auto_capture = GachaChainAutoCaptureController(
+            on_resolved=_on_linux_gacha_chain_ocr_resolved,
+            is_event_still_pending=_is_linux_gacha_chain_event_pending,
+            get_parse_context=_get_linux_gacha_parse_ctx,
+        )
+    except Exception:
+        gacha_chain_auto_capture = None
+        apply_visual_gacha_pool_to_state = None  # type: ignore
+
     def trigger_skill_choice_advice(force: bool = False):
         nonlocal last_rendered_skill_sig
         sk_list = state.get("cur_skill_choices") or []
@@ -2940,8 +2992,17 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
     last_train_cmds = last_init_cmds
 
     def recompute_current_scene_for_config(new_cfg: dict):
-        nonlocal hud_cfg, hud_cfg_mtime
+        nonlocal hud_cfg, hud_cfg_mtime, strategy, strategy_name
         hud_cfg = new_cfg
+        want_strat = normalize_strategy_name(hud_cfg.get("strategy_name"))
+        if want_strat != strategy_name:
+            try:
+                strategy = load_strategy(want_strat)
+                strategy_name = want_strat
+                if hud:
+                    hud.strategy = strategy
+            except Exception as strat_err:
+                print(f"⚠️ [流派热切换失败] {want_strat}: {strat_err}")
         if os.path.exists(get_effective_hud_config_file()):
             try:
                 hud_cfg_mtime = os.path.getmtime(get_effective_hud_config_file())
@@ -3177,7 +3238,10 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
                     fc_desc = f"🎯{STAT_NAMES.get(fc_now['stat'], fc_now['stat'])}特化(×{fc_now['bonus']:.2f})" if fc_now["stat"] else "纯评分模式"
                     sk_mode_desc = "⚔️实战优先" if _normalize_skill_mode(hud_cfg.get("skill_mode")) == "combat" else "🏆评分优先"
                     style_desc = "🏷️贴身角标" if bool(hud_cfg.get("diegetic_mode", True)) else "🃏紧凑卡片"
-                    print(f"\n⚙️ [HUD配置热更新] 样式: {style_desc} | 模式: {fc_desc} | 选技: {sk_mode_desc} | 已关闭推荐: {', '.join(disabled_k) if disabled_k else '无（全部开启）'}")
+                    strat_now_key = normalize_strategy_name(hud_cfg.get("strategy_name"))
+                    strat_now_meta = get_strategy_meta(strat_now_key)
+                    strat_desc = f"{'🧪' if strat_now_meta.get('experimental') else '🏀'}{strat_now_meta['short_label']}({strat_now_key})"
+                    print(f"\n⚙️ [HUD配置热更新] 流派: {strat_desc} | 样式: {style_desc} | 模式: {fc_desc} | 选技: {sk_mode_desc} | 已关闭推荐: {', '.join(disabled_k) if disabled_k else '无（全部开启）'}")
                     recompute_current_scene_for_config(hud_cfg)
 
             try:
@@ -3199,6 +3263,39 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
 
             ui_mode_dirty = False
 
+            # 消费按需连抽 3 卡视觉识别回调（主线程安全回填，绝不阻塞抓屏或日志监听）
+            ocr_payload = None
+            with gacha_chain_ocr_lock:
+                if pending_gacha_ocr_result:
+                    ocr_payload = pending_gacha_ocr_result.pop()
+            if ocr_payload is not None and apply_visual_gacha_pool_to_state is not None:
+                ev_seq_ocr, g_list_ocr, meta_ocr = ocr_payload
+                if apply_visual_gacha_pool_to_state(state, g_list_ocr, expected_event_seq=ev_seq_ocr):
+                    scored_for_ocr = (
+                        score_training_turn(state, last_train_cmds, strategy)
+                        if (state.get("round_type", 1) == 1 and last_train_cmds and len(last_train_cmds) == 6)
+                        else None
+                    )
+                    wk_ocr = evaluate_weekend_and_shop(
+                        state,
+                        strategy,
+                        weekday_train_scored=scored_for_ocr,
+                    )
+                    ms_ocr = float((meta_ocr or {}).get("elapsed_ms", 0.0) or 0.0)
+                    ocr_mode = str((meta_ocr or {}).get("mode") or "full")
+                    ocr_slots = list((meta_ocr or {}).get("ocr_slots") or [])
+                    if ocr_mode == "incremental" and ocr_slots:
+                        slot_desc = "/".join(f"#{s}" for s in ocr_slots)
+                        mode_tag = f"增量识别槽{slot_desc}"
+                    else:
+                        mode_tag = "视觉识别补全"
+                    title_ocr = f"👁️ 【扭蛋连抽第{wk_ocr.get('gasha_continue_step', 2)}颗 · {mode_tag} ({ms_ocr:.0f}ms)】"
+                    print_weekend_advice(state, wk_ocr, title_prefix=title_ocr)
+                    if hud:
+                        if scored_for_ocr and hasattr(hud, "_last_turn_scored"):
+                            hud._last_turn_scored = scored_for_ocr
+                        hud.render_weekend_advice(state, wk_ocr)
+
             new_lines, partial_line = read_complete_log_lines(f, partial_line)
             for line in new_lines:
                 if "[EDU_MODEL] 更新育成数据" in line:
@@ -3208,7 +3305,76 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
                     if len(buf) > 250000:
                         buf = ""
 
+                prev_gasha_chain_sig = (
+                    bool(state.get("gasha_is_continue")),
+                    int(state.get("gasha_select_cnt") or 0),
+                    bool(state.get("gasha_pool_stale")),
+                    bool(state.get("gasha_spell_popup_open")),
+                    int(state.get("gasha_chain_event_seq") or 0),
+                    int(state.get("gasha_refresh_cnt") or 0),
+                    bool(state.get("gasha_refreshed_in_session")),
+                )
+                prev_gasha_render_sig = (
+                    bool(state.get("gasha_is_continue")),
+                    int(state.get("gasha_select_cnt") or 0),
+                    bool(state.get("gasha_pool_stale")),
+                    int(state.get("gasha_refresh_cnt") or 0),
+                    bool(state.get("gasha_refreshed_in_session")),
+                )
                 ui_ev = update_ui_state_from_line(state, line, skill_state_buf)
+                cur_gasha_chain_sig = (
+                    bool(state.get("gasha_is_continue")),
+                    int(state.get("gasha_select_cnt") or 0),
+                    bool(state.get("gasha_pool_stale")),
+                    bool(state.get("gasha_spell_popup_open")),
+                    int(state.get("gasha_chain_event_seq") or 0),
+                    int(state.get("gasha_refresh_cnt") or 0),
+                    bool(state.get("gasha_refreshed_in_session")),
+                )
+                cur_gasha_render_sig = (
+                    bool(state.get("gasha_is_continue")),
+                    int(state.get("gasha_select_cnt") or 0),
+                    bool(state.get("gasha_pool_stale")),
+                    int(state.get("gasha_refresh_cnt") or 0),
+                    bool(state.get("gasha_refreshed_in_session")),
+                )
+                if gacha_chain_auto_capture is not None:
+                    if state.get("gasha_spell_popup_open"):
+                        gacha_chain_auto_capture.cancel_pending()
+                    elif (
+                        state.get("gasha_is_continue")
+                        and state.get("gasha_pool_stale")
+                        and int(state.get("gasha_chain_event_seq", 0) or 0) > 0
+                        and compute_active_hud_view_mode(state) == "weekend_gashapon"
+                    ):
+                        post_spell = bool(prev_gasha_chain_sig[3]) and not bool(cur_gasha_chain_sig[3])
+                        gacha_chain_auto_capture.trigger_for_event(
+                            int(state.get("gasha_chain_event_seq", 0) or 0),
+                            delay_sec=0.45 if post_spell else None,
+                        )
+                    elif cur_gasha_chain_sig != prev_gasha_chain_sig and not state.get("gasha_pool_stale"):
+                        gacha_chain_auto_capture.cancel_pending()
+                # 技能横幅开关仅控制 OCR 暂停/重启，不重复刷屏打印同一颗连抽的色阶指引
+                if cur_gasha_render_sig != prev_gasha_render_sig and (
+                    state.get("gasha_is_continue") or state.get("gasha_pool_stale")
+                ):
+                    scored_for_ch = (
+                        score_training_turn(state, last_train_cmds, strategy)
+                        if (state.get("round_type", 1) == 1 and last_train_cmds and len(last_train_cmds) == 6)
+                        else None
+                    )
+                    wk_ch = evaluate_weekend_and_shop(
+                        state,
+                        strategy,
+                        weekday_train_scored=scored_for_ch,
+                    )
+                    title_ch = f"🎰 【扭蛋连抽第{wk_ch.get('gasha_continue_step', 2)}颗 · 实时重算】"
+                    print_weekend_advice(state, wk_ch, title_prefix=title_ch)
+                    if hud:
+                        if scored_for_ch and hasattr(hud, "_last_turn_scored"):
+                            hud._last_turn_scored = scored_for_ch
+                        hud.render_weekend_advice(state, wk_ch)
+                        ui_mode_dirty = False
                 if rainbow_auto_capture is not None and ("[UIManager]" in line or "note." in line):
                     try:
                         rainbow_auto_capture.feed_log_line(line)
@@ -3382,6 +3548,7 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
                         and (
                             "team_building_list" in tok
                             or "edu_team_building_data" in tok
+                            or "pending_team_building_list" in tok
                             or "edu_mini_games_state_data" in tok
                             or ("edu_store_info" in tok and "items_data" in tok)
                             or ("train_cmds" in tok and "train_cmds = {}" not in tok and bool(state.get("gashapon_list")))
@@ -3392,6 +3559,7 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
                         and (
                             "team_building_list" in tok
                             or "edu_team_building_data" in tok
+                            or "pending_team_building_list" in tok
                             or "edu_mini_games_state_data" in tok
                             or "building_selection_list" in tok
                         )
@@ -3539,6 +3707,11 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
                     roster_detail_auto_capture.close()
                 except Exception:
                     pass
+            if gacha_chain_auto_capture is not None:
+                try:
+                    gacha_chain_auto_capture.close()
+                except Exception:
+                    pass
             hud.close_cleanly(quit_main_loop=False)
             try:
                 f.close()
@@ -3571,6 +3744,11 @@ def watch_live(strategy_name="training_flow", auto_play=False, use_gui=True):
             if roster_detail_auto_capture is not None:
                 try:
                     roster_detail_auto_capture.close()
+                except Exception:
+                    pass
+            if gacha_chain_auto_capture is not None:
+                try:
+                    gacha_chain_auto_capture.close()
                 except Exception:
                     pass
             try:

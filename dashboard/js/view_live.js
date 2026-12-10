@@ -196,9 +196,9 @@ function renderStrategyWarningHtml(edu) {
   const issueUrl = `https://github.com/${repo}/issues/new?title=${encodeURIComponent(`[建议] ${shortLabel}策略实测反馈`)}`;
   return `
     <div class="strategy-exp-banner" role="alert">
-      <div class="strategy-exp-title">⚠️ 实验性流派提醒：当前使用「${esc(shortLabel)}」（尚未实测）</div>
+      <div class="strategy-exp-title">🧪 实验版流派提醒：当前使用「${esc(shortLabel)}（实验版）」</div>
       <div class="strategy-exp-desc">
-        目前仅<strong>训练流</strong>经过多轮实机测试验证，其余流派与小游戏策略仍为早期实验版，请谨慎试用。欢迎通过
+        当前流派仍处于持续实机校准阶段，节奏与估价可能不如<strong>训练流</strong>稳定，欢迎抢先试用。欢迎通过
         <a href="${esc(issueUrl)}" target="_blank" rel="noopener noreferrer">GitHub Issue</a>
         或桌面控制台反馈入口分享实测思路、建议或对局日志，一起参与工具建设！
       </div>

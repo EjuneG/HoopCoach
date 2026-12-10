@@ -567,26 +567,28 @@ GASHAPON_CFG_NOTES = {
     7:   {"score": 63, "stat": 104, "gain": 30, "orig_price": 60,  "tag": "🔵体能增加(体能+30)", "short": "🔵体能+30"},
     8:   {"score": 62, "stat": 105, "gain": 30, "orig_price": 60,  "tag": "🔵运控增加(运控+30)", "short": "🔵运控+30"},
     9:   {"score": 64, "stat": 106, "gain": 30, "orig_price": 60,  "tag": "🔵意识增加(意识+30)", "short": "🔵意识+30"},
-    1:   {"score": 64, "stat": 0,   "gain": 35, "orig_price": 60,  "tag": "🔵多维属性小幅提升", "short": "🔵多维+35"},
-    2:   {"score": 70, "stat": 0,   "gain": 50, "orig_price": 80,  "tag": "🟣多维属性中幅提升", "short": "🟣多维+50"},
+    1:   {"score": 60, "stat": 0,   "gain": 24, "orig_price": 60,  "tag": "🔵全属性增加(主力全属性+4)", "short": "🔵全维+24"},
+    2:   {"score": 70, "stat": 0,   "gain": 42, "orig_price": 80,  "tag": "🟣全属性增加+(主力全属性+7)", "short": "🟣全维+42"},
     3:   {"score": 74, "stat": 0,   "gain": 60, "orig_price": 100, "tag": "✨全属性增加++(主力全属性+10+队友大涨)", "short": "✨全维+60"},
     25:  {"score": 68, "trammel_gain": 30, "trammel_rand_n": 1, "tag": "🔥器材熟练度(随机1件器材熟练度+30)", "short": "🔥随机1器材熟练+30"},
     26:  {"score": 76, "trammel_gain": 30, "trammel_rand_n": 2, "tag": "🔥器材熟练度+(随机2件器材熟练度+30)", "short": "🔥随机2器材熟练+30"},
     27:  {"score": 92, "trammel_all": 30, "tag": "🔥器材熟练度++(全器材熟练度+30)", "short": "🔥全器材熟练+30"},
-    109: {"score": 63, "stat": 0,   "gain": 32, "tag": "🔵基础属性扭蛋(60金)", "short": "🔵属性+32"},
-    110: {"score": 63, "stat": 0,   "gain": 32, "tag": "🔵基础属性扭蛋(60金)", "short": "🔵属性+32"},
-    111: {"score": 63, "stat": 0,   "gain": 32, "tag": "🔵基础属性扭蛋(60金)", "short": "🔵属性+32"},
-    112: {"score": 63, "stat": 0,   "gain": 32, "tag": "🔵基础属性扭蛋(60金)", "short": "🔵属性+32"},
-    # 带负面代价的特训/惩罚类扭蛋（1119~1124扣大量体力升训练等级；10151永久打工收益-60）
-    1119: {"score": 45, "foc_idx": 1, "foc_up": 1, "ps_gain": -45, "tag": "⚠️耗体特训(1号投射Lv+1但扣45~60体)", "short": "⚠️1号Lv+1(扣45体)"},
-    1120: {"score": 45, "foc_idx": 2, "foc_up": 1, "ps_gain": -40, "tag": "⚠️耗体特训(2号弹跳Lv+1但扣35~45体)", "short": "⚠️2号Lv+1(扣40体)"},
-    1121: {"score": 45, "foc_idx": 3, "foc_up": 1, "ps_gain": -40, "tag": "⚠️耗体特训(3号防守Lv+1但扣体)", "short": "⚠️3号Lv+1(扣40体)"},
-    1122: {"score": 45, "foc_idx": 4, "foc_up": 1, "ps_gain": -40, "tag": "⚠️耗体特训(4号体能Lv+1但扣体)", "short": "⚠️4号Lv+1(扣40体)"},
-    1123: {"score": 45, "foc_idx": 5, "foc_up": 1, "ps_gain": -40, "tag": "⚠️耗体特训(5号运控Lv+1但扣体)", "short": "⚠️5号Lv+1(扣40体)"},
-    1124: {"score": 45, "foc_idx": 6, "foc_up": 1, "ps_gain": -40, "tag": "⚠️耗体特训(6号意识Lv+1但扣体)", "short": "⚠️6号Lv+1(扣40体)"},
-    1125: {"score": 55, "stat": 0, "gain": 35, "tag": "🔵特训扭蛋(60金)", "short": "🔵特训+35"},
-    1126: {"score": 66, "stat": 0, "gain": 50, "tag": "🟣特训扭蛋(80金)", "short": "🟣特训+50"},
-    1127: {"score": 76, "stat": 0, "gain": 75, "tag": "✨双维特训扭蛋(100金)", "short": "✨双维+75"},
+    # 消耗所有精力专注系列（2026-12-11 日志 trans_id_list={112, 1112} + 实机截图实锤：原版108~112耗光全部精力换单维+48；增强款1108~1112【不需消耗所有精力】直接免耗体白嫖+48！）
+    108: {"score": 42, "stat": 101, "gain": 48, "drain_all_ps": True, "orig_price": 60, "tag": "⚠️投射专注(消耗所有精力·投射+48)", "short": "⚠️耗光体·投射+48"},
+    109: {"score": 42, "stat": 102, "gain": 48, "drain_all_ps": True, "orig_price": 60, "tag": "⚠️弹跳专注(消耗所有精力·弹跳+48)", "short": "⚠️耗光体·弹跳+48"},
+    110: {"score": 42, "stat": 103, "gain": 48, "drain_all_ps": True, "orig_price": 60, "tag": "⚠️防守专注(消耗所有精力·防守+48)", "short": "⚠️耗光体·防守+48"},
+    111: {"score": 42, "stat": 104, "gain": 48, "drain_all_ps": True, "orig_price": 60, "tag": "⚠️体能专注(消耗所有精力·体能+48)", "short": "⚠️耗光体·体能+48"},
+    112: {"score": 42, "stat": 105, "gain": 48, "drain_all_ps": True, "orig_price": 60, "tag": "⚠️运控专注(消耗所有精力·运控+48)", "short": "⚠️耗光体·运控+48"},
+    # 带负面代价的特训/惩罚类扭蛋（2026-12-11 实机截图实锤：1119~1124「精力转换-X」消耗所有精力换 X 训练等级+2，增强款 11190~11240 免耗体；1125~1127「推荐属性」定向加主力两项推荐属性；10151永久打工收益-60）
+    1119: {"score": 45, "foc_idx": 1, "foc_up": 2, "drain_all_ps": True, "orig_price": 60, "tag": "⚠️精力转换-投射(消耗所有精力·1号投射Lv+2)", "short": "⚠️耗光体·1号投射Lv+2"},
+    1120: {"score": 45, "foc_idx": 2, "foc_up": 2, "drain_all_ps": True, "orig_price": 60, "tag": "⚠️精力转换-弹跳(消耗所有精力·2号弹跳Lv+2)", "short": "⚠️耗光体·2号弹跳Lv+2"},
+    1121: {"score": 45, "foc_idx": 3, "foc_up": 2, "drain_all_ps": True, "orig_price": 60, "tag": "⚠️精力转换-防守(消耗所有精力·3号防守Lv+2)", "short": "⚠️耗光体·3号防守Lv+2"},
+    1122: {"score": 45, "foc_idx": 4, "foc_up": 2, "drain_all_ps": True, "orig_price": 60, "tag": "⚠️精力转换-体能(消耗所有精力·4号体能Lv+2)", "short": "⚠️耗光体·4号体能Lv+2"},
+    1123: {"score": 45, "foc_idx": 5, "foc_up": 2, "drain_all_ps": True, "orig_price": 60, "tag": "⚠️精力转换-运控(消耗所有精力·5号运控Lv+2)", "short": "⚠️耗光体·5号运控Lv+2"},
+    1124: {"score": 45, "foc_idx": 6, "foc_up": 2, "drain_all_ps": True, "orig_price": 60, "tag": "⚠️精力转换-意识(消耗所有精力·6号意识Lv+2)", "short": "⚠️耗光体·6号意识Lv+2"},
+    1125: {"score": 58, "stat": 0, "gain": 36, "rec_two_stats": True, "orig_price": 60, "tag": "🔵推荐属性(主力两项推荐属性各+18)", "short": "🔵双推各+18"},
+    1126: {"score": 68, "stat": 0, "gain": 52, "rec_two_stats": True, "orig_price": 80, "tag": "🟣推荐属性+(主力两项推荐属性各+26)", "short": "🟣双推各+26"},
+    1127: {"score": 76, "stat": 0, "gain": 72, "rec_two_stats": True, "orig_price": 100, "tag": "✨推荐属性++(主力两项推荐属性各+36)", "short": "✨双推各+36"},
     10143: {"score": 78, "stat": 106, "gain": 100, "lock_train_stat": 106, "lock_train_days": 7, "orig_price": 100, "tag": "⚡意识猛增(意识+100但接下来1周不再能从训练获得意识+队友大涨)", "short": "⚡意识+100(锁1周)"},
     10144: {"score": 78, "stat": 103, "gain": 100, "lock_train_stat": 103, "lock_train_days": 7, "orig_price": 100, "tag": "⚡防守猛增(防守+100但接下来1周不再能从训练获得防守+队友大涨)", "short": "⚡防守+100(锁1周)"},
     10151: {"score": 40, "instant_gold": 300, "tag": "💰预支300金+永久打工金币-60(state:447)", "short": "💰得300金(打工-60)"},
@@ -628,21 +630,21 @@ STRATEGY_CATALOG: dict[str, dict] = {
     "store_flow": {
         "key": "store_flow",
         "archetype": "store",
-        "label": "商店流（实验性 · 未实测）",
+        "label": "商店流（实验版）",
         "short_label": "商店流",
         "experimental": True,
     },
     "gacha_flow": {
         "key": "gacha_flow",
         "archetype": "gacha",
-        "label": "扭蛋流（实验性 · 未实测）",
+        "label": "扭蛋流（实验版）",
         "short_label": "扭蛋流",
         "experimental": True,
     },
     "minigame_flow": {
         "key": "minigame_flow",
         "archetype": "minigame",
-        "label": "小游戏流（实验性 · 未实测）",
+        "label": "小游戏流（实验版）",
         "short_label": "小游戏流",
         "experimental": True,
     },
@@ -651,6 +653,55 @@ STRATEGY_CATALOG: dict[str, dict] = {
 STRATEGY_OPTIONS: list[tuple[str, str]] = [
     (k, meta["label"]) for k, meta in STRATEGY_CATALOG.items()
 ]
+
+STRATEGY_CLI_ALIASES: dict[str, str] = {
+    "training_flow": "training_flow",
+    "training": "training_flow",
+    "train": "training_flow",
+    "default": "training_flow",
+    "训练": "training_flow",
+    "训练流": "training_flow",
+    "均衡": "training_flow",
+    "默认": "training_flow",
+    "store_flow": "store_flow",
+    "store": "store_flow",
+    "shop": "store_flow",
+    "商店": "store_flow",
+    "商店流": "store_flow",
+    "购物": "store_flow",
+    "gacha_flow": "gacha_flow",
+    "gacha": "gacha_flow",
+    "gasha": "gacha_flow",
+    "gashapon": "gacha_flow",
+    "capsule": "gacha_flow",
+    "扭蛋": "gacha_flow",
+    "扭蛋流": "gacha_flow",
+    "抽蛋": "gacha_flow",
+    "minigame_flow": "minigame_flow",
+    "minigame": "minigame_flow",
+    "mini": "minigame_flow",
+    "game": "minigame_flow",
+    "arcade": "minigame_flow",
+    "小游戏": "minigame_flow",
+    "小游戏流": "minigame_flow",
+    "街机": "minigame_flow",
+}
+
+
+def resolve_strategy_name(raw: Optional[str]) -> Optional[str]:
+    """将中英文流派别名解析为标准策略键；无法识别返回 None。"""
+    tok = str(raw or "").strip().lower()
+    if not tok:
+        return None
+    if tok in STRATEGY_CATALOG:
+        return tok
+    return STRATEGY_CLI_ALIASES.get(tok)
+
+
+def normalize_strategy_name(raw: Optional[str]) -> str:
+    """规范化策略名，确保一定回落至 STRATEGY_CATALOG 中的合法策略键。"""
+    resolved = resolve_strategy_name(raw)
+    return resolved if resolved in STRATEGY_CATALOG else "training_flow"
 
 
 def get_strategy_meta(strategy_or_name=None) -> dict:
@@ -1000,7 +1051,7 @@ def _normalize_hud_config_dict(raw: Optional[dict]) -> dict:
     if isinstance(raw.get("last_seen_changelog_version"), str):
         normalized["last_seen_changelog_version"] = raw["last_seen_changelog_version"].strip()
     if isinstance(raw.get("strategy_name"), str) and raw["strategy_name"].strip():
-        normalized["strategy_name"] = raw["strategy_name"].strip()
+        normalized["strategy_name"] = normalize_strategy_name(raw["strategy_name"])
     if "follow_game_focus" in raw:
         normalized["follow_game_focus"] = bool(raw["follow_game_focus"])
     if "minimize_to_tray" in raw:
@@ -1057,6 +1108,10 @@ def print_hud_config_summary(cfg: Optional[dict] = None, header_note: str = ""):
         print(header_note)
     is_diegetic = bool(cur.get("diegetic_mode", True))
     style_str = "🏷️ 贴身角标 (badge)" if is_diegetic else "🃏 紧凑卡片 (card)"
+    strat_key = normalize_strategy_name(cur.get("strategy_name"))
+    strat_meta = get_strategy_meta(strat_key)
+    strat_icon = "🧪" if strat_meta.get("experimental") else "🏀"
+    strat_str = f"{strat_icon} {strat_meta['label']} ({strat_key})"
     sk_mode = _normalize_skill_mode(cur.get("skill_mode"))
     skill_str = "⚔️ 实战优先 (combat)" if sk_mode == "combat" else "🏆 评分优先 (score)"
     fc = _normalize_focus_dict(cur.get("focus"))
@@ -1068,6 +1123,7 @@ def print_hud_config_summary(cfg: Optional[dict] = None, header_note: str = ""):
         focus_str = f"⚪ 关闭（纯评分 · 记忆: {last_nm}）"
 
     print(f"⚙️ 星奈 HUD 当前配置 ({get_effective_hud_config_file()})：")
+    print(f"  [g] 育成流派 ：{strat_str}")
     print(f"  [s] HUD 样式 ：{style_str}")
     print(f"  [m] 选技模式 ：{skill_str}")
     print(f"  [f] 专项特化 ：{focus_str}")
@@ -1077,11 +1133,51 @@ def print_hud_config_summary(cfg: Optional[dict] = None, header_note: str = ""):
         mark = "✅ 开" if enabled else "⛔ 关"
         print(f"  [{idx}] {mark}  {key:<10} [{label}]  — {desc}")
     print("\n💡 快捷切换（全部实时热生效，无需重启 HUD）：")
-    print("  hud set               进入交互式数字开关菜单（最省心，免记参数）")
-    print("  hud style [贴身|卡片]  一键切换贴身角标 / 紧凑卡片样式")
-    print("  hud skill [实战|评分]  一键切换实战优先 / 评分优先选技")
-    print("  hud focus [属性|off]   开启/关闭六维专项特化（如: hud focus 投射）")
-    print("  hud on/off <项...>     开关单项推荐（如: hud off 剧情 / hud on all）")
+    print("  hud set                        进入交互式数字开关菜单（最省心，免记参数）")
+    print("  hud flow [训练|商店|扭蛋|小游戏] 一键切换育成流派（不带参查看当前与可选列表）")
+    print("  hud style [贴身|卡片]           一键切换贴身角标 / 紧凑卡片样式")
+    print("  hud skill [实战|评分]           一键切换实战优先 / 评分优先选技")
+    print("  hud focus [属性|off]            开启/关闭六维专项特化（如: hud focus 投射）")
+    print("  hud on/off <项...>              开关单项推荐（如: hud off 剧情 / hud on all）")
+
+
+def apply_hud_strategy_cli_action(raw_args: Optional[list[str]] = None) -> int:
+    """处理 CLI 育成流派切换（训练 / 商店 / 扭蛋 / 小游戏），写入 hud_config.json 热生效。"""
+    cfg = load_hud_config()
+    cur_key = normalize_strategy_name(cfg.get("strategy_name"))
+    cur_meta = get_strategy_meta(cur_key)
+    args = [str(a).strip() for a in (raw_args or []) if str(a).strip()]
+    order = list(STRATEGY_CATALOG.keys())
+
+    if not args or args[0].lower() in ("show", "status", "ls", "list"):
+        icon = "🧪" if cur_meta.get("experimental") else "🏀"
+        print(f"🎯 当前育成流派：{icon} {cur_meta['label']} ({cur_key})")
+        print("   可选流派：")
+        for key, meta in STRATEGY_CATALOG.items():
+            mark = "👉" if key == cur_key else "  "
+            print(f"   {mark} {meta['short_label']:<4} ({key:<13}) — {meta['label']}")
+        print("💡 用法: hud flow 扭蛋 | hud flow 训练 | hud flow 商店 | hud flow 小游戏 | hud flow next")
+        return 0
+
+    tok0 = args[0].lower()
+    if tok0 in ("next", "toggle", "sw", "切换", "轮换"):
+        pos = order.index(cur_key) if cur_key in order else 0
+        next_key = order[(pos + 1) % len(order)]
+    else:
+        next_key = resolve_strategy_name(args[0])
+        if not next_key:
+            print(f"❌ 无法识别的育成流派: {args[0]}")
+            print("   可用流派: 训练(training_flow) / 商店(store_flow) / 扭蛋(gacha_flow) / 小游戏(minigame_flow)")
+            return 1
+
+    cfg["strategy_name"] = next_key
+    save_hud_config(cfg)
+    meta = get_strategy_meta(next_key)
+    icon = "🧪" if meta.get("experimental") else "🏀"
+    print(f"{icon} 育成流派已切为【{meta['label']}】({next_key})（后台 HUD 与作战室自动热生效，无需重启）。")
+    if meta.get("experimental"):
+        print("⚠️ 提示：该流派当前为实验性策略，如实机中发现估值或提示异常，欢迎记录回合与日志反馈一起打磨！")
+    return 0
 
 
 def apply_hud_style_cli_action(raw_args: Optional[list[str]] = None) -> int:
@@ -1159,12 +1255,17 @@ def run_hud_config_interactive_menu(input_fn: Optional[Callable[[str], str]] = N
         return 0
 
     reader = input_fn or input
+    strategy_cycle_order = list(STRATEGY_CATALOG.keys())
     focus_cycle_order = list(STAT_NAMES.keys())
     spec_keys = [spec[0] for spec in HUD_RECOMMENDATION_SPECS]
     spec_labels = {spec[0]: spec[1] for spec in HUD_RECOMMENDATION_SPECS}
     banner = ""
 
     def _render(cur_cfg: dict, note: str = "") -> None:
+        strat_key = normalize_strategy_name(cur_cfg.get("strategy_name"))
+        strat_meta = get_strategy_meta(strat_key)
+        strat_icon = "🧪" if strat_meta.get("experimental") else "🏀"
+        strat_now = f"{strat_icon} {strat_meta['label']}"
         is_diegetic = bool(cur_cfg.get("diegetic_mode", True))
         style_now = "🏷️ 贴身角标" if is_diegetic else "🃏 紧凑卡片"
         style_alt = "紧凑卡片" if is_diegetic else "贴身角标"
@@ -1182,6 +1283,7 @@ def run_hud_config_interactive_menu(input_fn: Optional[Callable[[str], str]] = N
         if note:
             print(f"  {note}")
             print("──────────────────────────────────────────────")
+        print(f"  [g] 育成流派 ：{strat_now}   (敲 g 轮换 / g 扭蛋 / g 训练)")
         print(f"  [s] HUD 样式 ：{style_now}   (↔ {style_alt})")
         print(f"  [m] 选技模式 ：{sk_now}   (↔ {sk_alt})")
         print(f"  [f] 专项特化 ：{fc_now}   (敲 f 轮换 / f 投射 / f 关)")
@@ -1190,7 +1292,7 @@ def run_hud_config_interactive_menu(input_fn: Optional[Callable[[str], str]] = N
             mark = "✅ 开" if is_hud_rec_enabled(cur_cfg, key) else "⛔ 关"
             print(f"  [{idx}] {mark}  {label:<6} ({key})")
         print("──────────────────────────────────────────────")
-        print("  输入编号或指令（支持组合，如 2 6 / s m / f 投射 / all / reset / 回车退出）")
+        print("  输入编号或指令（支持组合，如 g 扭蛋 / 2 6 / s m / f 投射 / all / reset / 回车退出）")
 
     while True:
         cfg = load_hud_config()
@@ -1233,6 +1335,21 @@ def run_hud_config_interactive_menu(input_fn: Optional[Callable[[str], str]] = N
                 for k in spec_keys:
                     cfg["recommendations"][k] = False
                 changes.append("推荐项全关")
+                i += 1
+                continue
+            if tl in ("g", "flow", "strategy", "流派", "育成流派"):
+                cur_sk_strat = normalize_strategy_name(cfg.get("strategy_name"))
+                next_tok = tokens[i + 1] if (i + 1) < len(tokens) else ""
+                resolved_strat = resolve_strategy_name(next_tok) if next_tok else None
+                if resolved_strat:
+                    cfg["strategy_name"] = resolved_strat
+                    changes.append(f"流派→{get_strategy_meta(resolved_strat)['short_label']}")
+                    i += 2
+                    continue
+                pos = strategy_cycle_order.index(cur_sk_strat) if cur_sk_strat in strategy_cycle_order else 0
+                next_strat = strategy_cycle_order[(pos + 1) % len(strategy_cycle_order)]
+                cfg["strategy_name"] = next_strat
+                changes.append(f"流派→{get_strategy_meta(next_strat)['short_label']}")
                 i += 1
                 continue
             if tl in ("s", "style", "样式"):
@@ -1308,7 +1425,7 @@ def run_hud_config_interactive_menu(input_fn: Optional[Callable[[str], str]] = N
             if errors:
                 banner += f"（忽略未知项: {', '.join(errors)}）"
         elif errors:
-            banner = f"⚠️ 未识别输入: {', '.join(errors)}（可敲 s / m / f / 1~{len(spec_keys)} / 回车退出）"
+            banner = f"⚠️ 未识别输入: {', '.join(errors)}（可敲 g / s / m / f / 1~{len(spec_keys)} / 回车退出）"
 
 
 def apply_hud_focus_cli_action(raw_args: Optional[list[str]] = None) -> int:
