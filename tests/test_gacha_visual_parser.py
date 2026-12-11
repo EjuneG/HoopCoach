@@ -69,7 +69,17 @@ class TestGachaCardTextMatcher(unittest.TestCase):
             (["熟练度暴涨+", "随机2件器材熟练度达到100", "100"], "gold", 100, 0, 100),
             (["推荐属性++", "主力两项推荐属性+36", "队友属性大幅提升", "100"], "gold", 1127, 0, 100),
             (["推荐属性+", "主力两项推荐属性+24", "队友属性中幅提升", "80"], "purple", 1126, 0, 80),
-            (["推荐属性", "主力两项推荐属性+18", "队友属性小幅提升", "60"], "blue", 1125, 0, 60),
+            (["推荐属性", "主力两项推荐属性+15", "队友属性小幅提升", "60"], "blue", 1125, 0, 60),
+            # Issue #23 官方图鉴真名与低清/折行/杂行/增强词条/必定成功压测
+            (["额外零用钱", "接下来每个周六开始前，获得40零用钱", "60"], "blue", 58, 0, 60),
+            (["增强款", "额外零用钱", "[增强] 额外获得40零用钱", "接下来每个周开始前，获得40零用钱", "60"], "blue", 1058, 1, 60),
+            (["增强款", "延迟满足+", "[增强] 额外获得全属性+5", "5天后，全队成员获得全", "性+20", "100"], "gold", 1098, 1, 100),
+            (["话8:10", "弹跳专注", "消花所有精力，训练主力", "获得弹跳+48", "60"], "blue", 109, 0, 60),
+            (["增强款", "意识猛增", "[增强] 额外获得30意识", "获得100意识，接下来的一周，不再能从训练中获得意识", "100"], "gold", 101430, 1, 100),
+            (["超增强款", "推荐属性++", "[超增强] 额外获得推荐属性+15", "主力两项推荐属性+36", "100"], "gold", 112700, 2, 100),
+            (["增强款", "超前消费", "[增强] 额外获得100零用钱", "立刻获得300零用钱，接下来打工收益-60", "100"], "gold", 101510, 1, 100),
+            (["全属性增加+", "主力全属性+6，队友属性中幅提升", "80"], "purple", 2, 0, 80),
+            (["必定成功", "接下来2天内，训练必定成功", "60"], "blue", 205, 0, 60),
         ]
         for lines, color, exp_cid, exp_tier, exp_price in cases:
             with self.subTest(title=lines[0]):
@@ -78,6 +88,27 @@ class TestGachaCardTextMatcher(unittest.TestCase):
                 self.assertEqual(res["cfg_id"], exp_cid)
                 self.assertEqual(res["upgrade_tier"], exp_tier)
                 self.assertEqual(res["price"], exp_price)
+
+        # 额外校验增强词条字段与 4/5 位 ID 档位透传
+        r_10151 = gvp.match_gacha_card_from_text(
+            ["增强款", "超前消费", "[增强] 额外获得100零用钱", "立刻获得300零用钱，接下来打工收益-60", "100"],
+            tier_color="gold",
+        )
+        self.assertEqual(r_10151["visual_override"]["extra_gold"], 100)
+        self.assertEqual(ev._resolve_gasha_upgrade_tier(r_10151["cfg_id"], r_10151["visual_override"]), (10151, 1))
+        r_full = gvp.match_gacha_card_from_text(
+            ["增强款", "精力恢复", "[增强] 额外恢复全部精力", "立刻恢复40精力，之后每天恢复10点，持续4天", "60"],
+            tier_color="blue",
+        )
+        self.assertTrue(r_full["visual_override"]["full_ps_heal"])
+        r_ss = gvp.match_gacha_card_from_text(["必定成功", "接下来2天内，训练必定成功", "60"], tier_color="blue")
+        st_hi = sm.make_initial_state()
+        st_hi["ps"] = 100
+        st_hi["exp_round"] = 6
+        ev_ss_hi, _, _ = ev.calc_gashapon_dynamic_ev(
+            r_ss["cfg_id"], 60, 0, st_hi, visual_override=r_ss["visual_override"]
+        )
+        self.assertLess(ev_ss_hi, 10.0)
 
     def test_no_double_count_when_cs_dispatch_precedes_sc_effect(self) -> None:
         """实机日志铁证回归：dispatch cs_select_team_building 早于 sc_team_building_effect 15 行时绝不双计成第 3 颗，且单抽 is_finish=true 绝不误解锁。"""

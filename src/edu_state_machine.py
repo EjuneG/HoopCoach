@@ -58,6 +58,26 @@ _RE_DOUMEKI_1 = re.compile(
     r"effect_cfg_id\s*=\s*(?:1013001|1013011)\b[^{}]*source_data\s*=\s*\{[^{}]*\bsource_id\s*=\s*1013\b",
     re.S,
 )
+# 扭蛋流核心全员（含陪练）开局效果块严格匹配：同一子项内 source_type=3 & source_id=<char_id>，
+# 解决实机 team_mate_map.talent_tbl 不下发 5 位心结 ID 导致 1★/2★ 技能（千圣/羽濑川/先斗/卧云/和歌/野上/春澄/近江/和泉）与 Lv1..7 核心天赋漏识的问题。
+# 仅针对扭蛋流角色白名单触发，严格保证训练流角色 0.000 零漂移。
+_GACHA_EFFECT_STAR_CIDS = frozenset({1003, 1004, 1008, 1021, 1025, 1027, 1029, 1032, 1033, 1036, 1037})
+_RE_CHAR_EFFECT_SRC3 = re.compile(
+    r"effect_cfg_id\s*=\s*(\d+)\b[^{}]*source_data\s*=\s*\{\s*source_id\s*=\s*(\d+)\s*,\s*source_type\s*=\s*3\s*\}",
+    re.S,
+)
+# characters.json 实锤的扭蛋流角色核心天赋 effect_cfg_id -> (char_id, core_talent_lv 1..7)
+_GACHA_CORE_EFFECT_TO_LV: dict[int, tuple[int, int]] = {
+    **{101700 + lv: (1003, lv) for lv in range(1, 8)},  # 近江 1003: 101701..101707
+    **{102102 + lv: (1004, lv) for lv in range(1, 8)},  # 和泉 1004: 102103..102109
+    **{103701 + lv: (1021, lv) for lv in range(1, 8)},  # 千圣 1021: 103702..103708
+    **{102300 + lv: (1025, lv) for lv in range(1, 8)},  # 春澄 1025: 102301..102307
+    **{102700 + lv: (1027, lv) for lv in range(1, 3)},  # 1027: 102701..102702
+    **{103200 + lv: (1029, lv) for lv in range(1, 8)},  # 羽濑川 1029: 103201..103207
+    **{100904 + lv: (1032, lv) for lv in range(1, 8)},  # 先斗 1032: 100905..100911
+    **{101800 + lv: (1033, lv) for lv in range(1, 8)},  # 卧云 1033: 101801..101807
+    **{103401 + lv: (1037, lv) for lv in range(1, 8)},  # 野上 1037: 103402..103408
+}
 _RE_TRAIN_WITH_TEAM = re.compile(r"\btrain_with_team_cnt\s*=\s*(\d+)")
 _RE_PROPERTY_TBL = re.compile(r"property_tbl\s*=\s*\{((?:\s*(?:\[\d+\]\s*=\s*)?\{[^}]*\},?)+)\s*\}", re.S)
 _RE_GROWTH_TBL = re.compile(r"property_growth_rate_tbl\s*=\s*\{((?:\s*(?:\[\d+\]\s*=\s*)?\{[^}]*\},?)+)\s*\}", re.S)
@@ -750,6 +770,26 @@ def update_state_from_token(state: dict, tok: str):
             tmap_1013[10132] = 1
         elif _RE_DOUMEKI_1.search(tok):
             state["char_talents"].setdefault(1013, {})[10131] = 1
+
+    # 实机同步识别扭蛋流全员 1★/2★ 心结 (<cid>001/<cid>011、 <cid>002/<cid>012/<cid>022) 与核心天赋 Lv1..7：
+    # 2026-12-11 12_10 实机日志 + Issue #27 实机日志交叉验证（source_type = 3 角色效果源精确绑定）。
+    if "effect_cfg_id" in tok and "source_type = 3" in tok:
+        for eff_m in _RE_CHAR_EFFECT_SRC3.finditer(tok):
+            ecid = int(eff_m.group(1))
+            src_cid = int(eff_m.group(2))
+            if src_cid not in _GACHA_EFFECT_STAR_CIDS:
+                continue
+            tmap_g = state["char_talents"].setdefault(src_cid, {})
+            if ecid in (src_cid * 1000 + 2, src_cid * 1000 + 12, src_cid * 1000 + 22):
+                tmap_g[src_cid * 10 + 1] = 1
+                tmap_g[src_cid * 10 + 2] = 1
+            elif ecid in (src_cid * 1000 + 1, src_cid * 1000 + 11):
+                tmap_g[src_cid * 10 + 1] = 1
+            else:
+                lv_pair = _GACHA_CORE_EFFECT_TO_LV.get(ecid)
+                if lv_pair is not None and lv_pair[0] == src_cid:
+                    core_tid = src_cid * 100 + 1
+                    tmap_g[core_tid] = max(int(tmap_g.get(core_tid, 0) or 0), lv_pair[1])
 
     if "train_with_team_cnt" in tok:
         twm = _RE_TRAIN_WITH_TEAM.search(tok)

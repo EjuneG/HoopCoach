@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Issue #23 专项回归测试：野上泷平日额外出行 + 扭蛋流连抽实时扫描与权重解析。"""
 
+import copy
 import os
 import sys
 import unittest
@@ -780,6 +781,213 @@ class TestIssue24To26GachaWakaNogamiAndShiragami(unittest.TestCase):
         self.assertEqual(wk_turns[0]["chosen_act"], (3, 6))
         g_pool = wk_turns[0]["state"]["gashapon_list"]
         self.assertTrue(any(ev.is_note_egg_cfg_id(int(g.get("cfg_id", 0) or 0)) for g in g_pool))
+
+    def test_gacha_effect_cfg_id_star_and_lv7_extraction(self) -> None:
+        """Issue #27 实机日志回归：从开局 source_type=3 效果表精准反推扭蛋队全员 1★/2★ 心结与 Lv1..Lv7 核心天赋。"""
+        st = sm.make_initial_state()
+        st["main_char_id"] = 1032
+        st["teammate_char_ids"] = [1029, 1037, 1021, 1036, 1032]
+        st["round_type"] = 2
+        st["weekend_day"] = 1
+        st["exp_round"] = 6
+        st["round"] = 5
+        st["ps"] = 100
+        st["gold"] = 360
+        tok = """[EDU_MODEL] 更新育成数据 {
+  edu_common_effect_list = {
+    { effect_cfg_id = 103708, is_set = true, source_data = {source_id = 1021,source_type = 3} },
+    { effect_cfg_id = 1021001, is_set = true, source_data = {source_id = 1021,source_type = 3} },
+    { effect_cfg_id = 1021002, is_set = true, source_data = {source_id = 1021,source_type = 3} },
+    { effect_cfg_id = 103207, is_set = true, source_data = {source_id = 1029,source_type = 3} },
+    { effect_cfg_id = 1029001, is_set = true, source_data = {source_id = 1029,source_type = 3} },
+    { effect_cfg_id = 1029002, is_set = true, source_data = {source_id = 1029,source_type = 3} },
+    { effect_cfg_id = 100911, is_set = true, source_data = {source_id = 1032,source_type = 3} },
+    { effect_cfg_id = 1032001, is_set = true, source_data = {source_id = 1032,source_type = 3} },
+    { effect_cfg_id = 1032002, is_set = true, source_data = {source_id = 1032,source_type = 3} },
+    { effect_cfg_id = 103407, is_set = true, source_data = {source_id = 1037,source_type = 3} },
+    { effect_cfg_id = 1036001, is_set = true, source_data = {source_id = 1036,source_type = 3} },
+    { effect_cfg_id = 1036002, is_set = true, source_data = {source_id = 1036,source_type = 3} }
+  }
+}"""
+        sm.update_state_from_token(st, tok)
+        ct = st["char_talents"]
+        self.assertEqual(ct[1021][102101], 7)
+        self.assertEqual(ct[1021][10212], 1)
+        self.assertEqual(ct[1029][102901], 7)
+        self.assertEqual(ct[1029][10292], 1)
+        self.assertEqual(ct[1032][103201], 7)
+        self.assertEqual(ct[1032][10322], 1)
+        self.assertEqual(ct[1037][103701], 6)
+        self.assertNotIn(10372, ct[1037])  # 0★野上绝不误判2★
+        self.assertEqual(ct[1036][10361], 1)
+        self.assertEqual(ct[1036][10362], 1)
+
+        prof = ev.calc_gacha_lineup_profile(st, self.gacha_strat)
+        # base_flat = 1 + 0.60(千圣Lv7) + 0.08(千圣2★) + 0.05(羽濑川2★) + 0.03(先斗2★) = 1.76
+        self.assertAlmostEqual(prof["base_flat"], 1.76, places=3)
+        self.assertAlmostEqual(prof["enh_extra_add"], 0.15, places=3)
+        # 先斗 Lv7 60% × 0.30 = 1.18
+        self.assertAlmostEqual(prof["sendo_crit_mult"], 1.18, places=3)
+        self.assertAlmostEqual(prof["enh_stat_mult"], round(1.91 * 1.18, 4), places=3)
+        # 羽濑川 2★ 6 连抽（首购后最多再买 5 颗）
+        self.assertEqual(len(prof["chain_probs"]), 5)
+        self.assertEqual(prof["chain_probs"][0], 1.0)
+        # 和歌 1★ 降价 + 2★ 金/彩必升级严格高于全池均值
+        self.assertTrue(prof["has_waka_s1"])
+        self.assertTrue(prof["has_waka_s2"])
+        self.assertLess(prof["avg_blind_cost"], 80.0)
+        self.assertGreater(prof["waka_gold_rainbow_mult"], prof["stat_mult"])
+
+    def test_10151_advance_gold_scales_with_gacha_lineup_and_upgrade_tier(self) -> None:
+        """Issue #27 核心校准：#10151 超前300零花钱在训练流保持300零漂移，在扭蛋队按角色倍率+增强档位放大至300~1000金并晋升T0高优。"""
+        st = sm.make_initial_state()
+        st["main_char_id"] = 1032
+        st["teammate_char_ids"] = [1029, 1037, 1021, 1036, 1032]
+        st["char_talents"] = {
+            1021: {102101: 7, 10212: 1},
+            1029: {102901: 7, 10292: 1},
+            1032: {103201: 7, 10322: 1},
+            1037: {103701: 6},
+        }
+        st["round_type"] = 2
+        st["weekend_day"] = 1
+        st["exp_round"] = 6
+        st["round"] = 5
+        st["ps"] = 100
+        st["gold"] = 150
+        st["props"] = {k: 450 for k in range(101, 107)}
+        st["prop_max"] = {k: 1800 for k in range(101, 107)}
+
+        # 1) 训练流普通 #10151 严守 300 金零漂移
+        self.assertEqual(ev.calc_gasha_instant_gold(10151, st, self.train_strat), 300)
+
+        # 2) 扭蛋流普通 #10151 与增强 #101510 精确享受角色倍率与增强增幅（落在 300~1000 金区间）
+        g_plain = ev.calc_gasha_instant_gold(10151, st, self.gacha_strat)
+        g_enh = ev.calc_gasha_instant_gold(101510, st, self.gacha_strat)
+        g_super = ev.calc_gasha_instant_gold(1015100, st, self.gacha_strat)
+        self.assertGreaterEqual(g_plain, 550)
+        self.assertLessEqual(g_plain, 1000)
+        self.assertGreater(g_enh, g_plain)
+        self.assertGreaterEqual(g_super, g_enh)
+        self.assertLessEqual(g_super, 1000)
+
+        # 2b) 带 2★ 和歌时同样严格满足 普通 <= 增强 <= 超增强 <= 1000，不出现倒挂
+        st_waka = copy.deepcopy(st)
+        st_waka["char_talents"][1036] = {10361: 1, 10362: 1}
+        gw0 = ev.calc_gasha_instant_gold(10151, st_waka, self.gacha_strat)
+        gw1 = ev.calc_gasha_instant_gold(101510, st_waka, self.gacha_strat)
+        gw2 = ev.calc_gasha_instant_gold(1015100, st_waka, self.gacha_strat)
+        self.assertGreaterEqual(gw1, gw0)
+        self.assertGreaterEqual(gw2, gw1)
+        self.assertLessEqual(gw2, 1000)
+
+        # 3) 周末三选一中，扭蛋队遇到 #10151 净 EV 显著胜过普通金蛋 #16
+        st["gashapon_list"] = [
+            {"idx": 1, "cfg_id": 10151, "price": 100, "mates": 0},
+            {"idx": 2, "cfg_id": 16, "price": 100, "mates": 0},
+            {"idx": 3, "cfg_id": 1, "price": 60, "mates": 0},
+        ]
+        wk = ev.evaluate_weekend_and_shop(st, self.gacha_strat)
+        by_cid = {g["cfg_id"]: g for g in wk["scored_gashapon"]}
+        self.assertEqual(by_cid[10151]["instant_gold"], g_plain)
+        self.assertGreater(by_cid[10151]["net_ev"], by_cid[16]["net_ev"] + 30.0)
+
+    def test_enhanced_non_stat_eggs_gacha_discounts_and_lock_overwrite(self) -> None:
+        """Issue #27 综合校准：增强熟练度/额外零用钱/延迟满足收益抬升、扭蛋流暴击/训练增强/小游戏折减、344 7天猛增顶掉永久锁训。"""
+        st = sm.make_initial_state()
+        st["main_char_id"] = 1032
+        st["teammate_char_ids"] = [1029, 1037, 1021, 1036, 1032]
+        st["round_type"] = 2
+        st["weekend_day"] = 1
+        st["exp_round"] = 6
+        st["round"] = 5
+        st["ps"] = 100
+        st["gold"] = 260
+        st["props"] = {k: 500 for k in range(101, 107)}
+        st["prop_max"] = {k: 1800 for k in range(101, 107)}
+        st["supactor_trammel"] = {11004: 30, 15006: 35, 16001: 40, 16002: 35, 21002: 30}
+
+        # 1) 额外零用钱 58 vs 增强 1058 (+40 -> +80)
+        ev_58, _, _ = ev.calc_gashapon_dynamic_ev(58, 60, 0, st, strategy=self.gacha_strat)
+        ev_1058, tag_1058, _ = ev.calc_gashapon_dynamic_ev(1058, 60, 0, st, strategy=self.gacha_strat)
+        self.assertGreater(ev_1058, ev_58 + 30.0)
+        self.assertIn("+80金", tag_1058)
+
+        # 2) 熟练度暴涨 99 vs 增强 1099 (1->2件) 及哨子推进估算
+        ev_99, _, _ = ev.calc_gashapon_dynamic_ev(99, 80, 0, st, strategy=self.gacha_strat)
+        ev_1099, tag_1099, _ = ev.calc_gashapon_dynamic_ev(1099, 80, 0, st, strategy=self.gacha_strat)
+        self.assertGreater(ev_1099, ev_99 + 10.0)
+        self.assertIn("拉满2件", tag_1099)
+        self.assertGreater(ev._estimate_gasha_whistle_gain(1099, st), ev._estimate_gasha_whistle_gain(99, st))
+
+        # 3) 延迟满足+ 98 vs 增强 1098
+        ev_98, _, _ = ev.calc_gashapon_dynamic_ev(98, 100, 0, st, strategy=self.gacha_strat)
+        ev_1098, _, _ = ev.calc_gashapon_dynamic_ev(1098, 100, 0, st, strategy=self.gacha_strat)
+        self.assertGreater(ev_1098, ev_98 + 20.0)
+
+        # 4) 扭蛋流下器材暴击(#30)、训练增强(#33)、小游戏强化(#96)显著低于训练流
+        for cid_chk, p_chk in ((30, 100), (33, 100), (96, 100)):
+            ev_tr, _, _ = ev.calc_gashapon_dynamic_ev(cid_chk, p_chk, 0, st, strategy=self.train_strat)
+            ev_gc, _, _ = ev.calc_gashapon_dynamic_ev(cid_chk, p_chk, 0, st, strategy=self.gacha_strat)
+            self.assertLess(ev_gc, ev_tr - 15.0, msg=f"cid={cid_chk}: gacha={ev_gc} vs train={ev_tr}")
+
+        # 5) state_id=344 永久锁训存在时，#10143 意识猛增(7天)覆盖永久锁获得正向解封收益，#104 不重复扣惩罚
+        st_lock = copy.deepcopy(st)
+        st_lock["exp_round"] = 13
+        st_lock["round"] = 10
+        ev_10143_clean, _, _ = ev.calc_gashapon_dynamic_ev(10143, 100, 0, st_lock, strategy=self.train_strat)
+        ev_104_clean, _, _ = ev.calc_gashapon_dynamic_ev(104, 100, 0, st_lock, strategy=self.train_strat)
+
+        st_lock["active_states"] = {344}
+        st_lock["state_rounds"] = {344: 999}
+        ev_10143_ow, tag_10143_ow, _ = ev.calc_gashapon_dynamic_ev(10143, 100, 0, st_lock, strategy=self.train_strat)
+        ev_104_dup, tag_104_dup, _ = ev.calc_gashapon_dynamic_ev(104, 100, 0, st_lock, strategy=self.train_strat)
+        self.assertIn("顶永久锁", tag_10143_ow)
+        self.assertGreater(ev_10143_ow, ev_10143_clean + 20.0)
+        self.assertIn("已锁无新增负", tag_104_dup)
+        self.assertGreater(ev_104_dup, ev_104_clean + 20.0)
+
+        # 6) 升级包在 Lv4 封顶防二次虚高：Lv1(升3级) > Lv4(封顶只升1级) > Lv5(0级)
+        st_lv1 = copy.deepcopy(st)
+        st_lv1["focus_levels"] = {k: 1 for k in range(1, 7)}
+        st_lv1["gashapon_list"] = [{"idx": 1, "cfg_id": 50, "price": 80, "mates": 0}]
+        st_lv4 = copy.deepcopy(st)
+        st_lv4["focus_levels"] = {1: 1, 2: 1, 3: 1, 4: 1, 5: 4, 6: 1}
+        st_lv4["gashapon_list"] = [{"idx": 1, "cfg_id": 50, "price": 80, "mates": 0}]
+        st_lv5 = copy.deepcopy(st)
+        st_lv5["focus_levels"] = {1: 1, 2: 1, 3: 1, 4: 1, 5: 5, 6: 1}
+        st_lv5["gashapon_list"] = [{"idx": 1, "cfg_id": 50, "price": 80, "mates": 0}]
+        wk_lv1 = ev.evaluate_weekend_and_shop(st_lv1, self.gacha_strat)
+        wk_lv4 = ev.evaluate_weekend_and_shop(st_lv4, self.gacha_strat)
+        wk_lv5 = ev.evaluate_weekend_and_shop(st_lv5, self.gacha_strat)
+        ev_lv1 = wk_lv1["scored_gashapon"][0]["ev"]
+        ev_lv4 = wk_lv4["scored_gashapon"][0]["ev"]
+        ev_lv5 = wk_lv5["scored_gashapon"][0]["ev"]
+        self.assertGreater(ev_lv1, ev_lv4 + 18.0)
+        self.assertGreater(ev_lv4, ev_lv5 + 5.0)
+        self.assertLess(ev_lv4 - ev_lv5, 25.0)
+
+        # 7) #98 延迟满足+ 属状态蛋(state_id=448)，高倍率扭蛋队下不吃千圣/先斗倍率虚高
+        st_s98 = copy.deepcopy(st)
+        st_s98["main_char_id"] = 1033
+        st_s98["teammate_char_ids"] = [1033, 1021, 1032, 1029, 1036]
+        st_s98["char_talents"] = {
+            1021: {102101: 7, 10212: 1},
+            1032: {103201: 7, 10322: 1},
+            1033: {103301: 7, 10332: 1},
+            1029: {102901: 7, 10292: 1},
+            1036: {10361: 1, 10362: 1},
+        }
+        st_s98["gashapon_list"] = [
+            {"idx": 1, "cfg_id": 98, "price": 100, "mates": 0},
+            {"idx": 2, "cfg_id": 113, "price": 120, "mates": 0},
+            {"idx": 3, "cfg_id": 10151, "price": 100, "mates": 0},
+        ]
+        wk_s98 = ev.evaluate_weekend_and_shop(st_s98, self.gacha_strat)
+        by_cid = {g["cfg_id"]: g for g in wk_s98["scored_gashapon"]}
+        self.assertLess(by_cid[98]["ev"], 160.0)
+        self.assertGreater(by_cid[113]["ev"], by_cid[98]["ev"] + 80.0)
+        self.assertGreater(by_cid[10151]["net_ev"], by_cid[98]["net_ev"] + 80.0)
 
 
 if __name__ == "__main__":

@@ -2057,6 +2057,12 @@ def _build_lineup_talent_readers(state: dict):
         raw = tm.get(tid, tm.get(str(tid), default))
         return max(1, min(5, int(raw or default)))
 
+    def _lv7(cid: int, default: int = 5) -> int:
+        tm = _tmap(cid)
+        tid = cid * 100 + 1
+        raw = tm.get(tid, tm.get(str(tid), default))
+        return max(1, min(7, int(raw or default)))
+
     def _has_hk(cid: int, hk_idx: int) -> bool:
         tm = _tmap(cid)
         tid = cid * 10 + hk_idx
@@ -2068,7 +2074,7 @@ def _build_lineup_talent_readers(state: dict):
         lv = _lv5(cid, 5)
         return {1: 0.70, 2: 0.75, 3: 0.80, 4: 0.85, 5: 0.90}.get(lv, 0.85)
 
-    return main_id, lineup_set, _lv5, _has_hk, _role_scale
+    return main_id, lineup_set, _lv5, _has_hk, _role_scale, _lv7
 
 
 def calc_store_lineup_mult(
@@ -2087,7 +2093,7 @@ def calc_store_lineup_mult(
     if arch_key != "store":
         return 1.0
 
-    _, lineup_set, _lv5, _has_hk, _role_scale = _build_lineup_talent_readers(state)
+    _, lineup_set, _lv5, _has_hk, _role_scale, _ = _build_lineup_talent_readers(state)
     tier = item_tier if item_tier in ("low", "mid", "high") else "mid"
     store_cids = lineup_set & {1006, 1038, 1045, 1011, 1023, 1010, 1026, 1040, 1019, 1016}
     if not store_cids:
@@ -2139,10 +2145,10 @@ def calc_store_lineup_mult(
 def normalize_gashapon_cfg_id(cid: int) -> tuple[int, int]:
     """
     将增强版 / 超增强版扭蛋 cfg_id 归一化为基础 ID 与升级档位 `(base_cid, upgrade_tier)`：
-    - 实机铁证（2026-12-10 Issue #26 + inheritance_rules.json）：
+    - 实机铁证（2026-12-10 Issue #26 + 2026-12-11 12_10 日志）：
       * 原始蛋：直接存在于 GASHAPON_CFG_NOTES（如 12/17/18/82/1119..1127/10143/10144/10151/20001..20022）-> tier=0
-      * 增强版：`1000 + base_id`（如 1018 = 增强防守+72、1082 = 增强笔记继承+30金）-> tier=1
-      * 超增强版：`11000 + base_id` 或 `10000 + base_id`（如 11017 = 超增强弹跳+72、11012 = 超增强防守+48）-> tier=2
+      * 增强版：`1000 + base_id`（如 1018 = 增强防守+72、1082 = 增强笔记继承+30金）或 4/5 位基础 ID 末尾补 0（如 11230 -> 1123, 101510 -> 10151）-> tier=1
+      * 超增强版：`11000 + base_id` 或 `10000 + base_id`（如 11017 = 超增强弹跳+72、11012 = 超增强防守+48），或 4/5 位基础 ID 末尾补 1/00（如 112300 / 101511）-> tier=2
     """
     cid_i = int(cid or 0)
     if cid_i in GASHAPON_CFG_NOTES:
@@ -2153,9 +2159,108 @@ def normalize_gashapon_cfg_id(cid: int) -> tuple[int, int]:
         return cid_i - 10000, 2
     if 1000 < cid_i < 2000 and (cid_i - 1000) in GASHAPON_CFG_NOTES:
         return cid_i - 1000, 1
+    if cid_i >= 100000 and cid_i % 100 == 0 and (cid_i // 100) in GASHAPON_CFG_NOTES:
+        return cid_i // 100, 2
+    if cid_i >= 100000 and cid_i % 10 == 1 and (cid_i // 10) in GASHAPON_CFG_NOTES:
+        return cid_i // 10, 2
     if cid_i >= 10000 and cid_i % 10 == 0 and (cid_i // 10) in GASHAPON_CFG_NOTES:
         return cid_i // 10, 1
     return cid_i, 0
+
+
+def _resolve_gasha_upgrade_tier(cid: int, visual_override: Optional[dict] = None) -> tuple[int, int]:
+    """统一归一化 (base_cid, upgrade_tier)，并兼容视觉 OCR 对 4/5 位 ID 显式透传的 `upgrade_tier`。"""
+    base_cid, upg_tier = normalize_gashapon_cfg_id(cid)
+    if isinstance(visual_override, dict) and visual_override.get("upgrade_tier"):
+        try:
+            ov_t = int(visual_override["upgrade_tier"])
+            if ov_t > upg_tier:
+                upg_tier = min(2, ov_t)
+        except Exception:
+            pass
+    return base_cid, upg_tier
+
+
+def calc_gasha_instant_gold(
+    cid: int,
+    state: dict,
+    strategy: Optional[dict] = None,
+    *,
+    gasha_profile: Optional[dict] = None,
+    visual_override: Optional[dict] = None,
+) -> int:
+    """
+    计算扭蛋即时落袋金币（#10151 预支 300 金、#1082/#11082 增强笔记蛋附带金币等）：
+    - 2026-12-11 实机铁证（12_10 日志 1082 增强笔记 +30 金实收 +60 金）+ Issue #27 实测（#10151 增幅后 300~1000 金）：
+      非状态类即时金币扭蛋完整吃增强/超增强增幅与扭蛋队角色倍率（千圣/先斗/羽濑川/卧云/和歌/野上额外出行）；
+    - 默认 training_flow 下普通 #10151 (upg_tier=0) 严格返回 300 金（0.000 零漂移）。
+    """
+    base_cid, upg_tier = _resolve_gasha_upgrade_tier(cid, visual_override)
+    arch_key, _, _ = _fast_strategy_archetype(strategy)
+    prof = (
+        gasha_profile
+        if isinstance(gasha_profile, dict)
+        else (calc_gacha_lineup_profile(state, strategy) if arch_key == "gacha" else None)
+    )
+    if base_cid == 82 and upg_tier >= 1:
+        base_note_gold = 50 if upg_tier >= 2 else 30
+        if arch_key == "gacha" and prof:
+            return int(round(base_note_gold * min(2.6, float(prof.get("enh_stat_mult", 1.0)))))
+        return base_note_gold
+
+    if base_cid == 10151:
+        extra_ocr_g = 0
+        if isinstance(visual_override, dict) and visual_override.get("extra_gold"):
+            try:
+                extra_ocr_g = max(0, min(600, int(visual_override["extra_gold"])))
+            except Exception:
+                extra_ocr_g = 0
+        if extra_ocr_g > 0:
+            raw_g = 300.0 + float(extra_ocr_g)
+        elif upg_tier >= 2:
+            raw_g = 465.0  # 300 * 1.55
+        elif upg_tier == 1:
+            raw_g = 375.0  # 300 * 1.25
+        else:
+            raw_g = 300.0
+
+        if arch_key == "gacha" and prof:
+            if upg_tier >= 2:
+                mult_g = float(prof.get("enh_stat_mult", 1.0))
+            elif upg_tier == 1:
+                enh_m = float(prof.get("enh_stat_mult", 1.0))
+                waka_step_s = float(prof.get("base_flat", 1.0)) * float(prof.get("sendo_crit_mult", 1.0))
+                if prof.get("has_waka_s2"):
+                    waka_res = 0.24 * waka_step_s
+                elif prof.get("has_waka"):
+                    waka_res = 0.12 * waka_step_s
+                else:
+                    waka_res = 0.0
+                mult_g = min(3.30, enh_m + waka_res)
+            else:
+                # #10151 原价 100 金属金蛋，2★ 和歌命定必升级走 waka_gold_rainbow_mult
+                mult_g = float(
+                    prof.get("waka_gold_rainbow_mult", prof.get("stat_mult", 1.0))
+                    if prof.get("has_waka_s2")
+                    else prof.get("stat_mult", 1.0)
+                )
+            plain_floor = (
+                300.0
+                * float(
+                    prof.get("waka_gold_rainbow_mult", prof.get("stat_mult", 1.0))
+                    if prof.get("has_waka_s2")
+                    else prof.get("stat_mult", 1.0)
+                )
+                if upg_tier >= 1
+                else 300.0
+            )
+            return min(1000, max(300, int(round(max(raw_g * mult_g, plain_floor)))))
+        if upg_tier >= 1:
+            return min(650, max(300, int(round(raw_g))))
+        return 300
+
+    g_meta = GASHAPON_CFG_NOTES.get(base_cid) or {}
+    return int(g_meta.get("instant_gold", 0) or 0)
 
 
 def _resolve_gasha_extra_ps_cap(
@@ -2250,11 +2355,15 @@ def is_shirakami_special_store_item(
 def calc_gacha_lineup_profile(state: dict, strategy: Optional[dict]) -> dict:
     """
     扭蛋流物理建模纯函数（默认 training_flow / 非扭蛋流恒返回中性元）：
-    - 单颗非状态扭蛋属性倍率 stat_mult（封顶 [1.0, 2.25]）：千圣 1021 / 先斗 1032 / 卧云 1033 / 和歌 1036(12/3真值) / 羽濑川 2★ / SR 2★ / 野上 1037 额外出行日；
-    - chain_stat_mult：连抽第 2~6 颗专用倍率（严格剔除野上「仅限首轮」+0.25 增强，防连抽虚高）；
-    - 连抽概率链 chain_probs：**1029 羽濑川 与 1025 春澄互斥取大，严禁叠加**；
-    - 单颗盲抽均价 avg_blind_cost：含 1003 近江 或 1036 和歌 1★ 时 65 金，否则 85 金；
-    - 满弹药零花钱基准 gold_benchmark：含羽濑川 360 金，含春澄 280 金，其余 240 金。
+    - 2026-12-11 全员 Lv1..Lv7 官方配表 (`characters.json`) + `12_10` / Issue #27 实机满额核销：
+      * 1021 千圣：Lv1..7 `{25/27/30/40/50/55/60}%` + 增强额外 `+15%` + 2★ `+8%`（陪练 100% 满额）；
+      * 1032 先斗：Lv1..7 `{40/43/44/45/50/55/60}%` 概率独立乘区 `×1.30` + 2★ `+3%`（陪练 100% 满额）；
+      * 1033 卧云：Lv1..7 `{25/27/30/40/50/53/55}%` 升增强版 + 2★ 增强额外 `+10%`（升级增量同乘先斗独立乘区）；
+      * 1036 和歌（文班，12/3 官方公告核销）：0★ 占星 50% 升 1~2 级 + W2/3/5 转运刷新；1★ 全蛋 -10 / 增强 -15；2★ 买金/彩必升级 & 刷新后首购必超增强；
+      * 1037 野上：周五出行 +15..25 金 & 首轮全增强；1★ 额外出行 +40%；2★ R9/16/30 额外出行 & 累计 +60%；
+      * 1029 羽濑川 / 1025 春澄：Lv1..7 精确连抽概率链（**两者互斥取大，严禁叠加**）+ 2★ 羽濑川 6 连抽&`+5%` / SR 2★ `+3%`；
+      * 1003 近江（Lv1..7 全蛋 -10..20 金）/ 1027（紫金 -5..7 金）/ 1036 和歌 1★ 精准折算盲抽均价 `avg_blind_cost`；
+      * 1008（未上线预留）：Lv1..7 `+30..40%` + 金彩 `+5%` + 2★ `+5%`。
     """
     arch_key, _, _ = _fast_strategy_archetype(strategy)
     if arch_key != "gacha":
@@ -2264,10 +2373,15 @@ def calc_gacha_lineup_profile(state: dict, strategy: Optional[dict]) -> dict:
             "normal_chain_stat_mult": 1.0,
             "stat_mult_no_upgrade_chance": 1.0,
             "enh_stat_mult": 1.0,
+            "waka_gold_rainbow_mult": 1.0,
+            "base_flat": 1.0,
+            "enh_extra_add": 0.0,
+            "sendo_crit_mult": 1.0,
             "chain_probs": [],
             "has_hasegawa": False,
             "has_harusumi": False,
             "has_waka": False,
+            "has_waka_s1": False,
             "has_waka_s2": False,
             "has_nogami": False,
             "has_nogami_s2": False,
@@ -2276,20 +2390,25 @@ def calc_gacha_lineup_profile(state: dict, strategy: Optional[dict]) -> dict:
             "is_nogami_extra_day": False,
         }
 
-    _, lineup_set, _lv5, _has_hk, _role_scale = _build_lineup_talent_readers(state)
+    _, lineup_set, _lv5, _has_hk, _role_scale, _lv7 = _build_lineup_talent_readers(state)
     exp_r = infer_exp_round(state)
     has_1037 = 1037 in lineup_set
     has_1037_s2 = has_1037 and _has_hk(1037, 2)
     has_1036 = 1036 in lineup_set
+    has_1036_s1 = has_1036 and _has_hk(1036, 1)
     has_1036_s2 = has_1036 and _has_hk(1036, 2)
     is_nogami_extra_day = bool(
         has_1037 and ((1 <= exp_r <= 42 and exp_r % 7 == 5) or (has_1037_s2 and exp_r in (9, 16, 30)))
     )
 
-    gacha_stat_cids = lineup_set & {1021, 1032, 1033, 1036, 1029, 1025, 1003, 1027, 1037}
+    gacha_stat_cids = lineup_set & {1021, 1032, 1033, 1036, 1029, 1025, 1003, 1027, 1037, 1008}
     nogami_first_only_add = 0.0
     nogami_extra_day_add = 0.0
     waka_upgrade_add = 0.0
+    waka_gold_rainbow_upg_add = 0.0
+    base_flat = 1.0
+    enh_extra_add = 0.0
+    sendo_crit_mult = 1.0
     if not gacha_stat_cids:
         w_cfg = (strategy or {}).get("weights") or {}
         stat_mult = float(w_cfg.get("gasha_stat_ev_mult_fallback", 1.40))
@@ -2297,77 +2416,108 @@ def calc_gacha_lineup_profile(state: dict, strategy: Optional[dict]) -> dict:
         normal_chain_stat_mult = stat_mult
         stat_mult_no_upg = stat_mult
         enh_stat_mult = stat_mult
+        waka_gold_rainbow_mult = stat_mult
     else:
-        # 2026-12-11 实机 6 次扭蛋结算零误差核销（12_10___23_10_24_r1）：
-        # 1) 千圣(1021)陪练核心+25%与增强+15%、羽濑川(1029)首次必连抽、先斗(1032)暴击均 100% 满额生效（不打 7 折）；
-        # 2) 先斗(1032) 40%~60% 概率 +30% 为独立乘区 ×1.30（实测 1.39×1.30=1.807、1.54×1.30=2.002）；
+        # 2026-12-11 实机 12_10 + Issue #27 双证核销：
+        # 1) 扭蛋流核心天赋与 2★ 心结（千圣/羽濑川/先斗/春澄/卧云/和歌/野上）陪练均 100% 满额生效；
+        # 2) 先斗(1032) 40%~60% 概率 +30% 为独立乘区 ×1.30；
         # 3) 千圣增强+15% 与卧云 2★ 增强+10% 拆入 enh_extra_add，已明牌增强蛋按 enh_stat_mult 精准计价，普通蛋不虚抬。
-        base_flat = 1.0
-        enh_extra_add = 0.0
-        sendo_crit_mult = 1.0
+        _CHISATO_LV = {1: 0.25, 2: 0.27, 3: 0.30, 4: 0.40, 5: 0.50, 6: 0.55, 7: 0.60}
+        _SENDO_LV = {1: 0.40, 2: 0.43, 3: 0.44, 4: 0.45, 5: 0.50, 6: 0.55, 7: 0.60}
+        _WOYUN_LV = {1: 0.25, 2: 0.27, 3: 0.30, 4: 0.40, 5: 0.50, 6: 0.53, 7: 0.55}
+        _C1008_LV = {1: 0.30, 2: 0.32, 3: 0.33, 4: 0.35, 5: 0.37, 6: 0.38, 7: 0.40}
+
         woyun_upg_add = 0.0
         if 1021 in lineup_set:
-            lv = _lv5(1021)
-            base_flat += (0.25 + 0.0875 * (lv - 1)) + (0.08 if _has_hk(1021, 2) else 0.0)
+            lv = _lv7(1021)
+            base_flat += _CHISATO_LV[lv] + (0.08 if _has_hk(1021, 2) else 0.0)
             enh_extra_add += 0.15
+        if 1008 in lineup_set:
+            lv = _lv7(1008)
+            base_flat += _C1008_LV[lv] + (0.05 if _has_hk(1008, 2) else 0.0)
         if 1032 in lineup_set:
-            lv = _lv5(1032)
-            p_1032 = min(1.0, 0.40 + 0.05 * (lv - 1))
+            lv = _lv7(1032)
+            p_1032 = _SENDO_LV[lv]
             sendo_crit_mult = 1.0 + p_1032 * 0.30
-        if 1033 in lineup_set:
-            lv = _lv5(1033)
-            if _has_hk(1033, 2):
-                enh_extra_add += 0.10
-            p_woyun = min(1.0, 0.25 + 0.075 * (lv - 1))
-            woyun_upg_add = p_woyun * (0.25 + enh_extra_add)
-        if has_1036:
-            # 按 docs/verified_mechanics.md 12/3 实机核销真值（禁止读取 characters.json 旧测试服商店占位文案）
-            waka_upgrade_add = (0.38 if has_1036_s2 else 0.25) * _role_scale(1036)
+        if 1033 in lineup_set and _has_hk(1033, 2):
+            enh_extra_add += 0.10
         if 1029 in lineup_set and _has_hk(1029, 2):
             base_flat += 0.05
         for sr_cid in (1003, 1025, 1027, 1032):
             if sr_cid in lineup_set and _has_hk(sr_cid, 2):
                 base_flat += 0.03
         if is_nogami_extra_day:
-            s_1037 = _role_scale(1037)
-            # 核心天赋「首轮扭蛋全部为增强版」仅限首轮（或服务端显式标注 is_special_team_building=True）；
-            # 1★(+40%)/2★(+60%) 额外出行属性加成覆盖整日连抽。
-            if int(state.get("gasha_select_cnt", 0) or 0) == 0 or bool(state.get("gasha_is_special")):
-                nogami_first_only_add = 0.25 * s_1037
+            # 1★(+40%)/2★(+60%) 额外出行属性加成覆盖整日连抽；首轮扭蛋全增强同步触发 enh_extra_add (千圣+15%/卧云2★+10%)
             if has_1037_s2:
-                nogami_extra_day_add = 0.60 * s_1037
+                nogami_extra_day_add = 0.60
             elif _has_hk(1037, 1):
-                nogami_extra_day_add = 0.40 * s_1037
+                nogami_extra_day_add = 0.40
             base_flat += nogami_extra_day_add
+            if int(state.get("gasha_select_cnt", 0) or 0) == 0 or bool(state.get("gasha_is_special")):
+                nogami_first_only_add = (0.25 * base_flat + enh_extra_add) * sendo_crit_mult
+
+        # 卧云(1033) 25%~55% 升增强版（增量约 +25% 面板 + 激活 enh_extra_add，且乘入先斗独立乘区）
+        if 1033 in lineup_set:
+            p_woyun = _WOYUN_LV[_lv7(1033)]
+            woyun_upg_add = p_woyun * (0.25 * base_flat + enh_extra_add) * sendo_crit_mult
+
+        # 和歌(1036) 占星升阶（12/3 实机核销真值，禁止读取 characters.json 旧测试服商店占位文案）：
+        # - 增强(+25%) / 超增强(+55%) 升 1~2 级均值约 +40% 面板 + 激活 enh_extra_add；
+        # - 0★/1★ 买任意蛋 50% 升 1~2 级（+W2/3/5 转运刷新兜底 ~+5%）；
+        # - 2★ 命定买金/彩蛋 100% 必升级 + 刷新首购必超增强（全池均值按 0.85× 折算，明牌普通金/彩蛋按 1.00× 走 waka_gold_rainbow_mult）！
+        if has_1036:
+            waka_step_gain = (0.40 * base_flat + enh_extra_add) * sendo_crit_mult
+            waka_upgrade_add = (0.85 * waka_step_gain) if has_1036_s2 else (0.50 * waka_step_gain + 0.05)
+            waka_gold_rainbow_upg_add = (
+                waka_step_gain
+                if has_1036_s2
+                else (0.50 * waka_step_gain + 0.05)
+            )
+            # 若同时带卧云与和歌，按独立概率合并防超 100% 双算
+            if 1033 in lineup_set and woyun_upg_add > 0.0:
+                p_w = _WOYUN_LV[_lv7(1033)]
+                p_k = 0.85 if has_1036_s2 else 0.50
+                p_union = 1.0 - (1.0 - p_w) * (1.0 - p_k)
+                scale_u = p_union / max(1e-6, p_w + p_k)
+                woyun_upg_add *= scale_u
+                waka_upgrade_add *= scale_u
+                if has_1036_s2:
+                    # 2★ 和歌买金/彩已 100% 必升，不再叠卧云重复升阶
+                    waka_gold_rainbow_upg_add = max(0.0, waka_gold_rainbow_upg_add - woyun_upg_add)
+
         base_mult = base_flat * sendo_crit_mult
         enh_stat_mult = (base_flat + enh_extra_add) * sendo_crit_mult
         stat_mult = base_mult + woyun_upg_add + waka_upgrade_add + nogami_first_only_add
+        waka_gold_rainbow_mult = base_mult + woyun_upg_add + waka_gold_rainbow_upg_add + nogami_first_only_add
         chain_stat_mult = base_mult + woyun_upg_add + waka_upgrade_add
         normal_chain_stat_mult = ((base_flat - nogami_extra_day_add) * sendo_crit_mult) + woyun_upg_add + waka_upgrade_add
         stat_mult_no_upg = base_mult
 
-    stat_mult = round(min(2.35, max(1.0, stat_mult)), 4)
-    chain_stat_mult = round(min(2.35, max(1.0, chain_stat_mult)), 4)
-    normal_chain_stat_mult = round(min(2.35, max(1.0, normal_chain_stat_mult)), 4)
-    stat_mult_no_upg = round(min(2.20, max(1.0, stat_mult_no_upg)), 4)
-    enh_stat_mult = round(min(2.35, max(1.0, enh_stat_mult)), 4)
+    # 放宽满配扭蛋队上限（如千圣Lv7 2★ + 先斗Lv7 2★ + 羽濑川2★ + 野上1★/2★ 额外出行日可达 ~2.9×），防高练队被 2.35 截断
+    stat_mult = round(min(3.10, max(1.0, stat_mult)), 4)
+    waka_gold_rainbow_mult = round(min(3.25, max(1.0, waka_gold_rainbow_mult)), 4)
+    chain_stat_mult = round(min(3.10, max(1.0, chain_stat_mult)), 4)
+    normal_chain_stat_mult = round(min(3.00, max(1.0, normal_chain_stat_mult)), 4)
+    stat_mult_no_upg = round(min(2.85, max(1.0, stat_mult_no_upg)), 4)
+    enh_stat_mult = round(min(3.15, max(1.0, enh_stat_mult)), 4)
 
-    # 连抽概率链：1029 羽濑川 与 1025 春澄严格互斥取大，绝不叠加（2026-12-11 实机 6/6 证实陪练羽濑川首次 100% 满额触发）
+    # 连抽概率链：1029 羽濑川 与 1025 春澄严格互斥取大，绝不叠加（按 characters.json 官方 Lv1..Lv7 阶梯）
+    _HASEGAWA_P2 = {1: 0.50, 2: 0.53, 3: 0.54, 4: 0.55, 5: 0.57, 6: 0.59, 7: 0.60}
+    _HARUSUMI_P = {1: 0.40, 2: 0.43, 3: 0.47, 4: 0.50, 5: 0.53, 6: 0.57, 7: 0.60}
     hasegawa_chain: list[float] = []
     if 1029 in lineup_set:
-        r_lv = (_lv5(1029) - 1) / 4.0
+        p2 = _HASEGAWA_P2[_lv7(1029)]
         p1 = 1.0
-        p2 = min(1.0, 0.50 + 0.10 * r_lv)
-        p3 = min(1.0, 0.45 + 0.10 * r_lv)
-        p4 = min(1.0, 0.35 + 0.10 * r_lv)
+        p3 = max(0.0, p2 - 0.05)
+        p4 = max(0.0, p2 - 0.15)
         hasegawa_chain = [p1, p1 * p2, p1 * p2 * p3, p1 * p2 * p3 * p4]
         if _has_hk(1029, 2):
-            p5 = min(1.0, 0.30 + 0.10 * r_lv)
+            p5 = max(0.30, p4 - 0.05)
             hasegawa_chain.append(hasegawa_chain[-1] * p5)
 
     harusumi_chain: list[float] = []
     if 1025 in lineup_set:
-        p_c = min(1.0, 0.40 + 0.05 * (_lv5(1025) - 1))
+        p_c = _HARUSUMI_P[_lv7(1025)]
         harusumi_chain = [p_c, p_c * p_c]
 
     if sum(hasegawa_chain) >= sum(harusumi_chain):
@@ -2375,20 +2525,33 @@ def calc_gacha_lineup_profile(state: dict, strategy: Optional[dict]) -> dict:
     else:
         chain_probs = [round(p, 4) for p in harusumi_chain]
 
-    has_gasha_disc_char = (1003 in lineup_set) or (has_1036 and _has_hk(1036, 1))
-    avg_blind_cost = 65.0 if has_gasha_disc_char else 85.0
+    # 精准折算单颗盲抽均价（1003 近江 Lv1..7 降 10..20 金、1036 和歌 1★ 降 10~15 金、1027 紫金降 5~7 金）
+    _OUMI_DISC = {1: 10.0, 2: 12.0, 3: 14.0, 4: 15.0, 5: 17.0, 6: 19.0, 7: 20.0}
+    disc_amt = 0.0
+    if 1003 in lineup_set:
+        disc_amt += _OUMI_DISC[_lv7(1003)]
+    if has_1036_s1:
+        disc_amt += 15.0 if has_1036_s2 else 12.5  # 全蛋 -10 + 增强款额外 -5（2★ 必升级覆盖率近全额）
+    if 1027 in lineup_set:
+        disc_amt += 3.5 if _lv7(1027) >= 2 else 2.5  # 紫/金占 ~55%
+    avg_blind_cost = round(max(45.0, 85.0 - disc_amt), 1)
     gold_benchmark = 360 if (1029 in lineup_set) else (280 if 1025 in lineup_set else 240)
 
     return {
         "stat_mult": stat_mult,
+        "waka_gold_rainbow_mult": waka_gold_rainbow_mult,
         "chain_stat_mult": chain_stat_mult,
         "normal_chain_stat_mult": normal_chain_stat_mult,
         "stat_mult_no_upgrade_chance": stat_mult_no_upg,
         "enh_stat_mult": enh_stat_mult,
+        "base_flat": round(base_flat, 4),
+        "enh_extra_add": round(enh_extra_add, 4),
+        "sendo_crit_mult": round(sendo_crit_mult, 4),
         "chain_probs": chain_probs,
         "has_hasegawa": 1029 in lineup_set,
         "has_harusumi": 1025 in lineup_set,
         "has_waka": has_1036,
+        "has_waka_s1": has_1036_s1,
         "has_waka_s2": has_1036_s2,
         "has_nogami": has_1037,
         "has_nogami_s2": has_1037_s2,
@@ -2417,7 +2580,7 @@ def calc_minigame_lineup_profile(state: dict, strategy: Optional[dict]) -> dict:
             "price_discount": 0,
         }
 
-    _, lineup_set, _lv5, _has_hk, _role_scale = _build_lineup_talent_readers(state)
+    _, lineup_set, _lv5, _has_hk, _role_scale, _ = _build_lineup_talent_readers(state)
     exp_r = infer_exp_round(state)
     week_no = min(7, (max(1, exp_r) - 1) // 7 + 1)
     next_week_trains = 0 if (week_no >= 7 or exp_r >= 48) else (2 if week_no == 6 else (5 if week_no == 3 else 4))
@@ -4527,6 +4690,27 @@ def _calc_early_flat_stat_scale(
     return 1.0
 
 
+def _iter_combinations(items: list, k: int) -> list[tuple]:
+    """零外部标准库依赖的轻量组合生成器（严守 rt1 热更壳不新增 itertools 依赖，n<=6 耗时 <0.02ms）。"""
+    n = len(items)
+    if k <= 0 or k > n:
+        return []
+    out: list[tuple] = []
+
+    def _dfs(start: int, path: list) -> None:
+        if len(path) == k:
+            out.append(tuple(path))
+            return
+        need = k - len(path)
+        for idx in range(start, n - need + 1):
+            path.append(items[idx])
+            _dfs(idx + 1, path)
+            path.pop()
+
+    _dfs(0, [])
+    return out
+
+
 def calc_gashapon_dynamic_ev(
     cid: int,
     price: int,
@@ -4556,7 +4740,9 @@ def calc_gashapon_dynamic_ev(
     note_stat = state.get("note_stat_sum", 0)
     note_cap = state.get("note_cap_sum", 0)
 
-    base_cid, upg_tier = normalize_gashapon_cfg_id(cid)
+    orig_cid = cid
+    base_cid, upg_tier = _resolve_gasha_upgrade_tier(cid, visual_override)
+    arch_key_gd, _, _ = _fast_strategy_archetype(strategy)
     # 2026-12-11 实机铁证（trans_id_list={112, 1112} / {1123, 11230}）：
     # 「消耗所有精力」系列（#108~112 X专注 / #1119~1124 精力转换-X）的增强款效果为「[增强] 不需消耗所有精力」——
     # 直接豁免耗光体力/扣体惩罚 (ps_gain=0)，原属性(+48)或训练等级(+2)维持原值不重复乘 upg_stat_mult！
@@ -4624,10 +4810,23 @@ def calc_gashapon_dynamic_ev(
     mate_w = get_teammate_stat_weight(state, strategy)
     cid = base_cid
 
-    if cid in (100, 99):
+    # 视觉 OCR 专属兜底：必定成功扭蛋（挂载 state_id=205，满体近 0 值，仅低体需强训时具避险价值）
+    if isinstance(visual_override, dict) and visual_override.get("sure_success_days"):
+        ss_days = max(1, min(5, int(visual_override.get("sure_success_days") or 2)))
+        if rem_turns <= 0 or week_no >= 7 or ps >= 75:
+            base_ev = round(3.0 + 2.0 * mate_w, 1)
+        elif ps >= 58:
+            base_ev = round(min(14.0, ss_days * 4.5) + 2.0 * mate_w, 1)
+        else:
+            base_ev = round(min(28.0, ss_days * 9.0) + 2.0 * mate_w, 1)
+    elif cid in (100, 99):
         # 熟练度暴涨+ (100: 随机2件未满器材直满100) / 熟练度暴涨 (99: 随机1件未满器材直满100)：
         # 2026-12-01 实机日志核验：不挂载任何全训主属性+2状态！
-        # 按未满卡池无放回精准抽样，并在 2 张并发拉满时精确遍历 C(k,2) 对称递增多满彩竞争计数
+        # 2026-12-11 Issue #27 实测补充：增强版额外多拉满 1 件（99->2件、100->3件，超增强再+1），
+        # 对任意 n_picks <= len(unmaxed_cards) 按 C(k, n_picks) 无放回精确遍历竞争递减。
+        base_picks = 2 if cid == 100 else 1
+        upg_extra_picks = 2 if upg_tier >= 2 else (1 if upg_tier == 1 else 0)
+        want_picks = base_picks + upg_extra_picks
         raw_map = trammel_map or state.get("supactor_card_trammel") or {}
         card_to_cfg = state.get("supactor_card_to_cfg", {})
         if raw_map:
@@ -4642,7 +4841,7 @@ def calc_gashapon_dynamic_ev(
                 short_tag = f"{short_tag}(⚠️已全满)"
                 base_ev = round(3.0 * mate_w, 1)
             else:
-                n_picks = min(2 if cid == 100 else 1, len(unmaxed_cards))
+                n_picks = min(want_picks, len(unmaxed_cards))
                 if n_picks == 1:
                     evs_1 = [
                         _eval_single_card_trammel_gain_ev(
@@ -4654,7 +4853,7 @@ def calc_gashapon_dynamic_ev(
                         for cfg_k, cur_v, eff_g in unmaxed_cards
                     ]
                     base_ev = round(sum(evs_1) / len(evs_1) + 3.0 * mate_w, 1)
-                else:
+                elif n_picks == 2:
                     pair_evs = []
                     k_un = len(unmaxed_cards)
                     for i_c in range(k_un):
@@ -4689,19 +4888,51 @@ def calc_gashapon_dynamic_ev(
                             )[0]
                             pair_evs.append(0.5 * (e1_a + e2_b + e2_a + e1_b))
                     base_ev = round(sum(pair_evs) / len(pair_evs) + 3.0 * mate_w, 1)
+                else:
+                    # n_picks >= 3（增强/超增强拉满 3~4 件）：精确遍历 C(k, n_picks) 组合，组合内按暴击优先+熟练降序递增竞争
+                    comb_evs = []
+                    for comb in _iter_combinations(unmaxed_cards, n_picks):
+                        ordered_c = sorted(
+                            comb,
+                            key=lambda x: (1 if int(x[0]) in NON_CRIT_EQUIPMENT_IDS else 0, -x[1]),
+                        )
+                        m_eff_c = maxed_crit_cnt
+                        c_sum = 0.0
+                        for ck, cv, cg in ordered_c:
+                            c_sum += _eval_single_card_trammel_gain_ev(
+                                ck, cv, cg, rem_turns, state, w_strat,
+                                already_maxed_crit_cnt=m_eff_c,
+                                whistle_70_ev=10.0, whistle_100_ev=14.0,
+                                strategy=g_strat,
+                            )[0]
+                            m_eff_c += _trammel_comp_increment(ck, cv, cg)
+                        comb_evs.append(c_sum)
+                    base_ev = round(sum(comb_evs) / len(comb_evs) + 3.0 * mate_w, 1)
+                if upg_extra_picks > 0:
+                    short_tag = f"{short_tag}(拉满{n_picks}件)"
         else:
-            # 无实时字典时按期权近似（假设典型中前期 cur_t=40，第 2 张按 +0.85 竞争递增）
-            approx_1 = calc_equip_trammel_option_ev(40, 60, rem_turns, w_strat, already_maxed_crit_cnt=0.0, fractional_step=True)["ev"]
-            if cid == 100:
-                approx_2 = calc_equip_trammel_option_ev(40, 60, rem_turns, w_strat, already_maxed_crit_cnt=0.85, fractional_step=True)["ev"]
-                base_ev = round((approx_1 + approx_2) * 0.85 + 3.0 * mate_w, 1)
-            else:
-                base_ev = round(approx_1 * 0.85 + 3.0 * mate_w, 1)
+            # 无实时字典时按期权近似（按 want_picks 递增竞争计数）
+            m_cur_99 = 0.0
+            ev_acc_99 = 0.0
+            for _ in range(min(5, want_picks)):
+                ev_acc_99 += calc_equip_trammel_option_ev(
+                    40, 60, rem_turns, w_strat, already_maxed_crit_cnt=m_cur_99, fractional_step=True
+                )["ev"]
+                m_cur_99 += 0.85
+            base_ev = round(ev_acc_99 * 0.85 + 3.0 * mate_w, 1)
     elif cid in (25, 26, 27):
         # 器材熟练度 (25,60金,随机1件+30) / 器材熟练度+ (26,80金,随机2件+30) / 器材熟练度++ (27,100金,全队+30)：
+        # 2026-12-11 Issue #27 实测补充：随机款增强后目标数 +1（25->2件、26->3件，超增强再+1），全队款增强后增幅提升 (+45/+60)；
         # 逐卡区分 NON_CRIT_EQUIPMENT_IDS 并与 calc_equip_trammel_option_ev 对齐，多卡并发精确计入竞争递减！
-        t_gain = int(g_meta.get("trammel_gain", g_meta.get("trammel_all", 30)))
-        rand_n = int(g_meta.get("trammel_rand_n", 0))
+        base_t_gain = int(g_meta.get("trammel_gain", g_meta.get("trammel_all", 30)))
+        base_rand_n = int(g_meta.get("trammel_rand_n", 0))
+        upg_extra_t = 2 if upg_tier >= 2 else (1 if upg_tier == 1 else 0)
+        if base_rand_n > 0:
+            t_gain = base_t_gain
+            rand_n = base_rand_n + upg_extra_t
+        else:
+            t_gain = base_t_gain + (30 if upg_tier >= 2 else (15 if upg_tier == 1 else 0))
+            rand_n = 0
         raw_map = trammel_map or state.get("supactor_card_trammel") or {}
         card_to_cfg = state.get("supactor_card_to_cfg", {})
         if raw_map:
@@ -4750,7 +4981,7 @@ def calc_gashapon_dynamic_ev(
                         for cfg_k, cur_v, eff_g in unmaxed_cards
                     ]
                     ev_rand = sum(evs_r1) / len(evs_r1)
-                else:
+                elif n_eff == 2:
                     pair_evs = []
                     k_un = len(unmaxed_cards)
                     for i_c in range(k_un):
@@ -4785,11 +5016,30 @@ def calc_gashapon_dynamic_ev(
                             )[0]
                             pair_evs.append(0.5 * (e1_a + e2_b + e2_a + e1_b))
                     ev_rand = sum(pair_evs) / len(pair_evs)
+                else:
+                    comb_evs_r = []
+                    for comb in _iter_combinations(unmaxed_cards, n_eff):
+                        ordered_r = sorted(
+                            comb,
+                            key=lambda x: (1 if int(x[0]) in NON_CRIT_EQUIPMENT_IDS else 0, -x[1]),
+                        )
+                        m_eff_r = maxed_crit_cnt
+                        c_sum_r = 0.0
+                        for ck, cv, cg in ordered_r:
+                            c_sum_r += _eval_single_card_trammel_gain_ev(
+                                ck, cv, cg, rem_turns, state, w_strat,
+                                already_maxed_crit_cnt=m_eff_r,
+                                whistle_70_ev=10.0, whistle_100_ev=12.0,
+                                strategy=g_strat,
+                            )[0]
+                            m_eff_r += _trammel_comp_increment(ck, cv, cg)
+                        comb_evs_r.append(c_sum_r)
+                    ev_rand = sum(comb_evs_r) / len(comb_evs_r)
                 base_ev = round(ev_rand + 3.0 * mate_w, 1)
                 w_sfx = f"·{whistle_tag}?" if whistle_tag else ""
                 short_tag = f"{short_tag}(期望+{exp_eff_g:.0f}熟{w_sfx})"
             else:
-                # #27 全队 +30：按当前熟练度降序推进，同步递增多满彩竞争计数 m_eff
+                # #27 全队 +30 (增强 +45/+60)：按当前熟练度降序推进，同步递增多满彩竞争计数 m_eff
                 ordered = sorted(
                     unmaxed_cards,
                     key=lambda x: (1 if int(x[0]) in NON_CRIT_EQUIPMENT_IDS else 0, -x[1]),
@@ -4814,7 +5064,7 @@ def calc_gashapon_dynamic_ev(
             if rand_n > 0:
                 m_cur = 0.0
                 ev_acc = 0.0
-                for _ in range(rand_n):
+                for _ in range(min(5, rand_n)):
                     ev_acc += calc_equip_trammel_option_ev(45, t_gain, rem_turns, w_strat, already_maxed_crit_cnt=m_cur, fractional_step=True)["ev"]
                     m_cur += 0.50
                 base_ev = round(ev_acc * 0.85 + 3.0 * mate_w, 1)
@@ -4868,6 +5118,8 @@ def calc_gashapon_dynamic_ev(
         daily_ps = int(g_meta.get("daily_ps", 20)) if g_meta else (10 if cid == 22 else (20 if cid == 23 else 30))
         extra_ps_cap = _resolve_gasha_extra_ps_cap(cid, upg_tier, visual_override)
         eff_cap = ps_cap + extra_ps_cap
+        if isinstance(visual_override, dict) and visual_override.get("full_ps_heal"):
+            instant_ps = max(instant_ps, max(0, eff_cap - ps))
         ps_gain = instant_ps
         sched_c = get_upcoming_schedule_context(state, strategy=strategy)
         ps_after_inst = min(eff_cap, ps + instant_ps)
@@ -4906,21 +5158,43 @@ def calc_gashapon_dynamic_ev(
             short_tag = f"{short_tag}(+{extra_ps_cap}上限)"
         base_ev = round(inst_ev + night1_ev + future_ev + cap_bonus_regen + 3.0 * mate_w, 1)
     elif cid == 10151:
-        # 100金预支300金（+300金写入金币状态转移，净+200金由 keep_gold_ev 差分精确体现）+ 器材指导书+(state:302) + 永久打工金币-60(state:447)：
-        # base_ev 仅计非金币净效应（指导书+ 收益减永久打工 -60 折现），彻底避免 650 金任务期因漏转移 +300 金而惨算 -83 EV
+        # 100金超前预支300金（增幅/扭蛋队倍率后实测可达 300~1000 金，由 calc_gasha_instant_gold 写入金币状态转移并经 keep_gold_ev 差分精确体现）
+        # + 器材指导书+(state:302) + 永久打工金币-60(state:447)：
+        # base_ev 仅计非金币净效应；扭蛋流下获大额预支后几乎不再依赖打工，work_pen 随真实入账金币动态衰减；
+        # 默认 training_flow 下普通 10151 (est_g==300) 与旧版 100% 保持 0.000 零漂移。
+        est_g_10151 = calc_gasha_instant_gold(orig_cid, state, strategy, visual_override=visual_override)
         if rem_turns <= 0 or week_no >= 7:
             base_ev = 0.0
         else:
             guide_ev = 22.0 if week_no <= 2 else (18.0 if week_no == 3 else (14.0 if week_no == 4 else (9.0 if week_no == 5 else 4.0)))
             work_pen = 47.0 if week_no <= 2 else (36.0 if week_no == 3 else (29.0 if week_no == 4 else (17.0 if week_no == 5 else 7.0)))
+            if arch_key_gd == "gacha":
+                guide_ev *= 0.55
+                work_pen *= max(0.20, 1.0 - max(0.0, float(est_g_10151 - 300)) / 500.0)
+            elif est_g_10151 > 300:
+                work_pen *= max(0.35, 1.0 - max(0.0, float(est_g_10151 - 300)) / 600.0)
             base_ev = round(guide_ev - work_pen + 2.0 * mate_w, 1)
-        short_tag = f"{short_tag}(净+200金)"
+        if est_g_10151 > 300:
+            short_tag = f"{short_tag}(约+{est_g_10151}金)"
+        else:
+            short_tag = f"{short_tag}(净+200金)"
     elif g_meta and "sat_gold" in g_meta:
-        # 周六零用钱补助 (58:+40金, 59:+80金, 60:+110金, state_id: 322/323/492)：
-        # 前2周买入可连续白嫖 4~5 个周六（共 320~550 金），是支撑中后期连抽高阶扭蛋与买商店神器的长期发动机！第5~6周后迅速贬值
+        # 额外零用钱 / 周六补助 (58:+40金, 59:+80金, 60:+110金, state_id: 322/323/492)：
+        # Issue #27 实测：增强版蓝 40+40 / 紫 80+30 / 金 110+20（超增强再升档），普通版保持 40/80/110 零漂移！
         sat_gold = int(g_meta["sat_gold"])
+        extra_sat = 0
+        if isinstance(visual_override, dict) and visual_override.get("extra_sat_gold"):
+            try:
+                extra_sat = max(0, min(120, int(visual_override["extra_sat_gold"])))
+            except Exception:
+                extra_sat = 0
+        elif upg_tier == 1:
+            extra_sat = {58: 40, 59: 30, 60: 20}.get(cid, 30)
+        elif upg_tier >= 2:
+            extra_sat = {58: 60, 59: 50, 60: 40}.get(cid, 50)
+        sat_gold += extra_sat
         rem_saturdays = max(0, 6 - week_no)
-        arch_key_sat, _, _ = _fast_strategy_archetype(strategy)
+        arch_key_sat = arch_key_gd
         if arch_key_sat == "training":
             eff_gold_unit = 0.42 if week_no <= 2 else (0.30 if week_no == 3 else (0.15 if week_no == 4 else 0.08))
         else:
@@ -4938,10 +5212,14 @@ def calc_gashapon_dynamic_ev(
                 eff_gold_unit = min(0.18, max(0.08, round(marg_sat * 0.28, 2)))
         early_engine_bonus = (12.0 if sat_gold >= 80 else 6.0) if week_no <= 2 else 0.0
         base_ev = round(rem_saturdays * sat_gold * eff_gold_unit + early_engine_bonus + 2.0 * mate_w, 1)
-        short_tag = f"{short_tag}(剩{rem_saturdays}周)"
+        if extra_sat > 0:
+            short_tag = f"{upg_pfx}💰每周六+{sat_gold}金(剩{rem_saturdays}周)"
+        else:
+            short_tag = f"{short_tag}(剩{rem_saturdays}周)"
     elif cid in (28, 29, 30):
         # 器材暴击(28,60金) / 器材暴击+(29,80金) / 器材暴击++(30,100金) [state_id: 310/311/312]：
-        # 统计满熟卡与平均熟练度时严格排除 NON_CRIT_EQUIPMENT_IDS（哨子/吱神不暴击），移除拍脑袋 high_roll 补贴
+        # 统计满熟卡与平均熟练度时严格排除 NON_CRIT_EQUIPMENT_IDS（哨子/吱神不暴击）；
+        # 扭蛋流四拖一低彩爆底座不依赖平训器材暴击，按 0.45 物理折算；增强/超增强同步提升增幅。
         raw_tmap = trammel_map or state.get("supactor_card_trammel") or {}
         card_to_cfg_crit = state.get("supactor_card_to_cfg", {})
         crit_vals = [
@@ -4960,17 +5238,23 @@ def calc_gashapon_dynamic_ev(
         else:
             crit_mult = 1.12 if rem_turns >= 14 else 1.0
         per_turn_crit_ev = 4.8 if cid == 30 else (3.4 if cid == 29 else 2.1)
+        if upg_tier >= 1:
+            per_turn_crit_ev *= (1.65 if upg_tier >= 2 else 1.35)
+        if arch_key_gd == "gacha":
+            per_turn_crit_ev *= 0.45
         base_ev = rem_turns * per_turn_crit_ev * crit_mult + 4.0 * mate_w
     elif cid in (31, 32, 33):
         # 训练增强(31,60金,+1基础主属性/训) / +(32,80金,+2) / ++(33,100金,+3) [state_id: 313/314/315]：
-        # 移除拍脑袋 high_roll_train_bonus 补贴，纯按剩余训练回合复利计价
-        stat_per_turn = 3 if cid == 33 else (2 if cid == 32 else 1)
-        base_ev = rem_turns * (stat_per_turn * 2.85) + 4.0 * mate_w
+        # Issue #27 实测：增强版主属性 +1（2/3/4），超增强 +2（3/4/5）；
+        # 扭蛋流低合训倍率且周五/周末少训，单点复利按 1.55 折算（训练流严格保持 2.85 零漂移）。
+        stat_per_turn = (3 if cid == 33 else (2 if cid == 32 else 1)) + (2 if upg_tier >= 2 else (1 if upg_tier == 1 else 0))
+        per_stat_mult = 1.55 if arch_key_gd == "gacha" else 2.85
+        base_ev = rem_turns * (stat_per_turn * per_stat_mult) + 4.0 * mate_w
     elif cid in (97, 98):
         # 延迟满足(97,80金: 5天后全队全属性+13 => 主角6维各+13原始) / 98(100金: 5天后全维各+20原始)
-        # 2026-12-02 统一终局边际口径：5 天后推演属性仅用于防触上限截断与剩余回合计算，不再因跨 1200 错误腰斩！
+        # 2026-12-02 统一终局边际口径；增强/超增强同步乘 upg_stat_mult！
         if rem_turns >= 4:
-            per_d = 13.0 if cid == 97 else 20.0
+            per_d = (13.0 if cid == 97 else 20.0) * upg_stat_mult
             stat_ev_97 = 0.0
             real_tot_97 = 0
             proj_delta = 65 if rem_turns >= 6 else 35
@@ -4991,10 +5275,10 @@ def calc_gashapon_dynamic_ev(
         else:
             base_ev = round(2.0 + 10.0 * mate_w, 1)  # 剩余不足4训时可能毕业前无法触发5天结算
     elif cid in (95, 96):
-        # 小游戏强化（后续每次小游戏+20/+30体能）：训练流保守估值零漂移；小游戏流按剩余小游戏次数与体能上限防溢出精确计价
-        arch_key_95, _, _ = _fast_strategy_archetype(strategy)
+        # 小游戏强化（后续每次小游戏+20/+30体能）：训练流保守估值零漂移；扭蛋流不打街机近 0 值；小游戏流按次数精确计价
+        arch_key_95 = arch_key_gd
         if arch_key_95 == "minigame" and rem_turns > 0 and week_no < 7:
-            per_mg = 20.0 if cid == 95 else 30.0
+            per_mg = (20.0 if cid == 95 else 30.0) * upg_stat_mult
             n_fut_mg = max(1.0, (7 - week_no) * 1.45 + (1.0 if wk_day == 1 else 0.0))
             mg_prof_95 = calc_minigame_lineup_profile(state, strategy)
             pct_mult_eff = max(1.0, float(mg_prof_95.get("pct_mult", 1.0)))
@@ -5009,6 +5293,8 @@ def calc_gashapon_dynamic_ev(
                 rem_trains=rem_turns,
             )
             base_ev = round(ev_9596 + 4.0 * mate_w, 1)
+        elif arch_key_95 == "gacha":
+            base_ev = round(4.0 * mate_w, 1)
         else:
             base_ev = (22.0 if cid == 95 else 32.0) * rem_ratio + 4.0 * mate_w
     elif g_meta and ("stat" in g_meta or "foc_idx" in g_meta):
@@ -5080,9 +5366,13 @@ def calc_gashapon_dynamic_ev(
             ps_delta_ev = calc_stamina_potential_delta(ps, max(0, ps + ps_gain), state, is_weekend=vps_is_weekend, strategy=strategy)
         if g_meta and g_meta.get("lock_train_stat"):
             # 104/105 (意识/防守暴涨+250 · 永久锁训 state:344/345) 与 10143/10144 (意识/防守猛增+100 · 锁训1周)
-            # 统一使用 calc_raw_cap_headroom 原始容量口径，并透传 g_strat 修复漏传 strategy 问题
+            # 2026-12-11 states.json × Issue #27 实锤：state_id=344/345 遵循 same_id_refresh_duration（同 ID 刷新持续时间），
+            # 因此已有永久锁训时再买 7 天猛增不仅无新增负面，反而直接把永久锁覆盖缩短为 7 天（净解封正收益）！
             lock_st = int(g_meta["lock_train_stat"])
             lock_days = int(g_meta.get("lock_train_days", 0) or 0)
+            lock_sid = 344 if lock_st == 106 else (345 if lock_st == 103 else 0)
+            act_st_lock = state.get("active_states") or set()
+            st_rounds_lock = state.get("state_rounds") or {}
             lock_cur = int(props.get(lock_st, 200))
             lock_max = int(prop_max.get(lock_st, 1600))
             lock_real_g = calc_real_stat_gain(lock_cur, lock_max, gain, apply_1200_discount=True)
@@ -5094,6 +5384,18 @@ def calc_gashapon_dynamic_ev(
                 {101: 1, 102: 2, 103: 3, 104: 4, 105: 5, 106: 6}.get(focus_st_l, 0), (0, 0)
             )[1]
             is_key_lock = (focus_st_l == lock_st) or (focus_sub_l == lock_st) or (lock_st in rec_stats_l)
+            lock_pen_scale = float(w_strat.get("lock_train_penalty_scale", 1.0))
+
+            def _calc_lock_loss(turns_cnt: int, is_perm: bool) -> float:
+                if turns_cnt <= 0:
+                    return 0.0
+                per_t = (11.5 if is_key_lock else 7.5) if is_perm else (10.5 if is_key_lock else 6.5)
+                base_l = min(
+                    raw_headroom_after * 0.55,
+                    turns_cnt * per_t * min(1.0, raw_headroom_after / 650.0),
+                )
+                return base_l * lock_pen_scale if lock_pen_scale != 1.0 else base_l
+
             if lock_days > 0:
                 eff_lock_turns = min(
                     rem_turns,
@@ -5103,29 +5405,58 @@ def calc_gashapon_dynamic_ev(
                         has_sat_train=has_doumeki_in_lineup(state),
                     ),
                 )
-                per_turn_lock = 10.5 if is_key_lock else 6.5
             else:
                 eff_lock_turns = rem_turns
-                per_turn_lock = 11.5 if is_key_lock else 7.5
-            lock_loss = min(
-                raw_headroom_after * 0.55,
-                eff_lock_turns * per_turn_lock * min(1.0, raw_headroom_after / 650.0),
-            )
-            lock_pen_scale = float(w_strat.get("lock_train_penalty_scale", 1.0))
-            if lock_pen_scale != 1.0:
-                lock_loss *= lock_pen_scale
+
+            unlock_ev = 0.0
+            overwrite_tag = ""
+            if lock_sid and lock_sid in act_st_lock:
+                cur_lock_r = int(st_rounds_lock.get(lock_sid, 999) or 999)
+                if cur_lock_r >= 50:
+                    # 身上已有永久锁训 (round_num>=50/999)
+                    if lock_days > 0:
+                        # 7 天猛增覆盖永久锁 -> 解封剩余回合获得正收益
+                        perm_l = _calc_lock_loss(rem_turns, True)
+                        wk_l = _calc_lock_loss(eff_lock_turns, False)
+                        unlock_ev = round(max(0.0, perm_l - wk_l), 1)
+                        lock_loss = 0.0
+                        overwrite_tag = f"🔓顶永久锁+{unlock_ev:.0f}" if unlock_ev >= 4.0 else "🔓顶永久锁"
+                    else:
+                        lock_loss = 0.0
+                        overwrite_tag = "已锁无新增负"
+                else:
+                    # 身上已有短锁：仅按增量锁定回合扣罚
+                    cur_locked_turns = min(
+                        rem_turns,
+                        count_training_days_in_window(
+                            exp_r + 1,
+                            max(0, cur_lock_r - 1),
+                            has_sat_train=has_doumeki_in_lineup(state),
+                        ),
+                    )
+                    if lock_days > 0:
+                        lock_loss = _calc_lock_loss(max(0, eff_lock_turns - cur_locked_turns), False)
+                    else:
+                        lock_loss = max(0.0, _calc_lock_loss(rem_turns, True) - _calc_lock_loss(cur_locked_turns, False))
+            else:
+                lock_loss = _calc_lock_loss(eff_lock_turns, lock_days <= 0)
+
             penalty_ev += lock_loss
+            stat_ev += unlock_ev
             st_nm_l = STAT_NAMES.get(lock_st, str(lock_st))
             gain_int = int(round(gain))
             lock_lbl = f"锁{max(1, lock_days // 7)}周" if lock_days > 0 else "锁训"
-            if lock_real_g <= 0:
-                short_tag = f"⚡{st_nm_l}+{gain_int}(⚠️已满+0)"
+            if lock_real_g <= 0 and unlock_ev <= 0.0:
+                short_tag = f"{upg_pfx}⚡{st_nm_l}+{gain_int}(⚠️已满+0)"
+            elif overwrite_tag:
+                real_part = f"实+{lock_real_g}·" if lock_real_g < gain_int else ""
+                short_tag = f"{upg_pfx}⚡{st_nm_l}+{gain_int}({real_part}{overwrite_tag})"
             elif eff_lock_turns <= 0 or lock_loss < 8.0:
                 real_part = f"实+{lock_real_g}·" if lock_real_g < gain_int else ""
-                short_tag = f"⚡{st_nm_l}+{gain_int}({real_part}无负)"
+                short_tag = f"{upg_pfx}⚡{st_nm_l}+{gain_int}({real_part}无负)"
             else:
                 real_part = f"实+{lock_real_g}·" if lock_real_g < gain_int else ""
-                short_tag = f"⚡{st_nm_l}+{gain_int}({real_part}{lock_lbl}-{lock_loss:.0f})"
+                short_tag = f"{upg_pfx}⚡{st_nm_l}+{gain_int}({real_part}{lock_lbl}-{lock_loss:.0f})"
 
         # 队友属性微调分 (2~4 EV) 按 get_teammate_stat_weight() 自动衰减：开荒新手保留，毕业冲分自动归 0
         is_gold_tier = orig_p >= 95 or cid in (3, 16, 17, 18, 19, 20, 21, 52, 53, 54, 55, 56, 57, 104, 105, 106, 1127, 10143, 10144)
@@ -6454,12 +6785,13 @@ def estimate_sunday_blind_train_dist(
 
 def _estimate_gasha_whistle_gain(cfg_id: int, state: dict) -> int:
     """
-    估算抽到熟练度类扭蛋 (25/26/27/99/100) 对哨子(11004)熟练度的期望推进量：
-    - #27 全队所有器材 +30：100% 确定推进 min(30, 100 - cur_w)；
-    - #99/#100 随机 1/2 件未满器材拉满 100：按未满卡池无放回命中概率折算（避免 #99 在多张未满卡时过度确定 +35）；
-    - #25/#26 随机 1/2 件未满器材 +30：同源按命中概率折算。
+    估算抽到熟练度类扭蛋 (25/26/27/99/100 及其增强/超增强款) 对哨子(11004)熟练度的期望推进量：
+    - #27 全队所有器材 +30（增强 +45 / 超增强 +60）：100% 确定推进 min(t_gain, 100 - cur_w)；
+    - #99/#100 随机 1/2 件未满器材拉满 100（增强 +1 件 / 超增强 +2 件）：按未满卡池无放回命中概率折算；
+    - #25/#26 随机 1/2 件未满器材 +30（增强 +1 件 / 超增强 +2 件）：同源按命中概率折算。
     """
-    if cfg_id not in (25, 26, 27, 99, 100):
+    base_id, upg_tier = normalize_gashapon_cfg_id(cfg_id)
+    if base_id not in (25, 26, 27, 99, 100):
         return 0
     raw_map = state.get("supactor_trammel") or state.get("supactor_card_trammel") or {}
     card_to_cfg = state.get("supactor_card_to_cfg") or {}
@@ -6480,13 +6812,15 @@ def _estimate_gasha_whistle_gain(cfg_id: int, state: dict) -> int:
         unmaxed_cnt = 5
 
     gap = max(0, 100 - cur_w)
-    if cfg_id == 27:
-        return min(30, gap)
-    if cfg_id in (99, 100):
-        k_pick = 2 if cfg_id == 100 else 1
+    extra_picks = 2 if upg_tier >= 2 else (1 if upg_tier == 1 else 0)
+    if base_id == 27:
+        t_gain = 30 + (30 if upg_tier >= 2 else (15 if upg_tier == 1 else 0))
+        return min(t_gain, gap)
+    if base_id in (99, 100):
+        k_pick = (2 if base_id == 100 else 1) + extra_picks
         p_hit = min(1.0, k_pick / max(1, unmaxed_cnt))
         return int(round(gap * p_hit))
-    k_pick = 2 if cfg_id == 26 else 1
+    k_pick = (2 if base_id == 26 else 1) + extra_picks
     p_hit = min(1.0, k_pick / max(1, unmaxed_cnt))
     return int(round(min(30, gap) * p_hit))
 
@@ -7763,7 +8097,7 @@ def evaluate_waka_divination_refresh(
       花钱转扭蛋的机会成本处于低位、刷新重 roll 池 + 2★ 超增强首购期望大幅拉高，果断建议占卜刷新；
     - 硬保护：当前池已有买得起的 #82/#1082/#11082 笔记继承彩蛋时严禁建议刷新。
     """
-    _, lineup_set, _, _has_hk, _ = _build_lineup_talent_readers(state)
+    _, lineup_set, _, _has_hk, _, _ = _build_lineup_talent_readers(state)
     if 1036 not in lineup_set:
         return None
     exp_r = infer_exp_round(state)
@@ -7924,7 +8258,7 @@ def evaluate_waka_divination_refresh(
 
 def _calc_nogami_weekday_gasha_mult(state: dict) -> float:
     """非扭蛋流（如训练流带野上）在野上平日额外出行日时，按野上自身天赋/星级计算单颗属性蛋倍率。"""
-    _, lineup_set, _, _has_hk, _role_scale = _build_lineup_talent_readers(state)
+    _, lineup_set, _, _has_hk, _role_scale, _ = _build_lineup_talent_readers(state)
     mult = 1.0
     if 1037 in lineup_set:
         s_1037 = _role_scale(1037)
@@ -7978,9 +8312,14 @@ def _build_weekend_action_candidates(state: dict, strategy: dict, ctx: dict, sho
 
     scored_gashapon = []
     refreshed_s2_waka = bool(state.get("gasha_refreshed_in_session")) and bool(gasha_profile.get("has_waka_s2"))
+    _GOLD_RAINBOW_BASE_IDS = {
+        3, 16, 17, 18, 19, 20, 21, 52, 53, 54, 55, 56, 57,
+        104, 105, 106, 113, 114, 115, 116, 117, 118, 1127, 10143, 10144,
+    }
     for g in gashapons:
         cid = g["cfg_id"]
-        base_cid, upg_tier = normalize_gashapon_cfg_id(cid)
+        vis_ovr = g.get("visual_override")
+        base_cid, upg_tier = _resolve_gasha_upgrade_tier(cid, vis_ovr)
         price = g["price"]
         total_mates = g["mates"]
         g_meta_c = GASHAPON_CFG_NOTES.get(base_cid) or {}
@@ -7990,43 +8329,93 @@ def _build_weekend_action_candidates(state: dict, strategy: dict, ctx: dict, sho
             total_mates,
             state,
             strategy=strategy,
-            visual_override=g.get("visual_override"),
+            visual_override=vis_ovr,
         )
-        g_cap_after = ps_cap + _resolve_gasha_extra_ps_cap(base_cid, upg_tier, g.get("visual_override"))
-        g_inst_gold = int(g_meta_c.get("instant_gold", 0) or 0)
-        if base_cid == 82 and upg_tier >= 1:
-            base_note_gold = 50 if upg_tier >= 2 else 30
-            if arch_key_cand == "gacha":
-                # 2026-12-11 实机铁证（1082 增强笔记蛋在扭蛋队结算实际入账 +60 金）：增强金币同步吃扭蛋队增强倍率
-                g_inst_gold += int(round(base_note_gold * min(2.0, float(gasha_profile.get("enh_stat_mult", 1.0)))))
-            else:
-                g_inst_gold += base_note_gold
+        g_cap_after = ps_cap + _resolve_gasha_extra_ps_cap(base_cid, upg_tier, vis_ovr)
+        g_inst_gold = calc_gasha_instant_gold(
+            cid,
+            state,
+            strategy,
+            gasha_profile=gasha_profile,
+            visual_override=vis_ovr,
+        )
         g_regen_bonus = int(round(int(g_meta_c.get("daily_ps", 0) or 0) * 1.5)) if (base_cid in (22, 23, 24) and next_week_trains > 0) else 0
         # calc_gashapon_dynamic_ev 内部已统一采用全引擎凹势函数 calc_stamina_potential_delta，
         # 彻底消除外层 0.90 反扣导致 #22~24 多扣 -22 EV 与 #1119~1124 扣体蛋漏转/截断翻正
         if next_week_trains == 0 and base_cid in (97, 98, 99, 100, 28, 29, 30, 31, 32, 33, 58, 59, 60, 95, 96, 10151):
             # 毕业前最后周末(R48)：5天后生效的延迟满足(97/98)、金币蛋与后续训练乘区类扭蛋仅剩当场队友加点价值
             g_ev = round(6.0 + total_mates * 11.0, 1)
+            if base_cid == 10151:
+                g_inst_gold = 0
         # 流派感知微调：#82 笔记彩蛋、纯体力势能蛋 (#107/#22~24，保护全引擎 ΔV_ps Telescoping 守恒)、
         # 周六补助蛋 (#58~60，严禁被商店流 0.85 误杀) 与 0~20 金特惠神蛋不乘流派倍率；
         # 扭蛋流非状态属性蛋切用物理建模倍率；若 cid 已是增强/超增强明牌 (upg_tier>=1)，去除重复的「升级概率」避免双计！
-        if base_cid not in (82, 107, 22, 23, 24, 58, 59, 60) and price > 20 and next_week_trains > 0 and g_ev > 0:
-            is_pure_state_egg = base_cid in (25, 26, 27, 28, 29, 30, 31, 32, 33, 95, 96, 99, 100, 10151)
+        is_sure_success_vis = bool(isinstance(vis_ovr, dict) and vis_ovr.get("sure_success_days"))
+        if (
+            not is_sure_success_vis
+            and base_cid not in (82, 107, 22, 23, 24, 58, 59, 60)
+            and price > 20
+            and next_week_trains > 0
+            and g_ev > 0
+        ):
+            is_pure_state_egg = base_cid in (25, 26, 27, 28, 29, 30, 31, 32, 33, 95, 96, 97, 98, 99, 100, 10151)
+            orig_p_c = int(g_meta_c.get("orig_price", price) or price)
+            is_gr_tier = (orig_p_c >= 95) or (base_cid in _GOLD_RAINBOW_BASE_IDS)
             if arch_key_cand == "gacha":
                 if not is_pure_state_egg:
                     if upg_tier >= 2:
                         # 已明牌超增强：使用精准增强倍率（含千圣+15%/卧云2★+10% × 先斗独立乘区），不重复叠随机升阶概率
                         eff_m_g = float(gasha_profile.get("enh_stat_mult", gasha_profile.get("stat_mult_no_upgrade_chance", 1.0)))
                     elif upg_tier == 1:
-                        # 已明牌增强：精准吃千圣+15%/卧云2★+10% × 先斗独立乘区，外加和歌升至超增强残差（2★刷新后必升超增强）
+                        # 已明牌增强：精准吃千圣+15%/卧云2★+10% × 先斗独立乘区，外加和歌升至超增强残差（2★刷新后/金彩必升超增强）
                         enh_m = float(gasha_profile.get("enh_stat_mult", gasha_profile.get("stat_mult_no_upgrade_chance", 1.0)))
-                        waka_res = 0.24 if refreshed_s2_waka else (0.18 if gasha_profile.get("has_waka_s2") else (0.12 if gasha_profile.get("has_waka") else 0.0))
-                        eff_m_g = min(2.40, enh_m + waka_res)
+                        waka_step_s = float(gasha_profile.get("base_flat", 1.0)) * float(gasha_profile.get("sendo_crit_mult", 1.0))
+                        if refreshed_s2_waka or (gasha_profile.get("has_waka_s2") and is_gr_tier):
+                            waka_res = 0.24 * waka_step_s
+                        elif gasha_profile.get("has_waka_s2"):
+                            waka_res = 0.16 * waka_step_s
+                        elif gasha_profile.get("has_waka"):
+                            waka_res = 0.12 * waka_step_s
+                        else:
+                            waka_res = 0.0
+                        eff_m_g = min(3.30, enh_m + waka_res)
                     else:
-                        eff_m_g = float(gasha_profile.get("stat_mult", 1.0))
+                        if gasha_profile.get("has_waka_s2") and is_gr_tier:
+                            # 2★ 和歌命定：买普通金/彩蛋 100% 必升阶（含激活千圣+15%/卧云2★+10%）
+                            eff_m_g = float(gasha_profile.get("waka_gold_rainbow_mult", gasha_profile.get("stat_mult", 1.0)))
+                        else:
+                            eff_m_g = float(gasha_profile.get("stat_mult", 1.0))
                         if refreshed_s2_waka:
-                            eff_m_g = min(2.45, eff_m_g + 0.22)
-                    g_ev = round(g_ev * eff_m_g, 1)
+                            enh_m_rf = float(gasha_profile.get("enh_stat_mult", eff_m_g))
+                            eff_m_g = min(3.35, max(eff_m_g, enh_m_rf * 1.25))
+                    # 升级包 (#40..57 / #1119..1124)：实机 12_10 实锤扭蛋倍率同步放大训练等级跳跃（Lv+2 在 1.54× 跳 Lv1->Lv4），
+                    # 但严格受 Lv5 封顶约束（同名已高/满级不再二次虚抬 fac_ev），属性部分正常乘 eff_m_g！
+                    foc_idx_c = int((vis_ovr or {}).get("foc_idx") or g_meta_c.get("foc_idx") or 0)
+                    foc_up_c = int((vis_ovr or {}).get("foc_up") or g_meta_c.get("foc_up") or 0)
+                    if foc_idx_c > 0 and foc_up_c > 0:
+                        eff_flvs = _resolve_effective_focus_levels(state)
+                        cur_lv_c = int(eff_flvs.get(foc_idx_c, 1))
+                        fac_plain = float(
+                            calc_shop_facility_book_p5_ev(
+                                0, state, strategy, lv_gain_override=foc_up_c, train_idx_override=foc_idx_c
+                            ).get("ev", 0.0)
+                        )
+                        lv_mult_eff = float(
+                            gasha_profile.get("enh_stat_mult", eff_m_g)
+                            if upg_tier >= 1
+                            else gasha_profile.get("stat_mult_no_upgrade_chance", eff_m_g)
+                        )
+                        boosted_lv_up = min(max(0, 5 - cur_lv_c), max(foc_up_c, int(math.floor(foc_up_c * lv_mult_eff))))
+                        fac_boost = float(
+                            calc_shop_facility_book_p5_ev(
+                                0, state, strategy, lv_gain_override=boosted_lv_up, train_idx_override=foc_idx_c
+                            ).get("ev", 0.0)
+                        ) if boosted_lv_up > 0 else 0.0
+                        non_fac_part = g_ev - fac_plain
+                        scaled_non_fac = (non_fac_part * eff_m_g) if non_fac_part > 0.0 else non_fac_part
+                        g_ev = round(scaled_non_fac + fac_boost, 1)
+                    else:
+                        g_ev = round(g_ev * eff_m_g, 1)
             elif ctx.get("is_weekday_outing"):
                 nogami_m = _calc_nogami_weekday_gasha_mult(state)
                 if not is_pure_state_egg and nogami_m > 1.0:
@@ -8951,12 +9340,12 @@ def _solve_weekend_dp_routes(
         )
         eff_cm = 1.0 + (c_mult - 1.0) * 0.85
         disc_f = 0.5 if gasha_disc_active else 1.0
-        has_disc_c = bool(float(gasha_profile.get("avg_blind_cost", 85.0)) <= 70.0)
+        char_disc_g = max(0, min(35, int(round(85.0 - float(gasha_profile.get("avg_blind_cost", 85.0))))))
         tier_defs = [
-            ("🌈彩蛋", max(30, int(round((110 if has_disc_c else 120) * disc_f))), round(102.0 * eff_cm, 1)),
-            ("✨金蛋", max(30, int(round((90 if has_disc_c else 100) * disc_f))), round(74.0 * eff_cm, 1)),
-            ("🟣紫蛋", max(25, int(round((70 if has_disc_c else 80) * disc_f))), round(52.0 * eff_cm, 1)),
-            ("🔵蓝蛋", max(20, int(round((50 if has_disc_c else 60) * disc_f))), round(34.0 * eff_cm, 1)),
+            ("🌈彩蛋", max(30, int(round((120 - char_disc_g) * disc_f))), round(102.0 * eff_cm, 1)),
+            ("✨金蛋", max(30, int(round((100 - char_disc_g) * disc_f))), round(74.0 * eff_cm, 1)),
+            ("🟣紫蛋", max(25, int(round((80 - char_disc_g) * disc_f))), round(52.0 * eff_cm, 1)),
+            ("🔵蓝蛋", max(20, int(round((60 - char_disc_g) * disc_f))), round(34.0 * eff_cm, 1)),
         ]
         best_tier_net = -999.0
         for t_lbl, t_p, t_ev in tier_defs:

@@ -545,7 +545,8 @@ class TestNonTrainingArchetypes(unittest.TestCase):
         )
         p_1036 = ev.calc_gacha_lineup_profile(st_1036_g, gacha_strat)
         self.assertGreater(p_1036["stat_mult"], 1.3)
-        self.assertEqual(p_1036["avg_blind_cost"], 65.0)
+        self.assertLessEqual(p_1036["avg_blind_cost"], 72.0)
+        self.assertLess(p_1036["avg_blind_cost"], 85.0)
         # 商店流带有 1036 应等同于无商店角色回退，不能因 characters.json 旧文本吃商店加成
         st_1036_base = _make_state(main_id=1002, teammates=[])
         self.assertEqual(

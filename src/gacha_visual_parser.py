@@ -302,13 +302,65 @@ def _compose_upgraded_cfg_id(base_id: int, upgrade_tier: int) -> int:
     if upgrade_tier <= 0:
         return int(base_id)
     if base_id >= 1000:
-        # 实机日志实锤（12_10）：4 位基础 ID（如 1119..1124）增强款为末尾补 0（1123 -> 11230）
-        if 1000 <= base_id < 10000 and upgrade_tier == 1:
-            return int(base_id) * 10
-        return int(base_id)
+        # 实机日志实锤（12_10）：4/5 位基础 ID（如 1119..1127 / 10143 / 10151）增强款为末尾补 0（1123 -> 11230），
+        # 超增强款统一末尾补 00（1127 -> 112700），与 ev_engine.normalize_gashapon_cfg_id() 100% 双向可逆！
+        if upgrade_tier >= 2:
+            return int(base_id) * 100
+        return int(base_id) * 10
     if upgrade_tier >= 2:
         return 11000 + int(base_id)
     return 1000 + int(base_id)
+
+
+_STRONG_TITLE_TOKENS: tuple[str, ...] = (
+    "额外零用钱",
+    "笔记继承",
+    "延迟满足",
+    "蓄势待发",
+    "球员位置",
+    "熟练度暴涨",
+    "器材熟练度",
+    "器材暴击",
+    "训练增强",
+    "训练加成",
+    "精力恢复",
+    "推荐属性",
+    "小游戏强化",
+    "精力转换",
+    "必定成功",
+    "全属性增加",
+    "升级包",
+    "专注",
+    "暴涨",
+    "猛增",
+    "增加",
+)
+
+
+def _split_title_and_body(content_lines: list[str]) -> tuple[str, str]:
+    """
+    从清洗后的文本行中稳健分离标题行与正文：
+    - 抵御卡片顶部残影/角标/纯数字噪点把真实标题顶到第 2 行的问题（如低清压测实锤 `['话8:10', '弹跳专注', ...]`）。
+    """
+    if not content_lines:
+        return "", ""
+    if len(content_lines) == 1:
+        return content_lines[0], ""
+    ln0 = content_lines[0].strip()
+    ln1 = content_lines[1].strip()
+    c0 = _RE_CLEAN_SPACE.sub("", ln0)
+    c1 = _RE_CLEAN_SPACE.sub("", ln1)
+    ln0_has_zh = any("\u4e00" <= ch <= "\u9fff" for ch in c0)
+    ln0_looks_garbage = (
+        (not ln0_has_zh)
+        or (":" in ln0 or "：" in ln0)
+        or (len(c0) <= 2 and not any(k in c0 for k in ("专注", "暴涨", "猛增")))
+    )
+    ln1_is_strong_title = len(c1) <= 10 and any(tok in c1 for tok in _STRONG_TITLE_TOKENS)
+    ln0_is_strong_title = len(c0) <= 10 and any(tok in c0 for tok in _STRONG_TITLE_TOKENS)
+    if ln0_looks_garbage and ln1_is_strong_title and not ln0_is_strong_title:
+        return ln1, " ".join(content_lines[2:])
+    return ln0, " ".join(content_lines[1:])
 
 
 def match_gacha_card_from_text(
@@ -337,8 +389,7 @@ def match_gacha_card_from_text(
     if price_override is not None:
         price = int(price_override)
 
-    title = content_lines[0] if content_lines else ""
-    body = " ".join(content_lines[1:]) if len(content_lines) > 1 else ""
+    title, body = _split_title_and_body(content_lines)
     full_txt = f"{title} {body}".strip()
     compact_title = _RE_CLEAN_SPACE.sub("", title)
     compact_full = _RE_CLEAN_SPACE.sub("", full_txt)
@@ -363,11 +414,10 @@ def match_gacha_card_from_text(
     # ── 2.5 最高优先级拦截：消耗所有精力系列（精力转换-X #1119~1124 / X专注 #108~112），绝不可被下方普通升级包抢走！ ──
     # 2026-12-11 实机铁证（trans_id_list={112, 1112}）：增强款词条为「[增强] 不需消耗所有精力」，直接豁免耗光精力副作用！
     elif (
-        ("消耗所有精力" in compact_full)
-        or ("消耗全部精力" in compact_full)
+        any(k in compact_full for k in ("消耗所有精力", "消耗全部精力", "所有精力", "全部精力"))
         or ("精力转换" in compact_title)
         or ("专注" in compact_title)
-    ):
+    ) and ("恢复" not in compact_title):
         dim = _extract_stat_dim(title) or _extract_stat_dim(body)
         if dim is not None:
             d_off, st_id = dim
@@ -481,30 +531,60 @@ def match_gacha_card_from_text(
     elif ("精力上限" in compact_full or "体力上限" in compact_full) and any(k in compact_full for k in ("回满", "恢复满", "补满", "上限+10")):
         base_id = 107
         reason = "ps_cap_full_107"
-    elif any(k in compact_full for k in ("恢复精力", "精力恢复", "精力+", "体力恢复")) and any(
-        k in compact_full for k in ("每天", "每日", "持续", "4天", "5天", "回合")
+    elif ("精力恢复" in compact_title) or (
+        any(k in compact_full for k in ("恢复精力", "精力恢复", "精力+", "体力恢复", "立刻恢复"))
+        and any(k in compact_full for k in ("每天", "每日", "持续", "4天", "5天", "回合"))
     ):
-        if (90 in nums_plus) or (30 in nums_plus) or plus_cnt >= 2 or tier_color == "gold":
+        if (90 in nums_plus) or ("90" in body) or (30 in nums_plus) or plus_cnt >= 2 or tier_color == "gold":
             base_id = 24
-        elif (60 in nums_plus) or (20 in nums_plus) or plus_cnt == 1 or tier_color == "purple":
+        elif (60 in nums_plus) or ("60" in body) or (20 in nums_plus) or plus_cnt == 1 or tier_color == "purple":
             base_id = 23
         else:
             base_id = 22
         reason = "ps_regen_egg"
         if upgrade_tier >= 1 and enh_line:
-            # 实机铁证（1024 增强款·精力恢复++）：[增强] 额外获取20精力上限（可能因换行拆成 "额外获取20精力上" + "限"）
+            # 实机铁证（1024 增强款·精力恢复++）：[增强] 额外获取20~50精力上限；
+            # Issue #27 实测补充：蓝蛋增强可能为「额外恢复全部精力/回满精力」
             enh_plus_body = f"{enh_line} {body}"
-            m_cap = re.search(r"额外获取\s*(\d{1,2})\s*(?:精力|体力)上", enh_plus_body)
+            m_cap = re.search(
+                r"(?:额外(?:获取|获得|提升|增加)?\s*\+?\s*(\d{1,2})\s*(?:点)?(?:精力|体力)上|(?:精力|体力)上限\s*(?:\+|提升|增加)\s*(\d{1,2}))",
+                enh_plus_body,
+            )
+            enh_ovr: dict[str, Any] = {}
             if m_cap:
-                cap_v = int(m_cap.group(1))
-                if 5 <= cap_v <= 50:
-                    visual_override = {"extra_ps_cap": cap_v}
+                cap_v = int(m_cap.group(1) or m_cap.group(2))
+                if 5 <= cap_v <= 55:
+                    enh_ovr["extra_ps_cap"] = cap_v
+            enh_compact = _RE_CLEAN_SPACE.sub("", enh_line)
+            if any(k in enh_compact for k in ("回满", "恢复满", "全部精力", "所有精力", "补满")):
+                enh_ovr["full_ps_heal"] = True
+            if enh_ovr:
+                visual_override = enh_ovr
 
-    # ── 7. 预支 300 金（打工-60）(#10151) 与 周六补助 (#58/#59/#60) ──
-    elif ("300" in body) and ("打工" in compact_full) and ("60" in body):
+    # ── 6. 必定成功扭蛋（挂载 state_id=205，闭集兜底防同帧连抽 OCR 连坐失败）──
+    elif ("必定成功" in compact_full) and ("属性" not in compact_title):
+        base_id = 205
+        m_days = re.search(r"([1-5])\s*(?:天|回合)", body)
+        ss_days = int(m_days.group(1)) if m_days else (4 if plus_cnt >= 2 else (3 if plus_cnt == 1 else 2))
+        reason = "sure_success_205"
+        visual_override = {
+            "sure_success_days": ss_days,
+            "short": f"🔰必定成功({ss_days}天)",
+        }
+
+    # ── 7. 预支 300 金（打工-60）(#10151) 与 额外零用钱/周六补助 (#58/#59/#60) ──
+    elif ("300" in compact_full) and any(k in compact_full for k in ("打工", "超前", "预支", "透支", "零用钱", "零花钱")):
         base_id = 10151
         reason = "advance_300_gold_10151"
-    elif any(k in compact_full for k in ("每周六", "每个周六", "周六补助", "零用钱补助", "周六获得", "周六开始")):
+        if upgrade_tier >= 1 and enh_line:
+            m_eg = re.search(r"(?:额外|再)(?:获得|获取|增加)\s*\+?\s*(\d{2,3})\s*(?:零用钱|零花钱|金)?", enh_line)
+            if m_eg:
+                eg_v = int(m_eg.group(1))
+                if 20 <= eg_v <= 600:
+                    visual_override = {"extra_gold": eg_v}
+    elif ("额外零用钱" in compact_title) or any(
+        k in compact_full for k in ("每周六", "每个周六", "周六补助", "零用钱补助", "周六获得", "周六开始", "额外零用钱")
+    ):
         if (110 in nums_plus) or ("110" in body) or ("120" in body) or plus_cnt >= 2 or tier_color == "gold":
             base_id = 60
         elif (80 in nums_plus) or ("80" in body) or plus_cnt == 1 or tier_color == "purple":
@@ -512,10 +592,16 @@ def match_gacha_card_from_text(
         else:
             base_id = 58
         reason = "sat_gold_subsidy"
+        if upgrade_tier >= 1 and enh_line:
+            m_sg = re.search(r"(?:额外|再)(?:获得|获取|增加)\s*\+?\s*(\d{2,3})\s*(?:零用钱|零花钱|金)?", enh_line)
+            if m_sg:
+                sg_v = int(m_sg.group(1))
+                if 10 <= sg_v <= 120:
+                    visual_override = {"extra_sat_gold": sg_v}
 
     # ── 8. 器材熟练度暴涨拉满 (#99/#100) 与 +30 系列 (#25/#26/#27) ──
     elif "熟练度" in compact_full:
-        if any(k in compact_full for k in ("满级", "拉满", "达到100", "最大", "暴涨", "100")):
+        if any(k in compact_full for k in ("满级", "拉满", "达到100", "提升至100", "最大", "暴涨", "100")):
             if ("2件" in compact_full) or ("两件" in compact_full) or ("2个" in compact_full) or plus_cnt >= 1 or tier_color == "gold":
                 base_id = 100
             else:
@@ -542,17 +628,22 @@ def match_gacha_card_from_text(
 
     # ── 10. 训练增强 / 训练加成永久主属性 (#31/#32/#33) ──
     elif ("训练增强" in compact_title) or ("训练加成" in compact_title) or ("主属性" in compact_full and "训练" in compact_full):
-        if (3 in nums_plus) or plus_cnt >= 2 or tier_color == "gold":
+        if (3 in nums_plus) or ("3点" in body) or plus_cnt >= 2 or tier_color == "gold":
             base_id = 33
-        elif (2 in nums_plus) or plus_cnt == 1 or tier_color == "purple":
+        elif (2 in nums_plus) or ("2点" in body) or plus_cnt == 1 or tier_color == "purple":
             base_id = 32
         else:
             base_id = 31
         reason = "train_enhance_perm"
 
-    # ── 11. 蓄势待发 / 延迟满足 (#97/#98) ──
-    elif ("蓄势待发" in compact_title) or (("5天" in compact_full or "五天" in compact_full) and ("全属性" in compact_full or "所有属性" in compact_full)):
-        if (20 in nums_plus) or plus_cnt >= 1 or tier_color == "gold":
+    # ── 11. 延迟满足 / 蓄势待发 (#97/#98) ──
+    elif (
+        ("延迟满足" in compact_title)
+        or ("延迟满足" in compact_full)
+        or ("蓄势待发" in compact_title)
+        or (("5天" in compact_full or "五天" in compact_full) and ("全属性" in compact_full or "所有属性" in compact_full or "全队" in compact_full))
+    ):
+        if (20 in nums_plus) or ("20" in body) or plus_cnt >= 1 or tier_color == "gold":
             base_id = 98
         else:
             base_id = 97
@@ -560,18 +651,18 @@ def match_gacha_card_from_text(
 
     # ── 12. 小游戏强化 (#95/#96) ──
     elif "小游戏" in compact_full:
-        if (30 in nums_plus) or plus_cnt >= 1 or tier_color == "gold":
+        if (30 in nums_plus) or ("30" in body) or plus_cnt >= 1 or tier_color == "gold":
             base_id = 96
         else:
             base_id = 95
         reason = "minigame_boost_95_96"
 
-    # ── 13. 推荐属性 / 两项推荐属性系列 (#1125蓝 / #1126紫 / #1127金) ──
+    # ── 13. 推荐属性 / 两项推荐属性系列 (#1125蓝+15 / #1126紫+24 / #1127金+36，官方图鉴实锤) ──
     elif ("推荐属性" in compact_full) or ("两项" in compact_full and "属性" in compact_full):
         per_v = next((n for n in nums_plus if 8 <= n <= 90), 0)
-        if (per_v >= 32) or plus_cnt >= 2 or tier_color == "gold":
+        if (per_v >= 30) or plus_cnt >= 2 or tier_color == "gold":
             base_id = 1127
-        elif (per_v >= 22) or plus_cnt == 1 or tier_color == "purple":
+        elif (per_v >= 20) or plus_cnt == 1 or tier_color == "purple":
             base_id = 1126
         else:
             base_id = 1125
@@ -590,11 +681,11 @@ def match_gacha_card_from_text(
         base_id = 106
         reason = "rand_stat_80_106"
 
-    # ── 15. 全属性 / 多维属性直加 (#1/#2/#3) ──
+    # ── 15. 全属性 / 多维属性直加 (#1:+4 / #2:+6 / #3:+10，官方图鉴实锤) ──
     elif any(k in compact_full for k in ("全属性", "所有属性", "多维属性")):
         if (10 in nums_plus) or plus_cnt >= 2 or tier_color == "gold":
             base_id = 3
-        elif plus_cnt == 1 or tier_color == "purple":
+        elif (6 in nums_plus) or plus_cnt == 1 or tier_color == "purple":
             base_id = 2
         else:
             base_id = 1
@@ -605,8 +696,8 @@ def match_gacha_card_from_text(
         dim = _extract_stat_dim(title) or _extract_stat_dim(body)
         if dim is not None and any(k in compact_full for k in ("增加", "提升", "主力", "属性")):
             d_off, _ = dim
-            # 优先以正文精确属性数值交叉锁定（彻底免疫 OCR 漏读/多读 `+`）
-            if (100 in nums_plus) or plus_cnt >= 3 or tier_color == "rainbow":
+            # 优先以正文精确属性数值 / 巨幅提升交叉锁定（彻底免疫 OCR 漏读/多读 `+`）
+            if (100 in nums_plus) or ("巨幅" in compact_full) or plus_cnt >= 3 or tier_color == "rainbow":
                 base_id = 113 + d_off
                 reason = "stat_direct_rainbow_100"
             elif (72 in nums_plus) or plus_cnt == 2 or tier_color == "gold":
@@ -650,6 +741,13 @@ def match_gacha_card_from_text(
         }
 
     cfg_id = _compose_upgraded_cfg_id(base_id, upgrade_tier)
+    # 4/5 位基础 ID 在增强/超增强时同步把 upgrade_tier 写入 visual_override，确保下游估值器零丢失
+    if upgrade_tier >= 1 and base_id >= 1000:
+        if visual_override is None:
+            visual_override = {"upgrade_tier": upgrade_tier}
+        else:
+            visual_override = dict(visual_override)
+            visual_override["upgrade_tier"] = upgrade_tier
     out = {
         "matched": True,
         "base_cfg_id": base_id,
