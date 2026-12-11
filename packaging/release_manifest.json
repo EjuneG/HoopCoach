@@ -133,7 +133,8 @@
     "tests/test_win_tray.py",
     "tests/test_v0120_stranger_friendly.py",
     "tests/test_non_training_archetypes.py",
-    "tests/test_nogami_and_gacha_chain.py"
+    "tests/test_nogami_and_gacha_chain.py",
+    "tests/test_hud_config_schema_migration.py"
   ],
   "protected_rel_paths": [
     "config/hud_config.json",
