@@ -346,11 +346,16 @@ def load_hud_config_safe(
     *,
     default_factory: Optional[Callable[[], dict]] = None,
     normalizer: Optional[Callable[[dict], dict]] = None,
+    auto_migrate: bool = False,
+    create_if_missing: bool = False,
 ) -> dict:
     """
     带路径锁与 `(st_mtime_ns, st_size)` 校验的安全 HUD 配置读取器：
     - 磁盘文件未变化时直接命中进程内缓存，避免重复读盘；
     - 磁盘文件被外部进程/线程修改时自动按 `mtime/size` 失效并重读；
+    - `auto_migrate=True` 时，若已存在的合法 JSON 与 `normalizer` 规范化/迁移结果存在结构差异
+      （新增字段、版本号升级、废弃键清理等），在路径锁内自动原子写回磁盘，保留用户已有设置；
+    - `create_if_missing=True` 时，若磁盘文件尚不存在，按默认结构自动原子创建初始配置；
     - 读到损坏/半截 JSON 或非字典时**绝不静默覆写磁盘损坏文件**，
       优先回退到该路径最近一次有效缓存，若无历史缓存则回退默认值。
     """
@@ -363,6 +368,27 @@ def load_hud_config_safe(
             base = {}
         return normalizer(base) if callable(normalizer) else _clone_json_obj(base)
 
+    def _persist_migrated(payload: dict, fallback_raw: Optional[dict], base_ver: int) -> None:
+        try:
+            atomic_write_json(
+                target,
+                payload,
+                indent=2,
+                ensure_ascii=False,
+                trailing_newline=True,
+                fsync=False,
+            )
+            new_sig = _stat_sig(target)
+            with _HUD_CACHE_GUARD:
+                latest_ver = _HUD_CONFIG_VERSIONS.get(norm_key, base_ver)
+                _HUD_CONFIG_CACHE[norm_key] = (new_sig, latest_ver, _clone_json_obj(payload))
+        except Exception:
+            if fallback_raw is not None:
+                cur_sig = _stat_sig(target)
+                with _HUD_CACHE_GUARD:
+                    latest_ver = _HUD_CONFIG_VERSIONS.get(norm_key, base_ver)
+                    _HUD_CONFIG_CACHE[norm_key] = (cur_sig, latest_ver, _clone_json_obj(fallback_raw))
+
     with path_lock(target):
         sig = _stat_sig(target)
         with _HUD_CACHE_GUARD:
@@ -372,11 +398,17 @@ def load_hud_config_safe(
         if sig is None:
             with _HUD_CACHE_GUARD:
                 _HUD_CONFIG_CACHE.pop(norm_key, None)
-            return _build_default()
+            default_cfg = _build_default()
+            if create_if_missing:
+                _persist_migrated(default_cfg, None, cur_ver)
+            return default_cfg
 
         if cached is not None and cached[0] == sig and cached[1] == cur_ver:
             raw_copy = _clone_json_obj(cached[2])
-            return normalizer(raw_copy) if callable(normalizer) else raw_copy
+            out = normalizer(raw_copy) if callable(normalizer) else raw_copy
+            if auto_migrate and callable(normalizer) and out != cached[2]:
+                _persist_migrated(out, cached[2], cur_ver)
+            return out
 
         try:
             raw = _read_text_with_retry(target, encoding="utf-8")
@@ -384,11 +416,15 @@ def load_hud_config_safe(
             if not isinstance(loaded, dict):
                 raise ValueError("hud_config root must be a JSON object")
             fresh_raw = _clone_json_obj(loaded)
+            out_raw = _clone_json_obj(fresh_raw)
+            normalized = normalizer(out_raw) if callable(normalizer) else out_raw
+            if auto_migrate and callable(normalizer) and normalized != fresh_raw:
+                _persist_migrated(normalized, fresh_raw, cur_ver)
+                return _clone_json_obj(normalized)
             with _HUD_CACHE_GUARD:
                 latest_ver = _HUD_CONFIG_VERSIONS.get(norm_key, cur_ver)
                 _HUD_CONFIG_CACHE[norm_key] = (sig, latest_ver, fresh_raw)
-            out_raw = _clone_json_obj(fresh_raw)
-            return normalizer(out_raw) if callable(normalizer) else out_raw
+            return normalized
         except Exception:
             # 损坏/半截 JSON：绝不覆写磁盘原文件；若存在最近一次有效缓存则沿用，否则返回默认值
             if cached is not None:

@@ -7,6 +7,7 @@ coach_catalogs.py — 育成静态配表、设施常数、事件/商店/扭蛋/�
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import sys
@@ -32,6 +33,8 @@ STRATEGY_DIR = os.path.join(BASE_DIR, "strategies")
 CONFIG_DIR = os.path.join(BASE_DIR, "config")
 COORDS_FILE = os.path.join(CONFIG_DIR, "button_coords.json")
 HUD_CONFIG_FILE = os.path.join(CONFIG_DIR, "hud_config.json")
+HUD_CONFIG_EXAMPLE_FILE = os.path.join(CONFIG_DIR, "hud_config.example.json")
+HUD_CONFIG_SCHEMA_VERSION = 1
 EVENTS_FILE = os.path.join(BASE_DIR, "data", "event_choices.json")
 CHAR_DB_FILE = os.path.join(BASE_DIR, "data", "hoopgirls", "characters.json")
 HUD_PID_FILE = os.path.join(tempfile.gettempdir(), "lqsn_hud.pid")
@@ -1001,6 +1004,7 @@ def get_active_focus(strategy: Optional[dict] = None) -> tuple[Optional[int], fl
 def get_default_hud_config() -> dict:
     """返回默认 HUD 推荐开关与专项特化配置（默认关闭专项偏科，不改变任何原有评分）。"""
     return {
+        "schema_version": HUD_CONFIG_SCHEMA_VERSION,
         "diegetic_mode": True,
         "skill_mode": "score",
         "note_scan_min_rank": 6,
@@ -1020,6 +1024,53 @@ def get_default_hud_config() -> dict:
     }
 
 
+# 跨版本结构迁移表：key 为旧 schema_version，value 为将 dict 从 ver 迁至 ver+1 的幂等迁移函数。
+# 未来若有字段重命名/拆分层级等结构重构，仅需递增 HUD_CONFIG_SCHEMA_VERSION 并在此注册迁移函数。
+HUD_CONFIG_MIGRATIONS: dict[int, Callable[[dict], dict]] = {}
+
+
+def _apply_hud_config_migrations(raw: dict) -> dict:
+    """按 schema_version 顺序执行跨版本结构迁移（纯函数，不修改入参）。"""
+    working = copy.deepcopy(raw)
+    try:
+        cur_ver = int(working.get("schema_version", 0))
+    except Exception:
+        cur_ver = 0
+    if cur_ver < 0:
+        cur_ver = 0
+    while cur_ver < HUD_CONFIG_SCHEMA_VERSION:
+        step = HUD_CONFIG_MIGRATIONS.get(cur_ver)
+        if callable(step):
+            migrated = step(working)
+            if isinstance(migrated, dict):
+                working = migrated
+        cur_ver += 1
+    working["schema_version"] = HUD_CONFIG_SCHEMA_VERSION
+    return working
+
+
+def get_default_hud_config_from_template(template_path: Optional[str] = None) -> dict:
+    """优先从 config/hud_config.example.json 读取基准模板并与代码默认结构合并，模板不可用时回退代码默认。"""
+    tpl_path = template_path or HUD_CONFIG_EXAMPLE_FILE
+    try:
+        if os.path.isfile(tpl_path):
+            with open(tpl_path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                return _normalize_hud_config_dict(loaded)
+    except Exception:
+        pass
+    return get_default_hud_config()
+
+
+def migrate_hud_config_dict(raw: Optional[dict]) -> tuple[dict, bool]:
+    """将原始配置字典迁移并规范化到最新 schema，返回 `(normalized, changed)`。"""
+    if not isinstance(raw, dict):
+        return get_default_hud_config(), True
+    normalized = _normalize_hud_config_dict(raw)
+    return normalized, (normalized != raw)
+
+
 def _normalize_skill_mode(val: object) -> str:
     m = str(val or "").strip().lower()
     return m if m in ("score", "combat") else "score"
@@ -1034,10 +1085,12 @@ def _normalize_note_scan_min_rank(val: object) -> int:
 
 
 def _normalize_hud_config_dict(raw: Optional[dict]) -> dict:
-    """将磁盘或调用方传入的配置字典与默认开关合并规范化。"""
+    """将磁盘或调用方传入的配置字典按最新 schema 迁移并与默认开关合并规范化。"""
     normalized = get_default_hud_config()
     if not isinstance(raw, dict):
         return normalized
+    raw = _apply_hud_config_migrations(raw)
+    normalized["schema_version"] = HUD_CONFIG_SCHEMA_VERSION
     if "diegetic_mode" in raw:
         normalized["diegetic_mode"] = bool(raw["diegetic_mode"])
     if "skill_mode" in raw:
@@ -1540,16 +1593,33 @@ def apply_hud_config_cli_action(action: str, items: Optional[list[str]] = None) 
     return 0
 
 
-def load_hud_config() -> dict:
-    """读取 config/hud_config.json 并与默认开关合并；带路径锁、mtime 校验与防损坏覆写，同时同步全局专项偏科状态。"""
+def load_hud_config(
+    *,
+    auto_migrate: bool = True,
+    create_if_missing: bool = False,
+) -> dict:
+    """
+    读取 config/hud_config.json 并与最新 schema 默认开关合并；
+    带路径锁、mtime 校验与防损坏覆写，同时同步全局专项偏科状态。
+    - `auto_migrate=True`（默认）：当磁盘已有合法配置但结构落后（新增键/版本迁移/废弃键）时，
+      自动保留用户已有设置并原子写回最新结构。
+    - `create_if_missing=True`：当磁盘文件尚不存在时，优先依据模板与默认值自动生成初始配置。
+    """
     cfg_file = get_effective_hud_config_file()
     cfg = storage_io.load_hud_config_safe(
         cfg_file,
-        default_factory=get_default_hud_config,
+        default_factory=get_default_hud_config_from_template if create_if_missing else get_default_hud_config,
         normalizer=_normalize_hud_config_dict,
+        auto_migrate=auto_migrate,
+        create_if_missing=create_if_missing,
     )
     _sync_active_focus_from_cfg(cfg)
     return cfg
+
+
+def ensure_hud_config_synced() -> dict:
+    """应用正式启动入口调用：文件缺失时从模板生成，结构落后时自动迁移落盘。"""
+    return load_hud_config(auto_migrate=True, create_if_missing=True)
 
 
 def save_hud_config(cfg: dict) -> dict:
