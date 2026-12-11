@@ -137,6 +137,7 @@
   ],
   "protected_rel_paths": [
     "config/hud_config.json",
+    "config/launcher_ui.json",
     "config/local_paths.json",
     "config/cloud_sync.json",
     "config/button_coords.json",

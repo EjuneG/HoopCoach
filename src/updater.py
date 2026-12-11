@@ -66,6 +66,7 @@ DEFAULT_MIRROR_PREFIXES: tuple[str, ...] = (
 # 绝对禁止热更新触碰的个人配置文件与运行数据目录
 PROTECTED_REL_PATHS: tuple[str, ...] = (
     "config/hud_config.json",
+    "config/launcher_ui.json",
     "config/local_paths.json",
     "config/cloud_sync.json",
     "config/button_coords.json",

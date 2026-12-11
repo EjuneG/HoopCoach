@@ -598,7 +598,10 @@ class LQSNCoachDesktopApp:
         self.var_mascot_quip = tk.StringVar(value="")
 
         self.docs_dir, self.log_dir = pc.resolve_game_dirs(interactive_on_missing=False)
-        self.hud_cfg = lc.load_hud_config()
+        self.hud_cfg = lc.load_hud_config(
+            auto_migrate=not self._preview_mode,
+            create_if_missing=not self._preview_mode,
+        )
         valid_strat_keys = {k for k, _ in STRATEGY_OPTIONS}
         saved_strat = str(self.hud_cfg.get("strategy_name") or "training_flow").strip()
         self.strategy_name = saved_strat if saved_strat in valid_strat_keys else "training_flow"

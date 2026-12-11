@@ -282,6 +282,7 @@ def _release_single_instance_mutex() -> None:
 # 绝对受保护的用户个人数据路径（相对 BASE_DIR，统一使用 '/' 分隔、小写比较）
 PROTECTED_REL_PATHS = (
     "config/hud_config.json",
+    "config/launcher_ui.json",
     "config/local_paths.json",
     "config/cloud_sync.json",
     "config/button_coords.json",
