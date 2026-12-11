@@ -2374,6 +2374,7 @@ def calc_gacha_lineup_profile(state: dict, strategy: Optional[dict]) -> dict:
             "stat_mult_no_upgrade_chance": 1.0,
             "enh_stat_mult": 1.0,
             "waka_gold_rainbow_mult": 1.0,
+            "waka_low_tier_mult": 1.0,
             "base_flat": 1.0,
             "enh_extra_add": 0.0,
             "sendo_crit_mult": 1.0,
@@ -2417,6 +2418,7 @@ def calc_gacha_lineup_profile(state: dict, strategy: Optional[dict]) -> dict:
         stat_mult_no_upg = stat_mult
         enh_stat_mult = stat_mult
         waka_gold_rainbow_mult = stat_mult
+        waka_low_tier_mult = stat_mult
     else:
         # 2026-12-11 实机 12_10 + Issue #27 双证核销：
         # 1) 扭蛋流核心天赋与 2★ 心结（千圣/羽濑川/先斗/春澄/卧云/和歌/野上）陪练均 100% 满额生效；
@@ -2464,10 +2466,13 @@ def calc_gacha_lineup_profile(state: dict, strategy: Optional[dict]) -> dict:
         # 和歌(1036) 占星升阶（12/3 实机核销真值，禁止读取 characters.json 旧测试服商店占位文案）：
         # - 增强(+25%) / 超增强(+55%) 升 1~2 级均值约 +40% 面板 + 激活 enh_extra_add；
         # - 0★/1★ 买任意蛋 50% 升 1~2 级（+W2/3/5 转运刷新兜底 ~+5%）；
-        # - 2★ 命定买金/彩蛋 100% 必升级 + 刷新首购必超增强（全池均值按 0.85× 折算，明牌普通金/彩蛋按 1.00× 走 waka_gold_rainbow_mult）！
+        # - 2★ 命定买金/彩蛋 100% 必升级 + 刷新首购必超增强（全池均值按 0.85× 折算供盲抽用，
+        #   明牌普通金/彩蛋走 1.00× waka_gold_rainbow_mult，明牌普通蓝/紫蛋按真实 50% 走 waka_low_tier_mult）！
+        waka_low_tier_upg_add = 0.0
         if has_1036:
             waka_step_gain = (0.40 * base_flat + enh_extra_add) * sendo_crit_mult
             waka_upgrade_add = (0.85 * waka_step_gain) if has_1036_s2 else (0.50 * waka_step_gain + 0.05)
+            waka_low_tier_upg_add = 0.50 * waka_step_gain + (0.05 if not has_1036_s2 else 0.0)
             waka_gold_rainbow_upg_add = (
                 waka_step_gain
                 if has_1036_s2
@@ -2479,27 +2484,35 @@ def calc_gacha_lineup_profile(state: dict, strategy: Optional[dict]) -> dict:
                 p_k = 0.85 if has_1036_s2 else 0.50
                 p_union = 1.0 - (1.0 - p_w) * (1.0 - p_k)
                 scale_u = p_union / max(1e-6, p_w + p_k)
+                woyun_upg_add_low = woyun_upg_add * ((1.0 - (1.0 - p_w) * 0.50) / max(1e-6, p_w + 0.50))
+                waka_low_tier_upg_add = waka_low_tier_upg_add * ((1.0 - (1.0 - p_w) * 0.50) / max(1e-6, p_w + 0.50))
                 woyun_upg_add *= scale_u
                 waka_upgrade_add *= scale_u
                 if has_1036_s2:
                     # 2★ 和歌买金/彩已 100% 必升，不再叠卧云重复升阶
                     waka_gold_rainbow_upg_add = max(0.0, waka_gold_rainbow_upg_add - woyun_upg_add)
+            else:
+                woyun_upg_add_low = woyun_upg_add
+        else:
+            woyun_upg_add_low = woyun_upg_add
 
         base_mult = base_flat * sendo_crit_mult
         enh_stat_mult = (base_flat + enh_extra_add) * sendo_crit_mult
         stat_mult = base_mult + woyun_upg_add + waka_upgrade_add + nogami_first_only_add
         waka_gold_rainbow_mult = base_mult + woyun_upg_add + waka_gold_rainbow_upg_add + nogami_first_only_add
+        waka_low_tier_mult = base_mult + woyun_upg_add_low + waka_low_tier_upg_add + nogami_first_only_add
         chain_stat_mult = base_mult + woyun_upg_add + waka_upgrade_add
         normal_chain_stat_mult = ((base_flat - nogami_extra_day_add) * sendo_crit_mult) + woyun_upg_add + waka_upgrade_add
         stat_mult_no_upg = base_mult
 
-    # 放宽满配扭蛋队上限（如千圣Lv7 2★ + 先斗Lv7 2★ + 羽濑川2★ + 野上1★/2★ 额外出行日可达 ~2.9×），防高练队被 2.35 截断
-    stat_mult = round(min(3.10, max(1.0, stat_mult)), 4)
-    waka_gold_rainbow_mult = round(min(3.25, max(1.0, waka_gold_rainbow_mult)), 4)
-    chain_stat_mult = round(min(3.10, max(1.0, chain_stat_mult)), 4)
-    normal_chain_stat_mult = round(min(3.00, max(1.0, normal_chain_stat_mult)), 4)
-    stat_mult_no_upg = round(min(2.85, max(1.0, stat_mult_no_upg)), 4)
-    enh_stat_mult = round(min(3.15, max(1.0, enh_stat_mult)), 4)
+    # 放宽满配扭蛋队上限（2★野上额外出行日首轮全增强 +60% 叠加千圣/先斗/和歌可达 ~3.6×），避免野上日与普通周末剪刀差被截断
+    stat_mult = round(min(3.65, max(1.0, stat_mult)), 4)
+    waka_gold_rainbow_mult = round(min(3.80, max(1.0, waka_gold_rainbow_mult)), 4)
+    waka_low_tier_mult = round(min(3.45, max(1.0, waka_low_tier_mult)), 4)
+    chain_stat_mult = round(min(3.55, max(1.0, chain_stat_mult)), 4)
+    normal_chain_stat_mult = round(min(3.10, max(1.0, normal_chain_stat_mult)), 4)
+    stat_mult_no_upg = round(min(3.00, max(1.0, stat_mult_no_upg)), 4)
+    enh_stat_mult = round(min(3.45, max(1.0, enh_stat_mult)), 4)
 
     # 连抽概率链：1029 羽濑川 与 1025 春澄严格互斥取大，绝不叠加（按 characters.json 官方 Lv1..Lv7 阶梯）
     _HASEGAWA_P2 = {1: 0.50, 2: 0.53, 3: 0.54, 4: 0.55, 5: 0.57, 6: 0.59, 7: 0.60}
@@ -2540,6 +2553,7 @@ def calc_gacha_lineup_profile(state: dict, strategy: Optional[dict]) -> dict:
     return {
         "stat_mult": stat_mult,
         "waka_gold_rainbow_mult": waka_gold_rainbow_mult,
+        "waka_low_tier_mult": waka_low_tier_mult,
         "chain_stat_mult": chain_stat_mult,
         "normal_chain_stat_mult": normal_chain_stat_mult,
         "stat_mult_no_upgrade_chance": stat_mult_no_upg,
@@ -5195,23 +5209,63 @@ def calc_gashapon_dynamic_ev(
         sat_gold += extra_sat
         rem_saturdays = max(0, 6 - week_no)
         arch_key_sat = arch_key_gd
-        if arch_key_sat == "training":
-            eff_gold_unit = 0.42 if week_no <= 2 else (0.30 if week_no == 3 else (0.15 if week_no == 4 else 0.08))
+        gold_task_sat = state.get("active_gold_task")
+        deadline_r_sat = int((gold_task_sat or {}).get("deadline_round", 31) or 31)
+        if (
+            gold_task_sat
+            and gold_task_sat.get("status") == 1
+            and exp_r <= deadline_r_sat
+        ):
+            # 龙宫寺攒钱心愿期同源计价（消除支出按 1.65~2.40+悬崖扣、收入却写死 0.42 的双标）：
+            # 1) R31 死线前会到账的周六补助 (R13/R20/R27) 与手头现金 1:1 抵扣目标缺口，按同一 keep_gold_ev 差分精确守恒；
+            # 2) R31 死线后才到账的周六补助 (R34/R41) 按后期常规现金残值计价，死线前最后周末 (pre_sats=0) 绝不虚抬。
+            pre_sats = sum(1 for sr in (6, 13, 20, 27) if exp_r < sr <= deadline_r_sat)
+            post_sats = max(0, rem_saturdays - pre_sats)
+            pre_gold = float(pre_sats * sat_gold)
+            cur_gold_sat = float(state.get("gold", 0) or 0)
+            g_base_sat = max(cur_gold_sat, float(price))
+            g_after_sat = max(0.0, g_base_sat - float(price))
+            pre_ev = (
+                calc_keep_gold_ev(g_after_sat + pre_gold, state, strategy=strategy)
+                - calc_keep_gold_ev(g_after_sat, state, strategy=strategy)
+            ) if pre_gold > 0.0 else 0.0
+            _, arch_gold_m_sat, _ = _fast_strategy_archetype(strategy)
+            post_unit = (
+                0.28
+                if arch_key_sat == "training"
+                else min(0.45, max(0.28, round(0.32 * arch_gold_m_sat, 2)))
+            )
+            post_ev = post_sats * sat_gold * post_unit
+            early_engine_bonus = (12.0 if sat_gold >= 80 else 6.0) if week_no <= 2 else 0.0
+            base_ev = round(pre_ev + post_ev + early_engine_bonus + 2.0 * mate_w, 1)
         else:
-            marg_sat = (
-                calc_keep_gold_ev(220.0, state, strategy=strategy)
-                - calc_keep_gold_ev(120.0, state, strategy=strategy)
-            ) / 100.0
-            if week_no <= 2:
-                eff_gold_unit = min(0.72, max(0.42, round(marg_sat * 1.15, 2)))
-            elif week_no == 3:
-                eff_gold_unit = min(0.58, max(0.30, round(marg_sat * 0.90, 2)))
-            elif week_no == 4:
-                eff_gold_unit = min(0.32, max(0.15, round(marg_sat * 0.50, 2)))
+            if arch_key_sat == "training":
+                eff_gold_unit = 0.42 if week_no <= 2 else (0.30 if week_no == 3 else (0.15 if week_no == 4 else 0.08))
             else:
-                eff_gold_unit = min(0.18, max(0.08, round(marg_sat * 0.28, 2)))
-        early_engine_bonus = (12.0 if sat_gold >= 80 else 6.0) if week_no <= 2 else 0.0
-        base_ev = round(rem_saturdays * sat_gold * eff_gold_unit + early_engine_bonus + 2.0 * mate_w, 1)
+                marg_sat = (
+                    calc_keep_gold_ev(220.0, state, strategy=strategy)
+                    - calc_keep_gold_ev(120.0, state, strategy=strategy)
+                ) / 100.0
+                if arch_key_sat == "gacha":
+                    if week_no <= 2:
+                        eff_gold_unit = min(0.95, max(0.45, round(marg_sat * 0.90, 2)))
+                    elif week_no == 3:
+                        eff_gold_unit = min(0.75, max(0.32, round(marg_sat * 0.72, 2)))
+                    elif week_no == 4:
+                        eff_gold_unit = min(0.45, max(0.18, round(marg_sat * 0.45, 2)))
+                    else:
+                        eff_gold_unit = min(0.22, max(0.08, round(marg_sat * 0.25, 2)))
+                else:
+                    if week_no <= 2:
+                        eff_gold_unit = min(0.72, max(0.42, round(marg_sat * 1.15, 2)))
+                    elif week_no == 3:
+                        eff_gold_unit = min(0.58, max(0.30, round(marg_sat * 0.90, 2)))
+                    elif week_no == 4:
+                        eff_gold_unit = min(0.32, max(0.15, round(marg_sat * 0.50, 2)))
+                    else:
+                        eff_gold_unit = min(0.18, max(0.08, round(marg_sat * 0.28, 2)))
+            early_engine_bonus = (12.0 if sat_gold >= 80 else 6.0) if week_no <= 2 else 0.0
+            base_ev = round(rem_saturdays * sat_gold * eff_gold_unit + early_engine_bonus + 2.0 * mate_w, 1)
         if extra_sat > 0:
             short_tag = f"{upg_pfx}💰每周六+{sat_gold}金(剩{rem_saturdays}周)"
         else:
@@ -6205,19 +6259,33 @@ def calc_keep_gold_ev(
         passive_sat = sum(sat_allow for sr in (6, 13, 20, 27) if exp_r_now < sr <= deadline_r) if sat_allow > 0 else 0.0
         eff_target = max(0.0, target - passive_match - passive_sat)
         if eff_target > 0:
-            # 达标 R31 奖励 4 天『龙宫寺集团买单』(商店/扭蛋/小游戏全 0 金，综合约 +350~500 EV)：
-            # - 取消依赖 state["gold"] 的 urgent_deficit 状态突变（消除缺口 140->141 暴跌 -372.6 EV 断崖）；
-            # - 第 4 周起 (exp_r>=22) 改为纯关于 rem_gold 的三段连续凹积分：
-            #   [0, eff_target-140] 边际 2.40，(eff_target-140, eff_target] 边际 1.65，(eff_target, +∞) 边际 0.25；
-            # - 第 1~3 周 (exp_r<22)：[0, eff_target] 边际 1.65，(eff_target, +∞) 边际 0.25。
+            # 达标 R31 奖励 4 天『龙宫寺集团买单』(商店/扭蛋/小游戏全 0 金，综合约 +350~500 EV，且保留全部原有金币)：
+            # - 实机 4/4 局证实后续 W5 周日 + W6 + W7 两轮终店仍会花光全部现金，故超额金币斜率按后期真实购买力校准
+            #   （训练流 0.32、印钞机期 0.20；非训练流按流派倍率平滑至 <=0.45），消除 W4 过线后 EV 虚低；
+            # - 第 4 周末起 (exp_r_now >= 27，死线前最后周末及 R29~R31 无打工窗)：W4 周日结束后再无任何打工机会，
+            #   跌破 eff_target(580金) 即 100% 痛失 4 天买单大奖，故 g >= eff_target 叠加 0/1 达标悬崖护栏
+            #   pass_bonus (+280 * target/650)，彻底杜绝 602 金玩 50 金五折街机跌穿 580 金导致任务暴毙，且严格保持预算单调性；
+            # - 第 4 周平日 (22 <= exp_r_now < 27)：仍有完整 W4 周末可打工补救，维持连续凹积分 [0, eff-140] 2.40 / (eff-140, eff] 1.65；
+            # - 第 1~3 周 (exp_r_now < 22)：[0, eff_target] 边际 1.65。
+            arch_key_gt, arch_gold_m_gt, _ = _fast_strategy_archetype(strategy)
+            high_sat_gt = sat_allow >= 80.0 and exp_r_now >= 22
+            if arch_key_gt == "training":
+                excess_rate = 0.20 if high_sat_gt else 0.32
+            else:
+                excess_rate = 0.22 if high_sat_gt else min(0.45, round(0.32 * arch_gold_m_gt, 2))
             g_excess = max(0.0, g - eff_target)
             if exp_r_now >= 22:
                 urgent_cap = max(0.0, eff_target - 140.0)
                 g_urgent = min(g, urgent_cap)
                 g_normal = max(0.0, min(g, eff_target) - urgent_cap)
-                return round(g_urgent * 2.40 + g_normal * 1.65 + g_excess * 0.25, 2)
+                pass_bonus = (
+                    round(280.0 * min(1.0, target / 650.0), 1)
+                    if (exp_r_now >= 27 and g >= eff_target)
+                    else 0.0
+                )
+                return round(g_urgent * 2.40 + g_normal * 1.65 + g_excess * excess_rate + pass_bonus, 2)
             g_toward = min(g, eff_target)
-            return round(g_toward * 1.65 + g_excess * 0.25, 2)
+            return round(g_toward * 1.65 + g_excess * excess_rate, 2)
     exp_r = exp_r_now
     week_no = min(7, (exp_r - 1) // 7 + 1)
     arch_key, arch_gold_mult, _ = _fast_strategy_archetype(strategy)
@@ -6235,7 +6303,7 @@ def calc_keep_gold_ev(
             if arch_key == "gacha":
                 c1 = max(0.0, 560.0 - passive_w7)
                 c2 = max(c1, 900.0 - passive_w7)
-                return _eval_keep_gold_pw4(g, 0.0, c1, c2, 0.45, 0.45, 0.37, 0.24)
+                return _eval_keep_gold_pw4(g, 0.0, c1, c2, 0.50, 0.50, 0.40, 0.24)
             # minigame
             c1 = max(0.0, 510.0 - passive_w7)
             c2 = max(c1, 850.0 - passive_w7)
@@ -6287,46 +6355,116 @@ def calc_keep_gold_ev(
             return _eval_keep_gold_pw4(g, need_120, c1, c2, 1.08, 0.64, 0.48, 0.26, pot_reserve=pot_reserve)
 
         if arch_key == "gacha":
-            main_g = state.get("main_char_id")
-            tm_g = state.get("teammate_char_ids") or []
-            has_1029 = (int(main_g or 0) == 1029) or any(int(c or 0) == 1029 for c in tm_g)
-            has_1025 = (int(main_g or 0) == 1025) or any(int(c or 0) == 1025 for c in tm_g)
+            # 2026-12-12 精确 7 周 Bellman DP 校准（响应 Issue #23 第 3~5 条，严格全段 _eval_keep_gold_pw4 单调凹折线）：
+            # 1) 羽濑川/春澄连抽 + 野上平日额外出行 + 2★和歌金彩必升级使 W1~W4 真实金币消化容量远高于 360 金（可达 640~760+ 金），
+            #    消除旧版 >360 金骤降 0.26 导致 2★和歌 #10151（实收 700~1000 金）被严重贱卖的失真；
+            # 2) 当阵容含 1037 野上且尚未拿到周六零用钱扭蛋（sat_for_120 < 40）时，W1~W4（尤以 W1~W2）现金高度紧缺且花在野上额外出行日
+            #    的单金转化率高出普通周末 35%~65%，抬升前中段现金影子价格自然引导周末打工留钱喂野上，同时让便宜高性价比蓝色数值蛋反超低效状态蛋。
+            _, g_lineup_set, _, _g_has_hk, _, _ = _build_lineup_talent_readers(state)
+            has_1029 = 1029 in g_lineup_set
+            has_1025 = 1025 in g_lineup_set
+            has_1037 = 1037 in g_lineup_set
+            has_1037_s2 = has_1037 and _g_has_hk(1037, 2)
+            has_1036_s2 = (1036 in g_lineup_set) and _g_has_hk(1036, 2)
+            has_chain_eng = has_1029 or has_1025
+            high_mult_eng = has_1037_s2 or has_1036_s2
+            has_sat_egg = sat_for_120 >= 40.0
             # 扭蛋流满弹药基准：含羽濑川锚定 360 金（#82底仓+高概率连抽），含春澄锚定 280 金，其余 240 金
             ammo_cap = 360.0 if has_1029 else (280.0 if has_1025 else 240.0)
             # 平日野上额外出行日（round_type=1 且非周六/日）：次日并非周一比赛，绝不虚扣不存在的 +70 金比赛收入
             is_wd_gacha_now = (int(state.get("round_type", 2) or 2) == 1) and (exp_r <= 0 or exp_r % 7 not in (0, 6))
             passive_next_g = sat_for_120 if (week_no == 3 or is_wd_gacha_now) else (70.0 + sat_for_120)
             need_120_g = 0.0 if note_egg_done else max(0.0, 120.0 - passive_next_g)
+            # 消化仓上限 c2：有连抽+野上/2★和歌时大幅拓展消化区间防 #10151 贱卖；常规队仍保守收口
+            if has_1029 and (has_1037 or has_1036_s2):
+                deep_cap_w14 = 760.0 if high_mult_eng else 640.0
+                deep_cap_w5 = 520.0
+            elif has_chain_eng or has_1036_s2:
+                deep_cap_w14 = 580.0 if has_1029 else 460.0
+                deep_cap_w5 = 420.0
+            else:
+                deep_cap_w14 = ammo_cap
+                deep_cap_w5 = max(240.0, ammo_cap - 40.0)
+
             if high_sat_printer:
                 c0 = 0.0 if note_egg_done else need_120_g
-                c1 = c0 + 80.0
-                c2 = max(c1 + 100.0, ammo_cap - 60.0)
-                r0 = 0.42 if note_egg_done else 0.68
-                return _eval_keep_gold_pw4(g, c0, c1, c2, r0, 0.42, 0.24, 0.12)
+                c1 = c0 + 100.0
+                c2 = max(c1 + 140.0, deep_cap_w5 if has_chain_eng else ammo_cap - 60.0)
+                r0 = 0.46 if note_egg_done else 0.72
+                return _eval_keep_gold_pw4(g, c0, c1, c2, r0, 0.46, 0.28, 0.14)
+
+            nogami_cash_hungry = has_1037 and (not has_sat_egg) and (week_no <= 4)
+            if nogami_cash_hungry:
+                c0_n = 0.0 if note_egg_done else need_120_g
+                if week_no <= 2:
+                    c1_n = max(c0_n + 100.0, 300.0 if has_chain_eng else 240.0)
+                    c2_n = max(c1_n + 160.0, deep_cap_w14)
+                    if high_mult_eng and has_chain_eng:
+                        r0_n, r1_n, r2_n, r3_n = (1.20, 1.20, 0.86, 0.42) if note_egg_done else (1.48, 1.24, 0.88, 0.42)
+                    else:
+                        r0_n, r1_n, r2_n, r3_n = (1.08, 1.08, 0.76, 0.36) if note_egg_done else (1.36, 1.12, 0.78, 0.36)
+                elif week_no == 3:
+                    c1_n = max(c0_n + 100.0, 280.0 if has_chain_eng else 220.0)
+                    c2_n = max(c1_n + 160.0, max(deep_cap_w14 - 40.0, 420.0))
+                    if high_mult_eng and has_chain_eng:
+                        r0_n, r1_n, r2_n, r3_n = (1.12, 1.12, 0.80, 0.38) if note_egg_done else (1.42, 1.16, 0.82, 0.38)
+                    else:
+                        r0_n, r1_n, r2_n, r3_n = (1.00, 1.00, 0.70, 0.32) if note_egg_done else (1.30, 1.04, 0.72, 0.32)
+                else:  # week_no == 4
+                    c1_n = max(c0_n + 100.0, 260.0 if has_chain_eng else 200.0)
+                    c2_n = max(c1_n + 160.0, max(deep_cap_w14 - 80.0, 400.0))
+                    if high_mult_eng and has_chain_eng:
+                        r0_n, r1_n, r2_n, r3_n = (1.04, 1.04, 0.74, 0.34) if note_egg_done else (1.34, 1.08, 0.76, 0.34)
+                    else:
+                        r0_n, r1_n, r2_n, r3_n = (0.94, 0.94, 0.64, 0.28) if note_egg_done else (1.22, 0.96, 0.66, 0.28)
+                return _eval_keep_gold_pw4(
+                    g, c0_n, c1_n, c2_n, r0_n, r1_n, r2_n, r3_n,
+                    pot_reserve=(0.0 if note_egg_done else pot_reserve),
+                )
+
             if week_no == 3:
                 if note_egg_done:
-                    c1 = max(100.0, ammo_cap - 120.0)
-                    c2 = max(c1 + 80.0, ammo_cap)
-                    return _eval_keep_gold_pw4(g, 0.0, c1, c2, 0.74, 0.74, 0.56, 0.24)
-                c1 = max(need_120_g + 80.0, ammo_cap - 120.0)
-                c2 = max(c1 + 80.0, ammo_cap)
-                return _eval_keep_gold_pw4(g, need_120_g, c1, c2, 1.08, 0.76, 0.58, 0.24, pot_reserve=pot_reserve)
+                    c1 = max(120.0, ammo_cap - 100.0)
+                    c2 = max(c1 + 100.0, deep_cap_w14 - 40.0)
+                    r2_3 = 0.66 if high_mult_eng else 0.56
+                    r3_3 = 0.32 if high_mult_eng else 0.24
+                    return _eval_keep_gold_pw4(g, 0.0, c1, c2, 0.80 if high_mult_eng else 0.74, 0.80 if high_mult_eng else 0.74, r2_3, r3_3)
+                c1 = max(need_120_g + 80.0, ammo_cap - 100.0)
+                c2 = max(c1 + 100.0, deep_cap_w14 - 40.0)
+                r1_3 = 0.84 if high_mult_eng else 0.76
+                r2_3 = 0.68 if high_mult_eng else 0.58
+                r3_3 = 0.32 if high_mult_eng else 0.24
+                return _eval_keep_gold_pw4(g, need_120_g, c1, c2, 1.14 if high_mult_eng else 1.08, r1_3, r2_3, r3_3, pot_reserve=pot_reserve)
             if week_no <= 4:
                 if note_egg_done:
-                    c1 = max(100.0, ammo_cap - 120.0)
-                    c2 = max(c1 + 80.0, ammo_cap)
-                    return _eval_keep_gold_pw4(g, 0.0, c1, c2, 0.78, 0.78, 0.60, 0.24)
-                c1 = max(need_120_g + 80.0, ammo_cap - 120.0)
-                c2 = max(c1 + 80.0, ammo_cap)
-                return _eval_keep_gold_pw4(g, need_120_g, c1, c2, 1.12, 0.80, 0.62, 0.26, pot_reserve=pot_reserve)
+                    c1 = max(120.0, ammo_cap - 100.0)
+                    c2 = max(c1 + 100.0, deep_cap_w14)
+                    r1_4 = 0.86 if high_mult_eng else 0.78
+                    r2_4 = 0.70 if high_mult_eng else 0.60
+                    r3_4 = 0.34 if high_mult_eng else 0.26
+                    return _eval_keep_gold_pw4(g, 0.0, c1, c2, r1_4, r1_4, r2_4, r3_4)
+                c1 = max(need_120_g + 80.0, ammo_cap - 100.0)
+                c2 = max(c1 + 100.0, deep_cap_w14)
+                r0_4 = 1.18 if high_mult_eng else 1.12
+                r1_4 = 0.88 if high_mult_eng else 0.80
+                r2_4 = 0.72 if high_mult_eng else 0.62
+                r3_4 = 0.34 if high_mult_eng else 0.26
+                return _eval_keep_gold_pw4(g, need_120_g, c1, c2, r0_4, r1_4, r2_4, r3_4, pot_reserve=pot_reserve)
             # W5 扭蛋流
             if note_egg_done:
-                c1 = max(90.0, ammo_cap - 150.0)
-                c2 = max(c1 + 80.0, ammo_cap - 40.0)
-                return _eval_keep_gold_pw4(g, 0.0, c1, c2, 0.64, 0.64, 0.46, 0.20)
-            c1 = max(need_120_g + 70.0, ammo_cap - 150.0)
-            c2 = max(c1 + 80.0, ammo_cap - 40.0)
-            return _eval_keep_gold_pw4(g, need_120_g, c1, c2, 0.98, 0.68, 0.48, 0.22, pot_reserve=pot_reserve)
+                c1 = max(100.0, ammo_cap - 120.0)
+                c2 = max(c1 + 100.0, deep_cap_w5)
+                r1_5 = 0.78 if high_mult_eng else 0.64
+                r2_5 = 0.58 if high_mult_eng else 0.46
+                r3_5 = 0.26 if high_mult_eng else 0.20
+                return _eval_keep_gold_pw4(g, 0.0, c1, c2, r1_5, r1_5, r2_5, r3_5)
+            c1 = max(need_120_g + 80.0, ammo_cap - 120.0)
+            c2 = max(c1 + 100.0, deep_cap_w5)
+            r0_5 = 1.08 if high_mult_eng else 0.98
+            r1_5 = 0.82 if high_mult_eng else 0.68
+            r2_5 = 0.60 if high_mult_eng else 0.48
+            r3_5 = 0.28 if high_mult_eng else 0.22
+            return _eval_keep_gold_pw4(g, need_120_g, c1, c2, r0_5, r1_5, r2_5, r3_5, pot_reserve=pot_reserve)
 
         # minigame
         if high_sat_printer:
@@ -8118,7 +8256,7 @@ def evaluate_waka_divination_refresh(
     gold_bench = int(prof.get("gold_benchmark", 360) or 360)
     high_ammo = gold >= max(240, gold_bench - 20)
 
-    # 护城河：当前明牌池已有买得起的笔记继承彩蛋（82/1082/11082）时绝不建议洗掉
+    # 护城河：当前明牌池已有买得起的笔记继承彩蛋（82/1082/11082），或 W1~W5 2★和歌下有买得起的 #10151 预支金蛋时绝不建议洗掉
     if not is_pool_stale and any(
         is_note_egg_cfg_id(int(g.get("cfg_id", 0) or 0)) and gold >= int(g.get("price", 0) or 0)
         for g in (scored_gashapon or [])
@@ -8132,6 +8270,27 @@ def evaluate_waka_divination_refresh(
             "gold_bench": gold_bench,
             "urgency": "",
             "reason": "当前池已有笔记继承彩蛋，直接买勿刷新",
+            "short_text": "",
+        }
+    if (
+        not is_pool_stale
+        and has_waka_s2
+        and week_no <= 5
+        and any(
+            normalize_gashapon_cfg_id(int(g.get("cfg_id", 0) or 0))[0] == 10151
+            and gold >= int(g.get("price", 0) or 0)
+            for g in (scored_gashapon or [])
+        )
+    ):
+        return {
+            "available": True,
+            "recommend": False,
+            "gain_ev": 0.0,
+            "threshold": 999.0,
+            "high_ammo": high_ammo,
+            "gold_bench": gold_bench,
+            "urgency": "",
+            "reason": "当前池已有2★和歌必升级预支零花钱神蛋，直接买勿刷新",
             "short_text": "",
         }
 
@@ -8208,9 +8367,9 @@ def evaluate_waka_divination_refresh(
         note_o = True if (is_note_egg_cfg_id(int(g.get("cfg_id", 0) or 0)) or is_note_egg_exhausted(state)) else None
         kg_aft = float(keep_gold_ev(rem_g, note_egg_bought=note_o))
         ch_net = 0.0
-        if prof.get("chain_probs") and (gold - p_g) > 0:
+        if prof.get("chain_probs") and rem_g > 0:
             ce, cc = _eval_gacha_chain_addon(
-                gold - p_g,
+                rem_g,
                 state,
                 strategy,
                 keep_gold_ev,
@@ -8219,7 +8378,7 @@ def evaluate_waka_divination_refresh(
                 note_egg_bought=note_o,
                 is_sunday=(not is_wd_nogami_rf),
             )
-            cci = min(gold - p_g, int(round(cc)))
+            cci = min(rem_g, int(round(cc)))
             if ce > 0.0 and cci > 0:
                 kg_d = kg_aft - float(keep_gold_ev(max(0, rem_g - cci), note_egg_bought=note_o))
                 ch_net = max(0.0, ce - kg_d)
@@ -8378,16 +8537,19 @@ def _build_weekend_action_candidates(state: dict, strategy: dict, ctx: dict, sho
                             waka_res = 0.12 * waka_step_s
                         else:
                             waka_res = 0.0
-                        eff_m_g = min(3.30, enh_m + waka_res)
+                        eff_m_g = min(3.80, enh_m + waka_res)
                     else:
                         if gasha_profile.get("has_waka_s2") and is_gr_tier:
                             # 2★ 和歌命定：买普通金/彩蛋 100% 必升阶（含激活千圣+15%/卧云2★+10%）
                             eff_m_g = float(gasha_profile.get("waka_gold_rainbow_mult", gasha_profile.get("stat_mult", 1.0)))
+                        elif gasha_profile.get("has_waka_s2"):
+                            # 2★ 和歌对普通蓝/紫蛋维持真实 50% 占星升级率，不套用 85% 全池均值虚抬普通蓝/紫蛋
+                            eff_m_g = float(gasha_profile.get("waka_low_tier_mult", gasha_profile.get("stat_mult", 1.0)))
                         else:
                             eff_m_g = float(gasha_profile.get("stat_mult", 1.0))
                         if refreshed_s2_waka:
                             enh_m_rf = float(gasha_profile.get("enh_stat_mult", eff_m_g))
-                            eff_m_g = min(3.35, max(eff_m_g, enh_m_rf * 1.25))
+                            eff_m_g = min(3.85, max(eff_m_g, enh_m_rf * 1.25))
                     # 升级包 (#40..57 / #1119..1124)：实机 12_10 实锤扭蛋倍率同步放大训练等级跳跃（Lv+2 在 1.54× 跳 Lv1->Lv4），
                     # 但严格受 Lv5 封顶约束（同名已高/满级不再二次虚抬 fac_ev），属性部分正常乘 eff_m_g！
                     foc_idx_c = int((vis_ovr or {}).get("foc_idx") or g_meta_c.get("foc_idx") or 0)
@@ -8582,6 +8744,18 @@ def _build_weekend_action_candidates(state: dict, strategy: dict, ctx: dict, sho
 
     wl_short = f"💼{'🔥急招' if wl_urgent else ''}轻打工(+{wl_today_gold}金" + (f"·👥{wl_mates})" if wl_mates else ")")
     wh_short = f"🔨{'🔥急招' if wh_urgent else ''}重打工(-25体+{wh_today_gold}金" + (f"·👥{wh_mates})" if wh_mates else ")")
+    # 扭蛋流带野上且前期尚未拿到零用钱蛋、资金偏紧时，周末打工标注「留钱给野上」提示攒弹药目的
+    if (
+        arch_key_cand == "gacha"
+        and (not ctx.get("is_weekday_outing"))
+        and (not is_final_single_weekend)
+        and week_no <= 4
+        and bool(gasha_profile.get("has_nogami"))
+        and _get_passive_sat_allowance(state, strategy=strategy, include_friday_nogami=False) < 40.0
+        and gold < 300
+    ):
+        wl_short = f"{wl_short}·留钱给野上"
+        wh_short = f"{wh_short}·留钱给野上"
 
     # 周六未打工时，急招状态保留到周日；周六已打工时，周日急招已消耗恢复 1 倍基础工资（且不再享有急招暴富期权）
     sun_wl_keep_gold = wl_base
@@ -9424,9 +9598,10 @@ def _solve_weekend_dp_routes(
                 rem_g_c = gold - price_c + g_inst_c
                 kg_after_c = keep_gold_ev(rem_g_c, note_egg_bought=note_ovr_c, end_ps=end_ps_c)
                 chain_tail_ev = 0.0
-                if rem_chain_profile and (gold - price_c) > 0:
+                # 实机日志实锤买蛋金币（如 #10151/+1082）当场入账，紧接着即可用于后续羽濑川/春澄连抽！
+                if rem_chain_profile and rem_g_c > 0:
                     ch_ev_c, ch_cost_c = _eval_gacha_chain_addon(
-                        gold - price_c,
+                        rem_g_c,
                         state,
                         strategy,
                         keep_gold_ev,
@@ -9435,7 +9610,7 @@ def _solve_weekend_dp_routes(
                         note_egg_bought=note_ovr_c,
                         is_sunday=True,
                     )
-                    ch_cost_ci = min(gold - price_c, int(round(ch_cost_c)))
+                    ch_cost_ci = min(rem_g_c, int(round(ch_cost_c)))
                     if ch_ev_c > 0.0 and ch_cost_ci > 0:
                         kg_c_diff = (
                             kg_after_c
@@ -9466,12 +9641,19 @@ def _solve_weekend_dp_routes(
         }
         all_cont = cont_options + [stop_opt]
         all_cont.sort(key=lambda x: x["total_ev"], reverse=True)
-        # 刷出买得起的 #82/#1082/#11082 笔记彩蛋时恒优先购买
+        # 刷出买得起的 #82/#1082/#11082 笔记彩蛋时永不被停手或微弱领先覆盖；
+        # 若同池存在净总分显著更高的 T0 神蛋（如 2★和歌下必升级的 #10151 预支零花钱），则诚实按总 EV 选第一（单槽替换会原地保留 #82）
         buyable_82 = next(
             (x for x in cont_options if is_note_egg_cfg_id(int((x.get("g_item") or {}).get("cfg_id", 0) or 0))),
             None,
         )
-        top_c = buyable_82 if buyable_82 is not None else all_cont[0]
+        if buyable_82 is not None and (
+            all_cont[0]["act"] != (6, 17)
+            or all_cont[0]["total_ev"] <= buyable_82["total_ev"] + 30.0
+        ):
+            top_c = buyable_82
+        else:
+            top_c = all_cont[0]
         alt_c = next((x for x in all_cont if x is not top_c), None)
         gasha_continue_action = "buy" if top_c["act"] == (6, 17) else "stop"
         best_act = top_c["act"]
@@ -11131,9 +11313,11 @@ def _solve_weekend_dp_routes(
                 left_g = rem_after_stat_g + g_inst_g
                 end_ps_g = max(0, min(g_cap_s, int(pot_s["final_ps"]) + g_regen_s))
                 chain_addon_sun_ev = 0.0
-                if arch_key_dp == "gacha" and gasha_profile.get("chain_probs") and rem_after_stat_g > 0:
+                # 实机日志实锤买蛋金币（如 #10151/+1082）当场入账，紧接着即可用于后续羽濑川/春澄连抽（商店仍严守买前现钱 shop_bud_g 防透支）
+                chain_avail_sun = rem_after_stat_g + g_inst_g
+                if arch_key_dp == "gacha" and gasha_profile.get("chain_probs") and chain_avail_sun > 0:
                     ch_ev_s, ch_cost_s = _eval_gacha_chain_addon(
-                        rem_after_stat_g,
+                        chain_avail_sun,
                         state,
                         strategy,
                         keep_gold_ev,
@@ -11142,7 +11326,7 @@ def _solve_weekend_dp_routes(
                         note_egg_bought=note_ovr_sun,
                         is_sunday=True,
                     )
-                    ch_cost_si = min(rem_after_stat_g, int(round(ch_cost_s)))
+                    ch_cost_si = min(chain_avail_sun, int(round(ch_cost_s)))
                     if ch_ev_s > 0.0 and ch_cost_si > 0:
                         kg_s_diff = (
                             keep_gold_ev(left_g, note_egg_bought=note_ovr_sun, end_ps=end_ps_g)

@@ -476,6 +476,7 @@ def clone_state_snapshot(state: dict) -> dict:
         "mgr_max_explosive": state.get("mgr_max_explosive", 99),
         "active_states": set(state.get("active_states", set())),
         "state_rounds": dict(state.get("state_rounds", {})),
+        "active_gold_task": dict(state["active_gold_task"]) if isinstance(state.get("active_gold_task"), dict) else None,
         "cur_story": state.get("cur_story", ("unknown", "未知事件")),
         "store_open": state.get("store_open", False),
         "store_items": [dict(x) for x in state.get("store_items", [])],

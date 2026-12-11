@@ -989,6 +989,108 @@ class TestIssue24To26GachaWakaNogamiAndShiragami(unittest.TestCase):
         self.assertGreater(by_cid[113]["ev"], by_cid[98]["ev"] + 80.0)
         self.assertGreater(by_cid[10151]["net_ev"], by_cid[98]["net_ev"] + 80.0)
 
+    def test_issue23_dec12_waka2_10151_nogami_save_work_and_blue_value(self) -> None:
+        """Issue #23 (2026-12-12) 专项回归：2★和歌 #10151 登顶+连抽即时入账、无零用钱蛋周末留钱给野上、免耗体蓝蛋反超紫蛋与状态蛋。"""
+        talents_full = {
+            1037: {103701: 6, 10371: 1, 10372: 1},
+            1036: {103601: 6, 10361: 1, 10362: 1},
+            1029: {102901: 6, 10291: 1, 10292: 1},
+            1021: {102101: 6, 10212: 1},
+            1032: {103201: 6, 10322: 1},
+        }
+        base_st = sm.make_initial_state()
+        base_st["main_char_id"] = 1037
+        base_st["teammate_char_ids"] = [1036, 1029, 1021, 1032]
+        base_st["char_talents"] = talents_full
+        base_st["round_type"] = 2
+        base_st["weekend_day"] = 2
+        base_st["exp_round"] = 14
+        base_st["round"] = 10
+        base_st["ps"] = 95
+        base_st["ps_max"] = 130
+        base_st["gold"] = 120
+        base_st["props"] = {k: 450 for k in range(101, 107)}
+        base_st["prop_max"] = {k: 1850 for k in range(101, 107)}
+        base_st["weekend_selections"] = {
+            17: {"sel_id": 17, "status": 1},
+            6: {"sel_id": 6, "status": 1},
+            19: {"sel_id": 19, "ps_cost": 0, "base_gold": 60, "tips_gold": 20, "total_gold": 80, "status": 1},
+            20: {"sel_id": 20, "ps_cost": -25, "base_gold": 110, "tips_gold": 30, "total_gold": 140, "status": 1},
+            13: {"sel_id": 13, "status": 1},
+            14: {"sel_id": 14, "status": 1},
+        }
+
+        # 1) 2★和歌下 W2 周日与连抽第 2 颗：#10151 净 EV 稳超 #82 与 #114，连抽吃满当场入账金且不被 #82 硬覆盖
+        st_10151 = copy.deepcopy(base_st)
+        st_10151["gashapon_list"] = [
+            {"idx": 1, "cfg_id": 10151, "price": 90, "mates": 0},
+            {"idx": 2, "cfg_id": 82, "price": 110, "mates": 0},
+            {"idx": 3, "cfg_id": 114, "price": 110, "mates": 0},
+        ]
+        wk_sun = ev.evaluate_weekend_and_shop(st_10151, self.gacha_strat)
+        self.assertEqual(wk_sun["best_act"], (6, 17))
+        self.assertEqual(wk_sun["scored_gashapon"][0]["cfg_id"], 10151)
+        by_c = {g["cfg_id"]: g for g in wk_sun["scored_gashapon"]}
+        self.assertGreater(by_c[10151]["net_ev"], by_c[114]["net_ev"] + 150.0)
+        self.assertGreater(by_c[10151]["net_ev"], by_c[82]["net_ev"] + 200.0)
+
+        st_cont = copy.deepcopy(st_10151)
+        st_cont["gasha_is_continue"] = True
+        st_cont["gasha_select_cnt"] = 1
+        wk_cont = ev.evaluate_weekend_and_shop(st_cont, self.gacha_strat)
+        self.assertEqual(wk_cont["gasha_continue_action"], "buy")
+        self.assertIn("得300金", wk_cont["best_compact"])
+        by_cc = {g["cfg_id"]: g for g in wk_cont["scored_gashapon"]}
+        # 当场入账金币解锁后续连抽，continue_net_ev 显著高于单卡 net_ev
+        self.assertGreater(by_cc[10151]["continue_net_ev"], by_cc[10151]["net_ev"] + 60.0)
+        # 2★和歌 W2 池内有买得起的 #10151 时严禁建议和歌占卜洗掉
+        st_rf = copy.deepcopy(st_10151)
+        st_rf["gashapon_list"][1] = {"idx": 2, "cfg_id": 4, "price": 50, "mates": 0}
+        wk_rf = ev.evaluate_weekend_and_shop(st_rf, self.gacha_strat)
+        self.assertFalse((wk_rf.get("waka_refresh_advice") or {}).get("recommend", False))
+
+        # 2) 无零用钱蛋 + 带野上：W2 周六/周日 180 金遇普通池优先选打工留钱给野上；拿到 #60 (state:492) 后解除紧缺
+        st_wk = copy.deepcopy(base_st)
+        st_wk["exp_round"] = 13
+        st_wk["weekend_day"] = 1
+        st_wk["gold"] = 180
+        st_wk["gashapon_list"] = [
+            {"idx": 1, "cfg_id": 11, "price": 70, "mates": 0},
+            {"idx": 2, "cfg_id": 5, "price": 50, "mates": 0},
+            {"idx": 3, "cfg_id": 1, "price": 50, "mates": 0},
+        ]
+        wk_no_sat = ev.evaluate_weekend_and_shop(st_wk, self.gacha_strat)
+        self.assertEqual(wk_no_sat["best_act"][0], 8)
+        self.assertIn("留钱给野上", wk_no_sat["best_compact"])
+
+        st_sun_no = copy.deepcopy(st_wk)
+        st_sun_no["exp_round"] = 14
+        st_sun_no["weekend_day"] = 2
+        wk_sun_no = ev.evaluate_weekend_and_shop(st_sun_no, self.gacha_strat)
+        self.assertEqual(wk_sun_no["best_act"][0], 8)
+        self.assertIn("留钱给野上", wk_sun_no["best_compact"])
+
+        # 已有 #60 周六+110金后，现金压力显著缓解，周末遇同池恢复正常扭蛋不再标「留钱给野上」
+        st_sun_has = copy.deepcopy(st_sun_no)
+        st_sun_has["active_states"] = {492}
+        wk_sun_has = ev.evaluate_weekend_and_shop(st_sun_has, self.gacha_strat)
+        self.assertEqual(wk_sun_has["best_act"], (6, 17))
+        self.assertNotIn("留钱给野上", wk_sun_has["best_compact"])
+
+        # 3) 免耗体蓝色专注 #1109 (45金) 反超普通紫蛋 #11 (70金) 与高价状态蛋 #98 (90金)，且 2★和歌区分蓝/紫 vs 金/彩升阶率
+        prof = ev.calc_gacha_lineup_profile(st_wk, self.gacha_strat)
+        self.assertLess(prof["waka_low_tier_mult"], prof["waka_gold_rainbow_mult"])
+        st_blue = copy.deepcopy(st_wk)
+        st_blue["gashapon_list"] = [
+            {"idx": 1, "cfg_id": 1109, "price": 45, "mates": 0},
+            {"idx": 2, "cfg_id": 11, "price": 70, "mates": 0},
+            {"idx": 3, "cfg_id": 98, "price": 90, "mates": 0},
+        ]
+        wk_blue = ev.evaluate_weekend_and_shop(st_blue, self.gacha_strat)
+        by_b = {g["cfg_id"]: g for g in wk_blue["scored_gashapon"]}
+        self.assertGreater(by_b[1109]["net_ev"], by_b[11]["net_ev"] + 15.0)
+        self.assertGreater(by_b[1109]["net_ev"], by_b[98]["net_ev"] + 15.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2242,7 +2242,8 @@ class TestW1CashflowAndShantangStockFixes(unittest.TestCase):
                 ]
             return st
 
-        # 1) 龙宫寺 W4 周日 520 金 / 580 金：raw best_ev > 1200 且满足预算单调性，但 net_best_ev 与 headline 归一化至正常净增区间
+        # 1) 龙宫寺 W4 周日 520 金 / 580 金：raw best_ev > 1200 且满足预算单调性，net_best_ev 剥离底仓势能
+        #    （520 金打工跨 580 线救活 4 天买单含 +280 达标悬崖，真实净增 ~388 EV；580 金已过线不虚胖 < 80 EV）
         st_520 = _make_wk_state(28, 2, 520, active_task=ryu_task)
         st_580 = _make_wk_state(28, 2, 580, active_task=ryu_task)
         wk_520 = lc.evaluate_weekend_and_shop(st_520, self.strategy)
@@ -2251,7 +2252,8 @@ class TestW1CashflowAndShantangStockFixes(unittest.TestCase):
         self.assertGreaterEqual(wk_580["best_ev"], wk_520["best_ev"])
         self.assertAlmostEqual(wk_520["net_best_ev"], round(wk_520["best_ev"] - wk_520["base_keep_gold_ev"], 1), places=1)
         self.assertAlmostEqual(wk_580["net_best_ev"], round(wk_580["best_ev"] - wk_580["base_keep_gold_ev"], 1), places=1)
-        self.assertLess(wk_520["net_best_ev"], 150.0)
+        self.assertGreater(wk_520["net_best_ev"], 300.0)
+        self.assertLess(wk_520["net_best_ev"], 500.0)
         self.assertLess(wk_580["net_best_ev"], 80.0)
         self.assertIn(f"EV:{wk_520['net_best_ev']:.0f}", wk_520["headline"])
         self.assertIn(f"EV:{wk_580['net_best_ev']:.0f}", wk_580["headline"])
@@ -2264,11 +2266,12 @@ class TestW1CashflowAndShantangStockFixes(unittest.TestCase):
             places=1,
         )
 
-        # 2) 周六带百目鬼加训 + 650 金任务：scored_sat_trains 同步输出 net_route_ev，与 base_keep_gold_ev 精确恒等
+        # 2) 周六带百目鬼加训 + 650 金任务（460 金差 120 金，两天跨 580 线含 +280 救活买单奖，net_best 远低于 raw 1400+ 底仓虚胖）
         st_sat = _make_wk_state(27, 1, 460, active_task=ryu_task, weekend_train=True)
         wk_sat = lc.evaluate_weekend_and_shop(st_sat, self.strategy)
         self.assertGreater(wk_sat["base_keep_gold_ev"], 900.0)
-        self.assertLess(wk_sat["net_best_ev"], 350.0)
+        self.assertGreater(wk_sat["net_best_ev"], 350.0)
+        self.assertLess(wk_sat["net_best_ev"], 650.0)
         self.assertIn(f"两天EV:{wk_sat['net_best_ev']:.0f}", wk_sat["headline"])
         top_tr = wk_sat["scored_sat_trains"][0]
         self.assertAlmostEqual(
@@ -2282,6 +2285,86 @@ class TestW1CashflowAndShantangStockFixes(unittest.TestCase):
         wk_r48 = lc.evaluate_weekend_and_shop(st_r48, self.strategy)
         self.assertEqual(wk_r48["base_keep_gold_ev"], 0.0)
         self.assertEqual(wk_r48["net_best_ev"], wk_r48["best_ev"])
+
+    def test_ryuguji_sat_gold_egg_and_w4_deadline_cliff_guard(self):
+        """实机回归(2026-12-09/12-12)：龙宫寺650金心愿期 #58~#60 周六补助同源计价 + W4 死线周日 580 金 0/1 护栏 + 快照保留心愿。"""
+        ryu_task = {"id": 116, "status": 1, "target": 650, "progress": 410, "left_round": 28, "deadline_round": 31}
+
+        # 1) clone_state_snapshot 必须深拷贝 active_gold_task（修复离线复盘漏心愿上下文）
+        st_snap = lc.make_initial_state()
+        st_snap["active_gold_task"] = dict(ryu_task)
+        st_cloned = lc.clone_state_snapshot(st_snap)
+        self.assertEqual(st_cloned.get("active_gold_task"), ryu_task)
+        st_cloned["active_gold_task"]["progress"] = 999
+        self.assertEqual(st_snap["active_gold_task"]["progress"], 410)
+
+        # 2) W2 周日 ER=14 (410 金) 遇 #60 (100金 换后续 4 个周六共 +440金，R31 死线前净赚 +120金)：
+        #    必须强烈压倒 轻打工(+70金) 成为首选（修复旧版净 EV 仅 31.8 被轻打工 128 暴打的双标 Bug）
+        st_w2 = _make_wk_state(
+            exp_round=14,
+            round_no=10,
+            ps=66,
+            gold=410,
+            weekend_day=2,
+            gashapon_list=[
+                {"idx": 1, "cfg_id": 60, "price": 100, "mates": 0},
+                {"idx": 2, "cfg_id": 17, "price": 100, "mates": 0},
+            ],
+        )
+        st_w2["main_char_id"] = 1002
+        st_w2["active_gold_task"] = dict(ryu_task)
+        wk_w2 = lc.evaluate_weekend_and_shop(st_w2, self.strategy)
+        by_cid = {g["cfg_id"]: g for g in wk_w2["scored_gashapon"]}
+        self.assertGreater(by_cid[60]["net_ev"], 200.0, f"W2 #60 龙宫寺心愿期应 >200 净EV: {by_cid[60]}")
+        self.assertEqual(wk_w2["best_act"], (6, 17), f"W2 410金遇#60必须首选抽扭蛋而非打工: {wk_w2['headline']}")
+
+        # 3) W4 死线周日 ER=28 (602 金，eff_target=580，只有 22 金余量)：
+        #    - 遇 5折街机(-50金 -> 552 < 580) 与 5折30金街机(-30金 -> 572 < 580) 与 #60(-100金, 死线前 pre_sats=0)：
+        #      必须全部拦截，绝不推荐花穿 580 金导致 R31 650 金任务暴毙！
+        #    - 610 金（刚好安全花 30 金剩 580）放行 30 金街机；630 金（刚好安全花 50 金剩 580）放行 50 金困难街机；
+        #    - raw best_ev 全程严格满足预算单调性。
+        st_w4 = _make_wk_state(
+            exp_round=28,
+            round_no=19,
+            ps=125,
+            gold=602,
+            weekend_day=2,
+            gashapon_list=[{"idx": 1, "cfg_id": 60, "price": 100, "mates": 0}],
+        )
+        st_w4["minigame_list"] = [
+            {"idx": 1, "game_id": 9, "price": 50, "mates": 1},   # 5折弹跳困难(50金)
+            {"idx": 2, "game_id": 34, "price": 30, "mates": 0},  # 5折运控简单(30金)
+        ]
+        st_w4["main_char_id"] = 1002
+        st_w4["active_gold_task"] = dict(ryu_task)
+        st_w4["weekend_special"] = {"minigame": True}
+        wk_602 = lc.evaluate_weekend_and_shop(st_w4, self.strategy)
+        self.assertNotIn(
+            wk_602["best_act"],
+            ((3, 6), (6, 17)),
+            f"W4 死线周日 602 金绝不可推荐花穿 580 金的街机或延迟发钱蛋: {wk_602['headline']}",
+        )
+        self.assertLess(wk_602["scored_gashapon"][0]["net_ev"], -100.0)
+
+        st_610 = lc.clone_state_snapshot(st_w4)
+        st_610["gold"] = 610
+        wk_610 = lc.evaluate_weekend_and_shop(st_610, self.strategy)
+        self.assertEqual(wk_610["best_act"], (3, 6))
+        self.assertIn("运控", wk_610["headline"])
+
+        st_630 = lc.clone_state_snapshot(st_w4)
+        st_630["gold"] = 630
+        wk_630 = lc.evaluate_weekend_and_shop(st_630, self.strategy)
+        self.assertEqual(wk_630["best_act"], (3, 6))
+        self.assertIn("弹跳", wk_630["headline"])
+
+        prev_raw = -1e9
+        for g_chk in (480, 520, 580, 602, 610, 630, 700):
+            s_chk = lc.clone_state_snapshot(st_w4)
+            s_chk["gold"] = g_chk
+            r_chk = lc.evaluate_weekend_and_shop(s_chk, self.strategy)
+            self.assertGreaterEqual(r_chk["best_ev"], prev_raw - 1e-6, f"预算单调性在 gold={g_chk} 破坏")
+            prev_raw = r_chk["best_ev"]
 
 
 class TestFridayAndZeroFailShieldVpsFixes(unittest.TestCase):

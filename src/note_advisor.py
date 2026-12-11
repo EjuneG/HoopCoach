@@ -667,8 +667,76 @@ def format_harmony_targets(note: dict, chars: dict, active_core_id: Optional[int
     return "/".join(parts)
 
 
+SUPERPOWER_ENTRY_IDS = (314, 315, 316, 317)
+# 实机配表（inheritance_rules.json）单次触发全六维总计原始均值（per_stat_avg × 6）：
+# 314 彩(7阶): 1★=228, 2★=255, 3★=285 | 317 红(6阶): 156/180/204 | 316 金(5阶): 114/126/138 | 315 紫(4阶): 78/90/102
+SUPERPOWER_RAW_MEAN_6D = {
+    314: {1: 228.0, 2: 255.0, 3: 285.0},
+    317: {1: 156.0, 2: 180.0, 3: 204.0},
+    316: {1: 114.0, 2: 126.0, 3: 138.0},
+    315: {1: 78.0, 2: 90.0, 3: 102.0},
+}
+# 实机 248 轮次暴露 × 576 条训练词条双证的高星触发率阶跃（40满档基准）：
+# 彩 1★=56% / 2★=63% / 3★=75%（同局配对 3★ 73.3% vs 2★ 64.0%；单轮期望 1★≈128 / 2★≈161 / 3★≈214）
+SUPERPOWER_BASE_TRIG_PROB = {1: 0.56, 2: 0.63, 3: 0.75}
+SUPERPOWER_RANK_TO_EID = {7: 314, 6: 317, 5: 316, 4: 315}
+# 仅扫过正面、尚未落日志背面词条的 4~7 阶笔记采用保守中性先验（约 1.7★ 等效：低于已证实 2★、略高于已证实 1★）
+SUPERPOWER_UNKNOWN_PRIOR_FRAC = 0.59
+SUPERPOWER_EVAL_WEIGHT = 0.90
+
+
+def get_note_superpower_info(note: dict) -> dict:
+    """
+    提取单本笔记的『经理的超能力』(entry_id 314~317) 星级与 40 满档基准单轮六维原始属性期望。
+    严格区分三种状态：
+      - known=True, star in 1..3：日志已实锤星级，按『配表均值 × 星级实测触发率』计价；
+      - known=True, star == 0：已拿全背面词条(log_gt / ≥5特殊词条)但确认无超能力，记 0；
+      - known=False, star is None：仅扫正面视觉卡(rank 4~7)给保守中性先验，虚拟空笔记(rank=0)记 0。
+    """
+    if not isinstance(note, dict):
+        return {"known": False, "entry_id": 0, "star": None, "ev_per_round": 0.0}
+    sp_entries = note.get("special_entries") or []
+    best_eid = 0
+    best_star = 0
+    total_ev = 0.0
+    for item in sp_entries:
+        if not isinstance(item, dict):
+            continue
+        eid = int(item.get("entry_id") or 0)
+        if eid in SUPERPOWER_RAW_MEAN_6D:
+            st = max(1, min(3, int(item.get("star") or 1)))
+            ev = SUPERPOWER_RAW_MEAN_6D[eid][st] * SUPERPOWER_BASE_TRIG_PROB[st]
+            total_ev += ev
+            if st > best_star or (st == best_star and eid == 314):
+                best_star = st
+                best_eid = eid
+    if best_star > 0:
+        return {
+            "known": True,
+            "entry_id": best_eid,
+            "star": best_star,
+            "ev_per_round": round(total_ev, 1),
+        }
+
+    pl = str(note.get("precision_layer") or "")
+    if pl == "log_gt" or len(sp_entries) >= 5:
+        return {"known": True, "entry_id": 0, "star": 0, "ev_per_round": 0.0}
+
+    rank = int(note.get("rank") or 0)
+    if rank in SUPERPOWER_RANK_TO_EID:
+        eid = SUPERPOWER_RANK_TO_EID[rank]
+        prior_ev = SUPERPOWER_RAW_MEAN_6D[eid][2] * SUPERPOWER_UNKNOWN_PRIOR_FRAC
+        return {
+            "known": False,
+            "entry_id": eid,
+            "star": None,
+            "ev_per_round": round(prior_ev, 1),
+        }
+    return {"known": False, "entry_id": 0, "star": None, "ev_per_round": 0.0}
+
+
 def format_note_highlights(note: dict, target_rec_stats: Optional[list] = None) -> str:
-    """将笔记的核心亮点（上限因子、属性因子、高星剧本因子）浓缩为简短可读标签。"""
+    """将笔记的核心亮点（上限因子、属性因子、经理超能力、高星剧本/位置因子）浓缩为简短可读标签。"""
     parts = []
     rec_set = set(int(x) for x in (target_rec_stats or []))
 
@@ -690,8 +758,16 @@ def format_note_highlights(note: dict, target_rec_stats: Optional[list] = None) 
         )
         parts.append(stat_str)
 
+    sp_info = get_note_superpower_info(note)
+    if sp_info["known"] and (sp_info["star"] or 0) > 0:
+        parts.append(f"✨超能力{sp_info['star']}★")
+
     sp = note.get("special_entries", [])
-    high_sp = [x for x in sp if x.get("type") in (101, 102, 103, 3) or x.get("star", 1) >= 2]
+    high_sp = [
+        x for x in sp
+        if int(x.get("entry_id") or 0) not in SUPERPOWER_ENTRY_IDS
+        and (x.get("type") in (101, 102, 103, 3) or x.get("star", 1) >= 2)
+    ]
     if high_sp:
         parts.append(f"{high_sp[0]['name']}{high_sp[0]['star']}★")
     elif note.get("position_sticker"):
@@ -3289,6 +3365,23 @@ def evaluate_compatibility(core_id: int, note1: dict, note2: dict, rel_scores: d
         tier_bonus = total_compat * 0.6
         compat_tier_note = ""
 
+    # 经理的超能力 (entry_id 314~317) 双乘区实证期望：
+    # 实机 248 轮次暴露实锤高星同时拉升单次数值与触发概率（彩 1★56%×228≈128 / 2★63%×255≈161 / 3★75%×285≈214）；
+    # 30~39 契合档单本实测非 501 触发条数约为 40 满档的 88%（10.17 vs 11.50），据此折算单轮期望并纳入综合评分，
+    # 令「30+契合 双彩3★」能够合理反超「40契合 双彩1★」，同时保持 40 满档在同星/高星下的优势。
+    sp1 = get_note_superpower_info(note1)
+    sp2 = get_note_superpower_info(note2)
+    if total_compat >= 60:
+        compat_sp_mult = 1.05
+    elif total_compat >= 40:
+        compat_sp_mult = 1.00
+    elif total_compat >= 30:
+        compat_sp_mult = 0.88
+    else:
+        compat_sp_mult = (avg_trig / 7.5) * (learn_times / 5.0)
+    sp_ev_per_round = (sp1["ev_per_round"] + sp2["ev_per_round"]) * compat_sp_mult
+    sp_score_bonus = sp_ev_per_round * SUPERPOWER_EVAL_WEIGHT
+
     eval_score = (
         expected_total_triggers * 8.0
         + tier_bonus
@@ -3296,6 +3389,7 @@ def evaluate_compatibility(core_id: int, note1: dict, note2: dict, rel_scores: d
         + matched_cap_gain * 0.12
         + total_cap_gain * 0.05
         + matched_stat_gain * 0.10
+        + sp_score_bonus
     )
 
     return {
@@ -3325,6 +3419,12 @@ def evaluate_compatibility(core_id: int, note1: dict, note2: dict, rel_scores: d
         "avg_note_score": round(avg_note_score, 1),
         "matched_cap_gain": matched_cap_gain,
         "total_cap_gain": total_cap_gain,
+        "sp_star_1": sp1["star"],
+        "sp_star_2": sp2["star"],
+        "sp_known_1": sp1["known"],
+        "sp_known_2": sp2["known"],
+        "sp_ev_per_round": round(sp_ev_per_round, 1),
+        "sp_score_bonus": round(sp_score_bonus, 1),
         "eval_score": round(eval_score, 1),
     }
 
@@ -3478,7 +3578,8 @@ def recommend_notes_for_character(core_id: int, chars: dict, rules: dict, rel_sc
             for k_str, v in n.get("stat_bonuses", {}).items():
                 if int(k_str) in rec_set:
                     m_stat += int(v)
-            q_val = sc * 0.175 + m_cap * 0.12 + t_cap * 0.05 + m_stat * 0.10
+            sp_ev = get_note_superpower_info(n)["ev_per_round"]
+            q_val = sc * 0.175 + m_cap * 0.12 + t_cap * 0.05 + m_stat * 0.10 + sp_ev * SUPERPOWER_EVAL_WEIGHT
             buckets.setdefault((aid, h_bonus), []).append((q_val, sc, n))
         pruned: list = []
         for items in buckets.values():
@@ -3625,6 +3726,13 @@ def format_character_note_advice_terminal(adv: dict) -> str:
         "-" * 88,
     ]
 
+    def _fmt_sp_header(cb: dict) -> str:
+        if not (cb.get("sp_known_1") or cb.get("sp_known_2")):
+            return ""
+        s1 = f"{cb['sp_star_1']}★" if cb.get("sp_known_1") else "?"
+        s2 = f"{cb['sp_star_2']}★" if cb.get("sp_known_2") else "?"
+        return f" | ✨超能力 {s1}+{s2}"
+
     if adv["borrow_combos"]:
         lines.append("🔥 一、顶配借用方案（1自备 + 1已记录好友助战，冲高分首选）：")
         for idx, cb in enumerate(adv["borrow_combos"][:3], 1):
@@ -3635,8 +3743,9 @@ def format_character_note_advice_terminal(adv: dict) -> str:
             hl2 = format_note_highlights(nb, rec_stats)
             mark = "👑 首选" if idx == 1 else f"#{idx} 备选"
             tier_note = f" | {cb['compat_tier_note']}" if cb.get("compat_tier_note") else ""
+            sp_note = _fmt_sp_header(cb)
             lines.append(
-                f"  {mark} 👉 【契合 {cb['total_compat']}分 · {cb['rank_name']}(Lv.{cb['level']}) | {cb['learn_times']}次学习 × 单次{cb['trig_min']}~{cb['trig_max']}词条 (期望{cb['expected_triggers']}条){tier_note}】"
+                f"  {mark} 👉 【契合 {cb['total_compat']}分 · {cb['rank_name']}(Lv.{cb['level']}) | {cb['learn_times']}次学习 × 单次{cb['trig_min']}~{cb['trig_max']}词条 (期望{cb['expected_triggers']}条){sp_note}{tier_note}】"
             )
             lines.append(
                 f"     ├─ 📗 自备：{n1['actor_name']} ({QUALITY_NAMES.get(n1['rank'], '')} {n1['score']}分 | 关系+{cb['r1']} {h1}) ➔ {hl1}"
@@ -3655,8 +3764,9 @@ def format_character_note_advice_terminal(adv: dict) -> str:
             hl2 = format_note_highlights(n2, rec_stats)
             mark = "⭐ 首选" if idx == 1 else f"#{idx} 备选"
             tier_note = f" | {cb['compat_tier_note']}" if cb.get("compat_tier_note") else ""
+            sp_note = _fmt_sp_header(cb)
             lines.append(
-                f"  {mark} 👉 【契合 {cb['total_compat']}分 · {cb['rank_name']}(Lv.{cb['level']}) | {cb['learn_times']}次学习 × 单次{cb['trig_min']}~{cb['trig_max']}词条 (期望{cb['expected_triggers']}条){tier_note}】"
+                f"  {mark} 👉 【契合 {cb['total_compat']}分 · {cb['rank_name']}(Lv.{cb['level']}) | {cb['learn_times']}次学习 × 单次{cb['trig_min']}~{cb['trig_max']}词条 (期望{cb['expected_triggers']}条){sp_note}{tier_note}】"
             )
             lines.append(
                 f"     ├─ 📗 自备1：{n1['actor_name']} ({QUALITY_NAMES.get(n1['rank'], '')} {n1['score']}分 | 关系+{cb['r1']} {h1}) ➔ {hl1}"

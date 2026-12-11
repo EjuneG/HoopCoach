@@ -198,18 +198,28 @@ class TestNonTrainingArchetypes(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_keep_gold_ev_all_weeks_switches_concave_and_monotone(self) -> None:
         exp_rounds_by_week = (6, 13, 20, 27, 34, 41)
-        g_grid = list(range(0, 701, 5))
+        g_grid = list(range(0, 1001, 5))
         for sname in ("store_flow", "gacha_flow", "minigame_flow"):
             strat = self.strats[sname]
-            hasegawa_opts = (False, True) if sname == "gacha_flow" else (False,)
+            lineup_opts = (
+                (
+                    ([], {}),
+                    ([1029], {1029: {102901: 5}}),
+                    ([1029, 1037], {1029: {102901: 5}, 1037: {103701: 5}}),
+                    ([1029, 1037, 1036], {1029: {102901: 6, 10292: 1}, 1037: {103701: 6, 10372: 1}, 1036: {103601: 6, 10361: 1, 10362: 1}}),
+                )
+                if sname == "gacha_flow"
+                else (([], {}),)
+            )
             for er in exp_rounds_by_week:
                 for note_done in (False, True):
                     for sat_printer in (False, True):
-                        for has_has in hasegawa_opts:
+                        for tms, ctals in lineup_opts:
                             for end_ps in (None, 64, 72, 110):
                                 st = _make_state(
                                     main_id=1002,
-                                    teammates=[1029] if has_has else [],
+                                    teammates=tms,
+                                    char_talents=ctals,
                                     exp_round=er,
                                     round_no=max(1, er - 2),
                                     active_states={323} if sat_printer else set(),
@@ -223,7 +233,7 @@ class TestNonTrainingArchetypes(unittest.TestCase):
                                     self.assertGreaterEqual(
                                         vals[i],
                                         vals[i - 1] - 1e-9,
-                                        f"keep_gold 非单调: {sname} er={er} note={note_done} pr={sat_printer} end_ps={end_ps} g={g_grid[i]}",
+                                        f"keep_gold 非单调: {sname} er={er} note={note_done} pr={sat_printer} tms={tms} end_ps={end_ps} g={g_grid[i]}",
                                     )
                                 for i in range(1, len(vals) - 1):
                                     d_left = vals[i] - vals[i - 1]
@@ -231,7 +241,7 @@ class TestNonTrainingArchetypes(unittest.TestCase):
                                     self.assertLessEqual(
                                         d_right,
                                         d_left + 0.025,
-                                        f"keep_gold 非凹: {sname} er={er} note={note_done} pr={sat_printer} end_ps={end_ps} g={g_grid[i]} d_l={d_left} d_r={d_right}",
+                                        f"keep_gold 非凹: {sname} er={er} note={note_done} pr={sat_printer} tms={tms} end_ps={end_ps} g={g_grid[i]} d_l={d_left} d_r={d_right}",
                                     )
 
     # ------------------------------------------------------------------

@@ -503,6 +503,15 @@ export function renderPlannerNotes() {
     </div>
   `;
 
+  const renderSpBadge = (cb) => {
+    if (isGenericFallback || !(cb.sp_known_1 || cb.sp_known_2)) return "";
+    const s1 = cb.sp_known_1 ? `${cb.sp_star_1}★` : "?";
+    const s2 = cb.sp_known_2 ? `${cb.sp_star_2}★` : "?";
+    const knownSum = (cb.sp_known_1 ? Number(cb.sp_star_1 || 0) : 0) + (cb.sp_known_2 ? Number(cb.sp_star_2 || 0) : 0);
+    const cls = knownSum >= 5 ? "badge badge-gold" : "badge";
+    return `<span class="${cls}" title="两本笔记『经理的超能力』星级（彩3★单轮期望约+214原始，高于彩1★约+128）">✨ 超能力 ${s1}+${s2}</span>`;
+  };
+
   const bannerHtml = isGenericFallback
     ? '<div class="panel-sub" style="margin-bottom:8px">◆ 暂未同步个人笔记池，以下基于全角色关系矩阵给出通用最高契合双搭档参考（优先挑选带对应主属性上限词条的高分笔记）</div>'
     : "";
@@ -512,6 +521,7 @@ export function renderPlannerNotes() {
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
           <span class="badge ${idx === 0 ? "badge-green" : "badge-blue"}">#${idx + 1} 契合 ${cb.total_compat} (${esc(cb.rank_name)})</span>
           <span class="badge">${cb.learn_times}次学 · 期望 ${cb.expected_triggers} 词条</span>
+          ${renderSpBadge(cb)}
         </div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
           <span class="panel-sub" style="margin:0">${isGenericFallback ? "全图鉴 0★ 基准相性" : `均分 ${cb.avg_note_score} · 匹配上限 +${cb.matched_cap_gain}`}</span>

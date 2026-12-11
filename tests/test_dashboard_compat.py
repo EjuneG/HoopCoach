@@ -380,6 +380,78 @@ class TestDashboardCompatibility(unittest.TestCase):
         self.assertEqual(merged["harmony_entries"]["1030"], [3, 1, 1])
         self.assertEqual(merged["harmony_bonus"], 14)
 
+    def test_superpower_scoring_highlights_and_pruning(self) -> None:
+        """验证经理超能力双乘区打分、高亮点显式防吞以及无损剪枝保留 3★ 超能力。"""
+        def _mk_note(nid, aid, name, score, sp_star, rank=7, layer="log_gt", harmony=None, cap=None, stat=None):
+            sp_entries = [{"entry_id": 201, "name": "控卫适性", "star": 1, "type": 3}]
+            if sp_star is not None and sp_star > 0:
+                sp_entries.append({"entry_id": 314, "name": "经理的超能力", "star": sp_star, "type": 103})
+            return {
+                "note_id": str(nid),
+                "actor_id": aid,
+                "actor_name": name,
+                "rank": rank,
+                "score": score,
+                "precision_layer": layer,
+                "harmony_targets": harmony or {},
+                "cap_bonuses": cap or {},
+                "stat_bonuses": stat or {},
+                "special_entries": sp_entries if layer == "log_gt" else [],
+            }
+
+        # 1. get_note_superpower_info 三态准确区分：已知 1★/2★/3★、已知 0★、视觉仅正面未知先验、虚拟 0 阶
+        sp3 = na.get_note_superpower_info(_mk_note(1, 1030, "真崎", 650, 3))
+        sp2 = na.get_note_superpower_info(_mk_note(2, 1030, "真崎", 632, 2))
+        sp1 = na.get_note_superpower_info(_mk_note(3, 1007, "闪堂", 587, 1))
+        sp0 = na.get_note_superpower_info(_mk_note(4, 1007, "闪堂", 580, 0, layer="log_gt"))
+        sp_unk = na.get_note_superpower_info(_mk_note(5, 1009, "克拉丽丝", 600, None, layer="visual_front"))
+        sp_virt = na.get_note_superpower_info({"actor_id": 1009, "rank": 0, "score": 0})
+
+        self.assertTrue(sp3["known"] and sp3["star"] == 3)
+        self.assertTrue(sp0["known"] and sp0["star"] == 0 and sp0["ev_per_round"] == 0.0)
+        self.assertFalse(sp_unk["known"])
+        self.assertIsNone(sp_unk["star"])
+        self.assertGreater(sp3["ev_per_round"], sp2["ev_per_round"])
+        self.assertGreater(sp2["ev_per_round"], sp_unk["ev_per_round"])
+        self.assertGreater(sp_unk["ev_per_round"], sp1["ev_per_round"])
+        self.assertEqual(sp_virt["ev_per_round"], 0.0)
+
+        # 2. format_note_highlights 不再被排在前面的「控卫适性1★」吞掉「经理的超能力3★」
+        n_mzk = _mk_note(10, 1030, "真崎", 650, 3, cap={"101": 157}, stat={"106": 87})
+        hl = na.format_note_highlights(n_mzk, [101, 106])
+        self.assertIn("✨超能力3★", hl)
+        self.assertIn("控卫适性1★", hl)
+
+        # 3. 龙宫寺(1002)：33分优 双彩3★ 应显著反超 40分优 双彩1★
+        n_sd_3 = _mk_note(11, 1007, "闪堂", 690, 3, harmony={"1002": 1}, cap={"102": 155}, stat={"102": 86})
+        n_sd_1 = _mk_note(12, 1007, "闪堂", 587, 1, harmony={"1002": 2}, cap={"101": 144}, stat={"102": 63})
+        n_cl_1 = _mk_note(13, 1009, "克拉丽丝", 565, 1, cap={"101": 164}, stat={"105": 75})
+        ev_33_s3 = na.evaluate_compatibility(1002, n_mzk, n_sd_3, self.rel_scores, self.rules, [101, 106])
+        ev_40_s1 = na.evaluate_compatibility(1002, n_sd_1, n_cl_1, self.rel_scores, self.rules, [101, 106])
+        self.assertEqual(ev_33_s3["total_compat"], 33)
+        self.assertEqual(ev_40_s1["total_compat"], 40)
+        self.assertGreater(ev_33_s3["eval_score"], ev_40_s1["eval_score"])
+        self.assertEqual((ev_33_s3["sp_star_1"], ev_33_s3["sp_star_2"]), (3, 3))
+
+        # 4. _prune_by_actor_star 在同桶拥挤(>12本借用)时不裁掉分数略低但带彩3★超能力的笔记
+        borrowed = {}
+        for i in range(15):
+            borrowed[f"b_{i}"] = _mk_note(
+                200 + i, 1007, "闪堂", 610 + i, 1, harmony={"1002": 1}, cap={"101": 150}
+            )
+        borrowed["b_sp3"] = _mk_note(
+            299, 1007, "闪堂", 605, 3, harmony={"1002": 1}, cap={"101": 150}
+        )
+        pool = {
+            "min_kept_rank": 5,
+            "owned_actors": [1002, 1030, 1007],
+            "own_notes": {"o_1": n_mzk},
+            "borrowed_notes": borrowed,
+        }
+        adv = na.recommend_notes_for_character(1002, self.chars, self.rules, self.rel_scores, pool)
+        self.assertTrue(adv["borrow_combos"])
+        self.assertEqual(adv["borrow_combos"][0]["note2"]["note_id"], "299")
+
 
 if __name__ == "__main__":
     unittest.main()

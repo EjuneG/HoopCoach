@@ -2985,6 +2985,11 @@ class DashboardEngine:
                 "avg_note_score": round(float(c["avg_note_score"]), 1),
                 "matched_cap_gain": int(c.get("matched_cap_gain") or 0),
                 "total_cap_gain": int(c.get("total_cap_gain") or 0),
+                "sp_star_1": c.get("sp_star_1"),
+                "sp_star_2": c.get("sp_star_2"),
+                "sp_known_1": bool(c.get("sp_known_1")),
+                "sp_known_2": bool(c.get("sp_known_2")),
+                "sp_ev_per_round": round(float(c.get("sp_ev_per_round") or 0.0), 1),
                 "eval_score": round(float(c["eval_score"]), 1),
                 "note1": {
                     "note_id": str(n1.get("note_id") or ""),
