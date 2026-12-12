@@ -302,6 +302,76 @@ class TestEquipVisualScanner(unittest.TestCase):
             self.assertEqual(out["status"]["ssr_count"], 1)
             self.assertTrue(out["merge"]["authoritative_sweep"])
 
+    def test_scan_width_matched_cropped_widescreen_2560x1372(self):
+        """回归测试：2560×1372（16:9 去系统栏窗口，按宽缩放并上下居中各裁 34px）全 6 卡 + 详情 4 破 2 觉零误差。"""
+        base = _build_synthetic_equip_frame(
+            [
+                {"cfg_id": 11002, "rarity": "SSR", "level": 50, "awake_level": 2},
+                {"cfg_id": 16002, "rarity": "SSR", "level": 50, "awake_level": 3},
+                {"cfg_id": 32003, "rarity": "SSR", "level": 50, "awake_level": 0},
+                {"cfg_id": 35002, "rarity": "SSR", "level": 50, "awake_level": 1},
+                {"cfg_id": 16004, "rarity": "SSR", "level": 50, "awake_level": 1},
+                {"cfg_id": 16003, "rarity": "SSR", "level": 50, "awake_level": 1},
+            ],
+            detail_cfg_id=11002,
+            detail_breaks=4,
+            detail_awakes=2,
+        )
+        # 缩放到 2560×1440 后上下各裁 34px 模拟 2560×1372 无黑边窗口
+        scaled = base.resize((2560, 1440), Image.Resampling.BILINEAR)
+        cropped = scaled.crop((0, 34, 2560, 1406))
+        self.assertEqual(cropped.size, (2560, 1372))
+
+        res = evs.scan_equipment_frame(cropped)
+        self.assertTrue(res["valid"])
+        self.assertFalse(res["reached_sr_boundary"])
+        by_cid = {c["cfg_id"]: c for c in res["grid_cards"]}
+        self.assertEqual(set(by_cid.keys()), {11002, 16002, 32003, 35002, 16004, 16003})
+        self.assertEqual((by_cid[11002]["level"], by_cid[11002]["awake_level"]), (50, 2))
+        self.assertEqual((by_cid[16002]["level"], by_cid[16002]["awake_level"]), (50, 3))
+        self.assertEqual((by_cid[32003]["level"], by_cid[32003]["awake_level"]), (50, 0))
+        self.assertEqual((by_cid[35002]["level"], by_cid[35002]["awake_level"]), (50, 1))
+        self.assertIsNotNone(res["detail_card"])
+        self.assertEqual(res["detail_card"]["cfg_id"], 11002)
+        self.assertEqual(res["detail_card"]["break_level"], 4)
+        self.assertEqual(res["detail_card"]["awake_level"], 2)
+
+    def test_reject_non_equipment_false_positive_frames(self):
+        """回归测试：大厅/背景伪线条或品质冲突且无合法 LV 的非器材库画面绝不误判为 valid 或 SR 边界。"""
+        fake = Image.new("RGB", (2560, 1372), (185, 118, 92))
+        dr = ImageDraw.Draw(fake)
+        # 模拟大厅球场边线制造 6px 伪暗条 + 蓝底噪点，但无任何合法等级或真实器材卡
+        dr.rectangle((480, 620, 640, 626), fill=(35, 45, 65))
+        dr.rectangle((560, 595, 700, 625), fill=(45, 145, 225))
+        res = evs.scan_equipment_frame(fake)
+        self.assertFalse(res["valid"])
+        self.assertFalse(res["reached_sr_boundary"])
+        self.assertEqual(res["grid_cards"], [])
+        self.assertIsNone(res["detail_card"])
+
+    def test_session_boundary_confirm_frames_debounce_and_static_confirm(self):
+        """回归测试：实时跟拍双帧防抖——单张 SR 露头首帧不秒停，第二帧静止复验自动确认收尾。"""
+        f_sr = _build_synthetic_equip_frame(
+            [
+                {"cfg_id": 11007, "rarity": "SSR", "level": 50, "awake_level": 0},
+                {"cfg_id": 35002, "rarity": "SSR", "level": 50, "awake_level": 0},
+                {"cfg_id": 11004, "rarity": "SSR", "level": 50, "awake_level": 3},
+                {"cfg_id": 21002, "rarity": "SR", "level": 30, "awake_level": 0},
+            ],
+            detail_cfg_id=35002,
+            detail_breaks=4,
+            detail_awakes=1,
+        )
+        sess = evs.EquipVisualScanSession(boundary_confirm_frames=2)
+        r1 = sess.feed_image(f_sr)
+        self.assertTrue(r1["valid"])
+        self.assertFalse(sess.reached_sr_boundary)
+        # 第二帧画面完全静止时，待确认状态应自动放行复验并完成确认，不会卡死
+        r2 = sess.feed_image(f_sr)
+        self.assertTrue(r2["valid"])
+        self.assertTrue(sess.reached_sr_boundary)
+        self.assertTrue(sess.is_authoritative_sweep)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -57,6 +57,7 @@ from edu_log_parser import (
 from edu_state_machine import (
     compute_active_hud_view_mode,
     has_weekday_outing,
+    infer_exp_round,
     make_initial_state,
     replay_ui_state_from_text,
     update_state_from_token,
@@ -102,6 +103,7 @@ from hud_badges import (
     split_legacy_markup,
 )
 from hud_controller_base import HUDControllerBase, HoldToDragController
+from linux_focus_tracker import LinuxGameFocusTracker
 from note_advisor import (
     capture_game_screenshot,
     format_character_note_advice_hud_markup,
@@ -113,7 +115,7 @@ from note_advisor import (
     sync_note_and_actor_pool,
 )
 from platform_compat import IS_WINDOWS
-from run_replayer import collect_current_run_segments, iter_startup_edu_tokens, print_weekend_advice
+from run_replayer import collect_current_run_segments, print_weekend_advice
 from screen_capture import query_game_window_display_and_xid, query_game_window_xid
 from skill_advisor import (
     evaluate_skill_choices,
@@ -628,6 +630,11 @@ class FloatingHUD(HUDControllerBase):
 
         # 默认开启「原生按钮贴身角标 + 顶部/底部状态胶囊」模式（风格切换统一在控制台/配置中调整）
         self.diegetic_mode = bool((self.hud_config or {}).get("diegetic_mode", True))
+        self.follow_game_focus = bool((self.hud_config or {}).get("follow_game_focus", True))
+        self._game_window_focused = True
+        self._focus_hidden = False
+        self._pending_focus_hide_src_id = None
+        self._focus_tracker = None
         self._active_view_mode = "ycjm01"
         self._last_turn_extra_tip = ""
         self._last_note_scan_badge = ""
@@ -801,6 +808,23 @@ class FloatingHUD(HUDControllerBase):
             trough_summary="待命｜进入选人或育成自动贴标",
         )
 
+        # 启动只读游戏窗口焦点追踪器（COSMIC Wayland 0ms 事件流 / X11 兜底），避免启动瞬间在桌面闪现
+        try:
+            self._focus_tracker = LinuxGameFocusTracker(
+                window_title="篮球少女：飞跃巅峰",
+                on_change=self._on_game_focus_changed_threadsafe,
+            )
+            self._focus_tracker.start()
+            self._focus_tracker.wait_ready(timeout=0.20)
+            self._game_window_focused = bool(self._focus_tracker.is_game_active())
+        except Exception:
+            self._focus_tracker = None
+            self._game_window_focused = True
+        self._focus_hidden = bool(self.follow_game_focus and not self._game_window_focused)
+
+        # 首次映射前保持屏内安全坐标 + 透明启动（避免在 (-8192,-8192) 首次 XMapWindow 导致 cosmic-comp 丢窗）
+        if self._focus_hidden:
+            self.Gtk.Widget.set_opacity(self.win, 0.0)
         self.win.move(1280, 72)
         self.win.show_all()
         while Gtk.events_pending():
@@ -828,6 +852,109 @@ class FloatingHUD(HUDControllerBase):
             pass
         return True
 
+    def _is_effectively_hidden(self) -> bool:
+        return bool(self._scene_hidden or getattr(self, "_focus_hidden", False))
+
+    def _cancel_deferred_focus_hide(self) -> None:
+        src_id = getattr(self, "_pending_focus_hide_src_id", None)
+        if src_id is not None:
+            self._pending_focus_hide_src_id = None
+            try:
+                self._cancel_timer(src_id)
+            except Exception:
+                pass
+
+    def _hide_overlay_offscreen(self, clear_specs: bool = False, hide_live_scan: bool = False) -> None:
+        """保持窗口映射并透明移至屏外 + 置空点击区，避免 cosmic-comp 高频 unmap/map 导致丢窗。"""
+        if clear_specs:
+            self._active_badge_specs = []
+        for pill in getattr(self, "badge_pool", ()):
+            pill.hide_pill()
+        if hide_live_scan:
+            self._hide_live_scan_badge()
+        if self._gdk_display:
+            self._gdk_display.error_trap_push()
+        try:
+            self.Gtk.Widget.set_opacity(self.win, 0.0)
+            cur_x, cur_y = self.win.get_position()
+            if cur_x > -4000 or cur_y > -4000:
+                self.win.move(-8192, -8192)
+            gdk_win = self.win.get_window()
+            if gdk_win:
+                empty_reg = self.cairo.Region(self.cairo.RectangleInt(0, 0, 0, 0))
+                gdk_win.input_shape_combine_region(empty_reg, 0, 0)
+            self.win.queue_draw()
+        finally:
+            if self._gdk_display:
+                self._gdk_display.error_trap_pop_ignored()
+
+    def _on_game_focus_changed_threadsafe(self, is_active: bool) -> None:
+        if getattr(self, "_closing", False):
+            return
+        try:
+            self.GLib.idle_add(self._handle_game_focus_change, bool(is_active))
+        except Exception:
+            pass
+
+    def _commit_deferred_focus_hide(self) -> bool:
+        self._pending_focus_hide_src_id = None
+        if getattr(self, "_closing", False):
+            return False
+        want_hidden = bool(self.follow_game_focus and not self._game_window_focused)
+        if want_hidden:
+            drag_ctrl = getattr(self, "_drag_ctrl", None)
+            if self.drag_active or (drag_ctrl is not None and (drag_ctrl.is_arming() or drag_ctrl.is_unlocked())):
+                return False
+            self._set_focus_hidden(True)
+        return False
+
+    def _handle_game_focus_change(self, is_active: bool) -> bool:
+        if getattr(self, "_closing", False):
+            return False
+        self._game_window_focused = bool(is_active)
+        want_hidden = bool(self.follow_game_focus and not self._game_window_focused)
+        if not want_hidden:
+            self._cancel_deferred_focus_hide()
+            self._set_focus_hidden(False)
+            return False
+        if self._focus_hidden:
+            return False
+        # 切出游戏 60ms 极短防抖，合并切工作区/Alt+Tab 瞬间合成器双包抖动
+        if getattr(self, "_pending_focus_hide_src_id", None) is None:
+            try:
+                self._pending_focus_hide_src_id = self._schedule_timer_ms(60, self._commit_deferred_focus_hide)
+            except Exception:
+                self._pending_focus_hide_src_id = None
+                self._set_focus_hidden(True)
+        return False
+
+    def _set_focus_hidden(self, hidden: bool) -> None:
+        hidden = bool(hidden)
+        if not hidden:
+            self._cancel_deferred_focus_hide()
+        if self._focus_hidden == hidden:
+            if hidden:
+                self._hide_overlay_offscreen(clear_specs=False, hide_live_scan=True)
+            return
+        self._focus_hidden = hidden
+        if hidden:
+            self.drag_active = False
+            self._hide_overlay_offscreen(clear_specs=False, hide_live_scan=True)
+        else:
+            if not self._scene_hidden:
+                self._apply_current_markup(sync_badges=True)
+            self._sync_live_scan_overlay(force=True)
+
+    def set_follow_game_focus(self, enabled: bool) -> None:
+        want = bool(enabled)
+        if want == self.follow_game_focus:
+            return
+        self.follow_game_focus = want
+        if self._focus_tracker is not None:
+            self._game_window_focused = bool(self._focus_tracker.is_game_active())
+        self._cancel_deferred_focus_hide()
+        self._set_focus_hidden(bool(self.follow_game_focus and not self._game_window_focused))
+
     def hide_all_badges(self):
         self._active_badge_specs = []
         for pill in self.badge_pool:
@@ -836,7 +963,7 @@ class FloatingHUD(HUDControllerBase):
     def _apply_badge_specs(self, specs: list):
         """将计算出的风格B角标规格投射到微窗复用池（支持 left_of_prev 自动无重叠并排）。"""
         self._active_badge_specs = list(specs or [])
-        if getattr(self, "_closing", False) or not self.diegetic_mode or self._scene_hidden:
+        if getattr(self, "_closing", False) or not self.diegetic_mode or self._is_effectively_hidden():
             for pill in self.badge_pool:
                 pill.hide_pill()
             return
@@ -869,7 +996,7 @@ class FloatingHUD(HUDControllerBase):
                 pill.hide_pill()
 
     def _on_draw_bg(self, widget, cr):
-        if getattr(self, "_closing", False) or self._scene_hidden:
+        if getattr(self, "_closing", False) or self._is_effectively_hidden():
             cr.set_operator(self.cairo.OPERATOR_CLEAR)
             cr.paint()
             return True
@@ -1245,7 +1372,7 @@ class FloatingHUD(HUDControllerBase):
         gdk_win = self.win.get_window()
         if not gdk_win:
             return
-        if self._scene_hidden:
+        if self._is_effectively_hidden():
             reg = self.cairo.Region(self.cairo.RectangleInt(0, 0, 0, 0))
         elif self._is_native_slot_mode():
             # 贴身模式整条状态胶囊均支持长按 0.35s 解锁拖动（右侧🎯特化开关继续独立响应短按）
@@ -1273,8 +1400,16 @@ class FloatingHUD(HUDControllerBase):
             return
         self._closing = True
         self._cancel_deferred_hide()
+        self._cancel_deferred_focus_hide()
         self._cancel_pred_timeout()
         self._cancel_drag_anim_timer()
+        tracker = getattr(self, "_focus_tracker", None)
+        if tracker is not None:
+            self._focus_tracker = None
+            try:
+                tracker.close()
+            except Exception:
+                pass
         try:
             if self._gdk_display:
                 self._gdk_display.error_trap_push()
@@ -1413,6 +1548,8 @@ class FloatingHUD(HUDControllerBase):
         self._set_header_avatar_by_char(char_id)
 
     def _on_hud_config_applied(self, new_cfg: dict) -> None:
+        if "follow_game_focus" in new_cfg:
+            self.set_follow_game_focus(bool(new_cfg["follow_game_focus"]))
         if "diegetic_mode" in new_cfg:
             want = bool(new_cfg["diegetic_mode"])
             if want != self.diegetic_mode:
@@ -1490,7 +1627,7 @@ class FloatingHUD(HUDControllerBase):
 
     def _live_scan_overlay_allowed(self, game_hwnd: int, rect, force: bool):
         pill = getattr(self, "_live_scan_pill", None)
-        if pill is None:
+        if pill is None or getattr(self, "_focus_hidden", False):
             return False, None
         now = time.time()
         if force or self.last_game_rect is None or (now - self._last_rect_query_ts >= 1.2):
@@ -1609,7 +1746,8 @@ class FloatingHUD(HUDControllerBase):
         self._cancel_drag_anim_timer()
         self._clear_saved_positions_in_cfg()
         try:
-            self.Gtk.Widget.set_opacity(self.win, 1.0)
+            if not self._is_effectively_hidden():
+                self.Gtk.Widget.set_opacity(self.win, 1.0)
             self.win.queue_draw()
         except Exception:
             pass
@@ -1648,7 +1786,7 @@ class FloatingHUD(HUDControllerBase):
                     bx, by = self._drag_base_pos
                     self.win.move(bx, max(0, by + int(vs["unlock_pop_dy"])))
             else:
-                if not self._scene_hidden:
+                if not self._is_effectively_hidden():
                     self.Gtk.Widget.set_opacity(self.win, 1.0)
             self.win.queue_draw()
         except Exception:
@@ -1780,7 +1918,7 @@ class FloatingHUD(HUDControllerBase):
         """25ms GDK X11 根窗口指针轮询：支持全屏游戏下长按 0.35s 解锁拖拽、右侧🎯小开关热切、左键双击扫笔记与紧凑模式右键折叠。"""
         if getattr(self, "_closing", False) or not self._gdk_root or not self._gdk_pointer:
             return False
-        if self._scene_hidden:
+        if self._is_effectively_hidden():
             return True
         try:
             if self._gdk_display:
@@ -2008,17 +2146,11 @@ class FloatingHUD(HUDControllerBase):
                 if live_mode != self._active_view_mode or need_hidden_heal or need_visible_heal:
                     self.refresh_scene_overlay(self._last_state)
                     return True
-            if self._scene_hidden:
-                if self._gdk_display:
-                    self._gdk_display.error_trap_push()
-                try:
-                    self.Gtk.Widget.set_opacity(self.win, 0.0)
-                    cur_x, cur_y = self.win.get_position()
-                    if cur_x > -4000 or cur_y > -4000:
-                        self.win.move(-8192, -8192)
-                finally:
-                    if self._gdk_display:
-                        self._gdk_display.error_trap_pop_ignored()
+            if self._is_effectively_hidden():
+                self._hide_overlay_offscreen(
+                    clear_specs=False,
+                    hide_live_scan=bool(getattr(self, "_focus_hidden", False)),
+                )
                 return True
             drag_ctrl = getattr(self, "_drag_ctrl", None)
             if self.drag_active or (drag_ctrl is not None and (drag_ctrl.is_arming() or drag_ctrl.is_unlocked())):
@@ -2502,7 +2634,7 @@ class FloatingHUD(HUDControllerBase):
     def _apply_current_markup(self, sync_badges: bool = False):
         if getattr(self, "_closing", False):
             return
-        if self._scene_hidden:
+        if self._is_effectively_hidden():
             return
 
         if self.diegetic_mode:
@@ -2583,7 +2715,7 @@ class FloatingHUD(HUDControllerBase):
         if getattr(self, "_closing", False):
             return False
         try:
-            if not self._scene_hidden:
+            if not self._is_effectively_hidden():
                 self.win.queue_draw()
                 self.sync_position_and_raise(force=False, sync_badges=False)
         except Exception:
@@ -2657,6 +2789,155 @@ def split_trailing_partial_line(text: str, max_partial_len: int = 65536) -> tupl
     if len(tail_part) < max_partial_len:
         return text[:nl_pos + 1], tail_part
     return text, ""
+
+
+_STARTUP_FAST_SKIP_PREFIXES = (
+    "\t",
+    "UnityEngine.",
+    "XLua.",
+    "P3Client.",
+    "Animancer.",
+    "DG.Tweening.",
+    "System.",
+)
+_RE_STARTUP_TRAIN_CMD_IDX = re.compile(r"cmd_idx\s*=\s*(\d+)")
+_RE_STARTUP_BUY_ITEM_ID = re.compile(r"store_item_id\s*=\s*(\d+)")
+_RE_STARTUP_LOAD_STORY = re.compile(r"\[EDU_MODEL\]_LoadStory:\s+(\d+)\s+([^\s\t\r\n]+)")
+_RE_STARTUP_CHOICE_SKILL_ID = re.compile(r"skill_id\s*=\s*(\d+)")
+_RE_STARTUP_INITACTOR_REC = re.compile(
+    r"request_call:\s+education\.cs_edu_initactor_record\s*\{initactor_cfg_id\s*=\s*(\d+)\}"
+)
+
+
+def hydrate_startup_state(state: dict, logs: list[str], tail_text: str) -> dict:
+    """
+    冷启动按真实时间顺序单遍还原当前育成局状态与 UI 栈：
+    1. 先对跨断线/续玩保留的 history_prefix 还原单局累计数据（#82 已购、商店消费、哨子 70/71、小游戏次数、和歌刷新周次等），不污染瞬时 UI 栈；
+    2. 再对 cur_seg 单遍按行顺序交错执行 update_ui_state_from_line 与 update_state_from_token，
+       彻底杜绝旧版「先扫 token 再倒回去扫 UI」时 cur_seg 开头的 cs_start_education 反手清空 note_egg_bought/store_spent_gold 等数据字段的 Bug。
+    """
+    history_prefix, cur_seg, found_start = _collect_current_run_segments(logs, tail_text)
+    full_run_seg = (history_prefix + "\n" + cur_seg) if history_prefix else cur_seg
+
+    pre_matches = list(_RE_STARTUP_INITACTOR_REC.finditer(tail_text))
+    last_pre_edu_pos = pre_matches[-1].start() if pre_matches else -1
+    last_start_edu_pos = max(
+        tail_text.rfind("education.cs_start_education"),
+        tail_text.rfind("education.cs_restore_education"),
+    )
+    last_end_edu_pos = tail_text.rfind("education.cs_end_education")
+    in_pre_edu = last_pre_edu_pos > max(last_start_edu_pos, last_end_edu_pos)
+
+    def _replay_segment_chronologically(seg_text: str, *, include_ui: bool):
+        if not seg_text:
+            return None
+        buf_parts: list[str] = []
+        buf_len = 0
+        sk_buf = [""]
+        last_cmds = None
+        skip_pfx = _STARTUP_FAST_SKIP_PREFIXES
+
+        for line in seg_text.splitlines(True):
+            if not buf_parts and not sk_buf[0]:
+                if not line or line.startswith(skip_pfx) or "cs_heartbeat" in line:
+                    continue
+
+            if "[EDU_MODEL] 更新育成数据" in line:
+                buf_parts = [line]
+                buf_len = len(line)
+            elif buf_parts:
+                buf_parts.append(line)
+                buf_len += len(line)
+                if buf_len > 250000:
+                    buf_parts = []
+                    buf_len = 0
+
+            if include_ui:
+                update_ui_state_from_line(state, line, sk_buf)
+            elif "request_call:" in line:
+                if "education.cs_edu_choice_skill" in line:
+                    sk_m = _RE_STARTUP_CHOICE_SKILL_ID.search(line)
+                    if sk_m:
+                        sid_chosen = int(sk_m.group(1))
+                        if sid_chosen > 0:
+                            state.setdefault("learned_skills", set()).add(sid_chosen)
+                elif "education.cs_start_games" in line:
+                    state["minigame_play_cnt"] = int(state.get("minigame_play_cnt", 0) or 0) + 1
+                elif "refresh_team_building" in line or "team_building_refresh" in line:
+                    cur_wk_rf = min(7, max(1, (infer_exp_round(state) - 1) // 7 + 1))
+                    state.setdefault("waka_refresh_used_weeks", set()).add(cur_wk_rf)
+
+            if "request_call:" in line:
+                if "education.cs_train" in line:
+                    cm = _RE_STARTUP_TRAIN_CMD_IDX.search(line)
+                    if cm:
+                        c_idx = int(cm.group(1))
+                        if 1 <= c_idx <= 6:
+                            state["train_counts"][c_idx] = state["train_counts"].get(c_idx, 0) + 1
+                elif "education.cs_buy_edu_item" in line:
+                    bm = _RE_STARTUP_BUY_ITEM_ID.search(line)
+                    if bm:
+                        _apply_facility_book_purchase(state, int(bm.group(1)))
+
+            if "[EDU_MODEL]_LoadStory:" in line:
+                sm = _RE_STARTUP_LOAD_STORY.search(line)
+                if sm:
+                    ev_id = sm.group(1)
+                    state["cur_story"] = (ev_id, sm.group(2))
+                    if ev_id == "70":
+                        state["fired_70"] = True
+                    elif ev_id == "71":
+                        state["fired_71"] = True
+
+            if buf_parts and line.rstrip().endswith("}"):
+                tok = extract_complete_edu_model_token("".join(buf_parts), line)
+                if tok:
+                    buf_parts = []
+                    buf_len = 0
+                    update_state_from_token(state, tok)
+                    if "train_cmds" in tok and "train_cmds = {}" not in tok:
+                        c = parse_train_cmd_block(tok)
+                        if len(c) == 6:
+                            last_cmds = c
+
+        return last_cmds
+
+    if history_prefix:
+        _replay_segment_chronologically(history_prefix, include_ui=False)
+
+    last_init_cmds = _replay_segment_chronologically(cur_seg, include_ui=(not in_pre_edu))
+
+    # 计算已完成平时行动总次数（兼顾从头开局与中途 cs_restore_education 续玩恢复的局，含平时休息 cs_decide）
+    level_base_clicks = {1: 0, 2: 3, 3: 7, 4: 12, 5: 18}
+    fac_total_clicks = sum(
+        level_base_clicks.get(state["focus_levels"].get(k, 1), 0) + state["train_counts"].get(k, 0)
+        for k in range(1, 7)
+    )
+    log_train_clicks = len(re.findall(r"request_call:\s+education\.cs_train", full_run_seg))
+    log_rest_clicks = len(re.findall(r"request_call:\s+education\.cs_decide\s*\{decide_type\s*=\s*2\}", full_run_seg))
+    if found_start:
+        state["round"] = log_train_clicks + log_rest_clicks + 1
+    else:
+        state["round"] = max(log_train_clicks + log_rest_clicks, fac_total_clicks + log_rest_clicks) + 1
+
+    if in_pre_edu:
+        replay_ui_state_from_text(
+            state,
+            tail_text[max(0, last_pre_edu_pos - 4096):],
+            preserve_edu_data=True,
+        )
+    elif last_init_cmds and cur_seg.rfind("train_cmds = {") > max(
+        cur_seg.rfind("education.cs_train"), cur_seg.rfind("education.cs_decide")
+    ):
+        state["train_anim_lock"] = False
+
+    return {
+        "history_prefix": history_prefix,
+        "cur_seg": cur_seg,
+        "full_run_seg": full_run_seg,
+        "found_start": found_start,
+        "last_init_cmds": last_init_cmds,
+    }
 
 
 def watch_live(strategy_name=None, auto_play=False, use_gui=True):
@@ -2750,76 +3031,13 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
 
     f = open(latest_log, "r", encoding="utf-8", errors="ignore")
     tail_text, partial_line = split_trailing_partial_line(f.read())
-    history_prefix, cur_seg, found_start = _collect_current_run_segments(logs, tail_text)
-    full_run_seg = (history_prefix + "\n" + cur_seg) if history_prefix else cur_seg
-
-    last_init_cmds = None
-    for tok in iter_startup_edu_tokens(cur_seg):
-        if tok.startswith("request_call:"):
-            if "cs_train" in tok:
-                cm = re.search(r"cmd_idx\s*=\s*(\d+)", tok)
-                if cm:
-                    c_idx = int(cm.group(1))
-                    if 1 <= c_idx <= 6:
-                        state["train_counts"][c_idx] = state["train_counts"].get(c_idx, 0) + 1
-            elif "cs_buy_edu_item" in tok:
-                bm = re.search(r"store_item_id\s*=\s*(\d+)", tok)
-                if bm:
-                    _apply_facility_book_purchase(state, int(bm.group(1)))
-            continue
-        update_state_from_token(state, tok)
-        if "train_cmds" in tok and "train_cmds = {}" not in tok:
-            c = parse_train_cmd_block(tok)
-            if len(c) == 6:
-                last_init_cmds = c
-
-    for sm in re.finditer(r"\[EDU_MODEL\]_LoadStory:\s+(\d+)\s+([^\s\t\r\n]+)", full_run_seg):
-        ev_id = sm.group(1)
-        state["cur_story"] = (ev_id, sm.group(2))
-        if ev_id == "70":
-            state["fired_70"] = True
-        elif ev_id == "71":
-            state["fired_71"] = True
-
-    # 计算已完成平时行动总次数（兼顾从头开局与中途 cs_restore_education 续玩恢复的局，含平时休息 cs_decide）
-    level_base_clicks = {1: 0, 2: 3, 3: 7, 4: 12, 5: 18}
-    fac_total_clicks = sum(
-        level_base_clicks.get(state["focus_levels"].get(k, 1), 0) + state["train_counts"].get(k, 0)
-        for k in range(1, 7)
-    )
-    log_train_clicks = len(re.findall(r"request_call:\s+education\.cs_train", full_run_seg))
-    log_rest_clicks = len(re.findall(r"request_call:\s+education\.cs_decide\s*\{decide_type\s*=\s*2\}", full_run_seg))
-    if found_start:
-        state["round"] = log_train_clicks + log_rest_clicks + 1
-    else:
-        state["round"] = max(log_train_clicks + log_rest_clicks, fac_total_clicks + log_rest_clicks) + 1
+    startup_ctx = hydrate_startup_state(state, logs, tail_text)
+    cur_seg = startup_ctx["cur_seg"]
+    last_init_cmds = startup_ctx["last_init_cmds"]
 
     # 检查启动瞬间是否正停留在「开局选人编队界面」、「事件二选一」、「选技能三选一」、「周末出行界面」或「训练界面」
     note_chars, note_rules, note_rel_scores, note_entries_cat = load_note_static_db()
     note_pool = sync_note_and_actor_pool(note_chars, note_entries_cat)
-
-    pre_matches = list(
-        re.finditer(
-            r"request_call:\s+education\.cs_edu_initactor_record\s*\{initactor_cfg_id\s*=\s*(\d+)\}",
-            tail_text,
-        )
-    )
-    last_pre_edu_pos = pre_matches[-1].start() if pre_matches else -1
-    last_start_edu_pos = max(
-        tail_text.rfind("education.cs_start_education"),
-        tail_text.rfind("education.cs_restore_education"),
-    )
-    last_end_edu_pos = tail_text.rfind("education.cs_end_education")
-
-    # 回放当前育成段（或选人段）的精确 UI 场景栈，恢复 ycjm01/ycjm02/商店/选技能/过场锁状态
-    if last_pre_edu_pos > max(last_start_edu_pos, last_end_edu_pos):
-        replay_ui_state_from_text(state, tail_text[max(0, last_pre_edu_pos - 4096):])
-    else:
-        replay_ui_state_from_text(state, cur_seg)
-        if last_init_cmds and cur_seg.rfind("train_cmds = {") > max(
-            cur_seg.rfind("education.cs_train"), cur_seg.rfind("education.cs_decide")
-        ):
-            state["train_anim_lock"] = False
 
     last_choice_pos = cur_seg.rfind("[SCENARIO]进入选择节点")
     last_branch_req_pos = cur_seg.rfind("education.cs_event_branch")

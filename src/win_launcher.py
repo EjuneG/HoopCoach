@@ -3725,7 +3725,6 @@ class LQSNCoachDesktopApp:
                 n_act = 0
                 n_own = 0
                 n_eq = 0
-                dirty_events_all: list[dict] = []
                 try:
                     chars, _, _, entries_cat = self._get_note_static_db()
                     note_pool = note_advisor.sync_note_and_actor_pool(
@@ -3736,10 +3735,6 @@ class LQSNCoachDesktopApp:
                     )
                     n_act = len((note_pool or {}).get("owned_actors") or [])
                     n_own = len((note_pool or {}).get("own_notes") or {})
-                    note_sweep = float((note_pool or {}).get("last_authoritative_sweep_mtime") or 0.0)
-                    for ev in (note_pool or {}).get("dirty_events") or []:
-                        if isinstance(ev, dict) and float(ev.get("mtime") or 0.0) > note_sweep:
-                            dirty_events_all.append(ev)
                 except Exception as e:
                     self._record_runtime_error("同步笔记角色池", e)
 
@@ -3749,25 +3744,8 @@ class LQSNCoachDesktopApp:
                         log_dir=self.log_dir,
                     )
                     n_eq = len((eq_pool or {}).get("owned_cards") or {})
-                    eq_sweep = float((eq_pool or {}).get("last_authoritative_sweep_mtime") or 0.0)
-                    for ev in (eq_pool or {}).get("dirty_events") or []:
-                        if isinstance(ev, dict) and float(ev.get("mtime") or 0.0) > eq_sweep:
-                            dirty_events_all.append(ev)
                 except Exception as e:
                     self._record_runtime_error("同步器材池", e)
-
-                dirty_suffix = ""
-                if dirty_events_all:
-                    dirty_events_all.sort(key=lambda x: float(x.get("mtime") or 0.0), reverse=True)
-                    reasons: list[str] = []
-                    for ev in dirty_events_all:
-                        lbl = str(ev.get("label") or "").strip()
-                        if lbl and lbl not in reasons:
-                            reasons.append(lbl)
-                        if len(reasons) >= 2:
-                            break
-                    if reasons:
-                        dirty_suffix = f" · 检测到近期{'/'.join(reasons)}"
 
                 self._note_pool_mtime = -2.0
                 if self._dashboard_engine is not None:
@@ -3776,11 +3754,11 @@ class LQSNCoachDesktopApp:
                 if n == 0:
                     log_n = len(glob.glob(os.path.join(self.log_dir, "*.txt")))
                     if log_n > 0:
-                        msg = f"暂未解析到完赛局 · 识别 {n_act} 角色 / {n_own} 笔记 / {n_eq} 器材{dirty_suffix}"
+                        msg = f"暂未解析到完赛局 · 识别 {n_act} 角色 / {n_own} 笔记 / {n_eq} 器材"
                     else:
                         msg = "目录已就绪 · 完成 1 局育成后自动归档"
                 else:
-                    msg = f"已归档 {n} 局 · 识别 {n_act} 角色 / {n_own} 笔记 / {n_eq} 器材{dirty_suffix}"
+                    msg = f"已归档 {n} 局 · 识别 {n_act} 角色 / {n_own} 笔记 / {n_eq} 器材"
             except Exception as e:
                 msg = f"扫描失败：{e}"
                 self._record_runtime_error("扫描历史战绩", e)
@@ -4353,7 +4331,7 @@ class LQSNCoachDesktopApp:
                 import equip_visual_scanner
                 import screen_capture
 
-                sess = equip_visual_scanner.EquipVisualScanSession()
+                sess = equip_visual_scanner.EquipVisualScanSession(boundary_confirm_frames=2)
                 self._equip_scan_session = sess
                 last_commit_count = 0
                 while not self._closing and not self._equip_scan_stop.is_set():

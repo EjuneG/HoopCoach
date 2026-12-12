@@ -7,12 +7,12 @@
   <script>
     (function () {
       try {
-        var t = localStorage.getItem("lqsn_dash_theme_v1");
-        if (t === "light" || t === "dark") {
-          document.documentElement.setAttribute("data-theme", t);
-        } else {
-          document.documentElement.setAttribute("data-theme", "light");
-        }
+        var saved = localStorage.getItem("lqsn_dash_theme_v1");
+        var mode = (saved === "light" || saved === "dark" || saved === "system") ? saved : "system";
+        var sysDark = !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+        var resolved = mode === "system" ? (sysDark ? "dark" : "light") : mode;
+        document.documentElement.setAttribute("data-theme-mode", mode);
+        document.documentElement.setAttribute("data-theme", resolved);
       } catch (_) {}
     })();
   </script>
@@ -43,9 +43,7 @@
         <button class="nav-btn active" data-view="overview" role="tab" aria-selected="true" type="button">总览</button>
         <button class="nav-btn" data-view="runs" role="tab" aria-selected="false" type="button">育成复盘</button>
         <button class="nav-btn" data-view="battles" role="tab" aria-selected="false" type="button">战斗复盘</button>
-        <button class="nav-btn" data-view="box" role="tab" aria-selected="false" type="button">
-          笔记与配装<span class="nav-attention-dot hidden" id="nav-box-dot" aria-hidden="true"></span>
-        </button>
+        <button class="nav-btn" data-view="box" role="tab" aria-selected="false" type="button">笔记与配装</button>
         <button class="nav-btn" data-view="compat" role="tab" aria-selected="false" type="button">相性查询</button>
         <button class="nav-btn" data-view="plans" role="tab" aria-selected="false" type="button">计划与攻略</button>
       </nav>
@@ -61,7 +59,7 @@
             <polyline points="21 3 21 9 15 9" />
           </svg>
         </button>
-        <button id="btn-theme" class="icon-btn" type="button" title="切换深色/浅色主题" aria-label="切换深色/浅色主题"></button>
+        <button id="btn-theme" class="icon-btn" type="button" title="切换日间/夜间/随系统主题" aria-label="切换日间/夜间/随系统主题"></button>
         <button id="btn-settings" class="icon-btn" type="button" aria-expanded="false" aria-controls="settings-drawer" title="作战室设置" aria-label="作战室设置">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="3" />
@@ -77,6 +75,21 @@
     <section id="view-overview" class="view-panel active">
       <div id="overview-live-banner" class="overview-live-banner hidden" role="button" tabindex="0" title="点击展开实时育成抽屉"></div>
       <div class="kpi-grid" id="overview-kpis"></div>
+
+      <section class="daily-strip hidden" id="overview-daily-panel" aria-label="今日进度">
+        <div class="daily-strip-row">
+          <div class="daily-strip-lead" id="overview-daily-lead">
+            <span class="daily-strip-title">今日进度</span>
+            <span class="daily-strip-meta" id="overview-daily-meta">05:00 重置</span>
+          </div>
+          <span class="daily-strip-sep" aria-hidden="true"></span>
+          <div class="daily-strip-items" id="overview-daily-grid"></div>
+          <div class="daily-strip-actions" id="overview-daily-actions">
+            <button type="button" class="daily-action-btn hidden" id="btn-daily-toggle-adjust" aria-expanded="false" title="手动补记或微调今日次数">补记</button>
+          </div>
+        </div>
+        <div class="daily-adjust-bar hidden" id="overview-daily-adjust"></div>
+      </section>
 
       <section class="panel">
         <div class="panel-head">
@@ -208,9 +221,9 @@
         <div class="panel-head">
           <div class="seg" id="box-sub-seg">
             <button type="button" class="seg-btn active" data-btab="gap">主力彩笔记缺口墙</button>
-            <button type="button" class="seg-btn" data-btab="own_notes">我的自备笔记<span class="sub-attention-dot hidden" id="sub-dot-own" aria-hidden="true"></span></button>
+            <button type="button" class="seg-btn" data-btab="own_notes">我的自备笔记</button>
             <button type="button" class="seg-btn" data-btab="bor_notes">好友可借笔记</button>
-            <button type="button" class="seg-btn" data-btab="equips">我的 SSR 器材池<span class="sub-attention-dot hidden" id="sub-dot-equips" aria-hidden="true"></span></button>
+            <button type="button" class="seg-btn" data-btab="equips">我的 SSR 器材池</button>
           </div>
           <div class="head-controls">
             <input id="box-search" class="ctrl-input" type="search" placeholder="筛选角色、好友或词条…" />
@@ -374,7 +387,7 @@
       <div class="live-drawer-head">
         <div>
           <div class="live-status-title" id="settings-drawer-title">作战室设置</div>
-          <div class="panel-sub">动效偏好、多端加密漫游与排查诊断</div>
+          <div class="panel-sub">外观主题、动效偏好、多端加密漫游与排查诊断</div>
         </div>
         <button id="btn-settings-drawer-close" class="icon-btn" type="button" title="关闭设置 (Esc)" aria-label="关闭设置">✕</button>
       </div>
@@ -382,13 +395,24 @@
       <div class="live-drawer-body drawer-settings-body">
         <section class="drawer-setting-card">
           <div class="drawer-setting-head">
+            <h3 class="drawer-setting-title">外观主题</h3>
+            <div class="seg" id="setting-theme-seg" role="group" aria-label="外观主题模式">
+              <button type="button" class="seg-btn" data-theme-mode="light" aria-pressed="false">日间</button>
+              <button type="button" class="seg-btn" data-theme-mode="dark" aria-pressed="false">夜间</button>
+              <button type="button" class="seg-btn" data-theme-mode="system" aria-pressed="false">随系统</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="drawer-setting-card">
+          <div class="drawer-setting-head">
             <div class="drawer-setting-title-row">
               <h3 class="drawer-setting-title">✦ 纪念彩蛋与动效</h3>
               <button
                 type="button"
                 class="setting-help-tip"
-                aria-label="刷新位置/角色最高分或首次收获 7 阶彩笔记后，点开对应角色与复盘时触发轻彩带和闪卡光效（始终尊重系统「减少动态效果」设置）。"
-                data-tip="刷新位置/角色最高分或首次收获 7 阶彩笔记后，点开对应角色与复盘时触发轻彩带和闪卡光效（始终尊重系统「减少动态效果」设置）。"
+                aria-label="刷新全号/位置最高分或角色首次收获 7 阶彩笔记时，顺路自动轻放一次彩带与闪卡光效，不挂未读小标签（始终尊重系统「减少动态效果」设置）。"
+                data-tip="刷新全号/位置最高分或角色首次收获 7 阶彩笔记时，顺路自动轻放一次彩带与闪卡光效，不挂未读小标签（始终尊重系统「减少动态效果」设置）。"
               >?</button>
             </div>
             <button type="button" class="mini-btn" id="btn-setting-cel-test">试放彩带</button>

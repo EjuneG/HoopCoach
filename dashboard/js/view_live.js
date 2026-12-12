@@ -160,6 +160,9 @@ export async function pollLiveBackground() {
     updateLivePulseUI(data);
     hooks.syncCompatCoreFromLive?.(data, state.view === "compat");
     hooks.syncPlannerCharFromLive?.(data, state.view === "box");
+    if (state.view === "overview") {
+      hooks.refreshDailyProgressSilently?.();
+    }
   } catch (_) {}
 }
 

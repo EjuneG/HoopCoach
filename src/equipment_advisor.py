@@ -1979,23 +1979,13 @@ def validate_equip_loadout(
     equip_pool: dict = None,
 ) -> dict:
     """
-    编队器材硬防呆校验（防开局漏借 11004 支援口哨裸跑）：
+    检查已选器材中是否包含 11004 支援口哨（纯事实查询，不做强行必带告警）：
+    不带口哨在借 3★ 专武、扭蛋/商店流或极限破限场景完全合法，因此 ok 恒为 True、warnings 为空。
     返回 {"ok": bool, "has_whistle": bool, "warnings": list[str]}。
     """
     ids = [int(x) for x in (equipped_cfg_ids or []) if x]
-    if not ids:
-        return {"ok": True, "has_whistle": False, "warnings": []}
     has_whistle = 11004 in ids
-    warnings = []
-    if not has_whistle:
-        if equip_pool is None:
-            _, equip_pool, _ = load_equip_data()
-        owned = (equip_pool or {}).get("owned_cards") or {}
-        if "11004" in owned or 11004 in owned:
-            warnings.append("🚨 漏带核心【支援口哨(11004)】：无哨子将损失 +110 体力与约半数经理爆发，请立即补上！")
-        else:
-            warnings.append("🚨 漏借核心【支援口哨(11004)】：自有库无口哨，必须在助战槽借好友满破口哨（勿把助战槽错借自有卡）！")
-    return {"ok": has_whistle, "has_whistle": has_whistle, "warnings": warnings}
+    return {"ok": True, "has_whistle": has_whistle, "warnings": []}
 
 
 def check_lineup_and_equip_synergy(
@@ -2004,54 +1994,11 @@ def check_lineup_and_equip_synergy(
     equipped_cfg_ids: list[int] = None,
 ) -> list[str]:
     """
-    用于第 01 训开局 HUD 体检：
-    0. 防漏带/漏借 11004 支援口哨硬告警；
-    1. 检测阵容中是否误带『羽濑川+春澄』或『羽田+清水』同名不叠加陪练；
-    2. 检测本局实际携带的 5 张器材中是否有金技能角色定位不匹配（空转）的卡；
-    3. 若主练角色为望月透/稻叶杏里/洺瑶，附带 1 行星愿顶配公式提醒。
+    兼容性接口（已停用局内 01 训马后炮体检）：
+    阵容冲突、配装适配与星愿指引已在进局前的选人界面与对应事件中提示，
+    进局锁卡后不再在局内弹出无法更改的事后提醒。
     """
-    if not core_id:
-        return []
-    guide_db, equip_pool, chars_by_id = load_equip_data()
-    equips = guide_db.get("equipments", {})
-    char_obj = chars_by_id.get(int(core_id), {})
-    tips = []
-
-    # 0. 防漏带/漏借 11004 支援口哨红灯告警
-    if equipped_cfg_ids:
-        v_res = validate_equip_loadout(equipped_cfg_ids, equip_pool=equip_pool)
-        tips.extend(v_res["warnings"])
-
-    # 1. 同名陪练天赋不叠加检查（陪练与陪练之间，或主力+陪练同名机制冲突）
-    all_party = set(int(x) for x in (teammate_ids or []) if x)
-    if core_id:
-        all_party.add(int(core_id))
-    for rule in guide_db.get("non_stacking_talents", []):
-        pair = set(rule["actors"])
-        if pair.issubset(all_party):
-            tips.append(rule["warning"])
-
-    # 2. 实带器材金技能空转检查
-    idle_names = []
-    for cfg in (equipped_cfg_ids or []):
-        if int(cfg) == 11004:
-            continue
-        eq = equips.get(str(cfg))
-        if eq and char_obj:
-            ev = evaluate_skill_match(eq, char_obj)
-            if not ev["active"]:
-                req = eq.get("official_tag", "").split("/")[0].split("+")[0]
-                idle_names.append(f"{eq['name']}[需{req}]")
-    if idle_names:
-        roles_s = "/".join(char_obj.get("role_type") or [])
-        tips.append(f"🎒 器材提醒：{'、'.join(idle_names)} 对{char_obj.get('short_name','') }({roles_s})金技不生效，下局可换同定位/通用卡")
-
-    # 3. 特殊星愿提醒
-    wish = guide_db.get("star_wish_guides", {}).get(str(core_id))
-    if wish:
-        tips.append(wish["headline"])
-
-    return tips
+    return []
 
 
 def format_equip_advice_hud_markup(core_id: int, focus_stat: Any = _UNSET) -> tuple[str, list[dict]]:

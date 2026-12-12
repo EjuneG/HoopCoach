@@ -550,6 +550,127 @@ class TestHudControllerUnification(unittest.TestCase):
             finally:
                 live_coach.HUD_CONFIG_FILE = orig_file
 
+    def test_startup_hydration_preserves_note_egg_and_chronology_on_midrun_restart(self):
+        """回归测试：中途重启 HUD 时，cs_start_education 不得反手擦除 #82 已购/商店消费，且和歌刷新周次与 W5 同心护符推荐准确。"""
+        import edu_state_machine as esm
+        import ev_engine as ev
+        import linux_diegetic_hud as ldh
+
+        # 1) 验证 replay_ui_state_from_text(..., preserve_edu_data=True) 不抹除已还原的育成数据
+        st_guard = esm.make_initial_state()
+        st_guard["note_egg_bought"] = True
+        st_guard["note_egg_seen"] = True
+        st_guard["store_spent_gold"] = 100
+        esm.replay_ui_state_from_text(
+            st_guard,
+            "[12-12 17:10:00]:[INFO] request_call:    education.cs_start_education {initactor_id = 1046}\n",
+            preserve_edu_data=True,
+        )
+        self.assertTrue(st_guard["note_egg_bought"])
+        self.assertTrue(st_guard["note_egg_seen"])
+        self.assertEqual(st_guard["store_spent_gold"], 100)
+
+        # 2) 验证 hydrate_startup_state 在单局内中途重启时按时间顺序还原所有状态（复现 W1 买 #82 -> W2 和歌刷新 -> W5 周二 200 金）
+        log_text = (
+            "[12-12 17:10:00]:[INFO] request_call:    education.cs_start_education {initactor_id = 1046}\n"
+            "[12-12 17:17:20]:[INFO][EDU_MODEL] 更新育成数据    {\n"
+            "  experience_round = 7,\n"
+            "  currency_list = { {key = 1,value = 200} },\n"
+            "  pending_team_building_list = { {cfg_id = 82} }\n"
+            "}\n"
+            "[12-12 17:20:00]:[INFO][EDU_MODEL] 更新育成数据    {\n"
+            "  experience_round = 13,\n"
+            "  currency_list = { {key = 1,value = 140} },\n"
+            "  edu_store_info = {\n"
+            "    edu_store_open_status = true,\n"
+            "    items_data = {\n"
+            "      {edu_item_id = 1192,edu_item_num = 1,edu_item_price = { {key = 1,value = 60} }}\n"
+            "    }\n"
+            "  }\n"
+            "}\n"
+            "[12-12 17:20:01]:[INFO] [UIManager] <color=cyan>OpenUIView</color> 1 true ui.view.education.edu_store.edu_store_view\n"
+            "[12-12 17:20:02]:[INFO] request_call:    education.cs_buy_edu_item {buy_num = 1,store_item_id = 1192}\n"
+            "[12-12 17:20:03]:[INFO][EDU_MODEL] 更新育成数据    {\n"
+            "  currency_list = { {key = 1,value = 80} }\n"
+            "}\n"
+            "[12-12 17:20:04]:[INFO] [UIManager] <color=cyan>CloseUIView</color> 1 ui.view.education.edu_store.edu_store_view\n"
+            "[12-12 17:20:10]:[INFO] request_call:    education.cs_refresh_team_building {}\n"
+            "[12-12 17:36:28]:[INFO][EDU_MODEL] 更新育成数据    {\n"
+            "  experience_round = 30,\n"
+            "  round_type = 1,\n"
+            "  ps = 91,\n"
+            "  ps_max = 130,\n"
+            "  currency_list = { {key = 1,value = 200} },\n"
+            "  edu_store_info = {\n"
+            "    edu_store_open_status = true,\n"
+            "    items_data = {\n"
+            "      {edu_item_id = 1001,edu_item_num = 2,edu_item_price = { {key = 1,value = 30} }},\n"
+            "      {edu_item_id = 1192,edu_item_num = 1,edu_item_price = { {key = 1,value = 60} }},\n"
+            "      {edu_item_id = 21010,edu_item_num = 1,edu_item_price = { {key = 1,value = 100} }}\n"
+            "    }\n"
+            "  }\n"
+            "}\n"
+            "[12-12 17:36:29]:[INFO] [UIManager] <color=cyan>OpenUIView</color> 1 true ui.view.education.education_train_view_v3\n"
+        )
+        st = esm.make_initial_state()
+        st["main_char_id"] = 1046
+        st["teammate_char_ids"] = [1030, 1012, 1013, 1007, 1046]
+        ldh.hydrate_startup_state(st, ["/tmp/fake_log.txt"], log_text)
+
+        self.assertTrue(st["note_egg_bought"])
+        self.assertTrue(st["note_egg_seen"])
+        self.assertEqual(st["store_spent_gold"], 60)
+        self.assertEqual(st["waka_refresh_used_weeks"], {2})
+        self.assertFalse(st["gasha_refreshed_in_session"])
+
+        strategy = live_coach.load_strategy("training_flow")
+        self.assertEqual(ev.get_weekday_gold_reserve(st, strategy=strategy), (0, ""))
+        tip = ev.format_weekday_shop_tip(st, strategy=strategy, scored_cmds=[])
+        self.assertIn("特训牛奶+", tip)
+        self.assertIn("同心护符", tip)
+        badge = ev.extract_weekday_shop_badge(st, scored_cmds=[], strategy=strategy)
+        self.assertIn("特训牛奶+", badge)
+        self.assertIn("同心护符", badge)
+
+    def test_startup_hydration_inherits_history_prefix_across_restore_education(self):
+        """回归测试：同日志中途退出再续玩 (cs_restore_education) 后重启 HUD，必须继承续玩前的 #82 已购、哨子70/71、小游戏次数与和歌周次，且不残留旧弹窗。"""
+        import edu_state_machine as esm
+        import linux_diegetic_hud as ldh
+
+        log_text = (
+            "[12-12 17:10:00]:[INFO] request_call:    education.cs_start_education {initactor_id = 1046}\n"
+            "[12-12 17:15:00]:[INFO][EDU_MODEL]_LoadStory: 70 器材加成70\n"
+            "[12-12 17:17:20]:[INFO][EDU_MODEL] 更新育成数据    {\n"
+            "  experience_round = 7,\n"
+            "  pending_team_building_list = { {cfg_id = 82} }\n"
+            "}\n"
+            "[12-12 17:20:00]:[INFO][EDU_MODEL] 更新育成数据    {\n"
+            "  experience_round = 13\n"
+            "}\n"
+            "[12-12 17:20:05]:[INFO] request_call:    education.cs_start_games {index = 1}\n"
+            "[12-12 17:20:08]:[INFO] request_call:    education.cs_refresh_team_building {}\n"
+            "[12-12 17:20:10]:[INFO] [UIManager] <color=cyan>OpenUIView</color> 1 true ui.view.education.slot_machine_view\n"
+            "[12-12 17:25:00]:[INFO] request_call:    education.cs_restore_education {}\n"
+            "[12-12 17:25:05]:[INFO][EDU_MODEL] 更新育成数据    {\n"
+            "  experience_round = 30,\n"
+            "  round_type = 1,\n"
+            "  ps = 91,\n"
+            "  currency_list = { {key = 1,value = 200} }\n"
+            "}\n"
+            "[12-12 17:25:06]:[INFO] [UIManager] <color=cyan>OpenUIView</color> 2 true ui.view.education.education_train_view_v3\n"
+        )
+        st = esm.make_initial_state()
+        ctx = ldh.hydrate_startup_state(st, ["/tmp/fake_log.txt"], log_text)
+        self.assertTrue(ctx["found_start"])
+        self.assertTrue(ctx["history_prefix"])
+        self.assertTrue(st["note_egg_bought"])
+        self.assertTrue(st["note_egg_seen"])
+        self.assertTrue(st["fired_70"])
+        self.assertEqual(st["minigame_play_cnt"], 1)
+        self.assertEqual(st["waka_refresh_used_weeks"], {2})
+        self.assertNotIn("ui.view.education.slot_machine_view", st["active_ui_views"])
+        self.assertIn("ui.view.education.education_train_view_v3", st["active_ui_views"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -141,7 +141,7 @@ class TestLiveScanCoordinatorAndConcurrency(unittest.TestCase):
         created_lock = threading.Lock()
 
         class _FakeEquipSession:
-            def __init__(self) -> None:
+            def __init__(self, *_args, **_kwargs) -> None:
                 with created_lock:
                     created_sessions.append(self)
                 self.ssr_cards = {}
@@ -204,7 +204,7 @@ class TestLiveScanCoordinatorAndConcurrency(unittest.TestCase):
         commit_calls = 0
 
         class _SlowCommitEquipSession:
-            def __init__(self) -> None:
+            def __init__(self, *_args, **_kwargs) -> None:
                 self.ssr_cards = {11004: {"cfg_id": 11004, "name": "支援口哨", "level": 50}}
                 self.detail_updates = {}
                 self.reached_sr_boundary = False

@@ -1370,27 +1370,27 @@ def print_learning_report(runs: list[dict]):
         )
 
     latest = by_time[-1]
-    print(f"\n🔍 【最新一局 ({latest['log_tag']} · {latest['final_rank']}分) 自动病因诊断】")
+    print(f"\n🔍 【最新一局 ({latest['log_tag']} · {latest['final_rank']}分) 数据速览】")
     findings = []
     if latest["capped_stats"] and latest["short_stats"]:
         findings.append(
-            f"⚠️ 偏科触顶与短板并存：{'/'.join(latest['capped_stats'])} 已达 100% 属性上限发生硬截断浪费，而 {'/'.join(latest['short_stats'])} 严重偏低；中后期应少点已超 90% 上限的主训，分流 2~3 训给短板。"
+            f"📊 属性分布：{'/'.join(latest['capped_stats'])} 达到 100% 属性上限，{'/'.join(latest['short_stats'])} 未满 1150。"
         )
     elif latest["short_stats"]:
         findings.append(
-            f"📉 存在明显短板属性：{'/'.join(latest['short_stats'])} 未满 1150，拉低了整体设施均衡度与基础评价。"
+            f"📊 短板属性：{'/'.join(latest['short_stats'])} 未满 1150。"
         )
     if latest["mgr_explosive"] < 10:
         findings.append(
-            f"🎺 经理爆发次数偏少：本局仅触发 {latest['mgr_explosive']} 次经理爆发，前期需优先抓哨子合训冲满 100 熟练度解锁同框 +2~3 格。"
+            f"🎺 经理爆发：本局共触发 {latest['mgr_explosive']} 次。"
         )
     if latest["avg_turn_ev_loss"] >= 10.0:
         findings.append(
-            f"🏋️ 平时训练存在高分差分歧：本局平均每训偏离军师首选 -{latest['avg_turn_ev_loss']:.1f} EV（可直接读 data/runs/archive/{latest.get('run_id', '')}.json 的 top_suboptimal_turns）。"
+            f"🏋️ 平训 EV 差值：平均每训与模型首选相差 -{latest['avg_turn_ev_loss']:.1f} EV（明细见 data/runs/archive/{latest.get('run_id', '')}.json 的 top_suboptimal_turns）。"
         )
     if latest["weekend_match_pct"] < 70.0:
         findings.append(
-            f"🌴 周末出行路线有优化空间：周末路线一致率为 {latest['weekend_match_pct']:.1f}%，注意结合 R10集训 / R24合宿 / R36许愿 / 哨子70&100三选一前瞻控体，减少无谓寝室休息与过度打工。"
+            f"🌴 周末路线一致率：{latest['weekend_match_pct']:.1f}%。"
         )
     if not findings:
         findings.append("🎉 本局整体节奏极佳！水桶均衡度、经理爆发与周末转化均处于高分标杆区间。")

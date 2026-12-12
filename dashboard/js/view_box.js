@@ -2,9 +2,7 @@ import { POS_ORDER, POS_LABEL, state, hooks } from "./state.js";
 import { $, esc, avatarHtml, equipIcoHtml, formatEquipTier, noteTierName, noteTierBadgeHtml, noteTierTextColor, showNoteUndoToast } from "./utils.js";
 import { loadCoreData } from "./api.js";
 import {
-  getPendingRainbowNote,
-  getPendingCharRainbow,
-  consumePendingKeys,
+  consumeFreshRainbowNotes,
   flashHoloElement,
 } from "./celebrations.js";
 
@@ -246,6 +244,30 @@ export function syncNoteLiveScanDom() {
   }
 }
 
+export function playFreshRainbowNoteCelebrationIfVisible() {
+  if (state.view !== "box" || state.boxSubTab !== "own_notes" || document.visibilityState === "hidden") return;
+  const host = $("box-sub-content");
+  if (!host || host.offsetParent === null) return;
+  const rows = Array.from(host.querySelectorAll("tr.note-row-rainbow[data-note-id]"));
+  if (!rows.length) return;
+  const ids = rows.map((tr) => tr.dataset.noteId || "").filter(Boolean);
+  const freshItems = consumeFreshRainbowNotes(ids);
+  if (!freshItems.length) return;
+  freshItems.forEach((item, idx) => {
+    const tr = rows.find((r) => r.dataset.noteId === String(item.note_id || ""));
+    if (!tr) return;
+    const fire = () => {
+      if (!document.body.contains(tr) || tr.offsetParent === null) return;
+      flashHoloElement(tr, true);
+    };
+    if (idx === 0) {
+      requestAnimationFrame(fire);
+    } else {
+      setTimeout(fire, idx * 160);
+    }
+  });
+}
+
 export function _clearNoteLiveTimer() {
   if (state.noteLiveScan.timer) {
     clearInterval(state.noteLiveScan.timer);
@@ -350,15 +372,12 @@ export function renderBoxSubTab() {
         <div class="gap-pos-group">
           <div class="gap-pos-label">${POS_LABEL[pos]}（${hasOwnedAny ? `${items.filter((x) => x.has_rainbow_note).length}/${items.length} 有彩笔记` : `共 ${items.length} 人`}）</div>
           <div class="gap-grid">
-            ${items.map((c) => {
-              const hasNewRain = Boolean(c.has_rainbow_note && getPendingCharRainbow(c.id));
-              return `
-              <div class="gap-card ${c.has_rainbow_note ? "has-rainbow" : c.own_note_count ? "" : "no-note"} ${Number(c.id) === Number(state.plannerCharId) ? "is-active" : ""} ${hasNewRain ? "has-cel-pending" : ""}" data-cid="${c.id}">
+            ${items.map((c) => `
+              <div class="gap-card ${c.has_rainbow_note ? "has-rainbow" : c.own_note_count ? "" : "no-note"} ${Number(c.id) === Number(state.plannerCharId) ? "is-active" : ""}" data-cid="${c.id}">
                 ${avatarHtml(c.head, c.short_name)}
                 <div style="min-width:0;flex:1">
                   <div style="font-weight:600;font-size:13px;display:flex;align-items:center;gap:5px;flex-wrap:wrap">
                     <span>${esc(c.short_name)}</span>
-                    ${hasNewRain ? '<span class="cel-new-pill cel-new-pill-rainbow">✦ 新彩</span>' : ""}
                   </div>
                   <div style="font-size:11px;color:var(--text-muted)">
                     ${c.has_rainbow_note ? `<span style="color:${noteTierTextColor(7)};font-weight:700">彩 ${c.best_own_note_score}</span>` :
@@ -367,8 +386,7 @@ export function renderBoxSubTab() {
                   <div style="font-size:11px;color:var(--text-dim)">最高分 ${c.best_rank || "—"}</div>
                 </div>
               </div>
-            `;
-            }).join("")}
+            `).join("")}
           </div>
         </div>
       `;
@@ -378,12 +396,7 @@ export function renderBoxSubTab() {
       el.addEventListener("click", () => {
         const cid = Number(el.dataset.cid);
         if (el.classList.contains("has-rainbow")) {
-          const wasNew = Boolean(getPendingCharRainbow(cid));
-          if (wasNew) {
-            el.classList.remove("has-cel-pending");
-            el.querySelectorAll(".cel-new-pill").forEach((n) => n.remove());
-          }
-          flashHoloElement(el, wasNew);
+          flashHoloElement(el, false);
         }
         if (cid) hooks.openPlannerForChar?.(cid, { manual: true, scrollTop: true });
       });
@@ -400,14 +413,20 @@ export function renderBoxSubTab() {
     });
 
     const buckets = box.note_buckets || {};
+    const formatShortDate = (dateStr) => {
+      const s = String(dateStr || "").trim();
+      return /^\d{4}-\d{2}-\d{2}/.test(s) ? s.slice(5, 10) : s;
+    };
     const renderBucketLight = (key, fallbackLabel) => {
       const b = buckets[key] || {};
-      const st = b.state || "log_only";
-      const dot = st === "verified" ? "🟢" : (st === "dirty" ? "🟡" : "⚪");
       const cnt = Number(b.count || 0);
-      const stLabel = b.state_label || (st === "verified" ? "已核验" : (st === "dirty" ? "有变动" : "日志推算"));
-      const tip = b.last_sweep_date ? `${fallbackLabel}：${stLabel}（上次核验 ${b.last_sweep_date}）` : `${fallbackLabel}：${stLabel}`;
-      return `<span class="note-bucket-pill state-${esc(st)}" title="${esc(tip)}">${dot} ${esc(b.label || fallbackLabel)} <strong>${cnt}</strong></span>`;
+      const sweepDate = String(b.last_sweep_date || "").trim();
+      const shortDate = formatShortDate(sweepDate);
+      const subText = shortDate ? `· ${shortDate}` : "· 日志同步";
+      const tip = sweepDate
+        ? `${fallbackLabel}笔记：共 ${cnt} 本 · 上次跟拍 ${sweepDate}（需要更新时点右侧「跟拍对齐」）`
+        : `${fallbackLabel}笔记：共 ${cnt} 本 · 当前由游戏日志自动同步（需要全量盘点时点右侧「跟拍对齐」）`;
+      return `<span class="note-bucket-pill" title="${esc(tip)}">${esc(b.label || fallbackLabel)} <strong>${cnt}</strong><span class="asset-pill-sub">${esc(subText)}</span></span>`;
     };
 
     const runVisualNoteScan = async (payload, pendingLabel) => {
@@ -625,10 +644,9 @@ export function renderBoxSubTab() {
           <tbody>
             ${filtered.slice(0, 60).map((n) => {
               const isRainbow = Number(n.rank || 0) >= 7;
-              const isNewRain = tab === "own_notes" && isRainbow && Boolean(getPendingRainbowNote(n.note_id));
               return `
-              <tr class="${isRainbow ? "note-row-rainbow" : ""} ${isNewRain ? "has-cel-pending" : ""}" data-note-id="${esc(n.note_id)}" data-aid="${Number(n.actor_id || 0)}">
-                <td style="display:flex;align-items:center;gap:8px">${avatarHtml(n.head, n.actor_name, "avatar-sm")}<strong>${esc(n.actor_name)}</strong> <span style="color:var(--text-dim)">${esc(n.pos)}</span>${isNewRain ? '<span class="cel-new-pill cel-new-pill-rainbow">✦ 新彩</span>' : ""}</td>
+              <tr class="${isRainbow ? "note-row-rainbow" : ""}" data-note-id="${esc(n.note_id)}" data-aid="${Number(n.actor_id || 0)}">
+                <td style="display:flex;align-items:center;gap:8px">${avatarHtml(n.head, n.actor_name, "avatar-sm")}<strong>${esc(n.actor_name)}</strong> <span style="color:var(--text-dim)">${esc(n.pos)}</span></td>
                 <td class="${isRainbow ? "note-tier-holo-cell" : ""}">${noteTierBadgeHtml(n.rank) || '<span class="badge badge-muted">—</span>'}</td>
                 <td style="font-weight:700">${n.score}</td>
                 ${tab === "bor_notes" ? `<td>${formatBorrowFriendCell(n)}</td>` : ""}
@@ -648,23 +666,8 @@ export function renderBoxSubTab() {
       </div>
     `;
     bindNoteToolbar();
-    // 7 阶彩笔记实体闪卡虹光：新入库首次查看自动闪光+彩星，平时点彩徽章也可轻闪回味
+    // 7 阶彩笔记实体闪卡虹光：平时点彩徽章可轻闪回味；刚首次出彩的新笔记顺路自动闪一次并就地消费
     host.querySelectorAll("tr.note-row-rainbow").forEach((tr) => {
-      const nid = tr.dataset.noteId || "";
-      const aid = Number(tr.dataset.aid || 0);
-      const triggerNewNoteCelebrate = () => {
-        if (!nid || !getPendingRainbowNote(nid)) return;
-        const keys = [`note:${nid}`];
-        if (aid) keys.push(`char_rainbow:${aid}`);
-        consumePendingKeys(keys);
-        tr.classList.remove("has-cel-pending");
-        tr.querySelectorAll(".cel-new-pill").forEach((n) => n.remove());
-        flashHoloElement(tr, true);
-      };
-      if (tr.classList.contains("has-cel-pending")) {
-        tr.addEventListener("mouseenter", triggerNewNoteCelebrate, { once: true });
-        tr.addEventListener("click", triggerNewNoteCelebrate, { once: true });
-      }
       const badge = tr.querySelector(".note-tier-holo-cell .badge-note-rainbow");
       if (badge) {
         badge.style.cursor = "pointer";
@@ -675,6 +678,9 @@ export function renderBoxSubTab() {
         });
       }
     });
+    if (tab === "own_notes") {
+      playFreshRainbowNoteCelebrationIfVisible();
+    }
     host.querySelectorAll(".btn-note-rev").forEach((btn) => {
       btn.addEventListener("click", () => {
         hooks.openCompatReverseForNote?.(btn.dataset.nid, Number(btn.dataset.aid));
@@ -844,21 +850,19 @@ export function renderBoxSubTab() {
     };
 
     const eqFr = box.equip_freshness || {};
-    const eqState = eqFr.state || "log_only";
-    const eqDot = eqState === "verified" ? "🟢" : (eqState === "dirty" ? "🟡" : "⚪");
     const eqSsrCount = Number(eqFr.ssr_count ?? box.owned_equips.filter((x) => (x.rarity || "SSR") === "SSR").length);
-    const eqDirtyShort = (eqState === "dirty" && Array.isArray(eqFr.dirty_reasons) && eqFr.dirty_reasons.length)
-      ? ` · ${eqFr.dirty_reasons[0]}`
-      : "";
-    const eqTipParts = [eqFr.label || (eqState === "verified" ? "已核验最新" : (eqState === "dirty" ? "检测到变动" : "仅日志推算"))];
-    if (eqFr.last_sweep_date) eqTipParts.push(`上次核验 ${eqFr.last_sweep_date}`);
-    if (eqFr.hint) eqTipParts.push(eqFr.hint);
+    const eqSweepDate = String(eqFr.last_sweep_date || "").trim();
+    const eqShortDate = /^\d{4}-\d{2}-\d{2}/.test(eqSweepDate) ? eqSweepDate.slice(5, 10) : eqSweepDate;
+    const eqSubText = eqShortDate ? `· ${eqShortDate} 盘点` : "· 日志同步";
+    const eqTip = eqSweepDate
+      ? `自有 SSR 器材：${eqSsrCount} 张 · 上次跟拍 ${eqSweepDate}（需要更新时点右侧「跟拍对齐」或手动补录）`
+      : `自有 SSR 器材：${eqSsrCount} 张 · 当前由游戏日志自动同步（需要全量盘点时点右侧「跟拍对齐」或手动补录）`;
 
     const addBarHtml = `
       <div class="asset-sync-toolbar">
         <div class="asset-status-group">
-          <span class="note-bucket-pill state-${esc(eqState)}" title="${esc(eqTipParts.join(" · "))}">
-            ${eqDot} SSR 器材 <strong>${eqSsrCount}</strong>${eqDirtyShort ? `<span class="asset-pill-sub">${esc(eqDirtyShort)}</span>` : ""}
+          <span class="note-bucket-pill" title="${esc(eqTip)}">
+            SSR 器材 <strong>${eqSsrCount}</strong><span class="asset-pill-sub">${esc(eqSubText)}</span>
           </span>
         </div>
         ${state.online ? `

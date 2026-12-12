@@ -1,9 +1,9 @@
 import { state, hooks, STAT_LIST } from "./state.js";
 import { $, esc, avatarHtml, computeRunRecords } from "./utils.js";
-import { loadCoreData } from "./api.js";
+import { apiGet, loadCoreData } from "./api.js";
 import {
   syncCelebrationState,
-  getPendingPosCelebration,
+  consumeOverviewFreshCelebrations,
   getPendingCelebrationsForChar,
   consumePendingKeys,
   formatHandoffSummary,
@@ -16,6 +16,278 @@ import {
 
 let _activeRosterDrawerNote = null;
 let _rosterDrawerJustOpened = false;
+let _dailyEventsBound = false;
+let _dailyAdjustBusy = false;
+let _dailyAdjustOpen = false;
+
+function _formatBestPoint(pt) {
+  const n = Number(pt || 0);
+  if (n <= 0) return "";
+  if (n >= 10000) return `${(n / 10000).toFixed(1)}万`;
+  return n.toLocaleString();
+}
+
+function _renderMiniDots(done, target) {
+  const cap = Math.max(1, Number(target || 1));
+  const filled = Math.max(0, Math.min(cap, Number(done || 0)));
+  let html = '<span class="daily-mini-dots" aria-hidden="true">';
+  for (let i = 0; i < cap; i++) {
+    html += `<span class="daily-mini-dot${i < filled ? " is-on" : ""}"></span>`;
+  }
+  html += "</span>";
+  return html;
+}
+
+function _renderAdjustItem(key, label, done, target) {
+  const disDec = Number(done || 0) <= 0 ? " disabled" : "";
+  const disInc = Number(done || 0) >= Number(target || 0) ? " disabled" : "";
+  return `
+    <div class="daily-adj-item">
+      <span class="daily-adj-lbl">${esc(label)}</span>
+      <span class="daily-stepper" role="group" aria-label="微调${esc(label)}">
+        <button type="button" class="daily-step-btn" data-daily-key="${esc(key)}" data-daily-action="dec" title="${esc(label)} -1"${disDec}>−</button>
+        <span class="daily-adj-val">${done}/${target}</span>
+        <button type="button" class="daily-step-btn" data-daily-key="${esc(key)}" data-daily-action="inc" title="${esc(label)} +1"${disInc}>+</button>
+      </span>
+    </div>
+  `;
+}
+
+async function _applyDailyAdjust(key, action) {
+  if (!state.online || _dailyAdjustBusy) return;
+  _dailyAdjustBusy = true;
+  try {
+    const resp = await fetch("/api/daily/adjust", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key, action }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (resp.ok && data && data.ok && data.daily_progress) {
+      if (state.overview) state.overview.daily_progress = data.daily_progress;
+      renderDailyPanel(data.daily_progress);
+    }
+  } catch (_) {
+    // 静默忽略网络抖动
+  } finally {
+    _dailyAdjustBusy = false;
+  }
+}
+
+function _bindDailyPanelEvents() {
+  if (_dailyEventsBound) return;
+  const panel = $("overview-daily-panel");
+  if (!panel) return;
+  _dailyEventsBound = true;
+  panel.addEventListener("click", (ev) => {
+    const toggleBtn = ev.target.closest("#btn-daily-toggle-adjust, #btn-daily-close-adjust");
+    if (toggleBtn) {
+      if (!state.online) return;
+      _dailyAdjustOpen = !_dailyAdjustOpen;
+      if (state.overview && state.overview.daily_progress) {
+        renderDailyPanel(state.overview.daily_progress);
+      }
+      return;
+    }
+    const pillTrigger = ev.target.closest(".daily-pill.is-clickable");
+    if (pillTrigger) {
+      if (!state.online) return;
+      _dailyAdjustOpen = !_dailyAdjustOpen;
+      if (state.overview && state.overview.daily_progress) {
+        renderDailyPanel(state.overview.daily_progress);
+      }
+      return;
+    }
+    const resetBtn = ev.target.closest("#btn-daily-reset-all");
+    if (resetBtn) {
+      _applyDailyAdjust("all", "reset");
+      return;
+    }
+    const stepBtn = ev.target.closest(".daily-step-btn");
+    if (stepBtn && !stepBtn.disabled) {
+      const key = stepBtn.dataset.dailyKey;
+      const action = stepBtn.dataset.dailyAction;
+      if (key && action) _applyDailyAdjust(key, action);
+    }
+  });
+}
+
+export function renderDailyPanel(daily) {
+  const panel = $("overview-daily-panel");
+  const grid = $("overview-daily-grid");
+  const leadEl = $("overview-daily-lead");
+  const metaEl = $("overview-daily-meta");
+  const toggleBtn = $("btn-daily-toggle-adjust");
+  const adjustBar = $("overview-daily-adjust");
+  if (!panel || !grid) return;
+
+  if (!daily || !daily.holy_mountain || !daily.arena || !daily.equip_borrow || !daily.note_borrow) {
+    panel.classList.add("hidden");
+    return;
+  }
+  panel.classList.remove("hidden");
+  _bindDailyPanelEvents();
+
+  const hm = daily.holy_mountain;
+  const ar = daily.arena;
+  const eq = daily.equip_borrow;
+  const nt = daily.note_borrow;
+  const hasManual = Boolean(daily.has_manual_override);
+
+  if (metaEl) {
+    const runsToday = Number(daily.edu_runs_today || 0);
+    if (runsToday > 0) {
+      metaEl.textContent = `已练 ${runsToday} 局`;
+    } else if (!daily.logs_found && !hm.done && !ar.done && !eq.done && !nt.done) {
+      metaEl.textContent = "等待日志";
+    } else {
+      metaEl.textContent = daily.reset_label || "05:00 重置";
+    }
+  }
+  if (leadEl) {
+    const tipParts = [];
+    if (daily.day_key) tipParts.push(daily.day_key);
+    tipParts.push(daily.reset_label || "05:00 重置");
+    if (Number(daily.edu_runs_today || 0) > 0) tipParts.push(`今日育成 ${daily.edu_runs_today} 局`);
+    leadEl.title = tipParts.join(" · ");
+  }
+
+  if (toggleBtn) {
+    const showAdjust = Boolean(state.online);
+    toggleBtn.classList.toggle("hidden", !showAdjust);
+    toggleBtn.classList.toggle("is-active", showAdjust && _dailyAdjustOpen);
+    toggleBtn.classList.toggle("has-override", showAdjust && hasManual);
+    toggleBtn.setAttribute("aria-expanded", _dailyAdjustOpen ? "true" : "false");
+    toggleBtn.textContent = _dailyAdjustOpen ? "收起" : hasManual ? "补记*" : "补记";
+    toggleBtn.title = hasManual
+      ? "当前包含手动补记，点击展开微调或重置"
+      : "手动补记或微调今日次数";
+  }
+
+  const clickableCls = state.online ? " is-clickable" : "";
+  const hmBest = _formatBestPoint(hm.best_point);
+  const hmTip = [
+    `圣山模拟战 ${hm.done}/${hm.target}`,
+    hmBest ? `今日最高 ${hmBest}` : "PC 结算自动记录",
+    hm.manual_delta ? "含手动补记" : "",
+    state.online ? "点击可微调补记" : "",
+  ].filter(Boolean).join(" · ");
+
+  const arTip = [
+    `竞技场 ${ar.done}/${ar.target}`,
+    ar.has_server_snapshot ? "服务器直读 · 跨设备同步" : "登录游戏后自动同步",
+    ar.manual_delta ? "含手动补记" : "",
+    state.online ? "点击可微调补记" : "",
+  ].filter(Boolean).join(" · ");
+
+  const renderBorrowPill = (label, obj) => {
+    const fr = obj.friend || { done: 0, target: 3, remaining: 3 };
+    const gd = obj.guild || { done: 0, target: 3, remaining: 3 };
+    const tip = [
+      `${label} ${obj.done}/${obj.target}（好友 ${fr.done}/${fr.target} · 协会 ${gd.done}/${gd.target}）`,
+      obj.completed ? "今日借用次数已用完" : `还可借 ${obj.remaining} 次`,
+      obj.manual_delta ? "含手动补记" : "",
+      state.online ? "点击可微调补记" : "",
+    ].filter(Boolean).join(" · ");
+    return `
+      <div class="daily-pill is-borrow${obj.completed ? " is-full" : ""}${clickableCls}" title="${esc(tip)}">
+        <span class="daily-pill-name">${esc(label)}</span>
+        <span class="daily-pill-count">${obj.done}<span class="daily-pill-den">/${obj.target}</span></span>
+        <span class="daily-pill-split">友${fr.done}·协${gd.done}</span>
+      </div>
+    `;
+  };
+
+  grid.innerHTML = `
+    <div class="daily-pill is-core${hm.completed ? " is-done" : ""}${clickableCls}" title="${esc(hmTip)}">
+      ${hm.completed ? '<span class="daily-check" aria-hidden="true">✓</span>' : _renderMiniDots(hm.done, hm.target)}
+      <span class="daily-pill-name">圣山</span>
+      <span class="daily-pill-count">${hm.done}<span class="daily-pill-den">/${hm.target}</span></span>
+      ${hmBest ? `<span class="daily-pill-extra">${esc(hmBest)}</span>` : ""}
+    </div>
+
+    <div class="daily-pill is-core${ar.completed ? " is-done" : ""}${clickableCls}" title="${esc(arTip)}">
+      ${ar.completed ? '<span class="daily-check" aria-hidden="true">✓</span>' : _renderMiniDots(ar.done, ar.target)}
+      <span class="daily-pill-name">竞技场</span>
+      <span class="daily-pill-count">${ar.done}<span class="daily-pill-den">/${ar.target}</span></span>
+    </div>
+
+    <span class="daily-group-sep" aria-hidden="true"></span>
+
+    ${renderBorrowPill("器材借用", eq)}
+    ${renderBorrowPill("笔记借用", nt)}
+  `;
+
+  if (adjustBar) {
+    const showBar = Boolean(state.online && _dailyAdjustOpen);
+    adjustBar.classList.toggle("hidden", !showBar);
+    if (showBar) {
+      const eqFr = eq.friend || { done: 0, target: 3 };
+      const eqGd = eq.guild || { done: 0, target: 3 };
+      const ntFr = nt.friend || { done: 0, target: 3 };
+      const ntGd = nt.guild || { done: 0, target: 3 };
+      adjustBar.innerHTML = `
+        <div class="daily-adj-list">
+          ${_renderAdjustItem("holy_mountain", "圣山", hm.done, hm.target)}
+          ${_renderAdjustItem("arena", "竞技场", ar.done, ar.target)}
+          ${_renderAdjustItem("equip_friend", "器材·友", eqFr.done, eqFr.target)}
+          ${_renderAdjustItem("equip_guild", "器材·协", eqGd.done, eqGd.target)}
+          ${_renderAdjustItem("note_friend", "笔记·友", ntFr.done, ntFr.target)}
+          ${_renderAdjustItem("note_guild", "笔记·协", ntGd.done, ntGd.target)}
+        </div>
+        <div class="daily-adj-foot">
+          ${hasManual ? '<button type="button" class="link-btn daily-reset-btn" id="btn-daily-reset-all" title="清除所有手动补记，恢复纯日志统计">重置补记</button>' : ""}
+          <button type="button" class="link-btn daily-close-btn" id="btn-daily-close-adjust">完成</button>
+        </div>
+      `;
+    } else {
+      adjustBar.innerHTML = "";
+    }
+  }
+}
+
+export async function refreshDailyProgressSilently() {
+  if (!state.online) return;
+  try {
+    const data = await apiGet("/api/daily");
+    if (data && data.holy_mountain) {
+      if (state.overview) state.overview.daily_progress = data;
+      renderDailyPanel(data);
+    }
+  } catch (_) {}
+}
+
+export function playFreshOverviewCelebrationIfVisible() {
+  if (state.view !== "overview" || document.visibilityState === "hidden") return;
+  const host = $("overview-positions");
+  if (!host || host.offsetParent === null) return;
+  const targets = consumeOverviewFreshCelebrations();
+  if (!targets.length) return;
+  targets.forEach((t, idx) => {
+    const fire = () => {
+      if (state.view !== "overview" || document.visibilityState === "hidden") return;
+      const anchor = (t.pos && host.querySelector(`.pos-card[data-pos="${CSS.escape(t.pos)}"]`))
+        || document.querySelector("#overview-kpis .kpi-card")
+        || host;
+      if (anchor && anchor.classList && anchor.classList.contains("pos-card")) {
+        anchor.classList.remove("is-cel-pop");
+        void anchor.offsetWidth;
+        anchor.classList.add("is-cel-pop");
+        clearTimeout(anchor._celPopTimer);
+        anchor._celPopTimer = setTimeout(() => anchor.classList.remove("is-cel-pop"), 720);
+      }
+      burstCelebration(anchor, {
+        palette: "gold",
+        count: t.kind === "global_record" ? 40 : 28,
+      });
+    };
+    if (idx === 0) {
+      requestAnimationFrame(fire);
+    } else {
+      setTimeout(fire, idx * 180);
+    }
+  });
+}
 
 export function renderOverview() {
   const ov = state.overview;
@@ -25,6 +297,7 @@ export function renderOverview() {
   const rec = computeRunRecords(ov);
 
   // 1. 4 张 KPI 卡片
+  renderDailyPanel(ov.daily_progress);
   const bestChar = k.best_char || (rec.globalBestRun ? rec.globalBestRun.main_name : "");
   const bestPos = k.best_pos || (rec.globalBestRun ? rec.globalBestRun.main_pos : "");
   const bestHolderBadge = bestChar
@@ -77,16 +350,11 @@ export function renderOverview() {
     const hasRank = p.best_rank > 0;
     const pct = maxPosRank > 0 && hasRank ? Math.min(100, Math.round((p.best_rank / maxPosRank) * 100)) : 0;
     const isBest = maxPosRank > 0 && p.best_rank === maxPosRank;
-    const pendingPos = getPendingPosCelebration(p.pos);
-    const cardCls = [!hasRank ? "is-empty" : isBest ? "is-best" : "", pendingPos ? "has-cel-pending" : ""].filter(Boolean).join(" ");
-    const celBadge = pendingPos
-      ? `<span class="cel-new-pill" title="${esc(pendingPos.throne_change && pendingPos.prev_char ? `接棒 ${pendingPos.prev_char} +${pendingPos.delta}` : `刷新纪录 +${pendingPos.delta}`)}">✦ 新纪录</span>`
-      : "";
+    const cardCls = !hasRank ? "is-empty" : isBest ? "is-best" : "";
     return `
       <div class="pos-card ${cardCls}" data-run-id="${esc(p.best_run_id)}" data-pos="${esc(p.pos)}">
         <div class="pos-top">
           <span class="pos-code">${esc(p.pos)} · ${esc(p.pos_cn)}</span>
-          ${celBadge}
         </div>
         <div class="pos-who">
           ${avatarHtml(p.best_head, p.best_char)}
@@ -114,6 +382,8 @@ export function renderOverview() {
       }
     });
   });
+
+  playFreshOverviewCelebrationIfVisible();
 
   // 3. 填充筛选下拉
   const fillCharSelect = (selId, currentVal) => {
@@ -156,7 +426,6 @@ export function renderOverview() {
   const filterBarEl = $("roster-filter-bar");
   const drawerEl = $("roster-detail-drawer");
 
-  syncAssetAttentionDots(sync);
   renderRosterToolbar(rosterSummary);
   renderRosterLiveScanBar();
 
@@ -245,13 +514,8 @@ export function renderOverview() {
     bottomEl.innerHTML = charRecords.map((c) => {
       const is10k = c.best_rank >= 10000;
       const pct = k.best_rank > 0 ? Math.min(100, Math.round((c.best_rank / k.best_rank) * 100)) : 0;
-      const pendingList = getPendingCelebrationsForChar(c.char_id, c.pos ? [c.pos] : []);
-      const hasNew = pendingList.length > 0;
-      const newBadge = hasNew
-        ? `<span class="cel-new-pill cel-new-pill-sm" title="点开查看新突破">✦ 新突破</span>`
-        : "";
       return `
-        <div class="goal-card ${hasNew ? "has-cel-pending" : ""}" data-cid="${c.char_id || ""}">
+        <div class="goal-card" data-cid="${c.char_id || ""}">
           <div class="goal-head">
             ${avatarHtml(c.head, c.name)}
             <div style="min-width:0;flex:1">
@@ -259,13 +523,12 @@ export function renderOverview() {
                 <span>${esc(c.name)}</span>
                 ${c.pos ? `<span class="badge badge-blue">${esc(c.pos)}</span>` : ""}
                 ${c.has_rainbow_note ? '<span class="badge badge-note-rainbow">彩笔记</span>' : ""}
-                ${newBadge}
               </div>
               <div class="goal-meta">均分 ${c.avg_rank ? c.avg_rank.toLocaleString() : "—"} · 累计 ${c.run_count} 局</div>
             </div>
           </div>
           <div class="goal-progress-row">
-            <span class="num">最高 <strong style="color:${is10k ? "var(--gold-deep, var(--gold))" : "inherit"}">${c.best_rank ? c.best_rank.toLocaleString() : "—"}</strong></span>
+            <span class="num">最高 <strong style="color:${is10k ? "var(--gold-text)" : "inherit"}">${c.best_rank ? c.best_rank.toLocaleString() : "—"}</strong></span>
           </div>
           <div class="pos-bar"><div class="pos-bar-fill" style="width:${pct}%;background:${is10k ? "var(--mint)" : "var(--accent)"}"></div></div>
         </div>
@@ -280,48 +543,6 @@ export function renderOverview() {
         }
       });
     });
-  }
-}
-
-export function syncAssetAttentionDots(sync) {
-  const attn = (sync && sync.asset_attention) || {};
-  const notesDirty = Boolean(attn.notes_dirty || ((sync && sync.note_buckets && sync.note_buckets.own && sync.note_buckets.own.state) === "dirty"));
-  const equipsDirty = Boolean(attn.equips_dirty || ((sync && sync.equip_freshness && sync.equip_freshness.state) === "dirty"));
-  const anyDirty = Boolean(notesDirty || equipsDirty);
-  const navDot = $("nav-box-dot");
-  if (navDot) {
-    navDot.classList.toggle("hidden", !anyDirty);
-    const navBtn = navDot.closest(".nav-btn");
-    if (navBtn) {
-      navBtn.title = anyDirty
-        ? (attn.summary ? `检测到资产变动：${attn.summary}（进入后可一键跟拍对齐）` : "检测到笔记或器材库存变动（进入后可一键跟拍对齐）")
-        : "";
-    }
-  }
-  const ownDot = $("sub-dot-own");
-  if (ownDot) {
-    ownDot.classList.toggle("hidden", !notesDirty);
-    const ownBtn = ownDot.closest(".seg-btn");
-    if (ownBtn) {
-      const nReasons = Array.isArray(attn.notes_reasons) && attn.notes_reasons.length ? attn.notes_reasons.slice(0, 3).join("、") : "";
-      ownBtn.title = notesDirty
-        ? (attn.notes_hint || (nReasons ? `检测到近期${nReasons}，点此进入后可「跟拍对齐」同步最新自备笔记` : "检测到自备笔记变动，点此进入后可「跟拍对齐」同步最新库存"))
-        : "";
-    }
-  }
-  const eqDot = $("sub-dot-equips");
-  if (eqDot) {
-    eqDot.classList.toggle("hidden", !equipsDirty);
-    const eqBtn = eqDot.closest(".seg-btn");
-    if (eqBtn) {
-      const eList = (Array.isArray(attn.equips_reasons) && attn.equips_reasons.length)
-        ? attn.equips_reasons
-        : ((sync && sync.equip_freshness && Array.isArray(sync.equip_freshness.dirty_reasons)) ? sync.equip_freshness.dirty_reasons : []);
-      const eReasons = eList.length ? eList.slice(0, 3).join("、") : "";
-      eqBtn.title = equipsDirty
-        ? (attn.equips_hint || (eReasons ? `检测到近期${eReasons}，点此进入后可「跟拍对齐」或手动补录核对` : ((sync && sync.equip_freshness && sync.equip_freshness.hint) || "检测到器材库存变动，点此进入后可「跟拍对齐」或手动补录核对")))
-        : "";
-    }
   }
 }
 
@@ -360,17 +581,17 @@ export function getThemeChartPalette() {
   const isDark = (document.documentElement.getAttribute("data-theme") || "light") === "dark";
   return {
     isDark,
-    grid: pick("--chart-grid", isDark ? "rgba(148,184,255,0.14)" : "rgba(16,27,51,0.11)"),
-    axis: pick("--chart-axis", isDark ? "#98acd0" : "#526485"),
-    line: pick("--chart-line", isDark ? "#4d8dff" : "#1b5bff"),
-    gradTop: pick("--chart-grad-top", isDark ? "rgba(77,141,255,0.30)" : "rgba(27,92,255,0.22)"),
-    gradBot: pick("--chart-grad-bot", isDark ? "rgba(77,141,255,0.02)" : "rgba(27,92,255,0.02)"),
-    dotStroke: pick("--chart-dot-stroke", isDark ? "#131f38" : "#ffffff"),
-    refLine: pick("--chart-ref-line", isDark ? "#ffb703" : "#e68a00"),
-    refLabel: pick("--chart-ref-label", isDark ? "#ffc83d" : "#b86700"),
-    refPillBg: pick("--chart-ref-pill-bg", isDark ? "rgba(255,183,3,0.18)" : "#fff4d1"),
-    peakDot: pick("--chart-peak-dot", isDark ? "#ffb703" : "#ff8a00"),
-    peakDotStroke: pick("--chart-peak-dot-stroke", isDark ? "#131f38" : "#101b33"),
+    grid: pick("--chart-grid", isDark ? "rgba(148,184,255,0.14)" : "rgba(22,34,56,0.085)"),
+    axis: pick("--chart-axis", isDark ? "#98acd0" : "#596b89"),
+    line: pick("--chart-line", isDark ? "#4d8dff" : "#2457d6"),
+    gradTop: pick("--chart-grad-top", isDark ? "rgba(77,141,255,0.30)" : "rgba(36,87,214,0.15)"),
+    gradBot: pick("--chart-grad-bot", isDark ? "rgba(77,141,255,0.02)" : "rgba(36,87,214,0.01)"),
+    dotStroke: pick("--chart-dot-stroke", isDark ? "#131f38" : "#fafcff"),
+    refLine: pick("--chart-ref-line", isDark ? "#ffb703" : "#d4830c"),
+    refLabel: pick("--chart-ref-label", isDark ? "#ffc83d" : "#9c5800"),
+    refPillBg: pick("--chart-ref-pill-bg", isDark ? "rgba(255,183,3,0.18)" : "#fcf3d7"),
+    peakDot: pick("--chart-peak-dot", isDark ? "#ffb703" : "#e68216"),
+    peakDotStroke: pick("--chart-peak-dot-stroke", isDark ? "#131f38" : "#162238"),
   };
 }
 
@@ -648,8 +869,6 @@ function renderRosterToolbar(summary) {
 
   const hasRoster = Boolean(summary && summary.counts && summary.counts.active > 0);
   const cfg = (summary && summary.config) || { cutoff_tier: "SS", min_score: 8500 };
-  const dirty = Boolean(summary && summary.dirty);
-  const dirtyTips = ((summary && summary.dirty_reasons) || []).map((r) => r.reason).filter(Boolean).join(" / ");
   const isScanning = Boolean(state.rosterLiveScan && state.rosterLiveScan.active);
 
   let curMode = state.rosterWallMode || "auto";
@@ -664,10 +883,6 @@ function renderRosterToolbar(summary) {
       <button type="button" class="seg-btn ${curMode === "history" ? "active" : ""}" data-rmode="history">历史战绩</button>
     </div>
   ` : "";
-
-  const dirtyHtml = dirty
-    ? `<span class="badge badge-warn" title="${esc(dirtyTips || "球员库发生变动")}">有新变动</span>`
-    : "";
 
   const tierSelectHtml = state.online ? `
     <select id="roster-cutoff-select" class="ctrl-select" title="跟拍收录与详情自动补全的最低段位（仅保留该段位及以上）">
@@ -684,7 +899,6 @@ function renderRosterToolbar(summary) {
   ` : "";
 
   ctrlEl.innerHTML = `
-    ${dirtyHtml}
     ${segHtml}
     ${tierSelectHtml}
     ${scanBtnHtml}
@@ -1144,11 +1358,6 @@ function renderRosterWall(summary, mode, els) {
       const archTagHtml = isArchCard
         ? `<span class="badge">${esc(ROSTER_ARCHIVE_REASON_LABEL[c.archive_reason] || "已归档")}</span>`
         : "";
-      const pendingList = isArchCard ? [] : getPendingCelebrationsForChar(c.actor_id, c.positions || []);
-      const hasNewCel = !isArchCard && pendingList.length > 0 && (!isAll || !c.card_key || pendingList.some((x) => !x.item.card_key || x.item.card_key === c.card_key));
-      const newCelBadge = hasNewCel
-        ? `<span class="cel-new-pill cel-new-pill-sm" title="点击展开庆祝本次突破">✦ 新突破</span>`
-        : "";
       const footMeta = isArchCard
         ? `<span>${c.archived_at ? String(c.archived_at).replace("T", " ").slice(5, 16) : "已归档"}</span>`
         : (c.completeness === "full"
@@ -1159,7 +1368,7 @@ function renderRosterWall(summary, mode, els) {
         : "";
 
       return `
-        <div class="goal-card roster-card ${isSelected ? "is-selected" : ""} ${hasNewCel ? "has-cel-pending" : ""} ${isArchCard ? "is-archived" : ""}" data-rkey="${esc(c.card_key)}" data-cid="${c.actor_id || ""}">
+        <div class="goal-card roster-card ${isSelected ? "is-selected" : ""} ${isArchCard ? "is-archived" : ""}" data-rkey="${esc(c.card_key)}" data-cid="${c.actor_id || ""}">
           <div class="goal-head">
             ${avatarHtml(c.head, c.actor_name)}
             <div style="min-width:0;flex:1">
@@ -1169,7 +1378,6 @@ function renderRosterWall(summary, mode, els) {
                 ${copyHtml}
                 ${teamHtml}
                 ${archTagHtml}
-                ${newCelBadge}
               </div>
               <div class="goal-meta roster-meta-pills">
                 ${renderPosSuitBadges(c)}
@@ -1179,7 +1387,7 @@ function renderRosterWall(summary, mode, els) {
             ${quickRestoreHtml}
           </div>
           <div class="goal-progress-row">
-            <span class="num"><strong style="color:${is10k ? "var(--gold-deep, var(--gold))" : "inherit"}">${score ? score.toLocaleString() : "—"}</strong></span>
+            <span class="num"><strong style="color:${is10k ? "var(--gold-text)" : "inherit"}">${score ? score.toLocaleString() : "—"}</strong></span>
             <span class="panel-sub">${footMeta}</span>
           </div>
           <div class="pos-bar"><div class="pos-bar-fill" style="width:${pct}%;background:${isArchCard ? "var(--text-muted)" : (is10k ? "var(--mint)" : "var(--accent)")}"></div></div>
@@ -1263,50 +1471,47 @@ function renderRosterDetailDrawer(drawerEl, visibleList, allCards, archivedCards
     </div>
   ` : `<p class="panel-sub">暂无技能记录</p>`;
 
-  // 检测该角色是否有刚突破尚未庆祝的纪录，点开抽屉即触发专属庆祝！（已归档卡不触发突破章）
-  const pendingItems = isArchivedCard ? [] : getPendingCelebrationsForChar(card.actor_id, card.positions || []);
+  // 若顺路点开抽屉时恰好撞上尚未消费的新鲜真高光（位置/全号新高或首次出彩），轻放一次并当场消费
+  const overviewVisible = state.view === "overview" && document.visibilityState !== "hidden" && drawerEl.offsetParent !== null;
+  const pendingItems = (!isArchivedCard && overviewVisible) ? getPendingCelebrationsForChar(card.actor_id, card.positions || []) : [];
   let freshEvent = null;
   if (pendingItems.length > 0) {
+    const globalEv = pendingItems.find((x) => x.item && x.item.kind === "global_record");
     const posEv = pendingItems.find((x) => x.item && x.item.kind === "pos_record");
-    const charEv = pendingItems.find((x) => x.item && x.item.kind === "char_pb");
     const rainEv = pendingItems.find((x) => x.item && x.item.kind === "char_first_rainbow");
-    const primary = (posEv || charEv || rainEv).item;
-    let label = "突破新高";
-    let sub = "";
-    let theme = "gold";
-    let palette = "gold";
-    let handoffLine = "";
-    if (primary.kind === "pos_record") {
-      label = primary.throne_change ? `${primary.pos} 新王登顶` : `${primary.pos} 新纪录`;
-      sub = primary.delta > 0 ? `+${primary.delta}` : "";
-      handoffLine = formatHandoffSummary(Object.assign({ scope: "pos" }, primary));
-    } else if (primary.kind === "char_pb") {
-      label = primary.crossed_10k ? "首次破万" : (primary.tier_up ? primary.tier_up : "个人新高");
-      sub = primary.delta > 0 ? `+${primary.delta}` : "";
-      handoffLine = formatHandoffSummary(Object.assign({ scope: "char" }, primary));
-    } else if (primary.kind === "char_first_rainbow") {
-      label = "首获 7 阶彩笔记";
-      sub = primary.score ? `${primary.score} 分` : "";
-      theme = "rainbow";
-      palette = "rainbow";
-    }
-    freshEvent = {
-      card_key: card.card_key,
-      label,
-      sub,
-      theme,
-      palette,
-      handoffLine,
-      isRainbow: primary.kind === "char_first_rainbow",
-      keys: pendingItems.map((x) => x.key),
-    };
-    _activeRosterDrawerNote = freshEvent;
-    consumePendingKeys(freshEvent.keys);
-    // 同步消掉刚点中卡片上的未读角标
-    const openedCard = document.querySelector(`.roster-card[data-rkey="${CSS.escape(card.card_key)}"]`);
-    if (openedCard) {
-      openedCard.classList.remove("has-cel-pending");
-      openedCard.querySelectorAll(".cel-new-pill").forEach((n) => n.remove());
+    const primary = (globalEv || posEv || rainEv)?.item;
+    if (primary) {
+      let label = "突破新高";
+      let sub = "";
+      let theme = "gold";
+      let palette = "gold";
+      let handoffLine = "";
+      if (primary.kind === "global_record") {
+        label = "全号新纪录";
+        sub = primary.delta > 0 ? `+${primary.delta}` : "";
+        handoffLine = formatHandoffSummary(Object.assign({ scope: "pos" }, primary));
+      } else if (primary.kind === "pos_record") {
+        label = primary.throne_change ? `${primary.pos} 新王登顶` : `${primary.pos} 新纪录`;
+        sub = primary.delta > 0 ? `+${primary.delta}` : "";
+        handoffLine = formatHandoffSummary(Object.assign({ scope: "pos" }, primary));
+      } else if (primary.kind === "char_first_rainbow") {
+        label = "首获 7 阶彩笔记";
+        sub = primary.score ? `${primary.score} 分` : "";
+        theme = "rainbow";
+        palette = "rainbow";
+      }
+      freshEvent = {
+        card_key: card.card_key,
+        label,
+        sub,
+        theme,
+        palette,
+        handoffLine,
+        isRainbow: primary.kind === "char_first_rainbow",
+        keys: pendingItems.map((x) => x.key),
+      };
+      _activeRosterDrawerNote = freshEvent;
+      consumePendingKeys(freshEvent.keys);
     }
   } else if (_activeRosterDrawerNote && _activeRosterDrawerNote.card_key !== card.card_key) {
     _activeRosterDrawerNote = null;

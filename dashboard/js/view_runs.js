@@ -191,7 +191,6 @@ export function renderRunsList() {
     const isActive = state.compareIds.length < 2 && state.selectedRunId === r.run_id;
     const isChecked = state.compareIds.includes(r.run_id);
     const isRecord = rec.posBestIds.has(r.run_id) || rec.charBestIds.has(r.run_id);
-    const hasPendingCel = getPendingCelebrationsForRun(r).length > 0;
     const timeLabel = r.time_estimated && Number(r.run_index || 0) > 1
       ? `${r.date_label} #${r.run_index}`
       : r.date_label;
@@ -199,12 +198,12 @@ export function renderRunsList() {
       ? `第 ${r.seq_no} 局 · ${formatRunTimeRange(r)}`
       : `第 ${r.seq_no} 局 · 旧归档按日志时间排序`;
     return `
-      <div class="run-item ${isActive ? "active" : ""} ${hasPendingCel ? "has-cel-pending" : ""}" data-rid="${esc(r.run_id)}">
+      <div class="run-item ${isActive ? "active" : ""}" data-rid="${esc(r.run_id)}">
         <input type="checkbox" class="cmp-chk" data-rid="${esc(r.run_id)}" ${isChecked ? "checked" : ""} title="勾选加入双局对比" />
         ${avatarHtml(r.main_head, r.main_name, "avatar-sm")}
         <div class="run-item-info">
           <div class="run-item-top">
-            <span class="run-item-name">${esc(r.main_name)} <span style="font-weight:400;color:var(--text-dim)">${esc(r.main_pos)}</span>${hasPendingCel ? '<span class="cel-dot-mini" title="刚刷新纪录！点击查看庆祝">✦</span>' : ""}</span>
+            <span class="run-item-name">${esc(r.main_name)} <span style="font-weight:400;color:var(--text-dim)">${esc(r.main_pos)}</span></span>
             <span class="run-item-right">
               ${renderNoteEggBadge(r, true)}
               <span class="run-item-score num ${isRecord ? "is-record" : ""}">${r.final_rank.toLocaleString()}</span>
@@ -481,7 +480,8 @@ export function renderSingleRunDetail(d) {
   const totalMetricBoxes = 5 + (hasLuckBox ? 1 : 0) + (hasBingoBox ? 1 : 0);
   const notesWideCls = (totalMetricBoxes % 4 === 3) ? " metric-box-wide" : "";
   const rec = computeRunRecords(state.overview);
-  const pendingRunCels = getPendingCelebrationsForRun(d);
+  const runsVisible = state.view === "runs" && document.visibilityState !== "hidden" && area.offsetParent !== null;
+  const pendingRunCels = runsVisible ? getPendingCelebrationsForRun(d) : [];
   const hasFreshBreakthrough = pendingRunCels.length > 0;
   const handoffInfo = computeHistoricalHandoff(state.overview, d);
   const handoffText = formatHandoffSummary(handoffInfo);
@@ -759,24 +759,12 @@ export function renderSingleRunDetail(d) {
   bindStampReplayButtons(area);
   if (hasFreshBreakthrough) {
     consumePendingKeys(pendingRunCels.map((x) => x.key));
-    const listRow = document.querySelector(`.run-item[data-rid="${CSS.escape(d.run_id || "")}"]`);
-    if (listRow) {
-      listRow.classList.remove("has-cel-pending");
-      listRow.querySelectorAll(".cel-dot-mini").forEach((n) => n.remove());
-    }
-    if (d.main_pos) {
-      const posCard = document.querySelector(`.pos-card[data-pos="${CSS.escape(d.main_pos)}"]`);
-      if (posCard) {
-        posCard.classList.remove("has-cel-pending");
-        posCard.querySelectorAll(".cel-new-pill").forEach((n) => n.remove());
-      }
-    }
     requestAnimationFrame(() => {
       const stampEl = area.querySelector(".celebration-stamp");
       if (stampEl) triggerStampPop(stampEl);
       burstCelebration(stampEl || area.querySelector(".run-hero-score") || area, {
         palette: celPalette,
-        count: 38,
+        count: 34,
       });
     });
   }

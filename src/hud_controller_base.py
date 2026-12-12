@@ -1414,21 +1414,6 @@ class HUDControllerBase:
             if w_sum_wd:
                 tip_lines.append(f"<span foreground='#64748B'>🎲 扭蛋池率：{html.escape(w_sum_wd)}</span>")
 
-        if int(state.get("round", 0)) == 1 and state.get("main_char_id"):
-            syn_fn = self._resolve_cb(self._check_synergy_fn, "check_lineup_and_equip_synergy_fn")
-            if callable(syn_fn):
-                try:
-                    cfg_ids = sorted(set((state.get("supactor_card_to_cfg") or {}).values()))
-                    syn_tips = syn_fn(
-                        int(state["main_char_id"]),
-                        state.get("teammate_char_ids", []),
-                        cfg_ids,
-                    )
-                    for st_line in syn_tips[:2]:
-                        tip_lines.append(f"<span foreground='#B45309'>{html.escape(st_line)}</span>")
-                except Exception as exc:
-                    storage_io.log_throttled_error("hud_controller.render_turn_synergy", exc)
-
         exp_tip = self._experimental_strategy_tip_markup()
         if exp_tip:
             tip_lines.append(exp_tip)

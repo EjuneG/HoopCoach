@@ -10,6 +10,9 @@ import {
 } from "./celebrations.js";
 import {
   renderOverview,
+  playFreshOverviewCelebrationIfVisible,
+  renderDailyPanel,
+  refreshDailyProgressSilently,
   renderTrendChart,
   renderCloudSyncPanel,
   pollRosterLiveScan,
@@ -33,6 +36,7 @@ import {
   _pollEquipLiveScan,
   _pollNoteLiveScan,
   renderBoxSubTab,
+  playFreshRainbowNoteCelebrationIfVisible,
 } from "./view_box.js";
 import { ensureBattlesReady, renderBattlesRoot, selectBattle } from "./view_battles.js";
 import {
@@ -77,11 +81,13 @@ function switchView(viewName) {
   syncSlidingPill(document.querySelector(".main-nav"), ".nav-btn.active");
   requestAnimationFrame(() => syncAllSliders(true));
   if (viewName === "overview") {
+    requestAnimationFrame(() => playFreshOverviewCelebrationIfVisible());
     if (state.online && state.rosterLiveScan && state.rosterLiveScan.active && !state.rosterLiveScan.timer) {
       pollRosterLiveScan();
       startRosterPollTimer();
     } else if (state.online) {
       refreshRosterSummarySilently();
+      refreshDailyProgressSilently();
     }
   }
   if (viewName === "runs" && !state.selectedRunId && state.overview && state.overview.runs.length) {
@@ -90,6 +96,7 @@ function switchView(viewName) {
   }
   if (viewName === "box") {
     ensurePlannerReady(false);
+    requestAnimationFrame(() => playFreshRainbowNoteCelebrationIfVisible());
     if (state.online && state.equipLiveScan.active && !state.equipLiveScan.timer) {
       _pollEquipLiveScan();
       state.equipLiveScan.timer = setInterval(_pollEquipLiveScan, 550);
@@ -206,8 +213,39 @@ function renderPlansView() {
   });
 }
 
+const THEME_STORAGE_KEY = "lqsn_dash_theme_v1";
+const THEME_MODES = ["light", "dark", "system"];
 const ICON_SUN_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>';
 const ICON_MOON_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
+const ICON_SYSTEM_THEME_SVG = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19L19 5"/><circle cx="7.5" cy="7.5" r="2.2"/><path d="M7.5 2.5v1M2.5 7.5h1M4.0 4.0l.7.7M11.0 4.0l-.7.7M4.0 11.0l.7-.7"/><path d="M21.1 17.2a4.3 4.3 0 1 1-4.7-4.7 3.35 3.35 0 0 0 4.7 4.7z"/></svg>';
+const _themeMediaQuery = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+
+function getSystemTheme() {
+  return _themeMediaQuery && _themeMediaQuery.matches ? "dark" : "light";
+}
+
+function normalizeThemeMode(mode) {
+  return THEME_MODES.includes(mode) ? mode : "system";
+}
+
+function readStoredThemeMode() {
+  try {
+    return normalizeThemeMode(localStorage.getItem(THEME_STORAGE_KEY));
+  } catch (_) {
+    return "system";
+  }
+}
+
+function getCurrentThemeMode() {
+  const attr = document.documentElement.getAttribute("data-theme-mode");
+  if (THEME_MODES.includes(attr)) return attr;
+  return readStoredThemeMode();
+}
+
+function resolveTheme(mode) {
+  const m = normalizeThemeMode(mode);
+  return m === "system" ? getSystemTheme() : m;
+}
 
 function syncCelebrationSettingControl(enabled) {
   const chk = $("setting-celebration-enabled");
@@ -226,6 +264,7 @@ function openSettingsDrawer() {
   backdrop.setAttribute("aria-hidden", "false");
   requestAnimationFrame(() => {
     backdrop.classList.add("open");
+    syncSlidingPill($("setting-theme-seg"), ".seg-btn.active", true);
   });
   if (btn) {
     btn.setAttribute("aria-expanded", "true");
@@ -254,13 +293,86 @@ function toggleSettingsDrawer() {
   else openSettingsDrawer();
 }
 
-function updateThemeButton(theme) {
+function updateThemeControls(mode, resolved) {
+  const m = normalizeThemeMode(mode);
+  const res = resolved === "dark" ? "dark" : "light";
   const btn = $("btn-theme");
-  if (!btn) return;
-  const isDark = theme === "dark";
-  btn.innerHTML = isDark ? ICON_SUN_SVG : ICON_MOON_SVG;
-  btn.title = isDark ? "切换亮色校园主题" : "切换深色护眼主题";
-  btn.setAttribute("aria-label", btn.title);
+  if (btn) {
+    if (m === "light") {
+      btn.innerHTML = ICON_SUN_SVG;
+      btn.title = "主题：日间（点击切换夜间）";
+    } else if (m === "dark") {
+      btn.innerHTML = ICON_MOON_SVG;
+      btn.title = "主题：夜间（点击切换随系统）";
+    } else {
+      btn.innerHTML = ICON_SYSTEM_THEME_SVG;
+      btn.title = `主题：随系统 · 当前${res === "dark" ? "深色" : "浅色"}（点击切换日间）`;
+    }
+    btn.dataset.themeMode = m;
+    btn.setAttribute("aria-label", btn.title);
+  }
+  const seg = $("setting-theme-seg");
+  if (seg) {
+    seg.querySelectorAll(".seg-btn[data-theme-mode]").forEach((el) => {
+      const active = el.dataset.themeMode === m;
+      el.classList.toggle("active", active);
+      el.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+    syncSlidingPill(seg, ".seg-btn.active", !state.settingsDrawerOpen);
+  }
+}
+
+function applyThemeMode(nextMode, { persist = true, animateOriginEl = null, popBtn = false, toastOnSameResolved = false } = {}) {
+  const mode = normalizeThemeMode(nextMode);
+  const prevMode = document.documentElement.getAttribute("data-theme-mode");
+  const prevResolved = document.documentElement.getAttribute("data-theme") || "light";
+  const resolved = resolveTheme(mode);
+  const resolvedChanged = prevResolved !== resolved;
+  const modeChanged = prevMode !== mode;
+  const btn = $("btn-theme");
+
+  const commit = () => {
+    document.documentElement.setAttribute("data-theme-mode", mode);
+    document.documentElement.setAttribute("data-theme", resolved);
+    if (persist) {
+      try { localStorage.setItem(THEME_STORAGE_KEY, mode); } catch (_) {}
+    }
+    updateThemeControls(mode, resolved);
+    if (popBtn && btn) triggerTempClass(btn, "is-theme-pop", 280);
+    if (resolvedChanged) renderTrendChart();
+  };
+
+  const maybeNotifySameResolved = () => {
+    if (!toastOnSameResolved || resolvedChanged || !modeChanged) return;
+    if (mode === "system") {
+      showNoteUndoToast(`主题：随系统（当前${resolved === "dark" ? "深色" : "浅色"}）`);
+    } else if (mode === "light") {
+      showNoteUndoToast("主题：已切换为日间模式");
+    } else {
+      showNoteUndoToast("主题：已切换为夜间模式");
+    }
+  };
+
+  const reduceMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (animateOriginEl && resolvedChanged && !reduceMotion && typeof document.startViewTransition === "function") {
+    const rect = animateOriginEl.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const endR = Math.hypot(Math.max(cx, window.innerWidth - cx), Math.max(cy, window.innerHeight - cy));
+    try {
+      const vt = document.startViewTransition(() => commit());
+      vt.ready.then(() => {
+        document.documentElement.animate(
+          { clipPath: [`circle(0px at ${cx}px ${cy}px)`, `circle(${endR}px at ${cx}px ${cy}px)`] },
+          { duration: 300, easing: "cubic-bezier(0.22, 1, 0.36, 1)", pseudoElement: "::view-transition-new(root)" }
+        );
+      }).catch(() => {});
+      return;
+    } catch (_) {}
+  }
+
+  commit();
+  maybeNotifySameResolved();
 }
 
 function bindEvents() {
@@ -289,35 +401,54 @@ function bindEvents() {
 
   bindBrandBallEasterEgg(document.querySelector(".brand-logo"));
 
-  $("btn-theme").addEventListener("click", (e) => {
+  $("btn-theme").addEventListener("click", () => {
     const btn = $("btn-theme");
-    const cur = document.documentElement.getAttribute("data-theme") || "light";
-    const next = cur === "dark" ? "light" : "dark";
-    const applyTheme = () => {
-      document.documentElement.setAttribute("data-theme", next);
-      try { localStorage.setItem("lqsn_dash_theme_v1", next); } catch (_) {}
-      updateThemeButton(next);
-      triggerTempClass(btn, "is-theme-pop", 280);
-      renderTrendChart();
-    };
-    const reduceMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    if (!reduceMotion && typeof document.startViewTransition === "function") {
-      const rect = btn.getBoundingClientRect();
-      const cx = rect.left + rect.width / 2;
-      const cy = rect.top + rect.height / 2;
-      const endR = Math.hypot(Math.max(cx, window.innerWidth - cx), Math.max(cy, window.innerHeight - cy));
-      try {
-        const vt = document.startViewTransition(() => applyTheme());
-        vt.ready.then(() => {
-          document.documentElement.animate(
-            { clipPath: [`circle(0px at ${cx}px ${cy}px)`, `circle(${endR}px at ${cx}px ${cy}px)`] },
-            { duration: 300, easing: "cubic-bezier(0.22, 1, 0.36, 1)", pseudoElement: "::view-transition-new(root)" }
-          );
-        }).catch(() => {});
-        return;
-      } catch (_) {}
+    const curMode = getCurrentThemeMode();
+    const nextIdx = (THEME_MODES.indexOf(curMode) + 1) % THEME_MODES.length;
+    applyThemeMode(THEME_MODES[nextIdx], {
+      persist: true,
+      animateOriginEl: btn,
+      popBtn: true,
+      toastOnSameResolved: true,
+    });
+  });
+
+  const themeSeg = $("setting-theme-seg");
+  if (themeSeg) {
+    themeSeg.querySelectorAll(".seg-btn[data-theme-mode]").forEach((segBtn) => {
+      segBtn.addEventListener("click", () => {
+        const nextMode = segBtn.dataset.themeMode;
+        if (nextMode === getCurrentThemeMode()) return;
+        applyThemeMode(nextMode, {
+          persist: true,
+          animateOriginEl: segBtn,
+          popBtn: true,
+          toastOnSameResolved: true,
+        });
+      });
+    });
+  }
+
+  const handleSystemThemeChange = () => {
+    if (getCurrentThemeMode() !== "system") return;
+    applyThemeMode("system", { persist: false, animateOriginEl: null, popBtn: false, toastOnSameResolved: false });
+  };
+  if (_themeMediaQuery) {
+    if (typeof _themeMediaQuery.addEventListener === "function") {
+      _themeMediaQuery.addEventListener("change", handleSystemThemeChange);
+    } else if (typeof _themeMediaQuery.addListener === "function") {
+      _themeMediaQuery.addListener(handleSystemThemeChange);
     }
-    applyTheme();
+  }
+
+  window.addEventListener("storage", (e) => {
+    if (e.key !== THEME_STORAGE_KEY) return;
+    applyThemeMode(normalizeThemeMode(e.newValue), {
+      persist: false,
+      animateOriginEl: null,
+      popBtn: false,
+      toastOnSameResolved: false,
+    });
   });
 
   let resizeTimer = null;
@@ -786,6 +917,8 @@ Object.assign(hooks, {
   syncCompatCoreFromLive,
   renderPlansView,
   renderOverview,
+  renderDailyPanel,
+  refreshDailyProgressSilently,
   renderRunsList,
   initBoxControls,
   renderCloudSyncPanel,
@@ -815,9 +948,11 @@ Object.assign(hooks, {
 });
 
 function boot() {
-  const curTheme = document.documentElement.getAttribute("data-theme") || "light";
-  document.documentElement.setAttribute("data-theme", curTheme);
-  updateThemeButton(curTheme);
+  const initMode = readStoredThemeMode();
+  const initResolved = resolveTheme(initMode);
+  document.documentElement.setAttribute("data-theme-mode", initMode);
+  document.documentElement.setAttribute("data-theme", initResolved);
+  updateThemeControls(initMode, initResolved);
   syncCelebrationSettingControl(isCelebrationEnabled());
   exposeCelebrationHelpers();
   bindEvents();

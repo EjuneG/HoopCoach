@@ -249,39 +249,42 @@ function renderPlannerBanner(c, opts = {}) {
 
   const pvpNote = opts.pvpNote || "";
   const charPos = c.best_pos || meta.best_pos || c.pos || meta.pos || "";
-  const pendingItems = (!opts.loading && c.id) ? getPendingCelebrationsForChar(c.id, charPos ? [charPos] : []) : [];
+  const plannerVisible = state.view === "box" && document.visibilityState !== "hidden" && host.offsetParent !== null;
+  const pendingItems = (!opts.loading && c.id && plannerVisible) ? getPendingCelebrationsForChar(c.id, charPos ? [charPos] : []) : [];
   let freshBannerEvent = null;
   if (pendingItems.length > 0) {
     const rainEv = pendingItems.find((x) => x.item && x.item.kind === "char_first_rainbow");
+    const globalEv = pendingItems.find((x) => x.item && x.item.kind === "global_record");
     const posEv = pendingItems.find((x) => x.item && x.item.kind === "pos_record");
-    const charEv = pendingItems.find((x) => x.item && x.item.kind === "char_pb");
-    const primary = (rainEv || posEv || charEv).item;
-    let label = "新突破";
-    let sub = "";
-    let theme = "gold";
-    let palette = "gold";
-    if (primary.kind === "char_first_rainbow") {
-      label = "首获 7 阶彩笔记";
-      sub = primary.score ? `${primary.score}` : "";
-      theme = "rainbow";
-      palette = "rainbow";
-    } else if (primary.kind === "pos_record") {
-      label = `${primary.pos} 新纪录`;
-      sub = primary.delta > 0 ? `+${primary.delta}` : "";
-    } else {
-      label = primary.crossed_10k ? "首次破万" : "个人新高";
-      sub = primary.delta > 0 ? `+${primary.delta}` : "";
+    const primary = (rainEv || globalEv || posEv)?.item;
+    if (primary) {
+      let label = "突破新高";
+      let sub = "";
+      let theme = "gold";
+      let palette = "gold";
+      if (primary.kind === "char_first_rainbow") {
+        label = "首获 7 阶彩笔记";
+        sub = primary.score ? `${primary.score}` : "";
+        theme = "rainbow";
+        palette = "rainbow";
+      } else if (primary.kind === "global_record") {
+        label = "全号新纪录";
+        sub = primary.delta > 0 ? `+${primary.delta}` : "";
+      } else if (primary.kind === "pos_record") {
+        label = `${primary.pos} 新纪录`;
+        sub = primary.delta > 0 ? `+${primary.delta}` : "";
+      }
+      freshBannerEvent = {
+        cid: Number(c.id),
+        label,
+        sub,
+        theme,
+        palette,
+        isRainbow: primary.kind === "char_first_rainbow",
+      };
+      _plannerCelebratedChar = freshBannerEvent;
+      consumePendingKeys(pendingItems.map((x) => x.key));
     }
-    freshBannerEvent = {
-      cid: Number(c.id),
-      label,
-      sub,
-      theme,
-      palette,
-      isRainbow: primary.kind === "char_first_rainbow",
-    };
-    _plannerCelebratedChar = freshBannerEvent;
-    consumePendingKeys(pendingItems.map((x) => x.key));
   } else if (_plannerCelebratedChar && _plannerCelebratedChar.cid !== Number(c.id)) {
     _plannerCelebratedChar = null;
   }

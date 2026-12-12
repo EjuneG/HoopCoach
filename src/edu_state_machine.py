@@ -1445,10 +1445,17 @@ def parse_skill_state_block(block_text: str) -> list[dict]:
     return cards
 
 
-def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] = None) -> dict:
+def update_ui_state_from_line(
+    state: dict,
+    line: str,
+    skill_buf: Optional[list] = None,
+    *,
+    preserve_edu_data: bool = False,
+) -> dict:
     """
     增量维护育成 UI 场景、打开的 UIView 集合、剧情选择节点、选技能三选一池与动画遮挡锁。
     skill_buf: 可选单元素列表 [""]，用于跨行拼接 _SwitchState 进入状态: 22 { ... }。
+    preserve_edu_data: 为 True 时，遇到 cs_start_education 仅清 UI 视图与弹窗锁，不抹除已还原的 EDU_MODEL 数据字段。
     返回 {"changed": bool, "skill_popup_ready": bool, "mode": str}。
     """
     has_skill_buf = skill_buf is not None and bool(skill_buf[0])
@@ -1890,7 +1897,7 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
             state["train_anim_lock"] = False
             state["in_story_choice"] = False
             state["cur_skill_choices"] = []
-            if "education.cs_start_education" in line:
+            if "education.cs_start_education" in line and not preserve_edu_data:
                 state["note_egg_bought"] = False
                 state["note_egg_seen"] = False
                 state["gashapon_list"] = []
@@ -2009,13 +2016,18 @@ def update_ui_state_from_line(state: dict, line: str, skill_buf: Optional[list] 
     }
 
 
-def replay_ui_state_from_text(state: dict, text: str) -> None:
+def replay_ui_state_from_text(
+    state: dict,
+    text: str,
+    *,
+    preserve_edu_data: bool = False,
+) -> None:
     """对给定日志片段逐行回放 UI 场景与叠层状态机。"""
     if not text:
         return
     sk_buf = [""]
     for ln in text.splitlines(True):
-        update_ui_state_from_line(state, ln, sk_buf)
+        update_ui_state_from_line(state, ln, sk_buf, preserve_edu_data=preserve_edu_data)
 
 
 _SHORT_VIEW_CACHE: dict[Any, str] = {}

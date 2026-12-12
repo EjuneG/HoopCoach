@@ -50,7 +50,6 @@ from edu_state_machine import (
     get_ps_max,
     infer_exp_round,
 )
-from equipment_advisor import check_lineup_and_equip_synergy
 
 # 本地内部兼容绑定（避免模块内改写大量已有引用）
 _get_equip_pref_stat = get_equip_pref_stat
@@ -1267,7 +1266,7 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
             opt_lines.append(f"• {item['title']}：{item['effects']}")
         if ps >= 115:
             recommended_choice = (
-                f"👑 【满精力防溢出】当前精力 {ps}/130 接近满值，禁选『+精力』，优先选【加属性/技能】\n"
+                f"👑 【满精力防溢出】当前精力 {ps}/130 接近满值，优先选【加属性/技能】\n"
                 f"   └ 属性优先级：{prio_names}（当前短板：{'、'.join(lowest_two)}）"
             )
         elif ps <= 60:
@@ -1512,15 +1511,15 @@ def get_upcoming_schedule_context(
         # 第3周(R16~R19)共 4 训且无固定回体事件！连爆 3 训耗体约 78，需 115~125 体进周才不会在周五(T13)被迫休息
         target_pot_ps = 124
         safe_ps_floor = 88
-        lookahead_notes.append("⚠️ 下周(第3周)4训无固定回体！连续彩圈耗体极快，周日务必补至 95~124 体防周五断体休息")
-        hud_lookahead = "⚠️ 下周4训无固定回体 · 周日建议补至 ≥95 体"
+        lookahead_notes.append("📅 下周(第3周)4训无固定回体，连续彩圈耗体较快，周日建议补至 95~124 体")
+        hud_lookahead = "📅 下周4训无固定回体 · 周日建议补至 ≥95 体"
     elif week_no == 3:
         next_week_trains = 5
-        # 海滩合宿周(R22~R26)全员 Lv5 满级训练共 5 训，多人彩圈单训耗体高达 -33~-45，必须满体进海滩！
+        # 海滩合宿周(R22~R26)全员 Lv5 满级训练共 5 训，多人彩圈单训耗体高达 -33~-45，适合满体进海滩
         target_pot_ps = 128
         safe_ps_floor = 98
-        lookahead_notes.append("🏖️ 下周海滩5训全Lv5(单训耗体-30~-45)！周日务必靠买药/散心补至 105~130 满体进场")
-        hud_lookahead = "🏖️ 下周海滩5训全Lv5 · 周日务必补满体力"
+        lookahead_notes.append("🏖️ 下周海滩5训全Lv5(单训耗体-30~-45)，周日建议靠买药/散心补至 105~130 体进场")
+        hud_lookahead = "🏖️ 下周海滩5训全Lv5 · 建议周日补满体力"
     elif week_no == 4:
         # 第5周(R30~R33)高设施等级 4 训且周中无固定回体，单训耗体 -28~-37，需 115~126 体进场防第4训断体
         target_pot_ps = 126
@@ -1547,11 +1546,11 @@ def get_upcoming_schedule_context(
         target_pot_ps = 0
         safe_ps_floor = 0
         if has_doumeki_in_lineup(state):
-            lookahead_notes.append("🎓 毕业前最后周末(仅周六1动·无周日)：可⚡周六加训或外出，余钱全梭哈商店属性，禁买药/打工！")
-            hud_lookahead = "🎓 最后周末(仅1动) · 可⚡加训或外出，余钱梭哈属性"
+            lookahead_notes.append("🎓 毕业前最后周末(仅周六1动·无周日)：可⚡周六加训或外出，余钱可清仓买商店属性")
+            hud_lookahead = "🎓 最后周末(仅1动) · 可⚡加训或外出，余钱可买属性"
         else:
-            lookahead_notes.append("🎓 毕业前最后周末(仅周六1动·无周日)：禁买药/休息/打工，全金币当场梭哈属性！")
-            hud_lookahead = "🎓 最后周末(仅1动) · 全金币梭哈属性，禁买药/打工"
+            lookahead_notes.append("🎓 毕业前最后周末(仅周六1动·无周日)：余钱可当场清仓买商店属性")
+            hud_lookahead = "🎓 最后周末(仅1动) · 余钱可清仓买属性"
 
     # 叠加排队中的 ID 70 (+40体) / ID 71 (+70体) 器材熟练度三选一前瞻（打足余量，确保吃完事件后接近 120~130 满体！）
     if next_week_trains > 0:
@@ -12101,10 +12100,10 @@ def _format_weekend_summary_and_badges(
         _, ne_tier = normalize_gashapon_cfg_id(ne_cid)
         ne_name = "超增强笔记继承" if ne_tier >= 2 else ("增强笔记继承" if ne_tier == 1 else "笔记继承")
         if ne_can_buy:
-            ne_text = f"🌈📜 彩蛋警报：扭蛋刷出【{ne_name}】(#{ne_idx}·{ne_price}金，务必优先拿！)"
+            ne_text = f"🌈📜 扭蛋刷出【{ne_name}】(#{ne_idx}·{ne_price}金)"
             ne_short_text = f"🌈扭蛋出{ne_name}(#{ne_idx}·{ne_price}金)"
         else:
-            ne_text = f"🌈📜 彩蛋警报：扭蛋刷出【{ne_name}】(#{ne_idx}·需{ne_price}金，当前差{ne_short}金！)"
+            ne_text = f"🌈📜 扭蛋刷出【{ne_name}】(#{ne_idx}·需{ne_price}金，当前差{ne_short}金)"
             ne_short_text = f"🌈扭蛋出{ne_name}(差{ne_short}金)"
         note_egg_alert = {
             "idx": ne_idx,
@@ -13098,7 +13097,6 @@ def format_weekday_shop_tip(state: dict, best_ev: float = None, strategy: dict =
                     )
 
         # 3. 盘点商店中的持续回合增益 Buff（同心护符 / 器材指导教程 / 器材指导书 / 特训牛奶 / 神之庇佑）
-        late_buff_warn = []
         for it in store_items:
             iid, price = it["id"], it["price"]
             meta = STORE_ITEM_CATALOG.get(iid)
@@ -13123,8 +13121,6 @@ def format_weekday_shop_tip(state: dict, best_ev: float = None, strategy: dict =
                     tips.append(f"🛒必买【🧧{meta['name']}({price}金)】(5天覆{cov_trains}训全队友表情+5%{now_s}/总约+{em['est_ev']:.0f}EV)")
                 elif em["level"] == "推荐":
                     tips.append(f"🛒推荐买【🧧{meta['name']}({price}金)】(覆{cov_trains}训多人表情+5%，本训+{em['now_bonus']}属性)")
-                elif em["friday_trap"]:
-                    late_buff_warn.append(f"⏳{meta['name']}周五买空转周末3天")
             elif subcat in ("equip_boost_ps", "equip_boost_free"):  # 20010/20020 器材指导教程、1181/1182 指导书（仅对金/彩暴击生效）
                 eb = eval_equip_boost_shop_advice(subcat, meta, price, state, scored_cmds, exp_r, day_idx, strategy=strategy)
                 if eb["recommend"]:
@@ -13136,8 +13132,6 @@ def format_weekday_shop_tip(state: dict, best_ev: float = None, strategy: dict =
                         tips.append(
                             f"🛒推荐买【{eb['icon']}{meta['name']}({price}金)】({days}天覆{eb['cov_trains']}训暴击+{eb['now_boost']}且不加耗体)"
                         )
-                elif eb["friday_trap"]:
-                    late_buff_warn.append(f"⏳{meta['name']}周五买空转周末")
             elif subcat == "ps_discount":  # 1191/1192 特训牛奶/牛奶+ (-40% / -60% 训练耗体；严保120金底仓，周五/周六不买，含第1周R01与海边周一R22)
                 disc_pct = int(meta.get("discount_pct", 40) or 40)
                 per_save = 13 if disc_pct >= 60 else 9
@@ -13165,17 +13159,6 @@ def format_weekday_shop_tip(state: dict, best_ev: float = None, strategy: dict =
                         )
                     elif max_top_fail >= 12 and not breaks_res:
                         tips.append(f"🛒急救必买【🔰{meta['name']}({price}金)】(强制锁0%失败率，低体稳吃{max_top_fail}%高危训练！)")
-                    elif day_idx == 4 and price > 0:
-                        has_fri_sat_risk = (
-                            has_sat
-                            and not (has_doumeki_star2(state) and exp_r < 46)
-                            and any("周六加训低体风险" in str(x.get("reasons") or "") for x in (scored_cmds or []))
-                        )
-                        if not has_fri_sat_risk:
-                            late_buff_warn.append(f"🚫{meta['name']}当前0%失败率勿买")
-
-        if late_buff_warn and len(tips) < 3:
-            tips.append(late_buff_warn[0])
 
         # 4. 全器材熟练度提升道具 (1113/1111/1112)：统一离散台阶 EV 与动态金币机会成本排序推荐
         bond_cands = []
@@ -13354,7 +13337,6 @@ def format_weekday_hud_tips(
                         f"🛒 刷店前囤【{ref_pot['summary_text']} +{ref_pot['total_ps']}体/{ref_pot['total_cost']}金】(+{ref_pot['total_net_ev']:.0f}EV)"
                     )
 
-        friday_buff_trap = False
         for it in store_items:
             iid, price = it["id"], it["price"]
             meta = STORE_ITEM_CATALOG.get(iid)
@@ -13375,14 +13357,10 @@ def format_weekday_hud_tips(
                 )
                 if em_h["recommend"]:
                     shop_alerts.append(f"🛒 {em_h['level']}【{meta['name']} {price}金】覆{cov_trains}训")
-                elif em_h["friday_trap"]:
-                    friday_buff_trap = True
             elif subcat in ("equip_boost_ps", "equip_boost_free"):
                 eb = eval_equip_boost_shop_advice(subcat, meta, price, state, scored_cmds, exp_r, day_idx, strategy=strategy)
                 if eb["recommend"]:
                     shop_alerts.append(f"🛒 {eb['level']}【{meta['name']} {price}金】覆{eb['cov_trains']}训")
-                elif eb["friday_trap"]:
-                    friday_buff_trap = True
             elif subcat == "ps_discount":
                 disc_pct = int(meta.get("discount_pct", 40) or 40)
                 per_save_h = 13 if disc_pct >= 60 else 9
@@ -13438,9 +13416,6 @@ def format_weekday_hud_tips(
         if st_adv_h is not None:
             bs_h = st_adv_h["best"]
             shop_alerts.append(f"🛍️ {bs_h['level']}【{bs_h['name']} {bs_h['price']}金】(+{bs_h['net_ev']:.0f}EV)")
-
-        if not shop_alerts and friday_buff_trap:
-            shop_alerts.append("⏳ 周五勿买多日Buff(周末空转)")
 
     if shop_alerts:
         hud_lines.append(

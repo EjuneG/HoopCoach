@@ -2457,8 +2457,8 @@ class TestFridayAndZeroFailShieldVpsFixes(unittest.TestCase):
         self.assertEqual(sc[0]["idx"], 3, f"挂2天0失败护盾时 R33 应稳选3号防守合训: {sc[:4]}")
         self.assertGreater(by_idx[3]["score"], by_idx[0]["score"] + 25.0)
 
-    def test_weekday_shop_tip_zero_fail_free_and_friday_sat_risk_guard(self) -> None:
-        """0金免费神之庇佑与周五存在周六百目鬼加训低体风险时，不得误报『🚫神之庇佑当前0%失败率勿买』。"""
+    def test_weekday_shop_tip_zero_fail_free_and_no_negative_nag(self) -> None:
+        """0金免费神之庇佑正常提示领取，常规付费0%失败率场景亦不再刷反向『勿买』说教提示。"""
         st = _make_state(exp_round=33, round_no=26, ps=55, gold=692)
         st["teammate_char_ids"] = [1030, 1007, 1013, 1046]
         st["store_items"] = [{"id": 1131, "price": 0, "num": 1}]
@@ -2469,21 +2469,20 @@ class TestFridayAndZeroFailShieldVpsFixes(unittest.TestCase):
         sc = ev_engine.score_training_turn(st, cmds, self.strategy)
         tip_free = ev_engine.format_weekday_shop_tip(st, scored_cmds=sc, strategy=self.strategy)
         self.assertIn("0金免费道具", tip_free)
-        self.assertNotIn("神之庇佑当前0%失败率勿买", tip_free)
+        self.assertNotIn("勿买", tip_free)
 
-        # 付费 70 金但周五有周六加训低体风险时，亦不误报勿买
+        # 付费 70 金（无论低体还是高体）均不再输出反向『勿买』提示
         st_sat_risk = lc.clone_state_snapshot(st)
         st_sat_risk["store_items"] = [{"id": 1131, "price": 70, "num": 1}]
         sc_sat = ev_engine.score_training_turn(st_sat_risk, cmds, self.strategy)
         tip_sat = ev_engine.format_weekday_shop_tip(st_sat_risk, scored_cmds=sc_sat, strategy=self.strategy)
-        self.assertNotIn("神之庇佑当前0%失败率勿买", tip_sat)
+        self.assertNotIn("勿买", tip_sat)
 
-        # 周五高体(无周六低体风险) + 付费 70 金 + 0%失败率：照常提醒勿买
         st_safe = lc.clone_state_snapshot(st_sat_risk)
         st_safe["ps"] = 100
         sc_safe = ev_engine.score_training_turn(st_safe, cmds, self.strategy)
         tip_safe = ev_engine.format_weekday_shop_tip(st_safe, scored_cmds=sc_safe, strategy=self.strategy)
-        self.assertIn("神之庇佑当前0%失败率勿买", tip_safe)
+        self.assertNotIn("勿买", tip_safe)
 
 
 if __name__ == "__main__":

@@ -43,6 +43,7 @@ if SRC_DIR not in sys.path:
 import analyzer
 import battle_analyzer
 import cloud_sync
+import daily_tracker
 import equipment_advisor
 import live_coach as lc
 import note_advisor
@@ -70,6 +71,7 @@ DETAILED_RUNS_FILE = os.path.join(RUNS_DIR, "detailed_runs.json")
 NOTE_POOL_FILE = os.path.join(DATA_DIR, "note_pool.json")
 EQUIP_POOL_FILE = os.path.join(DATA_DIR, "equip_pool.json")
 DAILY_QUEUE_FILE = os.path.join(DATA_DIR, "daily_queue.json")
+DAILY_STATUS_FILE = os.path.join(DATA_DIR, "daily_status.json")
 ACCOUNT_SNAPSHOT_FILE = os.path.join(DATA_DIR, "account_snapshot.json")
 ACCOUNT_STATE_MD = os.path.join(BASE_DIR, "ai", "account_state.md")
 HUD_CONFIG_FILE = os.path.join(BASE_DIR, "config", "hud_config.json")
@@ -1314,7 +1316,7 @@ class DashboardEngine:
                             before_cfgs.add(cid)
 
                     stop_evt = threading.Event()
-                    session = equip_visual_scanner.EquipVisualScanSession()
+                    session = equip_visual_scanner.EquipVisualScanSession(boundary_confirm_frames=2)
                     self._equip_live_scan.update({
                         "active": True,
                         "stop_event": stop_evt,
@@ -2633,7 +2635,43 @@ class DashboardEngine:
             "goal_warnings": daily_queue.get("goal_warnings") or [],
             "played_chars": played_chars,
             "runs": runs,
+            "daily_progress": self.get_daily_progress(),
         }
+
+    def get_daily_progress(self, log_dir: Optional[str] = None) -> dict:
+        ld = log_dir or self.log_dir
+        try:
+            return daily_tracker.get_daily_progress(
+                logs_dir=ld,
+                cache_file=DAILY_STATUS_FILE,
+            )
+        except Exception as exc:
+            return {
+                "day_key": "",
+                "reset_hour": daily_tracker.DAILY_RESET_HOUR,
+                "reset_label": f"{daily_tracker.DAILY_RESET_HOUR:02d}:00 重置",
+                "logs_found": False,
+                "scanned_files": 0,
+                "edu_runs_today": 0,
+                "core_all_done": False,
+                "has_manual_override": False,
+                "error": str(exc),
+            }
+
+    def adjust_daily_progress(self, key: str, action: str, log_dir: Optional[str] = None) -> dict:
+        ld = log_dir or self.log_dir
+        try:
+            data = daily_tracker.adjust_daily_progress(
+                key=key,
+                action=action,
+                logs_dir=ld,
+                cache_file=DAILY_STATUS_FILE,
+            )
+            return {"ok": True, "daily_progress": data}
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        except Exception as exc:
+            return {"ok": False, "error": f"保存每日进度调整失败: {exc}"}
 
     def get_run_detail(self, run_id: str) -> Optional[dict]:
         runs = self._get_runs_enriched()
@@ -4226,6 +4264,14 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
                 res = engine.update_cloud_sync_config(body)
                 self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
                 return
+            if parsed.path == "/api/daily/adjust":
+                body = self._read_json_body()
+                key = str(body.get("key") or "").strip()
+                action = str(body.get("action") or "").strip()
+                ld = getattr(live_monitor, "log_dir", None) or engine.log_dir
+                res = engine.adjust_daily_progress(key=key, action=action, log_dir=ld)
+                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                return
             if parsed.path == "/api/battles/note":
                 body = self._read_json_body()
                 bid = str(body.get("battle_id") or "").strip()
@@ -4256,6 +4302,10 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
             try:
                 if path == "/api/overview":
                     self._send_json(engine.get_overview())
+                    return
+                if path == "/api/daily":
+                    ld = getattr(live_monitor, "log_dir", None) or engine.log_dir
+                    self._send_json(engine.get_daily_progress(log_dir=ld))
                     return
                 if path == "/api/box":
                     self._send_json(engine.get_box())

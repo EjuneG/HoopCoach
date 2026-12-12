@@ -654,28 +654,6 @@ def build_weekday_trough_line(
     raw_tips = format_weekday_hud_tips_fn(state, scored, include_shop=include_shop) if format_weekday_hud_tips_fn else []
     tag = f"{int(state.get('round', 1)):02d}训"
 
-    exp_r_now = int(state.get("exp_round", 0) or 0)
-    if (
-        int(state.get("round", 0)) == 1
-        and (exp_r_now == 0 or exp_r_now <= 2)
-        and state.get("main_char_id")
-        and check_lineup_and_equip_synergy_fn
-    ):
-        try:
-            cfg_ids = sorted(set((state.get("supactor_card_to_cfg") or {}).values()))
-            syn_tips = check_lineup_and_equip_synergy_fn(
-                int(state["main_char_id"]),
-                state.get("teammate_char_ids", []),
-                cfg_ids,
-            )
-            if syn_tips:
-                clean_syn = strip_markup_to_clean_text(syn_tips[0])
-                clean_syn = clean_syn.replace("金技不生效，下局可换同定位/通用卡", "金技不适配")
-                clean_syn = clean_syn[:38]
-                return f"{tag}｜<span foreground='#E03A12'>{html.escape(clean_syn)}</span>"
-        except Exception:
-            pass
-
     # 提取常驻哨子紧凑进度（独立分槽，不再被回体前瞻或生效 Buff 覆盖）
     whistle_slot = ""
     if get_whistle_step_fn:
@@ -696,7 +674,7 @@ def build_weekday_trough_line(
             (
                 t
                 for t in clean_tips
-                if any(k in t for k in ("商店", "0金免费", "低体可买", "先买", "顺手买", "必买", "推荐", "急救", "勿买"))
+                if any(k in t for k in ("商店", "0金免费", "低体可买", "先买", "顺手买", "必买", "推荐", "急救"))
             ),
             "",
         )

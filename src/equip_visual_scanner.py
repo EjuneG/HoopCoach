@@ -490,34 +490,57 @@ def _frames_similar(sig_a: Optional[bytes], sig_b: bytes, threshold: float = 2.2
     return frames_similar(sig_a, sig_b, threshold=threshold)
 
 
-def scan_equipment_frame(img, matcher: Optional[EquipIconMatcher] = None) -> dict:
+def _make_width_matched_16_9_canvas(img):
     """
-    识别单帧器材库（`equipment_main_view`）画面。
-    输入可为任意比例 PIL.Image（内部自动归一化至 16:9 有效内容盒）。
-    返回：
-    {
-        "valid": bool,
-        "grid_cards": [ {cfg_id, name, rarity, banner_rarity, level, awake_level, confidence, row, col} ],
-        "detail_card": {cfg_id, name, rarity, break_level, awake_level, confidence} | None,
-        "reached_sr_boundary": bool,
-        "has_partial_bottom_row": bool,
-        "row_count": int,
-    }
+    将“按宽度缩放并垂直居中裁切”的无黑边微宽屏窗口画面（如 2560×1372 = 2560×1440 上下各裁 34px，
+    或 1920×1012 等 16:9 屏幕去系统顶栏/任务栏窗口）还原为标准 16:9 画布。
+    上下留白以首尾行边缘延拓，避免在接缝处制造伪深色横线干扰 `-LV-` 投影。
     """
     if Image is None or img is None:
-        return {
-            "valid": False,
-            "grid_cards": [],
-            "detail_card": None,
-            "reached_sr_boundary": False,
-            "has_partial_bottom_row": False,
-            "row_count": 0,
-        }
-    norm_img = normalize_game_frame(img)
+        return None
+    w, h = img.size
+    if w <= 0 or h <= 0:
+        return None
+    h169 = int(round(w * 9.0 / 16.0))
+    pad_total = h169 - h
+    if pad_total < 4:
+        return None
+    pad_top = pad_total // 2
+    pad_bottom = pad_total - pad_top
+    canvas = Image.new("RGB", (w, h169))
+    rgb = img.convert("RGB")
+    canvas.paste(rgb, (0, pad_top))
+    if pad_top > 0:
+        top_strip = rgb.crop((0, 0, w, 1)).resize((w, pad_top))
+        canvas.paste(top_strip, (0, 0))
+    if pad_bottom > 0:
+        bot_strip = rgb.crop((0, h - 1, w, h)).resize((w, pad_bottom))
+        canvas.paste(bot_strip, (0, pad_top + h))
+    return canvas
+
+
+def _equip_frame_quality(res: dict) -> float:
+    """对单次器材库帧识别结果打分，用于宽屏下在“居中裁切 16:9”与“Match-Height 展开”模型间择优。"""
+    if not res or not res.get("valid"):
+        return 0.0
+    cards = res.get("grid_cards") or []
+    score = 0.0
+    for c in cards:
+        score += float(c.get("confidence") or 0.0) * 1.2
+        if c.get("level") is not None:
+            score += 0.6
+        if c.get("banner_rarity") in ("SSR", "SR", "R") and c.get("banner_rarity") == c.get("rarity"):
+            score += 0.4
+    det = res.get("detail_card")
+    if isinstance(det, dict):
+        score += float(det.get("confidence") or 0.0) * 1.5
+    return score
+
+
+def _scan_equipment_frame_once(norm_img, m: EquipIconMatcher) -> dict:
+    """在已确定坐标系的画布上执行单次器材库识别与强视觉界面门禁校验。"""
     w, h = norm_img.size
     sx, sy, _ = _ui_scale(w, h)
-    m = matcher or get_default_matcher()
-    m.ensure_loaded()
 
     col0_x, all_row_ys = _detect_grid_layout(norm_img)
     full_row_ys = [y for y in all_row_ys if GRID_FULL_ROW_RY_MIN <= (y / float(h)) <= GRID_FULL_ROW_RY_MAX]
@@ -525,6 +548,7 @@ def scan_equipment_frame(img, matcher: Optional[EquipIconMatcher] = None) -> dic
 
     grid_cards: list[dict] = []
     reached_sr_boundary = False
+    sr_cards_in_frame = 0
     col_pitch_px = 276.0 * sx
     icon_dx_px = -3.0 * sx
     icon_dy_px = 28.0 * sy
@@ -543,16 +567,27 @@ def scan_equipment_frame(img, matcher: Optional[EquipIconMatcher] = None) -> dic
 
             banner_rarity = _classify_card_rarity_banner(norm_img, cx, y_lv)
             matched = m.match(norm_img.crop((ix0, iy0, ix1, iy1)))
+            lv = _read_grid_lv_number(norm_img, cx, y_lv)
             if not matched:
-                if banner_rarity in ("SR", "R"):
+                # 仅当同时识别出合法等级与 SR/R 品质色带时才认定为真 SR/R 边界，防止大厅/扭蛋背景误触
+                if banner_rarity in ("SR", "R") and lv is not None:
                     reached_sr_boundary = True
+                    sr_cards_in_frame += 1
                 continue
 
-            rarity = matched["rarity"] or banner_rarity
+            matched_rarity = str(matched.get("rarity") or "").upper()
+            # 顶栏色带与模板品质强冲突（例如蓝底 R 误匹配成 SSR/SR）视为非器材库伪匹配直接丢弃
+            if banner_rarity in ("SSR", "SR", "R") and matched_rarity in ("SSR", "SR", "R") and banner_rarity != matched_rarity:
+                continue
+            # 既无明确品质色带又读不出任何等级数字的噪点框直接丢弃（拦截大厅地板/扭蛋背景假阳性）
+            if banner_rarity == "UNKNOWN" and lv is None:
+                continue
+
+            rarity = matched_rarity or banner_rarity
             if rarity in ("SR", "R") or banner_rarity in ("SR", "R"):
                 reached_sr_boundary = True
+                sr_cards_in_frame += 1
 
-            lv = _read_grid_lv_number(norm_img, cx, y_lv)
             awake = _detect_grid_awake_stars(norm_img, cx, y_lv)
             grid_cards.append({
                 "cfg_id": matched["cfg_id"],
@@ -569,15 +604,90 @@ def scan_equipment_frame(img, matcher: Optional[EquipIconMatcher] = None) -> dic
             })
 
     detail_card = _scan_detail_panel(norm_img, m)
-    valid = bool(grid_cards or detail_card)
+
+    # 强视觉界面门禁：真实器材库必然至少存在 1 张可确认的网格卡片（含有效等级，或色带自洽且右侧详情同屏）
+    strong_grid_cards = [
+        c for c in grid_cards
+        if c.get("level") is not None
+        or (
+            detail_card is not None
+            and c.get("banner_rarity") in ("SSR", "SR", "R")
+            and c.get("banner_rarity") == c.get("rarity")
+        )
+    ]
+    valid = bool(strong_grid_cards)
+    if not valid:
+        return {
+            "valid": False,
+            "grid_cards": [],
+            "detail_card": None,
+            "reached_sr_boundary": False,
+            "sr_cards_in_frame": 0,
+            "has_partial_bottom_row": False,
+            "row_count": 0,
+        }
+
     return {
-        "valid": valid,
+        "valid": True,
         "grid_cards": grid_cards,
         "detail_card": detail_card,
         "reached_sr_boundary": reached_sr_boundary,
+        "sr_cards_in_frame": sr_cards_in_frame,
         "has_partial_bottom_row": has_partial_bottom,
         "row_count": len(full_row_ys),
     }
+
+
+def scan_equipment_frame(img, matcher: Optional[EquipIconMatcher] = None) -> dict:
+    """
+    识别单帧器材库（`equipment_main_view`）画面。
+    输入可为任意比例 PIL.Image（内部自动归一化至 16:9 有效内容盒，并自适应
+    “窗口去顶栏宽屏居中裁切”与“21:9 Match-Height 展开”两种布局）。
+    返回：
+    {
+        "valid": bool,
+        "grid_cards": [ {cfg_id, name, rarity, banner_rarity, level, awake_level, confidence, row, col} ],
+        "detail_card": {cfg_id, name, rarity, break_level, awake_level, confidence} | None,
+        "reached_sr_boundary": bool,
+        "has_partial_bottom_row": bool,
+        "row_count": int,
+    }
+    """
+    if Image is None or img is None:
+        return {
+            "valid": False,
+            "grid_cards": [],
+            "detail_card": None,
+            "reached_sr_boundary": False,
+            "sr_cards_in_frame": 0,
+            "has_partial_bottom_row": False,
+            "row_count": 0,
+        }
+    norm_img = normalize_game_frame(img)
+    w, h = norm_img.size
+    m = matcher or get_default_matcher()
+    m.ensure_loaded()
+
+    w_ref_16_9 = h * (16.0 / 9.0)
+    aspect = w / float(h) if h > 0 else 16.0 / 9.0
+    # 无黑边微宽屏窗口（如 2560×1372 / 1920×1012）：优先尝试按宽度缩放居中恢复的 16:9 坐标系
+    if w > w_ref_16_9 * 1.012 and aspect <= 2.15:
+        canvas_16_9 = _make_width_matched_16_9_canvas(norm_img)
+        if canvas_16_9 is not None:
+            res_w = _scan_equipment_frame_once(canvas_16_9, m)
+            cards_w = res_w.get("grid_cards") or []
+            det_w = res_w.get("detail_card")
+            lv_ok_cnt = sum(1 for c in cards_w if c.get("level") is not None)
+            avg_conf = (sum(float(c.get("confidence") or 0.0) for c in cards_w) / len(cards_w)) if cards_w else 0.0
+            if res_w.get("valid") and (
+                (lv_ok_cnt >= 2 and avg_conf >= 0.68)
+                or (isinstance(det_w, dict) and float(det_w.get("confidence") or 0.0) >= 0.85 and bool(cards_w))
+            ):
+                return res_w
+            res_h = _scan_equipment_frame_once(norm_img, m)
+            return res_w if _equip_frame_quality(res_w) >= _equip_frame_quality(res_h) else res_h
+
+    return _scan_equipment_frame_once(norm_img, m)
 
 
 class EquipVisualScanSession:
@@ -589,8 +699,9 @@ class EquipVisualScanSession:
     - 调用 `commit_to_pool()` 将结果按三层真值融合规则落盘至 `data/equip_pool.json`。
     """
 
-    def __init__(self, matcher: Optional[EquipIconMatcher] = None):
+    def __init__(self, matcher: Optional[EquipIconMatcher] = None, *, boundary_confirm_frames: int = 1):
         self.matcher = matcher or get_default_matcher()
+        self.boundary_confirm_frames = max(1, int(boundary_confirm_frames or 1))
         self.started_at = time.time()
         self.frames_processed = 0
         self.frames_skipped = 0
@@ -601,18 +712,25 @@ class EquipVisualScanSession:
         self.detail_updates: dict[int, dict] = {}
         self.reached_sr_boundary = False
         self.single_screen_complete = False
+        self.ever_saw_partial_bottom = False
+        self._sr_boundary_hits = 0
+        self._single_screen_hits = 0
         self.committed_sweep = False
 
     def feed_image(self, img, *, force: bool = False) -> dict:
         if img is None:
             return {"processed": False, "changed": False}
+        pending_confirm = (
+            (0 < self._sr_boundary_hits < self.boundary_confirm_frames and not self.reached_sr_boundary)
+            or (0 < self._single_screen_hits < self.boundary_confirm_frames and not self.single_screen_complete)
+        )
         raw_sig = _compute_raw_thumb_sig(img)
-        if not force and _raw_thumbs_similar(self._last_raw_sig, raw_sig):
+        if not force and not pending_confirm and _raw_thumbs_similar(self._last_raw_sig, raw_sig):
             self.frames_skipped += 1
             return {"processed": False, "changed": False, "skipped": True}
         norm = normalize_game_frame(img)
         sig = _compute_frame_signature(norm)
-        if not force and _frames_similar(self.last_sig, sig):
+        if not force and not pending_confirm and _frames_similar(self.last_sig, sig):
             self._last_raw_sig = raw_sig
             self.frames_skipped += 1
             return {"processed": False, "changed": False, "skipped": True}
@@ -683,15 +801,38 @@ class EquipVisualScanSession:
                 self.ssr_cards[cid]["break_verified"] = True
                 self.ssr_cards[cid]["awake_level"] = max(int(self.ssr_cards[cid].get("awake_level") or 0), aw)
 
+        if res.get("has_partial_bottom_row"):
+            self.ever_saw_partial_bottom = True
+            self.single_screen_complete = False
+            self._single_screen_hits = 0
+
+        if len(self.ssr_cards) >= 6:
+            self.single_screen_complete = False
+            self._single_screen_hits = 0
+
         if res.get("reached_sr_boundary"):
-            if not self.reached_sr_boundary:
-                changed = True
-            self.reached_sr_boundary = True
-        elif ssr_in_frame > 0 and ssr_in_frame < 6 and not res.get("has_partial_bottom_row"):
-            # 全账号 SSR 不满一屏（<6 张）且底部无残卡，一屏即完整
-            if not self.single_screen_complete:
-                changed = True
-            self.single_screen_complete = True
+            sr_cnt = int(res.get("sr_cards_in_frame") or 0)
+            self._sr_boundary_hits += 2 if sr_cnt >= 2 else 1
+            if self._sr_boundary_hits >= self.boundary_confirm_frames:
+                if not self.reached_sr_boundary:
+                    changed = True
+                self.reached_sr_boundary = True
+        else:
+            self._sr_boundary_hits = 0
+            if (
+                ssr_in_frame > 0
+                and len(self.ssr_cards) < 6
+                and not self.ever_saw_partial_bottom
+                and not res.get("has_partial_bottom_row")
+            ):
+                # 全账号 SSR 不满一屏（<6 张）且从未出现底部残卡，经确认后视为一屏完整
+                self._single_screen_hits += 1
+                if self._single_screen_hits >= self.boundary_confirm_frames:
+                    if not self.single_screen_complete:
+                        changed = True
+                    self.single_screen_complete = True
+            else:
+                self._single_screen_hits = 0
 
         return {
             "processed": True,

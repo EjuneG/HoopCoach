@@ -6,6 +6,7 @@
     "src/bootstrap.py",
     "src/cloud_sync.py",
     "src/coach_catalogs.py",
+    "src/daily_tracker.py",
     "src/dashboard_server.py",
     "src/edu_log_parser.py",
     "src/edu_state_machine.py",
@@ -18,6 +19,7 @@
     "src/hud_controller_base.py",
     "src/issue_reporter.py",
     "src/linux_diegetic_hud.py",
+    "src/linux_focus_tracker.py",
     "src/live_coach.py",
     "src/local_ocr.py",
     "src/log_mirror.py",
@@ -66,6 +68,7 @@
     "data/roster_pool.json",
     "data/account_snapshot.json",
     "data/daily_queue.json",
+    "data/daily_status.json",
     "dashboard/data",
     "worker/.wrangler"
   ],
@@ -105,6 +108,7 @@
     "tests/test_battle_analyzer.py",
     "tests/test_bootstrap_rollback.py",
     "tests/test_cloud_sync.py",
+    "tests/test_daily_tracker.py",
     "tests/test_dashboard_api.py",
     "tests/test_dashboard_compat.py",
     "tests/test_engineering_guards.py",
@@ -134,7 +138,8 @@
     "tests/test_v0120_stranger_friendly.py",
     "tests/test_non_training_archetypes.py",
     "tests/test_nogami_and_gacha_chain.py",
-    "tests/test_hud_config_schema_migration.py"
+    "tests/test_hud_config_schema_migration.py",
+    "tests/test_linux_focus_tracker.py"
   ],
   "protected_rel_paths": [
     "config/hud_config.json",
@@ -156,6 +161,7 @@
     "data/roster_pool.json",
     "data/account_snapshot.json",
     "data/daily_queue.json",
+    "data/daily_status.json",
     "dashboard/data"
   ],
   "frozen_hidden_imports": [

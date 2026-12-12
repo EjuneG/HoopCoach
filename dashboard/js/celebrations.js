@@ -2,6 +2,10 @@
 import { esc } from "./utils.js";
 
 const STORAGE_KEY = "lqsn_dash_celebrations_v1";
+const STORE_VERSION = 2;
+const FRESH_TTL_MS = 20 * 60 * 1000;
+const BULK_IMPORT_POS_THRESHOLD = 3;
+const BULK_IMPORT_RAINBOW_THRESHOLD = 3;
 
 const TIER_THRESHOLDS = [
   { tier: "SSS", min: 11500 },
@@ -43,7 +47,7 @@ export function prefersReducedMotion() {
 
 function makeDefaultStore() {
   return {
-    version: 1,
+    version: STORE_VERSION,
     enabled: true,
     initialized: false,
     positions: {},
@@ -57,15 +61,36 @@ function makeDefaultStore() {
   };
 }
 
+function pruneExpiredPending(st, nowTs = Date.now()) {
+  if (!st || !st.pending || typeof st.pending !== "object") return false;
+  let changed = false;
+  for (const [k, item] of Object.entries(st.pending)) {
+    const createdAt = Number((item && item.created_at) || 0);
+    const expired = !item || !createdAt || (nowTs - createdAt > FRESH_TTL_MS);
+    const staleKind = item && item.kind === "char_pb";
+    if (expired || staleKind) {
+      delete st.pending[k];
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 let _storeCache = null;
 
 function loadStore() {
-  if (_storeCache) return _storeCache;
+  if (_storeCache) {
+    if (pruneExpiredPending(_storeCache)) {
+      saveStore(_storeCache);
+    }
+    return _storeCache;
+  }
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === "object") {
+        const prevVer = Number(parsed.version || 1);
         _storeCache = Object.assign(makeDefaultStore(), parsed);
         if (!_storeCache.positions || typeof _storeCache.positions !== "object") _storeCache.positions = {};
         if (!_storeCache.chars || typeof _storeCache.chars !== "object") _storeCache.chars = {};
@@ -74,6 +99,15 @@ function loadStore() {
         if (!_storeCache.handoffs || typeof _storeCache.handoffs !== "object") _storeCache.handoffs = {};
         if (!Array.isArray(_storeCache.rainbow_notes)) _storeCache.rainbow_notes = [];
         if (!Array.isArray(_storeCache.rainbow_chars)) _storeCache.rainbow_chars = [];
+        let migrated = false;
+        if (prevVer < STORE_VERSION) {
+          // v2 迁移：清空旧版长期囤积的未读待点欠账，保留历史基线与静音偏好
+          _storeCache.pending = {};
+          _storeCache.version = STORE_VERSION;
+          migrated = true;
+        }
+        const pruned = pruneExpiredPending(_storeCache);
+        if (migrated || pruned) saveStore(_storeCache);
         return _storeCache;
       }
     }
@@ -189,10 +223,11 @@ export function syncCelebrationState(overview, box) {
     return;
   }
 
-  let dirty = false;
+  let dirty = pruneExpiredPending(st);
   const nowTs = Date.now();
 
-  // 1) 5 位置最高分突破检测
+  // 1) 5 位置最高分突破检测（若一次同时刷新 >= 3 个位置，视为换号/全量补扫，仅静默更新基线）
+  const posBreaks = [];
   for (const p of positions) {
     if (!p || !p.pos) continue;
     const pos = String(p.pos);
@@ -202,52 +237,63 @@ export function syncCelebrationState(overview, box) {
     const prev = st.positions[pos] || { rank: 0, char: "", run_id: "" };
     if (newRank > Number(prev.rank || 0)) {
       if (Number(prev.rank || 0) > 0) {
-        const oldTier = scoreToTier(prev.rank);
-        const newTier = scoreToTier(newRank);
-        const tierUp = oldTier && newTier && tierRankIndex(newTier) < tierRankIndex(oldTier)
-          ? `${oldTier} → ${newTier}`
-          : "";
-        const crossed10k = Number(prev.rank) < 10000 && newRank >= 10000;
-        const throneChange = Boolean(prev.char && newChar && prev.char !== newChar);
-        const sig = `pos:${pos}:${newRank}:${newRunId || newChar}`;
-        if (!st.seen[sig]) {
-          const item = {
-            sig,
-            kind: "pos_record",
-            pos,
-            char_name: newChar,
-            run_id: newRunId,
-            score: newRank,
-            prev_score: Number(prev.rank),
-            prev_char: String(prev.char || ""),
-            delta: newRank - Number(prev.rank),
-            throne_change: throneChange,
-            crossed_10k: crossed10k,
-            tier_up: tierUp,
-            created_at: nowTs,
-          };
-          st.pending[`pos:${pos}`] = item;
-          if (newRunId) st.handoffs[newRunId] = item;
-          st.handoffs[`pos:${pos}`] = item;
-        }
+        posBreaks.push({ pos, newRank, newChar, newRunId, prev });
       }
       st.positions[pos] = { rank: newRank, char: newChar, run_id: newRunId };
       dirty = true;
     }
   }
+  const isBulkPosSync = posBreaks.length >= BULK_IMPORT_POS_THRESHOLD;
+  if (!isBulkPosSync) {
+    for (const br of posBreaks) {
+      const { pos, newRank, newChar, newRunId, prev } = br;
+      const oldTier = scoreToTier(prev.rank);
+      const newTier = scoreToTier(newRank);
+      const tierUp = oldTier && newTier && tierRankIndex(newTier) < tierRankIndex(oldTier)
+        ? `${oldTier} → ${newTier}`
+        : "";
+      const crossed10k = Number(prev.rank) < 10000 && newRank >= 10000;
+      const throneChange = Boolean(prev.char && newChar && prev.char !== newChar);
+      const sig = `pos:${pos}:${newRank}:${newRunId || newChar}`;
+      if (!st.seen[sig]) {
+        const item = {
+          sig,
+          kind: "pos_record",
+          pos,
+          char_name: newChar,
+          run_id: newRunId,
+          score: newRank,
+          prev_score: Number(prev.rank),
+          prev_char: String(prev.char || ""),
+          delta: newRank - Number(prev.rank),
+          throne_change: throneChange,
+          crossed_10k: crossed10k,
+          tier_up: tierUp,
+          created_at: nowTs,
+        };
+        st.pending[`pos:${pos}`] = item;
+        if (newRunId) st.handoffs[newRunId] = item;
+        st.handoffs[`pos:${pos}`] = item;
+      }
+    }
+  }
 
-  // 2) 全号历史新高检测
+  // 2) 全号历史新高检测（批量重扫时同样静默）
   const newGlobal = Number(kpi.best_rank || 0);
   const newGlobalChar = String(kpi.best_char || "");
   const newGlobalRunId = String(kpi.best_run_id || "");
   if (newGlobal > Number((st.global_best && st.global_best.rank) || 0)) {
     const prevG = st.global_best || { rank: 0, char: "" };
-    if (Number(prevG.rank || 0) > 0) {
+    if (!isBulkPosSync && Number(prevG.rank || 0) > 0) {
       const sig = `global:${newGlobal}:${newGlobalRunId || newGlobalChar}`;
       if (!st.seen[sig]) {
+        const matchedPos = positions.find(
+          (p) => p && ((newGlobalRunId && p.best_run_id === newGlobalRunId) || (p.best_char === newGlobalChar && Number(p.best_rank) === newGlobal))
+        );
         st.pending.global = {
           sig,
           kind: "global_record",
+          pos: matchedPos ? String(matchedPos.pos || "") : "",
           char_name: newGlobalChar,
           run_id: newGlobalRunId,
           score: newGlobal,
@@ -264,47 +310,10 @@ export function syncCelebrationState(overview, box) {
     dirty = true;
   }
 
-  // 3) 单角色个人最高分突破检测（兼顾育成记录与注册球员库）
+  // 3) 单角色个人基线仅静默同步（不再为普通角色微涨/跟拍补录产出未读庆祝）
   for (const [cid, info] of Object.entries(charMap)) {
     const prev = st.chars[cid];
-    if (!prev) {
-      st.chars[cid] = {
-        rank: info.rank,
-        name: info.name,
-        pos: info.pos,
-        run_id: info.run_id,
-        card_key: info.card_key,
-      };
-      dirty = true;
-      continue;
-    }
-    if (info.rank > Number(prev.rank || 0)) {
-      if (Number(prev.rank || 0) > 0) {
-        const oldTier = scoreToTier(prev.rank);
-        const newTier = scoreToTier(info.rank);
-        const tierUp = oldTier && newTier && tierRankIndex(newTier) < tierRankIndex(oldTier)
-          ? `${oldTier} → ${newTier}`
-          : "";
-        const crossed10k = Number(prev.rank) < 10000 && info.rank >= 10000;
-        const sig = `char:${cid}:${info.rank}`;
-        if (!st.seen[sig]) {
-          st.pending[`char:${cid}`] = {
-            sig,
-            kind: "char_pb",
-            char_id: Number(cid),
-            char_name: info.name,
-            pos: info.pos,
-            run_id: info.run_id,
-            card_key: info.card_key,
-            score: info.rank,
-            prev_score: Number(prev.rank),
-            delta: info.rank - Number(prev.rank),
-            crossed_10k: crossed10k,
-            tier_up: tierUp,
-            created_at: nowTs,
-          };
-        }
-      }
+    if (!prev || info.rank > Number(prev.rank || 0)) {
       st.chars[cid] = {
         rank: info.rank,
         name: info.name,
@@ -319,29 +328,31 @@ export function syncCelebrationState(overview, box) {
     }
   }
 
-  // 4) 7 阶彩笔记新增 & 角色首次收获彩笔记检测
+  // 4) 角色首次收获 7 阶彩笔记检测（批量跟拍导入 >= 3 本彩笔记时仅静默建基线，绝不刷屏）
   if (box && Array.isArray(box.own_notes)) {
     const knownNotes = new Set(st.rainbow_notes || []);
     const knownChars = new Set((st.rainbow_chars || []).map((x) => Number(x)));
-    for (const n of curRainbowNotes) {
-      const nid = String(n.note_id);
-      if (!knownNotes.has(nid)) {
+    const newRainbows = curRainbowNotes.filter((n) => !knownNotes.has(String(n.note_id)));
+    if (newRainbows.length > 0) {
+      const isBulkRainbowSync = newRainbows.length >= BULK_IMPORT_RAINBOW_THRESHOLD;
+      for (const n of newRainbows) {
+        const nid = String(n.note_id);
         const aid = Number(n.actor_id || 0);
         const isFirstForChar = aid > 0 && !knownChars.has(aid);
-        const sig = `note:${nid}`;
-        if (!st.seen[sig]) {
-          st.pending[`note:${nid}`] = {
-            sig,
-            kind: "rainbow_note",
-            note_id: nid,
-            char_id: aid,
-            char_name: String(n.actor_name || ""),
-            score: Number(n.score || 0),
-            first_for_char: isFirstForChar,
-            created_at: nowTs,
-          };
-        }
-        if (isFirstForChar) {
+        if (!isBulkRainbowSync && isFirstForChar) {
+          const sig = `note:${nid}`;
+          if (!st.seen[sig]) {
+            st.pending[`note:${nid}`] = {
+              sig,
+              kind: "rainbow_note",
+              note_id: nid,
+              char_id: aid,
+              char_name: String(n.actor_name || ""),
+              score: Number(n.score || 0),
+              first_for_char: true,
+              created_at: nowTs,
+            };
+          }
           const csig = `char_rainbow:${aid}:${nid}`;
           if (!st.seen[csig]) {
             st.pending[`char_rainbow:${aid}`] = {
@@ -354,15 +365,13 @@ export function syncCelebrationState(overview, box) {
               created_at: nowTs,
             };
           }
-          knownChars.add(aid);
         }
+        if (aid > 0) knownChars.add(aid);
         knownNotes.add(nid);
-        dirty = true;
       }
-    }
-    if (dirty) {
       st.rainbow_notes = Array.from(knownNotes);
       st.rainbow_chars = Array.from(knownChars);
+      dirty = true;
     }
   }
 
@@ -410,12 +419,6 @@ export function getPendingCelebrationsForRun(run) {
       out.push({ key: `pos:${run.main_pos}`, item: pp });
     }
   }
-  if (run.main_char_id) {
-    const pc = p[`char:${Number(run.main_char_id)}`];
-    if (pc && (!pc.run_id || pc.run_id === run.run_id || Number(pc.score) === Number(run.final_rank))) {
-      out.push({ key: `char:${Number(run.main_char_id)}`, item: pc });
-    }
-  }
   return out;
 }
 
@@ -424,23 +427,89 @@ export function getPendingCelebrationsForChar(charId, posList = []) {
   const p = st.pending || {};
   const out = [];
   const cid = Number(charId || 0);
-  if (cid && p[`char:${cid}`]) {
-    out.push({ key: `char:${cid}`, item: p[`char:${cid}`] });
-  }
   if (cid && p[`char_rainbow:${cid}`]) {
-    out.push({ key: `char_rainbow:${cid}`, item: p[`char_rainbow:${cid}`] });
-  }
-  const posArr = Array.isArray(posList) ? posList : (posList ? [posList] : []);
-  for (const pos of posArr) {
-    const pp = p[`pos:${pos}`];
-    if (pp && cid) {
-      const ch = st.chars && st.chars[String(cid)];
-      if (ch && ch.name && pp.char_name === ch.name) {
-        out.push({ key: `pos:${pos}`, item: pp });
-      }
+    const item = p[`char_rainbow:${cid}`];
+    out.push({ key: `char_rainbow:${cid}`, item });
+    if (item && item.note_id && p[`note:${item.note_id}`]) {
+      out.push({ key: `note:${item.note_id}`, item: p[`note:${item.note_id}`] });
     }
   }
+  const posArr = Array.isArray(posList) ? posList : (posList ? [posList] : []);
+  const ch = cid && st.chars ? st.chars[String(cid)] : null;
+  for (const pos of posArr) {
+    const pp = p[`pos:${pos}`];
+    if (pp && ch && ch.name && pp.char_name === ch.name) {
+      out.push({ key: `pos:${pos}`, item: pp });
+    }
+  }
+  if (p.global && ch && ch.name && p.global.char_name === ch.name) {
+    out.push({ key: "global", item: p.global });
+  }
   return out;
+}
+
+export function consumeOverviewFreshCelebrations() {
+  const st = loadStore();
+  const p = st.pending || {};
+  const keysToConsume = [];
+  const targets = [];
+  const seenPos = new Set();
+
+  if (p.global) {
+    keysToConsume.push("global");
+    const gPos = String(p.global.pos || "");
+    if (gPos && p[`pos:${gPos}`]) {
+      keysToConsume.push(`pos:${gPos}`);
+      seenPos.add(gPos);
+    }
+    targets.push({
+      kind: "global_record",
+      pos: gPos,
+      item: p.global,
+    });
+  }
+
+  for (const [k, item] of Object.entries(p)) {
+    if (!k.startsWith("pos:") || !item) continue;
+    const pos = String(item.pos || k.slice(4));
+    keysToConsume.push(k);
+    if (pos && seenPos.has(pos)) continue;
+    if (pos) seenPos.add(pos);
+    targets.push({
+      kind: "pos_record",
+      pos,
+      item,
+    });
+  }
+
+  if (keysToConsume.length) {
+    consumePendingKeys(keysToConsume);
+  }
+  return targets.slice(0, 2);
+}
+
+export function consumeFreshRainbowNotes(noteIds = []) {
+  if (!Array.isArray(noteIds) || !noteIds.length) return [];
+  const st = loadStore();
+  const p = st.pending || {};
+  const keysToConsume = [];
+  const matched = [];
+  for (const rawId of noteIds) {
+    const nid = String(rawId || "");
+    if (!nid) continue;
+    const item = p[`note:${nid}`];
+    if (!item) continue;
+    keysToConsume.push(`note:${nid}`);
+    const aid = Number(item.char_id || 0);
+    if (aid && p[`char_rainbow:${aid}`]) {
+      keysToConsume.push(`char_rainbow:${aid}`);
+    }
+    matched.push(item);
+  }
+  if (keysToConsume.length) {
+    consumePendingKeys(keysToConsume);
+  }
+  return matched.slice(0, 2);
 }
 
 export function consumePendingKeys(keys) {
@@ -851,30 +920,6 @@ export function exposeCelebrationHelpers() {
       };
       st.pending[`pos:${pos}`] = item;
       if (item.run_id) st.handoffs[item.run_id] = item;
-      saveStore(st);
-      return item;
-    },
-    simulateCharBreakthrough(charId, delta = 160) {
-      const st = loadStore();
-      const cid = String(Number(charId || 0));
-      const cur = (st.chars && st.chars[cid]) || { rank: 10100, name: "主力角色", pos: "PG", run_id: "", card_key: "" };
-      const prevScore = Math.max(8500, Number(cur.rank || 10100) - delta);
-      const item = {
-        sig: `sim:char:${cid}:${Date.now()}`,
-        kind: "char_pb",
-        char_id: Number(cid),
-        char_name: cur.name,
-        pos: cur.pos,
-        run_id: cur.run_id,
-        card_key: cur.card_key,
-        score: Number(cur.rank || 10100),
-        prev_score: prevScore,
-        delta: Number(cur.rank || 10100) - prevScore,
-        crossed_10k: prevScore < 10000 && Number(cur.rank) >= 10000,
-        tier_up: "",
-        created_at: Date.now(),
-      };
-      st.pending[`char:${cid}`] = item;
       saveStore(st);
       return item;
     },

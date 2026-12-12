@@ -1009,7 +1009,7 @@ def replay_last_run(strategy_name="training_flow", run_offset: int = 1):
                         else:
                             gasha_machine_loss = round(top_g["ev"] - picked_g["ev"], 1)
                             gasha_machine_note = (
-                                f"⚠️三选一抽了[{picked_g['short']}]，漏掉👑[{top_g['short']}](亏-{gasha_machine_loss:.0f}EV)"
+                                f"🎰扭蛋选了[{picked_g['short']}]（最高EV参考：[{top_g['short']}], 差 {gasha_machine_loss:.0f}EV）"
                             )
 
             is_route_match = (c_act == best_act) or (ev_gap <= 6.0)
