@@ -151,8 +151,32 @@ export function showNoteUndoToast(text, onUndo) {
   }, typeof onUndo === "function" ? 6000 : 2800);
 }
 
-export function renderInlineMd(raw) {
-  let s = esc(raw);
+function renderCharPillHtml(rawSpec, ctx) {
+  const parts = String(rawSpec || "").split("|");
+  const key = (parts[0] || "").trim();
+  const meta = parts.slice(1).join("|").trim();
+  const resolver = ctx && typeof ctx.resolveChar === "function" ? ctx.resolveChar : null;
+  const info = resolver ? resolver(key) : null;
+  const label = (info && info.name) || key;
+  if (!info) {
+    const metaHtml = meta ? `<span class="md-char-meta">${esc(meta)}</span>` : "";
+    return `<span class="md-char-pill is-static"><span class="md-char-name">${esc(label)}</span>${metaHtml}</span>`;
+  }
+  const avatarHtml = info.head
+    ? `<img class="md-char-avatar" src="${esc(info.head)}" alt="${esc(label)}" loading="lazy" />`
+    : "";
+  const metaHtml = meta ? `<span class="md-char-meta">${esc(meta)}</span>` : "";
+  return `<button type="button" class="md-char-pill" data-jump-char="${Number(info.id)}" title="直达 ${esc(label)} 配装器">${avatarHtml}<span class="md-char-name">${esc(label)}</span>${metaHtml}</button>`;
+}
+
+export function renderInlineMd(raw, ctx = null) {
+  const tokens = [];
+  const rawStr = String(raw || "").replace(/@\{([^}]+)\}/g, (_, spec) => {
+    const idx = tokens.length;
+    tokens.push(renderCharPillHtml(spec, ctx));
+    return `\u0000CHAR${idx}\u0000`;
+  });
+  let s = esc(rawStr);
   s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
   s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   s = s.replace(/\*([^*]+)\*/g, "<em>$1</em>");
@@ -160,10 +184,115 @@ export function renderInlineMd(raw) {
     const safe = /^https?:\/\//i.test(href) ? href : "#";
     return safe === "#" ? `<span>${text}</span>` : `<a href="${safe}" target="_blank" rel="noopener">${text}</a>`;
   });
+  if (tokens.length) {
+    s = s.replace(/\u0000CHAR(\d+)\u0000/g, (_, idx) => tokens[Number(idx)] || "");
+  }
   return s;
 }
 
-export function renderMarkdown(mdText) {
+function renderPlanCardsBlock(blockText, ctx = null) {
+  const rawCards = String(blockText || "")
+    .split(/\n\s*---+\s*\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!rawCards.length) return "";
+  const resolver = ctx && typeof ctx.resolveChar === "function" ? ctx.resolveChar : null;
+
+  const cardsHtml = rawCards.map((chunk) => {
+    const card = {};
+    let lastKey = "";
+    for (const rawLine of chunk.split("\n")) {
+      const m = rawLine.match(/^\s*([a-zA-Z_]+)\s*[:：]\s*(.*)$/);
+      if (m) {
+        const k = m[1].trim().toLowerCase();
+        card[k] = m[2].trim();
+        lastKey = k;
+      } else if (lastKey && rawLine.trim()) {
+        card[lastKey] = `${card[lastKey]} ${rawLine.trim()}`.trim();
+      }
+    }
+
+    const whoRaw = card.who || card.char || card.target || "";
+    const whoParts = whoRaw
+      .split(/\s*(?:\/|、|,|，|⇄|\+)\s*/)
+      .map((x) => x.trim())
+      .filter(Boolean);
+    const resolvedChars = whoParts.map((w) => {
+      const clean = w.replace(/^@\{|\}$/g, "").split("|")[0].trim();
+      return (resolver && resolver(clean)) || { id: 0, name: clean, pos: "", head: "" };
+    });
+    const primary = resolvedChars[0] || { id: 0, name: whoRaw || "待定", pos: "", head: "" };
+    const posText = card.pos || primary.pos || "";
+    const toneRaw = (card.tone || "").toLowerCase();
+    const toneCls = ["accent", "green", "gold", "muted"].includes(toneRaw) ? `tone-${toneRaw}` : "tone-accent";
+    const badgeHtml = card.badge
+      ? `<span class="plan-action-badge ${toneCls}">${esc(card.badge)}</span>`
+      : "";
+
+    const avatars = resolvedChars.filter((c) => c && c.head).slice(0, 2);
+    const avatarHtml = avatars.length > 1
+      ? `<div class="plan-action-avatars is-duo">${avatars.map((c) => `<img src="${esc(c.head)}" alt="${esc(c.name)}" loading="lazy" />`).join("")}</div>`
+      : avatars.length === 1
+        ? `<div class="plan-action-avatars"><img src="${esc(avatars[0].head)}" alt="${esc(avatars[0].name)}" loading="lazy" /></div>`
+        : `<div class="plan-action-avatars is-fallback">${esc((primary.name || "?").slice(0, 1))}</div>`;
+
+    const displayName = resolvedChars.length > 1
+      ? resolvedChars.map((c) => c.name).join(" / ")
+      : primary.name;
+
+    const whoInner = `
+      ${avatarHtml}
+      <div class="plan-action-who-meta">
+        ${badgeHtml}
+        <div class="plan-action-name-row">
+          <span class="plan-action-name">${esc(displayName)}</span>
+          ${posText ? `<span class="plan-action-pos">${esc(posText)}</span>` : ""}
+        </div>
+      </div>
+    `;
+
+    const whoBox = primary.id
+      ? `<button type="button" class="plan-action-who is-clickable" data-jump-char="${Number(primary.id)}" title="直达 ${esc(primary.name)} 配装器">${whoInner}</button>`
+      : `<div class="plan-action-who">${whoInner}</div>`;
+
+    const rows = [];
+    if (card.notes) {
+      rows.push(`
+        <div class="plan-action-row">
+          <span class="plan-action-label">笔记</span>
+          <div class="plan-action-val">${renderInlineMd(card.notes, ctx)}</div>
+        </div>
+      `);
+    }
+    if (card.goal) {
+      rows.push(`
+        <div class="plan-action-row">
+          <span class="plan-action-label">目的</span>
+          <div class="plan-action-val is-goal">${renderInlineMd(card.goal, ctx)}</div>
+        </div>
+      `);
+    }
+    if (card.tip) {
+      rows.push(`
+        <div class="plan-action-row is-tip">
+          <span class="plan-action-label">补充</span>
+          <div class="plan-action-val">${renderInlineMd(card.tip, ctx)}</div>
+        </div>
+      `);
+    }
+
+    return `
+      <div class="plan-action-card ${toneCls}">
+        ${whoBox}
+        <div class="plan-action-rows">${rows.join("")}</div>
+      </div>
+    `;
+  }).join("");
+
+  return `<div class="plan-action-list">${cardsHtml}</div>`;
+}
+
+export function renderMarkdown(mdText, ctx = null) {
   if (!mdText) return "";
   // 去掉 HTML 元信息注释块
   const cleaned = String(mdText).replace(/<!--[\s\S]*?-->/g, "").replace(/\r\n/g, "\n");
@@ -180,7 +309,25 @@ export function renderMarkdown(mdText) {
       continue;
     }
 
-    // 代码块
+    // 折叠详情块（:::details [open] 标题 ... :::）
+    const dm = trim.match(/^:::details(?:\s+(open))?\s+(.+)$/i);
+    if (dm) {
+      const isOpen = Boolean(dm[1]);
+      const summary = dm[2].trim();
+      const buf = [];
+      i += 1;
+      while (i < lines.length && lines[i].trim() !== ":::") {
+        buf.push(lines[i]);
+        i += 1;
+      }
+      i += 1;
+      out.push(
+        `<details class="md-details"${isOpen ? " open" : ""}><summary class="md-details-summary">${renderInlineMd(summary, ctx)}</summary><div class="md-details-body">${renderMarkdown(buf.join("\n"), ctx)}</div></details>`
+      );
+      continue;
+    }
+
+    // 代码块 / 极简行动卡片块
     if (trim.startsWith("```")) {
       const lang = trim.slice(3).trim();
       const buf = [];
@@ -190,7 +337,11 @@ export function renderMarkdown(mdText) {
         i += 1;
       }
       i += 1;
-      out.push(`<pre class="md-pre"><code data-lang="${esc(lang)}">${esc(buf.join("\n"))}</code></pre>`);
+      if (lang.toLowerCase() === "plan-cards") {
+        out.push(renderPlanCardsBlock(buf.join("\n"), ctx));
+      } else {
+        out.push(`<pre class="md-pre"><code data-lang="${esc(lang)}">${esc(buf.join("\n"))}</code></pre>`);
+      }
       continue;
     }
 
@@ -205,7 +356,7 @@ export function renderMarkdown(mdText) {
     const hm = trim.match(/^(#{1,4})\s+(.+)$/);
     if (hm) {
       const lvl = hm[1].length;
-      out.push(`<h${lvl} class="md-h${lvl}">${renderInlineMd(hm[2])}</h${lvl}>`);
+      out.push(`<h${lvl} class="md-h${lvl}">${renderInlineMd(hm[2], ctx)}</h${lvl}>`);
       i += 1;
       continue;
     }
@@ -217,7 +368,7 @@ export function renderMarkdown(mdText) {
         qbuf.push(lines[i].trim().replace(/^>\s?/, ""));
         i += 1;
       }
-      out.push(`<blockquote class="md-quote">${qbuf.map((x) => renderInlineMd(x)).join("<br/>")}</blockquote>`);
+      out.push(`<blockquote class="md-quote">${qbuf.map((x) => renderInlineMd(x, ctx)).join("<br/>")}</blockquote>`);
       continue;
     }
 
@@ -231,8 +382,8 @@ export function renderMarkdown(mdText) {
         rows.push(parseRow(lines[i]));
         i += 1;
       }
-      const thead = `<thead><tr>${headers.map((h) => `<th>${renderInlineMd(h)}</th>`).join("")}</tr></thead>`;
-      const tbody = `<tbody>${rows.map((r) => `<tr>${headers.map((_, idx) => `<td>${renderInlineMd(r[idx] || "")}</td>`).join("")}</tr>`).join("")}</tbody>`;
+      const thead = `<thead><tr>${headers.map((h) => `<th>${renderInlineMd(h, ctx)}</th>`).join("")}</tr></thead>`;
+      const tbody = `<tbody>${rows.map((r) => `<tr>${headers.map((_, idx) => `<td>${renderInlineMd(r[idx] || "", ctx)}</td>`).join("")}</tr>`).join("")}</tbody>`;
       out.push(`<div class="md-table-wrap"><table class="md-table">${thead}${tbody}</table></div>`);
       continue;
     }
@@ -245,9 +396,9 @@ export function renderMarkdown(mdText) {
         const chk = itemRaw.match(/^\[( |x|X)\]\s+(.*)$/);
         if (chk) {
           const done = chk[1].toLowerCase() === "x";
-          items.push(`<li class="md-task ${done ? "done" : ""}"><span class="md-chk">${done ? "☑" : "☐"}</span><span>${renderInlineMd(chk[2])}</span></li>`);
+          items.push(`<li class="md-task ${done ? "done" : ""}"><span class="md-chk">${done ? "☑" : "☐"}</span><span>${renderInlineMd(chk[2], ctx)}</span></li>`);
         } else {
-          items.push(`<li>${renderInlineMd(itemRaw)}</li>`);
+          items.push(`<li>${renderInlineMd(itemRaw, ctx)}</li>`);
         }
         i += 1;
       }
@@ -259,7 +410,7 @@ export function renderMarkdown(mdText) {
     if (/^\d+\.\s+/.test(trim)) {
       const items = [];
       while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-        items.push(`<li>${renderInlineMd(lines[i].replace(/^\s*\d+\.\s+/, ""))}</li>`);
+        items.push(`<li>${renderInlineMd(lines[i].replace(/^\s*\d+\.\s+/, ""), ctx)}</li>`);
         i += 1;
       }
       out.push(`<ol class="md-ol">${items.join("")}</ol>`);
@@ -272,12 +423,12 @@ export function renderMarkdown(mdText) {
     while (
       i < lines.length &&
       lines[i].trim() &&
-      !/^(#{1,4}\s|```|>|[-*+]\s|\d+\.\s|---+$)/.test(lines[i].trim())
+      !/^(#{1,4}\s|```|:::details\b|>|[-*+]\s|\d+\.\s|---+$)/.test(lines[i].trim())
     ) {
       pbuf.push(lines[i].trim());
       i += 1;
     }
-    out.push(`<p class="md-p">${renderInlineMd(pbuf.join(" "))}</p>`);
+    out.push(`<p class="md-p">${renderInlineMd(pbuf.join(" "), ctx)}</p>`);
   }
   return out.join("\n");
 }

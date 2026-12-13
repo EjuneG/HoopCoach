@@ -4016,6 +4016,326 @@ details.fold-block summary:hover {
   font-weight: 800;
 }
 
+/* ---------- 计划页：内联角色头像胶囊 / 极简行动卡 / 折叠参考 ---------- */
+.md-char-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  vertical-align: middle;
+  padding: 2px 8px 2px 3px;
+  margin: 1px 2px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-3);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 1.35;
+  font-weight: 700;
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s, transform 0.12s;
+}
+
+.md-char-pill:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  transform: translateY(-1px);
+}
+
+.md-char-pill.is-static {
+  cursor: default;
+  padding-left: 8px;
+}
+
+.md-char-pill.is-static:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-3);
+  transform: none;
+}
+
+.md-char-avatar {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  object-fit: cover;
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+}
+
+.md-char-name {
+  white-space: nowrap;
+}
+
+.md-char-meta {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.plan-action-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 10px 0 18px;
+}
+
+.plan-action-card {
+  display: grid;
+  grid-template-columns: 178px minmax(0, 1fr);
+  gap: 14px;
+  align-items: center;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--surface-3);
+  border: var(--subcard-border);
+  border-left: 3.5px solid var(--accent);
+  transition: border-color 0.14s, background 0.14s, box-shadow 0.14s;
+}
+
+.plan-action-card:hover {
+  background: var(--surface);
+  box-shadow: var(--card-shadow-sm);
+}
+
+.plan-action-card.tone-green {
+  border-left-color: var(--green);
+}
+
+.plan-action-card.tone-gold {
+  border-left-color: var(--gold);
+}
+
+.plan-action-card.tone-muted {
+  border-left-color: var(--text-dim);
+}
+
+.plan-action-who {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 4px 6px 4px 2px;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  text-align: left;
+  border-radius: 10px;
+}
+
+.plan-action-who.is-clickable {
+  cursor: pointer;
+  transition: background 0.14s, transform 0.12s;
+}
+
+.plan-action-who.is-clickable:hover {
+  background: var(--accent-soft);
+  transform: translateX(1px);
+}
+
+.plan-action-avatars {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.plan-action-avatars img {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  object-fit: cover;
+  border: 1.5px solid var(--border-strong);
+  background: var(--surface-2);
+}
+
+.plan-action-avatars.is-duo img {
+  width: 34px;
+  height: 34px;
+}
+
+.plan-action-avatars.is-duo img + img {
+  margin-left: -12px;
+  box-shadow: -2px 0 0 var(--surface-3);
+}
+
+.plan-action-avatars.is-fallback {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--surface-2);
+  border: 1.5px solid var(--border-strong);
+  font-size: 16px;
+  font-weight: 800;
+  color: var(--text-muted);
+}
+
+.plan-action-who-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.plan-action-badge {
+  display: inline-flex;
+  align-self: flex-start;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1.45;
+  background: var(--accent-soft);
+  color: var(--accent-deep);
+}
+
+[data-theme="dark"] .plan-action-badge.tone-accent {
+  color: var(--accent);
+}
+
+.plan-action-badge.tone-green {
+  background: var(--green-soft);
+  color: var(--green);
+}
+
+.plan-action-badge.tone-gold {
+  background: var(--gold-soft);
+  color: var(--gold-text);
+}
+
+.plan-action-badge.tone-muted {
+  background: var(--surface-2);
+  color: var(--text-muted);
+}
+
+.plan-action-name-row {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.plan-action-name {
+  font-size: 15px;
+  font-weight: 800;
+  color: var(--text);
+  line-height: 1.25;
+}
+
+.plan-action-pos {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-muted);
+}
+
+.plan-action-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding-left: 12px;
+  border-left: 1px solid var(--border);
+}
+
+.plan-action-row {
+  display: grid;
+  grid-template-columns: 42px minmax(0, 1fr);
+  gap: 8px;
+  align-items: start;
+  font-size: 13.5px;
+  line-height: 1.65;
+}
+
+.plan-action-label {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 3px;
+  padding: 1px 0;
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.45;
+  user-select: none;
+}
+
+.plan-action-val {
+  color: var(--text);
+  min-width: 0;
+  display: block;
+}
+
+.plan-action-val.is-goal {
+  font-weight: 600;
+}
+
+.plan-action-row.is-tip .plan-action-val {
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.md-details {
+  margin: 10px 0;
+  border-radius: 10px;
+  border: var(--subcard-border);
+  background: var(--surface-3);
+  overflow: hidden;
+}
+
+.md-details-summary {
+  padding: 10px 14px;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text);
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  user-select: none;
+  transition: background 0.14s;
+}
+
+.md-details-summary::-webkit-details-marker {
+  display: none;
+}
+
+.md-details-summary::before {
+  content: "▸";
+  display: inline-block;
+  font-size: 12px;
+  color: var(--text-muted);
+  transition: transform 0.16s var(--ease-snappy);
+}
+
+.md-details[open] > .md-details-summary::before {
+  transform: rotate(90deg);
+}
+
+.md-details-summary:hover {
+  background: var(--surface-hover);
+}
+
+.md-details-body {
+  padding: 4px 14px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.md-details-body > :first-child {
+  margin-top: 10px;
+}
+
+.md-details-body > :last-child {
+  margin-bottom: 0;
+}
+
 /* ---------- 总览冷启动数据就绪卡 & 同步摘要条 ---------- */
 .readiness-wrap {
   display: flex;
@@ -4597,6 +4917,16 @@ details.fold-block summary:hover {
 @media (max-width: 760px) {
   .char-banner-top-right {
     justify-content: flex-start;
+  }
+  .plan-action-card {
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+  .plan-action-rows {
+    padding-left: 0;
+    padding-top: 8px;
+    border-left: none;
+    border-top: 1px solid var(--border);
   }
 }
 

@@ -175,9 +175,74 @@ function renderPlansView() {
   renderSelectedPlanDetail(plans, detailEl, { animate: false });
 }
 
+function buildPlanCharResolver(cur) {
+  const byKey = new Map();
+  const register = (entry) => {
+    if (!entry || !entry.id) return;
+    const norm = {
+      id: Number(entry.id),
+      name: String(entry.name || ""),
+      pos: String(entry.pos || ""),
+      head: String(entry.head || ""),
+    };
+    const keys = new Set([
+      String(norm.id),
+      norm.name,
+      entry.show_name || "",
+      ...(Array.isArray(entry.aliases) ? entry.aliases : []),
+    ]);
+    for (const k of keys) {
+      const t = String(k || "").trim();
+      if (!t) continue;
+      if (!byKey.has(t)) byKey.set(t, norm);
+    }
+  };
+
+  for (const c of (state.compat && state.compat.characters) || []) {
+    register({
+      id: c.id,
+      name: c.short_name || c.show_name || String(c.id),
+      show_name: c.show_name,
+      aliases: c.aliases,
+      pos: c.pos || "",
+      head: c.head || "",
+    });
+  }
+  for (const c of (state.box && state.box.characters) || []) {
+    register({
+      id: c.id,
+      name: c.short_name || c.show_name || String(c.id),
+      show_name: c.show_name,
+      pos: c.pos || "",
+      head: c.head || "",
+    });
+  }
+  for (const c of (cur && cur.related_chars) || []) {
+    register({
+      id: c.char_id,
+      name: c.name || String(c.char_id),
+      pos: c.position || "",
+      head: c.head_url || "",
+    });
+  }
+
+  return (rawKey) => {
+    const k = String(rawKey || "").trim();
+    if (!k) return null;
+    if (byKey.has(k)) return byKey.get(k);
+    // 兼容 "1038 降旗" 或 "降旗 (SF)" 写法
+    const idMatch = k.match(/^(\d{4})\b/);
+    if (idMatch && byKey.has(idMatch[1])) return byKey.get(idMatch[1]);
+    const stripped = k.replace(/\s*[（(][^）)]*[）)]\s*$/, "").trim();
+    if (stripped && byKey.has(stripped)) return byKey.get(stripped);
+    return null;
+  };
+}
+
 function renderSelectedPlanDetail(plans, detailEl, { animate = false } = {}) {
   const cur = plans.find((p) => p.id === state.selectedPlanId) || plans[0];
   if (!cur || !detailEl) return;
+  const resolveChar = buildPlanCharResolver(cur);
   const hasChars = (cur.related_chars || []).length > 0;
   const charsRailHtml = hasChars
     ? `
@@ -210,7 +275,7 @@ function renderSelectedPlanDetail(plans, detailEl, { animate = false } = {}) {
               <span class="panel-sub">文件：<code>${esc(cur.rel_path)}</code> · 更新：${esc(cur.updated_at)}</span>
             </div>
           </div>
-          <div class="md-body">${renderMarkdown(cur.markdown)}</div>
+          <div class="md-body">${renderMarkdown(cur.markdown, { resolveChar })}</div>
         </article>
         ${charsRailHtml}
       </div>
