@@ -356,20 +356,23 @@ def _http_fetch_bytes(
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                status = getattr(resp, "status", 200)
-                if status and int(status) >= 400:
-                    raise urllib.error.HTTPError(url, int(status), f"HTTP {status}", resp.headers, None)
-                data = resp.read(max_bytes + 1)
-                if len(data) > max_bytes:
-                    raise ValueError(f"响应体积超出限制 ({max_bytes} B)")
-                if expect_json_object:
-                    parsed = json.loads(data.decode("utf-8"))
-                    if not isinstance(parsed, dict):
-                        raise ValueError("响应不是合法 JSON 对象")
-                if prefix is not None:
-                    _remember_good_prefix(prefix)
-                return data, label
+            status, headers, data = pc.fetch_url_resilient(
+                req,
+                timeout=timeout,
+                max_attempts=3,
+                connect_timeout=4.5,
+                max_bytes=max_bytes,
+                retry_on_read_timeout=True,
+            )
+            if status and int(status) >= 400:
+                raise urllib.error.HTTPError(url, int(status), f"HTTP {status}", headers, None)
+            if expect_json_object:
+                parsed = json.loads(data.decode("utf-8"))
+                if not isinstance(parsed, dict):
+                    raise ValueError("响应不是合法 JSON 对象")
+            if prefix is not None:
+                _remember_good_prefix(prefix)
+            return data, label
         except Exception as e:
             errors.append(f"{label}: {e}")
     raise RuntimeError("所有更新线路均连接失败：" + " | ".join(errors[:3]))
@@ -403,7 +406,13 @@ def _http_download_file(
         try:
             hasher = hashlib.sha256()
             downloaded = 0
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with pc.open_url_resilient(
+                req,
+                timeout=timeout,
+                max_attempts=2,
+                connect_timeout=5.0,
+                retry_on_read_timeout=True,
+            ) as resp:
                 status = getattr(resp, "status", 200)
                 if status and int(status) >= 400:
                     raise urllib.error.HTTPError(url, int(status), f"HTTP {status}", resp.headers, None)

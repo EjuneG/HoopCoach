@@ -410,6 +410,8 @@ class LiveLogMirror:
                     self.state["slot_machine_pending"] = False
                     if rpc_name == "education.cs_end_education":
                         self.run_ended = True
+                        if record_events:
+                            events.append({"kind": "edu_settled", "trigger": "cs_end_education"})
                     elif rpc_name == "education.cs_restore_education":
                         self.has_edu_run = True
                         self.run_ended = False
@@ -421,6 +423,39 @@ class LiveLogMirror:
         # 监听育成正式结算回包（确保正常完赛/提前放弃均将 run_ended 置位，防回大厅后误判仍在局内）
         if "dispatch:" in line and "education.sc_education_result" in line:
             self.run_ended = True
+            if record_events:
+                events.append({"kind": "edu_settled", "trigger": "sc_education_result"})
+
+        # 监听局外战斗结束信号（竞技场 / 小组杯赛 BO3 / 协会赛 / 圣山模拟战，自动屏蔽育成局内目标赛）
+        if "dispatch:" in line:
+            if "match_mirror.sc_point_challenge_match_result" in line:
+                if record_events:
+                    events.append({
+                        "kind": "battle_settled",
+                        "mode": "holy_mountain",
+                        "trigger": "sc_point_challenge_match_result",
+                    })
+            elif "pvp.cs_challenge_pvp" in line:
+                if record_events:
+                    events.append({
+                        "kind": "battle_settled",
+                        "mode": "arena",
+                        "trigger": "pvp.cs_challenge_pvp",
+                    })
+            elif "group_pvp.cs_group_pvp_match" in line or "group_pvp.cs_start_match_round" in line:
+                if record_events:
+                    events.append({
+                        "kind": "battle_settled",
+                        "mode": "group_pvp",
+                        "trigger": "group_pvp",
+                    })
+            elif "match.sc_match_result" in line and not (self.has_edu_run and not self.run_ended):
+                if record_events:
+                    events.append({
+                        "kind": "battle_settled",
+                        "mode": "pvp",
+                        "trigger": "match.sc_match_result",
+                    })
 
         # 监听笔记分解/合成回包（供出 7 阶彩自动入库精准触发）
         if "dispatch:" in line and "note." in line:
@@ -518,6 +553,16 @@ class LiveLogMirror:
                     ):
                         ev_view["other_player"] = True
                     events.append(ev_view)
+                    if (
+                        op == "OpenUIView"
+                        and vn == "match_result_main_view"
+                        and not (self.has_edu_run and not self.run_ended)
+                    ):
+                        events.append({
+                            "kind": "battle_settled",
+                            "mode": "pvp",
+                            "trigger": "match_result_main_view",
+                        })
         if "[EDU_MODEL]_SwitchState" in line:
             em = re.search(r"进入状态:\s*(\d+)", line)
             if em:

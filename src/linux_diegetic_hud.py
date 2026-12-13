@@ -58,6 +58,7 @@ from edu_state_machine import (
     compute_active_hud_view_mode,
     has_weekday_outing,
     infer_exp_round,
+    is_in_weekday_special_gasha,
     make_initial_state,
     replay_ui_state_from_text,
     update_state_from_token,
@@ -3199,7 +3200,12 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     note_pool_mtime = os.path.getmtime(pool_f)
                 if cur_pre_edu_cid and hud:
                     adv_n = recommend_notes_for_character(
-                        cur_pre_edu_cid, note_chars, note_rules, note_rel_scores, note_pool
+                        cur_pre_edu_cid,
+                        note_chars,
+                        note_rules,
+                        note_rel_scores,
+                        note_pool,
+                        plan_mode=hud_cfg.get("skill_mode", "score"),
                     )
                     hud.GLib.idle_add(hud.render_note_selection, adv_n, "✅日志已同步", "纯只读模式：已从游戏日志刷新笔记池")
             finally:
@@ -3242,6 +3248,11 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     hud.render_story_choice(state, adv_c)
                 return
             if state.get("round_type") == 2 and (state.get("gashapon_list") or state.get("minigame_list") or state.get("weekend_train_cmds")):
+                wk_c = evaluate_weekend_and_shop(state, strategy)
+                if hud:
+                    hud.render_weekend_advice(state, wk_c)
+                return
+            if state.get("round_type", 1) == 1 and is_in_weekday_special_gasha(state):
                 wk_c = evaluate_weekend_and_shop(state, strategy)
                 if hud:
                     hud.render_weekend_advice(state, wk_c)
@@ -3296,7 +3307,14 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
         if last_pre_edu_pos > max(last_start_edu_pos, last_end_edu_pos) and pre_matches and state.get("pre_edu_char_id"):
             pre_cid = int(pre_matches[-1].group(1))
             cur_pre_edu_cid = pre_cid
-            adv_note = recommend_notes_for_character(pre_cid, note_chars, note_rules, note_rel_scores, note_pool)
+            adv_note = recommend_notes_for_character(
+                pre_cid,
+                note_chars,
+                note_rules,
+                note_rel_scores,
+                note_pool,
+                plan_mode=hud_cfg.get("skill_mode", "score"),
+            )
             print("\n" + format_character_note_advice_terminal(adv_note))
             if hud:
                 hud.render_note_selection(adv_note, "", "")
@@ -3314,6 +3332,11 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
         elif state.get("round_type") == 2 and last_wk_pos >= 0:
             wk_adv = evaluate_weekend_and_shop(state, strategy)
             print_weekend_advice(state, wk_adv)
+            if hud:
+                hud.render_weekend_advice(state, wk_adv)
+        elif state.get("round_type", 1) == 1 and is_in_weekday_special_gasha(state):
+            wk_adv = evaluate_weekend_and_shop(state, strategy)
+            print_weekend_advice(state, wk_adv, title_prefix="🎁 【经理特惠扭蛋三选一】")
             if hud:
                 hud.render_weekend_advice(state, wk_adv)
         elif last_init_cmds and last_cmds_pos > last_train_req_pos:
@@ -3623,7 +3646,14 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                         pool_f = os.path.join(BASE_DIR, "data", "note_pool.json")
                         if os.path.exists(pool_f):
                             note_pool_mtime = os.path.getmtime(pool_f)
-                        adv_note = recommend_notes_for_character(pre_cid, note_chars, note_rules, note_rel_scores, note_pool)
+                        adv_note = recommend_notes_for_character(
+                            pre_cid,
+                            note_chars,
+                            note_rules,
+                            note_rel_scores,
+                            note_pool,
+                            plan_mode=hud_cfg.get("skill_mode", "score"),
+                        )
                         print("\n" + format_character_note_advice_terminal(adv_note))
                         if hud:
                             hud.render_note_selection(adv_note, "", "")
@@ -3773,7 +3803,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                         )
                     ) or (
                         state.get("round_type", 1) == 1
-                        and has_weekday_outing(state)
+                        and (has_weekday_outing(state) or is_in_weekday_special_gasha(state))
                         and (
                             "team_building_list" in tok
                             or "edu_team_building_data" in tok
@@ -3783,9 +3813,15 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                         )
                         and "train_cmds" not in tok
                     ):
+                        is_sp_gasha_wd = is_in_weekday_special_gasha(state)
                         scored_for_wd = (
                             score_training_turn(state, last_train_cmds, strategy)
-                            if (state.get("round_type", 1) == 1 and last_train_cmds and len(last_train_cmds) == 6)
+                            if (
+                                not is_sp_gasha_wd
+                                and state.get("round_type", 1) == 1
+                                and last_train_cmds
+                                and len(last_train_cmds) == 6
+                            )
                             else None
                         )
                         wk_adv = evaluate_weekend_and_shop(
@@ -3797,15 +3833,19 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                             f"🎰 【扭蛋连抽第{wk_adv.get('gasha_continue_step', 2)}颗 · 实时重算】"
                             if wk_adv.get("is_gasha_continue")
                             else (
-                                "🌴 【野上额外出行 · 实时参谋】"
-                                if wk_adv.get("is_weekday_outing")
+                                "🎁 【经理特惠扭蛋三选一】"
+                                if wk_adv.get("is_special_event_gasha")
                                 else (
-                                    "🛒 【周末商店购买后 · 实时重算参谋】"
-                                    if "edu_store_info" in tok and "team_building_list" not in tok
+                                    "🌴 【野上额外出行 · 实时参谋】"
+                                    if wk_adv.get("is_weekday_outing")
                                     else (
-                                        ("⚡ 【周日加训 / 外出 & 商店全局参谋】" if int(state.get("weekend_day", 1) or 1) == 2 else "⚡ 【周六加训 / 外出 & 商店全局参谋】")
-                                        if wk_adv.get("has_weekend_train")
-                                        else "🌴 【周末出行 & 商店全局参谋】"
+                                        "🛒 【周末商店购买后 · 实时重算参谋】"
+                                        if "edu_store_info" in tok and "team_building_list" not in tok
+                                        else (
+                                            ("⚡ 【周日加训 / 外出 & 商店全局参谋】" if int(state.get("weekend_day", 1) or 1) == 2 else "⚡ 【周六加训 / 外出 & 商店全局参谋】")
+                                            if wk_adv.get("has_weekend_train")
+                                            else "🌴 【周末出行 & 商店全局参谋】"
+                                        )
                                     )
                                 )
                             )
@@ -3875,7 +3915,12 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                         note_pool_mtime = cur_mtime
                         note_pool = sync_note_and_actor_pool(note_chars, note_entries_cat)
                         adv_note = recommend_notes_for_character(
-                            cur_pre_edu_cid, note_chars, note_rules, note_rel_scores, note_pool
+                            cur_pre_edu_cid,
+                            note_chars,
+                            note_rules,
+                            note_rel_scores,
+                            note_pool,
+                            plan_mode=hud_cfg.get("skill_mode", "score"),
                         )
                         print("\n" + format_character_note_advice_terminal(adv_note))
                         if hud:

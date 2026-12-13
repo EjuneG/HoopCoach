@@ -1971,7 +1971,7 @@
     // 7. 零 Cookie 匿名访客与下载按钮点击计数（仅生产 HTTPS 站点触发，失败静默忽略）
     (function () {
       if (location.protocol !== "https:" || /^(localhost|127\.0\.0\.1)$/i.test(location.hostname)) return;
-      const pvEndpoint = "https://hoopcoach.ejuneg6.workers.dev/pv";
+      const pvEndpoint = "https://api.614614614.xyz/pv";
       const sendEv = (payload) => {
         try {
           const body = JSON.stringify(payload);

@@ -88,7 +88,11 @@
             <button type="button" class="daily-action-btn hidden" id="btn-daily-toggle-adjust" aria-expanded="false" title="手动补记或微调今日次数">补记</button>
           </div>
         </div>
-        <div class="daily-adjust-bar hidden" id="overview-daily-adjust"></div>
+        <div class="hc-collapse daily-adjust-collapse" id="overview-daily-adjust-wrap" aria-hidden="true">
+          <div class="hc-collapse-inner">
+            <div class="daily-adjust-bar" id="overview-daily-adjust"></div>
+          </div>
+        </div>
       </section>
 
       <section class="panel">
@@ -130,10 +134,18 @@
           </div>
         </div>
         <div id="roster-live-scan-bar" class="roster-scan-bar hidden"></div>
-        <div id="roster-filter-bar" class="roster-filter-bar hidden"></div>
+        <div class="hc-collapse roster-filter-collapse" id="roster-filter-bar-wrap" aria-hidden="true">
+          <div class="hc-collapse-inner">
+            <div id="roster-filter-bar" class="roster-filter-bar"></div>
+          </div>
+        </div>
         <div id="overview-warnings"></div>
         <div class="goal-grid" id="overview-bottlenecks"></div>
-        <div id="roster-detail-drawer" class="roster-detail-drawer hidden"></div>
+        <div class="hc-collapse roster-drawer-collapse" id="roster-detail-drawer-wrap" aria-hidden="true">
+          <div class="hc-collapse-inner">
+            <div id="roster-detail-drawer" class="roster-detail-drawer"></div>
+          </div>
+        </div>
       </section>
     </section>
 
@@ -172,12 +184,7 @@
         <div class="panel-head">
           <h2 class="panel-title">实盘开局配对器</h2>
           <div class="head-controls">
-            <div class="seg" id="planner-mode-seg">
-              <button type="button" class="seg-btn active" data-mode="score">冲评分</button>
-              <button type="button" class="seg-btn" data-mode="pvp_22">PVP 2+2</button>
-              <button type="button" class="seg-btn" data-mode="pvp_31">PVP 3+1</button>
-            </div>
-            <select id="planner-focus-select" class="ctrl-select">
+            <select id="planner-focus-select" class="ctrl-select" title="器材配装属性偏科筛选">
               <option value="">无偏科</option>
               <option value="投射">偏投射</option>
               <option value="弹跳">偏弹跳</option>
@@ -194,7 +201,14 @@
         <div class="planner-grid">
           <div class="planner-col">
             <div class="sub-head">
-              <h3 class="sub-title">真实笔记配对</h3>
+              <div class="sub-head-left">
+                <h3 class="sub-title">真实笔记配对</h3>
+                <div class="hc-reveal-inline" id="planner-target-pos-wrap" aria-hidden="true">
+                  <div class="hc-reveal-inline-inner">
+                    <select id="planner-target-pos-select" class="ctrl-select ctrl-select-sm planner-pos-select" title="实战模式目标位置：默认原生主位，切换非原生位自动启用跨位解锁优先算法"></select>
+                  </div>
+                </div>
+              </div>
               <div class="seg" id="planner-note-tab">
                 <button type="button" class="seg-btn active" data-ntab="borrow">含好友借用</button>
                 <button type="button" class="seg-btn" data-ntab="own">纯自备</button>
@@ -206,7 +220,17 @@
 
           <div class="planner-col">
             <div class="sub-head">
-              <h3 class="sub-title">器材配装方案</h3>
+              <div class="sub-head-left">
+                <h3 class="sub-title">器材配装方案</h3>
+                <div class="hc-reveal-inline" id="planner-pvp-seg-wrap" aria-hidden="true">
+                  <div class="hc-reveal-inline-inner">
+                    <div class="seg seg-sm" id="planner-pvp-seg">
+                      <button type="button" class="seg-btn active" data-pmode="pvp_22" title="实战常规双主推 2+2+1 配卡">PVP 2+2</button>
+                      <button type="button" class="seg-btn" data-pmode="pvp_31" title="实战极限单核 3+1+1 配卡">PVP 3+1</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
               <div class="seg" id="planner-equip-tab">
                 <button type="button" class="seg-btn active" data-etab="owned">实盘 4+借1</button>
                 <button type="button" class="seg-btn" data-etab="bis">理论顶配</button>

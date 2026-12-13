@@ -78,8 +78,8 @@ export function updateLivePulseUI(data) {
 
   dot.className = dotCls;
   btn.className = btnCls + (state.liveDrawerOpen ? " is-open" : "");
-  // 正在执行全站刷新时不覆盖进度文案
-  if (!state.refreshing) {
+  // 正在执行刷新或展示短暂自动同步反馈时不覆盖进度文案
+  if (!state.refreshing && Date.now() >= (state.autoSyncBadgeUntil || 0)) {
     textEl.textContent = label;
   }
   renderOverviewLiveBanner(data);
@@ -120,7 +120,7 @@ export function openLiveDrawer() {
   backdrop.setAttribute("aria-hidden", "false");
   requestAnimationFrame(() => {
     backdrop.classList.add("open");
-    syncSlidingPill($("live-poll-seg"), ".seg-btn.active", true);
+    syncSlidingPill($("live-poll-seg"), ".seg-btn.active", { immediate: true });
   });
   if (btn) {
     btn.setAttribute("aria-expanded", "true");
@@ -160,6 +160,9 @@ export async function pollLiveBackground() {
     updateLivePulseUI(data);
     hooks.syncCompatCoreFromLive?.(data, state.view === "compat");
     hooks.syncPlannerCharFromLive?.(data, state.view === "box");
+    if (data && data.sync_meta) {
+      hooks.handleAutoSyncMeta?.(data.sync_meta);
+    }
     if (state.view === "overview") {
       hooks.refreshDailyProgressSilently?.();
     }
@@ -184,6 +187,9 @@ export async function pollLiveNow() {
     updateLivePulseUI(data);
     hooks.syncCompatCoreFromLive?.(data, state.view === "compat");
     hooks.syncPlannerCharFromLive?.(data, state.view === "box");
+    if (data && data.sync_meta) {
+      hooks.handleAutoSyncMeta?.(data.sync_meta);
+    }
     renderLive(data);
   } catch (err) {
     if ($("live-status-label")) $("live-status-label").textContent = "读取实时状态失败";

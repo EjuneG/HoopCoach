@@ -41,7 +41,7 @@ _SRC_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
-from platform_compat import BASE_DIR, resolve_game_dirs  # noqa: E402
+from platform_compat import BASE_DIR, fetch_url_resilient, resolve_game_dirs  # noqa: E402
 import note_advisor  # noqa: E402
 try:
     import storage_io  # noqa: E402
@@ -57,7 +57,7 @@ CLOUD_SYNC_CONFIG_FILE = os.path.join(BASE_DIR, "config", "cloud_sync.json")
 CLOUD_SYNC_CONFIG_FILE_MODE = 0o600
 APP_META_FILE = os.path.join(BASE_DIR, "config", "app_meta.json")
 
-DEFAULT_WORKER_BASE_URL = "https://hoopcoach.ejuneg6.workers.dev"
+DEFAULT_WORKER_BASE_URL = "https://api.614614614.xyz"
 DEFAULT_SYNC_ENDPOINT = f"{DEFAULT_WORKER_BASE_URL}/api/sync"
 
 SYNC_PROTO_VERSION = 1
@@ -2381,11 +2381,16 @@ class CloudSyncClient:
 
         req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
-                status = int(getattr(resp, "status", 200))
-                raw = resp.read().decode("utf-8", errors="replace")
-                parsed = json.loads(raw) if raw.strip() else {}
-                return status, (parsed if isinstance(parsed, dict) else {}), None
+            status, _headers, raw_bytes = fetch_url_resilient(
+                req,
+                timeout=self.timeout_sec,
+                max_attempts=3,
+                connect_timeout=4.5,
+                retry_on_read_timeout=True,
+            )
+            raw = raw_bytes.decode("utf-8", errors="replace")
+            parsed = json.loads(raw) if raw.strip() else {}
+            return status, (parsed if isinstance(parsed, dict) else {}), None
         except urllib.error.HTTPError as err:
             status = int(err.code)
             try:

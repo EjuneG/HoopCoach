@@ -452,6 +452,299 @@ class TestDashboardCompatibility(unittest.TestCase):
         self.assertTrue(adv["borrow_combos"])
         self.assertEqual(adv["borrow_combos"][0]["note2"]["note_id"], "299")
 
+    def test_position_aptitude_combat_mode_and_cross_position(self):
+        """评分模式零漂移、实战模式动态权衡与无损剪枝、跨位解锁优先及正面/日志星级区分。"""
+        def _mk_note(
+            nid,
+            aid,
+            name,
+            score,
+            sp_star=2,
+            pos_eid=0,
+            pos_star=1,
+            pos_sticker="",
+            pl="log_gt",
+            harmony=None,
+            cap=None,
+        ):
+            se = []
+            if sp_star:
+                se.append({"entry_id": 314, "name": "经理的超能力", "star": sp_star, "type": 103})
+            if pos_eid:
+                se.append({"entry_id": pos_eid, "name": "适性", "star": pos_star, "type": 3})
+            elif pos_sticker and pl == "visual_front" and pos_star > 0:
+                se.append({"name": f"{pos_sticker}适性", "star": pos_star, "type": 3})
+            return {
+                "note_id": str(nid),
+                "actor_id": aid,
+                "actor_name": name,
+                "rank": 7,
+                "score": score,
+                "precision_layer": pl,
+                "position_sticker": pos_sticker,
+                "harmony_targets": harmony or {},
+                "cap_bonuses": cap or {"101": 150},
+                "stat_bonuses": {"102": 60},
+                "special_entries": se,
+            }
+
+        # 1. 纯正面位置字母贴纸无判星 (known=False, 15%先验) vs 正面药丸实测判星 (known=True, 兼容历史无entry_id) vs 日志真值
+        n_front_unknown = _mk_note(1, 1020, "佐久间", 650, sp_star=0, pos_eid=0, pos_star=0, pos_sticker="PF", pl="visual_front")
+        n_front_pill3 = _mk_note(3, 1020, "佐久间", 650, sp_star=0, pos_eid=0, pos_star=3, pos_sticker="PF", pl="visual_front")
+        n_log3 = _mk_note(2, 1020, "佐久间", 650, sp_star=2, pos_eid=204, pos_star=3, pos_sticker="PF", pl="log_gt")
+        pa_front_unk = na.get_note_position_aptitude(n_front_unknown, "PF")
+        pa_front_pill3 = na.get_note_position_aptitude(n_front_pill3, "PF")
+        pa_log3 = na.get_note_position_aptitude(n_log3, "PF")
+        self.assertTrue(pa_front_unk["has_apt"])
+        self.assertFalse(pa_front_unk["known"])
+        self.assertIsNone(pa_front_unk["star"])
+        self.assertAlmostEqual(pa_front_unk["trig_prob"], na.POS_APT_UNKNOWN_PRIOR_PROB)
+        self.assertTrue(pa_front_pill3["has_apt"])
+        self.assertTrue(pa_front_pill3["known"])
+        self.assertEqual(pa_front_pill3["star"], 3)
+        self.assertAlmostEqual(pa_front_pill3["trig_prob"], na.POS_APT_TRIG_PROB[3])
+        self.assertTrue(pa_log3["has_apt"])
+        self.assertTrue(pa_log3["known"])
+        self.assertEqual(pa_log3["star"], 3)
+        self.assertAlmostEqual(pa_log3["trig_prob"], na.POS_APT_TRIG_PROB[3])
+
+        # 2. 评分模式零漂移：同一笔记带不带 PF 3★ 在 plan_mode="score" 下 eval_score 严格 0.000 零差
+        n_base_a = _mk_note(10, 1030, "真崎", 660, sp_star=2, pos_eid=201, pos_star=1, pos_sticker="PG")
+        n_no_pf = _mk_note(11, 1007, "闪堂", 660, sp_star=2, pos_eid=202, pos_star=1, pos_sticker="SG")
+        n_with_pf3 = _mk_note(12, 1007, "闪堂", 660, sp_star=2, pos_eid=204, pos_star=3, pos_sticker="PF")
+        ev_score_0 = na.evaluate_compatibility(
+            1002, n_base_a, n_no_pf, self.rel_scores, self.rules, [101, 102],
+            plan_mode="score", target_pos="PF", native_pos="PF",
+        )
+        ev_score_3 = na.evaluate_compatibility(
+            1002, n_base_a, n_with_pf3, self.rel_scores, self.rules, [101, 102],
+            plan_mode="score", target_pos="PF", native_pos="PF",
+        )
+        self.assertEqual(ev_score_0["eval_score"], ev_score_3["eval_score"])
+        self.assertEqual(ev_score_3["apt_eval_bonus"], 0.0)
+
+        # 3. 实战模式权衡：高适性微亏面板应胜出；低契合烂卡硬凑适性应被拦截
+        n_pf3_slightly_lower = _mk_note(13, 1007, "闪堂", 610, sp_star=2, pos_eid=204, pos_star=3, pos_sticker="PF")
+        n_trash_pf1 = _mk_note(14, 1001, "烂卡", 320, sp_star=0, pos_eid=204, pos_star=1, pos_sticker="PF", cap={})
+        n_trash_pf1["rank"] = 5
+        ev_combat_top = na.evaluate_compatibility(
+            1002, n_base_a, n_no_pf, self.rel_scores, self.rules, [101, 102],
+            plan_mode="combat", target_pos="PF", native_pos="PF",
+        )
+        ev_combat_pf3 = na.evaluate_compatibility(
+            1002, n_base_a, n_pf3_slightly_lower, self.rel_scores, self.rules, [101, 102],
+            plan_mode="combat", target_pos="PF", native_pos="PF",
+        )
+        ev_combat_trash = na.evaluate_compatibility(
+            1002, n_base_a, n_trash_pf1, self.rel_scores, self.rules, [101, 102],
+            plan_mode="combat", target_pos="PF", native_pos="PF",
+        )
+        self.assertGreater(ev_combat_pf3["eval_score"], ev_combat_top["eval_score"])
+        self.assertGreater(ev_combat_top["eval_score"], ev_combat_trash["eval_score"])
+
+        # 4. 大池子(>12本借用)无损剪枝：同角色高分无适性卡不会误杀带目标位置适性 3★ 的好友卡
+        borrowed = {}
+        for i in range(16):
+            borrowed[f"b_{i}"] = _mk_note(
+                300 + i, 1007, "闪堂", 670 + i, sp_star=2, pos_eid=202, pos_star=1, pos_sticker="SG"
+            )
+        borrowed["b_pf3"] = _mk_note(
+            399, 1007, "闪堂", 620, sp_star=2, pos_eid=204, pos_star=3, pos_sticker="PF"
+        )
+        # 加一张自备 PF 1★ 用于验证原生实战「🌈 最高冲彩」保底卡与跨位 SG 排序
+        n_own_pf1 = _mk_note(401, 1020, "佐久间", 560, sp_star=1, pos_eid=204, pos_star=1, pos_sticker="PF")
+        borrowed["b_sg3"] = _mk_note(
+            499, 1007, "闪堂", 615, sp_star=2, pos_eid=202, pos_star=3, pos_sticker="SG"
+        )
+        pool = {
+            "min_kept_rank": 5,
+            "owned_actors": [1002, 1030, 1020, 1007],
+            "own_notes": {"o_1": n_base_a, "o_2": n_own_pf1},
+            "borrowed_notes": borrowed,
+        }
+        adv_combat_pf = na.recommend_notes_for_character(
+            1002, self.chars, self.rules, self.rel_scores, pool, plan_mode="combat", target_pos="PF"
+        )
+        self.assertEqual(adv_combat_pf["borrow_combos"][0]["note2"]["note_id"], "399")
+        # 校验账本严格加减守恒
+        for cb in adv_combat_pf["borrow_combos"]:
+            d = cb["delta_vs_score_top1"]
+            self.assertIsNotNone(d)
+            self.assertAlmostEqual(
+                d["base_delta"] + d["apt_delta"] + d["attr_delta"] + d["skill_delta"],
+                d["net_delta"],
+                places=1,
+            )
+
+        # 5. 跨位模式（龙宫寺 PF 转打 SG）：解锁概率高的 SG 3★ 稳稳压过 0 本高分卡
+        adv_cross_sg = na.recommend_notes_for_character(
+            1002, self.chars, self.rules, self.rel_scores, pool, plan_mode="combat", target_pos="SG"
+        )
+        self.assertTrue(adv_cross_sg["is_cross_pos"])
+        self.assertEqual(adv_cross_sg["target_pos"], "SG")
+        self.assertEqual(adv_cross_sg["borrow_combos"][0]["note2"]["note_id"], "499")
+        self.assertGreater(adv_cross_sg["borrow_combos"][0]["p_unlock"], 0.55)
+
+        # 6. DashboardEngine.get_planner 接口透传校验
+        res_score = self.engine.get_planner(1002, plan_mode="score")
+        res_combat = self.engine.get_planner(1002, plan_mode="combat", equip_mode="pvp_22")
+        res_cross = self.engine.get_planner(1002, plan_mode="combat", target_pos="SG", equip_mode="pvp_31")
+        self.assertEqual(res_score["plan_mode"], "score")
+        self.assertEqual(res_score["equipments"]["mode"], "score")
+        self.assertEqual(res_combat["plan_mode"], "combat")
+        self.assertEqual(res_combat["equipments"]["mode"], "pvp_22")
+        self.assertFalse(res_combat["is_cross_pos"])
+        self.assertEqual(res_cross["plan_mode"], "combat")
+        self.assertEqual(res_cross["target_pos"], "SG")
+        self.assertTrue(res_cross["is_cross_pos"])
+        self.assertEqual(res_cross["equipments"]["mode"], "pvp_31")
+
+    def test_combat_attr_reweighting_and_note_skill_passive_synergy(self):
+        """验证 #601 skill_group 解析、实战推荐/被动联动属性重加权、零中心白因子倾斜、技能被动协同与双本同名递减。"""
+        # 1. _parse_entries 正确解析 #601 skill_group 为真实技能名、ID 与品质
+        raw_entries = (
+            "{entry_id = 601, entry_star_id = 3, entry_type = 6, entry_value = {skill_group = 210386}}, "
+            "{entry_id = 601, entry_star_id = 2, entry_type = 6, entry_value = {skill_group = 210376}}, "
+            "{entry_id = 10021, entry_star_id = 3, entry_type = 4, entry_value = {}}"
+        )
+        parsed = na._parse_entries(raw_entries, {}, self.chars)
+        sk_map = {x["skill_id"]: x for x in parsed["skill_entries"]}
+        self.assertIn(210386, sk_map)
+        self.assertEqual(sk_map[210386]["name"], "无惧重围")
+        self.assertEqual(sk_map[210386]["rarity"], "金")
+        self.assertEqual(sk_map[210386]["star"], 3)
+        self.assertIn(210376, sk_map)
+        self.assertEqual(sk_map[210376]["name"], "看破擅长")
+        self.assertEqual(sk_map[210376]["star"], 2)
+
+        def _mk(nid, aid, name, score, cap, stat, skill_entries=None, white_stars=None, sp_star=2, pl="log_gt"):
+            se = [{"entry_id": 314, "name": "经理的超能力", "star": sp_star, "type": 103}]
+            for eid, st in (white_stars or []):
+                se.append({"entry_id": eid, "name": f"白{eid}", "star": st, "type": 4})
+            return {
+                "note_id": str(nid),
+                "actor_id": aid,
+                "actor_name": name,
+                "rank": 7,
+                "score": score,
+                "precision_layer": pl,
+                "harmony_targets": {},
+                "cap_bonuses": cap,
+                "stat_bonuses": stat,
+                "special_entries": se if pl == "log_gt" else [],
+                "skill_entries": list(skill_entries or []),
+            }
+
+        # 2. 角色被动联动属性提取（1005 亚理纱 rec=[体能,弹跳]，专属被动猛攻的心得受「意识」影响）
+        prof_arisa = na.get_char_combat_attr_profile(1005)
+        self.assertIn(106, prof_arisa["extra_passive_ids"])
+        self.assertGreaterEqual(prof_arisa["weights"][106], 0.80)
+        self.assertIn("后期", prof_arisa["passive_triggers"])
+
+        n_arisa_aware = _mk(1, 1020, "佐久间", 620, cap={"106": 160}, stat={"106": 80})
+        n_arisa_dump = _mk(2, 1020, "佐久间", 620, cap={"101": 160}, stat={"101": 80})
+        ca_aware = na.calc_note_combat_attr_bonus(n_arisa_aware, prof_arisa)
+        ca_dump = na.calc_note_combat_attr_bonus(n_arisa_dump, prof_arisa)
+        self.assertGreater(ca_aware["eval_bonus"], ca_dump["eval_bonus"] + 45.0)
+        self.assertTrue(any("被动联动·意识" in t for t in ca_aware["tags"]))
+
+        # 3. 白因子零均值倾斜：均匀白因子与正面无白因子均为 0.0，主练集中为正、废属性集中为负
+        uniform_w = [(10021, 2), (10024, 2), (10027, 2), (10030, 2), (10033, 2), (10036, 2)]
+        rec_w = [(10021, 3), (10024, 1), (10027, 1), (10030, 1), (10033, 1), (10036, 3)]
+        dump_w = [(10021, 1), (10024, 3), (10027, 3), (10030, 3), (10033, 3), (10036, 1)]
+        prof_ryu = na.get_char_combat_attr_profile(1002)  # 龙宫寺 rec=[投射101, 意识106]
+        t_uni = na.calc_note_combat_attr_bonus(_mk(3, 1030, "真崎", 600, {}, {}, white_stars=uniform_w), prof_ryu)["white_tilt"]
+        t_front = na.calc_note_combat_attr_bonus(_mk(4, 1030, "真崎", 600, {}, {}, pl="visual_front"), prof_ryu)["white_tilt"]
+        t_rec = na.calc_note_combat_attr_bonus(_mk(5, 1030, "真崎", 600, {}, {}, white_stars=rec_w), prof_ryu)["white_tilt"]
+        t_dump = na.calc_note_combat_attr_bonus(_mk(6, 1030, "真崎", 600, {}, {}, white_stars=dump_w), prof_ryu)["white_tilt"]
+        self.assertAlmostEqual(t_uni, 0.0, places=3)
+        self.assertAlmostEqual(t_front, 0.0, places=3)
+        self.assertGreater(t_rec, 5.0)
+        self.assertLess(t_dump, -5.0)
+
+        # 4. 评分模式零漂移 vs 实战模式推荐属性 + 技能被动协同反超
+        n_mzk_base = _mk(10, 1030, "真崎", 640, cap={"101": 160}, stat={"106": 80})
+        n_sd_rec_sk = _mk(
+            11, 1007, "闪堂", 630, cap={"101": 160}, stat={"106": 80},
+            skill_entries=[{"skill_id": 210389, "name": "渐入佳境", "rarity": "金", "star": 2, "type": 6}],
+        )
+        n_sd_dump_badsk = _mk(
+            12, 1007, "闪堂", 630, cap={"103": 160}, stat={"103": 80},
+            skill_entries=[{"skill_id": 210286, "name": "速度优势", "rarity": "白", "star": 3, "type": 6}],
+        )
+        ev_s_a = na.evaluate_compatibility(1002, n_mzk_base, n_sd_rec_sk, self.rel_scores, self.rules, [101, 106], plan_mode="score", native_pos="PF")
+        ev_s_b = na.evaluate_compatibility(1002, n_mzk_base, n_sd_dump_badsk, self.rel_scores, self.rules, [101, 106], plan_mode="score", native_pos="PF")
+        self.assertEqual(ev_s_a["combat_attr_bonus"], 0.0)
+        self.assertEqual(ev_s_a["skill_eval_bonus"], 0.0)
+        self.assertEqual(ev_s_b["combat_attr_bonus"], 0.0)
+        self.assertEqual(ev_s_b["skill_eval_bonus"], 0.0)
+
+        ev_c_a = na.evaluate_compatibility(1002, n_mzk_base, n_sd_rec_sk, self.rel_scores, self.rules, [101, 106], plan_mode="combat", native_pos="PF")
+        ev_c_b = na.evaluate_compatibility(1002, n_mzk_base, n_sd_dump_badsk, self.rel_scores, self.rules, [101, 106], plan_mode="combat", native_pos="PF")
+        self.assertGreater(ev_c_a["combat_attr_bonus"], ev_c_b["combat_attr_bonus"] + 50.0)
+        self.assertGreater(ev_c_a["skill_eval_bonus"], 20.0)
+        self.assertLess(ev_c_b["skill_eval_bonus"], 0.0)
+        self.assertGreater(ev_c_a["eval_score"], ev_c_b["eval_score"] + 80.0)
+
+        # 5. 双本同名 #601 技能（无惧重围 + 无惧重围）边际递减守卫（次本 0.20×）
+        n_sk_dup1 = _mk(20, 1030, "真崎", 630, cap={"105": 150}, stat={"102": 70}, skill_entries=[{"skill_id": 210386, "name": "无惧重围", "rarity": "金", "star": 2, "type": 6}])
+        n_sk_dup2 = _mk(21, 1013, "百目鬼", 630, cap={"105": 150}, stat={"102": 70}, skill_entries=[{"skill_id": 210386, "name": "无惧重围", "rarity": "金", "star": 2, "type": 6}])
+        n_sk_none = _mk(22, 1013, "百目鬼", 630, cap={"105": 150}, stat={"102": 70}, pl="visual_front")
+        ev_dup = na.evaluate_compatibility(1007, n_sk_dup1, n_sk_dup2, self.rel_scores, self.rules, [102, 105], plan_mode="combat", native_pos="SG")
+        ev_one = na.evaluate_compatibility(1007, n_sk_dup1, n_sk_none, self.rel_scores, self.rules, [102, 105], plan_mode="combat", native_pos="SG")
+        self.assertTrue(ev_dup["skill_duplicate"])
+        self.assertFalse(ev_one["skill_duplicate"])
+        self.assertGreater(ev_dup["skill_eval_bonus"], ev_one["skill_eval_bonus"])
+        self.assertAlmostEqual(ev_dup["skill_eval_bonus"], round(ev_one["skill_eval_bonus"] * 1.2, 1), delta=0.2)
+
+        # 6. 角色专属被动协同（真崎 + 看破擅长；亚理纱 + 终局磐石；希雅 + 远投擅长严禁误发协同）
+        sk_mzk = na.evaluate_note_skill_synergy(
+            _mk(30, 1018, "毒岛", 600, {}, {}, skill_entries=[{"skill_id": 210376, "name": "看破擅长", "star": 3, "type": 6}]),
+            1030, na.get_char_combat_attr_profile(1030),
+        )
+        self.assertTrue(sk_mzk["passive_synergy"])
+        self.assertGreater(sk_mzk["eval_bonus"], 10.0)
+
+        sk_xiya_bad = na.evaluate_note_skill_synergy(
+            _mk(31, 1001, "澪奈", 600, {}, {}, skill_entries=[{"skill_id": 210296, "name": "远投擅长", "star": 3, "type": 6}]),
+            1046, na.get_char_combat_attr_profile(1046),
+        )
+        self.assertFalse(sk_xiya_bad["passive_synergy"])
+        self.assertLess(sk_xiya_bad["eval_bonus"], -10.0)
+
+        # 7. DashboardEngine.get_planner 实战透传新增字段且账本守恒（使用隔离合成笔记池，兼容无本地 data/note_pool.json 的公开仓 CI）
+        import json
+        import tempfile
+        from unittest.mock import patch
+
+        synthetic_pool = {
+            "own_notes": {n_sk_dup1["note_id"]: n_sk_dup1},
+            "borrowed_notes": {
+                n_sk_dup2["note_id"]: n_sk_dup2,
+                n_sk_none["note_id"]: n_sk_none,
+            },
+        }
+        with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8", delete=False) as tf:
+            json.dump(synthetic_pool, tf, ensure_ascii=False)
+            tmp_pool_path = tf.name
+        try:
+            with patch.object(ds, "NOTE_POOL_FILE", tmp_pool_path):
+                res_combat = self.engine.get_planner(1005, plan_mode="combat", equip_mode="pvp_22")
+        finally:
+            try:
+                os.remove(tmp_pool_path)
+            except OSError:
+                pass
+        combos = res_combat["notes"]["borrow_combos"]
+        self.assertTrue(combos)
+        c0 = combos[0]
+        self.assertIn("combat_attr_bonus", c0)
+        self.assertIn("skill_eval_bonus", c0)
+        self.assertIn("skill_primary", c0["note1"])
+        d0 = c0["delta_vs_score_top1"]
+        self.assertIsNotNone(d0)
+        self.assertAlmostEqual(d0["base_delta"] + d0["apt_delta"] + d0["attr_delta"] + d0["skill_delta"], d0["net_delta"], places=1)
+
 
 if __name__ == "__main__":
     unittest.main()

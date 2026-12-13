@@ -587,5 +587,152 @@ class TestUpdaterEndToEnd(unittest.TestCase):
         self.assertEqual(missing_subs_spec, set(), f"以下 PIL/tkinter 子模块未在 lqsncoach.spec hiddenimports 声明: {missing_subs_spec}")
 
 
+class TestResilientHttpsOpen(unittest.TestCase):
+    def test_ipv4_first_ordering_rotation_and_last_attempt_ipv6_fallback(self):
+        import socket
+        import platform_compat as pc
+
+        raw = [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:4700::1", 443, 0, 0)),
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:4700::2", 443, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("104.21.6.205", 443)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("172.67.135.66", 443)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("104.21.6.205", 443)),  # 重复去重
+        ]
+        # 第 0 次尝试：仅 IPv4，跳过高丢包 IPv6
+        a0 = pc._select_ordered_addrinfos(raw, attempt_index=0, prefer_ipv4=True, include_ipv6=False)
+        self.assertEqual([x[4][0] for x in a0], ["104.21.6.205", "172.67.135.66"])
+
+        # 第 1 次尝试（末次兜底）：IPv4 轮换优先次节点，尾部最多附 1 个 IPv6
+        a1 = pc._select_ordered_addrinfos(raw, attempt_index=1, prefer_ipv4=True, include_ipv6=True)
+        self.assertEqual([x[4][0] for x in a1], ["172.67.135.66", "104.21.6.205", "2606:4700::1"])
+
+        # 纯 IPv6 环境下正常保留 IPv6
+        only_v6 = [x for x in raw if x[0] == socket.AF_INET6]
+        av6 = pc._select_ordered_addrinfos(only_v6, attempt_index=0, prefer_ipv4=True, include_ipv6=False)
+        self.assertEqual([x[4][0] for x in av6], ["2606:4700::1", "2606:4700::2"])
+
+    def test_retries_pre_send_error_but_never_retries_post_read_timeout(self):
+        import urllib.error
+        import urllib.request
+        from unittest.mock import MagicMock, patch
+        import platform_compat as pc
+
+        req = urllib.request.Request("https://api.614614614.xyz/api/feedback", data=b"{}", method="POST")
+
+        # 1) 发包前建连/TLS 握手失败：即便 retry_on_read_timeout=False 也必须自动重试成功
+        calls = {"n": 0}
+        fake_resp = MagicMock()
+
+        def _opener_pre_send(*_args, **_kwargs):
+            m = MagicMock()
+
+            def _open(_req, timeout=None):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise urllib.error.URLError(pc._PreSendConnectError("tls handshake timeout"))
+                return fake_resp
+
+            m.open.side_effect = _open
+            return m
+
+        with (
+            patch.object(pc, "_has_active_proxy_for_url", return_value=False),
+            patch.object(pc.urllib.request, "build_opener", side_effect=_opener_pre_send),
+            patch.object(pc.time, "sleep", return_value=None),
+        ):
+            res = pc.open_url_resilient(req, timeout=15.0, max_attempts=2, retry_on_read_timeout=False)
+            self.assertIs(res, fake_resp)
+            self.assertEqual(calls["n"], 2)
+
+        # 2) 发包后读取超时：非幂等 POST (retry_on_read_timeout=False) 严禁重发，防重复建 Issue
+        calls_post = {"n": 0}
+
+        def _opener_read_to(*_args, **_kwargs):
+            m = MagicMock()
+
+            def _open(_req, timeout=None):
+                calls_post["n"] += 1
+                raise TimeoutError("The read operation timed out")
+
+            m.open.side_effect = _open
+            return m
+
+        with (
+            patch.object(pc, "_has_active_proxy_for_url", return_value=False),
+            patch.object(pc.urllib.request, "build_opener", side_effect=_opener_read_to),
+            patch.object(pc.time, "sleep", return_value=None),
+        ):
+            with self.assertRaises(TimeoutError):
+                pc.open_url_resilient(req, timeout=15.0, max_attempts=3, retry_on_read_timeout=False)
+            self.assertEqual(calls_post["n"], 1)
+
+        # 3) 幂等 GET (retry_on_read_timeout=True) 遇读超时正常自动重试至成功
+        calls_get = {"n": 0}
+
+        def _opener_get_retry(*_args, **_kwargs):
+            m = MagicMock()
+
+            def _open(_req, timeout=None):
+                calls_get["n"] += 1
+                if calls_get["n"] == 1:
+                    raise TimeoutError("The read operation timed out")
+                return fake_resp
+
+            m.open.side_effect = _open
+            return m
+
+        get_req = urllib.request.Request("https://api.614614614.xyz/manifest.json", method="GET")
+        with (
+            patch.object(pc, "_has_active_proxy_for_url", return_value=False),
+            patch.object(pc.urllib.request, "build_opener", side_effect=_opener_get_retry),
+            patch.object(pc.time, "sleep", return_value=None),
+        ):
+            res = pc.open_url_resilient(get_req, timeout=10.0, max_attempts=2, retry_on_read_timeout=True)
+            self.assertIs(res, fake_resp)
+            self.assertEqual(calls_get["n"], 2)
+
+        # 4) fetch_url_resilient：覆盖 read() 阶段超时自动重试 + 自动 gzip 解压
+        import zlib
+
+        gz_body = zlib.compress(b'{"ok":true}', level=6, wbits=16 + zlib.MAX_WBITS)
+        calls_fetch = {"n": 0}
+
+        def _opener_fetch(*_args, **_kwargs):
+            m = MagicMock()
+
+            def _open(_req, timeout=None):
+                calls_fetch["n"] += 1
+                cm = MagicMock()
+                resp = MagicMock()
+                resp.status = 200
+                resp.headers = {"Content-Encoding": "gzip"}
+                if calls_fetch["n"] == 1:
+                    resp.read.side_effect = TimeoutError("body read timed out")
+                else:
+                    resp.read.return_value = gz_body
+                cm.__enter__.return_value = resp
+                cm.__exit__.return_value = False
+                return cm
+
+            m.open.side_effect = _open
+            return m
+
+        with (
+            patch.object(pc, "_has_active_proxy_for_url", return_value=False),
+            patch.object(pc.urllib.request, "build_opener", side_effect=_opener_fetch),
+            patch.object(pc.time, "sleep", return_value=None),
+        ):
+            st, _hdrs, raw = pc.fetch_url_resilient(
+                urllib.request.Request("https://api.614614614.xyz/manifest.json", method="GET"),
+                timeout=10.0,
+                max_attempts=3,
+                retry_on_read_timeout=True,
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(raw, b'{"ok":true}')
+            self.assertEqual(calls_fetch["n"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()

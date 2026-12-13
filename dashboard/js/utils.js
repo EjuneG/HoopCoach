@@ -283,8 +283,13 @@ export function renderMarkdown(mdText) {
 }
 
 /* ---------- 轻量级滑动胶囊指示器（主导航 / 分段开关 / 模式 Tab 共享） ---------- */
-export function syncSlidingPill(container, activeSelector = ".active", { immediate = false } = {}) {
+export function prefersReducedMotion() {
+  return Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+}
+
+export function syncSlidingPill(container, activeSelector = ".active", opts = {}) {
   if (!container) return;
+  const immediate = typeof opts === "boolean" ? opts : Boolean(opts && opts.immediate);
   const activeEl = container.querySelector(activeSelector);
   let pill = container.querySelector(":scope > .slide-indicator");
   if (!activeEl || !container.offsetWidth || !activeEl.offsetWidth) {
@@ -299,7 +304,7 @@ export function syncSlidingPill(container, activeSelector = ".active", { immedia
     pill.setAttribute("aria-hidden", "true");
     container.insertBefore(pill, container.firstChild);
   }
-  const skipAnim = immediate || firstMount;
+  const skipAnim = immediate || firstMount || prefersReducedMotion();
   if (skipAnim) pill.classList.add("no-anim");
   const x = activeEl.offsetLeft;
   const y = activeEl.offsetTop;
@@ -319,6 +324,8 @@ export function syncSlidingPill(container, activeSelector = ".active", { immedia
 export function syncAllSliders(immediate = false) {
   document.querySelectorAll(".main-nav, .seg, .compat-mode-tabs").forEach((el) => {
     if (!el.offsetWidth) return;
+    const closedReveal = el.closest(".hc-reveal-inline:not(.is-open), .hc-collapse:not(.is-open)");
+    if (closedReveal) return;
     syncSlidingPill(el, ".active", { immediate });
   });
 }
@@ -330,4 +337,107 @@ export function triggerTempClass(el, cls, durationMs = 300) {
   el.classList.add(cls);
   clearTimeout(el._hcTempTimer);
   el._hcTempTimer = setTimeout(() => el.classList.remove(cls), durationMs);
+}
+
+/* ---------- 全站统一内容切换过渡原语（柔光预载 / 高度稳态换帧 / 行内与纵向平滑展开） ---------- */
+export function hasSubstantialContent(el) {
+  if (!el) return false;
+  if (!el.children.length) return false;
+  if (el.children.length === 1 && el.firstElementChild.classList.contains("empty-state")) {
+    return false;
+  }
+  return el.getBoundingClientRect().height > 48;
+}
+
+export function setSoftLoading(el, loading) {
+  if (!el) return;
+  el.classList.toggle("hc-soft-loading", Boolean(loading));
+  if (loading) {
+    el.setAttribute("aria-busy", "true");
+  } else {
+    el.removeAttribute("aria-busy");
+  }
+}
+
+function _cancelHeightTransition(el) {
+  if (!el) return;
+  if (el._hcHeightTimer) {
+    clearTimeout(el._hcHeightTimer);
+    el._hcHeightTimer = null;
+  }
+  if (el._hcHeightEndHandler) {
+    el.removeEventListener("transitionend", el._hcHeightEndHandler);
+    el._hcHeightEndHandler = null;
+  }
+  el.classList.remove("hc-height-transition");
+  el.style.height = "";
+  el.style.overflow = "";
+}
+
+export function swapContentSmoothly(el, renderFn, { animateHeight = true, fade = true, immediate = false } = {}) {
+  if (!el || typeof renderFn !== "function") return;
+  const skipAnim = immediate || prefersReducedMotion() || el.offsetParent === null;
+  const fromH = !skipAnim && animateHeight ? Math.round(el.getBoundingClientRect().height) : 0;
+
+  _cancelHeightTransition(el);
+  setSoftLoading(el, false);
+  renderFn();
+
+  if (skipAnim) return;
+
+  if (animateHeight && fromH > 2) {
+    const toH = Math.round(el.getBoundingClientRect().height);
+    if (toH > 2 && Math.abs(toH - fromH) > 4) {
+      el.style.height = `${fromH}px`;
+      el.style.overflow = "hidden";
+      void el.offsetHeight;
+      el.classList.add("hc-height-transition");
+      el.style.height = `${toH}px`;
+      const cleanup = () => _cancelHeightTransition(el);
+      el._hcHeightEndHandler = (ev) => {
+        if (ev.target === el && ev.propertyName === "height") cleanup();
+      };
+      el.addEventListener("transitionend", el._hcHeightEndHandler);
+      el._hcHeightTimer = setTimeout(cleanup, 260);
+    }
+  }
+
+  if (fade) {
+    triggerTempClass(el, "hc-swap-in", 210);
+  }
+}
+
+export function setInlineReveal(wrapEl, open, { immediate = false, onOpen = null } = {}) {
+  if (!wrapEl) return;
+  const want = Boolean(open);
+  const skip = immediate || prefersReducedMotion();
+  if (skip) wrapEl.classList.add("no-anim");
+  wrapEl.classList.toggle("is-open", want);
+  wrapEl.setAttribute("aria-hidden", want ? "false" : "true");
+  try {
+    wrapEl.inert = !want;
+  } catch (_) {}
+  if (skip) {
+    void wrapEl.offsetWidth;
+    wrapEl.classList.remove("no-anim");
+  }
+  if (want && typeof onOpen === "function") {
+    requestAnimationFrame(() => onOpen(wrapEl));
+  }
+}
+
+export function setVerticalCollapse(wrapEl, open, { immediate = false } = {}) {
+  if (!wrapEl) return;
+  const want = Boolean(open);
+  const skip = immediate || prefersReducedMotion();
+  if (skip) wrapEl.classList.add("no-anim");
+  wrapEl.classList.toggle("is-open", want);
+  wrapEl.setAttribute("aria-hidden", want ? "false" : "true");
+  try {
+    wrapEl.inert = !want;
+  } catch (_) {}
+  if (skip) {
+    void wrapEl.offsetHeight;
+    wrapEl.classList.remove("no-anim");
+  }
 }

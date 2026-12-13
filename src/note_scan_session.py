@@ -313,6 +313,7 @@ class BucketState:
         self.last_scroll_dy: float = 0.0
         self.last_scroll_ncc: float = 0.0
         self.unmatched_slots_total: int = 0
+        self.unmatched_reasons: dict[str, int] = {}
         self.stranger_keys_skipped: set[str] = set()
         self.co_seen_pairs: set[frozenset[str]] = set()
 
@@ -350,6 +351,7 @@ class BucketState:
         self.last_scroll_dy = 0.0
         self.last_scroll_ncc = 0.0
         self.unmatched_slots_total = 0
+        self.unmatched_reasons.clear()
         self.stranger_keys_skipped.clear()
         self.co_seen_pairs.clear()
 
@@ -512,12 +514,18 @@ class NoteVisualScanSession:
                         if real_name and not is_nickname_fingerprint(real_name):
                             self._apply_async_ocr_result(bucket, old_key, fp, real_name, str(nick_res.get("raw_text") or ""))
                 elif kind == "stats":
-                    _, bucket, old_key, fp, aid, score, stat_crops = item
-                    row1_c, row2_c, sticker_c = stat_crops
+                    _, bucket, old_key, fp, aid, score, stat_crops = item[:7]
+                    card_rank = int(item[7]) if len(item) >= 8 else 7
+                    row1_c = stat_crops[0] if len(stat_crops) > 0 else None
+                    row2_c = stat_crops[1] if len(stat_crops) > 1 else None
+                    sticker_c = stat_crops[2] if len(stat_crops) > 2 else None
+                    scenario_c = stat_crops[3] if len(stat_crops) > 3 else None
                     st_res = _resolve_hook("read_real_card_front_stats", read_real_card_front_stats)(
                         row1_c,
                         row2_c,
                         sticker_crop=sticker_c,
+                        scenario_crop=scenario_c,
+                        rank=card_rank,
                         ocr_engine=self.ocr_engine,
                     )
                     if (
@@ -574,7 +582,9 @@ class NoteVisualScanSession:
                     should_put_stats = True
             if should_put_stats:
                 try:
-                    self._ocr_queue.put_nowait(("stats", bucket, card_key, fp, aid, sc, stat_crops))
+                    self._ocr_queue.put_nowait(
+                        ("stats", bucket, card_key, fp, aid, sc, stat_crops, int(card.get("rank") or 7))
+                    )
                 except queue.Full:
                     pass
 
@@ -1345,6 +1355,11 @@ class NoteVisualScanSession:
                 changed = True
 
             bstate.unmatched_slots_total += int(res.get("unmatched_slots") or 0)
+            frame_unmatched_reasons = res.get("unmatched_reasons")
+            if isinstance(frame_unmatched_reasons, dict):
+                for rk, rv in frame_unmatched_reasons.items():
+                    if int(rv or 0) > 0:
+                        bstate.unmatched_reasons[str(rk)] = bstate.unmatched_reasons.get(str(rk), 0) + int(rv)
 
             cards = self._canonicalize_borrow_cards(bstate, res.get("cards") or [])
             # 区分「目标高阶卡（彩+红，或新手首屏金）」与「纯边界低阶卡（<=5阶）」：
@@ -1756,6 +1771,7 @@ class NoteVisualScanSession:
                     "mixed_order_detected": bs.mixed_order_detected,
                     "order_warning": bs.order_warning,
                     "unmatched_slots": bs.unmatched_slots_total,
+                    "unmatched_reasons": dict(bs.unmatched_reasons),
                     "stranger_skipped_count": len(bs.stranger_keys_skipped),
                     "committed": bs.committed,
                 }
@@ -2002,8 +2018,8 @@ class RainbowNoteAutoCaptureController:
         *,
         owner: str = "auto_capture",
         min_confirm_frames: int = 2,
-        window_timeout_sec: float = 8.0,
-        poll_interval_sec: float = 0.32,
+        window_timeout_sec: float = 12.0,
+        poll_interval_sec: float = 0.18,
         detail_window_sec: float = 60.0,
         pool_file: Optional[str] = None,
         avatar_matcher: Optional[CharacterAvatarMatcher] = None,
@@ -2034,8 +2050,10 @@ class RainbowNoteAutoCaptureController:
         self._closing = False
         self._active_views: set[str] = set()
         self._pending_settlement_breakdown = False
+        self._settlement_pending_resume = False
         self._recent_rainbow_ts: float = 0.0
         self._recent_rainbow_pairs: set[tuple[int, int]] = set()
+        self._recent_own_produce_ts: float = 0.0
 
         # 当前抓帧窗口运行态
         self._mode: str = ""  # "" | "settlement" | "trans_result" | "detail_enrich"
@@ -2049,14 +2067,20 @@ class RainbowNoteAutoCaptureController:
     def _reset_frame_tracker(self) -> None:
         self._streaks: dict[tuple[int, int, int], int] = {}
         self._best_cards: dict[tuple[int, int, int], dict] = {}
+        self._detail_streaks: dict[tuple[int, int, int], int] = {}
         self._committed_pairs: set[tuple[int, int]] = set()
         self._valid_frame_streak: int = 0
         self._settlement_clean_done: bool = False
         self._detail_committed: bool = False
 
-    def is_occluded(self) -> bool:
+    def is_occluded(self, mode: Optional[str] = None) -> bool:
         with self._lock:
-            return any(v in _AUTO_CAPTURE_OCCLUDING_VIEWS for v in self._active_views)
+            if any(v in _AUTO_CAPTURE_OCCLUDING_VIEWS for v in self._active_views):
+                return True
+            eff_mode = str(mode or self._mode or "").strip()
+            if eff_mode in ("settlement", "trans_result") and "train_note_detail_view" in self._active_views:
+                return True
+            return False
 
     def is_running(self) -> bool:
         with self._lock:
@@ -2130,28 +2154,39 @@ class RainbowNoteAutoCaptureController:
                 ek = str(ev.get("kind") or "")
                 en = str(ev.get("name") or "")
 
-                if ek == "note_rpc" and en == "note.cs_batch_note_trans_finalactors":
-                    # 仅当处于结算底页或结算分解弹窗打开时记为结算分解待抓
-                    if (
-                        "edu_end_note_breakdown_view" in self._active_views
-                        or any(v in self._active_views for v in _AUTO_CAPTURE_SETTLEMENT_VIEWS)
-                    ):
-                        self._pending_settlement_breakdown = True
-                        actions.append("arm_settlement")
+                if ek == "note_rpc" and en in (
+                    "note.cs_batch_note_trans_finalactors",
+                    "note.cs_compound_note",
+                    "note.cs_batch_compound_note",
+                ):
+                    self._recent_own_produce_ts = time.time()
+                    if en == "note.cs_batch_note_trans_finalactors":
+                        # 仅当处于结算底页或结算分解弹窗打开时记为结算分解待抓
+                        if (
+                            "edu_end_note_breakdown_view" in self._active_views
+                            or any(v in self._active_views for v in _AUTO_CAPTURE_SETTLEMENT_VIEWS)
+                        ):
+                            self._pending_settlement_breakdown = True
+                            actions.append("arm_settlement")
 
                 elif ek == "view_open":
                     self._active_views.add(en)
                     if en == "train_note_trans_result_view":
+                        self._recent_own_produce_ts = time.time()
                         self._start_window_locked("trans_result")
                         actions.append("start:trans_result")
                     elif en == "train_note_detail_view":
                         if self._can_trigger_detail_enrich_locked():
+                            if self._mode == "settlement" and not self._settlement_clean_done:
+                                self._settlement_pending_resume = True
                             self._start_window_locked("detail_enrich")
                             actions.append("start:detail_enrich")
                     elif en in _AUTO_CAPTURE_FORBIDDEN_DETAIL_VIEWS:
-                        # 一旦切入开局选卡页或好友页，立即清空刚出彩的详情补全资格防借卡串库
+                        # 一旦切入开局选卡页或好友页，立即清空刚出彩/刚产出的详情补全资格防借卡串库
                         self._recent_rainbow_pairs.clear()
                         self._recent_rainbow_ts = 0.0
+                        self._recent_own_produce_ts = 0.0
+                        self._settlement_pending_resume = False
                         if self._mode == "detail_enrich":
                             self._stop_window_locked()
                             actions.append("stop:detail_enrich")
@@ -2163,6 +2198,8 @@ class RainbowNoteAutoCaptureController:
                             v in self._active_views for v in _AUTO_CAPTURE_SETTLEMENT_VIEWS
                         ):
                             self._pending_settlement_breakdown = False
+                            self._settlement_pending_resume = False
+                            self._recent_own_produce_ts = time.time()
                             self._start_window_locked("settlement")
                             actions.append("start:settlement")
                     elif en == "train_note_trans_result_view":
@@ -2171,6 +2208,7 @@ class RainbowNoteAutoCaptureController:
                             actions.append("stop:trans_result")
                     elif en in _AUTO_CAPTURE_SETTLEMENT_VIEWS:
                         self._pending_settlement_breakdown = False
+                        self._settlement_pending_resume = False
                         if self._mode == "settlement":
                             self._stop_window_locked()
                             actions.append("stop:settlement")
@@ -2178,18 +2216,46 @@ class RainbowNoteAutoCaptureController:
                         if self._mode == "detail_enrich":
                             self._stop_window_locked()
                             actions.append("stop:detail_enrich")
+                        if (
+                            self._settlement_pending_resume
+                            and not self._settlement_clean_done
+                            and any(v in self._active_views for v in _AUTO_CAPTURE_SETTLEMENT_VIEWS)
+                        ):
+                            self._settlement_pending_resume = False
+                            self._start_window_locked("settlement")
+                            actions.append("resume:settlement")
         return actions
 
-    def _can_trigger_detail_enrich_locked(self) -> bool:
+    def _can_direct_upsert_detail_locked(self, now_ts: Optional[float] = None) -> bool:
+        """
+        仅在刚发生自有分解/合成、绝对未进入开局选卡/好友页、且位于自有产出/自有笔记库白名单视图内时，
+        允许玩家秒点 `train_note_detail_view` 直接收录并补全 7 阶彩笔记（含完整背面词条）。
+        """
         if any(v in self._active_views for v in _AUTO_CAPTURE_FORBIDDEN_DETAIL_VIEWS):
             return False
-        if not self._recent_rainbow_pairs:
+        if self._recent_own_produce_ts <= 0.0:
             return False
         if any(v in self._active_views for v in _AUTO_CAPTURE_SETTLEMENT_VIEWS):
             return True
         if "train_note_trans_result_view" in self._active_views:
             return True
-        return (time.time() - self._recent_rainbow_ts) <= self.detail_window_sec
+        t_now = time.time() if now_ts is None else float(now_ts)
+        if "train_note_main_view_v2" in self._active_views and (t_now - self._recent_own_produce_ts) <= self.detail_window_sec:
+            return True
+        return False
+
+    def _can_trigger_detail_enrich_locked(self) -> bool:
+        if any(v in self._active_views for v in _AUTO_CAPTURE_FORBIDDEN_DETAIL_VIEWS):
+            return False
+        now_ts = time.time()
+        if self._recent_rainbow_pairs:
+            if any(v in self._active_views for v in _AUTO_CAPTURE_SETTLEMENT_VIEWS):
+                return True
+            if "train_note_trans_result_view" in self._active_views:
+                return True
+            if (now_ts - self._recent_rainbow_ts) <= self.detail_window_sec:
+                return True
+        return self._can_direct_upsert_detail_locked(now_ts)
 
     def _stop_window_locked(self) -> None:
         self._stop_ev.set()
@@ -2294,7 +2360,7 @@ class RainbowNoteAutoCaptureController:
         eff_mode = str(mode or self._mode or "").strip()
         if not eff_mode or frame is None:
             return {"ok": False, "skipped": True, "done": False}
-        if self.is_occluded():
+        if self.is_occluded(eff_mode):
             return {"ok": False, "occluded": True, "done": False}
 
         am = self._avatar_matcher or _resolve_hook("get_default_avatar_matcher", get_default_avatar_matcher)()
@@ -2312,6 +2378,7 @@ class RainbowNoteAutoCaptureController:
 
         if not res.get("valid"):
             self._streaks.clear()
+            self._detail_streaks.clear()
             self._valid_frame_streak = 0
             return {"ok": True, "valid": False, "done": False}
 
@@ -2320,25 +2387,95 @@ class RainbowNoteAutoCaptureController:
         if eff_mode == "detail_enrich":
             det = res.get("detail_note")
             if not isinstance(det, dict):
+                self._detail_streaks.clear()
                 return {"ok": True, "valid": False, "done": False}
-            pair = (int(det.get("actor_id") or 0), int(det.get("score") or 0))
-            if int(det.get("rank") or 0) < 7 or pair[1] < 420:
+            aid = int(det.get("actor_id") or 0)
+            sc = int(det.get("score") or 0)
+            rk = int(det.get("rank") or 0)
+            pair = (aid, sc)
+            if aid <= 0 or rk < 7 or sc < 420:
+                self._detail_streaks.clear()
                 return {"ok": True, "valid": True, "ignored_low_rank": True, "done": True}
             with self._lock:
                 allowed_pairs = set(self._recent_rainbow_pairs)
-            if allowed_pairs and pair not in allowed_pairs:
+                can_direct_upsert = self._can_direct_upsert_detail_locked()
+                in_settlement = any(v in self._active_views for v in _AUTO_CAPTURE_SETTLEMENT_VIEWS)
+            if pair in allowed_pairs:
+                # 刚由结果页确认过同 (actor_id, score) 彩卡：首帧即原地补全词条
+                clean_det = clean_card_for_store(det)
+                up_res = note_advisor.upsert_visual_own_notes(
+                    [],
+                    detail_updates=[clean_det],
+                    only_rank_min=7,
+                    pool_file=self.pool_file,
+                )
+                applied = int(up_res.get("detail_applied") or 0) > 0
+                toast_msg = ""
+                if applied:
+                    self._detail_committed = True
+                    toast_msg = self._publish_toast([det], is_detail_enrich=True)
+                    if callable(self._on_captured):
+                        try:
+                            self._on_captured({
+                                "mode": eff_mode,
+                                "cards": [det],
+                                "upsert": up_res,
+                                "message": toast_msg,
+                                "is_detail_enrich": True,
+                            })
+                        except Exception:
+                            pass
+                return {
+                    "ok": True,
+                    "valid": True,
+                    "detail_applied": applied,
+                    "upsert": up_res,
+                    "message": toast_msg,
+                    "done": applied,
+                }
+
+            if not can_direct_upsert:
                 return {"ok": True, "valid": True, "pair_not_recent": True, "done": False}
+
+            # 玩家在分解/合成出彩后抢先点开了详情弹窗（结果页尚未完成 2 帧确认）：
+            # 同样执行连续 >= min_confirm_frames 帧防抖确认后直接收录 + 写入完整背面词条
+            dk = (aid, sc, rk)
+            self._detail_streaks = {dk: self._detail_streaks.get(dk, 0) + 1}
+            if self._detail_streaks[dk] < self.min_confirm_frames:
+                return {
+                    "ok": True,
+                    "valid": True,
+                    "detail_applied": False,
+                    "direct_upsert_pending": True,
+                    "done": False,
+                }
+
+            clean_det = clean_card_for_store(det)
             up_res = note_advisor.upsert_visual_own_notes(
-                [],
-                detail_updates=[clean_card_for_store(det)],
+                [clean_det],
+                detail_updates=[clean_det],
                 only_rank_min=7,
+                mark_settlement_clean=in_settlement,
                 pool_file=self.pool_file,
             )
-            applied = int(up_res.get("detail_applied") or 0) > 0
+            added_ids = list(up_res.get("added") or [])
+            updated_ids = list(up_res.get("updated") or [])
+            applied = bool(up_res.get("ok")) and (
+                bool(added_ids) or bool(updated_ids) or int(up_res.get("detail_applied") or 0) > 0
+            )
             toast_msg = ""
             if applied:
+                now_ts = time.time()
                 self._detail_committed = True
-                toast_msg = self._publish_toast([det], is_detail_enrich=True)
+                self._committed_pairs.add(pair)
+                with self._lock:
+                    self._recent_rainbow_pairs.add(pair)
+                    self._recent_rainbow_ts = now_ts
+                    if in_settlement:
+                        self._settlement_clean_done = True
+                        self._settlement_pending_resume = False
+                is_enrich_only = not bool(added_ids)
+                toast_msg = self._publish_toast([det], is_detail_enrich=is_enrich_only)
                 if callable(self._on_captured):
                     try:
                         self._on_captured({
@@ -2346,7 +2483,7 @@ class RainbowNoteAutoCaptureController:
                             "cards": [det],
                             "upsert": up_res,
                             "message": toast_msg,
-                            "is_detail_enrich": True,
+                            "is_detail_enrich": is_enrich_only,
                         })
                     except Exception:
                         pass
@@ -2354,6 +2491,7 @@ class RainbowNoteAutoCaptureController:
                 "ok": True,
                 "valid": True,
                 "detail_applied": applied,
+                "direct_upserted": bool(added_ids),
                 "upsert": up_res,
                 "message": toast_msg,
                 "done": applied,
@@ -2462,7 +2600,17 @@ class RainbowNoteAutoCaptureController:
         }
 
     def _run_capture_window(self, seq: int, mode: str, stop_ev: threading.Event) -> None:
-        ok_slot, token = self._acquire_slot(mode)
+        # 切换窗口（如 settlement → detail_enrich）时上一线程可能正处于收尾释放槽位，短重试 <=2.0s 防误丢
+        ok_slot, token = False, None
+        slot_deadline = time.monotonic() + 2.0
+        while not self._closing and not stop_ev.is_set():
+            ok_slot, token = self._acquire_slot(mode)
+            if ok_slot:
+                break
+            if time.monotonic() >= slot_deadline:
+                break
+            if stop_ev.wait(0.12):
+                break
         if not ok_slot:
             with self._lock:
                 if self._session_seq == seq:
@@ -2475,20 +2623,22 @@ class RainbowNoteAutoCaptureController:
 
                 capture_fn = screen_capture.capture_game_frame
 
-            # 等待弹窗动画落稳 0.25s 再首拍，避免第一帧就是缩放动画残影
-            if stop_ev.wait(0.25):
+            # 等待弹窗动画落稳 0.15s 再首拍，兼顾 2s 短停留弹窗与避开缩放动画残影
+            if stop_ev.wait(0.15):
                 return
 
             active_elapsed = 0.0
+            occluded_elapsed = 0.0
             last_t = time.monotonic()
             while not self._closing and not stop_ev.is_set():
                 now_t = time.monotonic()
                 dt = max(0.0, now_t - last_t)
                 last_t = now_t
 
-                if self.is_occluded():
-                    # 顶层活动积分等遮挡弹窗打开期间暂挂抓帧且不消耗超时预算（硬上限 30s 防死等）
-                    if active_elapsed >= 30.0:
+                if self.is_occluded(mode):
+                    # 顶层活动积分/详情弹窗遮挡期间暂挂抓帧且不消耗有效超时预算（硬上限 45s 防死等）
+                    occluded_elapsed += dt
+                    if occluded_elapsed >= 45.0:
                         break
                     stop_ev.wait(self.poll_interval_sec)
                     continue
@@ -2497,6 +2647,7 @@ class RainbowNoteAutoCaptureController:
                 if active_elapsed > self.window_timeout_sec:
                     break
 
+                frame_t0 = time.monotonic()
                 try:
                     frame = capture_fn()
                     if frame is not None:
@@ -2511,7 +2662,8 @@ class RainbowNoteAutoCaptureController:
                     except Exception:
                         pass
 
-                stop_ev.wait(self.poll_interval_sec)
+                frame_dt = max(0.0, time.monotonic() - frame_t0)
+                stop_ev.wait(max(0.05, self.poll_interval_sec - frame_dt))
         finally:
             self._release_slot(token)
             with self._lock:

@@ -2118,6 +2118,11 @@ class TestFourIronLawsAndThreeLayerMerge(unittest.TestCase):
         dr.rectangle((56, 6, 86, 22), fill=(255, 200, 28))
         self.assertEqual(nvs.read_real_card_pos_sticker(im_pill, ocr_engine=fake_ocr), ("PF", 2))
         self.assertEqual(ocr_calls["n"], 1)
+        # read_real_card_front_stats 写入标准 entry_id（7阶彩 204 / 6阶红 209）
+        front_7 = nvs.read_real_card_front_stats(None, None, sticker_crop=im_pill, rank=7, ocr_engine=fake_ocr)
+        self.assertEqual(front_7["special_entries"], [{"name": "大前适性", "star": 2, "type": 3, "entry_id": 204}])
+        front_6 = nvs.read_real_card_front_stats(None, None, sticker_crop=im_pill, rank=6, ocr_engine=fake_ocr)
+        self.assertEqual(front_6["special_entries"], [{"name": "大前适性", "star": 2, "type": 3, "entry_id": 209}])
 
         # 3. NoteVisualScanSession(async_ocr=True) 全三桶（own + guild）后台异步精读回填，含昵称升格改名回溯与旧池原地补齐
         row1_img = Image.new("RGB", (160, 28), (252, 252, 252))
@@ -2209,6 +2214,112 @@ class TestFourIronLawsAndThreeLayerMerge(unittest.TestCase):
                 gt_own = after["own_notes"]["900888"]
                 self.assertEqual(gt_own["stat_bonuses"], {"101": 99})
                 self.assertEqual(gt_own["cap_bonuses"], {"102": 180})
+        finally:
+            sess.close()
+
+    def test_front_gold_3star_and_eastern_superpower_sticker(self):
+        """回归验证：正面 3★ 金底橙红星贴纸（位置适性 + 东部经理超能力）与 1~2★ 白底黄星贴纸全链路识别。"""
+        from unittest import mock
+        import local_ocr
+        import note_advisor as na
+
+        ocr_calls = {"n": 0}
+        def _east_ocr(_im, _lang=None):
+            ocr_calls["n"] += 1
+            return {"ok": True, "text": "东部", "lines": ["东部"], "confidence": 0.99}
+        def _sf_ocr(_im, _lang=None):
+            ocr_calls["n"] += 1
+            return {"ok": True, "text": "小前", "lines": ["小前"], "confidence": 0.99}
+        east_eng = local_ocr.LocalOcrEngine(backend=_east_ocr)
+        sf_eng = local_ocr.LocalOcrEngine(backend=_sf_ocr)
+
+        # 1. 红卡纯橙红背景无贴纸 -> 0 OCR 调用
+        im_orange = Image.new("RGB", (100, 28), (242, 128, 62))
+        self.assertIsNone(nvs.read_real_card_scenario_sticker(im_orange, rank=6, ocr_engine=east_eng))
+        self.assertEqual(ocr_calls["n"], 0)
+
+        # 2. 3★ 金箔底 + 3 颗橙红星 -> 位置适性 3★ & 东部超能力 3★（彩=314 / 红=317）
+        im_gold3 = Image.new("RGB", (100, 28), (255, 224, 96))
+        dr_g = ImageDraw.Draw(im_gold3)
+        dr_g.rectangle((54, 6, 94, 22), fill=(255, 118, 36))
+        self.assertEqual(nvs.read_real_card_pos_sticker(im_gold3, ocr_engine=sf_eng), ("SF", 3))
+        self.assertEqual(
+            nvs.read_real_card_scenario_sticker(im_gold3, rank=7, ocr_engine=east_eng),
+            {"entry_id": 314, "name": "经理的超能力", "star": 3, "type": 103},
+        )
+        self.assertEqual(
+            nvs.read_real_card_scenario_sticker(im_gold3, rank=6, ocr_engine=east_eng),
+            {"entry_id": 317, "name": "经理的超能力", "star": 3, "type": 103},
+        )
+
+        # 3. 1★ / 2★ 白底 + 亮黄星 -> 东部 1★ / 2★
+        im_w1 = Image.new("RGB", (100, 28), (248, 250, 252))
+        ImageDraw.Draw(im_w1).rectangle((60, 6, 76, 22), fill=(255, 200, 28))
+        self.assertEqual(
+            nvs.read_real_card_scenario_sticker(im_w1, rank=7, ocr_engine=east_eng),
+            {"entry_id": 314, "name": "经理的超能力", "star": 1, "type": 103},
+        )
+        im_w2 = Image.new("RGB", (100, 28), (248, 250, 252))
+        ImageDraw.Draw(im_w2).rectangle((56, 6, 86, 22), fill=(255, 200, 28))
+        self.assertEqual(
+            nvs.read_real_card_scenario_sticker(im_w2, rank=7, ocr_engine=east_eng),
+            {"entry_id": 314, "name": "经理的超能力", "star": 2, "type": 103},
+        )
+
+        # 4. 4 元组 _stat_crops 经 async_ocr 异步精读后，经理的超能力与 3★ 适性正确入池并亮出 ✨超能力3★
+        row1_img = Image.new("RGB", (160, 28), (252, 252, 252))
+        ImageDraw.Draw(row1_img).rectangle((10, 8, 42, 20), fill=(35, 45, 60))
+        row2_img = Image.new("RGB", (160, 28), (252, 252, 252))
+        ImageDraw.Draw(row2_img).rectangle((10, 8, 56, 20), fill=(35, 45, 60))
+
+        # 用高度区分上槽(27px -> 小前) 与下槽(26px -> 东部)
+        up_gold = im_gold3.resize((100, 27))
+        lo_gold = im_gold3.resize((100, 26))
+
+        def _multi_ocr(im, _lang=None):
+            w, h = im.size
+            if w == 160:
+                px = im.getpixel((50, 14))
+                if px[0] < 100:
+                    return {"ok": True, "text": "意识上限+156", "lines": ["意识上限+156"], "confidence": 0.99}
+                return {"ok": True, "text": "弹跳+78", "lines": ["弹跳+78"], "confidence": 0.99}
+            if h == 26:
+                return {"ok": True, "text": "东部", "lines": ["东部"], "confidence": 0.99}
+            return {"ok": True, "text": "小前", "lines": ["小前"], "confidence": 0.99}
+
+        eng = local_ocr.LocalOcrEngine(backend=_multi_ocr)
+        sess = nvs.NoteVisualScanSession(avatar_matcher=self.matcher, ocr_engine=eng, async_ocr=True)
+        try:
+            f_friend = {
+                "valid": True, "view_type": "formation_train_note_select_view", "bucket": "friend",
+                "cards": [{
+                    "actor_id": 1029, "actor_name": "羽濑川", "score": 766, "rank": 7, "border_rank": 7,
+                    "confidence": 0.90, "friend": "haruto", "borrow_sources": ["friend"], "row": 0, "col": 1,
+                    "_stat_crops": (row1_img, row2_img, up_gold, lo_gold),
+                }],
+                "reached_gold_boundary": False, "reached_low_score_cutoff": False, "full_screen_capacity": 4,
+            }
+            with mock.patch.object(nvs, "scan_note_frame", return_value=f_friend):
+                sess.feed_image(Image.new("RGB", (1920, 1080), (10, 20, 30)))
+
+            with tempfile.TemporaryDirectory() as td:
+                pool_file = os.path.join(td, "note_pool.json")
+                with open(pool_file, "w", encoding="utf-8") as f:
+                    json.dump({"own_notes": {}, "borrowed_notes": {}, "archived_ids": []}, f)
+                res_c = sess.commit_to_pool(pool_file=pool_file)
+                self.assertTrue(res_c["ok"])
+                with open(pool_file, "r", encoding="utf-8") as f:
+                    after = json.load(f)
+                notes = list(after["borrowed_notes"].values())
+                self.assertEqual(len(notes), 1)
+                n0 = notes[0]
+                sp_info = na.get_note_superpower_info(n0)
+                self.assertTrue(sp_info["known"])
+                self.assertEqual(sp_info["entry_id"], 314)
+                self.assertEqual(sp_info["star"], 3)
+                hl = na.format_note_highlights(n0)
+                self.assertIn("✨超能力3★", hl)
+                self.assertIn("小前适性3★", hl)
         finally:
             sess.close()
 
@@ -2928,6 +3039,117 @@ class TestRainbowNoteAutoCapture(unittest.TestCase):
             self.assertNotIn("start:detail_enrich", blocked_acts)
             mirror.close()
 
+    def test_auto_capture_settlement_quick_click_detail_direct_upsert_and_resume(self):
+        """
+        回归验证（完赛分解后抢先秒点详情弹窗）：
+        1. 分解关闭确认弹窗后，若玩家在 settlement 尚未凑满 2 帧前就立刻点开 `train_note_detail_view`，
+           必须立即转入 `detail_enrich` 并经 2 帧防抖直接收录 7 阶彩 + 完整背面词条 + 置位完赛免翻黄；
+        2. 若玩家在结算页先点开的是低阶卡详情，不误收录且关闭详情后自动 `resume:settlement` 继续抓底页；
+        3. `train_note_detail_view` 对 settlement 视为遮挡（防烧超时）但对 detail_enrich 不遮挡；
+        4. 进入非白名单/借卡页时严禁触发直录，彻底杜绝借卡串库。
+        """
+        from unittest import mock
+        import note_advisor as na
+
+        with tempfile.TemporaryDirectory() as td:
+            pool_file = os.path.join(td, "note_pool.json")
+            toasts: list[dict] = []
+            captured_cbs: list[dict] = []
+            ctrl = nvs.RainbowNoteAutoCaptureController(
+                owner="test_quick_detail",
+                min_confirm_frames=2,
+                pool_file=pool_file,
+                publish_hud_fn=lambda payload, ttl: toasts.append({"payload": payload, "ttl": ttl}),
+                on_captured=lambda info: captured_cbs.append(info),
+                enable_threads=False,
+            )
+
+            # 1) 完整复现 22:06 日志时序：结算分解刚结束，玩家 2~3s 内抢先点开详情
+            ctrl.feed_log_line("[12-13 22:06:20]:[INFO] [UIManager] <color=cyan>OpenUIView</color> 1 true ui.view.education.edu_end.education_end_reward_view")
+            ctrl.feed_log_line("[12-13 22:06:23]:[INFO] [UIManager] <color=cyan>OpenUIView</color> 2 true ui.view.education.edu_end.edu_end_note_breakdown_view")
+            ctrl.feed_log_line("[12-13 22:06:25]:[INFO] [NETWORK] dispatch:    note.cs_batch_note_trans_finalactors    {")
+            ctrl.feed_log_line("[12-13 22:06:25]:[INFO] [UIManager] <color=cyan>CloseUIView</color> 3 ui.view.education.edu_end.edu_end_note_breakdown_view")
+            self.assertEqual(ctrl._mode, "settlement")
+
+            # 先模拟点开低阶金卡详情 -> 忽略低阶，关掉后自动 resume:settlement
+            acts_gold = ctrl.handle_events([{"kind": "view_open", "name": "train_note_detail_view"}])
+            self.assertIn("start:detail_enrich", acts_gold)
+            self.assertTrue(ctrl.is_occluded("settlement"))
+            self.assertFalse(ctrl.is_occluded("detail_enrich"))
+
+            dummy_frame = Image.new("RGB", (64, 64), (20, 20, 20))
+            fake_gold_det = {
+                "valid": True,
+                "view_type": "train_note_detail_view",
+                "detail_note": {"actor_id": 1046, "actor_name": "希雅", "rank": 5, "score": 320},
+            }
+            with mock.patch.object(nvs, "scan_note_frame", return_value=fake_gold_det):
+                r_gold = ctrl.process_frame_once(dummy_frame, mode="detail_enrich")
+                self.assertTrue(r_gold.get("ignored_low_rank"))
+                self.assertEqual(len(toasts), 0)
+
+            acts_close_gold = ctrl.handle_events([{"kind": "view_close", "name": "train_note_detail_view"}])
+            self.assertIn("stop:detail_enrich", acts_close_gold)
+            self.assertIn("resume:settlement", acts_close_gold)
+            self.assertEqual(ctrl._mode, "settlement")
+
+            # 再点开 7 阶彩希雅详情 -> 第 1 帧暂存防抖，第 2 帧直接收录 + 完整词条 + 免翻黄
+            acts_rb = ctrl.handle_events([{"kind": "view_open", "name": "train_note_detail_view"}])
+            self.assertIn("start:detail_enrich", acts_rb)
+            fake_rb_det = {
+                "valid": True,
+                "view_type": "train_note_detail_view",
+                "detail_note": {
+                    "actor_id": 1046,
+                    "actor_name": "希雅",
+                    "rank": 7,
+                    "score": 568,
+                    "border_rank": 7,
+                    "stat_bonuses": {"102": 75},
+                    "cap_bonuses": {"103": 152},
+                    "harmony_targets": {"1001": 2},
+                    "harmony_star": 2,
+                    "harmony_bonus": 5,
+                    "position_sticker": "C★",
+                },
+            }
+            with mock.patch.object(nvs, "scan_note_frame", return_value=fake_rb_det):
+                r1 = ctrl.process_frame_once(dummy_frame, mode="detail_enrich")
+                self.assertFalse(r1.get("done"))
+                self.assertTrue(r1.get("direct_upsert_pending"))
+                self.assertEqual(len(toasts), 0)
+
+                r2 = ctrl.process_frame_once(dummy_frame, mode="detail_enrich")
+                self.assertTrue(r2.get("done"))
+                self.assertTrue(r2.get("direct_upserted"))
+                self.assertTrue(r2.get("detail_applied"))
+                self.assertEqual(len(toasts), 1)
+                self.assertIn("希雅 568", toasts[0]["payload"]["message"])
+                self.assertFalse(toasts[0]["payload"]["is_detail_enrich"])
+
+            pool_after = na.load_note_pool(pool_file)
+            self.assertGreater(float(pool_after.get("settlement_auto_captured_mtime") or 0.0), 0.0)
+            saved = next(
+                (v for v in (pool_after.get("own_notes") or {}).values() if int(v.get("actor_id") or 0) == 1046),
+                None,
+            )
+            self.assertIsNotNone(saved)
+            self.assertEqual(int(saved["score"]), 568)
+            self.assertEqual(saved.get("harmony_targets"), {"1001": 2})
+            self.assertEqual(saved.get("position_sticker"), "C★")
+
+            # 2) 已完成直录后关闭详情，不再无谓重启 settlement
+            acts_close_rb = ctrl.handle_events([{"kind": "view_close", "name": "train_note_detail_view"}])
+            self.assertIn("stop:detail_enrich", acts_close_rb)
+            self.assertNotIn("resume:settlement", acts_close_rb)
+
+            # 3) 离开结算页进入好友页 -> 彻底阻断详情直录
+            ctrl.handle_events([
+                {"kind": "view_close", "name": "education_end_reward_view"},
+                {"kind": "view_open", "name": "friend_main_view_v2"},
+            ])
+            self.assertNotIn("start:detail_enrich", ctrl.handle_events([{"kind": "view_open", "name": "train_note_detail_view"}]))
+
     def test_header_top_clip_guard_and_own_cross_frame_clone_dedupe(self):
         """
         回归验证（545 澪奈误认近江分身根治）：
@@ -3267,6 +3489,100 @@ class TestRainbowNoteAutoCapture(unittest.TestCase):
         self.assertEqual(det_res["detail_note"]["actor_id"], 1023)
         self.assertEqual(det_res["detail_note"]["actor_name"], "清水")
         self.assertEqual(det_res["detail_note"]["score"], 647)
+
+    def test_busujima_template_selected_dark_overlay_and_unmatched_reasons(self):
+        """
+        回归验证（协会漏扫毒岛 642 与已选中暗罩+绿勾吞行根治）：
+        1. `data/hoopgirls/card_avatars/1018_毒岛.png` 正常加载进多模板匹配器（>=2 套模板），且能从实机站姿构图精准识别 1018 毒岛（不误认 1019 名雪 / 1037 野上）；
+        2. 同一行左卡亮态 + 右卡 0.45× 选中暗罩 + 鲜绿勾选 ✔ 压住 `y1` 顶边时：
+           - `detect_real_stat_box_rows` 不再把暗罩内部亮底（lu≈101）当框线吞噬整行；
+           - `_detect_stat_box_cols_on_row` 豁免绿勾压线且不吞暗罩外影，左右双卡全检出；
+           - `_restore_selected_dark_card` 还原暗罩亮度使彩框 `br=7` 恢复，且不误标为当日已借灰卡 (`borrowed_today=False`)；
+        3. `_scan_real_note_card(..., fail_reason_out=...)` 与 `NoteVisualScanSession` 准确累计 `unmatched_reasons`。
+        """
+        from unittest import mock
+        import note_card_parser as ncp
+
+        # 1. 1018_毒岛.png 实机立绘模板就位并加载
+        busujima_tpl = os.path.join(ncp.CARD_AVATARS_DIR, "1018_毒岛.png")
+        self.assertTrue(os.path.exists(busujima_tpl), "缺少 1018_毒岛.png 实机立绘模板")
+        am = ncp.CharacterAvatarMatcher()
+        am.ensure_loaded()
+        self.assertGreaterEqual(len(am.color_hist_templates.get(1018, [])), 2)
+
+        # 用 1018 实机立绘构图贴进合成卡片左上，验证识别为 1018 毒岛且高置信度领先近邻
+        tpl_im = Image.open(busujima_tpl).convert("RGB")
+        synth_card = Image.new("RGB", (150, 166), (250, 251, 253))
+        _draw_card_border(synth_card, 0, 0, 150, 166, 7)
+        synth_card.paste(tpl_im.resize((52, 68)), (13, 12))
+        m_bright = am.match_real_card(synth_card, is_gray=False)
+        self.assertIsNotNone(m_bright)
+        self.assertEqual(m_bright["actor_id"], 1018)
+        self.assertGreaterEqual(m_bright["gap"], 0.10)
+
+        # 2. 构造同行左亮卡 + 右 0.45x 选中暗罩 + 鲜绿大勾 ✔ 压在 y1 上
+        canvas = Image.new("RGB", (700, 320), (240, 246, 252))
+        draw = ImageDraw.Draw(canvas)
+        y1, y2, y3, y4 = 120, 143, 147, 170
+        # 左卡白卡底 + 4 条深墨蓝框线 (bx=40..176, bw=137)
+        draw.rectangle((34, 38, 182, 202), fill=(248, 250, 253))
+        _draw_card_border(canvas, 34, 38, 148, 164, 7)
+        for yy in (y1, y2, y3, y4):
+            draw.line((40, yy, 176, yy), fill=(38, 42, 50), width=2)
+        # 右卡先画正常彩卡与 4 线，再叠加 0.45x 半透明暗罩 + 鲜绿大勾 ✔ 压过 y1
+        right_card = synth_card.resize((148, 164))
+        rc_draw = ImageDraw.Draw(right_card)
+        for yy in (y1 - 38, y2 - 38, y3 - 38, y4 - 38):
+            rc_draw.line((6, yy, 142, yy), fill=(38, 42, 50), width=2)
+        dark_right = right_card.point(lambda v: int(round(v * 0.45)))
+        dr_draw = ImageDraw.Draw(dark_right)
+        # 在卡片中部画压住 y1 顶边的鲜绿色勾选 ✔
+        dr_draw.line((55, y1 - 38 - 10, 68, y1 - 38 + 4), fill=(52, 212, 78), width=6)
+        dr_draw.line((68, y1 - 38 + 4, 92, y1 - 38 - 22), fill=(52, 212, 78), width=6)
+        canvas.paste(dark_right, (360, 38))
+
+        rows = ncp.detect_real_stat_box_rows(
+            canvas, 0, 700, 20, 260, min_box_h=38, max_box_h=64, min_run_px=68.0
+        )
+        self.assertEqual(len(rows), 1, f"选中暗罩卡不应吞噬整行 4 线检测，rows={rows}")
+        ry1, ry2, ry3, ry4 = rows[0]
+        cols = ncp._detect_stat_box_cols_on_row(canvas, ry1, ry4, 0, 700, expected_w=136.0)
+        self.assertEqual(len(cols), 2, f"鲜绿勾不应劈断右卡 stat_box 列检测，cols={cols}")
+
+        # 暗罩卡提亮还原验证：不被误判为灰卡、恢复彩框 br=7 且精准认出 1018 毒岛
+        self.assertFalse(ncp.detect_card_borrowed_gray(dark_right))
+        eval_card, gain = ncp._restore_selected_dark_card(dark_right, is_gray=False)
+        self.assertGreater(gain, 1.5)
+        self.assertEqual(ncp.classify_note_border_rank(eval_card), 7)
+        m_dark = am.match_real_card(eval_card, is_gray=False)
+        self.assertIsNotNone(m_dark)
+        self.assertEqual(m_dark["actor_id"], 1018)
+
+        # 3. _scan_real_note_card 失败归因 + NoteVisualScanSession unmatched_reasons 透传
+        fail_out: list[str] = []
+        blank_img = Image.new("RGB", (400, 300), (245, 245, 245))
+        res_fail = ncp._scan_real_note_card(blank_img, 40, 136, 120, 170, am, fail_reason_out=fail_out)
+        self.assertIsNone(res_fail)
+        self.assertEqual(fail_out, ["score_none"])
+
+        sess = nvs.NoteVisualScanSession(async_ocr=False, min_rank=7)
+        fake_frame = {
+            "valid": True,
+            "view_type": "formation_train_note_select_view",
+            "tab": "guild",
+            "bucket": "guild",
+            "cards": [
+                {"actor_id": 1018, "actor_name": "毒岛", "score": 642, "rank": 7, "border_rank": 7, "friend": "羽络", "row": 0, "col": 0},
+            ],
+            "unmatched_slots": 2,
+            "unmatched_reasons": {"avatar_none": 1, "score_none": 1},
+            "layout_mode": "synthetic",
+        }
+        with mock.patch("note_scan_session.scan_note_frame", return_value=fake_frame):
+            sess.feed_image(blank_img, force=True)
+        g_light = sess.get_three_lights_status()["guild"]
+        self.assertEqual(g_light["unmatched_slots"], 2)
+        self.assertEqual(g_light["unmatched_reasons"], {"avatar_none": 1, "score_none": 1})
 
 
 if __name__ == "__main__":

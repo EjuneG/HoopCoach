@@ -727,7 +727,13 @@ def submit_feedback_via_worker(
 
     req = urllib.request.Request(endpoint, data=raw_bytes, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with pc.open_url_resilient(
+            req,
+            timeout=timeout,
+            max_attempts=3,
+            connect_timeout=4.5,
+            retry_on_read_timeout=False,
+        ) as resp:
             body_txt = resp.read().decode("utf-8", errors="ignore")
             data = json.loads(body_txt) if body_txt else {}
             if isinstance(data, dict) and data.get("ok"):

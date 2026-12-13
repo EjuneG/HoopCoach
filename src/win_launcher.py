@@ -4026,7 +4026,11 @@ class LQSNCoachDesktopApp:
         if not self.mirror or not self.mirror.last_train_cmds or len(self.mirror.last_train_cmds) != 6:
             if hasattr(self.hud, "_last_turn_scored"):
                 self.hud._last_turn_scored = None
-        if int(state.get("round_type") or 1) != 2 and not lc.has_weekday_outing(state):
+        if (
+            int(state.get("round_type") or 1) != 2
+            and not lc.has_weekday_outing(state)
+            and not lc.is_in_weekday_special_gasha(state)
+        ):
             if hasattr(self.hud, "_last_wk_adv"):
                 self.hud._last_wk_adv = None
         if not state.get("cur_story"):
@@ -4154,7 +4158,12 @@ class LQSNCoachDesktopApp:
                 chars, rules, rel_scores, _entries_cat = self._get_note_static_db()
                 pool = self._get_note_pool()
                 adv = lc.recommend_notes_for_character(
-                    int(state["pre_edu_char_id"]), chars, rules, rel_scores, pool
+                    int(state["pre_edu_char_id"]),
+                    chars,
+                    rules,
+                    rel_scores,
+                    pool,
+                    plan_mode=self.hud_cfg.get("skill_mode", "score"),
                 )
                 if adv:
                     self.hud.render_note_selection(adv, "", "")
@@ -4216,6 +4225,20 @@ class LQSNCoachDesktopApp:
                     )
             except Exception as e:
                 self._record_runtime_error("周末决策推荐", e)
+            self.hud.refresh_scene_overlay(state)
+            return
+
+        # 4a. 平日经理老虎机弹出的特惠扭蛋三选一（cfg_id >= 20000，非野上平日额外出行）
+        if int(state.get("round_type") or 1) == 1 and lc.is_in_weekday_special_gasha(state):
+            try:
+                wk_sp = lc.evaluate_weekend_and_shop(state, self.strategy)
+                if wk_sp:
+                    self.hud.render_weekend_advice(state, wk_sp)
+                    self.var_live_preview.set(
+                        f"◆ {wk_sp.get('day_tag', '经理特惠扭蛋')}：★ {wk_sp.get('best_compact') or wk_sp.get('headline', '')} (EV {wk_sp.get('net_best_ev', wk_sp.get('best_ev', 0)):.0f})"
+                    )
+            except Exception as e:
+                self._record_runtime_error("特惠扭蛋推荐", e)
             self.hud.refresh_scene_overlay(state)
             return
 
@@ -4842,6 +4865,7 @@ class LQSNCoachDesktopApp:
                         "favor_level_up_view",
                         "message_box_view",
                         "train_note_detail_view",
+                        "train_note_main_view_v2",
                         "formation_train_note_select_view",
                         "friend_main_view_v2",
                     )
@@ -4863,13 +4887,15 @@ class LQSNCoachDesktopApp:
         if self._closing or not isinstance(info, dict):
             return
         self._note_pool_mtime = -2.0
+        msg = str(info.get("message") or "").strip()
         if self._dashboard_engine is not None:
             try:
-                self._dashboard_engine.invalidate_caches()
+                self._dashboard_engine.notify_pool_updated(
+                    event={"kind": "rainbow_note", "label": msg or "已自动收录 7阶彩笔记"},
+                )
             except Exception:
                 pass
         self._trigger_cloud_push_async(reason="rainbow_auto_capture")
-        msg = str(info.get("message") or "").strip()
         if msg:
             try:
                 self.root.after(0, lambda m=msg: self.var_scan_status.set(m))

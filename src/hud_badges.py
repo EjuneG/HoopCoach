@@ -2273,6 +2273,47 @@ def _build_badges_skill_choice(ctx: dict) -> tuple[list[dict], str]:
     return specs, trough_line
 
 
+def _is_recommended_free_item_for_hud(it: dict, state: dict, catalog: dict) -> bool:
+    """判定 0 金商店条目在角标/比赛日/决赛清仓下是否值得作为免费福利推荐（优先复用引擎单源真值，独立单测保留安全兜底）。"""
+    cb = get_registered_hud_callback("is_recommended_free_store_item_fn")
+    if callable(cb):
+        try:
+            return bool(cb(it, state))
+        except Exception:
+            pass
+    if not isinstance(it, dict) or int(it.get("num", 0) or 0) <= 0:
+        return False
+    iid = int(it.get("id", 0) or 0)
+    iprice = int(it.get("price", 0) or 0)
+    if iid in (1151, 1152) or (30001 <= iid <= 30099 and iprice == 0):
+        return True
+    if iprice != 0:
+        return False
+    meta = catalog.get(iid, {})
+    if not meta:
+        return True
+    cat = str(meta.get("cat") or "")
+    exp_r = int(state.get("exp_round", 0) or 0)
+    if cat == "stamina":
+        stat_delta = float(meta.get("stat_delta", 0) or 0)
+        if stat_delta < 0.0:
+            return False
+        if exp_r >= 49:
+            return stat_delta > 0.0
+        ps = int(state.get("ps", 130) or 0)
+        ps_cap = int(state.get("ps_max", 130) or 130)
+        return stat_delta > 0.0 or ps < ps_cap
+    if cat == "buff":
+        if exp_r >= 49:
+            return False
+        sid_b = meta.get("state_id")
+        if sid_b and sid_b in (state.get("active_states") or set()):
+            return False
+    if cat in ("bond", "facility") and exp_r >= 49:
+        return False
+    return True
+
+
 def _build_badges_match_ready(ctx: dict) -> tuple[list[dict], str]:
     state = ctx["state"]
     anc = ctx["anc"]
@@ -2295,9 +2336,10 @@ def _build_badges_match_ready(ctx: dict) -> tuple[list[dict], str]:
         if inum <= 0:
             continue
         if iprice == 0:
-            meta_f = catalog.get(iid, {})
-            nm_f = meta_f.get("name") or meta_f.get("short") or ("白神强力商品" if 30001 <= iid <= 30099 else f"#{iid}")
-            free_items.append(nm_f)
+            if _is_recommended_free_item_for_hud(it, state, catalog):
+                meta_f = catalog.get(iid, {})
+                nm_f = meta_f.get("name") or meta_f.get("short") or ("白神强力商品" if 30001 <= iid <= 30099 else f"#{iid}")
+                free_items.append(nm_f)
         elif is_final_match and iprice <= gold_now:
             meta_i = catalog.get(iid, {})
             if (
@@ -2363,7 +2405,12 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
                 continue
             meta_i = catalog.get(iid, {})
             is_shira_sp = 30001 <= iid <= 30099 and iprice <= 40
-            if iprice == 0 or meta_i.get("cat") == "stat" or meta_i.get("type") in ("stat", "stat_special") or is_shira_sp:
+            if (
+                _is_recommended_free_item_for_hud(it, state, catalog)
+                or meta_i.get("cat") == "stat"
+                or meta_i.get("type") in ("stat", "stat_special")
+                or is_shira_sp
+            ):
                 nm = str(
                     meta_i.get("name")
                     or meta_i.get("short")

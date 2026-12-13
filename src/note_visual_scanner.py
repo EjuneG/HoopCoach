@@ -95,6 +95,7 @@ from note_card_parser import (
     parse_real_stat_box_line,
     read_real_card_front_stats,
     read_real_card_pos_sticker,
+    read_real_card_scenario_sticker,
     read_score_number,
     resolve_real_note_rank,
     scan_edu_end_note_breakdown_frame,

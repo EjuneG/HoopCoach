@@ -1904,7 +1904,7 @@ details.fold-block summary:hover {
 .char-banner {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 0;
   background: var(--surface-2);
   border: var(--subcard-border);
   border-radius: 12px;
@@ -2052,28 +2052,32 @@ details.fold-block summary:hover {
 }
 
 .char-banner-note {
+  margin-top: 8px;
   padding-top: 6px;
   border-top: 1px dashed var(--border);
   line-height: 1.45;
+}
+
+.char-banner-note-collapse {
+  width: 100%;
 }
 
 .skill-mode-bar {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
 }
 
 .skill-mode-label {
   font-size: 12px;
   font-weight: 700;
   color: var(--text-dim);
+  white-space: nowrap;
 }
 
 .skill-mode-msg {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--accent);
+  display: none;
 }
 
 .planner-grid {
@@ -2088,11 +2092,169 @@ details.fold-block summary:hover {
   gap: 10px;
 }
 
+.seg[hidden],
+.ctrl-select[hidden] {
+  display: none !important;
+}
+
+.combo-head-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.combo-head-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+
 .combo-card {
   background: var(--surface-3);
   border: var(--subcard-border);
   border-radius: 11px;
   padding: 12px 14px;
+  transition: border-color 180ms var(--ease-snappy), background 180ms var(--ease-snappy), box-shadow 180ms var(--ease-snappy);
+}
+
+.combo-card.is-rainbow-alt {
+  border-color: color-mix(in srgb, var(--purple) 45%, var(--border));
+}
+
+.sub-head-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ctrl-select-sm {
+  height: 28px;
+  padding: 0 24px 0 9px;
+  font-size: 12px;
+  border-radius: 8px;
+}
+
+.planner-pos-select.is-cross {
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.seg-sm .seg-btn {
+  padding: 3px 9px;
+  font-size: 11.5px;
+}
+
+.badge-muted {
+  background: color-mix(in srgb, var(--surface-2) 85%, transparent);
+  color: var(--text-dim);
+  border: 1px solid var(--border);
+}
+
+.badge-pos-apt {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 36%, transparent);
+  font-weight: 700;
+}
+
+.badge-pos-apt.is-front {
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  border-style: dashed;
+}
+
+.badge-skill-synergy {
+  font-weight: 700;
+}
+
+.badge-skill-synergy.is-passive {
+  background: color-mix(in srgb, var(--gold) 18%, transparent);
+  color: var(--gold-text);
+  border: 1px solid color-mix(in srgb, var(--gold) 46%, transparent);
+}
+
+.badge-skill-synergy.is-core {
+  background: color-mix(in srgb, var(--green) 14%, transparent);
+  color: var(--green);
+  border: 1px solid color-mix(in srgb, var(--green) 36%, transparent);
+}
+
+.badge-passive-stat {
+  background: color-mix(in srgb, var(--purple) 12%, transparent);
+  color: var(--purple);
+  border: 1px solid color-mix(in srgb, var(--purple) 34%, transparent);
+  font-weight: 600;
+}
+
+.badge-pos-outcome {
+  background: color-mix(in srgb, var(--purple) 14%, transparent);
+  color: var(--purple);
+  border: 1px solid color-mix(in srgb, var(--purple) 36%, transparent);
+  font-weight: 700;
+}
+
+.badge-pos-outcome.is-high {
+  background: color-mix(in srgb, var(--gold) 18%, transparent);
+  color: var(--gold-text);
+  border-color: color-mix(in srgb, var(--gold) 48%, transparent);
+}
+
+.badge-rainbow-alt {
+  background: linear-gradient(135deg, color-mix(in srgb, var(--purple) 20%, transparent), color-mix(in srgb, var(--accent) 18%, transparent));
+  color: var(--purple);
+  border: 1px solid color-mix(in srgb, var(--purple) 44%, transparent);
+  font-weight: 700;
+}
+
+.badge-cross-unlock {
+  background: color-mix(in srgb, var(--green) 14%, transparent);
+  color: var(--green);
+  border: 1px solid color-mix(in srgb, var(--green) 36%, transparent);
+  font-weight: 700;
+}
+
+.badge-cross-unlock.is-high {
+  background: color-mix(in srgb, var(--green) 22%, transparent);
+  border-color: color-mix(in srgb, var(--green) 52%, transparent);
+}
+
+.combo-ledger {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+  font-size: 11.5px;
+  color: var(--text-dim);
+  line-height: 1.45;
+}
+
+.combo-ledger span {
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.combo-ledger strong {
+  font-variant-numeric: tabular-nums;
+}
+
+.combo-ledger strong.is-pos {
+  color: var(--green);
+}
+
+.combo-ledger strong.is-neg {
+  color: var(--text-muted);
+}
+
+.combo-ledger.is-same {
+  opacity: 0.78;
+}
+
+.combo-cross-note {
+  margin-bottom: 9px;
 }
 
 .combo-head {
@@ -4584,7 +4746,7 @@ details.fold-block summary:hover {
   transition: transform var(--dur-press) var(--ease-snappy), background var(--dur-fast) ease, border-color var(--dur-fast) ease, color var(--dur-fast) ease, box-shadow var(--dur-fast) ease;
 }
 
-/* 3. 主视图 / 子面板 / 详情切换轻上浮淡入（短脆 165ms） */
+/* 3. 主视图 / 子面板 / 详情切换轻上浮淡入 + 全站统一内容换帧与条件控件平滑展开 */
 @keyframes hcPanelEnter {
   from {
     opacity: 0;
@@ -4599,7 +4761,18 @@ details.fold-block summary:hover {
 @keyframes hcSubPaneFade {
   from {
     opacity: 0;
-    transform: translateY(2px);
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes hcSwapIn {
+  from {
+    opacity: 0.22;
+    transform: translateY(4px);
   }
   to {
     opacity: 1;
@@ -4608,15 +4781,143 @@ details.fold-block summary:hover {
 }
 
 .view-panel.active {
-  animation: hcPanelEnter 165ms var(--ease-snappy);
+  animation: hcPanelEnter 180ms var(--ease-snappy);
 }
 
 .compat-pane.active {
-  animation: hcSubPaneFade 135ms var(--ease-snappy);
+  animation: hcSubPaneFade 170ms var(--ease-snappy);
 }
 
 .detail-fade-in {
-  animation: hcPanelEnter 155ms var(--ease-snappy);
+  animation: hcPanelEnter 175ms var(--ease-snappy);
+}
+
+.hc-swap-in {
+  animation: hcSwapIn 185ms var(--ease-snappy);
+}
+
+.hc-soft-loading {
+  opacity: 0.54;
+  pointer-events: none;
+  transition: opacity 140ms var(--ease-snappy);
+}
+
+.hc-height-transition {
+  transition: height 220ms var(--ease-snappy);
+  will-change: height;
+}
+
+/* 行内条件控件平滑滑入/收拢（不闪现、不硬跳） */
+.hc-reveal-inline {
+  --reveal-gap: 8px;
+  display: inline-grid;
+  grid-template-columns: 0fr;
+  align-items: center;
+  opacity: 0;
+  transform: translateX(-4px) scale(0.96);
+  transform-origin: left center;
+  pointer-events: none;
+  margin-left: calc(var(--reveal-gap) * -1);
+  transition:
+    grid-template-columns 220ms var(--ease-snappy),
+    opacity 170ms var(--ease-snappy),
+    transform 220ms var(--ease-snappy),
+    margin-left 220ms var(--ease-snappy);
+}
+
+.hc-reveal-inline > .hc-reveal-inline-inner {
+  overflow: hidden;
+  min-width: 0;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 0;
+}
+
+.hc-reveal-inline > .hc-reveal-inline-inner > * {
+  flex-shrink: 0;
+}
+
+.hc-reveal-inline.is-open {
+  grid-template-columns: 1fr;
+  opacity: 1;
+  transform: translateX(0) scale(1);
+  pointer-events: auto;
+  margin-left: 0;
+}
+
+.hc-reveal-inline.hc-reveal-right {
+  --reveal-gap: 0px;
+  transform-origin: right center;
+  transform: translateX(4px) scale(0.96);
+}
+
+.hc-reveal-inline.hc-reveal-right.is-open {
+  transform: translateX(0) scale(1);
+}
+
+/* 纵向条件横幅 / 筛选栏 / 抽屉平滑展开与收拢 */
+.hc-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    grid-template-rows 220ms var(--ease-snappy),
+    opacity 175ms var(--ease-snappy);
+}
+
+.hc-collapse > .hc-collapse-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+.hc-collapse.is-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.hc-reveal-inline.no-anim,
+.hc-collapse.no-anim {
+  transition: none !important;
+}
+
+/* 总览筛选条 / 补记条 / 球员详情抽屉与 .hc-collapse 联动，收拢时零占位、零残影 */
+.hc-collapse.daily-adjust-collapse > .hc-collapse-inner > .daily-adjust-bar {
+  margin: 0;
+}
+
+.hc-collapse.roster-filter-collapse {
+  margin-bottom: 0;
+  transition:
+    grid-template-rows 220ms var(--ease-snappy),
+    opacity 175ms var(--ease-snappy),
+    margin-bottom 220ms var(--ease-snappy);
+}
+
+.hc-collapse.roster-filter-collapse.is-open {
+  margin-bottom: 12px;
+}
+
+.hc-collapse.roster-filter-collapse > .hc-collapse-inner > .roster-filter-bar {
+  margin-bottom: 0;
+}
+
+.hc-collapse.roster-drawer-collapse {
+  margin-top: 0;
+  transition:
+    grid-template-rows 230ms var(--ease-snappy),
+    opacity 180ms var(--ease-snappy),
+    margin-top 230ms var(--ease-snappy);
+}
+
+.hc-collapse.roster-drawer-collapse.is-open {
+  margin-top: 14px;
+}
+
+.hc-collapse.roster-drawer-collapse > .hc-collapse-inner > .roster-detail-drawer {
+  margin-top: 0;
 }
 
 /* 4. 全局极速选人 / 选笔记浮层（缩放淡入淡出，随时可打断） */

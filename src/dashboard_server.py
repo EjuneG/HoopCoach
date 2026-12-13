@@ -305,6 +305,7 @@ class DashboardEngine:
         }
         self._note_live_scan: dict[str, Any] = {
             "active": False,
+            "finalizing": False,
             "stop_event": None,
             "thread": None,
             "session": None,
@@ -336,6 +337,13 @@ class DashboardEngine:
         self.docs_dir: Optional[str] = None
         self.log_dir: Optional[str] = None
         self.strategy_name: str = "training_flow"
+        self._auto_sync_lock = threading.Lock()
+        self._sync_meta_lock = threading.Lock()
+        self._runs_rev: int = 0
+        self._battles_rev: int = 0
+        self._pools_rev: int = 0
+        self._auto_syncing: bool = False
+        self._last_sync_event: Optional[dict[str, Any]] = None
 
     def set_game_dirs(self, docs_dir: Optional[str] = None, log_dir: Optional[str] = None) -> None:
         if docs_dir:
@@ -537,13 +545,11 @@ class DashboardEngine:
             self.invalidate_caches()
             return res
 
-    def refresh_all(
+    def _resolve_active_game_dirs(
         self,
         docs_dir: Optional[str] = None,
         log_dir: Optional[str] = None,
-        strategy_name: Optional[str] = None,
-    ) -> dict[str, Any]:
-        """网页端『重新加载』完整刷新：增量扫描新完赛战绩 + 同步角色/笔记/器材池 + 刷新缓存与离线快照。"""
+    ) -> tuple[Optional[str], Optional[str]]:
         active_docs = docs_dir or self.docs_dir
         active_logs = log_dir or self.log_dir
         if not active_docs or not active_logs:
@@ -556,64 +562,320 @@ class DashboardEngine:
                 self.set_game_dirs(active_docs, active_logs)
             except Exception:
                 pass
+        return active_docs, active_logs
 
-        prev_count = len(self._get_runs_enriched())
-        runs_scanned = False
-        runs_total = prev_count
-        new_runs = 0
-        runs_error = ""
-
-        if active_logs and os.path.isdir(active_logs):
-            try:
-                import analyzer as _az
-
-                _az.LOG_DIR = active_logs
-                runs = _az.extract_all_runs(
-                    strategy_name=(strategy_name or self.strategy_name or "training_flow"),
-                    force_rebuild=False,
-                    log_dir=active_logs,
-                )
-                runs_scanned = True
-                runs_total = len(runs or [])
-                new_runs = max(0, runs_total - prev_count)
-            except Exception as e:
-                runs_error = str(e)
-
-        sync_info = self.sync_local_pools(docs_dir=active_docs, log_dir=active_logs)
-        if not runs_scanned:
-            runs_total = len(self._get_runs_enriched())
-
-        battles_info: dict[str, Any] = {}
-        try:
-            b_kwargs: dict[str, Any] = {
-                "data_dir": getattr(self, "battles_dir", None) or BATTLES_DIR,
-                "repo_root": BASE_DIR,
+    def get_sync_meta(self) -> dict[str, Any]:
+        """返回极轻量的同步版本元数据（供 /api/live 驱动前端无感刷新，无扫盘开销）。"""
+        bdir = getattr(self, "battles_dir", None) or BATTLES_DIR
+        battles_idx = os.path.join(bdir, "index.json")
+        pools_mtime = max(
+            _file_mtime(NOTE_POOL_FILE),
+            _file_mtime(EQUIP_POOL_FILE),
+            _file_mtime(os.path.join(DATA_DIR, "roster_pool.json")),
+        )
+        with self._sync_meta_lock:
+            last_ev = dict(self._last_sync_event) if isinstance(self._last_sync_event, dict) else None
+            return {
+                "runs_rev": int(self._runs_rev),
+                "battles_rev": int(self._battles_rev),
+                "pools_rev": int(self._pools_rev),
+                "runs_mtime": round(_file_mtime(DETAILED_RUNS_FILE), 3),
+                "battles_mtime": round(_file_mtime(battles_idx), 3),
+                "pools_mtime": round(pools_mtime, 3),
+                "syncing": bool(self._auto_syncing),
+                "last_event": last_ev,
             }
-            if active_docs:
-                b_kwargs["docs_root"] = active_docs
-            if active_logs:
-                b_kwargs["log_dir"] = active_logs
-            battles_info = battle_analyzer.sync_battles(**b_kwargs)
-        except Exception as e:
-            battles_info = {"ok": False, "error": str(e)}
 
-        try:
-            export_static_snapshot(self)
-        except Exception:
-            pass
+    def _record_sync_revision(
+        self,
+        *,
+        runs: bool = False,
+        battles: bool = False,
+        pools: bool = False,
+        event: Optional[dict[str, Any]] = None,
+    ) -> None:
+        with self._sync_meta_lock:
+            if runs:
+                self._runs_rev += 1
+            if battles:
+                self._battles_rev += 1
+            if pools:
+                self._pools_rev += 1
+            if event is not None:
+                self._last_sync_event = dict(event)
 
-        out: dict[str, Any] = {
-            "ok": True,
-            "refreshed_at": time.strftime("%H:%M:%S"),
-            "runs_scanned": runs_scanned,
-            "runs_total": runs_total,
-            "new_runs": new_runs,
-            "sync": sync_info,
-            "battles": battles_info,
-        }
-        if runs_error:
-            out["runs_error"] = runs_error
-        return out
+    def notify_pool_updated(self, event: Optional[dict[str, Any]] = None) -> None:
+        """供同进程宿主（如桌面启动器自动收录彩笔记）通知作战室刷新池缓存与版本号。"""
+        self.invalidate_caches()
+        self._record_sync_revision(pools=True, event=event)
+
+    def _export_snapshot_async(self) -> None:
+        def _job() -> None:
+            try:
+                export_static_snapshot(self)
+            except Exception:
+                pass
+
+        threading.Thread(target=_job, daemon=True, name="lqsn-snapshot-export").start()
+
+    def _count_cached_battles(self) -> int:
+        bdir = getattr(self, "battles_dir", None) or BATTLES_DIR
+        idx_path = os.path.join(bdir, "index.json")
+        raw = _safe_read_json(idx_path, {})
+        if isinstance(raw, dict) and isinstance(raw.get("battles"), list):
+            return len(raw["battles"])
+        return 0
+
+    def sync_runs_incremental(
+        self,
+        docs_dir: Optional[str] = None,
+        log_dir: Optional[str] = None,
+        strategy_name: Optional[str] = None,
+        *,
+        async_snapshot: bool = True,
+    ) -> dict[str, Any]:
+        """育成完赛触发的定向增量同步：仅刷新变化日志归档与本地角色/笔记/器材池。"""
+        with self._auto_sync_lock:
+            with self._sync_meta_lock:
+                self._auto_syncing = True
+            try:
+                active_docs, active_logs = self._resolve_active_game_dirs(docs_dir=docs_dir, log_dir=log_dir)
+                prev_count = len(self._get_runs_enriched())
+                prev_mtime = _file_mtime(DETAILED_RUNS_FILE)
+                runs_scanned = False
+                runs_total = prev_count
+                new_runs = 0
+                runs_error = ""
+
+                if active_logs and os.path.isdir(active_logs):
+                    try:
+                        import analyzer as _az
+
+                        _az.LOG_DIR = active_logs
+                        runs = _az.extract_all_runs(
+                            strategy_name=(strategy_name or self.strategy_name or "training_flow"),
+                            force_rebuild=False,
+                            log_dir=active_logs,
+                        )
+                        runs_scanned = True
+                        runs_total = len(runs or [])
+                        new_runs = max(0, runs_total - prev_count)
+                    except Exception as e:
+                        runs_error = str(e)
+
+                sync_info = self.sync_local_pools(docs_dir=active_docs, log_dir=active_logs)
+                new_mtime = _file_mtime(DETAILED_RUNS_FILE)
+                runs_changed = bool(new_runs > 0 or (new_mtime > 0 and new_mtime != prev_mtime))
+                if not runs_scanned:
+                    runs_total = len(self._get_runs_enriched())
+
+                if runs_changed or sync_info.get("ok"):
+                    label = f"自动同步 +{new_runs} 局育成" if new_runs > 0 else "已自动同步育成记录"
+                    self._record_sync_revision(
+                        runs=runs_changed,
+                        pools=bool(sync_info.get("ok")),
+                        event={
+                            "kind": "edu",
+                            "label": label,
+                            "ts": time.strftime("%H:%M:%S"),
+                            "new_runs": new_runs,
+                            "new_battles": 0,
+                        },
+                    )
+                    if async_snapshot:
+                        self._export_snapshot_async()
+                    else:
+                        try:
+                            export_static_snapshot(self)
+                        except Exception:
+                            pass
+
+                out: dict[str, Any] = {
+                    "ok": not bool(runs_error),
+                    "runs_scanned": runs_scanned,
+                    "runs_total": runs_total,
+                    "new_runs": new_runs,
+                    "runs_changed": runs_changed,
+                    "sync": sync_info,
+                }
+                if runs_error:
+                    out["runs_error"] = runs_error
+                return out
+            finally:
+                with self._sync_meta_lock:
+                    self._auto_syncing = False
+
+    def sync_battles_incremental(
+        self,
+        docs_dir: Optional[str] = None,
+        log_dir: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """局外战斗结束触发的定向增量同步：极速扫描新战报并顺手层 2 回填注册球员库。"""
+        with self._auto_sync_lock:
+            with self._sync_meta_lock:
+                self._auto_syncing = True
+            try:
+                active_docs, active_logs = self._resolve_active_game_dirs(docs_dir=docs_dir, log_dir=log_dir)
+                bdir = getattr(self, "battles_dir", None) or BATTLES_DIR
+                idx_path = os.path.join(bdir, "index.json")
+                prev_total = self._count_cached_battles()
+                prev_mtime = _file_mtime(idx_path)
+
+                b_kwargs: dict[str, Any] = {
+                    "data_dir": bdir,
+                    "repo_root": BASE_DIR,
+                }
+                if active_docs:
+                    b_kwargs["docs_root"] = active_docs
+                if active_logs:
+                    b_kwargs["log_dir"] = active_logs
+                battles_info = battle_analyzer.sync_battles(**b_kwargs)
+
+                new_total = int(battles_info.get("total") or prev_total)
+                parsed_files = int(battles_info.get("parsed_files") or 0)
+                new_battles = max(0, new_total - prev_total)
+                new_mtime = _file_mtime(idx_path)
+                changed = bool(new_battles > 0 or parsed_files > 0 or (new_mtime > 0 and new_mtime != prev_mtime))
+
+                roster_updated = False
+                if changed and active_docs:
+                    try:
+                        import roster_pool as _rp
+
+                        bf_res = _rp.run_layer2_backfill_on_pool(docs_dir=active_docs)
+                        roster_updated = bool(isinstance(bf_res, dict) and int(bf_res.get("updated") or 0) > 0)
+                    except Exception:
+                        pass
+
+                if changed:
+                    label = f"自动同步 +{new_battles} 场战报" if new_battles > 0 else "已自动同步最新战报"
+                    self._record_sync_revision(
+                        battles=True,
+                        pools=roster_updated,
+                        event={
+                            "kind": "battle",
+                            "label": label,
+                            "ts": time.strftime("%H:%M:%S"),
+                            "new_runs": 0,
+                            "new_battles": new_battles,
+                        },
+                    )
+
+                return {
+                    "ok": bool(battles_info.get("ok", True)),
+                    "total": new_total,
+                    "new_battles": new_battles,
+                    "parsed_files": parsed_files,
+                    "changed": changed,
+                    "roster_updated": roster_updated,
+                    "battles": battles_info,
+                }
+            except Exception as e:
+                return {
+                    "ok": False,
+                    "total": 0,
+                    "new_battles": 0,
+                    "parsed_files": 0,
+                    "changed": False,
+                    "error": str(e),
+                }
+            finally:
+                with self._sync_meta_lock:
+                    self._auto_syncing = False
+
+    def refresh_all(
+        self,
+        docs_dir: Optional[str] = None,
+        log_dir: Optional[str] = None,
+        strategy_name: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """网页端『重新加载』完整刷新：增量扫描新完赛战绩 + 同步角色/笔记/器材池 + 刷新缓存与离线快照。"""
+        with self._auto_sync_lock:
+            active_docs, active_logs = self._resolve_active_game_dirs(docs_dir=docs_dir, log_dir=log_dir)
+
+            prev_count = len(self._get_runs_enriched())
+            prev_battles_total = self._count_cached_battles()
+            runs_scanned = False
+            runs_total = prev_count
+            new_runs = 0
+            runs_error = ""
+
+            if active_logs and os.path.isdir(active_logs):
+                try:
+                    import analyzer as _az
+
+                    _az.LOG_DIR = active_logs
+                    runs = _az.extract_all_runs(
+                        strategy_name=(strategy_name or self.strategy_name or "training_flow"),
+                        force_rebuild=False,
+                        log_dir=active_logs,
+                    )
+                    runs_scanned = True
+                    runs_total = len(runs or [])
+                    new_runs = max(0, runs_total - prev_count)
+                except Exception as e:
+                    runs_error = str(e)
+
+            sync_info = self.sync_local_pools(docs_dir=active_docs, log_dir=active_logs)
+            if not runs_scanned:
+                runs_total = len(self._get_runs_enriched())
+
+            battles_info: dict[str, Any] = {}
+            new_battles = 0
+            try:
+                b_kwargs: dict[str, Any] = {
+                    "data_dir": getattr(self, "battles_dir", None) or BATTLES_DIR,
+                    "repo_root": BASE_DIR,
+                }
+                if active_docs:
+                    b_kwargs["docs_root"] = active_docs
+                if active_logs:
+                    b_kwargs["log_dir"] = active_logs
+                battles_info = battle_analyzer.sync_battles(**b_kwargs)
+                new_battles = max(0, int(battles_info.get("total") or prev_battles_total) - prev_battles_total)
+            except Exception as e:
+                battles_info = {"ok": False, "error": str(e)}
+
+            if active_docs and (new_battles > 0 or int(battles_info.get("parsed_files") or 0) > 0):
+                try:
+                    import roster_pool as _rp
+
+                    _rp.run_layer2_backfill_on_pool(docs_dir=active_docs)
+                except Exception:
+                    pass
+
+            try:
+                export_static_snapshot(self)
+            except Exception:
+                pass
+
+            self._record_sync_revision(
+                runs=bool(new_runs > 0 or runs_scanned),
+                battles=bool(new_battles > 0 or int(battles_info.get("parsed_files") or 0) > 0),
+                pools=bool(sync_info.get("ok")),
+                event={
+                    "kind": "manual",
+                    "label": "手动同步完成",
+                    "ts": time.strftime("%H:%M:%S"),
+                    "new_runs": new_runs,
+                    "new_battles": new_battles,
+                },
+            )
+
+            out: dict[str, Any] = {
+                "ok": True,
+                "refreshed_at": time.strftime("%H:%M:%S"),
+                "runs_scanned": runs_scanned,
+                "runs_total": runs_total,
+                "new_runs": new_runs,
+                "new_battles": new_battles,
+                "sync": sync_info,
+                "battles": battles_info,
+                "sync_meta": self.get_sync_meta(),
+            }
+            if runs_error:
+                out["runs_error"] = runs_error
+            return out
 
     def get_battles(self, auto_sync: bool = False) -> dict[str, Any]:
         bdir = getattr(self, "battles_dir", None) or BATTLES_DIR
@@ -1466,7 +1728,8 @@ class DashboardEngine:
 
     def _build_note_live_snapshot(self, state_dict: dict[str, Any], *, include_sync: bool = False) -> dict[str, Any]:
         sess = state_dict.get("session")
-        active = bool(state_dict.get("active"))
+        finalizing = bool(state_dict.get("finalizing"))
+        active = bool(state_dict.get("active")) or finalizing
         auto_stopped = bool(state_dict.get("auto_stopped"))
         last_error = str(state_dict.get("last_error") or "")
         started_at = float(state_dict.get("started_at") or 0.0)
@@ -1544,7 +1807,10 @@ class DashboardEngine:
         tier_summary = " · ".join(tier_parts)
 
         if active:
-            if last_error:
+            if finalizing:
+                phase_state = "committing"
+                phase_hint = f"正在精读词条并保存入库（{tier_summary}），请稍候…"
+            elif last_error:
                 phase_state = "waiting"
                 phase_hint = last_error
             elif mixed_order_detected:
@@ -1579,6 +1845,7 @@ class DashboardEngine:
         out: dict[str, Any] = {
             "ok": True,
             "active": active,
+            "finalizing": finalizing,
             "min_rank": min_rank,
             "phase_state": phase_state,
             "phase_hint": phase_hint,
@@ -1680,6 +1947,7 @@ class DashboardEngine:
                     )
                     self._note_live_scan.update({
                         "active": True,
+                        "finalizing": False,
                         "stop_event": stop_evt,
                         "session": session,
                         "min_rank": use_min_rank,
@@ -1785,17 +2053,26 @@ class DashboardEngine:
                 return self._build_note_live_snapshot(st, include_sync=True)
             if st.get("finalized"):
                 return self._build_note_live_snapshot(st, include_sync=True)
-            stop_evt = st.get("stop_event")
-            if stop_evt is not None:
-                stop_evt.set()
-            sess = st.get("session")
-            already_committed = bool(st.get("commit_result") and st["commit_result"].get("ok"))
-            st["finalized"] = True
-            st["active"] = False
-            st["finished_at"] = time.time()
-            if auto_stopped:
-                st["auto_stopped"] = True
-            lease_token = cur_token
+            if st.get("finalizing"):
+                other_t = st.get("thread")
+            else:
+                other_t = None
+                # 落盘与 OCR 队列收尾期间保持 active=True + finalizing=True，避免前端轮询抢先拉取旧缓存
+                st["finalizing"] = True
+                if auto_stopped:
+                    st["auto_stopped"] = True
+                stop_evt = st.get("stop_event")
+                if stop_evt is not None:
+                    stop_evt.set()
+                sess = st.get("session")
+                already_committed = bool(st.get("commit_result") and st["commit_result"].get("ok"))
+                lease_token = cur_token
+
+        if other_t is not None:
+            if other_t.is_alive() and other_t is not threading.current_thread():
+                other_t.join(timeout=8.0)
+            with self._live_scan_lock:
+                return self._build_note_live_snapshot(self._note_live_scan, include_sync=True)
 
         try:
             commit_res = None
@@ -1808,9 +2085,6 @@ class DashboardEngine:
                     commit_res = sess.commit_to_pool(pool_file=NOTE_POOL_FILE)
                 except Exception as exc:
                     commit_res = {"ok": False, "error": str(exc)}
-                with self._live_scan_lock:
-                    if self._note_live_scan.get("lease_token") == lease_token:
-                        self._note_live_scan["commit_result"] = commit_res
                 if commit_res and commit_res.get("ok"):
                     self.invalidate_caches()
                     try:
@@ -1825,15 +2099,31 @@ class DashboardEngine:
                     pass
 
             with self._live_scan_lock:
+                if self._note_live_scan.get("lease_token") == lease_token:
+                    if commit_res is not None:
+                        self._note_live_scan["commit_result"] = commit_res
+                    self._note_live_scan["finalized"] = True
+                    self._note_live_scan["finalizing"] = False
+                    self._note_live_scan["active"] = False
+                    self._note_live_scan["finished_at"] = time.time()
                 final_snap = self._build_note_live_snapshot(self._note_live_scan, include_sync=True)
             self._publish_hud_live_scan("note", final_snap)
             return final_snap
+        except Exception:
+            with self._live_scan_lock:
+                if self._note_live_scan.get("lease_token") == lease_token:
+                    self._note_live_scan["finalized"] = True
+                    self._note_live_scan["finalizing"] = False
+                    self._note_live_scan["active"] = False
+                    self._note_live_scan["finished_at"] = time.time()
+            raise
         finally:
             storage_io.release_live_scan_slot(lease_token)
 
     def get_note_live_scan_status(self) -> dict[str, Any]:
         with self._live_scan_lock:
-            include_sync = not bool(self._note_live_scan.get("active")) and bool(self._note_live_scan.get("commit_result"))
+            is_active = bool(self._note_live_scan.get("active")) or bool(self._note_live_scan.get("finalizing"))
+            include_sync = (not is_active) and bool(self._note_live_scan.get("commit_result"))
             return self._build_note_live_snapshot(self._note_live_scan, include_sync=include_sync)
 
     def stop_note_live_scan(self, *, commit: bool = True) -> dict[str, Any]:
@@ -1844,7 +2134,7 @@ class DashboardEngine:
             if stop_evt is not None:
                 stop_evt.set()
         if t is not None and t.is_alive() and t is not threading.current_thread():
-            t.join(timeout=1.5)
+            t.join(timeout=8.0)
         return self._finalize_note_live_scan(auto_stopped=False, commit=commit, expected_token=cur_token)
 
     def get_roster(self) -> dict[str, Any]:
@@ -2802,6 +3092,15 @@ class DashboardEngine:
             nid_str = str(n.get("note_id") or "")
             last_seen = str(n.get("last_seen") or "")
             origin, synced_date = note_advisor.classify_note_origin(nid_str, last_seen)
+            pos_aptitudes = {}
+            for pcode in note_advisor.VALID_POS_CODES:
+                pa = note_advisor.get_note_position_aptitude(n, pcode)
+                if pa["has_apt"]:
+                    pos_aptitudes[pcode] = {
+                        "star": pa["star"],
+                        "known": bool(pa["known"]),
+                        "trig_prob": pa["trig_prob"],
+                    }
             return {
                 "note_id": nid_str,
                 "actor_id": aid,
@@ -2828,6 +3127,7 @@ class DashboardEngine:
                 "stat_bonuses": n.get("stat_bonuses") or {},
                 "cap_bonuses": n.get("cap_bonuses") or {},
                 "position_sticker": str(n.get("position_sticker") or ""),
+                "pos_aptitudes": pos_aptitudes,
             }
 
         own_notes = [_serialize_note(n, "own") for n in own_notes_raw.values()]
@@ -2992,17 +3292,77 @@ class DashboardEngine:
             "all_ssr_equips": all_ssr_equips,
         }
 
-    def get_planner(self, char_id: int, mode: str = "score", focus_stat: str = "") -> dict:
+    def get_planner(
+        self,
+        char_id: int,
+        mode: str = "",
+        focus_stat: str = "",
+        plan_mode: str = "",
+        target_pos: str = "",
+        equip_mode: str = "",
+    ) -> dict:
         if char_id not in self.chars:
             raise ValueError(f"未知角色 ID: {char_id}")
         note_pool = _safe_read_json(NOTE_POOL_FILE, {})
         cobj = self.chars[char_id]
         rec_ids = note_advisor.get_char_rec_stat_ids(cobj)
 
+        cur_hud_cfg = lc.load_hud_config()
+        cur_skill_mode = skill_advisor.normalize_skill_mode(cur_hud_cfg.get("skill_mode"))
+
+        raw_pm = str(plan_mode or "").strip().lower()
+        raw_mode = str(mode or "").strip().lower()
+        raw_eq_mode = str(equip_mode or "").strip().lower()
+
+        if raw_pm in ("score", "combat"):
+            eff_plan_mode = raw_pm
+        elif raw_mode in ("pvp_22", "pvp_31", "combat"):
+            eff_plan_mode = "combat"
+        elif raw_mode == "score":
+            eff_plan_mode = "score"
+        else:
+            eff_plan_mode = cur_skill_mode
+
+        if raw_eq_mode in ("score", "pvp_22", "pvp_31"):
+            eff_equip_mode = raw_eq_mode
+        elif raw_mode in ("score", "pvp_22", "pvp_31"):
+            eff_equip_mode = raw_mode
+        else:
+            eff_equip_mode = "pvp_22" if eff_plan_mode == "combat" else "score"
+
+        if eff_plan_mode == "score" and raw_eq_mode not in ("pvp_22", "pvp_31") and raw_mode not in ("pvp_22", "pvp_31"):
+            eff_equip_mode = "score"
+        elif eff_plan_mode == "combat" and eff_equip_mode == "score" and raw_eq_mode != "score":
+            eff_equip_mode = "pvp_22"
+
+        eff_target_pos = note_advisor.normalize_pos_code(target_pos) if eff_plan_mode == "combat" else ""
+
         # 1. 真实笔记配对建议（100% 复用 note_advisor 真值引擎）
         note_adv = note_advisor.recommend_notes_for_character(
-            char_id, self.chars, self.rules, self.rel_scores, note_pool
+            char_id,
+            self.chars,
+            self.rules,
+            self.rel_scores,
+            note_pool,
+            plan_mode=eff_plan_mode,
+            target_pos=eff_target_pos,
         )
+
+        def _fmt_skill_primary(sp: Any) -> Any:
+            if not isinstance(sp, dict):
+                return None
+            return {
+                "skill_id": int(sp.get("skill_id") or 0),
+                "name": str(sp.get("name") or ""),
+                "rarity": str(sp.get("rarity") or ""),
+                "star": int(sp.get("star") or 1),
+                "up_name": str(sp.get("up_name") or ""),
+                "fit": str(sp.get("fit") or "neutral"),
+                "passive_synergy": bool(sp.get("passive_synergy", False)),
+                "passive_label": str(sp.get("passive_label") or ""),
+                "eval_bonus": round(float(sp.get("eval_bonus") or 0.0), 1),
+                "tag": str(sp.get("tag") or ""),
+            }
 
         def _fmt_combo(c: dict) -> dict:
             n1 = c["note1"]
@@ -3028,6 +3388,24 @@ class DashboardEngine:
                 "sp_known_1": bool(c.get("sp_known_1")),
                 "sp_known_2": bool(c.get("sp_known_2")),
                 "sp_ev_per_round": round(float(c.get("sp_ev_per_round") or 0.0), 1),
+                "plan_mode": c.get("plan_mode", eff_plan_mode),
+                "native_pos": c.get("native_pos", ""),
+                "target_pos": c.get("target_pos", ""),
+                "is_cross_pos": bool(c.get("is_cross_pos", False)),
+                "pos_apt_count": int(c.get("pos_apt_count") or 0),
+                "p_unlock": round(float(c.get("p_unlock") or 0.0), 4),
+                "p_purple": round(float(c.get("p_purple") or 0.0), 4),
+                "p_gold": round(float(c.get("p_gold") or 0.0), 4),
+                "p_rainbow": round(float(c.get("p_rainbow") or 0.0), 4),
+                "expected_apt_pct": round(float(c.get("expected_apt_pct") or 0.0), 4),
+                "apt_eval_bonus": round(float(c.get("apt_eval_bonus") or 0.0), 1),
+                "combat_attr_bonus": round(float(c.get("combat_attr_bonus") or 0.0), 1),
+                "skill_eval_bonus": round(float(c.get("skill_eval_bonus") or 0.0), 1),
+                "skill_duplicate": bool(c.get("skill_duplicate", False)),
+                "base_eval_score": round(float(c.get("base_eval_score", c["eval_score"])), 1),
+                "combat_eval_score": round(float(c.get("combat_eval_score", c["eval_score"])), 1),
+                "delta_vs_score_top1": c.get("delta_vs_score_top1"),
+                "is_max_rainbow_alt": bool(c.get("is_max_rainbow_alt", False)),
                 "eval_score": round(float(c["eval_score"]), 1),
                 "note1": {
                     "note_id": str(n1.get("note_id") or ""),
@@ -3042,6 +3420,16 @@ class DashboardEngine:
                     "harmony_stars": list(c.get("stars1") or []),
                     "harmony_stars_text": note_advisor.format_harmony_stars_text(c.get("stars1") or []) if c.get("b1") else "",
                     "rel": int(c.get("r1") or 0),
+                    "position_sticker": str(n1.get("position_sticker") or ""),
+                    "pos_apt_has": bool(c.get("pos_apt_has_1", False)),
+                    "pos_apt_star": c.get("pos_apt_star_1"),
+                    "pos_apt_known": bool(c.get("pos_apt_known_1", False)),
+                    "combat_attr_bonus": round(float(c.get("combat_attr_bonus_1") or 0.0), 1),
+                    "combat_attr_tags": list(c.get("combat_attr_tags_1") or []),
+                    "skill_eval_bonus": round(float(c.get("skill_eval_bonus_1") or 0.0), 1),
+                    "skill_known": bool(c.get("skill_known_1", False)),
+                    "skill_primary": _fmt_skill_primary(c.get("skill_primary_1")),
+                    "skill_passive_synergy": bool(c.get("skill_passive_synergy_1", False)),
                 },
                 "note2": {
                     "note_id": str(n2.get("note_id") or ""),
@@ -3056,6 +3444,16 @@ class DashboardEngine:
                     "harmony_stars": list(c.get("stars2") or []),
                     "harmony_stars_text": note_advisor.format_harmony_stars_text(c.get("stars2") or []) if c.get("b2") else "",
                     "rel": int(c.get("r2") or 0),
+                    "position_sticker": str(n2.get("position_sticker") or ""),
+                    "pos_apt_has": bool(c.get("pos_apt_has_2", False)),
+                    "pos_apt_star": c.get("pos_apt_star_2"),
+                    "pos_apt_known": bool(c.get("pos_apt_known_2", False)),
+                    "combat_attr_bonus": round(float(c.get("combat_attr_bonus_2") or 0.0), 1),
+                    "combat_attr_tags": list(c.get("combat_attr_tags_2") or []),
+                    "skill_eval_bonus": round(float(c.get("skill_eval_bonus_2") or 0.0), 1),
+                    "skill_known": bool(c.get("skill_known_2", False)),
+                    "skill_primary": _fmt_skill_primary(c.get("skill_primary_2")),
+                    "skill_passive_synergy": bool(c.get("skill_passive_synergy_2", False)),
                 },
             }
 
@@ -3067,7 +3465,7 @@ class DashboardEngine:
                     focus_id = sid
                     break
         eq_adv = equipment_advisor.recommend_equipments_for_character(
-            char_id, mode=mode if mode in ("score", "pvp_22", "pvp_31") else "score", focus_stat=focus_id
+            char_id, mode=eff_equip_mode, focus_stat=focus_id
         )
 
         def _fmt_loadout(items: list[dict]) -> list[dict]:
@@ -3109,15 +3507,13 @@ class DashboardEngine:
             for item in ab.get(k) or []:
                 item["head"] = _head_url(item.get("actor_id"), self.head_map)
 
-        # 3. 角色双维进攻画像（起手站位 + 出手动作）与当前选技模式
+        # 3. 角色双维进攻画像（起手站位 + 出手动作）与当前育成目标模式
         offense_profile = skill_advisor.get_char_offense_profile(char_id)
         replay_cache = _safe_read_json(os.path.join(DATA_DIR, "pvp_offense_stats.json"), {})
         if isinstance(replay_cache, dict):
             rc_char = replay_cache.get(str(char_id))
             if isinstance(rc_char, dict) and rc_char:
                 offense_profile["replay_stats"] = rc_char
-        cur_hud_cfg = lc.load_hud_config()
-        cur_skill_mode = skill_advisor.normalize_skill_mode(cur_hud_cfg.get("skill_mode"))
 
         return {
             "character": {
@@ -3133,8 +3529,16 @@ class DashboardEngine:
             },
             "offense_profile": offense_profile,
             "skill_mode": cur_skill_mode,
+            "plan_mode": note_adv.get("plan_mode", eff_plan_mode),
+            "native_pos": note_adv.get("native_pos", self._char_pos_code(char_id)),
+            "target_pos": note_adv.get("target_pos", self._char_pos_code(char_id)),
+            "is_cross_pos": bool(note_adv.get("is_cross_pos", False)),
             "notes": {
                 "is_empty_pool": bool(note_adv.get("is_empty_pool", False)),
+                "plan_mode": note_adv.get("plan_mode", eff_plan_mode),
+                "native_pos": note_adv.get("native_pos", self._char_pos_code(char_id)),
+                "target_pos": note_adv.get("target_pos", self._char_pos_code(char_id)),
+                "is_cross_pos": bool(note_adv.get("is_cross_pos", False)),
                 "borrow_combos": [_fmt_combo(c) for c in (note_adv.get("borrow_combos") or [])[:8]],
                 "pure_own_combos": [_fmt_combo(c) for c in (note_adv.get("pure_own_combos") or [])[:5]],
                 "generic_combos": [_fmt_combo(c) for c in (note_adv.get("generic_combos") or [])[:5]],
@@ -3142,7 +3546,7 @@ class DashboardEngine:
                 "revision_warning": note_adv.get("revision_warning", ""),
             },
             "equipments": {
-                "mode": eq_adv.get("mode", mode),
+                "mode": eq_adv.get("mode", eff_equip_mode),
                 "owned_pattern": eq_adv.get("owned_pattern") or {},
                 "owned_loadout": _fmt_loadout(eq_adv.get("owned_loadout") or []),
                 "owned_benched": _fmt_loadout(eq_adv.get("owned_benched") or []),
@@ -3304,6 +3708,13 @@ class DashboardEngine:
                 "harmony_bonus_by_star": {str(k): v for k, v in note_advisor.HARMONY_BONUS_BY_STAR.items()},
                 "harmony_levels": harmony_levels,
                 "entry_triggers": [t for t in trigger_tiers if int(t.get("required_compatibility_score", 0)) <= 100],
+                "pos_apt": {
+                    "trig_prob_by_star": {str(k): v for k, v in note_advisor.POS_APT_TRIG_PROB.items()},
+                    "unknown_prior_prob": note_advisor.POS_APT_UNKNOWN_PRIOR_PROB,
+                    "round_mix": [[r, w] for r, w in note_advisor.POS_APT_ROUND_MIX],
+                    "full_scale_eval": note_advisor.POS_APT_FULL_SCALE_EVAL,
+                    "valid_positions": list(note_advisor.VALID_POS_CODES),
+                },
             },
             "own_notes": own_notes,
             "borrowed_notes": bor_notes,
@@ -3455,13 +3866,34 @@ class DashboardEngine:
 class LiveMonitor:
     """复用 log_mirror.LiveLogMirror 的只读实时监控器（零侵入、增量读取）。"""
 
-    def __init__(self, engine: DashboardEngine) -> None:
+    def __init__(
+        self,
+        engine: DashboardEngine,
+        *,
+        auto_sync_enabled: bool = True,
+        auto_sync_debounce_sec: float = 2.5,
+        battle_followup_delay_sec: float = 6.0,
+        watch_interval_sec: float = 2.0,
+    ) -> None:
         self.engine = engine
         self._lock = threading.Lock()
         _, self.log_dir = platform_compat.resolve_game_dirs(interactive_on_missing=False)
         self.tailer: Optional[LiveLogMirror] = None
         self.attached = False
         self.last_error = ""
+        self.auto_sync_enabled = bool(auto_sync_enabled)
+        self.auto_sync_debounce_sec = max(0.05, float(auto_sync_debounce_sec))
+        self.battle_followup_delay_sec = max(0.0, float(battle_followup_delay_sec))
+        self.watch_interval_sec = max(0.2, float(watch_interval_sec))
+        self._schedule_lock = threading.Lock()
+        self._sync_timers: dict[str, Optional[threading.Timer]] = {
+            "edu": None,
+            "battle": None,
+            "battle_followup": None,
+        }
+        self._stop_event = threading.Event()
+        self._watcher_thread: Optional[threading.Thread] = None
+        self._last_watched_sig: tuple[float, str, float, int] = (-1.0, "", -1.0, -1)
         self.coords_cfg = {}
         try:
             coords_p = os.path.join(BASE_DIR, "config", "button_coords.json")
@@ -3523,7 +3955,16 @@ class LiveMonitor:
                 self.attached = False
 
     def close(self) -> None:
-        """退出收口：安全关闭底层只读日志 tailer，释放文件句柄。"""
+        """退出收口：停止后台守望、取消防抖定时器并安全关闭底层只读日志 tailer。"""
+        self._stop_event.set()
+        with self._schedule_lock:
+            for k, tmr in list(self._sync_timers.items()):
+                if tmr is not None:
+                    try:
+                        tmr.cancel()
+                    except Exception:
+                        pass
+                self._sync_timers[k] = None
         with self._lock:
             if self.tailer is not None:
                 try:
@@ -3533,16 +3974,161 @@ class LiveMonitor:
                 self.tailer = None
             self.attached = False
 
-    def _ensure_attached(self) -> None:
+    def _cancel_timer_locked(self, slot: str) -> None:
+        tmr = self._sync_timers.get(slot)
+        if tmr is not None:
+            try:
+                tmr.cancel()
+            except Exception:
+                pass
+            self._sync_timers[slot] = None
+
+    def _schedule_auto_sync(
+        self,
+        kind: str,
+        *,
+        mode: str = "",
+        delay: Optional[float] = None,
+        allow_followup: bool = True,
+        slot: Optional[str] = None,
+    ) -> None:
+        if not self.auto_sync_enabled or self._stop_event.is_set():
+            return
+        timer_slot = slot or kind
+        wait_sec = self.auto_sync_debounce_sec if delay is None else max(0.05, float(delay))
+        with self._schedule_lock:
+            if self._stop_event.is_set():
+                return
+            self._cancel_timer_locked(timer_slot)
+            if timer_slot == "battle":
+                self._cancel_timer_locked("battle_followup")
+            tmr = threading.Timer(
+                wait_sec,
+                self._run_auto_sync,
+                kwargs={
+                    "kind": kind,
+                    "mode": mode,
+                    "allow_followup": allow_followup,
+                    "slot": timer_slot,
+                },
+            )
+            tmr.daemon = True
+            self._sync_timers[timer_slot] = tmr
+            tmr.start()
+
+    def _run_auto_sync(
+        self,
+        *,
+        kind: str,
+        mode: str = "",
+        allow_followup: bool = True,
+        slot: str = "",
+    ) -> None:
+        with self._schedule_lock:
+            if slot and self._sync_timers.get(slot) is not None:
+                self._sync_timers[slot] = None
+        if self._stop_event.is_set() or not self.auto_sync_enabled:
+            return
+        try:
+            if kind == "edu":
+                self.engine.sync_runs_incremental(log_dir=self.log_dir, async_snapshot=True)
+            elif kind == "battle":
+                res = self.engine.sync_battles_incremental(log_dir=self.log_dir)
+                # PVP / 协会赛明文 JSON 可能在退出结算画面数秒后才落盘，首次未命中时安排 1 次轻补查（~7ms）
+                if (
+                    allow_followup
+                    and mode != "holy_mountain"
+                    and not res.get("changed")
+                    and self.battle_followup_delay_sec > 0.0
+                    and not self._stop_event.is_set()
+                ):
+                    self._schedule_auto_sync(
+                        "battle",
+                        mode=mode,
+                        delay=self.battle_followup_delay_sec,
+                        allow_followup=False,
+                        slot="battle_followup",
+                    )
+        except Exception:
+            pass
+
+    def _handle_mirror_events(self, events: list[dict]) -> None:
+        if not events or not self.auto_sync_enabled or self._stop_event.is_set():
+            return
+        edu_hit = False
+        battle_mode = ""
+        battle_hit = False
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            ek = ev.get("kind")
+            if ek == "edu_settled":
+                edu_hit = True
+            elif ek == "battle_settled":
+                battle_hit = True
+                m = str(ev.get("mode") or "")
+                if m == "holy_mountain" or not battle_mode:
+                    battle_mode = m
+        if edu_hit:
+            self._schedule_auto_sync("edu")
+        if battle_hit:
+            self._schedule_auto_sync("battle", mode=battle_mode, allow_followup=True)
+
+    def _probe_log_activity_sig(self) -> tuple[float, str, float, int]:
+        """仅靠两次 os.stat 探测日志目录与当前文件是否发生增长，零文件读取开销。"""
+        ld = self.log_dir or ""
+        dir_mt = _file_mtime(ld) if ld else -1.0
+        lp = ""
+        if self.tailer is not None and self.tailer.log_path:
+            lp = self.tailer.log_path
+        if lp:
+            try:
+                st = os.stat(lp)
+                return (dir_mt, lp, st.st_mtime, st.st_size)
+            except OSError:
+                return (dir_mt, lp, -1.0, -1)
+        return (dir_mt, "", -1.0, -1)
+
+    def start_auto_sync_watcher(self) -> None:
+        """启动极轻量后台日志守望：仅在日志文件真的写入新内容时增量读取几行并触发自动同步。"""
+        if not self.auto_sync_enabled:
+            return
+        with self._schedule_lock:
+            if self._watcher_thread is not None and self._watcher_thread.is_alive():
+                return
+            self._stop_event.clear()
+
+            def _watch_loop() -> None:
+                while not self._stop_event.wait(self.watch_interval_sec):
+                    if not self.auto_sync_enabled or not self.log_dir or not os.path.isdir(self.log_dir):
+                        continue
+                    sig = self._probe_log_activity_sig()
+                    if self.attached and sig == self._last_watched_sig:
+                        continue
+                    evs: list[dict] = []
+                    with self._lock:
+                        try:
+                            evs = self._ensure_attached()
+                        except Exception:
+                            evs = []
+                        self._last_watched_sig = self._probe_log_activity_sig()
+                    if evs:
+                        self._handle_mirror_events(evs)
+
+            th = threading.Thread(target=_watch_loop, daemon=True, name="lqsn-auto-sync-watcher")
+            self._watcher_thread = th
+            th.start()
+
+    def _ensure_attached(self) -> list[dict]:
         if not self.log_dir or not os.path.isdir(self.log_dir):
             self.last_error = f"未找到游戏日志目录: {self.log_dir}"
-            return
+            return []
         if self.tailer is None:
             self.tailer = LiveLogMirror(self.log_dir)
         if not self.attached:
             self.attached = self.tailer.attach_latest()
-        else:
-            self.tailer.poll()
+            return []
+        return self.tailer.poll() or []
 
     @staticmethod
     def _detect_processes() -> dict[str, bool]:
@@ -3565,13 +4151,18 @@ class LiveMonitor:
         return out
 
     def get_snapshot(self) -> dict:
+        polled_evs: list[dict] = []
         with self._lock:
             try:
-                self._ensure_attached()
+                polled_evs = self._ensure_attached()
                 self.last_error = ""
             except Exception as e:
                 self.last_error = str(e)
-
+            self._last_watched_sig = self._probe_log_activity_sig()
+        if polled_evs:
+            self._handle_mirror_events(polled_evs)
+        sync_meta = self.engine.get_sync_meta()
+        with self._lock:
             procs = self._detect_processes()
             if not self.tailer or not self.tailer.log_path:
                 return {
@@ -3581,6 +4172,7 @@ class LiveMonitor:
                     "error": self.last_error,
                     "processes": procs,
                     "timestamp": time.strftime("%H:%M:%S"),
+                    "sync_meta": sync_meta,
                 }
 
             st = self.tailer.state
@@ -3675,6 +4267,7 @@ class LiveMonitor:
                         ),
                     },
                     "recent_lines": list(self.tailer.recent_lines)[-18:],
+                    "sync_meta": sync_meta,
                 }
 
             # 主力与队友信息（局内或结算页展示本局数据）
@@ -3740,22 +4333,37 @@ class LiveMonitor:
                             "ps_cost": int(item.get("ps_cost", 0)),
                             "tags": list(item.get("tags") or [])[:4],
                         })
+                is_sp_gasha_live = bool(
+                    round_type == 1
+                    and hasattr(lc, "is_in_weekday_special_gasha")
+                    and lc.is_in_weekday_special_gasha(st)
+                )
                 if (
-                    (round_type == 2 or (hasattr(lc, "has_weekday_outing") and lc.has_weekday_outing(st)))
+                    (
+                        round_type == 2
+                        or is_sp_gasha_live
+                        or (hasattr(lc, "has_weekday_outing") and lc.has_weekday_outing(st))
+                    )
                     and strat
                     and hasattr(lc, "evaluate_weekend_and_shop")
                 ):
                     wk = lc.evaluate_weekend_and_shop(
                         st,
                         strat,
-                        weekday_train_scored=(scored_live if round_type == 1 else None),
+                        weekday_train_scored=(scored_live if (round_type == 1 and not is_sp_gasha_live) else None),
                     )
                     if isinstance(wk, dict):
                         waka_tag = ""
                         waka_r_d = wk.get("waka_refresh_advice")
                         if isinstance(waka_r_d, dict) and waka_r_d.get("recommend") and waka_r_d.get("short_text"):
                             waka_tag = f" · {waka_r_d['short_text']}"
-                        if round_type == 2 or wk.get("is_gasha_continue") or (wk.get("best_act") or (0, 0))[0] > 0 or not train_top:
+                        if (
+                            round_type == 2
+                            or is_sp_gasha_live
+                            or wk.get("is_gasha_continue")
+                            or (wk.get("best_act") or (0, 0))[0] > 0
+                            or not train_top
+                        ):
                             next_action_summary = (wk.get("best_compact") or wk.get("headline") or "") + waka_tag
                         elif train_top:
                             top0 = train_top[0]
@@ -3808,6 +4416,7 @@ class LiveMonitor:
                     "next_action": next_action_summary,
                 },
                 "recent_lines": list(self.tailer.recent_lines)[-18:],
+                "sync_meta": sync_meta,
             }
 
 
@@ -4323,9 +4932,21 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
                     if not cid_str.isdigit():
                         self._send_json({"error": "缺少有效 char_id"}, HTTPStatus.BAD_REQUEST)
                         return
-                    mode = (qs.get("mode") or ["score"])[0]
+                    mode = (qs.get("mode") or [""])[0]
                     focus = (qs.get("focus") or [""])[0]
-                    self._send_json(engine.get_planner(int(cid_str), mode=mode, focus_stat=focus))
+                    plan_mode = (qs.get("plan_mode") or [""])[0]
+                    target_pos = (qs.get("target_pos") or [""])[0]
+                    equip_mode = (qs.get("equip_mode") or [""])[0]
+                    self._send_json(
+                        engine.get_planner(
+                            int(cid_str),
+                            mode=mode,
+                            focus_stat=focus,
+                            plan_mode=plan_mode,
+                            target_pos=target_pos,
+                            equip_mode=equip_mode,
+                        )
+                    )
                     return
                 if path == "/api/compatibility":
                     self._send_json(engine.get_compatibility_data())
@@ -4522,23 +5143,15 @@ def start_background_server(
     if log_dir:
         live_monitor.set_log_dir(log_dir)
     threading.Thread(target=live_monitor.get_snapshot, daemon=True).start()
+    live_monitor.start_auto_sync_watcher()
 
-    # 后台静默增量同步完赛战绩（含旧版 schema 归档自动重算自愈）
-    if log_dir and os.path.isdir(log_dir):
+    # 后台静默增量同步完赛战绩与战报（含旧版 schema 归档自动重算自愈）
+    if (log_dir and os.path.isdir(log_dir)) or (docs_dir and os.path.isdir(docs_dir)):
         def _auto_upgrade_stale_runs() -> None:
             try:
-                import analyzer as _az
-                _az.LOG_DIR = log_dir
-                _az.extract_all_runs(
-                    strategy_name=(engine.strategy_name or "training_flow"),
-                    force_rebuild=False,
-                    log_dir=log_dir,
-                )
-                engine.invalidate_caches()
-                try:
-                    export_static_snapshot(engine)
-                except Exception:
-                    pass
+                if log_dir and os.path.isdir(log_dir):
+                    engine.sync_runs_incremental(docs_dir=docs_dir, log_dir=log_dir, async_snapshot=False)
+                engine.sync_battles_incremental(docs_dir=docs_dir, log_dir=log_dir)
             except Exception:
                 pass
         threading.Thread(target=_auto_upgrade_stale_runs, daemon=True).start()
@@ -4586,14 +5199,26 @@ def main() -> None:
     live_monitor = LiveMonitor(engine)
     if l_dir:
         live_monitor.set_log_dir(l_dir)
-    # 后台预热实时日志 tailer，避免首次点击监控页等待
+    # 后台预热实时日志 tailer 并启动零空转事件驱动自动同步守望
     threading.Thread(target=live_monitor.get_snapshot, daemon=True).start()
+    live_monitor.start_auto_sync_watcher()
+
+    # 后台静默做一次启动增量同步（确保刚启动时新完赛育成与战报均已就绪）
+    if (l_dir and os.path.isdir(l_dir)) or (d_dir and os.path.isdir(d_dir)):
+        def _startup_sync() -> None:
+            try:
+                if l_dir and os.path.isdir(l_dir):
+                    engine.sync_runs_incremental(docs_dir=d_dir, log_dir=l_dir, async_snapshot=True)
+                engine.sync_battles_incremental(docs_dir=d_dir, log_dir=l_dir)
+            except Exception:
+                pass
+        threading.Thread(target=_startup_sync, daemon=True).start()
 
     server = ThreadingHTTPServer((args.host, args.port), make_handler(engine, live_monitor))
     url = f"http://{args.host}:{args.port}"
     print(f"🏀 LQSNCoach 私人作战室已启动：{url}")
     print(f"   离线快照已同步：{snap_path}")
-    print("   按 Ctrl+C 停止服务。")
+    print("   已开启育成/战斗完赛自动增量同步（事件驱动，按 Ctrl+C 停止服务）。")
 
     if args.open:
         threading.Timer(0.4, lambda: webbrowser.open(url)).start()
@@ -4603,6 +5228,7 @@ def main() -> None:
     except KeyboardInterrupt:
         print("\n已停止私人作战室服务。")
     finally:
+        live_monitor.close()
         server.server_close()
 
 

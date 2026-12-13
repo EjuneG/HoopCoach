@@ -1,6 +1,19 @@
 import { state, hooks } from "./state.js";
-import { $, esc, avatarHtml, syncSlidingPill } from "./utils.js";
+import {
+  $,
+  esc,
+  avatarHtml,
+  syncSlidingPill,
+  hasSubstantialContent,
+  setSoftLoading,
+  swapContentSmoothly,
+  setInlineReveal,
+} from "./utils.js";
 import { apiGet } from "./api.js";
+
+let _battleTopbarSig = "";
+let _selectBattleReqSeq = 0;
+let _battleCharReqSeq = 0;
 
 const FOLD_KEY = "lqsn_dash_battle_folds_v2";
 const BATTLE_LIST_INIT = 12;
@@ -135,6 +148,50 @@ export function renderBattlesRoot() {
     state.battlesMode = "all";
   }
 
+  const nextTopbarSig = modeBtns.map((b) => `${b.key}:${b.label}`).join("|");
+  const hasTopbarShell = Boolean(
+    root.querySelector(".battle-topbar") && $("battle-mode-seg") && $("battle-view-seg") && $("battle-workspace")
+  );
+
+  const renderWorkspace = (animate = false) => {
+    const ws = $("battle-workspace");
+    if (!ws) return;
+    const paint = () => {
+      if (state.battlesView === "char") {
+        renderBattleCharWorkspace();
+      } else {
+        renderSingleBattleWorkspace();
+      }
+    };
+    if (animate) {
+      swapContentSmoothly(ws, paint, { animateHeight: false, fade: true });
+    } else {
+      paint();
+    }
+  };
+
+  if (hasTopbarShell && _battleTopbarSig === nextTopbarSig) {
+    // 顶部模式/视角栏常驻原位更新，滑块顺滑滑动不被重建打断
+    const modeSeg = $("battle-mode-seg");
+    if (modeSeg) {
+      modeSeg.querySelectorAll(".seg-btn").forEach((b) => {
+        b.classList.toggle("active", b.dataset.bmode === state.battlesMode);
+      });
+      syncSlidingPill(modeSeg, ".seg-btn.active", { immediate: false });
+    }
+    const viewSeg = $("battle-view-seg");
+    if (viewSeg) {
+      viewSeg.querySelectorAll(".seg-btn").forEach((b) => {
+        b.classList.toggle("active", b.dataset.bview === state.battlesView);
+      });
+      syncSlidingPill(viewSeg, ".seg-btn.active", { immediate: false });
+    }
+    renderWorkspace(true);
+    return;
+  }
+
+  _battleTopbarSig = nextTopbarSig;
+
   root.innerHTML = `
     <section class="panel battle-topbar">
       <div class="battle-topbar-row">
@@ -153,7 +210,9 @@ export function renderBattlesRoot() {
 
   $("battle-mode-seg")?.querySelectorAll(".seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
-      state.battlesMode = btn.dataset.bmode || "all";
+      const nextMode = btn.dataset.bmode || "all";
+      if (nextMode === state.battlesMode) return;
+      state.battlesMode = nextMode;
       state.battlesListLimit = BATTLE_LIST_INIT;
       if (state.battlesView === "char" && state.battlesMode === "holy_mountain") {
         state.battlesView = "single";
@@ -164,21 +223,19 @@ export function renderBattlesRoot() {
 
   $("battle-view-seg")?.querySelectorAll(".seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
-      state.battlesView = btn.dataset.bview || "single";
+      const nextView = btn.dataset.bview || "single";
+      if (nextView === state.battlesView) return;
+      state.battlesView = nextView;
       renderBattlesRoot();
     });
   });
 
   requestAnimationFrame(() => {
-    syncSlidingPill($("battle-mode-seg"), ".seg-btn.active", true);
-    syncSlidingPill($("battle-view-seg"), ".seg-btn.active", true);
+    syncSlidingPill($("battle-mode-seg"), ".seg-btn.active", { immediate: true });
+    syncSlidingPill($("battle-view-seg"), ".seg-btn.active", { immediate: true });
   });
 
-  if (state.battlesView === "char") {
-    renderBattleCharWorkspace();
-  } else {
-    renderSingleBattleWorkspace();
-  }
+  renderWorkspace(false);
 }
 
 function renderColdStartGuide(data) {
@@ -512,26 +569,36 @@ export async function selectBattle(battleId) {
     }
   });
 
+  const reqSeq = ++_selectBattleReqSeq;
   const detHost = $("battle-detail-area");
   if (!detHost) return;
 
   let detail = state.battleDetailCache[battleId];
   if (!detail) {
-    detHost.innerHTML = `<div class="panel empty-state">正在读取战报明细…</div>`;
+    if (hasSubstantialContent(detHost)) {
+      setSoftLoading(detHost, true);
+    } else {
+      detHost.innerHTML = `<div class="panel empty-state">正在读取战报明细…</div>`;
+    }
     try {
       detail = await apiGet(`/api/battle/${encodeURIComponent(battleId)}`);
+      if (reqSeq !== _selectBattleReqSeq) return;
       state.battleDetailCache[battleId] = detail;
     } catch (err) {
+      if (reqSeq !== _selectBattleReqSeq) return;
+      setSoftLoading(detHost, false);
       detHost.innerHTML = `<div class="panel empty-state">加载战报明细失败：${esc(err.message)}</div>`;
       return;
     }
   }
 
-  if (detail.mode === "holy_mountain") {
-    renderHolyMountainDetail(detHost, detail);
-  } else {
-    renderPvpDetail(detHost, detail);
-  }
+  swapContentSmoothly(detHost, () => {
+    if (detail.mode === "holy_mountain") {
+      renderHolyMountainDetail(detHost, detail);
+    } else {
+      renderPvpDetail(detHost, detail);
+    }
+  }, { animateHeight: false, fade: true });
 }
 
 // ============================================================================
@@ -629,12 +696,14 @@ function renderPvpDetail(host, d) {
             <button type="button" class="seg-btn ${state.battleSubTab === "build" ? "active" : ""}" data-bsub="build">对位配卡 Build</button>
             <button type="button" class="seg-btn ${state.battleSubTab === "triggers" ? "active" : ""}" data-bsub="triggers">技能实际触发</button>
           </div>
-          ${state.battleSubTab === "box" ? `
-            <div class="seg" id="battle-matchup-seg">
-              <button type="button" class="seg-btn ${state.battleMatchupMode === "teams" ? "active" : ""}" data-bmm="teams">分队表</button>
-              <button type="button" class="seg-btn ${state.battleMatchupMode === "pairs" ? "active" : ""}" data-bmm="pairs">1v1 同位对位</button>
+          <div class="hc-reveal-inline hc-reveal-right${state.battleSubTab === "box" ? " is-open" : ""}" id="battle-matchup-seg-wrap" aria-hidden="${state.battleSubTab === "box" ? "false" : "true"}">
+            <div class="hc-reveal-inline-inner">
+              <div class="seg" id="battle-matchup-seg">
+                <button type="button" class="seg-btn ${state.battleMatchupMode === "teams" ? "active" : ""}" data-bmm="teams">分队表</button>
+                <button type="button" class="seg-btn ${state.battleMatchupMode === "pairs" ? "active" : ""}" data-bmm="pairs">1v1 同位对位</button>
+              </div>
             </div>
-          ` : ""}
+          </div>
         </div>
         <div id="battle-workbench-body">${renderWorkbenchBody(d)}</div>
       </section>
@@ -666,51 +735,95 @@ function renderPvpDetail(host, d) {
     btn.addEventListener("click", () => selectBattle(btn.dataset.switchBid));
   });
 
-  host.querySelectorAll("[data-inspect-char]").forEach((btn) => {
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const cid = Number(btn.dataset.inspectChar || 0);
-      if (cid > 0) {
-        state.battleCharId = cid;
-        state.battlesView = "char";
-        renderBattlesRoot();
-      }
+  const bindInspectCharBtns = (scope) => {
+    scope.querySelectorAll("[data-inspect-char]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const cid = Number(btn.dataset.inspectChar || 0);
+        if (cid > 0) {
+          state.battleCharId = cid;
+          state.battlesView = "char";
+          renderBattlesRoot();
+        }
+      });
     });
-  });
+  };
+  bindInspectCharBtns(host);
+
+  const refreshWorkbench = () => {
+    const wb = $("battle-workbench-body");
+    if (!wb) return;
+    swapContentSmoothly(wb, () => {
+      wb.innerHTML = renderWorkbenchBody(d);
+      bindInspectCharBtns(wb);
+    });
+  };
 
   $("battle-subtab-seg")?.querySelectorAll(".seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
-      state.battleSubTab = btn.dataset.bsub || "box";
-      renderPvpDetail(host, d);
+      const nextSub = btn.dataset.bsub || "box";
+      if (nextSub === state.battleSubTab) return;
+      state.battleSubTab = nextSub;
+      const seg = $("battle-subtab-seg");
+      seg.querySelectorAll(".seg-btn").forEach((x) => x.classList.toggle("active", x === btn));
+      syncSlidingPill(seg);
+      const matchupWrap = $("battle-matchup-seg-wrap");
+      const matchupSeg = $("battle-matchup-seg");
+      const wasOpen = Boolean(matchupWrap && matchupWrap.classList.contains("is-open"));
+      setInlineReveal(matchupWrap, nextSub === "box", {
+        onOpen: () => {
+          if (matchupSeg && (!wasOpen || !matchupSeg.querySelector(":scope > .slide-indicator.is-ready"))) {
+            syncSlidingPill(matchupSeg, ".seg-btn.active", { immediate: true });
+          }
+        },
+      });
+      refreshWorkbench();
     });
   });
 
   $("battle-matchup-seg")?.querySelectorAll(".seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
-      state.battleMatchupMode = btn.dataset.bmm || "teams";
-      renderPvpDetail(host, d);
+      const nextMm = btn.dataset.bmm || "teams";
+      if (nextMm === state.battleMatchupMode) return;
+      state.battleMatchupMode = nextMm;
+      const seg = $("battle-matchup-seg");
+      seg.querySelectorAll(".seg-btn").forEach((x) => x.classList.toggle("active", x === btn));
+      syncSlidingPill(seg);
+      refreshWorkbench();
     });
   });
 
   $("battle-rounds-seg")?.querySelectorAll(".seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
-      state.battleRoundsOnlyKey = btn.dataset.rkey === "1";
+      const nextOnlyKey = btn.dataset.rkey === "1";
+      if (nextOnlyKey === state.battleRoundsOnlyKey) return;
+      state.battleRoundsOnlyKey = nextOnlyKey;
       const seg = $("battle-rounds-seg");
       seg.querySelectorAll(".seg-btn").forEach((x) => x.classList.toggle("active", x === btn));
       syncSlidingPill(seg);
       const rl = $("battle-rounds-list");
-      if (rl) rl.innerHTML = renderRoundsFlow(d.rounds || []);
+      if (rl) {
+        swapContentSmoothly(rl, () => {
+          rl.innerHTML = renderRoundsFlow(d.rounds || []);
+        });
+      }
     });
   });
 
   const refreshTacticalAxis = () => {
     const body = $("battle-axis-body");
-    if (body) body.innerHTML = renderTacticalAxisBody(d);
+    if (body) {
+      swapContentSmoothly(body, () => {
+        body.innerHTML = renderTacticalAxisBody(d);
+      });
+    }
   };
 
   $("battle-axis-filter-seg")?.querySelectorAll(".seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
-      state.battleAxisFilter = btn.dataset.af || "all";
+      const nextAf = btn.dataset.af || "all";
+      if (nextAf === state.battleAxisFilter) return;
+      state.battleAxisFilter = nextAf;
       const seg = $("battle-axis-filter-seg");
       seg.querySelectorAll(".seg-btn").forEach((x) => x.classList.toggle("active", x === btn));
       syncSlidingPill(seg);
@@ -720,7 +833,9 @@ function renderPvpDetail(host, d) {
 
   $("battle-axis-side-seg")?.querySelectorAll(".seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
-      state.battleAxisSide = btn.dataset.as || "both";
+      const nextAs = btn.dataset.as || "both";
+      if (nextAs === state.battleAxisSide) return;
+      state.battleAxisSide = nextAs;
       const seg = $("battle-axis-side-seg");
       seg.querySelectorAll(".seg-btn").forEach((x) => x.classList.toggle("active", x === btn));
       syncSlidingPill(seg);
@@ -732,12 +847,15 @@ function renderPvpDetail(host, d) {
     saveFoldPref("timeline", e.target.open);
   });
 
+  setInlineReveal($("battle-matchup-seg-wrap"), state.battleSubTab === "box", { immediate: true });
   requestAnimationFrame(() => {
-    syncSlidingPill($("battle-subtab-seg"), ".seg-btn.active", true);
-    syncSlidingPill($("battle-matchup-seg"), ".seg-btn.active", true);
-    syncSlidingPill($("battle-rounds-seg"), ".seg-btn.active", true);
-    syncSlidingPill($("battle-axis-filter-seg"), ".seg-btn.active", true);
-    syncSlidingPill($("battle-axis-side-seg"), ".seg-btn.active", true);
+    syncSlidingPill($("battle-subtab-seg"), ".seg-btn.active", { immediate: true });
+    if (state.battleSubTab === "box") {
+      syncSlidingPill($("battle-matchup-seg"), ".seg-btn.active", { immediate: true });
+    }
+    syncSlidingPill($("battle-rounds-seg"), ".seg-btn.active", { immediate: true });
+    syncSlidingPill($("battle-axis-filter-seg"), ".seg-btn.active", { immediate: true });
+    syncSlidingPill($("battle-axis-side-seg"), ".seg-btn.active", { immediate: true });
   });
 }
 
@@ -1586,12 +1704,18 @@ function renderHolyMountainDetail(host, d) {
 
   $("hm-axis-filter-seg")?.querySelectorAll(".seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
-      state.hmAxisFilter = btn.dataset.haf || "all";
+      const nextHaf = btn.dataset.haf || "all";
+      if (nextHaf === state.hmAxisFilter) return;
+      state.hmAxisFilter = nextHaf;
       const seg = $("hm-axis-filter-seg");
       seg.querySelectorAll(".seg-btn").forEach((x) => x.classList.toggle("active", x === btn));
       syncSlidingPill(seg);
       const body = $("hm-axis-body");
-      if (body) body.innerHTML = renderHmTacticalAxisBody(d);
+      if (body) {
+        swapContentSmoothly(body, () => {
+          body.innerHTML = renderHmTacticalAxisBody(d);
+        });
+      }
     });
   });
 
@@ -1600,7 +1724,7 @@ function renderHolyMountainDetail(host, d) {
   });
 
   requestAnimationFrame(() => {
-    syncSlidingPill($("hm-axis-filter-seg"), ".seg-btn.active", true);
+    syncSlidingPill($("hm-axis-filter-seg"), ".seg-btn.active", { immediate: true });
   });
 }
 
@@ -1678,16 +1802,24 @@ export function renderBattleCharWorkspace() {
 }
 
 async function loadAndRenderBattleCharDetail(charId) {
+  const reqSeq = ++_battleCharReqSeq;
   const host = $("battle-char-detail");
   if (!host || !charId) return;
 
   let data = state.battleCharCache[charId];
   if (!data) {
-    host.innerHTML = `<div class="panel empty-state">正在统计实战样本…</div>`;
+    if (hasSubstantialContent(host)) {
+      setSoftLoading(host, true);
+    } else {
+      host.innerHTML = `<div class="panel empty-state">正在统计实战样本…</div>`;
+    }
     try {
       data = await apiGet(`/api/battles/char/${charId}`);
+      if (reqSeq !== _battleCharReqSeq) return;
       state.battleCharCache[charId] = data;
     } catch (err) {
+      if (reqSeq !== _battleCharReqSeq) return;
+      setSoftLoading(host, false);
       host.innerHTML = `<div class="panel empty-state">读取角色实战数据失败：${esc(err.message)}</div>`;
       return;
     }
@@ -1775,42 +1907,44 @@ async function loadAndRenderBattleCharDetail(charId) {
     `
     : `<div class="empty-state">暂无成卡样本</div>`;
 
-  host.innerHTML = `
-    <div class="battle-detail-stack">
-      <section class="panel">
-        <div class="battle-hero-row">
-          <div class="battle-hero-side">
-            ${avatarHtml(data.head, data.name, "avatar-lg")}
-            <div>
-              <div class="battle-hero-teams">
-                <span>${esc(data.show_name || data.name)}</span>
-                ${data.best_pos ? `<span class="badge badge-blue">${esc(data.best_pos)}</span>` : ""}
-                <span class="badge">${esc(data.style || "")}</span>
-                ${(data.role_type || []).map((r) => `<span class="badge badge-gold">${esc(r)}</span>`).join("")}
+  swapContentSmoothly(host, () => {
+    host.innerHTML = `
+      <div class="battle-detail-stack">
+        <section class="panel">
+          <div class="battle-hero-row">
+            <div class="battle-hero-side">
+              ${avatarHtml(data.head, data.name, "avatar-lg")}
+              <div>
+                <div class="battle-hero-teams">
+                  <span>${esc(data.show_name || data.name)}</span>
+                  ${data.best_pos ? `<span class="badge badge-blue">${esc(data.best_pos)}</span>` : ""}
+                  <span class="badge">${esc(data.style || "")}</span>
+                  ${(data.role_type || []).map((r) => `<span class="badge badge-gold">${esc(r)}</span>`).join("")}
+                </div>
+                <div class="panel-sub">累计已采集 ${ov.games || 0} 场实战样本 · 共识别 ${data.version_count || 0} 张不同历史成卡</div>
               </div>
-              <div class="panel-sub">累计已采集 ${ov.games || 0} 场实战样本 · 共识别 ${data.version_count || 0} 张不同历史成卡</div>
             </div>
           </div>
-        </div>
-      </section>
+        </section>
 
-      <section class="panel">
-        <div class="panel-head" style="margin-bottom:12px">
-          <h3 class="panel-title">成卡版本横向验收（共 ${versions.length} 版）</h3>
-        </div>
-        <div class="char-versions-list">${versionsHtml}</div>
-      </section>
-    </div>
-  `;
+        <section class="panel">
+          <div class="panel-head" style="margin-bottom:12px">
+            <h3 class="panel-title">成卡版本横向验收（共 ${versions.length} 版）</h3>
+          </div>
+          <div class="char-versions-list">${versionsHtml}</div>
+        </section>
+      </div>
+    `;
 
-  host.querySelectorAll("[data-jump-bid]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const bid = btn.dataset.jumpBid;
-      if (!bid) return;
-      state.battlesMode = "all";
-      state.battlesView = "single";
-      state.selectedBattleId = bid;
-      renderBattlesRoot();
+    host.querySelectorAll("[data-jump-bid]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const bid = btn.dataset.jumpBid;
+        if (!bid) return;
+        state.battlesMode = "all";
+        state.battlesView = "single";
+        state.selectedBattleId = bid;
+        renderBattlesRoot();
+      });
     });
-  });
+  }, { animateHeight: false, fade: true });
 }

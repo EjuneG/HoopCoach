@@ -428,6 +428,94 @@ class TestNogamiWeekdayExtraOuting(unittest.TestCase):
         self.assertIn("野上外出更优", trough_01)
         self.assertTrue(any(sp.get("style") == "warn" and "野上外出更优" in sp.get("right", "") for sp in specs_01))
 
+    def test_weekday_slot_machine_special_gasha_never_triggers_nogami_outing(self) -> None:
+        """实机回归：无野上阵容（如佐久间）平日经理老虎机弹出 20001..20003 特惠扭蛋（复用 state=11 / edu_item_select_view），
+        弹窗期正常按经理特惠扭蛋估值且不标野上，关窗回主界面立即清池且绝不误报『野上外出更优』；
+        即便真带野上在周五早触发该事件，关窗后也必须清掉已消耗的特惠蛋池防污染。"""
+        st = sm.make_initial_state()
+        st["round_type"] = 1
+        st["exp_round"] = 4  # 第 1 周星期四
+        st["round"] = 4
+        st["ps"] = 121
+        st["gold"] = 120
+        st["ycjm_scene"] = "ycjm01"
+        st["main_char_id"] = 1020  # 佐久间 雨乃（无野上）
+        st["teammate_char_ids"] = [1046, 1030, 1013, 1007, 1020]
+
+        # 1. 经理老虎机下发 20001/20002/20003 特惠扭蛋三选一并进入 state=11 + 打开 edu_item_select_view
+        sm.update_state_from_token(
+            st,
+            """[EDU_MODEL] 更新育成数据 {
+  edu_team_building_data = {
+    activity_effect_cfg_id = 0,
+    edu_common_effect_list = {},
+    edu_team_building_state_data = {
+      is_special_team_building = true,
+      select_cnt = 0,
+      select_team_building_list = {},
+      team_building_list = {
+        { price = { {key = 1,value = 0} }, team_building_cfg_id = 20001, teammate_data_list = {} },
+        { price = { {key = 1,value = 10} }, team_building_cfg_id = 20002, teammate_data_list = {} },
+        { price = { {key = 1,value = 20} }, team_building_cfg_id = 20003, teammate_data_list = {} }
+      }
+    },
+    is_continue = false,
+    selection_cfg_id = 0,
+    weight_distribution = {}
+  }
+}""",
+        )
+        sm.update_ui_state_from_line(st, "[EDU_MODEL]_SwitchState 进入状态: 11 {}")
+        sm.update_ui_state_from_line(
+            st,
+            "[UIManager] <color=cyan>OpenUIView</color> 3004481 true ui.view.education.edu_item.edu_item_select_view",
+        )
+
+        # 弹窗打开期间：正常切 weekend_gashapon 给 3 颗特惠蛋估值，但绝不置 weekday_outing，且文案不含「野上」
+        self.assertFalse(st["weekday_outing"])
+        self.assertFalse(sm.has_weekday_outing(st))
+        self.assertTrue(sm.is_in_weekday_special_gasha(st))
+        self.assertEqual(sm.compute_active_hud_view_mode(st), "weekend_gashapon")
+
+        wk_sp = ev.evaluate_weekend_and_shop(st, self.train_strat)
+        self.assertTrue(wk_sp["is_special_event_gasha"])
+        self.assertFalse(wk_sp["is_weekday_outing"])
+        self.assertFalse(wk_sp["is_two_day_plan"])
+        self.assertIn("经理特惠扭蛋", wk_sp["day_tag"])
+        self.assertNotIn("野上", wk_sp["day_tag"])
+        self.assertNotIn("野上", wk_sp["headline"])
+        self.assertEqual(wk_sp["best_act"], (6, 17))
+        self.assertEqual(len(wk_sp["scored_gashapon"]), 3)
+
+        # 2. 玩家买完关闭弹窗并离开状态 11，回到第 1 周星期四主界面（同一 exp_round=4）
+        sm.update_ui_state_from_line(
+            st,
+            "[UIManager] <color=cyan>CloseUIView</color> 3005302 ui.view.education.edu_item.edu_item_select_view",
+        )
+        sm.update_ui_state_from_line(st, "[EDU_MODEL]_SwitchState 离开状态: 11")
+        sm.update_ui_state_from_line(st, "[EDU_MODEL]_SwitchState 进入状态: 1 {}")
+
+        self.assertEqual(st["gashapon_list"], [])
+        self.assertFalse(st["weekday_outing"])
+        self.assertFalse(sm.has_weekday_outing(st))
+        self.assertFalse(sm.is_in_weekday_special_gasha(st))
+        self.assertEqual(sm.compute_active_hud_view_mode(st), "ycjm01")
+
+        # 3. 即便阵容真的带了野上（1037）且恰逢周五触发经理特惠扭蛋，选完退出后特惠蛋列表同样必须清空，绝不残留冒充野上扭蛋池
+        st_nogami = copy.deepcopy(st)
+        st_nogami["exp_round"] = 5
+        st_nogami["main_char_id"] = 1037
+        st_nogami["gashapon_list"] = [
+            {"idx": 1, "cfg_id": 20001, "price": 0, "mates": 0},
+            {"idx": 2, "cfg_id": 20002, "price": 10, "mates": 0},
+            {"idx": 3, "cfg_id": 20003, "price": 20, "mates": 0},
+        ]
+        sm.update_ui_state_from_line(st_nogami, "[EDU_MODEL]_SwitchState 进入状态: 11 {}")
+        self.assertFalse(st_nogami["weekday_outing"])
+        sm.update_ui_state_from_line(st_nogami, "[EDU_MODEL]_SwitchState 离开状态: 11")
+        self.assertEqual(st_nogami["gashapon_list"], [])
+        self.assertTrue(sm.has_weekday_outing(st_nogami))  # 周五野上本身仍正常可外出（走盲池兜底而非已消耗的20金特惠蛋）
+
 
 class TestIssue24To26GachaWakaNogamiAndShiragami(unittest.TestCase):
     """Issues #24/#25/#26 + #23 补充专项回归：锁包连抽、增强蛋、和歌占卜刷新、野上独立比价、白神商店提示。"""

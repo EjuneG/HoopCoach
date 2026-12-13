@@ -1,5 +1,5 @@
 import { POS_ORDER, HARMONY_BONUS_DEFAULT, state, hooks } from "./state.js";
-import { $, esc, avatarHtml, noteTierName, noteTierBadgeHtml, noteTierTextColor, syncSlidingPill, triggerTempClass } from "./utils.js";
+import { $, esc, avatarHtml, noteTierName, noteTierBadgeHtml, noteTierTextColor, syncSlidingPill, triggerTempClass, hasSubstantialContent, setSoftLoading, swapContentSmoothly } from "./utils.js";
 
 let _prevSandboxSig = null;
 let _pickerCloseTimer = null;
@@ -381,9 +381,10 @@ export function openCompatForCore(charId, autoFill) {
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
-export function openCompatForCombo(charId, note1, note2) {
+export function openCompatForCombo(charId, note1, note2, opts = {}) {
   state.compatCoreId = Number(charId);
   state.compatCoreManual = true;
+  state.compatTargetPos = String(opts.targetPos || "").trim().toUpperCase();
   const resolveSlot = (n) => {
     if (!n || !n.actor_id) return null;
     if (n.note_id) {
@@ -465,6 +466,65 @@ export function renderCompatView() {
   }
 }
 
+function getNotePosAptForPos(noteObj, targetPos) {
+  if (!noteObj || !targetPos) return null;
+  const map = noteObj.pos_aptitudes || {};
+  if (map[targetPos]) return map[targetPos];
+  const st = String(noteObj.position_sticker || "").replace(/[★☆*]/g, "").trim().toUpperCase();
+  if (st === targetPos) {
+    const pCfg = (state.compat && state.compat.rules && state.compat.rules.pos_apt) || {};
+    return { star: null, known: false, trig_prob: Number(pCfg.unknown_prior_prob || 0.15) };
+  }
+  return null;
+}
+
+function calcCompatPosAptOutcome(slotA, slotB, totalCompat, ev, nativePos, targetPos) {
+  const effTarget = String(targetPos || nativePos || "").trim().toUpperCase();
+  if (!effTarget) return null;
+  const pa1 = slotA && slotA.mode === "note" && slotA.note ? getNotePosAptForPos(slotA.note, effTarget) : null;
+  const pa2 = slotB && slotB.mode === "note" && slotB.note ? getNotePosAptForPos(slotB.note, effTarget) : null;
+  if (!pa1 && !pa2) return null;
+
+  const pCfg = (state.compat && state.compat.rules && state.compat.rules.pos_apt) || {};
+  const roundMix = Array.isArray(pCfg.round_mix) && pCfg.round_mix.length ? pCfg.round_mix : [[2, 0.56], [3, 0.44]];
+  const avgTrig = (Number(ev.trigMin || 2) + Number(ev.trigMax || 4)) / 2;
+  let mult = 1.0;
+  if (totalCompat >= 60) mult = 1.10;
+  else if (totalCompat >= 40) mult = 1.06;
+  else if (totalCompat >= 30) mult = 1.00;
+  else mult = Math.max(0.30, Math.min(1.00, (avgTrig / 7.0) * (Number(ev.learnTimes || 1) / 5.0)));
+
+  const p1 = pa1 ? Math.min(0.95, Number(pa1.trig_prob || 0) * mult) : 0;
+  const p2 = pa2 ? Math.min(0.95, Number(pa2.trig_prob || 0) * mult) : 0;
+  const step = [(1 - p1) * (1 - p2), p1 * (1 - p2) + (1 - p1) * p2, p1 * p2];
+  const mixed = [0, 0, 0, 0, 0, 0, 0];
+  for (const [rounds, weight] of roundMix) {
+    let dist = [1];
+    for (let r = 0; r < rounds; r++) {
+      const nxt = new Array(dist.length + 2).fill(0);
+      for (let k = 0; k < dist.length; k++) {
+        if (!dist[k]) continue;
+        nxt[k] += dist[k] * step[0];
+        nxt[k + 1] += dist[k] * step[1];
+        nxt[k + 2] += dist[k] * step[2];
+      }
+      dist = nxt;
+    }
+    for (let k = 0; k < dist.length && k < mixed.length; k++) {
+      mixed[k] += weight * dist[k];
+    }
+  }
+  const isCross = Boolean(nativePos && effTarget !== nativePos);
+  if (isCross) {
+    const pUnlock = mixed.slice(1).reduce((a, b) => a + b, 0);
+    const pPurple = mixed.slice(2).reduce((a, b) => a + b, 0);
+    return { targetPos: effTarget, isCross: true, pUnlock, pPurple, pa1, pa2 };
+  }
+  const pGold = mixed[1] || 0;
+  const pRainbow = mixed.slice(2).reduce((a, b) => a + b, 0);
+  return { targetPos: effTarget, isCross: false, pGold, pRainbow, pa1, pa2 };
+}
+
 export function renderCompatSandbox() {
   const core = getCompatChar(state.compatCoreId);
   const slotA = state.compatSlotA;
@@ -472,6 +532,8 @@ export function renderCompatSandbox() {
   const cA = getSlotContribution(state.compatCoreId, slotA);
   const cB = getSlotContribution(state.compatCoreId, slotB);
   const dupActors = Boolean(slotA && slotB && Number(slotA.actorId) === Number(slotB.actorId));
+  const coreNativePos = String((core && core.pos) || "").trim().toUpperCase();
+  const sandboxTargetPos = String(state.compatTargetPos || coreNativePos).trim().toUpperCase();
 
   const renderPartnerSlot = (which, slot, contrib) => {
     const label = which === "A" ? "笔记槽位 A" : "笔记槽位 B";
@@ -497,6 +559,12 @@ export function renderCompatSandbox() {
       ? (n.friend ? `<span class="badge badge-gold">借:${esc(n.friend)}</span>` : '<span class="badge badge-purple">自备</span>')
       : '<span class="badge">自由模拟</span>';
     const scoreTag = isNote ? noteTierBadgeHtml(n.rank, n.score) : "";
+    const paInfo = isNote ? getNotePosAptForPos(n, sandboxTargetPos) : null;
+    const posAptTag = paInfo
+      ? (paInfo.known && paInfo.star
+        ? `<span class="badge badge-pos-apt">🎯 ${esc(sandboxTargetPos)}适性 ${paInfo.star}★</span>`
+        : `<span class="badge badge-pos-apt is-front">🎯 ${esc(sandboxTargetPos)}适性</span>`)
+      : "";
 
     const simStars = isNote ? [] : normalizeHarmonyStars(Array.isArray(slot.stars) ? slot.stars : slot.star);
     const simBonus = getHarmonyBonus(simStars);
@@ -549,6 +617,7 @@ export function renderCompatSandbox() {
               ${ch ? `<span class="badge">${esc(ch.pos)}</span>` : ""}
               ${noteTag}
               ${scoreTag}
+              ${posAptTag}
             </div>
             <div class="slot-char-sub">
               ${contrib.isSameAsCore ? '<span style="color:var(--red)">▲ 与主力同名，基础关系分为 0</span>' : `基础关系 +${contrib.rel}${contrib.bonus ? ` · 契合 +${contrib.bonus}` : ""}`}
@@ -635,6 +704,7 @@ export function renderCompatSandbox() {
           onPick: (picked) => {
             state.compatCoreId = Number(picked.char.id);
             state.compatCoreManual = true;
+            state.compatTargetPos = "";
             renderCompatView();
           },
         });
@@ -760,6 +830,12 @@ export function renderCompatSandbox() {
   const totalCompat = relTotal + bonusTotal;
   const ev = evaluateCompatNumbers(totalCompat);
   const pct = Math.min(100, Math.round((totalCompat / 65) * 100));
+  const posOut = calcCompatPosAptOutcome(slotA, slotB, totalCompat, ev, coreNativePos, sandboxTargetPos);
+  const posOutBadgeHtml = posOut
+    ? (posOut.isCross
+      ? `<span class="badge badge-cross-unlock" title="跨位转练 ${esc(posOut.targetPos)}（56% 2轮 + 44% 3轮混合分布）">🔓 ${esc(posOut.targetPos)} 解锁${Math.round(posOut.pUnlock * 100)}% · 紫${Math.round(posOut.pPurple * 100)}%</span>`
+      : `<span class="badge badge-pos-outcome" title="本位 ${esc(posOut.targetPos)} 适性整局期望（56% 2轮 + 44% 3轮混合分布）">🌈 ${esc(posOut.targetPos)} 彩${Math.round(posOut.pRainbow * 100)}% · 金${Math.round(posOut.pGold * 100)}%</span>`)
+    : "";
 
   const ticks = [
     { v: 10, lbl: "10 一般" },
@@ -801,6 +877,7 @@ export function renderCompatSandbox() {
         <span class="badge badge-blue">学习 ${ev.learnTimes} 次</span>
         <span class="badge">单次 ${ev.trigMin}~${ev.trigMax} 词条</span>
         <span class="badge badge-green">全场期望 ${ev.expected} 条</span>
+        ${posOutBadgeHtml}
       </div>
       <div class="compat-formula-row num">
         <span>关系分 <strong>${cA.rel} + ${cB.rel} = ${relTotal}</strong></span>
@@ -1097,15 +1174,23 @@ export function computeReverseActivationOffline() {
   };
 }
 
+let _compatRevReqSeq = 0;
+
 export async function loadCompatReverseData() {
   if (!state.compat) return;
+  const reqSeq = ++_compatRevReqSeq;
   if (!state.online) {
     state.compatRevData = computeReverseActivationOffline();
-    renderCompatReverse();
+    renderCompatReverse({ animate: true });
     return;
   }
+  const host = $("compat-reverse-body");
   state.compatRevLoading = true;
-  renderCompatReverse();
+  if (hasSubstantialContent(host)) {
+    setSoftLoading(host, true);
+  } else {
+    renderCompatReverse();
+  }
   try {
     const qs = new URLSearchParams();
     if (state.compatRevType === "note" && state.compatRevNoteId) {
@@ -1116,16 +1201,21 @@ export async function loadCompatReverseData() {
       qs.set("harmony_star", String(revStars.length ? Math.max(...revStars) : 0));
       if (revStars.length) qs.set("harmony_stars", revStars.join(","));
     }
-    state.compatRevData = await apiGet("/api/compatibility/note_activation?" + qs.toString());
+    const nextData = await apiGet("/api/compatibility/note_activation?" + qs.toString());
+    if (reqSeq !== _compatRevReqSeq) return;
+    state.compatRevData = nextData;
   } catch (_) {
+    if (reqSeq !== _compatRevReqSeq) return;
     state.compatRevData = computeReverseActivationOffline();
   } finally {
+    if (reqSeq !== _compatRevReqSeq) return;
     state.compatRevLoading = false;
-    renderCompatReverse();
+    setSoftLoading(host, false);
+    renderCompatReverse({ animate: true });
   }
 }
 
-export function renderCompatReverse() {
+export function renderCompatReverse(opts = {}) {
   const host = $("compat-reverse-body");
   if (!state.compat || !host) return;
   if (!state.compatRevData && !state.compatRevLoading) {
@@ -1266,45 +1356,53 @@ export function renderCompatReverse() {
        </div>`
     : '<div class="panel-sub" style="margin-bottom:12px">◆ 当前池暂无可配对的其他高分笔记，以下展示全图鉴 37 名角色的单卡相性贡献排行：</div>';
 
-  host.innerHTML = `
-    ${heroHtml}
-    ${quickChipsHtml}
-    <div class="compat-filter-bar">
-      <div class="pill-group">
-        ${["ALL", ...POS_ORDER].map((p) => `<button type="button" class="filter-pill ${state.compatRevPos === p ? "active" : ""}" data-rev-pos="${esc(p)}">${esc(p === "ALL" ? "全部位置" : p)}</button>`).join("")}
-      </div>
-      <label class="chk-pill"><input type="checkbox" id="compat-rev-owned" ${state.compatRevOnlyOwned ? "checked" : ""} /><span>仅看已拥有角色</span></label>
-    </div>
-    ${actsHtml}
-    <h3 class="sub-title" style="margin-bottom:10px">◆ 全图鉴单卡相性贡献排行（点任意卡片作为主力 C 进入配对试算）</h3>
-    <div class="compat-partner-grid">
-      ${statics.map((s) => `
-        <div class="partner-card" data-rev-setcore="${s.char_id}">
-          <div class="partner-card-top">
-            ${avatarHtml(s.head, s.char_name, "avatar")}
-            <div class="partner-card-meta">
-              <div class="partner-card-name">
-                <span>${esc(s.char_name)}</span>
-                <span class="badge">${esc(s.pos)}</span>
-                ${s.owned ? '<span style="color:var(--green);font-size:11px">★</span>' : ""}
-              </div>
-              <div class="partner-card-sub">基础关系 +${s.rel}${s.harmony_bonus ? ` · ★专属 +${s.harmony_bonus}` : ""}</div>
-            </div>
-            <span class="partner-rel-badge ${relBadgeClass(s.single_contrib)}">+${s.single_contrib}</span>
-          </div>
-          <div class="partner-card-foot">
-            <div class="partner-badges">
-              ${s.same_pos ? '<span class="badge badge-blue">同位刷彩</span>' : ""}
-              ${s.harmony_bonus ? `<span class="badge badge-gold">${esc(s.harmony_stars_text || `${s.harmony_star}★`)}契合</span>` : ""}
-            </div>
-            <span style="font-size:11px;color:var(--accent)">进试算 →</span>
-          </div>
+  const paintReverse = () => {
+    host.innerHTML = `
+      ${heroHtml}
+      ${quickChipsHtml}
+      <div class="compat-filter-bar">
+        <div class="pill-group">
+          ${["ALL", ...POS_ORDER].map((p) => `<button type="button" class="filter-pill ${state.compatRevPos === p ? "active" : ""}" data-rev-pos="${esc(p)}">${esc(p === "ALL" ? "全部位置" : p)}</button>`).join("")}
         </div>
-      `).join("")}
-    </div>
-  `;
+        <label class="chk-pill"><input type="checkbox" id="compat-rev-owned" ${state.compatRevOnlyOwned ? "checked" : ""} /><span>仅看已拥有角色</span></label>
+      </div>
+      ${actsHtml}
+      <h3 class="sub-title" style="margin-bottom:10px">◆ 全图鉴单卡相性贡献排行（点任意卡片作为主力 C 进入配对试算）</h3>
+      <div class="compat-partner-grid">
+        ${statics.map((s) => `
+          <div class="partner-card" data-rev-setcore="${s.char_id}">
+            <div class="partner-card-top">
+              ${avatarHtml(s.head, s.char_name, "avatar")}
+              <div class="partner-card-meta">
+                <div class="partner-card-name">
+                  <span>${esc(s.char_name)}</span>
+                  <span class="badge">${esc(s.pos)}</span>
+                  ${s.owned ? '<span style="color:var(--green);font-size:11px">★</span>' : ""}
+                </div>
+                <div class="partner-card-sub">基础关系 +${s.rel}${s.harmony_bonus ? ` · ★专属 +${s.harmony_bonus}` : ""}</div>
+              </div>
+              <span class="partner-rel-badge ${relBadgeClass(s.single_contrib)}">+${s.single_contrib}</span>
+            </div>
+            <div class="partner-card-foot">
+              <div class="partner-badges">
+                ${s.same_pos ? '<span class="badge badge-blue">同位刷彩</span>' : ""}
+                ${s.harmony_bonus ? `<span class="badge badge-gold">${esc(s.harmony_stars_text || `${s.harmony_star}★`)}契合</span>` : ""}
+              </div>
+              <span style="font-size:11px;color:var(--accent)">进试算 →</span>
+            </div>
+          </div>
+        `).join("")}
+      </div>
+    `;
 
-  bindReverseControls(host);
+    bindReverseControls(host);
+  };
+
+  if (opts && opts.animate) {
+    swapContentSmoothly(host, paintReverse, { animateHeight: true, fade: true });
+  } else {
+    paintReverse();
+  }
 }
 
 export function bindReverseControls(host) {

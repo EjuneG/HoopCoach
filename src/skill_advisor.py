@@ -1321,12 +1321,12 @@ def _score_single_card(
                 synergy_bonus += -6.0 if mode == "combat" else -3.0
                 parts.append(f"非主属性[{attr}]")
 
-        # 2026-12-01 实战模式校准：外学进攻行为卡带自动战斗 choose_score +1200 强锁出牌优先级；
+        # 2026-12-01 / 12-13 校准：外学进攻行为卡带自动战斗 choose_score +1200 强锁出牌优先级；
         # 若该动作卡仅属次级出手（非核心）且 70%~90% 主属性不在球员推荐属性内（如力量扣篮佐久间拿投射*80%漂移中投），
-        # 实战模式下给予抢牌折减，避免力压看破提升等 T0 通用金被动（score 冲分模式不受影响）。
+        # 双模式下均给予 -8.0 抢牌折减：同品质内战让位于看破提升/通用金（同为 +50 评价分不亏总评），
+        # 跨品质（89.69~101.95 > 最高白技 88.0）在 score 冲分模式下仍稳压白卡保总评。
         if (
-            mode == "combat"
-            and is_action_card
+            is_action_card
             and str((entry or {}).get("skill_trigger_domain") or "") == "shot_action"
             and offense_fit == "secondary"
             and missed_primary_action_attr
@@ -1384,6 +1384,26 @@ def _score_single_card(
         "reason": reason,
         "_priority_tier": priority_tier,
     }
+
+
+def score_skill_for_character(
+    char_id: int,
+    skill_id: int,
+    *,
+    skill_mode: str = "combat",
+) -> dict[str, Any]:
+    """公开单技能评分接口：供笔记配对参谋等模块安全复用双维画像、三色出牌与防守适配评分。"""
+    char_profile = _get_char_profile(int(char_id))
+    offense_profile = get_char_offense_profile(int(char_id))
+    return _score_single_card(
+        0,
+        {"skill_id": int(skill_id)},
+        char_profile,
+        set(),
+        {},
+        offense_profile=offense_profile,
+        skill_mode=normalize_skill_mode(skill_mode),
+    )
 
 
 _UI_RARITY_QUALITY_FALLBACK = {"彩": 4, "SSR": 4, "金": 2, "SR": 2, "蓝": 1, "银": 1, "白": 1, "未知": 0}

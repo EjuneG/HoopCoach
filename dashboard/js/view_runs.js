@@ -1,5 +1,5 @@
 import { STAT_LIST, state } from "./state.js";
-import { $, esc, avatarHtml, equipIcoHtml, computeRunRecords, noteTierName, triggerTempClass } from "./utils.js";
+import { $, esc, avatarHtml, equipIcoHtml, computeRunRecords, noteTierName, triggerTempClass, hasSubstantialContent, setSoftLoading, swapContentSmoothly } from "./utils.js";
 import { apiGet } from "./api.js";
 import {
   getPendingCelebrationsForRun,
@@ -269,10 +269,20 @@ export async function selectRun(runId) {
   state.selectedRunId = runId;
   renderRunsList();
   const area = $("runs-detail-area");
-  area.innerHTML = '<div class="panel empty-state">正在读取单局复盘数据…</div>';
+  const cached = state.runDetailCache[runId];
+  if (cached) {
+    renderSingleRunDetail(cached);
+    return;
+  }
+  if (hasSubstantialContent(area)) {
+    setSoftLoading(area, true);
+  } else {
+    area.innerHTML = '<div class="panel empty-state">正在读取单局复盘数据…</div>';
+  }
   try {
     const d = await fetchRunDetail(runId);
     if (reqSeq !== _selectRunReqSeq) return;
+    setSoftLoading(area, false);
     if (!d) {
       area.innerHTML = '<div class="panel empty-state">未找到该局记录</div>';
       return;
@@ -280,6 +290,7 @@ export async function selectRun(runId) {
     renderSingleRunDetail(d);
   } catch (err) {
     if (reqSeq !== _selectRunReqSeq) return;
+    setSoftLoading(area, false);
     area.innerHTML = `<div class="panel empty-state">读取失败：${esc(err.message)}</div>`;
   }
 }
@@ -768,13 +779,22 @@ export function renderSingleRunDetail(d) {
       });
     });
   }
-  triggerTempClass(area, "detail-fade-in", 220);
+  setSoftLoading(area, false);
+  triggerTempClass(area, "hc-swap-in", 210);
 }
 
 export async function renderRunCompare(idA, idB) {
   const area = $("runs-detail-area");
-  area.innerHTML = '<div class="panel empty-state">正在加载双局对比…</div>';
+  const bothCached = Boolean(state.runDetailCache[idA] && state.runDetailCache[idB]);
+  if (!bothCached) {
+    if (hasSubstantialContent(area)) {
+      setSoftLoading(area, true);
+    } else {
+      area.innerHTML = '<div class="panel empty-state">正在加载双局对比…</div>';
+    }
+  }
   const [a, b] = await Promise.all([fetchRunDetail(idA), fetchRunDetail(idB)]);
+  setSoftLoading(area, false);
   if (!a || !b) {
     area.innerHTML = '<div class="panel empty-state">无法加载对比数据</div>';
     return;
@@ -820,38 +840,40 @@ export async function renderRunCompare(idA, idB) {
     ["经理的超能力", a.note_superpower_trigger_stars != null ? `${a.note_superpower_trigger_stars}★ (${a.note_superpower_trigger_count || 0}次/+${a.note_superpower_stat_gain || 0})` : "未统计", b.note_superpower_trigger_stars != null ? `${b.note_superpower_trigger_stars}★ (${b.note_superpower_trigger_count || 0}次/+${b.note_superpower_stat_gain || 0})` : "未统计", Number(b.note_superpower_trigger_stars || 0) - Number(a.note_superpower_trigger_stars || 0), false],
   ];
 
-  area.innerHTML = `
-    <section class="panel">
-      <div class="panel-head">
-        <div>
-          <h2 class="panel-title">双局对比（B 相对 A 差值）</h2>
-          <p class="panel-sub">A：${esc(a.main_name)} ${a.final_rank} (${esc(a.date_label)}) &nbsp;vs&nbsp; B：${esc(b.main_name)} ${b.final_rank} (${esc(b.date_label)})</p>
+  swapContentSmoothly(area, () => {
+    area.innerHTML = `
+      <section class="panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">双局对比（B 相对 A 差值）</h2>
+            <p class="panel-sub">A：${esc(a.main_name)} ${a.final_rank} (${esc(a.date_label)}) &nbsp;vs&nbsp; B：${esc(b.main_name)} ${b.final_rank} (${esc(b.date_label)})</p>
+          </div>
+          <button type="button" class="action-btn" id="btn-exit-cmp">退出对比</button>
         </div>
-        <button type="button" class="action-btn" id="btn-exit-cmp">退出对比</button>
-      </div>
-      <div class="table-wrap">
-        <table class="data-table">
-          <thead>
-            <tr><th>指标</th><th>A · ${esc(a.main_name)} (${a.final_rank})</th><th>B · ${esc(b.main_name)} (${b.final_rank})</th><th>B - A</th></tr>
-          </thead>
-          <tbody>
-            ${rows.map(([label, va, vb, diff, inv]) => `
-              <tr>
-                <td style="font-weight:600">${esc(label)}</td>
-                <td>${esc(va)}</td>
-                <td>${esc(vb)}</td>
-                <td>${diffSpan(diff, inv)}</td>
-              </tr>
-            `).join("")}
-          </tbody>
-        </table>
-      </div>
-    </section>
-  `;
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr><th>指标</th><th>A · ${esc(a.main_name)} (${a.final_rank})</th><th>B · ${esc(b.main_name)} (${b.final_rank})</th><th>B - A</th></tr>
+            </thead>
+            <tbody>
+              ${rows.map(([label, va, vb, diff, inv]) => `
+                <tr>
+                  <td style="font-weight:600">${esc(label)}</td>
+                  <td>${esc(va)}</td>
+                  <td>${esc(vb)}</td>
+                  <td>${diffSpan(diff, inv)}</td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    `;
 
-  $("btn-exit-cmp").addEventListener("click", () => {
-    state.compareIds = [];
-    renderRunsList();
-    selectRun(b.run_id);
-  });
+    $("btn-exit-cmp").addEventListener("click", () => {
+      state.compareIds = [];
+      renderRunsList();
+      selectRun(b.run_id);
+    });
+  }, { animateHeight: false, fade: true });
 }

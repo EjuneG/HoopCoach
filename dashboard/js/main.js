@@ -1,9 +1,10 @@
 import { state, hooks } from "./state.js";
-import { $, esc, setConnBadge, renderMarkdown, syncSlidingPill, syncAllSliders, triggerTempClass, showNoteUndoToast } from "./utils.js";
-import { loadCoreData } from "./api.js";
+import { $, esc, setConnBadge, renderMarkdown, syncSlidingPill, syncAllSliders, triggerTempClass, showNoteUndoToast, swapContentSmoothly } from "./utils.js";
+import { apiGet, loadCoreData } from "./api.js";
 import {
   isCelebrationEnabled,
   setCelebrationEnabled,
+  syncCelebrationState,
   burstCelebration,
   bindBrandBallEasterEgg,
   exposeCelebrationHelpers,
@@ -44,6 +45,7 @@ import {
   stopLiveLoop,
   startLiveKeepAlive,
   stopLiveKeepAlive,
+  pollLiveBackground,
   pollLiveNow,
   renderLive,
   openLiveDrawer,
@@ -160,12 +162,22 @@ function renderPlansView() {
 
   listEl.querySelectorAll("[data-plan-id]").forEach((el) => {
     el.addEventListener("click", () => {
-      state.selectedPlanId = el.dataset.planId;
-      renderPlansView();
+      const nextId = el.dataset.planId;
+      if (nextId === state.selectedPlanId) return;
+      state.selectedPlanId = nextId;
+      listEl.querySelectorAll("[data-plan-id]").forEach((card) => {
+        card.classList.toggle("active", card.dataset.planId === nextId);
+      });
+      renderSelectedPlanDetail(plans, detailEl, { animate: true });
     });
   });
 
+  renderSelectedPlanDetail(plans, detailEl, { animate: false });
+}
+
+function renderSelectedPlanDetail(plans, detailEl, { animate = false } = {}) {
   const cur = plans.find((p) => p.id === state.selectedPlanId) || plans[0];
+  if (!cur || !detailEl) return;
   const hasChars = (cur.related_chars || []).length > 0;
   const charsRailHtml = hasChars
     ? `
@@ -187,30 +199,38 @@ function renderPlansView() {
     `
     : "";
 
-  detailEl.innerHTML = `
-    <div class="plan-doc-shell ${hasChars ? "has-rail" : ""}">
-      <article class="panel plan-doc-panel">
-        <div class="plan-doc-head">
-          <div class="plan-doc-badges">
-            <span class="badge ${cur.kind === "plan" ? "badge-accent" : "badge-gold"}">${esc(cur.tag)}</span>
-            <span class="badge badge-green">${esc(cur.status)}</span>
-            <span class="panel-sub">文件：<code>${esc(cur.rel_path)}</code> · 更新：${esc(cur.updated_at)}</span>
+  const paintDetail = () => {
+    detailEl.innerHTML = `
+      <div class="plan-doc-shell ${hasChars ? "has-rail" : ""}">
+        <article class="panel plan-doc-panel">
+          <div class="plan-doc-head">
+            <div class="plan-doc-badges">
+              <span class="badge ${cur.kind === "plan" ? "badge-accent" : "badge-gold"}">${esc(cur.tag)}</span>
+              <span class="badge badge-green">${esc(cur.status)}</span>
+              <span class="panel-sub">文件：<code>${esc(cur.rel_path)}</code> · 更新：${esc(cur.updated_at)}</span>
+            </div>
           </div>
-        </div>
-        <div class="md-body">${renderMarkdown(cur.markdown)}</div>
-      </article>
-      ${charsRailHtml}
-    </div>
-  `;
-  triggerTempClass(detailEl, "detail-fade-in", 220);
+          <div class="md-body">${renderMarkdown(cur.markdown)}</div>
+        </article>
+        ${charsRailHtml}
+      </div>
+    `;
 
-  detailEl.querySelectorAll("[data-jump-char]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const cid = Number(btn.dataset.jumpChar);
-      if (!cid) return;
-      openPlannerForChar(cid, { manual: true, scrollTop: true });
+    detailEl.querySelectorAll("[data-jump-char]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const cid = Number(btn.dataset.jumpChar);
+        if (!cid) return;
+        openPlannerForChar(cid, { manual: true, scrollTop: true });
+      });
     });
-  });
+  };
+
+  if (animate) {
+    swapContentSmoothly(detailEl, paintDetail, { animateHeight: false, fade: true });
+  } else {
+    paintDetail();
+    triggerTempClass(detailEl, "hc-swap-in", 210);
+  }
 }
 
 const THEME_STORAGE_KEY = "lqsn_dash_theme_v1";
@@ -264,7 +284,7 @@ function openSettingsDrawer() {
   backdrop.setAttribute("aria-hidden", "false");
   requestAnimationFrame(() => {
     backdrop.classList.add("open");
-    syncSlidingPill($("setting-theme-seg"), ".seg-btn.active", true);
+    syncSlidingPill($("setting-theme-seg"), ".seg-btn.active", { immediate: true });
   });
   if (btn) {
     btn.setAttribute("aria-expanded", "true");
@@ -318,7 +338,7 @@ function updateThemeControls(mode, resolved) {
       el.classList.toggle("active", active);
       el.setAttribute("aria-pressed", active ? "true" : "false");
     });
-    syncSlidingPill(seg, ".seg-btn.active", !state.settingsDrawerOpen);
+    syncSlidingPill(seg, ".seg-btn.active", { immediate: !state.settingsDrawerOpen });
   }
 }
 
@@ -546,6 +566,9 @@ function bindEvents() {
           const resp = await fetch("/api/refresh", { method: "POST", cache: "no-store" });
           if (resp.ok) {
             refreshInfo = await resp.json();
+            if (refreshInfo && refreshInfo.sync_meta) {
+              state.lastSyncMeta = { ...refreshInfo.sync_meta };
+            }
           }
         } catch (_) {}
       }
@@ -598,15 +621,18 @@ function bindEvents() {
   $("trend-char-filter").addEventListener("change", (e) => {
     state.trendChar = e.target.value;
     renderTrendChart();
+    triggerTempClass($("trend-chart"), "hc-swap-in", 200);
   });
   $("trend-range-seg").querySelectorAll(".seg-btn").forEach((b) => {
     b.addEventListener("click", () => {
+      if (b.classList.contains("active")) return;
       const seg = $("trend-range-seg");
       seg.querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
       b.classList.add("active");
       syncSlidingPill(seg);
       state.trendLimit = Number(b.dataset.limit || 0);
       renderTrendChart();
+      triggerTempClass($("trend-chart"), "hc-swap-in", 200);
     });
   });
 
@@ -637,18 +663,31 @@ function bindEvents() {
     state.plannerFocus = e.target.value;
     loadPlanner();
   });
-  $("planner-mode-seg").querySelectorAll(".seg-btn").forEach((b) => {
-    b.addEventListener("click", () => {
-      const seg = $("planner-mode-seg");
-      seg.querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
-      b.classList.add("active");
-      syncSlidingPill(seg);
-      state.plannerMode = b.dataset.mode;
+  const pvpSeg = $("planner-pvp-seg");
+  if (pvpSeg) {
+    pvpSeg.querySelectorAll(".seg-btn").forEach((b) => {
+      b.addEventListener("click", () => {
+        if (b.classList.contains("active")) return;
+        pvpSeg.querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
+        b.classList.add("active");
+        syncSlidingPill(pvpSeg);
+        state.plannerPvpMode = b.dataset.pmode === "pvp_31" ? "pvp_31" : "pvp_22";
+        state.plannerMode = state.plannerPvpMode;
+        loadPlanner();
+      });
+    });
+  }
+  const targetPosSel = $("planner-target-pos-select");
+  if (targetPosSel) {
+    targetPosSel.addEventListener("change", (e) => {
+      state.plannerTargetPos = e.target.value || "";
+      targetPosSel.classList.toggle("is-cross", Boolean(state.plannerTargetPos));
       loadPlanner();
     });
-  });
+  }
   $("planner-note-tab").querySelectorAll(".seg-btn").forEach((b) => {
     b.addEventListener("click", () => {
+      if (b.classList.contains("active")) return;
       const seg = $("planner-note-tab");
       seg.querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
       b.classList.add("active");
@@ -659,6 +698,7 @@ function bindEvents() {
   });
   $("planner-equip-tab").querySelectorAll(".seg-btn").forEach((b) => {
     b.addEventListener("click", () => {
+      if (b.classList.contains("active")) return;
       const seg = $("planner-equip-tab");
       seg.querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
       b.classList.add("active");
@@ -671,12 +711,13 @@ function bindEvents() {
   // Box 下半区控制
   $("box-sub-seg").querySelectorAll(".seg-btn").forEach((b) => {
     b.addEventListener("click", () => {
+      if (b.classList.contains("active")) return;
       const seg = $("box-sub-seg");
       seg.querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
       b.classList.add("active");
       syncSlidingPill(seg);
       state.boxSubTab = b.dataset.btab;
-      renderBoxSubTab();
+      renderBoxSubTab({ animate: true });
     });
   });
   $("box-search").addEventListener("input", (e) => {
@@ -704,6 +745,7 @@ function bindEvents() {
   });
   $("compat-mode-seg").querySelectorAll("[data-cmode]").forEach((b) => {
     b.addEventListener("click", () => {
+      if (b.dataset.cmode === state.compatSubMode) return;
       state.compatSubMode = b.dataset.cmode;
       renderCompatView();
     });
@@ -906,6 +948,112 @@ function bindEvents() {
   $("btn-live-now")?.addEventListener("click", pollLiveNow);
 }
 
+function _normalizeSyncMeta(meta) {
+  if (!meta || typeof meta !== "object") return null;
+  return {
+    runs_rev: Number(meta.runs_rev || 0),
+    battles_rev: Number(meta.battles_rev || 0),
+    pools_rev: Number(meta.pools_rev || 0),
+    runs_mtime: Number(meta.runs_mtime || 0),
+    battles_mtime: Number(meta.battles_mtime || 0),
+    pools_mtime: Number(meta.pools_mtime || 0),
+    last_event: meta.last_event || null,
+  };
+}
+
+async function handleAutoSyncMeta(rawMeta) {
+  if (!state.online) return;
+  const next = _normalizeSyncMeta(rawMeta);
+  if (!next) return;
+  const prev = state.lastSyncMeta;
+  if (!prev) {
+    state.lastSyncMeta = next;
+    return;
+  }
+
+  const runsChanged = next.runs_rev > prev.runs_rev || (next.runs_mtime > 0 && next.runs_mtime > prev.runs_mtime + 0.001);
+  const battlesChanged = next.battles_rev > prev.battles_rev || (next.battles_mtime > 0 && next.battles_mtime > prev.battles_mtime + 0.001);
+  const poolsChanged = next.pools_rev > prev.pools_rev || (next.pools_mtime > 0 && next.pools_mtime > prev.pools_mtime + 0.001);
+  if (!runsChanged && !battlesChanged && !poolsChanged) {
+    return;
+  }
+  if (state.refreshing || state.autoRefreshing) {
+    return;
+  }
+
+  state.lastSyncMeta = next;
+  state.autoRefreshing = true;
+  try {
+    if (runsChanged || poolsChanged) {
+      const prevRuns = (state.overview && state.overview.runs) || [];
+      const prevLatestId = prevRuns.length ? prevRuns[prevRuns.length - 1].run_id : null;
+      const wasViewingLatest = !state.selectedRunId || state.selectedRunId === prevLatestId;
+
+      state.runDetailCache = {};
+      state.plannerData = null;
+      state.compatRevData = null;
+
+      const [ov, box] = await Promise.all([
+        apiGet("/api/overview"),
+        apiGet("/api/box"),
+      ]);
+      state.overview = ov;
+      state.box = box;
+      if (box && [5, 6, 7].includes(Number(box.note_scan_min_rank))) {
+        state.noteScanMinRank = Number(box.note_scan_min_rank);
+      }
+      syncCelebrationState(state.overview, state.box);
+      renderOverview();
+      renderRunsList();
+      initBoxControls();
+      if (state.view === "runs") {
+        const allRuns = (state.overview && state.overview.runs) || [];
+        if (state.compareIds.length === 2) {
+          renderRunCompare(state.compareIds[0], state.compareIds[1]);
+        } else if (wasViewingLatest && allRuns.length) {
+          selectRun(allRuns[allRuns.length - 1].run_id);
+        } else if (state.selectedRunId && allRuns.some((r) => r.run_id === state.selectedRunId)) {
+          selectRun(state.selectedRunId);
+        }
+      }
+      if (state.view === "box") {
+        ensurePlannerReady(true);
+      }
+      if (state.view === "compat") {
+        ensureCompatReady();
+      }
+    }
+
+    if (battlesChanged) {
+      state.battlesData = null;
+      state.battleDetailCache = {};
+      state.battleCharCache = {};
+      if (state.view === "battles") {
+        await ensureBattlesReady(false);
+      } else if (state.view === "overview" && !runsChanged && !poolsChanged) {
+        refreshDailyProgressSilently();
+        refreshRosterSummarySilently();
+      }
+    }
+
+    const ev = next.last_event;
+    const tip = (ev && ev.label)
+      ? `✓ ${ev.label}`
+      : (runsChanged ? "✓ 已自动同步最新育成" : (poolsChanged ? "✓ 已自动同步最新笔记/仓库" : "✓ 已自动同步最新战报"));
+    state.autoSyncBadgeUntil = Date.now() + 2800;
+    setConnBadge(true, tip);
+    setTimeout(() => {
+      if (!state.refreshing && Date.now() >= (state.autoSyncBadgeUntil || 0) && state.liveLast) {
+        updateLivePulseUI(state.liveLast);
+      }
+    }, 2900);
+  } catch (_) {
+    // 静默失败，下次保活或手动刷新会自动追平
+  } finally {
+    state.autoRefreshing = false;
+  }
+}
+
 Object.assign(hooks, {
   switchView,
   selectRun,
@@ -935,6 +1083,7 @@ Object.assign(hooks, {
   updateLivePulseUI,
   renderOverviewLiveBanner,
   renderLive,
+  handleAutoSyncMeta,
   openLiveDrawer,
   closeLiveDrawer,
   openSettingsDrawer,
@@ -947,6 +1096,14 @@ Object.assign(hooks, {
   clearRosterLiveTimer: stopRosterPollTimer,
 });
 
+function _pollLiveOnForeground() {
+  if (!state.online || state.refreshing) return;
+  const now = Date.now();
+  if (now - (state.lastFocusPollAt || 0) < 1500) return;
+  state.lastFocusPollAt = now;
+  pollLiveBackground();
+}
+
 function boot() {
   const initMode = readStoredThemeMode();
   const initResolved = resolveTheme(initMode);
@@ -957,14 +1114,18 @@ function boot() {
   exposeCelebrationHelpers();
   bindEvents();
   window.addEventListener("focus", () => {
-    if (state.online && state.view === "overview") {
+    if (!state.online) return;
+    if (state.view === "overview") {
       refreshRosterSummarySilently();
     }
+    _pollLiveOnForeground();
   });
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && state.online && state.view === "overview") {
+    if (document.hidden || !state.online) return;
+    if (state.view === "overview") {
       refreshRosterSummarySilently();
     }
+    _pollLiveOnForeground();
   });
   requestAnimationFrame(() => syncAllSliders(true));
   if (document.fonts && document.fonts.ready) {

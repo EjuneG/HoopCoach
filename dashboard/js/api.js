@@ -67,6 +67,9 @@ export async function loadCoreData() {
       hooks.updateLivePulseUI?.(d);
       hooks.syncCompatCoreFromLive?.(d, state.view === "compat");
       hooks.syncPlannerCharFromLive?.(d, state.view === "box");
+      if (d && d.sync_meta) {
+        hooks.handleAutoSyncMeta?.(d.sync_meta);
+      }
       if (state.liveDrawerOpen) {
         hooks.renderLive?.(d);
       }

@@ -933,6 +933,144 @@ class TestDashboardApiAndConcurrency(unittest.TestCase):
                 )
                 self.assertEqual(st_bad, 400)
 
+    def test_log_mirror_edu_and_battle_settled_signals(self):
+        import log_mirror as lm
+
+        mirror = lm.LiveLogMirror(self.logs_dir)
+        # 1. 进入育成对局后，局内目标赛不得误触 battle_settled
+        evs_start = mirror._feed_line(
+            "[12-13 19:00:01] [NETWORK] request_call:    education.cs_start_education { initactor_cfg_id = 1002 }\n",
+            record_events=True,
+        )
+        self.assertTrue(mirror.has_edu_run and not mirror.run_ended)
+        self.assertFalse(any(e.get("kind") == "battle_settled" for e in evs_start))
+
+        evs_in_edu_match = mirror._feed_line(
+            "[12-13 19:05:00] [NETWORK] dispatch:    match.sc_match_result { ok = true }\n",
+            record_events=True,
+        )
+        evs_in_edu_view = mirror._feed_line(
+            "[12-13 19:05:01] [UIManager] OpenUIView ui.view.match.result.match_result_main_view\n",
+            record_events=True,
+        )
+        self.assertFalse(any(e.get("kind") == "battle_settled" for e in evs_in_edu_match + evs_in_edu_view))
+
+        # 2. 育成完赛触发 edu_settled
+        evs_end1 = mirror._feed_line(
+            "[12-13 19:10:00] [NETWORK] request_call:    education.cs_end_education {}\n",
+            record_events=True,
+        )
+        evs_end2 = mirror._feed_line(
+            "[12-13 19:10:01] [NETWORK] dispatch:    education.sc_education_result { new_rank = 10500 }\n",
+            record_events=True,
+        )
+        self.assertTrue(any(e.get("kind") == "edu_settled" for e in evs_end1))
+        self.assertTrue(any(e.get("kind") == "edu_settled" for e in evs_end2))
+        self.assertTrue(mirror.run_ended)
+
+        # 3. 局外战斗（圣山 / 竞技场 / 小组杯赛 / 通用局外结算）准确触发 battle_settled
+        cases = [
+            (
+                "[12-13 19:12:00] [NETWORK] dispatch:    match_mirror.sc_point_challenge_match_result { ok = true }\n",
+                "holy_mountain",
+            ),
+            (
+                "[12-13 19:14:00] [NETWORK] dispatch:    pvp.cs_challenge_pvp { ok = true }\n",
+                "arena",
+            ),
+            (
+                "[12-13 19:16:00] [NETWORK] dispatch:    group_pvp.cs_group_pvp_match { ok = true }\n",
+                "group_pvp",
+            ),
+            (
+                "[12-13 19:18:00] [NETWORK] dispatch:    match.sc_match_result { ok = true }\n",
+                "pvp",
+            ),
+            (
+                "[12-13 19:18:01] [UIManager] OpenUIView ui.view.match.result.match_result_main_view\n",
+                "pvp",
+            ),
+        ]
+        for line, expected_mode in cases:
+            evs = mirror._feed_line(line, record_events=True)
+            hit = [e for e in evs if e.get("kind") == "battle_settled"]
+            self.assertEqual(len(hit), 1, f"line should trigger battle_settled: {line}")
+            self.assertEqual(hit[0].get("mode"), expected_mode)
+
+    def test_live_monitor_auto_sync_debounce_and_followup(self):
+        import time
+
+        log_fp = os.path.join(self.logs_dir, "12_13___19_30_00___log.txt")
+        with open(log_fp, "w", encoding="utf-8") as f:
+            f.write("[12-13 19:30:00] [SceneMgr] EnterLobby\n")
+
+        mon = ds.LiveMonitor(
+            self.engine,
+            auto_sync_enabled=True,
+            auto_sync_debounce_sec=0.08,
+            battle_followup_delay_sec=0.12,
+            watch_interval_sec=0.05,
+        )
+        mon.set_log_dir(self.logs_dir)
+        try:
+            edu_calls: list[dict] = []
+            battle_calls: list[dict] = []
+
+            def _fake_sync_runs(**kwargs):
+                edu_calls.append(kwargs)
+                self.engine._record_sync_revision(
+                    runs=True,
+                    pools=True,
+                    event={"kind": "edu", "label": "自动同步 +1 局育成", "ts": "19:30:05", "new_runs": 1, "new_battles": 0},
+                )
+                return {"ok": True, "new_runs": 1, "runs_changed": True}
+
+            def _fake_sync_battles(**kwargs):
+                battle_calls.append(kwargs)
+                # 首次模拟 JSON 尚未落盘，第二次二段补查成功命中
+                if len(battle_calls) == 1:
+                    return {"ok": True, "changed": False, "new_battles": 0, "parsed_files": 0}
+                self.engine._record_sync_revision(
+                    battles=True,
+                    event={"kind": "battle", "label": "自动同步 +1 场战报", "ts": "19:30:06", "new_runs": 0, "new_battles": 1},
+                )
+                return {"ok": True, "changed": True, "new_battles": 1, "parsed_files": 1}
+
+            with (
+                mock.patch.object(self.engine, "sync_runs_incremental", side_effect=_fake_sync_runs),
+                mock.patch.object(self.engine, "sync_battles_incremental", side_effect=_fake_sync_battles),
+            ):
+                # 冷挂载旧内容不应误触任何同步
+                snap0 = mon.get_snapshot()
+                self.assertIn("sync_meta", snap0)
+                time.sleep(0.15)
+                self.assertEqual(len(edu_calls), 0)
+                self.assertEqual(len(battle_calls), 0)
+
+                # 1. 连续写入育成完赛双信号 -> 防抖合并成 1 次 sync_runs_incremental
+                with open(log_fp, "a", encoding="utf-8") as f:
+                    f.write("[12-13 19:31:00] [NETWORK] request_call:    education.cs_end_education {}\n")
+                    f.write("[12-13 19:31:01] [NETWORK] dispatch:    education.sc_education_result { new_rank = 10200 }\n")
+                mon.get_snapshot()
+                time.sleep(0.22)
+                self.assertEqual(len(edu_calls), 1)
+                self.assertEqual(self.engine.get_sync_meta()["runs_rev"], 1)
+
+                # 2. 连续写入竞技场结算双信号 -> 防抖合并后主扫 1 次(未落盘) + 自动二段补查 1 次(命中)
+                with open(log_fp, "a", encoding="utf-8") as f:
+                    f.write("[12-13 19:32:00] [NETWORK] dispatch:    pvp.cs_challenge_pvp { ok = true }\n")
+                    f.write("[12-13 19:32:01] [NETWORK] dispatch:    match.sc_match_result { ok = true }\n")
+                mon.get_snapshot()
+                time.sleep(0.40)
+                self.assertEqual(len(battle_calls), 2)
+                meta_after = mon.get_snapshot()["sync_meta"]
+                self.assertEqual(meta_after["battles_rev"], 1)
+                self.assertEqual(meta_after["last_event"]["label"], "自动同步 +1 场战报")
+                self.assertIn("pools_mtime", meta_after)
+                self.assertIsInstance(meta_after["pools_mtime"], (int, float))
+        finally:
+            mon.close()
+
 
 if __name__ == "__main__":
     unittest.main()

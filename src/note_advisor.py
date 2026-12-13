@@ -56,10 +56,52 @@ DOCS_DIR, LOG_DIR = resolve_game_dirs(interactive_on_missing=False)
 _INITIAL_DOCS_DIR, _INITIAL_LOG_DIR = DOCS_DIR, LOG_DIR
 CHAR_DB_FILE = os.path.join(BASE_DIR, "data", "hoopgirls", "characters.json")
 INHERIT_RULES_FILE = os.path.join(BASE_DIR, "data", "hoopgirls", "inheritance_rules.json")
+SKILL_CATALOG_FILE = os.path.join(BASE_DIR, "data", "skill_catalog.json")
 NOTE_POOL_CACHE_FILE = os.path.join(BASE_DIR, "data", "note_pool.json")
 NOTE_VISUAL_CACHE_FILE = os.path.join(BASE_DIR, "data", "note_visual_cache.json")
 NOTE_OVERRIDES_FILE = os.path.join(BASE_DIR, "config", "note_overrides.json")
 GEMINI_API_BIN = os.path.expanduser("~/.local/bin/gemini-api")
+
+_SKILL_CAT_CACHE: tuple[float, dict[int, dict], dict[str, dict]] = (-1.0, {}, {})
+
+
+def get_skill_catalog_maps() -> tuple[dict[int, dict], dict[str, dict]]:
+    """按 mtime 懒加载 data/skill_catalog.json，返回 (by_id, by_name) 只读索引。"""
+    global _SKILL_CAT_CACHE
+    try:
+        mtime = os.path.getmtime(SKILL_CATALOG_FILE) if os.path.exists(SKILL_CATALOG_FILE) else -1.0
+    except OSError:
+        mtime = -1.0
+    if _SKILL_CAT_CACHE[0] == mtime and (_SKILL_CAT_CACHE[1] or mtime < 0):
+        return _SKILL_CAT_CACHE[1], _SKILL_CAT_CACHE[2]
+    by_id: dict[int, dict] = {}
+    by_name: dict[str, dict] = {}
+    if mtime >= 0:
+        try:
+            with open(SKILL_CATALOG_FILE, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            skills_raw = raw.get("skills") if isinstance(raw, dict) else {}
+            if isinstance(skills_raw, dict):
+                for sid_s, sk in skills_raw.items():
+                    if not isinstance(sk, dict):
+                        continue
+                    try:
+                        sid = int(sid_s)
+                    except (TypeError, ValueError):
+                        continue
+                    rec = dict(sk)
+                    rec["skill_id"] = sid
+                    by_id[sid] = rec
+                    sname = str(rec.get("name") or "").strip()
+                    if sname:
+                        prev = by_name.get(sname)
+                        # 同名多条时优先保留育成 21xxxx 通用池条目
+                        if prev is None or (not (200000 <= int(prev["skill_id"]) < 220000) and 200000 <= sid < 220000):
+                            by_name[sname] = rec
+        except Exception as exc:
+            storage_io.log_throttled_error("note_advisor.load_skill_catalog", exc, context=SKILL_CATALOG_FILE)
+    _SKILL_CAT_CACHE = (mtime, by_id, by_name)
+    return by_id, by_name
 
 STAT_NAMES = dict(game_constants.STAT_NAMES)
 STAT_NAME_TO_ID = dict(game_constants.STAT_NAME_TO_ID)
@@ -598,13 +640,15 @@ def load_static_db():
 
 
 def _parse_entries(entries_raw: str, entries_catalog: dict, chars: Optional[dict] = None) -> dict:
-    """解析单本笔记中的所有词条，提取按目标角色绑定的契合度字典(harmony_targets / harmony_entries)、属性加点、属性上限加点与特殊词条。"""
+    """解析单本笔记中的所有词条，提取按目标角色绑定的契合度字典(harmony_targets / harmony_entries)、属性加点、属性上限加点、技能词条与特殊词条。"""
     harmony_entries: dict[str, list[int]] = {}  # {str(target_actor_id): [star_desc...]}
     stat_bonuses = {}      # {101..106: sum_val}
     cap_bonuses = {}       # {101..106: sum_val}
     stat_stars = {}        # {101..106: sum_star}
     cap_stars = {}         # {101..106: sum_star}
-    special_entries = []   # [(name, star, type_id)]
+    special_entries = []   # [{"entry_id", "name", "star", "type", ...}]
+    skill_entries = []     # [{"id", "skill_id", "name", "rarity", "star", "type": 6}]
+    sk_by_id, _ = get_skill_catalog_maps()
 
     item_re = re.compile(
         r"entry_id\s*=\s*(\d+),\s*entry_star_id\s*=\s*(\d+),\s*entry_type\s*=\s*(\d+),\s*entry_value\s*=\s*\{(.*?)\}",
@@ -621,6 +665,29 @@ def _parse_entries(entries_raw: str, entries_catalog: dict, chars: Optional[dict
             if hm and 1 <= star <= 3:
                 t_aid = str(int(hm.group(1)))
                 harmony_entries.setdefault(t_aid, []).append(star)
+            continue
+
+        if eid == 601 or etype == 6:
+            sm = re.search(r"(?:skill_group|skill_id)\s*=\s*(\d+)", val_raw)
+            sid = int(sm.group(1)) if sm else 0
+            sk_meta = sk_by_id.get(sid) if sid > 0 else None
+            sname = str(sk_meta.get("name") or "").strip() if sk_meta else (f"技能#{sid}" if sid > 0 else "技能")
+            srarity = str(sk_meta.get("rarity") or "").strip() if sk_meta else ""
+            sp_item = {"entry_id": eid, "name": sname, "star": star, "type": etype}
+            if sid > 0:
+                sp_item["skill_id"] = sid
+            if srarity:
+                sp_item["rarity"] = srarity
+            special_entries.append(sp_item)
+            if sid > 0 or (sname and sname != "技能"):
+                skill_entries.append({
+                    "id": sid,
+                    "skill_id": sid,
+                    "name": sname,
+                    "rarity": srarity,
+                    "star": star,
+                    "type": 6,
+                })
             continue
 
         pm = re.search(r"property_id\s*=\s*(\d+),\s*property_value\s*=\s*(-?\d+)", val_raw)
@@ -648,6 +715,7 @@ def _parse_entries(entries_raw: str, entries_catalog: dict, chars: Optional[dict
         "stat_stars": {str(k): v for k, v in sorted(stat_stars.items())},
         "cap_stars": {str(k): v for k, v in sorted(cap_stars.items())},
         "special_entries": special_entries,
+        "skill_entries": skill_entries,
     }
 
 
@@ -735,6 +803,793 @@ def get_note_superpower_info(note: dict) -> dict:
     return {"known": False, "entry_id": 0, "star": None, "ev_per_round": 0.0}
 
 
+# ==================== 位置适性实证触发率与实战 EV 标尺（2026-12-13 实机 21 份日志 / 92 次暴露标定）====================
+VALID_POS_CODES = ("PG", "SG", "SF", "PF", "C")
+POS_APT_EID_TO_POS = {
+    201: "PG", 202: "SG", 203: "SF", 204: "PF", 205: "C",
+    206: "PG", 207: "SG", 208: "SF", 209: "PF", 210: "C",
+}
+POS_APT_NAME_TO_POS = {
+    "控卫": "PG", "分卫": "SG", "小前": "SF", "大前": "PF", "中锋": "C",
+    "PG": "PG", "SG": "SG", "SF": "SF", "PF": "PF", "C": "C",
+}
+# 实机 92 次精准分母暴露标定：1★ 6/66(9.1%) -> 10%、2★ 2/6(33.3%) 平滑 -> 22%、3★ 7/20(35.0%) -> 35%
+# 仅正面视觉扫入未知星按池内星级分布取保守先验 15%
+POS_APT_TRIG_PROB = {1: 0.10, 2: 0.22, 3: 0.35}
+POS_APT_UNKNOWN_PRIOR_PROB = 0.15
+# 实机 70 局完赛归档继承轮数分布：无 #82 固定 2 轮占 55.7%、吃 #82 固定 3 轮占 44.3%（均值 2.44 轮）
+POS_APT_ROUND_MIX = ((2, 0.56), (3, 0.44))
+# 统一终局属性换算标尺：1 eval ≈ 1.35 终局六维属性，基准六维 S_6d≈8800 × 0.74 × 0.72 有效全维系数 ≈ 4500 eval / 100%
+# 即 +1% 全属性期望 = +45 eval（必金 +5% = +225 eval，必彩 +10% = +450 eval）
+POS_APT_FULL_SCALE_EVAL = 4500.0
+# 跨位练卡（开局 duty_suit=0 不可上场）阶跃等效价值：解锁上场为主项，叠加升紫/升金/升彩递进收益
+POS_APT_CROSS_UNLOCK_EVAL = 1800.0
+POS_APT_CROSS_PURPLE_EVAL = 280.0
+POS_APT_CROSS_GOLD_EVAL = 225.0
+POS_APT_CROSS_RAINBOW_EVAL = 225.0
+
+
+def normalize_pos_code(raw) -> str:
+    """将 'PF 大前' / 'C★' / '大前适性' / 'sg' 等统一规范化为 PG/SG/SF/PF/C，无效返回空串。"""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    s_clean = s.replace("★", "").replace("☆", "").replace("*", "").replace("适性", "").strip()
+    first = s_clean.split()[0].upper() if s_clean else ""
+    if first in POS_APT_NAME_TO_POS:
+        return POS_APT_NAME_TO_POS[first]
+    for cn, code in POS_APT_NAME_TO_POS.items():
+        if cn in s_clean:
+            return code
+    return ""
+
+
+def get_note_position_aptitude(note: dict, target_pos: str) -> dict:
+    """
+    提取单本笔记在目标位置 target_pos 上的位置适性星级与单轮基础触发率。
+    严格区分三种状态：
+      - has_apt=True, known=True, star in 1..3：日志/详情背面或正面药丸实测判星，按 1★10% / 2★22% / 3★35% 计价；
+      - has_apt=True, known=False, star=None：仅有位置字母贴纸而无星级实测（或显式 star_known=False），给 15% 保守先验；
+      - has_apt=False：无目标位置适性，触发率 0.0。
+    """
+    tpos = normalize_pos_code(target_pos)
+    if not tpos or not isinstance(note, dict):
+        return {"has_apt": False, "pos": tpos, "star": None, "known": False, "trig_prob": 0.0}
+
+    pl = str(note.get("precision_layer") or "")
+    has_back_detail = pl in ("log_gt", "visual_detail", "visual_full")
+    best_known_star = 0
+    has_front_match = False
+
+    for item in (note.get("special_entries") or []):
+        if not isinstance(item, dict):
+            continue
+        eid = int(item.get("entry_id") or 0)
+        etype = int(item.get("type") or 0)
+        ename = str(item.get("name") or "")
+        epos = POS_APT_EID_TO_POS.get(eid, "")
+        if not epos and (etype == 3 or "适性" in ename):
+            epos = normalize_pos_code(ename)
+        if epos != tpos:
+            continue
+
+        # 正面药丸扫描器 read_real_card_pos_sticker 已按黄/橙红星跨度实测 1~3★ 并写入 special_entries
+        # （旧存量记录为 type=3 + star=1..3 无 entry_id，新版同步写入 entry_id=201..210）；
+        # 仅当缺失有效星级或显式 star_known=False 时降级为未知星先验。
+        raw_star = item.get("star")
+        parsed_star = int(raw_star) if isinstance(raw_star, (int, float)) and int(raw_star) >= 1 else 0
+        if "star_known" in item:
+            item_known = bool(item.get("star_known")) and parsed_star >= 1
+        else:
+            item_known = bool(
+                parsed_star >= 1
+                and (eid in POS_APT_EID_TO_POS or has_back_detail or etype == 3)
+            )
+        if item_known:
+            st = max(1, min(3, parsed_star))
+            if st > best_known_star:
+                best_known_star = st
+        else:
+            has_front_match = True
+
+    if best_known_star > 0:
+        return {
+            "has_apt": True,
+            "pos": tpos,
+            "star": best_known_star,
+            "known": True,
+            "trig_prob": POS_APT_TRIG_PROB[best_known_star],
+        }
+
+    sticker_pos = normalize_pos_code(note.get("position_sticker") or note.get("pos_sticker") or "")
+    if sticker_pos == tpos:
+        has_front_match = True
+
+    if has_front_match:
+        return {
+            "has_apt": True,
+            "pos": tpos,
+            "star": None,
+            "known": False,
+            "trig_prob": POS_APT_UNKNOWN_PRIOR_PROB,
+        }
+    return {
+        "has_apt": False,
+        "pos": tpos,
+        "star": None,
+        "known": has_back_detail,
+        "trig_prob": 0.0,
+    }
+
+
+def calc_position_aptitude_outcome(p1: float, p2: float, is_cross_pos: bool = False) -> dict:
+    """
+    基于每轮两本独立伯努利试验 + 实盘 2/3 轮混合分布 (56%×2轮 + 44%×3轮)，
+    精确解析计算整局触发次数分布、升金/升彩/解锁概率与等效实战 EV 增量。
+    """
+    p1 = max(0.0, min(0.95, float(p1 or 0.0)))
+    p2 = max(0.0, min(0.95, float(p2 or 0.0)))
+    if p1 <= 0.0 and p2 <= 0.0:
+        return {
+            "p_unlock": 0.0 if is_cross_pos else 1.0,
+            "p_purple": 0.0 if is_cross_pos else 1.0,
+            "p_gold": 0.0,
+            "p_rainbow": 0.0,
+            "expected_apt_pct": 0.0,
+            "apt_eval_bonus": 0.0,
+        }
+
+    round_step = [
+        (1.0 - p1) * (1.0 - p2),
+        p1 * (1.0 - p2) + (1.0 - p1) * p2,
+        p1 * p2,
+    ]
+    max_k = max(r for r, _ in POS_APT_ROUND_MIX) * 2
+    mixed = [0.0] * (max_k + 1)
+
+    for rounds, weight in POS_APT_ROUND_MIX:
+        dist = [1.0]
+        for _ in range(rounds):
+            nxt = [0.0] * (len(dist) + 2)
+            for k, pk in enumerate(dist):
+                if pk == 0.0:
+                    continue
+                nxt[k] += pk * round_step[0]
+                nxt[k + 1] += pk * round_step[1]
+                nxt[k + 2] += pk * round_step[2]
+            dist = nxt
+        for k, pk in enumerate(dist):
+            mixed[k] += weight * pk
+
+    if not is_cross_pos:
+        p_gold = mixed[1] if len(mixed) > 1 else 0.0
+        p_rainbow = sum(mixed[2:])
+        exp_pct = 0.05 * p_gold + 0.10 * p_rainbow
+        apt_bonus = exp_pct * POS_APT_FULL_SCALE_EVAL
+        return {
+            "p_unlock": 1.0,
+            "p_purple": 1.0,
+            "p_gold": round(p_gold, 4),
+            "p_rainbow": round(p_rainbow, 4),
+            "expected_apt_pct": round(exp_pct, 4),
+            "apt_eval_bonus": round(apt_bonus, 1),
+        }
+
+    p_unlock = sum(mixed[1:])
+    p_purple = sum(mixed[2:])
+    p_gold_cum = sum(mixed[3:])
+    p_rainbow = sum(mixed[4:])
+    p_gold_exact = mixed[3] if len(mixed) > 3 else 0.0
+    exp_pct = 0.05 * p_gold_exact + 0.10 * p_rainbow
+    apt_bonus = (
+        p_unlock * POS_APT_CROSS_UNLOCK_EVAL
+        + p_purple * POS_APT_CROSS_PURPLE_EVAL
+        + p_gold_cum * POS_APT_CROSS_GOLD_EVAL
+        + p_rainbow * POS_APT_CROSS_RAINBOW_EVAL
+    )
+    return {
+        "p_unlock": round(p_unlock, 4),
+        "p_purple": round(p_purple, 4),
+        "p_gold": round(p_gold_cum, 4),
+        "p_rainbow": round(p_rainbow, 4),
+        "expected_apt_pct": round(exp_pct, 4),
+        "apt_eval_bonus": round(apt_bonus, 1),
+    }
+
+
+# ==================== 实战推荐属性重加权 & 笔记技能/角色专属被动协同（2026-12-13） ====================
+# 白因子(10021~10038)与双属性训练因子(301~306)归属属性映射（取自 inheritance_rules.json）
+WHITE_STAT_EID_TO_PID: dict[int, int] = {
+    10021: 101, 10022: 101, 10023: 101,  # 投射
+    10024: 102, 10025: 102, 10026: 102,  # 弹跳
+    10027: 103, 10028: 103, 10029: 103,  # 防守
+    10030: 104, 10031: 104, 10032: 104,  # 体能
+    10033: 105, 10034: 105, 10035: 105,  # 运控
+    10036: 106, 10037: 106, 10038: 106,  # 意识
+}
+TRAIN_PAIR_EID_TO_PIDS: dict[int, tuple[int, int]] = {
+    301: (101, 102),  # 星菱: 投射+弹跳
+    302: (102, 103),  # 山垣: 弹跳+防守
+    303: (103, 104),  # 御影: 防守+体能
+    304: (104, 105),  # 花咲: 体能+运控
+    305: (105, 106),  # 育英: 运控+意识
+    306: (106, 101),  # 白鸟: 意识+投射
+}
+# 实战模式属性重加权标尺（与 base_eval_score / apt_eval_bonus 同尺：1 eval ≈ 1.35 终局属性）
+# base_eval_score 已对主练上限给 0.17/pt、非主练上限给 0.05/pt、主练基础给 0.10/pt；
+# 实战模式将核心主练上限拉至 0.42/pt（+0.25 增量）、废属性上限归零（-0.05 抵消评分虚分），
+# 将核心主练基础拉至 0.32/pt（+0.22 增量），并对角色专属被动/绝技「受XX影响」第三联动属性按 0.85/0.70 高权加分。
+COMBAT_CAP_TARGET_RATE = 0.42
+COMBAT_STAT_TARGET_RATE = 0.32
+COMBAT_WHITE_TILT_WEIGHT = 16.0
+COMBAT_WHITE_TILT_MIN = -18.0
+COMBAT_WHITE_TILT_MAX = 22.0
+
+# 笔记 #601 技能词条实战协同标尺（零中心先验：未知技能正面视觉卡 = 0.0，避免偏袒 log_gt）
+# 实机 20 份日志实锤：#601 存的是 skill_group，白技词条会同时抬升上位金技出现率（整局出现率 ~83%）。
+NOTE_SKILL_NEUTRAL_SCORE = 88.0
+NOTE_SKILL_POS_SCALE = 0.78
+NOTE_SKILL_NEG_SCALE = 0.45
+NOTE_SKILL_STAR_MULT = {1: 0.80, 2: 1.00, 3: 1.22}
+NOTE_SKILL_BONUS_MIN = -16.0
+NOTE_SKILL_BONUS_MAX = 42.0
+
+_CHARS_STATIC_CACHE: Optional[dict[int, dict]] = None
+_COMBAT_ATTR_PROFILE_CACHE: dict[tuple[int, tuple[int, ...]], dict] = {}
+_NOTE_SKILL_EVAL_CACHE: tuple[float, dict[tuple[int, int, str, int], dict]] = (-1.0, {})
+
+
+def _get_cached_chars_by_id() -> dict[int, dict]:
+    global _CHARS_STATIC_CACHE
+    if _CHARS_STATIC_CACHE is None:
+        _CHARS_STATIC_CACHE = game_constants.load_characters_by_id(path=CHAR_DB_FILE, players_only=True)
+    return _CHARS_STATIC_CACHE
+
+
+def _extract_char_passive_and_ult_text(char_obj: dict) -> tuple[str, str, str, str]:
+    """返回 (passive_name, passive_text, ult_name, ult_text)。"""
+    pas_names: list[str] = []
+    pas_parts: list[str] = []
+    for ext in (char_obj.get("extra_skill_details") or ()):
+        if not isinstance(ext, dict):
+            continue
+        nm = str(ext.get("name") or "").strip()
+        if nm:
+            pas_names.append(nm)
+        if ext.get("desc"):
+            pas_parts.append(str(ext["desc"]))
+        for lv in (ext.get("levels") or ())[:1]:
+            if isinstance(lv, dict) and lv.get("desc"):
+                pas_parts.append(str(lv["desc"]))
+
+    ult = char_obj.get("ultimate_skill") or {}
+    ult_name = str(ult.get("name") or "").strip() if isinstance(ult, dict) else ""
+    ult_parts: list[str] = []
+    if isinstance(ult, dict):
+        if ult.get("desc"):
+            ult_parts.append(str(ult["desc"]))
+        for lv in (ult.get("levels") or ())[:1]:
+            if isinstance(lv, dict) and lv.get("desc"):
+                ult_parts.append(str(lv["desc"]))
+
+    return (
+        "/".join(pas_names),
+        " ".join(pas_parts),
+        ult_name,
+        " ".join(ult_parts),
+    )
+
+
+def _extract_scaling_stat_ids(text: str) -> set[int]:
+    out: set[int] = set()
+    if not text:
+        return out
+    for m in re.finditer(r"受[^）\)]*?(投射|弹跳|防守|体能|运控|意识)影响", text):
+        pid = STAT_NAME_TO_ID.get(m.group(1))
+        if pid:
+            out.add(pid)
+    for m in re.finditer(r"(投射|弹跳|防守|体能|运控|意识)\s*[×\*]", text):
+        pid = STAT_NAME_TO_ID.get(m.group(1))
+        if pid:
+            out.add(pid)
+    return out
+
+
+def _extract_mech_triggers(text: str, *, self_only_filter: bool = False) -> set[str]:
+    """提取专属被动/绝技中的可联动战术触发标签。"""
+    if not text:
+        return set()
+    out: set[str] = set()
+    if "看破" in text and not any(k in text for k in ("对方看破",)):
+        out.add("看破")
+    if "结束前" in text:
+        out.add("后期")
+    # 若文本仅给队友/接球人触发，限制仅保留全队/通用触发类，不强绑自身出手
+    teammate_only = self_only_filter and any(k in text for k in ("接球队友", "接球者", "该队友")) and ("自身" not in text)
+    for kw in ("扣篮", "上篮", "中投", "三分", "突破", "传球", "挡拆", "盖帽", "抢断", "盯防", "篮板", "技卡", "速卡", "力卡"):
+        if kw not in text:
+            continue
+        if kw in ("扣篮", "上篮", "中投", "三分", "突破") and teammate_only:
+            continue
+        if f"降低" in text and kw in ("扣篮", "上篮", "中投", "三分") and ("对方" in text):
+            # 排除「对方降低上篮和扣篮威力」这类敌方弱化描述
+            if re.search(rf"对方[^。]*?{kw}", text) and not re.search(rf"自身[^。]*?{kw}", text):
+                continue
+        out.add(kw)
+    if "后撤步" in text or "横撤步" in text:
+        out.add("三分")
+    if "耐力" in text and ("回复" in text or "吸取" in text or "消耗" in text):
+        out.add("耐力")
+    return out
+
+
+def get_char_combat_attr_profile(
+    core_id: int,
+    rec_stats: Optional[list] = None,
+    char_obj: Optional[dict] = None,
+) -> dict:
+    """
+    构建角色实战模式六维属性权重与专属被动/绝技协同画像（100% 数据驱动，取自 characters.json）：
+    - Tier 1 (1.00): 角色推荐主练属性 (recommend_train / rec_stats)
+    - Tier 1.5 (0.85 / 0.70): 非主练但被专属被动/绝技显式标明「受XX影响」或写入威力公式的联动属性
+      （如 亚理纱-意识、卧云-意识、春澄-意识、洺瑶-体能）
+    - Tier 2 (0.45): 职责/高潜力次级实用属性
+    - Tier 3 (0.10): 实战低效废属性（上限虚分将在实战模式归零）
+    """
+    cid = int(core_id or 0)
+    cobj = char_obj if isinstance(char_obj, dict) and char_obj else _get_cached_chars_by_id().get(cid, {})
+    eff_rec = tuple(sorted({int(x) for x in (rec_stats if rec_stats is not None else get_char_rec_stat_ids(cobj)) if int(x) in STAT_NAMES}))
+    cache_key = (cid, eff_rec)
+    if char_obj is None and cache_key in _COMBAT_ATTR_PROFILE_CACHE:
+        return _COMBAT_ATTR_PROFILE_CACHE[cache_key]
+
+    pas_name, pas_txt, ult_name, ult_txt = _extract_char_passive_and_ult_text(cobj)
+    pas_scale_ids = _extract_scaling_stat_ids(pas_txt)
+    ult_scale_ids = _extract_scaling_stat_ids(ult_txt)
+
+    rec_set = set(eff_rec)
+    roles = {str(r).strip() for r in (cobj.get("role_type") or ()) if str(r).strip()}
+    pot6 = cobj.get("potential_6d") or {}
+
+    weights: dict[int, float] = {}
+    tiers: dict[int, str] = {}
+    extra_passive_ids: list[int] = []
+    extra_ult_ids: list[int] = []
+
+    for pid, pname in STAT_NAMES.items():
+        if pid in rec_set:
+            weights[pid] = 1.00
+            tiers[pid] = "rec"
+        elif pid in pas_scale_ids:
+            weights[pid] = 0.85
+            tiers[pid] = "passive_scale"
+            extra_passive_ids.append(pid)
+        elif pid in ult_scale_ids:
+            weights[pid] = 0.70
+            tiers[pid] = "ult_scale"
+            extra_ult_ids.append(pid)
+        else:
+            pot_val = int(pot6.get(pname) or 0)
+            is_sec = (
+                pot_val >= 200
+                or ("防守者" in roles and pid == 103)
+                or ("篮板手" in roles and pid in (102, 104))
+                or ("组织者" in roles and pid in (105, 106))
+            )
+            if is_sec:
+                weights[pid] = 0.45
+                tiers[pid] = "secondary"
+            else:
+                weights[pid] = 0.10
+                tiers[pid] = "dump"
+
+    pas_triggers = _extract_mech_triggers(pas_txt, self_only_filter=True)
+    ult_triggers = _extract_mech_triggers(ult_txt, self_only_filter=True) - pas_triggers
+
+    profile = {
+        "char_id": cid,
+        "rec_set": rec_set,
+        "weights": weights,
+        "tiers": tiers,
+        "passive_scale_ids": sorted(pas_scale_ids),
+        "extra_passive_ids": sorted(extra_passive_ids),
+        "extra_ult_ids": sorted(extra_ult_ids),
+        "passive_name": pas_name,
+        "ult_name": ult_name,
+        "passive_triggers": pas_triggers,
+        "ult_triggers": ult_triggers,
+    }
+    if char_obj is None:
+        _COMBAT_ATTR_PROFILE_CACHE[cache_key] = profile
+    return profile
+
+
+def calc_note_combat_attr_bonus(note: dict, attr_profile: dict) -> dict:
+    """
+    计算单本笔记在实战模式下相对评分模式的「推荐属性 + 专属被动联动属性」增量 EV：
+    - 上限因子：核心主练 +0.25/pt、被动/绝技联动高权加分、低效废属性 -0.05/pt（抵消评分虚分）
+    - 基础属性因子：核心主练 +0.22/pt、被动/绝技联动高权加分、废属性 +0
+    - 背面已知白因子(10021~10038)：采用零均值倾斜度加分，确保仅扫正面的视觉卡保持 0.0 无偏先验。
+    """
+    if not isinstance(note, dict) or not attr_profile:
+        return {"eval_bonus": 0.0, "cap_delta": 0.0, "stat_delta": 0.0, "white_tilt": 0.0, "tags": []}
+
+    weights: dict[int, float] = attr_profile.get("weights") or {}
+    tiers: dict[int, str] = attr_profile.get("tiers") or {}
+    rec_set: set[int] = attr_profile.get("rec_set") or set()
+    if not weights:
+        return {"eval_bonus": 0.0, "cap_delta": 0.0, "stat_delta": 0.0, "white_tilt": 0.0, "tags": []}
+
+    cap_delta = 0.0
+    stat_delta = 0.0
+    tags: list[str] = []
+    seen_tags: set[str] = set()
+
+    def _add_tag(t: str) -> None:
+        if t and t not in seen_tags:
+            seen_tags.add(t)
+            tags.append(t)
+
+    for k_str, v in (note.get("cap_bonuses") or {}).items():
+        try:
+            pid, val = int(k_str), int(v)
+        except (TypeError, ValueError):
+            continue
+        if val <= 0 or pid not in weights:
+            continue
+        w = weights[pid]
+        tier = tiers.get(pid, "dump")
+        if pid in rec_set:
+            # base 已给 0.17/pt，目标 0.42/pt
+            cap_delta += val * (COMBAT_CAP_TARGET_RATE - 0.17)
+            _add_tag(f"主练{STAT_NAMES[pid]}上限")
+        elif w <= 0.12:
+            # 废属性上限归零（抵消 base 的 total_cap_gain * 0.05）
+            cap_delta -= val * 0.05
+        else:
+            cap_delta += val * (COMBAT_CAP_TARGET_RATE * w - 0.05)
+            if tier == "passive_scale":
+                _add_tag(f"被动联动·{STAT_NAMES[pid]}上限")
+            elif tier == "ult_scale":
+                _add_tag(f"绝技联动·{STAT_NAMES[pid]}上限")
+
+    for k_str, v in (note.get("stat_bonuses") or {}).items():
+        try:
+            pid, val = int(k_str), int(v)
+        except (TypeError, ValueError):
+            continue
+        if val <= 0 or pid not in weights:
+            continue
+        w = weights[pid]
+        tier = tiers.get(pid, "dump")
+        if pid in rec_set:
+            # base 已给 0.10/pt，目标 0.32/pt
+            stat_delta += val * (COMBAT_STAT_TARGET_RATE - 0.10)
+        elif w > 0.12:
+            stat_delta += val * (COMBAT_STAT_TARGET_RATE * w)
+            if tier == "passive_scale":
+                _add_tag(f"被动联动·{STAT_NAMES[pid]}")
+            elif tier == "ult_scale":
+                _add_tag(f"绝技联动·{STAT_NAMES[pid]}")
+
+    # 零均值白因子倾斜度（仅当背面存在 ≥6 条 10021~10038 白因子时启用，正面视觉卡自然为 0.0）
+    white_tilt = 0.0
+    white_by_pid: dict[int, list[int]] = {}
+    all_w_stars: list[int] = []
+    for item in (note.get("special_entries") or ()):
+        if not isinstance(item, dict):
+            continue
+        eid = int(item.get("entry_id") or 0)
+        pid = WHITE_STAT_EID_TO_PID.get(eid)
+        if pid:
+            st = max(1, min(3, int(item.get("star") or 1)))
+            white_by_pid.setdefault(pid, []).append(st)
+            all_w_stars.append(st)
+    if len(all_w_stars) >= 6:
+        mean_star = sum(all_w_stars) / float(len(all_w_stars))
+        mean_w = sum(weights.values()) / float(len(weights))
+        raw_tilt = 0.0
+        for pid, w in weights.items():
+            sts = white_by_pid.get(pid)
+            if not sts:
+                continue
+            avg_st = sum(sts) / float(len(sts))
+            raw_tilt += (w - mean_w) * (avg_st - mean_star)
+        white_tilt = max(COMBAT_WHITE_TILT_MIN, min(COMBAT_WHITE_TILT_MAX, raw_tilt * COMBAT_WHITE_TILT_WEIGHT))
+
+    total = cap_delta + stat_delta + white_tilt
+    return {
+        "eval_bonus": round(total, 1),
+        "cap_delta": round(cap_delta, 1),
+        "stat_delta": round(stat_delta, 1),
+        "white_tilt": round(white_tilt, 1),
+        "tags": tags[:2],
+    }
+
+
+def _extract_note_resolved_skills(note: dict) -> list[dict]:
+    """提取单本笔记中已实锤的 #601 技能词条（兼容 log_gt 与 visual_detail），解析出 skill_id / name / rarity / star。"""
+    if not isinstance(note, dict):
+        return []
+    sk_by_id, sk_by_name = get_skill_catalog_maps()
+    found: list[dict] = []
+    seen_keys: set[tuple[int, str]] = set()
+
+    def _push(raw_sid: int, raw_name: str, raw_star: int, raw_rarity: str = "") -> None:
+        sid = int(raw_sid or 0)
+        nm = str(raw_name or "").strip()
+        if nm in ("", "技能") and sid <= 0:
+            return
+        sk_meta = sk_by_id.get(sid) if sid > 0 else None
+        if sk_meta is None and nm:
+            sk_meta = sk_by_name.get(nm)
+            if sk_meta is not None:
+                sid = int(sk_meta.get("skill_id") or 0)
+        if sk_meta is None and sid <= 0:
+            return
+        eff_name = str((sk_meta or {}).get("name") or nm).strip()
+        eff_rarity = str((sk_meta or {}).get("rarity") or raw_rarity or "").strip()
+        key = (sid, eff_name)
+        if key in seen_keys:
+            return
+        seen_keys.add(key)
+        found.append({
+            "skill_id": sid,
+            "name": eff_name,
+            "rarity": eff_rarity,
+            "star": max(1, min(3, int(raw_star or 1))),
+            "meta": sk_meta,
+        })
+
+    for item in (note.get("skill_entries") or ()):
+        if not isinstance(item, dict):
+            continue
+        _push(
+            int(item.get("skill_id") or item.get("id") or 0),
+            str(item.get("name") or ""),
+            int(item.get("star") or 1),
+            str(item.get("rarity") or ""),
+        )
+
+    for item in (note.get("special_entries") or ()):
+        if not isinstance(item, dict):
+            continue
+        eid = int(item.get("entry_id") or 0)
+        etype = int(item.get("type") or 0)
+        if eid != 601 and etype != 6:
+            continue
+        _push(
+            int(item.get("skill_id") or 0),
+            str(item.get("name") or ""),
+            int(item.get("star") or 1),
+            str(item.get("rarity") or ""),
+        )
+    return found
+
+
+_LATE_GAME_SKILL_NAMES = frozenset({"后程发力", "后段稳固", "后程抢势", "渐入佳境", "终局磐石", "决胜时刻", "尾声爆发"})
+_MID_SHOT_EXTRA_NAMES = frozenset({"稳步精进", "千锤百炼", "中投好手", "中投大师"})
+
+
+def _check_passive_skill_synergy(
+    sk_meta: dict,
+    up_meta: Optional[dict],
+    attr_profile: dict,
+) -> tuple[float, str]:
+    """
+    检查笔记 #601 技能（含其上位金技）是否与目标角色的专属被动/绝技存在直接机制协同。
+    返回 (bonus_points_on_skill_scale, short_label)。
+    """
+    pas_trigs: set[str] = attr_profile.get("passive_triggers") or set()
+    ult_trigs: set[str] = attr_profile.get("ult_triggers") or set()
+    if not pas_trigs and not ult_trigs:
+        return 0.0, ""
+
+    metas = [m for m in (sk_meta, up_meta) if isinstance(m, dict)]
+    names = [str(m.get("name") or "") for m in metas]
+    joined_name = " ".join(names)
+    descs = " ".join(str(m.get("desc") or "") for m in metas)
+    shot_acts: set[str] = set()
+    stance_zones: set[str] = set()
+    pref_styles: set[str] = set()
+    for m in metas:
+        for a in (m.get("shot_actions") or ()):
+            shot_acts.add(str(a))
+        if m.get("stance_zone"):
+            stance_zones.add(str(m["stance_zone"]))
+        if m.get("preferred_style"):
+            pref_styles.add(str(m["preferred_style"]))
+
+    is_enemy_debuff = any(k in joined_name for k in ("制约", "克制", "削减", "打击", "妨碍", "破译"))
+    matched_tags: set[str] = set()
+    if "看破" in joined_name:
+        matched_tags.add("看破")
+    if any(nm in _LATE_GAME_SKILL_NAMES for nm in names) or "比赛结束前" in descs:
+        matched_tags.add("后期")
+    if "中投" in joined_name or any(nm in _MID_SHOT_EXTRA_NAMES for nm in names) or "mid_shot" in shot_acts or "mid" in stance_zones:
+        matched_tags.add("中投")
+    if "三分" in joined_name or "远投" in joined_name or "远程" in joined_name or "three" in shot_acts or "far" in stance_zones:
+        matched_tags.add("三分")
+    if "扣篮" in joined_name or "dunk" in shot_acts:
+        matched_tags.add("扣篮")
+    if "上篮" in joined_name or "layup" in shot_acts:
+        matched_tags.add("上篮")
+    if "突破" in joined_name or "drive" in shot_acts:
+        matched_tags.add("突破")
+    if "传球" in joined_name or "助攻" in joined_name:
+        matched_tags.add("传球")
+    if "挡拆" in joined_name:
+        matched_tags.add("挡拆")
+    if "盖帽" in joined_name:
+        matched_tags.add("盖帽")
+    if "抢断" in joined_name:
+        matched_tags.add("抢断")
+    if "盯防" in joined_name:
+        matched_tags.add("盯防")
+    if "篮板" in joined_name or "卡位" in joined_name:
+        matched_tags.add("篮板")
+    if not is_enemy_debuff:
+        if "体能" in joined_name or ("耐力" in joined_name and "削减" not in joined_name):
+            matched_tags.add("耐力")
+        if "技巧" in pref_styles:
+            matched_tags.add("技卡")
+        if "速度" in pref_styles:
+            matched_tags.add("速卡")
+        if "力量" in pref_styles:
+            matched_tags.add("力卡")
+
+    hit_pas = matched_tags & pas_trigs
+    if hit_pas:
+        # 优先输出最具辨识度的机制关键词
+        prio = ("看破", "后期", "中投", "三分", "扣篮", "上篮", "突破", "盖帽", "抢断", "盯防", "篮板", "挡拆", "传球", "技卡", "速卡", "力卡", "耐力")
+        kw = next((k for k in prio if k in hit_pas), sorted(hit_pas)[0])
+        pts = 8.0 if kw in ("看破", "后期", "中投", "三分", "扣篮", "上篮", "突破", "盖帽", "抢断", "盯防", "篮板") else 6.0
+        return pts, f"被动协同·{kw}"
+
+    hit_ult = matched_tags & ult_trigs
+    if hit_ult:
+        prio = ("看破", "三分", "扣篮", "上篮", "突破", "盖帽", "抢断", "盯防", "篮板", "耐力")
+        kw = next((k for k in prio if k in hit_ult), sorted(hit_ult)[0])
+        # 注：skill_advisor 已为 foresee_synergy 加分，此处叠加温和 +6 避免重复放大
+        pts = 6.0
+        return pts, f"绝技协同·{kw}"
+
+    return 0.0, ""
+
+
+def _score_single_note_skill_for_char(
+    core_id: int,
+    skill_id: int,
+    skill_name: str,
+    star: int,
+    attr_profile: dict,
+) -> dict:
+    """用 skill_advisor 实机校准引擎 + 角色专属被动协同评估单条 #601 技能在实战模式下的零中心 EV 增量。"""
+    global _NOTE_SKILL_EVAL_CACHE
+    sk_by_id, sk_by_name = get_skill_catalog_maps()
+    cat_mtime = _SKILL_CAT_CACHE[0]
+    if _NOTE_SKILL_EVAL_CACHE[0] != cat_mtime:
+        _NOTE_SKILL_EVAL_CACHE = (cat_mtime, {})
+    ckey = (int(core_id), int(skill_id), str(skill_name), int(star))
+    cached = _NOTE_SKILL_EVAL_CACHE[1].get(ckey)
+    if cached is not None:
+        return cached
+
+    sk_meta = sk_by_id.get(skill_id) if skill_id > 0 else sk_by_name.get(skill_name)
+    if not isinstance(sk_meta, dict):
+        return {"eval_bonus": 0.0, "fit": "neutral", "passive_synergy": False, "tag": "", "up_name": ""}
+
+    eff_sid = int(sk_meta.get("skill_id") or skill_id or 0)
+    up_ids = [int(x) for x in (sk_meta.get("replaced_by_skill_ids") or ()) if int(x) > 0]
+    up_sid = up_ids[0] if up_ids else 0
+    up_meta = sk_by_id.get(up_sid) if up_sid > 0 else None
+    up_name = str(up_meta.get("name") or "") if isinstance(up_meta, dict) else ""
+
+    try:
+        try:
+            import skill_advisor as _sa
+        except ImportError:  # pragma: no cover
+            from src import skill_advisor as _sa
+        c1 = _sa.score_skill_for_character(int(core_id), eff_sid, skill_mode="combat")
+        s1 = float(c1.get("score") or NOTE_SKILL_NEUTRAL_SCORE)
+        fit = str(c1.get("offense_fit") or "neutral")
+        if up_sid > 0 and isinstance(up_meta, dict):
+            c2 = _sa.score_skill_for_character(int(core_id), up_sid, skill_mode="combat")
+            s2 = float(c2.get("score") or s1)
+            eff_score = 0.45 * s1 + 0.55 * s2
+            if str(c2.get("offense_fit") or "") == "core":
+                fit = "core"
+            elif str(c2.get("offense_fit") or "") == "mismatch":
+                fit = "mismatch"
+        else:
+            eff_score = s1
+    except Exception:
+        eff_score = NOTE_SKILL_NEUTRAL_SCORE
+        fit = "neutral"
+
+    pas_pts, pas_lbl = _check_passive_skill_synergy(sk_meta, up_meta, attr_profile)
+    # 严防在 skill_advisor 明确判定空转/跨色不符时倒挂发放被动协同大奖
+    if fit == "mismatch" or eff_score < 76.0:
+        pas_pts = 0.0
+        pas_lbl = ""
+
+    raw_delta = (eff_score - NOTE_SKILL_NEUTRAL_SCORE) + pas_pts
+    st_clamped = max(1, min(3, int(star or 1)))
+    if raw_delta >= 0.0:
+        bonus = min(NOTE_SKILL_BONUS_MAX, raw_delta * NOTE_SKILL_POS_SCALE * NOTE_SKILL_STAR_MULT[st_clamped])
+    else:
+        bonus = max(NOTE_SKILL_BONUS_MIN, raw_delta * NOTE_SKILL_NEG_SCALE)
+
+    rarity = str(sk_meta.get("rarity") or "")
+    if pas_lbl:
+        tag = f"{sk_meta.get('name', skill_name)}({pas_lbl})"
+    elif bonus >= 14.0:
+        tag = f"{sk_meta.get('name', skill_name)}({'金技' if rarity == '金' else '契合'})"
+    elif bonus <= -7.0:
+        tag = f"{sk_meta.get('name', skill_name)}(偏错配)"
+    else:
+        tag = str(sk_meta.get("name") or skill_name)
+
+    res = {
+        "skill_id": eff_sid,
+        "name": str(sk_meta.get("name") or skill_name),
+        "rarity": rarity,
+        "star": st_clamped,
+        "up_name": up_name,
+        "eff_score": round(eff_score, 1),
+        "fit": fit,
+        "passive_synergy": bool(pas_lbl),
+        "passive_label": pas_lbl,
+        "eval_bonus": round(bonus, 1),
+        "tag": tag,
+    }
+    _NOTE_SKILL_EVAL_CACHE[1][ckey] = res
+    return res
+
+
+def evaluate_note_skill_synergy(
+    note: dict,
+    core_id: int,
+    attr_profile: dict,
+) -> dict:
+    """
+    评估单本笔记的 #601 技能词条与目标球员实战画像及专属被动/绝技的协同收益：
+    - 仅扫正面未知技能词条的视觉卡返回 known=False, eval_bonus=0.0（零偏差中性先验）；
+    - 日志真值 / 详情扫卡按 skill_group（含上位金技）综合计价，并输出精炼可读标签。
+    """
+    skills = _extract_note_resolved_skills(note)
+    if not skills:
+        return {
+            "known": False,
+            "skills": [],
+            "eval_bonus": 0.0,
+            "primary_skill": None,
+            "passive_synergy": False,
+            "tag": "",
+        }
+
+    evaluated: list[dict] = []
+    total_bonus = 0.0
+    for sk in skills:
+        ev = _score_single_note_skill_for_char(
+            core_id, sk["skill_id"], sk["name"], sk["star"], attr_profile
+        )
+        evaluated.append(ev)
+        total_bonus += float(ev["eval_bonus"])
+
+    total_bonus = max(NOTE_SKILL_BONUS_MIN, min(NOTE_SKILL_BONUS_MAX, total_bonus))
+    evaluated.sort(key=lambda x: (-int(x["passive_synergy"]), -abs(float(x["eval_bonus"])), -int(x["star"])))
+    primary = evaluated[0]
+    return {
+        "known": True,
+        "skills": evaluated,
+        "eval_bonus": round(total_bonus, 1),
+        "primary_skill": primary,
+        "passive_synergy": any(bool(x["passive_synergy"]) for x in evaluated),
+        "tag": primary["tag"],
+    }
+
+
 def format_note_highlights(note: dict, target_rec_stats: Optional[list] = None) -> str:
     """将笔记的核心亮点（上限因子、属性因子、经理超能力、高星剧本/位置因子）浓缩为简短可读标签。"""
     parts = []
@@ -766,9 +1621,12 @@ def format_note_highlights(note: dict, target_rec_stats: Optional[list] = None) 
     high_sp = [
         x for x in sp
         if int(x.get("entry_id") or 0) not in SUPERPOWER_ENTRY_IDS
-        and (x.get("type") in (101, 102, 103, 3) or x.get("star", 1) >= 2)
+        and str(x.get("name") or "").strip() not in ("", "技能")
+        and (x.get("type") in (101, 102, 103, 3, 6) or x.get("star", 1) >= 2)
     ]
     if high_sp:
+        # 优先展示已解析出真名的 #601 技能词条，其次位置适性/高星词条
+        high_sp.sort(key=lambda x: (0 if int(x.get("type") or 0) == 6 else (1 if int(x.get("type") or 0) == 3 else 2), -int(x.get("star") or 0)))
         parts.append(f"{high_sp[0]['name']}{high_sp[0]['star']}★")
     elif note.get("position_sticker"):
         pos_lbl_map = {"PG": "控卫适性", "SG": "分卫适性", "SF": "小前适性", "PF": "大前适性", "C": "中锋适性"}
@@ -1214,6 +2072,64 @@ def sync_note_and_actor_pool(
         for nid_str in list(borrowed_notes.keys()):
             if nid_str in archived_ids:
                 del borrowed_notes[nid_str]
+
+        # 轻量无损回填：历史已扫日志中的 log_gt 笔记若含旧版 #601（仅存占位名 "技能" 缺 skill_id），
+        # 按笔记引用的 last_seen 日志或最新 20 份日志补齐真实 skill_id/skill_name，绝不改动任何视觉水印与归档状态
+        if has_valid_logs:
+            legacy_nids: dict[str, dict] = {}
+            for bucket_dict in (own_notes, borrowed_notes):
+                for nid_str, nb in bucket_dict.items():
+                    if not isinstance(nb, dict) or str(nid_str).startswith("v_"):
+                        continue
+                    if nb.get("skill_entries"):
+                        continue
+                    has_legacy_601 = any(
+                        isinstance(e, dict)
+                        and (int(e.get("entry_id") or 0) == 601 or int(e.get("type") or 0) == 6)
+                        and not int(e.get("skill_id") or 0)
+                        for e in (nb.get("special_entries") or [])
+                    )
+                    if has_legacy_601:
+                        legacy_nids[nid_str] = nb
+            if legacy_nids:
+                cand_log_paths: list[str] = []
+                seen_lp: set[str] = set()
+                for nb in legacy_nids.values():
+                    ls_name = str(nb.get("last_seen") or "").strip()
+                    if ls_name.endswith(".txt"):
+                        p_ls = os.path.join(active_log_dir, ls_name)
+                        if os.path.isfile(p_ls) and p_ls not in seen_lp:
+                            seen_lp.add(p_ls)
+                            cand_log_paths.append(p_ls)
+                for p_recent in sorted(
+                    glob.glob(os.path.join(active_log_dir, "*.txt")),
+                    key=os.path.getmtime,
+                    reverse=True,
+                )[:20]:
+                    if p_recent not in seen_lp:
+                        seen_lp.add(p_recent)
+                        cand_log_paths.append(p_recent)
+                remaining_legacy = set(legacy_nids.keys())
+                for lp in cand_log_paths:
+                    if not remaining_legacy:
+                        break
+                    try:
+                        with open(lp, "r", encoding="utf-8", errors="ignore") as f:
+                            t_bf = f.read()
+                    except Exception:
+                        continue
+                    if "skill_group" not in t_bf:
+                        continue
+                    for m_bf in note_block_re.finditer(t_bf):
+                        nid_bf = str(int(m_bf.group(6)))
+                        if nid_bf not in remaining_legacy:
+                            continue
+                        parsed_bf = _parse_entries(m_bf.group(1), entries_catalog)
+                        if parsed_bf.get("skill_entries"):
+                            nb_ref = legacy_nids[nid_bf]
+                            nb_ref["special_entries"] = parsed_bf["special_entries"]
+                            nb_ref["skill_entries"] = parsed_bf["skill_entries"]
+                            remaining_legacy.discard(nid_bf)
 
         # 同一好友若有更新的助战笔记（严格按真实观测时间谁新听谁，彻底杜绝旧日志反杀新视觉），自动淘汰该好友的旧助战记录
         by_friend = {}
@@ -3267,14 +4183,26 @@ def scan_notes_scrolling(
     }
 
 
-def evaluate_compatibility(core_id: int, note1: dict, note2: dict, rel_scores: dict, rules: dict, rec_stats: Optional[list] = None) -> dict:
+def evaluate_compatibility(
+    core_id: int,
+    note1: dict,
+    note2: dict,
+    rel_scores: dict,
+    rules: dict,
+    rec_stats: Optional[list] = None,
+    plan_mode: str = "score",
+    target_pos: str = "",
+    native_pos: str = "",
+) -> dict:
     """
     精确计算主力球员 core_id 携带 note1 + note2 时的：
     - 基础角色关系分 (同名记 0 分)
     - 契合度词条加成 (1★+2 / 2★+5 / 3★+10)
     - 总相性分、相性等级 (无/差/一般/良/优/极)、开局传承学习次数 (1~5次)
     - 单次触发词条数区间 (min~max) 与全场期望触发总词条数
-    - 综合传承期望评分 (eval_score)：兼顾档位阶跃、笔记评分与核心属性/上限因子契合度
+    - 综合传承期望评分 (eval_score)：
+      * plan_mode="score"：纯评分模式，严守 0.000 零漂移（不计位置适性）
+      * plan_mode="combat"：实战模式，将位置适性（金+5%/彩+10% 或跨位解锁）按同源属性标尺并入动态权衡
     """
     a1 = int(note1["actor_id"])
     a2 = int(note2["actor_id"])
@@ -3382,7 +4310,7 @@ def evaluate_compatibility(core_id: int, note1: dict, note2: dict, rel_scores: d
     sp_ev_per_round = (sp1["ev_per_round"] + sp2["ev_per_round"]) * compat_sp_mult
     sp_score_bonus = sp_ev_per_round * SUPERPOWER_EVAL_WEIGHT
 
-    eval_score = (
+    base_eval_score = (
         expected_total_triggers * 8.0
         + tier_bonus
         + avg_note_score * 0.35
@@ -3391,6 +4319,73 @@ def evaluate_compatibility(core_id: int, note1: dict, note2: dict, rel_scores: d
         + matched_stat_gain * 0.10
         + sp_score_bonus
     )
+
+    norm_mode = "combat" if str(plan_mode or "").strip().lower() == "combat" else "score"
+    eff_native_pos = normalize_pos_code(native_pos)
+    eff_target_pos = normalize_pos_code(target_pos) or eff_native_pos
+    is_cross_pos = bool(eff_target_pos and eff_native_pos and eff_target_pos != eff_native_pos)
+
+    pa1 = get_note_position_aptitude(note1, eff_target_pos)
+    pa2 = get_note_position_aptitude(note2, eff_target_pos)
+    pos_apt_count = int(pa1["has_apt"]) + int(pa2["has_apt"])
+
+    # 契合度对位置适性触发率的温和调节（以 30~39 优档实测为 1.00 基准）
+    if total_compat >= 60:
+        compat_pos_mult = 1.10
+    elif total_compat >= 40:
+        compat_pos_mult = 1.06
+    elif total_compat >= 30:
+        compat_pos_mult = 1.00
+    else:
+        compat_pos_mult = max(0.30, min(1.00, (avg_trig / 7.0) * (learn_times / 5.0)))
+
+    p1_eff = min(0.95, pa1["trig_prob"] * compat_pos_mult) if pa1["has_apt"] else 0.0
+    p2_eff = min(0.95, pa2["trig_prob"] * compat_pos_mult) if pa2["has_apt"] else 0.0
+    apt_outcome = calc_position_aptitude_outcome(p1_eff, p2_eff, is_cross_pos=is_cross_pos)
+
+    # 实战模式新增两项实证维：① 推荐属性 + 角色专属被动/绝技联动属性重加权；② #601 笔记技能词条 × 角色画像/专属被动协同
+    # 评分模式（plan_mode="score"）严守 0.000 零漂移，均保持 0.0。
+    attr_profile = get_char_combat_attr_profile(core_id, rec_stats=rec_stats) if norm_mode == "combat" else None
+    skill_duplicate = False
+    if norm_mode == "combat" and attr_profile is not None:
+        ca1 = calc_note_combat_attr_bonus(note1, attr_profile)
+        ca2 = calc_note_combat_attr_bonus(note2, attr_profile)
+        sk1 = evaluate_note_skill_synergy(note1, core_id, attr_profile)
+        sk2 = evaluate_note_skill_synergy(note2, core_id, attr_profile)
+        combat_attr_bonus = round(float(ca1["eval_bonus"]) + float(ca2["eval_bonus"]), 1)
+        b_sk1 = float(sk1["eval_bonus"])
+        b_sk2 = float(sk2["eval_bonus"])
+        p1_sk = sk1.get("primary_skill") or {}
+        p2_sk = sk2.get("primary_skill") or {}
+        if (
+            p1_sk
+            and p2_sk
+            and (
+                (int(p1_sk.get("skill_id") or 0) > 0 and int(p1_sk.get("skill_id") or 0) == int(p2_sk.get("skill_id") or 0))
+                or (p1_sk.get("name") and p1_sk.get("name") == p2_sk.get("name"))
+            )
+        ):
+            skill_duplicate = True
+            # 同一技能整局仅能学习一次，双本携带同名 #601 词条仅将出现率由 ~83% 抬至 ~97%，次本按 0.20× 边际递减计价
+            if b_sk1 > 0.0 and b_sk2 > 0.0:
+                hi_b, lo_b = (b_sk1, b_sk2) if b_sk1 >= b_sk2 else (b_sk2, b_sk1)
+                skill_eval_bonus = round(hi_b + lo_b * 0.20, 1)
+            else:
+                skill_eval_bonus = round(min(b_sk1, b_sk2) if (b_sk1 < 0.0 and b_sk2 < 0.0) else (b_sk1 + b_sk2), 1)
+        else:
+            skill_eval_bonus = round(b_sk1 + b_sk2, 1)
+    else:
+        ca1 = {"eval_bonus": 0.0, "tags": []}
+        ca2 = {"eval_bonus": 0.0, "tags": []}
+        sk1 = {"known": False, "skills": [], "eval_bonus": 0.0, "primary_skill": None, "passive_synergy": False, "tag": ""}
+        sk2 = {"known": False, "skills": [], "eval_bonus": 0.0, "primary_skill": None, "passive_synergy": False, "tag": ""}
+        combat_attr_bonus = 0.0
+        skill_eval_bonus = 0.0
+
+    apt_eval_bonus = apt_outcome["apt_eval_bonus"] if (norm_mode == "combat" and eff_target_pos) else 0.0
+    raw_combat_total = base_eval_score + (apt_outcome["apt_eval_bonus"] if eff_target_pos else 0.0) + combat_attr_bonus + skill_eval_bonus
+    combat_eval_score = raw_combat_total
+    eval_score = combat_eval_score if norm_mode == "combat" else base_eval_score
 
     return {
         "core_id": core_id,
@@ -3425,6 +4420,40 @@ def evaluate_compatibility(core_id: int, note1: dict, note2: dict, rel_scores: d
         "sp_known_2": sp2["known"],
         "sp_ev_per_round": round(sp_ev_per_round, 1),
         "sp_score_bonus": round(sp_score_bonus, 1),
+        "plan_mode": norm_mode,
+        "native_pos": eff_native_pos,
+        "target_pos": eff_target_pos,
+        "is_cross_pos": is_cross_pos,
+        "pos_apt_has_1": pa1["has_apt"],
+        "pos_apt_has_2": pa2["has_apt"],
+        "pos_apt_star_1": pa1["star"],
+        "pos_apt_star_2": pa2["star"],
+        "pos_apt_known_1": pa1["known"],
+        "pos_apt_known_2": pa2["known"],
+        "pos_apt_count": pos_apt_count,
+        "p_unlock": apt_outcome["p_unlock"],
+        "p_purple": apt_outcome["p_purple"],
+        "p_gold": apt_outcome["p_gold"],
+        "p_rainbow": apt_outcome["p_rainbow"],
+        "expected_apt_pct": apt_outcome["expected_apt_pct"],
+        "apt_eval_bonus": round(apt_eval_bonus, 1),
+        "combat_attr_bonus": round(combat_attr_bonus, 1),
+        "combat_attr_bonus_1": round(float(ca1["eval_bonus"]), 1),
+        "combat_attr_bonus_2": round(float(ca2["eval_bonus"]), 1),
+        "combat_attr_tags_1": list(ca1.get("tags") or []),
+        "combat_attr_tags_2": list(ca2.get("tags") or []),
+        "skill_eval_bonus": round(skill_eval_bonus, 1),
+        "skill_eval_bonus_1": round(float(sk1["eval_bonus"]), 1),
+        "skill_eval_bonus_2": round(float(sk2["eval_bonus"]), 1),
+        "skill_known_1": bool(sk1["known"]),
+        "skill_known_2": bool(sk2["known"]),
+        "skill_primary_1": sk1["primary_skill"],
+        "skill_primary_2": sk2["primary_skill"],
+        "skill_passive_synergy_1": bool(sk1["passive_synergy"]),
+        "skill_passive_synergy_2": bool(sk2["passive_synergy"]),
+        "skill_duplicate": bool(skill_duplicate),
+        "base_eval_score": round(base_eval_score, 1),
+        "combat_eval_score": round(combat_eval_score, 1),
         "eval_score": round(eval_score, 1),
     }
 
@@ -3538,11 +4567,25 @@ def format_auto_breeder_terminal(core_id: int, chars: dict, rel_scores: dict, po
     return "\n".join(lines)
 
 
-def recommend_notes_for_character(core_id: int, chars: dict, rules: dict, rel_scores: dict, pool: dict) -> dict:
+def recommend_notes_for_character(
+    core_id: int,
+    chars: dict,
+    rules: dict,
+    rel_scores: dict,
+    pool: dict,
+    plan_mode: str = "score",
+    target_pos: str = "",
+) -> dict:
     """为指定球员生成「1自备+1好友借用」、「2纯自备」及「助战列表定向淘金」三大最优方案。"""
     char_obj = chars.get(int(core_id), {"id": core_id, "short_name": f"球员{core_id}", "recommend_base_attr": []})
     rec_stats = get_char_rec_stat_ids(char_obj)
     min_rank = int(pool.get("min_kept_rank", 5))
+    norm_mode = "combat" if str(plan_mode or "").strip().lower() == "combat" else "score"
+    native_pos = normalize_pos_code(char_obj.get("best_pos") or "")
+    eff_target_pos = normalize_pos_code(target_pos) if norm_mode == "combat" else native_pos
+    if not eff_target_pos:
+        eff_target_pos = native_pos
+    is_cross_pos = bool(norm_mode == "combat" and eff_target_pos and native_pos and eff_target_pos != native_pos)
 
     own_list = [
         n for n in pool.get("own_notes", {}).values()
@@ -3553,16 +4596,18 @@ def recommend_notes_for_character(core_id: int, chars: dict, rules: dict, rel_sc
 
     borrow_list = list(pool.get("borrowed_notes", {}).values())
 
-    # 数学等价无损剪枝：evaluate_compatibility 对每张笔记的相性贡献仅取决于 (actor_id, harmony_bonus)，
-    # 其余质量分 (score / matched_cap / total_cap / matched_stat) 严格线性可加。
-    # 因返回 Top 4 组合，同一 (actor_id, harmony_bonus) 桶内仅保留单卡质量分最高的 Top 4，
-    # 在大笔记池（视觉跟拍扫入数十上百张彩/红笔记）下可将配对量降一个数量级且 Top 4 结果 100% 严格等价。
+    # 数学等价无损剪枝：
+    # - 评分模式下每张笔记的非线性相性贡献仅取决于 (actor_id, harmony_bonus)；
+    # - 实战模式下额外纳入目标位置适性桶 pos_bucket (-1=无 / 0=正面未知星 / 1..3=实锤星级)，
+    #   避免大笔记池下带目标位置适性的好友/自备笔记被同角色无适性高分卡提前误杀。
     rec_set = set(int(x) for x in (rec_stats or []))
+    combat_attr_prof = get_char_combat_attr_profile(core_id, rec_stats=rec_stats, char_obj=char_obj) if norm_mode == "combat" else None
 
     def _prune_by_actor_star(notes: list, keep_per_bucket: int = 4) -> list:
         if len(notes) <= 12:
             return notes
-        buckets: dict[tuple[int, int], list[tuple[float, int, dict]]] = {}
+        buckets: dict[tuple, list[tuple[float, int, dict]]] = {}
+        use_pos_bucket = bool(norm_mode == "combat" and eff_target_pos)
         for n in notes:
             aid = int(n["actor_id"])
             h_bonus = calc_harmony_bonus(get_note_harmony_stars(n, core_id))
@@ -3580,7 +4625,21 @@ def recommend_notes_for_character(core_id: int, chars: dict, rules: dict, rel_sc
                     m_stat += int(v)
             sp_ev = get_note_superpower_info(n)["ev_per_round"]
             q_val = sc * 0.175 + m_cap * 0.12 + t_cap * 0.05 + m_stat * 0.10 + sp_ev * SUPERPOWER_EVAL_WEIGHT
-            buckets.setdefault((aid, h_bonus), []).append((q_val, sc, n))
+            if norm_mode == "combat" and combat_attr_prof is not None:
+                q_val += float(calc_note_combat_attr_bonus(n, combat_attr_prof)["eval_bonus"])
+                q_val += float(evaluate_note_skill_synergy(n, core_id, combat_attr_prof)["eval_bonus"])
+            if use_pos_bucket:
+                pa = get_note_position_aptitude(n, eff_target_pos)
+                if not pa["has_apt"]:
+                    p_bkt = -1
+                elif pa["known"] and pa["star"]:
+                    p_bkt = int(pa["star"])
+                else:
+                    p_bkt = 0
+                bkey = (aid, h_bonus, p_bkt)
+            else:
+                bkey = (aid, h_bonus)
+            buckets.setdefault(bkey, []).append((q_val, sc, n))
         pruned: list = []
         for items in buckets.values():
             if len(items) > keep_per_bucket:
@@ -3592,6 +4651,77 @@ def recommend_notes_for_character(core_id: int, chars: dict, rules: dict, rel_sc
     own_cand = _prune_by_actor_star(own_list, keep_per_bucket=4)
     borrow_cand = _prune_by_actor_star(borrow_list, keep_per_bucket=4)
 
+    def _note_uid(n: dict) -> str:
+        return str(n.get("note_id") or n.get("id") or f"{n.get('actor_id')}_{n.get('score')}_{n.get('rank')}")
+
+    def _combo_pair_key(cb: dict) -> tuple[str, str]:
+        return tuple(sorted((_note_uid(cb["note1"]), _note_uid(cb["note2"]))))
+
+    def _finalize_combos(all_combos: list[dict], top_k: int = 5) -> list[dict]:
+        if not all_combos:
+            return []
+        # 找出同池评分模式 Top 1 作为客观账本对照基准
+        score_top1 = max(
+            all_combos,
+            key=lambda x: (x["base_eval_score"], x["total_compat"], x["avg_note_score"]),
+        )
+        score_top1_key = _combo_pair_key(score_top1)
+        all_combos.sort(key=lambda x: (-x["eval_score"], -x["total_compat"], -x["avg_note_score"]))
+
+        selected = list(all_combos[:top_k])
+
+        # 原生实战模式：若前 3 名缺双本本位适性且池内存在合理双本方案，附 1 张「🌈 最高冲彩」保底候选卡
+        if norm_mode == "combat" and not is_cross_pos and eff_target_pos:
+            top3_has_dual = any(int(c.get("pos_apt_count") or 0) >= 2 for c in selected[:3])
+            if not top3_has_dual:
+                floor_base = float(score_top1["base_eval_score"]) - 320.0
+                dual_cands = [
+                    c for c in all_combos
+                    if int(c.get("pos_apt_count") or 0) >= 2
+                    and (int(c.get("total_compat") or 0) >= 20 or float(c["base_eval_score"]) >= floor_base)
+                    and float(c["base_eval_score"]) >= floor_base - 80.0
+                ]
+                if dual_cands:
+                    best_dual = max(
+                        dual_cands,
+                        key=lambda x: (x["p_rainbow"], x["combat_eval_score"], x["base_eval_score"]),
+                    )
+                    dual_key = _combo_pair_key(best_dual)
+                    existing_idx = next(
+                        (i for i, c in enumerate(selected) if _combo_pair_key(c) == dual_key),
+                        None,
+                    )
+                    if existing_idx is not None:
+                        selected[existing_idx]["is_max_rainbow_alt"] = True
+                    else:
+                        best_dual["is_max_rainbow_alt"] = True
+                        if len(selected) >= top_k:
+                            selected[-1] = best_dual
+                        else:
+                            selected.append(best_dual)
+
+        for c in selected:
+            c.setdefault("is_max_rainbow_alt", False)
+            if norm_mode == "combat":
+                is_same = (_combo_pair_key(c) == score_top1_key)
+                base_d = round(float(c["base_eval_score"]) - float(score_top1["base_eval_score"]), 1)
+                apt_d = round(float(c["apt_eval_bonus"]) - float(score_top1["apt_eval_bonus"]), 1)
+                attr_d = round(float(c.get("combat_attr_bonus") or 0.0) - float(score_top1.get("combat_attr_bonus") or 0.0), 1)
+                skill_d = round(float(c.get("skill_eval_bonus") or 0.0) - float(score_top1.get("skill_eval_bonus") or 0.0), 1)
+                net_d = round(base_d + apt_d + attr_d + skill_d, 1)
+                c["delta_vs_score_top1"] = {
+                    "is_same_as_score_top1": is_same,
+                    "base_delta": base_d,
+                    "apt_delta": apt_d,
+                    "attr_delta": attr_d,
+                    "skill_delta": skill_d,
+                    "net_delta": net_d,
+                    "score_top1_eval": score_top1["base_eval_score"],
+                }
+            else:
+                c["delta_vs_score_top1"] = None
+        return selected
+
     # 1. 纯自备组合 (2 Own Notes，且两本笔记原主人不可相同)
     pure_own_combos = []
     for i in range(len(own_cand)):
@@ -3600,9 +4730,12 @@ def recommend_notes_for_character(core_id: int, chars: dict, rules: dict, rel_sc
             n2 = own_cand[j]
             if int(n1["actor_id"]) == int(n2["actor_id"]):
                 continue
-            ev = evaluate_compatibility(core_id, n1, n2, rel_scores, rules, rec_stats)
+            ev = evaluate_compatibility(
+                core_id, n1, n2, rel_scores, rules, rec_stats,
+                plan_mode=norm_mode, target_pos=eff_target_pos, native_pos=native_pos,
+            )
             pure_own_combos.append(ev)
-    pure_own_combos.sort(key=lambda x: (-x["eval_score"], -x["total_compat"], -x["avg_note_score"]))
+    pure_own_top = _finalize_combos(pure_own_combos, top_k=5)
 
     # 2. 1自备 + 1已知好友借用组合
     borrow_combos = []
@@ -3610,9 +4743,12 @@ def recommend_notes_for_character(core_id: int, chars: dict, rules: dict, rel_sc
         for nb in borrow_cand:
             if int(n1["actor_id"]) == int(nb["actor_id"]):
                 continue
-            ev = evaluate_compatibility(core_id, n1, nb, rel_scores, rules, rec_stats)
+            ev = evaluate_compatibility(
+                core_id, n1, nb, rel_scores, rules, rec_stats,
+                plan_mode=norm_mode, target_pos=eff_target_pos, native_pos=native_pos,
+            )
             borrow_combos.append(ev)
-    borrow_combos.sort(key=lambda x: (-x["eval_score"], -x["total_compat"], -x["avg_note_score"]))
+    borrow_top = _finalize_combos(borrow_combos, top_k=5)
 
     # 3. 助战淘金指南：固定手头最契合的 1 本自备笔记，推荐去好友/社团列表里搜哪几位高相性球员
     rel_map = rel_scores.get(int(core_id), {})
@@ -3703,8 +4839,12 @@ def recommend_notes_for_character(core_id: int, chars: dict, rules: dict, rel_sc
         "own_count": len(own_list),
         "borrow_count": len(borrow_list),
         "is_empty_pool": is_empty_pool,
-        "borrow_combos": borrow_combos[:4],
-        "pure_own_combos": pure_own_combos[:4],
+        "plan_mode": norm_mode,
+        "native_pos": native_pos,
+        "target_pos": eff_target_pos,
+        "is_cross_pos": is_cross_pos,
+        "borrow_combos": borrow_top,
+        "pure_own_combos": pure_own_top,
         "generic_combos": generic_combos[:5],
         "scout_targets": scout_targets,
         "auto_breeders": auto_breeders,

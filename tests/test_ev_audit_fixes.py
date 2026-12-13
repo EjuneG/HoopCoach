@@ -2484,6 +2484,204 @@ class TestFridayAndZeroFailShieldVpsFixes(unittest.TestCase):
         tip_safe = ev_engine.format_weekday_shop_tip(st_safe, scored_cmds=sc_safe, strategy=self.strategy)
         self.assertNotIn("勿买", tip_safe)
 
+    def test_free_store_item_filters_bitter_drink_full_ps_and_useless_zero_gold_items(self) -> None:
+        """实机截图回归：龙宫寺买单 0 金商店下，满体/高体绝不推荐 0 金苦味饮料(1201/1202)或满体纯回体药，
+        同时保留低体救急通道、买单末日 0 金酸奶正属性领取、以及比赛日/决赛清仓过滤。"""
+        import hud_badges
+        try:
+            from decision_bridge import compute_shop_buy_plan
+        except ImportError:
+            compute_shop_buy_plan = None
+
+        # 1) 精确复现搭档截图：W5 周六 R34、130/130 满体、660 金、龙宫寺买单(377 剩 1 天)、货架仅剩 0 金苦味饮料(1201)
+        st_sat = _make_wk_state(
+            exp_round=34,
+            weekend_day=1,
+            ps=130,
+            gold=660,
+            store_items=[{"id": 1201, "num": 1, "price": 0}],
+            gashapon_list=[{"idx": 1, "cfg_id": 11, "price": 0, "mates": 0}],
+        )
+        st_sat["active_states"] = {377}
+        st_sat["state_rounds"] = {377: 1}
+        self.assertFalse(ev_engine.is_recommended_free_store_item({"id": 1201, "num": 1, "price": 0}, st_sat))
+        self.assertFalse(ev_engine.is_recommended_free_store_item({"id": 1202, "num": 1, "price": 0}, st_sat))
+        wk_sat = lc.evaluate_weekend_and_shop(st_sat, self.strategy)
+        self.assertEqual(wk_sat["recommended_shop_buys"], [])
+        self.assertEqual(wk_sat["hud_free_tip"], "")
+        if compute_shop_buy_plan is not None:
+            self.assertEqual(compute_shop_buy_plan(st_sat, self.strategy, wk_adv=wk_sat), [])
+
+        _, store_trough = hud_badges.build_badges_for_mode(
+            "store",
+            st_sat,
+            last_wk_adv=wk_sat,
+            hud_config={"recommendations": {"shop": True}},
+        )
+        self.assertNotIn("苦味饮料", store_trough)
+        self.assertIn("无必买道具", store_trough)
+
+        # 2) 同局平日满体：三端商店提示（tip / hud / badge）均不得把 0 金苦味饮料或满体 0 金精力饮料误报为 0 金免费领
+        st_wd_full = _make_state(exp_round=31, round_no=21, ps=130, gold=660)
+        st_wd_full["active_states"] = {377}
+        st_wd_full["state_rounds"] = {377: 4}
+        st_wd_full["store_items"] = [
+            {"id": 1201, "num": 1, "price": 0},
+            {"id": 1001, "num": 1, "price": 0},
+        ]
+        cmds_wd = [_make_cmd(1, {101: 45}, ps=-20, fail_rate=0)]
+        sc_wd = ev_engine.score_training_turn(st_wd_full, cmds_wd, self.strategy)
+        self.assertNotIn("0金免费", ev_engine.format_weekday_shop_tip(st_wd_full, scored_cmds=sc_wd, strategy=self.strategy))
+        self.assertEqual(ev_engine.extract_weekday_shop_badge(st_wd_full, scored_cmds=sc_wd, strategy=self.strategy), "")
+
+        # 3) 真正低体救急（周日 R35 ps=35/130 甚至 0 金、货架仅剩 0 金苦味饮料）：正常走 stamina_items 救急放行；
+        #    但高体(ps=120/130) 即使 0 金也因 ΔV_ps - 10 < 0 严禁买入
+        st_sun_low = _make_wk_state(
+            exp_round=35,
+            weekend_day=2,
+            ps=35,
+            gold=0,
+            store_items=[{"id": 1201, "num": 1, "price": 0}],
+            gashapon_list=[],
+        )
+        wk_sun_low = lc.evaluate_weekend_and_shop(st_sun_low, self.strategy)
+        self.assertTrue(
+            any(int(x.get("id", 0)) == 1201 and x.get("cat") == "stamina" for x in wk_sun_low["recommended_shop_buys"]),
+            f"低体 35/130 仅剩 0 金苦味饮料时应走补体药链路救急: {wk_sun_low['recommended_shop_buys']}",
+        )
+        st_sun_hi = lc.clone_state_snapshot(st_sun_low)
+        st_sun_hi["ps"] = 120
+        wk_sun_hi = lc.evaluate_weekend_and_shop(st_sun_hi, self.strategy)
+        self.assertFalse(
+            any(int(x.get("id", 0)) == 1201 for x in wk_sun_hi["recommended_shop_buys"]),
+            f"高体 120/130 不得因 0 金误买扣属性苦味饮料: {wk_sun_hi['recommended_shop_buys']}",
+        )
+
+        # 4) 0 金酸奶(正属性)：多日买单(剩3天)满体暂缓留体，买单末日(剩1天)满体正常推荐领免费属性
+        self.assertFalse(ev_engine.is_recommended_free_store_item({"id": 1141, "num": 1, "price": 0}, st_wd_full))
+        self.assertTrue(ev_engine.is_recommended_free_store_item({"id": 1141, "num": 1, "price": 0}, st_sat))
+
+        # 5) 0 金空转/已激活/无暴击副作用 Buff：均不误推
+        st_sat_buff = lc.clone_state_snapshot(st_sat)
+        st_sat_buff["teammate_char_ids"] = [1001, 1007, 1030, 1046]  # 无百目鬼，周六 2 天/3 天 Buff 覆盖 0 训
+        self.assertFalse(ev_engine.is_recommended_free_store_item({"id": 1131, "num": 1, "price": 0}, st_sat_buff))
+        self.assertFalse(ev_engine.is_recommended_free_store_item({"id": 20010, "num": 1, "price": 0}, st_sat_buff))
+        st_wd_nocrit = lc.clone_state_snapshot(st_wd_full)
+        st_wd_nocrit["supactor_trammel"] = {11001: 40, 11002: 50}
+        self.assertFalse(ev_engine.is_recommended_free_store_item({"id": 20010, "num": 1, "price": 0}, st_wd_nocrit))
+        st_wd_nocrit["active_states"] = {377, 420}
+        self.assertFalse(ev_engine.is_recommended_free_store_item({"id": 21010, "num": 1, "price": 0}, st_wd_nocrit))
+
+        # 6) 决赛日 R49（match_ready 与 store 视图）：0 金苦味饮料/精力饮料/Buff/手册全部屏蔽，只保留赠礼与属性书
+        st_final = {
+            "main_char_id": 1002,
+            "exp_round": 49,
+            "round_type": 3,
+            "ps": 130,
+            "ps_max": 130,
+            "gold": 0,
+            "props": {101: 900, 102: 900, 103: 900, 104: 900, 105: 900, 106: 900},
+            "prop_max": {101: 1600, 102: 1600, 103: 1600, 104: 1600, 105: 1600, 106: 1600},
+            "store_items": [
+                {"id": 1201, "num": 1, "price": 0},
+                {"id": 1001, "num": 1, "price": 0},
+                {"id": 21010, "num": 1, "price": 0},
+                {"id": 1112, "num": 1, "price": 0},
+            ],
+        }
+        specs_mr, trough_mr = hud_badges.build_badges_for_mode(
+            "match_ready", st_final, hud_config={"recommendations": {"shop": True}}
+        )
+        self.assertFalse(any(s.get("left") == "商店" for s in specs_mr), f"决赛日不应推荐0金无用/扣属性道具: {specs_mr}")
+        self.assertNotIn("0金免费领完", trough_mr)
+        _, trough_final_store = hud_badges.build_badges_for_mode(
+            "store", st_final, hud_config={"recommendations": {"shop": True}}
+        )
+        self.assertNotIn("苦味饮料", trough_final_store)
+        self.assertNotIn("精力饮料", trough_final_store)
+
+    def test_state_447_zero_light_work_and_10151_ryuguji_linkage(self) -> None:
+        """2026-12-13 龙宫寺实机回归：
+        1) state:447 (#10151 预支零花钱) 生效后轻打工 base_gold=0 严禁被 `or 60` 吞零回退成 60 金；
+        2) W4 周六 490 金挂 447 时，识别重打工 ➔ 周日重打工冲过 580 心愿悬崖，绝不误推 0 元轻打工；
+        3) 无 weekend_selections 走 fallback 且挂 447 时同样按 0/50 扣减，急招折半不误算；
+        4) 龙宫寺心愿期 #10151 的 work_pen 按死线前跨周缺口动态加权且满足预算单调性，周六买 #10151 连算周日打工同步扣 60 金。
+        """
+        # 1) 精确复现搭档 W4 周六 R27 (490金, 51体, 挂 state:447, 650金心愿未达标)
+        st_w4 = _make_wk_state(
+            exp_round=27,
+            round_no=20,
+            ps=51,
+            gold=490,
+            weekend_day=1,
+            gashapon_list=[
+                {"idx": 1, "cfg_id": 2, "price": 80, "mates": 0},
+                {"idx": 2, "cfg_id": 116, "price": 120, "mates": 0},
+                {"idx": 3, "cfg_id": 10144, "price": 100, "mates": 0},
+            ],
+        )
+        st_w4["active_states"] = {447, 465}
+        st_w4["active_gold_task"] = {"id": 116, "status": 1, "target": 650, "deadline_round": 31}
+        st_w4["weekend_selections"] = {
+            19: {"sel_id": 19, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 20, "total_gold": 20, "work_level": 1},
+            20: {"sel_id": 20, "status": 1, "ps_cost": -25, "base_gold": 50, "tips_gold": 30, "total_gold": 80, "work_level": 1},
+            17: {"sel_id": 17, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
+            13: {"sel_id": 13, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
+            14: {"sel_id": 14, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
+            6: {"sel_id": 6, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
+        }
+        st_w4["weekend_teammates"] = {14: 1, 20: 1, 13: 1}
+        wk_w4 = lc.evaluate_weekend_and_shop(st_w4, self.strategy)
+        self.assertEqual(wk_w4["best_act"], (8, 20), f"490金挂447应选重打工冲580心愿线，绝不可误推0元轻打工: {wk_w4['headline']}")
+        self.assertIn("重打工", wk_w4["headline"])
+        self.assertNotIn("轻打工(+60金)", wk_w4["headline"])
+        wl_info = wk_w4["act_ev_map"].get((8, 19)) or {}
+        self.assertIn("轻打工(+0金)", str(wl_info.get("compact", "")))
+        self.assertGreater(
+            wk_w4["act_ev_map"][(8, 20)]["total_ev"],
+            wl_info["total_ev"] + 80.0,
+            f"重打工应大幅领先0元轻打工: heavy={wk_w4['act_ev_map'][(8, 20)]}, light={wl_info}",
+        )
+
+        # 2) 无 weekend_selections 走 fallback 且挂 state:447 时，轻打工同样为 +0 金、重打工为 +50 金
+        # （第4周周日下周4训无回体 safe_ps_floor=90 -> wh_ps_floor=98，需初始体力 >=123 触发重打工入池）
+        st_fb = _make_wk_state(exp_round=28, round_no=21, ps=125, gold=640, weekend_day=2)
+        st_fb["active_states"] = {447}
+        st_fb["weekend_selections"] = {}
+        wk_fb = lc.evaluate_weekend_and_shop(st_fb, self.strategy)
+        self.assertIn("轻打工(+0金)", str(wk_fb["act_ev_map"][(8, 19)]["compact"]))
+        self.assertIn("重打工(-25体+50金)", str(wk_fb["act_ev_map"][(8, 20)]["compact"]))
+
+        # 3) 龙宫寺心愿期 #10151 动态 work_pen：未达标且后续有跨周打工窗时惩罚更大，且随金币严格单调
+        st_151_low = _make_wk_state(exp_round=21, round_no=14, ps=63, gold=240, weekend_day=2)
+        st_151_low["active_gold_task"] = {"id": 116, "status": 1, "target": 650, "deadline_round": 31}
+        st_151_high = lc.clone_state_snapshot(st_151_low)
+        st_151_high["gold"] = 400
+        ev_low, _, _ = ev_engine.calc_gashapon_dynamic_ev(10151, 100, 0, st_151_low, strategy=self.strategy)
+        ev_high, _, _ = ev_engine.calc_gashapon_dynamic_ev(10151, 100, 0, st_151_high, strategy=self.strategy)
+        self.assertLess(ev_low, ev_high - 50.0, f"心愿期买完仍缺钱时 #10151 应承受更高打工折损: low={ev_low}, high={ev_high}")
+        prev_ev = -1e9
+        for g_scan in (100, 180, 240, 320, 400, 500):
+            st_sc = lc.clone_state_snapshot(st_151_low)
+            st_sc["gold"] = g_scan
+            cur_ev, _, _ = ev_engine.calc_gashapon_dynamic_ev(10151, 100, 0, st_sc, strategy=self.strategy)
+            self.assertGreaterEqual(cur_ev, prev_ev - 1e-6, f"g={g_scan} 破坏 #10151 单调性: {cur_ev} < {prev_ev}")
+            prev_ev = cur_ev
+
+        # 4) 周六买 #10151 ➔ 周日打工连算：周日轻打工文案与收益同步按 447 扣减 60 金（不再显示 +60金）
+        st_sat_151 = _make_wk_state(
+            exp_round=20,
+            round_no=13,
+            ps=95,
+            gold=240,
+            weekend_day=1,
+            gashapon_list=[{"idx": 1, "cfg_id": 10151, "price": 100, "mates": 0}],
+        )
+        st_sat_151["active_gold_task"] = {"id": 116, "status": 1, "target": 650, "deadline_round": 31}
+        wk_sat_151 = lc.evaluate_weekend_and_shop(st_sat_151, self.strategy)
+        gasha_route_str = str((wk_sat_151["act_ev_map"].get((6, 17)) or {}).get("compact", ""))
+        self.assertNotIn("②周日 💼轻打工(+60金)", gasha_route_str, f"周六买#10151后周日轻打工必须同步扣60金: {gasha_route_str}")
+
 
 if __name__ == "__main__":
     unittest.main()

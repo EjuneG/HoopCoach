@@ -342,6 +342,59 @@ def detect_card_borrowed_gray(card_img) -> bool:
     return avg_s < 0.14 and vivid_ratio < 0.05 and 0.12 <= avg_v <= 0.72
 
 
+def _is_selected_green_check_rgb(r: int, g: int, b: int) -> bool:
+    """判断像素是否属于开局选笔记「已选中」卡片中部覆盖的鲜绿色勾选图标 ✔。"""
+    return g >= 110 and (g - r) >= 28 and (g - b) >= 28
+
+
+def _scale_img_brightness(img, gain: float):
+    """按线性倍率提亮 RGB 图像（用于还原已选中卡片的半透明黑色遮罩）。"""
+    if Image is None or img is None or gain <= 1.02:
+        return img
+    rgb = img.convert("RGB")
+    lut = [min(255, int(round(i * gain))) for i in range(256)]
+    return rgb.point(lut * 3)
+
+
+def _restore_selected_dark_card(card_img, *, is_gray: bool) -> tuple[object, float]:
+    """
+    检测并还原「开局选笔记已选中」卡片的半透明暗罩（约 0.45× 亮度压暗 + 鲜绿勾选 ✔，仍保留彩色饱和度）：
+    - 绝不触发于正常亮卡（p85 亮度通常 >= 200）或当日已借去饱和灰卡（is_gray=True）；
+    - 返回 (eval_card_img, gain)，未命中时返回 (card_img, 1.0)。
+    """
+    if Image is None or card_img is None or is_gray:
+        return card_img, 1.0
+    w, h = card_img.size
+    if w < 16 or h < 16:
+        return card_img, 1.0
+    inner = card_img.crop((int(w * 0.08), int(h * 0.08), int(w * 0.92), int(h * 0.92))).convert("RGB")
+    small = inner.resize((20, 20))
+    pxs = img_pixels(small)
+    if not pxs:
+        return card_img, 1.0
+    lumas: list[float] = []
+    sat_sum = 0.0
+    green_cnt = 0
+    for r, g, b in pxs:
+        if _is_selected_green_check_rgb(r, g, b):
+            green_cnt += 1
+            continue
+        lumas.append(0.299 * r + 0.587 * g + 0.114 * b)
+        _, s, _ = _rgb_to_hsv_simple(r, g, b)
+        sat_sum += s
+    if not lumas:
+        return card_img, 1.0
+    lumas.sort()
+    p85 = lumas[min(len(lumas) - 1, int(len(lumas) * 0.85))]
+    avg_s = sat_sum / float(len(lumas))
+    green_ratio = green_cnt / float(len(pxs))
+    if 45.0 <= p85 <= 155.0 and (green_ratio >= 0.005 or avg_s >= 0.16):
+        gain = min(2.5, 232.0 / max(60.0, p85))
+        if gain > 1.15:
+            return _scale_img_brightness(card_img, gain), gain
+    return card_img, 1.0
+
+
 def extract_hsv_color_hist(
     img,
     *,
@@ -1387,8 +1440,10 @@ def detect_real_stat_box_rows(
             mid_c = chroma[2:-2] < 85
             mid_lu = lu[2:-2]
             luma_t_i = int(round(luma_thresh * 256.0))
-            edge_ok = (np.maximum(lu[:-4], lu[4:]) - mid_lu) >= 5632
-            hits = mid_c & ((mid_lu < 33792) | ((mid_lu < luma_t_i) & edge_ok))
+            vert_diff = np.maximum(lu[:-4], lu[4:]) - mid_lu
+            edge_ok = vert_diff >= 5632
+            deep_edge_ok = (mid_lu < 19200) & (vert_diff >= 3584)
+            hits = mid_c & (((mid_lu < luma_t_i) & edge_ok) | deep_edge_ok)
             bridged = hits.copy()
             if bridged.shape[1] >= 3:
                 bridged[:, 1:-1] |= (hits[:, :-2] & hits[:, 2:])
@@ -1435,14 +1490,13 @@ def detect_real_stat_box_rows(
                 hit = False
                 if (max(r, g, b) - min(r, g, b)) < 85:
                     lu = 0.299 * r + 0.587 * g + 0.114 * b
-                    if lu < 132.0:
-                        hit = True
-                    elif lu < luma_thresh:
+                    if lu < luma_thresh:
                         r_u, g_u, b_u = px[x, y - 2]
                         r_d, g_d, b_d = px[x, y + 2]
                         lu_u = 0.299 * r_u + 0.587 * g_u + 0.114 * b_u
                         lu_d = 0.299 * r_d + 0.587 * g_d + 0.114 * b_d
-                        if max(lu_u, lu_d) - lu >= 22.0:
+                        vdiff = max(lu_u, lu_d) - lu
+                        if vdiff >= 22.0 or (lu < 75.0 and vdiff >= 14.0):
                             hit = True
                 if hit:
                     raw_hits[ci] = 1
@@ -1627,21 +1681,41 @@ def _detect_stat_box_cols_on_row(
     hits: list[int] = []
     for x in range(x0, x1):
         hit_top = False
+        top_green_check = False
         for dy in (-1, 0, 1):
             yy = y1 + dy
             if 0 <= yy < h:
                 r, g, b = px[x, yy]
-                if (0.299 * r + 0.587 * g + 0.114 * b) < luma_thresh and (max(r, g, b) - min(r, g, b)) < 85:
+                lu = 0.299 * r + 0.587 * g + 0.114 * b
+                if lu < luma_thresh and (max(r, g, b) - min(r, g, b)) < 85:
+                    # 若为暗罩卡（lu<85），要求线上下 2px 至少一侧存在明显亮底，防止把卡片外侧暗色边框/投影误并入 stat_box 宽度
+                    if lu < 85.0 and 2 <= yy < h - 2:
+                        ru, gu, bu = px[x, yy - 2]
+                        rd, gd, bd = px[x, yy + 2]
+                        lu_u = 0.299 * ru + 0.587 * gu + 0.114 * bu
+                        lu_d = 0.299 * rd + 0.587 * gd + 0.114 * bd
+                        if max(lu_u, lu_d) - lu < 14.0:
+                            continue
                     hit_top = True
                     break
-        if not hit_top:
+                if _is_selected_green_check_rgb(r, g, b):
+                    top_green_check = True
+        if not (hit_top or top_green_check):
             continue
         hit_bot = False
         for dy in (-1, 0, 1):
             yy = y4 + dy
             if 0 <= yy < h:
                 r, g, b = px[x, yy]
-                if (0.299 * r + 0.587 * g + 0.114 * b) < luma_thresh and (max(r, g, b) - min(r, g, b)) < 85:
+                lu = 0.299 * r + 0.587 * g + 0.114 * b
+                if lu < luma_thresh and (max(r, g, b) - min(r, g, b)) < 85:
+                    if lu < 85.0 and 2 <= yy < h - 2:
+                        ru, gu, bu = px[x, yy - 2]
+                        rd, gd, bd = px[x, yy + 2]
+                        lu_u = 0.299 * ru + 0.587 * gu + 0.114 * bu
+                        lu_d = 0.299 * rd + 0.587 * gd + 0.114 * bd
+                        if max(lu_u, lu_d) - lu < 14.0:
+                            continue
                     hit_bot = True
                     break
         if hit_bot:
@@ -1714,6 +1788,20 @@ _POS_CODE_TO_ENTRY_NAME: dict[str, str] = {
     "SF": "小前适性",
     "PF": "大前适性",
     "C": "中锋适性",
+}
+_POS_CODE_TO_EID_RAINBOW: dict[str, int] = {
+    "PG": 201,
+    "SG": 202,
+    "SF": 203,
+    "PF": 204,
+    "C": 205,
+}
+_POS_CODE_TO_EID_RED: dict[str, int] = {
+    "PG": 206,
+    "SG": 207,
+    "SF": 208,
+    "PF": 209,
+    "C": 210,
 }
 _POS_CN_TO_CODE: dict[str, str] = {
     "控卫": "PG",
@@ -1820,51 +1908,97 @@ def parse_real_stat_box_line(
     return ("stat", stat_id, int(val))
 
 
+_SUPERPOWER_RANK_TO_EID = {7: 314, 6: 317, 5: 316, 4: 315}
+
+# 实机正面下槽剧本/超能力贴纸封闭词表（优先匹配『东部』-> 经理的超能力，兼顾旧剧本）
+_SCENARIO_STICKER_MAP: dict[str, tuple[int, str, int]] = {
+    "星菱": (301, "星菱", 101),
+    "山垣": (302, "山垣", 101),
+    "御影": (303, "御影", 101),
+    "花咲": (304, "花咲", 102),
+    "育英": (305, "育英", 102),
+    "白鸟": (306, "白鸟", 102),
+    "崇德馆": (307, "崇德馆", 102),
+}
+
+
+def _detect_front_pill_stars(rgb) -> tuple[int, int]:
+    """
+    检测实机笔记卡正面右中药丸贴纸（位置适性 / 剧本超能力）的星级与星区左边界：
+    - 1★ / 2★：白底药丸（white >= 36%）+ 右半边（x >= 0.46w）亮黄五角星，按跨度宽度判星；
+    - 3★：金箔底药丸（gold >= 36%）+ 右半边（x >= 0.46w）橙红五角星，直接判 3★；
+    - 无贴纸区域（含红卡橙红底画）0.05ms 秒跳过零 OCR 开销，返回 (0, 0)。
+    """
+    w, h = rgb.size
+    if w < 24 or h < 10:
+        return 0, 0
+    pxs = img_pixels(rgb)
+    if not pxs:
+        return 0, 0
+
+    white_cnt = 0
+    gold_bg_cnt = 0
+    yellow_cols = [0] * w
+    orange_cols = [0] * w
+    for idx, (r, g, b) in enumerate(pxs):
+        hh, s, v = _rgb_to_hsv_simple(r, g, b)
+        x = idx % w
+        if v >= 0.84 and s <= 0.14:
+            white_cnt += 1
+        if 34.0 <= hh <= 58.0 and s >= 0.35 and v >= 0.80:
+            gold_bg_cnt += 1
+        if 24.0 <= hh <= 58.0 and s >= 0.45 and v >= 0.72:
+            yellow_cols[x] += 1
+        if 6.0 <= hh <= 26.0 and s >= 0.50 and v >= 0.72:
+            orange_cols[x] += 1
+
+    tot = float(len(pxs))
+    min_ch = max(2, int(round(h * 0.16)))
+    x_start = int(w * 0.46)
+
+    # 3★ 金底 + 橙红星（优先于白底分支，免疫红卡背景误触发：红卡背景 gold ≈ 0）
+    if (gold_bg_cnt / tot) >= 0.36:
+        org_xs = [x for x in range(x_start, w) if orange_cols[x] >= min_ch]
+        if len(org_xs) >= max(4, int(round(h * 0.35))):
+            org_span = org_xs[-1] - org_xs[0] + 1
+            if org_span >= max(4, int(round(h * 0.80))):
+                return 3, org_xs[0]
+
+    # 1★ / 2★ 白底 + 亮黄星
+    if (white_cnt / tot) >= 0.36:
+        star_xs = [x for x in range(x_start, w) if yellow_cols[x] >= min_ch]
+        if len(star_xs) >= max(3, int(round(h * 0.22))):
+            star_x0, star_x1 = star_xs[0], star_xs[-1]
+            star_span = star_x1 - star_x0 + 1
+            stars = max(1, min(3, int(round(star_span / max(6.0, float(h) * 0.62)))))
+            return stars, star_x0
+
+    return 0, 0
+
+
 def read_real_card_pos_sticker(
     sticker_crop,
     *,
     ocr_engine: Optional[LocalOcrEngine] = None,
 ) -> tuple[str, int]:
     """
-    识别实机笔记卡正面右中「位置适性」白底药丸贴纸（如『小前 ★』『大前 ★★』）：
-    1. 0.05ms 白底占比门禁（>=36%）+ 右半边亮黄五角星检测：无贴纸的卡片秒跳过零 OCR 开销；
-    2. 按黄星跨度宽度估算星级（1~3 ★）；
+    识别实机笔记卡正面右中上槽「位置适性」药丸贴纸（如『小前 ★』『大前 ★★』『小前 ★★★』）：
+    1. 0.05ms 白底/金底药丸门禁 + 右半边黄星/橙红星检测（兼容 1~2★ 白底与 3★ 金底），无贴纸秒跳过零 OCR 开销；
+    2. 按星色与跨度精确判星（1~3 ★）；
     3. 仅对左侧文字区跑 ~7.5ms 单行 OCR 匹配 5 位置封闭词表，返回 (pos_code, stars)。
     """
     if Image is None or sticker_crop is None:
         return "", 0
     rgb = sticker_crop.convert("RGB")
     w, h = rgb.size
-    if w < 24 or h < 10:
+    stars, star_x0 = _detect_front_pill_stars(rgb)
+    if stars <= 0:
         return "", 0
-    pxs = img_pixels(rgb)
-    if not pxs:
-        return "", 0
-
-    white_cnt = 0
-    yellow_cols = [0] * w
-    for idx, (r, g, b) in enumerate(pxs):
-        hh, s, v = _rgb_to_hsv_simple(r, g, b)
-        if v >= 0.84 and s <= 0.14:
-            white_cnt += 1
-        elif 24.0 <= hh <= 58.0 and s >= 0.45 and v >= 0.72:
-            yellow_cols[idx % w] += 1
-
-    if (white_cnt / float(len(pxs))) < 0.36:
-        return "", 0
-
-    min_ch = max(2, int(round(h * 0.16)))
-    star_xs = [x for x in range(int(w * 0.36), w) if yellow_cols[x] >= min_ch]
-    if len(star_xs) < max(3, int(round(h * 0.22))):
-        return "", 0
-    star_x0, star_x1 = star_xs[0], star_xs[-1]
-    star_span = star_x1 - star_x0 + 1
-    stars = max(1, min(3, int(round(star_span / max(6.0, float(h) * 0.62)))))
 
     ocr = ocr_engine
     if ocr is None:
         return "", 0
-    tx1 = max(int(w * 0.42), min(w, star_x0 - 2))
+    tx1 = max(int(w * 0.44), min(w, star_x0 - 2))
     if tx1 < 12:
         return "", 0
     res = ocr.recognize_text(rgb.crop((0, 0, tx1, h)), single_line=True)
@@ -1880,15 +2014,59 @@ def read_real_card_pos_sticker(
     return "", 0
 
 
+def read_real_card_scenario_sticker(
+    scenario_crop,
+    *,
+    rank: int = 7,
+    ocr_engine: Optional[LocalOcrEngine] = None,
+) -> Optional[dict]:
+    """
+    识别实机笔记卡正面右中下槽「剧本/经理超能力」药丸贴纸（紧贴白框 y1 上方，如『东部 ★/★★/★★★』）：
+    - 复用 `_detect_front_pill_stars` 0.05ms 门禁与 1~3★ 精确判星（兼容 1~2★ 白底黄星与 3★ 金底橙红星）；
+    - 识别到『东部』按卡片品阶 `rank` 映射为『经理的超能力』(314 彩 / 317 红 / 316 金 / 315 紫)；
+    - 同步兼容旧剧本贴纸（星菱/山垣/御影/花咲/育英/白鸟/崇德馆）。
+    """
+    if Image is None or scenario_crop is None:
+        return None
+    rgb = scenario_crop.convert("RGB")
+    w, h = rgb.size
+    stars, star_x0 = _detect_front_pill_stars(rgb)
+    if stars <= 0:
+        return None
+
+    ocr = ocr_engine
+    if ocr is None:
+        return None
+    tx1 = max(int(w * 0.44), min(w, star_x0 - 2))
+    if tx1 < 12:
+        return None
+    res = ocr.recognize_text(rgb.crop((0, 0, tx1, h)), single_line=True)
+    txt = clean_ocr_text(res.get("text") or "").replace(" ", "")
+    if not txt:
+        return None
+
+    # 东部赛区剧本贴纸 -> 经理的超能力（按品阶映射 entry_id: 7->314, 6->317, 5->316, 4->315）
+    if any(k in txt for k in ("东部", "东都", "东邵", "东郊")) or (len(txt) <= 3 and ("东" in txt or "部" in txt)):
+        eid = _SUPERPOWER_RANK_TO_EID.get(int(rank or 0), 314)
+        return {"entry_id": eid, "name": "经理的超能力", "star": int(stars), "type": 103}
+
+    for cn_key, (eid, ename, etype) in _SCENARIO_STICKER_MAP.items():
+        if cn_key in txt:
+            return {"entry_id": eid, "name": ename, "star": int(stars), "type": etype}
+    return None
+
+
 def read_real_card_front_stats(
     row1_crop,
     row2_crop,
     *,
     sticker_crop=None,
+    scenario_crop=None,
+    rank: int = 7,
     ocr_engine: Optional[LocalOcrEngine] = None,
 ) -> dict:
     """
-    精读实机笔记卡正面两行白框（主属性 + 属性上限）与可选位置适性贴纸。
+    精读实机笔记卡正面两行白框（主属性 + 属性上限）与可选位置适性 / 剧本超能力贴纸。
     在无 OCR 后端或空白画布上毫秒级安全返回空结果，零异常零阻塞。
     """
     stat_bonuses: dict[str, int] = {}
@@ -1934,7 +2112,17 @@ def read_real_card_front_stats(
             position_sticker = pos_code
             ename = _POS_CODE_TO_ENTRY_NAME.get(pos_code)
             if ename and pos_stars >= 1:
-                special_entries.append({"name": ename, "star": int(pos_stars), "type": 3})
+                eid_map = _POS_CODE_TO_EID_RAINBOW if int(rank or 0) >= 7 else _POS_CODE_TO_EID_RED
+                pos_eid = eid_map.get(pos_code, 0)
+                entry_obj = {"name": ename, "star": int(pos_stars), "type": 3}
+                if pos_eid:
+                    entry_obj["entry_id"] = pos_eid
+                special_entries.append(entry_obj)
+
+    if scenario_crop is not None:
+        sc_entry = read_real_card_scenario_sticker(scenario_crop, rank=rank, ocr_engine=ocr_engine)
+        if sc_entry is not None:
+            special_entries.append(sc_entry)
 
     return {
         "stat_bonuses": stat_bonuses,
@@ -1960,13 +2148,19 @@ def _scan_real_note_card(
     defer_ocr: bool = True,
     clip_y_min: int = 0,
     clip_y_max: Optional[int] = None,
+    fail_reason_out: Optional[list[str]] = None,
 ) -> Optional[dict]:
     """
     使用实机卡片自带的 `stat_box` 宽度 bw 与高度 (y4-y1) 统一反算外卡、头像与底栏评分区：
     一套几何通杀 6 列笔记库、开局选笔记「我的」3 列、以及「好友/协会」2 列大卡左半边！
     支持 clip_y_min / clip_y_max 视口裁剪线保护，严格拦截滑出列表顶/底边界的残卡（彻底消灭顶部伪 br=3 残影与底部截断残分）；
-    并可提取正面两行白框（主属性 + 属性上限）及位置适性贴纸（快轨 defer_ocr=True 零阻塞移交后台异步精读）。
+    并自动还原「已选中带绿勾」半透明暗罩卡片，同时提取正面两行白框（主属性 + 属性上限）及位置适性贴纸（快轨 defer_ocr=True 零阻塞移交后台异步精读）。
     """
+    def _fail(reason: str) -> None:
+        if fail_reason_out is not None:
+            fail_reason_out.append(reason)
+        return None
+
     w, h = img.size
     max_y = h if clip_y_max is None else min(h, int(clip_y_max))
     min_y = max(0, int(clip_y_min))
@@ -1978,12 +2172,13 @@ def _scan_real_note_card(
     rx = lx + cw
     by = ty + ch
     if lx < 0 or ty < min_y or rx > w or by > max_y or cw < 48 or ch < 56:
-        return None
+        return _fail("bounds")
 
     card_img = img.crop((lx, ty, rx, by))
     if _is_card_top_clipped_by_header(card_img):
-        return None
+        return _fail("top_clipped")
     is_gray = detect_card_borrowed_gray(card_img)
+    eval_card_img, dark_gain = _restore_selected_dark_card(card_img, is_gray=is_gray)
 
     # 1. 底部评分区（青蓝渐变底或纯白底，右下角灰蓝数字；右边界严守在卡片内侧绝不踩彩色外框）
     sy0 = max(0, int(round(y4 + hbox * 0.04)))
@@ -1991,21 +2186,24 @@ def _scan_real_note_card(
     sx0 = max(0, int(round(bx0 + bw * 0.44)))
     sx1 = min(w, int(round(bx0 + bw * 1.005)))
     if sx1 - sx0 < 12 or sy1 - sy0 < 10:
-        return None
-    score = read_score_number(img.crop((sx0, sy0, sx1, sy1)))
+        return _fail("bounds")
+    score_crop = img.crop((sx0, sy0, sx1, sy1))
+    score = read_score_number(score_crop)
+    if score is None and dark_gain > 1.02:
+        score = read_score_number(_scale_img_brightness(score_crop, dark_gain))
     if score is None:
-        return None
+        return _fail("score_none")
 
     # 2. 角色立绘识别（全服 48 角色分区 HSV 颜色直方图 + 灰卡 NCC 降级）
-    av_match = avatar_matcher.match_real_card(card_img, is_gray=is_gray)
+    av_match = avatar_matcher.match_real_card(eval_card_img, is_gray=is_gray)
     if not av_match:
-        return None
+        return _fail("avatar_none")
 
     # 3. 实机边框品阶优先判定（先品阶、后评分）
-    border_rank = classify_note_border_rank(card_img)
+    border_rank = classify_note_border_rank(eval_card_img)
     # 6阶红/7阶彩卡实机评分不可能 < 200；若出现（如滚屏残影导致 OCR 漏读首位，455->55），直接丢弃该异常读数，待邻帧稳定补齐
     if border_rank >= 6 and int(score) < 200:
-        return None
+        return _fail("low_score_high_border")
     rank = resolve_real_note_rank(score, border_rank)
 
     # 4. 裁切正面两行白框（主属性 + 属性上限）与位置适性贴纸（快轨挂 _stat_crops 异步精读，单帧同步直读）
@@ -2028,12 +2226,28 @@ def _scan_real_note_card(
     st_x0 = max(0, int(round(bx0 + bw * 0.42)))
     st_x1 = min(w, int(round(bx1 - bw * 0.01)))
     st_y0 = max(min_y, int(round(y1 - bw * 0.34)))
-    st_y1 = min(h, int(round(y1 - bw * 0.18)))
+    st_y1 = min(h, int(round(y1 - bw * 0.19)))
     sticker_crop = (
         img.crop((st_x0, st_y0, st_x1, st_y1))
         if (st_x1 - st_x0 >= 24 and st_y1 - st_y0 >= 10)
         else None
     )
+    sc_y0 = max(min_y, int(round(y1 - bw * 0.17)))
+    sc_y1 = min(h, int(round(y1 - bw * 0.02)))
+    scenario_crop = (
+        img.crop((st_x0, sc_y0, st_x1, sc_y1))
+        if (st_x1 - st_x0 >= 24 and sc_y1 - sc_y0 >= 10)
+        else None
+    )
+    if dark_gain > 1.02:
+        if row1_crop is not None:
+            row1_crop = _scale_img_brightness(row1_crop, dark_gain)
+        if row2_crop is not None:
+            row2_crop = _scale_img_brightness(row2_crop, dark_gain)
+        if sticker_crop is not None:
+            sticker_crop = _scale_img_brightness(sticker_crop, dark_gain)
+        if scenario_crop is not None:
+            scenario_crop = _scale_img_brightness(scenario_crop, dark_gain)
 
     stat_bonuses: dict[str, int] = {}
     cap_bonuses: dict[str, int] = {}
@@ -2041,12 +2255,18 @@ def _scan_real_note_card(
     cap_ids: list[int] = []
     position_sticker = ""
     special_entries: list[dict] = []
-    stat_crops = (row1_crop, row2_crop, sticker_crop) if (row1_crop is not None or row2_crop is not None) else None
+    stat_crops = (
+        (row1_crop, row2_crop, sticker_crop, scenario_crop)
+        if (row1_crop is not None or row2_crop is not None or scenario_crop is not None)
+        else None
+    )
     if (not defer_ocr) and ocr_engine is not None and stat_crops is not None:
         st_res = read_real_card_front_stats(
             row1_crop,
             row2_crop,
             sticker_crop=sticker_crop,
+            scenario_crop=scenario_crop,
+            rank=int(rank),
             ocr_engine=ocr_engine,
         )
         stat_bonuses = st_res["stat_bonuses"]
@@ -2400,6 +2620,7 @@ def scan_note_bag_frame(
         min_score = 0
         reached_cutoff = False
         unmatched_slots = 0
+        unmatched_reasons: dict[str, int] = {}
         clipped_bottom_slots = 0
         row_valid_counts: dict[int, int] = {}
         max_card_by = 0
@@ -2432,6 +2653,7 @@ def scan_note_bag_frame(
                     norm.crop((est_lx, est_ty, est_lx + est_cw, est_by))
                 ):
                     continue
+                fail_reasons_one: list[str] = []
                 c = _scan_real_note_card(
                     norm, bx0, bw, y1, y4, am,
                     y2=y2,
@@ -2440,6 +2662,7 @@ def scan_note_bag_frame(
                     defer_ocr=defer_ocr,
                     clip_y_min=bag_clip_y0,
                     clip_y_max=bag_clip_y1,
+                    fail_reason_out=fail_reasons_one,
                 )
                 if c:
                     c["row"] = r_idx
@@ -2461,6 +2684,8 @@ def scan_note_bag_frame(
                         reached_cutoff = True
                 else:
                     unmatched_slots += 1
+                    rk_fail = fail_reasons_one[0] if fail_reasons_one else "unknown"
+                    unmatched_reasons[rk_fail] = unmatched_reasons.get(rk_fail, 0) + 1
         if cards:
             last_row_cnt = row_valid_counts.get(max(row_valid_counts.keys()), 6) if row_valid_counts else 6
             gap_y0 = max_card_by + max(10, int(round(0.08 * last_card_h))) if last_card_h > 0 else max_card_by + 12
@@ -2492,6 +2717,7 @@ def scan_note_bag_frame(
                 "full_screen_capacity": 12,
                 "layout_mode": "real_4line",
                 "unmatched_slots": unmatched_slots,
+                "unmatched_reasons": unmatched_reasons,
                 "clipped_bottom_slots": clipped_bottom_slots,
             }
 
@@ -2609,6 +2835,7 @@ def scan_formation_select_frame(
                 min_score_real = 0
                 reached_cutoff_real = False
                 unmatched_slots = 0
+                unmatched_reasons: dict[str, int] = {}
                 clipped_bottom_slots = 0
                 row_valid_counts: dict[int, int] = {}
                 max_card_by = 0
@@ -2642,6 +2869,7 @@ def scan_formation_select_frame(
                             norm.crop((est_lx, est_ty, est_lx + est_cw, est_by))
                         ):
                             continue
+                        fail_reasons_one: list[str] = []
                         c = _scan_real_note_card(
                             norm, bx0, bw, y1, y4, am,
                             y2=y2,
@@ -2650,6 +2878,7 @@ def scan_formation_select_frame(
                             defer_ocr=defer_ocr,
                             clip_y_min=own_clip_y0,
                             clip_y_max=own_clip_y1,
+                            fail_reason_out=fail_reasons_one,
                         )
                         if c:
                             c["row"] = r_idx
@@ -2670,6 +2899,8 @@ def scan_formation_select_frame(
                                 reached_cutoff_real = True
                         else:
                             unmatched_slots += 1
+                            rk_fail = fail_reasons_one[0] if fail_reasons_one else "unknown"
+                            unmatched_reasons[rk_fail] = unmatched_reasons.get(rk_fail, 0) + 1
                 if cards_real:
                     last_row_cnt = row_valid_counts.get(max(row_valid_counts.keys()), 3) if row_valid_counts else 3
                     gap_y0 = max_card_by + max(10, int(round(0.08 * last_card_h))) if last_card_h > 0 else max_card_by + 12
@@ -2703,6 +2934,7 @@ def scan_formation_select_frame(
                         "left_slots_masked": True,
                         "layout_mode": "real_4line",
                         "unmatched_slots": unmatched_slots,
+                        "unmatched_reasons": unmatched_reasons,
                         "clipped_bottom_slots": clipped_bottom_slots,
                     }
         else:
@@ -2721,6 +2953,7 @@ def scan_formation_select_frame(
                 min_score_real = 0
                 reached_cutoff_real = False
                 unmatched_slots = 0
+                unmatched_reasons_fr: dict[str, int] = {}
                 clipped_slots = 0
                 clipped_bottom_slots = 0
                 row_valid_counts_fr: dict[int, int] = {}
@@ -2757,6 +2990,7 @@ def scan_formation_select_frame(
                         ):
                             clipped_slots += 1
                             continue
+                        fail_reasons_fr: list[str] = []
                         c = _scan_real_note_card(
                             norm, bx0, bw, y1, y4, am,
                             y2=y2,
@@ -2765,9 +2999,12 @@ def scan_formation_select_frame(
                             defer_ocr=True,
                             clip_y_min=fr_clip_y0,
                             clip_y_max=fr_clip_y1,
+                            fail_reason_out=fail_reasons_fr,
                         )
                         if not c:
                             unmatched_slots += 1
+                            rk_fail = fail_reasons_fr[0] if fail_reasons_fr else "unknown"
+                            unmatched_reasons_fr[rk_fail] = unmatched_reasons_fr.get(rk_fail, 0) + 1
                             continue
                         # 好友栏区分持久好友（右上角浅蓝『好友』徽章）与系统混塞临时路人助战（无标签，不入持久好友池）
                         is_stranger = (
@@ -2788,7 +3025,9 @@ def scan_formation_select_frame(
                                 st_res = read_real_card_front_stats(
                                     st_crops[0],
                                     st_crops[1],
-                                    sticker_crop=st_crops[2],
+                                    sticker_crop=st_crops[2] if len(st_crops) > 2 else None,
+                                    scenario_crop=st_crops[3] if len(st_crops) > 3 else None,
+                                    rank=int(c.get("rank") or 7),
                                     ocr_engine=ocr,
                                 )
                                 c["stat_bonuses"] = st_res["stat_bonuses"]
@@ -2877,6 +3116,7 @@ def scan_formation_select_frame(
                         "left_slots_masked": True,
                         "layout_mode": "real_4line",
                         "unmatched_slots": unmatched_slots,
+                        "unmatched_reasons": unmatched_reasons_fr,
                         "clipped_slots": clipped_slots,
                         "clipped_bottom_slots": clipped_bottom_slots,
                     }
@@ -3134,7 +3374,21 @@ def parse_detail_entry_lines(
         if entry_id > 0:
             special_entries.append(item)
         else:
-            skill_entries.append({"id": 0, "name": matched_name, "star": star, "type": 6})
+            sk_id = 0
+            sk_rarity = ""
+            try:
+                from note_advisor import get_skill_catalog_maps as _get_sk_maps
+                _, sk_by_name = _get_sk_maps()
+                sk_rec = sk_by_name.get(matched_name)
+                if isinstance(sk_rec, dict):
+                    sk_id = int(sk_rec.get("skill_id") or 0)
+                    sk_rarity = str(sk_rec.get("rarity") or "")
+            except Exception:
+                pass
+            sk_obj = {"id": sk_id, "skill_id": sk_id, "name": matched_name, "star": star, "type": 6}
+            if sk_rarity:
+                sk_obj["rarity"] = sk_rarity
+            skill_entries.append(sk_obj)
 
     bonus_map = {0: 0, 1: 2, 2: 5, 3: 10}
     clean_entries = {k: sorted(v, reverse=True)[:10] for k, v in harmony_entries.items() if v}
@@ -3263,6 +3517,9 @@ def _scan_real_note_detail_popup(
     if not ocr_lines and ocr_res.get("text"):
         ocr_lines = [ln for ln in re.split(r"[\n;；]+", str(ocr_res["text"])) if ln.strip()]
     parsed_entries = parse_detail_entry_lines(ocr_lines, avatar_matcher.chars_by_id, entry_catalog=entry_catalog)
+    for sp in parsed_entries.get("special_entries") or []:
+        if isinstance(sp, dict) and sp.get("name") == "经理的超能力":
+            sp["entry_id"] = _SUPERPOWER_RANK_TO_EID.get(int(rank or 0), 314)
 
     # 若无 OCR（如 Linux）或 OCR 漏掉专属契合行，用纯 Pillow 统计「其他效果」行内的圆头图标与黄星颗数
     if not parsed_entries["harmony_targets"]:

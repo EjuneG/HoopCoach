@@ -273,11 +273,34 @@ def is_nogami_extra_outing_day(state: Optional[dict]) -> bool:
     return bool(has_s2 and exp_r in (9, 16, 30))
 
 
+def is_special_event_gasha_pool(g_list: Optional[list]) -> bool:
+    """判定当前扭蛋列表是否为经理老虎机等平日随机事件弹出的『特惠扭蛋三选一』(cfg_id >= 20000)。"""
+    if not g_list:
+        return False
+    return all(int(item.get("cfg_id", 0) or 0) >= 20000 for item in g_list)
+
+
+def is_in_weekday_special_gasha(state: Optional[dict]) -> bool:
+    """判定当前是否正处于平日经理特惠扭蛋三选一弹窗（cfg_id >= 20000，非野上平日额外出行）。"""
+    if not isinstance(state, dict):
+        return False
+    if int(state.get("round_type", 1) or 1) != 1:
+        return False
+    if not is_special_event_gasha_pool(state.get("gashapon_list")):
+        return False
+    views = state.get("active_ui_views") or set()
+    return (
+        int(state.get("edu_state_id", 0) or 0) == 11
+        or _ui_views_has(views, "edu_item_select_view")
+    )
+
+
 def has_weekday_outing(state: Optional[dict]) -> bool:
     """
     判定当前平日回合（round_type == 1）是否处于「野上额外出行」可用/已进入态：
-    - 强信号：服务端下发 weekday_outing / 非空出行建筑 / 扭蛋或街机池 / 已进入大地图或出行子视图；
+    - 强信号：服务端下发 weekday_outing / 非空出行建筑 / 常规扭蛋(<20000)或街机池 / 已进入大地图或出行子视图；
     - 弱信号：阵容含野上泷且处于其额外出行日程日（应对回合初尚未下发出行包、点击外出后才下发的情况）。
+    经理老虎机弹出的平日特惠扭蛋（cfg_id >= 20000，复用 state=11 / edu_item_select_view）严禁触发本判定。
     常规无野上平日恒返回 False，严守训练流零回归。
     """
     if not isinstance(state, dict):
@@ -290,7 +313,7 @@ def has_weekday_outing(state: Optional[dict]) -> bool:
         return True
     if bool(state.get("weekend_map_open")) or bool(state.get("travel_sub_scene")):
         return True
-    if int(state.get("edu_state_id", 0) or 0) in (11, 14, 104, 105):
+    if int(state.get("edu_state_id", 0) or 0) in (14, 104, 105):
         return True
     sels = state.get("weekend_selections") or {}
     if any(int(k) in (1, 2, 3, 5, 6, 13, 14, 17, 19, 20) for k in sels):
@@ -1692,9 +1715,19 @@ def update_ui_state_from_line(
                     _ui_views_discard_suffix(views, "edu_train_loading_view", "common_loading_view")
                 elif vname.endswith("education_skill_choice_view_v2") and state.get("cur_skill_choices"):
                     skill_popup_ready = True
-                elif vname.endswith("edu_item_select_view") or vname.endswith("mini_game_choose_view"):
+                elif vname.endswith("mini_game_choose_view"):
                     if int(state.get("round_type", 1) or 1) == 1:
                         state["weekday_outing"] = True
+                elif vname.endswith("edu_item_select_view"):
+                    # 经理老虎机特惠扭蛋三选一（cfg_id >= 20000）复用 edu_item_select_view，严禁在无野上/非出行日误置 weekday_outing！
+                    if int(state.get("round_type", 1) or 1) == 1:
+                        g_cur = state.get("gashapon_list") or []
+                        if not is_special_event_gasha_pool(g_cur) and (
+                            any(int(x.get("cfg_id", 0) or 0) < 20000 for x in g_cur)
+                            or bool(state.get("weekend_map_open"))
+                            or is_nogami_extra_outing_day(state)
+                        ):
+                            state["weekday_outing"] = True
                 elif vname.endswith("edu_spell_skill_view"):
                     # 实机铁证：春澄/羽濑川/和歌触发连抽或「增强款/超增强款」现场升级时会弹技能特写横幅遮挡 2~3 秒；
                     # 期间暂停抢跑 OCR 并保持旧池过期态，待 CloseUIView 关窗定型后再精准抓 1 帧！
@@ -1720,6 +1753,9 @@ def update_ui_state_from_line(
                     if state.get("is_beach_scene"):
                         state["ycjm_scene"] = "ycjm01"
                 elif short_v == "edu_item_select_view":
+                    if is_special_event_gasha_pool(state.get("gashapon_list")):
+                        state["gashapon_list"] = []
+                        state["gasha_is_special"] = False
                     state["gasha_is_continue"] = False
                     state["gasha_select_cnt"] = 0
                     state["gasha_pool_stale"] = False
@@ -1803,9 +1839,19 @@ def update_ui_state_from_line(
                     state["travel_sub_scene"] = ""
                     if int(state.get("round_type", 1) or 1) == 1:
                         state["weekday_outing"] = True
-            elif st_id in (11, 14):
+            elif st_id == 14:
                 if int(state.get("round_type", 1) or 1) == 1:
                     state["weekday_outing"] = True
+            elif st_id == 11:
+                # 经理老虎机特惠扭蛋三选一（cfg_id >= 20000）复用状态 11，绝不可一刀切标成野上平日额外出行
+                if int(state.get("round_type", 1) or 1) == 1:
+                    g_cur_st = state.get("gashapon_list") or []
+                    if not is_special_event_gasha_pool(g_cur_st) and (
+                        any(int(x.get("cfg_id", 0) or 0) < 20000 for x in g_cur_st)
+                        or bool(state.get("weekend_map_open"))
+                        or is_nogami_extra_outing_day(state)
+                    ):
+                        state["weekday_outing"] = True
             elif st_id == 15:
                 _ui_views_discard_suffix(views, "edu_train_loading_view", "common_loading_view")
             elif st_id in (2, 16, 101, 110):
@@ -1850,6 +1896,9 @@ def update_ui_state_from_line(
                 # 实机 100% 在「离开状态: 2」后紧跟下发「进入状态: <next_id>」（73% 仍为 4/7/8/21/111 等隐藏过渡态），
                 # 保持 edu_state_id=2 至下一状态显式接管，避免剧情结束瞬间闪出假 ycjm01 触发高频 SHOW<->HIDDEN 震荡
             elif lv_id == 11:
+                if is_special_event_gasha_pool(state.get("gashapon_list")):
+                    state["gashapon_list"] = []
+                    state["gasha_is_special"] = False
                 state["gasha_is_continue"] = False
                 state["gasha_select_cnt"] = 0
                 state["gasha_pool_stale"] = False

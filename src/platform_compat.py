@@ -9,12 +9,22 @@
 
 import ctypes
 import html
+import http.client
 import json
 import os
 import re
+import socket
+import ssl
 import sys
 import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zlib
 from typing import Optional
+
+_ORIG_URLOPEN = urllib.request.urlopen
 
 IS_WINDOWS = sys.platform == "win32"
 IS_FROZEN = bool(getattr(sys, "frozen", False))
@@ -766,6 +776,364 @@ def acquire_single_instance_mutex(
         return True, handle
     except Exception:
         return True, None
+
+
+# =====================================================================
+# 国内直连弹性 HTTPS 打开器（IPv4 优先 + 多节点轮换 + 建连/握手期安全重试）
+# =====================================================================
+
+class _PreSendConnectError(OSError):
+    """标记在发送任何 HTTP 请求字节之前（DNS / TCP / TLS 握手期）发生的连接失败，可安全重试非幂等请求。"""
+
+    def __init__(self, message: str, cause: Optional[BaseException] = None):
+        super().__init__(message)
+        self.cause = cause
+
+
+def _is_local_or_ip_host(host: str) -> bool:
+    h = (host or "").strip().lower().strip("[]")
+    if not h or h in ("localhost", "127.0.0.1", "::1") or h.endswith(".local"):
+        return True
+    try:
+        socket.inet_pton(socket.AF_INET, h)
+        return True
+    except OSError:
+        pass
+    try:
+        socket.inet_pton(socket.AF_INET6, h)
+        return True
+    except OSError:
+        pass
+    return False
+
+
+def _has_active_proxy_for_url(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlparse(url)
+        scheme = (parsed.scheme or "").lower()
+        host = parsed.hostname or ""
+        if not scheme or not host:
+            return False
+        proxies = urllib.request.getproxies()
+        if not proxies or not (proxies.get(scheme) or proxies.get("all")):
+            return False
+        if urllib.request.proxy_bypass(host):
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _select_ordered_addrinfos(
+    infos: list,
+    *,
+    attempt_index: int = 0,
+    prefer_ipv4: bool = True,
+    include_ipv6: bool = False,
+) -> list:
+    """
+    将 getaddrinfo 结果按 IPv4 优先排序并去重，且按 attempt_index 轮换 IPv4 节点顺序。
+    国内直连 Cloudflare 等双栈 CDN 时，IPv6 普遍高丢包；优先轮询 IPv4，仅在无 IPv4 或末次兜底时附带 IPv6。
+    """
+    seen: set[tuple] = set()
+    v4: list = []
+    v6: list = []
+    other: list = []
+    for item in infos:
+        af, socktype, proto, _canon, sa = item
+        key = (af, socktype, proto, sa)
+        if key in seen:
+            continue
+        seen.add(key)
+        if af == socket.AF_INET:
+            v4.append(item)
+        elif af == socket.AF_INET6:
+            v6.append(item)
+        else:
+            other.append(item)
+
+    if len(v4) > 1 and attempt_index > 0:
+        shift = attempt_index % len(v4)
+        v4 = v4[shift:] + v4[:shift]
+
+    if not prefer_ipv4:
+        return v4 + v6 + other
+    if not v4:
+        return v6 + other
+    if include_ipv6 and v6:
+        return v4 + v6[:1] + other
+    return v4 + other
+
+
+class _IPv4FirstHTTPSConnection(http.client.HTTPSConnection):
+    """在纯直连 HTTPS 场景下按 IPv4 优先 + 节点轮换建连与握手，握手期用独立超时并区分发包前失败。"""
+
+    def __init__(
+        self,
+        host: str,
+        port: Optional[int] = None,
+        *,
+        attempt_index: int = 0,
+        connect_timeout: float = 5.0,
+        prefer_ipv4: bool = True,
+        include_ipv6: bool = False,
+        **kwargs,
+    ):
+        super().__init__(host, port=port, **kwargs)
+        self._attempt_index = int(attempt_index)
+        self._connect_timeout = max(1.0, float(connect_timeout))
+        self._prefer_ipv4 = bool(prefer_ipv4)
+        self._include_ipv6 = bool(include_ipv6)
+
+    def connect(self) -> None:
+        if getattr(self, "_tunnel_host", None):
+            super().connect()
+            return
+        try:
+            raw_infos = socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM)
+        except OSError as exc:
+            raise _PreSendConnectError(f"DNS 解析失败 ({self.host}): {exc}", exc) from exc
+
+        ordered = _select_ordered_addrinfos(
+            raw_infos,
+            attempt_index=self._attempt_index,
+            prefer_ipv4=self._prefer_ipv4,
+            include_ipv6=self._include_ipv6,
+        )
+        if not ordered:
+            raise _PreSendConnectError(f"未解析到可用地址 ({self.host})")
+
+        last_exc: Optional[BaseException] = None
+        read_timeout = self.timeout
+        conn_timeout = (
+            min(self._connect_timeout, float(read_timeout))
+            if isinstance(read_timeout, (int, float)) and read_timeout > 0
+            else self._connect_timeout
+        )
+
+        for af, socktype, proto, _canon, sa in ordered:
+            sock = None
+            try:
+                sock = socket.socket(af, socktype, proto)
+                sock.settimeout(conn_timeout)
+                if self.source_address:
+                    sock.bind(self.source_address)
+                sock.connect(sa)
+                sock = self._context.wrap_socket(sock, server_hostname=self.host)
+                sock.settimeout(read_timeout)
+                self.sock = sock
+                return
+            except BaseException as exc:
+                last_exc = exc
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+                if isinstance(exc, KeyboardInterrupt):
+                    raise
+
+        raise _PreSendConnectError(
+            f"HTTPS 连接/握手失败 ({self.host}): {last_exc}", last_exc
+        ) from last_exc
+
+
+class _IPv4FirstHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(
+        self,
+        *,
+        attempt_index: int = 0,
+        connect_timeout: float = 5.0,
+        prefer_ipv4: bool = True,
+        include_ipv6: bool = False,
+        context: Optional[ssl.SSLContext] = None,
+    ):
+        super().__init__(context=context or ssl.create_default_context())
+        self._attempt_index = attempt_index
+        self._connect_timeout = connect_timeout
+        self._prefer_ipv4 = prefer_ipv4
+        self._include_ipv6 = include_ipv6
+
+    def https_open(self, req):
+        def _conn_factory(host, **kwargs):
+            return _IPv4FirstHTTPSConnection(
+                host,
+                attempt_index=self._attempt_index,
+                connect_timeout=self._connect_timeout,
+                prefer_ipv4=self._prefer_ipv4,
+                include_ipv6=self._include_ipv6,
+                **kwargs,
+            )
+
+        return self.do_open(_conn_factory, req, context=self._context)
+
+
+def _is_pre_send_error(exc: BaseException) -> bool:
+    if isinstance(exc, _PreSendConnectError):
+        return True
+    if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, _PreSendConnectError):
+        return True
+    return False
+
+
+def _is_retryable_read_error(exc: BaseException) -> bool:
+    if isinstance(exc, urllib.error.HTTPError):
+        return False
+    if isinstance(exc, (TimeoutError, socket.timeout, ConnectionResetError, http.client.RemoteDisconnected)):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        if isinstance(reason, (TimeoutError, socket.timeout, ssl.SSLError, OSError)):
+            return True
+    return False
+
+
+def open_url_resilient(
+    req_or_url,
+    *,
+    timeout: float = 15.0,
+    max_attempts: int = 2,
+    connect_timeout: float = 5.0,
+    retry_on_read_timeout: bool = False,
+    prefer_ipv4: bool = True,
+):
+    """
+    弹性打开 HTTP/HTTPS 请求：
+    - 若测试环境已 monkeypatch `urllib.request.urlopen`，直接透传保障单测兼容；
+    - 若命中系统代理或本地回环地址，沿用标准 `urllib.request.urlopen` 不干扰梯子与本地服务；
+    - 直连外网 HTTPS 时自动启用 IPv4 优先 + 多 IP 节点轮换 + 发包前建连/TLS 握手失败自动重试；
+    - 仅当 `retry_on_read_timeout=True`（幂等 GET / 带乐观锁 PUT）才在发包后的读取超时阶段重试，
+      非幂等 POST（如提交反馈）绝不在发包后盲目重发，彻底杜绝重复创建 Issue。
+    """
+    if urllib.request.urlopen is not _ORIG_URLOPEN:
+        return urllib.request.urlopen(req_or_url, timeout=timeout)
+
+    url = req_or_url.full_url if isinstance(req_or_url, urllib.request.Request) else str(req_or_url)
+    parsed = urllib.parse.urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    host = parsed.hostname or ""
+
+    if scheme != "https" or _is_local_or_ip_host(host) or _has_active_proxy_for_url(url):
+        return urllib.request.urlopen(req_or_url, timeout=timeout)
+
+    attempts = max(1, int(max_attempts))
+    last_exc: Optional[BaseException] = None
+    for idx in range(attempts):
+        include_v6 = (idx == attempts - 1)
+        opener = urllib.request.build_opener(
+            _IPv4FirstHTTPSHandler(
+                attempt_index=idx,
+                connect_timeout=min(float(connect_timeout), max(1.0, float(timeout))),
+                prefer_ipv4=prefer_ipv4,
+                include_ipv6=include_v6,
+            )
+        )
+        try:
+            return opener.open(req_or_url, timeout=timeout)
+        except urllib.error.HTTPError:
+            raise
+        except Exception as exc:
+            last_exc = exc
+            can_retry = _is_pre_send_error(exc) or (retry_on_read_timeout and _is_retryable_read_error(exc))
+            if (idx + 1) >= attempts or not can_retry:
+                raise
+            time.sleep(0.25 * (idx + 1))
+
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("open_url_resilient 未执行任何请求")
+
+
+def _maybe_decompress_gzip(raw: bytes, headers) -> bytes:
+    try:
+        enc = str((headers.get("Content-Encoding") if headers is not None else "") or "").strip().lower()
+    except Exception:
+        enc = ""
+    if "gzip" in enc and raw:
+        try:
+            return zlib.decompress(raw, 16 + zlib.MAX_WBITS)
+        except Exception:
+            return raw
+    return raw
+
+
+def _with_gzip_header(req_or_url):
+    if isinstance(req_or_url, urllib.request.Request):
+        if not req_or_url.has_header("Accept-encoding"):
+            req_or_url.add_header("Accept-Encoding", "gzip")
+        return req_or_url
+    return urllib.request.Request(str(req_or_url), headers={"Accept-Encoding": "gzip"})
+
+
+def fetch_url_resilient(
+    req_or_url,
+    *,
+    timeout: float = 15.0,
+    max_attempts: int = 3,
+    connect_timeout: float = 4.5,
+    max_bytes: Optional[int] = None,
+    retry_on_read_timeout: bool = True,
+    prefer_ipv4: bool = True,
+    enable_gzip: bool = True,
+) -> tuple[int, object, bytes]:
+    """
+    弹性拉取小体量响应（含建连 + 读取整段重试 + 自动 gzip 解压），专供 manifest / 云同步等幂等接口。
+    返回 `(status, headers, body_bytes)`；测试 monkeypatch `urllib.request.urlopen` 时直接单次透传。
+    """
+    req = _with_gzip_header(req_or_url) if enable_gzip else req_or_url
+
+    def _read_resp(resp) -> tuple[int, object, bytes]:
+        status = int(getattr(resp, "status", 200) or 200)
+        headers = getattr(resp, "headers", None)
+        if max_bytes is not None:
+            raw = resp.read(max_bytes + 1)
+            raw = _maybe_decompress_gzip(raw, headers)
+            if len(raw) > max_bytes:
+                raise ValueError(f"响应体积超出限制 ({max_bytes} B)")
+        else:
+            raw = _maybe_decompress_gzip(resp.read(), headers)
+        return status, headers, raw
+
+    if urllib.request.urlopen is not _ORIG_URLOPEN:
+        with urllib.request.urlopen(req_or_url, timeout=timeout) as resp:
+            return _read_resp(resp)
+
+    url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
+    parsed = urllib.parse.urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    host = parsed.hostname or ""
+
+    if scheme != "https" or _is_local_or_ip_host(host) or _has_active_proxy_for_url(url):
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return _read_resp(resp)
+
+    attempts = max(1, int(max_attempts))
+    last_exc: Optional[BaseException] = None
+    for idx in range(attempts):
+        include_v6 = (idx == attempts - 1)
+        opener = urllib.request.build_opener(
+            _IPv4FirstHTTPSHandler(
+                attempt_index=idx,
+                connect_timeout=min(float(connect_timeout), max(1.0, float(timeout))),
+                prefer_ipv4=prefer_ipv4,
+                include_ipv6=include_v6,
+            )
+        )
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                return _read_resp(resp)
+        except urllib.error.HTTPError:
+            raise
+        except Exception as exc:
+            last_exc = exc
+            can_retry = _is_pre_send_error(exc) or (retry_on_read_timeout and _is_retryable_read_error(exc))
+            if (idx + 1) >= attempts or not can_retry:
+                raise
+            time.sleep(0.2 * (idx + 1))
+
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("fetch_url_resilient 未执行任何请求")
 
 
 # =====================================================================

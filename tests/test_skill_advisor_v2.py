@@ -410,14 +410,26 @@ class TestSkillAdvisorV2DualMode(unittest.TestCase):
             self.assertEqual(m1[210399]["rarity"], "蓝")
 
         # 实机截图 2：佐久间(1020 力量扣篮 弹跳+体能) 面对 [看破提升 210377, 渐入佳境 210389, 后段稳固 210418]
-        # combat 实战模式：看破提升(T0通用金) 压过 副系吃80%投射行为卡渐入佳境；score 评分模式：渐入佳境仍可优先
-        m2_combat = self._eval_map(1020, [210377, 210389, 210418], skill_mode="combat")
-        self.assertEqual(m2_combat[210377]["rank"], 1)
-        self.assertGreater(m2_combat[210377]["score"], m2_combat[210389]["score"])
-        self.assertIn("副系行为卡", m2_combat[210389]["reason"])
+        # 2026-12-13 校准：三张同为 +50 评价分的金技，双模式下 看破提升(T0通用金) 与 后段稳固(通用金) 均应压过
+        # 副系吃80%投射行为卡 渐入佳境，且 score 模式下 渐入佳境 仍稳压任意白技(保 +50 总评)
+        for mode in ("combat", "score"):
+            m2 = self._eval_map(1020, [210377, 210389, 210418], skill_mode=mode)
+            self.assertEqual(m2[210377]["rank"], 1, f"mode={mode}")
+            self.assertGreater(m2[210377]["score"], m2[210389]["score"], f"mode={mode}")
+            self.assertGreater(m2[210418]["score"], m2[210389]["score"], f"mode={mode}")
+            self.assertIn("副系行为卡", m2[210389]["reason"], f"mode={mode}")
 
-        m2_score = self._eval_map(1020, [210377, 210389, 210418], skill_mode="score")
-        self.assertGreater(m2_score[210389]["score"], m2_score[210377]["score"])
+        m2_score_vs_white = self._eval_map(1020, [210389, 210376], skill_mode="score")
+        self.assertEqual(m2_score_vs_white[210389]["rank"], 1)
+        self.assertGreater(m2_score_vs_white[210389]["score"], m2_score_vs_white[210376]["score"])
+
+        # 实机截图 3（2026-12-13）：佐久间(1020) 面对 [节奏掌控 210360, 看破提升 210377, 渐入佳境 210389]
+        # 双模式下均为 看破提升 > 渐入佳境 > 节奏掌控
+        for mode in ("combat", "score"):
+            m3 = self._eval_map(1020, [210360, 210377, 210389], skill_mode=mode)
+            self.assertEqual(m3[210377]["rank"], 1, f"mode={mode}")
+            self.assertEqual(m3[210389]["rank"], 2, f"mode={mode}")
+            self.assertEqual(m3[210360]["rank"], 3, f"mode={mode}")
 
         # 不误伤：1) 佐久间拿主吃弹跳*80%的无惧重围(210386)仍高于看破提升；2) 中投核心百目鬼(1013)拿渐入佳境仍稳居第一
         m_layup = self._eval_map(1020, [210386, 210377], skill_mode="combat")

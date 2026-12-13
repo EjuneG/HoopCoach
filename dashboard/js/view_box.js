@@ -1,5 +1,5 @@
 import { POS_ORDER, POS_LABEL, state, hooks } from "./state.js";
-import { $, esc, avatarHtml, equipIcoHtml, formatEquipTier, noteTierName, noteTierBadgeHtml, noteTierTextColor, showNoteUndoToast } from "./utils.js";
+import { $, esc, avatarHtml, equipIcoHtml, formatEquipTier, noteTierName, noteTierBadgeHtml, noteTierTextColor, showNoteUndoToast, swapContentSmoothly } from "./utils.js";
 import { loadCoreData } from "./api.js";
 import {
   consumeFreshRainbowNotes,
@@ -216,12 +216,24 @@ export function syncNoteLiveScanDom() {
   }
   const btn = $("btn-note-visual-capture");
   if (btn) {
-    if (state.noteLiveScan.active) {
+    const committing = Boolean(
+      state.noteLiveScan.active
+      && state.noteLiveScan.data
+      && (state.noteLiveScan.data.finalizing || state.noteLiveScan.data.phase_state === "committing")
+    );
+    if (committing) {
+      btn.textContent = "⏳ 保存中...";
+      btn.disabled = true;
+      btn.classList.add("is-live-recording");
+      btn.classList.remove("action-btn-primary");
+    } else if (state.noteLiveScan.active) {
       btn.textContent = "⏹ 停止并保存";
+      btn.disabled = false;
       btn.classList.add("is-live-recording");
       btn.classList.remove("action-btn-primary");
     } else {
       btn.textContent = "📷 跟拍对齐";
+      btn.disabled = false;
       btn.classList.remove("is-live-recording");
       btn.classList.add("action-btn-primary");
     }
@@ -296,6 +308,14 @@ export async function _pollNoteLiveScan() {
 export async function toggleNoteLiveScan() {
   if (state.noteLiveScan.active) {
     _clearNoteLiveTimer();
+    state.noteLiveScan.data = {
+      ...(state.noteLiveScan.data || {}),
+      active: true,
+      finalizing: true,
+      phase_state: "committing",
+      phase_hint: "正在精读词条并保存入库，请稍候…",
+    };
+    syncNoteLiveScanDom();
     try {
       const resp = await fetch("/api/notes/live-scan/stop", {
         method: "POST",
@@ -342,7 +362,17 @@ export async function toggleNoteLiveScan() {
   }
 }
 
-export function renderBoxSubTab() {
+export function renderBoxSubTab(opts = {}) {
+  const host = $("box-sub-body");
+  if (!state.box || !host) return;
+  if (opts && opts.animate) {
+    swapContentSmoothly(host, () => _renderBoxSubTabContent(), { animateHeight: true, fade: true });
+  } else {
+    _renderBoxSubTabContent();
+  }
+}
+
+function _renderBoxSubTabContent() {
   const box = state.box;
   if (!box) return;
   const host = $("box-sub-body");
