@@ -712,6 +712,50 @@ class TestDashboardCompatibility(unittest.TestCase):
         self.assertFalse(sk_xiya_bad["passive_synergy"])
         self.assertLess(sk_xiya_bad["eval_bonus"], -10.0)
 
+        # 6b. Issue #29 回归：笔记含未收录于 skill_catalog.json 的未知 skill_id 时不抛 KeyError('star')，
+        #     且 >12 本借用池进入 _prune_by_actor_star 剪枝与混存已知/未知技能时行为稳定
+        prof_1045 = na.get_char_combat_attr_profile(1045)
+        n_unk_only = _mk(
+            32, 1018, "毒岛", 610, {}, {},
+            skill_entries=[{"skill_id": 99999999, "name": "技能#99999999", "star": 3, "type": 6}],
+        )
+        sk_unk = na.evaluate_note_skill_synergy(n_unk_only, 1045, prof_1045)
+        self.assertFalse(sk_unk["known"])
+        self.assertEqual(sk_unk["eval_bonus"], 0.0)
+        self.assertIsNone(sk_unk["primary_skill"])
+
+        n_mix_sk = _mk(
+            33, 1018, "毒岛", 610, {}, {},
+            skill_entries=[
+                {"skill_id": 99999999, "name": "技能#99999999", "star": 3, "type": 6},
+                {"skill_id": 210376, "name": "看破擅长", "star": 1, "type": 6},
+            ],
+        )
+        sk_mix = na.evaluate_note_skill_synergy(n_mix_sk, 1030, na.get_char_combat_attr_profile(1030))
+        self.assertTrue(sk_mix["known"])
+        self.assertIsNotNone(sk_mix["primary_skill"])
+        self.assertEqual(sk_mix["primary_skill"]["skill_id"], 210376)
+
+        big_borrow = {
+            f"b_{i}": _mk(
+                100 + i, 1001 + (i % 5), f"球员{i}", 580 + i, {}, {},
+                skill_entries=([{"skill_id": 99999999, "name": "技能#99999999", "star": 2, "type": 6}] if i == 0 else []),
+            )
+            for i in range(14)
+        }
+        adv_1045 = na.recommend_notes_for_character(
+            1045, self.chars, self.rules, self.rel_scores,
+            {"own_notes": {n_sk_dup1["note_id"]: n_sk_dup1}, "borrowed_notes": big_borrow},
+            plan_mode="combat",
+        )
+        self.assertTrue(adv_1045["borrow_combos"])
+
+        # format_note_highlights 遇到缺少 star 字段的特殊词条也不抛 KeyError
+        hl = na.format_note_highlights({
+            "special_entries": [{"entry_id": 201, "name": "控卫适性", "type": 3}],
+        })
+        self.assertIn("控卫适性", hl)
+
         # 7. DashboardEngine.get_planner 实战透传新增字段且账本守恒（使用隔离合成笔记池，兼容无本地 data/note_pool.json 的公开仓 CI）
         import json
         import tempfile

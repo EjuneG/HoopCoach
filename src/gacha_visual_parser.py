@@ -140,16 +140,8 @@ def _detect_card_teammate_capsule(crop) -> int:
     return 1 if (cap_cnt / float(len(pxs))) >= 0.09 else 0
 
 
-def _classify_card_tier_color(crop) -> str:
-    """
-    检测单张扭蛋卡顶部/标题条色阶：'rainbow' / 'gold' / 'purple' / 'blue' / 'unknown'。
-    采样标题条附近非白饱和像素（兼顾彩虹渐变条横跨多色相的特征）。
-    """
-    cw, ch = crop.size
-    if cw < 40 or ch < 40:
-        return "unknown"
-    # 标题横条位于整卡裁切框的 y_rel ∈ [0.30, 0.39] 左右
-    sub = crop.crop((int(cw * 0.16), int(ch * 0.29), int(cw * 0.84), int(ch * 0.40)))
+def _sample_tier_color_from_region(sub) -> tuple[str, dict[str, int]]:
+    """对给定区域采色，返回 `(tier_color, counts)`。"""
     small = sub.resize((36, 12))
     pxs = img_pixels(small)
     hues: list[float] = []
@@ -174,29 +166,126 @@ def _classify_card_tier_color(crop) -> str:
         elif h_deg >= 312.0 or h_deg <= 15.0:
             pink_cnt += 1
     tot = len(hues)
+    counts = {"tot": tot, "blue": blue_cnt, "purple": purple_cnt, "gold": gold_cnt, "pink": pink_cnt}
     if tot < 12:
-        return "unknown"
+        return "unknown", counts
     # 彩蛋标题条横跨青蓝+紫+洋红（部分无粉彩蛋如 #117 实测 blue=52%、purple=16.6%、pink=0，普通蓝蛋 purple=0）
     if (blue_cnt >= tot * 0.18 and (purple_cnt + pink_cnt) >= tot * 0.12) or (
         pink_cnt >= tot * 0.12 and blue_cnt >= tot * 0.12
     ):
-        return "rainbow"
+        return "rainbow", counts
     if gold_cnt >= tot * 0.48:
-        return "gold"
+        return "gold", counts
     if purple_cnt >= tot * 0.42:
-        return "purple"
+        return "purple", counts
     if blue_cnt >= tot * 0.45:
-        return "blue"
-    return "unknown"
+        return "blue", counts
+    return "unknown", counts
+
+
+def _classify_card_tier_color(crop) -> str:
+    """
+    检测单张扭蛋卡顶部/标题条色阶：'rainbow' / 'gold' / 'purple' / 'blue' / 'unknown'。
+    - 采样标题条附近非白饱和像素（兼顾彩虹渐变条横跨多色相的特征）；
+    - 和歌「占星」超增强卡会用黄-青-紫-粉彩虹框覆盖原名称横幅，若标题条区落入占星彩虹框（同时含高金黄或判为 rainbow/unknown），
+      自动复核卡片上部主背景色阶（y_rel ∈ [0.14, 0.28]），还原金/紫/蓝卡真实品质，同时 100% 保留真彩蛋的 rainbow 判别。
+    """
+    cw, ch = crop.size
+    if cw < 40 or ch < 40:
+        return "unknown"
+    # 标题横条位于整卡裁切框的 y_rel ∈ [0.29, 0.40] 左右
+    title_sub = crop.crop((int(cw * 0.16), int(ch * 0.29), int(cw * 0.84), int(ch * 0.40)))
+    title_tier, title_cnts = _sample_tier_color_from_region(title_sub)
+
+    # 若标题区判为 rainbow（可能为占星彩虹框伪装）或 unknown，复核卡片上部图标区背景色
+    if title_tier in ("rainbow", "unknown"):
+        top_sub = crop.crop((int(cw * 0.12), int(ch * 0.14), int(cw * 0.88), int(ch * 0.28)))
+        top_tier, top_cnts = _sample_tier_color_from_region(top_sub)
+        tot_t = max(1, title_cnts["tot"])
+        title_has_gold = title_cnts["gold"] >= tot_t * 0.15
+        if title_tier == "unknown" and top_tier != "unknown":
+            return top_tier
+        if title_tier == "rainbow":
+            # 占星彩虹框典型特征：标题区含明显金黄渐变，或顶部主背景是纯金/纯紫（真彩蛋顶部不含大片纯金）
+            if top_tier == "gold":
+                return "gold"
+            if top_tier == "purple" and top_cnts["blue"] < max(1, top_cnts["tot"]) * 0.12:
+                return "purple"
+            if top_tier == "blue" and title_has_gold and top_cnts["purple"] < max(1, top_cnts["tot"]) * 0.08:
+                return "blue"
+    return title_tier
+
+
+_ASTRO_ORIG_BODY_PREFIXES: tuple[str, ...] = (
+    "主力",
+    "立刻获取",
+    "立即获取",
+    "立刻得",
+    "立即得",
+    "立刻回",
+    "立即回",
+    "立刻恢复",
+    "立即恢复",
+    "每周六开始",
+    "每个周六",
+    "消耗所有精力",
+    "消耗全部精力",
+    "随机1",
+    "随机2",
+    "随机一",
+    "随机两",
+    "随机得",
+    "随机获得",
+    "全部器材熟练度+30",
+    "全部器材熟练度+3",
+    "所有器材熟练度",
+    "训练器材暴击",
+    "训练额外",
+    "每次训练",
+    "本局每次小游戏",
+    "本局小游戏",
+    "5天后",
+    "五天后",
+    "精力上限+10",
+    "体力上限+10",
+    "接下来",
+    "立即触发",
+    "立刻触发",
+    "直接计算",
+    "计算一次笔记",
+    "所有打工",
+    "队友属性",
+)
+
+
+def _looks_like_orig_card_body_start(ln: str, compact: str) -> bool:
+    """判定该行是否已离开「占星」词条框、进入扭蛋原版正文或尾部价签/贴纸。"""
+    if not compact:
+        return False
+    if compact in ("打折", "特价", "免费"):
+        return True
+    if _parse_price_token(ln) is not None:
+        return True
+    # 占星词条自身常用开头：立即再回 / 立即生效 / 立即获得 / 每周六提高至 / 无需耗尽 / 训练仍可 / 全部器材熟练度+10/+20
+    if any(
+        compact.startswith(p)
+        for p in ("立即再回", "立刻再回", "立即生效", "立刻生效", "立即获得", "立刻获得", "每周六提高", "无需耗尽", "不需消耗", "取消打工", "打工不减益", "训练仍可")
+    ):
+        return False
+    if any(compact.startswith(p) for p in _ASTRO_ORIG_BODY_PREFIXES):
+        return True
+    if any(k in compact for k in ("此后主力", "无法从训练", "不再能从训练", "不能从训练", "所有打工的基础", "训练等级+")):
+        return True
+    return False
 
 
 def _extract_upgrade_tier_and_clean_lines(raw_lines: list[str]) -> tuple[int, list[str], str]:
     """
     从单卡 OCR 行列表中提取：
-    - upgrade_tier: 0=普通, 1=增强款, 2=超增强款
-    - clean_lines: 剥离「增强款/超增强款」浮标与「[增强]/[超增强] 额外获得...」强化行后的有效行
-      （避免额外数值如 `+10`/`+27` 污染正文主效果数值匹配！）
-    - enh_line: 剥离出的强化说明文本（供诊断）
+    - upgrade_tier: 0=普通, 1=增强款, 2=超增强款（含和歌「占星」超增强卡）
+    - clean_lines: 剥离「增强款/超增强款」浮标、「[增强]/[超增强]/[占星]」强化框（含跨行折行词条）及「打折」贴纸噪点后的有效行
+      （避免额外数值如 `+10`/`+27`/`100零用钱` 污染正文主效果数值匹配！）
+    - enh_line: 剥离出的强化说明文本（供精确抽取占星/增强词条与诊断）
     """
     lines = [_normalize_card_text_line(x) for x in raw_lines if _normalize_card_text_line(x)]
     upgrade_tier = 0
@@ -204,9 +293,16 @@ def _extract_upgrade_tier_and_clean_lines(raw_lines: list[str]) -> tuple[int, li
     enh_parts: list[str] = []
 
     skip_next_if_extra = False
+    in_astro_box = False
+    astro_body_lines = 0
+    prev_astro_continued = False
+
     for ln in lines:
         compact = _RE_CLEAN_SPACE.sub("", ln)
         if not compact:
+            continue
+        # 0) 独立「打折」红贴纸噪点直接剥离，防遮断末尾价格提取
+        if compact in ("打折", "特价", "折"):
             continue
         # 1) 右上角浮标：超增强款 / 增强款（避开「训练增强」标题）
         if "超增强款" in compact or compact in ("超增强", "超强款"):
@@ -219,6 +315,24 @@ def _extract_upgrade_tier_and_clean_lines(raw_lines: list[str]) -> tuple[int, li
             if compact == "增强":
                 skip_next_if_extra = True
             continue
+        # 1.5) 和歌「占星」超增强特效框（会覆盖原扭蛋名称横幅，并可能折成 1~2 行词条）
+        if compact == "占星" or ln.startswith("[占星]") or compact.startswith("占星"):
+            upgrade_tier = max(upgrade_tier, 2)
+            enh_parts.append(ln)
+            in_astro_box = True
+            tail_after_astro = compact[2:] if compact.startswith("占星") else ""
+            astro_body_lines = 1 if tail_after_astro else 0
+            prev_astro_continued = ln.rstrip().endswith((",", "，", "、", "额外", "并", "且"))
+            continue
+        if in_astro_box:
+            max_astro_lines = 3 if prev_astro_continued else 2
+            if astro_body_lines < max_astro_lines and not _looks_like_orig_card_body_start(ln, compact):
+                enh_parts.append(ln)
+                astro_body_lines += 1
+                prev_astro_continued = ln.rstrip().endswith((",", "，", "、", "额外", "并", "且"))
+                continue
+            in_astro_box = False
+            prev_astro_continued = False
         # 2) 正文首行强化词条：[超增强]... / [增强]... / 额外获得...
         if ln.startswith("[超增强]") or compact.startswith("超增强"):
             upgrade_tier = max(upgrade_tier, 2)
@@ -233,7 +347,7 @@ def _extract_upgrade_tier_and_clean_lines(raw_lines: list[str]) -> tuple[int, li
             continue
         if (
             "额外获得" in compact
-            or any(k in compact for k in ("不需消耗", "无需消耗", "不再消耗", "不消耗所有精力", "不消耗全部精力"))
+            or any(k in compact for k in ("不需消耗", "无需消耗", "无需耗尽", "不再消耗", "不消耗所有精力", "不消耗全部精力"))
             or (skip_next_if_extra and ("额外" in compact or "不需" in compact or "无需" in compact))
         ):
             if upgrade_tier == 0:
@@ -247,41 +361,77 @@ def _extract_upgrade_tier_and_clean_lines(raw_lines: list[str]) -> tuple[int, li
     return upgrade_tier, clean_lines, " ".join(enh_parts)
 
 
+_KNOWN_ORIG_PRICES_STR: tuple[str, ...] = ("120", "100", "80", "60")
+
+
+def _parse_price_token(ln: str) -> Optional[int]:
+    """
+    解析单行扭蛋价格文本（0..250 或「免费」->0）：
+    - 严格拒绝正文中的 `+72` / `-60` / `20%` 等属性与状态行；
+    - 兼容金币图标偶发被识成前缀单字符（如 `¥100` / `V 60`）；
+    - 兼容「打折」划价双数字（如 `100 90` / `80 72`）与划价粘连（如实机实测 `'10090'` -> 90, `'120108'` -> 108, `'8072'` -> 72）。
+    """
+    s = str(ln or "").strip()
+    if not s:
+        return None
+    if "免费" in s:
+        return 0
+    if "+" in s or "-" in s or "%" in s:
+        return None
+    m_int = _RE_PURE_INT.match(s)
+    if m_int:
+        val = int(m_int.group(1))
+        if 0 <= val <= 250:
+            return val
+    # 拒绝含中文说明的正文句（允许尾部带「金」字）
+    s_no_gold = s[:-1].strip() if s.endswith("金") else s
+    if any("\u4e00" <= ch <= "\u9fff" for ch in s_no_gold):
+        return None
+    # 1) 空格/符号分隔的双数字打折价（原价 + 现价，取后者）
+    nums = re.findall(r"\d+", s_no_gold)
+    if len(nums) == 2:
+        try:
+            p0, p1 = int(nums[0]), int(nums[1])
+            if p0 in (60, 80, 100, 120) and 0 <= p1 < p0:
+                return p1
+        except Exception:
+            pass
+    # 2) 单个粘连数字串（如红删除线未切开导致 '10090' / '12096' / '8072' / '6048'）
+    if len(nums) == 1 and 4 <= len(nums[0]) <= 6:
+        raw_d = nums[0]
+        for orig_s in _KNOWN_ORIG_PRICES_STR:
+            if raw_d.startswith(orig_s):
+                tail_s = raw_d[len(orig_s):]
+                if tail_s and (tail_s == "0" or not tail_s.startswith("0")):
+                    disc_v = int(tail_s)
+                    if 0 <= disc_v < int(orig_s):
+                        return disc_v
+    # 3) 前缀短噪点 + 单价格（如 "¥100" / "V 60"）
+    if len(s) <= 8:
+        m_tail = _RE_PRICE_HINT.search(s)
+        if m_tail:
+            prefix = s[: m_tail.start()].strip()
+            if not any("\u4e00" <= ch <= "\u9fff" for ch in prefix):
+                val = int(m_tail.group(1))
+                if 0 <= val <= 250:
+                    return val
+    return None
+
+
 def _extract_price_from_lines(clean_lines: list[str]) -> tuple[Optional[int], list[str]]:
     """
     从已清洗行列表尾部提取价格（0..250 或「免费」->0），并返回剩余的标题+正文行。
-    严格拒绝正文中的 `+72` / `+30` 等属性增量数字。
+    严格拒绝正文中的 `+72` / `+30` 等属性增量数字；兼容打折划价双数字与粘连串（如 `'10090'` -> 90）。
     """
     if not clean_lines:
         return None, []
     rem = list(clean_lines)
     # 仅检查末尾 1~2 行（卡片价格永远位于底部按钮）
     for idx in range(len(rem) - 1, max(-1, len(rem) - 3), -1):
-        ln = rem[idx].strip()
-        if not ln:
-            continue
-        if "免费" in ln:
+        val = _parse_price_token(rem[idx])
+        if val is not None:
             rem.pop(idx)
-            return 0, rem
-        # 排除明显带 + / - / % 的属性/效果行
-        if "+" in ln or "-" in ln or "%" in ln:
-            continue
-        m_int = _RE_PURE_INT.match(ln)
-        if m_int:
-            val = int(m_int.group(1))
-            if 0 <= val <= 250:
-                rem.pop(idx)
-                return val, rem
-        # 兼容金币图标偶发被识成前缀单字符（如 "¥100" / "￥80" / "V 60" / "O 120"）
-        if len(ln) <= 7:
-            m_tail = _RE_PRICE_HINT.search(ln)
-            if m_tail:
-                prefix = ln[: m_tail.start()].strip()
-                if not any("\u4e00" <= ch <= "\u9fff" for ch in prefix):
-                    val = int(m_tail.group(1))
-                    if 0 <= val <= 250:
-                        rem.pop(idx)
-                        return val, rem
+            return val, rem
     return None, rem
 
 
@@ -337,18 +487,32 @@ _STRONG_TITLE_TOKENS: tuple[str, ...] = (
 )
 
 
-def _split_title_and_body(content_lines: list[str]) -> tuple[str, str]:
+def _split_title_and_body(content_lines: list[str], *, title_covered: bool = False) -> tuple[str, str]:
     """
     从清洗后的文本行中稳健分离标题行与正文：
+    - 和歌「占星」超增强卡会用占星词条框完全盖掉原名称横幅（`title_covered=True`），
+      此时绝不可把正文第 1 行错拆成 `title`（否则首行里的 `+72`/`+30`/`+10%`/`110零用钱` 会从 `body` 丢失！）；
     - 抵御卡片顶部残影/角标/纯数字噪点把真实标题顶到第 2 行的问题（如低清压测实锤 `['话8:10', '弹跳专注', ...]`）。
     """
     if not content_lines:
         return "", ""
+    if title_covered:
+        return "", " ".join(content_lines)
+    ln0 = content_lines[0].strip()
+    c0 = _RE_CLEAN_SPACE.sub("", ln0)
+    ln0_is_strong_title = len(c0) <= 10 and any(tok in c0 for tok in _STRONG_TITLE_TOKENS)
+    # 若首行本身就是完整正文句（如标题横幅未识出或被遮挡），直接整体归为正文防吞首行数值
+    if (not ln0_is_strong_title) and (
+        _looks_like_orig_card_body_start(ln0, c0)
+        or ("。" in ln0)
+        or ("," in ln0 or "，" in ln0)
+        or (len(c0) >= 11)
+        or bool(_RE_PLUS_NUM.search(ln0))
+    ):
+        return "", " ".join(content_lines)
     if len(content_lines) == 1:
         return content_lines[0], ""
-    ln0 = content_lines[0].strip()
     ln1 = content_lines[1].strip()
-    c0 = _RE_CLEAN_SPACE.sub("", ln0)
     c1 = _RE_CLEAN_SPACE.sub("", ln1)
     ln0_has_zh = any("\u4e00" <= ch <= "\u9fff" for ch in c0)
     ln0_looks_garbage = (
@@ -357,7 +521,6 @@ def _split_title_and_body(content_lines: list[str]) -> tuple[str, str]:
         or (len(c0) <= 2 and not any(k in c0 for k in ("专注", "暴涨", "猛增")))
     )
     ln1_is_strong_title = len(c1) <= 10 and any(tok in c1 for tok in _STRONG_TITLE_TOKENS)
-    ln0_is_strong_title = len(c0) <= 10 and any(tok in c0 for tok in _STRONG_TITLE_TOKENS)
     if ln0_looks_garbage and ln1_is_strong_title and not ln0_is_strong_title:
         return ln1, " ".join(content_lines[2:])
     return ln0, " ".join(content_lines[1:])
@@ -389,7 +552,9 @@ def match_gacha_card_from_text(
     if price_override is not None:
         price = int(price_override)
 
-    title, body = _split_title_and_body(content_lines)
+    compact_enh = _RE_CLEAN_SPACE.sub("", enh_line)
+    has_astro_box = "占星" in compact_enh
+    title, body = _split_title_and_body(content_lines, title_covered=has_astro_box)
     full_txt = f"{title} {body}".strip()
     compact_title = _RE_CLEAN_SPACE.sub("", title)
     compact_full = _RE_CLEAN_SPACE.sub("", full_txt)
@@ -425,7 +590,7 @@ def match_gacha_card_from_text(
             enh_and_body_compact = _RE_CLEAN_SPACE.sub("", f"{enh_line} {body}")
             enh_no_drain = (upgrade_tier >= 1) and any(
                 k in enh_and_body_compact
-                for k in ("不需消耗", "无需消耗", "不再消耗", "不消耗所有精力", "不消耗全部精力", "免消耗")
+                for k in ("不需消耗", "无需消耗", "无需耗尽", "不耗尽", "不再消耗", "不消耗所有精力", "不消耗全部精力", "免消耗")
             )
             if ("精力转换" in compact_title) or ("训练等级" in compact_full) or ("等级+" in compact_full):
                 base_id = 1119 + d_off
@@ -443,20 +608,34 @@ def match_gacha_card_from_text(
                         "short": f"🔵免耗体·{d_off + 1}号{stat_cn}Lv+{lv_up}",
                     }
                 else:
+                    extra_conv_g = 40 if upgrade_tier >= 2 else 0
+                    m_conv_g = re.search(r"\+\s*(\d{2,3})", enh_line) if upgrade_tier >= 2 else None
+                    if m_conv_g:
+                        gv_c = int(m_conv_g.group(1))
+                        if 15 <= gv_c <= 80:
+                            extra_conv_g = gv_c
                     reason = f"drain_ps_convert_lv{lv_up}"
                     visual_override = {
                         "drain_all_ps": True,
-                        "stat": 0,
-                        "gain": 0,
+                        "stat": st_id if extra_conv_g > 0 else 0,
+                        "gain": extra_conv_g,
                         "foc_idx": d_off + 1,
                         "foc_up": lv_up,
-                        "short": f"⚠️耗光体·{d_off + 1}号{stat_cn}Lv+{lv_up}",
+                        "short": (
+                            f"⚠️耗光体·{d_off + 1}号{stat_cn}Lv+{lv_up}&+{extra_conv_g}"
+                            if extra_conv_g > 0
+                            else f"⚠️耗光体·{d_off + 1}号{stat_cn}Lv+{lv_up}"
+                        ),
                     }
             else:
-                # X专注：108 投射 / 109 弹跳 / 110 防守 / 111 体能 / 112 运控（增强款 1108..1112）；意识专注保底 1124+override
+                # X专注：108 投射 / 109 弹跳 / 110 防守 / 111 体能 / 112 运控（增强款 1108..1112，超增强款免耗体且精力+30）
                 base_id = (108 + d_off) if d_off < 5 else 1124
                 gain_v = next((n for n in nums_plus if n >= 20), 48)
                 if enh_no_drain:
+                    extra_ps_heal = 0
+                    if upgrade_tier >= 2:
+                        m_ph = re.search(r"(?:精力|体力)\s*\+\s*(\d{1,2})", enh_line)
+                        extra_ps_heal = int(m_ph.group(1)) if m_ph else 30
                     reason = f"no_drain_enh_focus_stat{gain_v}"
                     visual_override = {
                         "drain_all_ps": False,
@@ -465,8 +644,14 @@ def match_gacha_card_from_text(
                         "gain": gain_v,
                         "foc_idx": 0,
                         "foc_up": 0,
-                        "short": f"🔵免耗体·{stat_cn}+{gain_v}",
+                        "short": (
+                            f"🔵免耗体·{stat_cn}+{gain_v}&+{extra_ps_heal}体"
+                            if extra_ps_heal > 0
+                            else f"🔵免耗体·{stat_cn}+{gain_v}"
+                        ),
                     }
+                    if extra_ps_heal > 0:
+                        visual_override["extra_ps_heal"] = extra_ps_heal
                 else:
                     reason = f"drain_ps_focus_stat{gain_v}"
                     visual_override = {
@@ -479,7 +664,7 @@ def match_gacha_card_from_text(
                     }
 
     # ── 3. 六维训练升级包系列 (#40..57，不耗体常规升级包) ──
-    elif ("升级包" in compact_title) or ("训练等级" in compact_full and ("+1" in body or "+2" in body or "+3" in body)):
+    elif ("升级包" in compact_title) or ("训练等级" in compact_full and ("+1" in compact_full or "+2" in compact_full or "+3" in compact_full)):
         dim = _extract_stat_dim(title) or _extract_stat_dim(body)
         if dim is not None:
             d_off, _ = dim
@@ -526,13 +711,18 @@ def match_gacha_card_from_text(
             elif st_id == 103:
                 base_id = 10144 if is_one_week else 105
                 reason = "lock_train_103"
+            if base_id in (104, 105) and (
+                upgrade_tier >= 2
+                or any(k in compact_enh for k in ("仍可获得", "仍可从训练", "不禁止", "取消锁", "解除"))
+            ):
+                visual_override = {"no_lock_train": True}
 
     # ── 5. 破限满体蛋 (#107) 与持续回体系列 (#22/#23/#24) ──
     elif ("精力上限" in compact_full or "体力上限" in compact_full) and any(k in compact_full for k in ("回满", "恢复满", "补满", "上限+10")):
         base_id = 107
         reason = "ps_cap_full_107"
     elif ("精力恢复" in compact_title) or (
-        any(k in compact_full for k in ("恢复精力", "精力恢复", "精力+", "体力恢复", "立刻恢复"))
+        any(k in compact_full for k in ("恢复精力", "精力恢复", "精力+", "体力恢复", "立刻恢复", "立即恢复", "立即回", "立刻回"))
         and any(k in compact_full for k in ("每天", "每日", "持续", "4天", "5天", "回合"))
     ):
         if (90 in nums_plus) or ("90" in body) or (30 in nums_plus) or plus_cnt >= 2 or tier_color == "gold":
@@ -543,11 +733,11 @@ def match_gacha_card_from_text(
             base_id = 22
         reason = "ps_regen_egg"
         if upgrade_tier >= 1 and enh_line:
-            # 实机铁证（1024 增强款·精力恢复++）：[增强] 额外获取20~50精力上限；
+            # 实机铁证（1024 增强款·精力恢复++）：[增强] 额外获取20精力上限；和歌超增强（11024）：精力上限+40
             # Issue #27 实测补充：蓝蛋增强可能为「额外恢复全部精力/回满精力」
             enh_plus_body = f"{enh_line} {body}"
             m_cap = re.search(
-                r"(?:额外(?:获取|获得|提升|增加)?\s*\+?\s*(\d{1,2})\s*(?:点)?(?:精力|体力)上|(?:精力|体力)上限\s*(?:\+|提升|增加)\s*(\d{1,2}))",
+                r"(?:额外(?:获取|获得|提升|增加)?\s*\+?\s*(\d{1,2})\s*(?:点)?(?:精力|体力)上|(?:精力|体力)上限\s*(?:\+|提升|增加|再加)\s*(\d{1,2}))",
                 enh_plus_body,
             )
             enh_ovr: dict[str, Any] = {}
@@ -555,17 +745,16 @@ def match_gacha_card_from_text(
                 cap_v = int(m_cap.group(1) or m_cap.group(2))
                 if 5 <= cap_v <= 55:
                     enh_ovr["extra_ps_cap"] = cap_v
-            enh_compact = _RE_CLEAN_SPACE.sub("", enh_line)
-            if any(k in enh_compact for k in ("回满", "恢复满", "全部精力", "所有精力", "补满")):
+            if any(k in compact_enh for k in ("回满", "恢复满", "全部精力", "所有精力", "补满")):
                 enh_ovr["full_ps_heal"] = True
             if enh_ovr:
                 visual_override = enh_ovr
 
-    # ── 6. 必定成功扭蛋（挂载 state_id=205，闭集兜底防同帧连抽 OCR 连坐失败）──
+    # ── 6. 必定成功扭蛋（挂载 state_id=205，原版 4 天训练必定成功，闭集兜底防同帧连抽 OCR 连坐失败）──
     elif ("必定成功" in compact_full) and ("属性" not in compact_title):
         base_id = 205
         m_days = re.search(r"([1-5])\s*(?:天|回合)", body)
-        ss_days = int(m_days.group(1)) if m_days else (4 if plus_cnt >= 2 else (3 if plus_cnt == 1 else 2))
+        ss_days = int(m_days.group(1)) if m_days else 4
         reason = "sure_success_205"
         visual_override = {
             "sure_success_days": ss_days,
@@ -576,12 +765,17 @@ def match_gacha_card_from_text(
     elif ("300" in compact_full) and any(k in compact_full for k in ("打工", "超前", "预支", "透支", "零用钱", "零花钱")):
         base_id = 10151
         reason = "advance_300_gold_10151"
-        if upgrade_tier >= 1 and enh_line:
-            m_eg = re.search(r"(?:额外|再)(?:获得|获取|增加)\s*\+?\s*(\d{2,3})\s*(?:零用钱|零花钱|金)?", enh_line)
+        if upgrade_tier >= 1 and compact_enh:
+            ovr_151: dict[str, Any] = {}
+            m_eg = re.search(r"(?:额外|再)(?:获得|获取|增加|得)\+?(\d{2,3})(?:零用钱|零花钱|金)?", compact_enh)
             if m_eg:
                 eg_v = int(m_eg.group(1))
                 if 20 <= eg_v <= 600:
-                    visual_override = {"extra_gold": eg_v}
+                    ovr_151["extra_gold"] = eg_v
+            if upgrade_tier >= 2 or any(k in compact_enh for k in ("打工不减益", "取消打工减益", "无打工减益", "打工无减益", "不减益")):
+                ovr_151["no_work_penalty"] = True
+            if ovr_151:
+                visual_override = ovr_151
     elif ("额外零用钱" in compact_title) or any(
         k in compact_full for k in ("每周六", "每个周六", "周六补助", "零用钱补助", "周六获得", "周六开始", "额外零用钱")
     ):
@@ -592,8 +786,8 @@ def match_gacha_card_from_text(
         else:
             base_id = 58
         reason = "sat_gold_subsidy"
-        if upgrade_tier >= 1 and enh_line:
-            m_sg = re.search(r"(?:额外|再)(?:获得|获取|增加)\s*\+?\s*(\d{2,3})\s*(?:零用钱|零花钱|金)?", enh_line)
+        if upgrade_tier == 1 and compact_enh:
+            m_sg = re.search(r"(?:额外|再)(?:获得|获取|增加|得)\+?(\d{2,3})(?:零用钱|零花钱|金)?", compact_enh)
             if m_sg:
                 sg_v = int(m_sg.group(1))
                 if 10 <= sg_v <= 120:
@@ -628,9 +822,9 @@ def match_gacha_card_from_text(
 
     # ── 10. 训练增强 / 训练加成永久主属性 (#31/#32/#33) ──
     elif ("训练增强" in compact_title) or ("训练加成" in compact_title) or ("主属性" in compact_full and "训练" in compact_full):
-        if (3 in nums_plus) or ("3点" in body) or plus_cnt >= 2 or tier_color == "gold":
+        if (3 in nums_plus) or ("3点" in compact_full) or plus_cnt >= 2 or tier_color == "gold":
             base_id = 33
-        elif (2 in nums_plus) or ("2点" in body) or plus_cnt == 1 or tier_color == "purple":
+        elif (2 in nums_plus) or ("2点" in compact_full) or plus_cnt == 1 or tier_color == "purple":
             base_id = 32
         else:
             base_id = 31
@@ -648,6 +842,8 @@ def match_gacha_card_from_text(
         else:
             base_id = 97
         reason = "delayed_all_stat_97_98"
+        if upgrade_tier >= 2 or any(k in compact_enh for k in ("立即生效", "立刻生效")):
+            visual_override = {"immediate": True}
 
     # ── 12. 小游戏强化 (#95/#96) ──
     elif "小游戏" in compact_full:
@@ -667,7 +863,7 @@ def match_gacha_card_from_text(
         else:
             base_id = 1125
         reason = "recommended_two_stats"
-        if per_v > 0:
+        if per_v > 0 and upgrade_tier < 2:
             tot_g = per_v * 2
             tier_ico = "✨" if base_id == 1127 else ("🟣" if base_id == 1126 else "🔵")
             visual_override = {

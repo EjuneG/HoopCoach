@@ -1475,9 +1475,25 @@ def _score_single_note_skill_for_char(
     if cached is not None:
         return cached
 
-    sk_meta = sk_by_id.get(skill_id) if skill_id > 0 else sk_by_name.get(skill_name)
+    st_clamped = max(1, min(3, int(star or 1)))
+    sk_meta = sk_by_id.get(skill_id) if skill_id > 0 else None
+    if not isinstance(sk_meta, dict) and skill_name:
+        sk_meta = sk_by_name.get(skill_name)
     if not isinstance(sk_meta, dict):
-        return {"eval_bonus": 0.0, "fit": "neutral", "passive_synergy": False, "tag": "", "up_name": ""}
+        return {
+            "skill_id": int(skill_id or 0),
+            "name": str(skill_name or "").strip(),
+            "rarity": "",
+            "star": st_clamped,
+            "up_name": "",
+            "eff_score": NOTE_SKILL_NEUTRAL_SCORE,
+            "fit": "neutral",
+            "passive_synergy": False,
+            "passive_label": "",
+            "eval_bonus": 0.0,
+            "tag": "",
+            "known_in_catalog": False,
+        }
 
     eff_sid = int(sk_meta.get("skill_id") or skill_id or 0)
     up_ids = [int(x) for x in (sk_meta.get("replaced_by_skill_ids") or ()) if int(x) > 0]
@@ -1514,7 +1530,6 @@ def _score_single_note_skill_for_char(
         pas_lbl = ""
 
     raw_delta = (eff_score - NOTE_SKILL_NEUTRAL_SCORE) + pas_pts
-    st_clamped = max(1, min(3, int(star or 1)))
     if raw_delta >= 0.0:
         bonus = min(NOTE_SKILL_BONUS_MAX, raw_delta * NOTE_SKILL_POS_SCALE * NOTE_SKILL_STAR_MULT[st_clamped])
     else:
@@ -1542,6 +1557,7 @@ def _score_single_note_skill_for_char(
         "passive_label": pas_lbl,
         "eval_bonus": round(bonus, 1),
         "tag": tag,
+        "known_in_catalog": True,
     }
     _NOTE_SKILL_EVAL_CACHE[1][ckey] = res
     return res
@@ -1575,18 +1591,26 @@ def evaluate_note_skill_synergy(
             core_id, sk["skill_id"], sk["name"], sk["star"], attr_profile
         )
         evaluated.append(ev)
-        total_bonus += float(ev["eval_bonus"])
+        total_bonus += float(ev.get("eval_bonus") or 0.0)
 
     total_bonus = max(NOTE_SKILL_BONUS_MIN, min(NOTE_SKILL_BONUS_MAX, total_bonus))
-    evaluated.sort(key=lambda x: (-int(x["passive_synergy"]), -abs(float(x["eval_bonus"])), -int(x["star"])))
-    primary = evaluated[0]
+    evaluated.sort(
+        key=lambda x: (
+            -int(bool(x.get("known_in_catalog", True))),
+            -int(bool(x.get("passive_synergy"))),
+            -abs(float(x.get("eval_bonus") or 0.0)),
+            -int(x.get("star") or 0),
+        )
+    )
+    has_known = any(bool(x.get("known_in_catalog", True)) for x in evaluated)
+    primary = evaluated[0] if has_known else None
     return {
-        "known": True,
+        "known": has_known,
         "skills": evaluated,
         "eval_bonus": round(total_bonus, 1),
         "primary_skill": primary,
-        "passive_synergy": any(bool(x["passive_synergy"]) for x in evaluated),
-        "tag": primary["tag"],
+        "passive_synergy": any(bool(x.get("passive_synergy")) for x in evaluated),
+        "tag": str((primary or {}).get("tag") or ""),
     }
 
 
@@ -1627,7 +1651,7 @@ def format_note_highlights(note: dict, target_rec_stats: Optional[list] = None) 
     if high_sp:
         # 优先展示已解析出真名的 #601 技能词条，其次位置适性/高星词条
         high_sp.sort(key=lambda x: (0 if int(x.get("type") or 0) == 6 else (1 if int(x.get("type") or 0) == 3 else 2), -int(x.get("star") or 0)))
-        parts.append(f"{high_sp[0]['name']}{high_sp[0]['star']}★")
+        parts.append(f"{high_sp[0]['name']}{int(high_sp[0].get('star') or 1)}★")
     elif note.get("position_sticker"):
         pos_lbl_map = {"PG": "控卫适性", "SG": "分卫适性", "SF": "小前适性", "PF": "大前适性", "C": "中锋适性"}
         ps = str(note.get("position_sticker") or "").strip()
