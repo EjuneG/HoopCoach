@@ -936,7 +936,7 @@ function bindEvents() {
           renderCloudSyncPanel(data.cloud_status);
         }
         if (resp.ok && data && data.ok) {
-          await loadCoreData();
+          await loadCoreData({ refreshPlanner: true, syncMeta: data.sync_meta });
           setCloudMsg(`同步成功 · 版本 v${data.version || 0}（${(data.size_bytes || 0)} 字节密文）`);
         } else {
           setCloudMsg((data && data.error) ? `同步失败：${data.error}` : "同步失败，请检查口令与网络");

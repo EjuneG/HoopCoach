@@ -6,6 +6,11 @@ import {
   flashHoloElement,
 } from "./celebrations.js";
 
+let _equipLivePollSeq = 0;
+let _equipLivePollInFlight = false;
+let _noteLivePollSeq = 0;
+let _noteLivePollInFlight = false;
+
 export function renderEquipLiveScanBarHtml(d) {
   if (!d || state.equipLiveScan.dismissed) return "";
   if (!d.active && !d.phase_hint) return "";
@@ -58,12 +63,24 @@ export function syncEquipLiveScanDom() {
   }
   const btn = $("btn-equip-visual-capture");
   if (btn) {
-    if (state.equipLiveScan.active) {
+    const committing = Boolean(
+      state.equipLiveScan.active
+      && state.equipLiveScan.data
+      && (state.equipLiveScan.data.finalizing || state.equipLiveScan.data.phase_state === "committing")
+    );
+    if (committing) {
+      btn.textContent = "⏳ 保存中...";
+      btn.disabled = true;
+      btn.classList.add("is-live-recording");
+      btn.classList.remove("action-btn-primary");
+    } else if (state.equipLiveScan.active) {
       btn.textContent = "⏹ 停止并保存";
+      btn.disabled = false;
       btn.classList.add("is-live-recording");
       btn.classList.remove("action-btn-primary");
     } else {
       btn.textContent = "📷 跟拍对齐";
+      btn.disabled = false;
       btn.classList.remove("is-live-recording");
       btn.classList.add("action-btn-primary");
     }
@@ -78,26 +95,42 @@ export function _clearEquipLiveTimer() {
 }
 
 export async function _pollEquipLiveScan() {
+  if (_equipLivePollInFlight) return;
+  const seq = _equipLivePollSeq;
+  _equipLivePollInFlight = true;
   try {
-    const resp = await fetch("/api/equips/live-scan/status");
+    const resp = await fetch("/api/equips/live-scan/status", { cache: "no-store" });
     const data = await resp.json().catch(() => null);
+    if (seq !== _equipLivePollSeq) return;
     if (!data || !data.ok) return;
     const wasActive = state.equipLiveScan.active;
+    const isStillRunning = Boolean(data.active || data.finalizing);
     state.equipLiveScan.data = data;
-    state.equipLiveScan.active = !!data.active;
+    state.equipLiveScan.active = isStillRunning;
     syncEquipLiveScanDom();
-    if (wasActive && !data.active) {
+    if (wasActive && !isStillRunning) {
       _clearEquipLiveTimer();
-      await loadCoreData();
-      if (state.plannerCharId) hooks.loadPlanner?.();
+      await loadCoreData({ refreshPlanner: true, syncMeta: data.sync_meta });
       showNoteUndoToast(data.phase_hint || `器材库跟拍完成，共识别 ${data.ssr_count || 0} 张 SSR`);
     }
-  } catch (_) {}
+  } catch (_) {
+  } finally {
+    _equipLivePollInFlight = false;
+  }
 }
 
 export async function toggleEquipLiveScan() {
   if (state.equipLiveScan.active) {
+    _equipLivePollSeq += 1;
     _clearEquipLiveTimer();
+    state.equipLiveScan.data = {
+      ...(state.equipLiveScan.data || {}),
+      active: true,
+      finalizing: true,
+      phase_state: "committing",
+      phase_hint: "正在核销并保存器材库，请稍候…",
+    };
+    syncEquipLiveScanDom();
     try {
       const resp = await fetch("/api/equips/live-scan/stop", {
         method: "POST",
@@ -105,12 +138,18 @@ export async function toggleEquipLiveScan() {
         body: JSON.stringify({ commit: true }),
       });
       const data = await resp.json().catch(() => ({}));
-      state.equipLiveScan.active = false;
+      const isStillRunning = Boolean(data && data.ok && (data.active || data.finalizing));
       state.equipLiveScan.data = data && data.ok ? data : state.equipLiveScan.data;
+      state.equipLiveScan.active = isStillRunning;
       state.equipLiveScan.dismissed = false;
       syncEquipLiveScanDom();
-      await loadCoreData();
-      if (state.plannerCharId) hooks.loadPlanner?.();
+      if (isStillRunning) {
+        if (!state.equipLiveScan.timer) {
+          state.equipLiveScan.timer = setInterval(_pollEquipLiveScan, 550);
+        }
+        return;
+      }
+      await loadCoreData({ refreshPlanner: true, syncMeta: data && data.sync_meta });
       showNoteUndoToast((data && data.phase_hint) || "已停止器材库跟拍并保存");
     } catch (err) {
       state.equipLiveScan.active = false;
@@ -120,6 +159,7 @@ export async function toggleEquipLiveScan() {
     return;
   }
   try {
+    _equipLivePollSeq += 1;
     state.equipLiveScan.dismissed = false;
     const resp = await fetch("/api/equips/live-scan/start", {
       method: "POST",
@@ -131,11 +171,11 @@ export async function toggleEquipLiveScan() {
       showNoteUndoToast((data && data.error) || "无法启动器材库跟拍");
       return;
     }
-    state.equipLiveScan.active = !!data.active;
+    state.equipLiveScan.active = Boolean(data.active || data.finalizing);
     state.equipLiveScan.data = data;
     syncEquipLiveScanDom();
     _clearEquipLiveTimer();
-    if (data.active) {
+    if (state.equipLiveScan.active) {
       state.equipLiveScan.timer = setInterval(_pollEquipLiveScan, 550);
     }
   } catch (err) {
@@ -288,25 +328,33 @@ export function _clearNoteLiveTimer() {
 }
 
 export async function _pollNoteLiveScan() {
+  if (_noteLivePollInFlight) return;
+  const seq = _noteLivePollSeq;
+  _noteLivePollInFlight = true;
   try {
-    const resp = await fetch("/api/notes/live-scan/status");
+    const resp = await fetch("/api/notes/live-scan/status", { cache: "no-store" });
     const data = await resp.json().catch(() => null);
+    if (seq !== _noteLivePollSeq) return;
     if (!data || !data.ok) return;
     const wasActive = state.noteLiveScan.active;
+    const isStillRunning = Boolean(data.active || data.finalizing);
     state.noteLiveScan.data = data;
-    state.noteLiveScan.active = !!data.active;
+    state.noteLiveScan.active = isStillRunning;
     syncNoteLiveScanDom();
-    if (wasActive && !data.active) {
+    if (wasActive && !isStillRunning) {
       _clearNoteLiveTimer();
-      await loadCoreData();
-      if (state.plannerCharId) hooks.loadPlanner?.();
+      await loadCoreData({ refreshPlanner: true, syncMeta: data.sync_meta });
       showNoteUndoToast(data.phase_hint || `笔记跟拍完成，共识别 ${data.total_cards || 0} 本`);
     }
-  } catch (_) {}
+  } catch (_) {
+  } finally {
+    _noteLivePollInFlight = false;
+  }
 }
 
 export async function toggleNoteLiveScan() {
   if (state.noteLiveScan.active) {
+    _noteLivePollSeq += 1;
     _clearNoteLiveTimer();
     state.noteLiveScan.data = {
       ...(state.noteLiveScan.data || {}),
@@ -323,12 +371,18 @@ export async function toggleNoteLiveScan() {
         body: JSON.stringify({ commit: true }),
       });
       const data = await resp.json().catch(() => ({}));
-      state.noteLiveScan.active = false;
+      const isStillRunning = Boolean(data && data.ok && (data.active || data.finalizing));
       state.noteLiveScan.data = data && data.ok ? data : state.noteLiveScan.data;
+      state.noteLiveScan.active = isStillRunning;
       state.noteLiveScan.dismissed = false;
       syncNoteLiveScanDom();
-      await loadCoreData();
-      if (state.plannerCharId) hooks.loadPlanner?.();
+      if (isStillRunning) {
+        if (!state.noteLiveScan.timer) {
+          state.noteLiveScan.timer = setInterval(_pollNoteLiveScan, 450);
+        }
+        return;
+      }
+      await loadCoreData({ refreshPlanner: true, syncMeta: data && data.sync_meta });
       showNoteUndoToast((data && data.phase_hint) || "已停止笔记跟拍并保存");
     } catch (err) {
       state.noteLiveScan.active = false;
@@ -338,6 +392,7 @@ export async function toggleNoteLiveScan() {
     return;
   }
   try {
+    _noteLivePollSeq += 1;
     state.noteLiveScan.dismissed = false;
     const minRank = [5, 6, 7].includes(Number(state.noteScanMinRank)) ? Number(state.noteScanMinRank) : 6;
     const resp = await fetch("/api/notes/live-scan/start", {
@@ -350,11 +405,11 @@ export async function toggleNoteLiveScan() {
       showNoteUndoToast((data && data.error) || "无法启动笔记跟拍");
       return;
     }
-    state.noteLiveScan.active = !!data.active;
+    state.noteLiveScan.active = Boolean(data.active || data.finalizing);
     state.noteLiveScan.data = data;
     syncNoteLiveScanDom();
     _clearNoteLiveTimer();
-    if (data.active) {
+    if (state.noteLiveScan.active) {
       state.noteLiveScan.timer = setInterval(_pollNoteLiveScan, 450);
     }
   } catch (err) {
@@ -474,8 +529,7 @@ function _renderBoxSubTabContent() {
         }
         const cards = (data.frame && data.frame.cards) || [];
         const bucketName = ({ own: "我的", friend: "好友", guild: "协会" }[data.bucket]) || "笔记";
-        await loadCoreData();
-        if (state.plannerCharId) hooks.loadPlanner?.();
+        await loadCoreData({ refreshPlanner: true, syncMeta: data.sync_meta });
         showNoteUndoToast(`已识别 ${cards.length} 本【${bucketName}】笔记并写入本地池`);
         return true;
       } catch (err) {
@@ -618,7 +672,7 @@ function _renderBoxSubTabContent() {
               showNoteUndoToast((data && data.error) ? `清空失败：${data.error}` : "清空视觉记录失败");
               return;
             }
-            await loadCoreData();
+            await loadCoreData({ refreshPlanner: true, syncMeta: data.sync_meta });
             const nDel = Number(data.total_removed || 0);
             showNoteUndoToast(nDel > 0 ? `已清空 ${nDel} 条${bucketLabel}视觉笔记（日志真值完好保留），可直接重扫` : `当前没有可清理的${bucketLabel}视觉笔记`);
           } catch (err) {
@@ -734,7 +788,7 @@ function _renderBoxSubTabContent() {
             showNoteUndoToast((data && data.error) ? `归档失败：${data.error}` : "归档失败");
             return;
           }
-          await loadCoreData();
+          await loadCoreData({ refreshPlanner: true, syncMeta: data.sync_meta });
           showNoteUndoToast(`已归档 ${label}`, async () => {
             const r2 = await fetch("/api/notes/unarchive", {
               method: "POST",
@@ -743,7 +797,7 @@ function _renderBoxSubTabContent() {
             });
             const d2 = await r2.json().catch(() => ({}));
             if (r2.ok && d2 && d2.ok) {
-              await loadCoreData();
+              await loadCoreData({ refreshPlanner: true, syncMeta: d2.sync_meta });
               showNoteUndoToast(`已恢复 ${label}`);
             }
           });
@@ -777,8 +831,7 @@ function _renderBoxSubTabContent() {
           showNoteUndoToast((data && data.error) ? `保存失败：${data.error}` : "保存器材纠偏失败");
           return false;
         }
-        await loadCoreData();
-        if (state.plannerCharId) hooks.loadPlanner?.();
+        await loadCoreData({ refreshPlanner: true, syncMeta: data.sync_meta });
         showNoteUndoToast(toastMsg);
         return true;
       } catch (err) {
@@ -799,8 +852,7 @@ function _renderBoxSubTabContent() {
           showNoteUndoToast((data && data.error) ? `恢复失败：${data.error}` : "恢复自动识别失败");
           return false;
         }
-        await loadCoreData();
-        if (state.plannerCharId) hooks.loadPlanner?.();
+        await loadCoreData({ refreshPlanner: true, syncMeta: data.sync_meta });
         showNoteUndoToast(`已恢复 ${name} 为日志自动识别`);
         return true;
       } catch (err) {
@@ -867,8 +919,7 @@ function _renderBoxSubTabContent() {
         const updN = (mg.updated || []).length;
         const remN = (mg.removed || []).length;
         const authBadge = mg.authoritative_sweep ? "🟢 已核验最新 · " : "";
-        await loadCoreData();
-        if (state.plannerCharId) hooks.loadPlanner?.();
+        await loadCoreData({ refreshPlanner: true, syncMeta: data.sync_meta });
         showNoteUndoToast(
           `${authBadge}识别到 ${st.ssr_count || 0} 张 SSR（新增 ${addN} / 更新 ${updN}${remN ? ` / 核销 ${remN}` : ""}）`
         );

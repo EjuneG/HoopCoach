@@ -303,6 +303,110 @@ class TestRosterDetailParser(unittest.TestCase):
             finally:
                 ctrl.close()
 
+    def test_already_captured_card_does_not_repeat_hud_and_ignores_top_banner_change(self) -> None:
+        from unittest import mock
+        from PIL import Image, ImageDraw
+
+        card_p1 = rp.normalize_roster_card({
+            "actor_id": 1007,
+            "actor_name": "闪堂",
+            "score": 10987,
+            "positions": ["SG", "SF"],
+            "pos_suit": {"SG": "purple", "SF": "gold"},
+            "stats_6d": {"101": 1900, "102": 1650, "103": 1520, "104": 1710, "105": 1680, "106": 1640},
+            "stats_source": "visual_detail",
+            "skill_ids": [1007001, 2007001, 210427],
+            "skills_source": "visual_detail",
+            "data_source": "visual_detail",
+        })
+        card_p2 = rp.normalize_roster_card({
+            "actor_id": 1007,
+            "actor_name": "闪堂",
+            "score": 10987,
+            "positions": ["SG", "SF"],
+            "pos_suit": {"SG": "purple", "SF": "gold"},
+            "stats_6d": {"101": 1900, "102": 1650, "103": 1520, "104": 1710, "105": 1680, "106": 1640},
+            "stats_source": "visual_detail",
+            "skill_ids": [210427, 210360],
+            "skills_source": "visual_detail",
+            "data_source": "visual_detail",
+        })
+
+        parsed_p1 = {
+            "ok": True,
+            "skipped_below_threshold": False,
+            "skipped_other_player": False,
+            "is_own_card": True,
+            "view_kind": "finalactor_base_info_view_v2",
+            "raw_name": "闪堂",
+            "card": card_p1,
+        }
+        parsed_p2 = {**parsed_p1, "card": card_p2}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pool_path = os.path.join(tmp, "roster_pool.json")
+            captured: list[dict] = []
+            hud_calls: list[dict] = []
+            ctrl = rdp.RosterDetailAutoCaptureController(
+                owner="test_no_repeat_hud",
+                pool_path=pool_path,
+                on_captured=lambda info: captured.append(info),
+                capture_fn=lambda: None,
+            )
+            try:
+                with mock.patch.object(rp, "collect_replay_card_truth", return_value={}), \
+                     mock.patch.object(rp, "collect_manual_run_truth", return_value={}), \
+                     mock.patch.object(
+                    rdp.hb,
+                    "publish_live_scan_hud_state",
+                    side_effect=lambda payload, ttl_sec=0.0: hud_calls.append(dict(payload)),
+                ):
+                    # 1) 首次录入：正常弹 1 次 HUD
+                    with mock.patch.object(rdp, "scan_roster_detail_frame", return_value=parsed_p1):
+                        r1 = ctrl.process_frame_once("frame1", view_hint="finalactor_base_info_view_v2")
+                        self.assertTrue(r1["ok"])
+                        self.assertTrue(r1["changed"])
+                        self.assertEqual(len(hud_calls), 1)
+                        self.assertEqual(len(captured), 1)
+
+                        # 2) 已录过的卡再次打开/重复帧：完全静默，0 弹窗 0 回调
+                        r2 = ctrl.process_frame_once("frame2", view_hint="finalactor_base_info_view_v2")
+                        self.assertTrue(r2["ok"])
+                        self.assertFalse(r2["changed"])
+                        self.assertEqual(r2["action"], "unchanged")
+                        self.assertEqual(len(hud_calls), 1)
+                        self.assertEqual(len(captured), 1)
+
+                    # 3) 玩家滚屏出现第 2 屏新技能：有实质增量，弹 1 次 HUD 提示更新
+                    with mock.patch.object(rdp, "scan_roster_detail_frame", return_value=parsed_p2):
+                        r3 = ctrl.process_frame_once("frame3", view_hint="finalactor_base_info_view_v2")
+                        self.assertTrue(r3["ok"])
+                        self.assertTrue(r3["changed"])
+                        self.assertEqual(len(hud_calls), 2)
+                        self.assertEqual(len(captured), 2)
+
+                        # 4) 滚屏后再次扫到相同内容：继续静默不重弹
+                        r4 = ctrl.process_frame_once("frame4", view_hint="finalactor_base_info_view_v2")
+                        self.assertTrue(r4["ok"])
+                        self.assertFalse(r4["changed"])
+                        self.assertEqual(len(hud_calls), 2)
+                        self.assertEqual(len(captured), 2)
+
+                # 5) 验证监控缩略签名排除顶部 HUD 角标区域（顶部闪动不重扫，技能区变化立刻感知）
+                img_base = Image.new("RGB", (640, 360), (240, 240, 240))
+                img_top_hud = img_base.copy()
+                ImageDraw.Draw(img_top_hud).rectangle((180, 6, 460, 44), fill=(20, 120, 110))
+                img_skill_scroll = img_base.copy()
+                ImageDraw.Draw(img_skill_scroll).rectangle((300, 260, 560, 340), fill=(30, 60, 140))
+
+                sig_base = ctrl._compute_watch_thumb_signature(img_base)
+                sig_top = ctrl._compute_watch_thumb_signature(img_top_hud)
+                sig_skill = ctrl._compute_watch_thumb_signature(img_skill_scroll)
+                self.assertTrue(rdp.vp.raw_thumbs_similar(sig_base, sig_top))
+                self.assertFalse(rdp.vp.raw_thumbs_similar(sig_base, sig_skill))
+            finally:
+                ctrl.close()
+
 
 if __name__ == "__main__":
     unittest.main()

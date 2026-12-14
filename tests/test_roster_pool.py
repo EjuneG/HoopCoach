@@ -182,6 +182,7 @@ class TestRosterPoolCore(unittest.TestCase):
                 auto_backfill=False,
             )
             self.assertEqual(r1["action"], "updated")
+            self.assertTrue(r1["changed"])
             self.assertTrue(r1["card"]["in_team"])
             self.assertEqual(r1["card"]["completeness"], "full")
 
@@ -197,8 +198,32 @@ class TestRosterPoolCore(unittest.TestCase):
                 pool_path=pool_path,
                 auto_backfill=False,
             )
+            self.assertEqual(r2["action"], "updated")
+            self.assertTrue(r2["changed"])
             self.assertEqual(len(r2["card"]["skill_ids"]), 7)
             self.assertIn(210423, r2["card"]["skill_ids"])
+
+            # 重复读取已完整录过的同卡（含同源六维偶发 OCR 微抖动）应判定为无实质变化且不写盘
+            mtime_before = os.path.getmtime(pool_path)
+            r3 = rp.upsert_roster_detail(
+                {
+                    "actor_id": 1009,
+                    "score": 10035,
+                    "positions": ["控卫"],
+                    "pos_suit": {"PG": "purple"},
+                    "stats_6d": {"101": 1468, "102": 1427, "103": 1451, "104": 1438, "105": 1989, "106": 1918},
+                    "skill_ids": [1009001, 2009001, 210245],
+                    "skills_source": "visual_detail",
+                    "stats_source": "visual_detail",
+                },
+                pool_path=pool_path,
+                auto_backfill=False,
+            )
+            self.assertTrue(r3["ok"])
+            self.assertEqual(r3["action"], "unchanged")
+            self.assertFalse(r3["changed"])
+            self.assertEqual(r3["card"]["stats_6d"]["101"], 1462)
+            self.assertEqual(os.path.getmtime(pool_path), mtime_before)
 
     def test_log_mirror_roster_views_and_dirty_markers(self) -> None:
         mirror = lm.LiveLogMirror(log_dir=".")

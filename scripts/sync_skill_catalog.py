@@ -53,6 +53,7 @@ VERIFIED_SKILL_OVERRIDES: dict[int, dict[str, Any]] = {
         "preferred_attrs": ["投射", "意识"],
         "action_attr_weights": {"投射": 80, "意识": 40},
         "skill_trigger_domain": "shot_action",
+        "stance_zone": "far",
         "shot_actions": ["three"],
         "desc": "获得灵巧三分动作[技]，动作威力：投射*80%+意识*40%\n获得技能效果：三分/中投得分后，大概率中幅提升抢篮板成功率（意识高于对位人越多加成越高），持续2分钟",
         "short_desc": "获得[技]灵巧三分动作(投射80%+意识40%)\n三分/中投得分后提抢板率",
@@ -65,6 +66,25 @@ VERIFIED_SKILL_OVERRIDES: dict[int, dict[str, Any]] = {
         "skill_trigger_domain": "defense_action",
         "desc": "获得急速盖帽动作[速]，动作威力：防守*80%+弹跳*40%（3★掌落无声+ 90%+50%）\n获得技能效果：防守回合，中概率中幅提升自己及我方分卫和小前干扰能力，持续1回合",
         "short_desc": "获得[速]急速盖帽动作(防守80%+弹跳40%)\n防守回合提自己与分卫/小前干扰",
+    },
+}
+
+# 上游 hoopgirls.live/data/skills.json 尚未同步、但已通过实机截图 + 日志 100% 实锤的新技能条目
+# 当上游配表正式收录对应 skill_id 后，build_catalog_from_raw 会优先使用上游条目并叠加 VERIFIED_SKILL_OVERRIDES。
+VERIFIED_NEW_SKILLS: dict[int, dict[str, Any]] = {
+    210464: {
+        "skill_id": 210464,
+        "name": "快速锁防",
+        "rarity": "白",
+        "quality": 1,
+        "role_tag": "通用",
+        "desc": "防守回合，在近距离，中概率小幅提升速卡威力，持续1回合",
+        "short_desc": "防守速卡威力提升",
+        "rank": 25,
+        "pt_cost": 10,
+        "level": 1,
+        "preferred_roles": ["防守者"],
+        "source": "verified_live_capture:equip_13004",
     },
 }
 
@@ -513,6 +533,42 @@ def _apply_verified_overrides(sid: int, entry: dict[str, Any]) -> None:
             entry[k] = v
 
 
+def _append_verified_new_skills(skills_out: dict[str, dict[str, Any]]) -> None:
+    """补入上游配表尚未收录、但已通过实机截图 + 日志核验的新技能条目。"""
+    for sid, raw_entry in sorted(VERIFIED_NEW_SKILLS.items()):
+        sid_str = str(sid)
+        if sid_str in skills_out:
+            continue
+        entry = dict(raw_entry)
+        entry["skill_id"] = sid
+        name = str(entry.get("name") or "").strip()
+        desc = str(entry.get("desc") or "").strip()
+        short_desc = str(entry.get("short_desc") or "").strip()
+        q = int(entry.get("quality") or 0)
+        is_action_card = bool(entry.get("is_action_card", False)) or _detect_is_action_card(sid, q, desc, short_desc)
+        if is_action_card:
+            entry["is_action_card"] = True
+            if q == 1 and entry.get("rarity") == "白":
+                entry["rarity"] = "蓝"
+        aff = _infer_role_and_affinity(sid, name, desc, short_desc, is_action_card)
+        entry["role_tag"] = aff["role_tag"]
+        for k in (
+            "preferred_roles",
+            "required_positions",
+            "bonus_positions",
+            "preferred_style",
+            "preferred_attrs",
+            "action_attr_weights",
+            "skill_trigger_domain",
+            "stance_zone",
+            "shot_actions",
+        ):
+            if aff[k] and not entry.get(k):
+                entry[k] = aff[k]
+        _apply_verified_overrides(sid, entry)
+        skills_out[sid_str] = entry
+
+
 def _map_rarity_and_quality(raw_item: dict[str, Any], sid: int, is_owner_skill: bool = False) -> tuple[str, int, bool]:
     q = int(raw_item.get("quality") or 0)
     cls = int(raw_item.get("class") or 0)
@@ -621,6 +677,9 @@ def build_catalog_from_raw(
 
         skills_out[str(sid)] = entry
 
+    _append_verified_new_skills(skills_out)
+    skills_out = dict(sorted(skills_out.items(), key=lambda kv: int(kv[0])))
+
     return {
         "version": 2,
         "updated_at": _now_iso(),
@@ -671,6 +730,9 @@ def enrich_existing_catalog(existing_catalog: dict[str, Any]) -> dict[str, Any]:
                 entry[k] = aff[k]
         _apply_verified_overrides(sid, entry)
         skills_out[str(sid)] = entry
+
+    _append_verified_new_skills(skills_out)
+    skills_out = dict(sorted(skills_out.items(), key=lambda kv: int(kv[0])))
 
     out = dict(existing_catalog)
     out["version"] = max(2, int(existing_catalog.get("version") or 2))

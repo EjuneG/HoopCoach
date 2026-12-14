@@ -673,18 +673,65 @@ def has_doumeki_star2(state: dict) -> bool:
     return tmap.get(10132, 0) > 0 or tmap.get("10132", 0) > 0
 
 
+def _has_nogami_in_lineup(state: Optional[dict]) -> bool:
+    """判定当前 5 人育成阵容是否包含 1037 野上 泷（主控或陪练）。"""
+    if not isinstance(state, dict):
+        return False
+    try:
+        if int(state.get("main_char_id") or 0) == 1037:
+            return True
+    except (TypeError, ValueError):
+        pass
+    for cid in (state.get("teammate_char_ids") or ()):
+        try:
+            if int(cid) == 1037:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
 def is_note_egg_exhausted(state: dict) -> bool:
     """
-    判定本局是否已出现过或已购入 #82『直接计算一次笔记』彩蛋。
-    目前无证据表明一局内会出现两次笔记彩蛋：一旦本局已刷出过（含当回合扭蛋池正展示 #82）或已购入，
-    后续将取消一切以「留金币买笔记彩蛋」为目的的策略倾向（当回合对眼前这颗 #82 本身的购买推荐不受影响）。
+    判定本局后续是否已不可能再刷出 #82『笔记继承』彩蛋（含增强版 1082 / 超增强版 11082）。
+    2026-12-14 实机 156 局全量归档 × 81 局全货架盲池 × 社区实测交叉实锤：
+    1. 单局限 1 次（一旦本局已刷出或已购入，后续不再返场）；
+    2. 常规周末扭蛋池仅在前 4 周周末（W1~W4，R06~R28）刷新 #82，第 5 周起周末（R34+）彻底移出奖池（0/203）；
+    3. 含 1037 野上 泷 阵容的前 6 周周五额外出行（含 W5 R33 / W6 R40）仍可能刷出 #82，过完 R40（exp_r >= 41）彻底结束。
+    注意：当回合眼前池正展示 #82 时对这颗 #82 本体的购买估值不受此函数影响。
     """
     if not isinstance(state, dict):
         return False
     if bool(state.get("note_egg_bought", False)) or bool(state.get("note_egg_seen", False)):
         return True
     g_list = state.get("gashapon_list") or []
-    return any(int(item.get("cfg_id", 0) or 0) == 82 for item in g_list)
+    if any(is_note_egg_cfg_id(int(item.get("cfg_id", 0) or 0)) for item in g_list):
+        return True
+    exp_r = infer_exp_round(state)
+    if _has_nogami_in_lineup(state):
+        return exp_r >= 41
+    return exp_r >= 29
+
+
+def _has_next_week_note_egg_window(
+    state: dict,
+    week_no: int,
+    *,
+    is_weekday_outing: bool = False,
+) -> bool:
+    """
+    判定当前决策结束、带入「下一窗口」（常规周末结束进下周；或野上平日额外出行结束进后续窗口）后，
+    本局是否仍存在尚未结束的 #82 笔记彩蛋刷新窗口：
+    - 无野上阵容：仅 W1~W4 周末会出 #82 -> 仅 W1~W3 周末结束进下周（W2~W4）需为下周留 120 金，W4 周末结束进 W5 起解除；
+    - 含野上阵容：额外拥有 W5 周五(R33) / W6 周五(R40) 窗口 -> W1~W5 周末结束进下周均保留底仓，W6 周五 R40 结束后解除。
+    """
+    if is_note_egg_exhausted(state):
+        return False
+    has_nogami = _has_nogami_in_lineup(state)
+    if is_weekday_outing:
+        exp_r = infer_exp_round(state)
+        return (exp_r < 40) if has_nogami else (week_no <= 4)
+    return (week_no <= 5) if has_nogami else (week_no <= 3)
 
 
 def calc_stamina_potential(
@@ -2786,21 +2833,37 @@ def _eval_gacha_chain_addon(
     exp_r = infer_exp_round(state)
     week_no = min(7, (max(1, exp_r) - 1) // 7 + 1)
     is_weekday_nogami = (int(state.get("round_type", 2) or 2) == 1) and (exp_r <= 0 or exp_r % 7 not in (0, 6))
+    has_nogami = _has_nogami_in_lineup(state)
     note_egg_done_eff = bool(note_egg_bought) or is_note_egg_exhausted(state)
     if need_120_override is not None:
         need_120_protect = 0 if (note_egg_done_eff or week_no >= 6) else max(0, int(need_120_override))
     elif note_egg_done_eff or week_no >= 6:
         need_120_protect = 0
     elif is_weekday_nogami:
-        # 平日野上额外出行后不进周一比赛（无 +70 金比赛工资），严守本周末 #82 120 金底仓（仅扣周六被动补助）
         sat_for_120 = _get_passive_sat_allowance(state, strategy=strategy, include_friday_nogami=False)
-        need_120_protect = max(0, int(round((60.0 if gasha_disc else 120.0) - sat_for_120)))
+        if week_no <= 4:
+            # W1~W4 平日野上额外出行后进本周末（仍可能出 #82），严守本周末 120 金底仓（仅扣周六被动补助）
+            need_120_protect = max(0, int(round((60.0 if gasha_disc else 120.0) - sat_for_120)))
+        else:
+            # W5 周五(R33) 结束后本周末不出 #82，下一窗口为 W6 周五(R40)，中间含 W6 周一比赛 +70 金与 W5 周六补助
+            need_120_protect = max(0, int(round(120.0 - 70.0 - sat_for_120)))
     elif is_sunday:
-        sat_for_120 = _get_passive_sat_allowance(state, strategy=strategy, include_friday_nogami=False)
-        passive_next = sat_for_120 if week_no == 3 else (70.0 + sat_for_120)
-        need_120_protect = max(0, int(round(120.0 - passive_next)))
+        if not _has_next_week_note_egg_window(state, week_no, is_weekday_outing=False):
+            need_120_protect = 0
+        else:
+            sat_for_120 = _get_passive_sat_allowance(state, strategy=strategy, include_friday_nogami=False)
+            if has_nogami and week_no >= 4:
+                # W4/W5 周日结束进 W5/W6：仅靠周一比赛 +70 金抵扣周五 R33/R40 野上出行前的 120 金（周六补助周五尚未发）
+                passive_next = 70.0
+            else:
+                passive_next = sat_for_120 if week_no == 3 else (70.0 + sat_for_120)
+            need_120_protect = max(0, int(round(120.0 - passive_next)))
     else:
-        need_120_protect = 60 if gasha_disc else 120
+        if week_no <= 4:
+            need_120_protect = 60 if gasha_disc else 120
+        else:
+            # W5 周六（仅含野上时未耗尽）：R35 周日周末不出 #82，仅需为 W6 周五(R40) 留足扣周一 +70 金后的 50 金
+            need_120_protect = 50
     chain_budget = max(0, int(rem_gold) - need_120_protect)
     step_cost = max(30, int(round(float(gasha_profile.get("avg_blind_cost", 85.0)) * (0.5 if gasha_disc else 1.0))))
     if chain_budget < step_cost:
@@ -6203,15 +6266,16 @@ def get_weekday_gold_reserve(state: dict, strategy: Optional[dict] = None) -> tu
     计算平日训练回合进入本周六（或完成 650 金任务）前必须稳保的最低金币底仓 (reserve_gold, reason)：
     1. 650 金任务未达标期（active_gold_task status==1 且 exp_r <= deadline_round）：
        扣除截止前固定比赛 (+70×N)、周六补助与 R10 集训 (+30) 后，剩余目标额为硬底仓；
-    2. 本局尚未购入 #82 彩蛋笔记（单局限 1 次）且处于第 1~5 周（week_no <= 5）：
-       必须确保进入本周六时手握 >= 120 金（扣除本周六尚未入账的周六补助与 R09->R10 集训 +30 金）；
-       特别是第 1 周 (R01~R06) 无周六补助且周一无比赛，严格需留足 120 金，绝不可因买商店 Buff/手册打穿底仓；
-    3. 已买过 #82 彩蛋笔记或进入第 6~7 周（且无 650 金任务）时，底仓为 0。
+    2. 本局尚未出现/购入 #82 彩蛋笔记（单局限 1 次）且仍处于有效刷新窗口内：
+       - 常规无野上阵容：仅第 1~4 周（week_no <= 4）周末会刷新 #82，进入本周六前需稳保 >= 120 金（扣除周六补助与 R09->R10 集训 +30 金）；第 5 周起底仓归零；
+       - 含 1037 野上 泷 阵容：额外拥有第 5 周周五(R33)与第 6 周周五(R40)额外出行窗口（exp_r <= 40），W5~W6 平日进入周五前需实打实留足 120 金（周六补助周五尚未到账，不抵扣）；
+    3. 已见过/买过 #82 彩蛋笔记或已过有效窗口（且无 650 金任务）时，底仓为 0。
     """
     exp_r = infer_exp_round(state)
     week_no = min(7, (exp_r - 1) // 7 + 1)
     day_idx = (exp_r - 1) % 7 if exp_r > 0 else 1
     sat_allow = int(round(_get_passive_sat_allowance(state, strategy=strategy)))
+    has_nogami = _has_nogami_in_lineup(state)
 
     task_reserve = 0
     gold_task = state.get("active_gold_task")
@@ -6228,10 +6292,14 @@ def get_weekday_gold_reserve(state: dict, strategy: Optional[dict] = None) -> tu
         task_reserve = max(0, target - passive_match - passive_sat - passive_camp)
 
     note_reserve = 0
-    if not is_note_egg_exhausted(state) and week_no <= 5:
-        sat_pending = sat_allow if day_idx < 5 else 0
-        fixed_before_sat = 30 if exp_r == 9 else 0
-        note_reserve = max(0, 120 - sat_pending - fixed_before_sat)
+    if not is_note_egg_exhausted(state):
+        if week_no <= 4:
+            sat_pending = sat_allow if day_idx < 5 else 0
+            fixed_before_sat = 30 if exp_r == 9 else 0
+            note_reserve = max(0, 120 - sat_pending - fixed_before_sat)
+        elif has_nogami and exp_r <= 40:
+            # W5(R29~R33) / W6(R36~R40) 含野上阵容：周五野上额外出行仍可能刷出 #82（周六补助尚未入账，故不扣 sat_pending）
+            note_reserve = 120
 
     if task_reserve > 0 and task_reserve >= note_reserve:
         return task_reserve, "650金任务"
@@ -6616,7 +6684,8 @@ def calc_keep_gold_ev(
             c2 = max(c1, 850.0 - passive_w7)
             return _eval_keep_gold_pw4(g, 0.0, c1, c2, 0.42, 0.42, 0.36, 0.23)
 
-        note_egg_done = is_note_egg_exhausted(state)
+        is_wd_outing_nt = (int(state.get("round_type", 2) or 2) == 1) and (exp_r <= 0 or exp_r % 7 not in (0, 6))
+        note_egg_done = not _has_next_week_note_egg_window(state, week_no, is_weekday_outing=is_wd_outing_nt)
         high_sat_printer = (sat_allow >= 80.0 and week_no >= 4)
         pot_reserve = 0.0
         if (end_ps is not None) and (not note_egg_done) and (not high_sat_printer):
@@ -6820,7 +6889,8 @@ def calc_keep_gold_ev(
         r2 = round(0.35 * m_w6, 2)
         r3 = round(0.22 * m_w6, 2)
         return round(g1 * r1 + g2 * r2 + g3 * r3, 2)
-    note_egg_done = is_note_egg_exhausted(state)
+    is_wd_outing_tr = (int(state.get("round_type", 2) or 2) == 1) and (exp_r <= 0 or exp_r % 7 not in (0, 6))
+    note_egg_done = not _has_next_week_note_egg_window(state, week_no, is_weekday_outing=is_wd_outing_tr)
     high_sat_printer = (sat_allow >= 80.0 and week_no >= 4)
     # 低体入下周刚性药费挤出（仅在尚未消耗 #82 且非印钞机窗口、显式传入终态体力 end_ps 时生效）：
     # 带着低体进下周（如 68 体 < 74+4）平日必买 1~2 瓶精力药(30~60金)，会直接挤占下周 120 金 #82 笔记底仓。
@@ -6967,8 +7037,10 @@ def calc_sunday_blind_gasha_ev(
     if arch_k_bl == "gacha":
         gasha_prof_bl = _gasha_profile if _gasha_profile is not None else calc_gacha_lineup_profile(state, strategy)
         arch_g_mult = round(1.0 + (float(gasha_prof_bl.get("stat_mult", 1.0)) - 1.0) * 0.85, 4)
-    # 82 号彩蛋笔记在任何流派都保底 100% 原值，仅对非笔记扭蛋池按流派微调；本局已出现/购入 #82 后彩蛋池不再计入笔记溢价
-    note_egg_done = is_note_egg_exhausted(state)
+    # 82 号彩蛋笔记在任何流派都保底 100% 原值，仅对非笔记扭蛋池按流派微调；
+    # 本局已出现/购入 #82 或进入第 5 周起周末（无论是否带野上，W5+ 周末池均不再刷 #82）后，周日盲盒不再计入笔记溢价
+    _wk_bl = min(7, (max(1, infer_exp_round(state)) - 1) // 7 + 1)
+    note_egg_done = is_note_egg_exhausted(state) or (_wk_bl >= 5)
     if note_egg_done:
         tier4_ev = round((0.90 * 112.0 + 0.10 * 12.0 + 5.6 + high_roll_t4 * 0.7) * arch_g_mult, 1)
         tier4_norm_ev = tier4_ev
@@ -7292,6 +7364,8 @@ def _build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dic
 
     _sched_safe_floor = int(sched_ctx.get("safe_ps_floor", 74) or 74)
     _note_egg_exhausted_base = is_note_egg_exhausted(state)
+    _is_wd_outing_kg = bool(ctx.get("is_weekday_outing", False))
+    _note_egg_done_next_wk = not _has_next_week_note_egg_window(state, week_no, is_weekday_outing=_is_wd_outing_kg)
     _sat_allow_kg = _get_passive_sat_allowance(state, strategy=strategy)
     _high_sat_printer_kg = (_sat_allow_kg >= 80.0 and week_no >= 4)
     _ep_hi_cutoff = _sched_safe_floor + 4
@@ -7307,8 +7381,8 @@ def _build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dic
         if is_final_single_weekend:
             return 0.0
         g_key = 0.0 if rem_g <= 0 else float(rem_g)
-        use_nb = bool(note_egg_bought is True and not _note_egg_exhausted_base)
-        if end_ps is None or _note_egg_exhausted_base or use_nb or _high_sat_printer_kg or week_no >= 6:
+        use_nb = bool(note_egg_bought is True and not _note_egg_done_next_wk)
+        if end_ps is None or _note_egg_done_next_wk or use_nb or _high_sat_printer_kg or week_no >= 6:
             ep_key = None
         else:
             ep_i = int(end_ps)
@@ -9868,10 +9942,24 @@ def _solve_weekend_dp_routes(
         sat_allow_c = _get_passive_sat_allowance(state, strategy=strategy, include_friday_nogami=False)
         if note_done_c or week_no >= 6 or is_final_single_weekend:
             reserve_82 = 0
-        elif is_weekday_outing or wk_day == 1:
-            reserve_82 = max(0, int(round((60.0 if gasha_disc_active else 120.0) - sat_allow_c)))
+        elif is_weekday_outing:
+            if week_no <= 4:
+                reserve_82 = max(0, int(round((60.0 if gasha_disc_active else 120.0) - sat_allow_c)))
+            else:
+                reserve_82 = max(0, int(round(120.0 - 70.0 - sat_allow_c)))
+        elif wk_day == 1:
+            if week_no <= 4:
+                reserve_82 = max(0, int(round((60.0 if gasha_disc_active else 120.0) - sat_allow_c)))
+            else:
+                # W5 周六（仅含野上时未耗尽）：R35 周日周末不出 #82，仅保 W6 周五 R40 扣周一 +70 金后的 50 金
+                reserve_82 = 50
+        elif not _has_next_week_note_egg_window(state, week_no, is_weekday_outing=False):
+            reserve_82 = 0
         else:
-            p_next_c = sat_allow_c if week_no == 3 else (70.0 + sat_allow_c)
+            if _has_nogami_in_lineup(state) and week_no >= 4:
+                p_next_c = 70.0
+            else:
+                p_next_c = sat_allow_c if week_no == 3 else (70.0 + sat_allow_c)
             reserve_82 = max(0, int(round(120.0 - p_next_c)))
         free_bud = max(0, gold - reserve_82)
         c_mult = float(gasha_profile.get("chain_stat_mult", gasha_profile.get("stat_mult", 1.0))) if arch_key_dp == "gacha" else (
@@ -10226,7 +10314,7 @@ def _solve_weekend_dp_routes(
             _, _, arch_g_m = _fast_strategy_archetype(strategy)
             if arch_key_dp == "gacha":
                 arch_g_m = round(1.0 + (float(gasha_profile.get("stat_mult", 1.0)) - 1.0) * 0.85, 4)
-            note_egg_done_j = is_note_egg_exhausted(state) or bool(note_egg_bought)
+            note_egg_done_j = is_note_egg_exhausted(state) or bool(note_egg_bought) or (week_no >= 5)
             if note_egg_done_j:
                 t4_norm_ev_g = round((0.90 * 112.0 + 0.10 * 12.0 + 5.6 + hr_t4 * 0.7) * arch_g_m, 1)
             else:
@@ -10596,7 +10684,8 @@ def _solve_weekend_dp_routes(
             ps_after_sat = max(0, min(g_cap_sat, ps + g_cand["ps_gain"]))
             gold_after_sat_base = gold - g_cost_c + int(g_cand.get("instant_gold", 0) or 0)
             g_regen_sat = int(g_cand.get("regen_ps_bonus", 0) or 0)
-            sat_bought_82 = (int(g_cand.get("cfg_id", 0)) == 82) or is_note_egg_exhausted(state)
+            _is_cand_82 = is_note_egg_cfg_id(int(g_cand.get("cfg_id", 0) or 0))
+            sat_bought_82 = _is_cand_82 or is_note_egg_exhausted(state)
             note_ovr_a = True if sat_bought_82 else None
             # 若周六买下普通/增强 #10151（且此前尚未挂 state:447），周日打工立刻受永久 -60 金影响，连算时同步扣减；
             # 和歌占星超增强 #10151 取消打工减益，绝不扣减周日打工收益！
@@ -10609,7 +10698,7 @@ def _solve_weekend_dp_routes(
             sun_wh_gold_a = max(0, sun_wh_keep_gold - 60) if sat_triggers_447 else sun_wh_keep_gold
             state_sun_a = (
                 {**state, "note_egg_bought": True}
-                if (int(g_cand.get("cfg_id", 0)) == 82 and not is_note_egg_exhausted(state))
+                if (_is_cand_82 and not is_note_egg_exhausted(state))
                 else state
             )
             route_start_a = len(routes)

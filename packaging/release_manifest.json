@@ -51,6 +51,7 @@
     "src/box_scanner.py",
     "src/note_auto_scanner.py",
     "src/match_replay_analyzer.py",
+    "src/experimental",
     "ai/account_state.md",
     "config/button_coords.json",
     "config/cloud_sync.json",
@@ -69,6 +70,7 @@
     "data/account_snapshot.json",
     "data/daily_queue.json",
     "data/daily_status.json",
+    "data/learned_skills_staging.json",
     "dashboard/data",
     "worker/.wrangler"
   ],

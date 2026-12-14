@@ -1647,6 +1647,89 @@ class TestV010EVCore(unittest.TestCase):
         st_lv5["focus_levels"][4] = 5
         self.assertFalse(lc.eval_shop_facility_buy_advice(16010, 100, st_lv5, strategy=self.strategy)["recommend"])
 
+    # ------------------------------------------------------------------
+    # 32. 2026-12-14 实锤：#82 笔记继承仅限前 4 周周末 + 野上(1037)前 6 周周五出行
+    # ------------------------------------------------------------------
+    def test_32_note_egg_week4_cutoff_and_nogami_friday_split(self):
+        # 1) 增强版 1082 / 超增强版 11082 眼前货架同样触发 is_note_egg_exhausted
+        st_1082 = _make_base_state(exp_round=13, round_no=9, ps=100, gold=140)
+        st_1082["gashapon_list"] = [{"idx": 1, "cfg_id": 1082, "price": 120, "mates": 0}]
+        self.assertTrue(lc.is_note_egg_exhausted(st_1082))
+        st_11082 = _make_base_state(exp_round=13, round_no=9, ps=100, gold=140)
+        st_11082["gashapon_list"] = [{"idx": 1, "cfg_id": 11082, "price": 120, "mates": 0}]
+        self.assertTrue(lc.is_note_egg_exhausted(st_11082))
+
+        # 2) 常规无野上阵容：W4 平日/周六仍守 R28 周日 #82，但 W4 周末结束进 W5 与整个 W5+ 全面解除
+        st_w4_wd = _make_base_state(exp_round=23, round_no=16, ps=100, gold=150)
+        st_w4_wd["round_type"] = 1
+        self.assertFalse(lc.is_note_egg_exhausted(st_w4_wd))
+        self.assertEqual(lc.get_weekday_gold_reserve(st_w4_wd)[0], 120)
+
+        st_w4_sat = _make_base_state(exp_round=27, round_no=19, ps=95, gold=150)
+        st_w4_sat["round_type"] = 2
+        st_w4_sat["weekend_day"] = 1
+        st_w4_sat_seen = lc.clone_state_snapshot(st_w4_sat)
+        st_w4_sat_seen["note_egg_seen"] = True
+        # W4 周六看 W4 周日(R28)盲盒仍保留 #82 溢价
+        b_w4_unseen = lc.calc_sunday_blind_gasha_ev(120, st_w4_sat)
+        b_w4_seen = lc.calc_sunday_blind_gasha_ev(120, st_w4_sat_seen)
+        self.assertGreater(b_w4_unseen["tier4_ev"], b_w4_seen["tier4_ev"] + 15.0)
+        # 但 W4 周末结束带入 W5 的留存金币不再锁 120 金防 #82
+        self.assertEqual(lc.calc_keep_gold_ev(120, st_w4_sat), lc.calc_keep_gold_ev(120, st_w4_sat_seen))
+
+        st_w5_wd = _make_base_state(exp_round=31, round_no=21, ps=100, gold=150)
+        st_w5_wd["round_type"] = 1
+        self.assertTrue(lc.is_note_egg_exhausted(st_w5_wd))
+        self.assertEqual(lc.get_weekday_gold_reserve(st_w5_wd), (0, ""))
+
+        st_w5_sat = _make_base_state(exp_round=34, round_no=23, ps=95, gold=150)
+        st_w5_sat["round_type"] = 2
+        st_w5_sat["weekend_day"] = 1
+        st_w5_sat_seen = lc.clone_state_snapshot(st_w5_sat)
+        st_w5_sat_seen["note_egg_seen"] = True
+        self.assertTrue(lc.is_note_egg_exhausted(st_w5_sat))
+        self.assertEqual(lc.calc_keep_gold_ev(120, st_w5_sat), lc.calc_keep_gold_ev(120, st_w5_sat_seen))
+        self.assertEqual(
+            lc.calc_sunday_blind_gasha_ev(120, st_w5_sat)["tier4_ev"],
+            lc.calc_sunday_blind_gasha_ev(120, st_w5_sat_seen)["tier4_ev"],
+        )
+
+        # 3) 含 1037 野上 泷阵容：W5(R33) & W6(R40) 周五出行仍可能出 #82，但 W5+ 周末周日盲盒同样剥离 #82 溢价
+        st_ng_w5_wd = _make_base_state(exp_round=31, round_no=21, ps=100, gold=150)
+        st_ng_w5_wd["round_type"] = 1
+        st_ng_w5_wd["teammate_char_ids"] = [1037, 1029, 1007, 1046]
+        st_ng_w5_wd["active_states"] = {322}  # 周六零用钱+40，但周五野上出行时尚未到账，不得抵扣
+        self.assertFalse(lc.is_note_egg_exhausted(st_ng_w5_wd))
+        self.assertEqual(lc.get_weekday_gold_reserve(st_ng_w5_wd), (120, "攒120金笔记"))
+
+        st_ng_w6_fri = lc.clone_state_snapshot(st_ng_w5_wd)
+        st_ng_w6_fri["exp_round"] = 40
+        self.assertFalse(lc.is_note_egg_exhausted(st_ng_w6_fri))
+        self.assertEqual(lc.get_weekday_gold_reserve(st_ng_w6_fri), (120, "攒120金笔记"))
+
+        st_ng_w5_sat = _make_base_state(exp_round=34, round_no=23, ps=95, gold=150)
+        st_ng_w5_sat["round_type"] = 2
+        st_ng_w5_sat["weekend_day"] = 1
+        st_ng_w5_sat["teammate_char_ids"] = [1037, 1029, 1007, 1046]
+        st_ng_w5_sat_seen = lc.clone_state_snapshot(st_ng_w5_sat)
+        st_ng_w5_sat_seen["note_egg_seen"] = True
+        self.assertFalse(lc.is_note_egg_exhausted(st_ng_w5_sat))
+        # W5 周末周日(R35)不出 #82 -> 盲盒必须剥离 #82 溢价
+        self.assertEqual(
+            lc.calc_sunday_blind_gasha_ev(120, st_ng_w5_sat)["tier4_ev"],
+            lc.calc_sunday_blind_gasha_ev(120, st_ng_w5_sat_seen)["tier4_ev"],
+        )
+        # 但 W5 周末结束带入 W6 仍有 W6 周五(R40)野上窗口 -> 跨周留金仍高于已见过 #82
+        self.assertGreater(
+            lc.calc_keep_gold_ev(50, st_ng_w5_sat),
+            lc.calc_keep_gold_ev(50, st_ng_w5_sat_seen),
+        )
+
+        # 过完 R40 进入 W6 周六(R41)，含野上同样彻底退出 #82 窗口
+        st_ng_w6_sat = lc.clone_state_snapshot(st_ng_w5_sat)
+        st_ng_w6_sat["exp_round"] = 41
+        self.assertTrue(lc.is_note_egg_exhausted(st_ng_w6_sat))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

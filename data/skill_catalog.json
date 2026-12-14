@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "updated_at": "2026-12-04T15:46:35+08:00",
+  "updated_at": "2026-12-14T13:54:10+08:00",
   "notes": "《篮球少女：飞跃巅峰》全量技能真值库（同步自 hoopgirls.live/data/skills.json 并关联 characters.json）。包含普通技/动作蓝卡/高级金技/红色进化彩技/角色固有与专属被动，附带上下位覆盖链、职责位置偏好与双维进攻触发域。",
   "skills": {
     "200101": {
@@ -8210,10 +8210,10 @@
         "意识": 40
       },
       "skill_trigger_domain": "shot_action",
-      "stance_zone": "far",
       "shot_actions": [
         "three"
-      ]
+      ],
+      "stance_zone": "far"
     },
     "210389": {
       "skill_id": 210389,
@@ -9443,6 +9443,23 @@
       "pt_cost": 20,
       "level": 1,
       "skill_group": 210452
+    },
+    "210464": {
+      "skill_id": 210464,
+      "name": "快速锁防",
+      "rarity": "白",
+      "quality": 1,
+      "role_tag": "通用",
+      "desc": "防守回合，在近距离，中概率小幅提升速卡威力，持续1回合",
+      "short_desc": "防守速卡威力提升",
+      "rank": 25,
+      "pt_cost": 10,
+      "level": 1,
+      "source": "verified_live_capture:equip_13004",
+      "preferred_roles": [
+        "防守者"
+      ],
+      "preferred_style": "速度"
     },
     "1001001": {
       "skill_id": 1001001,

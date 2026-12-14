@@ -972,6 +972,16 @@ class RosterDetailAutoCaptureController:
             return up
 
         saved_card = up["card"]
+        changed = bool(up.get("changed", up.get("action") != "unchanged"))
+        if not changed:
+            return {
+                "ok": True,
+                "action": up.get("action") or "unchanged",
+                "changed": False,
+                "card": saved_card,
+                "message": "",
+            }
+
         sk_cnt = len(saved_card.get("skill_ids") or [])
         pos_s = "/".join(rp.POS_CODE_TO_CN.get(p, p) for p in (saved_card.get("positions") or []))
         suit_vals = set((saved_card.get("pos_suit") or {}).values())
@@ -984,6 +994,7 @@ class RosterDetailAutoCaptureController:
         info = {
             "ok": True,
             "action": up.get("action"),
+            "changed": True,
             "card": saved_card,
             "message": msg,
         }
@@ -1079,6 +1090,28 @@ class RosterDetailAutoCaptureController:
 
         return self._commit_card_to_pool(card)
 
+    @staticmethod
+    def _compute_watch_thumb_signature(frame: Any) -> Optional[tuple[int, int, bytes]]:
+        """
+        对详情页主体区域（避开顶部 y < 15% 悬浮 HUD 胶囊区）计算轻量缩略签名，
+        防止顶部「详情补全」提示角标自身弹出/消失导致整帧变化并触发自激循环重扫，
+        同时保留左侧评分/姓名/适性与右侧六维/技能栏的切卡与滚屏灵敏度。
+        """
+        if frame is not None and hasattr(frame, "size") and hasattr(frame, "crop"):
+            try:
+                w, h = int(frame.size[0]), int(frame.size[1])
+                if w >= 64 and h >= 64:
+                    roi = frame.crop((
+                        int(w * 0.15),
+                        int(h * 0.15),
+                        int(w * 0.96),
+                        int(h * 0.99),
+                    ))
+                    return vp.compute_raw_thumb_signature(roi)
+            except Exception:
+                pass
+        return vp.compute_raw_thumb_signature(frame)
+
     def _watch_loop(self) -> None:
         # 首次打开页面先等待 0.50s 动画淡入稳定
         if self._stop_evt.wait(0.50):
@@ -1099,7 +1132,7 @@ class RosterDetailAutoCaptureController:
                 try:
                     frame = self.capture_fn() if callable(self.capture_fn) else sc.capture_game_frame()
                     if frame is not None:
-                        thumb = vp.compute_raw_thumb_signature(frame)
+                        thumb = self._compute_watch_thumb_signature(frame)
                         if self._last_captured_sig is None or not vp.raw_thumbs_similar(thumb, self._last_captured_sig):
                             self._last_captured_sig = thumb
                             res = self.process_frame_once(frame, view_hint=cur_view, session_id=cur_sid)

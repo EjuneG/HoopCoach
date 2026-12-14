@@ -2130,8 +2130,9 @@ class TestW1CashflowAndShantangStockFixes(unittest.TestCase):
         adv_no_pot = lc.evaluate_weekend_and_shop(st_no_pot, self.strategy)
         self.assertGreater(adv["best_ev"] - adv_no_pot["best_ev"], 45.0)
 
-        # 2) 同时存在 30 金小药(+10体) 与 100 金酸奶(+60体) 时：周六直接喝酸奶(100金)，不买小药+周日再买酸奶(130金)
+        # 2) 同时存在 30 金小药(+10体) 与 100 金酸奶(+60体) 时：预算非过剩(220金，W5 已解除 #82 底仓)下周六直接喝酸奶(100金)，不额外多花 30 金买小药
         st_two_pots = lc.clone_state_snapshot(st)
+        st_two_pots["gold"] = 220
         st_two_pots["store_items"] = [
             {"id": 1001, "num": 1, "price": 30},
             {"id": 1141, "num": 1, "price": 100},

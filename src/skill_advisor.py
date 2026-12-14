@@ -75,6 +75,31 @@ _IS_LEARNING: bool = False
 _RECENT_ATTEMPTS: dict[tuple[int, ...], float] = {}
 _ATTEMPT_COOLDOWN_SEC = 15.0
 
+# 隔离实验钩子（默认均为 None；公开正式版绝不注册，确保未测试完毕的自学习逻辑零触达正式版）
+_STAGING_SKILL_PROVIDER: Callable[[int], dict[str, Any] | None] | None = None
+_UNKNOWN_SKILL_LEARNER: Callable[..., bool] | None = None
+
+
+def register_staging_skill_provider(
+    provider_fn: Callable[[int], dict[str, Any] | None] | None,
+) -> None:
+    """注册/卸载实验性暂存技能只读查询回调（供隔离实验模块按需挂载）。"""
+    global _STAGING_SKILL_PROVIDER
+    _STAGING_SKILL_PROVIDER = provider_fn
+
+
+def register_unknown_skill_learner(
+    learner_fn: Callable[..., bool] | None,
+) -> None:
+    """注册/卸载实验性未知技能后台学习回调（供隔离实验模块按需挂载）。"""
+    global _UNKNOWN_SKILL_LEARNER
+    _UNKNOWN_SKILL_LEARNER = learner_fn
+
+
+def has_experimental_skill_learner() -> bool:
+    """返回当前是否已显式挂载隔离实验学习器。"""
+    return callable(_UNKNOWN_SKILL_LEARNER)
+
 
 def _now_iso() -> str:
     return datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds")
@@ -144,8 +169,8 @@ def _get_catalog() -> dict[str, Any]:
         return reload_skill_catalog()
 
 
-def get_skill_entry(skill_id: int) -> dict[str, Any] | None:
-    """查询已知技能条目，未收录返回 None。"""
+def get_base_skill_entry(skill_id: int) -> dict[str, Any] | None:
+    """仅查询官方静态图鉴 data/skill_catalog.json 中的技能条目，未收录返回 None。"""
     try:
         sid_key = str(int(skill_id))
     except (TypeError, ValueError):
@@ -153,6 +178,22 @@ def get_skill_entry(skill_id: int) -> dict[str, Any] | None:
     catalog = _get_catalog()
     entry = catalog.get("skills", {}).get(sid_key)
     return dict(entry) if isinstance(entry, dict) else None
+
+
+def get_skill_entry(skill_id: int) -> dict[str, Any] | None:
+    """查询已知技能条目（优先官方静态图鉴；若显式挂载了隔离实验暂存库，再回退查询暂存条目）。"""
+    entry = get_base_skill_entry(skill_id)
+    if entry is not None:
+        return entry
+    provider = _STAGING_SKILL_PROVIDER
+    if callable(provider):
+        try:
+            staged = provider(int(skill_id))
+            if isinstance(staged, dict):
+                return dict(staged)
+        except Exception as exc:
+            storage_io.log_throttled_error("skill_advisor.staging_provider", exc)
+    return None
 
 
 _POS_CODE_TO_CN = {"PG": "控卫", "SG": "分卫", "SF": "小前", "PF": "大前", "C": "中锋"}
@@ -1517,14 +1558,20 @@ def evaluate_skill_choices(
 
 
 def has_unknown_skills(skill_list: list[dict]) -> bool:
-    """判断候选列表中是否存在未收录于 data/skill_catalog.json 的 skill_id。"""
+    """判断候选列表中是否存在未收录 skill_id（若已挂载实验学习器，亦允许对仅含短描述的暂存条目触发补全）。"""
+    allow_staging_upgrade = callable(_UNKNOWN_SKILL_LEARNER)
     for card in skill_list or ():
         try:
             c = card or {}
             sid = int(c.get("skill_id") or c.get("id") or 0)
         except (TypeError, ValueError):
             continue
-        if sid > 0 and get_skill_entry(sid) is None:
+        if sid <= 0:
+            continue
+        entry = get_skill_entry(sid)
+        if entry is None:
+            return True
+        if allow_staging_upgrade and entry.get("staging") and entry.get("detail_level") != "full":
             return True
     return False
 
@@ -1701,44 +1748,13 @@ def learn_unknown_skills_from_window_async(
     display: str | None = None,
 ) -> bool:
     """
-    当 skill_list 存在未收录 skill_id 时，后台防重入抓取窗口小图并调用 gemini-api 识别入库。
-    成功启动后台识别任务返回 True；无需识别、窗口无效或正在识别中返回 False。
+    遇未收录 skill_id 时的后台学习入口。
+    仅当显式挂载了隔离实验学习器时才会执行，避免未测试完毕的自学习逻辑误入正式版或污染 data/skill_catalog.json。
     """
-    global _IS_LEARNING
-    wid_str = str(wid).strip() if wid is not None else ""
-    if not wid_str or wid_str == "0" or not skill_list:
+    learner = _UNKNOWN_SKILL_LEARNER
+    if not callable(learner) or not skill_list:
         return False
-
-    unknown_ids: list[int] = []
-    for card in skill_list:
-        try:
-            sid = int((card or {}).get("skill_id") or 0)
-        except (TypeError, ValueError):
-            continue
-        if sid > 0 and get_skill_entry(sid) is None:
-            unknown_ids.append(sid)
-
-    if not unknown_ids:
-        return False
-
-    unknown_key = tuple(sorted(set(unknown_ids)))
-    now = time.monotonic()
-    with _INFLIGHT_LOCK:
-        if _IS_LEARNING:
-            return False
-        last_try = _RECENT_ATTEMPTS.get(unknown_key, 0.0)
-        if last_try > 0.0 and (now - last_try) < _ATTEMPT_COOLDOWN_SEC:
-            return False
-        _IS_LEARNING = True
-
-    snapshot = [dict(c) if isinstance(c, dict) else {} for c in skill_list]
-    t = threading.Thread(
-        target=_probe_and_learn_sync,
-        args=(wid_str, snapshot, unknown_key, on_learned_cb, display),
-        daemon=True,
-    )
-    t.start()
-    return True
+    return bool(learner(wid, skill_list, on_learned_cb=on_learned_cb, display=display))
 
 
 hud_badges.register_hud_badge_callbacks(get_char_role_tags_fn=get_char_role_tags)

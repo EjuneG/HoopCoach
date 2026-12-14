@@ -595,7 +595,7 @@ export async function triggerOverviewScan(btnEl, msgEl) {
   try {
     const resp = await fetch("/api/scan", { method: "POST" });
     const data = await resp.json();
-    await loadCoreData();
+    await loadCoreData({ refreshPlanner: true, syncMeta: data && data.sync_meta });
     const targetMsg = $("coldstart-scan-msg") || msgEl;
     if (targetMsg) {
       targetMsg.textContent = data && data.message ? data.message : "扫描完成";

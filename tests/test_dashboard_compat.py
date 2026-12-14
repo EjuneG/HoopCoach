@@ -277,6 +277,11 @@ class TestDashboardCompatibility(unittest.TestCase):
     def test_http_endpoints_smoke(self) -> None:
         server, url, _, _ = ds.start_background_server(port=0)
         try:
+            with urllib.request.urlopen(f"{url}/api/health", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                health = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(health["ok"])
+
             with urllib.request.urlopen(f"{url}/api/compatibility", timeout=5) as resp:
                 self.assertEqual(resp.status, 200)
                 payload = json.loads(resp.read().decode("utf-8"))

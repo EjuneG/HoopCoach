@@ -10,7 +10,23 @@ export async function apiGet(url) {
   return resp.json();
 }
 
-export async function loadCoreData() {
+function _computeBoxPoolFingerprint(box) {
+  if (!box || typeof box !== "object") return "";
+  const own = Array.isArray(box.own_notes) ? box.own_notes : [];
+  const bor = Array.isArray(box.borrowed_notes) ? box.borrowed_notes : [];
+  const eqOwn = Array.isArray(box.owned_equips) ? box.owned_equips : [];
+  const eqBor = Array.isArray(box.borrowed_equips) ? box.borrowed_equips : [];
+  const eqEx = Array.isArray(box.excluded_equips) ? box.excluded_equips : [];
+  const ownSig = own.map((n) => `${n.note_id}:${n.rank}:${n.score}:${n.last_seen || ""}:${n.highlights || ""}`).join("|");
+  const borSig = bor.map((n) => `${n.note_id}:${n.rank}:${n.score}:${n.friend || ""}:${n.last_seen || ""}:${n.highlights || ""}`).join("|");
+  const eqSig = eqOwn.map((e) => `${e.cfg_id}:${e.level}:${e.awake_level}:${e.break_level}`).join("|");
+  const eqBorSig = eqBor.map((e) => `${e.cfg_id}:${e.borrow_friend || ""}`).join("|");
+  const eqExSig = eqEx.map((e) => `${e.cfg_id}`).join("|");
+  return `${own.length}#${ownSig}##${bor.length}#${borSig}##${eqOwn.length}#${eqSig}##${eqBor.length}#${eqBorSig}##${eqEx.length}#${eqExSig}`;
+}
+
+export async function loadCoreData(opts = {}) {
+  const prevBoxFp = state.box ? _computeBoxPoolFingerprint(state.box) : "";
   try {
     const [ov, box, compat, plansRes] = await Promise.all([
       apiGet("/api/overview"),
@@ -26,6 +42,18 @@ export async function loadCoreData() {
     }
     state.compat = compat;
     state.plans = (plansRes && plansRes.plans) || [];
+    if (opts && opts.syncMeta && typeof opts.syncMeta === "object") {
+      const m = opts.syncMeta;
+      state.lastSyncMeta = {
+        runs_rev: Number(m.runs_rev || 0),
+        battles_rev: Number(m.battles_rev || 0),
+        pools_rev: Number(m.pools_rev || 0),
+        runs_mtime: Number(m.runs_mtime || 0),
+        battles_mtime: Number(m.battles_mtime || 0),
+        pools_mtime: Number(m.pools_mtime || 0),
+        last_event: m.last_event || null,
+      };
+    }
     setConnBadge(true, "本地服务在线");
   } catch (_) {
     state.online = false;
@@ -49,10 +77,20 @@ export async function loadCoreData() {
     }
   }
 
+  const nextBoxFp = state.box ? _computeBoxPoolFingerprint(state.box) : "";
+  const poolChanged = Boolean(prevBoxFp && nextBoxFp && prevBoxFp !== nextBoxFp);
+  const shouldRefreshPlanner = Boolean((opts && opts.refreshPlanner) || poolChanged);
+  if (shouldRefreshPlanner) {
+    state.compatRevData = null;
+    if (state.view !== "box") {
+      state.plannerData = null;
+    }
+  }
+
   syncCelebrationState(state.overview, state.box);
   hooks.renderOverview?.();
   hooks.renderRunsList?.();
-  hooks.initBoxControls?.();
+  hooks.initBoxControls?.({ forceReloadPlanner: shouldRefreshPlanner });
   if (state.view === "compat") {
     hooks.ensureCompatReady?.();
   }

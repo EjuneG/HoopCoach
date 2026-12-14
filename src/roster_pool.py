@@ -820,7 +820,9 @@ def merge_roster_cards(existing: dict[str, Any], incoming: dict[str, Any], *, fr
         merged["style"] = inc["style"]
     if inc["actor_name"]:
         merged["actor_name"] = inc["actor_name"]
-    if len(inc["positions"]) > len(merged["positions"]) or (not from_list and inc["positions"]):
+    if len(inc["positions"]) > len(merged["positions"]) or (
+        not from_list and inc["positions"] and len(inc["positions"]) >= len(merged["positions"])
+    ):
         merged["positions"] = inc["positions"]
 
     # 列表扫是 `in_team` 的权威真值；详情页不包含编队中徽章，不得抹掉已有 in_team
@@ -832,19 +834,21 @@ def merge_roster_cards(existing: dict[str, Any], incoming: dict[str, Any], *, fr
         if inc["locked"]:
             merged["locked"] = True
 
-    # 适性色档合并：详情页(visual_detail) > 战报(battle_replay) > 已有
+    # 适性色档合并：详情页(visual_detail) > 战报(battle_replay) > 已有（不让 unknown 覆盖已有色档）
     if inc["pos_suit"]:
         ps = dict(merged["pos_suit"])
         for k, v in inc["pos_suit"].items():
+            if not v or (v == "unknown" and ps.get(k)):
+                continue
             if not ps.get(k) or not from_list:
                 ps[k] = v
         merged["pos_suit"] = ps
 
-    # 裸卡六维：manual_run(30) >= visual_detail(20)，绝不丢弃已有裸卡真值
+    # 裸卡六维：manual_run(30) > visual_detail(20)，已有同源六维不覆写（防动画/遮挡帧 OCR 抖动污染）
     if inc["stats_6d"]:
         cur_p = SOURCE_PRIORITY.get(merged["stats_source"], 0) if merged["stats_6d"] else 0
         inc_p = SOURCE_PRIORITY.get(inc["stats_source"], 0)
-        if not merged["stats_6d"] or inc_p >= cur_p:
+        if not merged["stats_6d"] or inc_p > cur_p:
             merged["stats_6d"] = dict(inc["stats_6d"])
             merged["stats_source"] = inc["stats_source"] or "visual_detail"
 
@@ -1114,6 +1118,32 @@ def merge_roster_sweep(
         }
 
 
+def _roster_card_substantive_snapshot(card: dict[str, Any]) -> dict[str, Any]:
+    """提取不含易变时间戳的卡片实质内容快照，用于判定详情补全是否产生真实增量。"""
+    return {
+        "card_key": str(card.get("card_key") or ""),
+        "actor_id": int(card.get("actor_id") or 0),
+        "actor_name": str(card.get("actor_name") or ""),
+        "score": int(card.get("score") or 0),
+        "tier": str(card.get("tier") or ""),
+        "style": str(card.get("style") or ""),
+        "positions": list(card.get("positions") or []),
+        "pos_suit": dict(card.get("pos_suit") or {}),
+        "in_team": bool(card.get("in_team", False)),
+        "locked": bool(card.get("locked", False)),
+        "stats_6d": dict(card.get("stats_6d") or {}),
+        "stats_source": str(card.get("stats_source") or ""),
+        "battle_stats_6d": dict(card.get("battle_stats_6d") or {}),
+        "growth_rates": dict(card.get("growth_rates") or {}),
+        "skill_ids": list(card.get("skill_ids") or []),
+        "skills_source": str(card.get("skills_source") or ""),
+        "data_source": str(card.get("data_source") or ""),
+        "source_run_id": str(card.get("source_run_id") or ""),
+        "source_battle_file": str(card.get("source_battle_file") or ""),
+        "completeness": str(card.get("completeness") or ""),
+    }
+
+
 def upsert_roster_detail(
     detail_card: dict[str, Any],
     *,
@@ -1127,6 +1157,7 @@ def upsert_roster_detail(
     """
     层 3：详情页（`finalactor_base_info_view_v2`）或结算页（`edu_end_sign_actor_detail_view`）
     自动补全入库。不改变权威扫时间戳，不删除任何卡。
+    若目标卡已存在且合并+回填后无实质字段增量，则跳过落盘并返回 `action="unchanged", changed=False`。
     """
     path = pool_path or ROSTER_POOL_PATH
     inc = normalize_roster_card(detail_card)
@@ -1143,9 +1174,11 @@ def upsert_roster_detail(
         pool = load_roster_pool(path)
         active = [normalize_roster_card(c) for c in (pool.get("active_roster") or [])]
         idx = _find_matching_card_index(active, inc)
+        before_card: Optional[dict[str, Any]] = None
         action = "added"
         if idx >= 0:
-            merged = _merge_two_cards(active[idx], inc, from_list=False)
+            before_card = active[idx]
+            merged = _merge_two_cards(before_card, inc, from_list=False)
             active[idx] = merged
             action = "updated"
             target_idx = idx
@@ -1164,11 +1197,39 @@ def upsert_roster_detail(
             active[target_idx] = refreshed[0]
 
         card_out = active[target_idx]
+        if before_card is not None:
+            substantive_changed = (
+                _roster_card_substantive_snapshot(card_out)
+                != _roster_card_substantive_snapshot(before_card)
+            )
+            unverified_changed = (
+                list(card_out.get("unverified_skills") or [])
+                != list(before_card.get("unverified_skills") or [])
+            )
+            if not substantive_changed and not unverified_changed:
+                return {
+                    "ok": True,
+                    "action": "unchanged",
+                    "changed": False,
+                    "card": before_card,
+                    "active_total": len(active),
+                }
+            pool["active_roster"] = active
+            save_roster_pool(pool, path)
+            return {
+                "ok": True,
+                "action": action,
+                "changed": bool(substantive_changed),
+                "card": card_out,
+                "active_total": len(active),
+            }
+
         pool["active_roster"] = active
         save_roster_pool(pool, path)
         return {
             "ok": True,
             "action": action,
+            "changed": True,
             "card": card_out,
             "active_total": len(active),
         }

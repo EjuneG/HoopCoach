@@ -290,6 +290,7 @@ class DashboardEngine:
         self._live_scan_lock = threading.RLock()
         self._equip_live_scan: dict[str, Any] = {
             "active": False,
+            "finalizing": False,
             "stop_event": None,
             "thread": None,
             "session": None,
@@ -1170,6 +1171,11 @@ class DashboardEngine:
         except Exception:
             pass
         self.invalidate_caches()
+        self._record_sync_revision(
+            runs=bool(runs_scanned),
+            pools=True,
+            event={"kind": "pools", "label": "已同步最新战绩与笔记/器材池"},
+        )
         sync_status = self._compute_sync_status(log_dir=l_dir)
         try:
             export_static_snapshot(self)
@@ -1194,6 +1200,7 @@ class DashboardEngine:
             "scan_error": scan_err,
             "pool_sync": pool_res,
             "sync_status": sync_status,
+            "sync_meta": self.get_sync_meta(),
             "scanned_at": time.strftime("%H:%M:%S"),
         }
 
@@ -1203,12 +1210,14 @@ class DashboardEngine:
         if not res.get("ok"):
             return res
         self.invalidate_caches()
+        self._record_sync_revision(pools=True, event={"kind": "pools", "label": "已归档笔记"})
         try:
             export_static_snapshot(self)
         except Exception:
             pass
         self._trigger_cloud_push_background()
         res["sync_status"] = self._compute_sync_status()
+        res["sync_meta"] = self.get_sync_meta()
         return res
 
     def clear_visual_notes(
@@ -1227,12 +1236,14 @@ class DashboardEngine:
         )
         if res.get("ok"):
             self.invalidate_caches()
+            self._record_sync_revision(pools=True, event={"kind": "pools", "label": "已清空视觉笔记记录"})
             try:
                 export_static_snapshot(self)
             except Exception:
                 pass
             self._trigger_cloud_push_background()
         res["sync_status"] = self._compute_sync_status()
+        res["sync_meta"] = self.get_sync_meta()
         return res
 
     def unarchive_note(
@@ -1254,12 +1265,14 @@ class DashboardEngine:
         if not res.get("ok"):
             return res
         self.invalidate_caches()
+        self._record_sync_revision(pools=True, event={"kind": "pools", "label": "已恢复归档笔记"})
         try:
             export_static_snapshot(self)
         except Exception:
             pass
         self._trigger_cloud_push_background()
         res["sync_status"] = self._compute_sync_status(log_dir=l_dir)
+        res["sync_meta"] = self.get_sync_meta()
         return res
 
     def set_equip_override(
@@ -1281,12 +1294,14 @@ class DashboardEngine:
         if not res.get("ok"):
             return res
         self.invalidate_caches()
+        self._record_sync_revision(pools=True, event={"kind": "pools", "label": "已更新器材池"})
         try:
             export_static_snapshot(self)
         except Exception:
             pass
         self._trigger_cloud_push_background()
         res["sync_status"] = self._compute_sync_status()
+        res["sync_meta"] = self.get_sync_meta()
         return res
 
     def clear_equip_override(self, cfg_id: int | str) -> dict[str, Any]:
@@ -1295,12 +1310,14 @@ class DashboardEngine:
         if not res.get("ok"):
             return res
         self.invalidate_caches()
+        self._record_sync_revision(pools=True, event={"kind": "pools", "label": "已恢复器材自动识别"})
         try:
             export_static_snapshot(self)
         except Exception:
             pass
         self._trigger_cloud_push_background()
         res["sync_status"] = self._compute_sync_status()
+        res["sync_meta"] = self.get_sync_meta()
         return res
 
     def visual_scan_equip(
@@ -1336,12 +1353,14 @@ class DashboardEngine:
         if not res.get("ok"):
             return res
         self.invalidate_caches()
+        self._record_sync_revision(pools=True, event={"kind": "pools", "label": "已识别并更新器材库"})
         try:
             export_static_snapshot(self)
         except Exception:
             pass
         self._trigger_cloud_push_background()
         res["sync_status"] = self._compute_sync_status()
+        res["sync_meta"] = self.get_sync_meta()
         return res
 
     def visual_scan_note(
@@ -1387,6 +1406,7 @@ class DashboardEngine:
         if not res.get("ok"):
             return res
         self.invalidate_caches()
+        self._record_sync_revision(pools=True, event={"kind": "pools", "label": "已识别并更新笔记池"})
         try:
             export_static_snapshot(self)
         except Exception:
@@ -1395,6 +1415,7 @@ class DashboardEngine:
         sync_status = self._compute_sync_status()
         res["sync_status"] = sync_status
         res["note_buckets"] = sync_status.get("note_buckets") or {}
+        res["sync_meta"] = self.get_sync_meta()
         return res
 
     # ── 连续后台只读跟拍会话（器材库 & 笔记全三池：点开始 -> 游戏里自然滑动 -> 自动亮绿完成） ──
@@ -1402,7 +1423,8 @@ class DashboardEngine:
     def _build_equip_live_snapshot(self, state_dict: dict[str, Any], *, include_sync: bool = False) -> dict[str, Any]:
         sess = state_dict.get("session")
         before_cfgs: set[int] = set(state_dict.get("before_cfgs") or set())
-        active = bool(state_dict.get("active"))
+        finalizing = bool(state_dict.get("finalizing"))
+        active = bool(state_dict.get("active")) or finalizing
         auto_stopped = bool(state_dict.get("auto_stopped"))
         last_error = str(state_dict.get("last_error") or "")
         started_at = float(state_dict.get("started_at") or 0.0)
@@ -1440,7 +1462,10 @@ class DashboardEngine:
         ssr_count = len(cards_out)
         commit_res = state_dict.get("commit_result") if isinstance(state_dict.get("commit_result"), dict) else None
 
-        if active:
+        if finalizing:
+            phase_state = "committing"
+            phase_hint = f"正在核销并保存 {ssr_count} 张 SSR 器材入库，请稍候…"
+        elif active:
             if last_error:
                 phase_state = "waiting"
                 phase_hint = last_error
@@ -1473,6 +1498,7 @@ class DashboardEngine:
         out: dict[str, Any] = {
             "ok": True,
             "active": active,
+            "finalizing": finalizing,
             "phase_state": phase_state,
             "phase_hint": phase_hint,
             "elapsed_sec": elapsed,
@@ -1492,6 +1518,7 @@ class DashboardEngine:
         }
         if include_sync:
             out["sync_status"] = self._compute_sync_status()
+            out["sync_meta"] = self.get_sync_meta()
         return out
 
     @staticmethod
@@ -1581,6 +1608,7 @@ class DashboardEngine:
                     session = equip_visual_scanner.EquipVisualScanSession(boundary_confirm_frames=2)
                     self._equip_live_scan.update({
                         "active": True,
+                        "finalizing": False,
                         "stop_event": stop_evt,
                         "session": session,
                         "lease_token": lease_token,
@@ -1673,17 +1701,26 @@ class DashboardEngine:
                 return self._build_equip_live_snapshot(st, include_sync=True)
             if st.get("finalized"):
                 return self._build_equip_live_snapshot(st, include_sync=True)
-            stop_evt = st.get("stop_event")
-            if stop_evt is not None:
-                stop_evt.set()
-            sess = st.get("session")
-            already_committed = bool(st.get("commit_result") and st["commit_result"].get("ok"))
-            st["finalized"] = True
-            st["active"] = False
-            st["finished_at"] = time.time()
-            if auto_stopped:
-                st["auto_stopped"] = True
-            lease_token = cur_token
+            if st.get("finalizing"):
+                other_t = st.get("thread")
+            else:
+                other_t = None
+                # 落盘期间保持 active=True + finalizing=True，避免前端轮询抢先拉取旧器材池
+                st["finalizing"] = True
+                if auto_stopped:
+                    st["auto_stopped"] = True
+                stop_evt = st.get("stop_event")
+                if stop_evt is not None:
+                    stop_evt.set()
+                sess = st.get("session")
+                already_committed = bool(st.get("commit_result") and st["commit_result"].get("ok"))
+                lease_token = cur_token
+
+        if other_t is not None:
+            if other_t.is_alive() and other_t is not threading.current_thread():
+                other_t.join(timeout=8.0)
+            with self._live_scan_lock:
+                return self._build_equip_live_snapshot(self._equip_live_scan, include_sync=True)
 
         try:
             commit_res = None
@@ -1692,11 +1729,9 @@ class DashboardEngine:
                     commit_res = sess.commit_to_pool()
                 except Exception as exc:
                     commit_res = {"ok": False, "error": str(exc)}
-                with self._live_scan_lock:
-                    if self._equip_live_scan.get("lease_token") == lease_token:
-                        self._equip_live_scan["commit_result"] = commit_res
                 if commit_res and commit_res.get("ok"):
                     self.invalidate_caches()
+                    self._record_sync_revision(pools=True, event={"kind": "pools", "label": "已完成器材库跟拍并刷新配装"})
                     try:
                         export_static_snapshot(self)
                     except Exception:
@@ -1704,15 +1739,31 @@ class DashboardEngine:
                     self._trigger_cloud_push_background()
 
             with self._live_scan_lock:
+                if self._equip_live_scan.get("lease_token") == lease_token:
+                    if commit_res is not None:
+                        self._equip_live_scan["commit_result"] = commit_res
+                    self._equip_live_scan["finalized"] = True
+                    self._equip_live_scan["finalizing"] = False
+                    self._equip_live_scan["active"] = False
+                    self._equip_live_scan["finished_at"] = time.time()
                 final_snap = self._build_equip_live_snapshot(self._equip_live_scan, include_sync=True)
             self._publish_hud_live_scan("equip", final_snap)
             return final_snap
+        except Exception:
+            with self._live_scan_lock:
+                if self._equip_live_scan.get("lease_token") == lease_token:
+                    self._equip_live_scan["finalized"] = True
+                    self._equip_live_scan["finalizing"] = False
+                    self._equip_live_scan["active"] = False
+                    self._equip_live_scan["finished_at"] = time.time()
+            raise
         finally:
             storage_io.release_live_scan_slot(lease_token)
 
     def get_equip_live_scan_status(self) -> dict[str, Any]:
         with self._live_scan_lock:
-            include_sync = not bool(self._equip_live_scan.get("active")) and bool(self._equip_live_scan.get("commit_result"))
+            is_active = bool(self._equip_live_scan.get("active")) or bool(self._equip_live_scan.get("finalizing"))
+            include_sync = (not is_active) and bool(self._equip_live_scan.get("commit_result"))
             return self._build_equip_live_snapshot(self._equip_live_scan, include_sync=include_sync)
 
     def stop_equip_live_scan(self, *, commit: bool = True) -> dict[str, Any]:
@@ -1723,7 +1774,7 @@ class DashboardEngine:
             if stop_evt is not None:
                 stop_evt.set()
         if t is not None and t.is_alive() and t is not threading.current_thread():
-            t.join(timeout=1.5)
+            t.join(timeout=5.0)
         return self._finalize_equip_live_scan(auto_stopped=False, commit=commit, expected_token=cur_token)
 
     def _build_note_live_snapshot(self, state_dict: dict[str, Any], *, include_sync: bool = False) -> dict[str, Any]:
@@ -1877,6 +1928,7 @@ class DashboardEngine:
             sync_status = self._compute_sync_status()
             out["sync_status"] = sync_status
             out["note_buckets"] = sync_status.get("note_buckets") or {}
+            out["sync_meta"] = self.get_sync_meta()
         return out
 
     def start_note_live_scan(
@@ -2070,7 +2122,7 @@ class DashboardEngine:
 
         if other_t is not None:
             if other_t.is_alive() and other_t is not threading.current_thread():
-                other_t.join(timeout=8.0)
+                other_t.join(timeout=15.0)
             with self._live_scan_lock:
                 return self._build_note_live_snapshot(self._note_live_scan, include_sync=True)
 
@@ -2087,6 +2139,7 @@ class DashboardEngine:
                     commit_res = {"ok": False, "error": str(exc)}
                 if commit_res and commit_res.get("ok"):
                     self.invalidate_caches()
+                    self._record_sync_revision(pools=True, event={"kind": "pools", "label": "已完成笔记跟拍并刷新配对"})
                     try:
                         export_static_snapshot(self)
                     except Exception:
@@ -2134,7 +2187,7 @@ class DashboardEngine:
             if stop_evt is not None:
                 stop_evt.set()
         if t is not None and t.is_alive() and t is not threading.current_thread():
-            t.join(timeout=8.0)
+            t.join(timeout=15.0)
         return self._finalize_note_live_scan(auto_stopped=False, commit=commit, expected_token=cur_token)
 
     def get_roster(self) -> dict[str, Any]:
@@ -2538,6 +2591,7 @@ class DashboardEngine:
                     commit_res = {"ok": False, "error": str(exc)}
                 if commit_res and commit_res.get("ok"):
                     self.invalidate_caches()
+                    self._record_sync_revision(pools=True, event={"kind": "pools", "label": "已完成注册球员库跟拍"})
                     try:
                         export_static_snapshot(self)
                     except Exception:
@@ -2702,6 +2756,7 @@ class DashboardEngine:
         res = cloud_sync.sync_now(docs_dir=d_dir)
         if res.get("ok"):
             self.invalidate_caches()
+            self._record_sync_revision(pools=True, event={"kind": "pools", "label": "已完成云端同步"})
             try:
                 export_static_snapshot(self)
             except Exception:
@@ -2709,6 +2764,7 @@ class DashboardEngine:
         out = dict(res)
         out["cloud_status"] = self.get_cloud_sync_status(docs_dir=d_dir)
         out["sync_status"] = self._compute_sync_status()
+        out["sync_meta"] = self.get_sync_meta()
         return out
 
     def get_overview(self) -> dict:
@@ -4909,6 +4965,9 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
             qs = urllib.parse.parse_qs(parsed.query)
 
             try:
+                if path == "/api/health":
+                    self._send_json({"ok": True})
+                    return
                 if path == "/api/overview":
                     self._send_json(engine.get_overview())
                     return
@@ -5130,31 +5189,9 @@ def start_background_server(
     """供桌面控制台内嵌拉起本地作战室服务，自动尝试空闲端口。"""
     engine = DashboardEngine()
     engine.set_game_dirs(docs_dir=docs_dir, log_dir=log_dir)
-    if (docs_dir and os.path.isdir(docs_dir)) or (log_dir and os.path.isdir(log_dir)):
-        try:
-            engine.sync_local_pools(docs_dir=docs_dir, log_dir=log_dir)
-        except Exception:
-            pass
-    try:
-        export_static_snapshot(engine)
-    except Exception:
-        pass
     live_monitor = LiveMonitor(engine)
     if log_dir:
         live_monitor.set_log_dir(log_dir)
-    threading.Thread(target=live_monitor.get_snapshot, daemon=True).start()
-    live_monitor.start_auto_sync_watcher()
-
-    # 后台静默增量同步完赛战绩与战报（含旧版 schema 归档自动重算自愈）
-    if (log_dir and os.path.isdir(log_dir)) or (docs_dir and os.path.isdir(docs_dir)):
-        def _auto_upgrade_stale_runs() -> None:
-            try:
-                if log_dir and os.path.isdir(log_dir):
-                    engine.sync_runs_incremental(docs_dir=docs_dir, log_dir=log_dir, async_snapshot=False)
-                engine.sync_battles_incremental(docs_dir=docs_dir, log_dir=log_dir)
-            except Exception:
-                pass
-        threading.Thread(target=_auto_upgrade_stale_runs, daemon=True).start()
 
     server = None
     actual_port = port
@@ -5170,6 +5207,29 @@ def start_background_server(
         actual_port = int(server.server_address[1])
 
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=live_monitor.get_snapshot, daemon=True).start()
+    live_monitor.start_auto_sync_watcher()
+
+    # 后台静默增量同步池子、完赛战绩与战报（不阻塞 HTTP 端口秒开）
+    has_log_dir = bool(log_dir and os.path.isdir(log_dir))
+    has_docs_dir = bool(docs_dir and os.path.isdir(docs_dir))
+    if has_log_dir or has_docs_dir:
+        def _auto_upgrade_stale_runs() -> None:
+            try:
+                if has_log_dir:
+                    # sync_runs_incremental 内部已串联 sync_local_pools 与 snapshot 刷新
+                    engine.sync_runs_incremental(docs_dir=docs_dir, log_dir=log_dir, async_snapshot=False)
+                else:
+                    engine.sync_local_pools(docs_dir=docs_dir, log_dir=log_dir)
+                    try:
+                        export_static_snapshot(engine)
+                    except Exception:
+                        pass
+                engine.sync_battles_incremental(docs_dir=docs_dir, log_dir=log_dir)
+            except Exception:
+                pass
+        threading.Thread(target=_auto_upgrade_stale_runs, daemon=True).start()
+
     return server, f"http://{host}:{actual_port}", engine, live_monitor
 
 
@@ -5186,39 +5246,49 @@ def main() -> None:
     try:
         d_dir, l_dir = platform_compat.resolve_game_dirs(interactive_on_missing=False)
         engine.set_game_dirs(docs_dir=d_dir, log_dir=l_dir)
-        if (d_dir and os.path.isdir(d_dir)) or (l_dir and os.path.isdir(l_dir)):
-            engine.sync_local_pools(docs_dir=d_dir, log_dir=l_dir)
     except Exception:
         pass
-    snap_path = export_static_snapshot(engine)
+
+    has_log_dir = bool(l_dir and os.path.isdir(l_dir))
+    has_docs_dir = bool(d_dir and os.path.isdir(d_dir))
 
     if args.export_static:
-        print(f"✅ 已导出离线快照：{snap_path}")
+        if has_docs_dir or has_log_dir:
+            try:
+                engine.sync_local_pools(docs_dir=d_dir, log_dir=l_dir)
+            except Exception:
+                pass
+        snap_path = export_static_snapshot(engine)
+        print(f"✅ 已导出离线快照：{snap_path}", flush=True)
         return
 
     live_monitor = LiveMonitor(engine)
     if l_dir:
         live_monitor.set_log_dir(l_dir)
-    # 后台预热实时日志 tailer 并启动零空转事件驱动自动同步守望
-    threading.Thread(target=live_monitor.get_snapshot, daemon=True).start()
-    live_monitor.start_auto_sync_watcher()
-
-    # 后台静默做一次启动增量同步（确保刚启动时新完赛育成与战报均已就绪）
-    if (l_dir and os.path.isdir(l_dir)) or (d_dir and os.path.isdir(d_dir)):
-        def _startup_sync() -> None:
-            try:
-                if l_dir and os.path.isdir(l_dir):
-                    engine.sync_runs_incremental(docs_dir=d_dir, log_dir=l_dir, async_snapshot=True)
-                engine.sync_battles_incremental(docs_dir=d_dir, log_dir=l_dir)
-            except Exception:
-                pass
-        threading.Thread(target=_startup_sync, daemon=True).start()
 
     server = ThreadingHTTPServer((args.host, args.port), make_handler(engine, live_monitor))
     url = f"http://{args.host}:{args.port}"
-    print(f"🏀 LQSNCoach 私人作战室已启动：{url}")
-    print(f"   离线快照已同步：{snap_path}")
-    print("   已开启育成/战斗完赛自动增量同步（事件驱动，按 Ctrl+C 停止服务）。")
+    print(f"🏀 LQSNCoach 私人作战室已启动：{url}", flush=True)
+    print("   已开启育成/战斗完赛自动增量同步（事件驱动，按 Ctrl+C 停止服务）。", flush=True)
+
+    # 端口就绪后再后台预热实时日志 tailer、事件驱动守望与启动增量同步（避免大日志阻塞端口绑定）
+    threading.Thread(target=live_monitor.get_snapshot, daemon=True).start()
+    live_monitor.start_auto_sync_watcher()
+
+    def _startup_sync() -> None:
+        try:
+            if has_log_dir:
+                engine.sync_runs_incremental(docs_dir=d_dir, log_dir=l_dir, async_snapshot=True)
+                engine.sync_battles_incremental(docs_dir=d_dir, log_dir=l_dir)
+            elif has_docs_dir:
+                engine.sync_local_pools(docs_dir=d_dir, log_dir=l_dir)
+                engine.sync_battles_incremental(docs_dir=d_dir, log_dir=l_dir)
+                export_static_snapshot(engine)
+            else:
+                export_static_snapshot(engine)
+        except Exception:
+            pass
+    threading.Thread(target=_startup_sync, daemon=True).start()
 
     if args.open:
         threading.Timer(0.4, lambda: webbrowser.open(url)).start()

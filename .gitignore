@@ -27,6 +27,7 @@ data/roster_pool.json
 data/account_snapshot.json
 data/daily_queue.json
 data/daily_status.json
+data/learned_skills_staging.json
 dashboard/data/
 worker/.wrangler/
 *.log

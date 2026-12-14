@@ -121,8 +121,11 @@ from screen_capture import query_game_window_display_and_xid, query_game_window_
 from skill_advisor import (
     evaluate_skill_choices,
     get_char_role_tags,
+    has_experimental_skill_learner,
     has_unknown_skills,
     learn_unknown_skills_from_window_async,
+    register_staging_skill_provider,
+    register_unknown_skill_learner,
 )
 from win_floating_hud import WindowsFloatingHUD
 
@@ -2973,6 +2976,37 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
         atexit.register(_cleanup_pid_file)
 
     hud_cfg = load_hud_config()
+    _exp_skill_ocr_loaded = False
+
+    def _sync_experimental_skill_ocr_learner(cfg_obj: dict) -> None:
+        nonlocal _exp_skill_ocr_loaded
+        env_raw = str(os.environ.get("LQSN_EXPERIMENTAL_SKILL_OCR_LEARN") or "").strip().lower()
+        want_enable = bool((cfg_obj or {}).get("experimental_skill_ocr_learn", False)) or (
+            env_raw in ("1", "true", "yes", "on")
+        )
+        plugin_path = os.path.join(BASE_DIR, "src", "experimental", "skill_ocr_learner.py")
+        if want_enable and os.path.isfile(plugin_path):
+            if not _exp_skill_ocr_loaded:
+                try:
+                    ns: dict = {"__file__": plugin_path, "__name__": "_lqsn_exp_skill_ocr_learner"}
+                    with open(plugin_path, "r", encoding="utf-8") as _pf:
+                        exec(compile(_pf.read(), plugin_path, "exec"), ns)
+                    installer = ns.get("install_experimental_skill_ocr_learner")
+                    if callable(installer) and installer():
+                        _exp_skill_ocr_loaded = True
+                        print(
+                            "🧪 [实验隔离] 已启用选技纯本地 OCR 自学习"
+                            "（仅写 data/learned_skills_staging.json，不修改 skill_catalog.json，不进正式版）"
+                        )
+                except Exception as _exp_err:
+                    print(f"⚠️ [实验隔离] 加载选技本地 OCR 自学习失败（已安全降级关闭）: {_exp_err}")
+        elif _exp_skill_ocr_loaded:
+            register_staging_skill_provider(None)
+            register_unknown_skill_learner(None)
+            _exp_skill_ocr_loaded = False
+            print("🧪 [实验隔离] 已卸载选技纯本地 OCR 自学习")
+
+    _sync_experimental_skill_ocr_learner(hud_cfg)
     if strategy_name is None or not str(strategy_name).strip():
         strategy_name = normalize_strategy_name(hud_cfg.get("strategy_name"))
     else:
@@ -3154,7 +3188,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
         if hud and hasattr(hud, "render_skill_choice"):
             hud.render_skill_choice(state, evals)
 
-        if has_unknown_skills(sk_list):
+        if has_experimental_skill_learner() and has_unknown_skills(sk_list):
             disp, wid = query_game_window_display_and_xid()
             if wid:
                 def _on_skill_learned(_learned_map):
@@ -3169,7 +3203,13 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                             note_pool=note_pool,
                             skill_mode=_normalize_skill_mode(hud_cfg.get("skill_mode")),
                         )
-                        print("✨ [技能视觉自学习] 新技能已识别入库，实时热刷新三选一角标：")
+                        print("🧪 [实验隔离·本地OCR] 新技能已写入暂存库 data/learned_skills_staging.json，热刷新三选一角标：")
+                        for sid_k, info_v in sorted((_learned_map or {}).items()):
+                            print(
+                                f"  + #{sid_k} 【{info_v.get('name', '?')}】"
+                                f"({info_v.get('rarity', '?')}/{info_v.get('detail_level', 'short')}) "
+                                f"roles={info_v.get('preferred_roles', [])} desc={info_v.get('desc', '')}"
+                            )
                         for nit in new_evals:
                             print(
                                 f"  槽位#{nit['slot_idx']+1} {nit['badge_text']} 👉 【{nit['skill_name']}】 — {nit['reason']}"
@@ -3218,6 +3258,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
     def recompute_current_scene_for_config(new_cfg: dict):
         nonlocal hud_cfg, hud_cfg_mtime, strategy, strategy_name
         hud_cfg = new_cfg
+        _sync_experimental_skill_ocr_learner(hud_cfg)
         want_strat = normalize_strategy_name(hud_cfg.get("strategy_name"))
         if want_strat != strategy_name:
             try:

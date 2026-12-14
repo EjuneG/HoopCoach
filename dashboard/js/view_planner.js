@@ -81,9 +81,10 @@ function syncGapActiveHighlight() {
   });
 }
 
-export function initBoxControls() {
+export function initBoxControls(opts = {}) {
   const box = state.box;
   if (!box) return;
+  const forceReloadPlanner = Boolean(opts && opts.forceReloadPlanner);
   const chars = (box.characters || []).slice().sort((a, b) => Number(b.owned) - Number(a.owned) || b.best_rank - a.best_rank);
   syncPlannerCharFromLive(state.liveLast, false);
   if (!chars.some((c) => Number(c.id) === Number(state.plannerCharId)) && chars.length) {
@@ -91,7 +92,9 @@ export function initBoxControls() {
   }
   hooks.renderBoxSubTab?.();
   if (state.view === "box") {
-    ensurePlannerReady(false);
+    ensurePlannerReady(forceReloadPlanner);
+  } else if (forceReloadPlanner) {
+    state.plannerData = null;
   }
 }
 

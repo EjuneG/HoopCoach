@@ -259,12 +259,134 @@ class TestLiveScanCoordinatorAndConcurrency(unittest.TestCase):
             self.assertFalse(ok_other)
             self.assertEqual(holder["owner"], "dashboard")
 
+            # commit_to_pool 仍在执行期间，状态查询必须保持 active=True & finalizing=True 防止前端抢跑拉旧池
+            mid_status = eng.get_equip_live_scan_status()
+            self.assertTrue(mid_status.get("active"))
+            self.assertTrue(mid_status.get("finalizing"))
+            self.assertEqual(mid_status.get("phase_state"), "committing")
+
+            prev_pools_rev = eng.get_sync_meta()["pools_rev"]
             release_commit.set()
             st_thread.join(timeout=5.0)
             self.assertTrue(stop_done.is_set())
             self.assertEqual(commit_calls, 1)
             self.assertTrue(stop_result.get("committed"))
+            self.assertFalse(stop_result.get("active"))
+            self.assertFalse(stop_result.get("finalizing"))
+            self.assertGreater(stop_result.get("sync_meta", {}).get("pools_rev", 0), prev_pools_rev)
             self.assertIsNone(storage_io.get_active_live_scan_slot())
+
+    def test_note_live_scan_finalize_bumps_pools_rev_and_guards_finalizing_state(self):
+        eng = ds.DashboardEngine()
+        commit_entered = threading.Event()
+        release_commit = threading.Event()
+        commit_calls = 0
+
+        class _FakeBucket:
+            def __init__(self, cards: dict) -> None:
+                self.cards = cards
+                self.committed = False
+
+        class _SlowCommitNoteSession:
+            def __init__(self, *_args, **_kwargs) -> None:
+                self.active_view = "formation_train_note_select_view"
+                self.min_rank = 7
+                self.detail_updates = []
+                self.buckets = {
+                    "own": _FakeBucket({}),
+                    "friend": _FakeBucket({"k1": {"actor_id": 1010, "actor_name": "早濑", "rank": 7, "score": 699, "friend": "测试好友"}}),
+                    "guild": _FakeBucket({}),
+                }
+
+            def feed_image(self, _img, **_kwargs):
+                return {"valid": True, "changed": False}
+
+            def is_bucket_authoritative(self, _bucket: str) -> bool:
+                return False
+
+            def status_snapshot(self):
+                return {
+                    "active_view": self.active_view,
+                    "active_tab": "friend",
+                    "frames_processed": 3,
+                    "counts": {"own": 0, "friend": 1, "guild": 0},
+                    "tier_counts": {"rainbow": 1, "red": 0, "gold": 0, "other": 0},
+                    "rainbow_count": 1,
+                    "red_count": 0,
+                    "gold_count": 0,
+                    "detail_updates_count": 0,
+                    "three_lights": {},
+                }
+
+            def snapshot_bucket_cards(self, bname: str):
+                return list(self.buckets[bname].cards.values())
+
+            def commit_to_pool(self, **_kwargs):
+                nonlocal commit_calls
+                commit_calls += 1
+                commit_entered.set()
+                release_commit.wait(timeout=5.0)
+                return {"ok": True, "buckets": {"friend": {"ok": True, "added": 1}}}
+
+            def close(self) -> None:
+                pass
+
+        with mock.patch.object(nvs, "NoteVisualScanSession", _SlowCommitNoteSession), mock.patch.object(
+            screen_capture, "capture_game_frame", return_value=None
+        ), mock.patch.object(eng, "_publish_hud_live_scan", return_value=None), mock.patch.object(
+            ds, "export_static_snapshot", return_value=None
+        ), mock.patch.object(eng, "_trigger_cloud_push_background", return_value=None):
+            prev_pools_rev = eng.get_sync_meta()["pools_rev"]
+            r_start = eng.start_note_live_scan(interval_sec=0.1, min_rank=7)
+            self.assertTrue(r_start.get("ok"))
+
+            stop_done = threading.Event()
+            stop_result: dict = {}
+
+            def _stopper() -> None:
+                res = eng.stop_note_live_scan(commit=True)
+                stop_result.update(res)
+                stop_done.set()
+
+            st_thread = threading.Thread(target=_stopper)
+            st_thread.start()
+            self.assertTrue(commit_entered.wait(timeout=5.0))
+
+            # 异步 OCR/落盘收尾期间状态必须保持 active=True & finalizing=True
+            mid_status = eng.get_note_live_scan_status()
+            self.assertTrue(mid_status.get("active"))
+            self.assertTrue(mid_status.get("finalizing"))
+            self.assertEqual(mid_status.get("phase_state"), "committing")
+
+            release_commit.set()
+            st_thread.join(timeout=5.0)
+            self.assertTrue(stop_done.is_set())
+            self.assertEqual(commit_calls, 1)
+            self.assertTrue(stop_result.get("committed"))
+            self.assertFalse(stop_result.get("active"))
+            self.assertFalse(stop_result.get("finalizing"))
+            self.assertGreater(stop_result.get("sync_meta", {}).get("pools_rev", 0), prev_pools_rev)
+            self.assertIsNone(storage_io.get_active_live_scan_slot())
+
+    def test_dashboard_frontend_note_scan_refreshes_planner_contract(self):
+        with open(os.path.join(ROOT_DIR, "dashboard", "js", "api.js"), "r", encoding="utf-8") as f:
+            api_src = f.read()
+        with open(os.path.join(ROOT_DIR, "dashboard", "js", "view_planner.js"), "r", encoding="utf-8") as f:
+            planner_src = f.read()
+        with open(os.path.join(ROOT_DIR, "dashboard", "js", "view_box.js"), "r", encoding="utf-8") as f:
+            box_src = f.read()
+
+        # loadCoreData 需自动感知 box 池变化并支持显式 refreshPlanner 强刷配对器
+        self.assertIn("_computeBoxPoolFingerprint", api_src)
+        self.assertIn("forceReloadPlanner: shouldRefreshPlanner", api_src)
+        self.assertIn("ensurePlannerReady(forceReloadPlanner)", planner_src)
+
+        # 跟拍收尾须检查 finalizing 避免抢跑读旧缓存，并具备请求序号防晚到轮询覆盖
+        self.assertIn("_noteLivePollSeq", box_src)
+        self.assertIn("Boolean(data && data.ok && (data.active || data.finalizing))", box_src)
+        self.assertIn("Boolean(data.active || data.finalizing)", box_src)
+        # 所有笔记/器材变更入口统一通过 loadCoreData({ refreshPlanner: true }) 刷新上方开局配对器
+        self.assertGreaterEqual(box_src.count("loadCoreData({ refreshPlanner: true"), 10)
 
     def test_win_launcher_on_close_cleans_sessions_tailer_and_threads(self):
         app = object.__new__(win_launcher.LQSNCoachDesktopApp)
