@@ -325,6 +325,7 @@ class HUDControllerBase:
         self._last_story_adv: Optional[dict] = None
         self._last_skill_evals: Optional[list] = None
         self._last_note_adv: Optional[dict] = None
+        self._last_pregame_card: Optional[dict] = None
         self._last_note_scan_badge: str = ""
         self._last_note_scan_status: str = ""
 
@@ -443,10 +444,9 @@ class HUDControllerBase:
         return True
 
     def _build_note_selection_header(self, cname: str, pos: str, scan_badge: str) -> str:
+        pos_part = f" <span foreground='#526585' size='small'>{pos}</span>" if pos else ""
         return (
-            f"<span weight='bold' foreground='#1B5BFF'>★ 选人配装</span>  "
-            f"<span foreground='#101B33' weight='bold'>{cname}</span>"
-            f"<span foreground='#435370'>({pos})</span>"
+            f"<span foreground='#101B33' weight='bold'>{cname}</span>{pos_part}"
         )
 
     def _finish_rendered_scene(
@@ -1460,6 +1460,8 @@ class HUDControllerBase:
         self._update_header(hdr)
         note_fn = self._resolve_cb(self.format_note_markup, "format_character_note_advice_hud_markup_fn")
         markup = note_fn(adv, scan_status_line=scan_status_line) if callable(note_fn) else ""
+        pregame_card = adv.get("pregame_card")
+        self._last_pregame_card = dict(pregame_card) if isinstance(pregame_card, dict) else None
         equip_items = adv.get("equip_icon_items") or []
         if equip_items and getattr(self, "_append_equip_summary_to_note_markup", False):
             eq_names = " · ".join(
@@ -1474,12 +1476,12 @@ class HUDControllerBase:
         if top_b:
             mini = (
                 f"<span foreground='#1B5BFF' weight='bold'>★{cname}</span>  "
-                f"<span foreground='#E03A12' weight='bold'>借:{html.escape(top_b['note1']['actor_name'])}+{html.escape(top_b['note2']['actor_name'])}({top_b['total_compat']}分·{html.escape(top_b['rank_name'])})</span>"
+                f"<span foreground='#E03A12' weight='bold'>借:{html.escape(top_b['note1']['actor_name'])}+{html.escape(top_b['note2']['actor_name'])}({top_b['total_compat']}·{html.escape(top_b['rank_name'])})</span>"
             )
         elif top_o:
             mini = (
                 f"<span foreground='#1B5BFF' weight='bold'>★{cname}</span>  "
-                f"<span foreground='#1B5BFF' weight='bold'>自:{html.escape(top_o['note1']['actor_name'])}+{html.escape(top_o['note2']['actor_name'])}({top_o['total_compat']}分·{html.escape(top_o['rank_name'])})</span>"
+                f"<span foreground='#1B5BFF' weight='bold'>自:{html.escape(top_o['note1']['actor_name'])}+{html.escape(top_o['note2']['actor_name'])}({top_o['total_compat']}·{html.escape(top_o['rank_name'])})</span>"
             )
         else:
             mini = f"<span foreground='#1B5BFF' weight='bold'>★{cname} 配装推荐</span>"

@@ -43,6 +43,7 @@ try:
         Win32BadgePool,
         Win32LayeredBadgeWindow,
         load_q_avatar_rgba,
+        render_pregame_card_rgba,
         render_trough_pill_rgba,
     )
 except ImportError:  # pragma: no cover
@@ -62,6 +63,7 @@ except ImportError:  # pragma: no cover
         Win32BadgePool,
         Win32LayeredBadgeWindow,
         load_q_avatar_rgba,
+        render_pregame_card_rgba,
         render_trough_pill_rgba,
     )
 
@@ -283,7 +285,6 @@ class WindowsFloatingHUD(HUDControllerBase):
         self.drag_start_win = (0, 0)
         self.last_game_rect = None
         self.on_auto_scan_cb = None
-        self.on_focus_changed_cb = None
 
         self._prewarm_job = None
         self._prev_win32_btn1 = False
@@ -352,21 +353,23 @@ class WindowsFloatingHUD(HUDControllerBase):
         self.header_text.bind("<B1-Motion>", self._on_header_motion)
         self.header_text.bind("<ButtonPress-3>", self._on_header_right_click)
 
+        # 仅在开启偏科引导时显示炽橙纯状态胶囊（关闭时隐藏，操作统一收口至桌面工具台）
         self._focus_pill_lbl = tk.Label(
             self._card_header_row,
-            text="◆ 投",
-            bg="#FFFFFF",
-            fg=_WIN_TEXT_MUTED,
+            text="",
+            bg=_WIN_ORANGE,
+            fg="#FFFFFF",
             font=(_WIN_FONT_FAMILY, 8, "bold"),
             padx=7,
             pady=2,
-            highlightbackground="#7E90B0",
+            highlightbackground=_WIN_BORDER_INK,
             highlightthickness=1,
             cursor="hand2",
         )
-        self._focus_pill_lbl.pack(side="right", padx=(4, 8), pady=3)
-        self._focus_pill_lbl.bind("<ButtonPress-1>", self._on_focus_pill_click)
-        self._focus_pill_lbl.bind("<ButtonPress-3>", self._on_focus_pill_right_click)
+        self._focus_pill_lbl.bind("<ButtonPress-1>", self._on_header_press)
+        self._focus_pill_lbl.bind("<ButtonRelease-1>", self._on_header_release)
+        self._focus_pill_lbl.bind("<B1-Motion>", self._on_header_motion)
+        self._focus_pill_lbl.bind("<ButtonPress-3>", self._on_header_right_click)
 
         # 底部 3px 蓄力进度与状态动效光条（空闲时与底色一致无缝隐身）
         self._hold_bar_canvas = tk.Canvas(
@@ -593,6 +596,73 @@ class WindowsFloatingHUD(HUDControllerBase):
     def _is_native_slot_mode(self) -> bool:
         return bool(self.diegetic_mode and self._active_view_mode != "initactor")
 
+    def _uses_pregame_card_visual(self) -> bool:
+        return bool(
+            self._active_view_mode == "initactor"
+            and self.pil_available
+            and isinstance(getattr(self, "_last_pregame_card", None), dict)
+        )
+
+    def _build_pregame_collapsed_trough(self) -> str:
+        card = getattr(self, "_last_pregame_card", None) or {}
+        cname = str(card.get("char_name") or "选人")
+        rows = card.get("rows") or []
+        if rows:
+            r0 = rows[0]
+            btxt = str(r0.get("badge_text") or "")
+            lnm = str(r0.get("left_name") or "")
+            rnm = str(r0.get("right_name") or "")
+            pair = f"{lnm}+{rnm}" if (lnm and rnm) else (lnm or rnm)
+            return f"选人配装｜{cname} · {pair} ({btxt}) · 右键展开"
+        return f"选人配装｜{cname} · 右键展开"
+
+    def _render_pregame_card_visual(self, drag_status: str = "") -> bool:
+        lbl = getattr(self, "_slot_pill_lbl", None)
+        card = getattr(self, "_last_pregame_card", None)
+        if lbl is None or not self.pil_available or not isinstance(card, dict):
+            return False
+        try:
+            gh = self.last_game_rect[3] if self.last_game_rect else 1080
+            is_on, _s1, full_2 = self._get_focus_pill_state()
+            focus_badge = f"◆ {full_2}" if is_on else ""
+            if self.collapsed:
+                if drag_status == "snapped":
+                    trough_s = "已居中｜拖动调位 · 松手自动保存"
+                elif drag_status == "dragging":
+                    trough_s = "拖动中｜移至理想位置 · 松手保存"
+                else:
+                    trough_s = self._build_pregame_collapsed_trough()
+                img = render_trough_pill_rgba(
+                    trough_s,
+                    dpi_scale=1.0,
+                    gh=gh,
+                    is_bottom=False,
+                    focus_badge=focus_badge,
+                    char_id=card.get("char_id") or getattr(self, "_active_char_id", None),
+                    show_avatar=True,
+                )
+            else:
+                img = render_pregame_card_rgba(
+                    card,
+                    dpi_scale=1.0,
+                    gh=gh,
+                    focus_badge=focus_badge,
+                    drag_status=drag_status,
+                )
+            if IS_WINDOWS:
+                photo = _pil_rgba_to_tk_photo(img, transparent_key_hex=_WIN_PILL_KEY)
+                bg_c = _WIN_PILL_KEY
+            else:
+                photo = _pil_rgba_to_tk_photo(img, bg_hex=_WIN_PAPER_BG)
+                bg_c = _WIN_PAPER_BG
+            if photo is None:
+                return False
+            self._slot_pill_photo = photo
+            lbl.configure(image=photo, bg=bg_c)
+            return True
+        except Exception:
+            return False
+
     def set_diegetic_mode(self, enabled: bool) -> bool:
         """一键热切「✨ 原生贴身角标 / 📋 紧凑浮窗」；若缺少 Pillow 自动降级返回 False。"""
         want = bool(enabled)
@@ -802,7 +872,13 @@ class WindowsFloatingHUD(HUDControllerBase):
                 if self.root.state() != "withdrawn":
                     self.root.withdraw()
 
-            if show_header and show_body and not self.collapsed and not self._is_native_slot_mode():
+            if (
+                show_header
+                and show_body
+                and not self.collapsed
+                and not self._is_native_slot_mode()
+                and not getattr(self, "_using_pill_visual", False)
+            ):
                 if self.body_win.state() == "withdrawn":
                     self.body_win.deiconify()
                     self._body_hwnd = win32_apply_overlay_styles(self.body_win, click_through=True)
@@ -817,7 +893,7 @@ class WindowsFloatingHUD(HUDControllerBase):
             storage_io.log_throttled_error("win_floating_hud.set_windows_visible", exc)
 
     def _sync_body_geometry(self, hx: int, hy: int):
-        if self._is_native_slot_mode():
+        if self._is_native_slot_mode() or getattr(self, "_using_pill_visual", False):
             return
         try:
             self.root.update_idletasks()
@@ -888,7 +964,7 @@ class WindowsFloatingHUD(HUDControllerBase):
         if lbl is None:
             return
         try:
-            is_on, short_1, full_2 = self._get_focus_pill_state()
+            is_on, _short_1, full_2 = self._get_focus_pill_state()
             if is_on:
                 lbl.configure(
                     text=f"◆ {full_2}",
@@ -897,53 +973,13 @@ class WindowsFloatingHUD(HUDControllerBase):
                     highlightbackground=_WIN_BORDER_INK,
                     highlightthickness=1,
                 )
+                if not lbl.winfo_ismapped():
+                    lbl.pack(side="right", padx=(4, 8), pady=3)
             else:
-                lbl.configure(
-                    text=f"◆ {short_1}",
-                    bg="#FFFFFF",
-                    fg=_WIN_TEXT_MUTED,
-                    highlightbackground="#7E90B0",
-                    highlightthickness=1,
-                )
+                if lbl.winfo_ismapped():
+                    lbl.pack_forget()
         except Exception:
             pass
-
-    def _toggle_focus_from_pill(self, cycle: bool = False) -> None:
-        cb = getattr(self, "on_focus_changed_cb", None)
-        cfg = dict(getattr(self, "hud_config", None) or {})
-        raw_fc = cfg.get("focus") if isinstance(cfg.get("focus"), dict) else {}
-        cur_st = raw_fc.get("stat")
-        last_st = raw_fc.get("last_stat") or 101
-        bonus = float(raw_fc.get("bonus") or 1.25)
-        if cycle:
-            if cur_st is None:
-                new_st = last_st
-            elif int(cur_st) >= 106:
-                new_st = None
-            else:
-                new_st = int(cur_st) + 1
-            if new_st is not None:
-                last_st = new_st
-        else:
-            new_st = None if cur_st is not None else last_st
-        cfg["focus"] = {"stat": new_st, "last_stat": last_st, "bonus": bonus}
-        self.hud_config = cfg
-        self._refresh_focus_pill_widget()
-        if callable(cb):
-            try:
-                cb(cfg)
-                return
-            except Exception as exc:
-                storage_io.log_throttled_error("win_floating_hud.on_focus_changed", exc)
-        self.set_hud_config(cfg, state=getattr(self, "_last_state", None))
-
-    def _on_focus_pill_click(self, _event=None):
-        self._toggle_focus_from_pill(cycle=False)
-        return "break"
-
-    def _on_focus_pill_right_click(self, _event=None):
-        self._toggle_focus_from_pill(cycle=True)
-        return "break"
 
     def _refresh_header_avatar_widget(self) -> None:
         lbl = getattr(self, "_header_avatar_lbl", None)
@@ -1175,10 +1211,10 @@ class WindowsFloatingHUD(HUDControllerBase):
                 pass
 
     def _normal_border_and_bar_colors(self) -> tuple[str, str]:
+        if getattr(self, "_using_pill_visual", False):
+            bg_k = _WIN_PILL_KEY if IS_WINDOWS else _WIN_PAPER_BG
+            return (bg_k, bg_k)
         if self._is_native_slot_mode():
-            if getattr(self, "_using_pill_visual", False):
-                bg_k = _WIN_PILL_KEY if IS_WINDOWS else _WIN_PAPER_BG
-                return (bg_k, bg_k)
             return (_WIN_BORDER_INK, _WIN_PAPER_BG)
         return (_WIN_BORDER_INK, _WIN_HEADER_BG)
 
@@ -1216,6 +1252,9 @@ class WindowsFloatingHUD(HUDControllerBase):
 
     def _render_drag_status_header(self, snapped: bool) -> None:
         try:
+            if self._uses_pregame_card_visual() and getattr(self, "_using_pill_visual", False):
+                if self._render_pregame_card_visual(drag_status="snapped" if snapped else "dragging"):
+                    return
             if self._is_native_slot_mode():
                 if getattr(self, "_using_pill_visual", False):
                     trough_s = (
@@ -1299,10 +1338,14 @@ class WindowsFloatingHUD(HUDControllerBase):
             if self._drag_visual_mode != "saved_flash":
                 self._drag_visual_mode = "saved_flash"
                 try:
-                    self.root.configure(bg="#22c55e")
-                    self.root.attributes("-alpha", 0.94)
+                    if not getattr(self, "_using_pill_visual", False):
+                        self.root.configure(bg="#22c55e")
+                    self.root.attributes("-alpha", 0.96 if getattr(self, "_using_pill_visual", False) else 0.94)
                     self.body_win.attributes("-alpha", 0.90)
                     self.header_text.configure(cursor="hand2")
+                    pill_lbl = getattr(self, "_slot_pill_lbl", None)
+                    if pill_lbl is not None:
+                        pill_lbl.configure(cursor="hand2")
                 except Exception:
                     pass
             self._draw_hold_bar(float(vs["flash_alpha"]), "#22c55e")
@@ -1399,6 +1442,9 @@ class WindowsFloatingHUD(HUDControllerBase):
 
     def _restore_header_after_drag(self) -> None:
         try:
+            if self._uses_pregame_card_visual() and getattr(self, "_using_pill_visual", False):
+                if self._render_pregame_card_visual(drag_status=""):
+                    return
             if self._is_native_slot_mode():
                 raw_t = self.trough_markup or "HoopCoach｜实时参谋就绪"
                 if getattr(self, "_using_pill_visual", False) and self._render_native_slot_pill(raw_t):
@@ -1485,8 +1531,8 @@ class WindowsFloatingHUD(HUDControllerBase):
         return "break"
 
     def _on_header_right_click(self, event):
-        # 切换「贴身角标 / 紧凑浮窗」风格收归控制台；浮窗右键仅在紧凑模式下折叠/展开正文，杜绝误触切风格
-        if not self._is_native_slot_mode() and self._active_view_mode != "initactor":
+        # 切换「贴身角标 / 紧凑浮窗」风格收归控制台；浮窗右键用于选人配装卡/紧凑卡折叠成单行胶囊与展开
+        if not self._is_native_slot_mode():
             self.collapsed = not self.collapsed
             self._apply_current_markup()
         return "break"
@@ -1705,6 +1751,24 @@ class WindowsFloatingHUD(HUDControllerBase):
                 self._render_pango_to_text_widget(self.header_text, slot_mk, is_header=True)
                 self._refresh_header_avatar_widget()
                 self._refresh_focus_pill_widget()
+            self._set_windows_visible(self._is_shown, False)
+        elif self._uses_pregame_card_visual() and pill_lbl is not None and self._render_pregame_card_visual():
+            # 选人配装卡（2× 超采样抗锯齿漫画贴纸风，与训练顶栏胶囊 100% 同源，右键可折成单行胶囊）
+            self._using_pill_visual = True
+            self._set_root_transparent_key(True)
+            bg_k = _WIN_PILL_KEY if IS_WINDOWS else _WIN_PAPER_BG
+            self.root.configure(bg=bg_k)
+            self.root.attributes("-alpha", 0.99)
+            if ribbon is not None:
+                ribbon.pack_forget()
+            self.header_inner.configure(bg=bg_k)
+            self.header_inner.pack_configure(padx=0, pady=0)
+            if card_row is not None:
+                card_row.pack_forget()
+            if not pill_lbl.winfo_ismapped():
+                pill_lbl.pack(side="top")
+            if getattr(self, "_drag_visual_mode", "idle") == "idle":
+                self._draw_hold_bar(0.0, bg_k, track_color=bg_k)
             self._set_windows_visible(self._is_shown, False)
         else:
             self._using_pill_visual = False

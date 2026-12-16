@@ -4896,12 +4896,6 @@ class LQSNCoachDesktopApp:
             except Exception:
                 pass
         self._trigger_cloud_push_async(reason="rainbow_auto_capture")
-        if msg:
-            try:
-                self.root.after(0, lambda m=msg: self.var_scan_status.set(m))
-                self.root.after(0, lambda m=msg: self.var_live_preview.set(m))
-            except Exception:
-                pass
 
     def _get_gacha_chain_auto_capture(self):
         ctrl = getattr(self, "_gacha_chain_auto_capture", None)
@@ -5022,6 +5016,7 @@ class LQSNCoachDesktopApp:
                         "education_end_reward_view",
                         "education_auto_end_reward_view",
                         "edu_end_note_breakdown_view",
+                        "train_note_main_view_v2",
                         "lobby_main_view",
                     )
                 )
@@ -5044,13 +5039,6 @@ class LQSNCoachDesktopApp:
         if self._dashboard_engine is not None:
             try:
                 self._dashboard_engine.invalidate_caches()
-            except Exception:
-                pass
-        msg = str(info.get("message") or "").strip()
-        if msg:
-            try:
-                self.root.after(0, lambda m=msg: self.var_scan_status.set(m))
-                self.root.after(0, lambda m=msg: self.var_live_preview.set(m))
             except Exception:
                 pass
 

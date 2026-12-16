@@ -3006,11 +3006,9 @@ class TestRainbowNoteAutoCapture(unittest.TestCase):
                 self.assertEqual(len(toasts), 1)
                 self.assertIn("澪奈 545", toasts[0]["payload"]["message"])
 
-            # 验证 HUD 轻播报胶囊规格
+            # 被动出彩自动入库属于后台静默同步，游戏内 HUD 不渲染悬浮胶囊
             specs = hud_badges.build_live_scan_badge_specs(toasts[0]["payload"])
-            self.assertEqual(len(specs), 1)
-            self.assertEqual(specs[0]["left"], "出彩入库")
-            self.assertIn("澪奈 545", specs[0]["right"])
+            self.assertEqual(specs, [])
 
             # 4) 紧随点开详情原地补全专属契合
             det_acts = ctrl.handle_events([{"kind": "view_open", "name": "train_note_detail_view"}])
@@ -3028,7 +3026,22 @@ class TestRainbowNoteAutoCapture(unittest.TestCase):
                 self.assertTrue(r_det["detail_applied"])
             self.assertEqual(len(toasts), 2)
             det_specs = hud_badges.build_live_scan_badge_specs(toasts[1]["payload"])
-            self.assertEqual(det_specs[0]["left"], "词条补全")
+            self.assertEqual(det_specs, [])
+
+            # 未传自定义 publish_hud_fn 时，默认完全静默，不向游戏内 HUD 状态文件发布提示
+            with mock.patch.object(hud_badges, "publish_live_scan_hud_state") as mock_pub:
+                silent_ctrl = nvs.RainbowNoteAutoCaptureController(
+                    owner="test_silent_default",
+                    min_confirm_frames=2,
+                    pool_file=pool_file,
+                    enable_threads=False,
+                )
+                msg_silent = silent_ctrl._publish_toast(
+                    [{"actor_id": 1001, "actor_name": "澪奈", "rank": 7, "score": 545}],
+                    is_detail_enrich=False,
+                )
+                self.assertIn("澪奈 545", msg_silent)
+                self.assertEqual(mock_pub.call_count, 0)
 
             # 5) 一旦进入选卡页或好友页，立即废除详情补全资格，绝不误触发防借卡串库
             ctrl.handle_events([

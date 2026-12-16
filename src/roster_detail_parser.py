@@ -16,7 +16,7 @@ roster_detail_parser.py — LQSNCoach 注册球员详情页/结算页日志触�
      - 监听 `OpenUIView` / `CloseUIView` 触发只读抓帧，与主动列表跟拍共享
        `storage_io.acquire_live_scan_slot` 并发锁；
      - 支持玩家在详情页滚屏查看更多技能时自动增量合并并去重；
-     - 补全完成后原地更新 `data/roster_pool.json` 并通过 `hud_badges` 弹轻播报。
+     - 补全完成后后台静默原地更新 `data/roster_pool.json` 并通过回调刷新缓存，不在游戏内弹 HUD 提示。
 """
 
 from __future__ import annotations
@@ -35,7 +35,6 @@ try:
 except ImportError:
     Image = None  # type: ignore
 
-import hud_badges as hb
 import local_ocr as locr
 import roster_pool as rp
 import roster_visual_scanner as rvs
@@ -55,7 +54,15 @@ SIGN_STOP_CAPTURE_VIEWS: frozenset[str] = frozenset({
     "edu_end_note_breakdown_view",
     "lobby_main_view",
 })
-ROSTER_WATCHED_VIEWS: frozenset[str] = ROSTER_DETAIL_VIEWS | SIGN_STOP_CAPTURE_VIEWS
+# 分解成笔记主界面（用于识别结算退出后秒分解撤回与分解页内现查现拆防幽灵卡）
+NOTE_DECOMPOSE_CONTEXT_VIEWS: frozenset[str] = frozenset({
+    "train_note_main_view_v2",
+})
+ROSTER_WATCHED_VIEWS: frozenset[str] = (
+    ROSTER_DETAIL_VIEWS | SIGN_STOP_CAPTURE_VIEWS | NOTE_DECOMPOSE_CONTEXT_VIEWS
+)
+# 结算注册页关闭后，紧接着进入笔记分解页触发分解的自动撤回时间窗（秒）
+POST_SIGN_DECOMPOSE_WINDOW_SEC: float = 60.0
 
 # `finalactor_base_info_view_v2` 六维数值 1920×1080 逻辑坐标 ROI
 DETAIL_STAT_ROIS_1080: dict[str, tuple[float, float, float, float]] = {
@@ -698,6 +705,8 @@ class RosterDetailAutoCaptureController:
         self._last_other_detail_rpc_ts: float = 0.0
         self._sign_session_seq: int = 0
         self._sign_session: Optional[dict[str, Any]] = None
+        self._in_note_bag_view: bool = False
+        self._note_bag_staged_cards: list[dict[str, Any]] = []
         self._closed = False
 
     def close(self) -> None:
@@ -710,6 +719,7 @@ class RosterDetailAutoCaptureController:
             except Exception:
                 pass
         pending_card = None
+        pending_note_bag_cards: list[dict[str, Any]] = []
         with self._lock:
             sess = self._sign_session
             if (
@@ -722,9 +732,18 @@ class RosterDetailAutoCaptureController:
                 sess["committed"] = True
                 pending_card = dict(sess["card"])
             self._sign_session = None
+            if self._note_bag_staged_cards:
+                pending_note_bag_cards = [dict(c) for c in self._note_bag_staged_cards]
+                self._note_bag_staged_cards = []
+            self._in_note_bag_view = False
         if pending_card is not None:
             try:
                 self._commit_card_to_pool(pending_card)
+            except Exception:
+                pass
+        for staged_c in pending_note_bag_cards:
+            try:
+                self._commit_card_to_pool(staged_c)
             except Exception:
                 pass
 
@@ -788,13 +807,24 @@ class RosterDetailAutoCaptureController:
 
     def _handle_sign_breakdown_rpc(self) -> bool:
         """
-        处理 `note.cs_batch_note_trans_finalactors` 分解回包。
-        若当前正处于结算会话中，直接标记已分解、丢弃暂存卡（若已提前落盘则撤回归档）
-        并返回 `True`（表示已被结算会话吸收，无需误标球员库脏位）。
+        处理 `note.cs_batch_note_trans_finalactors` 分解回包：
+          1. 结算会话尚未关闭（如结算页内 `edu_end_note_breakdown_view` 当场分解）：
+             直接标记已分解、丢弃暂存卡（若已提前落盘则撤回归档），返回 `True`
+             （表示已被结算会话完全吸收，净变化为 0，不误标球员库脏位）；
+          2. 结算刚关闭不久且玩家紧接着在 `train_note_main_view_v2` 触发分解：
+             若刚才结算提交的是一张全新入库卡且仍在 `POST_SIGN_DECOMPOSE_WINDOW_SEC`
+             时间窗内，自动撤回归档该卡（或拦截晚到的异步 OCR），并返回 `False`
+             以继续标脏（因笔记页批量分解可能同时分解了其他老卡）；
+          3. 若在 `train_note_main_view_v2` 内查看过尚未入库的卡片详情后紧接着点分解，
+             丢弃这批分解前暂存的新卡，防止现查现拆留下幽灵卡（绝不影响已有卡）。
         """
         discarded_card: Optional[dict[str, Any]] = None
         rollback_key = ""
+        rollback_reason = "edu_end_decomposed"
         handled_in_session = False
+        post_sign_rollback = False
+        discarded_note_bag_count = 0
+        now_mono = time.monotonic()
 
         with self._lock:
             sess = self._sign_session
@@ -803,7 +833,7 @@ class RosterDetailAutoCaptureController:
                 already_decomposed = bool(sess.get("decomposed"))
                 sess["decomposed"] = True
                 if not already_decomposed:
-                    if sess.get("committed") and sess.get("committed_card_key"):
+                    if sess.get("committed") and sess.get("committed_card_key") and sess.get("committed_was_new", True):
                         rollback_key = str(sess.get("committed_card_key") or "")
                     if sess.get("card") is not None:
                         discarded_card = dict(sess["card"])
@@ -811,47 +841,84 @@ class RosterDetailAutoCaptureController:
                 if self._active_view == "edu_end_sign_actor_detail_view":
                     self._active_view = ""
                     self._stop_evt.set()
+            elif (
+                sess is not None
+                and sess.get("closed")
+                and not sess.get("decomposed")
+                and self._in_note_bag_view
+                and (now_mono - float(sess.get("closed_ts") or 0.0)) <= POST_SIGN_DECOMPOSE_WINDOW_SEC
+            ):
+                # 结算确认关闭后紧接着切进笔记分解页（train_note_main_view_v2）立刻分解
+                sess["decomposed"] = True
+                post_sign_rollback = True
+                rollback_reason = "post_edu_decomposed"
+                if sess.get("committed"):
+                    if sess.get("committed_card_key") and sess.get("committed_was_new", False):
+                        rollback_key = str(sess.get("committed_card_key") or "")
+                        if sess.get("card") is not None:
+                            discarded_card = dict(sess["card"])
+                elif sess.get("card") is not None:
+                    discarded_card = dict(sess["card"])
+                sess["card"] = None
 
-        if not handled_in_session:
-            return False
+            if self._in_note_bag_view and self._note_bag_staged_cards:
+                discarded_note_bag_count = len(self._note_bag_staged_cards)
+                self._note_bag_staged_cards = []
 
         if rollback_key:
             try:
                 rp.archive_roster_cards(
                     rollback_key,
-                    reason="edu_end_decomposed",
+                    reason=rollback_reason,
                     pool_path=self.pool_path,
                 )
             except Exception:
                 pass
 
-        if discarded_card is not None:
-            msg = f"{discarded_card.get('actor_name', '?')} {discarded_card.get('score', 0)} 已当场分解成笔记 · 未入球员库"
-            hb.publish_live_scan_hud_state(
-                {"kind": "roster_detail", "active": False, "phase_state": "done", "message": msg},
-                ttl_sec=4.0,
-            )
+        if discarded_card is not None and (handled_in_session or post_sign_rollback):
+            # 分解丢弃/撤回完全静默完成，不在游戏内弹 HUD 提示打扰玩家
+            if post_sign_rollback:
+                msg = f"{discarded_card.get('actor_name', '?')} {discarded_card.get('score', 0)} 结算后已分解 · 已自动撤回"
+            else:
+                msg = f"{discarded_card.get('actor_name', '?')} {discarded_card.get('score', 0)} 已当场分解成笔记 · 未入球员库"
             if callable(self.on_captured):
                 try:
                     self.on_captured({
                         "ok": True,
-                        "action": "discarded_decomposed",
+                        "action": "rolled_back_post_sign_decomposed" if post_sign_rollback else "discarded_decomposed",
                         "card": discarded_card,
                         "message": msg,
                     })
                 except Exception:
                     pass
-        return True
+        elif discarded_note_bag_count > 0 and not handled_in_session:
+            pass
+
+        return handled_in_session
+
+    def _flush_note_bag_staged_cards(self) -> None:
+        """离开 `train_note_main_view_v2` 时，提交浏览过但未分解的新卡。"""
+        with self._lock:
+            staged = [dict(c) for c in self._note_bag_staged_cards]
+            self._note_bag_staged_cards = []
+        for c in staged:
+            try:
+                self._commit_card_to_pool(c)
+            except Exception:
+                pass
 
     def _finalize_sign_session(self) -> Optional[dict[str, Any]]:
         """退出结算会话时，若未分解且存在暂存卡，则正式落盘入库。"""
         card_to_commit: Optional[dict[str, Any]] = None
         target_sid = 0
+        now_mono = time.monotonic()
         with self._lock:
             sess = self._sign_session
             if sess is None:
                 return None
-            sess["closed"] = True
+            if not sess.get("closed"):
+                sess["closed"] = True
+                sess["closed_ts"] = now_mono
             if (
                 not sess.get("decomposed")
                 and not sess.get("committed")
@@ -866,10 +933,25 @@ class RosterDetailAutoCaptureController:
 
         if card_to_commit is not None:
             info = self._commit_card_to_pool(card_to_commit)
+            late_rollback_key = ""
             if info.get("ok") and info.get("card"):
+                ckey = str(info["card"].get("card_key") or "")
+                was_new = (str(info.get("action") or "") == "added")
                 with self._lock:
                     if self._sign_session is not None and int(self._sign_session.get("id") or 0) == target_sid:
-                        self._sign_session["committed_card_key"] = str(info["card"].get("card_key") or "")
+                        self._sign_session["committed_card_key"] = ckey
+                        self._sign_session["committed_was_new"] = was_new
+                        if self._sign_session.get("decomposed") and was_new and ckey:
+                            late_rollback_key = ckey
+            if late_rollback_key:
+                try:
+                    rp.archive_roster_cards(
+                        late_rollback_key,
+                        reason="post_edu_decomposed",
+                        pool_path=self.pool_path,
+                    )
+                except Exception:
+                    pass
             return info
         return None
 
@@ -916,12 +998,17 @@ class RosterDetailAutoCaptureController:
                             "card": None,
                             "decomposed": False,
                             "closed": False,
+                            "closed_ts": 0.0,
                             "committed": False,
                             "committed_card_key": "",
+                            "committed_was_new": False,
                             "in_breakdown_view": False,
                             "opened_ts": time.monotonic(),
                         }
                     self._start_watch(name, session_id=sid)
+                elif name == "train_note_main_view_v2":
+                    with self._lock:
+                        self._in_note_bag_view = True
                 elif name in ("education_end_reward_view", "education_auto_end_reward_view"):
                     # 已切到奖励页，注册卡面已被遮挡，立刻停止多余抓屏，保持会话等待是否分解
                     self._stop_watch("edu_end_sign_actor_detail_view")
@@ -942,6 +1029,10 @@ class RosterDetailAutoCaptureController:
                     with self._lock:
                         if self._sign_session is not None:
                             self._sign_session["in_breakdown_view"] = False
+                elif name == "train_note_main_view_v2":
+                    with self._lock:
+                        self._in_note_bag_view = False
+                    self._flush_note_bag_staged_cards()
 
     def _start_watch(self, view_name: str, *, session_id: int = 0) -> None:
         with self._lock:
@@ -986,11 +1077,8 @@ class RosterDetailAutoCaptureController:
         pos_s = "/".join(rp.POS_CODE_TO_CN.get(p, p) for p in (saved_card.get("positions") or []))
         suit_vals = set((saved_card.get("pos_suit") or {}).values())
         suit_tag = " · 彩位!" if "rainbow" in suit_vals else (" · 金位" if "gold" in suit_vals else "")
+        # 后台静默入库并通知作战室刷新缓存，不在游戏内弹 HUD 提示
         msg = f"{saved_card.get('actor_name', '?')} {saved_card.get('score', 0)}（{pos_s}）· 六维+{sk_cnt}技能已入库{suit_tag}"
-        hb.publish_live_scan_hud_state(
-            {"kind": "roster_detail", "active": False, "phase_state": "done", "message": msg},
-            ttl_sec=4.5,
-        )
         info = {
             "ok": True,
             "action": up.get("action"),
@@ -1076,10 +1164,25 @@ class RosterDetailAutoCaptureController:
                     }
                 if commit_now_card is not None:
                     info = self._commit_card_to_pool(commit_now_card)
+                    late_rollback_key = ""
                     if info.get("ok") and info.get("card"):
+                        ckey = str(info["card"].get("card_key") or "")
+                        was_new = (str(info.get("action") or "") == "added")
                         with self._lock:
                             if self._sign_session is not None and int(self._sign_session.get("id") or 0) == target_sid:
-                                self._sign_session["committed_card_key"] = str(info["card"].get("card_key") or "")
+                                self._sign_session["committed_card_key"] = ckey
+                                self._sign_session["committed_was_new"] = was_new
+                                if self._sign_session.get("decomposed") and was_new and ckey:
+                                    late_rollback_key = ckey
+                    if late_rollback_key:
+                        try:
+                            rp.archive_roster_cards(
+                                late_rollback_key,
+                                reason="post_edu_decomposed",
+                                pool_path=self.pool_path,
+                            )
+                        except Exception:
+                            pass
                     return info
                 return {
                     "ok": True,
@@ -1087,6 +1190,30 @@ class RosterDetailAutoCaptureController:
                     "staged": True,
                     "card": staged_card or card,
                 }
+
+        # 在笔记分解页（train_note_main_view_v2）内点开某张尚未入库卡的详情时先暂存：
+        # 若离开前未触发分解则自动落盘；若随即点分解则丢弃，防止现查现拆留幽灵卡
+        with self._lock:
+            in_note_bag = bool(self._in_note_bag_view)
+        if in_note_bag and resolved_view == "finalactor_base_info_view_v2":
+            existing_active = [rp.normalize_roster_card(c) for c in (pool.get("active_roster") or [])]
+            if rp.find_matching_card_index(existing_active, card) < 0:
+                with self._lock:
+                    if self._in_note_bag_view:
+                        st_idx = rp.find_matching_card_index(self._note_bag_staged_cards, card)
+                        if st_idx >= 0:
+                            merged_st = rp.merge_roster_cards(self._note_bag_staged_cards[st_idx], card, from_list=False)
+                            self._note_bag_staged_cards[st_idx] = merged_st
+                            out_st = dict(merged_st)
+                        else:
+                            self._note_bag_staged_cards.append(dict(card))
+                            out_st = dict(card)
+                        return {
+                            "ok": True,
+                            "action": "staged_note_bag",
+                            "staged": True,
+                            "card": out_st,
+                        }
 
         return self._commit_card_to_pool(card)
 
@@ -1175,7 +1302,9 @@ def _cli_main(argv: Optional[list[str]] = None) -> int:
 __all__ = [
     "ROSTER_DETAIL_VIEWS",
     "SIGN_STOP_CAPTURE_VIEWS",
+    "NOTE_DECOMPOSE_CONTEXT_VIEWS",
     "ROSTER_WATCHED_VIEWS",
+    "POST_SIGN_DECOMPOSE_WINDOW_SEC",
     "DETAIL_STAT_ROIS_1080",
     "SIGN_STAT_ROIS_1080",
     "classify_skill_circle_color",

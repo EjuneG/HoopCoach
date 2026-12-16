@@ -1693,12 +1693,14 @@ def sync_note_and_actor_pool(
             "last_authoritative_sweep_mtime": 0.0,
         }
         has_existing_cache = os.path.exists(NOTE_POOL_CACHE_FILE)
+        prev_serialized: Optional[str] = None
         if has_existing_cache:
             try:
                 with open(NOTE_POOL_CACHE_FILE, "r", encoding="utf-8") as f:
                     loaded = json.load(f)
                 if isinstance(loaded, dict):
                     cached = loaded
+                    prev_serialized = json.dumps(loaded, sort_keys=True, ensure_ascii=False)
             except Exception:
                 pass
 
@@ -2197,10 +2199,17 @@ def sync_note_and_actor_pool(
             "soft_archived_borrowed": soft_archived_borrowed,
         }
         result["freshness"] = compute_note_freshness(result)
-        try:
-            _atomic_write_json(NOTE_POOL_CACHE_FILE, result)
-        except Exception:
-            pass
+        should_write = bool(force_rescan or not has_existing_cache or prev_serialized is None)
+        if not should_write:
+            try:
+                should_write = json.dumps(result, sort_keys=True, ensure_ascii=False) != prev_serialized
+            except Exception:
+                should_write = True
+        if should_write:
+            try:
+                _atomic_write_json(NOTE_POOL_CACHE_FILE, result)
+            except Exception:
+                pass
         return result
 
 
@@ -4974,71 +4983,204 @@ def format_character_note_advice_terminal(adv: dict) -> str:
     return "\n".join(lines)
 
 
-def format_character_note_advice_hud_markup(adv: dict, scan_status_line: str = "") -> str:
-    """生成用于选人配装悬浮卡片的 Pango Markup 富文本（亮底奶白画纸高对比色板）。"""
-    c = adv["character"]
-    rec_stats = adv["rec_stats"]
-    lines = []
+def _format_combo_superpower_tag(note1: dict, note2: dict) -> str:
+    """将双本笔记的「经理的超能力」星级浓缩为极简标签（如「超能力 3★+2★」或「超能力 3★」）。"""
+    stars: list[int] = []
+    for n in (note1, note2):
+        if not isinstance(n, dict):
+            continue
+        info = get_note_superpower_info(n)
+        st = int(info.get("star") or 0) if info.get("known") else 0
+        if st > 0:
+            stars.append(st)
+    if not stars:
+        return ""
+    if len(stars) == 1:
+        return f"超能力 {stars[0]}★"
+    return f"超能力 {stars[0]}★+{stars[1]}★"
 
-    if adv["borrow_combos"]:
+
+def format_character_note_advice_hud_markup(adv: dict, scan_status_line: str = "") -> str:
+    """
+    生成用于选人配装悬浮卡片的极简 A 版 Pango Markup 富文本，
+    同时写入结构化 `adv['pregame_card']` 供跨平台抗锯齿漫画贴纸卡直接渲染。
+    """
+    c = adv["character"]
+    char_id = int(c.get("id", 0) or 0)
+    char_name = str(c.get("short_name") or "").strip()
+    raw_pos = str(c.get("best_pos") or "").strip()
+    pos_parts = raw_pos.split()
+    pos_code = pos_parts[0] if pos_parts else ""
+    pos_cn = pos_parts[1] if len(pos_parts) > 1 else ""
+
+    lines: list[str] = []
+    card_rows: list[dict] = []
+    note_hint = ""
+
+    if adv.get("borrow_combos"):
         cb = adv["borrow_combos"][0]
         n1, nb = cb["note1"], cb["note2"]
-        hl1 = html.escape(format_note_highlights(n1, rec_stats))
-        hl2 = html.escape(format_note_highlights(nb, rec_stats))
-        badge_color = "#E03A12" if cb["total_compat"] >= 35 else "#047857"
-        friend_s = html.escape(nb.get("friend", "助战"))
-        lines.append(
-            f"<span weight='bold' foreground='{badge_color}'>★ 借用 {cb['total_compat']}分·{html.escape(cb['rank_name'])}</span>  "
-            f"<span foreground='#101B33'>自备<b>{html.escape(n1['actor_name'])}</b>({n1['score']}) + 借<b>{html.escape(nb['actor_name'])}</b>[{friend_s}]({nb['score']})</span>"
-        )
-        lines.append(
-            f"<span size='small' foreground='#435370'>   {hl1} · {hl2}</span>"
-        )
+        compat = int(cb.get("total_compat") or 0)
+        rank_nm = str(cb.get("rank_name") or "")
+        badge_tone = "orange" if compat >= 35 else "green"
+        badge_color = "#E03A12" if compat >= 35 else "#047857"
+        friend_raw = str(nb.get("friend") or "").strip()
+        friend_disp = friend_raw if friend_raw and friend_raw != "助战" else ""
+        sp_tag = _format_combo_superpower_tag(n1, nb)
 
-    if adv["pure_own_combos"]:
+        friend_mk = f"<span foreground='#526585'>（{html.escape(friend_disp)}）</span>" if friend_disp else ""
+        sp_mk = f"   <span size='small' foreground='#7C3AED' weight='bold'>{html.escape(sp_tag)}</span>" if sp_tag else ""
+        lines.append(
+            f"<span weight='bold' foreground='{badge_color}'>★ 借 {compat}·{html.escape(rank_nm)}</span>  "
+            f"<span foreground='#101B33'><b>{html.escape(str(n1['actor_name']))}</b>"
+            f"<span foreground='#64748B'> {int(n1.get('score') or 0)}</span>"
+            f" + <span foreground='#047857' weight='bold'>借</span>"
+            f"<b>{html.escape(str(nb['actor_name']))}</b>"
+            f"<span foreground='#64748B'> {int(nb.get('score') or 0)}</span>{friend_mk}</span>{sp_mk}"
+        )
+        card_rows.append({
+            "kind": "borrow",
+            "primary": True,
+            "badge_text": f"借 {compat}·{rank_nm}",
+            "badge_tone": badge_tone,
+            "left_name": str(n1.get("actor_name") or ""),
+            "left_score": int(n1.get("score") or 0),
+            "right_name": str(nb.get("actor_name") or ""),
+            "right_score": int(nb.get("score") or 0),
+            "right_is_borrow": True,
+            "friend": friend_disp,
+            "superpower": sp_tag,
+        })
+
+    if adv.get("pure_own_combos"):
         cb = adv["pure_own_combos"][0]
         n1, n2 = cb["note1"], cb["note2"]
-        lines.append(
-            f"<span weight='bold' foreground='#1B5BFF'>◆ 自备 {cb['total_compat']}分·{html.escape(cb['rank_name'])}</span>  "
-            f"<span foreground='#1E293B'><b>{html.escape(n1['actor_name'])}</b>({n1['score']}) + <b>{html.escape(n2['actor_name'])}</b>({n2['score']})</span>"
-        )
+        compat = int(cb.get("total_compat") or 0)
+        rank_nm = str(cb.get("rank_name") or "")
+        is_primary = not card_rows
+        sp_tag = _format_combo_superpower_tag(n1, n2)
+        sp_mk = f"   <span size='small' foreground='#7C3AED' weight='bold'>{html.escape(sp_tag)}</span>" if sp_tag else ""
+        if is_primary:
+            badge_tone = "orange" if compat >= 35 else "blue"
+            badge_color = "#E03A12" if compat >= 35 else "#1B5BFF"
+            lines.append(
+                f"<span weight='bold' foreground='{badge_color}'>★ 自 {compat}·{html.escape(rank_nm)}</span>  "
+                f"<span foreground='#101B33'><b>{html.escape(str(n1['actor_name']))}</b>"
+                f"<span foreground='#64748B'> {int(n1.get('score') or 0)}</span>"
+                f" + <b>{html.escape(str(n2['actor_name']))}</b>"
+                f"<span foreground='#64748B'> {int(n2.get('score') or 0)}</span></span>{sp_mk}"
+            )
+        else:
+            badge_tone = "soft_blue"
+            lines.append(
+                f"<span weight='bold' foreground='#1D4ED8'>◆ 自 {compat}·{html.escape(rank_nm)}</span>  "
+                f"<span foreground='#334155'>{html.escape(str(n1['actor_name']))}"
+                f"<span foreground='#64748B'> {int(n1.get('score') or 0)}</span>"
+                f" + {html.escape(str(n2['actor_name']))}"
+                f"<span foreground='#64748B'> {int(n2.get('score') or 0)}</span></span>{sp_mk}"
+            )
+        card_rows.append({
+            "kind": "own",
+            "primary": is_primary,
+            "badge_text": f"自 {compat}·{rank_nm}",
+            "badge_tone": badge_tone,
+            "left_name": str(n1.get("actor_name") or ""),
+            "left_score": int(n1.get("score") or 0),
+            "right_name": str(n2.get("actor_name") or ""),
+            "right_score": int(n2.get("score") or 0),
+            "right_is_borrow": False,
+            "friend": "",
+            "superpower": sp_tag,
+        })
 
     if not lines:
         gen_combos = adv.get("generic_combos") or []
         if gen_combos:
             cb0 = gen_combos[0]
             n1, n2 = cb0["note1"], cb0["note2"]
+            compat0 = int(cb0.get("total_compat") or 0)
+            rank0 = str(cb0.get("rank_name") or "")
             lines.append(
-                f"<span weight='bold' foreground='#E03A12'>★ 通用推荐 {cb0['total_compat']}分·{html.escape(cb0['rank_name'])}</span>  "
-                f"<span foreground='#101B33'><b>{html.escape(n1['actor_name'])}</b> + <b>{html.escape(n2['actor_name'])}</b></span>"
-                f"<span size='small' foreground='#526585'> (基础关系分，带专属契合更高)</span>"
+                f"<span weight='bold' foreground='#E03A12'>★ 通用推荐 {compat0}·{html.escape(rank0)}</span>  "
+                f"<span foreground='#101B33'><b>{html.escape(str(n1['actor_name']))}</b> + <b>{html.escape(str(n2['actor_name']))}</b></span>"
             )
+            card_rows.append({
+                "kind": "generic",
+                "primary": True,
+                "badge_text": f"推荐 {compat0}·{rank0}",
+                "badge_tone": "orange" if compat0 >= 35 else "blue",
+                "left_name": str(n1.get("actor_name") or ""),
+                "left_score": 0,
+                "right_name": str(n2.get("actor_name") or ""),
+                "right_score": 0,
+                "right_is_borrow": False,
+                "friend": "",
+                "superpower": "",
+            })
             if len(gen_combos) > 1:
                 cb1 = gen_combos[1]
                 m1, m2 = cb1["note1"], cb1["note2"]
+                compat1 = int(cb1.get("total_compat") or 0)
+                rank1 = str(cb1.get("rank_name") or "")
                 lines.append(
-                    f"<span weight='bold' foreground='#1B5BFF'>◆ 备选搭档 {cb1['total_compat']}分·{html.escape(cb1['rank_name'])}</span>  "
-                    f"<span foreground='#334155'><b>{html.escape(m1['actor_name'])}</b> + <b>{html.escape(m2['actor_name'])}</b></span>"
+                    f"<span weight='bold' foreground='#1D4ED8'>◆ 备选 {compat1}·{html.escape(rank1)}</span>  "
+                    f"<span foreground='#334155'>{html.escape(str(m1['actor_name']))} + {html.escape(str(m2['actor_name']))}</span>"
                 )
-        rec_str = html.escape(adv.get("rec_stats_str") or "主练属性")
-        lines.append(
-            f"<span size='small' foreground='#526585'>▸ 暂未同步个人笔记池，已按全角色相性真值推荐 · 优先挑带「{rec_str}」上限词条的高分笔记</span>"
-        )
+                card_rows.append({
+                    "kind": "generic_alt",
+                    "primary": False,
+                    "badge_text": f"备选 {compat1}·{rank1}",
+                    "badge_tone": "soft_blue",
+                    "left_name": str(m1.get("actor_name") or ""),
+                    "left_score": 0,
+                    "right_name": str(m2.get("actor_name") or ""),
+                    "right_score": 0,
+                    "right_is_borrow": False,
+                    "friend": "",
+                    "superpower": "",
+                })
+        rec_str = str(adv.get("rec_stats_str") or "主练属性")
+        note_hint = f"暂未同步个人笔记池 · 优先选带「{rec_str}」上限的高分笔记"
+        lines.append(f"<span size='small' foreground='#64748B'>▸ {html.escape(note_hint)}</span>")
 
-    # 嵌入实机校准版本命器材 5选4 图标条与精简避坑提示
-    eq_tips = []
+    # 嵌入实机校准版本命器材 5 张微卡与极简单行底栏
+    eq_tips: list[str] = []
+    eq_summary: dict = {}
     try:
-        from equipment_advisor import format_equip_advice_hud_markup
-        eq_markup, eq_icons = format_equip_advice_hud_markup(int(c.get("id", 0)))
-        adv["equip_icon_items"] = eq_icons
-        if eq_markup:
-            eq_tips.extend(eq_markup.splitlines())
+        from equipment_advisor import build_equip_hud_summary
+        eq_summary = build_equip_hud_summary(char_id)
+        adv["equip_icon_items"] = list(eq_summary.get("icon_items") or [])
+        tip_mk = str(eq_summary.get("tip_markup") or "").strip()
+        if tip_mk:
+            eq_tips.extend(tip_mk.splitlines())
     except Exception:
         pass
 
+    card_alerts = [
+        {"tone": str(al.get("tone") or "amber"), "text": str(al.get("text") or "")}
+        for al in (eq_summary.get("alerts") or [])
+        if al.get("text")
+    ]
     if scan_status_line and not scan_status_line.startswith("💡"):
         eq_tips.insert(0, f"<span size='small' foreground='#047857'>{html.escape(scan_status_line)}</span>")
+        card_alerts.insert(0, {"tone": "green", "text": str(scan_status_line)})
+
     adv["hud_tip_markup"] = "\n".join(eq_tips)
+    adv["pregame_card"] = {
+        "char_id": char_id,
+        "char_name": char_name,
+        "pos_code": pos_code,
+        "pos_cn": pos_cn,
+        "pos_full": raw_pos,
+        "rows": card_rows,
+        "note_hint": note_hint,
+        "equip_items": list(adv.get("equip_icon_items") or [])[:5],
+        "formation_short": str(eq_summary.get("formation_short") or ""),
+        "formation_tone": str(eq_summary.get("formation_tone") or "neutral"),
+        "wish_short": str(eq_summary.get("wish_short") or ""),
+        "is_generic_equip": bool(eq_summary.get("is_generic_equip", False)),
+        "alerts": card_alerts,
+    }
 
     return "\n".join(lines)
 

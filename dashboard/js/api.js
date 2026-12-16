@@ -25,8 +25,10 @@ function _computeBoxPoolFingerprint(box) {
   return `${own.length}#${ownSig}##${bor.length}#${borSig}##${eqOwn.length}#${eqSig}##${eqBor.length}#${eqBorSig}##${eqEx.length}#${eqExSig}`;
 }
 
+export const computeBoxPoolFingerprint = _computeBoxPoolFingerprint;
+
 export async function loadCoreData(opts = {}) {
-  const prevBoxFp = state.box ? _computeBoxPoolFingerprint(state.box) : "";
+  const prevBoxFp = state.box ? computeBoxPoolFingerprint(state.box) : "";
   try {
     const [ov, box, compat, plansRes] = await Promise.all([
       apiGet("/api/overview"),
@@ -77,7 +79,7 @@ export async function loadCoreData(opts = {}) {
     }
   }
 
-  const nextBoxFp = state.box ? _computeBoxPoolFingerprint(state.box) : "";
+  const nextBoxFp = state.box ? computeBoxPoolFingerprint(state.box) : "";
   const poolChanged = Boolean(prevBoxFp && nextBoxFp && prevBoxFp !== nextBoxFp);
   const shouldRefreshPlanner = Boolean((opts && opts.refreshPlanner) || poolChanged);
   if (shouldRefreshPlanner) {

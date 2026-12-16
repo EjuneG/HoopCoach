@@ -1575,12 +1575,16 @@ class TestReportedBugfixes(unittest.TestCase):
         self.assertFalse(hud.collapsed)
         self.assertEqual(len(apply_calls), 0)
 
-        # 选人卡片右键：不折叠、不切风格
+        # 选人卡片右键：仅在完整贴纸卡与单行胶囊之间折叠/展开，绝不切风格
         hud._active_view_mode = "initactor"
         hud._on_header_right_click(None)
         self.assertTrue(hud.diegetic_mode)
+        self.assertTrue(hud.collapsed)
+        self.assertEqual(len(apply_calls), 1)
+        hud._on_header_right_click(None)
+        self.assertTrue(hud.diegetic_mode)
         self.assertFalse(hud.collapsed)
-        self.assertEqual(len(apply_calls), 0)
+        self.assertEqual(len(apply_calls), 2)
 
         # 紧凑卡片模式右键：仅折叠/展开正文，不切风格
         hud.diegetic_mode = False
@@ -1588,7 +1592,7 @@ class TestReportedBugfixes(unittest.TestCase):
         hud._on_header_right_click(None)
         self.assertFalse(hud.diegetic_mode)
         self.assertTrue(hud.collapsed)
-        self.assertEqual(len(apply_calls), 1)
+        self.assertEqual(len(apply_calls), 3)
 
 
 if __name__ == "__main__":

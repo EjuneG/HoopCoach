@@ -24,13 +24,11 @@ from typing import Optional
 import storage_io
 from coach_catalogs import (
     BASE_DIR,
-    DEFAULT_FOCUS_STAT,
     HUD_CONFIG_FILE,
     HUD_FALLBACK_LOG,
     HUD_PID_FILE,
     HUD_RECOMMENDATION_SPECS,
     SHARED_TEMPLATE_NO_PERSIST_TYPES,
-    SHORT_STAT_NAMES,
     STAT_NAMES,
     STORE_ITEM_CATALOG,
     SafeOutputStream,
@@ -678,7 +676,6 @@ class FloatingHUD(HUDControllerBase):
         self._drag_base_pos: Optional[tuple[int, int]] = None
         self.last_game_rect = None
         self.on_auto_scan_cb = None
-        self.on_focus_changed_cb = None
         self._prev_btn1 = False
         self._prev_btn2 = False
         self._prev_btn3 = False
@@ -686,7 +683,6 @@ class FloatingHUD(HUDControllerBase):
         self._last_btn1_press_pos = (0, 0)
         self._last_toggle_ts = 0.0
         self._last_scan_ts = 0.0
-        self._last_focus_toggle_ts = 0.0
         self._closing = False
         self._pending_hide_src_id = None
         self._last_rect_query_ts = 0.0
@@ -1093,29 +1089,21 @@ class FloatingHUD(HUDControllerBase):
                 cr.restore()
             if self.focus_btn_label.get_visible():
                 fa = self.focus_btn_label.get_allocation()
-                if fa.width > 6:
-                    fc = _normalize_focus_dict((self.hud_config or {}).get("focus"))
-                    is_on = fc["stat"] is not None
+                fc = _normalize_focus_dict((self.hud_config or {}).get("focus"))
+                if fa.width > 6 and fc["stat"] is not None:
                     fx = max(4.0, fa.x - 6.0)
                     fy = 4.5
                     fw = min(pw - fx - 3.0, max(32.0, fa.width + 12.0))
                     fh = max(16.0, ph - 7.0)
                     _rounded_rect_path(fx, fy, fw, fh, min(7.5, fh / 2.0))
-                    if is_on:
-                        grad_f = self.cairo.LinearGradient(0, fy, 0, fy + fh)
-                        grad_f.add_color_stop_rgb(0.0, 255 / 255.0, 81 / 255.0, 38 / 255.0)
-                        grad_f.add_color_stop_rgb(1.0, 224 / 255.0, 58 / 255.0, 18 / 255.0)
-                        cr.set_source(grad_f)
-                        cr.fill_preserve()
-                        cr.set_source_rgba(*HUD_INK_STROKE_RGBA)
-                        cr.set_line_width(1.1)
-                        cr.stroke()
-                    else:
-                        cr.set_source_rgba(234 / 255.0, 241 / 255.0, 255 / 255.0, 0.92)
-                        cr.fill_preserve()
-                        cr.set_source_rgba(20 / 255.0, 35 / 255.0, 66 / 255.0, 0.45)
-                        cr.set_line_width(1.0)
-                        cr.stroke()
+                    grad_f = self.cairo.LinearGradient(0, fy, 0, fy + fh)
+                    grad_f.add_color_stop_rgb(0.0, 255 / 255.0, 81 / 255.0, 38 / 255.0)
+                    grad_f.add_color_stop_rgb(1.0, 224 / 255.0, 58 / 255.0, 18 / 255.0)
+                    cr.set_source(grad_f)
+                    cr.fill_preserve()
+                    cr.set_source_rgba(*HUD_INK_STROKE_RGBA)
+                    cr.set_line_width(1.1)
+                    cr.stroke()
             self._draw_drag_overlay_fx(cr, pw, ph, r, x_off=1.0, y_off=1.0, is_native_slot=True)
             return False
 
@@ -1134,28 +1122,30 @@ class FloatingHUD(HUDControllerBase):
         cr.set_source_rgba(HUD_PAPER_RGB[0], HUD_PAPER_RGB[1], HUD_PAPER_RGB[2], 0.985)
         cr.fill_preserve()
 
-        # 3. 卡片内部裁切层：顶部 3 色校园运动彩带 + 浅冰蓝标题栏 + 右端漫画速度线 + 底部浅蓝提示槽
+        # 3. 卡片内部裁切层：浅冰蓝标题栏 + 右端漫画速度线 + 底部浅蓝提示槽
+        # （选人配装卡与训练顶栏胶囊视觉统一，去掉顶部三色彩带保持清爽）
         cr.save()
         cr.clip()
 
-        # 顶部 3px 校园运动三色彩带（运动宝蓝 52% / 炽热橙红 30% / 冠军金 18%）
-        ribbon_h = 3.2
-        cr.set_source_rgb(27 / 255.0, 91 / 255.0, 255 / 255.0)
-        cr.rectangle(1.0, 1.0, pw * 0.52, ribbon_h)
-        cr.fill()
-        cr.set_source_rgb(255 / 255.0, 81 / 255.0, 38 / 255.0)
-        cr.rectangle(1.0 + pw * 0.52, 1.0, pw * 0.30, ribbon_h)
-        cr.fill()
-        cr.set_source_rgb(255 / 255.0, 183 / 255.0, 3 / 255.0)
-        cr.rectangle(1.0 + pw * 0.82, 1.0, pw * 0.18 + 1.0, ribbon_h)
-        cr.fill()
+        ribbon_h = 0.0 if is_initactor_card else 3.2
+        if ribbon_h > 0.0:
+            # 经典紧凑卡片保留顶部 3px 校园运动三色彩带
+            cr.set_source_rgb(27 / 255.0, 91 / 255.0, 255 / 255.0)
+            cr.rectangle(1.0, 1.0, pw * 0.52, ribbon_h)
+            cr.fill()
+            cr.set_source_rgb(255 / 255.0, 81 / 255.0, 38 / 255.0)
+            cr.rectangle(1.0 + pw * 0.52, 1.0, pw * 0.30, ribbon_h)
+            cr.fill()
+            cr.set_source_rgb(255 / 255.0, 183 / 255.0, 3 / 255.0)
+            cr.rectangle(1.0 + pw * 0.82, 1.0, pw * 0.18 + 1.0, ribbon_h)
+            cr.fill()
 
         h_alloc = self.header_ev.get_allocation()
         hdr_h = max(30.0, float(h_alloc.height) if h_alloc.height > 1 else 32.0)
         is_expanded_card = (not self.collapsed or is_initactor_card) and h > 36
 
         # 浅冰蓝标题衬底
-        cr.set_source_rgba(238 / 255.0, 244 / 255.0, 255 / 255.0, 0.96)
+        cr.set_source_rgba(239 / 255.0, 245 / 255.0, 255 / 255.0, 0.97)
         cr.rectangle(1.0, 1.0 + ribbon_h, pw, max(20.0, hdr_h - ribbon_h + 1.0))
         cr.fill()
 
@@ -1222,32 +1212,24 @@ class FloatingHUD(HUDControllerBase):
                 cr.fill()
                 cr.restore()
 
-        # 5. 右侧新版专项特化胶囊开关（统一奶白/炽橙漫画胶囊风格）
+        # 5. 右侧专项特化纯状态胶囊（仅开启时亮炽橙，关闭时隐藏）
         if self.focus_btn_label.get_visible():
             fa = self.focus_btn_label.get_allocation()
-            if fa.width > 6:
-                fc = _normalize_focus_dict((self.hud_config or {}).get("focus"))
-                is_on = fc["stat"] is not None
+            fc = _normalize_focus_dict((self.hud_config or {}).get("focus"))
+            if fa.width > 6 and fc["stat"] is not None:
                 fx = max(4.0, float(fa.x) - 6.0)
                 fy = max(7.0, float(fa.y) - 1.0)
                 fw = min(pw - fx - 4.0, max(32.0, float(fa.width) + 12.0))
                 fh = max(18.0, float(fa.height) + 2.0)
                 _rounded_rect_path(fx, fy, fw, fh, min(7.0, fh / 2.0))
-                if is_on:
-                    grad_f = self.cairo.LinearGradient(0, fy, 0, fy + fh)
-                    grad_f.add_color_stop_rgb(0.0, 255 / 255.0, 81 / 255.0, 38 / 255.0)
-                    grad_f.add_color_stop_rgb(1.0, 224 / 255.0, 58 / 255.0, 18 / 255.0)
-                    cr.set_source(grad_f)
-                    cr.fill_preserve()
-                    cr.set_source_rgba(*HUD_INK_STROKE_RGBA)
-                    cr.set_line_width(1.1)
-                    cr.stroke()
-                else:
-                    cr.set_source_rgba(255 / 255.0, 255 / 255.0, 255 / 255.0, 0.96)
-                    cr.fill_preserve()
-                    cr.set_source_rgba(20 / 255.0, 35 / 255.0, 66 / 255.0, 0.48)
-                    cr.set_line_width(1.0)
-                    cr.stroke()
+                grad_f = self.cairo.LinearGradient(0, fy, 0, fy + fh)
+                grad_f.add_color_stop_rgb(0.0, 255 / 255.0, 81 / 255.0, 38 / 255.0)
+                grad_f.add_color_stop_rgb(1.0, 224 / 255.0, 58 / 255.0, 18 / 255.0)
+                cr.set_source(grad_f)
+                cr.fill_preserve()
+                cr.set_source_rgba(*HUD_INK_STROKE_RGBA)
+                cr.set_line_width(1.1)
+                cr.stroke()
 
         # 6. 1.5px 深墨蓝外描边 (#142342)
         _rounded_rect_path(1.0, 1.0, pw, ph, r)
@@ -1352,24 +1334,11 @@ class FloatingHUD(HUDControllerBase):
                 return min(alloc.width, max(54, ta.x + ta.width + 10))
         return min(68, max(36, alloc.width))
 
-    def _get_focus_btn_rect(self, alloc) -> Optional[tuple[int, int, int, int]]:
-        """返回右侧专项偏科小开关在主窗体内的可点击矩形 (x, y, w, h)。"""
-        if not self.focus_btn_label.get_visible():
-            return None
-        fa = self.focus_btn_label.get_allocation()
-        if fa.width <= 4 or fa.height <= 4:
-            return None
-        fx = max(0, int(fa.x) - 7)
-        fy = 0 if self.diegetic_mode else max(0, int(fa.y) - 3)
-        fw = min(max(1, alloc.width - fx), int(fa.width) + 14)
-        fh = alloc.height if self.diegetic_mode else min(max(1, alloc.height - fy), int(fa.height) + 6)
-        return (fx, fy, fw, fh)
-
     def _on_size_allocate(self, widget, alloc):
         """
         动态裁剪鼠标可点击输入区域：
-        - 原生贴身角标模式 (diegetic_mode=True)：左侧天蓝小胶囊标签 + 右侧🎯特化小开关接收鼠标事件，中间文字 100% 穿透！
-        - 经典紧凑卡片模式 (diegetic_mode=False)：仅顶部标题栏（含右侧🎯小开关）可点击/拖拽，正文区 100% 穿透！
+        - 原生贴身角标模式 (diegetic_mode=True)：整条状态胶囊支持长按解锁拖动；
+        - 经典紧凑卡片模式 (diegetic_mode=False)：仅顶部标题栏可点击/拖拽，正文区 100% 穿透！
         """
         if getattr(self, "_closing", False):
             return
@@ -1486,57 +1455,19 @@ class FloatingHUD(HUDControllerBase):
         if self.on_auto_scan_cb:
             self.on_auto_scan_cb()
 
-    def _toggle_focus_debounced(self, cycle: bool = False):
-        """点击 HUD 顶栏右侧 🎯 小开关：左键一键开/关特化（默认投射），右键六维循环切换，实时落盘并 0 延迟重算角标。"""
-        now = time.time()
-        if now - self._last_focus_toggle_ts < 0.28:
-            return
-        self._last_focus_toggle_ts = now
-        cfg = load_hud_config()
-        fc = _normalize_focus_dict(cfg.get("focus"))
-        if cycle:
-            cur_st = fc["stat"]
-            if cur_st is None:
-                fc["stat"] = fc["last_stat"] or DEFAULT_FOCUS_STAT
-            elif cur_st >= 106:
-                fc["stat"] = None
-            else:
-                fc["stat"] = cur_st + 1
-            if fc["stat"] is not None:
-                fc["last_stat"] = fc["stat"]
-        else:
-            if fc["stat"] is not None:
-                fc["stat"] = None
-            else:
-                fc["stat"] = fc["last_stat"] or DEFAULT_FOCUS_STAT
-        cfg["focus"] = fc
-        saved = save_hud_config(cfg)
-        self.hud_config = saved
-        if fc["stat"] is not None:
-            st_nm = STAT_NAMES.get(fc["stat"], str(fc["stat"]))
-            print(f"\n🎯 [HUD小开关] 已开启【{st_nm}特化】 (倍率 ×{fc['bonus']:.2f})，正在重算当前界面推荐...")
-        else:
-            print("\n⚪ [HUD小开关] 已关闭专项特化，切回纯评分模式，正在重算当前界面推荐...")
-        if self.on_focus_changed_cb:
-            self.on_focus_changed_cb(saved)
-        else:
-            self.set_hud_config(saved, state=self._last_state)
-
     def _update_focus_btn_label(self):
-        """刷新顶栏/卡片右侧专项特化小开关文案与配色（双形态统一新版漫画胶囊样式）。"""
+        """刷新顶栏/卡片右侧专项特化纯状态胶囊（仅开启时显示炽橙角标，关闭时隐藏，操作统一在终端 hud focus）。"""
         fc = _normalize_focus_dict((self.hud_config or {}).get("focus"))
-        is_on = fc["stat"] is not None
-        st_id = fc["stat"] if is_on else (fc["last_stat"] or DEFAULT_FOCUS_STAT)
-        short_1 = SHORT_STAT_NAMES.get(st_id, "投")
+        st_id = fc["stat"]
+        if st_id is None:
+            self.focus_btn_label.hide()
+            return
         full_2 = STAT_NAMES.get(st_id, "投射")
         gh = self.last_game_rect[3] if self.last_game_rect else 1080
         scale = max(0.84, min(1.30, gh / 1080.0))
         is_native = self._is_native_slot_mode()
         pt_f = round((10.8 if is_native else 9.6) * scale, 1)
-        if is_on:
-            mk = f"<span font_desc='Noto Sans CJK SC Black {pt_f}' foreground='#FFFFFF'>◆ {html.escape(full_2)}</span>"
-        else:
-            mk = f"<span font_desc='Noto Sans CJK SC Bold {pt_f}' foreground='#435370'>◆ {html.escape(short_1)}</span>"
+        mk = f"<span font_desc='Noto Sans CJK SC Black {pt_f}' foreground='#FFFFFF'>◆ {html.escape(full_2)}</span>"
         self.focus_btn_label.set_markup(mk)
         self.focus_btn_label.show()
 
@@ -1944,20 +1875,10 @@ class FloatingHUD(HUDControllerBase):
                     hit_w = alloc.width
                     hit_h = alloc.height if self.collapsed else max(30, h_alloc.height if h_alloc.height > 1 else 30)
 
-                f_rect = self._get_focus_btn_rect(alloc)
-                in_focus_btn = bool(
-                    f_rect
-                    and (wx + f_rect[0] - 2 <= px <= wx + f_rect[0] + f_rect[2] + 2)
-                    and (wy + f_rect[1] - 2 <= py <= wy + f_rect[1] + f_rect[3] + 2)
-                )
-                in_interactive = (not in_focus_btn) and (wx - 3 <= px <= wx + hit_w + 3) and (wy - 3 <= py <= wy + hit_h + 3)
+                in_interactive = (wx - 3 <= px <= wx + hit_w + 3) and (wy - 3 <= py <= wy + hit_h + 3)
 
                 if btn1 and not self._prev_btn1:
-                    if in_focus_btn:
-                        self._drag_ctrl.cancel()
-                        self.drag_active = False
-                        self._toggle_focus_debounced(cycle=False)
-                    elif in_interactive:
+                    if in_interactive:
                         now = time.time()
                         if (
                             now - self._last_btn1_press_ts <= 0.40
@@ -2043,9 +1964,7 @@ class FloatingHUD(HUDControllerBase):
                     self._gdk_display.error_trap_pop_ignored()
 
             if btn3 and not self._prev_btn3:
-                if in_focus_btn:
-                    self._toggle_focus_debounced(cycle=True)
-                elif in_interactive and not self._is_native_slot_mode() and self._active_view_mode != "initactor":
+                if in_interactive and not self._is_native_slot_mode() and self._active_view_mode != "initactor":
                     # 风格切换收归工具/配置，浮窗右键仅在紧凑卡片模式下折叠/展开正文
                     self._toggle_collapse_debounced()
 
@@ -2060,20 +1979,6 @@ class FloatingHUD(HUDControllerBase):
         return True
 
     def _on_header_press(self, widget, event):
-        alloc = self.win.get_allocation()
-        f_rect = self._get_focus_btn_rect(alloc)
-        in_focus = bool(
-            f_rect
-            and (f_rect[0] - 2 <= event.x <= f_rect[0] + f_rect[2] + 2)
-            and (f_rect[1] - 2 <= event.y <= f_rect[1] + f_rect[3] + 2)
-        )
-        if in_focus:
-            if event.button == 1:
-                self._toggle_focus_debounced(cycle=False)
-                return True
-            elif event.button == 3:
-                self._toggle_focus_debounced(cycle=True)
-                return True
         if event.button == 2 or (event.button == 1 and event.type == self.Gdk.EventType._2BUTTON_PRESS):
             self._drag_ctrl.cancel()
             self.drag_active = False
@@ -2532,10 +2437,18 @@ class FloatingHUD(HUDControllerBase):
             self.equip_strip_box.hide()
             self.rows_box.set_margin_bottom(5 if has_tip else 8)
             return
+        stat_fg_map = {
+            "投": "#C2410C",
+            "弹": "#B45309",
+            "运": "#0369A1",
+            "体": "#047857",
+            "防": "#4338CA",
+            "意": "#7C3AED",
+        }
         shown = 0
         for item in self.equip_icons_data[:5]:
-            chip = self.Gtk.Box(orientation=self.Gtk.Orientation.HORIZONTAL, spacing=3)
-            pb = self._load_scaled_pixbuf(item.get("icon_path", ""), size=22)
+            chip = self.Gtk.Box(orientation=self.Gtk.Orientation.HORIZONTAL, spacing=4)
+            pb = self._load_scaled_pixbuf(item.get("icon_path", ""), size=21)
             if pb is not None:
                 img = self.Gtk.Image.new_from_pixbuf(pb)
                 chip.pack_start(img, False, False, 0)
@@ -2543,14 +2456,17 @@ class FloatingHUD(HUDControllerBase):
             nm = html.escape(item.get("name", "")[:4])
             pref = html.escape(item.get("pref", "")[:1])
             if item.get("is_borrow"):
-                lbl.set_markup(f"<span size='x-small' foreground='#047857'><b>借{nm}</b></span>")
-            elif item.get("active", True):
                 lbl.set_markup(
-                    f"<span size='x-small' foreground='#101B33'><b>{nm}</b></span>"
-                    f"<span size='x-small' foreground='#435370'>({pref})</span>"
+                    f"<span size='x-small' foreground='#047857'><b>借·{nm}</b></span>"
+                )
+            elif item.get("active", True):
+                pref_fg = stat_fg_map.get(pref, "#435370")
+                pref_mk = f" <span size='x-small' foreground='{pref_fg}' weight='bold'>{pref}</span>" if pref else ""
+                lbl.set_markup(
+                    f"<span size='x-small' foreground='#101B33'><b>{nm}</b></span>{pref_mk}"
                 )
             else:
-                lbl.set_markup(f"<span size='x-small' foreground='#64748B'>{nm}[白]</span>")
+                lbl.set_markup(f"<span size='x-small' foreground='#64748B'>{nm} 白</span>")
             chip.pack_start(lbl, False, False, 0)
             chip.show_all()
             self.equip_strip_box.pack_start(chip, False, False, 0)
@@ -2760,28 +2676,77 @@ class FloatingHUD(HUDControllerBase):
         return (name or "").strip()
 
 
-def read_complete_log_lines(fp, partial_line: str = "", max_partial_len: int = 65536) -> tuple[list[str], str]:
+def _decode_log_line_bytes(raw_line: bytes) -> str:
+    """将完整单行原始字节流安全解码为 UTF-8 字符串，并规范化末尾 CRLF 为 LF。"""
+    line = raw_line.decode("utf-8", errors="ignore")
+    if line.endswith("\r\n"):
+        return line[:-2] + "\n"
+    return line
+
+
+def read_complete_log_lines(
+    fp,
+    partial_line: str | bytes = b"",
+    max_partial_len: int = 65536,
+) -> tuple[list[str], str | bytes]:
     """
     从增量追加的日志句柄读取所有以 '\\n' 结尾的完整行，并将末尾未换行的半截行暂存返回。
-    防止游戏引擎（Unity StreamWriter）按 4KB/8KB 块刷盘时在行中截断，导致 CloseUIView / _SwitchState 漏匹配。
+    当 fp 以二进制模式 ('rb') 打开时，在字节层攒齐完整 b'\\n' 后再整行 UTF-8 解码，
+    彻底免疫 Unity/.NET 分块刷盘将多字节 UTF-8 汉字劈在 EOF 处导致 TextIOWrapper 静默丢字的问题；
+    同时向后兼容历史文本模式句柄 ('r')。
     """
     complete: list[str] = []
-    carry = partial_line or ""
+    carry: str | bytes = partial_line if partial_line is not None else b""
     while True:
         chunk = fp.readline()
         if not chunk:
             break
-        if not chunk.endswith("\n") and len(carry) + len(chunk) < max_partial_len:
-            carry += chunk
-            break
-        line = (carry + chunk) if carry else chunk
-        carry = ""
-        complete.append(line)
+        if isinstance(chunk, (bytes, bytearray)):
+            carry_b = bytes(carry) if isinstance(carry, (bytes, bytearray)) else (carry.encode("utf-8") if carry else b"")
+            chunk_b = bytes(chunk)
+            if not chunk_b.endswith(b"\n") and len(carry_b) + len(chunk_b) < max_partial_len:
+                carry = carry_b + chunk_b
+                break
+            raw_line = (carry_b + chunk_b) if carry_b else chunk_b
+            carry = b""
+            complete.append(_decode_log_line_bytes(raw_line))
+        else:
+            carry_s = carry if isinstance(carry, str) else carry.decode("utf-8", errors="ignore")
+            if not chunk.endswith("\n") and len(carry_s) + len(chunk) < max_partial_len:
+                carry = carry_s + chunk
+                break
+            line = (carry_s + chunk) if carry_s else chunk
+            carry = ""
+            complete.append(line)
     return complete, carry
 
 
-def split_trailing_partial_line(text: str, max_partial_len: int = 65536) -> tuple[str, str]:
-    """拆分一次性快读文本末尾可能尚未写完换行符的半截行，留给后续增量监听拼齐。"""
+def split_trailing_partial_line(
+    data: str | bytes,
+    max_partial_len: int = 65536,
+) -> tuple[str, str | bytes]:
+    """
+    拆分一次性快读日志末尾可能尚未写完换行符的半截行，留给后续增量监听拼齐。
+    二进制 bytes 输入会在切分后再对完整前缀做 UTF-8 解码，确保末尾半个多字节汉字以原始 bytes 留存。
+    """
+    if isinstance(data, (bytes, bytearray)):
+        raw = bytes(data)
+        if not raw:
+            return "", b""
+        if raw.endswith(b"\n"):
+            return raw.decode("utf-8", errors="ignore").replace("\r\n", "\n"), b""
+        nl_pos = raw.rfind(b"\n")
+        if nl_pos < 0:
+            if len(raw) < max_partial_len:
+                return "", raw
+            return raw.decode("utf-8", errors="ignore").replace("\r\n", "\n"), b""
+        tail_part = raw[nl_pos + 1:]
+        if len(tail_part) < max_partial_len:
+            head_txt = raw[:nl_pos + 1].decode("utf-8", errors="ignore").replace("\r\n", "\n")
+            return head_txt, tail_part
+        return raw.decode("utf-8", errors="ignore").replace("\r\n", "\n"), b""
+
+    text = data or ""
     if not text or text.endswith("\n"):
         return text, ""
     nl_pos = text.rfind("\n")
@@ -2941,6 +2906,8 @@ def hydrate_startup_state(state: dict, logs: list[str], tail_text: str) -> dict:
         "full_run_seg": full_run_seg,
         "found_start": found_start,
         "last_init_cmds": last_init_cmds,
+        "in_pre_edu": in_pre_edu,
+        "pre_edu_cid": int(pre_matches[-1].group(1)) if (in_pre_edu and pre_matches) else None,
     }
 
 
@@ -3064,11 +3031,13 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
             print(f"⚠️ GUI 悬浮窗初始化失败 ({e})，回退为纯终端模式。")
             hud = None
 
-    f = open(latest_log, "r", encoding="utf-8", errors="ignore")
+    f = open(latest_log, "rb")
     tail_text, partial_line = split_trailing_partial_line(f.read())
     startup_ctx = hydrate_startup_state(state, logs, tail_text)
     cur_seg = startup_ctx["cur_seg"]
     last_init_cmds = startup_ctx["last_init_cmds"]
+    startup_in_pre_edu = bool(startup_ctx.get("in_pre_edu"))
+    startup_pre_edu_cid = startup_ctx.get("pre_edu_cid")
 
     # 检查启动瞬间是否正停留在「开局选人编队界面」、「事件二选一」、「选技能三选一」、「周末出行界面」或「训练界面」
     note_chars, note_rules, note_rel_scores, note_entries_cat = load_note_static_db()
@@ -3331,7 +3300,6 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
 
     if hud:
         hud.on_auto_scan_cb = trigger_hud_auto_scan
-        hud.on_focus_changed_cb = recompute_current_scene_for_config
 
     # 预先填充当前回合的底层训练/周末缓存（即使此刻叠加打开了商店或选技能弹窗，关弹窗瞬间也有完整数据可回显）
     try:
@@ -3345,8 +3313,8 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                 hud._last_turn_scored = scored_init
 
         init_mode = compute_active_hud_view_mode(state)
-        if last_pre_edu_pos > max(last_start_edu_pos, last_end_edu_pos) and pre_matches and state.get("pre_edu_char_id"):
-            pre_cid = int(pre_matches[-1].group(1))
+        if startup_in_pre_edu and startup_pre_edu_cid and state.get("pre_edu_char_id"):
+            pre_cid = int(startup_pre_edu_cid)
             cur_pre_edu_cid = pre_cid
             adv_note = recommend_notes_for_character(
                 pre_cid,
@@ -3538,9 +3506,9 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     latest_log = newest_logs[-1]
                     print(f"\n🔄 检测到新开启的游戏日志：{os.path.basename(latest_log)}，已自动切换监听！")
                     f.close()
-                    f = open(latest_log, "r", encoding="utf-8", errors="ignore")
+                    f = open(latest_log, "rb")
                     buf = ""
-                    partial_line = ""
+                    partial_line = b""
                     skill_state_buf[0] = ""
 
             ui_mode_dirty = False
@@ -3953,8 +3921,9 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                 if os.path.exists(pool_f):
                     cur_mtime = os.path.getmtime(pool_f)
                     if cur_mtime > note_pool_mtime + 0.05:
-                        note_pool_mtime = cur_mtime
                         note_pool = sync_note_and_actor_pool(note_chars, note_entries_cat)
+                        post_mtime = os.path.getmtime(pool_f) if os.path.exists(pool_f) else cur_mtime
+                        note_pool_mtime = max(cur_mtime, post_mtime)
                         adv_note = recommend_notes_for_character(
                             cur_pre_edu_cid,
                             note_chars,

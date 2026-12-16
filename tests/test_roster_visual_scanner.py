@@ -47,13 +47,13 @@ class TestRosterVisualScannerLogic(unittest.TestCase):
         self.assertEqual(s_done[0]["left"], "球员完工")
         self.assertIn("14 张", s_done[0]["right"])
 
+        # 被动详情补全属于后台静默同步，不在游戏内弹出 HUD 胶囊
         s_det = hb.build_live_scan_badge_specs({
             "kind": "roster_detail",
             "active": False,
             "message": "百目鬼 10383 · 补齐六维与 9 技能",
         })
-        self.assertEqual(s_det[0]["left"], "详情补全")
-        self.assertIn("10383", s_det[0]["right"])
+        self.assertEqual(s_det, [])
 
     def test_in_team_exempt_and_two_frame_cutoff_confirmation(self) -> None:
         """

@@ -1634,7 +1634,9 @@ class TestV010EVCore(unittest.TestCase):
         self.assertFalse(lc.eval_shop_facility_buy_advice(16010, 100, st_task, strategy=self.strategy)["recommend"])
 
         st_pot_tight = lc.clone_state_snapshot(st_r8)
-        st_pot_tight["gold"] = 250  # 120底仓 + 50稳药预留 = 170，买100书剩150 < 170
+        st_pot_tight["exp_round"] = 10  # 真正的周中连训日(W2周三新店首日)：120底仓 + 50稳药预留 = 170，买100书剩150 < 170
+        st_pot_tight["round"] = 8
+        st_pot_tight["gold"] = 250
         st_pot_tight["ps"] = 50
         st_pot_tight["store_items"] = [
             {"id": 16010, "num": 1, "price": 100},
@@ -1646,6 +1648,92 @@ class TestV010EVCore(unittest.TestCase):
         st_lv5 = lc.clone_state_snapshot(st_r8)
         st_lv5["focus_levels"][4] = 5
         self.assertFalse(lc.eval_shop_facility_buy_advice(16010, 100, st_lv5, strategy=self.strategy)["recommend"])
+
+    # ------------------------------------------------------------------
+    # 31b. 2026-12-15 实机回归：设施书周末 DP 与 W2 周一比赛日 (ER=8) 严守同口径
+    # ------------------------------------------------------------------
+    def test_31b_facility_book_weekend_monday_consistency(self):
+        import hud_badges as hb
+
+        # 0) 5 局实机日志实锤 Lv4->Lv5 门槛为 6 次
+        self.assertEqual(lc.FACILITY_UPGRADE_STEPS[4], 6)
+
+        # 1) 佐久间 W1 周日 (ER=7) 6号意识已点 2/3 次：传 cur_lv_override=1 不得误吞 cur_cnt=2，
+        #    且周末 DP 与周一 ER=8 商店双双一致不买边缘 100 金意识书 I
+        st_sk_sun = _make_base_state(exp_round=7, round_no=6, ps=69, gold=100)
+        st_sk_sun["round_type"] = 2
+        st_sk_sun["weekend_day"] = 2
+        st_sk_sun["main_char_id"] = 1020
+        st_sk_sun["teammate_char_ids"] = [1030, 1046, 1013, 1007, 1020]
+        st_sk_sun["props"] = {101: 480, 102: 750, 103: 480, 104: 648, 105: 357, 106: 424}
+        st_sk_sun["growth_rates"] = {101: 0, 102: 700, 103: 0, 104: 700, 105: 0, 106: 0}
+        st_sk_sun["prop_max"] = {101: 1765, 102: 2546, 103: 1735, 104: 2105, 105: 2410, 106: 1735}
+        st_sk_sun["focus_levels"] = {1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1}
+        st_sk_sun["train_counts"] = {1: 0, 2: 0, 3: 2, 4: 2, 5: 0, 6: 2}
+        st_sk_sun["train_up_need"] = {1: 3, 2: 3, 3: 3, 4: 3, 5: 3, 6: 3}
+        st_sk_sun["store_items"] = [{"id": 18010, "num": 1, "price": 100}]
+        st_sk_sun["weekend_activities"] = {20: 1}
+        ev_no_ovr = lc.calc_shop_facility_book_p5_ev(18010, st_sk_sun, self.strategy)["ev"]
+        ev_with_ovr = lc.calc_shop_facility_book_p5_ev(18010, st_sk_sun, self.strategy, cur_lv_override=1)["ev"]
+        self.assertEqual(ev_no_ovr, ev_with_ovr)
+
+        wk_sk = lc.evaluate_weekend_and_shop(st_sk_sun, self.strategy)
+        self.assertNotIn("6号意识设施书I", wk_sk["headline"])
+        self.assertFalse(any(b["id"] == 18010 for b in wk_sk.get("recommended_shop_buys", [])))
+
+        st_sk_mon = lc.clone_state_snapshot(st_sk_sun)
+        st_sk_mon["exp_round"] = 8
+        st_sk_mon["round_type"] = 1
+        st_sk_mon["edu_state_id"] = 16
+        st_sk_mon["gold"] = 340
+        st_sk_mon["ps"] = 44
+        self.assertFalse(lc.eval_shop_facility_buy_advice(18010, 100, st_sk_mon, strategy=self.strategy)["recommend"])
+
+        # 2) 希雅 W2 周一比赛日 (ER=8, g=280, ps=56，带两张意识上限笔记 2031，货架含 18020 150金 + 1001 30金)：
+        #    ER=8 正确扣除即将开赛 +70 金与 R10 集训 +30 金且不误锁药钱，比赛日外场与商店内三端一致必买 6号意识设施书II
+        st_xy_mon = _make_base_state(exp_round=8, round_no=6, ps=56, gold=280)
+        st_xy_mon["round_type"] = 1
+        st_xy_mon["edu_state_id"] = 16
+        st_xy_mon["main_char_id"] = 1046
+        st_xy_mon["teammate_char_ids"] = [1030, 1012, 1013, 1007]
+        st_xy_mon["props"] = {101: 420, 102: 460, 103: 520, 104: 380, 105: 400, 106: 460}
+        st_xy_mon["prop_max"] = {101: 1760, 102: 2295, 103: 2160, 104: 1730, 105: 1795, 106: 2031}
+        st_xy_mon["focus_levels"] = {1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1}
+        st_xy_mon["train_counts"] = {1: 2, 2: 0, 3: 1, 4: 1, 5: 0, 6: 1}
+        st_xy_mon["train_up_need"] = {1: 3, 2: 3, 3: 3, 4: 3, 5: 3, 6: 3}
+        st_xy_mon["store_items"] = [
+            {"id": 18020, "num": 1, "price": 150},
+            {"id": 1001, "num": 2, "price": 30},
+        ]
+        self.assertEqual(lc.get_weekday_gold_reserve(st_xy_mon, strategy=self.strategy)[0], 20)
+        self.assertEqual(lc.calc_weekday_shop_potion_reserve(st_xy_mon)[0], 0)
+        adv_xy = lc.eval_shop_facility_buy_advice(18020, 150, st_xy_mon, strategy=self.strategy)
+        self.assertTrue(adv_xy["recommend"], f"希雅 ER=8 280金 18020 应必买: {adv_xy}")
+        self.assertEqual(adv_xy["level"], "必买")
+
+        m_specs, m_trough = hb.build_badges_for_mode(
+            "match_ready",
+            st_xy_mon,
+            hud_config={"recommendations": {"shop": True}},
+            strategy=self.strategy,
+            store_item_catalog=lc.STORE_ITEM_CATALOG,
+            extract_weekday_shop_badge_fn=lc.extract_weekday_shop_badge,
+            format_weekday_shop_tip_fn=lc.format_weekday_shop_tip,
+        )
+        self.assertIn("6号意识设施书II(150金)", m_trough)
+        self.assertTrue(any(sp["left"] == "商店" and "6号意识设施书II(150金)" in sp["right"] for sp in m_specs))
+        self.assertTrue(any(sp["right"] == "扫完商店 → 开赛" for sp in m_specs))
+
+        _, s_trough = hb.build_badges_for_mode(
+            "store",
+            st_xy_mon,
+            hud_config={"recommendations": {"shop": True}},
+            strategy=self.strategy,
+            store_item_catalog=lc.STORE_ITEM_CATALOG,
+            extract_weekday_shop_badge_fn=lc.extract_weekday_shop_badge,
+            format_weekday_shop_tip_fn=lc.format_weekday_shop_tip,
+        )
+        self.assertIn("6号意识设施书II(150金)", s_trough)
 
     # ------------------------------------------------------------------
     # 32. 2026-12-14 实锤：#82 笔记继承仅限前 4 周周末 + 野上(1037)前 6 周周五出行

@@ -128,6 +128,8 @@ export const state = {
   rosterFilterStatus: "ALL",
   rosterFilterKw: "",
   rosterSelectedKey: "",
+  rosterBatchMode: false,
+  rosterBatchSelected: [],
   rosterLiveScan: {
     active: false,
     data: null,

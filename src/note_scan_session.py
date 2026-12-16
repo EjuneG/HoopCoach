@@ -2317,35 +2317,29 @@ class RainbowNoteAutoCaptureController:
             pass
 
     def _publish_toast(self, cards: list[dict], *, is_detail_enrich: bool = False) -> str:
+        """格式化后台自动收录摘要供内部日志与作战室刷新使用；被动出彩/词条补全完全静默，不在游戏内弹 HUD 提示。"""
         msg = format_rainbow_capture_toast(cards, is_detail_enrich=is_detail_enrich)
         if not msg:
             return ""
-        payload = {
-            "kind": "rainbow_capture",
-            "active": False,
-            "phase_state": "done",
-            "message": msg,
-            "is_detail_enrich": bool(is_detail_enrich),
-            "cards": [
-                {
-                    "actor_id": int(c.get("actor_id") or 0),
-                    "actor_name": str(c.get("actor_name") or ""),
-                    "score": int(c.get("score") or 0),
-                    "rank": int(c.get("rank") or 0),
-                }
-                for c in cards[:4]
-            ],
-        }
         if callable(self._publish_hud_fn):
+            payload = {
+                "kind": "rainbow_capture",
+                "active": False,
+                "phase_state": "done",
+                "message": msg,
+                "is_detail_enrich": bool(is_detail_enrich),
+                "cards": [
+                    {
+                        "actor_id": int(c.get("actor_id") or 0),
+                        "actor_name": str(c.get("actor_name") or ""),
+                        "score": int(c.get("score") or 0),
+                        "rank": int(c.get("rank") or 0),
+                    }
+                    for c in cards[:4]
+                ],
+            }
             try:
                 self._publish_hud_fn(payload, 4.2)
-            except Exception:
-                pass
-        else:
-            try:
-                import hud_badges
-
-                hud_badges.publish_live_scan_hud_state(payload, ttl_sec=4.2)
             except Exception:
                 pass
         return msg

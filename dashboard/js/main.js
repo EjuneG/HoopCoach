@@ -1,6 +1,6 @@
 import { state, hooks } from "./state.js";
 import { $, esc, setConnBadge, renderMarkdown, syncSlidingPill, syncAllSliders, triggerTempClass, showNoteUndoToast, swapContentSmoothly } from "./utils.js";
-import { apiGet, loadCoreData } from "./api.js";
+import { apiGet, loadCoreData, computeBoxPoolFingerprint } from "./api.js";
 import {
   isCelebrationEnabled,
   setCelebrationEnabled,
@@ -638,12 +638,14 @@ function bindEvents() {
         } catch (_) {}
       }
       state.runDetailCache = {};
-      state.plannerData = null;
+      if (state.view !== "box") {
+        state.plannerData = null;
+      }
       state.compatRevData = null;
       state.battlesData = null;
       state.battleDetailCache = {};
       state.battleCharCache = {};
-      await loadCoreData();
+      await loadCoreData({ refreshPlanner: true });
       if (state.view === "runs") {
         const allRuns = (state.overview && state.overview.runs) || [];
         if (state.compareIds.length === 2) {
@@ -656,7 +658,6 @@ function bindEvents() {
           selectRun(allRuns[allRuns.length - 1].run_id);
         }
       }
-      if (state.view === "box") ensurePlannerReady(true);
       if (state.view === "compat") ensureCompatReady();
       if (state.view === "battles") hooks.ensureBattlesReady?.(true);
       if (state.liveDrawerOpen) pollLiveNow();
@@ -1026,6 +1027,38 @@ function _normalizeSyncMeta(meta) {
   };
 }
 
+function _sameSyncEvent(a, b) {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return (
+    String(a.kind || "") === String(b.kind || "")
+    && String(a.label || "") === String(b.label || "")
+    && String(a.ts || "") === String(b.ts || "")
+    && Number(a.new_runs || 0) === Number(b.new_runs || 0)
+    && Number(a.new_battles || 0) === Number(b.new_battles || 0)
+  );
+}
+
+function _resolveAutoSyncTip(prev, next, flags) {
+  const ev = next && next.last_event;
+  const revAdvanced = Boolean(flags.runsRevChanged || flags.battlesRevChanged || flags.poolsRevChanged);
+  if (ev && ev.label && revAdvanced && !_sameSyncEvent(prev && prev.last_event, ev)) {
+    const kind = String(ev.kind || "");
+    const kindMatches = (
+      kind === "manual"
+      || (kind === "edu" && flags.runsRevChanged)
+      || (kind === "battle" && flags.battlesRevChanged)
+      || (kind === "pools" && flags.poolsRevChanged)
+    );
+    if (kindMatches) {
+      return `✓ ${ev.label}`;
+    }
+  }
+  if (flags.runsChanged) return "✓ 已自动同步最新育成";
+  if (flags.poolsChanged) return flags.boxPoolChanged ? "✓ 已自动同步最新笔记/仓库" : "✓ 已自动同步最新球员库";
+  return "✓ 已自动同步最新战报";
+}
+
 async function handleAutoSyncMeta(rawMeta) {
   if (!state.online) return;
   const next = _normalizeSyncMeta(rawMeta);
@@ -1036,9 +1069,12 @@ async function handleAutoSyncMeta(rawMeta) {
     return;
   }
 
-  const runsChanged = next.runs_rev > prev.runs_rev || (next.runs_mtime > 0 && next.runs_mtime > prev.runs_mtime + 0.001);
-  const battlesChanged = next.battles_rev > prev.battles_rev || (next.battles_mtime > 0 && next.battles_mtime > prev.battles_mtime + 0.001);
-  const poolsChanged = next.pools_rev > prev.pools_rev || (next.pools_mtime > 0 && next.pools_mtime > prev.pools_mtime + 0.001);
+  const runsRevChanged = next.runs_rev > prev.runs_rev;
+  const battlesRevChanged = next.battles_rev > prev.battles_rev;
+  const poolsRevChanged = next.pools_rev > prev.pools_rev;
+  const runsChanged = runsRevChanged || (next.runs_mtime > 0 && next.runs_mtime > prev.runs_mtime + 0.001);
+  const battlesChanged = battlesRevChanged || (next.battles_mtime > 0 && next.battles_mtime > prev.battles_mtime + 0.001);
+  const poolsChanged = poolsRevChanged || (next.pools_mtime > 0 && next.pools_mtime > prev.pools_mtime + 0.001);
   if (!runsChanged && !battlesChanged && !poolsChanged) {
     return;
   }
@@ -1048,14 +1084,18 @@ async function handleAutoSyncMeta(rawMeta) {
 
   state.lastSyncMeta = next;
   state.autoRefreshing = true;
+  let boxPoolChanged = false;
   try {
     if (runsChanged || poolsChanged) {
       const prevRuns = (state.overview && state.overview.runs) || [];
       const prevLatestId = prevRuns.length ? prevRuns[prevRuns.length - 1].run_id : null;
       const wasViewingLatest = !state.selectedRunId || state.selectedRunId === prevLatestId;
+      const prevBoxFp = state.box ? computeBoxPoolFingerprint(state.box) : "";
 
       state.runDetailCache = {};
-      state.plannerData = null;
+      if (state.view !== "box") {
+        state.plannerData = null;
+      }
       state.compatRevData = null;
 
       const [ov, box] = await Promise.all([
@@ -1064,13 +1104,21 @@ async function handleAutoSyncMeta(rawMeta) {
       ]);
       state.overview = ov;
       state.box = box;
+      const nextBoxFp = box ? computeBoxPoolFingerprint(box) : "";
+      boxPoolChanged = !prevBoxFp || !nextBoxFp || prevBoxFp !== nextBoxFp;
+
       if (box && [5, 6, 7].includes(Number(box.note_scan_min_rank))) {
         state.noteScanMinRank = Number(box.note_scan_min_rank);
       }
       syncCelebrationState(state.overview, state.box);
       renderOverview();
       renderRunsList();
-      initBoxControls();
+      if (boxPoolChanged || runsChanged || state.view !== "box") {
+        initBoxControls({
+          forceReloadPlanner: boxPoolChanged,
+          silentReload: true,
+        });
+      }
       if (state.view === "runs") {
         const allRuns = (state.overview && state.overview.runs) || [];
         if (state.compareIds.length === 2) {
@@ -1080,9 +1128,6 @@ async function handleAutoSyncMeta(rawMeta) {
         } else if (state.selectedRunId && allRuns.some((r) => r.run_id === state.selectedRunId)) {
           selectRun(state.selectedRunId);
         }
-      }
-      if (state.view === "box") {
-        ensurePlannerReady(true);
       }
       if (state.view === "compat") {
         ensureCompatReady();
@@ -1101,10 +1146,15 @@ async function handleAutoSyncMeta(rawMeta) {
       }
     }
 
-    const ev = next.last_event;
-    const tip = (ev && ev.label)
-      ? `✓ ${ev.label}`
-      : (runsChanged ? "✓ 已自动同步最新育成" : (poolsChanged ? "✓ 已自动同步最新笔记/仓库" : "✓ 已自动同步最新战报"));
+    const tip = _resolveAutoSyncTip(prev, next, {
+      runsRevChanged,
+      battlesRevChanged,
+      poolsRevChanged,
+      runsChanged,
+      battlesChanged,
+      poolsChanged,
+      boxPoolChanged,
+    });
     state.autoSyncBadgeUntil = Date.now() + 2800;
     setConnBadge(true, tip);
     setTimeout(() => {

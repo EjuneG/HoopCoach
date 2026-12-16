@@ -186,7 +186,7 @@ class TestRosterDetailParser(unittest.TestCase):
                 ctrl.feed_log_line("dispatch: card.sc_add_finalactor {...}")
                 self.assertTrue(rp.load_roster_pool(pool_path)["dirty"])
 
-                # 2. 单帧处理达标卡自动原地入库，并验证 HUD 胶囊状态可被正常读取（不被 phase_state 过滤丢弃）
+                # 2. 单帧处理达标卡自动原地静默入库，不在游戏内发布 HUD 胶囊
                 import hud_badges as hb
 
                 hud_state_path = os.path.join(tmp, "live_scan_hud_state.json")
@@ -198,9 +198,7 @@ class TestRosterDetailParser(unittest.TestCase):
                     self.assertEqual(len(captured), 1)
                     self.assertIn("百目鬼", out["message"])
                     hud_st = hb.read_active_live_scan_hud_state(path=hud_state_path)
-                    self.assertIsNotNone(hud_st)
-                    self.assertEqual(hud_st["kind"], "roster_detail")
-                    self.assertEqual(hud_st["phase_state"], "done")
+                    self.assertIsNone(hud_st)
                 finally:
                     hb.get_live_scan_hud_state_path = orig_get_hud_path
                 pool = rp.load_roster_pool(pool_path)
@@ -243,8 +241,9 @@ class TestRosterDetailParser(unittest.TestCase):
                 capture_fn=lambda: None,
             )
             try:
+                import hud_badges as hb
                 with mock.patch.object(rdp, "scan_roster_detail_frame", return_value=fake_parsed), \
-                     mock.patch.object(rdp.hb, "publish_live_scan_hud_state"):
+                     mock.patch.object(hb, "publish_live_scan_hud_state") as mock_pub:
                     # 场景 1：结算页打开 -> 暂存(不落盘) -> 进奖励页停抓屏 -> 分解成笔记 -> 退出结算，零入库且不误标脏
                     ctrl.feed_log_line("[UIManager] OpenUIView 100 true ui.view.education.edu_end.edu_end_sign_actor_detail_view")
                     sid1 = ctrl._sign_session["id"]
@@ -296,10 +295,137 @@ class TestRosterDetailParser(unittest.TestCase):
                     self.assertTrue(r_late_keep["ok"])
                     self.assertEqual(len(rp.load_roster_pool(pool_path)["active_roster"]), 1)
 
-                    # 场景 5：结算外在笔记页批量分解老卡 -> 正常标脏提醒
+                    # 场景 5：结算外在笔记页批量分解老卡 -> 正常标脏提醒；且全程零游戏内 HUD 弹窗
                     ctrl.feed_log_line("[NETWORK] dispatch: note.cs_batch_note_trans_finalactors {finish_finalactor_card_ids = {...}}")
                     pool5 = rp.load_roster_pool(pool_path)
                     self.assertTrue(pool5["dirty"])
+                    self.assertEqual(mock_pub.call_count, 0)
+            finally:
+                ctrl.close()
+
+    def test_post_sign_decompose_in_note_bag_and_detail_staging(self) -> None:
+        from unittest import mock
+
+        sign_card = rp.normalize_roster_card({
+            "actor_id": 1046,
+            "actor_name": "希雅",
+            "score": 9825,
+            "positions": ["C"],
+            "stats_6d": {"101": 1500, "102": 1800, "103": 1700, "104": 1600, "105": 1400, "106": 1500},
+            "stats_source": "visual_detail",
+            "skill_ids": [1046001, 2046001, 210427],
+            "skills_source": "visual_detail",
+            "data_source": "visual_detail",
+        })
+        parsed_sign = {
+            "ok": True,
+            "skipped_below_threshold": False,
+            "skipped_other_player": False,
+            "is_own_card": True,
+            "view_kind": "edu_end_sign_actor_detail_view",
+            "raw_name": "希雅",
+            "card": sign_card,
+        }
+        note_bag_new_card = rp.normalize_roster_card({
+            "actor_id": 1032,
+            "actor_name": "先斗",
+            "score": 10343,
+            "positions": ["PG"],
+            "stats_6d": {"101": 1700, "102": 1500, "103": 1600, "104": 1550, "105": 1900, "106": 1650},
+            "stats_source": "visual_detail",
+            "skill_ids": [1032001, 2032001, 210427],
+            "skills_source": "visual_detail",
+            "data_source": "visual_detail",
+        })
+        parsed_detail_new = {
+            "ok": True,
+            "skipped_below_threshold": False,
+            "skipped_other_player": False,
+            "is_own_card": True,
+            "view_kind": "finalactor_base_info_view_v2",
+            "raw_name": "先斗",
+            "card": note_bag_new_card,
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pool_path = os.path.join(tmp, "roster_pool.json")
+            events_log: list[dict] = []
+            ctrl = rdp.RosterDetailAutoCaptureController(
+                owner="test_post_sign_note_bag",
+                pool_path=pool_path,
+                on_captured=lambda info: events_log.append(info),
+                capture_fn=lambda: None,
+            )
+            try:
+                import hud_badges as hb
+                with mock.patch.object(rp, "collect_replay_card_truth", return_value={}), \
+                     mock.patch.object(rp, "collect_manual_run_truth", return_value={}), \
+                     mock.patch.object(hb, "publish_live_scan_hud_state") as mock_pub:
+                    # 场景 1：实机高频路径——结算确认关闭(落盘) -> 回大厅 -> 秒进笔记页分解 -> 自动撤回归档
+                    with mock.patch.object(rdp, "scan_roster_detail_frame", return_value=parsed_sign):
+                        ctrl.feed_log_line("[UIManager] OpenUIView 100 true ui.view.education.edu_end.edu_end_sign_actor_detail_view")
+                        sid1 = ctrl._sign_session["id"]
+                        ctrl.process_frame_once("frame", view_hint="edu_end_sign_actor_detail_view", session_id=sid1)
+                        ctrl.feed_log_line("[UIManager] OpenUIView 101 true ui.view.education.edu_end.education_end_reward_view")
+                        ctrl.feed_log_line("[UIManager] CloseUIView 102 ui.view.education.edu_end.education_end_reward_view")
+                        ctrl.feed_log_line("[UIManager] CloseUIView 103 ui.view.education.edu_end.edu_end_sign_actor_detail_view")
+                        self.assertEqual(len(rp.load_roster_pool(pool_path)["active_roster"]), 1)
+
+                        ctrl.feed_log_line("[UIManager] OpenUIView 104 true ui.view.lobby.lobby_main_view")
+                        ctrl.feed_log_line("[UIManager] OpenUIView 105 true ui.view.train_note.train_note_main_view_v2")
+                        ctrl.feed_log_line("[NETWORK] dispatch: note.cs_batch_note_trans_finalactors {finish_finalactor_card_ids = {...}}")
+                        ctrl.feed_log_line("[UIManager] CloseUIView 106 ui.view.train_note.train_note_main_view_v2")
+
+                        pool1 = rp.load_roster_pool(pool_path)
+                        self.assertEqual(pool1["active_roster"], [])
+                        self.assertEqual(len(pool1["archived_roster"]), 1)
+                        self.assertEqual(pool1["archived_roster"][0]["archive_reason"], "post_edu_decomposed")
+                        self.assertTrue(pool1["dirty"])
+                        self.assertTrue(any(e.get("action") == "rolled_back_post_sign_decomposed" for e in events_log))
+
+                    # 场景 2：快手竞态——关闭结算立刻去笔记页分解，晚到的结算 OCR 直接丢弃不入库
+                    with mock.patch.object(rdp, "scan_roster_detail_frame", return_value=parsed_sign):
+                        ctrl.feed_log_line("[UIManager] OpenUIView 200 true ui.view.education.edu_end.edu_end_sign_actor_detail_view")
+                        sid2 = ctrl._sign_session["id"]
+                        ctrl.feed_log_line("[UIManager] CloseUIView 201 ui.view.education.edu_end.edu_end_sign_actor_detail_view")
+                        ctrl.feed_log_line("[UIManager] OpenUIView 202 true ui.view.train_note.train_note_main_view_v2")
+                        ctrl.feed_log_line("[NETWORK] dispatch: note.cs_batch_note_trans_finalactors {finish_finalactor_card_ids = {...}}")
+                        r_late = ctrl.process_frame_once("frame", view_hint="edu_end_sign_actor_detail_view", session_id=sid2)
+                        self.assertTrue(r_late.get("discarded_decomposed"))
+                        self.assertEqual(rp.load_roster_pool(pool_path)["active_roster"], [])
+                        ctrl.feed_log_line("[UIManager] CloseUIView 203 ui.view.train_note.train_note_main_view_v2")
+
+                    # 场景 3：在笔记分解页内点开一张未入库卡的详情 -> 紧接着分解 -> 丢弃不留幽灵卡
+                    with mock.patch.object(rdp, "scan_roster_detail_frame", return_value=parsed_detail_new):
+                        ctrl.feed_log_line("[UIManager] OpenUIView 300 true ui.view.train_note.train_note_main_view_v2")
+                        ctrl.feed_log_line("[UIManager] OpenUIView 301 true ui.view.card.finalactor.finalactor_base_info_view_v2")
+                        r_nb1 = ctrl.process_frame_once("frame", view_hint="finalactor_base_info_view_v2")
+                        self.assertEqual(r_nb1["action"], "staged_note_bag")
+                        self.assertEqual(rp.load_roster_pool(pool_path)["active_roster"], [])
+                        ctrl.feed_log_line("[UIManager] CloseUIView 302 ui.view.card.finalactor.finalactor_base_info_view_v2")
+                        ctrl.feed_log_line("[NETWORK] dispatch: note.cs_batch_note_trans_finalactors {finish_finalactor_card_ids = {...}}")
+                        ctrl.feed_log_line("[UIManager] CloseUIView 303 ui.view.train_note.train_note_main_view_v2")
+                        self.assertEqual(rp.load_roster_pool(pool_path)["active_roster"], [])
+
+                    # 场景 4：在笔记页内点开一张未入库卡详情，但未分解就关闭笔记页 -> 正常落盘入库
+                    with mock.patch.object(rdp, "scan_roster_detail_frame", return_value=parsed_detail_new):
+                        ctrl.feed_log_line("[UIManager] OpenUIView 400 true ui.view.train_note.train_note_main_view_v2")
+                        r_nb2 = ctrl.process_frame_once("frame", view_hint="finalactor_base_info_view_v2")
+                        self.assertEqual(r_nb2["action"], "staged_note_bag")
+                        ctrl.feed_log_line("[UIManager] CloseUIView 401 ui.view.train_note.train_note_main_view_v2")
+                        pool4 = rp.load_roster_pool(pool_path)
+                        self.assertEqual(len(pool4["active_roster"]), 1)
+                        self.assertEqual(pool4["active_roster"][0]["card_key"], "1032_10343_PG")
+
+                    # 场景 5：已存在库中的旧卡在笔记页被点看后点分解 -> 绝不误删已有卡
+                    with mock.patch.object(rdp, "scan_roster_detail_frame", return_value=parsed_detail_new):
+                        ctrl.feed_log_line("[UIManager] OpenUIView 500 true ui.view.train_note.train_note_main_view_v2")
+                        r_nb_exist = ctrl.process_frame_once("frame", view_hint="finalactor_base_info_view_v2")
+                        self.assertEqual(r_nb_exist["action"], "unchanged")
+                        ctrl.feed_log_line("[NETWORK] dispatch: note.cs_batch_note_trans_finalactors {finish_finalactor_card_ids = {...}}")
+                        ctrl.feed_log_line("[UIManager] CloseUIView 501 ui.view.train_note.train_note_main_view_v2")
+                        self.assertEqual(len(rp.load_roster_pool(pool_path)["active_roster"]), 1)
+                    self.assertEqual(mock_pub.call_count, 0)
             finally:
                 ctrl.close()
 
@@ -354,19 +480,20 @@ class TestRosterDetailParser(unittest.TestCase):
                 capture_fn=lambda: None,
             )
             try:
+                import hud_badges as hb
                 with mock.patch.object(rp, "collect_replay_card_truth", return_value={}), \
                      mock.patch.object(rp, "collect_manual_run_truth", return_value={}), \
                      mock.patch.object(
-                    rdp.hb,
+                    hb,
                     "publish_live_scan_hud_state",
                     side_effect=lambda payload, ttl_sec=0.0: hud_calls.append(dict(payload)),
                 ):
-                    # 1) 首次录入：正常弹 1 次 HUD
+                    # 1) 首次录入：静默落盘并触发 1 次内部回调，不弹游戏内 HUD
                     with mock.patch.object(rdp, "scan_roster_detail_frame", return_value=parsed_p1):
                         r1 = ctrl.process_frame_once("frame1", view_hint="finalactor_base_info_view_v2")
                         self.assertTrue(r1["ok"])
                         self.assertTrue(r1["changed"])
-                        self.assertEqual(len(hud_calls), 1)
+                        self.assertEqual(len(hud_calls), 0)
                         self.assertEqual(len(captured), 1)
 
                         # 2) 已录过的卡再次打开/重复帧：完全静默，0 弹窗 0 回调
@@ -374,22 +501,22 @@ class TestRosterDetailParser(unittest.TestCase):
                         self.assertTrue(r2["ok"])
                         self.assertFalse(r2["changed"])
                         self.assertEqual(r2["action"], "unchanged")
-                        self.assertEqual(len(hud_calls), 1)
+                        self.assertEqual(len(hud_calls), 0)
                         self.assertEqual(len(captured), 1)
 
-                    # 3) 玩家滚屏出现第 2 屏新技能：有实质增量，弹 1 次 HUD 提示更新
+                    # 3) 玩家滚屏出现第 2 屏新技能：有实质增量，静默更新并触发回调，仍不弹游戏内 HUD
                     with mock.patch.object(rdp, "scan_roster_detail_frame", return_value=parsed_p2):
                         r3 = ctrl.process_frame_once("frame3", view_hint="finalactor_base_info_view_v2")
                         self.assertTrue(r3["ok"])
                         self.assertTrue(r3["changed"])
-                        self.assertEqual(len(hud_calls), 2)
+                        self.assertEqual(len(hud_calls), 0)
                         self.assertEqual(len(captured), 2)
 
-                        # 4) 滚屏后再次扫到相同内容：继续静默不重弹
+                        # 4) 滚屏后再次扫到相同内容：继续静默不重触发
                         r4 = ctrl.process_frame_once("frame4", view_hint="finalactor_base_info_view_v2")
                         self.assertTrue(r4["ok"])
                         self.assertFalse(r4["changed"])
-                        self.assertEqual(len(hud_calls), 2)
+                        self.assertEqual(len(hud_calls), 0)
                         self.assertEqual(len(captured), 2)
 
                 # 5) 验证监控缩略签名排除顶部 HUD 角标区域（顶部闪动不重扫，技能区变化立刻感知）

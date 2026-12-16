@@ -245,6 +245,73 @@ class TestHudOfflineRenderingAndAvatars(unittest.TestCase):
             self.assertEqual(img_fb.mode, "RGBA")
             self.assertGreater(img_fb.size[0], 150)
 
+    def test_render_pregame_card_rgba_variants_and_fallback(self) -> None:
+        card = {
+            "char_id": 1012,
+            "char_name": "望月",
+            "pos_code": "SF",
+            "pos_cn": "小前",
+            "rows": [
+                {
+                    "kind": "borrow",
+                    "primary": True,
+                    "badge_text": "借 33·优",
+                    "badge_tone": "green",
+                    "left_name": "百目鬼",
+                    "left_score": 699,
+                    "right_name": "稻叶",
+                    "right_score": 624,
+                    "right_is_borrow": True,
+                    "friend": "流萤宝宝",
+                    "superpower": "超能力 3★+2★",
+                },
+                {
+                    "kind": "own",
+                    "primary": False,
+                    "badge_text": "自 33·优",
+                    "badge_tone": "soft_blue",
+                    "left_name": "百目鬼",
+                    "left_score": 699,
+                    "right_name": "稻叶",
+                    "right_score": 636,
+                    "right_is_borrow": False,
+                    "friend": "",
+                    "superpower": "",
+                },
+            ],
+            "note_hint": "",
+            "equip_items": [
+                {"id": 11004, "name": "支援口哨", "pref": "运", "icon_path": "", "active": True, "is_borrow": True},
+                {"id": 31003, "name": "一砖入魂", "pref": "投", "icon_path": "", "active": True, "is_borrow": False},
+                {"id": 32003, "name": "起跳之星", "pref": "弹", "icon_path": "", "active": False, "is_borrow": False},
+            ],
+            "formation_short": "1+1+1+1 均衡",
+            "formation_tone": "neutral",
+            "wish_short": "豪门 → 爽文 → 权谋",
+            "is_generic_equip": False,
+            "alerts": [],
+        }
+        img_base = win_diegetic_hud.render_pregame_card_rgba(card, focus_badge="◆ 投射")
+        self.assertEqual(img_base.mode, "RGBA")
+        self.assertGreater(img_base.size[0], 380)
+        self.assertGreater(img_base.size[1], 120)
+        self.assertEqual(img_base.getpixel((0, 0))[3], 0)
+        self.assertGreater(img_base.getpixel((img_base.size[0] // 2, img_base.size[1] // 2))[3], 230)
+
+        # 带轮休提醒时高度自然增加
+        card_al = dict(card)
+        card_al["alerts"] = [{"tone": "rose", "text": "轮休：高级跳绳（金技不适配）"}]
+        img_al = win_diegetic_hud.render_pregame_card_rgba(card_al, focus_badge="")
+        self.assertGreater(img_al.size[1], img_base.size[1])
+
+        # 拖拽态与缺失头像目录优雅兜底
+        with tempfile.TemporaryDirectory(prefix="hoopcoach_pregame_fb_") as empty_dir:
+            img_drag = win_diegetic_hud.render_pregame_card_rgba(
+                card, drag_status="snapped", avatar_base_dir=empty_dir
+            )
+            self.assertEqual(img_drag.mode, "RGBA")
+            self.assertEqual(img_drag.size[1], img_base.size[1])
+
 
 class TestFastTrainBadgeTransition(unittest.TestCase):
     """回归：进训练角标换位极速化（热区命中 / 600ms 预判回退 / CameraStack 提前切镜 / 缓存预热 / 轮询节流）。"""

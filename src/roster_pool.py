@@ -971,7 +971,7 @@ def backfill_roster_cards(
     }
 
 
-def _find_matching_card_index(
+def find_matching_card_index(
     roster: list[dict[str, Any]],
     incoming: dict[str, Any],
     *,
@@ -1000,6 +1000,9 @@ def _find_matching_card_index(
                 if not inc_pos or not c_pos or inc_pos == c_pos or inc_pos.issubset(c_pos) or c_pos.issubset(inc_pos):
                     return i
     return -1
+
+
+_find_matching_card_index = find_matching_card_index
 
 
 def merge_roster_sweep(
@@ -1300,55 +1303,79 @@ def archive_roster_cards(
         }
 
 
-def restore_roster_card(
-    card_key: str,
+def restore_roster_cards(
+    card_keys: Any,
     *,
     pool_path: Optional[str] = None,
 ) -> dict[str, Any]:
-    """将归档中的指定 `card_key` 还原回 `active_roster`。"""
+    """将归档中的指定 `card_key`（支持单条字符串或列表）还原回 `active_roster`。"""
     path = pool_path or ROSTER_POOL_PATH
-    key = str(card_key or "").strip()
-    if not key:
-        return {"ok": False, "reason": "empty_card_key"}
+    if isinstance(card_keys, str):
+        raw_keys = [card_keys]
+    elif isinstance(card_keys, (list, tuple, set)):
+        raw_keys = [str(k or "") for k in card_keys]
+    else:
+        raw_keys = []
+    target_keys = {k.strip() for k in raw_keys if k and k.strip()}
+    if not target_keys:
+        return {"ok": False, "reason": "empty_card_key", "restored_count": 0, "restored_cards": []}
 
     with sio.path_lock(path):
         pool = load_roster_pool(path)
         active = [normalize_roster_card(c) for c in (pool.get("active_roster") or [])]
         archived = list(pool.get("archived_roster") or [])
 
-        found_idx = -1
-        for i, c in enumerate(archived):
-            if str(c.get("card_key") or "") == key:
-                found_idx = i
-                break
-        if found_idx < 0:
-            return {"ok": False, "reason": "archived_card_not_found", "pool": pool}
+        kept_archived: list[dict[str, Any]] = []
+        restored_cards: list[dict[str, Any]] = []
+        now_ts = _now_iso()
+        for raw_c in archived:
+            if str(raw_c.get("card_key") or "") in target_keys:
+                raw_item = dict(raw_c)
+                raw_item.pop("archived_at", None)
+                raw_item.pop("archive_reason", None)
+                restored = normalize_roster_card(raw_item)
+                restored["last_seen_ts"] = now_ts
+                ex_idx = _find_matching_card_index(active, restored)
+                if ex_idx >= 0:
+                    active[ex_idx] = _merge_two_cards(active[ex_idx], restored, from_list=False)
+                    restored_cards.append(active[ex_idx])
+                else:
+                    active.append(restored)
+                    restored_cards.append(restored)
+            else:
+                kept_archived.append(raw_c)
 
-        raw_item = dict(archived.pop(found_idx))
-        raw_item.pop("archived_at", None)
-        raw_item.pop("archive_reason", None)
-        restored = normalize_roster_card(raw_item)
-        restored["last_seen_ts"] = _now_iso()
-
-        ex_idx = _find_matching_card_index(active, restored)
-        if ex_idx >= 0:
-            active[ex_idx] = _merge_two_cards(active[ex_idx], restored, from_list=False)
-            card_out = active[ex_idx]
-        else:
-            active.append(restored)
-            card_out = restored
+        if not restored_cards:
+            return {
+                "ok": False,
+                "reason": "archived_card_not_found",
+                "restored_count": 0,
+                "restored_cards": [],
+                "pool": pool,
+            }
 
         pool["active_roster"] = active
-        pool["archived_roster"] = archived
+        pool["archived_roster"] = kept_archived
         saved = save_roster_pool(pool, path)
         return {
             "ok": True,
             "restored": True,
-            "card": card_out,
+            "restored_count": len(restored_cards),
+            "card": restored_cards[0],
+            "restored_cards": restored_cards,
             "active_total": len(saved["active_roster"]),
             "archived_total": len(saved["archived_roster"]),
             "pool": saved,
         }
+
+
+def restore_roster_card(
+    card_key: str,
+    *,
+    pool_path: Optional[str] = None,
+) -> dict[str, Any]:
+    """将归档中的指定 `card_key` 还原回 `active_roster`。"""
+    return restore_roster_cards(card_key, pool_path=pool_path)
 
 
 def run_layer2_backfill_on_pool(
@@ -1506,10 +1533,12 @@ __all__ = [
     "collect_manual_run_truth",
     "normalize_roster_card",
     "merge_roster_cards",
+    "find_matching_card_index",
     "backfill_roster_cards",
     "merge_roster_sweep",
     "upsert_roster_detail",
     "archive_roster_cards",
+    "restore_roster_cards",
     "restore_roster_card",
     "run_layer2_backfill_on_pool",
     "summarize_roster_pool",

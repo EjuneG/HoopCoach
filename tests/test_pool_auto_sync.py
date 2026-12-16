@@ -824,6 +824,118 @@ class TestPoolAutoSync(unittest.TestCase):
             self.assertIsNotNone(holder)
             self.assertIsNone(holder.fp)
 
+    def test_sync_pools_skip_disk_write_when_unchanged(self):
+        """内容无变化时 sync_note_and_actor_pool / sync_equip_pool 不应无意义重写磁盘刷新 mtime。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir, log_dir = self._create_mock_game_docs(tmp)
+            note_cache = os.path.join(tmp, "note_pool.json")
+            vis_cache = os.path.join(tmp, "note_visual_cache.json")
+            note_overrides = os.path.join(tmp, "note_overrides.json")
+            equip_cache = os.path.join(tmp, "equip_pool.json")
+            equip_overrides = os.path.join(tmp, "equip_overrides.json")
+
+            with (
+                patch.object(note_advisor, "NOTE_POOL_CACHE_FILE", note_cache),
+                patch.object(note_advisor, "NOTE_VISUAL_CACHE_FILE", vis_cache),
+                patch.object(note_advisor, "NOTE_OVERRIDES_FILE", note_overrides),
+                patch.object(equipment_advisor, "EQUIP_POOL_FILE", equip_cache),
+                patch.object(equipment_advisor, "EQUIP_OVERRIDES_FILE", equip_overrides),
+            ):
+                note_advisor.sync_note_and_actor_pool(
+                    self.chars, self.entries_cat, force_rescan=False, docs_dir=docs_dir, log_dir=log_dir
+                )
+                equipment_advisor.sync_equip_pool(docs_dir=docs_dir, log_dir=log_dir, force_rescan=False)
+                self.assertTrue(os.path.isfile(note_cache))
+                self.assertTrue(os.path.isfile(equip_cache))
+
+                past_ts = time.time() - 30.0
+                os.utime(note_cache, (past_ts, past_ts))
+                os.utime(equip_cache, (past_ts, past_ts))
+                mt_note_before = os.path.getmtime(note_cache)
+                mt_equip_before = os.path.getmtime(equip_cache)
+
+                # 无任何源数据变动时二次同步，不得刷高 mtime
+                note_advisor.sync_note_and_actor_pool(
+                    self.chars, self.entries_cat, force_rescan=False, docs_dir=docs_dir, log_dir=log_dir
+                )
+                equipment_advisor.sync_equip_pool(docs_dir=docs_dir, log_dir=log_dir, force_rescan=False)
+                self.assertEqual(os.path.getmtime(note_cache), mt_note_before)
+                self.assertEqual(os.path.getmtime(equip_cache), mt_equip_before)
+
+                # 显式 force_rescan=True 时照常落盘更新
+                note_advisor.sync_note_and_actor_pool(
+                    self.chars, self.entries_cat, force_rescan=True, docs_dir=docs_dir, log_dir=log_dir
+                )
+                equipment_advisor.sync_equip_pool(docs_dir=docs_dir, log_dir=log_dir, force_rescan=True)
+                self.assertGreater(os.path.getmtime(note_cache), mt_note_before)
+                self.assertGreater(os.path.getmtime(equip_cache), mt_equip_before)
+
+    def test_linux_hud_pool_mtime_updated_after_sync_no_self_trigger(self):
+        """防自激写盘回归守卫：备战选人监控 note_pool.json 必须在 sync 之后更新 note_pool_mtime。"""
+        hud_path = os.path.join(ROOT_DIR, "src", "linux_diegetic_hud.py")
+        with open(hud_path, "r", encoding="utf-8") as f:
+            src = f.read()
+        marker = "if cur_mtime > note_pool_mtime + 0.05:"
+        idx = src.find(marker)
+        self.assertNotEqual(idx, -1)
+        block = src[idx : idx + 360]
+        sync_pos = block.find("sync_note_and_actor_pool(")
+        assign_pos = block.find("note_pool_mtime =")
+        self.assertNotEqual(sync_pos, -1)
+        self.assertNotEqual(assign_pos, -1)
+        self.assertGreater(assign_pos, sync_pos, "note_pool_mtime 必须在 sync_note_and_actor_pool 之后更新")
+
+    def test_frontend_auto_sync_guards_stale_battle_event_and_box_collapse(self):
+        """前端自动同步不得在 box 视图清空 plannerData 导致横幅塌缩，也不得拿陈旧战报事件冒充池变动。"""
+        main_js = os.path.join(ROOT_DIR, "dashboard", "js", "main.js")
+        with open(main_js, "r", encoding="utf-8") as f:
+            src = f.read()
+        fn_start = src.find("async function handleAutoSyncMeta")
+        fn_end = src.find("Object.assign(hooks,", fn_start)
+        self.assertNotEqual(fn_start, -1)
+        self.assertNotEqual(fn_end, -1)
+        fn_body = src[fn_start:fn_end]
+        self.assertIn('if (state.view !== "box") {\n        state.plannerData = null;\n      }', fn_body)
+        self.assertNotIn('if (state.view === "box") {\n        ensurePlannerReady(true);', fn_body)
+        self.assertIn("_resolveAutoSyncTip(", fn_body)
+        self.assertIn("computeBoxPoolFingerprint(", fn_body)
+
+        # 提取 _sameSyncEvent 与 _resolveAutoSyncTip 直接在 Node 环境下验证陈旧战报事件过滤
+        import shutil
+        import subprocess
+
+        if shutil.which("node"):
+            helper_start = src.find("function _sameSyncEvent")
+            helper_end = src.find("async function handleAutoSyncMeta")
+            helper_src = src[helper_start:helper_end]
+            probe = helper_src + """
+const staleBattleEv = { kind: "battle", label: "已自动同步最新战报", ts: "22:37:19", new_runs: 0, new_battles: 0 };
+const prev = { runs_rev: 1, battles_rev: 1, pools_rev: 1, last_event: staleBattleEv };
+const next = { runs_rev: 1, battles_rev: 1, pools_rev: 1, last_event: staleBattleEv };
+const tip1 = _resolveAutoSyncTip(prev, next, {
+  runsRevChanged: false, battlesRevChanged: false, poolsRevChanged: false,
+  runsChanged: false, battlesChanged: false, poolsChanged: true, boxPoolChanged: true
+});
+if (tip1 !== "✓ 已自动同步最新笔记/仓库") throw new Error("stale battle leaked: " + tip1);
+
+const tip2 = _resolveAutoSyncTip(prev, next, {
+  runsRevChanged: false, battlesRevChanged: false, poolsRevChanged: false,
+  runsChanged: false, battlesChanged: false, poolsChanged: true, boxPoolChanged: false
+});
+if (tip2 !== "✓ 已自动同步最新球员库") throw new Error("unexpected roster tip: " + tip2);
+
+const freshBattleEv = { kind: "battle", label: "自动同步 +1 场战报", ts: "22:55:00", new_runs: 0, new_battles: 1 };
+const tip3 = _resolveAutoSyncTip(prev, { ...next, battles_rev: 2, last_event: freshBattleEv }, {
+  runsRevChanged: false, battlesRevChanged: true, poolsRevChanged: false,
+  runsChanged: false, battlesChanged: true, poolsChanged: false, boxPoolChanged: false
+});
+if (tip3 !== "✓ 自动同步 +1 场战报") throw new Error("fresh battle event ignored: " + tip3);
+console.log("NODE_SYNC_TIP_OK");
+"""
+            proc = subprocess.run(["node", "-e", probe], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+            self.assertIn("NODE_SYNC_TIP_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -85,6 +85,7 @@ export function initBoxControls(opts = {}) {
   const box = state.box;
   if (!box) return;
   const forceReloadPlanner = Boolean(opts && opts.forceReloadPlanner);
+  const silentReload = Boolean(opts && opts.silentReload);
   const chars = (box.characters || []).slice().sort((a, b) => Number(b.owned) - Number(a.owned) || b.best_rank - a.best_rank);
   syncPlannerCharFromLive(state.liveLast, false);
   if (!chars.some((c) => Number(c.id) === Number(state.plannerCharId)) && chars.length) {
@@ -92,7 +93,11 @@ export function initBoxControls(opts = {}) {
   }
   hooks.renderBoxSubTab?.();
   if (state.view === "box") {
-    ensurePlannerReady(forceReloadPlanner);
+    if (silentReload) {
+      ensurePlannerReady(forceReloadPlanner, { silent: true });
+    } else {
+      ensurePlannerReady(forceReloadPlanner);
+    }
   } else if (forceReloadPlanner) {
     state.plannerData = null;
   }
@@ -130,7 +135,7 @@ export function syncPlannerCharFromLive(liveData = state.liveLast, shouldLoad = 
   return changed;
 }
 
-export function ensurePlannerReady(forceReload = false) {
+export function ensurePlannerReady(forceReload = false, opts = {}) {
   syncPlannerCharFromLive(state.liveLast, false);
   const chars = (state.box && state.box.characters) || [];
   if (chars.length && !chars.some((c) => Number(c.id) === Number(state.plannerCharId))) {
@@ -141,7 +146,7 @@ export function ensurePlannerReady(forceReload = false) {
 
   const loadedId = Number(state.plannerData && state.plannerData.character && state.plannerData.character.id);
   if (forceReload || !state.plannerData || loadedId !== Number(state.plannerCharId)) {
-    loadPlanner();
+    loadPlanner({ silent: Boolean(opts && opts.silent) });
   } else {
     renderPlannerBannerFromState();
   }
@@ -206,6 +211,7 @@ export async function loadPlanner(opts = {}) {
 
   // 立即更新顶部角色横幅，避免换人时残留上一个角色头像造成滞后感
   const alreadyMatches = state.plannerData && Number(state.plannerData.character?.id) === targetCid;
+  const isSilentSameChar = Boolean(opts && opts.silent && alreadyMatches);
   if (!alreadyMatches && previewMeta) {
     renderPlannerBanner(previewMeta, {
       loading: true,
@@ -213,16 +219,18 @@ export async function loadPlanner(opts = {}) {
     });
   }
 
-  // 柔光预载：已有内容时保持高度原地变柔淡，杜绝清空塌缩与整页跳动
-  if (hasSubstantialContent(notesHost)) {
-    setSoftLoading(notesHost, true);
-  } else if (notesHost) {
-    notesHost.innerHTML = '<div class="empty-state">正在计算最优笔记配对方案…</div>';
-  }
-  if (hasSubstantialContent(equipsHost)) {
-    setSoftLoading(equipsHost, true);
-  } else if (equipsHost) {
-    equipsHost.innerHTML = '<div class="empty-state">正在计算最优器材配装方案…</div>';
+  // 柔光预载：已有内容时保持高度原地变柔淡，杜绝清空塌缩与整页跳动；后台静默同步同角色时零闪烁原地替换
+  if (!isSilentSameChar) {
+    if (hasSubstantialContent(notesHost)) {
+      setSoftLoading(notesHost, true);
+    } else if (notesHost) {
+      notesHost.innerHTML = '<div class="empty-state">正在计算最优笔记配对方案…</div>';
+    }
+    if (hasSubstantialContent(equipsHost)) {
+      setSoftLoading(equipsHost, true);
+    } else if (equipsHost) {
+      equipsHost.innerHTML = '<div class="empty-state">正在计算最优器材配装方案…</div>';
+    }
   }
 
   try {
@@ -252,7 +260,7 @@ export async function loadPlanner(opts = {}) {
     if (effPlanMode !== "combat") {
       state.plannerTargetPos = "";
     }
-    renderPlanner({ immediate: Boolean(opts.immediate) });
+    renderPlanner({ immediate: Boolean(opts.immediate || isSilentSameChar) });
   } catch (err) {
     if (reqId !== _plannerReqSeq) return;
     setSoftLoading(notesHost, false);

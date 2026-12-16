@@ -7,6 +7,7 @@ win_diegetic_hud.py — 跨平台二次元漫画硬边贴纸角标渲染器（2�
 1. 离线可测渲染层（零 Win32 依赖）：
    - `render_badge_rgba(spec, dpi_scale=1.0, gh=1080) -> PIL.Image.Image`
    - `render_trough_pill_rgba(trough_markup, dpi_scale=1.0, gh=1080, is_bottom=False, focus_badge="", char_id=None) -> PIL.Image.Image`
+   - `render_pregame_card_rgba(card, dpi_scale=1.0, gh=1080, focus_badge="", drag_status="") -> PIL.Image.Image`
    - `load_q_avatar_rgba(char_id=None, size_px=48, ...) -> Optional[PIL.Image.Image]`
    - 2× 超采样绘制奶白底 `#F8FCFF` + `1.5px` 深墨蓝细描边 `#142342` + 轻巧 `2px` 硬偏移阴影
      + 左侧斜切高饱和渐变色块 + 右端极淡斜向速度线 + 无缝底部尖角，经 LANCZOS 缩回 1× RGBA；
@@ -69,12 +70,15 @@ _BADGE_IMG_CACHE: OrderedDict[tuple, object] = OrderedDict()
 _BADGE_IMG_CACHE_MAX = 160
 _AVATAR_IMG_CACHE: OrderedDict[tuple, object] = OrderedDict()
 _AVATAR_IMG_CACHE_MAX = 64
+_EQUIP_ICON_CACHE: OrderedDict[tuple, object] = OrderedDict()
+_EQUIP_ICON_CACHE_MAX = 96
 
 
 def clear_render_caches() -> None:
     """清空内存级贴图与头像 LRU 缓存（供单测或热切换使用）。"""
     _BADGE_IMG_CACHE.clear()
     _AVATAR_IMG_CACHE.clear()
+    _EQUIP_ICON_CACHE.clear()
 
 
 def _find_cjk_font_path(black: bool = False) -> Optional[str]:
@@ -934,6 +938,818 @@ def render_trough_pill_rgba(
     if clean_focus:
         fx = x0 + pill_w - pad_outer - focus_pill_w
         _draw_runs(tdraw, fx + 8 * ss, ty, th_box, [(clean_focus, "#FFFFFF", 0.90, True)], tag_px, True, fh, ftop)
+
+    out = canvas.resize((win_w2 // ss, win_h2 // ss), Image.Resampling.LANCZOS)
+    _BADGE_IMG_CACHE[cache_key] = out
+    if len(_BADGE_IMG_CACHE) > _BADGE_IMG_CACHE_MAX:
+        _BADGE_IMG_CACHE.popitem(last=False)
+    return out
+
+
+_PREGAME_STAT_PILL_STYLES: dict[str, tuple[tuple[int, int, int], tuple[int, int, int], str]] = {
+    "投": ((255, 241, 232), (253, 186, 116), "#C2410C"),
+    "弹": ((254, 243, 199), (252, 211, 77), "#B45309"),
+    "运": ((224, 242, 254), (125, 211, 252), "#0369A1"),
+    "体": ((220, 252, 231), (134, 239, 172), "#047857"),
+    "防": ((224, 231, 255), (165, 180, 252), "#4338CA"),
+    "意": ((243, 232, 255), (216, 180, 254), "#7C3AED"),
+}
+
+
+def _load_equip_icon_rgba(icon_path: str, size_px: int, radius_px: int):
+    """加载器材图标并裁切为柔和圆角正方形 RGBA（带 LRU 缓存）。"""
+    if not PIL_AVAILABLE or not icon_path or not os.path.isfile(icon_path):
+        return None
+    size_px = max(12, int(size_px))
+    radius_px = max(2, int(radius_px))
+    try:
+        mtime = int(os.path.getmtime(icon_path))
+    except OSError:
+        mtime = 0
+    key = (icon_path, mtime, size_px, radius_px)
+    cached = _EQUIP_ICON_CACHE.get(key)
+    if cached is not None:
+        _EQUIP_ICON_CACHE.move_to_end(key)
+        return cached
+    try:
+        with Image.open(icon_path) as raw:
+            im = raw.convert("RGBA").resize((size_px, size_px), Image.Resampling.LANCZOS)
+        mask = Image.new("L", (size_px, size_px), 0)
+        ImageDraw.Draw(mask).rounded_rectangle(
+            [0, 0, size_px - 1, size_px - 1],
+            radius=min(radius_px, size_px // 2),
+            fill=255,
+        )
+        out = Image.new("RGBA", (size_px, size_px), (0, 0, 0, 0))
+        out.paste(im, (0, 0), mask)
+        _EQUIP_ICON_CACHE[key] = out
+        if len(_EQUIP_ICON_CACHE) > _EQUIP_ICON_CACHE_MAX:
+            _EQUIP_ICON_CACHE.popitem(last=False)
+        return out
+    except Exception:
+        return None
+
+
+def render_pregame_card_rgba(
+    card: dict,
+    dpi_scale: float = 1.0,
+    gh: int = 1080,
+    focus_badge: str = "",
+    drag_status: str = "",
+    avatar_base_dir: Optional[str] = None,
+):
+    """
+    2× 超采样离屏渲染「选人配装」漫画贴纸卡片（与训练态顶栏胶囊 100% 同源设计语言）：
+    - 奶白画纸底 (#F8FCFF) + 1.5px 深墨蓝外描边 (#142342) + 轻巧 2px 硬偏移阴影
+    - 顶栏：24×24 Q版小头像 + 左侧斜切宝蓝标签「选人配装」 + 角色名与位置微标 + 右端极淡速度线 + 可选炽橙偏科胶囊
+    - 中段 A：极简笔记组合（左对齐等宽圆角徽章 + 组合主体 + 可选淡紫超能力微胶囊，单行绝不折行）
+    - 中段 B：5 枚带真实图标的圆角器材微卡片（借用绿标 + 属性单字彩色微标，彻底告别生硬括号）
+    - 底栏：浅冰蓝单行「阵型 ｜ 星愿」（仅在有轮休/避坑提醒时追加极简次行）
+    """
+    if not PIL_AVAILABLE:
+        raise RuntimeError("Pillow 未安装")
+
+    card = card if isinstance(card, dict) else {}
+    dpi = max(0.75, min(3.0, float(dpi_scale or 1.0)))
+    scale = max(0.84, min(1.26, max(360, int(gh or 1080)) / 1080.0)) * dpi
+    ss = 2
+
+    char_id = card.get("char_id")
+    norm_cid: Optional[int] = None
+    if char_id is not None:
+        try:
+            v = int(char_id)
+            if v > 0:
+                norm_cid = v
+        except (TypeError, ValueError):
+            norm_cid = None
+
+    char_name = _strip_unsupported_emoji(str(card.get("char_name") or "").strip()) or "选人"
+    pos_code = _strip_unsupported_emoji(str(card.get("pos_code") or "").strip())
+    pos_cn = _strip_unsupported_emoji(str(card.get("pos_cn") or "").strip())
+    pos_pill_text = f"{pos_code} {pos_cn}".strip() if (pos_code or pos_cn) else _strip_unsupported_emoji(str(card.get("pos_full") or "").strip())
+
+    raw_focus = (focus_badge or "").strip()
+    clean_focus = _strip_unsupported_emoji(raw_focus).strip()
+    if clean_focus and not clean_focus.startswith(("★", "◆", "▸", "●", "✓")):
+        clean_focus = f"◆ {clean_focus}"
+
+    drag_mode = str(drag_status or "").strip().lower()
+    if drag_mode == "snapped":
+        tag_text = "已居中"
+        tag_top = (6 / 255.0, 182 / 255.0, 212 / 255.0)
+        tag_bot = (2 / 255.0, 132 / 255.0, 199 / 255.0)
+    elif drag_mode == "dragging":
+        tag_text = "拖动中"
+        tag_top = (255 / 255.0, 81 / 255.0, 38 / 255.0)
+        tag_bot = (224 / 255.0, 58 / 255.0, 18 / 255.0)
+    else:
+        tag_text = "选人配装"
+        tag_top = (27 / 255.0, 91 / 255.0, 255 / 255.0)
+        tag_bot = (17 / 255.0, 57 / 255.0, 166 / 255.0)
+
+    rows = [r for r in (card.get("rows") or []) if isinstance(r, dict)][:2]
+    note_hint = _strip_unsupported_emoji(str(card.get("note_hint") or "").strip())
+    equip_items = [it for it in (card.get("equip_items") or []) if isinstance(it, dict)][:5]
+    formation_short = _strip_unsupported_emoji(str(card.get("formation_short") or "").strip())
+    formation_tone = str(card.get("formation_tone") or "neutral")
+    wish_short = _strip_unsupported_emoji(str(card.get("wish_short") or "").strip())
+    is_generic_equip = bool(card.get("is_generic_equip", False))
+    alerts = [
+        {"tone": str(al.get("tone") or "amber"), "text": _strip_unsupported_emoji(str(al.get("text") or "").strip())}
+        for al in (card.get("alerts") or [])
+        if isinstance(al, dict) and str(al.get("text") or "").strip()
+    ][:2]
+
+    cache_key = (
+        "pregame_card",
+        norm_cid,
+        char_name,
+        pos_pill_text,
+        clean_focus,
+        drag_mode,
+        tuple(
+            (
+                r.get("badge_text"),
+                r.get("badge_tone"),
+                r.get("primary"),
+                r.get("left_name"),
+                r.get("left_score"),
+                r.get("right_name"),
+                r.get("right_score"),
+                r.get("right_is_borrow"),
+                r.get("friend"),
+                r.get("superpower"),
+            )
+            for r in rows
+        ),
+        note_hint,
+        tuple(
+            (
+                it.get("id"),
+                it.get("name"),
+                it.get("pref"),
+                it.get("icon_path"),
+                bool(it.get("active", True)),
+                bool(it.get("is_borrow", False)),
+            )
+            for it in equip_items
+        ),
+        formation_short,
+        formation_tone,
+        wish_short,
+        is_generic_equip,
+        tuple((a["tone"], a["text"]) for a in alerts),
+        round(scale, 3),
+        avatar_base_dir or "",
+    )
+    cached = _BADGE_IMG_CACHE.get(cache_key)
+    if cached is not None:
+        _BADGE_IMG_CACHE.move_to_end(cache_key)
+        return cached
+
+    # ── 字号与尺寸（严格与 render_trough_pill_rgba 同步比例） ──
+    tag_px = max(14, int(round(11.6 * scale * 1.28 * ss)))
+    title_px = max(16, int(round(13.2 * scale * 1.28 * ss)))
+    pos_px = max(13, int(round(10.0 * scale * 1.28 * ss)))
+    row_px = max(15, int(round(12.2 * scale * 1.28 * ss)))
+    badge_px = max(13, int(round(10.4 * scale * 1.28 * ss)))
+    sp_px = max(13, int(round(10.0 * scale * 1.28 * ss)))
+    eq_px = max(13, int(round(10.6 * scale * 1.28 * ss)))
+    stat_px = max(12, int(round(9.8 * scale * 1.28 * ss)))
+    foot_px = max(13, int(round(10.6 * scale * 1.28 * ss)))
+
+    probe = Image.new("RGBA", (8, 8), (0, 0, 0, 0))
+    pdraw = ImageDraw.Draw(probe)
+
+    pad_x = int(round(12 * scale * ss))
+    av_px = int(round(24 * scale * ss))
+    av_ring_w = max(3, int(round(1.5 * ss)))
+    slant = max(6 * ss, int(round(7.0 * scale * ss)))
+
+    # 1. 测量顶栏
+    tw, th, ttop = _measure_runs(pdraw, [(tag_text, "#FFFFFF", 1.0, True)], tag_px, black=True)
+    nw, nh, ntop = _measure_runs(pdraw, [(char_name, HUD_TEXT_INK, 1.0, True)], title_px, black=True)
+    pos_w, pos_h, pos_top = (
+        _measure_runs(pdraw, [(pos_pill_text, "#3B527A", 1.0, True)], pos_px, black=False)
+        if pos_pill_text
+        else (0, 0, 0)
+    )
+    fw, fh, ftop = (
+        _measure_runs(pdraw, [(clean_focus, "#FFFFFF", 0.92, True)], tag_px, black=True)
+        if clean_focus
+        else (0, 0, 0)
+    )
+
+    header_h = max(int(round(36 * scale * ss)), av_px + 12 * ss, th + 14 * ss)
+    tag_pad_l = int(round(9 * scale * ss))
+    tag_pad_r = int(round(9 * scale * ss))
+    tag_pill_w = tw + tag_pad_l + tag_pad_r + int(round(slant * 0.45))
+    pos_pill_w = (pos_w + int(round(12 * scale * ss))) if pos_pill_text else 0
+    focus_pill_w = (fw + int(round(16 * scale * ss))) if clean_focus else 0
+
+    header_content_w = (
+        pad_x
+        + av_px
+        + int(round(7 * scale * ss))
+        + tag_pill_w
+        + int(round(9 * scale * ss))
+        + nw
+        + (int(round(7 * scale * ss)) + pos_pill_w if pos_pill_w else 0)
+        + (int(round(16 * scale * ss)) + focus_pill_w if focus_pill_w else int(round(20 * scale * ss)))
+        + pad_x
+    )
+
+    # 2. 测量笔记行（先统一计算左侧徽章等宽，视觉整齐成一条线）
+    measured_rows: list[dict] = []
+    badge_pad_x = int(round(8 * scale * ss))
+    max_badge_w = int(round(68 * scale * ss))
+    for r in rows:
+        btxt = _strip_unsupported_emoji(str(r.get("badge_text") or "").strip())
+        bw, bh, btop = _measure_runs(pdraw, [(btxt, "#FFFFFF", 1.0, True)], badge_px, black=True)
+        max_badge_w = max(max_badge_w, bw + badge_pad_x * 2)
+
+    row_gap_after_badge = int(round(9 * scale * ss))
+    sp_pad_x = int(round(8 * scale * ss))
+    sp_min_gap = int(round(12 * scale * ss))
+    row_h = int(round(25 * scale * ss))
+    max_row_w = 0
+
+    for r in rows:
+        btxt = _strip_unsupported_emoji(str(r.get("badge_text") or "").strip())
+        bw, bh, btop = _measure_runs(pdraw, [(btxt, "#FFFFFF", 1.0, True)], badge_px, black=True)
+        is_primary = bool(r.get("primary", False))
+        name_fg = HUD_TEXT_INK if is_primary else "#334155"
+        left_nm = _strip_unsupported_emoji(str(r.get("left_name") or ""))
+        right_nm = _strip_unsupported_emoji(str(r.get("right_name") or ""))
+        left_sc = int(r.get("left_score") or 0)
+        right_sc = int(r.get("right_score") or 0)
+        right_is_b = bool(r.get("right_is_borrow", False))
+        friend_s = _strip_unsupported_emoji(str(r.get("friend") or "").strip())
+        sp_s = _strip_unsupported_emoji(str(r.get("superpower") or "").strip())
+
+        runs: list[tuple[str, str, float, bool]] = []
+        runs.append((left_nm, name_fg, 1.0, is_primary))
+        if left_sc > 0:
+            runs.append((f" {left_sc}", "#64748B", 0.88, False))
+        runs.append(("  +  ", "#94A3B8", 0.92, False))
+        if right_is_b:
+            runs.append(("借 ", "#047857", 0.94, True))
+        runs.append((right_nm, name_fg, 1.0, is_primary))
+        if right_sc > 0:
+            runs.append((f" {right_sc}", "#64748B", 0.88, False))
+        if friend_s:
+            runs.append((f" · {friend_s}", "#526585", 0.88, False))
+
+        mw, mh, mtop = _measure_runs(pdraw, runs, row_px, black=False)
+        sp_w, sp_h, sp_top = (
+            _measure_runs(pdraw, [(sp_s, "#7C3AED", 1.0, True)], sp_px, black=False)
+            if sp_s
+            else (0, 0, 0)
+        )
+        sp_pill_w = (sp_w + sp_pad_x * 2) if sp_s else 0
+        line_w = pad_x + max_badge_w + row_gap_after_badge + mw + (sp_min_gap + sp_pill_w if sp_pill_w else 0) + pad_x
+        max_row_w = max(max_row_w, line_w)
+        measured_rows.append({
+            "raw": r,
+            "badge_text": btxt,
+            "badge_tone": str(r.get("badge_tone") or "blue"),
+            "bw": bw,
+            "bh": bh,
+            "btop": btop,
+            "runs": runs,
+            "mw": mw,
+            "mh": mh,
+            "mtop": mtop,
+            "sp_text": sp_s,
+            "sp_w": sp_w,
+            "sp_h": sp_h,
+            "sp_top": sp_top,
+            "sp_pill_w": sp_pill_w,
+        })
+
+    hint_runs: list[tuple[str, str, float, bool]] = []
+    hint_w, hint_h, hint_top = 0, 0, 0
+    if note_hint:
+        hint_runs = [(f"● {note_hint}", "#64748B", 1.0, False)]
+        hint_w, hint_h, hint_top = _measure_runs(pdraw, hint_runs, foot_px, black=False)
+        max_row_w = max(max_row_w, pad_x * 2 + hint_w)
+
+    # 3. 测量 5 枚器材微卡片
+    eq_h = int(round(29 * scale * ss))
+    eq_icon_px = int(round(20 * scale * ss))
+    eq_gap = int(round(6 * scale * ss))
+    eq_pad_l = int(round(6 * scale * ss))
+    eq_pad_r = int(round(6 * scale * ss))
+    eq_inner_gap = int(round(5 * scale * ss))
+    stat_box_w = int(round(18 * scale * ss))
+    stat_box_h = int(round(18 * scale * ss))
+
+    measured_eqs: list[dict] = []
+    total_eq_w = 0
+    for it in equip_items:
+        nm = _strip_unsupported_emoji(str(it.get("name") or "")[:4])
+        pref = _strip_unsupported_emoji(str(it.get("pref") or "")[:1])
+        is_b = bool(it.get("is_borrow", False))
+        is_act = bool(it.get("active", True))
+        icon_im = _load_equip_icon_rgba(str(it.get("icon_path") or ""), eq_icon_px, max(4, int(round(4 * scale * ss))))
+
+        fg_nm = "#047857" if is_b else (HUD_TEXT_INK if is_act else "#64748B")
+        nw_e, nh_e, ntop_e = _measure_runs(pdraw, [(nm, fg_nm, 1.0, is_b or is_act)], eq_px, black=False)
+        tag_s = "借" if is_b else (pref if (is_act and pref) else ("白" if not is_act else ""))
+        tw_e, th_e, ttop_e = (
+            _measure_runs(pdraw, [(tag_s, "#FFFFFF", 1.0, True)], stat_px, black=True)
+            if tag_s
+            else (0, 0, 0)
+        )
+        tbox_w = max(stat_box_w, tw_e + int(round(7 * scale * ss))) if tag_s else 0
+        chip_w = (
+            eq_pad_l
+            + (eq_icon_px + eq_inner_gap if icon_im is not None else 0)
+            + (tbox_w + int(round(4 * scale * ss)) if (is_b and tag_s) else 0)
+            + nw_e
+            + (int(round(5 * scale * ss)) + tbox_w if (not is_b and tag_s) else 0)
+            + eq_pad_r
+        )
+        measured_eqs.append({
+            "name": nm,
+            "pref": pref,
+            "is_borrow": is_b,
+            "active": is_act,
+            "icon": icon_im,
+            "fg": fg_nm,
+            "nw": nw_e,
+            "nh": nh_e,
+            "ntop": ntop_e,
+            "tag": tag_s,
+            "tw": tw_e,
+            "th": th_e,
+            "ttop": ttop_e,
+            "tbox_w": tbox_w,
+            "chip_w": chip_w,
+        })
+        total_eq_w += chip_w
+    if measured_eqs:
+        total_eq_w += eq_gap * (len(measured_eqs) - 1) + pad_x * 2
+
+    # 4. 测量底栏（阵型 ｜ 星愿 + 可选预警行）
+    foot_runs: list[tuple[str, str, float, bool]] = []
+    if is_generic_equip:
+        gen_txt = f"通用毕业 5 卡推荐 · 阵型 {formation_short}" if formation_short else "通用毕业 5 卡推荐"
+        foot_runs.append((gen_txt, "#1D4ED8", 1.0, True))
+    elif formation_short:
+        foot_runs.append(("阵型 ", "#64748B", 1.0, False))
+        pat_fg = "#047857" if formation_tone == "green" else "#1E293B"
+        foot_runs.append((formation_short, pat_fg, 1.0, True))
+    if wish_short:
+        if foot_runs:
+            foot_runs.append(("   |   ", "#CBD5E1", 0.95, False))
+        foot_runs.append(("星愿 ", "#7C3AED", 1.0, False))
+        foot_runs.append((wish_short, "#5B21B6", 1.0, True))
+
+    foot_w, foot_h, foot_top = _measure_runs(pdraw, foot_runs, foot_px, black=False) if foot_runs else (0, 0, 0)
+    footer_content_w = (pad_x * 2 + foot_w) if foot_runs else 0
+
+    measured_alerts: list[dict] = []
+    al_pill_pad_x = int(round(6 * scale * ss))
+    al_pill_gap = int(round(6 * scale * ss))
+    for al in alerts:
+        raw_t = al["text"]
+        if "：" in raw_t and len(raw_t.split("：", 1)[0]) <= 4:
+            al_tag, al_body = raw_t.split("：", 1)
+        else:
+            al_tag = "同步" if al["tone"] == "green" else "提示"
+            al_body = raw_t
+        if al["tone"] == "rose":
+            p_bg, p_bd, p_fg, b_fg = ((255, 228, 230), (253, 164, 175), "#BE123C", "#9F1239")
+        elif al["tone"] == "green":
+            p_bg, p_bd, p_fg, b_fg = ((209, 250, 229), (110, 231, 183), "#047857", "#065F46")
+        else:
+            p_bg, p_bd, p_fg, b_fg = ((254, 243, 199), (252, 211, 77), "#B45309", "#92400E")
+        tw_a, th_a, ttop_a = _measure_runs(pdraw, [(al_tag, p_fg, 1.0, True)], stat_px, black=True)
+        tpill_w = tw_a + al_pill_pad_x * 2
+        bruns = [(al_body.strip(), b_fg, 1.0, False)]
+        bw_a, bh_a, btop_a = _measure_runs(pdraw, bruns, foot_px, black=False)
+        measured_alerts.append({
+            "tag": al_tag,
+            "p_bg": p_bg,
+            "p_bd": p_bd,
+            "p_fg": p_fg,
+            "tw": tw_a,
+            "th": th_a,
+            "ttop": ttop_a,
+            "tpill_w": tpill_w,
+            "bruns": bruns,
+            "bh": bh_a,
+            "btop": btop_a,
+        })
+        footer_content_w = max(footer_content_w, pad_x * 2 + tpill_w + al_pill_gap + bw_a)
+
+    # 5. 汇总卡片总宽高（紧凑贴合，无多余白边）
+    min_card_w = int(round(410 * scale * ss))
+    card_w = max(min_card_w, header_content_w, max_row_w, total_eq_w, footer_content_w)
+
+    body_pad_top = int(round(9 * scale * ss))
+    row_spacing = int(round(5 * scale * ss))
+    section_gap = int(round(8 * scale * ss))
+    body_pad_bot = int(round(9 * scale * ss))
+
+    cur_y = header_h + body_pad_top
+    row_ys: list[int] = []
+    for i in range(len(measured_rows)):
+        row_ys.append(cur_y)
+        cur_y += row_h + (row_spacing if i < len(measured_rows) - 1 else 0)
+    hint_y = 0
+    if hint_runs:
+        if measured_rows:
+            cur_y += int(round(4 * scale * ss))
+        hint_y = cur_y
+        cur_y += int(round(18 * scale * ss))
+
+    eq_y = 0
+    if measured_eqs:
+        if measured_rows or hint_runs:
+            cur_y += section_gap
+        eq_y = cur_y
+        cur_y += eq_h
+
+    cur_y += body_pad_bot
+    has_footer = bool(foot_runs or measured_alerts)
+    footer_y = cur_y
+    footer_line_h = int(round(27 * scale * ss))
+    alert_line_h = int(round(23 * scale * ss))
+    footer_h = 0
+    if has_footer:
+        if foot_runs:
+            footer_h += footer_line_h
+        if measured_alerts:
+            footer_h += alert_line_h * len(measured_alerts) + int(round(5 * scale * ss))
+
+    card_h = footer_y + footer_h
+    shadow_dx = 2 * ss
+    shadow_dy = 2 * ss
+    x0 = 3 * ss
+    y0 = 3 * ss
+    win_w2 = card_w + x0 + 3 * ss + shadow_dx
+    win_h2 = card_h + y0 + 3 * ss + shadow_dy
+    win_w2 += win_w2 % ss
+    win_h2 += win_h2 % ss
+    rad = min(int(round(12.0 * scale * ss)), header_h // 2)
+
+    card_pts = _build_rounded_card_polygon(x0, y0, card_w, card_h, rad)
+    shadow_pts = _build_rounded_card_polygon(x0 + shadow_dx, y0 + shadow_dy, card_w, card_h, rad)
+
+    canvas = Image.new("RGBA", (win_w2, win_h2), (0, 0, 0, 0))
+
+    # ── 1. 轻巧 2px 硬偏移阴影 ──
+    sh_mask = Image.new("L", (win_w2, win_h2), 0)
+    ImageDraw.Draw(sh_mask).polygon(shadow_pts, fill=255)
+    sh_layer = Image.new("RGBA", (win_w2, win_h2), (0, 0, 0, 0))
+    sh_layer.paste(Image.new("RGBA", (win_w2, win_h2), _rgba_f_to_255(HUD_SHADOW_RGBA)), (0, 0), sh_mask)
+    canvas = Image.alpha_composite(canvas, sh_layer)
+
+    # ── 2. 主体画纸奶白底板 (#F8FCFF) ──
+    body_mask = Image.new("L", (win_w2, win_h2), 0)
+    ImageDraw.Draw(body_mask).polygon(card_pts, fill=255)
+    bg_layer = Image.new("RGBA", (win_w2, win_h2), (0, 0, 0, 0))
+    bg_layer.paste(Image.new("RGBA", (win_w2, win_h2), (248, 252, 255, 252)), (0, 0), body_mask)
+    canvas = Image.alpha_composite(canvas, bg_layer)
+
+    # ── 3. 顶栏浅冰蓝衬底 + 右端极淡速度线（严格裁切于主卡片圆角内） ──
+    hdr_rect_mask = Image.new("L", (win_w2, win_h2), 0)
+    ImageDraw.Draw(hdr_rect_mask).rectangle([x0, y0, x0 + card_w, y0 + header_h], fill=255)
+    hdr_clip_mask = ImageChops.darker(body_mask, hdr_rect_mask)
+    hdr_layer = Image.new("RGBA", (win_w2, win_h2), (0, 0, 0, 0))
+    hdr_layer.paste(Image.new("RGBA", (win_w2, win_h2), (239, 245, 255, 252)), (0, 0), hdr_clip_mask)
+    canvas = Image.alpha_composite(canvas, hdr_layer)
+    canvas = _draw_right_speed_lines(canvas, hdr_clip_mask, x0, y0, card_w, header_h, slant, tag_top, ss)
+
+    # ── 4. 底栏浅冰蓝衬底（严格裁切于主卡片圆角内） ──
+    if has_footer:
+        ft_rect_mask = Image.new("L", (win_w2, win_h2), 0)
+        ImageDraw.Draw(ft_rect_mask).rectangle([x0, y0 + footer_y, x0 + card_w, y0 + card_h], fill=255)
+        ft_clip_mask = ImageChops.darker(body_mask, ft_rect_mask)
+        ft_layer = Image.new("RGBA", (win_w2, win_h2), (0, 0, 0, 0))
+        ft_layer.paste(Image.new("RGBA", (win_w2, win_h2), (238, 244, 255, 250)), (0, 0), ft_clip_mask)
+        canvas = Image.alpha_composite(canvas, ft_layer)
+
+    # 顶栏与底栏 1px 细腻分割线
+    div_draw = ImageDraw.Draw(canvas)
+    div_draw.line([(x0 + 1, y0 + header_h), (x0 + card_w - 1, y0 + header_h)], fill=(214, 227, 250, 235), width=max(1, ss))
+    if has_footer:
+        div_draw.line([(x0 + 1, y0 + footer_y), (x0 + card_w - 1, y0 + footer_y)], fill=(214, 227, 250, 235), width=max(1, ss))
+
+    # ── 5. 顶栏元素：24×24 Q版头像 + 左侧斜切宝蓝标签 + 角色名 + 位置微胶囊 + 可选偏科胶囊 ──
+    av_img = load_q_avatar_rgba(norm_cid, size_px=av_px, base_dir=avatar_base_dir, ring_width_px=av_ring_w)
+    if av_img is not None:
+        av_layer = Image.new("RGBA", (win_w2, win_h2), (0, 0, 0, 0))
+        av_layer.paste(av_img, (int(round(x0 + pad_x)), int(round(y0 + (header_h - av_px) * 0.5))), av_img)
+        canvas = Image.alpha_composite(canvas, av_layer)
+
+    tx = x0 + pad_x + av_px + int(round(7 * scale * ss))
+    ty = y0 + int(round(6 * scale * ss))
+    th_box = header_h - int(round(12 * scale * ss))
+    t_rad = min(int(round(6.5 * scale * ss)), th_box // 2)
+    tag_mask = Image.new("L", (win_w2, win_h2), 0)
+    t_draw = ImageDraw.Draw(tag_mask)
+    t_draw.rounded_rectangle([tx, ty, tx + tag_pill_w - slant * 0.35, ty + th_box], radius=t_rad, fill=255)
+    t_draw.polygon(
+        [
+            (tx + tag_pill_w * 0.5, ty),
+            (tx + tag_pill_w, ty),
+            (tx + tag_pill_w - slant * 0.85, ty + th_box),
+            (tx + tag_pill_w * 0.5, ty + th_box),
+        ],
+        fill=255,
+    )
+    t_grad = _make_vertical_gradient(win_w2, win_h2, ty, ty + th_box, tag_top, tag_bot)
+    t_layer = Image.new("RGBA", (win_w2, win_h2), (0, 0, 0, 0))
+    t_layer.paste(t_grad, (0, 0), tag_mask)
+    canvas = Image.alpha_composite(canvas, t_layer)
+
+    name_x = tx + tag_pill_w + int(round(9 * scale * ss))
+    if pos_pill_w:
+        px_pill = name_x + nw + int(round(7 * scale * ss))
+        py_pill = y0 + int(round((header_h - int(round(20 * scale * ss))) * 0.5))
+        ph_pill = int(round(20 * scale * ss))
+        ImageDraw.Draw(canvas).rounded_rectangle(
+            [px_pill, py_pill, px_pill + pos_pill_w, py_pill + ph_pill],
+            radius=min(int(round(6 * scale * ss)), ph_pill // 2),
+            fill=(226, 236, 255, 255),
+            outline=(191, 211, 248, 255),
+            width=max(1, int(round(1.0 * ss))),
+        )
+
+    if clean_focus:
+        fx = x0 + card_w - pad_x - focus_pill_w
+        f_rad = min(int(round(7.0 * scale * ss)), th_box // 2)
+        f_mask = Image.new("L", (win_w2, win_h2), 0)
+        ImageDraw.Draw(f_mask).rounded_rectangle([fx, ty, fx + focus_pill_w, ty + th_box], radius=f_rad, fill=255)
+        f_grad = _make_vertical_gradient(
+            win_w2,
+            win_h2,
+            ty,
+            ty + th_box,
+            (255 / 255.0, 81 / 255.0, 38 / 255.0),
+            (224 / 255.0, 58 / 255.0, 18 / 255.0),
+        )
+        f_layer = Image.new("RGBA", (win_w2, win_h2), (0, 0, 0, 0))
+        f_layer.paste(f_grad, (0, 0), f_mask)
+        ImageDraw.Draw(f_layer).rounded_rectangle(
+            [fx, ty, fx + focus_pill_w, ty + th_box],
+            radius=f_rad,
+            outline=_rgba_f_to_255(HUD_INK_STROKE_RGBA),
+            width=max(2, int(round(1.1 * ss))),
+        )
+        canvas = Image.alpha_composite(canvas, f_layer)
+
+    tdraw = ImageDraw.Draw(canvas)
+    _draw_runs(tdraw, tx + tag_pad_l, ty, th_box, [(tag_text, "#FFFFFF", 1.0, True)], tag_px, True, th, ttop)
+    _draw_runs(tdraw, name_x, y0, header_h, [(char_name, HUD_TEXT_INK, 1.0, True)], title_px, True, nh, ntop)
+    if pos_pill_w:
+        px_pill = name_x + nw + int(round(7 * scale * ss))
+        py_pill = y0 + int(round((header_h - int(round(20 * scale * ss))) * 0.5))
+        ph_pill = int(round(20 * scale * ss))
+        _draw_runs(
+            tdraw,
+            px_pill + int(round(6 * scale * ss)),
+            py_pill,
+            ph_pill,
+            [(pos_pill_text, "#3B527A", 1.0, True)],
+            pos_px,
+            False,
+            pos_h,
+            pos_top,
+        )
+    if clean_focus:
+        fx = x0 + card_w - pad_x - focus_pill_w
+        _draw_runs(tdraw, fx + int(round(8 * scale * ss)), ty, th_box, [(clean_focus, "#FFFFFF", 0.92, True)], tag_px, True, fh, ftop)
+
+    # ── 6. 笔记推荐行 ──
+    b_box_h = int(round(21 * scale * ss))
+    b_rad = int(round(6 * scale * ss))
+    for mr, ry_rel in zip(measured_rows, row_ys):
+        ry = y0 + ry_rel
+        bx = x0 + pad_x
+        by = ry + (row_h - b_box_h) // 2
+        tone = mr["badge_tone"]
+        if tone == "soft_blue":
+            ImageDraw.Draw(canvas).rounded_rectangle(
+                [bx, by, bx + max_badge_w, by + b_box_h],
+                radius=b_rad,
+                fill=(234, 242, 255, 255),
+                outline=(186, 209, 250, 255),
+                width=max(1, int(round(1.0 * ss))),
+            )
+            b_fg = "#1D4ED8"
+        else:
+            if tone == "orange":
+                bt, bb = (255 / 255.0, 81 / 255.0, 38 / 255.0), (224 / 255.0, 58 / 255.0, 18 / 255.0)
+            elif tone == "green":
+                bt, bb = (16 / 255.0, 185 / 255.0, 129 / 255.0), (4 / 255.0, 120 / 255.0, 87 / 255.0)
+            else:
+                bt, bb = (27 / 255.0, 91 / 255.0, 255 / 255.0), (17 / 255.0, 57 / 255.0, 166 / 255.0)
+            bm = Image.new("L", (win_w2, win_h2), 0)
+            ImageDraw.Draw(bm).rounded_rectangle([bx, by, bx + max_badge_w, by + b_box_h], radius=b_rad, fill=255)
+            bg_grad = _make_vertical_gradient(win_w2, win_h2, by, by + b_box_h, bt, bb)
+            bl = Image.new("RGBA", (win_w2, win_h2), (0, 0, 0, 0))
+            bl.paste(bg_grad, (0, 0), bm)
+            canvas = Image.alpha_composite(canvas, bl)
+            b_fg = "#FFFFFF"
+
+        tdraw = ImageDraw.Draw(canvas)
+        b_tx = bx + (max_badge_w - mr["bw"]) * 0.5
+        _draw_runs(tdraw, b_tx, by, b_box_h, [(mr["badge_text"], b_fg, 1.0, True)], badge_px, tone != "soft_blue", mr["bh"], mr["btop"])
+
+        main_x = bx + max_badge_w + row_gap_after_badge
+        _draw_runs(tdraw, main_x, ry, row_h, mr["runs"], row_px, False, mr["mh"], mr["mtop"])
+
+        if mr["sp_pill_w"] > 0:
+            sp_h_box = int(round(20 * scale * ss))
+            sp_x = x0 + card_w - pad_x - mr["sp_pill_w"]
+            sp_y = ry + (row_h - sp_h_box) // 2
+            ImageDraw.Draw(canvas).rounded_rectangle(
+                [sp_x, sp_y, sp_x + mr["sp_pill_w"], sp_y + sp_h_box],
+                radius=min(int(round(6 * scale * ss)), sp_h_box // 2),
+                fill=(243, 232, 255, 255),
+                outline=(221, 214, 254, 255),
+                width=max(1, int(round(1.0 * ss))),
+            )
+            tdraw = ImageDraw.Draw(canvas)
+            _draw_runs(
+                tdraw,
+                sp_x + sp_pad_x,
+                sp_y,
+                sp_h_box,
+                [(mr["sp_text"], "#7C3AED", 1.0, True)],
+                sp_px,
+                False,
+                mr["sp_h"],
+                mr["sp_top"],
+            )
+
+    if hint_runs:
+        tdraw = ImageDraw.Draw(canvas)
+        _draw_runs(tdraw, x0 + pad_x, y0 + hint_y, int(round(18 * scale * ss)), hint_runs, foot_px, False, hint_h, hint_top)
+
+    # ── 7. 5 枚本命器材圆角微卡片 ──
+    if measured_eqs:
+        eq_rad = int(round(7 * scale * ss))
+        ex = x0 + pad_x
+        ey = y0 + eq_y
+        # 若卡片因顶栏/笔记更宽，轻微均分多余间隙让 5 枚器材整齐对齐卡片左右边缘（上限 +10px/格防过散）
+        avail_eq_w = card_w - pad_x * 2
+        raw_chips_w = sum(m["chip_w"] for m in measured_eqs)
+        extra_gap = 0
+        if len(measured_eqs) > 1 and avail_eq_w > raw_chips_w + eq_gap * (len(measured_eqs) - 1):
+            extra_gap = min(
+                int(round(8 * scale * ss)),
+                (avail_eq_w - raw_chips_w - eq_gap * (len(measured_eqs) - 1)) // (len(measured_eqs) - 1),
+            )
+        step_gap = eq_gap + extra_gap
+
+        for me in measured_eqs:
+            cw = me["chip_w"]
+            if me["is_borrow"]:
+                c_fill = (236, 253, 245, 255)
+                c_outline = (110, 231, 183, 255)
+            elif me["active"]:
+                c_fill = (255, 255, 255, 255)
+                c_outline = (203, 216, 240, 255)
+            else:
+                c_fill = (241, 245, 249, 255)
+                c_outline = (203, 213, 225, 255)
+
+            ImageDraw.Draw(canvas).rounded_rectangle(
+                [ex, ey, ex + cw, ey + eq_h],
+                radius=eq_rad,
+                fill=c_fill,
+                outline=c_outline,
+                width=max(1, int(round(1.1 * ss))),
+            )
+
+            cx = ex + eq_pad_l
+            if me["icon"] is not None:
+                iy = ey + (eq_h - eq_icon_px) // 2
+                il = Image.new("RGBA", (win_w2, win_h2), (0, 0, 0, 0))
+                il.paste(me["icon"], (int(round(cx)), int(round(iy))), me["icon"])
+                canvas = Image.alpha_composite(canvas, il)
+                cx += eq_icon_px + eq_inner_gap
+
+            if me["is_borrow"] and me["tag"]:
+                tbw = me["tbox_w"]
+                tby = ey + (eq_h - stat_box_h) // 2
+                ImageDraw.Draw(canvas).rounded_rectangle(
+                    [cx, tby, cx + tbw, tby + stat_box_h],
+                    radius=int(round(4.5 * scale * ss)),
+                    fill=(5, 150, 105, 255),
+                )
+                tdraw = ImageDraw.Draw(canvas)
+                _draw_runs(
+                    tdraw,
+                    cx + (tbw - me["tw"]) * 0.5,
+                    tby,
+                    stat_box_h,
+                    [(me["tag"], "#FFFFFF", 1.0, True)],
+                    stat_px,
+                    True,
+                    me["th"],
+                    me["ttop"],
+                )
+                cx += tbw + int(round(4 * scale * ss))
+
+            tdraw = ImageDraw.Draw(canvas)
+            _draw_runs(tdraw, cx, ey, eq_h, [(me["name"], me["fg"], 1.0, me["is_borrow"] or me["active"])], eq_px, False, me["nh"], me["ntop"])
+            cx += me["nw"]
+
+            if not me["is_borrow"] and me["tag"]:
+                cx += int(round(5 * scale * ss))
+                tbw = me["tbox_w"]
+                tby = ey + (eq_h - stat_box_h) // 2
+                if me["active"]:
+                    s_bg, s_bd, s_fg = _PREGAME_STAT_PILL_STYLES.get(
+                        me["tag"],
+                        ((238, 244, 255), (191, 211, 248), "#334155"),
+                    )
+                else:
+                    s_bg, s_bd, s_fg = ((226, 232, 240), (203, 213, 225), "#64748B")
+                ImageDraw.Draw(canvas).rounded_rectangle(
+                    [cx, tby, cx + tbw, tby + stat_box_h],
+                    radius=int(round(4.5 * scale * ss)),
+                    fill=(s_bg[0], s_bg[1], s_bg[2], 255),
+                    outline=(s_bd[0], s_bd[1], s_bd[2], 255),
+                    width=max(1, int(round(0.9 * ss))),
+                )
+                tdraw = ImageDraw.Draw(canvas)
+                _draw_runs(
+                    tdraw,
+                    cx + (tbw - me["tw"]) * 0.5,
+                    tby,
+                    stat_box_h,
+                    [(me["tag"], s_fg, 1.0, True)],
+                    stat_px,
+                    False,
+                    me["th"],
+                    me["ttop"],
+                )
+
+            ex += cw + step_gap
+
+    # ── 8. 底栏（阵型 ｜ 星愿 + 可选短提醒） ──
+    if has_footer:
+        tdraw = ImageDraw.Draw(canvas)
+        fy_cur = y0 + footer_y
+        if foot_runs:
+            _draw_runs(tdraw, x0 + pad_x, fy_cur, footer_line_h, foot_runs, foot_px, False, foot_h, foot_top)
+            fy_cur += footer_line_h
+        al_pill_h = int(round(18 * scale * ss))
+        for ma in measured_alerts:
+            ax = x0 + pad_x
+            ay = fy_cur + (alert_line_h - al_pill_h) // 2
+            p_bg = ma["p_bg"]
+            p_bd = ma["p_bd"]
+            ImageDraw.Draw(canvas).rounded_rectangle(
+                [ax, ay, ax + ma["tpill_w"], ay + al_pill_h],
+                radius=int(round(4.5 * scale * ss)),
+                fill=(p_bg[0], p_bg[1], p_bg[2], 255),
+                outline=(p_bd[0], p_bd[1], p_bd[2], 255),
+                width=max(1, int(round(0.9 * ss))),
+            )
+            tdraw = ImageDraw.Draw(canvas)
+            _draw_runs(
+                tdraw,
+                ax + al_pill_pad_x,
+                ay,
+                al_pill_h,
+                [(ma["tag"], ma["p_fg"], 1.0, True)],
+                stat_px,
+                True,
+                ma["th"],
+                ma["ttop"],
+            )
+            _draw_runs(
+                tdraw,
+                ax + ma["tpill_w"] + al_pill_gap,
+                fy_cur,
+                alert_line_h,
+                ma["bruns"],
+                foot_px,
+                False,
+                ma["bh"],
+                ma["btop"],
+            )
+            fy_cur += alert_line_h
+
+    # ── 9. 最外层 1.5px 深墨蓝外描边 (#142342)（统一连续轮廓，零锯齿） ──
+    border_w = max(3, int(round(1.5 * ss)))
+    border_layer = Image.new("RGBA", (win_w2, win_h2), (0, 0, 0, 0))
+    ImageDraw.Draw(border_layer).line(
+        card_pts + [card_pts[0], card_pts[1]],
+        fill=_rgba_f_to_255(HUD_INK_STROKE_RGBA),
+        width=border_w,
+        joint="curve",
+    )
+    canvas = Image.alpha_composite(canvas, border_layer)
 
     out = canvas.resize((win_w2 // ss, win_h2 // ss), Image.Resampling.LANCZOS)
     _BADGE_IMG_CACHE[cache_key] = out

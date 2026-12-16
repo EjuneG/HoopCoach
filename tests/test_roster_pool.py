@@ -290,15 +290,37 @@ class TestRosterPoolCore(unittest.TestCase):
             rest = rp.restore_roster_card("1002_9662_PF", pool_path=pool_path)
             self.assertTrue(rest["ok"])
             self.assertTrue(rest["restored"])
+            self.assertEqual(rest["restored_count"], 1)
             self.assertEqual(rest["active_total"], 2)
             self.assertEqual(rest["archived_total"], 1)
             self.assertNotIn("archived_at", rest["card"])
+
+            # 2b. 再次批量归档两张后，批量一键撤销还原全部两张
+            arch2 = rp.archive_roster_cards(
+                ["1002_9662_PF", "1002_9939_PF"],
+                reason="manual_decomposed",
+                pool_path=pool_path,
+            )
+            self.assertTrue(arch2["ok"])
+            self.assertEqual(arch2["active_total"], 0)
+            self.assertEqual(arch2["archived_total"], 3)
+
+            rest_batch = rp.restore_roster_cards(
+                ["1002_9662_PF", "1002_9939_PF"],
+                pool_path=pool_path,
+            )
+            self.assertTrue(rest_batch["ok"])
+            self.assertEqual(rest_batch["restored_count"], 2)
+            self.assertEqual(rest_batch["active_total"], 2)
+            self.assertEqual(rest_batch["archived_total"], 1)
 
             # 3. 归档/还原不存在的卡应优雅返回 ok=False
             bad_a = rp.archive_roster_cards("9999_1000_PG", pool_path=pool_path)
             self.assertFalse(bad_a["ok"])
             bad_r = rp.restore_roster_card("9999_1000_PG", pool_path=pool_path)
             self.assertFalse(bad_r["ok"])
+            bad_rb = rp.restore_roster_cards(["9999_1000_PG", "9999_1001_SG"], pool_path=pool_path)
+            self.assertFalse(bad_rb["ok"])
 
 
 if __name__ == "__main__":

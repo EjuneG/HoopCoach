@@ -735,12 +735,14 @@ def sync_equip_pool(
             "last_authoritative_sweep_mtime": 0.0,
         }
         has_existing_cache = os.path.exists(EQUIP_POOL_FILE)
+        prev_serialized: Optional[str] = None
         if has_existing_cache:
             try:
                 with open(EQUIP_POOL_FILE, "r", encoding="utf-8") as f:
                     loaded = json.load(f)
                 if isinstance(loaded, dict):
                     cached.update(loaded)
+                    prev_serialized = json.dumps(loaded, sort_keys=True, ensure_ascii=False)
             except Exception:
                 pass
 
@@ -1012,12 +1014,19 @@ def sync_equip_pool(
         }
         if isinstance(cached.get("authoritative_sweep_owned_ids"), list) and last_sweep_mtime > 0.0:
             raw_result["authoritative_sweep_owned_ids"] = list(cached["authoritative_sweep_owned_ids"])
-        try:
-            _atomic_write_json(EQUIP_POOL_FILE, raw_result)
-            _CACHED_DATA = None
-            _CACHED_MTIMES = None
-        except Exception:
-            pass
+        should_write = bool(effective_force or not has_existing_cache or prev_serialized is None)
+        if not should_write:
+            try:
+                should_write = json.dumps(raw_result, sort_keys=True, ensure_ascii=False) != prev_serialized
+            except Exception:
+                should_write = True
+        if should_write:
+            try:
+                _atomic_write_json(EQUIP_POOL_FILE, raw_result)
+                _CACHED_DATA = None
+                _CACHED_MTIMES = None
+            except Exception:
+                pass
         return apply_equip_overrides(raw_result, guide_db)
 
 
@@ -2001,17 +2010,48 @@ def check_lineup_and_equip_synergy(
     return []
 
 
-def format_equip_advice_hud_markup(core_id: int, focus_stat: Any = _UNSET) -> tuple[str, list[dict]]:
+def _format_hud_pattern_short(pat: Optional[dict]) -> tuple[str, str]:
+    """将阵型信息压缩为选人 HUD 专用的极简短标与色调（去 emoji、去括号复述）。"""
+    if not isinstance(pat, dict):
+        return "", "neutral"
+    shape = str(pat.get("shape") or "").strip()
+    if not shape:
+        return "", "neutral"
+    arch = str(pat.get("archetype") or "").strip()
+    if arch == "pvp_31":
+        return f"{shape} 极攻", "green"
+    if arch == "pvp_22":
+        return f"{shape} 专精", "green"
+    if arch == "hybrid":
+        return f"{shape} 半集中", "neutral"
+    return f"{shape} 均衡", "neutral"
+
+
+def _format_hud_wish_short(wish_headline: str) -> str:
+    """提炼纯星愿链路（如「豪门 → 爽文 → 权谋」），去掉冗余前后缀与括号。"""
+    raw = str(wish_headline or "").strip()
+    if not raw:
+        return ""
+    s = re.sub(r"（.*?）", "", raw)
+    s = s.replace("星愿标签组合：首选", "").replace("星愿：", "").replace("✨", "").strip()
+    s = s.strip("【】[] ")
+    return s
+
+
+def build_equip_hud_summary(core_id: int, focus_stat: Any = _UNSET) -> dict:
     """
-    返回供选人界面 HUD 嵌入的 (pango_markup_block, icon_strip_items)：
-    - pango_markup_block: 仅保留关键避坑/轮休换下/特殊星愿极简提醒（具体 5 张配卡直接由底部 22×22 图标条直观展示，不重复刷文字）
-    - icon_strip_items: [{"name": ..., "icon_path": ..., "pref": ..., "is_borrow": ...}, ...] 供 GTK 渲染 22×22 真实器材图标条
+    构建供选人界面 HUD 渲染的结构化器材与底栏摘要（双端共用单一真源）：
+    - icon_items: 5 枚器材图标卡元数据
+    - formation_short / formation_tone: 极简阵型短标（如「1+1+1+1 均衡」）
+    - wish_short: 纯星愿路线（如「豪门 → 爽文 → 权谋」）
+    - alerts: 仅在存在轮休换下或同技能不叠加避坑时输出简短提醒列表
+    - tip_markup: 极简 1 行底栏 Pango 富文本（兼容 Linux GTK / 无 Pillow 降级态）
     """
     rec = recommend_equipments_for_character(core_id, focus_stat=focus_stat)
     c = rec["character"]
-    lines = []
+    icon_items: list[dict] = []
+    alerts: list[dict] = []
 
-    icon_items = []
     used_owned = bool(rec["owned_loadout"] and len(rec["owned_loadout"]) >= 2)
     if used_owned:
         for item in rec["owned_loadout"]:
@@ -2035,10 +2075,12 @@ def format_equip_advice_hud_markup(core_id: int, focus_stat: Any = _UNSET) -> tu
         if rec["owned_benched"]:
             b0 = rec["owned_benched"][0]
             if not b0["skill_eval"]["active"]:
-                bnm = html.escape(b0["equip"]["name"])
-                lines.append(
-                    f"<span size='small' foreground='#BE123C'>▸ 轮休：<b>{bnm}</b>(金技不适配)</span>"
-                )
+                bnm = str(b0["equip"]["name"])
+                alerts.append({
+                    "tone": "rose",
+                    "text": f"轮休：{bnm}（金技不适配）",
+                    "markup": f"<span size='small' foreground='#BE123C'>▸ 轮休：<b>{html.escape(bnm)}</b>(金技不适配)</span>",
+                })
 
     if not icon_items and rec["bis_loadout"]:
         for item in rec["bis_loadout"][:5]:
@@ -2059,32 +2101,73 @@ def format_equip_advice_hud_markup(core_id: int, focus_stat: Any = _UNSET) -> tu
                 "borrow_friends": list(item.get("borrow_friends") or []),
             })
 
-    if used_owned:
-        active_pat = rec.get("owned_pattern") or {}
-        if active_pat.get("tag"):
-            pat_col = "#047857" if active_pat.get("archetype") in ("pvp_22", "pvp_31") else "#435370"
-            lines.append(f"<span size='small' foreground='{pat_col}'>阵型：{html.escape(active_pat['tag'])}</span>")
-    else:
-        bis_pat = rec.get("bis_pattern") or {}
-        pat_suffix = f" · 阵型：{html.escape(bis_pat['tag'])}" if bis_pat.get("tag") else ""
-        lines.append(
-            f"<span size='small' foreground='#1D4ED8'>▸ 通用毕业 5 卡推荐（暂未同步个人器材池）{pat_suffix}</span>"
-        )
-
-    if rec["wish_headline"]:
-        wh_short = re.sub(r"（.*?）", "", rec["wish_headline"]).replace("星愿标签组合：首选", "星愿：").strip()
-        lines.append(f"<span size='small' foreground='#9333EA'>{html.escape(wh_short)}</span>")
+    active_pat = (rec.get("owned_pattern") if used_owned else rec.get("bis_pattern")) or {}
+    formation_short, formation_tone = _format_hud_pattern_short(active_pat)
+    wish_short = _format_hud_wish_short(rec.get("wish_headline", ""))
 
     cid = int(c.get("id", 0))
     for rule in rec["non_stacking_rules"]:
         if cid in rule["actors"]:
             other_idx = 1 if rule["actors"][0] == cid else 0
-            other_name = rule["names"][other_idx]
-            lines.append(
-                f"<span size='small' foreground='#B45309'>▸ 避坑：与<b>{html.escape(other_name)}</b>『{html.escape(rule['talent'])}』不叠加</span>"
-            )
+            other_name = str(rule["names"][other_idx])
+            talent_nm = str(rule["talent"])
+            alerts.append({
+                "tone": "amber",
+                "text": f"避坑：与{other_name}「{talent_nm}」不叠加",
+                "markup": (
+                    f"<span size='small' foreground='#B45309'>▸ 避坑：与<b>{html.escape(other_name)}</b>"
+                    f"『{html.escape(talent_nm)}』不叠加</span>"
+                ),
+            })
 
-    return "\n".join(lines), icon_items
+    # 拼装极简底栏 Pango 富文本：阵型与星愿合并为清爽单行，仅有预警时追加次行
+    footer_parts: list[str] = []
+    if used_owned:
+        if formation_short:
+            pat_col = "#047857" if formation_tone == "green" else "#334155"
+            footer_parts.append(
+                f"<span size='small' foreground='#64748B'>阵型：</span>"
+                f"<span size='small' foreground='{pat_col}' weight='bold'>{html.escape(formation_short)}</span>"
+            )
+    else:
+        pat_suffix = f" · 阵型：{html.escape(formation_short)}" if formation_short else ""
+        footer_parts.append(
+            f"<span size='small' foreground='#1D4ED8'>通用毕业 5 卡推荐{pat_suffix}</span>"
+        )
+
+    if wish_short:
+        footer_parts.append(
+            f"<span size='small' foreground='#7C3AED'>星愿：</span>"
+            f"<span size='small' foreground='#6D28D9' weight='bold'>{html.escape(wish_short)}</span>"
+        )
+
+    lines: list[str] = []
+    if footer_parts:
+        sep = "<span size='small' foreground='#CBD5E1'>  ｜  </span>"
+        lines.append(sep.join(footer_parts))
+    for al in alerts:
+        lines.append(al["markup"])
+
+    return {
+        "icon_items": icon_items,
+        "used_owned": used_owned,
+        "is_generic_equip": not used_owned,
+        "formation_short": formation_short,
+        "formation_tone": formation_tone,
+        "wish_short": wish_short,
+        "alerts": alerts,
+        "tip_markup": "\n".join(lines),
+    }
+
+
+def format_equip_advice_hud_markup(core_id: int, focus_stat: Any = _UNSET) -> tuple[str, list[dict]]:
+    """
+    返回供选人界面 HUD 嵌入的 (pango_markup_block, icon_strip_items)：
+    - pango_markup_block: 精简 1 行底栏（阵型 + 星愿）及可选关键避坑提醒
+    - icon_strip_items: [{"name": ..., "icon_path": ..., "pref": ..., "is_borrow": ...}, ...]
+    """
+    summary = build_equip_hud_summary(core_id, focus_stat=focus_stat)
+    return summary["tip_markup"], summary["icon_items"]
 
 
 def resolve_char_query(query: str, chars_by_id: dict) -> Optional[int]:

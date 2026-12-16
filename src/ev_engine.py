@@ -3788,15 +3788,22 @@ def calc_shop_facility_book_p5_ev(
     train_counts = state.get("train_counts", {}) or {}
     train_up_need = state.get("train_up_need", {}) or {}
 
+    actual_lv = int(focus_lvs.get(t_idx, 1))
+    actual_cnt = int(train_counts.get(t_idx, 0))
+    raw_need_t = int(train_up_need.get(t_idx, 0) or 0)
+
+    # 2026-12-15 实机日志实锤（希雅 ER=8 买 18020 & 佐久间 ER=17 事件直升）：
+    # 设施书/事件直接升级会完整保留当前累计点击数 train_counts（不清零），仅将升级门槛切换为新等级步长。
+    # 因此无论单买还是同维 I+II 叠买，均须保留真实 actual_cnt，彻底杜绝周末 DP 传 cur_lv_override=actual_lv 时误吞进度虚高 EV。
     if cur_lv_override is not None:
         cur_lv = max(1, min(5, int(cur_lv_override)))
-        cur_cnt = 0
-        step_need = max(1, int(FACILITY_UPGRADE_STEPS.get(cur_lv, 5)))
     else:
-        cur_lv = int(focus_lvs.get(t_idx, 1))
-        cur_cnt = int(train_counts.get(t_idx, 0))
-        raw_need_t = int(train_up_need.get(t_idx, 0) or 0)
-        step_need = raw_need_t if raw_need_t > 0 else max(1, int(FACILITY_UPGRADE_STEPS.get(cur_lv, 3)))
+        cur_lv = actual_lv
+    cur_cnt = actual_cnt
+    if cur_lv == actual_lv and raw_need_t > 0:
+        step_need = raw_need_t
+    else:
+        step_need = max(1, int(FACILITY_UPGRADE_STEPS.get(cur_lv, 6)))
     eff_lv = max(0, min(lv_gain, 5 - cur_lv))
 
     harvest_mask = build_future_train_harvest_mask(state)
@@ -3813,11 +3820,12 @@ def calc_shop_facility_book_p5_ev(
             return 0
         tot = first_rem
         for lv in range(start_lv + 1, target_lv):
-            tot += FACILITY_UPGRADE_STEPS.get(lv, 5)
+            tot += FACILITY_UPGRADE_STEPS.get(lv, 6)
         return tot
 
     new_lv = cur_lv + eff_lv
-    new_first_rem = FACILITY_UPGRADE_STEPS.get(new_lv, 5)
+    new_step_need = max(1, int(FACILITY_UPGRADE_STEPS.get(new_lv, 6)))
+    new_first_rem = max(1, new_step_need - cur_cnt)
 
     for target_lv in range(cur_lv + 1, 6):
         delta_net = calc_facility_level_step_net_ev(t_idx, target_lv - 1, state, strategy, p5_cfg=p5_cfg)
@@ -6286,7 +6294,7 @@ def get_weekday_gold_reserve(state: dict, strategy: Optional[dict] = None) -> tu
     ):
         deadline_r = int(gold_task.get("deadline_round", 31) or 31)
         target = int(gold_task.get("target", 650) or 650)
-        passive_match = sum(70 for mr in (8, 15, 29) if exp_r < mr <= deadline_r)
+        passive_match = sum(70 for mr in (8, 15, 29) if exp_r <= mr <= deadline_r)
         passive_sat = sum(sat_allow for sr in (6, 13, 20, 27) if exp_r < sr <= deadline_r) if sat_allow > 0 else 0
         passive_camp = 30 if exp_r < 10 <= deadline_r else 0
         task_reserve = max(0, target - passive_match - passive_sat - passive_camp)
@@ -6295,7 +6303,9 @@ def get_weekday_gold_reserve(state: dict, strategy: Optional[dict] = None) -> tu
     if not is_note_egg_exhausted(state):
         if week_no <= 4:
             sat_pending = sat_allow if day_idx < 5 else 0
-            fixed_before_sat = 30 if exp_r == 9 else 0
+            # 周一比赛日 (R08 / R15；R01 与海滩 R22 无比赛) 赛前逛店时即将开赛固定 +70 金；
+            # R08 / R09 距 R10 集训 (+30 金) 均未到账，与周末 DP 的 passive_next 口径严格对齐
+            fixed_before_sat = (70 if exp_r in (8, 15) else 0) + (30 if exp_r in (8, 9) else 0)
             note_reserve = max(0, 120 - sat_pending - fixed_before_sat)
         elif has_nogami and exp_r <= 40:
             # W5(R29~R33) / W6(R36~R40) 含野上阵容：周五野上额外出行仍可能刷出 #82（周六补助尚未入账，故不扣 sat_pending）
@@ -6325,9 +6335,10 @@ def calc_weekday_shop_potion_reserve(
     if not store_items:
         return 0, ""
     exp_r = infer_exp_round(state)
-    # R09(store_id=8 次日 R10 刷新) 与 R44(store_id=14 次日 R45 刷新) 货架药水次日即清空，
-    # 无法留到后天救命（且 R10 必有 +30 体集训），不应作为未来连训的预留金锁死同店手册/道具
-    if exp_r >= 46 or exp_r in (9, 44):
+    # R08/R09(store_id=8 次日 R10 刷新且必有 +30 体集训、R08 赛后更立发 +70 金) 与 R44(store_id=14 次日 R45 刷新)
+    # 货架药水即将清空或由赛后固定金覆盖，不应作为未来连训的预留金锁死同店设施书/手册；
+    # 其余周一比赛日 (R15/R29/R36/R43) 今日无训练耗体且赛后必发 +70 金，亦可直接覆盖次日买药预算。
+    if exp_r >= 46 or exp_r in (8, 9, 15, 29, 36, 43, 44):
         return 0, ""
 
     gold = int(state.get("gold", 0) or 0)
@@ -8219,12 +8230,20 @@ def _build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dic
         base_keep_ev = keep_gold_ev(end_gold_base, note_egg_bought=note_egg_bought)
         best_net_key = (0.0, 0)
         best_entry = None
+        cands_ref_inv = _pareto_inv_cands
         for spent_g, acc_ev, acc_w, picked_list in _pareto_inv_frontier:
             if spent_g > avail_gold:
                 break
             gold_opp = base_keep_ev - keep_gold_ev(max(0, end_gold_base - spent_g), note_egg_bought=note_egg_bought)
             net_exact = round(acc_ev - gold_opp, 2)
-            if net_exact > 0.0 and (net_exact, -spent_g) > best_net_key:
+            # 纯设施书组合与平日 eval_shop_facility_buy_advice 的 net_ev >= 3.0 门槛严格对齐，
+            # 防止 +0.1~+2.9 EV 的边缘设施书在周日推荐买、周一又因未达 3.0 门槛反悔不买
+            min_net_req = (
+                3.0
+                if (picked_list and all(cands_ref_inv[p_idx]["cat"] == "facility" for p_idx, _ in picked_list))
+                else 0.0
+            )
+            if net_exact >= min_net_req and net_exact > 0.0 and (net_exact, -spent_g) > best_net_key:
                 best_net_key = (net_exact, -spent_g)
                 best_entry = (spent_g, acc_ev, net_exact, acc_w, picked_list)
 
@@ -13581,6 +13600,198 @@ def eval_weekday_store_stat_buy_advice(
     }
 
 
+def _eval_weekday_stamina_potion_advice(
+    state: dict,
+    store_items: list,
+    scored_cmds: Optional[list] = None,
+    *,
+    sched_ctx: Optional[dict] = None,
+    strategy: Optional[dict] = None,
+) -> Optional[dict]:
+    """
+    平日商店补体药统一裁决（终端 tip / HUD 底部栏 / 右上角独立微窗三端单一真值）：
+    1. 望月/克拉丽丝体力线前置买药（kind="passive"）：
+       - 严守 120 金 #82 笔记 / 650 金任务底仓（仅用 spendable_gold，绝不为了 ~18 EV 被动花穿底仓）；
+       - 喝完必须真正跨过被动门槛（稳定药 ps + gain >= lineup_th，赌狗药 ps + max_ps >= lineup_th），
+         杜绝「7+20=27 仍远低于 55 体」却误报「立刻激活望月被动」；
+       - 若本回合首选已是 💤休息（idx==0），仅当喝完该药能让训练反超休息时才提示，
+         否则本回合本来就要点休息（直接回 +75 体），无需先花钱买药。
+    2. 常规低体急救买药（kind="low_stamina"）：
+       - 默认同样严守 spendable_gold；若本回合首选已是 💤休息，仅当买药能把体力抬至安全线
+         （>=55 且扣该训耗体后 >=25）并相对当前最优行动净赚 >=25 EV 时才推荐；
+       - 仅当场上存在需救场的超级大训（稳定药喝完达安全线且相对当前最优行动净赚 >=60 EV）时，
+         才允许破例动用底仓并显式标记 breaks_reserve=True 供三端同步警示。
+    """
+    if not store_items:
+        return None
+    if sched_ctx is None:
+        sched_ctx = get_upcoming_schedule_context(state, strategy=strategy)
+    wk_next_heal = int(sched_ctx.get("weekday_next_turn_heal", 0) or 0)
+    exp_r = int(sched_ctx.get("exp_round", state.get("exp_round", 1)) or 1)
+    ps = int(state.get("ps", 130) or 0)
+    ps_cap = get_ps_max(state)
+    gold = int(state.get("gold", 0) or 0)
+    gold_reserve, reserve_reason = get_weekday_gold_reserve(state, strategy=strategy)
+    spendable_gold = max(0, gold - gold_reserve)
+    ps_passive_info = calc_lineup_ps_passive_turn_ev(state, strategy)
+    lineup_th = int(ps_passive_info.get("thresh", 0) or 0)
+    passive_loss = float(ps_passive_info.get("turn_loss_ev", 0.0) or 0.0)
+    is_last_tr = (exp_r >= 48) if has_doumeki_in_lineup(state) else (exp_r >= 46)
+
+    cmds_list = scored_cmds or []
+    top_cmd = cmds_list[0] if cmds_list else None
+    top_is_rest = bool(top_cmd and top_cmd.get("idx", 0) == 0)
+    baseline_ev = float(top_cmd["score"]) if top_cmd else 0.0
+    non_rest_cmds = [x for x in cmds_list if x.get("idx", 0) != 0]
+    best_train = non_rest_cmds[0] if non_rest_cmds else None
+    max_top_fail = max(
+        (int((x.get("cmd") or {}).get("fail_rate", 0) or 0) for x in cmds_list[:2] if x.get("idx", 0) != 0),
+        default=0,
+    )
+
+    best_rescue_train = None
+    for x in non_rest_cmds:
+        fr = int((x.get("cmd") or {}).get("fail_rate", 0) or 0)
+        if fr >= 8:
+            zf_ev = float(x.get("raw_zero_fail_score", x["score"]))
+            net_gain = zf_ev - baseline_ev
+            if best_rescue_train is None or net_gain > best_rescue_train["net_gain"]:
+                best_rescue_train = {
+                    "item": x,
+                    "zf_ev": zf_ev,
+                    "fail_rate": fr,
+                    "ps_cost": abs(min(0, int((x.get("cmd") or {}).get("ps", 0) or 0))),
+                    "net_gain": net_gain,
+                }
+
+    def _pot_rescues_train(pot: dict, rescue_info: Optional[dict]) -> bool:
+        if not pot or not rescue_info:
+            return False
+        gain = int(pot["max_ps"] if pot.get("is_gamble") else pot["ps"])
+        after_ps = min(ps_cap, ps + gain)
+        return after_ps >= 55 and (after_ps - int(rescue_info["ps_cost"])) >= 25
+
+    # 1. 望月 / 克拉丽丝被动门槛前置买药：严守底仓 + 必须真能达标 + 首选休息时仅能翻盘才买
+    if lineup_th > 0 and not is_last_tr and ps < lineup_th and spendable_gold > 0:
+        reaching_stable = [
+            it for it in store_items
+            if int(it.get("num", 0) or 0) > 0
+            and (STORE_ITEM_CATALOG.get(int(it.get("id", 0) or 0)) or {}).get("cat") == "stamina"
+            and not (STORE_ITEM_CATALOG.get(int(it.get("id", 0) or 0)) or {}).get("is_gamble", False)
+            and min(
+                ps_cap,
+                ps + int((STORE_ITEM_CATALOG.get(int(it.get("id", 0) or 0)) or {}).get("ps", 0) or 0),
+            ) >= lineup_th
+        ]
+        pot = find_best_stamina_potion(
+            reaching_stable, spendable_gold, ps, ps_cap, lineup_th,
+            allow_gamble=False, state=state, strategy=strategy,
+        )
+        if pot is None and spendable_gold >= 20:
+            reaching_gamble = [
+                it for it in store_items
+                if int(it.get("num", 0) or 0) > 0
+                and (STORE_ITEM_CATALOG.get(int(it.get("id", 0) or 0)) or {}).get("cat") == "stamina"
+                and (STORE_ITEM_CATALOG.get(int(it.get("id", 0) or 0)) or {}).get("is_gamble", False)
+                and min(
+                    ps_cap,
+                    ps + int((STORE_ITEM_CATALOG.get(int(it.get("id", 0) or 0)) or {}).get("max_ps", 0) or 0),
+                ) >= lineup_th
+            ]
+            pot = find_best_stamina_potion(
+                reaching_gamble, spendable_gold, ps, ps_cap, lineup_th,
+                allow_gamble=True, state=state, strategy=strategy,
+            )
+        if pot is not None:
+            allow_passive = True
+            if top_is_rest:
+                bt_fail = int((best_train.get("cmd") or {}).get("fail_rate", 0) or 0) if best_train else 100
+                bt_flip_safe = bool(
+                    best_train and bt_fail <= 10 and (float(best_train["score"]) + passive_loss) >= baseline_ev
+                )
+                bt_flip_rescue = bool(
+                    best_rescue_train
+                    and _pot_rescues_train(pot, best_rescue_train)
+                    and (best_rescue_train["zf_ev"] + passive_loss) >= baseline_ev + 15.0
+                )
+                allow_passive = bt_flip_safe or bt_flip_rescue
+            if allow_passive:
+                return {
+                    "kind": "passive",
+                    "pot": pot,
+                    "breaks_reserve": False,
+                    "gold_reserve": gold_reserve,
+                    "reserve_reason": reserve_reason,
+                    "ps_passive_info": ps_passive_info,
+                }
+
+    # 2. 常规低体买药：优先守住底仓；首选休息时仅真能救出高价值大训才买；极端超级大训才允许破底仓并警示
+    low_ps_thresh = 50 if wk_next_heal >= 30 else 65
+    need_low_pot = (max_top_fail >= 8 and ps <= low_ps_thresh) or (
+        ps <= 45 and wk_next_heal < 30 and not is_last_tr
+    )
+    if need_low_pot:
+        best_pot = None
+        breaks_reserve = False
+        if spendable_gold > 0:
+            cand_safe = find_best_stamina_potion(
+                store_items, spendable_gold, ps, ps_cap, max(75, lineup_th),
+                allow_gamble=True, state=state, strategy=strategy,
+            )
+            if cand_safe is not None:
+                if not top_is_rest:
+                    best_pot = cand_safe
+                elif (
+                    best_rescue_train
+                    and best_rescue_train["net_gain"] >= 25.0
+                    and _pot_rescues_train(cand_safe, best_rescue_train)
+                ):
+                    best_pot = cand_safe
+
+        if (
+            best_pot is None
+            and gold_reserve > 0
+            and gold > spendable_gold
+            and best_rescue_train
+            and best_rescue_train["net_gain"] >= 60.0
+        ):
+            stable_rescues = [
+                it for it in store_items
+                if int(it.get("num", 0) or 0) > 0
+                and (STORE_ITEM_CATALOG.get(int(it.get("id", 0) or 0)) or {}).get("cat") == "stamina"
+                and not (STORE_ITEM_CATALOG.get(int(it.get("id", 0) or 0)) or {}).get("is_gamble", False)
+                and min(
+                    ps_cap,
+                    ps + int((STORE_ITEM_CATALOG.get(int(it.get("id", 0) or 0)) or {}).get("ps", 0) or 0),
+                ) >= 55
+                and (
+                    min(
+                        ps_cap,
+                        ps + int((STORE_ITEM_CATALOG.get(int(it.get("id", 0) or 0)) or {}).get("ps", 0) or 0),
+                    )
+                    - int(best_rescue_train["ps_cost"])
+                ) >= 25
+            ]
+            cand_break = find_best_stamina_potion(
+                stable_rescues, gold, ps, ps_cap, max(75, lineup_th),
+                allow_gamble=False, state=state, strategy=strategy,
+            )
+            if cand_break is not None:
+                best_pot = cand_break
+                breaks_reserve = (gold - int(cand_break["price"])) < gold_reserve
+
+        if best_pot is not None:
+            return {
+                "kind": "low_stamina",
+                "pot": best_pot,
+                "breaks_reserve": breaks_reserve,
+                "gold_reserve": gold_reserve,
+                "reserve_reason": reserve_reason,
+                "ps_passive_info": ps_passive_info,
+            }
+    return None
+
+
 def format_weekday_shop_tip(state: dict, best_ev: float = None, strategy: dict = None, scored_cmds: list = None):
     """在平时训练回合 (round_type = 1)，结合下一回合固定回体事件前瞻与商店0金福利/体力药/同心护符/器材指导教程/神之庇佑等道具生成参谋提醒。"""
     sched_ctx = get_upcoming_schedule_context(state, strategy=strategy)
@@ -13653,53 +13864,34 @@ def format_weekday_shop_tip(state: dict, best_ev: float = None, strategy: dict =
         elif free_cnt > 0:
             tips.append("🎁商店有0金免费道具未领")
 
-        # 2. 望月/克拉丽丝精力被动门槛买药优先提醒 + 常规低体药水提醒（实机已证望月按训前精力判定，仅当回合已破线或真有失败风险时提示，绝不提前一回合误催）
+        # 2. 望月/克拉丽丝精力被动门槛买药优先提醒 + 常规低体药水提醒（走统一真值 _eval_weekday_stamina_potion_advice）
         gold_reserve, reserve_reason = get_weekday_gold_reserve(state, strategy=strategy)
         pot_reserve, _ = calc_weekday_shop_potion_reserve(state, scored_cmds=scored_cmds)
         spendable_gold = gold - gold_reserve
         non_pot_spendable = gold - gold_reserve - pot_reserve
-        ps_passive_info = calc_lineup_ps_passive_turn_ev(state, strategy)
-        lineup_th = ps_passive_info["thresh"]
-        th_lbl = ps_passive_info["label"]
-        passive_char = ps_passive_info["char_name"]
-        passive_loss = ps_passive_info["turn_loss_ev"]
-        is_last_tr_tip = (exp_r >= 48) if has_doumeki_in_lineup(state) else (exp_r >= 46)
-
-        passive_pot_prompted = False
-        if lineup_th > 0 and not is_last_tr_tip and ps < lineup_th:
-            pot_budget = spendable_gold if (max_top_fail < 8 and ps > 45) else gold
-            pot = find_best_stamina_potion(store_items, pot_budget, ps, ps_cap, lineup_th, allow_gamble=False, state=state, strategy=strategy)
-            if pot is None and pot_budget >= 20:
-                pot = find_best_stamina_potion(store_items, pot_budget, ps, ps_cap, lineup_th, allow_gamble=True, state=state, strategy=strategy)
-            if pot is not None:
-                st_gain_str = f"🎲50%赌+{pot['max_ps']}/0体" if pot["is_gamble"] else f"+{pot['ps']}体"
-                res_warn = f"·注意{reserve_reason}" if (gold - pot["price"]) < gold_reserve else ""
+        pot_adv = _eval_weekday_stamina_potion_advice(
+            state, store_items, scored_cmds=scored_cmds, sched_ctx=sched_ctx, strategy=strategy
+        )
+        if pot_adv is not None:
+            pot = pot_adv["pot"]
+            st_gain_str = f"🎲50%赌+{pot['max_ps']}/0体" if pot["is_gamble"] else f"+{pot['ps']}体"
+            res_warn = f"·注意{pot_adv['reserve_reason']}" if pot_adv["breaks_reserve"] else ""
+            if pot_adv["kind"] == "passive":
+                pinfo = pot_adv["ps_passive_info"]
                 tips.append(
-                    f"⚡低于{th_lbl}！先买商店【{pot['name']}({st_gain_str}/{pot['price']}金{res_warn})】立刻激活{passive_char}被动(每训约+{passive_loss:.0f}EV)"
+                    f"⚡低于{pinfo['label']}！先买商店【{pot['name']}({st_gain_str}/{pot['price']}金{res_warn})】立刻激活{pinfo['char_name']}被动(每训约+{pinfo['turn_loss_ev']:.0f}EV)"
                 )
-                passive_pot_prompted = True
-
-        if not passive_pot_prompted:
-            low_ps_thresh = 50 if wk_next_heal >= 30 else 65
-            need_low_pot = (max_top_fail >= 8 and ps <= low_ps_thresh) or (
-                ps <= 45 and wk_next_heal < 30 and not is_last_tr_tip
-            )
-            low_pot_prompted = False
-            if need_low_pot:
-                pot_budget = gold if (max_top_fail >= 12 or ps <= 42) else spendable_gold
-                best_pot = find_best_stamina_potion(store_items, pot_budget, ps, ps_cap, max(75, lineup_th), allow_gamble=True, state=state, strategy=strategy)
-                if best_pot is not None:
-                    st_gain_str = f"🎲50%赌+{best_pot['max_ps']}/0体" if best_pot["is_gamble"] else f"+{best_pot['ps']}体"
-                    res_warn = f"·注意{reserve_reason}" if (gold - best_pot["price"]) < gold_reserve else ""
-                    tips.append(f"⚡低体可先买商店【{best_pot['name']}({st_gain_str}/{best_pot['price']}金{res_warn})】防训练失败")
-                    low_pot_prompted = True
-            if not low_pot_prompted:
-                ref_pot = eval_weekday_store_refresh_potion_buy(state, store_items, scored_cmds=scored_cmds, strategy=strategy)
-                if ref_pot is not None:
-                    tips.append(
-                        f"🛒明日刷店囤药【⚡{ref_pot['summary_text']}(+{ref_pot['total_ps']}体/{ref_pot['total_cost']}金·净+{ref_pot['total_net_ev']:.0f}EV)】"
-                        f"(R10集训后约{ref_pot['after_next_ps']}体不溢出)"
-                    )
+            else:
+                tips.append(
+                    f"⚡低体可先买商店【{pot['name']}({st_gain_str}/{pot['price']}金{res_warn})】防训练失败"
+                )
+        else:
+            ref_pot = eval_weekday_store_refresh_potion_buy(state, store_items, scored_cmds=scored_cmds, strategy=strategy)
+            if ref_pot is not None:
+                tips.append(
+                    f"🛒明日刷店囤药【⚡{ref_pot['summary_text']}(+{ref_pot['total_ps']}体/{ref_pot['total_cost']}金·净+{ref_pot['total_net_ev']:.0f}EV)】"
+                    f"(R10集训后约{ref_pot['after_next_ps']}体不溢出)"
+                )
 
         # 3. 盘点商店中的持续回合增益 Buff（同心护符 / 器材指导教程 / 器材指导书 / 特训牛奶 / 神之庇佑）
         for it in store_items:
@@ -13896,47 +14088,26 @@ def format_weekday_hud_tips(
         pot_reserve, _ = calc_weekday_shop_potion_reserve(state, scored_cmds=scored_cmds)
         spendable_gold = gold - gold_reserve
         non_pot_spendable = gold - gold_reserve - pot_reserve
-        ps_passive_info = calc_lineup_ps_passive_turn_ev(state, strategy)
-        lineup_th = ps_passive_info["thresh"]
-        passive_char = ps_passive_info["char_name"]
-        passive_loss = ps_passive_info["turn_loss_ev"]
-        is_last_tr_hud = (exp_r >= 48) if has_doumeki_in_lineup(state) else (exp_r >= 46)
-        passive_hud_added = False
-        if lineup_th > 0 and not is_last_tr_hud and ps < lineup_th:
-            pot_budget = spendable_gold if (max_top_fail < 8 and ps > 45) else gold
-            pot = find_best_stamina_potion(store_items, pot_budget, ps, ps_cap, lineup_th, allow_gamble=False, state=state, strategy=strategy)
-            if pot is None and pot_budget >= 20:
-                pot = find_best_stamina_potion(store_items, pot_budget, ps, ps_cap, lineup_th, allow_gamble=True, state=state, strategy=strategy)
-            if pot is not None:
-                st_gain_str = f"赌+{pot['max_ps']}体" if pot["is_gamble"] else f"+{pot['ps']}体"
-                res_warn = f"·留{gold_reserve}金" if (gold - pot["price"]) < gold_reserve else ""
+        pot_adv_h = _eval_weekday_stamina_potion_advice(
+            state, store_items, scored_cmds=scored_cmds, sched_ctx=sched_ctx, strategy=strategy
+        )
+        if pot_adv_h is not None:
+            pot_h = pot_adv_h["pot"]
+            st_gain_str = f"赌+{pot_h['max_ps']}体" if pot_h["is_gamble"] else f"+{pot_h['ps']}体"
+            res_warn = f"·留{pot_adv_h['gold_reserve']}金" if pot_adv_h["breaks_reserve"] else ""
+            if pot_adv_h["kind"] == "passive":
+                pinfo_h = pot_adv_h["ps_passive_info"]
                 shop_alerts.append(
-                    f"⚡ 先买【{pot['name']}({st_gain_str}/{pot['price']}金{res_warn})】保{passive_char}{lineup_th}体(+{passive_loss:.0f}EV/训)"
+                    f"⚡ 先买【{pot_h['name']}({st_gain_str}/{pot_h['price']}金{res_warn})】保{pinfo_h['char_name']}{pinfo_h['thresh']}体(+{pinfo_h['turn_loss_ev']:.0f}EV/训)"
                 )
-                passive_hud_added = True
-
-        if not passive_hud_added:
-            low_ps_thresh = 50 if wk_next_heal >= 30 else 65
-            need_low_pot = (max_top_fail >= 8 and ps <= low_ps_thresh) or (
-                ps <= 45 and wk_next_heal < 30 and not is_last_tr_hud
-            )
-            low_hud_added = False
-            if need_low_pot:
-                pot_budget = gold if (max_top_fail >= 12 or ps <= 42) else spendable_gold
-                best_pot = find_best_stamina_potion(
-                    store_items, pot_budget, ps, ps_cap, max(75, lineup_th), allow_gamble=True, state=state, strategy=strategy
+            else:
+                shop_alerts.append(f"⚡ 低体可买 {pot_h['name']}({st_gain_str}/{pot_h['price']}金{res_warn})")
+        else:
+            ref_pot = eval_weekday_store_refresh_potion_buy(state, store_items, scored_cmds=scored_cmds, strategy=strategy)
+            if ref_pot is not None:
+                shop_alerts.append(
+                    f"🛒 刷店前囤【{ref_pot['summary_text']} +{ref_pot['total_ps']}体/{ref_pot['total_cost']}金】(+{ref_pot['total_net_ev']:.0f}EV)"
                 )
-                if best_pot is not None:
-                    st_gain_str = f"赌+{best_pot['max_ps']}体" if best_pot["is_gamble"] else f"+{best_pot['ps']}体"
-                    res_warn = f"·留{gold_reserve}金" if (gold - best_pot["price"]) < gold_reserve else ""
-                    shop_alerts.append(f"⚡ 低体可买 {best_pot['name']}({st_gain_str}/{best_pot['price']}金{res_warn})")
-                    low_hud_added = True
-            if not low_hud_added:
-                ref_pot = eval_weekday_store_refresh_potion_buy(state, store_items, scored_cmds=scored_cmds, strategy=strategy)
-                if ref_pot is not None:
-                    shop_alerts.append(
-                        f"🛒 刷店前囤【{ref_pot['summary_text']} +{ref_pot['total_ps']}体/{ref_pot['total_cost']}金】(+{ref_pot['total_net_ev']:.0f}EV)"
-                    )
 
         for it in store_items:
             iid, price = it["id"], it["price"]
@@ -14078,43 +14249,29 @@ def extract_weekday_shop_badge(
             zf_ev = float(x.get("raw_zero_fail_score", x["score"]))
             best_zf_gain = max(best_zf_gain, zf_ev - best_safe_ev)
 
-    # 1. 望月/克拉丽丝精力被动门槛前置买药预警（实机已证按训前精力判定，仅当回合已真正破线时提示，绝不提前一回合误催；兼顾120金底仓）
+    # 1~2. 望月/克拉丽丝体力线前置买药 & 常规低体急救买药（走统一真值 _eval_weekday_stamina_potion_advice）+ R09 刷店囤药
     gold_reserve, _ = get_weekday_gold_reserve(state, strategy=strategy)
     pot_reserve, _ = calc_weekday_shop_potion_reserve(state, scored_cmds=scored_cmds)
     spendable_gold = gold - gold_reserve
     non_pot_spendable = gold - gold_reserve - pot_reserve
-    ps_passive_info = calc_lineup_ps_passive_turn_ev(state, strategy)
-    lineup_th = ps_passive_info["thresh"]
-    passive_char = ps_passive_info["char_name"]
-    has_sat_train_badge = has_doumeki_in_lineup(state)
-    is_last_tr_badge = (exp_r >= 48) if has_sat_train_badge else (exp_r >= 46)
-    passive_pot_added = False
-    if lineup_th > 0 and not is_last_tr_badge and ps < lineup_th:
-        pot_budget = spendable_gold if (max_top_fail < 8 and ps > 45) else gold
-        pot = find_best_stamina_potion(store_items, pot_budget, ps, ps_cap, lineup_th, allow_gamble=False, state=state, strategy=strategy)
-        if pot is None and pot_budget >= 20:
-            pot = find_best_stamina_potion(store_items, pot_budget, ps, ps_cap, lineup_th, allow_gamble=True, state=state, strategy=strategy)
-        if pot is not None:
-            alerts.append(f"⚡ 买{pot['name'][:6]}({pot['price']}金)保{passive_char}{lineup_th}体")
-            passive_pot_added = True
-
-    # 2. 常规低体买药预警（仅当回合有真实失败率或当前已严重低体 <=45 时提示）与 R09 明日刷店囤药提醒
-    if not passive_pot_added:
-        low_ps_thresh = 50 if wk_next_heal >= 30 else 65
-        need_low_pot = (max_top_fail >= 8 and ps <= low_ps_thresh) or (
-            ps <= 45 and wk_next_heal < 30 and not is_last_tr_badge
-        )
-        low_pot_added = False
-        if need_low_pot:
-            pot_budget = gold if (max_top_fail >= 12 or ps <= 42) else spendable_gold
-            pot = find_best_stamina_potion(store_items, pot_budget, ps, ps_cap, max(75, lineup_th), allow_gamble=True, state=state, strategy=strategy)
-            if pot is not None:
-                alerts.append(f"🛒 低体买{pot['name'][:6]}({pot['price']}金)")
-                low_pot_added = True
-        if not low_pot_added:
-            ref_pot = eval_weekday_store_refresh_potion_buy(state, store_items, scored_cmds=scored_cmds, strategy=strategy)
-            if ref_pot is not None:
-                alerts.append(f"🛒 刷店前买{ref_pot['short_text']}")
+    pot_adv_b = _eval_weekday_stamina_potion_advice(
+        state, store_items, scored_cmds=scored_cmds, sched_ctx=sched_ctx, strategy=strategy
+    )
+    if pot_adv_b is not None:
+        pot_b = pot_adv_b["pot"]
+        # 注意：hud_badges 按 `·` 切分微窗胶囊，破底仓警示统一用 `/` 拼接避免被拆成孤立标签
+        res_tag_b = f"/留{pot_adv_b['gold_reserve']}金" if pot_adv_b["breaks_reserve"] else ""
+        if pot_adv_b["kind"] == "passive":
+            pinfo_b = pot_adv_b["ps_passive_info"]
+            alerts.append(
+                f"⚡ 买{pot_b['name'][:6]}({pot_b['price']}金{res_tag_b})保{pinfo_b['char_name']}{pinfo_b['thresh']}体"
+            )
+        else:
+            alerts.append(f"🛒 低体买{pot_b['name'][:6]}({pot_b['price']}金{res_tag_b})")
+    else:
+        ref_pot = eval_weekday_store_refresh_potion_buy(state, store_items, scored_cmds=scored_cmds, strategy=strategy)
+        if ref_pot is not None:
+            alerts.append(f"🛒 刷店前买{ref_pot['short_text']}")
 
     # 3. 必买/高优持续 Buff（严守120金底仓与650金任务；周六加训禁买多日Buff；特训牛奶禁周五/周六；不设总条数截断，条件成立全部保留）
     has_sat = has_doumeki_in_lineup(state)

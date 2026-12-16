@@ -2683,6 +2683,100 @@ class TestFridayAndZeroFailShieldVpsFixes(unittest.TestCase):
         gasha_route_str = str((wk_sat_151["act_ev_map"].get((6, 17)) or {}).get("compact", ""))
         self.assertNotIn("②周日 💼轻打工(+60金)", gasha_route_str, f"周六买#10151后周日轻打工必须同步扣60金: {gasha_route_str}")
 
+    def test_weekday_potion_guard_rest_target_and_120_gold_reserve(self) -> None:
+        """
+        2026-12-17 实机回归（ER=26 百目鬼+望月, ps=7, gold=137, 未出 #82 彩蛋笔记）：
+        1) 本回合首选已是 💤休息、买 +20 体药仍远低于望月 55 体线且会花穿 120 金底仓 -> 三端严禁误推精力饮料；
+        2) 即使手头 300 金，ps=7 首选休息且货架仅 +20 体药（喝完 27<55 救不了训） -> 仍不乱推；
+        3) ps=52 破望月 55 体线但余钱不足（gold=137, reserve=120）-> 严守 120 金底仓；gold=150 或已买 #82 立即恢复提示；
+        4) ps=30 + 仅 +20 体药（喝完 50<55）-> 绝不误报「保望月55体」（高危训练下诚实走低体买药分支）；
+        5) 仅当稳定药能把体力拉回安全线并解封 >=60 EV 超级大训时才允许破底仓，且三端（含微窗）同步带留金警示、微窗不被 `·` 拆碎。
+        """
+        import hud_badges as hb
+
+        st_r26 = _make_state(exp_round=26, round_no=19, ps=7, gold=137)
+        st_r26["main_char_id"] = 1013  # 百目鬼
+        st_r26["teammate_char_ids"] = [1046, 1012, 1007, 1030]
+        st_r26["char_talents"] = {1012: {101201: 7}}  # 望月 55 体线
+        st_r26["note_egg_bought"] = False
+        st_r26["note_egg_seen"] = False
+        st_r26["store_items"] = [{"id": 1001, "num": 2, "price": 30}]
+        cmds_r26 = [
+            _make_cmd(1, {101: 29}, mate_ids=[1007, 1046], mate_count=2, fail_rate=100, ps=-29),
+            _make_cmd(3, {103: 42}, mate_ids=[1030], mate_count=1, fail_rate=78, ps=-23),
+            _make_cmd(6, {106: 34}, mate_count=0, fail_rate=39, ps=5),
+        ]
+        sc_r26 = lc.score_training_turn(st_r26, cmds_r26, self.strategy)
+        self.assertEqual(sc_r26[0]["idx"], 0, f"7体全高危回合首选应为休息: {sc_r26[:2]}")
+
+        # 1) ER=26 现场：137 金严守 120 金 #82 底仓，三端静默不推精力饮料
+        self.assertEqual(lc.format_weekday_shop_tip(st_r26, scored_cmds=sc_r26, strategy=self.strategy), "")
+        self.assertEqual(lc.format_weekday_hud_tips(st_r26, scored_cmds=sc_r26, include_shop=True, strategy=self.strategy), [])
+        self.assertEqual(lc.extract_weekday_shop_badge(st_r26, scored_cmds=sc_r26, strategy=self.strategy), "")
+
+        # 2) 即使金币充裕 (300金)，7体首选休息且单瓶 +20 喝完仅 27<55 救不了训，仍不得误推
+        st_r26_rich = lc.clone_state_snapshot(st_r26)
+        st_r26_rich["gold"] = 300
+        self.assertEqual(lc.format_weekday_shop_tip(st_r26_rich, scored_cmds=sc_r26, strategy=self.strategy), "")
+        self.assertEqual(lc.extract_weekday_shop_badge(st_r26_rich, scored_cmds=sc_r26, strategy=self.strategy), "")
+
+        # 3) ps=52 破望月 55 体线、正常 0% 失败大训：137 金严守 120 金底仓；150 金或已买 #82 立刻提示保望月55体
+        st_52 = lc.clone_state_snapshot(st_r26)
+        st_52["ps"] = 52
+        cmd_ok = _make_cmd(1, {101: 48, 105: 18}, mate_ids=[1007, 1046], mate_count=2, fail_rate=0, ps=-24)
+        sc_52 = lc.score_training_turn(st_52, [cmd_ok], self.strategy)
+        self.assertNotEqual(sc_52[0]["idx"], 0)
+        self.assertEqual(lc.extract_weekday_shop_badge(st_52, scored_cmds=sc_52, strategy=self.strategy), "")
+
+        st_52_150 = lc.clone_state_snapshot(st_52)
+        st_52_150["gold"] = 150
+        self.assertIn("保望月55体", lc.extract_weekday_shop_badge(st_52_150, scored_cmds=sc_52, strategy=self.strategy))
+
+        st_52_done = lc.clone_state_snapshot(st_52)
+        st_52_done["note_egg_bought"] = True
+        self.assertIn("保望月55体", lc.extract_weekday_shop_badge(st_52_done, scored_cmds=sc_52, strategy=self.strategy))
+
+        # 4) ps=30、余钱够 30 金，但 +20 体喝完仅 50 < 55：绝不误报「保望月55体」，有高危训练时诚实报「低体买」
+        st_30 = lc.clone_state_snapshot(st_r26)
+        st_30["ps"] = 30
+        st_30["gold"] = 200
+        sc_30_hi = [
+            {"idx": 1, "name": "1号·投射", "score": 150.0, "raw_zero_fail_score": 210.0, "cmd": _make_cmd(1, {101: 50}, fail_rate=18, ps=-22)},
+            {"idx": 0, "name": "💤休息", "score": 95.0, "cmd": {"fail_rate": 0, "ps": 75}},
+        ]
+        badge_30 = lc.extract_weekday_shop_badge(st_30, scored_cmds=sc_30_hi, strategy=self.strategy)
+        self.assertNotIn("保望月", badge_30)
+        self.assertIn("低体买精力饮料(30金)", badge_30)
+
+        # 5) ps=42、首选休息 (95 EV)、货架有稳定 +40 体药 (50金) 可救出 220 EV 超级大训（净赚 +125 >= 60）：
+        #    - 余钱够 (200金) 正常推荐救场且不带破底仓警示
+        #    - 137 金破底仓时破例警示，三端同步带留 120 金提示，且微窗胶囊保持单枚不拆碎
+        st_rescue = lc.clone_state_snapshot(st_r26)
+        st_rescue["ps"] = 42
+        st_rescue["gold"] = 200
+        st_rescue["store_items"] = [{"id": 1002, "num": 1, "price": 50}]
+        sc_rescue = [
+            {"idx": 0, "name": "💤休息", "score": 95.0, "cmd": {"fail_rate": 0, "ps": 75}},
+            {"idx": 1, "name": "1号·投射", "score": 70.0, "raw_zero_fail_score": 220.0, "cmd": _make_cmd(1, {101: 60}, fail_rate=30, ps=-25)},
+        ]
+        badge_safe = lc.extract_weekday_shop_badge(st_rescue, scored_cmds=sc_rescue, strategy=self.strategy)
+        self.assertIn("精力饮料+(50金)", badge_safe)
+        self.assertNotIn("留120金", badge_safe)
+
+        st_rescue_tight = lc.clone_state_snapshot(st_rescue)
+        st_rescue_tight["gold"] = 137
+        tip_tight = lc.format_weekday_shop_tip(st_rescue_tight, scored_cmds=sc_rescue, strategy=self.strategy)
+        hud_tight = " ".join(lc.format_weekday_hud_tips(st_rescue_tight, scored_cmds=sc_rescue, include_shop=True, strategy=self.strategy))
+        badge_tight = lc.extract_weekday_shop_badge(st_rescue_tight, scored_cmds=sc_rescue, strategy=self.strategy)
+        self.assertIn("注意攒120金笔记", tip_tight)
+        self.assertIn("留120金", hud_tight)
+        self.assertIn("50金/留120金", badge_tight)
+        specs_tight, _ = hb.build_badges_for_mode("ycjm02", st_rescue_tight, last_turn_scored=sc_rescue)
+        shop_specs = [sp for sp in specs_tight if sp.get("style") == "shop"]
+        self.assertEqual(len(shop_specs), 1, f"微窗破底仓提示不得因分隔符被拆成多枚胶囊: {shop_specs}")
+        self.assertEqual(shop_specs[0]["left"], "买药")
+        self.assertIn("留120金", shop_specs[0]["right"])
+
 
 if __name__ == "__main__":
     unittest.main()

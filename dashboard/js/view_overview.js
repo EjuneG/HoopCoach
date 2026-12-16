@@ -979,6 +979,10 @@ function renderRosterToolbar(summary) {
         }
         state.rosterWallMode = nextMode;
         state.rosterSelectedKey = "";
+        if (nextMode !== "roster_all") {
+          state.rosterBatchMode = false;
+          state.rosterBatchSelected = [];
+        }
         seg.querySelectorAll("[data-rmode]").forEach((x) => x.classList.toggle("active", x === btn));
         syncSlidingPill(seg);
         renderOverviewBottom(state.overview, { animate: true, immediateCollapse: false });
@@ -1191,25 +1195,67 @@ export async function refreshRosterSummarySilently() {
 const ROSTER_ARCHIVE_REASON_LABEL = {
   manual_decomposed: "已手动移出",
   edu_end_decomposed: "结算分解撤回",
+  post_edu_decomposed: "结算后分解撤回",
   not_seen_in_authoritative_sweep: "全扫核销",
 };
 
 let _rosterLastArchivedUndo = null;
 let _rosterUndoTimer = null;
 
-function _setRosterUndoNotice(card) {
+function _exitRosterBatchMode() {
+  state.rosterBatchMode = false;
+  state.rosterBatchSelected = [];
+}
+
+function _computeDuplicateOldKeys(visibleList, allCards) {
+  const bestByActor = new Map();
+  for (const c of (allCards || [])) {
+    const aid = Number(c.actor_id || 0);
+    if (!aid || !c.card_key) continue;
+    const prev = bestByActor.get(aid);
+    if (!prev) {
+      bestByActor.set(aid, c);
+      continue;
+    }
+    const sc = Number(c.score || 0);
+    const psc = Number(prev.score || 0);
+    if (
+      sc > psc
+      || (sc === psc && Boolean(c.in_team) && !Boolean(prev.in_team))
+      || (sc === psc && Boolean(c.in_team) === Boolean(prev.in_team) && c.completeness === "full" && prev.completeness !== "full")
+    ) {
+      bestByActor.set(aid, c);
+    }
+  }
+  const out = [];
+  for (const c of (visibleList || [])) {
+    if (!c || !c.card_key || c.in_team) continue;
+    const best = bestByActor.get(Number(c.actor_id || 0));
+    if (best && best.card_key && best.card_key !== c.card_key) {
+      out.push(c.card_key);
+    }
+  }
+  return out;
+}
+
+function _setRosterUndoNotice(cardsOrCard) {
   if (_rosterUndoTimer) {
     clearTimeout(_rosterUndoTimer);
     _rosterUndoTimer = null;
   }
-  if (!card) {
+  const cards = Array.isArray(cardsOrCard)
+    ? cardsOrCard.filter((c) => c && c.card_key)
+    : (cardsOrCard && cardsOrCard.card_key ? [cardsOrCard] : []);
+  if (!cards.length) {
     _rosterLastArchivedUndo = null;
     return;
   }
+  const first = cards[0];
   _rosterLastArchivedUndo = {
-    card_key: card.card_key,
-    actor_name: card.actor_name || `#${card.actor_id || ""}`,
-    score: Number(card.score || 0),
+    card_keys: cards.map((c) => c.card_key),
+    count: cards.length,
+    actor_name: first.actor_name || `#${first.actor_id || ""}`,
+    score: Number(first.score || 0),
   };
   _rosterUndoTimer = setTimeout(() => {
     _rosterLastArchivedUndo = null;
@@ -1220,19 +1266,37 @@ function _setRosterUndoNotice(card) {
   }, 10000);
 }
 
-async function archiveRosterCardByKey(card, { reason = "manual_decomposed" } = {}) {
-  if (!state.online || !card || !card.card_key) return;
-  if (card.in_team) {
-    const okConfirm = window.confirm(
-      `「${card.actor_name || "?"} ${card.score || 0}」当前标记为编队中，确认移出球员库吗？（移出后仍可在全盒「已归档」中随时还原）`
-    );
-    if (!okConfirm) return;
+function _renderRosterUndoBarHtml() {
+  if (!_rosterLastArchivedUndo || !(_rosterLastArchivedUndo.card_keys || []).length) return "";
+  const labelHtml = _rosterLastArchivedUndo.count > 1
+    ? `<strong>${_rosterLastArchivedUndo.count} 张球员卡</strong>`
+    : `<strong>${esc(_rosterLastArchivedUndo.actor_name)} ${Number(_rosterLastArchivedUndo.score || 0).toLocaleString()}</strong>`;
+  return `
+    <div class="roster-undo-bar">
+      <span>已将 ${labelHtml} 移入归档</span>
+      <button type="button" class="mini-btn" id="btn-roster-undo-archive">撤销移出</button>
+    </div>
+  `;
+}
+
+async function archiveRosterCardsBatch(cards, { reason = "manual_decomposed" } = {}) {
+  if (!state.online) return;
+  const list = (Array.isArray(cards) ? cards : []).filter((c) => c && c.card_key);
+  if (!list.length) return;
+  const inTeamCards = list.filter((c) => Boolean(c.in_team));
+  if (inTeamCards.length > 0) {
+    const promptMsg = list.length === 1
+      ? `「${list[0].actor_name || "?"} ${list[0].score || 0}」当前标记为编队中，确认移出球员库吗？（移出后仍可在全盒「已归档」中随时还原）`
+      : `所选 ${list.length} 张球员卡中有 ${inTeamCards.length} 张当前标记为编队中，确认一并移出球员库吗？（移出后仍可在全盒「已归档」中随时还原）`;
+    if (!window.confirm(promptMsg)) return;
   }
+  const keys = list.map((c) => c.card_key);
+  const bodyPayload = keys.length === 1 ? { card_key: keys[0], reason } : { card_keys: keys, reason };
   try {
     const resp = await fetch("/api/roster/archive", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ card_key: card.card_key, reason }),
+      body: JSON.stringify(bodyPayload),
     });
     const data = await resp.json();
     if (!data || !data.ok) {
@@ -1243,24 +1307,38 @@ async function archiveRosterCardByKey(card, { reason = "manual_decomposed" } = {
       state.overview.roster_summary = data.roster_summary;
       syncCelebrationState(state.overview, state.box);
     }
-    if (state.rosterSelectedKey === card.card_key) {
+    const keySet = new Set(keys);
+    if (state.rosterSelectedKey && keySet.has(state.rosterSelectedKey)) {
       state.rosterSelectedKey = "";
       _activeRosterDrawerNote = null;
     }
-    _setRosterUndoNotice(card);
+    state.rosterBatchSelected = (state.rosterBatchSelected || []).filter((k) => !keySet.has(k));
+    const remainCnt = Number((data.roster_summary && data.roster_summary.counts && data.roster_summary.counts.active) || 0);
+    if (remainCnt <= 0) {
+      _exitRosterBatchMode();
+    }
+    _setRosterUndoNotice(list);
     renderOverview();
   } catch (err) {
-    console.warn("archive roster card failed:", err);
+    console.warn("archive roster cards failed:", err);
   }
 }
 
-async function restoreRosterCardByKey(cardKey) {
-  if (!state.online || !cardKey) return;
+async function archiveRosterCardByKey(card, { reason = "manual_decomposed" } = {}) {
+  if (!card || !card.card_key) return;
+  await archiveRosterCardsBatch([card], { reason });
+}
+
+async function restoreRosterCardsByKeys(cardKeys) {
+  if (!state.online) return;
+  const keys = (Array.isArray(cardKeys) ? cardKeys : [cardKeys]).map((k) => String(k || "").trim()).filter(Boolean);
+  if (!keys.length) return;
+  const bodyPayload = keys.length === 1 ? { card_key: keys[0] } : { card_keys: keys };
   try {
     const resp = await fetch("/api/roster/restore", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ card_key: cardKey }),
+      body: JSON.stringify(bodyPayload),
     });
     const data = await resp.json();
     if (!data || !data.ok) {
@@ -1272,13 +1350,17 @@ async function restoreRosterCardByKey(cardKey) {
       syncCelebrationState(state.overview, state.box);
     }
     _setRosterUndoNotice(null);
-    if (state.rosterSelectedKey === cardKey) {
+    if (state.rosterSelectedKey && keys.includes(state.rosterSelectedKey)) {
       state.rosterSelectedKey = "";
     }
     renderOverview();
   } catch (err) {
     console.warn("restore roster card failed:", err);
   }
+}
+
+async function restoreRosterCardByKey(cardKey) {
+  await restoreRosterCardsByKeys([cardKey]);
 }
 
 function renderRosterWall(summary, mode, els) {
@@ -1289,115 +1371,15 @@ function renderRosterWall(summary, mode, els) {
   const bestCards = (summary && summary.by_char_best) || [];
   const isAll = mode === "roster_all";
   const isArchivedView = isAll && state.rosterFilterStatus === "archived";
-
-  if (titleEl) {
-    titleEl.textContent = isAll ? (isArchivedView ? "已归档 / 已分解球员" : "现存注册球员全盒") : "现存主力球员墙";
+  if (!isAll || isArchivedView || !state.online || !allCards.length) {
+    _exitRosterBatchMode();
   }
-  if (subEl) {
-    const sweepLabel = summary.authoritative_sweep_ts
-      ? `核销于 ${String(summary.authoritative_sweep_ts).replace("T", " ").slice(5, 16)}`
-      : "增量收录";
-    const archTxt = Number(counts.archived || archivedCards.length) > 0
-      ? ` · 已归档 ${counts.archived || archivedCards.length}`
-      : "";
-    subEl.textContent = `${counts.unique_chars || bestCards.length} 角色 · ${counts.active || allCards.length} 张现存 · ${counts.full || 0} 张含完整面板与技能${archTxt} · ${sweepLabel}`;
-  }
-
-  // 全盒筛选条（纵向平滑展开/收拢，收拢时不清空内容防闪烁）
-  if (filterBarEl) {
-    const showFilter = isAll || Boolean(_rosterLastArchivedUndo);
-    if (!isAll) {
-      if (_rosterLastArchivedUndo) {
-        filterBarEl.innerHTML = `
-          <div class="roster-undo-bar">
-            <span>已将 <strong>${esc(_rosterLastArchivedUndo.actor_name)} ${Number(_rosterLastArchivedUndo.score || 0).toLocaleString()}</strong> 移入归档</span>
-            <button type="button" class="mini-btn" id="btn-roster-undo-archive">撤销移出</button>
-          </div>
-        `;
-        const undoBtn = $("btn-roster-undo-archive");
-        if (undoBtn) {
-          undoBtn.addEventListener("click", () => restoreRosterCardByKey(_rosterLastArchivedUndo.card_key));
-        }
-      }
-    } else {
-      const posOpts = ["ALL", "PG", "SG", "SF", "PF", "C"];
-      const styleOpts = ["ALL", "全能", "技巧", "速度", "力量", "球商"];
-      const archCnt = Number(counts.archived || archivedCards.length || 0);
-      const statusOpts = [
-        { v: "ALL", t: "全部状态" },
-        { v: "in_team", t: "编队中" },
-        { v: "full", t: "完整面板" },
-        { v: "needs_detail", t: "待补详情" },
-      ];
-      if (archCnt > 0 || state.rosterFilterStatus === "archived") {
-        statusOpts.push({ v: "archived", t: `已归档 (${archCnt})` });
-      }
-      const undoHtml = _rosterLastArchivedUndo ? `
-        <div class="roster-undo-bar">
-          <span>已将 <strong>${esc(_rosterLastArchivedUndo.actor_name)} ${Number(_rosterLastArchivedUndo.score || 0).toLocaleString()}</strong> 移入归档</span>
-          <button type="button" class="mini-btn" id="btn-roster-undo-archive">撤销移出</button>
-        </div>
-      ` : "";
-      const kwElBefore = $("roster-kw-filter");
-      const keepKwFocus = kwElBefore && document.activeElement === kwElBefore;
-      const selStart = keepKwFocus ? kwElBefore.selectionStart : null;
-      const selEnd = keepKwFocus ? kwElBefore.selectionEnd : null;
-      filterBarEl.innerHTML = `
-        <div class="roster-filter-group">
-          ${posOpts.map((p) => `<button type="button" class="mini-btn ${state.rosterFilterPos === p ? "active" : ""}" data-rfpos="${p}">${p === "ALL" ? "全位置" : (ROSTER_POS_CN[p] || p)}</button>`).join("")}
-        </div>
-        <div class="roster-filter-group">
-          ${styleOpts.map((s) => `<button type="button" class="mini-btn ${state.rosterFilterStyle === s ? "active" : ""}" data-rfstyle="${s}">${s === "ALL" ? "全流派" : s}</button>`).join("")}
-        </div>
-        <select id="roster-status-filter" class="ctrl-select">
-          ${statusOpts.map((o) => `<option value="${o.v}" ${state.rosterFilterStatus === o.v ? "selected" : ""}>${o.t}</option>`).join("")}
-        </select>
-        <input type="text" id="roster-kw-filter" class="ctrl-input" placeholder="搜角色名…" value="${esc(state.rosterFilterKw || "")}" />
-        ${undoHtml}
-      `;
-      filterBarEl.querySelectorAll("[data-rfpos]").forEach((b) => {
-        b.addEventListener("click", () => {
-          state.rosterFilterPos = b.dataset.rfpos || "ALL";
-          renderOverviewBottom(state.overview, { animate: true, immediateCollapse: true });
-        });
-      });
-      filterBarEl.querySelectorAll("[data-rfstyle]").forEach((b) => {
-        b.addEventListener("click", () => {
-          state.rosterFilterStyle = b.dataset.rfstyle || "ALL";
-          renderOverviewBottom(state.overview, { animate: true, immediateCollapse: true });
-        });
-      });
-      const stSel = $("roster-status-filter");
-      if (stSel) {
-        stSel.addEventListener("change", () => {
-          state.rosterFilterStatus = stSel.value || "ALL";
-          state.rosterSelectedKey = "";
-          renderOverviewBottom(state.overview, { animate: true, immediateCollapse: true });
-        });
-      }
-      const kwInp = $("roster-kw-filter");
-      if (kwInp) {
-        if (keepKwFocus) {
-          kwInp.focus();
-          if (selStart !== null && selEnd !== null) {
-            try { kwInp.setSelectionRange(selStart, selEnd); } catch (_) {}
-          }
-        }
-        kwInp.addEventListener("input", () => {
-          state.rosterFilterKw = kwInp.value || "";
-          renderOverviewBottom(state.overview, { animate: false, immediateCollapse: true });
-        });
-      }
-      const undoBtn = $("btn-roster-undo-archive");
-      if (undoBtn && _rosterLastArchivedUndo) {
-        undoBtn.addEventListener("click", () => restoreRosterCardByKey(_rosterLastArchivedUndo.card_key));
-      }
-    }
-    if (filterWrapEl) {
-      setVerticalCollapse(filterWrapEl, showFilter, { immediate: immediateCollapse });
-    } else {
-      filterBarEl.classList.toggle("hidden", !showFilter);
-    }
+  const activeKeySet = new Set(allCards.map((c) => c.card_key));
+  state.rosterBatchSelected = (state.rosterBatchSelected || []).filter((k) => activeKeySet.has(k));
+  const batchActive = Boolean(state.rosterBatchMode && isAll && !isArchivedView && state.online);
+  if (batchActive && state.rosterSelectedKey) {
+    state.rosterSelectedKey = "";
+    _activeRosterDrawerNote = null;
   }
 
   let list = isAll ? (isArchivedView ? archivedCards.slice() : allCards.slice()) : bestCards.slice();
@@ -1422,6 +1404,198 @@ function renderRosterWall(summary, mode, els) {
       list = list.filter((c) => String(c.actor_name || "").toLowerCase().includes(kw));
     }
   }
+  const dupOldKeys = batchActive ? _computeDuplicateOldKeys(list, allCards) : [];
+  const batchSelectedSet = new Set(state.rosterBatchSelected || []);
+
+  if (titleEl) {
+    titleEl.textContent = isAll ? (isArchivedView ? "已归档 / 已分解球员" : "现存注册球员全盒") : "现存主力球员墙";
+  }
+  if (subEl) {
+    const sweepLabel = summary.authoritative_sweep_ts
+      ? `核销于 ${String(summary.authoritative_sweep_ts).replace("T", " ").slice(5, 16)}`
+      : "增量收录";
+    const archTxt = Number(counts.archived || archivedCards.length) > 0
+      ? ` · 已归档 ${counts.archived || archivedCards.length}`
+      : "";
+    subEl.textContent = `${counts.unique_chars || bestCards.length} 角色 · ${counts.active || allCards.length} 张现存 · ${counts.full || 0} 张含完整面板与技能${archTxt} · ${sweepLabel}`;
+  }
+
+  // 全盒筛选条（纵向平滑展开/收拢，收拢时不清空内容防闪烁）
+  if (filterBarEl) {
+    const showFilter = isAll || Boolean(_rosterLastArchivedUndo);
+    if (!isAll) {
+      if (_rosterLastArchivedUndo) {
+        filterBarEl.innerHTML = _renderRosterUndoBarHtml();
+        const undoBtn = $("btn-roster-undo-archive");
+        if (undoBtn) {
+          undoBtn.addEventListener("click", () => restoreRosterCardsByKeys(_rosterLastArchivedUndo.card_keys));
+        }
+      }
+    } else {
+      const posOpts = ["ALL", "PG", "SG", "SF", "PF", "C"];
+      const styleOpts = ["ALL", "全能", "技巧", "速度", "力量", "球商"];
+      const archCnt = Number(counts.archived || archivedCards.length || 0);
+      const statusOpts = [
+        { v: "ALL", t: "全部状态" },
+        { v: "in_team", t: "编队中" },
+        { v: "full", t: "完整面板" },
+        { v: "needs_detail", t: "待补详情" },
+      ];
+      if (archCnt > 0 || state.rosterFilterStatus === "archived") {
+        statusOpts.push({ v: "archived", t: `已归档 (${archCnt})` });
+      }
+      const undoHtml = _renderRosterUndoBarHtml();
+      const batchToggleHtml = (state.online && !isArchivedView && allCards.length > 0)
+        ? `<button type="button" class="mini-btn ${batchActive ? "active" : ""}" id="btn-roster-batch-toggle" title="勾选多张过期球员卡批量移入归档">${batchActive ? "完成整理" : "批量整理"}</button>`
+        : "";
+      const selCount = batchSelectedSet.size;
+      const batchBarHtml = batchActive ? `
+        <div class="roster-batch-bar" id="roster-batch-bar">
+          <div class="roster-batch-group">
+            <span class="roster-batch-count" id="roster-batch-count">${selCount > 0 ? `已选 <strong>${selCount}</strong> 张` : "点击卡片勾选要移出的旧卡"}</span>
+            <button type="button" class="mini-btn" id="btn-roster-batch-select-dups" ${dupOldKeys.length === 0 ? "disabled" : ""} title="勾选当前列表中同角色非最高分且未编队的旧卡">选重复旧卡 (${dupOldKeys.length})</button>
+            <button type="button" class="mini-btn" id="btn-roster-batch-select-all" ${list.length === 0 ? "disabled" : ""}>全选当前 (${list.length})</button>
+            <button type="button" class="mini-btn" id="btn-roster-batch-clear" ${selCount === 0 ? "disabled" : ""}>清空</button>
+          </div>
+          <div class="roster-batch-group">
+            <button type="button" class="mini-btn roster-btn-archive" id="btn-roster-batch-archive" ${selCount === 0 ? "disabled" : ""}>移出所选 (${selCount})</button>
+          </div>
+        </div>
+      ` : "";
+      const kwElBefore = $("roster-kw-filter");
+      const keepKwFocus = kwElBefore && document.activeElement === kwElBefore;
+      const selStart = keepKwFocus ? kwElBefore.selectionStart : null;
+      const selEnd = keepKwFocus ? kwElBefore.selectionEnd : null;
+      filterBarEl.innerHTML = `
+        <div class="roster-filter-group">
+          ${posOpts.map((p) => `<button type="button" class="mini-btn ${state.rosterFilterPos === p ? "active" : ""}" data-rfpos="${p}">${p === "ALL" ? "全位置" : (ROSTER_POS_CN[p] || p)}</button>`).join("")}
+        </div>
+        <div class="roster-filter-group">
+          ${styleOpts.map((s) => `<button type="button" class="mini-btn ${state.rosterFilterStyle === s ? "active" : ""}" data-rfstyle="${s}">${s === "ALL" ? "全流派" : s}</button>`).join("")}
+        </div>
+        <select id="roster-status-filter" class="ctrl-select">
+          ${statusOpts.map((o) => `<option value="${o.v}" ${state.rosterFilterStatus === o.v ? "selected" : ""}>${o.t}</option>`).join("")}
+        </select>
+        <input type="text" id="roster-kw-filter" class="ctrl-input" placeholder="搜角色名…" value="${esc(state.rosterFilterKw || "")}" />
+        ${batchToggleHtml}
+        ${undoHtml}
+        ${batchBarHtml}
+      `;
+      filterBarEl.querySelectorAll("[data-rfpos]").forEach((b) => {
+        b.addEventListener("click", () => {
+          state.rosterFilterPos = b.dataset.rfpos || "ALL";
+          renderOverviewBottom(state.overview, { animate: true, immediateCollapse: true });
+        });
+      });
+      filterBarEl.querySelectorAll("[data-rfstyle]").forEach((b) => {
+        b.addEventListener("click", () => {
+          state.rosterFilterStyle = b.dataset.rfstyle || "ALL";
+          renderOverviewBottom(state.overview, { animate: true, immediateCollapse: true });
+        });
+      });
+      const stSel = $("roster-status-filter");
+      if (stSel) {
+        stSel.addEventListener("change", () => {
+          state.rosterFilterStatus = stSel.value || "ALL";
+          state.rosterSelectedKey = "";
+          if (state.rosterFilterStatus === "archived") {
+            _exitRosterBatchMode();
+          }
+          renderOverviewBottom(state.overview, { animate: true, immediateCollapse: true });
+        });
+      }
+      const kwInp = $("roster-kw-filter");
+      if (kwInp) {
+        if (keepKwFocus) {
+          kwInp.focus();
+          if (selStart !== null && selEnd !== null) {
+            try { kwInp.setSelectionRange(selStart, selEnd); } catch (_) {}
+          }
+        }
+        kwInp.addEventListener("input", () => {
+          state.rosterFilterKw = kwInp.value || "";
+          renderOverviewBottom(state.overview, { animate: false, immediateCollapse: true });
+        });
+      }
+      const batchToggleBtn = $("btn-roster-batch-toggle");
+      if (batchToggleBtn) {
+        batchToggleBtn.addEventListener("click", () => {
+          if (state.rosterBatchMode) {
+            _exitRosterBatchMode();
+          } else {
+            state.rosterBatchMode = true;
+            state.rosterBatchSelected = [];
+            state.rosterSelectedKey = "";
+            _activeRosterDrawerNote = null;
+          }
+          renderOverviewBottom(state.overview, { animate: false, immediateCollapse: true });
+        });
+      }
+      const syncBatchBarUi = () => {
+        const curSet = new Set(state.rosterBatchSelected || []);
+        const cnt = curSet.size;
+        const cntEl = $("roster-batch-count");
+        if (cntEl) {
+          cntEl.innerHTML = cnt > 0 ? `已选 <strong>${cnt}</strong> 张` : "点击卡片勾选要移出的旧卡";
+        }
+        const clearBtn = $("btn-roster-batch-clear");
+        if (clearBtn) clearBtn.disabled = cnt === 0;
+        const archBtn = $("btn-roster-batch-archive");
+        if (archBtn) {
+          archBtn.disabled = cnt === 0;
+          archBtn.textContent = `移出所选 (${cnt})`;
+        }
+        bottomEl.querySelectorAll(".roster-card[data-rkey]").forEach((cardEl) => {
+          const checked = curSet.has(cardEl.dataset.rkey || "");
+          cardEl.classList.toggle("is-batch-checked", checked);
+          const chk = cardEl.querySelector(".roster-batch-check");
+          if (chk) chk.textContent = checked ? "✓" : "";
+        });
+      };
+      const dupBtn = $("btn-roster-batch-select-dups");
+      if (dupBtn) {
+        dupBtn.addEventListener("click", () => {
+          const next = new Set(state.rosterBatchSelected || []);
+          dupOldKeys.forEach((k) => next.add(k));
+          state.rosterBatchSelected = Array.from(next);
+          syncBatchBarUi();
+        });
+      }
+      const selAllBtn = $("btn-roster-batch-select-all");
+      if (selAllBtn) {
+        selAllBtn.addEventListener("click", () => {
+          const next = new Set(state.rosterBatchSelected || []);
+          list.forEach((c) => { if (c && c.card_key) next.add(c.card_key); });
+          state.rosterBatchSelected = Array.from(next);
+          syncBatchBarUi();
+        });
+      }
+      const clearBtn = $("btn-roster-batch-clear");
+      if (clearBtn) {
+        clearBtn.addEventListener("click", () => {
+          state.rosterBatchSelected = [];
+          syncBatchBarUi();
+        });
+      }
+      const batchArchBtn = $("btn-roster-batch-archive");
+      if (batchArchBtn) {
+        batchArchBtn.addEventListener("click", () => {
+          const curSet = new Set(state.rosterBatchSelected || []);
+          const picked = allCards.filter((c) => curSet.has(c.card_key));
+          archiveRosterCardsBatch(picked);
+        });
+      }
+      const undoBtn = $("btn-roster-undo-archive");
+      if (undoBtn && _rosterLastArchivedUndo) {
+        undoBtn.addEventListener("click", () => restoreRosterCardsByKeys(_rosterLastArchivedUndo.card_keys));
+      }
+    }
+    if (filterWrapEl) {
+      setVerticalCollapse(filterWrapEl, showFilter, { immediate: immediateCollapse });
+    } else {
+      filterBarEl.classList.toggle("hidden", !showFilter);
+    }
+  }
 
   const maxScore = list.length ? Math.max(...list.map((c) => Number(c.score || 0)), 10000) : 10000;
 
@@ -1435,7 +1609,8 @@ function renderRosterWall(summary, mode, els) {
         const is10k = score >= 10000;
         const pct = maxScore > 0 ? Math.min(100, Math.round((score / maxScore) * 100)) : 0;
         const skCnt = (c.skill_ids || []).length;
-        const isSelected = state.rosterSelectedKey && state.rosterSelectedKey === c.card_key;
+        const isSelected = !batchActive && state.rosterSelectedKey && state.rosterSelectedKey === c.card_key;
+        const isBatchChecked = batchActive && batchSelectedSet.has(c.card_key);
         const isArchCard = Boolean(c.archived || isArchivedView);
         const copyHtml = (!isAll && Number(c.copy_count || 1) > 1)
           ? `<span class="badge" title="现存同角色卡数">×${c.copy_count}</span>`
@@ -1451,10 +1626,12 @@ function renderRosterWall(summary, mode, els) {
             : `<span class="roster-need-detail">点开游戏详情自动补全</span>`);
         const quickRestoreHtml = (isArchCard && state.online)
           ? `<button type="button" class="mini-btn roster-card-restore-btn" data-restore-key="${esc(c.card_key)}" title="还原回现存球员库">还原</button>`
-          : "";
+          : (batchActive
+            ? `<span class="roster-batch-check" aria-hidden="true">${isBatchChecked ? "✓" : ""}</span>`
+            : "");
 
         return `
-          <div class="goal-card roster-card ${isSelected ? "is-selected" : ""} ${isArchCard ? "is-archived" : ""}" data-rkey="${esc(c.card_key)}" data-cid="${c.actor_id || ""}">
+          <div class="goal-card roster-card ${isSelected ? "is-selected" : ""} ${batchActive ? "is-batch-mode" : ""} ${isBatchChecked ? "is-batch-checked" : ""} ${isArchCard ? "is-archived" : ""}" data-rkey="${esc(c.card_key)}" data-cid="${c.actor_id || ""}">
             <div class="goal-head">
               ${avatarHtml(c.head, c.actor_name)}
               <div style="min-width:0;flex:1">
@@ -1492,6 +1669,29 @@ function renderRosterWall(summary, mode, els) {
       bottomEl.querySelectorAll(".roster-card[data-rkey]").forEach((el) => {
         el.addEventListener("click", () => {
           const key = el.dataset.rkey || "";
+          if (batchActive) {
+            const curSet = new Set(state.rosterBatchSelected || []);
+            if (curSet.has(key)) curSet.delete(key);
+            else if (key) curSet.add(key);
+            state.rosterBatchSelected = Array.from(curSet);
+            const checked = curSet.has(key);
+            el.classList.toggle("is-batch-checked", checked);
+            const chk = el.querySelector(".roster-batch-check");
+            if (chk) chk.textContent = checked ? "✓" : "";
+            const cnt = curSet.size;
+            const cntEl = $("roster-batch-count");
+            if (cntEl) {
+              cntEl.innerHTML = cnt > 0 ? `已选 <strong>${cnt}</strong> 张` : "点击卡片勾选要移出的旧卡";
+            }
+            const clearBtn = $("btn-roster-batch-clear");
+            if (clearBtn) clearBtn.disabled = cnt === 0;
+            const archBtn = $("btn-roster-batch-archive");
+            if (archBtn) {
+              archBtn.disabled = cnt === 0;
+              archBtn.textContent = `移出所选 (${cnt})`;
+            }
+            return;
+          }
           const opening = state.rosterSelectedKey !== key;
           state.rosterSelectedKey = opening ? key : "";
           _rosterDrawerJustOpened = opening;

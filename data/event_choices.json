@@ -26,7 +26,7 @@
     "name": "器材加成-70熟练度",
     "branches": {
       "1": {
-        "count": 122,
+        "count": 125,
         "effect_id": 41004181,
         "ps": 40,
         "coins": 0,
@@ -59,7 +59,7 @@
     "name": "器材加成-100熟练度",
     "branches": {
       "1": {
-        "count": 124,
+        "count": 127,
         "effect_id": 41004184,
         "ps": 70,
         "coins": 0,
@@ -428,7 +428,7 @@
     "name": "希雅加练事件",
     "branches": {
       "1": {
-        "count": 3,
+        "count": 4,
         "effect_id": 439,
         "ps": 0,
         "coins": 0,
@@ -503,7 +503,7 @@
     "name": "绝杀登屏",
     "branches": {
       "1": {
-        "count": 46,
+        "count": 47,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -562,7 +562,7 @@
         "label": "选项1(上/左·稳回精力)"
       },
       "2": {
-        "count": 6,
+        "count": 7,
         "effect_id": 7099,
         "ps": 0,
         "coins": 0,
@@ -578,7 +578,7 @@
     "name": "与路人的闲聊",
     "branches": {
       "1": {
-        "count": 43,
+        "count": 44,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -628,7 +628,7 @@
     "name": "状态绝佳",
     "branches": {
       "1": {
-        "count": 24,
+        "count": 25,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -678,7 +678,7 @@
     "name": "免费会员",
     "branches": {
       "1": {
-        "count": 37,
+        "count": 39,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -901,7 +901,7 @@
     "name": "柠檬攻击",
     "branches": {
       "1": {
-        "count": 57,
+        "count": 58,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1024,7 +1024,7 @@
     "name": "理事长的神秘理疗",
     "branches": {
       "1": {
-        "count": 91,
+        "count": 92,
         "effect_id": 401,
         "ps": 10,
         "coins": 0,
@@ -1116,7 +1116,7 @@
     "name": "薛定谔的鱼",
     "branches": {
       "1": {
-        "count": 21,
+        "count": 23,
         "effect_id": null,
         "ps": 0,
         "coins": 0,
@@ -1175,7 +1175,7 @@
     "name": "平板支撑",
     "branches": {
       "1": {
-        "count": 16,
+        "count": 17,
         "effect_id": 1126,
         "ps": 30,
         "coins": 0,
@@ -1209,7 +1209,7 @@
         "label": "选项1(稳拿💪体能+10)"
       },
       "2": {
-        "count": 86,
+        "count": 90,
         "effect_id": 616,
         "ps": 0,
         "coins": 0,
@@ -1255,8 +1255,8 @@
         "label": "选项2(🎲50%随机1项+30/50%⚡-10)"
       },
       "3": {
-        "count": 31,
-        "effect_id": 420,
+        "count": 32,
+        "effect_id": 418,
         "ps": 0,
         "coins": 0,
         "props": {
@@ -1304,7 +1304,7 @@
     "name": "古典乐爱好者",
     "branches": {
       "1": {
-        "count": 31,
+        "count": 32,
         "effect_id": null,
         "ps": 0,
         "coins": 0,
@@ -1353,7 +1353,7 @@
     "name": "惊人的速度",
     "branches": {
       "1": {
-        "count": 36,
+        "count": 37,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1361,7 +1361,7 @@
         "max_props": {}
       },
       "2": {
-        "count": 6,
+        "count": 7,
         "effect_id": 7171,
         "ps": 0,
         "coins": 0,
@@ -1376,7 +1376,7 @@
     "name": "庆功仪式",
     "branches": {
       "1": {
-        "count": 9,
+        "count": 10,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1546,7 +1546,7 @@
     "name": "提桶开干？",
     "branches": {
       "1": {
-        "count": 11,
+        "count": 12,
         "effect_id": null,
         "ps": 0,
         "coins": 0,
@@ -1574,7 +1574,7 @@
     "name": "百目鬼剑加练事件",
     "branches": {
       "2": {
-        "count": 1,
+        "count": 2,
         "effect_id": 439,
         "ps": 0,
         "coins": 0,
@@ -1605,7 +1605,7 @@
         "max_props": {}
       },
       "2": {
-        "count": 6,
+        "count": 7,
         "effect_id": 7201,
         "ps": 0,
         "coins": 0,
@@ -1620,7 +1620,7 @@
     "name": "训练计划是",
     "branches": {
       "1": {
-        "count": 26,
+        "count": 27,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1643,7 +1643,7 @@
     "name": "平台变更",
     "branches": {
       "1": {
-        "count": 32,
+        "count": 33,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1702,7 +1702,7 @@
     "name": "错配的Bgm",
     "branches": {
       "1": {
-        "count": 32,
+        "count": 33,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1710,7 +1710,7 @@
         "max_props": {}
       },
       "2": {
-        "count": 6,
+        "count": 8,
         "effect_id": 7205,
         "ps": 0,
         "coins": 0,
@@ -1748,7 +1748,7 @@
     "name": "优质水果",
     "branches": {
       "1": {
-        "count": 18,
+        "count": 19,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1784,7 +1784,7 @@
     "name": "网购失误",
     "branches": {
       "1": {
-        "count": 30,
+        "count": 31,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1820,7 +1820,7 @@
     "name": "钥匙遗失",
     "branches": {
       "1": {
-        "count": 30,
+        "count": 31,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1843,7 +1843,7 @@
     "name": "篮球事故",
     "branches": {
       "1": {
-        "count": 28,
+        "count": 30,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1851,7 +1851,7 @@
         "max_props": {}
       },
       "2": {
-        "count": 1,
+        "count": 2,
         "effect_id": 7193,
         "ps": 0,
         "coins": 0,
@@ -1866,7 +1866,7 @@
     "name": "死神之名",
     "branches": {
       "1": {
-        "count": 29,
+        "count": 30,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -1887,7 +1887,7 @@
         "max_props": {}
       },
       "2": {
-        "count": 3,
+        "count": 4,
         "effect_id": 7108,
         "ps": 0,
         "coins": 0,
@@ -2159,7 +2159,7 @@
     "name": "追寻踪迹",
     "branches": {
       "1": {
-        "count": 15,
+        "count": 17,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,

@@ -921,8 +921,36 @@ class TestDashboardApiAndConcurrency(unittest.TestCase):
                 body_r = json.loads(raw_r.decode("utf-8"))
                 self.assertTrue(body_r["ok"])
                 self.assertTrue(body_r["restored"])
+                self.assertEqual(body_r["restored_count"], 1)
                 self.assertEqual(body_r["roster_summary"]["counts"]["active"], 2)
                 self.assertEqual(body_r["roster_summary"]["counts"]["archived"], 0)
+
+                # 2b. 批量移出两张 -> 批量一键还原两张
+                st_ab, _, raw_ab = _raw_http_request(
+                    self.port,
+                    "POST",
+                    "/api/roster/archive",
+                    json.dumps({"card_keys": ["1002_9939_PF", "1002_9662_PF"], "reason": "manual_decomposed"}),
+                )
+                self.assertEqual(st_ab, 200)
+                body_ab = json.loads(raw_ab.decode("utf-8"))
+                self.assertTrue(body_ab["ok"])
+                self.assertEqual(body_ab["archived_count"], 2)
+                self.assertEqual(body_ab["roster_summary"]["counts"]["active"], 0)
+                self.assertEqual(body_ab["roster_summary"]["counts"]["archived"], 2)
+
+                st_rb, _, raw_rb = _raw_http_request(
+                    self.port,
+                    "POST",
+                    "/api/roster/restore",
+                    json.dumps({"card_keys": ["1002_9939_PF", "1002_9662_PF"]}),
+                )
+                self.assertEqual(st_rb, 200)
+                body_rb = json.loads(raw_rb.decode("utf-8"))
+                self.assertTrue(body_rb["ok"])
+                self.assertEqual(body_rb["restored_count"], 2)
+                self.assertEqual(body_rb["roster_summary"]["counts"]["active"], 2)
+                self.assertEqual(body_rb["roster_summary"]["counts"]["archived"], 0)
 
                 # 3. 非法 card_key -> 400
                 st_bad, _, _ = _raw_http_request(

@@ -7039,6 +7039,78 @@ details[open] > .cloud-sync-adv-inner {
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 26%, transparent);
 }
 
+.roster-batch-bar {
+  flex: 1 0 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  margin-top: 2px;
+  border-top: 1px dashed var(--border);
+}
+
+.roster-batch-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.roster-batch-count {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-right: 2px;
+}
+
+.roster-batch-count strong {
+  color: var(--text);
+}
+
+.roster-card.is-batch-mode {
+  cursor: pointer;
+  user-select: none;
+}
+
+.roster-card.is-batch-checked {
+  border-color: rgba(220, 38, 38, 0.58);
+  background: color-mix(in srgb, #ef4444 7%, var(--surface));
+  box-shadow: 0 0 0 2px rgba(220, 38, 38, 0.16);
+}
+
+:root[data-theme="dark"] .roster-card.is-batch-checked {
+  border-color: rgba(248, 113, 113, 0.62);
+  background: color-mix(in srgb, #ef4444 12%, var(--surface));
+  box-shadow: 0 0 0 2px rgba(248, 113, 113, 0.2);
+}
+
+.roster-batch-check {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  border: 1.5px solid var(--border);
+  background: var(--surface);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.roster-card.is-batch-checked .roster-batch-check {
+  border-color: #dc2626;
+  background: #dc2626;
+}
+
+:root[data-theme="dark"] .roster-card.is-batch-checked .roster-batch-check {
+  border-color: #ef4444;
+  background: #ef4444;
+}
+
 .roster-need-detail {
   font-size: 11px;
   color: var(--text-muted);

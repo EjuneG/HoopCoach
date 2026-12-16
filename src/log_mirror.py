@@ -95,7 +95,7 @@ class LiveLogMirror:
         self.train_cmds_seq: int = 0
         self._skill_buf = [""]
         self._edu_buf = ""
-        self._partial_line = ""
+        self._partial_line: bytes = b""
         self._dir_scan_interval: float = max(0.0, float(dir_scan_interval))
         self._last_dir_scan_ts: float = 0.0
         self._last_dir_mtime: float = -1.0
@@ -148,7 +148,7 @@ class LiveLogMirror:
         self.last_train_cmds = cmds
 
     def close(self) -> None:
-        self._partial_line = ""
+        self._partial_line = b""
         if self.fp is not None:
             try:
                 self.fp.close()
@@ -193,6 +193,15 @@ class LiveLogMirror:
         "DG.Tweening.",
         "System.",
     )
+    _FAST_SKIP_PREFIXES_BYTES = tuple(p.encode("ascii") for p in _FAST_SKIP_PREFIXES)
+
+    @staticmethod
+    def _decode_log_line(raw_line: bytes) -> str:
+        """将完整单行原始字节安全解码为 UTF-8 字符串，并规范化末尾 CRLF 为 LF。"""
+        line = raw_line.decode("utf-8", errors="ignore")
+        if line.endswith("\r\n"):
+            return line[:-2] + "\n"
+        return line
 
     @staticmethod
     def _find_fast_replay_offset(path: str, min_size_bytes: int = 1_500_000) -> int:
@@ -235,7 +244,7 @@ class LiveLogMirror:
         self._set_train_cmds([])
         self._skill_buf = [""]
         self._edu_buf = ""
-        self._partial_line = ""
+        self._partial_line = b""
 
     def _get_log_dir_mtime(self) -> float:
         try:
@@ -268,23 +277,24 @@ class LiveLogMirror:
         self.recent_lines.clear()
         self.recent_events.clear()
         start_off = self._find_fast_replay_offset(latest)
-        self.fp = open(latest, "r", encoding="utf-8", errors="ignore")
+        self.fp = open(latest, "rb")
         if start_off > 0:
             self.fp.seek(start_off)
             if start_off > 1:
-                # 若落在行中则对齐到下一完整行首；若恰好紧跟 '\n' 则不丢弃锚点行本身
+                # 若落在行中则对齐到下一完整行首；若恰好紧跟 b'\n' 则不丢弃锚点行本身
                 self.fp.seek(start_off - 1)
-                if self.fp.read(1) != "\n":
+                if self.fp.read(1) != b"\n":
                     self.fp.readline()
-        # 一次性快进读取历史行，精准恢复当前育成状态（快进时跳过纯 Unity/XLua 堆栈噪声行；末尾未换行残片暂存待后续 poll 拼齐）
-        skip_pfx = self._FAST_SKIP_PREFIXES
-        for line in self.fp:
-            if not line.endswith("\n") and len(self._partial_line) + len(line) < 65536:
-                self._partial_line += line
+        # 一次性快进读取历史行，精准恢复当前育成状态（快进时跳过纯 Unity/XLua 堆栈噪声行；末尾未换行残片以原始 bytes 暂存待后续 poll 拼齐，彻底免疫 UTF-8 跨块截断）
+        skip_pfx_b = self._FAST_SKIP_PREFIXES_BYTES
+        for raw_line in self.fp:
+            if not raw_line.endswith(b"\n") and len(self._partial_line) + len(raw_line) < 65536:
+                self._partial_line += raw_line
                 break
             if not self._edu_buf and not self._skill_buf[0]:
-                if not line or line.startswith(skip_pfx) or "cs_heartbeat" in line:
+                if not raw_line or raw_line.startswith(skip_pfx_b) or b"cs_heartbeat" in raw_line:
                     continue
+            line = self._decode_log_line(raw_line)
             self._feed_line(line, record_events=False)
         # 冷启动中途续玩兜底：若日志前半段未记录开局，基于 train_counts/exp_round 防止 round 卡在 1
         if int(self.state.get("round", 1) or 1) == 1:
@@ -312,12 +322,13 @@ class LiveLogMirror:
             chunk = self.fp.readline()
             if not chunk:
                 break
-            if not chunk.endswith("\n") and len(self._partial_line) + len(chunk) < 65536:
-                # 防止游戏引擎按 4KB/8KB 缓冲块刷新时在行中截断导致正则漏匹配
+            if not chunk.endswith(b"\n") and len(self._partial_line) + len(chunk) < 65536:
+                # 防止游戏引擎按 4KB/8KB 缓冲块刷新时在行中或 UTF-8 多字节汉字中间截断导致丢字/漏匹配
                 self._partial_line += chunk
                 break
-            line = (self._partial_line + chunk) if self._partial_line else chunk
-            self._partial_line = ""
+            raw_line = (self._partial_line + chunk) if self._partial_line else chunk
+            self._partial_line = b""
+            line = self._decode_log_line(raw_line)
             evs = self._feed_line(line, record_events=True)
             if evs:
                 batch_events.extend(evs)

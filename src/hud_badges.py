@@ -2351,11 +2351,33 @@ def _build_badges_match_ready(ctx: dict) -> tuple[list[dict], str]:
                 buyable_final.append((nm_i, iprice))
 
     need_shop = False
+    match_shop_parts: list[str] = []
     if show_shop and free_items:
+        match_shop_parts.append(f"0金领{free_items[0]}")
+    if show_shop and not is_final_match:
+        extract_shop_fn = ctx.get("extract_weekday_shop_badge_fn")
+        raw_shop_b = extract_shop_fn(state, []) if extract_shop_fn else ""
+        if raw_shop_b:
+            clean_sb = strip_markup_to_clean_text(raw_shop_b)
+            for seg in [p.strip() for p in re.split(r"\s*[·|]\s*", clean_sb) if p.strip()]:
+                # 0金免费已单独处理；比赛日不催赛前喝体力药（次日训练前买或赛后+70金再买），仅透出永久必买投资类好货
+                if (
+                    re.search(r"(?<!\d)0金", seg)
+                    or "低体买" in seg
+                    or "刷店前买" in seg
+                    or re.search(r"保.+体", seg)
+                ):
+                    continue
+                seg_clean = re.sub(r"^[🛒🛍️⚡🎁🔥🔧📈]+\s*", "", seg).strip()
+                if seg_clean and seg_clean not in match_shop_parts:
+                    match_shop_parts.append(seg_clean)
+
+    if show_shop and match_shop_parts:
         need_shop = True
+        shop_right = " · ".join(match_shop_parts[:2])
         specs.append({
             "left": "商店",
-            "right": f"0金领{free_items[0]}",
+            "right": shop_right,
             "rx": float(sh_btn.get("badge_rx", 0.862)),
             "ry": float(sh_btn.get("badge_ry", 0.215)),
             "anchor": "right",
@@ -2381,11 +2403,14 @@ def _build_badges_match_ready(ctx: dict) -> tuple[list[dict], str]:
         "style": "best",
         "tail": True,
     })
-    trough_line = (
-        f"{match_tag}｜先清商店花光{gold_now}金再开赛"
-        if (is_final_match and need_shop)
-        else (f"{match_tag}｜0金免费领完直接开赛" if need_shop else f"{match_tag}｜点击右下角开始比赛")
-    )
+    if is_final_match and need_shop:
+        trough_line = f"{match_tag}｜先清商店花光{gold_now}金再开赛"
+    elif need_shop and free_items and len(match_shop_parts) == 1:
+        trough_line = f"{match_tag}｜0金免费领完直接开赛"
+    elif need_shop:
+        trough_line = f"{match_tag}｜先逛店买 {' · '.join(match_shop_parts[:2])} 再开赛"
+    else:
+        trough_line = f"{match_tag}｜点击右下角开始比赛"
     return specs, trough_line
 
 
@@ -2986,39 +3011,10 @@ def build_live_scan_badge_specs(scan_state: Optional[dict]) -> list[dict]:
     active = bool(scan_state.get("active"))
     phase = str(scan_state.get("phase_state") or ("scanning" if active else "done"))
 
-    if kind == "rainbow_capture":
-        msg = str(scan_state.get("message") or "").strip()
-        if not msg:
-            return []
-        is_enrich = bool(scan_state.get("is_detail_enrich"))
-        left = "词条补全" if is_enrich else "出彩入库"
-        clean_msg = msg.lstrip("✨ ").strip()
-        right = f"<span foreground='#0f766e' weight='bold'>{html.escape(clean_msg)}</span>"
-        return [{
-            "rx": 0.500,
-            "ry": 0.056,
-            "anchor": "center",
-            "style": "shop",
-            "left": left,
-            "right": right,
-            "live_scan": True,
-        }]
-
-    if kind == "roster_detail":
-        msg = str(scan_state.get("message") or "").strip()
-        if not msg:
-            return []
-        left = "详情补全"
-        right = f"<span foreground='#0f766e' weight='bold'>{html.escape(msg)}</span>"
-        return [{
-            "rx": 0.500,
-            "ry": 0.056,
-            "anchor": "center",
-            "style": "shop",
-            "left": left,
-            "right": right,
-            "live_scan": True,
-        }]
+    if kind in ("rainbow_capture", "roster_detail"):
+        # 被动后台自动同步（出彩自动入库、词条补全、球员详情补全、分解丢弃/撤回）一律静默执行，
+        # 不在游戏内弹 HUD 刷存在感；仅用户主动开启的跟拍（note / equip / roster）显示实时进度胶囊。
+        return []
 
     if kind == "roster":
         cnt = int(scan_state.get("card_count") or 0)

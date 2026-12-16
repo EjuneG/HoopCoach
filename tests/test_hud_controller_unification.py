@@ -425,6 +425,137 @@ class TestHudControllerUnification(unittest.TestCase):
             finally:
                 mirror.close()
 
+    def test_utf8_multibyte_split_across_eof_never_drops_edu_model_blocks(self):
+        """回归测试：Unity 分块刷盘把 3 字节 UTF-8 汉字（更新育成数据）或 CRLF 劈在 EOF 处时，双端均 0 丢字 0 漏块。"""
+        import edu_state_machine as esm
+        import linux_diegetic_hud as ldh
+        import log_mirror
+
+        weekend_pool_block = (
+            "[12-15 23:17:56]:[INFO][EDU_MODEL] 更新育成数据    {\r\n"
+            "  edu_mini_game_data = {\r\n"
+            "    edu_mini_games_state_data = {\r\n"
+            "      games_list = { {\r\n"
+            "          game_cfg_id = 34,\r\n"
+            "          price = { {key = 1,value = 60} },\r\n"
+            "          teammate_data_list = {}\r\n"
+            "        }, {\r\n"
+            "          game_cfg_id = 21,\r\n"
+            "          price = { {key = 1,value = 100} },\r\n"
+            "          teammate_data_list = {}\r\n"
+            "        } },\r\n"
+            "      mini_game_params = {}\r\n"
+            "    }\r\n"
+            "  },\r\n"
+            "  edu_team_building_data = {\r\n"
+            "    edu_team_building_state_data = {\r\n"
+            "      team_building_list = { {\r\n"
+            "          price = { {key = 1,value = 50} },\r\n"
+            "          team_building_cfg_id = 17,\r\n"
+            "          teammate_data_list = {}\r\n"
+            "        } },\r\n"
+            "      team_building_refresh_cnt = 0\r\n"
+            "    }\r\n"
+            "  }\r\n"
+            "}\r\n"
+        ).encode("utf-8")
+
+        # 刻意在 '更'(3字节) 第1字节后、'育'(3字节) 第2字节后，以及 CRLF 的 '\r' 和 '\n' 之间切分
+        pos_geng = weekend_pool_block.index("更".encode("utf-8")) + 1
+        pos_yu = weekend_pool_block.index("育".encode("utf-8")) + 2
+        pos_cr = weekend_pool_block.index(b"\r\n") + 1
+        chunks = [
+            b"[12-15 23:17:55]:[INFO][EDU_MODEL] \xe6\x9b\xb4\xe6\x96\xb0\xe8\x82\xb2\xe6\x88\x90\xe6\x95\xb0\xe6\x8d\xae    {round_type = 2}\r\n"
+            + weekend_pool_block[:pos_geng],
+            weekend_pool_block[pos_geng:pos_yu],
+            weekend_pool_block[pos_yu:pos_cr],
+            weekend_pool_block[pos_cr:],
+        ]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1) Linux 二进制模式：split_trailing_partial_line + read_complete_log_lines
+            log_linux = os.path.join(tmpdir, "12_15___23_17_55___linux.txt")
+            with open(log_linux, "wb") as wf:
+                wf.write(chunks[0])
+
+            state = esm.make_initial_state()
+            buf = ""
+            with open(log_linux, "rb") as rf:
+                head_txt, carry = ldh.split_trailing_partial_line(rf.read())
+                self.assertIsInstance(carry, bytes)
+                for line in head_txt.splitlines(True):
+                    if "[EDU_MODEL] 更新育成数据" in line:
+                        buf = line
+                    elif buf:
+                        buf += line
+                    tok = ldh.extract_complete_edu_model_token(buf, line) if buf else None
+                    if tok:
+                        buf = ""
+                        esm.update_state_from_token(state, tok)
+                self.assertEqual(state["round_type"], 2)
+                self.assertEqual(state["minigame_list"], [])
+
+                for ch in chunks[1:]:
+                    with open(log_linux, "ab") as af:
+                        af.write(ch)
+                    lines, carry = ldh.read_complete_log_lines(rf, carry)
+                    for line in lines:
+                        self.assertFalse(line.endswith("\r\n"))
+                        if "[EDU_MODEL] 更新育成数据" in line:
+                            buf = line
+                        elif buf:
+                            buf += line
+                        tok = ldh.extract_complete_edu_model_token(buf, line) if buf else None
+                        if tok:
+                            buf = ""
+                            esm.update_state_from_token(state, tok)
+
+            self.assertEqual(carry, b"")
+            self.assertEqual([m["game_id"] for m in state["minigame_list"]], [34, 21])
+            self.assertEqual([g["cfg_id"] for g in state["gashapon_list"]], [17])
+
+            # 2) Windows / 作战室 LiveLogMirror：attach_latest() + poll()
+            win_dir = os.path.join(tmpdir, "win")
+            os.makedirs(win_dir, exist_ok=True)
+            log_win = os.path.join(win_dir, "12_15___23_17_55___win.txt")
+            with open(log_win, "wb") as wf:
+                wf.write(chunks[0])
+
+            with log_mirror.LiveLogMirror(log_dir=win_dir, dir_scan_interval=30.0) as mirror:
+                self.assertTrue(mirror.attach_latest())
+                self.assertEqual(mirror.state["round_type"], 2)
+                self.assertEqual(mirror.state["minigame_list"], [])
+                for ch in chunks[1:]:
+                    with open(log_win, "ab") as af:
+                        af.write(ch)
+                    mirror.poll()
+                self.assertEqual(mirror._partial_line, b"")
+                self.assertEqual([m["game_id"] for m in mirror.state["minigame_list"]], [34, 21])
+                self.assertEqual([g["cfg_id"] for g in mirror.state["gashapon_list"]], [17])
+
+    def test_hydrate_startup_state_exposes_pre_edu_fields_without_name_error(self):
+        """回归测试：hydrate_startup_state 透传 in_pre_edu/pre_edu_cid，且 watch_live 不再引用未定义的 last_pre_edu_pos。"""
+        import inspect
+        import edu_state_machine as esm
+        import linux_diegetic_hud as ldh
+
+        st_pre = esm.make_initial_state()
+        tail_pre = (
+            "[12-15 22:35:01]:[INFO] request_call:    education.cs_edu_initactor_record    {initactor_cfg_id = 1020}\n"
+        )
+        ctx_pre = ldh.hydrate_startup_state(st_pre, [], tail_pre)
+        self.assertTrue(ctx_pre.get("in_pre_edu"))
+        self.assertEqual(ctx_pre.get("pre_edu_cid"), 1020)
+
+        st_run = esm.make_initial_state()
+        tail_run = tail_pre + "[12-15 22:35:10]:[INFO] request_call:    education.cs_start_education    {}\n"
+        ctx_run = ldh.hydrate_startup_state(st_run, [], tail_run)
+        self.assertFalse(ctx_run.get("in_pre_edu"))
+        self.assertIsNone(ctx_run.get("pre_edu_cid"))
+
+        src_watch = inspect.getsource(ldh.watch_live)
+        self.assertNotIn("last_pre_edu_pos", src_watch)
+
     def test_stale_slot_machine_view_auto_heals_and_state24_stays_hidden(self):
         """回归测试：残留 slot_machine_view 在回到主界面时自动清理绝不永久锁死；state=24 炒股期间零假闪。"""
         import edu_state_machine as esm

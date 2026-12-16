@@ -2246,19 +2246,23 @@ class DashboardEngine:
         import roster_pool as _rp
 
         payload = body if isinstance(body, dict) else {}
-        card_key = str(payload.get("card_key") or "").strip()
-        res = _rp.restore_roster_card(card_key)
+        keys = payload.get("card_keys")
+        if keys is None and payload.get("card_key"):
+            keys = [str(payload.get("card_key") or "")]
+        res = _rp.restore_roster_cards(keys)
         if not res.get("ok"):
             return {
                 "ok": False,
                 "reason": res.get("reason") or "restore_failed",
-                "error": "归档中未找到该球员卡",
+                "error": "归档中未找到可还原的球员卡",
             }
         self.invalidate_caches()
         return {
             "ok": True,
             "restored": True,
+            "restored_count": int(res.get("restored_count") or 0),
             "card": res.get("card"),
+            "restored_cards": res.get("restored_cards") or [],
             "roster_summary": _rp.summarize_roster_pool(res.get("pool")),
         }
 
