@@ -110,7 +110,7 @@ pyinstaller --noconfirm --clean packaging/lqsncoach.spec
 遇到贴身角标遮挡、游戏更新后识别异常，或者想交流流派策略、笔记配装与新功能建议，欢迎加入 **[HoopCoach Discord 社区](https://discord.gg/h7N4PQKfF8)** 直接发截图交流，也可以在桌面控制台一键脱敏反馈或提交 [GitHub Issue](https://github.com/EjuneG/HoopCoach/issues)。
 
 <details>
-<summary><b>☕ 请作者喝杯咖啡（完全自愿，点击展开）</b></summary>
+<summary><b>☕ 请作者喝杯咖啡</b></summary>
 
 <br>
 
