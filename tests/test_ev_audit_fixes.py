@@ -2777,6 +2777,101 @@ class TestFridayAndZeroFailShieldVpsFixes(unittest.TestCase):
         self.assertEqual(shop_specs[0]["left"], "买药")
         self.assertIn("留120金", shop_specs[0]["right"])
 
+    def test_issue30_match_day_blocks_duration_buffs_keeps_tuesday_buy(self) -> None:
+        """2026-12-18 Issue #30 回归：
+        1) 周一比赛日 (R15, round_type=3) 严禁催买同心护符 (21010) 或任何按自然回合倒计时的持续 Buff，
+           无论是否携带百目鬼 (1013)、无论 match_ready 还是进 store（含残留 last_turn_scored）均不误推；
+        2) 0 金同心护符在比赛日（非 0 金买单末日）同样延后至次日训练前免费领，买单最后 1 天才允许当日抢领；
+        3) 同日若货架存在永久投资好货（如设施书），仍正常提示购买；
+        4) 次日周二训练日 (R16) 正常推荐必买同心护符（带百目鬼覆盖 5 训）；无比赛周一 (R01/R22) 照常放行。
+        """
+        import hud_badges as hb
+
+        st_r15 = _make_state(exp_round=15, round_no=13, ps=130, gold=360)
+        st_r15["round_type"] = 3
+        st_r15["main_char_id"] = 1007
+        st_r15["teammate_char_ids"] = [1046, 1012, 1020, 1013, 1007]
+        st_r15["supactor_trammel"] = {11004: 88, 13002: 75, 32003: 75, 14001: 75, 14006: 30}
+        st_r15["active_states"] = {396}
+        st_r15["store_items"] = [
+            {"id": 21010, "num": 1, "price": 100},  # 同心护符
+            {"id": 20010, "num": 1, "price": 60},   # 器材指导教程
+            {"id": 1192, "num": 1, "price": 80},    # 特训牛奶+
+            {"id": 1131, "num": 1, "price": 40},    # 神之庇佑
+            {"id": 1001, "num": 2, "price": 30},    # 精力饮料
+        ]
+        stale_scored = [
+            {
+                "idx": 1,
+                "name": "1号·投射",
+                "score": 160.0,
+                "raw_zero_fail_score": 210.0,
+                "cmd": _make_cmd(1, {101: 55, 105: 20}, mate_ids=[1046, 1012], mate_count=2, rainbow_count=1, fail_rate=18, ps=-24),
+            }
+        ]
+
+        # 1) R15 周一比赛日：三端商店提示 + match_ready + store 均不得推同心护符或任何持续 Buff
+        self.assertTrue(ev_engine.is_match_day_round(st_r15))
+        self.assertEqual(lc.extract_weekday_shop_badge(st_r15, scored_cmds=stale_scored, strategy=self.strategy), "")
+        self.assertNotIn("同心护符", lc.format_weekday_shop_tip(st_r15, scored_cmds=stale_scored, strategy=self.strategy))
+        hud_r15 = " ".join(lc.format_weekday_hud_tips(st_r15, scored_cmds=stale_scored, include_shop=True, strategy=self.strategy))
+        self.assertNotIn("同心护符", hud_r15)
+        self.assertNotIn("器材指导", hud_r15)
+        self.assertNotIn("特训牛奶", hud_r15)
+
+        specs_mr, trough_mr = hb.build_badges_for_mode(
+            "match_ready",
+            st_r15,
+            hud_config={"recommendations": {"shop": True}},
+            strategy=self.strategy,
+            store_item_catalog=lc.STORE_ITEM_CATALOG,
+            extract_weekday_shop_badge_fn=lc.extract_weekday_shop_badge,
+            format_weekday_shop_tip_fn=lc.format_weekday_shop_tip,
+        )
+        self.assertFalse(any(sp.get("left") == "商店" for sp in specs_mr), f"比赛日不得推荐多日Buff: {specs_mr}")
+        self.assertTrue(any(sp.get("right") == "直接开赛" for sp in specs_mr), f"无必买永久货应直接开赛: {specs_mr}")
+        self.assertNotIn("同心护符", trough_mr)
+
+        _, trough_st = hb.build_badges_for_mode(
+            "store",
+            st_r15,
+            last_turn_scored=stale_scored,
+            hud_config={"recommendations": {"shop": True}},
+            strategy=self.strategy,
+            store_item_catalog=lc.STORE_ITEM_CATALOG,
+            extract_weekday_shop_badge_fn=lc.extract_weekday_shop_badge,
+            format_weekday_shop_tip_fn=lc.format_weekday_shop_tip,
+        )
+        self.assertNotIn("同心护符", trough_st)
+        self.assertIn("比赛日无必买道具", trough_st)
+
+        # 2) 0 金同心护符在比赛日（非买单末日）暂缓至周二，买单最后 1 天则放行抢领
+        st_r15_free = lc.clone_state_snapshot(st_r15)
+        st_r15_free["active_states"] = {377}
+        st_r15_free["state_rounds"] = {377: 2}
+        self.assertFalse(ev_engine.is_recommended_free_store_item({"id": 21010, "num": 1, "price": 0}, st_r15_free))
+        st_r15_free["state_rounds"] = {377: 1}
+        self.assertTrue(ev_engine.is_recommended_free_store_item({"id": 21010, "num": 1, "price": 0}, st_r15_free))
+
+        # 3) 次日 R16 周二训练日：正常必买同心护符，带百目鬼覆 5 训
+        st_r16 = lc.clone_state_snapshot(st_r15)
+        st_r16["exp_round"] = 16
+        st_r16["round_type"] = 1
+        st_r16["gold"] = 430
+        self.assertFalse(ev_engine.is_match_day_round(st_r16))
+        badge_r16 = lc.extract_weekday_shop_badge(st_r16, scored_cmds=stale_scored, strategy=self.strategy)
+        tip_r16 = lc.format_weekday_shop_tip(st_r16, scored_cmds=stale_scored, strategy=self.strategy)
+        self.assertIn("必买同心护符", badge_r16)
+        self.assertIn("覆5训", tip_r16)
+
+        # 4) 无比赛周一 R01 与海滩周一 R22：不视为比赛日，同心护符照常可推
+        for er_ok in (1, 22):
+            st_ok = lc.clone_state_snapshot(st_r16)
+            st_ok["exp_round"] = er_ok
+            st_ok["round_type"] = 1
+            self.assertFalse(ev_engine.is_match_day_round(st_ok))
+            self.assertIn("必买同心护符", lc.extract_weekday_shop_badge(st_ok, scored_cmds=stale_scored, strategy=self.strategy))
+
 
 if __name__ == "__main__":
     unittest.main()

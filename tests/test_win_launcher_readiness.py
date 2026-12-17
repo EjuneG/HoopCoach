@@ -21,6 +21,7 @@ test_win_launcher_readiness.py — Windows 首版发版前 P0/P1 成熟度与空
 from __future__ import annotations
 
 import ast
+import json
 import os
 import sys
 import tempfile
@@ -550,6 +551,320 @@ class TestWinLauncherReadiness(unittest.TestCase):
             app.root.update_idletasks()
             self.assertEqual(app.strategy_name, "training_flow")
             self.assertFalse(bool(app._strategy_warn_frame.winfo_manager()))
+
+            # 圣诞窗口期内验证限定版本胶囊与偏好页拨动开关双向同步且零位移
+            if getattr(app, "_xmas_in_window", False):
+                prev_xmas = bool(app._xmas_active)
+                self.assertIn("xmas_festival", app._settings_toggles)
+                self.assertIsNotNone(app._xmas_badge_icon_canvas)
+                self.assertEqual(bool(app.var_xmas_festival.get()), prev_xmas)
+                hdr_h_before = app._header_shell.winfo_reqheight()
+                ver_w_before = app._ver_wrap.winfo_reqwidth()
+
+                # 1) 点顶栏限定版本胶囊切换，偏好页变量同步
+                app._toggle_xmas_festival()
+                app.root.update_idletasks()
+                self.assertEqual(app._xmas_active, not prev_xmas)
+                self.assertEqual(bool(app.var_xmas_festival.get()), not prev_xmas)
+                self.assertEqual(app._header_shell.winfo_reqheight(), hdr_h_before)
+                self.assertEqual(app._ver_wrap.winfo_reqwidth(), ver_w_before)
+
+                # 2) 从 Tab 2 偏好开关反向拨回，顶栏限定态同步恢复
+                app._settings_toggles["xmas_festival"].toggle()
+                app.root.update_idletasks()
+                self.assertEqual(app._xmas_active, prev_xmas)
+                self.assertEqual(bool(app.var_xmas_festival.get()), prev_xmas)
+                self.assertEqual(app._header_shell.winfo_reqheight(), hdr_h_before)
+                self.assertEqual(app._ver_wrap.winfo_reqwidth(), ver_w_before)
+        finally:
+            app._closing = True
+            try:
+                app.root.destroy()
+            except Exception:
+                pass
+
+    def test_christmas_festival_window_prefs_hat_and_dashboard_assets(self):
+        """验证圣诞氛围日期窗口、年度收起记忆、看板娘圣诞帽渲染与作战室静默挂载。"""
+        from datetime import datetime
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HOOPCOACH_FESTIVAL", None)
+            # 暂缓期默认全日期关闭，确保线上纯净发版
+            self.assertFalse(win_launcher.is_christmas_festival_window(datetime(2026, 12, 25, 12, 0)))
+            with mock.patch.object(win_launcher, "XMAS_FESTIVAL_AUTO_ENABLED", True):
+                self.assertFalse(win_launcher.is_christmas_festival_window(datetime(2026, 12, 16, 23, 59)))
+                self.assertTrue(win_launcher.is_christmas_festival_window(datetime(2026, 12, 17, 0, 0)))
+                self.assertTrue(win_launcher.is_christmas_festival_window(datetime(2026, 12, 25, 12, 0)))
+                self.assertTrue(win_launcher.is_christmas_festival_window(datetime(2026, 12, 26, 23, 59)))
+                self.assertFalse(win_launcher.is_christmas_festival_window(datetime(2026, 12, 27, 0, 0)))
+
+        with mock.patch.dict(os.environ, {"HOOPCOACH_FESTIVAL": "christmas"}):
+            self.assertTrue(win_launcher.is_christmas_festival_window(datetime(2026, 6, 1)))
+            self.assertFalse(
+                win_launcher.is_christmas_dismissed_in_prefs(
+                    {"xmas_dismissed_year": "2026"}, datetime(2026, 12, 20)
+                )
+            )
+
+        with mock.patch.dict(os.environ, {"HOOPCOACH_FESTIVAL": "off"}):
+            self.assertFalse(win_launcher.is_christmas_festival_window(datetime(2026, 12, 25)))
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HOOPCOACH_FESTIVAL", None)
+            self.assertTrue(
+                win_launcher.is_christmas_dismissed_in_prefs(
+                    {"xmas_dismissed_year": "2026"}, datetime(2026, 12, 24)
+                )
+            )
+            self.assertFalse(
+                win_launcher.is_christmas_dismissed_in_prefs(
+                    {"xmas_dismissed_year": "2025"}, datetime(2026, 12, 24)
+                )
+            )
+
+        # 看板娘 2× 超采样圣诞帽：尺寸保持不变，且画面确有圣诞帽绘制像素差异
+        items = win_launcher.discover_mascot_stickers(ROOT_DIR)
+        if items:
+            im_plain = win_launcher.render_mascot_sticker_image(
+                items[0]["path"], size=40, hover=False, bg_hex="#FFFFFF", santa_hat=False
+            )
+            im_hat = win_launcher.render_mascot_sticker_image(
+                items[0]["path"], size=40, hover=False, bg_hex="#FFFFFF", santa_hat=True
+            )
+            self.assertIsNotNone(im_plain)
+            self.assertIsNotNone(im_hat)
+            self.assertEqual(im_plain.size, im_hat.size)
+            self.assertNotEqual(im_plain.tobytes(), im_hat.tobytes())
+
+        # 版本胶囊内嵌 12px 抗锯齿小雪花：亮/暗 × 开/关 均正常渲染且像素有明确区分
+        for dark_flag, bg_on, bg_off in (
+            (False, "#FFF7E6", "#EEF4FF"),
+            (True, "#262015", "#1B2740"),
+        ):
+            ic_on = win_launcher.render_xmas_badge_icon_image(
+                active=True, is_dark=dark_flag, bg_hex=bg_on, hover=False, size=12
+            )
+            ic_off = win_launcher.render_xmas_badge_icon_image(
+                active=False, is_dark=dark_flag, bg_hex=bg_off, hover=False, size=12
+            )
+            self.assertIsNotNone(ic_on)
+            self.assertIsNotNone(ic_off)
+            self.assertEqual(ic_on.size, (12, 12))
+            self.assertEqual(ic_off.size, (12, 12))
+            self.assertNotEqual(ic_on.tobytes(), ic_off.tobytes())
+
+        # 作战室前端圣诞氛围资产齐全并已正确接线
+        idx_html = os.path.join(ROOT_DIR, "dashboard", "index.html")
+        xmas_css = os.path.join(ROOT_DIR, "dashboard", "css", "festival_christmas.css")
+        xmas_js = os.path.join(ROOT_DIR, "dashboard", "js", "festival.js")
+        snow_cap = os.path.join(ROOT_DIR, "dashboard", "assets", "xmas_snow_cap.png")
+        self.assertTrue(os.path.isfile(xmas_css))
+        self.assertTrue(os.path.isfile(xmas_js))
+        self.assertTrue(os.path.isfile(snow_cap))
+        with open(idx_html, "r", encoding="utf-8") as f:
+            html_text = f.read()
+        with open(xmas_css, "r", encoding="utf-8") as f:
+            css_text = f.read()
+        self.assertIn("css/festival_christmas.css", html_text)
+        self.assertIn("lqsn_dash_xmas_dismissed_year_v1", html_text)
+        self.assertIn("../assets/xmas_snow_cap.png", css_text)
+
+    def test_scoreboard_header_rounded_card_and_dashboard_live_summary(self) -> None:
+        # 1) 方案 B：亮白通透顶栏 + 12px 运动钴蓝漫画圆角浮卡配色锁定
+        self.assertEqual(win_launcher.THEME["header_bg"].upper(), "#FFFFFF")
+        self.assertEqual(win_launcher.THEME["card_border"].upper(), "#2248A8")
+        self.assertEqual(win_launcher.THEME["card_shadow"].upper(), "#A2BFF6")
+
+        with tempfile.TemporaryDirectory(prefix="hoopcoach_dash_sum_") as tmp_dir:
+            # 2) 冷启动未绑定有效目录且无补记：回退引导语且 is_live=False
+            info0 = win_launcher.load_daily_memo_structured(log_dir=None, base_dir=tmp_dir, preview_mode=False)
+            self.assertFalse(info0["is_live"])
+            t0, s0 = win_launcher.load_daily_memo_summary(log_dir=None, base_dir=tmp_dir, preview_mode=False)
+            self.assertEqual(t0, win_launcher.DASHBOARD_SUMMARY_DEFAULT_TITLE)
+            self.assertEqual(s0, win_launcher.DASHBOARD_SUMMARY_DEFAULT_SUB)
+
+            # 3) preview_mode 零写盘演示态（含结构化进度：模拟战未满、竞技场打满）
+            infop = win_launcher.load_daily_memo_structured(log_dir=None, base_dir=tmp_dir, preview_mode=True)
+            self.assertTrue(infop["is_live"])
+            self.assertEqual(infop["hm_done"], 2)
+            self.assertEqual(infop["ar_done"], 5)
+            tp, sp = win_launcher.load_daily_memo_summary(log_dir=None, base_dir=tmp_dir, preview_mode=True)
+            self.assertEqual(tp, win_launcher.PREVIEW_DAILY_SUMMARY_TITLE)
+            self.assertEqual(sp, win_launcher.PREVIEW_DAILY_SUMMARY_SUB)
+            self.assertFalse(os.path.exists(os.path.join(tmp_dir, "data", "daily_status.json")))
+
+            # 4) 真实日志目录 + daily_tracker 手动补记（含完成态自动亮 ✓）
+            logs_dir = os.path.join(tmp_dir, "Logs")
+            os.makedirs(logs_dir, exist_ok=True)
+            cache_file = os.path.join(tmp_dir, "data", "daily_status.json")
+            import daily_tracker
+
+            daily_tracker.adjust_daily_progress("holy_mountain", "inc", logs_dir=logs_dir, cache_file=cache_file)
+            daily_tracker.adjust_daily_progress("holy_mountain", "inc", logs_dir=logs_dir, cache_file=cache_file)
+            daily_tracker.adjust_daily_progress("holy_mountain", "inc", logs_dir=logs_dir, cache_file=cache_file)
+            daily_tracker.adjust_daily_progress("arena", "inc", logs_dir=logs_dir, cache_file=cache_file)
+            daily_tracker.adjust_daily_progress("equip_friend", "inc", logs_dir=logs_dir, cache_file=cache_file)
+            daily_tracker.adjust_daily_progress("note_guild", "inc", logs_dir=logs_dir, cache_file=cache_file)
+
+            t1, s1 = win_launcher.load_daily_memo_summary(log_dir=logs_dir, base_dir=tmp_dir, preview_mode=False)
+            self.assertEqual(t1, "模拟战 3/3✓ · 竞技场 1/5")
+            self.assertEqual(s1, "训练 0 局 · 借器材 1/6 · 笔记 1/6")
+
+    def test_v2_console_ux_chips_toggle_and_missing_dir_prompt(self) -> None:
+        """校验新版交互闭环：偏科一键胶囊+倍率显隐、HUD 模块胶囊切换、已连接隐藏低频目录按钮。"""
+        tk_mod = win_launcher.tk
+        if tk_mod is None:
+            self.skipTest("tkinter unavailable")
+        try:
+            probe = tk_mod.Tk()
+            probe.withdraw()
+            probe.destroy()
+        except Exception as exc:
+            self.skipTest(f"headless display unavailable: {exc}")
+
+        app = win_launcher.LQSNCoachDesktopApp(preview_mode=True)
+        try:
+            app.root.withdraw()
+            app.root.update_idletasks()
+
+            # 1) 偏科胶囊切换：选「偏投射」展开倍率二段器，切回「不偏科」收起
+            app._select_focus_stat("偏投射")
+            app.root.update_idletasks()
+            self.assertEqual(app.hud_cfg["focus"]["stat"], 101)
+            self.assertEqual(app._focus_bonus_track.winfo_manager(), "pack")
+
+            app._select_focus_bonus("强力 1.30×")
+            app.root.update_idletasks()
+            self.assertAlmostEqual(float(app.hud_cfg["focus"]["bonus"]), 1.30, places=2)
+
+            app._select_focus_stat("不偏科")
+            app.root.update_idletasks()
+            self.assertIsNone(app.hud_cfg["focus"]["stat"])
+            self.assertEqual(app._focus_bonus_track.winfo_manager(), "")
+
+            # 2) 已连接态自动隐藏低频目录引导按钮；未定位目录态自动亮出
+            self.assertEqual(app._btn_dir_missing.winfo_manager(), "")
+            app.log_dir = ""
+            app._set_connection_status("warn", "未定位游戏目录")
+            app.root.update_idletasks()
+            self.assertEqual(app._btn_dir_missing.winfo_manager(), "pack")
+            app._set_connection_status("ok", "已连接")
+            app.root.update_idletasks()
+            self.assertEqual(app._btn_dir_missing.winfo_manager(), "")
+
+            # 3) Tab 2 模块胶囊一键开关与恢复全开
+            first_key = next(iter(app.var_recs))
+            app._toggle_rec_module(first_key)
+            self.assertFalse(app.var_recs[first_key].get())
+            app._on_enable_all_recs()
+            self.assertTrue(all(v.get() for v in app.var_recs.values()))
+        finally:
+            app._closing = True
+            try:
+                app.root.destroy()
+            except Exception:
+                pass
+
+    def test_dark_theme_tri_state_palette_persistence_and_live_switch(self) -> None:
+        """校验桌面控制台夜间模式三态（跟随系统/浅色/深色）、持久化与零重启实时换肤。"""
+        from unittest import mock
+
+        # 1) 亮/暗调色板 Token 键集合必须完全对齐，且模块级 THEME 保持亮色基准
+        self.assertEqual(set(win_launcher.THEME_LIGHT.keys()), set(win_launcher.THEME_DARK.keys()))
+        self.assertEqual(win_launcher.THEME["bg"].upper(), "#F5F8FF")
+        self.assertEqual(win_launcher.THEME_DARK["bg"].upper(), "#0D1424")
+        self.assertEqual(win_launcher.THEME_DARK["header_bg"].upper(), "#121B2E")
+        self.assertEqual(win_launcher.THEME_DARK["card_border"].upper(), "#3B6FE8")
+
+        # 2) 三态规范化与解析（含环境变量覆盖）
+        self.assertEqual(win_launcher.normalize_theme_mode("light"), "light")
+        self.assertEqual(win_launcher.normalize_theme_mode("DARK"), "dark")
+        self.assertEqual(win_launcher.normalize_theme_mode("system"), "system")
+        self.assertEqual(win_launcher.normalize_theme_mode("unknown"), "system")
+        self.assertEqual(win_launcher.resolve_effective_theme_mode("system", system_is_dark=True), "dark")
+        self.assertEqual(win_launcher.resolve_effective_theme_mode("system", system_is_dark=False), "light")
+        self.assertEqual(win_launcher.resolve_effective_theme_mode("light", system_is_dark=True), "light")
+        self.assertEqual(win_launcher.resolve_effective_theme_mode("dark", system_is_dark=False), "dark")
+        with mock.patch.dict(os.environ, {"HOOPCOACH_THEME": "dark"}):
+            self.assertTrue(win_launcher.detect_system_theme_is_dark())
+        with mock.patch.dict(os.environ, {"HOOPCOACH_THEME": "light"}):
+            self.assertFalse(win_launcher.detect_system_theme_is_dark())
+
+        # 3) 持久化写入 config/launcher_ui.json 与 --preview 隔离零写盘
+        with tempfile.TemporaryDirectory(prefix="hoopcoach_theme_prefs_") as tmp_dir:
+            orig_base = pc.BASE_DIR
+            pc.BASE_DIR = tmp_dir
+            try:
+                app_stub = object.__new__(win_launcher.LQSNCoachDesktopApp)
+                app_stub._preview_mode = False
+                app_stub._theme_mode = "system"
+                app_stub._effective_theme = "light"
+                app_stub._is_dark_theme = False
+                app_stub._theme = dict(win_launcher.THEME_LIGHT)
+                app_stub._theme_hooks = []
+                app_stub._theme_mode_buttons = {}
+                app_stub._tab_frames = {}
+                app_stub._tab_buttons = {}
+                app_stub._mode_buttons = {}
+                app_stub._skill_mode_buttons = {}
+                app_stub._focus_chip_buttons = {}
+                app_stub._focus_bonus_buttons = {}
+                app_stub._rec_chip_buttons = {}
+                app_stub._mascot_items = []
+                app_stub._xmas_in_window = False
+                app_stub.cb_strategy = None
+                app_stub.root = None
+                app_stub.var_theme_mode = _DummyVar("system")
+                app_stub.var_diegetic_mode = _DummyVar("diegetic")
+                app_stub.var_skill_mode = _DummyVar("score")
+                app_stub.var_focus_stat = _DummyVar("不偏科")
+                app_stub.var_focus_bonus = _DummyVar("轻度 1.15×")
+                app_stub.var_recs = {}
+                app_stub.var_mascot_name = _DummyVar("")
+
+                app_stub._select_theme_mode("dark")
+                self.assertEqual(app_stub._effective_theme, "dark")
+                self.assertTrue(app_stub._is_dark_theme)
+                self.assertEqual(app_stub._theme["bg"].upper(), "#0D1424")
+                prefs = win_launcher.load_launcher_ui_prefs(tmp_dir)
+                self.assertEqual(prefs.get("theme_mode"), "dark")
+                # 模块级 THEME 必须未被污染
+                self.assertEqual(win_launcher.THEME["bg"].upper(), "#F5F8FF")
+            finally:
+                pc.BASE_DIR = orig_base
+
+        # 4) 真实 Tk 实机实时切肤：light -> dark -> system -> light 零 TclError
+        tk_mod = win_launcher.tk
+        if tk_mod is None:
+            return
+        try:
+            probe = tk_mod.Tk()
+            probe.withdraw()
+            probe.destroy()
+        except Exception:
+            return
+
+        app = win_launcher.LQSNCoachDesktopApp(preview_mode=True, theme_override="light")
+        try:
+            app.root.withdraw()
+            app.root.update_idletasks()
+            self.assertFalse(app._is_dark_theme)
+            self.assertEqual(set(app._theme_mode_buttons.keys()), {"system", "light", "dark"})
+
+            app._select_theme_mode("dark")
+            app.root.update_idletasks()
+            self.assertTrue(app._is_dark_theme)
+            self.assertEqual(str(app.root.cget("bg")).upper(), "#0D1424")
+            self.assertEqual(str(app._header_shell.cget("bg")).upper(), "#121B2E")
+
+            app._switch_tab("settings", animate=False)
+            app.root.update_idletasks()
+            app._select_theme_mode("light")
+            app.root.update_idletasks()
+            self.assertFalse(app._is_dark_theme)
+            self.assertEqual(str(app.root.cget("bg")).upper(), "#F5F8FF")
+            self.assertEqual(win_launcher.THEME["bg"].upper(), "#F5F8FF")
         finally:
             app._closing = True
             try:

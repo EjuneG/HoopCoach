@@ -201,6 +201,7 @@ from ev_engine import (  # noqa: E402
     is_recommended_free_store_item,
     is_shirakami_special_store_item,
     infer_event_branches,
+    is_match_day_round,
     normalize_gashapon_cfg_id,
     resolve_effective_focus_levels,
     score_training_turn,

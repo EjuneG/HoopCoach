@@ -21,6 +21,7 @@ const PALETTES = {
   gold: ["#ffb703", "#ff5126", "#1b5bff", "#ffd166", "#fff1b8"],
   rainbow: ["#ff5126", "#ffb703", "#12b886", "#22a7ff", "#9b6bff", "#ff6b9d"],
   emerald: ["#12b886", "#ffb703", "#22a7ff", "#34d399", "#ffe082"],
+  christmas: ["#dc3545", "#169c6d", "#f5b82e", "#fff4d6", "#ff6b78"],
 };
 
 export function scoreToTier(score) {
@@ -709,6 +710,21 @@ function drawMiniBall(ctx, r) {
   ctx.stroke();
 }
 
+function drawMiniSnowflake(ctx, r, strokeColor) {
+  ctx.strokeStyle = strokeColor;
+  ctx.lineWidth = 1.35;
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  for (let i = 0; i < 3; i++) {
+    const a = (i * Math.PI) / 3;
+    const dx = Math.cos(a) * r;
+    const dy = Math.sin(a) * r;
+    ctx.moveTo(-dx, -dy);
+    ctx.lineTo(dx, dy);
+  }
+  ctx.stroke();
+}
+
 function stepParticles(ts) {
   if (!_ctx || !_canvas) {
     _rafId = 0;
@@ -742,6 +758,8 @@ function stepParticles(ts) {
 
     if (p.shape === "ball") {
       drawMiniBall(_ctx, p.size * 0.58);
+    } else if (p.shape === "snowflake") {
+      drawMiniSnowflake(_ctx, p.size * 0.68, p.color);
     } else if (p.shape === "star") {
       _ctx.fillStyle = p.color;
       drawFourPointStar(_ctx, p.size * 0.72);
@@ -773,8 +791,10 @@ function stepParticles(ts) {
 
 export function burstCelebration(anchorEl, options = {}) {
   if (!canPlayCelebrationFx()) return false;
+  const isXmas = document.documentElement.getAttribute("data-festival") === "christmas";
   const paletteKey = options.palette || "gold";
-  const colors = PALETTES[paletteKey] || PALETTES.gold;
+  const baseColors = PALETTES[paletteKey] || PALETTES.gold;
+  const colors = isXmas ? PALETTES.christmas : baseColors;
   const count = Math.max(10, Math.min(54, Number(options.count || 32)));
   const includeBall = options.includeBall !== false;
 
@@ -798,7 +818,7 @@ export function burstCelebration(anchorEl, options = {}) {
     const rnd = Math.random();
     const shape = (includeBall && i === 0) || (includeBall && rnd < 0.08)
       ? "ball"
-      : (rnd < 0.38 ? "star" : "ribbon");
+      : (isXmas && rnd < 0.28 ? "snowflake" : (rnd < 0.42 ? "star" : "ribbon"));
     _particles.push({
       x: ox + (Math.random() - 0.5) * 26,
       y: oy + (Math.random() - 0.5) * 10,

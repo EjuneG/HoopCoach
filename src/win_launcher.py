@@ -15,6 +15,7 @@ win_launcher.py — HoopCoach · 实时军师桌面控制台与实时悬浮军�
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import ctypes
 from datetime import datetime
 import base64
@@ -70,6 +71,7 @@ if _THIS_DIR not in sys.path:
 
 import analyzer
 import cloud_sync
+import daily_tracker
 import dashboard_server
 import equipment_advisor
 import issue_reporter
@@ -96,24 +98,69 @@ FOCUS_STAT_OPTIONS = [
     (106, "偏意识"),
 ]
 
+# 偏科战术胶囊短标签（与 FOCUS_STAT_OPTIONS 一一对应，保证一排 7 颗齐整不折行）
+FOCUS_STAT_CHIP_LABELS = {
+    "不偏科": "不偏科",
+    "偏投射": "投射",
+    "偏弹跳": "弹跳",
+    "偏防守": "防守",
+    "偏体能": "体能",
+    "偏运控": "运控",
+    "偏意识": "意识",
+}
+
 FOCUS_BONUS_OPTIONS = [
     (1.15, "轻度 1.15×"),
     (1.30, "强力 1.30×"),
 ]
 
-# 亮色日系校园篮球番 × 漫画硬边贴纸色板（与贴身角标 HUD / 作战室 / 官网共享 Design Tokens）
-THEME = {
-    "bg": "#F5F8FF",               # 画纸奶白底
+FOCUS_BONUS_SHORT_LABELS = {
+    "轻度 1.15×": "1.15×",
+    "强力 1.30×": "1.30×",
+}
+
+THEME_MODE_OPTIONS = (
+    ("system", "跟随系统"),
+    ("light", "浅色"),
+    ("dark", "深色"),
+)
+
+# 方案 B 日间配色：亮白通透顶栏 × 12px 圆角运动钴蓝漫画浮卡（与作战室 / 贴身角标共享核心 Design Tokens）
+THEME_LIGHT: dict[str, str] = {
+    "bg": "#F5F8FF",               # 清透冷蓝画布底
     "bg_alt": "#EAF1FF",           # 次浅底 / 轨道底
     "surface": "#FFFFFF",          # 纯白卡片底
     "surface_hover": "#F0F5FF",    # 卡片内悬停浅底
     "well": "#EAF1FF",             # 控件槽 / 胶囊轨道底
     "well_hover": "#DCE7FF",       # 控件槽悬停
-    "ink": "#101B33",              # 漫画深墨蓝描边 & 主文字
-    "border": "#1D2F55",           # 卡片次级墨蓝描边
-    "border_soft": "#C5D5F5",      # 卡片内部柔和描边（去黑框套黑框）
-    "card_shadow": "#1D2F55",      # 轻巧漫画硬偏移阴影
-    "divider": "#DCE6FA",          # 卡片内柔和分隔线
+    "header_bg": "#FFFFFF",        # 亮白通透顶栏底（与系统标题栏无缝衔接）
+    "header_well": "#EEF4FF",      # 顶栏浅蓝导航轨道底
+    "header_well_hover": "#DFE9FF",# 顶栏未选中页签悬停底
+    "header_border": "#CFDEF7",    # 顶栏控件淡蓝细描边
+    "header_divider": "#DCE6FA",   # 顶栏底部分隔线
+    "header_fg": "#101B33",        # 顶栏深墨蓝主字
+    "header_muted": "#526486",     # 顶栏版本与未选中页签灰蓝字
+    "header_hover_fg": "#101B33",  # 顶栏未选中页签悬停深字
+    "header_badge_bg": "#EEF4FF",  # 顶栏版本小胶囊底
+    "ink": "#101B33",              # 深墨蓝主文字
+    "border": "#1D2F55",           # 强调深墨蓝描边
+    "border_soft": "#D4E0F3",      # 控件内部柔和细描边
+    "card_border": "#2248A8",      # 真圆角运动钴蓝漫画描边（方案 B）
+    "card_shadow": "#A2BFF6",      # 轻盈 3px 柔冷浅蓝漫画硬偏移影
+    "bubble_shadow": "#D6E2F6",    # 看板娘气泡柔冷蓝底托影
+    "bubble_border": "#E4B343",    # 看板娘应援气泡暖金细边
+    "chip_bg": "#F2F6FD",          # 未选中战术胶囊浅底
+    "chip_hover": "#E4EEFF",       # 战术胶囊悬停浅蓝底
+    "chip_border": "#D7E3F7",      # 战术胶囊细描边
+    "chip_hover_border": "#B5CAF0",# 战术胶囊悬停描边
+    "hero_well": "#F3F7FF",        # 作战室入口浅蓝柔底
+    "divider": "#EAF0FA",          # 卡片内极淡分隔线
+    "pill_neutral_bg": "#E9F0FA",  # 今日进度未满平静灰蓝胶囊底
+    "pill_neutral_fg": "#384A6B",  # 今日进度未满深灰蓝字
+    "pill_neutral_border": "#D2DDF0",
+    "pill_done_bg": "#E3F8F0",     # 今日进度打满清透薄荷绿胶囊底
+    "pill_done_fg": "#097A58",     # 今日进度打满深薄荷绿字
+    "pill_done_border": "#99E2C7",
     "text": "#101B33",             # 主文字（深墨蓝）
     "text_secondary": "#435370",   # 次级正文
     "muted": "#6C7D9C",            # 辅助灰蓝
@@ -126,19 +173,27 @@ THEME = {
     "primary": "#FF5126",          # 炽热篮球橙红（主 CTA：打开作战室）
     "primary_hover": "#E03A12",    # 炽橙悬停
     "gold": "#FFB703",             # 冠军金
-    "gold_soft": "#FFF6DB",        # 暖金浅底（看板娘气泡）
+    "gold_soft": "#FFF6DB",        # 暖金浅底（看板娘气泡 / 实验流提示）
     "gold_fg": "#8A4F00",          # 暖金深字
-    "secondary_btn": "#EAF1FF",    # 次级按钮浅蓝底
-    "secondary_btn_hover": "#DCE7FF",
+    "warn_hover_soft": "#FFE9AD",  # 暖金浅按钮悬停
+    "secondary_btn": "#EFF4FF",    # 次级按钮浅蓝底
+    "secondary_btn_hover": "#E1EBFF",
     "seg_active_bg": "#1B5BFF",    # 分段胶囊选中底（宝蓝）
     "seg_active_fg": "#FFFFFF",    # 分段胶囊选中字
     "ok_bg": "#E6FAF4",            # 薄荷绿浅底
     "ok_fg": "#097A58",            # 深薄荷绿字（亮底高对比）
     "ok_dot": "#12B886",           # 薄荷绿运行圆点
-    "hud_on_bg": "#12B886",        # HUD 运行态薄荷绿按钮
+    "hud_on_bg": "#12B886",        # HUD 运行态薄荷绿基色
     "hud_on_hover": "#0CA678",     # HUD 运行态悬停
-    "hud_off_bg": "#435370",       # HUD 暂停态深灰蓝按钮
+    "hud_on_soft": "#E6FAF4",      # HUD 开关开启柔绿底
+    "hud_on_soft_hover": "#D2F4E8",
+    "hud_on_border": "#88DFC3",
+    "hud_off_bg": "#435370",       # HUD 暂停态深灰蓝基色
     "hud_off_hover": "#2E3E5C",    # HUD 暂停态悬停
+    "hud_off_soft": "#EEF2F9",     # HUD 开关暂停浅灰底
+    "hud_off_soft_hover": "#E2E9F5",
+    "hud_off_border": "#CBD5E1",
+    "toggle_off_bg": "#C5D2E6",    # 滑动开关关闭态冷灰轨道
     "warn_dot": "#FFB703",         # 警告冠军金圆点
     "warn_bg": "#FFB703",          # 更新高亮底（冠军金）
     "warn_hover": "#E8A200",       # 更新高亮悬停
@@ -148,9 +203,295 @@ THEME = {
     "feedback_bg": "#E8F0FF",      # 反馈按钮浅宝蓝底
     "feedback_hover": "#D4E4FF",   # 反馈按钮悬停
     "feedback_fg": "#1139A6",      # 反馈按钮深宝蓝字
+    "feedback_border": "#C8DBFF",  # 反馈按钮细描边
     "scroll_thumb": "#B9CAE8",     # 亮色滚动条滑块
     "scroll_thumb_hover": "#1B5BFF",
+    "rec_on_bg": "#EEF4FF",        # Tab2 模块开启态胶囊底
+    "rec_on_hover": "#E2ECFF",
+    "rec_on_border": "#BDD3FA",
+    "rec_off_bg": "#F5F7FC",       # Tab2 模块关闭态胶囊底
+    "rec_off_hover": "#ECF1FA",
+    "rec_off_border": "#E1E8F5",
+    "rec_off_icon": "#B0C0DC",
+    "input_bg": "#F7FAFF",         # 下拉框底
+    "input_hover": "#EFF5FF",
+    "input_press": "#E4EEFF",
+    "dropdown_sel_bg": "#EEF4FF",  # 下拉菜单当前项底
+    "dropdown_sel_hover": "#E3EEFF",
+    "dropdown_hover": "#F3F7FF",
+    "err_banner_bg": "#FFF0F3",    # 运行期异常横幅
+    "err_banner_border": "#E11D48",
+    "err_banner_fg": "#9F1239",
+    "err_banner_btn_bg": "#FFFFFF",
+    "err_banner_btn_hover": "#FFE4E9",
+    "err_banner_btn_border": "#FDA4AF",
+    "tooltip_bg": "#101B33",       # 悬浮提示气泡
+    "tooltip_fg": "#FFFFFF",
+    "disabled_bg": "#E6ECF5",      # 禁用态按钮
+    "disabled_fg": "#93A3BE",
 }
+
+# 夜间模式配色：深蓝夜场球馆 × 12px 圆角霓虹钴蓝漫画浮卡（与方案 B 一脉相承）
+THEME_DARK: dict[str, str] = {
+    "bg": "#0D1424",               # 深海夜场蓝画布底
+    "bg_alt": "#162238",           # 次深底 / 轨道底
+    "surface": "#152036",          # 卡片实体深蓝面板
+    "surface_hover": "#1C2A45",    # 卡片内悬停深蓝
+    "well": "#1C2A45",             # 控件槽 / 胶囊轨道底
+    "well_hover": "#253657",       # 控件槽悬停
+    "header_bg": "#121B2E",        # 夜场深蓝顶栏（衔接 Win11 暗色标题栏）
+    "header_well": "#1B2740",      # 顶栏导航轨道底
+    "header_well_hover": "#243454",# 顶栏未选中页签悬停底
+    "header_border": "#2B3E63",    # 顶栏控件细描边
+    "header_divider": "#233352",   # 顶栏底部分隔线
+    "header_fg": "#F1F5FF",        # 顶栏清透柔白主字
+    "header_muted": "#94A8CC",     # 顶栏版本与未选中页签浅灰蓝字
+    "header_hover_fg": "#FFFFFF",  # 顶栏未选中页签悬停纯白字
+    "header_badge_bg": "#1B2740",  # 顶栏版本小胶囊底
+    "ink": "#EEF4FF",              # 清透柔白主文字
+    "border": "#3B6FE8",           # 强调夜场钴蓝描边
+    "border_soft": "#2B3E63",      # 控件内部柔和深蓝描边
+    "card_border": "#3B6FE8",      # 夜场运动钴蓝漫画描边
+    "card_shadow": "#070C18",      # 3px 深墨硬偏移影
+    "bubble_shadow": "#060B16",    # 看板娘气泡深墨底托影
+    "bubble_border": "#A87F24",    # 看板娘应援气泡暖金细边
+    "chip_bg": "#1B2842",          # 未选中战术胶囊深蓝底
+    "chip_hover": "#243556",       # 战术胶囊悬停
+    "chip_border": "#2D4066",      # 战术胶囊细描边
+    "chip_hover_border": "#4B7BF5",# 战术胶囊悬停描边
+    "hero_well": "#101A2D",        # 作战室入口内嵌深槽（托出橙色 CTA 与进度胶囊）
+    "divider": "#223250",          # 卡片内柔暗分隔线
+    "pill_neutral_bg": "#1D2B46",  # 今日进度未满夜蓝胶囊底
+    "pill_neutral_fg": "#C7D6F0",  # 今日进度未满亮灰蓝字
+    "pill_neutral_border": "#31466E",
+    "pill_done_bg": "#103730",     # 今日进度打满夜光翡翠胶囊底
+    "pill_done_fg": "#4AE3B5",     # 今日进度打满清透薄荷绿字
+    "pill_done_border": "#1F6E5B",
+    "text": "#EEF4FF",             # 主文字
+    "text_secondary": "#B4C4E0",   # 次级正文
+    "muted": "#7F93B8",            # 辅助冷灰蓝
+    "subtle": "#7F93B8",           # 弱提示文字
+    "blue": "#3B7BFF",             # 暗底通透运动宝蓝
+    "blue_deep": "#2860E6",        # 深运动宝蓝
+    "sky": "#38B6FF",              # 夜光天蓝
+    "accent": "#4D8BFF",           # 强调链接蓝
+    "accent_hover": "#74A6FF",     # 链接悬停蓝
+    "primary": "#FF5D33",          # 夜场炽热篮球橙红 CTA
+    "primary_hover": "#E8471E",    # 炽橙悬停
+    "gold": "#FFC42E",             # 夜场冠军金
+    "gold_soft": "#2B2414",        # 暗夜暖金气泡 / 实验流提示底
+    "gold_fg": "#FFD66E",          # 暗夜暖金亮字
+    "warn_hover_soft": "#3B3119",  # 暖金暗底按钮悬停
+    "secondary_btn": "#1C2A45",    # 次级按钮深蓝底
+    "secondary_btn_hover": "#263759",
+    "seg_active_bg": "#2D6BFF",    # 分段胶囊选中底
+    "seg_active_fg": "#FFFFFF",    # 分段胶囊选中字
+    "ok_bg": "#103730",            # 薄荷绿深底
+    "ok_fg": "#3DE0B0",            # 亮薄荷绿字（暗底高对比）
+    "ok_dot": "#18C996",           # 薄荷绿运行圆点
+    "hud_on_bg": "#18C996",        # HUD 运行态薄荷绿基色
+    "hud_on_hover": "#12B083",     # HUD 运行态悬停
+    "hud_on_soft": "#103730",
+    "hud_on_soft_hover": "#164A40",
+    "hud_on_border": "#1F6E5B",
+    "hud_off_bg": "#4A5C7D",
+    "hud_off_hover": "#3A4B69",
+    "hud_off_soft": "#1B2842",
+    "hud_off_soft_hover": "#233352",
+    "hud_off_border": "#2F4369",
+    "toggle_off_bg": "#34476B",    # 滑动开关关闭态深灰蓝轨道
+    "warn_dot": "#FFC42E",         # 警告冠军金圆点
+    "warn_bg": "#FFC42E",          # 更新高亮底（冠军金）
+    "warn_hover": "#E8AE1C",       # 更新高亮悬停
+    "warn_fg": "#101B33",          # 更新高亮深墨蓝字（金底配深字高对比）
+    "err_dot": "#FF5470",          # 异常莓红圆点
+    "berry": "#FF5470",            # 警示莓红
+    "feedback_bg": "#1A2E57",      # 反馈按钮深宝蓝底
+    "feedback_hover": "#223C70",   # 反馈按钮悬停
+    "feedback_fg": "#7CB0FF",      # 反馈按钮亮宝蓝字
+    "feedback_border": "#2E4E8C",  # 反馈按钮深蓝描边
+    "scroll_thumb": "#304469",     # 暗色滚动条滑块
+    "scroll_thumb_hover": "#3B7BFF",
+    "rec_on_bg": "#192D54",        # Tab2 模块开启态胶囊底
+    "rec_on_hover": "#21396B",
+    "rec_on_border": "#355DA8",
+    "rec_off_bg": "#121C30",       # Tab2 模块关闭态胶囊底
+    "rec_off_hover": "#192742",
+    "rec_off_border": "#243454",
+    "rec_off_icon": "#52678F",
+    "input_bg": "#111B2E",         # 下拉框底
+    "input_hover": "#192742",
+    "input_press": "#223457",
+    "dropdown_sel_bg": "#1B315C",  # 下拉菜单当前项底
+    "dropdown_sel_hover": "#244078",
+    "dropdown_hover": "#1B2945",
+    "err_banner_bg": "#33141E",    # 运行期异常横幅
+    "err_banner_border": "#D93654",
+    "err_banner_fg": "#FFB3C1",
+    "err_banner_btn_bg": "#241018",
+    "err_banner_btn_hover": "#3E1A27",
+    "err_banner_btn_border": "#7D263A",
+    "tooltip_bg": "#070D19",       # 悬浮提示气泡
+    "tooltip_fg": "#EEF4FF",
+    "disabled_bg": "#19243A",      # 禁用态按钮
+    "disabled_fg": "#566B91",
+}
+
+# 模块级默认亮色引用（保持既有外部调用与测试断言兼容；实例级动态换肤通过 app._theme 独立维护）
+THEME: dict[str, str] = dict(THEME_LIGHT)
+
+
+def normalize_theme_mode(raw: object) -> str:
+    """规范化主题模式为 'system' / 'light' / 'dark'，非法值安全回退 'system'。"""
+    s = str(raw or "").strip().lower()
+    if s in ("light", "white", "day"):
+        return "light"
+    if s in ("dark", "black", "night"):
+        return "dark"
+    return "system"
+
+
+def detect_system_theme_is_dark() -> bool:
+    """检测系统深色模式：支持 HOOPCOACH_THEME 覆盖、Windows 注册表与 Linux 桌面配置。"""
+    env_override = str(os.environ.get("HOOPCOACH_THEME") or "").strip().lower()
+    if env_override in ("dark", "black", "night"):
+        return True
+    if env_override in ("light", "white", "day"):
+        return False
+
+    if pc.IS_WINDOWS:
+        try:
+            # 使用 rt1 外壳内置的 ctypes 直调 advapi32.RegGetValueW，无需引入 winreg，确保老壳热更 100% 兼容
+            advapi32 = getattr(getattr(ctypes, "windll", None), "advapi32", None)
+            if advapi32 is None:
+                return False
+            reg_get = advapi32.RegGetValueW
+            reg_get.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_wchar_p,
+                ctypes.c_wchar_p,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint32),
+            ]
+            reg_get.restype = ctypes.c_long
+            hkey_current_user = ctypes.c_void_p(0x80000001)
+            rrf_rt_reg_dword = 0x00000010
+            data = ctypes.c_uint32(1)
+            data_size = ctypes.c_uint32(ctypes.sizeof(data))
+            rc = reg_get(
+                hkey_current_user,
+                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+                "AppsUseLightTheme",
+                rrf_rt_reg_dword,
+                None,
+                ctypes.byref(data),
+                ctypes.byref(data_size),
+            )
+            return rc == 0 and int(data.value) == 0
+        except Exception:
+            return False
+
+    # Linux / 其他平台：轻量检测常见桌面暗色信号，不阻塞启动
+    gtk_theme = str(os.environ.get("GTK_THEME") or "").strip().lower()
+    if gtk_theme:
+        if "dark" in gtk_theme:
+            return True
+        if "light" in gtk_theme:
+            return False
+    try:
+        # COSMIC / Freedesktop 桌面配置直读（纯本地文件零子进程）
+        cosmic_dark = os.path.expanduser("~/.config/cosmic/com.system76.CosmicTheme.Mode/v1/is_dark")
+        if os.path.isfile(cosmic_dark):
+            with open(cosmic_dark, "r", encoding="utf-8") as f:
+                txt = f.read().strip().lower()
+            if txt == "true":
+                return True
+            if txt == "false":
+                return False
+    except Exception:
+        pass
+    try:
+        import subprocess
+
+        out = subprocess.check_output(
+            ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
+            stderr=subprocess.DEVNULL,
+            timeout=0.35,
+            text=True,
+        ).strip().lower()
+        if "prefer-dark" in out:
+            return True
+        if "prefer-light" in out or "default" in out:
+            return False
+    except Exception:
+        pass
+    return False
+
+
+def resolve_effective_theme_mode(mode: str, system_is_dark: Optional[bool] = None) -> str:
+    """将三态模式（system/light/dark）解析为实际生效的 'light' 或 'dark'。"""
+    norm = normalize_theme_mode(mode)
+    if norm == "dark":
+        return "dark"
+    if norm == "light":
+        return "light"
+    is_dark = detect_system_theme_is_dark() if system_is_dark is None else bool(system_is_dark)
+    return "dark" if is_dark else "light"
+
+
+def get_theme_palette(mode: str = "light", system_is_dark: Optional[bool] = None) -> dict[str, str]:
+    """返回指定三态模式对应的完整 Design Tokens 字典拷贝。"""
+    eff = resolve_effective_theme_mode(mode, system_is_dark=system_is_dark)
+    return dict(THEME_DARK if eff == "dark" else THEME_LIGHT)
+
+
+def apply_win32_window_dark_titlebar(window, is_dark: bool) -> bool:
+    """Windows 10/11 原生标题栏暗色/浅色同步（DWMWA_USE_IMMUTABLE_DARK_MODE 20 → 19 回退）。"""
+    if not pc.IS_WINDOWS or window is None:
+        return False
+    try:
+        window.update_idletasks()
+        wid = int(window.winfo_id())
+        hwnd = int(ctypes.windll.user32.GetParent(wid) or 0) or wid
+        if not hwnd:
+            return False
+        dwmapi = ctypes.windll.dwmapi
+        val = ctypes.c_int(1 if is_dark else 0)
+        ok = False
+        for attr in (20, 19):
+            hr = dwmapi.DwmSetWindowAttribute(
+                ctypes.c_void_p(hwnd),
+                ctypes.c_uint(attr),
+                ctypes.byref(val),
+                ctypes.sizeof(val),
+            )
+            if hr == 0:
+                ok = True
+                break
+        if ok:
+            # 触发非客户区标题栏重绘，避免实时切换后需失焦才刷新标题栏颜色
+            SWP_NOSIZE = 0x0001
+            SWP_NOMOVE = 0x0002
+            SWP_NOZORDER = 0x0004
+            SWP_NOACTIVATE = 0x0010
+            SWP_FRAMECHANGED = 0x0020
+            try:
+                ctypes.windll.user32.SetWindowPos(
+                    ctypes.c_void_p(hwnd),
+                    ctypes.c_void_p(0),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                )
+            except Exception:
+                pass
+        return ok
+    except Exception:
+        return False
 
 FONT_FAMILY = "Microsoft YaHei UI" if pc.IS_WINDOWS else "Noto Sans CJK SC"
 
@@ -199,6 +540,61 @@ _MASCOT_GENERIC_QUIPS = (
     "商店好货别错过，属性冲起来！",
     "羁绊拉满彩圈多，破万近在眼前！",
 )
+
+MASCOT_XMAS_QUIPS = (
+    "圣诞快乐！戴好圣诞帽一起冲破万！",
+    "平安夜的彩圈特别亮，这把稳稳拿下！",
+    "圣诞许愿一张 7 阶彩笔记，今天必出货！",
+    "下雪天打球也要算准体力，绝不翻车！",
+    "场边彩灯亮起来啦，外线手感直接拉满！",
+)
+
+XMAS_ACCENT_COLORS_LIGHT = {
+    "base": "#14966E",     # 清透冬青翡翠
+    "primary": "#E03A4B",  # 莓果圣诞红
+    "gold": "#F5BE3B",     # 香槟暖金
+}
+
+XMAS_ACCENT_COLORS_DARK = {
+    "base": "#19A87B",     # 夜场翡翠松绿
+    "primary": "#EF4A5A",  # 夜场绯红
+    "gold": "#FFCA42",     # 夜场香槟金
+}
+
+XMAS_ACCENT_COLORS = dict(XMAS_ACCENT_COLORS_LIGHT)
+
+_XMAS_BULB_PALETTE_LIGHT = ("#DF4152", "#EAA526", "#189E72", "#F2B83B")
+_XMAS_BULB_PALETTE_DARK = ("#FF5B6D", "#FFD25A", "#2FD69E", "#FFE07D")
+_XMAS_BULB_PALETTE = _XMAS_BULB_PALETTE_LIGHT
+_XMAS_GARLAND_FULL_H = 15
+_XMAS_BULB_COUNT = 12
+
+
+XMAS_FESTIVAL_AUTO_ENABLED = False
+
+
+def is_christmas_festival_window(now: Optional[datetime] = None) -> bool:
+    """判断当前是否处于圣诞节氛围窗口期（当前默认暂缓开启；保留 HOOPCOACH_FESTIVAL=christmas 调试入口）。"""
+    env_val = str(os.environ.get("HOOPCOACH_FESTIVAL") or "").strip().lower()
+    if env_val in ("christmas", "xmas", "on", "1", "true"):
+        return True
+    if env_val in ("off", "none", "0", "false"):
+        return False
+    if not XMAS_FESTIVAL_AUTO_ENABLED:
+        return False
+    dt = now or datetime.now()
+    return dt.month == 12 and 17 <= dt.day <= 26
+
+
+def is_christmas_dismissed_in_prefs(prefs: Optional[dict], now: Optional[datetime] = None) -> bool:
+    """检查用户当年是否已在启动器收起圣诞装饰（环境变量强制开启时忽略收起记录）。"""
+    env_val = str(os.environ.get("HOOPCOACH_FESTIVAL") or "").strip().lower()
+    if env_val in ("christmas", "xmas", "on", "1", "true"):
+        return False
+    if not isinstance(prefs, dict):
+        return False
+    dt = now or datetime.now()
+    return str(prefs.get("xmas_dismissed_year") or "").strip() == str(dt.year)
 
 _LAUNCHER_PREFS_REL = os.path.join("config", "launcher_ui.json")
 
@@ -321,6 +717,122 @@ def _ease_out_back(t: float) -> float:
     return 1.0 + c3 * p * p * p + c1 * p * p
 
 
+DASHBOARD_SUMMARY_DEFAULT_TITLE = "本地网页作战室"
+DASHBOARD_SUMMARY_DEFAULT_SUB = "笔记与器材配装 · 战绩走势 · 逐回合复盘"
+PREVIEW_DAILY_SUMMARY_TITLE = "模拟战 2/3 · 竞技场 5/5✓"
+PREVIEW_DAILY_SUMMARY_SUB = "训练 3 局 · 借器材 3/6 · 笔记 2/6"
+
+
+def load_daily_memo_structured(
+    log_dir: Optional[str] = None,
+    base_dir: Optional[str] = None,
+    preview_mode: bool = False,
+) -> dict:
+    """读取今日（05:00 日切）每日备忘结构化进度，供卡片 3 微型进度胶囊与摘要复用。"""
+    if preview_mode:
+        return {
+            "is_live": True,
+            "hm_done": 2,
+            "hm_target": 3,
+            "ar_done": 5,
+            "ar_target": 5,
+            "edu_runs": 3,
+            "eq_done": 3,
+            "eq_target": 6,
+            "nt_done": 2,
+            "nt_target": 6,
+            "title": PREVIEW_DAILY_SUMMARY_TITLE,
+            "subtitle": PREVIEW_DAILY_SUMMARY_SUB,
+        }
+
+    fallback = {
+        "is_live": False,
+        "hm_done": 0,
+        "hm_target": daily_tracker.HOLY_MOUNTAIN_TARGET,
+        "ar_done": 0,
+        "ar_target": daily_tracker.ARENA_TARGET,
+        "edu_runs": 0,
+        "eq_done": 0,
+        "eq_target": daily_tracker.BORROW_TOTAL_TARGET,
+        "nt_done": 0,
+        "nt_target": daily_tracker.BORROW_TOTAL_TARGET,
+        "title": DASHBOARD_SUMMARY_DEFAULT_TITLE,
+        "subtitle": DASHBOARD_SUMMARY_DEFAULT_SUB,
+    }
+
+    root_dir = base_dir or pc.BASE_DIR
+    cache_file = os.path.join(root_dir, "data", "daily_status.json")
+    has_dir = bool(log_dir and os.path.isdir(log_dir))
+    if not has_dir and not os.path.isfile(cache_file):
+        return fallback
+
+    try:
+        prog = daily_tracker.get_daily_progress(
+            logs_dir=(log_dir if has_dir else None),
+            cache_file=cache_file,
+        )
+    except Exception:
+        return fallback
+
+    if not isinstance(prog, dict):
+        return fallback
+    if not prog.get("logs_found") and not prog.get("has_manual_override"):
+        return fallback
+
+    hm = prog.get("holy_mountain") or {}
+    ar = prog.get("arena") or {}
+    eq = prog.get("equip_borrow") or {}
+    nt = prog.get("note_borrow") or {}
+
+    hm_done = int(hm.get("done") or 0)
+    hm_target = int(hm.get("target") or daily_tracker.HOLY_MOUNTAIN_TARGET)
+    ar_done = int(ar.get("done") or 0)
+    ar_target = int(ar.get("target") or daily_tracker.ARENA_TARGET)
+    edu_runs = int(prog.get("edu_runs_today") or 0)
+    eq_done = int(eq.get("done") or 0)
+    eq_target = int(eq.get("target") or daily_tracker.BORROW_TOTAL_TARGET)
+    nt_done = int(nt.get("done") or 0)
+    nt_target = int(nt.get("target") or daily_tracker.BORROW_TOTAL_TARGET)
+
+    hm_ok = "✓" if hm_done >= hm_target else ""
+    ar_ok = "✓" if ar_done >= ar_target else ""
+    title = f"模拟战 {hm_done}/{hm_target}{hm_ok} · 竞技场 {ar_done}/{ar_target}{ar_ok}"
+    subtitle = f"训练 {edu_runs} 局 · 借器材 {eq_done}/{eq_target} · 笔记 {nt_done}/{nt_target}"
+    return {
+        "is_live": True,
+        "hm_done": hm_done,
+        "hm_target": hm_target,
+        "ar_done": ar_done,
+        "ar_target": ar_target,
+        "edu_runs": edu_runs,
+        "eq_done": eq_done,
+        "eq_target": eq_target,
+        "nt_done": nt_done,
+        "nt_target": nt_target,
+        "title": title,
+        "subtitle": subtitle,
+    }
+
+
+def load_daily_memo_summary(
+    log_dir: Optional[str] = None,
+    base_dir: Optional[str] = None,
+    preview_mode: bool = False,
+) -> tuple[str, str]:
+    """读取今日（05:00 日切）每日备忘进度，生成卡片 3 作战室入口条两行摘要。
+
+    - preview_mode 下零写盘零扫日志，直接返回演示进度；
+    - 正常模式下复用 daily_tracker 与 data/daily_status.json 共享增量缓存与手动补记；
+    - 未绑定有效目录且无当日补记时，回退冷启动引导语。
+    """
+    info = load_daily_memo_structured(
+        log_dir=log_dir,
+        base_dir=base_dir,
+        preview_mode=preview_mode,
+    )
+    return (info["title"], info["subtitle"])
+
+
 class _PreviewDummyHUD:
     """本地控制台预览模式（--preview）用的零副作用 HUD 替身，不创建 Win32 悬浮窗。"""
 
@@ -388,6 +900,8 @@ def render_mascot_sticker_image(
     hover: bool = False,
     bg_hex: str = "#FFFFFF",
     content_scale: float = 1.0,
+    santa_hat: bool = False,
+    theme: Optional[dict] = None,
 ):
     """用 Pillow 2× 超采样渲染带墨蓝硬边与漫画阴影的圆角 Q 版贴纸（缺库/缺图返回 None）。"""
     if not img_path or not os.path.isfile(img_path):
@@ -398,6 +912,7 @@ def render_mascot_sticker_image(
         return None
 
     try:
+        pal = theme if isinstance(theme, dict) else THEME
         scale = 2
         offset = 2
         out_w = size + offset
@@ -408,18 +923,25 @@ def render_mascot_sticker_image(
         rad2 = 11 * scale
         border_w = 2 * scale
 
+        bg_r, bg_g, bg_b = _parse_hex_rgb(bg_hex)
+        dark_bg = (bg_r * 0.299 + bg_g * 0.587 + bg_b * 0.114) < 128
+
         canvas = Image.new("RGBA", (w2, h2), bg_hex)
         draw = ImageDraw.Draw(canvas)
 
-        # 硬边漫画偏移阴影
+        # 硬边漫画偏移阴影（深色顶栏加深衬托，亮色底保持深墨蓝）
+        shadow_col = "#050A15" if dark_bg else "#101B33"
         draw.rounded_rectangle(
             [off2, off2, off2 + s2 - 1, off2 + s2 - 1],
             radius=rad2,
-            fill=THEME["ink"],
+            fill=shadow_col,
         )
 
         # 圆角底色
-        fill_bg = THEME["gold_soft"] if hover else THEME["well"]
+        if dark_bg:
+            fill_bg = "#362A14" if hover else "#1E2D4A"
+        else:
+            fill_bg = pal.get("gold_soft", "#FFF6DB") if hover else pal.get("well", "#EAF1FF")
         draw.rounded_rectangle(
             [0, 0, s2 - 1, s2 - 1],
             radius=rad2,
@@ -449,14 +971,90 @@ def render_mascot_sticker_image(
         tile.paste(avatar_cropped, (0, 0), mask)
         canvas.alpha_composite(tile, (inner_pad, inner_pad))
 
-        # 清晰深墨蓝 / 宝蓝描边
-        stroke_col = THEME["blue"] if hover else THEME["ink"]
+        # 清晰描边：深墨蓝顶栏上用柔蓝白/冠军金提亮徽章轮廓，亮底保留深墨蓝/宝蓝
+        if dark_bg:
+            stroke_col = pal.get("gold", "#FFC42E") if hover else "#7FA7F5"
+        else:
+            stroke_col = pal.get("blue", "#1B5BFF") if hover else "#101B33"
         draw.rounded_rectangle(
             [0, 0, s2 - 1, s2 - 1],
             radius=rad2,
             outline=stroke_col,
             width=border_w,
         )
+
+        # 圣诞彩蛋：贴纸右上角斜戴漫画硬边迷你圣诞帽（固定深墨轮廓 + 蓬松云朵绒边，日/夜双态皆通透立体）
+        if santa_hat:
+            hat_ink = "#18243D"
+            lw = max(2, int(round(1.45 * scale)))
+            # 红帽身（右上轻巧斜扣，曲线圆润不压人物眉眼）
+            hat_poly = [
+                (int(s2 * 0.47), int(s2 * 0.22)),
+                (int(s2 * 0.56), int(s2 * 0.09)),
+                (int(s2 * 0.68), int(s2 * 0.03)),
+                (int(s2 * 0.82), int(s2 * 0.04)),
+                (int(s2 * 0.92), int(s2 * 0.12)),
+                (int(s2 * 0.94), int(s2 * 0.23)),
+                (int(s2 * 0.86), int(s2 * 0.35)),
+            ]
+            draw.polygon(hat_poly, fill="#E03748")
+            # 帽身下半微暗折影，增加布料体积感
+            shade_poly = [
+                (int(s2 * 0.52), int(s2 * 0.23)),
+                (int(s2 * 0.85), int(s2 * 0.34)),
+                (int(s2 * 0.93), int(s2 * 0.22)),
+                (int(s2 * 0.77), int(s2 * 0.22)),
+            ]
+            draw.polygon(shade_poly, fill="#BC2335")
+            # 左上柔亮高光弧
+            draw.line(
+                [
+                    (int(s2 * 0.57), int(s2 * 0.14)),
+                    (int(s2 * 0.70), int(s2 * 0.08)),
+                    (int(s2 * 0.82), int(s2 * 0.10)),
+                ],
+                fill="#FF96A0",
+                width=max(2, int(round(1.15 * scale))),
+                joint="curve",
+            )
+            draw.line(hat_poly + [hat_poly[0]], fill=hat_ink, width=lw, joint="curve")
+
+            # 蓬松云朵白绒帽檐（5 团重叠小圆外描墨边 + 内填暖白，彻底告别硬直条）
+            puff_specs = (
+                (0.47, 0.23, 0.068),
+                (0.56, 0.26, 0.072),
+                (0.66, 0.29, 0.074),
+                (0.76, 0.32, 0.072),
+                (0.85, 0.35, 0.068),
+            )
+            pad_out = max(2, int(round(1.45 * scale)))
+            for px_f, py_f, pr_f in puff_specs:
+                pcx, pcy, pr = int(s2 * px_f), int(s2 * py_f), int(round(s2 * pr_f))
+                draw.ellipse(
+                    [pcx - pr - pad_out, pcy - pr - pad_out, pcx + pr + pad_out, pcy + pr + pad_out],
+                    fill=hat_ink,
+                )
+            for px_f, py_f, pr_f in puff_specs:
+                pcx, pcy, pr = int(s2 * px_f), int(s2 * py_f), int(round(s2 * pr_f))
+                draw.ellipse([pcx - pr, pcy - pr, pcx + pr, pcy + pr], fill="#E7ECF5")
+                draw.ellipse(
+                    [pcx - pr + 1, pcy - pr, pcx + pr, pcy + pr - max(2, scale)],
+                    fill="#FFFDF8",
+                )
+
+            # 右侧俏皮白毛球（饱满圆润 + 极轻暖灰底影 + 纯白高光）
+            pr = int(round(s2 * 0.088))
+            pcx, pcy = int(s2 * 0.91), int(s2 * 0.23)
+            draw.ellipse(
+                [pcx - pr, pcy - pr, pcx + pr, pcy + pr],
+                fill="#FFFDF8",
+                outline=hat_ink,
+                width=lw,
+            )
+            draw.ellipse(
+                [pcx - int(pr * 0.52), pcy - int(pr * 0.55), pcx + int(pr * 0.1), pcy + int(pr * 0.08)],
+                fill="#FFFFFF",
+            )
 
         out_img = canvas.resize((out_w, out_h), resample).convert("RGB")
         c_scale = max(0.80, min(1.14, float(content_scale)))
@@ -474,10 +1072,1253 @@ def render_mascot_sticker_image(
         return None
 
 
+def render_xmas_badge_icon_image(
+    *,
+    active: bool,
+    is_dark: bool,
+    bg_hex: str,
+    hover: bool = False,
+    size: int = 12,
+):
+    """用 Pillow 4× 超采样渲染融于版本胶囊内的极简 6 瓣小雪花（无框无光晕，与 8pt 字号等高）。"""
+    try:
+        from PIL import Image, ImageDraw  # type: ignore
+    except Exception:
+        return None
+
+    try:
+        scale = 4
+        s = max(10, int(size))
+        s2 = s * scale
+        img = Image.new("RGBA", (s2, s2), bg_hex)
+        draw = ImageDraw.Draw(img)
+
+        cx = s2 * 0.5
+        cy = s2 * 0.5
+        if active:
+            if is_dark:
+                petal_col = "#FFE184" if hover else "#FFD35C"
+                core_col = "#FF7382" if hover else "#FF5C6E"
+            else:
+                petal_col = "#C42738" if hover else "#DC3B4C"
+                core_col = "#F0B11C" if hover else "#F5BE3B"
+        else:
+            if is_dark:
+                petal_col = "#A8C2EE" if hover else "#60769E"
+            else:
+                petal_col = "#4A6FA8" if hover else "#95A8C7"
+            core_col = petal_col
+
+        r = s2 * 0.41
+        lw = max(2, int(round(1.08 * scale)))
+        blw = max(2, int(round(0.82 * scale)))
+        for idx in range(6):
+            ang = idx * (math.pi / 3.0) - math.pi / 2.0
+            ex = cx + math.cos(ang) * r
+            ey = cy + math.sin(ang) * r
+            draw.line([(cx, cy), (ex, ey)], fill=petal_col, width=lw)
+            bx = cx + math.cos(ang) * (r * 0.58)
+            by = cy + math.sin(ang) * (r * 0.58)
+            branch_l = r * 0.28
+            for side in (-0.68, 0.68):
+                tx = bx + math.cos(ang + side) * branch_l
+                ty = by + math.sin(ang + side) * branch_l
+                draw.line([(bx, by), (tx, ty)], fill=petal_col, width=blw)
+
+        cr = (1.55 if active else 1.2) * scale
+        draw.ellipse([cx - cr, cy - cr, cx + cr, cy + cr], fill=core_col)
+        if active:
+            hr = 0.58 * scale
+            draw.ellipse(
+                [cx - hr - 0.22 * scale, cy - hr - 0.22 * scale, cx + hr - 0.22 * scale, cy + hr - 0.22 * scale],
+                fill="#FFFDF4",
+            )
+
+        resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.LANCZOS)
+        return img.resize((s, s), resample).convert("RGB")
+    except Exception:
+        return None
+
+
+def render_xmas_garland_image(
+    width: int,
+    height: int,
+    bulb_lit: list[bool],
+    *,
+    is_dark: bool,
+    bg_hex: str,
+):
+    """用 Pillow 2× 超采样渲染克制精致的顶栏冬日仙女灯丝（4 拱对称水滴灯 + 高斯零裁边柔光）。"""
+    iw = max(120, int(width))
+    ih = int(height)
+    if ih <= 1:
+        return None
+    try:
+        from PIL import Image, ImageDraw, ImageFilter  # type: ignore
+    except Exception:
+        return None
+
+    try:
+        scale = 2
+        w2, h2 = iw * scale, ih * scale
+        img = Image.new("RGBA", (w2, h2), bg_hex)
+
+        # 舒缓 4 拱对称细灯丝（适配 15px 固定高度，预留上下柔光羽化区）
+        seg_count = 4
+        seg_w = w2 / float(seg_count)
+        wire_pts: list[tuple[float, float]] = []
+        steps_per_seg = 24
+        y_top = min(2.8, max(1.0, h2 * 0.09))
+        max_sag = min(max(2.0, h2 - 19.0), 6.4)
+        for s in range(seg_count):
+            x0 = s * seg_w
+            for st in range(steps_per_seg + (1 if s == seg_count - 1 else 0)):
+                u = st / float(steps_per_seg)
+                px = x0 + u * seg_w
+                arch = 4.0 * u * (1.0 - u)
+                py = y_top + arch * max_sag
+                wire_pts.append((px, py))
+
+        wire_layer = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
+        wdraw = ImageDraw.Draw(wire_layer)
+        wire_rgba = (94, 126, 178, 175) if is_dark else (148, 168, 200, 200)
+        if len(wire_pts) >= 2:
+            wdraw.line(wire_pts, fill=wire_rgba, width=max(1, int(round(1.0 * scale))), joint="curve")
+        img = Image.alpha_composite(img, wire_layer)
+
+        # 对称分布的纤巧水滴仙女灯（12 颗默认按 4 拱 × 每拱 u=0.22/0.50/0.78 排布）
+        bulb_n = max(1, len(bulb_lit))
+        palette = _XMAS_BULB_PALETTE_DARK if is_dark else _XMAS_BULB_PALETTE_LIGHT
+        glow_layer = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
+        gdraw = ImageDraw.Draw(glow_layer)
+        bulb_layer = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
+        bdraw = ImageDraw.Draw(bulb_layer)
+
+        cap_col = (156, 134, 92, 230) if is_dark else (168, 138, 86, 230)
+        off_fill = (42, 58, 92, 215) if is_dark else (218, 228, 244, 225)
+        off_out = (70, 94, 140, 220) if is_dark else (178, 194, 220, 220)
+
+        bulb_xs: list[float] = []
+        if bulb_n == seg_count * 3:
+            for s in range(seg_count):
+                for local_u in (0.22, 0.50, 0.78):
+                    bulb_xs.append((s + local_u) * seg_w)
+        else:
+            for i in range(bulb_n):
+                bulb_xs.append((i + 0.5) * (w2 / float(bulb_n)))
+
+        for i, bx in enumerate(bulb_xs):
+            local_u = (bx % seg_w) / seg_w
+            arch = 4.0 * local_u * (1.0 - local_u)
+            wire_y = y_top + arch * max_sag
+            by = min(h2 - 7.6, wire_y + 4.8)
+            lit = bool(bulb_lit[i])
+
+            # 迷你古铜金小灯座
+            bdraw.rounded_rectangle(
+                [bx - 1.9, wire_y - 0.5, bx + 1.9, wire_y + 2.2],
+                radius=1,
+                fill=cap_col,
+            )
+
+            rx = 3.1
+            ry = 4.0
+            if lit:
+                col_hex = palette[i % len(palette)]
+                cr, cg, cb = _parse_hex_rgb(col_hex)
+                if is_dark:
+                    gdraw.ellipse([bx - 7.2, by - 6.8, bx + 7.2, by + 7.2], fill=(cr, cg, cb, 140))
+                    gdraw.ellipse([bx - 4.0, by - 4.0, bx + 4.0, by + 4.2], fill=(255, 245, 220, 90))
+                    bdraw.ellipse(
+                        [bx - rx, by - ry, bx + rx, by + ry],
+                        fill=(cr, cg, cb, 255),
+                        outline=(255, 248, 232, 130),
+                        width=1,
+                    )
+                    bdraw.ellipse([bx - 1.3, by - 2.0, bx + 0.9, by + 0.3], fill=(255, 252, 242, 235))
+                else:
+                    gdraw.ellipse([bx - 6.0, by - 5.6, bx + 6.0, by + 6.0], fill=(cr, cg, cb, 64))
+                    dr, dg, db = _parse_hex_rgb(_darken_hex(col_hex, 0.78))
+                    bdraw.ellipse(
+                        [bx - rx, by - ry, bx + rx, by + ry],
+                        fill=(cr, cg, cb, 248),
+                        outline=(dr, dg, db, 155),
+                        width=1,
+                    )
+                    bdraw.ellipse([bx - 1.3, by - 2.0, bx + 0.7, by - 0.1], fill=(255, 255, 255, 225))
+            else:
+                bdraw.ellipse(
+                    [bx - rx, by - ry, bx + rx, by + ry],
+                    fill=off_fill,
+                    outline=off_out,
+                    width=1,
+                )
+
+        # 统一高斯柔光模糊 + 上下边缘平滑渐隐，彻底杜绝光晕平切边
+        glow_blur = 3.6 if is_dark else 2.4
+        glow_layer = glow_layer.filter(ImageFilter.GaussianBlur(radius=glow_blur))
+        if h2 >= 12:
+            fade_h = min(6, h2 // 4)
+            g_alpha = glow_layer.split()[3]
+            px = g_alpha.load()
+            if px is not None:
+                for yy in range(fade_h):
+                    fac = yy / float(fade_h)
+                    for xx in range(w2):
+                        px[xx, yy] = int(px[xx, yy] * fac)
+                        px[xx, h2 - 1 - yy] = int(px[xx, h2 - 1 - yy] * fac)
+                glow_layer.putalpha(g_alpha)
+
+        img = Image.alpha_composite(img, glow_layer)
+        img = Image.alpha_composite(img, bulb_layer)
+        resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.LANCZOS)
+        return img.resize((iw, ih), resample).convert("RGB")
+    except Exception:
+        return None
+
+
+# ======================================================================
+# 2× 超采样真圆角与自绘轻控件底座（Pillow 缺失时自动平滑降级原生 Tk）
+# ======================================================================
+
+_ROUNDED_PIL_CACHE: OrderedDict = OrderedDict()
+_ROUNDED_PIL_CACHE_MAX = 360
+
+
+def _draw_vector_icon_2x(draw, icon_name: str, cx: float, cy: float, size2: float, color: str) -> None:
+    """在 2× 超采样画布上绘制清晰干练的小矢量图标，彻底告别模糊黑白 Emoji。"""
+    if not icon_name:
+        return
+    r = size2 * 0.5
+    lw = max(2, int(round(size2 * 0.135)))
+    if icon_name == "arrow_ur":
+        x0, y0 = cx - r * 0.62, cy + r * 0.62
+        x1, y1 = cx + r * 0.64, cy - r * 0.64
+        draw.line([(x0, y0), (x1, y1)], fill=color, width=lw)
+        arm = r * 0.72
+        draw.line([(x1 - arm, y1), (x1, y1), (x1, y1 + arm)], fill=color, width=lw, joint="curve")
+    elif icon_name == "camera":
+        bw, bh = r * 1.62, r * 1.18
+        top_y = cy - bh * 0.44
+        bot_y = cy + bh * 0.58
+        draw.rounded_rectangle(
+            [cx - bw * 0.5, top_y, cx + bw * 0.5, bot_y],
+            radius=max(3, int(round(size2 * 0.16))),
+            outline=color,
+            width=lw,
+        )
+        # 顶部取景器小凸起
+        tw = bw * 0.34
+        th = bh * 0.22
+        draw.rounded_rectangle(
+            [cx - tw * 0.5, top_y - th * 0.78, cx + tw * 0.5, top_y + lw * 0.4],
+            radius=max(2, int(round(size2 * 0.08))),
+            fill=color,
+        )
+        # 镜头圆环
+        lr = r * 0.34
+        lcy = (top_y + bot_y) * 0.52
+        draw.ellipse([cx - lr, lcy - lr, cx + lr, lcy + lr], outline=color, width=lw)
+    elif icon_name == "stop":
+        sr = r * 0.56
+        draw.rounded_rectangle(
+            [cx - sr, cy - sr, cx + sr, cy + sr],
+            radius=max(2, int(round(size2 * 0.12))),
+            fill=color,
+        )
+    elif icon_name == "refresh":
+        rr = r * 0.66
+        draw.arc(
+            [cx - rr, cy - rr, cx + rr, cy + rr],
+            start=35,
+            end=325,
+            fill=color,
+            width=lw,
+        )
+        # 右上角顺时针小箭头
+        ax = cx + rr * 0.82
+        ay = cy - rr * 0.56
+        ah = r * 0.36
+        draw.polygon(
+            [(ax + ah * 0.25, ay + ah * 0.55), (ax + ah * 0.55, ay - ah * 0.65), (ax - ah * 0.70, ay - ah * 0.05)],
+            fill=color,
+        )
+    elif icon_name == "trophy":
+        # 简约高脚奖杯轮廓
+        cw = r * 0.62
+        top_y = cy - r * 0.68
+        mid_y = cy + r * 0.08
+        bot_y = cy + r * 0.68
+        draw.rounded_rectangle(
+            [cx - cw, top_y, cx + cw, mid_y + r * 0.10],
+            radius=max(3, int(round(r * 0.38))),
+            outline=color,
+            width=lw,
+        )
+        # 左右小耳
+        ear_r = r * 0.28
+        draw.arc([cx - cw - ear_r * 1.4, top_y + r * 0.12, cx - cw + ear_r * 0.4, mid_y - r * 0.02], 90, 270, fill=color, width=lw)
+        draw.arc([cx + cw - ear_r * 0.4, top_y + r * 0.12, cx + cw + ear_r * 1.4, mid_y - r * 0.02], 270, 90, fill=color, width=lw)
+        # 杯脚与底座
+        draw.line([(cx, mid_y + r * 0.10), (cx, bot_y)], fill=color, width=lw)
+        draw.line([(cx - r * 0.46, bot_y), (cx + r * 0.46, bot_y)], fill=color, width=lw)
+    elif icon_name == "bolt":
+        # 锐利爆发力闪电图标（实战优先）
+        pts = [
+            (cx + r * 0.14, cy - r * 0.78),
+            (cx - r * 0.54, cy + r * 0.08),
+            (cx - r * 0.02, cy + r * 0.08),
+            (cx - r * 0.18, cy + r * 0.78),
+            (cx + r * 0.54, cy - r * 0.10),
+            (cx + r * 0.04, cy - r * 0.10),
+        ]
+        draw.polygon(pts, fill=color)
+    elif icon_name == "chevron_down":
+        dx = r * 0.58
+        dy = r * 0.32
+        draw.line(
+            [(cx - dx, cy - dy * 0.55), (cx, cy + dy * 0.85), (cx + dx, cy - dy * 0.55)],
+            fill=color,
+            width=lw,
+            joint="curve",
+        )
+    elif icon_name == "check":
+        pts = [
+            (cx - r * 0.56, cy + r * 0.02),
+            (cx - r * 0.14, cy + r * 0.48),
+            (cx + r * 0.62, cy - r * 0.44),
+        ]
+        draw.line(pts, fill=color, width=max(2, int(round(lw * 1.1))), joint="curve")
+    elif icon_name == "check_circle_on":
+        cr = r * 0.76
+        draw.ellipse([cx - cr, cy - cr, cx + cr, cy + cr], fill=color)
+        pts = [
+            (cx - cr * 0.44, cy + cr * 0.02),
+            (cx - cr * 0.10, cy + cr * 0.36),
+            (cx + cr * 0.46, cy - cr * 0.32),
+        ]
+        draw.line(pts, fill="#FFFFFF", width=max(2, int(round(size2 * 0.14))), joint="curve")
+    elif icon_name == "check_circle_off":
+        cr = r * 0.74
+        draw.ellipse([cx - cr, cy - cr, cx + cr, cy + cr], outline=color, width=lw)
+    elif icon_name == "folder":
+        bw, bh = r * 1.56, r * 1.18
+        x0, x1 = cx - bw * 0.5, cx + bw * 0.5
+        y0, y1 = cy - bh * 0.44, cy + bh * 0.56
+        draw.rounded_rectangle(
+            [x0, y0, x1, y1],
+            radius=max(2, int(round(size2 * 0.13))),
+            outline=color,
+            width=lw,
+        )
+        draw.line([(x0 + lw * 0.5, y0 - bh * 0.14), (x0 + bw * 0.44, y0 - bh * 0.14)], fill=color, width=lw)
+
+
+def _render_rounded_box_pil(
+    w: int,
+    h: int,
+    *,
+    radius: int = 10,
+    fill: str = "#FFFFFF",
+    outline: Optional[str] = None,
+    outline_w: float = 1.0,
+    outer_bg: str = "#F5F8FF",
+    shadow_color: Optional[str] = None,
+    shadow_dx: int = 0,
+    shadow_dy: int = 0,
+    icon: Optional[str] = None,
+    icon_color: Optional[str] = None,
+    icon_cx: Optional[float] = None,
+    icon_cy: Optional[float] = None,
+    icon_size: int = 12,
+):
+    """用 Pillow 2× 超采样生成抗锯齿真圆角背景图（可选水平/垂直偏移阴影与内嵌矢量图标）。"""
+    iw = max(4, int(w))
+    ih = max(4, int(h))
+    sh_dx = max(0, int(shadow_dx)) if shadow_color else 0
+    sh_dy = max(0, int(shadow_dy)) if shadow_color else 0
+    rad = max(0, min(int(radius), (ih - sh_dy) // 2, (iw - sh_dx) // 2))
+    ow_f = round(max(0.0, float(outline_w)), 2)
+    key = (
+        iw,
+        ih,
+        rad,
+        str(fill),
+        str(outline or ""),
+        ow_f,
+        str(outer_bg),
+        str(shadow_color or ""),
+        sh_dx,
+        sh_dy,
+        str(icon or ""),
+        str(icon_color or ""),
+        round(float(icon_cx), 1) if icon_cx is not None else None,
+        round(float(icon_cy), 1) if icon_cy is not None else None,
+        int(icon_size),
+    )
+    cached = _ROUNDED_PIL_CACHE.get(key)
+    if cached is not None:
+        _ROUNDED_PIL_CACHE.move_to_end(key)
+        return cached
+    try:
+        from PIL import Image, ImageDraw  # type: ignore
+    except Exception:
+        return None
+    try:
+        scale = 2
+        w2, h2 = iw * scale, ih * scale
+        rad2 = rad * scale
+        sh_dx2 = sh_dx * scale
+        sh_dy2 = sh_dy * scale
+        img = Image.new("RGBA", (w2, h2), outer_bg)
+        draw = ImageDraw.Draw(img)
+
+        if shadow_color and (sh_dx2 > 0 or sh_dy2 > 0):
+            draw.rounded_rectangle(
+                [sh_dx2, sh_dy2, w2 - 1, h2 - 1],
+                radius=rad2,
+                fill=shadow_color,
+            )
+
+        body_right = w2 - 1 - sh_dx2
+        body_bot = h2 - 1 - sh_dy2
+        ow2 = max(1, int(round(ow_f * scale))) if outline and ow_f > 0 else 0
+        draw.rounded_rectangle(
+            [0, 0, body_right, body_bot],
+            radius=rad2,
+            fill=fill,
+            outline=(outline if ow2 > 0 else None),
+            width=ow2,
+        )
+
+        if icon:
+            icx = (float(icon_cx) if icon_cx is not None else ((iw - sh_dx) * 0.5)) * scale
+            icy = (float(icon_cy) if icon_cy is not None else ((ih - sh_dy) * 0.5)) * scale
+            _draw_vector_icon_2x(draw, icon, icx, icy, float(icon_size * scale), icon_color or "#101B33")
+
+        resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.LANCZOS)
+        out = img.resize((iw, ih), resample).convert("RGB")
+        _ROUNDED_PIL_CACHE[key] = out
+        if len(_ROUNDED_PIL_CACHE) > _ROUNDED_PIL_CACHE_MAX:
+            _ROUNDED_PIL_CACHE.popitem(last=False)
+        return out
+    except Exception:
+        return None
+
+
+def _attach_rounded_bg(
+    frame: tk.Frame,
+    *,
+    radius: int = 12,
+    fill: str = "#FFFFFF",
+    outline: Optional[str] = None,
+    outline_w: float = 1.0,
+    outer_bg: str = "#F5F8FF",
+    shadow_color: Optional[str] = None,
+    shadow_dx: int = 0,
+    shadow_dy: int = 0,
+):
+    """给任意 Tk Frame 铺设 2× 超采样抗锯齿真圆角背景（不干扰原有 pack 尺寸测量）。"""
+    cfg = {
+        "radius": radius,
+        "fill": fill,
+        "outline": outline,
+        "outline_w": outline_w,
+        "outer_bg": outer_bg,
+        "shadow_color": shadow_color,
+        "shadow_dx": shadow_dx,
+        "shadow_dy": shadow_dy,
+    }
+    state = {"last_key": None, "photo": None}
+    bg_lbl = tk.Label(frame, bg=outer_bg, bd=0, highlightthickness=0)
+    bg_lbl.place(x=0, y=0, relwidth=1.0, relheight=1.0)
+    bg_lbl.lower()
+
+    def _redraw(_event=None, force: bool = False) -> None:
+        try:
+            w = int(frame.winfo_width())
+            h = int(frame.winfo_height())
+        except Exception:
+            return
+        if w < 8 or h < 8:
+            return
+        rkey = (
+            w,
+            h,
+            cfg["radius"],
+            cfg["fill"],
+            cfg["outline"],
+            cfg["outline_w"],
+            cfg["outer_bg"],
+            cfg["shadow_color"],
+            cfg["shadow_dx"],
+            cfg["shadow_dy"],
+        )
+        if not force and state["last_key"] == rkey:
+            return
+        pil_im = _render_rounded_box_pil(
+            w,
+            h,
+            radius=cfg["radius"],
+            fill=cfg["fill"],
+            outline=cfg["outline"],
+            outline_w=cfg["outline_w"],
+            outer_bg=cfg["outer_bg"],
+            shadow_color=cfg["shadow_color"],
+            shadow_dx=cfg["shadow_dx"],
+            shadow_dy=cfg["shadow_dy"],
+        )
+        photo = _pil_to_tk_photo(pil_im) if pil_im is not None else None
+        if photo is not None:
+            state["photo"] = photo
+            state["last_key"] = rkey
+            try:
+                bg_lbl.configure(image=photo, bg=cfg["outer_bg"])
+            except Exception:
+                pass
+        else:
+            # 缺 Pillow 时静默降级为清晰细边框原生 Frame
+            try:
+                bg_lbl.place_forget()
+                frame.configure(
+                    bg=cfg["fill"],
+                    highlightbackground=cfg["outline"] or cfg["fill"],
+                    highlightthickness=max(1, int(round(cfg["outline_w"]))) if cfg["outline"] else 0,
+                )
+            except Exception:
+                pass
+
+    def _update_style(**new_opts) -> None:
+        cfg.update(new_opts)
+        _redraw(force=True)
+
+    frame.bind("<Configure>", _redraw, add="+")
+    frame._rounded_bg_label = bg_lbl  # type: ignore[attr-defined]
+    frame._update_rounded_bg = _update_style  # type: ignore[attr-defined]
+    return _update_style
+
+
+class _PillButton(tk.Canvas if tk is not None else object):
+    """2× 超采样真圆角自绘按钮（支持矢量图标、悬停/按压手感与原生 tk.Button 兼容接口）。"""
+
+    def __init__(
+        self,
+        parent,
+        *,
+        text: str = "",
+        command=None,
+        font=None,
+        outer_bg: str = "#FFFFFF",
+        bg: str = "#EFF4FF",
+        hover_bg: Optional[str] = None,
+        press_bg: Optional[str] = None,
+        fg: str = "#101B33",
+        hover_fg: Optional[str] = None,
+        border: Optional[str] = None,
+        hover_border: Optional[str] = None,
+        border_w: int = 1,
+        radius: int = 8,
+        padx: int = 12,
+        pady: int = 6,
+        min_width: int = 0,
+        height: Optional[int] = None,
+        icon: Optional[str] = None,
+        icon_side: str = "left",
+        icon_size: int = 12,
+        icon_color: Optional[str] = None,
+        align: str = "center",
+        disabled_bg: str = "#E6ECF5",
+        disabled_fg: str = "#93A3BE",
+        state: str = "normal",
+    ) -> None:
+        self._text = str(text)
+        self._command = command
+        self._font = font or (FONT_FAMILY, 9, "bold")
+        self._outer_bg = outer_bg
+        self._bg = bg
+        self._hover_bg = hover_bg or _darken_hex(bg, 0.94)
+        self._press_bg = press_bg or _darken_hex(self._hover_bg, 0.92)
+        self._fg = fg
+        self._hover_fg = hover_fg
+        self._border = border
+        self._hover_border = hover_border
+        self._border_w = int(border_w)
+        self._radius = int(radius)
+        self._padx = int(padx)
+        self._pady = int(pady)
+        self._min_width = int(min_width)
+        self._fixed_height = height
+        self._icon = icon
+        self._icon_side = icon_side
+        self._icon_size = int(icon_size)
+        self._icon_color = icon_color
+        self._align = align
+        self._disabled_bg = disabled_bg
+        self._disabled_fg = disabled_fg
+        self._state = state
+        self._hovered = False
+        self._pressed = False
+        self._photo_ref = None
+        self._last_draw_key = None
+
+        req_w, req_h = self._measure_natural_size()
+        super().__init__(
+            parent,
+            width=req_w,
+            height=req_h,
+            bg=outer_bg,
+            bd=0,
+            highlightthickness=0,
+            cursor="hand2" if state != "disabled" else "",
+        )
+        self.bind("<Configure>", self._on_configure, add="+")
+        self.bind("<Enter>", self._on_enter, add="+")
+        self.bind("<Leave>", self._on_leave, add="+")
+        self.bind("<ButtonPress-1>", self._on_press, add="+")
+        self.bind("<ButtonRelease-1>", self._on_release, add="+")
+        self._redraw(force=True)
+
+    def _measure_natural_size(self) -> tuple[int, int]:
+        tw, th = len(self._text) * 11, 16
+        if tkfont is not None:
+            try:
+                fobj = tkfont.Font(font=self._font)
+                tw = int(fobj.measure(self._text)) if self._text else 0
+                th = max(13, int(fobj.metrics("linespace")))
+            except Exception:
+                pass
+        icon_extra = (self._icon_size + (6 if self._text else 0)) if self._icon else 0
+        w = max(self._min_width, tw + icon_extra + self._padx * 2)
+        h = int(self._fixed_height) if self._fixed_height is not None else max(24, th + self._pady * 2)
+        return max(16, w), max(18, h)
+
+    def _on_configure(self, _event=None) -> None:
+        self._redraw()
+
+    def _on_enter(self, _event=None) -> None:
+        if self._state == "disabled":
+            return
+        self._hovered = True
+        self._redraw()
+
+    def _on_leave(self, _event=None) -> None:
+        self._hovered = False
+        self._pressed = False
+        self._redraw()
+
+    def _on_press(self, _event=None) -> None:
+        if self._state == "disabled":
+            return
+        self._pressed = True
+        self._redraw()
+
+    def _on_release(self, event=None) -> None:
+        was_pressed = self._pressed
+        self._pressed = False
+        if self._state == "disabled":
+            self._redraw()
+            return
+        inside = self._hovered
+        if event is not None:
+            try:
+                w = max(1, int(self.winfo_width()))
+                h = max(1, int(self.winfo_height()))
+                inside = (0 <= event.x <= w) and (0 <= event.y <= h)
+            except Exception:
+                pass
+        self._hovered = inside
+        self._redraw()
+        if was_pressed and inside and callable(self._command):
+            self._command()
+
+    def _current_visual(self) -> tuple[str, str, Optional[str], str]:
+        if self._state == "disabled":
+            return (self._disabled_bg, self._disabled_fg, self._border, self._disabled_fg)
+        if self._pressed:
+            fg = self._hover_fg or self._fg
+            bd = self._hover_border or self._border
+            return (self._press_bg, fg, bd, self._icon_color or fg)
+        if self._hovered:
+            fg = self._hover_fg or self._fg
+            bd = self._hover_border or self._border
+            return (self._hover_bg, fg, bd, self._icon_color or fg)
+        return (self._bg, self._fg, self._border, self._icon_color or self._fg)
+
+    def _redraw(self, force: bool = False) -> None:
+        try:
+            w = int(self.winfo_width())
+            h = int(self.winfo_height())
+        except Exception:
+            return
+        if w <= 2 or h <= 2:
+            w, h = self._measure_natural_size()
+        fill, fg, bd, ic_col = self._current_visual()
+
+        tw = 0
+        if self._text and tkfont is not None:
+            try:
+                tw = int(tkfont.Font(root=self, font=self._font).measure(self._text))
+            except Exception:
+                tw = len(self._text) * 10
+        icon_w = self._icon_size if self._icon else 0
+        gap = 6 if (self._icon and self._text) else 0
+
+        icon_cx = None
+        if self._align == "left":
+            if self._icon and self._icon_side == "right":
+                text_anchor = "w"
+                text_x = float(self._padx)
+                icon_cx = float(w - self._padx - icon_w * 0.5)
+            elif self._icon and self._icon_side == "left":
+                text_anchor = "w"
+                icon_cx = float(self._padx + icon_w * 0.5)
+                text_x = float(self._padx + icon_w + gap)
+            else:
+                text_anchor = "w"
+                text_x = float(self._padx)
+        else:
+            total_w = tw + icon_w + gap
+            start_x = (w - total_w) * 0.5
+            text_anchor = "w"
+            if self._icon and self._icon_side == "right":
+                text_x = start_x
+                icon_cx = start_x + tw + gap + icon_w * 0.5
+            elif self._icon and self._icon_side == "left":
+                icon_cx = start_x + icon_w * 0.5
+                text_x = start_x + icon_w + gap
+            else:
+                text_anchor = "center"
+                text_x = w * 0.5
+
+        dkey = (
+            w,
+            h,
+            self._text,
+            fill,
+            fg,
+            bd,
+            self._border_w,
+            self._radius,
+            self._outer_bg,
+            self._icon,
+            ic_col,
+            round(icon_cx, 1) if icon_cx is not None else None,
+            self._font,
+        )
+        if not force and self._last_draw_key == dkey:
+            return
+        self._last_draw_key = dkey
+
+        try:
+            self.delete("all")
+            pil_im = _render_rounded_box_pil(
+                w,
+                h,
+                radius=self._radius,
+                fill=fill,
+                outline=bd,
+                outline_w=self._border_w,
+                outer_bg=self._outer_bg,
+                icon=self._icon,
+                icon_color=ic_col,
+                icon_cx=icon_cx,
+                icon_cy=h * 0.5,
+                icon_size=self._icon_size,
+            )
+            photo = _pil_to_tk_photo(pil_im) if pil_im is not None else None
+            if photo is not None:
+                self._photo_ref = photo
+                self.create_image(0, 0, anchor="nw", image=photo)
+            else:
+                self.create_rectangle(
+                    0,
+                    0,
+                    w - 1,
+                    h - 1,
+                    fill=fill,
+                    outline=(bd or fill),
+                    width=(self._border_w if bd else 0),
+                )
+            if self._text:
+                self.create_text(
+                    text_x,
+                    h * 0.5,
+                    text=self._text,
+                    fill=fg,
+                    font=self._font,
+                    anchor=text_anchor,
+                )
+        except Exception:
+            pass
+
+    def configure(self, cnf=None, **kw):
+        opts = dict(cnf or {})
+        opts.update(kw)
+        need_redraw = False
+        need_resize = False
+        if "text" in opts:
+            self._text = str(opts.pop("text"))
+            need_redraw = True
+            need_resize = True
+        if "command" in opts:
+            self._command = opts.pop("command")
+        if "bg" in opts:
+            new_bg = opts.pop("bg")
+            self._bg = new_bg
+            if "hover_bg" not in opts and "activebackground" not in opts:
+                self._hover_bg = _darken_hex(new_bg, 0.93)
+                self._press_bg = _darken_hex(self._hover_bg, 0.92)
+            need_redraw = True
+        if "hover_bg" in opts:
+            self._hover_bg = opts.pop("hover_bg")
+            self._press_bg = _darken_hex(self._hover_bg, 0.92)
+            need_redraw = True
+        if "activebackground" in opts:
+            self._hover_bg = opts.pop("activebackground")
+            self._press_bg = _darken_hex(self._hover_bg, 0.92)
+            need_redraw = True
+        if "press_bg" in opts:
+            self._press_bg = opts.pop("press_bg")
+            need_redraw = True
+        if "fg" in opts:
+            self._fg = opts.pop("fg")
+            need_redraw = True
+        if "hover_fg" in opts:
+            self._hover_fg = opts.pop("hover_fg")
+            need_redraw = True
+        if "activeforeground" in opts:
+            self._hover_fg = opts.pop("activeforeground")
+            need_redraw = True
+        if "border" in opts:
+            self._border = opts.pop("border")
+            need_redraw = True
+        if "hover_border" in opts:
+            self._hover_border = opts.pop("hover_border")
+            need_redraw = True
+        if "highlightbackground" in opts:
+            self._border = opts.pop("highlightbackground")
+            need_redraw = True
+        if "highlightthickness" in opts:
+            ht = int(opts.pop("highlightthickness") or 0)
+            self._border_w = ht
+            if ht <= 0:
+                self._border = None
+            need_redraw = True
+        if "outer_bg" in opts:
+            self._outer_bg = opts.pop("outer_bg")
+            opts["bg"] = self._outer_bg
+            need_redraw = True
+        if "disabled_bg" in opts:
+            self._disabled_bg = opts.pop("disabled_bg")
+            need_redraw = True
+        if "disabled_fg" in opts:
+            self._disabled_fg = opts.pop("disabled_fg")
+            need_redraw = True
+        if "icon" in opts:
+            self._icon = opts.pop("icon")
+            need_redraw = True
+            need_resize = True
+        if "icon_color" in opts:
+            self._icon_color = opts.pop("icon_color")
+            need_redraw = True
+        if "font" in opts:
+            self._font = opts.pop("font")
+            need_redraw = True
+            need_resize = True
+        if "padx" in opts:
+            self._padx = int(opts.pop("padx"))
+            need_redraw = True
+            need_resize = True
+        if "pady" in opts:
+            self._pady = int(opts.pop("pady"))
+            need_redraw = True
+            need_resize = True
+        if "state" in opts:
+            self._state = str(opts.pop("state"))
+            opts["cursor"] = "hand2" if self._state != "disabled" else ""
+            if self._state == "disabled":
+                self._hovered = False
+                self._pressed = False
+            need_redraw = True
+
+        if need_resize:
+            req_w, req_h = self._measure_natural_size()
+            if "width" not in opts:
+                opts["width"] = req_w
+            if "height" not in opts:
+                opts["height"] = req_h
+
+        res = super().configure(**opts) if opts else None
+        if need_redraw:
+            self._redraw(force=True)
+        return res
+
+    config = configure
+
+    def cget(self, key: str):
+        if key == "state":
+            return self._state
+        if key == "bg" or key == "background":
+            return self._bg
+        if key == "fg" or key == "foreground":
+            return self._fg
+        if key == "text":
+            return self._text
+        return super().cget(key)
+
+
+class _ToggleSwitch(tk.Canvas if tk is not None else object):
+    """2× 超采样抗锯齿现代滑动开关（平滑位移动画 + BooleanVar 双向同步）。"""
+
+    def __init__(
+        self,
+        parent,
+        *,
+        variable: tk.BooleanVar,
+        command=None,
+        width: int = 38,
+        height: int = 21,
+        outer_bg: str = "#FFFFFF",
+        on_bg: str = "#12B886",
+        off_bg: str = "#C5D2E6",
+        knob_bg: str = "#FFFFFF",
+    ) -> None:
+        self._var = variable
+        self._command = command
+        # 注意：禁止使用 self._w（Tk Widget 基类内部保留字段），改用 _sw_w / _sw_h
+        self._sw_w = int(width)
+        self._sw_h = int(height)
+        self._outer_bg = outer_bg
+        self._on_bg = on_bg
+        self._off_bg = off_bg
+        self._knob_bg = knob_bg
+        self._pos = 1.0 if bool(variable.get()) else 0.0
+        self._anim_id = None
+        self._photo_ref = None
+        self._hovered = False
+
+        super().__init__(
+            parent,
+            width=self._sw_w,
+            height=self._sw_h,
+            bg=outer_bg,
+            bd=0,
+            highlightthickness=0,
+            cursor="hand2",
+        )
+        self.bind("<Button-1>", self._on_click, add="+")
+        self.bind("<Enter>", self._on_enter, add="+")
+        self.bind("<Leave>", self._on_leave, add="+")
+        try:
+            self._var.trace_add("write", self._on_var_changed)
+        except Exception:
+            pass
+        self._draw(self._pos)
+
+    def _on_enter(self, _e=None) -> None:
+        self._hovered = True
+        self._draw(self._pos)
+
+    def _on_leave(self, _e=None) -> None:
+        self._hovered = False
+        self._draw(self._pos)
+
+    def _on_click(self, _e=None) -> None:
+        self.toggle()
+
+    def toggle(self) -> None:
+        if callable(self._command):
+            # 允许外部 command 自行控制 BooleanVar（如 _on_toggle_hud）或由开关翻转后触发回调
+            self._command()
+            self.sync_from_var(animate=True)
+        else:
+            self._var.set(not bool(self._var.get()))
+
+    def _on_var_changed(self, *_args) -> None:
+        self.sync_from_var(animate=True)
+
+    def sync_from_var(self, animate: bool = True) -> None:
+        target = 1.0 if bool(self._var.get()) else 0.0
+        if abs(self._pos - target) < 0.01:
+            self._pos = target
+            self._draw(target)
+            return
+        if self._anim_id is not None:
+            try:
+                self.after_cancel(self._anim_id)
+            except Exception:
+                pass
+            self._anim_id = None
+        if not animate:
+            self._pos = target
+            self._draw(target)
+            return
+        try:
+            if not self.winfo_viewable():
+                self._pos = target
+                self._draw(target)
+                return
+        except Exception:
+            self._pos = target
+            self._draw(target)
+            return
+
+        start = self._pos
+        t0 = time.monotonic()
+        dur = 0.11
+
+        def _tick() -> None:
+            u = (time.monotonic() - t0) / dur
+            if u >= 1.0:
+                self._pos = target
+                self._anim_id = None
+                self._draw(target)
+                return
+            self._pos = start + (target - start) * _ease_out_cubic(u)
+            self._draw(self._pos)
+            try:
+                self._anim_id = self.after(15, _tick)
+            except Exception:
+                self._anim_id = None
+
+        _tick()
+
+    def configure_theme(
+        self,
+        *,
+        outer_bg: Optional[str] = None,
+        on_bg: Optional[str] = None,
+        off_bg: Optional[str] = None,
+        knob_bg: Optional[str] = None,
+    ) -> None:
+        if outer_bg is not None:
+            self._outer_bg = outer_bg
+            try:
+                super().configure(bg=outer_bg)
+            except Exception:
+                pass
+        if on_bg is not None:
+            self._on_bg = on_bg
+        if off_bg is not None:
+            self._off_bg = off_bg
+        if knob_bg is not None:
+            self._knob_bg = knob_bg
+        self._draw(self._pos)
+
+    def _draw(self, pos: float) -> None:
+        p = max(0.0, min(1.0, float(pos)))
+        track_col = _lerp_hex(self._off_bg, self._on_bg, p)
+        if self._hovered:
+            tr, tg, tb = _parse_hex_rgb(track_col)
+            if (tr * 0.299 + tg * 0.587 + tb * 0.114) < 110:
+                track_col = _lerp_hex(track_col, "#FFFFFF", 0.12)
+            else:
+                track_col = _darken_hex(track_col, 0.93)
+        try:
+            from PIL import Image, ImageDraw  # type: ignore
+
+            scale = 2
+            w2, h2 = self._sw_w * scale, self._sw_h * scale
+            img = Image.new("RGBA", (w2, h2), self._outer_bg)
+            draw = ImageDraw.Draw(img)
+            draw.rounded_rectangle([0, 0, w2 - 1, h2 - 1], radius=h2 // 2, fill=track_col)
+
+            pad = int(round(2.6 * scale))
+            d = h2 - pad * 2
+            kx0 = pad + (w2 - pad * 2 - d) * p
+            ky0 = pad
+            # 用独立透明图层合成极柔和滑块底影，避免直接盖灰
+            sh_layer = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
+            sh_draw = ImageDraw.Draw(sh_layer)
+            sh_draw.ellipse(
+                [kx0, ky0 + scale, kx0 + d, ky0 + d + scale],
+                fill=(16, 27, 51, 42),
+            )
+            img = Image.alpha_composite(img, sh_layer)
+            draw2 = ImageDraw.Draw(img)
+            draw2.ellipse([kx0, ky0, kx0 + d, ky0 + d], fill=self._knob_bg)
+
+            resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.LANCZOS)
+            out = img.resize((self._sw_w, self._sw_h), resample).convert("RGB")
+            photo = _pil_to_tk_photo(out)
+            if photo is not None:
+                self._photo_ref = photo
+                self.delete("all")
+                self.create_image(0, 0, anchor="nw", image=photo)
+                return
+        except Exception:
+            pass
+        # 缺 Pillow 兜底
+        try:
+            self.delete("all")
+            self.create_rectangle(0, 0, self._sw_w - 1, self._sw_h - 1, fill=track_col, outline=track_col)
+            pad = 3
+            d = self._sw_h - pad * 2
+            kx = pad + (self._sw_w - pad * 2 - d) * p
+            self.create_oval(kx, pad, kx + d, pad + d, fill=self._knob_bg, outline="")
+        except Exception:
+            pass
+
+
+class _CustomDropdown(_PillButton):
+    """自绘真圆角现代下拉选择器，替代原生灰框 ttk.Combobox（天然防滚轮误触、易适配暗色）。"""
+
+    def __init__(
+        self,
+        parent,
+        *,
+        variable: tk.StringVar,
+        values: list[str],
+        on_select=None,
+        font=None,
+        outer_bg: str = "#FFFFFF",
+        root_win=None,
+        theme: Optional[dict] = None,
+    ) -> None:
+        self._var = variable
+        self._values = list(values)
+        self._on_select = on_select
+        self._root_win = root_win
+        self._theme = theme if isinstance(theme, dict) else THEME
+        self._popup: Optional[tk.Toplevel] = None
+        pal = self._theme
+        super().__init__(
+            parent,
+            text=str(variable.get() or ""),
+            command=self._toggle_popup,
+            font=font or (FONT_FAMILY, 9),
+            outer_bg=outer_bg,
+            bg=pal.get("input_bg", "#F7FAFF"),
+            hover_bg=pal.get("input_hover", "#EFF5FF"),
+            press_bg=pal.get("input_press", "#E4EEFF"),
+            fg=pal["ink"],
+            border=pal["border_soft"],
+            hover_border=pal["blue"],
+            disabled_bg=pal.get("disabled_bg", "#E6ECF5"),
+            disabled_fg=pal.get("disabled_fg", "#93A3BE"),
+            radius=8,
+            padx=11,
+            pady=6,
+            height=32,
+            icon="chevron_down",
+            icon_side="right",
+            icon_size=11,
+            icon_color=pal["muted"],
+            align="left",
+        )
+        try:
+            self._var.trace_add("write", self._sync_var_text)
+        except Exception:
+            pass
+
+    def refresh_theme(self, *, outer_bg: Optional[str] = None, theme: Optional[dict] = None) -> None:
+        if isinstance(theme, dict):
+            self._theme = theme
+        self._close_popup()
+        pal = self._theme
+        self.configure(
+            outer_bg=outer_bg or pal["surface"],
+            bg=pal.get("input_bg", "#F7FAFF"),
+            hover_bg=pal.get("input_hover", "#EFF5FF"),
+            press_bg=pal.get("input_press", "#E4EEFF"),
+            fg=pal["ink"],
+            border=pal["border_soft"],
+            hover_border=pal["blue"],
+            icon_color=pal["muted"],
+            disabled_bg=pal.get("disabled_bg", "#E6ECF5"),
+            disabled_fg=pal.get("disabled_fg", "#93A3BE"),
+        )
+
+    def _sync_var_text(self, *_args) -> None:
+        try:
+            val = str(self._var.get() or "")
+            if val != self._text:
+                self.configure(text=val)
+        except Exception:
+            pass
+
+    def _close_popup(self, _event=None) -> None:
+        pop = self._popup
+        self._popup = None
+        if pop is not None:
+            try:
+                pop.destroy()
+            except Exception:
+                pass
+
+    def _pick(self, val: str) -> None:
+        self._close_popup()
+        self._var.set(val)
+        self.configure(text=val)
+        if callable(self._on_select):
+            self._on_select()
+
+    def _toggle_popup(self) -> None:
+        if self._popup is not None:
+            self._close_popup()
+            return
+        try:
+            pal = self._theme
+            top = self._root_win or self.winfo_toplevel()
+            x = self.winfo_rootx()
+            y = self.winfo_rooty() + self.winfo_height() + 4
+            w = max(210, int(self.winfo_width()))
+            pop = tk.Toplevel(top)
+            pop.wm_overrideredirect(True)
+            pop.configure(bg=pal["border_soft"])
+            try:
+                pop.attributes("-topmost", True)
+            except Exception:
+                pass
+            inner = tk.Frame(pop, bg=pal["surface"], padx=4, pady=4)
+            inner.pack(fill="both", expand=True, padx=1, pady=1)
+
+            cur = str(self._var.get() or "")
+            sel_bg = pal.get("dropdown_sel_bg", "#EEF4FF")
+            sel_hov = pal.get("dropdown_sel_hover", "#E3EEFF")
+            norm_hov = pal.get("dropdown_hover", "#F3F7FF")
+            for val in self._values:
+                is_cur = (val == cur)
+                row_bg = sel_bg if is_cur else pal["surface"]
+                row_fg = pal["blue"] if is_cur else pal["ink"]
+                prefix = "✓  " if is_cur else "    "
+                row = tk.Label(
+                    inner,
+                    text=f"{prefix}{val}",
+                    bg=row_bg,
+                    fg=row_fg,
+                    font=(self._font[0], self._font[1], "bold") if is_cur else self._font,
+                    anchor="w",
+                    padx=10,
+                    pady=7,
+                    cursor="hand2",
+                )
+                row.pack(fill="x", pady=1)
+                row.bind("<Button-1>", lambda _e, v=val: self._pick(v))
+                row.bind(
+                    "<Enter>",
+                    lambda _e, r=row, ic=is_cur, sh=sel_hov, nh=norm_hov: r.configure(bg=sh if ic else nh),
+                )
+                row.bind(
+                    "<Leave>",
+                    lambda _e, r=row, bg0=row_bg: r.configure(bg=bg0),
+                )
+
+            pop.update_idletasks()
+            pop_h = pop.winfo_reqheight()
+            pop.wm_geometry(f"{w}x{pop_h}+{x}+{y}")
+            pop.bind("<FocusOut>", self._close_popup)
+            pop.bind("<Escape>", self._close_popup)
+            pop.focus_force()
+            self._popup = pop
+        except Exception:
+            self._close_popup()
+
+
 class LQSNCoachDesktopApp:
     """HoopCoach 桌面控制台 + 游戏内悬浮 HUD 统一调度器（亮色校园漫画风双页签布局）。"""
 
-    def __init__(self, preview_mode: bool = False) -> None:
+    def __init__(self, preview_mode: bool = False, theme_override: Optional[str] = None) -> None:
         if tk is None:
             raise RuntimeError("当前 Python 环境未安装 tkinter（Windows 官方 Python 默认自带；Linux 请安装 python3-tk）。")
         self._preview_mode = bool(preview_mode)
@@ -495,6 +2336,30 @@ class LQSNCoachDesktopApp:
         self._conn_tooltip_win: Optional[tk.Toplevel] = None
         self._conn_tooltip_after_id = None
         self._mascot_pop_frames: list = []
+
+        # 主题三态（跟随系统 / 浅色 / 深色）：在创建根窗前解析调色板，零闪烁一步到位
+        _ui_prefs_init = {} if self._preview_mode else load_launcher_ui_prefs(pc.BASE_DIR)
+        if theme_override is not None:
+            self._theme_mode: str = normalize_theme_mode(theme_override)
+        elif str(os.environ.get("HOOPCOACH_THEME") or "").strip():
+            self._theme_mode = normalize_theme_mode(os.environ.get("HOOPCOACH_THEME"))
+        else:
+            self._theme_mode = normalize_theme_mode(_ui_prefs_init.get("theme_mode") or "system")
+        self._effective_theme: str = resolve_effective_theme_mode(self._theme_mode)
+        self._is_dark_theme: bool = self._effective_theme == "dark"
+        self._theme: dict[str, str] = get_theme_palette(self._effective_theme)
+        self._theme_hooks: list = []
+        self._theme_mode_buttons: dict[str, _PillButton] = {}
+        self._last_daily_memo_info: Optional[dict] = None
+        self._last_update_btn_kwargs: dict = {
+            "state": "normal",
+            "footer_text": "检查更新",
+            "settings_text": "检查更新",
+            "highlight": False,
+            "up_to_date": False,
+        }
+        self._last_live_scan_active: tuple[bool, bool] = (False, False)
+
         if pc.IS_WINDOWS:
             try:
                 ctypes.windll.shcore.SetProcessDpiAwareness(1)
@@ -509,8 +2374,9 @@ class LQSNCoachDesktopApp:
         init_h = min(int(round(760 * (1.0 + (self._dpi_scale - 1.0) * 0.65))), max(520, avail_h - 36))
         self.root.geometry(f"{init_w}x{init_h}")
         self.root.minsize(468, min(520, init_h))
-        self.root.configure(bg=THEME["bg"])
+        self.root.configure(bg=self._theme["bg"])
         self._apply_window_icon()
+        apply_win32_window_dark_titlebar(self.root, self._is_dark_theme)
         self._use_bold_cjk = self._detect_bold_cjk_support()
 
         self._closing = False
@@ -568,23 +2434,37 @@ class LQSNCoachDesktopApp:
         self._cards_host = None
         self._active_tab = "home"
         self._tab_frames: dict[str, tk.Frame] = {}
-        self._tab_buttons: dict[str, tk.Button] = {}
-        self._mode_buttons: dict[str, tk.Button] = {}
-        self._skill_mode_buttons: dict[str, tk.Button] = {}
+        self._tab_buttons: dict[str, _PillButton] = {}
+        self._mode_buttons: dict[str, _PillButton] = {}
+        self._skill_mode_buttons: dict[str, _PillButton] = {}
+        self._focus_chip_buttons: dict[str, _PillButton] = {}
+        self._focus_bonus_buttons: dict[str, _PillButton] = {}
+        self._focus_bonus_track: Optional[tk.Frame] = None
+        self._rec_chip_buttons: dict[str, _PillButton] = {}
+        self._settings_toggles: dict[str, _ToggleSwitch] = {}
+        self._hud_toggle_switch: Optional[_ToggleSwitch] = None
+        self._hud_state_lbl: Optional[tk.Label] = None
+        self._btn_dir_missing: Optional[_PillButton] = None
+        self._daily_pills_row: Optional[tk.Frame] = None
+        self._daily_hm_pill: Optional[tk.Frame] = None
+        self._daily_hm_lbl: Optional[tk.Label] = None
+        self._daily_ar_pill: Optional[tk.Frame] = None
+        self._daily_ar_lbl: Optional[tk.Label] = None
+        self._daily_fallback_lbl: Optional[tk.Label] = None
         self._hud_cfg_mtime: float = (
             os.path.getmtime(lc.HUD_CONFIG_FILE) if os.path.exists(lc.HUD_CONFIG_FILE) else 0.0
         )
         self._last_cfg_sync_mono: float = 0.0
         self._wrap_labels: list[tuple[tk.Label, int]] = []
         self._status_dot_lbl: Optional[tk.Label] = None
-        self._btn_update_settings: Optional[tk.Button] = None
-        self.btn_open_dashboard: Optional[tk.Button] = None
-        self.btn_note_live_scan: Optional[tk.Button] = None
-        self.btn_equip_live_scan: Optional[tk.Button] = None
+        self._btn_update_settings: Optional[_PillButton] = None
+        self.btn_open_dashboard: Optional[_PillButton] = None
+        self.btn_note_live_scan: Optional[_PillButton] = None
+        self.btn_equip_live_scan: Optional[_PillButton] = None
         self._live_scan_poll_job = None
-        self.cb_strategy: Optional[ttk.Combobox] = None
-        self.cb_focus_stat: Optional[ttk.Combobox] = None
-        self.cb_focus_bonus: Optional[ttk.Combobox] = None
+        self.cb_strategy: Optional[_CustomDropdown] = None
+        self.cb_focus_stat: Optional[tk.Widget] = None
+        self.cb_focus_bonus: Optional[tk.Widget] = None
         self._update_highlighted = False
         self._mascot_items: list[dict] = discover_mascot_stickers(pc.BASE_DIR)
         self._mascot_index: int = self._resolve_initial_mascot_index()
@@ -596,6 +2476,24 @@ class LQSNCoachDesktopApp:
         self._mascot_quip_after_id = None
         self.var_mascot_name = tk.StringVar(value="")
         self.var_mascot_quip = tk.StringVar(value="")
+
+        # 圣诞节日氛围状态（12/17～12/26 自动亮起；通过顶栏限定版本胶囊与偏好页开关双向同步）
+        self._xmas_in_window: bool = is_christmas_festival_window()
+        self._xmas_active: bool = bool(
+            self._xmas_in_window and not is_christmas_dismissed_in_prefs(_ui_prefs_init)
+        )
+        self._ver_wrap: Optional[tk.Frame] = None
+        self._ver_lbl: Optional[tk.Label] = None
+        self._xmas_badge_icon_canvas: Optional[tk.Canvas] = None
+        self._xmas_badge_icon_photo = None
+        self._xmas_badge_hover: bool = False
+        self._xmas_badge_leave_after_id = None
+        self._xmas_garland_canvas: Optional[tk.Canvas] = None
+        self._xmas_garland_photo = None
+        self._xmas_garland_h: int = _XMAS_GARLAND_FULL_H if self._xmas_in_window else 0
+        self._xmas_bulb_ids: list[int] = []
+        self._xmas_bulb_lit: list[bool] = []
+        self._header_top_frame: Optional[tk.Frame] = None
 
         self.docs_dir, self.log_dir = pc.resolve_game_dirs(interactive_on_missing=False)
         self.hud_cfg = lc.load_hud_config(
@@ -616,6 +2514,8 @@ class LQSNCoachDesktopApp:
 
         # Tk 控制变量
         self.var_hud_enabled = tk.BooleanVar(value=True)
+        self.var_theme_mode = tk.StringVar(value=self._theme_mode)
+        self.var_xmas_festival = tk.BooleanVar(value=self._xmas_active)
         self.var_follow_focus = tk.BooleanVar(
             value=bool(self.hud_cfg.get("follow_game_focus", True))
         )
@@ -659,12 +2559,16 @@ class LQSNCoachDesktopApp:
         self.var_recs_summary = tk.StringVar(value="")
         self.var_status_badge = tk.StringVar(value="正在初始化...")
         self.var_dir_display = tk.StringVar(value=self.log_dir or "未绑定游戏日志目录")
+        self.var_dir_short = tk.StringVar(value=self._format_short_dir(self.log_dir))
         self.var_live_preview = tk.StringVar(value="等待进入《篮球少女》育成或选人界面...")
         self.var_scan_status = tk.StringVar(value="")
+        self.var_dash_summary_title = tk.StringVar(value=DASHBOARD_SUMMARY_DEFAULT_TITLE)
+        self.var_dash_summary_sub = tk.StringVar(value=DASHBOARD_SUMMARY_DEFAULT_SUB)
 
         self._setup_styles()
         self._build_ui()
         self._refresh_recs_summary()
+        self._refresh_dashboard_live_summary()
         self._sync_focus_bonus_visibility()
 
         # 在同一 Tk 主循环下挂载游戏内悬浮 HUD（预览模式使用零副作用替身）
@@ -699,8 +2603,12 @@ class LQSNCoachDesktopApp:
         self.var_diegetic_mode.set("diegetic" if self.hud.diegetic_mode else "compact")
         self._sync_mode_segment_styles(animate=False)
         self._sync_skill_mode_segment_styles(animate=False)
+        self._sync_focus_chip_styles()
+        self._sync_rec_chip_styles()
+        self._sync_theme_segment_styles()
         self._refresh_hud_hint_text()
         self._apply_initial_window_geometry()
+        self.root.after(120, lambda: apply_win32_window_dark_titlebar(self.root, self._is_dark_theme))
         if not self._preview_mode:
             self._init_system_tray()
 
@@ -778,8 +2686,8 @@ class LQSNCoachDesktopApp:
             home_req_w = (home_frame.winfo_reqwidth() + 24) if home_frame is not None else 0
             settings_req_w = (settings_frame.winfo_reqwidth() + 24) if settings_frame is not None else 0
 
-            design_w = int(round(548 * (1.0 + (dpi_scale - 1.0) * 0.55)))
-            max_w = max(468, avail_w - int(round(32 * dpi_scale)))
+            design_w = int(round(486 * (1.0 + (dpi_scale - 1.0) * 0.55)))
+            max_w = max(456, avail_w - int(round(32 * dpi_scale)))
             init_w = min(max_w, max(design_w, hdr_req_w + 16, bot_req_w, home_req_w, settings_req_w))
 
             if self._scroll_canvas is not None and self._scroll_window_id is not None:
@@ -791,27 +2699,27 @@ class LQSNCoachDesktopApp:
                     pass
             self.root.update_idletasks()
 
-            accent_h = self._accent_bar.winfo_reqheight() if self._accent_bar is not None else 4
-            header_h = self._header_shell.winfo_reqheight() if self._header_shell is not None else 66
-            bottom_h = (self._bottom_wrap.winfo_reqheight() + 18) if self._bottom_wrap is not None else 82
-            scroll_pad_h = 14
-            breathing_h = int(round(10 * dpi_scale))
+            accent_h = self._accent_bar.winfo_reqheight() if self._accent_bar is not None else 3
+            header_h = self._header_shell.winfo_reqheight() if self._header_shell is not None else 64
+            bottom_h = (self._bottom_wrap.winfo_reqheight() + 12) if self._bottom_wrap is not None else 36
+            scroll_pad_h = 12
+            breathing_h = int(round(8 * dpi_scale))
             chrome_h = accent_h + header_h + bottom_h + scroll_pad_h + breathing_h
 
             cards_h = self._cards_host.winfo_reqheight() if self._cards_host is not None else 0
             home_h = max(cards_h, home_frame.winfo_reqheight() if home_frame is not None else 0)
             settings_h = settings_frame.winfo_reqheight() if settings_frame is not None else 0
 
-            design_h = int(round(520 * (1.0 + (dpi_scale - 1.0) * 0.62)))
+            design_h = int(round(460 * (1.0 + (dpi_scale - 1.0) * 0.60)))
             home_needed_h = chrome_h + home_h
             both_needed_h = chrome_h + max(home_h, settings_h)
-            max_h = max(500, avail_h - int(round(36 * dpi_scale)))
+            max_h = max(460, avail_h - int(round(36 * dpi_scale)))
 
             desired_h = both_needed_h if both_needed_h <= max_h else home_needed_h
             init_h = min(max_h, max(design_h, desired_h))
 
-            min_w = min(init_w, max(468, int(round(468 * min(dpi_scale, 1.35)))))
-            min_h = min(init_h, max(500, int(round(520 * min(dpi_scale, 1.35)))))
+            min_w = min(init_w, max(452, int(round(460 * min(dpi_scale, 1.35)))))
+            min_h = min(init_h, max(440, int(round(456 * min(dpi_scale, 1.35)))))
             self.root.geometry(f"{init_w}x{init_h}")
             self.root.minsize(min_w, min_h)
             self.root.update_idletasks()
@@ -885,6 +2793,255 @@ class LQSNCoachDesktopApp:
             return None
         return self._mascot_items[self._mascot_index % len(self._mascot_items)]
 
+    def _t(self) -> dict[str, str]:
+        """返回当前实例生效的主题调色板（半初始化单测对象安全回退模块级 THEME）。"""
+        return getattr(self, "_theme", THEME)
+
+    def _bind_theme_fn(self, fn) -> None:
+        hooks = getattr(self, "_theme_hooks", None)
+        if isinstance(hooks, list) and callable(fn):
+            hooks.append(fn)
+
+    def _bind_theme_bg(self, widget, bg_key: str) -> None:
+        def _upd() -> None:
+            try:
+                widget.configure(bg=self._t()[bg_key])
+            except Exception:
+                pass
+
+        self._bind_theme_fn(_upd)
+
+    def _bind_theme_fg(self, widget, bg_key: str, fg_key: str) -> None:
+        def _upd() -> None:
+            T = self._t()
+            try:
+                widget.configure(bg=T[bg_key], fg=T[fg_key])
+            except Exception:
+                pass
+
+        self._bind_theme_fn(_upd)
+
+    def _bind_theme_rounded(self, frame, **token_map: Optional[str]) -> None:
+        def _upd() -> None:
+            T = self._t()
+            opts = {}
+            for k, v in token_map.items():
+                if v is None:
+                    opts[k] = None
+                else:
+                    opts[k] = T.get(v, v)
+            if "outer_bg" in opts:
+                try:
+                    frame.configure(bg=opts["outer_bg"])
+                except Exception:
+                    pass
+            upd = getattr(frame, "_update_rounded_bg", None)
+            if callable(upd):
+                upd(**opts)
+
+        self._bind_theme_fn(_upd)
+
+    def _bind_theme_pill(self, btn, **token_map: Optional[str]) -> None:
+        def _upd() -> None:
+            T = self._t()
+            opts = {}
+            for k, v in token_map.items():
+                if v is None:
+                    opts[k] = None
+                else:
+                    opts[k] = T.get(v, v)
+            opts.setdefault("disabled_bg", T["disabled_bg"])
+            opts.setdefault("disabled_fg", T["disabled_fg"])
+            try:
+                btn.configure(**opts)
+            except Exception:
+                pass
+
+        self._bind_theme_fn(_upd)
+
+    def _bind_theme_toggle(self, sw, outer_bg_key: str, on_bg_key: str, off_bg_key: str) -> None:
+        def _upd() -> None:
+            T = self._t()
+            try:
+                sw.configure_theme(
+                    outer_bg=T[outer_bg_key],
+                    on_bg=T[on_bg_key],
+                    off_bg=T[off_bg_key],
+                )
+            except Exception:
+                pass
+
+        self._bind_theme_fn(_upd)
+
+    def _select_theme_mode(self, mode_val: str) -> None:
+        norm = normalize_theme_mode(mode_val)
+        prev_mode = getattr(self, "_theme_mode", "system")
+        self._theme_mode = norm
+        if hasattr(self, "var_theme_mode") and self.var_theme_mode is not None:
+            try:
+                self.var_theme_mode.set(norm)
+            except Exception:
+                pass
+        if not getattr(self, "_preview_mode", False):
+            prefs = load_launcher_ui_prefs(pc.BASE_DIR)
+            prefs["theme_mode"] = norm
+            save_launcher_ui_prefs(prefs, pc.BASE_DIR)
+        self._sync_theme_segment_styles()
+        new_eff = resolve_effective_theme_mode(norm)
+        if new_eff != getattr(self, "_effective_theme", "light") or norm != prev_mode:
+            self._apply_theme(new_eff)
+
+    def _sync_theme_segment_styles(self) -> None:
+        T = self._t()
+        cur = getattr(self, "_theme_mode", "system")
+        for val, btn in getattr(self, "_theme_mode_buttons", {}).items():
+            if val == cur:
+                btn.configure(
+                    outer_bg=T["well"],
+                    bg=T["seg_active_bg"],
+                    hover_bg=T["blue_deep"],
+                    fg=T["seg_active_fg"],
+                    hover_fg="#FFFFFF",
+                    font=self._font(8, bold=True),
+                )
+            else:
+                btn.configure(
+                    outer_bg=T["well"],
+                    bg=T["well"],
+                    hover_bg=T["well_hover"],
+                    fg=T["text_secondary"],
+                    hover_fg=T["ink"],
+                    font=self._font(8),
+                )
+
+    def _apply_theme(self, effective_mode: Optional[str] = None) -> None:
+        """零重启整窗实时换肤（同步更新调色板、Win32 标题栏、圆角底图、自绘控件、看板娘与圣诞元素）。"""
+        eff = effective_mode or resolve_effective_theme_mode(getattr(self, "_theme_mode", "system"))
+        self._effective_theme = "dark" if eff == "dark" else "light"
+        self._is_dark_theme = self._effective_theme == "dark"
+        pal = THEME_DARK if self._is_dark_theme else THEME_LIGHT
+        if hasattr(self, "_theme") and isinstance(self._theme, dict):
+            self._theme.clear()
+            self._theme.update(pal)
+        else:
+            self._theme = dict(pal)
+
+        root = getattr(self, "root", None)
+        if root is None:
+            return
+        try:
+            root.configure(bg=self._theme["bg"])
+        except Exception:
+            pass
+        apply_win32_window_dark_titlebar(root, self._is_dark_theme)
+
+        # 关闭旧底色漂浮气泡/提示框，避免换肤瞬间残影
+        self._cancel_conn_tooltip()
+        if getattr(self, "_mascot_quip_bubble", None) is not None:
+            try:
+                self._mascot_quip_bubble.destroy()
+            except Exception:
+                pass
+            self._mascot_quip_bubble = None
+
+        self._setup_styles()
+
+        for fn in list(getattr(self, "_theme_hooks", [])):
+            try:
+                fn()
+            except Exception:
+                pass
+
+        # 刷新所有动态状态控件与双态专属视觉
+        self._switch_tab(getattr(self, "_active_tab", "home"), animate=False)
+        self._apply_xmas_accent_colors(bool(getattr(self, "_xmas_active", False)), animate=False)
+        self._sync_mode_segment_styles(animate=False)
+        self._sync_skill_mode_segment_styles(animate=False)
+        self._sync_focus_chip_styles()
+        self._sync_rec_chip_styles()
+        self._sync_theme_segment_styles()
+
+        if self.cb_strategy is not None:
+            try:
+                self.cb_strategy.refresh_theme(outer_bg=self._theme["surface"], theme=self._theme)
+            except Exception:
+                pass
+
+        # 同步 HUD 开关文字色
+        lbl_hud = getattr(self, "_hud_state_lbl", None)
+        if lbl_hud is not None:
+            try:
+                enabled = bool(self.var_hud_enabled.get())
+                lbl_hud.configure(
+                    bg=self._theme["surface"],
+                    fg=self._theme["ok_fg"] if enabled else self._theme["muted"],
+                )
+            except Exception:
+                pass
+
+        # 同步连接状态指示点
+        if hasattr(self, "var_status_badge"):
+            self._set_connection_status(
+                getattr(self, "_status_level", "warn"),
+                self.var_status_badge.get(),
+            )
+
+        # 同步今日进度微型胶囊
+        if isinstance(getattr(self, "_last_daily_memo_info", None), dict):
+            self._apply_daily_memo_info(self._last_daily_memo_info)
+
+        # 同步更新按钮与跟拍按钮
+        if getattr(self, "btn_update", None) is not None:
+            upd_kw = dict(getattr(self, "_last_update_btn_kwargs", {}))
+            if upd_kw:
+                self._sync_update_buttons(**upd_kw)
+        self._sync_live_scan_buttons_theme()
+
+        # 同步看板娘贴纸（按新 header_bg 与圣诞帽渲染）与圣诞双态物件
+        self._refresh_mascot_sticker(animate=False)
+        if getattr(self, "_xmas_in_window", False):
+            self._sync_xmas_version_badge()
+            self._redraw_xmas_garland()
+
+    def _sync_live_scan_buttons_theme(self) -> None:
+        T = self._t()
+        note_active, equip_active = getattr(self, "_last_live_scan_active", (False, False))
+        for btn, is_active in (
+            (getattr(self, "btn_note_live_scan", None), note_active),
+            (getattr(self, "btn_equip_live_scan", None), equip_active),
+        ):
+            if btn is None:
+                continue
+            try:
+                if is_active:
+                    btn.configure(
+                        outer_bg=T["surface"],
+                        bg=T["primary"],
+                        hover_bg=T["primary_hover"],
+                        fg="#FFFFFF",
+                        hover_fg="#FFFFFF",
+                        border=T["primary"],
+                        hover_border=T["primary_hover"],
+                        icon_color="#FFFFFF",
+                        disabled_bg=T["disabled_bg"],
+                        disabled_fg=T["disabled_fg"],
+                    )
+                else:
+                    btn.configure(
+                        outer_bg=T["surface"],
+                        bg=T["secondary_btn"],
+                        hover_bg=T["secondary_btn_hover"],
+                        fg=T["ink"],
+                        hover_fg=T["ink"],
+                        border=T["border_soft"],
+                        hover_border=T["chip_hover_border"],
+                        icon_color=T["blue"],
+                        disabled_bg=T["disabled_bg"],
+                        disabled_fg=T["disabled_fg"],
+                    )
+            except Exception:
+                pass
+
     def _refresh_mascot_sticker(self, animate: bool = False) -> None:
         item = self._current_mascot()
         if not item:
@@ -894,11 +3051,23 @@ class LQSNCoachDesktopApp:
         if self._mascot_btn is None:
             return
         try:
+            T = self._t()
+            xmas_on = bool(getattr(self, "_xmas_active", False))
             img_norm = render_mascot_sticker_image(
-                item["path"], size=40, hover=False, bg_hex=THEME["surface"]
+                item["path"],
+                size=40,
+                hover=False,
+                bg_hex=T["header_bg"],
+                santa_hat=xmas_on,
+                theme=T,
             )
             img_hov = render_mascot_sticker_image(
-                item["path"], size=40, hover=True, bg_hex=THEME["surface"]
+                item["path"],
+                size=40,
+                hover=True,
+                bg_hex=T["header_bg"],
+                santa_hat=xmas_on,
+                theme=T,
             )
             if img_norm is None:
                 return
@@ -915,8 +3084,10 @@ class LQSNCoachDesktopApp:
                         item["path"],
                         size=40,
                         hover=True,
-                        bg_hex=THEME["surface"],
+                        bg_hex=T["header_bg"],
                         content_scale=sc,
+                        santa_hat=xmas_on,
+                        theme=T,
                     )
                     ph = _pil_to_tk_photo(im) if im is not None else None
                     if ph is not None:
@@ -947,11 +3118,15 @@ class LQSNCoachDesktopApp:
             pass
 
     def _show_mascot_quip(self, item: dict) -> None:
-        quip_text = f"★ {item['name']}：{item['quip']}"
+        raw_quip = item["quip"]
+        if getattr(self, "_xmas_active", False) and MASCOT_XMAS_QUIPS:
+            raw_quip = MASCOT_XMAS_QUIPS[(int(item.get("char_id") or 0) + self._mascot_index) % len(MASCOT_XMAS_QUIPS)]
+        quip_text = f"★ {item['name']}：{raw_quip}"
         self.var_mascot_quip.set(quip_text)
         if not hasattr(self, "root") or self.root is None:
             return
         try:
+            T = self._t()
             self._cancel_anim("mascot_bubble_in")
             self._cancel_anim("mascot_bubble_out")
             if self._mascot_quip_after_id is not None:
@@ -961,22 +3136,27 @@ class LQSNCoachDesktopApp:
                 self._mascot_quip_bubble.destroy()
                 self._mascot_quip_bubble = None
 
-            bubble = tk.Frame(
-                self.root,
-                bg=THEME["gold_soft"],
-                highlightbackground=THEME["ink"],
-                highlightthickness=2,
-                padx=10,
-                pady=3,
+            bubble = tk.Frame(self.root, bg=T["bg"])
+            _attach_rounded_bg(
+                bubble,
+                radius=9,
+                fill=T["gold_soft"],
+                outline=T["bubble_border"],
+                outline_w=1,
+                outer_bg=T["bg"],
+                shadow_color=T["bubble_shadow"],
+                shadow_dy=2,
             )
             tk.Label(
                 bubble,
                 text=quip_text,
-                bg=THEME["gold_soft"],
-                fg=THEME["ink"],
+                bg=T["gold_soft"],
+                fg=T["gold_fg"] if getattr(self, "_is_dark_theme", False) else T["ink"],
                 font=self._font(8, bold=True),
-            ).pack()
-            start_y, target_y = 50.0, 62.0
+                padx=8,
+                pady=2,
+            ).pack(padx=3, pady=(3, 5))
+            start_y, target_y = 54.0, 66.0
             bubble.place(x=74, y=int(start_y))
             bubble.lift()
             self._mascot_quip_bubble = bubble
@@ -1060,6 +3240,7 @@ class LQSNCoachDesktopApp:
         self._show_mascot_quip(item)
 
     def _setup_styles(self) -> None:
+        T = self._t()
         style = ttk.Style(self.root)
         try:
             style.theme_use("clam")
@@ -1067,35 +3248,35 @@ class LQSNCoachDesktopApp:
             pass
         style.configure(
             "Anime.TCombobox",
-            fieldbackground=THEME["surface"],
-            background=THEME["well"],
-            foreground=THEME["text"],
-            selectbackground=THEME["surface"],
-            selectforeground=THEME["text"],
-            arrowcolor=THEME["text_secondary"],
-            bordercolor=THEME["border_soft"],
-            lightcolor=THEME["border_soft"],
-            darkcolor=THEME["border_soft"],
+            fieldbackground=T["surface"],
+            background=T["well"],
+            foreground=T["text"],
+            selectbackground=T["surface"],
+            selectforeground=T["text"],
+            arrowcolor=T["text_secondary"],
+            bordercolor=T["border_soft"],
+            lightcolor=T["border_soft"],
+            darkcolor=T["border_soft"],
             padding=(10, 7),
             font=self._font(9),
         )
         style.map(
             "Anime.TCombobox",
-            fieldbackground=[("readonly", THEME["surface"]), ("focus", THEME["surface"])],
-            foreground=[("readonly", THEME["text"]), ("disabled", THEME["muted"])],
-            background=[("active", THEME["well_hover"]), ("pressed", "#C7DAFF")],
-            bordercolor=[("focus", THEME["blue"]), ("hover", THEME["blue"])],
-            lightcolor=[("focus", THEME["blue"]), ("hover", THEME["blue"])],
-            darkcolor=[("focus", THEME["blue"]), ("hover", THEME["blue"])],
-            arrowcolor=[("active", THEME["blue"]), ("hover", THEME["blue"])],
-            selectbackground=[("readonly", THEME["surface"])],
-            selectforeground=[("readonly", THEME["text"])],
+            fieldbackground=[("readonly", T["surface"]), ("focus", T["surface"])],
+            foreground=[("readonly", T["text"]), ("disabled", T["muted"])],
+            background=[("active", T["well_hover"]), ("pressed", T["input_press"])],
+            bordercolor=[("focus", T["blue"]), ("hover", T["blue"])],
+            lightcolor=[("focus", T["blue"]), ("hover", T["blue"])],
+            darkcolor=[("focus", T["blue"]), ("hover", T["blue"])],
+            arrowcolor=[("active", T["blue"]), ("hover", T["blue"])],
+            selectbackground=[("readonly", T["surface"])],
+            selectforeground=[("readonly", T["text"])],
         )
-        # 下拉弹出列表同步亮色漫画高对比风格，杜绝黑底黑字或白底白字
+        # 下拉弹出列表同步当前日/夜主题高对比风格，杜绝黑底黑字或白底白字
         try:
-            self.root.option_add("*TCombobox*Listbox.background", THEME["surface"])
-            self.root.option_add("*TCombobox*Listbox.foreground", THEME["text"])
-            self.root.option_add("*TCombobox*Listbox.selectBackground", THEME["blue"])
+            self.root.option_add("*TCombobox*Listbox.background", T["surface"])
+            self.root.option_add("*TCombobox*Listbox.foreground", T["text"])
+            self.root.option_add("*TCombobox*Listbox.selectBackground", T["blue"])
             self.root.option_add("*TCombobox*Listbox.selectForeground", "#FFFFFF")
             self.root.option_add("*TCombobox*Listbox.font", self._font(9))
         except Exception:
@@ -1109,18 +3290,18 @@ class LQSNCoachDesktopApp:
                     pass
         style.configure(
             "Anime.Vertical.TScrollbar",
-            background=THEME["scroll_thumb"],
-            troughcolor=THEME["bg"],
-            bordercolor=THEME["bg"],
-            lightcolor=THEME["scroll_thumb"],
-            darkcolor=THEME["scroll_thumb"],
-            arrowcolor=THEME["border"],
+            background=T["scroll_thumb"],
+            troughcolor=T["bg"],
+            bordercolor=T["bg"],
+            lightcolor=T["scroll_thumb"],
+            darkcolor=T["scroll_thumb"],
+            arrowcolor=T["border"],
             relief="flat",
             width=8,
         )
         style.map(
             "Anime.Vertical.TScrollbar",
-            background=[("active", THEME["scroll_thumb_hover"]), ("pressed", THEME["blue_deep"])],
+            background=[("active", T["scroll_thumb_hover"]), ("pressed", T["blue_deep"])],
         )
 
     def _sync_scroll_layout(self, _event=None) -> None:
@@ -1290,7 +3471,7 @@ class LQSNCoachDesktopApp:
         self._cancel_anim("strategy_saved_reset")
         self._cancel_anim("strategy_saved_fade")
         try:
-            lbl.configure(text=label_text, fg=THEME["ok_fg"])
+            lbl.configure(text=label_text, fg=self._t()["ok_fg"])
         except Exception:
             return
 
@@ -1325,6 +3506,7 @@ class LQSNCoachDesktopApp:
             return
         if getattr(self, "_status_level", "") == "ok" and "status_dot_pulse" not in getattr(self, "_anim_jobs", {}):
             self._start_status_dot_pulse()
+        self._refresh_dashboard_live_summary(force=False)
 
     def _start_status_dot_pulse(self) -> None:
         """运行正常（ok）时让连接状态绿点做极克制的柔和呼吸（窗口隐藏/缩进托盘时零唤醒）。"""
@@ -1346,7 +3528,7 @@ class LQSNCoachDesktopApp:
                 return
             # 2.4s 正弦周期，在薄荷绿与浅青薄荷间轻微呼吸
             wave = 0.5 - 0.5 * math.cos((time.monotonic() - t0) * (2.0 * math.pi / 2.4))
-            col = _lerp_hex(THEME["ok_dot"], "#72E8C6", wave * 0.72)
+            col = _lerp_hex(self._t()["ok_dot"], "#72E8C6", wave * 0.72)
             try:
                 self._status_dot_lbl.configure(fg=col)
             except Exception:
@@ -1372,8 +3554,8 @@ class LQSNCoachDesktopApp:
         if not animate or getattr(self, "root", None) is None:
             self._accent_pos_x = target_x
             try:
-                orange_bar.place(x=int(round(target_x)), y=0, width=124, height=4)
-                gold_bar.place(x=int(round(target_x + 124)), y=0, width=28, height=4)
+                orange_bar.place(x=int(round(target_x)), y=0, width=124, height=3)
+                gold_bar.place(x=int(round(target_x + 124)), y=0, width=28, height=3)
             except Exception:
                 pass
             return
@@ -1390,8 +3572,8 @@ class LQSNCoachDesktopApp:
             if u >= 1.0:
                 self._accent_pos_x = target_x
                 try:
-                    orange_bar.place(x=int(round(target_x)), y=0, width=124, height=4)
-                    gold_bar.place(x=int(round(target_x + 124)), y=0, width=28, height=4)
+                    orange_bar.place(x=int(round(target_x)), y=0, width=124, height=3)
+                    gold_bar.place(x=int(round(target_x + 124)), y=0, width=28, height=3)
                 except Exception:
                     pass
                 self._anim_jobs.pop("accent_slide", None)
@@ -1399,8 +3581,8 @@ class LQSNCoachDesktopApp:
             cur_x = start_x + (target_x - start_x) * _ease_out_cubic(u)
             self._accent_pos_x = cur_x
             try:
-                orange_bar.place(x=int(round(cur_x)), y=0, width=124, height=4)
-                gold_bar.place(x=int(round(cur_x + 124)), y=0, width=28, height=4)
+                orange_bar.place(x=int(round(cur_x)), y=0, width=124, height=3)
+                gold_bar.place(x=int(round(cur_x + 124)), y=0, width=28, height=3)
             except Exception:
                 return
             self._anim_jobs["accent_slide"] = self.root.after(16, _tick)
@@ -1452,35 +3634,50 @@ class LQSNCoachDesktopApp:
         """为分段胶囊按钮补齐悬停浅高亮与按下瞬沉阻尼感。"""
         def _enter(_e):
             try:
+                T = self._t()
                 if is_active_fn():
-                    self._animate_widget_colors(btn, bg_to=THEME["blue_deep"], duration_ms=100)
+                    self._animate_widget_colors(btn, bg_to=T["blue_deep"], duration_ms=100)
                 else:
-                    self._animate_widget_colors(btn, bg_to=THEME["well_hover"], fg_to=THEME["ink"], duration_ms=100)
+                    self._animate_widget_colors(btn, bg_to=T["well_hover"], fg_to=T["ink"], duration_ms=100)
             except Exception:
                 pass
 
         def _leave(_e):
             try:
+                T = self._t()
                 if is_active_fn():
-                    self._animate_widget_colors(btn, bg_to=THEME["seg_active_bg"], fg_to=THEME["seg_active_fg"], duration_ms=120)
+                    self._animate_widget_colors(btn, bg_to=T["seg_active_bg"], fg_to=T["seg_active_fg"], duration_ms=120)
                 else:
-                    self._animate_widget_colors(btn, bg_to=THEME["well"], fg_to=THEME["text_secondary"], duration_ms=120)
+                    self._animate_widget_colors(btn, bg_to=T["well"], fg_to=T["text_secondary"], duration_ms=120)
             except Exception:
                 pass
 
         def _press(_e):
             try:
+                T = self._t()
                 self._cancel_anim(f"col:{id(btn)}")
                 if is_active_fn():
-                    btn.configure(bg=_darken_hex(THEME["blue_deep"], 0.90))
+                    btn.configure(bg=_darken_hex(T["blue_deep"], 0.90))
                 else:
-                    btn.configure(bg=_darken_hex(THEME["well_hover"], 0.92), fg=THEME["ink"])
+                    btn.configure(bg=_darken_hex(T["well_hover"], 0.92), fg=T["ink"])
             except Exception:
                 pass
 
         btn.bind("<Enter>", _enter, add="+")
         btn.bind("<Leave>", _leave, add="+")
         btn.bind("<ButtonPress-1>", _press, add="+")
+
+    @staticmethod
+    def _format_short_dir(path: Optional[str]) -> str:
+        raw = str(path or "").strip()
+        if not raw:
+            return ""
+        norm = raw.replace("\\", "/").rstrip("/")
+        parts = [p for p in norm.split("/") if p]
+        if len(parts) >= 2:
+            tail = "/".join(parts[-2:])
+            return f"…/{tail}"
+        return norm
 
     def _make_card(
         self,
@@ -1489,64 +3686,93 @@ class LQSNCoachDesktopApp:
         right_text: Optional[str] = None,
         right_var: Optional[tk.StringVar] = None,
         right_fg: Optional[str] = None,
-        pady_bottom: int = 14,
+        right_fg_key: Optional[str] = None,
+        pady_bottom: int = 10,
         accent_color: Optional[str] = None,
+        accent_key: Optional[str] = None,
     ) -> tuple[tk.Frame, Optional[tk.Frame]]:
-        """创建带漫画硬边描边与轻巧偏移阴影的纯白卡片。"""
-        wrapper = tk.Frame(parent, bg=THEME["bg"])
-        wrapper.pack(fill="x", padx=22, pady=(0, pady_bottom))
-
-        shadow = tk.Frame(wrapper, bg=THEME["card_shadow"])
-        shadow.place(x=3, y=3, relwidth=1.0, relheight=1.0, width=-3, height=-3)
-
-        outer = tk.Frame(
-            wrapper,
-            bg=THEME["surface"],
-            highlightbackground=THEME["ink"],
-            highlightthickness=2,
+        """创建 2× 超采样抗锯齿真圆角漫画浮卡（12px 圆角 + 钴蓝描边 + 3px 偏移影，支持日/夜实时换肤）。"""
+        T = self._t()
+        outer = tk.Frame(parent, bg=T["bg"])
+        outer.pack(fill="x", padx=16, pady=(0, pady_bottom))
+        _attach_rounded_bg(
+            outer,
+            radius=12,
+            fill=T["surface"],
+            outline=T["card_border"],
+            outline_w=1.75,
+            outer_bg=T["bg"],
+            shadow_color=T["card_shadow"],
+            shadow_dx=3,
+            shadow_dy=3,
         )
-        outer.pack(fill="x", padx=(0, 3), pady=(0, 3))
-        outer.lift()
+        self._bind_theme_rounded(
+            outer,
+            fill="surface",
+            outline="card_border",
+            outer_bg="bg",
+            shadow_color="card_shadow",
+        )
 
         hdr_row = None
         if title:
-            hdr_row = tk.Frame(outer, bg=THEME["surface"])
-            hdr_row.pack(fill="x", padx=18, pady=(14, 12))
-            tk.Frame(
+            hdr_row = tk.Frame(outer, bg=T["surface"])
+            hdr_row.pack(fill="x", padx=(14, 17), pady=(12, 9))
+            self._bind_theme_bg(hdr_row, "surface")
+            ak = accent_key or ("blue" if accent_color is None else None)
+            acc_bar = tk.Frame(
                 hdr_row,
-                bg=accent_color or THEME["blue"],
-                width=4,
-                height=14,
-            ).pack(side="left", padx=(0, 8))
-            tk.Label(
+                bg=(T[ak] if ak else accent_color),
+                width=3,
+                height=13,
+            )
+            acc_bar.pack(side="left", padx=(0, 7))
+            if ak:
+                self._bind_theme_bg(acc_bar, ak)
+            lbl_title = tk.Label(
                 hdr_row,
                 text=title,
-                bg=THEME["surface"],
-                fg=THEME["ink"],
+                bg=T["surface"],
+                fg=T["ink"],
                 font=self._font(9, bold=True),
                 anchor="w",
-            ).pack(side="left")
+            )
+            lbl_title.pack(side="left")
+            self._bind_theme_fg(lbl_title, "surface", "ink")
             if right_var is not None:
-                tk.Label(
+                rfk = right_fg_key or ("blue" if right_fg is None else None)
+                rl = tk.Label(
                     hdr_row,
                     textvariable=right_var,
-                    bg=THEME["surface"],
-                    fg=right_fg or THEME["blue"],
+                    bg=T["surface"],
+                    fg=(T[rfk] if rfk else right_fg),
                     font=self._font(8, bold=True),
                     anchor="e",
-                ).pack(side="right")
+                )
+                rl.pack(side="right")
+                if rfk:
+                    self._bind_theme_fg(rl, "surface", rfk)
+                else:
+                    self._bind_theme_bg(rl, "surface")
             elif right_text is not None:
-                tk.Label(
+                rfk = right_fg_key or ("muted" if right_fg is None else None)
+                rl = tk.Label(
                     hdr_row,
                     text=right_text,
-                    bg=THEME["surface"],
-                    fg=right_fg or THEME["muted"],
+                    bg=T["surface"],
+                    fg=(T[rfk] if rfk else right_fg),
                     font=self._font(8, bold=True),
                     anchor="e",
-                ).pack(side="right")
+                )
+                rl.pack(side="right")
+                if rfk:
+                    self._bind_theme_fg(rl, "surface", rfk)
+                else:
+                    self._bind_theme_bg(rl, "surface")
 
-        body = tk.Frame(outer, bg=THEME["surface"])
-        body.pack(fill="x", padx=18, pady=(0 if title else 16, 16))
+        body = tk.Frame(outer, bg=T["surface"])
+        body.pack(fill="x", padx=(14, 17), pady=(0 if title else 12, 16))
+        self._bind_theme_bg(body, "surface")
         return body, hdr_row
 
     def _schedule_conn_tooltip(self, widget: tk.Widget) -> None:
@@ -1562,17 +3788,18 @@ class LQSNCoachDesktopApp:
             return
         self._hide_conn_tooltip()
         try:
+            T = self._t()
             x = widget.winfo_rootx() + 4
             y = widget.winfo_rooty() + widget.winfo_height() + 6
             tw = tk.Toplevel(self.root)
             tw.wm_overrideredirect(True)
             tw.wm_geometry(f"+{x}+{y}")
-            tw.configure(bg=THEME["ink"])
+            tw.configure(bg=T["tooltip_bg"])
             tk.Label(
                 tw,
                 text=text,
-                bg=THEME["ink"],
-                fg="#FFFFFF",
+                bg=T["tooltip_bg"],
+                fg=T["tooltip_fg"],
                 font=self._font(8),
                 padx=8,
                 pady=4,
@@ -1603,16 +3830,31 @@ class LQSNCoachDesktopApp:
     def _set_connection_status(self, level: str, text: str) -> None:
         self._status_level = level
         self.var_status_badge.set(text)
+        # 仅在未定位目录或日志异常时在首页卡片 1 右上角亮出「选择目录」引导，正常已连接保持极简留白
+        btn_dir = getattr(self, "_btn_dir_missing", None)
+        if btn_dir is not None:
+            try:
+                has_valid_dir = bool(getattr(self, "log_dir", None) and os.path.isdir(self.log_dir))
+                need_prompt_btn = (level == "err") or (level != "ok" and not has_valid_dir)
+                if need_prompt_btn:
+                    if btn_dir.winfo_manager() != "pack":
+                        btn_dir.pack(side="right")
+                else:
+                    if btn_dir.winfo_manager() == "pack":
+                        btn_dir.pack_forget()
+            except Exception:
+                pass
         if self._status_dot_lbl is None:
             return
+        T = self._t()
         self._cancel_anim("status_dot_pulse")
         dot_color = {
-            "ok": THEME["ok_dot"],
-            "warn": THEME["warn_dot"],
-            "err": THEME["err_dot"],
-        }.get(level, THEME["muted"])
+            "ok": T["ok_dot"],
+            "warn": T["warn_dot"],
+            "err": T["err_dot"],
+        }.get(level, T["muted"])
         try:
-            self._status_dot_lbl.configure(fg=dot_color)
+            self._status_dot_lbl.configure(bg=T["surface"], fg=dot_color)
         except Exception:
             pass
         if level == "ok":
@@ -1621,37 +3863,31 @@ class LQSNCoachDesktopApp:
     def _switch_tab(self, tab_key: str, animate: bool = True) -> None:
         if tab_key not in self._tab_frames:
             return
+        T = self._t()
         self._active_tab = tab_key
         for k, frame in self._tab_frames.items():
             if k == tab_key:
                 frame.pack(fill="x", expand=True)
             else:
                 frame.pack_forget()
-        dur = 130 if animate else 0
         for k, btn in self._tab_buttons.items():
             if k == tab_key:
                 btn.configure(
-                    activebackground=THEME["blue_deep"],
-                    activeforeground="#FFFFFF",
+                    outer_bg=T["header_well"],
+                    bg=T["seg_active_bg"],
+                    hover_bg=T["blue_deep"],
+                    fg=T["seg_active_fg"],
+                    hover_fg="#FFFFFF",
                     font=self._font(9, bold=True),
-                )
-                self._animate_widget_colors(
-                    btn,
-                    bg_to=THEME["seg_active_bg"],
-                    fg_to=THEME["seg_active_fg"],
-                    duration_ms=dur,
                 )
             else:
                 btn.configure(
-                    activebackground=THEME["well_hover"],
-                    activeforeground=THEME["ink"],
+                    outer_bg=T["header_well"],
+                    bg=T["header_well"],
+                    hover_bg=T["header_well_hover"],
+                    fg=T["header_muted"],
+                    hover_fg=T["header_hover_fg"],
                     font=self._font(9),
-                )
-                self._animate_widget_colors(
-                    btn,
-                    bg_to=THEME["well"],
-                    fg_to=THEME["text_secondary"],
-                    duration_ms=dur,
                 )
         self._animate_accent_bar(tab_key, animate=animate)
         if self._scroll_canvas is not None:
@@ -1668,32 +3904,26 @@ class LQSNCoachDesktopApp:
         self._on_diegetic_mode_changed()
 
     def _sync_mode_segment_styles(self, animate: bool = True) -> None:
+        T = self._t()
         cur = self.var_diegetic_mode.get()
-        dur = 125 if animate else 0
         for val, btn in self._mode_buttons.items():
             if val == cur:
                 btn.configure(
-                    activebackground=THEME["blue_deep"],
-                    activeforeground="#FFFFFF",
-                    font=self._font(9, bold=True),
-                )
-                self._animate_widget_colors(
-                    btn,
-                    bg_to=THEME["seg_active_bg"],
-                    fg_to=THEME["seg_active_fg"],
-                    duration_ms=dur,
+                    outer_bg=T["well"],
+                    bg=T["seg_active_bg"],
+                    hover_bg=T["blue_deep"],
+                    fg=T["seg_active_fg"],
+                    hover_fg="#FFFFFF",
+                    font=self._font(8, bold=True),
                 )
             else:
                 btn.configure(
-                    activebackground=THEME["well_hover"],
-                    activeforeground=THEME["ink"],
-                    font=self._font(9),
-                )
-                self._animate_widget_colors(
-                    btn,
-                    bg_to=THEME["well"],
-                    fg_to=THEME["text_secondary"],
-                    duration_ms=dur,
+                    outer_bg=T["well"],
+                    bg=T["well"],
+                    hover_bg=T["well_hover"],
+                    fg=T["text_secondary"],
+                    hover_fg=T["ink"],
+                    font=self._font(8),
                 )
 
     def _select_skill_mode(self, mode_val: str) -> None:
@@ -1704,32 +3934,126 @@ class LQSNCoachDesktopApp:
         self._on_skill_mode_changed()
 
     def _sync_skill_mode_segment_styles(self, animate: bool = True) -> None:
+        T = self._t()
         cur = self.var_skill_mode.get()
-        dur = 125 if animate else 0
         for val, btn in self._skill_mode_buttons.items():
             if val == cur:
                 btn.configure(
-                    activebackground=THEME["blue_deep"],
-                    activeforeground="#FFFFFF",
-                    font=self._font(9, bold=True),
-                )
-                self._animate_widget_colors(
-                    btn,
-                    bg_to=THEME["seg_active_bg"],
-                    fg_to=THEME["seg_active_fg"],
-                    duration_ms=dur,
+                    outer_bg=T["well"],
+                    bg=T["seg_active_bg"],
+                    hover_bg=T["blue_deep"],
+                    fg=T["seg_active_fg"],
+                    hover_fg="#FFFFFF",
+                    icon_color="#FFFFFF",
+                    font=self._font(8, bold=True),
                 )
             else:
                 btn.configure(
-                    activebackground=THEME["well_hover"],
-                    activeforeground=THEME["ink"],
-                    font=self._font(9),
+                    outer_bg=T["well"],
+                    bg=T["well"],
+                    hover_bg=T["well_hover"],
+                    fg=T["text_secondary"],
+                    hover_fg=T["ink"],
+                    icon_color=T["muted"],
+                    font=self._font(8),
                 )
-                self._animate_widget_colors(
-                    btn,
-                    bg_to=THEME["well"],
-                    fg_to=THEME["text_secondary"],
-                    duration_ms=dur,
+
+    def _select_focus_stat(self, full_label: str) -> None:
+        if self.var_focus_stat.get() == full_label:
+            return
+        self.var_focus_stat.set(full_label)
+        self._on_focus_changed()
+
+    def _select_focus_bonus(self, full_label: str) -> None:
+        if self.var_focus_bonus.get() == full_label:
+            return
+        self.var_focus_bonus.set(full_label)
+        self._on_focus_changed()
+
+    def _sync_focus_chip_styles(self) -> None:
+        T = self._t()
+        cur_stat = self.var_focus_stat.get()
+        for full_lbl, btn in self._focus_chip_buttons.items():
+            if full_lbl == cur_stat:
+                btn.configure(
+                    outer_bg=T["surface"],
+                    bg=T["blue"],
+                    hover_bg=T["blue_deep"],
+                    fg="#FFFFFF",
+                    hover_fg="#FFFFFF",
+                    border=T["blue"],
+                    hover_border=T["blue_deep"],
+                    font=self._font(8, bold=True),
+                )
+            else:
+                btn.configure(
+                    outer_bg=T["surface"],
+                    bg=T["chip_bg"],
+                    hover_bg=T["chip_hover"],
+                    fg=T["text_secondary"],
+                    hover_fg=T["ink"],
+                    border=T["chip_border"],
+                    hover_border=T["chip_hover_border"],
+                    font=self._font(8),
+                )
+        cur_bonus = self.var_focus_bonus.get()
+        for full_lbl, btn in self._focus_bonus_buttons.items():
+            if full_lbl == cur_bonus:
+                btn.configure(
+                    outer_bg=T["well"],
+                    bg=T["blue"],
+                    hover_bg=T["blue_deep"],
+                    fg="#FFFFFF",
+                    hover_fg="#FFFFFF",
+                    font=self._font(8, bold=True),
+                )
+            else:
+                btn.configure(
+                    outer_bg=T["well"],
+                    bg=T["well"],
+                    hover_bg=T["well_hover"],
+                    fg=T["text_secondary"],
+                    hover_fg=T["ink"],
+                    font=self._font(8),
+                )
+
+    def _toggle_rec_module(self, key: str) -> None:
+        var = self.var_recs.get(key)
+        if var is None:
+            return
+        var.set(not bool(var.get()))
+        self._on_recs_changed()
+
+    def _sync_rec_chip_styles(self) -> None:
+        T = self._t()
+        for key, btn in self._rec_chip_buttons.items():
+            var = self.var_recs.get(key)
+            enabled = bool(var.get()) if var is not None else True
+            if enabled:
+                btn.configure(
+                    outer_bg=T["surface"],
+                    bg=T["rec_on_bg"],
+                    hover_bg=T["rec_on_hover"],
+                    fg=T["ink"],
+                    hover_fg=T["ink"],
+                    border=T["rec_on_border"],
+                    hover_border=T["blue"],
+                    icon="check_circle_on",
+                    icon_color=T["blue"],
+                    font=self._font(9, bold=True),
+                )
+            else:
+                btn.configure(
+                    outer_bg=T["surface"],
+                    bg=T["rec_off_bg"],
+                    hover_bg=T["rec_off_hover"],
+                    fg=T["muted"],
+                    hover_fg=T["text_secondary"],
+                    border=T["rec_off_border"],
+                    hover_border=T["chip_hover_border"],
+                    icon="check_circle_off",
+                    icon_color=T["rec_off_icon"],
+                    font=self._font(9),
                 )
 
     def _on_skill_mode_changed(self) -> None:
@@ -1751,15 +4075,16 @@ class LQSNCoachDesktopApp:
             self.var_recs_summary.set(f"推荐模块 · 已全部关闭（0/{total}）")
         else:
             self.var_recs_summary.set(f"推荐模块 · 已开启 {enabled}/{total} 项")
+        self._sync_rec_chip_styles()
         # 首页策略卡右上角：仅在非全开时轻现「模块 X/7 ›」，全开保持留白
         btn_badge = getattr(self, "_btn_mods_badge", None)
         if btn_badge is not None:
             try:
                 if enabled < total:
                     btn_badge.configure(text=f"模块 {enabled}/{total} ›")
-                    if not btn_badge.winfo_ismapped():
+                    if btn_badge.winfo_manager() != "pack":
                         btn_badge.pack(side="right", padx=(0, 8))
-                elif btn_badge.winfo_ismapped():
+                else:
                     btn_badge.pack_forget()
             except Exception:
                 pass
@@ -1768,31 +4093,28 @@ class LQSNCoachDesktopApp:
         if btn_all is not None:
             try:
                 if enabled < total:
-                    if not btn_all.winfo_ismapped():
+                    if btn_all.winfo_manager() != "pack":
                         btn_all.pack(side="right")
-                elif btn_all.winfo_ismapped():
+                else:
                     btn_all.pack_forget()
             except Exception:
                 pass
 
     def _sync_focus_bonus_visibility(self) -> None:
-        """选「不偏科」时隐藏右侧倍率下拉框，选具体属性时自动展开。"""
-        cb_bonus = getattr(self, "cb_focus_bonus", None)
-        if cb_bonus is None:
+        """选「不偏科」时隐藏右侧倍率二段器，选具体属性时原地展开（零卡片高度抖动）。"""
+        self._sync_focus_chip_styles()
+        track = getattr(self, "_focus_bonus_track", None)
+        if track is None:
             return
         sel_stat = self.var_focus_stat.get()
         stat_id = next((sid for sid, lbl in FOCUS_STAT_OPTIONS if lbl == sel_stat), None)
         try:
             if stat_id is None:
-                if cb_bonus.winfo_ismapped():
-                    cb_bonus.pack_forget()
-                if self.cb_focus_stat is not None:
-                    self.cb_focus_stat.pack_configure(padx=(0, 0))
+                if track.winfo_manager() == "pack":
+                    track.pack_forget()
             else:
-                if self.cb_focus_stat is not None:
-                    self.cb_focus_stat.pack_configure(padx=(0, 10))
-                if not cb_bonus.winfo_ismapped():
-                    cb_bonus.pack(side="right")
+                if track.winfo_manager() != "pack":
+                    track.pack(side="right")
         except Exception:
             pass
 
@@ -1801,33 +4123,321 @@ class LQSNCoachDesktopApp:
             var.set(True)
         self._on_recs_changed()
 
+    # ==================== 圣诞节日氛围：版本胶囊限定开关 + 偏好开关同步 + 顶栏彩灯与彩条 ====================
+
+    def _xmas_accent_palette(self, active: bool) -> dict[str, str]:
+        T = self._t()
+        if active:
+            return dict(XMAS_ACCENT_COLORS_DARK if getattr(self, "_is_dark_theme", False) else XMAS_ACCENT_COLORS_LIGHT)
+        return {
+            "base": T["blue"],
+            "primary": T["primary"],
+            "gold": T["gold"],
+        }
+
+    def _apply_xmas_accent_colors(self, active: bool, animate: bool = True) -> None:
+        pal = self._xmas_accent_palette(active)
+        pairs = (
+            (self._accent_bar, pal["base"]),
+            (self._accent_orange_bar, pal["primary"]),
+            (self._accent_gold_bar, pal["gold"]),
+        )
+        for widget, target_bg in pairs:
+            if widget is None:
+                continue
+            try:
+                if animate:
+                    self._animate_widget_colors(widget, bg_to=target_bg, duration_ms=220)
+                else:
+                    widget.configure(bg=target_bg)
+            except Exception:
+                pass
+
+    def _xmas_version_badge_colors(self) -> tuple[str, str, str]:
+        """返回圣诞窗口期版本胶囊的 (fill, outline, fg) 配色（开/关 × 亮/暗 × 悬停）。"""
+        T = self._t()
+        is_dark = bool(getattr(self, "_is_dark_theme", False))
+        active = bool(getattr(self, "_xmas_active", False))
+        hover = bool(getattr(self, "_xmas_badge_hover", False))
+        if active:
+            if is_dark:
+                return (
+                    ("#332A1B", "#A68238", "#FFE4A1")
+                    if hover
+                    else ("#262015", "#7A5F2A", "#F3D282")
+                )
+            return (
+                ("#FFEFCC", "#D9B05C", "#6C4408")
+                if hover
+                else ("#FFF7E6", "#E6C885", "#845611")
+            )
+        if hover:
+            if is_dark:
+                return ("#233454", "#405B8F", "#C5D6F5")
+            return ("#E2ECFF", "#B0C8F2", "#334B75")
+        return (T["header_badge_bg"], T["header_border"], T["header_muted"])
+
+    def _sync_xmas_version_badge(self) -> None:
+        """刷新圣诞窗口期融合版 vX.Y.Z 限定胶囊（胶囊底/边/字色 + 12px 抗锯齿小雪花）。"""
+        ver_wrap = getattr(self, "_ver_wrap", None)
+        lbl_ver = getattr(self, "_ver_lbl", None)
+        cv = getattr(self, "_xmas_badge_icon_canvas", None)
+        if ver_wrap is None:
+            return
+        try:
+            T = self._t()
+            is_dark = bool(getattr(self, "_is_dark_theme", False))
+            active = bool(getattr(self, "_xmas_active", False))
+            hover = bool(getattr(self, "_xmas_badge_hover", False))
+            fill, outline, fg = self._xmas_version_badge_colors()
+
+            ver_wrap.configure(bg=T["header_bg"])
+            upd = getattr(ver_wrap, "_update_rounded_bg", None)
+            if callable(upd):
+                upd(fill=fill, outline=outline, outer_bg=T["header_bg"])
+            if lbl_ver is not None:
+                lbl_ver.configure(bg=fill, fg=fg)
+            if cv is None:
+                return
+            cv.configure(bg=fill)
+            pil_im = render_xmas_badge_icon_image(
+                active=active,
+                is_dark=is_dark,
+                bg_hex=fill,
+                hover=hover,
+                size=12,
+            )
+            photo = _pil_to_tk_photo(pil_im) if pil_im is not None else None
+            cv.delete("all")
+            if photo is not None:
+                self._xmas_badge_icon_photo = photo
+                cv.create_image(0, 0, anchor="nw", image=photo)
+                return
+
+            # 缺 Pillow 安全回退（极简 6 瓣迷你雪花）
+            cx, cy, r = 6.0, 6.0, 4.4
+            if active:
+                col = ("#FFE184" if hover else "#FFD35C") if is_dark else ("#C42738" if hover else "#DC3B4C")
+                core = ("#FF7382" if hover else "#FF5C6E") if is_dark else ("#F0B11C" if hover else "#F5BE3B")
+            else:
+                col = ("#A8C2EE" if hover else "#60769E") if is_dark else ("#4A6FA8" if hover else "#95A8C7")
+                core = col
+            for idx in range(3):
+                ang = idx * (math.pi / 3.0)
+                dx = math.cos(ang) * r
+                ddy = math.sin(ang) * r
+                cv.create_line(cx - dx, cy - ddy, cx + dx, cy + ddy, fill=col, width=1.1)
+            cv.create_oval(cx - 1.4, cy - 1.4, cx + 1.4, cy + 1.4, fill=core, outline="")
+        except Exception:
+            pass
+
+    def _schedule_xmas_badge_tooltip(self) -> None:
+        self._cancel_conn_tooltip()
+        ver_wrap = getattr(self, "_ver_wrap", None)
+        if ver_wrap is None or getattr(self, "_closing", False) or getattr(self, "root", None) is None:
+            return
+        tip = "圣诞限定 · 点击收起节日氛围" if self._xmas_active else "点击点亮圣诞节日氛围"
+        self._conn_tooltip_after_id = self.root.after(
+            360, lambda w=ver_wrap, t=tip: self._show_conn_tooltip(w, t)
+        )
+
+    def _on_xmas_badge_enter(self, _event=None) -> None:
+        aid = getattr(self, "_xmas_badge_leave_after_id", None)
+        if aid is not None and getattr(self, "root", None) is not None:
+            try:
+                self.root.after_cancel(aid)
+            except Exception:
+                pass
+            self._xmas_badge_leave_after_id = None
+        if not self._xmas_badge_hover:
+            self._xmas_badge_hover = True
+            self._sync_xmas_version_badge()
+            self._schedule_xmas_badge_tooltip()
+
+    def _on_xmas_badge_leave(self, _event=None) -> None:
+        if getattr(self, "root", None) is None:
+            return
+        aid = getattr(self, "_xmas_badge_leave_after_id", None)
+        if aid is not None:
+            try:
+                self.root.after_cancel(aid)
+            except Exception:
+                pass
+        self._xmas_badge_leave_after_id = self.root.after(35, self._check_xmas_badge_leave)
+
+    def _check_xmas_badge_leave(self) -> None:
+        self._xmas_badge_leave_after_id = None
+        ver_wrap = getattr(self, "_ver_wrap", None)
+        if ver_wrap is None or getattr(self, "_closing", False):
+            return
+        try:
+            px, py = self.root.winfo_pointerxy()
+            rx, ry = ver_wrap.winfo_rootx(), ver_wrap.winfo_rooty()
+            rw, rh = ver_wrap.winfo_width(), ver_wrap.winfo_height()
+            if rx <= px <= rx + rw and ry <= py <= ry + rh:
+                return
+        except Exception:
+            pass
+        if self._xmas_badge_hover:
+            self._xmas_badge_hover = False
+            self._sync_xmas_version_badge()
+        self._cancel_conn_tooltip()
+
+    def _redraw_xmas_garland(self, _event=None) -> None:
+        cv = self._xmas_garland_canvas
+        if cv is None:
+            return
+        try:
+            T = self._t()
+            is_dark = bool(getattr(self, "_is_dark_theme", False))
+            bg_hex = T["header_bg"]
+            cv.configure(bg=bg_hex)
+            h = int(self._xmas_garland_h)
+            # 熄灭态保持画布为纯 header_bg 固定留白（零高度变动、零窗口抖动）
+            if h <= 1 or not self._xmas_active:
+                cv.delete("all")
+                self._xmas_bulb_ids = []
+                self._xmas_garland_photo = None
+                return
+            w = max(320, int(cv.winfo_width() or 548))
+            bulb_n = _XMAS_BULB_COUNT
+            self._xmas_bulb_lit = [True] * bulb_n
+
+            pil_im = render_xmas_garland_image(
+                w,
+                h,
+                self._xmas_bulb_lit,
+                is_dark=is_dark,
+                bg_hex=bg_hex,
+            )
+            photo = _pil_to_tk_photo(pil_im) if pil_im is not None else None
+            cv.delete("all")
+            self._xmas_bulb_ids = []
+            if photo is not None:
+                self._xmas_garland_photo = photo
+                cv.create_image(0, 0, anchor="nw", image=photo)
+                return
+
+            # 缺 Pillow 安全回退
+            seg_count = 4
+            seg_w = w / float(seg_count)
+            pts: list[float] = []
+            for s in range(seg_count):
+                x0 = s * seg_w
+                xm = x0 + seg_w * 0.5
+                x1 = (s + 1) * seg_w
+                pts.extend([x0, 1.5, xm, min(h - 4.0, 5.5), x1, 1.5])
+            cv.create_line(*pts, fill="#4E6896" if is_dark else "#B6C6DF", width=1.1, smooth=True)
+            pal = _XMAS_BULB_PALETTE_DARK if is_dark else _XMAS_BULB_PALETTE_LIGHT
+            for i in range(bulb_n):
+                bx = (i + 0.5) * (w / float(bulb_n))
+                local_u = ((bx % seg_w) / seg_w) * 2.0 - 1.0
+                sag = (1.0 - local_u * local_u) * 3.5
+                by = min(h - 3.6, 3.2 + sag)
+                col = pal[i % len(pal)]
+                bid = cv.create_oval(bx - 2.0, by - 1.4, bx + 2.0, by + 2.6, fill=col, outline="")
+                self._xmas_bulb_ids.append(bid)
+        except Exception:
+            pass
+
+    def _set_xmas_festival(self, active: bool) -> None:
+        """统一设置圣诞节日氛围状态：零位移同步版本胶囊、偏好开关、顶部彩条、彩灯与看板娘圣诞帽。"""
+        if not self._xmas_in_window:
+            return
+        self._cancel_conn_tooltip()
+        target = bool(active)
+        self._xmas_active = target
+
+        if getattr(self, "var_xmas_festival", None) is not None:
+            try:
+                if bool(self.var_xmas_festival.get()) != target:
+                    self.var_xmas_festival.set(target)
+            except Exception:
+                pass
+        sw = getattr(self, "_settings_toggles", {}).get("xmas_festival")
+        if sw is not None:
+            try:
+                sw.sync_from_var(animate=False)
+            except Exception:
+                pass
+
+        if not getattr(self, "_preview_mode", False):
+            prefs = load_launcher_ui_prefs(pc.BASE_DIR)
+            if self._xmas_active:
+                prefs.pop("xmas_dismissed_year", None)
+            else:
+                prefs["xmas_dismissed_year"] = str(datetime.now().year)
+            save_launcher_ui_prefs(prefs, pc.BASE_DIR)
+
+        self._sync_xmas_version_badge()
+        self._apply_xmas_accent_colors(self._xmas_active, animate=False)
+        self._redraw_xmas_garland()
+        self._refresh_mascot_sticker(animate=False)
+
+    def _toggle_xmas_festival(self, _event=None) -> None:
+        """点击顶栏限定版本胶囊：零位移干脆切亮或收起启动器圣诞氛围。"""
+        if not self._xmas_in_window:
+            return
+        self._set_xmas_festival(not bool(self._xmas_active))
+
+    def _on_toggle_xmas_from_settings(self) -> None:
+        """偏好与工具页「圣诞节日氛围」开关回调：与顶栏限定版本胶囊双向同步。"""
+        if not self._xmas_in_window:
+            return
+        self._set_xmas_festival(bool(self.var_xmas_festival.get()))
+
     def _build_ui(self) -> None:
-        # ── 0. 顶部校园运动番双色装饰条（炽橙 + 冠军金 + 运动宝蓝，切页平滑滑移） ──
-        accent_bar = tk.Frame(self.root, bg=THEME["blue"], height=4)
+        T = self._t()
+        # ── 0. 顶部 3px 运动三色滑移彩带（圣诞窗口期为红/金/松绿） ──
+        init_pal = self._xmas_accent_palette(self._xmas_active)
+        accent_bar = tk.Frame(self.root, bg=init_pal["base"], height=3)
         accent_bar.pack(fill="x")
         accent_bar.pack_propagate(False)
         self._accent_bar = accent_bar
-        self._accent_orange_bar = tk.Frame(accent_bar, bg=THEME["primary"], width=124, height=4)
-        self._accent_orange_bar.place(x=0, y=0, width=124, height=4)
-        self._accent_gold_bar = tk.Frame(accent_bar, bg=THEME["gold"], width=28, height=4)
-        self._accent_gold_bar.place(x=124, y=0, width=28, height=4)
+        self._accent_orange_bar = tk.Frame(accent_bar, bg=init_pal["primary"], width=124, height=3)
+        self._accent_orange_bar.place(x=0, y=0, width=124, height=3)
+        self._accent_gold_bar = tk.Frame(accent_bar, bg=init_pal["gold"], width=28, height=3)
+        self._accent_gold_bar.place(x=124, y=0, width=28, height=3)
         accent_bar.bind("<Configure>", lambda _e: self._animate_accent_bar(self._active_tab, animate=False))
 
-        # ── 1. 顶栏（白底柔边 + 可点击轮换 Q 版看板娘 + 品牌与版本号 + 双页签胶囊） ──
-        header_shell = tk.Frame(self.root, bg=THEME["surface"])
+        # ── 1. 顶栏（看板娘徽章 + 品牌版本 + 圆角导航胶囊） ──
+        header_shell = tk.Frame(self.root, bg=T["header_bg"])
         header_shell.pack(fill="x")
         self._header_shell = header_shell
-        top = tk.Frame(header_shell, bg=THEME["surface"])
-        top.pack(fill="x", padx=22, pady=(12, 12))
-        tk.Frame(header_shell, bg=THEME["divider"], height=1).pack(fill="x")
+        self._bind_theme_bg(header_shell, "header_bg")
+        top = tk.Frame(header_shell, bg=T["header_bg"])
+        top.pack(fill="x", padx=16, pady=(11, 0) if self._xmas_in_window else (12, 12))
+        self._header_top_frame = top
+        self._bind_theme_bg(top, "header_bg")
+        if self._xmas_in_window:
+            garland_cv = tk.Canvas(
+                header_shell,
+                height=self._xmas_garland_h,
+                bg=T["header_bg"],
+                bd=0,
+                highlightthickness=0,
+            )
+            garland_cv.pack(fill="x")
+            garland_cv.bind("<Configure>", self._redraw_xmas_garland)
+            self._xmas_garland_canvas = garland_cv
+            self._bind_theme_bg(garland_cv, "header_bg")
+        hdr_div = tk.Frame(header_shell, bg=T["header_divider"], height=1)
+        hdr_div.pack(fill="x")
+        self._bind_theme_bg(hdr_div, "header_divider")
 
-        brand_left = tk.Frame(top, bg=THEME["surface"])
+        brand_left = tk.Frame(top, bg=T["header_bg"])
         brand_left.pack(side="left")
+        self._bind_theme_bg(brand_left, "header_bg")
 
-        # 可点击轮换 Q 版看板娘贴纸（缺 Pillow 或缺图时静默降级不崩溃）
+        # 可点击轮换 Q 版看板娘贴纸（缺 Pillow 或缺图时静默降级）
         if self._mascot_items:
             first_img = render_mascot_sticker_image(
-                self._current_mascot()["path"], size=40, hover=False, bg_hex=THEME["surface"]
+                self._current_mascot()["path"],
+                size=40,
+                hover=False,
+                bg_hex=T["header_bg"],
+                santa_hat=self._xmas_active,
+                theme=T,
             )
             if first_img is not None:
                 try:
@@ -1836,13 +4446,18 @@ class LQSNCoachDesktopApp:
                         raise RuntimeError("PhotoImage unavailable")
                     self._mascot_photo_normal = photo_norm
                     hov_img = render_mascot_sticker_image(
-                        self._current_mascot()["path"], size=40, hover=True, bg_hex=THEME["surface"]
+                        self._current_mascot()["path"],
+                        size=40,
+                        hover=True,
+                        bg_hex=T["header_bg"],
+                        santa_hat=self._xmas_active,
+                        theme=T,
                     )
                     self._mascot_photo_hover = _pil_to_tk_photo(hov_img) or self._mascot_photo_normal
                     mascot_lbl = tk.Label(
                         brand_left,
                         image=self._mascot_photo_normal,
-                        bg=THEME["surface"],
+                        bg=T["header_bg"],
                         bd=0,
                         highlightthickness=0,
                         cursor="hand2",
@@ -1862,68 +4477,154 @@ class LQSNCoachDesktopApp:
                         else None,
                     )
                     self._mascot_btn = mascot_lbl
+                    self._bind_theme_bg(mascot_lbl, "header_bg")
                 except Exception:
                     self._mascot_btn = None
 
-        brand_row = tk.Frame(brand_left, bg=THEME["surface"])
+        brand_row = tk.Frame(brand_left, bg=T["header_bg"])
         brand_row.pack(side="left")
-        tk.Label(
+        self._bind_theme_bg(brand_row, "header_bg")
+        lbl_brand = tk.Label(
             brand_row,
             text="HoopCoach",
-            bg=THEME["surface"],
-            fg=THEME["ink"],
+            bg=T["header_bg"],
+            fg=T["header_fg"],
             font=self._font(12, bold=True),
             anchor="w",
-        ).pack(side="left")
-        tk.Label(
+        )
+        lbl_brand.pack(side="left")
+        self._bind_theme_fg(lbl_brand, "header_bg", "header_fg")
+        ver_wrap = tk.Frame(
             brand_row,
-            text=str(self._app_meta.get("version") or "v0.10.2"),
-            bg=THEME["surface"],
-            fg=THEME["muted"],
-            font=self._font(8),
-            padx=6,
-        ).pack(side="left", pady=(3, 0))
+            bg=T["header_bg"],
+            cursor="hand2" if self._xmas_in_window else "",
+        )
+        ver_wrap.pack(side="left", padx=(7, 0), pady=(2, 0))
+        self._ver_wrap = ver_wrap
+        if self._xmas_in_window:
+            init_vfill, init_vout, init_vfg = self._xmas_version_badge_colors()
+        else:
+            init_vfill, init_vout, init_vfg = T["header_badge_bg"], T["header_border"], T["header_muted"]
+        _attach_rounded_bg(
+            ver_wrap,
+            radius=6,
+            fill=init_vfill,
+            outline=init_vout,
+            outline_w=1,
+            outer_bg=T["header_bg"],
+        )
+
+        if self._xmas_in_window:
+            icon_cv = tk.Canvas(
+                ver_wrap,
+                width=12,
+                height=12,
+                bg=init_vfill,
+                bd=0,
+                highlightthickness=0,
+                cursor="hand2",
+            )
+            icon_cv.pack(side="left", padx=(6, 0), pady=2)
+            self._xmas_badge_icon_canvas = icon_cv
+            lbl_ver = tk.Label(
+                ver_wrap,
+                text=str(self._app_meta.get("version") or "v0.10.2"),
+                bg=init_vfill,
+                fg=init_vfg,
+                font=self._font(8),
+                padx=0,
+                pady=0,
+                cursor="hand2",
+            )
+            lbl_ver.pack(side="left", padx=(3, 6), pady=2)
+            self._ver_lbl = lbl_ver
+            bg_lbl = getattr(ver_wrap, "_rounded_bg_label", None)
+            if bg_lbl is not None:
+                try:
+                    bg_lbl.configure(cursor="hand2")
+                except Exception:
+                    pass
+            for w_part in (ver_wrap, bg_lbl, icon_cv, lbl_ver):
+                if w_part is None:
+                    continue
+                w_part.bind("<Button-1>", self._toggle_xmas_festival)
+                w_part.bind("<Enter>", self._on_xmas_badge_enter)
+                w_part.bind("<Leave>", self._on_xmas_badge_leave)
+            self._sync_xmas_version_badge()
+        else:
+            self._bind_theme_rounded(
+                ver_wrap,
+                fill="header_badge_bg",
+                outline="header_border",
+                outer_bg="header_bg",
+            )
+            lbl_ver = tk.Label(
+                ver_wrap,
+                text=str(self._app_meta.get("version") or "v0.10.2"),
+                bg=init_vfill,
+                fg=init_vfg,
+                font=self._font(8),
+                padx=5,
+                pady=0,
+            )
+            lbl_ver.pack(padx=2, pady=2)
+            self._ver_lbl = lbl_ver
+            self._bind_theme_fg(lbl_ver, "header_badge_bg", "header_muted")
 
         if self._mascot_items:
             cur_m = self._current_mascot()
             self.var_mascot_name.set(f"★ {cur_m['name']}")
 
-        # 右侧分段导航胶囊：实时护航 | 偏好与工具
-        tab_track = tk.Frame(
-            top,
-            bg=THEME["well"],
-            highlightbackground=THEME["border_soft"],
-            highlightthickness=1,
-            padx=3,
-            pady=3,
-        )
+        # 右侧真圆角分段导航胶囊：实时护航 | 偏好与工具
+        tab_track = tk.Frame(top, bg=T["header_bg"])
         tab_track.pack(side="right")
-        for tab_key, tab_label in (("home", "实时护航"), ("settings", "偏好与工具")):
-            tb = tk.Button(
-                tab_track,
+        _attach_rounded_bg(
+            tab_track,
+            radius=9,
+            fill=T["header_well"],
+            outline=T["header_border"],
+            outline_w=1,
+            outer_bg=T["header_bg"],
+        )
+        self._bind_theme_rounded(
+            tab_track,
+            fill="header_well",
+            outline="header_border",
+            outer_bg="header_bg",
+        )
+        tab_inner = tk.Frame(tab_track, bg=T["header_well"])
+        tab_inner.pack(padx=3, pady=3)
+        self._bind_theme_bg(tab_inner, "header_well")
+
+        for idx, (tab_key, tab_label) in enumerate((("home", "实时护航"), ("settings", "偏好与工具"))):
+            tb = _PillButton(
+                tab_inner,
                 text=tab_label,
                 command=lambda k=tab_key: self._switch_tab(k),
-                bg=THEME["well"],
-                fg=THEME["text_secondary"],
-                relief="flat",
-                bd=0,
-                highlightthickness=0,
                 font=self._font(9),
+                outer_bg=T["header_well"],
+                bg=T["header_well"],
+                hover_bg=T["header_well_hover"],
+                fg=T["header_muted"],
+                hover_fg=T["header_hover_fg"],
+                disabled_bg=T["disabled_bg"],
+                disabled_fg=T["disabled_fg"],
+                radius=7,
                 padx=11,
                 pady=4,
-                cursor="hand2",
+                height=28,
             )
-            tb.pack(side="left")
+            tb.pack(side="left", padx=(0, 2) if idx == 0 else (0, 0))
             self._tab_buttons[tab_key] = tb
-            self._bind_segment_button_feel(tb, lambda k=tab_key: self._active_tab == k)
 
         # ── 1.5 运行期异常非侵入式莓红告警横幅（默认隐藏，捕获异常时亮出，绝不抢游戏焦点） ──
-        self._error_banner_host = tk.Frame(self.root, bg=THEME["bg"])
-        self._error_banner_host.pack(fill="x", padx=20, pady=(0, 0))
+        self._error_banner_host = tk.Frame(self.root, bg=T["bg"])
+        self._error_banner_host.pack(fill="x", padx=16, pady=(0, 0))
+        self._bind_theme_bg(self._error_banner_host, "bg")
         self._error_banner_frame = tk.Frame(
             self._error_banner_host,
-            bg="#FFF0F3",
-            highlightbackground="#E11D48",
+            bg=T["err_banner_bg"],
+            highlightbackground=T["err_banner_border"],
             highlightthickness=1,
             padx=10,
             pady=6,
@@ -1931,17 +4632,17 @@ class LQSNCoachDesktopApp:
         lbl_err_b = tk.Label(
             self._error_banner_frame,
             textvariable=self.var_error_banner,
-            bg="#FFF0F3",
-            fg="#9F1239",
+            bg=T["err_banner_bg"],
+            fg=T["err_banner_fg"],
             font=self._font(8, bold=True),
             anchor="w",
             justify="left",
             wraplength=250,
         )
         lbl_err_b.pack(side="left", fill="x", expand=True)
-        err_btns = tk.Frame(self._error_banner_frame, bg="#FFF0F3")
+        err_btns = tk.Frame(self._error_banner_frame, bg=T["err_banner_bg"])
         err_btns.pack(side="right", padx=(6, 0))
-        tk.Button(
+        btn_err_report = tk.Button(
             err_btns,
             text="一键上报",
             command=self._on_report_active_runtime_error,
@@ -1955,173 +4656,191 @@ class LQSNCoachDesktopApp:
             padx=8,
             pady=2,
             cursor="hand2",
-        ).pack(side="left", padx=(0, 4))
-        tk.Button(
+        )
+        btn_err_report.pack(side="left", padx=(0, 4))
+        btn_err_dismiss = tk.Button(
             err_btns,
             text="忽略",
             command=self._on_dismiss_error_banner,
-            bg="#FFFFFF",
-            fg="#9F1239",
-            activebackground="#FFE4E9",
+            bg=T["err_banner_btn_bg"],
+            fg=T["err_banner_fg"],
+            activebackground=T["err_banner_btn_hover"],
             relief="flat",
             bd=0,
-            highlightbackground="#FDA4AF",
+            highlightbackground=T["err_banner_btn_border"],
             highlightthickness=1,
             font=self._font(8),
             padx=6,
             pady=2,
             cursor="hand2",
-        ).pack(side="left", padx=(0, 4))
-        tk.Button(
+        )
+        btn_err_dismiss.pack(side="left", padx=(0, 4))
+        btn_err_mute = tk.Button(
             err_btns,
             text="本次不再提示",
             command=self._on_mute_runtime_error_prompts,
-            bg="#FFF0F3",
-            fg="#9F1239",
-            activebackground="#FFE4E9",
+            bg=T["err_banner_bg"],
+            fg=T["err_banner_fg"],
+            activebackground=T["err_banner_btn_hover"],
             relief="flat",
             bd=0,
             font=self._font(8),
             padx=4,
             pady=2,
             cursor="hand2",
-        ).pack(side="left")
+        )
+        btn_err_mute.pack(side="left")
 
-        # ── 2. 底部固定栏（轻柔实时建议条 + 极简工具入口） ──
-        bottom_wrap = tk.Frame(self.root, bg=THEME["bg"])
-        bottom_wrap.pack(fill="x", side="bottom", padx=22, pady=(4, 14))
+        def _sync_err_banner_theme() -> None:
+            pal = self._t()
+            try:
+                self._error_banner_frame.configure(
+                    bg=pal["err_banner_bg"],
+                    highlightbackground=pal["err_banner_border"],
+                )
+                lbl_err_b.configure(bg=pal["err_banner_bg"], fg=pal["err_banner_fg"])
+                err_btns.configure(bg=pal["err_banner_bg"])
+                btn_err_dismiss.configure(
+                    bg=pal["err_banner_btn_bg"],
+                    fg=pal["err_banner_fg"],
+                    activebackground=pal["err_banner_btn_hover"],
+                    highlightbackground=pal["err_banner_btn_border"],
+                )
+                btn_err_mute.configure(
+                    bg=pal["err_banner_bg"],
+                    fg=pal["err_banner_fg"],
+                    activebackground=pal["err_banner_btn_hover"],
+                )
+            except Exception:
+                pass
+
+        self._bind_theme_fn(_sync_err_banner_theme)
+
+        # ── 2. 极简底栏（已去掉冗余的底部实时推荐条，仅保留轻量上手指南/反馈与新版提醒） ──
+        bottom_wrap = tk.Frame(self.root, bg=T["bg"])
+        bottom_wrap.pack(fill="x", side="bottom", padx=16, pady=(2, 10))
         self._bottom_wrap = bottom_wrap
+        self._bind_theme_bg(bottom_wrap, "bg")
 
-        preview_pill = tk.Frame(
-            bottom_wrap,
-            bg=THEME["well"],
-            highlightbackground=THEME["border_soft"],
-            highlightthickness=1,
-        )
-        preview_pill.pack(fill="x")
-        tk.Frame(preview_pill, bg=THEME["primary"], width=3).pack(side="left", fill="y")
-        lbl_preview = tk.Label(
-            preview_pill,
-            textvariable=self.var_live_preview,
-            bg=THEME["well"],
-            fg=THEME["text_secondary"],
-            font=self._font(8, bold=True),
-            anchor="w",
-            padx=11,
-            pady=8,
-            wraplength=440,
-            justify="left",
-        )
-        lbl_preview.pack(side="left", fill="x", expand=True)
-        self._wrap_labels.append((lbl_preview, 88))
-
-        util_row = tk.Frame(bottom_wrap, bg=THEME["bg"])
-        util_row.pack(fill="x", pady=(8, 0))
+        util_row = tk.Frame(bottom_wrap, bg=T["bg"])
+        util_row.pack(fill="x")
         self._util_row = util_row
-        # 底部更新按钮平时隐藏（设置页已有「检查更新」），仅检测到新版本时亮金弹出
-        self.btn_update = tk.Button(
+        self._bind_theme_bg(util_row, "bg")
+        # 底部更新按钮平时隐藏（设置页已有「检查更新」），仅检测到新版本时亮金胶囊弹出
+        self.btn_update = _PillButton(
             util_row,
             text="检查更新",
             command=self._on_click_update,
-            bg=THEME["bg"],
-            fg=THEME["text_secondary"],
-            activebackground=THEME["well"],
-            activeforeground=THEME["ink"],
-            relief="flat",
-            bd=0,
-            highlightthickness=0,
             font=self._font(8, bold=True),
-            padx=8,
-            pady=2,
-            cursor="hand2",
-        )
-        self.btn_update.bind(
-            "<Enter>",
-            lambda _e: self.btn_update.configure(
-                bg=THEME["warn_hover"] if self._update_highlighted else THEME["well"]
-            )
-            if str(self.btn_update.cget("state")) != "disabled"
-            else None,
-            add="+",
-        )
-        self.btn_update.bind(
-            "<Leave>",
-            lambda _e: self.btn_update.configure(
-                bg=THEME["warn_bg"] if self._update_highlighted else THEME["bg"]
-            ),
-            add="+",
+            outer_bg=T["bg"],
+            bg=T["bg"],
+            hover_bg=T["well"],
+            fg=T["text_secondary"],
+            disabled_bg=T["disabled_bg"],
+            disabled_fg=T["disabled_fg"],
+            radius=7,
+            padx=9,
+            pady=3,
+            height=24,
         )
 
-        btn_fb_link = tk.Button(
+        btn_fb_link = _PillButton(
             util_row,
             text="反馈",
             command=self._on_open_feedback,
-            bg=THEME["bg"],
-            fg=THEME["muted"],
-            activebackground=THEME["well"],
-            activeforeground=THEME["blue"],
-            relief="flat",
-            bd=0,
-            highlightthickness=0,
             font=self._font(8),
-            padx=6,
-            pady=2,
-            cursor="hand2",
+            outer_bg=T["bg"],
+            bg=T["bg"],
+            hover_bg=T["well"],
+            fg=T["muted"],
+            hover_fg=T["blue"],
+            disabled_bg=T["disabled_bg"],
+            disabled_fg=T["disabled_fg"],
+            radius=6,
+            padx=8,
+            pady=3,
+            height=24,
         )
         btn_fb_link.pack(side="right")
-        self._bind_hover(btn_fb_link, THEME["bg"], THEME["well"])
+        self._bind_theme_pill(
+            btn_fb_link,
+            outer_bg="bg",
+            bg="bg",
+            hover_bg="well",
+            fg="muted",
+            hover_fg="blue",
+        )
 
-        btn_legend = tk.Button(
+        btn_legend = _PillButton(
             util_row,
             text="上手指南",
             command=self._on_open_quickstart_legend,
-            bg=THEME["bg"],
-            fg=THEME["muted"],
-            activebackground=THEME["well"],
-            activeforeground=THEME["blue"],
-            relief="flat",
-            bd=0,
-            highlightthickness=0,
             font=self._font(8),
-            padx=6,
-            pady=2,
-            cursor="hand2",
+            outer_bg=T["bg"],
+            bg=T["bg"],
+            hover_bg=T["well"],
+            fg=T["muted"],
+            hover_fg=T["blue"],
+            disabled_bg=T["disabled_bg"],
+            disabled_fg=T["disabled_fg"],
+            radius=6,
+            padx=8,
+            pady=3,
+            height=24,
         )
-        btn_legend.pack(side="right", padx=(0, 6))
-        self._bind_hover(btn_legend, THEME["bg"], THEME["well"])
+        btn_legend.pack(side="right", padx=(0, 4))
+        self._bind_theme_pill(
+            btn_legend,
+            outer_bg="bg",
+            bg="bg",
+            hover_bg="well",
+            fg="muted",
+            hover_fg="blue",
+        )
 
         if self._preview_mode:
-            btn_demo = tk.Button(
+            btn_demo = _PillButton(
                 util_row,
                 text="切演示态",
                 command=self._on_cycle_preview_demo,
-                bg=THEME["gold_soft"],
-                fg=THEME["gold_fg"],
-                activebackground=THEME["gold"],
-                activeforeground=THEME["ink"],
-                relief="flat",
-                bd=0,
-                highlightbackground=THEME["border_soft"],
-                highlightthickness=1,
                 font=self._font(8, bold=True),
-                padx=8,
-                pady=1,
-                cursor="hand2",
+                outer_bg=T["bg"],
+                bg=T["gold_soft"],
+                hover_bg=T["gold"],
+                fg=T["gold_fg"],
+                hover_fg=T["warn_fg"],
+                border=T["border_soft"],
+                disabled_bg=T["disabled_bg"],
+                disabled_fg=T["disabled_fg"],
+                radius=6,
+                padx=9,
+                pady=2,
+                height=24,
             )
             btn_demo.pack(side="left")
-            self._bind_hover(btn_demo, THEME["gold_soft"], THEME["gold"])
             self._btn_preview_demo = btn_demo
+            self._bind_theme_pill(
+                btn_demo,
+                outer_bg="bg",
+                bg="gold_soft",
+                hover_bg="gold",
+                fg="gold_fg",
+                hover_fg="warn_fg",
+                border="border_soft",
+            )
 
-        # ── 3. 中间自适应内容区（大屏零滚动条，高 DPI 小屏自动显现亮色细滚动条） ──
-        scroll_wrap = tk.Frame(self.root, bg=THEME["bg"])
-        scroll_wrap.pack(fill="both", expand=True, pady=(14, 0))
+        # ── 3. 中间自适应内容区（大屏零滚动条，高 DPI 小屏自动显现细滚动条） ──
+        scroll_wrap = tk.Frame(self.root, bg=T["bg"])
+        scroll_wrap.pack(fill="both", expand=True, pady=(12, 0))
         self._scroll_wrap = scroll_wrap
+        self._bind_theme_bg(scroll_wrap, "bg")
         self._scroll_canvas = tk.Canvas(
             scroll_wrap,
-            bg=THEME["bg"],
+            bg=T["bg"],
             highlightthickness=0,
             bd=0,
         )
+        self._bind_theme_bg(self._scroll_canvas, "bg")
         self._scroll_bar = ttk.Scrollbar(
             scroll_wrap,
             orient="vertical",
@@ -2131,7 +4850,8 @@ class LQSNCoachDesktopApp:
         self._scroll_canvas.configure(yscrollcommand=self._scroll_bar.set)
         self._scroll_canvas.pack(side="left", fill="both", expand=True)
 
-        self._cards_host = tk.Frame(self._scroll_canvas, bg=THEME["bg"])
+        self._cards_host = tk.Frame(self._scroll_canvas, bg=T["bg"])
+        self._bind_theme_bg(self._cards_host, "bg")
         self._scroll_window_id = self._scroll_canvas.create_window(
             (0, 0),
             window=self._cards_host,
@@ -2144,8 +4864,10 @@ class LQSNCoachDesktopApp:
         self.root.bind_all("<Button-5>", self._on_mousewheel)
 
         # 搭建两个页签容器
-        tab_home = tk.Frame(self._cards_host, bg=THEME["bg"])
-        tab_settings = tk.Frame(self._cards_host, bg=THEME["bg"])
+        tab_home = tk.Frame(self._cards_host, bg=T["bg"])
+        tab_settings = tk.Frame(self._cards_host, bg=T["bg"])
+        self._bind_theme_bg(tab_home, "bg")
+        self._bind_theme_bg(tab_settings, "bg")
         self._tab_frames = {"home": tab_home, "settings": tab_settings}
 
         self._build_home_tab(tab_home)
@@ -2154,696 +4876,1134 @@ class LQSNCoachDesktopApp:
         self.root.after(40, self._sync_scroll_layout)
 
     def _build_home_tab(self, parent: tk.Frame) -> None:
-        # ── 卡片 1：连接状态 + 实时悬浮窗主控 ──
-        c1, _ = self._make_card(parent, title=None, pady_bottom=14)
+        T = self._t()
+        # ── 卡片 1：实时护航中控台（去低频目录按钮，现代滑动总开关 + 真圆角二段切换） ──
+        c1, _ = self._make_card(parent, title=None, pady_bottom=10)
 
-        conn_row = tk.Frame(c1, bg=THEME["surface"])
+        conn_row = tk.Frame(c1, bg=T["surface"])
         conn_row.pack(fill="x")
+        self._bind_theme_bg(conn_row, "surface")
         self._status_dot_lbl = tk.Label(
             conn_row,
             text="●",
-            bg=THEME["surface"],
-            fg=THEME["warn_dot"],
+            bg=T["surface"],
+            fg=T["warn_dot"],
             font=self._font(10),
         )
-        self._status_dot_lbl.pack(side="left", padx=(0, 8))
+        self._status_dot_lbl.pack(side="left", padx=(0, 6))
         lbl_status = tk.Label(
             conn_row,
             textvariable=self.var_status_badge,
-            bg=THEME["surface"],
-            fg=THEME["ink"],
+            bg=T["surface"],
+            fg=T["ink"],
             font=self._font(10, bold=True),
             anchor="w",
             justify="left",
         )
-        lbl_status.pack(side="left", fill="x", expand=True)
+        lbl_status.pack(side="left")
         lbl_status.bind("<Enter>", lambda _e, w=lbl_status: self._schedule_conn_tooltip(w))
         lbl_status.bind("<Leave>", self._cancel_conn_tooltip)
-        btn_dir_quick = tk.Button(
+        self._bind_theme_fg(lbl_status, "surface", "ink")
+
+        lbl_dir_short = tk.Label(
             conn_row,
-            text="切换目录",
+            textvariable=self.var_dir_short,
+            bg=T["surface"],
+            fg=T["muted"],
+            font=self._font(8),
+            anchor="w",
+            justify="left",
+        )
+        lbl_dir_short.pack(side="left", fill="x", expand=True, padx=(10, 6))
+        lbl_dir_short.bind("<Enter>", lambda _e, w=lbl_dir_short: self._schedule_conn_tooltip(w))
+        lbl_dir_short.bind("<Leave>", self._cancel_conn_tooltip)
+        self._bind_theme_fg(lbl_dir_short, "surface", "muted")
+
+        # 低频「选择目录」默认隐藏，仅在未绑定目录或读取异常时亮出引导
+        self._btn_dir_missing = _PillButton(
+            conn_row,
+            text="选择目录",
             command=self._on_choose_game_dir,
-            bg=THEME["secondary_btn"],
-            fg=THEME["ink"],
-            activebackground=THEME["secondary_btn_hover"],
-            activeforeground=THEME["ink"],
-            relief="flat",
-            bd=0,
-            highlightbackground=THEME["border_soft"],
-            highlightthickness=1,
             font=self._font(8, bold=True),
-            padx=11,
-            pady=4,
-            cursor="hand2",
-        )
-        btn_dir_quick.pack(side="right", padx=(8, 0))
-        self._bind_hover(btn_dir_quick, THEME["secondary_btn"], THEME["secondary_btn_hover"])
-
-        # 柔和分隔线
-        tk.Frame(c1, bg=THEME["divider"], height=1).pack(fill="x", pady=13)
-
-        # HUD 主开关 + 样式胶囊切换
-        hud_row = tk.Frame(c1, bg=THEME["surface"])
-        hud_row.pack(fill="x")
-
-        self.btn_toggle_hud = tk.Button(
-            hud_row,
-            text="● 悬浮窗已开启",
-            command=self._on_toggle_hud,
-            bg=THEME["hud_on_bg"],
-            fg="#FFFFFF",
-            activebackground=THEME["hud_on_hover"],
-            activeforeground="#FFFFFF",
-            relief="flat",
-            bd=0,
-            highlightthickness=0,
-            font=self._font(9, bold=True),
-            padx=14,
-            pady=8,
-            cursor="hand2",
-        )
-        self.btn_toggle_hud.pack(side="left", fill="x", expand=True, padx=(0, 12))
-        self.btn_toggle_hud.bind(
-            "<Enter>",
-            lambda _e: self._animate_widget_colors(
-                self.btn_toggle_hud,
-                bg_to=THEME["hud_on_hover"] if self.var_hud_enabled.get() else THEME["hud_off_hover"],
-                duration_ms=110,
-            ),
-            add="+",
-        )
-        self.btn_toggle_hud.bind(
-            "<Leave>",
-            lambda _e: self._animate_widget_colors(
-                self.btn_toggle_hud,
-                bg_to=THEME["hud_on_bg"] if self.var_hud_enabled.get() else THEME["hud_off_bg"],
-                duration_ms=130,
-            ),
-            add="+",
-        )
-        self.btn_toggle_hud.bind(
-            "<ButtonPress-1>",
-            lambda _e: (
-                self._cancel_anim(f"col:{id(self.btn_toggle_hud)}"),
-                self.btn_toggle_hud.configure(
-                    bg=_darken_hex(THEME["hud_on_hover"] if self.var_hud_enabled.get() else THEME["hud_off_hover"], 0.90)
-                ),
-            ),
-            add="+",
-        )
-
-        mode_track = tk.Frame(
-            hud_row,
-            bg=THEME["well"],
-            highlightbackground=THEME["border_soft"],
-            highlightthickness=1,
-            padx=3,
+            outer_bg=T["surface"],
+            bg=T["gold_soft"],
+            hover_bg=T["warn_hover_soft"],
+            fg=T["gold_fg"],
+            border=T["gold"],
+            disabled_bg=T["disabled_bg"],
+            disabled_fg=T["disabled_fg"],
+            radius=7,
+            padx=9,
             pady=3,
+            height=24,
+            icon="folder",
+            icon_size=11,
+            icon_color=T["gold_fg"],
         )
+        self._bind_theme_pill(
+            self._btn_dir_missing,
+            outer_bg="surface",
+            bg="gold_soft",
+            hover_bg="warn_hover_soft",
+            fg="gold_fg",
+            border="gold",
+            icon_color="gold_fg",
+        )
+
+        # 极淡分隔线
+        c1_div = tk.Frame(c1, bg=T["divider"], height=1)
+        c1_div.pack(fill="x", pady=10)
+        self._bind_theme_bg(c1_div, "divider")
+
+        # 左侧现代滑动总开关 + 状态标签；右侧真圆角显示模式分段器
+        hud_row = tk.Frame(c1, bg=T["surface"])
+        hud_row.pack(fill="x")
+        self._bind_theme_bg(hud_row, "surface")
+
+        hud_ctrl = tk.Frame(hud_row, bg=T["surface"], cursor="hand2")
+        hud_ctrl.pack(side="left")
+        self.btn_toggle_hud = hud_ctrl
+        self._bind_theme_bg(hud_ctrl, "surface")
+
+        sw = _ToggleSwitch(
+            hud_ctrl,
+            variable=self.var_hud_enabled,
+            command=self._on_toggle_hud,
+            width=42,
+            height=23,
+            outer_bg=T["surface"],
+            on_bg=T["hud_on_bg"],
+            off_bg=T["toggle_off_bg"],
+        )
+        sw.pack(side="left", padx=(0, 9))
+        self._hud_toggle_switch = sw
+        self._bind_theme_toggle(sw, "surface", "hud_on_bg", "toggle_off_bg")
+
+        lbl_hud_title = tk.Label(
+            hud_ctrl,
+            text="游戏内悬浮窗",
+            bg=T["surface"],
+            fg=T["ink"],
+            font=self._font(9, bold=True),
+            cursor="hand2",
+        )
+        lbl_hud_title.pack(side="left")
+        lbl_hud_title.bind("<Button-1>", lambda _e: self._on_toggle_hud())
+        self._bind_theme_fg(lbl_hud_title, "surface", "ink")
+
+        lbl_hud_state = tk.Label(
+            hud_ctrl,
+            text="已开启",
+            bg=T["surface"],
+            fg=T["ok_fg"],
+            font=self._font(8, bold=True),
+            cursor="hand2",
+        )
+        lbl_hud_state.pack(side="left", padx=(6, 0))
+        lbl_hud_state.bind("<Button-1>", lambda _e: self._on_toggle_hud())
+        self._hud_state_lbl = lbl_hud_state
+
+        mode_track = tk.Frame(hud_row, bg=T["surface"])
         mode_track.pack(side="right")
-        for val, lbl in (("diegetic", "贴身角标"), ("compact", "紧凑浮窗")):
-            mb = tk.Button(
-                mode_track,
+        _attach_rounded_bg(
+            mode_track,
+            radius=8,
+            fill=T["well"],
+            outline=T["border_soft"],
+            outline_w=1,
+            outer_bg=T["surface"],
+        )
+        self._bind_theme_rounded(
+            mode_track,
+            fill="well",
+            outline="border_soft",
+            outer_bg="surface",
+        )
+        mode_inner = tk.Frame(mode_track, bg=T["well"])
+        mode_inner.pack(padx=3, pady=3)
+        self._bind_theme_bg(mode_inner, "well")
+        for idx, (val, lbl) in enumerate((("diegetic", "贴身角标"), ("compact", "紧凑浮窗"))):
+            mb = _PillButton(
+                mode_inner,
                 text=lbl,
                 command=lambda v=val: self._select_diegetic_mode(v),
-                bg=THEME["well"],
-                fg=THEME["text_secondary"],
-                relief="flat",
-                bd=0,
-                highlightthickness=0,
-                font=self._font(9),
-                padx=11,
-                pady=5,
-                cursor="hand2",
+                font=self._font(8),
+                outer_bg=T["well"],
+                bg=T["well"],
+                hover_bg=T["well_hover"],
+                fg=T["text_secondary"],
+                hover_fg=T["ink"],
+                disabled_bg=T["disabled_bg"],
+                disabled_fg=T["disabled_fg"],
+                radius=6,
+                padx=10,
+                pady=3,
+                height=26,
             )
-            mb.pack(side="left")
+            mb.pack(side="left", padx=(0, 2) if idx == 0 else (0, 0))
             self._mode_buttons[val] = mb
-            self._bind_segment_button_feel(mb, lambda v=val: self.var_diegetic_mode.get() == v)
 
-        # ── 卡片 2：育成策略与偏科（实时热生效，平时留白） ──
+        # ── 卡片 2：育成策略（偏科一键战术胶囊 + 选技二段器 + 自绘流派下拉） ──
         c2, c2_hdr = self._make_card(
             parent,
             title="育成策略",
             right_text="",
-            right_fg=THEME["ok_fg"],
-            pady_bottom=14,
-            accent_color=THEME["blue"],
+            right_fg_key="ok_fg",
+            pady_bottom=10,
+            accent_key="blue",
         )
         if c2_hdr is not None:
             for ch in c2_hdr.winfo_children():
                 if isinstance(ch, tk.Label) and str(ch.cget("anchor")) == "e":
                     self._strategy_status_lbl = ch
                     break
-            btn_mods_badge = tk.Button(
+            btn_mods_badge = _PillButton(
                 c2_hdr,
                 text="",
                 command=lambda: self._switch_tab("settings"),
-                bg=THEME["surface"],
-                fg=THEME["muted"],
-                activebackground=THEME["well"],
-                activeforeground=THEME["blue"],
-                relief="flat",
-                bd=0,
-                highlightthickness=0,
                 font=self._font(8),
-                padx=6,
-                pady=1,
-                cursor="hand2",
+                outer_bg=T["surface"],
+                bg=T["surface"],
+                hover_bg=T["well"],
+                fg=T["muted"],
+                hover_fg=T["blue"],
+                disabled_bg=T["disabled_bg"],
+                disabled_fg=T["disabled_fg"],
+                radius=6,
+                padx=7,
+                pady=2,
+                height=22,
             )
-            self._bind_hover(btn_mods_badge, THEME["surface"], THEME["well"])
             self._btn_mods_badge = btn_mods_badge
+            self._bind_theme_pill(
+                btn_mods_badge,
+                outer_bg="surface",
+                bg="surface",
+                hover_bg="well",
+                fg="muted",
+                hover_fg="blue",
+            )
 
-        row_strat = tk.Frame(c2, bg=THEME["surface"])
-        row_strat.pack(fill="x", pady=(0, 12))
-        tk.Label(
+        # 2-1. 高频「偏科引导」：7 颗一键战术胶囊 + 右上原地展开 1.15×/1.30× 倍率二段器
+        row_focus_hdr = tk.Frame(c2, bg=T["surface"], height=24)
+        row_focus_hdr.pack(fill="x", pady=(0, 6))
+        row_focus_hdr.pack_propagate(False)
+        self._bind_theme_bg(row_focus_hdr, "surface")
+        lbl_focus_title = tk.Label(
+            row_focus_hdr,
+            text="偏科引导",
+            bg=T["surface"],
+            fg=T["text_secondary"],
+            font=self._font(9, bold=True),
+            anchor="w",
+        )
+        lbl_focus_title.pack(side="left")
+        self._bind_theme_fg(lbl_focus_title, "surface", "text_secondary")
+
+        bonus_track = tk.Frame(row_focus_hdr, bg=T["surface"])
+        _attach_rounded_bg(
+            bonus_track,
+            radius=7,
+            fill=T["well"],
+            outline=T["border_soft"],
+            outline_w=1,
+            outer_bg=T["surface"],
+        )
+        self._bind_theme_rounded(
+            bonus_track,
+            fill="well",
+            outline="border_soft",
+            outer_bg="surface",
+        )
+        bonus_inner = tk.Frame(bonus_track, bg=T["well"])
+        bonus_inner.pack(padx=2, pady=2)
+        self._bind_theme_bg(bonus_inner, "well")
+        for idx, (_bv, full_lbl) in enumerate(FOCUS_BONUS_OPTIONS):
+            short_lbl = FOCUS_BONUS_SHORT_LABELS.get(full_lbl, full_lbl)
+            bb = _PillButton(
+                bonus_inner,
+                text=short_lbl,
+                command=lambda fl=full_lbl: self._select_focus_bonus(fl),
+                font=self._font(8),
+                outer_bg=T["well"],
+                bg=T["well"],
+                hover_bg=T["well_hover"],
+                fg=T["text_secondary"],
+                hover_fg=T["ink"],
+                disabled_bg=T["disabled_bg"],
+                disabled_fg=T["disabled_fg"],
+                radius=5,
+                padx=8,
+                pady=1,
+                height=20,
+            )
+            bb.pack(side="left", padx=(0, 2) if idx == 0 else (0, 0))
+            self._guard_combobox_wheel(bb)
+            self._focus_bonus_buttons[full_lbl] = bb
+        self._focus_bonus_track = bonus_track
+        self.cb_focus_bonus = bonus_track
+
+        focus_grid = tk.Frame(c2, bg=T["surface"])
+        focus_grid.pack(fill="x", pady=(0, 11))
+        self._bind_theme_bg(focus_grid, "surface")
+        self._row_focus = focus_grid
+        self.cb_focus_stat = focus_grid
+        for idx, (_sid, full_lbl) in enumerate(FOCUS_STAT_OPTIONS):
+            weight = 13 if idx == 0 else 10
+            focus_grid.columnconfigure(idx, weight=weight, uniform="focuschip")
+            chip_txt = FOCUS_STAT_CHIP_LABELS.get(full_lbl, full_lbl)
+            chip = _PillButton(
+                focus_grid,
+                text=chip_txt,
+                command=lambda fl=full_lbl: self._select_focus_stat(fl),
+                font=self._font(8),
+                outer_bg=T["surface"],
+                bg=T["chip_bg"],
+                hover_bg=T["chip_hover"],
+                fg=T["text_secondary"],
+                hover_fg=T["ink"],
+                border=T["chip_border"],
+                hover_border=T["chip_hover_border"],
+                disabled_bg=T["disabled_bg"],
+                disabled_fg=T["disabled_fg"],
+                radius=7,
+                padx=4,
+                pady=4,
+                height=28,
+            )
+            chip.grid(row=0, column=idx, sticky="ew", padx=(0, 4 if idx < len(FOCUS_STAT_OPTIONS) - 1 else 0))
+            self._guard_combobox_wheel(chip)
+            self._focus_chip_buttons[full_lbl] = chip
+
+        # 2-2. 选技模式两段胶囊（矢量小图标，告别模糊 Emoji）
+        row_skill_mode = tk.Frame(c2, bg=T["surface"])
+        row_skill_mode.pack(fill="x", pady=(0, 10))
+        self._bind_theme_bg(row_skill_mode, "surface")
+        lbl_skill_mode = tk.Label(
+            row_skill_mode,
+            text="选技模式",
+            bg=T["surface"],
+            fg=T["text_secondary"],
+            font=self._font(9, bold=True),
+            width=8,
+            anchor="w",
+        )
+        lbl_skill_mode.pack(side="left")
+        self._bind_theme_fg(lbl_skill_mode, "surface", "text_secondary")
+        sm_track = tk.Frame(row_skill_mode, bg=T["surface"])
+        sm_track.pack(side="left")
+        _attach_rounded_bg(
+            sm_track,
+            radius=8,
+            fill=T["well"],
+            outline=T["border_soft"],
+            outline_w=1,
+            outer_bg=T["surface"],
+        )
+        self._bind_theme_rounded(
+            sm_track,
+            fill="well",
+            outline="border_soft",
+            outer_bg="surface",
+        )
+        sm_inner = tk.Frame(sm_track, bg=T["well"])
+        sm_inner.pack(padx=3, pady=3)
+        self._bind_theme_bg(sm_inner, "well")
+        for idx, (val, lbl, ic) in enumerate((("score", "评分优先", "trophy"), ("combat", "实战优先", "bolt"))):
+            smb = _PillButton(
+                sm_inner,
+                text=lbl,
+                command=lambda v=val: self._select_skill_mode(v),
+                font=self._font(8),
+                outer_bg=T["well"],
+                bg=T["well"],
+                hover_bg=T["well_hover"],
+                fg=T["text_secondary"],
+                hover_fg=T["ink"],
+                disabled_bg=T["disabled_bg"],
+                disabled_fg=T["disabled_fg"],
+                radius=6,
+                padx=12,
+                pady=3,
+                height=26,
+                icon=ic,
+                icon_size=12,
+                icon_color=T["muted"],
+            )
+            smb.pack(side="left", padx=(0, 2) if idx == 0 else (0, 0))
+            self._skill_mode_buttons[val] = smb
+
+        # 2-3. 育成流派：自绘真圆角现代下拉框（零原生灰框）
+        row_strat = tk.Frame(c2, bg=T["surface"])
+        row_strat.pack(fill="x")
+        self._row_strat = row_strat
+        self._bind_theme_bg(row_strat, "surface")
+        lbl_strat = tk.Label(
             row_strat,
             text="育成流派",
-            bg=THEME["surface"],
-            fg=THEME["text_secondary"],
+            bg=T["surface"],
+            fg=T["text_secondary"],
             font=self._font(9, bold=True),
-            width=9,
+            width=8,
             anchor="w",
-        ).pack(side="left")
-        cb_strat = ttk.Combobox(
+        )
+        lbl_strat.pack(side="left")
+        self._bind_theme_fg(lbl_strat, "surface", "text_secondary")
+        cb_strat = _CustomDropdown(
             row_strat,
-            textvariable=self.var_strategy,
+            variable=self.var_strategy,
             values=[lbl for _, lbl in STRATEGY_OPTIONS],
-            state="readonly",
-            style="Anime.TCombobox",
+            on_select=self._on_strategy_changed,
+            font=self._font(9),
+            outer_bg=T["surface"],
+            root_win=self.root,
+            theme=self._theme,
         )
         cb_strat.pack(side="left", fill="x", expand=True)
-        cb_strat.bind("<<ComboboxSelected>>", self._on_strategy_changed)
         self._guard_combobox_wheel(cb_strat)
         self.cb_strategy = cb_strat
 
-        # 非训练流实验性提示条（选中商店流 / 扭蛋流 / 小游戏流时原地展开，不弹阻塞窗）
-        self._strategy_warn_frame = tk.Frame(
-            c2,
-            bg=THEME["gold_soft"],
-            highlightbackground=THEME["gold"],
-            highlightthickness=1,
-            padx=10,
-            pady=8,
-        )
-        self._lbl_strategy_warn = tk.Label(
+        # 非训练流实验性提示条（选中商店流 / 扭蛋流 / 小游戏流时原地展开真圆角暖金卡）
+        self._strategy_warn_frame = tk.Frame(c2, bg=T["surface"])
+        _attach_rounded_bg(
             self._strategy_warn_frame,
+            radius=9,
+            fill=T["gold_soft"],
+            outline=T["gold"],
+            outline_w=1,
+            outer_bg=T["surface"],
+        )
+        self._bind_theme_rounded(
+            self._strategy_warn_frame,
+            fill="gold_soft",
+            outline="gold",
+            outer_bg="surface",
+        )
+        warn_inner = tk.Frame(self._strategy_warn_frame, bg=T["gold_soft"])
+        warn_inner.pack(fill="x", padx=11, pady=9)
+        self._bind_theme_bg(warn_inner, "gold_soft")
+        self._lbl_strategy_warn = tk.Label(
+            warn_inner,
             text="",
-            bg=THEME["gold_soft"],
-            fg=THEME["gold_fg"],
+            bg=T["gold_soft"],
+            fg=T["gold_fg"],
             font=self._font(8),
             justify="left",
             anchor="w",
-            wraplength=390,
+            wraplength=360,
         )
         self._lbl_strategy_warn.pack(fill="x")
-        warn_btn_row = tk.Frame(self._strategy_warn_frame, bg=THEME["gold_soft"])
-        warn_btn_row.pack(fill="x", pady=(6, 0))
-        btn_strat_fb = tk.Button(
+        self._wrap_labels.append((self._lbl_strategy_warn, 96))
+        self._bind_theme_fg(self._lbl_strategy_warn, "gold_soft", "gold_fg")
+        warn_btn_row = tk.Frame(warn_inner, bg=T["gold_soft"])
+        warn_btn_row.pack(fill="x", pady=(7, 0))
+        self._bind_theme_bg(warn_btn_row, "gold_soft")
+        btn_strat_fb = _PillButton(
             warn_btn_row,
             text="提建议 / 反馈实测",
             command=self._on_open_strategy_feedback,
-            bg=THEME["surface"],
-            fg=THEME["blue_deep"],
-            activebackground=THEME["feedback_hover"],
-            activeforeground=THEME["blue_deep"],
-            relief="flat",
-            bd=0,
-            highlightbackground=THEME["border_soft"],
-            highlightthickness=1,
             font=self._font(8, bold=True),
+            outer_bg=T["gold_soft"],
+            bg=T["surface"],
+            hover_bg=T["feedback_bg"],
+            fg=T["feedback_fg"],
+            border=T["border_soft"],
+            disabled_bg=T["disabled_bg"],
+            disabled_fg=T["disabled_fg"],
+            radius=6,
             padx=9,
             pady=3,
-            cursor="hand2",
+            height=24,
         )
         btn_strat_fb.pack(side="left")
-        self._bind_hover(btn_strat_fb, THEME["surface"], THEME["feedback_bg"])
-        btn_strat_reset = tk.Button(
+        self._bind_theme_pill(
+            btn_strat_fb,
+            outer_bg="gold_soft",
+            bg="surface",
+            hover_bg="feedback_bg",
+            fg="feedback_fg",
+            border="border_soft",
+        )
+        btn_strat_reset = _PillButton(
             warn_btn_row,
             text="↩ 切回训练流",
             command=self._on_reset_to_training_flow,
-            bg=THEME["gold_soft"],
-            fg=THEME["gold_fg"],
-            activebackground=THEME["warn_bg"],
-            activeforeground=THEME["ink"],
-            relief="flat",
-            bd=0,
-            highlightbackground=THEME["gold"],
-            highlightthickness=1,
             font=self._font(8),
+            outer_bg=T["gold_soft"],
+            bg=T["gold_soft"],
+            hover_bg=T["warn_hover_soft"],
+            fg=T["gold_fg"],
+            border=T["gold"],
+            disabled_bg=T["disabled_bg"],
+            disabled_fg=T["disabled_fg"],
+            radius=6,
             padx=9,
             pady=3,
-            cursor="hand2",
+            height=24,
         )
         btn_strat_reset.pack(side="left", padx=(8, 0))
-        self._bind_hover(btn_strat_reset, THEME["gold_soft"], "#FFEBB8")
-
-        row_focus = tk.Frame(c2, bg=THEME["surface"])
-        row_focus.pack(fill="x", pady=(0, 12))
-        self._row_focus = row_focus
+        self._bind_theme_pill(
+            btn_strat_reset,
+            outer_bg="gold_soft",
+            bg="gold_soft",
+            hover_bg="warn_hover_soft",
+            fg="gold_fg",
+            border="gold",
+        )
         self._refresh_strategy_warning()
-        tk.Label(
-            row_focus,
-            text="偏科引导",
-            bg=THEME["surface"],
-            fg=THEME["text_secondary"],
-            font=self._font(9, bold=True),
-            width=9,
-            anchor="w",
-        ).pack(side="left")
-        cb_fstat = ttk.Combobox(
-            row_focus,
-            textvariable=self.var_focus_stat,
-            values=[lbl for _, lbl in FOCUS_STAT_OPTIONS],
-            state="readonly",
-            width=16,
-            style="Anime.TCombobox",
-        )
-        cb_fstat.pack(side="left", fill="x", expand=True)
-        cb_fstat.bind("<<ComboboxSelected>>", self._on_focus_changed)
-        self._guard_combobox_wheel(cb_fstat)
-        self.cb_focus_stat = cb_fstat
 
-        cb_fbonus = ttk.Combobox(
-            row_focus,
-            textvariable=self.var_focus_bonus,
-            values=[lbl for _, lbl in FOCUS_BONUS_OPTIONS],
-            state="readonly",
-            width=11,
-            style="Anime.TCombobox",
-        )
-        cb_fbonus.bind("<<ComboboxSelected>>", self._on_focus_changed)
-        self._guard_combobox_wheel(cb_fbonus)
-        self.cb_focus_bonus = cb_fbonus
-
-        # 选技模式两段胶囊切换（评分优先 / 实战优先，实时落盘并热刷新 HUD）
-        row_skill_mode = tk.Frame(c2, bg=THEME["surface"])
-        row_skill_mode.pack(fill="x")
-        tk.Label(
-            row_skill_mode,
-            text="选技模式",
-            bg=THEME["surface"],
-            fg=THEME["text_secondary"],
-            font=self._font(9, bold=True),
-            width=9,
-            anchor="w",
-        ).pack(side="left")
-        sm_track = tk.Frame(
-            row_skill_mode,
-            bg=THEME["well"],
-            highlightbackground=THEME["border_soft"],
-            highlightthickness=1,
-            padx=3,
-            pady=3,
-        )
-        sm_track.pack(side="left")
-        for val, lbl in (("score", "🏆 评分优先"), ("combat", "⚔️ 实战优先")):
-            smb = tk.Button(
-                sm_track,
-                text=lbl,
-                command=lambda v=val: self._select_skill_mode(v),
-                bg=THEME["well"],
-                fg=THEME["text_secondary"],
-                relief="flat",
-                bd=0,
-                highlightthickness=0,
-                font=self._font(9),
-                padx=12,
-                pady=4,
-                cursor="hand2",
-            )
-            smb.pack(side="left")
-            self._skill_mode_buttons[val] = smb
-            self._bind_segment_button_feel(smb, lambda v=val: self.var_skill_mode.get() == v)
-
-        # ── 卡片 3：战绩与配装 ──
-        c3, _ = self._make_card(
+        # ── 卡片 3：战绩与配装（作战室日常进度仪表条 + 宽敞双跟拍键 + 轻扫描入口） ──
+        c3, c3_hdr = self._make_card(
             parent,
             title="战绩与配装",
-            right_var=self.var_scan_status,
-            right_fg=THEME["blue"],
-            pady_bottom=6,
-            accent_color=THEME["primary"],
+            pady_bottom=4,
+            accent_key="primary",
         )
-        tool_row = tk.Frame(c3, bg=THEME["surface"])
-        tool_row.pack(fill="x")
-        btn_dash = tk.Button(
-            tool_row,
+        if c3_hdr is not None:
+            self.btn_scan_runs = _PillButton(
+                c3_hdr,
+                text="扫描战绩",
+                command=self._on_scan_runs,
+                font=self._font(8, bold=True),
+                outer_bg=T["surface"],
+                bg=T["chip_bg"],
+                hover_bg=T["chip_hover"],
+                fg=T["text_secondary"],
+                hover_fg=T["blue"],
+                border=T["chip_border"],
+                hover_border=T["chip_hover_border"],
+                disabled_bg=T["disabled_bg"],
+                disabled_fg=T["disabled_fg"],
+                radius=6,
+                padx=8,
+                pady=2,
+                height=23,
+                icon="refresh",
+                icon_size=12,
+                icon_color=T["muted"],
+            )
+            self.btn_scan_runs.pack(side="right")
+            self._bind_theme_pill(
+                self.btn_scan_runs,
+                outer_bg="surface",
+                bg="chip_bg",
+                hover_bg="chip_hover",
+                fg="text_secondary",
+                hover_fg="blue",
+                border="chip_border",
+                hover_border="chip_hover_border",
+                icon_color="muted",
+            )
+            lbl_scan_status = tk.Label(
+                c3_hdr,
+                textvariable=self.var_scan_status,
+                bg=T["surface"],
+                fg=T["blue"],
+                font=self._font(8, bold=True),
+                anchor="e",
+            )
+            lbl_scan_status.pack(side="right", padx=(0, 8))
+            self._bind_theme_fg(lbl_scan_status, "surface", "blue")
+
+        # 作战室主入口条（真圆角内嵌柔底，左侧同源微型进度胶囊，右侧炽橙真圆角主 CTA）
+        hero_bar = tk.Frame(c3, bg=T["surface"])
+        hero_bar.pack(fill="x")
+        _attach_rounded_bg(
+            hero_bar,
+            radius=10,
+            fill=T["hero_well"],
+            outline=T["border_soft"],
+            outline_w=1,
+            outer_bg=T["surface"],
+        )
+        self._bind_theme_rounded(
+            hero_bar,
+            fill="hero_well",
+            outline="border_soft",
+            outer_bg="surface",
+        )
+        hero_inner = tk.Frame(hero_bar, bg=T["hero_well"])
+        hero_inner.pack(fill="x", padx=12, pady=10)
+        self._bind_theme_bg(hero_inner, "hero_well")
+
+        hero_txt = tk.Frame(hero_inner, bg=T["hero_well"])
+        hero_txt.pack(side="left", fill="x", expand=True, padx=(0, 10))
+        self._bind_theme_bg(hero_txt, "hero_well")
+
+        # 实机每日备忘微型进度胶囊行（模拟战 + 竞技场，打满自动切薄荷绿 ✓，未满中性胶囊）
+        pills_row = tk.Frame(hero_txt, bg=T["hero_well"])
+        pills_row.pack(fill="x")
+        self._daily_pills_row = pills_row
+        self._bind_theme_bg(pills_row, "hero_well")
+
+        hm_pill = tk.Frame(pills_row, bg=T["hero_well"])
+        hm_pill.pack(side="left", padx=(0, 6))
+        _attach_rounded_bg(
+            hm_pill,
+            radius=7,
+            fill=T["pill_neutral_bg"],
+            outline=T["pill_neutral_border"],
+            outline_w=1,
+            outer_bg=T["hero_well"],
+        )
+        hm_lbl = tk.Label(
+            hm_pill,
+            text="模拟战 0/3",
+            bg=T["pill_neutral_bg"],
+            fg=T["pill_neutral_fg"],
+            font=self._font(8, bold=True),
+            padx=6,
+            pady=1,
+        )
+        hm_lbl.pack(padx=2, pady=2)
+        self._daily_hm_pill = hm_pill
+        self._daily_hm_lbl = hm_lbl
+
+        ar_pill = tk.Frame(pills_row, bg=T["hero_well"])
+        ar_pill.pack(side="left")
+        _attach_rounded_bg(
+            ar_pill,
+            radius=7,
+            fill=T["pill_neutral_bg"],
+            outline=T["pill_neutral_border"],
+            outline_w=1,
+            outer_bg=T["hero_well"],
+        )
+        ar_lbl = tk.Label(
+            ar_pill,
+            text="竞技场 0/5",
+            bg=T["pill_neutral_bg"],
+            fg=T["pill_neutral_fg"],
+            font=self._font(8, bold=True),
+            padx=6,
+            pady=1,
+        )
+        ar_lbl.pack(padx=2, pady=2)
+        self._daily_ar_pill = ar_pill
+        self._daily_ar_lbl = ar_lbl
+
+        # 冷启动未绑目录回退标题（与 pills_row 互斥显示）
+        fallback_lbl = tk.Label(
+            hero_txt,
+            textvariable=self.var_dash_summary_title,
+            bg=T["hero_well"],
+            fg=T["ink"],
+            font=self._font(9, bold=True),
+            anchor="w",
+        )
+        self._daily_fallback_lbl = fallback_lbl
+        self._bind_theme_fg(fallback_lbl, "hero_well", "ink")
+
+        lbl_dash_sub = tk.Label(
+            hero_txt,
+            textvariable=self.var_dash_summary_sub,
+            bg=T["hero_well"],
+            fg=T["muted"],
+            font=self._font(8),
+            anchor="w",
+        )
+        lbl_dash_sub.pack(fill="x", pady=(4, 0))
+        self._bind_theme_fg(lbl_dash_sub, "hero_well", "muted")
+
+        btn_dash = _PillButton(
+            hero_inner,
             text="打开作战室",
             command=self._on_open_dashboard,
-            bg=THEME["primary"],
+            font=self._font(9, bold=True),
+            outer_bg=T["hero_well"],
+            bg=T["primary"],
+            hover_bg=T["primary_hover"],
             fg="#FFFFFF",
-            activebackground=THEME["primary_hover"],
-            activeforeground="#FFFFFF",
-            relief="flat",
-            bd=0,
-            highlightthickness=0,
-            font=self._font(9, bold=True),
-            padx=16,
-            pady=9,
-            cursor="hand2",
+            hover_fg="#FFFFFF",
+            disabled_bg=T["disabled_bg"],
+            disabled_fg=T["disabled_fg"],
+            radius=9,
+            padx=14,
+            pady=7,
+            height=36,
+            icon="arrow_ur",
+            icon_side="right",
+            icon_size=12,
+            icon_color="#FFFFFF",
         )
-        btn_dash.pack(side="left", fill="x", expand=True, padx=(0, 10))
-        self._bind_hover(btn_dash, THEME["primary"], THEME["primary_hover"])
+        btn_dash.pack(side="right")
         self.btn_open_dashboard = btn_dash
-
-        self.btn_scan_runs = tk.Button(
-            tool_row,
-            text="扫描战绩",
-            command=self._on_scan_runs,
-            bg=THEME["secondary_btn"],
-            fg=THEME["ink"],
-            activebackground=THEME["secondary_btn_hover"],
-            activeforeground=THEME["ink"],
-            relief="flat",
-            bd=0,
-            highlightbackground=THEME["border_soft"],
-            highlightthickness=1,
-            font=self._font(9, bold=True),
-            padx=16,
-            pady=8,
-            cursor="hand2",
+        self._bind_theme_pill(
+            btn_dash,
+            outer_bg="hero_well",
+            bg="primary",
+            hover_bg="primary_hover",
+            fg="#FFFFFF",
+            hover_fg="#FFFFFF",
+            icon_color="#FFFFFF",
         )
-        self.btn_scan_runs.pack(side="right")
-        self._bind_hover(self.btn_scan_runs, THEME["secondary_btn"], THEME["secondary_btn_hover"])
 
-        scan_row = tk.Frame(c3, bg=THEME["surface"])
-        scan_row.pack(fill="x", pady=(10, 0))
-        self.btn_note_live_scan = tk.Button(
-            scan_row,
-            text="📷 跟拍笔记",
+        # 下方宽敞 2 等分跟拍工具键（清晰矢量相机图标，运行中直接亮起炽橙实时计数态）
+        tool_grid = tk.Frame(c3, bg=T["surface"])
+        tool_grid.pack(fill="x", pady=(10, 0))
+        tool_grid.columnconfigure(0, weight=1, uniform="c3tool")
+        tool_grid.columnconfigure(1, weight=1, uniform="c3tool")
+        self._bind_theme_bg(tool_grid, "surface")
+
+        self.btn_note_live_scan = _PillButton(
+            tool_grid,
+            text="跟拍笔记",
             command=self._on_toggle_note_live_scan,
-            bg=THEME["secondary_btn"],
-            fg=THEME["ink"],
-            activebackground=THEME["secondary_btn_hover"],
-            activeforeground=THEME["ink"],
-            relief="flat",
-            bd=0,
-            highlightbackground=THEME["border_soft"],
-            highlightthickness=1,
             font=self._font(9, bold=True),
-            padx=12,
-            pady=7,
-            cursor="hand2",
+            outer_bg=T["surface"],
+            bg=T["secondary_btn"],
+            hover_bg=T["secondary_btn_hover"],
+            fg=T["ink"],
+            border=T["border_soft"],
+            hover_border=T["chip_hover_border"],
+            disabled_bg=T["disabled_bg"],
+            disabled_fg=T["disabled_fg"],
+            radius=8,
+            padx=10,
+            pady=6,
+            height=34,
+            icon="camera",
+            icon_size=13,
+            icon_color=T["blue"],
         )
-        self.btn_note_live_scan.pack(side="left", fill="x", expand=True, padx=(0, 10))
-        self._bind_hover(self.btn_note_live_scan, THEME["secondary_btn"], THEME["secondary_btn_hover"])
+        self.btn_note_live_scan.grid(row=0, column=0, sticky="ew", padx=(0, 8))
 
-        self.btn_equip_live_scan = tk.Button(
-            scan_row,
-            text="📷 跟拍器材",
+        self.btn_equip_live_scan = _PillButton(
+            tool_grid,
+            text="跟拍器材",
             command=self._on_toggle_equip_live_scan,
-            bg=THEME["secondary_btn"],
-            fg=THEME["ink"],
-            activebackground=THEME["secondary_btn_hover"],
-            activeforeground=THEME["ink"],
-            relief="flat",
-            bd=0,
-            highlightbackground=THEME["border_soft"],
-            highlightthickness=1,
             font=self._font(9, bold=True),
-            padx=12,
-            pady=7,
+            outer_bg=T["surface"],
+            bg=T["secondary_btn"],
+            hover_bg=T["secondary_btn_hover"],
+            fg=T["ink"],
+            border=T["border_soft"],
+            hover_border=T["chip_hover_border"],
+            disabled_bg=T["disabled_bg"],
+            disabled_fg=T["disabled_fg"],
+            radius=8,
+            padx=10,
+            pady=6,
+            height=34,
+            icon="camera",
+            icon_size=13,
+            icon_color=T["blue"],
+        )
+        self.btn_equip_live_scan.grid(row=0, column=1, sticky="ew")
+
+    def _make_toggle_row(
+        self,
+        parent: tk.Frame,
+        label: str,
+        variable: tk.BooleanVar,
+        command,
+        key: str,
+        pady_bottom: int = 8,
+    ) -> tk.Frame:
+        """创建「左侧清晰标签 + 右侧现代滑动开关」整行可点击偏好条。"""
+        T = self._t()
+        row = tk.Frame(parent, bg=T["surface"], cursor="hand2")
+        row.pack(fill="x", pady=(0, pady_bottom))
+        self._bind_theme_bg(row, "surface")
+
+        lbl = tk.Label(
+            row,
+            text=label,
+            bg=T["surface"],
+            fg=T["ink"],
+            font=self._font(9),
+            anchor="w",
             cursor="hand2",
         )
-        self.btn_equip_live_scan.pack(side="right", fill="x", expand=True)
-        self._bind_hover(self.btn_equip_live_scan, THEME["secondary_btn"], THEME["secondary_btn_hover"])
+        lbl.pack(side="left", fill="x", expand=True)
+        self._bind_theme_fg(lbl, "surface", "ink")
+
+        def _on_flip() -> None:
+            variable.set(not bool(variable.get()))
+            if callable(command):
+                command()
+
+        sw = _ToggleSwitch(
+            row,
+            variable=variable,
+            command=_on_flip,
+            width=38,
+            height=21,
+            outer_bg=T["surface"],
+            on_bg=T["blue"],
+            off_bg=T["toggle_off_bg"],
+        )
+        sw.pack(side="right")
+        lbl.bind("<Button-1>", lambda _e: sw.toggle())
+        row.bind("<Button-1>", lambda _e: sw.toggle())
+        self._settings_toggles[key] = sw
+        self._bind_theme_toggle(sw, "surface", "blue", "toggle_off_bg")
+        return row
 
     def _build_settings_tab(self, parent: tk.Frame) -> None:
-        # ── 卡片 1：HUD 推荐模块 ──
+        T = self._t()
+        # ── 卡片 1：HUD 推荐模块（7 颗真圆角状态胶囊，点整块直切） ──
         s1, s1_hdr = self._make_card(
             parent,
             title="HUD 推荐模块",
-            pady_bottom=14,
-            accent_color=THEME["blue"],
+            pady_bottom=10,
+            accent_key="blue",
         )
         if s1_hdr is not None:
-            btn_all_on = tk.Button(
+            btn_all_on = _PillButton(
                 s1_hdr,
                 text="恢复全开",
                 command=self._on_enable_all_recs,
-                bg=THEME["surface"],
-                fg=THEME["blue"],
-                activebackground=THEME["well"],
-                activeforeground=THEME["blue_deep"],
-                relief="flat",
-                bd=0,
-                highlightthickness=0,
                 font=self._font(8, bold=True),
-                padx=6,
-                pady=1,
-                cursor="hand2",
+                outer_bg=T["surface"],
+                bg=T["surface"],
+                hover_bg=T["well"],
+                fg=T["blue"],
+                hover_fg=T["blue_deep"],
+                disabled_bg=T["disabled_bg"],
+                disabled_fg=T["disabled_fg"],
+                radius=6,
+                padx=7,
+                pady=2,
+                height=22,
             )
-            self._bind_hover(btn_all_on, THEME["surface"], THEME["well"])
             self._btn_recs_all_on = btn_all_on
+            self._bind_theme_pill(
+                btn_all_on,
+                outer_bg="surface",
+                bg="surface",
+                hover_bg="well",
+                fg="blue",
+                hover_fg="blue_deep",
+            )
 
-        chk_grid = tk.Frame(s1, bg=THEME["surface"])
+        chk_grid = tk.Frame(s1, bg=T["surface"])
         chk_grid.pack(fill="x")
-        chk_grid.columnconfigure(0, weight=1)
-        chk_grid.columnconfigure(1, weight=1)
+        chk_grid.columnconfigure(0, weight=1, uniform="recchip")
+        chk_grid.columnconfigure(1, weight=1, uniform="recchip")
+        self._bind_theme_bg(chk_grid, "surface")
         for idx, (key, label, _desc, _aliases) in enumerate(lc.HUD_RECOMMENDATION_SPECS):
             r, c = divmod(idx, 2)
-            cb = tk.Checkbutton(
+            chip = _PillButton(
                 chk_grid,
-                text=f" {label}",
-                variable=self.var_recs[key],
-                command=self._on_recs_changed,
-                bg=THEME["surface"],
-                fg=THEME["ink"],
-                selectcolor=THEME["well"],
-                activebackground=THEME["surface_hover"],
-                activeforeground=THEME["blue"],
-                bd=0,
-                highlightthickness=0,
-                font=self._font(9),
-                anchor="w",
-                cursor="hand2",
+                text=label,
+                command=lambda k=key: self._toggle_rec_module(k),
+                font=self._font(9, bold=True),
+                outer_bg=T["surface"],
+                bg=T["rec_on_bg"],
+                hover_bg=T["rec_on_hover"],
+                fg=T["ink"],
+                border=T["rec_on_border"],
+                hover_border=T["blue"],
+                disabled_bg=T["disabled_bg"],
+                disabled_fg=T["disabled_fg"],
+                radius=8,
+                padx=10,
+                pady=4,
+                height=29,
+                icon="check_circle_on",
+                icon_side="left",
+                icon_size=13,
+                icon_color=T["blue"],
+                align="left",
             )
-            cb.grid(row=r, column=c, sticky="w", padx=(0, 14), pady=5)
+            chip.grid(
+                row=r,
+                column=c,
+                sticky="ew",
+                padx=(0, 8 if c == 0 else 0),
+                pady=(0, 5 if r < 3 else 0),
+            )
+            self._rec_chip_buttons[key] = chip
 
-        # ── 卡片 2：窗口与目录 ──
+        # ── 卡片 2：窗口与目录（外观三态胶囊 + 现代滑动开关 + 真圆角目录栏） ──
         s2, s2_hdr = self._make_card(
             parent,
             title="窗口与目录",
-            pady_bottom=14,
-            accent_color=THEME["ok_dot"],
+            pady_bottom=10,
+            accent_key="ok_dot",
         )
         if s2_hdr is not None:
-            btn_reset = tk.Button(
+            btn_reset = _PillButton(
                 s2_hdr,
                 text="复位浮窗位置",
                 command=self._on_reset_hud_pos,
-                bg=THEME["surface"],
-                fg=THEME["blue"],
-                activebackground=THEME["well"],
-                activeforeground=THEME["blue_deep"],
-                relief="flat",
-                bd=0,
-                highlightthickness=0,
                 font=self._font(8, bold=True),
-                padx=6,
-                pady=1,
-                cursor="hand2",
+                outer_bg=T["surface"],
+                bg=T["surface"],
+                hover_bg=T["well"],
+                fg=T["blue"],
+                hover_fg=T["blue_deep"],
+                disabled_bg=T["disabled_bg"],
+                disabled_fg=T["disabled_fg"],
+                radius=6,
+                padx=7,
+                pady=2,
+                height=22,
             )
             btn_reset.pack(side="right")
-            self._bind_hover(btn_reset, THEME["surface"], THEME["well"])
+            self._bind_theme_pill(
+                btn_reset,
+                outer_bg="surface",
+                bg="surface",
+                hover_bg="well",
+                fg="blue",
+                hover_fg="blue_deep",
+            )
 
-        tk.Checkbutton(
-            s2,
-            text=" 仅游戏在前台时显示",
-            variable=self.var_follow_focus,
-            command=self._on_toggle_follow_focus,
-            bg=THEME["surface"],
-            fg=THEME["ink"],
-            selectcolor=THEME["well"],
-            activebackground=THEME["surface_hover"],
-            activeforeground=THEME["blue"],
-            bd=0,
-            highlightthickness=0,
+        # 界面外观三态切换行：跟随系统 / 浅色 / 深色（零重启实时生效）
+        theme_row = tk.Frame(s2, bg=T["surface"])
+        theme_row.pack(fill="x", pady=(0, 9))
+        self._bind_theme_bg(theme_row, "surface")
+        lbl_theme = tk.Label(
+            theme_row,
+            text="界面外观",
+            bg=T["surface"],
+            fg=T["ink"],
             font=self._font(9),
             anchor="w",
-            cursor="hand2",
-        ).pack(fill="x", pady=(0, 6))
-
-        tk.Checkbutton(
-            s2,
-            text=" 关闭时最小化到托盘",
-            variable=self.var_minimize_to_tray,
-            command=self._on_toggle_minimize_to_tray,
-            bg=THEME["surface"],
-            fg=THEME["ink"],
-            selectcolor=THEME["well"],
-            activebackground=THEME["surface_hover"],
-            activeforeground=THEME["blue"],
-            bd=0,
-            highlightthickness=0,
-            font=self._font(9),
-            anchor="w",
-            cursor="hand2",
-        ).pack(fill="x", pady=(0, 12))
-
-        dir_row = tk.Frame(s2, bg=THEME["surface"])
-        dir_row.pack(fill="x")
-        lbl_dir = tk.Label(
-            dir_row,
-            textvariable=self.var_dir_display,
-            bg=THEME["well"],
-            fg=THEME["text_secondary"],
-            highlightbackground=THEME["border_soft"],
-            highlightthickness=1,
-            font=self._font(8),
-            width=32,
-            anchor="w",
-            padx=10,
-            pady=6,
         )
-        lbl_dir.pack(side="left", fill="x", expand=True, padx=(0, 10))
-        btn_choose_dir = tk.Button(
+        lbl_theme.pack(side="left")
+        self._bind_theme_fg(lbl_theme, "surface", "ink")
+
+        theme_track = tk.Frame(theme_row, bg=T["surface"])
+        theme_track.pack(side="right")
+        _attach_rounded_bg(
+            theme_track,
+            radius=8,
+            fill=T["well"],
+            outline=T["border_soft"],
+            outline_w=1,
+            outer_bg=T["surface"],
+        )
+        self._bind_theme_rounded(
+            theme_track,
+            fill="well",
+            outline="border_soft",
+            outer_bg="surface",
+        )
+        theme_inner = tk.Frame(theme_track, bg=T["well"])
+        theme_inner.pack(padx=3, pady=3)
+        self._bind_theme_bg(theme_inner, "well")
+        for idx, (mode_val, mode_lbl) in enumerate(THEME_MODE_OPTIONS):
+            tbtn = _PillButton(
+                theme_inner,
+                text=mode_lbl,
+                command=lambda v=mode_val: self._select_theme_mode(v),
+                font=self._font(8),
+                outer_bg=T["well"],
+                bg=T["well"],
+                hover_bg=T["well_hover"],
+                fg=T["text_secondary"],
+                hover_fg=T["ink"],
+                disabled_bg=T["disabled_bg"],
+                disabled_fg=T["disabled_fg"],
+                radius=6,
+                padx=9,
+                pady=2,
+                height=24,
+            )
+            tbtn.pack(side="left", padx=(0, 2) if idx < len(THEME_MODE_OPTIONS) - 1 else (0, 0))
+            self._theme_mode_buttons[mode_val] = tbtn
+
+        if self._xmas_in_window:
+            self._make_toggle_row(
+                s2,
+                "圣诞节日氛围",
+                self.var_xmas_festival,
+                self._on_toggle_xmas_from_settings,
+                key="xmas_festival",
+                pady_bottom=7,
+            )
+
+        self._make_toggle_row(
+            s2,
+            "仅游戏在前台时显示",
+            self.var_follow_focus,
+            self._on_toggle_follow_focus,
+            key="follow_focus",
+            pady_bottom=7,
+        )
+        self._make_toggle_row(
+            s2,
+            "关闭时最小化到托盘",
+            self.var_minimize_to_tray,
+            self._on_toggle_minimize_to_tray,
+            key="minimize_to_tray",
+            pady_bottom=9,
+        )
+
+        dir_row = tk.Frame(s2, bg=T["surface"])
+        dir_row.pack(fill="x")
+        self._bind_theme_bg(dir_row, "surface")
+        dir_box = tk.Frame(dir_row, bg=T["surface"])
+        dir_box.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        _attach_rounded_bg(
+            dir_box,
+            radius=8,
+            fill=T["chip_bg"],
+            outline=T["border_soft"],
+            outline_w=1,
+            outer_bg=T["surface"],
+        )
+        self._bind_theme_rounded(
+            dir_box,
+            fill="chip_bg",
+            outline="border_soft",
+            outer_bg="surface",
+        )
+        lbl_dir_disp = tk.Label(
+            dir_box,
+            textvariable=self.var_dir_display,
+            bg=T["chip_bg"],
+            fg=T["text_secondary"],
+            font=self._font(8),
+            width=30,
+            anchor="w",
+            padx=8,
+            pady=4,
+        )
+        lbl_dir_disp.pack(fill="x", padx=2, pady=2)
+        self._bind_theme_fg(lbl_dir_disp, "chip_bg", "text_secondary")
+
+        btn_choose_dir = _PillButton(
             dir_row,
             text="选择目录",
             command=self._on_choose_game_dir,
-            bg=THEME["secondary_btn"],
-            fg=THEME["ink"],
-            activebackground=THEME["secondary_btn_hover"],
-            activeforeground=THEME["ink"],
-            relief="flat",
-            bd=0,
-            highlightbackground=THEME["border_soft"],
-            highlightthickness=1,
             font=self._font(8, bold=True),
+            outer_bg=T["surface"],
+            bg=T["secondary_btn"],
+            hover_bg=T["secondary_btn_hover"],
+            fg=T["ink"],
+            border=T["border_soft"],
+            hover_border=T["chip_hover_border"],
+            disabled_bg=T["disabled_bg"],
+            disabled_fg=T["disabled_fg"],
+            radius=8,
             padx=12,
-            pady=5,
-            cursor="hand2",
+            pady=4,
+            height=29,
         )
         btn_choose_dir.pack(side="right")
-        self._bind_hover(btn_choose_dir, THEME["secondary_btn"], THEME["secondary_btn_hover"])
+        self._bind_theme_pill(
+            btn_choose_dir,
+            outer_bg="surface",
+            bg="secondary_btn",
+            hover_bg="secondary_btn_hover",
+            fg="ink",
+            border="border_soft",
+            hover_border="chip_hover_border",
+        )
 
-        # ── 卡片 3：更新与反馈 ──
+        # ── 卡片 3：更新与反馈（滑动开关 + 3 等分真圆角按钮） ──
         s3, _ = self._make_card(
             parent,
             title="更新与反馈",
-            pady_bottom=6,
-            accent_color=THEME["gold"],
+            pady_bottom=4,
+            accent_key="gold",
         )
-        upd_chk_grid = tk.Frame(s3, bg=THEME["surface"])
-        upd_chk_grid.pack(fill="x", pady=(0, 12))
-        upd_chk_grid.columnconfigure(0, weight=1)
-        upd_chk_grid.columnconfigure(1, weight=1)
-        tk.Checkbutton(
-            upd_chk_grid,
-            text=" 启动时自动检查更新",
-            variable=self.var_auto_check_updates,
-            command=self._on_toggle_auto_check_updates,
-            bg=THEME["surface"],
-            fg=THEME["ink"],
-            selectcolor=THEME["well"],
-            activebackground=THEME["surface_hover"],
-            activeforeground=THEME["blue"],
-            bd=0,
-            highlightthickness=0,
-            font=self._font(9),
-            anchor="w",
-            cursor="hand2",
-        ).grid(row=0, column=0, sticky="w", padx=(0, 12))
+        self._make_toggle_row(
+            s3,
+            "启动时自动检查更新",
+            self.var_auto_check_updates,
+            self._on_toggle_auto_check_updates,
+            key="auto_check_updates",
+            pady_bottom=7,
+        )
+        self._make_toggle_row(
+            s3,
+            "更新后显示更新日志",
+            self.var_show_changelog_after_update,
+            self._on_toggle_show_changelog_after_update,
+            key="show_changelog_after_update",
+            pady_bottom=9,
+        )
 
-        tk.Checkbutton(
-            upd_chk_grid,
-            text=" 更新后显示更新日志",
-            variable=self.var_show_changelog_after_update,
-            command=self._on_toggle_show_changelog_after_update,
-            bg=THEME["surface"],
-            fg=THEME["ink"],
-            selectcolor=THEME["well"],
-            activebackground=THEME["surface_hover"],
-            activeforeground=THEME["blue"],
-            bd=0,
-            highlightthickness=0,
-            font=self._font(9),
-            anchor="w",
-            cursor="hand2",
-        ).grid(row=0, column=1, sticky="w")
-
-        action_row = tk.Frame(s3, bg=THEME["surface"])
+        action_row = tk.Frame(s3, bg=T["surface"])
         action_row.pack(fill="x")
         action_row.columnconfigure(0, weight=1, uniform="s3btn")
         action_row.columnconfigure(1, weight=1, uniform="s3btn")
         action_row.columnconfigure(2, weight=1, uniform="s3btn")
-        self._btn_update_settings = tk.Button(
+        self._bind_theme_bg(action_row, "surface")
+        self._btn_update_settings = _PillButton(
             action_row,
             text="检查更新",
             command=self._on_click_update,
-            bg=THEME["secondary_btn"],
-            fg=THEME["ink"],
-            activebackground=THEME["secondary_btn_hover"],
-            activeforeground=THEME["ink"],
-            relief="flat",
-            bd=0,
-            highlightbackground=THEME["border_soft"],
-            highlightthickness=1,
             font=self._font(9, bold=True),
+            outer_bg=T["surface"],
+            bg=T["secondary_btn"],
+            hover_bg=T["secondary_btn_hover"],
+            fg=T["ink"],
+            border=T["border_soft"],
+            hover_border=T["chip_hover_border"],
+            disabled_bg=T["disabled_bg"],
+            disabled_fg=T["disabled_fg"],
+            radius=8,
             padx=10,
-            pady=7,
-            cursor="hand2",
+            pady=5,
+            height=31,
         )
         self._btn_update_settings.grid(row=0, column=0, sticky="ew", padx=(0, 8))
-        self._btn_update_settings.bind(
-            "<Enter>",
-            lambda _e: self._btn_update_settings.configure(
-                bg=THEME["warn_hover"] if self._update_highlighted else THEME["secondary_btn_hover"]
-            )
-            if self._btn_update_settings is not None
-            and str(self._btn_update_settings.cget("state")) != "disabled"
-            else None,
-            add="+",
-        )
-        self._btn_update_settings.bind(
-            "<Leave>",
-            lambda _e: self._btn_update_settings.configure(
-                bg=THEME["warn_bg"] if self._update_highlighted else THEME["secondary_btn"]
-            )
-            if self._btn_update_settings is not None
-            else None,
-            add="+",
-        )
 
-        btn_changelog = tk.Button(
+        btn_changelog = _PillButton(
             action_row,
             text="更新日志",
             command=lambda: self._on_open_changelog(is_post_update=False),
-            bg=THEME["secondary_btn"],
-            fg=THEME["ink"],
-            activebackground=THEME["secondary_btn_hover"],
-            activeforeground=THEME["ink"],
-            relief="flat",
-            bd=0,
-            highlightbackground=THEME["border_soft"],
-            highlightthickness=1,
             font=self._font(9, bold=True),
+            outer_bg=T["surface"],
+            bg=T["secondary_btn"],
+            hover_bg=T["secondary_btn_hover"],
+            fg=T["ink"],
+            border=T["border_soft"],
+            hover_border=T["chip_hover_border"],
+            disabled_bg=T["disabled_bg"],
+            disabled_fg=T["disabled_fg"],
+            radius=8,
             padx=10,
-            pady=7,
-            cursor="hand2",
+            pady=5,
+            height=31,
         )
         btn_changelog.grid(row=0, column=1, sticky="ew", padx=(0, 8))
-        self._bind_hover(btn_changelog, THEME["secondary_btn"], THEME["secondary_btn_hover"])
+        self._bind_theme_pill(
+            btn_changelog,
+            outer_bg="surface",
+            bg="secondary_btn",
+            hover_bg="secondary_btn_hover",
+            fg="ink",
+            border="border_soft",
+            hover_border="chip_hover_border",
+        )
 
-        btn_feedback = tk.Button(
+        btn_feedback = _PillButton(
             action_row,
             text="反馈问题",
             command=self._on_open_feedback,
-            bg=THEME["feedback_bg"],
-            fg=THEME["feedback_fg"],
-            activebackground=THEME["feedback_hover"],
-            activeforeground=THEME["blue_deep"],
-            relief="flat",
-            bd=0,
-            highlightbackground=THEME["border_soft"],
-            highlightthickness=1,
             font=self._font(9, bold=True),
+            outer_bg=T["surface"],
+            bg=T["feedback_bg"],
+            hover_bg=T["feedback_hover"],
+            fg=T["feedback_fg"],
+            hover_fg=T["blue"],
+            border=T["feedback_border"],
+            hover_border=T["blue"],
+            disabled_bg=T["disabled_bg"],
+            disabled_fg=T["disabled_fg"],
+            radius=8,
             padx=10,
-            pady=7,
-            cursor="hand2",
+            pady=5,
+            height=31,
         )
         btn_feedback.grid(row=0, column=2, sticky="ew")
-        self._bind_hover(btn_feedback, THEME["feedback_bg"], THEME["feedback_hover"])
+        self._bind_theme_pill(
+            btn_feedback,
+            outer_bg="surface",
+            bg="feedback_bg",
+            hover_bg="feedback_hover",
+            fg="feedback_fg",
+            hover_fg="blue",
+            border="feedback_border",
+            hover_border="blue",
+        )
 
     # ------------------------------------------------------------------
     # 目录选择与日志异步附着
@@ -2878,6 +6038,7 @@ class LQSNCoachDesktopApp:
         self.docs_dir, self.log_dir = chosen
         analyzer.LOG_DIR = self.log_dir
         self.var_dir_display.set(self.log_dir)
+        self.var_dir_short.set(self._format_short_dir(self.log_dir))
         if self._dashboard_engine is not None:
             self._dashboard_engine.set_game_dirs(self.docs_dir, self.log_dir)
         if self._dashboard_monitor is not None:
@@ -2950,6 +6111,7 @@ class LQSNCoachDesktopApp:
                 self._dashboard_engine.invalidate_caches()
             except Exception:
                 pass
+        self._refresh_dashboard_live_summary()
         if self.mirror is not None:
             self._last_rendered_sig = ""
             self._render_current_state(force=True)
@@ -3002,18 +6164,22 @@ class LQSNCoachDesktopApp:
         self.var_hud_enabled.set(enabled)
         self._hud_enabled_flag = bool(enabled)
         self.hud.set_user_enabled(enabled)
-        if enabled:
-            self.btn_toggle_hud.configure(
-                text="● 悬浮窗已开启",
-                activebackground=THEME["hud_on_hover"],
-            )
-            self._animate_widget_colors(self.btn_toggle_hud, bg_to=THEME["hud_on_bg"], duration_ms=160)
-        else:
-            self.btn_toggle_hud.configure(
-                text="○ 悬浮窗已暂停",
-                activebackground=THEME["hud_off_hover"],
-            )
-            self._animate_widget_colors(self.btn_toggle_hud, bg_to=THEME["hud_off_bg"], duration_ms=160)
+        sw = getattr(self, "_hud_toggle_switch", None)
+        if sw is not None:
+            try:
+                sw.sync_from_var(animate=True)
+            except Exception:
+                pass
+        lbl = getattr(self, "_hud_state_lbl", None)
+        if lbl is not None:
+            try:
+                T = self._t()
+                if enabled:
+                    lbl.configure(text="已开启", fg=T["ok_fg"])
+                else:
+                    lbl.configure(text="已暂停", fg=T["muted"])
+            except Exception:
+                pass
 
     def _refresh_hud_hint_text(self) -> None:
         if self.var_diegetic_mode.get() == "diegetic":
@@ -3111,7 +6277,7 @@ class LQSNCoachDesktopApp:
             show_after_update=bool(self.var_show_changelog_after_update.get()),
             on_change_show_after_update=self._set_show_changelog_after_update,
             is_post_update=is_post_update,
-            theme=THEME,
+            theme=self._t(),
         )
 
     def _maybe_show_post_update_changelog(self) -> None:
@@ -3134,22 +6300,32 @@ class LQSNCoachDesktopApp:
         highlight: bool = False,
         up_to_date: bool = False,
     ) -> None:
+        T = self._t()
+        self._last_update_btn_kwargs = {
+            "state": state,
+            "footer_text": footer_text,
+            "settings_text": settings_text,
+            "highlight": highlight,
+            "up_to_date": up_to_date,
+        }
         self._update_highlighted = bool(highlight)
         if highlight:
             self.btn_update.configure(
                 state=state,
                 text=footer_text,
-                bg=THEME["warn_bg"],
-                fg=THEME["warn_fg"],
-                activebackground=THEME["warn_hover"],
-                activeforeground=THEME["ink"],
-                highlightbackground=THEME["ink"],
-                highlightthickness=1,
-                padx=8,
+                outer_bg=T["bg"],
+                bg=T["warn_bg"],
+                hover_bg=T["warn_hover"],
+                fg=T["warn_fg"],
+                hover_fg=T["warn_fg"],
+                border=T["card_border"],
+                disabled_bg=T["disabled_bg"],
+                disabled_fg=T["disabled_fg"],
+                padx=9,
             )
-            if not self.btn_update.winfo_ismapped():
+            if self.btn_update.winfo_manager() != "pack":
                 btn_demo = getattr(self, "_btn_preview_demo", None)
-                if btn_demo is not None and btn_demo.winfo_ismapped():
+                if btn_demo is not None and btn_demo.winfo_manager() == "pack":
                     self.btn_update.pack(side="left", before=btn_demo, padx=(0, 6))
                 else:
                     self.btn_update.pack(side="left")
@@ -3157,36 +6333,46 @@ class LQSNCoachDesktopApp:
                 self._btn_update_settings.configure(
                     state=state,
                     text=settings_text,
-                    bg=THEME["warn_bg"],
-                    fg=THEME["warn_fg"],
-                    activebackground=THEME["warn_hover"],
-                    activeforeground=THEME["ink"],
-                    highlightbackground=THEME["ink"],
+                    outer_bg=T["surface"],
+                    bg=T["warn_bg"],
+                    hover_bg=T["warn_hover"],
+                    fg=T["warn_fg"],
+                    hover_fg=T["warn_fg"],
+                    border=T["card_border"],
+                    disabled_bg=T["disabled_bg"],
+                    disabled_fg=T["disabled_fg"],
                 )
         else:
-            fg_foot = THEME["ok_fg"] if up_to_date else THEME["text_secondary"]
-            fg_set = THEME["ok_fg"] if up_to_date else THEME["ink"]
+            fg_foot = T["ok_fg"] if up_to_date else T["text_secondary"]
+            fg_set = T["ok_fg"] if up_to_date else T["ink"]
             self.btn_update.configure(
                 state=state,
                 text=footer_text,
-                bg=THEME["bg"],
+                outer_bg=T["bg"],
+                bg=T["bg"],
+                hover_bg=T["well"],
                 fg=fg_foot,
-                activebackground=THEME["well"],
-                activeforeground=THEME["ink"],
-                highlightthickness=0,
-                padx=6,
+                hover_fg=T["ink"],
+                border=None,
+                disabled_bg=T["disabled_bg"],
+                disabled_fg=T["disabled_fg"],
+                padx=8,
             )
-            if self.btn_update.winfo_ismapped():
+            if self.btn_update.winfo_manager() == "pack":
                 self.btn_update.pack_forget()
             if self._btn_update_settings is not None:
                 self._btn_update_settings.configure(
                     state=state,
                     text=settings_text,
-                    bg=THEME["secondary_btn"],
+                    outer_bg=T["surface"],
+                    bg=T["secondary_btn"],
+                    hover_bg=T["secondary_btn_hover"],
                     fg=fg_set,
-                    activebackground=THEME["secondary_btn_hover"],
-                    activeforeground=THEME["ink"],
-                    highlightbackground=THEME["border_soft"],
+                    hover_fg=T["ink"],
+                    border=T["border_soft"],
+                    hover_border=T["chip_hover_border"],
+                    disabled_bg=T["disabled_bg"],
+                    disabled_fg=T["disabled_fg"],
                 )
 
     def _on_click_update(self) -> None:
@@ -3422,11 +6608,7 @@ class LQSNCoachDesktopApp:
                 )
             )
             if not frame.winfo_manager():
-                row_focus = getattr(self, "_row_focus", None)
-                if row_focus is not None:
-                    frame.pack(fill="x", pady=(0, 12), before=row_focus)
-                else:
-                    frame.pack(fill="x", pady=(0, 12))
+                frame.pack(fill="x", pady=(9, 0))
         else:
             if frame.winfo_manager():
                 frame.pack_forget()
@@ -3468,42 +6650,44 @@ class LQSNCoachDesktopApp:
         init_h = min(int(round(500 * scale_h)), max(420, avail_h - 48))
         pos_x = max(16, (avail_w - init_w) // 2)
         pos_y = max(16, (avail_h - init_h) // 2)
+        T = self._t()
         dlg.geometry(f"{init_w}x{init_h}+{pos_x}+{pos_y}")
         dlg.minsize(min(int(round(460 * scale_w)), init_w), min(int(round(420 * scale_h)), init_h))
-        dlg.configure(bg=THEME["bg"])
+        dlg.configure(bg=T["bg"])
+        apply_win32_window_dark_titlebar(dlg, bool(getattr(self, "_is_dark_theme", False)))
         dlg.transient(self.root)
         try:
             dlg.grab_set()
         except Exception:
             pass
 
-        top = tk.Frame(dlg, bg=THEME["surface"])
+        top = tk.Frame(dlg, bg=T["surface"])
         top.pack(side="top", fill="x")
         tk.Label(
             top,
             text="? 1 分钟上手与角标图例",
-            bg=THEME["surface"],
-            fg=THEME["ink"],
+            bg=T["surface"],
+            fg=T["ink"],
             font=self._font(12, bold=True),
             anchor="w",
             padx=16,
             pady=11,
         ).pack(fill="x")
-        tk.Frame(top, bg=THEME["ink"], height=2).pack(fill="x")
+        tk.Frame(top, bg=T["card_border"], height=2).pack(fill="x")
 
         # 底部确认按钮优先固定，防止高 DPI / 小屏被正文挤出窗外
-        btn_wrap = tk.Frame(dlg, bg=THEME["bg"])
+        btn_wrap = tk.Frame(dlg, bg=T["bg"])
         btn_wrap.pack(side="bottom", fill="x", pady=(6, 14))
         tk.Button(
             btn_wrap,
             text="知道了",
             command=dlg.destroy,
-            bg=THEME["primary"],
+            bg=T["primary"],
             fg="#FFFFFF",
-            activebackground=THEME["primary_hover"],
+            activebackground=T["primary_hover"],
             activeforeground="#FFFFFF",
             relief="flat",
-            highlightbackground=THEME["ink"],
+            highlightbackground=T["card_border"],
             highlightthickness=2,
             font=self._font(9, bold=True),
             padx=22,
@@ -3511,25 +6695,25 @@ class LQSNCoachDesktopApp:
             cursor="hand2",
         ).pack()
 
-        body = tk.Frame(dlg, bg=THEME["bg"])
+        body = tk.Frame(dlg, bg=T["bg"])
         body.pack(side="top", fill="both", expand=True, padx=16, pady=(12, 4))
 
         sections = [
             (
-                THEME["primary"],
+                T["primary"],
                 "1. 贴身角标怎么看（颜色 / EV / 哨冲）",
                 "• 橙金 ★ 首选：当前综合期望收益 (EV) 最高；灰蓝 🥈/🥉 为次选对比。\n"
                 "• EV 数值：已折算 1200 折半、属性上限与经理充能后的等效属性分。\n"
                 "• 哨冲 / 控体提示：支援口哨快满 70/100 熟度时自动提醒留体或冲线。",
             ),
             (
-                THEME["blue"],
+                T["blue"],
                 "2. 个人角色 / 笔记 / 器材池自动同步",
                 "• 无需任何手动录入！正常打开游戏或点「扫描历史战绩」，就会自动从本地日志识别你已有的角色、自备/好友笔记与 SSR 器材。\n"
                 "• 首次进入开局选人页与作战室网页，即可直接看到按你手头库存算出的最优配对。",
             ),
             (
-                THEME["ok_dot"],
+                T["ok_dot"],
                 "3. 自动隐身与窗口化小提示",
                 "• 贴身角标 100% 鼠标穿透，切到微信/浏览器或进大厅、过场与比赛时自动隐身。\n"
                 "• 游戏画面内看不到角标时，请确认游戏设为「无边框窗口化」或「窗口化」（独占全屏会压住桌面置顶窗）。",
@@ -3540,27 +6724,27 @@ class LQSNCoachDesktopApp:
         for bar_col, title_txt, desc_txt in sections:
             card = tk.Frame(
                 body,
-                bg=THEME["surface"],
-                highlightbackground=THEME["ink"],
+                bg=T["surface"],
+                highlightbackground=T["card_border"],
                 highlightthickness=1,
             )
             card.pack(fill="x", pady=(0, 10))
             tk.Frame(card, bg=bar_col, width=4).pack(side="left", fill="y")
-            inner = tk.Frame(card, bg=THEME["surface"], padx=11, pady=9)
+            inner = tk.Frame(card, bg=T["surface"], padx=11, pady=9)
             inner.pack(side="left", fill="both", expand=True)
             tk.Label(
                 inner,
                 text=title_txt,
-                bg=THEME["surface"],
-                fg=THEME["ink"],
+                bg=T["surface"],
+                fg=T["ink"],
                 font=self._font(9, bold=True),
                 anchor="w",
             ).pack(fill="x", pady=(0, 4))
             tk.Label(
                 inner,
                 text=desc_txt,
-                bg=THEME["surface"],
-                fg=THEME["text_secondary"],
+                bg=T["surface"],
+                fg=T["text_secondary"],
                 font=self._font(8),
                 anchor="w",
                 justify="left",
@@ -3766,12 +6950,114 @@ class LQSNCoachDesktopApp:
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _apply_daily_memo_info(self, info: dict) -> None:
+        """将结构化今日进度同步到卡片 3 微型进度胶囊（或冷启动回退文案）。"""
+        T = self._t()
+        self._last_daily_memo_info = dict(info) if isinstance(info, dict) else None
+        var_t = getattr(self, "var_dash_summary_title", None)
+        var_s = getattr(self, "var_dash_summary_sub", None)
+        if var_t is not None:
+            var_t.set(str(info.get("title") or DASHBOARD_SUMMARY_DEFAULT_TITLE))
+        if var_s is not None:
+            var_s.set(str(info.get("subtitle") or DASHBOARD_SUMMARY_DEFAULT_SUB))
+
+        pills_row = getattr(self, "_daily_pills_row", None)
+        fb_lbl = getattr(self, "_daily_fallback_lbl", None)
+        if pills_row is None or fb_lbl is None:
+            return
+        try:
+            if info.get("is_live"):
+                if fb_lbl.winfo_manager() == "pack":
+                    fb_lbl.pack_forget()
+                if pills_row.winfo_manager() != "pack":
+                    pills_row.pack(fill="x", before=pills_row.master.winfo_children()[-1])
+
+                hm_done = int(info.get("hm_done") or 0)
+                hm_target = int(info.get("hm_target") or daily_tracker.HOLY_MOUNTAIN_TARGET)
+                ar_done = int(info.get("ar_done") or 0)
+                ar_target = int(info.get("ar_target") or daily_tracker.ARENA_TARGET)
+
+                for pill_f, pill_l, name, done, target in (
+                    (self._daily_hm_pill, self._daily_hm_lbl, "模拟战", hm_done, hm_target),
+                    (self._daily_ar_pill, self._daily_ar_lbl, "竞技场", ar_done, ar_target),
+                ):
+                    if pill_f is None or pill_l is None:
+                        continue
+                    is_done = done >= target
+                    bg_c = T["pill_done_bg"] if is_done else T["pill_neutral_bg"]
+                    fg_c = T["pill_done_fg"] if is_done else T["pill_neutral_fg"]
+                    bd_c = T["pill_done_border"] if is_done else T["pill_neutral_border"]
+                    suffix = " ✓" if is_done else ""
+                    pill_f.configure(bg=T["hero_well"])
+                    pill_l.configure(text=f"{name} {done}/{target}{suffix}", bg=bg_c, fg=fg_c)
+                    upd = getattr(pill_f, "_update_rounded_bg", None)
+                    if callable(upd):
+                        upd(fill=bg_c, outline=bd_c, outer_bg=T["hero_well"])
+            else:
+                if pills_row.winfo_manager() == "pack":
+                    pills_row.pack_forget()
+                if fb_lbl.winfo_manager() != "pack":
+                    fb_lbl.pack(fill="x", before=fb_lbl.master.winfo_children()[-1])
+        except Exception:
+            pass
+
+    def _refresh_dashboard_live_summary(self, force: bool = True) -> None:
+        """刷新卡片 3 作战室入口条左侧的今日每日备忘（模拟战/竞技场微型胶囊 + 训练/借用）。"""
+        if getattr(self, "_closing", False):
+            return
+        if getattr(self, "_preview_mode", False):
+            info = load_daily_memo_structured(preview_mode=True)
+            self._apply_daily_memo_info(info)
+            return
+
+        now = time.monotonic()
+        last_ts = float(getattr(self, "_daily_summary_refresh_ts", 0.0))
+        if not force and (now - last_ts) < 3.0:
+            return
+        if getattr(self, "_daily_summary_refreshing", False):
+            return
+        self._daily_summary_refresh_ts = now
+        self._daily_summary_refreshing = True
+        log_dir = getattr(self, "log_dir", None)
+        base_dir = pc.BASE_DIR
+
+        def _worker() -> None:
+            try:
+                info = load_daily_memo_structured(
+                    log_dir=log_dir,
+                    base_dir=base_dir,
+                    preview_mode=False,
+                )
+            except Exception:
+                info = {
+                    "is_live": False,
+                    "title": DASHBOARD_SUMMARY_DEFAULT_TITLE,
+                    "subtitle": DASHBOARD_SUMMARY_DEFAULT_SUB,
+                }
+
+            def _apply() -> None:
+                self._daily_summary_refreshing = False
+                if getattr(self, "_closing", False):
+                    return
+                self._apply_daily_memo_info(info)
+
+            try:
+                if getattr(self, "root", None) is not None and not getattr(self, "_closing", False):
+                    self.root.after(0, _apply)
+                else:
+                    self._daily_summary_refreshing = False
+            except Exception:
+                self._daily_summary_refreshing = False
+
+        threading.Thread(target=_worker, name="daily-memo-summary", daemon=True).start()
+
     def _on_scan_done(self, msg: str) -> None:
         self._scanning_runs = False
         if self._closing:
             return
-        self.btn_scan_runs.configure(state="normal", text="扫描历史战绩")
+        self.btn_scan_runs.configure(state="normal", text="扫描战绩")
         self.var_scan_status.set(msg)
+        self._refresh_dashboard_live_summary()
 
     # ------------------------------------------------------------------
     # 按需数据缓存与轻量去重运行时错误记录
@@ -4379,6 +7665,7 @@ class LQSNCoachDesktopApp:
                                         try:
                                             self.root.after(0, lambda m=msg: self.var_scan_status.set(m))
                                             self.root.after(0, lambda m=msg: self.var_live_preview.set(m))
+                                            self.root.after(0, self._refresh_dashboard_live_summary)
                                         except Exception:
                                             pass
                                         self._trigger_cloud_push_async(reason="equip_visual_sweep")
@@ -4410,6 +7697,7 @@ class LQSNCoachDesktopApp:
                                 msg = f"◆ 已增量记录 {cnt} 张自有 SSR（完整滑至 SR 可亮绿灯核验）"
                             try:
                                 self.root.after(0, lambda m=msg: self.var_scan_status.set(m))
+                                self.root.after(0, self._refresh_dashboard_live_summary)
                             except Exception:
                                 pass
             finally:
@@ -4519,6 +7807,7 @@ class LQSNCoachDesktopApp:
                 res = eng.stop_note_live_scan(commit=True)
                 self._note_pool_mtime = -2.0
                 self.var_scan_status.set(str(res.get("phase_hint") or "已停止笔记跟拍并保存"))
+                self._refresh_dashboard_live_summary()
             else:
                 cur_aid = self._resolve_cur_main_actor_id()
                 res = eng.start_note_live_scan(
@@ -4550,6 +7839,7 @@ class LQSNCoachDesktopApp:
             if cur.get("active"):
                 res = eng.stop_equip_live_scan(commit=True)
                 self.var_scan_status.set(str(res.get("phase_hint") or "已停止器材库跟拍并保存"))
+                self._refresh_dashboard_live_summary()
             else:
                 res = eng.start_equip_live_scan(interval_sec=0.20)
                 if not res.get("ok"):
@@ -4572,36 +7862,66 @@ class LQSNCoachDesktopApp:
             est = eng.get_equip_live_scan_status()
         except Exception:
             return False
+        T = self._t()
         note_active = bool(nst.get("active"))
         equip_active = bool(est.get("active"))
+        self._last_live_scan_active = (note_active, equip_active)
         if self.btn_note_live_scan is not None:
             if note_active:
                 rb = int(nst.get("rainbow_count") or 0)
                 rd = int(nst.get("red_count") or 0)
                 self.btn_note_live_scan.configure(
-                    text=f"⏹ 停止笔记跟拍 (彩{rb} 红{rd})",
-                    bg=THEME["primary"],
+                    text=f"停跟拍 (彩{rb}红{rd})",
+                    outer_bg=T["surface"],
+                    bg=T["primary"],
+                    hover_bg=T["primary_hover"],
                     fg="#FFFFFF",
+                    hover_fg="#FFFFFF",
+                    border=T["primary"],
+                    hover_border=T["primary_hover"],
+                    icon="stop",
+                    icon_color="#FFFFFF",
                 )
             else:
                 self.btn_note_live_scan.configure(
-                    text="📷 跟拍笔记",
-                    bg=THEME["secondary_btn"],
-                    fg=THEME["ink"],
+                    text="跟拍笔记",
+                    outer_bg=T["surface"],
+                    bg=T["secondary_btn"],
+                    hover_bg=T["secondary_btn_hover"],
+                    fg=T["ink"],
+                    hover_fg=T["ink"],
+                    border=T["border_soft"],
+                    hover_border=T["chip_hover_border"],
+                    icon="camera",
+                    icon_color=T["blue"],
                 )
         if self.btn_equip_live_scan is not None:
             if equip_active:
                 sc = int(est.get("ssr_count") or 0)
                 self.btn_equip_live_scan.configure(
-                    text=f"⏹ 停止器材跟拍 (SSR {sc})",
-                    bg=THEME["primary"],
+                    text=f"停跟拍 (SSR {sc})",
+                    outer_bg=T["surface"],
+                    bg=T["primary"],
+                    hover_bg=T["primary_hover"],
                     fg="#FFFFFF",
+                    hover_fg="#FFFFFF",
+                    border=T["primary"],
+                    hover_border=T["primary_hover"],
+                    icon="stop",
+                    icon_color="#FFFFFF",
                 )
             else:
                 self.btn_equip_live_scan.configure(
-                    text="📷 跟拍器材",
-                    bg=THEME["secondary_btn"],
-                    fg=THEME["ink"],
+                    text="跟拍器材",
+                    outer_bg=T["surface"],
+                    bg=T["secondary_btn"],
+                    hover_bg=T["secondary_btn_hover"],
+                    fg=T["ink"],
+                    hover_fg=T["ink"],
+                    border=T["border_soft"],
+                    hover_border=T["chip_hover_border"],
+                    icon="camera",
+                    icon_color=T["blue"],
                 )
         if note_active:
             hint = str(nst.get("phase_hint") or "")
@@ -4615,8 +7935,10 @@ class LQSNCoachDesktopApp:
             if nst.get("phase_state") == "done" and nst.get("auto_stopped"):
                 self._note_pool_mtime = -2.0
                 self.var_scan_status.set(str(nst.get("phase_hint") or "笔记跟拍已完成")[:48])
+                self._refresh_dashboard_live_summary()
             elif est.get("phase_state") == "done" and est.get("auto_stopped"):
                 self.var_scan_status.set(str(est.get("phase_hint") or "器材跟拍已完成")[:48])
+                self._refresh_dashboard_live_summary()
         return note_active or equip_active
 
     def _schedule_live_scan_poll(self) -> None:
@@ -4737,6 +8059,7 @@ class LQSNCoachDesktopApp:
                         try:
                             self.root.after(0, lambda m=msg: self.var_scan_status.set(m))
                             self.root.after(0, lambda m=msg: self.var_live_preview.set(m))
+                            self.root.after(0, self._refresh_dashboard_live_summary)
                         except Exception:
                             pass
             finally:
@@ -4895,6 +8218,7 @@ class LQSNCoachDesktopApp:
                 )
             except Exception:
                 pass
+        self._refresh_dashboard_live_summary()
         self._trigger_cloud_push_async(reason="rainbow_auto_capture")
 
     def _get_gacha_chain_auto_capture(self):
@@ -5073,6 +8397,7 @@ class LQSNCoachDesktopApp:
                 msg = f"● 多端云漫游已合并最新数据（版本 v{ver}）"
                 try:
                     self.root.after(0, lambda m=msg: self.var_scan_status.set(m))
+                    self.root.after(0, self._refresh_dashboard_live_summary)
                 except Exception:
                     pass
 
@@ -5103,6 +8428,13 @@ class LQSNCoachDesktopApp:
             return
         if not force_quit and self._should_minimize_to_tray():
             self._cancel_conn_tooltip()
+            leave_aid = getattr(self, "_xmas_badge_leave_after_id", None)
+            if leave_aid is not None and getattr(self, "root", None) is not None:
+                try:
+                    self.root.after_cancel(leave_aid)
+                except Exception:
+                    pass
+                self._xmas_badge_leave_after_id = None
             self._cancel_anim("status_dot_pulse")
             root = getattr(self, "root", None)
             if root is not None:
@@ -5125,6 +8457,13 @@ class LQSNCoachDesktopApp:
 
         self._closing = True
         self._cancel_conn_tooltip()
+        leave_aid = getattr(self, "_xmas_badge_leave_after_id", None)
+        if leave_aid is not None and getattr(self, "root", None) is not None:
+            try:
+                self.root.after_cancel(leave_aid)
+            except Exception:
+                pass
+            self._xmas_badge_leave_after_id = None
 
         for anim_key in list(getattr(self, "_anim_jobs", {}).keys()):
             self._cancel_anim(anim_key)
@@ -5234,9 +8573,22 @@ class LQSNCoachDesktopApp:
         self.root.mainloop()
 
 
-def main(skip_startup_guards: bool = False, preview_mode: Optional[bool] = None) -> None:
+def main(
+    skip_startup_guards: bool = False,
+    preview_mode: Optional[bool] = None,
+    theme_override: Optional[str] = None,
+) -> None:
     if preview_mode is None:
         preview_mode = any(arg in ("--preview", "--ui-preview") for arg in sys.argv[1:])
+    if theme_override is None:
+        argv = sys.argv[1:]
+        for idx, arg in enumerate(argv):
+            if arg.startswith("--theme="):
+                theme_override = arg.split("=", 1)[1].strip()
+                break
+            if arg == "--theme" and idx + 1 < len(argv):
+                theme_override = argv[idx + 1].strip()
+                break
     if not skip_startup_guards and not preview_mode:
         try:
             if pc.warn_if_archive_temp_run(pc.BASE_DIR):
@@ -5246,7 +8598,7 @@ def main(skip_startup_guards: bool = False, preview_mode: Optional[bool] = None)
                 return
         except Exception as exc:
             storage_io.log_throttled_error("win_launcher.startup_guards", exc)
-    app = LQSNCoachDesktopApp(preview_mode=bool(preview_mode))
+    app = LQSNCoachDesktopApp(preview_mode=bool(preview_mode), theme_override=theme_override)
     app.run()
 
 

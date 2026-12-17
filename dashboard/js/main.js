@@ -9,6 +9,7 @@ import {
   bindBrandBallEasterEgg,
   exposeCelebrationHelpers,
 } from "./celebrations.js";
+import { initChristmasFestival } from "./festival.js";
 import {
   renderOverview,
   playFreshOverviewCelebrationIfVisible,
@@ -1225,6 +1226,7 @@ function boot() {
   document.documentElement.setAttribute("data-theme-mode", initMode);
   document.documentElement.setAttribute("data-theme", initResolved);
   updateThemeControls(initMode, initResolved);
+  initChristmasFestival();
   syncCelebrationSettingControl(isCelebrationEnabled());
   exposeCelebrationHelpers();
   bindEvents();

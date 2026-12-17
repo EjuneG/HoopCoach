@@ -2314,6 +2314,40 @@ def _is_recommended_free_item_for_hud(it: dict, state: dict, catalog: dict) -> b
     return True
 
 
+def _collect_match_day_shop_parts(
+    state: dict,
+    catalog: dict,
+    extract_shop_fn: Optional[Callable],
+    free_items: list[str],
+) -> list[str]:
+    """提炼非决赛比赛日的赛前商店推荐项：仅保留 0 金免费福利与永久投资类好货，屏蔽体力药与按回合倒计时的持续 Buff。"""
+    parts: list[str] = []
+    if free_items:
+        parts.append(f"0金领{free_items[0]}")
+    buff_names = [
+        str(meta.get("name") or "").strip()
+        for meta in (catalog or {}).values()
+        if isinstance(meta, dict) and meta.get("cat") == "buff" and meta.get("name")
+    ]
+    raw_shop_b = extract_shop_fn(state, []) if extract_shop_fn else ""
+    if raw_shop_b:
+        clean_sb = strip_markup_to_clean_text(raw_shop_b)
+        for seg in [p.strip() for p in re.split(r"\s*[·|]\s*", clean_sb) if p.strip()]:
+            # 0金免费已单独处理；比赛日不催赛前喝体力药，也严禁催买按自然回合倒计时的持续 Buff（留到次日训练前再买防空转）
+            if (
+                re.search(r"(?<!\d)0金", seg)
+                or "低体买" in seg
+                or "刷店前买" in seg
+                or re.search(r"保.+体", seg)
+                or any(bn in seg for bn in buff_names)
+            ):
+                continue
+            seg_clean = re.sub(r"^[🛒🛍️⚡🎁🔥🔧📈]+\s*", "", seg).strip()
+            if seg_clean and seg_clean not in parts:
+                parts.append(seg_clean)
+    return parts
+
+
 def _build_badges_match_ready(ctx: dict) -> tuple[list[dict], str]:
     state = ctx["state"]
     anc = ctx["anc"]
@@ -2352,25 +2386,12 @@ def _build_badges_match_ready(ctx: dict) -> tuple[list[dict], str]:
 
     need_shop = False
     match_shop_parts: list[str] = []
-    if show_shop and free_items:
+    if show_shop and is_final_match and free_items:
         match_shop_parts.append(f"0金领{free_items[0]}")
-    if show_shop and not is_final_match:
-        extract_shop_fn = ctx.get("extract_weekday_shop_badge_fn")
-        raw_shop_b = extract_shop_fn(state, []) if extract_shop_fn else ""
-        if raw_shop_b:
-            clean_sb = strip_markup_to_clean_text(raw_shop_b)
-            for seg in [p.strip() for p in re.split(r"\s*[·|]\s*", clean_sb) if p.strip()]:
-                # 0金免费已单独处理；比赛日不催赛前喝体力药（次日训练前买或赛后+70金再买），仅透出永久必买投资类好货
-                if (
-                    re.search(r"(?<!\d)0金", seg)
-                    or "低体买" in seg
-                    or "刷店前买" in seg
-                    or re.search(r"保.+体", seg)
-                ):
-                    continue
-                seg_clean = re.sub(r"^[🛒🛍️⚡🎁🔥🔧📈]+\s*", "", seg).strip()
-                if seg_clean and seg_clean not in match_shop_parts:
-                    match_shop_parts.append(seg_clean)
+    elif show_shop and not is_final_match:
+        match_shop_parts = _collect_match_day_shop_parts(
+            state, catalog, ctx.get("extract_weekday_shop_badge_fn"), free_items
+        )
 
     if show_shop and match_shop_parts:
         need_shop = True
@@ -2465,6 +2486,24 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
         if fallback_parts:
             return [], f"商店｜推荐买：{' + '.join(fallback_parts)}"
         return [], "商店｜本回合无必买道具，留金按路线行动"
+    if int(state.get("round_type", 1) or 1) == 3:
+        # 比赛日进商店与 match_ready 严格同源：不复用上回合残留 scored，不催赛前喝体力药或买按回合倒计时的持续 Buff
+        free_match: list[str] = []
+        for it in (state.get("store_items") or []):
+            iid_m = int(it.get("id", 0) or 0)
+            inum_m = int(it.get("num", 0) or 0)
+            iprice_m = int(it.get("price", 0) or 0)
+            if inum_m > 0 and iprice_m == 0 and _is_recommended_free_item_for_hud(it, state, catalog):
+                meta_fm = catalog.get(iid_m, {})
+                nm_fm = meta_fm.get("name") or meta_fm.get("short") or ("白神强力商品" if 30001 <= iid_m <= 30099 else f"#{iid_m}")
+                if nm_fm not in free_match:
+                    free_match.append(nm_fm)
+        match_parts_s = _collect_match_day_shop_parts(
+            state, catalog, ctx.get("extract_weekday_shop_badge_fn"), free_match
+        )
+        if match_parts_s:
+            return [], f"商店｜推荐买：{' · '.join(match_parts_s)}"
+        return [], "商店｜比赛日无必买道具，直接开赛"
     scored = ctx["last_turn_scored"] or []
     # 平日商店同样与进店前右上角角标严格同源，避免 format_weekday_shop_tip 前置 Buff/日程文字挤掉真实推荐
     extract_shop_fn = ctx["extract_weekday_shop_badge_fn"]

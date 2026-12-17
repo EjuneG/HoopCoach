@@ -2465,6 +2465,10 @@ def is_recommended_free_store_item(it: dict, state: Optional[dict] = None) -> bo
     if cat == "buff":
         if no_more_trains:
             return False
+        if is_match_day_round(st, exp_r) and not shop_refreshes_next:
+            # 比赛日当天无训练且商店次日不刷新，0 金持续 Buff 留到次日训练前免费领不空转（仅 0 金买单最后 1 天例外）
+            if not free_spree_active or free_spree_days_left > 1:
+                return False
         sid_b = meta.get("state_id")
         if sid_b and sid_b in active_states:
             return False
@@ -12942,6 +12946,22 @@ def evaluate_weekend_and_shop(
     return _format_weekend_summary_and_badges(state, ctx, shop_ctx, cand_ctx, dp_res)
 
 
+def is_match_day_round(state: Optional[dict] = None, exp_round: Optional[int] = None) -> bool:
+    """
+    判定当前是否处于比赛日（当天无常规训练，按回合倒计时的商店持续 Buff 赛前买入会空转 1 天）：
+    - state['round_type'] == 3 直接认定为比赛日；
+    - 常规赛程固定比赛日：第 2/3/5/6 周周一 (R08/R15/R29/R36；R01 与海滩 R22 无比赛)
+      及第 7 周 3 场预/半/决赛 (R43/R45/R47) 与最终决赛 R49+。
+    """
+    st = state if isinstance(state, dict) else {}
+    if int(st.get("round_type", 0) or 0) == 3:
+        return True
+    er = int(exp_round if exp_round is not None else (st.get("exp_round", 0) or 0))
+    if er <= 0:
+        return False
+    return er >= 49 or er in (8, 15, 29, 36, 43, 45, 47)
+
+
 def count_training_days_in_window(exp_round: int, duration_days: int, has_sat_train: bool = False) -> int:
     """
     计算在当前阶段回合 exp_round 买入持续 duration_days 天的商店 Buff 道具，
@@ -13059,6 +13079,10 @@ def eval_equip_boost_shop_advice(
     pot_reserve, _ = calc_weekday_shop_potion_reserve(state, scored_cmds=scored_cmds)
     spendable_gold = gold - gold_reserve - pot_reserve
     if spendable_gold < price or not has_crit_capable:
+        return res
+
+    # 比赛日当天无训练且次日不刷店，严禁提前买入按自然回合倒计时的持续 Buff（避免空转当天 1 回合）
+    if is_match_day_round(state, exp_r):
         return res
 
     # 周六加训日 (day_idx == 5) 必空转周日+周一2天，禁推多日 Buff；第1周周一 (exp_r == 1) 与第4周海边周一 (exp_r == 22) 无比赛直接训练，允许参与评估
@@ -13379,7 +13403,8 @@ def _eval_teammate_emoji_shop_advice(
 
     level = ""
     friday_trap = False
-    if non_pot_spendable >= price and day_idx != 5 and worth_ok:
+    is_match_day = is_match_day_round(state, exp_r)
+    if non_pot_spendable >= price and day_idx != 5 and not is_match_day and worth_ok:
         if cov_trains >= 3 and (eff_mates_now >= 1 or gold >= 160):
             level = "必买"
         elif cov_trains >= 2 and (day_idx != 4 or has_sat) and eff_mates_now >= 1.8 and gold >= 150:
@@ -13893,69 +13918,70 @@ def format_weekday_shop_tip(state: dict, best_ev: float = None, strategy: dict =
                     f"(R10集训后约{ref_pot['after_next_ps']}体不溢出)"
                 )
 
-        # 3. 盘点商店中的持续回合增益 Buff（同心护符 / 器材指导教程 / 器材指导书 / 特训牛奶 / 神之庇佑）
-        for it in store_items:
-            iid, price = it["id"], it["price"]
-            meta = STORE_ITEM_CATALOG.get(iid)
-            if not meta or meta.get("cat") != "buff":
-                continue
-            subcat = meta.get("subcat", "")
-            sid = meta.get("state_id")
-            days = meta.get("days", 3)
-            if sid and sid in active_states:
-                continue  # 同类状态已生效中，不重复推荐
+        # 3. 盘点商店中的持续回合增益 Buff（同心护符 / 器材指导教程 / 器材指导书 / 特训牛奶 / 神之庇佑；比赛日当天无训练且次日不刷店，一律留到周二训练前再买）
+        if not is_match_day_round(state, exp_r):
+            for it in store_items:
+                iid, price = it["id"], it["price"]
+                meta = STORE_ITEM_CATALOG.get(iid)
+                if not meta or meta.get("cat") != "buff":
+                    continue
+                subcat = meta.get("subcat", "")
+                sid = meta.get("state_id")
+                days = meta.get("days", 3)
+                if sid and sid in active_states:
+                    continue  # 同类状态已生效中，不重复推荐
 
-            has_sat = has_doumeki_in_lineup(state)
-            cov_trains = count_training_days_in_window(exp_r, days, has_sat_train=has_sat)
+                has_sat = has_doumeki_in_lineup(state)
+                cov_trains = count_training_days_in_window(exp_r, days, has_sat_train=has_sat)
 
-            if subcat == "teammate_emoji":  # 21010 同心护符 (5天全队友表情+5%)
-                em = _eval_teammate_emoji_shop_advice(
-                    price, state, exp_r, day_idx, cov_trains, panel_gain, eff_mates_now,
-                    gold, non_pot_spendable, has_sat, strategy=strategy,
-                )
-                if em["level"] == "必买":
-                    now_s = f"，本训即+{em['now_bonus']}属性" if em["now_bonus"] > 0 else ""
-                    tips.append(f"🛒必买【🧧{meta['name']}({price}金)】(5天覆{cov_trains}训全队友表情+5%{now_s}/总约+{em['est_ev']:.0f}EV)")
-                elif em["level"] == "推荐":
-                    tips.append(f"🛒推荐买【🧧{meta['name']}({price}金)】(覆{cov_trains}训多人表情+5%，本训+{em['now_bonus']}属性)")
-            elif subcat in ("equip_boost_ps", "equip_boost_free"):  # 20010/20020 器材指导教程、1181/1182 指导书（仅对金/彩暴击生效）
-                eb = eval_equip_boost_shop_advice(subcat, meta, price, state, scored_cmds, exp_r, day_idx, strategy=strategy)
-                if eb["recommend"]:
-                    if subcat == "equip_boost_ps":
-                        tips.append(
-                            f"🛒{eb['level']}【{eb['icon']}{meta['name']}({price}金)】({days}天覆{eb['cov_trains']}训暴击加成，本训面板即+{eb['now_boost']})"
-                        )
-                    else:
-                        tips.append(
-                            f"🛒推荐买【{eb['icon']}{meta['name']}({price}金)】({days}天覆{eb['cov_trains']}训暴击+{eb['now_boost']}且不加耗体)"
-                        )
-            elif subcat == "ps_discount":  # 1191/1192 特训牛奶/牛奶+ (-40% / -60% 训练耗体；严保120金底仓，周五/周六不买，含第1周R01与海边周一R22)
-                disc_pct = int(meta.get("discount_pct", 40) or 40)
-                per_save = 13 if disc_pct >= 60 else 9
-                finals_ps_ok = True
-                if exp_r >= 43:
-                    saved_ps_fin = cov_trains * per_save
-                    ps_base_fin = max(0, ps - 26)
-                    est_ps_ev_fin = calc_stamina_potential_delta(
-                        ps_base_fin, min(ps_cap, ps_base_fin + saved_ps_fin), state, is_weekend=False, strategy=strategy
+                if subcat == "teammate_emoji":  # 21010 同心护符 (5天全队友表情+5%)
+                    em = _eval_teammate_emoji_shop_advice(
+                        price, state, exp_r, day_idx, cov_trains, panel_gain, eff_mates_now,
+                        gold, non_pot_spendable, has_sat, strategy=strategy,
                     )
-                    finals_ps_ok = est_ps_ev_fin > _calc_finals_weekday_buff_gold_opp(gold, price, state, strategy=strategy) + 2.0
-                if spendable_gold >= price and cov_trains >= 2 and (exp_r in (1, 22) or day_idx in (1, 2, 3)) and finals_ps_ok:
-                    overflow_soon = wk_next_heal >= 30 and ps >= 110
-                    lbl = "必买" if (disc_pct >= 60 and cov_trains >= 3 and not overflow_soon) else "高性价比"
-                    tips.append(f"🛒{lbl}【🔥{meta['name']}({price}金)】(覆{cov_trains}训省{disc_pct}%体力≈+{cov_trains*per_save}体)")
-            elif subcat == "zero_fail":  # 1131/1132 神之庇佑/庇佑+ (强制0%失败率)
-                if gold >= price:
-                    breaks_res = spendable_gold < price
-                    if best_zero_fail_unlock and best_zero_fail_unlock["net_gain"] >= (45.0 if breaks_res else 35.0):
-                        u = best_zero_fail_unlock
-                        lbl = "可买" if breaks_res else "必买"
-                        res_s = f"·注意{reserve_reason}" if breaks_res else ""
-                        tips.append(
-                            f"🛒{lbl}【🔰{meta['name']}({price}金{res_s})】(锁0%失败率解封【{u['name']}(EV:{u['zf_ev']:.0f})】，原失败{u['fail_rate']}%，净赚+{u['net_gain']:.0f}EV！)"
+                    if em["level"] == "必买":
+                        now_s = f"，本训即+{em['now_bonus']}属性" if em["now_bonus"] > 0 else ""
+                        tips.append(f"🛒必买【🧧{meta['name']}({price}金)】(5天覆{cov_trains}训全队友表情+5%{now_s}/总约+{em['est_ev']:.0f}EV)")
+                    elif em["level"] == "推荐":
+                        tips.append(f"🛒推荐买【🧧{meta['name']}({price}金)】(覆{cov_trains}训多人表情+5%，本训+{em['now_bonus']}属性)")
+                elif subcat in ("equip_boost_ps", "equip_boost_free"):  # 20010/20020 器材指导教程、1181/1182 指导书（仅对金/彩暴击生效）
+                    eb = eval_equip_boost_shop_advice(subcat, meta, price, state, scored_cmds, exp_r, day_idx, strategy=strategy)
+                    if eb["recommend"]:
+                        if subcat == "equip_boost_ps":
+                            tips.append(
+                                f"🛒{eb['level']}【{eb['icon']}{meta['name']}({price}金)】({days}天覆{eb['cov_trains']}训暴击加成，本训面板即+{eb['now_boost']})"
+                            )
+                        else:
+                            tips.append(
+                                f"🛒推荐买【{eb['icon']}{meta['name']}({price}金)】({days}天覆{eb['cov_trains']}训暴击+{eb['now_boost']}且不加耗体)"
+                            )
+                elif subcat == "ps_discount":  # 1191/1192 特训牛奶/牛奶+ (-40% / -60% 训练耗体；严保120金底仓，周五/周六不买，含第1周R01与海边周一R22)
+                    disc_pct = int(meta.get("discount_pct", 40) or 40)
+                    per_save = 13 if disc_pct >= 60 else 9
+                    finals_ps_ok = True
+                    if exp_r >= 43:
+                        saved_ps_fin = cov_trains * per_save
+                        ps_base_fin = max(0, ps - 26)
+                        est_ps_ev_fin = calc_stamina_potential_delta(
+                            ps_base_fin, min(ps_cap, ps_base_fin + saved_ps_fin), state, is_weekend=False, strategy=strategy
                         )
-                    elif max_top_fail >= 12 and not breaks_res:
-                        tips.append(f"🛒急救必买【🔰{meta['name']}({price}金)】(强制锁0%失败率，低体稳吃{max_top_fail}%高危训练！)")
+                        finals_ps_ok = est_ps_ev_fin > _calc_finals_weekday_buff_gold_opp(gold, price, state, strategy=strategy) + 2.0
+                    if spendable_gold >= price and cov_trains >= 2 and (exp_r in (1, 22) or day_idx in (1, 2, 3)) and finals_ps_ok:
+                        overflow_soon = wk_next_heal >= 30 and ps >= 110
+                        lbl = "必买" if (disc_pct >= 60 and cov_trains >= 3 and not overflow_soon) else "高性价比"
+                        tips.append(f"🛒{lbl}【🔥{meta['name']}({price}金)】(覆{cov_trains}训省{disc_pct}%体力≈+{cov_trains*per_save}体)")
+                elif subcat == "zero_fail":  # 1131/1132 神之庇佑/庇佑+ (强制0%失败率)
+                    if gold >= price:
+                        breaks_res = spendable_gold < price
+                        if best_zero_fail_unlock and best_zero_fail_unlock["net_gain"] >= (45.0 if breaks_res else 35.0):
+                            u = best_zero_fail_unlock
+                            lbl = "可买" if breaks_res else "必买"
+                            res_s = f"·注意{reserve_reason}" if breaks_res else ""
+                            tips.append(
+                                f"🛒{lbl}【🔰{meta['name']}({price}金{res_s})】(锁0%失败率解封【{u['name']}(EV:{u['zf_ev']:.0f})】，原失败{u['fail_rate']}%，净赚+{u['net_gain']:.0f}EV！)"
+                            )
+                        elif max_top_fail >= 12 and not breaks_res:
+                            tips.append(f"🛒急救必买【🔰{meta['name']}({price}金)】(强制锁0%失败率，低体稳吃{max_top_fail}%高危训练！)")
 
         # 4. 全器材熟练度提升道具 (1113/1111/1112)：统一离散台阶 EV 与动态金币机会成本排序推荐
         bond_cands = []
@@ -14109,52 +14135,53 @@ def format_weekday_hud_tips(
                     f"🛒 刷店前囤【{ref_pot['summary_text']} +{ref_pot['total_ps']}体/{ref_pot['total_cost']}金】(+{ref_pot['total_net_ev']:.0f}EV)"
                 )
 
-        for it in store_items:
-            iid, price = it["id"], it["price"]
-            meta = STORE_ITEM_CATALOG.get(iid)
-            if not meta or meta.get("cat") != "buff" or gold < price:
-                continue
-            subcat = meta.get("subcat", "")
-            sid = meta.get("state_id")
-            days = meta.get("days", 3)
-            if sid and sid in active_states:
-                continue
-            has_sat = has_doumeki_in_lineup(state)
-            cov_trains = count_training_days_in_window(exp_r, days, has_sat_train=has_sat)
-            if subcat == "teammate_emoji":
-                panel_gain_h = int(best_cmd.get("total_stat_gain", 0) or 0)
-                em_h = _eval_teammate_emoji_shop_advice(
-                    price, state, exp_r, day_idx, cov_trains, panel_gain_h, eff_mates_now,
-                    gold, non_pot_spendable, has_sat, strategy=strategy,
-                )
-                if em_h["recommend"]:
-                    shop_alerts.append(f"🛒 {em_h['level']}【{meta['name']} {price}金】覆{cov_trains}训")
-            elif subcat in ("equip_boost_ps", "equip_boost_free"):
-                eb = eval_equip_boost_shop_advice(subcat, meta, price, state, scored_cmds, exp_r, day_idx, strategy=strategy)
-                if eb["recommend"]:
-                    shop_alerts.append(f"🛒 {eb['level']}【{meta['name']} {price}金】覆{eb['cov_trains']}训")
-            elif subcat == "ps_discount":
-                disc_pct = int(meta.get("discount_pct", 40) or 40)
-                per_save_h = 13 if disc_pct >= 60 else 9
-                finals_ps_ok_h = True
-                if exp_r >= 43:
-                    ps_base_h = max(0, ps - 26)
-                    est_ps_h = calc_stamina_potential_delta(
-                        ps_base_h, min(ps_cap, ps_base_h + cov_trains * per_save_h), state, is_weekend=False, strategy=strategy
+        if not is_match_day_round(state, exp_r):
+            for it in store_items:
+                iid, price = it["id"], it["price"]
+                meta = STORE_ITEM_CATALOG.get(iid)
+                if not meta or meta.get("cat") != "buff" or gold < price:
+                    continue
+                subcat = meta.get("subcat", "")
+                sid = meta.get("state_id")
+                days = meta.get("days", 3)
+                if sid and sid in active_states:
+                    continue
+                has_sat = has_doumeki_in_lineup(state)
+                cov_trains = count_training_days_in_window(exp_r, days, has_sat_train=has_sat)
+                if subcat == "teammate_emoji":
+                    panel_gain_h = int(best_cmd.get("total_stat_gain", 0) or 0)
+                    em_h = _eval_teammate_emoji_shop_advice(
+                        price, state, exp_r, day_idx, cov_trains, panel_gain_h, eff_mates_now,
+                        gold, non_pot_spendable, has_sat, strategy=strategy,
                     )
-                    finals_ps_ok_h = est_ps_h > _calc_finals_weekday_buff_gold_opp(gold, price, state, strategy=strategy) + 2.0
-                if spendable_gold >= price and cov_trains >= 2 and (exp_r in (1, 22) or day_idx in (1, 2, 3)) and finals_ps_ok_h:
-                    overflow_soon = wk_next_heal >= 30 and ps >= 110
-                    lbl = "必买" if (disc_pct >= 60 and cov_trains >= 3 and not overflow_soon) else "推荐"
-                    shop_alerts.append(f"🛒 {lbl}【{meta['name']} {price}金】省体{disc_pct}%覆{cov_trains}训")
-            elif subcat == "zero_fail":
-                breaks_res = spendable_gold < price
-                if best_zero_fail_unlock and best_zero_fail_unlock["net_gain"] >= (45.0 if breaks_res else 35.0):
-                    u = best_zero_fail_unlock
-                    lbl = "可买" if breaks_res else "必买"
-                    shop_alerts.append(f"🛒 {lbl}【{meta['name']} {price}金】锁0%救{u['name']}")
-                elif max_top_fail >= 12 and not breaks_res:
-                    shop_alerts.append(f"🛒 急救【{meta['name']} {price}金】锁0%失败")
+                    if em_h["recommend"]:
+                        shop_alerts.append(f"🛒 {em_h['level']}【{meta['name']} {price}金】覆{cov_trains}训")
+                elif subcat in ("equip_boost_ps", "equip_boost_free"):
+                    eb = eval_equip_boost_shop_advice(subcat, meta, price, state, scored_cmds, exp_r, day_idx, strategy=strategy)
+                    if eb["recommend"]:
+                        shop_alerts.append(f"🛒 {eb['level']}【{meta['name']} {price}金】覆{eb['cov_trains']}训")
+                elif subcat == "ps_discount":
+                    disc_pct = int(meta.get("discount_pct", 40) or 40)
+                    per_save_h = 13 if disc_pct >= 60 else 9
+                    finals_ps_ok_h = True
+                    if exp_r >= 43:
+                        ps_base_h = max(0, ps - 26)
+                        est_ps_h = calc_stamina_potential_delta(
+                            ps_base_h, min(ps_cap, ps_base_h + cov_trains * per_save_h), state, is_weekend=False, strategy=strategy
+                        )
+                        finals_ps_ok_h = est_ps_h > _calc_finals_weekday_buff_gold_opp(gold, price, state, strategy=strategy) + 2.0
+                    if spendable_gold >= price and cov_trains >= 2 and (exp_r in (1, 22) or day_idx in (1, 2, 3)) and finals_ps_ok_h:
+                        overflow_soon = wk_next_heal >= 30 and ps >= 110
+                        lbl = "必买" if (disc_pct >= 60 and cov_trains >= 3 and not overflow_soon) else "推荐"
+                        shop_alerts.append(f"🛒 {lbl}【{meta['name']} {price}金】省体{disc_pct}%覆{cov_trains}训")
+                elif subcat == "zero_fail":
+                    breaks_res = spendable_gold < price
+                    if best_zero_fail_unlock and best_zero_fail_unlock["net_gain"] >= (45.0 if breaks_res else 35.0):
+                        u = best_zero_fail_unlock
+                        lbl = "可买" if breaks_res else "必买"
+                        shop_alerts.append(f"🛒 {lbl}【{meta['name']} {price}金】锁0%救{u['name']}")
+                    elif max_top_fail >= 12 and not breaks_res:
+                        shop_alerts.append(f"🛒 急救【{meta['name']} {price}金】锁0%失败")
 
         bond_cands = []
         for it in store_items:
@@ -14273,52 +14300,53 @@ def extract_weekday_shop_badge(
         if ref_pot is not None:
             alerts.append(f"🛒 刷店前买{ref_pot['short_text']}")
 
-    # 3. 必买/高优持续 Buff（严守120金底仓与650金任务；周六加训禁买多日Buff；特训牛奶禁周五/周六；不设总条数截断，条件成立全部保留）
+    # 3. 必买/高优持续 Buff（严守120金底仓与650金任务；比赛日与周六加训禁买多日Buff；特训牛奶禁周五/周六；不设总条数截断，条件成立全部保留）
     has_sat = has_doumeki_in_lineup(state)
-    for it in store_items:
-        iid, price = it["id"], it["price"]
-        meta = STORE_ITEM_CATALOG.get(iid)
-        if not meta or meta.get("cat") != "buff" or gold < price:
-            continue
-        sid = meta.get("state_id")
-        if sid and sid in active_states:
-            continue
-        subcat = meta.get("subcat", "")
-        days = meta.get("days", 3)
-        cov_trains = count_training_days_in_window(exp_r, days, has_sat_train=has_sat)
-        if subcat == "zero_fail":
-            breaks_res = spendable_gold < price
-            if best_zf_gain >= (45.0 if breaks_res else 35.0):
-                lbl = "可买" if breaks_res else "必买"
-                alerts.append(f"🛒 {lbl}{meta['name']}")
-            elif max_top_fail >= 12 and not breaks_res:
-                alerts.append(f"🛒 急救{meta['name']}")
-        elif subcat == "teammate_emoji":
-            panel_gain_b = int(best_cmd.get("total_stat_gain", 0) or 0)
-            em_b = _eval_teammate_emoji_shop_advice(
-                price, state, exp_r, day_idx, cov_trains, panel_gain_b, eff_mates_now,
-                gold, non_pot_spendable, has_sat, strategy=strategy,
-            )
-            if em_b["recommend"]:
-                alerts.append(f"🛒 必买{meta['name']}")
-        elif subcat in ("equip_boost_ps", "equip_boost_free"):
-            eb = eval_equip_boost_shop_advice(subcat, meta, price, state, scored_cmds, exp_r, day_idx, strategy=strategy)
-            if eb["recommend"]:
-                alerts.append(f"🛒 {eb['level']}{meta['name']}")
-        elif subcat == "ps_discount" and spendable_gold >= price and cov_trains >= 2 and (exp_r in (1, 22) or day_idx in (1, 2, 3)):
-            disc_pct = int(meta.get("discount_pct", 40) or 40)
-            per_save_b = 13 if disc_pct >= 60 else 9
-            finals_ps_ok_b = True
-            if exp_r >= 43:
-                ps_base_b = max(0, ps - 26)
-                est_ps_b = calc_stamina_potential_delta(
-                    ps_base_b, min(ps_cap, ps_base_b + cov_trains * per_save_b), state, is_weekend=False, strategy=strategy
+    if not is_match_day_round(state, exp_r):
+        for it in store_items:
+            iid, price = it["id"], it["price"]
+            meta = STORE_ITEM_CATALOG.get(iid)
+            if not meta or meta.get("cat") != "buff" or gold < price:
+                continue
+            sid = meta.get("state_id")
+            if sid and sid in active_states:
+                continue
+            subcat = meta.get("subcat", "")
+            days = meta.get("days", 3)
+            cov_trains = count_training_days_in_window(exp_r, days, has_sat_train=has_sat)
+            if subcat == "zero_fail":
+                breaks_res = spendable_gold < price
+                if best_zf_gain >= (45.0 if breaks_res else 35.0):
+                    lbl = "可买" if breaks_res else "必买"
+                    alerts.append(f"🛒 {lbl}{meta['name']}")
+                elif max_top_fail >= 12 and not breaks_res:
+                    alerts.append(f"🛒 急救{meta['name']}")
+            elif subcat == "teammate_emoji":
+                panel_gain_b = int(best_cmd.get("total_stat_gain", 0) or 0)
+                em_b = _eval_teammate_emoji_shop_advice(
+                    price, state, exp_r, day_idx, cov_trains, panel_gain_b, eff_mates_now,
+                    gold, non_pot_spendable, has_sat, strategy=strategy,
                 )
-                finals_ps_ok_b = est_ps_b > _calc_finals_weekday_buff_gold_opp(gold, price, state, strategy=strategy) + 2.0
-            if finals_ps_ok_b:
-                overflow_soon = wk_next_heal >= 30 and ps >= 110
-                lbl = "必买" if (disc_pct >= 60 and cov_trains >= 3 and not overflow_soon) else "推荐"
-                alerts.append(f"🛒 {lbl}{meta['name']}")
+                if em_b["recommend"]:
+                    alerts.append(f"🛒 必买{meta['name']}")
+            elif subcat in ("equip_boost_ps", "equip_boost_free"):
+                eb = eval_equip_boost_shop_advice(subcat, meta, price, state, scored_cmds, exp_r, day_idx, strategy=strategy)
+                if eb["recommend"]:
+                    alerts.append(f"🛒 {eb['level']}{meta['name']}")
+            elif subcat == "ps_discount" and spendable_gold >= price and cov_trains >= 2 and (exp_r in (1, 22) or day_idx in (1, 2, 3)):
+                disc_pct = int(meta.get("discount_pct", 40) or 40)
+                per_save_b = 13 if disc_pct >= 60 else 9
+                finals_ps_ok_b = True
+                if exp_r >= 43:
+                    ps_base_b = max(0, ps - 26)
+                    est_ps_b = calc_stamina_potential_delta(
+                        ps_base_b, min(ps_cap, ps_base_b + cov_trains * per_save_b), state, is_weekend=False, strategy=strategy
+                    )
+                    finals_ps_ok_b = est_ps_b > _calc_finals_weekday_buff_gold_opp(gold, price, state, strategy=strategy) + 2.0
+                if finals_ps_ok_b:
+                    overflow_soon = wk_next_heal >= 30 and ps >= 110
+                    lbl = "必买" if (disc_pct >= 60 and cov_trains >= 3 and not overflow_soon) else "推荐"
+                    alerts.append(f"🛒 {lbl}{meta['name']}")
 
     # 4. 冲哨/满彩全器材熟练度道具（不设总条数截断，与免费/买药/Buff 各自独立保留）
     bond_cands = []

@@ -1,0 +1,679 @@
+/* ==========================================================================
+   HoopCoach 作战室 — 圣诞节日氛围层（25% 较为克制 · 日/夜双适配 · 拉绳一键收放）
+   仅在 html[data-festival="christmas"] 或收起态拉环可见时生效，守住 90% 数据区护眼可读性
+   ========================================================================== */
+
+:root {
+  --xmas-red: #d43140;
+  --xmas-red-deep: #b22230;
+  --xmas-pine: #167c5c;
+  --xmas-pine-deep: #115e46;
+  --xmas-gold: #e7a61a;
+  --xmas-cream: #fff9ec;
+  --xmas-frost-light: rgba(255, 255, 255, 0.92);
+  --xmas-frost-dark: rgba(196, 224, 255, 0.34);
+}
+
+/* ── 日间「冬日雪松球馆」：保留冷灰蓝护眼战术板，加入冬日冷暖双霞光与松红锚点 ── */
+html[data-festival="christmas"],
+html[data-festival="christmas"] body {
+  background-size: 22px 22px, 100% 100%, 100% 100%, 100% 100%, 100% 100%;
+}
+
+[data-theme="light"][data-festival="christmas"] {
+  --bg-pattern:
+    radial-gradient(rgba(36, 87, 214, 0.036) 1px, transparent 1px),
+    radial-gradient(ellipse 46% 240px at 16% 0%, rgba(22, 124, 92, 0.078), transparent 72%),
+    radial-gradient(ellipse 46% 240px at 84% 0%, rgba(212, 49, 64, 0.072), transparent 72%),
+    radial-gradient(ellipse 68% 220px at 50% 0%, rgba(231, 166, 26, 0.052), transparent 70%),
+    linear-gradient(180deg, #ebf2fa 0%, #e8eef6 340px);
+  --nav-active-bg: #15352d;
+  --nav-active-shadow: 2px 2px 0 #d43140;
+}
+
+[data-theme="light"][data-festival="christmas"] .brand-title span {
+  color: #cf2e3d;
+}
+
+[data-theme="light"][data-festival="christmas"] .brand-tag {
+  background: linear-gradient(135deg, #14634a 0%, #197a5b 100%);
+  border-color: #103229;
+  color: #fff9ec;
+  box-shadow: 1.5px 1.5px 0 rgba(231, 166, 26, 0.72);
+}
+
+[data-theme="light"][data-festival="christmas"] .topbar {
+  background: linear-gradient(180deg, rgba(252, 253, 255, 0.96) 0%, rgba(246, 250, 255, 0.93) 100%);
+  border-bottom: 1.5px solid rgba(212, 49, 64, 0.26);
+  box-shadow: 0 3px 14px rgba(22, 53, 94, 0.06);
+}
+
+[data-theme="light"][data-festival="christmas"] .action-btn-primary {
+  background: linear-gradient(135deg, #d43140 0%, #e35334 100%);
+  border-color: #162238;
+}
+
+[data-theme="light"][data-festival="christmas"] .action-btn-primary:hover {
+  background: linear-gradient(135deg, #be2533 0%, #d24426 100%);
+}
+
+[data-theme="light"][data-festival="christmas"] .seg-btn.active {
+  background: #164438;
+  border-color: #103229;
+  color: #ffffff;
+}
+
+/* ── 夜间「平安夜暖灯球馆」：深海军蓝夜空 + 暖灯金晕 + 翡翠松影 ── */
+[data-theme="dark"][data-festival="christmas"] {
+  --bg-pattern:
+    radial-gradient(rgba(168, 214, 255, 0.11) 1.15px, transparent 1.15px),
+    radial-gradient(ellipse 46% 260px at 16% 0%, rgba(28, 174, 128, 0.115), transparent 72%),
+    radial-gradient(ellipse 48% 260px at 84% 0%, rgba(238, 72, 86, 0.105), transparent 72%),
+    radial-gradient(ellipse 66% 240px at 50% 0%, rgba(255, 196, 82, 0.115), transparent 74%),
+    linear-gradient(180deg, #101f3b 0%, #0c1426 320px);
+  --nav-active-bg: #175c48;
+  --nav-active-shadow: 2px 2px 0 rgba(236, 72, 86, 0.95);
+}
+
+[data-theme="dark"][data-festival="christmas"] .brand-title span {
+  color: #ff6b78;
+}
+
+[data-theme="dark"][data-festival="christmas"] .brand-tag {
+  background: rgba(24, 140, 102, 0.28);
+  color: #ffd778;
+  border-color: rgba(255, 206, 98, 0.56);
+  box-shadow: 0 0 10px rgba(255, 198, 86, 0.16);
+}
+
+[data-theme="dark"][data-festival="christmas"] .topbar {
+  border-bottom: 1.5px solid rgba(255, 196, 92, 0.34);
+  box-shadow: 0 4px 20px rgba(255, 188, 72, 0.09);
+}
+
+[data-theme="dark"][data-festival="christmas"] .action-btn-primary {
+  background: linear-gradient(135deg, #e03e4d 0%, #ee6b3c 100%);
+}
+
+[data-theme="dark"][data-festival="christmas"] .action-btn-primary:hover {
+  background: linear-gradient(135deg, #ec4e5c 0%, #f5794b 100%);
+}
+
+[data-theme="dark"][data-festival="christmas"] .seg-btn.active {
+  background: rgba(24, 140, 102, 0.34);
+  border-color: rgba(255, 208, 102, 0.44);
+  color: #fff6df;
+}
+
+/* ── 25% 档克制面板 / KPI 冠军卡 / 5 位置最佳卡 / 今日进度条节日呼应 ── */
+
+/* 1. 面板标题左侧战术斜条：升级为圣诞红金渐变 */
+[data-festival="christmas"] .panel-head .panel-title::before {
+  background: linear-gradient(180deg, #d43140 0%, #e7a61a 100%);
+}
+
+[data-theme="dark"][data-festival="christmas"] .panel-head .panel-title::before {
+  background: linear-gradient(180deg, #ff5d6c 0%, #ffd15c 100%);
+  box-shadow: 0 0 8px rgba(255, 198, 92, 0.35);
+}
+
+/* 2. 主面板顶沿极薄微积雪霜檐（仅顶边 2px 内光 + 右上极轻小雪丘，不侵占内部空间） */
+[data-festival="christmas"] .panel {
+  position: relative;
+}
+
+[data-theme="light"][data-festival="christmas"] .panel {
+  border-top-color: rgba(182, 208, 240, 0.78);
+  box-shadow:
+    inset 0 2px 0 rgba(255, 255, 255, 0.96),
+    0 2px 10px rgba(22, 48, 86, 0.055);
+}
+
+[data-theme="dark"][data-festival="christmas"] .panel {
+  border-top-color: rgba(188, 220, 255, 0.38);
+  box-shadow:
+    inset 0 1.5px 0 rgba(214, 236, 255, 0.24),
+    3px 3px 0 rgba(4, 9, 20, 0.85);
+}
+
+/* 主面板顶沿立体蓬松雪盖（Nano Banana 真透明贴图，跨骑卡片顶边外沿，零侵占内部文字） */
+[data-festival="christmas"] .panel::after {
+  content: "";
+  position: absolute;
+  top: -11px;
+  right: 24px;
+  width: 138px;
+  height: 19px;
+  pointer-events: none;
+  z-index: 2;
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: 100% 100%;
+  background-image: url("../assets/xmas_snow_cap.png");
+  opacity: 0.96;
+  filter: drop-shadow(0 1.5px 2px rgba(56, 98, 158, 0.16));
+}
+
+[data-festival="christmas"] .panel:nth-of-type(even)::after {
+  top: -9px;
+  right: 54px;
+  width: 118px;
+  height: 16px;
+  transform: scaleX(-1);
+}
+
+[data-theme="dark"][data-festival="christmas"] .panel::after {
+  opacity: 0.94;
+  filter: brightness(0.88) saturate(1.08) drop-shadow(0 2px 6px rgba(132, 192, 255, 0.24));
+}
+
+[data-festival="christmas"] .panel.run-fold-panel::after {
+  display: none;
+}
+
+/* 3. KPI 四卡顶条圣诞配色韵律 + 冠军第一卡「冬青叶红浆果」精致角饰 */
+[data-festival="christmas"] .kpi-card:nth-child(1)::before {
+  height: 3.5px;
+  background: linear-gradient(90deg, #d43140 0%, #f2b82e 55%, #189b71 100%);
+}
+
+[data-festival="christmas"] .kpi-card:nth-child(2)::before {
+  background: linear-gradient(90deg, #167c5c 0%, #34b88d 100%);
+}
+
+[data-festival="christmas"] .kpi-card:nth-child(3)::before {
+  background: linear-gradient(90deg, #e7a61a 0%, #f6c750 100%);
+}
+
+[data-festival="christmas"] .kpi-card:nth-child(4)::before {
+  background: linear-gradient(90deg, #d43140 0%, #f06d7a 100%);
+}
+
+[data-theme="light"][data-festival="christmas"] .kpi-card:nth-child(1) {
+  background: linear-gradient(180deg, #fffdf8 0%, #fafcff 100%);
+  border-color: rgba(212, 49, 64, 0.26);
+}
+
+[data-theme="dark"][data-festival="christmas"] .kpi-card:nth-child(1) {
+  background: linear-gradient(180deg, rgba(255, 198, 92, 0.085) 0%, #131f38 68%);
+  border-color: rgba(255, 206, 102, 0.42);
+}
+
+/* 冠军 KPI 卡右下角小冬青叶与双红浆果点缀（完全远离数字与底部标签） */
+[data-festival="christmas"] .kpi-card:nth-child(1)::after {
+  content: "";
+  position: absolute;
+  right: 8px;
+  bottom: 7px;
+  width: 30px;
+  height: 22px;
+  pointer-events: none;
+  background-repeat: no-repeat;
+  background-size: contain;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 34 24' fill='none'%3E%3Cpath d='M16 14C11 10 6 10.5 3 15.5C6.8 15.8 9.2 18.2 10.6 20.4C13.6 18.4 15.2 16.5 16 14Z' fill='%23167C5C' stroke='%23102B22' stroke-width='1.1' stroke-linejoin='round'/%3E%3Cpath d='M17.8 13.8C22.4 9.5 27.6 9.8 31 14.8C27.2 15.4 25 17.8 23.6 20.2C20.5 18.2 18.8 16.4 17.8 13.8Z' fill='%231D946E' stroke='%23102B22' stroke-width='1.1' stroke-linejoin='round'/%3E%3Ccircle cx='16.8' cy='14.6' r='2.7' fill='%23D93240' stroke='%23101B33' stroke-width='1'/%3E%3Ccircle cx='13.9' cy='16.4' r='2.1' fill='%23E84856' stroke='%23101B33' stroke-width='0.95'/%3E%3Ccircle cx='19.6' cy='16.5' r='2.1' fill='%23E84856' stroke='%23101B33' stroke-width='0.95'/%3E%3Ccircle cx='16.1' cy='13.8' r='0.75' fill='%23FFF5E4'/%3E%3C/svg%3E");
+  opacity: 0.88;
+}
+
+[data-theme="dark"][data-festival="christmas"] .kpi-card:nth-child(1)::after {
+  filter: drop-shadow(0 0 4px rgba(255, 200, 96, 0.25));
+  opacity: 0.92;
+}
+
+/* 4. 5 位置最高分卡（is-best）冬日暖金圣诞光边 + 小冰晶水印 */
+[data-theme="light"][data-festival="christmas"] .pos-card.is-best {
+  border-color: rgba(212, 49, 64, 0.38);
+  box-shadow: 0 2px 10px rgba(212, 49, 64, 0.08);
+}
+
+[data-theme="light"][data-festival="christmas"] .pos-card.is-best::before {
+  height: 3px;
+  background: linear-gradient(90deg, #d43140 0%, #f2b82e 55%, #167c5c 100%);
+}
+
+[data-theme="dark"][data-festival="christmas"] .pos-card.is-best {
+  border-color: rgba(255, 202, 92, 0.52);
+  box-shadow: 0 0 14px rgba(255, 196, 82, 0.12), 2px 2px 0 rgba(4, 9, 20, 0.78);
+}
+
+[data-theme="dark"][data-festival="christmas"] .pos-card.is-best::before {
+  background: linear-gradient(90deg, #ff5d6c 0%, #ffd15c 55%, #2fd199 100%);
+}
+
+/* 5. 今日进度条（daily-strip）圣诞松绿/红金轻呼应 */
+[data-theme="light"][data-festival="christmas"] .daily-strip {
+  border-left: 3.5px solid #167c5c;
+  background: linear-gradient(90deg, rgba(22, 124, 92, 0.045) 0%, var(--surface) 24%);
+}
+
+[data-theme="dark"][data-festival="christmas"] .daily-strip {
+  border-left: 3.5px solid #2fd199;
+  background: linear-gradient(90deg, rgba(47, 209, 153, 0.09) 0%, var(--surface) 26%);
+}
+
+[data-festival="christmas"] .daily-strip-title::before {
+  background: linear-gradient(180deg, #d43140 0%, #e7a61a 100%);
+}
+
+[data-festival="christmas"] .daily-mini-dot.is-on {
+  background: #167c5c;
+  box-shadow: 0 0 0 1px rgba(231, 166, 26, 0.45);
+}
+
+[data-theme="dark"][data-festival="christmas"] .daily-mini-dot.is-on {
+  background: #2fd199;
+  box-shadow: 0 0 5px rgba(47, 209, 153, 0.45);
+}
+
+[data-theme="light"][data-festival="christmas"] .daily-pill.is-core.is-done {
+  border-color: rgba(22, 124, 92, 0.38);
+  background: rgba(22, 124, 92, 0.09);
+}
+
+[data-theme="light"][data-festival="christmas"] .pill {
+  border-color: rgba(22, 124, 92, 0.34);
+  background: rgba(22, 124, 92, 0.075);
+  color: #115741;
+}
+
+[data-theme="dark"][data-festival="christmas"] .pill {
+  border-color: rgba(255, 206, 102, 0.38);
+  background: rgba(255, 196, 82, 0.11);
+  color: #ffe299;
+}
+
+/* ── 允许篮球 Logo 顶部探出小圣诞帽 ── */
+.brand-logo {
+  position: relative;
+  overflow: visible;
+}
+
+.xmas-logo-hat {
+  position: absolute;
+  top: -12px;
+  right: -7px;
+  width: 24px;
+  height: 20px;
+  pointer-events: none;
+  transform-origin: 35% 88%;
+  filter: drop-shadow(0 1px 0 rgba(16, 27, 51, 0.16));
+  opacity: 0;
+  transform: translateY(-10px) rotate(-18deg) scale(0.75);
+  transition: opacity 0.22s ease;
+  z-index: 3;
+}
+
+[data-festival="christmas"] .xmas-logo-hat {
+  opacity: 1;
+  transform: translateY(0) rotate(8deg) scale(1);
+}
+
+.xmas-logo-hat.is-hat-drop {
+  animation: xmasHatDrop 0.48s cubic-bezier(0.34, 1.56, 0.64, 1) forwards;
+}
+
+.xmas-logo-hat.is-hat-popoff {
+  opacity: 1;
+  animation: xmasHatPopOff 0.36s cubic-bezier(0.4, 0, 0.85, 0.55) forwards;
+}
+
+@keyframes xmasHatDrop {
+  0% {
+    opacity: 0;
+    transform: translateY(-18px) rotate(-18deg) scale(0.72);
+  }
+  58% {
+    opacity: 1;
+    transform: translateY(2px) rotate(13deg) scale(1.06);
+  }
+  80% {
+    opacity: 1;
+    transform: translateY(-2px) rotate(5deg) scale(0.98);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) rotate(8deg) scale(1);
+  }
+}
+
+@keyframes xmasHatPopOff {
+  0% {
+    opacity: 1;
+    transform: translateY(0) rotate(8deg) scale(1);
+  }
+  32% {
+    opacity: 1;
+    transform: translateY(-10px) rotate(-12deg) scale(1.06);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-24px) translateX(8px) rotate(-42deg) scale(0.55);
+  }
+}
+
+/* ── 顶栏底边冬青松枝弧线彩灯串（16 盏立体小灯 + 3 簇冬青浆果结，零遮挡） ── */
+.xmas-garland-wrap {
+  position: absolute;
+  left: 50%;
+  top: 100%;
+  width: min(100%, 1380px);
+  height: 22px;
+  pointer-events: none;
+  overflow: visible;
+  z-index: 2;
+  opacity: 0;
+  transform: translateX(-50%) translateY(-10px) scaleY(0.42);
+  transform-origin: top center;
+  transition:
+    opacity 0.28s ease,
+    transform 0.36s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+[data-festival="christmas"] .xmas-garland-wrap {
+  opacity: 1;
+  transform: translateX(-50%) translateY(-1px) scaleY(1);
+}
+
+.xmas-garland-wrap.is-collapsing {
+  opacity: 0;
+  transform: translateX(-50%) translateY(-10px) scaleY(0.3);
+  transition:
+    opacity 0.26s ease 0.08s,
+    transform 0.32s cubic-bezier(0.5, 0, 0.75, 0) 0.06s;
+}
+
+.xmas-garland-svg {
+  width: 100%;
+  height: 22px;
+  display: block;
+  overflow: visible;
+}
+
+.xmas-garland-wire {
+  fill: none;
+  stroke: rgba(20, 88, 66, 0.56);
+  stroke-width: 1.65;
+  stroke-linecap: round;
+}
+
+[data-theme="dark"] .xmas-garland-wire {
+  stroke: rgba(140, 198, 224, 0.46);
+}
+
+.xmas-garland-pine-leaf {
+  fill: #17825f;
+  stroke: rgba(16, 40, 34, 0.62);
+  stroke-width: 0.7;
+}
+
+[data-theme="dark"] .xmas-garland-pine-leaf {
+  fill: #21a67a;
+  stroke: rgba(10, 26, 36, 0.75);
+}
+
+.xmas-garland-berry {
+  fill: #e03746;
+  stroke: rgba(16, 27, 51, 0.58);
+  stroke-width: 0.6;
+}
+
+[data-theme="dark"] .xmas-garland-berry {
+  fill: #ff5b6a;
+  filter: drop-shadow(0 0 3px rgba(255, 91, 106, 0.65));
+}
+
+.xmas-bulb-cap {
+  fill: #244038;
+}
+
+[data-theme="dark"] .xmas-bulb-cap {
+  fill: #587499;
+}
+
+.xmas-bulb {
+  transform-box: fill-box;
+  transform-origin: center top;
+  transition: opacity 0.22s ease, transform 0.22s ease, filter 0.22s ease;
+}
+
+.xmas-bulb-r { fill: #e03a48; }
+.xmas-bulb-g { fill: #f2b426; }
+.xmas-bulb-e { fill: #18a377; }
+.xmas-bulb-b { fill: #48a7f5; }
+
+.xmas-bulb-glint {
+  fill: #ffffff;
+  opacity: 0.72;
+  pointer-events: none;
+}
+
+[data-theme="light"] .xmas-bulb {
+  stroke: rgba(22, 34, 56, 0.52);
+  stroke-width: 0.85;
+}
+
+[data-theme="dark"] .xmas-bulb-r {
+  fill: #ff5d6c;
+  filter: drop-shadow(0 0 6px rgba(255, 93, 108, 0.88));
+}
+[data-theme="dark"] .xmas-bulb-g {
+  fill: #ffd15c;
+  filter: drop-shadow(0 0 6.5px rgba(255, 209, 92, 0.92));
+}
+[data-theme="dark"] .xmas-bulb-e {
+  fill: #3ce0a8;
+  filter: drop-shadow(0 0 6px rgba(60, 224, 168, 0.82));
+}
+[data-theme="dark"] .xmas-bulb-b {
+  fill: #70c8ff;
+  filter: drop-shadow(0 0 6px rgba(112, 200, 255, 0.84));
+}
+
+[data-festival="christmas"][data-theme="dark"] .xmas-bulb-group:nth-child(odd) .xmas-bulb {
+  animation: xmasBulbBreathe 3.0s ease-in-out infinite;
+}
+
+[data-festival="christmas"][data-theme="dark"] .xmas-bulb-group:nth-child(even) .xmas-bulb {
+  animation: xmasBulbBreathe 3.0s ease-in-out 1.5s infinite;
+}
+
+[data-festival="christmas"][data-theme="light"] .xmas-bulb-group:nth-child(odd) .xmas-bulb {
+  animation: xmasBulbGlint 3.8s ease-in-out infinite;
+}
+
+[data-festival="christmas"][data-theme="light"] .xmas-bulb-group:nth-child(even) .xmas-bulb {
+  animation: xmasBulbGlint 3.8s ease-in-out 1.9s infinite;
+}
+
+.xmas-bulb-group.is-bulb-off .xmas-bulb {
+  animation: none !important;
+  opacity: 0.18;
+  filter: grayscale(0.75);
+  transform: scale(0.68);
+}
+
+.xmas-bulb-group.is-bulb-off .xmas-bulb-glint {
+  opacity: 0;
+}
+
+.xmas-bulb-group.is-bulb-pop .xmas-bulb {
+  animation: xmasBulbPopIn 0.42s cubic-bezier(0.34, 1.56, 0.64, 1) both;
+}
+
+@keyframes xmasBulbBreathe {
+  0%, 100% { opacity: 0.98; }
+  50% { opacity: 0.64; }
+}
+
+@keyframes xmasBulbGlint {
+  0%, 100% { opacity: 0.96; }
+  50% { opacity: 0.78; }
+}
+
+@keyframes xmasBulbPopIn {
+  0% {
+    opacity: 0.14;
+    transform: scale(0.45);
+    filter: brightness(0.8);
+  }
+  52% {
+    opacity: 1;
+    transform: scale(1.36);
+    filter: brightness(1.42) drop-shadow(0 0 8px rgba(255, 224, 128, 0.95));
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+/* ── 顶栏右下沿：魔法拉绳圣诞球挂饰（唯一开关本体，无文字 tooltip） ── */
+.topbar-inner {
+  position: relative;
+}
+
+.xmas-pull-cord {
+  position: absolute;
+  top: 100%;
+  right: 2px;
+  width: 30px;
+  height: 36px;
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  z-index: 5;
+  display: inline-flex;
+  align-items: flex-start;
+  justify-content: center;
+  transform-origin: 50% 0%;
+  -webkit-tap-highlight-color: transparent;
+  transition: opacity 0.22s ease, filter 0.22s ease, color 0.2s ease;
+}
+
+.xmas-pull-cord:focus-visible {
+  outline: 2px solid var(--xmas-gold);
+  outline-offset: 2px;
+  border-radius: 999px;
+}
+
+.xmas-pull-cord-inner {
+  display: inline-flex;
+  align-items: flex-start;
+  justify-content: center;
+  width: 30px;
+  height: 36px;
+  transform-origin: 50% 0%;
+  transition: transform 0.14s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* 按住瞬间即刻下拉：模拟真实拉绳阻尼手感 */
+.xmas-pull-cord:active .xmas-pull-cord-inner {
+  transform: translateY(6px) scaleY(1.12) scaleX(0.95);
+}
+
+/* 开启态：饱满漫画硬边圣诞球，悬停轻晃 */
+.xmas-pull-cord.is-on {
+  opacity: 0.98;
+}
+
+.xmas-pull-cord.is-on:hover .xmas-pull-cord-inner {
+  animation: xmasCordSwing 0.85s ease-in-out;
+}
+
+[data-theme="dark"] .xmas-pull-cord.is-on {
+  filter: drop-shadow(0 2px 8px rgba(255, 198, 86, 0.44));
+}
+
+/* 收起态：清透冰灰蓝素色小雪花拉环（修复暗色发黑，零干扰，悬停浮现微光） */
+.xmas-pull-cord.is-off {
+  opacity: 0.42;
+  color: #6b7f9e;
+  height: 25px;
+}
+
+[data-theme="dark"] .xmas-pull-cord.is-off {
+  opacity: 0.46;
+  color: #9cb4dc;
+}
+
+.xmas-pull-cord.is-off .xmas-pull-cord-inner {
+  height: 25px;
+}
+
+.xmas-pull-cord.is-off:hover {
+  opacity: 0.95;
+  color: #2457d6;
+}
+
+[data-theme="dark"] .xmas-pull-cord.is-off:hover {
+  opacity: 0.96;
+  color: #eef5ff;
+  filter: drop-shadow(0 0 6px rgba(178, 214, 255, 0.52));
+}
+
+.xmas-pull-cord.is-off:hover .xmas-pull-cord-inner {
+  transform: translateY(2px) scale(1.08);
+}
+
+/* 拉绳点击释放：更有劲的下拉回弹 + 轻微余摆 */
+.xmas-pull-cord.is-pulling .xmas-pull-cord-inner {
+  animation: xmasCordPull 0.48s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes xmasCordSwing {
+  0%   { transform: rotate(0deg); }
+  22%  { transform: rotate(10deg); }
+  48%  { transform: rotate(-8deg); }
+  74%  { transform: rotate(4.5deg); }
+  100% { transform: rotate(0deg); }
+}
+
+@keyframes xmasCordPull {
+  0%   { transform: translateY(0) scaleY(1) rotate(0deg); }
+  24%  { transform: translateY(11px) scaleY(1.16) scaleX(0.94) rotate(0deg); }
+  52%  { transform: translateY(-3px) scaleY(0.92) scaleX(1.05) rotate(-6deg); }
+  74%  { transform: translateY(2.5px) scaleY(1.03) rotate(4deg); }
+  88%  { transform: translateY(-0.5px) rotate(-2deg); }
+  100% { transform: translateY(0) scaleY(1) rotate(0deg); }
+}
+
+.xmas-cord-svg {
+  width: 30px;
+  height: 100%;
+  display: block;
+  overflow: visible;
+}
+
+/* ── 背景多层次飘雪与拉绳星芒 Canvas ── */
+.xmas-snow-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 35;
+}
+
+@media (max-width: 820px) {
+  .xmas-pull-cord {
+    right: 4px;
+  }
+}
+
+/* ── 严格尊重系统「减少动态效果」 ── */
+@media (prefers-reduced-motion: reduce) {
+  .xmas-logo-hat,
+  .xmas-logo-hat.is-hat-drop,
+  .xmas-logo-hat.is-hat-popoff,
+  .xmas-bulb,
+  .xmas-pull-cord.is-on:hover .xmas-pull-cord-inner,
+  .xmas-pull-cord.is-pulling .xmas-pull-cord-inner {
+    animation: none !important;
+  }
+  .xmas-garland-wrap,
+  .xmas-garland-wrap.is-collapsing {
+    transition: opacity 0.12s ease !important;
+  }
+}
