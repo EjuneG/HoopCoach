@@ -82,7 +82,12 @@ _WIN_PILL_KEY = "#010203"
 _WIN_FONT_FAMILY = "Microsoft YaHei UI" if IS_WINDOWS else "Noto Sans CJK SC"
 
 
-def _pil_rgba_to_tk_photo(img, bg_hex: Optional[str] = None, transparent_key_hex: Optional[str] = None):
+def _pil_rgba_to_tk_photo(
+    img,
+    bg_hex: Optional[str] = None,
+    transparent_key_hex: Optional[str] = None,
+    master=None,
+):
     """将 Pillow RGBA 图像安全转换为 Tkinter ImageTk.PhotoImage，可选透明键色去毛边合成。"""
     if not PIL_AVAILABLE or img is None:
         return None
@@ -90,6 +95,7 @@ def _pil_rgba_to_tk_photo(img, bg_hex: Optional[str] = None, transparent_key_hex
         from PIL import Image, ImageTk
 
         rgba = img.convert("RGBA")
+        kwargs = {"master": master} if master is not None else {}
         if transparent_key_hex:
             # 将有效不透明/描边/阴影像素合在深墨蓝 (#142342) 底上，外缘纯透明区域填透明键色，杜绝品红毛边
             kr = int(transparent_key_hex[1:3], 16)
@@ -100,14 +106,14 @@ def _pil_rgba_to_tk_photo(img, bg_hex: Optional[str] = None, transparent_key_hex
             alpha_mask = rgba.getchannel("A").point(lambda a: 255 if a >= 96 else 0)
             out_rgb = Image.new("RGB", rgba.size, (kr, kg, kb))
             out_rgb.paste(comp, (0, 0), alpha_mask)
-            return ImageTk.PhotoImage(out_rgb)
+            return ImageTk.PhotoImage(out_rgb, **kwargs)
         if bg_hex:
             br = int(bg_hex[1:3], 16)
             bg_g = int(bg_hex[3:5], 16)
             bb = int(bg_hex[5:7], 16)
             flat = Image.new("RGBA", rgba.size, (br, bg_g, bb, 255))
-            return ImageTk.PhotoImage(Image.alpha_composite(flat, rgba).convert("RGB"))
-        return ImageTk.PhotoImage(rgba)
+            return ImageTk.PhotoImage(Image.alpha_composite(flat, rgba).convert("RGB"), **kwargs)
+        return ImageTk.PhotoImage(rgba, **kwargs)
     except Exception:
         return None
 
@@ -115,27 +121,76 @@ def _pil_rgba_to_tk_photo(img, bg_hex: Optional[str] = None, transparent_key_hex
 class _TkGLibShim:
     def __init__(self, root):
         self._root = root
+        self._jobs: set = set()
+        self._closed: bool = False
 
     def timeout_add(self, interval_ms: int, callback):
+        if self._closed or self._root is None:
+            return None
+        job_holder: list = [None]
+
         def _tick():
+            jid = job_holder[0]
+            if jid is not None:
+                self._jobs.discard(jid)
+                job_holder[0] = None
+            if self._closed or self._root is None:
+                return
             try:
                 keep_going = callback()
             except Exception as exc:
                 storage_io.log_throttled_error("win_floating_hud.glib_timeout", exc)
                 keep_going = True
-            if keep_going is not False:
+            if keep_going is not False and not self._closed and self._root is not None:
                 try:
-                    self._root.after(interval_ms, _tick)
+                    nxt = self._root.after(interval_ms, _tick)
+                    job_holder[0] = nxt
+                    self._jobs.add(nxt)
                 except Exception:
                     pass
 
-        self._root.after(interval_ms, _tick)
+        try:
+            jid = self._root.after(interval_ms, _tick)
+            job_holder[0] = jid
+            self._jobs.add(jid)
+            return jid
+        except Exception:
+            return None
 
     def idle_add(self, callback, *args):
+        if self._closed or self._root is None:
+            return None
+        job_holder: list = [None]
+
+        def _run_idle():
+            jid = job_holder[0]
+            if jid is not None:
+                self._jobs.discard(jid)
+                job_holder[0] = None
+            if self._closed or self._root is None:
+                return
+            callback(*args)
+
         try:
-            self._root.after(1, lambda: callback(*args))
+            jid = self._root.after(1, _run_idle)
+            job_holder[0] = jid
+            self._jobs.add(jid)
+            return jid
         except Exception:
-            pass
+            return None
+
+    def cancel_all(self) -> None:
+        self._closed = True
+        root = self._root
+        jobs = list(self._jobs)
+        self._jobs.clear()
+        if root is not None:
+            for jid in jobs:
+                try:
+                    root.after_cancel(jid)
+                except Exception:
+                    pass
+        self._root = None
 
 
 class _TkGtkShim:
@@ -146,13 +201,19 @@ class _TkGtkShim:
         return False
 
     def main_iteration(self):
+        if self._root is None:
+            return
         try:
             self._root.update_idletasks()
         except Exception:
             pass
 
     def main(self):
-        self._root.mainloop()
+        if self._root is not None:
+            self._root.mainloop()
+
+    def detach(self) -> None:
+        self._root = None
 
 
 class WindowsFloatingHUD(HUDControllerBase):
@@ -664,10 +725,10 @@ class WindowsFloatingHUD(HUDControllerBase):
                     drag_status=drag_status,
                 )
             if IS_WINDOWS:
-                photo = _pil_rgba_to_tk_photo(img, transparent_key_hex=_WIN_PILL_KEY)
+                photo = _pil_rgba_to_tk_photo(img, transparent_key_hex=_WIN_PILL_KEY, master=self.root)
                 bg_c = _WIN_PILL_KEY
             else:
-                photo = _pil_rgba_to_tk_photo(img, bg_hex=_WIN_PAPER_BG)
+                photo = _pil_rgba_to_tk_photo(img, bg_hex=_WIN_PAPER_BG, master=self.root)
                 bg_c = _WIN_PAPER_BG
             if photo is None:
                 return False
@@ -924,6 +985,32 @@ class WindowsFloatingHUD(HUDControllerBase):
         except Exception:
             pass
 
+    def _clear_tk_image_refs(self) -> None:
+        """在主线程销毁 Tk 窗口前释放全部 ImageTk.PhotoImage 引用，防止滞留到子线程 GC 触发 Tcl_AsyncDelete。"""
+        for attr in ("_slot_pill_lbl", "_header_avatar_lbl"):
+            lbl = getattr(self, attr, None)
+            if lbl is not None:
+                try:
+                    lbl.configure(image="")
+                except Exception:
+                    pass
+        frame = getattr(self, "_equip_strip_frame", None)
+        if frame is not None:
+            try:
+                for child in list(frame.winfo_children()):
+                    try:
+                        child.destroy()
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+        self._slot_pill_photo = None
+        self._header_avatar_photo = None
+        if isinstance(getattr(self, "_equip_strip_photos", None), list):
+            self._equip_strip_photos.clear()
+        else:
+            self._equip_strip_photos = []
+
     def close_cleanly(self, quit_main_loop: bool = True):
         if self._closing:
             return
@@ -932,6 +1019,12 @@ class WindowsFloatingHUD(HUDControllerBase):
         self._cancel_pred_timeout()
         self._cancel_prewarm_job()
         self._cancel_drag_anim_job()
+        glib = getattr(self, "GLib", None)
+        if glib is not None and hasattr(glib, "cancel_all"):
+            try:
+                glib.cancel_all()
+            except Exception:
+                pass
         try:
             self.badge_pool.destroy_all()
             try:
@@ -940,6 +1033,8 @@ class WindowsFloatingHUD(HUDControllerBase):
                 pass
         except Exception:
             pass
+        # 必须在 root/master destroy 之前在主线程释放所有 PhotoImage，杜绝子线程 GC 析构 Tcl 句柄
+        self._clear_tk_image_refs()
         try:
             self.body_win.withdraw()
             self.body_win.destroy()
@@ -953,6 +1048,12 @@ class WindowsFloatingHUD(HUDControllerBase):
             self.root.destroy()
         except Exception:
             pass
+        gtk = getattr(self, "Gtk", None)
+        if gtk is not None and hasattr(gtk, "detach"):
+            try:
+                gtk.detach()
+            except Exception:
+                pass
 
     def _on_header_avatar_char(self, char_id: Optional[int]) -> None:
         self._active_char_id = char_id
@@ -1008,7 +1109,7 @@ class WindowsFloatingHUD(HUDControllerBase):
             return
         try:
             av = load_q_avatar_rgba(getattr(self, "_active_char_id", None), size_px=24, ring_width_px=2)
-            photo = _pil_rgba_to_tk_photo(av, bg_hex=_WIN_HEADER_BG)
+            photo = _pil_rgba_to_tk_photo(av, bg_hex=_WIN_HEADER_BG, master=self.root)
             if photo is not None:
                 self._header_avatar_photo = photo
                 lbl.configure(image=photo, bg=_WIN_HEADER_BG)
@@ -1050,10 +1151,10 @@ class WindowsFloatingHUD(HUDControllerBase):
                 show_avatar=True,
             )
             if IS_WINDOWS:
-                photo = _pil_rgba_to_tk_photo(img, transparent_key_hex=_WIN_PILL_KEY)
+                photo = _pil_rgba_to_tk_photo(img, transparent_key_hex=_WIN_PILL_KEY, master=self.root)
                 bg_c = _WIN_PILL_KEY
             else:
-                photo = _pil_rgba_to_tk_photo(img, bg_hex=_WIN_PAPER_BG)
+                photo = _pil_rgba_to_tk_photo(img, bg_hex=_WIN_PAPER_BG, master=self.root)
                 bg_c = _WIN_PAPER_BG
             if photo is None:
                 return False
@@ -1100,7 +1201,7 @@ class WindowsFloatingHUD(HUDControllerBase):
                     try:
                         with Image.open(icon_path) as im:
                             im_r = im.convert("RGBA").resize((19, 19), Image.Resampling.LANCZOS)
-                            ph = _pil_rgba_to_tk_photo(im_r, bg_hex="#EEF4FF")
+                            ph = _pil_rgba_to_tk_photo(im_r, bg_hex="#EEF4FF", master=self.root)
                             if ph is not None:
                                 self._equip_strip_photos.append(ph)
                                 self.tk.Label(chip, image=ph, bg="#EEF4FF", bd=0).pack(side="left", padx=(0, 2))

@@ -1330,6 +1330,8 @@ class TestWindowsFloatingHudGlue(unittest.TestCase):
 
     @unittest.skipUnless(win_diegetic_hud.PIL_AVAILABLE, "当前环境未安装 Pillow")
     def test_pregame_card_and_native_slot_pill_never_fallback_to_ribbon(self) -> None:
+        import gc
+        import threading
         import tkinter as tk
         import game_constants
         import win_floating_hud
@@ -1451,13 +1453,48 @@ class TestWindowsFloatingHudGlue(unittest.TestCase):
             self.assertTrue(hud._slot_pill_lbl.winfo_ismapped())
             self.assertFalse(hud._ribbon_frame.winfo_ismapped())
             self.assertEqual(hud.body_win.state(), "withdrawn")
+
+            # 6) close_cleanly 必须清空 PhotoImage 与 GLib/Gtk 定时引用，防止滞留到后续子线程 GC 触发 Tcl_AsyncDelete
+            hud.close_cleanly(quit_main_loop=False)
+            self.assertIsNone(hud._slot_pill_photo)
+            self.assertIsNone(hud._header_avatar_photo)
+            self.assertEqual(hud._equip_strip_photos, [])
+            self.assertIsNone(hud.GLib._root)
+            self.assertEqual(hud.GLib._jobs, set())
+            self.assertIsNone(hud.Gtk._root)
         finally:
             if hud is not None:
-                hud.close_cleanly(quit_main_loop=False)
+                try:
+                    hud.close_cleanly(quit_main_loop=False)
+                except Exception:
+                    pass
+                hud = None
+            if master is not None:
+                try:
+                    master.update_idletasks()
+                except Exception:
+                    pass
+                try:
+                    master.destroy()
+                except Exception:
+                    pass
+                master = None
+            # 在创建 Tk 的主线程内强制同步回收全部 Tcl/Tk 与 PhotoImage 句柄
+            gc.collect()
+
+        # 回归守卫：后续工作线程触发 GC 时不得残留任何 Tcl/Tk 句柄导致跨线程析构崩溃
+        worker_err: list[BaseException] = []
+
+        def _bg_gc():
             try:
-                master.destroy()
-            except Exception:
-                pass
+                gc.collect()
+            except BaseException as exc:  # pragma: no cover
+                worker_err.append(exc)
+
+        t = threading.Thread(target=_bg_gc, daemon=True)
+        t.start()
+        t.join(timeout=5.0)
+        self.assertEqual(worker_err, [])
 
 
 if __name__ == "__main__":
