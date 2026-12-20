@@ -914,14 +914,14 @@ def render_mascot_sticker_image(
     try:
         pal = theme if isinstance(theme, dict) else THEME
         scale = 2
-        offset = 2
+        offset = 2 if size <= 50 else max(2, int(round(size * 0.05)))
         out_w = size + offset
         out_h = size + offset
         w2, h2 = out_w * scale, out_h * scale
         s2 = size * scale
         off2 = offset * scale
-        rad2 = 11 * scale
-        border_w = 2 * scale
+        rad2 = max(8 * scale, int(round(size * 0.25 * scale)))
+        border_w = max(2 * scale, int(round(size * 0.05 * scale)))
 
         bg_r, bg_g, bg_b = _parse_hex_rgb(bg_hex)
         dark_bg = (bg_r * 0.299 + bg_g * 0.587 + bg_b * 0.114) < 128
@@ -986,7 +986,8 @@ def render_mascot_sticker_image(
         # 圣诞彩蛋：贴纸右上角斜戴漫画硬边迷你圣诞帽（固定深墨轮廓 + 蓬松云朵绒边，日/夜双态皆通透立体）
         if santa_hat:
             hat_ink = "#18243D"
-            lw = max(2, int(round(1.45 * scale)))
+            hat_sc = max(1.0, float(size) / 40.0)
+            lw = max(2, int(round(1.45 * scale * hat_sc)))
             # 红帽身（右上轻巧斜扣，曲线圆润不压人物眉眼）
             hat_poly = [
                 (int(s2 * 0.47), int(s2 * 0.22)),
@@ -1095,13 +1096,14 @@ def render_xmas_garland_image(
         w2, h2 = iw * scale, ih * scale
         img = Image.new("RGBA", (w2, h2), bg_hex)
 
-        # 舒缓 4 拱对称细灯丝（适配 15px 固定高度，预留上下柔光羽化区）
+        # 舒缓 4 拱对称细灯丝（按实际画布高度相对 15px 基准等比缩放，适配 100%~200% HiDPI）
+        hs = max(0.8, float(ih) / float(_XMAS_GARLAND_FULL_H))
         seg_count = 4
         seg_w = w2 / float(seg_count)
         wire_pts: list[tuple[float, float]] = []
         steps_per_seg = 24
-        y_top = min(2.8, max(1.0, h2 * 0.09))
-        max_sag = min(max(2.0, h2 - 19.0), 6.4)
+        y_top = min(2.8 * hs, max(1.0, h2 * 0.09))
+        max_sag = min(max(2.0 * hs, h2 - 19.0 * hs), 6.4 * hs)
         for s in range(seg_count):
             x0 = s * seg_w
             for st in range(steps_per_seg + (1 if s == seg_count - 1 else 0)):
@@ -1115,7 +1117,7 @@ def render_xmas_garland_image(
         wdraw = ImageDraw.Draw(wire_layer)
         wire_rgba = (94, 126, 178, 175) if is_dark else (148, 168, 200, 200)
         if len(wire_pts) >= 2:
-            wdraw.line(wire_pts, fill=wire_rgba, width=max(1, int(round(1.0 * scale))), joint="curve")
+            wdraw.line(wire_pts, fill=wire_rgba, width=max(1, int(round(1.0 * scale * hs))), joint="curve")
         img = Image.alpha_composite(img, wire_layer)
 
         # 对称分布的纤巧水滴仙女灯（12 颗默认按 4 拱 × 每拱 u=0.22/0.50/0.78 排布）
@@ -1139,58 +1141,65 @@ def render_xmas_garland_image(
             for i in range(bulb_n):
                 bulb_xs.append((i + 0.5) * (w2 / float(bulb_n)))
 
+        bulb_out_w = max(1, int(round(1.0 * hs)))
         for i, bx in enumerate(bulb_xs):
             local_u = (bx % seg_w) / seg_w
             arch = 4.0 * local_u * (1.0 - local_u)
             wire_y = y_top + arch * max_sag
-            by = min(h2 - 7.6, wire_y + 4.8)
+            by = min(h2 - 7.6 * hs, wire_y + 4.8 * hs)
             lit = bool(bulb_lit[i])
 
             # 迷你古铜金小灯座
             bdraw.rounded_rectangle(
-                [bx - 1.9, wire_y - 0.5, bx + 1.9, wire_y + 2.2],
-                radius=1,
+                [bx - 1.9 * hs, wire_y - 0.5 * hs, bx + 1.9 * hs, wire_y + 2.2 * hs],
+                radius=max(1, int(round(1.0 * hs))),
                 fill=cap_col,
             )
 
-            rx = 3.1
-            ry = 4.0
+            rx = 3.1 * hs
+            ry = 4.0 * hs
             if lit:
                 col_hex = palette[i % len(palette)]
                 cr, cg, cb = _parse_hex_rgb(col_hex)
                 if is_dark:
-                    gdraw.ellipse([bx - 7.2, by - 6.8, bx + 7.2, by + 7.2], fill=(cr, cg, cb, 140))
-                    gdraw.ellipse([bx - 4.0, by - 4.0, bx + 4.0, by + 4.2], fill=(255, 245, 220, 90))
+                    gdraw.ellipse([bx - 7.2 * hs, by - 6.8 * hs, bx + 7.2 * hs, by + 7.2 * hs], fill=(cr, cg, cb, 140))
+                    gdraw.ellipse([bx - 4.0 * hs, by - 4.0 * hs, bx + 4.0 * hs, by + 4.2 * hs], fill=(255, 245, 220, 90))
                     bdraw.ellipse(
                         [bx - rx, by - ry, bx + rx, by + ry],
                         fill=(cr, cg, cb, 255),
                         outline=(255, 248, 232, 130),
-                        width=1,
+                        width=bulb_out_w,
                     )
-                    bdraw.ellipse([bx - 1.3, by - 2.0, bx + 0.9, by + 0.3], fill=(255, 252, 242, 235))
+                    bdraw.ellipse(
+                        [bx - 1.3 * hs, by - 2.0 * hs, bx + 0.9 * hs, by + 0.3 * hs],
+                        fill=(255, 252, 242, 235),
+                    )
                 else:
-                    gdraw.ellipse([bx - 6.0, by - 5.6, bx + 6.0, by + 6.0], fill=(cr, cg, cb, 64))
+                    gdraw.ellipse([bx - 6.0 * hs, by - 5.6 * hs, bx + 6.0 * hs, by + 6.0 * hs], fill=(cr, cg, cb, 64))
                     dr, dg, db = _parse_hex_rgb(_darken_hex(col_hex, 0.78))
                     bdraw.ellipse(
                         [bx - rx, by - ry, bx + rx, by + ry],
                         fill=(cr, cg, cb, 248),
                         outline=(dr, dg, db, 155),
-                        width=1,
+                        width=bulb_out_w,
                     )
-                    bdraw.ellipse([bx - 1.3, by - 2.0, bx + 0.7, by - 0.1], fill=(255, 255, 255, 225))
+                    bdraw.ellipse(
+                        [bx - 1.3 * hs, by - 2.0 * hs, bx + 0.7 * hs, by - 0.1 * hs],
+                        fill=(255, 255, 255, 225),
+                    )
             else:
                 bdraw.ellipse(
                     [bx - rx, by - ry, bx + rx, by + ry],
                     fill=off_fill,
                     outline=off_out,
-                    width=1,
+                    width=bulb_out_w,
                 )
 
         # 统一高斯柔光模糊 + 上下边缘平滑渐隐，彻底杜绝光晕平切边
-        glow_blur = 3.6 if is_dark else 2.4
+        glow_blur = (3.6 if is_dark else 2.4) * hs
         glow_layer = glow_layer.filter(ImageFilter.GaussianBlur(radius=glow_blur))
         if h2 >= 12:
-            fade_h = min(6, h2 // 4)
+            fade_h = min(max(6, int(round(6 * hs))), h2 // 4)
             g_alpha = glow_layer.split()[3]
             px = g_alpha.load()
             if px is not None:
@@ -1563,6 +1572,7 @@ class _PillButton(tk.Canvas if tk is not None else object):
         disabled_fg: str = "#93A3BE",
         state: str = "normal",
     ) -> None:
+        self._parent_ref = parent
         self._text = str(text)
         self._command = command
         self._font = font or (FONT_FAMILY, 9, "bold")
@@ -1610,18 +1620,28 @@ class _PillButton(tk.Canvas if tk is not None else object):
         self.bind("<ButtonRelease-1>", self._on_release, add="+")
         self._redraw(force=True)
 
+    def _icon_gap_px(self) -> int:
+        if not (self._icon and self._text):
+            return 0
+        return max(4, int(round(self._icon_size * 0.5)))
+
     def _measure_natural_size(self) -> tuple[int, int]:
         tw, th = len(self._text) * 11, 16
         if tkfont is not None:
             try:
-                fobj = tkfont.Font(font=self._font)
+                fobj = tkfont.Font(root=self._parent_ref, font=self._font)
                 tw = int(fobj.measure(self._text)) if self._text else 0
                 th = max(13, int(fobj.metrics("linespace")))
             except Exception:
                 pass
-        icon_extra = (self._icon_size + (6 if self._text else 0)) if self._icon else 0
+        icon_extra = (self._icon_size + self._icon_gap_px()) if self._icon else 0
         w = max(self._min_width, tw + icon_extra + self._padx * 2)
-        h = int(self._fixed_height) if self._fixed_height is not None else max(24, th + self._pady * 2)
+        border_extra = (self._border_w * 2) if self._border else 0
+        min_content_h = max(th, self._icon_size if self._icon else 0) + self._pady * 2 + border_extra
+        if self._fixed_height is not None:
+            h = max(int(self._fixed_height), min_content_h)
+        else:
+            h = max(24, min_content_h)
         return max(16, w), max(18, h)
 
     def _on_configure(self, _event=None) -> None:
@@ -1693,7 +1713,7 @@ class _PillButton(tk.Canvas if tk is not None else object):
             except Exception:
                 tw = len(self._text) * 10
         icon_w = self._icon_size if self._icon else 0
-        gap = 6 if (self._icon and self._text) else 0
+        gap = self._icon_gap_px()
 
         icon_cx = None
         if self._align == "left":
@@ -2055,15 +2075,16 @@ class _ToggleSwitch(tk.Canvas if tk is not None else object):
             draw = ImageDraw.Draw(img)
             draw.rounded_rectangle([0, 0, w2 - 1, h2 - 1], radius=h2 // 2, fill=track_col)
 
-            pad = int(round(2.6 * scale))
+            pad = max(4, int(round(h2 * 0.125)))
             d = h2 - pad * 2
             kx0 = pad + (w2 - pad * 2 - d) * p
             ky0 = pad
             # 用独立透明图层合成极柔和滑块底影，避免直接盖灰
             sh_layer = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
             sh_draw = ImageDraw.Draw(sh_layer)
+            sh_dy = max(scale, int(round(h2 * 0.045)))
             sh_draw.ellipse(
-                [kx0, ky0 + scale, kx0 + d, ky0 + d + scale],
+                [kx0, ky0 + sh_dy, kx0 + d, ky0 + d + sh_dy],
                 fill=(16, 27, 51, 42),
             )
             img = Image.alpha_composite(img, sh_layer)
@@ -2084,7 +2105,7 @@ class _ToggleSwitch(tk.Canvas if tk is not None else object):
         try:
             self.delete("all")
             self.create_rectangle(0, 0, self._sw_w - 1, self._sw_h - 1, fill=track_col, outline=track_col)
-            pad = 3
+            pad = max(2, int(round(self._sw_h * 0.13)))
             d = self._sw_h - pad * 2
             kx = pad + (self._sw_w - pad * 2 - d) * p
             self.create_oval(kx, pad, kx + d, pad + d, fill=self._knob_bg, outline="")
@@ -2093,7 +2114,7 @@ class _ToggleSwitch(tk.Canvas if tk is not None else object):
 
 
 class _CustomDropdown(_PillButton):
-    """自绘真圆角现代下拉选择器，替代原生灰框 ttk.Combobox（天然防滚轮误触、易适配暗色）。"""
+    """自绘真圆角现代下拉选择器，替代原生灰框 ttk.Combobox（天然防滚轮误触、易适配暗色与 HiDPI）。"""
 
     def __init__(
         self,
@@ -2106,12 +2127,14 @@ class _CustomDropdown(_PillButton):
         outer_bg: str = "#FFFFFF",
         root_win=None,
         theme: Optional[dict] = None,
+        dpi_scale: float = 1.0,
     ) -> None:
         self._var = variable
         self._values = list(values)
         self._on_select = on_select
         self._root_win = root_win
         self._theme = theme if isinstance(theme, dict) else THEME
+        self._dpi_scale = max(1.0, float(dpi_scale or 1.0))
         self._popup: Optional[tk.Toplevel] = None
         pal = self._theme
         super().__init__(
@@ -2128,13 +2151,13 @@ class _CustomDropdown(_PillButton):
             hover_border=pal["blue"],
             disabled_bg=pal.get("disabled_bg", "#E6ECF5"),
             disabled_fg=pal.get("disabled_fg", "#93A3BE"),
-            radius=8,
-            padx=11,
-            pady=6,
-            height=32,
+            radius=self._ds(8),
+            padx=self._ds(11),
+            pady=self._ds(6),
+            height=self._ds(32),
             icon="chevron_down",
             icon_side="right",
-            icon_size=11,
+            icon_size=self._ds(11),
             icon_color=pal["muted"],
             align="left",
         )
@@ -2142,6 +2165,9 @@ class _CustomDropdown(_PillButton):
             self._var.trace_add("write", self._sync_var_text)
         except Exception:
             pass
+
+    def _ds(self, px: int | float, min_px: int = 1) -> int:
+        return max(int(min_px), int(round(float(px) * self._dpi_scale)))
 
     def refresh_theme(self, *, outer_bg: Optional[str] = None, theme: Optional[dict] = None) -> None:
         if isinstance(theme, dict):
@@ -2193,8 +2219,9 @@ class _CustomDropdown(_PillButton):
             pal = self._theme
             top = self._root_win or self.winfo_toplevel()
             x = self.winfo_rootx()
-            y = self.winfo_rooty() + self.winfo_height() + 4
-            w = max(210, int(self.winfo_width()))
+            gap_y = self._ds(4)
+            y = self.winfo_rooty() + self.winfo_height() + gap_y
+            w = max(self._ds(210), int(self.winfo_width()))
             pop = tk.Toplevel(top)
             pop.wm_overrideredirect(True)
             pop.configure(bg=pal["border_soft"])
@@ -2202,13 +2229,15 @@ class _CustomDropdown(_PillButton):
                 pop.attributes("-topmost", True)
             except Exception:
                 pass
-            inner = tk.Frame(pop, bg=pal["surface"], padx=4, pady=4)
+            inner = tk.Frame(pop, bg=pal["surface"], padx=self._ds(4), pady=self._ds(4))
             inner.pack(fill="both", expand=True, padx=1, pady=1)
 
             cur = str(self._var.get() or "")
             sel_bg = pal.get("dropdown_sel_bg", "#EEF4FF")
             sel_hov = pal.get("dropdown_sel_hover", "#E3EEFF")
             norm_hov = pal.get("dropdown_hover", "#F3F7FF")
+            row_px = self._ds(10)
+            row_py = self._ds(7)
             for val in self._values:
                 is_cur = (val == cur)
                 row_bg = sel_bg if is_cur else pal["surface"]
@@ -2221,8 +2250,8 @@ class _CustomDropdown(_PillButton):
                     fg=row_fg,
                     font=(self._font[0], self._font[1], "bold") if is_cur else self._font,
                     anchor="w",
-                    padx=10,
-                    pady=7,
+                    padx=row_px,
+                    pady=row_py,
                     cursor="hand2",
                 )
                 row.pack(fill="x", pady=1)
@@ -2238,7 +2267,16 @@ class _CustomDropdown(_PillButton):
 
             pop.update_idletasks()
             pop_h = pop.winfo_reqheight()
-            pop.wm_geometry(f"{w}x{pop_h}+{x}+{y}")
+            pop_w = max(w, pop.winfo_reqwidth())
+            try:
+                scr_h = int(top.winfo_screenheight() or 0)
+                if scr_h > 200 and (y + pop_h > scr_h - self._ds(16)):
+                    alt_y = self.winfo_rooty() - pop_h - gap_y
+                    if alt_y >= 8:
+                        y = alt_y
+            except Exception:
+                pass
+            pop.wm_geometry(f"{pop_w}x{pop_h}+{x}+{y}")
             pop.bind("<FocusOut>", self._close_popup)
             pop.bind("<Escape>", self._close_popup)
             pop.focus_force()
@@ -2250,7 +2288,12 @@ class _CustomDropdown(_PillButton):
 class LQSNCoachDesktopApp:
     """HoopCoach 桌面控制台 + 游戏内悬浮 HUD 统一调度器（亮色校园漫画风双页签布局）。"""
 
-    def __init__(self, preview_mode: bool = False, theme_override: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        preview_mode: bool = False,
+        theme_override: Optional[str] = None,
+        dpi_scale_override: Optional[float] = None,
+    ) -> None:
         if tk is None:
             raise RuntimeError("当前 Python 环境未安装 tkinter（Windows 官方 Python 默认自带；Linux 请安装 python3-tk）。")
         self._preview_mode = bool(preview_mode)
@@ -2300,12 +2343,26 @@ class LQSNCoachDesktopApp:
 
         self.root = tk.Tk()
         self.root.title("HoopCoach · 实时军师（本地预览）" if self._preview_mode else "HoopCoach · 实时军师")
+        raw_dpi_ov = dpi_scale_override
+        if raw_dpi_ov is None:
+            env_dpi = str(os.environ.get("HOOPCOACH_DPI_SCALE") or "").strip()
+            if env_dpi:
+                try:
+                    raw_dpi_ov = float(env_dpi)
+                except ValueError:
+                    raw_dpi_ov = None
+        if raw_dpi_ov is not None:
+            try:
+                ov_s = max(1.0, min(3.0, float(raw_dpi_ov)))
+                self.root.tk.call("tk", "scaling", (96.0 / 72.0) * ov_s)
+            except Exception:
+                pass
         self._dpi_scale = self._detect_dpi_scale()
         avail_w, avail_h = self._get_screen_work_area()
-        init_w = min(int(round(560 * (1.0 + (self._dpi_scale - 1.0) * 0.55))), max(472, avail_w - 32))
-        init_h = min(int(round(760 * (1.0 + (self._dpi_scale - 1.0) * 0.65))), max(520, avail_h - 36))
+        init_w = min(self._s(520), max(472, avail_w - self._s(32)))
+        init_h = min(self._s(660), max(520, avail_h - self._s(36)))
         self.root.geometry(f"{init_w}x{init_h}")
-        self.root.minsize(468, min(520, init_h))
+        self.root.minsize(min(init_w, self._s(452)), min(init_h, self._s(456)))
         self.root.configure(bg=self._theme["bg"])
         self._apply_window_icon()
         apply_win32_window_dark_titlebar(self.root, self._is_dark_theme)
@@ -2418,10 +2475,12 @@ class LQSNCoachDesktopApp:
         self._ver_lbl: Optional[tk.Label] = None
         self._xmas_garland_canvas: Optional[tk.Canvas] = None
         self._xmas_garland_photo = None
-        self._xmas_garland_h: int = _XMAS_GARLAND_FULL_H if self._xmas_in_window else 0
+        self._xmas_garland_h: int = self._s(_XMAS_GARLAND_FULL_H) if self._xmas_in_window else 0
         self._xmas_bulb_ids: list[int] = []
         self._xmas_bulb_lit: list[bool] = []
         self._header_top_frame: Optional[tk.Frame] = None
+        self._scan_status_bar: Optional[tk.Frame] = None
+        self._lbl_scan_status: Optional[tk.Label] = None
 
         self.docs_dir, self.log_dir = pc.resolve_game_dirs(interactive_on_missing=False)
         self.hud_cfg = lc.load_hud_config(
@@ -2575,6 +2634,14 @@ class LQSNCoachDesktopApp:
         except Exception:
             return 1.0
 
+    def _s(self, px: int | float, min_px: int = 1) -> int:
+        """按当前屏幕 DPI 缩放比等比换算物理像素（100%=1.0×, 150%=1.5×, 175%=1.75×）。"""
+        scale = max(1.0, float(getattr(self, "_dpi_scale", 1.0) or 1.0))
+        return max(int(min_px), int(round(float(px) * scale)))
+
+    def _mascot_sticker_size(self) -> int:
+        return self._s(40, min_px=36)
+
     def _get_screen_work_area(self) -> tuple[int, int]:
         """获取除去任务栏后的屏幕可用工作区宽高（物理像素）。"""
         screen_w = int(self.root.winfo_screenwidth() or 1440)
@@ -2608,45 +2675,47 @@ class LQSNCoachDesktopApp:
             self.root.update_idletasks()
 
             hdr_req_w = self._header_shell.winfo_reqwidth() if self._header_shell is not None else 0
-            bot_req_w = (self._bottom_wrap.winfo_reqwidth() + 40) if self._bottom_wrap is not None else 0
+            bot_req_w = (self._bottom_wrap.winfo_reqwidth() + self._s(40)) if self._bottom_wrap is not None else 0
             home_frame = self._tab_frames.get("home")
             settings_frame = self._tab_frames.get("settings")
-            home_req_w = (home_frame.winfo_reqwidth() + 24) if home_frame is not None else 0
-            settings_req_w = (settings_frame.winfo_reqwidth() + 24) if settings_frame is not None else 0
+            home_req_w = (home_frame.winfo_reqwidth() + self._s(24)) if home_frame is not None else 0
+            settings_req_w = (settings_frame.winfo_reqwidth() + self._s(24)) if settings_frame is not None else 0
 
-            design_w = int(round(486 * (1.0 + (dpi_scale - 1.0) * 0.55)))
-            max_w = max(456, avail_w - int(round(32 * dpi_scale)))
-            init_w = min(max_w, max(design_w, hdr_req_w + 16, bot_req_w, home_req_w, settings_req_w))
+            design_w = self._s(486)
+            max_w = max(456, avail_w - self._s(32))
+            init_w = min(max_w, max(design_w, hdr_req_w + self._s(16), bot_req_w, home_req_w, settings_req_w))
 
             if self._scroll_canvas is not None and self._scroll_window_id is not None:
                 self._scroll_canvas.itemconfigure(self._scroll_window_id, width=init_w)
+            min_wrap = self._s(240)
             for lbl, inset in self._wrap_labels:
                 try:
-                    lbl.configure(wraplength=max(240, init_w - inset))
+                    lbl.configure(wraplength=max(min_wrap, init_w - inset))
                 except Exception:
                     pass
             self.root.update_idletasks()
 
-            accent_h = self._accent_bar.winfo_reqheight() if self._accent_bar is not None else 3
-            header_h = self._header_shell.winfo_reqheight() if self._header_shell is not None else 64
-            bottom_h = (self._bottom_wrap.winfo_reqheight() + 12) if self._bottom_wrap is not None else 36
-            scroll_pad_h = 12
-            breathing_h = int(round(8 * dpi_scale))
+            accent_h = self._accent_bar.winfo_reqheight() if self._accent_bar is not None else self._s(3)
+            header_h = self._header_shell.winfo_reqheight() if self._header_shell is not None else self._s(64)
+            bottom_pad = self._s(12)
+            bottom_h = (self._bottom_wrap.winfo_reqheight() + bottom_pad) if self._bottom_wrap is not None else self._s(36)
+            scroll_pad_h = self._s(12)
+            breathing_h = self._s(8)
             chrome_h = accent_h + header_h + bottom_h + scroll_pad_h + breathing_h
 
             cards_h = self._cards_host.winfo_reqheight() if self._cards_host is not None else 0
             home_h = max(cards_h, home_frame.winfo_reqheight() if home_frame is not None else 0)
 
-            design_h = int(round(460 * (1.0 + (dpi_scale - 1.0) * 0.60)))
+            design_h = self._s(460)
             home_needed_h = chrome_h + home_h
-            max_h = max(460, avail_h - int(round(36 * dpi_scale)))
+            max_h = max(460, avail_h - self._s(36))
 
             # 初始窗高严格贴合高频「实时护航」首屏，避免「偏好与工具」随开关增多反向撑出首页底部空洞；
             # Tab 2 超出窗口高度时由现有细滚动条自然承接。
             init_h = min(max_h, max(design_h, home_needed_h))
 
-            min_w = min(init_w, max(452, int(round(460 * min(dpi_scale, 1.35)))))
-            min_h = min(init_h, max(440, int(round(456 * min(dpi_scale, 1.35)))))
+            min_w = min(init_w, max(452, int(round(460 * min(dpi_scale, 1.5)))))
+            min_h = min(init_h, max(440, int(round(456 * min(dpi_scale, 1.5)))))
             self.root.geometry(f"{init_w}x{init_h}")
             self.root.minsize(min_w, min_h)
             self.root.update_idletasks()
@@ -2672,7 +2741,8 @@ class LQSNCoachDesktopApp:
         try:
             from PIL import Image  # type: ignore
 
-            img = Image.open(ico_path).resize((64, 64))
+            with Image.open(ico_path) as raw_ico:
+                img = raw_ico.resize((64, 64))
             photo = _pil_to_tk_photo(img)
             if photo is not None:
                 self._window_icon_photo = photo
@@ -2979,9 +3049,10 @@ class LQSNCoachDesktopApp:
         try:
             T = self._t()
             xmas_on = bool(getattr(self, "_xmas_active", False))
+            m_sz = self._mascot_sticker_size()
             img_norm = render_mascot_sticker_image(
                 item["path"],
-                size=40,
+                size=m_sz,
                 hover=False,
                 bg_hex=T["header_bg"],
                 santa_hat=xmas_on,
@@ -2989,7 +3060,7 @@ class LQSNCoachDesktopApp:
             )
             img_hov = render_mascot_sticker_image(
                 item["path"],
-                size=40,
+                size=m_sz,
                 hover=True,
                 bg_hex=T["header_bg"],
                 santa_hat=xmas_on,
@@ -3008,7 +3079,7 @@ class LQSNCoachDesktopApp:
                 for sc in pop_scales:
                     im = render_mascot_sticker_image(
                         item["path"],
-                        size=40,
+                        size=m_sz,
                         hover=True,
                         bg_hex=T["header_bg"],
                         content_scale=sc,
@@ -3065,13 +3136,13 @@ class LQSNCoachDesktopApp:
             bubble = tk.Frame(self.root, bg=T["bg"])
             _attach_rounded_bg(
                 bubble,
-                radius=9,
+                radius=self._s(9),
                 fill=T["gold_soft"],
                 outline=T["bubble_border"],
                 outline_w=1,
                 outer_bg=T["bg"],
                 shadow_color=T["bubble_shadow"],
-                shadow_dy=2,
+                shadow_dy=self._s(2),
             )
             tk.Label(
                 bubble,
@@ -3079,11 +3150,12 @@ class LQSNCoachDesktopApp:
                 bg=T["gold_soft"],
                 fg=T["gold_fg"] if getattr(self, "_is_dark_theme", False) else T["ink"],
                 font=self._font(8, bold=True),
-                padx=8,
-                pady=2,
-            ).pack(padx=3, pady=(3, 5))
-            start_y, target_y = 54.0, 66.0
-            bubble.place(x=74, y=int(start_y))
+                padx=self._s(8),
+                pady=self._s(2),
+            ).pack(padx=self._s(3), pady=(self._s(3), self._s(5)))
+            bx = self._s(74)
+            start_y, target_y = float(self._s(54)), float(self._s(66))
+            bubble.place(x=bx, y=int(start_y))
             bubble.lift()
             self._mascot_quip_bubble = bubble
             t0 = time.monotonic()
@@ -3094,14 +3166,14 @@ class LQSNCoachDesktopApp:
                 dt = (time.monotonic() - t0) / 0.16
                 if dt >= 1.0:
                     try:
-                        bubble.place(x=74, y=int(target_y))
+                        bubble.place(x=bx, y=int(target_y))
                     except Exception:
                         pass
                     self._anim_jobs.pop("mascot_bubble_in", None)
                     return
                 y_now = start_y + (target_y - start_y) * _ease_out_back(dt)
                 try:
-                    bubble.place(x=74, y=int(round(y_now)))
+                    bubble.place(x=bx, y=int(round(y_now)))
                 except Exception:
                     return
                 self._anim_jobs["mascot_bubble_in"] = self.root.after(16, _slide_in)
@@ -3126,6 +3198,9 @@ class LQSNCoachDesktopApp:
         self._cancel_anim("mascot_bubble_in")
         self._cancel_anim("mascot_bubble_out")
         t0 = time.monotonic()
+        bx = self._s(74)
+        y_from = float(self._s(62))
+        y_delta = float(self._s(11))
 
         def _slide_out() -> None:
             if self._mascot_quip_bubble is not bubble:
@@ -3140,9 +3215,9 @@ class LQSNCoachDesktopApp:
                     self._mascot_quip_bubble = None
                 self._anim_jobs.pop("mascot_bubble_out", None)
                 return
-            y_now = 62.0 - 11.0 * _ease_out_cubic(dt)
+            y_now = y_from - y_delta * _ease_out_cubic(dt)
             try:
-                bubble.place(x=74, y=int(round(y_now)))
+                bubble.place(x=bx, y=int(round(y_now)))
             except Exception:
                 pass
             self._anim_jobs["mascot_bubble_out"] = self.root.after(16, _slide_out)
@@ -3223,7 +3298,7 @@ class LQSNCoachDesktopApp:
             darkcolor=T["scroll_thumb"],
             arrowcolor=T["border"],
             relief="flat",
-            width=8,
+            width=self._s(8),
         )
         style.map(
             "Anime.Vertical.TScrollbar",
@@ -3238,9 +3313,10 @@ class LQSNCoachDesktopApp:
             c_h = self._scroll_canvas.winfo_height()
             if c_w > 40 and self._scroll_window_id is not None:
                 self._scroll_canvas.itemconfigure(self._scroll_window_id, width=c_w)
+                min_wrap = self._s(220)
                 for lbl, inset in self._wrap_labels:
                     try:
-                        lbl.configure(wraplength=max(240, c_w - inset))
+                        lbl.configure(wraplength=max(min_wrap, c_w - inset))
                     except Exception:
                         pass
             req_h = self._cards_host.winfo_reqheight()
@@ -3471,17 +3547,21 @@ class LQSNCoachDesktopApp:
         accent_bar = getattr(self, "_accent_bar", None)
         if orange_bar is None or gold_bar is None or accent_bar is None:
             return
+        bar_h = self._s(3)
+        orange_w = self._s(124)
+        gold_w = self._s(28)
+        total_w = orange_w + gold_w
         try:
-            bar_w = max(360, int(accent_bar.winfo_width() or 548))
+            bar_w = max(self._s(360), int(accent_bar.winfo_width() or self._s(548)))
         except Exception:
-            bar_w = 548
-        target_x = 0.0 if tab_key == "home" else float(max(120, bar_w - 152))
+            bar_w = self._s(548)
+        target_x = 0.0 if tab_key == "home" else float(max(self._s(120), bar_w - total_w))
         self._cancel_anim("accent_slide")
         if not animate or getattr(self, "root", None) is None:
             self._accent_pos_x = target_x
             try:
-                orange_bar.place(x=int(round(target_x)), y=0, width=124, height=3)
-                gold_bar.place(x=int(round(target_x + 124)), y=0, width=28, height=3)
+                orange_bar.place(x=int(round(target_x)), y=0, width=orange_w, height=bar_h)
+                gold_bar.place(x=int(round(target_x + orange_w)), y=0, width=gold_w, height=bar_h)
             except Exception:
                 pass
             return
@@ -3498,8 +3578,8 @@ class LQSNCoachDesktopApp:
             if u >= 1.0:
                 self._accent_pos_x = target_x
                 try:
-                    orange_bar.place(x=int(round(target_x)), y=0, width=124, height=3)
-                    gold_bar.place(x=int(round(target_x + 124)), y=0, width=28, height=3)
+                    orange_bar.place(x=int(round(target_x)), y=0, width=orange_w, height=bar_h)
+                    gold_bar.place(x=int(round(target_x + orange_w)), y=0, width=gold_w, height=bar_h)
                 except Exception:
                     pass
                 self._anim_jobs.pop("accent_slide", None)
@@ -3507,8 +3587,8 @@ class LQSNCoachDesktopApp:
             cur_x = start_x + (target_x - start_x) * _ease_out_cubic(u)
             self._accent_pos_x = cur_x
             try:
-                orange_bar.place(x=int(round(cur_x)), y=0, width=124, height=3)
-                gold_bar.place(x=int(round(cur_x + 124)), y=0, width=28, height=3)
+                orange_bar.place(x=int(round(cur_x)), y=0, width=orange_w, height=bar_h)
+                gold_bar.place(x=int(round(cur_x + orange_w)), y=0, width=gold_w, height=bar_h)
             except Exception:
                 return
             self._anim_jobs["accent_slide"] = self.root.after(16, _tick)
@@ -3620,17 +3700,18 @@ class LQSNCoachDesktopApp:
         """创建 2× 超采样抗锯齿真圆角漫画浮卡（12px 圆角 + 钴蓝描边 + 3px 偏移影，支持日/夜实时换肤）。"""
         T = self._t()
         outer = tk.Frame(parent, bg=T["bg"])
-        outer.pack(fill="x", padx=16, pady=(0, pady_bottom))
+        outer.pack(fill="x", padx=self._s(16), pady=(0, self._s(pady_bottom)))
+        card_ow = round(1.75 * min(1.4, max(1.0, float(getattr(self, "_dpi_scale", 1.0) or 1.0))), 2)
         _attach_rounded_bg(
             outer,
-            radius=12,
+            radius=self._s(12),
             fill=T["surface"],
             outline=T["card_border"],
-            outline_w=1.75,
+            outline_w=card_ow,
             outer_bg=T["bg"],
             shadow_color=T["card_shadow"],
-            shadow_dx=3,
-            shadow_dy=3,
+            shadow_dx=self._s(3),
+            shadow_dy=self._s(3),
         )
         self._bind_theme_rounded(
             outer,
@@ -3643,16 +3724,16 @@ class LQSNCoachDesktopApp:
         hdr_row = None
         if title:
             hdr_row = tk.Frame(outer, bg=T["surface"])
-            hdr_row.pack(fill="x", padx=(14, 17), pady=(12, 9))
+            hdr_row.pack(fill="x", padx=(self._s(14), self._s(17)), pady=(self._s(12), self._s(9)))
             self._bind_theme_bg(hdr_row, "surface")
             ak = accent_key or ("blue" if accent_color is None else None)
             acc_bar = tk.Frame(
                 hdr_row,
                 bg=(T[ak] if ak else accent_color),
-                width=3,
-                height=13,
+                width=self._s(3),
+                height=self._s(13),
             )
-            acc_bar.pack(side="left", padx=(0, 7))
+            acc_bar.pack(side="left", padx=(0, self._s(7)))
             if ak:
                 self._bind_theme_bg(acc_bar, ak)
             lbl_title = tk.Label(
@@ -3697,7 +3778,7 @@ class LQSNCoachDesktopApp:
                     self._bind_theme_bg(rl, "surface")
 
         body = tk.Frame(outer, bg=T["surface"])
-        body.pack(fill="x", padx=(14, 17), pady=(0 if title else 12, 16))
+        body.pack(fill="x", padx=(self._s(14), self._s(17)), pady=(0 if title else self._s(12), self._s(16)))
         self._bind_theme_bg(body, "surface")
         return body, hdr_row
 
@@ -4115,6 +4196,7 @@ class LQSNCoachDesktopApp:
                 return
 
             # 缺 Pillow 安全回退
+            hs = max(0.8, float(h) / float(_XMAS_GARLAND_FULL_H))
             seg_count = 4
             seg_w = w / float(seg_count)
             pts: list[float] = []
@@ -4122,16 +4204,18 @@ class LQSNCoachDesktopApp:
                 x0 = s * seg_w
                 xm = x0 + seg_w * 0.5
                 x1 = (s + 1) * seg_w
-                pts.extend([x0, 1.5, xm, min(h - 4.0, 5.5), x1, 1.5])
-            cv.create_line(*pts, fill="#4E6896" if is_dark else "#B6C6DF", width=1.1, smooth=True)
+                pts.extend([x0, 1.5 * hs, xm, min(h - 4.0 * hs, 5.5 * hs), x1, 1.5 * hs])
+            cv.create_line(*pts, fill="#4E6896" if is_dark else "#B6C6DF", width=1.1 * hs, smooth=True)
             pal = _XMAS_BULB_PALETTE_DARK if is_dark else _XMAS_BULB_PALETTE_LIGHT
             for i in range(bulb_n):
                 bx = (i + 0.5) * (w / float(bulb_n))
                 local_u = ((bx % seg_w) / seg_w) * 2.0 - 1.0
-                sag = (1.0 - local_u * local_u) * 3.5
-                by = min(h - 3.6, 3.2 + sag)
+                sag = (1.0 - local_u * local_u) * 3.5 * hs
+                by = min(h - 3.6 * hs, 3.2 * hs + sag)
                 col = pal[i % len(pal)]
-                bid = cv.create_oval(bx - 2.0, by - 1.4, bx + 2.0, by + 2.6, fill=col, outline="")
+                bid = cv.create_oval(
+                    bx - 2.0 * hs, by - 1.4 * hs, bx + 2.0 * hs, by + 2.6 * hs, fill=col, outline=""
+                )
                 self._xmas_bulb_ids.append(bid)
         except Exception:
             pass
@@ -4176,16 +4260,19 @@ class LQSNCoachDesktopApp:
 
     def _build_ui(self) -> None:
         T = self._t()
-        # ── 0. 顶部 3px 运动三色滑移彩带（圣诞窗口期为红/金/松绿） ──
+        # ── 0. 顶部运动三色滑移彩带（圣诞窗口期为红/金/松绿） ──
         init_pal = self._xmas_accent_palette(self._xmas_active)
-        accent_bar = tk.Frame(self.root, bg=init_pal["base"], height=3)
+        bar_h = self._s(3)
+        orange_w = self._s(124)
+        gold_w = self._s(28)
+        accent_bar = tk.Frame(self.root, bg=init_pal["base"], height=bar_h)
         accent_bar.pack(fill="x")
         accent_bar.pack_propagate(False)
         self._accent_bar = accent_bar
-        self._accent_orange_bar = tk.Frame(accent_bar, bg=init_pal["primary"], width=124, height=3)
-        self._accent_orange_bar.place(x=0, y=0, width=124, height=3)
-        self._accent_gold_bar = tk.Frame(accent_bar, bg=init_pal["gold"], width=28, height=3)
-        self._accent_gold_bar.place(x=124, y=0, width=28, height=3)
+        self._accent_orange_bar = tk.Frame(accent_bar, bg=init_pal["primary"], width=orange_w, height=bar_h)
+        self._accent_orange_bar.place(x=0, y=0, width=orange_w, height=bar_h)
+        self._accent_gold_bar = tk.Frame(accent_bar, bg=init_pal["gold"], width=gold_w, height=bar_h)
+        self._accent_gold_bar.place(x=orange_w, y=0, width=gold_w, height=bar_h)
         accent_bar.bind("<Configure>", lambda _e: self._animate_accent_bar(self._active_tab, animate=False))
 
         # ── 1. 顶栏（看板娘徽章 + 品牌版本 + 圆角导航胶囊） ──
@@ -4194,7 +4281,11 @@ class LQSNCoachDesktopApp:
         self._header_shell = header_shell
         self._bind_theme_bg(header_shell, "header_bg")
         top = tk.Frame(header_shell, bg=T["header_bg"])
-        top.pack(fill="x", padx=16, pady=(11, 0) if self._xmas_in_window else (12, 12))
+        top.pack(
+            fill="x",
+            padx=self._s(16),
+            pady=(self._s(11), 0) if self._xmas_in_window else (self._s(12), self._s(12)),
+        )
         self._header_top_frame = top
         self._bind_theme_bg(top, "header_bg")
         if self._xmas_in_window:
@@ -4219,9 +4310,10 @@ class LQSNCoachDesktopApp:
 
         # 可点击轮换 Q 版看板娘贴纸（缺 Pillow 或缺图时静默降级）
         if self._mascot_items:
+            m_sz = self._mascot_sticker_size()
             first_img = render_mascot_sticker_image(
                 self._current_mascot()["path"],
-                size=40,
+                size=m_sz,
                 hover=False,
                 bg_hex=T["header_bg"],
                 santa_hat=self._xmas_active,
@@ -4235,7 +4327,7 @@ class LQSNCoachDesktopApp:
                     self._mascot_photo_normal = photo_norm
                     hov_img = render_mascot_sticker_image(
                         self._current_mascot()["path"],
-                        size=40,
+                        size=m_sz,
                         hover=True,
                         bg_hex=T["header_bg"],
                         santa_hat=self._xmas_active,
@@ -4250,7 +4342,7 @@ class LQSNCoachDesktopApp:
                         highlightthickness=0,
                         cursor="hand2",
                     )
-                    mascot_lbl.pack(side="left", padx=(0, 10))
+                    mascot_lbl.pack(side="left", padx=(0, self._s(10)))
                     mascot_lbl.bind("<Button-1>", self._on_rotate_mascot)
                     mascot_lbl.bind(
                         "<Enter>",
@@ -4283,11 +4375,11 @@ class LQSNCoachDesktopApp:
         lbl_brand.pack(side="left")
         self._bind_theme_fg(lbl_brand, "header_bg", "header_fg")
         ver_wrap = tk.Frame(brand_row, bg=T["header_bg"])
-        ver_wrap.pack(side="left", padx=(7, 0), pady=(2, 0))
+        ver_wrap.pack(side="left", padx=(self._s(7), 0), pady=(self._s(2), 0))
         self._ver_wrap = ver_wrap
         _attach_rounded_bg(
             ver_wrap,
-            radius=6,
+            radius=self._s(6),
             fill=T["header_badge_bg"],
             outline=T["header_border"],
             outline_w=1,
@@ -4305,10 +4397,10 @@ class LQSNCoachDesktopApp:
             bg=T["header_badge_bg"],
             fg=T["header_muted"],
             font=self._font(8),
-            padx=5,
+            padx=self._s(5),
             pady=0,
         )
-        lbl_ver.pack(padx=2, pady=2)
+        lbl_ver.pack(padx=self._s(2), pady=self._s(2))
         self._ver_lbl = lbl_ver
         self._bind_theme_fg(lbl_ver, "header_badge_bg", "header_muted")
 
@@ -4321,7 +4413,7 @@ class LQSNCoachDesktopApp:
         tab_track.pack(side="right")
         _attach_rounded_bg(
             tab_track,
-            radius=9,
+            radius=self._s(9),
             fill=T["header_well"],
             outline=T["header_border"],
             outline_w=1,
@@ -4334,7 +4426,7 @@ class LQSNCoachDesktopApp:
             outer_bg="header_bg",
         )
         tab_inner = tk.Frame(tab_track, bg=T["header_well"])
-        tab_inner.pack(padx=3, pady=3)
+        tab_inner.pack(padx=self._s(3), pady=self._s(3))
         self._bind_theme_bg(tab_inner, "header_well")
 
         for idx, (tab_key, tab_label) in enumerate((("home", "实时护航"), ("settings", "偏好与工具"))):
@@ -4350,25 +4442,25 @@ class LQSNCoachDesktopApp:
                 hover_fg=T["header_hover_fg"],
                 disabled_bg=T["disabled_bg"],
                 disabled_fg=T["disabled_fg"],
-                radius=7,
-                padx=11,
-                pady=4,
-                height=28,
+                radius=self._s(7),
+                padx=self._s(11),
+                pady=self._s(4),
+                height=self._s(28),
             )
-            tb.pack(side="left", padx=(0, 2) if idx == 0 else (0, 0))
+            tb.pack(side="left", padx=(0, self._s(2)) if idx == 0 else (0, 0))
             self._tab_buttons[tab_key] = tb
 
         # ── 1.5 运行期异常非侵入式莓红告警横幅（默认隐藏，捕获异常时亮出，绝不抢游戏焦点） ──
         self._error_banner_host = tk.Frame(self.root, bg=T["bg"])
-        self._error_banner_host.pack(fill="x", padx=16, pady=(0, 0))
+        self._error_banner_host.pack(fill="x", padx=self._s(16), pady=(0, 0))
         self._bind_theme_bg(self._error_banner_host, "bg")
         self._error_banner_frame = tk.Frame(
             self._error_banner_host,
             bg=T["err_banner_bg"],
             highlightbackground=T["err_banner_border"],
             highlightthickness=1,
-            padx=10,
-            pady=6,
+            padx=self._s(10),
+            pady=self._s(6),
         )
         lbl_err_b = tk.Label(
             self._error_banner_frame,
@@ -4378,11 +4470,11 @@ class LQSNCoachDesktopApp:
             font=self._font(8, bold=True),
             anchor="w",
             justify="left",
-            wraplength=250,
+            wraplength=self._s(250),
         )
         lbl_err_b.pack(side="left", fill="x", expand=True)
         err_btns = tk.Frame(self._error_banner_frame, bg=T["err_banner_bg"])
-        err_btns.pack(side="right", padx=(6, 0))
+        err_btns.pack(side="right", padx=(self._s(6), 0))
         btn_err_report = tk.Button(
             err_btns,
             text="一键上报",
@@ -4394,11 +4486,11 @@ class LQSNCoachDesktopApp:
             relief="flat",
             bd=0,
             font=self._font(8, bold=True),
-            padx=8,
-            pady=2,
+            padx=self._s(8),
+            pady=self._s(2),
             cursor="hand2",
         )
-        btn_err_report.pack(side="left", padx=(0, 4))
+        btn_err_report.pack(side="left", padx=(0, self._s(4)))
         btn_err_dismiss = tk.Button(
             err_btns,
             text="忽略",
@@ -4411,11 +4503,11 @@ class LQSNCoachDesktopApp:
             highlightbackground=T["err_banner_btn_border"],
             highlightthickness=1,
             font=self._font(8),
-            padx=6,
-            pady=2,
+            padx=self._s(6),
+            pady=self._s(2),
             cursor="hand2",
         )
-        btn_err_dismiss.pack(side="left", padx=(0, 4))
+        btn_err_dismiss.pack(side="left", padx=(0, self._s(4)))
         btn_err_mute = tk.Button(
             err_btns,
             text="本次不再提示",
@@ -4426,8 +4518,8 @@ class LQSNCoachDesktopApp:
             relief="flat",
             bd=0,
             font=self._font(8),
-            padx=4,
-            pady=2,
+            padx=self._s(4),
+            pady=self._s(2),
             cursor="hand2",
         )
         btn_err_mute.pack(side="left")
@@ -4459,7 +4551,7 @@ class LQSNCoachDesktopApp:
 
         # ── 2. 极简底栏（已去掉冗余的底部实时推荐条，仅保留轻量上手指南/反馈与新版提醒） ──
         bottom_wrap = tk.Frame(self.root, bg=T["bg"])
-        bottom_wrap.pack(fill="x", side="bottom", padx=16, pady=(2, 10))
+        bottom_wrap.pack(fill="x", side="bottom", padx=self._s(16), pady=(self._s(2), self._s(10)))
         self._bottom_wrap = bottom_wrap
         self._bind_theme_bg(bottom_wrap, "bg")
 
@@ -4479,10 +4571,10 @@ class LQSNCoachDesktopApp:
             fg=T["text_secondary"],
             disabled_bg=T["disabled_bg"],
             disabled_fg=T["disabled_fg"],
-            radius=7,
-            padx=9,
-            pady=3,
-            height=24,
+            radius=self._s(7),
+            padx=self._s(9),
+            pady=self._s(3),
+            height=self._s(24),
         )
 
         btn_fb_link = _PillButton(
@@ -4497,10 +4589,10 @@ class LQSNCoachDesktopApp:
             hover_fg=T["blue"],
             disabled_bg=T["disabled_bg"],
             disabled_fg=T["disabled_fg"],
-            radius=6,
-            padx=8,
-            pady=3,
-            height=24,
+            radius=self._s(6),
+            padx=self._s(8),
+            pady=self._s(3),
+            height=self._s(24),
         )
         btn_fb_link.pack(side="right")
         self._bind_theme_pill(
@@ -4524,12 +4616,12 @@ class LQSNCoachDesktopApp:
             hover_fg=T["blue"],
             disabled_bg=T["disabled_bg"],
             disabled_fg=T["disabled_fg"],
-            radius=6,
-            padx=8,
-            pady=3,
-            height=24,
+            radius=self._s(6),
+            padx=self._s(8),
+            pady=self._s(3),
+            height=self._s(24),
         )
-        btn_legend.pack(side="right", padx=(0, 4))
+        btn_legend.pack(side="right", padx=(0, self._s(4)))
         self._bind_theme_pill(
             btn_legend,
             outer_bg="bg",
@@ -4553,10 +4645,10 @@ class LQSNCoachDesktopApp:
                 border=T["border_soft"],
                 disabled_bg=T["disabled_bg"],
                 disabled_fg=T["disabled_fg"],
-                radius=6,
-                padx=9,
-                pady=2,
-                height=24,
+                radius=self._s(6),
+                padx=self._s(9),
+                pady=self._s(2),
+                height=self._s(24),
             )
             btn_demo.pack(side="left")
             self._btn_preview_demo = btn_demo
@@ -4572,7 +4664,7 @@ class LQSNCoachDesktopApp:
 
         # ── 3. 中间自适应内容区（大屏零滚动条，高 DPI 小屏自动显现细滚动条） ──
         scroll_wrap = tk.Frame(self.root, bg=T["bg"])
-        scroll_wrap.pack(fill="both", expand=True, pady=(12, 0))
+        scroll_wrap.pack(fill="both", expand=True, pady=(self._s(12), 0))
         self._scroll_wrap = scroll_wrap
         self._bind_theme_bg(scroll_wrap, "bg")
         self._scroll_canvas = tk.Canvas(
@@ -4616,6 +4708,28 @@ class LQSNCoachDesktopApp:
         self._switch_tab("home", animate=False)
         self.root.after(40, self._sync_scroll_layout)
 
+    def _sync_scan_status_visibility(self, *_args) -> None:
+        """卡片 3 底部轻提示条显隐联动：空串零高度隐藏，有长文案时独立展开并按窗宽自动折行。"""
+        bar = getattr(self, "_scan_status_bar", None)
+        if bar is None:
+            return
+        try:
+            txt = str(self.var_scan_status.get() or "").strip()
+            if txt:
+                lbl = getattr(self, "_lbl_scan_status", None)
+                if lbl is not None and self._scroll_canvas is not None:
+                    c_w = int(self._scroll_canvas.winfo_width() or 0)
+                    if c_w > 40:
+                        lbl.configure(wraplength=max(self._s(220), c_w - self._s(82)))
+                if bar.winfo_manager() != "pack":
+                    bar.pack(fill="x", pady=(self._s(8), 0))
+            else:
+                if bar.winfo_manager() == "pack":
+                    bar.pack_forget()
+            self._sync_scroll_layout()
+        except Exception:
+            pass
+
     def _build_home_tab(self, parent: tk.Frame) -> None:
         T = self._t()
         # ── 卡片 1：实时护航中控台（去低频目录按钮，现代滑动总开关 + 真圆角二段切换） ──
@@ -4631,7 +4745,7 @@ class LQSNCoachDesktopApp:
             fg=T["warn_dot"],
             font=self._font(10),
         )
-        self._status_dot_lbl.pack(side="left", padx=(0, 6))
+        self._status_dot_lbl.pack(side="left", padx=(0, self._s(6)))
         lbl_status = tk.Label(
             conn_row,
             textvariable=self.var_status_badge,
@@ -4655,7 +4769,7 @@ class LQSNCoachDesktopApp:
             anchor="w",
             justify="left",
         )
-        lbl_dir_short.pack(side="left", fill="x", expand=True, padx=(10, 6))
+        lbl_dir_short.pack(side="left", fill="x", expand=True, padx=(self._s(10), self._s(6)))
         lbl_dir_short.bind("<Enter>", lambda _e, w=lbl_dir_short: self._schedule_conn_tooltip(w))
         lbl_dir_short.bind("<Leave>", self._cancel_conn_tooltip)
         self._bind_theme_fg(lbl_dir_short, "surface", "muted")
@@ -4673,12 +4787,12 @@ class LQSNCoachDesktopApp:
             border=T["gold"],
             disabled_bg=T["disabled_bg"],
             disabled_fg=T["disabled_fg"],
-            radius=7,
-            padx=9,
-            pady=3,
-            height=24,
+            radius=self._s(7),
+            padx=self._s(9),
+            pady=self._s(3),
+            height=self._s(24),
             icon="folder",
-            icon_size=11,
+            icon_size=self._s(11),
             icon_color=T["gold_fg"],
         )
         self._bind_theme_pill(
@@ -4693,7 +4807,7 @@ class LQSNCoachDesktopApp:
 
         # 极淡分隔线
         c1_div = tk.Frame(c1, bg=T["divider"], height=1)
-        c1_div.pack(fill="x", pady=10)
+        c1_div.pack(fill="x", pady=self._s(10))
         self._bind_theme_bg(c1_div, "divider")
 
         # 左侧现代滑动总开关 + 状态标签；右侧真圆角显示模式分段器
@@ -4710,13 +4824,13 @@ class LQSNCoachDesktopApp:
             hud_ctrl,
             variable=self.var_hud_enabled,
             command=self._on_toggle_hud,
-            width=42,
-            height=23,
+            width=self._s(42),
+            height=self._s(23),
             outer_bg=T["surface"],
             on_bg=T["hud_on_bg"],
             off_bg=T["toggle_off_bg"],
         )
-        sw.pack(side="left", padx=(0, 9))
+        sw.pack(side="left", padx=(0, self._s(9)))
         self._hud_toggle_switch = sw
         self._bind_theme_toggle(sw, "surface", "hud_on_bg", "toggle_off_bg")
 
@@ -4740,7 +4854,7 @@ class LQSNCoachDesktopApp:
             font=self._font(8, bold=True),
             cursor="hand2",
         )
-        lbl_hud_state.pack(side="left", padx=(6, 0))
+        lbl_hud_state.pack(side="left", padx=(self._s(6), 0))
         lbl_hud_state.bind("<Button-1>", lambda _e: self._on_toggle_hud())
         self._hud_state_lbl = lbl_hud_state
 
@@ -4748,7 +4862,7 @@ class LQSNCoachDesktopApp:
         mode_track.pack(side="right")
         _attach_rounded_bg(
             mode_track,
-            radius=8,
+            radius=self._s(8),
             fill=T["well"],
             outline=T["border_soft"],
             outline_w=1,
@@ -4761,7 +4875,7 @@ class LQSNCoachDesktopApp:
             outer_bg="surface",
         )
         mode_inner = tk.Frame(mode_track, bg=T["well"])
-        mode_inner.pack(padx=3, pady=3)
+        mode_inner.pack(padx=self._s(3), pady=self._s(3))
         self._bind_theme_bg(mode_inner, "well")
         for idx, (val, lbl) in enumerate((("diegetic", "贴身角标"), ("compact", "紧凑浮窗"))):
             mb = _PillButton(
@@ -4776,12 +4890,12 @@ class LQSNCoachDesktopApp:
                 hover_fg=T["ink"],
                 disabled_bg=T["disabled_bg"],
                 disabled_fg=T["disabled_fg"],
-                radius=6,
-                padx=10,
-                pady=3,
-                height=26,
+                radius=self._s(6),
+                padx=self._s(10),
+                pady=self._s(3),
+                height=self._s(26),
             )
-            mb.pack(side="left", padx=(0, 2) if idx == 0 else (0, 0))
+            mb.pack(side="left", padx=(0, self._s(2)) if idx == 0 else (0, 0))
             self._mode_buttons[val] = mb
 
         # ── 卡片 2：育成策略（偏科一键战术胶囊 + 选技二段器 + 自绘流派下拉） ──
@@ -4810,10 +4924,10 @@ class LQSNCoachDesktopApp:
                 hover_fg=T["blue"],
                 disabled_bg=T["disabled_bg"],
                 disabled_fg=T["disabled_fg"],
-                radius=6,
-                padx=7,
-                pady=2,
-                height=22,
+                radius=self._s(6),
+                padx=self._s(7),
+                pady=self._s(2),
+                height=self._s(22),
             )
             self._btn_mods_badge = btn_mods_badge
             self._bind_theme_pill(
@@ -4825,10 +4939,9 @@ class LQSNCoachDesktopApp:
                 hover_fg="blue",
             )
 
-        # 2-1. 高频「偏科引导」：7 颗一键战术胶囊 + 右上原地展开 1.15×/1.30× 倍率二段器
-        row_focus_hdr = tk.Frame(c2, bg=T["surface"], height=24)
-        row_focus_hdr.pack(fill="x", pady=(0, 6))
-        row_focus_hdr.pack_propagate(False)
+        # 2-1. 高频「偏科引导」：7 颗一键战术胶囊 + 右上原地展开 1.15×/1.30× 倍率二段器（按实测行高锁定防抖动且永不裁切）
+        row_focus_hdr = tk.Frame(c2, bg=T["surface"])
+        row_focus_hdr.pack(fill="x", pady=(0, self._s(6)))
         self._bind_theme_bg(row_focus_hdr, "surface")
         lbl_focus_title = tk.Label(
             row_focus_hdr,
@@ -4844,7 +4957,7 @@ class LQSNCoachDesktopApp:
         bonus_track = tk.Frame(row_focus_hdr, bg=T["surface"])
         _attach_rounded_bg(
             bonus_track,
-            radius=7,
+            radius=self._s(7),
             fill=T["well"],
             outline=T["border_soft"],
             outline_w=1,
@@ -4856,9 +4969,11 @@ class LQSNCoachDesktopApp:
             outline="border_soft",
             outer_bg="surface",
         )
+        bonus_pad = self._s(2)
         bonus_inner = tk.Frame(bonus_track, bg=T["well"])
-        bonus_inner.pack(padx=2, pady=2)
+        bonus_inner.pack(padx=bonus_pad, pady=bonus_pad)
         self._bind_theme_bg(bonus_inner, "well")
+        bonus_btn_max_h = self._s(20)
         for idx, (_bv, full_lbl) in enumerate(FOCUS_BONUS_OPTIONS):
             short_lbl = FOCUS_BONUS_SHORT_LABELS.get(full_lbl, full_lbl)
             bb = _PillButton(
@@ -4873,19 +4988,28 @@ class LQSNCoachDesktopApp:
                 hover_fg=T["ink"],
                 disabled_bg=T["disabled_bg"],
                 disabled_fg=T["disabled_fg"],
-                radius=5,
-                padx=8,
-                pady=1,
-                height=20,
+                radius=self._s(5),
+                padx=self._s(8),
+                pady=self._s(2),
+                height=self._s(21),
             )
-            bb.pack(side="left", padx=(0, 2) if idx == 0 else (0, 0))
+            bb.pack(side="left", padx=(0, self._s(2)) if idx == 0 else (0, 0))
             self._guard_combobox_wheel(bb)
             self._focus_bonus_buttons[full_lbl] = bb
+            bonus_btn_max_h = max(bonus_btn_max_h, int(bb.winfo_reqheight()))
         self._focus_bonus_track = bonus_track
         self.cb_focus_bonus = bonus_track
+        focus_hdr_h = max(
+            self._s(26),
+            int(lbl_focus_title.winfo_reqheight()) + self._s(4),
+            bonus_btn_max_h + bonus_pad * 2 + 2,
+        )
+        row_focus_hdr.configure(height=focus_hdr_h)
+        row_focus_hdr.pack_propagate(False)
+        self._row_focus_hdr = row_focus_hdr
 
         focus_grid = tk.Frame(c2, bg=T["surface"])
-        focus_grid.pack(fill="x", pady=(0, 11))
+        focus_grid.pack(fill="x", pady=(0, self._s(11)))
         self._bind_theme_bg(focus_grid, "surface")
         self._row_focus = focus_grid
         self.cb_focus_stat = focus_grid
@@ -4907,18 +5031,23 @@ class LQSNCoachDesktopApp:
                 hover_border=T["chip_hover_border"],
                 disabled_bg=T["disabled_bg"],
                 disabled_fg=T["disabled_fg"],
-                radius=7,
-                padx=4,
-                pady=4,
-                height=28,
+                radius=self._s(7),
+                padx=self._s(4),
+                pady=self._s(4),
+                height=self._s(28),
             )
-            chip.grid(row=0, column=idx, sticky="ew", padx=(0, 4 if idx < len(FOCUS_STAT_OPTIONS) - 1 else 0))
+            chip.grid(
+                row=0,
+                column=idx,
+                sticky="ew",
+                padx=(0, self._s(4) if idx < len(FOCUS_STAT_OPTIONS) - 1 else 0),
+            )
             self._guard_combobox_wheel(chip)
             self._focus_chip_buttons[full_lbl] = chip
 
         # 2-2. 选技模式两段胶囊（矢量小图标，告别模糊 Emoji）
         row_skill_mode = tk.Frame(c2, bg=T["surface"])
-        row_skill_mode.pack(fill="x", pady=(0, 10))
+        row_skill_mode.pack(fill="x", pady=(0, self._s(10)))
         self._bind_theme_bg(row_skill_mode, "surface")
         lbl_skill_mode = tk.Label(
             row_skill_mode,
@@ -4935,7 +5064,7 @@ class LQSNCoachDesktopApp:
         sm_track.pack(side="left")
         _attach_rounded_bg(
             sm_track,
-            radius=8,
+            radius=self._s(8),
             fill=T["well"],
             outline=T["border_soft"],
             outline_w=1,
@@ -4948,7 +5077,7 @@ class LQSNCoachDesktopApp:
             outer_bg="surface",
         )
         sm_inner = tk.Frame(sm_track, bg=T["well"])
-        sm_inner.pack(padx=3, pady=3)
+        sm_inner.pack(padx=self._s(3), pady=self._s(3))
         self._bind_theme_bg(sm_inner, "well")
         for idx, (val, lbl, ic) in enumerate((("score", "评分优先", "trophy"), ("combat", "实战优先", "bolt"))):
             smb = _PillButton(
@@ -4963,15 +5092,15 @@ class LQSNCoachDesktopApp:
                 hover_fg=T["ink"],
                 disabled_bg=T["disabled_bg"],
                 disabled_fg=T["disabled_fg"],
-                radius=6,
-                padx=12,
-                pady=3,
-                height=26,
+                radius=self._s(6),
+                padx=self._s(12),
+                pady=self._s(3),
+                height=self._s(26),
                 icon=ic,
-                icon_size=12,
+                icon_size=self._s(12),
                 icon_color=T["muted"],
             )
-            smb.pack(side="left", padx=(0, 2) if idx == 0 else (0, 0))
+            smb.pack(side="left", padx=(0, self._s(2)) if idx == 0 else (0, 0))
             self._skill_mode_buttons[val] = smb
 
         # 2-3. 育成流派：自绘真圆角现代下拉框（零原生灰框）
@@ -4999,6 +5128,7 @@ class LQSNCoachDesktopApp:
             outer_bg=T["surface"],
             root_win=self.root,
             theme=self._theme,
+            dpi_scale=self._dpi_scale,
         )
         cb_strat.pack(side="left", fill="x", expand=True)
         self._guard_combobox_wheel(cb_strat)
@@ -5008,7 +5138,7 @@ class LQSNCoachDesktopApp:
         self._strategy_warn_frame = tk.Frame(c2, bg=T["surface"])
         _attach_rounded_bg(
             self._strategy_warn_frame,
-            radius=9,
+            radius=self._s(9),
             fill=T["gold_soft"],
             outline=T["gold"],
             outline_w=1,
@@ -5021,7 +5151,7 @@ class LQSNCoachDesktopApp:
             outer_bg="surface",
         )
         warn_inner = tk.Frame(self._strategy_warn_frame, bg=T["gold_soft"])
-        warn_inner.pack(fill="x", padx=11, pady=9)
+        warn_inner.pack(fill="x", padx=self._s(11), pady=self._s(9))
         self._bind_theme_bg(warn_inner, "gold_soft")
         self._lbl_strategy_warn = tk.Label(
             warn_inner,
@@ -5031,13 +5161,13 @@ class LQSNCoachDesktopApp:
             font=self._font(8),
             justify="left",
             anchor="w",
-            wraplength=360,
+            wraplength=self._s(360),
         )
         self._lbl_strategy_warn.pack(fill="x")
-        self._wrap_labels.append((self._lbl_strategy_warn, 96))
+        self._wrap_labels.append((self._lbl_strategy_warn, self._s(96)))
         self._bind_theme_fg(self._lbl_strategy_warn, "gold_soft", "gold_fg")
         warn_btn_row = tk.Frame(warn_inner, bg=T["gold_soft"])
-        warn_btn_row.pack(fill="x", pady=(7, 0))
+        warn_btn_row.pack(fill="x", pady=(self._s(7), 0))
         self._bind_theme_bg(warn_btn_row, "gold_soft")
         btn_strat_fb = _PillButton(
             warn_btn_row,
@@ -5051,10 +5181,10 @@ class LQSNCoachDesktopApp:
             border=T["border_soft"],
             disabled_bg=T["disabled_bg"],
             disabled_fg=T["disabled_fg"],
-            radius=6,
-            padx=9,
-            pady=3,
-            height=24,
+            radius=self._s(6),
+            padx=self._s(9),
+            pady=self._s(3),
+            height=self._s(24),
         )
         btn_strat_fb.pack(side="left")
         self._bind_theme_pill(
@@ -5077,12 +5207,12 @@ class LQSNCoachDesktopApp:
             border=T["gold"],
             disabled_bg=T["disabled_bg"],
             disabled_fg=T["disabled_fg"],
-            radius=6,
-            padx=9,
-            pady=3,
-            height=24,
+            radius=self._s(6),
+            padx=self._s(9),
+            pady=self._s(3),
+            height=self._s(24),
         )
-        btn_strat_reset.pack(side="left", padx=(8, 0))
+        btn_strat_reset.pack(side="left", padx=(self._s(8), 0))
         self._bind_theme_pill(
             btn_strat_reset,
             outer_bg="gold_soft",
@@ -5100,6 +5230,7 @@ class LQSNCoachDesktopApp:
             pady_bottom=4,
             accent_key="primary",
         )
+        self._c3_hdr = c3_hdr
         if c3_hdr is not None:
             self.btn_scan_runs = _PillButton(
                 c3_hdr,
@@ -5115,12 +5246,12 @@ class LQSNCoachDesktopApp:
                 hover_border=T["chip_hover_border"],
                 disabled_bg=T["disabled_bg"],
                 disabled_fg=T["disabled_fg"],
-                radius=6,
-                padx=8,
-                pady=2,
-                height=23,
+                radius=self._s(6),
+                padx=self._s(8),
+                pady=self._s(2),
+                height=self._s(23),
                 icon="refresh",
-                icon_size=12,
+                icon_size=self._s(12),
                 icon_color=T["muted"],
             )
             self.btn_scan_runs.pack(side="right")
@@ -5135,23 +5266,13 @@ class LQSNCoachDesktopApp:
                 hover_border="chip_hover_border",
                 icon_color="muted",
             )
-            lbl_scan_status = tk.Label(
-                c3_hdr,
-                textvariable=self.var_scan_status,
-                bg=T["surface"],
-                fg=T["blue"],
-                font=self._font(8, bold=True),
-                anchor="e",
-            )
-            lbl_scan_status.pack(side="right", padx=(0, 8))
-            self._bind_theme_fg(lbl_scan_status, "surface", "blue")
 
         # 作战室主入口条（真圆角内嵌柔底，左侧同源微型进度胶囊，右侧炽橙真圆角主 CTA）
         hero_bar = tk.Frame(c3, bg=T["surface"])
         hero_bar.pack(fill="x")
         _attach_rounded_bg(
             hero_bar,
-            radius=10,
+            radius=self._s(10),
             fill=T["hero_well"],
             outline=T["border_soft"],
             outline_w=1,
@@ -5164,11 +5285,11 @@ class LQSNCoachDesktopApp:
             outer_bg="surface",
         )
         hero_inner = tk.Frame(hero_bar, bg=T["hero_well"])
-        hero_inner.pack(fill="x", padx=12, pady=10)
+        hero_inner.pack(fill="x", padx=self._s(12), pady=self._s(10))
         self._bind_theme_bg(hero_inner, "hero_well")
 
         hero_txt = tk.Frame(hero_inner, bg=T["hero_well"])
-        hero_txt.pack(side="left", fill="x", expand=True, padx=(0, 10))
+        hero_txt.pack(side="left", fill="x", expand=True, padx=(0, self._s(10)))
         self._bind_theme_bg(hero_txt, "hero_well")
 
         # 实机每日备忘微型进度胶囊行（模拟战 + 竞技场，打满自动切薄荷绿 ✓，未满中性胶囊）
@@ -5178,10 +5299,10 @@ class LQSNCoachDesktopApp:
         self._bind_theme_bg(pills_row, "hero_well")
 
         hm_pill = tk.Frame(pills_row, bg=T["hero_well"])
-        hm_pill.pack(side="left", padx=(0, 6))
+        hm_pill.pack(side="left", padx=(0, self._s(6)))
         _attach_rounded_bg(
             hm_pill,
-            radius=7,
+            radius=self._s(7),
             fill=T["pill_neutral_bg"],
             outline=T["pill_neutral_border"],
             outline_w=1,
@@ -5193,10 +5314,10 @@ class LQSNCoachDesktopApp:
             bg=T["pill_neutral_bg"],
             fg=T["pill_neutral_fg"],
             font=self._font(8, bold=True),
-            padx=6,
-            pady=1,
+            padx=self._s(6),
+            pady=self._s(1),
         )
-        hm_lbl.pack(padx=2, pady=2)
+        hm_lbl.pack(padx=self._s(2), pady=self._s(2))
         self._daily_hm_pill = hm_pill
         self._daily_hm_lbl = hm_lbl
 
@@ -5204,7 +5325,7 @@ class LQSNCoachDesktopApp:
         ar_pill.pack(side="left")
         _attach_rounded_bg(
             ar_pill,
-            radius=7,
+            radius=self._s(7),
             fill=T["pill_neutral_bg"],
             outline=T["pill_neutral_border"],
             outline_w=1,
@@ -5216,10 +5337,10 @@ class LQSNCoachDesktopApp:
             bg=T["pill_neutral_bg"],
             fg=T["pill_neutral_fg"],
             font=self._font(8, bold=True),
-            padx=6,
-            pady=1,
+            padx=self._s(6),
+            pady=self._s(1),
         )
-        ar_lbl.pack(padx=2, pady=2)
+        ar_lbl.pack(padx=self._s(2), pady=self._s(2))
         self._daily_ar_pill = ar_pill
         self._daily_ar_lbl = ar_lbl
 
@@ -5243,7 +5364,7 @@ class LQSNCoachDesktopApp:
             font=self._font(8),
             anchor="w",
         )
-        lbl_dash_sub.pack(fill="x", pady=(4, 0))
+        lbl_dash_sub.pack(fill="x", pady=(self._s(4), 0))
         self._bind_theme_fg(lbl_dash_sub, "hero_well", "muted")
 
         btn_dash = _PillButton(
@@ -5258,13 +5379,13 @@ class LQSNCoachDesktopApp:
             hover_fg="#FFFFFF",
             disabled_bg=T["disabled_bg"],
             disabled_fg=T["disabled_fg"],
-            radius=9,
-            padx=14,
-            pady=7,
-            height=36,
+            radius=self._s(9),
+            padx=self._s(14),
+            pady=self._s(7),
+            height=self._s(36),
             icon="arrow_ur",
             icon_side="right",
-            icon_size=12,
+            icon_size=self._s(12),
             icon_color="#FFFFFF",
         )
         btn_dash.pack(side="right")
@@ -5281,7 +5402,7 @@ class LQSNCoachDesktopApp:
 
         # 下方宽敞 2 等分跟拍工具键（清晰矢量相机图标，运行中直接亮起炽橙实时计数态）
         tool_grid = tk.Frame(c3, bg=T["surface"])
-        tool_grid.pack(fill="x", pady=(10, 0))
+        tool_grid.pack(fill="x", pady=(self._s(10), 0))
         tool_grid.columnconfigure(0, weight=1, uniform="c3tool")
         tool_grid.columnconfigure(1, weight=1, uniform="c3tool")
         self._bind_theme_bg(tool_grid, "surface")
@@ -5299,15 +5420,15 @@ class LQSNCoachDesktopApp:
             hover_border=T["chip_hover_border"],
             disabled_bg=T["disabled_bg"],
             disabled_fg=T["disabled_fg"],
-            radius=8,
-            padx=10,
-            pady=6,
-            height=34,
+            radius=self._s(8),
+            padx=self._s(10),
+            pady=self._s(6),
+            height=self._s(34),
             icon="camera",
-            icon_size=13,
+            icon_size=self._s(13),
             icon_color=T["blue"],
         )
-        self.btn_note_live_scan.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        self.btn_note_live_scan.grid(row=0, column=0, sticky="ew", padx=(0, self._s(8)))
 
         self.btn_equip_live_scan = _PillButton(
             tool_grid,
@@ -5322,15 +5443,52 @@ class LQSNCoachDesktopApp:
             hover_border=T["chip_hover_border"],
             disabled_bg=T["disabled_bg"],
             disabled_fg=T["disabled_fg"],
-            radius=8,
-            padx=10,
-            pady=6,
-            height=34,
+            radius=self._s(8),
+            padx=self._s(10),
+            pady=self._s(6),
+            height=self._s(34),
             icon="camera",
-            icon_size=13,
+            icon_size=self._s(13),
             icon_color=T["blue"],
         )
         self.btn_equip_live_scan.grid(row=0, column=1, sticky="ew")
+
+        # 独立轻提示行（默认空串零高度隐藏；触发扫描/跟拍/刚抽卡核验提示时在卡片内优雅展开自动折行，绝不撞标题）
+        scan_bar = tk.Frame(c3, bg=T["surface"])
+        _attach_rounded_bg(
+            scan_bar,
+            radius=self._s(7),
+            fill=T["hero_well"],
+            outline=T["border_soft"],
+            outline_w=1,
+            outer_bg=T["surface"],
+        )
+        self._bind_theme_rounded(
+            scan_bar,
+            fill="hero_well",
+            outline="border_soft",
+            outer_bg="surface",
+        )
+        lbl_scan_status = tk.Label(
+            scan_bar,
+            textvariable=self.var_scan_status,
+            bg=T["hero_well"],
+            fg=T["blue"],
+            font=self._font(8, bold=True),
+            anchor="w",
+            justify="left",
+            wraplength=self._s(360),
+        )
+        lbl_scan_status.pack(fill="x", padx=self._s(10), pady=self._s(6))
+        self._bind_theme_fg(lbl_scan_status, "hero_well", "blue")
+        self._wrap_labels.append((lbl_scan_status, self._s(82)))
+        self._scan_status_bar = scan_bar
+        self._lbl_scan_status = lbl_scan_status
+        try:
+            self.var_scan_status.trace_add("write", self._sync_scan_status_visibility)
+        except Exception:
+            pass
+        self._sync_scan_status_visibility()
 
     def _make_toggle_row(
         self,
@@ -5344,7 +5502,7 @@ class LQSNCoachDesktopApp:
         """创建「左侧清晰标签 + 右侧现代滑动开关」整行可点击偏好条。"""
         T = self._t()
         row = tk.Frame(parent, bg=T["surface"], cursor="hand2")
-        row.pack(fill="x", pady=(0, pady_bottom))
+        row.pack(fill="x", pady=(0, self._s(pady_bottom)))
         self._bind_theme_bg(row, "surface")
 
         lbl = tk.Label(
@@ -5368,8 +5526,8 @@ class LQSNCoachDesktopApp:
             row,
             variable=variable,
             command=_on_flip,
-            width=38,
-            height=21,
+            width=self._s(38),
+            height=self._s(21),
             outer_bg=T["surface"],
             on_bg=T["blue"],
             off_bg=T["toggle_off_bg"],
@@ -5403,10 +5561,10 @@ class LQSNCoachDesktopApp:
                 hover_fg=T["blue_deep"],
                 disabled_bg=T["disabled_bg"],
                 disabled_fg=T["disabled_fg"],
-                radius=6,
-                padx=7,
-                pady=2,
-                height=22,
+                radius=self._s(6),
+                padx=self._s(7),
+                pady=self._s(2),
+                height=self._s(22),
             )
             self._btn_recs_all_on = btn_all_on
             self._bind_theme_pill(
@@ -5438,13 +5596,13 @@ class LQSNCoachDesktopApp:
                 hover_border=T["blue"],
                 disabled_bg=T["disabled_bg"],
                 disabled_fg=T["disabled_fg"],
-                radius=8,
-                padx=10,
-                pady=4,
-                height=29,
+                radius=self._s(8),
+                padx=self._s(10),
+                pady=self._s(4),
+                height=self._s(29),
                 icon="check_circle_on",
                 icon_side="left",
-                icon_size=13,
+                icon_size=self._s(13),
                 icon_color=T["blue"],
                 align="left",
             )
@@ -5452,8 +5610,8 @@ class LQSNCoachDesktopApp:
                 row=r,
                 column=c,
                 sticky="ew",
-                padx=(0, 8 if c == 0 else 0),
-                pady=(0, 5 if r < 3 else 0),
+                padx=(0, self._s(8) if c == 0 else 0),
+                pady=(0, self._s(5) if r < 3 else 0),
             )
             self._rec_chip_buttons[key] = chip
 
@@ -5477,10 +5635,10 @@ class LQSNCoachDesktopApp:
                 hover_fg=T["blue_deep"],
                 disabled_bg=T["disabled_bg"],
                 disabled_fg=T["disabled_fg"],
-                radius=6,
-                padx=7,
-                pady=2,
-                height=22,
+                radius=self._s(6),
+                padx=self._s(7),
+                pady=self._s(2),
+                height=self._s(22),
             )
             btn_reset.pack(side="right")
             self._bind_theme_pill(
@@ -5494,7 +5652,7 @@ class LQSNCoachDesktopApp:
 
         # 界面外观三态切换行：跟随系统 / 浅色 / 深色（零重启实时生效）
         theme_row = tk.Frame(s2, bg=T["surface"])
-        theme_row.pack(fill="x", pady=(0, 9))
+        theme_row.pack(fill="x", pady=(0, self._s(9)))
         self._bind_theme_bg(theme_row, "surface")
         lbl_theme = tk.Label(
             theme_row,
@@ -5511,7 +5669,7 @@ class LQSNCoachDesktopApp:
         theme_track.pack(side="right")
         _attach_rounded_bg(
             theme_track,
-            radius=8,
+            radius=self._s(8),
             fill=T["well"],
             outline=T["border_soft"],
             outline_w=1,
@@ -5524,7 +5682,7 @@ class LQSNCoachDesktopApp:
             outer_bg="surface",
         )
         theme_inner = tk.Frame(theme_track, bg=T["well"])
-        theme_inner.pack(padx=3, pady=3)
+        theme_inner.pack(padx=self._s(3), pady=self._s(3))
         self._bind_theme_bg(theme_inner, "well")
         for idx, (mode_val, mode_lbl) in enumerate(THEME_MODE_OPTIONS):
             tbtn = _PillButton(
@@ -5539,12 +5697,12 @@ class LQSNCoachDesktopApp:
                 hover_fg=T["ink"],
                 disabled_bg=T["disabled_bg"],
                 disabled_fg=T["disabled_fg"],
-                radius=6,
-                padx=9,
-                pady=2,
-                height=24,
+                radius=self._s(6),
+                padx=self._s(9),
+                pady=self._s(2),
+                height=self._s(24),
             )
-            tbtn.pack(side="left", padx=(0, 2) if idx < len(THEME_MODE_OPTIONS) - 1 else (0, 0))
+            tbtn.pack(side="left", padx=(0, self._s(2)) if idx < len(THEME_MODE_OPTIONS) - 1 else (0, 0))
             self._theme_mode_buttons[mode_val] = tbtn
 
         if self._xmas_in_window:
@@ -5578,10 +5736,10 @@ class LQSNCoachDesktopApp:
         dir_row.pack(fill="x")
         self._bind_theme_bg(dir_row, "surface")
         dir_box = tk.Frame(dir_row, bg=T["surface"])
-        dir_box.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        dir_box.pack(side="left", fill="x", expand=True, padx=(0, self._s(8)))
         _attach_rounded_bg(
             dir_box,
-            radius=8,
+            radius=self._s(8),
             fill=T["chip_bg"],
             outline=T["border_soft"],
             outline_w=1,
@@ -5601,10 +5759,10 @@ class LQSNCoachDesktopApp:
             font=self._font(8),
             width=30,
             anchor="w",
-            padx=8,
-            pady=4,
+            padx=self._s(8),
+            pady=self._s(4),
         )
-        lbl_dir_disp.pack(fill="x", padx=2, pady=2)
+        lbl_dir_disp.pack(fill="x", padx=self._s(2), pady=self._s(2))
         self._bind_theme_fg(lbl_dir_disp, "chip_bg", "text_secondary")
 
         btn_choose_dir = _PillButton(
@@ -5620,10 +5778,10 @@ class LQSNCoachDesktopApp:
             hover_border=T["chip_hover_border"],
             disabled_bg=T["disabled_bg"],
             disabled_fg=T["disabled_fg"],
-            radius=8,
-            padx=12,
-            pady=4,
-            height=29,
+            radius=self._s(8),
+            padx=self._s(12),
+            pady=self._s(4),
+            height=self._s(29),
         )
         btn_choose_dir.pack(side="right")
         self._bind_theme_pill(
@@ -5679,12 +5837,12 @@ class LQSNCoachDesktopApp:
             hover_border=T["chip_hover_border"],
             disabled_bg=T["disabled_bg"],
             disabled_fg=T["disabled_fg"],
-            radius=8,
-            padx=10,
-            pady=5,
-            height=31,
+            radius=self._s(8),
+            padx=self._s(10),
+            pady=self._s(5),
+            height=self._s(31),
         )
-        self._btn_update_settings.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        self._btn_update_settings.grid(row=0, column=0, sticky="ew", padx=(0, self._s(8)))
 
         btn_changelog = _PillButton(
             action_row,
@@ -5699,12 +5857,12 @@ class LQSNCoachDesktopApp:
             hover_border=T["chip_hover_border"],
             disabled_bg=T["disabled_bg"],
             disabled_fg=T["disabled_fg"],
-            radius=8,
-            padx=10,
-            pady=5,
-            height=31,
+            radius=self._s(8),
+            padx=self._s(10),
+            pady=self._s(5),
+            height=self._s(31),
         )
-        btn_changelog.grid(row=0, column=1, sticky="ew", padx=(0, 8))
+        btn_changelog.grid(row=0, column=1, sticky="ew", padx=(0, self._s(8)))
         self._bind_theme_pill(
             btn_changelog,
             outer_bg="surface",
@@ -5729,10 +5887,10 @@ class LQSNCoachDesktopApp:
             hover_border=T["blue"],
             disabled_bg=T["disabled_bg"],
             disabled_fg=T["disabled_fg"],
-            radius=8,
-            padx=10,
-            pady=5,
-            height=31,
+            radius=self._s(8),
+            padx=self._s(10),
+            pady=self._s(5),
+            height=self._s(31),
         )
         btn_feedback.grid(row=0, column=2, sticky="ew")
         self._bind_theme_pill(
@@ -6062,12 +6220,12 @@ class LQSNCoachDesktopApp:
                 border=T["card_border"],
                 disabled_bg=T["disabled_bg"],
                 disabled_fg=T["disabled_fg"],
-                padx=9,
+                padx=self._s(9),
             )
             if self.btn_update.winfo_manager() != "pack":
                 btn_demo = getattr(self, "_btn_preview_demo", None)
                 if btn_demo is not None and btn_demo.winfo_manager() == "pack":
-                    self.btn_update.pack(side="left", before=btn_demo, padx=(0, 6))
+                    self.btn_update.pack(side="left", before=btn_demo, padx=(0, self._s(6)))
                 else:
                     self.btn_update.pack(side="left")
             if self._btn_update_settings is not None:
@@ -6097,7 +6255,7 @@ class LQSNCoachDesktopApp:
                 border=None,
                 disabled_bg=T["disabled_bg"],
                 disabled_fg=T["disabled_fg"],
-                padx=8,
+                padx=self._s(8),
             )
             if self.btn_update.winfo_manager() == "pack":
                 self.btn_update.pack_forget()
@@ -6349,7 +6507,7 @@ class LQSNCoachDesktopApp:
                 )
             )
             if not frame.winfo_manager():
-                frame.pack(fill="x", pady=(9, 0))
+                frame.pack(fill="x", pady=(self._s(9), 0))
         else:
             if frame.winfo_manager():
                 frame.pack_forget()

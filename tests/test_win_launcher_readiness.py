@@ -878,12 +878,14 @@ class TestWinLauncherReadiness(unittest.TestCase):
                 init_h = int(geom.split("+", 1)[0].split("x", 1)[1])
                 home_h = app._tab_frames["home"].winfo_reqheight()
                 settings_h = app._tab_frames["settings"].winfo_reqheight()
+                bottom_pad = app._s(12)
+                scroll_pad = app._s(12)
                 chrome_h = (
-                    (app._accent_bar.winfo_reqheight() if app._accent_bar is not None else 3)
-                    + (app._header_shell.winfo_reqheight() if app._header_shell is not None else 64)
-                    + ((app._bottom_wrap.winfo_reqheight() + 12) if app._bottom_wrap is not None else 36)
-                    + 12
-                    + int(round(8 * getattr(app, "_dpi_scale", 1.0)))
+                    (app._accent_bar.winfo_reqheight() if app._accent_bar is not None else app._s(3))
+                    + (app._header_shell.winfo_reqheight() if app._header_shell is not None else app._s(64))
+                    + ((app._bottom_wrap.winfo_reqheight() + bottom_pad) if app._bottom_wrap is not None else app._s(36))
+                    + scroll_pad
+                    + app._s(8)
                 )
                 expected_home_h = chrome_h + home_h
                 self.assertGreater(settings_h, home_h, "圣诞态设置页应高于首页以构成回归场景")
@@ -898,6 +900,119 @@ class TestWinLauncherReadiness(unittest.TestCase):
                     app.root.destroy()
                 except Exception:
                     pass
+
+    def test_hidpi_pill_height_focus_header_and_card3_status_no_overlap(self) -> None:
+        """回归：1.0×/1.5×/1.75× HiDPI 下全页胶囊永不压字、偏科头零裁切零抖动、卡片 3 长提示零撞车。"""
+        from unittest import mock
+
+        tk_mod = win_launcher.tk
+        tkfont_mod = win_launcher.tkfont
+        if tk_mod is None or tkfont_mod is None:
+            self.skipTest("tkinter / tkfont unavailable")
+        try:
+            probe = tk_mod.Tk()
+            probe.withdraw()
+            orig_scaling = float(probe.tk.call("tk", "scaling"))
+            probe.destroy()
+        except Exception as exc:
+            self.skipTest(f"headless display unavailable: {exc}")
+
+        long_msg = "检测到刚抽卡 · 可打开游戏「器材库」2 秒自动核验或点扫描"
+
+        try:
+            for scale in (1.0, 1.5, 1.75):
+                with mock.patch.dict(os.environ, {"HOOPCOACH_FESTIVAL": "christmas"}):
+                    app = win_launcher.LQSNCoachDesktopApp(
+                        preview_mode=True,
+                        theme_override="light",
+                        dpi_scale_override=scale,
+                    )
+                    try:
+                        app.root.withdraw()
+                        app.root.update_idletasks()
+                        self.assertAlmostEqual(app._dpi_scale, scale, delta=0.05)
+
+                        # 1) 即使直接传固定 1× 矮高度，_PillButton 也不得小于实测字体 linespace + 2*pady
+                        raw_btn = win_launcher._PillButton(
+                            app.root,
+                            text="扫描战绩",
+                            font=app._font(8, bold=True),
+                            height=20,
+                            pady=2,
+                            border="#CBD8F0",
+                        )
+                        raw_ls = int(tkfont_mod.Font(root=app.root, font=raw_btn._font).metrics("linespace"))
+                        self.assertGreaterEqual(
+                            int(raw_btn.winfo_reqheight()),
+                            raw_ls + 4,
+                            f"scale={scale} 下固定 height=20 仍不得压扁字高 {raw_ls}",
+                        )
+                        raw_btn.destroy()
+
+                        # 2) 遍历收集整页所有 _PillButton（含 _CustomDropdown），逐一断言不小于字高 + 2*pady
+                        pills: list = []
+
+                        def _collect(w) -> None:
+                            if isinstance(w, win_launcher._PillButton):
+                                pills.append(w)
+                            for ch in w.winfo_children():
+                                _collect(ch)
+
+                        _collect(app.root)
+                        self.assertGreaterEqual(len(pills), 20)
+                        for pb in pills:
+                            ls = int(tkfont_mod.Font(root=app.root, font=pb._font).metrics("linespace"))
+                            req_h = int(pb.winfo_reqheight())
+                            min_need = max(ls, pb._icon_size if pb._icon else 0) + pb._pady * 2
+                            self.assertGreaterEqual(
+                                req_h,
+                                min_need,
+                                f"scale={scale} 控件 '{pb._text}' 高度 {req_h} < 最小需求 {min_need} (linespace={ls}, pady={pb._pady})",
+                            )
+
+                        # 3) row_focus_hdr 展开倍率二段器不裁切，且切换偏科前后零高度抖动
+                        hdr_h_off = int(app._row_focus_hdr.winfo_reqheight())
+                        app._select_focus_stat("偏投射")
+                        app.root.update_idletasks()
+                        hdr_h_on = int(app._row_focus_hdr.winfo_reqheight())
+                        track_h = int(app._focus_bonus_track.winfo_reqheight())
+                        self.assertEqual(hdr_h_off, hdr_h_on, f"scale={scale} 切换偏科时 row_focus_hdr 不应抖动")
+                        self.assertGreaterEqual(
+                            hdr_h_on,
+                            track_h,
+                            f"scale={scale} row_focus_hdr 高度 {hdr_h_on} 小于倍率胶囊高度 {track_h}",
+                        )
+
+                        # 4) 高倍率下非文字视觉元素（开关 / 看板娘 / 彩灯）按比例放大
+                        if scale >= 1.5:
+                            self.assertGreater(app._hud_toggle_switch._sw_h, 23)
+                            self.assertGreater(app._mascot_sticker_size(), 40)
+                            self.assertGreater(app._xmas_garland_h, win_launcher._XMAS_GARLAND_FULL_H)
+
+                        # 5) 卡片 3 顶栏彻底不含状态标签；长文案改为卡片内独立折行轻提示条，空串零占位
+                        self.assertEqual(app._scan_status_bar.winfo_manager(), "")
+                        self.assertNotIn(app._lbl_scan_status, app._c3_hdr.winfo_children())
+                        app.var_scan_status.set(long_msg)
+                        app.root.update_idletasks()
+                        self.assertEqual(app._scan_status_bar.winfo_manager(), "pack")
+                        self.assertGreaterEqual(int(app._lbl_scan_status.cget("wraplength")), 200)
+                        app.var_scan_status.set("")
+                        app.root.update_idletasks()
+                        self.assertEqual(app._scan_status_bar.winfo_manager(), "")
+                    finally:
+                        app._closing = True
+                        try:
+                            app.root.destroy()
+                        except Exception:
+                            pass
+        finally:
+            try:
+                restore = tk_mod.Tk()
+                restore.withdraw()
+                restore.tk.call("tk", "scaling", orig_scaling)
+                restore.destroy()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
