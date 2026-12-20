@@ -1310,5 +1310,155 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
         self.assertTrue(any("EV 151" in sp["left"] and "退回打工(232)" in sp["right"] for sp in s_tr), f"ycjm02 周末加训应展示净增 151 与退回打工(232): {s_tr}")
 
 
+class TestWindowsFloatingHudGlue(unittest.TestCase):
+    """回归：WindowsFloatingHUD 选人贴纸卡与训练顶栏胶囊胶水层，严禁因常量误写静默降级为旧直角双窗。"""
+
+    def test_get_focus_pill_state_reads_stat_short_names(self) -> None:
+        import game_constants
+        import win_floating_hud
+
+        stub = win_floating_hud.WindowsFloatingHUD.__new__(win_floating_hud.WindowsFloatingHUD)
+        stub.stat_names = dict(game_constants.STAT_NAMES)
+        stub.hud_config = {"focus": {"stat": None, "last_stat": 101}}
+        self.assertEqual(stub._get_focus_pill_state(), (False, "投", "投射"))
+
+        stub.hud_config = {"focus": {"stat": 105, "last_stat": 101}}
+        self.assertEqual(stub._get_focus_pill_state(), (True, "运", "运控"))
+
+        stub.hud_config = {"focus": {"stat": "bad", "last_stat": 103}}
+        self.assertEqual(stub._get_focus_pill_state(), (True, "投", "投射"))
+
+    @unittest.skipUnless(win_diegetic_hud.PIL_AVAILABLE, "当前环境未安装 Pillow")
+    def test_pregame_card_and_native_slot_pill_never_fallback_to_ribbon(self) -> None:
+        import tkinter as tk
+        import game_constants
+        import win_floating_hud
+
+        try:
+            master = tk.Tk()
+            master.withdraw()
+        except tk.TclError as exc:
+            self.skipTest(f"当前环境无可用 Tk 显示服务: {exc}")
+            return
+
+        hud = None
+        try:
+            def _compute_mode(state: dict) -> str:
+                if state.get("in_init_actor"):
+                    return "initactor"
+                return "ycjm01"
+
+            hud = win_floating_hud.WindowsFloatingHUD(
+                strategy={},
+                auto_play=False,
+                stat_names=dict(game_constants.STAT_NAMES),
+                get_whistle_step_fn=lambda _s: (0, 0),
+                note_markup_fn=lambda adv, scan_status_line="": "选人配装文本回退",
+                hud_config={
+                    "diegetic_mode": True,
+                    "focus": {"stat": 101, "last_stat": 101},
+                    "recommendations": {"note": True, "train": True, "shop": True, "secondary": True},
+                },
+                master=master,
+                follow_game_focus=False,
+                diegetic_mode=True,
+                compute_view_mode_fn=_compute_mode,
+            )
+            master.update_idletasks()
+
+            # 1) 启动待命态（diegetic_mode=True）即应走圆角贴纸胶囊，严禁退回旧三色彩带
+            self.assertTrue(hud._using_pill_visual)
+            self.assertTrue(hud._slot_pill_lbl.winfo_ismapped())
+            self.assertFalse(hud._ribbon_frame.winfo_ismapped())
+            self.assertEqual(hud.body_win.state(), "withdrawn")
+
+            # 2) render_note_selection 提前切至 initactor，首帧即用 2× 选人贴纸卡，不闪旧直角框
+            adv = {
+                "character": {"id": 1012, "short_name": "望月", "best_pos": "SF"},
+                "borrow_combos": [],
+                "pure_own_combos": [],
+                "equip_icon_items": [],
+                "hud_tip_markup": "",
+                "pregame_card": {
+                    "char_id": 1012,
+                    "char_name": "望月",
+                    "pos_code": "SF",
+                    "pos_cn": "小前",
+                    "rows": [
+                        {
+                            "kind": "borrow",
+                            "primary": True,
+                            "badge_text": "借 33·优",
+                            "badge_tone": "green",
+                            "left_name": "百目鬼",
+                            "left_score": 699,
+                            "right_name": "稻叶",
+                            "right_score": 624,
+                            "right_is_borrow": True,
+                            "friend": "流萤宝宝",
+                            "superpower": "",
+                        }
+                    ],
+                    "note_hint": "",
+                    "equip_items": [
+                        {"id": 11004, "name": "支援口哨", "pref": "运", "icon_path": "", "active": True, "is_borrow": True},
+                    ],
+                    "formation_short": "1+1+1+1 均衡",
+                    "formation_tone": "neutral",
+                    "wish_short": "豪门 → 爽文 → 权谋",
+                    "is_generic_equip": False,
+                    "alerts": [],
+                },
+            }
+            hud.render_note_selection(adv)
+            master.update_idletasks()
+            self.assertEqual(hud._active_view_mode, "initactor")
+            self.assertTrue(hud._render_pregame_card_visual())
+            self.assertTrue(hud._using_pill_visual)
+            self.assertTrue(hud._slot_pill_lbl.winfo_ismapped())
+            self.assertFalse(hud._ribbon_frame.winfo_ismapped())
+            self.assertEqual(hud.body_win.state(), "withdrawn")
+
+            # 3) 随后 refresh_scene_overlay 同步 initactor 状态，继续保持贴纸卡且 body_win 隐藏
+            hud.refresh_scene_overlay({"in_init_actor": True, "pre_edu_char_id": 1012})
+            master.update_idletasks()
+            self.assertTrue(hud._using_pill_visual)
+            self.assertFalse(hud._ribbon_frame.winfo_ismapped())
+            self.assertEqual(hud.body_win.state(), "withdrawn")
+
+            # 4) 右键折叠选人卡为单行胶囊，依然走圆角贴纸渲染
+            hud.collapsed = True
+            self.assertTrue(hud._render_pregame_card_visual())
+            hud.collapsed = False
+
+            # 5) 进入训练态 ycjm01，顶栏走 _render_native_slot_pill 贴纸胶囊且无三色彩带
+            st_train = {
+                "in_init_actor": False,
+                "main_char_id": 1012,
+                "round": 5,
+                "exp_round": 10,
+                "round_type": 1,
+                "ps": 85,
+                "gold": 120,
+                "props": {101: 600, 102: 600, 103: 600, 104: 600, 105: 600, 106: 600},
+                "prop_max": {101: 1600, 102: 1600, 103: 1600, 104: 1600, 105: 1600, 106: 1600},
+            }
+            hud.refresh_scene_overlay(st_train)
+            master.update_idletasks()
+            self.assertEqual(hud._active_view_mode, "ycjm01")
+            self.assertTrue(hud._render_native_slot_pill("05训｜首选投射"))
+            self.assertTrue(hud._using_pill_visual)
+            self.assertTrue(hud._slot_pill_lbl.winfo_ismapped())
+            self.assertFalse(hud._ribbon_frame.winfo_ismapped())
+            self.assertEqual(hud.body_win.state(), "withdrawn")
+        finally:
+            if hud is not None:
+                hud.close_cleanly(quit_main_loop=False)
+            try:
+                master.destroy()
+            except Exception:
+                pass
+
+
 if __name__ == "__main__":
     unittest.main()

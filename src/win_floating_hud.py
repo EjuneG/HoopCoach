@@ -567,6 +567,20 @@ class WindowsFloatingHUD(HUDControllerBase):
     def _hide_live_scan_badge(self) -> None:
         self._live_scan_badge.hide()
 
+    def _on_note_selection_before_render(self, adv: dict, scan_badge: str, scan_status_line: str) -> bool:
+        self._last_note_scan_badge = str(scan_badge or "")
+        self._last_note_scan_status = str(scan_status_line or "")
+        self._active_view_mode = "initactor"
+        if not self._rec_enabled("note"):
+            self._scene_suppressed_by_config = True
+            self._on_scene_hidden()
+            return False
+        self._scene_suppressed_by_config = False
+        self._cancel_deferred_hide()
+        self._set_scene_hidden(False)
+        self.hide_all_badges()
+        return True
+
     def _finish_rendered_scene(
         self,
         markup_str: str,
@@ -660,7 +674,8 @@ class WindowsFloatingHUD(HUDControllerBase):
             self._slot_pill_photo = photo
             lbl.configure(image=photo, bg=bg_c)
             return True
-        except Exception:
+        except Exception as exc:
+            storage_io.log_throttled_error("win_floating_hud.render_pregame_card", exc)
             return False
 
     def set_diegetic_mode(self, enabled: bool) -> bool:
@@ -955,7 +970,7 @@ class WindowsFloatingHUD(HUDControllerBase):
             st_id_i = int(st_id)
         except (TypeError, ValueError):
             st_id_i = 101
-        short_1 = game_constants.SHORT_STAT_NAMES.get(st_id_i, "投")
+        short_1 = game_constants.STAT_SHORT_NAMES.get(st_id_i, "投")
         full_2 = (self.stat_names or game_constants.STAT_NAMES).get(st_id_i, "投射")
         return (is_on, short_1, full_2)
 
@@ -978,8 +993,8 @@ class WindowsFloatingHUD(HUDControllerBase):
             else:
                 if lbl.winfo_ismapped():
                     lbl.pack_forget()
-        except Exception:
-            pass
+        except Exception as exc:
+            storage_io.log_throttled_error("win_floating_hud.refresh_focus_pill", exc)
 
     def _refresh_header_avatar_widget(self) -> None:
         lbl = getattr(self, "_header_avatar_lbl", None)
@@ -1045,7 +1060,8 @@ class WindowsFloatingHUD(HUDControllerBase):
             self._slot_pill_photo = photo
             lbl.configure(image=photo, bg=bg_c)
             return True
-        except Exception:
+        except Exception as exc:
+            storage_io.log_throttled_error("win_floating_hud.render_native_slot_pill", exc)
             return False
 
     def _rebuild_equip_strip_widget(self) -> None:
