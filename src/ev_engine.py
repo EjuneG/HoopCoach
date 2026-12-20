@@ -1232,13 +1232,35 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
             else:
                 eff_parts.append(f"💪属性/技能增益(约+{est_stat_ev:.0f}EV)")
 
-        # 5. 金币收益 EV（训练流维持常规 0.38 EV/金零漂移；非训练流走 calc_keep_gold_ev 真实边际差分；龙宫寺攒钱心愿期 1.00 EV/金）
+        # 5. 金币收益 EV（训练流在满足 120 金底仓时维持 0.38 EV/金零漂移；低于本周 #82 笔记底仓时按保底仓边际计价；
+        #    非训练流走 calc_keep_gold_ev 真实边际差分；龙宫寺攒钱心愿期 1.00 EV/金）
         if b_coins != 0:
             arch_ev, _, _ = _fast_strategy_archetype(strategy)
+            coin_note = ""
             if gold_task_active and b_coins > 0:
                 ev_score += b_coins * 1.00
             elif arch_ev == "training":
-                ev_score += b_coins * 0.38
+                er_coin = infer_exp_round(state)
+                day_coin = (er_coin - 1) % 7 if er_coin > 0 else 1
+                wd_res_coin, wd_reason_coin = (
+                    get_weekday_gold_reserve(state, strategy=strategy)
+                    if day_coin < 6
+                    else (0, "")
+                )
+                use_note_floor = (wd_res_coin > 0) and (wd_reason_coin == "攒120金笔记")
+                if use_note_floor and b_coins > 0 and _gold_ev < wd_res_coin:
+                    fill_g = min(float(b_coins), float(wd_res_coin) - _gold_ev)
+                    excess_g = max(0.0, float(b_coins) - fill_g)
+                    crosses_floor = (_gold_ev + b_coins) >= wd_res_coin
+                    ev_score += fill_g * 1.20 + excess_g * 0.38 + (20.0 if crosses_floor else 0.0)
+                    coin_note = "(保120金笔记底仓)" if crosses_floor else "(补120金笔记底仓)"
+                elif use_note_floor and b_coins < 0 and _gold_ev >= wd_res_coin and (_gold_ev + b_coins) < wd_res_coin:
+                    drop_below = min(float(abs(b_coins)), float(wd_res_coin) - (_gold_ev + b_coins))
+                    above_part = max(0.0, float(abs(b_coins)) - drop_below)
+                    ev_score -= drop_below * 1.20 + above_part * 0.38 + 20.0
+                    coin_note = "(跌破120金笔记底仓)"
+                else:
+                    ev_score += b_coins * 0.38
             elif b_coins > 0:
                 ev_score += (
                     calc_keep_gold_ev(_gold_ev + b_coins, state, strategy=strategy)
@@ -1257,7 +1279,7 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
                         - calc_keep_gold_ev(_gold_ev, state, strategy=strategy)
                     )
             sign = "+" if b_coins > 0 else ""
-            eff_parts.append(f"💰金币{sign}{b_coins}")
+            eff_parts.append(f"💰金币{sign}{b_coins}{coin_note}")
 
         # 6. 连锁后续事件收益（如集训事件选3开启后续许愿事件）
         if chain_ev > 0:
@@ -6279,7 +6301,9 @@ def get_weekday_gold_reserve(state: dict, strategy: Optional[dict] = None) -> tu
     1. 650 金任务未达标期（active_gold_task status==1 且 exp_r <= deadline_round）：
        扣除截止前固定比赛 (+70×N)、周六补助与 R10 集训 (+30) 后，剩余目标额为硬底仓；
     2. 本局尚未出现/购入 #82 彩蛋笔记（单局限 1 次）且仍处于有效刷新窗口内：
-       - 常规无野上阵容：仅第 1~4 周（week_no <= 4）周末会刷新 #82，进入本周六前需稳保 >= 120 金（扣除周六补助与 R09->R10 集训 +30 金）；第 5 周起底仓归零；
+       - 常规无野上阵容：仅第 1~4 周（week_no <= 4）周末会刷新 #82，进入本周六前需稳保 >= 120 金
+         （仅扣除 100% 必拿的周六补助与周一赛前即将开赛 +70 金；R10 集训为三选一且绝大多数局面刚需 +30 体，
+          严禁按固定 +30 金提前透支抵扣底仓导致与次日 +30 体前瞻双重记账）；第 5 周起底仓归零；
        - 含 1037 野上 泷 阵容：额外拥有第 5 周周五(R33)与第 6 周周五(R40)额外出行窗口（exp_r <= 40），W5~W6 平日进入周五前需实打实留足 120 金（周六补助周五尚未到账，不抵扣）；
     3. 已见过/买过 #82 彩蛋笔记或已过有效窗口（且无 650 金任务）时，底仓为 0。
     """
@@ -6308,8 +6332,8 @@ def get_weekday_gold_reserve(state: dict, strategy: Optional[dict] = None) -> tu
         if week_no <= 4:
             sat_pending = sat_allow if day_idx < 5 else 0
             # 周一比赛日 (R08 / R15；R01 与海滩 R22 无比赛) 赛前逛店时即将开赛固定 +70 金；
-            # R08 / R09 距 R10 集训 (+30 金) 均未到账，与周末 DP 的 passive_next 口径严格对齐
-            fixed_before_sat = (70 if exp_r in (8, 15) else 0) + (30 if exp_r in (8, 9) else 0)
+            # R10 集训为「+30体/+30金/比赛」互斥三选一，绝不按免费固定 +30 金提前抵扣 120 金底仓
+            fixed_before_sat = 70 if exp_r in (8, 15) else 0
             note_reserve = max(0, 120 - sat_pending - fixed_before_sat)
         elif has_nogami and exp_r <= 40:
             # W5(R29~R33) / W6(R36~R40) 含野上阵容：周五野上额外出行仍可能刷出 #82（周六补助尚未入账，故不扣 sat_pending）
@@ -6719,11 +6743,12 @@ def calc_keep_gold_ev(
 
         if arch_key == "store":
             if high_sat_printer:
-                c0 = 0.0 if note_egg_done else need_120
-                c1 = c0 + 80.0
-                c2 = max(c1 + 100.0, 260.0)
-                r0 = 0.38 if note_egg_done else 0.62
-                return _eval_keep_gold_pw4(g, c0, c1, c2, r0, 0.38, 0.24, 0.12)
+                if note_egg_done or need_120 <= 0.0:
+                    return _eval_keep_gold_pw4(g, 60.0, 220.0, 380.0, 0.54, 0.52, 0.44, 0.24)
+                c0 = need_120
+                c1 = max(220.0, c0 + 120.0)
+                c2 = max(380.0, c1 + 160.0)
+                return _eval_keep_gold_pw4(g, c0, c1, c2, 0.72, 0.52, 0.44, 0.24)
             if week_no == 3:
                 if note_egg_done:
                     c1 = max(80.0, 150.0 - sat_allow)
@@ -6778,11 +6803,13 @@ def calc_keep_gold_ev(
                 deep_cap_w5 = max(240.0, ammo_cap - 40.0)
 
             if high_sat_printer:
-                c0 = 0.0 if note_egg_done else need_120_g
-                c1 = c0 + 100.0
-                c2 = max(c1 + 140.0, deep_cap_w5 if has_chain_eng else ammo_cap - 60.0)
-                r0 = 0.46 if note_egg_done else 0.72
-                return _eval_keep_gold_pw4(g, c0, c1, c2, r0, 0.46, 0.28, 0.14)
+                cap_hi = max(360.0, deep_cap_w5 if has_chain_eng else ammo_cap + 120.0)
+                if note_egg_done or need_120_g <= 0.0:
+                    return _eval_keep_gold_pw4(g, 60.0, 200.0, cap_hi, 0.54, 0.50, 0.40, 0.22)
+                c0 = need_120_g
+                c1 = max(200.0, c0 + 100.0)
+                c2 = max(c1 + 160.0, cap_hi)
+                return _eval_keep_gold_pw4(g, c0, c1, c2, 0.76, 0.50, 0.40, 0.22)
 
             nogami_cash_hungry = has_1037 and (not has_sat_egg) and (week_no <= 4)
             if nogami_cash_hungry:
@@ -6859,11 +6886,12 @@ def calc_keep_gold_ev(
 
         # minigame
         if high_sat_printer:
-            c0 = 0.0 if note_egg_done else need_120
-            c1 = c0 + 60.0
-            c2 = max(c1 + 100.0, 220.0)
-            r0 = 0.26 if note_egg_done else 0.52
-            return _eval_keep_gold_pw4(g, c0, c1, c2, r0, 0.26, 0.14, 0.06)
+            if note_egg_done or need_120 <= 0.0:
+                return _eval_keep_gold_pw4(g, 60.0, 180.0, 340.0, 0.42, 0.42, 0.36, 0.20)
+            c0 = need_120
+            c1 = max(180.0, c0 + 100.0)
+            c2 = max(340.0, c1 + 160.0)
+            return _eval_keep_gold_pw4(g, c0, c1, c2, 0.58, 0.42, 0.36, 0.20)
         if week_no == 3:
             if note_egg_done:
                 return _eval_keep_gold_pw4(g, 0.0, 100.0, 240.0, 0.48, 0.48, 0.34, 0.20)
@@ -6975,14 +7003,21 @@ def calc_keep_gold_ev(
     passive_next = 70.0 + sat_for_120
     need_120 = 0.0 if note_egg_done else max(0.0, 120.0 - passive_next)  # 已出现笔记或有 80/110 金周六补助时无需凑 120 金！
     if high_sat_printer:
-        # 已持有『每周六+80/+110金』印钞机且进入第4~5周：后续被动金币高达 370~600 金，严防继续打工屯钱导致 R48 爆仓作废
-        buf_cap = 45.0 if note_egg_done else (need_120 + 45.0)
-        mid_cap = max(200.0, buf_cap)
-        r0 = round(0.50 * arch_gold_mult, 2)
-        r1 = round(0.24 * arch_gold_mult, 2)
-        r2 = round(0.12 * arch_gold_mult, 2)
-        r3 = round(0.05 * arch_gold_mult, 2)
-        return _eval_keep_gold_pw4(g, need_120, buf_cap, mid_cap, r0, r1, r2, r3)
+        # 已持有『每周六+80/+110金』印钞机且进入第4~5周：与 W6 双店清仓 (0.40/0.35/0.22) 锚定对齐，
+        # 消除旧版 0.24/0.12/0.05 跨周倒挂导致的低金误买 0.333 蓝书问题：
+        # - 0~60 金 (0.42)：护住下周平日买药/器材指导书流动底仓（野上 #82 窗口未结时为 0.56）；
+        # - 60~180 金 (0.40)：对齐 W6 双店基准，精准拦住蓝书 (0.333) 与常规紫书 (0.400)，仅放行金色 ++ (0.462~0.50+) 与未过 1200 短板大件；
+        # - 180~340 金 (0.35)：现金宽裕后顺手收紫书 + (0.400)，仍不抢常规蓝书；
+        # - >340 金 (0.18)：真溢出泄洪区，严防继续打工屯钱导致 R48 爆仓。
+        has_note_floor = (not note_egg_done) and (need_120 > 0.0)
+        c0 = max(60.0, need_120) if has_note_floor else 60.0
+        c1 = max(180.0, c0 + 120.0)
+        c2 = max(340.0, c1 + 160.0)
+        r0 = round((0.56 if has_note_floor else 0.42) * arch_gold_mult, 2)
+        r1 = round(0.40 * arch_gold_mult, 2)
+        r2 = round(0.35 * arch_gold_mult, 2)
+        r3 = round(0.18 * arch_gold_mult, 2)
+        return _eval_keep_gold_pw4(g, c0, c1, c2, r0, r1, r2, r3)
     buf_cap = 90.0 if note_egg_done else (need_120 + 70.0)
     if week_no <= 4:
         if note_egg_done:

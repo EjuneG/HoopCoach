@@ -335,6 +335,54 @@ class TestTiebaFeedbackUpgrades(unittest.TestCase):
                 self.assertNotIn(borrowed_id, owned_max)
                 self.assertTrue(borrowed_cards[0]["skill_eval"]["active"])
 
+    def test_pvp_22_never_forces_off_rec_stat_or_sr_over_strong_ssrs(self):
+        """回归验证：pvp_22 绝不为凑 2+2 形状硬拉非推荐属性或用低分 SR 顶掉满破 SSR，且不输出练度焦虑文案。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            pool_path = os.path.join(tmp, "equip_pool.json")
+            owned_cards = {
+                "11002": {"cfg_id": 11002, "level": 50, "break_level": 4, "awake_level": 2},  # 投射 SSR 高级智能篮球
+                "16002": {"cfg_id": 16002, "level": 50, "break_level": 4, "awake_level": 3},  # 投射 SSR 高级跳绳
+                "16003": {"cfg_id": 16003, "level": 50, "break_level": 4, "awake_level": 1},  # 运控 SSR 高级杠铃
+                "35002": {"cfg_id": 35002, "level": 50, "break_level": 4, "awake_level": 1},  # 防守 SSR 伊澄11号球衣
+                "32003": {"cfg_id": 32003, "level": 50, "break_level": 4, "awake_level": 0},  # 弹跳 SSR 起跳之星
+                "26001": {"cfg_id": 26001, "level": 45, "break_level": 3, "awake_level": 0},  # 弹跳 SR 动感单车
+                "15002": {"cfg_id": 15002, "level": 45, "break_level": 3, "awake_level": 1},  # 意识 SSR 经典录像带
+                "15004": {"cfg_id": 15004, "level": 50, "break_level": 4, "awake_level": 0},  # 意识 SSR 进攻之路录音带
+                "16004": {"cfg_id": 16004, "level": 50, "break_level": 4, "awake_level": 1},  # 体能 SSR 进阶教练手册(组织者)
+                "31001": {"cfg_id": 31001, "level": 50, "break_level": 4, "awake_level": 0},  # 意识 SSR 东部大会冠军戒指(组织者)
+            }
+            with open(pool_path, "w", encoding="utf-8") as f:
+                json.dump({"owned_cards": owned_cards}, f)
+
+            with (
+                mock.patch.object(eq_adv, "EQUIP_POOL_FILE", pool_path),
+                mock.patch.object(eq_adv, "EQUIP_OVERRIDES_FILE", os.path.join(tmp, "no_overrides.json")),
+                mock.patch.object(eq_adv, "_CACHED_DATA", None),
+                mock.patch.object(eq_adv, "_CACHED_MTIMES", None),
+            ):
+                # 1. 望月(1012 推荐投射/运控)：运控与防守仅各1张有效SSR，绝不拉弹跳+动感单车凑假2+2
+                rec_m = eq_adv.recommend_equipments_for_character(1012, mode="pvp_22", focus_stat=None)
+                ids_m = [int(x["equip"]["id"]) for x in rec_m["owned_loadout"]]
+                self.assertNotIn(26001, ids_m)
+                self.assertIn(35002, ids_m)
+                self.assertLess(rec_m["owned_pattern"]["counts"].get("弹跳", 0), 2)
+                self.assertEqual(rec_m["owned_pvp_note"], "")
+
+                # 2. 藤松(1014 推荐防守/投射)：绝不丢掉主练防守伊澄球衣去硬凑弹跳×2+意识×2
+                rec_f = eq_adv.recommend_equipments_for_character(1014, mode="pvp_22", focus_stat=None)
+                ids_f = [int(x["equip"]["id"]) for x in rec_f["owned_loadout"]]
+                self.assertNotIn(26001, ids_f)
+                self.assertIn(35002, ids_f)
+                self.assertEqual(rec_f["owned_pvp_note"], "")
+
+                # 3. 龙宫寺(1002 推荐投射/意识)：自有4张主练SSR可真凑出投射×2+意识×2
+                rec_l = eq_adv.recommend_equipments_for_character(1002, mode="pvp_22", focus_stat=None)
+                self.assertEqual(rec_l["owned_pattern"]["archetype"], "pvp_22")
+                self.assertEqual(rec_l["owned_pattern"]["counts"].get("投射"), 2)
+                self.assertEqual(rec_l["owned_pattern"]["counts"].get("意识"), 2)
+                self.assertNotIn(26001, [int(x["equip"]["id"]) for x in rec_l["owned_loadout"]])
+                self.assertIn("2+2", rec_l["owned_pvp_note"])
+
     def test_skill_advisor_note_pool_mtime_and_display_resolution(self):
         """验证 skill_advisor note_pool mtime 自动刷新与 display 检测优先级（不再硬编码回退 :1）。"""
         with tempfile.TemporaryDirectory() as tmp:

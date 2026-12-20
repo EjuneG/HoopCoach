@@ -91,8 +91,8 @@ function _getUrlOverride() {
   return "";
 }
 
-// 圣诞季节氛围暂缓默认开启（线上保持纯净，保留 ?festival=christmas 调试入口供后续打磨）
-const _XMAS_AUTO_ENABLED = false;
+// 圣诞季节氛围默认窗口期开关（每年 12/17 ～ 12/26 自动亮起；支持 ?festival=christmas|off 调试覆盖）
+const _XMAS_AUTO_ENABLED = true;
 
 export function isChristmasWindow(now = new Date()) {
   const ov = _getUrlOverride();

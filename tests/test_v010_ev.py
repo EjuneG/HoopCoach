@@ -768,7 +768,7 @@ class TestV010EVCore(unittest.TestCase):
 
         scored_crit = [{"idx": 1, "name": "投射", "score": 110.0, "cmd": {"gold_count": 1, "rainbow_count": 0, "total_stat_gain": 60, "ps": -20, "fail_rate": 0}}]
         st_eb = lc.clone_state_snapshot(st_milk)
-        st_eb["gold"] = 240  # R09 底仓 90 金，240 金买 130 金指导书+ 仍保 120 金底仓
+        st_eb["gold"] = 250  # R09 严守 120 金底仓（不再预扣 R10 30 金），250 金买 130 金指导书+ 仍保 120 金底仓
         eb1 = lc.eval_equip_boost_shop_advice("equip_boost_free", lc.STORE_ITEM_CATALOG[1181], 100, st_eb, scored_crit, 9, 1)
         eb2 = lc.eval_equip_boost_shop_advice("equip_boost_free", lc.STORE_ITEM_CATALOG[1182], 130, st_eb, scored_crit, 9, 1)
         self.assertTrue(eb1["recommend"] and eb2["recommend"])
@@ -1690,7 +1690,7 @@ class TestV010EVCore(unittest.TestCase):
         self.assertFalse(lc.eval_shop_facility_buy_advice(18010, 100, st_sk_mon, strategy=self.strategy)["recommend"])
 
         # 2) 希雅 W2 周一比赛日 (ER=8, g=280, ps=56，带两张意识上限笔记 2031，货架含 18020 150金 + 1001 30金)：
-        #    ER=8 正确扣除即将开赛 +70 金与 R10 集训 +30 金且不误锁药钱，比赛日外场与商店内三端一致必买 6号意识设施书II
+        #    ER=8 仅扣除即将开赛固定 +70 金（底仓 50 金，不提前透支 R10 集训 30 金）且不误锁药钱，比赛日外场与商店内三端一致必买 6号意识设施书II
         st_xy_mon = _make_base_state(exp_round=8, round_no=6, ps=56, gold=280)
         st_xy_mon["round_type"] = 1
         st_xy_mon["edu_state_id"] = 16
@@ -1705,7 +1705,7 @@ class TestV010EVCore(unittest.TestCase):
             {"id": 18020, "num": 1, "price": 150},
             {"id": 1001, "num": 2, "price": 30},
         ]
-        self.assertEqual(lc.get_weekday_gold_reserve(st_xy_mon, strategy=self.strategy)[0], 20)
+        self.assertEqual(lc.get_weekday_gold_reserve(st_xy_mon, strategy=self.strategy)[0], 50)
         self.assertEqual(lc.calc_weekday_shop_potion_reserve(st_xy_mon)[0], 0)
         adv_xy = lc.eval_shop_facility_buy_advice(18020, 150, st_xy_mon, strategy=self.strategy)
         self.assertTrue(adv_xy["recommend"], f"希雅 ER=8 280金 18020 应必买: {adv_xy}")

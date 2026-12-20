@@ -1665,6 +1665,68 @@ def classify_loadout_pattern(loadout: list[dict], char_obj: dict) -> dict:
     }
 
 
+def _get_pvp_core_stats(char_obj: dict, focus_stat_name: str = "", include_defense: bool = True) -> list[str]:
+    """返回角色在 PVP 实战集中配装中允许作为核心集中维度的属性白名单（按优先级去重）。"""
+    rec_trains = list(char_obj.get("recommend_train") or [])
+    rec_attrs = list(char_obj.get("recommend_base_attr") or [])
+    raw = []
+    if focus_stat_name:
+        raw.append(focus_stat_name)
+    raw.extend(rec_trains)
+    if include_defense:
+        raw.append("防守")
+    raw.extend(rec_attrs)
+    ordered: list[str] = []
+    for st in raw:
+        if st and st not in ordered:
+            ordered.append(st)
+    if not ordered:
+        ordered = ["投射", "弹跳", "防守"] if include_defense else ["投射", "弹跳"]
+    return ordered
+
+
+def _is_qualified_pvp_loadout(
+    trial_loadout: list[dict],
+    score_loadout: list[dict],
+    char_obj: dict,
+    target_mode: str,
+    focus_stat_name: str = "",
+    max_score_drop: float = 28.0,
+) -> bool:
+    """
+    校验自有池拼出的实战集中方案是否真正成立：
+    1. 阵型命中目标集中度（pvp_31 须 3+1，pvp_22 须 2+2 或 3+1）；
+    2. 所有集中维度(>=2张)必须属于角色核心属性白名单（推荐主练/副推/专项/防守），绝不拉无关属性硬凑假 2+2；
+    3. 综合战力折损可控，不为了凑阵型外壳而大幅牺牲高破主力卡。
+    """
+    pat = classify_loadout_pattern(trial_loadout, char_obj)
+    if target_mode == "pvp_31":
+        if pat["archetype"] != "pvp_31":
+            return False
+        primary_allowed = set(_get_pvp_core_stats(char_obj, focus_stat_name, include_defense=False))
+        # 若角色本身推荐防守，primary_allowed 已含防守；否则主核须为推荐/专项属性
+        tri_stats = [st for st, cnt in pat["counts"].items() if cnt >= 3]
+        if not tri_stats or any(st not in primary_allowed for st in tri_stats):
+            return False
+    else:
+        if pat["archetype"] not in ("pvp_22", "pvp_31"):
+            return False
+        core_allowed = set(_get_pvp_core_stats(char_obj, focus_stat_name, include_defense=True))
+        concentrated_stats = [st for st, cnt in pat["counts"].items() if cnt >= 2]
+        if not concentrated_stats or any(st not in core_allowed for st in concentrated_stats):
+            return False
+
+    trial_non_w = [x for x in (trial_loadout or []) if int(x["equip"]["id"]) != 11004]
+    score_non_w = [x for x in (score_loadout or []) if int(x["equip"]["id"]) != 11004]
+    if len(trial_non_w) < len(score_non_w):
+        return False
+    trial_sum = sum(float(x.get("total_score") or 0.0) for x in trial_non_w)
+    score_sum = sum(float(x.get("total_score") or 0.0) for x in score_non_w)
+    if (score_sum - trial_sum) > max_score_drop:
+        return False
+    return True
+
+
 def _build_specialized_loadout(
     candidates: list[dict],
     char_obj: dict,
@@ -1674,11 +1736,10 @@ def _build_specialized_loadout(
 ) -> list[dict]:
     """
     基于贴吧高玩实战共识（防 9000 水桶虚战），从金技生效候选中构造偏科集中方案：
-    - target_mode == 'pvp_31'：哨子 + 3 张主属性(优先专项/第一主练) + 1 张防守(若主属性为防守则补副主练)
-    - target_mode == 'pvp_22'：哨子 + 2 张主属性A + 2 张主属性B(若某主练卡数不足则以防守/副推补齐)
+    - target_mode == 'pvp_31'：哨子 + 3 张主属性(仅限专项/推荐属性) + 1 张防守(若主属性为防守则补副主练)
+    - target_mode == 'pvp_22'：哨子 + 2 张核心属性A + 2 张核心属性B(仅限专项/推荐属性/防守，绝不拉无关属性凑假2+2)
     """
     rec_trains = list(char_obj.get("recommend_train") or [])
-    rec_attrs = list(char_obj.get("recommend_base_attr") or [])
     by_stat: dict[str, list[dict]] = {}
     for c in candidates:
         pt = c["equip"].get("preferred_training") or ""
@@ -1696,19 +1757,15 @@ def _build_specialized_loadout(
             need -= 1
 
     if target_mode == "pvp_31":
-        # 选择张数最充沛的核心主练属性（若开启专项且有 >=2 张则优先专项）
-        primary_order = []
-        if focus_stat_name:
-            primary_order.append(focus_stat_name)
-        for st in rec_trains + rec_attrs + ["弹跳", "投射", "防守"]:
-            if st and st not in primary_order:
-                primary_order.append(st)
+        # 仅在专项/推荐属性中选择张数最充沛的核心主练属性
+        primary_order = _get_pvp_core_stats(char_obj, focus_stat_name, include_defense=False)
         main_stat = max(
-            primary_order[:3] or primary_order,
+            primary_order,
             key=lambda st: (min(3, len(by_stat.get(st, []))), st == focus_stat_name, st in rec_trains[:1]),
             default="",
         )
-        _pick_from(main_stat, 3)
+        if main_stat and len(by_stat.get(main_stat, [])) >= 2:
+            _pick_from(main_stat, 3)
         # 第 4 张优先补「防守」（贴吧实测：防守在防守回合全卡生效，体能之下第一实战属性），主属性为防守时补副主练
         sub_order = (
             [s for s in rec_trains if s != main_stat] + ["弹跳", "体能"]
@@ -1720,24 +1777,13 @@ def _build_specialized_loadout(
                 break
             _pick_from(st, 4 - len(picked))
     else:
-        # pvp_22：优先取两个能凑出 >=2 张卡的推荐主练属性（不足时以「防守」/其他高分属性补足第二组）
-        stat_priority = []
-        if focus_stat_name:
-            stat_priority.append(focus_stat_name)
-        for st in rec_trains + ["防守"] + rec_attrs + ["弹跳", "投射", "运控", "体能", "意识"]:
-            if st and st not in stat_priority:
-                stat_priority.append(st)
+        # pvp_22：仅在专项/推荐主练/防守/副推中挑选能凑出 >=2 张卡的核心属性，绝不拉非推荐属性硬凑假 2+2
+        stat_priority = _get_pvp_core_stats(char_obj, focus_stat_name, include_defense=True)
         pair_stats = [st for st in stat_priority if len(by_stat.get(st, [])) >= 2][:2]
-        if len(pair_stats) < 2:
-            for st in stat_priority:
-                if st not in pair_stats and by_stat.get(st):
-                    pair_stats.append(st)
-                if len(pair_stats) >= 2:
-                    break
-        for st in pair_stats[:2]:
+        for st in pair_stats:
             _pick_from(st, 2)
 
-    # 兜底补齐至 4 张
+    # 剩余空位直接按单卡综合分最高从候选中补齐至 4 张
     for c in candidates:
         if len(picked) >= 4:
             break
@@ -1856,11 +1902,15 @@ def recommend_equipments_for_character(
         owned_top4 = owned_scored[:4]
         owned_score_loadout = ([whistle_entry] if whistle_entry else []) + owned_top4
 
-    # 评估玩家自有池能否凑出实战集中组合 (2+2 / 3+1 / 至少同主属性 2 张且金技有效)
+    # 评估玩家自有池能否凑出高质量实战集中组合 (核心属性真 2+2 / 3+1)；
+    # 当有效 SSR 已足够填满自有槽位时，优先仅用有效 SSR 凑阵型，不为凑形式降级换上低分 SR/R
     owned_active = [x for x in owned_scored if x["skill_eval"]["active"]]
+    owned_active_ssr = [x for x in owned_active if x["equip"].get("rarity") == "SSR"]
+    min_ssr_needed = 3 if has_max_owned_whistle else 4
+    owned_pvp_pool = owned_active_ssr if len(owned_active_ssr) >= min_ssr_needed else (owned_active or owned_scored)
     owned_pvp_target = "pvp_31" if norm_mode == "pvp_31" else "pvp_22"
     if has_max_owned_whistle:
-        base_own_pool = owned_active or owned_scored
+        base_own_pool = owned_pvp_pool
         best_pvp_loadout = None
         best_pvp_score = -1.0
         # 枚举每个属性最高分的缺失 SSR 作为单张借卡尝试凑阵型，确保至多 1 张借用卡
@@ -1885,26 +1935,29 @@ def recommend_equipments_for_character(
             non_w = [x for x in trial_loadout if int(x["equip"]["id"]) != 11004]
             if sum(1 for x in non_w if x.get("is_borrow")) > 1:
                 continue
-            pat = classify_loadout_pattern(trial_loadout, char_obj)
-            if pat["archetype"] in ("pvp_31", "pvp_22"):
+            if _is_qualified_pvp_loadout(trial_loadout, owned_score_loadout, char_obj, owned_pvp_target, focus_stat_name):
                 sc_sum = sum(x["total_score"] for x in non_w)
                 if best_pvp_loadout is None or sc_sum > best_pvp_score:
                     best_pvp_loadout = trial_loadout
                     best_pvp_score = sc_sum
         owned_pvp_loadout = best_pvp_loadout if best_pvp_loadout is not None else owned_score_loadout
     else:
-        owned_pvp_loadout = _build_specialized_loadout(owned_active or owned_scored, char_obj, whistle_entry, owned_pvp_target, focus_stat_name)
+        cand_pvp_loadout = _build_specialized_loadout(owned_pvp_pool, char_obj, whistle_entry, owned_pvp_target, focus_stat_name)
+        if _is_qualified_pvp_loadout(cand_pvp_loadout, owned_score_loadout, char_obj, owned_pvp_target, focus_stat_name):
+            owned_pvp_loadout = cand_pvp_loadout
+        else:
+            owned_pvp_loadout = owned_score_loadout
 
+    owned_pvp_qualified = _is_qualified_pvp_loadout(
+        owned_pvp_loadout, owned_score_loadout, char_obj, owned_pvp_target, focus_stat_name
+    )
     owned_pvp_pattern = classify_loadout_pattern(owned_pvp_loadout, char_obj)
-    if owned_pvp_pattern["archetype"] in ("pvp_31", "pvp_22"):
+    if owned_pvp_qualified:
         owned_pvp_note = f"✅ 自有池可组出实战集中阵型：{owned_pvp_pattern['tag']}"
     else:
-        owned_pvp_note = (
-            f"ℹ️ 自有已练池同属性 SSR 深度暂不足以凑满 2+2/3+1（当前最高集中度：{owned_pvp_pattern['tag']}），"
-            "平民期建议先按实盘最优 5 选 4 过渡，后续抽卡可定向补齐主练双维/防守同属性卡。"
-        )
+        owned_pvp_note = ""
 
-    if norm_mode in ("pvp_22", "pvp_31") and owned_pvp_pattern["archetype"] in ("pvp_31", "pvp_22"):
+    if norm_mode in ("pvp_22", "pvp_31") and owned_pvp_qualified:
         owned_loadout = owned_pvp_loadout
     else:
         owned_loadout = owned_score_loadout
@@ -2238,7 +2291,8 @@ def format_terminal_report(core_id: int, mode: str = "score", focus_stat: Any = 
         for b in rec["owned_benched"]:
             eq = b["equip"]
             lines.append(f"     • {eq['name']} (主练:{eq['preferred_training']}) — {b['skill_eval']['warn'] or '综合契合度次于上方4张'}")
-    lines.append(f"  {rec['owned_pvp_note']}")
+    if rec["owned_pvp_note"]:
+        lines.append(f"  {rec['owned_pvp_note']}")
 
     lines.append(f"\n🌟 二、全图鉴毕业顶配 5 卡参考（当前视角：{mode_lbl} | 阵型：{rec['bis_pattern']['tag']}）：")
     for i, item in enumerate(rec["bis_loadout"], 1):

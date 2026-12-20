@@ -1558,13 +1558,16 @@ class TestInvariantCut4WeekendDPAndMechanics(unittest.TestCase):
         self.assertTrue(any("刷店前囤" in t and "精力饮料×2" in t for t in hud_tips))
         self.assertIn("刷店前买精力饮料×2(60金)", badge)
 
-        # 2) 余钱刚好只够 1 瓶（gold=140, reserve=90 -> spendable=50）：只买 1 瓶严守底仓
+        # 2) 余钱刚好只够 1 瓶（gold=170, reserve=120 -> spendable=50）：只买 1 瓶严守底仓；gold=140 跌穿 120 金底仓时拦截
         st_1 = lc.clone_state_snapshot(st)
-        st_1["gold"] = 140
+        st_1["gold"] = 170
         plan_1 = lc.eval_weekday_store_refresh_potion_buy(st_1, st_1["store_items"], scored_cmds=scored)
         self.assertIsNotNone(plan_1)
         self.assertEqual(plan_1["summary_text"], "精力饮料")
         self.assertEqual(plan_1["total_cost"], 30)
+        st_1_tight = lc.clone_state_snapshot(st)
+        st_1_tight["gold"] = 140
+        self.assertIsNone(lc.eval_weekday_store_refresh_potion_buy(st_1_tight, st_1_tight["store_items"], scored_cmds=scored))
 
         # 3) 高精力（ps=110，含R10集训+30将顶满溢出）：不得乱催买药
         st_hi = lc.clone_state_snapshot(st)
@@ -1572,9 +1575,9 @@ class TestInvariantCut4WeekendDPAndMechanics(unittest.TestCase):
         self.assertIsNone(lc.eval_weekday_store_refresh_potion_buy(st_hi, st_hi["store_items"], scored_cmds=scored))
         self.assertEqual(lc.extract_weekday_shop_badge(st_hi, scored_cmds=scored), "")
 
-        # 4) 同店尚有必买 1112 器材手册++(110金) 且 gold=200（200 - 90底仓 - 110手册 = 0）：优先保手册不挤占预算
+        # 4) 同店尚有必买 1112 器材手册++(110金) 且 gold=230（230 - 120底仓 - 110手册 = 0）：优先保手册不挤占预算
         st_bond = lc.clone_state_snapshot(st)
-        st_bond["gold"] = 200
+        st_bond["gold"] = 230
         st_bond["supactor_trammel"] = {11004: 55, 31003: 55, 32003: 55, 34003: 55, 16002: 55}
         st_bond["store_items"] = [
             {"id": 1112, "num": 1, "price": 110},
@@ -2871,6 +2874,144 @@ class TestFridayAndZeroFailShieldVpsFixes(unittest.TestCase):
             st_ok["round_type"] = 1
             self.assertFalse(ev_engine.is_match_day_round(st_ok))
             self.assertIn("必买同心护符", lc.extract_weekday_shop_badge(st_ok, scored_cmds=stale_scored, strategy=self.strategy))
+
+    def test_r08_r09_no_camp_double_counting_and_story_note_reserve_valuation(self) -> None:
+        """2026-12-20 百目鬼实盘回归：R08/R09 严禁提前扣除 R10 集训 30 金导致与+30体双重记账，且剧情选金缺口低于 120 金底仓时按保底仓计价。"""
+        # 1) 复现百目鬼 W2 实盘：ER=8 赛前 122 金 / ER=9 周二 192 金，买 100 金 1111 器材手册+ 将剩 92 金跌破 120 金 #82 底仓，必须拦截
+        tr_dmk = {11004: 39, 11002: 66, 32003: 51, 35002: 66, 16002: 48}
+        st_r08 = _make_state(exp_round=8, round_no=6, ps=56, gold=122)
+        st_r08["main_char_id"] = 1013
+        st_r08["teammate_char_ids"] = [1030, 1046, 1012, 1007]
+        st_r08["round_type"] = 1
+        st_r08["edu_state_id"] = 16
+        st_r08["supactor_trammel"] = dict(tr_dmk)
+        st_r08["store_items"] = [{"id": 1111, "num": 1, "price": 100}]
+        self.assertEqual(lc.get_weekday_gold_reserve(st_r08, strategy=self.strategy), (50, "攒120金笔记"))
+        self.assertFalse(lc.eval_shop_bond_buy_advice(1111, 100, st_r08, strategy=self.strategy)["recommend"])
+
+        st_r09 = lc.clone_state_snapshot(st_r08)
+        st_r09["exp_round"] = 9
+        st_r09["edu_state_id"] = 1
+        st_r09["gold"] = 192
+        self.assertEqual(lc.get_weekday_gold_reserve(st_r09, strategy=self.strategy), (120, "攒120金笔记"))
+        self.assertFalse(lc.eval_shop_bond_buy_advice(1111, 100, st_r09, strategy=self.strategy)["recommend"])
+        self.assertNotIn("器材手册", lc.format_weekday_shop_tip(st_r09, strategy=self.strategy))
+        self.assertEqual(lc.extract_weekday_shop_badge(st_r09, strategy=self.strategy), "")
+
+        # 余额 >= 220 金（买完仍 >= 120 金底仓）时正常放行
+        st_r09_rich = lc.clone_state_snapshot(st_r09)
+        st_r09_rich["gold"] = 220
+        self.assertTrue(lc.eval_shop_bond_buy_advice(1111, 100, st_r09_rich, strategy=self.strategy)["recommend"])
+
+        # 2) R10 集训剧情事件：已跌破底仓 (gold=92, ps=33) 时优先选3(+30金保120金底仓)；金币健康 (gold=192, ps=33) 时 0 漂移选2(+30体)
+        st_r10_low = lc.clone_state_snapshot(st_r09)
+        st_r10_low["exp_round"] = 10
+        st_r10_low["ps"] = 33
+        st_r10_low["gold"] = 92
+        res_low = lc.evaluate_story_event("81013", "百目鬼剑集训事件", st_r10_low, self.strategy, {})
+        opts_low = {o["b_idx"]: o for o in res_low["scored_options"]}
+        self.assertEqual(res_low["scored_options"][0]["b_idx"], "3", f"92金缺口救#82底仓应首选+30金: {res_low['scored_options']}")
+        self.assertIn("保120金笔记底仓", opts_low["3"]["effects"])
+
+        st_r10_ok = lc.clone_state_snapshot(st_r10_low)
+        st_r10_ok["gold"] = 192
+        res_ok = lc.evaluate_story_event("81013", "百目鬼剑集训事件", st_r10_ok, self.strategy, {})
+        opts_ok = {o["b_idx"]: o for o in res_ok["scored_options"]}
+        self.assertEqual(res_ok["scored_options"][0]["b_idx"], "2")
+        self.assertAlmostEqual(opts_ok["3"]["ev"], 11.4, places=1)
+        self.assertNotIn("底仓", opts_ok["3"]["effects"])
+
+        # 3) #82 已消耗或进入 W5+ 无野上窗口时，即使 gold=92 也不再触发保底仓加权（0 漂移）
+        st_r10_done = lc.clone_state_snapshot(st_r10_low)
+        st_r10_done["note_egg_bought"] = True
+        res_done = lc.evaluate_story_event("81013", "百目鬼剑集训事件", st_r10_done, self.strategy, {})
+        opts_done = {o["b_idx"]: o for o in res_done["scored_options"]}
+        self.assertEqual(res_done["scored_options"][0]["b_idx"], "2")
+        self.assertAlmostEqual(opts_done["3"]["ev"], 11.4, places=1)
+
+        st_r36_low = _make_state(exp_round=36, round_no=22, ps=65, gold=90)
+        st_r36_low["props"] = {k: 1350 for k in range(101, 107)}
+        res_r36 = lc.evaluate_story_event("81035", "许愿", st_r36_low, self.strategy, {})
+        opts_r36 = {o["b_idx"]: o for o in res_r36["scored_options"]}
+        self.assertEqual(res_r36["scored_options"][0]["b_idx"], "2")
+        self.assertAlmostEqual(opts_r36["3"]["ev"], 19.0, places=1)
+
+        # 4) 哨子 70 熟事件 (ER=11, gold=80, ps=60)：选3(+40金->120金救底仓) 压过 选1(+40体)
+        st_w70 = _make_state(exp_round=11, round_no=8, ps=60, gold=80)
+        st_w70["fired_70"] = True
+        res_w70 = lc.evaluate_story_event("70", "器材加成-70熟练度", st_w70, self.strategy, {})
+        self.assertEqual(res_w70["scored_options"][0]["b_idx"], "3")
+
+    def test_w4_w5_sat_printer_keep_gold_alignment_and_gold_tier_filter(self) -> None:
+        """实盘 2026-12-20 W4周日(百目鬼+state:323周六+80金)回归：消除印钞机 W4~W5 vs W6 跨周留金倒挂，
+        仅放行金色 ++ / 短板高EV道具，拒买 0.333 常规蓝书（真溢出 >340 金才清仓），且全 4 流派严格凹。"""
+        # 1) 还原 2026-12-20 W4 周日实机快照：gold=112, ps=101, 弹跳=1462(>=1200), 5折扭蛋50金 + 蓝书弹跳秘籍60金
+        base_st = _make_wk_state(
+            exp_round=28,
+            round_no=20,
+            ps=101,
+            gold=112,
+            weekend_day=2,
+            store_items=[{"id": 1061, "num": 2, "price": 60}],
+        )
+        base_st["main_char_id"] = 1013
+        base_st["teammate_char_ids"] = [1030, 1046, 1012, 1007, 1013]
+        base_st["props"] = {101: 1677, 102: 1462, 103: 892, 104: 985, 105: 1099, 106: 942}
+        base_st["prop_max"] = {101: 2135, 102: 2582, 103: 1735, 104: 1765, 105: 1770, 106: 2066}
+        base_st["active_states"] = {323}
+        base_st["gashapon_list"] = [
+            {"idx": 1, "cfg_id": 106, "price": 50, "mates": 1},
+            {"idx": 2, "cfg_id": 17, "price": 50, "mates": 0},
+        ]
+        base_st["minigame_list"] = [{"idx": 1, "game_id": 1, "price": 60, "mates": 0}]
+
+        def _bought_ids(gold_total: int, item: dict) -> list[int]:
+            st = lc.clone_state_snapshot(base_st)
+            st["gold"] = gold_total
+            st["store_items"] = [dict(item)]
+            wk = lc.evaluate_weekend_and_shop(st, self.strategy)
+            return [int(x["id"]) for x in wk["recommended_shop_buys"] if x.get("cat") == "stat"]
+
+        # 蓝书 (0.333 EV/金)：112金(剩62)与250金(剩200)均不买；仅真爆仓 450金(剩400>340)才清仓
+        self.assertEqual(_bought_ids(112, {"id": 1061, "num": 2, "price": 60}), [])
+        self.assertEqual(_bought_ids(250, {"id": 1061, "num": 2, "price": 60}), [])
+        self.assertEqual(_bought_ids(450, {"id": 1061, "num": 2, "price": 60}), [1061])
+
+        # 紫书+ (0.400 EV/金)：紧/中预算(剩120/180)不抢，宽裕(剩280)才顺手买
+        self.assertEqual(_bought_ids(170, {"id": 1062, "num": 1, "price": 100}), [])
+        self.assertEqual(_bought_ids(230, {"id": 1062, "num": 1, "price": 100}), [])
+        self.assertEqual(_bought_ids(330, {"id": 1062, "num": 1, "price": 100}), [1062])
+
+        # 金书++ (0.462~0.50+ EV/金)：秘籍++、随机属性饮++、全能饮料++ 精准放行
+        self.assertEqual(_bought_ids(190, {"id": 1063, "num": 1, "price": 130}), [1063])
+        self.assertEqual(_bought_ids(250, {"id": 1063, "num": 1, "price": 130}), [1063])
+        self.assertEqual(_bought_ids(112, {"id": 1043, "num": 1, "price": 60}), [1043])
+        self.assertEqual(_bought_ids(250, {"id": 1023, "num": 1, "price": 150}), [1023])
+
+        # 2) 全 4 流派 × {323(+80), 492(+110)}：W4/W5 低中金段 [0..180] 不低于 W6（零跨周倒挂）且 [0..600] 严格单调凹
+        for sname in ("training_flow", "store_flow", "gacha_flow", "minigame_flow"):
+            strat = lc.load_strategy(sname)
+            for st_id in (323, 492):
+                for note_done in (False, True):
+                    st_w4 = _make_wk_state(exp_round=28, round_no=20, ps=100, gold=200, weekend_day=2)
+                    st_w4["active_states"] = {st_id}
+                    st_w4["note_egg_bought"] = note_done
+                    st_w5 = lc.clone_state_snapshot(st_w4)
+                    st_w5["exp_round"] = 35
+                    st_w6 = lc.clone_state_snapshot(st_w4)
+                    st_w6["exp_round"] = 42
+                    for g in range(0, 181, 10):
+                        v4 = ev_engine.calc_keep_gold_ev(g, st_w4, strategy=strat)
+                        v5 = ev_engine.calc_keep_gold_ev(g, st_w5, strategy=strat)
+                        v6 = ev_engine.calc_keep_gold_ev(g, st_w6, strategy=strat)
+                        self.assertGreaterEqual(v4, v6 - 1e-9, f"{sname} state={st_id} note={note_done} g={g}: W4={v4}<W6={v6}")
+                        self.assertGreaterEqual(v5, v6 - 1e-9, f"{sname} state={st_id} note={note_done} g={g}: W5={v5}<W6={v6}")
+                    vals = [ev_engine.calc_keep_gold_ev(g, st_w4, strategy=strat) for g in range(0, 601)]
+                    for i in range(1, len(vals)):
+                        self.assertGreaterEqual(vals[i], vals[i - 1] - 1e-9)
+                    for i in range(1, len(vals) - 1):
+                        d2 = round(vals[i + 1] - 2 * vals[i] + vals[i - 1], 6)
+                        self.assertLessEqual(d2, 1e-9, f"{sname} state={st_id} note={note_done} g={i} d2={d2}")
 
 
 if __name__ == "__main__":

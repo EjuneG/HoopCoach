@@ -570,11 +570,11 @@ _XMAS_GARLAND_FULL_H = 15
 _XMAS_BULB_COUNT = 12
 
 
-XMAS_FESTIVAL_AUTO_ENABLED = False
+XMAS_FESTIVAL_AUTO_ENABLED = True
 
 
 def is_christmas_festival_window(now: Optional[datetime] = None) -> bool:
-    """判断当前是否处于圣诞节氛围窗口期（当前默认暂缓开启；保留 HOOPCOACH_FESTIVAL=christmas 调试入口）。"""
+    """判断当前是否处于圣诞节氛围窗口期（每年 12/17～12/26；支持 HOOPCOACH_FESTIVAL=christmas|off 覆盖）。"""
     env_val = str(os.environ.get("HOOPCOACH_FESTIVAL") or "").strip().lower()
     if env_val in ("christmas", "xmas", "on", "1", "true"):
         return True
@@ -1068,74 +1068,6 @@ def render_mascot_sticker_image(
             frame.paste(scaled, (px, py))
             return frame
         return out_img
-    except Exception:
-        return None
-
-
-def render_xmas_badge_icon_image(
-    *,
-    active: bool,
-    is_dark: bool,
-    bg_hex: str,
-    hover: bool = False,
-    size: int = 12,
-):
-    """用 Pillow 4× 超采样渲染融于版本胶囊内的极简 6 瓣小雪花（无框无光晕，与 8pt 字号等高）。"""
-    try:
-        from PIL import Image, ImageDraw  # type: ignore
-    except Exception:
-        return None
-
-    try:
-        scale = 4
-        s = max(10, int(size))
-        s2 = s * scale
-        img = Image.new("RGBA", (s2, s2), bg_hex)
-        draw = ImageDraw.Draw(img)
-
-        cx = s2 * 0.5
-        cy = s2 * 0.5
-        if active:
-            if is_dark:
-                petal_col = "#FFE184" if hover else "#FFD35C"
-                core_col = "#FF7382" if hover else "#FF5C6E"
-            else:
-                petal_col = "#C42738" if hover else "#DC3B4C"
-                core_col = "#F0B11C" if hover else "#F5BE3B"
-        else:
-            if is_dark:
-                petal_col = "#A8C2EE" if hover else "#60769E"
-            else:
-                petal_col = "#4A6FA8" if hover else "#95A8C7"
-            core_col = petal_col
-
-        r = s2 * 0.41
-        lw = max(2, int(round(1.08 * scale)))
-        blw = max(2, int(round(0.82 * scale)))
-        for idx in range(6):
-            ang = idx * (math.pi / 3.0) - math.pi / 2.0
-            ex = cx + math.cos(ang) * r
-            ey = cy + math.sin(ang) * r
-            draw.line([(cx, cy), (ex, ey)], fill=petal_col, width=lw)
-            bx = cx + math.cos(ang) * (r * 0.58)
-            by = cy + math.sin(ang) * (r * 0.58)
-            branch_l = r * 0.28
-            for side in (-0.68, 0.68):
-                tx = bx + math.cos(ang + side) * branch_l
-                ty = by + math.sin(ang + side) * branch_l
-                draw.line([(bx, by), (tx, ty)], fill=petal_col, width=blw)
-
-        cr = (1.55 if active else 1.2) * scale
-        draw.ellipse([cx - cr, cy - cr, cx + cr, cy + cr], fill=core_col)
-        if active:
-            hr = 0.58 * scale
-            draw.ellipse(
-                [cx - hr - 0.22 * scale, cy - hr - 0.22 * scale, cx + hr - 0.22 * scale, cy + hr - 0.22 * scale],
-                fill="#FFFDF4",
-            )
-
-        resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.LANCZOS)
-        return img.resize((s, s), resample).convert("RGB")
     except Exception:
         return None
 
@@ -2477,17 +2409,13 @@ class LQSNCoachDesktopApp:
         self.var_mascot_name = tk.StringVar(value="")
         self.var_mascot_quip = tk.StringVar(value="")
 
-        # 圣诞节日氛围状态（12/17～12/26 自动亮起；通过顶栏限定版本胶囊与偏好页开关双向同步）
+        # 圣诞节日氛围状态（12/17～12/26 自动亮起；可在「系统」页按需开关）
         self._xmas_in_window: bool = is_christmas_festival_window()
         self._xmas_active: bool = bool(
             self._xmas_in_window and not is_christmas_dismissed_in_prefs(_ui_prefs_init)
         )
         self._ver_wrap: Optional[tk.Frame] = None
         self._ver_lbl: Optional[tk.Label] = None
-        self._xmas_badge_icon_canvas: Optional[tk.Canvas] = None
-        self._xmas_badge_icon_photo = None
-        self._xmas_badge_hover: bool = False
-        self._xmas_badge_leave_after_id = None
         self._xmas_garland_canvas: Optional[tk.Canvas] = None
         self._xmas_garland_photo = None
         self._xmas_garland_h: int = _XMAS_GARLAND_FULL_H if self._xmas_in_window else 0
@@ -2673,7 +2601,7 @@ class LQSNCoachDesktopApp:
         return screen_w, max(480, screen_h - int(round(72 * dpi_scale)))
 
     def _apply_initial_window_geometry(self) -> None:
-        """根据实际组件测量高度与当前屏幕 DPI 自适应计算初始窗口尺寸，确保首页主按钮（如打开作战室网页）无需下拉即可完整展示。"""
+        """根据「实时护航」首屏实际测量高度与当前屏幕 DPI 自适应计算初始窗口尺寸，确保首页主按钮完整展示且底部紧凑；低频设置页超出时交由滚动条承接。"""
         try:
             dpi_scale = getattr(self, "_dpi_scale", 1.0)
             avail_w, avail_h = self._get_screen_work_area()
@@ -2708,15 +2636,14 @@ class LQSNCoachDesktopApp:
 
             cards_h = self._cards_host.winfo_reqheight() if self._cards_host is not None else 0
             home_h = max(cards_h, home_frame.winfo_reqheight() if home_frame is not None else 0)
-            settings_h = settings_frame.winfo_reqheight() if settings_frame is not None else 0
 
             design_h = int(round(460 * (1.0 + (dpi_scale - 1.0) * 0.60)))
             home_needed_h = chrome_h + home_h
-            both_needed_h = chrome_h + max(home_h, settings_h)
             max_h = max(460, avail_h - int(round(36 * dpi_scale)))
 
-            desired_h = both_needed_h if both_needed_h <= max_h else home_needed_h
-            init_h = min(max_h, max(design_h, desired_h))
+            # 初始窗高严格贴合高频「实时护航」首屏，避免「偏好与工具」随开关增多反向撑出首页底部空洞；
+            # Tab 2 超出窗口高度时由现有细滚动条自然承接。
+            init_h = min(max_h, max(design_h, home_needed_h))
 
             min_w = min(init_w, max(452, int(round(460 * min(dpi_scale, 1.35)))))
             min_h = min(init_h, max(440, int(round(456 * min(dpi_scale, 1.35)))))
@@ -2997,10 +2924,9 @@ class LQSNCoachDesktopApp:
                 self._sync_update_buttons(**upd_kw)
         self._sync_live_scan_buttons_theme()
 
-        # 同步看板娘贴纸（按新 header_bg 与圣诞帽渲染）与圣诞双态物件
+        # 同步看板娘贴纸（按新 header_bg 与圣诞帽渲染）与圣诞彩灯
         self._refresh_mascot_sticker(animate=False)
         if getattr(self, "_xmas_in_window", False):
-            self._sync_xmas_version_badge()
             self._redraw_xmas_garland()
 
     def _sync_live_scan_buttons_theme(self) -> None:
@@ -4123,7 +4049,7 @@ class LQSNCoachDesktopApp:
             var.set(True)
         self._on_recs_changed()
 
-    # ==================== 圣诞节日氛围：版本胶囊限定开关 + 偏好开关同步 + 顶栏彩灯与彩条 ====================
+    # ==================== 圣诞节日氛围：系统页开关 + 顶部彩条与顶栏彩灯 ====================
 
     def _xmas_accent_palette(self, active: bool) -> dict[str, str]:
         T = self._t()
@@ -4152,136 +4078,6 @@ class LQSNCoachDesktopApp:
                     widget.configure(bg=target_bg)
             except Exception:
                 pass
-
-    def _xmas_version_badge_colors(self) -> tuple[str, str, str]:
-        """返回圣诞窗口期版本胶囊的 (fill, outline, fg) 配色（开/关 × 亮/暗 × 悬停）。"""
-        T = self._t()
-        is_dark = bool(getattr(self, "_is_dark_theme", False))
-        active = bool(getattr(self, "_xmas_active", False))
-        hover = bool(getattr(self, "_xmas_badge_hover", False))
-        if active:
-            if is_dark:
-                return (
-                    ("#332A1B", "#A68238", "#FFE4A1")
-                    if hover
-                    else ("#262015", "#7A5F2A", "#F3D282")
-                )
-            return (
-                ("#FFEFCC", "#D9B05C", "#6C4408")
-                if hover
-                else ("#FFF7E6", "#E6C885", "#845611")
-            )
-        if hover:
-            if is_dark:
-                return ("#233454", "#405B8F", "#C5D6F5")
-            return ("#E2ECFF", "#B0C8F2", "#334B75")
-        return (T["header_badge_bg"], T["header_border"], T["header_muted"])
-
-    def _sync_xmas_version_badge(self) -> None:
-        """刷新圣诞窗口期融合版 vX.Y.Z 限定胶囊（胶囊底/边/字色 + 12px 抗锯齿小雪花）。"""
-        ver_wrap = getattr(self, "_ver_wrap", None)
-        lbl_ver = getattr(self, "_ver_lbl", None)
-        cv = getattr(self, "_xmas_badge_icon_canvas", None)
-        if ver_wrap is None:
-            return
-        try:
-            T = self._t()
-            is_dark = bool(getattr(self, "_is_dark_theme", False))
-            active = bool(getattr(self, "_xmas_active", False))
-            hover = bool(getattr(self, "_xmas_badge_hover", False))
-            fill, outline, fg = self._xmas_version_badge_colors()
-
-            ver_wrap.configure(bg=T["header_bg"])
-            upd = getattr(ver_wrap, "_update_rounded_bg", None)
-            if callable(upd):
-                upd(fill=fill, outline=outline, outer_bg=T["header_bg"])
-            if lbl_ver is not None:
-                lbl_ver.configure(bg=fill, fg=fg)
-            if cv is None:
-                return
-            cv.configure(bg=fill)
-            pil_im = render_xmas_badge_icon_image(
-                active=active,
-                is_dark=is_dark,
-                bg_hex=fill,
-                hover=hover,
-                size=12,
-            )
-            photo = _pil_to_tk_photo(pil_im) if pil_im is not None else None
-            cv.delete("all")
-            if photo is not None:
-                self._xmas_badge_icon_photo = photo
-                cv.create_image(0, 0, anchor="nw", image=photo)
-                return
-
-            # 缺 Pillow 安全回退（极简 6 瓣迷你雪花）
-            cx, cy, r = 6.0, 6.0, 4.4
-            if active:
-                col = ("#FFE184" if hover else "#FFD35C") if is_dark else ("#C42738" if hover else "#DC3B4C")
-                core = ("#FF7382" if hover else "#FF5C6E") if is_dark else ("#F0B11C" if hover else "#F5BE3B")
-            else:
-                col = ("#A8C2EE" if hover else "#60769E") if is_dark else ("#4A6FA8" if hover else "#95A8C7")
-                core = col
-            for idx in range(3):
-                ang = idx * (math.pi / 3.0)
-                dx = math.cos(ang) * r
-                ddy = math.sin(ang) * r
-                cv.create_line(cx - dx, cy - ddy, cx + dx, cy + ddy, fill=col, width=1.1)
-            cv.create_oval(cx - 1.4, cy - 1.4, cx + 1.4, cy + 1.4, fill=core, outline="")
-        except Exception:
-            pass
-
-    def _schedule_xmas_badge_tooltip(self) -> None:
-        self._cancel_conn_tooltip()
-        ver_wrap = getattr(self, "_ver_wrap", None)
-        if ver_wrap is None or getattr(self, "_closing", False) or getattr(self, "root", None) is None:
-            return
-        tip = "圣诞限定 · 点击收起节日氛围" if self._xmas_active else "点击点亮圣诞节日氛围"
-        self._conn_tooltip_after_id = self.root.after(
-            360, lambda w=ver_wrap, t=tip: self._show_conn_tooltip(w, t)
-        )
-
-    def _on_xmas_badge_enter(self, _event=None) -> None:
-        aid = getattr(self, "_xmas_badge_leave_after_id", None)
-        if aid is not None and getattr(self, "root", None) is not None:
-            try:
-                self.root.after_cancel(aid)
-            except Exception:
-                pass
-            self._xmas_badge_leave_after_id = None
-        if not self._xmas_badge_hover:
-            self._xmas_badge_hover = True
-            self._sync_xmas_version_badge()
-            self._schedule_xmas_badge_tooltip()
-
-    def _on_xmas_badge_leave(self, _event=None) -> None:
-        if getattr(self, "root", None) is None:
-            return
-        aid = getattr(self, "_xmas_badge_leave_after_id", None)
-        if aid is not None:
-            try:
-                self.root.after_cancel(aid)
-            except Exception:
-                pass
-        self._xmas_badge_leave_after_id = self.root.after(35, self._check_xmas_badge_leave)
-
-    def _check_xmas_badge_leave(self) -> None:
-        self._xmas_badge_leave_after_id = None
-        ver_wrap = getattr(self, "_ver_wrap", None)
-        if ver_wrap is None or getattr(self, "_closing", False):
-            return
-        try:
-            px, py = self.root.winfo_pointerxy()
-            rx, ry = ver_wrap.winfo_rootx(), ver_wrap.winfo_rooty()
-            rw, rh = ver_wrap.winfo_width(), ver_wrap.winfo_height()
-            if rx <= px <= rx + rw and ry <= py <= ry + rh:
-                return
-        except Exception:
-            pass
-        if self._xmas_badge_hover:
-            self._xmas_badge_hover = False
-            self._sync_xmas_version_badge()
-        self._cancel_conn_tooltip()
 
     def _redraw_xmas_garland(self, _event=None) -> None:
         cv = self._xmas_garland_canvas
@@ -4341,10 +4137,9 @@ class LQSNCoachDesktopApp:
             pass
 
     def _set_xmas_festival(self, active: bool) -> None:
-        """统一设置圣诞节日氛围状态：零位移同步版本胶囊、偏好开关、顶部彩条、彩灯与看板娘圣诞帽。"""
+        """统一设置圣诞节日氛围状态：零位移同步系统页开关、顶部彩条、彩灯与看板娘圣诞帽。"""
         if not self._xmas_in_window:
             return
-        self._cancel_conn_tooltip()
         target = bool(active)
         self._xmas_active = target
 
@@ -4369,19 +4164,12 @@ class LQSNCoachDesktopApp:
                 prefs["xmas_dismissed_year"] = str(datetime.now().year)
             save_launcher_ui_prefs(prefs, pc.BASE_DIR)
 
-        self._sync_xmas_version_badge()
         self._apply_xmas_accent_colors(self._xmas_active, animate=False)
         self._redraw_xmas_garland()
         self._refresh_mascot_sticker(animate=False)
 
-    def _toggle_xmas_festival(self, _event=None) -> None:
-        """点击顶栏限定版本胶囊：零位移干脆切亮或收起启动器圣诞氛围。"""
-        if not self._xmas_in_window:
-            return
-        self._set_xmas_festival(not bool(self._xmas_active))
-
     def _on_toggle_xmas_from_settings(self) -> None:
-        """偏好与工具页「圣诞节日氛围」开关回调：与顶栏限定版本胶囊双向同步。"""
+        """系统页「圣诞节日氛围」开关回调。"""
         if not self._xmas_in_window:
             return
         self._set_xmas_festival(bool(self.var_xmas_festival.get()))
@@ -4494,82 +4282,35 @@ class LQSNCoachDesktopApp:
         )
         lbl_brand.pack(side="left")
         self._bind_theme_fg(lbl_brand, "header_bg", "header_fg")
-        ver_wrap = tk.Frame(
-            brand_row,
-            bg=T["header_bg"],
-            cursor="hand2" if self._xmas_in_window else "",
-        )
+        ver_wrap = tk.Frame(brand_row, bg=T["header_bg"])
         ver_wrap.pack(side="left", padx=(7, 0), pady=(2, 0))
         self._ver_wrap = ver_wrap
-        if self._xmas_in_window:
-            init_vfill, init_vout, init_vfg = self._xmas_version_badge_colors()
-        else:
-            init_vfill, init_vout, init_vfg = T["header_badge_bg"], T["header_border"], T["header_muted"]
         _attach_rounded_bg(
             ver_wrap,
             radius=6,
-            fill=init_vfill,
-            outline=init_vout,
+            fill=T["header_badge_bg"],
+            outline=T["header_border"],
             outline_w=1,
             outer_bg=T["header_bg"],
         )
-
-        if self._xmas_in_window:
-            icon_cv = tk.Canvas(
-                ver_wrap,
-                width=12,
-                height=12,
-                bg=init_vfill,
-                bd=0,
-                highlightthickness=0,
-                cursor="hand2",
-            )
-            icon_cv.pack(side="left", padx=(6, 0), pady=2)
-            self._xmas_badge_icon_canvas = icon_cv
-            lbl_ver = tk.Label(
-                ver_wrap,
-                text=str(self._app_meta.get("version") or "v0.10.2"),
-                bg=init_vfill,
-                fg=init_vfg,
-                font=self._font(8),
-                padx=0,
-                pady=0,
-                cursor="hand2",
-            )
-            lbl_ver.pack(side="left", padx=(3, 6), pady=2)
-            self._ver_lbl = lbl_ver
-            bg_lbl = getattr(ver_wrap, "_rounded_bg_label", None)
-            if bg_lbl is not None:
-                try:
-                    bg_lbl.configure(cursor="hand2")
-                except Exception:
-                    pass
-            for w_part in (ver_wrap, bg_lbl, icon_cv, lbl_ver):
-                if w_part is None:
-                    continue
-                w_part.bind("<Button-1>", self._toggle_xmas_festival)
-                w_part.bind("<Enter>", self._on_xmas_badge_enter)
-                w_part.bind("<Leave>", self._on_xmas_badge_leave)
-            self._sync_xmas_version_badge()
-        else:
-            self._bind_theme_rounded(
-                ver_wrap,
-                fill="header_badge_bg",
-                outline="header_border",
-                outer_bg="header_bg",
-            )
-            lbl_ver = tk.Label(
-                ver_wrap,
-                text=str(self._app_meta.get("version") or "v0.10.2"),
-                bg=init_vfill,
-                fg=init_vfg,
-                font=self._font(8),
-                padx=5,
-                pady=0,
-            )
-            lbl_ver.pack(padx=2, pady=2)
-            self._ver_lbl = lbl_ver
-            self._bind_theme_fg(lbl_ver, "header_badge_bg", "header_muted")
+        self._bind_theme_rounded(
+            ver_wrap,
+            fill="header_badge_bg",
+            outline="header_border",
+            outer_bg="header_bg",
+        )
+        lbl_ver = tk.Label(
+            ver_wrap,
+            text=str(self._app_meta.get("version") or "v0.10.2"),
+            bg=T["header_badge_bg"],
+            fg=T["header_muted"],
+            font=self._font(8),
+            padx=5,
+            pady=0,
+        )
+        lbl_ver.pack(padx=2, pady=2)
+        self._ver_lbl = lbl_ver
+        self._bind_theme_fg(lbl_ver, "header_badge_bg", "header_muted")
 
         if self._mascot_items:
             cur_m = self._current_mascot()
@@ -8428,13 +8169,6 @@ class LQSNCoachDesktopApp:
             return
         if not force_quit and self._should_minimize_to_tray():
             self._cancel_conn_tooltip()
-            leave_aid = getattr(self, "_xmas_badge_leave_after_id", None)
-            if leave_aid is not None and getattr(self, "root", None) is not None:
-                try:
-                    self.root.after_cancel(leave_aid)
-                except Exception:
-                    pass
-                self._xmas_badge_leave_after_id = None
             self._cancel_anim("status_dot_pulse")
             root = getattr(self, "root", None)
             if root is not None:
@@ -8457,13 +8191,6 @@ class LQSNCoachDesktopApp:
 
         self._closing = True
         self._cancel_conn_tooltip()
-        leave_aid = getattr(self, "_xmas_badge_leave_after_id", None)
-        if leave_aid is not None and getattr(self, "root", None) is not None:
-            try:
-                self.root.after_cancel(leave_aid)
-            except Exception:
-                pass
-            self._xmas_badge_leave_after_id = None
 
         for anim_key in list(getattr(self, "_anim_jobs", {}).keys()):
             self._cancel_anim(anim_key)

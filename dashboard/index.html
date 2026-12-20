@@ -16,7 +16,7 @@
         var fParam = "";
         try { fParam = (new URLSearchParams(window.location.search || "").get("festival") || "").trim().toLowerCase(); } catch (_) {}
         var now = new Date();
-        var xmasAutoEnabled = false;
+        var xmasAutoEnabled = true;
         var inXmas = fParam === "christmas" || fParam === "xmas" || fParam === "on"
           ? true
           : (fParam === "off" || fParam === "none" ? false : (xmasAutoEnabled && now.getMonth() === 11 && now.getDate() >= 17 && now.getDate() <= 26));

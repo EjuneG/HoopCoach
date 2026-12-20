@@ -552,24 +552,24 @@ class TestWinLauncherReadiness(unittest.TestCase):
             self.assertEqual(app.strategy_name, "training_flow")
             self.assertFalse(bool(app._strategy_warn_frame.winfo_manager()))
 
-            # 圣诞窗口期内验证限定版本胶囊与偏好页拨动开关双向同步且零位移
+            # 圣诞窗口期内验证顶栏版本胶囊保持纯净静态，且系统页开关零位移切换圣诞氛围
             if getattr(app, "_xmas_in_window", False):
                 prev_xmas = bool(app._xmas_active)
                 self.assertIn("xmas_festival", app._settings_toggles)
-                self.assertIsNotNone(app._xmas_badge_icon_canvas)
+                self.assertFalse(hasattr(app, "_xmas_badge_icon_canvas"))
                 self.assertEqual(bool(app.var_xmas_festival.get()), prev_xmas)
                 hdr_h_before = app._header_shell.winfo_reqheight()
                 ver_w_before = app._ver_wrap.winfo_reqwidth()
 
-                # 1) 点顶栏限定版本胶囊切换，偏好页变量同步
-                app._toggle_xmas_festival()
+                # 1) 在系统页关闭/切换圣诞氛围，状态与变量同步且零位移
+                app._settings_toggles["xmas_festival"].toggle()
                 app.root.update_idletasks()
                 self.assertEqual(app._xmas_active, not prev_xmas)
                 self.assertEqual(bool(app.var_xmas_festival.get()), not prev_xmas)
                 self.assertEqual(app._header_shell.winfo_reqheight(), hdr_h_before)
                 self.assertEqual(app._ver_wrap.winfo_reqwidth(), ver_w_before)
 
-                # 2) 从 Tab 2 偏好开关反向拨回，顶栏限定态同步恢复
+                # 2) 再次拨回，状态同步恢复
                 app._settings_toggles["xmas_festival"].toggle()
                 app.root.update_idletasks()
                 self.assertEqual(app._xmas_active, prev_xmas)
@@ -590,14 +590,14 @@ class TestWinLauncherReadiness(unittest.TestCase):
 
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("HOOPCOACH_FESTIVAL", None)
-            # 暂缓期默认全日期关闭，确保线上纯净发版
-            self.assertFalse(win_launcher.is_christmas_festival_window(datetime(2026, 12, 25, 12, 0)))
-            with mock.patch.object(win_launcher, "XMAS_FESTIVAL_AUTO_ENABLED", True):
-                self.assertFalse(win_launcher.is_christmas_festival_window(datetime(2026, 12, 16, 23, 59)))
-                self.assertTrue(win_launcher.is_christmas_festival_window(datetime(2026, 12, 17, 0, 0)))
-                self.assertTrue(win_launcher.is_christmas_festival_window(datetime(2026, 12, 25, 12, 0)))
-                self.assertTrue(win_launcher.is_christmas_festival_window(datetime(2026, 12, 26, 23, 59)))
-                self.assertFalse(win_launcher.is_christmas_festival_window(datetime(2026, 12, 27, 0, 0)))
+            self.assertTrue(win_launcher.XMAS_FESTIVAL_AUTO_ENABLED)
+            self.assertFalse(win_launcher.is_christmas_festival_window(datetime(2026, 12, 16, 23, 59)))
+            self.assertTrue(win_launcher.is_christmas_festival_window(datetime(2026, 12, 17, 0, 0)))
+            self.assertTrue(win_launcher.is_christmas_festival_window(datetime(2026, 12, 25, 12, 0)))
+            self.assertTrue(win_launcher.is_christmas_festival_window(datetime(2026, 12, 26, 23, 59)))
+            self.assertFalse(win_launcher.is_christmas_festival_window(datetime(2026, 12, 27, 0, 0)))
+            with mock.patch.object(win_launcher, "XMAS_FESTIVAL_AUTO_ENABLED", False):
+                self.assertFalse(win_launcher.is_christmas_festival_window(datetime(2026, 12, 25, 12, 0)))
 
         with mock.patch.dict(os.environ, {"HOOPCOACH_FESTIVAL": "christmas"}):
             self.assertTrue(win_launcher.is_christmas_festival_window(datetime(2026, 6, 1)))
@@ -636,23 +636,6 @@ class TestWinLauncherReadiness(unittest.TestCase):
             self.assertIsNotNone(im_hat)
             self.assertEqual(im_plain.size, im_hat.size)
             self.assertNotEqual(im_plain.tobytes(), im_hat.tobytes())
-
-        # 版本胶囊内嵌 12px 抗锯齿小雪花：亮/暗 × 开/关 均正常渲染且像素有明确区分
-        for dark_flag, bg_on, bg_off in (
-            (False, "#FFF7E6", "#EEF4FF"),
-            (True, "#262015", "#1B2740"),
-        ):
-            ic_on = win_launcher.render_xmas_badge_icon_image(
-                active=True, is_dark=dark_flag, bg_hex=bg_on, hover=False, size=12
-            )
-            ic_off = win_launcher.render_xmas_badge_icon_image(
-                active=False, is_dark=dark_flag, bg_hex=bg_off, hover=False, size=12
-            )
-            self.assertIsNotNone(ic_on)
-            self.assertIsNotNone(ic_off)
-            self.assertEqual(ic_on.size, (12, 12))
-            self.assertEqual(ic_off.size, (12, 12))
-            self.assertNotEqual(ic_on.tobytes(), ic_off.tobytes())
 
         # 作战室前端圣诞氛围资产齐全并已正确接线
         idx_html = os.path.join(ROOT_DIR, "dashboard", "index.html")
@@ -871,6 +854,50 @@ class TestWinLauncherReadiness(unittest.TestCase):
                 app.root.destroy()
             except Exception:
                 pass
+
+    def test_initial_window_height_tracks_home_tab_only(self) -> None:
+        """初始窗高只贴合高频「实时护航」首屏，不被「偏好与工具」多选项反向撑出首页底部空洞。"""
+        from unittest import mock
+
+        tk_mod = win_launcher.tk
+        if tk_mod is None:
+            return
+        try:
+            probe = tk_mod.Tk()
+            probe.withdraw()
+            probe.destroy()
+        except Exception:
+            return
+
+        with mock.patch.dict(os.environ, {"HOOPCOACH_FESTIVAL": "christmas"}):
+            app = win_launcher.LQSNCoachDesktopApp(preview_mode=True, theme_override="dark")
+            try:
+                app.root.withdraw()
+                app.root.update_idletasks()
+                geom = app.root.geometry()
+                init_h = int(geom.split("+", 1)[0].split("x", 1)[1])
+                home_h = app._tab_frames["home"].winfo_reqheight()
+                settings_h = app._tab_frames["settings"].winfo_reqheight()
+                chrome_h = (
+                    (app._accent_bar.winfo_reqheight() if app._accent_bar is not None else 3)
+                    + (app._header_shell.winfo_reqheight() if app._header_shell is not None else 64)
+                    + ((app._bottom_wrap.winfo_reqheight() + 12) if app._bottom_wrap is not None else 36)
+                    + 12
+                    + int(round(8 * getattr(app, "_dpi_scale", 1.0)))
+                )
+                expected_home_h = chrome_h + home_h
+                self.assertGreater(settings_h, home_h, "圣诞态设置页应高于首页以构成回归场景")
+                self.assertLessEqual(
+                    abs(init_h - expected_home_h),
+                    4,
+                    f"初始窗高 {init_h} 应紧贴首页高度 {expected_home_h}，不应被设置页（{chrome_h + settings_h}）撑大",
+                )
+            finally:
+                app._closing = True
+                try:
+                    app.root.destroy()
+                except Exception:
+                    pass
 
 
 if __name__ == "__main__":
