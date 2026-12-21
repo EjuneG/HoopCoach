@@ -802,6 +802,125 @@ class TestHudControllerUnification(unittest.TestCase):
         self.assertNotIn("ui.view.education.slot_machine_view", st["active_ui_views"])
         self.assertIn("ui.view.education.education_train_view_v3", st["active_ui_views"])
 
+    def test_pre_edu_initactor_visibility_and_character_switch_regressions(self):
+        """回归测试：选人配装面板在离开编队/自动育成/笔记库/战术板后必须隐藏，且 A->B 改选（含跨行与预览包）必须即时更新且不重绘旧角。"""
+        import edu_state_machine as esm
+        import linux_diegetic_hud as ldh
+
+        st = esm.make_initial_state()
+        # 1. 大厅常驻栈底，进入选人并先选 A(1046)，再改选 B(1023)
+        esm.update_ui_state_from_line(
+            st, "[UIManager] <color=cyan>OpenUIView</color> 1 true ui.view.lobby.lobby_main_view\n"
+        )
+        esm.update_ui_state_from_line(
+            st, "[UIManager] <color=cyan>OpenUIView</color> 2 true ui.view.education.formation.ui_education_formation_main_player_panel_v2\n"
+        )
+        r_a = esm.update_ui_state_from_line(
+            st, "[NETWORK] request_call: education.cs_edu_initactor_record {initactor_cfg_id = 1046}\n"
+        )
+        self.assertTrue(r_a["changed"])
+        self.assertEqual(r_a["mode"], "initactor")
+        self.assertEqual(st["pre_edu_char_id"], 1046)
+
+        r_b = esm.update_ui_state_from_line(
+            st, "[NETWORK] request_call: education.cs_edu_initactor_record {initactor_cfg_id = 1023}\n"
+        )
+        self.assertTrue(r_b["changed"])
+        self.assertEqual(r_b["mode"], "initactor")
+        self.assertEqual(st["pre_edu_char_id"], 1023)
+
+        # 2. 跨行 cs_edu_initactor_record 改选 C(1019)
+        esm.update_ui_state_from_line(st, "[NETWORK] request_call: education.cs_edu_initactor_record {\n")
+        r_c = esm.update_ui_state_from_line(st, "  initactor_cfg_id = 1019\n")
+        esm.update_ui_state_from_line(st, "}\n")
+        self.assertTrue(r_c["changed"])
+        self.assertEqual(st["pre_edu_char_id"], 1019)
+
+        # 3. 选人界面中长按角色打开详情页 initactor_main_view_v4 临时隐藏，关闭后自动恢复
+        esm.update_ui_state_from_line(
+            st, "[UIManager] <color=cyan>OpenUIView</color> 3 true ui.view.card.initactor_v2.initactor_main_view_v4\n"
+        )
+        self.assertEqual(esm.compute_active_hud_view_mode(st), "hidden")
+        esm.update_ui_state_from_line(
+            st, "[UIManager] <color=cyan>CloseUIView</color> 4 ui.view.card.initactor_v2.initactor_main_view_v4\n"
+        )
+        self.assertEqual(esm.compute_active_hud_view_mode(st), "initactor")
+
+        # 4. 多步编队按实机顺序关闭（主面板先关、队友/笔记/器材后关）后必须清零并隐藏
+        esm.update_ui_state_from_line(
+            st, "[UIManager] <color=cyan>OpenUIView</color> 5 true ui.view.education.formation.ui_education_formation_teammate_panel_v2\n"
+        )
+        esm.update_ui_state_from_line(
+            st, "[UIManager] <color=cyan>OpenUIView</color> 6 true ui.view.education.formation.formation_train_note_select_view\n"
+        )
+        esm.update_ui_state_from_line(
+            st, "[UIManager] <color=cyan>CloseUIView</color> 7 ui.view.education.formation.ui_education_formation_main_player_panel_v2\n"
+        )
+        self.assertEqual(esm.compute_active_hud_view_mode(st), "initactor")
+        esm.update_ui_state_from_line(
+            st, "[UIManager] <color=cyan>CloseUIView</color> 8 ui.view.education.formation.ui_education_formation_teammate_panel_v2\n"
+        )
+        esm.update_ui_state_from_line(
+            st, "[UIManager] <color=cyan>CloseUIView</color> 9 ui.view.education.formation.formation_train_note_select_view\n"
+        )
+        self.assertIsNone(st["pre_edu_char_id"])
+        self.assertEqual(esm.compute_active_hud_view_mode(st), "hidden")
+
+        # 5. 自动育成开局 (cs_start_auto_education) 后进入笔记库/战术板必须保持 hidden
+        esm.update_ui_state_from_line(
+            st, "[UIManager] <color=cyan>OpenUIView</color> 10 true ui.view.education.formation.ui_education_formation_main_player_panel_v2\n"
+        )
+        esm.update_ui_state_from_line(
+            st, "[NETWORK] request_call: education.cs_edu_initactor_record {initactor_cfg_id = 1023}\n"
+        )
+        self.assertEqual(esm.compute_active_hud_view_mode(st), "initactor")
+        esm.update_ui_state_from_line(st, "[NETWORK] request_call: education.cs_start_auto_education {\n")
+        self.assertIsNone(st["pre_edu_char_id"])
+        self.assertEqual(esm.compute_active_hud_view_mode(st), "hidden")
+        esm.update_ui_state_from_line(
+            st, "[UIManager] <color=cyan>OpenUIView</color> 11 true ui.view.train_note.train_note_main_view_v2\n"
+        )
+        self.assertEqual(esm.compute_active_hud_view_mode(st), "hidden")
+
+        # 6. set_hud_config 不得在离开选人或角色已切换后重绘旧角色 A
+        from hud_controller_base import HUDControllerBase
+
+        class _StubHUD(HUDControllerBase):
+            def __init__(self):
+                self._init_controller_base(
+                    hud_config={},
+                    compute_view_mode_fn=esm.compute_active_hud_view_mode,
+                )
+                self._active_view_mode = "initactor"
+                self._last_note_adv = {"character": {"id": 1046, "short_name": "希雅"}}
+
+        hud = _StubHUD()
+        rendered = []
+        refreshed = []
+        hud.render_note_selection = lambda adv, *a, **kw: rendered.append(adv["character"]["id"])
+        hud.refresh_scene_overlay = lambda s: refreshed.append(s)
+        # 角色已改成 1023 -> 不得重绘 1046
+        st_b = esm.make_initial_state()
+        st_b["active_ui_views"] = {"ui.view.education.formation.ui_education_formation_main_player_panel_v2"}
+        st_b["pre_edu_char_id"] = 1023
+        hud.set_hud_config({"style": "badge"}, state=st_b)
+        self.assertEqual(rendered, [])
+        self.assertEqual(len(refreshed), 1)
+        # 已离开选人界面 -> 不得重绘
+        hud.set_hud_config({"style": "badge"}, state=st)
+        self.assertEqual(rendered, [])
+        self.assertEqual(len(refreshed), 2)
+
+        # 7. Linux 冷启动遇到 cs_start_auto_education 不应误判 in_pre_edu
+        st_auto = esm.make_initial_state()
+        tail_auto = (
+            "[12-21 12:16:57]:[INFO] request_call:    education.cs_edu_initactor_record    {initactor_cfg_id = 1023}\n"
+            "[12-21 12:17:39]:[INFO] request_call:    education.cs_start_auto_education    {\n"
+        )
+        ctx_auto = ldh.hydrate_startup_state(st_auto, [], tail_auto)
+        self.assertFalse(ctx_auto.get("in_pre_edu"))
+        self.assertIsNone(ctx_auto.get("pre_edu_cid"))
+
 
 if __name__ == "__main__":
     unittest.main()
