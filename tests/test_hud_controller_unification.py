@@ -829,12 +829,20 @@ class TestHudControllerUnification(unittest.TestCase):
         self.assertEqual(r_b["mode"], "initactor")
         self.assertEqual(st["pre_edu_char_id"], 1023)
 
-        # 2. 跨行 cs_edu_initactor_record 改选 C(1019)
+        # 2. 跨行 cs_edu_initactor_record（含嵌套子表）与 cs_preview_auto_education 改选 C(1019) -> D(1038)
         esm.update_ui_state_from_line(st, "[NETWORK] request_call: education.cs_edu_initactor_record {\n")
+        esm.update_ui_state_from_line(st, "  extra_map = {...},\n")
         r_c = esm.update_ui_state_from_line(st, "  initactor_cfg_id = 1019\n")
         esm.update_ui_state_from_line(st, "}\n")
         self.assertTrue(r_c["changed"])
         self.assertEqual(st["pre_edu_char_id"], 1019)
+
+        esm.update_ui_state_from_line(st, "[NETWORK] request_call: education.cs_preview_auto_education {\n")
+        esm.update_ui_state_from_line(st, "  duty_map = {...},\n")
+        r_d = esm.update_ui_state_from_line(st, "  initactor_cfg_id = 1038,\n")
+        esm.update_ui_state_from_line(st, "}\n")
+        self.assertTrue(r_d["changed"])
+        self.assertEqual(st["pre_edu_char_id"], 1038)
 
         # 3. 选人界面中长按角色打开详情页 initactor_main_view_v4 临时隐藏，关闭后自动恢复
         esm.update_ui_state_from_line(

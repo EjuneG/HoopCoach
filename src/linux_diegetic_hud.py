@@ -3661,32 +3661,35 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     trigger_skill_choice_advice(force=False)
                     ui_mode_dirty = False
 
-                if not state.get("pre_edu_char_id") or compute_active_hud_view_mode(state) != "initactor":
+                cur_view_mode = compute_active_hud_view_mode(state)
+                state_pre_cid = state.get("pre_edu_char_id")
+                if not state_pre_cid or cur_view_mode != "initactor":
                     cur_pre_edu_cid = None
-
-                if "request_call:" in line and "education.cs_edu_initactor_record" in line:
-                    pre_m = re.search(r"\b(?:initactor_cfg_id|initactor_id|actor_cfg_id)\s*=\s*(\d+)", line)
-                    if pre_m:
-                        pre_cid = int(pre_m.group(1))
-                        state["pre_edu_char_id"] = pre_cid
-                        if compute_active_hud_view_mode(state) == "initactor":
-                            cur_pre_edu_cid = pre_cid
-                            note_pool = sync_note_and_actor_pool(note_chars, note_entries_cat)
-                            pool_f = os.path.join(BASE_DIR, "data", "note_pool.json")
-                            if os.path.exists(pool_f):
-                                note_pool_mtime = os.path.getmtime(pool_f)
-                            adv_note = recommend_notes_for_character(
-                                pre_cid,
-                                note_chars,
-                                note_rules,
-                                note_rel_scores,
-                                note_pool,
-                                plan_mode=hud_cfg.get("skill_mode", "score"),
-                            )
-                            print("\n" + format_character_note_advice_terminal(adv_note))
-                            if hud and adv_note:
-                                hud.render_note_selection(adv_note, "", "")
-                                ui_mode_dirty = False
+                elif int(state_pre_cid) != cur_pre_edu_cid:
+                    pre_cid = int(state_pre_cid)
+                    cur_pre_edu_cid = pre_cid
+                    note_pool = sync_note_and_actor_pool(note_chars, note_entries_cat)
+                    pool_f = os.path.join(BASE_DIR, "data", "note_pool.json")
+                    if os.path.exists(pool_f):
+                        note_pool_mtime = os.path.getmtime(pool_f)
+                    adv_note = recommend_notes_for_character(
+                        pre_cid,
+                        note_chars,
+                        note_rules,
+                        note_rel_scores,
+                        note_pool,
+                        plan_mode=hud_cfg.get("skill_mode", "score"),
+                    )
+                    if adv_note:
+                        print("\n" + format_character_note_advice_terminal(adv_note))
+                        if hud:
+                            hud.render_note_selection(adv_note, "", "")
+                            ui_mode_dirty = False
+                    elif hud:
+                        if hasattr(hud, "_last_note_adv"):
+                            hud._last_note_adv = None
+                        if hasattr(hud, "_on_scene_hidden"):
+                            hud._on_scene_hidden()
 
                 if "request_call:" in line and "education.cs_start_education" in line:
                     cur_pre_edu_cid = None

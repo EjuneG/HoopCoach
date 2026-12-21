@@ -7371,6 +7371,8 @@ class LQSNCoachDesktopApp:
                     self.hud._last_note_adv = None
                 if hasattr(self.hud, "_last_pregame_card"):
                     self.hud._last_pregame_card = None
+                if hasattr(self.hud, "_active_view_mode"):
+                    self.hud._active_view_mode = "hidden"
                 if hasattr(self.hud, "_on_scene_hidden"):
                     self.hud._on_scene_hidden()
                 return

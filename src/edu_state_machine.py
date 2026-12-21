@@ -1587,7 +1587,7 @@ def update_ui_state_from_line(
         if pm_buf:
             state["pre_edu_char_id"] = int(pm_buf.group(1))
             state["_initactor_req_buf_active"] = False
-        elif "}" in line or line.startswith("["):
+        elif line.strip() == "}" or line.startswith("["):
             state["_initactor_req_buf_active"] = False
 
     if has_preview_auto_buf:
