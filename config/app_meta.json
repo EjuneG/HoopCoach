@@ -1,11 +1,11 @@
 {
   "app_name": "HoopCoach",
-  "version": "v0.27.1",
+  "version": "v0.27.2",
   "runtime_version": "rt1",
   "github_repo": "EjuneG/HoopCoach",
   "custom_mirrors": [],
   "manifest_proxy_url": "https://api.614614614.xyz/manifest.json",
   "feedback_worker_url": "https://api.614614614.xyz",
   "feedback_app_key": "",
-  "release_notes": "- **选人配装卡与顶栏悬浮胶囊恢复圆角贴纸样式**：修复 Windows 下开局选人配装推荐与训练界面顶栏胶囊意外退回旧版直角方框、以及切换瞬间偶发闪烁的问题。\n- **高分屏缩放下控制台按钮与装饰比例协调**：修复 Windows 开启 150%～175% 屏幕缩放时，桌面控制台胶囊按钮、下拉框与偏科倍率条文字贴边被裁切，以及圣诞彩灯、开关、图标显示偏小的问题。\n- **「战绩与配装」标题不再被提示文字遮挡**：抽卡核验与扫描状态提示改为卡片内独立换行展示，彻底告别与标题栏重叠的问题。"
+  "release_notes": "- **离开选人页与自动育成后自动隐身**：修复退回大厅、切到笔记库/战术板或开启自动育成后，选人配装卡仍停留在屏幕上的问题（感谢 @FBTOY）。\n- **开局换人配装即时刷新**：修复选人界面切换主练角色时，偶发仍停留在上一位角色推荐结果的问题（感谢 @FBTOY）。"
 }
