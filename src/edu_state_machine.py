@@ -152,13 +152,50 @@ _RE_UI_MGR_1 = re.compile(
 _RE_UI_MGR_2 = re.compile(r"(OpenUIView|CloseUIView|HideUIView)(?:</color>|:)?\s+([a-zA-Z0-9_.]+)")
 _RE_SWITCH_ENTER = re.compile(r"进入状态:\s*(\d+)")
 _RE_SWITCH_LEAVE = re.compile(r"离开状态:\s*(\d+)")
-_RE_INITACTOR_CFG = re.compile(r"initactor_cfg_id\s*=\s*(\d+)")
+_RE_INITACTOR_CFG = re.compile(r"\b(?:initactor_cfg_id|initactor_id|actor_cfg_id)\s*=\s*(\d+)")
 _RE_CHOICE_SKILL_ID = re.compile(r"skill_id\s*=\s*(\d+)")
 _UI_LINE_TRIGGER_SEARCH = re.compile(
     r"\[(?:SceneMgr|UIManager|CameraStack\]ResetBaseCamera:|SCENARIO\]进入选择节点|EDU_MODEL\](?:_SwitchState|UnlockData|UnlockState))"
     r"|request_call:|dispatch:\s+education\.(?:sc_team_building_effect|sc_switch_state)"
     r"|PostAMBEvent:|UnityEngineUIToggleWrap:_s_set_isOn"
 ).search
+
+_PRE_EDU_FORMATION_VIEW_SET = frozenset((
+    "ui_education_formation_main_player_panel_v2",
+    "ui_education_formation_main_player_panel",
+    "ui_education_formation_teammate_panel_v2",
+    "ui_education_formation_teammate_panel",
+    "formation_train_note_select_view",
+    "formation_support_select_view_v2",
+    "formation_support_select_view",
+    "education_formation_confirm_view_v2",
+    "education_formation_confirm_view",
+    "initactor",
+))
+_PRE_EDU_OVERLAY_BLOCK_VIEW_SET = frozenset((
+    "edu_auto_main_view_v2",
+    "edu_auto_main_view",
+    "initactor_main_view_v4",
+    "initactor_preview_view_v4",
+    "train_note_main_view_v2",
+    "train_note_detail_view",
+    "finalactor_base_info_view_v2",
+    "formation_tactical_board_view_v3",
+    "equipment_main_view",
+    "bag_view_v2",
+))
+
+
+def _is_pre_edu_formation_view(vname: Any) -> bool:
+    if not vname:
+        return False
+    vs = vname.strip() if isinstance(vname, str) else str(vname).strip()
+    if not vs:
+        return False
+    if "education.formation." in vs:
+        return True
+    short_v = _short_view_name(vs)
+    return short_v in _PRE_EDU_FORMATION_VIEW_SET
 
 _GOLD_TASK_TARGETS = {113: 200, 114: 350, 115: 500, 116: 650}
 _HIDDEN_EDU_STATE_IDS = frozenset((2, 3, 4, 5, 7, 8, 10, 15, 18, 20, 21, 24, 111, 113, 114, 117))
@@ -1484,8 +1521,17 @@ def update_ui_state_from_line(
     has_skill_buf = skill_buf is not None and bool(skill_buf[0])
     has_tb_buf = bool(state.get("_tb_effect_buf_active"))
     has_tb_sel_buf = bool(state.get("_tb_select_req_buf_active"))
+    has_initactor_buf = bool(state.get("_initactor_req_buf_active"))
+    has_preview_auto_buf = bool(state.get("_preview_auto_req_buf_active"))
     # 极速快路径：98.8%+ 日志行不含任何 UI/状态机触发关键词，零状态变更、仅算一次 mode
-    if not has_skill_buf and not has_tb_buf and not has_tb_sel_buf and _UI_LINE_TRIGGER_SEARCH(line) is None:
+    if (
+        not has_skill_buf
+        and not has_tb_buf
+        and not has_tb_sel_buf
+        and not has_initactor_buf
+        and not has_preview_auto_buf
+        and _UI_LINE_TRIGGER_SEARCH(line) is None
+    ):
         if "active_ui_views" not in state:
             state["active_ui_views"] = set()
         if "learned_skills" not in state:
@@ -1497,6 +1543,7 @@ def update_ui_state_from_line(
         }
 
     prev_mode = compute_active_hud_view_mode(state)
+    prev_pre_cid = state.get("pre_edu_char_id")
     skill_popup_ready = False
     views = state.setdefault("active_ui_views", set())
     learned = state.setdefault("learned_skills", set())
@@ -1533,6 +1580,24 @@ def update_ui_state_from_line(
         state["_tb_select_req_buf_active"] = False
         state["_tb_select_req_idx"] = 0
         state["_tb_select_req_choose"] = None
+
+    # 0c. 处理跨行 request_call: education.cs_edu_initactor_record / cs_preview_auto_education 内的 initactor_cfg_id
+    if has_initactor_buf:
+        pm_buf = _RE_INITACTOR_CFG.search(line)
+        if pm_buf:
+            state["pre_edu_char_id"] = int(pm_buf.group(1))
+            state["_initactor_req_buf_active"] = False
+        elif "}" in line or line.startswith("["):
+            state["_initactor_req_buf_active"] = False
+
+    if has_preview_auto_buf:
+        pm_auto = _RE_INITACTOR_CFG.search(line)
+        if pm_auto:
+            if any(_is_pre_edu_formation_view(x) for x in views):
+                state["pre_edu_char_id"] = int(pm_auto.group(1))
+            state["_preview_auto_req_buf_active"] = False
+        elif line.strip() == "}" or line.startswith("["):
+            state["_preview_auto_req_buf_active"] = False
 
     # 0b. 处理跨行 request_call: education.cs_select_team_building 内的 index / is_choose 字段
     if has_tb_sel_buf:
@@ -1737,6 +1802,13 @@ def update_ui_state_from_line(
                             state["gasha_pool_stale"] = True
                 elif "ui_education_formation_main_player_panel" in vname and not state.get("ycjm_scene"):
                     pass
+                elif vname.endswith("edu_auto_main_view_v2") or vname.endswith("edu_auto_main_view"):
+                    state["pre_edu_char_id"] = None
+                    state["_initactor_req_buf_active"] = False
+                    state["_preview_auto_req_buf_active"] = False
+                    for fv in list(views):
+                        if _is_pre_edu_formation_view(fv):
+                            views.discard(fv)
             else:
                 views.discard(vname)
                 short_v = vname.rsplit(".", 1)[-1]
@@ -1793,9 +1865,11 @@ def update_ui_state_from_line(
                 elif short_v == "edu_travel_selection_info_view":
                     # 实机中该视图是点击公园/餐厅圆圈后弹出的确认详情框，关闭后人仍在公园/餐厅三/二选一界面，绝不可清空 travel_sub_scene
                     pass
-                elif "ui_education_formation_main_player_panel" in short_v:
-                    if not any("education.formation" in x for x in views):
+                elif _is_pre_edu_formation_view(vname) or _is_pre_edu_formation_view(short_v):
+                    if not any(_is_pre_edu_formation_view(x) for x in views):
                         state["pre_edu_char_id"] = None
+                        state["_initactor_req_buf_active"] = False
+                        state["_preview_auto_req_buf_active"] = False
 
     # 3. 音频环境精确锚定周末外出层级（实机铁证：无加训周末开场及从扭蛋/街机退出时均发「周末主界面」直落 4 建筑大地图；
     #    进公园/餐厅三/二选一圆圈界面时不弹新 UIView，直接发「公园/餐厅」AMB 事件）
@@ -1938,6 +2012,24 @@ def update_ui_state_from_line(
             pm = _RE_INITACTOR_CFG.search(line)
             if pm:
                 state["pre_edu_char_id"] = int(pm.group(1))
+                state["_initactor_req_buf_active"] = False
+            elif "}" not in line:
+                state["_initactor_req_buf_active"] = True
+        elif "education.cs_preview_auto_education" in line:
+            pm_p = _RE_INITACTOR_CFG.search(line)
+            if pm_p:
+                if any(_is_pre_edu_formation_view(x) for x in views):
+                    state["pre_edu_char_id"] = int(pm_p.group(1))
+                state["_preview_auto_req_buf_active"] = False
+            elif "}" not in line:
+                state["_preview_auto_req_buf_active"] = True
+        elif "education.cs_start_auto_education" in line:
+            state["pre_edu_char_id"] = None
+            state["_initactor_req_buf_active"] = False
+            state["_preview_auto_req_buf_active"] = False
+            for fv in list(views):
+                if _is_pre_edu_formation_view(fv):
+                    views.discard(fv)
         elif "education.cs_match" in line:
             state["store_open"] = False
             _ui_views_discard_suffix(views, "edu_store_view")
@@ -2059,7 +2151,7 @@ def update_ui_state_from_line(
 
     new_mode = compute_active_hud_view_mode(state)
     return {
-        "changed": (new_mode != prev_mode) or skill_popup_ready,
+        "changed": (new_mode != prev_mode) or skill_popup_ready or (state.get("pre_edu_char_id") != prev_pre_cid),
         "skill_popup_ready": skill_popup_ready,
         "mode": new_mode,
     }
@@ -2146,9 +2238,15 @@ def compute_active_hud_view_mode(state: dict) -> str:
     if short_views and "edu_store_view" in short_views:
         return "store"
 
-    # 5. 开局选人编队界面
+    # 5. 开局选人编队界面（严格校验当前确实停留在编队视图栈内，且未被角色详情/自动育成/笔记库/战术板等非编队全屏页覆盖）
     if state.get("pre_edu_char_id") and not state.get("ycjm_scene"):
-        return "initactor"
+        if short_views:
+            has_formation_view = any(_is_pre_edu_formation_view(v) for v in views)
+            blocked_by_non_formation = not short_views.isdisjoint(_PRE_EDU_OVERLAY_BLOCK_VIEW_SET)
+            if has_formation_view and not blocked_by_non_formation:
+                return "initactor"
+        elif state.get("in_init_actor"):
+            return "initactor"
 
     # 6. 点击训练/休息/建筑后至下一回合数据解锁前的过场过渡锁
     if state.get("train_anim_lock"):

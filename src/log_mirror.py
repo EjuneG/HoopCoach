@@ -205,12 +205,16 @@ class LiveLogMirror:
 
     @staticmethod
     def _find_fast_replay_offset(path: str, min_size_bytes: int = 1_500_000) -> int:
-        """大日志冷启动加速：反向定位最后一次育成开局锚点 (education.cs_start_education) 所在行首，避免吃进上一局残留状态。"""
+        """大日志冷启动加速：反向定位最后一次育成开局锚点 (cs_start_education / cs_start_auto_education) 所在行首，避免吃进上一局残留状态。"""
         try:
             fsize = os.path.getsize(path)
             if fsize < min_size_bytes:
                 return 0
-            anchor = b"request_call:    education.cs_start_education"
+            anchors = (
+                b"request_call:    education.cs_start_education",
+                b"request_call:    education.cs_start_auto_education",
+            )
+            max_anchor_len = max(len(a) for a in anchors)
             chunk_size = 512 * 1024
             pos = fsize
             tail_overlap = b""
@@ -220,14 +224,14 @@ class LiveLogMirror:
                     pos -= read_sz
                     bf.seek(pos)
                     buf = bf.read(read_sz) + tail_overlap
-                    idx = buf.rfind(anchor)
+                    idx = max(buf.rfind(a) for a in anchors)
                     if idx != -1:
                         abs_anchor = pos + idx
                         line_start = buf.rfind(b"\n", 0, idx)
                         if line_start != -1:
                             return pos + line_start + 1
                         return max(0, abs_anchor - 256)
-                    tail_overlap = buf[: len(anchor) + 64]
+                    tail_overlap = buf[: max_anchor_len + 64]
         except Exception:
             return 0
         return 0
@@ -376,7 +380,7 @@ class LiveLogMirror:
                 elif rpc_name == "education.cs_edu_initactor_record":
                     if self.has_edu_run:
                         self.run_ended = True
-                    am_init = re.search(r"initactor_cfg_id\s*=\s*(\d+)", line)
+                    am_init = re.search(r"\b(?:initactor_cfg_id|initactor_id|actor_cfg_id)\s*=\s*(\d+)", line)
                     if am_init:
                         self._set_cur_main_actor_id(int(am_init.group(1)))
                 elif rpc_name == "education.cs_buy_edu_item":

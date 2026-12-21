@@ -2792,6 +2792,7 @@ def hydrate_startup_state(state: dict, logs: list[str], tail_text: str) -> dict:
     last_pre_edu_pos = pre_matches[-1].start() if pre_matches else -1
     last_start_edu_pos = max(
         tail_text.rfind("education.cs_start_education"),
+        tail_text.rfind("education.cs_start_auto_education"),
         tail_text.rfind("education.cs_restore_education"),
     )
     last_end_edu_pos = tail_text.rfind("education.cs_end_education")
@@ -2895,6 +2896,8 @@ def hydrate_startup_state(state: dict, logs: list[str], tail_text: str) -> dict:
             tail_text[max(0, last_pre_edu_pos - 4096):],
             preserve_edu_data=True,
         )
+        if not state.get("pre_edu_char_id"):
+            in_pre_edu = False
     elif last_init_cmds and cur_seg.rfind("train_cmds = {") > max(
         cur_seg.rfind("education.cs_train"), cur_seg.rfind("education.cs_decide")
     ):
@@ -3200,6 +3203,8 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
             return
         auto_scan_running = True
 
+        req_cid = cur_pre_edu_cid
+
         def _bg():
             nonlocal auto_scan_running, note_pool, note_pool_mtime
             try:
@@ -3207,16 +3212,27 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                 pool_f = os.path.join(BASE_DIR, "data", "note_pool.json")
                 if os.path.exists(pool_f):
                     note_pool_mtime = os.path.getmtime(pool_f)
-                if cur_pre_edu_cid and hud:
+                if req_cid and hud and compute_active_hud_view_mode(state) == "initactor" and state.get("pre_edu_char_id") == req_cid:
                     adv_n = recommend_notes_for_character(
-                        cur_pre_edu_cid,
+                        req_cid,
                         note_chars,
                         note_rules,
                         note_rel_scores,
                         note_pool,
                         plan_mode=hud_cfg.get("skill_mode", "score"),
                     )
-                    hud.GLib.idle_add(hud.render_note_selection, adv_n, "✅日志已同步", "纯只读模式：已从游戏日志刷新笔记池")
+
+                    def _apply_if_still_current():
+                        if (
+                            adv_n
+                            and cur_pre_edu_cid == req_cid
+                            and state.get("pre_edu_char_id") == req_cid
+                            and compute_active_hud_view_mode(state) == "initactor"
+                        ):
+                            hud.render_note_selection(adv_n, "✅日志已同步", "纯只读模式：已从游戏日志刷新笔记池")
+                        return False
+
+                    hud.GLib.idle_add(_apply_if_still_current)
             finally:
                 auto_scan_running = False
 
@@ -3645,28 +3661,32 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     trigger_skill_choice_advice(force=False)
                     ui_mode_dirty = False
 
+                if not state.get("pre_edu_char_id") or compute_active_hud_view_mode(state) != "initactor":
+                    cur_pre_edu_cid = None
+
                 if "request_call:" in line and "education.cs_edu_initactor_record" in line:
-                    pre_m = re.search(r"initactor_cfg_id\s*=\s*(\d+)", line)
+                    pre_m = re.search(r"\b(?:initactor_cfg_id|initactor_id|actor_cfg_id)\s*=\s*(\d+)", line)
                     if pre_m:
                         pre_cid = int(pre_m.group(1))
-                        cur_pre_edu_cid = pre_cid
                         state["pre_edu_char_id"] = pre_cid
-                        note_pool = sync_note_and_actor_pool(note_chars, note_entries_cat)
-                        pool_f = os.path.join(BASE_DIR, "data", "note_pool.json")
-                        if os.path.exists(pool_f):
-                            note_pool_mtime = os.path.getmtime(pool_f)
-                        adv_note = recommend_notes_for_character(
-                            pre_cid,
-                            note_chars,
-                            note_rules,
-                            note_rel_scores,
-                            note_pool,
-                            plan_mode=hud_cfg.get("skill_mode", "score"),
-                        )
-                        print("\n" + format_character_note_advice_terminal(adv_note))
-                        if hud:
-                            hud.render_note_selection(adv_note, "", "")
-                            ui_mode_dirty = False
+                        if compute_active_hud_view_mode(state) == "initactor":
+                            cur_pre_edu_cid = pre_cid
+                            note_pool = sync_note_and_actor_pool(note_chars, note_entries_cat)
+                            pool_f = os.path.join(BASE_DIR, "data", "note_pool.json")
+                            if os.path.exists(pool_f):
+                                note_pool_mtime = os.path.getmtime(pool_f)
+                            adv_note = recommend_notes_for_character(
+                                pre_cid,
+                                note_chars,
+                                note_rules,
+                                note_rel_scores,
+                                note_pool,
+                                plan_mode=hud_cfg.get("skill_mode", "score"),
+                            )
+                            print("\n" + format_character_note_advice_terminal(adv_note))
+                            if hud and adv_note:
+                                hud.render_note_selection(adv_note, "", "")
+                                ui_mode_dirty = False
 
                 if "request_call:" in line and "education.cs_start_education" in line:
                     cur_pre_edu_cid = None
@@ -3917,24 +3937,27 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
 
             if cur_pre_edu_cid and (now_mono - last_pool_check_ts) >= 0.25:
                 last_pool_check_ts = now_mono
-                pool_f = os.path.join(BASE_DIR, "data", "note_pool.json")
-                if os.path.exists(pool_f):
-                    cur_mtime = os.path.getmtime(pool_f)
-                    if cur_mtime > note_pool_mtime + 0.05:
-                        note_pool = sync_note_and_actor_pool(note_chars, note_entries_cat)
-                        post_mtime = os.path.getmtime(pool_f) if os.path.exists(pool_f) else cur_mtime
-                        note_pool_mtime = max(cur_mtime, post_mtime)
-                        adv_note = recommend_notes_for_character(
-                            cur_pre_edu_cid,
-                            note_chars,
-                            note_rules,
-                            note_rel_scores,
-                            note_pool,
-                            plan_mode=hud_cfg.get("skill_mode", "score"),
-                        )
-                        print("\n" + format_character_note_advice_terminal(adv_note))
-                        if hud:
-                            hud.render_note_selection(adv_note, "✅库存已刷新", "")
+                if compute_active_hud_view_mode(state) != "initactor" or state.get("pre_edu_char_id") != cur_pre_edu_cid:
+                    cur_pre_edu_cid = None
+                else:
+                    pool_f = os.path.join(BASE_DIR, "data", "note_pool.json")
+                    if os.path.exists(pool_f):
+                        cur_mtime = os.path.getmtime(pool_f)
+                        if cur_mtime > note_pool_mtime + 0.05:
+                            note_pool = sync_note_and_actor_pool(note_chars, note_entries_cat)
+                            post_mtime = os.path.getmtime(pool_f) if os.path.exists(pool_f) else cur_mtime
+                            note_pool_mtime = max(cur_mtime, post_mtime)
+                            adv_note = recommend_notes_for_character(
+                                cur_pre_edu_cid,
+                                note_chars,
+                                note_rules,
+                                note_rel_scores,
+                                note_pool,
+                                plan_mode=hud_cfg.get("skill_mode", "score"),
+                            )
+                            print("\n" + format_character_note_advice_terminal(adv_note))
+                            if hud and adv_note and compute_active_hud_view_mode(state) == "initactor":
+                                hud.render_note_selection(adv_note, "✅库存已刷新", "")
         except Exception as e:
             print(f"⚠️ [星奈军师] 实时日志解析异常（已自动恢复继续监听）: {e}")
         return True

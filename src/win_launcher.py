@@ -7207,7 +7207,7 @@ class LQSNCoachDesktopApp:
             ))
         return tuple(out)
 
-    def _clear_stale_hud_caches(self, state: dict, skill_choices: object) -> None:
+    def _clear_stale_hud_caches(self, state: dict, skill_choices: object, mode: str = "") -> None:
         if not self.mirror or not self.mirror.last_train_cmds or len(self.mirror.last_train_cmds) != 6:
             if hasattr(self.hud, "_last_turn_scored"):
                 self.hud._last_turn_scored = None
@@ -7224,6 +7224,11 @@ class LQSNCoachDesktopApp:
         if not skill_choices:
             if hasattr(self.hud, "_last_skill_evals"):
                 self.hud._last_skill_evals = None
+        if mode != "initactor" or not state.get("pre_edu_char_id"):
+            if hasattr(self.hud, "_last_note_adv"):
+                self.hud._last_note_adv = None
+            if hasattr(self.hud, "_last_pregame_card"):
+                self.hud._last_pregame_card = None
 
     def _render_current_state(self, force: bool = False) -> None:
         if not self.mirror:
@@ -7233,7 +7238,7 @@ class LQSNCoachDesktopApp:
 
         # 生成完整状态签名，避免重复重绘闪烁，同时确保跨天/面板刷新绝不漏帧
         skill_choices_raw = state.get("cur_skill_choices") or state.get("skill_choices") or ()
-        self._clear_stale_hud_caches(state, skill_choices_raw)
+        self._clear_stale_hud_caches(state, skill_choices_raw, mode=mode)
         skill_sig = tuple(
             (int(x.get("id") or x.get("skill_id") or 0), int(x.get("lv") or x.get("level") or 0))
             if isinstance(x, dict)
@@ -7339,6 +7344,7 @@ class LQSNCoachDesktopApp:
 
         # 1. 开局选人笔记与本命器材推荐
         if mode == "initactor" and state.get("pre_edu_char_id"):
+            rendered_ok = False
             try:
                 chars, rules, rel_scores, _entries_cat = self._get_note_static_db()
                 pool = self._get_note_pool()
@@ -7352,6 +7358,7 @@ class LQSNCoachDesktopApp:
                 )
                 if adv:
                     self.hud.render_note_selection(adv, "", "")
+                    rendered_ok = True
                     cname = adv["character"].get("short_name", "")
                     if adv.get("borrow_combos") or adv.get("pure_own_combos"):
                         self.var_live_preview.set(f"◆ 选人配装：{cname}（已推荐最优笔记组合与 5 件器材）")
@@ -7359,6 +7366,14 @@ class LQSNCoachDesktopApp:
                         self.var_live_preview.set(f"◆ 选人配装：{cname}（通用最优高相性搭档 + 毕业 5 器材）")
             except Exception as e:
                 self._record_runtime_error("选人配装推荐", e)
+            if not rendered_ok:
+                if hasattr(self.hud, "_last_note_adv"):
+                    self.hud._last_note_adv = None
+                if hasattr(self.hud, "_last_pregame_card"):
+                    self.hud._last_pregame_card = None
+                if hasattr(self.hud, "_on_scene_hidden"):
+                    self.hud._on_scene_hidden()
+                return
             self.hud.refresh_scene_overlay(state)
             return
 

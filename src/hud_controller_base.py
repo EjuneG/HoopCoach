@@ -582,14 +582,25 @@ class HUDControllerBase:
     def set_hud_config(self, new_cfg: dict, state: Optional[dict] = None) -> None:
         self.hud_config = dict(new_cfg or {})
         self._on_hud_config_applied(self.hud_config)
-        if self._active_view_mode == "initactor" and self._last_note_adv:
-            self.render_note_selection(
-                self._last_note_adv,
-                getattr(self, "_last_note_scan_badge", ""),
-                getattr(self, "_last_note_scan_status", ""),
-            )
-            return
         st = state or self._last_state
+        if self._active_view_mode == "initactor" and self._last_note_adv:
+            can_redraw_note = True
+            if isinstance(st, dict):
+                real_mode = self._compute_view_mode(st)
+                eff_mode = self._resolve_effective_view_mode(real_mode, st)
+                cur_pre_cid = st.get("pre_edu_char_id")
+                cached_cid = ((self._last_note_adv or {}).get("character") or {}).get("id")
+                if eff_mode != "initactor" or not cur_pre_cid or (
+                    cached_cid is not None and int(cached_cid) != int(cur_pre_cid)
+                ):
+                    can_redraw_note = False
+            if can_redraw_note:
+                self.render_note_selection(
+                    self._last_note_adv,
+                    getattr(self, "_last_note_scan_badge", ""),
+                    getattr(self, "_last_note_scan_status", ""),
+                )
+                return
         if st is not None:
             self.refresh_scene_overlay(st)
         else:
