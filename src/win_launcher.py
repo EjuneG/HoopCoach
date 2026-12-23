@@ -8178,8 +8178,17 @@ class LQSNCoachDesktopApp:
                         set(st.get("gasha_dirty_slots") or ()),
                     )
 
+                def _on_diag(diag: dict) -> None:
+                    if getattr(self, "_closing", False) or getattr(self, "mirror", None) is None:
+                        return
+                    try:
+                        self.mirror.state["_gasha_last_ocr_diag"] = dict(diag or {})
+                    except Exception:
+                        pass
+
                 ctrl = gacha_visual_parser.GachaChainAutoCaptureController(
                     on_resolved=_on_resolved,
+                    on_diag=_on_diag,
                     is_event_still_pending=_is_pending,
                     get_parse_context=_get_parse_ctx,
                 )

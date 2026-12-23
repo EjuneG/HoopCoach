@@ -300,6 +300,164 @@ class TestGachaCardTextMatcher(unittest.TestCase):
         finally:
             ctrl.close()
 
+    def test_issue32_winrt_cjk_spaced_ocr_all_card_families(self) -> None:
+        """Issue #32 回归：Windows.Media.Ocr (zh-Hans) 中文逐字插空格、打折双价与离散数字全系闭集识别。"""
+        import re
+        import local_ocr
+
+        # 1) CJK 空格折叠保留英文词间空格与打折双价
+        self.assertEqual(local_ocr.collapse_cjk_ocr_spaces("投 射 增 加 + +"), "投射增加++")
+        self.assertEqual(local_ocr.collapse_cjk_ocr_spaces("主 力 投 射 + 72 ， 队 友 属 性"), "主力投射+72，队友属性")
+        self.assertEqual(local_ocr.collapse_cjk_ocr_spaces("Hoop Coach"), "Hoop Coach")
+        self.assertEqual(local_ocr.collapse_cjk_ocr_spaces("100 90"), "100 90")
+
+        def _sim_winrt(line: str) -> str:
+            toks = re.findall(r"[\u4e00-\u9fff]|[A-Za-z0-9]+|[^\s]", line)
+            return local_ocr.clean_ocr_text(" ".join(toks))
+
+        cases = [
+            (["投射增加++", "主力投射+ 7 2,队友属性", "大幅提升", "1 0 0"], "gold", 16, 100),
+            (
+                ["增强款", "运控升级包+", "[增强] 额外获得运控+10", "运控属性+30,运控训练", "的训练等级+2", "8 0"],
+                "purple",
+                1050,
+                80,
+            ),
+            (["弹跳专注", "消耗所有精力,训练主力", "获得弹跳+48", "6 0"], "blue", 109, 60),
+            (
+                ["增强款", "运控专注", "[增强] 不需消耗所有精力", "消耗所有精力,训练主力", "获得运控+48", "060"],
+                "blue",
+                1112,
+                60,
+            ),
+            (
+                ["增强款", "精力恢复++", "[增强] 额外获取20精力上限", "立刻恢复90精力,之后每天恢复30点,持续4天", "0100"],
+                "gold",
+                1024,
+                100,
+            ),
+            (["精力转换-投射", "消耗所有精力,投射训练", "等级+2,队友属性中幅提升", "60"], "blue", 1119, 60),
+            (["意识升级包++", "意识属性+40，意识训练", "的训练等级+3", "100"], "gold", 57, 100),
+            (["超增强款", "笔记继承", "[超增强] 额外获得零用钱+50", "直接计算一次笔记", "免 费"], "rainbow", 11082, 0),
+            (["意识猛增", "意识+100，接下来1周不再能从训练获得意识", "100"], "gold", 10143, 100),
+            (
+                ["超增强款", "占星", "打工不减益,额外", "获得100零用钱", "立刻获取300零用钱", "打折", "1 0 0 9 0"],
+                "gold",
+                1015100,
+                90,
+            ),
+            (["必定成功", "接下来4回合，训练必定成功", "60"], "blue", 205, 60),
+        ]
+        for raw_lns, color, exp_cid, exp_price in cases:
+            winrt_lns = [_sim_winrt(x) for x in raw_lns]
+            with self.subTest(exp_cid=exp_cid, winrt_lns=winrt_lns):
+                res = gvp.match_gacha_card_from_text(winrt_lns, tier_color=color)
+                self.assertTrue(res["matched"], msg=f"WinRT spaced match failed: {winrt_lns} -> {res}")
+                self.assertEqual(res["cfg_id"], exp_cid)
+                self.assertEqual(res["price"], exp_price)
+
+        # 确认 1024 增强精力恢复++ 在 WinRT 空格下完整保留 extra_ps_cap=20
+        r_1024 = gvp.match_gacha_card_from_text(
+            [_sim_winrt(x) for x in ["增强款", "精力恢复++", "[增强] 额外获取20精力上限", "立刻恢复90精力,之后每天恢复30点,持续4天", "100"]],
+            tier_color="gold",
+        )
+        self.assertEqual((r_1024.get("visual_override") or {}).get("extra_ps_cap"), 20)
+
+    def test_issue32_controller_retries_on_partial_unmatched_and_records_diag(self) -> None:
+        """Issue #32 回归：翻卡过渡帧通过白底门禁但 OCR 残缺 (partial_or_unmatched_cards) 时必须重试直至稳定，并记录脱敏诊断。"""
+        white_cards = Image.new("RGB", (1280, 720), (245, 245, 245))
+        calls = {"ocr": 0}
+
+        class _FlakyThenWinRtOcr:
+            def recognize_text(self, crop, single_line=False):
+                calls["ocr"] += 1
+                # 第 1 帧（增量单槽位 attempt 1）：模拟翻卡半帧残影乱码 -> partial_or_unmatched_cards
+                if calls["ocr"] == 1:
+                    return {"ok": True, "lines": ["模 糊 残 影"], "text": "模 糊 残 影"}
+                # 第 2 帧（attempt 2）：翻卡稳定后的 WinRT 汉字插空格卡面
+                return {
+                    "ok": True,
+                    "lines": ["投 射 增 加 + +", "主 力 投 射 + 7 2 ， 队 友 属 性", "1 0 0"],
+                    "text": "投 射 增 加 + + 主 力 投 射 + 7 2 1 0 0",
+                }
+
+        st = sm.make_initial_state()
+        st["gasha_is_continue"] = True
+        st["gasha_pool_stale"] = True
+        st["gasha_chain_event_seq"] = 1
+        st["gasha_dirty_slots"] = {3}
+        st["gashapon_list"] = [
+            {"idx": 1, "cfg_id": 55, "price": 100, "mates": 0},
+            {"idx": 2, "cfg_id": 109, "price": 60, "mates": 1},
+            {"idx": 3, "cfg_id": 106, "price": 100, "mates": 0},
+        ]
+        done_evt = threading.Event()
+        diags: list[dict] = []
+        resolved_holder: dict = {}
+
+        ctrl = gvp.GachaChainAutoCaptureController(
+            on_resolved=lambda seq, gl, _m: (resolved_holder.update(seq=seq, glist=gl), done_evt.set()),
+            on_diag=lambda d: diags.append(d),
+            is_event_still_pending=lambda s: st["gasha_pool_stale"] and st["gasha_chain_event_seq"] == s,
+            get_parse_context=lambda _s: (list(st["gashapon_list"]), set(st["gasha_dirty_slots"])),
+            capture_fn=lambda: white_cards,
+            ocr_engine=_FlakyThenWinRtOcr(),
+            initial_delay_sec=0.01,
+            retry_delay_sec=0.01,
+            max_attempts=4,
+        )
+        try:
+            self.assertTrue(ctrl.trigger_for_event(1))
+            self.assertTrue(done_evt.wait(timeout=2.0))
+            self.assertEqual([g["cfg_id"] for g in resolved_holder["glist"]], [55, 109, 16])
+            self.assertGreaterEqual(len(diags), 2)
+            self.assertEqual(diags[0]["reason"], "partial_or_unmatched_cards")
+            self.assertTrue(diags[-1]["ok"])
+            last_d = ctrl.get_last_diagnostic()
+            self.assertIsNotNone(last_d)
+            self.assertTrue(last_d["ok"])
+        finally:
+            ctrl.close()
+
+    def test_issue32_pending_list_unique_slot_fallback_when_index_missing(self) -> None:
+        """Issue #32 回归：cs_select_team_building 日志不含 index 时，从服务端权威 pending_team_building_list 唯一反推脏槽位。"""
+        st = sm.make_initial_state()
+        st["round_type"] = 1
+        st["exp_round"] = 40
+        st["main_char_id"] = 1032
+        st["teammate_char_ids"] = [1029, 1037, 1036, 1021, 1032]
+        sm.update_state_from_token(
+            st,
+            """[EDU_MODEL] 更新育成数据 {
+  edu_team_building_data = {
+    edu_team_building_state_data = {
+      team_building_list = {
+        { price = { {key = 1,value = 100} }, team_building_cfg_id = 55, teammate_data_list = {} },
+        { price = { {key = 1,value = 60} }, team_building_cfg_id = 109, teammate_data_list = { {teammate_cfg_id = 1021} } },
+        { price = { {key = 1,value = 100} }, team_building_cfg_id = 106, teammate_data_list = {} }
+      }
+    }
+  }
+}""",
+        )
+        # 第 1 购（无 index 字段）：买 #106 -> 唯一命中槽 3
+        sm.update_ui_state_from_line(st, "request_call: education.cs_select_team_building {")
+        sm.update_state_from_token(
+            st, "[EDU_MODEL] 更新育成数据 {\n  pending_team_building_list = { {cfg_id = 106} }\n}"
+        )
+        sm.update_ui_state_from_line(st, "dispatch: education.sc_team_building_effect {")
+        sm.update_ui_state_from_line(st, "  is_finish = false,")
+        self.assertEqual(st["gasha_dirty_slots"], {3})
+
+        # 第 2 购（无 index 字段）：买 #55 -> 唯一命中槽 1，脏槽累积为 {1, 3}
+        sm.update_ui_state_from_line(st, "request_call: education.cs_select_team_building {")
+        sm.update_state_from_token(
+            st, "[EDU_MODEL] 更新育成数据 {\n  pending_team_building_list = { {cfg_id = 106}, {cfg_id = 55} }\n}"
+        )
+        sm.update_ui_state_from_line(st, "dispatch: education.sc_team_building_effect {")
+        sm.update_ui_state_from_line(st, "  is_finish = false,")
+        self.assertEqual(st["gasha_dirty_slots"], {1, 3})
+
 
 class TestGachaChainOfflineReferenceImages(unittest.TestCase):
     def test_archived_real_screenshots_end_to_end(self) -> None:

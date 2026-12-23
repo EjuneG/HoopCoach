@@ -461,6 +461,22 @@ class TestLocalOcr(unittest.TestCase):
             self.assertIn("LQSN_OCR_IMG", kw["env"])
             self.assertFalse(os.path.exists(kw["env"]["LQSN_OCR_IMG"]))
 
+        # 校验 WinRT 中文逐字插空格自动折叠，同时保留英文词间空格
+        fake_spaced = subprocess.CompletedProcess(
+            args=["powershell.exe"],
+            returncode=0,
+            stdout='{"ok": true, "text": "投 射 增 加 + +", "lines": ["投 射 增 加 + +", "Hoop Coach", "100 90"], "error": ""}\n',
+            stderr="",
+        )
+        with (
+            patch.object(local_ocr, "IS_WINDOWS", True),
+            patch.object(local_ocr.subprocess, "run", return_value=fake_spaced),
+        ):
+            res_sp = local_ocr._winrt_ocr_image(strip, lang="zh-Hans", timeout=2.0)
+            self.assertTrue(res_sp["ok"])
+            self.assertEqual(res_sp["text"], "投射增加++")
+            self.assertEqual(res_sp["lines"], ["投射增加++", "Hoop Coach", "100 90"])
+
         # 超时优雅降级
         with (
             patch.object(local_ocr, "IS_WINDOWS", True),

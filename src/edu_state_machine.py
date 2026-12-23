@@ -1007,6 +1007,21 @@ def update_state_from_token(state: dict, tok: str):
                 state["_gasha_pending_grew"] = False
             elif state.get("_gasha_bought_in_session") and len(p_ids) > prev_pcnt:
                 state["_gasha_pending_grew"] = True
+                # 若 cs_select_team_building 请求体未含 index，尝试按服务端权威新购 cfg_id 在当前 3 卡池唯一反推槽位
+                if int(state.get("gasha_last_bought_idx", 0) or 0) <= 0 and p_ids:
+                    bought_cid = int(p_ids[-1])
+                    cur_pool_p = state.get("gashapon_list") or []
+                    dirty_cur = set(state.get("gasha_dirty_slots") or ())
+                    if len(cur_pool_p) == 3:
+                        matched_slots = [
+                            int(it.get("idx", pos) or pos)
+                            for pos, it in enumerate(cur_pool_p, 1)
+                            if isinstance(it, dict)
+                            and int(it.get("cfg_id", 0) or 0) == bought_cid
+                            and int(it.get("idx", pos) or pos) not in dirty_cur
+                        ]
+                        if len(matched_slots) == 1 and 1 <= matched_slots[0] <= 3:
+                            state["gasha_last_bought_idx"] = matched_slots[0]
         elif _RE_PENDING_NOTE_EGG.search(tok):
             state["note_egg_bought"] = True
             state["note_egg_seen"] = True

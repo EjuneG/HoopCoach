@@ -296,6 +296,8 @@ def build_state_snapshot(state: Optional[dict], extra: Optional[dict] = None) ->
         "gasha_is_continue": bool(state.get("gasha_is_continue", False)),
         "gasha_pool_stale": bool(state.get("gasha_pool_stale", False)),
         "gasha_select_cnt": int(state.get("gasha_select_cnt") or 0),
+        "gasha_dirty_slots": sorted(int(x) for x in (state.get("gasha_dirty_slots") or ()) if str(x).isdigit()),
+        "gasha_last_ocr_diag": dict(state["_gasha_last_ocr_diag"]) if isinstance(state.get("_gasha_last_ocr_diag"), dict) else None,
         "gasha_refresh_cnt": int(state.get("gasha_refresh_cnt") or 0),
         "gasha_refresh_price": int(state.get("gasha_refresh_price") or 0),
         "gasha_refreshed_in_session": bool(state.get("gasha_refreshed_in_session", False)),

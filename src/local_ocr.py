@@ -63,6 +63,30 @@ OCR_PLACEHOLDER_WORDS = frozenset({
 
 _NICK_FP_RE = re.compile(r"^v_nick_([0-9a-f]{8,32})$")
 
+# Windows.Media.Ocr (zh-Hans/zh-Hant/ja) 会把每个汉字拆成独立 OcrWord 再用空格拼接，
+# 例如 "投 射 增 加 + +"、"主 力 投 射 + 72"、"免 费"；精准折叠 CJK 伪空格，同时保留英文词间空格与 "100 90" 打折双价。
+_CJK_CLASS = r"\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef"
+_RE_WINRT_CJK_CJK = re.compile(rf"(?<=[{_CJK_CLASS}])\s+(?=[{_CJK_CLASS}])")
+_RE_WINRT_CJK_SYM = re.compile(rf"(?<=[{_CJK_CLASS}])\s+(?=[\d\+\-%\[\]\(\)（）【】,，.。:：!！?？/·・•])")
+_RE_WINRT_SYM_CJK = re.compile(rf"(?<=[\d\+\-%\[\]\(\)（）【】,，.。:：!！?？/·・•])\s+(?=[{_CJK_CLASS}])")
+_RE_WINRT_PLUS_PLUS = re.compile(r"(?<=\+)\s+(?=\+)")
+_RE_WINRT_PLUS_DIGIT = re.compile(r"(?<=\+)\s+(?=\d)")
+_RE_WINRT_DIGIT_PCT = re.compile(r"(?<=\d)\s+(?=%)")
+
+
+def collapse_cjk_ocr_spaces(text: str) -> str:
+    """折叠 Windows.Media.Ocr 中文逐字插空格噪点，保留英文词间空格与空格分隔的独立数字（如 '100 90'）。"""
+    s = str(text or "")
+    if not s or " " not in s and "\t" not in s:
+        return s
+    s = _RE_WINRT_CJK_CJK.sub("", s)
+    s = _RE_WINRT_CJK_SYM.sub("", s)
+    s = _RE_WINRT_SYM_CJK.sub("", s)
+    s = _RE_WINRT_PLUS_PLUS.sub("", s)
+    s = _RE_WINRT_PLUS_DIGIT.sub("", s)
+    s = _RE_WINRT_DIGIT_PCT.sub("", s)
+    return s
+
 # Windows.Media.Ocr PowerShell WinRT 脚本（通过环境变量接收图片路径与语言，杜绝路径引号/元字符注入）
 _WINRT_OCR_PS_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
@@ -567,8 +591,9 @@ def _winrt_ocr_image(img, *, lang: str = "zh-Hans", timeout: float = 4.0) -> dic
         raw_lines = parsed.get("lines") or []
         if isinstance(raw_lines, str):
             raw_lines = [raw_lines]
-        lines = [clean_ocr_text(x) for x in raw_lines if clean_ocr_text(x)]
-        text = clean_ocr_text(parsed.get("text") or " ".join(lines))
+        lines = [clean_ocr_text(collapse_cjk_ocr_spaces(x)) for x in raw_lines]
+        lines = [x for x in lines if x]
+        text = clean_ocr_text(collapse_cjk_ocr_spaces(parsed.get("text") or " ".join(lines)))
         return {
             "ok": bool(text or lines),
             "text": text,
@@ -722,8 +747,9 @@ class _PersistentWinRtOcrWorker:
                 raw_lines = parsed.get("lines") or []
                 if isinstance(raw_lines, str):
                     raw_lines = [raw_lines]
-                lines = [clean_ocr_text(x) for x in raw_lines if clean_ocr_text(x)]
-                text = clean_ocr_text(parsed.get("text") or " ".join(lines))
+                lines = [clean_ocr_text(collapse_cjk_ocr_spaces(x)) for x in raw_lines]
+                lines = [x for x in lines if x]
+                text = clean_ocr_text(collapse_cjk_ocr_spaces(parsed.get("text") or " ".join(lines)))
                 return {
                     "ok": bool(text or lines),
                     "text": text,

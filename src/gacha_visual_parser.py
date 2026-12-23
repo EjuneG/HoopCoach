@@ -53,6 +53,7 @@ _RE_PURE_INT = re.compile(r"^\s*(\d{1,3})\s*$")
 _RE_PRICE_HINT = re.compile(r"(?:^|[^\+\-\d])(\d{1,3})(?:\s*金)?\s*$")
 _RE_TITLE_PLUS = re.compile(r"(\+{1,3})\s*$")
 _RE_CLEAN_SPACE = re.compile(r"[\s·・•\-_.,，。!！?？:：\[\]()（）【】「」]+")
+_RE_PLUS_SPACED_DIGITS = re.compile(r"\+(\d)(?:\s+(\d))(?:\s+(\d))?(?=\s*(?:[^\d]|$))")
 
 
 def _rgb_to_hsv_deg(r: float, g: float, b: float) -> tuple[float, float, float]:
@@ -77,6 +78,8 @@ def _normalize_card_text_line(s: str) -> str:
     txt = str(s or "").strip()
     txt = txt.replace("＋", "+").replace("－", "-").replace("％", "%")
     txt = txt.replace("［", "[").replace("］", "]").replace("【", "[").replace("】", "]")
+    txt = locr.collapse_cjk_ocr_spaces(txt)
+    txt = _RE_PLUS_SPACED_DIGITS.sub(lambda m: "+" + "".join(g for g in m.groups() if g), txt)
     return txt
 
 
@@ -368,13 +371,15 @@ def _parse_price_token(ln: str) -> Optional[int]:
     """
     解析单行扭蛋价格文本（0..250 或「免费」->0）：
     - 严格拒绝正文中的 `+72` / `-60` / `20%` 等属性与状态行；
-    - 兼容金币图标偶发被识成前缀单字符（如 `¥100` / `V 60`）；
+    - 兼容金币图标偶发被识成前缀单字符（如 `¥100` / `V 60` / `0100`）；
+    - 兼容 Windows.Media.Ocr 汉字/数字插空格（如 `免 费` / `1 0 0` / `8 0` / `1 0 0 9 0`）；
     - 兼容「打折」划价双数字（如 `100 90` / `80 72`）与划价粘连（如实机实测 `'10090'` -> 90, `'120108'` -> 108, `'8072'` -> 72）。
     """
     s = str(ln or "").strip()
     if not s:
         return None
-    if "免费" in s:
+    s_no_sp = re.sub(r"\s+", "", s)
+    if "免费" in s_no_sp:
         return 0
     if "+" in s or "-" in s or "%" in s:
         return None
@@ -396,9 +401,22 @@ def _parse_price_token(ln: str) -> Optional[int]:
                 return p1
         except Exception:
             pass
-    # 2) 单个粘连数字串（如红删除线未切开导致 '10090' / '12096' / '8072' / '6048'）
+    # 1.5) WinRT OCR 偶发把单个价格拆成单数字（如 '1 0 0' / '8 0' / '1 0 0 9 0'）
+    if len(nums) >= 2 and all(len(d) == 1 for d in nums):
+        joined = "".join(nums)
+        if 2 <= len(joined) <= 3:
+            val_j = int(joined)
+            if 0 <= val_j <= 250:
+                return val_j
+        if 4 <= len(joined) <= 6:
+            nums = [joined]
+    # 2) 单个粘连数字串（如红删除线未切开导致 '10090' / '12096' / '8072' / '6048'，或金币图标粘连成前导 '0100'）
     if len(nums) == 1 and 4 <= len(nums[0]) <= 6:
         raw_d = nums[0]
+        if raw_d.startswith("0") and len(raw_d) == 4:
+            val_z = int(raw_d[1:])
+            if 0 <= val_z <= 250:
+                return val_z
         for orig_s in _KNOWN_ORIG_PRICES_STR:
             if raw_d.startswith(orig_s):
                 tail_s = raw_d[len(orig_s):]
@@ -407,7 +425,7 @@ def _parse_price_token(ln: str) -> Optional[int]:
                     if 0 <= disc_v < int(orig_s):
                         return disc_v
     # 3) 前缀短噪点 + 单价格（如 "¥100" / "V 60"）
-    if len(s) <= 8:
+    if len(s) <= 10:
         m_tail = _RE_PRICE_HINT.search(s)
         if m_tail:
             prefix = s[: m_tail.start()].strip()
@@ -436,14 +454,15 @@ def _extract_price_from_lines(clean_lines: list[str]) -> tuple[Optional[int], li
 
 
 def _extract_stat_dim(text: str) -> Optional[tuple[int, int]]:
+    compact = _RE_CLEAN_SPACE.sub("", str(text or ""))
     for name, pair in _STAT_NAME_MAP.items():
-        if name in text:
+        if name in compact:
             return pair
     return None
 
 
 def _count_title_pluses(title: str) -> int:
-    m = _RE_TITLE_PLUS.search(title.strip())
+    m = _RE_TITLE_PLUS.search(re.sub(r"\s+", "", str(title or "")))
     return len(m.group(1)) if m else 0
 
 
@@ -558,9 +577,11 @@ def match_gacha_card_from_text(
     full_txt = f"{title} {body}".strip()
     compact_title = _RE_CLEAN_SPACE.sub("", title)
     compact_full = _RE_CLEAN_SPACE.sub("", full_txt)
+    body_ns = re.sub(r"\s+", "", body)
+    enh_ns = re.sub(r"\s+", "", enh_line)
     plus_cnt = _count_title_pluses(title)
-    nums_plus = [int(x) for x in _RE_PLUS_NUM.findall(body)]
-    pcts = [int(x) for x in _RE_PCT_NUM.findall(body)]
+    nums_plus = [int(x) for x in _RE_PLUS_NUM.findall(body_ns)]
+    pcts = [int(x) for x in _RE_PCT_NUM.findall(body_ns)]
 
     base_id = 0
     reason = ""
@@ -594,7 +615,7 @@ def match_gacha_card_from_text(
             )
             if ("精力转换" in compact_title) or ("训练等级" in compact_full) or ("等级+" in compact_full):
                 base_id = 1119 + d_off
-                m_lv = re.search(r"等级\s*\+\s*([123])", body)
+                m_lv = re.search(r"等级\s*\+\s*([123])", body_ns)
                 lv_up = int(m_lv.group(1)) if m_lv else 2
                 if enh_no_drain:
                     reason = f"no_drain_enh_convert_lv{lv_up}"
@@ -609,7 +630,7 @@ def match_gacha_card_from_text(
                     }
                 else:
                     extra_conv_g = 40 if upgrade_tier >= 2 else 0
-                    m_conv_g = re.search(r"\+\s*(\d{2,3})", enh_line) if upgrade_tier >= 2 else None
+                    m_conv_g = re.search(r"\+\s*(\d{2,3})", enh_ns) if upgrade_tier >= 2 else None
                     if m_conv_g:
                         gv_c = int(m_conv_g.group(1))
                         if 15 <= gv_c <= 80:
@@ -634,7 +655,7 @@ def match_gacha_card_from_text(
                 if enh_no_drain:
                     extra_ps_heal = 0
                     if upgrade_tier >= 2:
-                        m_ph = re.search(r"(?:精力|体力)\s*\+\s*(\d{1,2})", enh_line)
+                        m_ph = re.search(r"(?:精力|体力)\s*\+\s*(\d{1,2})", enh_ns)
                         extra_ps_heal = int(m_ph.group(1)) if m_ph else 30
                     reason = f"no_drain_enh_focus_stat{gain_v}"
                     visual_override = {
@@ -670,7 +691,7 @@ def match_gacha_card_from_text(
             d_off, _ = dim
             # 优先用正文「训练等级+N」或属性直加 +20/+30/+40 交叉锁定档位（不怕标题漏读 +）
             lv_up = 0
-            m_lv = re.search(r"训练等级\s*\+\s*([123])", body)
+            m_lv = re.search(r"训练等级\s*\+\s*([123])", body_ns)
             if m_lv:
                 lv_up = int(m_lv.group(1))
             elif 40 in nums_plus or plus_cnt >= 2 or tier_color == "gold":
@@ -725,9 +746,9 @@ def match_gacha_card_from_text(
         any(k in compact_full for k in ("恢复精力", "精力恢复", "精力+", "体力恢复", "立刻恢复", "立即恢复", "立即回", "立刻回"))
         and any(k in compact_full for k in ("每天", "每日", "持续", "4天", "5天", "回合"))
     ):
-        if (90 in nums_plus) or ("90" in body) or (30 in nums_plus) or plus_cnt >= 2 or tier_color == "gold":
+        if (90 in nums_plus) or ("90" in body_ns) or (30 in nums_plus) or plus_cnt >= 2 or tier_color == "gold":
             base_id = 24
-        elif (60 in nums_plus) or ("60" in body) or (20 in nums_plus) or plus_cnt == 1 or tier_color == "purple":
+        elif (60 in nums_plus) or ("60" in body_ns) or (20 in nums_plus) or plus_cnt == 1 or tier_color == "purple":
             base_id = 23
         else:
             base_id = 22
@@ -735,7 +756,7 @@ def match_gacha_card_from_text(
         if upgrade_tier >= 1 and enh_line:
             # 实机铁证（1024 增强款·精力恢复++）：[增强] 额外获取20精力上限；和歌超增强（11024）：精力上限+40
             # Issue #27 实测补充：蓝蛋增强可能为「额外恢复全部精力/回满精力」
-            enh_plus_body = f"{enh_line} {body}"
+            enh_plus_body = f"{enh_ns}{body_ns}"
             m_cap = re.search(
                 r"(?:额外(?:获取|获得|提升|增加)?\s*\+?\s*(\d{1,2})\s*(?:点)?(?:精力|体力)上|(?:精力|体力)上限\s*(?:\+|提升|增加|再加)\s*(\d{1,2}))",
                 enh_plus_body,
@@ -753,7 +774,7 @@ def match_gacha_card_from_text(
     # ── 6. 必定成功扭蛋（挂载 state_id=205，原版 4 天训练必定成功，闭集兜底防同帧连抽 OCR 连坐失败）──
     elif ("必定成功" in compact_full) and ("属性" not in compact_title):
         base_id = 205
-        m_days = re.search(r"([1-5])\s*(?:天|回合)", body)
+        m_days = re.search(r"([1-5])\s*(?:天|回合)", body_ns)
         ss_days = int(m_days.group(1)) if m_days else 4
         reason = "sure_success_205"
         visual_override = {
@@ -779,9 +800,9 @@ def match_gacha_card_from_text(
     elif ("额外零用钱" in compact_title) or any(
         k in compact_full for k in ("每周六", "每个周六", "周六补助", "零用钱补助", "周六获得", "周六开始", "额外零用钱")
     ):
-        if (110 in nums_plus) or ("110" in body) or ("120" in body) or plus_cnt >= 2 or tier_color == "gold":
+        if (110 in nums_plus) or ("110" in body_ns) or ("120" in body_ns) or plus_cnt >= 2 or tier_color == "gold":
             base_id = 60
-        elif (80 in nums_plus) or ("80" in body) or plus_cnt == 1 or tier_color == "purple":
+        elif (80 in nums_plus) or ("80" in body_ns) or plus_cnt == 1 or tier_color == "purple":
             base_id = 59
         else:
             base_id = 58
@@ -837,7 +858,7 @@ def match_gacha_card_from_text(
         or ("蓄势待发" in compact_title)
         or (("5天" in compact_full or "五天" in compact_full) and ("全属性" in compact_full or "所有属性" in compact_full or "全队" in compact_full))
     ):
-        if (20 in nums_plus) or ("20" in body) or plus_cnt >= 1 or tier_color == "gold":
+        if (20 in nums_plus) or ("20" in body_ns) or plus_cnt >= 1 or tier_color == "gold":
             base_id = 98
         else:
             base_id = 97
@@ -847,7 +868,7 @@ def match_gacha_card_from_text(
 
     # ── 12. 小游戏强化 (#95/#96) ──
     elif "小游戏" in compact_full:
-        if (30 in nums_plus) or ("30" in body) or plus_cnt >= 1 or tier_color == "gold":
+        if (30 in nums_plus) or ("30" in body_ns) or plus_cnt >= 1 or tier_color == "gold":
             base_id = 96
         else:
             base_id = 95
@@ -873,7 +894,7 @@ def match_gacha_card_from_text(
             }
 
     # ── 14. 随机单属性 +80 (#106) ──
-    elif ("随机" in compact_full) and ((80 in nums_plus) or ("80" in body) or tier_color == "gold"):
+    elif ("随机" in compact_full) and ((80 in nums_plus) or ("80" in body_ns) or tier_color == "gold"):
         base_id = 106
         reason = "rand_stat_80_106"
 
@@ -1212,15 +1233,17 @@ class GachaChainAutoCaptureController:
         self,
         *,
         on_resolved: Optional[Callable[[int, list[dict], dict[str, Any]], None]] = None,
+        on_diag: Optional[Callable[[dict[str, Any]], None]] = None,
         is_event_still_pending: Optional[Callable[[int], bool]] = None,
         get_parse_context: Optional[Callable[[int], tuple[Optional[list[dict]], Optional[set[int]]]]] = None,
         capture_fn: Optional[Callable[[], Any]] = None,
         ocr_engine: Optional[locr.LocalOcrEngine] = None,
         initial_delay_sec: float = 0.75,
-        retry_delay_sec: float = 0.45,
-        max_attempts: int = 3,
+        retry_delay_sec: float = 0.50,
+        max_attempts: int = 5,
     ) -> None:
         self.on_resolved = on_resolved
+        self.on_diag = on_diag
         self.is_event_still_pending = is_event_still_pending
         self.get_parse_context = get_parse_context
         self.capture_fn = capture_fn
@@ -1231,7 +1254,37 @@ class GachaChainAutoCaptureController:
         self._lock = threading.Lock()
         self._gen = 0
         self._last_triggered_seq = 0
+        self._last_diag: Optional[dict[str, Any]] = None
         self._closed = False
+
+    def get_last_diagnostic(self) -> Optional[dict[str, Any]]:
+        with self._lock:
+            return dict(self._last_diag) if isinstance(self._last_diag, dict) else None
+
+    def _record_diag(self, seq_i: int, attempt_i: int, parsed: dict[str, Any]) -> None:
+        cards = parsed.get("cards") or []
+        card_reasons = [
+            f"#{c.get('idx', idx)}:{c.get('reason', '')}"
+            for idx, c in enumerate(cards, 1)
+            if isinstance(c, dict)
+        ]
+        diag = {
+            "seq": int(seq_i),
+            "attempt": int(attempt_i) + 1,
+            "ok": bool(parsed.get("ok")),
+            "reason": str(parsed.get("reason") or ""),
+            "mode": str(parsed.get("mode") or ""),
+            "ocr_slots": list(parsed.get("ocr_slots") or []),
+            "elapsed_ms": float(parsed.get("elapsed_ms") or 0.0),
+            "card_reasons": card_reasons[:3],
+        }
+        with self._lock:
+            self._last_diag = diag
+        if callable(self.on_diag):
+            try:
+                self.on_diag(dict(diag))
+            except Exception:
+                pass
 
     def close(self) -> None:
         with self._lock:
@@ -1315,6 +1368,7 @@ class GachaChainAutoCaptureController:
                 base_pool=base_pool_ctx,
                 target_slots=dirty_slots_ctx,
             )
+            self._record_diag(seq_i, attempt, parsed)
             if parsed.get("ok"):
                 if not self._is_still_active(seq_i, gen_i):
                     return
@@ -1324,8 +1378,12 @@ class GachaChainAutoCaptureController:
                     except Exception:
                         pass
                 return
-            # 仅当首帧处于翻卡过渡动画/短暂遮挡时重试 1 次；OCR 缺失或识别不匹配直接静默降级
-            if parsed.get("reason") == "not_gacha_card_scene" and attempt + 1 < self.max_attempts:
+            # 翻卡过渡动画/光效遮挡既可能触发白底门禁 (not_gacha_card_scene)，也可能半帧过门禁后 OCR 残缺 (partial_or_unmatched_cards)；
+            # 两类瞬态均允许在重试窗内重抓，仅 OCR 不可用或永久坏帧直接静默降级。
+            if (
+                parsed.get("reason") in ("not_gacha_card_scene", "partial_or_unmatched_cards")
+                and attempt + 1 < self.max_attempts
+            ):
                 if self.retry_delay_sec > 0:
                     time.sleep(self.retry_delay_sec)
                 continue
