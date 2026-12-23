@@ -1,11 +1,11 @@
 {
   "app_name": "HoopCoach",
-  "version": "v0.27.2",
+  "version": "v0.27.3",
   "runtime_version": "rt1",
   "github_repo": "EjuneG/HoopCoach",
   "custom_mirrors": [],
   "manifest_proxy_url": "https://api.614614614.xyz/manifest.json",
   "feedback_worker_url": "https://api.614614614.xyz",
   "feedback_app_key": "",
-  "release_notes": "- **离开选人页与自动育成后自动隐身**：修复退回大厅、切到笔记库/战术板或开启自动育成后，选人配装卡仍停留在屏幕上的问题（感谢 @FBTOY）。\n- **开局换人配装即时刷新**：修复选人界面切换主练角色时，偶发仍停留在上一位角色推荐结果的问题（感谢 @FBTOY）。"
+  "release_notes": "- **扭蛋连抽角标稳定不消失**：修复扭蛋机触发「再买一个」连抽时，买完第一颗后后续扭蛋角标经常消失、要再买几颗才偶发恢复的问题，六维属性、升级包、专注和免费扭蛋都能稳定识别。\n- **翻卡动画过渡识别更稳**：连抽换出新卡时若刚好撞上翻卡特效或稍慢动画，会自动补扫直到卡面清晰稳定，不再一闪而过漏掉推荐。\n- **中文画面识别准确度提升**：顺手优化了 Windows 系统下的中文识别，减少字间异常断字对扭蛋、笔记与球员界面识别的干扰。"
 }
