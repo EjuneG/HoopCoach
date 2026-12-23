@@ -341,6 +341,9 @@ class HUDControllerBase:
         )
         self._pred_timeout_job: Any = None
         self._live_scan_sig: Any = None
+        self._remote_banner_state: Optional[dict] = None
+        self._remote_banner_shown_since: dict[str, float] = {}
+        self._remote_banner_dismissed_keys: set[str] = set()
 
     # ── 回调解析助手（显式注入优先，回退 hud_badges 注册表） ──
 
@@ -807,7 +810,69 @@ class HUDControllerBase:
                 self._cancel_pred_timeout()
         self.refresh_scene_overlay(self._last_state)
 
-    # ── 共享跨入口实时跟拍 HUD 胶囊同步 ──
+    # ── 共享跨入口实时跟拍 HUD 胶囊 + 远端新版/公告轻提示同步 ──
+
+    REMOTE_UPDATE_NORMAL_TTL_SEC: float = 18.0
+    REMOTE_NOTICE_TTL_SEC: float = 25.0
+
+    def set_remote_update_banner(self, payload: Optional[dict]) -> None:
+        """
+        设置游戏内顶沿轻量新版/赛季公告状态（由控制台定时检查更新回调注入，零抢焦点）。
+        payload 示例：
+        - {"key": "update:v0.28.0", "kind": "update", "version": "v0.28.0", "urgency": "high", "hud_hint": "...", "size_text": "1.6 MB"}
+        - {"key": "notice:...", "kind": "notice", "tag": "赛季快报", "hud_text": "...", "level": "info"}
+        """
+        if not isinstance(payload, dict) or not payload.get("kind"):
+            self._remote_banner_state = None
+            return
+        key = str(payload.get("key") or "").strip()
+        if key and key in self._remote_banner_dismissed_keys:
+            self._remote_banner_state = None
+            return
+        self._remote_banner_state = dict(payload)
+
+    def clear_remote_update_banner(self, dismiss_key: str = "") -> None:
+        """隐藏当前游戏内新版/公告轻条；传入 dismiss_key 时本轮不再重复提示同一版本或公告。"""
+        k = str(dismiss_key or "").strip()
+        if k:
+            self._remote_banner_dismissed_keys.add(k)
+        self._remote_banner_state = None
+
+    def _resolve_active_remote_banner_spec(self, now: Optional[float] = None) -> tuple[Optional[dict], Optional[dict]]:
+        """
+        若当前存在待展示的远端新版/赛季公告，返回 `(spec, banner_state)`；
+        - `high` 级新版：在未升级且未被用户关闭前常驻游戏最顶沿轻条；
+        - `normal` 级新版：游戏前台展示 18 秒后自动收起；
+        - `notice` 远端公告：游戏前台展示 25 秒后自动收起（避免整局常驻碍眼）。
+        """
+        st = getattr(self, "_remote_banner_state", None)
+        if not isinstance(st, dict) or not st:
+            return None, None
+        key = str(st.get("key") or "").strip()
+        if key and key in getattr(self, "_remote_banner_dismissed_keys", ()):
+            return None, None
+        specs = hud_badges.build_remote_update_badge_specs(st)
+        if not specs:
+            return None, None
+        kind = str(st.get("kind") or "").strip().lower()
+        urgency = str(st.get("urgency") or "normal").strip().lower()
+        ttl: Optional[float] = None
+        if kind == "update":
+            if urgency not in ("high", "urgent", "critical"):
+                ttl = self.REMOTE_UPDATE_NORMAL_TTL_SEC
+        elif kind == "notice":
+            ttl = self.REMOTE_NOTICE_TTL_SEC
+
+        if ttl is not None and key:
+            ts = time.monotonic() if now is None else float(now)
+            shown_map = getattr(self, "_remote_banner_shown_since", None)
+            if isinstance(shown_map, dict):
+                first_ts = shown_map.get(key)
+                if first_ts is None:
+                    shown_map[key] = ts
+                elif (ts - first_ts) >= ttl:
+                    return None, None
+        return specs[0], st
 
     def _sync_live_scan_overlay(
         self,
@@ -816,7 +881,7 @@ class HUDControllerBase:
         *,
         force: bool = False,
     ) -> bool:
-        """在游戏窗口顶部居中实时同步跨入口跟拍胶囊（完全鼠标穿透）。"""
+        """在游戏窗口顶部居中实时同步跨入口跟拍胶囊或远端新版/公告轻条（完全鼠标穿透）。"""
         if getattr(self, "_closing", False):
             self._hide_live_scan_badge()
             self._live_scan_sig = None
@@ -828,7 +893,40 @@ class HUDControllerBase:
             storage_io.log_throttled_error("hud_controller.read_live_scan_state", exc)
             scan_state = None
 
-        if not scan_state:
+        scan_specs = hud_badges.build_live_scan_badge_specs(scan_state) if scan_state else []
+        active_spec: Optional[dict] = None
+        active_payload: Optional[dict] = None
+        phase_tag: Any = None
+
+        if scan_specs:
+            active_spec = scan_specs[0]
+            active_payload = scan_state
+            phase_tag = scan_state.get("phase_state") if isinstance(scan_state, dict) else None
+        else:
+            # 仅在游戏前台允许展示时再开始计算公告/普通新版自动淡出计时，避免挂后台期间白白倒计时
+            allowed_pre, eff_rect_pre = self._live_scan_overlay_allowed(game_hwnd, rect, force)
+            if not allowed_pre or not eff_rect_pre:
+                self._hide_live_scan_badge()
+                return True
+            remote_spec, remote_state = self._resolve_active_remote_banner_spec()
+            if remote_spec is not None:
+                active_spec = remote_spec
+                active_payload = remote_state
+                phase_tag = remote_state.get("key") if isinstance(remote_state, dict) else "remote"
+                sig = (
+                    eff_rect_pre,
+                    active_spec.get("style"),
+                    active_spec.get("left"),
+                    active_spec.get("right"),
+                    phase_tag,
+                )
+                if force or sig != self._live_scan_sig or not self._is_live_scan_badge_visible():
+                    self._show_live_scan_badge(active_spec, eff_rect_pre, active_payload or {})
+                    self._live_scan_sig = sig
+                self._raise_live_scan_badge_if_needed()
+                return True
+
+        if active_spec is None:
             if self._live_scan_sig is not None or self._is_live_scan_badge_visible():
                 self._hide_live_scan_badge()
                 self._live_scan_sig = None
@@ -839,22 +937,15 @@ class HUDControllerBase:
             self._hide_live_scan_badge()
             return True
 
-        specs = hud_badges.build_live_scan_badge_specs(scan_state)
-        if not specs:
-            self._hide_live_scan_badge()
-            self._live_scan_sig = None
-            return True
-
-        sp = specs[0]
         sig = (
             eff_rect,
-            sp.get("style"),
-            sp.get("left"),
-            sp.get("right"),
-            scan_state.get("phase_state"),
+            active_spec.get("style"),
+            active_spec.get("left"),
+            active_spec.get("right"),
+            phase_tag,
         )
         if force or sig != self._live_scan_sig or not self._is_live_scan_badge_visible():
-            self._show_live_scan_badge(sp, eff_rect, scan_state)
+            self._show_live_scan_badge(active_spec, eff_rect, active_payload or {})
             self._live_scan_sig = sig
         self._raise_live_scan_badge_if_needed()
         return True

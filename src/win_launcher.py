@@ -225,6 +225,14 @@ THEME_LIGHT: dict[str, str] = {
     "err_banner_btn_bg": "#FFFFFF",
     "err_banner_btn_hover": "#FFE4E9",
     "err_banner_btn_border": "#FDA4AF",
+    "upd_banner_bg": "#FFF7DB",    # 首页顶部新版提醒横幅（暖金）
+    "upd_banner_border": "#F59E0B",
+    "upd_banner_fg": "#78350F",
+    "upd_banner_btn_bg": "#F59E0B",
+    "upd_banner_btn_hover": "#D97706",
+    "notice_banner_bg": "#EEF4FF", # 首页顶部赛季/赶工公告横幅（清透天蓝）
+    "notice_banner_border": "#93C5FD",
+    "notice_banner_fg": "#1E3A8A",
     "tooltip_bg": "#101B33",       # 悬浮提示气泡
     "tooltip_fg": "#FFFFFF",
     "disabled_bg": "#E6ECF5",      # 禁用态按钮
@@ -331,6 +339,14 @@ THEME_DARK: dict[str, str] = {
     "err_banner_btn_bg": "#241018",
     "err_banner_btn_hover": "#3E1A27",
     "err_banner_btn_border": "#7D263A",
+    "upd_banner_bg": "#2F2411",    # 首页顶部新版提醒横幅（夜场暖金）
+    "upd_banner_border": "#D99216",
+    "upd_banner_fg": "#FDE68A",
+    "upd_banner_btn_bg": "#FFC42E",
+    "upd_banner_btn_hover": "#E8AE1C",
+    "notice_banner_bg": "#162646", # 首页顶部赛季/赶工公告横幅（夜场柔蓝）
+    "notice_banner_border": "#355DA8",
+    "notice_banner_fg": "#BFDBFE",
     "tooltip_bg": "#070D19",       # 悬浮提示气泡
     "tooltip_fg": "#EEF4FF",
     "disabled_bg": "#19243A",      # 禁用态按钮
@@ -2413,6 +2429,17 @@ class LQSNCoachDesktopApp:
         self._active_runtime_error: Optional[dict] = None
         self._error_banner_frame: Optional[tk.Frame] = None
         self.var_error_banner = tk.StringVar(value="")
+        self._update_banner_host: Optional[tk.Frame] = None
+        self._update_banner_frame: Optional[tk.Frame] = None
+        self._lbl_update_banner: Optional[tk.Label] = None
+        self._update_banner_btns: Optional[tk.Frame] = None
+        self._btn_update_banner_action: Optional[tk.Button] = None
+        self._btn_update_banner_dismiss: Optional[tk.Button] = None
+        self.var_update_banner = tk.StringVar(value="")
+        self._update_banner_mode: str = ""  # "" | "update" | "notice"
+        self._active_update_banner_key: str = ""
+        self._dismissed_update_banner_keys: set[str] = set()
+        self._update_poll_job: Optional[str] = None
         self._accent_bar: Optional[tk.Frame] = None
         self._header_shell: Optional[tk.Frame] = None
         self._bottom_wrap: Optional[tk.Frame] = None
@@ -2625,6 +2652,7 @@ class LQSNCoachDesktopApp:
             self.root.after(3200, self._start_cloud_pull_async)
             if self.var_auto_check_updates.get():
                 self.root.after(1800, lambda: self._start_check_updates(silent=True))
+                self._schedule_next_update_check()
 
     def _detect_dpi_scale(self) -> float:
         """读取当前 Tk 缩放比并换算相对 96 DPI (100%) 的物理倍率（1.0~3.0）。"""
@@ -4450,6 +4478,67 @@ class LQSNCoachDesktopApp:
             tb.pack(side="left", padx=(0, self._s(2)) if idx == 0 else (0, 0))
             self._tab_buttons[tab_key] = tb
 
+        # ── 1.4 非侵入式新版提醒 / 赛季赶工公告横幅（默认隐藏 0 占位，绝不自动弹窗抢焦点） ──
+        self._update_banner_host = tk.Frame(self.root, bg=T["bg"])
+        self._update_banner_host.pack(fill="x", padx=self._s(16), pady=(0, 0))
+        self._bind_theme_bg(self._update_banner_host, "bg")
+        self._update_banner_frame = tk.Frame(
+            self._update_banner_host,
+            bg=T["upd_banner_bg"],
+            highlightbackground=T["upd_banner_border"],
+            highlightthickness=1,
+            padx=self._s(10),
+            pady=self._s(5),
+        )
+        self._lbl_update_banner = tk.Label(
+            self._update_banner_frame,
+            textvariable=self.var_update_banner,
+            bg=T["upd_banner_bg"],
+            fg=T["upd_banner_fg"],
+            font=self._font(8, bold=True),
+            anchor="w",
+            justify="left",
+            wraplength=self._s(300),
+        )
+        self._lbl_update_banner.pack(side="left", fill="x", expand=True)
+        self._update_banner_btns = tk.Frame(self._update_banner_frame, bg=T["upd_banner_bg"])
+        self._update_banner_btns.pack(side="right", padx=(self._s(6), 0))
+        self._btn_update_banner_action = tk.Button(
+            self._update_banner_btns,
+            text="立即更新",
+            command=self._on_click_update,
+            bg=T["upd_banner_btn_bg"],
+            fg="#101B33",
+            activebackground=T["upd_banner_btn_hover"],
+            activeforeground="#101B33",
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            font=self._font(8, bold=True),
+            padx=self._s(9),
+            pady=self._s(3),
+            cursor="hand2",
+        )
+        self._btn_update_banner_dismiss = tk.Button(
+            self._update_banner_btns,
+            text="×",
+            command=self._on_dismiss_update_banner,
+            bg=T["upd_banner_bg"],
+            fg=T["upd_banner_fg"],
+            activebackground=T["upd_banner_bg"],
+            activeforeground=T["upd_banner_fg"],
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            font=self._font(10, bold=True),
+            padx=self._s(5),
+            pady=self._s(1),
+            cursor="hand2",
+        )
+        self._btn_update_banner_dismiss.pack(side="right")
+
+        self._bind_theme_fn(self._apply_update_banner_theme)
+
         # ── 1.5 运行期异常非侵入式莓红告警横幅（默认隐藏，捕获异常时亮出，绝不抢游戏焦点） ──
         self._error_banner_host = tk.Frame(self.root, bg=T["bg"])
         self._error_banner_host.pack(fill="x", padx=self._s(16), pady=(0, 0))
@@ -6150,9 +6239,136 @@ class LQSNCoachDesktopApp:
         except Exception as e:
             messagebox.showerror("打开反馈窗口失败", str(e), parent=self.root)
 
+    UPDATE_POLL_INTERVAL_MS = 20 * 60 * 1000  # 每 20 分钟静默复查 1.5 KB manifest（零偷跑流量、零弹窗）
+
+    def _cancel_update_poll_job(self) -> None:
+        job = getattr(self, "_update_poll_job", None)
+        if job is not None and getattr(self, "root", None) is not None:
+            try:
+                self.root.after_cancel(job)
+            except Exception:
+                pass
+        self._update_poll_job = None
+
+    def _schedule_next_update_check(self) -> None:
+        self._cancel_update_poll_job()
+        if getattr(self, "_closing", False) or getattr(self, "_preview_mode", False):
+            return
+        if not bool(self.var_auto_check_updates.get()):
+            return
+        try:
+            self._update_poll_job = self.root.after(
+                self.UPDATE_POLL_INTERVAL_MS,
+                self._on_periodic_update_check_tick,
+            )
+        except Exception:
+            self._update_poll_job = None
+
+    def _on_periodic_update_check_tick(self) -> None:
+        self._update_poll_job = None
+        if getattr(self, "_closing", False) or getattr(self, "_preview_mode", False):
+            return
+        if not bool(self.var_auto_check_updates.get()):
+            return
+        self._start_check_updates(silent=True)
+        self._schedule_next_update_check()
+
+    def _apply_update_banner_theme(self) -> None:
+        frame = getattr(self, "_update_banner_frame", None)
+        if frame is None:
+            return
+        pal = self._t()
+        is_notice = getattr(self, "_update_banner_mode", "") == "notice"
+        bg = pal["notice_banner_bg"] if is_notice else pal["upd_banner_bg"]
+        border = pal["notice_banner_border"] if is_notice else pal["upd_banner_border"]
+        fg = pal["notice_banner_fg"] if is_notice else pal["upd_banner_fg"]
+        try:
+            frame.configure(bg=bg, highlightbackground=border)
+            if self._lbl_update_banner is not None:
+                self._lbl_update_banner.configure(bg=bg, fg=fg)
+            if self._update_banner_btns is not None:
+                self._update_banner_btns.configure(bg=bg)
+            if self._btn_update_banner_action is not None:
+                self._btn_update_banner_action.configure(
+                    bg=pal["upd_banner_btn_bg"],
+                    fg="#101B33",
+                    activebackground=pal["upd_banner_btn_hover"],
+                    activeforeground="#101B33",
+                )
+            if self._btn_update_banner_dismiss is not None:
+                self._btn_update_banner_dismiss.configure(
+                    bg=bg,
+                    fg=fg,
+                    activebackground=bg,
+                    activeforeground=fg,
+                )
+        except Exception:
+            pass
+
+    def _show_update_banner(
+        self,
+        *,
+        mode: str,
+        key: str,
+        text: str,
+        action_text: str = "立即更新",
+    ) -> None:
+        self._update_banner_mode = mode
+        self._active_update_banner_key = key
+        try:
+            self.var_update_banner.set(text)
+            self._apply_update_banner_theme()
+            if self._lbl_update_banner is not None:
+                self._lbl_update_banner.configure(
+                    wraplength=self._s(296) if mode == "update" else self._s(384)
+                )
+            btn_act = getattr(self, "_btn_update_banner_action", None)
+            btn_dis = getattr(self, "_btn_update_banner_dismiss", None)
+            if btn_act is not None:
+                if mode == "update":
+                    btn_act.configure(text=action_text)
+                    if btn_act.winfo_manager() != "pack":
+                        if btn_dis is not None and btn_dis.winfo_manager() == "pack":
+                            btn_act.pack(side="left", before=btn_dis, padx=(0, self._s(4)))
+                        else:
+                            btn_act.pack(side="left", padx=(0, self._s(4)))
+                else:
+                    if btn_act.winfo_manager() == "pack":
+                        btn_act.pack_forget()
+            if self._update_banner_frame is not None and self._update_banner_frame.winfo_manager() != "pack":
+                self._update_banner_frame.pack(fill="x", pady=(self._s(8), 0))
+        except Exception:
+            pass
+
+    def _hide_update_banner(self) -> None:
+        self._update_banner_mode = ""
+        self._active_update_banner_key = ""
+        try:
+            if self._update_banner_frame is not None and self._update_banner_frame.winfo_manager() == "pack":
+                self._update_banner_frame.pack_forget()
+        except Exception:
+            pass
+
+    def _on_dismiss_update_banner(self) -> None:
+        key = str(getattr(self, "_active_update_banner_key", "") or "").strip()
+        if key:
+            self._dismissed_update_banner_keys.add(key)
+        self._hide_update_banner()
+        hud = getattr(self, "hud", None)
+        if hud is not None and hasattr(hud, "clear_remote_update_banner"):
+            try:
+                hud.clear_remote_update_banner(dismiss_key=key)
+            except Exception:
+                pass
+
     def _on_toggle_auto_check_updates(self) -> None:
-        self.hud_cfg["auto_check_updates"] = bool(self.var_auto_check_updates.get())
+        enabled = bool(self.var_auto_check_updates.get())
+        self.hud_cfg["auto_check_updates"] = enabled
         self._save_hud_cfg()
+        if enabled:
+            self._schedule_next_update_check()
+        else:
+            self._cancel_update_poll_job()
 
     def _on_toggle_show_changelog_after_update(self) -> None:
         self.hud_cfg["show_changelog_after_update"] = bool(self.var_show_changelog_after_update.get())
@@ -6330,8 +6546,11 @@ class LQSNCoachDesktopApp:
             return
 
         self._latest_update_res = res
+        hud = getattr(self, "hud", None)
         if res.has_update:
             sz = updater.format_bytes(res.total_download_bytes)
+            is_high = str(getattr(res, "urgency", "normal") or "normal").lower() == "high"
+            hud_hint = str(getattr(res, "hud_hint", "") or "").strip()
             self._sync_update_buttons(
                 state="normal",
                 footer_text=f"▲ 发现新版 {res.latest_version}（{sz}）",
@@ -6339,6 +6558,32 @@ class LQSNCoachDesktopApp:
                 highlight=True,
             )
             self.var_scan_status.set(f"新版 {res.latest_version} 可更新")
+            banner_key = f"update:{res.latest_version}"
+            prefix = "🚀 重要更新" if is_high else "▲ 发现新版"
+            banner_txt = (
+                f"{prefix} {res.latest_version}（{sz}）\n{hud_hint}"
+                if hud_hint
+                else f"{prefix} {res.latest_version}（{sz}）"
+            )
+            if banner_key not in self._dismissed_update_banner_keys:
+                self._show_update_banner(
+                    mode="update",
+                    key=banner_key,
+                    text=banner_txt,
+                    action_text="立即热更" if res.mode == "patch" else "查看更新",
+                )
+                if hud is not None and hasattr(hud, "set_remote_update_banner"):
+                    try:
+                        hud.set_remote_update_banner({
+                            "key": banner_key,
+                            "kind": "update",
+                            "version": res.latest_version,
+                            "urgency": "high" if is_high else "normal",
+                            "hud_hint": hud_hint,
+                            "size_text": sz,
+                        })
+                    except Exception:
+                        pass
             if not silent:
                 updater.open_update_dialog(
                     self.root,
@@ -6352,6 +6597,38 @@ class LQSNCoachDesktopApp:
                 settings_text="✓ 当前已是最新",
                 up_to_date=True,
             )
+            notice = getattr(res, "notice", None)
+            if isinstance(notice, dict) and notice.get("text"):
+                notice_txt = str(notice.get("text") or "").strip()
+                notice_tag = str(notice.get("tag") or "赛季快报").strip() or "赛季快报"
+                notice_hud_txt = str(notice.get("hud_text") or notice_txt).strip()
+                notice_lvl = str(notice.get("level") or "info").strip().lower()
+                notice_key = f"notice:{notice_txt}"
+                if notice_key not in self._dismissed_update_banner_keys:
+                    self._show_update_banner(
+                        mode="notice",
+                        key=notice_key,
+                        text=f"📣 {notice_txt}",
+                    )
+                    if hud is not None and hasattr(hud, "set_remote_update_banner"):
+                        try:
+                            hud.set_remote_update_banner({
+                                "key": notice_key,
+                                "kind": "notice",
+                                "tag": notice_tag,
+                                "text": notice_txt,
+                                "hud_text": notice_hud_txt,
+                                "level": notice_lvl,
+                            })
+                        except Exception:
+                            pass
+            else:
+                self._hide_update_banner()
+                if hud is not None and hasattr(hud, "clear_remote_update_banner"):
+                    try:
+                        hud.clear_remote_update_banner()
+                    except Exception:
+                        pass
             if not silent:
                 self.var_scan_status.set(f"已是最新 {res.current_version}")
                 updater.open_update_dialog(
@@ -8375,6 +8652,7 @@ class LQSNCoachDesktopApp:
 
         self._closing = True
         self._cancel_conn_tooltip()
+        self._cancel_update_poll_job()
 
         for anim_key in list(getattr(self, "_anim_jobs", {}).keys()):
             self._cancel_anim(anim_key)

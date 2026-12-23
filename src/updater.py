@@ -58,9 +58,11 @@ USER_AGENT = "HoopCoach-Updater/1.0"
 
 # 国内直连兜底公开 GitHub 加速镜像（仅在直连/系统代理超时或失败时按序回退）
 DEFAULT_MIRROR_PREFIXES: tuple[str, ...] = (
+    "https://gh.dpik.top/",
+    "https://gh-proxy.org/",
+    "https://cdn.gh-proxy.org/",
     "https://gh-proxy.com/",
-    "https://ghfast.top/",
-    "https://mirror.ghproxy.com/",
+    "https://ghproxy.net/",
 )
 
 # 绝对禁止热更新触碰的个人配置文件与运行数据目录
@@ -114,6 +116,9 @@ class UpdateCheckResult:
     published_at: str = ""
     release_page_url: str = ""
     source_label: str = ""
+    urgency: str = "normal"  # "normal" | "high"
+    hud_hint: str = ""
+    notice: dict = field(default_factory=dict)  # {"text", "hud_text", "tag", "level"}
     patch_info: dict = field(default_factory=dict)
     full_info: dict = field(default_factory=dict)
     assets_hash: str = ""
@@ -122,6 +127,43 @@ class UpdateCheckResult:
     missing_assets_bytes: int = 0
     total_download_bytes: int = 0
     error: str = ""
+
+
+def parse_remote_notice(raw_notice: object) -> dict:
+    """
+    规范化 manifest.json 可选 `notice` 字段（支持纯字符串或对象）：
+    - 返回 `{"text": str, "hud_text": str, "tag": str, "level": "info"|"warn"}`；
+    - 空值或无效类型返回空字典 `{}`。
+    """
+    if isinstance(raw_notice, str):
+        txt = re.sub(r"\s+", " ", raw_notice).strip()[:160]
+        if not txt:
+            return {}
+        return {
+            "text": txt,
+            "hud_text": txt[:52],
+            "tag": "赛季快报",
+            "level": "info",
+        }
+    if not isinstance(raw_notice, dict):
+        return {}
+    txt = re.sub(r"\s+", " ", str(raw_notice.get("text") or "")).strip()[:160]
+    hud_txt = re.sub(r"\s+", " ", str(raw_notice.get("hud_text") or "")).strip()[:72]
+    if not txt and not hud_txt:
+        return {}
+    if not txt:
+        txt = hud_txt
+    if not hud_txt:
+        hud_txt = txt[:52]
+    tag = re.sub(r"\s+", " ", str(raw_notice.get("tag") or "赛季快报")).strip()[:10] or "赛季快报"
+    lvl_raw = str(raw_notice.get("level") or "info").strip().lower()
+    level = "warn" if lvl_raw in ("warn", "warning", "high") else "info"
+    return {
+        "text": txt,
+        "hud_text": hud_txt,
+        "tag": tag,
+        "level": level,
+    }
 
 
 def build_user_agent(version: str = "") -> str:
@@ -578,6 +620,10 @@ def check_for_updates(
     res.latest_runtime = remote_rt
     res.notes = str(manifest.get("notes") or "").strip()
     res.published_at = str(manifest.get("published_at") or "").strip()
+    urg_raw = str(manifest.get("urgency") or "normal").strip().lower()
+    res.urgency = "high" if urg_raw in ("high", "urgent", "critical") else "normal"
+    res.hud_hint = re.sub(r"\s+", " ", str(manifest.get("hud_hint") or "")).strip()[:40]
+    res.notice = parse_remote_notice(manifest.get("notice"))
     res.patch_info = manifest.get("patch") if isinstance(manifest.get("patch"), dict) else {}
     res.full_info = manifest.get("full") if isinstance(manifest.get("full"), dict) else {}
     res.assets_hash = str(manifest.get("assets_hash") or "").strip()

@@ -35,7 +35,7 @@
         ],
         "applicationCategory": "UtilitiesApplication",
         "operatingSystem": "Windows 10, Windows 11",
-        "softwareVersion": "v0.27.3",
+        "softwareVersion": "v0.27.4",
         "inLanguage": "zh-CN",
         "isAccessibleForFree": true,
         "url": "https://ejuneg.github.io/HoopCoach/",
@@ -1364,7 +1364,7 @@
           </a>
         </div>
         <div class="dl-mirror-note">
-          下载慢？<a data-dl-mirror href="https://github.com/EjuneG/HoopCoach/releases/latest" target="_blank" rel="noopener">国内加速镜像</a>
+          下载慢？<a data-dl-mirror="1" href="https://gh-proxy.org/https://github.com/EjuneG/HoopCoach/releases/download/v0.27.4/HoopCoach-Windows-v0.27.4.zip">国内加速镜像</a> · <a data-dl-mirror="2" href="https://gh.dpik.top/https://github.com/EjuneG/HoopCoach/releases/download/v0.27.4/HoopCoach-Windows-v0.27.4.zip">备用镜像</a>
         </div>
 
         <div class="roster-strip">
@@ -1551,7 +1551,7 @@
             <a class="btn btn-secondary" href="https://github.com/EjuneG/HoopCoach/issues" target="_blank" rel="noopener">留言 / 反馈</a>
           </div>
           <div class="dl-mirror-note" style="margin-bottom: 0;">
-            下载慢？<a data-dl-mirror href="https://github.com/EjuneG/HoopCoach/releases/latest" target="_blank" rel="noopener">国内加速镜像</a>
+            下载慢？<a data-dl-mirror="1" href="https://gh-proxy.org/https://github.com/EjuneG/HoopCoach/releases/download/v0.27.4/HoopCoach-Windows-v0.27.4.zip">国内加速镜像</a> · <a data-dl-mirror="2" href="https://gh.dpik.top/https://github.com/EjuneG/HoopCoach/releases/download/v0.27.4/HoopCoach-Windows-v0.27.4.zip">备用镜像</a>
           </div>
         </div>
       </div>
@@ -1880,16 +1880,17 @@
       targets.forEach((el) => io.observe(el));
     })();
 
-    // 6. 自动拉取最新 Windows 整包直链与版本号（失败时静默回退 Releases 页）
-    fetch("https://api.github.com/repos/EjuneG/HoopCoach/releases/latest")
-      .then((res) => (res.ok ? res.json() : null))
-      .then((rel) => {
-        if (!rel || !Array.isArray(rel.assets)) return;
-        const winZip = rel.assets.find((a) => /^HoopCoach-Windows-.*\.zip$/i.test(a.name || ""));
-        const ver = rel.tag_name || "";
+    // 6. 自动拉取最新 Windows 整包直链与版本号（优先走国内加速 manifest，失败回退 GitHub API）
+    (function () {
+      const MIRROR_PREFIXES = {
+        "1": "https://gh-proxy.org/",
+        "2": "https://gh.dpik.top/"
+      };
+      const applyRelease = (ver, fullUrl) => {
+        if (!ver && !fullUrl) return;
         document.querySelectorAll("[data-dl-btn]").forEach((el) => {
-          if (winZip && winZip.browser_download_url) {
-            el.href = winZip.browser_download_url;
+          if (fullUrl) {
+            el.href = fullUrl;
             el.removeAttribute("target");
           }
           const label = el.querySelector("[data-dl-label]");
@@ -1899,16 +1900,40 @@
           else if (kind === "bottom") label.textContent = `下载 ${ver}`;
           else if (kind === "nav") label.textContent = `下载 ${ver}`;
         });
-        if (winZip && winZip.browser_download_url) {
-          const mirrorUrl = `https://ghfast.top/${winZip.browser_download_url}`;
+        if (fullUrl) {
           document.querySelectorAll("[data-dl-mirror]").forEach((el) => {
-            el.href = mirrorUrl;
+            const slot = el.dataset.dlMirror || "1";
+            const prefix = MIRROR_PREFIXES[slot] || MIRROR_PREFIXES["1"];
+            el.href = `${prefix}${fullUrl}`;
             el.removeAttribute("target");
-            if (ver) el.textContent = `国内加速镜像 (${ver})`;
+            if (ver) el.textContent = slot === "2" ? "备用镜像" : `国内加速镜像 (${ver})`;
           });
         }
-      })
-      .catch(() => {});
+      };
+
+      const fetchViaManifest = () =>
+        fetch("https://api.614614614.xyz/manifest.json")
+          .then((res) => (res.ok ? res.json() : null))
+          .then((mf) => {
+            const fullUrl = mf && mf.full && mf.full.url ? String(mf.full.url) : "";
+            const ver = mf && mf.version ? String(mf.version) : "";
+            if (!fullUrl) throw new Error("manifest_incomplete");
+            applyRelease(ver, fullUrl);
+          });
+
+      const fetchViaGithubApi = () =>
+        fetch("https://api.github.com/repos/EjuneG/HoopCoach/releases/latest")
+          .then((res) => (res.ok ? res.json() : null))
+          .then((rel) => {
+            if (!rel || !Array.isArray(rel.assets)) return;
+            const winZip = rel.assets.find((a) => /^HoopCoach-Windows-.*\.zip$/i.test(a.name || ""));
+            const ver = rel.tag_name || "";
+            const fullUrl = winZip && winZip.browser_download_url ? String(winZip.browser_download_url) : "";
+            applyRelease(ver, fullUrl);
+          });
+
+      fetchViaManifest().catch(() => fetchViaGithubApi().catch(() => {}));
+    })();
 
     // 7. 零 Cookie 匿名访客与下载按钮点击计数（仅生产 HTTPS 站点触发，失败静默忽略）
     (function () {

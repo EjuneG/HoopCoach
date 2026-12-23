@@ -23,7 +23,7 @@
 ## 3 步快速上手（Windows 免装 Python）
 
 1. 前往 [**Releases 最新版**](https://github.com/EjuneG/HoopCoach/releases/latest) 下载 `HoopCoach-Windows-*.zip`，**完整解压**到任意目录（勿在压缩包内直接双击）。  
-   <sub>下载慢可前往 [在线主页](https://ejuneg.github.io/HoopCoach/) 点「国内加速镜像」（基于 `ghfast.top` 自动加速）。</sub>
+   <sub>下载慢可前往 [在线主页](https://ejuneg.github.io/HoopCoach/) 点「国内加速镜像」（支持 `gh-proxy.org` / 备用镜像双线加速）。</sub>
 2. 双击 **`HoopCoach.exe`**，首次启动自动识别游戏目录；未识别时点 **「选择目录」** 选中游戏文件夹即可。
 3. 正常打开游戏（建议**无边框窗口化**）开始育成，角标会自动贴在按钮旁。
 

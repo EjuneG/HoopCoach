@@ -929,6 +929,129 @@ class TestHudControllerUnification(unittest.TestCase):
         self.assertFalse(ctx_auto.get("in_pre_edu"))
         self.assertIsNone(ctx_auto.get("pre_edu_cid"))
 
+    def test_remote_update_and_notice_hud_overlay_priority_and_ttl(self):
+        """验证游戏内顶沿轻量新版/赛季公告条：跟拍优先、high 常驻、normal/notice 自动淡出及关闭记忆。"""
+        from unittest import mock
+        import hud_badges
+        from hud_controller_base import HUDControllerBase
+
+        # 1) 纯规格生成
+        sp_high = hud_badges.build_remote_update_badge_specs({
+            "kind": "update",
+            "version": "v0.28.0",
+            "urgency": "high",
+            "hud_hint": "新剧本适配已就绪",
+            "size_text": "1.68 MB",
+        })
+        self.assertEqual(len(sp_high), 1)
+        self.assertEqual(sp_high[0]["style"], "mismatch")
+        self.assertEqual(sp_high[0]["left"], "新版就绪")
+        self.assertIn("v0.28.0", sp_high[0]["right"])
+        self.assertIn("新剧本适配已就绪", sp_high[0]["right"])
+
+        sp_notice = hud_badges.build_remote_update_badge_specs({
+            "kind": "notice",
+            "tag": "赛季快报",
+            "hud_text": "新剧本适配赶工中 · 发版后自动提醒",
+            "level": "info",
+        })
+        self.assertEqual(len(sp_notice), 1)
+        self.assertEqual(sp_notice[0]["style"], "second")
+        self.assertEqual(sp_notice[0]["left"], "赛季快报")
+
+        # 2) HUDControllerBase 生命周期、优先级与自动淡出
+        class _StubOverlayHUD(HUDControllerBase):
+            def __init__(self):
+                self._init_controller_base(hud_config={})
+                self.shown: list[dict] = []
+                self.visible = False
+
+            def _live_scan_overlay_allowed(self, game_hwnd, rect, force):
+                return True, (0, 0, 1280, 720)
+
+            def _is_live_scan_badge_visible(self):
+                return self.visible
+
+            def _show_live_scan_badge(self, spec, rect, scan_state):
+                self.visible = True
+                self.shown.append(dict(spec))
+
+            def _hide_live_scan_badge(self):
+                self.visible = False
+
+            def _raise_live_scan_badge_if_needed(self):
+                return None
+
+        hud = _StubOverlayHUD()
+        # 2a) 无跟拍时展示 notice，超过 25s 后自动淡出收起
+        hud.set_remote_update_banner({
+            "key": "notice:s2",
+            "kind": "notice",
+            "tag": "赛季快报",
+            "hud_text": "12/24 新剧本适配赶工中",
+        })
+        t_box = [100.0]
+        with (
+            mock.patch.object(hud_badges, "read_active_live_scan_hud_state", return_value=None),
+            mock.patch("hud_controller_base.time.monotonic", side_effect=lambda: t_box[0]),
+        ):
+            hud._sync_live_scan_overlay()
+            self.assertTrue(hud.visible)
+            self.assertEqual(hud.shown[-1]["left"], "赛季快报")
+            t_box[0] = 126.0
+            hud._sync_live_scan_overlay()
+            self.assertFalse(hud.visible)
+
+        # 2b) high 级新版常驻不受 25s TTL 限制；但主动跟拍出现时让位给跟拍胶囊
+        hud.set_remote_update_banner({
+            "key": "update:v0.28.0",
+            "kind": "update",
+            "version": "v0.28.0",
+            "urgency": "high",
+            "hud_hint": "新剧本适配",
+            "size_text": "1.68 MB",
+        })
+        t_box[0] = 200.0
+        with (
+            mock.patch.object(hud_badges, "read_active_live_scan_hud_state", return_value=None),
+            mock.patch("hud_controller_base.time.monotonic", side_effect=lambda: t_box[0]),
+        ):
+            hud._sync_live_scan_overlay()
+            self.assertTrue(hud.visible)
+            self.assertEqual(hud.shown[-1]["left"], "新版就绪")
+            t_box[0] = 900.0
+            hud._sync_live_scan_overlay()
+            self.assertTrue(hud.visible)
+
+        fake_scan = {"kind": "equip", "active": True, "phase_state": "scanning", "ssr_count": 3}
+        with mock.patch.object(hud_badges, "read_active_live_scan_hud_state", return_value=fake_scan):
+            hud._sync_live_scan_overlay()
+            self.assertTrue(hud.visible)
+            self.assertEqual(hud.shown[-1]["left"], "跟拍器材")
+
+        # 2c) 用户在控制台关闭后，同一 key 不再重复显示；新版本 key 自动重新提示
+        hud.clear_remote_update_banner(dismiss_key="update:v0.28.0")
+        hud.set_remote_update_banner({
+            "key": "update:v0.28.0",
+            "kind": "update",
+            "version": "v0.28.0",
+            "urgency": "high",
+        })
+        with mock.patch.object(hud_badges, "read_active_live_scan_hud_state", return_value=None):
+            hud._sync_live_scan_overlay()
+            self.assertFalse(hud.visible)
+
+        hud.set_remote_update_banner({
+            "key": "update:v0.28.1",
+            "kind": "update",
+            "version": "v0.28.1",
+            "urgency": "high",
+        })
+        with mock.patch.object(hud_badges, "read_active_live_scan_hud_state", return_value=None):
+            hud._sync_live_scan_overlay()
+            self.assertTrue(hud.visible)
+            self.assertIn("v0.28.1", hud.shown[-1]["right"])
+
 
 if __name__ == "__main__":
     unittest.main()

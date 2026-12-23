@@ -217,6 +217,9 @@ def build_all(
         "github_repo": repo,
         "custom_mirrors": [],
     }
+    manifest_urgency = "normal"
+    manifest_hud_hint = ""
+    manifest_notice = None
     src_meta = os.path.join(repo_root, "config", "app_meta.json")
     if os.path.isfile(src_meta):
         try:
@@ -232,6 +235,13 @@ def build_all(
                     app_meta["runtime_version"] = disk["runtime_version"].strip() or "rt1"
                 if not repo and isinstance(disk.get("github_repo"), str):
                     app_meta["github_repo"] = disk["github_repo"].strip()
+                urg_v = str(disk.get("update_urgency") or "").strip().lower()
+                if urg_v in ("high", "urgent", "critical"):
+                    manifest_urgency = "high"
+                if isinstance(disk.get("update_hud_hint"), str) and disk["update_hud_hint"].strip():
+                    manifest_hud_hint = disk["update_hud_hint"].strip()
+                if isinstance(disk.get("remote_notice"), (str, dict)) and disk.get("remote_notice"):
+                    manifest_notice = disk.get("remote_notice")
         except Exception:
             pass
     app_meta["version"] = version
@@ -295,6 +305,7 @@ def build_all(
         "runtime_version": app_meta["runtime_version"],
         "published_at": now_iso,
         "notes": notes_clean,
+        "urgency": manifest_urgency,
         "patch": {
             "filename": patch_name,
             "size": patch_size,
@@ -310,6 +321,10 @@ def build_all(
             "url": f"{dl_base}/assets_manifest.json",
         },
     }
+    if manifest_hud_hint:
+        manifest["hud_hint"] = manifest_hud_hint
+    if manifest_notice:
+        manifest["notice"] = manifest_notice
     manifest_path = os.path.join(dist_dir, "manifest.json")
     with open(manifest_path, "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2, ensure_ascii=False)

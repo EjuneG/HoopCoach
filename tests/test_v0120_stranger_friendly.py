@@ -330,7 +330,9 @@ class TestDashboardV0120Revamp(unittest.TestCase):
         if os.path.isfile(pages_path):
             with open(pages_path, "r", encoding="utf-8") as f:
                 html_txt = f.read()
-            self.assertIn("ghfast.top", html_txt)
+            self.assertIn("gh-proxy.org", html_txt)
+            self.assertIn("gh.dpik.top", html_txt)
+            self.assertNotIn("ghfast.top", html_txt)
             self.assertIn("data-dl-mirror", html_txt)
             self.assertNotIn("星奈", html_txt)
 
@@ -338,7 +340,8 @@ class TestDashboardV0120Revamp(unittest.TestCase):
         if os.path.isfile(readme_path):
             with open(readme_path, "r", encoding="utf-8") as f:
                 rd_txt = f.read()
-            self.assertIn("ghfast.top", rd_txt)
+            self.assertIn("gh-proxy.org", rd_txt)
+            self.assertNotIn("ghfast.top", rd_txt)
             self.assertIn("AGENTS.md", rd_txt)
 
     def test_holy_mountain_guide_and_agents_reference(self) -> None:

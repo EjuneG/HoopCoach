@@ -3210,3 +3210,60 @@ def build_live_scan_badge_specs(scan_state: Optional[dict]) -> list[dict]:
         "right": right,
         "live_scan": True,
     }]
+
+
+def build_remote_update_badge_specs(banner_state: Optional[dict]) -> list[dict]:
+    """
+    将远端新版提醒或赛季公告构造成 1 枚悬浮于游戏窗口最顶沿居中的轻量鼠标穿透胶囊：
+    - 独立于育成场景状态机：即使新剧本变更场景名导致育成角标暂时隐身，玩家仍能在游戏前台第一时间看见；
+    - 仅在无主动跟拍胶囊占用时显示，绝不遮挡底部/两侧交互按钮，绝不抢焦点。
+    """
+    if not isinstance(banner_state, dict):
+        return []
+    kind = str(banner_state.get("kind") or "").strip().lower()
+    if kind == "update":
+        ver = html.escape(str(banner_state.get("version") or "").strip())
+        if not ver:
+            return []
+        urgency = str(banner_state.get("urgency") or "normal").strip().lower()
+        hint = str(banner_state.get("hud_hint") or "").strip()
+        size_text = str(banner_state.get("size_text") or "").strip()
+        is_high = urgency in ("high", "urgent", "critical")
+        style = "mismatch" if is_high else "second"
+        left = "新版就绪" if is_high else "发现新版"
+        detail_parts: list[str] = [f"<b>{ver}</b>"]
+        if hint:
+            detail_parts.append(f"<span foreground='#101B33'>{html.escape(hint)}</span>")
+        elif size_text:
+            detail_parts.append(f"<span foreground='#435370'>{html.escape(size_text)}</span>")
+        detail_parts.append("<span foreground='#6c7d9c'>切回控制台一键热更</span>")
+        return [{
+            "rx": 0.500,
+            "ry": 0.024,
+            "anchor": "center",
+            "style": style,
+            "left": left,
+            "right": " · ".join(detail_parts),
+            "live_scan": True,
+            "remote_banner": True,
+        }]
+
+    if kind == "notice":
+        hud_text = str(banner_state.get("hud_text") or banner_state.get("text") or "").strip()
+        if not hud_text:
+            return []
+        tag = str(banner_state.get("tag") or "赛季快报").strip()[:10] or "赛季快报"
+        level = str(banner_state.get("level") or "info").strip().lower()
+        style = "mismatch" if level in ("warn", "warning", "high") else "second"
+        return [{
+            "rx": 0.500,
+            "ry": 0.024,
+            "anchor": "center",
+            "style": style,
+            "left": tag,
+            "right": f"<span foreground='#101B33'>{html.escape(hud_text)}</span>",
+            "live_scan": True,
+            "remote_banner": True,
+        }]
+
+    return []

@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -163,7 +164,31 @@ def _run_shard_subprocess(shard_files: list[str], verbose: bool) -> tuple[int, i
     return proc.returncode, ran, skipped, output
 
 
+def _reexec_under_xvfb_if_needed(argv: list[str] | None) -> int | None:
+    """Linux 桌面下自动将 GUI/Tk 测试隔离至后台 Xvfb，彻底避免测试弹窗抢占宿主屏幕。"""
+    if not sys.platform.startswith("linux"):
+        return None
+    if os.environ.get("HOOPCOACH_ALLOW_HOST_DISPLAY") == "1":
+        return None
+    if os.environ.get("HOOPCOACH_XVFB_ACTIVE") == "1" or os.environ.get("OFFSCREEN_UI_ACTIVE") == "1":
+        return None
+    xvfb = shutil.which("xvfb-run")
+    if not xvfb:
+        return None
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if "--list" in raw_argv or "-h" in raw_argv or "--help" in raw_argv:
+        return None
+    env = os.environ.copy()
+    env.pop("WAYLAND_DISPLAY", None)
+    env["HOOPCOACH_XVFB_ACTIVE"] = "1"
+    cmd = [xvfb, "-a", "-s", "-screen 0 1920x1080x24", sys.executable, os.path.abspath(__file__), *raw_argv]
+    return subprocess.run(cmd, cwd=ROOT_DIR, env=env).returncode
+
+
 def main(argv: list[str] | None = None) -> int:
+    reexec_rc = _reexec_under_xvfb_if_needed(argv)
+    if reexec_rc is not None:
+        return reexec_rc
     parser = argparse.ArgumentParser(description="LQSNCoach 分层单元测试运行器")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--fast", action="store_true", help="仅运行公开核心快速测试集（默认）")

@@ -122,6 +122,7 @@ CHAR_PINYIN_HINTS: dict[int, str] = {
     1032: "xiandou xd yueqi yq cangqi cq",
     1033: "woyun wy zhenzhou zz cangqi cq",
     1036: "hege hg chuxiao cx hegechuxiao hgcx waka cangqi cq",
+    1041: "lanshan ls yinzi yz lanshanyinzi lsyz ginko arashiyama qinglan ql",
     1037: "yeshang ys long l shengshan ss",
     1038: "jiangqi jq qianhongsha qhs yeming ym",
     1039: "linyuan ly shuli sl qinglan ql",

@@ -1014,6 +1014,97 @@ class TestWinLauncherReadiness(unittest.TestCase):
             except Exception:
                 pass
 
+    def test_update_banner_no_auto_popup_and_hud_sync(self) -> None:
+        """验证定时静默查到新版/远端公告时：绝不自动弹窗，顶部横幅+HUD轻条同步联动，且点关闭后本轮不再重复出现。"""
+        from unittest import mock
+        import updater
+
+        tk_mod = win_launcher.tk
+        if tk_mod is None:
+            self.skipTest("当前 Python 环境未安装 tkinter")
+        try:
+            probe = tk_mod.Tk()
+            probe.withdraw()
+            probe.destroy()
+        except Exception as exc:
+            self.skipTest(f"当前环境无可用 Tk 显示器: {exc}")
+
+        app = win_launcher.LQSNCoachDesktopApp(preview_mode=True)
+        try:
+            app.root.withdraw()
+            app.root.update_idletasks()
+            # 初始零占位隐藏
+            self.assertEqual(app._update_banner_frame.winfo_manager(), "")
+
+            hud_calls: list = []
+            app.hud.set_remote_update_banner = lambda p: hud_calls.append(("set", dict(p)))
+            app.hud.clear_remote_update_banner = lambda dismiss_key="": hud_calls.append(("clear", dismiss_key))
+
+            with mock.patch.object(updater, "open_update_dialog") as m_dialog:
+                # 1) 静默查到无新版但带赛季赶工 notice -> 不弹窗、展示公告条并同步 HUD
+                res_notice = updater.UpdateCheckResult(
+                    ok=True,
+                    has_update=False,
+                    current_version="v0.27.4",
+                    latest_version="v0.27.4",
+                    notice={
+                        "text": "12/24 新剧本适配赶工中，保持开启发版后将自动提示",
+                        "hud_text": "新剧本适配赶工中 · 发版后自动提醒",
+                        "tag": "赛季快报",
+                        "level": "info",
+                    },
+                )
+                app._on_check_updates_done(res_notice, silent=True)
+                app.root.update_idletasks()
+                m_dialog.assert_not_called()
+                self.assertEqual(app._update_banner_frame.winfo_manager(), "pack")
+                self.assertEqual(app._update_banner_mode, "notice")
+                self.assertEqual(app._btn_update_banner_action.winfo_manager(), "")
+                self.assertEqual(hud_calls[-1][0], "set")
+                self.assertEqual(hud_calls[-1][1]["kind"], "notice")
+
+                # 2) 静默查到 high 级新版 -> 仍绝不自动弹窗，升级为暖金更新横幅并透传 high 给 HUD
+                res_high = updater.UpdateCheckResult(
+                    ok=True,
+                    has_update=True,
+                    mode="patch",
+                    current_version="v0.27.4",
+                    latest_version="v0.28.0",
+                    urgency="high",
+                    hud_hint="新剧本训练适配已上线",
+                    total_download_bytes=1680 * 1024,
+                )
+                app._on_check_updates_done(res_high, silent=True)
+                app.root.update_idletasks()
+                m_dialog.assert_not_called()
+                self.assertEqual(app._update_banner_frame.winfo_manager(), "pack")
+                self.assertEqual(app._update_banner_mode, "update")
+                self.assertEqual(app._btn_update_banner_action.winfo_manager(), "pack")
+                self.assertIn("v0.28.0", app.var_update_banner.get())
+                self.assertEqual(hud_calls[-1][0], "set")
+                self.assertEqual(hud_calls[-1][1]["urgency"], "high")
+
+                # 3) 切换浅/深主题时横幅无异常刷新
+                app._apply_theme("dark")
+                app.root.update_idletasks()
+                app._apply_theme("light")
+                app.root.update_idletasks()
+
+                # 4) 点击关闭横幅 -> 立刻隐藏横幅与 HUD 轻条，且同一版本再次静默轮询不再冒出
+                app._on_dismiss_update_banner()
+                app.root.update_idletasks()
+                self.assertEqual(app._update_banner_frame.winfo_manager(), "")
+                self.assertEqual(hud_calls[-1], ("clear", "update:v0.28.0"))
+
+                app._on_check_updates_done(res_high, silent=True)
+                self.assertEqual(app._update_banner_frame.winfo_manager(), "")
+        finally:
+            app._closing = True
+            try:
+                app.root.destroy()
+            except Exception:
+                pass
+
 
 if __name__ == "__main__":
     unittest.main()

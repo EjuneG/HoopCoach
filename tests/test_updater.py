@@ -733,6 +733,104 @@ class TestResilientHttpsOpen(unittest.TestCase):
             self.assertEqual(raw, b'{"ok":true}')
             self.assertEqual(calls_fetch["n"], 2)
 
+    def test_remote_urgency_hud_hint_and_notice_roundtrip(self):
+        """验证 manifest.json 可选 urgency / hud_hint / notice 的生成、解析与无更新态公告透传。"""
+        # 1) parse_remote_notice 兼容纯串、字典与非法值
+        n_str = updater.parse_remote_notice("  12/24 新剧本适配赶工中  ")
+        self.assertEqual(n_str["text"], "12/24 新剧本适配赶工中")
+        self.assertEqual(n_str["tag"], "赛季快报")
+        self.assertEqual(n_str["level"], "info")
+
+        n_obj = updater.parse_remote_notice({
+            "text": "12/24 新剧本「雪原越冬合训」适配中",
+            "hud_text": "新剧本适配中 · 发版自动提醒",
+            "tag": "新赛季",
+            "level": "warn",
+        })
+        self.assertEqual(n_obj["tag"], "新赛季")
+        self.assertEqual(n_obj["hud_text"], "新剧本适配中 · 发版自动提醒")
+        self.assertEqual(n_obj["level"], "warn")
+        self.assertEqual(updater.parse_remote_notice(""), {})
+        self.assertEqual(updater.parse_remote_notice(None), {})
+
+        # 2) build_update_bundle 透传 update_urgency / update_hud_hint / remote_notice 并由 check_for_updates 正确解析
+        with tempfile.TemporaryDirectory() as td:
+            repo_dir = os.path.join(td, "repo")
+            dist_dir = os.path.join(td, "dist")
+            os.makedirs(os.path.join(repo_dir, "src"), exist_ok=True)
+            os.makedirs(os.path.join(repo_dir, "config"), exist_ok=True)
+            os.makedirs(os.path.join(repo_dir, "dashboard"), exist_ok=True)
+            os.makedirs(os.path.join(repo_dir, "strategies"), exist_ok=True)
+            os.makedirs(os.path.join(repo_dir, "data", "hoopgirls", "heads"), exist_ok=True)
+            with open(os.path.join(repo_dir, "src", "win_launcher.py"), "w", encoding="utf-8") as f:
+                f.write("X = 1\n")
+            with open(os.path.join(repo_dir, "config", "app_meta.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "app_name": "HoopCoach",
+                        "version": "v0.28.0",
+                        "runtime_version": "rt1",
+                        "github_repo": "EjuneG/HoopCoach",
+                        "update_urgency": "high",
+                        "update_hud_hint": "新剧本训练与小灯适配已上线",
+                        "remote_notice": {
+                            "text": "12/24 新剧本适配赶工中，保持开启将自动提示",
+                            "hud_text": "新剧本适配赶工中 · 发版后自动提醒",
+                            "tag": "赛季快报",
+                        },
+                    },
+                    f,
+                    ensure_ascii=False,
+                )
+
+            out = build_update_bundle.build_all(
+                repo_root=repo_dir,
+                dist_dir=dist_dir,
+                version="v0.28.0",
+                repo="EjuneG/HoopCoach",
+                notes="- 新剧本首版适配",
+            )
+            with open(out["manifest_path"], "r", encoding="utf-8") as f:
+                mf = json.load(f)
+            self.assertEqual(mf.get("urgency"), "high")
+            self.assertEqual(mf.get("hud_hint"), "新剧本训练与小灯适配已上线")
+            self.assertIsInstance(mf.get("notice"), dict)
+
+            srv, base_url = _start_local_http_server(dist_dir)
+            try:
+                # 场景 A：本地旧版 v0.27.4 -> 发现 high 级新版 + hud_hint
+                res_up = updater.check_for_updates(
+                    meta={
+                        "version": "v0.27.4",
+                        "runtime_version": "rt1",
+                        "github_repo": "EjuneG/HoopCoach",
+                        "manifest_proxy_url": f"{base_url}/manifest.json",
+                    },
+                    base_dir=repo_dir,
+                )
+                self.assertTrue(res_up.ok)
+                self.assertTrue(res_up.has_update)
+                self.assertEqual(res_up.urgency, "high")
+                self.assertEqual(res_up.hud_hint, "新剧本训练与小灯适配已上线")
+
+                # 场景 B：本地已是 v0.28.0 -> has_update=False 但仍透传远端 notice
+                res_same = updater.check_for_updates(
+                    meta={
+                        "version": "v0.28.0",
+                        "runtime_version": "rt1",
+                        "github_repo": "EjuneG/HoopCoach",
+                        "manifest_proxy_url": f"{base_url}/manifest.json",
+                    },
+                    base_dir=repo_dir,
+                )
+                self.assertTrue(res_same.ok)
+                self.assertFalse(res_same.has_update)
+                self.assertEqual(res_same.notice.get("tag"), "赛季快报")
+                self.assertIn("新剧本适配赶工中", res_same.notice.get("text", ""))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
