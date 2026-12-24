@@ -269,6 +269,152 @@ function formatRunTimeRange(d) {
   return (d && d.date_label) || "";
 }
 
+let _renderedRunIds = [];
+let _runItemElById = new Map();
+let _activeRunItemEl = null;
+let _runCacheGen = 0;
+const _runDetailInFlight = new Map();
+let _hoverPrefetchTimer = null;
+let _lastHoverRid = "";
+let _idlePrefetchTimer = null;
+let _idlePrefetchCbId = null;
+let _prefetchRunToken = 0;
+
+export function cancelRunsPrefetch() {
+  _prefetchRunToken += 1;
+  if (_hoverPrefetchTimer !== null) {
+    clearTimeout(_hoverPrefetchTimer);
+    _hoverPrefetchTimer = null;
+  }
+  _lastHoverRid = "";
+  if (_idlePrefetchTimer !== null) {
+    clearTimeout(_idlePrefetchTimer);
+    _idlePrefetchTimer = null;
+  }
+  if (_idlePrefetchCbId !== null && typeof window.cancelIdleCallback === "function") {
+    try {
+      window.cancelIdleCallback(_idlePrefetchCbId);
+    } catch (_) {}
+    _idlePrefetchCbId = null;
+  }
+}
+
+export function clearRunDetailCache() {
+  _runCacheGen += 1;
+  cancelRunsPrefetch();
+  state.runDetailCache = {};
+  _runDetailInFlight.clear();
+}
+
+function _updateCompareHeaderUI() {
+  const cLen = state.compareIds.length;
+  const hintEl = $("compare-hint");
+  if (hintEl) {
+    hintEl.textContent =
+      cLen === 0 ? "勾选 2 局可对比" :
+      cLen === 1 ? "已选 1 局，再勾 1 局" :
+      "正在对比 2 局";
+  }
+  const clearBtn = $("btn-clear-compare");
+  if (clearBtn) clearBtn.classList.toggle("hidden", cLen === 0);
+}
+
+export function syncRunsListSelectionState() {
+  const listEl = $("runs-list");
+  if (!listEl) return;
+  _updateCompareHeaderUI();
+  const nextActiveEl = (state.compareIds.length < 2 && state.selectedRunId)
+    ? (_runItemElById.get(state.selectedRunId) || null)
+    : null;
+  if (_activeRunItemEl && _activeRunItemEl !== nextActiveEl) {
+    _activeRunItemEl.classList.remove("active");
+  }
+  if (nextActiveEl) {
+    nextActiveEl.classList.add("active");
+  }
+  _activeRunItemEl = nextActiveEl;
+
+  const cmpSet = new Set(state.compareIds);
+  listEl.querySelectorAll(".cmp-chk:checked").forEach((chk) => {
+    if (!cmpSet.has(chk.dataset.rid)) {
+      chk.checked = false;
+    }
+  });
+  for (const rid of cmpSet) {
+    const item = _runItemElById.get(rid);
+    const chk = item ? item.querySelector(".cmp-chk") : null;
+    if (chk && !chk.checked) chk.checked = true;
+  }
+}
+
+function _ensureRunsListDelegation(listEl) {
+  if (!listEl || listEl.dataset.runsDelegated === "1") return;
+  listEl.dataset.runsDelegated = "1";
+
+  listEl.addEventListener("click", (e) => {
+    if (e.target && e.target.closest && e.target.closest(".cmp-chk")) return;
+    const item = e.target && e.target.closest ? e.target.closest(".run-item") : null;
+    if (!item || !item.dataset.rid) return;
+    const rid = item.dataset.rid;
+    if (state.compareIds.length >= 2) {
+      state.compareIds = [];
+    }
+    selectRun(rid);
+  });
+
+  listEl.addEventListener("change", (e) => {
+    const chk = e.target && e.target.closest ? e.target.closest(".cmp-chk") : null;
+    if (!chk || !chk.dataset.rid) return;
+    e.stopPropagation();
+    const rid = chk.dataset.rid;
+    if (chk.checked) {
+      if (state.compareIds.length >= 2) {
+        state.compareIds.shift();
+      }
+      if (!state.compareIds.includes(rid)) state.compareIds.push(rid);
+    } else {
+      state.compareIds = state.compareIds.filter((x) => x !== rid);
+    }
+    syncRunsListSelectionState();
+    if (state.compareIds.length === 2) {
+      renderRunCompare(state.compareIds[0], state.compareIds[1]);
+    } else if (state.selectedRunId) {
+      selectRun(state.selectedRunId);
+    }
+  });
+
+  listEl.addEventListener("pointerover", (e) => {
+    if (!state.online) return;
+    const item = e.target && e.target.closest ? e.target.closest(".run-item") : null;
+    const rid = item && item.dataset ? item.dataset.rid : "";
+    if (!rid || rid === _lastHoverRid) return;
+    _lastHoverRid = rid;
+    if (state.runDetailCache[rid] || _runDetailInFlight.has(rid)) return;
+    if (_hoverPrefetchTimer !== null) clearTimeout(_hoverPrefetchTimer);
+    _hoverPrefetchTimer = setTimeout(() => {
+      _hoverPrefetchTimer = null;
+      if (_lastHoverRid === rid) {
+        prefetchRunDetail(rid);
+      }
+    }, 40);
+  });
+
+  listEl.addEventListener("pointerleave", () => {
+    _lastHoverRid = "";
+    if (_hoverPrefetchTimer !== null) {
+      clearTimeout(_hoverPrefetchTimer);
+      _hoverPrefetchTimer = null;
+    }
+  });
+
+  listEl.addEventListener("focusin", (e) => {
+    if (!state.online) return;
+    const item = e.target && e.target.closest ? e.target.closest(".run-item") : null;
+    const rid = item && item.dataset ? item.dataset.rid : "";
+    if (rid) prefetchRunDetail(rid);
+  });
+}
+
 export function renderRunsList() {
   const ov = state.overview;
   if (!ov) return;
@@ -299,15 +445,14 @@ export function renderRunsList() {
     list.sort((a, b) => b.seq_no - a.seq_no);
   }
 
-  // 更新对比状态栏
-  const cLen = state.compareIds.length;
-  $("compare-hint").textContent =
-    cLen === 0 ? "勾选 2 局可对比" :
-    cLen === 1 ? "已选 1 局，再勾 1 局" :
-    "正在对比 2 局";
-  $("btn-clear-compare").classList.toggle("hidden", cLen === 0);
+  _renderedRunIds = list.map((r) => r.run_id);
+  _updateCompareHeaderUI();
 
-  $("runs-list").innerHTML = list.length ? list.map((r) => {
+  const listEl = $("runs-list");
+  if (!listEl) return;
+  _ensureRunsListDelegation(listEl);
+
+  listEl.innerHTML = list.length ? list.map((r) => {
     const isActive = state.compareIds.length < 2 && state.selectedRunId === r.run_id;
     const isChecked = state.compareIds.includes(r.run_id);
     const isRecord = rec.posBestIds.has(r.run_id) || rec.charBestIds.has(r.run_id);
@@ -343,48 +488,102 @@ export function renderRunsList() {
     `;
   }).join("") : '<div class="empty-state">无匹配对局</div>';
 
-  $("runs-list").querySelectorAll(".run-item").forEach((el) => {
-    el.addEventListener("click", (e) => {
-      if (e.target.classList.contains("cmp-chk")) return;
-      const rid = el.dataset.rid;
-      if (state.compareIds.length >= 2) {
-        state.compareIds = [];
-      }
-      selectRun(rid);
-    });
-  });
-
-  $("runs-list").querySelectorAll(".cmp-chk").forEach((chk) => {
-    chk.addEventListener("change", (e) => {
-      e.stopPropagation();
-      const rid = chk.dataset.rid;
-      if (chk.checked) {
-        if (state.compareIds.length >= 2) {
-          state.compareIds.shift();
-        }
-        if (!state.compareIds.includes(rid)) state.compareIds.push(rid);
-      } else {
-        state.compareIds = state.compareIds.filter((x) => x !== rid);
-      }
-      renderRunsList();
-      if (state.compareIds.length === 2) {
-        renderRunCompare(state.compareIds[0], state.compareIds[1]);
-      } else if (state.selectedRunId) {
-        selectRun(state.selectedRunId);
-      }
-    });
-  });
+  _runItemElById = new Map();
+  _activeRunItemEl = null;
+  for (const child of listEl.children) {
+    const rid = child.dataset ? child.dataset.rid : "";
+    if (!rid) continue;
+    _runItemElById.set(rid, child);
+    if (child.classList.contains("active")) {
+      _activeRunItemEl = child;
+    }
+  }
 }
 
 export async function fetchRunDetail(runId) {
+  if (!runId) return null;
   if (state.runDetailCache[runId]) return state.runDetailCache[runId];
   if (state.online) {
-    const data = await apiGet("/api/run/" + encodeURIComponent(runId));
-    state.runDetailCache[runId] = data;
-    return data;
+    const inflight = _runDetailInFlight.get(runId);
+    if (inflight) return inflight;
+    const gen = _runCacheGen;
+    const req = apiGet("/api/run/" + encodeURIComponent(runId))
+      .then((data) => {
+        if (gen === _runCacheGen && data) {
+          state.runDetailCache[runId] = data;
+        }
+        return data;
+      })
+      .finally(() => {
+        if (_runDetailInFlight.get(runId) === req) {
+          _runDetailInFlight.delete(runId);
+        }
+      });
+    _runDetailInFlight.set(runId, req);
+    return req;
   }
   const fallback = (state.overview.runs || []).find((r) => r.run_id === runId);
   return fallback ? Object.assign({ has_archive: false }, fallback) : null;
+}
+
+export function prefetchRunDetail(runId) {
+  if (!state.online || !runId) return;
+  if (state.runDetailCache[runId] || _runDetailInFlight.has(runId)) return;
+  fetchRunDetail(runId).catch(() => null);
+}
+
+export function scheduleRunsPrefetch(anchorRunId = null, maxCount = 6) {
+  if (!state.online || state.view !== "runs") return;
+  const ids = _renderedRunIds.length
+    ? _renderedRunIds
+    : ((state.overview && state.overview.runs) || []).slice().reverse().map((r) => r.run_id);
+  if (!ids.length) return;
+
+  const anchor = anchorRunId || state.selectedRunId || ids[0];
+  const anchorIdx = ids.indexOf(anchor);
+  const candidates = [];
+  if (anchorIdx >= 0) {
+    const offsets = [1, 2, -1, 3, 4, -2, 5, 6];
+    for (const off of offsets) {
+      const idx = anchorIdx + off;
+      if (idx >= 0 && idx < ids.length) candidates.push(ids[idx]);
+    }
+  } else {
+    for (let i = 0; i < Math.min(maxCount, ids.length); i++) {
+      candidates.push(ids[i]);
+    }
+  }
+  const queue = candidates
+    .filter((rid) => rid && !state.runDetailCache[rid] && !_runDetailInFlight.has(rid))
+    .slice(0, maxCount);
+  if (!queue.length) return;
+
+  cancelRunsPrefetch();
+  const token = _prefetchRunToken;
+  const startBatch = async () => {
+    _idlePrefetchCbId = null;
+    if (token !== _prefetchRunToken || !state.online || state.view !== "runs") return;
+    for (let i = 0; i < queue.length; i += 2) {
+      if (token !== _prefetchRunToken || !state.online || state.view !== "runs") return;
+      const chunk = queue.slice(i, i + 2).filter((rid) => !state.runDetailCache[rid] && !_runDetailInFlight.has(rid));
+      if (chunk.length) {
+        await Promise.all(chunk.map((rid) => fetchRunDetail(rid).catch(() => null)));
+      }
+      if (i + 2 < queue.length) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    }
+  };
+
+  _idlePrefetchTimer = setTimeout(() => {
+    _idlePrefetchTimer = null;
+    if (token !== _prefetchRunToken || !state.online || state.view !== "runs") return;
+    if (typeof window.requestIdleCallback === "function") {
+      _idlePrefetchCbId = window.requestIdleCallback(() => { startBatch(); }, { timeout: 1200 });
+    } else {
+      startBatch();
+    }
+  }, 60);
 }
 
 let _selectRunReqSeq = 0;
@@ -392,28 +591,49 @@ let _selectRunReqSeq = 0;
 export async function selectRun(runId) {
   const reqSeq = ++_selectRunReqSeq;
   state.selectedRunId = runId;
-  renderRunsList();
+  if (_runItemElById.size > 0) {
+    syncRunsListSelectionState();
+  } else {
+    renderRunsList();
+  }
   const area = $("runs-detail-area");
+  const hadContent = hasSubstantialContent(area);
   const cached = state.runDetailCache[runId];
   if (cached) {
-    renderSingleRunDetail(cached);
+    renderSingleRunDetail(cached, { animate: !hadContent });
+    scheduleRunsPrefetch(runId);
     return;
   }
-  if (hasSubstantialContent(area)) {
-    setSoftLoading(area, true);
+  let softLoadTimer = null;
+  if (hadContent) {
+    softLoadTimer = setTimeout(() => {
+      softLoadTimer = null;
+      if (reqSeq === _selectRunReqSeq && hasSubstantialContent(area)) {
+        setSoftLoading(area, true);
+      }
+    }, 120);
   } else {
     area.innerHTML = '<div class="panel empty-state">正在读取单局复盘数据…</div>';
   }
   try {
     const d = await fetchRunDetail(runId);
+    if (softLoadTimer !== null) {
+      clearTimeout(softLoadTimer);
+      softLoadTimer = null;
+    }
     if (reqSeq !== _selectRunReqSeq) return;
     setSoftLoading(area, false);
     if (!d) {
       area.innerHTML = '<div class="panel empty-state">未找到该局记录</div>';
       return;
     }
-    renderSingleRunDetail(d);
+    renderSingleRunDetail(d, { animate: !hadContent });
+    scheduleRunsPrefetch(runId);
   } catch (err) {
+    if (softLoadTimer !== null) {
+      clearTimeout(softLoadTimer);
+      softLoadTimer = null;
+    }
     if (reqSeq !== _selectRunReqSeq) return;
     setSoftLoading(area, false);
     area.innerHTML = `<div class="panel empty-state">读取失败：${esc(err.message)}</div>`;
@@ -444,7 +664,7 @@ function renderBlizzardTempCellHtml(temp, isWitchBurst) {
   return `<span class="tl-temp ${tier.cls} num" title="${esc(tip)}">${val}°C${tierBadge}</span>${lanternMark}`;
 }
 
-export function renderSingleRunDetail(d) {
+export function renderSingleRunDetail(d, { animate = false } = {}) {
   const area = $("runs-detail-area");
   const isBlizz = isBlizzardRun(d);
   const chId = getRunChapterId(d);
@@ -1316,20 +1536,30 @@ export function renderSingleRunDetail(d) {
     });
   }
   setSoftLoading(area, false);
-  triggerTempClass(area, "hc-swap-in", 210);
+  if (animate) {
+    triggerTempClass(area, "hc-swap-in", 210);
+  }
 }
 
 export async function renderRunCompare(idA, idB) {
   const area = $("runs-detail-area");
   const bothCached = Boolean(state.runDetailCache[idA] && state.runDetailCache[idB]);
+  let cmpLoadTimer = null;
   if (!bothCached) {
     if (hasSubstantialContent(area)) {
-      setSoftLoading(area, true);
+      cmpLoadTimer = setTimeout(() => {
+        cmpLoadTimer = null;
+        if (hasSubstantialContent(area)) setSoftLoading(area, true);
+      }, 120);
     } else {
       area.innerHTML = '<div class="panel empty-state">正在加载双局对比…</div>';
     }
   }
   const [a, b] = await Promise.all([fetchRunDetail(idA), fetchRunDetail(idB)]);
+  if (cmpLoadTimer !== null) {
+    clearTimeout(cmpLoadTimer);
+    cmpLoadTimer = null;
+  }
   setSoftLoading(area, false);
   if (!a || !b) {
     area.innerHTML = '<div class="panel empty-state">无法加载对比数据</div>';
@@ -1519,7 +1749,7 @@ export async function renderRunCompare(idA, idB) {
 
     $("btn-exit-cmp").addEventListener("click", () => {
       state.compareIds = [];
-      renderRunsList();
+      syncRunsListSelectionState();
       selectRun(b.run_id);
     });
   }, { animateHeight: false, fade: true });

@@ -29,7 +29,15 @@ import {
   startRosterPollTimer,
   refreshRosterSummarySilently,
 } from "./view_overview.js";
-import { renderRunsList, selectRun, renderRunCompare } from "./view_runs.js";
+import {
+  renderRunsList,
+  selectRun,
+  renderRunCompare,
+  clearRunDetailCache,
+  cancelRunsPrefetch,
+  scheduleRunsPrefetch,
+  syncRunsListSelectionState,
+} from "./view_runs.js";
 import {
   initBoxControls,
   loadPlanner,
@@ -100,9 +108,15 @@ function switchView(viewName) {
       refreshDailyProgressSilently();
     }
   }
-  if (viewName === "runs" && !state.selectedRunId && state.overview && state.overview.runs.length) {
-    const latest = state.overview.runs[state.overview.runs.length - 1];
-    selectRun(latest.run_id);
+  if (viewName === "runs") {
+    if (!state.selectedRunId && state.overview && state.overview.runs.length) {
+      const latest = state.overview.runs[state.overview.runs.length - 1];
+      selectRun(latest.run_id);
+    } else if (state.selectedRunId) {
+      scheduleRunsPrefetch(state.selectedRunId);
+    }
+  } else {
+    cancelRunsPrefetch();
   }
   if (viewName === "box") {
     ensurePlannerReady(false);
@@ -559,7 +573,7 @@ function bindEvents() {
       if (state.online || state.refreshing || reconnectBusy) return;
       reconnectBusy = true;
       try {
-        state.runDetailCache = {};
+        clearRunDetailCache();
         await loadCoreData();
         if (state.online) {
           if (state.liveDrawerOpen) startLiveLoop();
@@ -645,7 +659,7 @@ function bindEvents() {
           }
         } catch (_) {}
       }
-      state.runDetailCache = {};
+      clearRunDetailCache();
       if (state.view !== "box") {
         state.plannerData = null;
       }
@@ -734,7 +748,7 @@ function bindEvents() {
   }
   $("btn-clear-compare").addEventListener("click", () => {
     state.compareIds = [];
-    renderRunsList();
+    syncRunsListSelectionState();
     if (state.selectedRunId) selectRun(state.selectedRunId);
   });
 
@@ -1113,7 +1127,9 @@ async function handleAutoSyncMeta(rawMeta) {
       const wasViewingLatest = !state.selectedRunId || state.selectedRunId === prevLatestId;
       const prevBoxFp = state.box ? computeBoxPoolFingerprint(state.box) : "";
 
-      state.runDetailCache = {};
+      if (runsChanged) {
+        clearRunDetailCache();
+      }
       if (state.view !== "box") {
         state.plannerData = null;
       }
@@ -1133,14 +1149,16 @@ async function handleAutoSyncMeta(rawMeta) {
       }
       syncCelebrationState(state.overview, state.box);
       renderOverview();
-      renderRunsList();
+      if (runsChanged) {
+        renderRunsList();
+      }
       if (boxPoolChanged || runsChanged || state.view !== "box") {
         initBoxControls({
           forceReloadPlanner: boxPoolChanged,
           silentReload: true,
         });
       }
-      if (state.view === "runs") {
+      if (runsChanged && state.view === "runs") {
         const allRuns = (state.overview && state.overview.runs) || [];
         if (state.compareIds.length === 2) {
           renderRunCompare(state.compareIds[0], state.compareIds[1]);

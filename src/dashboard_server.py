@@ -31,6 +31,7 @@ import time
 import urllib.parse
 import webbrowser
 import zipfile
+from collections import OrderedDict
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Optional
@@ -433,9 +434,15 @@ class DashboardEngine:
                     self.name_to_char_id[str(alias).strip()] = cid
 
         self._runs_cache: list[dict] = []
+        self._runs_by_id: dict[str, dict] = {}
         self._runs_mtime: float = -1.0
+        self._runs_fp: Optional[tuple[str, int, int]] = None
         self._archive_index: dict[str, str] = {}
+        self._archive_file_sigs: dict[str, tuple[int, int, str]] = {}
         self._archive_dir_mtime: float = -1.0
+        self._run_detail_lock = threading.Lock()
+        self._run_detail_cache: OrderedDict[str, tuple[tuple, bytes]] = OrderedDict()
+        self._run_detail_cache_max: int = 64
         self._compat_lock = threading.Lock()
         self._compat_cache_gen: int = 0
         self._compat_cache_key: Optional[tuple] = None
@@ -525,8 +532,9 @@ class DashboardEngine:
 
     def _get_runs_enriched(self) -> list[dict]:
         mt = _file_mtime(DETAILED_RUNS_FILE)
+        fp = _file_fingerprint(DETAILED_RUNS_FILE)
         with self._lock:
-            if mt == self._runs_mtime and self._runs_cache:
+            if mt == self._runs_mtime and fp == self._runs_fp and self._runs_cache:
                 return self._runs_cache
 
             raw = _safe_read_json(DETAILED_RUNS_FILE, [])
@@ -639,7 +647,9 @@ class DashboardEngine:
             for i, item in enumerate(enriched, start=1):
                 item["seq_no"] = i
             self._runs_cache = enriched
+            self._runs_by_id = {item["run_id"]: item for item in enriched}
             self._runs_mtime = mt
+            self._runs_fp = fp
             return enriched
 
     def _get_archive_index(self) -> dict[str, str]:
@@ -648,31 +658,90 @@ class DashboardEngine:
             if mt == self._archive_dir_mtime and self._archive_index:
                 return self._archive_index
             idx: dict[str, str] = {}
+            seen_paths: set[str] = set()
             if os.path.isdir(ARCHIVE_DIR):
-                for fp in glob.glob(os.path.join(ARCHIVE_DIR, "*.json")):
-                    base = os.path.splitext(os.path.basename(fp))[0]
-                    idx[base] = fp
-                    try:
-                        with open(fp, encoding="utf-8") as f:
-                            head_txt = f.read(512)
-                        m = re.search(r'"run_id"\s*:\s*"([^"]+)"', head_txt)
-                        if m:
-                            idx[m.group(1)] = fp
-                    except Exception:
-                        pass
+                try:
+                    with os.scandir(ARCHIVE_DIR) as it:
+                        for entry in it:
+                            if not entry.name.endswith(".json") or not entry.is_file():
+                                continue
+                            fp = entry.path
+                            seen_paths.add(fp)
+                            base = os.path.splitext(entry.name)[0]
+                            idx[base] = fp
+                            try:
+                                st = entry.stat()
+                                sig_key = (int(st.st_mtime_ns), int(st.st_size))
+                            except OSError:
+                                continue
+                            cached_sig = self._archive_file_sigs.get(fp)
+                            if cached_sig and cached_sig[0] == sig_key[0] and cached_sig[1] == sig_key[1]:
+                                parsed_rid = cached_sig[2]
+                            else:
+                                parsed_rid = ""
+                                try:
+                                    with open(fp, encoding="utf-8") as f:
+                                        head_txt = f.read(512)
+                                    m = re.search(r'"run_id"\s*:\s*"([^"]+)"', head_txt)
+                                    if m:
+                                        parsed_rid = m.group(1)
+                                except Exception:
+                                    pass
+                                self._archive_file_sigs[fp] = (sig_key[0], sig_key[1], parsed_rid)
+                            if parsed_rid:
+                                idx[parsed_rid] = fp
+                except OSError:
+                    pass
+            # 清理已被删除的旧归档缓存项
+            for old_fp in list(self._archive_file_sigs.keys()):
+                if old_fp not in seen_paths:
+                    self._archive_file_sigs.pop(old_fp, None)
             self._archive_index = idx
             self._archive_dir_mtime = mt
             return idx
 
+    def _resolve_archive_path(self, run_id: str, summary: Optional[dict]) -> Optional[str]:
+        """优先 O(1) 直达 archive/<run_id>.json，仅当旧命名不匹配时回退增量目录索引。"""
+        if run_id and "/" not in run_id and "\\" not in run_id and ".." not in run_id:
+            direct_fp = os.path.join(ARCHIVE_DIR, f"{run_id}.json")
+            if os.path.isfile(direct_fp):
+                return direct_fp
+        idx = self._get_archive_index()
+        fp = idx.get(run_id)
+        if not fp and summary:
+            # 兼容跨日志命名
+            for k, path in idx.items():
+                if run_id in k or (summary.get("log") and summary["log"].replace("___log.txt", "") in k):
+                    fp = path
+                    break
+        return fp
+
     def invalidate_caches(self) -> None:
         with self._lock:
             self._runs_mtime = -1.0
+            self._runs_fp = None
+            self._runs_by_id = {}
             self._archive_dir_mtime = -1.0
+            self._archive_file_sigs.clear()
             self._compat_cache_gen += 1
             self.equip_db, _, _ = equipment_advisor.load_equip_data(force_reload=True)
         with self._compat_lock:
             self._compat_cache_key = None
             self._compat_json_bytes = None
+        with self._run_detail_lock:
+            self._run_detail_cache.clear()
+
+    @staticmethod
+    def _pool_business_digest(path: str) -> str:
+        """计算本地池文件的业务内容摘要（忽略仅随日志追加变动的 scanned_logs）。"""
+        raw = _safe_read_json(path, None)
+        if not isinstance(raw, dict):
+            return ""
+        trimmed = {k: v for k, v in raw.items() if k != "scanned_logs"}
+        try:
+            return json.dumps(trimmed, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        except Exception:
+            return ""
 
     def sync_local_pools(
         self,
@@ -682,7 +751,15 @@ class DashboardEngine:
     ) -> dict[str, Any]:
         """从本地游戏存档 (ob_*) 与近期日志增量同步已有角色、笔记池与器材池。"""
         with self._pool_sync_lock:
-            res: dict[str, Any] = {"ok": False, "owned_actors": 0, "own_notes": 0, "owned_equips": 0}
+            before_note_dig = self._pool_business_digest(NOTE_POOL_FILE)
+            before_equip_dig = self._pool_business_digest(EQUIP_POOL_FILE)
+            res: dict[str, Any] = {
+                "ok": False,
+                "owned_actors": 0,
+                "own_notes": 0,
+                "owned_equips": 0,
+                "changed": False,
+            }
             try:
                 note_pool = note_advisor.sync_note_and_actor_pool(
                     self.chars,
@@ -707,7 +784,16 @@ class DashboardEngine:
             except Exception as e:
                 res["equip_error"] = str(e)
 
-            self.invalidate_caches()
+            after_note_dig = self._pool_business_digest(NOTE_POOL_FILE)
+            after_equip_dig = self._pool_business_digest(EQUIP_POOL_FILE)
+            pools_changed = bool(
+                force_rescan
+                or before_note_dig != after_note_dig
+                or before_equip_dig != after_equip_dig
+            )
+            res["changed"] = pools_changed
+            if pools_changed:
+                self.invalidate_caches()
             return res
 
     def _resolve_active_game_dirs(
@@ -831,22 +917,30 @@ class DashboardEngine:
                 sync_info = self.sync_local_pools(docs_dir=active_docs, log_dir=active_logs)
                 new_mtime = _file_mtime(DETAILED_RUNS_FILE)
                 runs_changed = bool(new_runs > 0 or (new_mtime > 0 and new_mtime != prev_mtime))
+                pools_changed = bool(sync_info.get("changed", False))
                 if not runs_scanned:
                     runs_total = len(self._get_runs_enriched())
 
-                if runs_changed or sync_info.get("ok"):
-                    label = f"自动同步 +{new_runs} 局育成" if new_runs > 0 else "已自动同步育成记录"
+                snapshot_missing = not os.path.isfile(os.path.join(DASHBOARD_DATA_DIR, "snapshot.js"))
+                if runs_changed or pools_changed:
+                    if new_runs > 0:
+                        label = f"自动同步 +{new_runs} 局育成"
+                    elif runs_changed:
+                        label = "已自动同步育成记录"
+                    else:
+                        label = "已自动同步笔记/器材池"
                     self._record_sync_revision(
                         runs=runs_changed,
-                        pools=bool(sync_info.get("ok")),
+                        pools=pools_changed,
                         event={
-                            "kind": "edu",
+                            "kind": "edu" if runs_changed else "pools",
                             "label": label,
                             "ts": time.strftime("%H:%M:%S"),
                             "new_runs": new_runs,
                             "new_battles": 0,
                         },
                     )
+                if runs_changed or pools_changed or snapshot_missing:
                     if async_snapshot:
                         self._export_snapshot_async()
                     else:
@@ -3187,18 +3281,7 @@ class DashboardEngine:
         except Exception as exc:
             return {"ok": False, "error": f"保存每日进度调整失败: {exc}"}
 
-    def get_run_detail(self, run_id: str) -> Optional[dict]:
-        runs = self._get_runs_enriched()
-        summary = next((r for r in runs if r["run_id"] == run_id), None)
-        idx = self._get_archive_index()
-        fp = idx.get(run_id)
-        if not fp and summary:
-            # 兼容跨日志命名
-            for k, path in idx.items():
-                if run_id in k or (summary.get("log") and summary["log"].replace("___log.txt", "") in k):
-                    fp = path
-                    break
-
+    def _build_run_detail_from_parts(self, run_id: str, summary: Optional[dict], fp: Optional[str]) -> Optional[dict]:
         detail = _safe_read_json(fp, None) if fp else None
         if not detail and not summary:
             return None
@@ -3310,6 +3393,44 @@ class DashboardEngine:
             }
         merged["equip_max_named"] = eq_names
         return merged
+
+    def get_run_detail_json_bytes(self, run_id: str) -> Optional[bytes]:
+        """O(1) 直达单局归档并带文件指纹 LRU 缓存，命中时 <0.1ms 零反序列化直出 HTTP JSON 字节。"""
+        self._get_runs_enriched()
+        with self._lock:
+            summary = self._runs_by_id.get(run_id)
+            cache_gen = self._compat_cache_gen
+        fp = self._resolve_archive_path(run_id, summary)
+        if not fp and not summary:
+            return None
+
+        cache_key = (
+            _file_fingerprint(fp) if fp else ("", -1, -1),
+            _file_fingerprint(DETAILED_RUNS_FILE),
+            cache_gen,
+        )
+        with self._run_detail_lock:
+            hit = self._run_detail_cache.get(run_id)
+            if hit is not None and hit[0] == cache_key:
+                self._run_detail_cache.move_to_end(run_id)
+                return hit[1]
+
+        merged = self._build_run_detail_from_parts(run_id, summary, fp)
+        if merged is None:
+            return None
+        body = json.dumps(merged, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        with self._run_detail_lock:
+            self._run_detail_cache[run_id] = (cache_key, body)
+            self._run_detail_cache.move_to_end(run_id)
+            while len(self._run_detail_cache) > self._run_detail_cache_max:
+                self._run_detail_cache.popitem(last=False)
+        return body
+
+    def get_run_detail(self, run_id: str) -> Optional[dict]:
+        raw = self.get_run_detail_json_bytes(run_id)
+        if raw is None:
+            return None
+        return json.loads(raw.decode("utf-8"))
 
     def get_box(self) -> dict:
         note_pool = _safe_read_json(NOTE_POOL_FILE, {})
@@ -5220,11 +5341,11 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
                     return
                 if path.startswith("/api/run/"):
                     run_id = urllib.parse.unquote(path[len("/api/run/"):]).strip("/")
-                    detail = engine.get_run_detail(run_id)
-                    if detail is None:
+                    detail_bytes = engine.get_run_detail_json_bytes(run_id)
+                    if detail_bytes is None:
                         self._send_json({"error": f"未找到对局 {run_id}"}, HTTPStatus.NOT_FOUND)
                     else:
-                        self._send_json(detail)
+                        self._send_json_bytes(detail_bytes)
                     return
                 if path == "/api/planner":
                     cid_str = (qs.get("char_id") or [""])[0]

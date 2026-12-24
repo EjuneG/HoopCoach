@@ -8,6 +8,7 @@ LQSNCoach — 历史战绩增量归档与 v0.7.0 自学习诊断引擎 (Incremen
 
 import argparse
 import glob
+import hashlib
 import json
 import os
 import re
@@ -1335,6 +1336,8 @@ MANIFEST_SCHEMA_VERSION = 11
 _SUMMARY_STRIP_DETAIL_KEYS = (
     "weekday_timeline",
     "weekend_timeline",
+    "slot_machine_results",
+    "note_superpower_events",
     "top_suboptimal_turns",
     "story_choices",
     "building_upgrade_events",
@@ -1479,6 +1482,70 @@ def _resolve_active_log_dir(log_dir: str | None = None) -> str:
     return str(LOG_DIR or "").strip()
 
 
+_TAIL_SETTLEMENT_MARKERS = (
+    b"new_rank",
+    b"sc_education_result",
+    b"cs_end_education",
+)
+
+
+def _log_boundary_hashes(log_path: str, end_offset: int) -> tuple[str, str]:
+    """O(1) 读取日志前缀与指定偏移末尾各 256 字节摘要，用于严格校验纯尾部追加。"""
+    n = max(0, int(end_offset))
+    if n <= 0:
+        return ("", "")
+    with open(log_path, "rb") as f:
+        head_bytes = f.read(min(256, n))
+        tail_start = max(0, n - 256)
+        if tail_start == 0:
+            tail_bytes = head_bytes
+        else:
+            f.seek(tail_start)
+            tail_bytes = f.read(n - tail_start)
+    return (
+        hashlib.sha1(head_bytes).hexdigest()[:16],
+        hashlib.sha1(tail_bytes).hexdigest()[:16],
+    )
+
+
+def _append_slice_has_edu_settlement(log_path: str, old_size: int, new_size: int) -> bool:
+    """流式扫描活跃日志尾部新增字节，探测是否存在任何育成结算信号（兼容半行截断）。"""
+    old_n = max(0, int(old_size))
+    new_n = max(0, int(new_size))
+    if new_n <= old_n:
+        return False
+    chunk_size = 256 * 1024
+    overlap = b""
+    with open(log_path, "rb") as f:
+        start = old_n
+        if old_n > 0:
+            # 仅当上次扫描落在半行中间（未以换行结束）时回退至上一行首（最多 64 字节）防关键字腰斩
+            probe_start = max(0, old_n - 64)
+            f.seek(probe_start)
+            tail_probe = f.read(old_n - probe_start)
+            if tail_probe and not tail_probe.endswith((b"\n", b"\r")):
+                nl = max(tail_probe.rfind(b"\n"), tail_probe.rfind(b"\r"))
+                start = probe_start + (nl + 1 if nl != -1 else 0)
+        remaining = new_n - start
+        f.seek(start)
+        while remaining > 0:
+            raw = f.read(min(chunk_size, remaining))
+            if not raw:
+                break
+            remaining -= len(raw)
+            buf = overlap + raw
+            for mk in _TAIL_SETTLEMENT_MARKERS:
+                if mk in buf:
+                    return True
+            overlap = buf[-64:] if len(buf) > 64 else buf
+    return False
+
+
+def _compute_seg_sig(seg_text: str) -> str:
+    """计算单局精简日志段的稳定内容指纹，用于活跃大日志中已完赛老局零重算复用。"""
+    return f"{len(seg_text)}:{hashlib.sha1(seg_text.encode('utf-8', errors='ignore')).hexdigest()[:16]}"
+
+
 def extract_all_runs(
     strategy_name: str = "training_flow",
     force_rebuild: bool = False,
@@ -1510,6 +1577,14 @@ def _extract_all_runs_locked(
     os.makedirs(ARCHIVE_DIR, exist_ok=True)
     manifest = _load_manifest()
     prev_runs_order = list(manifest.get("runs_order") or [])
+    prev_schema_matched = (manifest.get("schema_version") == MANIFEST_SCHEMA_VERSION) and not force_rebuild
+    prev_log_meta = dict(manifest.get("log_meta") or {}) if prev_schema_matched else {}
+    prev_runs_meta_by_id: dict[str, dict] = {}
+    if prev_schema_matched:
+        for rm in manifest.get("runs_meta") or []:
+            if isinstance(rm, dict) and rm.get("run_id"):
+                prev_runs_meta_by_id[str(rm["run_id"])] = rm
+
     if manifest.get("schema_version") != MANIFEST_SCHEMA_VERSION:
         # 协议解析/归档规则升级：清空 log_meta 强制重算当前现存日志，
         # 同时保留原有 runs_meta 并由下文兜底召回原始日志已被清理的历史归档，不丢失老战绩
@@ -1525,18 +1600,37 @@ def _extract_all_runs_locked(
         glob.glob(os.path.join(active_log_dir, "*.txt")),
         key=lambda p: (os.path.getmtime(p), os.path.basename(p)),
     )
+    log_path_by_name: dict[str, str] = {}
     cur_log_meta = {}
     changed_logs = set()
     for lp in logs:
         bn = os.path.basename(lp)
+        log_path_by_name[bn] = lp
         st = os.stat(lp)
-        meta = {"mtime": round(st.st_mtime, 2), "size": st.st_size}
-        cur_log_meta[bn] = meta
+        meta: dict = {"mtime": round(st.st_mtime, 2), "size": st.st_size}
         old_m = manifest.get("log_meta", {}).get(bn)
         if not old_m or old_m.get("mtime") != meta["mtime"] or old_m.get("size") != meta["size"]:
             changed_logs.add(bn)
+            try:
+                h_sha, t_sha = _log_boundary_hashes(lp, st.st_size)
+                meta["head_sha1"] = h_sha
+                meta["tail_sha1"] = t_sha
+            except OSError:
+                pass
+        else:
+            if old_m.get("head_sha1") and old_m.get("tail_sha1"):
+                meta["head_sha1"] = old_m["head_sha1"]
+                meta["tail_sha1"] = old_m["tail_sha1"]
+            else:
+                try:
+                    h_sha, t_sha = _log_boundary_hashes(lp, st.st_size)
+                    meta["head_sha1"] = h_sha
+                    meta["tail_sha1"] = t_sha
+                except OSError:
+                    pass
+        cur_log_meta[bn] = meta
 
-    # 快速通道：无任何日志变更时直接返回 detailed_runs.json
+    # 快速通道 1：无任何日志变更时直接返回 detailed_runs.json
     if not changed_logs and not force_rebuild and os.path.exists(OUT_PATH) and manifest.get("runs_order"):
         try:
             with open(OUT_PATH, "r", encoding="utf-8") as f:
@@ -1545,6 +1639,51 @@ def _extract_all_runs_locked(
                 return sorted(cached_runs, key=lambda r: r.get("seq_no", 0))
         except Exception:
             pass
+
+    # 快速通道 2：活跃日志纯尾部追加且新增字节不含任何育成结算信号 -> O(delta) 秒返，零重写 detailed_runs/archive
+    if (
+        changed_logs
+        and not force_rebuild
+        and prev_schema_matched
+        and os.path.exists(OUT_PATH)
+        and manifest.get("runs_order")
+        and set(cur_log_meta.keys()) == set(prev_log_meta.keys())
+    ):
+        pure_non_settling_append = True
+        for bn in changed_logs:
+            old_m = prev_log_meta.get(bn)
+            new_m = cur_log_meta.get(bn)
+            lp = log_path_by_name.get(bn)
+            if not old_m or not new_m or not lp:
+                pure_non_settling_append = False
+                break
+            old_sz = int(old_m.get("size") or 0)
+            new_sz = int(new_m.get("size") or 0)
+            old_head = str(old_m.get("head_sha1") or "")
+            old_tail = str(old_m.get("tail_sha1") or "")
+            if old_sz <= 0 or new_sz <= old_sz or not old_head or not old_tail:
+                pure_non_settling_append = False
+                break
+            try:
+                if _log_boundary_hashes(lp, old_sz) != (old_head, old_tail):
+                    pure_non_settling_append = False
+                    break
+                if _append_slice_has_edu_settlement(lp, old_sz, new_sz):
+                    pure_non_settling_append = False
+                    break
+            except OSError:
+                pure_non_settling_append = False
+                break
+        if pure_non_settling_append:
+            try:
+                with open(OUT_PATH, "r", encoding="utf-8") as f:
+                    cached_runs = json.load(f)
+                if len(cached_runs) == len(manifest["runs_order"]):
+                    manifest["log_meta"] = cur_log_meta
+                    storage_io.atomic_write_json(MANIFEST_PATH, manifest, indent=2, ensure_ascii=False)
+                    return sorted(cached_runs, key=lambda r: r.get("seq_no", 0))
+            except Exception:
+                pass
 
     import live_coach as lc
     strategy = lc.load_strategy(strategy_name)
@@ -1631,10 +1770,24 @@ def _extract_all_runs_locked(
             return
         arch_file = os.path.join(ARCHIVE_DIR, f"{run_id}.json")
         involved_changed = (cur_item["log"] in changed_logs) or (cur_item["end_log"] in changed_logs)
-        if not force_rebuild and not involved_changed and os.path.exists(arch_file):
+        seg_text = "\n".join(cur_item["chunks"])
+        cur_item["chunks"] = []
+        seg_sig = _compute_seg_sig(seg_text)
+        prev_rm = prev_runs_meta_by_id.get(run_id) if prev_schema_matched else None
+        can_reuse_settled = bool(
+            prev_schema_matched
+            and cur_item["has_settled"]
+            and prev_rm
+            and prev_rm.get("seg_sig") == seg_sig
+            and prev_rm.get("log") == cur_item["log"]
+            and prev_rm.get("end_log") == cur_item["end_log"]
+        )
+        if not force_rebuild and (not involved_changed or can_reuse_settled) and os.path.exists(arch_file):
             try:
                 with open(arch_file, "r", encoding="utf-8") as af:
                     arch_data = json.load(af)
+                if not _is_plausible_archived_run(arch_data):
+                    raise ValueError("implausible archived run")
                 summ = {
                     k: v
                     for k, v in arch_data.items()
@@ -1643,14 +1796,17 @@ def _extract_all_runs_locked(
                 summ["seq_no"] = len(all_summaries) + 1
                 all_summaries.append(summ)
                 runs_order.append(run_id)
-                runs_meta.append({"run_id": run_id, "log": cur_item["log"], "end_log": cur_item["end_log"]})
+                runs_meta.append({
+                    "run_id": run_id,
+                    "log": cur_item["log"],
+                    "end_log": cur_item["end_log"],
+                    "seg_sig": seg_sig,
+                })
                 already_kept_ids.add(run_id)
                 return
             except Exception:
                 pass
 
-        seg_text = "\n".join(cur_item["chunks"])
-        cur_item["chunks"] = []
         seq_no = len(all_summaries) + 1
         res_built = build_single_run_archive(
             {
@@ -1672,7 +1828,12 @@ def _extract_all_runs_locked(
         storage_io.atomic_write_json(arch_file, detail, indent=2, ensure_ascii=False)
         all_summaries.append(summ)
         runs_order.append(run_id)
-        runs_meta.append({"run_id": run_id, "log": cur_item["log"], "end_log": cur_item["end_log"]})
+        runs_meta.append({
+            "run_id": run_id,
+            "log": cur_item["log"],
+            "end_log": cur_item["end_log"],
+            "seg_sig": seg_sig,
+        })
         already_kept_ids.add(run_id)
 
     for lp in logs:
@@ -1774,7 +1935,17 @@ def _extract_all_runs_locked(
         )
 
     sorted_by_rank = sorted(all_summaries, key=lambda r: r["final_rank"], reverse=True)
-    storage_io.atomic_write_json(OUT_PATH, sorted_by_rank, indent=2, ensure_ascii=False)
+    should_write_out = True
+    if os.path.exists(OUT_PATH):
+        try:
+            with open(OUT_PATH, "r", encoding="utf-8") as f:
+                existing_runs = json.load(f)
+            if existing_runs == sorted_by_rank:
+                should_write_out = False
+        except Exception:
+            pass
+    if should_write_out:
+        storage_io.atomic_write_json(OUT_PATH, sorted_by_rank, indent=2, ensure_ascii=False)
 
     manifest["schema_version"] = MANIFEST_SCHEMA_VERSION
     manifest["log_meta"] = cur_log_meta

@@ -1591,6 +1591,221 @@ class TestDashboardApiAndConcurrency(unittest.TestCase):
         self.assertEqual(detm["mode_label"], "雪原大师")
         self.assertEqual(detm["blizzard_total_count"], 1)
 
+    def test_run_detail_direct_path_lru_cache_and_invalidation(self):
+        """验证单局复盘 O(1) 直达路径绕开全目录扫盘、LRU 字节缓存命中、文件变更自动失效与旧命名回退。"""
+        runs_payload = [
+            {
+                "seq_no": 1,
+                "run_id": "12_24___21_00_00_r1",
+                "log": "12_24___21_00_00___log.txt",
+                "final_rank": 9600,
+                "lineup": "主力:克里斯",
+                "final_stats": {"101": 1500},
+                "prop_max": {"101": 1600},
+            },
+            {
+                "seq_no": 2,
+                "run_id": "legacy_run_alias",
+                "log": "11_01___10_00_00___log.txt",
+                "final_rank": 8800,
+                "lineup": "主力:克里斯",
+                "final_stats": {"101": 1400},
+                "prop_max": {"101": 1600},
+            },
+        ]
+        with open(self.detailed_runs_path, "w", encoding="utf-8") as f:
+            json.dump(runs_payload, f, ensure_ascii=False)
+
+        direct_fp = os.path.join(self.archive_dir, "12_24___21_00_00_r1.json")
+        with open(direct_fp, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "run_id": "12_24___21_00_00_r1",
+                    "final_stats": {"101": 1500},
+                    "prop_max": {"101": 1600},
+                    "story_choices": [{"ev_id": 1, "ev_name": "测试事件A", "chosen_branch": 1}],
+                },
+                f,
+                ensure_ascii=False,
+            )
+
+        legacy_fp = os.path.join(self.archive_dir, "old_custom_name.json")
+        with open(legacy_fp, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "run_id": "legacy_run_alias",
+                    "final_stats": {"101": 1400},
+                    "prop_max": {"101": 1600},
+                    "story_choices": [{"ev_id": 2, "ev_name": "旧归档事件", "chosen_branch": 2}],
+                },
+                f,
+                ensure_ascii=False,
+            )
+        self.engine.invalidate_caches()
+
+        # 1. 标准命名单局 O(1) 直达，严禁触发全目录 _get_archive_index 扫描
+        with mock.patch.object(
+            self.engine,
+            "_get_archive_index",
+            side_effect=AssertionError("standard <run_id>.json should bypass _get_archive_index"),
+        ):
+            st1, _, raw1 = _raw_http_request(self.port, "GET", "/api/run/12_24___21_00_00_r1")
+            self.assertEqual(st1, 200)
+            det1 = json.loads(raw1.decode("utf-8"))
+            self.assertTrue(det1["has_archive"])
+            self.assertEqual(det1["story_choices"][0]["ev_name"], "测试事件A")
+
+            # 2. 二次读取命中进程内字节缓存，零磁盘 JSON 反序列化
+            with mock.patch.object(
+                ds,
+                "_safe_read_json",
+                side_effect=AssertionError("cached run detail should not re-read json from disk"),
+            ):
+                st2, _, raw2 = _raw_http_request(self.port, "GET", "/api/run/12_24___21_00_00_r1")
+                self.assertEqual(st2, 200)
+                self.assertEqual(raw2, raw1)
+
+        # 3. 归档文件在磁盘上更新后，指纹自动失效并读到最新内容
+        with open(direct_fp, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "run_id": "12_24___21_00_00_r1",
+                    "final_stats": {"101": 1555},
+                    "prop_max": {"101": 1600},
+                    "story_choices": [
+                        {"ev_id": 1, "ev_name": "测试事件A", "chosen_branch": 1},
+                        {"ev_id": 3, "ev_name": "新事件B", "chosen_branch": 2},
+                    ],
+                },
+                f,
+                ensure_ascii=False,
+            )
+        st3, _, raw3 = _raw_http_request(self.port, "GET", "/api/run/12_24___21_00_00_r1")
+        self.assertEqual(st3, 200)
+        det3 = json.loads(raw3.decode("utf-8"))
+        self.assertEqual(det3["final_stats"]["101"], 1555)
+        self.assertEqual(len(det3["story_choices"]), 2)
+
+        # 4. 非标准旧命名归档仍可回退增量目录索引正常命中
+        st4, _, raw4 = _raw_http_request(self.port, "GET", "/api/run/legacy_run_alias")
+        self.assertEqual(st4, 200)
+        det4 = json.loads(raw4.decode("utf-8"))
+        self.assertTrue(det4["has_archive"])
+        self.assertEqual(det4["story_choices"][0]["ev_name"], "旧归档事件")
+
+    def test_sync_runs_incremental_no_noop_rev_bump_and_cache_preservation(self):
+        """验证活跃日志仅追加导致 scanned_logs 变更（零实质业务改动）时，不空刷 pools_rev、不清空复盘与相性缓存。"""
+        runs_payload = [
+            {
+                "seq_no": 1,
+                "run_id": "12_24___22_00_00_r1",
+                "log": "12_24___22_00_00___log.txt",
+                "final_rank": 9200,
+                "lineup": "主力:克里斯",
+                "final_stats": {"101": 1400},
+                "prop_max": {"101": 1600},
+            }
+        ]
+        equip_pool_path = os.path.join(self.data_dir, "equip_pool.json")
+        with open(self.detailed_runs_path, "w", encoding="utf-8") as f:
+            json.dump(runs_payload, f, ensure_ascii=False)
+        with open(os.path.join(self.archive_dir, "12_24___22_00_00_r1.json"), "w", encoding="utf-8") as f:
+            json.dump({"run_id": "12_24___22_00_00_r1", "final_stats": {"101": 1400}}, f, ensure_ascii=False)
+
+        note_pool_base = {
+            "owned_actors": [1002],
+            "own_notes": {},
+            "borrowed_notes": {},
+            "scanned_logs": {"active.txt": {"mtime": 1.0, "size": 100}},
+        }
+        equip_pool_base = {
+            "schema_version": 2,
+            "owned_cards": {},
+            "borrowed_cards": {},
+            "scanned_logs": {"active.txt": {"mtime": 1.0, "size": 100}},
+        }
+        with open(self.note_pool_path, "w", encoding="utf-8") as f:
+            json.dump(note_pool_base, f, ensure_ascii=False)
+        with open(equip_pool_path, "w", encoding="utf-8") as f:
+            json.dump(equip_pool_base, f, ensure_ascii=False)
+
+        # 预热单局复盘缓存，并放置静态快照避免触发首次缺失导出
+        self.engine.invalidate_caches()
+        self.assertIsNotNone(self.engine.get_run_detail_json_bytes("12_24___22_00_00_r1"))
+        self.assertIn("12_24___22_00_00_r1", self.engine._run_detail_cache)
+        snap_dir = os.path.join(self.base_dir, "dashboard", "data")
+        os.makedirs(snap_dir, exist_ok=True)
+        with open(os.path.join(snap_dir, "snapshot.js"), "w", encoding="utf-8") as f:
+            f.write("window.LQSN_DASHBOARD_SNAPSHOT={};")
+
+        def _fake_note_noop(*args, **kwargs):
+            updated = dict(note_pool_base, scanned_logs={"active.txt": {"mtime": 2.0, "size": 200}})
+            with open(self.note_pool_path, "w", encoding="utf-8") as nf:
+                json.dump(updated, nf, ensure_ascii=False)
+            return updated
+
+        def _fake_equip_noop(*args, **kwargs):
+            updated = dict(equip_pool_base, scanned_logs={"active.txt": {"mtime": 2.0, "size": 200}})
+            with open(equip_pool_path, "w", encoding="utf-8") as ef:
+                json.dump(updated, ef, ensure_ascii=False)
+            return updated
+
+        import analyzer as _az
+
+        with (
+            mock.patch.object(ds, "EQUIP_POOL_FILE", equip_pool_path),
+            mock.patch.object(ds, "DASHBOARD_DATA_DIR", snap_dir),
+            mock.patch.object(_az, "extract_all_runs", return_value=runs_payload),
+            mock.patch.object(ds.note_advisor, "sync_note_and_actor_pool", side_effect=_fake_note_noop),
+            mock.patch.object(ds.equipment_advisor, "sync_equip_pool", side_effect=_fake_equip_noop),
+            mock.patch.object(ds, "export_static_snapshot") as mock_snap,
+        ):
+            res0 = self.engine.sync_runs_incremental(docs_dir=self.base_dir, log_dir=self.logs_dir, async_snapshot=False)
+            self.assertTrue(res0["ok"])
+            self.assertFalse(res0["runs_changed"])
+            self.assertFalse(res0["sync"]["changed"])
+            meta0 = self.engine.get_sync_meta()
+            self.assertEqual(meta0["runs_rev"], 0)
+            self.assertEqual(meta0["pools_rev"], 0)
+            self.assertIn("12_24___22_00_00_r1", self.engine._run_detail_cache)
+            mock_snap.assert_not_called()
+
+            # 真实新增角色时，pools_rev 正常推进并触发快照刷新
+            def _fake_note_real_change(*args, **kwargs):
+                updated = dict(note_pool_base, owned_actors=[1002, 1005])
+                with open(self.note_pool_path, "w", encoding="utf-8") as nf:
+                    json.dump(updated, nf, ensure_ascii=False)
+                return updated
+
+            with mock.patch.object(ds.note_advisor, "sync_note_and_actor_pool", side_effect=_fake_note_real_change):
+                res1 = self.engine.sync_runs_incremental(docs_dir=self.base_dir, log_dir=self.logs_dir, async_snapshot=False)
+                self.assertTrue(res1["sync"]["changed"])
+                self.assertEqual(self.engine.get_sync_meta()["pools_rev"], 1)
+                mock_snap.assert_called_once()
+
+    def test_frontend_runs_review_perf_guards(self):
+        """静态守卫：复盘页使用 O(1) 选中切换、延迟柔光预载、悬停/邻近预取，且仅在 runsChanged 时清空前端复盘缓存。"""
+        runs_js_path = os.path.join(ROOT_DIR, "dashboard", "js", "view_runs.js")
+        main_js_path = os.path.join(ROOT_DIR, "dashboard", "js", "main.js")
+        with open(runs_js_path, "r", encoding="utf-8") as f:
+            runs_js = f.read()
+        with open(main_js_path, "r", encoding="utf-8") as f:
+            main_js = f.read()
+
+        self.assertIn("export function syncRunsListSelectionState", runs_js)
+        self.assertIn("export function clearRunDetailCache", runs_js)
+        self.assertIn("export function prefetchRunDetail", runs_js)
+        self.assertIn("export function scheduleRunsPrefetch", runs_js)
+        self.assertIn("runsDelegated", runs_js)
+        self.assertIn("pointerover", runs_js)
+        # selectRun 不应每次点击全量重绘 171 局列表 DOM
+        select_slice = runs_js.split("export async function selectRun", 1)[1].split("function lampIconSvg", 1)[0]
+        self.assertIn("syncRunsListSelectionState()", select_slice)
+        self.assertIn("120", select_slice)
+        # main.js 仅在 runsChanged 时清空复盘详情缓存
+        auto_slice = main_js.split("async function handleAutoSyncMeta", 1)[1].split("Object.assign(hooks", 1)[0]
+        self.assertIn("if (runsChanged) {\n        clearRunDetailCache();", auto_slice)
+
 
 if __name__ == "__main__":
     unittest.main()
