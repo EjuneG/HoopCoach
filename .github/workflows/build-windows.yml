@@ -206,3 +206,12 @@ jobs:
             dist/manifest.json
             dist/assets_manifest.json
           generate_release_notes: false
+
+      - name: Notify Discord changelog channel (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        continue-on-error: true
+        shell: pwsh
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_CHANGELOG_WEBHOOK }}
+        run: |
+          python .github/scripts/notify_discord_release.py --manifest "dist/manifest.json" --repo "${{ github.repository }}"
