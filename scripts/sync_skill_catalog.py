@@ -67,11 +67,42 @@ VERIFIED_SKILL_OVERRIDES: dict[int, dict[str, Any]] = {
         "desc": "获得急速盖帽动作[速]，动作威力：防守*80%+弹跳*40%（3★掌落无声+ 90%+50%）\n获得技能效果：防守回合，中概率中幅提升自己及我方分卫和小前干扰能力，持续1回合",
         "short_desc": "获得[速]急速盖帽动作(防守80%+弹跳40%)\n防守回合提自己与分卫/小前干扰",
     },
+    # 2026-12-24 实机三选一截图 + 竞技场战报交叉实锤：3★ 神谕之牌满破红技掌落无声+（skill_id=210459，附属干扰触发 210460）
+    210459: {
+        "rarity": "彩",
+        "quality": 4,
+        "is_action_card": True,
+        "preferred_roles": ["防守者"],
+        "preferred_attrs": ["防守", "弹跳"],
+        "action_attr_weights": {"防守": 90, "弹跳": 50},
+        "skill_trigger_domain": "defense_action",
+        "desc": "获得急速盖帽动作[速]，动作威力：防守*90%+弹跳*50%\n获得技能效果：防守回合，中概率中幅提升自己及我方分卫和小前干扰能力，持续1回合",
+        "short_desc": "获得[速]急速盖帽动作(防守90%+弹跳50%)\n防守回合提自己与分卫/小前干扰",
+    },
 }
 
 # 上游 hoopgirls.live/data/skills.json 尚未同步、但已通过实机截图 + 日志 100% 实锤的新技能条目
 # 当上游配表正式收录对应 skill_id 后，build_catalog_from_raw 会优先使用上游条目并叠加 VERIFIED_SKILL_OVERRIDES。
 VERIFIED_NEW_SKILLS: dict[int, dict[str, Any]] = {
+    210459: {
+        "skill_id": 210459,
+        "name": "掌落无声+",
+        "rarity": "彩",
+        "quality": 4,
+        "role_tag": "通用",
+        "desc": "获得急速盖帽动作[速]，动作威力：防守*90%+弹跳*50%\n获得技能效果：防守回合，中概率中幅提升自己及我方分卫和小前干扰能力，持续1回合",
+        "short_desc": "获得[速]急速盖帽动作(防守90%+弹跳50%)\n防守回合提自己与分卫/小前干扰",
+        "rank": 50,
+        "pt_cost": 20,
+        "level": 3,
+        "skill_group": 210390,
+        "is_action_card": True,
+        "preferred_roles": ["防守者"],
+        "preferred_attrs": ["防守", "弹跳"],
+        "action_attr_weights": {"防守": 90, "弹跳": 50},
+        "skill_trigger_domain": "defense_action",
+        "source": "verified_live_capture:equip_33002_3star",
+    },
     210464: {
         "skill_id": 210464,
         "name": "快速锁防",

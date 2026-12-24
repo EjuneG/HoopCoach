@@ -419,6 +419,32 @@ class TestSkillAdvisorV2DualMode(unittest.TestCase):
             self.assertGreater(m2[210418]["score"], m2[210389]["score"], f"mode={mode}")
             self.assertIn("副系行为卡", m2[210389]["reason"], f"mode={mode}")
 
+    def test_baishin_red_oracle_beats_late_defense_and_fast_lock(self):
+        # 2026-12-24 实机反馈复现：3★ 神谕之牌红技 210459 掌落无声+ 录入后，
+        # 白神(1045 防守者/组织者 PG) 面对 [掌落无声+ 210459, 后期防线 210337, 快速锁防 210464]
+        # 不再触发「含未收录卡免贴错位」，UI 排序严格左红中金右白，双模式均以 掌落无声+ 为首选。
+        e459 = sa.get_base_skill_entry(210459)
+        self.assertIsNotNone(e459)
+        self.assertEqual(e459.get("name"), "掌落无声+")
+        self.assertEqual(e459.get("rarity"), "彩")
+        self.assertEqual(e459.get("quality"), 4)
+        self.assertTrue(e459.get("is_action_card"))
+        self.assertEqual(e459.get("preferred_roles"), ["防守者"])
+        self.assertEqual(e459.get("action_attr_weights"), {"防守": 90, "弹跳": 50})
+        self.assertEqual(e459.get("skill_trigger_domain"), "defense_action")
+
+        raw_cards = [{"skill_id": 210464}, {"skill_id": 210337}, {"skill_id": 210459}]
+        for mode in ("score", "combat"):
+            res = sa.evaluate_skill_choices(1045, raw_cards, skill_mode=mode)
+            self.assertEqual([r["skill_id"] for r in res], [210459, 210337, 210464], f"mode={mode}")
+            self.assertFalse(any(r["slot_uncertain"] for r in res), f"mode={mode}")
+            by_id = {r["skill_id"]: r for r in res}
+            self.assertEqual(by_id[210459]["rank"], 1, f"mode={mode}")
+            self.assertEqual(by_id[210459]["style_key"], "best", f"mode={mode}")
+            self.assertEqual(by_id[210337]["rank"], 2, f"mode={mode}")
+            self.assertEqual(by_id[210464]["rank"], 3, f"mode={mode}")
+            self.assertGreater(by_id[210459]["score"], by_id[210337]["score"], f"mode={mode}")
+
         m2_score_vs_white = self._eval_map(1020, [210389, 210376], skill_mode="score")
         self.assertEqual(m2_score_vs_white[210389]["rank"], 1)
         self.assertGreater(m2_score_vs_white[210389]["score"], m2_score_vs_white[210376]["score"])
