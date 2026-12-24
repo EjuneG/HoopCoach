@@ -57,8 +57,10 @@ export async function loadCoreData(opts = {}) {
       };
     }
     setConnBadge(true, "本地服务在线");
+    hooks.syncFeedbackOnlineState?.(true);
   } catch (_) {
     state.online = false;
+    hooks.syncFeedbackOnlineState?.(false);
     hooks.clearEquipLiveTimer?.();
     hooks.clearNoteLiveTimer?.();
     hooks.clearRosterLiveTimer?.();
@@ -130,4 +132,23 @@ export async function loadCloudSyncStatus() {
       hooks.renderCloudSyncPanel?.(data);
     }
   } catch (_) {}
+}
+
+export async function fetchFeedbackMeta() {
+  return apiGet("/api/feedback/meta");
+}
+
+export async function submitFeedback(payload) {
+  const resp = await fetch("/api/feedback", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    cache: "no-store",
+    body: JSON.stringify(payload || {}),
+  });
+  const data = await resp.json().catch(() => ({}));
+  return {
+    ok: Boolean(resp.ok && data && data.ok),
+    status: resp.status,
+    data: data && typeof data === "object" ? data : {},
+  };
 }

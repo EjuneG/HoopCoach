@@ -34,6 +34,7 @@ if SCRIPT_DIR not in sys.path:
 
 import local_ocr as locr
 import screen_capture as sc
+from coach_catalogs import is_blizzard_chapter, resolve_blizzard_gashapon_base_id
 from visual_primitives import img_pixels
 
 # 六维属性名 -> (偏移 0..5, stat_id 101..106)
@@ -48,6 +49,8 @@ _STAT_NAME_MAP: dict[str, tuple[int, int]] = {
 _STAT_CN_BY_OFFSET: tuple[str, ...] = ("投射", "弹跳", "防守", "体能", "运控", "意识")
 
 _RE_PLUS_NUM = re.compile(r"\+\s*(\d+)")
+# 雪原扭蛋建筑 PPA 紫色泡泡（实机图确认紧跟基础属性增量 `+20 +5` / `+30+10` / `+48(+12)` 后出现）
+_RE_BLIZZARD_PPA_BUBBLE = re.compile(r"(\+\s*\d{1,3})(?:\s*\(\s*\+\s*(\d{1,3})\s*\)|\s*\+\s*(\d{1,3}))(?!\s*%)")
 _RE_PCT_NUM = re.compile(r"(\d+)\s*%")
 _RE_PURE_INT = re.compile(r"^\s*(\d{1,3})\s*$")
 _RE_PRICE_HINT = re.compile(r"(?:^|[^\+\-\d])(\d{1,3})(?:\s*金)?\s*$")
@@ -577,7 +580,20 @@ def match_gacha_card_from_text(
     full_txt = f"{title} {body}".strip()
     compact_title = _RE_CLEAN_SPACE.sub("", title)
     compact_full = _RE_CLEAN_SPACE.sub("", full_txt)
-    body_ns = re.sub(r"\s+", "", body)
+    body_ns_raw = re.sub(r"\s+", "", body)
+    # 剥离雪原建筑 PPA 紫色泡泡增量（如 `防守属性+20+5` -> 保留主值 `+20`，避免泡泡 `+5`/`+10`/`+6` 误导档位判别）
+    ppa_bubbles: list[int] = []
+
+    def _strip_ppa_match(m: re.Match) -> str:
+        bub = m.group(2) or m.group(3)
+        if bub:
+            try:
+                ppa_bubbles.append(int(bub))
+            except ValueError:
+                pass
+        return m.group(1)
+
+    body_ns = _RE_BLIZZARD_PPA_BUBBLE.sub(_strip_ppa_match, body_ns_raw)
     enh_ns = re.sub(r"\s+", "", enh_line)
     plus_cnt = _count_title_pluses(title)
     nums_plus = [int(x) for x in _RE_PLUS_NUM.findall(body_ns)]
@@ -1192,6 +1208,356 @@ def parse_gacha_chain_frame(
     }
 
 
+def _is_blizzard_state(state: Optional[dict]) -> bool:
+    """兼容判断状态机 dict 是否处于雪原剧本（coach_catalogs.is_blizzard_chapter 接收整数 chapter_cfg_id）。"""
+    return isinstance(state, dict) and is_blizzard_chapter(state.get("chapter_cfg_id", 5))
+
+
+def get_blizzard_unknown_gacha_slots(state: Optional[dict]) -> list[dict[str, Any]]:
+    """
+    返回当前雪原扭蛋池中「尚未被静态实锤表或同会话内存学习缓存覆盖」的 30xxx 槽位列表。
+    - 非雪原剧本（ch5）恒返回 []，确保老剧本 0 触发、0 开销；
+    - 已命中静态表 BLIZZARD_GASHAPON_ID_MAP、state["blizzard_gasha_learned_map"] 或自带有效 visual_override 的槽位自动跳过。
+    """
+    if not _is_blizzard_state(state):
+        return []
+    g_list = state.get("gashapon_list") or []
+    if not g_list:
+        return []
+    learned_map = state.get("blizzard_gasha_learned_map") if isinstance(state.get("blizzard_gasha_learned_map"), dict) else {}
+    unknowns: list[dict[str, Any]] = []
+    for pos, g in enumerate(g_list, 1):
+        if not isinstance(g, dict):
+            continue
+        try:
+            cid = int(g.get("cfg_id", 0) or 0)
+            idx = int(g.get("idx", pos) or pos)
+        except (TypeError, ValueError):
+            continue
+        if not (1 <= idx <= 3) or not (30000 <= cid < 40000):
+            continue
+        if resolve_blizzard_gashapon_base_id(cid) is not None:
+            continue
+        vis_ovr = g.get("visual_override") if isinstance(g.get("visual_override"), dict) else None
+        if vis_ovr and (
+            int(vis_ovr.get("resolved_base_id", 0) or 0) > 0
+            or int(vis_ovr.get("gain", 0) or 0) > 0
+            or int(vis_ovr.get("sure_success_days", 0) or 0) > 0
+        ):
+            continue
+        learned_entry = learned_map.get(cid)
+        if learned_entry is None:
+            learned_entry = learned_map.get(str(cid))
+        if isinstance(learned_entry, int) and learned_entry > 0:
+            continue
+        if isinstance(learned_entry, dict) and int(
+            learned_entry.get("base_cfg_id") or learned_entry.get("resolved_base_id") or 0
+        ) > 0:
+            continue
+        unknowns.append({
+            "idx": idx,
+            "cfg_id": cid,
+            "price": int(g.get("price", 0) or 0),
+            "mates": int(g.get("mates", 0) or 0),
+        })
+    return unknowns
+
+
+def build_blizzard_gacha_pool_sig(state: Optional[dict]) -> tuple:
+    """构造雪原当前扭蛋池指纹，用于按需 OCR 回调前严格校验仍在同一轮池内、防切轮误写。"""
+    if not isinstance(state, dict):
+        return ()
+    g_list = state.get("gashapon_list") or []
+    return (
+        int(state.get("chapter_cfg_id", 5) or 5),
+        int(state.get("exp_round", 0) or 0),
+        int(state.get("round", 0) or 0),
+        int(state.get("gasha_refresh_cnt", 0) or 0),
+        int(state.get("gasha_select_cnt", 0) or 0),
+        tuple(
+            (
+                int(g.get("idx", pos) or pos),
+                int(g.get("cfg_id", 0) or 0),
+                int(g.get("price", 0) or 0),
+            )
+            for pos, g in enumerate(g_list, 1)
+            if isinstance(g, dict)
+        ),
+    )
+
+
+def parse_blizzard_unknown_gacha_frame(
+    frame: Any,
+    *,
+    base_pool: list[dict],
+    target_slots: set[int] | list[int] | tuple[int, ...],
+    ocr_engine: Optional[locr.LocalOcrEngine] = None,
+) -> dict[str, Any]:
+    """
+    雪原未知 30xxx 单/双槽按需增量 OCR：
+    - 仅对 `target_slots`（未收录 30xxx 槽位）跑 OCR；
+    - 日志已给出该槽的精确 `cfg_id`/`price`/`mates`，因此不要求底部价格 OCR 必过，且严禁覆写日志原字段；
+    - 多槽未知时允许部分槽位先命中先回填（不连坐），剩余未命中槽由控制器在重试窗内继续补救。
+    """
+    t0 = time.perf_counter()
+    if Image is None or frame is None:
+        return {
+            "ok": False,
+            "all_resolved": False,
+            "reason": "no_frame",
+            "mode": "blizzard_unknown_incremental",
+            "ocr_slots": [],
+            "resolved_by_idx": {},
+            "cards": [],
+            "elapsed_ms": 0.0,
+        }
+
+    try:
+        norm = sc.normalize_game_frame(frame)
+        if norm is None:
+            return {
+                "ok": False,
+                "all_resolved": False,
+                "reason": "normalize_failed",
+                "mode": "blizzard_unknown_incremental",
+                "ocr_slots": [],
+                "resolved_by_idx": {},
+                "cards": [],
+                "elapsed_ms": 0.0,
+            }
+        rgb = norm.convert("RGB")
+    except Exception as exc:
+        return {
+            "ok": False,
+            "all_resolved": False,
+            "reason": f"frame_error:{type(exc).__name__}",
+            "mode": "blizzard_unknown_incremental",
+            "ocr_slots": [],
+            "resolved_by_idx": {},
+            "cards": [],
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+        }
+
+    w, h = rgb.size
+    if w < 640 or h < 360:
+        return {
+            "ok": False,
+            "all_resolved": False,
+            "reason": "frame_too_small",
+            "mode": "blizzard_unknown_incremental",
+            "ocr_slots": [],
+            "resolved_by_idx": {},
+            "cards": [],
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+        }
+
+    base_by_idx: dict[int, dict] = {}
+    if isinstance(base_pool, (list, tuple)):
+        for pos, item in enumerate(base_pool, 1):
+            if isinstance(item, dict) and int(item.get("cfg_id", 0) or 0) > 0:
+                slot_i = int(item.get("idx", pos) or pos)
+                if 1 <= slot_i <= 3:
+                    base_by_idx[slot_i] = dict(item)
+    ocr_slots_set = {
+        int(s)
+        for s in (target_slots or ())
+        if isinstance(s, int) and 1 <= int(s) <= 3 and int(s) in base_by_idx
+    }
+    if not ocr_slots_set:
+        return {
+            "ok": False,
+            "all_resolved": True,
+            "reason": "no_target_slots",
+            "mode": "blizzard_unknown_incremental",
+            "ocr_slots": [],
+            "resolved_by_idx": {},
+            "cards": [],
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+        }
+
+    boxes = _compute_three_card_boxes(w, h)
+    crops = [rgb.crop(bx) for bx in boxes]
+    white_ratios = [_check_card_white_panel_ratio(c) for c in crops]
+    # 至少 2 张卡板已就绪且至少 1 个目标未知槽已翻出才放行；单目标槽未就绪不连坐其它目标槽
+    ready_targets = [s for s in sorted(ocr_slots_set) if white_ratios[s - 1] >= 0.42]
+    if not ready_targets or sum(1 for r in white_ratios if r >= 0.42) < 2:
+        return {
+            "ok": False,
+            "all_resolved": False,
+            "reason": "not_gacha_card_scene",
+            "mode": "blizzard_unknown_incremental",
+            "ocr_slots": sorted(ocr_slots_set),
+            "resolved_by_idx": {},
+            "cards": [{"idx": i + 1, "white_ratio": round(r, 3)} for i, r in enumerate(white_ratios)],
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+        }
+
+    eng = ocr_engine if ocr_engine is not None else locr.get_default_ocr_engine()
+    if eng is None:
+        return {
+            "ok": False,
+            "all_resolved": False,
+            "reason": "ocr_unavailable",
+            "mode": "blizzard_unknown_incremental",
+            "ocr_slots": sorted(ocr_slots_set),
+            "resolved_by_idx": {},
+            "cards": [],
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+        }
+
+    resolved_by_idx: dict[int, dict[str, Any]] = {}
+    cards_diag: list[dict[str, Any]] = []
+
+    for idx in sorted(ocr_slots_set):
+        orig_item = base_by_idx[idx]
+        orig_cid = int(orig_item.get("cfg_id", 0) or 0)
+        orig_price = int(orig_item.get("price", 0) or 0)
+        orig_mates = int(orig_item.get("mates", 0) or 0)
+        if white_ratios[idx - 1] < 0.42:
+            cards_diag.append({
+                "idx": idx,
+                "orig_cfg_id": orig_cid,
+                "matched": False,
+                "reason": "slot_white_ratio_low",
+                "white_ratio": round(white_ratios[idx - 1], 3),
+            })
+            continue
+
+        crop = crops[idx - 1]
+        tier_color = _classify_card_tier_color(crop)
+        ocr_res = eng.recognize_text(crop)
+        if not ocr_res.get("ok") and not (ocr_res.get("lines") or []):
+            cards_diag.append({
+                "idx": idx,
+                "orig_cfg_id": orig_cid,
+                "matched": False,
+                "reason": f"ocr_failed:{ocr_res.get('error', '')}",
+                "tier_color": tier_color,
+                "white_ratio": round(white_ratios[idx - 1], 3),
+            })
+            continue
+        raw_lines = list(ocr_res.get("lines") or [])
+        if not raw_lines and ocr_res.get("text"):
+            raw_lines = [str(ocr_res.get("text"))]
+
+        # 日志已给出精确价格，直接 price_override 透传，不要求底部价格 OCR 必过且绝不篡改原价/原mates/原cfg_id
+        parsed = match_gacha_card_from_text(raw_lines, tier_color=tier_color, price_override=orig_price)
+        parsed["idx"] = idx
+        parsed["orig_cfg_id"] = orig_cid
+        parsed["mates"] = orig_mates
+        parsed["white_ratio"] = round(white_ratios[idx - 1], 3)
+        parsed["raw_lines"] = raw_lines
+        cards_diag.append(parsed)
+
+        if parsed.get("matched") and int(parsed.get("base_cfg_id", 0) or 0) > 0:
+            base_id = int(parsed["base_cfg_id"])
+            upg_tier = int(parsed.get("upgrade_tier", 0) or 0)
+            ovr = dict(parsed.get("visual_override") or {})
+            ovr["resolved_base_id"] = base_id
+            if upg_tier >= 1:
+                ovr["upgrade_tier"] = upg_tier
+            resolved_by_idx[idx] = {
+                "idx": idx,
+                "orig_cfg_id": orig_cid,
+                "base_cfg_id": base_id,
+                "upgrade_tier": upg_tier,
+                "price": orig_price,
+                "mates": orig_mates,
+                "visual_override": ovr,
+                "reason": str(parsed.get("reason") or ""),
+                "title": str(parsed.get("title") or ""),
+                "tier_color": str(tier_color),
+            }
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    any_resolved = bool(resolved_by_idx)
+    all_resolved = len(resolved_by_idx) == len(ocr_slots_set)
+    return {
+        "ok": any_resolved,
+        "all_resolved": all_resolved,
+        "reason": "ok" if all_resolved else ("partial_resolved" if any_resolved else "unmatched_unknown_slots"),
+        "mode": "blizzard_unknown_incremental",
+        "ocr_slots": sorted(ocr_slots_set),
+        "resolved_by_idx": resolved_by_idx,
+        "cards": cards_diag,
+        "elapsed_ms": elapsed_ms,
+    }
+
+
+def apply_visual_blizzard_unknown_gacha_to_state(
+    state: dict,
+    resolved_by_idx: dict[int, dict[str, Any]],
+    *,
+    expected_pool_sig: Optional[tuple] = None,
+) -> bool:
+    """
+    将雪原未知 30xxx 单槽 OCR 命中结果安全写入进程/状态机内存缓存并绑定回当前扭蛋槽：
+    - 严格校验仍在雪原剧本、未处于连抽过期池且池指纹 `expected_pool_sig` 一致；
+    - 严禁覆写日志原有的 `cfg_id`/`price`/`mates`，仅挂接 `visual_override` 并写入 `blizzard_gasha_learned_map`；
+    - 同步记录脱敏诊断 `_gasha_blizzard_learned_diag`（供反馈定位后补充静态表，绝不写脏源码文件）；
+    - 若命中 `base_cfg_id == 82`（笔记继承彩蛋），同步置 `note_egg_seen = True`。
+    """
+    if not _is_blizzard_state(state):
+        return False
+    if state.get("gasha_pool_stale") or not isinstance(resolved_by_idx, dict) or not resolved_by_idx:
+        return False
+    if expected_pool_sig is not None and build_blizzard_gacha_pool_sig(state) != expected_pool_sig:
+        return False
+
+    g_list = state.get("gashapon_list")
+    if not isinstance(g_list, list) or not g_list:
+        return False
+
+    learned_map = state.setdefault("blizzard_gasha_learned_map", {})
+    diag_map = state.setdefault("_gasha_blizzard_learned_diag", {})
+    updated = False
+
+    for pos, g in enumerate(g_list, 1):
+        if not isinstance(g, dict):
+            continue
+        slot_i = int(g.get("idx", pos) or pos)
+        entry = resolved_by_idx.get(slot_i)
+        if not isinstance(entry, dict):
+            continue
+        orig_cid = int(g.get("cfg_id", 0) or 0)
+        entry_orig = int(entry.get("orig_cfg_id", 0) or 0)
+        base_id = int(entry.get("base_cfg_id", 0) or 0)
+        if base_id <= 0 or not (30000 <= orig_cid < 40000):
+            continue
+        if entry_orig > 0 and entry_orig != orig_cid:
+            continue
+        ovr = dict(entry.get("visual_override") or {})
+        ovr["resolved_base_id"] = base_id
+        upg_t = int(entry.get("upgrade_tier", 0) or 0)
+        if upg_t >= 1:
+            ovr["upgrade_tier"] = upg_t
+
+        # 仅挂载 visual_override 与 visual_ocr 标记，严守原日志 cfg_id / price / mates 不变
+        g["visual_override"] = ovr
+        g["visual_ocr"] = True
+        learned_map[orig_cid] = {
+            "base_cfg_id": base_id,
+            "visual_override": dict(ovr),
+            "reason": str(entry.get("reason") or ""),
+            "title": str(entry.get("title") or ""),
+        }
+        diag_map[orig_cid] = {
+            "orig_cfg_id": orig_cid,
+            "base_cfg_id": base_id,
+            "price": int(g.get("price", 0) or 0),
+            "tier_color": str(entry.get("tier_color") or ""),
+            "reason": str(entry.get("reason") or ""),
+            "title": str(entry.get("title") or ""),
+        }
+        if base_id == 82:
+            state["note_egg_seen"] = True
+        updated = True
+
+    if updated and not get_blizzard_unknown_gacha_slots(state):
+        state["_blizzard_gasha_ocr_pending"] = False
+    return updated
+
+
 def apply_visual_gacha_pool_to_state(
     state: dict,
     gashapon_list: list[dict],
@@ -1215,18 +1581,20 @@ def apply_visual_gacha_pool_to_state(
     state["gasha_dirty_slots"] = set()
     state["gasha_last_bought_idx"] = 0
     for g in gashapon_list:
-        if int(g.get("cfg_id", 0) or 0) in (82, 1082, 11082):
+        gid_v = int(g.get("cfg_id", 0) or 0)
+        if gid_v in (82, 1082, 11082) or (int(state.get("chapter_cfg_id", 5) or 5) in (6, 7) and gid_v == 30052):
             state["note_egg_seen"] = True
     return True
 
 
 class GachaChainAutoCaptureController:
     """
-    零常驻开销的连抽 3 卡事件触发按需抓屏控制器：
-    - 无常驻轮询线程；仅当 `trigger_for_event(event_seq)` 被状态机连抽事件触发时启动一次短命工作线程；
-    - 支持通过 `get_parse_context(event_seq)` 传入 `(base_pool, dirty_slots)`，启用单槽位极速增量 OCR (~200ms)；
-    - 延迟 `initial_delay_sec` 待翻卡稳定后单次抓帧解析；若首帧尚在翻卡动画 (`not_gacha_card_scene`) 允许重试；
-    - 任一失败静默降级顶栏色阶指南，绝不抛异常也不阻塞 UI/日志主线程。
+    零常驻开销的扭蛋视觉按需抓屏控制器（支持两类事件触发模式）：
+    1. 连抽过期池 (`trigger_for_event`)：仅当状态机收到连抽过期池事件 (`gasha_is_continue=True, gasha_pool_stale=True`)
+       时按需抓帧，支持单槽位增量 OCR (~200ms)；
+    2. 雪原未知 30xxx 单槽学习 (`trigger_for_blizzard_unknown`)：仅当雪原剧本进入 `weekend_gashapon` 且存在未收录
+       `30xxx` 槽位时按需抓帧，仅对未知槽跑 OCR，支持多未知槽部分命中先回填、离开视图立即取消；
+    - 无常驻轮询线程；任一失败静默降级，绝不抛异常也不阻塞 UI/日志主线程。
     """
 
     def __init__(
@@ -1236,9 +1604,14 @@ class GachaChainAutoCaptureController:
         on_diag: Optional[Callable[[dict[str, Any]], None]] = None,
         is_event_still_pending: Optional[Callable[[int], bool]] = None,
         get_parse_context: Optional[Callable[[int], tuple[Optional[list[dict]], Optional[set[int]]]]] = None,
+        on_blizzard_unknown_resolved: Optional[Callable[[tuple, dict[int, dict[str, Any]], dict[str, Any]], None]] = None,
+        on_blizzard_unknown_finished: Optional[Callable[[tuple, dict[str, Any]], None]] = None,
+        is_blizzard_pool_still_pending: Optional[Callable[[tuple], bool]] = None,
+        get_blizzard_parse_context: Optional[Callable[[tuple], tuple[Optional[list[dict]], Optional[set[int]]]]] = None,
         capture_fn: Optional[Callable[[], Any]] = None,
         ocr_engine: Optional[locr.LocalOcrEngine] = None,
         initial_delay_sec: float = 0.75,
+        blizzard_initial_delay_sec: float = 0.35,
         retry_delay_sec: float = 0.50,
         max_attempts: int = 5,
     ) -> None:
@@ -1246,16 +1619,31 @@ class GachaChainAutoCaptureController:
         self.on_diag = on_diag
         self.is_event_still_pending = is_event_still_pending
         self.get_parse_context = get_parse_context
+        self.on_blizzard_unknown_resolved = on_blizzard_unknown_resolved
+        self.on_blizzard_unknown_finished = on_blizzard_unknown_finished
+        self.is_blizzard_pool_still_pending = is_blizzard_pool_still_pending
+        self.get_blizzard_parse_context = get_blizzard_parse_context
         self.capture_fn = capture_fn
         self.ocr_engine = ocr_engine
         self.initial_delay_sec = max(0.0, float(initial_delay_sec))
+        self.blizzard_initial_delay_sec = max(0.0, float(blizzard_initial_delay_sec))
         self.retry_delay_sec = max(0.0, float(retry_delay_sec))
         self.max_attempts = max(1, int(max_attempts))
         self._lock = threading.Lock()
         self._gen = 0
         self._last_triggered_seq = 0
+        self._last_blizzard_pool_sig: Optional[tuple] = None
+        self._in_flight_blizzard_sig: Optional[tuple] = None
         self._last_diag: Optional[dict[str, Any]] = None
         self._closed = False
+
+    def is_blizzard_pool_in_flight(self, pool_sig: Optional[tuple] = None) -> bool:
+        with self._lock:
+            if self._in_flight_blizzard_sig is None:
+                return False
+            if pool_sig is None:
+                return True
+            return self._in_flight_blizzard_sig == pool_sig
 
     def get_last_diagnostic(self) -> Optional[dict[str, Any]]:
         with self._lock:
@@ -1291,12 +1679,16 @@ class GachaChainAutoCaptureController:
             self._closed = True
             self._gen += 1
             self._last_triggered_seq = 0
+            self._last_blizzard_pool_sig = None
+            self._in_flight_blizzard_sig = None
 
     def cancel_pending(self) -> None:
         """退出扭蛋界面或日志已自行吐出新明牌时取消待执行的按需抓帧，并清零去重号防跨局冲突。"""
         with self._lock:
             self._gen += 1
             self._last_triggered_seq = 0
+            self._last_blizzard_pool_sig = None
+            self._in_flight_blizzard_sig = None
 
     def trigger_for_event(self, event_seq: int, *, delay_sec: Optional[float] = None) -> bool:
         """对新的连抽序列号发起一次异步按需抓帧；同一事件未取消前重复触发自动去重。"""
@@ -1308,12 +1700,41 @@ class GachaChainAutoCaptureController:
             if self._closed or seq_i == self._last_triggered_seq:
                 return False
             self._last_triggered_seq = seq_i
+            self._last_blizzard_pool_sig = None
+            self._in_flight_blizzard_sig = None
             self._gen += 1
             gen_i = self._gen
         th = threading.Thread(
             target=self._run_once,
             args=(seq_i, gen_i, eff_delay),
             name=f"GachaChainOCR-{seq_i}",
+            daemon=True,
+        )
+        th.start()
+        return True
+
+    def trigger_for_blizzard_unknown(
+        self,
+        pool_sig: tuple,
+        *,
+        delay_sec: Optional[float] = None,
+    ) -> bool:
+        """对含未收录 30xxx 的雪原扭蛋池发起一次异步单槽按需抓帧；同池去重、离开视图自动取消。"""
+        if not pool_sig:
+            return False
+        eff_delay = self.blizzard_initial_delay_sec if delay_sec is None else max(0.0, float(delay_sec))
+        with self._lock:
+            if self._closed or pool_sig == self._last_blizzard_pool_sig:
+                return False
+            self._last_blizzard_pool_sig = pool_sig
+            self._in_flight_blizzard_sig = pool_sig
+            self._last_triggered_seq = 0
+            self._gen += 1
+            gen_i = self._gen
+        th = threading.Thread(
+            target=self._run_blizzard_unknown_once,
+            args=(pool_sig, gen_i, eff_delay),
+            name="BlizzardGachaOCR",
             daemon=True,
         )
         th.start()
@@ -1330,6 +1751,17 @@ class GachaChainAutoCaptureController:
                 return False
         return True
 
+    def _is_blizzard_still_active(self, pool_sig: tuple, gen_i: int) -> bool:
+        with self._lock:
+            if self._closed or self._gen != gen_i:
+                return False
+        if callable(self.is_blizzard_pool_still_pending):
+            try:
+                return bool(self.is_blizzard_pool_still_pending(pool_sig))
+            except Exception:
+                return False
+        return True
+
     def _capture_frame(self) -> Any:
         if callable(self.capture_fn):
             return self.capture_fn()
@@ -1337,6 +1769,81 @@ class GachaChainAutoCaptureController:
         if isinstance(res, dict):
             return res.get("image") if res.get("ok") else None
         return res
+
+    def _run_blizzard_unknown_once(self, pool_sig: tuple, gen_i: int, delay_sec: float) -> None:
+        last_parsed: dict[str, Any] = {"ok": False, "all_resolved": False, "reason": "cancelled"}
+        try:
+            if delay_sec > 0:
+                time.sleep(delay_sec)
+            resolved_slots_done: set[int] = set()
+            for attempt in range(self.max_attempts):
+                if not self._is_blizzard_still_active(pool_sig, gen_i):
+                    return
+                base_pool_ctx = None
+                target_slots_ctx = None
+                if callable(self.get_blizzard_parse_context):
+                    try:
+                        ctx_pair = self.get_blizzard_parse_context(pool_sig)
+                        if isinstance(ctx_pair, tuple) and len(ctx_pair) == 2:
+                            base_pool_ctx, target_slots_ctx = ctx_pair
+                    except Exception:
+                        base_pool_ctx, target_slots_ctx = None, None
+                rem_targets = {
+                    int(s)
+                    for s in (target_slots_ctx or ())
+                    if isinstance(s, int) and 1 <= int(s) <= 3 and int(s) not in resolved_slots_done
+                }
+                if not base_pool_ctx or not rem_targets:
+                    last_parsed = {"ok": bool(resolved_slots_done), "all_resolved": True, "reason": "no_target_slots"}
+                    return
+                try:
+                    frame = self._capture_frame()
+                except Exception:
+                    return
+                if frame is None:
+                    if attempt + 1 < self.max_attempts and self.retry_delay_sec > 0:
+                        time.sleep(self.retry_delay_sec)
+                        continue
+                    return
+                parsed = parse_blizzard_unknown_gacha_frame(
+                    frame,
+                    base_pool=base_pool_ctx,
+                    target_slots=rem_targets,
+                    ocr_engine=self.ocr_engine,
+                )
+                last_parsed = parsed
+                self._record_diag(0, attempt, parsed)
+                if parsed.get("ok") and parsed.get("resolved_by_idx"):
+                    if not self._is_blizzard_still_active(pool_sig, gen_i):
+                        return
+                    newly_resolved = dict(parsed["resolved_by_idx"])
+                    resolved_slots_done.update(int(k) for k in newly_resolved.keys())
+                    if callable(self.on_blizzard_unknown_resolved):
+                        try:
+                            self.on_blizzard_unknown_resolved(pool_sig, newly_resolved, parsed)
+                        except Exception:
+                            pass
+                    if parsed.get("all_resolved"):
+                        return
+                if (
+                    parsed.get("reason") in ("not_gacha_card_scene", "unmatched_unknown_slots", "partial_resolved")
+                    and attempt + 1 < self.max_attempts
+                ):
+                    if self.retry_delay_sec > 0:
+                        time.sleep(self.retry_delay_sec)
+                    continue
+                return
+        finally:
+            should_notify_finish = False
+            with self._lock:
+                if self._in_flight_blizzard_sig == pool_sig and self._gen == gen_i:
+                    self._in_flight_blizzard_sig = None
+                    should_notify_finish = (not self._closed)
+            if should_notify_finish and callable(self.on_blizzard_unknown_finished):
+                try:
+                    self.on_blizzard_unknown_finished(pool_sig, dict(last_parsed))
+                except Exception:
+                    pass
 
     def _run_once(self, seq_i: int, gen_i: int, delay_sec: float) -> None:
         if delay_sec > 0:

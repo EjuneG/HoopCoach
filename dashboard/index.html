@@ -72,6 +72,12 @@
             <polyline points="21 3 21 9 15 9" />
           </svg>
         </button>
+        <button id="btn-open-feedback" class="icon-btn" type="button" title="给军师递纸条 / 反馈与建议" aria-label="给军师递纸条 / 反馈与建议">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.15" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M22 2L11 13" />
+            <polygon points="22 2 15 22 11 13 2 9 22 2" />
+          </svg>
+        </button>
         <button id="btn-theme" class="icon-btn" type="button" title="切换日间/夜间/随系统主题" aria-label="切换日间/夜间/随系统主题"></button>
         <button id="btn-settings" class="icon-btn" type="button" aria-expanded="false" aria-controls="settings-drawer" title="作战室设置" aria-label="作战室设置">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -499,8 +505,9 @@
           <div class="drawer-setting-head">
             <h3 class="drawer-setting-title">排查与诊断</h3>
           </div>
-          <p class="drawer-setting-desc">导出脱敏后的战绩与日志摘要包；遇到数据识别异常或反馈问题时可一键打包发给开发者。</p>
+          <p class="drawer-setting-desc">遇到新剧本适配、识别异常或有顺手好点子可直接递纸条；需要排查复杂问题时也可导出脱敏诊断包。</p>
           <div class="drawer-setting-actions">
+            <button id="btn-settings-open-feedback" class="action-btn action-btn-sm action-btn-primary" type="button">🏀 一键反馈 / 提建议</button>
             <button id="btn-export-diag" class="action-btn action-btn-sm" type="button">导出脱敏诊断包</button>
           </div>
         </section>
@@ -532,6 +539,153 @@
       </div>
 
       <div class="picker-body" id="picker-body"></div>
+    </div>
+  </div>
+
+  <!-- ==================== 玩家无摩擦直投反馈浮层（递战术纸条） ==================== -->
+  <div id="feedback-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="fb-modal-title">
+    <div class="modal-dialog fb-dialog">
+      <div class="modal-head fb-head">
+        <div class="fb-head-left">
+          <span class="fb-head-badge" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <circle cx="18" cy="18" r="13.2" fill="#FF5126" stroke="#162238" stroke-width="2.4" />
+              <path d="M18 4.8V31.2M4.8 18H31.2" stroke="#162238" stroke-width="2" stroke-linecap="round" />
+              <path d="M9.4 8.4C13.6 12.4 13.6 23.6 9.4 27.6" stroke="#162238" stroke-width="2" stroke-linecap="round" />
+              <path d="M26.6 8.4C22.4 12.4 22.4 23.6 26.6 27.6" stroke="#162238" stroke-width="2" stroke-linecap="round" />
+            </svg>
+          </span>
+          <div class="fb-head-copy">
+            <div class="fb-title-row">
+              <h3 class="panel-title fb-title" id="fb-modal-title">给军师递张小纸条</h3>
+              <span class="fb-ver-pill hidden" id="fb-ver-pill"></span>
+            </div>
+            <p class="panel-sub fb-quip" id="fb-quip-line">雪原前线情报？快记下来，顺手贴张图更好定位～</p>
+          </div>
+        </div>
+        <button id="btn-fb-close" class="icon-btn" type="button" title="关闭 (Esc)" aria-label="关闭反馈弹窗">✕</button>
+      </div>
+
+      <!-- 表单主视图 -->
+      <div id="fb-form-view" class="fb-body">
+        <div id="fb-offline-banner" class="fb-offline-banner hidden" role="status">
+          当前为离线静态快照模式：写好内容后可一键带去 GitHub 预填提交，或直接去 Discord 社区甩图聊两句。
+        </div>
+
+        <div class="fb-section">
+          <div class="fb-chips" id="fb-chips" role="radiogroup" aria-label="选择反馈场景"></div>
+        </div>
+
+        <div class="fb-section">
+          <div class="fb-input-head">
+            <label class="fb-label" for="fb-desc-input">想聊点什么</label>
+            <button type="button" class="link-btn fb-title-toggle" id="btn-fb-toggle-title" aria-expanded="false">+ 补充短标题（可选）</button>
+          </div>
+          <div id="fb-title-wrap" class="fb-title-wrap hidden">
+            <input
+              id="fb-title-input"
+              class="ctrl-input fb-title-input"
+              type="text"
+              maxlength="90"
+              placeholder="一句话概括（留空也会自动从正文提炼）"
+              autocomplete="off"
+            />
+          </div>
+          <div class="fb-textarea-wrap">
+            <textarea
+              id="fb-desc-input"
+              class="fb-textarea"
+              rows="4"
+              maxlength="4000"
+              placeholder="比如：雪原第几周、哪个建筑/事件选项没认出来，或提示不太对…写一两句就能发"
+            ></textarea>
+            <span id="fb-char-count" class="fb-char-count hidden" aria-live="polite"></span>
+          </div>
+        </div>
+
+        <div class="fb-section">
+          <input id="fb-shot-file" type="file" accept="image/*" class="hidden" />
+          <div id="fb-shot-zone" class="fb-shot-zone" tabindex="0" aria-label="可选附带截图区域，支持 Ctrl+V 贴图、拖拽图片或点击选图">
+            <div id="fb-shot-empty" class="fb-shot-empty">
+              <svg class="fb-shot-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="3" width="18" height="18" rx="3" ry="3" />
+                <circle cx="8.5" cy="8.5" r="1.5" />
+                <polyline points="21 15 16 10 5 21" />
+              </svg>
+              <span class="fb-shot-hint">顺手附图（可选）：按 <kbd>Ctrl+V</kbd> 直接贴图、拖进来，或</span>
+              <button type="button" class="link-btn fb-shot-pick-btn" id="btn-fb-pick-shot">点击选图</button>
+            </div>
+            <div id="fb-shot-preview" class="fb-shot-preview hidden">
+              <img id="fb-shot-thumb" class="fb-shot-thumb" src="" alt="待随纸条发送的截图预览" />
+              <div class="fb-shot-meta">
+                <div class="fb-shot-name" id="fb-shot-name">已附带截图</div>
+                <div class="fb-shot-size" id="fb-shot-size"></div>
+              </div>
+              <button type="button" class="fb-shot-remove" id="btn-fb-remove-shot" title="移除附图" aria-label="移除附图">× 移除</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="fb-meta-card">
+          <div class="fb-meta-row">
+            <input
+              id="fb-note-input"
+              class="ctrl-input fb-note-input"
+              type="text"
+              maxlength="120"
+              placeholder="留个昵称或联系方式（选填，下次自动记住）"
+              autocomplete="off"
+            />
+          </div>
+          <div class="fb-privacy-row" id="fb-privacy-row">
+            <label class="fb-check-label">
+              <input type="checkbox" id="fb-include-diag" checked />
+              <span>附带本局脱敏进度与当前页信息（不含账号与本机路径）</span>
+            </label>
+            <button type="button" class="link-btn fb-diag-toggle" id="btn-fb-toggle-diag" aria-expanded="false">查看概要 ▾</button>
+          </div>
+          <div id="fb-diag-preview" class="fb-diag-preview hidden"></div>
+        </div>
+
+        <div id="fb-status-bar" class="fb-status-bar hidden" role="alert"></div>
+
+        <div class="fb-foot">
+          <div class="fb-foot-links">
+            <button type="button" class="fb-ghost-link" id="btn-fb-discord-link" title="去 Discord 社区发图聊天">💬 Discord 社区</button>
+            <button type="button" class="fb-ghost-link" id="btn-fb-github-link" title="改用浏览器前往 GitHub 提交">🌐 GitHub 网页版</button>
+          </div>
+          <div class="fb-foot-actions">
+            <button type="button" class="action-btn" id="btn-fb-cancel">取消</button>
+            <button type="button" class="action-btn action-btn-primary fb-submit-btn" id="btn-fb-submit">🏀 递出纸条 · 免登直投</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 页内感谢卡视图 -->
+      <div id="fb-success-view" class="fb-body fb-success-view hidden">
+        <div class="fb-success-hero">
+          <div class="fb-success-orb" aria-hidden="true">🏀</div>
+          <h4 class="fb-success-title" id="fb-success-title">传球到位！已记入战术板</h4>
+          <p class="fb-success-sub" id="fb-success-sub">你的纸条已经稳稳送到，感谢一起把军师越调越顺手～</p>
+          <div class="fb-success-pills">
+            <span class="badge badge-accent hidden" id="fb-success-count-pill"></span>
+            <span class="badge badge-green hidden" id="fb-success-img-pill">📸 附图已随纸条送达</span>
+          </div>
+          <p class="fb-success-note hidden" id="fb-success-note"></p>
+        </div>
+
+        <div class="fb-success-actions">
+          <button type="button" class="action-btn fb-succ-btn" id="btn-fb-copy-num">📋 复制编号</button>
+          <button type="button" class="action-btn fb-succ-btn" id="btn-fb-open-issue">🔗 查看进展</button>
+          <button type="button" class="action-btn fb-succ-btn" id="btn-fb-open-discord">💬 去 Discord 甩图聊两句</button>
+          <button type="button" class="action-btn fb-succ-btn" id="btn-fb-write-another">✍️ 再写一条</button>
+        </div>
+
+        <div class="fb-foot fb-foot-success">
+          <span class="panel-sub" id="fb-success-foot-tip">快捷键 Esc 也可随时收起</span>
+          <button type="button" class="action-btn action-btn-primary" id="btn-fb-done">完成</button>
+        </div>
+      </div>
     </div>
   </div>
 

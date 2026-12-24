@@ -78,7 +78,11 @@ def _raw_http_request(
         raw_body = body.encode("utf-8") if isinstance(body, str) else body
         if raw_body is not None and "Content-Type" not in req_headers:
             req_headers["Content-Type"] = "application/json"
-        conn.request(method, path, body=raw_body, headers=req_headers)
+        try:
+            conn.request(method, path, body=raw_body, headers=req_headers)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            # 服务端校验 Content-Length 超限后可能提前回写 413 并关闭写端，继续读取完整响应
+            pass
         resp = conn.getresponse()
         data = resp.read()
         resp_hdrs = {k.lower(): v for k, v in resp.getheaders()}
@@ -1098,6 +1102,213 @@ class TestDashboardApiAndConcurrency(unittest.TestCase):
                 self.assertIsInstance(meta_after["pools_mtime"], (int, float))
         finally:
             mon.close()
+
+    def test_feedback_meta_and_submit_api(self):
+        """验证作战室 GET /api/feedback/meta 与 POST /api/feedback 全流程（成功/附截图/空标题兜底/去重/安全与异常降级）。"""
+        import base64
+        import issue_reporter as ir
+        import platform_compat as pc
+
+        launcher_ui_path = os.path.join(self.cfg_dir, "launcher_ui.json")
+        with open(launcher_ui_path, "w", encoding="utf-8") as f:
+            json.dump({"theme_mode": "dark", "feedback_reporter_note": "球馆老友", "feedback_submit_count": 2}, f)
+
+        log_fp = os.path.join(self.logs_dir, "12_24___18_00_00___log.txt")
+        with open(log_fp, "w", encoding="utf-8") as f:
+            f.write(
+                "[12-24 18:00:01]:[INFO] request_call:    education.cs_start_education { initactor_cfg_id = 1002 }\n"
+                "[12-24 18:00:02]:[INFO][EDU_MODEL] chapter_cfg_id = 6, experience_round = 12\n"
+            )
+
+        fake_meta = {
+            "app_name": "HoopCoach",
+            "version": "v0.28.0",
+            "github_repo": "EjuneG/HoopCoach",
+            "feedback_worker_url": "https://api.614614614.xyz",
+            "feedback_app_key": "test-key",
+            "discord_url": "https://discord.gg/h7N4PQKfF8",
+        }
+
+        with (
+            mock.patch.object(pc, "BASE_DIR", self.base_dir),
+            mock.patch.object(pc, "CONFIG_DIR", self.cfg_dir),
+            mock.patch.object(ir, "load_app_meta", return_value=fake_meta),
+        ):
+            # 1. GET /api/feedback/meta 返回完整元数据与当前实时概要
+            st_meta, _, raw_meta = _raw_http_request(self.port, "GET", "/api/feedback/meta")
+            self.assertEqual(st_meta, 200)
+            meta_body = json.loads(raw_meta.decode("utf-8"))
+            self.assertTrue(meta_body["ok"])
+            self.assertEqual(meta_body["version"], "v0.28.0")
+            self.assertTrue(meta_body["worker_enabled"])
+            self.assertEqual(meta_body["github_repo"], "EjuneG/HoopCoach")
+            self.assertEqual(meta_body["discord_url"], "https://discord.gg/h7N4PQKfF8")
+            self.assertEqual(meta_body["saved_reporter_note"], "球馆老友")
+            self.assertEqual(meta_body["submit_count"], 2)
+            self.assertGreaterEqual(len(meta_body["categories"]), 5)
+            self.assertEqual(meta_body["categories"][0]["key"], "new_season")
+            self.assertEqual(meta_body["live_summary"]["status"], "running_edu")
+            self.assertEqual(meta_body["live_summary"]["round"], 12)
+            self.assertEqual(meta_body["live_summary"]["exp_round"], 20)
+
+            # 2. 空标题 + 空描述 -> 400；跨站 Origin -> 403；超 512 KB -> 413
+            st_empty, _, raw_empty = _raw_http_request(
+                self.port, "POST", "/api/feedback", json.dumps({"category": "new_season", "title": "", "description": "   "})
+            )
+            self.assertEqual(st_empty, 400)
+            self.assertFalse(json.loads(raw_empty.decode("utf-8"))["ok"])
+
+            st_csrf, _, _ = _raw_http_request(
+                self.port,
+                "POST",
+                "/api/feedback",
+                json.dumps({"category": "new_season", "description": "测试"}),
+                headers={"Origin": "https://evil.example.com"},
+            )
+            self.assertEqual(st_csrf, 403)
+
+            st_big, _, _ = _raw_http_request(
+                self.port,
+                "POST",
+                "/api/feedback",
+                json.dumps({"category": "new_season", "description": "x" * (520 * 1024)}),
+            )
+            self.assertEqual(st_big, 413)
+
+            # 3. 正常免登直投 + 空标题自动兜底 + 附带截图经 encode_screenshot_for_upload 二次规范压缩
+            from PIL import Image
+
+            img_buf = io.BytesIO()
+            Image.new("RGBA", (1400, 780), (42, 98, 210, 255)).save(img_buf, format="PNG")
+            data_url_png = "data:image/png;base64," + base64.b64encode(img_buf.getvalue()).decode("ascii")
+
+            captured_calls: list[dict] = []
+
+            def _fake_submit(worker_url, category_key, title, description, **kwargs):
+                captured_calls.append(
+                    {
+                        "worker_url": worker_url,
+                        "category_key": category_key,
+                        "title": title,
+                        "description": description,
+                        **kwargs,
+                    }
+                )
+                return True, {
+                    "ok": True,
+                    "issue_number": 99,
+                    "issue_url": "https://github.com/EjuneG/HoopCoach/issues/99",
+                    "image_url": "https://api.614614614.xyz/api/feedback-img/abcdef0123456789abcdef0123456789.jpg",
+                }
+
+            with mock.patch.object(ir, "submit_feedback_via_worker", side_effect=_fake_submit):
+                st_ok, _, raw_ok = _raw_http_request(
+                    self.port,
+                    "POST",
+                    "/api/feedback",
+                    json.dumps(
+                        {
+                            "category": "new_season",
+                            "title": "",
+                            "description": "雪原第3周建筑升级角标位置偏了一点\n顺手附上截图",
+                            "reporter_note": "雪原小队长",
+                            "include_diag": True,
+                            "dashboard_view": "runs",
+                            "screenshot_b64": data_url_png,
+                            "screenshot_mime": "image/png",
+                        }
+                    ),
+                )
+
+            self.assertEqual(st_ok, 200)
+            res_ok = json.loads(raw_ok.decode("utf-8"))
+            self.assertTrue(res_ok["ok"])
+            self.assertEqual(res_ok["issue_number"], 99)
+            self.assertEqual(res_ok["submit_count"], 3)
+            self.assertFalse(res_ok["deduplicated"])
+            self.assertIn("/api/feedback-img/", res_ok["image_url"])
+
+            self.assertEqual(len(captured_calls), 1)
+            call = captured_calls[0]
+            self.assertEqual(call["source"], "dashboard")
+            self.assertEqual(call["category_key"], "new_season")
+            self.assertTrue(call["title"].startswith("雪原第3周建筑升级角标"))
+            self.assertEqual(call["diag_info"]["active_view_mode"], "dashboard:runs")
+            self.assertEqual(call["state_snapshot"]["dashboard_context"]["dashboard_view"], "runs")
+            self.assertEqual(call["state_snapshot"]["dashboard_context"]["runs_count"], 1)
+            self.assertEqual(call["log_path"], log_fp)
+            self.assertEqual(call["screenshot_mime"], "image/jpeg")
+            self.assertTrue(call["screenshot_b64"])
+            decoded_shot = base64.b64decode(call["screenshot_b64"])
+            self.assertTrue(decoded_shot.startswith(b"\xff\xd8\xff"))
+            self.assertLessEqual(len(decoded_shot), 180_000)
+
+            # 校验 launcher_ui.json 仅增量更新昵称与次数，原 theme_mode 零破坏
+            with open(launcher_ui_path, "r", encoding="utf-8") as f:
+                saved_ui = json.load(f)
+            self.assertEqual(saved_ui["theme_mode"], "dark")
+            self.assertEqual(saved_ui["feedback_reporter_note"], "雪原小队长")
+            self.assertEqual(saved_ui["feedback_submit_count"], 3)
+
+            # 4. 去重命中时透传 deduplicated=True 且不重复累加本地次数
+            with mock.patch.object(
+                ir,
+                "submit_feedback_via_worker",
+                return_value=(
+                    True,
+                    {
+                        "ok": True,
+                        "issue_number": 99,
+                        "issue_url": "https://github.com/EjuneG/HoopCoach/issues/99",
+                        "deduplicated": True,
+                    },
+                ),
+            ):
+                st_dup, _, raw_dup = _raw_http_request(
+                    self.port,
+                    "POST",
+                    "/api/feedback",
+                    json.dumps({"category": "new_season", "description": "同款连点反馈"}),
+                )
+            self.assertEqual(st_dup, 200)
+            res_dup = json.loads(raw_dup.decode("utf-8"))
+            self.assertTrue(res_dup["ok"])
+            self.assertTrue(res_dup["deduplicated"])
+            self.assertEqual(res_dup["submit_count"], 3)
+
+            # 5. Worker 失败与异常抛出时优雅降级 502 并附带 GitHub 预填兜底链接
+            with mock.patch.object(
+                ir,
+                "submit_feedback_via_worker",
+                return_value=(False, {"error": "上游暂时超时"}),
+            ):
+                st_fail, _, raw_fail = _raw_http_request(
+                    self.port,
+                    "POST",
+                    "/api/feedback",
+                    json.dumps({"category": "advice", "description": "第12训推荐有点奇怪"}),
+                )
+            self.assertEqual(st_fail, 502)
+            res_fail = json.loads(raw_fail.decode("utf-8"))
+            self.assertFalse(res_fail["ok"])
+            self.assertIn("上游暂时超时", res_fail["error"])
+            self.assertTrue(res_fail.get("fallback_github_url", "").startswith("https://github.com/EjuneG/HoopCoach/issues/new?"))
+
+            with mock.patch.object(
+                ir,
+                "submit_feedback_via_worker",
+                side_effect=RuntimeError("unexpected boom"),
+            ):
+                st_exc, _, raw_exc = _raw_http_request(
+                    self.port,
+                    "POST",
+                    "/api/feedback",
+                    json.dumps({"category": "feature", "description": "希望增加夜间柔和配色"}),
+                )
+            self.assertEqual(st_exc, 502)
+            res_exc = json.loads(raw_exc.decode("utf-8"))
+            self.assertFalse(res_exc["ok"])
+            self.assertIn("unexpected boom", res_exc["error"])
 
 
 if __name__ == "__main__":

@@ -2,11 +2,12 @@
  * HoopCoach Edge Relay — Cloudflare Worker (Zero-Dependency ESM)
  *
  * 功能：
- * 1. `POST /` | `POST /api/feedback`：客户端免登一键提交脱敏 Bug / 改进建议，自动创建 GitHub Issue；
- * 2. `GET /manifest.json`：边缘缓存加速转发 GitHub Release `manifest.json`，顺带按当日盐值哈希记录客户端去重日活（不存 IP、零客户端 ID）；
- * 3. `POST /pv`：官网零 Cookie 访客与下载点击计数（仅记录当日不可逆哈希与来源域名，不存 IP）；
- * 4. `GET /stats`：仅作者凭 `STATS_KEY` 查询的聚合报表接口（软件 DAU/版本分布 + 官网 UV/PV/下载点击/来源）；
- * 5. `GET/PUT /api/sync`：零知识端到端加密多端云漫游盲存接口（128 KB 上限、IP 限流与版本号乐观锁）。
+ * 1. `POST /` | `POST /api/feedback`：客户端免登一键提交脱敏 Bug / 改进建议，支持短窗防连点去重与可选附带截图盲存，自动创建 GitHub Issue；
+ * 2. `GET /api/feedback-img/<token>.(jpg|png)`：公开只读返回反馈附带临时截图（30 天自动过期清理）；
+ * 3. `GET /manifest.json`：边缘缓存加速转发 GitHub Release `manifest.json`，顺带按当日盐值哈希记录客户端去重日活（不存 IP、零客户端 ID）；
+ * 4. `POST /pv`：官网零 Cookie 访客与下载点击计数（仅记录当日不可逆哈希与来源域名，不存 IP）；
+ * 5. `GET /stats`：仅作者凭 `STATS_KEY` 查询的聚合报表接口（软件 DAU/版本分布 + 官网 UV/PV/下载点击/来源）；
+ * 6. `GET/PUT /api/sync`：零知识端到端加密多端云漫游盲存接口（128 KB 上限、IP 限流与版本号乐观锁）。
  *
  * 需要在 Cloudflare Worker -> Settings -> Variables and Secrets 中配置：
  * - GitHub 鉴权（二选一，优先使用 GitHub App Bot 身份发帖，显示为 `<app>[bot]`）：
@@ -23,7 +24,8 @@
  * - STATS_DB     (D1 Binding, 可选): 绑定的 Cloudflare D1 数据库（未绑定时所有接口照常工作，仅跳过统计）
  */
 
-const MAX_PAYLOAD_BYTES = 120 * 1024;
+const MAX_PAYLOAD_BYTES = 420 * 1024;
+const MAX_FEEDBACK_IMAGE_BYTES = 220 * 1024;
 const MAX_PV_BYTES = 2 * 1024;
 const MAX_SYNC_PAYLOAD_BYTES = 128 * 1024;
 const MAX_SYNC_BODY_BYTES = 144 * 1024;
@@ -35,9 +37,16 @@ const SYNC_RATE_MAX_REQ = 30;
 const MANIFEST_CACHE_TTL_SEC = 180;
 const VISITOR_RETENTION_DAYS = 90;
 const SYNC_SLOT_RETENTION_DAYS = 180;
+const FEEDBACK_IMAGE_RETENTION_DAYS = 30;
+const FEEDBACK_IMAGE_CACHE_TTL_SEC = 86400;
 const SYNC_PRUNE_INTERVAL_MS = 6 * 3600 * 1000;
+const FEEDBACK_DEDUP_WINDOW_MS = 120 * 1000;
+const FEEDBACK_DEDUP_MAX_ENTRIES = 500;
 
 const SLOT_ID_RE = /^[0-9a-f]{64}$/;
+const FEEDBACK_IMAGE_TOKEN_RE = /^[0-9a-f]{32}$/;
+const FEEDBACK_IMAGE_ROUTE_RE = /^\/api\/feedback-img\/([^/]+)\.(jpg|png)$/;
+const DATA_IMAGE_URI_PREFIX_RE = /^data:image\/[a-zA-Z0-9.+-]+;base64,/i;
 const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{4})$/;
 
 const DEFAULT_SITE_ORIGINS = [
@@ -47,6 +56,8 @@ const DEFAULT_SITE_ORIGINS = [
 const ipBuckets = new Map();
 const pvIpBuckets = new Map();
 const syncIpBuckets = new Map();
+const feedbackDedupCache = new Map();
+const feedbackInFlight = new Map();
 let lastSyncPruneMs = 0;
 
 // GitHub App Installation Token 内存缓存（按 appId:installationId 索引，提前 120 秒刷新）
@@ -60,10 +71,19 @@ const PKCS8_RSA_ALGO_HEADER = new Uint8Array([
 ]);
 
 const CATEGORY_META = {
+  new_season: { prefix: "[新剧本]", label: "❄️ 新剧本适配", ghLabels: ["bug", "new-season", "from-app"] },
+  badge_offset: { prefix: "[角标偏移]", label: "📐 角标没出/偏了", ghLabels: ["bug", "ui", "from-app"] },
+  advice: { prefix: "[策略建议]", label: "🧮 建议算得怪", ghLabels: ["enhancement", "from-app"] },
+  recognition: { prefix: "[识别异常]", label: "🃏 识别/战绩异常", ghLabels: ["bug", "from-app"] },
+  feature: { prefix: "[建议]", label: "💡 点子/许愿", ghLabels: ["enhancement", "from-app"] },
   bug: { prefix: "[Bug]", label: "🐛 Bug 反馈", ghLabels: ["bug", "from-app"] },
-  badge_offset: { prefix: "[角标偏移]", label: "📐 角标位置偏移", ghLabels: ["bug", "ui", "from-app"] },
-  feature: { prefix: "[建议]", label: "💡 功能改进建议", ghLabels: ["enhancement", "from-app"] },
   crash: { prefix: "[自动报错]", label: "🚨 程序异常自动上报", ghLabels: ["bug", "auto-report", "from-app"] },
+};
+
+const SOURCE_LABELS = {
+  desktop: "桌面客户端一键直投",
+  dashboard: "作战室网页一键直投",
+  bootstrap: "启动器异常上报",
 };
 
 function corsHeaders() {
@@ -451,15 +471,26 @@ async function handleStatsRequest(request, env, ctx) {
   const startDay = getBeijingDay(nowMs - (days - 1) * 86400 * 1000);
   const pruneBefore = getBeijingDay(nowMs - VISITOR_RETENTION_DAYS * 86400 * 1000);
   const syncPruneBefore = new Date(nowMs - SYNC_SLOT_RETENTION_DAYS * 86400 * 1000).toISOString();
+  const feedbackImagePruneBefore = new Date(
+    nowMs - FEEDBACK_IMAGE_RETENTION_DAYS * 86400 * 1000
+  ).toISOString();
 
-  // 顺手异步清理超过 90 天的临时哈希行及超过 180 天的陈旧云漫游槽位，保持数据最小化留存
-  const pruneTask = env.STATS_DB.batch([
-    env.STATS_DB.prepare("DELETE FROM app_daily_visitors WHERE day < ?1").bind(pruneBefore),
-    env.STATS_DB.prepare("DELETE FROM site_daily_visitors WHERE day < ?1").bind(pruneBefore),
-    env.STATS_DB.prepare("DELETE FROM sync_slots WHERE updated_at < ?1").bind(syncPruneBefore),
-  ]).catch((err) => {
-    logWorkerError("stats_prune_failed", err);
-  });
+  // 顺手异步清理超过 90 天的临时哈希行、超过 180 天的陈旧云漫游槽位及超过 30 天的反馈临时截图
+  const pruneTask = Promise.allSettled([
+    env.STATS_DB.batch([
+      env.STATS_DB.prepare("DELETE FROM app_daily_visitors WHERE day < ?1").bind(pruneBefore),
+      env.STATS_DB.prepare("DELETE FROM site_daily_visitors WHERE day < ?1").bind(pruneBefore),
+      env.STATS_DB.prepare("DELETE FROM sync_slots WHERE updated_at < ?1").bind(syncPruneBefore),
+    ]).catch((err) => {
+      logWorkerError("stats_prune_failed", err);
+    }),
+    env.STATS_DB.prepare("DELETE FROM feedback_images WHERE created_at < ?1")
+      .bind(feedbackImagePruneBefore)
+      .run()
+      .catch((err) => {
+        logWorkerError("stats_feedback_image_prune_failed", err);
+      }),
+  ]);
   if (ctx && typeof ctx.waitUntil === "function") {
     ctx.waitUntil(pruneTask);
   }
@@ -585,19 +616,53 @@ async function handleStatsRequest(request, env, ctx) {
   );
 }
 
-function buildIssueBody(payload, catMeta) {
+export function deriveTitleFromDescription(description, maxLen = 36) {
+  const sanitized = sanitizeText(description == null ? "" : String(description));
+  const lines = sanitized.split(/\r?\n/);
+  let firstLine = "";
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed) {
+      firstLine = trimmed;
+      break;
+    }
+  }
+  if (!firstLine) return "";
+  const normalized = firstLine.replace(/\s+/g, " ").trim();
+  const cleaned =
+    normalized.replace(/^[\s\-*#•·,，.。:：;；!！?？]+|[\s,，.。:：;；!！?？]+$/g, "").trim() || normalized;
+  const chars = Array.from(cleaned);
+  if (chars.length <= maxLen) return cleaned;
+  return chars.slice(0, maxLen).join("").trim();
+}
+
+function formatFeedbackSource(rawSource) {
+  const key = String(rawSource || "").trim().toLowerCase();
+  if (!key) return "客户端一键直投";
+  if (Object.prototype.hasOwnProperty.call(SOURCE_LABELS, key)) {
+    return SOURCE_LABELS[key];
+  }
+  const safe = sanitizeText(key).replace(/[^\w\-.:/]/g, "").slice(0, 32);
+  return safe ? `客户端一键直投 · ${safe}` : "客户端一键直投";
+}
+
+function buildIssueBody(payload, catMeta, { imageUrl = "" } = {}) {
   const desc = clipText(payload.description, 4000) || "（未填写详细描述）";
   const envMd = clipText(payload.env_markdown, 4000);
   const stateSnap = clipText(payload.state_snapshot, 10000);
   const compactLog = clipText(payload.compact_log, 30000);
   const runtimeErr = clipText(payload.runtime_error, 6000);
   const contact = clipText(payload.reporter_note, 120);
+  const sourceLabel = formatFeedbackSource(payload.source);
 
   const sections = [
-    `### 反馈类型\n${catMeta.label}（客户端一键直投）`,
+    `### 反馈类型\n${catMeta.label}（${sourceLabel}）`,
     `### 问题描述 / 复现步骤\n${desc}`,
   ];
 
+  if (imageUrl) {
+    sections.push(`### 玩家附带画面（30 天自动清理）\n![玩家附带画面](${imageUrl})`);
+  }
   if (contact) {
     sections.push(`### 反馈人备注\n${contact}`);
   }
@@ -625,6 +690,184 @@ function buildIssueBody(payload, catMeta) {
     body = `${body.slice(0, MAX_BODY_CHARS)}\n\n> ⚠️ 诊断附带内容已按上限自动截断。\n`;
   }
   return body;
+}
+
+function detectImageMagic(bytes) {
+  if (!(bytes instanceof Uint8Array)) return null;
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return { mime: "image/jpeg", ext: "jpg" };
+  }
+  if (
+    bytes.length >= 4 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47
+  ) {
+    return { mime: "image/png", ext: "png" };
+  }
+  return null;
+}
+
+function generateFeedbackImageToken() {
+  const raw = new Uint8Array(16);
+  crypto.getRandomValues(raw);
+  return Array.from(raw)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+async function storeFeedbackImageIfPresent(request, env, payload) {
+  if (payload.screenshot_b64 == null) {
+    return { imageUrl: "", token: "", skippedReason: "" };
+  }
+  if (typeof payload.screenshot_b64 !== "string") {
+    return { imageUrl: "", token: "", skippedReason: "invalid_base64" };
+  }
+  const rawInput = payload.screenshot_b64.trim();
+  if (!rawInput) {
+    return { imageUrl: "", token: "", skippedReason: "" };
+  }
+
+  const rawMime = payload.screenshot_mime == null ? "" : String(payload.screenshot_mime).trim().toLowerCase();
+  if (rawMime && rawMime !== "image/jpeg" && rawMime !== "image/png") {
+    return { imageUrl: "", token: "", skippedReason: "unsupported_mime" };
+  }
+
+  if (!env || !env.STATS_DB) {
+    return { imageUrl: "", token: "", skippedReason: "storage_unavailable" };
+  }
+
+  const stripped = rawInput.replace(DATA_IMAGE_URI_PREFIX_RE, "").replace(/\s+/g, "");
+  if (!stripped || !isValidBase64(stripped)) {
+    return { imageUrl: "", token: "", skippedReason: "invalid_base64" };
+  }
+
+  let bytes;
+  try {
+    bytes = base64ToBytes(stripped);
+  } catch {
+    return { imageUrl: "", token: "", skippedReason: "invalid_base64" };
+  }
+  if (!bytes.byteLength) {
+    return { imageUrl: "", token: "", skippedReason: "invalid_base64" };
+  }
+  if (bytes.byteLength > MAX_FEEDBACK_IMAGE_BYTES) {
+    return { imageUrl: "", token: "", skippedReason: "image_too_large" };
+  }
+
+  const detected = detectImageMagic(bytes);
+  if (!detected) {
+    return { imageUrl: "", token: "", skippedReason: "invalid_image_magic" };
+  }
+
+  const token = generateFeedbackImageToken();
+  const createdAt = new Date().toISOString();
+  try {
+    await env.STATS_DB.prepare(
+      "INSERT INTO feedback_images (token, mime, data_b64, size_bytes, created_at) VALUES (?1, ?2, ?3, ?4, ?5)"
+    )
+      .bind(token, detected.mime, stripped, bytes.byteLength, createdAt)
+      .run();
+  } catch (err) {
+    logWorkerError("feedback_image_store_failed", err);
+    return { imageUrl: "", token: "", skippedReason: "storage_write_failed" };
+  }
+
+  const origin = new URL(request.url).origin;
+  return {
+    imageUrl: `${origin}/api/feedback-img/${token}.${detected.ext}`,
+    token,
+    skippedReason: "",
+  };
+}
+
+async function handleFeedbackImageGetRequest(request, path, env) {
+  const noSniff = { "X-Content-Type-Options": "nosniff" };
+  const match = path.match(FEEDBACK_IMAGE_ROUTE_RE);
+  if (!match) {
+    return jsonResp({ ok: false, error: "Not Found" }, 404, noSniff);
+  }
+  const token = match[1];
+  const ext = match[2];
+  if (!FEEDBACK_IMAGE_TOKEN_RE.test(token)) {
+    return jsonResp({ ok: false, error: "Not Found" }, 404, noSniff);
+  }
+  if (!env || !env.STATS_DB) {
+    return jsonResp({ ok: false, error: "Not Found" }, 404, noSniff);
+  }
+
+  let row;
+  try {
+    row = await env.STATS_DB.prepare(
+      "SELECT token, mime, data_b64, size_bytes, created_at FROM feedback_images WHERE token = ?1"
+    )
+      .bind(token)
+      .first();
+  } catch (err) {
+    logWorkerError("feedback_image_get_failed", err, { token_prefix: token.slice(0, 8) });
+    return jsonResp({ ok: false, error: "image_storage_error" }, 500, noSniff);
+  }
+
+  if (!row) {
+    return jsonResp({ ok: false, error: "Not Found" }, 404, noSniff);
+  }
+
+  const mime = row.mime === "image/png" ? "image/png" : row.mime === "image/jpeg" ? "image/jpeg" : "";
+  const expectedExt = mime === "image/png" ? "png" : mime === "image/jpeg" ? "jpg" : "";
+  if (!mime || ext !== expectedExt) {
+    return jsonResp({ ok: false, error: "Not Found" }, 404, noSniff);
+  }
+
+  const createdMs = Date.parse(String(row.created_at || ""));
+  if (!Number.isFinite(createdMs) || Date.now() - createdMs > FEEDBACK_IMAGE_RETENTION_DAYS * 86400 * 1000) {
+    return jsonResp({ ok: false, error: "Not Found" }, 404, noSniff);
+  }
+
+  let bytes;
+  try {
+    bytes = base64ToBytes(row.data_b64);
+  } catch (err) {
+    logWorkerError("feedback_image_decode_failed", err, { token_prefix: token.slice(0, 8) });
+    return jsonResp({ ok: false, error: "Not Found" }, 404, noSniff);
+  }
+
+  return new Response(request.method === "HEAD" ? null : bytes, {
+    status: 200,
+    headers: {
+      "Content-Type": mime,
+      "Cache-Control": `public, max-age=${FEEDBACK_IMAGE_CACHE_TTL_SEC}`,
+      "X-Content-Type-Options": "nosniff",
+      ...corsHeaders(),
+    },
+  });
+}
+
+function pruneFeedbackDedupCache(nowMs = Date.now()) {
+  for (const [key, entry] of feedbackDedupCache.entries()) {
+    if (!entry || nowMs - entry.createdAtMs >= FEEDBACK_DEDUP_WINDOW_MS) {
+      feedbackDedupCache.delete(key);
+    }
+  }
+  while (feedbackDedupCache.size > FEEDBACK_DEDUP_MAX_ENTRIES) {
+    const oldestKey = feedbackDedupCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    feedbackDedupCache.delete(oldestKey);
+  }
+}
+
+async function computeFeedbackDedupKey(clientIp, catKey, cleanTitle, cleanDesc) {
+  const material = `${catKey}\n${cleanTitle}\n${String(cleanDesc || "").slice(0, 400)}`;
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(material));
+  const hex = Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  return `${clientIp || "unknown"}::${hex}`;
+}
+
+export function resetFeedbackDedupCache() {
+  feedbackDedupCache.clear();
+  feedbackInFlight.clear();
 }
 
 function bytesToBase64Url(bytes) {
@@ -1159,7 +1402,12 @@ export default {
         stats_key_configured: Boolean((env.STATS_KEY || "").trim()),
         manifest_proxy: true,
         sync_enabled: Boolean(env.STATS_DB),
+        feedback_image_enabled: Boolean(env.STATS_DB),
       });
+    }
+
+    if ((request.method === "GET" || request.method === "HEAD") && path.startsWith("/api/feedback-img/")) {
+      return handleFeedbackImageGetRequest(request, path, env);
     }
 
     if (request.method === "GET" && path === "/manifest.json") {
@@ -1203,7 +1451,7 @@ export default {
 
     const contentLen = Number(request.headers.get("Content-Length") || "0");
     if (Number.isFinite(contentLen) && contentLen > MAX_PAYLOAD_BYTES) {
-      return jsonResp({ ok: false, error: "提交数据超过大小上限 (120 KB)" }, 413);
+      return jsonResp({ ok: false, error: "提交数据超过大小上限 (420 KB)" }, 413);
     }
 
     let rawText = "";
@@ -1213,7 +1461,7 @@ export default {
       return jsonResp({ ok: false, error: "无法读取请求正文" }, 400);
     }
     if (new TextEncoder().encode(rawText).byteLength > MAX_PAYLOAD_BYTES) {
-      return jsonResp({ ok: false, error: "提交数据超过大小上限 (120 KB)" }, 413);
+      return jsonResp({ ok: false, error: "提交数据超过大小上限 (420 KB)" }, 413);
     }
 
     let payload;
@@ -1226,46 +1474,137 @@ export default {
       return jsonResp({ ok: false, error: "无效的请求体" }, 400);
     }
 
-    const catKey = CATEGORY_META[payload.category] ? payload.category : "bug";
+    const catKey = Object.prototype.hasOwnProperty.call(CATEGORY_META, payload.category)
+      ? payload.category
+      : "bug";
     const catMeta = CATEGORY_META[catKey];
+    const cleanDesc = clipText(payload.description, 4000);
     let cleanTitle = clipText(payload.title, 120).replace(/[\r\n]+/g, " ").trim();
     if (!cleanTitle) {
-      return jsonResp({ ok: false, error: "请填写简短标题后再提交" }, 400);
+      cleanTitle = deriveTitleFromDescription(payload.description, 36);
+    }
+    if (!cleanTitle) {
+      return jsonResp({ ok: false, error: "请填写问题描述或简短标题后再提交" }, 400);
     }
     if (!cleanTitle.startsWith("[")) {
       cleanTitle = `${catMeta.prefix} ${cleanTitle}`;
     }
 
-    const body = buildIssueBody(payload, catMeta);
-    const res = await createGitHubIssue(env, {
-      title: cleanTitle,
-      body,
-      labels: catMeta.ghLabels,
-    });
-
-    if (!res.ok) {
-      return jsonResp({ ok: false, error: res.error }, res.status || 502);
+    const nowMs = Date.now();
+    pruneFeedbackDedupCache(nowMs);
+    const dedupKey = await computeFeedbackDedupKey(clientIp, catKey, cleanTitle, cleanDesc);
+    const cachedDedup = feedbackDedupCache.get(dedupKey);
+    if (cachedDedup && nowMs - cachedDedup.createdAtMs < FEEDBACK_DEDUP_WINDOW_MS) {
+      return jsonResp(
+        {
+          ok: true,
+          issue_number: cachedDedup.issue_number,
+          issue_url: cachedDedup.issue_url,
+          deduplicated: true,
+        },
+        200
+      );
     }
-    return jsonResp(
-      {
+
+    const inFlight = feedbackInFlight.get(dedupKey);
+    if (inFlight) {
+      const settled = await inFlight;
+      if (settled && settled.ok) {
+        return jsonResp(
+          {
+            ok: true,
+            issue_number: settled.issue_number,
+            issue_url: settled.issue_url,
+            deduplicated: true,
+          },
+          200
+        );
+      }
+    }
+
+    let resolveInFlight;
+    const inFlightPromise = new Promise((resolve) => {
+      resolveInFlight = resolve;
+    });
+    feedbackInFlight.set(dedupKey, inFlightPromise);
+
+    try {
+      const imageRes = await storeFeedbackImageIfPresent(request, env, payload);
+      const body = buildIssueBody(payload, catMeta, { imageUrl: imageRes.imageUrl });
+      const res = await createGitHubIssue(env, {
+        title: cleanTitle,
+        body,
+        labels: catMeta.ghLabels,
+      });
+
+      if (!res.ok) {
+        if (imageRes.token && env && env.STATS_DB) {
+          const cleanupTask = env.STATS_DB.prepare("DELETE FROM feedback_images WHERE token = ?1")
+            .bind(imageRes.token)
+            .run()
+            .catch(() => {});
+          if (ctx && typeof ctx.waitUntil === "function") {
+            ctx.waitUntil(cleanupTask);
+          } else {
+            await cleanupTask;
+          }
+        }
+        resolveInFlight({ ok: false });
+        return jsonResp({ ok: false, error: res.error }, res.status || 502);
+      }
+
+      const savedEntry = {
+        issue_number: res.issue_number,
+        issue_url: res.issue_url,
+        createdAtMs: Date.now(),
+      };
+      feedbackDedupCache.set(dedupKey, savedEntry);
+      pruneFeedbackDedupCache(savedEntry.createdAtMs);
+      resolveInFlight({ ok: true, issue_number: res.issue_number, issue_url: res.issue_url });
+
+      const respBody = {
         ok: true,
         issue_number: res.issue_number,
         issue_url: res.issue_url,
-      },
-      201
-    );
+      };
+      if (imageRes.imageUrl) {
+        respBody.image_url = imageRes.imageUrl;
+      }
+      if (imageRes.skippedReason) {
+        respBody.image_skipped_reason = imageRes.skippedReason;
+      }
+      return jsonResp(respBody, 201);
+    } catch (err) {
+      resolveInFlight({ ok: false });
+      throw err;
+    } finally {
+      if (feedbackInFlight.get(dedupKey) === inFlightPromise) {
+        feedbackInFlight.delete(dedupKey);
+      }
+    }
   },
 
   async scheduled(event, env, ctx) {
     if (!env || !env.STATS_DB) return;
     const nowMs = Date.now();
     const pruneBefore = getBeijingDay(nowMs - VISITOR_RETENTION_DAYS * 86400 * 1000);
-    const pruneTask = env.STATS_DB.batch([
-      env.STATS_DB.prepare("DELETE FROM app_daily_visitors WHERE day < ?1").bind(pruneBefore),
-      env.STATS_DB.prepare("DELETE FROM site_daily_visitors WHERE day < ?1").bind(pruneBefore),
-    ]).catch((err) => {
-      logWorkerError("scheduled_visitor_prune_failed", err);
-    });
+    const feedbackImagePruneBefore = new Date(
+      nowMs - FEEDBACK_IMAGE_RETENTION_DAYS * 86400 * 1000
+    ).toISOString();
+    const pruneTask = Promise.allSettled([
+      env.STATS_DB.batch([
+        env.STATS_DB.prepare("DELETE FROM app_daily_visitors WHERE day < ?1").bind(pruneBefore),
+        env.STATS_DB.prepare("DELETE FROM site_daily_visitors WHERE day < ?1").bind(pruneBefore),
+      ]).catch((err) => {
+        logWorkerError("scheduled_visitor_prune_failed", err);
+      }),
+      env.STATS_DB.prepare("DELETE FROM feedback_images WHERE created_at < ?1")
+        .bind(feedbackImagePruneBefore)
+        .run()
+        .catch((err) => {
+          logWorkerError("scheduled_feedback_image_prune_failed", err);
+        }),
+    ]);
     if (ctx && typeof ctx.waitUntil === "function") {
       ctx.waitUntil(pruneTask);
     } else {

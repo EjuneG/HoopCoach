@@ -1650,6 +1650,28 @@
       "stat_tier": "C",
       "community_tier": "拉完了",
       "community_note": "单压对位速卡，泛用度极低"
+    },
+    "11010": {
+      "id": 11010,
+      "name": "薪火之灯",
+      "legacy_name": "",
+      "rarity": "SSR",
+      "released": true,
+      "icon_file": "",
+      "preferred_training": "协助",
+      "stat_id": 0,
+      "official_tag": "通用",
+      "tag_inferred": false,
+      "skill_name": "克制加深",
+      "skill_summary": "雪原限定小灯哨子(cfg_id=11010)：3★满级仍为金技克制加深[通用]（回合开始，小概率大幅提升克制时的选卡威力，持续1回合）；Lv.1陪伴+1%/失败率-5%/亲密度+50/额外材料+1，满级实机核验陪伴+8%/失败率-15%/亲密度+100/额外材料+2；初始解锁与小灯同训额外获得推荐材料(+10，45级满熟+15)；30级解锁50/70/100熟专属事件6101002/04/06；40级建筑升级收益+20%；1★事件上限最多+300；2★更易与小灯同框；3★建筑3/6/9级领小灯馈赠",
+      "action_card_style": "",
+      "lv50_stat": 0,
+      "lv50_friendship": 0,
+      "lv50_init_trammel": 0,
+      "lv50_composite": 0,
+      "stat_tier": "T0特例",
+      "community_tier": "未上榜",
+      "community_note": "社区54件榜未收录，按满级三维与技能定位评估"
     }
   },
   "non_stacking_talents": [

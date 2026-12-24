@@ -228,7 +228,7 @@ def build_all(
             if isinstance(disk, dict):
                 if isinstance(disk.get("custom_mirrors"), list):
                     app_meta["custom_mirrors"] = disk["custom_mirrors"]
-                for extra_k in ("manifest_proxy_url", "feedback_worker_url", "feedback_app_key", "release_notes", "published_at"):
+                for extra_k in ("manifest_proxy_url", "feedback_worker_url", "feedback_app_key", "discord_url", "release_notes", "published_at"):
                     if isinstance(disk.get(extra_k), str):
                         app_meta[extra_k] = disk[extra_k].strip()
                 if not runtime_version and isinstance(disk.get("runtime_version"), str):

@@ -1105,6 +1105,179 @@ class TestWinLauncherReadiness(unittest.TestCase):
             except Exception:
                 pass
 
+    def test_feedback_v2_context_theme_mascot_and_capture(self) -> None:
+        """验证 Track C：切窗前 last_active_view_mode 保留、深色态/看板娘/安全抓拍回调透传及策略反馈去串题。"""
+        from unittest import mock
+        import hud_controller_base
+        import issue_reporter
+        import win_floating_hud
+
+        # 1) HUDControllerBase 记录最后一个非 empty/hidden/ready 的有效游戏场景
+        ctrl = object.__new__(hud_controller_base.HUDControllerBase)
+        ctrl._active_view_mode = "ready"
+        ctrl._last_visible_view_mode = ""
+        ctrl._set_active_view_mode("ycjm01")
+        self.assertEqual(ctrl._active_view_mode, "ycjm01")
+        self.assertEqual(ctrl._last_visible_view_mode, "ycjm01")
+        ctrl._set_active_view_mode("hidden")
+        self.assertEqual(ctrl._active_view_mode, "hidden")
+        self.assertEqual(ctrl._last_visible_view_mode, "ycjm01")
+        ctrl._set_active_view_mode("ready")
+        self.assertEqual(ctrl._last_visible_view_mode, "ycjm01")
+        ctrl._set_active_view_mode("initactor")
+        self.assertEqual(ctrl._last_visible_view_mode, "initactor")
+
+        # 2) WindowsFloatingHUD.get_diagnostic_context() 透传 last_active_view_mode
+        hud_stub = object.__new__(win_floating_hud.WindowsFloatingHUD)
+        hud_stub.last_game_rect = (10, 20, 1280, 720)
+        hud_stub.diegetic_mode = True
+        hud_stub.pil_available = True
+        hud_stub.follow_game_focus = True
+        hud_stub._active_view_mode = "hidden"
+        hud_stub._last_visible_view_mode = "ycjm02"
+        hud_stub._last_state = {"round": 6, "exp_round": 2, "round_type": 1}
+        diag = hud_stub.get_diagnostic_context()
+        self.assertEqual(diag["active_view_mode"], "hidden")
+        self.assertEqual(diag["last_active_view_mode"], "ycjm02")
+
+        # 3) _on_note_selection_before_render 同步记录 initactor
+        hud_stub._last_note_scan_badge = ""
+        hud_stub._last_note_scan_status = ""
+        hud_stub._rec_enabled = lambda _k: False
+        hud_stub._on_scene_hidden = lambda: None
+        hud_stub._on_note_selection_before_render({}, "", "")
+        self.assertEqual(hud_stub._active_view_mode, "initactor")
+        self.assertEqual(hud_stub._last_visible_view_mode, "initactor")
+
+        # 4) win_launcher 的 _get_feedback_context / _build_feedback_dialog_kwargs / 安全抓拍回调
+        app = object.__new__(win_launcher.LQSNCoachDesktopApp)
+        app.root = mock.MagicMock()
+        app.hud = hud_stub
+        app.hud_cfg = {"focus": {"stat": "atk", "bonus": 20}}
+        app.mirror = None
+        app.strategy_name = "gacha_flow"
+        app._is_dark_theme = True
+        app._mascot_index = 0
+        app._mascot_items = [
+            {"char_id": 1001, "name": "小星", "path": "/tmp/fake_mascot.png"},
+        ]
+        app._active_runtime_error = {
+            "category": "crash",
+            "title": "测试异常",
+            "description": "traceback",
+            "context": "单元",
+        }
+        hud_stub._last_visible_view_mode = "ycjm02"
+        hud_stub._active_view_mode = "hidden"
+
+        fb_ctx = app._get_feedback_context()
+        self.assertEqual(fb_ctx["last_active_view_mode"], "ycjm02")
+        self.assertEqual(fb_ctx["game_rect"], (10, 20, 1280, 720))
+
+        # 抓拍优先走 screen_capture.capture_game_frame()（穿透遮挡 + 超宽 1280 缩放），失败/None 时回退区域抓拍
+        import io
+        import screen_capture
+        try:
+            from PIL import Image as _PILImage
+        except Exception:
+            _PILImage = None
+
+        if _PILImage is not None:
+            wide_img = _PILImage.new("RGB", (1600, 900), (20, 80, 160))
+            with mock.patch.object(screen_capture, "capture_game_frame", return_value=wide_img) as m_frame, \
+                    mock.patch.object(issue_reporter, "capture_window_screenshot_png", return_value=b"FALLBACK") as m_cap:
+                png_bytes = app._capture_game_screenshot_for_feedback()
+                m_frame.assert_called_once_with()
+                m_cap.assert_not_called()
+                self.assertTrue(png_bytes.startswith(b"\x89PNG"))
+                decoded = _PILImage.open(io.BytesIO(png_bytes))
+                self.assertEqual(decoded.size, (1280, 720))
+
+        with mock.patch.object(screen_capture, "capture_game_frame", return_value=None) as m_frame, \
+                mock.patch.object(issue_reporter, "capture_window_screenshot_png", return_value=b"PNGDATA") as m_cap:
+            self.assertEqual(app._capture_game_screenshot_for_feedback(), b"PNGDATA")
+            m_frame.assert_called_once_with()
+            m_cap.assert_called_once_with((10, 20, 1280, 720))
+
+        with mock.patch.object(screen_capture, "capture_game_frame", side_effect=RuntimeError("printwindow err")), \
+                mock.patch.object(issue_reporter, "capture_window_screenshot_png", return_value=b"FB2") as m_cap:
+            self.assertEqual(app._capture_game_screenshot_for_feedback(), b"FB2")
+            m_cap.assert_called_once_with((10, 20, 1280, 720))
+
+        with mock.patch.object(screen_capture, "capture_game_frame", side_effect=RuntimeError("boom1")), \
+                mock.patch.object(issue_reporter, "capture_window_screenshot_png", side_effect=RuntimeError("boom2")):
+            self.assertEqual(app._capture_game_screenshot_for_feedback(), b"")
+
+        # preview stub (_last_game_rect) 兼容性
+        stub_hud = mock.MagicMock(spec=["_last_game_rect", "get_diagnostic_context"])
+        stub_hud._last_game_rect = (0, 0, 1600, 900)
+        stub_hud.get_diagnostic_context.return_value = {"active_view_mode": "hidden"}
+        app.hud = stub_hud
+        self.assertEqual(app._get_feedback_context()["game_rect"], (0, 0, 1600, 900))
+        app.hud = hud_stub
+
+        kwargs = app._build_feedback_dialog_kwargs()
+        self.assertTrue(kwargs["is_dark"])
+        self.assertIs(kwargs["apply_dark_titlebar_fn"], win_launcher.apply_win32_window_dark_titlebar)
+        self.assertEqual(
+            kwargs["mascot_info"],
+            {"char_id": 1001, "name": "小星", "image_path": "/tmp/fake_mascot.png"},
+        )
+        self.assertEqual(kwargs["capture_game_screenshot_fn"], app._capture_game_screenshot_for_feedback)
+
+        # 三大入口全部复用 _build_feedback_dialog_kwargs，策略反馈改为 advice + 空标题
+        with mock.patch.object(issue_reporter, "open_feedback_dialog") as m_open:
+            app._on_open_feedback()
+            c1 = m_open.call_args.kwargs
+            self.assertTrue(c1["is_dark"])
+            self.assertEqual(c1["mascot_info"]["char_id"], 1001)
+            self.assertIs(c1["apply_dark_titlebar_fn"], win_launcher.apply_win32_window_dark_titlebar)
+            self.assertEqual(c1["capture_game_screenshot_fn"], app._capture_game_screenshot_for_feedback)
+
+            app._on_open_strategy_feedback()
+            c2 = m_open.call_args.kwargs
+            self.assertEqual(c2["initial_category"], "advice")
+            self.assertEqual(c2["initial_title"], "")
+            self.assertIn("gacha_flow", c2["initial_description"])
+            self.assertTrue(c2["is_dark"])
+            self.assertEqual(c2["mascot_info"]["name"], "小星")
+
+            app._on_report_active_runtime_error()
+            c3 = m_open.call_args.kwargs
+            self.assertEqual(c3["initial_category"], "crash")
+            self.assertTrue(c3["is_dark"])
+            self.assertEqual(c3["capture_game_screenshot_fn"], app._capture_game_screenshot_for_feedback)
+
+        # 5) 真实 preview 控制台底栏右下角反馈胶囊文案与主题 token 校验
+        tk_mod = win_launcher.tk
+        if tk_mod is not None:
+            try:
+                probe = tk_mod.Tk()
+                probe.withdraw()
+                probe.destroy()
+            except Exception:
+                return
+            ui_app = win_launcher.LQSNCoachDesktopApp(preview_mode=True, theme_override="light")
+            try:
+                ui_app.root.withdraw()
+                ui_app.root.update_idletasks()
+                fb_btns = [
+                    w for w in ui_app._util_row.winfo_children()
+                    if isinstance(w, win_launcher._PillButton) and "反馈" in str(getattr(w, "_text", ""))
+                ]
+                self.assertEqual(len(fb_btns), 1)
+                self.assertEqual(fb_btns[0]._text, "反馈 / 提建议")
+                self.assertEqual(fb_btns[0]._bg, win_launcher.THEME["feedback_bg"])
+                ui_app._apply_theme("dark")
+                ui_app.root.update_idletasks()
+                self.assertEqual(fb_btns[0]._bg, win_launcher.THEME_DARK["feedback_bg"])
+            finally:
+                ui_app._closing = True
+                try:
+                    ui_app.root.destroy()
+                except Exception:
+                    pass
+
 
 if __name__ == "__main__":
     unittest.main()

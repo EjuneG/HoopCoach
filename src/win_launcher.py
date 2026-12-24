@@ -2409,6 +2409,8 @@ class LQSNCoachDesktopApp:
         self._rainbow_auto_capture = None
         self._roster_detail_auto_capture = None
         self._gacha_chain_auto_capture = None
+        self._blizzard_gasha_learned_cache: dict[int, dict] = {}
+        self._blizzard_gasha_learned_diag_cache: dict[int, dict] = {}
         self._cloud_sync_lock = threading.Lock()
         self._cloud_push_last_ts: float = 0.0
         self._latest_update_res = None
@@ -4668,18 +4670,20 @@ class LQSNCoachDesktopApp:
 
         btn_fb_link = _PillButton(
             util_row,
-            text="反馈",
+            text="反馈 / 提建议",
             command=self._on_open_feedback,
-            font=self._font(8),
+            font=self._font(8, bold=True),
             outer_bg=T["bg"],
-            bg=T["bg"],
-            hover_bg=T["well"],
-            fg=T["muted"],
+            bg=T["feedback_bg"],
+            hover_bg=T["feedback_hover"],
+            fg=T["feedback_fg"],
             hover_fg=T["blue"],
+            border=T["feedback_border"],
+            hover_border=T["blue"],
             disabled_bg=T["disabled_bg"],
             disabled_fg=T["disabled_fg"],
-            radius=self._s(6),
-            padx=self._s(8),
+            radius=self._s(8),
+            padx=self._s(10),
             pady=self._s(3),
             height=self._s(24),
         )
@@ -4687,10 +4691,12 @@ class LQSNCoachDesktopApp:
         self._bind_theme_pill(
             btn_fb_link,
             outer_bg="bg",
-            bg="bg",
-            hover_bg="well",
-            fg="muted",
+            bg="feedback_bg",
+            hover_bg="feedback_hover",
+            fg="feedback_fg",
             hover_fg="blue",
+            border="feedback_border",
+            hover_border="blue",
         )
 
         btn_legend = _PillButton(
@@ -6206,22 +6212,108 @@ class LQSNCoachDesktopApp:
         self._sync_mode_segment_styles()
         self._refresh_hud_hint_text()
 
+    def _resolve_feedback_game_rect(self) -> Optional[tuple[int, int, int, int]]:
+        """优先读取 HUD 缓存的 last_game_rect，兼容 preview stub 与 Windows 实时窗口坐标。"""
+        hud = getattr(self, "hud", None)
+        for attr in ("last_game_rect", "_last_game_rect"):
+            try:
+                grect = getattr(hud, attr, None)
+                if grect and len(grect) == 4:
+                    rect = tuple(int(v) for v in grect)
+                    if rect[2] > 0 and rect[3] > 0:
+                        return rect
+            except Exception:
+                pass
+        if pc.IS_WINDOWS and hasattr(pc, "win32_query_game_rect"):
+            try:
+                grect = pc.win32_query_game_rect()
+                if grect and len(grect) == 4:
+                    rect = tuple(int(v) for v in grect)
+                    if rect[2] > 0 and rect[3] > 0:
+                        return rect
+            except Exception:
+                pass
+        return None
+
+    def _capture_game_screenshot_for_feedback(self) -> bytes:
+        """供反馈弹窗按需截取当前游戏画面（优先 PrintWindow/直抓穿透遮挡，失败回退区域抓拍）。"""
+        # 1) 优先走 screen_capture.capture_game_frame()（Windows PrintWindow 穿透弹窗与控制台，Linux 直抓游戏窗）
+        try:
+            import screen_capture
+
+            frame = screen_capture.capture_game_frame()
+            if frame is not None and int(getattr(frame, "width", 0) or 0) > 0:
+                if int(frame.width) > 1280 and int(getattr(frame, "height", 0) or 0) > 0:
+                    nh = max(1, int(round(frame.height * (1280.0 / frame.width))))
+                    try:
+                        from PIL import Image as _PILImage
+
+                        resample = getattr(getattr(_PILImage, "Resampling", _PILImage), "LANCZOS", None)
+                        frame = frame.resize((1280, nh), resample) if resample is not None else frame.resize((1280, nh))
+                    except Exception:
+                        frame = frame.resize((1280, nh))
+                buf = io.BytesIO()
+                frame.save(buf, format="PNG", optimize=True)
+                raw = buf.getvalue()
+                if raw:
+                    return raw
+        except Exception:
+            pass
+
+        # 2) 优雅回退：按 hud.last_game_rect / Windows 实时窗口坐标区域抓拍
+        try:
+            rect = self._resolve_feedback_game_rect()
+            data = issue_reporter.capture_window_screenshot_png(rect) if rect else b""
+            if data:
+                return data
+            if pc.IS_WINDOWS and hasattr(pc, "win32_query_game_rect"):
+                live_rect = pc.win32_query_game_rect()
+                if live_rect and len(live_rect) == 4:
+                    norm_live = tuple(int(v) for v in live_rect)
+                    if norm_live != rect and norm_live[2] > 0 and norm_live[3] > 0:
+                        return issue_reporter.capture_window_screenshot_png(norm_live)
+        except Exception:
+            pass
+        return b""
+
+    def _build_feedback_dialog_kwargs(self) -> dict:
+        """统一装配反馈弹窗主题、看板娘贴纸与安全抓拍回调。"""
+        mascot_info = None
+        try:
+            cur = self._current_mascot()
+            if isinstance(cur, dict):
+                mascot_info = {
+                    "char_id": cur.get("char_id"),
+                    "name": str(cur.get("name") or ""),
+                    "image_path": str(cur.get("path") or cur.get("image_path") or ""),
+                }
+        except Exception:
+            mascot_info = None
+        return {
+            "is_dark": bool(getattr(self, "_is_dark_theme", False)),
+            "apply_dark_titlebar_fn": apply_win32_window_dark_titlebar,
+            "mascot_info": mascot_info,
+            "capture_game_screenshot_fn": self._capture_game_screenshot_for_feedback,
+        }
+
     def _get_feedback_context(self) -> dict:
         ctx = self.hud.get_diagnostic_context() if hasattr(self.hud, "get_diagnostic_context") else {}
+        if not isinstance(ctx, dict):
+            ctx = {}
         fc = self.hud_cfg.get("focus") or {}
         st = self.mirror.state if self.mirror else None
         extra_snap = {
             "last_train_cmds_count": len(self.mirror.last_train_cmds) if self.mirror else 0,
             "strategy": self.strategy_name,
         }
-        game_rect = None
-        try:
-            grect = getattr(self.hud, "_last_game_rect", None)
-            if grect and len(grect) == 4:
-                game_rect = tuple(int(v) for v in grect)
-        except Exception:
-            game_rect = None
+        game_rect = self._resolve_feedback_game_rect()
+        last_active_mode = str(
+            ctx.get("last_active_view_mode")
+            or getattr(self.hud, "_last_visible_view_mode", "")
+            or ""
+        )
         ctx.update({
+            "last_active_view_mode": last_active_mode,
             "strategy": self.strategy_name,
             "focus_stat": fc.get("stat"),
             "focus_bonus": fc.get("bonus"),
@@ -6235,7 +6327,11 @@ class LQSNCoachDesktopApp:
 
     def _on_open_feedback(self) -> None:
         try:
-            issue_reporter.open_feedback_dialog(self.root, get_context_fn=self._get_feedback_context)
+            issue_reporter.open_feedback_dialog(
+                self.root,
+                get_context_fn=self._get_feedback_context,
+                **self._build_feedback_dialog_kwargs(),
+            )
         except Exception as e:
             messagebox.showerror("打开反馈窗口失败", str(e), parent=self.root)
 
@@ -6692,6 +6788,19 @@ class LQSNCoachDesktopApp:
         if getattr(self, "_status_level", "") == "ok":
             self._start_status_dot_pulse()
 
+    def _open_feedback_from_tray(self) -> None:
+        """从系统托盘打开反馈弹窗：先唤起控制台主窗，再延迟 60ms 弹出以避开焦点竞争。"""
+        if getattr(self, "_closing", False):
+            return
+        self._restore_from_tray()
+        root = getattr(self, "root", None)
+        if root is None:
+            return
+        try:
+            root.after(60, self._on_open_feedback)
+        except Exception:
+            pass
+
     def _init_system_tray(self) -> None:
         """初始化 Windows 系统托盘（非 Windows 自动优雅降级为安全 no-op）。"""
         if not pc.IS_WINDOWS:
@@ -6704,6 +6813,7 @@ class LQSNCoachDesktopApp:
                 on_show=lambda: self._dispatch_from_tray(self._restore_from_tray),
                 on_toggle_hud=lambda: self._dispatch_from_tray(self._on_toggle_hud),
                 on_open_dashboard=lambda: self._dispatch_from_tray(self._on_open_dashboard),
+                on_feedback=lambda: self._dispatch_from_tray(self._open_feedback_from_tray),
                 on_quit=lambda: self._dispatch_from_tray(lambda: self._on_close(force_quit=True)),
                 is_hud_enabled=self._is_hud_enabled_flag,
             )
@@ -6801,12 +6911,10 @@ class LQSNCoachDesktopApp:
             issue_reporter.open_feedback_dialog(
                 self.root,
                 get_context_fn=self._get_feedback_context,
-                initial_category="feature",
-                initial_title=f"流派策略建议：{short_lbl}",
-                initial_description=(
-                    f"试用流派：{short_lbl} ({self.strategy_name})\n\n"
-                    "我的实测体验 / 建议调整的回合节奏或权重：\n"
-                ),
+                initial_category="advice",
+                initial_title="",
+                initial_description=f"试用流派：{short_lbl}（{self.strategy_name}）\n",
+                **self._build_feedback_dialog_kwargs(),
             )
         except Exception as e:
             if messagebox is not None:
@@ -7330,6 +7438,7 @@ class LQSNCoachDesktopApp:
                 initial_description=payload.get("description", ""),
                 auto_error_banner=f"! 检测到运行异常（{payload.get('context', '运行期')}），标题与脱敏堆栈已自动预填，核对后点右下角即可一键上报。",
                 show_mute_session_cb=self._on_mute_runtime_error_prompts,
+                **self._build_feedback_dialog_kwargs(),
             )
         except Exception as e:
             if messagebox is not None:
@@ -7511,6 +7620,19 @@ class LQSNCoachDesktopApp:
         if not self.mirror:
             return
         state = self.mirror.state
+        # 进程内已学雪原 30xxx 扭蛋映射跨局保留（绝不写静态源码文件；兼容 object.__new__ 无头单测实例）
+        learned_cache = getattr(self, "_blizzard_gasha_learned_cache", None)
+        if isinstance(learned_cache, dict) and learned_cache:
+            st_learned = state.setdefault("blizzard_gasha_learned_map", {})
+            for k_l, v_l in learned_cache.items():
+                if k_l not in st_learned:
+                    st_learned[k_l] = dict(v_l) if isinstance(v_l, dict) else v_l
+        diag_cache = getattr(self, "_blizzard_gasha_learned_diag_cache", None)
+        if isinstance(diag_cache, dict) and diag_cache:
+            st_diag = state.setdefault("_gasha_blizzard_learned_diag", {})
+            for k_d, v_d in diag_cache.items():
+                if k_d not in st_diag:
+                    st_diag[k_d] = dict(v_d) if isinstance(v_d, dict) else v_d
         mode = lc.compute_active_hud_view_mode(state)
 
         # 生成完整状态签名，避免重复重绘闪烁，同时确保跨天/面板刷新绝不漏帧
@@ -7545,6 +7667,8 @@ class LQSNCoachDesktopApp:
             int(state.get("gasha_refresh_price") or 0),
             bool(state.get("gasha_refreshed_in_session", False)),
             bool(state.get("gasha_is_special", False)),
+            len(state.get("blizzard_gasha_learned_map") or {}),
+            bool(state.get("_blizzard_gasha_ocr_pending", False)),
             tuple(sorted((state.get("gasha_weights") or {}).items())),
             wk_train_sig,
             repr(state.get("weekend_selections") or {}),
@@ -7569,6 +7693,8 @@ class LQSNCoachDesktopApp:
             tuple(sorted((state.get("supactor_card_trammel") or {}).items())),
             bool(state.get("fired_70", False)),
             bool(state.get("fired_71", False)),
+            int(state.get("lamp_trammel") or 0),
+            tuple(sorted(str(x) for x in (state.get("lamp_fired_events") or ()))),
             bool(state.get("store_open", False)),
             store_sig,
             state.get("cur_story"),
@@ -8463,11 +8589,65 @@ class LQSNCoachDesktopApp:
                     except Exception:
                         pass
 
+                def _is_blizzard_pending(pool_sig: tuple) -> bool:
+                    if getattr(self, "_closing", False) or getattr(self, "mirror", None) is None:
+                        return False
+                    st = self.mirror.state
+                    return (
+                        not bool(st.get("gasha_pool_stale"))
+                        and not bool(st.get("gasha_spell_popup_open"))
+                        and lc.compute_active_hud_view_mode(st) == "weekend_gashapon"
+                        and gacha_visual_parser.build_blizzard_gacha_pool_sig(st) == pool_sig
+                        and bool(gacha_visual_parser.get_blizzard_unknown_gacha_slots(st))
+                    )
+
+                def _get_blizzard_parse_ctx(_pool_sig: tuple):
+                    if getattr(self, "_closing", False) or getattr(self, "mirror", None) is None:
+                        return None, None
+                    st = self.mirror.state
+                    unk_s = gacha_visual_parser.get_blizzard_unknown_gacha_slots(st)
+                    return (
+                        [dict(x) for x in (st.get("gashapon_list") or ()) if isinstance(x, dict)],
+                        {int(u["idx"]) for u in unk_s},
+                    )
+
+                def _on_blizzard_resolved(pool_sig: tuple, resolved_by_idx: dict, meta: dict) -> None:
+                    root_w = getattr(self, "root", None)
+                    if getattr(self, "_closing", False) or root_w is None:
+                        return
+                    try:
+                        root_w.after(
+                            0,
+                            lambda ps=pool_sig, rb=dict(resolved_by_idx or {}), mt=dict(meta or {}): self._on_blizzard_unknown_gacha_ocr_resolved(
+                                ps, rb, mt
+                            ),
+                        )
+                    except Exception:
+                        pass
+
+                def _on_blizzard_finished(pool_sig: tuple, meta: dict) -> None:
+                    root_w = getattr(self, "root", None)
+                    if getattr(self, "_closing", False) or root_w is None:
+                        return
+                    try:
+                        root_w.after(
+                            0,
+                            lambda ps=pool_sig, mt=dict(meta or {}): self._on_blizzard_unknown_gacha_ocr_finished(
+                                ps, mt
+                            ),
+                        )
+                    except Exception:
+                        pass
+
                 ctrl = gacha_visual_parser.GachaChainAutoCaptureController(
                     on_resolved=_on_resolved,
                     on_diag=_on_diag,
                     is_event_still_pending=_is_pending,
                     get_parse_context=_get_parse_ctx,
+                    on_blizzard_unknown_resolved=_on_blizzard_resolved,
+                    on_blizzard_unknown_finished=_on_blizzard_finished,
+                    is_blizzard_pool_still_pending=_is_blizzard_pending,
+                    get_blizzard_parse_context=_get_blizzard_parse_ctx,
                 )
                 self._gacha_chain_auto_capture = ctrl
             except Exception as exc:
@@ -8478,20 +8658,41 @@ class LQSNCoachDesktopApp:
     def _sync_gacha_chain_auto_capture(self, state: dict, mode: str) -> None:
         if getattr(self, "_closing", False):
             return
+        if state.get("gasha_spell_popup_open"):
+            state["_blizzard_gasha_ocr_pending"] = False
+            ctrl = getattr(self, "_gacha_chain_auto_capture", None)
+            if ctrl is not None:
+                ctrl.cancel_pending()
+            return
         if (
             mode == "weekend_gashapon"
             and state.get("gasha_is_continue")
             and state.get("gasha_pool_stale")
-            and not state.get("gasha_spell_popup_open")
             and int(state.get("gasha_chain_event_seq", 0) or 0) > 0
         ):
+            state["_blizzard_gasha_ocr_pending"] = False
             ctrl = self._get_gacha_chain_auto_capture()
             if ctrl is not None:
                 ctrl.trigger_for_event(int(state.get("gasha_chain_event_seq", 0) or 0))
-        else:
-            ctrl = getattr(self, "_gacha_chain_auto_capture", None)
-            if ctrl is not None:
-                ctrl.cancel_pending()
+            return
+        if mode == "weekend_gashapon" and not state.get("gasha_pool_stale"):
+            try:
+                import gacha_visual_parser
+
+                unk_slots = gacha_visual_parser.get_blizzard_unknown_gacha_slots(state)
+                if unk_slots:
+                    ctrl = self._get_gacha_chain_auto_capture()
+                    if ctrl is not None:
+                        p_sig = gacha_visual_parser.build_blizzard_gacha_pool_sig(state)
+                        ctrl.trigger_for_blizzard_unknown(p_sig)
+                        state["_blizzard_gasha_ocr_pending"] = ctrl.is_blizzard_pool_in_flight(p_sig)
+                        return
+            except Exception as exc:
+                storage_io.log_throttled_error("win_launcher.sync_blizzard_unknown_gacha_ocr", exc)
+        state["_blizzard_gasha_ocr_pending"] = False
+        ctrl = getattr(self, "_gacha_chain_auto_capture", None)
+        if ctrl is not None:
+            ctrl.cancel_pending()
 
     def _on_gacha_chain_ocr_resolved(self, ev_seq: int, g_list: list[dict], meta: dict) -> None:
         if getattr(self, "_closing", False) or getattr(self, "mirror", None) is None:
@@ -8507,6 +8708,48 @@ class LQSNCoachDesktopApp:
                 self._render_current_state(force=True)
         except Exception as exc:
             storage_io.log_throttled_error("win_launcher.on_gacha_chain_ocr_resolved", exc)
+
+    def _on_blizzard_unknown_gacha_ocr_resolved(
+        self,
+        pool_sig: tuple,
+        resolved_by_idx: dict,
+        meta: dict,
+    ) -> None:
+        if getattr(self, "_closing", False) or getattr(self, "mirror", None) is None:
+            return
+        try:
+            import gacha_visual_parser
+
+            st = self.mirror.state
+            if gacha_visual_parser.apply_visual_blizzard_unknown_gacha_to_state(
+                st,
+                resolved_by_idx,
+                expected_pool_sig=pool_sig,
+            ):
+                learned_cache = getattr(self, "_blizzard_gasha_learned_cache", None)
+                if not isinstance(learned_cache, dict):
+                    learned_cache = {}
+                    self._blizzard_gasha_learned_cache = learned_cache
+                for k_l, v_l in (st.get("blizzard_gasha_learned_map") or {}).items():
+                    learned_cache[k_l] = dict(v_l) if isinstance(v_l, dict) else v_l
+                diag_cache = getattr(self, "_blizzard_gasha_learned_diag_cache", None)
+                if not isinstance(diag_cache, dict):
+                    diag_cache = {}
+                    self._blizzard_gasha_learned_diag_cache = diag_cache
+                for k_d, v_d in (st.get("_gasha_blizzard_learned_diag") or {}).items():
+                    diag_cache[k_d] = dict(v_d) if isinstance(v_d, dict) else v_d
+                self._render_current_state(force=True)
+        except Exception as exc:
+            storage_io.log_throttled_error("win_launcher.on_blizzard_unknown_gacha_ocr_resolved", exc)
+
+    def _on_blizzard_unknown_gacha_ocr_finished(self, pool_sig: tuple, meta: dict) -> None:
+        if getattr(self, "_closing", False) or getattr(self, "mirror", None) is None:
+            return
+        st = self.mirror.state
+        was_pending = bool(st.get("_blizzard_gasha_ocr_pending"))
+        st["_blizzard_gasha_ocr_pending"] = False
+        if was_pending and lc.compute_active_hud_view_mode(st) == "weekend_gashapon":
+            self._render_current_state(force=True)
 
     def _get_roster_detail_auto_capture(self):
         if self._roster_detail_auto_capture is None:

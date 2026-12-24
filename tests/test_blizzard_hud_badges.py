@@ -1,0 +1,721 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+test_blizzard_hud_badges.py — 新赛季「雪原越冬合训 (blizzard)」HUD 角标与视图展示单测
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import unittest
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SRC_DIR = os.path.join(ROOT_DIR, "src")
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+
+import coach_catalogs
+import edu_state_machine as esm
+import hud_badges
+
+
+_FORBIDDEN_PREACH_WORDS = (
+    "禁选",
+    "禁买",
+    "务必",
+    "千万别",
+    "勿买",
+    "漏借",
+    "没带",
+    "马后炮",
+    "赶紧",
+    "反思",
+    "病因",
+    "诊断",
+    "提升建议",
+)
+
+
+def _blizzard_state(chapter_cfg_id: int = 7, **overrides) -> dict:
+    st = esm.make_initial_state()
+    st["chapter_cfg_id"] = chapter_cfg_id
+    st["season_id"] = 2
+    st["main_char_id"] = 1041
+    st["round"] = 10
+    st["exp_round"] = 18
+    st["round_type"] = 1
+    st["ps"] = 80
+    st["ps_max"] = 130
+    st["gold"] = 180
+    st["props"] = {101: 700, 102: 750, 103: 720, 104: 680, 105: 650, 106: 660}
+    st["prop_max"] = {101: 1600, 102: 1600, 103: 1600, 104: 1600, 105: 1600, 106: 1600}
+    st["temperature"] = -25
+    st["temperature_tier"] = "severe_cold"
+    st.update(overrides)
+    return st
+
+
+def _flatten_output(specs: list[dict], trough: str) -> str:
+    parts = [hud_badges.strip_markup_to_clean_text(trough)]
+    for sp in specs:
+        parts.append(hud_badges.strip_markup_to_clean_text(str(sp.get("left") or "")))
+        parts.append(hud_badges.strip_markup_to_clean_text(str(sp.get("right") or "")))
+    return " ".join(p for p in parts if p)
+
+
+class TestBlizzardHudBadges(unittest.TestCase):
+    def test_view_constants_match_state_machine_and_sidebar_never_occludes(self) -> None:
+        self.assertEqual(hud_badges.BLIZZARD_CHAPTER_IDS, esm.BLIZZARD_CHAPTER_IDS)
+        self.assertEqual(hud_badges.BLIZZARD_NON_OCCLUDING_VIEWS, esm.BLIZZARD_NON_OCCLUDING_VIEWS)
+        self.assertEqual(hud_badges.TRAIN_MAIN_VIEW_SUFFIXES, esm.TRAIN_MAIN_VIEW_SUFFIXES)
+        self.assertEqual(hud_badges.STORE_VIEW_SUFFIXES, esm.STORE_VIEW_SUFFIXES)
+        self.assertEqual(hud_badges.GASHAPON_VIEW_SUFFIXES, esm.GASHAPON_VIEW_SUFFIXES)
+        self.assertEqual(hud_badges.MINIGAME_VIEW_SUFFIXES, esm.MINIGAME_VIEW_SUFFIXES)
+        self.assertEqual(hud_badges.TRAVEL_INFO_VIEW_SUFFIXES, esm.TRAVEL_INFO_VIEW_SUFFIXES)
+        self.assertEqual(
+            hud_badges.BLIZZARD_STORE_FREE_GIFT_THRESHOLD,
+            coach_catalogs.BLIZZARD_STORE_FREE_GIFT_THRESHOLD,
+        )
+        self.assertEqual(
+            hud_badges.BLIZZARD_STORE_FREE_GIFT_ID,
+            coach_catalogs.BLIZZARD_STORE_FREE_GIFT_ID,
+        )
+        # 95 种雪原道具内联轻量回退表与 BLIZZARD_STORE_ITEM_CATALOG 逐项严格一致（严守 DAG 不反向导入）
+        self.assertEqual(
+            set(hud_badges.BLIZZARD_STORE_ITEM_FALLBACK.keys()),
+            set(coach_catalogs.BLIZZARD_STORE_ITEM_CATALOG.keys()),
+        )
+        for iid, meta in coach_catalogs.BLIZZARD_STORE_ITEM_CATALOG.items():
+            fb = hud_badges.BLIZZARD_STORE_ITEM_FALLBACK[iid]
+            for field in ("name", "cat", "orig_price", "is_free_gift", "stat_delta", "state_id", "is_gamble", "ps", "max_ps"):
+                if field in meta:
+                    self.assertEqual(
+                        fb.get(field),
+                        meta[field],
+                        f"BLIZZARD_STORE_ITEM_FALLBACK[{iid}][{field}] 与 BLIZZARD_STORE_ITEM_CATALOG 不一致",
+                    )
+            self.assertEqual(
+                hud_badges.BLIZZARD_DEFAULT_ORIG_PRICES.get(iid),
+                meta["orig_price"],
+                f"原价兜底与 BLIZZARD_STORE_ITEM_CATALOG 不一致: {iid}",
+            )
+
+        # 常驻侧边栏绝不被判定为遮挡；雪原旅行二级确认窗必须遮挡防串台
+        self.assertFalse(hud_badges.is_view_occluding_hud("edu_chapter_blizzard_basecamp_entry_sidebar"))
+        self.assertFalse(
+            hud_badges.is_view_occluding_hud("ui.view.education.edu_chapter_blizzard_basecamp_entry_sidebar")
+        )
+        self.assertTrue(hud_badges.is_view_occluding_hud("edu_chapter_blizzard_week_summarize_view"))
+        self.assertTrue(hud_badges.is_view_occluding_hud("edu_chapter_blizzard_travel_selection_info_view"))
+
+        # 雪原旅行确认弹窗正确识别
+        st_pop = _blizzard_state(active_ui_views={"ui.view.education.edu_chapter_blizzard_travel_selection_info_view"})
+        self.assertTrue(hud_badges._is_travel_confirm_popup_open(st_pop))
+        st_no_pop = _blizzard_state(active_ui_views={"ui.view.education.edu_chapter_blizzard_basecamp_entry_sidebar"})
+        self.assertFalse(hud_badges._is_travel_confirm_popup_open(st_no_pop))
+
+    def test_blizzard_weekday_trough_no_fake_whistle_and_shows_objective_state(self) -> None:
+        whistle_called = []
+
+        def _fake_whistle(_s):
+            whistle_called.append(True)
+            return (0, "3星哨 熟65/100(+12/次)")
+
+        def _fake_tips(_s, _sc, include_shop=True):
+            return [
+                "哨子达70必弹ID70",
+                "49R冲刺",
+                "禁买体力药",
+                "❄️距R21暴风雪2回合(当前-25°C)  ·  特训牛奶2天",
+            ]
+
+        st = _blizzard_state(
+            chapter_cfg_id=6,
+            round=19,
+            exp_round=19,
+            temperature=-25,
+            temperature_tier="severe_cold",
+            lamp_trammel=72,
+            supactor_card_to_cfg={9001: 11010},
+        )
+        scored = [
+            {"idx": 2, "name": "2号·弹跳", "score": 168.0, "hud_tags": [], "cmd": {"ps": -18}},
+            {"idx": 3, "name": "3号·防守", "score": 140.0, "hud_tags": [], "cmd": {"ps": -18}},
+        ]
+        specs, trough = hud_badges.build_badges_for_mode(
+            "ycjm01",
+            st,
+            hud_config={"recommendations": {"train": True, "shop": False, "secondary": True}},
+            last_turn_scored=scored,
+            get_whistle_step_fn=_fake_whistle,
+            format_weekday_hud_tips_fn=_fake_tips,
+        )
+        self.assertEqual(whistle_called, [], "雪原剧本严禁调用老剧本哨子回调")
+        clean_t = hud_badges.strip_markup_to_clean_text(trough)
+        self.assertIn("灯72/100", clean_t)
+        self.assertIn("特训牛奶2天", clean_t)
+        for redundant in ("-25°C", "严寒", "距R21", "暴风雪", "最省"):
+            self.assertNotIn(redundant, clean_t)
+        for bad in ("哨", "ID70", "ID71", "49R") + _FORBIDDEN_PREACH_WORDS:
+            self.assertNotIn(bad, _flatten_output(specs, trough))
+
+        # 满熟灯 100/100：不重复显示左侧已有温度与雪灯祭旁白
+        st_witch = _blizzard_state(
+            chapter_cfg_id=6,
+            round=37,
+            exp_round=37,
+            temperature=-12,
+            temperature_tier="cold",
+            witch_burst=True,
+            lamp_trammel=100,
+        )
+        trough_w = hud_badges.build_weekday_trough_line(st_witch, scored, get_whistle_step_fn=_fake_whistle)
+        clean_w = hud_badges.strip_markup_to_clean_text(trough_w)
+        self.assertEqual(clean_w, "37训｜灯100/100")
+        self.assertNotIn("哨", clean_w)
+
+        # 未携带薪火之灯且无隐藏提醒 -> 简洁回落参谋就绪，不展示假灯进度或温度/温泉旁白
+        st_onsen = _blizzard_state(
+            chapter_cfg_id=7,
+            round=23,
+            exp_round=23,
+            temperature=-18,
+            active_states={9903412, 9903421},
+        )
+        trough_o = hud_badges.strip_markup_to_clean_text(hud_badges.build_weekday_trough_line(st_onsen, scored))
+        self.assertEqual(trough_o, "23训｜雪原参谋就绪")
+        self.assertNotIn("灯", trough_o)  # 未携带薪火之灯不展示假灯进度
+
+    def test_blizzard_store_buy5_progress_0_to_6(self) -> None:
+        for cnt in range(0, 7):
+            st = _blizzard_state(
+                chapter_cfg_id=7,
+                normal_store_buy_cnt=cnt,
+                store_items=[{"id": 31001, "num": 1, "price": 50, "orig_price": None}],
+            )
+            specs, trough = hud_badges.build_badges_for_mode(
+                "store",
+                st,
+                hud_config={"recommendations": {"shop": True}},
+                store_item_catalog=coach_catalogs.BLIZZARD_STORE_ITEM_CATALOG,
+            )
+            buy5_spec = next(sp for sp in specs if sp.get("left") == "买5赠礼")
+            if cnt < 5:
+                self.assertEqual(buy5_spec["style"], "dup", f"买5未满态({cnt})必须保持平静中性灰蓝，严禁催更红/黄")
+                self.assertIn(f"{cnt}/5", buy5_spec["right"])
+                if cnt == 4:
+                    self.assertIn("差1件", buy5_spec["right"])
+            else:
+                self.assertEqual(buy5_spec["style"], "shop", f"买5已满态({cnt})应给正向绿")
+                self.assertIn(f"{cnt}/5", buy5_spec["right"])
+                self.assertIn("已达成", buy5_spec["right"])
+            self.assertIn(f"买5赠礼{cnt}/5", trough)
+            flat = _flatten_output(specs, trough)
+            for bad in _FORBIDDEN_PREACH_WORDS:
+                self.assertNotIn(bad, flat)
+
+    def test_arashiyama_restock_uses_orig_price_including_zero_gold_shirakami(self) -> None:
+        cat = coach_catalogs.BLIZZARD_STORE_ITEM_CATALOG
+        # 2★ 白神：原价 30 金被名雪减到 0 金 -> 仍合法触发岚山补货！
+        shira_2star = {"id": 30999, "num": 1, "price": 0, "orig_price": 30}
+        self.assertTrue(hud_badges.can_trigger_arashiyama_restock(shira_2star, catalog=cat))
+        self.assertEqual(hud_badges.resolve_store_item_orig_price(shira_2star, catalog=cat), 30)
+
+        # 实锤 0 元赠礼 -> 原价 0，绝不可触发岚山补货
+        for free_id in (31056, 31057, 31222):
+            self.assertFalse(
+                hud_badges.can_trigger_arashiyama_restock({"id": free_id, "num": 1, "price": 0, "orig_price": None}, catalog=cat)
+            )
+
+        # 协议省略 orig_price 时回落目录原价：31077 原价 100 即使折后 0 金仍可补货
+        self.assertTrue(
+            hud_badges.can_trigger_arashiyama_restock({"id": 31077, "num": 1, "price": 0, "orig_price": None}, catalog=cat)
+        )
+        # 未知 31xxx 且无 orig_price 保守返回 False
+        self.assertFalse(
+            hud_badges.can_trigger_arashiyama_restock({"id": 31999, "num": 1, "price": 50, "orig_price": None}, catalog=cat)
+        )
+        # 即使 catalog 未传，内置兜底也能识别已实锤 31077 / 31222 原价
+        self.assertTrue(hud_badges.can_trigger_arashiyama_restock({"id": 31077, "num": 1, "price": 0}, catalog={}))
+        self.assertFalse(hud_badges.can_trigger_arashiyama_restock({"id": 31222, "num": 1, "price": 0}, catalog={}))
+
+        st = _blizzard_state(
+            chapter_cfg_id=6,
+            normal_store_buy_cnt=3,
+            item_restock_tbl={31077: 2, 31001: 1},
+            store_items=[
+                shira_2star,
+                {"id": 31056, "num": 1, "price": 0, "orig_price": None},
+                {"id": 31077, "num": 1, "price": 100, "orig_price": None},
+                {"id": 31999, "num": 1, "price": 60, "orig_price": None},
+            ],
+        )
+        specs, trough = hud_badges.build_badges_for_mode(
+            "store",
+            st,
+            hud_config={"recommendations": {"shop": True}},
+            store_item_catalog=cat,
+        )
+        r_spec = next(sp for sp in specs if sp.get("left") == "岚山补货")
+        self.assertEqual(r_spec["style"], "shop")
+        self.assertIn("已补3次", r_spec["right"])
+        self.assertIn("可补2件(含1件0金)", r_spec["right"])
+        self.assertIn("已补3次", trough)
+
+        # 未触发过补货时保持平静 dup 风格，不挂告警红
+        st_idle = _blizzard_state(
+            chapter_cfg_id=6,
+            normal_store_buy_cnt=1,
+            item_restock_tbl={},
+            store_items=[shira_2star],
+        )
+        specs_idle, _ = hud_badges.build_badges_for_mode(
+            "store",
+            st_idle,
+            hud_config={"recommendations": {"shop": True}},
+            store_item_catalog=cat,
+        )
+        r_idle = next(sp for sp in specs_idle if sp.get("left") == "岚山补货")
+        self.assertEqual(r_idle["style"], "dup")
+        self.assertIn("可补1件(含1件0金)", r_idle["right"])
+
+    def test_unknown_31xxx_and_30xxx_never_show_legacy_shirakami_labels(self) -> None:
+        st_blz = _blizzard_state(
+            chapter_cfg_id=7,
+            exp_round=43,
+            round_type=3,
+            left_round=0,
+            gold=200,
+            store_items=[
+                {"id": 30052, "num": 1, "price": 0},
+                {"id": 31999, "num": 1, "price": 0},
+            ],
+        )
+        specs_m, trough_m = hud_badges.build_badges_for_mode(
+            "match_ready",
+            st_blz,
+            hud_config={"recommendations": {"shop": True}},
+            store_item_catalog=coach_catalogs.BLIZZARD_STORE_ITEM_CATALOG,
+        )
+        flat_m = _flatten_output(specs_m, trough_m)
+        self.assertIn("决赛日", flat_m)
+        self.assertIn("商品#30052", flat_m)
+        self.assertNotIn("白神", flat_m)
+
+        # 商店视图同样为决赛清仓，不误标白神
+        specs_s, trough_s = hud_badges.build_badges_for_mode(
+            "store",
+            st_blz,
+            hud_config={"recommendations": {"shop": True}},
+            store_item_catalog=coach_catalogs.BLIZZARD_STORE_ITEM_CATALOG,
+        )
+        flat_s = _flatten_output(specs_s, trough_s)
+        self.assertIn("决赛清仓", flat_s)
+        self.assertIn("商品#30052", flat_s)
+        self.assertIn("道具#31999", flat_s)
+        self.assertNotIn("白神", flat_s)
+
+        # 扭蛋视图 30051 (已实锤为球员位置#76) 不误标笔记继承彩蛋；实锤 30052 正确识别为笔记继承彩蛋
+        wk_g_pos = {
+            "day_tag": "周日",
+            "best_compact": "抽扭蛋",
+            "scored_gashapon": [
+                {"idx": 1, "cfg_id": 30051, "base_cfg_id": 76, "is_unknown_cfg": False, "price": 120, "ev": 12.0, "net_ev": -20.0, "short_tag": "🔄随机换位置(主控0属性)"},
+            ],
+        }
+        specs_g, trough_g = hud_badges.build_badges_for_mode(
+            "weekend_gashapon",
+            _blizzard_state(round_type=2, gold=120),
+            last_wk_adv=wk_g_pos,
+        )
+        flat_g = _flatten_output(specs_g, trough_g)
+        self.assertNotIn("笔记继承", flat_g)
+        self.assertNotIn("白神", flat_g)
+        self.assertIn("随机换位置", flat_g)
+
+        wk_g_note = {
+            "day_tag": "周日",
+            "best_compact": "抽扭蛋",
+            "scored_gashapon": [
+                {"idx": 1, "cfg_id": 30052, "price": 120, "ev": 230.0, "net_ev": 170.0, "short_tag": "📜计算一次笔记"},
+                {"idx": 2, "cfg_id": 30005, "price": 60, "ev": 65.0, "net_ev": 30.0, "short_tag": "🔵弹跳+30(+10)"},
+                {"idx": 3, "cfg_id": 30061, "price": 60, "ev": 50.0, "net_ev": 10.0, "short_tag": "🔵蓝蛋#30061(超长截断测试"},
+            ],
+        }
+        specs_gn, trough_gn = hud_badges.build_badges_for_mode(
+            "weekend_gashapon",
+            _blizzard_state(round_type=2, gold=120),
+            last_wk_adv=wk_g_note,
+        )
+        rights_gn = [sp.get("right", "") for sp in specs_gn]
+        self.assertIn("笔记继承彩蛋", rights_gn)
+        self.assertIn("🔵弹跳+30(+10)", rights_gn)
+        # 绝不出现未闭合半截括号截断
+        for r_txt in rights_gn:
+            self.assertEqual(r_txt.count("("), r_txt.count(")"), f"未闭合括号截断: {r_txt!r}")
+
+    def test_blizzard_weekend_new_building_ids_and_ch7_vs_ch6_vs_ch5_final(self) -> None:
+        wk_blz = {
+            "day_tag": "周六",
+            "best_act": (11, 106),
+            "best_ev": 150.0,
+            "net_best_ev": 150.0,
+            "best_compact": "电玩城",
+            "act_ev_map": {
+                (11, 106): {"total_ev": 150.0, "net_total_ev": 150.0},
+                (12, 17): {"total_ev": 135.0, "net_total_ev": 135.0},
+                (10, 104): {"total_ev": 120.0, "net_total_ev": 120.0},
+                (10, 105): {"total_ev": 128.0, "net_total_ev": 128.0},
+                (9, 102): {"total_ev": 100.0, "net_total_ev": 100.0},
+                (9, 103): {"total_ev": 118.0, "net_total_ev": 118.0},
+            },
+        }
+        st_wk = _blizzard_state(chapter_cfg_id=7, round_type=2)
+        for mode, expected in (
+            ("weekend_main", "林中小屋"),
+            ("weekend_map", "林中小屋"),
+            ("weekend_park", "大休回体"),
+            ("weekend_restaurant", "重度打工"),
+        ):
+            specs, trough = hud_badges.build_badges_for_mode(mode, st_wk, last_wk_adv=wk_blz)
+            flat = _flatten_output(specs, trough)
+            self.assertIn(expected, flat, f"模式 {mode} 应识别雪原新建筑 ID")
+            for bad in _FORBIDDEN_PREACH_WORDS:
+                self.assertNotIn(bad, flat)
+
+        # 终局回合判定隔离：ch7=43R、ch6=49R、ch5=49R
+        self.assertTrue(hud_badges._is_final_match_round(_blizzard_state(chapter_cfg_id=7, exp_round=43)))
+        self.assertFalse(hud_badges._is_final_match_round(_blizzard_state(chapter_cfg_id=7, exp_round=29)))
+        self.assertFalse(hud_badges._is_final_match_round(_blizzard_state(chapter_cfg_id=6, exp_round=43)))
+        self.assertTrue(hud_badges._is_final_match_round(_blizzard_state(chapter_cfg_id=6, exp_round=49)))
+
+        st_ch5_43 = {
+            "chapter_cfg_id": 5,
+            "exp_round": 43,
+            "round_type": 3,
+            "gold": 120,
+            "store_items": [{"id": 30001, "num": 1, "price": 0}],
+        }
+        self.assertFalse(hud_badges._is_final_match_round(st_ch5_43))
+        specs_5, trough_5 = hud_badges.build_badges_for_mode("match_ready", st_ch5_43)
+        flat_5 = _flatten_output(specs_5, trough_5)
+        self.assertIn("比赛日", flat_5)
+        self.assertNotIn("决赛日", flat_5)
+        self.assertIn("白神强力商品", flat_5)
+
+        # ch5 平日保持原哨子展示且 store 不附加雪原买5/岚山胶囊
+        st_ch5_wd = {
+            "chapter_cfg_id": 5,
+            "round": 12,
+            "exp_round": 12,
+            "round_type": 1,
+            "gold": 120,
+            "normal_store_buy_cnt": 2,
+            "store_items": [],
+        }
+        trough_ch5 = hud_badges.build_weekday_trough_line(
+            st_ch5_wd,
+            [],
+            get_whistle_step_fn=lambda _s: (0, "3星哨 熟60/100(+12/次)"),
+        )
+        self.assertIn("哨子 60/100", hud_badges.strip_markup_to_clean_text(trough_ch5))
+        specs_ch5_st, trough_ch5_st = hud_badges.build_badges_for_mode("store", st_ch5_wd)
+        self.assertEqual(specs_ch5_st, [])
+        self.assertNotIn("买5赠礼", trough_ch5_st)
+        self.assertNotIn("岚山补货", trough_ch5_st)
+
+    def test_blizzard_lazy_catalog_merge_and_mirrored_act_ev_map_no_duplicates(self) -> None:
+        # 1. 上层仅传老 STORE_ITEM_CATALOG 时，雪原仍自动合并 BLIZZARD_STORE_ITEM_CATALOG 拿到真名与原价
+        st_final = _blizzard_state(
+            chapter_cfg_id=7,
+            exp_round=43,
+            round_type=3,
+            left_round=0,
+            gold=200,
+            store_items=[
+                {"id": 31202, "num": 1, "price": 150, "orig_price": None},
+                {"id": 31077, "num": 1, "price": 0, "orig_price": None},
+            ],
+        )
+        specs_st, trough_st = hud_badges.build_badges_for_mode(
+            "store",
+            st_final,
+            store_item_catalog=coach_catalogs.STORE_ITEM_CATALOG,
+        )
+        flat_st = _flatten_output(specs_st, trough_st)
+        self.assertIn("招牌三明治", flat_st)
+        self.assertIn("可补2件(含1件0金)", flat_st)
+
+        # 2. ev_engine 镜像双写规范键 + 雪原原生键时，weekend_park/weekend_map 零重复且优先显示原生标签
+        wk_mirrored = {
+            "day_tag": "周日",
+            "best_act": (1, 14),
+            "best_ev": 140.0,
+            "net_best_ev": 140.0,
+            "best_compact": "休养",
+            "act_ev_map": {
+                (1, 14): {"total_ev": 140.0, "net_total_ev": 140.0},
+                (9, 103): {"total_ev": 140.0, "net_total_ev": 140.0},
+                (1, 13): {"total_ev": 110.0, "net_total_ev": 110.0},
+                (9, 102): {"total_ev": 110.0, "net_total_ev": 110.0},
+                (3, 6): {"total_ev": 135.0, "net_total_ev": 135.0},
+                (11, 106): {"total_ev": 135.0, "net_total_ev": 135.0},
+            },
+        }
+        st_wk = _blizzard_state(chapter_cfg_id=7, round_type=2)
+        pk_specs, _ = hud_badges.build_badges_for_mode("weekend_park", st_wk, last_wk_adv=wk_mirrored)
+        pk_anchors = [sp for sp in pk_specs if sp.get("anchor") == "top_center"]
+        self.assertEqual(len(pk_anchors), 2)
+        self.assertEqual({sp["right"] for sp in pk_anchors}, {"大休回体", "鹿道休+金"})
+
+        map_specs, _ = hud_badges.build_badges_for_mode("weekend_map", st_wk, last_wk_adv=wk_mirrored)
+        map_rights = {sp["right"] for sp in map_specs if sp.get("anchor") == "bottom_center"}
+        self.assertIn("湖边大休", map_rights)
+        self.assertIn("林中小屋", map_rights)
+
+    def test_non_arashiyama_lineup_hides_restock_and_store_filters_lamp_tip(self) -> None:
+        # 1. 非岚山阵容（Run1: 1046 希雅 + [1030,1012,1013,1007] 且 restock_tbl 为空）不显示「岚山补货」
+        st_no_ara = _blizzard_state(
+            chapter_cfg_id=7,
+            main_char_id=1046,
+            teammate_char_ids=[1030, 1012, 1013, 1007],
+            normal_store_buy_cnt=2,
+            item_restock_tbl={},
+            store_items=[{"id": 31077, "num": 1, "price": 100, "orig_price": None}],
+        )
+        specs_na, trough_na = hud_badges.build_badges_for_mode(
+            "store",
+            st_no_ara,
+            store_item_catalog=coach_catalogs.BLIZZARD_STORE_ITEM_CATALOG,
+            extract_weekday_shop_badge_fn=lambda *_a, **_kw: "",
+            format_weekday_shop_tip_fn=lambda *_a, **_kw: "💡 🏮薪火之灯50熟：下训前可触发回体(+40体/+40金)",
+        )
+        self.assertEqual([sp.get("left") for sp in specs_na], ["买5赠礼"])
+        self.assertNotIn("岚山补货", _flatten_output(specs_na, trough_na))
+        self.assertNotIn("可补", trough_na)
+        # 2. +40金 / 🏮日程提示绝不被误吸进商店推荐买单
+        self.assertNotIn("薪火之灯", trough_na)
+        self.assertNotIn("+40金", trough_na)
+        self.assertIn("当前无必买道具", trough_na)
+
+        # 3. 若真有 0金免费 提示则正常保留，且队友含 1041 岚山时正常显示「岚山补货」
+        st_ara_mate = _blizzard_state(
+            chapter_cfg_id=7,
+            main_char_id=1046,
+            teammate_char_ids=[1041, 1012, 1013, 1007],
+            normal_store_buy_cnt=2,
+            item_restock_tbl={},
+            store_items=[{"id": 31056, "num": 1, "price": 0}, {"id": 31077, "num": 1, "price": 100}],
+        )
+        specs_am, trough_am = hud_badges.build_badges_for_mode(
+            "store",
+            st_ara_mate,
+            store_item_catalog=coach_catalogs.BLIZZARD_STORE_ITEM_CATALOG,
+            extract_weekday_shop_badge_fn=lambda *_a, **_kw: "",
+            format_weekday_shop_tip_fn=lambda *_a, **_kw: (
+                "💡 🏮薪火之灯50熟：下训前可触发回体(+40体/+40金) | 0金免费领老板赠礼 | ❄️极寒降温"
+            ),
+        )
+        self.assertEqual([sp.get("left") for sp in specs_am], ["买5赠礼", "岚山补货"])
+        self.assertIn("0金免费领老板赠礼", trough_am)
+        self.assertNotIn("薪火之灯", trough_am)
+        self.assertNotIn("极寒降温", trough_am)
+
+    def test_blizzard_disables_predictive_weekend_click_and_handles_frozen_store_items(self) -> None:
+        rect = (0, 0, 1600, 900)
+        px, py = int(1600 * 0.84), int(900 * 0.86)
+        # 1. 雪原禁用无超时外出点击预切，老剧本 ch5 保持可用
+        st_blz_wk = _blizzard_state(chapter_cfg_id=6, round_type=2)
+        st_ch5_wk = {"chapter_cfg_id": 5, "round_type": 2}
+        self.assertFalse(hud_badges.hit_test_weekend_outing_entry_click("weekend_main", st_blz_wk, rect, px, py))
+        self.assertTrue(hud_badges.hit_test_weekend_outing_entry_click("weekend_main", st_ch5_wk, rect, px, py))
+
+        # 2. 商店冰封商品：不再绘制遮挡关闭 X 的「冰封」胶囊，但后台仍排除冻结商品不计入决赛清仓与可补货；买5文案无「0元礼」
+        st_frz = _blizzard_state(
+            chapter_cfg_id=7,
+            exp_round=43,
+            round_type=3,
+            left_round=0,
+            gold=200,
+            normal_store_buy_cnt=2,
+            store_items=[
+                {"id": 31077, "num": 1, "price": 100, "frozen": True},
+                {"id": 31031, "num": 2, "price": 60, "frozen": False},
+            ],
+        )
+        specs_f, trough_f = hud_badges.build_badges_for_mode(
+            "store",
+            st_frz,
+            store_item_catalog=coach_catalogs.BLIZZARD_STORE_ITEM_CATALOG,
+        )
+        by_left = {sp.get("left"): sp for sp in specs_f}
+        self.assertNotIn("冰封", by_left)
+        self.assertNotIn("冰封", _flatten_output(specs_f, trough_f))
+        self.assertIn("免费礼", by_left["买5赠礼"]["right"])
+        self.assertNotIn("0元礼", by_left["买5赠礼"]["right"])
+        # 冻结的 31077 不应出现在决赛清仓推荐中，也不计入可补货（仅未冻结的 31031 计入）
+        self.assertIn("运控秘籍", trough_f)
+        self.assertNotIn("特调专属饮料+", trough_f)
+        self.assertIn("可补1件", trough_f)
+
+    def test_blizzard_weekday_trough_hides_redundant_left_panel_info_and_compacts_lamp_tips(self) -> None:
+        """雪原平日顶栏严禁重复展示左侧面板已可见的温度、建筑缺材与暴风雪算术缺口，仅保留灯熟度与隐藏前瞻/Buff。"""
+        scored = [{"idx": 1, "name": "1号·投射", "score": 120.0, "hud_tags": [], "cmd": {"ps": -18}}]
+
+        # 1) 01训开局 (-35°C极寒, 三建筑 5/10, 带 0 熟薪火之灯) -> 极简只留「01训｜灯0/100」
+        st_r1 = _blizzard_state(
+            chapter_cfg_id=6,
+            round=1,
+            exp_round=1,
+            temperature=-35,
+            temperature_tier="extreme_cold",
+            lamp_trammel=0,
+            supactor_card_to_cfg={9001: 11010},
+            building_levels_by_mat={21: 0, 22: 0, 23: 0},
+            building_materials={21: 5, 22: 5, 23: 5},
+        )
+        t_r1 = hud_badges.strip_markup_to_clean_text(hud_badges.build_blizzard_weekday_trough_line(st_r1, scored))
+        self.assertEqual(t_r1, "01训｜灯0/100")
+
+        # 2) W4~W5 极寒/温泉周也不显示温度缺口、最省建筑缺材与温泉旁白，但保留压缩后的下训灯回体前瞻与商店 Buff
+        st_e25 = _blizzard_state(
+            chapter_cfg_id=6,
+            round=18,
+            exp_round=25,
+            temperature=-21,
+            temperature_tier="severe_cold",
+            lamp_trammel=50,
+            supactor_card_to_cfg={9001: 11010},
+            active_states={9903412, 9903414},
+            building_levels_by_mat={21: 5, 22: 3, 23: 7},
+            building_materials={21: 2, 22: 10, 23: 33},
+        )
+        t_e25 = hud_badges.strip_markup_to_clean_text(
+            hud_badges.build_blizzard_weekday_trough_line(
+                st_e25,
+                scored,
+                format_weekday_hud_tips_fn=lambda *_a, **_kw: [
+                    "🏮薪火之灯50熟：下训前可触发回体(+40体/+40金)  ·  特训牛奶2天",
+                    "♨️温泉合宿(R22~R25全设施Lv5)",
+                ],
+            )
+        )
+        self.assertEqual(t_e25, "18训｜灯50/100 · 下训灯50+40体 · 特训牛奶2天")
+        for redundant in ("°C", "极寒", "严寒", "距R", "最省", "差15材", "温泉合宿", "雪灯祭"):
+            self.assertNotIn(redundant, t_e25)
+        for bad in _FORBIDDEN_PREACH_WORDS:
+            self.assertNotIn(bad, t_e25)
+
+        # 3) 70/100 熟前瞻短语压缩核验
+        st_70 = _blizzard_state(chapter_cfg_id=7, round=20, exp_round=28, lamp_trammel=70, supactor_card_to_cfg={9001: 11010})
+        t_70 = hud_badges.strip_markup_to_clean_text(
+            hud_badges.build_blizzard_weekday_trough_line(
+                st_70,
+                scored,
+                format_weekday_hud_tips_fn=lambda *_a, **_kw: ["🏮薪火之灯70熟：下训前可触发事件(+60体/上限+100)"],
+            )
+        )
+        self.assertEqual(t_70, "20训｜灯70/100 · 下训灯70+60体")
+
+    def test_shop_recommend_badge_never_truncates_avg_real_tag(self) -> None:
+        """右上角商店推荐胶囊完整展示实得/实均短标签，绝不截断成残缺 `实均+)`。"""
+        self.assertEqual(
+            hud_badges._shorten_buy_tag("防守秘籍(60金+20防守·实+12)"),
+            "实+12",
+        )
+        self.assertEqual(
+            hud_badges._shorten_buy_tag("特调专属饮料(随机推+24 · 实均+21.5)"),
+            "实均+21.5",
+        )
+        self.assertEqual(
+            hud_badges._shorten_buy_tag("特调专属饮料(随机推+24·投射/弹跳)"),
+            "推+24",
+        )
+
+        st_wk = _blizzard_state(chapter_cfg_id=6, round_type=2, gold=200)
+        wk_adv = {
+            "best_act": (12, 17),
+            "best_ev": 180.0,
+            "net_best_ev": 120.0,
+            "best_compact": "商业街",
+            "act_ev_map": {(12, 17): {"total_ev": 180.0, "net_total_ev": 120.0}},
+            "recommended_shop_buys": [
+                {"id": 31027, "count": 1, "cat": "stat", "reason": "防守秘籍(60金+20防守·实+12)"},
+                {"id": 31076, "count": 1, "cat": "stat", "reason": "特调专属饮料(随机推+24 · 实均+18)"},
+            ],
+        }
+        specs = hud_badges._build_weekend_stacked_side_specs(
+            wk_adv,
+            rx=0.972,
+            ry=0.118,
+            catalog=coach_catalogs.BLIZZARD_STORE_ITEM_CATALOG,
+            state=st_wk,
+        )
+        shop_sp = next(sp for sp in specs if sp.get("left") == "商店")
+        self.assertIn("防守秘籍(实+12)", shop_sp["right"])
+        self.assertIn("特调专属饮料(实均+18)", shop_sp["right"])
+        self.assertNotIn("实均+)", shop_sp["right"])
+
+    def test_blizzard_unknown_gasha_honest_muted_badge_and_never_steals_star(self) -> None:
+        """未知 30xxx 挂平静 muted 标（未收录/识卡中）、不显假 EV、绝不抢 ★ 头标、绝不挤飞已知第二/三卡。"""
+        # 1) 池含 1 张未收录未知卡 (即便排在前面且带假高 ev) + 2 张已知卡 (30011 EV 99 & 30009 EV 60)
+        wk_mix = {
+            "day_tag": "周六",
+            "best_compact": "商业街",
+            "scored_gashapon": [
+                {"idx": 1, "cfg_id": 30061, "is_unknown_cfg": True, "tier_ico": "🔵", "price": 60, "ev": 177.0, "net_ev": 153.0, "short_tag": "🔵未收录#30061"},
+                {"idx": 2, "cfg_id": 30009, "is_unknown_cfg": False, "tier_ico": "🔵", "price": 30, "ev": 60.0, "net_ev": 48.0, "short_tag": "🔵意识+30(+28)"},
+                {"idx": 3, "cfg_id": 30011, "is_unknown_cfg": False, "tier_ico": "🟣", "price": 40, "ev": 99.0, "net_ev": 82.0, "short_tag": "🟣弹跳+48(+45)"},
+            ],
+        }
+        st_idle = _blizzard_state(chapter_cfg_id=6, round_type=2, gold=180, _blizzard_gasha_ocr_pending=False)
+        specs_idle, _ = hud_badges.build_badges_for_mode("weekend_gashapon", st_idle, last_wk_adv=wk_mix)
+        self.assertEqual(len(specs_idle), 3)
+
+        # 按 rx 定位三张卡：1 左、2 中、3 右
+        specs_by_right = {sp["right"]: sp for sp in specs_idle}
+        sp_unk = specs_by_right["🔵#30061"]
+        sp_best = specs_by_right["🟣弹跳+48(+45)"]
+        sp_sec = specs_by_right["🔵意识+30(+28)"]
+
+        self.assertEqual(sp_unk["style"], "muted")
+        self.assertEqual(sp_unk["left"], "未收录")
+        self.assertNotIn("EV", sp_unk["left"])
+        self.assertNotIn("★", sp_unk["left"])
+
+        self.assertEqual(sp_best["style"], "best")
+        self.assertIn("★", sp_best["left"])
+        self.assertIn("EV 99", sp_best["left"])
+
+        self.assertEqual(sp_sec["style"], "second")
+        self.assertIn("EV 60", sp_sec["left"])
+
+        # 2) OCR 识卡进行中：平静灰标切为「识卡中」，仍不显假 EV 不抢 ★
+        st_pend = _blizzard_state(chapter_cfg_id=6, round_type=2, gold=180, _blizzard_gasha_ocr_pending=True)
+        specs_pend, _ = hud_badges.build_badges_for_mode("weekend_gashapon", st_pend, last_wk_adv=wk_mix)
+        sp_unk_p = next(sp for sp in specs_pend if sp["right"] == "🔵#30061")
+        self.assertEqual(sp_unk_p["style"], "muted")
+        self.assertEqual(sp_unk_p["left"], "识卡中")
+
+        # 3) 全池均为未收录未知卡：全部挂平静 muted 标，无任何 ★ 瞎指挥
+        wk_all_unk = {
+            "day_tag": "周六",
+            "best_compact": "商业街",
+            "scored_gashapon": [
+                {"idx": 1, "cfg_id": 30061, "is_unknown_cfg": True, "price": 60, "ev": 24.0, "net_ev": 10.0, "short_tag": "🔵未收录#30061"},
+                {"idx": 2, "cfg_id": 30053, "is_unknown_cfg": True, "price": 80, "ev": 38.0, "net_ev": 15.0, "short_tag": "🟣未收录#30053"},
+                {"idx": 3, "cfg_id": 30057, "is_unknown_cfg": True, "price": 100, "ev": 52.0, "net_ev": 20.0, "short_tag": "✨未收录#30057"},
+            ],
+        }
+        specs_all_u, _ = hud_badges.build_badges_for_mode("weekend_gashapon", st_idle, last_wk_adv=wk_all_unk)
+        self.assertEqual(len(specs_all_u), 3)
+        for sp in specs_all_u:
+            self.assertEqual(sp["style"], "muted")
+            self.assertEqual(sp["left"], "未收录")
+            self.assertNotIn("★", sp["left"])
+            self.assertNotIn("EV", sp["left"])
+
+
+if __name__ == "__main__":
+    unittest.main()

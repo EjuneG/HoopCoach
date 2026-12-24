@@ -16,8 +16,14 @@ import threading
 from collections import Counter
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from coach_catalogs import (
+    BLIZZARD_WEEKEND_BUILDINGS,
+    BLIZZARD_WEEKEND_OPTIONS,
+    is_blizzard_chapter,
+)
 from edu_log_parser import parse_train_cmd_block  # noqa: F401 (re-export 兼容)
 from platform_compat import BASE_DIR, resolve_game_dirs
+from run_replayer import inspect_log_prefix_boundary, iter_compact_runs_from_log_file
 try:
     import storage_io
 except ImportError:  # pragma: no cover
@@ -41,7 +47,100 @@ BUILDING_NAMES = {
     6: "扭蛋机",
     7: "商店",
     8: "打工",
+    **{bid: meta["name"] for bid, meta in BLIZZARD_WEEKEND_BUILDINGS.items()},
 }
+
+
+def get_run_chapter_id(run: dict) -> int:
+    """获取单局归档的剧本 ID（老记录缺省兼容返回 5=东部地区）。"""
+    try:
+        val = run.get("chapter_cfg_id")
+        return int(val) if val is not None else 5
+    except (TypeError, ValueError):
+        return 5
+
+
+def get_run_season_id(run: dict) -> int:
+    """获取单局归档的赛季 ID（雪原 ch6/ch7 缺省为 2，老记录缺省兼容返回 1）。"""
+    try:
+        val = run.get("season_id")
+        if val is not None:
+            return int(val)
+    except (TypeError, ValueError):
+        pass
+    return 2 if is_blizzard_chapter(get_run_chapter_id(run)) else 1
+
+
+def get_run_mode_label(run: dict) -> str:
+    """返回单局剧本简明标签。"""
+    ch_id = get_run_chapter_id(run)
+    if ch_id == 7:
+        return "雪原普通(ch7)"
+    if ch_id == 6:
+        return "雪原大师(ch6)"
+    if ch_id == 5:
+        return "东部(ch5)"
+    return f"剧本(ch{ch_id})"
+
+
+def filter_runs_by_chapter(
+    runs: list[dict],
+    chapter_cfg_id: int | None = None,
+    *,
+    season_id: int | None = None,
+) -> list[dict]:
+    """按 chapter_cfg_id（及可选 season_id）严格隔离筛选同剧本对局，老无字段记录视为 ch5 / s1。"""
+    out: list[dict] = []
+    for r in runs or []:
+        if chapter_cfg_id is not None and get_run_chapter_id(r) != int(chapter_cfg_id):
+            continue
+        if season_id is not None and get_run_season_id(r) != int(season_id):
+            continue
+        out.append(r)
+    return out
+
+
+def group_runs_by_chapter(runs: list[dict]) -> dict[tuple[int, int], list[dict]]:
+    """按 (season_id, chapter_cfg_id) 分组，防止跨剧本历史基线混算。"""
+    groups: dict[tuple[int, int], list[dict]] = {}
+    for r in runs or []:
+        key = (get_run_season_id(r), get_run_chapter_id(r))
+        groups.setdefault(key, []).append(r)
+    return groups
+
+
+def compute_chapter_baseline_stats(
+    runs: list[dict],
+    chapter_cfg_id: int = 5,
+    *,
+    season_id: int | None = None,
+) -> dict:
+    """仅在同一剧本 (chapter_cfg_id + season_id) 范围内计算历史均值/基线统计，严禁跨剧本混算。"""
+    scoped = filter_runs_by_chapter(runs, chapter_cfg_id=chapter_cfg_id, season_id=season_id)
+    if not scoped:
+        return {
+            "chapter_cfg_id": int(chapter_cfg_id),
+            "season_id": int(season_id) if season_id is not None else (2 if is_blizzard_chapter(chapter_cfg_id) else 1),
+            "count": 0,
+            "avg_rank": 0.0,
+            "avg_stat_sum": 0.0,
+            "avg_min_stat": 0.0,
+            "avg_turn_ev_loss": 0.0,
+            "avg_coach_top2_pct": 0.0,
+            "avg_weekend_match_pct": 0.0,
+        }
+    n = len(scoped)
+    return {
+        "chapter_cfg_id": int(chapter_cfg_id),
+        "season_id": int(season_id) if season_id is not None else get_run_season_id(scoped[0]),
+        "count": n,
+        "avg_rank": round(sum(float(r.get("final_rank", 0) or 0) for r in scoped) / n, 1),
+        "avg_stat_sum": round(sum(float(r.get("stat_sum", 0) or 0) for r in scoped) / n, 1),
+        "avg_min_stat": round(sum(float(r.get("min_stat", 0) or 0) for r in scoped) / n, 1),
+        "avg_turn_ev_loss": round(sum(float(r.get("avg_turn_ev_loss", 0) or 0) for r in scoped) / n, 1),
+        "avg_coach_top2_pct": round(sum(float(r.get("coach_top2_pct", 0) or 0) for r in scoped) / n, 1),
+        "avg_weekend_match_pct": round(sum(float(r.get("weekend_match_pct", 0) or 0) for r in scoped) / n, 1),
+    }
 
 
 MANAGER_SUPERPOWER_ENTRY_IDS = (314, 315, 316, 317)
@@ -504,6 +603,11 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
         if final_stats.get(k, 0) < 1150
     ]
 
+    # 剧本隔离键（老剧本 ch5 缺省为 5 / 1；雪原普通=7/2，大师=6/2）
+    ch_id = int(final_st.get("chapter_cfg_id", 5) or 5)
+    is_blizz = is_blizzard_chapter(ch_id)
+    season_id = int(final_st.get("season_id", 2 if is_blizz else 1) or (2 if is_blizz else 1))
+
     # 1. 平时训练逐回合轨迹与 EV 损耗（周六加训仅在 weekend_timeline 计入匹配率，避免与平日 coach_match_pct 双计）
     t_match = 0
     t_top2 = 0
@@ -587,7 +691,10 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
             if len(scored) >= 2 and c_idx in (scored[0]["idx"], scored[1]["idx"]):
                 t_top2 += 1
             total_ev_loss += diff
-        _, w3_str = lc.get_whistle_step(st)
+        if is_blizz:
+            w3_str = f"灯{st.get('lamp_trammel', 0)}" if st.get("has_lamp") else ""
+        else:
+            _, w3_str = lc.get_whistle_step(st)
 
         turn_rec = {
             "turn_no": t["turn_no"],
@@ -617,6 +724,9 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
             "train_failed": train_failed,
             "bought_items": t.get("bought_items", []),
         }
+        if is_blizz:
+            turn_rec["temperature"] = st.get("temperature")
+            turn_rec["witch_burst"] = bool(st.get("witch_burst", False))
         weekday_timeline.append(turn_rec)
 
         if not is_wk_train and chosen and diff >= 12.0:
@@ -653,7 +763,8 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
         st = wt["state"]
         bldg_dist[b_id] += 1
         wk_adv = lc.evaluate_weekend_and_shop(st, strategy)
-        best_act = wk_adv.get("best_act")
+        best_act_raw = (wk_adv.get("blizzard_best_act") or wk_adv.get("best_act")) if is_blizz else wk_adv.get("best_act")
+        best_act = tuple(best_act_raw) if best_act_raw else None
         base_kg_ev = round(float(wk_adv.get("base_keep_gold_ev", 0.0) or 0.0), 1)
         best_ev = round(float(wk_adv.get("net_best_ev", float(wk_adv.get("best_ev", 0.0)) - base_kg_ev)), 1)
         chosen_info = wk_adv.get("act_ev_map", {}).get((b_id, s_id))
@@ -667,26 +778,32 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
             wk_match += 1
 
         g_pool = st.get("gashapon_list", []) or []
-        has_note_egg = any(lc.is_note_egg_cfg_id(int(g.get("cfg_id", 0) or 0)) for g in g_pool)
+        has_note_egg = False if is_blizz else any(
+            lc.is_note_egg_cfg_id(int(g.get("cfg_id", 0) or 0)) for g in g_pool
+        )
         if has_note_egg:
             note_egg_rounds.append(int(st.get("exp_round", 0) or 0))
 
         gasha_picked = None
-        if b_id == 6 and wt.get("chosen_gasha_idx"):
+        if b_id in (6, 12) and wt.get("chosen_gasha_idx"):
             g_idx = wt["chosen_gasha_idx"]
             if 1 <= g_idx <= len(g_pool):
                 g_cfg = int(g_pool[g_idx - 1].get("cfg_id", 0) or 0)
-                base_g_cfg, _ = lc.normalize_gashapon_cfg_id(g_cfg)
-                g_note = lc.GASHAPON_CFG_NOTES.get(g_cfg) or lc.GASHAPON_CFG_NOTES.get(base_g_cfg) or f"扭蛋#{g_cfg}"
-                gasha_picked = {"index": g_idx, "cfg_id": g_cfg, "desc": g_note}
-                if lc.is_note_egg_cfg_id(g_cfg):
-                    note_egg_picked_count += 1
+                if is_blizz:
+                    gasha_picked = {"index": g_idx, "cfg_id": g_cfg, "desc": f"雪原扭蛋#{g_cfg}"}
+                else:
+                    base_g_cfg, _ = lc.normalize_gashapon_cfg_id(g_cfg)
+                    g_note = lc.GASHAPON_CFG_NOTES.get(g_cfg) or lc.GASHAPON_CFG_NOTES.get(base_g_cfg) or f"扭蛋#{g_cfg}"
+                    gasha_picked = {"index": g_idx, "cfg_id": g_cfg, "desc": g_note}
+                    if lc.is_note_egg_cfg_id(g_cfg):
+                        note_egg_picked_count += 1
 
-        chosen_bldg_str = (
-            f"周六加训·{lc.TRAIN_NAMES.get(s_id, str(s_id))}"
-            if b_id == 0
-            else BUILDING_NAMES.get(b_id, f"建筑#{b_id}")
-        )
+        if b_id == 0:
+            chosen_bldg_str = f"周六加训·{lc.TRAIN_NAMES.get(s_id, str(s_id))}"
+        elif (b_id, s_id) in BLIZZARD_WEEKEND_OPTIONS:
+            chosen_bldg_str = BLIZZARD_WEEKEND_OPTIONS[(b_id, s_id)]["name"]
+        else:
+            chosen_bldg_str = BUILDING_NAMES.get(b_id, f"建筑#{b_id}")
         weekend_timeline.append({
             "wk_no": wt["wk_no"],
             "exp_round": st.get("exp_round", 0),
@@ -763,6 +880,8 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
     summary = {
         "seq_no": seq_no,
         "run_id": run_id,
+        "chapter_cfg_id": ch_id,
+        "season_id": season_id,
         "log": item["log"],
         "end_log": item["end_log"],
         "log_tag": log_tag,
@@ -826,6 +945,24 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
         "note_superpower_stat_gain": note_superpower["total_stat_gain"],
         "note_superpower_settle_count": note_superpower["settle_count"],
     }
+    if is_blizz:
+        b_lvs = final_st.get("building_levels") or {}
+        m_lvs = final_st.get("building_levels_by_mat") or {}
+        summary.update({
+            "final_temperature": final_st.get("temperature"),
+            "final_temperature_tier": str(final_st.get("temperature_tier", "") or ""),
+            "building_levels": {str(k): int(v) for k, v in sorted(b_lvs.items(), key=lambda x: int(x[0]))},
+            "building_levels_by_mat": {str(k): int(v) for k, v in sorted(m_lvs.items(), key=lambda x: int(x[0]))},
+            "building_total_level": int(final_st.get("building_total_level", 0) or 0),
+            "has_lamp": bool(final_st.get("has_lamp", False)),
+            "lamp_trammel": int(final_st.get("lamp_trammel", 0) or 0),
+            "lamp_awake_level": int(final_st.get("lamp_awake_level", 0) or 0),
+            "lamp_break_level": int(final_st.get("lamp_break_level", 0) or 0),
+            "witch_burst_triggered": bool(
+                any(t["state"].get("witch_burst") for t in turns) or final_st.get("witch_burst")
+            ),
+            "normal_store_buy_cnt": int(final_st.get("normal_store_buy_cnt", 0) or 0),
+        })
 
     detail = dict(summary)
     detail["weekday_timeline"] = weekday_timeline
@@ -1060,32 +1197,17 @@ def _extract_all_runs_locked(
                 break
 
         if first_dirty_idx < len(logs):
-            def _inspect_log_boundary(lp: str) -> tuple[bool, bool]:
-                try:
-                    with open(lp, "r", encoding="utf-8", errors="ignore") as f:
-                        txt = f.read()
-                except Exception:
-                    return False, False
-                m_start = re.search(r"request_call:\s+education\.cs_start_education", txt)
-                prefix = txt[:txt.rfind("\n", 0, m_start.start()) + 1] if m_start else txt
-                has_cont = any(
-                    k in prefix
-                    for k in ("cs_restore_education", "education.cs_", "education.sc_education_result", "[EDU_MODEL]")
-                )
-                has_settled = lc.has_education_result(prefix)
-                return (m_start is not None), (has_cont and not has_settled)
-
             need_back = False
             for check_i in range(first_dirty_idx, len(logs)):
                 if check_i == first_dirty_idx or log_basenames[check_i] in changed_logs:
-                    _, orphan_cont = _inspect_log_boundary(logs[check_i])
+                    _, orphan_cont = inspect_log_prefix_boundary(logs[check_i])
                     if orphan_cont:
                         need_back = True
                         break
             if need_back:
                 while first_dirty_idx > 0:
                     first_dirty_idx -= 1
-                    has_start, orphan_cont = _inspect_log_boundary(logs[first_dirty_idx])
+                    has_start, orphan_cont = inspect_log_prefix_boundary(logs[first_dirty_idx])
                     if has_start and not orphan_cont:
                         break
 
@@ -1126,62 +1248,26 @@ def _extract_all_runs_locked(
                 except Exception:
                     pass
 
-    # 2. 仅对尾部 dirty_log_set 中的日志文件执行拼接与解析
-    dirty_stitched = []
-    for lp in logs:
-        bn = os.path.basename(lp)
-        if bn not in dirty_log_set:
-            continue
-        with open(lp, "r", encoding="utf-8", errors="ignore") as f:
-            txt = f.read()
-        if not txt:
-            continue
-        starts = [
-            txt.rfind("\n", 0, m.start()) + 1
-            for m in re.finditer(r"request_call:\s+education\.cs_start_education", txt)
-        ]
-        prefix = txt[:starts[0]] if starts else txt
-        if (
-            prefix
-            and dirty_stitched
-            and not dirty_stitched[-1]["has_settled"]
-            and (
-                "cs_restore_education" in prefix
-                or "education.cs_" in prefix
-                or "education.sc_education_result" in prefix
-                or "new_rank" in prefix
-                or "[EDU_MODEL]" in prefix
-            )
-        ):
-            dirty_stitched[-1]["seg"] += "\n" + prefix
-            dirty_stitched[-1]["end_log"] = bn
-            if lc.has_education_result(dirty_stitched[-1]["seg"]):
-                dirty_stitched[-1]["has_settled"] = True
-
-        for i, st in enumerate(starts):
-            ed = starts[i + 1] if i + 1 < len(starts) else len(txt)
-            seg = txt[st:ed]
-            has_settled = lc.has_education_result(seg)
-            dirty_stitched.append({
-                "log": bn,
-                "end_log": bn,
-                "run_index": i + 1,
-                "seg": seg,
-                "has_settled": has_settled,
-            })
-
+    # 2. 仅对尾部 dirty_log_set 执行逐行流式过滤 + 单局即时归档与释放（严禁整文件 f.read() 与全量段驻留内存）
     already_kept_ids = set(runs_order)
-    for item in dirty_stitched:
+    pending_run: dict | None = None
+
+    def _flush_pending_run() -> None:
+        nonlocal pending_run
+        if pending_run is None:
+            return
+        cur_item = pending_run
+        pending_run = None
         log_tag = (
-            f"{item['log']}➔{item['end_log']}"
-            if item["end_log"] != item["log"]
-            else f"{item['log']}#{item['run_index']}"
+            f"{cur_item['log']}➔{cur_item['end_log']}"
+            if cur_item["end_log"] != cur_item["log"]
+            else f"{cur_item['log']}#{cur_item['run_index']}"
         )
         run_id = sanitize_run_id(log_tag)
         if run_id in already_kept_ids:
-            continue
+            return
         arch_file = os.path.join(ARCHIVE_DIR, f"{run_id}.json")
-        involved_changed = (item["log"] in changed_logs) or (item["end_log"] in changed_logs)
+        involved_changed = (cur_item["log"] in changed_logs) or (cur_item["end_log"] in changed_logs)
         if not force_rebuild and not involved_changed and os.path.exists(arch_file):
             try:
                 with open(arch_file, "r", encoding="utf-8") as af:
@@ -1194,22 +1280,75 @@ def _extract_all_runs_locked(
                 summ["seq_no"] = len(all_summaries) + 1
                 all_summaries.append(summ)
                 runs_order.append(run_id)
-                runs_meta.append({"run_id": run_id, "log": item["log"], "end_log": item["end_log"]})
-                continue
+                runs_meta.append({"run_id": run_id, "log": cur_item["log"], "end_log": cur_item["end_log"]})
+                already_kept_ids.add(run_id)
+                return
             except Exception:
                 pass
 
+        seg_text = "\n".join(cur_item["chunks"])
+        cur_item["chunks"] = []
         seq_no = len(all_summaries) + 1
-        res_built = build_single_run_archive(item, seq_no, lc, strategy)
+        res_built = build_single_run_archive(
+            {
+                "log": cur_item["log"],
+                "end_log": cur_item["end_log"],
+                "run_index": cur_item["run_index"],
+                "seg": seg_text,
+                "has_settled": cur_item["has_settled"],
+            },
+            seq_no,
+            lc,
+            strategy,
+        )
         if not res_built:
-            continue
+            return
 
         summ = res_built["summary"]
         detail = res_built["detail"]
         storage_io.atomic_write_json(arch_file, detail, indent=2, ensure_ascii=False)
         all_summaries.append(summ)
         runs_order.append(run_id)
-        runs_meta.append({"run_id": run_id, "log": item["log"], "end_log": item["end_log"]})
+        runs_meta.append({"run_id": run_id, "log": cur_item["log"], "end_log": cur_item["end_log"]})
+        already_kept_ids.add(run_id)
+
+    for lp in logs:
+        bn = os.path.basename(lp)
+        if bn not in dirty_log_set:
+            continue
+        need_pre = bool(pending_run is not None and not pending_run["has_settled"])
+        try:
+            for ev in iter_compact_runs_from_log_file(lp, need_prefix=need_pre):
+                if ev[0] == "prefix":
+                    _, prefix_txt, has_cont = ev
+                    if (
+                        prefix_txt
+                        and pending_run is not None
+                        and not pending_run["has_settled"]
+                        and has_cont
+                    ):
+                        pending_run["chunks"].append(prefix_txt)
+                        pending_run["end_log"] = bn
+                        if lc.has_education_result(prefix_txt):
+                            pending_run["has_settled"] = True
+                            _flush_pending_run()
+                else:
+                    _, run_idx, run_txt = ev
+                    _flush_pending_run()
+                    is_settled = lc.has_education_result(run_txt)
+                    pending_run = {
+                        "log": bn,
+                        "end_log": bn,
+                        "run_index": run_idx,
+                        "chunks": [run_txt],
+                        "has_settled": is_settled,
+                    }
+                    if is_settled:
+                        _flush_pending_run()
+        except OSError:
+            continue
+
+    _flush_pending_run()
 
     # 3. 兜底召回：扫描 ARCHIVE_DIR 中尚未登记、且原始日志已不在当前 Logs/ 目录下的合法历史归档
     #    （修复旧版 schema v4 升级清空 runs_meta 或跨机迁入 archive/ 导致的老战绩丢失；
@@ -1299,28 +1438,41 @@ def load_archived_run(run_offset: int = 1) -> dict | None:
     return target
 
 
-def print_learning_report(runs: list[dict]):
+def print_learning_report(runs: list[dict], *, chapter_cfg_id: int | None = None):
+    if chapter_cfg_id is not None:
+        runs = filter_runs_by_chapter(runs, chapter_cfg_id=chapter_cfg_id)
     if not runs:
         print("未找到任何已结算的完整育成记录。")
         return
 
     by_time = sorted(runs, key=lambda r: r["seq_no"])
-    by_rank = sorted(runs, key=lambda r: r["final_rank"], reverse=True)
     recent_runs = by_time[-5:]
-    top_runs = by_rank[:5]
-    mid_runs = [r for r in by_rank if 8000 <= r["final_rank"] < 8600]
+    groups = group_runs_by_chapter(runs)
 
     print("=" * 92)
-    print(f"🏀 LQSNCoach v0.7.0 历史战绩全维复盘报告（共归档 {len(runs)} 局完整育成，单局明细已存 data/runs/archive/）")
+    print(f"🏀 LQSNCoach 历史战绩全维复盘报告（共归档 {len(runs)} 局完整育成，共 {len(groups)} 个剧本分组，单局明细已存 data/runs/archive/）")
     print("=" * 92)
 
     print("\n🕒 【最近 5 局实战成绩单（按时间从近到远）】")
     for r in reversed(recent_runs):
+        mode_s = get_run_mode_label(r)
+        is_blizz_r = is_blizzard_chapter(get_run_chapter_id(r))
         cap_s = f"⚠️触顶:{'/'.join(r['capped_stats'])}" if r["capped_stats"] else "✅无溢出"
         short_s = f"📉短板:{'/'.join(r['short_stats'])}" if r["short_stats"] else "✅全维>=1150"
+        if is_blizz_r:
+            m_lvs = r.get("building_levels_by_mat") or {}
+            extra_r = (
+                f"终温 {r.get('final_temperature', '?')}°C | "
+                f"建筑 球{m_lvs.get('23', m_lvs.get(23, 0))}/餐{m_lvs.get('22', m_lvs.get(22, 0))}/营{m_lvs.get('21', m_lvs.get(21, 0))} "
+                f"(汇Lv{r.get('building_total_level', 0)})"
+            )
+            if r.get("has_lamp"):
+                extra_r += f" | 灯熟{r.get('lamp_trammel', 0)}"
+        else:
+            extra_r = f"爆 {r['mgr_explosive']}次"
         print(
-            f"  • [{r['log_tag']}] (ID: {r.get('run_id', '')}) 评分 {r['final_rank']} | 六维和 {r['stat_sum']} (低{r['min_stat']}/高{r['max_stat']}) "
-            f"| 爆 {r['mgr_explosive']}次 | 阵容: {r['lineup']}"
+            f"  • [{mode_s} · {r['log_tag']}] (ID: {r.get('run_id', '')}) 评分 {r['final_rank']} | 六维和 {r['stat_sum']} (低{r['min_stat']}/高{r['max_stat']}) "
+            f"| {extra_r} | 阵容: {r['lineup']}"
         )
         print(
             f"    └ 军师首选一致: {r['coach_match_pct']}% (前二 {r['coach_top2_pct']}%, 均亏 -{r['avg_turn_ev_loss']} EV/训) "
@@ -1340,37 +1492,59 @@ def print_learning_report(runs: list[dict]):
                 f"开局携带 {r.get('note_superpower_carry_stars', 0)}★)"
             )
 
-    print("\n🏆 【历史 Top 5 高分神局标杆】")
-    for r in top_runs:
-        b_dist = {int(k): v for k, v in r["building_dist"].items()}
-        b_str = f"🎰扭蛋{b_dist.get(6,0)}/🎮街机{b_dist.get(3,0)}/💼打工{b_dist.get(8,0)}/💤休息{b_dist.get(1,0)}"
-        print(
-            f"  • 评分 {r['final_rank']} | 六维和 {r['stat_sum']} (最低 {r['min_stat']}) | 爆 {r['mgr_explosive']}次 "
-            f"| 军师前二命中 {r['coach_top2_pct']}% (均亏 -{r['avg_turn_ev_loss']} EV) | 周末[{b_str}] ({r['log_tag']})"
-        )
-
     def _avg(lst, key_fn):
         return sum(key_fn(x) for x in lst) / max(1, len(lst))
 
-    if mid_runs:
-        print("\n📊 【高分局 (Top 5) vs 8000~8599 瓶颈局 实证数据对比】")
+    # 严格按 (season_id, chapter_cfg_id) 分组输出 Top 5 与基线对比，严禁把雪原 ch6/ch7 混入 ch5
+    for (s_id, ch_id), grp_runs in sorted(groups.items()):
+        grp_label = get_run_mode_label({"season_id": s_id, "chapter_cfg_id": ch_id})
+        is_blizz_g = is_blizzard_chapter(ch_id)
+        by_rank = sorted(grp_runs, key=lambda r: r["final_rank"], reverse=True)
+        top_runs = by_rank[:5]
+        base = compute_chapter_baseline_stats(grp_runs, chapter_cfg_id=ch_id, season_id=s_id)
         print(
-            f"  1. 六维水桶底盘：Top 5 平均六维总和 {_avg(top_runs, lambda x: x['stat_sum']):.0f}（最低单项 {_avg(top_runs, lambda x: x['min_stat']):.0f}）"
-            f" vs 瓶颈局 {_avg(mid_runs, lambda x: x['stat_sum']):.0f}（最低单项 {_avg(mid_runs, lambda x: x['min_stat']):.0f}）"
+            f"\n🏆 【{grp_label} · 历史 Top {len(top_runs)} 标杆（组内共 {base['count']} 局 · 均分 {base['avg_rank']:.0f} · 均六维 {base['avg_stat_sum']:.0f}）】"
         )
-        print(
-            f"  2. 平时训练损耗：Top 5 平均每训偏离最优 -{_avg(top_runs, lambda x: x['avg_turn_ev_loss']):.1f} EV（前二命中 {_avg(top_runs, lambda x: x['coach_top2_pct']):.1f}%）"
-            f" vs 瓶颈局 -{_avg(mid_runs, lambda x: x['avg_turn_ev_loss']):.1f} EV（前二命中 {_avg(mid_runs, lambda x: x['coach_top2_pct']):.1f}%）"
-        )
-        print(
-            f"  3. 周末资源转化：Top 5 平均（🎰扭蛋 {_avg(top_runs, lambda x: int(x['building_dist'].get('6', x['building_dist'].get(6, 0)))):.1f} 次 + 🎮街机 {_avg(top_runs, lambda x: int(x['building_dist'].get('3', x['building_dist'].get(3, 0)))):.1f} 次，"
-            f"💤睡觉仅 {_avg(top_runs, lambda x: int(x['building_dist'].get('1', x['building_dist'].get(1, 0)))):.1f} 次）"
-            f" vs 瓶颈局（🎰扭蛋 {_avg(mid_runs, lambda x: int(x['building_dist'].get('6', x['building_dist'].get(6, 0)))):.1f} 次 + 🎮街机 {_avg(mid_runs, lambda x: int(x['building_dist'].get('3', x['building_dist'].get(3, 0)))):.1f} 次，"
-            f"💤睡觉 {_avg(mid_runs, lambda x: int(x['building_dist'].get('1', x['building_dist'].get(1, 0)))):.1f} 次）"
-        )
+        for r in top_runs:
+            b_dist = {int(k): v for k, v in r["building_dist"].items()}
+            if is_blizz_g:
+                b_str = f"🎰扭蛋{b_dist.get(12,0)}/🎮电玩{b_dist.get(11,0)}/💼打工{b_dist.get(10,0)}/💤休养{b_dist.get(9,0)}"
+                m_lvs = r.get("building_levels_by_mat") or {}
+                m_s = (
+                    f"终温 {r.get('final_temperature', '?')}°C · 汇Lv{r.get('building_total_level', 0)}"
+                    f"(球{m_lvs.get('23', m_lvs.get(23, 0))}/餐{m_lvs.get('22', m_lvs.get(22, 0))}/营{m_lvs.get('21', m_lvs.get(21, 0))})"
+                )
+            else:
+                b_str = f"🎰扭蛋{b_dist.get(6,0)}/🎮街机{b_dist.get(3,0)}/💼打工{b_dist.get(8,0)}/💤休息{b_dist.get(1,0)}"
+                m_s = f"爆 {r['mgr_explosive']}次"
+            print(
+                f"  • 评分 {r['final_rank']} | 六维和 {r['stat_sum']} (最低 {r['min_stat']}) | {m_s} "
+                f"| 军师前二命中 {r['coach_top2_pct']}% (均亏 -{r['avg_turn_ev_loss']} EV) | 周末[{b_str}] ({r['log_tag']})"
+            )
+
+        if not is_blizz_g:
+            mid_runs = [r for r in by_rank if 8000 <= r["final_rank"] < 8600]
+            if mid_runs:
+                print("\n📊 【东部(ch5) 高分局 (Top 5) vs 8000~8599 瓶颈局 实证数据对比】")
+                print(
+                    f"  1. 六维水桶底盘：Top 5 平均六维总和 {_avg(top_runs, lambda x: x['stat_sum']):.0f}（最低单项 {_avg(top_runs, lambda x: x['min_stat']):.0f}）"
+                    f" vs 瓶颈局 {_avg(mid_runs, lambda x: x['stat_sum']):.0f}（最低单项 {_avg(mid_runs, lambda x: x['min_stat']):.0f}）"
+                )
+                print(
+                    f"  2. 平时训练损耗：Top 5 平均每训偏离最优 -{_avg(top_runs, lambda x: x['avg_turn_ev_loss']):.1f} EV（前二命中 {_avg(top_runs, lambda x: x['coach_top2_pct']):.1f}%）"
+                    f" vs 瓶颈局 -{_avg(mid_runs, lambda x: x['avg_turn_ev_loss']):.1f} EV（前二命中 {_avg(mid_runs, lambda x: x['coach_top2_pct']):.1f}%）"
+                )
+                print(
+                    f"  3. 周末资源转化：Top 5 平均（🎰扭蛋 {_avg(top_runs, lambda x: int(x['building_dist'].get('6', x['building_dist'].get(6, 0)))):.1f} 次 + 🎮街机 {_avg(top_runs, lambda x: int(x['building_dist'].get('3', x['building_dist'].get(3, 0)))):.1f} 次，"
+                    f"💤睡觉仅 {_avg(top_runs, lambda x: int(x['building_dist'].get('1', x['building_dist'].get(1, 0)))):.1f} 次）"
+                    f" vs 瓶颈局（🎰扭蛋 {_avg(mid_runs, lambda x: int(x['building_dist'].get('6', x['building_dist'].get(6, 0)))):.1f} 次 + 🎮街机 {_avg(mid_runs, lambda x: int(x['building_dist'].get('3', x['building_dist'].get(3, 0)))):.1f} 次，"
+                    f"💤睡觉 {_avg(mid_runs, lambda x: int(x['building_dist'].get('1', x['building_dist'].get(1, 0)))):.1f} 次）"
+                )
 
     latest = by_time[-1]
-    print(f"\n🔍 【最新一局 ({latest['log_tag']} · {latest['final_rank']}分) 数据速览】")
+    latest_is_blizz = is_blizzard_chapter(get_run_chapter_id(latest))
+    latest_mode = get_run_mode_label(latest)
+    print(f"\n🔍 【最新一局 ({latest_mode} · {latest['log_tag']} · {latest['final_rank']}分) 数据速览】")
     findings = []
     if latest["capped_stats"] and latest["short_stats"]:
         findings.append(
@@ -1380,7 +1554,14 @@ def print_learning_report(runs: list[dict]):
         findings.append(
             f"📊 短板属性：{'/'.join(latest['short_stats'])} 未满 1150。"
         )
-    if latest["mgr_explosive"] < 10:
+    if latest_is_blizz:
+        m_lvs = latest.get("building_levels_by_mat") or {}
+        findings.append(
+            f"❄️ 雪原终态：终温 {latest.get('final_temperature', '?')}°C（{latest.get('final_temperature_tier') or '-'}），"
+            f"球场 Lv{m_lvs.get('23', m_lvs.get(23, 0))} / 餐车 Lv{m_lvs.get('22', m_lvs.get(22, 0))} / 营舍 Lv{m_lvs.get('21', m_lvs.get(21, 0))}，"
+            f"汇总 Lv{latest.get('building_total_level', 0)}。"
+        )
+    elif latest["mgr_explosive"] < 10:
         findings.append(
             f"🎺 经理爆发：本局共触发 {latest['mgr_explosive']} 次。"
         )
@@ -1393,10 +1574,10 @@ def print_learning_report(runs: list[dict]):
             f"🌴 周末路线一致率：{latest['weekend_match_pct']:.1f}%。"
         )
     if not findings:
-        findings.append("🎉 本局整体节奏极佳！水桶均衡度、经理爆发与周末转化均处于高分标杆区间。")
+        findings.append("🎉 本局无异常波动项。")
     for idx_f, fd in enumerate(findings, 1):
         print(f"  {idx_f}. {fd}")
-    print("\n💡 提示：输入 `python3 src/analyzer.py` 秒读增量战绩库；加 `--rebuild` 可在估值公式大改后重算全部历史归档。")
+    print("\n💡 提示：输入 `python3 src/analyzer.py` 秒读增量战绩库；加 `--chapter 6/7/5` 可单看某剧本；加 `--rebuild` 可重算全部历史归档。")
     print("=" * 92)
 
 
@@ -1404,10 +1585,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="LQSNCoach 历史战绩增量归档与复盘分析器")
     parser.add_argument("--strategy", default="training_flow", help="策略名称")
     parser.add_argument("--rebuild", action="store_true", help="强制重新扫描全部原始日志并重建 archive/")
+    parser.add_argument("--chapter", type=int, default=None, help="按 chapter_cfg_id 筛选展示（如 5/6/7）")
     args = parser.parse_args()
     if not _resolve_active_log_dir():
         _, _prompted_log_dir = resolve_game_dirs(interactive_on_missing=True)
         if _prompted_log_dir:
             LOG_DIR = _prompted_log_dir
     runs = extract_all_runs(strategy_name=args.strategy, force_rebuild=args.rebuild)
-    print_learning_report(runs)
+    print_learning_report(runs, chapter_cfg_id=args.chapter)

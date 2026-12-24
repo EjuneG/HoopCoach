@@ -19,6 +19,7 @@ from collections import deque
 from typing import Optional
 
 from edu_log_parser import apply_facility_book_purchase, extract_complete_edu_model_token
+from edu_state_machine import apply_load_story_event
 import live_coach as lc
 
 # 库存变动脏标事件表：(日志关键字, 域 equip|note, 人类可读提示)
@@ -296,7 +297,11 @@ class LiveLogMirror:
                 self._partial_line += raw_line
                 break
             if not self._edu_buf and not self._skill_buf[0]:
-                if not raw_line or raw_line.startswith(skip_pfx_b) or b"cs_heartbeat" in raw_line:
+                if (
+                    not raw_line
+                    or (raw_line.startswith(skip_pfx_b) and b"_s_set_isOn" not in raw_line)
+                    or b"cs_heartbeat" in raw_line
+                ):
                     continue
             line = self._decode_log_line(raw_line)
             self._feed_line(line, record_events=False)
@@ -354,16 +359,11 @@ class LiveLogMirror:
         ):
             self.recent_lines.append(stripped[:220])
 
-        # 跟踪剧情加载事件 ID 与名称（同步标记哨子 70/100 熟练度事件已触发，避免触发后永久残留提示）
+        # 跟踪剧情加载事件 ID 与名称（同步标记哨子 70/100 熟练度事件与薪火之灯 50/70/100 专属事件已触发）
         if "[EDU_MODEL]_LoadStory:" in line:
             sm = re.search(r"\[EDU_MODEL\]_LoadStory:\s+(\d+)\s+([^\s\t\r\n]+)", line)
             if sm:
-                ev_id = sm.group(1)
-                self.state["cur_story"] = (ev_id, sm.group(2))
-                if ev_id == "70":
-                    self.state["fired_70"] = True
-                elif ev_id == "71":
-                    self.state["fired_71"] = True
+                apply_load_story_event(self.state, sm.group(1), sm.group(2))
 
         # 跟踪商店购买、新局重置、平日训练/休息训次推进与关键 RPC 生命周期
         if "request_call:" in line and "education." in line:
@@ -541,9 +541,9 @@ class LiveLogMirror:
                 um = re.search(r"(OpenUIView|CloseUIView|HideUIView)(?:</color>|:)?\s+([a-zA-Z0-9_.]+)", line)
             if um:
                 op, vn = um.group(1), um.group(2).rsplit(".", 1)[-1]
-                if vn == "edu_store_view" and op in ("OpenUIView", "CloseUIView", "HideUIView"):
+                if vn in ("edu_store_view", "edu_chapter_blizzard_store_view") and op in ("OpenUIView", "CloseUIView", "HideUIView"):
                     self.state["store_buy_pending"] = False
-                if vn == "education_train_view_v3" and op == "OpenUIView":
+                if vn in ("education_train_view_v3", "edu_chapter_blizzard_train_view") and op == "OpenUIView":
                     self.has_edu_run = True
                     self.run_ended = False
                 if vn == "slot_machine_view" and op in ("CloseUIView", "HideUIView"):

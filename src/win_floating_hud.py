@@ -631,7 +631,7 @@ class WindowsFloatingHUD(HUDControllerBase):
     def _on_note_selection_before_render(self, adv: dict, scan_badge: str, scan_status_line: str) -> bool:
         self._last_note_scan_badge = str(scan_badge or "")
         self._last_note_scan_status = str(scan_status_line or "")
-        self._active_view_mode = "initactor"
+        self._set_active_view_mode("initactor")
         if not self._rec_enabled("note"):
             self._scene_suppressed_by_config = True
             self._on_scene_hidden()
@@ -815,6 +815,7 @@ class WindowsFloatingHUD(HUDControllerBase):
             "pil_available": self.pil_available,
             "follow_game_focus": self.follow_game_focus,
             "active_view_mode": self._active_view_mode,
+            "last_active_view_mode": getattr(self, "_last_visible_view_mode", ""),
             "game_client_size": f"{rect[2]}x{rect[3]}" if rect else "未检测到游戏窗口",
             "game_aspect_ratio": aspect,
             "content_box_size": f"{content_box[2]}x{content_box[3]}" if content_box else None,

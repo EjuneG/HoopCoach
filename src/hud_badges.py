@@ -48,6 +48,581 @@ HUD_TEXT_SECONDARY = "#435370"
 HUD_TEXT_MUTED = "#6C7D9C"
 DEFAULT_Q_AVATAR_CHAR_ID = 1001  # 默认降级角色：澪奈
 
+# ── 新赛季「雪原越冬合训 (blizzard)」常量与视图集合（与 edu_state_machine / coach_catalogs 对齐，零反向 import） ──
+BLIZZARD_CHAPTER_IDS: frozenset[int] = frozenset((6, 7))  # 7=普通(43R), 6=大师(49R)
+BLIZZARD_STORE_FREE_GIFT_ID: int = 31222
+BLIZZARD_STORE_FREE_GIFT_THRESHOLD: int = 5
+BLIZZARD_LAMP_CFG_ID: int = 11010
+BLIZZARD_NOTE_EGG_CFG_IDS: frozenset[int] = frozenset((30052,))
+BLIZZARD_WITCH_BURST_STATE_ID: int = 9903300
+BLIZZARD_ONSEN_BUFF_STATE_ID: int = 9903412
+BLIZZARD_BLIZZARD_ROUNDS: tuple[int, ...] = (8, 21, 36)
+BLIZZARD_TEMP_STATE_LABELS: dict[int, tuple[str, str]] = {
+    9903400: ("extreme_cold", "极寒"),
+    9903414: ("severe_cold", "严寒"),
+    9903421: ("cold", "寒冷"),
+}
+BLIZZARD_NON_OCCLUDING_VIEWS: frozenset[str] = frozenset((
+    "edu_chapter_blizzard_basecamp_entry_sidebar",
+    "hover_tips_edu_state_list_blizzard",
+))
+TRAIN_MAIN_VIEW_SUFFIXES: tuple[str, ...] = (
+    "education_train_view_v3",
+    "edu_chapter_blizzard_train_view",
+)
+STORE_VIEW_SUFFIXES: tuple[str, ...] = (
+    "edu_store_view",
+    "edu_chapter_blizzard_store_view",
+)
+GASHAPON_VIEW_SUFFIXES: tuple[str, ...] = (
+    "edu_item_select_view",
+    "edu_chapter_blizzard_item_select_view",
+    "gashapon_screen",
+    "edu_gashapon_view",
+)
+MINIGAME_VIEW_SUFFIXES: tuple[str, ...] = (
+    "mini_game_choose_view",
+    "edu_chapter_blizzard_mini_game_choose_view",
+    "minigame_screen",
+)
+TRAVEL_INFO_VIEW_SUFFIXES: tuple[str, ...] = (
+    "edu_travel_selection_info_view",
+    "edu_chapter_blizzard_travel_selection_info_view",
+)
+# 95 种雪原 31xxx 商店道具轻量元数据内联回退（严守 DAG，禁止 hud_badges 导入 coach_catalogs）
+BLIZZARD_STORE_ITEM_FALLBACK: dict[int, dict] = {
+    31000: {"name": "精力饮料", "cat": "stamina", "orig_price": 30, "ps": 20},
+    31001: {"name": "精力饮料+", "cat": "stamina", "orig_price": 50, "ps": 45},
+    31002: {"name": "精力饮料++", "cat": "stamina", "orig_price": 70, "ps": 70},
+    31007: {"name": "全能饮料", "cat": "stat", "orig_price": 70},
+    31008: {"name": "全能饮料+", "cat": "stat", "orig_price": 110},
+    31009: {"name": "全能饮料++", "cat": "stat", "orig_price": 150},
+    31011: {"name": "专属饮料", "cat": "stat", "orig_price": 60},
+    31012: {"name": "专属饮料+", "cat": "stat", "orig_price": 100},
+    31013: {"name": "专属饮料++", "cat": "stat", "orig_price": 130},
+    31015: {"name": "随机属性饮", "cat": "stat", "orig_price": 30},
+    31016: {"name": "随机属性饮+", "cat": "stat", "orig_price": 50},
+    31017: {"name": "随机属性饮++", "cat": "stat", "orig_price": 60},
+    31019: {"name": "投射秘籍", "cat": "stat", "orig_price": 60},
+    31020: {"name": "投射秘籍+", "cat": "stat", "orig_price": 100},
+    31021: {"name": "投射秘籍++", "cat": "stat", "orig_price": 130},
+    31023: {"name": "弹跳秘籍", "cat": "stat", "orig_price": 60},
+    31024: {"name": "弹跳秘籍+", "cat": "stat", "orig_price": 100},
+    31025: {"name": "弹跳秘籍++", "cat": "stat", "orig_price": 130},
+    31027: {"name": "防守秘籍", "cat": "stat", "orig_price": 60},
+    31028: {"name": "防守秘籍+", "cat": "stat", "orig_price": 100},
+    31029: {"name": "防守秘籍++", "cat": "stat", "orig_price": 130},
+    31031: {"name": "运控秘籍", "cat": "stat", "orig_price": 60},
+    31032: {"name": "运控秘籍+", "cat": "stat", "orig_price": 100},
+    31033: {"name": "运控秘籍++", "cat": "stat", "orig_price": 130},
+    31035: {"name": "体能秘籍", "cat": "stat", "orig_price": 60},
+    31036: {"name": "体能秘籍+", "cat": "stat", "orig_price": 100},
+    31037: {"name": "体能秘籍++", "cat": "stat", "orig_price": 130},
+    31039: {"name": "意识秘籍", "cat": "stat", "orig_price": 60},
+    31040: {"name": "意识秘籍+", "cat": "stat", "orig_price": 100},
+    31041: {"name": "意识秘籍++", "cat": "stat", "orig_price": 130},
+    31043: {"name": "器材手册+", "cat": "bond", "orig_price": 100, "ps": 0},
+    31044: {"name": "器材手册++", "cat": "bond", "orig_price": 110, "ps": 0},
+    31045: {"name": "器材手册", "cat": "bond", "orig_price": 80, "ps": 0},
+    31047: {"name": "大乐透", "cat": "gold", "orig_price": 60, "ps": 0},
+    31049: {"name": "神之庇佑", "cat": "buff", "orig_price": 70, "state_id": 205, "ps": 0},
+    31050: {"name": "神之庇佑+", "cat": "buff", "orig_price": 100, "state_id": 205, "ps": 0},
+    31051: {"name": "神之庇佑++", "cat": "buff", "orig_price": 120, "state_id": 205, "ps": 0},
+    31053: {"name": "酸奶", "cat": "stamina", "orig_price": 100, "ps": 60, "stat_delta": 10},
+    31054: {"name": "酸奶+", "cat": "stamina", "orig_price": 130, "ps": 100, "stat_delta": 20},
+    31056: {"name": "老板的赠礼(50金)", "cat": "free", "orig_price": 0, "ps": 0},
+    31057: {"name": "老板的赠礼+(80金)", "cat": "free", "orig_price": 0, "ps": 0},
+    31059: {"name": "怪味饮料", "cat": "stamina", "orig_price": 25, "ps": 15, "max_ps": 30, "is_gamble": True},
+    31060: {"name": "怪味饮料+", "cat": "stamina", "orig_price": 40, "ps": 30, "max_ps": 60, "is_gamble": True},
+    31061: {"name": "怪味饮料++", "cat": "stamina", "orig_price": 50, "ps": 45, "max_ps": 90, "is_gamble": True},
+    31063: {"name": "大师课程", "cat": "teammate", "orig_price": 60, "ps": 0},
+    31064: {"name": "大师课程+", "cat": "teammate", "orig_price": 100, "ps": 0},
+    31065: {"name": "大师课程++", "cat": "teammate", "orig_price": 130, "ps": 0},
+    31067: {"name": "器材指导书", "cat": "buff", "orig_price": 100, "state_id": 301, "ps": 0},
+    31068: {"name": "器材指导书+", "cat": "buff", "orig_price": 130, "state_id": 302, "ps": 0},
+    31070: {"name": "特训牛奶", "cat": "buff", "orig_price": 50, "state_id": 303, "ps": 0},
+    31071: {"name": "特训牛奶+", "cat": "buff", "orig_price": 60, "state_id": 304, "ps": 0},
+    31073: {"name": "苦味饮料", "cat": "stamina", "orig_price": 60, "ps": 80, "stat_delta": -10},
+    31074: {"name": "苦味饮料+", "cat": "stamina", "orig_price": 100, "ps": 100, "stat_delta": -15},
+    31076: {"name": "特调专属饮料", "cat": "stat", "orig_price": 60},
+    31077: {"name": "特调专属饮料+", "cat": "stat", "orig_price": 100},
+    31078: {"name": "特调专属饮料++", "cat": "stat", "orig_price": 130},
+    31080: {"name": "投射教科书", "cat": "facility", "orig_price": 100, "ps": 0},
+    31081: {"name": "投射教科书+", "cat": "facility", "orig_price": 150, "ps": 0},
+    31083: {"name": "双维特调饮", "cat": "stat", "orig_price": 60},
+    31084: {"name": "双维特调饮+", "cat": "stat", "orig_price": 100},
+    31085: {"name": "双维特调饮++", "cat": "stat", "orig_price": 130},
+    31087: {"name": "弹跳教科书", "cat": "facility", "orig_price": 100, "ps": 0},
+    31088: {"name": "弹跳教科书+", "cat": "facility", "orig_price": 150, "ps": 0},
+    31090: {"name": "防守教科书", "cat": "facility", "orig_price": 100, "ps": 0},
+    31091: {"name": "防守教科书+", "cat": "facility", "orig_price": 150, "ps": 0},
+    31093: {"name": "体能教科书", "cat": "facility", "orig_price": 100, "ps": 0},
+    31094: {"name": "体能教科书+", "cat": "facility", "orig_price": 150, "ps": 0},
+    31096: {"name": "运控教科书", "cat": "facility", "orig_price": 100, "ps": 0},
+    31097: {"name": "运控教科书+", "cat": "facility", "orig_price": 150, "ps": 0},
+    31099: {"name": "意识教科书", "cat": "facility", "orig_price": 100, "ps": 0},
+    31100: {"name": "意识教科书+", "cat": "facility", "orig_price": 150, "ps": 0},
+    31103: {"name": "器材指导教程", "cat": "buff", "orig_price": 100, "state_id": 337, "ps": 0},
+    31104: {"name": "器材指导教程+", "cat": "buff", "orig_price": 120, "state_id": 337, "ps": 0},
+    31106: {"name": "同心护符", "cat": "buff", "orig_price": 100, "state_id": 420, "ps": 0},
+    31108: {"name": "奇妙投射秘籍", "cat": "stat", "orig_price": 45},
+    31109: {"name": "奇妙投射秘籍+", "cat": "stat", "orig_price": 60},
+    31110: {"name": "奇妙投射秘籍++", "cat": "stat", "orig_price": 70},
+    31112: {"name": "奇妙弹跳秘籍", "cat": "stat", "orig_price": 45},
+    31113: {"name": "奇妙弹跳秘籍+", "cat": "stat", "orig_price": 60},
+    31114: {"name": "奇妙弹跳秘籍++", "cat": "stat", "orig_price": 70},
+    31116: {"name": "奇妙防守秘籍", "cat": "stat", "orig_price": 45},
+    31117: {"name": "奇妙防守秘籍+", "cat": "stat", "orig_price": 60},
+    31118: {"name": "奇妙防守秘籍++", "cat": "stat", "orig_price": 70},
+    31120: {"name": "奇妙运控秘籍", "cat": "stat", "orig_price": 45},
+    31121: {"name": "奇妙运控秘籍+", "cat": "stat", "orig_price": 60},
+    31122: {"name": "奇妙运控秘籍++", "cat": "stat", "orig_price": 70},
+    31124: {"name": "奇妙体能秘籍", "cat": "stat", "orig_price": 45},
+    31125: {"name": "奇妙体能秘籍+", "cat": "stat", "orig_price": 60},
+    31126: {"name": "奇妙体能秘籍++", "cat": "stat", "orig_price": 70},
+    31128: {"name": "奇妙意识秘籍", "cat": "stat", "orig_price": 45},
+    31129: {"name": "奇妙意识秘籍+", "cat": "stat", "orig_price": 60},
+    31130: {"name": "奇妙意识秘籍++", "cat": "stat", "orig_price": 70},
+    31200: {"name": "牧场牛奶", "cat": "stamina", "orig_price": 70, "ps": 60, "stat_delta": 30},
+    31202: {"name": "招牌三明治", "cat": "stat", "orig_price": 150},
+    31222: {"name": "买5赠礼(随机+20)", "cat": "stat", "orig_price": 0, "is_free_gift": True},
+}
+# 由内联回退表派生原价兜底（仅在 item["orig_price"] 为 None 且 catalog 未提供 orig_price 时查询）
+BLIZZARD_DEFAULT_ORIG_PRICES: dict[int, int] = {
+    iid: int(meta["orig_price"]) for iid, meta in BLIZZARD_STORE_ITEM_FALLBACK.items()
+}
+ARASHIYAMA_CHAR_ID: int = 1041
+_WEEKEND_ACT_SHORT_LABELS: dict[int, str] = {
+    0: "加训",
+    1: "公园",
+    3: "街机",
+    6: "扭蛋",
+    8: "打工",
+    9: "湖边步道",
+    10: "渔港食堂",
+    11: "林中小屋",
+    12: "商业街",
+}
+_WEEKEND_ACT_MAIN_LABELS: dict[int, str] = {
+    1: "公园出行",
+    3: "街机",
+    6: "扭蛋机",
+    8: "餐厅打工",
+    9: "湖边步道",
+    10: "渔港食堂",
+    11: "林中小屋",
+    12: "商业街",
+}
+# 去说教/防老剧本串味过滤词（仅作雪原外部提示安全过滤）
+_BLIZZARD_FILTER_TIP_SUBSTRS: tuple[str, ...] = (
+    "哨子",
+    "ID70",
+    "ID71",
+    "49R",
+    "49回合",
+    "禁选",
+    "禁买",
+    "务必",
+    "千万别",
+    "勿买",
+    "漏借",
+    "马后炮",
+)
+
+
+def is_blizzard_chapter(state: Optional[dict]) -> bool:
+    """判定当前是否处于新赛季「雪原越冬合训」(chapter_cfg_id in (6, 7))；老剧本 ch5 与缺省返回 False。"""
+    if not isinstance(state, dict):
+        return False
+    try:
+        return int(state.get("chapter_cfg_id", 5) or 5) in BLIZZARD_CHAPTER_IDS
+    except (TypeError, ValueError):
+        return False
+
+
+def is_view_occluding_hud(view_name: object) -> bool:
+    """轻量判定某视图名是否属于雪原常驻非遮挡视图（确保 basecamp_entry_sidebar 永不误判遮挡）。"""
+    vs = str(view_name or "").strip().rsplit(".", 1)[-1]
+    if not vs or vs in BLIZZARD_NON_OCCLUDING_VIEWS:
+        return False
+    return False if vs in TRAIN_MAIN_VIEW_SUFFIXES or vs in STORE_VIEW_SUFFIXES else vs in (
+        "edu_chapter_blizzard_train_loading_view",
+        "edu_chapter_blizzard_effect_animation_popup_view",
+        "edu_chapter_blizzard_building_upgrade_view",
+        "edu_chapter_blizzard_week_summarize_view",
+        "edu_chapter_blizzard_witch_burst_start_view",
+        "edu_chapter_blizzard_incoming_view",
+        "edu_chapter_blizzard_select_view",
+        "edu_chapter_blizzard_travel_selection_info_view",
+    )
+
+
+def _is_final_match_round(state: Optional[dict]) -> bool:
+    """判定是否已进入终局决赛回合（ch7 普通 43R、ch6 大师 49R、ch5 老剧本严格维持 >=49）。"""
+    if not isinstance(state, dict):
+        return False
+    exp_r = int(state.get("exp_round", 0) or 0)
+    if is_blizzard_chapter(state):
+        cid = int(state.get("chapter_cfg_id", 7) or 7)
+        final_exp = 43 if cid == 7 else 49
+        if exp_r >= final_exp:
+            return True
+        lr = state.get("left_round")
+        if lr is not None and int(state.get("round_type", 1) or 1) == 3:
+            try:
+                return int(lr) == 0
+            except (TypeError, ValueError):
+                return False
+        return False
+    return exp_r >= 49
+
+
+def _is_legacy_shira_item_id(iid: int, state: Optional[dict] = None) -> bool:
+    """仅老剧本 ch5 将商店 30001..30099 视为白神商品；雪原下 30xxx 为扭蛋/新池 ID，严禁套用白神名。"""
+    if is_blizzard_chapter(state):
+        return False
+    return 30001 <= int(iid or 0) <= 30099
+
+
+def _get_effective_store_catalog(catalog: Optional[dict], state: Optional[dict]) -> dict:
+    """
+    雪原剧本下合并内联回退表 BLIZZARD_STORE_ITEM_FALLBACK（严守 DAG 零反向导入 coach_catalogs），
+    并保留调用方显式传入目录中的覆盖项；老剧本 ch5 原样透传，严保零漂移。
+    """
+    base = catalog if isinstance(catalog, dict) else {}
+    if not is_blizzard_chapter(state):
+        return base
+    merged = dict(BLIZZARD_STORE_ITEM_FALLBACK)
+    merged.update(base)
+    return merged
+
+
+def _resolve_store_item_label(
+    iid: int,
+    price: int,
+    catalog: Optional[dict],
+    state: Optional[dict],
+) -> str:
+    """安全解析商店商品展示名；雪原优先查 BLIZZARD_STORE_ITEM_CATALOG，未收录 31xxx/30xxx 保持中性编号提示，绝不套用老剧本名。"""
+    eff_cat = _get_effective_store_catalog(catalog, state)
+    meta = eff_cat.get(iid, {}) if isinstance(eff_cat, dict) else {}
+    nm = str(meta.get("name") or meta.get("short") or "").strip()
+    if nm:
+        return nm
+    if _is_legacy_shira_item_id(iid, state):
+        return "白神强力商品" if price == 0 else "白神超强力商品"
+    if is_blizzard_chapter(state):
+        if 31000 <= iid <= 31999:
+            return f"道具#{iid}"
+        if 30000 <= iid <= 30999:
+            return f"商品#{iid}"
+    return f"#{iid}"
+
+
+def resolve_store_item_orig_price(
+    item: Optional[dict],
+    catalog: Optional[dict] = None,
+) -> Optional[int]:
+    """
+    严格解析商店商品原价：
+    1. 优先读取 item["orig_price"]（非 None 即信，兼容协议显式下发或测试桩）；
+    2. 次选 catalog[id]["orig_price"]（含外部注入的 BLIZZARD_STORE_ITEM_CATALOG）；
+    3. 兜底查询内置 95 种 31xxx 原价表；
+    4. 未收录项返回 None（保守不误判为可补货）。
+    """
+    if not isinstance(item, dict):
+        return None
+    raw_orig = item.get("orig_price")
+    if raw_orig is not None:
+        try:
+            return max(0, int(raw_orig))
+        except (TypeError, ValueError):
+            pass
+    try:
+        iid = int(item.get("id", 0) or 0)
+    except (TypeError, ValueError):
+        return None
+    if iid <= 0:
+        return None
+    if isinstance(catalog, dict):
+        meta = catalog.get(iid) or {}
+        cat_orig = meta.get("orig_price")
+        if cat_orig is not None:
+            try:
+                return max(0, int(cat_orig))
+            except (TypeError, ValueError):
+                pass
+    if iid in BLIZZARD_DEFAULT_ORIG_PRICES:
+        return BLIZZARD_DEFAULT_ORIG_PRICES[iid]
+    return None
+
+
+def can_trigger_arashiyama_restock(
+    item: Optional[dict],
+    catalog: Optional[dict] = None,
+) -> bool:
+    """
+    判定某商品是否满足岚山吟子补货触发条件：严格按 **orig_price > 0** 判定。
+    兼容 2★ 白神原价 30 金被名雪减至 0 金（price=0, orig_price=30）仍合法触发补货；
+    原价 0（如 31056/31057/31222）及未收录未知原价项均返回 False。
+    """
+    orig = resolve_store_item_orig_price(item, catalog=catalog)
+    return bool(orig is not None and orig > 0)
+
+
+def _has_arashiyama_in_lineup(state: Optional[dict]) -> bool:
+    """判定当前阵容（主练或队友）是否携带 1041 岚山吟子。"""
+    if not isinstance(state, dict):
+        return False
+    for key in ("pre_edu_char_id", "main_char_id", "char_id"):
+        try:
+            if int(state.get(key) or 0) == ARASHIYAMA_CHAR_ID:
+                return True
+        except (TypeError, ValueError):
+            pass
+    for tid in (state.get("teammate_char_ids") or ()):
+        try:
+            if int(tid or 0) == ARASHIYAMA_CHAR_ID:
+                return True
+        except (TypeError, ValueError):
+            pass
+    return False
+
+
+def build_blizzard_shop_status_summary(
+    state: Optional[dict],
+    catalog: Optional[dict] = None,
+) -> dict:
+    """
+    提取雪原商店两大新状态的结构化摘要（零焦虑、平静客观）：
+    - buy_cnt / buy_threshold / gift_ready / gift_text：买 5 送 0 元 31222 进度
+    - has_arashiyama / show_restock / restock_total / restockable_cnt / zero_price_restockable_cnt / restock_text：岚山补货状态
+    """
+    st = state if isinstance(state, dict) else {}
+    thr = BLIZZARD_STORE_FREE_GIFT_THRESHOLD
+    buy_cnt = max(0, int(st.get("normal_store_buy_cnt", 0) or 0))
+    gift_ready = buy_cnt >= thr
+    if gift_ready:
+        gift_text = f"赠礼已达成 {buy_cnt}/{thr}"
+        gift_short = f"买5赠礼{buy_cnt}/{thr}(已满)"
+    elif buy_cnt == thr - 1:
+        gift_text = f"差1件送免费礼 ({buy_cnt}/{thr})"
+        gift_short = f"买5赠礼{buy_cnt}/{thr}"
+    else:
+        gift_text = f"进度 {buy_cnt}/{thr} (满{thr}送免费礼)"
+        gift_short = f"买5赠礼{buy_cnt}/{thr}"
+
+    raw_restock = st.get("item_restock_tbl")
+    restock_tbl = raw_restock if isinstance(raw_restock, dict) else {}
+    restock_total = 0
+    for v in restock_tbl.values():
+        try:
+            restock_total += max(0, int(v or 0))
+        except (TypeError, ValueError):
+            continue
+
+    has_arashiyama = _has_arashiyama_in_lineup(st)
+    show_restock = bool(has_arashiyama or restock_total > 0)
+
+    restockable_cnt = 0
+    zero_price_restockable_cnt = 0
+    restockable_ids: list[int] = []
+    frozen_cnt = 0
+    for it in (st.get("store_items") or []):
+        if not isinstance(it, dict):
+            continue
+        try:
+            inum = int(it.get("num", 0) or 0)
+            iprice = int(it.get("price", 0) or 0)
+            iid = int(it.get("id", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        if inum <= 0:
+            continue
+        if bool(it.get("frozen", False)):
+            frozen_cnt += 1
+            continue
+        if can_trigger_arashiyama_restock(it, catalog=catalog):
+            restockable_cnt += 1
+            restockable_ids.append(iid)
+            if iprice == 0:
+                zero_price_restockable_cnt += 1
+
+    r_parts: list[str] = []
+    if restock_total > 0:
+        r_parts.append(f"已补{restock_total}次")
+    if restockable_cnt > 0:
+        if zero_price_restockable_cnt > 0:
+            r_parts.append(f"可补{restockable_cnt}件(含{zero_price_restockable_cnt}件0金)")
+        else:
+            r_parts.append(f"可补{restockable_cnt}件")
+    elif restock_total == 0:
+        r_parts.append("当前无原价可补项")
+    restock_text = " · ".join(r_parts)
+
+    return {
+        "buy_cnt": buy_cnt,
+        "buy_threshold": thr,
+        "gift_ready": gift_ready,
+        "gift_text": gift_text,
+        "gift_short": gift_short,
+        "has_arashiyama": has_arashiyama,
+        "show_restock": show_restock,
+        "restock_total": restock_total,
+        "restockable_cnt": restockable_cnt,
+        "zero_price_restockable_cnt": zero_price_restockable_cnt,
+        "restockable_ids": restockable_ids,
+        "restock_text": restock_text,
+        "frozen_cnt": frozen_cnt,
+        "frozen_text": f"{frozen_cnt}格(≥-20°C解冻)" if frozen_cnt > 0 else "",
+    }
+
+
+def _build_blizzard_store_status_specs(
+    state: dict,
+    catalog: Optional[dict] = None,
+    *,
+    rx: float = 0.972,
+    ry: float = 0.118,
+    step_ry: float = 0.044,
+) -> tuple[list[dict], dict]:
+    """构建雪原商店右上角轻量平静状态胶囊（买 5 赠礼进度；岚山补货按需附加；不展示遮挡关闭 X 的冰封胶囊）。"""
+    summary = build_blizzard_shop_status_summary(state, catalog=catalog)
+    specs: list[dict] = [
+        {
+            "left": "买5赠礼",
+            "right": summary["gift_text"],
+            "rx": rx,
+            "ry": ry,
+            "anchor": "right",
+            "style": "shop" if summary["gift_ready"] else "dup",
+            "tail": False,
+            "font_scale": 0.90,
+        },
+    ]
+    next_ry = round(ry + step_ry, 4)
+    if summary["show_restock"]:
+        specs.append({
+            "left": "岚山补货",
+            "right": summary["restock_text"],
+            "rx": rx,
+            "ry": next_ry,
+            "anchor": "right",
+            "style": "shop" if summary["restock_total"] > 0 else "dup",
+            "tail": False,
+            "font_scale": 0.90,
+        })
+    return specs, summary
+
+
+def _extract_blizzard_lamp_trammel(state: dict) -> Optional[int]:
+    """若当前局携带薪火之灯 11010，返回其熟度 (0..100)；未携带返回 None。"""
+    if not isinstance(state, dict):
+        return None
+    raw_lt = state.get("lamp_trammel")
+    has_lamp = False
+    if raw_lt is not None and int(raw_lt or 0) > 0:
+        has_lamp = True
+    if not has_lamp:
+        c2c = state.get("supactor_card_to_cfg") or {}
+        if isinstance(c2c, dict) and BLIZZARD_LAMP_CFG_ID in c2c.values():
+            has_lamp = True
+    if not has_lamp:
+        s_tram = state.get("supactor_trammel") or {}
+        if isinstance(s_tram, dict) and BLIZZARD_LAMP_CFG_ID in s_tram:
+            has_lamp = True
+    if not has_lamp and int(state.get("lamp_awake_level", 0) or 0) > 0:
+        has_lamp = True
+    if not has_lamp:
+        return None
+    if raw_lt is not None:
+        return max(0, int(raw_lt or 0))
+    s_tram = state.get("supactor_trammel") or {}
+    if isinstance(s_tram, dict) and BLIZZARD_LAMP_CFG_ID in s_tram:
+        return max(0, int(s_tram.get(BLIZZARD_LAMP_CFG_ID, 0) or 0))
+    return 0
+
+
+_BLIZZARD_REDUNDANT_TROUGH_SUBSTRS: tuple[str, ...] = (
+    "暴风雪",
+    "温泉合宿",
+    "雪灯祭爆发",
+    "最后平日训",
+    "°C",
+    "极寒",
+    "严寒",
+    "最省",
+)
+
+
+def _compact_blizzard_trough_tip(raw_seg: str) -> tuple[str, bool]:
+    """将雪原平日隐藏前瞻/商店Buff压缩为极简顶栏短语，返回 (文本, 是否高亮提醒)。"""
+    seg = re.sub(r"^[\s🏮♨️❄️🏁🏆🎁⚡🛒💡🔥🌡️]+", "", str(raw_seg or "")).strip()
+    if not seg:
+        return "", False
+    if any(bad in seg for bad in _BLIZZARD_FILTER_TIP_SUBSTRS):
+        return "", False
+    if "薪火之灯50熟" in seg:
+        return "下训灯50+40体", True
+    if "薪火之灯70熟" in seg:
+        return "下训灯70+60体", True
+    if "薪火之灯满熟" in seg:
+        return "下训灯100+70体", True
+    if any(red in seg for red in _BLIZZARD_REDUNDANT_TROUGH_SUBSTRS):
+        return "", False
+    is_hi = any(k in seg for k in ("必买", "先买", "顺手买", "免费", "急救", "低体可买"))
+    return seg[:20], is_hi
+
+
+def build_blizzard_weekday_trough_line(
+    state: dict,
+    scored: list,
+    *,
+    include_shop: bool = True,
+    format_weekday_hud_tips_fn: Optional[Callable] = None,
+) -> str:
+    """
+    构建雪原剧本平日顶栏极简情报（与老剧本对齐：不重复展示游戏左侧面板已可见的温度与建筑进度）。
+    仅展示主界面不可见的隐藏关键信息：薪火之灯 11010 熟度 · 下训灯回体前瞻 / 生效商店 Buff。
+    """
+    rnd = int(state.get("round", 1) or 1)
+    tag = f"{rnd:02d}训"
+    parts: list[str] = []
+
+    # 1. 薪火之灯 11010 熟度进度（游戏主界面不可见，对齐老剧本哨子熟度）
+    lamp_tram = _extract_blizzard_lamp_trammel(state)
+    if lamp_tram is not None:
+        l_color = "#0B966C" if lamp_tram >= 100 else "#1B5BFF"
+        parts.append(f"灯<span foreground='{l_color}'>{lamp_tram}/100</span>")
+
+    # 2. 隐藏前瞻与生效商店 Buff（如薪火之灯 50/70/100 熟下训回体、商店持续 Buff 剩余天数；过滤左侧已见冗余信息与老剧本串味）
+    if format_weekday_hud_tips_fn:
+        try:
+            raw_tips = format_weekday_hud_tips_fn(state, scored, include_shop=include_shop) or []
+            added_tips = 0
+            for t in raw_tips:
+                ct = strip_markup_to_clean_text(t)
+                if not ct:
+                    continue
+                for raw_seg in re.split(r"\s+·\s+", ct):
+                    short_tip, is_hi = _compact_blizzard_trough_tip(raw_seg)
+                    if not short_tip:
+                        continue
+                    t_color = "#E03A12" if is_hi else HUD_TEXT_INK
+                    parts.append(f"<span foreground='{t_color}'>{html.escape(short_tip)}</span>")
+                    added_tips += 1
+                    if added_tips >= 2:
+                        break
+                if added_tips >= 2:
+                    break
+        except Exception:
+            pass
+
+    if not parts:
+        return f"{tag}｜<span foreground='{HUD_TEXT_INK}'>雪原参谋就绪</span>"
+    sep = f"<span foreground='{HUD_TEXT_MUTED}'> · </span>"
+    return f"{tag}｜{sep.join(parts)}"
+
 
 # style_key: (grad_top_rgb, grad_bot_rgb, border_rgba, default_left_fg, default_right_fg)
 ACCENT_PALETTES = {
@@ -643,9 +1218,16 @@ def build_weekday_trough_line(
     get_whistle_step_fn: Optional[Callable] = None,
     check_lineup_and_equip_synergy_fn: Optional[Callable] = None,
 ) -> str:
-    """构建顶栏第 4 原生槽精简情报（不重复抄写顶栏已有的体力与金币，仅展示哨子熟练度与关键防忘提醒）。"""
+    """构建顶栏第 4 原生槽精简情报（雪原剧本切换客观气象/灯祭/薪火之灯摘要，老剧本维持哨子熟练度与关键防忘提醒）。"""
     if format_weekday_hud_tips_fn is None:
         format_weekday_hud_tips_fn = get_registered_hud_callback("format_weekday_hud_tips_fn")
+    if is_blizzard_chapter(state):
+        return build_blizzard_weekday_trough_line(
+            state,
+            scored,
+            include_shop=include_shop,
+            format_weekday_hud_tips_fn=format_weekday_hud_tips_fn,
+        )
     if get_whistle_step_fn is None:
         get_whistle_step_fn = get_registered_hud_callback("get_whistle_step_fn")
     if check_lineup_and_equip_synergy_fn is None:
@@ -798,10 +1380,17 @@ def _shorten_buy_tag(reason: str) -> str:
     inner = _extract_reason_paren_label(strip_markup_to_clean_text(reason or ""), "")
     if not inner:
         return ""
-    m_real = re.search(r"实\+\d+", inner)
+    # 优先完整提取实得/实均数值标签（兼容 `实+12`、`实均+21.5`、`实均+18`，杜绝半截 `实均+)`）
+    m_real = re.search(r"实均?\+\d+(?:\.\d+)?", inner)
     if m_real:
         return m_real.group(0)
-    return inner[:10]
+    m_rec = re.search(r"(?:随机推|双推|双维|全属性|随机)\+\d+", inner)
+    if m_rec:
+        return m_rec.group(0).replace("随机推", "推")
+    m_stat = re.search(r"\+\d+[^\s·()（）]{1,4}", inner)
+    if m_stat:
+        return m_stat.group(0)
+    return inner[:10].rstrip(" ··+-/：:")
 
 
 def _filter_available_rec_buys(rec_buys: list, state: Optional[dict]) -> list:
@@ -810,7 +1399,10 @@ def _filter_available_rec_buys(rec_buys: list, state: Optional[dict]) -> list:
     s_items = (state or {}).get("store_items") or []
     if not s_items:
         return list(rec_buys)
-    avail_map = {int(it.get("id", 0) or 0): int(it.get("num", 0) or 0) for it in s_items}
+    avail_map = {
+        int(it.get("id", 0) or 0): (0 if bool(it.get("frozen", False)) else int(it.get("num", 0) or 0))
+        for it in s_items
+    }
     out = []
     for b in rec_buys:
         iid = int(b.get("id", 0) or 0)
@@ -818,6 +1410,62 @@ def _filter_available_rec_buys(rec_buys: list, state: Optional[dict]) -> list:
             continue
         out.append(b)
     return out
+
+
+def _truncate_badge_label(text: str, max_len: int = 16) -> str:
+    """安全截断角标短文案，绝不在未闭合括号（如 `🔵蓝蛋#30005(`）处切断。"""
+    s = str(text or "").strip()
+    if len(s) <= max_len:
+        return s
+    cut = s[:max_len]
+    # 若截断导致 '(' 或 '（' 未闭合，回退到该左括号之前
+    for lp, rp in (("(", ")"), ("（", "）")):
+        if cut.count(lp) > cut.count(rp):
+            idx = cut.rfind(lp)
+            if idx > 0:
+                cut = cut[:idx].rstrip(" ··-")
+    return cut
+
+
+def _is_note_egg_for_hud(cfg_id: object, state: Optional[dict] = None) -> bool:
+    try:
+        cid = int(cfg_id or 0)
+    except (TypeError, ValueError):
+        return False
+    if cid in (82, 1082, 11082):
+        return True
+    if not is_blizzard_chapter(state):
+        return False
+    if cid in BLIZZARD_NOTE_EGG_CFG_IDS:
+        return True
+    if 30000 <= cid < 40000 and isinstance(state, dict):
+        learned = state.get("blizzard_gasha_learned_map")
+        if isinstance(learned, dict):
+            entry = learned.get(cid)
+            if entry is None:
+                entry = learned.get(str(cid))
+            if isinstance(entry, int):
+                return entry == 82
+            if isinstance(entry, dict):
+                return int(entry.get("base_cfg_id") or entry.get("resolved_base_id") or 0) == 82
+    return False
+
+
+def _resolve_gasha_tier_ico_for_hud(g_it: dict, state: Optional[dict] = None) -> str:
+    ico = str(g_it.get("tier_ico") or "").strip()
+    if ico:
+        return ico
+    price = int(g_it.get("price", 0) or 0)
+    sels = (state or {}).get("weekend_selections") if isinstance(state, dict) else None
+    gasha_disc = isinstance(sels, dict) and (sels.get(17, {}).get("status", 1) == 2)
+    eff_p = (price * 2) if (gasha_disc and price <= 60) else price
+    if eff_p >= 115:
+        return "🌈"
+    if eff_p >= 95:
+        return "✨"
+    if eff_p >= 75:
+        return "🟣"
+    return "🔵"
 
 
 def _format_rec_buys_for_hud(
@@ -862,8 +1510,10 @@ def _format_rec_buys_for_hud(
         nm = str(meta.get("name") or "").strip()
         if nm:
             return nm
-        if 30001 <= iid <= 30099:
+        if _is_legacy_shira_item_id(iid, state):
             return "白神强力商品" if str(b.get("cat") or "") == "free" else "白神超强力商品"
+        if is_blizzard_chapter(state) and 30000 <= iid <= 31999:
+            return _resolve_store_item_label(iid, int(price_map.get(iid, 0) or 0), cat_map, state)
         return _extract_reason_paren_label(strip_markup_to_clean_text(str(b.get("reason") or "")), fallback)
 
     def _fmt_pot(b: dict, is_gamb: bool) -> str:
@@ -941,6 +1591,7 @@ def _build_weekend_stacked_side_specs(
     font_scale_muted: float = 0.88,
     step_ry: float = 0.044,
     catalog: Optional[dict] = None,
+    state: Optional[dict] = None,
 ) -> list[dict]:
     """
     构建周末右上角独立纵向堆叠胶囊：
@@ -977,8 +1628,10 @@ def _build_weekend_stacked_side_specs(
                 rsn = strip_markup_to_clean_text(str(b.get("reason") or ""))
                 meta = cat_map.get(iid, {})
                 nm = str(meta.get("name") or "").strip()
-                if not nm and 30001 <= iid <= 30099:
+                if not nm and _is_legacy_shira_item_id(iid, state):
                     nm = "白神强力商品" if cat == "free" else "白神超强力商品"
+                elif not nm and is_blizzard_chapter(state) and 30000 <= iid <= 31999:
+                    nm = _resolve_store_item_label(iid, 0 if cat == "free" else 1, cat_map, state)
                 if cat == "free":
                     free_items.append(f"0金领{nm}" if nm else "0金免费领")
                 elif cat == "stamina":
@@ -1094,12 +1747,12 @@ def _extract_weekend_shop_badge_text(wk: Optional[dict]) -> str:
     if shop_t:
         cleaned = re.sub(r"^商店好货[：:]\s*", "", shop_t).strip()
         if cleaned:
-            parts.append(cleaned[:22])
+            parts.append(_truncate_badge_label(cleaned, 22))
     elif "🛒" in _extract_current_step_compact(wk.get("best_compact") or ""):
         bc = _extract_current_step_compact(wk.get("best_compact") or "")
         m_buy = re.search(r"🛒([^+➔→|]+)", bc)
         if m_buy:
-            buy_s = strip_markup_to_clean_text(m_buy.group(1))[:22]
+            buy_s = _truncate_badge_label(strip_markup_to_clean_text(m_buy.group(1)), 22)
             if buy_s:
                 parts.append(buy_s)
         elif not parts:
@@ -1294,7 +1947,7 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
         act_map_tr = wk.get("act_ev_map") or {}
         best_act_tr = wk.get("best_act")
         outing_is_best = bool(best_act_tr and int(best_act_tr[0]) != 0)
-        out_lbl_tr = {6: "扭蛋", 3: "街机", 8: "打工", 1: "公园"}.get(
+        out_lbl_tr = _WEEKEND_ACT_SHORT_LABELS.get(
             int(best_act_tr[0]) if best_act_tr else -1, "外出"
         )
         if show_train:
@@ -1371,6 +2024,7 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
                     font_scale_muted=0.88,
                     step_ry=0.042,
                     catalog=ctx["catalog"],
+                    state=state,
                 )
             )
         note_egg_tr = wk.get("note_egg_alert")
@@ -1570,6 +2224,7 @@ def _prepare_weekend_context(ctx: dict, mode: str) -> tuple[Optional[dict], list
                 font_scale_muted=0.90,
                 step_ry=0.044,
                 catalog=ctx["catalog"],
+                state=ctx["state"],
             )
         )
 
@@ -1692,7 +2347,7 @@ def _build_badges_weekend_main(ctx: dict) -> tuple[list[dict], str]:
             "tail": True,
         })
     else:
-        act_lbl = {6: "扭蛋机", 3: "街机", 8: "餐厅打工", 1: "公园出行"}.get(best_act[0], "周末外出")
+        act_lbl = _WEEKEND_ACT_MAIN_LABELS.get(best_act[0], "周末外出")
         specs.append({
             "left": left_main_ev,
             "right": f"外出·{act_lbl}{sat_cur_sfx}",
@@ -1722,20 +2377,30 @@ def _build_badges_weekend_map(ctx: dict) -> tuple[list[dict], str]:
     wm_a = anc.get("weekend_map", {})
 
     bldg_cands = []
-    w_opts = [(k, act_ev_map[k]) for k in ((8, 19), (8, 20)) if k in act_ev_map]
+    is_blz_map = is_blizzard_chapter(ctx.get("state"))
+    w_keys = ((10, 104), (10, 105), (8, 19), (8, 20)) if is_blz_map else ((8, 19), (8, 20), (10, 104), (10, 105))
+    w_opts = [(k, act_ev_map[k]) for k in w_keys if k in act_ev_map]
     if w_opts:
         bk, bv = max(w_opts, key=lambda x: x[1]["total_ev"])
-        bldg_cands.append(("restaurant_work", "重度打工" if bk[1] == 20 else "轻度打工", _wk_display_ev(wk, bv["total_ev"], bv.get("net_total_ev")), bv.get("sat_ev")))
-    if (3, 6) in act_ev_map:
-        mv = act_ev_map[(3, 6)]
-        bldg_cands.append(("arcade_game", "街机小游戏", _wk_display_ev(wk, mv["total_ev"], mv.get("net_total_ev")), mv.get("sat_ev")))
-    if (6, 17) in act_ev_map:
-        gv = act_ev_map[(6, 17)]
-        bldg_cands.append(("street_gashapon", "扭蛋机", _wk_display_ev(wk, gv["total_ev"], gv.get("net_total_ev")), gv.get("sat_ev")))
-    p_opts = [(k, act_ev_map[k]) for k in ((1, 14), (1, 13)) if k in act_ev_map]
+        bldg_cands.append(("restaurant_work", "重度打工" if bk[1] in (20, 105) else "轻度打工", _wk_display_ev(wk, bv["total_ev"], bv.get("net_total_ev")), bv.get("sat_ev")))
+    m_order = (((11, 106), "林中小屋"), ((3, 6), "街机小游戏")) if is_blz_map else (((3, 6), "街机小游戏"), ((11, 106), "林中小屋"))
+    for m_key, m_lbl in m_order:
+        if m_key in act_ev_map:
+            mv = act_ev_map[m_key]
+            bldg_cands.append(("arcade_game", m_lbl, _wk_display_ev(wk, mv["total_ev"], mv.get("net_total_ev")), mv.get("sat_ev")))
+            break
+    g_order = ((12, 17), (6, 17)) if is_blz_map else ((6, 17), (12, 17))
+    for g_key in g_order:
+        if g_key in act_ev_map:
+            gv = act_ev_map[g_key]
+            bldg_cands.append(("street_gashapon", "商业街扭蛋" if is_blz_map else "扭蛋机", _wk_display_ev(wk, gv["total_ev"], gv.get("net_total_ev")), gv.get("sat_ev")))
+            break
+    p_keys = ((9, 102), (9, 103), (1, 14), (1, 13)) if is_blz_map else ((1, 14), (1, 13), (9, 102), (9, 103))
+    p_opts = [(k, act_ev_map[k]) for k in p_keys if k in act_ev_map]
     if p_opts:
         pk, pv = max(p_opts, key=lambda x: x[1]["total_ev"])
-        bldg_cands.append(("park_outing", "野餐回体" if pk[1] == 14 else "划船散心", _wk_display_ev(wk, pv["total_ev"], pv.get("net_total_ev")), pv.get("sat_ev")))
+        p_lbl = {14: "野餐回体", 13: "划船散心", 102: "后山鹿道", 103: "湖边大休"}.get(pk[1], "休养回体")
+        bldg_cands.append(("park_outing", p_lbl, _wk_display_ev(wk, pv["total_ev"], pv.get("net_total_ev")), pv.get("sat_ev")))
 
     bldg_cands.sort(key=lambda x: x[2], reverse=True)
     gasha_badged = False
@@ -1849,27 +2514,68 @@ def _build_badges_weekend_gashapon(ctx: dict) -> tuple[list[dict], str]:
             )
         return [], trough_stale
 
-    afford = [x for x in g_list if gold_now >= x["price"]]
+    # 已知可买卡严格优先于未收录未知卡，绝不让未知卡抢走 ★ 头标或拉高 top_gev 挤飞已知 #2/#3 卡
+    afford_known = [x for x in g_list if gold_now >= x["price"] and not x.get("is_unknown_cfg")]
+    afford_unknown = [x for x in g_list if gold_now >= x["price"] and x.get("is_unknown_cfg")]
+    unafford_known = [x for x in g_list if gold_now < x["price"] and not x.get("is_unknown_cfg")]
+    unafford_unknown = [x for x in g_list if gold_now < x["price"] and x.get("is_unknown_cfg")]
     if is_cont:
-        afford.sort(key=lambda x: (float(x.get("continue_net_ev", x.get("net_ev", 0.0))), float(x.get("ev", 0.0))), reverse=True)
-    ranked_g = afford + [x for x in g_list if gold_now < x["price"]]
+        afford_known.sort(key=lambda x: (float(x.get("continue_net_ev", x.get("net_ev", 0.0))), float(x.get("ev", 0.0))), reverse=True)
+        afford_unknown.sort(key=lambda x: (float(x.get("continue_net_ev", x.get("net_ev", 0.0))), float(x.get("ev", 0.0))), reverse=True)
+    else:
+        afford_known.sort(key=lambda x: (float(x.get("net_ev", 0.0)), float(x.get("ev", 0.0))), reverse=True)
+        afford_unknown.sort(key=lambda x: (float(x.get("net_ev", 0.0)), float(x.get("ev", 0.0))), reverse=True)
+    afford = afford_known + afford_unknown
+    ranked_g = afford_known + unafford_known + afford_unknown + unafford_unknown
+    ocr_pending_blz = bool(state.get("_blizzard_gasha_ocr_pending"))
     shown_g_idxs = set()
     if ranked_g:
-        top_gev = ranked_g[0]["ev"]
-        for r_i, g_it in enumerate(ranked_g[: (3 if (show_sec or is_cont) else 1)]):
+        top_gev = (
+            float(afford_known[0]["ev"])
+            if afford_known
+            else (float(unafford_known[0]["ev"]) if unafford_known else float(ranked_g[0]["ev"]))
+        )
+        known_display_limit = 3 if (show_sec or is_cont) else 1
+        known_rank = 0
+        for g_it in ranked_g:
             gc = g_opts.get(str(g_it["idx"]))
             if not gc:
                 continue
-            is_note_egg = int(g_it.get("cfg_id", 0) or 0) in (82, 1082, 11082)
+            is_unk_g = bool(g_it.get("is_unknown_cfg"))
+            g_top_ry = float(gc.get("top_edge_ry", gc["ry"] - 0.230))
+            if is_unk_g:
+                if not show_weekend:
+                    continue
+                shown_g_idxs.add(int(g_it["idx"]))
+                tier_ico_u = _resolve_gasha_tier_ico_for_hud(g_it, state)
+                cid_u = int(g_it.get("cfg_id", 0) or 0)
+                specs.append({
+                    "left": "识卡中" if ocr_pending_blz else "未收录",
+                    "right": f"{tier_ico_u}#{cid_u}",
+                    "rx": gc["rx"],
+                    "ry": g_top_ry,
+                    "anchor": "bottom_center",
+                    "style": "muted",
+                    "tail": True,
+                    "font_scale": 0.90,
+                })
+                continue
+
+            is_note_egg = _is_note_egg_for_hud(g_it.get("cfg_id", 0), state) or (
+                int(g_it.get("base_cfg_id", 0) or 0) == 82
+            )
             if not show_weekend and not is_note_egg:
                 continue
-            g_top_ry = float(gc.get("top_edge_ry", gc["ry"] - 0.230))
+            r_i = known_rank
+            known_rank += 1
+            if r_i >= known_display_limit and not is_note_egg:
+                continue
             can_buy = gold_now >= g_it["price"]
             net_disp = float(g_it.get("continue_net_ev", g_it.get("net_ev", g_it["ev"]))) if is_cont else float(g_it.get("net_ev", g_it["ev"]))
             stag = (
                 "笔记继承彩蛋"
                 if is_note_egg
-                else strip_markup_to_clean_text(g_it.get("short_tag", ""))[:12]
+                else _truncate_badge_label(strip_markup_to_clean_text(g_it.get("short_tag", "")), 16)
             )
             if r_i == 0 and can_buy and not cont_stop:
                 shown_g_idxs.add(int(g_it["idx"]))
@@ -1944,14 +2650,18 @@ def _build_badges_weekend_gashapon(ctx: dict) -> tuple[list[dict], str]:
         # 连抽明牌顶栏瘦身防截断：优先保留核心动作与净收益（约 <=32 字）
         if cont_stop or not afford:
             trough_g = f"🎰连抽第{cont_step}颗｜🛑放弃停手(留{gold_now}金)"
+        elif not afford_known:
+            trough_g = f"🎰连抽#{cont_step}·余{gold_now}金｜未收录卡面待识别"
         else:
-            best_g = afford[0]
+            best_g = afford_known[0]
             best_net = float(best_g.get("continue_net_ev", best_g.get("net_ev", 0.0)))
-            best_is_note = int(best_g.get("cfg_id", 0) or 0) in (82, 1082, 11082)
+            best_is_note = _is_note_egg_for_hud(best_g.get("cfg_id", 0), state) or (
+                int(best_g.get("base_cfg_id", 0) or 0) == 82
+            )
             best_nm = (
                 "笔记继承彩蛋"
                 if best_is_note
-                else strip_markup_to_clean_text(best_g.get("short_tag", ""))[:13]
+                else _truncate_badge_label(strip_markup_to_clean_text(best_g.get("short_tag", "")), 16)
             )
             trough_g = f"🎰连抽#{cont_step}·买{best_nm}({best_g['price']}金·净{best_net:+.0f})"
     else:
@@ -2025,13 +2735,14 @@ def _build_badges_weekend_minigame(ctx: dict) -> tuple[list[dict], str]:
 
 
 def _is_travel_confirm_popup_open(state: Optional[dict]) -> bool:
-    """判断公园/餐厅点击圆圈后的居中确认详情窗 (edu_travel_selection_info_view) 是否正处于打开态。"""
+    """判断公园/餐厅/休养点击圆圈后的居中确认详情窗 (edu_travel_selection_info_view / blizzard版) 是否正处于打开态。"""
     if not isinstance(state, dict):
         return False
     views = state.get("active_ui_views") or ()
     for v in views:
         vs = v.strip() if isinstance(v, str) else str(v).strip()
-        if vs == "edu_travel_selection_info_view" or vs.endswith(".edu_travel_selection_info_view"):
+        short_v = vs.rsplit(".", 1)[-1]
+        if short_v in TRAVEL_INFO_VIEW_SUFFIXES:
             return True
     return False
 
@@ -2050,22 +2761,30 @@ def _build_badges_weekend_park(ctx: dict) -> tuple[list[dict], str]:
     is_two_day = bool(wk.get("is_two_day_plan"))
     best_act = wk.get("best_act") or (8, 19)
     best_ev = _wk_display_ev(wk, float(wk.get("best_ev", 0.0)), wk.get("net_best_ev"))
-    park_is_best = bool(best_act and int(best_act[0]) == 1)
-    other_lbl = {0: "加训", 6: "扭蛋", 3: "街机", 8: "打工"}.get(
+    park_is_best = bool(best_act and int(best_act[0]) in (1, 9))
+    other_lbl = _WEEKEND_ACT_SHORT_LABELS.get(
         int(best_act[0]) if best_act else -1, "大地图"
     )
 
     pk_a = anc.get("park_screen", {})
     pk_cands = []
-    if (1, 14) in act_ev_map:
-        v14 = act_ev_map[(1, 14)]
-        pk_cands.append(("picnic", "野餐回体", _wk_display_ev(wk, v14["total_ev"], v14.get("net_total_ev")), v14.get("sat_ev")))
-    if (1, 13) in act_ev_map:
-        v13 = act_ev_map[(1, 13)]
-        pk_cands.append(("boat", "划船散心", _wk_display_ev(wk, v13["total_ev"], v13.get("net_total_ev")), v13.get("sat_ev")))
-    if (1, 12) in act_ev_map:
-        v12 = act_ev_map[(1, 12)]
-        pk_cands.append(("walk", "散步赚金", _wk_display_ev(wk, v12["total_ev"], v12.get("net_total_ev")), v12.get("sat_ev")))
+    if (9, 103) in act_ev_map or (9, 102) in act_ev_map:
+        if (9, 102) in act_ev_map:
+            v102 = act_ev_map[(9, 102)]
+            pk_cands.append(("walk", "鹿道休+金", _wk_display_ev(wk, v102["total_ev"], v102.get("net_total_ev")), v102.get("sat_ev")))
+        if (9, 103) in act_ev_map:
+            v103 = act_ev_map[(9, 103)]
+            pk_cands.append(("picnic", "大休回体", _wk_display_ev(wk, v103["total_ev"], v103.get("net_total_ev")), v103.get("sat_ev")))
+    else:
+        if (1, 14) in act_ev_map:
+            v14 = act_ev_map[(1, 14)]
+            pk_cands.append(("picnic", "野餐回体", _wk_display_ev(wk, v14["total_ev"], v14.get("net_total_ev")), v14.get("sat_ev")))
+        if (1, 13) in act_ev_map:
+            v13 = act_ev_map[(1, 13)]
+            pk_cands.append(("boat", "划船散心", _wk_display_ev(wk, v13["total_ev"], v13.get("net_total_ev")), v13.get("sat_ev")))
+        if (1, 12) in act_ev_map:
+            v12 = act_ev_map[(1, 12)]
+            pk_cands.append(("walk", "散步赚金", _wk_display_ev(wk, v12["total_ev"], v12.get("net_total_ev")), v12.get("sat_ev")))
     pk_cands.sort(key=lambda x: x[2], reverse=True)
     for r_i, (pk_k, pk_lbl, pk_ev, pk_sat_ev) in enumerate(pk_cands[:2]):
         pc = pk_a.get(pk_k)
@@ -2126,19 +2845,23 @@ def _build_badges_weekend_restaurant(ctx: dict) -> tuple[list[dict], str]:
     is_two_day = bool(wk.get("is_two_day_plan"))
     best_act = wk.get("best_act") or (8, 19)
     best_ev = _wk_display_ev(wk, float(wk.get("best_ev", 0.0)), wk.get("net_best_ev"))
-    rest_is_best = bool(best_act and int(best_act[0]) == 8)
-    other_lbl = {0: "加训", 6: "扭蛋", 3: "街机", 1: "公园"}.get(
+    rest_is_best = bool(best_act and int(best_act[0]) in (8, 10))
+    other_lbl = _WEEKEND_ACT_SHORT_LABELS.get(
         int(best_act[0]) if best_act else -1, "大地图"
     )
 
     rs_a = anc.get("restaurant_screen", {})
     rs_cands = []
-    if (8, 19) in act_ev_map:
-        v19 = act_ev_map[(8, 19)]
-        rs_cands.append(("light", "轻度打工", _wk_display_ev(wk, v19["total_ev"], v19.get("net_total_ev")), v19.get("sat_ev")))
-    if (8, 20) in act_ev_map:
-        v20 = act_ev_map[(8, 20)]
-        rs_cands.append(("heavy", "重度打工", _wk_display_ev(wk, v20["total_ev"], v20.get("net_total_ev")), v20.get("sat_ev")))
+    for k_l in ((8, 19), (10, 104)):
+        if k_l in act_ev_map:
+            vl = act_ev_map[k_l]
+            rs_cands.append(("light", "轻度打工", _wk_display_ev(wk, vl["total_ev"], vl.get("net_total_ev")), vl.get("sat_ev")))
+            break
+    for k_h in ((8, 20), (10, 105)):
+        if k_h in act_ev_map:
+            vh = act_ev_map[k_h]
+            rs_cands.append(("heavy", "重度打工", _wk_display_ev(wk, vh["total_ev"], vh.get("net_total_ev")), vh.get("sat_ev")))
+            break
     rs_cands.sort(key=lambda x: x[2], reverse=True)
     for r_i, (rk_k, rk_lbl, rk_ev, rk_sat_ev) in enumerate(rs_cands[:2]):
         rc = rs_a.get(rk_k)
@@ -2285,7 +3008,9 @@ def _is_recommended_free_item_for_hud(it: dict, state: dict, catalog: dict) -> b
         return False
     iid = int(it.get("id", 0) or 0)
     iprice = int(it.get("price", 0) or 0)
-    if iid in (1151, 1152) or (30001 <= iid <= 30099 and iprice == 0):
+    if iid in (1151, 1152, 31056, 31057, BLIZZARD_STORE_FREE_GIFT_ID) or (
+        _is_legacy_shira_item_id(iid, state) and iprice == 0
+    ):
         return True
     if iprice != 0:
         return False
@@ -2293,23 +3018,23 @@ def _is_recommended_free_item_for_hud(it: dict, state: dict, catalog: dict) -> b
     if not meta:
         return True
     cat = str(meta.get("cat") or "")
-    exp_r = int(state.get("exp_round", 0) or 0)
+    is_final = _is_final_match_round(state)
     if cat == "stamina":
         stat_delta = float(meta.get("stat_delta", 0) or 0)
         if stat_delta < 0.0:
             return False
-        if exp_r >= 49:
+        if is_final:
             return stat_delta > 0.0
         ps = int(state.get("ps", 130) or 0)
         ps_cap = int(state.get("ps_max", 130) or 130)
         return stat_delta > 0.0 or ps < ps_cap
     if cat == "buff":
-        if exp_r >= 49:
+        if is_final:
             return False
         sid_b = meta.get("state_id")
         if sid_b and sid_b in (state.get("active_states") or set()):
             return False
-    if cat in ("bond", "facility") and exp_r >= 49:
+    if cat in ("bond", "facility") and is_final:
         return False
     return True
 
@@ -2358,7 +3083,7 @@ def _build_badges_match_ready(ctx: dict) -> tuple[list[dict], str]:
     main_a = anc.get("main_screen", {})
     tr_btn = main_a.get("train_entry", {"rx": 0.840, "ry": 0.868, "top_edge_ry": 0.790})
     sh_btn = main_a.get("shop_entry", {"rx": 0.920, "ry": 0.165, "badge_rx": 0.862, "badge_ry": 0.215})
-    is_final_match = int(state.get("exp_round", 0) or 0) >= 49
+    is_final_match = _is_final_match_round(state)
     match_tag = "决赛日" if is_final_match else "比赛日"
 
     gold_now = int(state.get("gold", 0) or 0)
@@ -2367,22 +3092,19 @@ def _build_badges_match_ready(ctx: dict) -> tuple[list[dict], str]:
     free_items = []
     for it in s_items:
         iid, inum, iprice = int(it.get("id", 0)), int(it.get("num", 0)), int(it.get("price", 0))
-        if inum <= 0:
+        if inum <= 0 or bool(it.get("frozen", False)):
             continue
         if iprice == 0:
             if _is_recommended_free_item_for_hud(it, state, catalog):
-                meta_f = catalog.get(iid, {})
-                nm_f = meta_f.get("name") or meta_f.get("short") or ("白神强力商品" if 30001 <= iid <= 30099 else f"#{iid}")
-                free_items.append(nm_f)
+                free_items.append(_resolve_store_item_label(iid, iprice, catalog, state))
         elif is_final_match and iprice <= gold_now:
             meta_i = catalog.get(iid, {})
             if (
                 meta_i.get("cat") == "stat"
                 or meta_i.get("type") in ("stat", "stat_special")
-                or (30001 <= iid <= 30099 and iprice <= 40)
+                or (_is_legacy_shira_item_id(iid, state) and iprice <= 40)
             ):
-                nm_i = meta_i.get("name") or meta_i.get("short") or ("白神超强力商品" if 30001 <= iid <= 30099 else f"#{iid}")
-                buyable_final.append((nm_i, iprice))
+                buyable_final.append((_resolve_store_item_label(iid, iprice, catalog, state), iprice))
 
     need_shop = False
     match_shop_parts: list[str] = []
@@ -2441,38 +3163,61 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
     state = ctx["state"]
     last_wk_adv = ctx["last_wk_adv"]
     catalog = ctx["catalog"]
-    if int(state.get("exp_round", 0) or 0) >= 49:
+    is_blz = is_blizzard_chapter(state)
+    blz_specs: list[dict] = []
+    blz_suffix = ""
+    if is_blz:
+        tr_shop_a = (ctx["anc"].get("train_screen") or {}).get("shop_badge", {"rx": 0.972, "ry": 0.118})
+        blz_specs, blz_summary = _build_blizzard_store_status_specs(
+            state,
+            catalog=catalog,
+            rx=float(tr_shop_a.get("rx", 0.972)),
+            ry=float(tr_shop_a.get("ry", 0.118)),
+            step_ry=0.044,
+        )
+        blz_bits = [blz_summary["gift_short"]]
+        if blz_summary["show_restock"]:
+            if blz_summary["restock_total"] > 0:
+                blz_bits.append(f"已补{blz_summary['restock_total']}次")
+            elif blz_summary["restockable_cnt"] > 0:
+                blz_bits.append(
+                    f"可补{blz_summary['restockable_cnt']}件(含{blz_summary['zero_price_restockable_cnt']}件0金)"
+                    if blz_summary["zero_price_restockable_cnt"] > 0
+                    else f"可补{blz_summary['restockable_cnt']}件"
+                )
+        blz_suffix = f"｜{' · '.join(blz_bits)}"
+
+    def _ret(line: str) -> tuple[list[dict], str]:
+        return (blz_specs, f"{line}{blz_suffix}") if is_blz else ([], line)
+
+    if _is_final_match_round(state):
         gold_now = int(state.get("gold", 0) or 0)
         s_items = state.get("store_items") or []
         final_names: list[str] = []
         for it in s_items:
             iid, inum, iprice = int(it.get("id", 0) or 0), int(it.get("num", 0) or 0), int(it.get("price", 0) or 0)
-            if inum <= 0 or iprice > gold_now:
+            if inum <= 0 or bool(it.get("frozen", False)) or iprice > gold_now:
                 continue
             meta_i = catalog.get(iid, {})
-            is_shira_sp = 30001 <= iid <= 30099 and iprice <= 40
+            is_shira_sp = _is_legacy_shira_item_id(iid, state) and iprice <= 40
             if (
                 _is_recommended_free_item_for_hud(it, state, catalog)
                 or meta_i.get("cat") == "stat"
                 or meta_i.get("type") in ("stat", "stat_special")
                 or is_shira_sp
             ):
-                nm = str(
-                    meta_i.get("name")
-                    or meta_i.get("short")
-                    or (("白神强力商品" if iprice == 0 else "白神超强力商品") if is_shira_sp else f"#{iid}")
-                )
+                nm = _resolve_store_item_label(iid, iprice, catalog, state)
                 if nm not in final_names:
                     final_names.append(nm)
         if final_names:
-            return [], f"决赛清仓｜余{gold_now}金买：{'/'.join(final_names[:3])}"
-        return [], f"决赛前清仓｜余{gold_now}金优先全买属性书/特调"
+            return _ret(f"决赛清仓｜余{gold_now}金买：{'/'.join(final_names[:3])}")
+        return _ret(f"决赛前清仓｜余{gold_now}金优先全买属性书/特调")
     if int(state.get("round_type", 1) or 1) == 2 and last_wk_adv:
         # 商店内推荐严格与进店前同源：直接消费 DP 产出的 recommended_shop_buys，绝不再把货架库存 shop_one_line 当推荐展示
         rec_buys = last_wk_adv.get("recommended_shop_buys") or []
         rec_txt = _format_rec_buys_for_hud(rec_buys, catalog=catalog, state=state, compact=False)
         if rec_txt:
-            return [], f"商店｜推荐买：{rec_txt}"
+            return _ret(f"商店｜推荐买：{rec_txt}")
         free_t = strip_markup_to_clean_text(last_wk_adv.get("hud_free_tip") or "")
         shop_t = strip_markup_to_clean_text(last_wk_adv.get("hud_shop_tip") or "")
         fallback_parts = []
@@ -2484,8 +3229,8 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
             if cleaned_tip:
                 fallback_parts.append(cleaned_tip)
         if fallback_parts:
-            return [], f"商店｜推荐买：{' + '.join(fallback_parts)}"
-        return [], "商店｜本回合无必买道具，留金按路线行动"
+            return _ret(f"商店｜推荐买：{' + '.join(fallback_parts)}")
+        return _ret("商店｜当前无必买道具，留金按路线行动" if is_blz else "商店｜本回合无必买道具，留金按路线行动")
     if int(state.get("round_type", 1) or 1) == 3:
         # 比赛日进商店与 match_ready 严格同源：不复用上回合残留 scored，不催赛前喝体力药或买按回合倒计时的持续 Buff
         free_match: list[str] = []
@@ -2493,17 +3238,16 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
             iid_m = int(it.get("id", 0) or 0)
             inum_m = int(it.get("num", 0) or 0)
             iprice_m = int(it.get("price", 0) or 0)
-            if inum_m > 0 and iprice_m == 0 and _is_recommended_free_item_for_hud(it, state, catalog):
-                meta_fm = catalog.get(iid_m, {})
-                nm_fm = meta_fm.get("name") or meta_fm.get("short") or ("白神强力商品" if 30001 <= iid_m <= 30099 else f"#{iid_m}")
+            if inum_m > 0 and not bool(it.get("frozen", False)) and iprice_m == 0 and _is_recommended_free_item_for_hud(it, state, catalog):
+                nm_fm = _resolve_store_item_label(iid_m, iprice_m, catalog, state)
                 if nm_fm not in free_match:
                     free_match.append(nm_fm)
         match_parts_s = _collect_match_day_shop_parts(
             state, catalog, ctx.get("extract_weekday_shop_badge_fn"), free_match
         )
         if match_parts_s:
-            return [], f"商店｜推荐买：{' · '.join(match_parts_s)}"
-        return [], "商店｜比赛日无必买道具，直接开赛"
+            return _ret(f"商店｜推荐买：{' · '.join(match_parts_s)}")
+        return _ret("商店｜比赛日无必买道具，直接开赛")
     scored = ctx["last_turn_scored"] or []
     # 平日商店同样与进店前右上角角标严格同源，避免 format_weekday_shop_tip 前置 Buff/日程文字挤掉真实推荐
     extract_shop_fn = ctx["extract_weekday_shop_badge_fn"]
@@ -2511,7 +3255,7 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
     if badge_s:
         clean_b = strip_markup_to_clean_text(badge_s)
         if clean_b:
-            return [], f"商店｜推荐买：{clean_b}"
+            return _ret(f"商店｜推荐买：{clean_b}")
     shop_tip_fn = ctx["format_weekday_shop_tip_fn"]
     shop_tip_s = (
         shop_tip_fn(
@@ -2529,13 +3273,16 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
         buy_segs = [
             strip_markup_to_clean_text(seg)
             for seg in raw_segs
-            if any(k in seg for k in ("买", "0金", "囤药", "商店【"))
-            and not seg.lstrip("💡 ").startswith(("✨Buff", "📅", "⏳", "🚫"))
+            if (
+                re.search(r"(?<!\d)0金", seg)
+                or any(k in seg for k in ("买", "囤药", "商店【"))
+            )
+            and not seg.lstrip("💡 ").startswith(("✨Buff", "📅", "⏳", "🚫", "🏮", "❄️", "♨️", "🏁", "🏆"))
         ]
         buy_segs = [s for s in buy_segs if s]
         if buy_segs:
-            return [], f"商店｜推荐买：{' · '.join(buy_segs)}"
-    return [], "商店｜当前无必买道具，留金备战周末"
+            return _ret(f"商店｜推荐买：{' · '.join(buy_segs)}")
+    return _ret("商店｜当前无必买道具，留金备战周末")
 
 
 MODE_BADGE_BUILDERS: dict[str, Callable[[dict], tuple[list[dict], str]]] = {
@@ -2628,7 +3375,10 @@ def build_badges_for_mode(
         "last_story_adv": last_story_adv,
         "last_skill_evals": last_skill_evals,
         "snames": stat_names or get_registered_hud_callback("stat_names") or DEFAULT_STAT_NAMES,
-        "catalog": (store_item_catalog if store_item_catalog is not None else get_registered_hud_callback("store_item_catalog")) or {},
+        "catalog": _get_effective_store_catalog(
+            store_item_catalog if store_item_catalog is not None else get_registered_hud_callback("store_item_catalog"),
+            state,
+        ),
         "extract_weekday_shop_badge_fn": extract_weekday_shop_badge_fn or get_registered_hud_callback("extract_weekday_shop_badge_fn"),
         "format_weekday_hud_tips_fn": format_weekday_hud_tips_fn or get_registered_hud_callback("format_weekday_hud_tips_fn"),
         "format_weekday_shop_tip_fn": format_weekday_shop_tip_fn or get_registered_hud_callback("format_weekday_shop_tip_fn"),
@@ -2786,6 +3536,9 @@ def hit_test_weekend_outing_entry_click(
     用于带百目鬼周六点「外出」展开 4 栋建筑大地图（游戏零日志）时零延迟预切至 weekend_map。
     """
     if mode != "weekend_main" or not game_rect or not isinstance(state, dict):
+        return False
+    # 雪原剧本已 100% 日志驱动进出大地图（[UIGuidePanelConf] 公园 / PostBGMEvent），禁用无超时点击预切以防瞬态界面误锁
+    if is_blizzard_chapter(state):
         return False
     if state.get("train_anim_lock") or state.get("store_open") or state.get("in_story_choice"):
         return False

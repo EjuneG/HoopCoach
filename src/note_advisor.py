@@ -1871,6 +1871,123 @@ def sync_note_and_actor_pool(
             dict(ev) for ev in (cached.get("dirty_events") or []) if isinstance(ev, dict)
         ]
 
+        _note_ts_hdr_re = re.compile(r"^\ufeff?\[(\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\]")
+
+        def _stream_extract_note_sync_text(
+            lp_path: str,
+            *,
+            skill_group_only: bool = False,
+        ) -> tuple[bool, str]:
+            """逐行流式提取笔记同步所需切片（严禁整文件 f.read()，避免超大日志触发 MemoryError）。"""
+            has_rel = False
+            out_chunks: list[str] = []
+            last_ts_ln = ""
+            in_blk = False
+            blk_depth = 0
+            blk_chars = 0
+            blk_max_chars = 512 * 1024
+
+            def _open_blk_depth(s: str, start_idx: int) -> int:
+                bp = s.find("{", start_idx)
+                if bp == -1:
+                    return 0
+                d = s.count("{", bp) - s.count("}", bp)
+                return d if d > 0 else 0
+
+            with open(lp_path, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if not line:
+                        continue
+                    is_ts_hdr = False
+                    if line[0] == "[" or line[0] == "\ufeff":
+                        tm_h = _note_ts_hdr_re.match(line)
+                        if tm_h is not None:
+                            last_ts_ln = f"[{tm_h.group(1)}]\n"
+                            is_ts_hdr = True
+
+                    if in_blk:
+                        if is_ts_hdr:
+                            in_blk = False
+                        else:
+                            out_chunks.append(line)
+                            blk_depth += line.count("{") - line.count("}")
+                            blk_chars += len(line)
+                            if blk_depth <= 0 or blk_chars >= blk_max_chars or line.startswith("}"):
+                                in_blk = False
+                            continue
+
+                    if not skill_group_only and not has_rel:
+                        if (
+                            "[EDU_MODEL]" in line
+                            or "education." in line
+                            or "note_data" in line
+                            or any(mk in line for mk, _ in note_dirty_markers)
+                        ):
+                            has_rel = True
+
+                    if skill_group_only:
+                        if "note_data" in line:
+                            has_rel = True
+                            if last_ts_ln and not is_ts_hdr:
+                                out_chunks.append(last_ts_ln)
+                            out_chunks.append(line)
+                            d = _open_blk_depth(line, line.find("note_data"))
+                            if d > 0:
+                                in_blk = True
+                                blk_depth = d
+                                blk_chars = len(line)
+                        continue
+
+                    # 1. 借用笔记块（保留完整块供 name / is_friend / eid / note_data 提取）
+                    if "borrow_note_info" in line:
+                        if last_ts_ln and not is_ts_hdr:
+                            out_chunks.append(last_ts_ln)
+                        out_chunks.append(line)
+                        d = _open_blk_depth(line, line.find("borrow_note_info"))
+                        if d > 0:
+                            in_blk = True
+                            blk_depth = d
+                            blk_chars = len(line)
+                        continue
+
+                    # 2. 边界分隔行（保证 borrow_note_info 与 edu_note_list 严格定界不跨界吞卡）
+                    if "burn_state =" in line or "edu_note_list =" in line:
+                        out_chunks.append(line)
+                        if "note_data" in line:
+                            d = _open_blk_depth(line, line.find("note_data"))
+                            if d > 0:
+                                in_blk = True
+                                blk_depth = d
+                                blk_chars = len(line)
+                        continue
+
+                    # 3. 常规 note_data 块
+                    if "note_data" in line:
+                        if last_ts_ln and not is_ts_hdr:
+                            out_chunks.append(last_ts_ln)
+                        out_chunks.append(line)
+                        d = _open_blk_depth(line, line.find("note_data"))
+                        if d > 0:
+                            in_blk = True
+                            blk_depth = d
+                            blk_chars = len(line)
+                        continue
+
+                    # 4. 选人记录与库存变动脏标
+                    if "cs_edu_initactor_record" in line or any(mk in line for mk, _ in note_dirty_markers):
+                        if last_ts_ln and not is_ts_hdr:
+                            out_chunks.append(last_ts_ln)
+                        out_chunks.append(line)
+                        if "cs_edu_initactor_record" in line:
+                            d = _open_blk_depth(line, line.find("cs_edu_initactor_record"))
+                            if d > 0:
+                                in_blk = True
+                                blk_depth = d
+                                blk_chars = len(line)
+                        continue
+
+            return has_rel, "".join(out_chunks)
+
         if has_valid_logs:
             all_logs_desc = sorted(
                 glob.glob(os.path.join(active_log_dir, "*.txt")),
@@ -1889,18 +2006,11 @@ def sync_note_and_actor_pool(
                     continue
                 if not force_rescan and scanned_logs.get(log_name) == log_sig:
                     continue
-                # 单次打开流式过滤：空日常日志记入 scanned_logs 不占 max_new_logs 配额，避免重复打开同一文件
+                # 单次打开逐行流式过滤：空日常日志记入 scanned_logs 不占 max_new_logs 配额，且彻底零整文件内存峰值
                 try:
-                    with open(lp, "r", encoding="utf-8", errors="ignore") as f:
-                        t = f.read()
+                    has_relevant, t = _stream_extract_note_sync_text(lp, skill_group_only=False)
                 except Exception:
                     continue
-                has_relevant = (
-                    "[EDU_MODEL]" in t
-                    or "education." in t
-                    or "note_data" in t
-                    or any(mk in t for mk, _ in note_dirty_markers)
-                )
                 if not has_relevant:
                     scanned_logs[log_name] = log_sig
                     continue
@@ -2140,8 +2250,7 @@ def sync_note_and_actor_pool(
                     if not remaining_legacy:
                         break
                     try:
-                        with open(lp, "r", encoding="utf-8", errors="ignore") as f:
-                            t_bf = f.read()
+                        _, t_bf = _stream_extract_note_sync_text(lp, skill_group_only=True)
                     except Exception:
                         continue
                     if "skill_group" not in t_bf:

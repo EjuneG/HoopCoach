@@ -435,12 +435,12 @@ function createMockD1({ failStats = false } = {}) {
   };
 }
 
-// 1. /api/feedback 多字节 UTF-8 超过 120 KB 应被 413 拦截（即使 rawText.length < 120*1024）
+// 1. /api/feedback 多字节 UTF-8 超过 420 KB 应被 413 拦截（即使 rawText.length < 420*1024）
 {
-  const chineseStr = "篮".repeat(42000); // 42000 chars (< 122880), 126000 UTF-8 bytes (> 122880)
+  const chineseStr = "篮".repeat(145000); // 145000 chars (< 430080), 435000 UTF-8 bytes (> 430080)
   const body = JSON.stringify({ title: "t", description: chineseStr });
-  assert.ok(body.length < 120 * 1024);
-  assert.ok(new TextEncoder().encode(body).byteLength > 120 * 1024);
+  assert.ok(body.length < 420 * 1024);
+  assert.ok(new TextEncoder().encode(body).byteLength > 420 * 1024);
   const resp = await worker.fetch(
     new Request("https://worker.test/api/feedback", {
       method: "POST",

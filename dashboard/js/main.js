@@ -11,6 +11,13 @@ import {
 } from "./celebrations.js";
 import { initChristmasFestival } from "./festival.js";
 import {
+  initFeedbackModal,
+  openFeedbackModal,
+  closeFeedbackModal,
+  isFeedbackModalOpen,
+  syncFeedbackOnlineState,
+} from "./feedback_modal.js";
+import {
   renderOverview,
   playFreshOverviewCelebrationIfVisible,
   renderDailyPanel,
@@ -852,7 +859,9 @@ function bindEvents() {
   });
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
-      if (state.picker.open) {
+      if (isFeedbackModalOpen()) {
+        closeFeedbackModal();
+      } else if (state.picker.open) {
         closeQuickPicker();
       } else if (state.settingsDrawerOpen) {
         closeSettingsDrawer();
@@ -953,6 +962,7 @@ function bindEvents() {
 
   // 在「笔记与配装」页支持直接 Ctrl+V 贴图：SSR 器材池识器材，自备/好友笔记识笔记
   window.addEventListener("paste", (e) => {
+    if (isFeedbackModalOpen()) return;
     if (!state.online || state.view !== "box") return;
     const isEquipTab = state.boxSubTab === "equips";
     const isNoteTab = state.boxSubTab === "own_notes" || state.boxSubTab === "bor_notes";
@@ -1204,6 +1214,9 @@ Object.assign(hooks, {
   closeLiveDrawer,
   openSettingsDrawer,
   closeSettingsDrawer,
+  openFeedbackModal,
+  closeFeedbackModal,
+  syncFeedbackOnlineState,
   ensureBattlesReady,
   renderBattlesRoot,
   selectBattle,
@@ -1229,6 +1242,7 @@ function boot() {
   initChristmasFestival();
   syncCelebrationSettingControl(isCelebrationEnabled());
   exposeCelebrationHelpers();
+  initFeedbackModal();
   bindEvents();
   window.addEventListener("focus", () => {
     if (!state.online) return;

@@ -934,6 +934,153 @@ class TestGachaChainOfflineReferenceImages(unittest.TestCase):
         self.assertGreater(ev_76_s, ev_76_p + 35.0)
         self.assertIn("金位", tag_76_s)
 
+    def test_blizzard_unknown_single_slot_ocr_partial_resolve_and_cache_guard(self) -> None:
+        """雪原未知 30xxx 单槽增量 OCR：保留日志原价/原mates/原cfg_id、允许部分槽先回填、写入内存缓存并防过期覆盖。"""
+        # 构造白底 3 卡合成画面 (1280x720)，使 3 槽白底门禁全部通过
+        frame = Image.new("RGB", (1280, 720), (30, 36, 48))
+        boxes = gvp._compute_three_card_boxes(1280, 720)
+        for bx in boxes:
+            for y in range(bx[1], bx[3]):
+                for x in range(bx[0], bx[2]):
+                    frame.putpixel((x, y), (248, 248, 250))
+
+        # 槽 1 (30053 未知 80金 2队友) + 槽 2 (30011 已实锤 40金) + 槽 3 (30061 未知 60金 1队友)
+        st = sm.make_initial_state()
+        st["chapter_cfg_id"] = 6
+        st["exp_round"] = 27
+        st["round"] = 18
+        st["round_type"] = 2
+        st["weekend_day"] = 1
+        st["gashapon_list"] = [
+            {"idx": 1, "cfg_id": 30053, "price": 80, "bought": 0, "mates": 2},
+            {"idx": 2, "cfg_id": 30011, "price": 40, "bought": 0, "mates": 0},
+            {"idx": 3, "cfg_id": 30061, "price": 60, "bought": 0, "mates": 1},
+        ]
+
+        # 老剧本 ch5 严守 0 触发
+        st_ch5 = dict(st, chapter_cfg_id=5)
+        self.assertEqual(gvp.get_blizzard_unknown_gacha_slots(st_ch5), [])
+
+        # 雪原仅挑出未知槽 {1, 3}，已知实锤 30011 自动跳过
+        unk_slots = gvp.get_blizzard_unknown_gacha_slots(st)
+        self.assertEqual([u["idx"] for u in unk_slots], [1, 3])
+        pool_sig = gvp.build_blizzard_gacha_pool_sig(st)
+
+        # Fake OCR：第 1 次仅槽 1 清晰（且故意不含底部价格，验证不依赖底部价格 OCR），槽 3 返回空模拟瞬态遮挡
+        ocr_call_count = [0]
+
+        class _PartialFakeOcr:
+            def __init__(self, fail_slot3: bool = True) -> None:
+                self.fail_slot3 = fail_slot3
+                self.calls = 0
+
+            def recognize_text(self, _crop, single_line: bool = False):
+                self.calls += 1
+                ocr_call_count[0] += 1
+                if self.calls == 1:
+                    # 故意不给价格行！仍应命中 #1126 推荐属性+
+                    return {"ok": True, "lines": ["推荐属性+", "主力两项推荐属性各+24 +12"]}
+                if self.fail_slot3:
+                    return {"ok": False, "lines": [], "error": "transient_fx"}
+                return {"ok": True, "lines": ["防守专注", "消耗所有精力，防守属性+48"]}
+
+        eng_partial = _PartialFakeOcr(fail_slot3=True)
+        res_p = gvp.parse_blizzard_unknown_gacha_frame(
+            frame,
+            base_pool=st["gashapon_list"],
+            target_slots={1, 3},
+            ocr_engine=eng_partial,
+        )
+        # 严格只跑了目标槽 1 和 3（绝不跑已知槽 2），且槽 1 先成功不连坐！
+        self.assertEqual(eng_partial.calls, 2)
+        self.assertTrue(res_p["ok"])
+        self.assertFalse(res_p["all_resolved"])
+        self.assertEqual(res_p["reason"], "partial_resolved")
+        self.assertIn(1, res_p["resolved_by_idx"])
+        self.assertNotIn(3, res_p["resolved_by_idx"])
+        self.assertEqual(res_p["resolved_by_idx"][1]["base_cfg_id"], 1126)
+        self.assertEqual(res_p["resolved_by_idx"][1]["price"], 80)
+        self.assertEqual(res_p["resolved_by_idx"][1]["mates"], 2)
+
+        # 过期签名 / 连抽过期池严禁写入
+        bad_sig = (6, 99, 99, 0, 0, ())
+        self.assertFalse(
+            gvp.apply_visual_blizzard_unknown_gacha_to_state(st, res_p["resolved_by_idx"], expected_pool_sig=bad_sig)
+        )
+        st["gasha_pool_stale"] = True
+        self.assertFalse(
+            gvp.apply_visual_blizzard_unknown_gacha_to_state(st, res_p["resolved_by_idx"], expected_pool_sig=pool_sig)
+        )
+        st["gasha_pool_stale"] = False
+
+        # 正常签名写入：保留原日志 cfg_id/price/mates，仅挂接 visual_override 并写入内存缓存与脱敏诊断
+        self.assertTrue(
+            gvp.apply_visual_blizzard_unknown_gacha_to_state(st, res_p["resolved_by_idx"], expected_pool_sig=pool_sig)
+        )
+        slot1 = st["gashapon_list"][0]
+        self.assertEqual(slot1["cfg_id"], 30053)
+        self.assertEqual(slot1["price"], 80)
+        self.assertEqual(slot1["mates"], 2)
+        self.assertEqual(slot1["visual_override"]["resolved_base_id"], 1126)
+        self.assertEqual(st["blizzard_gasha_learned_map"][30053]["base_cfg_id"], 1126)
+        self.assertEqual(st["_gasha_blizzard_learned_diag"][30053]["base_cfg_id"], 1126)
+
+        # 剩余未知槽自动收敛为仅 {3}（已学 30053 下次 0ms 瞬出）
+        self.assertEqual([u["idx"] for u in gvp.get_blizzard_unknown_gacha_slots(st)], [3])
+
+        # 控制器端到端异步测试：仅补扫槽 3 命中 #110，命中后回调主线程并写缓存
+        done_ev = threading.Event()
+        got_resolved: list[dict] = []
+
+        class _Slot3Ocr:
+            def recognize_text(self, _crop, single_line: bool = False):
+                return {"ok": True, "lines": ["防守专注", "消耗所有精力，防守属性+48"]}
+
+        ctrl = gvp.GachaChainAutoCaptureController(
+            capture_fn=lambda: frame,
+            ocr_engine=_Slot3Ocr(),
+            blizzard_initial_delay_sec=0.0,
+            retry_delay_sec=0.01,
+            max_attempts=2,
+            is_blizzard_pool_still_pending=lambda sig: sig == pool_sig and bool(gvp.get_blizzard_unknown_gacha_slots(st)),
+            get_blizzard_parse_context=lambda _sig: (
+                [dict(x) for x in st["gashapon_list"]],
+                {int(u["idx"]) for u in gvp.get_blizzard_unknown_gacha_slots(st)},
+            ),
+            on_blizzard_unknown_resolved=lambda sig, rb, _meta: (
+                gvp.apply_visual_blizzard_unknown_gacha_to_state(st, rb, expected_pool_sig=sig),
+                got_resolved.append(dict(rb)),
+                done_ev.set(),
+            ),
+        )
+        try:
+            self.assertTrue(ctrl.trigger_for_blizzard_unknown(pool_sig))
+            # 同池重复触发自动去重
+            self.assertFalse(ctrl.trigger_for_blizzard_unknown(pool_sig))
+            self.assertTrue(done_ev.wait(timeout=2.0))
+        finally:
+            ctrl.close()
+
+        self.assertEqual(len(got_resolved), 1)
+        self.assertEqual(st["blizzard_gasha_learned_map"][30061]["base_cfg_id"], 110)
+        self.assertEqual(gvp.get_blizzard_unknown_gacha_slots(st), [])
+
+        # 若某未收录 30xxx 被 OCR 识出为 #82 笔记继承彩蛋，同步置 note_egg_seen = True
+        st_note = sm.make_initial_state()
+        st_note["chapter_cfg_id"] = 6
+        st_note["gashapon_list"] = [
+            {"idx": 1, "cfg_id": 30099, "price": 120, "bought": 0, "mates": 0},
+        ]
+        self.assertFalse(st_note["note_egg_seen"])
+        self.assertTrue(
+            gvp.apply_visual_blizzard_unknown_gacha_to_state(
+                st_note,
+                {1: {"idx": 1, "orig_cfg_id": 30099, "base_cfg_id": 82, "visual_override": {"resolved_base_id": 82}}},
+                expected_pool_sig=gvp.build_blizzard_gacha_pool_sig(st_note),
+            )
+        )
+        self.assertTrue(st_note["note_egg_seen"])
+
 
 if __name__ == "__main__":
     unittest.main()

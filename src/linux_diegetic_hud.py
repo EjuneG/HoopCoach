@@ -53,6 +53,7 @@ from edu_log_parser import (
     parse_train_cmd_block,
 )
 from edu_state_machine import (
+    apply_load_story_event,
     compute_active_hud_view_mode,
     has_weekday_outing,
     infer_exp_round,
@@ -2852,12 +2853,7 @@ def hydrate_startup_state(state: dict, logs: list[str], tail_text: str) -> dict:
             if "[EDU_MODEL]_LoadStory:" in line:
                 sm = _RE_STARTUP_LOAD_STORY.search(line)
                 if sm:
-                    ev_id = sm.group(1)
-                    state["cur_story"] = (ev_id, sm.group(2))
-                    if ev_id == "70":
-                        state["fired_70"] = True
-                    elif ev_id == "71":
-                        state["fired_71"] = True
+                    apply_load_story_event(state, sm.group(1), sm.group(2))
 
             if buf_parts and line.rstrip().endswith("}"):
                 tok = extract_complete_edu_model_token("".join(buf_parts), line)
@@ -3091,11 +3087,19 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
 
     gacha_chain_ocr_lock = threading.Lock()
     pending_gacha_ocr_result: list[tuple[int, list[dict], dict]] = []
+    pending_blizzard_gacha_ocr_results: list[tuple[tuple, dict, dict]] = []
+    pending_blizzard_gacha_ocr_finished: list[tuple[tuple, dict]] = []
     gacha_chain_auto_capture = None
+    apply_visual_blizzard_unknown_gacha_to_state = None  # type: ignore
+    build_blizzard_gacha_pool_sig = None  # type: ignore
+    get_blizzard_unknown_gacha_slots = None  # type: ignore
     try:
         from gacha_visual_parser import (
             GachaChainAutoCaptureController,
+            apply_visual_blizzard_unknown_gacha_to_state,
             apply_visual_gacha_pool_to_state,
+            build_blizzard_gacha_pool_sig,
+            get_blizzard_unknown_gacha_slots,
         )
 
         def _on_linux_gacha_chain_ocr_resolved(ev_seq: int, g_list: list[dict], meta: dict) -> None:
@@ -3118,14 +3122,87 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                 set(state.get("gasha_dirty_slots") or ()),
             )
 
+        def _on_linux_blizzard_unknown_resolved(pool_sig: tuple, resolved_by_idx: dict, meta: dict) -> None:
+            with gacha_chain_ocr_lock:
+                pending_blizzard_gacha_ocr_results.append((pool_sig, dict(resolved_by_idx or {}), dict(meta or {})))
+
+        def _on_linux_blizzard_unknown_finished(pool_sig: tuple, meta: dict) -> None:
+            with gacha_chain_ocr_lock:
+                pending_blizzard_gacha_ocr_finished.append((pool_sig, dict(meta or {})))
+
+        def _is_linux_blizzard_unknown_pending(pool_sig: tuple) -> bool:
+            return (
+                not bool(state.get("gasha_pool_stale"))
+                and not bool(state.get("gasha_spell_popup_open"))
+                and compute_active_hud_view_mode(state) == "weekend_gashapon"
+                and build_blizzard_gacha_pool_sig(state) == pool_sig
+                and bool(get_blizzard_unknown_gacha_slots(state))
+            )
+
+        def _get_linux_blizzard_parse_ctx(_pool_sig: tuple):
+            unk_s = get_blizzard_unknown_gacha_slots(state)
+            return (
+                [dict(x) for x in (state.get("gashapon_list") or ()) if isinstance(x, dict)],
+                {int(u["idx"]) for u in unk_s},
+            )
+
         gacha_chain_auto_capture = GachaChainAutoCaptureController(
             on_resolved=_on_linux_gacha_chain_ocr_resolved,
             is_event_still_pending=_is_linux_gacha_chain_event_pending,
             get_parse_context=_get_linux_gacha_parse_ctx,
+            on_blizzard_unknown_resolved=_on_linux_blizzard_unknown_resolved,
+            on_blizzard_unknown_finished=_on_linux_blizzard_unknown_finished,
+            is_blizzard_pool_still_pending=_is_linux_blizzard_unknown_pending,
+            get_blizzard_parse_context=_get_linux_blizzard_parse_ctx,
         )
     except Exception:
         gacha_chain_auto_capture = None
         apply_visual_gacha_pool_to_state = None  # type: ignore
+        apply_visual_blizzard_unknown_gacha_to_state = None  # type: ignore
+        build_blizzard_gacha_pool_sig = None  # type: ignore
+        get_blizzard_unknown_gacha_slots = None  # type: ignore
+
+    def _sync_linux_gacha_auto_capture(post_spell: bool = False) -> None:
+        if gacha_chain_auto_capture is None:
+            return
+        cur_m_g = compute_active_hud_view_mode(state)
+        if state.get("gasha_spell_popup_open"):
+            state["_blizzard_gasha_ocr_pending"] = False
+            gacha_chain_auto_capture.cancel_pending()
+            return
+        if (
+            cur_m_g == "weekend_gashapon"
+            and state.get("gasha_is_continue")
+            and state.get("gasha_pool_stale")
+            and int(state.get("gasha_chain_event_seq", 0) or 0) > 0
+        ):
+            state["_blizzard_gasha_ocr_pending"] = False
+            gacha_chain_auto_capture.trigger_for_event(
+                int(state.get("gasha_chain_event_seq", 0) or 0),
+                delay_sec=0.45 if post_spell else None,
+            )
+            return
+        if (
+            cur_m_g == "weekend_gashapon"
+            and not state.get("gasha_pool_stale")
+            and get_blizzard_unknown_gacha_slots is not None
+            and build_blizzard_gacha_pool_sig is not None
+        ):
+            unk_slots = get_blizzard_unknown_gacha_slots(state)
+            if unk_slots:
+                p_sig = build_blizzard_gacha_pool_sig(state)
+                gacha_chain_auto_capture.trigger_for_blizzard_unknown(p_sig)
+                in_fl = gacha_chain_auto_capture.is_blizzard_pool_in_flight(p_sig)
+                if bool(state.get("_blizzard_gasha_ocr_pending")) != in_fl:
+                    state["_blizzard_gasha_ocr_pending"] = in_fl
+                    if hud and hasattr(hud, "refresh_scene_overlay"):
+                        hud.refresh_scene_overlay(state)
+                return
+        prev_pend = bool(state.get("_blizzard_gasha_ocr_pending"))
+        state["_blizzard_gasha_ocr_pending"] = False
+        gacha_chain_auto_capture.cancel_pending()
+        if prev_pend and hud and hasattr(hud, "refresh_scene_overlay"):
+            hud.refresh_scene_overlay(state)
 
     def trigger_skill_choice_advice(force: bool = False):
         nonlocal last_rendered_skill_sig
@@ -3531,9 +3608,17 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
 
             # 消费按需连抽 3 卡视觉识别回调（主线程安全回填，绝不阻塞抓屏或日志监听）
             ocr_payload = None
+            blz_ocr_payloads: list[tuple[tuple, dict, dict]] = []
+            blz_ocr_finished: list[tuple[tuple, dict]] = []
             with gacha_chain_ocr_lock:
                 if pending_gacha_ocr_result:
                     ocr_payload = pending_gacha_ocr_result.pop()
+                if pending_blizzard_gacha_ocr_results:
+                    blz_ocr_payloads = list(pending_blizzard_gacha_ocr_results)
+                    pending_blizzard_gacha_ocr_results.clear()
+                if pending_blizzard_gacha_ocr_finished:
+                    blz_ocr_finished = list(pending_blizzard_gacha_ocr_finished)
+                    pending_blizzard_gacha_ocr_finished.clear()
             if ocr_payload is not None and apply_visual_gacha_pool_to_state is not None:
                 ev_seq_ocr, g_list_ocr, meta_ocr = ocr_payload
                 if apply_visual_gacha_pool_to_state(state, g_list_ocr, expected_event_seq=ev_seq_ocr):
@@ -3561,6 +3646,38 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                         if scored_for_ocr and hasattr(hud, "_last_turn_scored"):
                             hud._last_turn_scored = scored_for_ocr
                         hud.render_weekend_advice(state, wk_ocr)
+            if blz_ocr_payloads and apply_visual_blizzard_unknown_gacha_to_state is not None:
+                blz_any_applied = False
+                last_blz_meta: dict = {}
+                for p_sig_b, res_by_idx_b, meta_b in blz_ocr_payloads:
+                    if apply_visual_blizzard_unknown_gacha_to_state(state, res_by_idx_b, expected_pool_sig=p_sig_b):
+                        blz_any_applied = True
+                        last_blz_meta = meta_b or {}
+                if blz_any_applied:
+                    scored_for_blz = (
+                        score_training_turn(state, last_train_cmds, strategy)
+                        if (state.get("round_type", 1) == 1 and last_train_cmds and len(last_train_cmds) == 6)
+                        else None
+                    )
+                    wk_blz_ocr = evaluate_weekend_and_shop(
+                        state,
+                        strategy,
+                        weekday_train_scored=scored_for_blz,
+                    )
+                    ms_blz = float(last_blz_meta.get("elapsed_ms", 0.0) or 0.0)
+                    slots_blz = list(last_blz_meta.get("ocr_slots") or [])
+                    slot_s_b = "/".join(f"#{s}" for s in slots_blz) if slots_blz else ""
+                    title_blz = f"👁️ 【雪原未收录扭蛋补全 {slot_s_b} ({ms_blz:.0f}ms)】"
+                    print_weekend_advice(state, wk_blz_ocr, title_prefix=title_blz)
+                    if hud:
+                        if scored_for_blz and hasattr(hud, "_last_turn_scored"):
+                            hud._last_turn_scored = scored_for_blz
+                        hud.render_weekend_advice(state, wk_blz_ocr)
+            if blz_ocr_finished:
+                if bool(state.get("_blizzard_gasha_ocr_pending")):
+                    state["_blizzard_gasha_ocr_pending"] = False
+                    if hud and hasattr(hud, "refresh_scene_overlay"):
+                        hud.refresh_scene_overlay(state)
 
             new_lines, partial_line = read_complete_log_lines(f, partial_line)
             for line in new_lines:
@@ -3605,21 +3722,17 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     bool(state.get("gasha_refreshed_in_session")),
                 )
                 if gacha_chain_auto_capture is not None:
-                    if state.get("gasha_spell_popup_open"):
-                        gacha_chain_auto_capture.cancel_pending()
-                    elif (
-                        state.get("gasha_is_continue")
-                        and state.get("gasha_pool_stale")
-                        and int(state.get("gasha_chain_event_seq", 0) or 0) > 0
-                        and compute_active_hud_view_mode(state) == "weekend_gashapon"
-                    ):
-                        post_spell = bool(prev_gasha_chain_sig[3]) and not bool(cur_gasha_chain_sig[3])
-                        gacha_chain_auto_capture.trigger_for_event(
-                            int(state.get("gasha_chain_event_seq", 0) or 0),
-                            delay_sec=0.45 if post_spell else None,
+                    post_spell = bool(prev_gasha_chain_sig[3]) and not bool(cur_gasha_chain_sig[3])
+                    if (
+                        state.get("gasha_spell_popup_open")
+                        or (
+                            state.get("gasha_is_continue")
+                            and state.get("gasha_pool_stale")
+                            and int(state.get("gasha_chain_event_seq", 0) or 0) > 0
                         )
-                    elif cur_gasha_chain_sig != prev_gasha_chain_sig and not state.get("gasha_pool_stale"):
-                        gacha_chain_auto_capture.cancel_pending()
+                        or (cur_gasha_chain_sig != prev_gasha_chain_sig and not state.get("gasha_pool_stale"))
+                    ):
+                        _sync_linux_gacha_auto_capture(post_spell=post_spell)
                 # 技能横幅开关仅控制 OCR 暂停/重启，不重复刷屏打印同一颗连抽的色阶指引
                 if cur_gasha_render_sig != prev_gasha_render_sig and (
                     state.get("gasha_is_continue") or state.get("gasha_pool_stale")
@@ -3696,7 +3809,11 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     pending_event_learn = None
                     last_rendered_skill_sig = None
                     skill_state_buf[0] = ""
+                    prev_blz_learned = dict(state.get("blizzard_gasha_learned_map") or {})
+                    prev_blz_diag = dict(state.get("_gasha_blizzard_learned_diag") or {})
                     fresh = make_initial_state()
+                    fresh["blizzard_gasha_learned_map"] = prev_blz_learned
+                    fresh["_gasha_blizzard_learned_diag"] = prev_blz_diag
                     state.clear()
                     state.update(fresh)
                     print("\n🎉 检测到新的一局育成开始！状态已重置。")
@@ -3772,12 +3889,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     finalize_event_learn()
                     sm = re.search(r"\[EDU_MODEL\]_LoadStory:\s+(\d+)\s+([^\s\t\r\n]+)", line)
                     if sm:
-                        ev_id = sm.group(1)
-                        state["cur_story"] = (ev_id, sm.group(2))
-                        if ev_id == "70":
-                            state["fired_70"] = True
-                        elif ev_id == "71":
-                            state["fired_71"] = True
+                        apply_load_story_event(state, sm.group(1), sm.group(2))
 
                 if "request_call:" in line and "education.cs_event_branch" in line:
                     bm = re.search(r"branch_idx\s*=\s*(\d+)", line)
@@ -3937,6 +4049,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                         trigger_skill_choice_advice(force=False)
                     else:
                         hud.refresh_scene_overlay(state)
+            _sync_linux_gacha_auto_capture()
 
             if cur_pre_edu_cid and (now_mono - last_pool_check_ts) >= 0.25:
                 last_pool_check_ts = now_mono

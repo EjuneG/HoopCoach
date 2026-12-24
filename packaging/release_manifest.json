@@ -108,6 +108,9 @@
   "public_tests": [
     "tests/test_analyzer_regression.py",
     "tests/test_battle_analyzer.py",
+    "tests/test_blizzard_catalog_data.py",
+    "tests/test_blizzard_ev.py",
+    "tests/test_blizzard_hud_badges.py",
     "tests/test_bootstrap_rollback.py",
     "tests/test_cloud_sync.py",
     "tests/test_daily_tracker.py",
@@ -117,6 +120,7 @@
     "tests/test_equip_visual_scanner.py",
     "tests/test_ev_audit_fixes.py",
     "tests/test_ev_zero_drift.py",
+    "tests/test_feedback_v2.py",
     "tests/test_gacha_visual_parser.py",
     "tests/test_hud_controller_unification.py",
     "tests/test_hud_render.py",

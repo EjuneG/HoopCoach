@@ -428,16 +428,15 @@
     "name": "希雅加练事件",
     "branches": {
       "1": {
-        "count": 4,
+        "count": 5,
         "effect_id": 439,
         "ps": 0,
         "coins": 0,
         "props": {
-          "102": 5
+          "102": 10
         },
         "max_props": {},
-        "label": "选项1(陪同加练·💪属性+5~10+队友成长)",
-        "est_stat_ev": 18.0
+        "label": "选项1(陪同加练·💪属性+5~10+队友成长)"
       },
       "2": {
         "count": 17,
@@ -1584,7 +1583,7 @@
         "max_props": {}
       },
       "1": {
-        "count": 6,
+        "count": 7,
         "effect_id": 392,
         "ps": 10,
         "coins": 0,
@@ -2409,9 +2408,120 @@
     "name": "百目鬼剑训练失败事件",
     "branches": {
       "1": {
-        "count": 1,
+        "count": 2,
         "effect_id": null,
         "ps": 10,
+        "coins": 0,
+        "props": {},
+        "max_props": {}
+      }
+    }
+  },
+  "6101002": {
+    "name": "薪火之灯-50熟练度",
+    "branches": {
+      "2": {
+        "count": 3,
+        "effect_id": 6110004,
+        "ps": 40,
+        "coins": 0,
+        "props": {},
+        "max_props": {}
+      },
+      "3": {
+        "count": 2,
+        "effect_id": 6110006,
+        "ps": 0,
+        "coins": 40,
+        "props": {},
+        "max_props": {}
+      }
+    }
+  },
+  "6101004": {
+    "name": "薪火之灯-70熟练度",
+    "branches": {
+      "1": {
+        "count": 1,
+        "effect_id": null,
+        "ps": 0,
+        "coins": 0,
+        "props": {},
+        "max_props": {},
+        "random_max_prop": 100
+      },
+      "2": {
+        "count": 3,
+        "effect_id": 6110010,
+        "ps": 68,
+        "coins": 0,
+        "props": {},
+        "max_props": {}
+      },
+      "3": {
+        "count": 1,
+        "effect_id": 6110012,
+        "ps": 0,
+        "coins": 50,
+        "props": {},
+        "max_props": {}
+      }
+    }
+  },
+  "6101006": {
+    "name": "薪火之灯-100熟练度",
+    "branches": {
+      "2": {
+        "count": 5,
+        "effect_id": 6110016,
+        "ps": 70,
+        "coins": 0,
+        "props": {},
+        "max_props": {}
+      },
+      "3": {
+        "count": 1,
+        "effect_id": 6110018,
+        "ps": 0,
+        "coins": 50,
+        "props": {},
+        "max_props": {}
+      }
+    }
+  },
+  "5200290": {
+    "name": "岚山吟子圣诞事件",
+    "branches": {
+      "2": {
+        "count": 1,
+        "effect_id": null,
+        "ps": 30,
+        "coins": 0,
+        "props": {},
+        "max_props": {}
+      }
+    }
+  },
+  "6103233": {
+    "name": "雪原的历练",
+    "branches": {
+      "2": {
+        "count": 1,
+        "effect_id": null,
+        "ps": 0,
+        "coins": 0,
+        "props": {},
+        "max_props": {}
+      }
+    }
+  },
+  "6103208": {
+    "name": "雪原的历练",
+    "branches": {
+      "2": {
+        "count": 2,
+        "effect_id": null,
+        "ps": 0,
         "coins": 0,
         "props": {},
         "max_props": {}

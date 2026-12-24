@@ -4960,6 +4960,11 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
                 res = engine.trigger_cloud_sync_now(docs_dir=dd)
                 self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
                 return
+            if parsed.path == "/api/feedback":
+                body = self._read_json_body(max_bytes=512 * 1024)
+                status_code, res = submit_dashboard_feedback(engine, live_monitor, body)
+                self._send_json(res, status_code)
+                return
             self.send_error(HTTPStatus.NOT_FOUND)
 
         def do_GET(self) -> None:
@@ -5071,6 +5076,9 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
                     )
                     self._send_json(engine.get_cloud_sync_status(docs_dir=dd))
                     return
+                if path == "/api/feedback/meta":
+                    self._send_json(get_feedback_meta(engine, live_monitor))
+                    return
                 if path == "/api/export-diag":
                     zbytes, fname = build_dashboard_diagnostic_zip_bytes(engine, live_monitor)
                     self.send_response(HTTPStatus.OK)
@@ -5099,6 +5107,294 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
                 self._send_json({"error": str(e)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
     return DashboardHandler
+
+
+def _collect_dashboard_live_summary(
+    engine: DashboardEngine,
+    live_monitor: Optional[LiveMonitor] = None,
+) -> dict[str, Any]:
+    """安全提取作战室当前的实时对局概要（供反馈元数据与上下文附带，绝不抛出异常）。"""
+    snap: dict[str, Any] = {}
+    if live_monitor is not None:
+        try:
+            raw = live_monitor.get_snapshot()
+            if isinstance(raw, dict):
+                snap = raw
+        except Exception:
+            snap = {}
+
+    tailer = getattr(live_monitor, "tailer", None) if live_monitor is not None else None
+    tailer_state = getattr(tailer, "state", None) if tailer is not None else None
+    if not isinstance(tailer_state, dict):
+        tailer_state = {}
+
+    edu = snap.get("edu") if isinstance(snap.get("edu"), dict) else {}
+    status = str(snap.get("status") or ("running_edu" if snap.get("active") else "offline"))
+
+    raw_round = tailer_state.get("round")
+    if raw_round is None:
+        raw_round = snap.get("round")
+    if raw_round is None:
+        raw_round = edu.get("round")
+    round_no = int(raw_round or 0)
+
+    raw_exp_round = edu.get("exp_round")
+    if not raw_exp_round:
+        raw_exp_round = snap.get("exp_round")
+    if not raw_exp_round:
+        raw_exp_round = tailer_state.get("exp_round")
+    exp_round = int(raw_exp_round or 0)
+
+    strat_val = edu.get("strategy")
+    if isinstance(strat_val, dict):
+        strategy = str(strat_val.get("name") or strat_val.get("label") or strat_val.get("key") or "")
+    elif isinstance(strat_val, str):
+        strategy = strat_val.strip()
+    else:
+        strategy = ""
+    if not strategy:
+        strategy = str(getattr(live_monitor, "strategy_name", "") or engine.strategy_name or "training_flow")
+
+    return {
+        "status": status,
+        "round": round_no,
+        "exp_round": exp_round,
+        "strategy": strategy,
+    }
+
+
+def _find_latest_game_log_path(
+    engine: DashboardEngine,
+    live_monitor: Optional[LiveMonitor] = None,
+) -> str:
+    """仅取最新 1 份游戏日志文件路径，严禁扫描整个目录内容。"""
+    tailer = getattr(live_monitor, "tailer", None) if live_monitor is not None else None
+    tailer_lp = getattr(tailer, "log_path", None) if tailer is not None else None
+    if isinstance(tailer_lp, str) and tailer_lp and os.path.isfile(tailer_lp):
+        return tailer_lp
+
+    log_dir_use = (getattr(live_monitor, "log_dir", None) if live_monitor is not None else None) or engine.log_dir or ""
+    if log_dir_use and os.path.isdir(log_dir_use):
+        log_files = sorted(glob.glob(os.path.join(log_dir_use, "*.txt")), key=_file_mtime, reverse=True)
+        if log_files:
+            return log_files[0]
+    return ""
+
+
+def get_feedback_meta(
+    engine: DashboardEngine,
+    live_monitor: Optional[LiveMonitor] = None,
+) -> dict[str, Any]:
+    """返回作战室反馈弹窗初始化所需的元数据、本地记忆与当前状态概要。"""
+    import issue_reporter as ir
+
+    meta = ir.load_app_meta()
+    worker_url = str(meta.get("feedback_worker_url") or "").strip()
+    worker_enabled = bool(worker_url.startswith(("https://", "http://")))
+    discord_default = str(getattr(ir, "DISCORD_INVITE_URL_DEFAULT", "https://discord.gg/h7N4PQKfF8"))
+    discord_url = str(meta.get("discord_url") or discord_default).strip() or discord_default
+
+    prefs: dict[str, Any] = {}
+    if hasattr(ir, "load_feedback_prefs"):
+        try:
+            loaded = ir.load_feedback_prefs()
+            if isinstance(loaded, dict):
+                prefs = loaded
+        except Exception:
+            prefs = {}
+
+    raw_cats = getattr(ir, "MANUAL_FEEDBACK_CATEGORIES", ())
+    categories: list[dict[str, Any]] = []
+    if isinstance(raw_cats, (list, tuple)):
+        for item in raw_cats:
+            if not isinstance(item, dict):
+                continue
+            entry = dict(item)
+            if isinstance(entry.get("gh_labels"), tuple):
+                entry["gh_labels"] = list(entry["gh_labels"])
+            categories.append(entry)
+
+    return {
+        "ok": True,
+        "version": str(meta.get("version") or "unknown"),
+        "worker_enabled": worker_enabled,
+        "github_repo": str(meta.get("github_repo") or ""),
+        "discord_url": discord_url,
+        "saved_reporter_note": str(prefs.get("feedback_reporter_note") or ""),
+        "submit_count": int(prefs.get("feedback_submit_count") or 0),
+        "categories": categories,
+        "live_summary": _collect_dashboard_live_summary(engine, live_monitor),
+    }
+
+
+def submit_dashboard_feedback(
+    engine: DashboardEngine,
+    live_monitor: Optional[LiveMonitor],
+    body: dict[str, Any],
+) -> tuple[int, dict[str, Any]]:
+    """处理本地作战室网页端免登直投反馈，采集脱敏上下文、二次守卫压缩截图并记入本地提交计数。"""
+    import base64
+    import issue_reporter as ir
+
+    if not isinstance(body, dict):
+        return int(HTTPStatus.BAD_REQUEST), {"ok": False, "error": "请求体必须为 JSON 对象"}
+
+    category = str(body.get("category") or "new_season").strip() or "new_season"
+    title = str(body.get("title") or "").strip()
+    description = str(body.get("description") or "").strip()
+    reporter_note = str(body.get("reporter_note") or "").strip()
+    include_diag = True if body.get("include_diag") is None else bool(body.get("include_diag"))
+    raw_view = str(body.get("dashboard_view") or "overview").strip()
+    dashboard_view = re.sub(r"[^a-zA-Z0-9_\-:]", "", raw_view)[:32] or "overview"
+    raw_shot_b64 = str(body.get("screenshot_b64") or "").strip()
+
+    if not title and not description:
+        return int(HTTPStatus.BAD_REQUEST), {"ok": False, "error": "请至少写一句想反馈的内容"}
+
+    effective_title = title
+    if not effective_title:
+        effective_title = ir.derive_title_from_description(description, category_key=category)
+
+    meta = ir.load_app_meta()
+    worker_url = str(meta.get("feedback_worker_url") or "").strip()
+    app_key = str(meta.get("feedback_app_key") or "").strip()
+    github_repo = str(meta.get("github_repo") or "").strip()
+
+    live_summary = _collect_dashboard_live_summary(engine, live_monitor)
+    tailer = getattr(live_monitor, "tailer", None) if live_monitor is not None else None
+    tailer_state = getattr(tailer, "state", None) if tailer is not None else None
+    if not isinstance(tailer_state, dict):
+        tailer_state = None
+
+    hud_cfg: dict[str, Any] = {}
+    try:
+        loaded_cfg = engine.get_hud_config()
+        if isinstance(loaded_cfg, dict):
+            hud_cfg = loaded_cfg
+    except Exception:
+        hud_cfg = {}
+    focus_cfg = hud_cfg.get("focus") if isinstance(hud_cfg.get("focus"), dict) else {}
+
+    runs: list[dict[str, Any]] = []
+    try:
+        runs = engine._get_runs_enriched()
+    except Exception:
+        runs = []
+    best_rank = max((int(r.get("final_rank") or 0) for r in runs), default=0)
+    latest_run = runs[-1] if runs else None
+
+    diag_info = ir.collect_diagnostic_info(
+        {
+            "active_view_mode": f"dashboard:{dashboard_view}",
+            "hud_mode": "dashboard_web",
+            "strategy": live_summary.get("strategy") or engine.strategy_name or "training_flow",
+            "focus_stat": focus_cfg.get("stat"),
+            "focus_bonus": focus_cfg.get("bonus"),
+            "round": int(live_summary.get("round") or 0),
+            "exp_round": int(live_summary.get("exp_round") or 0),
+            "round_type": int((tailer_state or {}).get("round_type") or 1),
+        }
+    )
+
+    state_snapshot: Optional[dict[str, Any]] = None
+    log_path = ""
+    if include_diag:
+        dash_ctx = {
+            "dashboard_view": dashboard_view,
+            "live_status": str(live_summary.get("status") or "offline"),
+            "runs_count": len(runs),
+            "best_rank": best_rank,
+            "latest_run_main": str(latest_run.get("main_name") or "") if latest_run else "",
+            "latest_run_rank": int(latest_run.get("final_rank") or 0) if latest_run else 0,
+        }
+        if tailer_state:
+            state_snapshot = ir.build_state_snapshot(tailer_state, extra={"dashboard_context": dash_ctx})
+        else:
+            state_snapshot = ir.sanitize_recursive({"dashboard_context": dash_ctx})
+        log_path = _find_latest_game_log_path(engine, live_monitor)
+
+    shot_b64 = ""
+    shot_mime = ""
+    if raw_shot_b64:
+        b64_clean = raw_shot_b64
+        if b64_clean.lower().startswith("data:") and "," in b64_clean:
+            b64_clean = b64_clean.split(",", 1)[1].strip()
+        try:
+            raw_img_bytes = base64.b64decode(b64_clean)
+        except Exception:
+            raw_img_bytes = b""
+        if raw_img_bytes:
+            try:
+                enc_b64, enc_mime, _ = ir.encode_screenshot_for_upload(raw_img_bytes)
+                if enc_b64:
+                    shot_b64 = enc_b64
+                    shot_mime = enc_mime or "image/jpeg"
+            except Exception:
+                shot_b64 = ""
+                shot_mime = ""
+
+    try:
+        ok, worker_res = ir.submit_feedback_via_worker(
+            worker_url,
+            category,
+            effective_title,
+            description,
+            diag_info=diag_info,
+            include_diag=include_diag,
+            state_snapshot=state_snapshot,
+            log_path=log_path,
+            reporter_note=reporter_note,
+            app_key=app_key,
+            screenshot_b64=shot_b64,
+            screenshot_mime=shot_mime,
+            source="dashboard",
+        )
+    except Exception as exc:
+        ok = False
+        worker_res = {"error": f"提交反馈失败: {ir.sanitize_text(str(exc))}"}
+
+    if ok and isinstance(worker_res, dict):
+        is_dedup = bool(worker_res.get("deduplicated", False))
+        submit_count = 0
+        try:
+            if is_dedup:
+                prefs = ir.load_feedback_prefs() if hasattr(ir, "load_feedback_prefs") else {}
+                submit_count = int((prefs or {}).get("feedback_submit_count") or 0)
+            else:
+                submit_count = int(ir.record_feedback_submission(reporter_note) or 0)
+        except Exception:
+            submit_count = 0
+        out: dict[str, Any] = {
+            "ok": True,
+            "issue_number": worker_res.get("issue_number"),
+            "issue_url": str(worker_res.get("issue_url") or ""),
+            "deduplicated": is_dedup,
+            "submit_count": submit_count,
+        }
+        if worker_res.get("image_url"):
+            out["image_url"] = str(worker_res["image_url"])
+        if worker_res.get("image_skipped_reason"):
+            out["image_skipped_reason"] = str(worker_res["image_skipped_reason"])
+        return int(HTTPStatus.OK), out
+
+    err_msg = str((worker_res or {}).get("error") or "反馈提交失败，请稍后重试")
+    err_out: dict[str, Any] = {"ok": False, "error": err_msg}
+    if github_repo:
+        try:
+            body_md = ir.build_issue_markdown(
+                category,
+                effective_title,
+                description,
+                diag_info=diag_info,
+                include_diag=include_diag,
+                reporter_note=reporter_note,
+            )
+            gh_url, _ = ir.build_github_issue_url(github_repo, category, effective_title, body_md)
+            if gh_url:
+                err_out["fallback_github_url"] = gh_url
+        except Exception:
+            pass
+    return int(HTTPStatus.BAD_GATEWAY), err_out
 
 
 def build_dashboard_diagnostic_zip_bytes(

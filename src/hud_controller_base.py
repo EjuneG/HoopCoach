@@ -330,6 +330,7 @@ class HUDControllerBase:
         self._last_note_scan_status: str = ""
 
         self._active_view_mode: str = "ready"
+        self._last_visible_view_mode: str = ""
         self._active_badge_specs: list[dict] = []
         self._in_scene_refresh: bool = False
         self._scene_hidden: bool = False
@@ -658,6 +659,13 @@ class HUDControllerBase:
             get_char_role_tags_fn=self._resolve_cb(self._get_char_role_tags_fn, "get_char_role_tags_fn"),
         )
 
+    def _set_active_view_mode(self, mode: str) -> None:
+        """更新当前视图模式，并保留切窗/隐藏前最后一个有效游戏场景供诊断上报使用。"""
+        m = str(mode or "")
+        self._active_view_mode = m
+        if m not in ("", "hidden", "ready"):
+            self._last_visible_view_mode = m
+
     def refresh_scene_overlay(self, state: dict) -> None:
         """根据游戏当前场景栈同步角标池、单行状态槽与过场自动隐身（完整对齐 14 种场景）。"""
         if getattr(self, "_closing", False) or state is None or getattr(self, "_in_scene_refresh", False):
@@ -667,7 +675,7 @@ class HUDControllerBase:
             self._last_state = state
             real_mode = self._compute_view_mode(state)
             mode = self._resolve_effective_view_mode(real_mode, state)
-            self._active_view_mode = mode
+            self._set_active_view_mode(mode)
 
             if mode == "hidden":
                 self._scene_suppressed_by_config = False

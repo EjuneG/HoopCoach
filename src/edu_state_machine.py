@@ -10,7 +10,51 @@ import re
 from typing import Any, Optional
 
 from coach_catalogs import CHARACTER_DB
-from edu_log_parser import parse_train_cmd_block
+from edu_log_parser import (
+    extract_lua_table_body as _extract_lua_table_body,
+    iter_lua_top_tables as _iter_lua_top_tables,
+    parse_train_cmd_block,
+    parse_train_common_effects,
+)
+
+# =============================================================================
+# 新赛季「雪原越冬合训 (blizzard)」协议常量（与老剧本 ch5 严格隔离）
+# =============================================================================
+BLIZZARD_CHAPTER_IDS: frozenset[int] = frozenset((6, 7))  # 7=普通模式(43R), 6=大师模式(49R)
+BLIZZARD_TEMP_STATE_IDS: dict[int, str] = {
+    9903400: "extreme_cold",  # T <= -31°C (-50%)
+    9903414: "severe_cold",   # -30°C <= T <= -21°C (-10%)
+    9903421: "cold",          # T >= -20°C (0%)
+}
+BLIZZARD_WITCH_BURST_STATE_ID: int = 9903300
+BLIZZARD_ONSEN_BUFF_STATE_ID: int = 9903412
+BLIZZARD_LAMP_CFG_ID: int = 11010
+BLIZZARD_LAMP_STORY_EVENT_IDS: frozenset[str] = frozenset(("6101002", "6101004", "6101006"))
+# 建筑 build_id -> 对应材料 key（21=营舍, 22=餐车, 23=球场；build_id=1 为总建筑汇总等级）
+BLIZZARD_BUILD_ID_TO_MAT: dict[int, int] = {
+    2: 23,  # 大师 ch6 球场
+    3: 22,  # 大师 ch6 餐车
+    4: 21,  # 大师 ch6 营舍
+    5: 23,  # 普通 ch7 球场
+    6: 22,  # 普通 ch7 餐车
+    7: 21,  # 普通 ch7 营舍
+}
+BLIZZARD_CH7_MAT_TO_BUILD_ID: dict[int, int] = {23: 5, 22: 6, 21: 7}
+BLIZZARD_CH6_MAT_TO_BUILD_ID: dict[int, int] = {23: 2, 22: 3, 21: 4}
+# states 内建筑等级常驻状态前缀 -> 材料 key
+BLIZZARD_STATE_PREFIX_TO_MAT: dict[int, int] = {
+    99102: 23,  # 球场 99102xx
+    99103: 22,  # 餐车 99103xx
+    99104: 21,  # 营舍 99104xx
+}
+# 明确不可划入遮挡列表的雪原常驻侧边栏 / 悬停浮窗
+BLIZZARD_NON_OCCLUDING_VIEWS: frozenset[str] = frozenset((
+    "edu_chapter_blizzard_basecamp_entry_sidebar",
+    "hover_tips_edu_state_list_blizzard",
+))
+# 雪原周末地图实际存在的选项 ID（9号休养 102/103、10号食堂 104/105、11号林中小屋 106、12号商业街共用 17）；
+# 服务端在雪原局仍会同步下发老东部幽灵选项 {6, 13, 14, 19, 20} 的 weekend_teammate_activity，客户端不显示且点击雪原建筑 0 队友加成。
+BLIZZARD_WEEKEND_SELECTION_IDS: frozenset[int] = frozenset((17, 102, 103, 104, 105, 106))
 
 # =============================================================================
 # 预编译正则表（消除高频 update_state_from_token / update_ui_state_from_line 运行时编译与标志位按位或开销）
@@ -18,7 +62,50 @@ from edu_log_parser import parse_train_cmd_block
 _RE_EDU_MANAGER = re.compile(
     r"edu_manager\s*=\s*\{energy_cnt\s*=\s*(\d+),explosive_cnt\s*=\s*(\d+),max_explosive_cnt\s*=\s*(\d+)\}"
 )
-_RE_ACTIVE_STATE = re.compile(r"operating_status\s*=\s*(\d+),\s*round_num\s*=\s*(\d+),\s*state_id\s*=\s*(\d+)")
+_RE_ACTIVE_STATE = re.compile(r"operating_status\s*=\s*(\d+),\s*round_num\s*=\s*(-?\d+),\s*state_id\s*=\s*(\d+)")
+_RE_STATE_NO_OP = re.compile(r"round_num\s*=\s*(-?\d+),\s*state_id\s*=\s*(\d+)")
+_RE_TOP_CHAPTER_CFG_ID = re.compile(r"^  chapter_cfg_id\s*=\s*(\d+)\b", re.M)
+_RE_TOP_SEASON_ID = re.compile(r"^  season_id\s*=\s*(\d+)\b", re.M)
+_RE_INLINE_CHAPTER_CFG_ID = re.compile(r"\bchapter_cfg_id\s*=\s*(\d+)\b")
+_RE_INLINE_SEASON_ID = re.compile(r"\bseason_id\s*=\s*(\d+)\b")
+_RE_TEMPERATURE = re.compile(r"\btemperature\s*=\s*(-?\d+)")
+_RE_CHANGE_TEMPERATURE = re.compile(r"\bchange_temperature\s*=\s*(-?\d+)")
+_RE_BUILD_ID = re.compile(r"\bbuild_id\s*=\s*(\d+)")
+_RE_BUILD_LEVEL = re.compile(r"\bbuild_level\s*=\s*(\d+)")
+_RE_BUILDING_ID = re.compile(r"\bbuilding_id\s*=\s*(\d+)\b")
+_RE_BUILDING_CFG_ID = re.compile(r"\bbuilding_cfg_id\s*=\s*(\d+)\b")
+_RE_IS_BURST = re.compile(r"\bis_burst\s*=\s*(true|false)\b")
+_RE_AUTO_SELECT = re.compile(r"\bauto_select\s*=\s*(true|false)\b")
+_RE_BLIZZ_GREAT_RATE = re.compile(r"\bgreat_rate\s*=\s*(\d+)")
+_RE_BLIZZ_SUC_RATE = re.compile(r"\bsuc_rate\s*=\s*(\d+)")
+_RE_NORMAL_STORE_BUY_CNT = re.compile(r"\bnormal_store_buy_cnt\s*=\s*(\d+)")
+_RE_STORE_CUR_BUY_CNT = re.compile(r"\bcur_buy_cnt\s*=\s*(\d+)")
+_RE_STORE_ITEM_FROZEN = re.compile(r"\bfrozen\s*=\s*(true|false)\b")
+_RE_STORE_ITEM_RESTOCK_PCT = re.compile(r"\brestock_item_effect_percent\s*=\s*(\d+)")
+_RE_STORE_ITEM_ORIG_PRICE_TBL = re.compile(
+    r"\b(?:origin_price|orig_price|original_price|base_price)\s*=\s*\{\s*(?:\[\d+\]\s*=\s*)?\{key\s*=\s*1,\s*value\s*=\s*(\d+)\}"
+)
+_RE_STORE_ITEM_ORIG_PRICE_INT = re.compile(
+    r"\b(?:origin_price|orig_price|original_price|base_price)\s*=\s*(\d+)\b"
+)
+_RE_SEL_ID = re.compile(r"\bselection_id\s*=\s*(\d+)")
+_RE_SEL_CFG_ID = re.compile(r"\bselection_cfg_id\s*=\s*(\d+)")
+_RE_SPECIAL_ACT_ID = re.compile(r"\bspecial_activity_id\s*=\s*(\d+)")
+_RE_SEL_STATUS = re.compile(r"\bselection_status\s*=\s*(\d+)")
+_RE_SEL_CONSUME_PS = re.compile(r"\bselection_consume_ps\s*=\s*(-?\d+)")
+_RE_WORK_CNT = re.compile(r"\bwork_cnt\s*=\s*(\d+)")
+_RE_LAMP_EFFECT = re.compile(
+    r"effect_cfg_id\s*=\s*(11010\d{3})\b[^{}]*source_data\s*=\s*\{source_id\s*=\s*(\d+),\s*source_type\s*=\s*1\}",
+    re.S,
+)
+_RE_SCENE_NAME = re.compile(r'scene_name\s*=\s*"([^"]+)"')
+_RE_SCENE_ASSET = re.compile(r'asset_path\s*=\s*"[^"]*/([^"/]+?)(?:\.unity)?"')
+_RE_ENHANCE_TOTAL_LV = re.compile(r"\btotal_lv\s*=\s*(\d+)")
+_RE_ENHANCE_CHOICE_CFG = re.compile(r"\bchoice_cfg_id\s*=\s*(\d+)")
+_RE_ENHANCE_CHOICE_LV = re.compile(r"\bchoice_lv\s*=\s*(\d+)")
+_RE_KV_SIGNED = re.compile(r"key\s*=\s*(\d+),\s*value\s*=\s*(-?\d+)")
+_RE_GAME_CFG_ID = re.compile(r"\bgame_cfg_id\s*=\s*(\d+)")
+_RE_UINT_TOKEN = re.compile(r"\b(\d+)\b")
 _RE_EMPTY_TASK_LIST = re.compile(r"task_list\s*=\s*\{\s*\}")
 _RE_GOLD_TASK = re.compile(
     r"left_round\s*=\s*(\d+),\s*task_cfg_id\s*=\s*(\d+),\s*task_progress\s*=\s*(\d+),\s*task_status\s*=\s*(\d+)"
@@ -48,6 +135,12 @@ _RE_TALENT_TBL = re.compile(r"talent_tbl\s*=\s*\{((?:\s*(?:\[\d+\]\s*=\s*)?\{[^}
 _RE_TEAM_MATE_START = re.compile(r"team_mate_map\s*=\s*\{")
 _RE_TEAM_MATE_ENTRY = re.compile(
     r"cfg_id\s*=\s*(\d+).*?talent_tbl\s*=\s*\{((?:\s*(?:\[\d+\]\s*=\s*)?\{[^}]*\},?)+)\s*\}",
+    re.S,
+)
+_RE_EDU_TEAM_INFO_START = re.compile(r"\bedu_team_info\s*=\s*\{")
+_RE_TEAM_MATE_ENTRY_SPLIT = re.compile(r"(?=\[\d+\]\s*=\s*\{(?:\s*\n\s*(?:available_skills|cfg_id)|\s*cfg_id))")
+_RE_BLIZZARD_ENHANCE_S4 = re.compile(
+    r"effect_cfg_id\s*=\s*(995[789]\d{3})\b[^{}]*source_data\s*=\s*\{[^{}]*\bsource_type\s*=\s*4\b",
     re.S,
 )
 _RE_DOUMEKI_2 = re.compile(
@@ -154,10 +247,13 @@ _RE_SWITCH_ENTER = re.compile(r"进入状态:\s*(\d+)")
 _RE_SWITCH_LEAVE = re.compile(r"离开状态:\s*(\d+)")
 _RE_INITACTOR_CFG = re.compile(r"\b(?:initactor_cfg_id|initactor_id|actor_cfg_id)\s*=\s*(\d+)")
 _RE_CHOICE_SKILL_ID = re.compile(r"skill_id\s*=\s*(\d+)")
+_RE_EFFECT_TYPE = re.compile(r"\beffect_type\s*=\s*(-?\d+)\b")
+_RE_EFFECT_PARAMS_INT = re.compile(r"\bparams\s*=\s*(-?\d+)\b")
 _UI_LINE_TRIGGER_SEARCH = re.compile(
-    r"\[(?:SceneMgr|UIManager|CameraStack\]ResetBaseCamera:|SCENARIO\]进入选择节点|EDU_MODEL\](?:_SwitchState|UnlockData|UnlockState))"
-    r"|request_call:|dispatch:\s+education\.(?:sc_team_building_effect|sc_switch_state)"
-    r"|PostAMBEvent:|UnityEngineUIToggleWrap:_s_set_isOn"
+    r"\[(?:SceneMgr|UIManager|CameraStack\]ResetBaseCamera:|SCENARIO\]进入选择节点|EDU_MODEL\](?:_SwitchState|UnlockData|UnlockState|\s*更新后的通用效果数据))"
+    r"|request_call:|dispatch:\s+(?:education\.(?:sc_team_building_effect|sc_switch_state|sc_upgrade_building|sc_refresh_witch_burst)"
+    r"|edu_enhance\.cs_edu_season_enhance_lv_up)"
+    r"|PostAMBEvent:|PostBGMEvent:|UI节点没有对应的Transform配置:\s*公园|UnityEngineUIToggleWrap:_s_set_isOn"
 ).search
 
 _PRE_EDU_FORMATION_VIEW_SET = frozenset((
@@ -198,54 +294,245 @@ def _is_pre_edu_formation_view(vname: Any) -> bool:
     return short_v in _PRE_EDU_FORMATION_VIEW_SET
 
 _GOLD_TASK_TARGETS = {113: 200, 114: 350, 115: 500, 116: 650}
-_HIDDEN_EDU_STATE_IDS = frozenset((2, 3, 4, 5, 7, 8, 10, 15, 18, 20, 21, 24, 111, 113, 114, 117))
+_HIDDEN_EDU_STATE_IDS = frozenset((
+    2, 3, 4, 5, 7, 8, 9, 10, 15, 18, 20, 21, 24, 29,
+    101, 111, 113, 114, 117, 201, 301, 302, 303,
+))
 
 
-def _extract_lua_table_body(text: str, key: str) -> Optional[str]:
-    """按括号平衡提取 Lua 字典块 `key = { ... }` 的内部正文（不受字段顺序或嵌套子表影响）。"""
-    if not text or key not in text:
-        return None
-    m = re.search(rf"\b{re.escape(key)}\s*=\s*\{{", text)
-    if not m:
-        return None
-    start = m.end()
-    depth = 1
-    n = len(text)
-    i = start
-    while i < n:
-        ch = text[i]
+def is_blizzard_chapter(state: Optional[dict]) -> bool:
+    """判定当前是否处于新赛季「雪原越冬合训」(chapter_cfg_id in (6, 7))。老剧本 ch5 与未设置均返回 False。"""
+    if not isinstance(state, dict):
+        return False
+    return int(state.get("chapter_cfg_id", 5) or 5) in BLIZZARD_CHAPTER_IDS
+
+
+def get_temperature_tier(state: Optional[dict]) -> str:
+    """
+    返回当前雪原温度档位枚举："extreme_cold" (<= -31°C / 9903400)、
+    "severe_cold" (-30..-21°C / 9903414)、"cold" (>= -20°C / 9903421) 或 ""（非雪原/未知）。
+    """
+    if not isinstance(state, dict):
+        return ""
+    act = state.get("active_states") or set()
+    for sid, tier in BLIZZARD_TEMP_STATE_IDS.items():
+        if sid in act:
+            return tier
+    temp = state.get("temperature")
+    if temp is None:
+        return ""
+    t_val = int(temp)
+    if t_val <= -31:
+        return "extreme_cold"
+    if t_val <= -21:
+        return "severe_cold"
+    return "cold"
+
+
+def _sync_building_level(
+    state: dict,
+    *,
+    build_id: Optional[int] = None,
+    mat_key: Optional[int] = None,
+    level: int = 0,
+    allow_zero: bool = False,
+) -> None:
+    """双路同步建筑等级（building_level_tbl / sc_upgrade_building / states 99102xx~99104xx）。"""
+    b_lvs = state.setdefault("building_levels", {})
+    m_lvs = state.setdefault("building_levels_by_mat", {21: 0, 22: 0, 23: 0})
+    lv = max(0, int(level))
+    if build_id is not None:
+        bid = int(build_id)
+        if allow_zero:
+            b_lvs[bid] = lv
+        else:
+            b_lvs[bid] = max(int(b_lvs.get(bid, 0) or 0), lv)
+        if bid == 1:
+            state["building_total_level"] = b_lvs[bid]
+        elif bid in BLIZZARD_BUILD_ID_TO_MAT:
+            mk = BLIZZARD_BUILD_ID_TO_MAT[bid]
+            if allow_zero:
+                m_lvs[mk] = lv
+            else:
+                m_lvs[mk] = max(int(m_lvs.get(mk, 0) or 0), lv)
+            if 1 not in b_lvs:
+                state["building_total_level"] = sum(int(m_lvs.get(k, 0) or 0) for k in (21, 22, 23)) // 3
+    elif mat_key is not None:
+        mk = int(mat_key)
+        if mk in (21, 22, 23):
+            if allow_zero:
+                m_lvs[mk] = lv
+            else:
+                m_lvs[mk] = max(int(m_lvs.get(mk, 0) or 0), lv)
+            ch_id = int(state.get("chapter_cfg_id", 5) or 5)
+            mapped_bid = None
+            if ch_id == 7:
+                mapped_bid = BLIZZARD_CH7_MAT_TO_BUILD_ID.get(mk)
+            elif ch_id == 6:
+                mapped_bid = BLIZZARD_CH6_MAT_TO_BUILD_ID.get(mk)
+            if mapped_bid is not None:
+                if allow_zero:
+                    b_lvs[mapped_bid] = lv
+                else:
+                    b_lvs[mapped_bid] = max(int(b_lvs.get(mapped_bid, 0) or 0), lv)
+            if 1 not in b_lvs:
+                state["building_total_level"] = sum(int(m_lvs.get(k, 0) or 0) for k in (21, 22, 23)) // 3
+
+
+def _reset_blizzard_run_fields(state: dict, *, reset_chapter: bool = False) -> None:
+    """新开局或跨局切换时清空雪原单局临时态，防 ch7/ch6 跨局残留（保留会话级强化树总等级）。"""
+    if reset_chapter:
+        state["chapter_cfg_id"] = 5
+        state["season_id"] = 1
+    state["temperature"] = None
+    state["temperature_change"] = 0
+    state["temperature_tier"] = ""
+    state["building_levels"] = {}
+    state["building_max_levels"] = {}
+    state["building_levels_by_mat"] = {21: 0, 22: 0, 23: 0}
+    state["building_total_level"] = 0
+    state["building_materials"] = {21: 0, 22: 0, 23: 0}
+    state["building_consume_tbl"] = {}
+    state["weekdays_activity_material_list"] = []
+    state["witch_burst"] = False
+    state["witch_burst_rounds"] = []
+    state["witch_burst_left_rounds"] = 0
+    state["blizzard_data"] = {"auto_select": False, "option_list": []}
+    state["normal_store_buy_cnt"] = 0
+    state["store_cur_buy_cnt"] = 0
+    state["store_ppa"] = {}
+    state["store_extra_effect_pct"] = 0
+    state["gasha_ppa"] = {}
+    state["minigame_ppa"] = {}
+    state["item_restock_tbl"] = {}
+    state["store_added_items"] = []
+    state["work_base_salaries"] = {}
+    state["train_common_effects"] = []
+    state["has_lamp"] = False
+    state["lamp_card_id"] = None
+    state["lamp_awake_level"] = 0
+    state["lamp_break_level"] = 0
+    state["lamp_trammel"] = 0
+    state["lamp_fired_events"] = set()
+    state["is_onsen_scene"] = False
+    state["_scene_set_buf_active"] = False
+    state["_scene_set_asset_fallback"] = ""
+    state["_upgrade_bldg_buf_active"] = False
+    state["_upgrade_bldg_id"] = 0
+    state["_upgrade_bldg_lv"] = -1
+    state["_witch_burst_buf_active"] = False
+    state["_blz_wk_map_bgm_pending"] = False
+    state["_ce_buf_active"] = False
+    state["_ce_brace_depth"] = 0
+    state["_ce_sum_66"] = 0
+    state["_ce_entry_type"] = None
+    state["_ce_entry_param"] = None
+
+
+def apply_load_story_event(state: dict, ev_id: str, ev_name: str = "") -> None:
+    """统一登记 [EDU_MODEL]_LoadStory 剧情事件，同步标记老口哨 70/71 与雪原薪火之灯 50/70/100 熟事件已触发。"""
+    eid = str(ev_id or "").strip()
+    if not eid:
+        return
+    state["cur_story"] = (eid, str(ev_name or ""))
+    if eid == "70":
+        state["fired_70"] = True
+    elif eid == "71":
+        state["fired_71"] = True
+    elif eid in BLIZZARD_LAMP_STORY_EVENT_IDS:
+        state.setdefault("lamp_fired_events", set()).add(eid)
+
+
+def parse_common_effects_store_extra_pct(block_text: str) -> int:
+    """
+    解析 `[EDU_MODEL] 更新后的通用效果数据` 块，动态累加所有 `effect_type = 66`（商店「物超所值！」类独立额外加成）的整数 `params`。
+    - 严禁硬编码 12%，严格支持多个同类效果叠加及效果失效后清零；
+    - 忽略 `params = { ... }` 子表型通用效果。
+    """
+    if not block_text or "effect_type" not in block_text:
+        return 0
+    start = block_text.find("{")
+    if start < 0:
+        return 0
+    total_pct = 0
+    depth = 0
+    entry_start = -1
+    for i in range(start, len(block_text)):
+        ch = block_text[i]
         if ch == "{":
             depth += 1
+            if depth == 2:
+                entry_start = i + 1
         elif ch == "}":
+            if depth == 2 and entry_start >= 0:
+                entry_body = block_text[entry_start:i]
+                et_m = _RE_EFFECT_TYPE.search(entry_body)
+                if et_m and int(et_m.group(1)) == 66:
+                    # 仅提取顶层整数 params（跳过嵌套花括号内的字段）
+                    pm_m = _RE_EFFECT_PARAMS_INT.search(entry_body)
+                    if pm_m:
+                        total_pct += int(pm_m.group(1))
+                entry_start = -1
             depth -= 1
-            if depth == 0:
-                return text[start:i]
-        i += 1
-    return None
+            if depth <= 0:
+                break
+    return max(0, total_pct)
 
 
-def _iter_lua_top_tables(body: str):
-    """遍历 Lua 表正文内全部顶层 `{ ... }` 子表字符串（用于顺序无关解析列表项）。"""
-    if not body:
-        return
-    n = len(body)
-    i = 0
-    while i < n:
-        if body[i] == "{":
-            depth = 1
-            start = i + 1
-            i += 1
-            while i < n and depth > 0:
-                ch = body[i]
-                if ch == "{":
-                    depth += 1
-                elif ch == "}":
-                    depth -= 1
-                i += 1
-            if depth == 0:
-                yield body[start : i - 1]
+def update_common_effects_from_block(state: dict, block_text: str) -> int:
+    """用完整的 `[EDU_MODEL] 更新后的通用效果数据` 块刷新 state['store_extra_effect_pct'] 并返回最新值。"""
+    pct = parse_common_effects_store_extra_pct(block_text)
+    if isinstance(state, dict):
+        state["store_extra_effect_pct"] = pct
+    return pct
+
+
+def _parse_store_items_data(items_body: str) -> list[dict]:
+    """
+    从 edu_store_info.items_data / add_store_item_list 正文解析全部商品（顺序无关，兼容白神 0 金免费商品 edu_item_price={}）。
+    除保留既有 id/num/price 外，同步保留：
+    - orig_price: 若日志包内显式含 origin_price/orig_price/original_price/base_price 则记录 int，否则 None（交上层查目录原价）；
+    - frozen: 是否冻结；
+    - restock_effect_pct: 岚山 1★/2★ 补货强化百分比；
+    - currency_tbl: 非金币货币消耗表。
+    """
+    out: list[dict] = []
+    for item_raw in _iter_lua_top_tables(items_body):
+        id_m = _RE_STORE_ITEM_ID.search(item_raw)
+        if not id_m:
+            continue
+        iid = int(id_m.group(1))
+        num_m = _RE_STORE_ITEM_NUM.search(item_raw)
+        inum = int(num_m.group(1)) if num_m else 1
+        pm = _RE_STORE_ITEM_PRICE.search(item_raw)
+        iprice = int(pm.group(1)) if pm else 0
+        orig_price: Optional[int] = None
+        op_tbl_m = _RE_STORE_ITEM_ORIG_PRICE_TBL.search(item_raw)
+        if op_tbl_m:
+            orig_price = int(op_tbl_m.group(1))
         else:
-            i += 1
+            op_int_m = _RE_STORE_ITEM_ORIG_PRICE_INT.search(item_raw)
+            if op_int_m:
+                orig_price = int(op_int_m.group(1))
+        fr_m = _RE_STORE_ITEM_FROZEN.search(item_raw)
+        frozen = (fr_m.group(1) == "true") if fr_m else False
+        rp_m = _RE_STORE_ITEM_RESTOCK_PCT.search(item_raw)
+        restock_pct = int(rp_m.group(1)) if rp_m else 0
+        curr_body = _extract_lua_table_body(item_raw, "currency_tbl")
+        curr_tbl: dict[int, int] = {}
+        if curr_body:
+            for km in _RE_KV_SIGNED.finditer(curr_body):
+                curr_tbl[int(km.group(1))] = int(km.group(2))
+        out.append({
+            "id": iid,
+            "num": inum,
+            "price": iprice,
+            "orig_price": orig_price,
+            "frozen": frozen,
+            "restock_effect_pct": restock_pct,
+            "currency_tbl": curr_tbl,
+        })
+    return out
 
 
 def _parse_team_building_list_items(tb_body: str) -> list[dict]:
@@ -264,22 +551,6 @@ def _parse_team_building_list_items(tb_body: str) -> list[dict]:
         mates = len(_RE_TEAMMATE_CFG_ID.findall(mates_body))
         g_list.append({"idx": idx_i, "cfg_id": cid, "price": price, "mates": mates})
     return g_list
-
-
-def _parse_store_items_data(items_body: str) -> list[dict]:
-    """从 edu_store_info.items_data 正文解析全部商品（顺序无关，兼容白神 0 金免费商品 edu_item_price={}）。"""
-    out: list[dict] = []
-    for item_raw in _iter_lua_top_tables(items_body):
-        id_m = _RE_STORE_ITEM_ID.search(item_raw)
-        if not id_m:
-            continue
-        iid = int(id_m.group(1))
-        num_m = _RE_STORE_ITEM_NUM.search(item_raw)
-        inum = int(num_m.group(1)) if num_m else 1
-        pm = _RE_STORE_ITEM_PRICE.search(item_raw)
-        iprice = int(pm.group(1)) if pm else 0
-        out.append({"id": iid, "num": inum, "price": iprice})
-    return out
 
 
 def is_nogami_extra_outing_day(state: Optional[dict]) -> bool:
@@ -310,15 +581,33 @@ def is_nogami_extra_outing_day(state: Optional[dict]) -> bool:
     return bool(has_s2 and exp_r in (9, 16, 30))
 
 
+def is_special_event_gasha_cfg_id(cfg_id: Any) -> bool:
+    """判断单个扭蛋 cfg_id 是否为东部经理老虎机等平日特惠扭蛋（20000..29999；严禁误伤雪原普通 30xxx+ 与高阶增强蛋）。"""
+    try:
+        cid = int(cfg_id or 0)
+    except (TypeError, ValueError):
+        return False
+    return 20000 <= cid < 30000
+
+
+def is_normal_gasha_cfg_id(cfg_id: Any) -> bool:
+    """判断单个扭蛋 cfg_id 是否为常规扭蛋机/商业街扭蛋（非 20000..29999 经理特惠蛋且 >0）。"""
+    try:
+        cid = int(cfg_id or 0)
+    except (TypeError, ValueError):
+        return False
+    return cid > 0 and not (20000 <= cid < 30000)
+
+
 def is_special_event_gasha_pool(g_list: Optional[list]) -> bool:
-    """判定当前扭蛋列表是否为经理老虎机等平日随机事件弹出的『特惠扭蛋三选一』(cfg_id >= 20000)。"""
+    """判定当前扭蛋列表是否为经理老虎机等平日随机事件弹出的『特惠扭蛋三选一』(20000 <= cfg_id < 30000)。"""
     if not g_list:
         return False
-    return all(int(item.get("cfg_id", 0) or 0) >= 20000 for item in g_list)
+    return all(is_special_event_gasha_cfg_id(item.get("cfg_id", 0)) for item in g_list)
 
 
 def is_in_weekday_special_gasha(state: Optional[dict]) -> bool:
-    """判定当前是否正处于平日经理特惠扭蛋三选一弹窗（cfg_id >= 20000，非野上平日额外出行）。"""
+    """判定当前是否正处于平日经理特惠扭蛋三选一弹窗（20000 <= cfg_id < 30000，非野上平日额外出行）。"""
     if not isinstance(state, dict):
         return False
     if int(state.get("round_type", 1) or 1) != 1:
@@ -328,16 +617,16 @@ def is_in_weekday_special_gasha(state: Optional[dict]) -> bool:
     views = state.get("active_ui_views") or set()
     return (
         int(state.get("edu_state_id", 0) or 0) == 11
-        or _ui_views_has(views, "edu_item_select_view")
+        or _ui_views_has(views, "edu_item_select_view", "edu_chapter_blizzard_item_select_view")
     )
 
 
 def has_weekday_outing(state: Optional[dict]) -> bool:
     """
     判定当前平日回合（round_type == 1）是否处于「野上额外出行」可用/已进入态：
-    - 强信号：服务端下发 weekday_outing / 非空出行建筑 / 常规扭蛋(<20000)或街机池 / 已进入大地图或出行子视图；
+    - 强信号：服务端下发 weekday_outing / 非空出行建筑 / 常规扭蛋(非 20000..29999 特惠蛋)或街机池 / 已进入大地图或出行子视图；
     - 弱信号：阵容含野上泷且处于其额外出行日程日（应对回合初尚未下发出行包、点击外出后才下发的情况）。
-    经理老虎机弹出的平日特惠扭蛋（cfg_id >= 20000，复用 state=11 / edu_item_select_view）严禁触发本判定。
+    经理老虎机弹出的平日特惠扭蛋（20000 <= cfg_id < 30000，复用 state=11 / edu_item_select_view）严禁触发本判定。
     常规无野上平日恒返回 False，严守训练流零回归。
     """
     if not isinstance(state, dict):
@@ -353,10 +642,10 @@ def has_weekday_outing(state: Optional[dict]) -> bool:
     if int(state.get("edu_state_id", 0) or 0) in (14, 104, 105):
         return True
     sels = state.get("weekend_selections") or {}
-    if any(int(k) in (1, 2, 3, 5, 6, 13, 14, 17, 19, 20) for k in sels):
+    if any(int(k) in (1, 2, 3, 5, 6, 13, 14, 17, 19, 20, 102, 103, 104, 105, 106) for k in sels):
         return True
     g_list = state.get("gashapon_list") or []
-    if any(int(x.get("cfg_id", 0) or 0) < 20000 for x in g_list):
+    if any(is_normal_gasha_cfg_id(x.get("cfg_id", 0)) for x in g_list):
         return True
     if state.get("minigame_list"):
         return True
@@ -492,6 +781,64 @@ def make_initial_state():
         "train_with_team_cnt": 0,
         "weekend_train": False,
         "weekend_train_cmds": [],
+        # 新赛季「雪原越冬合训 (blizzard)」状态字段（ch5 默认值严保零漂移）
+        "chapter_cfg_id": 5,
+        "season_id": 1,
+        "temperature": None,
+        "temperature_change": 0,
+        "temperature_tier": "",
+        "building_levels": {},
+        "building_max_levels": {},
+        "building_levels_by_mat": {21: 0, 22: 0, 23: 0},
+        "building_total_level": 0,
+        "building_materials": {21: 0, 22: 0, 23: 0},
+        "building_consume_tbl": {},
+        "weekdays_activity_material_list": [],
+        "witch_burst": False,
+        "witch_burst_rounds": [],
+        "witch_burst_left_rounds": 0,
+        "blizzard_data": {"auto_select": False, "option_list": []},
+        "normal_store_buy_cnt": 0,
+        "store_cur_buy_cnt": 0,
+        "store_ppa": {},
+        "store_extra_effect_pct": 0,
+        "gasha_ppa": {},
+        "blizzard_gasha_learned_map": {},
+        "_gasha_blizzard_learned_diag": {},
+        "_blizzard_gasha_ocr_pending": False,
+        "minigame_ppa": {},
+        "item_restock_tbl": {},
+        "store_added_items": [],
+        "work_base_salaries": {},
+        "train_common_effects": [],
+        "has_lamp": False,
+        "lamp_card_id": None,
+        "lamp_awake_level": 0,
+        "lamp_break_level": 0,
+        "lamp_trammel": 0,
+        "lamp_fired_events": set(),
+        "is_onsen_scene": False,
+        "season_enhance_total_lv": None,
+        "season_enhance_total_lv_inferred": None,
+        "_blizzard_enhance_s4_eids": set(),
+        "season_enhance_choices": {},
+        "team_total_rank": None,
+        "teammate_ranks": [],
+        "_scene_set_buf_active": False,
+        "_scene_set_asset_fallback": "",
+        "_upgrade_bldg_buf_active": False,
+        "_upgrade_bldg_id": 0,
+        "_upgrade_bldg_lv": -1,
+        "_witch_burst_buf_active": False,
+        "_enhance_lv_buf_active": False,
+        "_enhance_lv_total": -1,
+        "_enhance_lv_choice_cfg": 0,
+        "_enhance_lv_choice_lv": -1,
+        "_ce_buf_active": False,
+        "_ce_brace_depth": 0,
+        "_ce_sum_66": 0,
+        "_ce_entry_type": None,
+        "_ce_entry_param": None,
         # 原生 UI 场景与叠层视图状态机字段
         "ycjm_scene": "",
         "is_beach_scene": False,
@@ -503,6 +850,7 @@ def make_initial_state():
         "edu_state_id": 0,
         "weekend_map_open": False,
         "travel_sub_scene": "",
+        "_blz_wk_map_bgm_pending": False,
         "pre_edu_char_id": None,
     }
 
@@ -582,11 +930,70 @@ def clone_state_snapshot(state: dict) -> dict:
             {
                 **c,
                 "gains": dict(c.get("gains", {})),
+                "before_bonus_gains": dict(c.get("before_bonus_gains", {})),
+                "before_burst_gains": dict(c.get("before_burst_gains", {})),
+                "currency_tbl": dict(c.get("currency_tbl", {})),
+                "npc_currency_tbl": dict(c.get("npc_currency_tbl", {})),
                 "sup_cards": [dict(sc) for sc in c.get("sup_cards", [])],
+                "clone_sup_cards": [dict(sc) for sc in c.get("clone_sup_cards", [])],
                 "mate_ids": list(c.get("mate_ids", [])),
             }
             for c in state.get("weekend_train_cmds", [])
         ],
+        "chapter_cfg_id": int(state.get("chapter_cfg_id", 5) or 5),
+        "season_id": int(state.get("season_id", 1) or 1),
+        "temperature": state.get("temperature"),
+        "temperature_change": int(state.get("temperature_change", 0) or 0),
+        "temperature_tier": str(state.get("temperature_tier", "") or ""),
+        "building_levels": dict(state.get("building_levels", {})),
+        "building_max_levels": dict(state.get("building_max_levels", {})),
+        "building_levels_by_mat": dict(state.get("building_levels_by_mat", {21: 0, 22: 0, 23: 0})),
+        "building_total_level": int(state.get("building_total_level", 0) or 0),
+        "building_materials": dict(state.get("building_materials", {21: 0, 22: 0, 23: 0})),
+        "building_consume_tbl": dict(state.get("building_consume_tbl", {})),
+        "weekdays_activity_material_list": list(state.get("weekdays_activity_material_list", [])),
+        "witch_burst": bool(state.get("witch_burst", False)),
+        "witch_burst_rounds": list(state.get("witch_burst_rounds", [])),
+        "witch_burst_left_rounds": int(state.get("witch_burst_left_rounds", 0) or 0),
+        "blizzard_data": {
+            "auto_select": bool((state.get("blizzard_data") or {}).get("auto_select", False)),
+            "option_list": [dict(x) for x in ((state.get("blizzard_data") or {}).get("option_list") or [])],
+        },
+        "normal_store_buy_cnt": int(state.get("normal_store_buy_cnt", 0) or 0),
+        "store_cur_buy_cnt": int(state.get("store_cur_buy_cnt", 0) or 0),
+        "store_ppa": dict(state.get("store_ppa", {})),
+        "store_extra_effect_pct": int(state.get("store_extra_effect_pct", 0) or 0),
+        "gasha_ppa": dict(state.get("gasha_ppa", {})),
+        "blizzard_gasha_learned_map": {
+            k: (
+                {**v, "visual_override": dict(v["visual_override"])}
+                if isinstance(v, dict) and isinstance(v.get("visual_override"), dict)
+                else (dict(v) if isinstance(v, dict) else v)
+            )
+            for k, v in (state.get("blizzard_gasha_learned_map") or {}).items()
+        },
+        "_gasha_blizzard_learned_diag": {
+            k: dict(v) if isinstance(v, dict) else v
+            for k, v in (state.get("_gasha_blizzard_learned_diag") or {}).items()
+        },
+        "_blizzard_gasha_ocr_pending": bool(state.get("_blizzard_gasha_ocr_pending", False)),
+        "minigame_ppa": dict(state.get("minigame_ppa", {})),
+        "item_restock_tbl": dict(state.get("item_restock_tbl", {})),
+        "store_added_items": [dict(x) for x in state.get("store_added_items", [])],
+        "work_base_salaries": {k: dict(v) for k, v in (state.get("work_base_salaries") or {}).items()},
+        "train_common_effects": list(state.get("train_common_effects", [])),
+        "has_lamp": bool(state.get("has_lamp", False)),
+        "lamp_card_id": state.get("lamp_card_id"),
+        "lamp_awake_level": int(state.get("lamp_awake_level", 0) or 0),
+        "lamp_break_level": int(state.get("lamp_break_level", 0) or 0),
+        "lamp_trammel": int(state.get("lamp_trammel", 0) or 0),
+        "lamp_fired_events": set(state.get("lamp_fired_events", set())),
+        "is_onsen_scene": bool(state.get("is_onsen_scene", False)),
+        "season_enhance_total_lv": state.get("season_enhance_total_lv"),
+        "season_enhance_total_lv_inferred": state.get("season_enhance_total_lv_inferred"),
+        "season_enhance_choices": dict(state.get("season_enhance_choices", {})),
+        "team_total_rank": state.get("team_total_rank"),
+        "teammate_ranks": list(state.get("teammate_ranks", [])),
         "ycjm_scene": state.get("ycjm_scene", ""),
         "is_beach_scene": bool(state.get("is_beach_scene", False)),
         "active_ui_views": set(state.get("active_ui_views", set())),
@@ -602,9 +1009,40 @@ def clone_state_snapshot(state: dict) -> dict:
 
 
 def update_state_from_token(state: dict, tok: str):
-    """从单个 EDU_MODEL 更新育成数据块中提取最新属性、成长率、设施训练次数、经理能量、金币、支援卡熟练度(trammel)、笔记词条、商店货架与周末建筑/扭蛋数据。"""
+    """从单个 EDU_MODEL 更新育成数据块中提取最新属性、成长率、设施训练次数、经理能量、金币、支援卡熟练度(trammel)、笔记词条、商店货架、周末建筑/扭蛋及雪原赛季状态。"""
     if not tok:
         return
+    if "更新后的通用效果数据" in tok:
+        update_common_effects_from_block(state, tok)
+        if "更新育成数据" not in tok and "chapter_cfg_id" not in tok and "edu_store_info" not in tok:
+            return
+
+    # 0. 顶层 2 空格缩进精确提取 chapter_cfg_id 与 season_id（严防嵌套 8 空格笔记子表中的 ch5 / season 1 污染）
+    erm = _RE_EXP_ROUND.search(tok) if "experience_round" in tok else None
+    is_multiline_tok = "\n" in tok
+    top_ch_val: Optional[int] = None
+    if "chapter_cfg_id" in tok:
+        ch_m = _RE_TOP_CHAPTER_CFG_ID.search(tok) if is_multiline_tok else _RE_INLINE_CHAPTER_CFG_ID.search(tok)
+        if ch_m:
+            top_ch_val = int(ch_m.group(1))
+            prev_ch_val = int(state.get("chapter_cfg_id", 5) or 5)
+            prev_er_chk = int(state.get("exp_round", 0) or 0)
+            new_er_chk = int(erm.group(1)) if erm else prev_er_chk
+            if top_ch_val != prev_ch_val or (new_er_chk <= 1 and prev_er_chk >= 5):
+                _reset_blizzard_run_fields(state, reset_chapter=False)
+                if "states" in tok:
+                    state["active_states"] = set()
+                    state["state_rounds"] = {}
+            state["chapter_cfg_id"] = top_ch_val
+            if top_ch_val in BLIZZARD_CHAPTER_IDS and 11004 not in (state.get("supactor_card_to_cfg") or {}).values() and not state.get("whistle_effects"):
+                if "11004" not in tok:
+                    state["whistle_awake_level"] = 0
+                    state["whistle_break_level"] = 0
+
+    if "season_id" in tok:
+        s_m = _RE_TOP_SEASON_ID.search(tok) if is_multiline_tok else _RE_INLINE_SEASON_ID.search(tok)
+        if s_m:
+            state["season_id"] = int(s_m.group(1))
 
     if "edu_manager" in tok:
         em = _RE_EDU_MANAGER.search(tok)
@@ -614,17 +1052,157 @@ def update_state_from_token(state: dict, tok: str):
             raw_max = int(em.group(3))
             state["mgr_max_explosive"] = 99 if raw_max >= 1000 else raw_max
 
+    states_touched = False
+    witch_state_touched = False
     if "operating_status" in tok:
+        states_touched = True
         active_states = state["active_states"]
         state_rounds = state.setdefault("state_rounds", {})
         for sid_m in _RE_ACTIVE_STATE.finditer(tok):
             op_st, r_num, sid = int(sid_m.group(1)), int(sid_m.group(2)), int(sid_m.group(3))
-            if r_num > 0 and op_st in (1, 3):
+            if r_num != 0 and op_st in (1, 3):
                 active_states.add(sid)
                 state_rounds[sid] = r_num
             else:
                 active_states.discard(sid)
                 state_rounds.pop(sid, None)
+            if sid == BLIZZARD_WITCH_BURST_STATE_ID:
+                witch_state_touched = True
+
+    # 开局快照 states 内常驻温度态（如 {round_num = -1, state_id = 9903400}）可能省略 operating_status，一并兼容解析
+    if "states" in tok and "state_id" in tok:
+        st_body = _extract_lua_table_body(tok, "states")
+        if st_body:
+            active_states = state["active_states"]
+            state_rounds = state.setdefault("state_rounds", {})
+            for st_item in _iter_lua_top_tables(st_body):
+                if "operating_status" in st_item:
+                    continue
+                nm = _RE_STATE_NO_OP.search(st_item)
+                if nm:
+                    states_touched = True
+                    r_num, sid = int(nm.group(1)), int(nm.group(2))
+                    if r_num != 0:
+                        active_states.add(sid)
+                        state_rounds[sid] = r_num
+                    else:
+                        active_states.discard(sid)
+                        state_rounds.pop(sid, None)
+                    if sid == BLIZZARD_WITCH_BURST_STATE_ID:
+                        witch_state_touched = True
+
+    if states_touched:
+        active_states = state["active_states"]
+        state_rounds = state.setdefault("state_rounds", {})
+        # 同步雪灯祭 9903300 与建筑等级状态 99102xx / 99103xx / 99104xx
+        if witch_state_touched:
+            if BLIZZARD_WITCH_BURST_STATE_ID in active_states:
+                state["witch_burst"] = True
+                state["witch_burst_left_rounds"] = int(state_rounds.get(BLIZZARD_WITCH_BURST_STATE_ID, 0) or 0)
+            else:
+                state["witch_burst"] = False
+                state["witch_burst_left_rounds"] = 0
+        for sid in active_states:
+            if 9910200 <= sid <= 9910499:
+                mk = BLIZZARD_STATE_PREFIX_TO_MAT.get(sid // 100)
+                lv = sid % 100
+                if mk is not None and lv > 0:
+                    _sync_building_level(state, mat_key=mk, level=lv)
+        state["temperature_tier"] = get_temperature_tier(state)
+
+    # 提取雪原温度数据 (temperature_data)
+    if "temperature_data" in tok:
+        td_body = _extract_lua_table_body(tok, "temperature_data")
+        if td_body is not None:
+            tm_t = _RE_TEMPERATURE.search(td_body)
+            if tm_t:
+                state["temperature"] = int(tm_t.group(1))
+            tm_c = _RE_CHANGE_TEMPERATURE.search(td_body)
+            if tm_c:
+                state["temperature_change"] = int(tm_c.group(1))
+            state["temperature_tier"] = get_temperature_tier(state)
+
+    # 提取雪原营地建筑数据 (building_data: building_level_tbl / max_building_level_tbl / building_consume_tbl / weekdays_activity_material_list)
+    if "building_data" in tok:
+        bd_body = _extract_lua_table_body(tok, "building_data")
+        if bd_body is not None:
+            bl_body = _extract_lua_table_body(bd_body, "building_level_tbl")
+            if bl_body:
+                for kv in _RE_KV_UINT.finditer(bl_body):
+                    _sync_building_level(state, build_id=int(kv.group(1)), level=int(kv.group(2)), allow_zero=True)
+            mbl_body = _extract_lua_table_body(bd_body, "max_building_level_tbl")
+            if mbl_body:
+                mbl = state.setdefault("building_max_levels", {})
+                for kv in _RE_KV_UINT.finditer(mbl_body):
+                    mbl[int(kv.group(1))] = int(kv.group(2))
+            bc_body = _extract_lua_table_body(bd_body, "building_consume_tbl")
+            if bc_body is not None:
+                bc_map: dict[int, int] = {}
+                for kv in _RE_KV_UINT.finditer(bc_body):
+                    bc_map[int(kv.group(1))] = int(kv.group(2))
+                state["building_consume_tbl"] = bc_map
+            wml_body = _extract_lua_table_body(bd_body, "weekdays_activity_material_list")
+            if wml_body is not None:
+                cleaned_wml = _RE_BRACKET_ASSIGN.sub(" ", wml_body)
+                state["weekdays_activity_material_list"] = [int(x) for x in _RE_UINT_TOKEN.findall(cleaned_wml)]
+
+    # 提取雪灯祭数据 (witch_data)
+    if "witch_data" in tok:
+        wd_body = _extract_lua_table_body(tok, "witch_data")
+        if wd_body is not None:
+            ib_m = _RE_IS_BURST.search(wd_body)
+            if ib_m:
+                is_b = ib_m.group(1) == "true"
+                state["witch_burst"] = is_b
+                if not is_b and BLIZZARD_WITCH_BURST_STATE_ID not in state["active_states"]:
+                    state["witch_burst_left_rounds"] = 0
+            br_body = _extract_lua_table_body(wd_body, "burst_round_tbl")
+            if br_body is not None and "..." not in br_body:
+                cleaned_br = _RE_BRACKET_ASSIGN.sub(" ", br_body)
+                state["witch_burst_rounds"] = [int(x) for x in _RE_UINT_TOKEN.findall(cleaned_br)]
+
+    # 提取暴风雪事件数据 (blizzard_data: auto_select / option_list)
+    if "blizzard_data" in tok:
+        bz_body = _extract_lua_table_body(tok, "blizzard_data")
+        if bz_body is not None:
+            bz_state = state.setdefault("blizzard_data", {"auto_select": False, "option_list": []})
+            as_m = _RE_AUTO_SELECT.search(bz_body)
+            if as_m:
+                bz_state["auto_select"] = as_m.group(1) == "true"
+            ol_body = _extract_lua_table_body(bz_body, "option_list")
+            if ol_body is not None:
+                opts: list[dict[str, int]] = []
+                for opt_raw in _iter_lua_top_tables(ol_body):
+                    im = _RE_TB_SELECT_IDX.search(opt_raw)
+                    sm = _RE_BLIZZ_SUC_RATE.search(opt_raw)
+                    gm = _RE_BLIZZ_GREAT_RATE.search(opt_raw)
+                    if im or sm or gm:
+                        opts.append({
+                            "index": int(im.group(1)) if im else 0,
+                            "suc_rate": int(sm.group(1)) if sm else 0,
+                            "great_rate": int(gm.group(1)) if gm else 0,
+                        })
+                bz_state["option_list"] = opts
+
+    # 提取雪原普通商店累计购买计数 (normal_store_buy_cnt: 4->5 送 0 元 31222)
+    if "normal_store_buy_cnt" in tok:
+        ns_m = _RE_NORMAL_STORE_BUY_CNT.search(tok)
+        if ns_m:
+            state["normal_store_buy_cnt"] = int(ns_m.group(1))
+
+    # 提取买 5 赠送商品增量包 (add_store_item_list)
+    if "add_store_item_list" in tok:
+        asi_body = _extract_lua_table_body(tok, "add_store_item_list")
+        if asi_body is not None:
+            added_items = _parse_store_items_data(asi_body)
+            state["store_added_items"] = added_items
+            if added_items:
+                cur_items = state.setdefault("store_items", [])
+                existing_keys = {(int(x.get("id", 0) or 0), int(x.get("price", 0) or 0)) for x in cur_items}
+                for ai in added_items:
+                    if int(ai.get("num", 0) or 0) > 0 and (ai["id"], ai["price"]) not in existing_keys:
+                        cur_items.append(ai)
+                        existing_keys.add((ai["id"], ai["price"]))
 
     # 提取角色心愿攒钱挑战任务 (龙宫寺心叶 task_cfg_id: 113=200金, 114=350金, 115=500金, 116=650金；固定于 R31 第5周周三验收)
     if "task_list" in tok:
@@ -648,7 +1226,6 @@ def update_state_from_token(state: dict, tok: str):
                         state["active_gold_task"] = None
 
     # 提取 6 项训练当前设施等级 (focus_levels)、级内次数 (train_counts) 与升下一级步长 (train_up_need_counts)
-    erm = _RE_EXP_ROUND.search(tok) if "experience_round" in tok else None
     flm = _RE_FOCUS_LEVELS.search(tok) if "focus_levels" in tok else None
     if flm:
         _er_fl = int(erm.group(1)) if erm else infer_exp_round(state)
@@ -694,10 +1271,17 @@ def update_state_from_token(state: dict, tok: str):
     if "supactor_dict" in tok or "supactor_borrow_info" in tok or "supactor_data" in tok:
         full_awk_matches = list(_RE_SUP_FULL_AWK.finditer(tok)) if "awake_level" in tok else []
         # 若单块内含完整开局/恢复器材列表 (>=3 张完整配置)，先清旧映射防止上一局残留器材混入体检
-        if len(full_awk_matches) >= 3:
+        is_full_supactor_snapshot = len(full_awk_matches) >= 3
+        if is_full_supactor_snapshot:
             state["supactor_card_to_cfg"] = {}
+            state["has_lamp"] = False
+            state["lamp_card_id"] = None
+            state["lamp_awake_level"] = 0
+            state["lamp_break_level"] = 0
+            state["lamp_trammel"] = 0
         c2c = state["supactor_card_to_cfg"]
         s_tram = state["supactor_trammel"]
+        found_11004 = False
         for awk_m in full_awk_matches:
             awk_lv, brk_lv, cid, cfg_id = (
                 int(awk_m.group(1)),
@@ -707,15 +1291,33 @@ def update_state_from_token(state: dict, tok: str):
             )
             c2c[cid] = cfg_id
             if cfg_id == 11004:
+                found_11004 = True
                 state["whistle_awake_level"] = awk_lv
                 state["whistle_break_level"] = brk_lv
                 s_tram.setdefault(11004, 0)
+            elif cfg_id == BLIZZARD_LAMP_CFG_ID:
+                state["has_lamp"] = True
+                state["lamp_card_id"] = cid
+                state["lamp_awake_level"] = awk_lv
+                state["lamp_break_level"] = brk_lv
+                s_tram.setdefault(BLIZZARD_LAMP_CFG_ID, 0)
         if "cfg_id" in tok:
             for cm_cfg in _RE_SUP_CARD_CFG.finditer(tok):
                 cid, cfg_id = int(cm_cfg.group(1)), int(cm_cfg.group(2))
                 c2c[cid] = cfg_id
                 if cfg_id == 11004:
+                    found_11004 = True
                     s_tram.setdefault(11004, 0)
+                elif cfg_id == BLIZZARD_LAMP_CFG_ID:
+                    state["has_lamp"] = True
+                    state["lamp_card_id"] = cid
+                    s_tram.setdefault(BLIZZARD_LAMP_CFG_ID, 0)
+        # 仅在明确检出完整 supactor_dict 无 11004，或明确处于雪原剧本 (ch6/ch7) 且无 11004 时将口哨星级归 0，严保老剧本 ch5 单测零漂移
+        if (is_full_supactor_snapshot and not found_11004 and 11004 not in c2c.values()) or (
+            is_blizzard_chapter(state) and not found_11004 and 11004 not in c2c.values() and not state.get("whistle_effects")
+        ):
+            state["whistle_awake_level"] = 0
+            state["whistle_break_level"] = 0
         if "trammel" in tok:
             sc_tram = state["supactor_card_trammel"]
             for sm_c in _RE_SUP_TRAMMEL.finditer(tok):
@@ -723,28 +1325,62 @@ def update_state_from_token(state: dict, tok: str):
                 sc_tram[card_id] = tram
                 cfg_id = c2c.get(card_id, card_id)
                 s_tram[cfg_id] = tram
+                if cfg_id == BLIZZARD_LAMP_CFG_ID or (
+                    state.get("lamp_card_id") is not None and card_id == int(state["lamp_card_id"])
+                ):
+                    state["has_lamp"] = True
+                    state["lamp_card_id"] = card_id
+                    state["lamp_trammel"] = tram
+                    s_tram[BLIZZARD_LAMP_CFG_ID] = tram
 
-    # 从 edu_common_effect_info 中反推哨子(11004)的 card_id、觉醒星级(10109..10111)与满破三倍经验词条(11004154)
-    if "edu_common_effect_info" in tok and ("11004" in tok or "10109" in tok or "10110" in tok or "10111" in tok):
-        for ef_m in _RE_WHISTLE_EFFECT.finditer(tok):
-            ef_id, src_cid = int(ef_m.group(1)), int(ef_m.group(2))
-            state["supactor_card_to_cfg"][src_cid] = 11004
-            state.setdefault("whistle_effects", set()).add(ef_id)
-            if src_cid in state["supactor_card_trammel"]:
-                state["supactor_trammel"][11004] = max(
-                    state["supactor_trammel"].get(11004, 0),
-                    state["supactor_card_trammel"][src_cid],
-                )
-            else:
-                state["supactor_trammel"].setdefault(11004, 0)
-            if ef_id == 10111:
-                state["whistle_awake_level"] = 3
-            elif ef_id == 10110:
-                state["whistle_awake_level"] = max(state.get("whistle_awake_level", 0), 2)
-            elif ef_id == 10109:
-                state["whistle_awake_level"] = max(state.get("whistle_awake_level", 0), 1)
-            elif ef_id == 11004154:
-                state["whistle_break_level"] = 4
+    # 从 edu_common_effect_info 中反推哨子(11004)与薪火之灯(11010)的 card_id 与词条
+    if "edu_common_effect_info" in tok:
+        if "11004" in tok or "10109" in tok or "10110" in tok or "10111" in tok:
+            for ef_m in _RE_WHISTLE_EFFECT.finditer(tok):
+                ef_id, src_cid = int(ef_m.group(1)), int(ef_m.group(2))
+                state["supactor_card_to_cfg"][src_cid] = 11004
+                state.setdefault("whistle_effects", set()).add(ef_id)
+                if src_cid in state["supactor_card_trammel"]:
+                    state["supactor_trammel"][11004] = max(
+                        state["supactor_trammel"].get(11004, 0),
+                        state["supactor_card_trammel"][src_cid],
+                    )
+                else:
+                    state["supactor_trammel"].setdefault(11004, 0)
+                if ef_id == 10111:
+                    state["whistle_awake_level"] = 3
+                elif ef_id == 10110:
+                    state["whistle_awake_level"] = max(state.get("whistle_awake_level", 0), 2)
+                elif ef_id == 10109:
+                    state["whistle_awake_level"] = max(state.get("whistle_awake_level", 0), 1)
+                elif ef_id == 11004154:
+                    state["whistle_break_level"] = 4
+        if "11010" in tok:
+            for lm_m in _RE_LAMP_EFFECT.finditer(tok):
+                src_cid = int(lm_m.group(2))
+                state["supactor_card_to_cfg"][src_cid] = BLIZZARD_LAMP_CFG_ID
+                state["has_lamp"] = True
+                state["lamp_card_id"] = src_cid
+                if src_cid in state["supactor_card_trammel"]:
+                    lt = max(state.get("lamp_trammel", 0), state["supactor_card_trammel"][src_cid])
+                    state["lamp_trammel"] = lt
+                    state["supactor_trammel"][BLIZZARD_LAMP_CFG_ID] = lt
+                else:
+                    state["supactor_trammel"].setdefault(BLIZZARD_LAMP_CFG_ID, 0)
+        # 雪原局外强化节点下界反推（source_type = 4 的 9957xxx/9958xxx/9959xxx 效果）：
+        # 仅在面板回包尚未下发真实 season_enhance_total_lv 时作为保守下界回退，一旦下发真实值则以真实值为准。
+        if "source_type = 4" in tok and ("9957" in tok or "9958" in tok or "9959" in tok):
+            s4_set = state.setdefault("_blizzard_enhance_s4_eids", set())
+            found_s4 = False
+            for s4_m in _RE_BLIZZARD_ENHANCE_S4.finditer(tok):
+                s4_set.add(int(s4_m.group(1)))
+                found_s4 = True
+            if found_s4:
+                cur_inf = int(state.get("season_enhance_total_lv_inferred") or 0)
+                if 9957004 in s4_set or len(s4_set) >= 6:
+                    cur_inf = max(cur_inf, 40)
+                if cur_inf > 0:
+                    state["season_enhance_total_lv_inferred"] = cur_inf
 
     if "company_supactor_tbl" in tok:
         c2c = state["supactor_card_to_cfg"]
@@ -765,6 +1401,10 @@ def update_state_from_token(state: dict, tok: str):
                         sc_tram[cid_r] = 70
                     if cfg_id_r in s_tram and s_tram[cfg_id_r] < 70:
                         s_tram[cfg_id_r] = 70
+                if cfg_id_r == BLIZZARD_LAMP_CFG_ID or (
+                    state.get("lamp_card_id") is not None and cid_r == int(state["lamp_card_id"])
+                ):
+                    state["lamp_trammel"] = max(int(state.get("lamp_trammel", 0) or 0), int(s_tram.get(BLIZZARD_LAMP_CFG_ID, 0) or 0))
 
     # 提取开局携带的 3 本笔记属性与上限词条总和 (用于精确计算 ID:82『直接计算一次笔记』彩蛋的本局真值)
     if "edu_note_list" in tok and "entry_type" in tok:
@@ -801,9 +1441,28 @@ def update_state_from_token(state: dict, tok: str):
                         for kv in _RE_KV_UINT.finditer(t_m.group(1)):
                             tmap[int(kv.group(1))] = int(kv.group(2))
 
+    # 提取 edu_team_info 顶层全队战力 rank（= 主角 rank + 4 名队友 rank 精确之和）与 4 名队友各自 rank，
+    # 严格防折叠包 edu_team_info = {...} / team_mate_map = {...} 或局部增量包闪零覆盖！
+    if "edu_team_info" in tok and "edu_team_info = {...}" not in tok:
+        ti_m = _RE_EDU_TEAM_INFO_START.search(tok)
+        if ti_m:
+            ti_start = ti_m.end()
+            ti_end = tok.find("\n  }", ti_start)
+            ti_blk = tok[ti_start:ti_end] if ti_end != -1 else tok[ti_start:]
+            if "team_mate_map" in ti_blk:
+                ti_head = ti_blk.split("team_mate_map", 1)[0]
+            else:
+                ti_head = ti_blk
+            if "{...}" not in ti_head:
+                tr_m = _RE_RANK.search(ti_head)
+                if tr_m:
+                    tr_val = int(tr_m.group(1))
+                    if tr_val > 0:
+                        state["team_total_rank"] = tr_val
+
     # 提取 4 名陪练队友的角色 ID 与各自天赋/心结等级 (team_mate_map)
     has_team_mate_map = "team_mate_map" in tok
-    if has_team_mate_map and "team_mate_map = {}" not in tok:
+    if has_team_mate_map and "team_mate_map = {}" not in tok and "team_mate_map = {...}" not in tok:
         tm_s = _RE_TEAM_MATE_START.search(tok)
         if tm_s:
             tm_end = tok.find("\n    }", tm_s.end())
@@ -819,6 +1478,19 @@ def update_state_from_token(state: dict, tok: str):
                         tmap[int(kv.group(1))] = int(kv.group(2))
                 if found_tm_ids:
                     state["teammate_char_ids"] = found_tm_ids
+                # 仅在完整 4 人包中增量更新队友 rank 列表（跳过含折叠符或人数不全的局部包）
+                if "{...}" not in tm_blk and "rank" in tm_blk:
+                    tm_ranks: list[int] = []
+                    for chunk in _RE_TEAM_MATE_ENTRY_SPLIT.split(tm_blk):
+                        if "cfg_id" not in chunk or "rank" not in chunk:
+                            continue
+                        rm_c = _RE_RANK.search(chunk)
+                        if rm_c:
+                            rv = int(rm_c.group(1))
+                            if rv > 0:
+                                tm_ranks.append(rv)
+                    if len(tm_ranks) == 4:
+                        state["teammate_ranks"] = tm_ranks
 
     # 实机 team_mate_map.talent_tbl 不下发 5 位心结 ID，改从开局 EDU_MODEL 效果表 (同项含 source_id = 1013) 精准识别百目鬼 1星/2星心结：
     # - 1星心结(10131): effect_cfg_id = 1013001 / 1013011
@@ -934,8 +1606,13 @@ def update_state_from_token(state: dict, tok: str):
             state["_tb_effect_is_finish"] = None
             state["_tb_switch_seen_after_buy"] = False
             state["weekday_outing"] = False
+            if "blizzard_data" not in tok:
+                state["blizzard_data"] = {"auto_select": False, "option_list": []}
+            if "train_data" not in tok:
+                state["train_common_effects"] = []
             state["fired_70"] = False
             state["fired_71"] = False
+            state["lamp_fired_events"] = set()
             state["minigame_play_cnt"] = 0
             state["store_spent_gold"] = 0
             state["_store_gold_credit"] = 0
@@ -966,6 +1643,10 @@ def update_state_from_token(state: dict, tok: str):
             state["_tb_effect_is_finish"] = None
             state["_tb_switch_seen_after_buy"] = False
             state["weekday_outing"] = False
+            if "blizzard_data" not in tok:
+                state["blizzard_data"] = {"auto_select": False, "option_list": []}
+            if "train_data" not in tok:
+                state["train_common_effects"] = []
         if exp_r_new >= 49:
             # 毕业决赛日 (R49)：强制清除末周周六(R48，含百目鬼周六加训)残留的周末出行状态
             state["weekend_day"] = 0
@@ -973,6 +1654,7 @@ def update_state_from_token(state: dict, tok: str):
             state["weekend_train_cmds"] = []
             state["weekend_map_open"] = False
             state["travel_sub_scene"] = ""
+            state["_blz_wk_map_bgm_pending"] = False
             if state.get("round_type") == 2:
                 state["round_type"] = 0
         elif state.get("round_type") == 2 and exp_r_new > 0 and (exp_r_new % 7 in (0, 6)):
@@ -1000,7 +1682,10 @@ def update_state_from_token(state: dict, tok: str):
             p_ids = [int(x) for x in _RE_CFG_ID.findall(ptb_body)]
             prev_pcnt = int(state.get("gasha_pending_cnt", 0) or 0)
             state["gasha_pending_cnt"] = len(p_ids)
-            if any(pid in (82, 1082, 11082) for pid in p_ids):
+            if any(
+                pid in (82, 1082, 11082) or (is_blizzard_chapter(state) and pid == 30052)
+                for pid in p_ids
+            ):
                 state["note_egg_bought"] = True
                 state["note_egg_seen"] = True
             if len(p_ids) == 0:
@@ -1035,20 +1720,37 @@ def update_state_from_token(state: dict, tok: str):
     ):
         state["minigame_play_cnt"] = int(state.get("minigame_play_cnt", 0) or 0) + 1
 
-    # 提取当前持有金币 (currency_list 中 key = 1)
-    # 严禁仅凭 state["store_open"] (其来自 edu_store_open_status=true 表示商店解锁而非弹窗打开) 误将抽扭蛋/小游戏扣金记为商店消费！
+    # 提取当前持有金币 (key=1) 与雪原建筑材料 (key=21 营舍 / 22 餐车 / 23 球场)
+    # 严禁仅凭 state["store_open"] 误将抽扭蛋/小游戏扣金记为商店消费；
+    # 严禁因 sc_refresh_education 空刷新包或 cs_buy_edu_item 仅含 key=1 局部包而将未出现的 21/22/23 建筑材料覆盖闪零！
     prev_gold_tok = int(state.get("gold", 0) or 0)
     gold_spent_in_tok = 0
     if "currency_list" in tok:
-        cm = _RE_CURRENCY.search(tok)
-        if cm:
-            new_gold_tok = int(cm.group(1))
+        cl_body = _extract_lua_table_body(tok, "currency_list")
+        parsed_curr: dict[int, int] = {}
+        if cl_body is not None:
+            for km in _RE_KV_UINT.finditer(cl_body):
+                parsed_curr[int(km.group(1))] = int(km.group(2))
+        else:
+            cm = _RE_CURRENCY.search(tok)
+            if cm:
+                parsed_curr[1] = int(cm.group(1))
+        if 1 in parsed_curr:
+            new_gold_tok = parsed_curr[1]
             state["gold"] = new_gold_tok
-            store_view_open = _ui_views_has(state.get("active_ui_views") or set(), "edu_store_view")
+            store_view_open = _ui_views_has(
+                state.get("active_ui_views") or set(),
+                "edu_store_view",
+                "edu_chapter_blizzard_store_view",
+            )
             if new_gold_tok < prev_gold_tok and (store_view_open or "cs_buy_edu_item" in tok):
                 gold_spent_in_tok = prev_gold_tok - new_gold_tok
                 state["store_spent_gold"] = int(state.get("store_spent_gold", 0) or 0) + gold_spent_in_tok
                 state["_store_gold_credit"] = int(state.get("_store_gold_credit", 0) or 0) + gold_spent_in_tok
+        mats = state.setdefault("building_materials", {21: 0, 22: 0, 23: 0})
+        for mk in (21, 22, 23):
+            if mk in parsed_curr:
+                mats[mk] = parsed_curr[mk]
 
     if "rest_status" in tok:
         rsm = _RE_REST_STATUS.search(tok)
@@ -1095,6 +1797,10 @@ def update_state_from_token(state: dict, tok: str):
                     state["_tb_select_req_choose"] = None
                     state["_tb_switch_seen_after_buy"] = False
                     state["weekday_outing"] = False
+                    if prev_rt_val == 2:
+                        state["weekend_map_open"] = False
+                        state["travel_sub_scene"] = ""
+                        state["_blz_wk_map_bgm_pending"] = False
             elif rt_val == 2:
                 prev_wk_day = int(state.get("weekend_day", 0) or 0)
                 exp_r_cur = int(state.get("exp_round", 0) or 0)
@@ -1108,60 +1814,87 @@ def update_state_from_token(state: dict, tok: str):
                     state["weekend_train"] = False
                     state["weekend_train_cmds"] = []
 
-    # 提取商店货架商品 (edu_store_info，括号平衡顺序无关解析，兼容白神 0 金免费商品 edu_item_price = {})
+    # 提取商店货架商品、岚山补货记录、商店 PPA 与开启状态 (edu_store_info，括号平衡顺序无关解析，兼容白神 0 金免费商品 edu_item_price = {})
     inv_spent_in_tok = 0
-    if "edu_store_info" in tok and "items_data" in tok:
+    if "edu_store_info" in tok:
         store_scope = _extract_lua_table_body(tok, "edu_store_info") or tok
         op_m = _RE_STORE_OPEN.search(store_scope)
         if op_m:
             state["store_open"] = op_m.group(1) == "true"
             if not state["store_open"]:
                 state["_store_gold_credit"] = 0
-        items_body = _extract_lua_table_body(store_scope, "items_data")
-        if items_body is None:
-            items_m = _RE_STORE_ITEMS_1.search(store_scope)
-            if not items_m:
-                items_m = _RE_STORE_ITEMS_2.search(store_scope)
-            items_body = items_m.group(1) if items_m else None
-        if items_body is not None:
-            prev_items = state.get("store_items") or []
-            store_items = _parse_store_items_data(items_body)
-            if not store_items and "edu_item_id" in items_body:
-                for im_item in _RE_STORE_ITEM.finditer(items_body):
-                    iid, inum, iprice = int(im_item.group(1)), int(im_item.group(2)), int(im_item.group(3))
-                    store_items.append({"id": iid, "num": inum, "price": iprice})
-            if prev_items and store_items:
-                prev_ids = {int(x.get("id", 0) or 0) for x in prev_items}
-                new_ids = {int(x.get("id", 0) or 0) for x in store_items}
-                prev_map: dict[tuple[int, int], int] = {}
-                for x in prev_items:
-                    k_it = (int(x.get("id", 0) or 0), int(x.get("price", 0) or 0))
-                    prev_map[k_it] = prev_map.get(k_it, 0) + int(x.get("num", 0) or 0)
-                new_map: dict[tuple[int, int], int] = {}
-                for x in store_items:
-                    k_it = (int(x.get("id", 0) or 0), int(x.get("price", 0) or 0))
-                    new_map[k_it] = new_map.get(k_it, 0) + int(x.get("num", 0) or 0)
-                # 严格同店减库判定：无新商品上架 (new_ids <= prev_ids) 且无任何商品库存增加/新价位，防止跨周刷店将下架货误算为购买
-                is_same_store_buy = bool(
-                    new_ids <= prev_ids
-                    and all(new_cnt <= prev_map.get(k, 0) for k, new_cnt in new_map.items())
-                )
-                if is_same_store_buy:
-                    for (k_iid, k_price), old_cnt in prev_map.items():
-                        if k_price > 0:
-                            new_cnt = new_map.get((k_iid, k_price), 0)
-                            if old_cnt > new_cnt:
-                                inv_spent_in_tok += (old_cnt - new_cnt) * k_price
-                    if inv_spent_in_tok > 0:
-                        credit = int(state.get("_store_gold_credit", 0) or 0)
-                        used_credit = min(inv_spent_in_tok, credit)
-                        state["_store_gold_credit"] = credit - used_credit
-                        extra_inv_spent = inv_spent_in_tok - used_credit
-                        if extra_inv_spent > 0:
-                            state["store_spent_gold"] = int(state.get("store_spent_gold", 0) or 0) + extra_inv_spent
-                else:
-                    state["_store_gold_credit"] = 0
-            state["store_items"] = store_items
+        cb_m = _RE_STORE_CUR_BUY_CNT.search(store_scope)
+        if cb_m:
+            state["store_cur_buy_cnt"] = int(cb_m.group(1))
+        if "item_restock_tbl" in store_scope:
+            ir_body = _extract_lua_table_body(store_scope, "item_restock_tbl")
+            if ir_body is not None:
+                ir_map: dict[int, int] = {}
+                for km in _RE_KV_UINT.finditer(ir_body):
+                    ir_map[int(km.group(1))] = int(km.group(2))
+                state["item_restock_tbl"] = ir_map
+        if "property_percent_add" in store_scope:
+            sppa_body = _extract_lua_table_body(store_scope, "property_percent_add")
+            if sppa_body is not None:
+                sppa_map: dict[int, int] = {}
+                for km in _RE_KV_SIGNED.finditer(sppa_body):
+                    sppa_map[int(km.group(1))] = int(km.group(2))
+                state["store_ppa"] = sppa_map
+        if "items_data" in store_scope:
+            items_body = _extract_lua_table_body(store_scope, "items_data")
+            if items_body is None:
+                items_m = _RE_STORE_ITEMS_1.search(store_scope)
+                if not items_m:
+                    items_m = _RE_STORE_ITEMS_2.search(store_scope)
+                items_body = items_m.group(1) if items_m else None
+            if items_body is not None:
+                prev_items = state.get("store_items") or []
+                store_items = _parse_store_items_data(items_body)
+                if not store_items and "edu_item_id" in items_body:
+                    for im_item in _RE_STORE_ITEM.finditer(items_body):
+                        iid, inum, iprice = int(im_item.group(1)), int(im_item.group(2)), int(im_item.group(3))
+                        store_items.append({
+                            "id": iid,
+                            "num": inum,
+                            "price": iprice,
+                            "orig_price": None,
+                            "frozen": False,
+                            "restock_effect_pct": 0,
+                            "currency_tbl": {},
+                        })
+                if prev_items and store_items:
+                    prev_ids = {int(x.get("id", 0) or 0) for x in prev_items}
+                    new_ids = {int(x.get("id", 0) or 0) for x in store_items}
+                    prev_map: dict[tuple[int, int], int] = {}
+                    for x in prev_items:
+                        k_it = (int(x.get("id", 0) or 0), int(x.get("price", 0) or 0))
+                        prev_map[k_it] = prev_map.get(k_it, 0) + int(x.get("num", 0) or 0)
+                    new_map: dict[tuple[int, int], int] = {}
+                    for x in store_items:
+                        k_it = (int(x.get("id", 0) or 0), int(x.get("price", 0) or 0))
+                        new_map[k_it] = new_map.get(k_it, 0) + int(x.get("num", 0) or 0)
+                    # 严格同店减库判定：无新商品上架 (new_ids <= prev_ids) 且无任何商品库存增加/新价位，防止跨周刷店将下架货误算为购买
+                    is_same_store_buy = bool(
+                        new_ids <= prev_ids
+                        and all(new_cnt <= prev_map.get(k, 0) for k, new_cnt in new_map.items())
+                    )
+                    if is_same_store_buy:
+                        for (k_iid, k_price), old_cnt in prev_map.items():
+                            if k_price > 0:
+                                new_cnt = new_map.get((k_iid, k_price), 0)
+                                if old_cnt > new_cnt:
+                                    inv_spent_in_tok += (old_cnt - new_cnt) * k_price
+                        if inv_spent_in_tok > 0:
+                            credit = int(state.get("_store_gold_credit", 0) or 0)
+                            used_credit = min(inv_spent_in_tok, credit)
+                            state["_store_gold_credit"] = credit - used_credit
+                            extra_inv_spent = inv_spent_in_tok - used_credit
+                            if extra_inv_spent > 0:
+                                state["store_spent_gold"] = int(state.get("store_spent_gold", 0) or 0) + extra_inv_spent
+                    else:
+                        state["_store_gold_credit"] = 0
+                state["store_items"] = store_items
+                state["store_added_items"] = []
 
     # 兼容单测直接喂入 cs_buy_edu_item 请求（无 currency_list 与 items_data 变动时按货架单价兜底累加）
     if "cs_buy_edu_item" in tok and gold_spent_in_tok == 0 and inv_spent_in_tok == 0:
@@ -1179,38 +1912,63 @@ def update_state_from_token(state: dict, tok: str):
         if unit_p > 0:
             state["store_spent_gold"] = int(state.get("store_spent_gold", 0) or 0) + unit_p * buy_n
 
-    # 提取周末队友驻留分布 (weekend_teammate_activity)
+    # 提取周末队友驻留分布 (weekend_teammate_activity，括号平衡兼容不同字段顺位；雪原过滤老东部幽灵选项 6/13/14/19/20)
     if "weekend_teammate_activity" in tok:
         if "weekend_teammate_activity = {}" in tok:
             state["weekend_teammates"] = {}
         else:
-            wt_m = _RE_WK_TEAMMATE_ACT.search(tok)
-            if wt_m:
+            wt_body = _extract_lua_table_body(tok, "weekend_teammate_activity")
+            if wt_body is None:
+                wt_m = _RE_WK_TEAMMATE_ACT.search(tok)
+                wt_body = wt_m.group(1) if wt_m else None
+            if wt_body is not None:
                 w_mates = {}
-                for blk in _RE_WK_TEAMMATE_BLK.finditer(wt_m.group(1)):
-                    sel_id = int(blk.group(1))
-                    cnt = len(_RE_TEAMMATE_CFG_ID.findall(blk.group(2)))
+                for item_raw in _iter_lua_top_tables(wt_body):
+                    sm = _RE_SEL_CFG_ID.search(item_raw)
+                    if not sm:
+                        continue
+                    sel_id = int(sm.group(1))
+                    tdl = _extract_lua_table_body(item_raw, "teammate_data_list") or item_raw
+                    cnt = len(_RE_TEAMMATE_CFG_ID.findall(tdl))
                     if cnt > 0:
                         w_mates[sel_id] = cnt
+                if not w_mates:
+                    for blk in _RE_WK_TEAMMATE_BLK.finditer(wt_body):
+                        sel_id = int(blk.group(1))
+                        cnt = len(_RE_TEAMMATE_CFG_ID.findall(blk.group(2)))
+                        if cnt > 0:
+                            w_mates[sel_id] = cnt
+                if is_blizzard_chapter(state):
+                    w_mates = {k: v for k, v in w_mates.items() if k in BLIZZARD_WEEKEND_SELECTION_IDS}
                 state["weekend_teammates"] = w_mates
 
-    # 提取周末建筑分支详情 (building_selection_list) 与周末单次特殊活动 (edu_activity_data)
+    # 提取周末建筑分支详情 (building_selection_list，括号平衡解析，兼容雪原 101..106 与实时 work_data 打工底薪)
     if "building_selection_list" in tok and "building_selection_list = {}" not in tok:
         if "team_building_list" not in tok:
             state["gashapon_list"] = []
         if "edu_mini_games_state_data" not in tok:
             state["minigame_list"] = []
-        bs_m = _RE_BLDG_SEL_LIST.search(tok)
-        if bs_m:
+        bs_body = _extract_lua_table_body(tok, "building_selection_list")
+        if bs_body is None:
+            bs_m = _RE_BLDG_SEL_LIST.search(tok)
+            bs_body = bs_m.group(1) if bs_m else None
+        if bs_body is not None:
             sels = {}
-            for sm_blk in _RE_BLDG_SEL_ITEM.finditer(bs_m.group(1)):
-                ps_cost = int(sm_blk.group(1))
-                sel_id = int(sm_blk.group(2))
-                status = int(sm_blk.group(3))
-                w_raw = sm_blk.group(4) or ""
+            work_salaries = state.setdefault("work_base_salaries", {})
+            for item_raw in _iter_lua_top_tables(bs_body):
+                sid_m = _RE_SEL_ID.search(item_raw)
+                st_m = _RE_SEL_STATUS.search(item_raw)
+                if not sid_m or not st_m:
+                    continue
+                sel_id = int(sid_m.group(1))
+                status = int(st_m.group(1))
+                ps_m = _RE_SEL_CONSUME_PS.search(item_raw)
+                ps_cost = int(ps_m.group(1)) if ps_m else 0
+                w_raw = _extract_lua_table_body(item_raw, "work_data") or ""
                 base_gold = 0
                 tips_gold = 0
                 w_lvl = 1
+                w_cnt = 0
                 if "all_work_currency" in w_raw:
                     bm_g = _RE_WORK_CURRENCY.search(w_raw)
                     if bm_g:
@@ -1223,6 +1981,10 @@ def update_state_from_token(state: dict, tok: str):
                     lm_g = _RE_WORK_LEVEL.search(w_raw)
                     if lm_g:
                         w_lvl = int(lm_g.group(1))
+                if "work_cnt" in w_raw:
+                    cm_w = _RE_WORK_CNT.search(w_raw)
+                    if cm_w:
+                        w_cnt = int(cm_w.group(1))
                 # status=1 为常规可用，status=2(8折特价)/3(特级机台或散心双倍)/4(打工急招2倍) 均为周末单次特殊活动激活态！
                 if status > 0:
                     sels[sel_id] = {
@@ -1234,10 +1996,20 @@ def update_state_from_token(state: dict, tok: str):
                         "tips_gold": tips_gold,
                         "total_gold": base_gold + tips_gold,
                         "work_level": w_lvl,
+                        "work_cnt": w_cnt,
                     }
+                    if base_gold > 0:
+                        work_salaries[sel_id] = {
+                            "base_gold": base_gold,
+                            "tips_gold": tips_gold,
+                            "total_gold": base_gold + tips_gold,
+                            "work_level": w_lvl,
+                            "work_cnt": w_cnt,
+                            "ps_cost": ps_cost,
+                        }
             state["weekend_selections"] = sels
             if int(state.get("round_type", 1) or 1) == 1 and any(
-                int(k) in (1, 2, 3, 5, 6, 13, 14, 17, 19, 20) for k in sels
+                int(k) in (1, 2, 3, 5, 6, 13, 14, 17, 19, 20, 102, 103, 104, 105, 106) for k in sels
             ):
                 state["weekday_outing"] = True
 
@@ -1247,15 +2019,27 @@ def update_state_from_token(state: dict, tok: str):
             state["weekday_outing"] = wa_m.group(1) == "true"
 
     if "edu_activity_data" in tok:
-        ead_m = _RE_EDU_ACT_DATA.search(tok)
-        if ead_m:
-            if ead_m.group(1) and ead_m.group(2):
+        ead_body = _extract_lua_table_body(tok, "edu_activity_data")
+        if ead_body is not None:
+            sm_ead = _RE_SEL_CFG_ID.search(ead_body)
+            am_ead = _RE_SPECIAL_ACT_ID.search(ead_body)
+            if sm_ead and am_ead:
                 state["weekend_special"] = {
-                    "sel_id": int(ead_m.group(1)),
-                    "act_id": int(ead_m.group(2)),
+                    "sel_id": int(sm_ead.group(1)),
+                    "act_id": int(am_ead.group(1)),
                 }
             else:
                 state["weekend_special"] = {}
+        else:
+            ead_m = _RE_EDU_ACT_DATA.search(tok)
+            if ead_m:
+                if ead_m.group(1) and ead_m.group(2):
+                    state["weekend_special"] = {
+                        "sel_id": int(ead_m.group(1)),
+                        "act_id": int(ead_m.group(2)),
+                    }
+                else:
+                    state["weekend_special"] = {}
 
     # 提取 6号建筑·扭蛋机三选一池、实时档位刷新权重与连抽状态 (edu_team_building_data，括号平衡解析，防与商店权重混淆并兼容连抽局部刷新包)
     if "edu_team_building_data" in tok or "team_building_list" in tok:
@@ -1265,6 +2049,14 @@ def update_state_from_token(state: dict, tok: str):
             tb_pos = tok.find("team_building_list")
             tb_scope = tok[tb_pos:] if tb_pos >= 0 else tok
         if tb_scope:
+            if "property_percent_add" in tb_scope:
+                gppa_body = _extract_lua_table_body(tb_scope, "property_percent_add")
+                if gppa_body is not None:
+                    gppa_map: dict[int, int] = {}
+                    for km in _RE_KV_SIGNED.finditer(gppa_body):
+                        gppa_map[int(km.group(1))] = int(km.group(2))
+                    state["gasha_ppa"] = gppa_map
+
             if "weight_distribution" in tb_scope:
                 wd_body = _extract_lua_table_body(tb_scope, "weight_distribution")
                 if not wd_body:
@@ -1316,10 +2108,25 @@ def update_state_from_token(state: dict, tok: str):
                         state["gasha_pool_stale"] = False
                         state["gasha_last_bought_idx"] = 0
                         state["gasha_dirty_slots"] = set()
-                        if any(int(item.get("cfg_id", 0) or 0) in (82, 1082, 11082) for item in g_list):
+                        state["_blizzard_gasha_ocr_pending"] = False
+                        _blz_learned = state.get("blizzard_gasha_learned_map") if isinstance(state.get("blizzard_gasha_learned_map"), dict) else {}
+                        if any(
+                            int(item.get("cfg_id", 0) or 0) in (82, 1082, 11082)
+                            or (
+                                is_blizzard_chapter(state)
+                                and (
+                                    int(item.get("cfg_id", 0) or 0) == 30052
+                                    or (
+                                        isinstance(_blz_learned.get(int(item.get("cfg_id", 0) or 0)), dict)
+                                        and int(_blz_learned[int(item.get("cfg_id", 0) or 0)].get("base_cfg_id", 0) or 0) == 82
+                                    )
+                                )
+                            )
+                            for item in g_list
+                        ):
                             state["note_egg_seen"] = True
                         if int(state.get("round_type", 1) or 1) == 1 and any(
-                            int(item.get("cfg_id", 0) or 0) < 20000 for item in g_list
+                            is_normal_gasha_cfg_id(item.get("cfg_id", 0)) for item in g_list
                         ):
                             state["weekday_outing"] = True
                         # 羽濑川/春澄触发「再买一个」连抽（或文班刷新出新池）兜底识别与即时解锁：
@@ -1330,7 +2137,11 @@ def update_state_from_token(state: dict, tok: str):
                                 state.get("_gasha_bought_in_session")
                                 and (
                                     int(state.get("edu_state_id", 0) or 0) == 11
-                                    or _ui_views_has(state.get("active_ui_views") or set(), "edu_item_select_view")
+                                    or _ui_views_has(
+                                        state.get("active_ui_views") or set(),
+                                        "edu_item_select_view",
+                                        "edu_chapter_blizzard_item_select_view",
+                                    )
                                 )
                                 and (g_list != prev_g_list or ic_m is None)
                             )
@@ -1341,6 +2152,12 @@ def update_state_from_token(state: dict, tok: str):
                             state["train_anim_lock"] = False
                         elif state.get("gasha_refreshed_in_session"):
                             state["train_anim_lock"] = False
+
+    # 提取 train_data.common_effect_list（如周六加训/雪原特殊训练触发的通用效果；新 train_cmds 无该键时自动归空防跨回合残留）
+    if "train_data" in tok:
+        td_scope = _extract_lua_table_body(tok, "train_data")
+        if td_scope is not None and ("common_effect_list" in td_scope or "train_cmds" in td_scope):
+            state["train_common_effects"] = parse_train_common_effects(tok)
 
     # 提取百目鬼『周末加训』标识 (weekend_train) 与周末 6 大训练面板 (weekend_train_cmds，含 2 星百目鬼周日加训)
     wt_flag_m = _RE_WEEKEND_TRAIN.search(tok) if "weekend_train" in tok else None
@@ -1377,17 +2194,43 @@ def update_state_from_token(state: dict, tok: str):
     if erm and int(state.get("exp_round", 0) or 0) != prev_exp_r_for_reset:
         state["weekend_map_open"] = False
         state["travel_sub_scene"] = ""
+        state["_blz_wk_map_bgm_pending"] = False
 
-    # 提取周末 3号建筑·电玩小游戏三选一池 (edu_mini_games_state_data -> games_list)
-    if "edu_mini_games_state_data" in tok and "games_list" in tok:
-        mg_m = _RE_GAMES_LIST.search(tok)
-        if mg_m:
+    # 提取周末 3号/11号建筑·电玩小游戏三选一池与小游戏 PPA (edu_mini_game_data -> property_percent_add / games_list)
+    if "edu_mini_game_data" in tok or ("edu_mini_games_state_data" in tok and "games_list" in tok):
+        mg_parent = _extract_lua_table_body(tok, "edu_mini_game_data")
+        if mg_parent is not None and "property_percent_add" in mg_parent:
+            mppa_body = _extract_lua_table_body(mg_parent, "property_percent_add")
+            if mppa_body is not None:
+                mppa_map: dict[int, int] = {}
+                for km in _RE_KV_SIGNED.finditer(mppa_body):
+                    mppa_map[int(km.group(1))] = int(km.group(2))
+                state["minigame_ppa"] = mppa_map
+        mg_scope = mg_parent if mg_parent is not None else tok
+        if "games_list" in mg_scope:
+            gl_body = _extract_lua_table_body(mg_scope, "games_list")
             m_list = []
-            for idx_i, mm_g in enumerate(_RE_GAME_ITEM.finditer(mg_m.group(1)), 1):
-                gid = int(mm_g.group(1))
-                price = int(mm_g.group(2))
-                mates = len(_RE_TEAMMATE_CFG_ID.findall(mm_g.group(3)))
-                m_list.append({"idx": idx_i, "game_id": gid, "price": price, "mates": mates})
+            if gl_body is not None:
+                idx_i = 0
+                for g_raw in _iter_lua_top_tables(gl_body):
+                    gm = _RE_GAME_CFG_ID.search(g_raw)
+                    if not gm:
+                        continue
+                    idx_i += 1
+                    gid = int(gm.group(1))
+                    pm = _RE_PRICE_VAL.search(g_raw)
+                    price = int(pm.group(1)) if pm else 0
+                    mates_body = _extract_lua_table_body(g_raw, "teammate_data_list") or ""
+                    mates = len(_RE_TEAMMATE_CFG_ID.findall(mates_body))
+                    m_list.append({"idx": idx_i, "game_id": gid, "price": price, "mates": mates})
+            if not m_list:
+                mg_m = _RE_GAMES_LIST.search(mg_scope)
+                if mg_m:
+                    for idx_i, mm_g in enumerate(_RE_GAME_ITEM.finditer(mg_m.group(1)), 1):
+                        gid = int(mm_g.group(1))
+                        price = int(mm_g.group(2))
+                        mates = len(_RE_TEAMMATE_CFG_ID.findall(mm_g.group(3)))
+                        m_list.append({"idx": idx_i, "game_id": gid, "price": price, "mates": mates})
             if m_list:
                 state["minigame_list"] = m_list
 
@@ -1408,6 +2251,22 @@ _OCCLUDING_UI_VIEW_SUFFIXES = (
     "edu_agenda_week_summarize_view",
     "education_final_settlement_view",
     "edu_settlement_view",
+    "edu_main_rank_up_view",
+    # 新赛季「雪原越冬合训 (blizzard)」全屏过渡/动画/弹窗（严禁放入常驻侧边栏 edu_chapter_blizzard_basecamp_entry_sidebar！）
+    "edu_chapter_blizzard_train_loading_view",
+    "edu_chapter_blizzard_effect_animation_popup_view",
+    "edu_chapter_blizzard_building_upgrade_view",
+    "edu_chapter_blizzard_week_summarize_view",
+    "edu_chapter_blizzard_basecamp_view",
+    "edu_chapter_blizzard_select_view",
+    "edu_chapter_blizzard_incoming_view",
+    "edu_chapter_blizzard_agenda_view",
+    "edu_chapter_blizzard_witch_burst_start_view",
+    "edu_chapter_blizzard_target_main_panel",
+    "education_blizzard_target_thermometer_panel",
+    "edu_formation_train_start_blizzard_view",
+    "formation_after_confirm_blizzard_view",
+    "edu_chapter_blizzard_travel_selection_info_view",
 )
 
 
@@ -1429,6 +2288,7 @@ _STALE_MODAL_CLEANUP_SUFFIXES = (
     "edu_agenda_week_summarize_view",
     "education_final_settlement_view",
     "edu_settlement_view",
+    "edu_main_rank_up_view",
     "edu_stock_settlement_view",
     "edu_stock_choice_view",
     "education_match_reward_pop_view",
@@ -1438,13 +2298,53 @@ _STALE_MODAL_CLEANUP_SUFFIXES = (
     "education_event_result_pop_view_v2",
     "lottery_result_view",
     "mechanism_close_view",
+    # 雪原瞬态动画/过场/确认窗清理（不含常驻侧边栏 edu_chapter_blizzard_basecamp_entry_sidebar）
+    "edu_chapter_blizzard_train_loading_view",
+    "edu_chapter_blizzard_effect_animation_popup_view",
+    "edu_chapter_blizzard_building_upgrade_view",
+    "edu_chapter_blizzard_week_summarize_view",
+    "edu_chapter_blizzard_basecamp_view",
+    "edu_chapter_blizzard_select_view",
+    "edu_chapter_blizzard_incoming_view",
+    "edu_chapter_blizzard_agenda_view",
+    "edu_chapter_blizzard_witch_burst_start_view",
+    "edu_chapter_blizzard_target_main_panel",
+    "education_blizzard_target_thermometer_panel",
+    "edu_formation_train_start_blizzard_view",
+    "formation_after_confirm_blizzard_view",
+    "edu_chapter_blizzard_travel_selection_info_view",
 )
 
+_LOADING_VIEW_SUFFIXES = (
+    "edu_train_loading_view",
+    "edu_chapter_blizzard_train_loading_view",
+    "common_loading_view",
+)
+TRAIN_MAIN_VIEW_SUFFIXES = ("education_train_view_v3", "edu_chapter_blizzard_train_view")
+STORE_VIEW_SUFFIXES = ("edu_store_view", "edu_chapter_blizzard_store_view")
+GASHAPON_VIEW_SUFFIXES = (
+    "edu_item_select_view",
+    "edu_chapter_blizzard_item_select_view",
+    "gashapon_screen",
+    "edu_gashapon_view",
+)
+MINIGAME_VIEW_SUFFIXES = (
+    "mini_game_choose_view",
+    "edu_chapter_blizzard_mini_game_choose_view",
+    "minigame_screen",
+)
+TRAVEL_INFO_VIEW_SUFFIXES = (
+    "edu_travel_selection_info_view",
+    "edu_chapter_blizzard_travel_selection_info_view",
+)
 
 _OCCLUDING_SUFFIX_SET = frozenset(_OCCLUDING_UI_VIEW_SUFFIXES)
 _STALE_MODAL_SUFFIX_SET = frozenset(_STALE_MODAL_CLEANUP_SUFFIXES)
-_GASHAPON_VIEW_SET = frozenset(("edu_item_select_view", "gashapon_screen", "edu_gashapon_view"))
-_MINIGAME_VIEW_SET = frozenset(("mini_game_choose_view", "minigame_screen"))
+_TRAIN_MAIN_VIEW_SET = frozenset(TRAIN_MAIN_VIEW_SUFFIXES)
+_STORE_VIEW_SET = frozenset(STORE_VIEW_SUFFIXES)
+_GASHAPON_VIEW_SET = frozenset(GASHAPON_VIEW_SUFFIXES)
+_MINIGAME_VIEW_SET = frozenset(MINIGAME_VIEW_SUFFIXES)
+_TRAVEL_INFO_VIEW_SET = frozenset(TRAVEL_INFO_VIEW_SUFFIXES)
 _PARK_VIEW_SET = frozenset(("park_screen", "edu_park_view"))
 
 
@@ -1528,7 +2428,7 @@ def update_ui_state_from_line(
     preserve_edu_data: bool = False,
 ) -> dict:
     """
-    增量维护育成 UI 场景、打开的 UIView 集合、剧情选择节点、选技能三选一池与动画遮挡锁。
+    增量维护育成 UI 场景、打开的 UIView 集合、剧情选择节点、选技能三选一池、雪原多行协议推送与动画遮挡锁。
     skill_buf: 可选单元素列表 [""]，用于跨行拼接 _SwitchState 进入状态: 22 { ... }。
     preserve_edu_data: 为 True 时，遇到 cs_start_education 仅清 UI 视图与弹窗锁，不抹除已还原的 EDU_MODEL 数据字段。
     返回 {"changed": bool, "skill_popup_ready": bool, "mode": str}。
@@ -1538,6 +2438,11 @@ def update_ui_state_from_line(
     has_tb_sel_buf = bool(state.get("_tb_select_req_buf_active"))
     has_initactor_buf = bool(state.get("_initactor_req_buf_active"))
     has_preview_auto_buf = bool(state.get("_preview_auto_req_buf_active"))
+    has_scene_buf = bool(state.get("_scene_set_buf_active"))
+    has_upgrade_buf = bool(state.get("_upgrade_bldg_buf_active"))
+    has_witch_buf = bool(state.get("_witch_burst_buf_active"))
+    has_enhance_buf = bool(state.get("_enhance_lv_buf_active"))
+    has_ce_buf = bool(state.get("_ce_buf_active"))
     # 极速快路径：98.8%+ 日志行不含任何 UI/状态机触发关键词，零状态变更、仅算一次 mode
     if (
         not has_skill_buf
@@ -1545,6 +2450,11 @@ def update_ui_state_from_line(
         and not has_tb_sel_buf
         and not has_initactor_buf
         and not has_preview_auto_buf
+        and not has_scene_buf
+        and not has_upgrade_buf
+        and not has_witch_buf
+        and not has_enhance_buf
+        and not has_ce_buf
         and _UI_LINE_TRIGGER_SEARCH(line) is None
     ):
         if "active_ui_views" not in state:
@@ -1562,6 +2472,70 @@ def update_ui_state_from_line(
     skill_popup_ready = False
     views = state.setdefault("active_ui_views", set())
     learned = state.setdefault("learned_skills", set())
+
+    def _apply_scene_activation(sc_str: str) -> None:
+        if not sc_str:
+            return
+        if "ycjm01" in sc_str or "drb_yc001" in sc_str:
+            state["ycjm_scene"] = "ycjm01"
+            state["is_beach_scene"] = False
+            state["is_onsen_scene"] = False
+            state["store_open"] = False
+            state["weekend_map_open"] = False
+            state["travel_sub_scene"] = ""
+            state["_blz_wk_map_bgm_pending"] = False
+            cur_est = int(state.get("edu_state_id", 0) or 0)
+            in_active_story = bool(state.get("in_story_choice")) or _ui_views_has(views, "story_view")
+            if cur_est == 2 and not in_active_story:
+                state["edu_state_id"] = 1
+            if in_active_story and cur_est == 2:
+                _ui_views_discard_suffix(
+                    views,
+                    *_LOADING_VIEW_SUFFIXES,
+                    *STORE_VIEW_SUFFIXES,
+                )
+            else:
+                _ui_views_discard_suffix(
+                    views,
+                    *_STALE_MODAL_CLEANUP_SUFFIXES,
+                    *_LOADING_VIEW_SUFFIXES,
+                    *STORE_VIEW_SUFFIXES,
+                )
+        elif "ycjm02" in sc_str or "drb_yc002" in sc_str:
+            state["ycjm_scene"] = "ycjm02"
+            state["is_beach_scene"] = False
+            state["is_onsen_scene"] = False
+            state["weekend_map_open"] = False
+            state["travel_sub_scene"] = ""
+            state["_blz_wk_map_bgm_pending"] = False
+            state["in_story_choice"] = False
+            state["train_anim_lock"] = False
+            if int(state.get("edu_state_id", 0) or 0) == 2:
+                state["edu_state_id"] = 1
+            _ui_views_discard_suffix(
+                views,
+                *_STALE_MODAL_CLEANUP_SUFFIXES,
+                *_LOADING_VIEW_SUFFIXES,
+                *STORE_VIEW_SUFFIXES,
+            )
+            state["store_open"] = False
+        elif "hbyc01" in sc_str or "夏日特训" in sc_str or "drb_wq001" in sc_str or "冬日杯_温泉" in sc_str:
+            state["ycjm_scene"] = "ycjm01"
+            state["is_beach_scene"] = True
+            state["is_onsen_scene"] = ("drb_wq001" in sc_str or "温泉" in sc_str)
+            state["weekend_map_open"] = False
+            state["travel_sub_scene"] = ""
+            state["_blz_wk_map_bgm_pending"] = False
+        elif any(
+            tok_l in sc_str
+            for tok_l in ("主界面场景", "大厅", "bsjm", "drb_zjm_", "gh_001_Pack", "drb_lt_", "drb_dfw", "drb_qgds")
+        ):
+            state["ycjm_scene"] = ""
+            state["is_beach_scene"] = False
+            state["is_onsen_scene"] = False
+            state["weekend_map_open"] = False
+            state["travel_sub_scene"] = ""
+            state["_blz_wk_map_bgm_pending"] = False
 
     def _activate_chained_gacha_unlock() -> None:
         """实机铁证：羽濑川/春澄触发「再买一个」连抽时客户端保持 LockData 不解锁，且仅替换被买走的那 1 个槽位。"""
@@ -1595,6 +2569,160 @@ def update_ui_state_from_line(
         state["_tb_select_req_buf_active"] = False
         state["_tb_select_req_idx"] = 0
         state["_tb_select_req_choose"] = None
+
+    def _finalize_upgrade_bldg() -> None:
+        bid_v = int(state.get("_upgrade_bldg_id", 0) or 0)
+        blv_v = int(state.get("_upgrade_bldg_lv", -1))
+        if bid_v > 0 and blv_v >= 0:
+            _sync_building_level(state, build_id=bid_v, level=blv_v)
+        state["_upgrade_bldg_buf_active"] = False
+        state["_upgrade_bldg_id"] = 0
+        state["_upgrade_bldg_lv"] = -1
+
+    def _finalize_enhance_lv() -> None:
+        tlv = int(state.get("_enhance_lv_total", -1))
+        ccfg = int(state.get("_enhance_lv_choice_cfg", 0) or 0)
+        clv = int(state.get("_enhance_lv_choice_lv", -1))
+        if tlv >= 0:
+            state["season_enhance_total_lv"] = tlv
+        if ccfg > 0 and clv >= 0:
+            state.setdefault("season_enhance_choices", {})[ccfg] = clv
+        state["_enhance_lv_buf_active"] = False
+        state["_enhance_lv_total"] = -1
+        state["_enhance_lv_choice_cfg"] = 0
+        state["_enhance_lv_choice_lv"] = -1
+
+    # 0h. 流式解析跨行 [EDU_MODEL] 更新后的通用效果数据 { ... }（动态累加 effect_type = 66 商店独立额外加成）
+    if has_ce_buf:
+        if line.startswith("[") and "]:" in line[:30]:
+            # 异常截断遇新日志头：放弃本次残块，保留已有 store_extra_effect_pct
+            state["_ce_buf_active"] = False
+            state["_ce_brace_depth"] = 0
+            state["_ce_sum_66"] = 0
+            state["_ce_entry_type"] = None
+            state["_ce_entry_param"] = None
+        else:
+            cur_d = int(state.get("_ce_brace_depth", 0) or 0)
+            opens = line.count("{")
+            closes = line.count("}")
+            next_d = cur_d + opens - closes
+            if cur_d == 1 and opens >= 1 and next_d == 1:
+                # 单行条目 `[uid] = { effect_type = 66, params = 12 }`
+                et_s = _RE_EFFECT_TYPE.search(line)
+                if et_s and int(et_s.group(1)) == 66:
+                    pm_s = _RE_EFFECT_PARAMS_INT.search(line)
+                    if pm_s:
+                        state["_ce_sum_66"] = int(state.get("_ce_sum_66", 0) or 0) + int(pm_s.group(1))
+            elif cur_d == 2 or (cur_d == 1 and next_d == 2):
+                et_m = _RE_EFFECT_TYPE.search(line)
+                if et_m:
+                    state["_ce_entry_type"] = int(et_m.group(1))
+                pm_m = _RE_EFFECT_PARAMS_INT.search(line)
+                if pm_m:
+                    state["_ce_entry_param"] = int(pm_m.group(1))
+            if cur_d >= 2 and next_d <= 1:
+                if state.get("_ce_entry_type") == 66 and state.get("_ce_entry_param") is not None:
+                    state["_ce_sum_66"] = int(state.get("_ce_sum_66", 0) or 0) + int(state["_ce_entry_param"])
+                state["_ce_entry_type"] = None
+                state["_ce_entry_param"] = None
+            state["_ce_brace_depth"] = next_d
+            if next_d <= 0:
+                prev_extra = int(state.get("store_extra_effect_pct", 0) or 0)
+                new_extra = max(0, int(state.get("_ce_sum_66", 0) or 0))
+                state["store_extra_effect_pct"] = new_extra
+                state["_ce_buf_active"] = False
+                state["_ce_brace_depth"] = 0
+                state["_ce_sum_66"] = 0
+                state["_ce_entry_type"] = None
+                state["_ce_entry_param"] = None
+                return {
+                    "changed": new_extra != prev_extra,
+                    "skill_popup_ready": False,
+                    "mode": prev_mode,
+                }
+            return {
+                "changed": False,
+                "skill_popup_ready": False,
+                "mode": prev_mode,
+            }
+
+    if "更新后的通用效果数据" in line and "[EDU_MODEL]" in line:
+        opens_ce = line.count("{")
+        closes_ce = line.count("}")
+        if opens_ce > 0 and opens_ce <= closes_ce:
+            prev_extra = int(state.get("store_extra_effect_pct", 0) or 0)
+            new_extra = update_common_effects_from_block(state, line)
+            return {
+                "changed": new_extra != prev_extra,
+                "skill_popup_ready": False,
+                "mode": prev_mode,
+            }
+        if opens_ce > closes_ce:
+            state["_ce_buf_active"] = True
+            state["_ce_brace_depth"] = opens_ce - closes_ce
+            state["_ce_sum_66"] = 0
+            state["_ce_entry_type"] = None
+            state["_ce_entry_param"] = None
+            return {
+                "changed": False,
+                "skill_popup_ready": False,
+                "mode": prev_mode,
+            }
+
+    # 0g. 处理跨行 [SceneMgr]SetActiveScene: { ... scene_name = "drb_yc001_Pack", ... }
+    if has_scene_buf:
+        sn_m = _RE_SCENE_NAME.search(line)
+        if sn_m:
+            _apply_scene_activation(sn_m.group(1))
+            state["_scene_set_buf_active"] = False
+            state["_scene_set_asset_fallback"] = ""
+        else:
+            ap_m = _RE_SCENE_ASSET.search(line)
+            if ap_m:
+                state["_scene_set_asset_fallback"] = ap_m.group(1)
+            if line.rstrip() == "}" or line.startswith("["):
+                fb = str(state.get("_scene_set_asset_fallback") or "")
+                if fb:
+                    _apply_scene_activation(fb)
+                state["_scene_set_buf_active"] = False
+                state["_scene_set_asset_fallback"] = ""
+
+    # 0f. 处理跨行 dispatch: education.sc_upgrade_building { build_id = ..., build_level = ... }
+    if has_upgrade_buf:
+        bm_id = _RE_BUILD_ID.search(line)
+        if bm_id:
+            state["_upgrade_bldg_id"] = int(bm_id.group(1))
+        bm_lv = _RE_BUILD_LEVEL.search(line)
+        if bm_lv:
+            state["_upgrade_bldg_lv"] = int(bm_lv.group(1))
+        if line.rstrip() == "}" or line.startswith("["):
+            _finalize_upgrade_bldg()
+
+    # 0e. 处理跨行 dispatch: education.sc_refresh_witch_burst { is_burst = true|false }
+    if has_witch_buf:
+        wm_ib = _RE_IS_BURST.search(line)
+        if wm_ib:
+            is_b_w = wm_ib.group(1) == "true"
+            state["witch_burst"] = is_b_w
+            if not is_b_w:
+                state["witch_burst_left_rounds"] = 0
+            state["_witch_burst_buf_active"] = False
+        elif line.rstrip() == "}" or line.startswith("["):
+            state["_witch_burst_buf_active"] = False
+
+    # 0d. 处理跨行 dispatch: edu_enhance.cs_edu_season_enhance_lv_up { choice_cfg_id, choice_lv, total_lv }
+    if has_enhance_buf:
+        em_t = _RE_ENHANCE_TOTAL_LV.search(line)
+        if em_t:
+            state["_enhance_lv_total"] = int(em_t.group(1))
+        em_c = _RE_ENHANCE_CHOICE_CFG.search(line)
+        if em_c:
+            state["_enhance_lv_choice_cfg"] = int(em_c.group(1))
+        em_l = _RE_ENHANCE_CHOICE_LV.search(line)
+        if em_l:
+            state["_enhance_lv_choice_lv"] = int(em_l.group(1))
+        if line.rstrip() == "}" or line.startswith("["):
+            _finalize_enhance_lv()
 
     # 0c. 处理跨行 request_call: education.cs_edu_initactor_record / cs_preview_auto_education 内的 initactor_cfg_id
     if has_initactor_buf:
@@ -1659,81 +2787,35 @@ def update_ui_state_from_line(
         elif len(skill_buf[0]) > 16384:
             skill_buf[0] = ""
 
-    # 1. [SceneMgr] 场景激活切换：ycjm01(一级主界面) <-> ycjm02(二级6项训练界面) & hbyc01(海滩合宿夏日特训单场景)
+    # 1. [SceneMgr] 场景激活切换：兼容老单行 (ycjm01/ycjm02/hbyc01) 与雪原多行块 (drb_yc001_Pack / drb_yc002_01..04_Pack / drb_wq001_Pack)
     if "[SceneMgr]" in line:
         if "SetActiveScene:" in line:
-            if "ycjm01" in line:
-                state["ycjm_scene"] = "ycjm01"
-                state["is_beach_scene"] = False
-                state["store_open"] = False
-                state["weekend_map_open"] = False
-                state["travel_sub_scene"] = ""
-                cur_est = int(state.get("edu_state_id", 0) or 0)
-                in_active_story = bool(state.get("in_story_choice")) or _ui_views_has(views, "story_view")
-                if cur_est == 2 and not in_active_story:
-                    state["edu_state_id"] = 1
-                if in_active_story and cur_est == 2:
-                    _ui_views_discard_suffix(
-                        views,
-                        "edu_train_loading_view",
-                        "common_loading_view",
-                        "edu_store_view",
-                    )
-                else:
-                    _ui_views_discard_suffix(
-                        views,
-                        *_STALE_MODAL_CLEANUP_SUFFIXES,
-                        "edu_train_loading_view",
-                        "common_loading_view",
-                        "edu_store_view",
-                    )
-            elif "ycjm02" in line:
-                state["ycjm_scene"] = "ycjm02"
-                state["is_beach_scene"] = False
-                state["weekend_map_open"] = False
-                state["travel_sub_scene"] = ""
-                state["in_story_choice"] = False
-                state["train_anim_lock"] = False
-                if int(state.get("edu_state_id", 0) or 0) == 2:
-                    state["edu_state_id"] = 1
-                _ui_views_discard_suffix(
-                    views,
-                    *_STALE_MODAL_CLEANUP_SUFFIXES,
-                    "edu_train_loading_view",
-                    "common_loading_view",
-                    "edu_store_view",
-                )
-                state["store_open"] = False
-            elif "hbyc01" in line or "夏日特训" in line:
-                state["ycjm_scene"] = "ycjm01"
-                state["is_beach_scene"] = True
-                state["weekend_map_open"] = False
-                state["travel_sub_scene"] = ""
-            elif "主界面场景" in line or "大厅" in line or "bsjm" in line:
-                state["ycjm_scene"] = ""
-                state["is_beach_scene"] = False
-                state["weekend_map_open"] = False
-                state["travel_sub_scene"] = ""
+            if "{" in line and "}" not in line:
+                state["_scene_set_buf_active"] = True
+                state["_scene_set_asset_fallback"] = ""
+            else:
+                _apply_scene_activation(line)
         elif "UnloadSceneFinish:" in line:
-            if "hbyc01" in line or "夏日特训" in line:
+            if "hbyc01" in line or "夏日特训" in line or "drb_wq001" in line:
                 state["is_beach_scene"] = False
-                if not _ui_views_has(views, "education_train_view_v3"):
+                state["is_onsen_scene"] = False
+                if not _ui_views_has(views, *TRAIN_MAIN_VIEW_SUFFIXES):
                     state["ycjm_scene"] = ""
             elif not state.get("is_beach_scene"):
-                if "ycjm01" in line and state.get("ycjm_scene") == "ycjm01":
+                if ("ycjm01" in line or "drb_yc001" in line) and state.get("ycjm_scene") == "ycjm01":
                     state["ycjm_scene"] = ""
-                elif "ycjm02" in line and state.get("ycjm_scene") == "ycjm02":
+                elif ("ycjm02" in line or "drb_yc002" in line) and state.get("ycjm_scene") == "ycjm02":
                     state["ycjm_scene"] = ""
 
-    # 1b. 海滩合宿(hbyc01)无独立 ycjm02 场景，点『训练』进入6按钮面板时会触发 Toggle 状态切换 _s_set_isOn
+    # 1b. 海滩合宿(hbyc01) / 雪原温泉合宿(drb_wq001_Pack) 无独立 ycjm02 场景，点『训练』进入6按钮面板时会触发 Toggle 状态切换 _s_set_isOn
     if (
         state.get("is_beach_scene")
         and "UnityEngineUIToggleWrap:_s_set_isOn" in line
         and not state.get("train_anim_lock")
-        and (_ui_views_has(views, "education_train_view_v3") or state.get("ycjm_scene") == "ycjm01")
+        and (_ui_views_has(views, *TRAIN_MAIN_VIEW_SUFFIXES) or state.get("ycjm_scene") == "ycjm01")
     ):
         state["ycjm_scene"] = "ycjm02"
-        _ui_views_discard_suffix(views, *_STALE_MODAL_CLEANUP_SUFFIXES, "edu_train_loading_view", "common_loading_view")
+        _ui_views_discard_suffix(views, *_STALE_MODAL_CLEANUP_SUFFIXES, *_LOADING_VIEW_SUFFIXES)
 
     # 1c. [CameraStack] 提前捕获 ycjm01 <-> ycjm02 切镜信号（比 SetActiveScene 早 ~20 行，降低 4KB 日志分块刷盘的切位延迟）
     if (
@@ -1747,14 +2829,14 @@ def update_ui_state_from_line(
             state["ycjm_scene"] = "ycjm02"
             state["weekend_map_open"] = False
             state["travel_sub_scene"] = ""
+            state["_blz_wk_map_bgm_pending"] = False
             if int(state.get("edu_state_id", 0) or 0) == 2:
                 state["edu_state_id"] = 1
             _ui_views_discard_suffix(
                 views,
                 *_STALE_MODAL_CLEANUP_SUFFIXES,
-                "edu_train_loading_view",
-                "common_loading_view",
-                "edu_store_view",
+                *_LOADING_VIEW_SUFFIXES,
+                *STORE_VIEW_SUFFIXES,
             )
         elif "=> [EduSceneCamera1-1]" in line and state.get("ycjm_scene") == "ycjm02":
             state["ycjm_scene"] = "ycjm01"
@@ -1768,6 +2850,7 @@ def update_ui_state_from_line(
         state["cur_skill_choices"] = []
         state["weekend_map_open"] = False
         state["travel_sub_scene"] = ""
+        state["_blz_wk_map_bgm_pending"] = False
         if not state.get("ycjm_scene"):
             state["pre_edu_char_id"] = None
     elif "[UIManager]" in line and ("OpenUIView" in line or "CloseUIView" in line or "HideUIView" in line):
@@ -1776,11 +2859,18 @@ def update_ui_state_from_line(
             um = _RE_UI_MGR_2.search(line)
         if um:
             act_op, vname = um.group(1), um.group(2).strip()
+            short_v = vname.rsplit(".", 1)[-1]
             if act_op == "OpenUIView":
                 views.add(vname)
-                if vname.endswith("edu_store_view"):
+                if short_v in _STORE_VIEW_SET:
                     state["store_open"] = True
-                elif vname.endswith("education_train_view_v3"):
+                    # 购买结算动画弹窗若偶发漏 Close，重开商店即代表结算动画已结束
+                    _ui_views_discard_suffix(
+                        views,
+                        "effect_animation_popup_view",
+                        "edu_chapter_blizzard_effect_animation_popup_view",
+                    )
+                elif short_v in _TRAIN_MAIN_VIEW_SET:
                     cur_est = int(state.get("edu_state_id", 0) or 0)
                     if cur_est in (0, 1, 104) or (
                         cur_est == 2 and not state.get("in_story_choice") and not _ui_views_has(views, "story_view")
@@ -1788,36 +2878,40 @@ def update_ui_state_from_line(
                         if cur_est == 2:
                             state["edu_state_id"] = 1
                         state["train_anim_lock"] = False
-                        _ui_views_discard_suffix(views, *_STALE_MODAL_CLEANUP_SUFFIXES, "edu_train_loading_view", "common_loading_view")
+                        _ui_views_discard_suffix(views, *_STALE_MODAL_CLEANUP_SUFFIXES, *_LOADING_VIEW_SUFFIXES)
                     if state.get("is_beach_scene"):
                         state["ycjm_scene"] = "ycjm01"
-                elif vname.endswith("education_note_effect_view"):
-                    _ui_views_discard_suffix(views, "edu_train_loading_view", "common_loading_view")
-                elif vname.endswith("education_skill_choice_view_v2") and state.get("cur_skill_choices"):
+                elif short_v == "education_note_effect_view":
+                    _ui_views_discard_suffix(views, *_LOADING_VIEW_SUFFIXES)
+                elif short_v == "education_skill_choice_view_v2" and state.get("cur_skill_choices"):
                     skill_popup_ready = True
-                elif vname.endswith("mini_game_choose_view"):
+                elif short_v in ("mini_game_choose_view", "edu_chapter_blizzard_mini_game_choose_view"):
+                    state["travel_sub_scene"] = ""
                     if int(state.get("round_type", 1) or 1) == 1:
                         state["weekday_outing"] = True
-                elif vname.endswith("edu_item_select_view"):
-                    # 经理老虎机特惠扭蛋三选一（cfg_id >= 20000）复用 edu_item_select_view，严禁在无野上/非出行日误置 weekday_outing！
+                elif short_v in ("edu_item_select_view", "edu_chapter_blizzard_item_select_view"):
+                    state["travel_sub_scene"] = ""
+                    # 经理老虎机特惠扭蛋三选一（20000 <= cfg_id < 30000）复用扭蛋选择视图，严禁在无野上/非出行日误置 weekday_outing！
                     if int(state.get("round_type", 1) or 1) == 1:
                         g_cur = state.get("gashapon_list") or []
                         if not is_special_event_gasha_pool(g_cur) and (
-                            any(int(x.get("cfg_id", 0) or 0) < 20000 for x in g_cur)
+                            any(is_normal_gasha_cfg_id(x.get("cfg_id", 0)) for x in g_cur)
                             or bool(state.get("weekend_map_open"))
                             or is_nogami_extra_outing_day(state)
                         ):
                             state["weekday_outing"] = True
-                elif vname.endswith("edu_spell_skill_view"):
+                elif short_v == "edu_spell_skill_view":
                     # 实机铁证：春澄/羽濑川/和歌触发连抽或「增强款/超增强款」现场升级时会弹技能特写横幅遮挡 2~3 秒；
                     # 期间暂停抢跑 OCR 并保持旧池过期态，待 CloseUIView 关窗定型后再精准抓 1 帧！
-                    if state.get("gasha_is_continue") or _ui_views_has(views, "edu_item_select_view"):
+                    if state.get("gasha_is_continue") or _ui_views_has(
+                        views, "edu_item_select_view", "edu_chapter_blizzard_item_select_view"
+                    ):
                         state["gasha_spell_popup_open"] = True
                         if state.get("gasha_is_continue"):
                             state["gasha_pool_stale"] = True
                 elif "ui_education_formation_main_player_panel" in vname and not state.get("ycjm_scene"):
                     pass
-                elif vname.endswith("edu_auto_main_view_v2") or vname.endswith("edu_auto_main_view"):
+                elif short_v in ("edu_auto_main_view_v2", "edu_auto_main_view"):
                     state["pre_edu_char_id"] = None
                     state["_initactor_req_buf_active"] = False
                     state["_preview_auto_req_buf_active"] = False
@@ -1826,7 +2920,6 @@ def update_ui_state_from_line(
                             views.discard(fv)
             else:
                 views.discard(vname)
-                short_v = vname.rsplit(".", 1)[-1]
                 _ui_views_discard_suffix(views, short_v)
                 if short_v == "story_view":
                     state["in_story_choice"] = False
@@ -1834,12 +2927,12 @@ def update_ui_state_from_line(
                     state["cur_skill_choices"] = []
                     if state.get("edu_state_id") == 22:
                         state["edu_state_id"] = 1
-                elif short_v == "edu_store_view":
+                elif short_v in _STORE_VIEW_SET:
                     state["store_open"] = False
                     state["_store_gold_credit"] = 0
                     if state.get("is_beach_scene"):
                         state["ycjm_scene"] = "ycjm01"
-                elif short_v == "edu_item_select_view":
+                elif short_v in ("edu_item_select_view", "edu_chapter_blizzard_item_select_view"):
                     if is_special_event_gasha_pool(state.get("gashapon_list")):
                         state["gashapon_list"] = []
                         state["gasha_is_special"] = False
@@ -1863,22 +2956,23 @@ def update_ui_state_from_line(
                     state["gasha_spell_popup_open"] = False
                     # 技能特写横幅关闭后（增强/超增强已定型且 3 卡完全露出），若仍在连抽态则推进事件号触发精准 OCR（不递增 select_cnt）
                     if state.get("gasha_is_continue") and (
-                        _ui_views_has(views, "edu_item_select_view") or int(state.get("edu_state_id", 0) or 0) == 11
+                        _ui_views_has(views, "edu_item_select_view", "edu_chapter_blizzard_item_select_view")
+                        or int(state.get("edu_state_id", 0) or 0) == 11
                     ):
                         state["train_anim_lock"] = False
                         state["gasha_pool_stale"] = True
                         state["gasha_chain_event_seq"] = int(state.get("gasha_chain_event_seq", 0) or 0) + 1
                 elif short_v == "edu_item_select_result_view":
-                    # 连抽（再买一个）结算弹窗关闭后，若 edu_item_select_view 仍在栈内且已处于连抽态，立刻解除过渡锁展示新池
-                    if _ui_views_has(views, "edu_item_select_view") and (
+                    # 连抽（再买一个）结算弹窗关闭后，若扭蛋视图仍在栈内且已处于连抽态，立刻解除过渡锁展示新池
+                    if _ui_views_has(views, "edu_item_select_view", "edu_chapter_blizzard_item_select_view") and (
                         state.get("gasha_is_continue") or int(state.get("gasha_select_cnt", 0) or 0) > 0
                     ):
                         state["train_anim_lock"] = False
-                elif short_v == "edu_train_loading_view":
+                elif short_v in ("edu_train_loading_view", "edu_chapter_blizzard_train_loading_view"):
                     if state.get("is_beach_scene"):
                         state["ycjm_scene"] = "ycjm01"
-                elif short_v == "edu_travel_selection_info_view":
-                    # 实机中该视图是点击公园/餐厅圆圈后弹出的确认详情框，关闭后人仍在公园/餐厅三/二选一界面，绝不可清空 travel_sub_scene
+                elif short_v in _TRAVEL_INFO_VIEW_SET:
+                    # 实机中该视图是点击公园/餐厅圆圈后弹出的确认详情框，关闭后人仍在公园/餐厅界面，绝不可清空 travel_sub_scene
                     pass
                 elif _is_pre_edu_formation_view(vname) or _is_pre_edu_formation_view(short_v):
                     if not any(_is_pre_edu_formation_view(x) for x in views):
@@ -1905,6 +2999,54 @@ def update_ui_state_from_line(
             if int(state.get("round_type", 1) or 1) == 1:
                 state["weekday_outing"] = True
 
+    # 3b. 雪原剧本周末出行大地图精确日志锚点（老剧本 ch5 零触发，严保零漂移）：
+    # - 实机铁证（4 局 30/30 次零漏报）：雪原周六带加训点击「出行」瞬间与从 11/12 号子面板退出到大地图时，
+    #   必然输出 `[UIGuidePanelConf] UI节点没有对应的Transform配置: 公园`（后接游戏厅/商场/餐厅/队友 + 伴生 BGM_PAGE_MORNING_01）；
+    # - 周六可加训（或平日野上出行）从大地图/休养/餐厅点「返回」退回主界面时，发出独立 `PostBGMEvent: BGM_PAGE_MORNING_01`（前无刚入图伴生标记），
+    #   据此精确复位 `weekend_map_open = False`，避免大地图角标残留到主界面或周日误退。
+    if is_blizzard_chapter(state):
+        if "[UIGuidePanelConf]" in line and line.rstrip().endswith(": 公园"):
+            rt_now_g = int(state.get("round_type", 1) or 1)
+            if (
+                not state.get("train_anim_lock")
+                and not state.get("in_story_choice")
+                and not _ui_views_has(views, "story_view", *_OCCLUDING_UI_VIEW_SUFFIXES)
+                and (
+                    rt_now_g == 2
+                    or bool(state.get("weekdays_activity"))
+                    or bool(state.get("weekday_outing"))
+                )
+            ):
+                state["weekend_map_open"] = True
+                state["travel_sub_scene"] = ""
+                state["_blz_wk_map_bgm_pending"] = True
+                if rt_now_g == 1:
+                    state["weekday_outing"] = True
+        elif "PostBGMEvent:" in line and "BGM_PAGE_MORNING_01" in line:
+            if state.get("_blz_wk_map_bgm_pending"):
+                state["_blz_wk_map_bgm_pending"] = False
+            elif (
+                bool(state.get("weekend_map_open"))
+                and not state.get("train_anim_lock")
+                and not state.get("store_open")
+                and not state.get("in_story_choice")
+                and int(state.get("edu_state_id", 0) or 0) not in (11, 14, 104, 105)
+                and not _ui_views_has(
+                    views,
+                    *GASHAPON_VIEW_SUFFIXES,
+                    *MINIGAME_VIEW_SUFFIXES,
+                    *STORE_VIEW_SUFFIXES,
+                    "story_view",
+                    *_OCCLUDING_UI_VIEW_SUFFIXES,
+                )
+                and (
+                    (int(state.get("round_type", 1) or 1) == 2 and bool(state.get("weekend_train")))
+                    or (int(state.get("round_type", 1) or 1) == 1 and bool(state.get("weekday_outing")))
+                )
+            ):
+                state["weekend_map_open"] = False
+                state["travel_sub_scene"] = ""
+
     # 4. 剧情分支节点进出
     if "[SCENARIO]进入选择节点" in line:
         state["in_story_choice"] = True
@@ -1922,32 +3064,34 @@ def update_ui_state_from_line(
             state["edu_state_id"] = st_id
             if st_id in (1, 104):
                 state["in_story_choice"] = False
-                _ui_views_discard_suffix(views, *_STALE_MODAL_CLEANUP_SUFFIXES, "edu_train_loading_view", "common_loading_view")
+                _ui_views_discard_suffix(views, *_STALE_MODAL_CLEANUP_SUFFIXES, *_LOADING_VIEW_SUFFIXES)
                 if st_id == 104:
                     state["weekend_map_open"] = True
                     state["travel_sub_scene"] = ""
                     if int(state.get("round_type", 1) or 1) == 1:
                         state["weekday_outing"] = True
             elif st_id == 14:
+                state["travel_sub_scene"] = ""
                 if int(state.get("round_type", 1) or 1) == 1:
                     state["weekday_outing"] = True
             elif st_id == 11:
-                # 经理老虎机特惠扭蛋三选一（cfg_id >= 20000）复用状态 11，绝不可一刀切标成野上平日额外出行
+                state["travel_sub_scene"] = ""
+                # 经理老虎机特惠扭蛋三选一（20000 <= cfg_id < 30000）复用状态 11，绝不可一刀切标成野上平日额外出行
                 if int(state.get("round_type", 1) or 1) == 1:
                     g_cur_st = state.get("gashapon_list") or []
                     if not is_special_event_gasha_pool(g_cur_st) and (
-                        any(int(x.get("cfg_id", 0) or 0) < 20000 for x in g_cur_st)
+                        any(is_normal_gasha_cfg_id(x.get("cfg_id", 0)) for x in g_cur_st)
                         or bool(state.get("weekend_map_open"))
                         or is_nogami_extra_outing_day(state)
                     ):
                         state["weekday_outing"] = True
             elif st_id == 15:
-                _ui_views_discard_suffix(views, "edu_train_loading_view", "common_loading_view")
+                _ui_views_discard_suffix(views, *_LOADING_VIEW_SUFFIXES)
             elif st_id in (2, 16, 101, 110):
                 state["store_open"] = False
-                _ui_views_discard_suffix(views, "edu_store_view", "puzzle_qmodel_view", "shoot_ball_qmodel_view")
+                _ui_views_discard_suffix(views, *STORE_VIEW_SUFFIXES, "puzzle_qmodel_view", "shoot_ball_qmodel_view")
                 if st_id == 16:
-                    # 比赛日待开赛态（每周周一比赛日 & 决赛日 R49）：清除周末残留与训练过场锁，防误判为周末外出
+                    # 比赛日待开赛态（每周周一比赛日 & 决赛日 R43/R49）：清除周末残留与训练过场锁，防误判为周末外出
                     state["train_anim_lock"] = False
                     state["in_story_choice"] = False
                     state["weekend_day"] = 0
@@ -1955,20 +3099,27 @@ def update_ui_state_from_line(
                     state["weekend_train_cmds"] = []
                     state["weekend_map_open"] = False
                     state["travel_sub_scene"] = ""
+                    state["_blz_wk_map_bgm_pending"] = False
                     if state.get("round_type") == 2:
                         state["round_type"] = 0
-                    _ui_views_discard_suffix(views, *_STALE_MODAL_CLEANUP_SUFFIXES, "edu_train_loading_view", "common_loading_view")
+                    _ui_views_discard_suffix(views, *_STALE_MODAL_CLEANUP_SUFFIXES, *_LOADING_VIEW_SUFFIXES)
             elif st_id == 5:
                 state["ycjm_scene"] = ""
                 state["is_beach_scene"] = False
+                state["is_onsen_scene"] = False
                 state["train_anim_lock"] = False
                 state["weekend_map_open"] = False
                 state["travel_sub_scene"] = ""
+                state["_blz_wk_map_bgm_pending"] = False
             elif st_id == 105:
-                if "building_id = 1" in line:
-                    state["travel_sub_scene"] = "park"
-                elif "building_id = 8" in line:
-                    state["travel_sub_scene"] = "restaurant"
+                # 精确匹配 building_id，严防 "building_id = 1" 子串误命中 "building_id = 10"！
+                bid_m = _RE_BUILDING_ID.search(line)
+                if bid_m:
+                    bid_105 = int(bid_m.group(1))
+                    if bid_105 in (1, 9):
+                        state["travel_sub_scene"] = "park"
+                    elif bid_105 in (8, 10):
+                        state["travel_sub_scene"] = "restaurant"
             elif st_id == 22:
                 if "skill_id" in line and line.count("}") >= line.count("{") and line.count("{") > 0:
                     parsed_cards = parse_skill_state_block(line)
@@ -2003,7 +3154,15 @@ def update_ui_state_from_line(
                 state["_tb_select_req_idx"] = 0
                 state["_tb_select_req_choose"] = None
                 state["_tb_switch_seen_after_buy"] = False
-                _ui_views_discard_suffix(views, "edu_item_select_view")
+                _ui_views_discard_suffix(views, "edu_item_select_view", "edu_chapter_blizzard_item_select_view")
+                if is_blizzard_chapter(state) and state.get("weekend_map_open"):
+                    state["_blz_wk_map_bgm_pending"] = True
+                if state.get("edu_state_id") == lv_id:
+                    state["edu_state_id"] = 0
+            elif lv_id == 14:
+                _ui_views_discard_suffix(views, "mini_game_choose_view", "edu_chapter_blizzard_mini_game_choose_view")
+                if is_blizzard_chapter(state) and state.get("weekend_map_open"):
+                    state["_blz_wk_map_bgm_pending"] = True
                 if state.get("edu_state_id") == lv_id:
                     state["edu_state_id"] = 0
             elif lv_id == 22:
@@ -2047,7 +3206,7 @@ def update_ui_state_from_line(
                     views.discard(fv)
         elif "education.cs_match" in line:
             state["store_open"] = False
-            _ui_views_discard_suffix(views, "edu_store_view")
+            _ui_views_discard_suffix(views, *STORE_VIEW_SUFFIXES)
         elif "education.cs_start_education" in line or "education.cs_restore_education" in line:
             state["pre_edu_char_id"] = None
             state["train_anim_lock"] = False
@@ -2080,15 +3239,18 @@ def update_ui_state_from_line(
                 state["minigame_play_cnt"] = 0
                 state["store_spent_gold"] = 0
                 state["_store_gold_credit"] = 0
+                _reset_blizzard_run_fields(state, reset_chapter=True)
             _ui_views_discard_suffix(views, *_OCCLUDING_UI_VIEW_SUFFIXES)
         elif "education.cs_end_education" in line:
             state["pre_edu_char_id"] = None
             state["ycjm_scene"] = ""
             state["is_beach_scene"] = False
+            state["is_onsen_scene"] = False
             state["in_story_choice"] = False
             state["cur_skill_choices"] = []
             state["weekend_map_open"] = False
             state["travel_sub_scene"] = ""
+            state["_blz_wk_map_bgm_pending"] = False
             views.clear()
         elif "education.cs_train" in line or "education.cs_decide" in line:
             state["train_anim_lock"] = True
@@ -2114,6 +3276,7 @@ def update_ui_state_from_line(
             state["_tb_switch_seen_after_buy"] = False
             state["weekend_map_open"] = False
             state["travel_sub_scene"] = ""
+            state["_blz_wk_map_bgm_pending"] = False
             # 解析本次买走的槽位 index(1..3) 与 is_choose，供连抽单槽位增量 OCR 精准保留另外 2 张未变旧卡
             state["gasha_last_bought_idx"] = 0
             im_same = _RE_TB_SELECT_IDX.search(line)
@@ -2124,8 +3287,8 @@ def update_ui_state_from_line(
                 _finalize_tb_select_req()
             else:
                 state["_tb_select_req_buf_active"] = True
-            # 严禁在此处提前踢除 edu_item_select_view：正常单抽会由 CloseUIView/离开状态11 关闭；
-            # 羽濑川/春澄触发「再买一个」连抽时，edu_item_select_view 留在栈内原地刷新第 2~6 颗扭蛋。
+            # 严禁在此处提前踢除扭蛋选择视图：正常单抽会由 CloseUIView/离开状态11 关闭；
+            # 羽濑川/春澄触发「再买一个」连抽时，扭蛋视图留在栈内原地刷新第 2~6 颗扭蛋。
         elif "refresh_team_building" in line or "team_building_refresh" in line:
             # 和歌初咲（文班）占卜刷新扭蛋货架：不锁死 HUD，标记全 3 卡待刷新并记录本轮已刷新（供 2★ 刷新后首购必升超增强估值）
             state["gasha_refreshed_in_session"] = True
@@ -2138,14 +3301,18 @@ def update_ui_state_from_line(
             state["train_anim_lock"] = True
             state["weekend_map_open"] = False
             state["travel_sub_scene"] = ""
-            _ui_views_discard_suffix(views, "mini_game_choose_view")
+            state["_blz_wk_map_bgm_pending"] = False
+            _ui_views_discard_suffix(views, "mini_game_choose_view", "edu_chapter_blizzard_mini_game_choose_view")
         elif "education.cs_select_edu_activity" in line:
-            # 选餐厅打工或公园出行直接发起结算；选6号扭蛋或3号街机会紧接着弹子面板
-            if "building_cfg_id = 6" not in line and "building_cfg_id = 3" not in line:
+            # 选餐厅打工(8/10)或公园休养(1/9)直接发起结算；选扭蛋(6/12)或街机(3/11)会紧接着弹子面板
+            bc_m = _RE_BUILDING_CFG_ID.search(line)
+            bldg_cfg_id = int(bc_m.group(1)) if bc_m else 0
+            if bldg_cfg_id not in (3, 6, 11, 12):
                 state["train_anim_lock"] = True
                 state["weekend_map_open"] = False
                 state["travel_sub_scene"] = ""
-                _ui_views_discard_suffix(views, "edu_travel_selection_info_view")
+                state["_blz_wk_map_bgm_pending"] = False
+                _ui_views_discard_suffix(views, *TRAVEL_INFO_VIEW_SUFFIXES)
 
     if "dispatch:" in line:
         if "education.sc_team_building_effect" in line:
@@ -2163,6 +3330,46 @@ def update_ui_state_from_line(
         elif "education.sc_switch_state" in line:
             if state.get("_gasha_bought_in_session"):
                 state["_tb_switch_seen_after_buy"] = True
+        elif "education.sc_upgrade_building" in line:
+            state["_upgrade_bldg_id"] = 0
+            state["_upgrade_bldg_lv"] = -1
+            bm_id_s = _RE_BUILD_ID.search(line)
+            bm_lv_s = _RE_BUILD_LEVEL.search(line)
+            if bm_id_s:
+                state["_upgrade_bldg_id"] = int(bm_id_s.group(1))
+            if bm_lv_s:
+                state["_upgrade_bldg_lv"] = int(bm_lv_s.group(1))
+            if "}" in line:
+                _finalize_upgrade_bldg()
+            else:
+                state["_upgrade_bldg_buf_active"] = True
+        elif "education.sc_refresh_witch_burst" in line:
+            wm_s = _RE_IS_BURST.search(line)
+            if wm_s:
+                is_b_s = wm_s.group(1) == "true"
+                state["witch_burst"] = is_b_s
+                if not is_b_s:
+                    state["witch_burst_left_rounds"] = 0
+                state["_witch_burst_buf_active"] = False
+            elif "}" not in line:
+                state["_witch_burst_buf_active"] = True
+        elif "edu_enhance.cs_edu_season_enhance_lv_up" in line:
+            state["_enhance_lv_total"] = -1
+            state["_enhance_lv_choice_cfg"] = 0
+            state["_enhance_lv_choice_lv"] = -1
+            em_t_s = _RE_ENHANCE_TOTAL_LV.search(line)
+            em_c_s = _RE_ENHANCE_CHOICE_CFG.search(line)
+            em_l_s = _RE_ENHANCE_CHOICE_LV.search(line)
+            if em_t_s:
+                state["_enhance_lv_total"] = int(em_t_s.group(1))
+            if em_c_s:
+                state["_enhance_lv_choice_cfg"] = int(em_c_s.group(1))
+            if em_l_s:
+                state["_enhance_lv_choice_lv"] = int(em_l_s.group(1))
+            if "}" in line:
+                _finalize_enhance_lv()
+            else:
+                state["_enhance_lv_buf_active"] = True
 
     new_mode = compute_active_hud_view_mode(state)
     return {
@@ -2204,21 +3411,21 @@ def _short_view_name(v: Any) -> str:
 def compute_active_hud_view_mode(state: dict) -> str:
     """
     纯函数：根据当前 state 裁决 HUD 应该呈现的精确视图模式。
-    返回值枚举：
-      - "hidden"             : 过场动画/加载/老虎机/比赛/纯对话剧情(无选项)/训练结算锁/大厅闲置（100% 零遮挡）
+    返回值枚举（同时兼容老剧本 ch5 与新赛季雪原 ch6/ch7）：
+      - "hidden"             : 过场动画/加载/老虎机/比赛/暴风雪确认/建筑升级/纯对话剧情(无选项)/训练结算锁/大厅闲置（100% 零遮挡）
       - "skill_choice"       : 育成选技能三选一弹窗 (education_skill_choice_view_v2)
       - "story_choice"       : 剧情事件二选一/三选一分支节点 (story_view + in_story_choice)
-      - "store"              : 育成商店内部 (edu_store_view)
+      - "store"              : 育成商店内部 (edu_store_view / edu_chapter_blizzard_store_view)
       - "initactor"          : 开局选人编队笔记与本命器材配装界面
-      - "weekend_gashapon"   : 周末 6号扭蛋机三选一界面
-      - "weekend_minigame"   : 周末 3号街机小游戏三选一界面
-      - "weekend_park"       : 周末 1号公园散步/划船/野餐三选一界面
-      - "weekend_restaurant" : 周末 8号餐厅轻度/重度打工二选一界面
+      - "weekend_gashapon"   : 周末 6号/12号扭蛋机三选一界面 (edu_item_select_view / edu_chapter_blizzard_item_select_view)
+      - "weekend_minigame"   : 周末 3号/11号街机小游戏三选一界面 (mini_game_choose_view / edu_chapter_blizzard_mini_game_choose_view)
+      - "weekend_park"       : 周末 1号/9号公园休养选项界面
+      - "weekend_restaurant" : 周末 8号/10号餐厅轻度/重度打工二选一界面
       - "ycjm02"             : 平日或周六加训二级面板（右侧 1~6 号训练按钮界面）
       - "weekend_map"        : 周末出行大地图（餐厅/街机/扭蛋/公园四大建筑）
       - "weekend_main"       : 周末一级主界面（右下外出/加训入口 + 右上商店入口）
-      - "match_ready"        : 比赛日待开赛主界面（周一目标赛 & 末周决赛 R49，右下开赛 + 右上商店）
-      - "ycjm01"             : 平日一级主界面（右下训练入口 + 右侧休息入口 + 右上商店入口）
+      - "match_ready"        : 比赛日待开赛主界面（周一目标赛 & 末周决赛 R43/R49，右下开赛 + 右上商店）
+      - "ycjm01"             : 平日一级主界面（右下训练入口 + 右侧休息入口 + 右上商店入口；保留雪原常驻侧边栏 basecamp_entry_sidebar 不遮挡）
     """
     if not isinstance(state, dict):
         return "hidden"
@@ -2232,7 +3439,7 @@ def compute_active_hud_view_mode(state: dict) -> str:
     else:
         short_views = None
 
-    # 1. 强遮挡过场/动画/加载/老虎机/比赛界面 -> 100% 隐藏
+    # 1. 强遮挡过场/动画/加载/老虎机/比赛/雪原过场弹窗 -> 100% 隐藏
     if short_views:
         if not short_views.isdisjoint(_OCCLUDING_SUFFIX_SET):
             return "hidden"
@@ -2250,7 +3457,7 @@ def compute_active_hud_view_mode(state: dict) -> str:
         return "story_choice"
 
     # 4. 商店弹窗打开中
-    if short_views and "edu_store_view" in short_views:
+    if short_views and not short_views.isdisjoint(_STORE_VIEW_SET):
         return "store"
 
     # 5. 开局选人编队界面（严格校验当前确实停留在编队视图栈内，且未被角色详情/自动育成/笔记库/战术板等非编队全屏页覆盖）
@@ -2282,7 +3489,7 @@ def compute_active_hud_view_mode(state: dict) -> str:
     if short_views:
         if not short_views.isdisjoint(_PARK_VIEW_SET):
             return "weekend_park"
-        if "edu_travel_selection_info_view" in short_views:
+        if not short_views.isdisjoint(_TRAVEL_INFO_VIEW_SET):
             sub_sc = state.get("travel_sub_scene", "")
             if sub_sc == "park":
                 return "weekend_park"
@@ -2292,7 +3499,7 @@ def compute_active_hud_view_mode(state: dict) -> str:
 
     # 8. 育成一级/二级主场景、比赛日与周末地图
     ycjm = state.get("ycjm_scene", "")
-    has_train_v3 = bool(short_views and "education_train_view_v3" in short_views)
+    has_train_v3 = bool(short_views and not short_views.isdisjoint(_TRAIN_MAIN_VIEW_SET))
     has_wk_map = bool(short_views and "weekend_map" in short_views)
     has_wk_scene = bool(
         (int(state.get("round_type", 1) or 1) == 2 or bool(state.get("weekday_outing")))
@@ -2301,15 +3508,16 @@ def compute_active_hud_view_mode(state: dict) -> str:
     if ycjm not in ("ycjm01", "ycjm02") and not has_train_v3 and not has_wk_map and not has_wk_scene:
         return "hidden"
 
-    # 比赛日待开赛主界面（edu_state_id == 16 或 R49 决赛且 left_round == 0）：
+    # 比赛日待开赛主界面（edu_state_id == 16 或末周决赛 R43[ch7]/R49[ch5/ch6] 且 left_round == 0）：
     # 优先级高于 round_type == 2，彻底杜绝末周带百目鬼周六加训后或周日跨周一开赛时误判为周末出行
     edu_st = int(state.get("edu_state_id", 0) or 0)
+    final_match_r = 43 if int(state.get("chapter_cfg_id", 5) or 5) == 7 else 49
     if edu_st == 16 or (
-        int(state.get("exp_round", 0) or 0) >= 49 and int(state.get("left_round", 1)) == 0
+        int(state.get("exp_round", 0) or 0) >= final_match_r and int(state.get("left_round", 1)) == 0
     ):
         return "match_ready"
 
-    # 纯剧情衔接/结算动画/老虎机/炒股/笔记继承等非待命态（已排除前文的 story_choice / skill_choice / store）-> 保持隐藏防过场闪现
+    # 纯剧情衔接/结算动画/老虎机/炒股/笔记继承/雪原暴风雪与建筑升级过场等非待命态 -> 保持隐藏防过场闪现
     if edu_st in _HIDDEN_EDU_STATE_IDS:
         return "hidden"
 
@@ -2341,5 +3549,6 @@ def compute_active_hud_view_mode(state: dict) -> str:
 # 公开符号别名（供同仓模块零私有导入引用）
 OCCLUDING_UI_VIEW_SUFFIXES = _OCCLUDING_UI_VIEW_SUFFIXES
 STALE_MODAL_CLEANUP_SUFFIXES = _STALE_MODAL_CLEANUP_SUFFIXES
+HIDDEN_EDU_STATE_IDS = _HIDDEN_EDU_STATE_IDS
 ui_views_has = _ui_views_has
 ui_views_discard_suffix = _ui_views_discard_suffix

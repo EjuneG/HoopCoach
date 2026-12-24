@@ -6,22 +6,28 @@ run_replayer.py — 历史育成日志片段拼接、回合重放与离线复盘
 
 from __future__ import annotations
 
+from collections import deque
 import glob
 import os
 import re
 
 from coach_catalogs import (
+    BLIZZARD_STORE_ITEM_CATALOG,
+    BLIZZARD_WEEKEND_OPTIONS,
     LOG_DIR,
     STAT_NAMES,
     STORE_ITEM_CATALOG,
     TRAIN_NAMES,
     format_lineup_summary,
     get_effective_log_dir,
+    is_blizzard_chapter,
     load_event_db,
     load_strategy,
 )
 from edu_log_parser import apply_facility_book_purchase, parse_train_cmd_block
 from edu_state_machine import (
+    BLIZZARD_BUILD_ID_TO_MAT,
+    apply_load_story_event,
     clone_state_snapshot,
     make_initial_state,
     update_state_from_token,
@@ -56,31 +62,81 @@ _RE_ACTIVITY_IDS = re.compile(r"building_cfg_id\s*=\s*(\d+),selection_cfg_id\s*=
 _RE_NEXT_ACT_OR_EXIT = re.compile(r"request_call:\s+education\.(cs_train|cs_select_edu_activity|cs_exit_state)")
 _RE_SELECT_TEAM_BLDG_IDX = re.compile(r"request_call:\s+education\.cs_select_team_building\s*\{\s*index\s*=\s*(\d+)")
 _RE_BRANCH_IDX = re.compile(r"branch_idx\s*=\s*(\d+)")
+_RE_BUILD_ID_VAL = re.compile(r"\bbuild_id\s*=\s*(\d+)")
+_RE_BUILD_LV_VAL = re.compile(r"\bbuild_level\s*=\s*(\d+)")
+_RE_IS_BURST_VAL = re.compile(r"\bis_burst\s*=\s*(true|false)\b")
+
+
+def _get_store_item_name(item_id: int) -> str:
+    """兼容老剧本 10xxx/20xxx 与雪原剧本 31xxx 商店道具名。"""
+    meta = STORE_ITEM_CATALOG.get(item_id) or BLIZZARD_STORE_ITEM_CATALOG.get(item_id)
+    if meta and meta.get("name"):
+        return str(meta["name"])
+    return f"道具#{item_id}"
+
+
+def _apply_blizzard_dispatch_token(state: dict, tok: str) -> bool:
+    """
+    在离线回放中同步雪原服务端直推包：
+    - education.sc_upgrade_building（含 build_id=1 汇总等级）
+    - education.sc_refresh_witch_burst（雪灯祭开关）
+    命中返回 True，非雪原直推包返回 False。
+    """
+    if "sc_upgrade_building" in tok:
+        bm = _RE_BUILD_ID_VAL.search(tok)
+        lm = _RE_BUILD_LV_VAL.search(tok)
+        if bm and lm:
+            bid = int(bm.group(1))
+            lv = max(0, int(lm.group(1)))
+            b_lvs = state.setdefault("building_levels", {})
+            b_lvs[bid] = max(int(b_lvs.get(bid, 0) or 0), lv)
+            if bid == 1:
+                state["building_total_level"] = b_lvs[bid]
+            else:
+                mk = BLIZZARD_BUILD_ID_TO_MAT.get(bid)
+                if mk is not None:
+                    m_lvs = state.setdefault("building_levels_by_mat", {21: 0, 22: 0, 23: 0})
+                    m_lvs[mk] = max(int(m_lvs.get(mk, 0) or 0), lv)
+                    if 1 not in b_lvs:
+                        state["building_total_level"] = sum(int(m_lvs.get(k, 0) or 0) for k in (21, 22, 23)) // 3
+        return True
+    if "sc_refresh_witch_burst" in tok:
+        im = _RE_IS_BURST_VAL.search(tok)
+        if im:
+            is_b = im.group(1) == "true"
+            state["witch_burst"] = is_b
+            if not is_b and 9903300 not in (state.get("active_states") or set()):
+                state["witch_burst_left_rounds"] = 0
+        return True
+    return False
+
 
 # 极速非回溯锚点扫描正则（替代 dotall .*? 回溯大正则）
 _RE_TURN_ANCHOR = re.compile(
     r"\[EDU_MODEL\] 更新育成数据\s*\{"
     r"|\[EDU_MODEL\]_LoadStory:\s+\d+\s+[^\s\t\r\n]+"
     r"|request_call:\s+education\.(?:cs_train|cs_decide|cs_buy_edu_item)\s*\{[^\r\n]*\}"
-    r"|dispatch:\s+education\.sc_train_result_end\s*\{"
+    r"|dispatch:\s+education\.(?:sc_train_result_end|sc_upgrade_building|sc_refresh_witch_burst)\s*\{"
 )
 _RE_WK_ANCHOR = re.compile(
     r"\[EDU_MODEL\] 更新育成数据\s*\{"
     r"|\[EDU_MODEL\]_LoadStory:\s+\d+\s+[^\s\t\r\n]+"
     r"|request_call:\s+education\.(?:cs_train|cs_decide|cs_select_edu_activity|cs_buy_edu_item|cs_exit_state)\s*\{[^\n]*\}"
+    r"|dispatch:\s+education\.(?:sc_upgrade_building|sc_refresh_witch_burst)\s*\{"
 )
 _RE_STORY_ANCHOR = re.compile(
     r"\[EDU_MODEL\] 更新育成数据\s*\{"
     r"|\[EDU_MODEL\]_LoadStory:\s+\d+\s+[^\s\t\r\n]+"
     r"|\[SCENARIO\]进入选择节点"
     r"|request_call:\s+education\.(?:cs_train|cs_decide|cs_buy_edu_item|cs_event_branch)\s*\{[^\n]*\}"
+    r"|dispatch:\s+education\.(?:sc_upgrade_building|sc_refresh_witch_burst)\s*\{"
 )
 _RE_ALL_ANCHOR = re.compile(
     r"\[EDU_MODEL\] 更新育成数据\s*\{"
     r"|\[EDU_MODEL\]_LoadStory:\s+\d+\s+[^\s\t\r\n]+"
     r"|\[SCENARIO\]进入选择节点"
     r"|request_call:\s+education\.(?:cs_train|cs_decide|cs_select_edu_activity|cs_buy_edu_item|cs_exit_state|cs_event_branch)\s*\{[^\r\n]*\}"
-    r"|dispatch:\s+education\.sc_train_result_end\s*\{"
+    r"|dispatch:\s+education\.(?:sc_train_result_end|sc_upgrade_building|sc_refresh_witch_burst)\s*\{"
 )
 
 
@@ -182,9 +238,379 @@ def iter_startup_edu_tokens(text: str):
         yield tok
 
 
+_RE_CS_START_EDU_LINE = re.compile(r"request_call:\s+education\.cs_start_education")
+_RE_LOG_TS_PREFIX = re.compile(r"\[(\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\]")
+_RE_DISPATCH_PROTO_LINE = re.compile(r"dispatch:\s*([a-zA-Z0-9_.]+)")
+_RE_SWITCH_STATE_15 = re.compile(r"\[EDU_MODEL\]_SwitchState\s+进入状态:\s*15\b")
+
+_STREAM_KEEP_DISPATCH_PROTOS = frozenset({
+    "education.sc_education_result",
+    "education.sc_train_result_end",
+    "education.sc_upgrade_building",
+    "education.sc_refresh_witch_burst",
+    "education.cs_select_edu_slot_machines",
+})
+
+_STREAM_KEEP_REQ_MARKERS = (
+    "education.cs_start_education",
+    "education.cs_restore_education",
+    "education.cs_end_education",
+    "education.cs_train",
+    "education.cs_decide",
+    "education.cs_select_edu_activity",
+    "education.cs_buy_edu_item",
+    "education.cs_exit_state",
+    "education.cs_event_branch",
+    "education.cs_select_team_building",
+    "education.cs_select_edu_slot_machines",
+)
+
+_MAX_STREAM_BLOCK_CHARS = 2 * 1024 * 1024
+
+
+def _line_opens_multiline_brace(line: str) -> int:
+    """若该行包含未闭合的 '{'（多行 Lua 表头），返回净大括号深度 (>0)；否则返回 0。"""
+    bpos = line.find("{")
+    if bpos == -1:
+        return 0
+    depth = line.count("{", bpos) - line.count("}", bpos)
+    return depth if depth > 0 else 0
+
+
+def _line_closes_multiline_block(line: str, depth: int, block_chars: int) -> bool:
+    if depth <= 0 or block_chars >= _MAX_STREAM_BLOCK_CHARS:
+        return True
+    if line.startswith("}"):
+        return True
+    if line.rstrip("\r\n") == "}":
+        return True
+    return False
+
+
+def inspect_log_prefix_boundary(log_path: str) -> tuple[bool, bool]:
+    """
+    O(1) 内存流式探测单份日志文件头部边界，替代整文件 f.read()：
+    返回 `(has_start, orphan_cont)`：
+      - `has_start`: 文件中是否出现 `request_call: education.cs_start_education`；
+      - `orphan_cont`: 首个 `cs_start_education` 之前（或整份文件无新开局时）是否存在跨文件续玩痕迹且尚未结算。
+    """
+    has_start = False
+    has_cont = False
+    has_settled = False
+
+    in_res_block = False
+    res_depth = 0
+    res_chars = 0
+    res_buf: list[str] = []
+
+    in_other_dispatch = False
+    other_depth = 0
+    other_chars = 0
+    recent_lines: deque[str] = deque(maxlen=6)
+    follow_new_rank_buf: list[str] = []
+    follow_rem = 0
+
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if _RE_CS_START_EDU_LINE.search(line):
+                    has_start = True
+                    break
+
+                is_new_log_hdr = line.startswith("[") and (_RE_LOG_TS_PREFIX.match(line) is not None)
+
+                if in_res_block:
+                    if is_new_log_hdr:
+                        if res_buf and has_education_result("".join(res_buf)):
+                            has_settled = True
+                        in_res_block = False
+                        res_buf.clear()
+                    else:
+                        res_buf.append(line)
+                        res_depth += line.count("{") - line.count("}")
+                        res_chars += len(line)
+                        if _line_closes_multiline_block(line, res_depth, res_chars):
+                            if has_education_result("".join(res_buf)):
+                                has_settled = True
+                            in_res_block = False
+                            res_buf.clear()
+                        continue
+
+                if in_other_dispatch:
+                    if is_new_log_hdr:
+                        in_other_dispatch = False
+                    else:
+                        other_depth += line.count("{") - line.count("}")
+                        other_chars += len(line)
+                        if _line_closes_multiline_block(line, other_depth, other_chars):
+                            in_other_dispatch = False
+                        continue
+
+                if follow_rem > 0:
+                    follow_new_rank_buf.append(line[:256])
+                    follow_rem -= 1
+                    if follow_rem == 0:
+                        if has_education_result("".join(follow_new_rank_buf)):
+                            has_settled = True
+                        follow_new_rank_buf.clear()
+
+                if "dispatch:" in line:
+                    dm = _RE_DISPATCH_PROTO_LINE.search(line)
+                    if dm:
+                        proto = dm.group(1)
+                        if proto == "education.sc_education_result":
+                            has_cont = True
+                            d = _line_opens_multiline_brace(line)
+                            if d > 0:
+                                in_res_block = True
+                                res_depth = d
+                                res_chars = len(line)
+                                res_buf = [line]
+                            elif has_education_result(line):
+                                has_settled = True
+                            continue
+                        d = _line_opens_multiline_brace(line)
+                        if d > 0:
+                            in_other_dispatch = True
+                            other_depth = d
+                            other_chars = len(line)
+                        continue
+
+                if not has_cont and (
+                    "cs_restore_education" in line
+                    or "education.cs_" in line
+                    or "education.sc_education_result" in line
+                    or "[EDU_MODEL]" in line
+                ):
+                    has_cont = True
+
+                if "new_rank" in line and not has_settled:
+                    if "dispatch:" not in line or "education.sc_education_result" in line:
+                        follow_new_rank_buf = list(recent_lines) + [line[:512]]
+                        follow_rem = 2
+                        if not _NON_EDU_NEW_RANK_CTX_RE.search(line):
+                            has_cont = True
+                else:
+                    recent_lines.append(line[:256])
+
+            if in_res_block and res_buf and not has_settled:
+                if has_education_result("".join(res_buf)):
+                    has_settled = True
+            if follow_new_rank_buf and not has_settled:
+                if has_education_result("".join(follow_new_rank_buf)):
+                    has_settled = True
+    except OSError:
+        return False, False
+
+    return has_start, bool(has_cont and not has_settled)
+
+
+def iter_compact_runs_from_log_file(log_path: str, *, need_prefix: bool = True):
+    """
+    逐行流式解析单份日志文件，按 `request_call: education.cs_start_education` 切分对局，
+    并剔除 90%+ 无关 Unity/大厅/通用效果噪声，仅保留战绩归档与离线回放所需的育成协议与 `[EDU_MODEL]` 块。
+    彻底消除大日志（数百 MB ~ 数 GB）整文件 `f.read()` 引发的 `MemoryError`。
+
+    按顺序产出：
+      - `("prefix", compact_prefix_text, prefix_has_cont)`（首个 `cs_start_education` 之前，或整文件无开局时在 EOF 产出；
+        当 `need_prefix=False` 时不缓冲前缀文本，`compact_prefix_text` 为 `""`）；
+      - `("run", run_index, compact_run_text)`（每局独立产出，1-indexed）。
+    """
+    cur_run_idx = 0
+    prefix_has_cont = False
+    prefix_emitted = False
+    chunks: list[str] = []
+
+    in_kept_block = False
+    kept_depth = 0
+    kept_chars = 0
+
+    in_other_dispatch = False
+    other_depth = 0
+    other_chars = 0
+
+    last_ts_marker = ""
+    emitted_ts_for_last = ""
+    recent_lines: deque[str] = deque(maxlen=6)
+    follow_lines_rem = 0
+
+    def _emit_line(ln: str, *, need_ts: bool = False) -> None:
+        nonlocal emitted_ts_for_last
+        if cur_run_idx == 0 and not need_prefix:
+            return
+        if need_ts and last_ts_marker and _RE_LOG_TS_PREFIX.search(ln) is None:
+            if emitted_ts_for_last != last_ts_marker:
+                chunks.append(last_ts_marker)
+                emitted_ts_for_last = last_ts_marker
+        chunks.append(ln)
+        if _RE_LOG_TS_PREFIX.search(ln) is not None:
+            emitted_ts_for_last = last_ts_marker
+
+    with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            if not line:
+                continue
+            is_ts_line = False
+            if line[0] == "[":
+                tm = _RE_LOG_TS_PREFIX.match(line)
+                if tm is not None:
+                    last_ts_marker = f"[{tm.group(1)}]\n"
+                    is_ts_line = True
+
+            # 1. 新局边界：无论当前处于何种块状态，立即收敛上一局并开启新局
+            if "cs_start_education" in line and _RE_CS_START_EDU_LINE.search(line):
+                in_kept_block = False
+                in_other_dispatch = False
+                follow_lines_rem = 0
+                recent_lines.clear()
+                if cur_run_idx == 0:
+                    prefix_emitted = True
+                    yield ("prefix", "".join(chunks) if need_prefix else "", prefix_has_cont)
+                else:
+                    yield ("run", cur_run_idx, "".join(chunks))
+                chunks = []
+                cur_run_idx += 1
+                emitted_ts_for_last = ""
+                _emit_line(line, need_ts=True)
+                d_start = _line_opens_multiline_brace(line)
+                if d_start > 0:
+                    in_kept_block = True
+                    kept_depth = d_start
+                    kept_chars = len(line)
+                continue
+
+            # 2. 多行保留块体内：整块透传直至大括号归零或遇到新日志头（容错截断文件）
+            if in_kept_block:
+                if is_ts_line:
+                    in_kept_block = False
+                else:
+                    _emit_line(line)
+                    kept_depth += line.count("{") - line.count("}")
+                    kept_chars += len(line)
+                    if _line_closes_multiline_block(line, kept_depth, kept_chars):
+                        in_kept_block = False
+                    continue
+
+            # 3. 非育成/冗余 dispatch 多行块体内：整块跳过，杜绝 PVP/队评 new_rank 混入
+            if in_other_dispatch:
+                if is_ts_line:
+                    in_other_dispatch = False
+                else:
+                    other_depth += line.count("{") - line.count("}")
+                    other_chars += len(line)
+                    if _line_closes_multiline_block(line, other_depth, other_chars):
+                        in_other_dispatch = False
+                    continue
+
+            # 4. 前缀续玩标记探测（即便 need_prefix=False 也保持准确）
+            if cur_run_idx == 0 and not prefix_has_cont:
+                if (
+                    "cs_restore_education" in line
+                    or "education.cs_" in line
+                    or "education.sc_education_result" in line
+                    or "[EDU_MODEL]" in line
+                ):
+                    prefix_has_cont = True
+                elif "new_rank" in line and "dispatch:" not in line and not _NON_EDU_NEW_RANK_CTX_RE.search(line):
+                    prefix_has_cont = True
+
+            # 5. dispatch: 协议头分流（保留 5 类育成回包，其余整块跳过）
+            if "dispatch:" in line:
+                dm = _RE_DISPATCH_PROTO_LINE.search(line)
+                if dm:
+                    proto = dm.group(1)
+                    if proto in _STREAM_KEEP_DISPATCH_PROTOS:
+                        _emit_line(line, need_ts=(proto == "education.sc_education_result"))
+                        d = _line_opens_multiline_brace(line)
+                        if d > 0:
+                            in_kept_block = True
+                            kept_depth = d
+                            kept_chars = len(line)
+                        recent_lines.clear()
+                        continue
+                    d = _line_opens_multiline_brace(line)
+                    if d > 0:
+                        in_other_dispatch = True
+                        other_depth = d
+                        other_chars = len(line)
+                    elif proto == "education.sc_refresh_education" and "experience_round" in line:
+                        # 单行 {experience_round = N} 供 _extract_note_superpower_stats 精确锚定 SwitchState 15 回合号
+                        _emit_line(line)
+                    recent_lines.clear()
+                    continue
+
+            # 6. [EDU_MODEL] 关键块与剧情加载
+            if "[EDU_MODEL]" in line:
+                if "[EDU_MODEL] 更新育成数据" in line or (
+                    "[EDU_MODEL]_SwitchState" in line and _RE_SWITCH_STATE_15.search(line) is not None
+                ):
+                    _emit_line(line, need_ts=True)
+                    d = _line_opens_multiline_brace(line)
+                    if d > 0:
+                        in_kept_block = True
+                        kept_depth = d
+                        kept_chars = len(line)
+                    recent_lines.clear()
+                    continue
+                if "[EDU_MODEL]_LoadStory:" in line:
+                    _emit_line(line)
+                    recent_lines.clear()
+                    continue
+
+            # 7. request_call: 育成操作请求
+            if "request_call:" in line and "education." in line:
+                if any(mk in line for mk in _STREAM_KEEP_REQ_MARKERS):
+                    _emit_line(line, need_ts=("cs_end_education" in line))
+                    d = _line_opens_multiline_brace(line)
+                    if d > 0:
+                        in_kept_block = True
+                        kept_depth = d
+                        kept_chars = len(line)
+                    recent_lines.clear()
+                    continue
+
+            # 8. 剧情分支选择锚点
+            if "[SCENARIO]进入选择节点" in line:
+                _emit_line(line)
+                recent_lines.clear()
+                continue
+
+            # 9. 独立兜底 new_rank（兼容无 sc_education_result 包头的极简单测，并附带紧邻上下文供防误判正则校验）
+            if "new_rank" in line:
+                if "dispatch:" not in line or "education.sc_education_result" in line:
+                    for ctx_ln in recent_lines:
+                        _emit_line(ctx_ln)
+                    recent_lines.clear()
+                    _emit_line(line, need_ts=True)
+                    follow_lines_rem = 2
+                    continue
+
+            # 10. 独立兜底 property_tbl（兼容极简片段）
+            if "property_tbl" in line:
+                _emit_line(line)
+                d = _line_opens_multiline_brace(line)
+                if d > 0:
+                    in_kept_block = True
+                    kept_depth = d
+                    kept_chars = len(line)
+                recent_lines.clear()
+                continue
+
+            if follow_lines_rem > 0:
+                _emit_line(line[:256])
+                follow_lines_rem -= 1
+            else:
+                recent_lines.append(line[:256])
+
+    if not prefix_emitted:
+        yield ("prefix", "".join(chunks) if need_prefix else "", prefix_has_cont)
+    elif cur_run_idx > 0:
+        yield ("run", cur_run_idx, "".join(chunks))
+
+
 def extract_stitched_run_segments(log_dir: str = LOG_DIR) -> list[dict]:
     """
-    按时间顺序扫描全部日志文件，以 cs_start_education 为新局起点，
+    按时间顺序流式扫描全部日志文件，以 cs_start_education 为新局起点，
     并将跨日志文件通过 cs_restore_education 续玩的半局自动拼接到上一局未结算的轨迹中。
     """
     if not log_dir or not os.path.isdir(log_dir):
@@ -193,42 +619,29 @@ def extract_stitched_run_segments(log_dir: str = LOG_DIR) -> list[dict]:
     stitched = []
 
     for lp in logs:
-        with open(lp, "r", encoding="utf-8", errors="ignore") as f:
-            txt = f.read()
-        if not txt:
+        bn = os.path.basename(lp)
+        need_pre = bool(stitched and not stitched[-1]["has_settled"])
+        try:
+            events = iter_compact_runs_from_log_file(lp, need_prefix=need_pre)
+            for ev in events:
+                if ev[0] == "prefix":
+                    _, prefix, has_cont = ev
+                    if prefix and stitched and not stitched[-1]["has_settled"] and has_cont:
+                        stitched[-1]["seg"] += "\n" + prefix
+                        stitched[-1]["end_log"] = bn
+                        if has_education_result(prefix) or has_education_result(stitched[-1]["seg"]):
+                            stitched[-1]["has_settled"] = True
+                else:
+                    _, ridx, seg = ev
+                    stitched.append({
+                        "log": bn,
+                        "end_log": bn,
+                        "run_index": ridx,
+                        "seg": seg,
+                        "has_settled": has_education_result(seg),
+                    })
+        except OSError:
             continue
-
-        starts = [m.start() for m in re.finditer(r"request_call:\s+education\.cs_start_education", txt)]
-        prefix = txt[:starts[0]] if starts else txt
-
-        # 若文件开头（首个 cs_start_education 之前）存在续玩/训练记录，且上一局尚未出现结算 new_rank，则拼接到上一局
-        if (
-            prefix
-            and stitched
-            and not stitched[-1]["has_settled"]
-            and (
-                "cs_restore_education" in prefix
-                or "education.cs_train" in prefix
-                or "education.sc_education_result" in prefix
-                or "new_rank" in prefix
-            )
-        ):
-            stitched[-1]["seg"] += "\n" + prefix
-            stitched[-1]["end_log"] = os.path.basename(lp)
-            if has_education_result(stitched[-1]["seg"]):
-                stitched[-1]["has_settled"] = True
-
-        for i, st in enumerate(starts):
-            ed = starts[i + 1] if i + 1 < len(starts) else len(txt)
-            seg = txt[st:ed]
-            has_settled = has_education_result(seg)
-            stitched.append({
-                "log": os.path.basename(lp),
-                "end_log": os.path.basename(lp),
-                "run_index": i + 1,
-                "seg": seg,
-                "has_settled": has_settled,
-            })
 
     return stitched
 
@@ -240,7 +653,7 @@ def extract_recent_stitched_run_segments(
     require_train: bool = True,
 ) -> list[dict]:
     """
-    倒序按需扫描最近日志文件，仅读取凑够 `need_runs` 局（含跨日志续玩自动拼接）所需的尾部 1~N 份日志，
+    倒序按需流式扫描最近日志文件，仅读取凑够 `need_runs` 局（含跨日志续玩自动拼接）所需的尾部 1~N 份日志，
     避免 `--replay-latest` 在数百 MB 历史日志目录中全量读入所有旧日志导致高内存与卡顿。
     返回按时间升序排列的已拼接对局列表（末尾即为最新局）。
     """
@@ -251,41 +664,33 @@ def extract_recent_stitched_run_segments(
         return []
     target_n = max(1, int(need_runs))
 
-    def _is_cont_prefix(txt_pre: str) -> bool:
-        return bool(
-            txt_pre
-            and (
-                "cs_restore_education" in txt_pre
-                or "education.cs_train" in txt_pre
-                or "education.sc_education_result" in txt_pre
-                or "new_rank" in txt_pre
-            )
-        )
-
     collected: list[dict] = []
     # 待向更早日志拼接的续玩后缀：tuple(suffix_text, end_log_name)
     pending_suffix: tuple[str, str] | None = None
 
     for lp in reversed(logs):
-        with open(lp, "r", encoding="utf-8", errors="ignore") as f:
-            txt = f.read()
-        if not txt:
-            continue
         base_name = os.path.basename(lp)
-        starts = [m.start() for m in re.finditer(r"request_call:\s+education\.cs_start_education", txt)]
-        prefix = txt[:starts[0]] if starts else txt
-
+        prefix = ""
+        prefix_has_cont = False
         file_runs: list[dict] = []
-        for i, st in enumerate(starts):
-            ed = starts[i + 1] if i + 1 < len(starts) else len(txt)
-            seg = txt[st:ed]
-            file_runs.append({
-                "log": base_name,
-                "end_log": base_name,
-                "run_index": i + 1,
-                "seg": seg,
-                "has_settled": has_education_result(seg),
-            })
+        try:
+            for ev in iter_compact_runs_from_log_file(lp, need_prefix=True):
+                if ev[0] == "prefix":
+                    _, prefix, prefix_has_cont = ev
+                else:
+                    _, ridx, seg = ev
+                    file_runs.append({
+                        "log": base_name,
+                        "end_log": base_name,
+                        "run_index": ridx,
+                        "seg": seg,
+                        "has_settled": has_education_result(seg),
+                    })
+        except OSError:
+            continue
+
+        if not prefix and not file_runs:
+            continue
 
         if pending_suffix is not None:
             suf_txt, suf_end_log = pending_suffix
@@ -293,12 +698,12 @@ def extract_recent_stitched_run_segments(
                 if not file_runs[-1]["has_settled"]:
                     file_runs[-1]["seg"] += "\n" + suf_txt
                     file_runs[-1]["end_log"] = suf_end_log
-                    if has_education_result(file_runs[-1]["seg"]):
+                    if has_education_result(suf_txt) or has_education_result(file_runs[-1]["seg"]):
                         file_runs[-1]["has_settled"] = True
                 pending_suffix = None
             else:
                 # 整份文件无新开局，把本文件作为更早的续玩中段合并后继续往回找起点
-                if _is_cont_prefix(prefix):
+                if prefix_has_cont and prefix:
                     pending_suffix = (prefix + "\n" + suf_txt, suf_end_log)
                 continue
 
@@ -306,7 +711,7 @@ def extract_recent_stitched_run_segments(
             collected = file_runs + collected
 
         # 若本文件开头还有跨日续玩前缀，先挂起到 pending_suffix（仅在仍需更多局时继续往回读）
-        if pending_suffix is None and _is_cont_prefix(prefix):
+        if pending_suffix is None and prefix_has_cont and prefix:
             pending_suffix = (prefix, base_name)
 
         matched_cnt = (
@@ -330,6 +735,8 @@ def parse_state_and_turns_from_text(text: str, return_final_state: bool = False)
 
     for tok, _ in _iter_anchored_tokens(text, _RE_TURN_ANCHOR, allow_cr=True):
         if tok.startswith("dispatch:"):
+            if _apply_blizzard_dispatch_token(state, tok):
+                continue
             if turns and turns[-1].get("actual_bonus_pct") is None and 1 <= turns[-1]["chosen_idx"] <= 6:
                 cm_res = _RE_CMD_IDX.search(tok)
                 if cm_res and int(cm_res.group(1)) != turns[-1]["chosen_idx"]:
@@ -348,12 +755,7 @@ def parse_state_and_turns_from_text(text: str, return_final_state: bool = False)
         if tok.startswith("[EDU_MODEL]_LoadStory:"):
             sm = _RE_LOAD_STORY.search(tok)
             if sm:
-                ev_id = sm.group(1)
-                state["cur_story"] = (ev_id, sm.group(2))
-                if ev_id == "70":
-                    state["fired_70"] = True
-                elif ev_id == "71":
-                    state["fired_71"] = True
+                apply_load_story_event(state, sm.group(1), sm.group(2))
             continue
         if tok.startswith("request_call:"):
             if "cs_buy_edu_item" in tok:
@@ -362,7 +764,7 @@ def parse_state_and_turns_from_text(text: str, return_final_state: bool = False)
                     iid = int(bm.group(1))
                     _apply_facility_book_purchase(state, iid)
                     if state.get("round_type", 1) == 1:
-                        inm = STORE_ITEM_CATALOG.get(iid, {}).get("name", f"道具#{iid}")
+                        inm = _get_store_item_name(iid)
                         bought_in_weekday.append(f"{inm}({iid})")
                 continue
             chosen_idx = None
@@ -457,15 +859,13 @@ def parse_weekend_turns_from_text(text: str):
     bought_in_turn = []
 
     for tok, end_pos in _iter_anchored_tokens(text, _RE_WK_ANCHOR, allow_cr=False):
+        if tok.startswith("dispatch:"):
+            _apply_blizzard_dispatch_token(state, tok)
+            continue
         if tok.startswith("[EDU_MODEL]_LoadStory:"):
             sm = _RE_LOAD_STORY.search(tok)
             if sm:
-                ev_id = sm.group(1)
-                state["cur_story"] = (ev_id, sm.group(2))
-                if ev_id == "70":
-                    state["fired_70"] = True
-                elif ev_id == "71":
-                    state["fired_71"] = True
+                apply_load_story_event(state, sm.group(1), sm.group(2))
             continue
         if tok.startswith("request_call:"):
             if "cs_train" in tok:
@@ -495,19 +895,19 @@ def parse_weekend_turns_from_text(text: str):
                     iid = int(bm.group(1))
                     _apply_facility_book_purchase(state, iid)
                     if state.get("round_type") == 2:
-                        inm = STORE_ITEM_CATALOG.get(iid, {}).get("name", f"道具#{iid}")
+                        inm = _get_store_item_name(iid)
                         bought_in_turn.append(f"{inm}({iid})")
             elif "cs_select_edu_activity" in tok and pending_weekend_snapshot:
                 am = _RE_ACTIVITY_IDS.search(tok)
                 if am:
                     b_id, s_id = int(am.group(1)), int(am.group(2))
-                    # 检查是否只是点进 6号扭蛋/3号街机看一眼就退出（含关窗未买再转选其它建筑）
+                    # 检查是否只是点进扭蛋(6/12)或街机(3/11)看一眼就退出（含关窗未买再转选其它建筑）
                     after_s = text[end_pos:end_pos + 180000]
                     nxt_c = _RE_NEXT_ACT_OR_EXIT.search(after_s)
                     if nxt_c and "cs_exit_state" in nxt_c.group(0):
                         continue
                     chosen_gasha_idx = None
-                    if b_id == 6:
+                    if b_id in (6, 12):
                         bound_end = nxt_c.start() if nxt_c else len(after_s)
                         gbm = _RE_SELECT_TEAM_BLDG_IDX.search(after_s[:bound_end])
                         if gbm:
@@ -556,15 +956,13 @@ def parse_story_turns_from_text(text: str):
     pending_story_snap = None
 
     for tok, _ in _iter_anchored_tokens(text, _RE_STORY_ANCHOR, allow_cr=False):
+        if tok.startswith("dispatch:"):
+            _apply_blizzard_dispatch_token(state, tok)
+            continue
         if tok.startswith("[EDU_MODEL]_LoadStory:"):
             sm = _RE_LOAD_STORY.search(tok)
             if sm:
-                ev_id = sm.group(1)
-                state["cur_story"] = (ev_id, sm.group(2))
-                if ev_id == "70":
-                    state["fired_70"] = True
-                elif ev_id == "71":
-                    state["fired_71"] = True
+                apply_load_story_event(state, sm.group(1), sm.group(2))
             pending_story_snap = None
             continue
         if tok == "[SCENARIO]进入选择节点":
@@ -627,6 +1025,8 @@ def parse_run_all_from_text(text: str) -> tuple[list, dict, list, list]:
     for tok, end_pos in _iter_anchored_tokens(text, _RE_ALL_ANCHOR, allow_cr=True):
 
         if tok.startswith("dispatch:"):
+            if _apply_blizzard_dispatch_token(state, tok):
+                continue
             if turns and turns[-1].get("actual_bonus_pct") is None and 1 <= turns[-1]["chosen_idx"] <= 6:
                 cm_res = _RE_CMD_IDX.search(tok)
                 if cm_res and int(cm_res.group(1)) != turns[-1]["chosen_idx"]:
@@ -646,12 +1046,7 @@ def parse_run_all_from_text(text: str) -> tuple[list, dict, list, list]:
         if tok.startswith("[EDU_MODEL]_LoadStory:"):
             sm = _RE_LOAD_STORY.search(tok)
             if sm:
-                ev_id = sm.group(1)
-                state["cur_story"] = (ev_id, sm.group(2))
-                if ev_id == "70":
-                    state["fired_70"] = True
-                elif ev_id == "71":
-                    state["fired_71"] = True
+                apply_load_story_event(state, sm.group(1), sm.group(2))
             pending_story_snap = None
             continue
 
@@ -670,7 +1065,7 @@ def parse_run_all_from_text(text: str) -> tuple[list, dict, list, list]:
                     _apply_facility_book_purchase(state, iid)
                     state["train_counts"] = wk_train_counts
                     _apply_facility_book_purchase(state, iid)
-                    inm = STORE_ITEM_CATALOG.get(iid, {}).get("name", f"道具#{iid}")
+                    inm = _get_store_item_name(iid)
                     if state.get("round_type", 1) == 1:
                         bought_in_weekday.append(f"{inm}({iid})")
                     elif state.get("round_type") == 2:
@@ -705,7 +1100,7 @@ def parse_run_all_from_text(text: str) -> tuple[list, dict, list, list]:
                         if nxt_c and "cs_exit_state" in nxt_c.group(0):
                             continue
                         chosen_gasha_idx = None
-                        if b_id == 6:
+                        if b_id in (6, 12):
                             bound_end = nxt_c.start() if nxt_c else len(after_s)
                             gbm = _RE_SELECT_TEAM_BLDG_IDX.search(after_s[:bound_end])
                             if gbm:
@@ -851,6 +1246,9 @@ def replay_last_run(strategy_name="training_flow", run_offset: int = 1):
     res_ranks = extract_education_result_ranks(seg)
     final_rank = res_ranks[-1] if res_ranks else final_st.get("rank", 0)
     lineup_str = format_lineup_summary(final_st) or "未知阵容"
+    ch_id = int(final_st.get("chapter_cfg_id", 5) or 5)
+    is_blizz = is_blizzard_chapter(ch_id)
+    mode_label = "雪原普通(ch7)" if ch_id == 7 else ("雪原大师(ch6)" if ch_id == 6 else f"东部(ch{ch_id})")
     _, w3_final = get_whistle_step(final_st)
 
     # 1. 结算体检与水桶底盘诊断
@@ -890,7 +1288,7 @@ def replay_last_run(strategy_name="training_flow", run_offset: int = 1):
     )
     print("=" * 88)
     print(
-        f"📌 【一、结算总览】最终评分: {final_rank} 分 | 六维总和: {stat_sum} | 5人阵容: {lineup_str}"
+        f"📌 【一、结算总览】剧本: {mode_label} | 最终评分: {final_rank} 分 | 六维总和: {stat_sum} | 5人阵容: {lineup_str}"
     )
     sat_train_cnt = sum(1 for t in turns if t.get("is_weekend_train"))
     weekday_train_cnt = len(turns) - sat_train_cnt
@@ -899,9 +1297,21 @@ def replay_last_run(strategy_name="training_flow", run_offset: int = 1):
         if sat_train_cnt > 0
         else f"平时训练: {len(turns)} 训 (休息 {click_dist.get(0, 0)} 次)"
     )
-    print(
-        f"   • 经理爆发: {final_st['mgr_explosive']} 次 | 哨子状态: {w3_final} | {train_summary_str}"
-    )
+    if is_blizz:
+        m_lvs = final_st.get("building_levels_by_mat") or {}
+        lamp_s = (
+            f"薪火之灯({final_st.get('lamp_awake_level', 0)}★{final_st.get('lamp_break_level', 0)}破·熟度{final_st.get('lamp_trammel', 0)})"
+            if final_st.get("has_lamp")
+            else "未带薪火之灯"
+        )
+        print(
+            f"   • 终局温度: {final_st.get('temperature')}°C | 建筑: 球场Lv{m_lvs.get(23, 0)}/餐车Lv{m_lvs.get(22, 0)}/营舍Lv{m_lvs.get(21, 0)} "
+            f"(汇总Lv{final_st.get('building_total_level', 0)}) | {lamp_s} | {train_summary_str}"
+        )
+    else:
+        print(
+            f"   • 经理爆发: {final_st['mgr_explosive']} 次 | 哨子状态: {w3_final} | {train_summary_str}"
+        )
     print(f"   • 期末六维: {' | '.join(stat_cells[:3])}")
     print(f"              {' | '.join(stat_cells[3:])}")
     print(f"   • 设施等级: {' | '.join(fac_strs)}")
@@ -951,11 +1361,18 @@ def replay_last_run(strategy_name="training_flow", run_offset: int = 1):
         for t, best, chosen, diff, shop_tip in suboptimal_turns[:5]:
             st = t["state"]
             props_str = " ".join(f"{STAT_NAMES[k]}:{v}" for k, v in sorted(st["props"].items()))
-            _, w3_str = get_whistle_step(st)
+            if is_blizz:
+                t_val = st.get("temperature")
+                temp_tag = f"🌡{t_val}°C" if t_val is not None else "🌡-"
+                wb_tag = " · 🏮雪灯祭" if st.get("witch_burst") else ""
+                status_seg = f"{temp_tag}{wb_tag}"
+            else:
+                _, w3_str = get_whistle_step(st)
+                status_seg = f"经理:{st['mgr_energy']}/3 爆{st['mgr_explosive']} ({w3_str})"
             bought_str = f" | 已买:{'、'.join(t['bought_items'])}" if t.get("bought_items") else ""
             sat_badge = " · ⚡周六加训" if t.get("is_weekend_train") else ""
             print(
-                f"  • [第 {t['turn_no']:02d} 训{sat_badge} | ⚡{st['ps']} 💰{st['gold']} | 经理:{st['mgr_energy']}/3 爆{st['mgr_explosive']} ({w3_str}){bought_str}] ({props_str})"
+                f"  • [第 {t['turn_no']:02d} 训{sat_badge} | ⚡{st['ps']} 💰{st['gold']} | {status_seg}{bought_str}] ({props_str})"
             )
             print(f"    ❌ 实操选了 [{chosen['name']}] (EV {chosen['score']:.1f}): {chosen['reasons']}")
             print(f"    👑 星奈首选 [{best['name']}] (EV {best['score']:.1f}, 差 -{diff:.1f} EV): {best['reasons']}")
@@ -975,6 +1392,10 @@ def replay_last_run(strategy_name="training_flow", run_offset: int = 1):
             (1, 14): "🧺1号·外出野餐(+70体)",
             (1, 13): "🚣1号·公园划船(+30体)",
             (1, 1): "🚣1号·公园划船(+30体)",
+            **{
+                k: f"{v['name']}"
+                for k, v in BLIZZARD_WEEKEND_OPTIONS.items()
+            },
         }
         wk_match_cnt = 0
         gasha_total_cnt = 0
@@ -985,17 +1406,18 @@ def replay_last_run(strategy_name="training_flow", run_offset: int = 1):
         for wt in wk_turns:
             wk_adv = evaluate_weekend_and_shop(wt["state"], strategy)
             c_act = wt["chosen_act"]
-            best_act = wk_adv.get("best_act")
+            best_act_raw = (wk_adv.get("blizzard_best_act") or wk_adv.get("best_act")) if is_blizz else wk_adv.get("best_act")
+            best_act = tuple(best_act_raw) if best_act_raw else None
             best_ev = wk_adv.get("best_ev", 0.0)
             act_map = wk_adv.get("act_ev_map", {})
             chosen_route_info = act_map.get(c_act)
             chosen_ev = chosen_route_info["total_ev"] if chosen_route_info else (best_ev - 25.0)
             ev_gap = max(0.0, best_ev - chosen_ev)
 
-            # 检查若进了 6号扭蛋，三选一机台是否选了当日最高 EV 那台
+            # 检查若进了扭蛋(6/12号)，三选一机台是否选了当日最高 EV 那台
             gasha_machine_note = ""
             gasha_machine_loss = 0.0
-            if c_act == (6, 17) and wk_adv.get("scored_gashapon"):
+            if c_act in ((6, 17), (12, 17)) and wk_adv.get("scored_gashapon"):
                 gasha_total_cnt += 1
                 sg = wk_adv["scored_gashapon"]
                 top_g = sg[0]

@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 r"""
-issue_reporter.py — 零 Token 安全反馈模块（支持 Cloudflare Worker 免登直投 + GitHub 预填 + 超级现场诊断包，纯标准库）
+issue_reporter.py — 零 Token 安全反馈模块（支持 Cloudflare Worker 免登直投 + 可选截图 + GitHub 预填 + 超级现场诊断包）
 
 核心设计：
 1. 客户端绝不内置任何 GitHub Personal Access Token；
    - 若 config/app_meta.json 配置了 `feedback_worker_url`，支持免登一键直投至自建 Cloudflare Worker，由服务端安全创建 GitHub Issue；
    - 若未配置或直连失败，自动无缝降级为「预填 GitHub New Issue 网页」或「复制群聊摘要 + 导出完整现场 zip」；
 2. 严格脱敏本机用户名、家目录路径（Linux `/home/<user>`、macOS `/Users/<user>`、Windows `C:\Users\<user>`）
-   以及任何形似 Token 的敏感片段，绝不打包个人账号池/本地路径配置；
-3. 超级现场诊断包 `hoopcoach_diag_YYYYMMDD_HHMMSS.zip` 包含：
+   以及任何形似 Token、漫游口令或游戏 UID 的敏感片段，绝不打包个人账号池/本地路径配置；
+3. 截图严格遵循「玩家主动触发 + 预览可见 + 随时可删」原则，绝不默认自动上传；
+4. 超级现场诊断包 `hoopcoach_diag_YYYYMMDD_HHMMSS.zip` 包含：
    - `diagnostic_env.json`（脱敏环境、窗口比例与 HUD 模式）
-   - `state_snapshot.json`（脱敏实时内存状态：训次/哨子标记/实带器材/商店货架等）
+   - `state_snapshot.json`（脱敏实时内存状态：训次/哨子标记/雪原建筑与电灯/实带器材/商店货架等）
    - `edu_log_compact.txt`（从本局开局起剥离 Unity/XLua 堆栈噪声后的整局精简关键协议日志）
    - `log_tail_sanitized.txt`（原始最新日志末尾 200 行脱敏片段）
    - `runtime_error_sanitized.log`（如有客户端运行异常日志）
@@ -21,6 +22,7 @@ issue_reporter.py — 零 Token 安全反馈模块（支持 Cloudflare Worker �
 
 from __future__ import annotations
 
+import base64
 import ctypes
 from datetime import datetime
 import getpass
@@ -29,6 +31,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -41,22 +44,86 @@ from typing import Callable, Optional
 
 try:
     import tkinter as tk
-    from tkinter import messagebox
+    from tkinter import filedialog, messagebox
 except ImportError:
     tk = None
+    filedialog = None
     messagebox = None
 
 import platform_compat as pc
+import storage_io
 
 APP_META_FILE = os.path.join(pc.CONFIG_DIR, "app_meta.json")
 MAX_GITHUB_ISSUE_URL_LEN = 7200
+DISCORD_INVITE_URL_DEFAULT = "https://discord.gg/h7N4PQKfF8"
+_LAUNCHER_UI_PREFS_REL = os.path.join("config", "launcher_ui.json")
 
+# 桌面弹窗与作战室网页共用的 5 项场景快捷配置（严格对齐跨模块契约）
+MANUAL_FEEDBACK_CATEGORIES: list[dict] = [
+    {
+        "key": "new_season",
+        "label": "❄️ 新剧本适配",
+        "prefix": "[新剧本]",
+        "gh_labels": ["bug", "new-season", "from-app"],
+        "placeholder": "雪原新剧本哪一幕出状况啦？比如温度提示、营地升级、电灯或温泉事件，直接说说现场～",
+        "mascot_quip": "雪原前线情报？快写下来，我这就记到战术板上！",
+    },
+    {
+        "key": "badge_offset",
+        "label": "📐 角标没出/偏了",
+        "prefix": "[角标偏移]",
+        "gh_labels": ["bug", "ui", "from-app"],
+        "placeholder": "角标在哪一页没出来或歪了呀？顺手点下方截一张游戏画面，一眼就能帮你对准位置～",
+        "mascot_quip": "角标跑偏或躲起来啦？顺手截一张画面，马上帮它归位！",
+    },
+    {
+        "key": "advice",
+        "label": "🧮 建议算得怪",
+        "prefix": "[策略建议]",
+        "gh_labels": ["enhancement", "from-app"],
+        "placeholder": "哪一回合的推荐让你觉得不对劲？比如训练打分、商店/扭蛋优先级或流派节奏，随便聊聊～",
+        "mascot_quip": "军师这步算歪了吗？说说你的打法思路，一起调得更准！",
+    },
+    {
+        "key": "recognition",
+        "label": "🃏 识别/战绩异常",
+        "prefix": "[识别异常]",
+        "gh_labels": ["bug", "from-app"],
+        "placeholder": "笔记/器材/阵容扫描漏认了，还是战绩没统计到？写下角色或卡片名，带张图更快定位～",
+        "mascot_quip": "笔记或战绩认错人啦？写下卡名或贴张图，立刻来修！",
+    },
+    {
+        "key": "feature",
+        "label": "💡 点子/许愿",
+        "prefix": "[建议]",
+        "gh_labels": ["enhancement", "from-app"],
+        "placeholder": "想要什么顺手的新功能、显示样式或配队小工具？想到什么就直接丢纸条过来～",
+        "mascot_quip": "有新点子要许愿？尽管递纸条，好玩的想法都记下！",
+    },
+]
+
+# 保留既有 4 元组结构 (key, label, prefix, gh_labels)，并补齐新赛季高频分类（100% 向后兼容）
 ISSUE_CATEGORIES = [
+    ("new_season", "❄️ 新剧本适配", "[新剧本]", "bug,new-season"),
+    ("badge_offset", "📐 角标没出/偏了", "[角标偏移]", "bug,ui"),
+    ("advice", "🧮 建议算得怪", "[策略建议]", "enhancement"),
+    ("recognition", "🃏 识别/战绩异常", "[识别异常]", "bug"),
+    ("feature", "💡 点子/许愿", "[建议]", "enhancement"),
     ("bug", "🐛 Bug 反馈", "[Bug]", "bug"),
-    ("badge_offset", "📐 角标位置偏移", "[角标偏移]", "bug,ui"),
-    ("feature", "💡 功能改进建议", "[建议]", "enhancement"),
     ("crash", "🚨 程序异常自动上报", "[自动报错]", "bug,auto-report"),
 ]
+
+_CATEGORY_FALLBACK_TITLES: dict[str, str] = {
+    "new_season": "新剧本适配问题",
+    "badge_offset": "角标显示或位置异常",
+    "advice": "策略建议反馈",
+    "recognition": "识别或战绩统计异常",
+    "feature": "功能改进建议",
+    "bug": "问题反馈",
+    "crash": "程序运行异常上报",
+}
+
+_MANUAL_CAT_BY_KEY: dict[str, dict] = {item["key"]: item for item in MANUAL_FEEDBACK_CATEGORIES}
 
 _COMPACT_LOG_SKIP_PREFIXES = (
     "\t",
@@ -104,17 +171,150 @@ _COMPACT_LOG_KEEP_KEYWORDS = (
     "edu_manager =",
     "ps =",
     "currency_list =",
+    # 新赛季「雪原越冬合训 (blizzard)」协议关键词
+    "chapter_cfg_id",
+    "building_id",
+    "building_cfg_id",
+    "building_level",
+    "building_consume",
+    "sc_upgrade_building",
+    "sc_refresh_witch_burst",
+    "blizzard",
+    "edu_chapter_blizzard_",
+    "weekdays_activity_material",
+    "temperature =",
+    "is_burst =",
 )
+
+# 亮/暗双色桌面反馈弹窗调色板（对齐 win_launcher.py 校园球馆战术板日/夜视觉体系）
+_PALETTE_LIGHT: dict[str, str] = {
+    "bg": "#F5F8FF",
+    "card": "#FFFFFF",
+    "well": "#EEF4FF",
+    "well_hover": "#DCE8FF",
+    "input_bg": "#F6F9FF",
+    "input_border": "#C4D6F5",
+    "input_focus": "#1B5BFF",
+    "border": "#2248A8",
+    "card_shadow": "#B8CEF8",
+    "divider": "#E2EAF8",
+    "ink": "#101B33",
+    "text_sec": "#435370",
+    "muted": "#6C7D9C",
+    "placeholder": "#8A9BB8",
+    "blue": "#1B5BFF",
+    "blue_dark": "#1139A6",
+    "blue_soft": "#E8F0FF",
+    "orange": "#FF5126",
+    "orange_dark": "#E03A12",
+    "gold": "#FFB703",
+    "bubble_bg": "#FFF8E6",
+    "bubble_border": "#E4B84D",
+    "bubble_fg": "#1E293B",
+    "bubble_meta": "#8A5A00",
+    "chip_bg": "#F2F6FD",
+    "chip_hover": "#E3EDFF",
+    "chip_border": "#D2DFF6",
+    "chip_fg": "#233454",
+    "chip_active_bg": "#1B5BFF",
+    "chip_active_fg": "#FFFFFF",
+    "chip_active_border": "#1139A6",
+    "chip_season_bg": "#E9F2FF",
+    "chip_season_border": "#7EB0FF",
+    "chip_season_fg": "#1139A6",
+    "ok_bg": "#E6FAF4",
+    "ok_border": "#8CE0C5",
+    "ok_fg": "#097A58",
+    "err_bg": "#FFF0F3",
+    "err_border": "#E11D48",
+    "err_fg": "#9F1239",
+    "warn_bg": "#FFF4E5",
+    "warn_border": "#F59E0B",
+    "warn_fg": "#9A3412",
+    "btn_sec_bg": "#EFF4FF",
+    "btn_sec_hover": "#DFEBFF",
+    "btn_sec_fg": "#1B2E52",
+    "btn_sec_border": "#C5D7F6",
+    "badge_bg": "#EEF4FF",
+    "badge_fg": "#1139A6",
+    "thumb_bg": "#F1F6FF",
+    "thumb_border": "#C4D6F5",
+    "menu_bg": "#FFFFFF",
+    "menu_border": "#B8CDF2",
+    "menu_fg": "#101B33",
+    "menu_active_bg": "#E8F0FF",
+    "menu_active_fg": "#1139A6",
+}
+
+_PALETTE_DARK: dict[str, str] = {
+    "bg": "#0D1424",
+    "card": "#152036",
+    "well": "#1C2A45",
+    "well_hover": "#26385B",
+    "input_bg": "#101A2D",
+    "input_border": "#2D426B",
+    "input_focus": "#4D8BFF",
+    "border": "#3B6FE8",
+    "card_shadow": "#070C18",
+    "divider": "#223250",
+    "ink": "#EEF4FF",
+    "text_sec": "#B4C4E0",
+    "muted": "#8195BA",
+    "placeholder": "#667BA0",
+    "blue": "#3B7BFF",
+    "blue_dark": "#2860E6",
+    "blue_soft": "#1B2B4B",
+    "orange": "#FF5D33",
+    "orange_dark": "#E8471E",
+    "gold": "#FFC42E",
+    "bubble_bg": "#262115",
+    "bubble_border": "#A87F24",
+    "bubble_fg": "#F5E7C4",
+    "bubble_meta": "#FFD66E",
+    "chip_bg": "#1B2842",
+    "chip_hover": "#253658",
+    "chip_border": "#2E4268",
+    "chip_fg": "#D5E2FA",
+    "chip_active_bg": "#2D6BFF",
+    "chip_active_fg": "#FFFFFF",
+    "chip_active_border": "#5A90FF",
+    "chip_season_bg": "#1A2E52",
+    "chip_season_border": "#4D8BFF",
+    "chip_season_fg": "#A8CBFF",
+    "ok_bg": "#103730",
+    "ok_border": "#1F6E5B",
+    "ok_fg": "#4AE3B5",
+    "err_bg": "#34131E",
+    "err_border": "#F43F5E",
+    "err_fg": "#FDA4AF",
+    "warn_bg": "#2E2111",
+    "warn_border": "#D97706",
+    "warn_fg": "#FCD34D",
+    "btn_sec_bg": "#1C2A45",
+    "btn_sec_hover": "#26385B",
+    "btn_sec_fg": "#DCE7FB",
+    "btn_sec_border": "#30456E",
+    "badge_bg": "#1B2740",
+    "badge_fg": "#9DC0FF",
+    "thumb_bg": "#101A2D",
+    "thumb_border": "#2D426B",
+    "menu_bg": "#152036",
+    "menu_border": "#3B5994",
+    "menu_fg": "#EEF4FF",
+    "menu_active_bg": "#243658",
+    "menu_active_fg": "#FFFFFF",
+}
 
 
 def load_app_meta() -> dict:
-    """读取 config/app_meta.json（版本号、公开 GitHub 仓库及可选反馈 Worker 地址）。"""
+    """读取 config/app_meta.json（版本号、公开 GitHub 仓库、Discord 社群与可选反馈 Worker 地址）。"""
     meta = {
         "app_name": "HoopCoach",
         "version": "v0.11.0",
         "github_repo": "",
         "feedback_worker_url": "",
         "feedback_app_key": "",
+        "discord_url": DISCORD_INVITE_URL_DEFAULT,
     }
     if os.path.isfile(APP_META_FILE):
         try:
@@ -124,6 +324,8 @@ def load_app_meta() -> dict:
                 for k in ("app_name", "version", "github_repo", "feedback_worker_url", "feedback_app_key"):
                     if k in disk and isinstance(disk[k], str):
                         meta[k] = disk[k].strip()
+                if isinstance(disk.get("discord_url"), str) and disk["discord_url"].strip():
+                    meta["discord_url"] = disk["discord_url"].strip()
         except Exception:
             pass
     return meta
@@ -229,6 +431,247 @@ def sanitize_recursive(obj):
 _sanitize_recursive = sanitize_recursive
 
 
+_STRIP_EDGE_PUNCT = " \t\r\n，。、！？!?,.:;；：\"'“”‘’()（）[]【】~～-—·•"
+
+
+def derive_title_from_description(
+    description: str,
+    category_key: str = "bug",
+    max_len: int = 36,
+) -> str:
+    """从正文首句干净提炼短标题（去首尾空白/标点/换行；正文为空时按分类返回自然兜底短语）。"""
+    limit = max(6, int(max_len or 36))
+    clean_text = sanitize_text(str(description or ""))
+    chosen = ""
+    for raw_ln in clean_text.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        # 去除 Markdown 标题 / 列表前缀
+        ln = re.sub(r"^(?:[#>*•\-]+\s*|\d+[.、)]\s*)+", "", ln).strip()
+        ln = re.sub(r"\s+", " ", ln)
+        ln = ln.strip(_STRIP_EDGE_PUNCT)
+        if ln:
+            chosen = ln
+            break
+
+    if not chosen:
+        fallback = _CATEGORY_FALLBACK_TITLES.get(category_key, _CATEGORY_FALLBACK_TITLES["bug"])
+        return fallback[:limit]
+
+    if len(chosen) <= limit:
+        return chosen
+
+    # 若首行包含句末标点且首句长度适中，优先截取完整首句
+    first_clause = re.split(r"[。！？!?;；]", chosen, maxsplit=1)[0].strip(_STRIP_EDGE_PUNCT)
+    if 6 <= len(first_clause) <= limit:
+        return first_clause
+
+    cut = chosen[: max(1, limit - 1)].rstrip(_STRIP_EDGE_PUNCT)
+    if not cut:
+        cut = chosen[: max(1, limit - 1)]
+    return f"{cut}…"
+
+
+def encode_screenshot_for_upload(
+    source,
+    *,
+    max_width: int = 1024,
+    max_bytes: int = 180_000,
+) -> tuple[str, str, bytes]:
+    """
+    将玩家主动提供的图片压缩为轻量 JPEG + Base64（不含 data URL 前缀）：
+    - `source` 兼容 PNG/JPEG 等图片字节或 `PIL.Image.Image`；
+    - 自动转 RGB（透明通道铺白底）、等比缩至 `width <= max_width`、按质量阶梯（84 -> 72 -> 60 -> 48）
+      及必要时二次缩宽严格收敛至 `<= max_bytes`；
+    - 缺失 Pillow 或无效输入时安全返回 `("", "", b"")`。
+    """
+    if source is None:
+        return "", "", b""
+    try:
+        from PIL import Image  # type: ignore
+    except Exception:
+        return "", "", b""
+
+    max_w = max(64, int(max_width or 1024))
+    limit_bytes = max(2048, int(max_bytes or 180_000))
+
+    try:
+        img = None
+        if isinstance(source, Image.Image):
+            img = source.copy()
+        elif isinstance(source, (bytes, bytearray, memoryview)):
+            raw = bytes(source)
+            if len(raw) < 16:
+                return "", "", b""
+            with Image.open(io.BytesIO(raw)) as opened:
+                opened.load()
+                img = opened.copy()
+        else:
+            return "", "", b""
+
+        if img is None or img.width < 2 or img.height < 2:
+            return "", "", b""
+
+        # 安全转 RGB，防止透明 PNG 变黑底
+        if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+            rgba = img.convert("RGBA")
+            bg = Image.new("RGB", rgba.size, (255, 255, 255))
+            bg.paste(rgba, mask=rgba.split()[-1])
+            img = bg
+        elif img.mode != "RGB":
+            img = img.convert("RGB")
+
+        resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.LANCZOS)
+        if img.width > max_w:
+            new_h = max(1, int(round(img.height * (float(max_w) / float(img.width)))))
+            img = img.resize((max_w, new_h), resample)
+
+        def _save_jpeg(im, quality: int) -> bytes:
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=quality, optimize=True)
+            return buf.getvalue()
+
+        # 第一轮：当前尺寸下按 84 -> 72 -> 60 -> 48 阶梯压缩
+        for q in (84, 72, 60, 48):
+            data = _save_jpeg(img, q)
+            if len(data) <= limit_bytes:
+                return base64.b64encode(data).decode("ascii"), "image/jpeg", data
+
+        # 第二轮：遇到高分辨率或复杂噪点图，逐步二次缩宽直至严格收敛 <= limit_bytes
+        cur = img
+        for _ in range(10):
+            next_w = max(64, int(round(cur.width * 0.78)))
+            if next_w >= cur.width:
+                next_w = max(48, cur.width - 32)
+            next_h = max(1, int(round(cur.height * (float(next_w) / float(cur.width)))))
+            cur = cur.resize((next_w, next_h), resample)
+            for q in (72, 60, 48, 36, 28):
+                data = _save_jpeg(cur, q)
+                if len(data) <= limit_bytes:
+                    return base64.b64encode(data).decode("ascii"), "image/jpeg", data
+            if cur.width <= 64:
+                break
+
+        return "", "", b""
+    except Exception:
+        return "", "", b""
+
+
+_CLIPBOARD_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
+
+
+def grab_clipboard_image() -> bytes:
+    """
+    从系统剪贴板读取图片（支持截图位图或复制的本地单张图片文件路径），返回 PNG 字节；
+    非图片内容、无 Pillow 或无头环境下静默返回 `b""`。
+    """
+    try:
+        from PIL import Image, ImageGrab  # type: ignore
+    except Exception:
+        return b""
+
+    try:
+        clip = ImageGrab.grabclipboard()
+    except Exception:
+        return b""
+
+    if clip is None:
+        return b""
+
+    try:
+        if isinstance(clip, Image.Image):
+            buf = io.BytesIO()
+            clip.save(buf, format="PNG")
+            return buf.getvalue()
+
+        if isinstance(clip, (list, tuple)):
+            for item in clip:
+                if not isinstance(item, str):
+                    continue
+                fp = item.strip()
+                if not fp or not os.path.isfile(fp):
+                    continue
+                if not fp.lower().endswith(_CLIPBOARD_IMAGE_EXTS):
+                    continue
+                try:
+                    if os.path.getsize(fp) > 25 * 1024 * 1024:
+                        continue
+                    with Image.open(fp) as im:
+                        im.load()
+                        buf = io.BytesIO()
+                        im.save(buf, format="PNG")
+                        return buf.getvalue()
+                except Exception:
+                    continue
+    except Exception:
+        return b""
+    return b""
+
+
+def load_feedback_prefs(base_dir: Optional[str] = None) -> dict:
+    """读取 config/launcher_ui.json 中的反馈记忆（署名昵称与本地提交计数），缺省安全返回默认值。"""
+    root = base_dir or pc.BASE_DIR
+    path = os.path.join(root, _LAUNCHER_UI_PREFS_REL)
+    out = {"feedback_reporter_note": "", "feedback_submit_count": 0}
+    if not os.path.isfile(path):
+        return out
+    try:
+        with storage_io.path_lock(path):
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        if isinstance(data, dict):
+            raw_note = data.get("feedback_reporter_note")
+            if isinstance(raw_note, str):
+                out["feedback_reporter_note"] = sanitize_text(raw_note.strip())[:120]
+            raw_cnt = data.get("feedback_submit_count")
+            try:
+                out["feedback_submit_count"] = max(0, int(raw_cnt or 0))
+            except Exception:
+                out["feedback_submit_count"] = 0
+    except Exception:
+        pass
+    return out
+
+
+def record_feedback_submission(reporter_note: str = "", base_dir: Optional[str] = None) -> int:
+    """
+    增量更新 config/launcher_ui.json 的反馈提交计数与署名记忆（绝不覆写 mascot_char_id / theme_mode 等既有键）。
+    返回递增后的总次数。
+    """
+    root = base_dir or pc.BASE_DIR
+    path = os.path.join(root, _LAUNCHER_UI_PREFS_REL)
+    clean_note = sanitize_text((reporter_note or "").strip())[:120]
+
+    try:
+        with storage_io.path_lock(path):
+            disk: dict = {}
+            if os.path.isfile(path):
+                with open(path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    disk = loaded
+                else:
+                    # 异常格式不强行覆盖未知文件
+                    return 1
+
+            prev_cnt = 0
+            try:
+                prev_cnt = max(0, int(disk.get("feedback_submit_count") or 0))
+            except Exception:
+                prev_cnt = 0
+            new_cnt = prev_cnt + 1
+            disk["feedback_submit_count"] = new_cnt
+            if clean_note:
+                disk["feedback_reporter_note"] = clean_note
+            else:
+                disk.setdefault("feedback_reporter_note", "")
+            storage_io.atomic_write_json(path, disk, indent=2)
+            return new_cnt
+    except Exception:
+        return 1
+
+
 def _detect_screen_and_dpi() -> tuple[str, float]:
     """探测屏幕分辨率与 DPI 缩放比例（纯只读）。"""
     dpi_scale = 1.0
@@ -257,10 +700,23 @@ def _detect_screen_and_dpi() -> tuple[str, float]:
 
 
 def build_state_snapshot(state: Optional[dict], extra: Optional[dict] = None) -> dict:
-    """提取脱敏后的实时育成内存状态快照，帮助快速定位状态机/事件/器材/商店类 Bug。"""
+    """提取脱敏后的实时育成内存状态快照，帮助快速定位状态机/雪原新剧本/事件/器材/商店类 Bug。"""
     if not isinstance(state, dict):
         return {}
+
+    chapter_cfg_id = int(state.get("chapter_cfg_id") or 5)
+    b_data = state.get("blizzard_data")
+    b_opts = b_data.get("option_list") if isinstance(b_data, dict) else None
+    blizzard_opt_cnt = (
+        len(b_opts) if isinstance(b_opts, (list, tuple)) else int(state.get("blizzard_option_count") or 0)
+    )
+    lamp_fired = sorted(
+        (int(x) if str(x).isdigit() else str(x) for x in (state.get("lamp_fired_events") or ())),
+        key=lambda v: str(v),
+    )
+
     snap = {
+        "chapter_cfg_id": chapter_cfg_id,
         "round": int(state.get("round") or 0),
         "exp_round": int(state.get("exp_round") or 0),
         "round_type": int(state.get("round_type") or 1),
@@ -303,7 +759,19 @@ def build_state_snapshot(state: Optional[dict], extra: Optional[dict] = None) ->
         "gasha_refreshed_in_session": bool(state.get("gasha_refreshed_in_session", False)),
         "ycjm_scene": str(state.get("ycjm_scene") or ""),
         "active_ui_views": sorted(str(v) for v in (state.get("active_ui_views") or [])),
+        # 新赛季「雪原越冬合训」状态字段（老剧本保持安全零值）
+        "building_total_level": int(state.get("building_total_level") or 0),
+        "building_levels": {str(k): int(v) for k, v in (state.get("building_levels") or {}).items()},
+        "building_materials": {str(k): int(v) for k, v in (state.get("building_materials") or {}).items()},
+        "has_lamp": bool(state.get("has_lamp", False)),
+        "lamp_trammel": int(state.get("lamp_trammel") or 0),
+        "lamp_fired_events": lamp_fired,
+        "blizzard_option_count": blizzard_opt_cnt,
     }
+    if chapter_cfg_id in (6, 7) or state.get("temperature") is not None:
+        snap["temperature"] = state.get("temperature")
+        snap["temperature_tier"] = str(state.get("temperature_tier") or "")
+        snap["witch_burst"] = bool(state.get("witch_burst", False))
     if isinstance(extra, dict):
         snap.update(extra)
     return _sanitize_recursive(snap)
@@ -350,6 +818,7 @@ def collect_diagnostic_info(app_context: Optional[dict] = None) -> dict:
         "focus_stat": ctx.get("focus_stat"),
         "focus_bonus": ctx.get("focus_bonus"),
         "active_view_mode": ctx.get("active_view_mode") or "unknown",
+        "last_active_view_mode": str(ctx.get("last_active_view_mode") or "").strip(),
         "round": ctx.get("round", 0),
         "exp_round": ctx.get("exp_round", 0),
         "round_type": ctx.get("round_type", 1),
@@ -561,17 +1030,26 @@ def export_diagnostic_zip(
     return zip_path
 
 
+def _format_scene_mode_label(safe_d: dict) -> str:
+    view_mode = str(safe_d.get("active_view_mode") or "unknown")
+    last_view = str(safe_d.get("last_active_view_mode") or "").strip()
+    if view_mode == "hidden" and last_view and last_view != "hidden":
+        return f"hidden (切窗前: {last_view})"
+    return view_mode
+
+
 def _format_env_lines(diag_info: Optional[dict]) -> str:
     if not diag_info:
         return ""
     safe_d = _sanitize_recursive(diag_info)
+    scene_label = _format_scene_mode_label(safe_d)
     lines = [
         f"- **版本**: `{safe_d.get('version', 'unknown')}` (exe={safe_d.get('frozen_exe')})",
         f"- **系统**: `{safe_d.get('os', 'unknown')}` / Python `{safe_d.get('python', '')}`",
         f"- **屏幕 / DPI**: `{safe_d.get('screen_resolution', '未知')}` @ `{safe_d.get('dpi_scale', 1.0)}x`",
         f"- **游戏客户区**: `{safe_d.get('game_client_size', '未知')}` (比例 `{safe_d.get('game_aspect_ratio')}`, 16:9内容盒 `{safe_d.get('content_box_size')}`)",
         f"- **HUD 状态**: `{safe_d.get('hud_mode', 'unknown')}` | Pillow=`{safe_d.get('pil_available')}` | 焦点跟随=`{safe_d.get('follow_game_focus')}`",
-        f"- **策略与场景**: 流派=`{safe_d.get('strategy')}` | 偏科=`{safe_d.get('focus_stat')}`×`{safe_d.get('focus_bonus')}` | 场景=`{safe_d.get('active_view_mode')}` (第{safe_d.get('round')}训 / R{safe_d.get('exp_round')})",
+        f"- **策略与场景**: 流派=`{safe_d.get('strategy')}` | 偏科=`{safe_d.get('focus_stat')}`×`{safe_d.get('focus_bonus')}` | 场景=`{scene_label}` (第{safe_d.get('round')}训 / R{safe_d.get('exp_round')})",
     ]
     return "\n".join(lines)
 
@@ -660,12 +1138,15 @@ def build_chat_summary(
     """生成适合粘贴分享或附带到 Issue 的精简脱敏诊断摘要。"""
     prefix = next((pfx for k, _lbl, pfx, _lb in ISSUE_CATEGORIES if k == category_key), "[Bug]")
     safe_d = _sanitize_recursive(diag_info or {})
-    clean_title = sanitize_text((title or "").strip()) or "未填标题"
-    clean_desc = sanitize_text((description or "").strip()) or "（见截图/诊断包）"
+    clean_desc = sanitize_text((description or "").strip())
+    clean_title = sanitize_text((title or "").strip()) or (
+        derive_title_from_description(clean_desc, category_key) if clean_desc else "未填标题"
+    )
+    scene_label = _format_scene_mode_label(safe_d)
     lines = [
         f"{prefix} {clean_title}",
-        f"版本：{safe_d.get('version', 'unknown')} | 系统：{safe_d.get('os', '')} | 场景：{safe_d.get('active_view_mode', 'unknown')} (第{safe_d.get('round', 0)}训/R{safe_d.get('exp_round', 0)})",
-        f"说明：{clean_desc}",
+        f"版本：{safe_d.get('version', 'unknown')} | 系统：{safe_d.get('os', '')} | 场景：{scene_label} (第{safe_d.get('round', 0)}训/R{safe_d.get('exp_round', 0)})",
+        f"说明：{clean_desc or '（见截图/诊断包）'}",
     ]
     if zip_filename:
         lines.append(f"现场诊断包：{sanitize_text(os.path.basename(zip_filename))}（可一并附带至 GitHub Issue）")
@@ -686,11 +1167,14 @@ def submit_feedback_via_worker(
     reporter_note: str = "",
     app_key: str = "",
     timeout: float = 15.0,
+    screenshot_b64: str = "",
+    screenshot_mime: str = "",
+    source: str = "desktop",
 ) -> tuple[bool, dict]:
     """
     通过自建 Cloudflare Worker 免登一键提交结构化脱敏反馈至 GitHub Issue。
     返回 `(ok, result_dict)`：
-    - 成功：`ok=True`, `result_dict={"issue_number": ..., "issue_url": ...}`
+    - 成功：`ok=True`, `result_dict={"issue_number": ..., "issue_url": ..., ...}`
     - 失败：`ok=False`, `result_dict={"error": ...}`
     """
     base = (worker_url or "").strip().rstrip("/")
@@ -699,14 +1183,18 @@ def submit_feedback_via_worker(
 
     endpoint = base if base.endswith("/api/feedback") else f"{base}/api/feedback"
     clean_title = sanitize_text((title or "").strip())
+    clean_desc = sanitize_text((description or "").strip())
+    if not clean_title and not clean_desc:
+        return False, {"error": "请先简单写几句内容或标题"}
     if not clean_title:
-        return False, {"error": "请先填写简短标题"}
+        clean_title = derive_title_from_description(clean_desc, category_key)
 
     payload: dict = {
         "category": category_key,
         "title": clean_title,
-        "description": sanitize_text((description or "").strip()),
+        "description": clean_desc,
         "reporter_note": sanitize_text((reporter_note or "").strip()),
+        "source": (str(source or "desktop").strip() or "desktop")[:32],
     }
     if include_diag:
         payload["env_markdown"] = _format_env_lines(diag_info)
@@ -718,6 +1206,23 @@ def submit_feedback_via_worker(
         err_txt = _read_sanitized_runtime_error_log(runtime_error_path, max_chars=5000)
         if err_txt:
             payload["runtime_error"] = err_txt
+
+    shot_b64 = str(screenshot_b64 or "").strip()
+    shot_mime = str(screenshot_mime or "").strip().lower()
+    if shot_b64.startswith("data:"):
+        m_data = re.match(r"^data:(image/[a-zA-Z0-9.+-]+);base64,(.*)$", shot_b64, re.S)
+        if m_data:
+            if not shot_mime:
+                shot_mime = m_data.group(1).strip().lower()
+            shot_b64 = m_data.group(2).strip()
+
+    effective_timeout = float(timeout or 15.0)
+    if shot_b64:
+        if shot_mime not in ("image/jpeg", "image/png"):
+            shot_mime = "image/jpeg"
+        payload["screenshot_b64"] = shot_b64
+        payload["screenshot_mime"] = shot_mime
+        effective_timeout = max(effective_timeout, 22.0)
 
     raw_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     headers = {
@@ -731,7 +1236,7 @@ def submit_feedback_via_worker(
     try:
         with pc.open_url_resilient(
             req,
-            timeout=timeout,
+            timeout=effective_timeout,
             max_attempts=3,
             connect_timeout=4.5,
             retry_on_read_timeout=False,
@@ -772,6 +1277,11 @@ def build_github_issue_url(
         ((pfx, lb) for k, _lbl, pfx, lb in ISSUE_CATEGORIES if k == category_key),
         ("[Bug]", "bug"),
     )
+    if isinstance(labels, (list, tuple)):
+        labels_str = ",".join(str(x) for x in labels if x)
+    else:
+        labels_str = str(labels or "bug")
+
     clean_title = sanitize_text((title or "").strip())
     if not clean_title:
         clean_title = f"{prefix} 请填写简短标题"
@@ -785,7 +1295,7 @@ def build_github_issue_url(
         params = {
             "title": clean_title,
             "body": b,
-            "labels": labels,
+            "labels": labels_str,
         }
         return f"{base_url}?{urllib.parse.urlencode(params)}"
 
@@ -831,7 +1341,7 @@ def compute_feedback_dialog_geometry(
 ) -> tuple[int, int, int, int]:
     """
     按当前 DPI 缩放比与屏幕可用工作区计算反馈弹窗的 `(init_w, init_h, min_w, min_h)`：
-    - 1.0x 下保持 580x680（自动报错横幅 580x730）的清爽尺寸；
+    - 1.0x 下保持 580x685（自动报错横幅 580x735）的清爽尺寸；
     - 1.5x/2.0x 高 DPI 下同步放大物理像素尺寸，同时严格限幅在屏幕可用工作区内，
       避免按钮栏在 4K 150% 或 1080p 150% 屏幕上被裁切。
     """
@@ -892,6 +1402,220 @@ def _detect_tk_dpi_and_work_area(win) -> tuple[float, int, int]:
     return dpi_scale, avail_w, avail_h
 
 
+def _pil_to_tk_photo(pil_img, master=None):
+    """将 PIL.Image 转为 Tk PhotoImage：优先 PIL.ImageTk，缺失或失败时回退 Tk 8.6 原生 PNG data。"""
+    if pil_img is None or tk is None:
+        return None
+    try:
+        from PIL import ImageTk  # type: ignore
+
+        return ImageTk.PhotoImage(pil_img, master=master)
+    except Exception:
+        pass
+    try:
+        buf = io.BytesIO()
+        pil_img.save(buf, format="PNG")
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        return tk.PhotoImage(data=b64, master=master)
+    except Exception:
+        return None
+
+
+def _render_mascot_sticker_image(
+    image_path: str = "",
+    *,
+    size: int = 44,
+    bg_hex: str = "#FFFFFF",
+    is_dark: bool = False,
+):
+    """
+    2× 超采样抗锯齿渲染看板娘圆角贴纸（有图贴图，无图则绘制精致双色篮球徽章）；
+    缺失 Pillow 时返回 None，由调用方优雅降级为轻量 Tk 徽章。
+    """
+    try:
+        from PIL import Image, ImageDraw  # type: ignore
+    except Exception:
+        return None
+
+    try:
+        scale = 2
+        offset = 2
+        out_w = size + offset
+        out_h = size + offset
+        w2, h2 = out_w * scale, out_h * scale
+        s2 = size * scale
+        off2 = offset * scale
+        rad2 = max(10 * scale, int(round(size * 0.26 * scale)))
+        border_w = max(2 * scale, int(round(size * 0.05 * scale)))
+
+        canvas = Image.new("RGBA", (w2, h2), bg_hex)
+        draw = ImageDraw.Draw(canvas)
+
+        shadow_col = "#060B16" if is_dark else "#9EBDF4"
+        draw.rounded_rectangle(
+            [off2, off2, off2 + s2 - 1, off2 + s2 - 1],
+            radius=rad2,
+            fill=shadow_col,
+        )
+
+        fill_bg = "#1E2D4A" if is_dark else "#EAF1FF"
+        draw.rounded_rectangle(
+            [0, 0, s2 - 1, s2 - 1],
+            radius=rad2,
+            fill=fill_bg,
+        )
+
+        resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.LANCZOS)
+        has_img = bool(image_path and os.path.isfile(image_path))
+        if has_img:
+            inner_pad = border_w + 1
+            inner_box = s2 - inner_pad * 2
+            with Image.open(image_path) as raw:
+                avatar = raw.convert("RGBA")
+            crop_s = int(inner_box * 1.08)
+            avatar = avatar.resize((crop_s, crop_s), resample)
+            dx = (crop_s - inner_box) // 2
+            dy = max(0, int((crop_s - inner_box) * 0.34))
+            avatar_cropped = avatar.crop((dx, dy, dx + inner_box, dy + inner_box))
+
+            mask = Image.new("L", (inner_box, inner_box), 0)
+            ImageDraw.Draw(mask).rounded_rectangle(
+                [0, 0, inner_box - 1, inner_box - 1],
+                radius=max(4, rad2 - inner_pad),
+                fill=255,
+            )
+            tile = Image.new("RGBA", (inner_box, inner_box), (0, 0, 0, 0))
+            tile.paste(avatar_cropped, (0, 0), mask)
+            canvas.alpha_composite(tile, (inner_pad, inner_pad))
+        else:
+            # 无图时绘制 2× 超采样精致篮球徽章
+            pad = int(s2 * 0.16)
+            bx0, by0, bx1, by1 = pad, pad, s2 - pad - 1, s2 - pad - 1
+            ball_fill = "#FF6538" if is_dark else "#FF5A26"
+            ball_seam = "#3B1B12" if is_dark else "#5C2210"
+            draw.ellipse([bx0, by0, bx1, by1], fill=ball_fill, outline=ball_seam, width=3)
+            mid_x = (bx0 + bx1) // 2
+            mid_y = (by0 + by1) // 2
+            draw.line([(bx0 + 3, mid_y), (bx1 - 3, mid_y)], fill=ball_seam, width=3)
+            draw.line([(mid_x, by0 + 3), (mid_x, by1 - 3)], fill=ball_seam, width=3)
+            arc_pad = int((bx1 - bx0) * 0.24)
+            draw.arc([bx0 - arc_pad, by0 + 4, mid_x - 2, by1 - 4], start=-65, end=65, fill=ball_seam, width=2)
+            draw.arc([mid_x + 2, by0 + 4, bx1 + arc_pad, by1 - 4], start=115, end=245, fill=ball_seam, width=2)
+
+        stroke_col = "#7FA7F5" if is_dark else "#2248A8"
+        draw.rounded_rectangle(
+            [0, 0, s2 - 1, s2 - 1],
+            radius=rad2,
+            outline=stroke_col,
+            width=border_w,
+        )
+        return canvas.resize((out_w, out_h), resample)
+    except Exception:
+        return None
+
+
+def _render_thumbnail_image(img_bytes: bytes, *, max_w: int = 76, max_h: int = 44):
+    """生成用于截图预览条的等比缩略图 PIL.Image（缺失 Pillow 返回 None）。"""
+    if not img_bytes:
+        return None
+    try:
+        from PIL import Image  # type: ignore
+
+        with Image.open(io.BytesIO(img_bytes)) as opened:
+            im = opened.convert("RGB")
+        ratio = min(float(max_w) / max(1, im.width), float(max_h) / max(1, im.height), 1.0)
+        nw = max(16, int(round(im.width * ratio)))
+        nh = max(12, int(round(im.height * ratio)))
+        resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.LANCZOS)
+        return im.resize((nw, nh), resample)
+    except Exception:
+        return None
+
+
+def _format_local_counter_badge(count: int) -> str:
+    n = max(1, int(count or 1))
+    if n == 1:
+        return f"场边新秀 · 已递出第 {n} 张战术纸条"
+    if n <= 4:
+        return f"场边侦察员 · 已递出第 {n} 张战术纸条"
+    if n <= 9:
+        return f"战术分析助教 · 已递出第 {n} 张战术纸条"
+    return f"球队荣誉军师 · 已递出第 {n} 张战术纸条"
+
+
+def _strip_tk_emoji(label: str) -> str:
+    """移除在 Tk 桌面按钮中易渲染为线框或豆腐块的前导彩色符号，保持界面清爽。"""
+    s = str(label or "").strip()
+    s = re.sub(r"^[^\w\u4e00-\u9fff]+", "", s).strip()
+    return s or str(label or "").strip()
+
+
+def pick_image_file_dialog(parent=None) -> str:
+    """
+    跨平台唤起系统原生选图文件窗：
+    - Windows / macOS：走 `tkinter.filedialog.askopenfilename`（系统原生资源管理器/Finder）；
+    - Linux：优先通过 `zenity` / `kdialog` 唤起现代桌面原生文件选择器（用户取消直接返回空串），
+      仅当两者不可用或运行失败时才回退 `tkinter.filedialog`。
+    """
+    if not pc.IS_WINDOWS and sys.platform != "darwin":
+        zenity_bin = shutil.which("zenity")
+        if zenity_bin:
+            try:
+                proc = subprocess.run(
+                    [
+                        zenity_bin,
+                        "--file-selection",
+                        "--title=选择要附带的游戏截图",
+                        "--file-filter=图片文件 | *.png *.jpg *.jpeg *.webp *.bmp *.PNG *.JPG *.JPEG *.WEBP *.BMP",
+                        "--file-filter=所有文件 | *",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                if proc.returncode == 0:
+                    return (proc.stdout or "").strip()
+                if proc.returncode in (1, 5):
+                    return ""
+            except Exception:
+                pass
+
+        kdialog_bin = shutil.which("kdialog")
+        if kdialog_bin:
+            try:
+                proc = subprocess.run(
+                    [
+                        kdialog_bin,
+                        "--getopenfilename",
+                        os.path.expanduser("~"),
+                        "*.png *.jpg *.jpeg *.webp *.bmp|图片文件",
+                        "--title",
+                        "选择要附带的游戏截图",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                if proc.returncode == 0:
+                    return (proc.stdout or "").strip()
+                if proc.returncode == 1:
+                    return ""
+            except Exception:
+                pass
+
+    if filedialog is None:
+        return ""
+    try:
+        fp = filedialog.askopenfilename(
+            parent=parent,
+            title="选择要附带的游戏截图",
+            filetypes=[("图片文件", "*.png *.jpg *.jpeg *.webp *.bmp"), ("所有文件", "*.*")],
+        )
+        return str(fp or "").strip()
+    except Exception:
+        return ""
+
+
 def open_feedback_dialog(
     parent,
     get_context_fn: Optional[Callable[[], dict]] = None,
@@ -902,12 +1626,23 @@ def open_feedback_dialog(
     initial_reporter_note: str = "",
     auto_error_banner: str = "",
     show_mute_session_cb: Optional[Callable[[bool], None]] = None,
+    is_dark: bool = False,
+    mascot_info: Optional[dict] = None,
+    apply_dark_titlebar_fn: Optional[Callable[[object, bool], object]] = None,
+    capture_game_screenshot_fn: Optional[Callable[[], bytes]] = None,
 ):
-    """打开「反馈 Bug / 提建议 / 自动报错」快捷弹窗（亮色校园篮球番主题，高 DPI 自适应 + 底栏常驻 + 按需滚动）。"""
+    """
+    打开「给场边军师递战术纸条」桌面反馈弹窗：
+    - 亮/暗双色主题（对齐 win_launcher.py）+ 可选 Win32 深色标题栏回调；
+    - 看板娘 2× 超采样贴纸 + 随 5 枚场景 Chip 切换的元气对话气泡（auto_error_banner 锁定 crash 红条）；
+    - 单框直说（柔灰 Placeholder 防误提交）+ 默认折叠的可选短标题 + 可选可控截图预览槽；
+    - 提交成功直接切换页内「🏀 传球到位」感谢卡，绝不弹阻塞式系统确认框。
+    """
     if tk is None:
         raise RuntimeError("当前环境缺少 tkinter")
 
     meta = load_app_meta()
+    prefs = load_feedback_prefs()
     ctx = get_context_fn() if callable(get_context_fn) else {}
     diag_info = collect_diagnostic_info(ctx)
     log_path = str(ctx.get("log_path") or "")
@@ -917,31 +1652,26 @@ def open_feedback_dialog(
     runtime_error_path = str(ctx.get("runtime_error_path") or "")
     worker_url = str(meta.get("feedback_worker_url") or "").strip()
     app_key = str(meta.get("feedback_app_key") or "").strip()
+    discord_url = str(meta.get("discord_url") or DISCORD_INVITE_URL_DEFAULT).strip() or DISCORD_INVITE_URL_DEFAULT
 
-    C_BG = "#F5F8FF"
-    C_CARD = "#FFFFFF"
-    C_WELL = "#EAF1FF"
-    C_WELL_HOVER = "#DCE7FF"
-    C_BORDER = "#1D2F55"
-    C_INPUT_BORDER = "#B9CCF0"
-    C_DIVIDER = "#DCE6FA"
-    C_INK = "#101B33"
-    C_MUTED = "#435370"
-    C_BLUE = "#1B5BFF"
-    C_BLUE_DARK = "#1139A6"
-    C_ORANGE = "#FF5126"
-    C_ORANGE_DARK = "#E03A12"
-    C_GOLD = "#FFB703"
-    C_ERR_BG = "#FFF0F3"
-    C_ERR_BORDER = "#E11D48"
-    C_ERR_FG = "#9F1239"
+    dark_mode = bool(is_dark)
+    P = _PALETTE_DARK if dark_mode else _PALETTE_LIGHT
     font_family = "Microsoft YaHei UI" if pc.IS_WINDOWS else "Noto Sans CJK SC"
 
-    valid_cats = {k for k, *_ in ISSUE_CATEGORIES}
-    init_cat = initial_category if initial_category in valid_cats else "bug"
+    is_auto_error = bool(auto_error_banner) or (initial_category == "crash")
+    if is_auto_error:
+        init_cat = "crash"
+    elif initial_category in _MANUAL_CAT_BY_KEY:
+        init_cat = initial_category
+    else:
+        # 旧调用默认传入 "bug" 时，手动弹窗首推「❄️ 新剧本适配」
+        init_cat = "new_season"
+
+    saved_note = sanitize_text(initial_reporter_note or prefs.get("feedback_reporter_note") or "")
+    initial_template_title = sanitize_text(initial_title or "").strip()
 
     dlg = tk.Toplevel(parent)
-    dlg.title("程序异常一键上报 — HoopCoach" if auto_error_banner else "反馈 Bug / 提改进建议 — HoopCoach")
+    dlg.title("程序异常一键上报 — HoopCoach" if is_auto_error else "给军师递战术纸条 — HoopCoach")
     dpi_scale, avail_w, avail_h = _detect_tk_dpi_and_work_area(dlg)
     init_w, init_h, min_w, min_h = compute_feedback_dialog_geometry(
         dpi_scale,
@@ -953,7 +1683,12 @@ def open_feedback_dialog(
     pos_y = max(16, (avail_h - init_h) // 2)
     dlg.geometry(f"{init_w}x{init_h}+{pos_x}+{pos_y}")
     dlg.minsize(min_w, min_h)
-    dlg.configure(bg=C_BG)
+    dlg.configure(bg=P["bg"])
+    if callable(apply_dark_titlebar_fn):
+        try:
+            apply_dark_titlebar_fn(dlg, dark_mode)
+        except Exception:
+            pass
     dlg.transient(parent)
     try:
         dlg.grab_set()
@@ -961,65 +1696,94 @@ def open_feedback_dialog(
         pass
 
     var_cat = tk.StringVar(value=init_cat)
-    var_title = tk.StringVar(value=sanitize_text(initial_title or ""))
-    var_reporter_note = tk.StringVar(value=sanitize_text(initial_reporter_note or ""))
+    var_title = tk.StringVar(value=initial_template_title)
+    var_reporter_note = tk.StringVar(value=saved_note)
     var_include_diag = tk.BooleanVar(value=True)
-    var_include_shot = tk.BooleanVar(value=bool(game_rect))
     var_mute_session = tk.BooleanVar(value=False)
     var_status = tk.StringVar(
         value=(
-            "已启用免登直投 · 提交时自动附带脱敏环境、状态快照与本局精简日志"
+            "写几句话就能直接发 · 不会附带账号与本机路径"
             if worker_url
             else (
-                f"目标仓库：{meta['github_repo']} · 零 Token 预填跳转，或一键导出完整现场诊断包"
+                f"目标仓库：{meta['github_repo']} · 预填打开或导出诊断包"
                 if meta.get("github_repo")
-                else "可一键导出完整脱敏诊断包或复制精简诊断摘要提交给开发者"
+                else "可导出脱敏诊断包或复制摘要发给开发者"
             )
         )
     )
+
     exported_zip = [""]
     submitting = [False]
     wrap_targets: list[tuple[object, int]] = []
+    img_refs: list[object] = []
+    dlg._feedback_img_refs = img_refs  # 保活 PhotoImage 引用防 GC 变空白
 
-    # 0. 顶部 3 色校园运动彩带（与主控制台 / 更新日志完全一致）
-    ribbon = tk.Frame(dlg, bg=C_BLUE, height=4)
+    # 截图状态：{"b64": str, "mime": str, "bytes": bytes, "source_label": str}
+    attached_shot: dict = {"b64": "", "mime": "", "bytes": b"", "source_label": ""}
+    title_user_edited = [False]
+    title_expanded = [bool(initial_template_title) or is_auto_error]
+    details_expanded = [False]
+    placeholder_active = [False]
+    current_placeholder = [
+        _MANUAL_CAT_BY_KEY.get(init_cat, MANUAL_FEEDBACK_CATEGORIES[0])["placeholder"]
+        if not is_auto_error
+        else "可补充你当时正在点什么操作（不写也能直接发送）"
+    ]
+    last_submitted_sig: list = [None]
+    last_submitted_issue: list = [""]
+    current_issue_info: dict = {"number": "", "url": "", "deduplicated": False, "image_url": ""}
+
+    # 解析看板娘素材
+    m_info = mascot_info if isinstance(mascot_info, dict) else {}
+    mascot_name = str(m_info.get("name") or "").strip()
+    mascot_img_path = str(m_info.get("image_path") or m_info.get("path") or "").strip()
+    mascot_pil = _render_mascot_sticker_image(
+        mascot_img_path,
+        size=44,
+        bg_hex=P["card"],
+        is_dark=dark_mode,
+    )
+    mascot_photo = _pil_to_tk_photo(mascot_pil, master=dlg) if mascot_pil is not None else None
+    if mascot_photo is not None:
+        img_refs.append(mascot_photo)
+
+    # 0. 顶部 3 色校园运动彩带
+    ribbon = tk.Frame(dlg, bg=P["blue"], height=4)
     ribbon.pack(side="top", fill="x")
     ribbon.pack_propagate(False)
-    tk.Frame(ribbon, bg=C_BLUE).place(relx=0.0, rely=0.0, relwidth=0.52, relheight=1.0)
-    tk.Frame(ribbon, bg=C_ORANGE).place(relx=0.52, rely=0.0, relwidth=0.30, relheight=1.0)
-    tk.Frame(ribbon, bg=C_GOLD).place(relx=0.82, rely=0.0, relwidth=0.18, relheight=1.0)
+    tk.Frame(ribbon, bg=P["blue"]).place(relx=0.0, rely=0.0, relwidth=0.52, relheight=1.0)
+    tk.Frame(ribbon, bg=P["orange"]).place(relx=0.52, rely=0.0, relwidth=0.30, relheight=1.0)
+    tk.Frame(ribbon, bg=P["gold"]).place(relx=0.82, rely=0.0, relwidth=0.18, relheight=1.0)
 
-    # 1. 白底顶栏 + 2px 墨蓝底线（固定在顶部）
-    hdr_shell = tk.Frame(dlg, bg=C_CARD)
+    # 1. 顶栏（固定在顶部）
+    hdr_shell = tk.Frame(dlg, bg=P["card"])
     hdr_shell.pack(side="top", fill="x")
-    hdr = tk.Frame(hdr_shell, bg=C_CARD)
-    hdr.pack(fill="x", padx=16, pady=(12, 10))
-    tk.Frame(hdr_shell, bg=C_INK, height=2).pack(fill="x")
+    hdr = tk.Frame(hdr_shell, bg=P["card"])
+    hdr.pack(fill="x", padx=16, pady=(11, 10))
+    tk.Frame(hdr_shell, bg=P["divider"], height=1).pack(fill="x")
 
     tk.Label(
         hdr,
-        text="异常上报" if auto_error_banner else "FEEDBACK",
-        bg=C_ERR_BORDER if auto_error_banner else C_GOLD,
-        fg="#FFFFFF" if auto_error_banner else C_INK,
+        text="异常上报" if is_auto_error else "战术纸条",
+        bg=P["err_border"] if is_auto_error else P["gold"],
+        fg="#FFFFFF" if is_auto_error else "#101B33",
         font=(font_family, 8, "bold"),
         padx=7,
         pady=2,
-        highlightbackground=C_INK,
-        highlightthickness=1,
     ).pack(side="left", padx=(0, 8))
     tk.Label(
         hdr,
-        text="程序异常一键上报" if auto_error_banner else "反馈 Bug / 提改进建议",
-        bg=C_CARD,
-        fg=C_ERR_FG if auto_error_banner else C_INK,
+        text="程序异常一键上报" if is_auto_error else "给场边军师递纸条",
+        bg=P["card"],
+        fg=P["err_fg"] if is_auto_error else P["ink"],
         font=(font_family, 12, "bold"),
     ).pack(side="left")
     badge_txt = f"{meta['version']} · 免登直投" if worker_url else f"{meta['version']} · 自动脱敏"
     tk.Label(
         hdr,
         text=badge_txt,
-        bg=C_WELL,
-        fg=C_BLUE_DARK,
+        bg=P["badge_bg"],
+        fg=P["badge_fg"],
         font=(font_family, 8, "bold"),
         padx=8,
         pady=2,
@@ -1028,8 +1792,8 @@ def open_feedback_dialog(
     if auto_error_banner:
         banner = tk.Frame(
             dlg,
-            bg=C_ERR_BG,
-            highlightbackground=C_ERR_BORDER,
+            bg=P["err_bg"],
+            highlightbackground=P["err_border"],
             highlightthickness=1,
             padx=10,
             pady=7,
@@ -1038,57 +1802,91 @@ def open_feedback_dialog(
         lbl_banner = tk.Label(
             banner,
             text=sanitize_text(auto_error_banner),
-            bg=C_ERR_BG,
-            fg=C_ERR_FG,
+            bg=P["err_bg"],
+            fg=P["err_fg"],
             font=(font_family, 8, "bold"),
             anchor="w",
             justify="left",
-            wraplength=max(360, init_w - 60),
+            wraplength=max(340, init_w - 60),
         )
         lbl_banner.pack(fill="x")
         wrap_targets.append((lbl_banner, 60))
 
     # 2. 底部固定栏（必须在中间表单之前 pack(side="bottom")，确保任何 DPI/屏幕高度下提交按钮永不被挤出）
-    footer_wrap = tk.Frame(dlg, bg=C_CARD)
+    footer_wrap = tk.Frame(dlg, bg=P["card"])
     footer_wrap.pack(side="bottom", fill="x")
-    tk.Frame(footer_wrap, bg=C_DIVIDER, height=1).pack(side="top", fill="x")
-    footer_inner = tk.Frame(footer_wrap, bg=C_CARD)
-    footer_inner.pack(fill="x", padx=16, pady=(8, 12))
+    tk.Frame(footer_wrap, bg=P["divider"], height=1).pack(side="top", fill="x")
+    footer_inner = tk.Frame(footer_wrap, bg=P["card"])
+    footer_inner.pack(fill="x", padx=16, pady=(8, 11))
 
     lbl_status = tk.Label(
         footer_inner,
         textvariable=var_status,
-        bg=C_CARD,
-        fg=C_MUTED,
+        bg=P["card"],
+        fg=P["muted"],
         font=(font_family, 8),
         anchor="w",
         justify="left",
-        wraplength=max(360, init_w - 40),
+        wraplength=max(340, init_w - 40),
     )
     lbl_status.pack(side="bottom", fill="x", pady=(6, 0))
     wrap_targets.append((lbl_status, 40))
 
-    btn_bar = tk.Frame(footer_inner, bg=C_CARD)
+    # 失败时的页内温和补救条（默认收起，绝不弹阻塞 askyesno）
+    fail_bar = tk.Frame(footer_inner, bg=P["err_bg"], highlightbackground=P["err_border"], highlightthickness=1, padx=8, pady=5)
+
+    # 正常表单模式底栏按钮区
+    btn_bar = tk.Frame(footer_inner, bg=P["card"])
     btn_bar.pack(side="bottom", fill="x")
 
-    # 3. 中间表单区（Canvas + 按需滚动条，漫画硬阴影白卡）
-    body_wrap = tk.Frame(dlg, bg=C_BG)
+    # 感谢卡模式底栏按钮区（默认收起）
+    done_bar = tk.Frame(footer_inner, bg=P["card"])
+
+    # 3. 中间主内容区（Canvas + 按需滚动条，含表单视图与页内感谢卡视图）
+    body_wrap = tk.Frame(dlg, bg=P["bg"])
     body_wrap.pack(side="top", fill="both", expand=True, padx=16, pady=(10, 10))
 
-    scroll_canvas = tk.Canvas(body_wrap, bg=C_BG, bd=0, highlightthickness=0)
+    scroll_canvas = tk.Canvas(body_wrap, bg=P["bg"], bd=0, highlightthickness=0)
     v_scroll = tk.Scrollbar(body_wrap, orient="vertical", command=scroll_canvas.yview)
     scroll_canvas.configure(yscrollcommand=v_scroll.set)
     scroll_canvas.pack(side="left", fill="both", expand=True)
 
-    card_shadow = tk.Frame(scroll_canvas, bg=C_BORDER)
-    card = tk.Frame(card_shadow, bg=C_CARD, highlightbackground=C_BORDER, highlightthickness=1)
+    card_shadow = tk.Frame(scroll_canvas, bg=P["card_shadow"])
+    card = tk.Frame(
+        card_shadow,
+        bg=P["card"],
+        highlightbackground=P["border"],
+        highlightcolor=P["border"],
+        highlightthickness=1,
+    )
     card.pack(fill="both", expand=True, padx=(0, 3), pady=(0, 3))
-    tk.Frame(card, bg=C_BLUE, height=3).pack(fill="x")
+    tk.Frame(card, bg=P["blue"], height=3).pack(fill="x")
     card_win_id = scroll_canvas.create_window((0, 0), window=card_shadow, anchor="nw")
     scroll_shown = [False]
+    sync_job_ref: list = [None]
+
+    def _cancel_pending_sync_job() -> None:
+        jid = sync_job_ref[0]
+        sync_job_ref[0] = None
+        if jid is not None:
+            try:
+                dlg.after_cancel(jid)
+            except Exception:
+                pass
+
+    def _schedule_sync_scroll(delay_ms: int = 10) -> None:
+        _cancel_pending_sync_job()
+        try:
+            if dlg.winfo_exists():
+                sync_job_ref[0] = dlg.after(delay_ms, _sync_scroll_layout)
+        except Exception:
+            sync_job_ref[0] = None
 
     def _sync_scroll_layout(_event=None) -> None:
+        sync_job_ref[0] = None
         try:
+            if not dlg.winfo_exists():
+                return
             cw = max(320, scroll_canvas.winfo_width())
             ch = max(120, scroll_canvas.winfo_height())
             req_h = card_shadow.winfo_reqheight()
@@ -1107,7 +1905,7 @@ def open_feedback_dialog(
             dlg_w = max(420, dlg.winfo_width() or init_w)
             for widget, pad in wrap_targets:
                 try:
-                    widget.configure(wraplength=max(260, dlg_w - pad))
+                    widget.configure(wraplength=max(240, dlg_w - pad))
                 except Exception:
                     pass
         except Exception:
@@ -1117,190 +1915,935 @@ def open_feedback_dialog(
     card.bind("<Configure>", _sync_scroll_layout)
     scroll_canvas.bind("<Configure>", _sync_scroll_layout)
 
-    # 1. 反馈类型（2×2 整齐网格）
-    tk.Label(
-        card,
-        text="1. 反馈类型",
-        bg=C_CARD,
-        fg=C_BLUE_DARK,
-        font=(font_family, 9, "bold"),
-        anchor="w",
-    ).pack(fill="x", padx=12, pady=(10, 4))
-    cat_grid = tk.Frame(card, bg=C_CARD)
-    cat_grid.pack(fill="x", padx=12, pady=(0, 6))
-    cat_grid.columnconfigure(0, weight=1)
-    cat_grid.columnconfigure(1, weight=1)
-    for idx_c, (key, label, _pfx, _lb) in enumerate(ISSUE_CATEGORIES):
-        r_c, c_c = divmod(idx_c, 2)
-        tk.Radiobutton(
-            cat_grid,
-            text=label,
-            variable=var_cat,
-            value=key,
-            bg=C_CARD,
-            fg=C_INK,
-            selectcolor=C_WELL,
-            activebackground=C_CARD,
-            activeforeground=C_BLUE,
-            bd=0,
-            highlightthickness=0,
+    # ---- 主表单视图 ----
+    form_view = tk.Frame(card, bg=P["card"])
+    form_view.pack(fill="both", expand=True, padx=14, pady=(10, 10))
+
+    # 3.1 看板娘贴纸 + 动态对话气泡（非自动报错模式展示）
+    var_mascot_quip = tk.StringVar(
+        value=_MANUAL_CAT_BY_KEY.get(init_cat, MANUAL_FEEDBACK_CATEGORIES[0])["mascot_quip"]
+    )
+    if not is_auto_error:
+        mascot_row = tk.Frame(form_view, bg=P["card"])
+        mascot_row.pack(fill="x", pady=(0, 10))
+
+        if mascot_photo is not None:
+            avatar_lbl = tk.Label(mascot_row, image=mascot_photo, bg=P["card"], bd=0)
+            avatar_lbl.pack(side="left", padx=(0, 10))
+        else:
+            avatar_lbl = tk.Label(
+                mascot_row,
+                text="HC",
+                bg=P["orange"],
+                fg="#FFFFFF",
+                font=(font_family, 13, "bold"),
+                width=3,
+                padx=4,
+                pady=8,
+                highlightbackground=P["border"],
+                highlightthickness=1,
+            )
+            avatar_lbl.pack(side="left", padx=(0, 10))
+
+        bubble = tk.Frame(
+            mascot_row,
+            bg=P["bubble_bg"],
+            highlightbackground=P["bubble_border"],
+            highlightthickness=1,
+            padx=10,
+            pady=6,
+        )
+        bubble.pack(side="left", fill="x", expand=True)
+        speaker_title = f"{mascot_name} · 场边小记" if mascot_name else "场边军师"
+        tk.Label(
+            bubble,
+            text=speaker_title,
+            bg=P["bubble_bg"],
+            fg=P["bubble_meta"],
+            font=(font_family, 8, "bold"),
+            anchor="w",
+        ).pack(fill="x")
+        lbl_quip = tk.Label(
+            bubble,
+            textvariable=var_mascot_quip,
+            bg=P["bubble_bg"],
+            fg=P["bubble_fg"],
             font=(font_family, 9),
             anchor="w",
-            cursor="hand2",
-        ).grid(row=r_c, column=c_c, sticky="w", padx=(0, 10), pady=2)
+            justify="left",
+            wraplength=max(260, init_w - 150),
+        )
+        lbl_quip.pack(fill="x", pady=(1, 0))
+        wrap_targets.append((lbl_quip, 150))
 
-    # 2. 简短标题
-    tk.Label(
-        card,
-        text="2. 简短标题（必填）",
-        bg=C_CARD,
-        fg=C_BLUE_DARK,
-        font=(font_family, 9, "bold"),
+    # 3.2 5 枚场景化快捷 Chips（手动模式展示；auto_error 模式锁定 crash 不展示）
+    chip_buttons: dict[str, tk.Button] = {}
+
+    def _style_chips() -> None:
+        cur = var_cat.get()
+        for c_key, btn in chip_buttons.items():
+            if c_key == cur:
+                btn.configure(
+                    bg=P["chip_active_bg"],
+                    fg=P["chip_active_fg"],
+                    activebackground=P["chip_active_bg"],
+                    activeforeground=P["chip_active_fg"],
+                    highlightbackground=P["chip_active_border"],
+                    font=(font_family, 9, "bold"),
+                )
+            elif c_key == "new_season":
+                btn.configure(
+                    bg=P["chip_season_bg"],
+                    fg=P["chip_season_fg"],
+                    activebackground=P["chip_hover"],
+                    activeforeground=P["chip_season_fg"],
+                    highlightbackground=P["chip_season_border"],
+                    font=(font_family, 9, "bold"),
+                )
+            else:
+                btn.configure(
+                    bg=P["chip_bg"],
+                    fg=P["chip_fg"],
+                    activebackground=P["chip_hover"],
+                    activeforeground=P["ink"],
+                    highlightbackground=P["chip_border"],
+                    font=(font_family, 9),
+                )
+
+    def _apply_placeholder_if_empty(force_replace: bool = False) -> None:
+        if placeholder_active[0] and force_replace:
+            txt_desc.delete("1.0", "end")
+            txt_desc.insert("1.0", current_placeholder[0])
+            txt_desc.configure(fg=P["placeholder"])
+            return
+        if not placeholder_active[0] and not txt_desc.get("1.0", "end-1c").strip():
+            txt_desc.delete("1.0", "end")
+            txt_desc.insert("1.0", current_placeholder[0])
+            txt_desc.configure(fg=P["placeholder"])
+            placeholder_active[0] = True
+
+    def _clear_placeholder_on_edit(_event=None) -> None:
+        if placeholder_active[0]:
+            if txt_desc.get("1.0", "end-1c").strip() == current_placeholder[0].strip():
+                txt_desc.delete("1.0", "end")
+            txt_desc.configure(fg=P["ink"])
+            placeholder_active[0] = False
+
+    def _set_real_description(text: str) -> None:
+        txt_desc.delete("1.0", "end")
+        clean = sanitize_text(text or "")
+        if clean.strip():
+            txt_desc.configure(fg=P["ink"])
+            txt_desc.insert("1.0", clean)
+            placeholder_active[0] = False
+        else:
+            placeholder_active[0] = False
+            _apply_placeholder_if_empty(force_replace=True)
+
+    def _get_real_description() -> str:
+        if placeholder_active[0]:
+            return ""
+        raw = txt_desc.get("1.0", "end-1c")
+        if raw.strip() == current_placeholder[0].strip():
+            return ""
+        return raw.strip()
+
+    def _set_title_expanded(expanded: bool) -> None:
+        title_expanded[0] = bool(expanded)
+        if title_expanded[0]:
+            lbl_title_toggle.configure(text="▾ 收起短标题（留空会自动提炼）")
+            if not ent_title.winfo_manager():
+                ent_title.pack(fill="x", pady=(4, 0), ipady=5)
+        else:
+            lbl_title_toggle.configure(text="+ 补充短标题（可选，不填也能直接发）")
+            if ent_title.winfo_manager():
+                ent_title.pack_forget()
+        _schedule_sync_scroll(10)
+
+    def _select_category(new_key: str) -> None:
+        if is_auto_error or new_key not in _MANUAL_CAT_BY_KEY:
+            return
+        prev_key = var_cat.get()
+        var_cat.set(new_key)
+        cat_cfg = _MANUAL_CAT_BY_KEY[new_key]
+        var_mascot_quip.set(cat_cfg["mascot_quip"])
+        current_placeholder[0] = cat_cfg["placeholder"]
+        _style_chips()
+        _apply_placeholder_if_empty(force_replace=True)
+
+        # 智能清理旧默认模板标题，根治切换分类后串题（#32）
+        if (
+            new_key != prev_key
+            and not title_user_edited[0]
+            and initial_template_title
+            and var_title.get().strip() == initial_template_title
+        ):
+            var_title.set("")
+            _set_title_expanded(False)
+
+    if not is_auto_error:
+        chips_wrap = tk.Frame(form_view, bg=P["card"])
+        chips_wrap.pack(fill="x", pady=(0, 8))
+        row1 = tk.Frame(chips_wrap, bg=P["card"])
+        row1.pack(fill="x", pady=(0, 5))
+        row2 = tk.Frame(chips_wrap, bg=P["card"])
+        row2.pack(fill="x")
+
+        for idx_m, item in enumerate(MANUAL_FEEDBACK_CATEGORIES):
+            target_row = row1 if idx_m < 3 else row2
+            c_key = item["key"]
+            btn_chip = tk.Button(
+                target_row,
+                text=_strip_tk_emoji(item["label"]),
+                command=lambda k=c_key: _select_category(k),
+                relief="flat",
+                bd=0,
+                highlightthickness=1,
+                padx=11,
+                pady=4,
+                cursor="hand2",
+            )
+            btn_chip.pack(side="left", padx=(0, 6))
+            chip_buttons[c_key] = btn_chip
+
+            def _bind_chip_hover(b: tk.Button, key_ref: str) -> None:
+                b.bind(
+                    "<Enter>",
+                    lambda _e: b.configure(bg=P["chip_hover"]) if var_cat.get() != key_ref else None,
+                )
+                b.bind(
+                    "<Leave>",
+                    lambda _e: _style_chips(),
+                )
+
+            _bind_chip_hover(btn_chip, c_key)
+        _style_chips()
+
+    # 3.3 默认收起的可选短标题（有外部 initial_title 或自动报错时自动展开）
+    title_wrap = tk.Frame(form_view, bg=P["card"])
+    title_wrap.pack(fill="x", pady=(0, 6))
+
+    lbl_title_toggle = tk.Label(
+        title_wrap,
+        text="▾ 收起短标题（留空会自动提炼）" if title_expanded[0] else "+ 补充短标题（可选，不填也能直接发）",
+        bg=P["card"],
+        fg=P["blue"],
+        font=(font_family, 8, "bold"),
         anchor="w",
-    ).pack(fill="x", padx=12, pady=(2, 4))
-    ent_title = tk.Entry(
-        card,
-        textvariable=var_title,
-        bg=C_WELL,
-        fg=C_INK,
-        insertbackground=C_INK,
-        relief="flat",
-        highlightbackground=C_INPUT_BORDER,
-        highlightthickness=1,
-        font=(font_family, 10),
+        cursor="hand2",
     )
-    ent_title.pack(fill="x", padx=12, pady=(0, 8), ipady=5)
+    lbl_title_toggle.pack(fill="x")
+    lbl_title_toggle.bind("<Button-1>", lambda _e: _set_title_expanded(not title_expanded[0]))
 
-    # 3. 详细说明
-    tk.Label(
-        card,
-        text="3. 问题描述 / 复现步骤 / 改进想法",
-        bg=C_CARD,
-        fg=C_BLUE_DARK,
-        font=(font_family, 9, "bold"),
-        anchor="w",
-    ).pack(fill="x", padx=12, pady=(0, 4))
-    txt_desc = tk.Text(
-        card,
-        bg=C_WELL,
-        fg=C_INK,
-        insertbackground=C_INK,
+    ent_title = tk.Entry(
+        title_wrap,
+        textvariable=var_title,
+        bg=P["input_bg"],
+        fg=P["ink"],
+        insertbackground=P["ink"],
         relief="flat",
-        highlightbackground=C_INPUT_BORDER,
+        highlightbackground=P["input_border"],
+        highlightcolor=P["input_focus"],
+        highlightthickness=1,
+        font=(font_family, 9),
+    )
+
+    def _on_title_key(_event=None) -> None:
+        if var_title.get().strip() != initial_template_title:
+            title_user_edited[0] = True
+
+    ent_title.bind("<KeyRelease>", _on_title_key)
+    if title_expanded[0]:
+        ent_title.pack(fill="x", pady=(4, 0), ipady=5)
+
+    # 3.4 主输入框（单框直说 + 柔灰 Placeholder）
+    txt_desc = tk.Text(
+        form_view,
+        bg=P["input_bg"],
+        fg=P["ink"],
+        insertbackground=P["ink"],
+        relief="flat",
+        highlightbackground=P["input_border"],
+        highlightcolor=P["input_focus"],
         highlightthickness=1,
         font=(font_family, 9),
         height=6,
         wrap="word",
+        padx=9,
+        pady=7,
+    )
+    txt_desc.pack(fill="both", expand=True, pady=(0, 8))
+
+    clean_init_desc = sanitize_text(initial_description or "")
+    if clean_init_desc.strip():
+        txt_desc.insert("1.0", clean_init_desc)
+        placeholder_active[0] = False
+    else:
+        _apply_placeholder_if_empty(force_replace=True)
+
+    txt_desc.bind("<FocusIn>", _clear_placeholder_on_edit)
+    txt_desc.bind("<KeyPress>", lambda e: _clear_placeholder_on_edit() if (placeholder_active[0] and getattr(e, "char", "")) else None)
+    txt_desc.bind("<FocusOut>", lambda _e: _apply_placeholder_if_empty(force_replace=False))
+
+    # 3.5 可选可控截图操作条 + 原地醒目提示条 + 横向缩略图预览槽
+    shot_bar = tk.Frame(form_view, bg=P["card"])
+    shot_bar.pack(fill="x", pady=(0, 6))
+
+    shot_alert_frame = tk.Frame(
+        form_view,
+        bg=P["warn_bg"],
+        highlightbackground=P["warn_border"],
+        highlightcolor=P["warn_border"],
+        highlightthickness=1,
+        padx=9,
+        pady=5,
+    )
+    var_shot_alert = tk.StringVar(value="")
+    lbl_shot_alert = tk.Label(
+        shot_alert_frame,
+        textvariable=var_shot_alert,
+        bg=P["warn_bg"],
+        fg=P["warn_fg"],
+        font=(font_family, 8, "bold"),
+        anchor="w",
+        justify="left",
+        wraplength=max(280, init_w - 110),
+    )
+    lbl_shot_alert.pack(side="left", fill="x", expand=True)
+    wrap_targets.append((lbl_shot_alert, 110))
+
+    def _clear_shot_alert() -> None:
+        var_shot_alert.set("")
+        if shot_alert_frame.winfo_manager():
+            shot_alert_frame.pack_forget()
+        _schedule_sync_scroll(10)
+
+    def _show_shot_alert(msg: str) -> None:
+        clean_msg = sanitize_text(str(msg or "")).strip()
+        if not clean_msg:
+            _clear_shot_alert()
+            return
+        var_shot_alert.set(clean_msg)
+        var_status.set(f"! {clean_msg}")
+        if not shot_alert_frame.winfo_manager():
+            shot_alert_frame.pack(fill="x", pady=(0, 8), after=shot_bar)
+        _schedule_sync_scroll(10)
+
+    btn_close_shot_alert = tk.Button(
+        shot_alert_frame,
+        text="×",
+        command=_clear_shot_alert,
+        bg=P["warn_bg"],
+        fg=P["warn_fg"],
+        activebackground=P["warn_bg"],
+        activeforeground=P["ink"],
+        relief="flat",
+        bd=0,
+        highlightthickness=0,
+        font=(font_family, 9, "bold"),
+        padx=4,
+        pady=0,
+        cursor="hand2",
+    )
+    btn_close_shot_alert.pack(side="right", padx=(6, 0))
+
+    thumb_frame = tk.Frame(
+        form_view,
+        bg=P["thumb_bg"],
+        highlightbackground=P["thumb_border"],
+        highlightcolor=P["thumb_border"],
+        highlightthickness=1,
         padx=8,
         pady=6,
     )
-    txt_desc.pack(fill="both", expand=True, padx=12, pady=(0, 8))
-    if initial_description:
-        txt_desc.insert("1.0", sanitize_text(initial_description))
+    thumb_img_lbl = tk.Label(thumb_frame, bg=P["thumb_bg"], fg=P["blue"], font=(font_family, 9, "bold"))
+    thumb_img_lbl.pack(side="left", padx=(0, 10))
 
-    # 4. 联系方式 / 昵称（选填）
+    thumb_meta = tk.Frame(thumb_frame, bg=P["thumb_bg"])
+    thumb_meta.pack(side="left", fill="x", expand=True)
+    var_thumb_title = tk.StringVar(value="")
+    var_thumb_sub = tk.StringVar(value="")
     tk.Label(
-        card,
-        text="4. 联系方式 / 昵称（选填，便于修复后回复）",
-        bg=C_CARD,
-        fg=C_BLUE_DARK,
+        thumb_meta,
+        textvariable=var_thumb_title,
+        bg=P["thumb_bg"],
+        fg=P["ink"],
         font=(font_family, 9, "bold"),
         anchor="w",
-    ).pack(fill="x", padx=12, pady=(0, 4))
-    ent_note = tk.Entry(
-        card,
-        textvariable=var_reporter_note,
-        bg=C_WELL,
-        fg=C_INK,
-        insertbackground=C_INK,
+    ).pack(fill="x")
+    tk.Label(
+        thumb_meta,
+        textvariable=var_thumb_sub,
+        bg=P["thumb_bg"],
+        fg=P["muted"],
+        font=(font_family, 8),
+        anchor="w",
+    ).pack(fill="x")
+
+    def _clear_screenshot() -> None:
+        attached_shot["b64"] = ""
+        attached_shot["mime"] = ""
+        attached_shot["bytes"] = b""
+        attached_shot["source_label"] = ""
+        thumb_img_lbl.configure(image="", text="")
+        _clear_shot_alert()
+        if thumb_frame.winfo_manager():
+            thumb_frame.pack_forget()
+        if not lbl_shot_hint.winfo_manager():
+            lbl_shot_hint.pack(side="right")
+        var_status.set("已移除附带图片")
+        _schedule_sync_scroll(10)
+
+    btn_remove_shot = tk.Button(
+        thumb_frame,
+        text="× 移除",
+        command=_clear_screenshot,
+        bg=P["btn_sec_bg"],
+        fg=P["err_fg"],
+        activebackground=P["err_bg"],
+        activeforeground=P["err_fg"],
         relief="flat",
-        highlightbackground=C_INPUT_BORDER,
+        bd=0,
+        highlightbackground=P["btn_sec_border"],
+        highlightthickness=1,
+        font=(font_family, 8, "bold"),
+        padx=8,
+        pady=3,
+        cursor="hand2",
+    )
+    btn_remove_shot.pack(side="right", padx=(8, 0))
+
+    def _attach_screenshot_bytes(raw_bytes: bytes, source_label: str = "附带画面") -> bool:
+        b64_str, mime_str, jpeg_bytes = encode_screenshot_for_upload(raw_bytes)
+        if not b64_str or not jpeg_bytes:
+            _show_shot_alert("这张图片无法读取或体积超限，请换一张常见 PNG/JPG 再试")
+            return False
+        _clear_shot_alert()
+        attached_shot["b64"] = b64_str
+        attached_shot["mime"] = mime_str
+        attached_shot["bytes"] = jpeg_bytes
+        attached_shot["source_label"] = source_label
+        kb_val = max(1, int(round(len(jpeg_bytes) / 1024.0)))
+        var_thumb_title.set(f"{source_label}已就绪")
+        var_thumb_sub.set(f"约 {kb_val} KB · 随本次纸条一并发送（30 天后自动清理）")
+
+        thumb_pil = _render_thumbnail_image(jpeg_bytes, max_w=76, max_h=44)
+        thumb_photo = _pil_to_tk_photo(thumb_pil, master=dlg) if thumb_pil is not None else None
+        if thumb_photo is not None:
+            img_refs.append(thumb_photo)
+            thumb_img_lbl.configure(image=thumb_photo, text="")
+        else:
+            thumb_img_lbl.configure(image="", text="[已附图]")
+
+        if lbl_shot_hint.winfo_manager():
+            lbl_shot_hint.pack_forget()
+        if not thumb_frame.winfo_manager():
+            thumb_frame.pack(fill="x", pady=(0, 8), after=shot_bar)
+        var_status.set(f"✓ 已附上画面预览（约 {kb_val} KB），不想发随时可点「× 移除」")
+        _schedule_sync_scroll(10)
+        return True
+
+    def _finish_capture_result(raw: bytes) -> None:
+        try:
+            btn_capture.configure(state="normal", text="截取游戏画面")
+        except Exception:
+            return
+        if raw:
+            _attach_screenshot_bytes(raw, source_label="游戏画面")
+        else:
+            _show_shot_alert("未找到运行中的游戏窗口，可改用 Ctrl+V 贴图或点「选图」")
+
+    def _on_capture_game_screen() -> None:
+        if submitting[0]:
+            return
+        _clear_shot_alert()
+
+        # 优先使用穿透式游戏窗直抓回调：零隐藏、零闪烁、绝不挪位
+        if callable(capture_game_screenshot_fn):
+            btn_capture.configure(state="disabled", text="截取中...")
+            try:
+                dlg.update_idletasks()
+            except Exception:
+                pass
+            raw = b""
+            try:
+                raw = capture_game_screenshot_fn() or b""
+            except Exception:
+                raw = b""
+            _finish_capture_result(raw)
+            return
+
+        # 仅在回退纯屏幕区域抓拍且已知 game_rect 时才短避让，并严格还原原窗口坐标防挪位
+        if not game_rect:
+            _finish_capture_result(b"")
+            return
+
+        btn_capture.configure(state="disabled", text="截取中...")
+        var_status.set("正在避开反馈窗截取当前游戏画面...")
+        saved_geom = ""
+        try:
+            saved_geom = dlg.geometry()
+            dlg.withdraw()
+            dlg.update_idletasks()
+        except Exception:
+            saved_geom = ""
+
+        def _do_fallback_capture() -> None:
+            raw = b""
+            try:
+                raw = capture_window_screenshot_png(tuple(game_rect))
+            except Exception:
+                raw = b""
+            try:
+                dlg.deiconify()
+                if saved_geom:
+                    dlg.geometry(saved_geom)
+                dlg.lift()
+                dlg.focus_force()
+            except Exception:
+                pass
+            _finish_capture_result(raw)
+
+        dlg.after(120, _do_fallback_capture)
+
+    def _on_paste_clipboard_button() -> None:
+        raw = grab_clipboard_image()
+        if raw:
+            _attach_screenshot_bytes(raw, source_label="剪贴板贴图")
+        else:
+            _show_shot_alert("剪贴板里暂时没有图片，截图后按 Ctrl+V 就能直接贴上来")
+
+    def _on_pick_image_file() -> None:
+        try:
+            fp = pick_image_file_dialog(parent=dlg)
+            if not fp:
+                return
+            if not os.path.isfile(fp):
+                _show_shot_alert("未能找到所选图片文件，请重新选择")
+                return
+            if os.path.getsize(fp) > 25 * 1024 * 1024:
+                _show_shot_alert("所选图片体积超过 25 MB，请换一张小一点的截图")
+                return
+            with open(fp, "rb") as f:
+                raw = f.read()
+            _attach_screenshot_bytes(raw, source_label="本地选图")
+        except Exception:
+            _show_shot_alert("读取本地图片失败，可改用 Ctrl+V 粘贴截图")
+
+    def _make_pill_btn(parent_frame, text: str, cmd) -> tk.Button:
+        b = tk.Button(
+            parent_frame,
+            text=text,
+            command=cmd,
+            bg=P["btn_sec_bg"],
+            fg=P["btn_sec_fg"],
+            activebackground=P["btn_sec_hover"],
+            activeforeground=P["ink"],
+            relief="flat",
+            bd=0,
+            highlightbackground=P["btn_sec_border"],
+            highlightthickness=1,
+            font=(font_family, 8),
+            padx=10,
+            pady=4,
+            cursor="hand2",
+        )
+        b.bind("<Enter>", lambda _e: b.configure(bg=P["btn_sec_hover"]) if str(b["state"]) == "normal" else None)
+        b.bind("<Leave>", lambda _e: b.configure(bg=P["btn_sec_bg"]) if str(b["state"]) == "normal" else None)
+        return b
+
+    btn_capture = _make_pill_btn(shot_bar, "截取游戏画面", _on_capture_game_screen)
+    btn_capture.pack(side="left", padx=(0, 6))
+    btn_paste = _make_pill_btn(shot_bar, "Ctrl+V 贴图", _on_paste_clipboard_button)
+    btn_paste.pack(side="left", padx=(0, 6))
+    btn_pick = _make_pill_btn(shot_bar, "选图", _on_pick_image_file)
+    btn_pick.pack(side="left", padx=(0, 6))
+
+    lbl_shot_hint = tk.Label(
+        shot_bar,
+        text="仅在你附上后随纸条发送",
+        bg=P["card"],
+        fg=P["muted"],
+        font=(font_family, 8),
+    )
+    lbl_shot_hint.pack(side="right")
+
+    # 弹窗级 Ctrl+V 智能分流：剪贴板为图片则直接入预览槽，否则放行正常文字粘贴
+    def _on_dialog_ctrl_v(_event=None):
+        raw_img = grab_clipboard_image()
+        if raw_img:
+            _attach_screenshot_bytes(raw_img, source_label="剪贴板贴图")
+            return "break"
+        return None
+
+    dlg.bind("<Control-v>", _on_dialog_ctrl_v)
+    dlg.bind("<Control-V>", _on_dialog_ctrl_v)
+
+    # 3.6 选填署名（单行紧凑布局，自动回填上次署名）
+    note_row = tk.Frame(form_view, bg=P["card"])
+    note_row.pack(fill="x", pady=(2, 8))
+    tk.Label(
+        note_row,
+        text="怎么称呼你（选填）",
+        bg=P["card"],
+        fg=P["text_sec"],
+        font=(font_family, 8, "bold"),
+    ).pack(side="left", padx=(0, 8))
+    ent_note = tk.Entry(
+        note_row,
+        textvariable=var_reporter_note,
+        bg=P["input_bg"],
+        fg=P["ink"],
+        insertbackground=P["ink"],
+        relief="flat",
+        highlightbackground=P["input_border"],
+        highlightcolor=P["input_focus"],
         highlightthickness=1,
         font=(font_family, 9),
     )
-    ent_note.pack(fill="x", padx=12, pady=(0, 8), ipady=4)
+    ent_note.pack(side="left", fill="x", expand=True, ipady=4)
 
-    # 5. 现场诊断信息选项
+    # 3.7 隐私勾选 + 可折叠「查看详情 ▾」
+    privacy_row = tk.Frame(form_view, bg=P["card"])
+    privacy_row.pack(fill="x", pady=(0, 4))
+
     chk_diag = tk.Checkbutton(
-        card,
-        text="附带自动脱敏的环境信息、内存状态快照与本局精简日志（不含本机路径或账号）",
+        privacy_row,
+        text="附带本局脱敏进度与屏幕信息（不含账号与路径）",
         variable=var_include_diag,
-        bg=C_CARD,
-        fg=C_INK,
-        selectcolor=C_WELL,
-        activebackground=C_CARD,
-        activeforeground=C_BLUE,
+        bg=P["card"],
+        fg=P["text_sec"],
+        selectcolor=P["well"],
+        activebackground=P["card"],
+        activeforeground=P["ink"],
         bd=0,
         highlightthickness=0,
         font=(font_family, 8),
         anchor="w",
-        justify="left",
-        wraplength=max(320, init_w - 86),
+        cursor="hand2",
     )
-    chk_diag.pack(fill="x", padx=12, pady=(0, 3))
-    wrap_targets.append((chk_diag, 86))
+    chk_diag.pack(side="left", fill="x", expand=True)
 
-    chk_shot = tk.Checkbutton(
-        card,
-        text="导出本地现场包时顺带截取当前游戏窗口画面（仅保存在本机 zip，不自动上传）",
-        variable=var_include_shot,
-        bg=C_CARD,
-        fg=C_MUTED,
-        selectcolor=C_WELL,
-        activebackground=C_CARD,
-        activeforeground=C_BLUE,
-        bd=0,
-        highlightthickness=0,
+    detail_box = tk.Frame(
+        form_view,
+        bg=P["well"],
+        highlightbackground=P["divider"],
+        highlightthickness=1,
+        padx=9,
+        pady=6,
+    )
+    scene_preview = _format_scene_mode_label(diag_info)
+    hud_preview = "贴身角标" if diag_info.get("hud_mode") == "diegetic_badges" else "紧凑浮窗"
+    env_preview_text = (
+        f"版本 {diag_info.get('version', 'unknown')} · {diag_info.get('os', '')}\n"
+        f"屏幕 {diag_info.get('screen_resolution', '未知')} ({diag_info.get('dpi_scale', 1.0)}×) · "
+        f"游戏画面 {diag_info.get('game_client_size', '未检测')}\n"
+        f"HUD {hud_preview} · 场景 {scene_preview} (第{diag_info.get('round', 0)}训 / R{diag_info.get('exp_round', 0)})"
+    )
+    lbl_env_detail = tk.Label(
+        detail_box,
+        text=env_preview_text,
+        bg=P["well"],
+        fg=P["muted"],
         font=(font_family, 8),
         anchor="w",
         justify="left",
-        wraplength=max(320, init_w - 86),
+        wraplength=max(300, init_w - 86),
     )
-    chk_shot.pack(fill="x", padx=12, pady=(0, 5))
-    wrap_targets.append((chk_shot, 86))
+    lbl_env_detail.pack(fill="x")
+    wrap_targets.append((lbl_env_detail, 86))
+
+    def _toggle_details(_event=None) -> None:
+        details_expanded[0] = not details_expanded[0]
+        if details_expanded[0]:
+            lbl_detail_toggle.configure(text="收起详情 ▴")
+            detail_box.pack(fill="x", pady=(2, 6), after=privacy_row)
+        else:
+            lbl_detail_toggle.configure(text="查看详情 ▾")
+            detail_box.pack_forget()
+        _schedule_sync_scroll(10)
+
+    lbl_detail_toggle = tk.Label(
+        privacy_row,
+        text="查看详情 ▾",
+        bg=P["card"],
+        fg=P["blue"],
+        font=(font_family, 8, "bold"),
+        cursor="hand2",
+    )
+    lbl_detail_toggle.pack(side="right", padx=(6, 0))
+    lbl_detail_toggle.bind("<Button-1>", _toggle_details)
 
     if callable(show_mute_session_cb):
         chk_mute = tk.Checkbutton(
-            card,
+            form_view,
             text="本次运行不再自动弹出异常提示（仍可在控制台红条手动上报）",
             variable=var_mute_session,
             command=lambda: show_mute_session_cb(bool(var_mute_session.get())),
-            bg=C_CARD,
-            fg=C_ERR_FG,
-            selectcolor=C_ERR_BG,
-            activebackground=C_CARD,
-            activeforeground=C_ERR_FG,
+            bg=P["card"],
+            fg=P["err_fg"],
+            selectcolor=P["err_bg"],
+            activebackground=P["card"],
+            activeforeground=P["err_fg"],
             bd=0,
             highlightthickness=0,
             font=(font_family, 8, "bold"),
             anchor="w",
             justify="left",
-            wraplength=max(320, init_w - 86),
+            wraplength=max(300, init_w - 86),
+            cursor="hand2",
         )
-        chk_mute.pack(fill="x", padx=12, pady=(0, 5))
+        chk_mute.pack(fill="x", pady=(4, 2))
         wrap_targets.append((chk_mute, 86))
 
-    env_preview = (
-        f"版本 {diag_info['version']} · {diag_info['os']} · 屏幕 {diag_info['screen_resolution']} "
-        f"({diag_info['dpi_scale']}×) · 游戏窗 {diag_info['game_client_size']} · "
-        f"HUD {'贴身角标' if diag_info['hud_mode'] == 'diegetic_badges' else '紧凑浮窗'} · "
-        f"场景 {diag_info['active_view_mode']} (第{diag_info['round']}训/R{diag_info['exp_round']})"
+    # ---- 页内「传球到位」感谢卡视图（提交成功后替换 form_view，绝不弹阻塞弹窗） ----
+    success_view = tk.Frame(card, bg=P["card"])
+
+    suc_mascot_row = tk.Frame(success_view, bg=P["card"])
+    suc_mascot_row.pack(fill="x", pady=(6, 14))
+    if mascot_photo is not None:
+        tk.Label(suc_mascot_row, image=mascot_photo, bg=P["card"], bd=0).pack(side="left", padx=(0, 10))
+    else:
+        tk.Label(
+            suc_mascot_row,
+            text="HC",
+            bg=P["orange"],
+            fg="#FFFFFF",
+            font=(font_family, 13, "bold"),
+            width=3,
+            padx=4,
+            pady=8,
+        ).pack(side="left", padx=(0, 10))
+
+    suc_bubble = tk.Frame(
+        suc_mascot_row,
+        bg=P["ok_bg"],
+        highlightbackground=P["ok_border"],
+        highlightthickness=1,
+        padx=10,
+        pady=7,
     )
-    lbl_env = tk.Label(
-        card,
-        text=env_preview,
-        bg=C_WELL,
-        fg=C_MUTED,
-        font=(font_family, 8),
+    suc_bubble.pack(side="left", fill="x", expand=True)
+    var_suc_quip = tk.StringVar(value="传球到位！这张纸条我已经稳稳贴到战术板上啦～")
+    lbl_suc_quip = tk.Label(
+        suc_bubble,
+        textvariable=var_suc_quip,
+        bg=P["ok_bg"],
+        fg=P["ok_fg"],
+        font=(font_family, 9, "bold"),
+        anchor="w",
+        justify="left",
+        wraplength=max(260, init_w - 150),
+    )
+    lbl_suc_quip.pack(fill="x")
+    wrap_targets.append((lbl_suc_quip, 150))
+
+    var_suc_headline = tk.StringVar(value="传球到位！已记入战术板")
+    lbl_suc_headline = tk.Label(
+        success_view,
+        textvariable=var_suc_headline,
+        bg=P["card"],
+        fg=P["ink"],
+        font=(font_family, 14, "bold"),
         anchor="w",
         justify="left",
         wraplength=max(320, init_w - 76),
-        padx=8,
-        pady=6,
     )
-    lbl_env.pack(fill="x", padx=12, pady=(2, 10))
-    wrap_targets.append((lbl_env, 76))
+    lbl_suc_headline.pack(fill="x", pady=(0, 6))
+    wrap_targets.append((lbl_suc_headline, 76))
 
+    var_suc_sub = tk.StringVar(value="")
+    lbl_suc_sub = tk.Label(
+        success_view,
+        textvariable=var_suc_sub,
+        bg=P["card"],
+        fg=P["text_sec"],
+        font=(font_family, 9),
+        anchor="w",
+        justify="left",
+        wraplength=max(320, init_w - 76),
+    )
+    lbl_suc_sub.pack(fill="x", pady=(0, 12))
+    wrap_targets.append((lbl_suc_sub, 76))
+
+    var_suc_badge = tk.StringVar(value="")
+    lbl_suc_badge = tk.Label(
+        success_view,
+        textvariable=var_suc_badge,
+        bg=P["bubble_bg"],
+        fg=P["bubble_meta"],
+        highlightbackground=P["bubble_border"],
+        highlightthickness=1,
+        font=(font_family, 9, "bold"),
+        padx=10,
+        pady=5,
+        anchor="w",
+    )
+    lbl_suc_badge.pack(anchor="w", pady=(0, 16))
+
+    suc_actions = tk.Frame(success_view, bg=P["card"])
+    suc_actions.pack(fill="x", pady=(0, 6))
+    suc_actions.columnconfigure(0, weight=1)
+    suc_actions.columnconfigure(1, weight=1)
+
+    def _copy_to_clipboard(text: str) -> None:
+        try:
+            dlg.clipboard_clear()
+            dlg.clipboard_append(text)
+            dlg.update()
+        except Exception:
+            pass
+
+    def _on_copy_issue_no() -> None:
+        no = current_issue_info.get("number", "")
+        url = current_issue_info.get("url", "")
+        clip_txt = f"#{no} {url}".strip() if no else url
+        if clip_txt:
+            _copy_to_clipboard(clip_txt)
+            var_status.set(f"✓ 已复制编号 #{no} 与链接到剪贴板" if no else "✓ 已复制反馈链接到剪贴板")
+
+    def _on_open_issue_url() -> None:
+        url = current_issue_info.get("url", "")
+        if url:
+            webbrowser.open(url)
+            var_status.set("已在浏览器打开反馈进展页面")
+
+    def _on_open_discord() -> None:
+        webbrowser.open(discord_url)
+        var_status.set("已在浏览器打开 Discord 社区链接")
+
+    def _show_form_view(reset_content: bool = False) -> None:
+        _close_more_popup()
+        if success_view.winfo_manager():
+            success_view.pack_forget()
+        if done_bar.winfo_manager():
+            done_bar.pack_forget()
+        if fail_bar.winfo_manager():
+            fail_bar.pack_forget()
+        if not form_view.winfo_manager():
+            form_view.pack(fill="both", expand=True, padx=14, pady=(10, 10))
+        if not btn_bar.winfo_manager():
+            btn_bar.pack(side="bottom", fill="x")
+
+        if reset_content:
+            var_title.set("")
+            title_user_edited[0] = False
+            _set_title_expanded(False)
+            txt_desc.delete("1.0", "end")
+            placeholder_active[0] = False
+            _apply_placeholder_if_empty(force_replace=True)
+            _clear_screenshot()
+            last_submitted_sig[0] = None
+            var_status.set("写完直接点右下角发送，署名已为你自动记住～")
+
+        btn_submit.configure(
+            state="normal",
+            text=(
+                "一键免登发送错误报告"
+                if (worker_url and is_auto_error)
+                else ("递出纸条 · 免登直投" if worker_url else "打开 GitHub 提交")
+            ),
+        )
+        scroll_canvas.yview_moveto(0.0)
+        _schedule_sync_scroll(15)
+
+    def _show_success_view(res: dict, submit_count: int, had_screenshot: bool = False) -> None:
+        _close_more_popup()
+        issue_no = str(res.get("issue_number") or "")
+        issue_url = str(res.get("issue_url") or "")
+        dedup = bool(res.get("deduplicated"))
+        image_url = str(res.get("image_url") or "")
+        skipped_reason = str(res.get("image_skipped_reason") or "")
+
+        current_issue_info["number"] = issue_no
+        current_issue_info["url"] = issue_url
+        current_issue_info["deduplicated"] = dedup
+        current_issue_info["image_url"] = image_url
+
+        if dedup:
+            var_suc_quip.set("刚才这张纸条已经收好啦，帮你合并进同一条记录，不用重复发～")
+            var_suc_headline.set(f"已合并至原记录 #{issue_no}" if issue_no else "已合并至刚才的反馈记录")
+        else:
+            var_suc_quip.set("传球到位！这张纸条我已经稳稳贴到战术板上啦～")
+            var_suc_headline.set(f"传球到位！已记入战术板 #{issue_no}" if issue_no else "传球到位！反馈已送达")
+
+        sub_parts = ["感谢搭档顺手反馈，脱敏进度与日志已一并附好，排查起来超省心。"]
+        if image_url:
+            sub_parts.append("附带的游戏画面也已安全贴上（30 天后自动清理）。")
+        elif had_screenshot and skipped_reason:
+            sub_parts.append("文字与日志已送达（附图未能上传，不影响排查）。")
+        var_suc_sub.set("\n".join(sub_parts))
+        var_suc_badge.set(_format_local_counter_badge(submit_count))
+
+        btn_suc_open.configure(state="normal" if issue_url else "disabled")
+        btn_suc_copy.configure(state="normal" if (issue_no or issue_url) else "disabled")
+
+        if form_view.winfo_manager():
+            form_view.pack_forget()
+        if fail_bar.winfo_manager():
+            fail_bar.pack_forget()
+        if btn_bar.winfo_manager():
+            btn_bar.pack_forget()
+        if not success_view.winfo_manager():
+            success_view.pack(fill="both", expand=True, padx=16, pady=(12, 12))
+        if not done_bar.winfo_manager():
+            done_bar.pack(side="bottom", fill="x")
+
+        var_status.set(f"✓ 已生成记录 #{issue_no} · 随时可点「查看进展」跟进修复" if issue_no else "✓ 反馈已送达！")
+        scroll_canvas.yview_moveto(0.0)
+        _schedule_sync_scroll(15)
+
+    def _make_suc_btn(text: str, cmd) -> tk.Button:
+        b = tk.Button(
+            suc_actions,
+            text=text,
+            command=cmd,
+            bg=P["btn_sec_bg"],
+            fg=P["btn_sec_fg"],
+            activebackground=P["btn_sec_hover"],
+            activeforeground=P["ink"],
+            relief="flat",
+            bd=0,
+            highlightbackground=P["btn_sec_border"],
+            highlightthickness=1,
+            font=(font_family, 9),
+            padx=10,
+            pady=7,
+            cursor="hand2",
+        )
+        b.bind("<Enter>", lambda _e: b.configure(bg=P["btn_sec_hover"]) if str(b["state"]) == "normal" else None)
+        b.bind("<Leave>", lambda _e: b.configure(bg=P["btn_sec_bg"]) if str(b["state"]) == "normal" else None)
+        return b
+
+    btn_suc_copy = _make_suc_btn("复制编号", _on_copy_issue_no)
+    btn_suc_copy.grid(row=0, column=0, sticky="ew", padx=(0, 6), pady=(0, 8))
+    btn_suc_open = _make_suc_btn("查看进展", _on_open_issue_url)
+    btn_suc_open.grid(row=0, column=1, sticky="ew", padx=(6, 0), pady=(0, 8))
+    btn_suc_discord = _make_suc_btn("去 Discord 聊两句", _on_open_discord)
+    btn_suc_discord.grid(row=1, column=0, sticky="ew", padx=(0, 6))
+    btn_suc_more = _make_suc_btn("再写一条", lambda: _show_form_view(reset_content=True))
+    btn_suc_more.grid(row=1, column=1, sticky="ew", padx=(6, 0))
+
+    # 感谢卡底栏完成按钮
+    btn_done_close = tk.Button(
+        done_bar,
+        text="完成",
+        command=dlg.destroy,
+        bg=P["blue"],
+        fg="#FFFFFF",
+        activebackground=P["blue_dark"],
+        activeforeground="#FFFFFF",
+        relief="flat",
+        bd=0,
+        highlightthickness=0,
+        font=(font_family, 9, "bold"),
+        padx=22,
+        pady=7,
+        cursor="hand2",
+    )
+    btn_done_close.pack(side="right")
+
+    # 鼠标滚轮支持
     def _on_mousewheel(event) -> None:
         if not scroll_shown[0]:
             return
@@ -1319,19 +2862,20 @@ def open_feedback_dialog(
     dlg.bind("<Button-4>", _on_mousewheel)
     dlg.bind("<Button-5>", _on_mousewheel)
 
-    def _copy_to_clipboard(text: str) -> None:
-        try:
-            dlg.clipboard_clear()
-            dlg.clipboard_append(text)
-            dlg.update()
-        except Exception:
-            pass
+    # 业务逻辑：摘要 / 诊断包 / GitHub 降级 / Worker 直投
+    def _effective_title_and_desc() -> tuple[str, str]:
+        desc_s = _get_real_description()
+        title_s = var_title.get().strip()
+        if not title_s and desc_s:
+            title_s = derive_title_from_description(desc_s, var_cat.get())
+        return title_s, desc_s
 
     def _build_current_md() -> str:
+        title_s, desc_s = _effective_title_and_desc()
         return build_issue_markdown(
             var_cat.get(),
-            var_title.get(),
-            txt_desc.get("1.0", "end-1c"),
+            title_s,
+            desc_s,
             diag_info,
             include_diag=var_include_diag.get(),
             zip_filename=exported_zip[0],
@@ -1346,86 +2890,82 @@ def open_feedback_dialog(
                 hud_config=hud_config,
                 state_snapshot=(state_snapshot if var_include_diag.get() else None),
                 runtime_error_path=(runtime_error_path if var_include_diag.get() else ""),
-                include_screenshot=bool(var_include_shot.get() and game_rect),
+                include_screenshot=False,
                 game_rect=tuple(game_rect) if game_rect else None,
             )
             exported_zip[0] = zpath
-            var_status.set(f"✅ 已导出完整诊断包：{os.path.basename(zpath)}（可直接拖入 GitHub Issue）")
+            var_status.set(f"✓ 已导出本地诊断包：{os.path.basename(zpath)}（可拖入 GitHub 或群聊）")
             reveal_file_in_explorer(zpath)
         except Exception as e:
-            messagebox.showerror("导出诊断包失败", str(e), parent=dlg)
+            var_status.set(f"! 导出诊断包失败：{sanitize_text(str(e))}")
 
     def _on_copy_chat() -> None:
+        title_s, desc_s = _effective_title_and_desc()
         summary = build_chat_summary(
             var_cat.get(),
-            var_title.get(),
-            txt_desc.get("1.0", "end-1c"),
+            title_s,
+            desc_s,
             diag_info,
             zip_filename=exported_zip[0],
         )
         _copy_to_clipboard(summary)
-        var_status.set("✅ 已复制精简诊断摘要到剪贴板，可直接粘贴反馈！")
+        var_status.set("✓ 已复制精简诊断摘要到剪贴板，可直接粘贴分享！")
 
     def _fallback_open_github() -> None:
+        title_s, _desc_s = _effective_title_and_desc()
         md = _build_current_md()
         repo = meta.get("github_repo", "")
-        url, truncated = build_github_issue_url(repo, var_cat.get(), var_title.get(), md)
+        url, truncated = build_github_issue_url(repo, var_cat.get(), title_s, md)
         if not url:
             _copy_to_clipboard(md)
-            messagebox.showinfo(
-                "已复制反馈内容",
-                "已将脱敏反馈 Markdown 复制到剪贴板，你可以直接粘贴发给开发者。",
-                parent=dlg,
-            )
+            var_status.set("✓ 已将脱敏反馈内容复制到剪贴板，可直接发给开发者")
             return
         if truncated:
             _copy_to_clipboard(md)
         webbrowser.open(url)
         if truncated:
-            messagebox.showinfo(
-                "已打开 GitHub 提交页（正文已复制）",
-                "反馈正文略长，已自动将完整 Markdown 复制到剪贴板。\n在浏览器页面中全选正文框并按 Ctrl+V 粘贴即可！",
-                parent=dlg,
-            )
+            var_status.set("已在浏览器打开 GitHub 并在剪贴板备好完整正文，页面内按 Ctrl+V 粘贴即可")
         else:
-            var_status.set("🚀 已在浏览器打开预填的 GitHub Issue 页面！")
+            var_status.set("已在浏览器打开预填的 GitHub Issue 页面！")
 
-    last_submitted_sig: list = [None]
-    last_submitted_issue: list = [""]
+    def _show_failure_bar() -> None:
+        if not fail_bar.winfo_manager():
+            fail_bar.pack(side="bottom", fill="x", pady=(6, 0), before=lbl_status)
+
+    def _hide_failure_bar() -> None:
+        if fail_bar.winfo_manager():
+            fail_bar.pack_forget()
 
     def _on_submit_primary() -> None:
+        _close_more_popup()
         if not worker_url:
             _fallback_open_github()
             return
         if submitting[0]:
             return
-        title_s = var_title.get().strip()
-        if not title_s:
-            messagebox.showwarning("请填写标题", "先写一句简短标题（例如：70熟练度提示没消失），方便定位哦！", parent=dlg)
-            ent_title.focus_set()
+        raw_title = var_title.get().strip()
+        desc_s = _get_real_description()
+        if not raw_title and not desc_s:
+            var_status.set("先随便写一两句话告诉我遇到了什么吧～（不用填标题也能发）")
+            txt_desc.focus_set()
             return
-        desc_s = txt_desc.get("1.0", "end-1c")
+
         cat_s = var_cat.get()
-        inc_diag = var_include_diag.get()
+        title_s = raw_title or derive_title_from_description(desc_s, cat_s)
+        inc_diag = bool(var_include_diag.get())
         note_s = var_reporter_note.get().strip()
-        cur_sig = (cat_s, title_s, desc_s.strip(), note_s)
-        if last_submitted_sig[0] is not None:
-            if cur_sig == last_submitted_sig[0]:
-                messagebox.showinfo(
-                    "已提交成功，无需重复发送",
-                    f"这条反馈已成功生成 Issue #{last_submitted_issue[0]}，请勿重复点击哦！\n如要补充信息，可直接编辑标题/说明，或去刚才的 Issue 页面评论。",
-                    parent=dlg,
-                )
-                return
-            if not messagebox.askyesno(
-                "确认再次新建 Issue",
-                f"刚才已成功创建 Issue #{last_submitted_issue[0]}。\n检测到你修改了内容，是否要再新建一条独立的 Issue？",
-                parent=dlg,
-            ):
-                return
+        shot_b64 = attached_shot["b64"]
+        shot_mime = attached_shot["mime"]
+        cur_sig = (cat_s, title_s, desc_s, note_s, len(shot_b64))
+
+        if last_submitted_sig[0] is not None and cur_sig == last_submitted_sig[0]:
+            var_status.set(f"这条纸条刚才已经提交过（#{last_submitted_issue[0]}），无需重复发送～")
+            return
+
+        _hide_failure_bar()
         submitting[0] = True
-        btn_submit.configure(state="disabled", text="提交中...")
-        var_status.set("⏳ 正在安全提交脱敏反馈与本局精简日志...")
+        btn_submit.configure(state="disabled", text="正在递出纸条...")
+        var_status.set("正在安全送出脱敏纸条" + ("与附带画面..." if shot_b64 else "..."))
 
         def _worker():
             ok, res = submit_feedback_via_worker(
@@ -1440,94 +2980,296 @@ def open_feedback_dialog(
                 runtime_error_path=(runtime_error_path if inc_diag else ""),
                 reporter_note=note_s,
                 app_key=app_key,
+                screenshot_b64=shot_b64,
+                screenshot_mime=shot_mime,
+                source="desktop",
             )
-            dlg.after(0, lambda: _on_worker_done(ok, res, cur_sig))
+            try:
+                dlg.after(0, lambda: _on_worker_done(ok, res, cur_sig, note_s, bool(shot_b64)))
+            except Exception:
+                pass
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _on_worker_done(ok: bool, res: dict, submitted_sig=None) -> None:
+    def _on_worker_done(ok: bool, res: dict, submitted_sig=None, submitted_note: str = "", had_shot: bool = False) -> None:
         submitting[0] = False
         if ok:
-            issue_no = res.get("issue_number", "")
-            issue_url = str(res.get("issue_url") or "")
+            issue_no = str(res.get("issue_number") or "")
             last_submitted_sig[0] = submitted_sig
-            last_submitted_issue[0] = str(issue_no or "")
-            try:
-                btn_submit.configure(state="normal", text=f"✅ 已提交 (#{issue_no})" if issue_no else "✅ 已提交")
-            except Exception:
-                return
-            if issue_url:
-                _copy_to_clipboard(issue_url)
-            var_status.set(f"🎉 提交成功！已生成 Issue #{issue_no}（链接已复制，请勿重复提交）")
-            msg = f"感谢反馈！已自动附上本局精简日志并创建 Issue #{issue_no}。\n\n{issue_url}"
-            if exported_zip[0]:
-                msg += f"\n\n如想补充截图，打开链接后把桌面的 {os.path.basename(exported_zip[0])} 拖进去即可。"
-            if issue_url and messagebox.askyesno("反馈提交成功", msg + "\n\n是否在浏览器打开查看这条 Issue？", parent=dlg):
-                webbrowser.open(issue_url)
+            last_submitted_issue[0] = issue_no
+            submit_count = record_feedback_submission(submitted_note)
+            _show_success_view(res, submit_count, had_screenshot=had_shot)
         else:
             try:
-                btn_submit.configure(state="normal", text="🚀 免登一键提交")
+                btn_submit.configure(
+                    state="normal",
+                    text="一键免登发送错误报告" if is_auto_error else "递出纸条 · 免登直投",
+                )
             except Exception:
                 return
-            err = res.get("error", "网络异常")
-            var_status.set(f"⚠️ 直投失败（{err}），已为你准备备用提交方式")
-            if messagebox.askyesno(
-                "免登直投暂时不可用",
-                f"直连反馈服务失败：{err}\n\n"
-                "点击「是」改为自动复制反馈并尝试打开 GitHub 网页；\n"
-                "点击「否」可点左下角「导出完整现场包」或「复制精简诊断摘要」。",
-                parent=dlg,
-            ):
-                _fallback_open_github()
+            err = sanitize_text(str(res.get("error") or "网络波动"))
+            var_status.set(f"! 纸条暂时没传出去（{err}），可以重试或换下方备用方式")
+            _show_failure_bar()
 
-    # 填充已固定在底部的按钮栏（对齐校园漫画风：次按钮浅蓝+墨蓝框，主按钮高饱和炽橙/宝蓝 + hover 变色）
-    btn_zip = tk.Button(
+    # 填充失败页内温和补救条
+    tk.Label(
+        fail_bar,
+        text="备用通道：",
+        bg=P["err_bg"],
+        fg=P["err_fg"],
+        font=(font_family, 8, "bold"),
+    ).pack(side="left", padx=(0, 6))
+    for lbl_fb, cmd_fb in (
+        ("重试提交", _on_submit_primary),
+        ("浏览器提交", _fallback_open_github),
+        ("导出诊断包", _on_export_zip),
+    ):
+        b_fb = tk.Button(
+            fail_bar,
+            text=lbl_fb,
+            command=cmd_fb,
+            bg=P["card"],
+            fg=P["ink"],
+            activebackground=P["well"],
+            activeforeground=P["ink"],
+            relief="flat",
+            bd=0,
+            highlightbackground=P["err_border"],
+            highlightthickness=1,
+            font=(font_family, 8),
+            padx=9,
+            pady=2,
+            cursor="hand2",
+        )
+        b_fb.pack(side="left", padx=(0, 6))
+
+    # 底部左侧「更多方式 ▾」自绘无边框主题悬浮卡（替代原生 tk.Menu，完美适配亮/暗主题且点外部必关）
+    more_popup_ref: list = [None]
+    more_popup_geom_ref: list = [None]
+
+    def _is_inside_more_popup(widget) -> bool:
+        pop = more_popup_ref[0]
+        if pop is None or widget is None:
+            return False
+        try:
+            if not pop.winfo_exists():
+                return False
+            return widget is pop or widget.winfo_toplevel() is pop
+        except Exception:
+            return False
+
+    def _close_more_popup(_event=None) -> None:
+        pop = more_popup_ref[0]
+        more_popup_ref[0] = None
+        more_popup_geom_ref[0] = None
+        if pop is not None:
+            try:
+                if pop.winfo_exists():
+                    pop.destroy()
+            except Exception:
+                pass
+        try:
+            if btn_more.winfo_exists():
+                btn_more.configure(text="更多方式 ▾", bg=P["btn_sec_bg"])
+        except Exception:
+            pass
+
+    def _on_dlg_click_maybe_dismiss_more(event=None) -> None:
+        if more_popup_ref[0] is None:
+            return
+        w = getattr(event, "widget", None)
+        if w is btn_more or _is_inside_more_popup(w):
+            return
+        _close_more_popup()
+
+    def _on_dlg_focus_out_maybe_dismiss_more(_event=None) -> None:
+        if more_popup_ref[0] is None:
+            return
+
+        def _check_focus() -> None:
+            pop = more_popup_ref[0]
+            if pop is None:
+                return
+            try:
+                if not pop.winfo_exists():
+                    more_popup_ref[0] = None
+                    return
+                fw = dlg.focus_get()
+                if fw is None or fw.winfo_toplevel() not in (dlg, pop):
+                    _close_more_popup()
+            except Exception:
+                _close_more_popup()
+
+        try:
+            dlg.after(30, _check_focus)
+        except Exception:
+            _close_more_popup()
+
+    def _on_dlg_configure_maybe_dismiss_more(event=None) -> None:
+        if more_popup_ref[0] is None or getattr(event, "widget", None) is not dlg:
+            return
+        try:
+            cur_g = (dlg.winfo_x(), dlg.winfo_y(), dlg.winfo_width(), dlg.winfo_height())
+            if more_popup_geom_ref[0] is not None and cur_g != more_popup_geom_ref[0]:
+                _close_more_popup()
+        except Exception:
+            pass
+
+    def _on_escape_dismiss_more(_event=None):
+        if more_popup_ref[0] is not None:
+            _close_more_popup()
+            return "break"
+        return None
+
+    def _toggle_more_popup() -> None:
+        if more_popup_ref[0] is not None:
+            _close_more_popup()
+            return
+
+        pop = tk.Toplevel(dlg)
+        pop.withdraw()
+        pop.overrideredirect(True)
+        pop.transient(dlg)
+        pop.configure(bg=P["menu_border"])
+
+        panel = tk.Frame(pop, bg=P["menu_bg"], padx=4, pady=5)
+        panel.pack(fill="both", expand=True, padx=1, pady=1)
+
+        menu_spec = (
+            ("导出本地诊断包 (.zip)", "含脱敏环境与日志", _on_export_zip),
+            ("复制群聊精简摘要", "适合群内或贴吧求助", _on_copy_chat),
+            None,
+            ("在浏览器打开 GitHub", "手动预填提交 Issue", _fallback_open_github),
+            ("去 Discord 聊两句", "社群甩图与交流", _on_open_discord),
+        )
+        pop_items: list[dict] = []
+
+        for entry in menu_spec:
+            if entry is None:
+                tk.Frame(panel, bg=P["divider"], height=1).pack(fill="x", padx=8, pady=4)
+                continue
+            item_title, item_hint, item_cmd = entry
+            row = tk.Frame(panel, bg=P["menu_bg"], padx=10, pady=6, cursor="hand2")
+            row.pack(fill="x")
+            lbl_t = tk.Label(
+                row,
+                text=item_title,
+                bg=P["menu_bg"],
+                fg=P["menu_fg"],
+                font=(font_family, 9),
+                anchor="w",
+                cursor="hand2",
+            )
+            lbl_t.pack(side="left")
+            lbl_h = tk.Label(
+                row,
+                text=item_hint,
+                bg=P["menu_bg"],
+                fg=P["muted"],
+                font=(font_family, 8),
+                anchor="e",
+                cursor="hand2",
+            )
+            lbl_h.pack(side="right", padx=(16, 0))
+
+            def _make_handlers(r_w, t_w, h_w, fn_cmd):
+                def _on_enter(_e=None):
+                    try:
+                        r_w.configure(bg=P["menu_active_bg"])
+                        t_w.configure(bg=P["menu_active_bg"], fg=P["menu_active_fg"])
+                        h_w.configure(bg=P["menu_active_bg"], fg=P["text_sec"])
+                    except Exception:
+                        pass
+
+                def _on_leave(_e=None):
+                    try:
+                        r_w.configure(bg=P["menu_bg"])
+                        t_w.configure(bg=P["menu_bg"], fg=P["menu_fg"])
+                        h_w.configure(bg=P["menu_bg"], fg=P["muted"])
+                    except Exception:
+                        pass
+
+                def _on_click(_e=None):
+                    _close_more_popup()
+                    fn_cmd()
+                    return "break"
+
+                return _on_enter, _on_leave, _on_click
+
+            h_enter, h_leave, h_click = _make_handlers(row, lbl_t, lbl_h, item_cmd)
+            for w_part in (row, lbl_t, lbl_h):
+                w_part.bind("<Enter>", h_enter)
+                w_part.bind("<Leave>", h_leave)
+                w_part.bind("<Button-1>", h_click)
+
+            pop_items.append({"label": item_title, "hint": item_hint, "row": row, "trigger": h_click})
+
+        pop.bind("<Escape>", _on_escape_dismiss_more)
+        pop.menu_items = pop_items  # 供单测与验证脚本核查与触发
+        pop.update_idletasks()
+        pw = max(258, pop.winfo_reqwidth())
+        ph = pop.winfo_reqheight()
+        bx = btn_more.winfo_rootx()
+        by = btn_more.winfo_rooty()
+        sw = max(640, dlg.winfo_screenwidth() or 1440)
+        sh = max(480, dlg.winfo_screenheight() or 900)
+        px = max(8, min(bx, sw - pw - 8))
+        py = by - ph - 6
+        if py < 8:
+            py = min(sh - ph - 8, by + max(28, btn_more.winfo_height()) + 6)
+        pop.geometry(f"{pw}x{ph}+{px}+{py}")
+        pop.deiconify()
+        pop.lift()
+
+        more_popup_ref[0] = pop
+        try:
+            more_popup_geom_ref[0] = (dlg.winfo_x(), dlg.winfo_y(), dlg.winfo_width(), dlg.winfo_height())
+            btn_more.configure(text="更多方式 ▴", bg=P["btn_sec_hover"])
+        except Exception:
+            pass
+
+    def _on_dlg_destroy(event=None) -> None:
+        if getattr(event, "widget", None) is dlg:
+            _cancel_pending_sync_job()
+            _close_more_popup()
+
+    dlg.bind("<Button-1>", _on_dlg_click_maybe_dismiss_more, add="+")
+    dlg.bind("<FocusOut>", _on_dlg_focus_out_maybe_dismiss_more, add="+")
+    dlg.bind("<Configure>", _on_dlg_configure_maybe_dismiss_more, add="+")
+    dlg.bind("<Escape>", _on_escape_dismiss_more, add="+")
+    dlg.bind("<Destroy>", _on_dlg_destroy, add="+")
+
+    btn_more = tk.Button(
         btn_bar,
-        text="📦 导出完整现场包",
-        command=_on_export_zip,
-        bg=C_WELL,
-        fg=C_INK,
-        activebackground=C_WELL_HOVER,
-        activeforeground=C_INK,
+        text="更多方式 ▾",
+        command=_toggle_more_popup,
+        bg=P["btn_sec_bg"],
+        fg=P["btn_sec_fg"],
+        activebackground=P["btn_sec_hover"],
+        activeforeground=P["ink"],
         relief="flat",
         bd=0,
-        highlightbackground=C_BORDER,
+        highlightbackground=P["btn_sec_border"],
         highlightthickness=1,
         font=(font_family, 9),
-        padx=10,
-        pady=6,
+        padx=12,
+        pady=7,
         cursor="hand2",
     )
-    btn_zip.pack(side="left", padx=(0, 8))
-    btn_zip.bind("<Enter>", lambda _e: btn_zip.configure(bg=C_WELL_HOVER))
-    btn_zip.bind("<Leave>", lambda _e: btn_zip.configure(bg=C_WELL))
+    btn_more.pack(side="left", padx=(0, 10))
+    btn_more.bind("<Enter>", lambda _e: btn_more.configure(bg=P["btn_sec_hover"]))
+    btn_more.bind("<Leave>", lambda _e: btn_more.configure(bg=P["btn_sec_hover"] if more_popup_ref[0] is not None else P["btn_sec_bg"]))
 
-    btn_copy = tk.Button(
-        btn_bar,
-        text="📋 复制精简诊断摘要",
-        command=_on_copy_chat,
-        bg=C_WELL,
-        fg=C_INK,
-        activebackground=C_WELL_HOVER,
-        activeforeground=C_INK,
-        relief="flat",
-        bd=0,
-        highlightbackground=C_BORDER,
-        highlightthickness=1,
-        font=(font_family, 9),
-        padx=10,
-        pady=6,
-        cursor="hand2",
+    submit_bg = P["orange"] if worker_url else P["blue"]
+    submit_hover = P["orange_dark"] if worker_url else P["blue_dark"]
+    submit_text = (
+        "一键免登发送错误报告"
+        if (worker_url and is_auto_error)
+        else ("递出纸条 · 免登直投" if worker_url else "打开 GitHub 提交")
     )
-    btn_copy.pack(side="left", padx=(0, 8))
-    btn_copy.bind("<Enter>", lambda _e: btn_copy.configure(bg=C_WELL_HOVER))
-    btn_copy.bind("<Leave>", lambda _e: btn_copy.configure(bg=C_WELL))
-
-    submit_bg = C_ORANGE if worker_url else C_BLUE
-    submit_hover = C_ORANGE_DARK if worker_url else C_BLUE_DARK
     btn_submit = tk.Button(
         btn_bar,
-        text="🚀 免登一键提交" if worker_url else "🚀 打开 GitHub 提交",
+        text=submit_text,
         command=_on_submit_primary,
         bg=submit_bg,
         fg="#FFFFFF",
@@ -1535,8 +3277,9 @@ def open_feedback_dialog(
         activeforeground="#FFFFFF",
         relief="flat",
         bd=0,
+        highlightthickness=0,
         font=(font_family, 9, "bold"),
-        padx=12,
+        padx=14,
         pady=7,
         cursor="hand2",
     )
@@ -1544,5 +3287,55 @@ def open_feedback_dialog(
     btn_submit.bind("<Enter>", lambda _e: btn_submit.configure(bg=submit_hover) if str(btn_submit["state"]) == "normal" else None)
     btn_submit.bind("<Leave>", lambda _e: btn_submit.configure(bg=submit_bg) if str(btn_submit["state"]) == "normal" else None)
 
-    dlg.after(30, _sync_scroll_layout)
+    # 暴露轻量测试与离屏验证引用（不污染公开模块 API）
+    dlg.feedback_state = {
+        "is_dark": dark_mode,
+        "var_cat": var_cat,
+        "var_title": var_title,
+        "var_reporter_note": var_reporter_note,
+        "var_status": var_status,
+        "var_mascot_quip": var_mascot_quip,
+        "var_include_diag": var_include_diag,
+        "var_shot_alert": var_shot_alert,
+        "attached_shot": attached_shot,
+        "select_category": _select_category,
+        "get_description": _get_real_description,
+        "set_description": _set_real_description,
+        "attach_screenshot_bytes": _attach_screenshot_bytes,
+        "clear_screenshot": _clear_screenshot,
+        "show_shot_alert": _show_shot_alert,
+        "clear_shot_alert": _clear_shot_alert,
+        "on_capture_game_screen": _on_capture_game_screen,
+        "on_paste_clipboard_button": _on_paste_clipboard_button,
+        "on_pick_image_file": _on_pick_image_file,
+        "toggle_more_popup": _toggle_more_popup,
+        "close_more_popup": _close_more_popup,
+        "get_more_popup": lambda: more_popup_ref[0],
+        "on_outside_click": _on_dlg_click_maybe_dismiss_more,
+        "on_escape_dismiss_more": _on_escape_dismiss_more,
+        "toggle_title_row": _set_title_expanded,
+        "toggle_details": _toggle_details,
+        "show_success_view": _show_success_view,
+        "show_form_view": _show_form_view,
+        "on_submit_primary": _on_submit_primary,
+        "on_worker_done": _on_worker_done,
+        "on_dialog_ctrl_v": _on_dialog_ctrl_v,
+        "txt_desc": txt_desc,
+        "ent_title": ent_title,
+        "btn_submit": btn_submit,
+        "btn_more": btn_more,
+        "btn_capture": btn_capture,
+        "btn_paste": btn_paste,
+        "btn_pick": btn_pick,
+        "chip_buttons": chip_buttons,
+        "form_view": form_view,
+        "success_view": success_view,
+        "thumb_frame": thumb_frame,
+        "shot_alert_frame": shot_alert_frame,
+        "detail_box": detail_box,
+        "fail_bar": fail_bar,
+        "mascot_photo": mascot_photo,
+    }
+
+    _schedule_sync_scroll(30)
     return dlg

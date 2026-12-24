@@ -591,6 +591,129 @@ class TestAnalyzerRegression(unittest.TestCase):
         self.assertEqual(ranks, [7, 6])
         self.assertEqual(sp_stars, [3, 0])
 
+    def test_issue34_streaming_scan_handles_large_noisy_logs_without_full_read_spike(self):
+        """Issue #34 回归：含海量大厅/特效/非育成协议噪声的超大日志流式扫描与跨文件续玩拼接，峰值内存远低于原始文件体积。"""
+        import tracemalloc
+        import note_advisor as na
+        import run_replayer as rr
+
+        base_run = _make_synthetic_run_text()
+        idx_res = base_run.rfind("new_rank = 9650")
+        self.assertGreater(idx_res, 0)
+        run_head = base_run[:idx_res]
+
+        noise_line = "[12-24 10:00:00]:[INFO][Unity] RenderFrame tick=1234567890 animation_blend=0.9876543210 padding=" + ("Z" * 160) + "\n"
+        # 约 25 MB 噪声（含会触发旧版非育成 new_rank 误判的 card.sc_team_rank_reward 多行块与巨型 sc_refresh_education）
+        noise_block_1mb = (
+            "[12-24 10:05:00]:[INFO] dispatch:    card.sc_team_rank_reward    {\n"
+            "  new_rank = 14999,\n"
+            "  old_rank = 14500,\n"
+            "}\n"
+            "[12-24 10:05:01]:[INFO] dispatch:    education.sc_refresh_education    {\n"
+            + ("  effect_cfg_id = 9901110,\n" * 400)
+            + "}\n"
+            + (noise_line * 4000)
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            log_dir = os.path.join(td, "Logs")
+            runs_dir = os.path.join(td, "runs")
+            arch_dir = os.path.join(runs_dir, "archive")
+            os.makedirs(log_dir)
+            os.makedirs(arch_dir)
+
+            p1 = os.path.join(log_dir, "12_24___08_00_00___log.txt")
+            p2 = os.path.join(log_dir, "12_24___17_00_00___log.txt")
+
+            # p1: 12 MB 噪声 + 完整局 #1 + 12 MB 噪声 + 未结算续玩局 #2 前半段 + 一份笔记数据供 note_advisor 流式提取
+            with open(p1, "w", encoding="utf-8") as f1:
+                for _ in range(12):
+                    f1.write(noise_block_1mb)
+                f1.write("[12-24 09:00:00]:[INFO]    " + run_head)
+                f1.write("[12-24 09:30:00]:[INFO]    dispatch:    education.sc_education_result    {\n  new_rank = 9650,\n}\n")
+                for _ in range(12):
+                    f1.write(noise_block_1mb)
+                f1.write(
+                    "[12-24 12:00:00]:[INFO]    [EDU_MODEL] 更新育成数据 {\n"
+                    "  borrow_note_info = {\n"
+                    '    name = "StreamFriend",\n'
+                    "    note_data = {\n"
+                    "      entry = { {entry_id = 101, entry_star_id = 3, entry_type = 2, entry_value = {property_id = 101, property_value = 40}} },\n"
+                    "      entry_num = 1, initactor_id = 1030, is_locked = true, mark_type = 0, note_id = 99100001, note_rank = 7, note_score = 688\n"
+                    "    }\n"
+                    "  },\n"
+                    "  edu_note_list = {\n"
+                    "    { note_data = {\n"
+                    "      entry = { {entry_id = 102, entry_star_id = 2, entry_type = 1, entry_value = {property_id = 102, property_value = 35}} },\n"
+                    "      entry_num = 1, initactor_id = 1012, is_locked = false, mark_type = 0, note_id = 99100002, note_rank = 6, note_score = 590\n"
+                    "    } }\n"
+                    "  }\n"
+                    "}\n"
+                )
+                f1.write("[12-24 16:00:00]:[INFO]    " + run_head)
+
+            # p2: 续玩局 #2 结算尾段 + 噪声
+            with open(p2, "w", encoding="utf-8") as f2:
+                f2.write("[12-24 17:01:00]:[INFO]    request_call:    education.cs_restore_education    {}\n")
+                f2.write("[12-24 17:05:00]:[INFO]    dispatch:    education.sc_education_result    {\n  new_rank = 9812,\n}\n")
+                for _ in range(6):
+                    f2.write(noise_block_1mb)
+
+            os.utime(p1, (1700001000, 1700001000))
+            os.utime(p2, (1700002000, 1700002000))
+            total_log_bytes = os.path.getsize(p1) + os.path.getsize(p2)
+            self.assertGreater(total_log_bytes, 25 * 1024 * 1024)
+
+            # 1) 验证边界探测 O(1) 识别
+            self.assertEqual(rr.inspect_log_prefix_boundary(p1), (True, False))
+            self.assertEqual(rr.inspect_log_prefix_boundary(p2), (False, False))
+
+            # 2) 验证 analyzer.extract_all_runs 峰值内存远小于原始日志总大小且两局精准归档（排除 14999 假分）
+            tracemalloc.start()
+            with (
+                patch.object(az, "LOG_DIR", log_dir),
+                patch.object(az, "RUNS_DIR", runs_dir),
+                patch.object(az, "ARCHIVE_DIR", arch_dir),
+                patch.object(az, "MANIFEST_PATH", os.path.join(runs_dir, "archive_manifest.json")),
+                patch.object(az, "OUT_PATH", os.path.join(runs_dir, "detailed_runs.json")),
+            ):
+                runs = az.extract_all_runs(force_rebuild=True)
+            _, peak_az = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+
+            self.assertEqual(len(runs), 2)
+            self.assertEqual([r["final_rank"] for r in runs], [9650, 9812])
+            self.assertEqual(runs[1]["log"], "12_24___08_00_00___log.txt")
+            self.assertEqual(runs[1]["end_log"], "12_24___17_00_00___log.txt")
+            self.assertLess(
+                peak_az,
+                total_log_bytes * 0.45,
+                f"流式扫描峰值内存过高: peak={peak_az/1e6:.2f}MB vs raw={total_log_bytes/1e6:.2f}MB",
+            )
+
+            # 3) 验证 note_advisor.sync_note_and_actor_pool 流式提取笔记且峰值内存远小于原始日志
+            chars, _, _, entries_cat = na.load_static_db()
+            note_cache = os.path.join(td, "note_pool.json")
+            tracemalloc.start()
+            with (
+                patch.object(na, "NOTE_POOL_CACHE_FILE", note_cache),
+                patch.object(na, "NOTE_VISUAL_CACHE_FILE", os.path.join(td, "missing_vis.json")),
+                patch.object(na, "NOTE_OVERRIDES_FILE", os.path.join(td, "missing_ov.json")),
+            ):
+                pool = na.sync_note_and_actor_pool(
+                    chars, entries_cat, docs_dir="", log_dir=log_dir, force_rescan=True
+                )
+            _, peak_na = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+
+            self.assertIn("99100001", pool.get("borrowed_notes", {}))
+            self.assertIn("99100002", pool.get("own_notes", {}))
+            self.assertLess(
+                peak_na,
+                total_log_bytes * 0.35,
+                f"笔记池流式扫描峰值内存过高: peak={peak_na/1e6:.2f}MB vs raw={total_log_bytes/1e6:.2f}MB",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

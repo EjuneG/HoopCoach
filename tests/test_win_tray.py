@@ -225,11 +225,13 @@ class TestWinTrayStructAndFallback(unittest.TestCase):
             on_show=lambda: calls.append("show"),
             on_toggle_hud=lambda: calls.append("toggle_hud"),
             on_open_dashboard=lambda: calls.append("open_dashboard"),
+            on_feedback=lambda: calls.append("feedback"),
             on_quit=lambda: calls.append("quit"),
             is_hud_enabled=lambda: hud_state["on"],
         )
 
         # HUD 开启态菜单文案
+        self.assertEqual(win_tray.MENU_ID_FEEDBACK, 1005)
         items_on = tray.build_menu_items()
         self.assertEqual(
             items_on,
@@ -237,6 +239,7 @@ class TestWinTrayStructAndFallback(unittest.TestCase):
                 (win_tray.MENU_ID_SHOW, "显示控制台"),
                 (win_tray.MENU_ID_TOGGLE_HUD, "暂停悬浮角标"),
                 (win_tray.MENU_ID_OPEN_DASHBOARD, "打开作战室网页"),
+                (win_tray.MENU_ID_FEEDBACK, "反馈问题 / 提建议"),
                 (None, None),
                 (win_tray.MENU_ID_QUIT, "退出 HoopCoach"),
             ],
@@ -251,9 +254,14 @@ class TestWinTrayStructAndFallback(unittest.TestCase):
         self.assertTrue(tray.dispatch_menu_command(win_tray.MENU_ID_SHOW))
         self.assertTrue(tray.dispatch_menu_command(win_tray.MENU_ID_TOGGLE_HUD))
         self.assertTrue(tray.dispatch_menu_command(win_tray.MENU_ID_OPEN_DASHBOARD))
+        self.assertTrue(tray.dispatch_menu_command(win_tray.MENU_ID_FEEDBACK))
         self.assertTrue(tray.dispatch_menu_command(win_tray.MENU_ID_QUIT))
         self.assertFalse(tray.dispatch_menu_command(9999))
-        self.assertEqual(calls, ["show", "toggle_hud", "open_dashboard", "quit"])
+        self.assertEqual(calls, ["show", "toggle_hud", "open_dashboard", "feedback", "quit"])
+
+        # 向后兼容：旧调用方未传 on_feedback 时安全返回 False
+        legacy_tray = win_tray.WinTrayIcon(base_dir=ROOT_DIR)
+        self.assertFalse(legacy_tray.dispatch_menu_command(win_tray.MENU_ID_FEEDBACK))
 
         # 左键单击 / 双击（含高位非零 lParam）均触发 show 回调
         calls.clear()
@@ -410,6 +418,7 @@ class TestMinimizeToTrayConfigAndLauncher(unittest.TestCase):
         app._restore_from_tray = lambda: action_log.append("restore")
         app._on_toggle_hud = lambda: action_log.append("toggle_hud")
         app._on_open_dashboard = lambda: action_log.append("open_dashboard")
+        app._on_open_feedback = lambda: action_log.append("open_feedback")
         orig_on_close = app._on_close
         app._on_close = lambda force_quit=False: action_log.append(f"close:{force_quit}")
 
@@ -428,14 +437,27 @@ class TestMinimizeToTrayConfigAndLauncher(unittest.TestCase):
         captured_kwargs["on_show"]()
         captured_kwargs["on_toggle_hud"]()
         captured_kwargs["on_open_dashboard"]()
+        captured_kwargs["on_feedback"]()
         captured_kwargs["on_quit"]()
         self.assertEqual(action_log, [])
-        self.assertEqual(len(app.root.after_callbacks), 4)
+        self.assertEqual(len(app.root.after_callbacks), 5)
 
-        for ms, fn in app.root.after_callbacks:
+        first_batch = list(app.root.after_callbacks)
+        app.root.after_callbacks.clear()
+        for ms, fn in first_batch:
             self.assertEqual(ms, 0)
             fn()
-        self.assertEqual(action_log, ["restore", "toggle_hud", "open_dashboard", "close:True"])
+        self.assertEqual(
+            action_log,
+            ["restore", "toggle_hud", "open_dashboard", "restore", "close:True"],
+        )
+
+        # _open_feedback_from_tray 先唤起主窗，再延迟 60ms 打开反馈弹窗
+        self.assertEqual(len(app.root.after_callbacks), 1)
+        delay_ms, delay_fn = app.root.after_callbacks[0]
+        self.assertEqual(delay_ms, 60)
+        delay_fn()
+        self.assertEqual(action_log[-1], "open_feedback")
         # 避免未使用告警
         self.assertIsNotNone(orig_on_close)
 

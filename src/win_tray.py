@@ -106,6 +106,7 @@ MENU_ID_SHOW = 1001
 MENU_ID_TOGGLE_HUD = 1002
 MENU_ID_OPEN_DASHBOARD = 1003
 MENU_ID_QUIT = 1004
+MENU_ID_FEEDBACK = 1005
 
 
 class GUID(ctypes.Structure):
@@ -337,6 +338,7 @@ class WinTrayIcon:
         on_show: Optional[Callable[[], None]] = None,
         on_toggle_hud: Optional[Callable[[], None]] = None,
         on_open_dashboard: Optional[Callable[[], None]] = None,
+        on_feedback: Optional[Callable[[], None]] = None,
         on_quit: Optional[Callable[[], None]] = None,
         is_hud_enabled: Optional[Callable[[], bool]] = None,
     ) -> None:
@@ -345,6 +347,7 @@ class WinTrayIcon:
         self._on_show = on_show
         self._on_toggle_hud = on_toggle_hud
         self._on_open_dashboard = on_open_dashboard
+        self._on_feedback = on_feedback
         self._on_quit = on_quit
         self._is_hud_enabled = is_hud_enabled
 
@@ -380,6 +383,7 @@ class WinTrayIcon:
             (MENU_ID_SHOW, "显示控制台"),
             (MENU_ID_TOGGLE_HUD, toggle_label),
             (MENU_ID_OPEN_DASHBOARD, "打开作战室网页"),
+            (MENU_ID_FEEDBACK, "反馈问题 / 提建议"),
             (None, None),
             (MENU_ID_QUIT, "退出 HoopCoach"),
         ]
@@ -390,6 +394,7 @@ class WinTrayIcon:
             MENU_ID_SHOW: self._on_show,
             MENU_ID_TOGGLE_HUD: self._on_toggle_hud,
             MENU_ID_OPEN_DASHBOARD: self._on_open_dashboard,
+            MENU_ID_FEEDBACK: self._on_feedback,
             MENU_ID_QUIT: self._on_quit,
         }
         cb = cb_map.get(int(cmd_id))
