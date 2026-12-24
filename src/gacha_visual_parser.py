@@ -352,7 +352,7 @@ def _extract_upgrade_tier_and_clean_lines(raw_lines: list[str]) -> tuple[int, li
             enh_parts.append(ln)
             continue
         if (
-            "额外获得" in compact
+            ("额外获得" in compact and "训练可以额外获得" not in compact and "点主属性" not in compact)
             or any(k in compact for k in ("不需消耗", "无需消耗", "无需耗尽", "不再消耗", "不消耗所有精力", "不消耗全部精力"))
             or (skip_next_if_extra and ("额外" in compact or "不需" in compact or "无需" in compact))
         ):
@@ -619,7 +619,7 @@ def match_gacha_card_from_text(
         any(k in compact_full for k in ("消耗所有精力", "消耗全部精力", "所有精力", "全部精力"))
         or ("精力转换" in compact_title)
         or ("专注" in compact_title)
-    ) and ("恢复" not in compact_title):
+    ) and ("恢复" not in compact_title) and ("精力补充" not in compact_title) and ("恢复所有精力" not in compact_full) and ("恢复全部精力" not in compact_full):
         dim = _extract_stat_dim(title) or _extract_stat_dim(body)
         if dim is not None:
             d_off, st_id = dim
@@ -727,6 +727,7 @@ def match_gacha_card_from_text(
             k in compact_full
             for k in (
                 "不再能从训练获得",
+                "不再能从训练中获得",
                 "无法从训练获得",
                 "不能从训练获得",
                 "无法再从训练中获得",
@@ -746,16 +747,24 @@ def match_gacha_card_from_text(
                 base_id = 10143 if is_one_week else 104
                 reason = "lock_train_106"
             elif st_id == 103:
-                base_id = 10144 if is_one_week else 105
+                if is_one_week:
+                    base_id = 10144
+                elif ("获得200" in compact_full) or (200 in nums_plus and 250 not in nums_plus):
+                    base_id = 30057
+                else:
+                    base_id = 105
                 reason = "lock_train_103"
-            if base_id in (104, 105) and (
+            if base_id in (104, 105, 30057) and (
                 upgrade_tier >= 2
                 or any(k in compact_enh for k in ("仍可获得", "仍可从训练", "不禁止", "取消锁", "解除"))
             ):
                 visual_override = {"no_lock_train": True}
 
-    # ── 5. 破限满体蛋 (#107) 与持续回体系列 (#22/#23/#24) ──
-    elif ("精力上限" in compact_full or "体力上限" in compact_full) and any(k in compact_full for k in ("回满", "恢复满", "补满", "上限+10")):
+    # ── 5. 破限满体蛋 (#107 / 雪原 #30059「精力补充」) 与持续回体系列 (#22/#23/#24) ──
+    elif ("精力补充" in compact_title) or (
+        ("精力上限" in compact_full or "体力上限" in compact_full)
+        and any(k in compact_full for k in ("回满", "恢复满", "补满", "上限+10", "恢复所有精力", "恢复全部精力", "所有精力", "全部精力"))
+    ):
         base_id = 107
         reason = "ps_cap_full_107"
     elif ("精力恢复" in compact_title) or (
@@ -1582,7 +1591,7 @@ def apply_visual_gacha_pool_to_state(
     state["gasha_last_bought_idx"] = 0
     for g in gashapon_list:
         gid_v = int(g.get("cfg_id", 0) or 0)
-        if gid_v in (82, 1082, 11082) or (int(state.get("chapter_cfg_id", 5) or 5) in (6, 7) and gid_v == 30052):
+        if gid_v in (82, 1082, 11082) or (int(state.get("chapter_cfg_id", 5) or 5) in (6, 7) and gid_v in (30052, 30120, 30202)):
             state["note_egg_seen"] = True
     return True
 

@@ -1730,7 +1730,7 @@ def update_state_from_token(state: dict, tok: str):
             prev_pcnt = int(state.get("gasha_pending_cnt", 0) or 0)
             state["gasha_pending_cnt"] = len(p_ids)
             if any(
-                pid in (82, 1082, 11082) or (is_blizzard_chapter(state) and pid == 30052)
+                pid in (82, 1082, 11082) or (is_blizzard_chapter(state) and pid in (30052, 30120, 30202))
                 for pid in p_ids
             ):
                 state["note_egg_bought"] = True

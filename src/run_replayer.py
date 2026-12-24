@@ -30,6 +30,7 @@ from edu_state_machine import (
     apply_load_story_event,
     clone_state_snapshot,
     make_initial_state,
+    parse_common_effects_store_extra_pct,
     update_state_from_token,
 )
 from ev_engine import (
@@ -114,18 +115,21 @@ def _apply_blizzard_dispatch_token(state: dict, tok: str) -> bool:
 # 极速非回溯锚点扫描正则（替代 dotall .*? 回溯大正则）
 _RE_TURN_ANCHOR = re.compile(
     r"\[EDU_MODEL\] 更新育成数据\s*\{"
+    r"|\[EDU_MODEL\] 更新后的通用效果数据[：:]?\s*\{"
     r"|\[EDU_MODEL\]_LoadStory:\s+\d+\s+[^\s\t\r\n]+"
     r"|request_call:\s+education\.(?:cs_train|cs_decide|cs_buy_edu_item)\s*\{[^\r\n]*\}"
     r"|dispatch:\s+education\.(?:sc_train_result_end|sc_upgrade_building|sc_refresh_witch_burst)\s*\{"
 )
 _RE_WK_ANCHOR = re.compile(
     r"\[EDU_MODEL\] 更新育成数据\s*\{"
+    r"|\[EDU_MODEL\] 更新后的通用效果数据[：:]?\s*\{"
     r"|\[EDU_MODEL\]_LoadStory:\s+\d+\s+[^\s\t\r\n]+"
     r"|request_call:\s+education\.(?:cs_train|cs_decide|cs_select_edu_activity|cs_buy_edu_item|cs_exit_state)\s*\{[^\n]*\}"
     r"|dispatch:\s+education\.(?:sc_upgrade_building|sc_refresh_witch_burst)\s*\{"
 )
 _RE_STORY_ANCHOR = re.compile(
     r"\[EDU_MODEL\] 更新育成数据\s*\{"
+    r"|\[EDU_MODEL\] 更新后的通用效果数据[：:]?\s*\{"
     r"|\[EDU_MODEL\]_LoadStory:\s+\d+\s+[^\s\t\r\n]+"
     r"|\[SCENARIO\]进入选择节点"
     r"|request_call:\s+education\.(?:cs_train|cs_decide|cs_buy_edu_item|cs_event_branch)\s*\{[^\n]*\}"
@@ -133,6 +137,7 @@ _RE_STORY_ANCHOR = re.compile(
 )
 _RE_ALL_ANCHOR = re.compile(
     r"\[EDU_MODEL\] 更新育成数据\s*\{"
+    r"|\[EDU_MODEL\] 更新后的通用效果数据[：:]?\s*\{"
     r"|\[EDU_MODEL\]_LoadStory:\s+\d+\s+[^\s\t\r\n]+"
     r"|\[SCENARIO\]进入选择节点"
     r"|request_call:\s+education\.(?:cs_train|cs_decide|cs_select_edu_activity|cs_buy_edu_item|cs_exit_state|cs_event_branch)\s*\{[^\r\n]*\}"
@@ -307,6 +312,24 @@ def inspect_log_prefix_boundary(log_path: str) -> tuple[bool, bool]:
     in_other_dispatch = False
     other_depth = 0
     other_chars = 0
+
+    in_ce_compact = False
+    ce_depth = 0
+    ce_buf: list[str] = []
+    last_emitted_ce_pct: int | None = None
+
+    def _emit_compact_common_effect(pct: int) -> None:
+        nonlocal last_emitted_ce_pct
+        val = max(0, int(pct))
+        if last_emitted_ce_pct == val:
+            return
+        last_emitted_ce_pct = val
+        if val > 0:
+            _emit_line(
+                f"[EDU_MODEL] 更新后的通用效果数据 {{ [0] = {{ effect_type = 66, params = {val}, source_data = {{ source_type = 2 }} }} }}\n"
+            )
+        else:
+            _emit_line("[EDU_MODEL] 更新后的通用效果数据 {}\n")
     recent_lines: deque[str] = deque(maxlen=6)
     follow_new_rank_buf: list[str] = []
     follow_rem = 0
@@ -430,6 +453,24 @@ def iter_compact_runs_from_log_file(log_path: str, *, need_prefix: bool = True):
     other_depth = 0
     other_chars = 0
 
+    in_ce_compact = False
+    ce_depth = 0
+    ce_buf: list[str] = []
+    last_emitted_ce_pct: int | None = None
+
+    def _emit_compact_common_effect(pct: int) -> None:
+        nonlocal last_emitted_ce_pct
+        val = max(0, int(pct))
+        if last_emitted_ce_pct == val:
+            return
+        last_emitted_ce_pct = val
+        if val > 0:
+            _emit_line(
+                f"[EDU_MODEL] 更新后的通用效果数据 {{ [0] = {{ effect_type = 66, params = {val}, source_data = {{ source_type = 2 }} }} }}\n"
+            )
+        else:
+            _emit_line("[EDU_MODEL] 更新后的通用效果数据 {}\n")
+
     last_ts_marker = ""
     emitted_ts_for_last = ""
     recent_lines: deque[str] = deque(maxlen=6)
@@ -462,6 +503,10 @@ def iter_compact_runs_from_log_file(log_path: str, *, need_prefix: bool = True):
             if "cs_start_education" in line and _RE_CS_START_EDU_LINE.search(line):
                 in_kept_block = False
                 in_other_dispatch = False
+                in_ce_compact = False
+                ce_depth = 0
+                ce_buf.clear()
+                last_emitted_ce_pct = None
                 follow_lines_rem = 0
                 recent_lines.clear()
                 if cur_run_idx == 0:
@@ -490,6 +535,23 @@ def iter_compact_runs_from_log_file(log_path: str, *, need_prefix: bool = True):
                     kept_chars += len(line)
                     if _line_closes_multiline_block(line, kept_depth, kept_chars):
                         in_kept_block = False
+                    continue
+
+            # 2b. [EDU_MODEL] 更新后的通用效果数据 多行压缩透传（原块单次 ~88KB，压缩为单行合成 token 零体积膨胀）
+            if in_ce_compact:
+                if is_ts_line:
+                    in_ce_compact = False
+                    ce_depth = 0
+                    ce_buf.clear()
+                else:
+                    ce_buf.append(line)
+                    ce_depth += line.count("{") - line.count("}")
+                    if ce_depth <= 0:
+                        pct = parse_common_effects_store_extra_pct("".join(ce_buf))
+                        in_ce_compact = False
+                        ce_depth = 0
+                        ce_buf.clear()
+                        _emit_compact_common_effect(pct)
                     continue
 
             # 3. 非育成/冗余 dispatch 多行块体内：整块跳过，杜绝 PVP/队评 new_rank 混入
@@ -553,6 +615,19 @@ def iter_compact_runs_from_log_file(log_path: str, *, need_prefix: bool = True):
                         kept_chars = len(line)
                     recent_lines.clear()
                     continue
+                if "更新后的通用效果数据" in line:
+                    opens_ce = line.count("{")
+                    closes_ce = line.count("}")
+                    if opens_ce > 0 and opens_ce <= closes_ce:
+                        _emit_compact_common_effect(parse_common_effects_store_extra_pct(line))
+                        recent_lines.clear()
+                        continue
+                    if opens_ce > closes_ce:
+                        in_ce_compact = True
+                        ce_depth = opens_ce - closes_ce
+                        ce_buf = [line]
+                        recent_lines.clear()
+                        continue
                 if "[EDU_MODEL]_LoadStory:" in line:
                     _emit_line(line)
                     recent_lines.clear()

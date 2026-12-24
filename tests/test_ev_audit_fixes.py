@@ -2758,10 +2758,11 @@ class TestFridayAndZeroFailShieldVpsFixes(unittest.TestCase):
         st_52_done["note_egg_bought"] = True
         self.assertIn("保望月55体", lc.extract_weekday_shop_badge(st_52_done, scored_cmds=sc_52, strategy=self.strategy))
 
-        # 4) ps=30、余钱够 30 金，但 +20 体喝完仅 50 < 55：绝不误报「保望月55体」，有高危训练时诚实报「低体买」
+        # 4a) ps=30、货架仅剩 1 瓶 +20 体药（喝完仅 50 < 55）：绝不误报「保望月55体」，有高危训练时诚实报「低体买」
         st_30 = lc.clone_state_snapshot(st_r26)
         st_30["ps"] = 30
         st_30["gold"] = 200
+        st_30["store_items"] = [{"id": 1001, "num": 1, "price": 30}]
         sc_30_hi = [
             {"idx": 1, "name": "1号·投射", "score": 150.0, "raw_zero_fail_score": 210.0, "cmd": _make_cmd(1, {101: 50}, fail_rate=18, ps=-22)},
             {"idx": 0, "name": "💤休息", "score": 95.0, "cmd": {"fail_rate": 0, "ps": 75}},
@@ -2769,6 +2770,13 @@ class TestFridayAndZeroFailShieldVpsFixes(unittest.TestCase):
         badge_30 = lc.extract_weekday_shop_badge(st_30, scored_cmds=sc_30_hi, strategy=self.strategy)
         self.assertNotIn("保望月", badge_30)
         self.assertIn("低体买精力饮料(30金)", badge_30)
+
+        # 4b) 同为 ps=30 但货架有 2 瓶 +20 体药且余钱够 60 金（200-120=80>=60，喝2瓶达 70>=55）：正确提示连买 2 瓶保望月55体
+        st_30_pair = lc.clone_state_snapshot(st_30)
+        st_30_pair["store_items"] = [{"id": 1001, "num": 2, "price": 30}]
+        badge_30_pair = lc.extract_weekday_shop_badge(st_30_pair, scored_cmds=sc_30_hi, strategy=self.strategy)
+        self.assertIn("精力饮料×2(60金)", badge_30_pair)
+        self.assertIn("保望月55体", badge_30_pair)
 
         # 5) ps=42、首选休息 (95 EV)、货架有稳定 +40 体药 (50金) 可救出 220 EV 超级大训（净赚 +125 >= 60）：
         #    - 余钱够 (200金) 正常推荐救场且不带破底仓警示

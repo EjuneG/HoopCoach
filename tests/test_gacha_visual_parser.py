@@ -944,7 +944,7 @@ class TestGachaChainOfflineReferenceImages(unittest.TestCase):
                 for x in range(bx[0], bx[2]):
                     frame.putpixel((x, y), (248, 248, 250))
 
-        # 槽 1 (30053 未知 80金 2队友) + 槽 2 (30011 已实锤 40金) + 槽 3 (30061 未知 60金 1队友)
+        # 槽 1 (30053 未知 80金 2队友) + 槽 2 (30011 已实锤 40金) + 槽 3 (30062 未知 60金 1队友)
         st = sm.make_initial_state()
         st["chapter_cfg_id"] = 6
         st["exp_round"] = 27
@@ -954,7 +954,7 @@ class TestGachaChainOfflineReferenceImages(unittest.TestCase):
         st["gashapon_list"] = [
             {"idx": 1, "cfg_id": 30053, "price": 80, "bought": 0, "mates": 2},
             {"idx": 2, "cfg_id": 30011, "price": 40, "bought": 0, "mates": 0},
-            {"idx": 3, "cfg_id": 30061, "price": 60, "bought": 0, "mates": 1},
+            {"idx": 3, "cfg_id": 30062, "price": 60, "bought": 0, "mates": 1},
         ]
 
         # 老剧本 ch5 严守 0 触发
@@ -1062,8 +1062,40 @@ class TestGachaChainOfflineReferenceImages(unittest.TestCase):
             ctrl.close()
 
         self.assertEqual(len(got_resolved), 1)
-        self.assertEqual(st["blizzard_gasha_learned_map"][30061]["base_cfg_id"], 110)
+        self.assertEqual(st["blizzard_gasha_learned_map"][30062]["base_cfg_id"], 110)
         self.assertEqual(gvp.get_blizzard_unknown_gacha_slots(st), [])
+
+    def test_blizzard_30057_and_30059_ocr_card_matching(self) -> None:
+        """2026-12-25 实机回归：雪原 #30059「精力补充(恢复所有精力)」命中 #107；#30057「防守暴涨(获得200防守)」命中 30057(+200) 而非旧版 105(+250)。"""
+        r_30059 = gvp.match_gacha_card_from_text(
+            ["精力补充", "提高精力上限10点，并恢复所有精力，队友属性大幅提升", "100"],
+            tier_color="gold",
+        )
+        self.assertTrue(r_30059["matched"])
+        self.assertEqual(r_30059["cfg_id"], 107)
+
+        r_30057 = gvp.match_gacha_card_from_text(
+            ["防守暴涨", "获得200 +30防守，主力不再能从训练中获得防守。队友属性大幅提升", "100"],
+            tier_color="gold",
+        )
+        self.assertTrue(r_30057["matched"])
+        self.assertEqual(r_30057["cfg_id"], 30057)
+
+        r_105_legacy = gvp.match_gacha_card_from_text(
+            ["防守暴涨", "获得250防守，主力不再能从训练中获得防守。队友属性大幅提升", "100"],
+            tier_color="gold",
+        )
+        self.assertTrue(r_105_legacy["matched"])
+        self.assertEqual(r_105_legacy["cfg_id"], 105)
+
+        # 普通蓝卡「训练增强」含「训练可以额外获得1点主属性」，严禁误判为增强款 1031
+        r_31 = gvp.match_gacha_card_from_text(
+            ["训练增强", "训练可以额外获得1点主属性，队友属性小幅提升", "60"],
+            tier_color="blue",
+        )
+        self.assertTrue(r_31["matched"])
+        self.assertEqual(r_31["cfg_id"], 31)
+        self.assertEqual(r_31["upgrade_tier"], 0)
 
         # 若某未收录 30xxx 被 OCR 识出为 #82 笔记继承彩蛋，同步置 note_egg_seen = True
         st_note = sm.make_initial_state()
