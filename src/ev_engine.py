@@ -1631,6 +1631,11 @@ def classify_shared_story_event(ev_id: str, ev_name: str, state: dict = None) ->
     if "技能事件" in ename or (5300220 <= eid_num <= 5300299):
         return "skill_event"
 
+    # 4.5 雪原剧本抗寒技能事件《雪原的历练》（大师 ch6 第 6 周 R39 二选一：1=恢复精力 / 2=转盘必得「踏雪游龙」）
+    # 实机 6/6 日志核验 6103208 (episode=6103204) 与 6103233 (episode=6103205)，其余暴风雪通关组合共用同事件名
+    if ("雪原的历练" in ename) or (eid_num in (6103208, 6103233)):
+        return "blizzard_skill_event"
+
     # 5. 加练事件（注意：老角色多为 1=婉拒+10体/2=陪练，20090+ 新角色部分反序，由对偶补全保序）
     if "加练事件" in ename or ("失败" not in ename and ((15000 <= eid_num <= 15099) or (20080 <= eid_num <= 20150))):
         return "extra_train"
@@ -1723,6 +1728,32 @@ def _infer_event_branches(ev_id: str, ev_name: str, event_db: dict, state: dict 
             "est_stat_ev": 80.0,
             "must_pick_skill": True,
             "label": "选项2(临时改练法·获得随机比赛技能)" if is_mgr_skill else "选项2(热情答应·获得随机比赛技能)",
+        })
+    elif shared_kind == "blizzard_skill_event":
+        # 雪原大师模式第 6 周(R39)《雪原的历练》二选一（6/6 实机日志证实 branch_idx=2 触发转盘发放抗寒技能 5000042/5000043）：
+        # 选项 1 = 恢复精力（保留本地实测回体值，未观测时按基线 +10 估价）；
+        # 选项 2 = 转盘必得抗寒技能「踏雪游龙」（剧本核心，must_pick_skill=True 无论精力多低恒排第一位）。
+        existing.setdefault("1", {"count": 0, "effect_id": None, "ps": 0, "coins": 0, "props": {}, "max_props": {}})
+        obs_ps = int(existing["1"].get("ps") or 0)
+        existing["1"].update({
+            "ps": obs_ps if obs_ps > 0 else 10,
+            "coins": 0,
+            "props": {},
+            "max_props": {},
+            "label": f"选项1(恢复精力·⚡+{obs_ps})" if obs_ps > 0 else "选项1(恢复精力)",
+        })
+        existing["1"].pop("est_stat_ev", None)
+        existing["1"].pop("must_pick_skill", None)
+
+        existing.setdefault("2", {"count": 0, "effect_id": None, "ps": 0, "coins": 0, "props": {}, "max_props": {}})
+        existing["2"].update({
+            "ps": 0,
+            "coins": 0,
+            "props": {},
+            "max_props": {},
+            "est_stat_ev": 120.0,
+            "must_pick_skill": True,
+            "label": "选项2(剧本抗寒技能·踏雪游龙)",
         })
     elif shared_kind == "extra_train":
         # 加练事件实测规律（18/18 角色全命中）：
@@ -2649,13 +2680,17 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
 
         # 4. 尚未观测到具体单项但已知加属性/上限/技能的分支期望 EV
         must_pick_skill = bool(b_info.get("must_pick_skill", False))
+        shared_kind_ev = classify_shared_story_event(str(ev_id), ev_name, state=state)
         if est_stat_ev > 0 and not b_props and not b_max and not b_rand_max and not b_rand_prop:
             ev_score += est_stat_ev
             if must_pick_skill:
-                eff_parts.append("🎯必拿角色/比赛技能（稀缺不可替代，绝不换+10体）")
+                if shared_kind_ev == "blizzard_skill_event":
+                    eff_parts.append("🎯抗寒技能「踏雪游龙」·剧本必选")
+                else:
+                    eff_parts.append("🎯必拿角色/比赛技能（稀缺不可替代，绝不换+10体）")
             elif 100001 <= (int(ev_id) if str(ev_id).isdigit() else 0) <= 100200:
                 eff_parts.append("💪单维属性+20(或上限+15)")
-            elif "技能" in label or classify_shared_story_event(str(ev_id), ev_name, state=state) == "skill_event":
+            elif "技能" in label or shared_kind_ev == "skill_event":
                 eff_parts.append("🎯必拿角色/比赛技能")
             elif b_ps < 0:
                 eff_parts.append(f"💪比赛/属性收益(约+{est_stat_ev:.0f}EV)")

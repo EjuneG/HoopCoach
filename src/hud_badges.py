@@ -2166,6 +2166,7 @@ def _build_badges_story_choice(ctx: dict) -> tuple[list[dict], str]:
     opt_map = st_a.get("three_options", {}) if n_opts >= 3 else st_a.get("two_options", {})
     if s_opts:
         top_ev = s_opts[0]["ev"]
+        top_must_skill = bool(s_opts[0].get("must_pick_skill"))
         for rank_i, item in enumerate(s_opts[:3]):
             b_key = str(item.get("b_idx", rank_i + 1))
             oc = opt_map.get(b_key) or opt_map.get(str(rank_i + 1))
@@ -2173,8 +2174,9 @@ def _build_badges_story_choice(ctx: dict) -> tuple[list[dict], str]:
                 continue
             eff_short = strip_markup_to_clean_text(item.get("effects") or "")[:16]
             if rank_i == 0:
+                left_txt = "★ 必选技能" if item.get("must_pick_skill") else f"★ EV {item['ev']:.0f}"
                 specs.append({
-                    "left": f"★ EV {item['ev']:.0f}",
+                    "left": left_txt,
                     "right": eff_short or "推荐选项",
                     "rx": oc["rx"],
                     "ry": oc["ry"] - 0.045,
@@ -2190,7 +2192,7 @@ def _build_badges_story_choice(ctx: dict) -> tuple[list[dict], str]:
                     "rx": oc["rx"],
                     "ry": oc["ry"] - 0.045,
                     "anchor": "bottom_center",
-                    "style": "second" if diff < 35.0 else "muted",
+                    "style": "muted" if top_must_skill else ("second" if diff < 35.0 else "muted"),
                     "tail": True,
                     "font_scale": 0.92,
                 })

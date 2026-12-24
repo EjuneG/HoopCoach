@@ -2409,6 +2409,34 @@ class TestBlizzardW5StaminaAndSnowLanternKeepGoldCalibration(unittest.TestCase):
         ev_10143_ch5, _, _ = ev.calc_gashapon_dynamic_ev(10143, 100, 0, st_ch5_g, strat, visual_override={"upgrade_tier": 2})
         self.assertLess(ev_10143_blz, ev_10143_ch5 - 10.0)
 
+    def test_blizzard_skill_event_always_prioritizes_cold_resist_skill(self):
+        """雪原第 6 周 R39《雪原的历练》二选一（6103208/6103233 及任意同事件名变体）无论精力多低恒首选抗寒技能。"""
+        strat = _base_strategy()
+        legacy_db = {
+            "6103208": {
+                "name": "雪原的历练",
+                "branches": {
+                    "2": {"count": 4, "effect_id": None, "ps": 0, "coins": 0, "props": {}, "max_props": {}},
+                },
+            }
+        }
+        for ev_id, ev_name, ps in (
+            ("6103208", "雪原的历练", 10),
+            ("6103233", "雪原的历练", 25),
+            ("6103299", "雪原的历练", 50),
+            ("6103208", "", 125),
+        ):
+            self.assertEqual(ev.classify_shared_story_event(ev_id, ev_name), "blizzard_skill_event")
+            st = _make_blizzard_state(chapter_cfg_id=6, exp_round=39, round=25, ps=ps, gold=120)
+            res = ev.evaluate_story_event(ev_id, ev_name, st, strat, legacy_db)
+            self.assertEqual(len(res["scored_options"]), 2)
+            self.assertEqual(res["scored_options"][0]["b_idx"], "2")
+            self.assertTrue(res["scored_options"][0].get("must_pick_skill"))
+            self.assertIn("踏雪游龙", res["scored_options"][0]["effects"])
+            self.assertIn("必选", res["recommendation"])
+            if ps <= 55:
+                self.assertIn("补体", res["recommendation"])
+
 
 if __name__ == "__main__":
     unittest.main()

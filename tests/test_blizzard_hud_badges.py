@@ -762,6 +762,26 @@ class TestBlizzardHudBadges(unittest.TestCase):
         self.assertFalse(any(sp.get("left") == "买5赠礼" for sp in specs_wk))
         self.assertIn("0金领买5赠礼", trough_wk)
 
+    def test_story_choice_blizzard_skill_event_badge(self):
+        """《雪原的历练》HUD 贴纸在选项 2 挂金色「★ 必选技能」角标，选项 1 降为 muted 备选。"""
+        import ev_engine
+
+        strat = coach_catalogs.load_strategy("training_flow")
+        st = _blizzard_state(chapter_cfg_id=6, exp_round=39, round=25, ps=30, gold=100)
+        adv = ev_engine.evaluate_story_event("6103208", "雪原的历练", st, strat, {})
+        specs, trough = hud_badges.build_badges_for_mode(
+            "story_choice",
+            st,
+            hud_config={"recommendations": {"story": True}, "show_secondary_badges": True},
+            last_story_adv=adv,
+        )
+        self.assertEqual(len(specs), 2)
+        self.assertEqual(specs[0]["left"], "★ 必选技能")
+        self.assertEqual(specs[0]["style"], "best")
+        self.assertIn("踏雪游龙", specs[0]["right"])
+        self.assertEqual(specs[1]["style"], "muted")
+        self.assertIn("必选", trough)
+
 
 if __name__ == "__main__":
     unittest.main()

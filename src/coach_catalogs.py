@@ -805,7 +805,7 @@ def _get_whistle_awake_level() -> int:
 
 
 # 100% 由通用模板托管、无需按角色重复落盘至 data/event_choices.json 的事件类别
-SHARED_TEMPLATE_NO_PERSIST_TYPES = frozenset({"camp_r10", "wish_r36", "skill_event"})
+SHARED_TEMPLATE_NO_PERSIST_TYPES = frozenset({"camp_r10", "wish_r36", "skill_event", "blizzard_skill_event"})
 
 
 SHORT_STAT_NAMES = {101: "投", 102: "弹", 103: "防", 104: "体", 105: "运", 106: "意"}

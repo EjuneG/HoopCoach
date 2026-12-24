@@ -2502,32 +2502,6 @@
       }
     }
   },
-  "6103233": {
-    "name": "雪原的历练",
-    "branches": {
-      "2": {
-        "count": 2,
-        "effect_id": null,
-        "ps": 0,
-        "coins": 0,
-        "props": {},
-        "max_props": {}
-      }
-    }
-  },
-  "6103208": {
-    "name": "雪原的历练",
-    "branches": {
-      "2": {
-        "count": 4,
-        "effect_id": null,
-        "ps": 0,
-        "coins": 0,
-        "props": {},
-        "max_props": {}
-      }
-    }
-  },
   "31003028": {
     "name": "神谕之牌·一",
     "branches": {
