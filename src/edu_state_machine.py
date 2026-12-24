@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 from typing import Any, Optional
 
-from coach_catalogs import CHARACTER_DB
+from coach_catalogs import CHARACTER_DB, resolve_blizzard_gashapon_base_and_tier
 from edu_log_parser import (
     extract_lua_table_body as _extract_lua_table_body,
     iter_lua_top_tables as _iter_lua_top_tables,
@@ -222,6 +222,7 @@ _RE_GASHA_IS_CONTINUE = re.compile(r"\bis_continue\s*=\s*(true|false)")
 _RE_GASHA_SELECT_CNT = re.compile(r"\bselect_cnt\s*=\s*(\d+)")
 _RE_GASHA_IS_SPECIAL = re.compile(r"\bis_special_team_building\s*=\s*(true|false)")
 _RE_GASHA_REFRESH_CNT = re.compile(r"\bteam_building_refresh_cnt\s*=\s*(\d+)")
+_RE_GASHA_GROUP_REFRESH_CNT = re.compile(r"\bgroup_refresh_count\s*=\s*(\d+)")
 _RE_GASHA_REFRESH_PRICE = re.compile(r"team_building_refresh_price\s*=\s*\{\s*(?:\[\d+\]\s*=\s*)?\{key\s*=\s*1,\s*value\s*=\s*(\d+)\}")
 _RE_IS_FINISH = re.compile(r"\bis_finish\s*=\s*(true|false)")
 _RE_TB_SELECT_IDX = re.compile(r"\bindex\s*=\s*(\d+)")
@@ -249,6 +250,9 @@ _RE_INITACTOR_CFG = re.compile(r"\b(?:initactor_cfg_id|initactor_id|actor_cfg_id
 _RE_CHOICE_SKILL_ID = re.compile(r"skill_id\s*=\s*(\d+)")
 _RE_EFFECT_TYPE = re.compile(r"\beffect_type\s*=\s*(-?\d+)\b")
 _RE_EFFECT_PARAMS_INT = re.compile(r"\bparams\s*=\s*(-?\d+)\b")
+_RE_EFFECT_SOURCE_TYPE = re.compile(r"\bsource_type\s*=\s*(-?\d+)\b")
+_RE_EFFECT_SHOW_NAME = re.compile(r'\bshow_name\s*=\s*"([^"]*)"')
+_RE_UINT_TOKEN = re.compile(r"\b(\d+)\b")
 _UI_LINE_TRIGGER_SEARCH = re.compile(
     r"\[(?:SceneMgr|UIManager|CameraStack\]ResetBaseCamera:|SCENARIO\]进入选择节点|EDU_MODEL\](?:_SwitchState|UnlockData|UnlockState|\s*更新后的通用效果数据))"
     r"|request_call:|dispatch:\s+(?:education\.(?:sc_team_building_effect|sc_switch_state|sc_upgrade_building|sc_refresh_witch_burst)"
@@ -445,9 +449,11 @@ def apply_load_story_event(state: dict, ev_id: str, ev_name: str = "") -> None:
 
 def parse_common_effects_store_extra_pct(block_text: str) -> int:
     """
-    解析 `[EDU_MODEL] 更新后的通用效果数据` 块，动态累加所有 `effect_type = 66`（商店「物超所值！」类独立额外加成）的整数 `params`。
-    - 严禁硬编码 12%，严格支持多个同类效果叠加及效果失效后清零；
-    - 忽略 `params = { ... }` 子表型通用效果。
+    解析 `[EDU_MODEL] 更新后的通用效果数据` 块，动态累加商店事件类 `effect_type = 66`（「物超所值！」等）的整数 `params`。
+    - 严禁混入 `source_type = 3` 角色天赋（如千圣 +60/+15/+8、羽濑川 +5、白神 +20，已由专属公式独立计入），
+      并跳过 `show_name` 含「扭蛋」「小游戏」的非商店条目；
+    - 保留 `source_type = 2`（如 `99033 物超所值！`）及无 `source_data` 的精简单测桩；
+    - 严禁硬编码 12%，严格支持多个商店同类效果叠加及效果失效后清零；忽略 `params = { ... }` 子表型通用效果。
     """
     if not block_text or "effect_type" not in block_text:
         return 0
@@ -468,10 +474,17 @@ def parse_common_effects_store_extra_pct(block_text: str) -> int:
                 entry_body = block_text[entry_start:i]
                 et_m = _RE_EFFECT_TYPE.search(entry_body)
                 if et_m and int(et_m.group(1)) == 66:
-                    # 仅提取顶层整数 params（跳过嵌套花括号内的字段）
-                    pm_m = _RE_EFFECT_PARAMS_INT.search(entry_body)
-                    if pm_m:
-                        total_pct += int(pm_m.group(1))
+                    st_m = _RE_EFFECT_SOURCE_TYPE.search(entry_body)
+                    sn_m = _RE_EFFECT_SHOW_NAME.search(entry_body)
+                    is_char_talent = bool(st_m and int(st_m.group(1)) == 3)
+                    is_non_store_name = bool(
+                        sn_m and ("扭蛋" in sn_m.group(1) or "小游戏" in sn_m.group(1))
+                    )
+                    if not is_char_talent and not is_non_store_name:
+                        # 仅提取顶层整数 params（跳过嵌套花括号内的字段）
+                        pm_m = _RE_EFFECT_PARAMS_INT.search(entry_body)
+                        if pm_m:
+                            total_pct += int(pm_m.group(1))
                 entry_start = -1
             depth -= 1
             if depth <= 0:
@@ -536,7 +549,7 @@ def _parse_store_items_data(items_body: str) -> list[dict]:
 
 
 def _parse_team_building_list_items(tb_body: str) -> list[dict]:
-    """从 team_building_list 正文解析全部扭蛋项（字段顺序无关，兼容 0 金免费蛋 price={}）。"""
+    """从 team_building_list 正文解析全部扭蛋项（字段顺序无关，兼容 0 金免费蛋 price={}，同步保留 trans_id_list 升阶链路）。"""
     g_list: list[dict] = []
     idx_i = 0
     for item_raw in _iter_lua_top_tables(tb_body):
@@ -549,7 +562,18 @@ def _parse_team_building_list_items(tb_body: str) -> list[dict]:
         price = int(pm.group(1)) if pm else 0
         mates_body = _extract_lua_table_body(item_raw, "teammate_data_list") or ""
         mates = len(_RE_TEAMMATE_CFG_ID.findall(mates_body))
-        g_list.append({"idx": idx_i, "cfg_id": cid, "price": price, "mates": mates})
+        trans_body = _extract_lua_table_body(item_raw, "trans_id_list")
+        trans_ids: list[int] = []
+        if trans_body:
+            cleaned_trans = _RE_BRACKET_ASSIGN.sub("", trans_body)
+            trans_ids = [int(x) for x in _RE_UINT_TOKEN.findall(cleaned_trans)]
+        g_list.append({
+            "idx": idx_i,
+            "cfg_id": cid,
+            "price": price,
+            "mates": mates,
+            "trans_id_list": trans_ids,
+        })
     return g_list
 
 
@@ -751,6 +775,7 @@ def make_initial_state():
         "gasha_dirty_slots": set(),
         "gasha_pending_cnt": 0,
         "gasha_refresh_cnt": 0,
+        "gasha_group_refresh_cnt": None,
         "gasha_refresh_price": 0,
         "gasha_refreshed_in_session": False,
         "waka_refresh_used_weeks": set(),
@@ -891,7 +916,14 @@ def clone_state_snapshot(state: dict) -> dict:
         "weekend_selections": {k: dict(v) for k, v in state.get("weekend_selections", {}).items()},
         "weekend_teammates": dict(state.get("weekend_teammates", {})),
         "weekend_special": dict(state.get("weekend_special", {})),
-        "gashapon_list": [dict(x) for x in state.get("gashapon_list", [])],
+        "gashapon_list": [
+            (
+                {**x, "trans_id_list": list(x.get("trans_id_list") or [])}
+                if isinstance(x, dict) and "trans_id_list" in x
+                else dict(x)
+            )
+            for x in state.get("gashapon_list", [])
+        ],
         "gasha_weights": dict(state.get("gasha_weights", {})),
         "gasha_is_continue": bool(state.get("gasha_is_continue", False)),
         "gasha_select_cnt": int(state.get("gasha_select_cnt", 0) or 0),
@@ -903,6 +935,11 @@ def clone_state_snapshot(state: dict) -> dict:
         "gasha_dirty_slots": set(state.get("gasha_dirty_slots", set()) or set()),
         "gasha_pending_cnt": int(state.get("gasha_pending_cnt", 0) or 0),
         "gasha_refresh_cnt": int(state.get("gasha_refresh_cnt", 0) or 0),
+        "gasha_group_refresh_cnt": (
+            int(state["gasha_group_refresh_cnt"])
+            if state.get("gasha_group_refresh_cnt") is not None
+            else None
+        ),
         "gasha_refresh_price": int(state.get("gasha_refresh_price", 0) or 0),
         "gasha_refreshed_in_session": bool(state.get("gasha_refreshed_in_session", False)),
         "waka_refresh_used_weeks": set(state.get("waka_refresh_used_weeks", set()) or set()),
@@ -1597,6 +1634,7 @@ def update_state_from_token(state: dict, tok: str):
             state["gasha_pool_stale"] = False
             state["gasha_pending_cnt"] = 0
             state["gasha_refresh_cnt"] = 0
+            state["gasha_group_refresh_cnt"] = None
             state["gasha_refresh_price"] = 0
             state["gasha_refreshed_in_session"] = False
             state["waka_refresh_used_weeks"] = set()
@@ -1637,6 +1675,15 @@ def update_state_from_token(state: dict, tok: str):
             state["gasha_refresh_cnt"] = 0
             state["gasha_refresh_price"] = 0
             state["gasha_refreshed_in_session"] = False
+            # 严禁把已知的 gasha_group_refresh_cnt = 0 抹回 None；仅在跨入 W2/W3/W5 新补发周时放开等待新包刷新
+            _prev_wk_rf = (prev_exp_r - 1) // 7 + 1
+            _new_wk_rf = (exp_r_new - 1) // 7 + 1
+            if (
+                _new_wk_rf > _prev_wk_rf
+                and state.get("gasha_group_refresh_cnt") == 0
+                and any(_prev_wk_rf < rw <= _new_wk_rf for rw in (2, 3, 5))
+            ):
+                state["gasha_group_refresh_cnt"] = None
             state["_gasha_bought_in_session"] = False
             state["_gasha_pending_grew"] = False
             state["_tb_effect_buf_active"] = False
@@ -2080,6 +2127,15 @@ def update_state_from_token(state: dict, tok: str):
             sp_m = _RE_GASHA_IS_SPECIAL.search(tb_scope)
             if sp_m:
                 state["gasha_is_special"] = sp_m.group(1) == "true"
+            grc_m = _RE_GASHA_GROUP_REFRESH_CNT.search(tb_scope)
+            if grc_m:
+                new_grc = int(grc_m.group(1))
+                prev_grc = state.get("gasha_group_refresh_cnt")
+                if prev_grc is not None and int(prev_grc) > new_grc:
+                    state["gasha_refreshed_in_session"] = True
+                    cur_wk_gr = min(7, max(1, (infer_exp_round(state) - 1) // 7 + 1))
+                    state.setdefault("waka_refresh_used_weeks", set()).add(cur_wk_gr)
+                state["gasha_group_refresh_cnt"] = new_grc
             rc_m = _RE_GASHA_REFRESH_CNT.search(tb_scope)
             if rc_m:
                 new_rc = int(rc_m.group(1))
@@ -2115,7 +2171,10 @@ def update_state_from_token(state: dict, tok: str):
                             or (
                                 is_blizzard_chapter(state)
                                 and (
-                                    int(item.get("cfg_id", 0) or 0) == 30052
+                                    resolve_blizzard_gashapon_base_and_tier(
+                                        int(item.get("cfg_id", 0) or 0),
+                                        trans_id_list=item.get("trans_id_list"),
+                                    )[0] == 82
                                     or (
                                         isinstance(_blz_learned.get(int(item.get("cfg_id", 0) or 0)), dict)
                                         and int(_blz_learned[int(item.get("cfg_id", 0) or 0)].get("base_cfg_id", 0) or 0) == 82
@@ -2592,7 +2651,7 @@ def update_ui_state_from_line(
         state["_enhance_lv_choice_cfg"] = 0
         state["_enhance_lv_choice_lv"] = -1
 
-    # 0h. 流式解析跨行 [EDU_MODEL] 更新后的通用效果数据 { ... }（动态累加 effect_type = 66 商店独立额外加成）
+    # 0h. 流式解析跨行 [EDU_MODEL] 更新后的通用效果数据 { ... }（动态累加商店事件类 effect_type = 66，严禁混入 source_type=3 角色天赋及扭蛋/小游戏类）
     if has_ce_buf:
         if line.startswith("[") and "]:" in line[:30]:
             # 异常截断遇新日志头：放弃本次残块，保留已有 store_extra_effect_pct
@@ -2601,18 +2660,25 @@ def update_ui_state_from_line(
             state["_ce_sum_66"] = 0
             state["_ce_entry_type"] = None
             state["_ce_entry_param"] = None
+            state["_ce_entry_skip"] = False
         else:
             cur_d = int(state.get("_ce_brace_depth", 0) or 0)
             opens = line.count("{")
             closes = line.count("}")
             next_d = cur_d + opens - closes
             if cur_d == 1 and opens >= 1 and next_d == 1:
-                # 单行条目 `[uid] = { effect_type = 66, params = 12 }`
+                # 单行条目 `[uid] = { effect_type = 66, params = 12, source_data = { ... } }`
                 et_s = _RE_EFFECT_TYPE.search(line)
                 if et_s and int(et_s.group(1)) == 66:
-                    pm_s = _RE_EFFECT_PARAMS_INT.search(line)
-                    if pm_s:
-                        state["_ce_sum_66"] = int(state.get("_ce_sum_66", 0) or 0) + int(pm_s.group(1))
+                    st_s = _RE_EFFECT_SOURCE_TYPE.search(line)
+                    sn_s = _RE_EFFECT_SHOW_NAME.search(line)
+                    skip_s = bool(st_s and int(st_s.group(1)) == 3) or bool(
+                        sn_s and ("扭蛋" in sn_s.group(1) or "小游戏" in sn_s.group(1))
+                    )
+                    if not skip_s:
+                        pm_s = _RE_EFFECT_PARAMS_INT.search(line)
+                        if pm_s:
+                            state["_ce_sum_66"] = int(state.get("_ce_sum_66", 0) or 0) + int(pm_s.group(1))
             elif cur_d == 2 or (cur_d == 1 and next_d == 2):
                 et_m = _RE_EFFECT_TYPE.search(line)
                 if et_m:
@@ -2620,11 +2686,23 @@ def update_ui_state_from_line(
                 pm_m = _RE_EFFECT_PARAMS_INT.search(line)
                 if pm_m:
                     state["_ce_entry_param"] = int(pm_m.group(1))
+            if cur_d >= 2 or (cur_d == 1 and next_d >= 2):
+                st_m = _RE_EFFECT_SOURCE_TYPE.search(line)
+                if st_m and int(st_m.group(1)) == 3:
+                    state["_ce_entry_skip"] = True
+                sn_m = _RE_EFFECT_SHOW_NAME.search(line)
+                if sn_m and ("扭蛋" in sn_m.group(1) or "小游戏" in sn_m.group(1)):
+                    state["_ce_entry_skip"] = True
             if cur_d >= 2 and next_d <= 1:
-                if state.get("_ce_entry_type") == 66 and state.get("_ce_entry_param") is not None:
+                if (
+                    not state.get("_ce_entry_skip")
+                    and state.get("_ce_entry_type") == 66
+                    and state.get("_ce_entry_param") is not None
+                ):
                     state["_ce_sum_66"] = int(state.get("_ce_sum_66", 0) or 0) + int(state["_ce_entry_param"])
                 state["_ce_entry_type"] = None
                 state["_ce_entry_param"] = None
+                state["_ce_entry_skip"] = False
             state["_ce_brace_depth"] = next_d
             if next_d <= 0:
                 prev_extra = int(state.get("store_extra_effect_pct", 0) or 0)
@@ -2635,6 +2713,7 @@ def update_ui_state_from_line(
                 state["_ce_sum_66"] = 0
                 state["_ce_entry_type"] = None
                 state["_ce_entry_param"] = None
+                state["_ce_entry_skip"] = False
                 return {
                     "changed": new_extra != prev_extra,
                     "skill_popup_ready": False,
@@ -2663,6 +2742,7 @@ def update_ui_state_from_line(
             state["_ce_sum_66"] = 0
             state["_ce_entry_type"] = None
             state["_ce_entry_param"] = None
+            state["_ce_entry_skip"] = False
             return {
                 "changed": False,
                 "skill_popup_ready": False,
@@ -3224,6 +3304,7 @@ def update_ui_state_from_line(
                 state["gasha_dirty_slots"] = set()
                 state["gasha_pending_cnt"] = 0
                 state["gasha_refresh_cnt"] = 0
+                state["gasha_group_refresh_cnt"] = None
                 state["gasha_refresh_price"] = 0
                 state["gasha_refreshed_in_session"] = False
                 state["waka_refresh_used_weeks"] = set()
@@ -3289,8 +3370,13 @@ def update_ui_state_from_line(
                 state["_tb_select_req_buf_active"] = True
             # 严禁在此处提前踢除扭蛋选择视图：正常单抽会由 CloseUIView/离开状态11 关闭；
             # 羽濑川/春澄触发「再买一个」连抽时，扭蛋视图留在栈内原地刷新第 2~6 颗扭蛋。
-        elif "refresh_team_building" in line or "team_building_refresh" in line:
-            # 和歌初咲（文班）占卜刷新扭蛋货架：不锁死 HUD，标记全 3 卡待刷新并记录本轮已刷新（供 2★ 刷新后首购必升超增强估值）
+        elif (
+            "education.cs_refresh_team_building_group" in line
+            or "refresh_team_building" in line
+            or "team_building_refresh" in line
+        ):
+            # 和歌初咲（文班）占卜刷新扭蛋货架：不锁死 HUD，立刻将权威剩余次数归 0 并标记全 3 卡待刷新（供 2★ 刷新后首购必升超增强估值）
+            state["gasha_group_refresh_cnt"] = 0
             state["gasha_refreshed_in_session"] = True
             state["gasha_last_bought_idx"] = 0
             state["gasha_dirty_slots"] = {1, 2, 3}

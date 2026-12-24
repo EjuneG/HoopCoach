@@ -67,6 +67,7 @@ from coach_catalogs import (
     get_strategy_meta,
     get_whistle_awake_level,
     load_strategy,
+    resolve_blizzard_gashapon_base_and_tier,
     resolve_blizzard_gashapon_base_id,
 )
 from edu_log_parser import apply_facility_book_purchase
@@ -891,8 +892,23 @@ def calc_blizzard_building_material_ev(
             diner_rate = 6.5 if arch_key == "store" else 2.2
             val += rem_wks * diner_rate
         else:
-            camp_rate = 6.5 if arch_key in ("gacha", "minigame") else 2.0
-            val += rem_wks * camp_rate
+            if arch_key == "gacha":
+                # 扭蛋流前 2 周蓄水低消费、W3~W6（尤其 W6 R40~R42 三天连抽）集中吃满营舍高阶 gPPA (55%->70%)：
+                # Lv1~5 限制有效周数防 W1 廉价营舍与休息建材期望虚高，Lv6~10 冲刺段保持满爆发窗口权重
+                if target_lv <= 5:
+                    camp_eff_wks = min(rem_wks, 2.8)
+                    camp_rate = 7.5
+                elif target_lv <= 10:
+                    camp_eff_wks = min(max(rem_wks, 2.2 if exp_r <= 40 else rem_wks), 3.6)
+                    camp_rate = 16.0 if target_lv == 10 else 13.5
+                else:
+                    camp_eff_wks = rem_wks
+                    camp_rate = 4.5
+                val += camp_eff_wks * camp_rate
+            elif arch_key == "minigame":
+                val += rem_wks * 6.5
+            else:
+                val += rem_wks * 2.0
 
         # 4) 汇总建筑 build_id=1 推进（ch6 R36 雪灯祭触发与总等级/汇总等级正相关，平滑鼓励低费平铺，不设刚性 9/6/6 门槛）
         if cid == 6 and not witch_active and exp_r <= 33 and tot_func_lv < 21:
@@ -952,10 +968,13 @@ def calc_blizzard_building_material_ev(
                 discount_f = 0.72 if rem_trains >= 4 else (0.45 if rem_trains >= 2 else 0.15)
                 total_bldg_ev += frac * (nxt_lv_val * discount_f + future_heat_unit * 0.55)
 
-    # 小灯同框 + 器材同框（npc_currency_tbl 已全额计入上面材料估值，此处仅在开荒拉温/冲灯祭期附轻度协同标签与微调）
+    # 小灯同框 + 器材同框（npc_currency_tbl 已全额计入上面材料估值，扭蛋流冲营舍 Lv10 期给小灯营舍材额外协同分）
     has_xd = bool(cmd.get("has_xiaodeng"))
     sup_cnt = int(cmd.get("sup_count", 0) or 0)
+    npc_camp_mat = int((cmd.get("npc_currency_tbl") or {}).get(21, 0) or 0)
     if has_xd:
+        if arch_key == "gacha" and npc_camp_mat > 0 and int(b_lvs.get(21, 0) or 0) < 10 and exp_r <= 40:
+            total_bldg_ev += min(12.0, round(npc_camp_mat * 0.75, 1))
         if sup_cnt >= 1 and exp_r <= 26:
             total_bldg_ev += 3.5
             hud_tags.append("小灯+器材")
@@ -1050,7 +1069,9 @@ def calc_blizzard_buy5_marginal_ev(
 ) -> float:
     """
     计算雪原商店「买满 5 件送 0 元 31222（随机属性 +20，吃商店 PPA[2] 后判 1200 折半）」的边际进度 EV。
-    已满 5 件后归零；跨过 5 件线当场兑现完整赠礼价值；未满按距 5 件进度平滑折算。
+    - 实机日志证实 normal_store_buy_cnt 为整局全局累计（买药/0 元赠礼/书均计数），跨周不清零；
+    - W1~W5 后续仍有大量自然购入（且晚触发还能吃到更高餐车 / W6 雪灯祭 PPA），严禁把整份 +23 EV 算作当回合不买就作废的即时补贴；
+    - 仅终局清仓窗口（ch6 决赛周 exp_r>=43 / ch7 决战周末 exp_r>=41）按完整凑单边际计价；W6 非终局仅保留轻度防漏单权重，W1~W5 归零。
     """
     if not is_blizzard_chapter(state) or step_buys <= 0:
         return 0.0
@@ -1058,14 +1079,24 @@ def calc_blizzard_buy5_marginal_ev(
     thresh = int(BLIZZARD_STORE_FREE_GIFT_THRESHOLD)
     if cnt >= thresh:
         return 0.0
+    exp_r = infer_exp_round(state)
+    cid = int(state.get("chapter_cfg_id", 7) or 7)
+    endgame_r = 41 if cid == 7 else 43
+    if exp_r < 36:
+        return 0.0
     gift_res = calc_shop_stat_item_ev(BLIZZARD_STORE_FREE_GIFT_ID, state, strategy=strategy)
     gift_ev = float(gift_res.get("ev", 0.0) or 0.0)
     if gift_ev <= 0.0:
         return 0.0
+    if exp_r >= endgame_r:
+        if cnt + step_buys >= thresh:
+            return round(gift_ev * 0.95, 1)
+        prog_w = 0.35 + 0.12 * min(3, cnt)
+        return round(gift_ev * (float(step_buys) / float(thresh)) * prog_w, 1)
+    # W6 非终局（ch6 R36~R42 / ch7 R36~R40）：后续仍有商店，仅保留轻微防漏单权重
     if cnt + step_buys >= thresh:
-        return round(gift_ev * 0.95, 1)
-    # 越接近 5 件线，单次购买的边际推进确定性越高
-    prog_w = 0.35 + 0.12 * min(3, cnt)
+        return round(gift_ev * 0.15, 1)
+    prog_w = 0.06 + 0.02 * min(3, cnt)
     return round(gift_ev * (float(step_buys) / float(thresh)) * prog_w, 1)
 
 
@@ -1088,6 +1119,35 @@ def build_blizzard_shop_meta(state: dict) -> dict:
         "restockable_ids": restockable_ids,
         "has_arashiyama": 1041 in lineup,
     }
+
+
+# 持续回体状态映射：306/307/308（原版 #22~24 每日+10/+20/+30体）及 600007（超增强 #23 实机实锤每日+25体，致谢玩家伍樱）
+_NIGHTLY_PS_REGEN_STATE_MAP: dict[int, int] = {
+    306: 10,
+    307: 20,
+    308: 30,
+    600007: 25,
+}
+
+
+def _get_active_nightly_ps_regen(state: Optional[dict]) -> tuple[int, int]:
+    """返回当前生效的每晚持续自动回体 `(daily_ps, max_rem_rounds)`；无持续回体状态时返回 `(0, 0)`。"""
+    if not isinstance(state, dict):
+        return 0, 0
+    active_states = state.get("active_states") or ()
+    if not active_states:
+        return 0, 0
+    state_rounds = state.get("state_rounds") or {}
+    total_daily = 0
+    max_rem = 0
+    for sid, daily in _NIGHTLY_PS_REGEN_STATE_MAP.items():
+        if sid in active_states:
+            rem_r = int(state_rounds.get(sid, 1) if sid in state_rounds else 1)
+            if rem_r > 0:
+                total_daily += daily
+                if rem_r > max_rem:
+                    max_rem = rem_r
+    return total_daily, max_rem
 
 
 def _get_blizzard_schedule_context(
@@ -1145,7 +1205,7 @@ def _get_blizzard_schedule_context(
 
         if not weekday_heal_note:
             if witch_burst and cid == 6:
-                weekday_heal_note = "🏮雪灯祭爆发期(训练+20%·三系PPA+30%)"
+                weekday_heal_note = "🏮雪灯祭爆发期(训练+20%·三系加成+30%)"
             elif 22 <= exp_r <= 25:
                 weekday_heal_note = "♨️温泉合宿(R22~R25全设施Lv5)"
             elif next_bliz is not None and bliz_left is not None and 1 <= bliz_left <= 4:
@@ -1154,6 +1214,12 @@ def _get_blizzard_schedule_context(
                 weekday_heal_note = "🏁普通模式最后平日训(周末后R43最终赛)"
             elif cid == 6 and exp_r >= 46:
                 weekday_heal_note = "🏆大师决赛周最后平日训"
+
+        active_regen_daily_b, active_regen_rem_b = _get_active_nightly_ps_regen(state)
+        if active_regen_daily_b > 0:
+            weekday_next_turn_heal = max(weekday_next_turn_heal, active_regen_daily_b)
+            regen_note_b = f"💚持续回体+{active_regen_daily_b}/晚(剩{active_regen_rem_b}天)"
+            weekday_heal_note = f"{weekday_heal_note} | {regen_note_b}".strip(" | ")
 
     hud_lookahead = ""
     if week_no == 1:
@@ -1185,8 +1251,12 @@ def _get_blizzard_schedule_context(
         target_pot_ps = 126
         safe_ps_floor = 92
         if cid == 6:
-            lookahead_notes.append("🏮 下周R36暴风雪+雪灯祭5训(训练+20%·PPA+30%)，周日建议补至 100~126 体")
-            hud_lookahead = "🏮 下周雪灯祭5训爆发 · 周日建议补至 ≥100 体"
+            if _is_ch6_snow_lantern_reachable(state, exp_r):
+                lookahead_notes.append("🏮 下周R36暴风雪+雪灯祭5训(训练+20%·三系加成+30%)，周日建议补至 100~126 体")
+                hud_lookahead = "🏮 下周雪灯祭5训爆发 · 周日建议补至 ≥100 体"
+            else:
+                lookahead_notes.append("❄️ 当前温度未达 -20°C（R36雪灯祭无望），周日建议补至 100~126 体应对下周5训")
+                hud_lookahead = "❄️ 下周R36暴风雪(无雪灯祭) · 周日建议补至 ≥100 体"
         else:
             lookahead_notes.append("❄️ 下周R36暴风雪+普通模式最终训练周5训(R36~R40)，周日建议补至 100~126 体")
             hud_lookahead = "❄️ 下周R36暴风雪+5训 · 周日建议补至 ≥100 体"
@@ -1202,7 +1272,7 @@ def _get_blizzard_schedule_context(
             target_pot_ps = 90
             safe_ps_floor = 74
             if witch_burst:
-                lookahead_notes.append("🏮 雪灯祭爆发期(训练+20%·三系PPA+30%)")
+                lookahead_notes.append("🏮 雪灯祭爆发期(训练+20%·三系加成+30%)")
             lookahead_notes.append("🏆 大师决赛周剩2训(R44+R46)，周日补至 80~92 体即可")
             hud_lookahead = (
                 "🏮 雪灯祭爆发中 · 大师决赛周剩2训"
@@ -1225,6 +1295,14 @@ def _get_blizzard_schedule_context(
         else:
             target_pot_ps = min(target_pot_ps, 108 if week_no != 3 else 118)
             safe_ps_floor = min(safe_ps_floor, 76 if week_no != 3 else 90)
+
+    # 持续回体状态（306/307/308/600007）跨周续航下调周末买药目标水位（防满体/高体持回体还买冤枉药）
+    active_regen_daily_bw, active_regen_rem_bw = _get_active_nightly_ps_regen(state)
+    if next_week_trains > 0 and active_regen_daily_bw > 0 and active_regen_rem_bw >= 2:
+        regen_drop_bw = min(32, int(round(active_regen_daily_bw * min(1.4, (active_regen_rem_bw - 1) * 0.65))))
+        target_pot_ps = max(75, target_pot_ps - regen_drop_bw)
+        safe_ps_floor = max(55, min(target_pot_ps, safe_ps_floor - int(round(regen_drop_bw * 0.75))))
+        lookahead_notes.append(f"💚当前持续回体+{active_regen_daily_bw}/晚(剩{active_regen_rem_bw}天)，下周续航充裕")
 
     # 望月/克拉丽丝被动底线保护
     lineup_cids = set(state.get("teammate_char_ids") or [])
@@ -2871,6 +2949,12 @@ def get_upcoming_schedule_context(
             elif exp_r in (23, 24):
                 weekday_heal_note = (weekday_heal_note + " | ⏳ID71被合宿剧情顺延至周五R26弹出").strip(" | ")
 
+        active_regen_daily_c, active_regen_rem_c = _get_active_nightly_ps_regen(state)
+        if active_regen_daily_c > 0:
+            weekday_next_turn_heal = max(weekday_next_turn_heal, active_regen_daily_c)
+            regen_note_c = f"💚持续回体+{active_regen_daily_c}/晚(剩{active_regen_rem_c}天)"
+            weekday_heal_note = f"{weekday_heal_note} | {regen_note_c}".strip(" | ")
+
     # 周末规划前瞻 (按所属周次 week_no = 1..7)
     hud_lookahead = ""
     if week_no == 1:
@@ -2948,6 +3032,14 @@ def get_upcoming_schedule_context(
                 safe_ps_floor = min(safe_ps_floor, 74)
                 lookahead_notes.append(f"🎁 哨子已{whistle_tram}(≥70)：下周初必弹ID70(+40体)，周日需留 75~100 体才能在+40后满体撑完4训")
                 hud_lookahead = "🎁 下周初必弹哨子+40体 · 周日留 75~100 体即可"
+
+    # 持续回体状态（306/307/308/600007）跨周续航下调周末买药目标水位（无该状态时 0 漂移）
+    active_regen_daily_cw, active_regen_rem_cw = _get_active_nightly_ps_regen(state)
+    if next_week_trains > 0 and active_regen_daily_cw > 0 and active_regen_rem_cw >= 2:
+        regen_drop_cw = min(32, int(round(active_regen_daily_cw * min(1.4, (active_regen_rem_cw - 1) * 0.65))))
+        target_pot_ps = max(75, target_pot_ps - regen_drop_cw)
+        safe_ps_floor = max(55, min(target_pot_ps, safe_ps_floor - int(round(regen_drop_cw * 0.75))))
+        lookahead_notes.append(f"💚当前持续回体+{active_regen_daily_cw}/晚(剩{active_regen_rem_cw}天)，下周续航充裕")
 
     # 若阵容中含有望月透(1012，精力>=59额外+5%全表情Bonus)或克拉丽丝(1009，精力>=48~55额外+4%Bonus)，周末留体底线额外上浮 +6 体防下周断被动
     lineup_cids = set(state.get("teammate_char_ids", []))
@@ -3645,11 +3737,13 @@ def _resolve_blizzard_gasha_effective_entry(
     cid: int,
     state: Optional[dict] = None,
     visual_override: Optional[dict] = None,
+    trans_id_list=None,
 ) -> tuple[Optional[int], Optional[dict], bool]:
     """
     统一解析雪原扭蛋基础 ID 与视觉覆写，返回 `(resolved_base_id, eff_visual_override, is_unknown_blizzard_cfg)`：
     - 非雪原剧本：直接透传 `(None, visual_override, False)`，严保 ch5 0.000 零漂移；
-    - 雪原 `30000..39999`：依次查实锤静态表 `resolve_blizzard_gashapon_base_id` → `visual_override["resolved_base_id"]`
+    - 雪原 `30000..39999`：依次查实锤静态表与升阶反解 `resolve_blizzard_gashapon_base_and_tier`
+      （支持服务端 `trans_id_list` 与双段线性偏移）→ `visual_override["resolved_base_id"]`
       → 进程/状态机内存学习表 `state["blizzard_gasha_learned_map"]`；均未命中时若 `visual_override` 也不含明确
       `gain > 0` / `sure_success_days` 等语义字段，则标记 `is_unknown_blizzard_cfg = True` 走保守中性安全网；
     - 雪原 `< 20000`（如连抽 OCR 回填老 ID）：视作已识别基础 ID（`is_unknown_blizzard_cfg = False`），交由统一估值器并正常吃雪原 PPA。
@@ -3664,10 +3758,15 @@ def _resolve_blizzard_gasha_effective_entry(
         return None, visual_override, False
 
     eff_ovr: Optional[dict] = dict(visual_override) if isinstance(visual_override, dict) and visual_override else None
+    eff_trans = trans_id_list if trans_id_list else (eff_ovr.get("trans_id_list") if isinstance(eff_ovr, dict) else None)
 
-    # 1. 静态实锤表最高优先级
-    static_base = resolve_blizzard_gashapon_base_id(cid_i)
+    # 1. 静态实锤表 + trans_id_list / 双段偏移升阶解码最高优先级
+    static_base, static_upg_tier = resolve_blizzard_gashapon_base_and_tier(cid_i, trans_id_list=eff_trans)
     if static_base is not None:
+        if static_upg_tier > 0:
+            eff_ovr = dict(eff_ovr or {})
+            if not eff_ovr.get("upgrade_tier"):
+                eff_ovr["upgrade_tier"] = int(static_upg_tier)
         return int(static_base), eff_ovr, False
 
     # 2. 槽位 visual_override 显式透传的 resolved_base_id
@@ -3922,8 +4021,16 @@ def is_shirakami_special_store_item(
     """
     iid_i = int(iid or 0)
     p_i = int(price or 0)
-    # 雪原剧本商店道具体系已全面切换为 31xxx，未知 30xxx 严禁误判为老白神特殊商品（与 hud_badges 保守静默口径对齐）
+    # 雪原剧本商店常规商品切为 31xxx，但阵容含 1045 白神时仍照常刷新 30001..30099 专属特供（不含白神则保守静默）
     if isinstance(state, dict) and is_blizzard_chapter(state):
+        main_id_b = int(state.get("main_char_id") or 0)
+        tm_ids_b = state.get("teammate_char_ids") or []
+        has_1045_b = (main_id_b == 1045) or any(int(c or 0) == 1045 for c in tm_ids_b)
+        if has_1045_b and 30001 <= iid_i <= 30099:
+            if p_i == 0:
+                return True, True
+            if 0 < p_i <= 35:
+                return True, False
         return False, False
     if 30001 <= iid_i <= 30099:
         if p_i == 0:
@@ -4044,6 +4151,39 @@ def is_recommended_free_store_item(it: dict, state: Optional[dict] = None) -> bo
         return True
 
     return True
+
+
+def is_blizzard_deferred_free_gift(it: dict, state: Optional[dict] = None) -> bool:
+    """
+    判定雪原商店 0 金买满赠礼（31222 买5赠礼 / 31223 买10赠礼）当前是否处于「可留周末吃更高建筑加成」的延后窗：
+    - 仅在雪原剧本、货架可购、0 金、且属 is_free_gift + uses_store_ppa 的道具上生效；
+    - 常规平日（非周末、非 R09/R44 刷店前夜、非决赛日）且餐车建筑未满级（< 9 级）时返回 True：
+      * 平日主界面静默不催领，避免周中弹出「有但留周末」的噪音胶囊；
+      * 周末（周六/周日）、刷店前夜（R09/R44）、决赛日或餐车满级后返回 False，立刻恢复正常领取/刷店前必领提示。
+    """
+    st = state if isinstance(state, dict) else {}
+    if not is_blizzard_chapter(st) or not is_store_item_buyable(it):
+        return False
+    price = int(it.get("price", 0) or 0)
+    if price != 0:
+        return False
+    iid = int(it.get("id", 0) or 0)
+    meta = _get_store_item_meta(iid, st) or {}
+    if not (meta.get("is_free_gift") and meta.get("uses_store_ppa")):
+        return False
+    round_type = int(st.get("round_type", 1) or 1)
+    if round_type == 2:
+        return False
+    exp_r = infer_exp_round(st)
+    cid = int(st.get("chapter_cfg_id", 7) or 7)
+    if exp_r in (9, 44):
+        return False
+    if (cid == 7 and exp_r >= 43) or (cid == 6 and exp_r >= 48):
+        return False
+    if 0 < exp_r <= 42 and (exp_r - 1) % 7 == 6:
+        return False
+    diner_lv = int((st.get("building_levels_by_mat") or {}).get(22, 0) or 0)
+    return diner_lv < 9
 
 
 def calc_gacha_lineup_profile(state: dict, strategy: Optional[dict]) -> dict:
@@ -6465,6 +6605,8 @@ def _eval_single_card_trammel_gain_ev(
             u_below, u_above = (0.50, 0.78) if has_companion else (0.42, 0.48)
             rem_soft = min(1.0, max(0.0, rem_turns / 3.0))
             ev += (below_70 * u_below + above_70 * u_above) * rem_ratio * rem_soft
+            if has_companion and _fast_strategy_archetype(strategy)[0] == "gacha":
+                ev *= 1.35
             return round(ev, 1), "+".join(tags_l)
         if int(cfg_id) == 11004 and not is_blizzard_chapter(state):
             rem_ratio = max(0.0, min(1.0, rem_turns / 20.0))
@@ -7872,7 +8014,7 @@ def calc_minigame_dynamic_ev(
         mg_ppa = int((state.get("minigame_ppa") or {}).get(mg_bucket, 0) or 0)
         if mg_ppa > 0:
             eff_base_gain = float((int(round(eff_base_gain)) * (100 + mg_ppa)) // 100)
-            short_name = f"{short_name}(PPA+{mg_ppa}%)"
+            short_name = f"{short_name}(建筑+{mg_ppa}%)"
 
     rem_trains = 0 if infer_exp_round(state) >= 48 else get_remaining_trains(state)
     if st_id == 0:
@@ -8138,9 +8280,13 @@ def _get_passive_sat_allowance(
     """
     act_st = state.get("active_states") or ()
     base_sat = (
-        120.0
-        if 324 in act_st
-        else (110.0 if 492 in act_st else (80.0 if 323 in act_st else (40.0 if 322 in act_st else 0.0)))
+        140.0
+        if 502 in act_st
+        else (
+            120.0
+            if 324 in act_st
+            else (110.0 if 492 in act_st else (80.0 if 323 in act_st else (40.0 if 322 in act_st else 0.0)))
+        )
     )
     arch_key, _, _ = _fast_strategy_archetype(strategy)
     if arch_key == "training":
@@ -8620,7 +8766,40 @@ def _calc_ch6_snow_lantern_keep_gold_ev(
         r2 = max(r2, r3)
         return _eval_keep_gold_pw4(g, c0, c1, c2, r0, r1, r2, r3)
 
-    if not fest_reachable or week_no not in (4, 5):
+    if week_no not in (4, 5):
+        return None
+
+    sat_deduct = sat_allow if high_sat_printer else 0.0
+    has_note_floor = (not note_egg_done) and (need_120 > 0.0)
+    pr_eff = 0.0 if (note_egg_done or high_sat_printer or need_120 <= 0.0) else pot_reserve
+
+    # 1D. W5 无雪灯祭（fest_reachable=False，非扭蛋流）：
+    # 大师 ch6 在 R36 暴风雪无 +70 比赛金，且后续仍有 W6 商店 + W6 周末街机/扭蛋 + W7 双店 (store 14+23)；
+    # 严禁回落到老剧本 W5 的 0.38/0.26/0.14（与 W6 的 0.40/0.35/0.22 跨周倒挂并把钱包掏空连药都不买），
+    # 改为：首段 0~120 金护住 W6 流动底仓（周中买药+周末街机/扭蛋），中后段与 W6 无祭曲线平滑衔接（零倒挂）。
+    if week_no == 5 and (not fest_reachable) and arch_key != "gacha":
+        c0_base = max(0.0, 120.0 - sat_deduct)
+        c0 = max(need_120, c0_base) if has_note_floor else c0_base
+        if arch_key == "store":
+            c1 = max(c0 + 140.0, 400.0 - sat_deduct)
+            c2 = max(c1 + 260.0, 780.0 - sat_deduct)
+            r0 = 1.08 if has_note_floor else 0.58
+            return _eval_keep_gold_pw4(g, c0, c1, c2, r0, 0.52, 0.44, 0.28, pot_reserve=pr_eff)
+        if arch_key == "minigame":
+            c1 = max(c0 + 120.0, 280.0 - sat_deduct)
+            c2 = max(c1 + 240.0, 620.0 - sat_deduct)
+            r0 = 0.82 if has_note_floor else 0.50
+            return _eval_keep_gold_pw4(g, c0, c1, c2, r0, 0.44, 0.37, 0.23, pot_reserve=pr_eff)
+        # training 无雪灯祭 W5 锚定（严格 >= W6 的 0.40/0.35/0.22，同时显著低于雪灯祭可达的 0.52/0.46/0.26）
+        c1 = max(c0 + 120.0, 260.0 - sat_deduct)
+        c2 = max(c1 + 240.0, 600.0 - sat_deduct)
+        r0 = round((0.76 if has_note_floor else 0.50) * arch_gold_mult, 2)
+        r1 = min(r0, round(0.42 * arch_gold_mult, 2))
+        r2 = min(r1, round(0.36 * arch_gold_mult, 2))
+        r3 = min(r2, round(0.22 * arch_gold_mult, 2))
+        return _eval_keep_gold_pw4(g, c0, c1, c2, r0, r1, r2, r3, pot_reserve=pr_eff)
+
+    if (not fest_reachable) and arch_key != "gacha":
         return None
 
     exp_w6_ppa = int(sppa_b2) + (0 if witch_active else 30)
@@ -8629,10 +8808,6 @@ def _calc_ch6_snow_lantern_keep_gold_ev(
     r1_w5_tr = min(0.54, max(0.50, round(w6_blue_eff + 0.02, 2)))
     r2_w5_tr = max(0.45, round(r1_w5_tr - 0.06, 2))
     r3_w5_tr = 0.26
-
-    sat_deduct = sat_allow if high_sat_printer else 0.0
-    has_note_floor = (not note_egg_done) and (need_120 > 0.0)
-    pr_eff = 0.0 if (note_egg_done or high_sat_printer or need_120 <= 0.0) else pot_reserve
 
     # 1A. W5 雪灯祭可达 -> 留金进 W6 黄金窗
     if week_no == 5:
@@ -8646,13 +8821,17 @@ def _calc_ch6_snow_lantern_keep_gold_ev(
             r0 = max(1.08, round(r1 + 0.44, 2)) if has_note_floor else r1
             return _eval_keep_gold_pw4(g, c0, c1, c2, r0, r1, r2, r3, pot_reserve=pr_eff)
         if arch_key == "gacha":
+            # 雪原大师 ch6 W5 扭蛋流：W6 营舍 Lv9~10 (gPPA 55%->70%) + 野上 R40+R41+R42 三天连抽真实消化 600~900+ 金
+            # （无论是否进雪灯祭，仅对雪灯祭可达加 +0.04 溢价；高额每周补助只温和折抵仓位不砸穿斜率）
+            sat_deduct_g5 = min(140.0, sat_allow * 0.5) if high_sat_printer else 0.0
             c0 = need_120 if has_note_floor else 0.0
-            c1 = max(c0 + 120.0, ammo_cap, 360.0 - sat_deduct)
-            c2 = max(c1 + 200.0, deep_cap_w5 + 160.0, 620.0 - sat_deduct)
-            r1 = max(0.78 if high_mult_eng else 0.64, round(r1_w5_tr + 0.12, 2))
-            r2 = max(0.58 if high_mult_eng else 0.50, round(r2_w5_tr + 0.06, 2))
-            r3 = 0.28
-            r0 = max(1.08 if high_mult_eng else 0.98, round(r1 + 0.30, 2)) if has_note_floor else r1
+            c1 = max(c0 + 160.0, ammo_cap + 60.0, 420.0 - sat_deduct_g5)
+            c2 = max(c1 + 260.0, deep_cap_w5 + 320.0, 860.0 - sat_deduct_g5)
+            fest_add = 0.04 if fest_reachable else 0.0
+            r1 = round((1.12 if high_mult_eng else 1.02) + fest_add, 2)
+            r2 = round((0.86 if high_mult_eng else 0.78) + fest_add, 2)
+            r3 = 0.42 if high_mult_eng else 0.36
+            r0 = max(r1, round(r1 + 0.18, 2)) if has_note_floor else r1
             return _eval_keep_gold_pw4(g, c0, c1, c2, r0, r1, r2, r3, pot_reserve=pr_eff)
         if arch_key == "minigame":
             c0 = need_120 if has_note_floor else 0.0
@@ -8687,14 +8866,16 @@ def _calc_ch6_snow_lantern_keep_gold_ev(
         r0 = max(1.20, round(r1 + 0.54, 2)) if has_note_floor else r1
         return _eval_keep_gold_pw4(g, c0, c1, c2, r0, r1, r2, r3, pot_reserve=pr_eff)
     if arch_key == "gacha":
-        # 扭蛋流在 W4 本就高于常规雪灯祭，仅对非野上紧缺期保下界与仓位不低于 W5 减 70 金
+        # 雪原大师 ch6 W4 扭蛋流：严格保障各段斜率 >= W5，消除 W4->W5 跨周倒挂
+        sat_deduct_g4 = min(140.0, sat_allow * 0.5) if high_sat_printer else 0.0
         c0 = need_120 if has_note_floor else 0.0
-        c1 = max(c0 + 100.0, ammo_cap - 60.0, 300.0 - sat_deduct)
-        c2 = max(c1 + 180.0, deep_cap_w14, 540.0 - sat_deduct)
-        r1 = max(0.86 if high_mult_eng else 0.78, round(r1_w4_tr + 0.24, 2))
-        r2 = max(0.70 if high_mult_eng else 0.60, round(r2_w4_tr + 0.14, 2))
-        r3 = 0.34 if high_mult_eng else 0.26
-        r0 = max(1.18 if high_mult_eng else 1.12, round(r1 + 0.30, 2)) if has_note_floor else r1
+        c1 = max(c0 + 160.0, ammo_cap + 40.0, 400.0 - sat_deduct_g4)
+        c2 = max(c1 + 240.0, deep_cap_w14, 800.0 - sat_deduct_g4)
+        fest_add_4 = 0.04 if fest_reachable else 0.0
+        r1 = round((1.14 if high_mult_eng else 1.04) + fest_add_4, 2)
+        r2 = round((0.88 if high_mult_eng else 0.80) + fest_add_4, 2)
+        r3 = 0.44 if high_mult_eng else 0.38
+        r0 = max(r1, round(r1 + 0.20, 2)) if has_note_floor else r1
         return _eval_keep_gold_pw4(g, c0, c1, c2, r0, r1, r2, r3, pot_reserve=pr_eff)
     if arch_key == "minigame":
         c0 = need_120 if has_note_floor else 0.0
@@ -8938,7 +9119,7 @@ def calc_keep_gold_ev(
         need_120 = 0.0 if note_egg_done else max(0.0, 120.0 - passive_next)
 
         if arch_key == "store":
-            if is_bliz_ch6 and ch6_fest_reachable and week_no in (4, 5):
+            if is_bliz_ch6 and ((week_no == 5) or (ch6_fest_reachable and week_no == 4)):
                 ch6_st_ev = _calc_ch6_snow_lantern_keep_gold_ev(
                     g,
                     week_no=week_no,
@@ -8949,7 +9130,7 @@ def calc_keep_gold_ev(
                     note_egg_done=note_egg_done,
                     pot_reserve=pot_reserve,
                     high_sat_printer=high_sat_printer,
-                    fest_reachable=True,
+                    fest_reachable=ch6_fest_reachable,
                     witch_active=ch6_witch_active,
                     sppa_b2=ch6_sppa_b2,
                 )
@@ -9020,7 +9201,9 @@ def calc_keep_gold_ev(
                 deep_cap_w5 = max(240.0, ammo_cap - 40.0)
 
             nogami_cash_hungry = has_1037 and (not has_sat_egg) and (week_no <= 4)
-            if is_bliz_ch6 and ch6_fest_reachable and (week_no == 5 or (week_no == 4 and not nogami_cash_hungry)):
+            is_bliz_gacha = is_blizzard_chapter(state)
+            # 雪原大师 ch6 W4/W5 扭蛋流：无论雪灯祭是否可达、也无论是否持有 +140 周补助，W6 营舍 Lv9~10 + R40~R42 三天连抽均需深仓留金
+            if is_bliz_ch6 and week_no in (4, 5):
                 ch6_ga_ev = _calc_ch6_snow_lantern_keep_gold_ev(
                     g,
                     week_no=week_no,
@@ -9031,7 +9214,7 @@ def calc_keep_gold_ev(
                     note_egg_done=note_egg_done,
                     pot_reserve=pot_reserve,
                     high_sat_printer=high_sat_printer,
-                    fest_reachable=True,
+                    fest_reachable=ch6_fest_reachable,
                     witch_active=ch6_witch_active,
                     sppa_b2=ch6_sppa_b2,
                     ammo_cap=ammo_cap,
@@ -9054,16 +9237,31 @@ def calc_keep_gold_ev(
             if nogami_cash_hungry:
                 c0_n = 0.0 if note_egg_done else need_120_g
                 if week_no <= 2:
-                    c1_n = max(c0_n + 100.0, 300.0 if has_chain_eng else 240.0)
-                    c2_n = max(c1_n + 160.0, deep_cap_w14)
-                    if high_mult_eng and has_chain_eng:
-                        r0_n, r1_n, r2_n, r3_n = (1.20, 1.20, 0.86, 0.42) if note_egg_done else (1.48, 1.24, 0.88, 0.42)
+                    if is_bliz_gacha:
+                        # 雪原扭蛋流 W1~W2 营舍仍低级，保障 >=200 金基础留存底仓与打工蓄水斜率（普通单蓝/单紫池让位于重打工）
+                        c0_n = max(c0_n, 200.0)
+                        c1_n = max(c0_n + 140.0, 380.0 if has_chain_eng else 320.0)
+                        c2_n = max(c1_n + 200.0, deep_cap_w14)
+                        if high_mult_eng and has_chain_eng:
+                            r0_n, r1_n, r2_n, r3_n = (1.36, 1.28, 0.94, 0.46) if note_egg_done else (1.55, 1.32, 0.96, 0.46)
+                        else:
+                            r0_n, r1_n, r2_n, r3_n = (1.26, 1.18, 0.84, 0.40) if note_egg_done else (1.44, 1.22, 0.86, 0.40)
                     else:
-                        r0_n, r1_n, r2_n, r3_n = (1.08, 1.08, 0.76, 0.36) if note_egg_done else (1.36, 1.12, 0.78, 0.36)
+                        c1_n = max(c0_n + 100.0, 300.0 if has_chain_eng else 240.0)
+                        c2_n = max(c1_n + 160.0, deep_cap_w14)
+                        if high_mult_eng and has_chain_eng:
+                            r0_n, r1_n, r2_n, r3_n = (1.20, 1.20, 0.86, 0.42) if note_egg_done else (1.48, 1.24, 0.88, 0.42)
+                        else:
+                            r0_n, r1_n, r2_n, r3_n = (1.08, 1.08, 0.76, 0.36) if note_egg_done else (1.36, 1.12, 0.78, 0.36)
                 elif week_no == 3:
                     c1_n = max(c0_n + 100.0, 280.0 if has_chain_eng else 220.0)
                     c2_n = max(c1_n + 160.0, max(deep_cap_w14 - 40.0, 420.0))
-                    if high_mult_eng and has_chain_eng:
+                    if is_bliz_ch6:
+                        if high_mult_eng and has_chain_eng:
+                            r0_n, r1_n, r2_n, r3_n = (1.22, 1.20, 0.94, 0.44) if note_egg_done else (1.46, 1.22, 0.94, 0.44)
+                        else:
+                            r0_n, r1_n, r2_n, r3_n = (1.12, 1.10, 0.86, 0.38) if note_egg_done else (1.34, 1.12, 0.86, 0.38)
+                    elif high_mult_eng and has_chain_eng:
                         r0_n, r1_n, r2_n, r3_n = (1.12, 1.12, 0.80, 0.38) if note_egg_done else (1.42, 1.16, 0.82, 0.38)
                     else:
                         r0_n, r1_n, r2_n, r3_n = (1.00, 1.00, 0.70, 0.32) if note_egg_done else (1.30, 1.04, 0.72, 0.32)
@@ -9076,6 +9274,20 @@ def calc_keep_gold_ev(
                         r0_n, r1_n, r2_n, r3_n = (0.94, 0.94, 0.64, 0.28) if note_egg_done else (1.22, 0.96, 0.66, 0.28)
                 return _eval_keep_gold_pw4(
                     g, c0_n, c1_n, c2_n, r0_n, r1_n, r2_n, r3_n,
+                    pot_reserve=(0.0 if note_egg_done else pot_reserve),
+                )
+
+            if is_bliz_gacha and week_no <= 2:
+                # 雪原无野上扭蛋流 W1~W2 同样保障 >=200 金留存底仓等营舍升阶
+                c0_bw = max(need_120_g if not note_egg_done else 0.0, 200.0)
+                c1_bw = max(c0_bw + 120.0, ammo_cap)
+                c2_bw = max(c1_bw + 160.0, deep_cap_w14)
+                r0_bw = 1.24 if high_mult_eng else 1.14
+                r1_bw = 0.96 if high_mult_eng else 0.88
+                r2_bw = 0.78 if high_mult_eng else 0.68
+                r3_bw = 0.38 if high_mult_eng else 0.30
+                return _eval_keep_gold_pw4(
+                    g, c0_bw, c1_bw, c2_bw, r0_bw, r1_bw, r2_bw, r3_bw,
                     pot_reserve=(0.0 if note_egg_done else pot_reserve),
                 )
 
@@ -9124,7 +9336,7 @@ def calc_keep_gold_ev(
             return _eval_keep_gold_pw4(g, need_120_g, c1, c2, r0_5, r1_5, r2_5, r3_5, pot_reserve=pot_reserve)
 
         # minigame
-        if is_bliz_ch6 and ch6_fest_reachable and week_no in (4, 5):
+        if is_bliz_ch6 and ((week_no == 5) or (ch6_fest_reachable and week_no == 4)):
             ch6_mg_ev = _calc_ch6_snow_lantern_keep_gold_ev(
                 g,
                 week_no=week_no,
@@ -9135,7 +9347,7 @@ def calc_keep_gold_ev(
                 note_egg_done=note_egg_done,
                 pot_reserve=pot_reserve,
                 high_sat_printer=high_sat_printer,
-                fest_reachable=True,
+                fest_reachable=ch6_fest_reachable,
                 witch_active=ch6_witch_active,
                 sppa_b2=ch6_sppa_b2,
             )
@@ -9289,7 +9501,7 @@ def calc_keep_gold_ev(
     )
     passive_next = sat_for_120 if (is_bliz_ch6 and week_no == 5) else (70.0 + sat_for_120)
     need_120 = 0.0 if note_egg_done else max(0.0, 120.0 - passive_next)  # 已出现笔记或有 80/110 金周六补助时无需凑 120 金！
-    if is_bliz_ch6 and ch6_fest_reachable and week_no in (4, 5):
+    if is_bliz_ch6 and ((week_no == 5) or (ch6_fest_reachable and week_no == 4)):
         ch6_tr_ev = _calc_ch6_snow_lantern_keep_gold_ev(
             g,
             week_no=week_no,
@@ -9300,7 +9512,7 @@ def calc_keep_gold_ev(
             note_egg_done=note_egg_done,
             pot_reserve=pot_reserve,
             high_sat_printer=high_sat_printer,
-            fest_reachable=True,
+            fest_reachable=ch6_fest_reachable,
             witch_active=ch6_witch_active,
             sppa_b2=ch6_sppa_b2,
         )
@@ -9997,7 +10209,7 @@ def _build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dic
 
         raw_tot = (eff_per_stat * 6 if mode == "all_6" else (eff_per_stat * 2 if mode in ("rec_2", "dual_observed") else eff_raw_per)) * max(1, cnt)
         real_disp = int(round(tot_real)) if abs(tot_real - round(tot_real)) < 0.05 else round(tot_real, 1)
-        ppa_sfx = f"·PPA+{ppa_pct}%" if ppa_pct > 0 else ""
+        ppa_sfx = f"·加成+{ppa_pct}%" if ppa_pct > 0 else ""
         if mode == "all_6":
             p_tot = eff_per_stat * max(1, cnt)
             if real_disp <= 0:
@@ -11166,6 +11378,20 @@ def evaluate_waka_divination_refresh(
         return None
     if bool(state.get("gasha_refreshed_in_session")) or int(state.get("gasha_refresh_cnt", 0) or 0) > 0:
         return None
+    # 优先尊重服务端权威剩余次数 group_refresh_count（0/1）；无字段时按 W2/W3/W5 各发 1 次（上限留 1）精确递推库存
+    grp_rf_cnt = state.get("gasha_group_refresh_cnt")
+    if grp_rf_cnt is not None and int(grp_rf_cnt) <= 0:
+        return None
+    used_wks = set(int(w) for w in (state.get("waka_refresh_used_weeks") or set()) if w)
+    if grp_rf_cnt is None:
+        avail_charges = 0
+        for w_sim in range(1, week_no + 1):
+            if w_sim in (2, 3, 5):
+                avail_charges = min(1, avail_charges + 1)
+            if w_sim in used_wks and avail_charges > 0:
+                avail_charges -= 1
+        if avail_charges <= 0:
+            return None
 
     gold = int(state.get("gold", 0) or 0)
     refresh_price = int(state.get("gasha_refresh_price", 0) or 0)
@@ -11235,7 +11461,9 @@ def evaluate_waka_divination_refresh(
     refresh_exp_tot = round(refresh_exp_tot, 1)
 
     # 2. 结合第 2/3/5 周发 1 次（上限保留 1 次）的溢出规律与 360 金满弹药权重标定使用门槛
-    used_wks = set(int(w) for w in (state.get("waka_refresh_used_weeks") or set()) if w)
+    is_bliz_ch6_w5 = bool(
+        week_no == 5 and is_blizzard_chapter(state) and int(state.get("chapter_cfg_id", 7) or 7) == 6
+    )
     urgency = ""
     if is_final_single_weekend or week_no >= 7:
         thresh = 2.0
@@ -11252,13 +11480,22 @@ def evaluate_waka_divination_refresh(
     elif week_no == 3:
         thresh = 10.0 if high_ammo else 18.0
     else:  # W5
-        thresh = 12.0 if high_ammo else 22.0
+        if is_bliz_ch6_w5:
+            # 雪原大师 ch6 W5 刷新券可完整保留至 W6（营舍 Lv9~10 gPPA=55%~70% + 雪灯祭/野上 R40~R42 连抽），仅极端收益差才在 W5 提前交掉
+            thresh = 85.0 if high_ammo else 95.0
+            urgency = "留至W6雪灯祭/满级营舍再刷更赚"
+        else:
+            thresh = 12.0 if high_ammo else 22.0
     if week_no in used_wks:
         thresh = max(thresh, 14.0)
 
     # 3. 若处于连抽旧池过期态（日志暂未吐新 3 颗），按现金/溢出给出软提醒（点刷新还会顺带同步明牌）
     if is_pool_stale:
-        recommend_stale = bool(high_ammo or urgency in ("W3将补发·不用会溢出", "W5将补发·不用会溢出", "毕业末动"))
+        recommend_stale = (
+            False
+            if is_bliz_ch6_w5
+            else bool(high_ammo or urgency in ("W3将补发·不用会溢出", "W5将补发·不用会溢出", "毕业末动"))
+        )
         ammo_s = f"满弹药{gold}金(≥{gold_bench})" if high_ammo else f"余{gold}金"
         urg_s = f"·{urgency}" if urgency else ""
         s2_s = "·2★首购必超增强" if has_waka_s2 else ""
@@ -11312,7 +11549,10 @@ def evaluate_waka_divination_refresh(
     gain_ev = round(refresh_exp_tot - cur_best_tot, 1)
     best_p = int((best_cur_item or {}).get("price", 0) or 0)
     is_weak_pool = (best_cur_item is None) or (best_p <= 80 and float((best_cur_item or {}).get("net_ev", 0.0)) < 38.0)
-    recommend = bool(gain_ev >= thresh or (high_ammo and is_weak_pool and gain_ev >= max(0.0, thresh - 8.0)))
+    recommend = bool(
+        gain_ev >= thresh
+        or ((not is_bliz_ch6_w5) and high_ammo and is_weak_pool and gain_ev >= max(0.0, thresh - 8.0))
+    )
 
     ammo_s = f"满弹药{gold}金" if high_ammo else f"{gold}金"
     urg_s = f"·{urgency}" if urgency else ""
@@ -11320,6 +11560,9 @@ def evaluate_waka_divination_refresh(
     if recommend:
         reason = f"🔮 建议和歌(文班)占卜刷新（期望+{max(0.0, gain_ev):.0f} EV · {ammo_s}{urg_s}{s2_s}）"
         short_text = f"🔮建议和歌占卜刷新(+{max(0.0, gain_ev):.0f} EV{urg_s})"
+    elif is_bliz_ch6_w5:
+        reason = f"留至W6雪灯祭/满级营舍再刷更赚（当前刷新差值{gain_ev:+.0f} EV < {thresh:.0f}）"
+        short_text = ""
     else:
         reason = f"当前池已够强，可保留和歌占卜刷新（刷新差值{gain_ev:+.0f} EV）"
         short_text = ""
@@ -11393,14 +11636,26 @@ def _build_weekend_action_candidates(state: dict, strategy: dict, ctx: dict, sho
 
     scored_gashapon = []
     refreshed_s2_waka = bool(state.get("gasha_refreshed_in_session")) and bool(gasha_profile.get("has_waka_s2"))
+    _, lineup_set_cand, _, _, _, _lv7_cand = _build_lineup_talent_readers(state)
+    _WOYUN_LV_CAND = {1: 0.25, 2: 0.27, 3: 0.30, 4: 0.40, 5: 0.50, 6: 0.53, 7: 0.55}
+    p_woyun_cand = _WOYUN_LV_CAND[_lv7_cand(1033)] if 1033 in lineup_set_cand else 0.0
     _GOLD_RAINBOW_BASE_IDS = {
         3, 16, 17, 18, 19, 20, 21, 52, 53, 54, 55, 56, 57,
         104, 105, 106, 113, 114, 115, 116, 117, 118, 1127, 10143, 10144,
     }
+    _GOLD_RAINBOW_STATE_IDS = {24, 27, 60, 96, 98, 100, 107, 10151}
     for g in gashapons:
         cid = g["cfg_id"]
         vis_ovr = g.get("visual_override")
-        blz_base_id, eff_vis_ovr, is_unknown_cfg = _resolve_blizzard_gasha_effective_entry(cid, state, vis_ovr)
+        g_trans_ids = g.get("trans_id_list")
+        call_vis_ovr = (
+            {**(vis_ovr if isinstance(vis_ovr, dict) else {}), "trans_id_list": list(g_trans_ids)}
+            if g_trans_ids
+            else vis_ovr
+        )
+        blz_base_id, eff_vis_ovr, is_unknown_cfg = _resolve_blizzard_gasha_effective_entry(
+            cid, state, call_vis_ovr, trans_id_list=g_trans_ids
+        )
         eff_cid_tier = blz_base_id if blz_base_id is not None else cid
         base_cid, upg_tier = _resolve_gasha_upgrade_tier(eff_cid_tier, eff_vis_ovr)
         price = g["price"]
@@ -11415,7 +11670,7 @@ def _build_weekend_action_candidates(state: dict, strategy: dict, ctx: dict, sho
             total_mates,
             state,
             strategy=strategy,
-            visual_override=vis_ovr,
+            visual_override=call_vis_ovr,
         )
         g_cap_after = ps_cap + (0 if is_unknown_cfg else _resolve_gasha_extra_ps_cap(base_cid, upg_tier, eff_vis_ovr))
         g_inst_gold = 0 if is_unknown_cfg else calc_gasha_instant_gold(
@@ -11423,7 +11678,7 @@ def _build_weekend_action_candidates(state: dict, strategy: dict, ctx: dict, sho
             state,
             strategy,
             gasha_profile=gasha_profile,
-            visual_override=vis_ovr,
+            visual_override=call_vis_ovr,
         )
         daily_ps_c = 0 if is_unknown_cfg else (int(g_meta_c.get("daily_ps", 0) or 0) + (5 if (base_cid == 23 and upg_tier >= 2) else 0))
         g_regen_bonus = int(round(daily_ps_c * 1.5)) if (not is_unknown_cfg and base_cid in (22, 23, 24) and next_week_trains > 0) else 0
@@ -11438,10 +11693,82 @@ def _build_weekend_action_candidates(state: dict, strategy: dict, ctx: dict, sho
             g_ev = round(6.0 + total_mates * 11.0, 1)
             if base_cid in (58, 59, 60, 96, 10151):
                 g_inst_gold = 0
+        # 雪原扭蛋流状态/体力/零钱蛋（upg_tier == 0）补齐和歌/卧云真实升阶期望（绝不叠千圣/先斗属性倍率，老剧本 ch5 零漂移）
+        is_sure_success_vis = bool(isinstance(eff_vis_ovr, dict) and eff_vis_ovr.get("sure_success_days"))
+        is_pure_state_egg_all = base_cid in (25, 26, 27, 28, 29, 30, 31, 32, 33, 95, 96, 97, 98, 99, 100, 10151)
+        is_upgradable_state_egg = is_pure_state_egg_all or (base_cid in (22, 23, 24, 58, 59, 60, 107))
+        if (
+            is_blizzard_chapter(state)
+            and arch_key_cand == "gacha"
+            and not is_unknown_cfg
+            and not is_sure_success_vis
+            and upg_tier == 0
+            and next_week_trains > 0
+            and is_upgradable_state_egg
+            and (bool(gasha_profile.get("has_waka")) or p_woyun_cand > 0.0)
+        ):
+            orig_p_st = int(g_meta_c.get("orig_price", price) or price)
+            is_gr_st = (orig_p_st >= 95) or (base_cid in _GOLD_RAINBOW_STATE_IDS)
+            if refreshed_s2_waka:
+                p_st_t1, p_st_t2 = 0.0, 1.0
+            elif gasha_profile.get("has_waka_s2") and is_gr_st:
+                p_st_t1, p_st_t2 = 0.65, 0.35
+            elif gasha_profile.get("has_waka"):
+                p_st_t2 = 0.15
+                p_no_up = 0.50 * (1.0 - p_woyun_cand)
+                p_st_t1 = max(0.0, 1.0 - p_no_up - p_st_t2)
+            else:
+                p_st_t1, p_st_t2 = p_woyun_cand, 0.0
+            if (p_st_t1 + p_st_t2) > 0.0:
+                ovr_st_base = dict(call_vis_ovr) if isinstance(call_vis_ovr, dict) else {}
+                ev_st_t1 = (
+                    calc_gashapon_dynamic_ev(
+                        cid, price, total_mates, state, strategy=strategy,
+                        visual_override={**ovr_st_base, "upgrade_tier": 1},
+                    )[0]
+                    if p_st_t1 > 0.0
+                    else g_ev
+                )
+                ev_st_t2 = (
+                    calc_gashapon_dynamic_ev(
+                        cid, price, total_mates, state, strategy=strategy,
+                        visual_override={**ovr_st_base, "upgrade_tier": 2},
+                    )[0]
+                    if p_st_t2 > 0.0
+                    else g_ev
+                )
+                g_ev = round(
+                    g_ev + p_st_t1 * max(0.0, ev_st_t1 - g_ev) + p_st_t2 * max(0.0, ev_st_t2 - g_ev),
+                    1,
+                )
+                # #10151 已在 calc_gasha_instant_gold 内部计入和歌/卧云金币期望，仅对其余状态蛋（如 #58~60/#96 超增强立得金）补升阶金币期望
+                if base_cid != 10151:
+                    ig_st_t1 = (
+                        calc_gasha_instant_gold(
+                            cid, state, strategy, gasha_profile=gasha_profile,
+                            visual_override={**ovr_st_base, "upgrade_tier": 1},
+                        )
+                        if p_st_t1 > 0.0
+                        else g_inst_gold
+                    )
+                    ig_st_t2 = (
+                        calc_gasha_instant_gold(
+                            cid, state, strategy, gasha_profile=gasha_profile,
+                            visual_override={**ovr_st_base, "upgrade_tier": 2},
+                        )
+                        if p_st_t2 > 0.0
+                        else g_inst_gold
+                    )
+                    g_inst_gold = int(
+                        round(
+                            g_inst_gold
+                            + p_st_t1 * max(0, ig_st_t1 - g_inst_gold)
+                            + p_st_t2 * max(0, ig_st_t2 - g_inst_gold)
+                        )
+                    )
         # 流派感知微调：#82 笔记彩蛋、纯体力势能蛋 (#107/#22~24，保护全引擎 ΔV_ps Telescoping 守恒)、
         # 周六补助蛋 (#58~60，严禁被商店流 0.85 误杀)、0~20 金特惠神蛋与雪原未收录未知卡不乘流派倍率；
         # 扭蛋流非状态属性蛋切用物理建模倍率；若 cid 已是增强/超增强明牌 (upg_tier>=1)，去除重复的「升级概率」避免双计！
-        is_sure_success_vis = bool(isinstance(eff_vis_ovr, dict) and eff_vis_ovr.get("sure_success_days"))
         if (
             not is_unknown_cfg
             and not is_sure_success_vis
@@ -11450,7 +11777,7 @@ def _build_weekend_action_candidates(state: dict, strategy: dict, ctx: dict, sho
             and next_week_trains > 0
             and g_ev > 0
         ):
-            is_pure_state_egg = base_cid in (25, 26, 27, 28, 29, 30, 31, 32, 33, 95, 96, 97, 98, 99, 100, 10151)
+            is_pure_state_egg = is_pure_state_egg_all
             orig_p_c = int(g_meta_c.get("orig_price", price) or price)
             is_gr_tier = (orig_p_c >= 95) or (base_cid in _GOLD_RAINBOW_BASE_IDS)
             if arch_key_cand == "gacha":
@@ -11757,8 +12084,26 @@ def _build_weekend_action_candidates(state: dict, strategy: dict, ctx: dict, sho
     work_arch_add = arch_work_bonus if next_week_trains > 0 else 0.0
     wl_ev_direct = round(wl_mates * 4.0 + (0.0 if next_week_trains == 0 else 4.5) + wl_tip_ev + work_arch_add, 1)
 
-    def _calc_wh_dir_ev(mates_cnt: int, is_urg: bool, extra_w_gain: int = 0, start_ps: int = ps, cap_override: Optional[int] = None) -> float:
-        ps_ev_d = 0.0 if next_week_trains == 0 else v_ps_delta(start_ps, max(0, start_ps - 25), extra_w_gain=extra_w_gain, cap_override=cap_override)
+    active_regen_daily_wk, active_regen_rem_wk = _get_active_nightly_ps_regen(state)
+    active_regen_tonight = active_regen_daily_wk if (active_regen_daily_wk > 0 and active_regen_rem_wk >= 1) else 0
+    base_regen_ps_bonus = (
+        min(40, int(round(active_regen_daily_wk * min(1.5, max(0.0, active_regen_rem_wk - 0.5)))))
+        if (active_regen_daily_wk > 0 and active_regen_rem_wk >= 1 and next_week_trains > 0)
+        else 0
+    )
+
+    def _calc_wh_dir_ev(
+        mates_cnt: int,
+        is_urg: bool,
+        extra_w_gain: int = 0,
+        start_ps: int = ps,
+        cap_override: Optional[int] = None,
+        nightly_regen: Optional[int] = None,
+    ) -> float:
+        eff_regen = active_regen_tonight if nightly_regen is None else max(0, int(nightly_regen))
+        eff_cap_wh = max(ps_cap, int(cap_override or ps_cap), int(start_ps))
+        after_wh_ps = min(eff_cap_wh, max(0, start_ps - 25) + eff_regen)
+        ps_ev_d = 0.0 if next_week_trains == 0 else v_ps_delta(start_ps, after_wh_ps, extra_w_gain=extra_w_gain, cap_override=cap_override)
         eff_tips = wh_tips_urg if is_urg else wh_tips
         t_ev = round(eff_tips * 0.6 * gold_keep_unit_ev + (12.0 if (is_urg and next_week_trains > 0) else 0.0), 1)
         return round(mates_cnt * 4.0 + (0.0 if next_week_trains == 0 else 4.5) + t_ev + work_arch_add + ps_ev_d, 1)
@@ -12161,6 +12506,8 @@ def _build_weekend_action_candidates(state: dict, strategy: dict, ctx: dict, sho
         "_build_sunday_pivot_ctx": _build_sunday_pivot_ctx,
         "gasha_profile": gasha_profile,
         "mg_profile": mg_profile,
+        "active_regen_tonight": active_regen_tonight,
+        "base_regen_ps_bonus": base_regen_ps_bonus,
     }
 
 
@@ -12271,6 +12618,9 @@ def _solve_weekend_dp_routes(
     weekend_rest_opp_pen = cand_ctx["weekend_rest_opp_pen"]
     _build_sunday_pivot_ctx = cand_ctx["_build_sunday_pivot_ctx"]
     gasha_profile = cand_ctx.get("gasha_profile") or {}
+    active_regen_tonight = int(cand_ctx.get("active_regen_tonight", 0) or 0)
+    base_regen_ps_bonus = int(cand_ctx.get("base_regen_ps_bonus", 0) or 0)
+    rem_regen_after_tonight = max(0, base_regen_ps_bonus - active_regen_tonight)
     arch_key_dp, _, _ = _fast_strategy_archetype(strategy)
     allow_regular_sun_mg = (arch_key_dp == "minigame") and (next_week_trains > 0)
     _sun_mg_pool_cache: dict[tuple[bool, bool], tuple[int, list[tuple[float, int, float]]]] = {}
@@ -13708,12 +14058,13 @@ def _solve_weekend_dp_routes(
             ("light", work_light, wl_today_gold, wl_ev_direct, wl_short, wl_urgent),
             ("heavy", work_heavy, wh_today_gold, wh_ev_direct, wh_short, wh_urgent),
         ):
-            ps_after_w = ps + w_info["ps_cost"]
-            # 仅重度打工(-25体)要求剩余体力 >= 15；轻度打工(0体)任何体力均可执行！
-            if w_info["ps_cost"] < 0 and ps_after_w < 15:
+            ps_after_w_raw = ps + w_info["ps_cost"]
+            # 仅重度打工(-25体)要求当场剩余体力 >= 15；轻度打工(0体)任何体力均可执行！
+            if w_info["ps_cost"] < 0 and ps_after_w_raw < 15:
                 continue
+            ps_after_w = min(ps_cap, max(0, ps_after_w_raw) + active_regen_tonight) if active_regen_tonight > 0 else ps_after_w_raw
             gold_after_w = gold + w_today_g
-            pot_b = plan_shop_potions(ps_after_w, gold_after_w)
+            pot_b = plan_shop_potions(ps_after_w, gold_after_w, regen_ps_bonus=rem_regen_after_tonight)
             budget_sun = gold_after_w - pot_b["cost"]
             # 移除旧顶端一刀切硬剪枝，交由全引擎统一凹势函数 V_ps + 动态金价裁决（保留 B1/B2/B3/B4 完整两步竞争）
             # 周六已打工，故周日若托底再打工则恢复 1 倍基础工资且无急招暴富加成；若周六有扭蛋特价（周六未抽扭蛋），则保留至周日！
@@ -14535,7 +14886,7 @@ def _solve_weekend_dp_routes(
             if gold >= g_item["price"]:
                 g_inst_g = int(g_item.get("instant_gold", 0) or 0)
                 g_ps_s = int(g_item.get("ps_gain", 0) or 0)
-                g_regen_s = int(g_item.get("regen_ps_bonus", 0) or 0)
+                g_regen_s = max(base_regen_ps_bonus, int(g_item.get("regen_ps_bonus", 0) or 0))
                 g_cap_s = max(ps_cap, int(g_item.get("ps_cap_after", ps_cap)))
                 end_ps_g = max(0, min(g_cap_s, int(ps + g_ps_s + g_regen_s)))
                 left_g = gold - g_item["price"] + g_inst_g
@@ -14580,7 +14931,7 @@ def _solve_weekend_dp_routes(
             if gold >= g_item["price"]:
                 g_inst_g = int(g_item.get("instant_gold", 0) or 0)
                 g_ps_s = int(g_item.get("ps_gain", 0) or 0)
-                g_regen_s = int(g_item.get("regen_ps_bonus", 0) or 0)
+                g_regen_s = max(base_regen_ps_bonus, int(g_item.get("regen_ps_bonus", 0) or 0))
                 # 第 2~6 周点完周日扭蛋立即切下周一刷新商店，实操买店只能动用点击扭蛋前现钱 shop_bud_g = gold - price，
                 # 不能把尚未到账的 instant_gold(+300金) 提前花在本周商店（仅用于 extra_gold_after 边际金价与终态留金）
                 shop_bud_g = gold - g_item["price"]
@@ -14708,12 +15059,19 @@ def _solve_weekend_dp_routes(
         if next_week_trains > 0 or wl_mates > 0 or is_bliz_ch7_w6_dp:
             inv_w = plan_shop_investments(gold, extra_gold_after=wl_today_gold)
             w_w = inv_w["w_gain"]
-            pot_w = plan_shop_potions(ps, gold - inv_w["cost"], extra_w_gain=w_w, extra_gold_after=wl_today_gold)
+            pot_w = plan_shop_potions(
+                ps,
+                gold - inv_w["cost"],
+                extra_w_gain=w_w,
+                regen_ps_bonus=base_regen_ps_bonus,
+                extra_gold_after=wl_today_gold,
+            )
             left_g_w = gold - inv_w["cost"] - pot_w["cost"] + wl_today_gold
             stat_w = plan_final_shop_stats(gold - inv_w["cost"] - pot_w["cost"])
             left_g_w -= stat_w["cost"]
+            end_ps_w_sun = min(ps_cap, int(pot_w["final_ps"]) + base_regen_ps_bonus)
             ev_w = round(
-                inv_w["ev"] + wl_ev_direct + pot_w["ev"] + stat_w["ev"] + keep_gold_ev(left_g_w, end_ps=pot_w["final_ps"]),
+                inv_w["ev"] + wl_ev_direct + pot_w["ev"] + stat_w["ev"] + keep_gold_ev(left_g_w, end_ps=end_ps_w_sun),
                 1,
             )
             shop_pre_w = " + ".join(x for x in (inv_w["str"], pot_w["str"], stat_w["str"]) if x)
@@ -14744,16 +15102,18 @@ def _solve_weekend_dp_routes(
         if (next_week_trains > 0 or wh_mates > 0 or is_bliz_ch7_w6_dp) and ps >= (25 if is_bliz_ch7_w6_dp else 40):
             inv_wh = plan_shop_investments(gold, extra_gold_after=wh_today_gold)
             w_wh = inv_wh["w_gain"]
-            ps_after_wh = ps - 25
-            # 周日先买药(受 ps_cap 截断) ➔ 再重打工(-25体)，因第 2~6 周点完周日行动立即切下周一刷新商店
+            ps_after_wh = min(ps_cap, max(0, ps - 25) + active_regen_tonight) if active_regen_tonight > 0 else (ps - 25)
+            wh_post_delta_eff = min(0, -25 + active_regen_tonight) if active_regen_tonight > 0 else -25
+            # 周日先买药(受 ps_cap 截断) ➔ 再重打工(-25体，当晚若有 306/307/308/600007 持续回体自动抵扣)，因第 2~6 周点完周日行动立即切下周一刷新商店
             pot_wh = plan_shop_potions(
                 ps,
                 gold - inv_wh["cost"],
                 extra_w_gain=w_wh,
-                post_ps_delta=-25,
+                post_ps_delta=wh_post_delta_eff,
+                regen_ps_bonus=rem_regen_after_tonight,
                 extra_gold_after=wh_today_gold,
             )
-            fin_ps_wh = pot_wh["final_ps"]
+            fin_ps_wh = min(ps_cap, int(pot_wh["final_ps"]) + rem_regen_after_tonight) if rem_regen_after_tonight > 0 else pot_wh["final_ps"]
             wh_dir_ev_sun = _calc_wh_dir_ev(wh_mates, wh_urgent, extra_w_gain=w_wh, start_ps=ps)
             best_ev_wh = None
             best_compact_wh = ""
@@ -15362,7 +15722,19 @@ def _format_weekend_summary_and_badges(
         shop_parts.append("🌟" + "/".join(v_strs))
     shop_one_line = "🛒 商店货架: " + " | ".join(shop_parts)
 
-    hud_free_tip = ("🎁 商店有 0金【" + " / ".join(x["name"] for x in free_items) + "】先领") if free_items else ""
+    _exp_r_free_wk = infer_exp_round(state)
+    _is_blz_pre_refresh_wk = is_blizzard_chapter(state) and (
+        wk_day == 2 or _exp_r_free_wk in (14, 21, 28, 35, 42) or bool(ctx.get("is_final_single_weekend", False))
+    )
+    if free_items:
+        _free_names_wk = " / ".join(x["name"] for x in free_items)
+        hud_free_tip = (
+            f"⚠️刷店前必领 0金【{_free_names_wk}】"
+            if _is_blz_pre_refresh_wk
+            else f"🎁 商店有 0金【{_free_names_wk}】先领"
+        )
+    else:
+        hud_free_tip = ""
     hud_shop_tip = ""
     # 周末 hud_shop_tip 严格与 DP 产出的 recommended_shop_buys 同源：
     # 严禁绕过当回合行动花销（如 120 金笔记继承/扭蛋/街机）与周六留金决策，把被 DP 淘汰的商店商品强行捞回侧边胶囊或进店顶栏
@@ -16266,7 +16638,7 @@ def calc_shop_stat_item_ev(
 
     raw_tot = (eff_per_stat * 6 if mode == "all_6" else (eff_per_stat * 2 if mode in ("rec_2", "dual_observed") else eff_raw_per)) * max(1, cnt)
     real_disp = int(round(tot_real)) if abs(tot_real - round(tot_real)) < 0.05 else round(tot_real, 1)
-    ppa_sfx = f"·PPA+{ppa_pct}%" if ppa_pct > 0 else ""
+    ppa_sfx = f"·加成+{ppa_pct}%" if ppa_pct > 0 else ""
     if mode == "all_6":
         p_tot = eff_per_stat * max(1, cnt)
         tag = f"全属性+{p_tot}·实+{real_disp}{ppa_sfx}" if real_disp < raw_tot else f"全属性+{p_tot}·共+{raw_tot}{ppa_sfx}"
@@ -16333,6 +16705,12 @@ def eval_weekday_store_stat_buy_advice(
 
     is_refresh_day = exp_r in (9, 44)
     min_net_ev = 2.0 if is_refresh_day else 6.0
+    is_blz_defer_ppa_weekday = (
+        is_blizzard_chapter(state)
+        and (not is_refresh_day)
+        and exp_r < 45
+        and int((state.get("building_levels_by_mat") or {}).get(22, 0) or 0) < 9
+    )
     base_kg = calc_keep_gold_ev(gold, state, strategy=strategy)
 
     cands: list[dict] = []
@@ -16343,6 +16721,7 @@ def eval_weekday_store_stat_buy_advice(
         iid = int(it.get("id", 0) or 0)
         price = int(it.get("price", 0) or 0)
         is_shira_sp, is_shira_free = is_shirakami_special_store_item(iid, price, state)
+        uses_ppa_stat = False
         if is_shira_sp and not is_shira_free:
             # 白神 2★ 30 金超强力商品（~95 EV / 30 金，ROI > 3.1 EV/金）豁免常规属性书底仓拦截，只要买得起且净赚为正即必买
             if price <= 0 or price > gold:
@@ -16357,6 +16736,7 @@ def eval_weekday_store_stat_buy_advice(
             meta = _get_store_item_meta(iid, state)
             if not meta or meta.get("cat") != "stat":
                 continue
+            uses_ppa_stat = bool(meta.get("uses_store_ppa"))
             s_res = calc_shop_stat_item_ev(iid, state, strategy=strategy)
             gross_ev = float(s_res.get("ev", 0.0) or 0.0)
             if gross_ev <= 0.0:
@@ -16369,7 +16749,8 @@ def eval_weekday_store_stat_buy_advice(
 
         gold_opp = round(base_kg - calc_keep_gold_ev(max(0, gold - price), state, strategy=strategy), 2)
         net_ev = round(gross_ev - gold_opp, 1)
-        if cat != "special" and net_ev < min_net_ev:
+        eff_min_net = max(min_net_ev, 16.0) if (is_blz_defer_ppa_weekday and uses_ppa_stat) else min_net_ev
+        if cat != "special" and net_ev < eff_min_net:
             continue
         if cat == "special" and net_ev <= 0.0:
             continue
@@ -16720,11 +17101,45 @@ def format_weekday_shop_tip(state: dict, best_ev: float = None, strategy: dict =
         has_shira_free_tip = any(
             is_shirakami_special_store_item(it["id"], it["price"], state)[1] for it in store_items
         )
-        free_cnt = sum(1 for it in store_items if is_recommended_free_store_item(it, state))
-        if has_shira_free_tip:
-            tips.append("🎁商店有【白神0金强力商品】必领")
-        elif free_cnt > 0:
-            tips.append("🎁商店有0金免费道具未领")
+        rec_free_items_t = [
+            it for it in store_items
+            if is_recommended_free_store_item(it, state) and not is_blizzard_deferred_free_gift(it, state)
+        ]
+        if is_blizzard_chapter(state) and (has_shira_free_tip or rec_free_items_t):
+            is_pre_rf_t = (exp_r in (9, 44)) or (int(state.get("chapter_cfg_id", 7) or 7) == 7 and exp_r >= 43)
+            if is_pre_rf_t:
+                free_nms_t: list[str] = []
+                for it_f in rec_free_items_t:
+                    iid_f = int(it_f.get("id", 0) or 0)
+                    if is_shirakami_special_store_item(iid_f, int(it_f.get("price", 0) or 0), state)[1]:
+                        free_nms_t.append("白神0金特供")
+                    else:
+                        mf = _get_store_item_meta(iid_f, state)
+                        free_nms_t.append(str((mf or {}).get("name") or f"道具#{iid_f}"))
+                if free_nms_t:
+                    tips.append(f"⚠️刷店前必领 0金【{' / '.join(free_nms_t)}】")
+            elif has_shira_free_tip:
+                tips.append("🎁商店有【白神0金强力商品】必领")
+            else:
+                ppa_gift_nms_t: list[str] = []
+                non_ppa_free_t = False
+                for it_f in rec_free_items_t:
+                    iid_f = int(it_f.get("id", 0) or 0)
+                    mf = _get_store_item_meta(iid_f, state) or {}
+                    if mf.get("is_free_gift") and mf.get("uses_store_ppa"):
+                        ppa_gift_nms_t.append(str(mf.get("name") or f"赠礼#{iid_f}"))
+                    else:
+                        non_ppa_free_t = True
+                if non_ppa_free_t:
+                    tips.append("🎁商店有0金免费道具未领")
+                elif ppa_gift_nms_t:
+                    tips.append(f"🎁商店有0金【{' / '.join(ppa_gift_nms_t)}】先领")
+        else:
+            free_cnt = len(rec_free_items_t)
+            if has_shira_free_tip:
+                tips.append("🎁商店有【白神0金强力商品】必领")
+            elif free_cnt > 0:
+                tips.append("🎁商店有0金免费道具未领")
 
         # 2. 望月/克拉丽丝精力被动门槛买药优先提醒 + 常规低体药水提醒（走统一真值 _eval_weekday_stamina_potion_advice）
         gold_reserve, reserve_reason = get_weekday_gold_reserve(state, strategy=strategy)
@@ -16941,11 +17356,45 @@ def format_weekday_hud_tips(
         has_shira_free_h = any(
             is_shirakami_special_store_item(it["id"], it["price"], state)[1] for it in store_items
         )
-        free_cnt = sum(1 for it in store_items if is_recommended_free_store_item(it, state))
-        if has_shira_free_h:
-            shop_alerts.append("🎁 领【白神0金强力商品】")
-        elif free_cnt > 0:
-            shop_alerts.append("🎁 商店有 0金免费道具")
+        rec_free_items_h = [
+            it for it in store_items
+            if is_recommended_free_store_item(it, state) and not is_blizzard_deferred_free_gift(it, state)
+        ]
+        if is_blizzard_chapter(state) and (has_shira_free_h or rec_free_items_h):
+            is_pre_rf_h = (exp_r in (9, 44)) or (int(state.get("chapter_cfg_id", 7) or 7) == 7 and exp_r >= 43)
+            if is_pre_rf_h:
+                free_nms_h: list[str] = []
+                for it_f in rec_free_items_h:
+                    iid_f = int(it_f.get("id", 0) or 0)
+                    if is_shirakami_special_store_item(iid_f, int(it_f.get("price", 0) or 0), state)[1]:
+                        free_nms_h.append("白神0金特供")
+                    else:
+                        mf = _get_store_item_meta(iid_f, state)
+                        free_nms_h.append(str((mf or {}).get("name") or f"道具#{iid_f}"))
+                if free_nms_h:
+                    shop_alerts.append(f"⚠️刷店前必领 0金【{' / '.join(free_nms_h)}】")
+            elif has_shira_free_h:
+                shop_alerts.append("🎁 领【白神0金强力商品】")
+            else:
+                ppa_gift_nms_h: list[str] = []
+                non_ppa_free_h = False
+                for it_f in rec_free_items_h:
+                    iid_f = int(it_f.get("id", 0) or 0)
+                    mf = _get_store_item_meta(iid_f, state) or {}
+                    if mf.get("is_free_gift") and mf.get("uses_store_ppa"):
+                        ppa_gift_nms_h.append(str(mf.get("name") or f"赠礼#{iid_f}"))
+                    else:
+                        non_ppa_free_h = True
+                if non_ppa_free_h:
+                    shop_alerts.append("🎁 商店有 0金免费道具")
+                elif ppa_gift_nms_h:
+                    shop_alerts.append(f"🎁 0金领【{' / '.join(ppa_gift_nms_h)}】")
+        else:
+            free_cnt = len(rec_free_items_h)
+            if has_shira_free_h:
+                shop_alerts.append("🎁 领【白神0金强力商品】")
+            elif free_cnt > 0:
+                shop_alerts.append("🎁 商店有 0金免费道具")
 
         gold_reserve, reserve_reason = get_weekday_gold_reserve(state, strategy=strategy)
         pot_reserve, _ = calc_weekday_shop_potion_reserve(state, scored_cmds=scored_cmds)
@@ -17075,14 +17524,49 @@ def extract_weekday_shop_badge(
         return ""
 
     alerts: list[str] = []
-    if any(is_shirakami_special_store_item(it["id"], it["price"], state)[1] for it in store_items):
-        alerts.append("🎁 0金领白神特供")
-    elif any(is_recommended_free_store_item(it, state) for it in store_items):
-        alerts.append("🎁 0金免费领")
-
     sched_ctx = get_upcoming_schedule_context(state, strategy=strategy)
     wk_next_heal = sched_ctx.get("weekday_next_turn_heal", 0)
     exp_r = sched_ctx.get("exp_round", state.get("exp_round", 1))
+    has_shira_free_b = any(
+        is_shirakami_special_store_item(it["id"], it["price"], state)[1] for it in store_items
+    )
+    rec_free_items_b = [
+        it for it in store_items
+        if is_recommended_free_store_item(it, state) and not is_blizzard_deferred_free_gift(it, state)
+    ]
+    if is_blizzard_chapter(state) and (has_shira_free_b or rec_free_items_b):
+        is_pre_rf_b = (exp_r in (9, 44)) or (int(state.get("chapter_cfg_id", 7) or 7) == 7 and exp_r >= 43)
+        if is_pre_rf_b:
+            free_nms_b: list[str] = []
+            for it_f in rec_free_items_b:
+                iid_f = int(it_f.get("id", 0) or 0)
+                if is_shirakami_special_store_item(iid_f, int(it_f.get("price", 0) or 0), state)[1]:
+                    free_nms_b.append("白神特供")
+                else:
+                    mf = _get_store_item_meta(iid_f, state)
+                    free_nms_b.append(str((mf or {}).get("name") or f"道具#{iid_f}"))
+            if free_nms_b:
+                alerts.append(f"⚠️刷店前必领 0金【{'/'.join(free_nms_b)}】")
+        elif has_shira_free_b:
+            alerts.append("🎁 0金领白神特供")
+        else:
+            ppa_gift_nms_b: list[str] = []
+            non_ppa_free_b = False
+            for it_f in rec_free_items_b:
+                iid_f = int(it_f.get("id", 0) or 0)
+                mf = _get_store_item_meta(iid_f, state) or {}
+                if mf.get("is_free_gift") and mf.get("uses_store_ppa"):
+                    ppa_gift_nms_b.append(str(mf.get("name") or f"赠礼#{iid_f}"))
+                else:
+                    non_ppa_free_b = True
+            if non_ppa_free_b:
+                alerts.append("🎁 0金免费领")
+            elif ppa_gift_nms_b:
+                alerts.append(f"🎁 0金领【{'/'.join(ppa_gift_nms_b)}】")
+    elif has_shira_free_b:
+        alerts.append("🎁 0金领白神特供")
+    elif rec_free_items_b:
+        alerts.append("🎁 0金免费领")
     day_idx = (exp_r - 1) % 7 if exp_r > 0 else 1
     ps = state.get("ps", 130)
     ps_cap = get_ps_max(state)

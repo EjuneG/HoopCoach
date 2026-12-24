@@ -1179,6 +1179,72 @@ class TestIssue24To26GachaWakaNogamiAndShiragami(unittest.TestCase):
         self.assertGreater(by_b[1109]["net_ev"], by_b[11]["net_ev"] + 15.0)
         self.assertGreater(by_b[1109]["net_ev"], by_b[98]["net_ev"] + 15.0)
 
+    def test_waka_group_refresh_count_and_ch6_w5_hold_for_w6(self) -> None:
+        """致谢玩家伍樱：group_refresh_count=0 禁刷、无字段 W2/W3/W5 精确库存模拟、ch6 W5 留刷进 W6（ch5 零漂移）。"""
+        st = sm.make_initial_state()
+        st["chapter_cfg_id"] = 6
+        st["season_id"] = 2
+        st["main_char_id"] = 1045
+        st["teammate_char_ids"] = [1021, 1029, 1037, 1036]
+        st["char_talents"] = {
+            1036: {103601: 7, 10361: 1, 10362: 1},
+            1029: {102901: 7, 10291: 1, 10292: 1},
+            1021: {102101: 7, 10212: 1},
+            1037: {103701: 7, 10371: 1, 10372: 1},
+        }
+        st["round_type"] = 2
+        st["weekend_day"] = 2
+        st["ps"] = 120
+        st["ps_max"] = 130
+        st["gold"] = 450
+        st["gasha_ppa"] = {1: 40, 2: 40, 3: 40, 4: 40}
+        st["gashapon_list"] = [
+            {"idx": 1, "cfg_id": 30004, "price": 50, "mates": 0},
+            {"idx": 2, "cfg_id": 30005, "price": 50, "mates": 0},
+            {"idx": 3, "cfg_id": 30006, "price": 50, "mates": 0},
+        ]
+
+        # 1) 服务端权威 group_refresh_count=0（R20/R21/R28）-> 必须返回 None 严禁催刷
+        for er in (20, 21, 28):
+            st_zero = copy.deepcopy(st)
+            st_zero["exp_round"] = er
+            st_zero["gasha_group_refresh_cnt"] = 0
+            wk = ev.evaluate_weekend_and_shop(st_zero, self.gacha_strat)
+            self.assertIsNone(wk.get("waka_refresh_advice"), f"R{er} group_refresh_count=0 不得催刷")
+
+        # 2) 无 group_refresh_count（旧日志/单测桩）：W2/W3 用完后，R20/R21/R28 库存为 0 均返回 None，W5 补发后才可用
+        for er in (20, 21, 28):
+            st_sim = copy.deepcopy(st)
+            st_sim["exp_round"] = er
+            st_sim["gasha_group_refresh_cnt"] = None
+            st_sim["waka_refresh_used_weeks"] = {2, 3}
+            wk = ev.evaluate_weekend_and_shop(st_sim, self.gacha_strat)
+            self.assertIsNone(wk.get("waka_refresh_advice"), f"R{er} W2/W3已用完库存归零不得催刷")
+
+        # 3) 雪原 ch6 W5 (R35) 抬高门槛（85/95 EV），引导留至 W6 爆发；老 ch5 W5 维持原阈值 12/22 零漂移
+        st_w5_ch6 = copy.deepcopy(st)
+        st_w5_ch6["exp_round"] = 35
+        st_w5_ch6["gasha_group_refresh_cnt"] = 1
+        wk_w5_ch6 = ev.evaluate_weekend_and_shop(st_w5_ch6, self.gacha_strat)
+        adv_w5_ch6 = wk_w5_ch6.get("waka_refresh_advice")
+        self.assertIsNotNone(adv_w5_ch6)
+        self.assertEqual(adv_w5_ch6["threshold"], 85.0)
+        self.assertFalse(adv_w5_ch6["recommend"])
+        self.assertIn("W6", adv_w5_ch6["urgency"])
+
+        st_w5_ch5 = copy.deepcopy(st_w5_ch6)
+        st_w5_ch5["chapter_cfg_id"] = 5
+        st_w5_ch5["season_id"] = 1
+        st_w5_ch5["gashapon_list"] = [
+            {"idx": 1, "cfg_id": 4, "price": 50, "mates": 0},
+            {"idx": 2, "cfg_id": 5, "price": 50, "mates": 0},
+            {"idx": 3, "cfg_id": 6, "price": 50, "mates": 0},
+        ]
+        wk_w5_ch5 = ev.evaluate_weekend_and_shop(st_w5_ch5, self.gacha_strat)
+        adv_w5_ch5 = wk_w5_ch5.get("waka_refresh_advice")
+        self.assertIsNotNone(adv_w5_ch5)
+        self.assertEqual(adv_w5_ch5["threshold"], 12.0)
+
 
 if __name__ == "__main__":
     unittest.main()

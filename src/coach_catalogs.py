@@ -1832,7 +1832,7 @@ BLIZZARD_BUILDING_ID_META: dict[int, dict] = {
 # 每升 1 级所需材料（key 为目标等级，即 cur_level -> cur_level + 1）
 BLIZZARD_BUILDING_UPGRADE_COSTS: dict[int, dict[int, int]] = {
     7: {1: 10, 2: 15, 3: 20, 4: 25, 5: 30, 6: 35, 7: 40},
-    6: {1: 10, 2: 15, 3: 20, 4: 25, 5: 30, 6: 38, 7: 48, 8: 58, 9: 70},
+    6: {1: 10, 2: 15, 3: 20, 4: 25, 5: 30, 6: 38, 7: 48, 8: 58, 9: 70, 10: 85},
 }
 
 # 已实锤建筑升级直接奖励（含 3★ 薪火之灯 ×1.2；属性在 >=1200 严格折半，Lv8 双上限 +80 不折半）
@@ -2673,30 +2673,91 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "verified_from_log": True,
         "desc": "🎁买满5件赠送0元随机1属性+20（原价0不触发补货，吃商店PPA[2]；实测+22/+11[折半]）",
     },
+    31223: {
+        "name": "买10赠礼(随机+35)",
+        "cat": "stat",
+        "orig_price": 0,
+        "mode": "rand_1",
+        "stat": 0,
+        "gain": 35,
+        "is_free_gift": True,
+        "uses_store_ppa": True,
+        "ppa_bucket": 2,
+        "tier": "T0",
+        "verified_from_log": True,
+        "desc": "🎁买满10件赠送0元随机1属性+35（原价0不触发补货，吃商店PPA[2]；玩家伍樱实机日志R44实锤 sPPA=20% 过1200得+21）",
+    },
 }
 
-# 雪原扭蛋 30xxx 已实锤编号映射（100% 实机截图 + 6 次实买日志 + 两份全量原价交叉验真；未实锤 ID 严禁猜映！）
+# 雪原扭蛋 30xxx 已实锤编号映射（100% 实机截图 + 实买日志 + 全量原价交叉验真；未实锤 ID 严禁猜映！）
 # - 30001..30027 -> 1..27（全属性/六维蓝+30/紫+48/金+72/精力恢复/器材熟练度；实拍 30005/30010/30021，实买 30003/30018/30021）
 # - 30028..30045 -> 40..57（六维升级包 蓝Lv+1/+20、紫Lv+2/+30、金Lv+3/+40；实买 30044 触发 focus_levels 升级+运控+40×PPA）
+# - 30048 -> 60（90 金每周补助；致谢玩家伍樱实机日志实锤 30048->30118 挂 state_id=502 每周 +140 金）
 # - 30051 -> 76（球员位置：随机获得1个新的位置，队友属性大幅提升，主控0属性；2026-12-24 19:47 实机截图 12_24___18_36_12___log.txt:L711926 实锤）
 # - 30052 -> 82（笔记继承 T0 真神彩蛋；FRIEND L175749 实买触发十余连 initactor 六维暴涨 +119..+218）
 # - 30065..30070 -> 113..118（六维+100 彩蛋；FRIEND L631849 实买 30070 精准得意识 100×1.45+8=+153）
-BLIZZARD_NOTE_EGG_CFG_IDS: frozenset[int] = frozenset({30052})
+BLIZZARD_NOTE_EGG_CFG_IDS: frozenset[int] = frozenset({30052, 30120, 30202})
 BLIZZARD_GASHAPON_ID_MAP: dict[int, int] = {
     **{30000 + i: i for i in range(1, 28)},
     **{30028 + i: 40 + i for i in range(18)},
+    30048: 60,
     30051: 76,
     30052: 82,
     **{30065 + i: 113 + i for i in range(6)},
 }
 
 
-def resolve_blizzard_gashapon_base_id(cid: int) -> Optional[int]:
-    """将雪原实锤 30xxx 扭蛋 cfg_id 映射回基础 GASHAPON_CFG_NOTES ID；未实锤 30xxx 返回 None 走安全中性兜底。"""
+def resolve_blizzard_gashapon_base_and_tier(
+    cid: int,
+    trans_id_list=None,
+) -> tuple[Optional[int], int]:
+    """将雪原实锤 30xxx 扭蛋（含增强/超增强）反解为 `(base_cfg_id, upgrade_tier)`；未实锤 ID 返回 `(None, 0)`。
+
+    解码优先级（28/28 条实机日志升阶路径零反例实锤，致谢玩家伍樱）：
+    1. 优先读服务端下发的 `trans_id_list = [原始ID, 增强ID[, 超增强ID]]`；
+    2. 次查静态基表 `BLIZZARD_GASHAPON_ID_MAP`（原始 0 阶）；
+    3. 再按双段实锤线性偏移反解增强/超增强：
+       - 段 1 (`30001..30048`): 增强 `+70` (`30071..30118`) / 超增强 `+153` (`30154..30201`)；
+       - 段 2 (`30052..30070`): 增强 `+68` (`30120..30138`) / 超增强 `+150` (`30202..30220`)。
+    """
+    if trans_id_list and isinstance(trans_id_list, (list, tuple)) and len(trans_id_list) >= 2:
+        try:
+            orig0 = int(trans_id_list[0] or 0)
+        except (TypeError, ValueError):
+            orig0 = 0
+        base0 = BLIZZARD_GASHAPON_ID_MAP.get(orig0)
+        if base0 is not None:
+            return base0, min(2, len(trans_id_list) - 1)
+        return None, 0
     try:
-        return BLIZZARD_GASHAPON_ID_MAP.get(int(cid or 0))
+        cid_i = int(cid or 0)
     except (TypeError, ValueError):
-        return None
+        return None, 0
+    base = BLIZZARD_GASHAPON_ID_MAP.get(cid_i)
+    if base is not None:
+        return base, 0
+    if 30071 <= cid_i <= 30118:
+        b = BLIZZARD_GASHAPON_ID_MAP.get(cid_i - 70)
+        if b is not None:
+            return b, 1
+    elif 30154 <= cid_i <= 30201:
+        b = BLIZZARD_GASHAPON_ID_MAP.get(cid_i - 153)
+        if b is not None:
+            return b, 2
+    elif 30120 <= cid_i <= 30138:
+        b = BLIZZARD_GASHAPON_ID_MAP.get(cid_i - 68)
+        if b is not None:
+            return b, 1
+    elif 30202 <= cid_i <= 30220:
+        b = BLIZZARD_GASHAPON_ID_MAP.get(cid_i - 150)
+        if b is not None:
+            return b, 2
+    return None, 0
+
+
+def resolve_blizzard_gashapon_base_id(cid: int) -> Optional[int]:
+    """将雪原实锤 30xxx 扭蛋 cfg_id（含增强/超增强）映射回基础 GASHAPON_CFG_NOTES ID；未实锤 30xxx 返回 None 走安全中性兜底。"""
+    return resolve_blizzard_gashapon_base_and_tier(cid)[0]
 
 
 # 雪原周末新建筑与选项（实机地名：9=湖边步道, 10=渔港食堂, 11=林中小屋, 12=商业街；底薪优先读实时 work_data！）

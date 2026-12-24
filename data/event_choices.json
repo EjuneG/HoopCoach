@@ -239,7 +239,7 @@
     "name": "佐久间加练事件",
     "branches": {
       "1": {
-        "count": 10,
+        "count": 11,
         "effect_id": 392,
         "ps": 10,
         "coins": 0,
@@ -439,7 +439,7 @@
         "label": "选项1(陪同加练·💪属性+5~10+队友成长)"
       },
       "2": {
-        "count": 17,
+        "count": 18,
         "effect_id": 392,
         "ps": 10,
         "coins": 0,
@@ -2421,7 +2421,7 @@
     "name": "薪火之灯-50熟练度",
     "branches": {
       "2": {
-        "count": 3,
+        "count": 4,
         "effect_id": 6110004,
         "ps": 40,
         "coins": 0,
@@ -2429,7 +2429,7 @@
         "max_props": {}
       },
       "3": {
-        "count": 2,
+        "count": 3,
         "effect_id": 6110006,
         "ps": 0,
         "coins": 40,
@@ -2451,7 +2451,7 @@
         "random_max_prop": 100
       },
       "2": {
-        "count": 3,
+        "count": 5,
         "effect_id": 6110010,
         "ps": 68,
         "coins": 0,
@@ -2472,7 +2472,7 @@
     "name": "薪火之灯-100熟练度",
     "branches": {
       "2": {
-        "count": 5,
+        "count": 7,
         "effect_id": 6110016,
         "ps": 70,
         "coins": 0,
@@ -2506,7 +2506,7 @@
     "name": "雪原的历练",
     "branches": {
       "2": {
-        "count": 1,
+        "count": 2,
         "effect_id": null,
         "ps": 0,
         "coins": 0,
@@ -2524,6 +2524,52 @@
         "ps": 0,
         "coins": 0,
         "props": {},
+        "max_props": {}
+      }
+    }
+  },
+  "31003028": {
+    "name": "神谕之牌·一",
+    "branches": {
+      "1": {
+        "count": 2,
+        "effect_id": 1,
+        "ps": 0,
+        "coins": 0,
+        "props": {
+          "103": 40
+        },
+        "max_props": {}
+      }
+    }
+  },
+  "31003029": {
+    "name": "神谕之牌·二",
+    "branches": {
+      "1": {
+        "count": 2,
+        "effect_id": 1,
+        "ps": 0,
+        "coins": 0,
+        "props": {
+          "103": 20
+        },
+        "max_props": {}
+      }
+    }
+  },
+  "31003030": {
+    "name": "神谕之牌·三",
+    "branches": {
+      "1": {
+        "count": 2,
+        "effect_id": 1,
+        "ps": 0,
+        "coins": 0,
+        "props": {
+          "102": 15,
+          "103": 15
+        },
         "max_props": {}
       }
     }

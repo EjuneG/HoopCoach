@@ -51,9 +51,10 @@ DEFAULT_Q_AVATAR_CHAR_ID = 1001  # 默认降级角色：澪奈
 # ── 新赛季「雪原越冬合训 (blizzard)」常量与视图集合（与 edu_state_machine / coach_catalogs 对齐，零反向 import） ──
 BLIZZARD_CHAPTER_IDS: frozenset[int] = frozenset((6, 7))  # 7=普通(43R), 6=大师(49R)
 BLIZZARD_STORE_FREE_GIFT_ID: int = 31222
+BLIZZARD_STORE_FREE_GIFT_IDS: frozenset[int] = frozenset((31222, 31223))
 BLIZZARD_STORE_FREE_GIFT_THRESHOLD: int = 5
 BLIZZARD_LAMP_CFG_ID: int = 11010
-BLIZZARD_NOTE_EGG_CFG_IDS: frozenset[int] = frozenset((30052,))
+BLIZZARD_NOTE_EGG_CFG_IDS: frozenset[int] = frozenset((30052, 30120, 30202))
 BLIZZARD_WITCH_BURST_STATE_ID: int = 9903300
 BLIZZARD_ONSEN_BUFF_STATE_ID: int = 9903412
 BLIZZARD_BLIZZARD_ROUNDS: tuple[int, ...] = (8, 21, 36)
@@ -186,6 +187,7 @@ BLIZZARD_STORE_ITEM_FALLBACK: dict[int, dict] = {
     31200: {"name": "牧场牛奶", "cat": "stamina", "orig_price": 70, "ps": 60, "stat_delta": 30},
     31202: {"name": "招牌三明治", "cat": "stat", "orig_price": 150},
     31222: {"name": "买5赠礼(随机+20)", "cat": "stat", "orig_price": 0, "is_free_gift": True},
+    31223: {"name": "买10赠礼(随机+35)", "cat": "stat", "orig_price": 0, "is_free_gift": True},
 }
 # 由内联回退表派生原价兜底（仅在 item["orig_price"] 为 None 且 catalog 未提供 orig_price 时查询）
 BLIZZARD_DEFAULT_ORIG_PRICES: dict[int, int] = {
@@ -278,10 +280,17 @@ def _is_final_match_round(state: Optional[dict]) -> bool:
 
 
 def _is_legacy_shira_item_id(iid: int, state: Optional[dict] = None) -> bool:
-    """仅老剧本 ch5 将商店 30001..30099 视为白神商品；雪原下 30xxx 为扭蛋/新池 ID，严禁套用白神名。"""
-    if is_blizzard_chapter(state):
+    """判定商店 30001..30099 是否属于白神专属商品：老剧本 ch5 放行；雪原仅当阵容实含 1045 白神时放行，不含时严禁误报。"""
+    iid_i = int(iid or 0)
+    if not (30001 <= iid_i <= 30099):
         return False
-    return 30001 <= int(iid or 0) <= 30099
+    if is_blizzard_chapter(state):
+        if not isinstance(state, dict):
+            return False
+        main_id = int(state.get("main_char_id") or 0)
+        tm_ids = state.get("teammate_char_ids") or []
+        return (main_id == 1045) or any(int(c or 0) == 1045 for c in tm_ids)
+    return True
 
 
 def _get_effective_store_catalog(catalog: Optional[dict], state: Optional[dict]) -> dict:
@@ -428,6 +437,7 @@ def build_blizzard_shop_status_summary(
     zero_price_restockable_cnt = 0
     restockable_ids: list[int] = []
     frozen_cnt = 0
+    deferred_gift_names: list[str] = []
     for it in (st.get("store_items") or []):
         if not isinstance(it, dict):
             continue
@@ -442,6 +452,10 @@ def build_blizzard_shop_status_summary(
         if bool(it.get("frozen", False)):
             frozen_cnt += 1
             continue
+        if _is_blizzard_deferred_free_gift_for_hud(it, st, catalog):
+            nm_dg = _resolve_store_item_label(iid, iprice, catalog or {}, st)
+            if nm_dg not in deferred_gift_names:
+                deferred_gift_names.append(nm_dg)
         if can_trigger_arashiyama_restock(it, catalog=catalog):
             restockable_cnt += 1
             restockable_ids.append(iid)
@@ -460,10 +474,16 @@ def build_blizzard_shop_status_summary(
         r_parts.append("当前无原价可补项")
     restock_text = " · ".join(r_parts)
 
+    has_deferred_gift = bool(deferred_gift_names)
+    if has_deferred_gift:
+        gift_text = "0金礼可留周末领(等餐车建筑加成)"
+
     return {
         "buy_cnt": buy_cnt,
         "buy_threshold": thr,
         "gift_ready": gift_ready,
+        "has_deferred_gift": has_deferred_gift,
+        "deferred_gift_names": deferred_gift_names,
         "gift_text": gift_text,
         "gift_short": gift_short,
         "has_arashiyama": has_arashiyama,
@@ -486,27 +506,15 @@ def _build_blizzard_store_status_specs(
     ry: float = 0.118,
     step_ry: float = 0.044,
 ) -> tuple[list[dict], dict]:
-    """构建雪原商店右上角轻量平静状态胶囊（买 5 赠礼进度；岚山补货按需附加；不展示遮挡关闭 X 的冰封胶囊）。"""
+    """构建雪原商店右上角轻量平静状态胶囊（仅按需展示岚山补货；常客回馈计数游戏内已有老板娘提示且存在后续档位，HUD 不重复展示；不展示遮挡关闭 X 的冰封胶囊）。"""
     summary = build_blizzard_shop_status_summary(state, catalog=catalog)
-    specs: list[dict] = [
-        {
-            "left": "买5赠礼",
-            "right": summary["gift_text"],
-            "rx": rx,
-            "ry": ry,
-            "anchor": "right",
-            "style": "shop" if summary["gift_ready"] else "dup",
-            "tail": False,
-            "font_scale": 0.90,
-        },
-    ]
-    next_ry = round(ry + step_ry, 4)
+    specs: list[dict] = []
     if summary["show_restock"]:
         specs.append({
             "left": "岚山补货",
             "right": summary["restock_text"],
             "rx": rx,
-            "ry": next_ry,
+            "ry": ry,
             "anchor": "right",
             "style": "shop" if summary["restock_total"] > 0 else "dup",
             "tail": False,
@@ -1256,7 +1264,7 @@ def build_weekday_trough_line(
             (
                 t
                 for t in clean_tips
-                if any(k in t for k in ("商店", "0金免费", "低体可买", "先买", "顺手买", "必买", "推荐", "急救"))
+                if any(k in t for k in ("商店", "0金", "0金免费", "刷店前", "必领", "低体可买", "先买", "顺手买", "必买", "推荐", "急救"))
             ),
             "",
         )
@@ -1653,7 +1661,8 @@ def _build_weekend_stacked_side_specs(
             free_t = strip_markup_to_clean_text(wk.get("hud_free_tip") or "")
             if free_t:
                 m_free = re.search(r"【([^】]+)】", free_t)
-                free_items.append(f"0金领{m_free.group(1)}" if m_free else "0金免费领")
+                pfx_f = "⚠️刷店前领" if "刷店前" in free_t else "0金领"
+                free_items.append(f"{pfx_f}{m_free.group(1)}" if m_free else ("⚠️刷店前必领0金" if "刷店前" in free_t else "0金免费领"))
             shop_t = strip_markup_to_clean_text(wk.get("hud_shop_tip") or "")
             if shop_t:
                 cleaned = re.sub(r"^商店好货[：:]\s*", "", shop_t).strip()
@@ -1741,7 +1750,8 @@ def _extract_weekend_shop_badge_text(wk: Optional[dict]) -> str:
     free_t = strip_markup_to_clean_text(wk.get("hud_free_tip") or "")
     if free_t:
         m_free = re.search(r"【([^】]+)】", free_t)
-        parts.append(f"0金领{m_free.group(1)[:10]}" if m_free else "0金免费领")
+        pfx_fw = "⚠️刷店前领" if "刷店前" in free_t else "0金领"
+        parts.append(f"{pfx_fw}{m_free.group(1)[:10]}" if m_free else ("⚠️刷店前必领0金" if "刷店前" in free_t else "0金免费领"))
 
     shop_t = strip_markup_to_clean_text(wk.get("hud_shop_tip") or "")
     if shop_t:
@@ -2996,6 +3006,38 @@ def _build_badges_skill_choice(ctx: dict) -> tuple[list[dict], str]:
     return specs, trough_line
 
 
+def _is_blizzard_deferred_free_gift_for_hud(it: dict, state: dict, catalog: Optional[dict] = None) -> bool:
+    """判定雪原 0 金买满赠礼（31222/31223）是否处于平日非刷店前夜且餐车未满的「留周末吃建筑加成」窗口。"""
+    cb = get_registered_hud_callback("is_blizzard_deferred_free_gift_fn")
+    if callable(cb):
+        try:
+            return bool(cb(it, state))
+        except Exception:
+            pass
+    if not isinstance(it, dict) or not is_blizzard_chapter(state):
+        return False
+    if int(it.get("num", 0) or 0) <= 0 or bool(it.get("frozen", False)):
+        return False
+    if int(it.get("price", 0) or 0) != 0:
+        return False
+    iid = int(it.get("id", 0) or 0)
+    meta = (catalog or {}).get(iid) or BLIZZARD_STORE_ITEM_FALLBACK.get(iid) or {}
+    if iid not in BLIZZARD_STORE_FREE_GIFT_IDS and not meta.get("is_free_gift"):
+        return False
+    if int(state.get("round_type", 1) or 1) == 2:
+        return False
+    exp_r = int(state.get("exp_round", 0) or 0)
+    cid = int(state.get("chapter_cfg_id", 7) or 7)
+    if exp_r in (9, 44):
+        return False
+    if (cid == 7 and exp_r >= 43) or (cid == 6 and exp_r >= 48):
+        return False
+    if 0 < exp_r <= 42 and (exp_r - 1) % 7 == 6:
+        return False
+    diner_lv = int((state.get("building_levels_by_mat") or {}).get(22, 0) or 0)
+    return diner_lv < 9
+
+
 def _is_recommended_free_item_for_hud(it: dict, state: dict, catalog: dict) -> bool:
     """判定 0 金商店条目在角标/比赛日/决赛清仓下是否值得作为免费福利推荐（优先复用引擎单源真值，独立单测保留安全兜底）。"""
     cb = get_registered_hud_callback("is_recommended_free_store_item_fn")
@@ -3008,7 +3050,7 @@ def _is_recommended_free_item_for_hud(it: dict, state: dict, catalog: dict) -> b
         return False
     iid = int(it.get("id", 0) or 0)
     iprice = int(it.get("price", 0) or 0)
-    if iid in (1151, 1152, 31056, 31057, BLIZZARD_STORE_FREE_GIFT_ID) or (
+    if iid in (1151, 1152, 31056, 31057) or iid in BLIZZARD_STORE_FREE_GIFT_IDS or (
         _is_legacy_shira_item_id(iid, state) and iprice == 0
     ):
         return True
@@ -3095,7 +3137,7 @@ def _build_badges_match_ready(ctx: dict) -> tuple[list[dict], str]:
         if inum <= 0 or bool(it.get("frozen", False)):
             continue
         if iprice == 0:
-            if _is_recommended_free_item_for_hud(it, state, catalog):
+            if _is_recommended_free_item_for_hud(it, state, catalog) and not _is_blizzard_deferred_free_gift_for_hud(it, state, catalog):
                 free_items.append(_resolve_store_item_label(iid, iprice, catalog, state))
         elif is_final_match and iprice <= gold_now:
             meta_i = catalog.get(iid, {})
@@ -3166,6 +3208,7 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
     is_blz = is_blizzard_chapter(state)
     blz_specs: list[dict] = []
     blz_suffix = ""
+    blz_summary: dict = {}
     if is_blz:
         tr_shop_a = (ctx["anc"].get("train_screen") or {}).get("shop_badge", {"rx": 0.972, "ry": 0.118})
         blz_specs, blz_summary = _build_blizzard_store_status_specs(
@@ -3175,7 +3218,7 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
             ry=float(tr_shop_a.get("ry", 0.118)),
             step_ry=0.044,
         )
-        blz_bits = [blz_summary["gift_short"]]
+        blz_bits: list[str] = []
         if blz_summary["show_restock"]:
             if blz_summary["restock_total"] > 0:
                 blz_bits.append(f"已补{blz_summary['restock_total']}次")
@@ -3185,7 +3228,7 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
                     if blz_summary["zero_price_restockable_cnt"] > 0
                     else f"可补{blz_summary['restockable_cnt']}件"
                 )
-        blz_suffix = f"｜{' · '.join(blz_bits)}"
+        blz_suffix = f"｜{' · '.join(blz_bits)}" if blz_bits else ""
 
     def _ret(line: str) -> tuple[list[dict], str]:
         return (blz_specs, f"{line}{blz_suffix}") if is_blz else ([], line)
@@ -3223,7 +3266,8 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
         fallback_parts = []
         if free_t:
             m_free = re.search(r"【([^】]+)】", free_t)
-            fallback_parts.append(f"0金领{m_free.group(1)}" if m_free else "0金免费领")
+            pfx_fs = "⚠️刷店前领" if "刷店前" in free_t else "0金领"
+            fallback_parts.append(f"{pfx_fs}{m_free.group(1)}" if m_free else ("⚠️刷店前必领0金" if "刷店前" in free_t else "0金免费领"))
         if shop_t:
             cleaned_tip = re.sub(r"^商店好货[：:]\s*", "", shop_t).strip()
             if cleaned_tip:
@@ -3238,7 +3282,13 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
             iid_m = int(it.get("id", 0) or 0)
             inum_m = int(it.get("num", 0) or 0)
             iprice_m = int(it.get("price", 0) or 0)
-            if inum_m > 0 and not bool(it.get("frozen", False)) and iprice_m == 0 and _is_recommended_free_item_for_hud(it, state, catalog):
+            if (
+                inum_m > 0
+                and not bool(it.get("frozen", False))
+                and iprice_m == 0
+                and _is_recommended_free_item_for_hud(it, state, catalog)
+                and not _is_blizzard_deferred_free_gift_for_hud(it, state, catalog)
+            ):
                 nm_fm = _resolve_store_item_label(iid_m, iprice_m, catalog, state)
                 if nm_fm not in free_match:
                     free_match.append(nm_fm)
@@ -3247,6 +3297,8 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
         )
         if match_parts_s:
             return _ret(f"商店｜推荐买：{' · '.join(match_parts_s)}")
+        if blz_summary.get("has_deferred_gift"):
+            return _ret("商店｜比赛日无必买，0金赠礼可留周末领(吃更高建筑加成)")
         return _ret("商店｜比赛日无必买道具，直接开赛")
     scored = ctx["last_turn_scored"] or []
     # 平日商店同样与进店前右上角角标严格同源，避免 format_weekday_shop_tip 前置 Buff/日程文字挤掉真实推荐
@@ -3282,6 +3334,8 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
         buy_segs = [s for s in buy_segs if s]
         if buy_segs:
             return _ret(f"商店｜推荐买：{' · '.join(buy_segs)}")
+    if blz_summary.get("has_deferred_gift"):
+        return _ret("商店｜当前无必买，0金赠礼可留周末领(吃更高建筑加成)")
     return _ret("商店｜当前无必买道具，留金备战周末")
 
 

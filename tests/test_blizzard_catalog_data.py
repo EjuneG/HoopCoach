@@ -85,7 +85,7 @@ class TestBlizzardCatalogData(unittest.TestCase):
             31031, 31032, 31033, 31035, 31036, 31037, 31039, 31040, 31041,
             31043, 31044, 31049, 31050, 31051, 31053, 31056, 31057,
             31059, 31060, 31061, 31070, 31073, 31076, 31077, 31078,
-            31083, 31084, 31099, 31103, 31104, 31125, 31129, 31200, 31202, 31222,
+            31083, 31084, 31099, 31103, 31104, 31125, 31129, 31200, 31202, 31222, 31223,
         }
         bijection_ids = {
             31002, 31008, 31009, 31013, 31015, 31016,
@@ -102,7 +102,11 @@ class TestBlizzardCatalogData(unittest.TestCase):
             31108, 31112, 31116, 31120, 31124, 31128,
             31110, 31114, 31118, 31122, 31126, 31130,
         }
-        self.assertEqual(len(cat), 95)
+        self.assertEqual(len(cat), 96)
+        self.assertEqual(cat[31223]["orig_price"], 0)
+        self.assertEqual(cat[31223]["gain"], 35)
+        self.assertTrue(cat[31223]["is_free_gift"])
+        self.assertTrue(cat[31223]["uses_store_ppa"])
         self.assertEqual(verified_ids & bijection_ids, set())
         self.assertEqual(set(cat.keys()), verified_ids | bijection_ids)
         # 未实锤雪原新品与未知占位号严禁入库
@@ -120,7 +124,7 @@ class TestBlizzardCatalogData(unittest.TestCase):
                 self.assertTrue(meta.get("inferred_range"), f"{iid} should mark inferred_range=True")
             else:
                 self.assertFalse(meta.get("inferred_range"), f"{iid} should not mark inferred_range")
-            if iid in (31056, 31057, 31222):
+            if iid in (31056, 31057, 31222, 31223):
                 self.assertEqual(meta["orig_price"], 0)
             else:
                 self.assertGreater(meta["orig_price"], 0)
@@ -174,16 +178,30 @@ class TestBlizzardCatalogData(unittest.TestCase):
         self.assertEqual(cat[31050]["state_id"], 205)
         self.assertEqual(cc.BLIZZARD_STORE_FREE_GIFT_ID, 31222)
         self.assertEqual(cc.BLIZZARD_STORE_FREE_GIFT_THRESHOLD, 5)
-        # 雪原实锤 30xxx 扭蛋映射与未知 ID 安全兜底
+        # 雪原实锤 30xxx 扭蛋映射、双段升阶反解与未实锤 ID 安全兜底（致谢玩家：伍樱）
         self.assertEqual(cc.resolve_blizzard_gashapon_base_id(30005), 5)
         self.assertEqual(cc.resolve_blizzard_gashapon_base_id(30010), 10)
         self.assertEqual(cc.resolve_blizzard_gashapon_base_id(30021), 21)
         self.assertEqual(cc.resolve_blizzard_gashapon_base_id(30044), 56)
+        self.assertEqual(cc.resolve_blizzard_gashapon_base_id(30048), 60)
         self.assertEqual(cc.resolve_blizzard_gashapon_base_id(30051), 76)
         self.assertEqual(cc.resolve_blizzard_gashapon_base_id(30052), 82)
         self.assertEqual(cc.resolve_blizzard_gashapon_base_id(30070), 118)
-        self.assertIsNone(cc.resolve_blizzard_gashapon_base_id(30082))
-        self.assertIsNone(cc.resolve_blizzard_gashapon_base_id(30999))
+        # 28/28 实机日志双段偏移：30001..48 (+70/+153) & 30052..70 (+68/+150)；30082 = 30012+70 (增强#12，绝非#82!)
+        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30080), (10, 1))
+        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30082), (12, 1))
+        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30118), (60, 1))
+        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30176), (23, 2))
+        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30133), (113, 1))
+        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30134), (114, 1))
+        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30120), (82, 1))
+        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30202), (82, 2))
+        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30080, trans_id_list=[30010, 30080]), (10, 1))
+        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30176, trans_id_list=[30023, 30093, 30176]), (23, 2))
+        # 未实锤 ID 严禁猜映
+        for unk_cid in (30053, 30059, 30061, 30062, 30063, 30140, 30999):
+            self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(unk_cid), (None, 0))
+            self.assertIsNone(cc.resolve_blizzard_gashapon_base_id(unk_cid))
 
     def test_apply_blizzard_ppa_exact_math(self):
         # 31017 随机属性饮++ base=30, ppa=10%
