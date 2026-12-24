@@ -117,6 +117,20 @@ VERIFIED_NEW_SKILLS: dict[int, dict[str, Any]] = {
         "preferred_roles": ["防守者"],
         "source": "verified_live_capture:equip_13004",
     },
+    # 2026-12-24 22:43 实机三选一截图 + 日志(L1045339/L1045402)实锤：3★ 薪火之灯(11010) 红握手徽章金技
+    210540: {
+        "skill_id": 210540,
+        "name": "克制加深",
+        "rarity": "金",
+        "quality": 2,
+        "role_tag": "通用",
+        "desc": "卡牌克制威力提升",
+        "short_desc": "卡牌克制威力提升",
+        "rank": 50,
+        "pt_cost": 20,
+        "level": 2,
+        "source": "verified_live_capture:equip_11010_3star",
+    },
 }
 
 

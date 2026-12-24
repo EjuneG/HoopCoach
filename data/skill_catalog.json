@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "updated_at": "2026-12-24T20:59:49+08:00",
+  "updated_at": "2026-12-25T00:17:56+08:00",
   "notes": "《篮球少女：飞跃巅峰》全量技能真值库（同步自 hoopgirls.live/data/skills.json 并关联 characters.json）。包含普通技/动作蓝卡/高级金技/红色进化彩技/角色固有与专属被动，附带上下位覆盖链、职责位置偏好与双维进攻触发域。",
   "skills": {
     "200101": {
@@ -9457,6 +9457,7 @@
       "level": 3,
       "skill_group": 210390,
       "is_action_card": true,
+      "source": "verified_live_capture:equip_33002_3star",
       "preferred_roles": [
         "防守者"
       ],
@@ -9468,8 +9469,7 @@
         "防守": 90,
         "弹跳": 50
       },
-      "skill_trigger_domain": "defense_action",
-      "source": "verified_live_capture:equip_33002_3star"
+      "skill_trigger_domain": "defense_action"
     },
     "210464": {
       "skill_id": 210464,
@@ -9487,6 +9487,19 @@
         "防守者"
       ],
       "preferred_style": "速度"
+    },
+    "210540": {
+      "skill_id": 210540,
+      "name": "克制加深",
+      "rarity": "金",
+      "quality": 2,
+      "role_tag": "通用",
+      "desc": "卡牌克制威力提升",
+      "short_desc": "卡牌克制威力提升",
+      "rank": 50,
+      "pt_cost": 20,
+      "level": 2,
+      "source": "verified_live_capture:equip_11010_3star"
     },
     "1001001": {
       "skill_id": 1001001,
