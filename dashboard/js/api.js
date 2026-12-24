@@ -27,38 +27,157 @@ function _computeBoxPoolFingerprint(box) {
 
 export const computeBoxPoolFingerprint = _computeBoxPoolFingerprint;
 
+let _offlineSnapshotPromise = null;
+let _compatInFlight = null;
+let _compatVersion = 0;
+let _compatPrewarmTimer = null;
+let _compatPrewarmIdleId = null;
+
+export function ensureOfflineSnapshotLoaded() {
+  if (window.LQSN_DASHBOARD_SNAPSHOT) {
+    return Promise.resolve(window.LQSN_DASHBOARD_SNAPSHOT);
+  }
+  if (_offlineSnapshotPromise) return _offlineSnapshotPromise;
+  _offlineSnapshotPromise = new Promise((resolve) => {
+    const existing = document.querySelector('script[data-lqsn-snapshot="1"]');
+    if (existing) {
+      if (window.LQSN_DASHBOARD_SNAPSHOT) {
+        resolve(window.LQSN_DASHBOARD_SNAPSHOT);
+        return;
+      }
+      existing.addEventListener("load", () => resolve(window.LQSN_DASHBOARD_SNAPSHOT || null), { once: true });
+      existing.addEventListener("error", () => resolve(window.LQSN_DASHBOARD_SNAPSHOT || null), { once: true });
+      return;
+    }
+    const sc = document.createElement("script");
+    sc.src = "data/snapshot.js";
+    sc.async = true;
+    sc.dataset.lqsnSnapshot = "1";
+    sc.onload = () => resolve(window.LQSN_DASHBOARD_SNAPSHOT || null);
+    sc.onerror = () => resolve(null);
+    (document.body || document.head || document.documentElement).appendChild(sc);
+  }).finally(() => {
+    if (!window.LQSN_DASHBOARD_SNAPSHOT) {
+      _offlineSnapshotPromise = null;
+    }
+  });
+  return _offlineSnapshotPromise;
+}
+
+export function cancelCompatPrewarm() {
+  if (_compatPrewarmTimer !== null) {
+    clearTimeout(_compatPrewarmTimer);
+    _compatPrewarmTimer = null;
+  }
+  if (_compatPrewarmIdleId !== null && typeof window.cancelIdleCallback === "function") {
+    try {
+      window.cancelIdleCallback(_compatPrewarmIdleId);
+    } catch (_) {}
+    _compatPrewarmIdleId = null;
+  }
+}
+
+export function invalidateCompatCache() {
+  cancelCompatPrewarm();
+  _compatVersion += 1;
+  state.compat = null;
+  state.compatRevData = null;
+}
+
+export async function ensureCompatDataLoaded(opts = {}) {
+  const force = Boolean(opts && opts.force);
+  if (!state.online) {
+    return state.compat || null;
+  }
+  if (!force && state.compat) {
+    return state.compat;
+  }
+  if (!force && _compatInFlight) {
+    return _compatInFlight;
+  }
+  cancelCompatPrewarm();
+  const reqVer = ++_compatVersion;
+  let reqPromise = null;
+  reqPromise = apiGet("/api/compatibility")
+    .then((data) => {
+      if (reqVer === _compatVersion && state.online) {
+        state.compat = data;
+      }
+      return state.compat || data;
+    })
+    .catch(() => null)
+    .finally(() => {
+      if (_compatInFlight === reqPromise) {
+        _compatInFlight = null;
+      }
+    });
+  _compatInFlight = reqPromise;
+  return reqPromise;
+}
+
+export function scheduleCompatPrewarm(delayMs = 950) {
+  if (!state.online || state.compat || _compatInFlight) return;
+  cancelCompatPrewarm();
+  const runPrewarm = () => {
+    _compatPrewarmIdleId = null;
+    if (!state.online || state.compat || _compatInFlight) return;
+    ensureCompatDataLoaded({ silent: true }).then((data) => {
+      if (data && state.view === "compat") {
+        hooks.ensureCompatReady?.();
+      }
+    });
+  };
+  _compatPrewarmTimer = setTimeout(() => {
+    _compatPrewarmTimer = null;
+    if (!state.online || state.compat || _compatInFlight) return;
+    if (typeof window.requestIdleCallback === "function") {
+      _compatPrewarmIdleId = window.requestIdleCallback(runPrewarm, { timeout: 2500 });
+    } else {
+      runPrewarm();
+    }
+  }, Math.max(0, Number(delayMs) || 0));
+}
+
 export async function loadCoreData(opts = {}) {
   const prevBoxFp = state.box ? computeBoxPoolFingerprint(state.box) : "";
-  try {
-    const [ov, box, compat, plansRes] = await Promise.all([
-      apiGet("/api/overview"),
-      apiGet("/api/box"),
-      apiGet("/api/compatibility"),
-      apiGet("/api/plans").catch(() => ({ plans: [] })),
-    ]);
-    state.online = true;
-    state.overview = ov;
-    state.box = box;
-    if (box && [5, 6, 7].includes(Number(box.note_scan_min_rank))) {
-      state.noteScanMinRank = Number(box.note_scan_min_rank);
+  const isFileProtocol = Boolean(window.location && window.location.protocol === "file:");
+  let loadedOnline = false;
+  if (!isFileProtocol) {
+    try {
+      const [ov, box, plansRes] = await Promise.all([
+        apiGet("/api/overview"),
+        apiGet("/api/box"),
+        apiGet("/api/plans").catch(() => ({ plans: [] })),
+      ]);
+      loadedOnline = true;
+      state.online = true;
+      state.overview = ov;
+      state.box = box;
+      if (box && [5, 6, 7].includes(Number(box.note_scan_min_rank))) {
+        state.noteScanMinRank = Number(box.note_scan_min_rank);
+      }
+      state.plans = (plansRes && plansRes.plans) || [];
+      if (opts && opts.syncMeta && typeof opts.syncMeta === "object") {
+        const m = opts.syncMeta;
+        state.lastSyncMeta = {
+          runs_rev: Number(m.runs_rev || 0),
+          battles_rev: Number(m.battles_rev || 0),
+          pools_rev: Number(m.pools_rev || 0),
+          runs_mtime: Number(m.runs_mtime || 0),
+          battles_mtime: Number(m.battles_mtime || 0),
+          pools_mtime: Number(m.pools_mtime || 0),
+          last_event: m.last_event || null,
+        };
+      }
+      setConnBadge(true, "本地服务在线");
+      hooks.syncFeedbackOnlineState?.(true);
+    } catch (_) {
+      loadedOnline = false;
     }
-    state.compat = compat;
-    state.plans = (plansRes && plansRes.plans) || [];
-    if (opts && opts.syncMeta && typeof opts.syncMeta === "object") {
-      const m = opts.syncMeta;
-      state.lastSyncMeta = {
-        runs_rev: Number(m.runs_rev || 0),
-        battles_rev: Number(m.battles_rev || 0),
-        pools_rev: Number(m.pools_rev || 0),
-        runs_mtime: Number(m.runs_mtime || 0),
-        battles_mtime: Number(m.battles_mtime || 0),
-        pools_mtime: Number(m.pools_mtime || 0),
-        last_event: m.last_event || null,
-      };
-    }
-    setConnBadge(true, "本地服务在线");
-    hooks.syncFeedbackOnlineState?.(true);
-  } catch (_) {
+  }
+
+  if (!loadedOnline) {
+    cancelCompatPrewarm();
     state.online = false;
     hooks.syncFeedbackOnlineState?.(false);
     hooks.clearEquipLiveTimer?.();
@@ -66,7 +185,7 @@ export async function loadCoreData(opts = {}) {
     hooks.clearRosterLiveTimer?.();
     hooks.stopLiveLoop?.();
     hooks.stopLiveKeepAlive?.();
-    const snap = window.LQSN_DASHBOARD_SNAPSHOT;
+    const snap = await ensureOfflineSnapshotLoaded();
     if (snap) {
       state.overview = snap.overview;
       state.box = snap.box;
@@ -84,11 +203,15 @@ export async function loadCoreData(opts = {}) {
   const nextBoxFp = state.box ? computeBoxPoolFingerprint(state.box) : "";
   const poolChanged = Boolean(prevBoxFp && nextBoxFp && prevBoxFp !== nextBoxFp);
   const shouldRefreshPlanner = Boolean((opts && opts.refreshPlanner) || poolChanged);
+  const shouldRefreshCompat = Boolean((opts && (opts.refreshCompat || opts.refreshPlanner)) || poolChanged);
   if (shouldRefreshPlanner) {
     state.compatRevData = null;
     if (state.view !== "box") {
       state.plannerData = null;
     }
+  }
+  if (state.online && shouldRefreshCompat) {
+    invalidateCompatCache();
   }
 
   syncCelebrationState(state.overview, state.box);
@@ -96,7 +219,9 @@ export async function loadCoreData(opts = {}) {
   hooks.renderRunsList?.();
   hooks.initBoxControls?.({ forceReloadPlanner: shouldRefreshPlanner });
   if (state.view === "compat") {
-    hooks.ensureCompatReady?.();
+    hooks.ensureCompatReady?.({ force: shouldRefreshCompat });
+  } else if (state.online && !state.compat) {
+    scheduleCompatPrewarm(950);
   }
   if (state.view === "plans") {
     hooks.renderPlansView?.();

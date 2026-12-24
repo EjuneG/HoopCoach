@@ -150,6 +150,18 @@ def _file_mtime(path: str) -> float:
         return 0.0
 
 
+def _file_fingerprint(path: str) -> tuple[str, int, int]:
+    """返回文件路径与 (mtime_ns, size) 指纹，供进程内只读聚合缓存感知磁盘变更或测试路径替换。"""
+    p = str(path or "")
+    if not p:
+        return ("", -1, -1)
+    try:
+        st = os.stat(p)
+        return (p, int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return (p, -1, -1)
+
+
 def _build_head_map() -> dict[int, str]:
     mapping: dict[int, str] = {}
     if not os.path.isdir(HEADS_DIR):
@@ -424,6 +436,10 @@ class DashboardEngine:
         self._runs_mtime: float = -1.0
         self._archive_index: dict[str, str] = {}
         self._archive_dir_mtime: float = -1.0
+        self._compat_lock = threading.Lock()
+        self._compat_cache_gen: int = 0
+        self._compat_cache_key: Optional[tuple] = None
+        self._compat_json_bytes: Optional[bytes] = None
         self._pool_sync_lock = threading.Lock()
         self._live_scan_start_lock = threading.RLock()
         self._live_scan_lock = threading.RLock()
@@ -652,7 +668,11 @@ class DashboardEngine:
         with self._lock:
             self._runs_mtime = -1.0
             self._archive_dir_mtime = -1.0
+            self._compat_cache_gen += 1
             self.equip_db, _, _ = equipment_advisor.load_equip_data(force_reload=True)
+        with self._compat_lock:
+            self._compat_cache_key = None
+            self._compat_json_bytes = None
 
     def sync_local_pools(
         self,
@@ -3838,9 +3858,24 @@ class DashboardEngine:
             "config": saved,
         }
 
-    def get_compatibility_data(self) -> dict:
+    def _compat_fingerprint(self) -> tuple:
+        with self._lock:
+            gen = self._compat_cache_gen
+        with self._sync_meta_lock:
+            runs_rev = self._runs_rev
+            pools_rev = self._pools_rev
+        return (
+            gen,
+            runs_rev,
+            pools_rev,
+            _file_fingerprint(NOTE_POOL_FILE),
+            _file_fingerprint(note_advisor.NOTE_OVERRIDES_FILE),
+            _file_fingerprint(DETAILED_RUNS_FILE),
+        )
+
+    def _compute_compatibility_data(self) -> dict:
         """
-        返回笔记相性查询全量数据包：
+        实际计算笔记相性查询全量数据包（由带指纹缓存的 get_compatibility_json_bytes / get_compatibility_data 驱动）：
         - characters: 全 38 名已实装球员（含拼音首字母检索词、学校、位置、已拥有状态、自备最高/好友最高笔记摘要）
         - rel_scores: 38×38 精确角色基础关系分矩阵（源自 inheritance_rules.json）
         - rules: 档位门槛、单次触发词条区间与专属契合星级加分真值
@@ -3950,6 +3985,28 @@ class DashboardEngine:
             "breeding": breeding,
             "revision_warning": note_advisor.NOTE_REVISION_WARNING,
         }
+
+    def get_compatibility_json_bytes(self) -> bytes:
+        """返回带文件指纹缓存的 /api/compatibility UTF-8 JSON 字节串，命中时 <1ms 且不锁主引擎。"""
+        fp = self._compat_fingerprint()
+        cached_bytes = self._compat_json_bytes
+        if cached_bytes is not None and self._compat_cache_key == fp:
+            return cached_bytes
+        with self._compat_lock:
+            fp = self._compat_fingerprint()
+            if self._compat_json_bytes is not None and self._compat_cache_key == fp:
+                return self._compat_json_bytes
+            data = self._compute_compatibility_data()
+            body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            # 仅当计算期间指纹未变更时回填缓存，防止旧计算结果覆盖并发失效
+            if self._compat_fingerprint() == fp:
+                self._compat_cache_key = fp
+                self._compat_json_bytes = body
+            return body
+
+    def get_compatibility_data(self) -> dict:
+        """返回相性查询全量数据包（独立副本，防止调用方原地修改污染进程内缓存）。"""
+        return json.loads(self.get_compatibility_json_bytes().decode("utf-8"))
 
     def get_plans(self) -> dict:
         """扫描 data/plans/*.md（兼容旧路径 docs/*_plan.md）与 docs/*_guide.md，汇总个人养成计划与攻略文档。"""
@@ -4799,14 +4856,17 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
                     return False
             return True
 
-        def _send_json(self, data: Any, status: int = HTTPStatus.OK) -> None:
-            body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        def _send_json_bytes(self, body: bytes, status: int = HTTPStatus.OK) -> None:
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
+        def _send_json(self, data: Any, status: int = HTTPStatus.OK) -> None:
+            body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            self._send_json_bytes(body, status=status)
 
         _STATIC_MIME_OVERRIDES = {
             ".js": "application/javascript",
@@ -5186,7 +5246,7 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
                     )
                     return
                 if path == "/api/compatibility":
-                    self._send_json(engine.get_compatibility_data())
+                    self._send_json_bytes(engine.get_compatibility_json_bytes())
                     return
                 if path == "/api/plans":
                     self._send_json(engine.get_plans())
@@ -5649,6 +5709,61 @@ def build_dashboard_diagnostic_zip_bytes(
     return buf.getvalue(), fname
 
 
+_LIVE_WARMUP_DELAY_SEC = 0.8
+_STARTUP_SYNC_DELAY_SEC = 3.0
+
+
+class DashboardHTTPServer(ThreadingHTTPServer):
+    """带扩展监听队列与停服可取消延迟后台任务调度的本地作战室 HTTP 服务。"""
+
+    request_queue_size = 64
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._bg_timer_lock = threading.Lock()
+        self._bg_timers: list[threading.Timer] = []
+        self._closing_event = threading.Event()
+        super().__init__(*args, **kwargs)
+
+    def schedule_deferred_task(self, delay_sec: float, fn: Any) -> Optional[threading.Timer]:
+        if self._closing_event.is_set():
+            return None
+        delay = max(0.0, float(delay_sec))
+
+        def _runner() -> None:
+            if self._closing_event.is_set():
+                return
+            try:
+                fn()
+            except Exception:
+                pass
+
+        tmr = threading.Timer(delay, _runner)
+        tmr.daemon = True
+        with self._bg_timer_lock:
+            if self._closing_event.is_set():
+                return None
+            self._bg_timers.append(tmr)
+        tmr.start()
+        return tmr
+
+    def cancel_deferred_tasks(self) -> None:
+        self._closing_event.set()
+        with self._bg_timer_lock:
+            timers = list(self._bg_timers)
+            self._bg_timers.clear()
+        for tmr in timers:
+            try:
+                tmr.cancel()
+            except Exception:
+                pass
+
+    def server_close(self) -> None:
+        self.cancel_deferred_tasks()
+        super().server_close()
+
+
 def start_background_server(
     host: str = "127.0.0.1",
     port: int = 8765,
@@ -5666,24 +5781,32 @@ def start_background_server(
     actual_port = port
     for candidate_port in range(port, port + 20):
         try:
-            server = ThreadingHTTPServer((host, candidate_port), make_handler(engine, live_monitor))
+            server = DashboardHTTPServer((host, candidate_port), make_handler(engine, live_monitor))
             actual_port = int(server.server_address[1])
             break
         except OSError:
             continue
     if server is None:
-        server = ThreadingHTTPServer((host, 0), make_handler(engine, live_monitor))
+        server = DashboardHTTPServer((host, 0), make_handler(engine, live_monitor))
         actual_port = int(server.server_address[1])
 
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    threading.Thread(target=live_monitor.get_snapshot, daemon=True).start()
     live_monitor.start_auto_sync_watcher()
 
-    # 后台静默增量同步池子、完赛战绩与战报（不阻塞 HTTP 端口秒开）
+    # 错峰预热与后台同步：把首秒 GIL 完整让给浏览器静态资源与首屏 API，停服时自动取消尚未触发的定时器
+    def _warm_live() -> None:
+        if live_monitor._stop_event.is_set():
+            return
+        live_monitor.get_snapshot()
+
+    server.schedule_deferred_task(_LIVE_WARMUP_DELAY_SEC, _warm_live)
+
     has_log_dir = bool(log_dir and os.path.isdir(log_dir))
     has_docs_dir = bool(docs_dir and os.path.isdir(docs_dir))
     if has_log_dir or has_docs_dir:
         def _auto_upgrade_stale_runs() -> None:
+            if live_monitor._stop_event.is_set():
+                return
             try:
                 if has_log_dir:
                     # sync_runs_incremental 内部已串联 sync_local_pools 与 snapshot 刷新
@@ -5697,7 +5820,7 @@ def start_background_server(
                 engine.sync_battles_incremental(docs_dir=docs_dir, log_dir=log_dir)
             except Exception:
                 pass
-        threading.Thread(target=_auto_upgrade_stale_runs, daemon=True).start()
+        server.schedule_deferred_task(_STARTUP_SYNC_DELAY_SEC, _auto_upgrade_stale_runs)
 
     return server, f"http://{host}:{actual_port}", engine, live_monitor
 
@@ -5735,16 +5858,24 @@ def main() -> None:
     if l_dir:
         live_monitor.set_log_dir(l_dir)
 
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(engine, live_monitor))
+    server = DashboardHTTPServer((args.host, args.port), make_handler(engine, live_monitor))
     url = f"http://{args.host}:{args.port}"
     print(f"🏀 LQSNCoach 私人作战室已启动：{url}", flush=True)
     print("   已开启育成/战斗完赛自动增量同步（事件驱动，按 Ctrl+C 停止服务）。", flush=True)
 
-    # 端口就绪后再后台预热实时日志 tailer、事件驱动守望与启动增量同步（避免大日志阻塞端口绑定）
-    threading.Thread(target=live_monitor.get_snapshot, daemon=True).start()
+    # 端口就绪后错峰后台预热实时日志 tailer 与启动增量同步（把首秒 GIL 完整让给浏览器首屏加载）
     live_monitor.start_auto_sync_watcher()
 
+    def _warm_live() -> None:
+        if live_monitor._stop_event.is_set():
+            return
+        live_monitor.get_snapshot()
+
+    server.schedule_deferred_task(_LIVE_WARMUP_DELAY_SEC, _warm_live)
+
     def _startup_sync() -> None:
+        if live_monitor._stop_event.is_set():
+            return
         try:
             if has_log_dir:
                 engine.sync_runs_incremental(docs_dir=d_dir, log_dir=l_dir, async_snapshot=True)
@@ -5757,7 +5888,7 @@ def main() -> None:
                 export_static_snapshot(engine)
         except Exception:
             pass
-    threading.Thread(target=_startup_sync, daemon=True).start()
+    server.schedule_deferred_task(_STARTUP_SYNC_DELAY_SEC, _startup_sync)
 
     if args.open:
         threading.Timer(0.4, lambda: webbrowser.open(url)).start()

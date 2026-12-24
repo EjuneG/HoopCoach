@@ -4709,6 +4709,150 @@ def format_auto_breeder_terminal(core_id: int, chars: dict, rel_scores: dict, po
     return "\n".join(lines)
 
 
+_DEFAULT_HARMONY_LEVELS = (
+    (0, 1, "无", 1),
+    (1, 2, "差", 2),
+    (10, 3, "一般", 3),
+    (20, 4, "良", 4),
+    (30, 5, "优", 5),
+    (45, 6, "极", 5),
+)
+_DEFAULT_ENTRY_TRIGGERS = (
+    (0, 2, 4),
+    (5, 3, 5),
+    (10, 4, 6),
+    (15, 4, 7),
+    (20, 4, 8),
+    (40, 5, 10),
+    (60, 5, 11),
+)
+
+
+def _build_note_eval_shared_cache(rules: dict, notes: Optional[list] = None) -> dict:
+    """
+    单次推荐 / 互哺循环计算生命周期内的纯内存热点缓存（仅在调用栈内存活，不跨调用保留）：
+    - 预解析 rules 的相性档位与词条触发区间，并按整数 total_compat 缓存标量乘区；
+    - 按笔记预提取 actor_id / score / superpower EV / cap_bonuses / stat_bonuses，避免 O(N^2) 重复解析；
+    - 懒缓存 (note, pos) 位置适性与 (p1_eff, p2_eff, is_cross_pos) 伯努利分布结果。
+    """
+    c_cfg = (rules or {}).get("compatibility_and_learn_times", {})
+    raw_levels = c_cfg.get("harmony_levels")
+    if raw_levels:
+        levels = tuple(
+            (int(lv["min_compatibility_score"]), int(lv["level"]), str(lv["rank_name"]), int(lv["inheritance_learn_times"]))
+            for lv in raw_levels
+        )
+    else:
+        levels = _DEFAULT_HARMONY_LEVELS
+
+    raw_triggers = c_cfg.get("entry_trigger_count_by_compatibility")
+    if raw_triggers:
+        triggers = tuple(
+            (int(tr["required_compatibility_score"]), int(tr["min_triggered_entries"]), int(tr["max_triggered_entries"]))
+            for tr in raw_triggers
+        )
+    else:
+        triggers = _DEFAULT_ENTRY_TRIGGERS
+
+    compat_metrics_cache: dict[int, tuple[float, float, float, float]] = {}
+
+    def _get_compat_metrics(total_compat: int) -> tuple[float, float, float, float]:
+        cached = compat_metrics_cache.get(total_compat)
+        if cached is not None:
+            return cached
+        learn_times = levels[0][3]
+        for min_sc, _lv, _rname, l_times in levels:
+            if total_compat >= min_sc:
+                learn_times = l_times
+        trig_min, trig_max = triggers[0][1], triggers[0][2]
+        for req_sc, t_min, t_max in triggers:
+            if total_compat >= req_sc:
+                trig_min, trig_max = t_min, t_max
+        avg_trig = (trig_min + trig_max) / 2.0
+        expected_total_triggers = learn_times * avg_trig
+
+        if total_compat >= 60:
+            tier_bonus = 64.0 + (total_compat - 60) * 0.15
+            compat_sp_mult = 1.05
+            compat_pos_mult = 1.10
+        elif total_compat >= 40:
+            tier_bonus = 54.0 + (total_compat - 40) * 0.15
+            compat_sp_mult = 1.00
+            compat_pos_mult = 1.06
+        elif total_compat >= 30:
+            tier_bonus = 30.0 + (total_compat - 30) * 1.8
+            compat_sp_mult = 0.88
+            compat_pos_mult = 1.00
+        else:
+            if total_compat >= 15:
+                tier_bonus = 10.0 + (total_compat - 15) * 1.1
+            else:
+                tier_bonus = total_compat * 0.6
+            compat_sp_mult = (avg_trig / 7.5) * (learn_times / 5.0)
+            compat_pos_mult = max(0.30, min(1.00, (avg_trig / 7.0) * (learn_times / 5.0)))
+
+        res = (expected_total_triggers, tier_bonus, compat_sp_mult, compat_pos_mult)
+        compat_metrics_cache[total_compat] = res
+        return res
+
+    note_base_cache: dict[int, tuple[int, int, float, int, tuple[tuple[int, int], ...], tuple[tuple[int, int], ...]]] = {}
+
+    def _get_note_base(n: dict) -> tuple[int, int, float, int, tuple[tuple[int, int], ...], tuple[tuple[int, int], ...]]:
+        nid = id(n)
+        cached = note_base_cache.get(nid)
+        if cached is not None:
+            return cached
+        aid = int(n["actor_id"])
+        sc = int(n.get("score", 0))
+        sp_ev = float(get_note_superpower_info(n)["ev_per_round"])
+        cap_raw = n.get("cap_bonuses")
+        if cap_raw:
+            cap_items = tuple((int(k), int(v)) for k, v in cap_raw.items())
+            t_cap = sum(v for _, v in cap_items)
+        else:
+            cap_items = ()
+            t_cap = 0
+        stat_raw = n.get("stat_bonuses")
+        stat_items = tuple((int(k), int(v)) for k, v in stat_raw.items()) if stat_raw else ()
+        res = (aid, sc, sp_ev, t_cap, cap_items, stat_items)
+        note_base_cache[nid] = res
+        return res
+
+    if notes:
+        for n in notes:
+            if isinstance(n, dict):
+                _get_note_base(n)
+
+    pos_apt_cache: dict[tuple[int, str], dict] = {}
+
+    def _get_pos_apt(n: dict, norm_pos: str) -> dict:
+        key = (id(n), norm_pos)
+        cached = pos_apt_cache.get(key)
+        if cached is not None:
+            return cached
+        pa = get_note_position_aptitude(n, norm_pos)
+        pos_apt_cache[key] = pa
+        return pa
+
+    apt_outcome_cache: dict[tuple[float, float, bool], dict] = {}
+
+    def _get_apt_outcome(p1_eff: float, p2_eff: float, is_cross_pos: bool) -> dict:
+        key = (p1_eff, p2_eff, is_cross_pos)
+        cached = apt_outcome_cache.get(key)
+        if cached is not None:
+            return cached
+        out = calc_position_aptitude_outcome(p1_eff, p2_eff, is_cross_pos=is_cross_pos)
+        apt_outcome_cache[key] = out
+        return out
+
+    return {
+        "get_compat_metrics": _get_compat_metrics,
+        "get_note_base": _get_note_base,
+        "get_pos_apt": _get_pos_apt,
+        "get_apt_outcome": _get_apt_outcome,
+    }
+
+
 def recommend_notes_for_character(
     core_id: int,
     chars: dict,
@@ -4717,6 +4861,7 @@ def recommend_notes_for_character(
     pool: dict,
     plan_mode: str = "score",
     target_pos: str = "",
+    _shared_cache: Optional[dict] = None,
 ) -> dict:
     """为指定球员生成「1自备+1好友借用」、「2纯自备」及「助战列表定向淘金」三大最优方案。"""
     char_obj = chars.get(int(core_id), {"id": core_id, "short_name": f"球员{core_id}", "recommend_base_attr": []})
@@ -4738,47 +4883,96 @@ def recommend_notes_for_character(
 
     borrow_list = list(pool.get("borrowed_notes", {}).values())
 
+    shared_cache = _shared_cache if _shared_cache is not None else _build_note_eval_shared_cache(rules)
+    get_compat_metrics = shared_cache["get_compat_metrics"]
+    get_note_base = shared_cache["get_note_base"]
+    get_pos_apt = shared_cache["get_pos_apt"]
+    get_apt_outcome = shared_cache["get_apt_outcome"]
+
     # 数学等价无损剪枝：
     # - 评分模式下每张笔记的非线性相性贡献仅取决于 (actor_id, harmony_bonus)；
     # - 实战模式下额外纳入目标位置适性桶 pos_bucket (-1=无 / 0=正面未知星 / 1..3=实锤星级)，
     #   避免大笔记池下带目标位置适性的好友/自备笔记被同角色无适性高分卡提前误杀。
     rec_set = set(int(x) for x in (rec_stats or []))
     combat_attr_prof = get_char_combat_attr_profile(core_id, rec_stats=rec_stats, char_obj=char_obj) if norm_mode == "combat" else None
+    eval_attr_prof = get_char_combat_attr_profile(core_id, rec_stats=rec_stats) if norm_mode == "combat" else None
+    rel_map = rel_scores.get(int(core_id), {})
+    use_pos_bucket = bool(norm_mode == "combat" and eff_target_pos)
+
+    # 单张笔记对当前 core_id 的预计算缓存，剪枝与后续两两组合评估共用（O(N) 而非 O(N^2)）
+    core_note_cache: dict[int, tuple] = {}
+
+    def _get_core_note_info(n: dict) -> tuple:
+        nid = id(n)
+        cached = core_note_cache.get(nid)
+        if cached is not None:
+            return cached
+        aid, sc, sp_ev, t_cap, cap_items, stat_items = get_note_base(n)
+        r_val = 0 if aid == core_id else int(rel_map.get(aid, 0))
+        h_bonus = calc_harmony_bonus(get_note_harmony_stars(n, core_id))
+        m_cap = 0
+        if cap_items and rec_set:
+            for k, val in cap_items:
+                if k in rec_set:
+                    m_cap += val
+        m_stat = 0
+        if stat_items and rec_set:
+            for k, val in stat_items:
+                if k in rec_set:
+                    m_stat += val
+        if norm_mode == "combat":
+            pa = get_pos_apt(n, eff_target_pos) if eff_target_pos else {"has_apt": False, "known": False, "star": None, "trig_prob": 0.0}
+            pa_has = bool(pa["has_apt"])
+            pa_trig = float(pa["trig_prob"]) if pa_has else 0.0
+            if not pa_has:
+                p_bkt = -1
+            elif pa["known"] and pa["star"]:
+                p_bkt = int(pa["star"])
+            else:
+                p_bkt = 0
+            if eval_attr_prof is not None:
+                ca_b = float(calc_note_combat_attr_bonus(n, eval_attr_prof)["eval_bonus"])
+                sk_res = evaluate_note_skill_synergy(n, core_id, eval_attr_prof)
+                sk_b = float(sk_res["eval_bonus"])
+                p_sk = sk_res.get("primary_skill") or {}
+                sk_has = bool(p_sk)
+                sk_id = int(p_sk.get("skill_id") or 0) if sk_has else 0
+                sk_name = p_sk.get("name") or "" if sk_has else ""
+            else:
+                ca_b = 0.0
+                sk_b = 0.0
+                sk_has = False
+                sk_id = 0
+                sk_name = ""
+            res = (n, aid, r_val, h_bonus, sc, t_cap, m_cap, m_stat, sp_ev, pa_has, pa_trig, p_bkt, ca_b, sk_b, sk_has, sk_id, sk_name)
+        else:
+            res = (n, aid, r_val, h_bonus, sc, t_cap, m_cap, m_stat, sp_ev)
+        core_note_cache[nid] = res
+        return res
 
     def _prune_by_actor_star(notes: list, keep_per_bucket: int = 4) -> list:
         if len(notes) <= 12:
             return notes
         buckets: dict[tuple, list[tuple[float, int, dict]]] = {}
-        use_pos_bucket = bool(norm_mode == "combat" and eff_target_pos)
+        same_prof = (combat_attr_prof is eval_attr_prof)
         for n in notes:
-            aid = int(n["actor_id"])
-            h_bonus = calc_harmony_bonus(get_note_harmony_stars(n, core_id))
-            sc = int(n.get("score", 0))
-            m_cap = 0
-            t_cap = 0
-            for k_str, v in n.get("cap_bonuses", {}).items():
-                val = int(v)
-                t_cap += val
-                if int(k_str) in rec_set:
-                    m_cap += val
-            m_stat = 0
-            for k_str, v in n.get("stat_bonuses", {}).items():
-                if int(k_str) in rec_set:
-                    m_stat += int(v)
-            sp_ev = get_note_superpower_info(n)["ev_per_round"]
+            info = _get_core_note_info(n)
+            aid = info[1]
+            h_bonus = info[3]
+            sc = info[4]
+            t_cap = info[5]
+            m_cap = info[6]
+            m_stat = info[7]
+            sp_ev = info[8]
             q_val = sc * 0.175 + m_cap * 0.12 + t_cap * 0.05 + m_stat * 0.10 + sp_ev * SUPERPOWER_EVAL_WEIGHT
             if norm_mode == "combat" and combat_attr_prof is not None:
-                q_val += float(calc_note_combat_attr_bonus(n, combat_attr_prof)["eval_bonus"])
-                q_val += float(evaluate_note_skill_synergy(n, core_id, combat_attr_prof)["eval_bonus"])
-            if use_pos_bucket:
-                pa = get_note_position_aptitude(n, eff_target_pos)
-                if not pa["has_apt"]:
-                    p_bkt = -1
-                elif pa["known"] and pa["star"]:
-                    p_bkt = int(pa["star"])
+                if same_prof:
+                    q_val += info[12] + info[13]
                 else:
-                    p_bkt = 0
-                bkey = (aid, h_bonus, p_bkt)
+                    q_val += float(calc_note_combat_attr_bonus(n, combat_attr_prof)["eval_bonus"])
+                    q_val += float(evaluate_note_skill_synergy(n, core_id, combat_attr_prof)["eval_bonus"])
+            if use_pos_bucket:
+                bkey = (aid, h_bonus, info[11])
             else:
                 bkey = (aid, h_bonus)
             buckets.setdefault(bkey, []).append((q_val, sc, n))
@@ -4793,123 +4987,198 @@ def recommend_notes_for_character(
     own_cand = _prune_by_actor_star(own_list, keep_per_bucket=4)
     borrow_cand = _prune_by_actor_star(borrow_list, keep_per_bucket=4)
 
+    own_infos = [_get_core_note_info(n) for n in own_cand]
+    borrow_infos = [_get_core_note_info(n) for n in borrow_cand]
+
     def _note_uid(n: dict) -> str:
         return str(n.get("note_id") or n.get("id") or f"{n.get('actor_id')}_{n.get('score')}_{n.get('rank')}")
 
     def _combo_pair_key(cb: dict) -> tuple[str, str]:
         return tuple(sorted((_note_uid(cb["note1"]), _note_uid(cb["note2"]))))
 
-    def _finalize_combos(all_combos: list[dict], top_k: int = 5) -> list[dict]:
-        if not all_combos:
+    def _pair_key_raw(n1: dict, n2: dict) -> tuple[str, str]:
+        u1, u2 = _note_uid(n1), _note_uid(n2)
+        return (u1, u2) if u1 <= u2 else (u2, u1)
+
+    def _select_and_materialize_score(pair_infos: list[tuple[tuple, tuple]], top_k: int = 5) -> list[dict]:
+        if not pair_infos:
             return []
-        # 找出同池评分模式 Top 1 作为客观账本对照基准
-        score_top1 = max(
-            all_combos,
-            key=lambda x: (x["base_eval_score"], x["total_compat"], x["avg_note_score"]),
-        )
-        score_top1_key = _combo_pair_key(score_top1)
-        all_combos.sort(key=lambda x: (-x["eval_score"], -x["total_compat"], -x["avg_note_score"]))
-
-        selected = list(all_combos[:top_k])
-
-        # 原生实战模式：若前 3 名缺双本本位适性且池内存在合理双本方案，附 1 张「🌈 最高冲彩」保底候选卡
-        if norm_mode == "combat" and not is_cross_pos and eff_target_pos:
-            top3_has_dual = any(int(c.get("pos_apt_count") or 0) >= 2 for c in selected[:3])
-            if not top3_has_dual:
-                floor_base = float(score_top1["base_eval_score"]) - 320.0
-                dual_cands = [
-                    c for c in all_combos
-                    if int(c.get("pos_apt_count") or 0) >= 2
-                    and (int(c.get("total_compat") or 0) >= 20 or float(c["base_eval_score"]) >= floor_base)
-                    and float(c["base_eval_score"]) >= floor_base - 80.0
-                ]
-                if dual_cands:
-                    best_dual = max(
-                        dual_cands,
-                        key=lambda x: (x["p_rainbow"], x["combat_eval_score"], x["base_eval_score"]),
-                    )
-                    dual_key = _combo_pair_key(best_dual)
-                    existing_idx = next(
-                        (i for i, c in enumerate(selected) if _combo_pair_key(c) == dual_key),
-                        None,
-                    )
-                    if existing_idx is not None:
-                        selected[existing_idx]["is_max_rainbow_alt"] = True
-                    else:
-                        best_dual["is_max_rainbow_alt"] = True
-                        if len(selected) >= top_k:
-                            selected[-1] = best_dual
-                        else:
-                            selected.append(best_dual)
-
-        for c in selected:
-            c.setdefault("is_max_rainbow_alt", False)
-            if norm_mode == "combat":
-                is_same = (_combo_pair_key(c) == score_top1_key)
-                base_d = round(float(c["base_eval_score"]) - float(score_top1["base_eval_score"]), 1)
-                apt_d = round(float(c["apt_eval_bonus"]) - float(score_top1["apt_eval_bonus"]), 1)
-                attr_d = round(float(c.get("combat_attr_bonus") or 0.0) - float(score_top1.get("combat_attr_bonus") or 0.0), 1)
-                skill_d = round(float(c.get("skill_eval_bonus") or 0.0) - float(score_top1.get("skill_eval_bonus") or 0.0), 1)
-                net_d = round(base_d + apt_d + attr_d + skill_d, 1)
-                c["delta_vs_score_top1"] = {
-                    "is_same_as_score_top1": is_same,
-                    "base_delta": base_d,
-                    "apt_delta": apt_d,
-                    "attr_delta": attr_d,
-                    "skill_delta": skill_d,
-                    "net_delta": net_d,
-                    "score_top1_eval": score_top1["base_eval_score"],
-                }
-            else:
-                c["delta_vs_score_top1"] = None
-        return selected
-
-    # 1. 纯自备组合 (2 Own Notes，且两本笔记原主人不可相同)
-    pure_own_combos = []
-    for i in range(len(own_cand)):
-        n1 = own_cand[i]
-        for j in range(i + 1, len(own_cand)):
-            n2 = own_cand[j]
-            if int(n1["actor_id"]) == int(n2["actor_id"]):
-                continue
+        scored: list[tuple[float, int, float, int, dict, dict]] = []
+        for idx, (p1, p2) in enumerate(pair_infos):
+            total_compat = p1[2] + p2[2] + p1[3] + p2[3]
+            exp_trig, tier_bonus, sp_mult, _ = get_compat_metrics(total_compat)
+            avg_sc = (p1[4] + p2[4]) / 2.0
+            sp_score_bonus = (p1[8] + p2[8]) * sp_mult * SUPERPOWER_EVAL_WEIGHT
+            base_ev = (
+                exp_trig * 8.0
+                + tier_bonus
+                + avg_sc * 0.35
+                + (p1[6] + p2[6]) * 0.12
+                + (p1[5] + p2[5]) * 0.05
+                + (p1[7] + p2[7]) * 0.10
+                + sp_score_bonus
+            )
+            scored.append((-round(base_ev, 1), -total_compat, -round(avg_sc, 1), idx, p1[0], p2[0]))
+        scored.sort()
+        selected: list[dict] = []
+        for _, _, _, _, n1, n2 in scored[:top_k]:
             ev = evaluate_compatibility(
                 core_id, n1, n2, rel_scores, rules, rec_stats,
                 plan_mode=norm_mode, target_pos=eff_target_pos, native_pos=native_pos,
             )
-            pure_own_combos.append(ev)
-    pure_own_top = _finalize_combos(pure_own_combos, top_k=5)
+            ev["is_max_rainbow_alt"] = False
+            ev["delta_vs_score_top1"] = None
+            selected.append(ev)
+        return selected
+
+    def _select_and_materialize_combat(pair_infos: list[tuple[tuple, tuple]], top_k: int = 5) -> list[dict]:
+        if not pair_infos:
+            return []
+        # 元素：(eval_score_r, base_eval_r, total_compat, avg_note_score_r, pos_apt_count, p_rainbow, combat_eval_r, n1, n2)
+        records: list[tuple[float, float, int, float, int, float, float, dict, dict]] = []
+        has_target_pos = bool(eff_target_pos)
+        for p1, p2 in pair_infos:
+            total_compat = p1[2] + p2[2] + p1[3] + p2[3]
+            exp_trig, tier_bonus, sp_mult, pos_mult = get_compat_metrics(total_compat)
+            avg_sc = (p1[4] + p2[4]) / 2.0
+            sp_score_bonus = (p1[8] + p2[8]) * sp_mult * SUPERPOWER_EVAL_WEIGHT
+            base_ev = (
+                exp_trig * 8.0
+                + tier_bonus
+                + avg_sc * 0.35
+                + (p1[6] + p2[6]) * 0.12
+                + (p1[5] + p2[5]) * 0.05
+                + (p1[7] + p2[7]) * 0.10
+                + sp_score_bonus
+            )
+            pa_has1, pa_trig1 = p1[9], p1[10]
+            pa_has2, pa_trig2 = p2[9], p2[10]
+            pos_apt_cnt = int(pa_has1) + int(pa_has2)
+            p1_eff = min(0.95, pa_trig1 * pos_mult) if pa_has1 else 0.0
+            p2_eff = min(0.95, pa_trig2 * pos_mult) if pa_has2 else 0.0
+            apt_out = get_apt_outcome(p1_eff, p2_eff, is_cross_pos)
+            combat_attr_bonus = round(p1[12] + p2[12], 1)
+
+            sk1_b, sk2_b = p1[13], p2[13]
+            if (
+                p1[14]
+                and p2[14]
+                and ((p1[15] > 0 and p1[15] == p2[15]) or (p1[16] and p1[16] == p2[16]))
+            ):
+                if sk1_b > 0.0 and sk2_b > 0.0:
+                    hi_b, lo_b = (sk1_b, sk2_b) if sk1_b >= sk2_b else (sk2_b, sk1_b)
+                    skill_eval_bonus = round(hi_b + lo_b * 0.20, 1)
+                else:
+                    skill_eval_bonus = round(min(sk1_b, sk2_b) if (sk1_b < 0.0 and sk2_b < 0.0) else (sk1_b + sk2_b), 1)
+            else:
+                skill_eval_bonus = round(sk1_b + sk2_b, 1)
+
+            raw_combat = base_ev + (apt_out["apt_eval_bonus"] if has_target_pos else 0.0) + combat_attr_bonus + skill_eval_bonus
+            base_ev_r = round(base_ev, 1)
+            combat_ev_r = round(raw_combat, 1)
+            avg_sc_r = round(avg_sc, 1)
+            records.append((combat_ev_r, base_ev_r, total_compat, avg_sc_r, pos_apt_cnt, apt_out["p_rainbow"], combat_ev_r, p1[0], p2[0]))
+
+        # 与原 _finalize_combos 严格同序：先求 score_top1，再稳定排序
+        score_top1_rec = max(records, key=lambda x: (x[1], x[2], x[3]))
+        records.sort(key=lambda x: (-x[0], -x[2], -x[3]))
+        sel_recs = list(records[:top_k])
+        rainbow_alt_key: Optional[tuple[str, str]] = None
+
+        if not is_cross_pos and has_target_pos:
+            top3_has_dual = any(r[4] >= 2 for r in sel_recs[:3])
+            if not top3_has_dual:
+                floor_base = float(score_top1_rec[1]) - 320.0
+                dual_cands = [
+                    r for r in records
+                    if r[4] >= 2
+                    and (r[2] >= 20 or float(r[1]) >= floor_base)
+                    and float(r[1]) >= floor_base - 80.0
+                ]
+                if dual_cands:
+                    best_dual = max(dual_cands, key=lambda x: (x[5], x[6], x[1]))
+                    dual_key = _pair_key_raw(best_dual[7], best_dual[8])
+                    rainbow_alt_key = dual_key
+                    existing_idx = next(
+                        (i for i, r in enumerate(sel_recs) if _pair_key_raw(r[7], r[8]) == dual_key),
+                        None,
+                    )
+                    if existing_idx is None:
+                        if len(sel_recs) >= top_k:
+                            sel_recs[-1] = best_dual
+                        else:
+                            sel_recs.append(best_dual)
+
+        score_top1 = evaluate_compatibility(
+            core_id, score_top1_rec[7], score_top1_rec[8], rel_scores, rules, rec_stats,
+            plan_mode=norm_mode, target_pos=eff_target_pos, native_pos=native_pos,
+        )
+        score_top1_key = _combo_pair_key(score_top1)
+
+        selected: list[dict] = []
+        for r in sel_recs:
+            if _pair_key_raw(r[7], r[8]) == score_top1_key and r[7] is score_top1_rec[7] and r[8] is score_top1_rec[8]:
+                ev = dict(score_top1)
+            else:
+                ev = evaluate_compatibility(
+                    core_id, r[7], r[8], rel_scores, rules, rec_stats,
+                    plan_mode=norm_mode, target_pos=eff_target_pos, native_pos=native_pos,
+                )
+            cur_key = _combo_pair_key(ev)
+            ev["is_max_rainbow_alt"] = bool(rainbow_alt_key is not None and cur_key == rainbow_alt_key)
+            is_same = (cur_key == score_top1_key)
+            base_d = round(float(ev["base_eval_score"]) - float(score_top1["base_eval_score"]), 1)
+            apt_d = round(float(ev["apt_eval_bonus"]) - float(score_top1["apt_eval_bonus"]), 1)
+            attr_d = round(float(ev.get("combat_attr_bonus") or 0.0) - float(score_top1.get("combat_attr_bonus") or 0.0), 1)
+            skill_d = round(float(ev.get("skill_eval_bonus") or 0.0) - float(score_top1.get("skill_eval_bonus") or 0.0), 1)
+            net_d = round(base_d + apt_d + attr_d + skill_d, 1)
+            ev["delta_vs_score_top1"] = {
+                "is_same_as_score_top1": is_same,
+                "base_delta": base_d,
+                "apt_delta": apt_d,
+                "attr_delta": attr_d,
+                "skill_delta": skill_d,
+                "net_delta": net_d,
+                "score_top1_eval": score_top1["base_eval_score"],
+            }
+            selected.append(ev)
+        return selected
+
+    _select_combos = _select_and_materialize_combat if norm_mode == "combat" else _select_and_materialize_score
+
+    # 1. 纯自备组合 (2 Own Notes，且两本笔记原主人不可相同)
+    pure_own_pairs = [
+        (own_infos[i], own_infos[j])
+        for i in range(len(own_infos))
+        for j in range(i + 1, len(own_infos))
+        if own_infos[i][1] != own_infos[j][1]
+    ]
+    pure_own_top = _select_combos(pure_own_pairs, top_k=5)
 
     # 2. 1自备 + 1已知好友借用组合
-    borrow_combos = []
-    for n1 in own_cand:
-        for nb in borrow_cand:
-            if int(n1["actor_id"]) == int(nb["actor_id"]):
-                continue
-            ev = evaluate_compatibility(
-                core_id, n1, nb, rel_scores, rules, rec_stats,
-                plan_mode=norm_mode, target_pos=eff_target_pos, native_pos=native_pos,
-            )
-            borrow_combos.append(ev)
-    borrow_top = _finalize_combos(borrow_combos, top_k=5)
+    borrow_pairs = [
+        (p1, pb)
+        for p1 in own_infos
+        for pb in borrow_infos
+        if p1[1] != pb[1]
+    ]
+    borrow_top = _select_combos(borrow_pairs, top_k=5)
 
     # 3. 助战淘金指南：固定手头最契合的 1 本自备笔记，推荐去好友/社团列表里搜哪几位高相性球员
-    rel_map = rel_scores.get(int(core_id), {})
     best_single_own = None
     best_single_val = -1
     for n1 in own_list:
-        aid = int(n1["actor_id"])
-        r1 = 0 if aid == core_id else int(rel_map.get(aid, 0))
-        b1 = calc_harmony_bonus(get_note_harmony_stars(n1, core_id))
-        v = (r1 + b1) * 15 + int(n1["score"]) * 0.2
+        info1 = _get_core_note_info(n1)
+        v = (info1[2] + info1[3]) * 15 + info1[4] * 0.2
         if v > best_single_val:
             best_single_val = v
             best_single_own = n1
 
     scout_targets = []
     if best_single_own:
-        own_aid = int(best_single_own["actor_id"])
-        b1_own = calc_harmony_bonus(get_note_harmony_stars(best_single_own, core_id))
-        own_contrib = (0 if own_aid == core_id else int(rel_map.get(own_aid, 0))) + b1_own
+        own_info = _get_core_note_info(best_single_own)
+        own_aid = own_info[1]
+        own_contrib = own_info[2] + own_info[3]
         candidates = []
         for cid, cinfo in chars.items():
             if cid in (core_id, own_aid):
@@ -4937,7 +5206,6 @@ def recommend_notes_for_character(
 
     # 4. 全图鉴通用高相性双搭档参考（严格经 evaluate_compatibility 实算，供空笔记池冷启动优雅降级与规划器参考）
     is_empty_pool = (len(own_list) == 0 and len(borrow_list) == 0)
-    generic_combos = []
     released_partners = []
     for cid, cinfo in chars.items():
         if int(cid) == int(core_id):
@@ -4948,8 +5216,18 @@ def recommend_notes_for_character(
         released_partners.append((r_score, int(cid), cinfo))
     released_partners.sort(key=lambda x: (-x[0], x[1]))
     top_partners = released_partners[:10]
+    generic_rank_items = []
     for i in range(len(top_partners)):
-        _r1, cid1, cinfo1 = top_partners[i]
+        r1, cid1, cinfo1 = top_partners[i]
+        for j in range(i + 1, len(top_partners)):
+            r2, cid2, cinfo2 = top_partners[j]
+            tc = r1 + r2
+            exp_trig, tier_bonus, _, _ = get_compat_metrics(tc)
+            ev_r = round(exp_trig * 8.0 + tier_bonus, 1)
+            generic_rank_items.append((-tc, -ev_r, cid1, cid2, cinfo1, cinfo2))
+    generic_rank_items.sort()
+    generic_combos = []
+    for _, _, cid1, cid2, cinfo1, cinfo2 in generic_rank_items[:5]:
         v_n1 = {
             "actor_id": cid1,
             "actor_name": cinfo1.get("short_name") or str(cid1),
@@ -4959,20 +5237,16 @@ def recommend_notes_for_character(
             "cap_bonuses": {},
             "stat_bonuses": {},
         }
-        for j in range(i + 1, len(top_partners)):
-            _r2, cid2, cinfo2 = top_partners[j]
-            v_n2 = {
-                "actor_id": cid2,
-                "actor_name": cinfo2.get("short_name") or str(cid2),
-                "rank": 0,
-                "score": 0,
-                "harmony_targets": {},
-                "cap_bonuses": {},
-                "stat_bonuses": {},
-            }
-            ev = evaluate_compatibility(core_id, v_n1, v_n2, rel_scores, rules, rec_stats)
-            generic_combos.append(ev)
-    generic_combos.sort(key=lambda x: (-x["total_compat"], -x["eval_score"], x["note1"]["actor_id"], x["note2"]["actor_id"]))
+        v_n2 = {
+            "actor_id": cid2,
+            "actor_name": cinfo2.get("short_name") or str(cid2),
+            "rank": 0,
+            "score": 0,
+            "harmony_targets": {},
+            "cap_bonuses": {},
+            "stat_bonuses": {},
+        }
+        generic_combos.append(evaluate_compatibility(core_id, v_n1, v_n2, rel_scores, rules, rec_stats))
 
     return {
         "character": char_obj,
@@ -5509,11 +5783,15 @@ def compute_breeding_cycle_data(chars: dict, rules: dict, rel_scores: dict, pool
             if val > old_val:
                 best_own_by_char[aid] = n
 
-    # 1. 刷笔记枢纽角色排行
+    # 1. 刷笔记枢纽角色排行（共享跨角色笔记元数据预提取缓存，数值与单人调用 100% 一致）
+    shared_eval_cache = _build_note_eval_shared_cache(
+        rules,
+        list(pool.get("own_notes", {}).values()) + list(pool.get("borrowed_notes", {}).values()),
+    )
     ranking = []
     adv_cache: dict[int, dict] = {}
     for x in owned_ids:
-        adv_x = recommend_notes_for_character(x, chars, rules, rel_scores, pool)
+        adv_x = recommend_notes_for_character(x, chars, rules, rel_scores, pool, _shared_cache=shared_eval_cache)
         adv_cache[x] = adv_x
         best_2own = adv_x["pure_own_combos"][0] if adv_x["pure_own_combos"] else None
         best_1b = adv_x["borrow_combos"][0] if adv_x["borrow_combos"] else None

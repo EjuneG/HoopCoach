@@ -1,6 +1,6 @@
 import { state, hooks } from "./state.js";
 import { $, esc, setConnBadge, renderMarkdown, syncSlidingPill, syncAllSliders, triggerTempClass, showNoteUndoToast, swapContentSmoothly } from "./utils.js";
-import { apiGet, loadCoreData, computeBoxPoolFingerprint } from "./api.js";
+import { apiGet, loadCoreData, computeBoxPoolFingerprint, invalidateCompatCache, scheduleCompatPrewarm } from "./api.js";
 import {
   isCelebrationEnabled,
   setCelebrationEnabled,
@@ -653,7 +653,7 @@ function bindEvents() {
       state.battlesData = null;
       state.battleDetailCache = {};
       state.battleCharCache = {};
-      await loadCoreData({ refreshPlanner: true });
+      await loadCoreData({ refreshPlanner: true, refreshCompat: true });
       if (state.view === "runs") {
         const allRuns = (state.overview && state.overview.runs) || [];
         if (state.compareIds.length === 2) {
@@ -666,7 +666,6 @@ function bindEvents() {
           selectRun(allRuns[allRuns.length - 1].run_id);
         }
       }
-      if (state.view === "compat") ensureCompatReady();
       if (state.view === "battles") hooks.ensureBattlesReady?.(true);
       if (state.liveDrawerOpen) pollLiveNow();
 
@@ -808,6 +807,10 @@ function bindEvents() {
 
   // 相性查询沙盒与工作台控制
   $("btn-compat-autofill").addEventListener("click", () => {
+    if (!state.compat) {
+      ensureCompatReady();
+      return;
+    }
     const [sA, sB] = findBestAutoPairForCore(state.compatCoreId);
     state.compatSlotA = sA;
     state.compatSlotB = sB;
@@ -1147,8 +1150,13 @@ async function handleAutoSyncMeta(rawMeta) {
           selectRun(state.selectedRunId);
         }
       }
+      if (boxPoolChanged || poolsChanged) {
+        invalidateCompatCache();
+      }
       if (state.view === "compat") {
-        ensureCompatReady();
+        ensureCompatReady({ force: boxPoolChanged || poolsChanged });
+      } else if ((boxPoolChanged || poolsChanged) && state.online) {
+        scheduleCompatPrewarm(1000);
       }
     }
 

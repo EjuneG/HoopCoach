@@ -794,6 +794,288 @@ class TestDashboardCompatibility(unittest.TestCase):
         self.assertIsNotNone(d0)
         self.assertAlmostEqual(d0["base_delta"] + d0["apt_delta"] + d0["attr_delta"] + d0["skill_delta"], d0["net_delta"], places=1)
 
+    def test_compatibility_data_cache_hit_invalidation_and_mutation_isolation(self) -> None:
+        """验证 DashboardEngine.get_compatibility_data() 指纹缓存命中、隔离防污染与双路径失效。"""
+        import json
+        import tempfile
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pool_path = os.path.join(tmp, "note_pool.json")
+            ov_path = os.path.join(tmp, "note_overrides.json")
+            runs_path = os.path.join(tmp, "detailed_runs.json")
+            with open(runs_path, "w", encoding="utf-8") as f:
+                json.dump([], f)
+            with open(pool_path, "w", encoding="utf-8") as f:
+                json.dump({
+                    "owned_actors": [1002, 1007, 1030],
+                    "own_notes": {
+                        "n1": {
+                            "note_id": "n1",
+                            "actor_id": 1007,
+                            "actor_name": "山堂",
+                            "rank": 7,
+                            "score": 610,
+                            "harmony_targets": {"1002": 2},
+                            "cap_bonuses": {"101": 100},
+                            "stat_bonuses": {"101": 40},
+                        }
+                    },
+                    "borrowed_notes": {},
+                }, f, ensure_ascii=False)
+
+            with (
+                patch.object(ds, "NOTE_POOL_FILE", pool_path),
+                patch.object(ds, "DETAILED_RUNS_FILE", runs_path),
+                patch.object(na, "NOTE_OVERRIDES_FILE", ov_path),
+            ):
+                eng = ds.DashboardEngine()
+                calls = {"n": 0}
+                orig_compute = eng._compute_compatibility_data
+
+                def _counting_compute():
+                    calls["n"] += 1
+                    return orig_compute()
+
+                eng._compute_compatibility_data = _counting_compute
+
+                # 1. 首次冷算，后续命中进程内缓存
+                d1 = eng.get_compatibility_data()
+                b1 = eng.get_compatibility_json_bytes()
+                d2 = eng.get_compatibility_data()
+                self.assertEqual(calls["n"], 1)
+                self.assertEqual(len(d1["own_notes"]), 1)
+                self.assertEqual(d1, d2)
+                self.assertEqual(b1, eng.get_compatibility_json_bytes())
+
+                # 2. 原地修改返回 dict 不污染缓存
+                d1["characters"].clear()
+                d1["own_notes"].clear()
+                d3 = eng.get_compatibility_data()
+                self.assertEqual(calls["n"], 1)
+                self.assertEqual(len(d3["characters"]), self.released_count)
+                self.assertEqual(len(d3["own_notes"]), 1)
+
+                # 3. invalidate_caches() 主动失效
+                eng.invalidate_caches()
+                _ = eng.get_compatibility_data()
+                self.assertEqual(calls["n"], 2)
+
+                # 4. 磁盘 NOTE_POOL_FILE 内容变更（size / mtime_ns 变化）自动感知并重算
+                with open(pool_path, "w", encoding="utf-8") as f:
+                    json.dump({
+                        "owned_actors": [1002, 1007, 1030],
+                        "own_notes": {
+                            "n1": {
+                                "note_id": "n1",
+                                "actor_id": 1007,
+                                "actor_name": "山堂",
+                                "rank": 7,
+                                "score": 610,
+                                "harmony_targets": {"1002": 2},
+                                "cap_bonuses": {"101": 100},
+                                "stat_bonuses": {"101": 40},
+                            },
+                            "n2": {
+                                "note_id": "n2",
+                                "actor_id": 1030,
+                                "actor_name": "真崎",
+                                "rank": 7,
+                                "score": 640,
+                                "harmony_targets": {"1002": 3},
+                                "cap_bonuses": {"105": 120},
+                                "stat_bonuses": {"105": 60},
+                            },
+                        },
+                        "borrowed_notes": {},
+                    }, f, ensure_ascii=False)
+                d4 = eng.get_compatibility_data()
+                self.assertEqual(calls["n"], 3)
+                self.assertEqual(len(d4["own_notes"]), 2)
+
+    def test_recommend_and_breeding_fast_path_zero_drift_against_brute_force(self) -> None:
+        """验证预提取热点路径在 score/combat/cross-pos 与 breeding 场景下 100% 数值与排序零漂移。"""
+        own_notes = {}
+        bor_notes = {}
+        actors = [1002, 1005, 1007, 1018, 1029, 1030, 1038]
+        for idx, aid in enumerate(actors):
+            cname = self.chars[aid]["short_name"]
+            own_notes[f"own_{idx}_a"] = {
+                "note_id": f"own_{idx}_a",
+                "actor_id": aid,
+                "actor_name": cname,
+                "rank": 7,
+                "score": 560 + idx * 17,
+                "precision_layer": "log_gt",
+                "harmony_targets": {"1002": (idx % 3) + 1} if aid != 1002 else {},
+                "harmony_entries": {"1002": [(idx % 3) + 1, 1]} if (aid != 1002 and idx % 2 == 0) else {},
+                "cap_bonuses": {"101": 80 + idx * 10, "105": 50},
+                "stat_bonuses": {"101": 30, "106": 25},
+                "special_entries": [
+                    {"entry_id": 314, "name": "经理的超能力", "star": (idx % 3) + 1, "type": 1},
+                    {"entry_id": 201 + (idx % 5), "name": "适性", "star": (idx % 3) + 1, "type": 3},
+                ],
+                "skill_entries": (
+                    [{"skill_id": 210376, "name": "看破擅长", "star": 2, "type": 6}]
+                    if idx % 2 == 0 else []
+                ),
+            }
+            bor_notes[f"bor_{idx}_a"] = {
+                "note_id": f"bor_{idx}_a",
+                "actor_id": aid,
+                "actor_name": cname,
+                "rank": 7,
+                "score": 590 + idx * 13,
+                "friend": f"好友{idx}",
+                "precision_layer": "log_gt",
+                "harmony_targets": {"1030": (idx % 3) + 1} if aid != 1030 else {},
+                "cap_bonuses": {"103": 90, "106": 70},
+                "stat_bonuses": {"103": 35, "106": 30},
+                "special_entries": [
+                    {"entry_id": 314, "name": "经理的超能力", "star": ((idx + 1) % 3) + 1, "type": 1},
+                    {"entry_id": 203, "name": "小前适性", "star": (idx % 3) + 1, "type": 3},
+                ],
+                "skill_entries": (
+                    [{"skill_id": 210376, "name": "看破擅长", "star": 1, "type": 6}]
+                    if idx % 3 == 0 else []
+                ),
+            }
+        pool = {
+            "min_kept_rank": 5,
+            "owned_actors": actors,
+            "own_notes": own_notes,
+            "borrowed_notes": bor_notes,
+        }
+
+        def _brute_force_top(core_id: int, plan_mode: str, target_pos: str) -> tuple[list[dict], list[dict]]:
+            cobj = self.chars[core_id]
+            rec_stats = na.get_char_rec_stat_ids(cobj)
+            native_pos = na.normalize_pos_code(cobj.get("best_pos") or "")
+            eff_tpos = na.normalize_pos_code(target_pos) if plan_mode == "combat" else native_pos
+            if not eff_tpos:
+                eff_tpos = native_pos
+            is_cross = bool(plan_mode == "combat" and eff_tpos and native_pos and eff_tpos != native_pos)
+            own_l = list(own_notes.values())
+            bor_l = list(bor_notes.values())
+
+            def _fin(combos: list[dict]) -> list[dict]:
+                if not combos:
+                    return []
+                st1 = max(combos, key=lambda x: (x["base_eval_score"], x["total_compat"], x["avg_note_score"]))
+                st1_k = tuple(sorted((str(st1["note1"]["note_id"]), str(st1["note2"]["note_id"]))))
+                combos.sort(key=lambda x: (-x["eval_score"], -x["total_compat"], -x["avg_note_score"]))
+                sel = list(combos[:5])
+                if plan_mode == "combat" and not is_cross and eff_tpos:
+                    if not any(int(c.get("pos_apt_count") or 0) >= 2 for c in sel[:3]):
+                        floor_b = float(st1["base_eval_score"]) - 320.0
+                        duals = [
+                            c for c in combos
+                            if int(c.get("pos_apt_count") or 0) >= 2
+                            and (int(c.get("total_compat") or 0) >= 20 or float(c["base_eval_score"]) >= floor_b)
+                            and float(c["base_eval_score"]) >= floor_b - 80.0
+                        ]
+                        if duals:
+                            bd = max(duals, key=lambda x: (x["p_rainbow"], x["combat_eval_score"], x["base_eval_score"]))
+                            bdk = tuple(sorted((str(bd["note1"]["note_id"]), str(bd["note2"]["note_id"]))))
+                            eidx = next((i for i, c in enumerate(sel) if tuple(sorted((str(c["note1"]["note_id"]), str(c["note2"]["note_id"])))) == bdk), None)
+                            if eidx is not None:
+                                sel[eidx]["is_max_rainbow_alt"] = True
+                            else:
+                                bd["is_max_rainbow_alt"] = True
+                                sel[-1] = bd
+                for c in sel:
+                    c.setdefault("is_max_rainbow_alt", False)
+                    if plan_mode == "combat":
+                        ck = tuple(sorted((str(c["note1"]["note_id"]), str(c["note2"]["note_id"]))))
+                        bd = round(float(c["base_eval_score"]) - float(st1["base_eval_score"]), 1)
+                        ad = round(float(c["apt_eval_bonus"]) - float(st1["apt_eval_bonus"]), 1)
+                        atd = round(float(c.get("combat_attr_bonus") or 0.0) - float(st1.get("combat_attr_bonus") or 0.0), 1)
+                        sd = round(float(c.get("skill_eval_bonus") or 0.0) - float(st1.get("skill_eval_bonus") or 0.0), 1)
+                        c["delta_vs_score_top1"] = {
+                            "is_same_as_score_top1": ck == st1_k,
+                            "base_delta": bd,
+                            "apt_delta": ad,
+                            "attr_delta": atd,
+                            "skill_delta": sd,
+                            "net_delta": round(bd + ad + atd + sd, 1),
+                            "score_top1_eval": st1["base_eval_score"],
+                        }
+                    else:
+                        c["delta_vs_score_top1"] = None
+                return sel
+
+            own_c = [
+                na.evaluate_compatibility(core_id, own_l[i], own_l[j], self.rel_scores, self.rules, rec_stats, plan_mode=plan_mode, target_pos=eff_tpos, native_pos=native_pos)
+                for i in range(len(own_l))
+                for j in range(i + 1, len(own_l))
+                if int(own_l[i]["actor_id"]) != int(own_l[j]["actor_id"])
+            ]
+            bor_c = [
+                na.evaluate_compatibility(core_id, n1, nb, self.rel_scores, self.rules, rec_stats, plan_mode=plan_mode, target_pos=eff_tpos, native_pos=native_pos)
+                for n1 in own_l
+                for nb in bor_l
+                if int(n1["actor_id"]) != int(nb["actor_id"])
+            ]
+            return _fin(own_c), _fin(bor_c)
+
+        for cid in (1002, 1005, 1030):
+            for mode, tpos in (("score", ""), ("combat", ""), ("combat", "SF")):
+                fast_adv = na.recommend_notes_for_character(
+                    cid, self.chars, self.rules, self.rel_scores, pool, plan_mode=mode, target_pos=tpos
+                )
+                bf_own, bf_bor = _brute_force_top(cid, mode, tpos)
+                self.assertEqual(fast_adv["pure_own_combos"], bf_own, f"pure_own 漂移: cid={cid} mode={mode} tpos={tpos}")
+                self.assertEqual(fast_adv["borrow_combos"], bf_bor, f"borrow 漂移: cid={cid} mode={mode} tpos={tpos}")
+
+        # 共享缓存 vs 无共享缓存的 compute_breeding_cycle_data 结果完全一致
+        br_shared = na.compute_breeding_cycle_data(self.chars, self.rules, self.rel_scores, pool)
+        self.assertEqual(len(br_shared["hub_ranking"]), len(actors))
+        for item in br_shared["hub_ranking"]:
+            ref_adv = na.recommend_notes_for_character(item["actor_id"], self.chars, self.rules, self.rel_scores, pool)
+            top_own = ref_adv["pure_own_combos"][0] if ref_adv["pure_own_combos"] else None
+            self.assertEqual(item["best_2own"]["total_compat"], top_own["total_compat"])
+
+    def test_dashboard_http_server_queue_and_deferred_task_cancellation(self) -> None:
+        """验证 DashboardHTTPServer 扩大并发监听队列且停服时自动取消未到期延迟后台任务。"""
+        import threading
+        import time
+
+        srv = ds.DashboardHTTPServer(("127.0.0.1", 0), ds.make_handler(self.engine, ds.LiveMonitor(self.engine, auto_sync_enabled=False)))
+        self.assertGreaterEqual(srv.request_queue_size, 64)
+        self.assertTrue(srv.daemon_threads)
+
+        fired_early = threading.Event()
+        fired_cancelled = threading.Event()
+        srv.schedule_deferred_task(0.02, fired_early.set)
+        srv.schedule_deferred_task(0.40, fired_cancelled.set)
+        self.assertTrue(fired_early.wait(timeout=1.0), "短延迟任务应正常执行")
+
+        srv.server_close()
+        time.sleep(0.45)
+        self.assertFalse(fired_cancelled.is_set(), "server_close() 应取消尚未触发的延迟后台任务")
+
+    def test_frontend_startup_decoupling_and_offline_snapshot_lazy_fallback(self) -> None:
+        """静态守卫：首屏不无条件预载 snapshot.js 且不阻塞 /api/compatibility，同时保留离线快照动态降级。"""
+        idx_path = os.path.join(ROOT_DIR, "dashboard", "index.html")
+        api_path = os.path.join(ROOT_DIR, "dashboard", "js", "api.js")
+        with open(idx_path, "r", encoding="utf-8") as f:
+            idx_html = f.read()
+        with open(api_path, "r", encoding="utf-8") as f:
+            api_js = f.read()
+
+        self.assertNotIn('src="data/snapshot.js"', idx_html, "index.html 不应在线无条件预加载 700KB+ snapshot.js")
+        self.assertIn('src="js/main.js"', idx_html)
+        self.assertIn("ensureOfflineSnapshotLoaded", api_js)
+        self.assertIn('sc.src = "data/snapshot.js"', api_js)
+        self.assertIn("ensureCompatDataLoaded", api_js)
+        # 确认 loadCoreData() 的首屏 Promise.all 中已移除 /api/compatibility
+        core_slice = api_js.split("export async function loadCoreData", 1)[1]
+        promise_all_slice = core_slice.split("Promise.all([", 1)[1].split("])", 1)[0]
+        self.assertNotIn("/api/compatibility", promise_all_slice)
+        self.assertIn("/api/overview", promise_all_slice)
+        self.assertIn("/api/box", promise_all_slice)
+        self.assertIn("/api/plans", promise_all_slice)
+
 
 if __name__ == "__main__":
     unittest.main()

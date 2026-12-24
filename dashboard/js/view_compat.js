@@ -3,7 +3,9 @@ import { $, esc, avatarHtml, noteTierName, noteTierBadgeHtml, noteTierTextColor,
 
 let _prevSandboxSig = null;
 let _pickerCloseTimer = null;
-import { apiGet } from "./api.js";
+let _pendingCompatAutoFill = false;
+let _pendingCompatCombo = null;
+import { apiGet, ensureCompatDataLoaded } from "./api.js";
 
 export function getCompatChar(cid) {
   if (!state.compat || !cid) return null;
@@ -316,18 +318,53 @@ export function syncCompatCoreFromLive(liveData = state.liveLast, shouldRender =
   return changed;
 }
 
-export function ensureCompatReady() {
-  syncCompatModeSeg();
-  if (!state.compat) {
-    const loadingHtml = '<div class="empty-state">正在加载全角色相性矩阵…</div>';
-    const slotsEl = $("compat-sandbox-slots");
-    const revEl = $("compat-reverse-body");
-    const brEl = $("compat-breeding-body");
-    if (slotsEl) slotsEl.innerHTML = loadingHtml;
-    if (revEl) revEl.innerHTML = loadingHtml;
-    if (brEl) brEl.innerHTML = loadingHtml;
-    return;
+function _resolveCompatNoteSlot(n) {
+  if (!n || !n.actor_id) return null;
+  if (n.note_id) {
+    const exact = findCompatNoteById(n.note_id);
+    if (exact) return makeNoteSlot(exact);
   }
+  const candidates = getAllCompatNotes().filter((x) =>
+    Number(x.actor_id) === Number(n.actor_id) &&
+    (!n.rank || Number(x.rank) === Number(n.rank)) &&
+    (!n.score || Number(x.score) === Number(n.score)) &&
+    String(x.friend || "") === String(n.friend || "")
+  );
+  if (candidates.length) return makeNoteSlot(candidates[0]);
+  if (n.rank) {
+    const fallbackNote = getBestNoteForActor(n.actor_id, !n.friend);
+    if (fallbackNote) return makeNoteSlot(fallbackNote);
+  }
+  return makeSimSlot(n.actor_id, 0);
+}
+
+function _renderCompatLoadingState(msgHtml) {
+  const slotsEl = $("compat-sandbox-slots");
+  const fwdEl = $("compat-forward-body");
+  const revEl = $("compat-reverse-body");
+  const brEl = $("compat-breeding-body");
+  if (slotsEl) slotsEl.innerHTML = msgHtml;
+  if (fwdEl) fwdEl.innerHTML = "";
+  if (revEl) revEl.innerHTML = msgHtml;
+  if (brEl) brEl.innerHTML = msgHtml;
+}
+
+function _finishEnsureCompatReady() {
+  if (!state.compat) return;
+  if (_pendingCompatCombo && Number(_pendingCompatCombo.charId) === Number(state.compatCoreId)) {
+    const pending = _pendingCompatCombo;
+    _pendingCompatCombo = null;
+    _pendingCompatAutoFill = false;
+    state.compatTargetPos = pending.targetPos || "";
+    state.compatSlotA = _resolveCompatNoteSlot(pending.note1);
+    state.compatSlotB = _resolveCompatNoteSlot(pending.note2);
+  } else if (_pendingCompatAutoFill) {
+    _pendingCompatAutoFill = false;
+    const [sA, sB] = findBestAutoPairForCore(state.compatCoreId);
+    state.compatSlotA = sA;
+    state.compatSlotB = sB;
+  }
+
   // 玩家尚未手动指定主力时，优先尝试自动对齐实时面板里的当前角色
   syncCompatCoreFromLive(state.liveLast, false);
   if (!getCompatChar(state.compatCoreId) && state.compat.characters.length) {
@@ -366,54 +403,80 @@ export function ensureCompatReady() {
   }
 }
 
+export function ensureCompatReady(opts = {}) {
+  const force = Boolean(opts && opts.force);
+  syncCompatModeSeg();
+  if (!state.compat || (force && state.online)) {
+    if (!state.compat) {
+      _renderCompatLoadingState('<div class="empty-state">正在加载全角色相性矩阵…</div>');
+    }
+    if (!state.online) return;
+    ensureCompatDataLoaded({ force }).then((data) => {
+      if (data && state.compat) {
+        if (state.view === "compat") {
+          _finishEnsureCompatReady();
+        }
+      } else if (!state.compat && state.view === "compat") {
+        _renderCompatLoadingState('<div class="empty-state">相性矩阵加载失败，请确认本地服务在线后点击右上角刷新重试。</div>');
+      }
+    });
+    return;
+  }
+  _finishEnsureCompatReady();
+}
+
 export function openCompatForCore(charId, autoFill) {
+  _pendingCompatCombo = null;
   state.compatCoreId = Number(charId);
   state.compatCoreManual = true;
-  if (autoFill && state.compat) {
-    const [sA, sB] = findBestAutoPairForCore(state.compatCoreId);
-    state.compatSlotA = sA;
-    state.compatSlotB = sB;
+  if (autoFill) {
+    if (state.compat) {
+      _pendingCompatAutoFill = false;
+      const [sA, sB] = findBestAutoPairForCore(state.compatCoreId);
+      state.compatSlotA = sA;
+      state.compatSlotB = sB;
+    } else {
+      _pendingCompatAutoFill = true;
+      state.compatSlotA = null;
+      state.compatSlotB = null;
+    }
+  } else {
+    _pendingCompatAutoFill = false;
   }
   state.compatSubMode = "forward";
   syncCompatModeSeg();
   hooks.switchView?.("compat");
-  renderCompatView();
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
 export function openCompatForCombo(charId, note1, note2, opts = {}) {
+  _pendingCompatAutoFill = false;
   state.compatCoreId = Number(charId);
   state.compatCoreManual = true;
   state.compatTargetPos = String(opts.targetPos || "").trim().toUpperCase();
-  const resolveSlot = (n) => {
-    if (!n || !n.actor_id) return null;
-    if (n.note_id) {
-      const exact = findCompatNoteById(n.note_id);
-      if (exact) return makeNoteSlot(exact);
-    }
-    const candidates = getAllCompatNotes().filter((x) =>
-      Number(x.actor_id) === Number(n.actor_id) &&
-      (!n.rank || Number(x.rank) === Number(n.rank)) &&
-      (!n.score || Number(x.score) === Number(n.score)) &&
-      String(x.friend || "") === String(n.friend || "")
-    );
-    if (candidates.length) return makeNoteSlot(candidates[0]);
-    if (n.rank) {
-      const fallbackNote = getBestNoteForActor(n.actor_id, !n.friend);
-      if (fallbackNote) return makeNoteSlot(fallbackNote);
-    }
-    return makeSimSlot(n.actor_id, 0);
-  };
-  state.compatSlotA = resolveSlot(note1);
-  state.compatSlotB = resolveSlot(note2);
+  if (state.compat) {
+    _pendingCompatCombo = null;
+    state.compatSlotA = _resolveCompatNoteSlot(note1);
+    state.compatSlotB = _resolveCompatNoteSlot(note2);
+  } else {
+    _pendingCompatCombo = {
+      charId: Number(charId),
+      note1,
+      note2,
+      targetPos: state.compatTargetPos,
+    };
+    state.compatSlotA = null;
+    state.compatSlotB = null;
+  }
   state.compatSubMode = "forward";
   syncCompatModeSeg();
   hooks.switchView?.("compat");
-  renderCompatView();
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
 export function openCompatReverseForNote(noteId, actorId) {
+  _pendingCompatCombo = null;
+  _pendingCompatAutoFill = false;
   state.compatSubMode = "reverse";
   if (noteId) {
     state.compatRevType = "note";
@@ -427,8 +490,6 @@ export function openCompatReverseForNote(noteId, actorId) {
   state.compatRevData = null;
   syncCompatModeSeg();
   hooks.switchView?.("compat");
-  renderCompatView();
-  loadCompatReverseData();
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
