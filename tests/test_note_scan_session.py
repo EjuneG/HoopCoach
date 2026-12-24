@@ -1,0 +1,706 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+笔记跟拍会话状态机（`note_scan_session`）与单一真值时间水印防复活专项单测。
+覆盖：脏标时间戳防漂移、金框边界/防抖/混排自愈参数化矩阵、HUD 状态往返、清空视觉保护日志真值、
+v_nick 指纹漂移去重、异步 OCR 流水线、像素级垂直滚动追踪、路人助战过滤、Tab 切换锁绿、三档 min_rank 模式。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import random
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+from PIL import Image, ImageDraw
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SRC_DIR = os.path.join(ROOT_DIR, "src")
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+
+import equipment_advisor as ea  # noqa: E402
+import hud_badges  # noqa: E402
+import local_ocr  # noqa: E402
+import note_advisor as na  # noqa: E402
+import note_visual_scanner as nvs  # noqa: E402
+from _visual_test_helpers import (  # noqa: E402
+    build_synthetic_bag_frame,
+    build_synthetic_formation_frame,
+    make_mock_frame,
+    make_solid_img,
+)
+
+
+class TestNoteScanSessionFlow(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.matcher = nvs.get_default_avatar_matcher()
+        cls.matcher.ensure_loaded()
+
+    def test_ongoing_log_dirty_timestamp_no_drift(self):
+        """运行中日志持续追加刷新 file mtime 后，早于核销的旧脏标不再翻脏，新事件精准标脏。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = os.path.join(tmp, "Logs")
+            os.makedirs(log_dir, exist_ok=True)
+            lp = os.path.join(log_dir, "11_29___20_00_00___log.txt")
+            with open(lp, "w", encoding="utf-8") as f:
+                f.write("[11-29 20:05:10]:[INFO] card.sc_add_supactor {card_id = 1001}\n")
+                f.write("[11-29 20:05:12]:[INFO] note.sc_note_decompose_info {}\n")
+
+            ref_year = time.localtime().tm_year
+            ts_2005 = time.mktime((ref_year, 11, 29, 20, 5, 10, 0, 0, -1))
+            ts_2220_sweep = time.mktime((ref_year, 11, 29, 22, 20, 0, 0, 0, -1))
+            ts_2240_file = time.mktime((ref_year, 11, 29, 22, 40, 0, 0, 0, -1))
+
+            with open(lp, "a", encoding="utf-8") as f:
+                f.write("[11-29 22:40:00]:[INFO] heartbeat ping\n")
+            os.utime(lp, (ts_2240_file, ts_2240_file))
+
+            parsed = ea._scan_single_equip_log(lp, os.path.basename(lp), ts_2240_file, {})
+            self.assertEqual(len(parsed["dirty_events"]), 1)
+            self.assertAlmostEqual(parsed["dirty_events"][0]["mtime"], ts_2005, delta=2.0)
+            self.assertEqual(ea.compute_equip_freshness(parsed["dirty_events"], ts_2220_sweep)["state"], "verified")
+
+            ts_2235 = time.mktime((ref_year, 11, 29, 22, 35, 30, 0, 0, -1))
+            with open(lp, "a", encoding="utf-8") as f:
+                f.write("[11-29 22:35:30]:[INFO] card.sc_add_supactor {card_id = 1002}\n")
+            os.utime(lp, (ts_2240_file, ts_2240_file))
+            parsed2 = ea._scan_single_equip_log(lp, os.path.basename(lp), ts_2240_file, {})
+            self.assertAlmostEqual(parsed2["dirty_events"][0]["mtime"], ts_2235, delta=2.0)
+            self.assertEqual(ea.compute_equip_freshness(parsed2["dirty_events"], ts_2220_sweep)["state"], "dirty")
+
+    def test_high_tier_gold_boundary_continuity_and_debounce_matrix(self):
+        """合并验证：彩+红只录/露金即停、断层往回滚自愈、混排防呆/多帧自愈、边界防抖静止确认与幽灵卡淘汰。"""
+        with self.subTest(case="gold_boundary_and_legacy_gold_sweep"):
+            with tempfile.TemporaryDirectory() as tmp:
+                pool_file = os.path.join(tmp, "note_pool.json")
+                init_pool = {
+                    "owned_actors": [1002, 1007, 1015, 1046],
+                    "own_notes": {
+                        "800001": {"note_id": 800001, "actor_id": 1015, "actor_name": "绿川", "rank": 6, "score": 450, "last_seen": "11_29___01_00_00___log.txt"},
+                        "800002": {"note_id": 800002, "actor_id": 1046, "actor_name": "希雅", "rank": 5, "score": 331, "last_seen": "11_29___01_00_00___log.txt"},
+                    },
+                    "borrowed_notes": {},
+                    "archived_ids": [],
+                }
+                with open(pool_file, "w", encoding="utf-8") as f:
+                    json.dump(init_pool, f, ensure_ascii=False)
+
+                f1 = build_synthetic_bag_frame([
+                    {"actor_id": 1002, "score": 610, "rank": 7},
+                    {"actor_id": 1007, "score": 480, "rank": 6},
+                ])
+                f2 = build_synthetic_bag_frame([
+                    {"actor_id": 1007, "score": 480, "rank": 6},
+                    {"actor_id": 1010, "score": 376, "rank": 5},
+                ])
+                sess = nvs.NoteVisualScanSession(avatar_matcher=self.matcher)
+                sess.feed_image(f1, view_type="train_note_main_view_v2")
+                r2 = sess.feed_image(f2, view_type="train_note_main_view_v2")
+                self.assertTrue(r2["frame_result"]["reached_gold_boundary"])
+                self.assertTrue(sess.is_bucket_authoritative("own"))
+                tc = sess.total_tier_counts()
+                self.assertEqual((tc["rainbow"], tc["red"], tc["gold"]), (1, 1, 0))
+
+                res = sess.commit_to_pool(pool_file=pool_file)
+                self.assertTrue(res["buckets"]["own"]["authoritative_sweep"])
+                for nid in ("800001", "800002"):
+                    self.assertIn(nid, res["buckets"]["own"]["removed"])
+                p_after = na.load_note_pool(pool_file)
+                for nid in ("800001", "800002"):
+                    self.assertNotIn(nid, p_after["own_notes"])
+                    self.assertIn(nid, p_after.get("soft_archived_own") or {})
+
+                f_fr1 = build_synthetic_formation_frame("friend", [
+                    {"actor_id": 1030, "score": 640, "rank": 7, "friend": "岚山雨"},
+                    {"actor_id": 1021, "score": 590, "rank": 7, "friend": "顾倾予"},
+                    {"actor_id": 1007, "score": 550, "rank": 7, "friend": "九曜"},
+                    {"actor_id": 1002, "score": 480, "rank": 6, "friend": "天堂山"},
+                ])
+                f_fr2 = build_synthetic_formation_frame("friend", [
+                    {"actor_id": 1002, "score": 480, "rank": 6, "friend": "天堂山"},
+                    {"actor_id": 1012, "score": 330, "rank": 5, "friend": "新手好友"},
+                ])
+                no_ocr = local_ocr.LocalOcrEngine(backend=lambda _im, _lang: {"ok": False})
+                sess_fr = nvs.NoteVisualScanSession(avatar_matcher=self.matcher, ocr_engine=no_ocr)
+                sess_fr.feed_image(f_fr1, view_type="formation_train_note_select_view")
+                self.assertFalse(sess_fr.is_bucket_authoritative("friend"))
+                sess_fr.feed_image(f_fr2, view_type="formation_train_note_select_view")
+                self.assertTrue(sess_fr.is_bucket_authoritative("friend"))
+                self.assertEqual(sess_fr.buckets["friend"].tier_counts()["gold"], 0)
+                self.assertEqual(len(sess_fr.buckets["friend"].cards), 4)
+
+        with self.subTest(case="continuity_bridge_and_mixed_order_guard"):
+            f1 = build_synthetic_bag_frame([
+                {"actor_id": 1002, "score": 605, "rank": 7},
+                {"actor_id": 1007, "score": 560, "rank": 7},
+            ])
+            f2_gap = build_synthetic_bag_frame([
+                {"actor_id": 1021, "score": 410, "rank": 6},
+                {"actor_id": 1012, "score": 310, "rank": 5},
+            ])
+            f3_bridge = build_synthetic_bag_frame([
+                {"actor_id": 1007, "score": 560, "rank": 7},
+                {"actor_id": 1015, "score": 490, "rank": 6},
+                {"actor_id": 1021, "score": 410, "rank": 6},
+            ])
+            sess = nvs.NoteVisualScanSession(avatar_matcher=self.matcher)
+            sess.feed_image(f1, view_type="train_note_main_view_v2")
+            r2 = sess.feed_image(f2_gap, view_type="train_note_main_view_v2")
+            self.assertTrue(r2["continuity_broken"])
+            self.assertFalse(sess.is_bucket_authoritative("own"))
+
+            r3 = sess.feed_image(f3_bridge, view_type="train_note_main_view_v2")
+            self.assertFalse(r3["continuity_broken"])
+            self.assertTrue(r3["continuity_recovered"])
+            self.assertTrue(sess.is_bucket_authoritative("own"))
+            self.assertEqual(len(sess.buckets["own"].cards), 4)
+
+            f_mixed = build_synthetic_bag_frame([
+                {"actor_id": 1002, "score": 600, "rank": 7},
+                {"actor_id": 1010, "score": 376, "rank": 5},
+                {"actor_id": 1015, "score": 345, "rank": 6},
+            ])
+            sess_mix = nvs.NoteVisualScanSession(avatar_matcher=self.matcher)
+            rm = sess_mix.feed_image(f_mixed, view_type="train_note_main_view_v2")
+            self.assertTrue(rm["mixed_order_detected"])
+            self.assertIn("品质排序", rm["order_warning"])
+            self.assertFalse(sess_mix.is_bucket_authoritative("own"))
+
+        with self.subTest(case="debounce_static_confirm_mixed_heal_and_ghost_filter"):
+            imgs = [make_solid_img(i, (1920, 1080)) for i in range(4)]
+            c_r1 = {"actor_id": 1007, "actor_name": "闪堂", "score": 605, "rank": 7, "border_rank": 7, "confidence": 0.92, "row": 0, "col": 0, "bucket": "own"}
+            c_r2 = {"actor_id": 1030, "actor_name": "真崎", "score": 520, "rank": 6, "border_rank": 6, "confidence": 0.90, "row": 0, "col": 1, "bucket": "own"}
+            c_ghost = {"actor_id": 1011, "actor_name": "羽田", "score": 455, "rank": 6, "border_rank": 0, "confidence": 0.65, "row": 0, "col": 2, "bucket": "own"}
+            c_g_glitch = {"actor_id": 1009, "actor_name": "克拉丽丝", "score": 310, "rank": 5, "border_rank": 5, "confidence": 0.72, "row": 0, "col": 2, "bucket": "own"}
+            c_g_real = {"actor_id": 1020, "actor_name": "佐久间", "score": 320, "rank": 5, "border_rank": 5, "confidence": 0.88, "row": 1, "col": 0, "bucket": "own"}
+
+            frames = [
+                make_mock_frame([c_r1, c_g_glitch, c_r2, c_ghost], reached_gold_boundary=True, reached_low_score_cutoff=True, full_screen_capacity=12),
+                make_mock_frame([c_r1, c_r2], full_screen_capacity=12),
+                make_mock_frame([c_r2, c_g_real], reached_gold_boundary=True, reached_low_score_cutoff=True, full_screen_capacity=12),
+            ]
+            sess = nvs.NoteVisualScanSession(
+                avatar_matcher=self.matcher, boundary_confirm_frames=2,
+                mixed_order_confirm_frames=2, debounce_ghost_cards=True,
+            )
+            with mock.patch.object(nvs, "scan_note_frame", side_effect=frames):
+                sess.feed_image(imgs[0], view_type="train_note_main_view_v2")
+                self.assertFalse(sess.is_bucket_authoritative("own"))
+                self.assertFalse(sess.buckets["own"].mixed_order_detected)
+                self.assertEqual(len(sess.buckets["own"].cards), 2)
+
+                sess.feed_image(imgs[1], view_type="train_note_main_view_v2")
+                self.assertEqual(sess.buckets["own"].boundary_streak, 0)
+                self.assertEqual(len(sess.buckets["own"].pending_cards), 0)
+                self.assertFalse(sess.is_bucket_authoritative("own"))
+
+                sess.feed_image(imgs[2], view_type="train_note_main_view_v2")
+                self.assertFalse(sess.is_bucket_authoritative("own"))
+                self.assertEqual(sess.buckets["own"].boundary_streak, 1)
+
+                r4 = sess.feed_image(imgs[2], view_type="train_note_main_view_v2")
+                self.assertTrue(r4.get("settled_confirm"))
+                self.assertTrue(sess.buckets["own"].gold_boundary_seen)
+                self.assertTrue(sess.is_bucket_authoritative("own"))
+                self.assertNotIn("own:1011:455", sess.buckets["own"].cards)
+
+            sess2 = nvs.NoteVisualScanSession(avatar_matcher=self.matcher, boundary_confirm_frames=2, mixed_order_confirm_frames=2)
+            mixed = make_mock_frame([
+                {"actor_id": 1009, "actor_name": "克拉丽丝", "score": 310, "rank": 5, "border_rank": 5, "confidence": 0.9, "row": 0, "col": 0, "bucket": "own"},
+                {"actor_id": 1007, "actor_name": "闪堂", "score": 605, "rank": 7, "border_rank": 7, "confidence": 0.95, "row": 0, "col": 1, "bucket": "own"},
+            ], full_screen_capacity=12)
+            clean = make_mock_frame([c_r1, c_r2], full_screen_capacity=12)
+            with mock.patch.object(nvs, "scan_note_frame", side_effect=[mixed, mixed, clean, clean]):
+                sess2.feed_image(imgs[0])
+                self.assertFalse(sess2.buckets["own"].mixed_order_detected)
+                sess2.feed_image(imgs[1])
+                self.assertTrue(sess2.buckets["own"].mixed_order_detected)
+                sess2.feed_image(imgs[2])
+                self.assertTrue(sess2.buckets["own"].mixed_order_detected)
+                sess2.feed_image(imgs[3])
+                self.assertFalse(sess2.buckets["own"].mixed_order_detected)
+
+    def test_live_scan_hud_state_roundtrip_and_center_badge_specs(self):
+        """跨端游戏内跟拍 HUD 状态共享文件读写、过期自动隐身与顶部居中胶囊规格。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            st_path = os.path.join(tmp, "live_scan_hud_state.json")
+            hud_badges.publish_live_scan_hud_state(
+                {
+                    "kind": "note", "active": True, "phase_state": "scanning",
+                    "rainbow_count": 12, "red_count": 18, "gold_count": 0, "continuity_broken": False,
+                },
+                ttl_sec=5.0, path=st_path,
+            )
+            loaded = hud_badges.read_active_live_scan_hud_state(path=st_path)
+            self.assertIsNotNone(loaded)
+            specs = hud_badges.build_live_scan_badge_specs(loaded)
+            self.assertEqual(len(specs), 1)
+            self.assertEqual((specs[0]["anchor"], specs[0]["style"]), ("center", "second"))
+            self.assertIn("彩12", specs[0]["right"])
+            self.assertIn("红18", specs[0]["right"])
+
+            tx, ty, _pw, _ph = hud_badges.compute_badge_position(
+                (0, 0, 1920, 1080), pw=420, ph=36,
+                rx=specs[0]["rx"], ry=specs[0]["ry"], anchor=specs[0]["anchor"],
+            )
+            self.assertEqual(tx, (1920 - 420) // 2)
+            self.assertGreaterEqual(ty, 4)
+
+            specs_warn = hud_badges.build_live_scan_badge_specs({
+                "kind": "note", "active": True, "phase_state": "warn",
+                "rainbow_count": 5, "red_count": 6, "continuity_broken": True,
+            })
+            self.assertEqual(specs_warn[0]["style"], "warn")
+            self.assertIn("往回微滚", specs_warn[0]["right"])
+            self.assertIsNone(hud_badges.read_active_live_scan_hud_state(now=time.time() + 30.0, path=st_path))
+
+    def test_clear_visual_notes_preserves_log_ground_truth(self):
+        """清空视觉重扫严格保留 Layer 1 日志真值，并支持按桶清空与单条删除 v_* 错卡。"""
+        with tempfile.TemporaryDirectory() as td:
+            pool_path = os.path.join(td, "note_pool.json")
+            vcache_path = os.path.join(td, "note_visual_cache.json")
+            pool = {
+                "owned_actors": [1007, 1030],
+                "own_notes": {
+                    "900001": {"note_id": "900001", "actor_id": 1007, "actor_name": "闪堂", "rank": 7, "score": 617, "precision_layer": "log_gt"},
+                    "v_own_bad1": {"note_id": "v_own_bad1", "actor_id": 1030, "actor_name": "真崎", "rank": 6, "score": 455, "precision_layer": "visual_front"},
+                    "v_own_bad2": {"note_id": "v_own_bad2", "actor_id": 1011, "actor_name": "羽田", "rank": 6, "score": 412, "precision_layer": "visual_front"},
+                },
+                "borrowed_notes": {
+                    "900099": {"note_id": "900099", "actor_id": 1030, "friend": "岚山雨", "rank": 7, "score": 647, "precision_layer": "log_gt"},
+                    "v_borrow_f1": {"note_id": "v_borrow_f1", "actor_id": 1007, "friend": "测试好友", "rank": 7, "score": 580, "borrow_sources": ["friend"], "precision_layer": "visual_front"},
+                    "v_borrow_fg": {"note_id": "v_borrow_fg", "actor_id": 1009, "friend": "双桶好友", "rank": 6, "score": 490, "borrow_sources": ["friend", "guild"], "precision_layer": "visual_front"},
+                },
+                "archived_ids": ["v_own_old", "900002"],
+                "bucket_sweeps": {"own": {"date": "2026-11-30"}, "friend": {"date": "2026-11-30"}},
+                "soft_archived_borrowed": {},
+            }
+            with open(pool_path, "w", encoding="utf-8") as f:
+                json.dump(pool, f, ensure_ascii=False)
+            with open(vcache_path, "w", encoding="utf-8") as f:
+                json.dump({"own_notes": {"v_own_bad1": {}}, "borrowed_notes": {"v_borrow_f1": {}}}, f, ensure_ascii=False)
+
+            self.assertFalse(na.clear_visual_notes(note_id="900001", pool_file=pool_path, visual_cache_file=vcache_path)["ok"])
+            r_one = na.clear_visual_notes(note_id="v_own_bad1", pool_file=pool_path, visual_cache_file=vcache_path)
+            self.assertTrue(r_one["ok"])
+            self.assertEqual((r_one["removed_own"], r_one["own_count"]), (["v_own_bad1"], 2))
+
+            r_fr = na.clear_visual_notes(bucket="friend", pool_file=pool_path, visual_cache_file=vcache_path)
+            self.assertTrue(r_fr["ok"])
+            self.assertEqual(r_fr["removed_borrowed"], ["v_borrow_f1"])
+            with open(pool_path, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            self.assertIn("900099", saved["borrowed_notes"])
+            self.assertEqual(saved["borrowed_notes"]["v_borrow_fg"]["borrow_sources"], ["guild"])
+
+            r_own = na.clear_visual_notes(bucket="own", pool_file=pool_path, visual_cache_file=vcache_path)
+            self.assertTrue(r_own["ok"])
+            self.assertEqual(r_own["removed_own"], ["v_own_bad2"])
+            with open(pool_path, "r", encoding="utf-8") as f:
+                saved2 = json.load(f)
+            self.assertEqual(list(saved2["own_notes"].keys()), ["900001"])
+            self.assertIn("900002", saved2["archived_ids"])
+
+    def test_borrow_v_nick_fuzzy_dedup_continuity_and_real_name_binding(self):
+        """好友 v_nick_* 滚屏漂移 1~10 bit 不分裂分身、不误报断层，同屏双人同分不误合并，入库绑定真名。"""
+        sess = nvs.NoteVisualScanSession(
+            avatar_matcher=self.matcher, boundary_confirm_frames=2,
+            mixed_order_confirm_frames=2, debounce_ghost_cards=True,
+        )
+        imgs = [make_solid_img(i, (1920, 1080)) for i in range(3)]
+        f1 = make_mock_frame([
+            {"actor_id": 1029, "actor_name": "羽濑川", "score": 705, "rank": 7, "border_rank": 7, "confidence": 0.92,
+             "friend": "v_nick_8989c1e5fefe8000", "nickname_fingerprint": "v_nick_8989c1e5fefe8000", "nickname_is_fallback": True, "row": 0, "col": 0},
+            {"actor_id": 1022, "actor_name": "稻叶", "score": 603, "rank": 7, "border_rank": 7, "confidence": 0.91,
+             "friend": "v_nick_e1aca4a5fefe1800", "nickname_fingerprint": "v_nick_e1aca4a5fefe1800", "nickname_is_fallback": True, "row": 0, "col": 1},
+        ], view_type="formation_train_note_select_view", bucket="friend", full_screen_capacity=4)
+        f2 = make_mock_frame([
+            {"actor_id": 1029, "actor_name": "羽濑川", "score": 705, "rank": 7, "border_rank": 7, "confidence": 0.93,
+             "friend": "v_nick_8989c1c5fefe8100", "nickname_fingerprint": "v_nick_8989c1c5fefe8100", "nickname_is_fallback": True, "row": 0, "col": 0},
+            {"actor_id": 1013, "actor_name": "百目鬼", "score": 717, "rank": 7, "border_rank": 7, "confidence": 0.90,
+             "friend": "v_nick_415252a7ffff4000", "nickname_fingerprint": "v_nick_415252a7ffff4000", "nickname_is_fallback": True, "row": 1, "col": 0},
+        ], view_type="formation_train_note_select_view", bucket="friend", full_screen_capacity=4)
+        f3 = make_mock_frame([
+            {"actor_id": 1013, "actor_name": "百目鬼", "score": 717, "rank": 7, "border_rank": 7, "confidence": 0.91,
+             "friend": "v_nick_415252a3ffff4000", "nickname_fingerprint": "v_nick_415252a3ffff4000", "nickname_is_fallback": True, "row": 0, "col": 0},
+            {"actor_id": 1007, "actor_name": "闪堂", "score": 476, "rank": 6, "border_rank": 6, "confidence": 0.90,
+             "friend": "足球教练", "nickname_fingerprint": "v_nick_1111222233334444", "nickname_is_fallback": False, "row": 1, "col": 0},
+            {"actor_id": 1007, "actor_name": "闪堂", "score": 476, "rank": 6, "border_rank": 6, "confidence": 0.90,
+             "friend": "忘情猪脚饭", "nickname_fingerprint": "v_nick_aaaabbbbccccdddd", "nickname_is_fallback": False, "row": 1, "col": 1},
+        ], view_type="formation_train_note_select_view", bucket="friend", full_screen_capacity=4)
+
+        with mock.patch.object(nvs, "scan_note_frame", side_effect=[f1, f2, f3]):
+            for im in imgs:
+                sess.feed_image(im)
+            self.assertFalse(sess.buckets["friend"].continuity_broken)
+            self.assertEqual(len(sess.buckets["friend"].cards), 5)
+
+        with tempfile.TemporaryDirectory() as td:
+            pool_path = os.path.join(td, "note_pool.json")
+            with open(pool_path, "w", encoding="utf-8") as f:
+                json.dump({
+                    "owned_actors": [], "own_notes": {},
+                    "borrowed_notes": {
+                        "777001": {
+                            "note_id": "777001", "actor_id": 1022, "actor_name": "稻叶",
+                            "rank": 7, "score": 603, "friend": "落翼之秋", "precision_layer": "log_gt",
+                        },
+                    },
+                    "archived_ids": [],
+                }, f, ensure_ascii=False)
+            self.assertTrue(sess.commit_to_pool(pool_file=pool_path)["ok"])
+            with open(pool_path, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            ina_keys = [k for k, v in saved["borrowed_notes"].items() if int(v.get("actor_id", 0)) == 1022 and int(v.get("score", 0)) == 603]
+            self.assertEqual(ina_keys, ["777001"])
+            self.assertEqual(saved["nickname_bindings"].get("v_nick_e1aca4a5fefe1800"), "落翼之秋")
+            self.assertEqual(len(saved["borrowed_notes"]), 5)
+
+    def test_async_ocr_pipeline_and_motion_gated_debounce_no_drop(self):
+        """快慢双轨：主循环零 OCR 阻塞 + conf=0.73 直接入库 + 异步 OCR 升格真名。"""
+        ocr_calls: list[str] = []
+
+        def _fake_ocr(_im, _lang=None):
+            ocr_calls.append("hit")
+            return "风波糖藕鱼"
+
+        sess = nvs.NoteVisualScanSession(
+            avatar_matcher=self.matcher, ocr_engine=local_ocr.LocalOcrEngine(backend=_fake_ocr),
+            boundary_confirm_frames=2, mixed_order_confirm_frames=2, debounce_ghost_cards=True, async_ocr=True,
+        )
+        try:
+            nick_crop = Image.new("RGB", (160, 40), (250, 250, 250))
+            fp1 = "v_nick_1122334455667788"
+            f1 = make_mock_frame([{
+                "actor_id": 1013, "actor_name": "百目鬼", "score": 717, "rank": 7, "border_rank": 7,
+                "confidence": 0.7324, "friend": fp1, "nickname_fingerprint": fp1,
+                "nickname_is_fallback": True, "_nick_crop": nick_crop, "row": 0, "col": 0,
+            }], view_type="formation_train_note_select_view", bucket="friend", full_screen_capacity=4)
+            f2 = make_mock_frame([{
+                "actor_id": 1013, "actor_name": "百目鬼", "score": 717, "rank": 7, "border_rank": 7,
+                "confidence": 0.7324, "friend": "风波糖藕鱼", "nickname_fingerprint": fp1,
+                "nickname_is_fallback": False, "row": 0, "col": 0,
+            }], view_type="formation_train_note_select_view", bucket="friend", full_screen_capacity=4)
+            with mock.patch.object(nvs, "scan_note_frame", side_effect=[f1, f2]):
+                sess.feed_image(make_solid_img(1, (1920, 1080)))
+                self.assertEqual(len(sess.buckets["friend"].cards), 1)
+                for stored in sess.buckets["friend"].cards.values():
+                    self.assertNotIn("_nick_crop", stored)
+                sess.flush_async_ocr(timeout=3.0)
+                self.assertGreaterEqual(len(ocr_calls), 1)
+                self.assertEqual([c["friend"] for c in sess.buckets["friend"].cards.values()], ["风波糖藕鱼"])
+        finally:
+            sess.close()
+
+    def test_visual_odometry_bridges_4card_page_flip_and_catches_real_skip(self):
+        """像素级垂直滚动追踪：4 卡翻页底边重叠自动桥接 0 断层；真跳多屏必报断层。"""
+        rng = random.Random(20261130)
+        canvas = Image.new("RGB", (64, 700), (240, 245, 250))
+        dr = ImageDraw.Draw(canvas)
+        for band in range(70):
+            y0 = band * 10
+            c1 = (rng.randint(25, 240), rng.randint(25, 240), rng.randint(25, 240))
+            c2 = (rng.randint(25, 240), rng.randint(25, 240), rng.randint(25, 240))
+            xa, xb = rng.randint(2, 16), rng.randint(32, 46)
+            dr.rectangle((xa, y0 + 1, xa + rng.randint(10, 18), y0 + 9), fill=c1)
+            dr.rectangle((xb, y0 + 1, min(62, xb + rng.randint(10, 18)), y0 + 9), fill=c2)
+
+        strip_p1 = canvas.crop((0, 0, 64, 230))
+        strip_p2 = canvas.crop((0, 211, 64, 441))
+        strip_p3 = canvas.crop((0, 470, 64, 700))
+
+        dy_ok, ncc_ok, mad_ok = nvs._estimate_viewport_scroll_dy_ncc(strip_p1, strip_p2, px_per_row_1080=2.0)
+        self.assertAlmostEqual(dy_ok, 422.0, delta=6.0)
+        self.assertGreaterEqual(ncc_ok, 0.90)
+        self.assertLessEqual(mad_ok, 5.0)
+        _dy_bad, ncc_bad, mad_bad = nvs._estimate_viewport_scroll_dy_ncc(strip_p2, strip_p3, px_per_row_1080=2.0)
+        self.assertTrue(ncc_bad < 0.84 or mad_bad > 14.0)
+
+        sess = nvs.NoteVisualScanSession(avatar_matcher=self.matcher)
+        frames = [
+            make_mock_frame([
+                {"actor_id": 1013, "actor_name": "百目鬼", "score": 717, "rank": 7, "border_rank": 7, "confidence": 0.8, "friend": "A", "row": 0, "col": 0},
+                {"actor_id": 1030, "actor_name": "真崎", "score": 707, "rank": 7, "border_rank": 7, "confidence": 0.8, "friend": "B", "row": 0, "col": 1},
+            ], view_type="formation_train_note_select_view", bucket="friend", layout_mode="real_4line", full_screen_capacity=4),
+            make_mock_frame([
+                {"actor_id": 1046, "actor_name": "希雅", "score": 702, "rank": 7, "border_rank": 7, "confidence": 0.8, "friend": "C", "row": 0, "col": 0},
+                {"actor_id": 1010, "actor_name": "早濑", "score": 700, "rank": 7, "border_rank": 7, "confidence": 0.8, "friend": "D", "row": 0, "col": 1},
+            ], view_type="formation_train_note_select_view", bucket="friend", layout_mode="real_4line", full_screen_capacity=4),
+            make_mock_frame([
+                {"actor_id": 1007, "actor_name": "闪堂", "score": 522, "rank": 7, "border_rank": 7, "confidence": 0.8, "friend": "Z", "row": 0, "col": 0},
+            ], view_type="formation_train_note_select_view", bucket="friend", layout_mode="real_4line", full_screen_capacity=4),
+        ]
+        with (
+            mock.patch.object(nvs, "scan_note_frame", side_effect=frames),
+            mock.patch.object(nvs, "_extract_viewport_strip", side_effect=[(strip_p1, 2.0, 434.0), (strip_p2, 2.0, 434.0), (strip_p3, 2.0, 434.0)]),
+        ):
+            self.assertFalse(sess.feed_image(make_solid_img(1, (1920, 1080)))["continuity_broken"])
+            r2 = sess.feed_image(make_solid_img(2, (1920, 1080)))
+            self.assertTrue(r2["pixel_continuous"])
+            self.assertFalse(r2["continuity_broken"])
+            r3 = sess.feed_image(make_solid_img(3, (1920, 1080)))
+            self.assertFalse(r3["pixel_continuous"])
+            self.assertTrue(r3["continuity_broken"])
+
+    def test_friend_stranger_filter_and_low_tier_ghost_cluster_and_distinct_real_name_merge(self):
+        """过滤无蓝标路人助战、底端纯紫/金卡不制造幽灵断层死锁、不同真名 ±1 分不误合、一人一卡多帧投票。"""
+        im_badge = Image.new("RGB", (600, 400), (255, 255, 255))
+        ImageDraw.Draw(im_badge).rectangle((250, 92, 360, 122), fill=(185, 215, 232))
+        self.assertTrue(nvs._has_real_friend_badge(im_badge, bx1=200, bw=140, ty=100))
+        self.assertFalse(nvs._has_real_friend_badge(Image.new("RGB", (600, 400), (255, 255, 255)), bx1=200, bw=140, ty=100))
+
+        sess = nvs.NoteVisualScanSession(
+            avatar_matcher=self.matcher, boundary_confirm_frames=1,
+            mixed_order_confirm_frames=1, include_gold_for_newbie=False,
+        )
+        f1 = make_mock_frame([
+            {"actor_id": 1037, "actor_name": "野上", "score": 325, "rank": 6, "border_rank": 6, "confidence": 0.95, "friend": "YAMI", "is_stranger_assist": False, "row": 0, "col": 0},
+            {"actor_id": 1019, "actor_name": "名雪", "score": 300, "rank": 5, "border_rank": 5, "confidence": 0.85, "friend": "金卡好友", "is_stranger_assist": False, "row": 0, "col": 1},
+            {"actor_id": 1013, "actor_name": "百目鬼", "score": 505, "rank": 6, "border_rank": 6, "confidence": 0.80, "friend": "v_nick_stranger", "is_stranger_assist": True, "row": 1, "col": 0},
+        ], view_type="formation_train_note_select_view", bucket="friend", reached_gold_boundary=True, reached_low_score_cutoff=True, full_screen_capacity=4)
+        f2 = make_mock_frame([
+            {"actor_id": 1020, "actor_name": "佐久间", "score": 221, "rank": 4, "border_rank": 4, "confidence": 0.80, "friend": "抽象艺术", "row": 0, "col": 0},
+        ], view_type="formation_train_note_select_view", bucket="friend", reached_gold_boundary=True, reached_low_score_cutoff=True, full_screen_capacity=4)
+        with mock.patch.object(nvs, "scan_note_frame", side_effect=[f1, f2]):
+            r1 = sess.feed_image(make_solid_img(1, (1920, 1080)))
+            self.assertFalse(r1["mixed_order_detected"])
+            self.assertEqual([c["friend"] for c in sess.buckets["friend"].cards.values()], ["YAMI"])
+            self.assertEqual(len(sess.buckets["friend"].stranger_keys_skipped), 1)
+            self.assertFalse(sess.feed_image(make_solid_img(2, (1920, 1080)))["continuity_broken"])
+            self.assertTrue(sess.is_bucket_authoritative("friend"))
+
+        with tempfile.TemporaryDirectory() as td:
+            pool_path = os.path.join(td, "note_pool.json")
+            res = na.merge_visual_note_scan(
+                [
+                    {"actor_id": 1007, "actor_name": "闪堂", "score": 476, "rank": 6, "friend": "忘情猪脚饭", "nickname_fingerprint": "v_nick_1111222233334444", "borrow_sources": ["guild"]},
+                    {"actor_id": 1007, "actor_name": "闪堂", "score": 475, "rank": 6, "friend": "小小的假假寒", "nickname_fingerprint": "v_nick_1111222233334445", "borrow_sources": ["guild"]},
+                ],
+                bucket="guild", pool_file=pool_path,
+            )
+            self.assertTrue(res["ok"])
+            with open(pool_path, "r", encoding="utf-8") as f:
+                self.assertEqual(sorted(v["friend"] for v in json.load(f)["borrowed_notes"].values()), ["小小的假假寒", "忘情猪脚饭"])
+
+        sess_v = nvs.NoteVisualScanSession(avatar_matcher=self.matcher)
+        votes = [
+            make_mock_frame([{"actor_id": 1007, "actor_name": "闪堂", "score": 476, "rank": 6, "border_rank": 6, "confidence": 0.85, "friend": "忘情猪脚饭", "row": 0, "col": 0}], view_type="formation_train_note_select_view", bucket="guild", full_screen_capacity=4),
+            make_mock_frame([{"actor_id": 1007, "actor_name": "闪堂", "score": 476, "rank": 6, "border_rank": 6, "confidence": 0.86, "friend": "忘情猪脚饭", "row": 0, "col": 0}], view_type="formation_train_note_select_view", bucket="guild", full_screen_capacity=4),
+            make_mock_frame([{"actor_id": 1009, "actor_name": "克拉丽丝", "score": 476, "rank": 6, "border_rank": 6, "confidence": 0.68, "friend": "忘情猪脚饭", "row": 0, "col": 0}], view_type="formation_train_note_select_view", bucket="guild", full_screen_capacity=4),
+        ]
+        with mock.patch.object(nvs, "scan_note_frame", side_effect=votes):
+            for i in range(3):
+                sess_v.feed_image(make_solid_img(i + 10, (1920, 1080)))
+            cards_g = sess_v.snapshot_bucket_cards("guild")
+            self.assertEqual(len(cards_g), 1)
+            self.assertEqual(cards_g[0]["actor_id"], 1007)
+            self.assertNotIn("_votes", cards_g[0])
+
+    def test_tab_switch_resets_unfinished_bucket_and_locks_green_bucket(self):
+        """先停协会半途 -> 切好友扫完亮绿 -> 切回协会顶部零假断层干净起跑；误切回已亮绿桶自动锁绿不打黄。"""
+        sess = nvs.NoteVisualScanSession(avatar_matcher=self.matcher, boundary_confirm_frames=1)
+        im_seq = [make_solid_img(i, (1920, 1080)) for i in range(6)]
+        frames = [
+            make_mock_frame([
+                {"actor_id": 1020, "actor_name": "佐久间", "score": 609, "rank": 7, "border_rank": 7, "confidence": 0.9, "friend": "蔡某", "row": 0, "col": 0},
+                {"actor_id": 1002, "actor_name": "龙宫寺", "score": 577, "rank": 7, "border_rank": 7, "confidence": 0.9, "friend": "邻座阿杜", "row": 0, "col": 1},
+            ], view_type="formation_train_note_select_view", bucket="guild", full_screen_capacity=4, clipped_slots=2),
+            make_mock_frame([
+                {"actor_id": 1013, "actor_name": "百目鬼", "score": 717, "rank": 7, "border_rank": 7, "confidence": 0.9, "friend": "风波糖藕鱼", "row": 0, "col": 0},
+                {"actor_id": 1030, "actor_name": "真崎", "score": 707, "rank": 7, "border_rank": 7, "confidence": 0.9, "friend": "不解语", "row": 0, "col": 1},
+            ], view_type="formation_train_note_select_view", bucket="friend", full_screen_capacity=4, clipped_slots=2),
+            make_mock_frame([
+                {"actor_id": 1030, "actor_name": "真崎", "score": 707, "rank": 7, "border_rank": 7, "confidence": 0.9, "friend": "不解语", "row": 0, "col": 0},
+                {"actor_id": 1007, "actor_name": "闪堂", "score": 320, "rank": 5, "border_rank": 5, "confidence": 0.9, "friend": "金卡好友", "row": 0, "col": 1},
+            ], view_type="formation_train_note_select_view", bucket="friend", reached_gold_boundary=True, reached_low_score_cutoff=True, full_screen_capacity=4),
+            make_mock_frame([
+                {"actor_id": 1046, "actor_name": "希雅", "score": 768, "rank": 7, "border_rank": 7, "confidence": 0.9, "friend": "一墨末末", "row": 0, "col": 0},
+                {"actor_id": 1002, "actor_name": "龙宫寺", "score": 756, "rank": 7, "border_rank": 7, "confidence": 0.9, "friend": "长亭晚雨初歇", "row": 0, "col": 1},
+            ], view_type="formation_train_note_select_view", bucket="guild", full_screen_capacity=4, clipped_slots=2),
+            make_mock_frame([
+                {"actor_id": 1002, "actor_name": "龙宫寺", "score": 756, "rank": 7, "border_rank": 7, "confidence": 0.9, "friend": "长亭晚雨初歇", "row": 0, "col": 0},
+                {"actor_id": 1020, "actor_name": "佐久间", "score": 221, "rank": 4, "border_rank": 4, "confidence": 0.9, "friend": "抽象艺术", "row": 0, "col": 1},
+            ], view_type="formation_train_note_select_view", bucket="guild", reached_gold_boundary=True, reached_low_score_cutoff=True, full_screen_capacity=4),
+            make_mock_frame([
+                {"actor_id": 1013, "actor_name": "百目鬼", "score": 717, "rank": 7, "border_rank": 7, "confidence": 0.9, "friend": "风波糖藕鱼", "row": 0, "col": 0},
+            ], view_type="formation_train_note_select_view", bucket="friend", full_screen_capacity=4),
+        ]
+        with mock.patch.object(nvs, "scan_note_frame", side_effect=frames):
+            for i in range(3):
+                sess.feed_image(im_seq[i])
+            self.assertTrue(sess.is_bucket_authoritative("friend"))
+
+            r4 = sess.feed_image(im_seq[3])
+            self.assertFalse(r4["continuity_broken"])
+            self.assertEqual(sorted(c["friend"] for c in sess.buckets["guild"].cards.values()), ["一墨末末", "长亭晚雨初歇"])
+
+            self.assertFalse(sess.feed_image(im_seq[4])["continuity_broken"])
+            self.assertTrue(sess.is_bucket_authoritative("guild"))
+
+            r6 = sess.feed_image(im_seq[5])
+            self.assertTrue(r6.get("bucket_locked_green"))
+            self.assertFalse(r6["continuity_broken"])
+            self.assertTrue(sess.is_bucket_authoritative("friend"))
+            self.assertEqual(len(sess.buckets["friend"].cards), 2)
+
+    def test_min_rank_toggle_modes_only_rainbow_default_and_with_gold(self):
+        """仅彩 / 彩红 / 彩红金三档跟拍边界与 HUD 浮条联动校验。"""
+        sess_rb = nvs.NoteVisualScanSession(
+            min_rank=7, include_gold_for_newbie=False, boundary_confirm_frames=1,
+            mixed_order_confirm_frames=1, debounce_ghost_cards=False, async_ocr=False,
+        )
+        f_rb = make_mock_frame([
+            {"actor_id": 1030, "actor_name": "真崎", "score": 650, "rank": 7, "border_rank": 7, "confidence": 0.95, "row": 0, "col": 0},
+            {"actor_id": 1011, "actor_name": "羽田", "score": 430, "rank": 6, "border_rank": 6, "confidence": 0.95, "row": 0, "col": 1},
+        ], layout_mode="classic")
+        with mock.patch.object(nvs, "scan_note_frame", return_value=f_rb):
+            self.assertTrue(sess_rb.feed_image(make_solid_img(1), force=True)["valid"])
+        self.assertTrue(sess_rb.is_bucket_authoritative("own"))
+        self.assertEqual((len(sess_rb.buckets["own"].cards), sess_rb.total_tier_counts()["rainbow"], sess_rb.total_tier_counts()["red"]), (1, 1, 0))
+        self.assertIn("仅彩", sess_rb.get_three_lights_status()["own"]["state_text"])
+
+        sess_gold = nvs.NoteVisualScanSession(
+            min_rank=5, include_gold_for_newbie=False, boundary_confirm_frames=1,
+            mixed_order_confirm_frames=1, debounce_ghost_cards=False, async_ocr=False,
+        )
+        f_gold = make_mock_frame([
+            {"actor_id": 1030, "actor_name": "真崎", "score": 650, "rank": 7, "border_rank": 7, "confidence": 0.95, "row": 0, "col": 0},
+            {"actor_id": 1011, "actor_name": "羽田", "score": 430, "rank": 6, "border_rank": 6, "confidence": 0.95, "row": 0, "col": 1},
+            {"actor_id": 1007, "actor_name": "闪堂", "score": 320, "rank": 5, "border_rank": 5, "confidence": 0.95, "row": 0, "col": 2},
+        ], layout_mode="classic", reached_gold_boundary=True, reached_low_score_cutoff=True)
+        f_purple = make_mock_frame([
+            {"actor_id": 1007, "actor_name": "闪堂", "score": 320, "rank": 5, "border_rank": 5, "confidence": 0.95, "row": 0, "col": 0},
+            {"actor_id": 1001, "actor_name": "澪奈", "score": 210, "rank": 4, "border_rank": 4, "confidence": 0.95, "row": 0, "col": 1},
+        ], layout_mode="classic", reached_gold_boundary=True, reached_low_score_cutoff=True)
+        with mock.patch.object(nvs, "scan_note_frame", return_value=f_gold):
+            sess_gold.feed_image(make_solid_img(2), force=True)
+        self.assertFalse(sess_gold.is_bucket_authoritative("own"))
+        self.assertEqual(sess_gold.total_tier_counts()["gold"], 1)
+        with mock.patch.object(nvs, "scan_note_frame", return_value=f_purple):
+            sess_gold.feed_image(make_solid_img(3), force=True)
+        self.assertTrue(sess_gold.is_bucket_authoritative("own"))
+        self.assertEqual(len(sess_gold.buckets["own"].cards), 3)
+        self.assertIn("彩+红+金", sess_gold.get_three_lights_status()["own"]["state_text"])
+
+        b7 = hud_badges.build_live_scan_badge_specs({"kind": "note", "active": True, "phase_state": "scanning", "min_rank": 7, "rainbow_count": 3, "red_count": 0, "gold_count": 0, "total_cards": 3})[0]
+        self.assertEqual(b7["left"], "跟拍仅彩")
+        self.assertIn("露红卡", b7["right"])
+        b5 = hud_badges.build_live_scan_badge_specs({"kind": "note", "active": True, "phase_state": "scanning", "min_rank": 5, "rainbow_count": 3, "red_count": 2, "gold_count": 1, "total_cards": 6})[0]
+        self.assertEqual(b5["left"], "彩红金")
+        self.assertIn("露紫卡", b5["right"])
+
+
+class TestSingleTruthWatermarkAndPruning(unittest.TestCase):
+    """验证单一真值时间水印防复活、新视觉胜旧日志、失效手动覆盖自动断根。"""
+
+    def test_log_rescan_never_resurrects_visual_pruned_notes_or_manual_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pool_file = os.path.join(tmp, "note_pool.json")
+            ov_file = os.path.join(tmp, "note_overrides.json")
+            docs_dir = os.path.join(tmp, "Documents")
+            log_dir = os.path.join(docs_dir, "Logs")
+            os.makedirs(log_dir, exist_ok=True)
+
+            old_ts = time.time() - 3600.0
+            tm_old = time.localtime(old_ts)
+            ts_prefix = time.strftime("[%m-%d %H:%M:%S]", tm_old)
+            log_path = os.path.join(log_dir, time.strftime("%m_%d___%H_%M_%S___log.txt", tm_old))
+            log_text = (
+                f"{ts_prefix} [EDU_MODEL] borrow_note_info = {{\n"
+                f'  abbr_info = {{ eid = 111, nick_name = "已删好友" }},\n'
+                f"  eid = 111, is_friend = true,\n"
+                f"  note_data = {{ entry = {{ [1] = {{ entry_id = 1, entry_star_id = 1, entry_type = 1, entry_value = {{ property_id = 101, property_value = 60 }} }} }}, entry_num = 10, initactor_id = 1007, is_locked = false, mark_type = 0, note_id = 800001, note_rank = 7, note_score = 620 }}\n"
+                f"}}\nedu_note_list = {{}}\n"
+                f"{ts_prefix} [EDU_MODEL] borrow_note_info = {{\n"
+                f'  abbr_info = {{ eid = 222, nick_name = "换卡大佬" }},\n'
+                f"  eid = 222, is_friend = true,\n"
+                f"  note_data = {{ entry = {{ [1] = {{ entry_id = 1, entry_star_id = 1, entry_type = 1, entry_value = {{ property_id = 101, property_value = 70 }} }} }}, entry_num = 12, initactor_id = 1002, is_locked = false, mark_type = 0, note_id = 800002, note_rank = 7, note_score = 650 }}\n"
+                f"}}\nedu_note_list = {{}}\n"
+                f"{ts_prefix} [EDU_MODEL] own_bag = {{\n"
+                f"  note_data = {{ entry = {{ [1] = {{ entry_id = 1, entry_star_id = 2, entry_type = 1, entry_value = {{ property_id = 101, property_value = 66 }} }} }}, entry_num = 12, initactor_id = 1030, is_locked = true, mark_type = 0, note_id = 700001, note_rank = 7, note_score = 640 }},\n"
+                f"  note_data = {{ entry = {{ [1] = {{ entry_id = 1, entry_star_id = 1, entry_type = 1, entry_value = {{ property_id = 102, property_value = 40 }} }} }}, entry_num = 8, initactor_id = 1015, is_locked = false, mark_type = 0, note_id = 700002, note_rank = 5, note_score = 310 }}\n"
+                f"}}\n"
+            )
+            with open(log_path, "w", encoding="utf-8") as f:
+                f.write(log_text)
+            os.utime(log_path, (old_ts, old_ts))
+
+            with open(ov_file, "w", encoding="utf-8") as f:
+                json.dump({
+                    "archived_own_note_ids": [],
+                    "archived_borrow_note_ids": [],
+                    "manual_borrow_overrides": {
+                        "900000000001033": {
+                            "note_id": 900000000001033, "actor_id": 1033, "actor_name": "卧云",
+                            "rank": 6, "score": 479, "friend": "Sinlem", "last_seen": "manual_confirmed",
+                            "borrow_sources": ["friend"],
+                        }
+                    },
+                }, f, ensure_ascii=False)
+
+            orig_pool, orig_ov = na.NOTE_POOL_CACHE_FILE, na.NOTE_OVERRIDES_FILE
+            try:
+                na.NOTE_POOL_CACHE_FILE = pool_file
+                na.NOTE_OVERRIDES_FILE = ov_file
+                chars, _, _, entries_cat = na.load_static_db()
+
+                p0 = na.sync_note_and_actor_pool(chars, entries_cat, docs_dir=docs_dir, log_dir=log_dir, force_rescan=True)
+                for nid in ("700001", "700002"):
+                    self.assertIn(nid, p0["own_notes"])
+                for nid in ("800001", "800002", "900000000001033"):
+                    self.assertIn(nid, p0["borrowed_notes"])
+
+                r_own = na.merge_visual_note_scan(
+                    [{"actor_id": 1030, "score": 640, "rank": 7}],
+                    bucket="own", authoritative_sweep=True, pool_file=pool_file,
+                )
+                r_fr = na.merge_visual_note_scan(
+                    [{"actor_id": 1046, "score": 710, "rank": 7, "friend": "换卡大佬", "borrow_sources": ["friend"]}],
+                    bucket="friend", authoritative_sweep=True, pool_file=pool_file,
+                )
+                self.assertIn("700002", r_own["removed"])
+                self.assertIn("800001", r_fr["soft_archived"])
+                self.assertIn("900000000001033", r_fr["soft_archived"])
+
+                with open(ov_file, "r", encoding="utf-8") as f:
+                    ov_after = json.load(f)
+                self.assertNotIn("900000000001033", ov_after.get("manual_borrow_overrides") or {})
+                self.assertTrue(ov_after["_lww_meta"]["manual_borrow"]["900000000001033"]["_deleted"])
+
+                p_after = na.sync_note_and_actor_pool(chars, entries_cat, docs_dir=docs_dir, log_dir=log_dir, force_rescan=True)
+                self.assertEqual(set(p_after["own_notes"].keys()), {"700001"})
+                for nid in ("800001", "800002", "900000000001033"):
+                    self.assertNotIn(nid, p_after["borrowed_notes"])
+                self.assertTrue(
+                    any(n["friend"] == "换卡大佬" and n["actor_id"] == 1046 and n["score"] == 710 for n in p_after["borrowed_notes"].values())
+                )
+
+                new_ts = time.time() + 60.0
+                tm_new = time.localtime(new_ts)
+                ts_new_prefix = time.strftime("[%m-%d %H:%M:%S]", tm_new)
+                new_log_path = os.path.join(log_dir, time.strftime("%m_%d___%H_%M_%S___log.txt", tm_new))
+                with open(new_log_path, "w", encoding="utf-8") as f:
+                    f.write(
+                        f"{ts_new_prefix} [EDU_MODEL] own_bag = {{\n"
+                        f"  note_data = {{ entry = {{ [1] = {{ entry_id = 1, entry_star_id = 3, entry_type = 1, entry_value = {{ property_id = 101, property_value = 80 }} }} }}, entry_num = 14, initactor_id = 1046, is_locked = true, mark_type = 0, note_id = 700003, note_rank = 7, note_score = 720 }}\n"
+                        f"}}\n"
+                    )
+                os.utime(new_log_path, (new_ts, new_ts))
+                p_new = na.sync_note_and_actor_pool(chars, entries_cat, docs_dir=docs_dir, log_dir=log_dir, force_rescan=False)
+                self.assertIn("700001", p_new["own_notes"])
+                self.assertIn("700003", p_new["own_notes"])
+                self.assertNotIn("700002", p_new["own_notes"])
+            finally:
+                na.NOTE_POOL_CACHE_FILE = orig_pool
+                na.NOTE_OVERRIDES_FILE = orig_ov
+
+
+if __name__ == "__main__":
+    unittest.main()

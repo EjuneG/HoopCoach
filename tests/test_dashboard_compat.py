@@ -9,6 +9,7 @@ Dashboard 笔记相性查询模块回归测试：
 
 import json
 import os
+import re
 import subprocess
 import sys
 import unittest
@@ -17,10 +18,13 @@ from unittest.mock import patch
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC_DIR = os.path.join(ROOT_DIR, "src")
-if SRC_DIR not in sys.path:
-    sys.path.insert(0, SRC_DIR)
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+for _p in (SRC_DIR, TESTS_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import dashboard_server as ds
+from helpers import isolated_dashboard_env, isolated_dashboard_server
 import note_advisor as na
 
 
@@ -275,8 +279,8 @@ class TestDashboardCompatibility(unittest.TestCase):
         self.assertNotIn("[SG · 分卫]", res_pg.stdout)
 
     def test_http_endpoints_smoke(self) -> None:
-        server, url, _, _ = ds.start_background_server(port=0)
-        try:
+        with isolated_dashboard_server(prefix="hc_compat_smoke_") as srv:
+            url = srv.url
             with urllib.request.urlopen(f"{url}/api/health", timeout=5) as resp:
                 self.assertEqual(resp.status, 200)
                 health = json.loads(resp.read().decode("utf-8"))
@@ -308,9 +312,6 @@ class TestDashboardCompatibility(unittest.TestCase):
                 self.assertEqual(masaki_row["harmony_stars"], [3, 1, 1])
                 self.assertEqual(masaki_row["harmony_bonus"], 14)
                 self.assertEqual(masaki_row["single_contrib"], masaki_row["rel"] + 14)
-        finally:
-            server.shutdown()
-            server.server_close()
 
     def test_multi_harmony_entries_stacking_end_to_end(self) -> None:
         """同本笔记携带多条同角色专属契合（如 3★+1★+1★）全链路逐条累加回归守卫。"""
@@ -1055,7 +1056,7 @@ class TestDashboardCompatibility(unittest.TestCase):
         self.assertFalse(fired_cancelled.is_set(), "server_close() 应取消尚未触发的延迟后台任务")
 
     def test_frontend_startup_decoupling_and_offline_snapshot_lazy_fallback(self) -> None:
-        """静态守卫：首屏不无条件预载 snapshot.js 且不阻塞 /api/compatibility，同时保留离线快照动态降级。"""
+        """契约守卫：首屏不无条件预载 snapshot.js 且不阻塞 /api/compatibility，保留离线快照动态降级。"""
         idx_path = os.path.join(ROOT_DIR, "dashboard", "index.html")
         api_path = os.path.join(ROOT_DIR, "dashboard", "js", "api.js")
         with open(idx_path, "r", encoding="utf-8") as f:
@@ -1065,16 +1066,42 @@ class TestDashboardCompatibility(unittest.TestCase):
 
         self.assertNotIn('src="data/snapshot.js"', idx_html, "index.html 不应在线无条件预加载 700KB+ snapshot.js")
         self.assertIn('src="js/main.js"', idx_html)
-        self.assertIn("ensureOfflineSnapshotLoaded", api_js)
-        self.assertIn('sc.src = "data/snapshot.js"', api_js)
-        self.assertIn("ensureCompatDataLoaded", api_js)
-        # 确认 loadCoreData() 的首屏 Promise.all 中已移除 /api/compatibility
-        core_slice = api_js.split("export async function loadCoreData", 1)[1]
-        promise_all_slice = core_slice.split("Promise.all([", 1)[1].split("])", 1)[0]
-        self.assertNotIn("/api/compatibility", promise_all_slice)
-        self.assertIn("/api/overview", promise_all_slice)
-        self.assertIn("/api/box", promise_all_slice)
-        self.assertIn("/api/plans", promise_all_slice)
+        self.assertRegex(api_js, r"export\s+function\s+ensureOfflineSnapshotLoaded\s*\(")
+        self.assertIn("data/snapshot.js", api_js)
+        self.assertRegex(api_js, r"export\s+async\s+function\s+ensureCompatDataLoaded\s*\(")
+
+        # 通过正则提取 loadCoreData 的首个 Promise.all(...) 调用参数，验证核心首屏请求不含 /api/compatibility
+        m = re.search(
+            r"export\s+async\s+function\s+loadCoreData\b[\s\S]*?Promise\.all\(\s*\[(?P<reqs>[\s\S]*?)\]\s*\)",
+            api_js,
+        )
+        self.assertIsNotNone(m, "loadCoreData 应通过 Promise.all 并行拉取核心接口")
+        reqs = m.group("reqs")
+        self.assertNotIn("/api/compatibility", reqs)
+        for endpoint in ("/api/overview", "/api/box", "/api/plans"):
+            self.assertIn(endpoint, reqs)
+
+    def test_dashboard_refresh_all_scans_new_completed_runs(self) -> None:
+        from test_analyzer_regression import _make_synthetic_run_text
+
+        with isolated_dashboard_env(prefix="hc_compat_refresh_", mock_snapshot=False) as env:
+            snap_js = os.path.join(env.dashboard_data_dir, "snapshot.js")
+            eng = ds.DashboardEngine()
+            eng.set_game_dirs(docs_dir=env.base_dir, log_dir=env.logs_dir)
+            self.assertEqual(len(eng.get_overview()["runs"]), 0)
+
+            # 模拟玩家刚打完一局新完赛日志，直接在网页点击『重新加载』(/api/refresh -> engine.refresh_all)
+            log_fp = os.path.join(env.logs_dir, "11_28___12_30_00___log.txt")
+            with open(log_fp, "w", encoding="utf-8") as f:
+                f.write(_make_synthetic_run_text())
+
+            res = eng.refresh_all()
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["runs_scanned"])
+            self.assertEqual(res["new_runs"], 1)
+            self.assertEqual(res["runs_total"], 1)
+            self.assertEqual(len(eng.get_overview()["runs"]), 1)
+            self.assertTrue(os.path.isfile(snap_js))
 
     def test_snow_exp_note_advisor_dual_track_and_hud_pill(self) -> None:
         """雪原的历练：同档计价 + kind='snow_exp' 双轨标签 + 混搭/纯雪原 HUD 贴纸渲染零异常。"""

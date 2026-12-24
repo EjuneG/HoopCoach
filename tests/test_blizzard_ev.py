@@ -2,97 +2,18 @@ import os
 import sys
 import unittest
 
-PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.dirname(TESTS_DIR)
 SRC_DIR = os.path.join(PROJECT_ROOT, "src")
-if SRC_DIR not in sys.path:
-    sys.path.insert(0, SRC_DIR)
+for _p in (TESTS_DIR, SRC_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import ev_engine as ev  # noqa: E402
+from _ev_fixtures import base_blizzard_strategy as _base_strategy  # noqa: E402
+from _ev_fixtures import make_blizzard_cmd as _make_cmd  # noqa: E402
+from _ev_fixtures import make_blizzard_state as _make_blizzard_state  # noqa: E402
 from coach_catalogs import BLIZZARD_STORE_ITEM_CATALOG, apply_blizzard_ppa  # noqa: E402
-
-
-def _base_strategy() -> dict:
-    return ev._get_default_strategy()
-
-
-def _make_blizzard_state(**overrides) -> dict:
-    st = {
-        "chapter_cfg_id": 6,
-        "season_id": 5,
-        "round": 1,
-        "exp_round": 1,
-        "round_type": 1,
-        "weekend_day": 0,
-        "ps": 110,
-        "ps_max": 130,
-        "gold": 120,
-        "props": {101: 420, 102: 400, 103: 380, 104: 360, 105: 350, 106: 340},
-        "prop_max": {101: 1600, 102: 1600, 103: 1600, 104: 1600, 105: 1600, 106: 1600},
-        "main_char_id": 1004,
-        "teammate_char_ids": [1004, 1011, 1021, 1031],
-        "active_states": set(),
-        "train_levels": {1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1},
-        "supactor_trammel": {11010: 25, 11001: 40, 11002: 40},
-        "supactor_card_to_cfg": {1: 11010, 2: 11001, 3: 11002},
-        "supactor_card_trammel": {1: 25, 2: 40, 3: 40},
-        "has_lamp": True,
-        "lamp_trammel": 25,
-        "lamp_awake_level": 3,
-        "lamp_break_level": 0,
-        "lamp_fired_events": set(),
-        "temperature": -33,
-        "building_levels_by_mat": {21: 0, 22: 0, 23: 0},
-        "building_materials": {21: 0, 22: 0, 23: 0},
-        "store_ppa": {1: 0, 2: 0, 3: 0},
-        "gasha_ppa": {1: 0, 2: 0, 3: 0},
-        "minigame_ppa": {1: 0, 2: 0, 3: 0},
-        "normal_store_buy_cnt": 0,
-        "store_items": [],
-        "gashapon_list": [],
-        "minigame_list": [],
-        "weekend_selections": {},
-        "weekend_teammates": {},
-        "work_base_salaries": {
-            104: {"base_gold": 80, "tips_gold": 20, "ps_cost": 0},
-            105: {"base_gold": 130, "tips_gold": 30, "ps_cost": -25},
-        },
-        "season_enhance_total_lv": 60,
-        "witch_burst": False,
-    }
-    st.update(overrides)
-    return st
-
-
-def _make_cmd(idx: int = 1, **overrides) -> dict:
-    gains = overrides.get("gains", {100 + idx: 24})
-    cmd = {
-        "idx": idx,
-        "train_type": idx,
-        "ps": -20 if idx != 6 else 10,
-        "pt": 10,
-        "fail_rate": 0,
-        "gains": gains,
-        "before_bonus_gains": dict(gains),
-        "before_burst_gains": {},
-        "total_stat_gain": sum(gains.values()),
-        "mate_extra_gains": 0,
-        "sup_cards": [],
-        "clone_sup_cards": [],
-        "sup_count": 0,
-        "gold_count": 0,
-        "rainbow_count": 0,
-        "mate_ids": [],
-        "mate_count": 0,
-        "is_manager": False,
-        "preview_temperature": 0,
-        "currency_tbl": {},
-        "npc_currency_tbl": {},
-        "extra_train_player_type": 2 if overrides.get("has_xiaodeng") else 0,
-        "has_xiaodeng": False,
-    }
-    cmd.update(overrides)
-    cmd["total_stat_gain"] = sum(cmd["gains"].values())
-    return cmd
 
 
 class TestBlizzardTrainingCore(unittest.TestCase):
@@ -605,17 +526,17 @@ class TestBlizzardWeekendShopGashaMinigame(unittest.TestCase):
         self.assertGreater(ev_k30_m0, ev_k0_m0)
         self.assertAlmostEqual(ev_k30_m2 - ev_k30_m0, ev_k0_m2 - ev_k0_m0, delta=0.3)
 
-        # 2) 实锤增强蛋 30082 (= 30012+70 增强#12 弹跳+48) 绝不可误映 #82 彩蛋笔记；真正未收录 30063/30999 保守中性且绝不乘 gasha_ppa！
+        # 2) 实锤增强蛋 30082 (= 30012+70 增强#12 弹跳+48) 绝不可误映 #82 彩蛋笔记；真正未收录 30053/30060/30999 保守中性且绝不乘 gasha_ppa！
         ev_82_0, desc_82, _ = ev.calc_gashapon_dynamic_ev(30082, 80, 0, st_0, strat)
         ev_82_30, _, _ = ev.calc_gashapon_dynamic_ev(30082, 80, 0, st_30, strat)
         self.assertNotIn("笔记继承", desc_82)
         self.assertIn("增强", desc_82)
         self.assertGreater(ev_82_30, ev_82_0)
 
-        ev_g0_m0, desc_g, _ = ev.calc_gashapon_dynamic_ev(30063, 80, 0, st_0, strat)
-        ev_g0_m2, _, _ = ev.calc_gashapon_dynamic_ev(30063, 80, 2, st_0, strat)
-        ev_g30_m0, _, _ = ev.calc_gashapon_dynamic_ev(30063, 80, 0, st_30, strat)
-        ev_g30_m2, _, _ = ev.calc_gashapon_dynamic_ev(30063, 80, 2, st_30, strat)
+        ev_g0_m0, desc_g, _ = ev.calc_gashapon_dynamic_ev(30053, 80, 0, st_0, strat)
+        ev_g0_m2, _, _ = ev.calc_gashapon_dynamic_ev(30053, 80, 2, st_0, strat)
+        ev_g30_m0, _, _ = ev.calc_gashapon_dynamic_ev(30053, 80, 0, st_30, strat)
+        ev_g30_m2, _, _ = ev.calc_gashapon_dynamic_ev(30053, 80, 2, st_30, strat)
         self.assertLess(ev_g0_m0, 60.0)
         self.assertNotIn("笔记继承", desc_g)
         self.assertEqual(ev_g30_m0, ev_g0_m0)
@@ -706,9 +627,9 @@ class TestBlizzardWeekendShopGashaMinigame(unittest.TestCase):
         ev_05, tag_05, _ = ev.calc_gashapon_dynamic_ev(30005, 60, 0, st_g, strat)
         ev_10, tag_10, _ = ev.calc_gashapon_dynamic_ev(30010, 80, 0, st_g, strat)
         ev_21, tag_21, _ = ev.calc_gashapon_dynamic_ev(30021, 100, 0, st_g, strat)
-        self.assertEqual(tag_05, "🔵弹跳+30(+10)")
-        self.assertEqual(tag_10, "🟣投射+48(+12)")
-        self.assertEqual(tag_21, "✨意识+72(+10)")
+        self.assertIn("弹跳+30(+10)", tag_05)
+        self.assertIn("投射+48(+12)", tag_10)
+        self.assertIn("意识+72(+10)", tag_21)
         self.assertLess(ev_05, ev_10)
         self.assertLess(ev_10, ev_21)
 
@@ -719,7 +640,7 @@ class TestBlizzardWeekendShopGashaMinigame(unittest.TestCase):
         self.assertGreater(ev_52, 190.0)
         self.assertIn("计算一次笔记", tag_52)
         ev_70, tag_70, _ = ev.calc_gashapon_dynamic_ev(30070, 120, 0, st_g, strat)
-        self.assertEqual(tag_70, "🌈意识+100(+45)")
+        self.assertIn("意识+100(+45)", tag_70)
         self.assertGreater(ev_70, 100.0)
 
         st_note_wk = dict(
@@ -1088,7 +1009,7 @@ class TestBlizzardWeekendShopGashaMinigame(unittest.TestCase):
         self.assertEqual(r_129["real_gain"], 15)
         self.assertGreater(r_007["ev"], 10.0)
 
-        # 5) 31200 牧场牛奶（70金 精力+60+随机推荐属性+30 吃PPA[3]）精确按推荐属性维结算；未实锤新品 31206 保持安全兜底
+        # 5) 31200 牧场牛奶（70金 精力+60+随机推荐属性+30 吃PPA[3]）精确按推荐属性维结算；31206 盲盒三明治（60金 随机+40 吃PPA[2]）零误差实锤；未知 31999 保持安全兜底
         meta_200 = ev._get_store_item_meta(31200, st_ppa)
         self.assertIsNotNone(meta_200)
         self.assertEqual(meta_200["name"], "牧场牛奶")
@@ -1112,8 +1033,40 @@ class TestBlizzardWeekendShopGashaMinigame(unittest.TestCase):
             prop_max={k: (1800 if k in rec_ids else 2200) for k in range(101, 107)},
         )
         self.assertEqual(ev.estimate_potion_stat_ev(meta_200, st_milk_rec_full), 0.0)
-        self.assertIsNone(ev._get_store_item_meta(31206, st_ppa))
-        self.assertFalse(ev.is_blizzard_item_restockable({"id": 31206, "price": 60, "num": 1}, st_ppa))
+        # 31206 盲盒三明治（60金 随机1属性+40，12/25 实机截图+日志：sPPA=30% + eff66=12% 过1200 实收 floor(40*1.42)//2 = +28）
+        meta_206 = ev._get_store_item_meta(31206, st_ppa)
+        self.assertIsNotNone(meta_206)
+        self.assertEqual(meta_206["name"], "盲盒三明治")
+        self.assertTrue(ev.is_blizzard_item_restockable({"id": 31206, "price": 60, "num": 1}, st_ppa))
+        st_206_real = dict(
+            st_ppa,
+            store_ppa={2: 30, 3: 30},
+            store_extra_effect_pct=12,
+            props={k: 1435 for k in range(101, 107)},
+            prop_max={k: 2163 for k in range(101, 107)},
+        )
+        r_206 = ev.calc_shop_stat_item_ev(31206, st_206_real, strategy=strat)
+        self.assertAlmostEqual(r_206["real_gain"], 28.0, places=6)
+        # 复现 R44（次日 R45 刷毕业终店）训练流 102 金遇到 60 金盲盒三明治：必买不留遗憾，且常规蓝书不误推
+        st_206_r44 = dict(
+            st_206_real,
+            exp_round=44,
+            round=30,
+            round_type=1,
+            ps=91,
+            gold=102,
+            store_items=[
+                {"id": 31206, "num": 1, "price": 60},
+                {"id": 31031, "num": 2, "price": 60},
+                {"id": 31000, "num": 2, "price": 30},
+            ],
+        )
+        badge_206_r44 = ev.extract_weekday_shop_badge(st_206_r44, scored_cmds=[], strategy=strat)
+        self.assertIn("盲盒三明治(60金)", badge_206_r44)
+        st_blue_only_r44 = dict(st_206_r44, store_items=[{"id": 31031, "num": 2, "price": 60}])
+        self.assertEqual(ev.extract_weekday_shop_badge(st_blue_only_r44, scored_cmds=[], strategy=strat), "")
+        self.assertIsNone(ev._get_store_item_meta(31999, st_ppa))
+        self.assertFalse(ev.is_blizzard_item_restockable({"id": 31999, "price": 60, "num": 1}, st_ppa))
         self.assertTrue(ev.is_blizzard_item_restockable({"id": 31071, "price": 0, "num": 1}, st_ppa))
         self.assertTrue(ev.is_blizzard_item_restockable({"id": 31045, "price": 80, "num": 1}, st_ppa))
 
@@ -1592,8 +1545,8 @@ class TestBlizzardSnowLanternEconomyAndBlindGasha(unittest.TestCase):
             ev.calc_sunday_blind_gasha_ev(160, st_ch7_gz, strategy=strat),
         )
 
-    def test_blizzard_gasha_30051_1947_pool_and_full_category_and_unknown_fallback(self):
-        """雪原扭蛋三层治本专项：19:47 实机池、未知蛋不乘 PPA、全品类学习估值通路、雪原连抽老 ID 吃 PPA、ch5 零漂移。"""
+    def test_blizzard_gasha_30051_1947_pool_and_unknown_fallback(self):
+        """雪原扭蛋三层治本：19:47 实机池排序与区间 + 未知 30xxx 蛋不乘 PPA 且标 is_unknown_cfg。"""
         strat = _base_strategy()
 
         # 1) 复现 2026-12-24 19:47 实机池：30051(球员位置 5折60金) + 30009(意识+30 5折30金) + 30011(弹跳+48 5折40金)
@@ -1626,72 +1579,68 @@ class TestBlizzardSnowLanternEconomyAndBlindGasha(unittest.TestCase):
         self.assertGreaterEqual(by_cid_1947[30009]["ev"], 55.0)
         self.assertGreater(by_cid_1947[30011]["ev"], by_cid_1947[30009]["ev"])
         self.assertIn("+30(+28)", by_cid_1947[30009]["short_tag"])
-        self.assertLess(by_cid_1947[30051]["ev"], 20.0)  # 彻底告别旧版 EV 177 虚高抢标
+        self.assertLess(by_cid_1947[30051]["ev"], 20.0)
         for cid_k in (30051, 30009, 30011):
             self.assertFalse(by_cid_1947[cid_k]["is_unknown_cfg"])
 
-        # 2) 未收录 30xxx（如 30063 / 30999）：严禁乘 PPA，标 is_unknown_cfg=True，绝不抢已知卡首位
+        # 2) 未收录 30xxx（如 30060 / 30999）：严禁乘 PPA，标 is_unknown_cfg=True，绝不抢已知卡首位
         st_unk0 = _make_blizzard_state(
             chapter_cfg_id=6, exp_round=21, round=14, round_type=2, weekend_day=2, gold=200,
             gasha_ppa={1: 0, 2: 0, 3: 0, 4: 0},
             props={k: 700 for k in range(101, 107)},
             gashapon_list=[
-                {"idx": 1, "cfg_id": 30063, "price": 60, "bought": 0, "mates": 0},
+                {"idx": 1, "cfg_id": 30060, "price": 100, "bought": 0, "mates": 0},
                 {"idx": 2, "cfg_id": 30999, "price": 80, "bought": 0, "mates": 0},
                 {"idx": 3, "cfg_id": 30009, "price": 60, "bought": 0, "mates": 0},
             ],
         )
         st_unk95 = dict(st_unk0, gasha_ppa={1: 95, 2: 95, 3: 85, 4: 85})
-        ev_u61_0, _, _ = ev.calc_gashapon_dynamic_ev(30063, 60, 0, st_unk0, strat)
-        ev_u61_95, _, _ = ev.calc_gashapon_dynamic_ev(30063, 60, 0, st_unk95, strat)
-        ev_u99_0, _, _ = ev.calc_gashapon_dynamic_ev(30999, 80, 0, st_unk0, strat)
-        ev_u99_95, _, _ = ev.calc_gashapon_dynamic_ev(30999, 80, 0, st_unk95, strat)
-        self.assertEqual(ev_u61_0, ev_u61_95)
-        self.assertEqual(ev_u99_0, ev_u99_95)
+        for unk_id, unk_p in ((30060, 100), (30999, 80)):
+            ev0, _, _ = ev.calc_gashapon_dynamic_ev(unk_id, unk_p, 0, st_unk0, strat)
+            ev95, _, _ = ev.calc_gashapon_dynamic_ev(unk_id, unk_p, 0, st_unk95, strat)
+            self.assertEqual(ev0, ev95)
         wk_unk95 = ev.evaluate_weekend_and_shop(st_unk95, strat)
         by_cid_u = {g["cfg_id"]: g for g in wk_unk95["scored_gashapon"]}
-        self.assertTrue(by_cid_u[30063]["is_unknown_cfg"])
+        self.assertTrue(by_cid_u[30060]["is_unknown_cfg"])
         self.assertTrue(by_cid_u[30999]["is_unknown_cfg"])
         self.assertFalse(by_cid_u[30009]["is_unknown_cfg"])
         self.assertEqual(wk_unk95["scored_gashapon"][0]["cfg_id"], 30009)
 
-        # 3) blizzard_gasha_learned_map / visual_override 全品类打通：
-        #    #110(耗光精力防守专注 吃PPA且扣光体)、#1119(精力转换 不吃PPA且扣光体)、
-        #    #10151(预支300金 外层同步给instant_gold)、#1126(双推荐属性+ 吃紫档PPA)
+    def test_blizzard_gasha_learned_map_full_category_and_chain_ppa(self):
+        """blizzard_gasha_learned_map / visual_override 全品类打通 + 雪原连抽老 ID 吃 PPA。"""
+        strat = _base_strategy()
         st_learn = _make_blizzard_state(
             chapter_cfg_id=6, exp_round=20, round=13, round_type=2, weekend_day=1,
             gold=200, ps=110, main_char_id=1001,
             gasha_ppa={1: 50, 2: 50, 3: 50, 4: 50},
             props={k: 700 for k in range(101, 107)},
             blizzard_gasha_learned_map={
-                30063: {"base_cfg_id": 110, "visual_override": {"resolved_base_id": 110, "drain_all_ps": True, "stat": 103, "gain": 48, "short": "⚠️耗光体·防守+48"}},
-                30062: {"base_cfg_id": 1119, "visual_override": {"resolved_base_id": 1119, "drain_all_ps": True, "stat": 0, "gain": 0, "foc_idx": 1, "foc_up": 2, "short": "⚠️耗光体·1号投射Lv+2"}},
+                30060: {"base_cfg_id": 110, "visual_override": {"resolved_base_id": 110, "drain_all_ps": True, "stat": 103, "gain": 48, "short": "⚠️耗光体·防守+48"}},
+                30999: {"base_cfg_id": 1119, "visual_override": {"resolved_base_id": 1119, "drain_all_ps": True, "stat": 0, "gain": 0, "foc_idx": 1, "foc_up": 2, "short": "⚠️耗光体·1号投射Lv+2"}},
                 30054: {"base_cfg_id": 10151, "visual_override": {"resolved_base_id": 10151}},
                 30053: {"base_cfg_id": 1126, "visual_override": {"resolved_base_id": 1126}},
             },
             gashapon_list=[
-                {"idx": 1, "cfg_id": 30063, "price": 60, "bought": 0, "mates": 0},
+                {"idx": 1, "cfg_id": 30060, "price": 60, "bought": 0, "mates": 0},
                 {"idx": 2, "cfg_id": 30054, "price": 100, "bought": 0, "mates": 0},
                 {"idx": 3, "cfg_id": 30053, "price": 80, "bought": 0, "mates": 0},
             ],
         )
         st_learn_0ppa = dict(st_learn, gasha_ppa={1: 0, 2: 0, 3: 0, 4: 0})
-        # 110 耗光精力防守专注：ps_gain == -110，高精力下 EV 为负，但 +50% PPA 仍抬高属性部分（相比 0% PPA 更高）
-        ev_110_hi, tag_110, ps_110 = ev.calc_gashapon_dynamic_ev(30063, 60, 0, st_learn, strat)
-        ev_110_0, _, _ = ev.calc_gashapon_dynamic_ev(30063, 60, 0, st_learn_0ppa, strat)
+
+        ev_110_hi, tag_110, ps_110 = ev.calc_gashapon_dynamic_ev(30060, 60, 0, st_learn, strat)
+        ev_110_0, _, _ = ev.calc_gashapon_dynamic_ev(30060, 60, 0, st_learn_0ppa, strat)
         self.assertEqual(ps_110, -110)
         self.assertLess(ev_110_hi, 0.0)
         self.assertGreater(ev_110_hi, ev_110_0 + 15.0)
         self.assertIn("(+24)", tag_110)
 
-        # 1119 精力转换：耗光精力且无直加属性 -> 0% 与 50% PPA EV 严格一致且为负
-        ev_1119_hi, _, ps_1119 = ev.calc_gashapon_dynamic_ev(30062, 60, 0, st_learn, strat)
-        ev_1119_0, _, _ = ev.calc_gashapon_dynamic_ev(30062, 60, 0, st_learn_0ppa, strat)
+        ev_1119_hi, _, ps_1119 = ev.calc_gashapon_dynamic_ev(30999, 60, 0, st_learn, strat)
+        ev_1119_0, _, _ = ev.calc_gashapon_dynamic_ev(30999, 60, 0, st_learn_0ppa, strat)
         self.assertEqual(ps_1119, -110)
         self.assertEqual(ev_1119_hi, ev_1119_0)
         self.assertLess(ev_1119_hi, 0.0)
 
-        # 10151 预支 300 金：calc_gasha_instant_gold 与外层 scored_gashapon 均正确识出 300 金
         self.assertEqual(ev.calc_gasha_instant_gold(30054, st_learn, strat), 300)
         wk_learn = ev.evaluate_weekend_and_shop(st_learn, strat)
         by_cid_l = {g["cfg_id"]: g for g in wk_learn["scored_gashapon"]}
@@ -1699,19 +1648,19 @@ class TestBlizzardSnowLanternEconomyAndBlindGasha(unittest.TestCase):
         self.assertFalse(by_cid_l[30054]["is_unknown_cfg"])
         self.assertFalse(by_cid_l[30053]["is_unknown_cfg"])
 
-        # 1126 紫推荐属性+：各+24 吃紫档 50% PPA -> 各+36 (tag 含 +24(+12))
         ev_1126_hi, tag_1126, _ = ev.calc_gashapon_dynamic_ev(30053, 80, 0, st_learn, strat)
         ev_1126_0, _, _ = ev.calc_gashapon_dynamic_ev(30053, 80, 0, st_learn_0ppa, strat)
         self.assertGreater(ev_1126_hi, ev_1126_0 + 18.0)
         self.assertIn("+24(+12)", tag_1126)
 
-        # 4) 雪原连抽 OCR 直接回填老 ID (<30000，如 #11 弹跳+48) 同样正常吃雪原 gasha_ppa！
         ev_chain_hi, tag_chain, _ = ev.calc_gashapon_dynamic_ev(11, 80, 0, st_learn, strat)
         ev_chain_0, _, _ = ev.calc_gashapon_dynamic_ev(11, 80, 0, st_learn_0ppa, strat)
         self.assertGreater(ev_chain_hi, ev_chain_0 + 18.0)
         self.assertIn("+48(+24)", tag_chain)
 
-        # 5) 老剧本 ch5 严格 0 漂移（无论 state 里是否有 gasha_ppa）
+    def test_blizzard_gasha_ch5_zero_drift_with_ppa(self):
+        """老剧本 ch5 严格 0 漂移（无论 state 里是否有 gasha_ppa）。"""
+        strat = _base_strategy()
         st_ch5_hi = _make_blizzard_state(
             chapter_cfg_id=5, season_id=1, exp_round=20, round=13, round_type=2, weekend_day=1,
             gold=200, ps=110, main_char_id=1001,
@@ -1725,25 +1674,18 @@ class TestBlizzardSnowLanternEconomyAndBlindGasha(unittest.TestCase):
                 ev.calc_gashapon_dynamic_ev(legacy_cid, legacy_p, 1, st_ch5_0, strat),
             )
 
-    def test_wuying_blizzard_gacha_fixes_full_suite(self):
-        """致谢玩家伍樱：雪原扭蛋流全套实证修复专项回归（state=502/600007、升阶彩蛋、雪原白神特供、31223、状态蛋升阶期望、留金、营舍/灯权、刷店前必领）。"""
+    def test_wuying_blizzard_state502_shira_31223_and_deferred_gift(self):
+        """致谢玩家伍樱：state=502、雪原白神特供 30001..30099、31223 零误差、刷店前必领与赠礼留置决策。"""
         import hud_badges as hb
 
         gacha_strat = dict(_base_strategy(), archetype="gacha")
         store_strat = dict(_base_strategy(), archetype="store")
-        wuying_talents = {
-            1045: {104501: 7, 10451: 1, 10452: 1},
-            1021: {102101: 7, 10212: 1},
-            1029: {102901: 7, 10291: 1, 10292: 1},
-            1037: {103701: 7, 10371: 1, 10372: 1},
-            1036: {103601: 7, 10361: 1, 10362: 1},
-        }
 
         # 1) state_id=502 每周 +140 金（优先于 324/492/323/322）
         st_502 = _make_blizzard_state(chapter_cfg_id=6, active_states={502, 323})
         self.assertEqual(ev._get_passive_sat_allowance(st_502, strategy=_base_strategy()), 140.0)
 
-        # 2) 雪原白神 1045 商店特供 30001..30099 双轨 + 买 10 赠礼 31223 零误差验真 (sPPA=20%, >1200 -> +21)
+        # 2) 雪原白神 1045 商店特供 30001..30099 双轨 + 神秘补给箱 31223 零误差验真 (base=30: sPPA=20% -> +18; sPPA=30%+eff66=12% -> +21)
         st_shira = _make_blizzard_state(
             chapter_cfg_id=6, exp_round=44, round=30, round_type=1,
             main_char_id=1045, teammate_char_ids=[1021, 1029, 1037, 1036],
@@ -1758,48 +1700,43 @@ class TestBlizzardSnowLanternEconomyAndBlindGasha(unittest.TestCase):
         self.assertTrue(hb._is_legacy_shira_item_id(30007, st_shira))
         self.assertTrue(ev.is_recommended_free_store_item({"id": 31223, "num": 1, "price": 0}, st_shira))
         r_31223 = ev.calc_shop_stat_item_ev(31223, st_shira, gacha_strat)
-        self.assertEqual(r_31223["real_gain"], 21)  # floor(35*1.20)//2 == 21
+        self.assertEqual(r_31223["real_gain"], 18)
+        st_31223_42 = dict(st_shira, store_ppa={2: 30}, store_extra_effect_pct=12)
+        self.assertEqual(ev.calc_shop_stat_item_ev(31223, st_31223_42, gacha_strat)["real_gain"], 21)
 
-        # 刷店前平日 (R44) 必须强提醒 ⚠️刷店前必领 0金【...】
+        # 刷店前平日 (R44) 与周日均强提醒免费必领（去硬编码 emoji，保留核心语义）
         tip_r44 = ev.format_weekday_shop_tip(st_shira, strategy=gacha_strat) or ""
         badge_r44 = ev.extract_weekday_shop_badge(st_shira, strategy=gacha_strat)
-        self.assertIn("⚠️刷店前必领 0金【", tip_r44)
-        self.assertIn("⚠️刷店前必领 0金【", badge_r44)
+        self.assertIn("刷店前必领 0金", tip_r44)
+        self.assertIn("刷店前必领 0金", badge_r44)
 
-        # 非刷店前平日（R18，餐车 Lv3 < 9）仅含 31222/31223 时主界面静默不催领，且不含 PPA 缩写
+        # 赠礼留置布尔决策（UI 层静默与去 PPA 黑话已由 test_blizzard_hud_badges 覆盖，此处保留 ev_engine 侧决策口径）
         st_r18_gift = _make_blizzard_state(
             chapter_cfg_id=6, exp_round=18, round=12, round_type=1,
             building_levels_by_mat={21: 4, 22: 3, 23: 4},
             store_items=[{"id": 31222, "num": 1, "price": 0}],
         )
         self.assertTrue(ev.is_blizzard_deferred_free_gift({"id": 31222, "num": 1, "price": 0}, st_r18_gift))
-        tip_r18 = ev.format_weekday_shop_tip(st_r18_gift, strategy=gacha_strat) or ""
-        badge_r18 = ev.extract_weekday_shop_badge(st_r18_gift, strategy=gacha_strat)
-        self.assertNotIn("0金", tip_r18)
-        self.assertNotIn("0金", badge_r18)
-        self.assertNotIn("PPA", tip_r18)
-        self.assertNotIn("PPA", badge_r18)
+        self.assertNotIn("0金", ev.format_weekday_shop_tip(st_r18_gift, strategy=gacha_strat) or "")
+        self.assertNotIn("0金", ev.extract_weekday_shop_badge(st_r18_gift, strategy=gacha_strat))
 
-        # 同回合若餐车已升满 Lv9 或进入周末 / 刷店前夜（R09/R44），立即恢复提醒
+        # 餐车满级 Lv9 立即解除留置并恢复提醒；属性标签保留「加成+20%」
         st_r18_max_diner = dict(st_r18_gift, building_levels_by_mat={21: 4, 22: 9, 23: 4})
         self.assertFalse(ev.is_blizzard_deferred_free_gift({"id": 31222, "num": 1, "price": 0}, st_r18_max_diner))
         self.assertIn("0金", ev.extract_weekday_shop_badge(st_r18_max_diner, strategy=gacha_strat))
 
-        # 商店属性标签与雪灯祭文案去 PPA 黑话
         st_tag_check = dict(st_r18_gift, store_ppa={2: 20}, witch_burst=True)
         tag_31031 = ev.calc_shop_stat_item_ev(31031, st_tag_check, gacha_strat)["tag"]
         self.assertIn("加成+20%", tag_31031)
-        self.assertNotIn("PPA", tag_31031)
 
-        # 周日刷店前免费项强提醒
         st_sun_free = _make_blizzard_state(
             chapter_cfg_id=6, exp_round=21, round=14, round_type=2, weekend_day=2,
             store_items=[{"id": 31056, "num": 1, "price": 0}],
         )
         wk_sun_free = ev.evaluate_weekend_and_shop(st_sun_free, gacha_strat)
-        self.assertIn("⚠️刷店前必领 0金【", wk_sun_free.get("hud_free_tip", ""))
+        self.assertIn("刷店前必领 0金", wk_sun_free.get("hud_free_tip", ""))
 
-        # 雪原商店流平日吃 PPA 属性货延后周末（餐车 < 9 且非 R09/R44 提高门槛，白神 2★ 30 金特供不受延迟）
+        # 雪原商店流平日吃 PPA 属性货延后周末（白神 2★ 30 金特供不受延迟）
         st_defer = _make_blizzard_state(
             chapter_cfg_id=6, exp_round=18, round=12, round_type=1, gold=500, ps=120,
             main_char_id=1045, teammate_char_ids=[1001, 1002, 1003, 1004],
@@ -1814,7 +1751,16 @@ class TestBlizzardSnowLanternEconomyAndBlindGasha(unittest.TestCase):
         self.assertIsNotNone(adv_shira_wd)
         self.assertEqual(adv_shira_wd["best"]["cat"], "special")
 
-        # 3) R33 增强彩蛋 30133/30134 与增强紫蛋 30080 通过 trans_id_list / 双段偏移精准识出 upgrade_tier=1
+    def test_wuying_blizzard_upgraded_eggs_and_regen_600007(self):
+        """R33 增强彩蛋/紫蛋升阶解析与持续回体 600007 (+25/晚) 联动。"""
+        gacha_strat = dict(_base_strategy(), archetype="gacha")
+        wuying_talents = {
+            1045: {104501: 7, 10451: 1, 10452: 1},
+            1021: {102101: 7, 10212: 1},
+            1029: {102901: 7, 10291: 1, 10292: 1},
+            1037: {103701: 7, 10371: 1, 10372: 1},
+            1036: {103601: 7, 10361: 1, 10362: 1},
+        }
         st_r33 = _make_blizzard_state(
             chapter_cfg_id=6, exp_round=33, round=23, round_type=1, gold=500, ps=110,
             weekday_outing=True,
@@ -1837,7 +1783,6 @@ class TestBlizzardSnowLanternEconomyAndBlindGasha(unittest.TestCase):
         self.assertFalse(by_r33[30134]["is_unknown_cfg"])
         self.assertGreater(by_r33[30134]["ev"], 200.0)
 
-        # 4) 持续回体 600007 (+25/晚) 联动：R21 满体 130 重打工净体力扣分为 0，平日日程前瞻上报 +25/晚
         st_r21_regen = _make_blizzard_state(
             chapter_cfg_id=6, exp_round=21, round=14, round_type=2, weekend_day=2,
             ps=130, ps_max=130, gold=400,
@@ -1855,7 +1800,16 @@ class TestBlizzardSnowLanternEconomyAndBlindGasha(unittest.TestCase):
         self.assertGreaterEqual(sched_r22["weekday_next_turn_heal"], 25)
         self.assertIn("持续回体+25/晚", sched_r22["weekday_heal_note"])
 
-        # 5) 雪原扭蛋流状态蛋 (#23 / #60) 含 2★和歌时获得升阶期望溢价且不叠千圣属性倍率
+    def test_wuying_blizzard_waka_state_eggs_keep_gold_and_camp_lamp(self):
+        """雪原扭蛋流状态蛋升阶期望、W4>=W5 高斜率留钱、营舍高权与薪火之灯满熟 ×1.35。"""
+        gacha_strat = dict(_base_strategy(), archetype="gacha")
+        wuying_talents = {
+            1045: {104501: 7, 10451: 1, 10452: 1},
+            1021: {102101: 7, 10212: 1},
+            1029: {102901: 7, 10291: 1, 10292: 1},
+            1037: {103701: 7, 10371: 1, 10372: 1},
+            1036: {103601: 7, 10361: 1, 10362: 1},
+        }
         st_st_waka = _make_blizzard_state(
             chapter_cfg_id=6, exp_round=14, round=10, round_type=2, weekend_day=2,
             gold=300, ps=70,
@@ -1873,7 +1827,6 @@ class TestBlizzardSnowLanternEconomyAndBlindGasha(unittest.TestCase):
         self.assertGreater(by_sw[30048]["instant_gold"], by_snw[30048]["instant_gold"])
         self.assertGreater(by_sw[30023]["ev"], by_snw[30023]["ev"] + 10.0)
 
-        # 6) 雪原 ch6 扭蛋流 W5 无论雪灯祭可达与否、含 state=502 仍高斜率留钱进 W6，且 W4 >= W5 零倒挂
         st_w5_no_fest = _make_blizzard_state(
             chapter_cfg_id=6, exp_round=35, round=24, round_type=2, weekend_day=2,
             temperature=-25, active_states={502},
@@ -1882,10 +1835,9 @@ class TestBlizzardSnowLanternEconomyAndBlindGasha(unittest.TestCase):
         st_w4_same = dict(st_w5_no_fest, exp_round=28, round=19)
         slope_w5_front = ev.calc_keep_gold_ev(300, st_w5_no_fest, strategy=gacha_strat) - ev.calc_keep_gold_ev(200, st_w5_no_fest, strategy=gacha_strat)
         slope_w4_front = ev.calc_keep_gold_ev(300, st_w4_same, strategy=gacha_strat) - ev.calc_keep_gold_ev(200, st_w4_same, strategy=gacha_strat)
-        self.assertGreaterEqual(slope_w5_front, 100.0)  # >= 1.00 EV/金
+        self.assertGreaterEqual(slope_w5_front, 100.0)
         self.assertGreaterEqual(slope_w4_front, slope_w5_front)
 
-        # 7) 雪原扭蛋流营舍高权 (Lv<10) + 小灯塞营舍材协同 + 薪火之灯 11010 满熟 ×1.35
         st_camp = _make_blizzard_state(
             chapter_cfg_id=6, exp_round=25, round=17, round_type=1,
             building_levels_by_mat={21: 6, 22: 5, 23: 5},
@@ -2010,6 +1962,168 @@ class TestBlizzardSnowLanternEconomyAndBlindGasha(unittest.TestCase):
         ]
         badge_pair = ev.extract_weekday_shop_badge(st_pair, scored_cmds=sc_pair, strategy=strat)
         self.assertIn("精力饮+精力饮+(80金)", badge_pair)
+
+    def test_weekday_zero_fail_rest_flip_and_gamble_option_ev_with_hud_sync(self):
+        """
+        2026-12-25 W5 周五 R33 实机回归：
+        1) ps=53 / gold=332 / 0% 失败但周六低体风险把 2号弹跳(110.3) 压到 💤休息(121.9) 之下，货架有 怪味饮料+(40金, 50% +60/0体)：
+           50% 赌赢爽训+免周六险、50% 输退回休息，期权净期望 > +40 EV，必须触发「低体赌怪味饮料+(40金)」且 HUD 主界面/训练界面不再盲推「★休息回体」；
+        2) 赌输卖空 (num=0) 后立即丝滑回退为「★ 休息回体」与「保周六加训：建议退回点休息」；
+        3) 换成稳药 精力饮料+(50金) 同样触发 0% 失败翻盘离休，且 HUD 显示「先买药救训」；
+        4) 赢面不足的弱训赌药严格静默，不乱推高方差赌药；
+        5) 非休息首选为 6号·意识 时若喝药能高净赚切换至破被动高耗体大训正常提醒；同训带周六险可等明早买药时保持静默零刷屏。
+        """
+        import hud_badges as hb
+
+        strat = _base_strategy()
+        st_r33 = _make_blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=33,
+            round=27,
+            round_type=1,
+            ps=53,
+            ps_max=130,
+            gold=332,
+            temperature=-20,
+            main_char_id=1013,
+            teammate_char_ids=[1046, 1020, 1007, 1030],
+            store_items=[
+                {"id": 31060, "num": 1, "price": 40},  # 怪味饮料+ (50% +60/0)
+                {"id": 31049, "num": 1, "price": 70},  # 神之庇佑
+            ],
+        )
+        sc_r33 = [
+            {
+                "idx": 0,
+                "name": "💤休息",
+                "score": 121.9,
+                "raw_zero_fail_score": 0.0,
+                "sat_risk_ev": 0.0,
+                "reasons": "⚡精力+70~80(53➔128)",
+                "cmd": {"fail_rate": 0, "ps": 75},
+            },
+            {
+                "idx": 2,
+                "name": "2号·弹跳",
+                "score": 110.3,
+                "raw_zero_fail_score": 110.3,
+                "sat_risk_ev": 42.0,
+                "reasons": "+66 | 🌈彩×1 | 周六加训低体风险-42",
+                "cmd": {"fail_rate": 0, "ps": -23},
+            },
+            {
+                "idx": 3,
+                "name": "3号·防守",
+                "score": 107.3,
+                "raw_zero_fail_score": 107.3,
+                "sat_risk_ev": 42.0,
+                "reasons": "+68 | 🌈彩×1 | 周六加训低体风险-42",
+                "cmd": {"fail_rate": 0, "ps": -23},
+            },
+        ]
+
+        # 1) 50% 赌药翻盘离休 + HUD 双屏联动消歧
+        pot_adv = ev.eval_weekday_stamina_potion_advice(
+            st_r33, st_r33["store_items"], scored_cmds=sc_r33, strategy=strat
+        )
+        self.assertIsNotNone(pot_adv)
+        self.assertEqual(pot_adv["pot"]["id"], 31060)
+        self.assertTrue(pot_adv["pot"]["is_gamble"])
+        self.assertTrue(pot_adv.get("flips_rest"))
+
+        badge_g = ev.extract_weekday_shop_badge(st_r33, scored_cmds=sc_r33, strategy=strat)
+        tip_g = ev.format_weekday_shop_tip(st_r33, scored_cmds=sc_r33, strategy=strat)
+        self.assertIn("低体赌怪味饮料+(40金)", badge_g)
+        self.assertIn("先赌", tip_g)
+        self.assertIn("未中再休息", tip_g)
+
+        specs_01, _ = hb.build_badges_for_mode(
+            "ycjm01", st_r33, last_turn_scored=sc_r33, strategy=strat,
+            extract_weekday_shop_badge_fn=ev.extract_weekday_shop_badge,
+            format_weekday_shop_tip_fn=ev.format_weekday_shop_tip,
+        )
+        rest_sp = next(sp for sp in specs_01 if "救训" in str(sp.get("right", "")))
+        self.assertEqual(rest_sp["style"], "warn")
+        self.assertIn("先赌药救训·未中再休", rest_sp["right"])
+        shop_sp = next(sp for sp in specs_01 if sp.get("style") == "shop")
+        self.assertEqual(shop_sp["left"], "买药")
+        self.assertIn("低体赌怪味饮料+(40金)", shop_sp["right"])
+
+        specs_02, trough_02 = hb.build_badges_for_mode(
+            "ycjm02", st_r33, last_turn_scored=sc_r33, strategy=strat,
+            extract_weekday_shop_badge_fn=ev.extract_weekday_shop_badge,
+            format_weekday_shop_tip_fn=ev.format_weekday_shop_tip,
+        )
+        self.assertTrue(any("先赌药救训" in str(sp.get("right", "")) for sp in specs_02))
+        self.assertIn("可先赌药救训（怪味饮料+(40金)），未中再休息", trough_02)
+
+        # 2) 赌输卖空 (num=0) 后立即回退为常规休息推荐
+        st_r33_sold = dict(st_r33, gold=292, store_items=[{"id": 31060, "num": 0, "price": 40}])
+        self.assertIsNone(
+            ev.eval_weekday_stamina_potion_advice(st_r33_sold, [], scored_cmds=sc_r33, strategy=strat)
+        )
+        specs_01_sold, _ = hb.build_badges_for_mode(
+            "ycjm01", st_r33_sold, last_turn_scored=sc_r33, strategy=strat,
+            extract_weekday_shop_badge_fn=ev.extract_weekday_shop_badge,
+        )
+        self.assertTrue(any(sp.get("style") == "best" and sp.get("right") == "休息回体" for sp in specs_01_sold))
+        _, trough_02_sold = hb.build_badges_for_mode(
+            "ycjm02", st_r33_sold, last_turn_scored=sc_r33, strategy=strat,
+            extract_weekday_shop_badge_fn=ev.extract_weekday_shop_badge,
+        )
+        self.assertIn("保周六加训：建议退回点休息", trough_02_sold)
+
+        # 3) 稳药 0% 失败翻盘离休
+        st_r33_stable = dict(st_r33, store_items=[{"id": 31001, "num": 1, "price": 50}])
+        badge_s = ev.extract_weekday_shop_badge(st_r33_stable, scored_cmds=sc_r33, strategy=strat)
+        self.assertIn("低体买精力饮料+(50金)", badge_s)
+        _, trough_02_s = hb.build_badges_for_mode(
+            "ycjm02", st_r33_stable, last_turn_scored=sc_r33, strategy=strat,
+            extract_weekday_shop_badge_fn=ev.extract_weekday_shop_badge,
+        )
+        self.assertIn("可先买药救训（精力饮料+(50金)），不买再休息", trough_02_s)
+
+        # 4) 赢面不足的弱训赌药严格静默
+        sc_weak = [
+            sc_r33[0],
+            {
+                "idx": 2,
+                "name": "2号·弹跳",
+                "score": 15.0,
+                "raw_zero_fail_score": 15.0,
+                "sat_risk_ev": 0.0,
+                "reasons": "+20",
+                "cmd": {"fail_rate": 0, "ps": -23},
+            },
+        ]
+        self.assertIsNone(
+            ev.eval_weekday_stamina_potion_advice(st_r33, st_r33["store_items"], scored_cmds=sc_weak, strategy=strat)
+        )
+
+        # 5) 同训带周六险但首选已是 0% 失败大训（可等周六早买药解险），严守静默零刷屏
+        st_r33_wait = _make_blizzard_state(
+            chapter_cfg_id=6, exp_round=33, round=27, round_type=1, ps=65, gold=392,
+            note_egg_bought=True, store_items=[{"id": 31053, "num": 1, "price": 100}],
+        )
+        sc_wait = [
+            {
+                "idx": 2, "name": "2号·弹跳", "score": 137.5, "raw_zero_fail_score": 137.5,
+                "sat_risk_ev": 56.0, "reasons": "+96 | 周六加训低体风险-56", "cmd": {"fail_rate": 0, "ps": -31},
+            },
+            {
+                "idx": 5, "name": "5号·运控", "score": 105.2, "raw_zero_fail_score": 105.2,
+                "sat_risk_ev": 56.0, "reasons": "+50 | 周六加训低体风险-56", "cmd": {"fail_rate": 0, "ps": -32},
+            },
+            {
+                "idx": 0, "name": "💤休息", "score": 66.0, "raw_zero_fail_score": 0.0,
+                "sat_risk_ev": 0.0, "reasons": "⚡精力+70~80", "cmd": {"fail_rate": 0, "ps": 75},
+            },
+        ]
+        self.assertIsNone(
+            ev.eval_weekday_stamina_potion_advice(
+                st_r33_wait, st_r33_wait["store_items"], scored_cmds=sc_wait, strategy=strat
+            )
+        )
 
 
 class TestBlizzardW5StaminaAndSnowLanternKeepGoldCalibration(unittest.TestCase):
@@ -2434,8 +2548,7 @@ class TestBlizzardW5StaminaAndSnowLanternKeepGoldCalibration(unittest.TestCase):
             self.assertTrue(res["scored_options"][0].get("must_pick_skill"))
             self.assertIn("踏雪游龙", res["scored_options"][0]["effects"])
             self.assertIn("必选", res["recommendation"])
-            if ps <= 55:
-                self.assertIn("补体", res["recommendation"])
+            self.assertNotIn("注意补体", res["recommendation"])
 
 
 if __name__ == "__main__":

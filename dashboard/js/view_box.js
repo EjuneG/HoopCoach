@@ -1,5 +1,5 @@
 import { POS_ORDER, POS_LABEL, state, hooks } from "./state.js";
-import { $, esc, avatarHtml, equipIcoHtml, formatEquipTier, noteTierName, noteTierBadgeHtml, noteTierTextColor, showNoteUndoToast, swapContentSmoothly } from "./utils.js";
+import { $, esc, avatarHtml, equipIcoHtml, formatEquipTier, isSnowNote, renderScenarioFactorBadge, stripLeadingFactorFromHighlights, noteTierName, noteTierBadgeHtml, noteTierTextColor, showNoteUndoToast, swapContentSmoothly } from "./utils.js";
 import { loadCoreData } from "./api.js";
 import {
   consumeFreshRainbowNotes,
@@ -433,6 +433,13 @@ function _renderBoxSubTabContent() {
   const host = $("box-sub-body");
   const tab = state.boxSubTab;
   const kw = state.boxSearch.trim().toLowerCase();
+  const snowBtn = $("btn-box-only-snow");
+  if (snowBtn) {
+    const isNoteListTab = tab === "own_notes" || tab === "bor_notes";
+    snowBtn.classList.toggle("hidden", !isNoteListTab);
+    snowBtn.classList.toggle("active", Boolean(state.boxOnlySnow));
+    snowBtn.setAttribute("aria-pressed", state.boxOnlySnow ? "true" : "false");
+  }
 
   if (tab === "gap") {
     const hasOwnedAny = box.characters.some((c) => c.owned);
@@ -491,11 +498,15 @@ function _renderBoxSubTabContent() {
 
   if (tab === "own_notes" || tab === "bor_notes") {
     const src = tab === "own_notes" ? box.own_notes : box.borrowed_notes;
-    const filtered = src.filter((n) => {
-      if (!kw) return true;
-      const tierLbl = noteTierName(n.rank);
-      return `${n.actor_name} ${n.friend} ${n.highlights} ${tierLbl} ${n.rank}阶 ${n.score}`.toLowerCase().includes(kw);
-    });
+    const filtered = src
+      .filter((n) => {
+        if (state.boxOnlySnow && !isSnowNote(n)) return false;
+        if (!kw) return true;
+        const tierLbl = noteTierName(n.rank);
+        const spLbl = n.sp_kind === "snow_exp" ? "雪原 踏雪游龙" : (n.sp_kind === "superpower" ? "超能力 旧赛季" : "");
+        return `${n.actor_name} ${n.friend} ${n.highlights} ${spLbl} ${tierLbl} ${n.rank}阶 ${n.score}`.toLowerCase().includes(kw);
+      })
+      .sort((a, b) => (isSnowNote(b) ? 1 : 0) - (isSnowNote(a) ? 1 : 0));
 
     const buckets = box.note_buckets || {};
     const formatShortDate = (dateStr) => {
@@ -728,13 +739,18 @@ function _renderBoxSubTabContent() {
           <tbody>
             ${filtered.slice(0, 60).map((n) => {
               const isRainbow = Number(n.rank || 0) >= 7;
+              const factorBadge = renderScenarioFactorBadge(n.sp_kind, n.sp_star, { compact: true });
+              const cleanHl = stripLeadingFactorFromHighlights(n.highlights, n.sp_kind);
+              const hlCellHtml = factorBadge
+                ? `<span style="display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap">${factorBadge}${cleanHl ? `<span>${esc(cleanHl)}</span>` : ""}</span>`
+                : esc(n.highlights || "—");
               return `
               <tr class="${isRainbow ? "note-row-rainbow" : ""}" data-note-id="${esc(n.note_id)}" data-aid="${Number(n.actor_id || 0)}">
                 <td style="display:flex;align-items:center;gap:8px">${avatarHtml(n.head, n.actor_name, "avatar-sm")}<strong>${esc(n.actor_name)}</strong> <span style="color:var(--text-dim)">${esc(n.pos)}</span></td>
                 <td class="${isRainbow ? "note-tier-holo-cell" : ""}">${noteTierBadgeHtml(n.rank) || '<span class="badge badge-muted">—</span>'}</td>
                 <td style="font-weight:700">${n.score}</td>
                 ${tab === "bor_notes" ? `<td>${formatBorrowFriendCell(n)}</td>` : ""}
-                <td style="color:var(--text-muted);font-size:12px">${esc(n.highlights || "—")}</td>
+                <td style="color:var(--text-muted);font-size:12px">${hlCellHtml}</td>
                 <td>${formatOriginCell(n)}</td>
                 <td>
                   <span class="note-row-ops">
@@ -1030,15 +1046,21 @@ function _renderBoxSubTabContent() {
                 </div>
               `
           ) : "";
+          const isLamp = Number(e.cfg_id) === 11010;
+          const isLegacy = Number(e.cfg_id) === 11004;
+          const seasonBadge = isLamp
+            ? '<span class="badge badge-ice" title="雪原剧本T0核心协助卡：3★解锁3/6/9建筑九宫格馈赠">❄️ 雪原核心</span>'
+            : (isLegacy ? '<span class="badge badge-legacy-sp" title="东部老剧本专属协助卡，雪原育成请改带薪火之灯">旧赛季</span>' : "");
           return `
-            <div class="equip-row-card ${e.is_borrow ? "borrow" : ""} ${e.manual_override ? "is-manual" : ""}">
-              ${equipIcoHtml(e.icon, e.name)}
+            <div class="equip-row-card ${e.is_borrow ? "borrow" : ""} ${e.manual_override ? "is-manual" : ""} ${isLamp ? "is-lamp-core" : ""} ${isLegacy ? "is-legacy-equip" : ""}">
+              ${equipIcoHtml(e.icon, e.name, "", e.cfg_id)}
               <div class="equip-row-info">
                 <div class="equip-row-title">
                   <span>${esc(e.name)}</span>
                   ${e.preferred_training ? `<span class="badge">${esc(e.preferred_training)}</span>` : ""}
+                  ${seasonBadge}
                   <span class="badge ${e.is_borrow ? "badge-gold" : "badge-blue"}">${esc(statusText)} · Lv.${e.level} · ${e.break_level}破 · ${e.awake_level}觉</span>
-                  ${tierLabel ? `<span class="badge">${esc(tierLabel)}</span>` : ""}
+                  ${tierLabel && !isLegacy ? `<span class="badge">${esc(tierLabel)}</span>` : ""}
                   ${e.needs_verify ? `<span class="badge" style="opacity:.82" title="${esc(e.verify_hint || "部分字段待实机详情截图核验")}">待核验</span>` : ""}
                   ${e.manual_override ? '<span class="badge badge-purple">手动纠偏</span>' : ""}
                 </div>

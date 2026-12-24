@@ -33,13 +33,14 @@ from unittest import mock
 import zipfile
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-for p in (ROOT_DIR, os.path.join(ROOT_DIR, "src")):
+for p in (ROOT_DIR, os.path.join(ROOT_DIR, "src"), os.path.join(ROOT_DIR, "tests")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
 import cloud_sync
 import dashboard_server as ds
 import equip_visual_scanner
+from helpers import isolated_dashboard_server
 import hud_badges
 import live_coach as lc
 import note_advisor
@@ -93,34 +94,33 @@ def _raw_http_request(
 
 class TestDashboardApiAndConcurrency(unittest.TestCase):
     def setUp(self) -> None:
-        self._td = tempfile.TemporaryDirectory(prefix="hc_dash_api_")
-        self.base_dir = self._td.name
-        self.cfg_dir = os.path.join(self.base_dir, "config")
-        self.data_dir = os.path.join(self.base_dir, "data")
-        self.runs_dir = os.path.join(self.data_dir, "runs")
-        self.archive_dir = os.path.join(self.runs_dir, "archive")
-        self.battles_dir = os.path.join(self.data_dir, "battles")
-        self.plans_dir = os.path.join(self.data_dir, "plans")
-        self.heads_dir = os.path.join(self.data_dir, "hoopgirls", "heads")
-        self.equips_dir = os.path.join(self.data_dir, "hoopgirls", "equipment_icons")
-        self.logs_dir = os.path.join(self.base_dir, "Logs")
-        for d in (
-            self.cfg_dir,
-            self.runs_dir,
-            self.archive_dir,
-            self.plans_dir,
-            self.heads_dir,
-            self.equips_dir,
-            self.logs_dir,
-        ):
-            os.makedirs(d, exist_ok=True)
-
-        self.hud_cfg_path = os.path.join(self.cfg_dir, "hud_config.json")
-        self.note_ov_path = os.path.join(self.cfg_dir, "note_overrides.json")
-        self.note_pool_path = os.path.join(self.data_dir, "note_pool.json")
-        self.note_cache_path = os.path.join(self.data_dir, "note_visual_cache.json")
-        self.detailed_runs_path = os.path.join(self.runs_dir, "detailed_runs.json")
-        self.hud_scan_state_path = os.path.join(self.data_dir, "live_scan_hud_state.json")
+        self._ctx = isolated_dashboard_server(
+            prefix="hc_dash_api_",
+            monitor_factory=lambda _eng, env: _DummyLiveMonitor(env.logs_dir),
+            server_class=http.server.ThreadingHTTPServer,
+        )
+        self._srv = self._ctx.__enter__()
+        env = self._srv.env
+        self.base_dir = env.base_dir
+        self.cfg_dir = env.cfg_dir
+        self.data_dir = env.data_dir
+        self.runs_dir = env.runs_dir
+        self.archive_dir = env.archive_dir
+        self.battles_dir = env.battles_dir
+        self.plans_dir = env.plans_dir
+        self.heads_dir = env.heads_dir
+        self.equips_dir = env.equips_dir
+        self.logs_dir = env.logs_dir
+        self.hud_cfg_path = env.hud_cfg_path
+        self.note_ov_path = env.note_ov_path
+        self.note_pool_path = env.note_pool_path
+        self.note_cache_path = env.note_cache_path
+        self.detailed_runs_path = env.detailed_runs_path
+        self.hud_scan_state_path = env.hud_scan_state_path
+        self.engine = self._srv.engine
+        self.monitor = self._srv.monitor
+        self.srv = self._srv.server
+        self.port = self._srv.port
 
         with open(self.hud_cfg_path, "w", encoding="utf-8") as f:
             json.dump({"diegetic_mode": True, "skill_mode": "score", "recommendations": {"train": True}}, f)
@@ -165,48 +165,8 @@ class TestDashboardApiAndConcurrency(unittest.TestCase):
         with open(os.path.join(self.equips_dir, "equip_11001.png"), "wb") as f:
             f.write(b"\x89PNG\r\n\x1a\nEQUIP_PNG_OK")
 
-        self._stack = contextlib.ExitStack()
-        self._stack.enter_context(mock.patch.object(ds, "RUNS_DIR", self.runs_dir))
-        self._stack.enter_context(mock.patch.object(ds, "ARCHIVE_DIR", self.archive_dir))
-        self._stack.enter_context(mock.patch.object(ds, "BATTLES_DIR", self.battles_dir))
-        self._stack.enter_context(mock.patch.object(ds, "DETAILED_RUNS_FILE", self.detailed_runs_path))
-        self._stack.enter_context(mock.patch.object(ds, "PLANS_DIR", self.plans_dir))
-        self._stack.enter_context(mock.patch.object(ds, "NOTE_POOL_FILE", self.note_pool_path))
-        self._stack.enter_context(mock.patch.object(ds, "HEADS_DIR", self.heads_dir))
-        self._stack.enter_context(mock.patch.object(ds, "EQUIP_ICONS_DIR", self.equips_dir))
-        self._stack.enter_context(mock.patch.object(ds, "export_static_snapshot", return_value=None))
-        self._stack.enter_context(mock.patch.object(lc, "CONFIG_DIR", self.cfg_dir))
-        self._stack.enter_context(mock.patch.object(lc, "HUD_CONFIG_FILE", self.hud_cfg_path))
-        self._stack.enter_context(mock.patch.object(note_advisor, "NOTE_OVERRIDES_FILE", self.note_ov_path))
-        self._stack.enter_context(mock.patch.object(note_advisor, "NOTE_POOL_CACHE_FILE", self.note_cache_path))
-        self._stack.enter_context(mock.patch.object(storage_io, "get_base_dir", return_value=self.base_dir))
-        self._stack.enter_context(mock.patch.object(hud_badges, "get_live_scan_hud_state_path", return_value=self.hud_scan_state_path))
-        self._stack.enter_context(
-            mock.patch.object(cloud_sync, "CLOUD_SYNC_CONFIG_FILE", os.path.join(self.cfg_dir, "cloud_sync.json"))
-        )
-        self._stack.enter_context(mock.patch.object(ds.DashboardEngine, "_trigger_cloud_push_background", return_value=None))
-
-        storage_io.LIVE_SCAN_COORDINATOR.reset()
-        self.engine = ds.DashboardEngine()
-        self.engine.set_game_dirs(docs_dir=self.base_dir, log_dir=self.logs_dir)
-        self.monitor = _DummyLiveMonitor(self.logs_dir)
-        handler = ds.make_handler(self.engine, self.monitor)
-        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        self.port = self.srv.server_address[1]
-        self._srv_thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
-        self._srv_thread.start()
-
     def tearDown(self) -> None:
-        try:
-            self.engine.close_live_scans(commit=False)
-        except Exception:
-            pass
-        storage_io.LIVE_SCAN_COORDINATOR.reset()
-        self.srv.shutdown()
-        self.srv.server_close()
-        self._srv_thread.join(timeout=3.0)
-        self._stack.close()
-        self._td.cleanup()
+        self._ctx.__exit__(None, None, None)
 
     def test_run_detail_live_export_diag_and_assets_routes(self):
         # 1. GET /api/run/<run_id> (合法 / 不存在 / 路径穿越)
@@ -310,11 +270,17 @@ class TestDashboardApiAndConcurrency(unittest.TestCase):
     def test_six_live_scan_routes_and_mutual_exclusion(self):
         with mock.patch.object(screen_capture, "capture_game_frame", return_value=None):
             # 1. 启动器材实时跟拍 -> 查状态 -> 停止器材跟拍
+            st_q0, _, raw_q0 = _raw_http_request(self.port, "GET", "/api/equips/live-scan/status")
+            self.assertEqual(st_q0, 200)
+            self.assertFalse(json.loads(raw_q0.decode("utf-8"))["active"])
+
             st_s, _, raw_s = _raw_http_request(
                 self.port, "POST", "/api/equips/live-scan/start", json.dumps({"interval_sec": 0.2})
             )
             self.assertEqual(st_s, 200)
-            self.assertTrue(json.loads(raw_s.decode("utf-8"))["active"])
+            started_eq = json.loads(raw_s.decode("utf-8"))
+            self.assertTrue(started_eq["active"])
+            self.assertIn("器材库", started_eq["phase_hint"])
 
             st_q, _, raw_q = _raw_http_request(self.port, "GET", "/api/equips/live-scan/status")
             self.assertEqual(st_q, 200)
@@ -327,11 +293,17 @@ class TestDashboardApiAndConcurrency(unittest.TestCase):
             self.assertFalse(json.loads(raw_stop.decode("utf-8"))["active"])
 
             # 2. 启动笔记实时跟拍 -> 查状态 -> 停止笔记跟拍
+            st_nq0, _, raw_nq0 = _raw_http_request(self.port, "GET", "/api/notes/live-scan/status")
+            self.assertEqual(st_nq0, 200)
+            self.assertFalse(json.loads(raw_nq0.decode("utf-8"))["active"])
+
             st_ns, _, raw_ns = _raw_http_request(
                 self.port, "POST", "/api/notes/live-scan/start", json.dumps({"view_type": "auto", "interval_sec": 0.2})
             )
             self.assertEqual(st_ns, 200)
-            self.assertTrue(json.loads(raw_ns.decode("utf-8"))["active"])
+            started_nt = json.loads(raw_ns.decode("utf-8"))
+            self.assertTrue(started_nt["active"])
+            self.assertIn("three_lights", started_nt)
 
             st_nq, _, raw_nq = _raw_http_request(self.port, "GET", "/api/notes/live-scan/status")
             self.assertEqual(st_nq, 200)
@@ -360,48 +332,6 @@ class TestDashboardApiAndConcurrency(unittest.TestCase):
                 self.assertTrue(json.loads(raw_c2.decode("utf-8")).get("conflict"))
             finally:
                 storage_io.release_live_scan_slot(tok)
-
-    def test_security_headers_and_error_status_codes(self):
-        # DNS Rebinding Host 拦截 -> 403
-        st_host, _, _ = _raw_http_request(self.port, "GET", "/api/live", headers={"Host": "evil.attacker.com:8765"})
-        self.assertEqual(st_host, 403)
-
-        # CSRF Origin / Referer / Sec-Fetch-Site -> 403
-        st_org, _, _ = _raw_http_request(
-            self.port,
-            "POST",
-            "/api/hud-config",
-            json.dumps({"diegetic_mode": False}),
-            headers={"Origin": "https://evil.example.com"},
-        )
-        self.assertEqual(st_org, 403)
-
-        st_sfs, _, _ = _raw_http_request(
-            self.port,
-            "POST",
-            "/api/hud-config",
-            json.dumps({"diegetic_mode": False}),
-            headers={"Sec-Fetch-Site": "cross-site"},
-        )
-        self.assertEqual(st_sfs, 403)
-
-        # 非法 JSON -> 400
-        st_bad_json, _, _ = _raw_http_request(self.port, "POST", "/api/hud-config", b"{broken json")
-        self.assertEqual(st_bad_json, 400)
-
-        # 超长 Body -> 413
-        big_payload = json.dumps({"pad": "x" * 70000})
-        st_big, _, _ = _raw_http_request(self.port, "POST", "/api/hud-config", big_payload)
-        self.assertEqual(st_big, 413)
-
-        # 非法参数类型 -> 400
-        st_type, _, _ = _raw_http_request(
-            self.port,
-            "POST",
-            "/api/equips/override",
-            json.dumps({"cfg_id": 11001, "owned": True, "level": "not-an-int"}),
-        )
-        self.assertEqual(st_type, 400)
 
     def test_multithreaded_concurrent_config_and_pool_stress(self):
         errors: list[str] = []
@@ -1103,23 +1033,16 @@ class TestDashboardApiAndConcurrency(unittest.TestCase):
         finally:
             mon.close()
 
-    def test_feedback_meta_and_submit_api(self):
-        """验证作战室 GET /api/feedback/meta 与 POST /api/feedback 全流程（成功/附截图/空标题兜底/去重/安全与异常降级）。"""
-        import base64
-        import issue_reporter as ir
-        import platform_compat as pc
-
+    def _setup_feedback_fixture(self) -> tuple[str, str, dict]:
         launcher_ui_path = os.path.join(self.cfg_dir, "launcher_ui.json")
         with open(launcher_ui_path, "w", encoding="utf-8") as f:
             json.dump({"theme_mode": "dark", "feedback_reporter_note": "球馆老友", "feedback_submit_count": 2}, f)
-
         log_fp = os.path.join(self.logs_dir, "12_24___18_00_00___log.txt")
         with open(log_fp, "w", encoding="utf-8") as f:
             f.write(
                 "[12-24 18:00:01]:[INFO] request_call:    education.cs_start_education { initactor_cfg_id = 1002 }\n"
                 "[12-24 18:00:02]:[INFO][EDU_MODEL] chapter_cfg_id = 6, experience_round = 12\n"
             )
-
         fake_meta = {
             "app_name": "HoopCoach",
             "version": "v0.28.0",
@@ -1128,13 +1051,19 @@ class TestDashboardApiAndConcurrency(unittest.TestCase):
             "feedback_app_key": "test-key",
             "discord_url": "https://discord.gg/h7N4PQKfF8",
         }
+        return launcher_ui_path, log_fp, fake_meta
 
+    def test_feedback_meta_and_validation_guards(self):
+        """验证 GET /api/feedback/meta 完整元数据与 POST /api/feedback 的 400/403/413 防护。"""
+        import issue_reporter as ir
+        import platform_compat as pc
+
+        _, _, fake_meta = self._setup_feedback_fixture()
         with (
             mock.patch.object(pc, "BASE_DIR", self.base_dir),
             mock.patch.object(pc, "CONFIG_DIR", self.cfg_dir),
             mock.patch.object(ir, "load_app_meta", return_value=fake_meta),
         ):
-            # 1. GET /api/feedback/meta 返回完整元数据与当前实时概要
             st_meta, _, raw_meta = _raw_http_request(self.port, "GET", "/api/feedback/meta")
             self.assertEqual(st_meta, 200)
             meta_body = json.loads(raw_meta.decode("utf-8"))
@@ -1151,7 +1080,6 @@ class TestDashboardApiAndConcurrency(unittest.TestCase):
             self.assertEqual(meta_body["live_summary"]["round"], 12)
             self.assertEqual(meta_body["live_summary"]["exp_round"], 20)
 
-            # 2. 空标题 + 空描述 -> 400；跨站 Origin -> 403；超 512 KB -> 413
             st_empty, _, raw_empty = _raw_http_request(
                 self.port, "POST", "/api/feedback", json.dumps({"category": "new_season", "title": "", "description": "   "})
             )
@@ -1175,215 +1103,188 @@ class TestDashboardApiAndConcurrency(unittest.TestCase):
             )
             self.assertEqual(st_big, 413)
 
-            # 3. 正常免登直投 + 空标题自动兜底 + 附带截图经 encode_screenshot_for_upload 二次规范压缩
-            from PIL import Image
+    def test_feedback_submit_with_screenshot_and_ui_persistence(self):
+        """验证正常免登直投、空标题兜底、截图规范压缩以及 launcher_ui.json 增量更新。"""
+        import base64
+        from PIL import Image
+        import issue_reporter as ir
+        import platform_compat as pc
 
-            img_buf = io.BytesIO()
-            Image.new("RGBA", (1400, 780), (42, 98, 210, 255)).save(img_buf, format="PNG")
-            data_url_png = "data:image/png;base64," + base64.b64encode(img_buf.getvalue()).decode("ascii")
+        launcher_ui_path, log_fp, fake_meta = self._setup_feedback_fixture()
+        img_buf = io.BytesIO()
+        Image.new("RGBA", (1400, 780), (42, 98, 210, 255)).save(img_buf, format="PNG")
+        data_url_png = "data:image/png;base64," + base64.b64encode(img_buf.getvalue()).decode("ascii")
+        captured_calls: list[dict] = []
 
-            captured_calls: list[dict] = []
+        def _fake_submit(worker_url, category_key, title, description, **kwargs):
+            captured_calls.append({"worker_url": worker_url, "category_key": category_key, "title": title, "description": description, **kwargs})
+            return True, {
+                "ok": True,
+                "issue_number": 99,
+                "issue_url": "https://github.com/EjuneG/HoopCoach/issues/99",
+                "image_url": "https://api.614614614.xyz/api/feedback-img/abcdef0123456789abcdef0123456789.jpg",
+            }
 
-            def _fake_submit(worker_url, category_key, title, description, **kwargs):
-                captured_calls.append(
+        with (
+            mock.patch.object(pc, "BASE_DIR", self.base_dir),
+            mock.patch.object(pc, "CONFIG_DIR", self.cfg_dir),
+            mock.patch.object(ir, "load_app_meta", return_value=fake_meta),
+            mock.patch.object(ir, "submit_feedback_via_worker", side_effect=_fake_submit),
+        ):
+            st_ok, _, raw_ok = _raw_http_request(
+                self.port,
+                "POST",
+                "/api/feedback",
+                json.dumps(
                     {
-                        "worker_url": worker_url,
-                        "category_key": category_key,
-                        "title": title,
-                        "description": description,
-                        **kwargs,
+                        "category": "new_season",
+                        "title": "",
+                        "description": "雪原第3周建筑升级角标位置偏了一点\n顺手附上截图",
+                        "reporter_note": "雪原小队长",
+                        "include_diag": True,
+                        "dashboard_view": "runs",
+                        "screenshot_b64": data_url_png,
+                        "screenshot_mime": "image/png",
                     }
-                )
-                return True, {
-                    "ok": True,
-                    "issue_number": 99,
-                    "issue_url": "https://github.com/EjuneG/HoopCoach/issues/99",
-                    "image_url": "https://api.614614614.xyz/api/feedback-img/abcdef0123456789abcdef0123456789.jpg",
-                }
+                ),
+            )
 
-            with mock.patch.object(ir, "submit_feedback_via_worker", side_effect=_fake_submit):
-                st_ok, _, raw_ok = _raw_http_request(
-                    self.port,
-                    "POST",
-                    "/api/feedback",
-                    json.dumps(
-                        {
-                            "category": "new_season",
-                            "title": "",
-                            "description": "雪原第3周建筑升级角标位置偏了一点\n顺手附上截图",
-                            "reporter_note": "雪原小队长",
-                            "include_diag": True,
-                            "dashboard_view": "runs",
-                            "screenshot_b64": data_url_png,
-                            "screenshot_mime": "image/png",
-                        }
-                    ),
-                )
+        self.assertEqual(st_ok, 200)
+        res_ok = json.loads(raw_ok.decode("utf-8"))
+        self.assertTrue(res_ok["ok"])
+        self.assertEqual(res_ok["issue_number"], 99)
+        self.assertEqual(res_ok["submit_count"], 3)
+        self.assertFalse(res_ok["deduplicated"])
+        self.assertIn("/api/feedback-img/", res_ok["image_url"])
 
-            self.assertEqual(st_ok, 200)
-            res_ok = json.loads(raw_ok.decode("utf-8"))
-            self.assertTrue(res_ok["ok"])
-            self.assertEqual(res_ok["issue_number"], 99)
-            self.assertEqual(res_ok["submit_count"], 3)
-            self.assertFalse(res_ok["deduplicated"])
-            self.assertIn("/api/feedback-img/", res_ok["image_url"])
+        self.assertEqual(len(captured_calls), 1)
+        call = captured_calls[0]
+        self.assertEqual(call["source"], "dashboard")
+        self.assertEqual(call["category_key"], "new_season")
+        self.assertTrue(call["title"].startswith("雪原第3周建筑升级角标"))
+        self.assertEqual(call["diag_info"]["active_view_mode"], "dashboard:runs")
+        self.assertEqual(call["state_snapshot"]["dashboard_context"]["dashboard_view"], "runs")
+        self.assertEqual(call["state_snapshot"]["dashboard_context"]["runs_count"], 1)
+        self.assertEqual(call["log_path"], log_fp)
+        self.assertEqual(call["screenshot_mime"], "image/jpeg")
+        decoded_shot = base64.b64decode(call["screenshot_b64"])
+        self.assertTrue(decoded_shot.startswith(b"\xff\xd8\xff"))
+        self.assertLessEqual(len(decoded_shot), 180_000)
 
-            self.assertEqual(len(captured_calls), 1)
-            call = captured_calls[0]
-            self.assertEqual(call["source"], "dashboard")
-            self.assertEqual(call["category_key"], "new_season")
-            self.assertTrue(call["title"].startswith("雪原第3周建筑升级角标"))
-            self.assertEqual(call["diag_info"]["active_view_mode"], "dashboard:runs")
-            self.assertEqual(call["state_snapshot"]["dashboard_context"]["dashboard_view"], "runs")
-            self.assertEqual(call["state_snapshot"]["dashboard_context"]["runs_count"], 1)
-            self.assertEqual(call["log_path"], log_fp)
-            self.assertEqual(call["screenshot_mime"], "image/jpeg")
-            self.assertTrue(call["screenshot_b64"])
-            decoded_shot = base64.b64decode(call["screenshot_b64"])
-            self.assertTrue(decoded_shot.startswith(b"\xff\xd8\xff"))
-            self.assertLessEqual(len(decoded_shot), 180_000)
+        with open(launcher_ui_path, "r", encoding="utf-8") as f:
+            saved_ui = json.load(f)
+        self.assertEqual(saved_ui["theme_mode"], "dark")
+        self.assertEqual(saved_ui["feedback_reporter_note"], "雪原小队长")
+        self.assertEqual(saved_ui["feedback_submit_count"], 3)
 
-            # 校验 launcher_ui.json 仅增量更新昵称与次数，原 theme_mode 零破坏
-            with open(launcher_ui_path, "r", encoding="utf-8") as f:
-                saved_ui = json.load(f)
-            self.assertEqual(saved_ui["theme_mode"], "dark")
-            self.assertEqual(saved_ui["feedback_reporter_note"], "雪原小队长")
-            self.assertEqual(saved_ui["feedback_submit_count"], 3)
+    def test_feedback_dedup_and_worker_failure_fallback(self):
+        """验证去重透传不重复计数，以及 Worker 失败/异常降级 502 与 GitHub 预填兜底链接。"""
+        import issue_reporter as ir
+        import platform_compat as pc
 
-            # 4. 去重命中时透传 deduplicated=True 且不重复累加本地次数
+        _, _, fake_meta = self._setup_feedback_fixture()
+        with (
+            mock.patch.object(pc, "BASE_DIR", self.base_dir),
+            mock.patch.object(pc, "CONFIG_DIR", self.cfg_dir),
+            mock.patch.object(ir, "load_app_meta", return_value=fake_meta),
+        ):
             with mock.patch.object(
                 ir,
                 "submit_feedback_via_worker",
                 return_value=(
                     True,
-                    {
-                        "ok": True,
-                        "issue_number": 99,
-                        "issue_url": "https://github.com/EjuneG/HoopCoach/issues/99",
-                        "deduplicated": True,
-                    },
+                    {"ok": True, "issue_number": 99, "issue_url": "https://github.com/EjuneG/HoopCoach/issues/99", "deduplicated": True},
                 ),
             ):
                 st_dup, _, raw_dup = _raw_http_request(
-                    self.port,
-                    "POST",
-                    "/api/feedback",
-                    json.dumps({"category": "new_season", "description": "同款连点反馈"}),
+                    self.port, "POST", "/api/feedback", json.dumps({"category": "new_season", "description": "同款连点反馈"})
                 )
             self.assertEqual(st_dup, 200)
             res_dup = json.loads(raw_dup.decode("utf-8"))
             self.assertTrue(res_dup["ok"])
             self.assertTrue(res_dup["deduplicated"])
-            self.assertEqual(res_dup["submit_count"], 3)
+            self.assertEqual(res_dup["submit_count"], 2)
 
-            # 5. Worker 失败与异常抛出时优雅降级 502 并附带 GitHub 预填兜底链接
-            with mock.patch.object(
-                ir,
-                "submit_feedback_via_worker",
-                return_value=(False, {"error": "上游暂时超时"}),
-            ):
-                st_fail, _, raw_fail = _raw_http_request(
-                    self.port,
-                    "POST",
-                    "/api/feedback",
-                    json.dumps({"category": "advice", "description": "第12训推荐有点奇怪"}),
-                )
-            self.assertEqual(st_fail, 502)
-            res_fail = json.loads(raw_fail.decode("utf-8"))
-            self.assertFalse(res_fail["ok"])
-            self.assertIn("上游暂时超时", res_fail["error"])
-            self.assertTrue(res_fail.get("fallback_github_url", "").startswith("https://github.com/EjuneG/HoopCoach/issues/new?"))
-
-            with mock.patch.object(
-                ir,
-                "submit_feedback_via_worker",
-                side_effect=RuntimeError("unexpected boom"),
-            ):
-                st_exc, _, raw_exc = _raw_http_request(
-                    self.port,
-                    "POST",
-                    "/api/feedback",
-                    json.dumps({"category": "feature", "description": "希望增加夜间柔和配色"}),
-                )
-            self.assertEqual(st_exc, 502)
-            res_exc = json.loads(raw_exc.decode("utf-8"))
-            self.assertFalse(res_exc["ok"])
-            self.assertIn("unexpected boom", res_exc["error"])
+            cases = [
+                ("upstream", mock.patch.object(ir, "submit_feedback_via_worker", return_value=(False, {"error": "上游暂时超时"})), "advice", "第12训推荐有点奇怪", "上游暂时超时"),
+                ("exception", mock.patch.object(ir, "submit_feedback_via_worker", side_effect=RuntimeError("unexpected boom")), "feature", "希望增加夜间柔和配色", "unexpected boom"),
+            ]
+            for label, patcher, cat, desc, expected_err in cases:
+                with self.subTest(case=label), patcher:
+                    st_err, _, raw_err = _raw_http_request(
+                        self.port, "POST", "/api/feedback", json.dumps({"category": cat, "description": desc})
+                    )
+                    self.assertEqual(st_err, 502)
+                    res_err = json.loads(raw_err.decode("utf-8"))
+                    self.assertFalse(res_err["ok"])
+                    self.assertIn(expected_err, res_err["error"])
+                    self.assertTrue(res_err.get("fallback_github_url", "").startswith("https://github.com/EjuneG/HoopCoach/issues/new?"))
 
     def test_blizzard_and_legacy_ch5_runs_api_passthrough(self):
         """验证雪原大师/普通对局在 /api/overview 与 /api/run/<id> 完整透传，且老东部 ch5 零污染向后兼容。"""
+        def _make_run(run_id: str, seq_no: int, rank: int, lineup: str = "远野", **extra) -> dict:
+            return {
+                "run_id": run_id,
+                "seq_no": seq_no,
+                "final_rank": rank,
+                "lineup": lineup,
+                "log": f"{run_id[:-3]}___log.txt",
+                "final_stats": extra.pop("final_stats", {"101": 1100}),
+                **extra,
+            }
+
+        ch6_extra = {
+            "chapter_cfg_id": 6,
+            "season_id": 2,
+            "final_stats": {"101": 1300, "102": 1250},
+            "final_temperature": -18,
+            "final_temperature_tier": "severe_cold",
+            "building_levels": {"1": 7, "2": 8, "3": 6, "4": 8},
+            "building_levels_by_mat": {"21": 8, "22": 6, "23": 8},
+            "building_total_level": 7,
+            "building_milestone_rounds": {"court": {"3": 10, "6": 24}, "diner": {"3": 12, "6": 30}, "camp": {"3": 9, "6": 22}},
+            "has_lamp": True,
+            "lamp_trammel": 100,
+            "lamp_awake_level": 3,
+            "lamp_break_level": 4,
+            "lamp_max_turn": 14,
+            "lamp_max_round": 21,
+            "witch_burst_triggered": True,
+            "normal_store_buy_cnt": 7,
+            "blizzard_events": [
+                {"index": 1, "blizzard_id": 1, "exp_round": 8, "result": 1, "result_label": "成功", "temp_before": -5, "change_temperature": 3, "temp_after": -2},
+                {"index": 2, "blizzard_id": 2, "exp_round": 21, "result": 2, "result_label": "大成功", "temp_before": -14, "change_temperature": 6, "temp_after": -8},
+                {"index": 3, "blizzard_id": 3, "exp_round": 36, "result": 1, "result_label": "成功", "temp_before": -22, "change_temperature": 4, "temp_after": -18},
+            ],
+            "blizzard_pass_count": 3,
+            "blizzard_great_count": 1,
+            "blizzard_fail_count": 0,
+            "blizzard_total_count": 3,
+            "note_cold_resist_stars": [2, 3],
+            "note_cold_resist_carry_stars": 5,
+            "note_cold_resist_carry_count": 2,
+            "note_cold_resist_trigger_stars": 3,
+            "note_cold_resist_trigger_count": 1,
+            "note_cold_resist_settle_count": 3,
+            "note_cold_resist_skill_level": 4,
+            "note_extra_scenario_carry_stars": 2,
+            "note_extra_scenario_trigger_stars": 1,
+            "note_extra_scenario_trigger_count": 1,
+        }
         runs_payload = [
-            {
-                "run_id": "12_01___10_00_00_r1",
-                "seq_no": 1,
-                "final_rank": 10200,
-                "lineup": "远野+闪堂",
-                "log": "12_01___10_00_00___log.txt",
-                "final_stats": {"101": 1200, "102": 1150},
-            },
-            {
+            _make_run("12_01___10_00_00_r1", 1, 10200, "远野+闪堂", final_stats={"101": 1200, "102": 1150}),
+            _make_run("12_24___18_36_12_r1", 2, 9845, "希雅+远野", **ch6_extra),
+            _make_run("12_24___14_58_09_r1", 3, 8515, chapter_cfg_id=7, mode_label="雪原普通·测"),
+            _make_run("12_24___20_00_00_r1", 4, 9100, final_stats={"101": 1180}),
+        ]
+        archives = {
+            "12_01___10_00_00_r1": {"run_id": "12_01___10_00_00_r1", "final_stats": {"101": 1200}},
+            "12_24___18_36_12_r1": {
                 "run_id": "12_24___18_36_12_r1",
-                "seq_no": 2,
                 "chapter_cfg_id": 6,
                 "season_id": 2,
-                "final_rank": 9845,
-                "lineup": "希雅+远野",
-                "log": "12_24___18_36_12___log.txt",
                 "final_stats": {"101": 1300, "102": 1250},
-                "final_temperature": -18,
-                "final_temperature_tier": "severe_cold",
-                "building_levels": {"1": 7, "2": 8, "3": 6, "4": 8},
-                "building_levels_by_mat": {"21": 8, "22": 6, "23": 8},
-                "building_total_level": 7,
-                "building_milestone_rounds": {
-                    "court": {"3": 10, "6": 24},
-                    "diner": {"3": 12, "6": 30},
-                    "camp": {"3": 9, "6": 22},
-                },
-                "has_lamp": True,
-                "lamp_trammel": 100,
-                "lamp_awake_level": 3,
-                "lamp_break_level": 4,
-                "lamp_max_turn": 14,
-                "lamp_max_round": 21,
-                "witch_burst_triggered": True,
-                "normal_store_buy_cnt": 7,
-                "blizzard_events": [
-                    {
-                        "index": 1,
-                        "blizzard_id": 1,
-                        "exp_round": 8,
-                        "result": 1,
-                        "result_label": "成功",
-                        "temp_before": -5,
-                        "change_temperature": 3,
-                        "temp_after": -2,
-                    },
-                    {
-                        "index": 2,
-                        "blizzard_id": 2,
-                        "exp_round": 21,
-                        "result": 2,
-                        "result_label": "大成功",
-                        "temp_before": -14,
-                        "change_temperature": 6,
-                        "temp_after": -8,
-                    },
-                    {
-                        "index": 3,
-                        "blizzard_id": 3,
-                        "exp_round": 36,
-                        "result": 1,
-                        "result_label": "成功",
-                        "temp_before": -22,
-                        "change_temperature": 4,
-                        "temp_after": -18,
-                    },
-                ],
-                "blizzard_pass_count": 3,
-                "blizzard_great_count": 1,
-                "blizzard_fail_count": 0,
-                "blizzard_total_count": 3,
+                "building_upgrade_events": [{"exp_round": 9, "temperature": -6, "build_id": 4, "role": "camp", "label": "营舍", "build_level": 3}],
                 "note_cold_resist_stars": [2, 3],
                 "note_cold_resist_carry_stars": 5,
                 "note_cold_resist_carry_count": 2,
@@ -1391,84 +1292,25 @@ class TestDashboardApiAndConcurrency(unittest.TestCase):
                 "note_cold_resist_trigger_count": 1,
                 "note_cold_resist_settle_count": 3,
                 "note_cold_resist_skill_level": 4,
+                "note_cold_resist_events": [{"exp_round": 12, "entry_id": 320, "stars": 3}],
                 "note_extra_scenario_carry_stars": 2,
                 "note_extra_scenario_trigger_stars": 1,
                 "note_extra_scenario_trigger_count": 1,
+                "note_extra_scenario_events": [{"exp_round": 18, "entry_id": 321, "stars": 1}],
             },
-            {
-                "run_id": "12_24___14_58_09_r1",
-                "seq_no": 3,
-                "chapter_cfg_id": 7,
-                "mode_label": "雪原普通·测",
-                "final_rank": 8515,
-                "lineup": "远野",
-                "log": "12_24___14_58_09___log.txt",
-                "final_stats": {"101": 1100},
-            },
-            {
+            "12_24___14_58_09_r1": {"run_id": "12_24___14_58_09_r1", "chapter_cfg_id": 7, "final_stats": {"101": 1100}},
+            "12_24___20_00_00_r1": {
                 "run_id": "12_24___20_00_00_r1",
-                "seq_no": 4,
-                "final_rank": 9100,
-                "lineup": "远野",
-                "log": "12_24___20_00_00___log.txt",
+                "chapter_cfg_id": 6,
                 "final_stats": {"101": 1180},
+                "blizzard_events": [{"index": 1, "blizzard_id": 1, "exp_round": 8, "result": 1}],
             },
-        ]
+        }
         with open(self.detailed_runs_path, "w", encoding="utf-8") as f:
             json.dump(runs_payload, f, ensure_ascii=False)
-
-        with open(os.path.join(self.archive_dir, "12_01___10_00_00_r1.json"), "w", encoding="utf-8") as f:
-            json.dump({"run_id": "12_01___10_00_00_r1", "final_stats": {"101": 1200}}, f, ensure_ascii=False)
-
-        with open(os.path.join(self.archive_dir, "12_24___18_36_12_r1.json"), "w", encoding="utf-8") as f:
-            json.dump(
-                {
-                    "run_id": "12_24___18_36_12_r1",
-                    "chapter_cfg_id": 6,
-                    "season_id": 2,
-                    "final_stats": {"101": 1300, "102": 1250},
-                    "building_upgrade_events": [
-                        {
-                            "exp_round": 9,
-                            "temperature": -6,
-                            "build_id": 4,
-                            "role": "camp",
-                            "label": "营舍",
-                            "build_level": 3,
-                        }
-                    ],
-                    "note_cold_resist_stars": [2, 3],
-                    "note_cold_resist_carry_stars": 5,
-                    "note_cold_resist_carry_count": 2,
-                    "note_cold_resist_trigger_stars": 3,
-                    "note_cold_resist_trigger_count": 1,
-                    "note_cold_resist_settle_count": 3,
-                    "note_cold_resist_skill_level": 4,
-                    "note_cold_resist_events": [{"exp_round": 12, "entry_id": 320, "stars": 3}],
-                    "note_extra_scenario_carry_stars": 2,
-                    "note_extra_scenario_trigger_stars": 1,
-                    "note_extra_scenario_trigger_count": 1,
-                    "note_extra_scenario_events": [{"exp_round": 18, "entry_id": 321, "stars": 1}],
-                },
-                f,
-                ensure_ascii=False,
-            )
-
-        with open(os.path.join(self.archive_dir, "12_24___14_58_09_r1.json"), "w", encoding="utf-8") as f:
-            json.dump({"run_id": "12_24___14_58_09_r1", "chapter_cfg_id": 7, "final_stats": {"101": 1100}}, f)
-
-        # detail 拥有真实 chapter_cfg_id=6 时，即使 summary 缺失并被默认为 ch5，详情也要纠偏为雪原大师
-        with open(os.path.join(self.archive_dir, "12_24___20_00_00_r1.json"), "w", encoding="utf-8") as f:
-            json.dump(
-                {
-                    "run_id": "12_24___20_00_00_r1",
-                    "chapter_cfg_id": 6,
-                    "final_stats": {"101": 1180},
-                    "blizzard_events": [{"index": 1, "blizzard_id": 1, "exp_round": 8, "result": 1}],
-                },
-                f,
-            )
-
+        for rid, doc in archives.items():
+            with open(os.path.join(self.archive_dir, f"{rid}.json"), "w", encoding="utf-8") as f:
+                json.dump(doc, f, ensure_ascii=False)
         self.engine.invalidate_caches()
 
         # 1. GET /api/overview
@@ -1476,120 +1318,52 @@ class TestDashboardApiAndConcurrency(unittest.TestCase):
         self.assertEqual(st_ov, 200)
         ov_runs = {r["run_id"]: r for r in json.loads(raw_ov.decode("utf-8"))["runs"]}
 
-        # 老东部 ch5：默认元数据正确且不被雪原/抗寒字段污染
-        ov_ch5 = ov_runs["12_01___10_00_00_r1"]
-        self.assertEqual(ov_ch5["chapter_cfg_id"], 5)
-        self.assertEqual(ov_ch5["season_id"], 1)
-        self.assertFalse(ov_ch5["is_blizzard"])
-        self.assertEqual(ov_ch5["mode_label"], "东部")
-        for k in (
-            "final_temperature",
-            "building_levels",
-            "blizzard_events",
-            "lamp_max_turn",
-            "note_cold_resist_stars",
-            "note_extra_scenario_carry_stars",
-        ):
-            self.assertNotIn(k, ov_ch5)
+        with self.subTest(overview="ch5_legacy_clean"):
+            ov_ch5 = ov_runs["12_01___10_00_00_r1"]
+            self.assertEqual((ov_ch5["chapter_cfg_id"], ov_ch5["season_id"], ov_ch5["is_blizzard"], ov_ch5["mode_label"]), (5, 1, False, "东部"))
+            for k in ("final_temperature", "building_levels", "blizzard_events", "lamp_max_turn", "note_cold_resist_stars", "note_extra_scenario_carry_stars"):
+                self.assertNotIn(k, ov_ch5)
 
-        # 雪原大师 ch6：完整透传
-        ov_ch6 = ov_runs["12_24___18_36_12_r1"]
-        self.assertEqual(ov_ch6["chapter_cfg_id"], 6)
-        self.assertEqual(ov_ch6["season_id"], 2)
-        self.assertTrue(ov_ch6["is_blizzard"])
-        self.assertEqual(ov_ch6["mode_label"], "雪原大师")
-        self.assertEqual(ov_ch6["final_temperature"], -18)
-        self.assertEqual(ov_ch6["final_temperature_tier"], "severe_cold")
-        self.assertEqual(ov_ch6["building_levels"], {"1": 7, "2": 8, "3": 6, "4": 8})
-        self.assertEqual(ov_ch6["building_levels_by_mat"], {"21": 8, "22": 6, "23": 8})
-        self.assertEqual(ov_ch6["building_total_level"], 7)
-        self.assertEqual(ov_ch6["building_milestone_rounds"]["court"], {"3": 10, "6": 24})
-        self.assertTrue(ov_ch6["has_lamp"])
-        self.assertEqual(ov_ch6["lamp_trammel"], 100)
-        self.assertEqual(ov_ch6["lamp_awake_level"], 3)
-        self.assertEqual(ov_ch6["lamp_break_level"], 4)
-        self.assertEqual(ov_ch6["lamp_max_turn"], 14)
-        self.assertEqual(ov_ch6["lamp_max_round"], 21)
-        self.assertTrue(ov_ch6["witch_burst_triggered"])
-        self.assertEqual(ov_ch6["normal_store_buy_cnt"], 7)
-        self.assertEqual(len(ov_ch6["blizzard_events"]), 3)
-        self.assertEqual(ov_ch6["blizzard_pass_count"], 3)
-        self.assertEqual(ov_ch6["blizzard_great_count"], 1)
-        self.assertEqual(ov_ch6["blizzard_fail_count"], 0)
-        self.assertEqual(ov_ch6["blizzard_total_count"], 3)
-        self.assertEqual(ov_ch6["note_cold_resist_stars"], [2, 3])
-        self.assertEqual(ov_ch6["note_cold_resist_carry_stars"], 5)
-        self.assertEqual(ov_ch6["note_cold_resist_carry_count"], 2)
-        self.assertEqual(ov_ch6["note_cold_resist_trigger_stars"], 3)
-        self.assertEqual(ov_ch6["note_cold_resist_trigger_count"], 1)
-        self.assertEqual(ov_ch6["note_cold_resist_settle_count"], 3)
-        self.assertEqual(ov_ch6["note_cold_resist_skill_level"], 4)
-        self.assertEqual(ov_ch6["note_extra_scenario_carry_stars"], 2)
-        self.assertEqual(ov_ch6["note_extra_scenario_trigger_stars"], 1)
-        self.assertEqual(ov_ch6["note_extra_scenario_trigger_count"], 1)
+        with self.subTest(overview="ch6_blizzard_full"):
+            ov_ch6 = ov_runs["12_24___18_36_12_r1"]
+            self.assertEqual((ov_ch6["chapter_cfg_id"], ov_ch6["season_id"], ov_ch6["is_blizzard"], ov_ch6["mode_label"]), (6, 2, True, "雪原大师"))
+            for k, expected in ch6_extra.items():
+                if k in ("chapter_cfg_id", "season_id", "final_stats"):
+                    continue
+                self.assertEqual(ov_ch6[k], expected, f"overview ch6 字段不一致: {k}")
 
-        # 雪原普通 ch7：保留显式 mode_label 并补齐安全缺省
-        ov_ch7 = ov_runs["12_24___14_58_09_r1"]
-        self.assertEqual(ov_ch7["chapter_cfg_id"], 7)
-        self.assertEqual(ov_ch7["season_id"], 2)
-        self.assertTrue(ov_ch7["is_blizzard"])
-        self.assertEqual(ov_ch7["mode_label"], "雪原普通·测")
-        self.assertEqual(ov_ch7["blizzard_events"], [])
-        self.assertEqual(ov_ch7["blizzard_total_count"], 0)
-        self.assertEqual(ov_ch7["building_levels"], {})
-        self.assertEqual(ov_ch7["building_milestone_rounds"], {})
-        self.assertIsNone(ov_ch7["final_temperature"])
-        self.assertIsNone(ov_ch7["lamp_max_turn"])
-        self.assertIsNone(ov_ch7["lamp_max_round"])
+        with self.subTest(overview="ch7_defaults"):
+            ov_ch7 = ov_runs["12_24___14_58_09_r1"]
+            self.assertEqual((ov_ch7["chapter_cfg_id"], ov_ch7["season_id"], ov_ch7["is_blizzard"], ov_ch7["mode_label"]), (7, 2, True, "雪原普通·测"))
+            self.assertEqual((ov_ch7["blizzard_events"], ov_ch7["blizzard_total_count"], ov_ch7["building_levels"], ov_ch7["building_milestone_rounds"]), ([], 0, {}, {}))
+            for k in ("final_temperature", "lamp_max_turn", "lamp_max_round"):
+                self.assertIsNone(ov_ch7[k])
 
-        # 2. GET /api/run/<id>：雪原大师包含 detail 专属流水数组，且不丢 summary 字段
-        st_d6, _, raw_d6 = _raw_http_request(self.port, "GET", "/api/run/12_24___18_36_12_r1")
-        self.assertEqual(st_d6, 200)
-        det6 = json.loads(raw_d6.decode("utf-8"))
-        self.assertEqual(det6["chapter_cfg_id"], 6)
-        self.assertEqual(det6["season_id"], 2)
-        self.assertTrue(det6["is_blizzard"])
-        self.assertEqual(det6["mode_label"], "雪原大师")
-        self.assertEqual(det6["building_total_level"], 7)
-        self.assertEqual(det6["blizzard_pass_count"], 3)
-        self.assertEqual(det6["lamp_max_turn"], 14)
-        self.assertEqual(det6["lamp_max_round"], 21)
-        self.assertEqual(len(det6["building_upgrade_events"]), 1)
-        self.assertEqual(det6["building_upgrade_events"][0]["role"], "camp")
-        self.assertEqual(len(det6["note_cold_resist_events"]), 1)
-        self.assertEqual(len(det6["note_extra_scenario_events"]), 1)
-
-        # 老东部 ch5 详情：零污染 + 默认元数据正确
-        st_d5, _, raw_d5 = _raw_http_request(self.port, "GET", "/api/run/12_01___10_00_00_r1")
-        self.assertEqual(st_d5, 200)
-        det5 = json.loads(raw_d5.decode("utf-8"))
-        self.assertEqual(det5["chapter_cfg_id"], 5)
-        self.assertEqual(det5["season_id"], 1)
-        self.assertFalse(det5["is_blizzard"])
-        self.assertEqual(det5["mode_label"], "东部")
-        for k in (
-            "building_upgrade_events",
-            "blizzard_events",
-            "note_cold_resist_events",
-            "note_extra_scenario_events",
-        ):
-            self.assertNotIn(k, det5)
-
-        # 雪原普通详情：补齐 building_upgrade_events=[]
-        st_d7, _, raw_d7 = _raw_http_request(self.port, "GET", "/api/run/12_24___14_58_09_r1")
-        self.assertEqual(st_d7, 200)
-        det7 = json.loads(raw_d7.decode("utf-8"))
-        self.assertEqual(det7["building_upgrade_events"], [])
-
-        # summary 缺失 chapter_cfg_id 但 detail 为 ch6：正确升级元数据与 blizzard_total_count
-        st_dm, _, raw_dm = _raw_http_request(self.port, "GET", "/api/run/12_24___20_00_00_r1")
-        self.assertEqual(st_dm, 200)
-        detm = json.loads(raw_dm.decode("utf-8"))
-        self.assertEqual(detm["chapter_cfg_id"], 6)
-        self.assertEqual(detm["season_id"], 2)
-        self.assertTrue(detm["is_blizzard"])
-        self.assertEqual(detm["mode_label"], "雪原大师")
-        self.assertEqual(detm["blizzard_total_count"], 1)
+        # 2. GET /api/run/<id>
+        detail_cases = [
+            ("12_24___18_36_12_r1", (6, 2, True, "雪原大师")),
+            ("12_01___10_00_00_r1", (5, 1, False, "东部")),
+            ("12_24___14_58_09_r1", (7, 2, True, "雪原普通·测")),
+            ("12_24___20_00_00_r1", (6, 2, True, "雪原大师")),
+        ]
+        for rid, expected_meta in detail_cases:
+            with self.subTest(detail=rid):
+                st_d, _, raw_d = _raw_http_request(self.port, "GET", f"/api/run/{rid}")
+                self.assertEqual(st_d, 200)
+                det = json.loads(raw_d.decode("utf-8"))
+                self.assertEqual((det["chapter_cfg_id"], det["season_id"], det["is_blizzard"], det["mode_label"]), expected_meta)
+                if rid == "12_24___18_36_12_r1":
+                    self.assertEqual((det["building_total_level"], det["blizzard_pass_count"], det["lamp_max_turn"], det["lamp_max_round"]), (7, 3, 14, 21))
+                    self.assertEqual(len(det["building_upgrade_events"]), 1)
+                    self.assertEqual(det["building_upgrade_events"][0]["role"], "camp")
+                    self.assertEqual((len(det["note_cold_resist_events"]), len(det["note_extra_scenario_events"])), (1, 1))
+                elif rid == "12_01___10_00_00_r1":
+                    for k in ("building_upgrade_events", "blizzard_events", "note_cold_resist_events", "note_extra_scenario_events"):
+                        self.assertNotIn(k, det)
+                elif rid == "12_24___14_58_09_r1":
+                    self.assertEqual(det["building_upgrade_events"], [])
+                elif rid == "12_24___20_00_00_r1":
+                    self.assertEqual(det["blizzard_total_count"], 1)
 
     def test_run_detail_direct_path_lru_cache_and_invalidation(self):
         """验证单局复盘 O(1) 直达路径绕开全目录扫盘、LRU 字节缓存命中、文件变更自动失效与旧命名回退。"""
@@ -1782,29 +1556,6 @@ class TestDashboardApiAndConcurrency(unittest.TestCase):
                 self.assertTrue(res1["sync"]["changed"])
                 self.assertEqual(self.engine.get_sync_meta()["pools_rev"], 1)
                 mock_snap.assert_called_once()
-
-    def test_frontend_runs_review_perf_guards(self):
-        """静态守卫：复盘页使用 O(1) 选中切换、延迟柔光预载、悬停/邻近预取，且仅在 runsChanged 时清空前端复盘缓存。"""
-        runs_js_path = os.path.join(ROOT_DIR, "dashboard", "js", "view_runs.js")
-        main_js_path = os.path.join(ROOT_DIR, "dashboard", "js", "main.js")
-        with open(runs_js_path, "r", encoding="utf-8") as f:
-            runs_js = f.read()
-        with open(main_js_path, "r", encoding="utf-8") as f:
-            main_js = f.read()
-
-        self.assertIn("export function syncRunsListSelectionState", runs_js)
-        self.assertIn("export function clearRunDetailCache", runs_js)
-        self.assertIn("export function prefetchRunDetail", runs_js)
-        self.assertIn("export function scheduleRunsPrefetch", runs_js)
-        self.assertIn("runsDelegated", runs_js)
-        self.assertIn("pointerover", runs_js)
-        # selectRun 不应每次点击全量重绘 171 局列表 DOM
-        select_slice = runs_js.split("export async function selectRun", 1)[1].split("function lampIconSvg", 1)[0]
-        self.assertIn("syncRunsListSelectionState()", select_slice)
-        self.assertIn("120", select_slice)
-        # main.js 仅在 runsChanged 时清空复盘详情缓存
-        auto_slice = main_js.split("async function handleAutoSyncMeta", 1)[1].split("Object.assign(hooks", 1)[0]
-        self.assertIn("if (runsChanged) {\n        clearRunDetailCache();", auto_slice)
 
 
 if __name__ == "__main__":

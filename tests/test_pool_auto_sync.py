@@ -15,12 +15,15 @@ from unittest.mock import patch
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC_DIR = os.path.join(ROOT_DIR, "src")
-if SRC_DIR not in sys.path:
-    sys.path.insert(0, SRC_DIR)
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+for _p in (TESTS_DIR, SRC_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import analyzer
 import dashboard_server
 import equipment_advisor
+from helpers import isolated_dashboard_env, isolated_dashboard_server
 import log_mirror
 import note_advisor
 
@@ -191,20 +194,7 @@ class TestPoolAutoSync(unittest.TestCase):
     def test_dashboard_engine_sync_local_pools_populates_box_stars(self):
         with tempfile.TemporaryDirectory() as tmp:
             docs_dir, log_dir = self._create_mock_game_docs(tmp)
-            note_cache = os.path.join(tmp, "note_pool.json")
-            equip_cache = os.path.join(tmp, "equip_pool.json")
-            no_overrides = os.path.join(tmp, "missing_overrides.json")
-
-            with (
-                patch.object(note_advisor, "NOTE_POOL_CACHE_FILE", note_cache),
-                patch.object(note_advisor, "NOTE_VISUAL_CACHE_FILE", os.path.join(tmp, "missing_vis.json")),
-                patch.object(note_advisor, "NOTE_OVERRIDES_FILE", no_overrides),
-                patch.object(equipment_advisor, "EQUIP_POOL_FILE", equip_cache),
-                patch.object(equipment_advisor, "EQUIP_OVERRIDES_FILE", os.path.join(tmp, "missing_eq_ov.json")),
-                patch.object(dashboard_server, "NOTE_POOL_FILE", note_cache),
-                patch.object(dashboard_server, "EQUIP_POOL_FILE", equip_cache),
-                patch.object(dashboard_server, "DETAILED_RUNS_FILE", os.path.join(tmp, "missing_runs.json")),
-            ):
+            with isolated_dashboard_env(prefix="lqsncoach_pool_sync_", docs_dir=docs_dir, logs_dir=log_dir):
                 eng = dashboard_server.DashboardEngine()
                 # 同步前为干净空池
                 box_before = eng.get_box()
@@ -496,7 +486,7 @@ class TestPoolAutoSync(unittest.TestCase):
     supactor_data = {awake_level = 3,break_level = 4,card_id = 724028416671220,cfg_id = 32003,level = 50,used_status = 0}
   },
   supactor_dict = {
-    [100001] = {awake_level = 3,break_level = 4,card_id = 100001,cfg_id = 11004,level = 50,used_status = 1},
+    [100001] = {awake_level = 3,break_level = 4,card_id = 100001,cfg_id = 11010,level = 50,used_status = 1},
     [100002] = {awake_level = 2,break_level = 4,card_id = 100002,cfg_id = 35002,level = 50,used_status = 1},
     [100003] = {awake_level = 1,break_level = 4,card_id = 100003,cfg_id = 11002,level = 50,used_status = 1},
     [100004] = {awake_level = 1,break_level = 4,card_id = 100004,cfg_id = 15004,level = 50,used_status = 1},
@@ -521,7 +511,7 @@ class TestPoolAutoSync(unittest.TestCase):
             ):
                 ep = equipment_advisor.sync_equip_pool(docs_dir=docs_dir, log_dir=log_dir)
                 self.assertEqual(ep["schema_version"], equipment_advisor.EQUIP_POOL_SCHEMA_VERSION)
-                self.assertIn("11004", ep["owned_cards"])
+                self.assertIn("11010", ep["owned_cards"])
                 self.assertIn("35002", ep["owned_cards"])
                 self.assertIn("11002", ep["owned_cards"])
                 self.assertIn("15004", ep["owned_cards"])
@@ -530,12 +520,12 @@ class TestPoolAutoSync(unittest.TestCase):
                 self.assertIn("32003", ep["borrowed_cards"])
                 self.assertEqual(ep["borrowed_cards"]["32003"].get("borrow_friend"), "天堂山")
 
-                # 进一步验证配装推荐：自有满破口哨标自有，不把伊澄 11 号标借卡，也不把起跳之星标自有
+                # 进一步验证配装推荐：自有满破3★薪火之灯标自有，不把伊澄 11 号标借卡，也不把起跳之星标自有
                 rec = equipment_advisor.recommend_equipments_for_character(1002, force_reload=True)
                 loadout = rec["owned_loadout"]
                 by_id = {int(x["equip"]["id"]): x for x in loadout}
-                self.assertIn(11004, by_id)
-                self.assertFalse(by_id[11004].get("is_borrow", True))
+                self.assertIn(11010, by_id)
+                self.assertFalse(by_id[11010].get("is_borrow", True))
                 if 35002 in by_id:
                     self.assertFalse(by_id[35002].get("is_borrow", True))
                 if 32003 in by_id:
@@ -694,11 +684,6 @@ class TestPoolAutoSync(unittest.TestCase):
             newer_ts = time.time() + 10.0
             os.utime(dirty_log, (newer_ts, newer_ts))
 
-            note_cache = os.path.join(tmp, "note_pool.json")
-            equip_cache = os.path.join(tmp, "equip_pool.json")
-            note_ov = os.path.join(tmp, "note_overrides.json")
-            equip_ov = os.path.join(tmp, "equip_overrides.json")
-
             # 验证 LiveLogMirror 实时捕获库存脏标，并通过上下文管理器确保任何异常前均释放文件句柄
             with log_mirror.LiveLogMirror(log_dir) as mirror:
                 self.assertTrue(mirror.attach_latest())
@@ -706,17 +691,16 @@ class TestPoolAutoSync(unittest.TestCase):
                 self.assertIn("note.cs_compound_note", mirror.inventory_dirty_flags)
                 self.assertIn("card.sc_add_supactor", mirror.inventory_dirty_flags)
 
-            with (
-                patch.object(note_advisor, "NOTE_POOL_CACHE_FILE", note_cache),
-                patch.object(note_advisor, "NOTE_VISUAL_CACHE_FILE", os.path.join(tmp, "missing_vis.json")),
-                patch.object(note_advisor, "NOTE_OVERRIDES_FILE", note_ov),
-                patch.object(equipment_advisor, "EQUIP_POOL_FILE", equip_cache),
-                patch.object(equipment_advisor, "EQUIP_OVERRIDES_FILE", equip_ov),
-                patch.object(dashboard_server, "NOTE_POOL_FILE", note_cache),
-                patch.object(dashboard_server, "EQUIP_POOL_FILE", equip_cache),
-                patch.object(dashboard_server, "DETAILED_RUNS_FILE", os.path.join(tmp, "missing_runs.json")),
-            ):
-                eng = dashboard_server.DashboardEngine()
+            with isolated_dashboard_server(
+                prefix="lqsncoach_pool_http_",
+                docs_dir=docs_dir,
+                log_dir=log_dir,
+                server_class=dashboard_server.ThreadingHTTPServer,
+            ) as srv:
+                eng = srv.engine
+                note_cache = srv.env.note_pool_path
+                equip_cache = srv.env.equip_pool_path
+                port = srv.port
                 eng.set_game_dirs(docs_dir, log_dir)
                 eng.sync_local_pools(docs_dir=docs_dir, log_dir=log_dir)
 
@@ -748,55 +732,43 @@ class TestPoolAutoSync(unittest.TestCase):
                 self.assertEqual(st_log_only["freshness"]["state"], "log_only")
 
                 # 4. 启动本地 HTTP 句柄验证 POST /api/equips/override & /api/equips/reset-override
-                live_mon = dashboard_server.LiveMonitor(eng)
-                live_mon.log_dir = log_dir
-                handler_cls = dashboard_server.make_handler(eng, live_mon)
-                srv = dashboard_server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
-                port = srv.server_address[1]
-                t = threading.Thread(target=srv.serve_forever, daemon=True)
-                t.start()
-                try:
-                    def _post(path: str, payload: dict):
-                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-                        body = json.dumps(payload).encode("utf-8")
-                        conn.request("POST", path, body=body, headers={"Content-Type": "application/json"})
-                        resp = conn.getresponse()
-                        data = json.loads(resp.read().decode("utf-8"))
-                        conn.close()
-                        return resp.status, data
+                def _post(path: str, payload: dict):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    body = json.dumps(payload).encode("utf-8")
+                    conn.request("POST", path, body=body, headers={"Content-Type": "application/json"})
+                    resp = conn.getresponse()
+                    data = json.loads(resp.read().decode("utf-8"))
+                    conn.close()
+                    return resp.status, data
 
-                    # 手动补录未上场 SSR 35002 (伊澄11号球衣)
-                    code, r1 = _post("/api/equips/override", {"cfg_id": 35002, "owned": True, "level": 50, "break_level": 4, "awake_level": 2})
-                    self.assertEqual(code, 200)
-                    self.assertTrue(r1["ok"])
-                    box1 = eng.get_box()
-                    owned_map1 = {e["cfg_id"]: e for e in box1["owned_equips"]}
-                    self.assertIn(35002, owned_map1)
-                    self.assertTrue(owned_map1[35002]["manual_override"])
-                    self.assertEqual(owned_map1[35002]["awake_level"], 2)
-                    self.assertTrue(len(box1["all_ssr_equips"]) > 10)
+                # 手动补录未上场 SSR 35002 (伊澄11号球衣)
+                code, r1 = _post("/api/equips/override", {"cfg_id": 35002, "owned": True, "level": 50, "break_level": 4, "awake_level": 2})
+                self.assertEqual(code, 200)
+                self.assertTrue(r1["ok"])
+                box1 = eng.get_box()
+                owned_map1 = {e["cfg_id"]: e for e in box1["owned_equips"]}
+                self.assertIn(35002, owned_map1)
+                self.assertTrue(owned_map1[35002]["manual_override"])
+                self.assertEqual(owned_map1[35002]["awake_level"], 2)
+                self.assertTrue(len(box1["all_ssr_equips"]) > 10)
 
-                    # 手动把日志识别出的 11002 标为未拥有
-                    code, r2 = _post("/api/equips/override", {"cfg_id": 11002, "owned": False})
-                    self.assertEqual(code, 200)
-                    self.assertTrue(r2["ok"])
-                    box2 = eng.get_box()
-                    self.assertNotIn(11002, {e["cfg_id"] for e in box2["owned_equips"]})
-                    self.assertIn(11002, {e["cfg_id"] for e in box2["excluded_equips"]})
+                # 手动把日志识别出的 11002 标为未拥有
+                code, r2 = _post("/api/equips/override", {"cfg_id": 11002, "owned": False})
+                self.assertEqual(code, 200)
+                self.assertTrue(r2["ok"])
+                box2 = eng.get_box()
+                self.assertNotIn(11002, {e["cfg_id"] for e in box2["owned_equips"]})
+                self.assertIn(11002, {e["cfg_id"] for e in box2["excluded_equips"]})
 
-                    # 恢复自动识别：11002 立刻恢复自有，35002 清除补录
-                    code, r3 = _post("/api/equips/reset-override", {"cfg_id": 11002})
-                    self.assertEqual(code, 200)
-                    self.assertTrue(r3["ok"])
-                    code, r4 = _post("/api/equips/reset-override", {"cfg_id": 35002})
-                    self.assertEqual(code, 200)
-                    box3 = eng.get_box()
-                    self.assertIn(11002, {e["cfg_id"] for e in box3["owned_equips"]})
-                    self.assertNotIn(35002, {e["cfg_id"] for e in box3["owned_equips"]})
-                finally:
-                    live_mon.close()
-                    srv.shutdown()
-                    srv.server_close()
+                # 恢复自动识别：11002 立刻恢复自有，35002 清除补录
+                code, r3 = _post("/api/equips/reset-override", {"cfg_id": 11002})
+                self.assertEqual(code, 200)
+                self.assertTrue(r3["ok"])
+                code, r4 = _post("/api/equips/reset-override", {"cfg_id": 35002})
+                self.assertEqual(code, 200)
+                box3 = eng.get_box()
+                self.assertIn(11002, {e["cfg_id"] for e in box3["owned_equips"]})
+                self.assertNotIn(35002, {e["cfg_id"] for e in box3["owned_equips"]})
 
     def test_log_mirror_equal_mtime_tiebreak_and_context_manager_cleanup(self):
         """同 mtime 时按日志文件名确定性选最新，且异常退出 with 时必定释放底层句柄（防 Windows WinError 32）。"""
@@ -935,6 +907,144 @@ console.log("NODE_SYNC_TIP_OK");
             proc = subprocess.run(["node", "-e", probe], capture_output=True, text=True, check=False)
             self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
             self.assertIn("NODE_SYNC_TIP_OK", proc.stdout)
+
+    def test_note_advisor_incremental_mtime_cache_and_visual_merge_preserves_gt(self):
+        """验证 sync_note_and_actor_pool() 按 mtime/size 增量跳过未变日志，且视觉合并绝不删除日志真值。"""
+        import builtins
+        from unittest.mock import patch
+        import note_advisor as na
+
+        chars, _, _, entries_catalog = na.load_static_db()
+        log1_txt = (
+            "education.cs_edu_initactor_record {initactor_cfg_id = 1002}\n"
+            "borrow_note_info = {\n"
+            '  name = "TestFriendX",\n'
+            "  note_data = {entry = {}, entry_num = 10, initactor_id = 1033, is_locked = true, mark_type = 1, note_id = 777001, note_rank = 6, note_score = 479}\n"
+            "}\n"
+            "edu_note_list = {\n"
+            "  note_data = {entry = {}, entry_num = 10, initactor_id = 1002, is_locked = false, mark_type = 1, note_id = 888001, note_rank = 6, note_score = 450}\n"
+            "}\n"
+        )
+        log2_txt = (
+            "edu_note_list = {\n"
+            "  note_data = {entry = {}, entry_num = 10, initactor_id = 1007, is_locked = false, mark_type = 1, note_id = 888002, note_rank = 6, note_score = 460}\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = os.path.join(tmp, "Logs")
+            docs_dir = os.path.join(tmp, "Docs")
+            os.makedirs(log_dir, exist_ok=True)
+            os.makedirs(docs_dir, exist_ok=True)
+            pool_file = os.path.join(tmp, "note_pool.json")
+            vcache_file = os.path.join(tmp, "note_visual_cache.json")
+            lp1 = os.path.join(log_dir, "log_1.txt")
+            lp2 = os.path.join(log_dir, "log_2.txt")
+            with open(lp1, "w", encoding="utf-8") as f:
+                f.write(log1_txt)
+            with open(lp2, "w", encoding="utf-8") as f:
+                f.write(log2_txt)
+            os.utime(lp1, (1000.0, 1000.0))
+            os.utime(lp2, (1010.0, 1010.0))
+
+            # 视觉缓存有同好友 TestFriendX 但不同分数的 OCR 条目，绝不能把日志真值 777001 pop 删掉
+            with open(vcache_file, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "own_notes": {},
+                        "borrowed_notes": {
+                            "TestFriendX_1007_516": {
+                                "note_id": "v_borrow_TestFriendX_1007_516",
+                                "actor_id": 1007,
+                                "actor_name": "闪堂",
+                                "score": 516,
+                                "friend": "TestFriendX",
+                                "source": "ocr",
+                            }
+                        },
+                    },
+                    f,
+                    ensure_ascii=False,
+                )
+
+            with (
+                patch.object(na, "LOG_DIR", log_dir),
+                patch.object(na, "DOCS_DIR", docs_dir),
+                patch.object(na, "NOTE_POOL_CACHE_FILE", pool_file),
+                patch.object(na, "NOTE_VISUAL_CACHE_FILE", vcache_file),
+            ):
+                opened_logs_first = []
+                real_open = builtins.open
+
+                def spy_open(file, *args, **kwargs):
+                    if isinstance(file, str) and file.startswith(log_dir) and file.endswith(".txt"):
+                        opened_logs_first.append(os.path.basename(file))
+                    return real_open(file, *args, **kwargs)
+
+                with patch("builtins.open", side_effect=spy_open):
+                    res1 = na.sync_note_and_actor_pool(chars, entries_catalog)
+                self.assertEqual(set(opened_logs_first), {"log_1.txt", "log_2.txt"})
+                self.assertIn("777001", res1["borrowed_notes"])
+                self.assertIn("888001", res1["own_notes"])
+                self.assertIn("888002", res1["own_notes"])
+
+                # 第二次同步：日志未变，0 次读取任何 .txt 日志
+                opened_logs_second = []
+
+                def spy_open_2(file, *args, **kwargs):
+                    if isinstance(file, str) and file.startswith(log_dir) and file.endswith(".txt"):
+                        opened_logs_second.append(os.path.basename(file))
+                    return real_open(file, *args, **kwargs)
+
+                with patch("builtins.open", side_effect=spy_open_2):
+                    res2 = na.sync_note_and_actor_pool(chars, entries_catalog)
+                self.assertEqual(opened_logs_second, [])
+                self.assertIn("777001", res2["borrowed_notes"])
+
+                # 仅修改 log_2.txt：只重新读取 log_2.txt，不重读 log_1.txt
+                with open(lp2, "a", encoding="utf-8") as f:
+                    f.write(
+                        "\nedu_note_list = {note_data = {entry = {}, entry_num = 10, initactor_id = 1003, is_locked = false, mark_type = 1, note_id = 888003, note_rank = 6, note_score = 480}}\n"
+                    )
+                os.utime(lp2, (2000.0, 2000.0))
+                opened_logs_third = []
+
+                def spy_open_3(file, *args, **kwargs):
+                    if isinstance(file, str) and file.startswith(log_dir) and file.endswith(".txt"):
+                        opened_logs_third.append(os.path.basename(file))
+                    return real_open(file, *args, **kwargs)
+
+                with patch("builtins.open", side_effect=spy_open_3):
+                    res3 = na.sync_note_and_actor_pool(chars, entries_catalog)
+                self.assertEqual(opened_logs_third, ["log_2.txt"])
+                self.assertIn("888003", res3["own_notes"])
+
+                # 验证只有 source == "ocr" 且 confirm_override=True 时才更新移除同好友旧 OCR 记录
+                borrowed_mix = {
+                    "777001": {"note_id": 777001, "actor_id": 1033, "score": 479, "friend": "TestFriendX"},
+                    "v_ocr_old": {"note_id": "v_ocr_old", "actor_id": 1007, "score": 490, "friend": "TestFriendX", "source": "ocr"},
+                }
+                with open(vcache_file, "w", encoding="utf-8") as f:
+                    json.dump(
+                        {
+                            "own_notes": {},
+                            "borrowed_notes": {
+                                "new_ocr": {
+                                    "note_id": "v_borrow_TestFriendX_1012_530",
+                                    "actor_id": 1012,
+                                    "score": 530,
+                                    "friend": "TestFriendX",
+                                    "source": "ocr",
+                                    "confirm_override": True,
+                                }
+                            },
+                        },
+                        f,
+                        ensure_ascii=False,
+                    )
+                na._apply_visual_cache_to_pool({}, borrowed_mix, chars)
+                self.assertIn("777001", borrowed_mix)
+                self.assertNotIn("v_ocr_old", borrowed_mix)
+                self.assertIn("v_borrow_TestFriendX_1012_530", borrowed_mix)
 
 
 if __name__ == "__main__":

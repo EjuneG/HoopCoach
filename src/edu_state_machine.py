@@ -3074,16 +3074,23 @@ def update_ui_state_from_line(
             if int(state.get("round_type", 1) or 1) == 1:
                 state["weekday_outing"] = True
         elif "育成训练-周末主界面" in line:
-            state["weekend_map_open"] = True
-            state["travel_sub_scene"] = ""
-            if int(state.get("round_type", 1) or 1) == 1:
-                state["weekday_outing"] = True
+            # 实机铁证：
+            # - 老剧本 (ch5)：无加训周末开场与从扭蛋/街机退出时均发「周末主界面」直落 4 建筑大地图；
+            # - 雪原剧本 (ch6/ch7)：周末无论周六/周日或是否可加训，开场都先落在一级主界面（右下「出行」按钮），
+            #   但打开 train_view（及打开/退出扭蛋弹窗）时照样会发「育成训练-周末主界面」，
+            #   绝不可据此提前置 weekend_map_open=True（雪原进入大地图 100% 由下方 3b 的 UIGuidePanelConf: 公园 驱动）。
+            if not is_blizzard_chapter(state):
+                state["weekend_map_open"] = True
+                state["travel_sub_scene"] = ""
+                if int(state.get("round_type", 1) or 1) == 1:
+                    state["weekday_outing"] = True
 
     # 3b. 雪原剧本周末出行大地图精确日志锚点（老剧本 ch5 零触发，严保零漂移）：
-    # - 实机铁证（4 局 30/30 次零漏报）：雪原周六带加训点击「出行」瞬间与从 11/12 号子面板退出到大地图时，
+    # - 实机铁证（87/87 次零漏报）：雪原周六/周日点击「出行」瞬间与从 11/12 号子面板退出到大地图时，
     #   必然输出 `[UIGuidePanelConf] UI节点没有对应的Transform配置: 公园`（后接游戏厅/商场/餐厅/队友 + 伴生 BGM_PAGE_MORNING_01）；
-    # - 周六可加训（或平日野上出行）从大地图/休养/餐厅点「返回」退回主界面时，发出独立 `PostBGMEvent: BGM_PAGE_MORNING_01`（前无刚入图伴生标记），
-    #   据此精确复位 `weekend_map_open = False`，避免大地图角标残留到主界面或周日误退。
+    # - 周末（无论周六可加训还是周日无加训）及平日野上出行从大地图点「返回」退回一级主界面时，
+    #   必然发出独立 `PostBGMEvent: BGM_PAGE_MORNING_01`（前无刚入图/离弹窗伴生标记；关商店 214/214 次不发该 BGM），
+    #   据此精确复位 `weekend_map_open = False`，避免大地图角标残留到主界面。
     if is_blizzard_chapter(state):
         if "[UIGuidePanelConf]" in line and line.rstrip().endswith(": 公园"):
             rt_now_g = int(state.get("round_type", 1) or 1)
@@ -3120,7 +3127,7 @@ def update_ui_state_from_line(
                     *_OCCLUDING_UI_VIEW_SUFFIXES,
                 )
                 and (
-                    (int(state.get("round_type", 1) or 1) == 2 and bool(state.get("weekend_train")))
+                    int(state.get("round_type", 1) or 1) == 2
                     or (int(state.get("round_type", 1) or 1) == 1 and bool(state.get("weekday_outing")))
                 )
             ):

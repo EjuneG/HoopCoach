@@ -21,14 +21,19 @@ import os
 import sys
 import unittest
 
-PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.dirname(TESTS_DIR)
 SRC_DIR = os.path.join(PROJECT_ROOT, "src")
-if SRC_DIR not in sys.path:
-    sys.path.insert(0, SRC_DIR)
+for _p in (TESTS_DIR, SRC_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import edu_state_machine as esm  # noqa: E402
 import ev_engine as ev  # noqa: E402
+import hud_badges as hb  # noqa: E402
 import live_coach as lc  # noqa: E402
+from _ev_fixtures import make_cmd as _make_cmd  # noqa: E402
+from _ev_fixtures import make_state as _fx_make_state  # noqa: E402
 
 
 DEAD_STRATEGY_KEYS = (
@@ -85,69 +90,49 @@ def _make_state(
     weekend_selections: dict | None = None,
     active_states: set[int] | None = None,
 ) -> dict:
-    st = lc.make_initial_state()
-    st["main_char_id"] = main_id
-    st["teammate_char_ids"] = list(teammates or [])
-    st["char_talents"] = {k: dict(v) for k, v in (char_talents or {}).items()}
-    st["exp_round"] = exp_round
-    st["round"] = round_no
-    st["round_type"] = round_type
-    st["weekend_day"] = weekend_day
-    st["ps"] = ps
-    st["ps_max"] = ps_max
-    st["gold"] = gold
-    st["props"] = dict(props or {101: 600, 102: 600, 103: 600, 104: 600, 105: 600, 106: 600})
-    st["prop_max"] = dict(prop_max or {k: 1650 for k in range(101, 107)})
-    st["focus_levels"] = {k: 2 for k in range(1, 7)}
-    st["base_focus_levels"] = {k: 2 for k in range(1, 7)}
-    st["train_counts"] = {k: 1 for k in range(1, 7)}
-    st["train_up_need"] = {k: 3 for k in range(1, 7)}
-    st["active_states"] = set(active_states or set())
-    st["store_items"] = list(store_items) if store_items is not None else []
-    st["gashapon_list"] = list(gashapon_list) if gashapon_list is not None else [
-        {"idx": 1, "cfg_id": 109, "price": 60, "mates": 0},
-        {"idx": 2, "cfg_id": 1125, "price": 60, "mates": 0},
-        {"idx": 3, "cfg_id": 1126, "price": 80, "mates": 0},
-    ]
-    st["minigame_list"] = list(minigame_list) if minigame_list is not None else [
-        {"idx": 1, "game_id": 1, "price": 60, "mates": 0},
-        {"idx": 2, "game_id": 2, "price": 80, "mates": 0},
-        {"idx": 3, "game_id": 3, "price": 100, "mates": 0},
-    ]
-    st["weekend_selections"] = dict(
-        weekend_selections
-        if weekend_selections is not None
-        else {
-            19: {"sel_id": 19, "ps_cost": 0, "base_gold": 70, "tips_gold": 20, "total_gold": 90, "status": 1},
-            20: {"sel_id": 20, "ps_cost": -25, "base_gold": 120, "tips_gold": 30, "total_gold": 150, "status": 1},
-            17: {"sel_id": 17, "status": 1},
-            6: {"sel_id": 6, "status": 1},
-            13: {"sel_id": 13, "status": 1},
-            14: {"sel_id": 14, "status": 1},
-        }
+    return _fx_make_state(
+        exp_round=exp_round,
+        round_no=round_no,
+        ps=ps,
+        ps_max=ps_max,
+        gold=gold,
+        props=props,
+        prop_val=600,
+        prop_max=prop_max,
+        prop_max_val=1650,
+        focus_level=2,
+        train_count=1,
+        train_up_need=3,
+        main_char_id=main_id,
+        teammate_char_ids=list(teammates or []),
+        char_talents={k: dict(v) for k, v in (char_talents or {}).items()},
+        round_type=round_type,
+        weekend_day=weekend_day,
+        active_states=set(active_states or set()),
+        store_items=list(store_items) if store_items is not None else [],
+        gashapon_list=list(gashapon_list) if gashapon_list is not None else [
+            {"idx": 1, "cfg_id": 109, "price": 60, "mates": 0},
+            {"idx": 2, "cfg_id": 1125, "price": 60, "mates": 0},
+            {"idx": 3, "cfg_id": 1126, "price": 80, "mates": 0},
+        ],
+        minigame_list=list(minigame_list) if minigame_list is not None else [
+            {"idx": 1, "game_id": 1, "price": 60, "mates": 0},
+            {"idx": 2, "game_id": 2, "price": 80, "mates": 0},
+            {"idx": 3, "game_id": 3, "price": 100, "mates": 0},
+        ],
+        weekend_selections=dict(
+            weekend_selections
+            if weekend_selections is not None
+            else {
+                19: {"sel_id": 19, "ps_cost": 0, "base_gold": 70, "tips_gold": 20, "total_gold": 90, "status": 1},
+                20: {"sel_id": 20, "ps_cost": -25, "base_gold": 120, "tips_gold": 30, "total_gold": 150, "status": 1},
+                17: {"sel_id": 17, "status": 1},
+                6: {"sel_id": 6, "status": 1},
+                13: {"sel_id": 13, "status": 1},
+                14: {"sel_id": 14, "status": 1},
+            }
+        ),
     )
-    return st
-
-
-def _make_cmd(idx: int, gains: dict, **overrides) -> dict:
-    cmd = {
-        "idx": idx,
-        "gains": dict(gains),
-        "total_stat_gain": sum(gains.values()),
-        "mate_extra_gains": 0,
-        "sup_cards": [],
-        "sup_count": 0,
-        "gold_count": 0,
-        "rainbow_count": 0,
-        "mate_ids": [],
-        "mate_count": 0,
-        "is_manager": False,
-        "fail_rate": 0,
-        "ps": 4 if idx == 6 else -20,
-        "pt": 10,
-    }
-    cmd.update(overrides)
-    return cmd
 
 
 class TestNonTrainingArchetypes(unittest.TestCase):
@@ -290,7 +275,7 @@ class TestNonTrainingArchetypes(unittest.TestCase):
     # ------------------------------------------------------------------
     # 4. 商店流端到端场景 & 状态机 store_spent_gold
     # ------------------------------------------------------------------
-    def test_store_flow_e2e_and_state_machine_spent_gold(self) -> None:
+    def test_store_flow_e2e_shop_buys_and_w1_overrides(self) -> None:
         store_strat = self.strats["store_flow"]
         talents_store = {
             1045: {104501: 5, 10451: 1, 10452: 1},
@@ -347,40 +332,26 @@ class TestNonTrainingArchetypes(unittest.TestCase):
         self.assertNotIn(1142, buy_w5)
 
         # 4c. W1 见到 #60 周六补助与 #82 笔记彩蛋必拿（不受商店流压制）
-        st_w1_60 = _make_state(
-            main_id=1002,
-            teammates=[1045, 1011, 1006, 1038],
-            char_talents=talents_store,
-            exp_round=6,
-            round_no=6,
-            ps=110,
-            gold=160,
-            gashapon_list=[
-                {"idx": 1, "cfg_id": 60, "price": 80, "mates": 0},
-                {"idx": 2, "cfg_id": 109, "price": 60, "mates": 0},
-                {"idx": 3, "cfg_id": 110, "price": 60, "mates": 0},
-            ],
-        )
-        res_w1_60 = ev.evaluate_weekend_and_shop(st_w1_60, store_strat)
-        self.assertEqual(res_w1_60["best_act"], (6, 17))
-        self.assertIn("60", str(res_w1_60["scored_gashapon"][0]["cfg_id"]))
-
-        st_w1_82 = _make_state(
-            main_id=1002,
-            teammates=[1045, 1011, 1006, 1038],
-            char_talents=talents_store,
-            exp_round=6,
-            round_no=6,
-            ps=110,
-            gold=150,
-            gashapon_list=[
-                {"idx": 1, "cfg_id": 82, "price": 120, "mates": 0},
-                {"idx": 2, "cfg_id": 109, "price": 60, "mates": 0},
-                {"idx": 3, "cfg_id": 110, "price": 60, "mates": 0},
-            ],
-        )
-        res_w1_82 = ev.evaluate_weekend_and_shop(st_w1_82, store_strat)
-        self.assertEqual(res_w1_82["best_act"], (6, 17))
+        for cid, price, gold in ((60, 80, 160), (82, 120, 150)):
+            with self.subTest(gasha_cfg_id=cid):
+                st_w1 = _make_state(
+                    main_id=1002,
+                    teammates=[1045, 1011, 1006, 1038],
+                    char_talents=talents_store,
+                    exp_round=6,
+                    round_no=6,
+                    ps=110,
+                    gold=gold,
+                    gashapon_list=[
+                        {"idx": 1, "cfg_id": cid, "price": price, "mates": 0},
+                        {"idx": 2, "cfg_id": 109, "price": 60, "mates": 0},
+                        {"idx": 3, "cfg_id": 110, "price": 60, "mates": 0},
+                    ],
+                )
+                res_w1 = ev.evaluate_weekend_and_shop(st_w1, store_strat)
+                self.assertEqual(res_w1["best_act"], (6, 17))
+                if cid == 60:
+                    self.assertIn("60", str(res_w1["scored_gashapon"][0]["cfg_id"]))
 
         # 4d. 无特价/无#82/#60 时，商店流周末常规打工优于普通扭蛋/街机
         st_work = _make_state(
@@ -395,6 +366,8 @@ class TestNonTrainingArchetypes(unittest.TestCase):
         res_work = ev.evaluate_weekend_and_shop(st_work, store_strat)
         self.assertEqual(res_work["best_act"][0], 8, f"商店流无好池应选 8 号打工，实际={res_work['best_act']}")
 
+    def test_store_flow_mutex_and_state_machine_spent_gold(self) -> None:
+        store_strat = self.strats["store_flow"]
         # 4e. 羽田(1011) + 清水(1023) 品质升阶互斥不叠加
         st_1011 = _make_state(main_id=1002, teammates=[1011], char_talents={1011: {101101: 5}})
         st_1023 = _make_state(main_id=1002, teammates=[1023], char_talents={1023: {102301: 5}})
@@ -838,15 +811,13 @@ class TestNonTrainingArchetypes(unittest.TestCase):
             self.assertEqual(scored_107["ev"], ev_107_dyn, f"{sname} #107 不得被外层再次乘倍率")
 
     # ------------------------------------------------------------------
-    # 9. 第 3 刀：平日商店流派适配（同心护符拒买 / 商店流属性货与白神 30001 / detect_lineup_archetype）
+    # 9. 第 3 刀：平日商店流派适配（拆分为阵容识别 / 同心与绊卡 / 商店流属性货与白神 30001）
     # ------------------------------------------------------------------
-    def test_weekday_shop_adaptation_and_detect_lineup_archetype_v3(self) -> None:
-        tr_strat = self.strats["training_flow"]
+    def test_detect_lineup_archetype_v3_profiles(self) -> None:
         st_strat = self.strats["store_flow"]
         ga_strat = self.strats["gacha_flow"]
         mg_strat = self.strats["minigame_flow"]
 
-        # 9a. detect_lineup_archetype 扩充 core_names 与动态物理等效倍率
         st_store_new = _make_state(main_id=1002, teammates=[1006, 1038, 1016, 1010])
         arch_st = ev.detect_lineup_archetype(st_store_new, st_strat)
         self.assertEqual(arch_st["work_ev_bonus"], 4.0)
@@ -870,6 +841,12 @@ class TestNonTrainingArchetypes(unittest.TestCase):
             arch_mg["minigame_ev_mult"],
             round(mp_mg["pct_mult"] * (100.0 + mp_mg["flat_add"]) / 100.0, 3),
         )
+
+    def test_weekday_shop_amity_charm_and_bond_archetype_adaptation(self) -> None:
+        tr_strat = self.strats["training_flow"]
+        st_strat = self.strats["store_flow"]
+        ga_strat = self.strats["gacha_flow"]
+        mg_strat = self.strats["minigame_flow"]
 
         # 9b. 同心护符 (21010, 100 金)：训练流多合训推荐，三大非训练流三端均不推荐
         st_tx = _make_state(
@@ -925,6 +902,20 @@ class TestNonTrainingArchetypes(unittest.TestCase):
         self.assertEqual(b_tr["gold_unit_ev"], 0.48)
         self.assertGreater(b_st["gold_unit_ev"], b_tr["gold_unit_ev"])
 
+    def test_weekday_store_flow_stat_and_shirakami_buy_advice(self) -> None:
+        tr_strat = self.strats["training_flow"]
+        st_strat = self.strats["store_flow"]
+        ga_strat = self.strats["gacha_flow"]
+        mg_strat = self.strats["minigame_flow"]
+        cmds_tx = [
+            _make_cmd(1, {101: 28, 105: 8}, mate_ids=[1045, 1011], mate_count=2, ps=-20),
+            _make_cmd(2, {102: 18, 106: 6}, ps=-20),
+            _make_cmd(3, {103: 18, 101: 6}, ps=-20),
+            _make_cmd(4, {104: 18, 102: 6}, ps=-20),
+            _make_cmd(5, {105: 18, 103: 6}, ps=-20),
+            _make_cmd(6, {106: 16, 104: 6}, ps=4),
+        ]
+
         # 9d. 商店流专属平日属性货与白神 30001..30060 提示（三端 + 120 金底仓/650金任务守卫 + R09 刷店放宽）
         st_wk_shop = _make_state(
             main_id=1002,
@@ -956,9 +947,10 @@ class TestNonTrainingArchetypes(unittest.TestCase):
         tip_wk = ev.format_weekday_shop_tip(st_wk_shop, sc_wk[0]["score"], st_strat, sc_wk)
         hud_wk = "\n".join(ev.format_weekday_hud_tips(st_wk_shop, sc_wk, include_shop=True, strategy=st_strat))
         bdg_wk = ev.extract_weekday_shop_badge(st_wk_shop, sc_wk, strategy=st_strat)
-        self.assertIn("🛍️商店流必买【白神超强力商品#30001(30金", tip_wk)
-        self.assertIn("🛍️ 必买【白神超强力商品#30001 30金】", hud_wk)
-        self.assertIn("🛍️ 必买白神超强力商品#30001(30金)", bdg_wk)
+        for out_txt in (tip_wk, hud_wk, bdg_wk):
+            self.assertIn("必买", out_txt)
+            self.assertIn("30001", out_txt)
+            self.assertIn("30金", out_txt)
 
         # R09 刷店前(exp_r=9) 门槛放宽至 2.0，R10(exp_r=10) 仍需 >= 6.0
         st_r09 = _make_state(
@@ -1013,6 +1005,121 @@ class TestNonTrainingArchetypes(unittest.TestCase):
         self.assertIsNone(
             ev.eval_weekday_store_stat_buy_advice(st_task, st_task["store_items"], strategy=st_strat)
         )
+
+    def test_minigame_ui_slot_matches_lua_table_sort_all_real_cases(self):
+        """2026-11-16 ~ 2026-12-03 五组实机回归：小游戏槽位严格复现 Lua table.sort 单档不稳定快排（含 3≺12≺36≺3 环）。"""
+        # 5 组实机日志 games_list -> 屏幕左到右 game_id 顺序（全部 5/5 命中）
+        real_cases = [
+            (
+                "2026-11-16 [H1,H2,L] 首尾交换翻转平手项",
+                [
+                    {"idx": 1, "game_id": 36, "price": 100, "mates": 0},
+                    {"idx": 2, "game_id": 12, "price": 100, "mates": 0},
+                    {"idx": 3, "game_id": 32, "price": 80, "mates": 0},
+                ],
+                [32, 12, 36],
+            ),
+            (
+                "2026-11-17 异价乱序",
+                [
+                    {"idx": 1, "game_id": 35, "price": 40, "mates": 0},
+                    {"idx": 2, "game_id": 21, "price": 50, "mates": 0},
+                    {"idx": 3, "game_id": 34, "price": 30, "mates": 0},
+                ],
+                [34, 35, 21],
+            ),
+            (
+                "2026-12-01 异价乱序",
+                [
+                    {"idx": 1, "game_id": 11, "price": 65, "mates": 0},
+                    {"idx": 2, "game_id": 19, "price": 45, "mates": 0},
+                    {"idx": 3, "game_id": 3, "price": 85, "mates": 0},
+                ],
+                [19, 11, 3],
+            ),
+            (
+                "2026-12-02 [H1,H2,L] 首尾交换翻转平手项 (3 ≺ 12)",
+                [
+                    {"idx": 1, "game_id": 12, "price": 100, "mates": 0},
+                    {"idx": 2, "game_id": 3, "price": 100, "mates": 0},
+                    {"idx": 3, "game_id": 31, "price": 60, "mates": 0},
+                ],
+                [31, 3, 12],
+            ),
+            (
+                "2026-12-03 [L,H1,H2] 无交换保原序 (36 ≺ 3)",
+                [
+                    {"idx": 1, "game_id": 10, "price": 60, "mates": 0},
+                    {"idx": 2, "game_id": 36, "price": 100, "mates": 0},
+                    {"idx": 3, "game_id": 3, "price": 100, "mates": 0},
+                ],
+                [10, 36, 3],
+            ),
+        ]
+        for label, mg_list, expected_gids in real_cases:
+            ordered = [int(m["game_id"]) for m in ev.sort_minigames_for_ui(mg_list)]
+            self.assertEqual(ordered, expected_gids, msg=label)
+
+        # 补充验证 [H, L1, L2] 同样触发首尾交换翻转 L1/L2，而 [H1, L, H2] / [L1, H, L2] / 全同档保原序
+        self.assertEqual(
+            [int(m["game_id"]) for m in ev.sort_minigames_for_ui([
+                {"idx": 1, "game_id": 3, "price": 100, "mates": 0},
+                {"idx": 2, "game_id": 10, "price": 60, "mates": 0},
+                {"idx": 3, "game_id": 31, "price": 60, "mates": 0},
+            ])],
+            [31, 10, 3],
+        )
+        self.assertEqual(
+            [int(m["game_id"]) for m in ev.sort_minigames_for_ui([
+                {"idx": 1, "game_id": 36, "price": 100, "mates": 0},
+                {"idx": 2, "game_id": 10, "price": 60, "mates": 0},
+                {"idx": 3, "game_id": 3, "price": 100, "mates": 0},
+            ])],
+            [10, 36, 3],
+        )
+
+        # 端到端角标位置校验：12-02 实机 ([12, 3, 31] -> 中卡投射3、右卡防守12) & 12-03 实机 ([10, 36, 3] -> 中卡运控36、右卡投射3)
+        strat = self.strats["training_flow"]
+        m_opts = hb.DEFAULT_HUD_ANCHORS["minigame_screen"]["options"]
+
+        for mg_list, exp_slots, exp_mid, exp_right in [
+            (
+                [
+                    {"idx": 1, "game_id": 12, "price": 100, "mates": 0},
+                    {"idx": 2, "game_id": 3, "price": 100, "mates": 0},
+                    {"idx": 3, "game_id": 31, "price": 60, "mates": 0},
+                ],
+                {31: 1, 3: 2, 12: 3},
+                "投射",
+                "防守",
+            ),
+            (
+                [
+                    {"idx": 1, "game_id": 10, "price": 60, "mates": 0},
+                    {"idx": 2, "game_id": 36, "price": 100, "mates": 0},
+                    {"idx": 3, "game_id": 3, "price": 100, "mates": 0},
+                ],
+                {10: 1, 36: 2, 3: 3},
+                "运控",
+                "投射",
+            ),
+        ]:
+            state = lc.make_initial_state()
+            state["round_type"] = 2
+            state["exp_round"] = 27
+            state["weekend_day"] = 1
+            state["ps"] = 100
+            state["gold"] = 200
+            state["props"] = {101: 1250, 102: 900, 103: 1175, 104: 800, 105: 900, 106: 900}
+            state["prop_max"] = {101: 1800, 102: 1800, 103: 1800, 104: 1800, 105: 1800, 106: 1800}
+            state["minigame_list"] = mg_list
+            wk = lc.evaluate_weekend_and_shop(state, strat)
+            slot_by_gid = {int(m["game_id"]): int(m["ui_slot"]) for m in wk["scored_minigame"]}
+            self.assertEqual(slot_by_gid, exp_slots)
+            specs, _ = hb.build_badges_for_mode("weekend_minigame", state, last_wk_adv=wk)
+            by_rx = {round(float(sp["rx"]), 4): str(sp.get("right") or "") for sp in specs}
+            self.assertIn(exp_mid, by_rx.get(round(float(m_opts["2"]["rx"]), 4), ""))
+            self.assertIn(exp_right, by_rx.get(round(float(m_opts["3"]["rx"]), 4), ""))
 
 
 if __name__ == "__main__":

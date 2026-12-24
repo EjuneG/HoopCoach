@@ -3046,6 +3046,7 @@ class DashboardEngine:
                 "best_char_id": None,
                 "best_head": "",
                 "best_run_id": "",
+                "best_is_blizzard": False,
                 "auto_est": 0,
                 "is_10k": False,
                 "run_count": 0,
@@ -3053,10 +3054,14 @@ class DashboardEngine:
             for p in POS_ORDER
         }
         char_best: dict[int, dict] = {}
+        blizzard_run_keys: set[tuple[int, int]] = set()
         for r in runs:
             pos = r["main_pos"]
             rk = r["final_rank"]
             cid = r["main_char_id"]
+            is_blizz_r = bool(r.get("is_blizzard"))
+            if is_blizz_r and cid and rk > 0:
+                blizzard_run_keys.add((int(cid), int(rk)))
             if pos in pos_best:
                 pos_best[pos]["run_count"] += 1
                 if rk > pos_best[pos]["best_rank"]:
@@ -3066,8 +3071,9 @@ class DashboardEngine:
                         "best_char_id": cid,
                         "best_head": r["main_head"],
                         "best_run_id": r["run_id"],
+                        "best_is_blizzard": is_blizz_r,
                         "auto_est": int(round(rk * 0.97)),
-                        "is_10k": rk >= 10000,
+                        "is_10k": rk >= (12000 if is_blizz_r else 10000),
                     })
             if cid:
                 if cid not in char_best or rk > char_best[cid]["best_rank"]:
@@ -3161,6 +3167,8 @@ class DashboardEngine:
                     "head": r["main_head"],
                     "best_rank": 0,
                     "best_run_id": "",
+                    "best_is_blizzard": False,
+                    "has_blizzard_run": False,
                     "rank_sum": 0,
                     "valid_runs": 0,
                     "run_count": 0,
@@ -3168,12 +3176,15 @@ class DashboardEngine:
                 }
                 char_agg[key] = ag
             ag["run_count"] += 1
+            if r.get("is_blizzard"):
+                ag["has_blizzard_run"] = True
             if rk > 0:
                 ag["rank_sum"] += rk
                 ag["valid_runs"] += 1
                 if rk > ag["best_rank"]:
                     ag["best_rank"] = rk
                     ag["best_run_id"] = r["run_id"]
+                    ag["best_is_blizzard"] = bool(r.get("is_blizzard"))
 
         char_records = []
         for ag in char_agg.values():
@@ -3187,6 +3198,8 @@ class DashboardEngine:
                 "avg_rank": avg_rk,
                 "run_count": ag["run_count"],
                 "best_run_id": ag["best_run_id"],
+                "best_is_blizzard": ag["best_is_blizzard"],
+                "has_blizzard_run": ag["has_blizzard_run"],
                 "has_rainbow_note": ag["has_rainbow_note"],
             })
         char_records.sort(key=lambda x: (-x["best_rank"], -x["run_count"], x["name"]))
@@ -3207,6 +3220,14 @@ class DashboardEngine:
             import roster_pool as _rp
 
             roster_summary = _rp.summarize_roster_pool()
+            if isinstance(roster_summary, dict) and blizzard_run_keys:
+                for lst_key in ("cards", "archived_cards", "best_per_actor"):
+                    for rc in roster_summary.get(lst_key) or []:
+                        if isinstance(rc, dict) and not rc.get("is_blizzard"):
+                            rc_aid = int(rc.get("actor_id") or 0)
+                            rc_sc = int(rc.get("score") or 0)
+                            if (rc_aid, rc_sc) in blizzard_run_keys:
+                                rc["is_blizzard"] = True
         except Exception:
             roster_summary = None
 
@@ -3471,6 +3492,7 @@ class DashboardEngine:
                         "known": bool(pa["known"]),
                         "trig_prob": pa["trig_prob"],
                     }
+            sp_info = note_advisor.get_note_superpower_info(n)
             return {
                 "note_id": nid_str,
                 "actor_id": aid,
@@ -3490,6 +3512,9 @@ class DashboardEngine:
                 "origin": origin,
                 "synced_date": synced_date,
                 "highlights": highlights,
+                "sp_kind": str(sp_info.get("kind") or ""),
+                "sp_star": sp_info.get("star"),
+                "sp_known": bool(sp_info.get("known")),
                 "harmony_str": harmony_str,
                 "harmony_targets": {str(k): int(v) for k, v in (n.get("harmony_targets") or {}).items() if int(v) > 0},
                 "harmony_entries": harmony_entries,
@@ -3575,13 +3600,29 @@ class DashboardEngine:
             _serialize_equip_card(k, v, False)
             for k, v in (equip_pool.get("owned_cards") or {}).items()
         ]
-        owned_equips.sort(key=lambda x: (0 if x.get("rarity") == "SSR" else 1, -x["awake_level"], -x["break_level"], -x["level"], x["cfg_id"]))
+        owned_equips.sort(
+            key=lambda x: (
+                0 if x["cfg_id"] == 11010 else (2 if x["cfg_id"] == 11004 else 1),
+                0 if x.get("rarity") == "SSR" else 1,
+                -x["awake_level"],
+                -x["break_level"],
+                -x["level"],
+                x["cfg_id"],
+            )
+        )
 
         borrowed_equips = [
             _serialize_equip_card(k, v, True)
             for k, v in (equip_pool.get("borrowed_cards") or {}).items()
         ]
-        borrowed_equips.sort(key=lambda x: (-x["awake_level"], -x["break_level"], x["cfg_id"]))
+        borrowed_equips.sort(
+            key=lambda x: (
+                0 if x["cfg_id"] == 11010 else (2 if x["cfg_id"] == 11004 else 1),
+                -x["awake_level"],
+                -x["break_level"],
+                x["cfg_id"],
+            )
+        )
 
         owned_cfg_set = {x["cfg_id"] for x in owned_equips}
         borrowed_cfg_set = {x["cfg_id"] for x in borrowed_equips}
@@ -3759,6 +3800,8 @@ class DashboardEngine:
                 "sp_known_2": bool(c.get("sp_known_2")),
                 "sp_kind_1": str(c.get("sp_kind_1") or ""),
                 "sp_kind_2": str(c.get("sp_kind_2") or ""),
+                "snow_exp_count": int(c.get("snow_exp_count") or 0),
+                "snow_combat_bonus": round(float(c.get("snow_combat_bonus") or 0.0), 1),
                 "sp_ev_per_round": round(float(c.get("sp_ev_per_round") or 0.0), 1),
                 "plan_mode": c.get("plan_mode", eff_plan_mode),
                 "native_pos": c.get("native_pos", ""),
@@ -3862,8 +3905,8 @@ class DashboardEngine:
                     "community_tier": eq.get("community_tier", ""),
                     "skill_name": eq.get("skill_name", ""),
                     "skill_summary": eq.get("skill_summary", ""),
-                    "skill_ok": bool(se.get("effective", True)),
-                    "skill_reason": se.get("reason", ""),
+                    "skill_ok": bool(se.get("active", True)),
+                    "skill_reason": se.get("warn", "") or se.get("badge", ""),
                     "train_match": it.get("train_match", ""),
                     "total_score": round(float(it.get("total_score") or 0), 1),
                     "is_borrow": bool(it.get("is_borrow", False)),
@@ -4658,6 +4701,22 @@ class LiveMonitor:
                         "ps": 0,
                         "ps_max": 130,
                         "gold": 0,
+                        "chapter_cfg_id": 6,
+                        "is_blizzard": True,
+                        "scenario_label": "雪原越冬合训",
+                        "max_rounds": 49,
+                        "temperature": None,
+                        "temperature_tier": "",
+                        "building_levels_by_mat": {"21": 0, "22": 0, "23": 0},
+                        "building_total_level": 0,
+                        "building_materials": {"21": 0, "22": 0, "23": 0},
+                        "witch_burst": False,
+                        "witch_burst_left_rounds": 0,
+                        "is_onsen_scene": False,
+                        "has_lamp": False,
+                        "lamp_trammel": 0,
+                        "lamp_awake_level": 0,
+                        "lamp_break_level": 0,
                         "mgr_energy": 0,
                         "mgr_explosive": 0,
                         "mgr_max_explosive": 0,
@@ -4711,17 +4770,24 @@ class LiveMonitor:
             # 器材熟度进度
             card_to_cfg = st.get("supactor_card_to_cfg") or {}
             card_trammel = st.get("supactor_card_trammel") or {}
+            lamp_break_lv = int(st.get("lamp_break_level") or 0)
+            lamp_awake_lv = int(st.get("lamp_awake_level") or 0)
             equips_progress = []
             for card_id, tram in card_trammel.items():
                 cfg_id = card_to_cfg.get(card_id) or card_to_cfg.get(str(card_id))
-                eq = self.engine.equip_db.get(int(cfg_id), {}) if cfg_id else {}
-                equips_progress.append({
-                    "cfg_id": int(cfg_id) if cfg_id else 0,
+                cfg_int = int(cfg_id) if cfg_id else 0
+                eq = self.engine.equip_db.get(cfg_int, {}) if cfg_int else {}
+                item_d = {
+                    "cfg_id": cfg_int,
                     "name": eq.get("name", f"器材#{cfg_id or card_id}"),
-                    "icon": _equip_icon_url(int(cfg_id) if cfg_id else None, self.engine.equip_icon_map, eq.get("icon_file", "")),
+                    "icon": _equip_icon_url(cfg_int if cfg_int else None, self.engine.equip_icon_map, eq.get("icon_file", "")),
                     "trammel": int(tram or 0),
                     "is_max": int(tram or 0) >= 100,
-                })
+                }
+                if cfg_int == 11010:
+                    item_d["break_level"] = lamp_break_lv
+                    item_d["awake_level"] = lamp_awake_lv
+                equips_progress.append(item_d)
             equips_progress.sort(key=lambda x: (-x["trammel"], x["cfg_id"]))
 
             # 实时训练评分 Top 3 与当前军师建议
@@ -4787,6 +4853,24 @@ class LiveMonitor:
             day_in_week = ((exp_round - 1) % 7 + 1) if exp_round > 0 else 0
             day_names = {1: "周一", 2: "周二", 3: "周三", 4: "周四", 5: "周五", 6: "周六", 7: "周日"}
 
+            chapter_cfg_id = int(st.get("chapter_cfg_id") or 5)
+            is_blizzard = chapter_cfg_id in (6, 7)
+            scenario_label = (
+                "雪原大师" if chapter_cfg_id == 6 else ("雪原普通" if chapter_cfg_id == 7 else "东部大赛")
+            )
+            max_rounds = 43 if chapter_cfg_id == 7 else 49
+            raw_bldg_by_mat = st.get("building_levels_by_mat") or {}
+            bldg_by_mat = {
+                str(m): int(raw_bldg_by_mat.get(m, raw_bldg_by_mat.get(str(m), 0)) or 0)
+                for m in (21, 22, 23)
+            }
+            raw_bldg_mats = st.get("building_materials") or {}
+            bldg_mats = {
+                str(m): int(raw_bldg_mats.get(m, raw_bldg_mats.get(str(m), 0)) or 0)
+                for m in (21, 22, 23)
+            }
+            temp_val = st.get("temperature")
+
             return {
                 "ok": True,
                 "status": status,
@@ -4811,6 +4895,22 @@ class LiveMonitor:
                     "ps": int(st.get("ps") or 0),
                     "ps_max": int(st.get("ps_max") or 130),
                     "gold": int(st.get("gold") or 0),
+                    "chapter_cfg_id": chapter_cfg_id,
+                    "is_blizzard": is_blizzard,
+                    "scenario_label": scenario_label,
+                    "max_rounds": max_rounds,
+                    "temperature": int(temp_val) if temp_val is not None else None,
+                    "temperature_tier": str(st.get("temperature_tier") or ""),
+                    "building_levels_by_mat": bldg_by_mat,
+                    "building_total_level": int(st.get("building_total_level") or 0),
+                    "building_materials": bldg_mats,
+                    "witch_burst": bool(st.get("witch_burst", False)),
+                    "witch_burst_left_rounds": int(st.get("witch_burst_left_rounds") or 0),
+                    "is_onsen_scene": bool(st.get("is_onsen_scene", False)),
+                    "has_lamp": bool(st.get("has_lamp", False)),
+                    "lamp_trammel": int(st.get("lamp_trammel") or 0),
+                    "lamp_awake_level": lamp_awake_lv,
+                    "lamp_break_level": lamp_break_lv,
                     "mgr_energy": int(st.get("mgr_energy") or 0),
                     "mgr_explosive": int(st.get("mgr_explosive") or 0),
                     "mgr_max_explosive": int(st.get("mgr_max_explosive") or 0),

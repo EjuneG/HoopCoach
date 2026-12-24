@@ -133,14 +133,19 @@ class TestEngineeringGuards(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.manifest = _load_manifest()
+        cls.public_src_files = list(cls.manifest["public_src_files"])
+        cls.public_src_trees: dict[str, ast.Module] = {}
+        for rel in cls.public_src_files:
+            full = os.path.join(ROOT_DIR, rel)
+            if os.path.isfile(full):
+                with open(full, "r", encoding="utf-8") as f:
+                    cls.public_src_trees[rel] = ast.parse(f.read(), rel)
 
     def test_public_src_imports_covered_by_bootstrap_and_manifest(self):
-        public_src = list(self.manifest["public_src_files"])
+        public_src = self.public_src_files
         local_mods = {os.path.splitext(os.path.basename(p))[0] for p in public_src}
 
-        boot_path = os.path.join(ROOT_DIR, "src", "bootstrap.py")
-        with open(boot_path, "r", encoding="utf-8") as f:
-            boot_tree = ast.parse(f.read(), "src/bootstrap.py")
+        boot_tree = self.public_src_trees["src/bootstrap.py"]
         boot_top, boot_dotted, _ = _collect_ast_imports(boot_tree, local_mods)
 
         frozen_list = list(self.manifest["frozen_hidden_imports"])
@@ -161,10 +166,8 @@ class TestEngineeringGuards(unittest.TestCase):
         disallowed_in_rt1: dict[str, list[str]] = {}
 
         for rel in public_src:
-            full = os.path.join(ROOT_DIR, rel)
-            self.assertTrue(os.path.isfile(full), f"缺少公开源码文件: {rel}")
-            with open(full, "r", encoding="utf-8") as f:
-                tree = ast.parse(f.read(), rel)
+            self.assertIn(rel, self.public_src_trees, f"缺少公开源码文件: {rel}")
+            tree = self.public_src_trees[rel]
             top_ext, dotted_strict, _ = _collect_ast_imports(tree, local_mods)
 
             if rel != "src/bootstrap.py":
@@ -213,6 +216,28 @@ class TestEngineeringGuards(unittest.TestCase):
         expected_protected = tuple(self.manifest["protected_rel_paths"])
         self.assertEqual(tuple(bootstrap.PROTECTED_REL_PATHS), expected_protected)
         self.assertEqual(tuple(updater.PROTECTED_REL_PATHS), expected_protected)
+        for required in (
+            "config/hud_config.json",
+            "config/launcher_ui.json",
+            "config/cloud_sync.json",
+            "data/live_scan_hud_state.json",
+        ):
+            self.assertTrue(updater.is_protected_relpath(required), f"updater 未保护 {required}")
+            self.assertTrue(bootstrap.is_protected_relpath(required), f"bootstrap 未保护 {required}")
+
+        app_meta_path = os.path.join(ROOT_DIR, "config", "app_meta.json")
+        if os.path.isfile(app_meta_path):
+            with open(app_meta_path, "r", encoding="utf-8") as f:
+                self.assertEqual(json.load(f).get("runtime_version"), "rt1")
+
+        yml_candidates = [
+            os.path.join(ROOT_DIR, "packaging", "build-windows.yml"),
+            os.path.join(ROOT_DIR, ".github", "workflows", "build-windows.yml"),
+        ]
+        yml_path = next((p for p in yml_candidates if os.path.isfile(p)), "")
+        self.assertTrue(yml_path, "未找到 build-windows.yml")
+        with open(yml_path, "r", encoding="utf-8") as f:
+            self.assertIn("release_manifest.json", f.read())
 
         build_bundle_path = os.path.join(ROOT_DIR, "scripts", "build_update_bundle.py")
         if os.path.isfile(build_bundle_path):
@@ -285,7 +310,7 @@ class TestEngineeringGuards(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(ROOT_DIR, rel)), f"release_manifest 声明的文件缺失: {rel}")
 
     def test_no_forbidden_private_imports_in_public_src(self):
-        public_src = list(self.manifest["public_src_files"])
+        public_src = self.public_src_files
         local_mods = {os.path.splitext(os.path.basename(p))[0] for p in public_src}
         forbidden_mods = {
             os.path.splitext(os.path.basename(p))[0]
@@ -295,9 +320,7 @@ class TestEngineeringGuards(unittest.TestCase):
 
         violations: dict[str, list[str]] = {}
         for rel in public_src:
-            full = os.path.join(ROOT_DIR, rel)
-            with open(full, "r", encoding="utf-8") as f:
-                tree = ast.parse(f.read(), rel)
+            tree = self.public_src_trees[rel]
             _, _, all_roots = _collect_ast_imports(tree, local_mods)
             hit = sorted(m for m in all_roots if m in forbidden_mods)
             if hit:
@@ -411,14 +434,12 @@ class TestEngineeringGuards(unittest.TestCase):
 
     def test_public_src_dependency_graph_is_strict_dag(self):
         """第 3 刀 DAG 守卫：断言公开 src/ 顶层与运行期依赖构成严格有向无环图（0 循环依赖）。"""
-        public_src = list(self.manifest["public_src_files"])
+        public_src = self.public_src_files
         public_mods = {os.path.splitext(os.path.basename(p))[0] for p in public_src}
         graph: dict[str, dict[str, int]] = {}
         for rel in public_src:
             me = os.path.splitext(os.path.basename(rel))[0]
-            full = os.path.join(ROOT_DIR, rel)
-            with open(full, "r", encoding="utf-8") as f:
-                tree = ast.parse(f.read(), rel)
+            tree = self.public_src_trees[rel]
             graph[me] = dict(self._collect_public_src_deps(rel, tree, public_mods))
 
         cycles = self._find_cycle_paths(graph)
@@ -435,9 +456,7 @@ class TestEngineeringGuards(unittest.TestCase):
 
         for rel in public_src:
             me = os.path.splitext(os.path.basename(rel))[0]
-            full = os.path.join(ROOT_DIR, rel)
-            with open(full, "r", encoding="utf-8") as f:
-                tree = ast.parse(f.read(), rel)
+            tree = self.public_src_trees[rel]
             mod_aliases: dict[str, str] = {}
             bad_hits: list[str] = []
 

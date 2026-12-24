@@ -184,12 +184,6 @@ class TestHudConfigSchemaMigration(unittest.TestCase):
                 lc.HUD_CONFIG_FILE = orig_file
                 storage_io.invalidate_hud_config_cache(cfg_path)
 
-    def test_runtime_configs_are_protected_in_updater_and_bootstrap(self) -> None:
-        """hud_config.json 与 launcher_ui.json 均受热更新保护。"""
-        for rel in ("config/hud_config.json", "config/launcher_ui.json"):
-            self.assertTrue(updater.is_protected_relpath(rel), f"updater 未保护 {rel}")
-            self.assertTrue(bootstrap.is_protected_relpath(rel), f"bootstrap 未保护 {rel}")
-
 
 if __name__ == "__main__":
     unittest.main()

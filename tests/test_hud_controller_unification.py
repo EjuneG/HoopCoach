@@ -134,53 +134,6 @@ class TestHudControllerUnification(unittest.TestCase):
         self.assertFalse(ctrl._rec_enabled("train"))
         self.assertEqual(ctrl.applied, [None])
 
-    def test_log_throttled_error_writes_and_throttles(self):
-        storage_io.reset_error_log_throttle()
-        with tempfile.TemporaryDirectory() as td:
-            log_path = os.path.join(td, "runtime_error.log")
-            wrote1 = storage_io.log_throttled_error(
-                "unit.scope",
-                ValueError("sample boom"),
-                cooldown_sec=60.0,
-                context="step=1",
-                log_path=log_path,
-            )
-            wrote2 = storage_io.log_throttled_error(
-                "unit.scope",
-                ValueError("sample boom"),
-                cooldown_sec=60.0,
-                context="step=2",
-                log_path=log_path,
-            )
-            wrote3 = storage_io.log_throttled_error(
-                "unit.other",
-                ValueError("sample boom"),
-                cooldown_sec=60.0,
-                log_path=log_path,
-            )
-            self.assertTrue(wrote1)
-            self.assertFalse(wrote2)
-            self.assertTrue(wrote3)
-
-            with open(log_path, "r", encoding="utf-8") as f:
-                lines = [ln.strip() for ln in f.readlines() if ln.strip()]
-            self.assertEqual(len(lines), 2)
-            self.assertIn("[unit.scope] ValueError: sample boom | step=1", lines[0])
-            self.assertIn("[unit.other] ValueError: sample boom", lines[1])
-
-            # 超过 max_bytes 时自动截尾保留最新记录且不抛错
-            storage_io.reset_error_log_throttle()
-            for idx in range(12):
-                storage_io.log_throttled_error(
-                    f"unit.trim.{idx}",
-                    RuntimeError("x" * 60),
-                    cooldown_sec=0.0,
-                    log_path=log_path,
-                    max_bytes=220,
-                )
-            self.assertLessEqual(os.path.getsize(log_path), 400)
-        storage_io.reset_error_log_throttle()
-
     def test_story_leave_state2_no_transient_show_bounce(self):
         """离开状态: 2 后保持 hidden 至下一进入状态接管，杜绝剧情→过场瞬间闪出假 ycjm01。"""
         st = live_coach.make_initial_state()
@@ -1051,6 +1004,286 @@ class TestHudControllerUnification(unittest.TestCase):
             hud._sync_live_scan_overlay()
             self.assertTrue(hud.visible)
             self.assertIn("v0.28.1", hud.shown[-1]["right"])
+
+    def test_live_log_mirror_pending_flags_block_input_beach_reset_and_event_db_clean(self):
+        """验证 LiveLogMirror 清理 store_buy_pending / slot_machine_pending / train_cmds、跟踪 BlockInput、海滩重置 ycjm01 与事件库无通用模板冗余。"""
+        from log_mirror import LiveLogMirror
+        from skill_advisor import evaluate_skill_choices
+
+        mirror = LiveLogMirror("/tmp")
+        mirror.last_train_cmds = [{"idx": i} for i in range(1, 7)]
+        mirror.state["store_buy_pending"] = True
+        mirror._feed_line("[11-25 02:19:39]:[INFO][UIManager] CloseUIView edu_store_view\n", record_events=True)
+        self.assertFalse(mirror.state.get("store_buy_pending"))
+
+        mirror.state["store_buy_pending"] = True
+        mirror._feed_line("[11-25 02:19:40]:[INFO][EDU_MODEL]_SwitchState 进入状态:    1    {}\n", record_events=True)
+        self.assertFalse(mirror.state.get("store_buy_pending"))
+
+        mirror._feed_line("[11-25 02:19:41]:[INFO][EDU_MODEL] 更新育成数据    {\n", record_events=False)
+        mirror._feed_line("  train_data = { train_cmds = {} }\n", record_events=False)
+        mirror._feed_line("}\n", record_events=False)
+        self.assertEqual(mirror.last_train_cmds, [])
+
+        mirror._feed_line("[11-27 02:30:21]:[INFO][UIManager]BlockInput:    true    30", record_events=False)
+        self.assertTrue(mirror.state.get("block_input"))
+        mirror._feed_line("[11-27 02:30:28]:[INFO][UIManager]BlockInput:    false    nil", record_events=False)
+        self.assertFalse(mirror.state.get("block_input"))
+
+        mirror._feed_line(
+            "[11-27 02:27:54]:[INFO][t=1773581ms][f=105709]    [NETWORK]    request_call:    education.cs_select_edu_slot_machines    {slot_id = 63}",
+            record_events=True,
+        )
+        self.assertTrue(mirror.state.get("slot_machine_pending"))
+        mirror._feed_line(
+            "[11-27 02:27:59]:[INFO][UIManager] <color=cyan>CloseUIView</color>    105900    ui.view.education.slot_machine_view",
+            record_events=True,
+        )
+        self.assertFalse(mirror.state.get("slot_machine_pending"))
+
+        st_b = live_coach.make_initial_state()
+        st_b["is_beach_scene"] = True
+        st_b["ycjm_scene"] = "ycjm02"
+        live_coach.update_ui_state_from_line(
+            st_b,
+            "[UIManager] <color=cyan>CloseUIView</color>    123488    ui.view.loading.edu_train_loading_view",
+            [""],
+        )
+        self.assertEqual(st_b["ycjm_scene"], "ycjm01")
+
+        # 技能三选一按实机品质降序 + skill_id 升序：金卡 210360 无论日志位置如何均映射到 UI 第 1 槽 (slot_idx=0)
+        evals = evaluate_skill_choices(
+            1023,
+            [
+                {"skill_id": 210286, "skill_lib_type": 3, "note_id": 0},
+                {"skill_id": 210360, "skill_lib_type": 3, "note_id": 0},
+                {"skill_id": 210319, "skill_lib_type": 1, "note_id": 0},
+            ],
+        )
+        top = next(x for x in evals if x["rank"] == 1)
+        self.assertEqual(top["skill_id"], 210360)
+        self.assertEqual(top["slot_idx"], 0)
+
+        # event_choices.json 不含通用模板冗余条目，且 91xxxx 精准识别为 char_wish
+        self.assertEqual(live_coach.classify_shared_story_event("910093", "不肯落后"), "char_wish")
+        event_db = live_coach.load_event_db()
+        for k, v in event_db.items():
+            self.assertNotIn(
+                live_coach.classify_shared_story_event(k, (v or {}).get("name", "")),
+                live_coach.SHARED_TEMPLATE_NO_PERSIST_TYPES,
+                msg=f"event_choices.json 仍残留通用模板冗余条目: {k} {(v or {}).get('name')}",
+            )
+
+    def test_log_mirror_resets_run_advances_round_and_marks_fired_70(self):
+        import live_coach as lc
+        from log_mirror import LiveLogMirror
+
+        def _make_edu_block(*, exp_round: int = 1, main_char_id: int = 1020, supactors=None) -> str:
+            supactors = supactors or [(90001, 11004, 0), (90002, 11002, 20), (90003, 32003, 25)]
+            sup_str = ", ".join(
+                f"[{cid}] = {{awake_level = 1,break_level = 4,card_id = {cid},cfg_id = {cfg},event_progress = 0,level = 50,trammel = {tr}}}"
+                for cid, cfg, tr in supactors
+            )
+            return (
+                "[EDU_MODEL] 更新育成数据 {\n"
+                f"  experience_round = {exp_round},\n"
+                "  round_type = 1,\n"
+                "  ps = 120,\n"
+                "  ps_max = 130,\n"
+                "  currency_list = { {key = 1,value = 180} },\n"
+                f"  initactor = {{ cfg_id = {main_char_id} }},\n"
+                f"  supactor_dict = {{ {sup_str} }}\n"
+                "}\n"
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_fp = os.path.join(tmp, "11_27___12_00_00___log.txt")
+            # 同一日志文件超过 1.5MB 触发快速回放：第 1 局带 36001 并触发哨子 70；第 2 局开新局不继承
+            pad = "# padding line\n" * 110000
+            run1 = (
+                "request_call:    education.cs_start_education    {initactor_cfg_id = 1009}\n"
+                + _make_edu_block(
+                    exp_round=1,
+                    main_char_id=1009,
+                    supactors=[(10001, 11004, 75), (10002, 36001, 40), (10003, 11002, 20)],
+                )
+                + pad
+                + "[EDU_MODEL]_LoadStory:    70    器材加成-70熟练度    0\n"
+            )
+            run2 = (
+                "request_call:    education.cs_start_education    {initactor_cfg_id = 1020}\n"
+                + _make_edu_block(
+                    exp_round=1,
+                    main_char_id=1020,
+                    supactors=[(20001, 11004, 72), (20002, 11002, 20), (20003, 32003, 25)],
+                )
+            )
+            with open(log_fp, "w", encoding="utf-8") as f:
+                f.write(run1 + run2)
+
+            mirror = LiveLogMirror(tmp)
+            try:
+                self.assertTrue(mirror.attach_latest())
+                self.assertEqual(set(mirror.state["supactor_card_to_cfg"].values()), {11004, 11002, 32003})
+                self.assertEqual(mirror.state["round"], 1)
+                self.assertFalse(mirror.state["fired_70"])
+                ctx_before = lc.get_upcoming_schedule_context(mirror.state)
+                self.assertTrue(ctx_before["queued_id70"])
+
+                with open(log_fp, "a", encoding="utf-8") as f:
+                    f.write("request_call:    education.cs_train    {cmd_idx = 1}\n")
+                    f.write("[EDU_MODEL]_LoadStory:    70    器材加成-70熟练度    0\n")
+                mirror.poll()
+
+                self.assertEqual(mirror.state["round"], 2)
+                self.assertTrue(mirror.state["fired_70"])
+                ctx_after = lc.get_upcoming_schedule_context(mirror.state)
+                self.assertFalse(ctx_after["queued_id70"])
+                self.assertNotIn("ID70", ctx_after["weekday_heal_note"])
+            finally:
+                mirror.close()
+
+    def test_no_internal_building_numbers_in_weekend_hud_and_advisor(self):
+        import hud_badges as hb
+        import live_coach as lc
+
+        state = lc.make_initial_state()
+        state["round_type"] = 2
+        state["exp_round"] = 6
+        state["ps"] = 100
+        state["gold"] = 160
+        state["gashapon_list"] = [
+            {"idx": 1, "cfg_id": 20002, "price": 10, "mates": 0},
+            {"idx": 2, "cfg_id": 100, "price": 100, "mates": 1},
+        ]
+        state["minigame_list"] = [{"idx": 1, "game_id": 1, "price": 60, "mates": 0}]
+        strat = lc.load_strategy("training_flow")
+        wk = lc.evaluate_weekend_and_shop(state, strat)
+        for text in (wk.get("best_compact", ""), wk.get("headline", "")):
+            for bad in ("6号", "3号街机", "8号", "1号外出", "1号公园"):
+                self.assertNotIn(bad, text)
+
+        specs_main, _ = hb.build_badges_for_mode("weekend_main", state, last_wk_adv=wk)
+        specs_map, _ = hb.build_badges_for_mode("weekend_map", state, last_wk_adv=wk)
+        for sp in specs_main + specs_map:
+            right_s = str(sp.get("right") or "")
+            self.assertNotIn("6号", right_s)
+            self.assertNotIn("3号", right_s)
+
+    def test_weekday_trough_does_not_hide_shop_alert_under_whistle_70(self):
+        import hud_badges as hb
+        import live_coach as lc
+
+        state = lc.make_initial_state()
+        state["round"] = 6
+        state["exp_round"] = 8
+        state["round_type"] = 1
+        state["ps"] = 100
+        state["gold"] = 180
+        state["supactor_trammel"] = {11004: 75}
+        state["fired_70"] = False
+        state["store_items"] = [{"id": 1151, "price": 0, "num": 1}]
+
+        trough = hb.build_weekday_trough_line(state, [], include_shop=True)
+        clean = hb.strip_markup_to_clean_text(trough)
+        self.assertIn("0金免费", clean)
+        self.assertIn("哨70", clean)
+
+        state["fired_70"] = True
+        trough_after = hb.build_weekday_trough_line(state, [], include_shop=True)
+        clean_after = hb.strip_markup_to_clean_text(trough_after)
+        self.assertIn("0金免费", clean_after)
+        self.assertNotIn("哨70", clean_after)
+        self.assertNotIn("ID70", clean_after)
+
+    def test_cross_day_no_stale_train_cmds_or_sig_swallow(self):
+        """跨天回归：点击训练立刻清旧 train_cmds 与缓存；新一天半截行暂存不提前释放，补完后即便关键数值同上也不吞签名。"""
+        from helpers import DummyHUD as _DummyHud, DummyVar as _DummyVar
+        import live_coach as lc
+        from log_mirror import LiveLogMirror
+        import win_launcher as wl
+
+        def _make_cmds_block(boost_idx: int, gain: int) -> str:
+            parts = []
+            for i in range(1, 7):
+                g = gain if i == boost_idx else 10
+                parts.append(
+                    f"[{i}] = {{"
+                    f"before_bonus_property_tbl = {{ [1] = {{key = {100 + i},value = {g}}} }},"
+                    f"company_supactor_tbl = {{}},"
+                    f"company_teammate_tbl = {{}},"
+                    f"fail_rate = 0,"
+                    f"idx = {i},"
+                    f"is_edu_manager = false,"
+                    f"ps = -15,"
+                    f"pt = 10,"
+                    f"train_type = {i}"
+                    f"}}"
+                )
+            return "[EDU_MODEL] 更新育成数据 {\n  train_cmds = { " + ", ".join(parts) + " }\n}\n"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_fp = os.path.join(tmp, "11_28___09_00_00___log.txt")
+            day1 = (
+                "request_call:    education.cs_start_education    {initactor_cfg_id = 1002}\n"
+                "[SceneMgr] SetActiveScene: ycjm02\n"
+                "[EDU_MODEL] 更新育成数据    {\n"
+                "  experience_round = 11,\n"
+                "  round_type = 1,\n"
+                "  ps = 100\n"
+                "}\n"
+                + _make_cmds_block(boost_idx=1, gain=90)
+            )
+            with open(log_fp, "w", encoding="utf-8") as f:
+                f.write(day1)
+
+            mirror = LiveLogMirror(tmp)
+            try:
+                self.assertTrue(mirror.attach_latest())
+                self.assertEqual(len(mirror.last_train_cmds), 6)
+
+                app = wl.LQSNCoachDesktopApp.__new__(wl.LQSNCoachDesktopApp)
+                app.mirror = mirror
+                app.hud = _DummyHud()
+                app.strategy_name = "training_flow"
+                app.strategy = lc.load_strategy("training_flow")
+                app.hud_cfg = {"focus": {"stat": None, "bonus": 1.15}}
+                app._last_rendered_sig = ""
+                app._logged_runtime_errors = set()
+                app.var_live_preview = _DummyVar()
+
+                app._render_current_state(force=False)
+                self.assertEqual(app.hud.turn_renders[-1], (11, 1))
+
+                # 玩家在 Day 11 点击训练 -> 立即清空旧训练面板与 HUD 缓存，绝不把 Day 11 提示带入 Day 12
+                with open(log_fp, "a", encoding="utf-8") as f:
+                    f.write("request_call:    education.cs_train    {cmd_idx = 1}\n")
+                    f.write("[EDU_MODEL]UnlockData\n")
+                    f.write("[EDU_MODEL] 更新育成数据    {\n  experience_round = 12,\n  round_type = 1,\n  ps = 130\n}\n")
+                mirror.poll()
+                self.assertEqual(mirror.last_train_cmds, [])
+                app._render_current_state(force=False)
+                self.assertIsNone(app.hud._last_turn_scored)
+
+                # 先写入半截行（无换行符），poll 应暂存等待完整行，随后补完新一天 train_cmds（首选变为 4 号）
+                day2_cmds = _make_cmds_block(boost_idx=4, gain=120)
+                half = len(day2_cmds) // 2
+                with open(log_fp, "a", encoding="utf-8") as f:
+                    f.write(day2_cmds[:half])
+                mirror.poll()
+                self.assertEqual(mirror.last_train_cmds, [])
+
+                with open(log_fp, "a", encoding="utf-8") as f:
+                    f.write(day2_cmds[half:])
+                evs = mirror.poll()
+                self.assertTrue(evs)
+                self.assertEqual(len(mirror.last_train_cmds), 6)
+
+                # 即使 mode/exp_round/round/ps/gold 与上一包完全一致，也绝不吞掉新一天的 train_cmds
+                app._render_current_state(force=False)
+                self.assertEqual(app.hud.turn_renders[-1], (12, 4))
+            finally:
+                mirror.close()
 
 
 if __name__ == "__main__":

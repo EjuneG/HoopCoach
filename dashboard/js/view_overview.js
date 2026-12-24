@@ -296,19 +296,52 @@ export function playFreshOverviewCelebrationIfVisible() {
   });
 }
 
+function isBlizzardRecord(r) {
+  if (!r || typeof r !== "object") return false;
+  if (r.is_blizzard === true || r.best_is_blizzard === true) return true;
+  const ch = Number(r.chapter_cfg_id || 0);
+  return ch === 6 || ch === 7;
+}
+
 export function renderOverview() {
   const ov = state.overview;
   if (!ov) return;
   hooks.renderOverviewLiveBanner?.(state.liveLast);
   const k = ov.kpi;
   const rec = computeRunRecords(ov);
+  const onlySnow = Boolean(state.trendOnlySnow);
+  const snowBtn = $("btn-trend-only-snow");
+  if (snowBtn) {
+    snowBtn.classList.toggle("active", onlySnow);
+    snowBtn.setAttribute("aria-pressed", onlySnow ? "true" : "false");
+  }
 
-  // 1. 4 张 KPI 卡片
+  // 1. 4 张 KPI 卡片（开启「❄️ 仅看雪原」时同步聚焦雪原赛季最高分与均分）
   renderDailyPanel(ov.daily_progress);
-  const bestChar = k.best_char || (rec.globalBestRun ? rec.globalBestRun.main_name : "");
-  const bestPos = k.best_pos || (rec.globalBestRun ? rec.globalBestRun.main_pos : "");
-  const bestHolderBadge = bestChar
-    ? `<span class="badge badge-champ">★ ${esc(bestChar)}${bestPos ? " · " + esc(bestPos) : ""}</span>`
+  const allRuns = ov.runs || [];
+  const snowRuns = allRuns.filter((r) => isBlizzardRecord(r) && r.final_rank > 0);
+  const snowBestRun = snowRuns.reduce((best, r) => (!best || r.final_rank > best.final_rank ? r : best), null);
+  const snowRecent10 = snowRuns.slice(-10);
+  const snowAvgRecent10 = snowRecent10.length
+    ? Math.round(snowRecent10.reduce((s, r) => s + r.final_rank, 0) / snowRecent10.length)
+    : 0;
+  const snowAvgAll = snowRuns.length
+    ? Math.round(snowRuns.reduce((s, r) => s + r.final_rank, 0) / snowRuns.length)
+    : 0;
+
+  const dispBestRank = onlySnow ? (snowBestRun ? snowBestRun.final_rank : 0) : k.best_rank;
+  const dispBestChar = onlySnow
+    ? (snowBestRun ? snowBestRun.main_name : "")
+    : (k.best_char || (rec.globalBestRun ? rec.globalBestRun.main_name : ""));
+  const dispBestPos = onlySnow
+    ? (snowBestRun ? snowBestRun.main_pos : "")
+    : (k.best_pos || (rec.globalBestRun ? rec.globalBestRun.main_pos : ""));
+  const dispTotalRuns = onlySnow ? snowRuns.length : k.total_runs;
+  const dispAvgRecent10 = onlySnow ? snowAvgRecent10 : (k.avg_rank_recent10 ? Math.round(k.avg_rank_recent10) : 0);
+  const dispAvgAll = onlySnow ? snowAvgAll : (k.avg_rank_all ? Math.round(k.avg_rank_all) : 0);
+
+  const bestHolderBadge = dispBestChar
+    ? `<span class="badge badge-champ">★ ${esc(dispBestChar)}${dispBestPos ? " · " + esc(dispBestPos) : ""}</span>`
     : "";
 
   const positions = ov.positions || [];
@@ -322,14 +355,14 @@ export function renderOverview() {
 
   $("overview-kpis").innerHTML = `
     <div class="kpi-card">
-      <div class="kpi-label">历史最高分</div>
-      <div class="kpi-val kpi-val-gold">${k.best_rank ? k.best_rank.toLocaleString() : "—"}</div>
-      <div class="kpi-foot"><span>累计归档 ${k.total_runs} 局</span>${bestHolderBadge}</div>
+      <div class="kpi-label">${onlySnow ? "❄️ 雪原最高分" : "历史最高分"}</div>
+      <div class="kpi-val kpi-val-gold">${dispBestRank ? dispBestRank.toLocaleString() : "—"}</div>
+      <div class="kpi-foot"><span>${onlySnow ? `雪原归档 ${dispTotalRuns} 局` : `累计归档 ${dispTotalRuns} 局`}</span>${bestHolderBadge}</div>
     </div>
     <div class="kpi-card">
-      <div class="kpi-label">近 10 局均分</div>
-      <div class="kpi-val">${k.avg_rank_recent10 ? Math.round(k.avg_rank_recent10).toLocaleString() : "—"}</div>
-      <div class="kpi-foot"><span>全历史均分 ${k.avg_rank_all ? Math.round(k.avg_rank_all).toLocaleString() : "—"}</span></div>
+      <div class="kpi-label">${onlySnow ? "❄️ 雪原近 10 局均分" : "近 10 局均分"}</div>
+      <div class="kpi-val">${dispAvgRecent10 ? dispAvgRecent10.toLocaleString() : "—"}</div>
+      <div class="kpi-foot"><span>${onlySnow ? "雪原总均分" : "全历史均分"} ${dispAvgAll ? dispAvgAll.toLocaleString() : "—"}</span></div>
     </div>
     <div class="kpi-card">
       <div class="kpi-label">5 位置底座均分</div>
@@ -358,10 +391,14 @@ export function renderOverview() {
     const pct = maxPosRank > 0 && hasRank ? Math.min(100, Math.round((p.best_rank / maxPosRank) * 100)) : 0;
     const isBest = maxPosRank > 0 && p.best_rank === maxPosRank;
     const cardCls = !hasRank ? "is-empty" : isBest ? "is-best" : "";
+    const snowChip = p.best_is_blizzard
+      ? '<span class="badge badge-ice ov-snow-chip" title="雪原越冬合训产出">❄️</span>'
+      : "";
     return `
       <div class="pos-card ${cardCls}" data-run-id="${esc(p.best_run_id)}" data-pos="${esc(p.pos)}">
         <div class="pos-top">
           <span class="pos-code">${esc(p.pos)} · ${esc(p.pos_cn)}</span>
+          ${snowChip}
         </div>
         <div class="pos-who">
           ${avatarHtml(p.best_head, p.best_char)}
@@ -540,7 +577,8 @@ function renderOverviewBottom(ov, { animate = false, immediateCollapse = false }
 
       bottomEl.className = "goal-grid";
       bottomEl.innerHTML = charRecords.map((c) => {
-        const is10k = c.best_rank >= 10000;
+        const isBlizzC = isBlizzardRecord(c);
+        const isHi = c.best_rank >= (isBlizzC ? 12000 : 10000);
         const pct = k.best_rank > 0 ? Math.min(100, Math.round((c.best_rank / k.best_rank) * 100)) : 0;
         return `
           <div class="goal-card" data-cid="${c.char_id || ""}">
@@ -550,15 +588,16 @@ function renderOverviewBottom(ov, { animate = false, immediateCollapse = false }
                 <div class="goal-title">
                   <span>${esc(c.name)}</span>
                   ${c.pos ? `<span class="badge badge-blue">${esc(c.pos)}</span>` : ""}
+                  ${isBlizzC ? '<span class="badge badge-ice ov-snow-chip" title="雪原越冬合训产出">❄️</span>' : ""}
                   ${c.has_rainbow_note ? '<span class="badge badge-note-rainbow">彩笔记</span>' : ""}
                 </div>
                 <div class="goal-meta">均分 ${c.avg_rank ? c.avg_rank.toLocaleString() : "—"} · 累计 ${c.run_count} 局</div>
               </div>
             </div>
             <div class="goal-progress-row">
-              <span class="num">最高 <strong style="color:${is10k ? "var(--gold-text)" : "inherit"}">${c.best_rank ? c.best_rank.toLocaleString() : "—"}</strong></span>
+              <span class="num">最高 <strong style="color:${isHi ? "var(--gold-text)" : "inherit"}">${c.best_rank ? c.best_rank.toLocaleString() : "—"}</strong></span>
             </div>
-            <div class="pos-bar"><div class="pos-bar-fill" style="width:${pct}%;background:${is10k ? "var(--mint)" : "var(--accent)"}"></div></div>
+            <div class="pos-bar"><div class="pos-bar-fill" style="width:${pct}%;background:${isHi ? "var(--mint)" : "var(--accent)"}"></div></div>
           </div>
         `;
       }).join("");
@@ -634,6 +673,9 @@ export function renderTrendChart() {
   const ov = state.overview;
   if (!ov) return;
   let runs = ov.runs.filter((r) => r.final_rank > 0);
+  if (state.trendOnlySnow) {
+    runs = runs.filter((r) => isBlizzardRecord(r));
+  }
   if (state.trendChar) {
     runs = runs.filter((r) => r.main_name === state.trendChar);
   }
@@ -1597,7 +1639,7 @@ function renderRosterWall(summary, mode, els) {
     }
   }
 
-  const maxScore = list.length ? Math.max(...list.map((c) => Number(c.score || 0)), 10000) : 10000;
+  const maxScore = list.length ? Math.max(...list.map((c) => Number(c.score || 0)), 12000) : 12000;
 
   const paintRosterCards = () => {
     bottomEl.className = "goal-grid";
@@ -1606,7 +1648,8 @@ function renderRosterWall(summary, mode, els) {
     } else {
       bottomEl.innerHTML = list.map((c) => {
         const score = Number(c.score || 0);
-        const is10k = score >= 10000;
+        const isBlizzCard = isBlizzardRecord(c);
+        const isHi = score >= (isBlizzCard ? 12000 : 10000);
         const pct = maxScore > 0 ? Math.min(100, Math.round((score / maxScore) * 100)) : 0;
         const skCnt = (c.skill_ids || []).length;
         const isSelected = !batchActive && state.rosterSelectedKey && state.rosterSelectedKey === c.card_key;
@@ -1614,6 +1657,9 @@ function renderRosterWall(summary, mode, els) {
         const isArchCard = Boolean(c.archived || isArchivedView);
         const copyHtml = (!isAll && Number(c.copy_count || 1) > 1)
           ? `<span class="badge" title="现存同角色卡数">×${c.copy_count}</span>`
+          : "";
+        const snowHtml = isBlizzCard
+          ? '<span class="badge badge-ice ov-snow-chip" title="雪原越冬合训产出">❄️</span>'
           : "";
         const teamHtml = (!isArchCard && c.in_team) ? '<span class="badge badge-roster-team">编队中</span>' : "";
         const archTagHtml = isArchCard
@@ -1638,6 +1684,7 @@ function renderRosterWall(summary, mode, els) {
                 <div class="goal-title">
                   <span>${esc(c.actor_name || `#${c.actor_id}`)}</span>
                   <span class="badge ${rosterTierBadgeClass(c.tier)}">${esc(c.tier || "")}</span>
+                  ${snowHtml}
                   ${copyHtml}
                   ${teamHtml}
                   ${archTagHtml}
@@ -1650,10 +1697,10 @@ function renderRosterWall(summary, mode, els) {
               ${quickRestoreHtml}
             </div>
             <div class="goal-progress-row">
-              <span class="num"><strong style="color:${is10k ? "var(--gold-text)" : "inherit"}">${score ? score.toLocaleString() : "—"}</strong></span>
+              <span class="num"><strong style="color:${isHi ? "var(--gold-text)" : "inherit"}">${score ? score.toLocaleString() : "—"}</strong></span>
               <span class="panel-sub">${footMeta}</span>
             </div>
-            <div class="pos-bar"><div class="pos-bar-fill" style="width:${pct}%;background:${isArchCard ? "var(--text-muted)" : (is10k ? "var(--mint)" : "var(--accent)")}"></div></div>
+            <div class="pos-bar"><div class="pos-bar-fill" style="width:${pct}%;background:${isArchCard ? "var(--text-muted)" : (isHi ? "var(--mint)" : "var(--accent)")}"></div></div>
           </div>
         `;
       }).join("");
@@ -1855,7 +1902,7 @@ function renderRosterDetailDrawer(drawerEl, visibleList, allCards, archivedCards
       theme: "gold",
       palette: "gold",
     });
-  } else if (Number(card.score || 0) >= 11500) {
+  } else if (Number(card.score || 0) >= (isBlizzardRecord(card) ? 13500 : 11500)) {
     stampHtml = renderCelebrationStampHtml({
       label: "SSS 殿堂卡",
       theme: "rainbow",

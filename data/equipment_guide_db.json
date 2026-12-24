@@ -86,8 +86,8 @@
       "lv50_init_trammel": 0,
       "lv50_composite": 0,
       "stat_tier": "T0特例",
-      "community_tier": "顶级",
-      "community_note": "育成T0唯一协助神卡(无满星必借好友满破哨)"
+      "community_tier": "旧赛季",
+      "community_note": "东部剧本专属协助卡（雪原剧本仅部分生效且官方已发返抽，常规育成请改带薪火之灯）"
     },
     "11005": {
       "id": 11005,
@@ -1428,8 +1428,8 @@
       "lv50_init_trammel": 50,
       "lv50_composite": 135,
       "stat_tier": "A",
-      "community_tier": "未上榜",
-      "community_note": "社区54件榜未收录，按满级三维与技能定位评估"
+      "community_tier": "顶级",
+      "community_note": "防守者高配动作卡：掌落无声[速]急速盖帽，满星暴击+45%/防守上限+100并强化小前/分卫干扰"
     },
     "33003": {
       "id": 33003,
@@ -1604,8 +1604,8 @@
       "lv50_init_trammel": 25,
       "lv50_composite": 160,
       "stat_tier": "S",
-      "community_tier": "未上榜",
-      "community_note": "社区54件榜未收录，按满级三维与技能定位评估"
+      "community_tier": "顶级",
+      "community_note": "得分手S档三维动作卡：从容一箭[技]灵巧三分，得分后按意识差提抢板率（满级综合160）"
     },
     "36002": {
       "id": 36002,
@@ -1657,7 +1657,7 @@
       "legacy_name": "",
       "rarity": "SSR",
       "released": true,
-      "icon_file": "",
+      "icon_file": "11010_薪火之灯.png",
       "preferred_training": "协助",
       "stat_id": 0,
       "official_tag": "通用",
@@ -1670,8 +1670,8 @@
       "lv50_init_trammel": 0,
       "lv50_composite": 0,
       "stat_tier": "T0特例",
-      "community_tier": "未上榜",
-      "community_note": "社区54件榜未收录，按满级三维与技能定位评估"
+      "community_tier": "顶级",
+      "community_note": "雪原剧本T0核心协助卡（3★解锁3/6/9建筑九宫格馈赠，未满3★优先借好友满破灯）"
     }
   },
   "non_stacking_talents": [

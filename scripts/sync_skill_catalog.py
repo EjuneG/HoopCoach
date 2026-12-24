@@ -79,6 +79,15 @@ VERIFIED_SKILL_OVERRIDES: dict[int, dict[str, Any]] = {
         "desc": "获得急速盖帽动作[速]，动作威力：防守*90%+弹跳*50%\n获得技能效果：防守回合，中概率中幅提升自己及我方分卫和小前干扰能力，持续1回合",
         "short_desc": "获得[速]急速盖帽动作(防守90%+弹跳50%)\n防守回合提自己与分卫/小前干扰",
     },
+    # 2026-12-25 实机三选一截图 + 日志(L2134326)实锤下位白技 210539 克制提升；补齐 210539 <-> 210540 覆盖链与已核验详述
+    210540: {
+        "preferred_roles": [],
+        "skill_group": 210539,
+        "replaces_skill_ids": [210539],
+        "net_score_delta_on_upgrade": 25,
+        "desc": "回合开始，小概率大幅提升克制时的选卡威力，持续1回合",
+        "short_desc": "卡牌克制威力提升",
+    },
 }
 
 # 上游 hoopgirls.live/data/skills.json 尚未同步、但已通过实机截图 + 日志 100% 实锤的新技能条目
@@ -117,6 +126,22 @@ VERIFIED_NEW_SKILLS: dict[int, dict[str, Any]] = {
         "preferred_roles": ["防守者"],
         "source": "verified_live_capture:equip_13004",
     },
+    # 2026-12-25 02:49 实机三选一截图 + 日志(L2134326)实锤：3★ 薪火之灯(11010) 下位白技「克制提升」
+    210539: {
+        "skill_id": 210539,
+        "name": "克制提升",
+        "rarity": "白",
+        "quality": 1,
+        "role_tag": "通用",
+        "desc": "卡牌克制威力提升",
+        "short_desc": "卡牌克制威力提升",
+        "rank": 25,
+        "pt_cost": 10,
+        "level": 1,
+        "skill_group": 210539,
+        "replaced_by_skill_ids": [210540],
+        "source": "verified_live_capture:equip_11010_3star",
+    },
     # 2026-12-24 22:43 实机三选一截图 + 日志(L1045339/L1045402)实锤：3★ 薪火之灯(11010) 红握手徽章金技
     210540: {
         "skill_id": 210540,
@@ -124,11 +149,14 @@ VERIFIED_NEW_SKILLS: dict[int, dict[str, Any]] = {
         "rarity": "金",
         "quality": 2,
         "role_tag": "通用",
-        "desc": "卡牌克制威力提升",
+        "desc": "回合开始，小概率大幅提升克制时的选卡威力，持续1回合",
         "short_desc": "卡牌克制威力提升",
         "rank": 50,
         "pt_cost": 20,
         "level": 2,
+        "skill_group": 210539,
+        "replaces_skill_ids": [210539],
+        "net_score_delta_on_upgrade": 25,
         "source": "verified_live_capture:equip_11010_3star",
     },
 }

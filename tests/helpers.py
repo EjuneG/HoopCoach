@@ -6,14 +6,21 @@ tests/helpers.py — 公共测试辅助工具集（无任何私有模块依赖�
 收敛此前分散在多个测试文件中的重复 Mock/Stub：
 - DummyVar / DummyRoot / FakeTk / DummyHUD
 - FakeUrlopenResponse / http_json_request
+- DashboardTestEnv / DashboardTestServer / isolated_dashboard_env / isolated_dashboard_server
 """
 
 from __future__ import annotations
 
+import contextlib
+from dataclasses import dataclass
 import json
+import os
+import tempfile
+import threading
 import urllib.error
 import urllib.request
-from typing import Any
+from typing import Any, Iterator
+from unittest import mock
 
 
 class DummyVar:
@@ -133,3 +140,344 @@ def http_json_request(
     except urllib.error.HTTPError as err:
         raw = err.read().decode("utf-8", errors="replace")
         return int(err.code), json.loads(raw) if raw.strip() else {}
+
+
+@dataclass
+class DashboardTestEnv:
+    """isolated_dashboard_env() 暴露的隔离目录与文件路径集合。"""
+
+    base_dir: str
+    cfg_dir: str
+    data_dir: str
+    runs_dir: str
+    archive_dir: str
+    battles_dir: str
+    plans_dir: str
+    docs_dir: str
+    heads_dir: str
+    equips_dir: str
+    dashboard_data_dir: str
+    logs_dir: str
+    hud_cfg_path: str
+    note_ov_path: str
+    note_pool_path: str
+    note_cache_path: str
+    equip_pool_path: str
+    equip_ov_path: str
+    roster_pool_path: str
+    daily_queue_file: str
+    daily_status_file: str
+    account_snapshot_file: str
+    account_state_md: str
+    detailed_runs_path: str
+    manifest_path: str
+    hud_scan_state_path: str
+    cloud_sync_cfg_path: str
+
+
+@dataclass
+class DashboardTestServer:
+    """isolated_dashboard_server() 返回的隔离 HTTP 服务句柄。"""
+
+    env: DashboardTestEnv
+    engine: Any
+    monitor: Any
+    server: Any
+    port: int
+    url: str
+    thread: threading.Thread
+
+
+@contextlib.contextmanager
+def isolated_dashboard_env(
+    *,
+    prefix: str = "lqsncoach_dash_",
+    mock_snapshot: bool = True,
+    mock_cloud_push: bool = True,
+    mock_game_dirs: bool = True,
+    isolate_advisors: bool = True,
+    reset_scan_coordinator: bool = True,
+    create_dirs: bool = True,
+    docs_dir: str | None = None,
+    logs_dir: str | None = None,
+    cloud_sync_iterations: int | None = None,
+) -> Iterator[DashboardTestEnv]:
+    """统一隔离 DashboardEngine 与相关模块的所有可写路径常量到临时目录。
+
+    - 默认自动 mock ``dashboard_server.export_static_snapshot``；如需验证真实快照导出，
+      传 ``mock_snapshot=False``，快照仍会被重定向至临时 ``env.dashboard_data_dir``，
+      绝不污染仓库 ``dashboard/data/snapshot.js`` 或 ``data/*.json``。
+    - 传 ``isolate_advisors=True``（默认）同时隔离 ``note_advisor``、``equipment_advisor``、
+      ``roster_pool`` 与 ``analyzer`` 的读写路径并自动刷新缓存。
+    """
+    import dashboard_server as ds
+    import live_coach as lc
+    import storage_io
+
+    with tempfile.TemporaryDirectory(prefix=prefix) as base_dir:
+        cfg_dir = os.path.join(base_dir, "config")
+        data_dir = os.path.join(base_dir, "data")
+        runs_dir = os.path.join(data_dir, "runs")
+        archive_dir = os.path.join(runs_dir, "archive")
+        battles_dir = os.path.join(data_dir, "battles")
+        plans_dir = os.path.join(data_dir, "plans")
+        eff_docs_dir = docs_dir if docs_dir is not None else os.path.join(base_dir, "docs")
+        heads_dir = os.path.join(data_dir, "hoopgirls", "heads")
+        equips_dir = os.path.join(data_dir, "hoopgirls", "equipment_icons")
+        dashboard_data_dir = os.path.join(base_dir, "dashboard_data")
+        eff_logs_dir = logs_dir if logs_dir is not None else os.path.join(base_dir, "Logs")
+
+        env = DashboardTestEnv(
+            base_dir=base_dir,
+            cfg_dir=cfg_dir,
+            data_dir=data_dir,
+            runs_dir=runs_dir,
+            archive_dir=archive_dir,
+            battles_dir=battles_dir,
+            plans_dir=plans_dir,
+            docs_dir=eff_docs_dir,
+            heads_dir=heads_dir,
+            equips_dir=equips_dir,
+            dashboard_data_dir=dashboard_data_dir,
+            logs_dir=eff_logs_dir,
+            hud_cfg_path=os.path.join(cfg_dir, "hud_config.json"),
+            note_ov_path=os.path.join(cfg_dir, "note_overrides.json"),
+            note_pool_path=os.path.join(data_dir, "note_pool.json"),
+            note_cache_path=os.path.join(data_dir, "note_visual_cache.json"),
+            equip_pool_path=os.path.join(data_dir, "equip_pool.json"),
+            equip_ov_path=os.path.join(cfg_dir, "equip_overrides.json"),
+            roster_pool_path=os.path.join(data_dir, "roster_pool.json"),
+            daily_queue_file=os.path.join(data_dir, "daily_queue.json"),
+            daily_status_file=os.path.join(data_dir, "daily_status.json"),
+            account_snapshot_file=os.path.join(data_dir, "account_snapshot.json"),
+            account_state_md=os.path.join(base_dir, "account_state.md"),
+            detailed_runs_path=os.path.join(runs_dir, "detailed_runs.json"),
+            manifest_path=os.path.join(runs_dir, "archive_manifest.json"),
+            hud_scan_state_path=os.path.join(data_dir, "live_scan_hud_state.json"),
+            cloud_sync_cfg_path=os.path.join(cfg_dir, "cloud_sync.json"),
+        )
+
+        if create_dirs:
+            for d in (
+                cfg_dir,
+                runs_dir,
+                archive_dir,
+                battles_dir,
+                plans_dir,
+                eff_docs_dir,
+                heads_dir,
+                equips_dir,
+                dashboard_data_dir,
+                eff_logs_dir,
+            ):
+                os.makedirs(d, exist_ok=True)
+
+        stack = contextlib.ExitStack()
+        with stack:
+            # 1. dashboard_server 全部可写/隔离路径常量
+            for attr, value in (
+                ("DATA_DIR", env.data_dir),
+                ("RUNS_DIR", env.runs_dir),
+                ("ARCHIVE_DIR", env.archive_dir),
+                ("BATTLES_DIR", env.battles_dir),
+                ("HEADS_DIR", env.heads_dir),
+                ("EQUIP_ICONS_DIR", env.equips_dir),
+                ("DASHBOARD_DATA_DIR", env.dashboard_data_dir),
+                ("PLANS_DIR", env.plans_dir),
+                ("DOCS_DIR", env.docs_dir),
+                ("DETAILED_RUNS_FILE", env.detailed_runs_path),
+                ("NOTE_POOL_FILE", env.note_pool_path),
+                ("EQUIP_POOL_FILE", env.equip_pool_path),
+                ("DAILY_QUEUE_FILE", env.daily_queue_file),
+                ("DAILY_STATUS_FILE", env.daily_status_file),
+                ("ACCOUNT_SNAPSHOT_FILE", env.account_snapshot_file),
+                ("ACCOUNT_STATE_MD", env.account_state_md),
+                ("HUD_CONFIG_FILE", env.hud_cfg_path),
+            ):
+                if hasattr(ds, attr):
+                    stack.enter_context(mock.patch.object(ds, attr, value))
+
+            if mock_snapshot:
+                stack.enter_context(mock.patch.object(ds, "export_static_snapshot", return_value=None))
+            if mock_cloud_push and hasattr(ds.DashboardEngine, "_trigger_cloud_push_background"):
+                stack.enter_context(
+                    mock.patch.object(ds.DashboardEngine, "_trigger_cloud_push_background", return_value=None)
+                )
+
+            if mock_game_dirs:
+                try:
+                    import platform_compat as pc
+                except ImportError:
+                    pc = None
+                if pc is not None and hasattr(pc, "resolve_game_dirs"):
+                    resolve_docs = docs_dir if docs_dir is not None else env.base_dir
+                    stack.enter_context(
+                        mock.patch.object(pc, "resolve_game_dirs", return_value=(resolve_docs, env.logs_dir))
+                    )
+
+            # 2. live_coach / storage_io / hud_badges / cloud_sync
+            if hasattr(lc, "CONFIG_DIR"):
+                stack.enter_context(mock.patch.object(lc, "CONFIG_DIR", env.cfg_dir))
+            if hasattr(lc, "HUD_CONFIG_FILE"):
+                stack.enter_context(mock.patch.object(lc, "HUD_CONFIG_FILE", env.hud_cfg_path))
+            if hasattr(storage_io, "get_base_dir"):
+                stack.enter_context(mock.patch.object(storage_io, "get_base_dir", return_value=env.base_dir))
+
+            try:
+                import hud_badges
+            except ImportError:
+                hud_badges = None
+            if hud_badges is not None and hasattr(hud_badges, "get_live_scan_hud_state_path"):
+                stack.enter_context(
+                    mock.patch.object(
+                        hud_badges,
+                        "get_live_scan_hud_state_path",
+                        return_value=env.hud_scan_state_path,
+                    )
+                )
+
+            try:
+                import cloud_sync
+            except ImportError:
+                cloud_sync = None
+            if cloud_sync is not None:
+                if hasattr(cloud_sync, "BASE_DIR"):
+                    stack.enter_context(mock.patch.object(cloud_sync, "BASE_DIR", env.base_dir))
+                if hasattr(cloud_sync, "CLOUD_SYNC_CONFIG_FILE"):
+                    stack.enter_context(
+                        mock.patch.object(cloud_sync, "CLOUD_SYNC_CONFIG_FILE", env.cloud_sync_cfg_path)
+                    )
+                if cloud_sync_iterations is not None and hasattr(cloud_sync, "PBKDF2_ITERATIONS"):
+                    stack.enter_context(
+                        mock.patch.object(cloud_sync, "PBKDF2_ITERATIONS", cloud_sync_iterations)
+                    )
+
+            # 3. advisor / roster_pool / analyzer 可写路径隔离
+            ea = None
+            if isolate_advisors:
+                try:
+                    import note_advisor as na
+                except ImportError:
+                    na = None
+                if na is not None:
+                    for attr, value in (
+                        ("NOTE_POOL_CACHE_FILE", env.note_pool_path),
+                        ("NOTE_VISUAL_CACHE_FILE", env.note_cache_path),
+                        ("NOTE_OVERRIDES_FILE", env.note_ov_path),
+                    ):
+                        if hasattr(na, attr):
+                            stack.enter_context(mock.patch.object(na, attr, value))
+
+                try:
+                    import equipment_advisor as ea
+                except ImportError:
+                    ea = None
+                if ea is not None:
+                    for attr, value in (
+                        ("EQUIP_POOL_FILE", env.equip_pool_path),
+                        ("EQUIP_OVERRIDES_FILE", env.equip_ov_path),
+                        ("HUD_CONFIG_FILE", env.hud_cfg_path),
+                    ):
+                        if hasattr(ea, attr):
+                            stack.enter_context(mock.patch.object(ea, attr, value))
+                    ea._CACHED_DATA = None
+                    ea._CACHED_MTIMES = None
+
+                try:
+                    import roster_pool as rp
+                except ImportError:
+                    rp = None
+                if rp is not None:
+                    for attr, value in (
+                        ("DATA_DIR", env.data_dir),
+                        ("ROSTER_POOL_PATH", env.roster_pool_path),
+                        ("DETAILED_RUNS_PATH", env.detailed_runs_path),
+                        ("HEADS_DIR", env.heads_dir),
+                    ):
+                        if hasattr(rp, attr):
+                            stack.enter_context(mock.patch.object(rp, attr, value))
+
+                try:
+                    import analyzer as az
+                except ImportError:
+                    az = None
+                if az is not None:
+                    for attr, value in (
+                        ("LOG_DIR", env.logs_dir),
+                        ("RUNS_DIR", env.runs_dir),
+                        ("ARCHIVE_DIR", env.archive_dir),
+                        ("MANIFEST_PATH", env.manifest_path),
+                        ("OUT_PATH", env.detailed_runs_path),
+                    ):
+                        if hasattr(az, attr):
+                            stack.enter_context(mock.patch.object(az, attr, value))
+
+            if reset_scan_coordinator and hasattr(storage_io, "LIVE_SCAN_COORDINATOR"):
+                storage_io.LIVE_SCAN_COORDINATOR.reset()
+
+            try:
+                yield env
+            finally:
+                if reset_scan_coordinator and hasattr(storage_io, "LIVE_SCAN_COORDINATOR"):
+                    storage_io.LIVE_SCAN_COORDINATOR.reset()
+                if ea is not None:
+                    ea._CACHED_DATA = None
+                    ea._CACHED_MTIMES = None
+
+
+@contextlib.contextmanager
+def isolated_dashboard_server(
+    *,
+    monitor: Any = None,
+    monitor_factory: Any = None,
+    auto_sync_enabled: bool = False,
+    docs_dir: str | None = None,
+    log_dir: str | None = None,
+    server_class: Any = None,
+    **env_kwargs: Any,
+) -> Iterator[DashboardTestServer]:
+    """在完全隔离的临时环境中启动本地随机端口 Dashboard HTTP 服务并负责安全停服。"""
+    import dashboard_server as ds
+
+    with isolated_dashboard_env(docs_dir=docs_dir, logs_dir=log_dir, **env_kwargs) as env:
+        eff_docs = docs_dir if docs_dir is not None else env.base_dir
+        eff_logs = log_dir if log_dir is not None else env.logs_dir
+        engine = ds.DashboardEngine()
+        engine.set_game_dirs(docs_dir=eff_docs, log_dir=eff_logs)
+        owns_monitor = monitor is None and monitor_factory is None
+        if monitor_factory is not None:
+            eff_monitor = monitor_factory(engine, env)
+        elif monitor is not None:
+            eff_monitor = monitor
+        else:
+            eff_monitor = ds.LiveMonitor(engine, auto_sync_enabled=auto_sync_enabled)
+            eff_monitor.log_dir = eff_logs
+        handler = ds.make_handler(engine, eff_monitor)
+        srv_cls = server_class if server_class is not None else ds.DashboardHTTPServer
+        srv = srv_cls(("127.0.0.1", 0), handler)
+        port = int(srv.server_address[1])
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield DashboardTestServer(
+                env=env,
+                engine=engine,
+                monitor=eff_monitor,
+                server=srv,
+                port=port,
+                url=f"http://127.0.0.1:{port}",
+                thread=thread,
+            )
+        finally:
+            try:
+                engine.close_live_scans(commit=False)
+            except Exception:
+                pass
+            if owns_monitor and hasattr(eff_monitor, "close"):
+                try:
+                    eff_monitor.close()
+                except Exception:
+                    pass
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=3.0)

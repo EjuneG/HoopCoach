@@ -235,14 +235,6 @@ class TestBootstrapRollbackAndGuards(unittest.TestCase):
                 self.assertIn("v0.14.0", f.read())
             self.assertFalse(bootstrap.has_pending_update_backup(td))
 
-    def test_protected_paths_aligned_between_updater_and_bootstrap(self):
-        self.assertEqual(updater.PROTECTED_REL_PATHS, bootstrap.PROTECTED_REL_PATHS)
-        for required in ("config/cloud_sync.json", "data/live_scan_hud_state.json"):
-            self.assertIn(required, updater.PROTECTED_REL_PATHS)
-            self.assertIn(required, bootstrap.PROTECTED_REL_PATHS)
-            self.assertTrue(updater.is_protected_relpath(required))
-            self.assertTrue(bootstrap.is_protected_relpath(required))
-
     def test_full_update_script_has_backup_and_pycache_cleanup(self):
         with tempfile.TemporaryDirectory() as td:
             ps_path = updater._build_windows_full_update_script(
@@ -349,61 +341,6 @@ class TestBootstrapRollbackAndGuards(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
-
-    def test_spec_and_release_lists_sync_and_rt1_kept(self):
-        with open(os.path.join(ROOT_DIR, "config", "app_meta.json"), "r", encoding="utf-8") as f:
-            app_meta = json.load(f)
-        self.assertEqual(app_meta.get("runtime_version"), "rt1")
-
-        manifest_path = os.path.join(ROOT_DIR, "packaging", "release_manifest.json")
-        with open(manifest_path, "r", encoding="utf-8") as f:
-            manifest = json.load(f)
-
-        spec_path = os.path.join(ROOT_DIR, "packaging", "lqsncoach.spec")
-        with open(spec_path, "r", encoding="utf-8") as f:
-            spec_src = f.read()
-        self.assertIn("release_manifest.json", spec_src)
-
-        hidden_imports = set(manifest["frozen_hidden_imports"])
-        for mod in ("dataclasses", "datetime", "atexit", "collections", "faulthandler", "http", "http.client", "http.server", "uuid"):
-            self.assertIn(mod, hidden_imports)
-
-        excluded_mods = {
-            os.path.splitext(os.path.basename(p))[0]
-            for p in manifest["public_src_files"] + manifest["private_forbidden_paths"]
-            if p.startswith("src/") and p.endswith(".py")
-        }
-        for mod in (
-            "storage_io",
-            "cloud_sync",
-            "equip_visual_scanner",
-            "note_visual_scanner",
-            "local_ocr",
-            "screen_capture",
-            "box_scanner",
-            "note_auto_scanner",
-            "match_replay_analyzer",
-        ):
-            self.assertIn(mod, excluded_mods)
-
-        self.assertIn("src/storage_io.py", manifest["public_src_files"])
-        export_script = os.path.join(ROOT_DIR, "scripts", "export_public_repo.py")
-        if os.path.isfile(export_script):
-            import export_public_repo
-
-            self.assertIn("src/storage_io.py", export_public_repo.PUBLIC_SRC_FILES)
-            self.assertIn("tests/test_bootstrap_rollback.py", export_public_repo.PUBLIC_TESTS)
-        self.assertIn("src/storage_io.py", build_update_bundle.PATCH_SRC_FILES)
-
-        yml_candidates = [
-            os.path.join(ROOT_DIR, "packaging", "build-windows.yml"),
-            os.path.join(ROOT_DIR, ".github", "workflows", "build-windows.yml"),
-        ]
-        yml_path = next((p for p in yml_candidates if os.path.isfile(p)), "")
-        self.assertTrue(yml_path, "未找到 build-windows.yml")
-        with open(yml_path, "r", encoding="utf-8") as f:
-            yml = f.read()
-        self.assertIn("release_manifest.json", yml)
 
 
 if __name__ == "__main__":

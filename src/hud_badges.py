@@ -186,8 +186,9 @@ BLIZZARD_STORE_ITEM_FALLBACK: dict[int, dict] = {
     31130: {"name": "奇妙意识秘籍++", "cat": "stat", "orig_price": 70},
     31200: {"name": "牧场牛奶", "cat": "stamina", "orig_price": 70, "ps": 60, "stat_delta": 30},
     31202: {"name": "招牌三明治", "cat": "stat", "orig_price": 150},
+    31206: {"name": "盲盒三明治", "cat": "stat", "orig_price": 60},
     31222: {"name": "买5赠礼(随机+20)", "cat": "stat", "orig_price": 0, "is_free_gift": True},
-    31223: {"name": "买10赠礼(随机+35)", "cat": "stat", "orig_price": 0, "is_free_gift": True},
+    31223: {"name": "神秘补给箱(随机+30)", "cat": "stat", "orig_price": 0, "is_free_gift": True},
 }
 # 由内联回退表派生原价兜底（仅在 item["orig_price"] 为 None 且 catalog 未提供 orig_price 时查询）
 BLIZZARD_DEFAULT_ORIG_PRICES: dict[int, int] = {
@@ -826,6 +827,15 @@ DEFAULT_HUD_ANCHORS = {
             "2": {"rx": 0.500, "ry": 0.870},
             "3": {"rx": 0.780, "ry": 0.870},
         },
+        "vertical_two_options": {
+            "1": {"rx": 0.500, "ry": 0.400, "top_edge_ry": 0.366},
+            "2": {"rx": 0.500, "ry": 0.531, "top_edge_ry": 0.497},
+        },
+        "vertical_three_options": {
+            "1": {"rx": 0.500, "ry": 0.338, "top_edge_ry": 0.302},
+            "2": {"rx": 0.500, "ry": 0.466, "top_edge_ry": 0.432},
+            "3": {"rx": 0.500, "ry": 0.594, "top_edge_ry": 0.562},
+        },
     },
     "weekend_map": {
         "entry_btn": {"rx": 0.837, "ry": 0.856, "top_edge_ry": 0.790},
@@ -1346,7 +1356,7 @@ def _build_stacked_shop_specs(
     for p in raw_parts:
         if "免费" in p:
             free_parts.append(p)
-        elif any(k in p for k in ("保望月", "保训后", "保克拉", "低体买")):
+        elif any(k in p for k in ("保望月", "保训后", "保克拉", "低体买", "低体赌")):
             pot_parts.append(p)
         else:
             item_parts.append(p)
@@ -1771,6 +1781,20 @@ def _extract_weekend_shop_badge_text(wk: Optional[dict]) -> str:
     return " · ".join(parts[:2])
 
 
+def _extract_weekday_potion_rescue_info(shop_badge: str) -> Optional[dict]:
+    """从平日商店角标中提取买药/赌药救训段，供主界面/训练界面与休息提示联动消歧。"""
+    clean_sh = strip_markup_to_clean_text(shop_badge) if shop_badge else ""
+    if not clean_sh:
+        return None
+    for part in (p.strip() for p in clean_sh.split("·") if p.strip()):
+        if any(k in part for k in ("低体买", "低体赌", "保望月", "保训后", "保克拉")):
+            return {
+                "text": part,
+                "is_gamble": ("低体赌" in part) or ("怪味" in part),
+            }
+    return None
+
+
 def _build_badges_empty(ctx: dict) -> tuple[list[dict], str]:
     return [], ""
 
@@ -1800,16 +1824,32 @@ def _build_badges_ycjm01(ctx: dict) -> tuple[list[dict], str]:
     tr_top_ry = float(tr_btn.get("top_edge_ry", 0.790))
     rs_top_ry = float(rs_btn.get("top_edge_ry", 0.614))
 
+    extract_shop_fn = ctx["extract_weekday_shop_badge_fn"]
+    shop_badge = extract_shop_fn(state, scored) if (show_shop and extract_shop_fn) else ""
+    pot_rescue_01 = _extract_weekday_potion_rescue_info(shop_badge) if shop_badge else None
+
     if show_train and scored:
         best = scored[0]
         if best.get("idx", 0) == 0:
+            if wd_out_best:
+                rest_left_01 = f"EV {best['score']:.0f}"
+                rest_right_01 = "休息回体·野上外出更优"
+                rest_style_01 = "warn"
+            elif pot_rescue_01 is not None:
+                rest_left_01 = f"EV {best['score']:.0f}"
+                rest_right_01 = "先赌药救训·未中再休" if pot_rescue_01["is_gamble"] else "先买药救训·不买再休"
+                rest_style_01 = "warn"
+            else:
+                rest_left_01 = f"★ EV {best['score']:.0f}"
+                rest_right_01 = "休息回体"
+                rest_style_01 = "best"
             specs.append({
-                "left": f"EV {best['score']:.0f}" if wd_out_best else f"★ EV {best['score']:.0f}",
-                "right": "休息回体·野上外出更优" if wd_out_best else "休息回体",
+                "left": rest_left_01,
+                "right": rest_right_01,
                 "rx": rs_btn["rx"] - 0.015,
                 "ry": rs_top_ry,
                 "anchor": "bottom_center",
-                "style": "warn" if wd_out_best else "best",
+                "style": rest_style_01,
                 "tail": True,
             })
             if show_sec and len(scored) > 1:
@@ -1876,8 +1916,6 @@ def _build_badges_ycjm01(ctx: dict) -> tuple[list[dict], str]:
                     "font_scale": 0.92,
                 })
 
-    extract_shop_fn = ctx["extract_weekday_shop_badge_fn"]
-    shop_badge = extract_shop_fn(state, scored) if (show_shop and extract_shop_fn) else ""
     if show_shop:
         specs.extend(
             _build_stacked_shop_specs(
@@ -2063,6 +2101,10 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
     ref_top_ev = scored[0]["score"] if scored else (train_only[0]["score"] if train_only else 0.0)
     if show_train:
         max_n = 3 if show_sec else 1
+    extract_shop_fn = ctx["extract_weekday_shop_badge_fn"]
+    shop_badge = extract_shop_fn(state, scored) if (show_shop and extract_shop_fn) else ""
+    pot_rescue_02 = _extract_weekday_potion_rescue_info(shop_badge) if shop_badge else None
+    if show_train and scored:
         for rank_i, item in enumerate(train_only[:max_n]):
             b_coord = btns.get(str(item["idx"]))
             if not b_coord:
@@ -2082,7 +2124,12 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
             else:
                 diff = max(0.0, ref_top_ev - item["score"])
                 if rank_i == 0 and (rest_top or wd_out_best_02):
-                    warn_s_02 = "退回野上外出更优" if wd_out_best_02 else "退回休息更赚"
+                    if wd_out_best_02:
+                        warn_s_02 = "退回野上外出更优"
+                    elif pot_rescue_02 is not None:
+                        warn_s_02 = "先赌药救训" if pot_rescue_02["is_gamble"] else "先买药救训"
+                    else:
+                        warn_s_02 = "退回休息更赚"
                     specs.append({
                         "left": f"EV {item['score']:.0f}",
                         "right": format_train_subject_markup(
@@ -2110,8 +2157,6 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
                         "anchor": "right",
                         "style": "second",
                     })
-    extract_shop_fn = ctx["extract_weekday_shop_badge_fn"]
-    shop_badge = extract_shop_fn(state, scored) if (show_shop and extract_shop_fn) else ""
     if show_shop:
         specs.extend(
             _build_stacked_shop_specs(
@@ -2127,18 +2172,36 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
         if shop_badge:
             trough_line = f"商店｜<span foreground='#E03A12'>{html.escape(strip_markup_to_clean_text(shop_badge))}</span>"
     elif rest_top and scored:
-        has_any_fail = any(int((x.get("cmd") or {}).get("fail_rate", 0) or 0) > 0 for x in train_only)
-        has_sat_risk = any("周六加训低体风险" in str(x.get("reasons") or "") for x in train_only)
-        if not has_any_fail and has_sat_risk:
-            rest_prefix = "保周六加训"
-        elif not has_any_fail:
-            rest_prefix = "蓄力更赚"
+        if pot_rescue_02 is not None:
+            p_raw_02 = pot_rescue_02["text"]
+            for _pfx in ("低体赌", "低体买"):
+                if p_raw_02.startswith(_pfx):
+                    p_raw_02 = p_raw_02[len(_pfx):]
+                    break
+            p_lbl_02 = html.escape(p_raw_02)
+            if pot_rescue_02["is_gamble"]:
+                trough_line = (
+                    f"{int(state.get('round', 1)):02d}训｜"
+                    f"<span foreground='#D97706'>可先赌药救训（{p_lbl_02}），未中再休息 (EV {scored[0]['score']:.0f})</span>"
+                )
+            else:
+                trough_line = (
+                    f"{int(state.get('round', 1)):02d}训｜"
+                    f"<span foreground='#D97706'>可先买药救训（{p_lbl_02}），不买再休息 (EV {scored[0]['score']:.0f})</span>"
+                )
         else:
-            rest_prefix = "低体高危"
-        trough_line = (
-            f"{int(state.get('round', 1)):02d}训｜"
-            f"<span foreground='#F03E5A'>{rest_prefix}：建议退回点休息 (EV {scored[0]['score']:.0f})</span>"
-        )
+            has_any_fail = any(int((x.get("cmd") or {}).get("fail_rate", 0) or 0) > 0 for x in train_only)
+            has_sat_risk = any("周六加训低体风险" in str(x.get("reasons") or "") for x in train_only)
+            if not has_any_fail and has_sat_risk:
+                rest_prefix = "保周六加训"
+            elif not has_any_fail:
+                rest_prefix = "蓄力更赚"
+            else:
+                rest_prefix = "低体高危"
+            trough_line = (
+                f"{int(state.get('round', 1)):02d}训｜"
+                f"<span foreground='#F03E5A'>{rest_prefix}：建议退回点休息 (EV {scored[0]['score']:.0f})</span>"
+            )
     else:
         trough_line = build_weekday_trough_line(
             state,
@@ -2149,6 +2212,83 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
             check_lineup_and_equip_synergy_fn=ctx["check_lineup_and_equip_synergy_fn"],
         )
     return specs, trough_line
+
+
+_HORIZONTAL_THREE_OPTION_STORY_IDS = frozenset({"400105", "5200094"})
+_VERTICAL_TWO_OPTION_STORY_IDS = frozenset({"15032"})
+
+
+def resolve_story_option_layout(ev_id: Any, ev_name: str, n_opts: int) -> str:
+    """判定剧情选项按钮的屏幕排布方向（竖排长条 vs 底部横排），与实机校准坐标一致。"""
+    eid_s = str(ev_id or "").strip()
+    eid_num = int(eid_s) if eid_s.isdigit() else 0
+    if int(n_opts or 0) >= 3:
+        if eid_s in _HORIZONTAL_THREE_OPTION_STORY_IDS:
+            return "three_options"
+        return "vertical_three_options"
+    if (
+        eid_s in _VERTICAL_TWO_OPTION_STORY_IDS
+        or (910000 <= eid_num <= 919999)
+        or (9100000 <= eid_num <= 9199999)
+    ):
+        return "vertical_two_options"
+    return "two_options"
+
+
+def _format_story_trough_title(ev_name: str) -> str:
+    """精简剧情顶栏标题：保留关键熟度数字，避免 '薪火之灯-70熟练度' 被硬切为 '薪火之灯-7'。"""
+    clean = strip_markup_to_clean_text(ev_name or "事件")
+    clean = re.sub(r"-?(\d+)熟练度", r"\1熟", clean)
+    clean = clean.replace("器材加成", "口哨")
+    if len(clean) <= 10:
+        return clean
+    return clean[:10]
+
+
+def _format_story_badge_effect(raw_effects: str, max_len: int = 22) -> str:
+    """
+    将剧情选项效果压成完整易读的短标签，彻底杜绝 '[:16]' 硬劈断括号/词组。
+    """
+    txt = strip_markup_to_clean_text(raw_effects or "")
+    for ic in ("🎲", "💪", "📈", "🌟", "⚠️", "⚠", "🏮", "🔥", "✨"):
+        txt = txt.replace(ic, "")
+    txt = re.sub(r"\s+", " ", txt).strip()
+    if not txt:
+        return ""
+
+    # 1) 精力回体/耗体精简：避免 '(实回+0,溢出40!)' 被截成无右括号半截串
+    txt = re.sub(r"精力\+(\d+)\(实回\+0,溢出\d+!?\)", r"精力+\1(满体溢出)", txt)
+    txt = re.sub(r"精力\+(\d+)\(实回\+(\d+),溢出\d+!?\)", r"精力+\1(实回+\2)", txt)
+    txt = re.sub(r"精力([+-]\d+)\(➔\d+\)", r"精力\1", txt)
+
+    # 2) 随机属性上限精简
+    txt = txt.replace("随机1项上限+", "随机上限+")
+    txt = txt.replace("(当前上限均充裕)", "(上限充裕)")
+    m_tight = re.search(r"\(缺上限(\d+)/6:([^)]+)\)", txt)
+    if m_tight:
+        n_tight = int(m_tight.group(1))
+        names_s = m_tight.group(2)
+        repl = f"(缺{names_s})" if n_tight <= 2 else f"(缺{n_tight}项上限)"
+        txt = txt[: m_tight.start()] + repl + txt[m_tight.end() :]
+
+    # 3) 金币底仓与概率失败精简
+    txt = txt.replace("(保120金笔记底仓)", "(保底仓)").replace("(补120金笔记底仓)", "(补底仓)")
+    txt = re.sub(r"，(\d+%)失败精力(-\d+)", r" / \1\2体", txt)
+    txt = txt.replace("，", " ")
+
+    if len(txt) <= max_len:
+        return txt
+
+    # 超长时优先剥离末尾括号补充说明，绝不留半个 '('
+    stripped_paren = re.sub(r"\([^)]*\)$", "", txt).strip()
+    if stripped_paren and len(stripped_paren) <= max_len:
+        return stripped_paren
+    cut = stripped_paren or txt
+    if len(cut) > max_len:
+        cut = cut[:max_len].rstrip(" (/，·")
+        if cut.count("(") > cut.count(")"):
+            cut = cut.rsplit("(", 1)[0].rstrip(" /，·")
+    return cut
 
 
 def _build_badges_story_choice(ctx: dict) -> tuple[list[dict], str]:
@@ -2162,8 +2302,17 @@ def _build_badges_story_choice(ctx: dict) -> tuple[list[dict], str]:
     specs: list[dict] = []
     s_opts = adv.get("scored_options") or []
     st_a = anc.get("story_screen", {})
-    n_opts = max(len(s_opts), len(adv.get("opt_lines") or []))
-    opt_map = st_a.get("three_options", {}) if n_opts >= 3 else st_a.get("two_options", {})
+    max_b_idx = max(
+        (int(o.get("b_idx")) for o in s_opts if str(o.get("b_idx", "")).isdigit()),
+        default=0,
+    )
+    n_opts = max(len(s_opts), len(adv.get("opt_lines") or []), max_b_idx)
+    layout_key = resolve_story_option_layout(adv.get("ev_id"), adv.get("ev_name", ""), n_opts)
+    is_vertical = layout_key.startswith("vertical_")
+    opt_map = (
+        st_a.get(layout_key)
+        or (st_a.get("three_options", {}) if n_opts >= 3 else st_a.get("two_options", {}))
+    )
     if s_opts:
         top_ev = s_opts[0]["ev"]
         top_must_skill = bool(s_opts[0].get("must_pick_skill"))
@@ -2172,14 +2321,19 @@ def _build_badges_story_choice(ctx: dict) -> tuple[list[dict], str]:
             oc = opt_map.get(b_key) or opt_map.get(str(rank_i + 1))
             if not oc:
                 continue
-            eff_short = strip_markup_to_clean_text(item.get("effects") or "")[:16]
+            eff_short = _format_story_badge_effect(item.get("effects") or "")
+            if is_vertical:
+                top_edge = float(oc.get("top_edge_ry", float(oc["ry"]) - 0.034))
+                badge_ry = top_edge - 0.004
+            else:
+                badge_ry = float(oc["ry"]) - 0.045
             if rank_i == 0:
                 left_txt = "★ 必选技能" if item.get("must_pick_skill") else f"★ EV {item['ev']:.0f}"
                 specs.append({
                     "left": left_txt,
                     "right": eff_short or "推荐选项",
                     "rx": oc["rx"],
-                    "ry": oc["ry"] - 0.045,
+                    "ry": badge_ry,
                     "anchor": "bottom_center",
                     "style": "best",
                     "tail": True,
@@ -2190,13 +2344,13 @@ def _build_badges_story_choice(ctx: dict) -> tuple[list[dict], str]:
                     "left": f"EV {item['ev']:.0f}",
                     "right": eff_short or "备选选项",
                     "rx": oc["rx"],
-                    "ry": oc["ry"] - 0.045,
+                    "ry": badge_ry,
                     "anchor": "bottom_center",
                     "style": "muted" if top_must_skill else ("second" if diff < 35.0 else "muted"),
                     "tail": True,
                     "font_scale": 0.92,
                 })
-    ev_t = strip_markup_to_clean_text(adv.get("ev_name", "事件"))[:6]
+    ev_t = _format_story_trough_title(adv.get("ev_name", "事件"))
     rec_1 = strip_markup_to_clean_text(
         (adv.get("recommendation") or "").splitlines()[0] if adv.get("recommendation") else ""
     )
@@ -3009,7 +3163,7 @@ def _build_badges_skill_choice(ctx: dict) -> tuple[list[dict], str]:
 
 
 def _is_blizzard_deferred_free_gift_for_hud(it: dict, state: dict, catalog: Optional[dict] = None) -> bool:
-    """判定雪原 0 金买满赠礼（31222/31223）是否处于平日非刷店前夜且餐车未满的「留周末吃建筑加成」窗口。"""
+    """判定雪原 0 金买满赠礼（31222 买5赠礼 / 31223 神秘补给箱）是否处于平日非刷店前夜且餐车未满的「留周末吃建筑加成」窗口。"""
     cb = get_registered_hud_callback("is_blizzard_deferred_free_gift_fn")
     if callable(cb):
         try:

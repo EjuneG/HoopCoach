@@ -20,17 +20,18 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
-import threading
 import unittest
 from unittest.mock import patch
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC_DIR = os.path.join(ROOT_DIR, "src")
-if SRC_DIR not in sys.path:
-    sys.path.insert(0, SRC_DIR)
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+for _p in (SRC_DIR, TESTS_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import dashboard_server as ds  # noqa: E402
+from helpers import isolated_dashboard_server  # noqa: E402
 import note_visual_scanner as nvs  # noqa: E402
 
 
@@ -63,45 +64,16 @@ class TestVisualScannerCardCleaning(unittest.TestCase):
 
 class TestDashboardServerSecurityAndRobustness(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        tmp = self._tmp.name
-        self._orig_attrs = {
-            "DATA_DIR": ds.DATA_DIR,
-            "RUNS_DIR": ds.RUNS_DIR,
-            "ARCHIVE_DIR": ds.ARCHIVE_DIR,
-            "DASHBOARD_DATA_DIR": ds.DASHBOARD_DATA_DIR,
-            "DETAILED_RUNS_FILE": ds.DETAILED_RUNS_FILE,
-            "NOTE_POOL_FILE": ds.NOTE_POOL_FILE,
-            "EQUIP_POOL_FILE": ds.EQUIP_POOL_FILE,
-            "DAILY_QUEUE_FILE": ds.DAILY_QUEUE_FILE,
-            "ACCOUNT_STATE_MD": ds.ACCOUNT_STATE_MD,
-        }
-        ds.DATA_DIR = os.path.join(tmp, "data")
-        ds.RUNS_DIR = os.path.join(tmp, "data", "runs")
-        ds.ARCHIVE_DIR = os.path.join(tmp, "data", "runs", "archive")
-        ds.DASHBOARD_DATA_DIR = os.path.join(tmp, "dash_data")
-        ds.DETAILED_RUNS_FILE = os.path.join(tmp, "data", "runs", "detailed_runs.json")
-        ds.NOTE_POOL_FILE = os.path.join(tmp, "data", "note_pool.json")
-        ds.EQUIP_POOL_FILE = os.path.join(tmp, "data", "equip_pool.json")
-        ds.DAILY_QUEUE_FILE = os.path.join(tmp, "data", "daily_queue.json")
-        ds.ACCOUNT_STATE_MD = os.path.join(tmp, "account_state.md")
-        os.makedirs(ds.ARCHIVE_DIR, exist_ok=True)
-        os.makedirs(ds.DASHBOARD_DATA_DIR, exist_ok=True)
-
-        self.engine = ds.DashboardEngine()
-        self.live_mon = ds.LiveMonitor(self.engine)
+        self._ctx = isolated_dashboard_server(prefix="hc_p0_sec_")
+        self._srv = self._ctx.__enter__()
+        self.engine = self._srv.engine
+        self.live_mon = self._srv.monitor
+        self.server = self._srv.server
+        self.port = self._srv.port
         self.handler_cls = ds.make_handler(self.engine, self.live_mon)
-        self.server = ds.ThreadingHTTPServer(("127.0.0.1", 0), self.handler_cls)
-        self.port = int(self.server.server_address[1])
-        self._thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self._thread.start()
 
     def tearDown(self) -> None:
-        self.server.shutdown()
-        self.server.server_close()
-        for k, v in self._orig_attrs.items():
-            setattr(ds, k, v)
-        self._tmp.cleanup()
+        self._ctx.__exit__(None, None, None)
 
     def _request(
         self,
@@ -340,10 +312,16 @@ class TestFrontendAndWorkerHardening(unittest.TestCase):
 
         src = "\n".join(all_src_parts)
         self.assertNotIn("startLivePoll", src)
-        self.assertIn("startLiveLoop()", src)
         self.assertIn("&#39;", src)
-        self.assertIn("_clearEquipLiveTimer()", src)
-        self.assertIn("_clearNoteLiveTimer()", src)
+        # 行为契约：轮询/跟拍定时器清理均使用原生 clearInterval，避免泄漏或悬空调用
+        with open(os.path.join(js_dir, "view_box.js"), "r", encoding="utf-8") as f:
+            view_box_src = f.read()
+        self.assertIn("clearInterval(state.equipLiveScan.timer)", view_box_src)
+        self.assertIn("clearInterval(state.noteLiveScan.timer)", view_box_src)
+        # 确认 main.js 中引用的实时循环函数已在 JS 模块中真实导出定义，不存在悬空引用
+        with open(os.path.join(js_dir, "view_live.js"), "r", encoding="utf-8") as f:
+            view_live_src = f.read()
+        self.assertRegex(view_live_src, r"export\s+(?:async\s+)?function\s+startLiveLoop\s*\(")
 
         if node_bin:
             # 抽取 esc() 在 Node 中真实测试单引号等 5 个字符转义

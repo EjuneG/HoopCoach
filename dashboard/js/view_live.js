@@ -94,15 +94,19 @@ export function renderOverviewLiveBanner(data) {
     return;
   }
   const e = data.edu;
-  const rd = e.exp_round ? `R${String(e.exp_round).padStart(2, "0")}/49` : "";
+  const maxRounds = Number(e.max_rounds || (e.chapter_cfg_id === 7 ? 43 : 49));
+  const isBlizz = Boolean(e.is_blizzard || e.chapter_cfg_id === 6 || e.chapter_cfg_id === 7);
+  const rd = e.exp_round ? `R${String(e.exp_round).padStart(2, "0")}/${maxRounds}` : "";
+  const tempTxt = isBlizz && e.temperature != null ? ` · ${Math.round(Number(e.temperature))}°C` : "";
   banner.classList.remove("hidden");
   banner.innerHTML = `
     <span class="live-pulse-dot running" aria-hidden="true"></span>
     <span class="ov-live-main">
       <strong>育成进行中</strong>
       <span>${esc(e.main_name || "主力")} ${e.main_pos ? `(${esc(e.main_pos)})` : ""}</span>
+      ${isBlizz ? `<span class="badge badge-ice">❄️ ${esc(e.scenario_label || (e.chapter_cfg_id === 7 ? "雪原普通" : "雪原大师"))}</span>` : ""}
       ${rd ? `<span class="badge badge-blue">${esc(rd)}</span>` : ""}
-      <span class="ov-live-kv">体 ${e.ps}/${e.ps_max} · 金 ${e.gold}${e.rank ? ` · 评 ${e.rank.toLocaleString()}` : ""}</span>
+      <span class="ov-live-kv">体 ${e.ps}/${e.ps_max} · 金 ${e.gold}${tempTxt}${e.rank ? ` · 评 ${e.rank.toLocaleString()}` : ""}</span>
     </span>
     <span class="ov-live-cta">展开实时监测 →</span>
   `;
@@ -215,6 +219,35 @@ function renderStrategyWarningHtml(edu) {
   `;
 }
 
+function getLiveTempInfo(temp, explicitTier = "") {
+  const raw = String(explicitTier || "").trim();
+  const low = raw.toLowerCase();
+  const n = (temp !== null && temp !== undefined && temp !== "" && !Number.isNaN(Number(temp)))
+    ? Number(temp)
+    : null;
+  const txt = n !== null ? `${Math.round(n)}°C` : "—";
+  if (low === "extreme_cold" || raw.includes("极") || (n !== null && n <= -31)) {
+    return { txt, label: "极寒", color: "var(--red)" };
+  }
+  if (low === "severe_cold" || raw.includes("严") || raw.includes("冰") || (n !== null && n <= -21)) {
+    return { txt, label: "严寒", color: "var(--ice-deep)" };
+  }
+  if (n !== null && n > -10) {
+    return { txt, label: "安全", color: "var(--green)" };
+  }
+  if (low === "cold" || low === "frost" || raw.includes("寒") || raw.includes("霜") || (n !== null && n <= -10)) {
+    return { txt, label: "寒冷", color: "var(--text)" };
+  }
+  return { txt, label: raw || "", color: "var(--text)" };
+}
+
+function liveLampIconSvg() {
+  return `<svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true">
+    <path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="M7 3.5h6M8 3.5v2h4v-2M6.2 6.5h7.6l1 7.3a2 2 0 0 1-2 2.2H7.2a2 2 0 0 1-2-2.2l1-7.3zM7.5 16v1.5h5V16"/>
+    <path fill="currentColor" d="M10 8.6c1.1 1.1 1.7 2 1.7 2.9a1.7 1.7 0 1 1-3.4 0c0-.9.6-1.8 1.7-2.9z"/>
+  </svg>`;
+}
+
 export function renderLive(data) {
   const dot = $("live-status-dot");
   const isRun = data.status === "running_edu";
@@ -314,6 +347,9 @@ export function renderLive(data) {
 
   const psPct = e.ps_max > 0 ? Math.min(100, Math.round((e.ps / e.ps_max) * 100)) : 0;
   const psCls = e.ps <= 35 ? "low" : e.ps <= 65 ? "warn" : "";
+  const isBlizz = Boolean(e.is_blizzard || e.chapter_cfg_id === 6 || e.chapter_cfg_id === 7);
+  const maxRounds = Number(e.max_rounds || (e.chapter_cfg_id === 7 ? 43 : 49));
+  const scenarioLabel = e.scenario_label || (e.chapter_cfg_id === 7 ? "雪原普通" : isBlizz ? "雪原大师" : "东部大赛");
 
   const statsHtml = (e.stats || []).map((st) => `
     <div class="stat-row">
@@ -325,15 +361,39 @@ export function renderLive(data) {
     </div>
   `).join("");
 
-  const equipsHtml = (e.equips || []).length ? `
+  const rawEquips = Array.isArray(e.equips) ? e.equips : [];
+  const normalEquips = rawEquips.filter((eq) => Number(eq.cfg_id) !== 11010);
+  const lampEq = rawEquips.find((eq) => Number(eq.cfg_id) === 11010) || null;
+  const showLampChip = Boolean(lampEq || (isBlizz && e.has_lamp));
+  const lampChipHtml = showLampChip ? (() => {
+    const tram = Number((lampEq && lampEq.trammel != null) ? lampEq.trammel : (e.lamp_trammel || 0));
+    const isMax = tram >= 100;
+    const brk = Number((lampEq && lampEq.break_level != null) ? lampEq.break_level : (e.lamp_break_level || 0));
+    const awk = Number((lampEq && lampEq.awake_level != null) ? lampEq.awake_level : (e.lamp_awake_level || 0));
+    const starTxt = awk > 0 ? ` ${awk}★` : (brk > 0 ? ` ${brk}破` : "");
+    const tip = `功能器材 · 薪火之灯${starTxt}${brk > 0 ? ` (${brk}破)` : ""} · 熟度 ${tram}/100`;
+    const icoHtml = lampEq && lampEq.icon
+      ? equipIcoHtml(lampEq.icon, "薪火之灯")
+      : `<span class="equip-func-ico" aria-hidden="true">${liveLampIconSvg()}</span>`;
+    return `
+      <div class="equip-chip equip-chip-func${isMax ? "" : " is-unmaxed"}" title="${esc(tip)}">
+        ${icoHtml}
+        <span>薪火之灯${starTxt ? `<span style="font-size:11px;opacity:.85">${esc(starTxt)}</span>` : ""}</span>
+        <span class="badge ${isMax ? "badge-ice" : "badge-muted"}">${isMax ? "满熟" : `${tram}/100`}</span>
+      </div>
+    `;
+  })() : "";
+
+  const equipsHtml = (normalEquips.length || showLampChip) ? `
     <div class="equip-chip-row">
-      ${e.equips.map((eq) => `
+      ${normalEquips.map((eq) => `
         <div class="equip-chip">
           ${equipIcoHtml(eq.icon, eq.name)}
           <span>${esc(eq.name)}</span>
           <span class="badge ${eq.is_max ? "badge-green" : eq.trammel >= 70 ? "badge-gold" : ""}">${eq.trammel}/100</span>
         </div>
       `).join("")}
+      ${lampChipHtml}
     </div>
   ` : '<div class="panel-sub">暂未读取到本局器材熟度</div>';
 
@@ -356,6 +416,65 @@ export function renderLive(data) {
     </div>
   ` : "";
 
+  const scenarioBadgesHtml = isBlizz
+    ? [
+        `<span class="badge badge-ice">❄️ ${esc(scenarioLabel)}</span>`,
+        e.is_onsen_scene ? '<span class="badge badge-gold">♨️ 温泉合宿</span>' : "",
+        e.witch_burst
+          ? `<span class="badge badge-gold">🏮 雪灯祭${e.witch_burst_left_rounds > 0 ? ` 剩${e.witch_burst_left_rounds}回` : ""}</span>`
+          : "",
+      ].filter(Boolean).join(" ")
+    : "";
+
+  const byMat = (e.building_levels_by_mat && typeof e.building_levels_by_mat === "object")
+    ? e.building_levels_by_mat
+    : {};
+  const bCourt = Number(byMat["23"] ?? byMat[23] ?? 0);
+  const bDiner = Number(byMat["22"] ?? byMat[22] ?? 0);
+  const bCamp = Number(byMat["21"] ?? byMat[21] ?? 0);
+  const bTotal = Number(e.building_total_level != null ? e.building_total_level : (bCourt + bDiner + bCamp));
+  const tempInfo = getLiveTempInfo(e.temperature, e.temperature_tier);
+
+  const metricStripHtml = isBlizz
+    ? `
+      <div class="metric-strip">
+        <div class="metric-box">
+          <div class="metric-box-label">金币</div>
+          <div class="metric-box-val num" style="color:var(--gold-text)">${e.gold}</div>
+        </div>
+        <div class="metric-box">
+          <div class="metric-box-label">当前气温${tempInfo.label ? ` · ${esc(tempInfo.label)}` : ""}</div>
+          <div class="metric-box-val num" style="color:${tempInfo.color}">${esc(tempInfo.txt)}</div>
+        </div>
+        <div class="metric-box">
+          <div class="metric-box-label">营地总级</div>
+          <div class="metric-box-val num">Lv.${bTotal}</div>
+          <div style="font-size:11px;color:var(--text-dim);margin-top:2px">球${bCourt}·餐${bDiner}·营${bCamp}</div>
+        </div>
+        <div class="metric-box"${e.witch_burst ? ' style="background:var(--gold-soft);border-color:var(--gold-border)"' : ""}>
+          <div class="metric-box-label">${e.witch_burst ? "🏮 雪灯祭中" : "剩余回合"}</div>
+          <div class="metric-box-val num"${e.witch_burst ? ' style="color:var(--gold-text)"' : ""}>${e.left_round}</div>
+          ${e.witch_burst && e.witch_burst_left_rounds > 0 ? `<div style="font-size:11px;color:var(--gold-text);margin-top:2px">灯祭剩 ${e.witch_burst_left_rounds} 回</div>` : ""}
+        </div>
+      </div>
+    `
+    : `
+      <div class="metric-strip">
+        <div class="metric-box">
+          <div class="metric-box-label">金币</div>
+          <div class="metric-box-val num" style="color:var(--gold-text)">${e.gold}</div>
+        </div>
+        <div class="metric-box">
+          <div class="metric-box-label">经理能量 / 爆发</div>
+          <div class="metric-box-val num">${e.mgr_energy}% · ${e.mgr_explosive}次</div>
+        </div>
+        <div class="metric-box">
+          <div class="metric-box-label">剩余回合</div>
+          <div class="metric-box-val num">${e.left_round}</div>
+        </div>
+      </div>
+    `;
+
   host.innerHTML = `
     <div class="live-drawer-stack">
       ${renderStrategyWarningHtml(e)}
@@ -364,8 +483,8 @@ export function renderLive(data) {
           <div class="run-hero-left">
             ${avatarHtml(e.main_head, e.main_name, "avatar-lg")}
             <div>
-              <div style="font-size:17px;font-weight:800">${esc(e.main_name)} <span class="badge badge-blue">${esc(e.main_pos || "?")}</span></div>
-              <div class="panel-sub">第 ${e.week_no || "—"} 周 · ${esc(e.day_label)} · 回合 ${e.exp_round}/49 ${e.is_beach ? "· ★ 海滩集训" : ""}</div>
+              <div style="font-size:17px;font-weight:800;display:flex;align-items:center;gap:6px;flex-wrap:wrap">${esc(e.main_name)} <span class="badge badge-blue">${esc(e.main_pos || "?")}</span> ${scenarioBadgesHtml}</div>
+              <div class="panel-sub">第 ${e.week_no || "—"} 周 · ${esc(e.day_label)} · 回合 ${e.exp_round}/${maxRounds}${!isBlizz && e.is_beach ? " · ★ 海滩集训" : ""}</div>
             </div>
           </div>
           <div style="text-align:right">
@@ -382,20 +501,7 @@ export function renderLive(data) {
           <div class="stamina-bar"><div class="stamina-fill ${psCls}" style="width:${psPct}%"></div></div>
         </div>
 
-        <div class="metric-strip">
-          <div class="metric-box">
-            <div class="metric-box-label">金币</div>
-            <div class="metric-box-val num" style="color:var(--gold-text)">${e.gold}</div>
-          </div>
-          <div class="metric-box">
-            <div class="metric-box-label">经理能量 / 爆发</div>
-            <div class="metric-box-val num">${e.mgr_energy}% · ${e.mgr_explosive}次</div>
-          </div>
-          <div class="metric-box">
-            <div class="metric-box-label">剩余回合</div>
-            <div class="metric-box-val num">${e.left_round}</div>
-          </div>
-        </div>
+        ${metricStripHtml}
 
         <div style="margin-top:14px">
           <h3 class="sub-title" style="margin-bottom:8px">实时六维与设施等级</h3>

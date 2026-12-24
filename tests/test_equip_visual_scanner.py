@@ -13,6 +13,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from PIL import Image, ImageDraw
 
@@ -25,27 +26,20 @@ import equip_visual_scanner as evs
 import equipment_advisor as eq_adv
 import log_mirror
 import screen_capture
+from _visual_test_helpers import draw_baked_digits
 
 
 def _find_icon_path(cfg_id: int) -> str:
+    if not os.path.isdir(evs.ICONS_DIR):
+        raise unittest.SkipTest(f"缺少器材图标目录 {evs.ICONS_DIR}")
     matches = glob.glob(os.path.join(evs.ICONS_DIR, f"{cfg_id}_*.png"))
-    assert matches, f"缺少官方图标 {cfg_id}"
+    if not matches:
+        raise AssertionError(f"缺少官方图标 {cfg_id}")
     return matches[0]
 
 
 def _draw_baked_digit(img: Image.Image, digit: str, x0: int, y0: int, w: int = 24, h: int = 34) -> None:
-    rows = evs._DIGIT_BITMAPS_12X16[digit]
-    bmp = Image.new("L", (12, 16), 0)
-    for ry, row in enumerate(rows):
-        for rx, ch in enumerate(row):
-            if ch == "#":
-                bmp.putpixel((rx, ry), 255)
-    resized = bmp.resize((w, h), Image.Resampling.NEAREST)
-    px = img.load()
-    for dy in range(h):
-        for dx in range(w):
-            if resized.getpixel((dx, dy)) > 128:
-                px[x0 + dx, y0 + dy] = (32, 42, 60)
+    draw_baked_digits(img, digit, x0, y0, dw=w, dh=h, gap=0, color=(32, 42, 60))
 
 
 def _build_synthetic_equip_frame(
@@ -371,6 +365,56 @@ class TestEquipVisualScanner(unittest.TestCase):
         self.assertTrue(r2["valid"])
         self.assertTrue(sess.reached_sr_boundary)
         self.assertTrue(sess.is_authoritative_sweep)
+
+    def test_equip_watermark_and_unverified_level_does_not_lock_true_level(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pool_file = os.path.join(tmp, "equip_pool.json")
+            ov_file = os.path.join(tmp, "equip_overrides.json")
+            docs_dir = os.path.join(tmp, "Documents")
+            log_dir = os.path.join(docs_dir, "Logs")
+            os.makedirs(log_dir, exist_ok=True)
+
+            old_ts = time.time() - 3600.0
+            ts_prefix = time.strftime("[%m-%d %H:%M:%S]", time.localtime(old_ts))
+            log_path = os.path.join(log_dir, time.strftime("%m_%d___%H_%M_%S___log.txt", time.localtime(old_ts)))
+            with open(log_path, "w", encoding="utf-8") as f:
+                f.write(
+                    f"{ts_prefix} supactor_card_ids = {{ [1] = 10001, [2] = 10002 }}\n"
+                    f"{ts_prefix} supactor_borrow_info = {{ abbr_info = {{ avatar = {{}} }}, supactor_data = {{}} }}\n"
+                    f"{ts_prefix} supactor_dict = {{\n"
+                    f"  [10001] = {{ awake_level = 0, break_level = 1, card_id = 10001, cfg_id = 11002, level = 30, used_status = 0 }},\n"
+                    f"  [10002] = {{ awake_level = 0, break_level = 0, card_id = 10002, cfg_id = 15002, level = 20, used_status = 0 }}\n"
+                    f"}}\n"
+                )
+            os.utime(log_path, (old_ts, old_ts))
+
+            orig_pool, orig_ov = eq_adv.EQUIP_POOL_FILE, eq_adv.EQUIP_OVERRIDES_FILE
+            try:
+                eq_adv.EQUIP_POOL_FILE = pool_file
+                eq_adv.EQUIP_OVERRIDES_FILE = ov_file
+                eq_adv._CACHED_DATA = None
+                eq_adv._CACHED_MTIMES = None
+
+                # 1. 视觉完整核销只看到 11002（且未读出等级 level_detected=False），没看到 15002
+                r_vis = eq_adv.merge_visual_equip_scan(
+                    [{"cfg_id": 11002, "level": 50, "level_detected": False, "awake_level": 0, "break_level": 0}],
+                    authoritative_sweep=True,
+                    pool_file=pool_file,
+                )
+                self.assertTrue(r_vis["ok"])
+                self.assertTrue(r_vis["authoritative_sweep"])
+
+                # 2. 日志重扫：15002 早于水印绝不复活；11002 因 level_verified=False，日志真实 Lv.30 正确覆盖假 Lv.50！
+                ep = eq_adv.sync_equip_pool(docs_dir=docs_dir, log_dir=log_dir, force_rescan=True)
+                self.assertIn("11002", ep["owned_cards"])
+                self.assertNotIn("15002", ep["owned_cards"])
+                self.assertEqual(ep["owned_cards"]["11002"]["level"], 30)
+                self.assertEqual(ep["owned_cards"]["11002"]["card_id"], 10001)
+            finally:
+                eq_adv.EQUIP_POOL_FILE = orig_pool
+                eq_adv.EQUIP_OVERRIDES_FILE = orig_ov
+                eq_adv._CACHED_DATA = None
+                eq_adv._CACHED_MTIMES = None
 
 
 if __name__ == "__main__":

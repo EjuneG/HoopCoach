@@ -830,11 +830,68 @@ class TestEndToEndHTTPClient(unittest.TestCase):
             self.assertEqual(net_res["error_type"], "network")
 
 
+class TestCloudSyncNotePoolAuthoritativeSweep(unittest.TestCase):
+    def test_cloud_sync_note_pool_authoritative_sweep_prunes_stale_remote(self):
+        local_bundle = {
+            "schema_version": 1,
+            "updated_at": 2000.0,
+            "note_pool": {
+                "owned_actors": [1030],
+                "own_notes": {
+                    "700001": {"note_id": 700001, "actor_id": 1030, "score": 640, "rank": 7, "visual_seen_at": 2000.0},
+                },
+                "borrowed_notes": {
+                    "800001": {"note_id": 800001, "actor_id": 1007, "score": 660, "rank": 7, "friend": "留存好友", "borrow_sources": ["friend"], "visual_seen_at": 2000.0},
+                },
+                "bucket_sweeps": {
+                    "own": {"mtime": 2000.0, "date": "2026-12-01", "count": 1},
+                    "friend": {"mtime": 2000.0, "date": "2026-12-01", "count": 1},
+                },
+                "last_authoritative_sweep_mtime": 2000.0,
+            },
+        }
+        remote_bundle = {
+            "schema_version": 1,
+            "updated_at": 1500.0,
+            "note_pool": {
+                "owned_actors": [1030, 1015, 1046],
+                "own_notes": {
+                    "700001": {"note_id": 700001, "actor_id": 1030, "score": 640, "rank": 7, "log_seen_at": 1200.0},
+                    # 远端残留旧卡（早于 local 2000.0 水印）-> 必须淘汰！
+                    "700002": {"note_id": 700002, "actor_id": 1015, "score": 310, "rank": 5, "log_seen_at": 1200.0},
+                    # 远端晚于水印的新卡（2100.0 > 2000.0）-> 必须保留！
+                    "700003": {"note_id": 700003, "actor_id": 1046, "score": 720, "rank": 7, "log_seen_at": 2100.0},
+                },
+                "borrowed_notes": {
+                    "800002": {"note_id": 800002, "actor_id": 1002, "score": 610, "rank": 7, "friend": "已删好友", "borrow_sources": ["friend"], "log_seen_at": 1200.0},
+                },
+                "bucket_sweeps": {
+                    "own": {"mtime": 1000.0, "date": "2026-11-30", "count": 2},
+                    "friend": {"mtime": 1000.0, "date": "2026-11-30", "count": 2},
+                },
+                "last_authoritative_sweep_mtime": 1000.0,
+            },
+        }
+        merged = cs.merge_sync_bundle(local_bundle, remote_bundle)
+        m_np = merged["note_pool"]
+        self.assertIn("700001", m_np["own_notes"])
+        self.assertNotIn("700002", m_np["own_notes"])
+        self.assertIn("700003", m_np["own_notes"])
+        self.assertIn("700002", m_np.get("soft_archived_own") or {})
+        self.assertIn("800001", m_np["borrowed_notes"])
+        self.assertNotIn("800002", m_np["borrowed_notes"])
+        self.assertIn("800002", m_np.get("soft_archived_borrowed") or {})
+
+
 class TestCloudflareWorkerSyncESM(unittest.TestCase):
     def test_worker_sync_endpoints_with_real_node_esm(self):
         node_bin = shutil.which("node")
         if not node_bin:
             self.skipTest("系统未安装 node，跳过 packaging/worker/index.js 真实 ESM 执行测试")
+
+        worker_test_mjs = os.path.join(ROOT_DIR, "tests", "worker", "cloud_sync.test.mjs")
+        if not os.path.isfile(worker_test_mjs):
+            self.skipTest(f"缺少 Worker 云同步测试脚本 {worker_test_mjs}，跳过执行")
 
         # 用 Python 端真实加密一帧密文，验证跨语言 Worker 盲存后能原样解密
         keys = cs.derive_sync_keys("998877", "晴空-扣篮-7788", iterations=FAST_ITERS)
@@ -850,277 +907,9 @@ class TestCloudflareWorkerSyncESM(unittest.TestCase):
         if not os.path.isfile(worker_js_path):
             worker_js_path = os.path.join(ROOT_DIR, "worker", "index.js")
         self.assertTrue(os.path.isfile(worker_js_path), f"未找到 worker/index.js: {worker_js_path}")
-        js_script = r"""
-import assert from "node:assert/strict";
-import { pathToFileURL } from "node:url";
 
-const workerUrl = pathToFileURL(process.env.WORKER_JS_PATH).href;
-const mod = await import(workerUrl);
-const worker = mod.default;
-
-const slotId = process.env.TEST_SLOT_ID;
-const cipherV1 = process.env.TEST_CIPHER_V1;
-const cipherV2 = process.env.TEST_CIPHER_V2;
-
-function createMockD1() {
-  const table = new Map();
-  return {
-    table,
-    prepare(sql) {
-      const normalized = sql.replace(/\s+/g, " ").trim();
-      return {
-        bind(...args) {
-          return {
-            async first() {
-              if (normalized.startsWith("SELECT") && normalized.includes("FROM sync_slots")) {
-                const row = table.get(args[0]);
-                return row ? { ...row } : null;
-              }
-              return null;
-            },
-            async run() {
-              if (normalized.startsWith("INSERT INTO sync_slots")) {
-                const [sid, b64, sz, upd] = args;
-                if (table.has(sid)) {
-                  throw new Error("UNIQUE constraint failed: sync_slots.slot_id");
-                }
-                table.set(sid, { slot_id: sid, version: 1, payload_b64: b64, size_bytes: sz, updated_at: upd });
-                return { success: true, meta: { changes: 1 } };
-              }
-              if (normalized.startsWith("UPDATE sync_slots")) {
-                const [b64, sz, upd, sid, expectedVer] = args;
-                const cur = table.get(sid);
-                if (!cur || cur.version !== expectedVer) {
-                  return { success: true, meta: { changes: 0 } };
-                }
-                table.set(sid, { slot_id: sid, version: cur.version + 1, payload_b64: b64, size_bytes: sz, updated_at: upd });
-                return { success: true, meta: { changes: 1 } };
-              }
-              return { success: true, meta: { changes: 0 } };
-            },
-          };
-        },
-      };
-    },
-  };
-}
-
-const db = createMockD1();
-const env = { STATS_DB: db, GITHUB_REPO: "EjuneG/HoopCoach" };
-
-// 1. OPTIONS CORS 必须允许 PUT
-{
-  const resp = await worker.fetch(new Request("https://worker.test/api/sync", { method: "OPTIONS" }), env, {});
-  assert.equal(resp.status, 204);
-  assert.ok((resp.headers.get("Access-Control-Allow-Methods") || "").includes("PUT"));
-}
-
-// 2. GET /health 保持兼容
-{
-  const resp = await worker.fetch(new Request("https://worker.test/health", { method: "GET" }), env, {});
-  assert.equal(resp.status, 200);
-  const data = await resp.json();
-  assert.equal(data.ok, true);
-  assert.equal(data.sync_enabled, true);
-}
-
-// 3. 未绑定 STATS_DB 返回 503
-{
-  const rGet = await worker.fetch(
-    new Request(`https://worker.test/api/sync?slot=${slotId}`, {
-      method: "GET",
-      headers: { "CF-Connecting-IP": "10.0.0.1" },
-    }),
-    {},
-    {}
-  );
-  assert.equal(rGet.status, 503);
-  assert.equal((await rGet.json()).error, "sync_storage_unavailable");
-
-  const rPut = await worker.fetch(
-    new Request("https://worker.test/api/sync", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "10.0.0.1" },
-      body: JSON.stringify({ slot_id: slotId, base_version: 0, payload_b64: cipherV1 }),
-    }),
-    {},
-    {}
-  );
-  assert.equal(rPut.status, 503);
-  assert.equal((await rPut.json()).error, "sync_storage_unavailable");
-}
-
-// 4. 非法 slot_id 返回 400
-{
-  const resp = await worker.fetch(
-    new Request("https://worker.test/api/sync?slot=BAD_SLOT", {
-      method: "GET",
-      headers: { "CF-Connecting-IP": "10.0.0.2" },
-    }),
-    env,
-    {}
-  );
-  assert.equal(resp.status, 400);
-}
-
-// 5. 空槽 GET 返回 404
-{
-  const resp = await worker.fetch(
-    new Request(`https://worker.test/api/sync?slot=${slotId}`, {
-      method: "GET",
-      headers: { "CF-Connecting-IP": "10.0.0.2" },
-    }),
-    env,
-    {}
-  );
-  assert.equal(resp.status, 404);
-  const data = await resp.json();
-  assert.equal(data.ok, true);
-  assert.equal(data.exists, false);
-  assert.equal(data.version, 0);
-}
-
-// 6. PUT base_version=0 首次建槽 -> 200 version=1
-{
-  const resp = await worker.fetch(
-    new Request("https://worker.test/api/sync", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "10.0.0.2" },
-      body: JSON.stringify({ slot_id: slotId, base_version: 0, payload_b64: cipherV1 }),
-    }),
-    env,
-    {}
-  );
-  assert.equal(resp.status, 200);
-  const data = await resp.json();
-  assert.equal(data.ok, true);
-  assert.equal(data.version, 1);
-}
-
-// 7. 并发重复 PUT base_version=0 -> 409 返回最新 version=1 与 payload_b64
-{
-  const resp = await worker.fetch(
-    new Request("https://worker.test/api/sync", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "10.0.0.2" },
-      body: JSON.stringify({ slot_id: slotId, base_version: 0, payload_b64: cipherV2 }),
-    }),
-    env,
-    {}
-  );
-  assert.equal(resp.status, 409);
-  const data = await resp.json();
-  assert.equal(data.ok, false);
-  assert.equal(data.error, "version_conflict");
-  assert.equal(data.version, 1);
-  assert.equal(data.payload_b64, cipherV1);
-}
-
-// 8. 正确 base_version=1 更新 -> 200 version=2
-{
-  const resp = await worker.fetch(
-    new Request("https://worker.test/api/sync", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "10.0.0.2" },
-      body: JSON.stringify({ slot_id: slotId, base_version: 1, payload_b64: cipherV2 }),
-    }),
-    env,
-    {}
-  );
-  assert.equal(resp.status, 200);
-  const data = await resp.json();
-  assert.equal(data.ok, true);
-  assert.equal(data.version, 2);
-}
-
-// 9. 过时 base_version=1 再次更新 -> 409 version=2
-{
-  const resp = await worker.fetch(
-    new Request("https://worker.test/api/sync", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "10.0.0.2" },
-      body: JSON.stringify({ slot_id: slotId, base_version: 1, payload_b64: cipherV1 }),
-    }),
-    env,
-    {}
-  );
-  assert.equal(resp.status, 409);
-  const data = await resp.json();
-  assert.equal(data.version, 2);
-  assert.equal(data.payload_b64, cipherV2);
-}
-
-// 10. GET 取回 version=2 密文供 Python 校验解密
-let fetchedB64 = "";
-{
-  const resp = await worker.fetch(
-    new Request(`https://worker.test/api/sync?slot=${slotId}`, {
-      method: "GET",
-      headers: { "CF-Connecting-IP": "10.0.0.2" },
-    }),
-    env,
-    {}
-  );
-  assert.equal(resp.status, 200);
-  const data = await resp.json();
-  assert.equal(data.exists, true);
-  assert.equal(data.version, 2);
-  fetchedB64 = data.payload_b64;
-}
-
-// 11. 超过 128 KB 返回 413
-{
-  const oversized = "A".repeat(128 * 1024 + 8);
-  const resp = await worker.fetch(
-    new Request("https://worker.test/api/sync", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "10.0.0.3" },
-      body: JSON.stringify({ slot_id: slotId, base_version: 2, payload_b64: oversized }),
-    }),
-    env,
-    {}
-  );
-  assert.equal(resp.status, 413);
-}
-
-// 12. 独立 IP 限流（30 次内成功，第 31 次返回 429，另一 IP 不受影响）
-{
-  for (let i = 0; i < 30; i++) {
-    const r = await worker.fetch(
-      new Request(`https://worker.test/api/sync?slot=${slotId}`, {
-        method: "GET",
-        headers: { "CF-Connecting-IP": "10.0.0.99" },
-      }),
-      env,
-      {}
-    );
-    assert.equal(r.status, 200, `req #${i + 1} should succeed`);
-  }
-  const limited = await worker.fetch(
-    new Request(`https://worker.test/api/sync?slot=${slotId}`, {
-      method: "GET",
-      headers: { "CF-Connecting-IP": "10.0.0.99" },
-    }),
-    env,
-    {}
-  );
-  assert.equal(limited.status, 429);
-
-  const otherIp = await worker.fetch(
-    new Request(`https://worker.test/api/sync?slot=${slotId}`, {
-      method: "GET",
-      headers: { "CF-Connecting-IP": "10.0.0.100" },
-    }),
-    env,
-    {}
-  );
-  assert.equal(otherIp.status, 200);
-}
-
-console.log(JSON.stringify({ ok: true, fetched_b64: fetchedB64 }));
-"""
         proc = subprocess.run(
-            [node_bin, "--input-type=module", "-e", js_script],
+            [node_bin, worker_test_mjs],
             env={
                 **os.environ,
                 "WORKER_JS_PATH": worker_js_path,

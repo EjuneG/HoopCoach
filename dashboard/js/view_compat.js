@@ -1,5 +1,5 @@
 import { POS_ORDER, HARMONY_BONUS_DEFAULT, state, hooks } from "./state.js";
-import { $, esc, avatarHtml, noteTierName, noteTierBadgeHtml, noteTierTextColor, syncSlidingPill, triggerTempClass, hasSubstantialContent, setSoftLoading, swapContentSmoothly } from "./utils.js";
+import { $, esc, avatarHtml, isSnowNote, renderScenarioFactorBadge, stripLeadingFactorFromHighlights, noteTierName, noteTierBadgeHtml, noteTierTextColor, syncSlidingPill, triggerTempClass, hasSubstantialContent, setSoftLoading, swapContentSmoothly } from "./utils.js";
 
 let _prevSandboxSig = null;
 let _pickerCloseTimer = null;
@@ -678,11 +678,12 @@ export function renderCompatSandbox() {
               ${ch ? `<span class="badge">${esc(ch.pos)}</span>` : ""}
               ${noteTag}
               ${scoreTag}
+              ${isNote ? renderScenarioFactorBadge(n.sp_kind, n.sp_star, { compact: true }) : ""}
               ${posAptTag}
             </div>
             <div class="slot-char-sub">
               ${contrib.isSameAsCore ? '<span style="color:var(--red)">▲ 与主力同名，基础关系分为 0</span>' : `基础关系 +${contrib.rel}${contrib.bonus ? ` · 契合 +${contrib.bonus}` : ""}`}
-              ${isNote && n.highlights ? ` · ${esc(n.highlights)}` : ""}
+              ${isNote && n.highlights ? (() => { const cl = stripLeadingFactorFromHighlights(n.highlights, n.sp_kind); return cl ? ` · ${esc(cl)}` : ""; })() : ""}
             </div>
           </div>
         </div>
@@ -1335,9 +1336,10 @@ export function renderCompatReverse(opts = {}) {
             ${tn && tn.pos ? `<span class="badge">${esc(tn.pos)}</span>` : ""}
             ${d ? `<span class="badge ${d.is_virtual ? "badge-blue" : "badge-purple"}">${esc(d.source_tag)}</span>` : ""}
             ${tn && tn.score ? noteTierBadgeHtml(tn.rank, tn.score, "分") : ""}
+            ${tn && tn.sp_kind ? renderScenarioFactorBadge(tn.sp_kind, tn.sp_star, { compact: true }) : ""}
           </div>
           <div class="panel-sub" style="margin-top:3px">
-            ${tn ? `专属契合：${esc(tn.harmony_str || "无")} · ${esc(tn.highlights || "")}` : "点击头像或右侧按钮打开极速选人 / 选笔记浮层"}
+            ${tn ? `专属契合：${esc(tn.harmony_str || "无")}${(() => { const cl = stripLeadingFactorFromHighlights(tn.highlights, tn.sp_kind); return cl ? ` · ${esc(cl)}` : ""; })()}` : "点击头像或右侧按钮打开极速选人 / 选笔记浮层"}
           </div>
         </div>
       </div>
@@ -1919,16 +1921,18 @@ export function getPickerFilteredItems() {
   });
   list = list.filter((it) => {
     if (pk.pos !== "ALL" && it.note.pos !== pk.pos) return false;
+    if (pk.onlySnow && !isSnowNote(it.note)) return false;
     if (kw) {
-      const hay = `${charSearchHaystack(it.char)} ${it.note.actor_name} ${it.note.friend || ""} ${it.note.highlights || ""} ${it.note.score} ${noteTierName(it.note.rank)} ${it.note.rank}阶`.toLowerCase();
+      const spLbl = it.note.sp_kind === "snow_exp" ? "雪原 踏雪游龙" : (it.note.sp_kind === "superpower" ? "超能力 旧赛季" : "");
+      const hay = `${charSearchHaystack(it.char)} ${it.note.actor_name} ${it.note.friend || ""} ${it.note.highlights || ""} ${spLbl} ${it.note.score} ${noteTierName(it.note.rank)} ${it.note.rank}阶`.toLowerCase();
       if (!kw.split(/\s+/).every((tok) => hay.includes(tok))) return false;
     }
     return true;
   });
   if (coreId) {
-    list.sort((a, b) => b.totalContrib - a.totalContrib || b.note.score - a.note.score);
+    list.sort((a, b) => (isSnowNote(b.note) ? 1 : 0) - (isSnowNote(a.note) ? 1 : 0) || b.totalContrib - a.totalContrib || b.note.score - a.note.score);
   } else {
-    list.sort((a, b) => b.note.rank - a.note.rank || b.note.score - a.note.score);
+    list.sort((a, b) => (isSnowNote(b.note) ? 1 : 0) - (isSnowNote(a.note) ? 1 : 0) || b.note.rank - a.note.rank || b.note.score - a.note.score);
   }
   return list;
 }
@@ -1943,6 +1947,7 @@ export function renderQuickPicker() {
     <div class="head-controls">
       ${pk.source === "chars" ? `<label class="chk-pill"><input type="checkbox" id="pk-only-owned" ${pk.onlyOwned ? "checked" : ""} /><span>仅已拥有</span></label>` : ""}
       ${pk.source === "chars" && pk.coreForRel ? `<label class="chk-pill"><input type="checkbox" id="pk-sort-rel" ${pk.sortByRel ? "checked" : ""} /><span>按相性优先排序</span></label>` : ""}
+      ${pk.source !== "chars" ? `<label class="chk-pill" title="仅显示携带『雪原的历练』的笔记"><input type="checkbox" id="pk-only-snow" ${pk.onlySnow ? "checked" : ""} /><span>❄️ 仅看雪原</span></label>` : ""}
     </div>
   `;
   filterRow.innerHTML = `<div class="pill-group">${posPills}</div>${rightCtrls}`;
@@ -1964,6 +1969,13 @@ export function renderQuickPicker() {
   if (sortChk) {
     sortChk.addEventListener("change", (e) => {
       pk.sortByRel = e.target.checked;
+      renderQuickPicker();
+    });
+  }
+  const snowChk = $("pk-only-snow");
+  if (snowChk) {
+    snowChk.addEventListener("change", (e) => {
+      pk.onlySnow = e.target.checked;
       renderQuickPicker();
     });
   }
@@ -2011,10 +2023,11 @@ export function renderQuickPicker() {
                     <span>${esc(n.actor_name)}</span>
                     <span class="badge">${esc(n.pos)}</span>
                     ${noteTierBadgeHtml(n.rank, n.score, "分")}
+                    ${renderScenarioFactorBadge(n.sp_kind, n.sp_star, { compact: true })}
                     ${n.friend ? `<span class="badge badge-gold">借:${esc(n.friend)}</span>` : ""}
                     ${it.hBonus > 0 ? `<span class="badge badge-green">★契合${esc(it.hStarsText || `${it.hStar}★`)}(+${it.hBonus})</span>` : ""}
                   </div>
-                  <div class="panel-sub" style="margin-top:2px">${esc(n.highlights || "—")}${n.harmony_str ? ` · ${esc(n.harmony_str)}` : ""}</div>
+                  <div class="panel-sub" style="margin-top:2px">${esc(stripLeadingFactorFromHighlights(n.highlights, n.sp_kind) || (n.sp_kind ? "" : "—"))}${n.harmony_str ? ` · ${esc(n.harmony_str)}` : ""}</div>
                 </div>
               </div>
               ${pk.coreForRel ? `<span class="partner-rel-badge ${relBadgeClass(it.totalContrib)}">+${it.totalContrib}</span>` : `<span class="badge">反查 →</span>`}

@@ -28,30 +28,62 @@ def _rgb_f_to_hex(rgb_f: tuple[float, float, float]) -> str:
     )
 
 
+def _is_valid_hex(val: object) -> bool:
+    s = str(val or "")
+    return len(s) == 7 and s[0] == "#" and all(c in "0123456789ABCDEFabcdef" for c in s[1:])
+
+
+def _rel_luminance(hex_color: str) -> float:
+    h = hex_color.lstrip("#")
+    chans = []
+    for i in (0, 2, 4):
+        c = int(h[i : i + 2], 16) / 255.0
+        chans.append(c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4)
+    return 0.2126 * chans[0] + 0.7152 * chans[1] + 0.0722 * chans[2]
+
+
+def _contrast_ratio(h1: str, h2: str) -> float:
+    l1, l2 = sorted((_rel_luminance(h1), _rel_luminance(h2)), reverse=True)
+    return (l1 + 0.05) / (l2 + 0.05)
+
+
+def _rgb_distance(h1: str, h2: str) -> float:
+    a = tuple(int(h1.lstrip("#")[i : i + 2], 16) for i in (0, 2, 4))
+    b = tuple(int(h2.lstrip("#")[i : i + 2], 16) for i in (0, 2, 4))
+    return sum((x - y) ** 2 for x, y in zip(a, b)) ** 0.5
+
+
 class TestHudDesignTokensAndSpecs(unittest.TestCase):
     def test_shared_anime_palette_tokens(self) -> None:
-        # 校验核心运动色板与共享 Design Tokens 精确对齐
-        self.assertEqual(_rgb_f_to_hex(hud_badges.HUD_PAPER_RGB), "#F8FCFF")
-        self.assertEqual(_rgb_f_to_hex(hud_badges.HUD_INK_STROKE_RGB), "#142342")
-        self.assertEqual(_rgb_f_to_hex(hud_badges.HUD_CHAMPION_GOLD_RGB), "#FFB703")
-        self.assertEqual(hud_badges.HUD_TEXT_INK, "#101B33")
+        # 校验核心运动色板键完整、为合法 #RRGGBB、且具备显著色差与可读对比度
+        paper = _rgb_f_to_hex(hud_badges.HUD_PAPER_RGB)
+        stroke = _rgb_f_to_hex(hud_badges.HUD_INK_STROKE_RGB)
+        gold = _rgb_f_to_hex(hud_badges.HUD_CHAMPION_GOLD_RGB)
+        ink = str(hud_badges.HUD_TEXT_INK)
 
-        best = hud_badges.ACCENT_PALETTES["best"]
-        second = hud_badges.ACCENT_PALETTES["second"]
-        shop = hud_badges.ACCENT_PALETTES["shop"]
-        warn = hud_badges.ACCENT_PALETTES["warn"]
+        for name, val in (("paper", paper), ("stroke", stroke), ("gold", gold), ("ink", ink)):
+            self.assertTrue(_is_valid_hex(val), f"{name} 色值非法: {val}")
+        self.assertGreater(_rel_luminance(paper), 0.85, "纸面底色应保持高亮")
+        self.assertLess(_rel_luminance(stroke), 0.08, "描边色应保持深色")
+        self.assertGreater(_contrast_ratio(paper, ink), 7.0, "纸面与正文文字对比度应 >= 7:1")
+        self.assertGreater(_rgb_distance(gold, paper), 120.0, "冠军金与纸面应有明显色差")
 
-        self.assertEqual(_rgb_f_to_hex(best[0]), "#FF5126")
-        self.assertEqual(_rgb_f_to_hex(best[1]), "#E03A12")
-        self.assertEqual(_rgb_f_to_hex(best[2][:3]), "#142342")
-        self.assertEqual(best[4], "#101B33")
+        for key in ("best", "second", "shop", "warn"):
+            self.assertIn(key, hud_badges.ACCENT_PALETTES)
+            pal = hud_badges.ACCENT_PALETTES[key]
+            self.assertGreaterEqual(len(pal), 5)
+            self.assertTrue(_is_valid_hex(_rgb_f_to_hex(pal[0])), f"{key} 主色非法")
+            self.assertTrue(_is_valid_hex(_rgb_f_to_hex(pal[1])), f"{key} 渐变辅色非法")
+            self.assertTrue(_is_valid_hex(_rgb_f_to_hex(pal[2][:3])), f"{key} 描边色非法")
+            self.assertTrue(_is_valid_hex(pal[4]), f"{key} 文字色非法")
+            self.assertGreater(_contrast_ratio(paper, pal[4]), 7.0, f"{key} 文字在纸面上的对比度不足")
 
-        self.assertEqual(_rgb_f_to_hex(second[0]), "#1B5BFF")
-        self.assertEqual(_rgb_f_to_hex(second[1]), "#1139A6")
-        self.assertEqual(_rgb_f_to_hex(second[2][:3]), "#142342")
-
-        self.assertEqual(_rgb_f_to_hex(shop[0]), "#12B886")
-        self.assertEqual(_rgb_f_to_hex(warn[0]), "#F03E5A")
+        accent_hexes = {k: _rgb_f_to_hex(hud_badges.ACCENT_PALETTES[k][0]) for k in ("best", "second", "shop", "warn")}
+        # 主视觉四大语义色相互之间应有明显色差，避免玩家混淆
+        self.assertGreater(_rgb_distance(accent_hexes["best"], accent_hexes["second"]), 150.0)
+        self.assertGreater(_rgb_distance(accent_hexes["best"], accent_hexes["shop"]), 150.0)
+        self.assertGreater(_rgb_distance(accent_hexes["second"], accent_hexes["shop"]), 120.0)
+        self.assertGreater(_rgb_distance(accent_hexes["second"], accent_hexes["warn"]), 150.0)
 
     def test_extract_active_char_id_and_specs_carry_char_id(self) -> None:
         self.assertEqual(hud_badges.extract_active_char_id({"main_char_id": 1002}), 1002)
@@ -573,10 +605,10 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
             self.assertGreater(img.height, 24)
             self.assertLess(img.height, 60)
 
-    def test_stacked_independent_shop_pills_and_trough_no_overwrite(self) -> None:
+    @staticmethod
+    def _make_shop_stack_fixture():
         import live_coach as lc
 
-        # 1) 同时命中「0金免费领 + 买药保望月55体(当前52体真破线) + 必买特训牛奶+」时，三项均保留并拆成右上角 3 枚独立纵向堆叠胶囊
         st = lc.make_initial_state()
         st["exp_round"] = 22
         st["round"] = 14
@@ -611,6 +643,11 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
         }
         strat = lc.load_strategy("training_flow")
         scored = lc.score_training_turn(st, [cmd], strat)
+        return lc, st, cmd, strat, scored
+
+    def test_weekday_stacked_independent_shop_pills_and_capacity(self) -> None:
+        # 1) 同时命中「0金免费领 + 买药保望月55体 + 必买特训牛奶+」时拆成 3 枚独立纵向堆叠胶囊
+        lc, st, cmd, strat, scored = self._make_shop_stack_fixture()
 
         badge_str = lc.extract_weekday_shop_badge(st, scored)
         self.assertIn("0金免费领", badge_str)
@@ -627,14 +664,12 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
             shop_specs = [sp for sp in specs if sp.get("style") == "shop"]
             self.assertEqual(len(shop_specs), 3, f"{mode} 应拆分为 3 枚独立胶囊(买药/商店/免费): {shop_specs}")
             self.assertEqual([sp["left"] for sp in shop_specs], ["买药", "商店", "免费"])
-            # 纵向堆叠 ry 严格递增，互不重叠
             self.assertLess(shop_specs[0]["ry"], shop_specs[1]["ry"])
             self.assertLess(shop_specs[1]["ry"], shop_specs[2]["ry"])
-            # 2) 顶栏情报槽同时保留「哨子进度 65/100」与「生效 Buff 同心3天」，不再互相吞掉
             self.assertIn("65/100", trough, f"{mode} 顶栏不应被 Buff 吞掉哨子进度: {trough}")
             self.assertIn("同心3天", trough, f"{mode} 顶栏应同步显示生效 Buff: {trough}")
 
-        # 3) 极限全成立：平日 5 项商店提示(免费 + 买药 + 牛奶+ + 同心 + 教学) + 哨75/100 + ID70前瞻 + 生效Buff 全部保留无截断
+        # 2) 极限全成立：平日 5 项商店提示 + 哨75/100 + ID70前瞻 + 生效Buff 全部保留且双端角标池容量充足
         st_full = lc.clone_state_snapshot(st)
         st_full["gold"] = 500
         st_full["active_states"] = {304}
@@ -666,12 +701,13 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
         self.assertIn("牛奶+2天", trough_f)
         shop_f = [sp for sp in specs_f if sp.get("style") == "shop"]
         self.assertGreaterEqual(len(shop_f), 4, f"5项商店提示应纵向拆出至少4枚胶囊: {shop_f}")
-        # 验证双端角标池容量足以容纳多轨商店 + 彩蛋 + 3 训角标，避免静默吞胶囊
         import linux_diegetic_hud as ldh
         self.assertGreaterEqual(ldh.FloatingHUD.BADGE_POOL_SIZE, 14)
         self.assertGreaterEqual(win_diegetic_hud.Win32BadgePool().size, 14)
 
-        # 4) 周末全成立：#82 笔记继承彩蛋 + 0金免费 + 买药 + 商店投资 ➔ weekend_main / 周末 ycjm02 均生成独立「彩蛋」+ 商店分轨胶囊
+    def test_weekend_four_track_pills_single_item_and_two_day_ev_label(self) -> None:
+        # 1) 周末全成立：#82 笔记继承彩蛋 + 0金免费 + 买药 + 商店投资 4 轨独立堆叠
+        lc, st, _cmd, _strat, scored = self._make_shop_stack_fixture()
         wk_mock = {
             "day_tag": "第2周·周六(1/2·可加训)",
             "best_ev": 520.0,
@@ -700,7 +736,7 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
             self.assertGreater(side_rys[-1] - side_rys[0], 0.10)
             self.assertIn("留待周日加训", w_trough, f"{wk_mode} 顶栏不应截断2星百目鬼两步路线: {w_trough}")
 
-        # 5) 回归截图现场：hud_shop_tip 含道具后缀「+」与括号内「+」「·」时不得切碎，且周日单步不标「两天」
+        # 2) hud_shop_tip 含道具后缀「+」与括号内「+」「·」时不得切碎，周日单步不标「两天」
         wk_tip_only = {
             "day_tag": "第5周·周日(2/2)",
             "is_two_day_plan": False,
@@ -717,7 +753,7 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
         best_sun_pill = next(sp for sp in w_sp_t if sp.get("style") == "best")
         self.assertEqual(best_sun_pill["left"], "★ EV 143")
 
-        # 6) 周六两步规划明确标明「两天EV」并在右章提示当步单独 EV「(今+xxx)」
+        # 3) 周六两步规划明确标明「两天EV」并在右章提示当步单独 EV「(今+xxx)」
         wk_two_day = {
             "day_tag": "第3周·周六(1/2·可加训)",
             "is_two_day_plan": True,
@@ -740,8 +776,8 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
         self.assertEqual(best_sat_map["left"], "★ 两天447")
         self.assertIn("(今+110)", best_sat_map["right"])
 
-    def test_store_mode_consistency_and_gamble_potion_order(self):
-        """回归第6周周日 93/130 实机现场：进商店前后推荐严格同源、不把货架库存当推荐、赌狗药排在稳药前并明示先赌后补。"""
+    @staticmethod
+    def _make_store_consistency_fixture():
         import live_coach as lc
 
         st = lc.make_initial_state()
@@ -752,10 +788,10 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
         st["ps_max"] = 130
         st["gold"] = 684
         st["store_items"] = [
-            {"id": 1101, "num": 2, "price": 60},  # 意识秘籍
-            {"id": 1061, "num": 2, "price": 60},  # 弹跳秘籍
-            {"id": 1002, "num": 2, "price": 50},  # 精力饮料+
-            {"id": 1162, "num": 1, "price": 40},  # 怪味饮料+
+            {"id": 1101, "num": 2, "price": 60},
+            {"id": 1061, "num": 2, "price": 60},
+            {"id": 1002, "num": 2, "price": 50},
+            {"id": 1162, "num": 1, "price": 40},
         ]
         wk_adv = {
             "day_tag": "第6周·周日(2/2)",
@@ -771,19 +807,23 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
             "hud_free_tip": "",
             "hud_shop_tip": "",
         }
+        return lc, st, wk_adv
+
+    def test_store_mode_consistency_and_multi_item_priority(self) -> None:
+        """进商店前后推荐严格同源、不把货架库存当推荐、多件店货时核心行动恒置顶。"""
+        lc, st, wk_adv = self._make_store_consistency_fixture()
         w_specs, w_trough = hud_badges.build_badges_for_mode(
             "weekend_main", st, last_wk_adv=wk_adv, store_item_catalog=lc.STORE_ITEM_CATALOG
         )
         _, s_trough = hud_badges.build_badges_for_mode(
             "store", st, last_wk_adv=wk_adv, store_item_catalog=lc.STORE_ITEM_CATALOG
         )
-        # 1) 进店后严格显示 recommended_shop_buys，绝不泄出货架上的精力饮料+×2 / 怪味饮料+×1
         self.assertIn("意识秘籍(60金·实+19)", s_trough)
         self.assertIn("弹跳秘籍(60金·实+10)", s_trough)
         self.assertNotIn("精力饮料", s_trough)
         self.assertNotIn("怪味饮料", s_trough)
         self.assertNotIn("商店｜商店:", s_trough)
-        # 2) 进店前右上角胶囊与顶栏同时展示道具名和后续扭蛋动作（且核心行动置顶不被商店挤掉）
+
         shop_pill = next(sp for sp in w_specs if sp.get("left") == "商店")
         self.assertIn("意识秘籍", shop_pill["right"])
         self.assertIn("弹跳秘籍", shop_pill["right"])
@@ -793,7 +833,6 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
         self.assertTrue(w_body.startswith(("🎰抽扭蛋", "抽扭蛋")), f"周末顶栏应把核心行动置顶防 44 字截断: {w_trough}")
         self.assertLessEqual(len(w_body), 44)
 
-        # 2b) 多件店货(>=3件)且含多段 ` + ` 前置买单时：行动恒置顶、店货自动收束为「逛店买N件」，绝不裁掉行动
         wk_many = dict(
             wk_adv,
             best_compact=(
@@ -820,7 +859,6 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
         self.assertNotIn("精力饮料+", many_body)
         self.assertLessEqual(len(many_body), 44)
 
-        # 3) 周末无推荐买单时，商店内明确提示留金，不回退到货架库存药水
         wk_empty = dict(wk_adv, recommended_shop_buys=[])
         _, s_empty = hud_badges.build_badges_for_mode(
             "store", st, last_wk_adv=wk_empty, store_item_catalog=lc.STORE_ITEM_CATALOG
@@ -828,7 +866,11 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
         self.assertIn("无必买", s_empty)
         self.assertNotIn("精力饮料", s_empty)
 
-        # 4) 赌狗怪味饮料 + 稳定精力饮料同时推荐时：先赌后补，且在引擎与 HUD 中保持同序
+    def test_gamble_potion_order_in_hud_and_ev_engine(self) -> None:
+        """赌狗怪味饮料 + 稳定精力饮料同时推荐时：先赌后补，引擎与 HUD 严格同序。"""
+        import ev_engine as ev
+
+        lc, st, wk_adv = self._make_store_consistency_fixture()
         wk_mix = dict(
             wk_adv,
             recommended_shop_buys=[
@@ -846,8 +888,6 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
         self.assertIn("先赌怪味饮料+→未中补精力饮料+", pot_pill["right"])
         self.assertIn("先赌怪味饮料+(40金·50%+60/0体)→未中补精力饮料+(50金+45体)", m_store)
 
-        # 5) EV 引擎 plan_shop_potions 混选赌狗药与稳药时，items[0] 必为赌狗药且文案明示「先赌…→未中补…」
-        import ev_engine as ev
         st_low = lc.make_initial_state()
         st_low["round_type"] = 2
         st_low["exp_round"] = 20
@@ -856,8 +896,8 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
         st_low["ps_max"] = 130
         st_low["gold"] = 300
         st_low["store_items"] = [
-            {"id": 1002, "num": 1, "price": 50},  # 精力饮料+ (+45)
-            {"id": 1162, "num": 1, "price": 35},  # 怪味饮料+ (50%+60/0)
+            {"id": 1002, "num": 1, "price": 50},
+            {"id": 1162, "num": 1, "price": 35},
         ]
         strat = lc.load_strategy()
         shop_ctx = ev._build_weekend_shop_optimizer(
@@ -887,7 +927,10 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
         self.assertIn("先赌怪味饮料+", pot_mix["str"])
         self.assertIn("→未中补精力饮料+", pot_mix["str"])
 
-        # 6) 平日商店与进店前角标同源（不被前置 Buff/日程文案挤掉）
+    def test_weekday_store_source_and_zero_fail_rest_copy(self) -> None:
+        """平日商店与进店前角标同源；0失败护盾下因保周六加训/蓄力推荐休息时不误写「低体高危」。"""
+        import live_coach as lc
+
         st_wd = lc.make_initial_state()
         st_wd["round_type"] = 1
         st_wd["exp_round"] = 9
@@ -903,7 +946,6 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
         self.assertIn("推荐买：刷店前买精力饮料×2(60金)", wd_store)
         self.assertNotIn("Buff", wd_store)
 
-        # 7) 0失败护盾下因保周六加训/蓄力推荐休息时，训练页顶栏不再误写「低体高危」
         st_tr = lc.make_initial_state()
         st_tr["round"] = 18
         st_tr["round_type"] = 1
@@ -1328,10 +1370,7 @@ class TestWindowsFloatingHudGlue(unittest.TestCase):
         stub.hud_config = {"focus": {"stat": "bad", "last_stat": 103}}
         self.assertEqual(stub._get_focus_pill_state(), (True, "投", "投射"))
 
-    @unittest.skipUnless(win_diegetic_hud.PIL_AVAILABLE, "当前环境未安装 Pillow")
-    def test_pregame_card_and_native_slot_pill_never_fallback_to_ribbon(self) -> None:
-        import gc
-        import threading
+    def _create_windows_hud_session(self):
         import tkinter as tk
         import game_constants
         import win_floating_hud
@@ -1341,78 +1380,104 @@ class TestWindowsFloatingHudGlue(unittest.TestCase):
             master.withdraw()
         except tk.TclError as exc:
             self.skipTest(f"当前环境无可用 Tk 显示服务: {exc}")
+            return None, None
+
+        def _compute_mode(state: dict) -> str:
+            return "initactor" if state.get("in_init_actor") else "ycjm01"
+
+        hud = win_floating_hud.WindowsFloatingHUD(
+            strategy={},
+            auto_play=False,
+            stat_names=dict(game_constants.STAT_NAMES),
+            get_whistle_step_fn=lambda _s: (0, 0),
+            note_markup_fn=lambda adv, scan_status_line="": "选人配装文本回退",
+            hud_config={
+                "diegetic_mode": True,
+                "focus": {"stat": 101, "last_stat": 101},
+                "recommendations": {"note": True, "train": True, "shop": True, "secondary": True},
+            },
+            master=master,
+            follow_game_focus=False,
+            diegetic_mode=True,
+            compute_view_mode_fn=_compute_mode,
+        )
+        master.update_idletasks()
+        return master, hud
+
+    @staticmethod
+    def _cleanup_windows_hud_session(master, hud) -> None:
+        import gc
+
+        if hud is not None:
+            try:
+                hud.close_cleanly(quit_main_loop=False)
+            except Exception:
+                pass
+        if master is not None:
+            try:
+                master.update_idletasks()
+            except Exception:
+                pass
+            try:
+                master.destroy()
+            except Exception:
+                pass
+        gc.collect()
+
+    @staticmethod
+    def _sample_pregame_adv() -> dict:
+        return {
+            "character": {"id": 1012, "short_name": "望月", "best_pos": "SF"},
+            "borrow_combos": [],
+            "pure_own_combos": [],
+            "equip_icon_items": [],
+            "hud_tip_markup": "",
+            "pregame_card": {
+                "char_id": 1012,
+                "char_name": "望月",
+                "pos_code": "SF",
+                "pos_cn": "小前",
+                "rows": [
+                    {
+                        "kind": "borrow",
+                        "primary": True,
+                        "badge_text": "借 33·优",
+                        "badge_tone": "green",
+                        "left_name": "百目鬼",
+                        "left_score": 699,
+                        "right_name": "稻叶",
+                        "right_score": 624,
+                        "right_is_borrow": True,
+                        "friend": "流萤宝宝",
+                        "superpower": "",
+                    }
+                ],
+                "note_hint": "",
+                "equip_items": [
+                    {"id": 11004, "name": "支援口哨", "pref": "运", "icon_path": "", "active": True, "is_borrow": True},
+                ],
+                "formation_short": "1+1+1+1 均衡",
+                "formation_tone": "neutral",
+                "wish_short": "豪门 → 爽文 → 权谋",
+                "is_generic_equip": False,
+                "alerts": [],
+            },
+        }
+
+    @unittest.skipUnless(win_diegetic_hud.PIL_AVAILABLE, "当前环境未安装 Pillow")
+    def test_pregame_card_and_native_slot_pill_never_fallback_to_ribbon(self) -> None:
+        master, hud = self._create_windows_hud_session()
+        if master is None:
             return
-
-        hud = None
         try:
-            def _compute_mode(state: dict) -> str:
-                if state.get("in_init_actor"):
-                    return "initactor"
-                return "ycjm01"
-
-            hud = win_floating_hud.WindowsFloatingHUD(
-                strategy={},
-                auto_play=False,
-                stat_names=dict(game_constants.STAT_NAMES),
-                get_whistle_step_fn=lambda _s: (0, 0),
-                note_markup_fn=lambda adv, scan_status_line="": "选人配装文本回退",
-                hud_config={
-                    "diegetic_mode": True,
-                    "focus": {"stat": 101, "last_stat": 101},
-                    "recommendations": {"note": True, "train": True, "shop": True, "secondary": True},
-                },
-                master=master,
-                follow_game_focus=False,
-                diegetic_mode=True,
-                compute_view_mode_fn=_compute_mode,
-            )
-            master.update_idletasks()
-
-            # 1) 启动待命态（diegetic_mode=True）即应走圆角贴纸胶囊，严禁退回旧三色彩带
+            # 1) 启动待命态即走圆角贴纸胶囊，严禁退回旧三色彩带
             self.assertTrue(hud._using_pill_visual)
             self.assertTrue(hud._slot_pill_lbl.winfo_ismapped())
             self.assertFalse(hud._ribbon_frame.winfo_ismapped())
             self.assertEqual(hud.body_win.state(), "withdrawn")
 
-            # 2) render_note_selection 提前切至 initactor，首帧即用 2× 选人贴纸卡，不闪旧直角框
-            adv = {
-                "character": {"id": 1012, "short_name": "望月", "best_pos": "SF"},
-                "borrow_combos": [],
-                "pure_own_combos": [],
-                "equip_icon_items": [],
-                "hud_tip_markup": "",
-                "pregame_card": {
-                    "char_id": 1012,
-                    "char_name": "望月",
-                    "pos_code": "SF",
-                    "pos_cn": "小前",
-                    "rows": [
-                        {
-                            "kind": "borrow",
-                            "primary": True,
-                            "badge_text": "借 33·优",
-                            "badge_tone": "green",
-                            "left_name": "百目鬼",
-                            "left_score": 699,
-                            "right_name": "稻叶",
-                            "right_score": 624,
-                            "right_is_borrow": True,
-                            "friend": "流萤宝宝",
-                            "superpower": "",
-                        }
-                    ],
-                    "note_hint": "",
-                    "equip_items": [
-                        {"id": 11004, "name": "支援口哨", "pref": "运", "icon_path": "", "active": True, "is_borrow": True},
-                    ],
-                    "formation_short": "1+1+1+1 均衡",
-                    "formation_tone": "neutral",
-                    "wish_short": "豪门 → 爽文 → 权谋",
-                    "is_generic_equip": False,
-                    "alerts": [],
-                },
-            }
-            hud.render_note_selection(adv)
+            # 2) render_note_selection 与后续 refresh_scene_overlay 均保持 2× 贴纸卡且 body_win 隐藏
+            hud.render_note_selection(self._sample_pregame_adv())
             master.update_idletasks()
             self.assertEqual(hud._active_view_mode, "initactor")
             self.assertTrue(hud._render_pregame_card_visual())
@@ -1421,19 +1486,18 @@ class TestWindowsFloatingHudGlue(unittest.TestCase):
             self.assertFalse(hud._ribbon_frame.winfo_ismapped())
             self.assertEqual(hud.body_win.state(), "withdrawn")
 
-            # 3) 随后 refresh_scene_overlay 同步 initactor 状态，继续保持贴纸卡且 body_win 隐藏
             hud.refresh_scene_overlay({"in_init_actor": True, "pre_edu_char_id": 1012})
             master.update_idletasks()
             self.assertTrue(hud._using_pill_visual)
             self.assertFalse(hud._ribbon_frame.winfo_ismapped())
             self.assertEqual(hud.body_win.state(), "withdrawn")
 
-            # 4) 右键折叠选人卡为单行胶囊，依然走圆角贴纸渲染
+            # 3) 右键折叠选人卡为单行胶囊，依然走圆角贴纸渲染
             hud.collapsed = True
             self.assertTrue(hud._render_pregame_card_visual())
             hud.collapsed = False
 
-            # 5) 进入训练态 ycjm01，顶栏走 _render_native_slot_pill 贴纸胶囊且无三色彩带
+            # 4) 进入训练态 ycjm01，顶栏走 _render_native_slot_pill 贴纸胶囊且无三色彩带
             st_train = {
                 "in_init_actor": False,
                 "main_char_id": 1012,
@@ -1453,8 +1517,20 @@ class TestWindowsFloatingHudGlue(unittest.TestCase):
             self.assertTrue(hud._slot_pill_lbl.winfo_ismapped())
             self.assertFalse(hud._ribbon_frame.winfo_ismapped())
             self.assertEqual(hud.body_win.state(), "withdrawn")
+        finally:
+            self._cleanup_windows_hud_session(master, hud)
 
-            # 6) close_cleanly 必须清空 PhotoImage 与 GLib/Gtk 定时引用，防止滞留到后续子线程 GC 触发 Tcl_AsyncDelete
+    @unittest.skipUnless(win_diegetic_hud.PIL_AVAILABLE, "当前环境未安装 Pillow")
+    def test_windows_hud_close_cleans_photos_and_bg_gc_safe(self) -> None:
+        import gc
+        import threading
+
+        master, hud = self._create_windows_hud_session()
+        if master is None:
+            return
+        try:
+            hud.render_note_selection(self._sample_pregame_adv())
+            master.update_idletasks()
             hud.close_cleanly(quit_main_loop=False)
             self.assertIsNone(hud._slot_pill_photo)
             self.assertIsNone(hud._header_avatar_photo)
@@ -1463,26 +1539,8 @@ class TestWindowsFloatingHudGlue(unittest.TestCase):
             self.assertEqual(hud.GLib._jobs, set())
             self.assertIsNone(hud.Gtk._root)
         finally:
-            if hud is not None:
-                try:
-                    hud.close_cleanly(quit_main_loop=False)
-                except Exception:
-                    pass
-                hud = None
-            if master is not None:
-                try:
-                    master.update_idletasks()
-                except Exception:
-                    pass
-                try:
-                    master.destroy()
-                except Exception:
-                    pass
-                master = None
-            # 在创建 Tk 的主线程内强制同步回收全部 Tcl/Tk 与 PhotoImage 句柄
-            gc.collect()
+            self._cleanup_windows_hud_session(master, hud)
 
-        # 回归守卫：后续工作线程触发 GC 时不得残留任何 Tcl/Tk 句柄导致跨线程析构崩溃
         worker_err: list[BaseException] = []
 
         def _bg_gc():

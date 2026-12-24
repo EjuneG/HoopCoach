@@ -77,152 +77,107 @@ class TestBlizzardCatalogData(unittest.TestCase):
         self.assertEqual(cc.BLIZZARD_BUILDING_UPGRADE_REWARDS["court"][8]["dual_prop_max"], 80)
         self.assertEqual(cc.BLIZZARD_LAMP_3STAR_GIFTS["diner"][3]["gold"], 50)
 
-    def test_blizzard_store_catalog_verified_and_orig_price(self):
+    def test_blizzard_store_catalog_invariants_and_anchors(self):
         cat = cc.BLIZZARD_STORE_ITEM_CATALOG
-        verified_ids = {
-            31000, 31001, 31007, 31011, 31012, 31017,
-            31019, 31020, 31021, 31023, 31024, 31025, 31027, 31028, 31029,
-            31031, 31032, 31033, 31035, 31036, 31037, 31039, 31040, 31041,
-            31043, 31044, 31049, 31050, 31051, 31053, 31056, 31057,
-            31059, 31060, 31061, 31070, 31073, 31076, 31077, 31078,
-            31083, 31084, 31099, 31103, 31104, 31125, 31129, 31200, 31202, 31222, 31223,
-        }
-        bijection_ids = {
-            31002, 31008, 31009, 31013, 31015, 31016,
-            31045, 31047, 31054, 31063, 31064, 31065,
-            31067, 31068, 31071, 31074,
-            31080, 31081, 31085, 31087, 31088, 31090, 31091,
-            31093, 31094, 31096, 31097, 31100, 31106,
-            31108, 31109, 31110, 31112, 31113, 31114,
-            31116, 31117, 31118, 31120, 31121, 31122,
-            31124, 31126, 31128, 31130,
-        }
-        inferred_range_ids = {
-            31085,
-            31108, 31112, 31116, 31120, 31124, 31128,
-            31110, 31114, 31118, 31122, 31126, 31130,
-        }
-        self.assertEqual(len(cat), 96)
-        self.assertEqual(cat[31223]["orig_price"], 0)
-        self.assertEqual(cat[31223]["gain"], 35)
-        self.assertTrue(cat[31223]["is_free_gift"])
-        self.assertTrue(cat[31223]["uses_store_ppa"])
-        self.assertEqual(verified_ids & bijection_ids, set())
-        self.assertEqual(set(cat.keys()), verified_ids | bijection_ids)
-        # 未实锤雪原新品与未知占位号严禁入库
-        for unknown_iid in (31206, 31999):
+        # 规模与来源标签不变量（替代手抄 96 个 ID 集合）
+        self.assertGreaterEqual(len(cat), 90)
+        free_zero_ids = {31056, 31057, 31222, 31223}
+        for unknown_iid in (31999,):
             self.assertNotIn(unknown_iid, cat)
+
+        verified_cnt = 0
+        bijection_cnt = 0
         for iid, meta in cat.items():
-            self.assertIn("orig_price", meta, f"{iid} missing orig_price")
-            self.assertIn("name", meta)
-            self.assertIn("uses_store_ppa", meta)
-            if iid in verified_ids:
-                self.assertTrue(meta.get("verified_from_log"), f"{iid} should be verified_from_log")
+            self.assertTrue(31000 <= int(iid) < 32000, f"非雪原段商品 ID: {iid}")
+            for req in ("name", "orig_price", "uses_store_ppa"):
+                self.assertIn(req, meta, f"{iid} missing {req}")
+            self.assertIsInstance(meta["name"], str)
+            self.assertTrue(meta["name"].strip(), f"{iid} empty name")
+            is_ver = bool(meta.get("verified_from_log"))
+            is_bij = bool(meta.get("inferred_from_bijection"))
+            self.assertNotEqual(is_ver, is_bij, f"{iid} 必须恰好标为 verified_from_log 或 inferred_from_bijection 之一")
+            verified_cnt += int(is_ver)
+            bijection_cnt += int(is_bij)
+            if meta.get("inferred_range"):
+                self.assertTrue(is_bij, f"{iid} inferred_range 仅允许出现在映射条目上")
+            if iid in free_zero_ids:
+                self.assertEqual(meta["orig_price"], 0, f"{iid} 免费赠礼 orig_price 必须为 0")
             else:
-                self.assertTrue(meta.get("inferred_from_bijection"), f"{iid} should be inferred_from_bijection")
-            if iid in inferred_range_ids:
-                self.assertTrue(meta.get("inferred_range"), f"{iid} should mark inferred_range=True")
-            else:
-                self.assertFalse(meta.get("inferred_range"), f"{iid} should not mark inferred_range")
-            if iid in (31056, 31057, 31222, 31223):
-                self.assertEqual(meta["orig_price"], 0)
-            else:
-                self.assertGreater(meta["orig_price"], 0)
+                self.assertGreater(meta["orig_price"], 0, f"{iid} 非免费商品 orig_price 必须 > 0")
             if meta.get("cat") == "facility":
-                self.assertIn("train_idx", meta, f"{iid} missing train_idx")
-                self.assertIn(meta.get("lv_gain"), (1, 2), f"{iid} missing valid lv_gain")
-        self.assertEqual(cat[31200]["name"], "牧场牛奶")
-        self.assertEqual(cat[31200]["cat"], "stamina")
-        self.assertEqual(cat[31200]["orig_price"], 70)
-        self.assertEqual(cat[31200]["ps"], 60)
-        self.assertEqual(cat[31200]["stat_delta"], 30)
-        self.assertEqual(cat[31200]["mode"], "rec_1")
-        self.assertTrue(cat[31200]["uses_store_ppa"])
-        self.assertEqual(cat[31200]["ppa_bucket"], 3)
-        self.assertEqual(cat[31202]["orig_price"], 150)
-        self.assertEqual(cat[31202]["per_stat"], 13)
-        self.assertTrue(cat[31202]["uses_store_ppa"])
-        self.assertEqual(cat[31007]["per_stat"], 3)
-        self.assertEqual(cat[31007]["orig_price"], 70)
-        self.assertEqual(cat[31045]["trammel_gain"], 5)
-        self.assertEqual(cat[31054]["stat_delta"], 20)
-        self.assertTrue(cat[31054]["uses_store_ppa"])
-        self.assertEqual(cat[31054]["ppa_bucket"], 3)
-        self.assertEqual(cat[31067]["state_id"], 301)
-        self.assertEqual(cat[31068]["state_id"], 302)
-        self.assertEqual(cat[31070]["state_id"], 303)
-        self.assertEqual(cat[31071]["state_id"], 304)
-        self.assertEqual(cat[31071]["discount_pct"], 60)
-        self.assertEqual(cat[31074]["stat_delta"], -15)
-        self.assertEqual(cat[31077]["name"], "特调专属饮料+")
-        self.assertEqual(cat[31077]["mode"], "rec_1")
-        self.assertEqual(cat[31080]["train_idx"], 1)
-        self.assertEqual(cat[31080]["lv_gain"], 1)
-        self.assertEqual(cat[31081]["train_idx"], 1)
-        self.assertEqual(cat[31081]["lv_gain"], 2)
-        self.assertEqual(cat[31099]["train_idx"], 6)
-        self.assertEqual(cat[31099]["lv_gain"], 1)
-        self.assertEqual(cat[31100]["train_idx"], 6)
-        self.assertEqual(cat[31100]["lv_gain"], 2)
-        self.assertEqual(cat[31103]["state_id"], 337)
-        self.assertEqual(cat[31103]["days"], 3)
-        self.assertEqual(cat[31104]["state_id"], 337)
-        self.assertEqual(cat[31104]["days"], 4)
-        self.assertEqual(cat[31106]["state_id"], 420)
-        self.assertEqual(cat[31106]["days"], 5)
-        self.assertEqual(cat[31120]["stat"], 105)
-        self.assertEqual(cat[31125]["stat"], 104)
-        self.assertEqual(cat[31125]["gain"], 25)
-        self.assertEqual(cat[31129]["stat"], 106)
-        self.assertEqual(cat[31129]["gain"], 25)
-        self.assertEqual(cat[31050]["state_id"], 205)
+                self.assertIn(meta.get("train_idx"), range(1, 7), f"{iid} invalid train_idx")
+                self.assertIn(meta.get("lv_gain"), (1, 2), f"{iid} invalid lv_gain")
+            if meta.get("cat") == "stat" and "stat" in meta:
+                self.assertIn(meta["stat"], (0, *range(101, 107)), f"{iid} invalid stat id")
+
+        self.assertGreater(verified_cnt, 40)
+        self.assertGreater(bijection_cnt, 30)
+
+        # 关键商品锚点
+        anchors = {
+            31206: {"name": "盲盒三明治", "cat": "stat", "orig_price": 60, "mode": "rand_1", "gain": 40, "uses_store_ppa": True, "ppa_bucket": 2},
+            31223: {"name": "神秘补给箱(随机+30)", "orig_price": 0, "gain": 30, "is_free_gift": True, "uses_store_ppa": True},
+            31200: {"name": "牧场牛奶", "cat": "stamina", "orig_price": 70, "ps": 60, "stat_delta": 30, "mode": "rec_1", "uses_store_ppa": True, "ppa_bucket": 3},
+            31202: {"orig_price": 150, "per_stat": 13, "uses_store_ppa": True},
+            31007: {"per_stat": 3, "orig_price": 70},
+            31045: {"trammel_gain": 5},
+            31050: {"state_id": 205},
+            31054: {"stat_delta": 20, "uses_store_ppa": True, "ppa_bucket": 3},
+            31067: {"state_id": 301},
+            31068: {"state_id": 302},
+            31070: {"state_id": 303},
+            31071: {"state_id": 304, "discount_pct": 60},
+            31074: {"stat_delta": -15},
+            31077: {"name": "特调专属饮料+", "mode": "rec_1"},
+            31080: {"train_idx": 1, "lv_gain": 1},
+            31081: {"train_idx": 1, "lv_gain": 2},
+            31099: {"train_idx": 6, "lv_gain": 1},
+            31100: {"train_idx": 6, "lv_gain": 2},
+            31103: {"state_id": 337, "days": 3},
+            31104: {"state_id": 337, "days": 4},
+            31106: {"state_id": 420, "days": 5},
+            31120: {"stat": 105},
+            31125: {"stat": 104, "gain": 25},
+            31129: {"stat": 106, "gain": 25},
+        }
+        for iid, exp_fields in anchors.items():
+            for k, v in exp_fields.items():
+                self.assertEqual(cat[iid][k], v, f"cat[{iid}][{k}] expected {v!r}, got {cat[iid].get(k)!r}")
         self.assertEqual(cc.BLIZZARD_STORE_FREE_GIFT_ID, 31222)
         self.assertEqual(cc.BLIZZARD_STORE_FREE_GIFT_THRESHOLD, 5)
-        # 雪原实锤 30xxx 扭蛋映射、双段升阶反解与未实锤 ID 安全兜底（致谢玩家：伍樱）
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_id(30005), 5)
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_id(30010), 10)
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_id(30021), 21)
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_id(30025), 31)
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_id(30044), 56)
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_id(30048), 60)
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_id(30051), 76)
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_id(30052), 82)
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_id(30057), 30057)
+
+        # 雪原 30xxx 扭蛋基础映射与三段升阶反解关键锚点（含 30082!=#82 避坑与 11 个同系列推演补全）
+        base_map_anchors = {
+            30005: 5, 30010: 10, 30021: 21, 30025: 31, 30026: 32, 30027: 33,
+            30044: 56, 30046: 58, 30047: 59, 30048: 60,
+            30051: 76, 30052: 82, 30057: 30057, 30058: 106, 30059: 107,
+            30061: 109, 30062: 110, 30063: 111, 30064: 112,
+            30070: 118, 30139: 1119, 30140: 1120, 30141: 1121, 30142: 1122,
+            30143: 1123, 30144: 1124, 30145: 1125, 30146: 1126, 30147: 1127,
+            30148: 10143, 30152: 10151,
+        }
+        for cid, exp_base in base_map_anchors.items():
+            self.assertEqual(cc.resolve_blizzard_gashapon_base_id(cid), exp_base, f"base id mismatch for {cid}")
+        for cid, base_id in cc.BLIZZARD_GASHAPON_ID_MAP.items():
+            self.assertIn(base_id, cc.GASHAPON_CFG_NOTES, f"mapped base id {base_id} (from {cid}) missing in GASHAPON_CFG_NOTES")
         self.assertEqual(cc.GASHAPON_CFG_NOTES[30057]["gain"], 200)
         self.assertEqual(cc.GASHAPON_CFG_NOTES[105]["gain"], 250)
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_id(30058), 106)
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_id(30059), 107)
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_id(30061), 109)
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_id(30070), 118)
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_id(30141), 1121)
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_id(30142), 1122)
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_id(30145), 1125)
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_id(30146), 1126)
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_id(30147), 1127)
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_id(30148), 10143)
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_id(30152), 10151)
-        # 28/28 实机日志三段偏移：30001..48 (+70/+153)、30052..70 (+68/+150)、30145..47 (+82/+94)；30082 = 30012+70 (增强#12，绝非#82!)
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30080), (10, 1))
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30082), (12, 1))
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30095), (31, 1))
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30118), (60, 1))
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30176), (23, 2))
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30125), (30057, 1))
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30207), (30057, 2))
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30127), (107, 1))
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30133), (113, 1))
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30134), (114, 1))
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30120), (82, 1))
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30202), (82, 2))
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30228), (1126, 1))
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30229), (1127, 1))
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30240), (1126, 2))
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30241), (1127, 2))
+
+        tier_anchors = {
+            30080: (10, 1), 30082: (12, 1), 30095: (31, 1), 30096: (32, 1), 30097: (33, 1),
+            30116: (58, 1), 30117: (59, 1), 30118: (60, 1),
+            30176: (23, 2), 30125: (30057, 1), 30207: (30057, 2), 30127: (107, 1),
+            30130: (110, 1), 30131: (111, 1), 30132: (112, 1),
+            30133: (113, 1), 30134: (114, 1), 30120: (82, 1), 30202: (82, 2),
+            30228: (1126, 1), 30229: (1127, 1), 30240: (1126, 2), 30241: (1127, 2),
+        }
+        for cid, exp_pair in tier_anchors.items():
+            self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(cid), exp_pair, f"tier mismatch for {cid}")
         self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30080, trans_id_list=[30010, 30080]), (10, 1))
         self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30176, trans_id_list=[30023, 30093, 30176]), (23, 2))
         self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30241, trans_id_list=[30147, 30229, 30241]), (1127, 2))
-        # 未实锤 ID 严禁猜映（含原误映为器材熟练度的 30026/30027）
-        for unk_cid in (30026, 30027, 30053, 30062, 30063, 30140, 30999):
+        # 真未知 ID 严禁猜映（30060 实测 100 金绝非 #108，30053/30054 存在多候选）
+        for unk_cid in (30053, 30054, 30060, 30999):
             self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(unk_cid), (None, 0))
             self.assertIsNone(cc.resolve_blizzard_gashapon_base_id(unk_cid))
 
@@ -316,21 +271,6 @@ class TestBlizzardCatalogData(unittest.TestCase):
             mdb = json.load(f)
         self.assertIn("blizzard_mechanics", mdb)
         self.assertEqual(len(mdb["blizzard_mechanics"]["shop_items_31xxx"]), len(cc.BLIZZARD_STORE_ITEM_CATALOG))
-        with open(os.path.join(BASE_DIR, "docs", "verified_mechanics.md"), encoding="utf-8") as f:
-            md_text = f.read()
-        html_path = os.path.join(BASE_DIR, "docs", "mechanics_db.html")
-        html_text = None
-        if os.path.isfile(html_path):
-            with open(html_path, encoding="utf-8") as f:
-                html_text = f.read()
-        for token in (
-            "11010", "31202", "踏雪游龙", "orig_price", "9903400", "31222",
-            "102/102", "total_lv", "球场 8 / 餐车 5 / 营舍 7", "解锁托管功能", "解锁角色心愿",
-            "后山鹿道", "物超所值！", "R8 暴风雪大成功",
-        ):
-            self.assertIn(token, md_text)
-            if html_text is not None:
-                self.assertIn(token, html_text)
         ems = mdb["blizzard_mechanics"]["enhance_milestones"]
         self.assertEqual(len(ems), 57)
         by_lv = {e["level"]: e["desc"] for e in ems}

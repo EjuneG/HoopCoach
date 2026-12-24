@@ -782,6 +782,90 @@ class TestBlizzardHudBadges(unittest.TestCase):
         self.assertEqual(specs[1]["style"], "muted")
         self.assertIn("必选", trough)
 
+    def test_story_choice_firelamp_vertical_layout_and_clean_copy(self):
+        """回归：薪火之灯-70/100熟不被老口哨70/71截胡、角标对齐竖排三选一正上方且文案不截断不漏括号。"""
+        import ev_engine
+
+        strat = coach_catalogs.load_strategy("training_flow")
+        st = _blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=9,
+            round=7,
+            ps=130,
+            gold=428,
+            has_lamp=True,
+            lamp_trammel=75,
+            props={101: 400, 102: 400, 103: 400, 104: 400, 105: 400, 106: 400},
+            prop_max={101: 1800, 102: 1800, 103: 1800, 104: 1800, 105: 1800, 106: 1800},
+        )
+        # 构造带真实 event_choices.json 形态的 6101004（含 br1=random_max_prop:100, br2=ps:68, br3=coins:50）
+        edb = {
+            "6101004": {
+                "name": "薪火之灯-70熟练度",
+                "branches": {
+                    "1": {"count": 1, "effect_id": None, "ps": 0, "coins": 0, "props": {}, "max_props": {}, "random_max_prop": 100},
+                    "2": {"count": 5, "effect_id": 6110010, "ps": 68, "coins": 0, "props": {}, "max_props": {}},
+                    "3": {"count": 3, "effect_id": 6110012, "ps": 0, "coins": 50, "props": {}, "max_props": {}},
+                },
+            },
+            "6101006": {
+                "name": "薪火之灯-100熟练度",
+                "branches": {
+                    "2": {"count": 7, "effect_id": 6110016, "ps": 70, "coins": 0, "props": {}, "max_props": {}},
+                    "3": {"count": 2, "effect_id": 6110018, "ps": 0, "coins": 50, "props": {}, "max_props": {}},
+                },
+            },
+        }
+        adv70 = ev_engine.evaluate_story_event("6101004", "薪火之灯-70熟练度", st, strat, edb)
+        by_idx = {o["b_idx"]: o for o in adv70["scored_options"]}
+        # 严守顺序：1=随机上限+100，2=精力+70（满体实回0 => EV=0.0，绝不串混 br1 的 12.7 EV），3=金币+50（EV=19.0）
+        self.assertEqual(set(by_idx.keys()), {"1", "2", "3"})
+        self.assertIn("随机1项上限+100", by_idx["1"]["effects"])
+        self.assertIn("精力+70", by_idx["2"]["effects"])
+        self.assertEqual(by_idx["2"]["ev"], 0.0)
+        self.assertIn("金币+50", by_idx["3"]["effects"])
+        self.assertAlmostEqual(by_idx["3"]["ev"], 19.0, places=1)
+
+        specs, trough = hud_badges.build_badges_for_mode(
+            "story_choice",
+            st,
+            hud_config={"recommendations": {"story": True}, "show_secondary_badges": True},
+            last_story_adv=adv70,
+            anchors=hud_badges.load_ui_anchor_coords(),
+        )
+        self.assertEqual(len(specs), 3)
+        # 顶栏标题不截成 '薪火之灯-7'
+        self.assertTrue(trough.startswith("薪火之灯70熟｜"), trough)
+        # 全部落在竖排三选一居中正上方（rx=0.500，ry 依次对应 1/2/3 号按钮上沿，不再落在底部 0.825）
+        for sp in specs:
+            self.assertAlmostEqual(sp["rx"], 0.500, places=3)
+            self.assertLess(sp["ry"], 0.60)
+            # 无残缺左括号、无残余骰子符号
+            self.assertEqual(sp["right"].count("("), sp["right"].count(")"), sp["right"])
+            self.assertNotIn("🎲", sp["right"])
+        by_ry = sorted(specs, key=lambda x: x["ry"])
+        self.assertIn("随机上限+100", by_ry[0]["right"])
+        self.assertIn("精力+70", by_ry[1]["right"])
+        self.assertIn("满体溢出", by_ry[1]["right"])
+        self.assertIn("金币+50", by_ry[2]["right"])
+        self.assertEqual(by_ry[2]["style"], "best")
+
+        # 6101006（薪火之灯-100熟练度）同样不被老口哨 71 截胡
+        adv100 = ev_engine.evaluate_story_event("6101006", "薪火之灯-100熟练度", st, strat, edb)
+        by_idx_100 = {o["b_idx"]: o for o in adv100["scored_options"]}
+        self.assertEqual(set(by_idx_100.keys()), {"1", "2", "3"})
+        self.assertIn("随机1项上限+100", by_idx_100["1"]["effects"])
+        self.assertIn("精力+70", by_idx_100["2"]["effects"])
+        self.assertEqual(by_idx_100["2"]["ev"], 0.0)
+        self.assertIn("金币+50", by_idx_100["3"]["effects"])
+
+        # 横排三选一（400105 理事长的神秘理疗）保持底部横排不变
+        self.assertEqual(hud_badges.resolve_story_option_layout("400105", "理事长的神秘理疗", 3), "three_options")
+        self.assertEqual(hud_badges.resolve_story_option_layout("5200094", "神秘的梦", 3), "three_options")
+        self.assertEqual(hud_badges.resolve_story_option_layout("70", "器材加成-70熟练度", 3), "vertical_three_options")
+        self.assertEqual(hud_badges.resolve_story_option_layout("910021", "陌生人来访", 2), "vertical_two_options")
+        self.assertEqual(hud_badges.resolve_story_option_layout("5300226", "经理技能事件", 2), "two_options")
+
 
 if __name__ == "__main__":
     unittest.main()

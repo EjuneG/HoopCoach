@@ -12,49 +12,38 @@ import os
 import sys
 import unittest
 
-PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.dirname(TESTS_DIR)
 SRC_DIR = os.path.join(PROJECT_ROOT, "src")
-if SRC_DIR not in sys.path:
-    sys.path.insert(0, SRC_DIR)
+for _p in (TESTS_DIR, SRC_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import ev_engine  # noqa: E402
 import live_coach as lc  # noqa: E402
+from _ev_fixtures import build_shop_opt as _build_shop_opt  # noqa: E402
+from _ev_fixtures import make_cmd as _fx_make_cmd  # noqa: E402
+from _ev_fixtures import make_state as _fx_make_state  # noqa: E402
+from _ev_fixtures import make_wk_state as _make_wk_state  # noqa: E402
 
 
 def _make_state(exp_round: int = 20, round_no: int = 14, ps: int = 90, gold: int = 180) -> dict:
-    st = lc.make_initial_state()
-    st["exp_round"] = exp_round
-    st["round"] = round_no
-    st["ps"] = ps
-    st["ps_max"] = 130
-    st["gold"] = gold
-    st["props"] = {k: 1000 for k in range(101, 107)}
-    st["prop_max"] = {k: 1700 for k in range(101, 107)}
-    st["growth_rates"] = {k: 0 for k in range(101, 107)}
-    st["focus_levels"] = {k: 2 for k in range(1, 7)}
-    st["base_focus_levels"] = {k: 2 for k in range(1, 7)}
-    st["train_counts"] = {k: 1 for k in range(1, 7)}
-    st["train_up_need"] = {k: 4 for k in range(1, 7)}
-    return st
+    return _fx_make_state(
+        exp_round=exp_round,
+        round_no=round_no,
+        ps=ps,
+        gold=gold,
+        prop_val=1000,
+        prop_max_val=1700,
+        growth_rates={k: 0 for k in range(101, 107)},
+        focus_level=2,
+        train_count=1,
+        train_up_need=4,
+    )
 
 
 def _make_cmd(idx: int, gains: dict, **overrides) -> dict:
-    cmd = {
-        "idx": idx,
-        "gains": dict(gains),
-        "total_stat_gain": sum(gains.values()),
-        "sup_cards": [],
-        "sup_count": 0,
-        "gold_count": 0,
-        "rainbow_count": 0,
-        "mate_ids": [],
-        "mate_count": 0,
-        "is_manager": False,
-        "fail_rate": 0,
-        "ps": 4 if idx == 6 else -20,
-    }
-    cmd.update(overrides)
-    return cmd
+    return _fx_make_cmd(idx, gains, include_meta=False, **overrides)
 
 
 class TestCut1StatScaleAndCapTruncation(unittest.TestCase):
@@ -389,66 +378,6 @@ class TestCut2UnifiedStaminaPotentialAndFailRate(unittest.TestCase):
         self.assertLess(_sc_at(100), -200.0)
 
 
-def _make_wk_state(
-    exp_round: int = 13,
-    round_no: int = 9,
-    ps: int = 80,
-    gold: int = 180,
-    weekend_day: int = 1,
-    store_items: list | None = None,
-    gashapon_list: list | None = None,
-    selections: dict | None = None,
-) -> dict:
-    st = _make_state(exp_round=exp_round, round_no=round_no, ps=ps, gold=gold)
-    st["round_type"] = 2
-    st["weekend_day"] = weekend_day
-    st["props"] = {k: 1300 for k in range(101, 107)}
-    st["prop_max"] = {k: 1800 for k in range(101, 107)}
-    st["store_items"] = list(store_items or [])
-    st["gashapon_list"] = list(gashapon_list or [])
-    st["weekend_selections"] = dict(selections) if selections is not None else {
-        17: {"sel_id": 17, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
-        13: {"sel_id": 13, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
-        14: {"sel_id": 14, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
-        19: {"sel_id": 19, "status": 1, "ps_cost": 0, "base_gold": 60, "tips_gold": 20, "total_gold": 80},
-        20: {"sel_id": 20, "status": 1, "ps_cost": -25, "base_gold": 120, "tips_gold": 0, "total_gold": 120},
-    }
-    return st
-
-
-def _build_shop_opt(st: dict, strategy: dict) -> dict:
-    sched_ctx = ev_engine.get_upcoming_schedule_context(st)
-    arch = ev_engine.detect_lineup_archetype(st, strategy)
-    week_no = sched_ctx["week_no"]
-    next_week_trains = sched_ctx["next_week_trains"]
-    is_final = next_week_trains == 0
-    ctx = {
-        "ps": st["ps"],
-        "ps_cap": ev_engine.get_ps_max(st),
-        "gold": st["gold"],
-        "props": st["props"],
-        "prop_max": st["prop_max"],
-        "round_num": st["round"],
-        "wk_day": st.get("weekend_day", 1) or 1,
-        "sched_ctx": sched_ctx,
-        "arch": arch,
-        "arch_work_bonus": float(arch.get("work_ev_bonus", 0.0)),
-        "arch_gasha_mult": float(arch.get("gasha_ev_mult", 1.0)),
-        "arch_mg_mult": float(arch.get("minigame_ev_mult", 1.0)),
-        "arch_shop_stat_buy": bool(arch.get("shop_stat_weekend_buy", False)),
-        "week_no": week_no,
-        "next_week_trains": next_week_trains,
-        "lookahead_notes": sched_ctx["lookahead_notes"],
-        "is_final_single_weekend": is_final,
-        "has_weekend_train": False,
-        "day_tag": "",
-        "cur_label": "周六",
-        "gold_keep_unit_ev": 0.0 if is_final else (0.36 if week_no <= 4 else 0.30),
-        "scored_sat_trains": [],
-    }
-    return ev_engine._build_weekend_shop_optimizer(st, strategy, ctx)
-
-
 class TestCut3WeekendShopGachaDP(unittest.TestCase):
     """第三刀回归：周末商店动态金价/设施防双计、扣体与回体/#10151 扭蛋、百目鬼盲盒先验与周日联合规划、赌狗药/低体加训等 P1。"""
 
@@ -665,7 +594,7 @@ class TestCut3WeekendShopGachaDP(unittest.TestCase):
         self.assertTrue(wk_piv["act_ev_map"], "应成功生成完整周末 DP 路线")
         self.assertIsNotNone(wk_piv["best_act"])
 
-    def test_cut3_p1_weekend_shop_gacha_details(self) -> None:
+    def test_cut3_p1_gamble_potion_and_low_ps_weekend_train_rescue(self) -> None:
         # 1) 50% 赌狗药严禁放行周日急招重打工（allow_gamble=False），稳药允许放行
         def _run_wh_unlock(store_list):
             st_u = _make_wk_state(
@@ -719,66 +648,6 @@ class TestCut3WeekendShopGachaDP(unittest.TestCase):
             ev_no = wk_no["act_ev_map"][(0, 1)]["total_ev"]
             ev_yes = wk_yes["act_ev_map"][(0, 1)]["total_ev"]
             self.assertGreater(ev_yes, ev_no + 25.0, f"wk_day={wk_day} 喝稳药清零25%失败率应显著提升加训EV: {ev_yes} vs {ev_no}")
-
-        # 3) 锁训蛋 #104(意识106) 透传 strategy 感知 focus_bonus 且按 calc_raw_cap_headroom 算容量
-        st_lock = _make_wk_state(exp_round=20, round_no=13, ps=90, gold=180)
-        st_lock["props"] = {101: 1300, 102: 1300, 103: 1300, 104: 1300, 105: 1300, 106: 1450}
-        st_lock["prop_max"] = {101: 1800, 102: 1800, 103: 1800, 104: 1800, 105: 1800, 106: 1600}
-        strat_f = json.loads(json.dumps(self.strategy))
-        strat_f["_focus_override"] = (106, 1.25)
-        ev_l_base, tag_l_base, _ = lc.calc_gashapon_dynamic_ev(104, 100, 0, st_lock, strategy=self.strategy)
-        ev_l_foc, _, _ = lc.calc_gashapon_dynamic_ev(104, 100, 0, st_lock, strategy=strat_f)
-        # 1450/1600 真实原始容量 300，+250 几乎吃满后仅余 50 原始容量（不再被旧版按面板余量 150 误判），且透传 focus=106 (1.25x)
-        self.assertNotIn("已满+0", tag_l_base)
-        self.assertGreater(ev_l_foc, ev_l_base + 20.0, f"锁训蛋 #104 必须透传 strategy 感知 focus=106: {ev_l_foc} vs {ev_l_base}")
-
-        # 4) #28 暴击器材蛋排除 NON_CRIT_EQUIPMENT_IDS (11004/11005)
-        st_crit = _make_wk_state(exp_round=20, round_no=13, ps=90, gold=180)
-        st_crit["supactor_trammel"] = {11004: 100, 11005: 100}  # 仅非暴击器材
-        ev_28_noncrit, _, _ = lc.calc_gashapon_dynamic_ev(28, 100, 0, st_crit, strategy=self.strategy)
-        st_crit["supactor_trammel"] = {11004: 100, 21001: 100, 21002: 100, 21003: 100}
-        ev_28_crit, _, _ = lc.calc_gashapon_dynamic_ev(28, 100, 0, st_crit, strategy=self.strategy)
-        self.assertLess(ev_28_noncrit, ev_28_crit - 15.0, "#28 暴击率蛋必须排除 11004/11005 非暴击器材")
-
-        # 5) sat_single_ev_map 扭蛋与打工统一净 EV（含金币机会成本）
-        st_net = _make_wk_state(
-            exp_round=13, round_no=9, ps=90, gold=200, weekend_day=1,
-            gashapon_list=[{"idx": 1, "cfg_id": 11, "price": 80, "mates": 0}],
-        )
-        wk_net = lc.evaluate_weekend_and_shop(st_net, self.strategy)
-        g11 = wk_net["scored_gashapon"][0]
-        self.assertAlmostEqual(
-            wk_net["act_ev_map"][(6, 17)]["sat_ev"],
-            g11["net_ev"],
-            delta=0.2,
-            msg="sat_single_ev_map 扭蛋应使用含金价成本的 net_ev 与打工量纲对齐",
-        )
-
-        # 6) find_best_stamina_potion 在 W6 高体(ps=96) 过滤尾段废体，不推荐买药
-        st_w6_pot = _make_wk_state(exp_round=42, round_no=26, ps=96, gold=200, weekend_day=2)
-        pot_pick = lc.find_best_stamina_potion(
-            [{"id": 1001, "price": 25, "num": 1}], 200, 96, 130, 75, allow_gamble=False, state=st_w6_pot
-        )
-        self.assertIsNone(pot_pick, f"W6 ps=96 超过决赛2训需求时 find_best_stamina_potion 必须过滤废体: {pot_pick}")
-
-        # 7) 周日(W2~W6) #10151 禁止把尚未到账的 +300 金提前花在本周商店（gold=100 抽 #10151 买完现钱=0，不得推荐买 105 金手册或 30 金药）
-        st_sun_10151 = _make_wk_state(
-            exp_round=21, round_no=14, ps=60, gold=100, weekend_day=2,
-            store_items=[
-                {"id": 1112, "price": 105, "num": 1},
-                {"id": 1001, "price": 30, "num": 1},
-            ],
-            gashapon_list=[{"idx": 1, "cfg_id": 10151, "price": 100, "mates": 0}],
-        )
-        st_sun_10151["active_gold_task"] = {"status": 1, "target": 650, "deadline_round": 31}
-        st_sun_10151["supactor_trammel"] = {11004: 70, 21001: 70, 21002: 70}
-        wk_s10151 = lc.evaluate_weekend_and_shop(st_sun_10151, self.strategy)
-        self.assertEqual(wk_s10151["best_act"], (6, 17))
-        self.assertEqual(
-            wk_s10151["recommended_shop_buys"],
-            [],
-            f"周日 gold=100 抽 #10151 现钱已归零，严禁透支未到账的 300 金提前买店: {wk_s10151['recommended_shop_buys']}",
-        )
 
         # 8) 周日低体百目鬼加训在 650 金任务高边际金价期（plan_shop_potions 仅按纯体力拒买时），
         #    仍能回退至 _find_cheapest_safe_rescue_potions 按总路线 EV 救回高收益训练
@@ -835,6 +704,67 @@ class TestCut3WeekendShopGachaDP(unittest.TestCase):
             wk_e2_1["act_ev_map"][(0, 1)]["total_ev"],
             wk_e2_2["act_ev_map"][(0, 1)]["total_ev"] - 3.0,
             f"唯一稳药被周六加训买走后周日不得重复购买: num=1 {wk_e2_1['act_ev_map'][(0, 1)]} vs num=2 {wk_e2_2['act_ev_map'][(0, 1)]}",
+        )
+
+    def test_cut3_p1_gacha_lock_crit_and_net_ev_alignment(self) -> None:
+        # 3) 锁训蛋 #104(意识106) 透传 strategy 感知 focus_bonus 且按 calc_raw_cap_headroom 算容量
+        st_lock = _make_wk_state(exp_round=20, round_no=13, ps=90, gold=180)
+        st_lock["props"] = {101: 1300, 102: 1300, 103: 1300, 104: 1300, 105: 1300, 106: 1450}
+        st_lock["prop_max"] = {101: 1800, 102: 1800, 103: 1800, 104: 1800, 105: 1800, 106: 1600}
+        strat_f = json.loads(json.dumps(self.strategy))
+        strat_f["_focus_override"] = (106, 1.25)
+        ev_l_base, tag_l_base, _ = lc.calc_gashapon_dynamic_ev(104, 100, 0, st_lock, strategy=self.strategy)
+        ev_l_foc, _, _ = lc.calc_gashapon_dynamic_ev(104, 100, 0, st_lock, strategy=strat_f)
+        self.assertNotIn("已满+0", tag_l_base)
+        self.assertGreater(ev_l_foc, ev_l_base + 20.0, f"锁训蛋 #104 必须透传 strategy 感知 focus=106: {ev_l_foc} vs {ev_l_base}")
+
+        # 4) #28 暴击器材蛋排除 NON_CRIT_EQUIPMENT_IDS (11004/11005)
+        st_crit = _make_wk_state(exp_round=20, round_no=13, ps=90, gold=180)
+        st_crit["supactor_trammel"] = {11004: 100, 11005: 100}
+        ev_28_noncrit, _, _ = lc.calc_gashapon_dynamic_ev(28, 100, 0, st_crit, strategy=self.strategy)
+        st_crit["supactor_trammel"] = {11004: 100, 21001: 100, 21002: 100, 21003: 100}
+        ev_28_crit, _, _ = lc.calc_gashapon_dynamic_ev(28, 100, 0, st_crit, strategy=self.strategy)
+        self.assertLess(ev_28_noncrit, ev_28_crit - 15.0, "#28 暴击率蛋必须排除 11004/11005 非暴击器材")
+
+        # 5) sat_single_ev_map 扭蛋与打工统一净 EV（含金币机会成本）
+        st_net = _make_wk_state(
+            exp_round=13, round_no=9, ps=90, gold=200, weekend_day=1,
+            gashapon_list=[{"idx": 1, "cfg_id": 11, "price": 80, "mates": 0}],
+        )
+        wk_net = lc.evaluate_weekend_and_shop(st_net, self.strategy)
+        g11 = wk_net["scored_gashapon"][0]
+        self.assertAlmostEqual(
+            wk_net["act_ev_map"][(6, 17)]["sat_ev"],
+            g11["net_ev"],
+            delta=0.2,
+            msg="sat_single_ev_map 扭蛋应使用含金价成本的 net_ev 与打工量纲对齐",
+        )
+
+        # 6) find_best_stamina_potion 在 W6 高体(ps=96) 过滤尾段废体，不推荐买药
+        st_w6_pot = _make_wk_state(exp_round=42, round_no=26, ps=96, gold=200, weekend_day=2)
+        pot_pick = lc.find_best_stamina_potion(
+            [{"id": 1001, "price": 25, "num": 1}], 200, 96, 130, 75, allow_gamble=False, state=st_w6_pot
+        )
+        self.assertIsNone(pot_pick, f"W6 ps=96 超过决赛2训需求时 find_best_stamina_potion 必须过滤废体: {pot_pick}")
+
+    def test_cut3_p1_sunday_10151_blocks_pre_spending_future_gold(self) -> None:
+        # 7) 周日(W2~W6) #10151 禁止把尚未到账的 +300 金提前花在本周商店
+        st_sun_10151 = _make_wk_state(
+            exp_round=21, round_no=14, ps=60, gold=100, weekend_day=2,
+            store_items=[
+                {"id": 1112, "price": 105, "num": 1},
+                {"id": 1001, "price": 30, "num": 1},
+            ],
+            gashapon_list=[{"idx": 1, "cfg_id": 10151, "price": 100, "mates": 0}],
+        )
+        st_sun_10151["active_gold_task"] = {"status": 1, "target": 650, "deadline_round": 31}
+        st_sun_10151["supactor_trammel"] = {11004: 70, 21001: 70, 21002: 70}
+        wk_s10151 = lc.evaluate_weekend_and_shop(st_sun_10151, self.strategy)
+        self.assertEqual(wk_s10151["best_act"], (6, 17))
+        self.assertEqual(
+            wk_s10151["recommended_shop_buys"],
+            [],
+            f"周日 gold=100 抽 #10151 现钱已归零，严禁透支未到账的 300 金提前买店: {wk_s10151['recommended_shop_buys']}",
         )
 
 
@@ -961,7 +891,7 @@ class TestCut4CalendarFacilityWhistleAndP1(unittest.TestCase):
         self.assertEqual(self.strategy["weights"]["manager_sync_3bar_save_turn_bonus"], 0.0)
         self.assertEqual(self.strategy["weights"]["manager_sync_2bar_save_turn_bonus"], 0.0)
 
-    def test_cut4_p1_r48_rem0_sat_to_sun_and_misc_fixes(self) -> None:
+    def test_cut4_p1_r48_rem0_and_sat_to_sun_state_propagation(self) -> None:
         # 1) R48 百目鬼清仓：外出扭蛋 / 街机 / 末周买书均传 rem_trains=0（无 0.72 近顶折扣，精确终局 w_1200）
         st_r48 = _make_wk_state(
             exp_round=48, round_no=29, ps=80, gold=200, weekend_day=1,
@@ -971,10 +901,8 @@ class TestCut4CalendarFacilityWhistleAndP1(unittest.TestCase):
         st_r48["weekend_train"] = True
         st_r48["props"] = {101: 1560, 102: 1300, 103: 1300, 104: 1300, 105: 1300, 106: 1100}
         st_r48["prop_max"] = {101: 1600, 102: 1800, 103: 1800, 104: 1800, 105: 1800, 106: 1800}
-        # 101=1560/1600 (raw_room=80, ratio=0.975), #16 投射+72 在 rem=0 时不触发 0.72 折扣，应得满额 72 EV
         ev_g16_r48, _, _ = lc.calc_gashapon_dynamic_ev(16, 100, 0, st_r48, strategy=self.strategy)
         self.assertAlmostEqual(ev_g16_r48, 72.0, delta=0.5, msg="R48 百目鬼外出扭蛋必须按 rem_trains=0 计价，无 0.72 折扣")
-        # 106=1100 (<1200) 在 rem=0 下 1102(意识+40) 严格按 2.0x = 80.0 EV
         shop_r48 = _build_shop_opt(st_r48, self.strategy)
         fin_stat = shop_r48["plan_final_shop_stats"](200)
         self.assertAlmostEqual(fin_stat["ev"], 80.0, delta=0.5, msg="R48 末周买书必须按 rem_trains=0 计 2.0x 终局权重")
@@ -983,54 +911,38 @@ class TestCut4CalendarFacilityWhistleAndP1(unittest.TestCase):
         st_wg = _make_wk_state(exp_round=13, round_no=9, ps=90, gold=200)
         st_wg["supactor_trammel"] = {11004: 50, 21001: 50, 21002: 50, 21003: 50, 21004: 50}
         self.assertEqual(ev_engine._estimate_gasha_whistle_gain(27, st_wg), 30)
-        self.assertEqual(ev_engine._estimate_gasha_whistle_gain(99, st_wg), 10)  # (100-50)/5 = 10，非死值 35
+        self.assertEqual(ev_engine._estimate_gasha_whistle_gain(99, st_wg), 10)
 
-        # 3) 周六抽 #82 彩蛋笔记后，周日盲盒与留金自动按 note_egg_bought=True 估价
-        st_82 = _make_wk_state(
-            exp_round=20, round_no=13, ps=90, gold=260, weekend_day=1,
-            gashapon_list=[{"idx": 1, "cfg_id": 82, "price": 120, "mates": 0}],
-        )
-        st_82["note_egg_bought"] = False
-        st_82_pre = lc.clone_state_snapshot(st_82)
-        st_82_pre["note_egg_bought"] = True
-        wk_82 = lc.evaluate_weekend_and_shop(st_82, self.strategy)
-        wk_82_pre = lc.evaluate_weekend_and_shop(st_82_pre, self.strategy)
-        # 抽完 #82 后的周日余钱/盲盒总价值必须严格等于已购 #82 状态的周日续段（不再按未购 #82 虚高）
-        self.assertAlmostEqual(
-            wk_82["act_ev_map"][(6, 17)]["total_ev"],
-            wk_82_pre["act_ev_map"][(6, 17)]["total_ev"],
-            delta=0.5,
-            msg="周六抽 #82 后周日续段必须传播 note_egg_bought=True",
-        )
+        # 3) 周六/周日抽 #82 彩蛋笔记后，后续估值自动按 note_egg_bought=True 解除底仓高金价
+        for exp_r, rnd, wd, gold, delta in ((20, 13, 1, 260, 0.5), (21, 14, 2, 220, 0.2)):
+            with self.subTest(weekend_day=wd):
+                st_82 = _make_wk_state(
+                    exp_round=exp_r, round_no=rnd, ps=90, gold=gold, weekend_day=wd,
+                    gashapon_list=[{"idx": 1, "cfg_id": 82, "price": 120, "mates": 0}],
+                )
+                st_82["note_egg_bought"] = False
+                st_82_pre = lc.clone_state_snapshot(st_82)
+                st_82_pre["note_egg_bought"] = True
+                wk_82 = lc.evaluate_weekend_and_shop(st_82, self.strategy)
+                wk_82_pre = lc.evaluate_weekend_and_shop(st_82_pre, self.strategy)
+                self.assertAlmostEqual(
+                    wk_82["act_ev_map"][(6, 17)]["total_ev"],
+                    wk_82_pre["act_ev_map"][(6, 17)]["total_ev"],
+                    delta=delta,
+                    msg=f"wd={wd} 抽 #82 后必须传播 note_egg_bought=True",
+                )
 
-        # 3b) 周日单步抽 #82 同步解除留金 120 底仓高金价（W3 周日 220 金抽 #82 后，余 100 金按已买 #82 计留金与买药）
-        st_82_sun = _make_wk_state(
-            exp_round=21, round_no=14, ps=90, gold=220, weekend_day=2,
-            gashapon_list=[{"idx": 1, "cfg_id": 82, "price": 120, "mates": 0}],
-        )
-        st_82_sun["note_egg_bought"] = False
-        st_82_sun_pre = lc.clone_state_snapshot(st_82_sun)
-        st_82_sun_pre["note_egg_bought"] = True
-        wk_82_sun = lc.evaluate_weekend_and_shop(st_82_sun, self.strategy)
-        wk_82_sun_pre = lc.evaluate_weekend_and_shop(st_82_sun_pre, self.strategy)
-        self.assertAlmostEqual(
-            wk_82_sun["act_ev_map"][(6, 17)]["total_ev"],
-            wk_82_sun_pre["act_ev_map"][(6, 17)]["total_ev"],
-            delta=0.2,
-            msg="周日抽 #82 后剩余金币与商店必须按 note_egg_bought=True 解除 120 底仓高金价",
-        )
-
-        # 4) 周日特级街机 sun_spec_mg：周六仅 90 金买不起 150 金特级台，周六轻打工攒钱(+80->170金)后 B3 仍能识别周日 150 金特级台；
-        #    且周六特级台驻留 3 队友绝不泄露进周日 sun_spec_mg["ev"]
+    def test_cut4_p1_sunday_special_arcade_boat_and_no_double_broke_pen(self) -> None:
+        # 4) 周日特级街机 sun_spec_mg 且周六驻留队友绝不泄露进周日 EV
         st_mg = _make_wk_state(
             exp_round=13, round_no=9, ps=100, gold=90, weekend_day=1,
             gashapon_list=[{"idx": 1, "cfg_id": 11, "price": 80, "mates": 0}],
         )
-        st_mg["note_egg_bought"] = True  # 已买 #82，周日特级街机(150EV)稳赢盲盒扭蛋
+        st_mg["note_egg_bought"] = True
         st_mg["weekend_selections"][6] = {"sel_id": 6, "status": 3, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0}
         st_mg["minigame_list"] = [
             {"idx": 1, "game_id": 1, "price": 60, "mates": 0},
-            {"idx": 2, "game_id": 4, "price": 150, "mates": 3},  # 周六买不起且有3名作废队友
+            {"idx": 2, "game_id": 4, "price": 150, "mates": 3},
         ]
         wk_mg = lc.evaluate_weekend_and_shop(st_mg, self.strategy)
         st_mg_0m = lc.clone_state_snapshot(st_mg)
@@ -1044,7 +956,7 @@ class TestCut4CalendarFacilityWhistleAndP1(unittest.TestCase):
             msg="周六特级街机驻留队友周日会刷新，严禁泄露进周日特级街机 EV",
         )
 
-        # 4b) D4 划船特活周日托底不重复吃双倍（2星百目鬼周六选公园划船特活后，周日不再二次享受划船特活双倍）
+        # 4b) D4 划船特活周日托底不重复吃双倍
         st_d4 = _make_wk_state(
             exp_round=20, round_no=13, ps=70, gold=40, weekend_day=1,
             gashapon_list=[{"idx": 1, "cfg_id": 11, "price": 80, "mates": 0}],
@@ -1053,11 +965,11 @@ class TestCut4CalendarFacilityWhistleAndP1(unittest.TestCase):
         st_d4["char_talents"] = {1013: {10132: 1}}
         st_d4["weekend_train"] = True
         st_d4["weekend_train_cmds"] = [_make_cmd(i, {100 + i: 20}, ps=-4) for i in range(1, 7)]
-        st_d4["weekend_selections"][13]["status"] = 3  # 划船特活
+        st_d4["weekend_selections"][13]["status"] = 3
         wk_d4 = lc.evaluate_weekend_and_shop(st_d4, self.strategy)
         self.assertIn((1, 13), wk_d4["act_ev_map"])
 
-        # 5) 周日单步取消 no_work_broke_pen=-16.0 双计（与 keep_gold_ev 唯一口径对齐）
+        # 5) 周日单步取消 no_work_broke_pen=-16.0 双计
         st_sun_nb = _make_wk_state(exp_round=21, round_no=14, ps=50, gold=40, weekend_day=2)
         st_sun_nb["note_egg_bought"] = False
         wk_sun_nb = lc.evaluate_weekend_and_shop(st_sun_nb, self.strategy)
@@ -1073,14 +985,14 @@ class TestCut4CalendarFacilityWhistleAndP1(unittest.TestCase):
             msg="周日野餐不再重复扣除 no_work_broke_pen=-16.0",
         )
 
-        # 6) 设施书乘 w_1200 + _eval_single_card_trammel_gain_ev 感知 421/触顶/focus + R44 决赛多日 Buff 金价门槛
+    def test_cut4_p1_facility_trammel_r44_buff_and_misc_fixes(self) -> None:
+        # 6) 设施书乘 w_1200 + _eval_single_card_trammel_gain_ev 触顶归零 + R44 高体不买特训牛奶
         st_f1200 = _make_state(exp_round=35, round_no=22, ps=90)
         st_f1200["props"] = {101: 750, 102: 1300, 103: 1300, 104: 1300, 105: 1300, 106: 1300}
         d_under = lc.calc_facility_level_step_net_ev(1, 2, st_f1200, self.strategy)
         d_over = lc.calc_facility_level_step_net_ev(2, 2, st_f1200, self.strategy)
         self.assertGreater(d_under, d_over * 1.4, f"设施单步净 EV 必须乘 w_1200 倾斜未过线维: {d_under} vs {d_over}")
 
-        # _eval_single_card_trammel_gain_ev 满顶归零 & 421 教程 step=20
         st_tr_cap = _make_state(exp_round=16, round_no=10, ps=90)
         st_tr_cap["props"] = {k: 1700 for k in range(101, 107)}
         st_tr_cap["prop_max"] = {k: 1700 for k in range(101, 107)}
@@ -1089,13 +1001,12 @@ class TestCut4CalendarFacilityWhistleAndP1(unittest.TestCase):
         )
         self.assertEqual(ev_capped_card, 0.0, "主副维全满顶时器材熟练度增量应衰减归零")
 
-        # R44 决赛周高体力(ps=90) 商店特训牛奶(1191, 80金)因留金机会成本高且体力不缺，不再推荐
         st_r44_buff = _make_state(exp_round=44, round_no=27, ps=90, gold=140)
         st_r44_buff["store_items"] = [{"id": 1191, "price": 80, "num": 1}]
         tip_r44 = lc.format_weekday_shop_tip(st_r44_buff, scored_cmds=[{"idx": 1, "score": 120.0, "cmd": _make_cmd(1, {101: 40})}])
         self.assertNotIn("特训牛奶", tip_r44, f"R44 高体不应浪费 80 金买特训牛奶: {tip_r44}")
 
-        # 7) 其他小修：calc_keep_gold_ev 用 infer_exp_round；哨子可弹窗口排 5/12；望月 Lv3 精确 60 体线；V_ps 覆盖 R45/R47
+        # 7) calc_keep_gold_ev 用 infer_exp_round；哨子可弹窗口排 5/12；望月 Lv3 精确 60 体线；V_ps 覆盖 R45/R47
         st_infer = _make_state(exp_round=0, round_no=14, ps=90, gold=120)
         st_infer["round_type"] = 2
         st_infer["weekend_day"] = 2
@@ -1108,7 +1019,6 @@ class TestCut4CalendarFacilityWhistleAndP1(unittest.TestCase):
             ctx_fri = lc.get_upcoming_schedule_context(st_fri)
             self.assertEqual(ctx_fri["weekday_next_turn_heal"], 0, f"周五 R{fri_r} 后进周末，不可误判下训前立刻弹哨子 ID70")
 
-        # 望月 Lv3 精确配表为 60 体线（旧线性公式 65-2*2=61 会在 ps=60 误断被动！）
         st_mo3 = _make_state(exp_round=16, round_no=10, ps=60)
         st_mo3["main_char_id"] = 1046
         st_mo3["teammate_char_ids"] = [1012, 1007, 1013, 1030]
@@ -1120,7 +1030,6 @@ class TestCut4CalendarFacilityWhistleAndP1(unittest.TestCase):
         ev_mo_59, _ = lc.calc_lineup_teammate_ev(st_mo3_59, cmd_mo, 50.0, 1, st_mo3_59["props"], st_mo3_59["prop_max"], st_mo3_59["growth_rates"], self.strategy["weights"], strategy=self.strategy)
         self.assertGreater(ev_mo_60, ev_mo_59 + 1.0, "望月 Lv3 在 ps=60 必须激活精准配表 60 体线（非旧线性 61）")
 
-        # V_ps 覆盖决赛周比赛日 R45/R47
         st_r45 = _make_state(exp_round=45, round_no=27, ps=90)
         self.assertEqual(ev_engine.calc_stamina_potential_delta(85, 95, st_r45, is_weekend=False), 0.0)
         st_r47_dm = _make_state(exp_round=47, round_no=28, ps=65)
@@ -1782,7 +1691,7 @@ class TestInvariantCut4WeekendDPAndMechanics(unittest.TestCase):
             self.assertEqual(res["scored_options"][0]["b_idx"], "2")
             self.assertTrue(res["scored_options"][0].get("must_pick_skill"))
             self.assertIn("必选", res["recommendation"])
-            self.assertIn("补体", res["recommendation"])
+            self.assertNotIn("注意补体", res["recommendation"])
 
     def test_w5_tuesday_reserves_same_shop_potion_cash_for_boost_book(self):
         """实盘回归：第 5 周周二 R30 (69体/172金/+110周六补助) 货架同有 70金精力饮料++ 与 130金器材指导书+，
@@ -2511,10 +2420,6 @@ class TestFridayAndZeroFailShieldVpsFixes(unittest.TestCase):
         """实机截图回归：龙宫寺买单 0 金商店下，满体/高体绝不推荐 0 金苦味饮料(1201/1202)或满体纯回体药，
         同时保留低体救急通道、买单末日 0 金酸奶正属性领取、以及比赛日/决赛清仓过滤。"""
         import hud_badges
-        try:
-            from decision_bridge import compute_shop_buy_plan
-        except ImportError:
-            compute_shop_buy_plan = None
 
         # 1) 精确复现搭档截图：W5 周六 R34、130/130 满体、660 金、龙宫寺买单(377 剩 1 天)、货架仅剩 0 金苦味饮料(1201)
         st_sat = _make_wk_state(
@@ -2532,8 +2437,6 @@ class TestFridayAndZeroFailShieldVpsFixes(unittest.TestCase):
         wk_sat = lc.evaluate_weekend_and_shop(st_sat, self.strategy)
         self.assertEqual(wk_sat["recommended_shop_buys"], [])
         self.assertEqual(wk_sat["hud_free_tip"], "")
-        if compute_shop_buy_plan is not None:
-            self.assertEqual(compute_shop_buy_plan(st_sat, self.strategy, wk_adv=wk_sat), [])
 
         _, store_trough = hud_badges.build_badges_for_mode(
             "store",

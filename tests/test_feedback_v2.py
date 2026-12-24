@@ -8,13 +8,13 @@ from __future__ import annotations
 
 import base64
 import gc
-import inspect
 import io
 import json
 import os
 import sys
 import tempfile
 import unittest
+import zipfile
 from unittest import mock
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -324,6 +324,127 @@ class TestFeedbackV2ContractsAndCore(unittest.TestCase):
         self.assertEqual(captured["body"]["source"], "dashboard")
         self.assertIn("hidden (切窗前: ycjm01)", captured["body"]["env_markdown"])
 
+    def test_feedback_super_diag_zip_compact_log_and_worker_relay(self) -> None:
+        import dashboard_server as ds
+        import live_coach as lc
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_fp = os.path.join(tmp, "11_27___12_30_00___log.txt")
+            sample_log = (
+                "UnityEngine.Logger:Log(LogType, Object)\n"
+                "XLua.DelegateBridge:PCall(IntPtr, Int32, Int32, Int32)\n"
+                "request_call:    education.cs_start_education    {initactor_cfg_id = 1020}\n"
+                "request_call:    cs_heartbeat    {}\n"
+                r"[11-27 12:31:00]:[INFO] path=C:\Users\SecretPlayer\Desktop\LQSN" + "\n"
+                "[EDU_MODEL]_LoadStory:    70    器材加成-70熟练度    0\n"
+                "[11-27 12:35:00]:[INFO]    [NETWORK]    dispatch:    education.sc_education_result    {\n"
+                "  new_rank = 10520,\n"
+                "  new_record = true\n"
+                "}\n"
+            )
+            with open(log_fp, "w", encoding="utf-8") as f:
+                f.write(sample_log)
+
+            compact = ir.extract_compact_run_log(log_fp, max_chars=8000)
+            self.assertIn("education.cs_start_education", compact)
+            self.assertIn("器材加成-70熟练度", compact)
+            self.assertIn("new_rank = 10520", compact)
+            self.assertNotIn("UnityEngine.Logger", compact)
+            self.assertNotIn("cs_heartbeat", compact)
+            self.assertNotIn("SecretPlayer", compact)
+
+            st = lc.make_initial_state()
+            st["round"] = 5
+            st["fired_70"] = True
+            snap = ir.build_state_snapshot(st)
+            self.assertEqual(snap["round"], 5)
+            self.assertTrue(snap["fired_70"])
+
+            diag = ir.collect_diagnostic_info({"active_view_mode": "ycjm01", "round": 5})
+            zpath = ir.export_diagnostic_zip(
+                diag,
+                log_path=log_fp,
+                out_dir=tmp,
+                hud_config={"diegetic_mode": True},
+                state_snapshot=snap,
+            )
+            with zipfile.ZipFile(zpath, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("diagnostic_env.json", names)
+                self.assertIn("state_snapshot.json", names)
+                self.assertIn("edu_log_compact.txt", names)
+                self.assertIn("log_tail_sanitized.txt", names)
+
+            captured: dict = {}
+
+            def _fake_urlopen(req, timeout=15.0):
+                captured["url"] = req.full_url
+                captured["headers"] = dict(req.header_items())
+                captured["body"] = json.loads(req.data.decode("utf-8"))
+                return FakeUrlopenResponse(
+                    {"ok": True, "issue_number": 42, "issue_url": "https://github.com/EjuneG/HoopCoach/issues/42"}
+                )
+
+            with mock.patch.object(ir.urllib.request, "urlopen", side_effect=_fake_urlopen):
+                ok, res = ir.submit_feedback_via_worker(
+                    "https://hoopcoach.example.workers.dev",
+                    "bug",
+                    "测试标题",
+                    "测试描述",
+                    diag,
+                    include_diag=True,
+                    state_snapshot=snap,
+                    log_path=log_fp,
+                    app_key="demo-key",
+                )
+            self.assertTrue(ok)
+            self.assertEqual(res["issue_number"], 42)
+            self.assertEqual(captured["url"], "https://hoopcoach.example.workers.dev/api/feedback")
+            self.assertEqual(captured["headers"].get("X-app-key"), "demo-key")
+            self.assertIn("education.cs_start_education", captured["body"]["compact_log"])
+            self.assertIn('"fired_70": true', captured["body"]["state_snapshot"])
+
+            engine = ds.DashboardEngine()
+            zbytes, zname = ds.build_dashboard_diagnostic_zip_bytes(engine, live_monitor=None)
+            self.assertTrue(zname.startswith("hoopcoach_dashboard_diag_"))
+            with zipfile.ZipFile(io.BytesIO(zbytes), "r") as zf:
+                self.assertIn("diagnostic_env.json", zf.namelist())
+                self.assertIn("detailed_runs_sanitized.json", zf.namelist())
+
+    def test_feedback_dialog_high_dpi_geometry_and_bottom_pinned(self) -> None:
+        """高 DPI（4K 1.5x / 1080p 1.5x / 矮屏）弹窗尺寸自适应。"""
+        w4k, h4k, mw4k, mh4k = ir.compute_feedback_dialog_geometry(
+            1.5, 3840, 2100, has_auto_banner=True
+        )
+        self.assertGreater(w4k, 700)
+        self.assertGreater(h4k, 900)
+        self.assertLessEqual(mw4k, w4k)
+        self.assertLessEqual(mh4k, h4k)
+
+        w1080, h1080, _, _ = ir.compute_feedback_dialog_geometry(
+            1.5, 1920, 1032, has_auto_banner=True
+        )
+        self.assertLessEqual(w1080, 1920 - 40)
+        self.assertLessEqual(h1080, 1032 - 48)
+
+        w768, h768, mw768, mh768 = ir.compute_feedback_dialog_geometry(
+            1.25, 1366, 720, has_auto_banner=True
+        )
+        self.assertLessEqual(h768, 720 - 48)
+        self.assertLessEqual(mh768, h768)
+        self.assertLessEqual(mw768, w768)
+
+    def test_sanitize_text_redacts_custom_app_dir(self) -> None:
+        """非 Users 盘自定义路径同步脱敏为 <APP_DIR>。"""
+        with mock.patch.object(pc, "BASE_DIR", r"E:\dev\HoopCoach\HoopCoach"), \
+             mock.patch.object(pc, "IS_WINDOWS", True):
+            raw = 'File "e:\\dev\\HoopCoach\\HoopCoach\\src\\win_launcher.py", line 3126'
+            cleaned = ir.sanitize_text(raw)
+            self.assertNotIn("E:\\dev", cleaned)
+            self.assertNotIn("e:\\dev", cleaned)
+            self.assertIn("<APP_DIR>", cleaned)
+            self.assertIn("win_launcher.py", cleaned)
+
 
 class TestFeedbackV2DesktopDialogTk(unittest.TestCase):
     def setUp(self) -> None:
@@ -339,10 +460,47 @@ class TestFeedbackV2DesktopDialogTk(unittest.TestCase):
             pass
 
     def test_layout_guard_preserved(self) -> None:
-        src = inspect.getsource(ir.open_feedback_dialog)
-        idx_footer = src.index('footer_wrap.pack(side="bottom"')
-        idx_body = src.index('body_wrap.pack(side="top", fill="both", expand=True')
-        self.assertLess(idx_footer, idx_body)
+        """通过真实 Tk 布局契约确保底部操作栏在主容器先占位锚定、且在矮窗口下仍位于正文下方不被挤出。"""
+        def _direct_child_of(widget, ancestor):
+            cur = widget
+            while cur is not None and cur.master is not None:
+                if cur.master is ancestor:
+                    return cur
+                cur = cur.master
+            return None
+
+        dlg = ir.open_feedback_dialog(self.root, is_dark=False)
+        try:
+            st = dlg.feedback_state
+            dlg.geometry("580x500+10000+10000")
+            self.root.update()
+
+            submit_btn = st["btn_submit"]
+            footer_container = _direct_child_of(submit_btn, dlg)
+            body_container = _direct_child_of(st["txt_desc"], dlg)
+            self.assertIsNotNone(footer_container, "提交按钮必须挂在对话框顶层容器下")
+            self.assertIsNotNone(body_container, "正文输入框必须挂在对话框顶层容器下")
+            self.assertIsNot(footer_container, body_container)
+
+            # 关键布局顺序：footer_wrap 必须先于 body_wrap pack(side="bottom")，确保矮屏下提交栏不被挤出
+            self.assertEqual(footer_container.pack_info()["side"], "bottom")
+            self.assertEqual(body_container.pack_info()["side"], "top")
+            self.assertIn(str(body_container.pack_info()["expand"]), ("1", "True", "true"))
+            slaves = list(dlg.pack_slaves())
+            self.assertLess(slaves.index(footer_container), slaves.index(body_container))
+
+            # 实际几何断言：提交按钮底部不超出对话框可视底边，且位于正文容器下方
+            btn_top = submit_btn.winfo_rooty()
+            btn_bottom = btn_top + submit_btn.winfo_height()
+            dlg_bottom = dlg.winfo_rooty() + dlg.winfo_height()
+            body_bottom = body_container.winfo_rooty() + body_container.winfo_height()
+            self.assertGreaterEqual(btn_top, body_bottom - 2)
+            self.assertLessEqual(btn_bottom, dlg_bottom + 2)
+        finally:
+            dlg.feedback_state.clear()
+            dlg._feedback_img_refs.clear()
+            dlg.destroy()
+            gc.collect()
 
     def test_dialog_light_dark_chips_placeholder_screenshot_and_inpage_success(self) -> None:
         titlebar_calls: list[bool] = []
@@ -488,11 +646,6 @@ class TestFeedbackV2DesktopDialogTk(unittest.TestCase):
         """回归 #20：自绘悬浮卡点外部必关/点击项触发、穿透抓拍不挪位、截图原地提醒、Linux zenity 选图。"""
         import types
 
-        # 0. 源码守卫：已彻底移除原生 tk.Menu 与 tk_popup
-        src = inspect.getsource(ir.open_feedback_dialog)
-        self.assertNotIn("tk.Menu(", src)
-        self.assertNotIn("tk_popup(", src)
-
         shot_bytes = b""
         if Image is not None:
             buf = io.BytesIO()
@@ -548,7 +701,11 @@ class TestFeedbackV2DesktopDialogTk(unittest.TestCase):
             self.root.update_idletasks()
             pop = st["get_more_popup"]()
             self.assertIsNotNone(pop)
+            self.assertIsInstance(pop, ir.tk.Toplevel)
+            self.assertNotIsInstance(pop, ir.tk.Menu)
             self.assertTrue(bool(pop.overrideredirect()))
+            self.assertFalse(any(isinstance(ch, ir.tk.Menu) for ch in dlg.winfo_children()))
+            self.assertFalse(any(isinstance(ch, ir.tk.Menu) for ch in pop.winfo_children()))
             labels = [it["label"] for it in pop.menu_items]
             self.assertEqual(
                 labels,

@@ -655,284 +655,116 @@ class TestGachaChainOfflineReferenceImages(unittest.TestCase):
         """实机铁证回归(2026-12-14)：和歌「占星」超增强卡覆盖名称横幅、跨行词条与打折划价粘连全系闭集识别。"""
         # 1) 实机原图 OCR 行精确复现：超增强款 #10151 超前消费（占星框跨行折行 + 打折红贴纸 + '10090' 粘连价）
         real_10151 = [
-            "超增强款",
-            "占星",
-            "打工不减益,额外",
-            "获得100零用钱",
-            "立刻获取300零用钱。所",
-            "有打工的基础零用钱",
-            "队友属性大幅提升",
-            "打折",
-            "10090",
+            "超增强款", "占星", "打工不减益,额外", "获得100零用钱",
+            "立刻获取300零用钱。所", "有打工的基础零用钱", "队友属性大幅提升", "打折", "10090",
         ]
         r151 = gvp.match_gacha_card_from_text(real_10151, tier_color="gold")
         self.assertTrue(r151["matched"])
-        self.assertEqual(r151["base_cfg_id"], 10151)
-        self.assertEqual(r151["cfg_id"], 1015100)
-        self.assertEqual(r151["upgrade_tier"], 2)
-        self.assertEqual(r151["price"], 90)
-        self.assertEqual(r151["title"], "")
+        self.assertEqual((r151["base_cfg_id"], r151["cfg_id"], r151["upgrade_tier"], r151["price"], r151["title"]), (10151, 1015100, 2, 90, ""))
         self.assertIn("打工不减益", r151["enh_line"])
         self.assertIn("获得100零用钱", r151["enh_line"])
         self.assertEqual(r151.get("visual_override", {}).get("extra_gold"), 100)
         self.assertTrue(r151.get("visual_override", {}).get("no_work_penalty"))
 
-        # 2) 全 89 种代表性占星超增强无标题卡（覆盖易冲突/易吞首行数值的类型与多种打折划价格式）
-        astro_cases = [
-            # 单项属性增加++ (无标题首行即 +72，占星框内带 +14/+20 绝不可污染正文分档！)
-            (
-                ["超增强款", "占星", "该属性+14,一项推荐属性+20", "主力弹跳+72,队友属性大幅提升", "打折", "100 85"],
-                "gold",
-                17,
-                11017,
-                85,
-            ),
-            # 全属性增加+ (紫档 +6，占星 +4)
-            (
-                ["超增强款", "占星", "全属性+4", "主力全属性+6,队友属性中幅提升", "8072"],
-                "purple",
-                2,
-                11002,
-                72,
-            ),
-            # 属性升级包++ (无标题 +40 与 训练等级+3)
-            (
-                ["超增强款", "占星", "该属性+24", "投射+40,投射训练等级+3,队友属性大幅提升", "100"],
-                "gold",
-                52,
-                11052,
-                100,
-            ),
-            # 推荐属性++ (无标题，占星 +17 不污染 +36 分档)
-            (
-                ["超增强款", "占星", "推荐属性+17", "主力两项推荐属性+36,队友属性大幅提升", "10090"],
-                "gold",
-                1127,
-                112700,
-                90,
-            ),
-            # 精力恢复 (蓝档立即回40精力，占星立即再回40精力)
-            (
-                ["超增强款", "占星", "立即再回40精力", "立即回40精力,之后连续4天每天回10精力", "6048"],
-                "blue",
-                22,
-                11022,
-                48,
-            ),
-            # 精力恢复++ (金档，占星精力上限+40)
-            (
-                ["超增强款", "占星", "精力上限+40", "立即回90精力,之后连续4天每天回30精力", "100"],
-                "gold",
-                24,
-                11024,
-                100,
-            ),
-            # 单项专注 (蓝档运控专注，占星无需耗尽精力，精力+30)
-            (
-                ["超增强款", "占星", "无需耗尽精力,精力+30", "消耗所有精力,主力运控+48", "60"],
-                "blue",
-                112,
-                11112,
-                60,
-            ),
-            # 精力转换 (蓝档，占星仅写对应属性+40，仍消耗所有精力！)
-            (
-                ["超增强款", "占星", "对应属性+40", "消耗所有精力,防守训练等级+2", "60"],
-                "blue",
-                1121,
-                112100,
-                60,
-            ),
-            # 延迟满足+ (金档，占星立即生效，全属性再加19)
-            (
-                ["超增强款", "占星", "立即生效,全属性再加19", "5天后全队全属性+20", "100"],
-                "gold",
-                98,
-                11098,
-                100,
-            ),
-            # 意识暴涨 (金档，占星训练仍可获得该属性，一项推荐属性+32)
-            (
-                ["超增强款", "占星", "训练仍可获得该属性", "一项推荐属性+32", "意识+250,此后主力无法从训练获得该属性", "100"],
-                "gold",
-                104,
-                11104,
-                100,
-            ),
-            # 防守猛增 (金档，占星对应属性+73)
-            (
-                ["超增强款", "占星", "对应属性+73", "防守+100,一周内无法从训练获得该属性", "100"],
-                "gold",
-                10144,
-                1014400,
-                100,
-            ),
-            # 笔记继承 (彩档，占星额外得100零用钱 + 打折 120->105)
-            (
-                ["超增强款", "占星", "额外得100零用钱", "立即触发1次笔记继承", "打折", "120105"],
-                "rainbow",
-                82,
-                11082,
-                105,
-            ),
-            # 必定成功 (金档，占星训练时额外得3点主属性 — 绝不可误匹配成训练增强！)
-            (
-                ["超增强款", "占星", "训练时额外得3点主属性", "接下来4天训练必定成功", "100"],
-                "gold",
-                205,
-                11205,
-                100,
-            ),
-            # 器材暴击++ (金档，占星全部器材熟练度+20 — 绝不可误匹配成器材熟练度++！)
-            (
-                ["超增强款", "占星", "全部器材熟练度+20", "训练器材暴击加成+20%,队友属性大幅提升", "100"],
-                "gold",
-                30,
-                11030,
-                100,
-            ),
-            # 额外零用钱++ (金档，占星立即获得150零用钱)
-            (
-                ["超增强款", "占星", "立即获得150零用钱", "每周六开始前,获得110零用钱", "100"],
-                "gold",
-                60,
-                11060,
-                100,
-            ),
-            # 球员位置 (彩档，占星获得金色位置，一项推荐属性+40)
-            (
-                ["超增强款", "占星", "获得金色位置,一项推荐属性+40", "随机得1个新位置,队友属性大幅提升", "120"],
-                "rainbow",
-                76,
-                11076,
-                120,
-            ),
-        ]
-        for lines, tc, exp_base, exp_cid, exp_price in astro_cases:
-            res = gvp.match_gacha_card_from_text(lines, tier_color=tc)
-            self.assertTrue(res["matched"], msg=f"failed astro match: {lines} -> {res}")
-            self.assertEqual(res["base_cfg_id"], exp_base, msg=f"base mismatch: {lines} -> {res}")
-            self.assertEqual(res["cfg_id"], exp_cid, msg=f"cfg mismatch: {lines} -> {res}")
-            self.assertEqual(res["upgrade_tier"], 2, msg=f"tier mismatch: {lines} -> {res}")
-            self.assertEqual(res["price"], exp_price, msg=f"price mismatch: {lines} -> {res}")
+        # 2) 全 89 种代表性占星超增强无标题卡：紧凑表驱动矩阵 (lines, tier, base, cfg, price, override_checks)
+        astro_matrix = (
+            (("超增强款", "占星", "该属性+14,一项推荐属性+20", "主力弹跳+72,队友属性大幅提升", "打折", "100 85"), "gold", 17, 11017, 85, None),
+            (("超增强款", "占星", "全属性+4", "主力全属性+6,队友属性中幅提升", "8072"), "purple", 2, 11002, 72, None),
+            (("超增强款", "占星", "该属性+24", "投射+40,投射训练等级+3,队友属性大幅提升", "100"), "gold", 52, 11052, 100, None),
+            (("超增强款", "占星", "推荐属性+17", "主力两项推荐属性+36,队友属性大幅提升", "10090"), "gold", 1127, 112700, 90, None),
+            (("超增强款", "占星", "立即再回40精力", "立即回40精力,之后连续4天每天回10精力", "6048"), "blue", 22, 11022, 48, None),
+            (("超增强款", "占星", "精力上限+40", "立即回90精力,之后连续4天每天回30精力", "100"), "gold", 24, 11024, 100, None),
+            (("超增强款", "占星", "无需耗尽精力,精力+30", "消耗所有精力,主力运控+48", "60"), "blue", 112, 11112, 60, {"no_drain_ps": True, "extra_ps_heal": 30}),
+            (("超增强款", "占星", "对应属性+40", "消耗所有精力,防守训练等级+2", "60"), "blue", 1121, 112100, 60, {"drain_all_ps": True, "gain": 40}),
+            (("超增强款", "占星", "立即生效,全属性再加19", "5天后全队全属性+20", "100"), "gold", 98, 11098, 100, {"immediate": True}),
+            (("超增强款", "占星", "训练仍可获得该属性", "一项推荐属性+32", "意识+250,此后主力无法从训练获得该属性", "100"), "gold", 104, 11104, 100, {"no_lock_train": True}),
+            (("超增强款", "占星", "对应属性+73", "防守+100,一周内无法从训练获得该属性", "100"), "gold", 10144, 1014400, 100, None),
+            (("超增强款", "占星", "额外得100零用钱", "立即触发1次笔记继承", "打折", "120105"), "rainbow", 82, 11082, 105, None),
+            (("超增强款", "占星", "训练时额外得3点主属性", "接下来4天训练必定成功", "100"), "gold", 205, 11205, 100, None),
+            (("超增强款", "占星", "全部器材熟练度+20", "训练器材暴击加成+20%,队友属性大幅提升", "100"), "gold", 30, 11030, 100, None),
+            (("超增强款", "占星", "立即获得150零用钱", "每周六开始前,获得110零用钱", "100"), "gold", 60, 11060, 100, None),
+            (("超增强款", "占星", "获得金色位置,一项推荐属性+40", "随机得1个新位置,队友属性大幅提升", "120"), "rainbow", 76, 11076, 120, None),
+        )
+        for lines, tc, exp_base, exp_cid, exp_price, ov_checks in astro_matrix:
+            with self.subTest(cfg=exp_cid):
+                res = gvp.match_gacha_card_from_text(list(lines), tier_color=tc)
+                self.assertTrue(res["matched"], msg=f"failed astro match: {lines} -> {res}")
+                self.assertEqual((res["base_cfg_id"], res["cfg_id"], res["upgrade_tier"], res["price"]), (exp_base, exp_cid, 2, exp_price))
+                if ov_checks:
+                    vo = res.get("visual_override", {})
+                    for k, v in ov_checks.items():
+                        self.assertEqual(vo.get(k), v, msg=f"visual_override[{k}] mismatch for {exp_cid}")
 
-        # 校验几个关键 visual_override 字段
-        r_focus = gvp.match_gacha_card_from_text(astro_cases[6][0], tier_color="blue")
-        self.assertTrue(r_focus["visual_override"]["no_drain_ps"])
-        self.assertEqual(r_focus["visual_override"]["extra_ps_heal"], 30)
-
-        r_conv = gvp.match_gacha_card_from_text(astro_cases[7][0], tier_color="blue")
-        self.assertTrue(r_conv["visual_override"]["drain_all_ps"])
-        self.assertEqual(r_conv["visual_override"]["gain"], 40)
-
-        r_del = gvp.match_gacha_card_from_text(astro_cases[8][0], tier_color="gold")
-        self.assertTrue(r_del["visual_override"]["immediate"])
-
-        r_lock = gvp.match_gacha_card_from_text(astro_cases[9][0], tier_color="gold")
-        self.assertTrue(r_lock["visual_override"]["no_lock_train"])
-
-        # 3) 色阶复核保护：模拟占星彩虹标题条落在金卡顶部时，必须还原为 'gold' 而不误判 'rainbow'
+        # 3) 色阶复核保护：占星彩虹标题条落在金卡顶部时，必须还原为 'gold' 而不误判 'rainbow'
         fake_gold_astro = Image.new("RGB", (300, 450), (245, 245, 245))
-        # 上部金卡主背景 (y ∈ [0.10..0.28])
-        for y in range(45, 130):
-            for x in range(20, 280):
-                fake_gold_astro.putpixel((x, y), (245, 195, 55))
-        # 中间占星彩虹框 (y ∈ [0.29..0.40])：左黄中青右紫粉
-        for y in range(131, 180):
-            for x in range(40, 260):
-                if x < 110:
-                    fake_gold_astro.putpixel((x, y), (250, 225, 70))
-                elif x < 185:
-                    fake_gold_astro.putpixel((x, y), (80, 210, 245))
-                else:
-                    fake_gold_astro.putpixel((x, y), (225, 95, 220))
+        fake_gold_astro.paste((245, 195, 55), (20, 45, 280, 130))
+        for x0, x1, col in ((40, 110, (250, 225, 70)), (110, 185, (80, 210, 245)), (185, 260, (225, 95, 220))):
+            fake_gold_astro.paste(col, (x0, 131, x1, 180))
         self.assertEqual(gvp._classify_card_tier_color(fake_gold_astro), "gold")
 
     def test_waka_super_enhanced_89_valuation_regression(self) -> None:
         """全 89 种和歌占星超增强扭蛋估值回归（与原版 tier=0 及常规增强 tier=1 严格分轨）。"""
         st = sm.make_initial_state()
-        st["main_char_id"] = 1007  # 闪堂 (推荐 101 投射 / 102 弹跳)
-        st["round"] = 10
-        st["exp_round"] = 13  # W2 周六
-        st["round_type"] = 2
-        st["weekend_day"] = 1
-        st["ps"] = 85
-        st["ps_max"] = 130
-        st["gold"] = 200
-        st["props"] = {101: 420, 102: 430, 103: 350, 104: 340, 105: 360, 106: 390}
-        st["prop_max"] = {101: 1600, 102: 1600, 103: 1500, 104: 1500, 105: 1500, 106: 1600}
-        st["supactor_trammel"] = {11004: 60, 31003: 55, 34003: 70, 36001: 45}
-        st["supactor_card_to_cfg"] = {11004: 11004, 31003: 31003, 34003: 34003, 36001: 36001}
-        st["teammate_char_ids"] = [1021, 1029, 1032, 1036]
+        st.update({
+            "main_char_id": 1007, "round": 10, "exp_round": 13, "round_type": 2, "weekend_day": 1,
+            "ps": 85, "ps_max": 130, "gold": 200,
+            "props": {101: 420, 102: 430, 103: 350, 104: 340, 105: 360, 106: 390},
+            "prop_max": {101: 1600, 102: 1600, 103: 1500, 104: 1500, 105: 1500, 106: 1600},
+            "supactor_trammel": {11004: 60, 31003: 55, 34003: 70, 36001: 45},
+            "supactor_card_to_cfg": {11004: 11004, 31003: 31003, 34003: 34003, 36001: 36001},
+            "teammate_char_ids": [1021, 1029, 1032, 1036],
+        })
         strat = ev.load_strategy("gacha_flow")
-
-        # 1) 超增强 #10151（超前消费）：免除打工减益 + 基础 400 金（且龙宫寺攒钱心愿期同样豁免打工扣分）
-        ev_151_plain, _, _ = ev.calc_gashapon_dynamic_ev(10151, 100, 0, st, strategy=strat)
-        ev_151_super, tag_151_super, _ = ev.calc_gashapon_dynamic_ev(1015100, 90, 0, st, strategy=strat)
-        self.assertGreater(ev_151_super, ev_151_plain)
-        self.assertIn("免减益", tag_151_super)
-        # 龙宫寺心愿期对比：原版 #10151 吃重罚，超增强 #10151 完全不吃打工惩罚
-        st_wish = dict(st, active_gold_task={"target": 650, "status": 1, "deadline_round": 31}, gold=100)
-        ev_151_wish_plain, _, _ = ev.calc_gashapon_dynamic_ev(10151, 100, 0, st_wish, strategy=ev.load_strategy("training_flow"))
-        ev_151_wish_super, _, _ = ev.calc_gashapon_dynamic_ev(1015100, 90, 0, st_wish, strategy=ev.load_strategy("training_flow"))
-        self.assertGreater(ev_151_wish_super, ev_151_wish_plain + 35.0)
-        self.assertEqual(ev.calc_gasha_instant_gold(1015100, st_wish, ev.load_strategy("training_flow")), 400)
-
-        # 2) 即时金币真值：#82 超增强 +100 金（常规增强 1082 维持 +30 金）；#58/#59/#60/#96 超增强当场立得 80/120/150/100 金
         tr_strat = ev.load_strategy("training_flow")
-        self.assertEqual(ev.calc_gasha_instant_gold(1082, st, tr_strat), 30)
-        self.assertEqual(ev.calc_gasha_instant_gold(11082, st, tr_strat), 100)
-        self.assertEqual(ev.calc_gasha_instant_gold(11058, st, tr_strat), 80)
-        self.assertEqual(ev.calc_gasha_instant_gold(11059, st, tr_strat), 120)
-        self.assertEqual(ev.calc_gasha_instant_gold(11060, st, tr_strat), 150)
-        self.assertEqual(ev.calc_gasha_instant_gold(11096, st, tr_strat), 100)
 
-        # 3) 意识暴涨 #104 超增强：彻底免除永久锁训并加一项推荐属性 +32，EV 远超原版
-        ev_104_plain, _, _ = ev.calc_gashapon_dynamic_ev(104, 100, 0, st, strategy=tr_strat)
-        ev_104_super, tag_104_super, _ = ev.calc_gashapon_dynamic_ev(11104, 100, 0, st, strategy=tr_strat)
-        self.assertGreater(ev_104_super, ev_104_plain + 50.0)
-        self.assertIn("免锁训", tag_104_super)
+        # 1) 超增强 #10151（超前消费）：免减益 + 400 金；心愿期豁免打工扣分
+        ev_151_p, _, _ = ev.calc_gashapon_dynamic_ev(10151, 100, 0, st, strategy=strat)
+        ev_151_s, tag_151_s, _ = ev.calc_gashapon_dynamic_ev(1015100, 90, 0, st, strategy=strat)
+        self.assertGreater(ev_151_s, ev_151_p)
+        self.assertIn("免减益", tag_151_s)
+        st_wish = dict(st, active_gold_task={"target": 650, "status": 1, "deadline_round": 31}, gold=100)
+        self.assertGreater(
+            ev.calc_gashapon_dynamic_ev(1015100, 90, 0, st_wish, strategy=tr_strat)[0],
+            ev.calc_gashapon_dynamic_ev(10151, 100, 0, st_wish, strategy=tr_strat)[0] + 35.0,
+        )
+        self.assertEqual(ev.calc_gasha_instant_gold(1015100, st_wish, tr_strat), 400)
+
+        # 2) 即时金币 / 额外精力上限 / 哨子熟练度 / 精力恢复与转换 表驱动断言
+        for cid, exp_gold in ((1082, 30), (11082, 100), (11058, 80), (11059, 120), (11060, 150), (11096, 100)):
+            with self.subTest(instant_gold=cid):
+                self.assertEqual(ev.calc_gasha_instant_gold(cid, st, tr_strat), exp_gold)
+        for base_id, tier, exp_cap in ((107, 2, 30), (24, 2, 40), (24, 1, 20), (22, 2, 0), (23, 2, 0)):
+            with self.subTest(ps_cap=(base_id, tier)):
+                self.assertEqual(ev._resolve_gasha_extra_ps_cap(base_id, tier), exp_cap)
+        for cid, exp_whistle in ((11029, 10), (11030, 20), (11027, 40)):
+            with self.subTest(whistle=cid):
+                self.assertEqual(ev._estimate_gasha_whistle_gain(cid, st), exp_whistle)
+        for cid, price, exp_ps in ((11022, 60, 80), (11023, 80, 90), (11112, 60, 30), (1121, 60, -85), (112100, 60, -85)):
+            with self.subTest(ps_delta=cid):
+                self.assertEqual(ev.calc_gashapon_dynamic_ev(cid, price, 0, st, strategy=tr_strat)[2], exp_ps)
+
+        # 3) 超增强相对原版 EV 跃迁表（#104 免锁训、#112100 转换、#76 金位）
+        for cid_p, price_p, cid_s, price_s, min_delta, req_tag in (
+            (104, 100, 11104, 100, 50.0, "免锁训"),
+            (1121, 60, 112100, 60, 25.0, None),
+            (76, 120, 11076, 120, 35.0, "金位"),
+        ):
+            with self.subTest(ev_jump=(cid_p, cid_s)):
+                ev_p = ev.calc_gashapon_dynamic_ev(cid_p, price_p, 0, st, strategy=tr_strat)[0]
+                ev_s, tag_s, _ = ev.calc_gashapon_dynamic_ev(cid_s, price_s, 0, st, strategy=tr_strat)
+                self.assertGreater(ev_s, ev_p + min_delta)
+                if req_tag:
+                    self.assertIn(req_tag, tag_s)
 
         # 4) 延迟满足+ #98 超增强：R48 毕业前最后周末依然立即生效（全维 +39 共 +234），绝不归零！
-        st_r48 = dict(st, exp_round=48, round=35, weekend_day=1)
-        st_r48["gashapon_list"] = [
+        st_r48 = dict(st, exp_round=48, round=35, weekend_day=1, gashapon_list=[
             {"idx": 1, "cfg_id": 98, "price": 100, "bought": 0, "mates": 0},
             {"idx": 2, "cfg_id": 11098, "price": 100, "bought": 0, "mates": 0},
             {"idx": 3, "cfg_id": 4, "price": 60, "bought": 0, "mates": 0},
-        ]
-        res_r48 = ev.evaluate_weekend_and_shop(st_r48, strategy=tr_strat)
-        by_cid_r48 = {g["cfg_id"]: g for g in res_r48["scored_gashapon"]}
-        self.assertLess(by_cid_r48[98]["ev"], 15.0)       # 原版 5 天后生效，R48 无效
-        self.assertGreater(by_cid_r48[11098]["ev"], 150.0)  # 超增强立即全维 +39
-
-        # 5) 精力上限与精力恢复分轨：#107 超增强 +30 上限；#24 超增强 +40 上限；#22/#23 超增强立回 80/90 & 0 额外上限
-        self.assertEqual(ev._resolve_gasha_extra_ps_cap(107, 2), 30)
-        self.assertEqual(ev._resolve_gasha_extra_ps_cap(24, 2), 40)
-        self.assertEqual(ev._resolve_gasha_extra_ps_cap(24, 1), 20)
-        self.assertEqual(ev._resolve_gasha_extra_ps_cap(22, 2), 0)
-        self.assertEqual(ev._resolve_gasha_extra_ps_cap(23, 2), 0)
-        _, _, ps_22_s = ev.calc_gashapon_dynamic_ev(11022, 60, 0, st, strategy=tr_strat)
-        _, _, ps_23_s = ev.calc_gashapon_dynamic_ev(11023, 80, 0, st, strategy=tr_strat)
-        self.assertEqual(ps_22_s, 80)
-        self.assertEqual(ps_23_s, 90)
-
-        # 6) 专注超增强 (#11112)：免耗体且 ps_gain=+30；精力转换超增强 (#112100)：仍耗光体且带防守+40
-        _, _, ps_focus_s = ev.calc_gashapon_dynamic_ev(11112, 60, 0, st, strategy=tr_strat)
-        self.assertEqual(ps_focus_s, 30)
-        ev_conv_plain, _, ps_conv_p = ev.calc_gashapon_dynamic_ev(1121, 60, 0, st, strategy=tr_strat)
-        ev_conv_super, _, ps_conv_s = ev.calc_gashapon_dynamic_ev(112100, 60, 0, st, strategy=tr_strat)
-        self.assertEqual(ps_conv_p, -85)
-        self.assertEqual(ps_conv_s, -85)
-        self.assertGreater(ev_conv_super, ev_conv_plain + 25.0)
-
-        # 7) 器材暴击超增强 (#11029/#11030) 推进哨子熟练度 +10/+20；球员位置超增强 (#11076) 得金位+推荐+40
-        self.assertEqual(ev._estimate_gasha_whistle_gain(11029, st), 10)
-        self.assertEqual(ev._estimate_gasha_whistle_gain(11030, st), 20)
-        self.assertEqual(ev._estimate_gasha_whistle_gain(11027, st), 40)  # cur_w=60, +50 -> gap=40
-        ev_76_p, _, _ = ev.calc_gashapon_dynamic_ev(76, 120, 0, st, strategy=tr_strat)
-        ev_76_s, tag_76_s, _ = ev.calc_gashapon_dynamic_ev(11076, 120, 0, st, strategy=tr_strat)
-        self.assertGreater(ev_76_s, ev_76_p + 35.0)
-        self.assertIn("金位", tag_76_s)
+        ])
+        by_cid_r48 = {g["cfg_id"]: g for g in ev.evaluate_weekend_and_shop(st_r48, strategy=tr_strat)["scored_gashapon"]}
+        self.assertLess(by_cid_r48[98]["ev"], 15.0)
+        self.assertGreater(by_cid_r48[11098]["ev"], 150.0)
 
     def test_blizzard_unknown_single_slot_ocr_partial_resolve_and_cache_guard(self) -> None:
         """雪原未知 30xxx 单槽增量 OCR：保留日志原价/原mates/原cfg_id、允许部分槽先回填、写入内存缓存并防过期覆盖。"""
@@ -944,7 +776,7 @@ class TestGachaChainOfflineReferenceImages(unittest.TestCase):
                 for x in range(bx[0], bx[2]):
                     frame.putpixel((x, y), (248, 248, 250))
 
-        # 槽 1 (30053 未知 80金 2队友) + 槽 2 (30011 已实锤 40金) + 槽 3 (30062 未知 60金 1队友)
+        # 槽 1 (30053 未知 80金 2队友) + 槽 2 (30011 已实锤 40金) + 槽 3 (30060 未知 100金 1队友)
         st = sm.make_initial_state()
         st["chapter_cfg_id"] = 6
         st["exp_round"] = 27
@@ -954,7 +786,7 @@ class TestGachaChainOfflineReferenceImages(unittest.TestCase):
         st["gashapon_list"] = [
             {"idx": 1, "cfg_id": 30053, "price": 80, "bought": 0, "mates": 2},
             {"idx": 2, "cfg_id": 30011, "price": 40, "bought": 0, "mates": 0},
-            {"idx": 3, "cfg_id": 30062, "price": 60, "bought": 0, "mates": 1},
+            {"idx": 3, "cfg_id": 30060, "price": 100, "bought": 0, "mates": 1},
         ]
 
         # 老剧本 ch5 严守 0 触发
@@ -1062,7 +894,7 @@ class TestGachaChainOfflineReferenceImages(unittest.TestCase):
             ctrl.close()
 
         self.assertEqual(len(got_resolved), 1)
-        self.assertEqual(st["blizzard_gasha_learned_map"][30062]["base_cfg_id"], 110)
+        self.assertEqual(st["blizzard_gasha_learned_map"][30060]["base_cfg_id"], 110)
         self.assertEqual(gvp.get_blizzard_unknown_gacha_slots(st), [])
 
     def test_blizzard_30057_and_30059_ocr_card_matching(self) -> None:

@@ -1,25 +1,23 @@
 """单元测试：每日进度纯只读追踪器（src/daily_tracker.py）与作战室 /api/daily 接口。"""
 
 import datetime
-import http.server
 import json
 import os
 import sys
 import tempfile
-import threading
 import unittest
 import urllib.error
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "src")
-if SRC not in sys.path:
-    sys.path.insert(0, SRC)
-if ROOT not in sys.path:
-    sys.path.insert(0, ROOT)
+TESTS = os.path.dirname(os.path.abspath(__file__))
+for _p in (SRC, TESTS, ROOT):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import daily_tracker  # noqa: E402
-import dashboard_server  # noqa: E402
+from helpers import isolated_dashboard_server  # noqa: E402
 
 
 def _write_log(path: str, content: str, mtime_dt: datetime.datetime) -> None:
@@ -276,76 +274,57 @@ class TestDailyTracker(unittest.TestCase):
             def get_snapshot(self) -> dict:
                 return {"status": "lobby"}
 
-        with tempfile.TemporaryDirectory() as td:
-            log_dir = os.path.join(td, "Logs")
-            os.makedirs(log_dir)
-            orig_status_file = dashboard_server.DAILY_STATUS_FILE
-            dashboard_server.DAILY_STATUS_FILE = os.path.join(td, "daily_status.json")
-            srv = None
-            srv_thread = None
-            try:
-                engine = dashboard_server.DashboardEngine()
-                engine.set_game_dirs(docs_dir=td, log_dir=log_dir)
-                monitor = _MiniMonitor(log_dir)
-                handler = dashboard_server.make_handler(engine, monitor)
-                srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-                port = srv.server_address[1]
-                srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
-                srv_thread.start()
-                base_url = f"http://127.0.0.1:{port}"
+        with isolated_dashboard_server(
+            prefix="hc_daily_api_",
+            monitor_factory=lambda _eng, env: _MiniMonitor(env.logs_dir),
+        ) as srv:
+            base_url = srv.url
 
-                # GET /api/daily
-                with urllib.request.urlopen(f"{base_url}/api/daily", timeout=5) as resp:
-                    self.assertEqual(resp.status, 200)
-                    daily = json.loads(resp.read().decode("utf-8"))
-                self.assertIn("holy_mountain", daily)
-                self.assertIn("arena", daily)
-                self.assertIn("equip_borrow", daily)
-                self.assertIn("note_borrow", daily)
+            # GET /api/daily
+            with urllib.request.urlopen(f"{base_url}/api/daily", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                daily = json.loads(resp.read().decode("utf-8"))
+            self.assertIn("holy_mountain", daily)
+            self.assertIn("arena", daily)
+            self.assertIn("equip_borrow", daily)
+            self.assertIn("note_borrow", daily)
 
-                # GET /api/overview 必须包含 daily_progress
-                with urllib.request.urlopen(f"{base_url}/api/overview", timeout=5) as resp:
-                    self.assertEqual(resp.status, 200)
-                    ov = json.loads(resp.read().decode("utf-8"))
-                self.assertIn("daily_progress", ov)
-                self.assertEqual(ov["daily_progress"]["holy_mountain"]["target"], 3)
+            # GET /api/overview 必须包含 daily_progress
+            with urllib.request.urlopen(f"{base_url}/api/overview", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                ov = json.loads(resp.read().decode("utf-8"))
+            self.assertIn("daily_progress", ov)
+            self.assertEqual(ov["daily_progress"]["holy_mountain"]["target"], 3)
 
-                # POST /api/daily/adjust 合法微调
-                req = urllib.request.Request(
-                    f"{base_url}/api/daily/adjust",
-                    data=json.dumps({"key": "holy_mountain", "action": "inc"}).encode("utf-8"),
-                    headers={
-                        "Content-Type": "application/json",
-                        "Origin": base_url,
-                    },
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=5) as resp:
-                    self.assertEqual(resp.status, 200)
-                    adj = json.loads(resp.read().decode("utf-8"))
-                self.assertTrue(adj["ok"])
-                self.assertEqual(adj["daily_progress"]["holy_mountain"]["done"], 1)
+            # POST /api/daily/adjust 合法微调
+            req = urllib.request.Request(
+                f"{base_url}/api/daily/adjust",
+                data=json.dumps({"key": "holy_mountain", "action": "inc"}).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Origin": base_url,
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                adj = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(adj["ok"])
+            self.assertEqual(adj["daily_progress"]["holy_mountain"]["done"], 1)
 
-                # POST /api/daily/adjust 非法 key 返回 400
-                bad_req = urllib.request.Request(
-                    f"{base_url}/api/daily/adjust",
-                    data=json.dumps({"key": "invalid", "action": "inc"}).encode("utf-8"),
-                    headers={
-                        "Content-Type": "application/json",
-                        "Origin": base_url,
-                    },
-                    method="POST",
-                )
-                with self.assertRaises(urllib.error.HTTPError) as ctx:
-                    urllib.request.urlopen(bad_req, timeout=5)
-                self.assertEqual(ctx.exception.code, 400)
-            finally:
-                if srv is not None:
-                    srv.shutdown()
-                    srv.server_close()
-                if srv_thread is not None:
-                    srv_thread.join(timeout=3.0)
-                dashboard_server.DAILY_STATUS_FILE = orig_status_file
+            # POST /api/daily/adjust 非法 key 返回 400
+            bad_req = urllib.request.Request(
+                f"{base_url}/api/daily/adjust",
+                data=json.dumps({"key": "invalid", "action": "inc"}).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Origin": base_url,
+                },
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(bad_req, timeout=5)
+            self.assertEqual(ctx.exception.code, 400)
 
 
 if __name__ == "__main__":

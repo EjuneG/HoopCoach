@@ -50,7 +50,11 @@ try:
     import export_public_repo  # noqa: E402
 except ImportError:
     export_public_repo = None  # 公开仓内不含私有导出脚本
-from helpers import http_json_request as _http_json  # noqa: E402
+from helpers import (
+    http_json_request as _http_json,
+    isolated_dashboard_env,
+    isolated_dashboard_server,
+)  # noqa: E402
 import issue_reporter as ir  # noqa: E402
 import local_ocr  # noqa: E402
 from log_mirror import LiveLogMirror  # noqa: E402
@@ -347,16 +351,29 @@ class TestP1BCP2Integration(unittest.TestCase):
                 self.assertIn("11004", saved_pool["borrow_lenders"])
                 self.assertEqual(saved_pool["borrow_lenders"]["11004"][0]["lender_name"], "北空老大")
 
-                # 配装推荐透传借卡大佬昵称
+                # 补充 11010 薪火之灯借用好友记录，验证配装推荐透传借卡大佬昵称
+                saved_pool["borrow_lenders"]["11010"] = [
+                    {
+                        "cfg_id": 11010,
+                        "lender_name": "北空老大",
+                        "level": 50,
+                        "break_level": 4,
+                        "awake_level": 3,
+                        "seen_at": 1700000100.0,
+                    }
+                ]
+                with open(pool_file, "w", encoding="utf-8") as f:
+                    json.dump(saved_pool, f, ensure_ascii=False)
+
                 rec = ea.recommend_equipments_for_character(1012, force_reload=True)
-                whistle_item = next(
-                    (x for x in rec["owned_loadout"] if int(x["equip"]["id"]) == 11004),
+                lamp_item = next(
+                    (x for x in rec["owned_loadout"] if int(x["equip"]["id"]) == 11010),
                     None,
                 )
-                self.assertIsNotNone(whistle_item)
-                self.assertTrue(whistle_item["is_borrow"])
-                self.assertEqual(whistle_item["borrow_lender"], "北空老大")
-                self.assertIn("北空老大", whistle_item["borrow_friends"])
+                self.assertIsNotNone(lamp_item)
+                self.assertTrue(lamp_item["is_borrow"])
+                self.assertEqual(lamp_item["borrow_lender"], "北空老大")
+                self.assertIn("北空老大", lamp_item["borrow_friends"])
             finally:
                 ea.EQUIP_POOL_FILE = orig_ep_file
                 ea.EQUIP_OVERRIDES_FILE = orig_ov_file
@@ -452,7 +469,36 @@ class TestP1BCP2Integration(unittest.TestCase):
         lender_names = [x["lender_name"] for x in m_ep["borrow_lenders"]["11004"]]
         self.assertEqual(set(lender_names), {"大佬甲", "大佬丙"})
 
-    def test_dashboard_endpoints_notes_visual_scan_and_cloud_sync(self) -> None:
+    def test_dashboard_notes_visual_scan_and_box_buckets(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="lqsncoach_dash_vscan_") as fake_docs:
+            os.makedirs(os.path.join(fake_docs, "Logs"), exist_ok=True)
+            with isolated_dashboard_server(
+                prefix="lqsncoach_dash_p1bc_",
+                docs_dir=fake_docs,
+                log_dir=os.path.join(fake_docs, "Logs"),
+            ) as srv:
+                # 1. POST /api/notes/visual-scan（单帧合成笔记背包贴图入库）
+                img_b64 = _build_synthetic_note_bag_b64([
+                    {"actor_id": 1002, "score": 598, "rank": 7},
+                    {"actor_id": 1012, "score": 308, "rank": 5},
+                ])
+                code, scan_res = _http_json(
+                    f"{srv.url}/api/notes/visual-scan",
+                    method="POST",
+                    payload={"image_b64": img_b64, "view_type": "train_note_main_view_v2"},
+                )
+                self.assertEqual(code, 200, f"visual-scan 返回异常: {scan_res}")
+                self.assertTrue(scan_res["ok"])
+                self.assertEqual(scan_res["note_buckets"]["own"]["state"], "verified")
+                self.assertGreaterEqual(scan_res["note_buckets"]["own"]["count"], 2)
+
+                # 2. GET /api/box 透出三桶灯
+                code_box, box_res = _http_json(f"{srv.url}/api/box")
+                self.assertEqual(code_box, 200)
+                self.assertIn("note_buckets", box_res)
+                self.assertEqual(box_res["note_buckets"]["own"]["state"], "verified")
+
+    def test_dashboard_cloud_sync_e2e_with_mock_worker(self) -> None:
         # 搭建本地 Mock 云同步 Worker
         worker_store: dict[str, dict] = {}
 
@@ -502,136 +548,64 @@ class TestP1BCP2Integration(unittest.TestCase):
 
         mock_worker = ThreadingHTTPServer(("127.0.0.1", 0), _MockWorkerHandler)
         mock_port = mock_worker.server_address[1]
-        threading.Thread(target=mock_worker.serve_forever, daemon=True).start()
+        mock_thread = threading.Thread(target=mock_worker.serve_forever, daemon=True)
+        mock_thread.start()
+        try:
+            with tempfile.TemporaryDirectory(prefix="lqsncoach_docs_cs_") as fake_docs:
+                os.makedirs(os.path.join(fake_docs, "ob_77889900"), exist_ok=True)
+                os.makedirs(os.path.join(fake_docs, "Logs"), exist_ok=True)
+                with isolated_dashboard_server(
+                    prefix="lqsncoach_dash_cs_",
+                    docs_dir=fake_docs,
+                    log_dir=os.path.join(fake_docs, "Logs"),
+                    cloud_sync_iterations=10_000,
+                ) as srv:
+                    # 1. GET /api/cloud-sync/status 默认关闭且绝不泄原始 UID
+                    code_st, st0 = _http_json(f"{srv.url}/api/cloud-sync/status")
+                    self.assertEqual(code_st, 200)
+                    self.assertFalse(st0["config"]["enabled"])
+                    self.assertTrue(st0["uid_detected"])
+                    self.assertNotIn("77889900", json.dumps(st0, ensure_ascii=False))
+                    self.assertNotIn("passphrase", st0["config"])
 
-        with tempfile.TemporaryDirectory(prefix="lqsncoach_dash_p1bc_p2_") as tmp_dir:
-            docs_dir = os.path.join(tmp_dir, "Documents")
-            os.makedirs(os.path.join(docs_dir, "ob_77889900"), exist_ok=True)
-            os.makedirs(os.path.join(tmp_dir, "data", "runs"), exist_ok=True)
-            os.makedirs(os.path.join(tmp_dir, "config"), exist_ok=True)
+                    # 2. POST /api/cloud-sync/config 生成随机口令并保存自定义 endpoint
+                    code_cfg, cfg_res = _http_json(
+                        f"{srv.url}/api/cloud-sync/config",
+                        method="POST",
+                        payload={
+                            "enabled": True,
+                            "generate_passphrase": True,
+                            "save_generated": True,
+                            "endpoint": f"http://127.0.0.1:{mock_port}/api/sync",
+                        },
+                    )
+                    self.assertEqual(code_cfg, 200)
+                    self.assertTrue(cfg_res["ok"])
+                    gen_pass = cfg_res.get("generated_passphrase", "")
+                    self.assertRegex(gen_pass, r"^.+-.+-[2-9A-HJ-KM-NP-Z]{6}$")
 
-            orig_dash = {
-                "DATA_DIR": dashboard_server.DATA_DIR,
-                "RUNS_DIR": dashboard_server.RUNS_DIR,
-                "ARCHIVE_DIR": dashboard_server.ARCHIVE_DIR,
-                "DASHBOARD_DATA_DIR": dashboard_server.DASHBOARD_DATA_DIR,
-                "DETAILED_RUNS_FILE": dashboard_server.DETAILED_RUNS_FILE,
-                "NOTE_POOL_FILE": dashboard_server.NOTE_POOL_FILE,
-                "EQUIP_POOL_FILE": dashboard_server.EQUIP_POOL_FILE,
-                "DAILY_QUEUE_FILE": dashboard_server.DAILY_QUEUE_FILE,
-                "ACCOUNT_STATE_MD": dashboard_server.ACCOUNT_STATE_MD,
-            }
-            orig_cs_base = cloud_sync.BASE_DIR
-            orig_cs_cfg = cloud_sync.CLOUD_SYNC_CONFIG_FILE
-            orig_cs_iters = cloud_sync.PBKDF2_ITERATIONS
-            orig_ea_pool = ea.EQUIP_POOL_FILE
-            orig_ea_ov = ea.EQUIP_OVERRIDES_FILE
-            orig_na_pool = na.NOTE_POOL_CACHE_FILE
+                    # 3. 再次 GET /api/cloud-sync/status：绝对不可泄露明文口令！
+                    code_st2, st1 = _http_json(f"{srv.url}/api/cloud-sync/status")
+                    self.assertEqual(code_st2, 200)
+                    self.assertTrue(st1["config"]["enabled"])
+                    self.assertTrue(st1["config"]["passphrase_configured"])
+                    self.assertNotIn(gen_pass, json.dumps(st1, ensure_ascii=False))
+                    self.assertNotIn("77889900", json.dumps(st1, ensure_ascii=False))
 
-            dashboard_server.DATA_DIR = os.path.join(tmp_dir, "data")
-            dashboard_server.RUNS_DIR = os.path.join(tmp_dir, "data", "runs")
-            dashboard_server.ARCHIVE_DIR = os.path.join(tmp_dir, "data", "runs", "archive")
-            dashboard_server.DASHBOARD_DATA_DIR = os.path.join(tmp_dir, "dashboard_data")
-            dashboard_server.DETAILED_RUNS_FILE = os.path.join(tmp_dir, "data", "runs", "detailed_runs.json")
-            dashboard_server.NOTE_POOL_FILE = os.path.join(tmp_dir, "data", "note_pool.json")
-            dashboard_server.EQUIP_POOL_FILE = os.path.join(tmp_dir, "data", "equip_pool.json")
-            dashboard_server.DAILY_QUEUE_FILE = os.path.join(tmp_dir, "data", "daily_queue.json")
-            dashboard_server.ACCOUNT_STATE_MD = os.path.join(tmp_dir, "account_state.md")
-            cloud_sync.BASE_DIR = tmp_dir
-            cloud_sync.CLOUD_SYNC_CONFIG_FILE = os.path.join(tmp_dir, "config", "cloud_sync.json")
-            cloud_sync.PBKDF2_ITERATIONS = 10_000
-            ea.EQUIP_POOL_FILE = dashboard_server.EQUIP_POOL_FILE
-            ea.EQUIP_OVERRIDES_FILE = os.path.join(tmp_dir, "config", "equip_overrides.json")
-            na.NOTE_POOL_CACHE_FILE = dashboard_server.NOTE_POOL_FILE
-            ea.load_equip_data(force_reload=True)
-
-            dash_srv = None
-            try:
-                engine = dashboard_server.DashboardEngine()
-                engine.set_game_dirs(docs_dir=docs_dir, log_dir=os.path.join(docs_dir, "Logs"))
-                live_mon = dashboard_server.LiveMonitor(engine)
-                dash_srv = ThreadingHTTPServer(("127.0.0.1", 0), dashboard_server.make_handler(engine, live_mon))
-                base_url = f"http://127.0.0.1:{dash_srv.server_address[1]}"
-                threading.Thread(target=dash_srv.serve_forever, daemon=True).start()
-
-                # 1. POST /api/notes/visual-scan（单帧合成笔记背包贴图入库）
-                img_b64 = _build_synthetic_note_bag_b64([
-                    {"actor_id": 1002, "score": 598, "rank": 7},
-                    {"actor_id": 1012, "score": 308, "rank": 5},
-                ])
-                code, scan_res = _http_json(
-                    f"{base_url}/api/notes/visual-scan",
-                    method="POST",
-                    payload={"image_b64": img_b64, "view_type": "train_note_main_view_v2"},
-                )
-                self.assertEqual(code, 200, f"visual-scan 返回异常: {scan_res}")
-                self.assertTrue(scan_res["ok"])
-                self.assertEqual(scan_res["note_buckets"]["own"]["state"], "verified")
-                self.assertGreaterEqual(scan_res["note_buckets"]["own"]["count"], 2)
-
-                # 2. GET /api/box 透出三桶灯
-                code_box, box_res = _http_json(f"{base_url}/api/box")
-                self.assertEqual(code_box, 200)
-                self.assertIn("note_buckets", box_res)
-                self.assertEqual(box_res["note_buckets"]["own"]["state"], "verified")
-
-                # 3. GET /api/cloud-sync/status 默认关闭且绝不泄原始 UID
-                code_st, st0 = _http_json(f"{base_url}/api/cloud-sync/status")
-                self.assertEqual(code_st, 200)
-                self.assertFalse(st0["config"]["enabled"])
-                self.assertTrue(st0["uid_detected"])
-                self.assertNotIn("77889900", json.dumps(st0, ensure_ascii=False))
-                self.assertNotIn("passphrase", st0["config"])
-
-                # 4. POST /api/cloud-sync/config 生成随机口令并保存自定义 endpoint
-                code_cfg, cfg_res = _http_json(
-                    f"{base_url}/api/cloud-sync/config",
-                    method="POST",
-                    payload={
-                        "enabled": True,
-                        "generate_passphrase": True,
-                        "save_generated": True,
-                        "endpoint": f"http://127.0.0.1:{mock_port}/api/sync",
-                    },
-                )
-                self.assertEqual(code_cfg, 200)
-                self.assertTrue(cfg_res["ok"])
-                gen_pass = cfg_res.get("generated_passphrase", "")
-                self.assertRegex(gen_pass, r"^.+-.+-[2-9A-HJ-KM-NP-Z]{6}$")
-
-                # 5. 再次 GET /api/cloud-sync/status：绝对不可泄露明文口令！
-                code_st2, st1 = _http_json(f"{base_url}/api/cloud-sync/status")
-                self.assertEqual(code_st2, 200)
-                self.assertTrue(st1["config"]["enabled"])
-                self.assertTrue(st1["config"]["passphrase_configured"])
-                self.assertNotIn(gen_pass, json.dumps(st1, ensure_ascii=False))
-                self.assertNotIn("77889900", json.dumps(st1, ensure_ascii=False))
-
-                # 6. POST /api/cloud-sync/sync-now 一键加密推送至 Mock Worker
-                code_sn, sn_res = _http_json(f"{base_url}/api/cloud-sync/sync-now", method="POST", payload={})
-                self.assertEqual(code_sn, 200, f"sync-now 失败: {sn_res}")
-                self.assertTrue(sn_res["ok"])
-                self.assertEqual(sn_res["version"], 1)
-                self.assertEqual(len(worker_store), 1)
-                # 云端盲存密文中不得出现明文口令或原始 UID
-                cloud_dump = json.dumps(worker_store, ensure_ascii=False)
-                self.assertNotIn(gen_pass, cloud_dump)
-                self.assertNotIn("77889900", cloud_dump)
-            finally:
-                if dash_srv is not None:
-                    dash_srv.shutdown()
-                    dash_srv.server_close()
-                mock_worker.shutdown()
-                mock_worker.server_close()
-                for k, v in orig_dash.items():
-                    setattr(dashboard_server, k, v)
-                cloud_sync.BASE_DIR = orig_cs_base
-                cloud_sync.CLOUD_SYNC_CONFIG_FILE = orig_cs_cfg
-                cloud_sync.PBKDF2_ITERATIONS = orig_cs_iters
-                ea.EQUIP_POOL_FILE = orig_ea_pool
-                ea.EQUIP_OVERRIDES_FILE = orig_ea_ov
-                na.NOTE_POOL_CACHE_FILE = orig_na_pool
-                ea.load_equip_data(force_reload=True)
+                    # 4. POST /api/cloud-sync/sync-now 一键加密推送至 Mock Worker
+                    code_sn, sn_res = _http_json(f"{srv.url}/api/cloud-sync/sync-now", method="POST", payload={})
+                    self.assertEqual(code_sn, 200, f"sync-now 失败: {sn_res}")
+                    self.assertTrue(sn_res["ok"])
+                    self.assertEqual(sn_res["version"], 1)
+                    self.assertEqual(len(worker_store), 1)
+                    # 云端盲存密文中不得出现明文口令或原始 UID
+                    cloud_dump = json.dumps(worker_store, ensure_ascii=False)
+                    self.assertNotIn(gen_pass, cloud_dump)
+                    self.assertNotIn("77889900", cloud_dump)
+        finally:
+            mock_worker.shutdown()
+            mock_worker.server_close()
+            mock_thread.join(timeout=3.0)
 
     def test_bootstrap_protection_issue_reporter_sanitization_and_whitelists(self) -> None:
         # 1. bootstrap.PROTECTED_REL_PATHS 保护 config/cloud_sync.json
@@ -711,6 +685,47 @@ class TestP1BCP2Integration(unittest.TestCase):
                 pc.CONFIG_DIR = orig_cfg_dir
                 cloud_sync.CLOUD_SYNC_CONFIG_FILE = orig_cs_cfg
 
+            # 4. 自动报错 payload 与启动器致命报错脱敏（由 test_v0120_stranger_friendly.py 迁入）
+            raw_tb = (
+                "Traceback (most recent call last):\n"
+                '  File "C:\\Users\\Alice\\Desktop\\HoopCoach\\src\\win_launcher.py", line 12\n'
+                "RuntimeError: failed with ghp_1234567890abcdef123456 and /home/bob/secret\n"
+            )
+            payload = ir.build_auto_error_payload(
+                "读取 C:\\Users\\Alice\\Logs",
+                RuntimeError("bad token sk-1234567890abcdef123456"),
+                traceback_text=raw_tb,
+            )
+            self.assertEqual(payload["category"], "crash")
+            combined = payload["title"] + "\n" + payload["description"]
+            self.assertNotIn("Alice", combined)
+            self.assertNotIn("bob", combined)
+            self.assertNotIn("ghp_1234567890", combined)
+            self.assertNotIn("sk-1234567890", combined)
+            self.assertIn("<USER>", combined)
+            self.assertIn("<REDACTED_", combined)
+
+            with open(os.path.join(tmp_dir, "config", "app_meta.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "app_name": "HoopCoach",
+                        "version": "v0.12.0",
+                        "github_repo": "EjuneG/HoopCoach",
+                        "feedback_worker_url": "https://example.workers.dev",
+                    },
+                    f,
+                )
+            rep = bootstrap.build_fatal_error_report(
+                tmp_dir,
+                "HoopCoach 启动失败",
+                "File C:\\Users\\Tester\\HoopCoach\\src\\win_launcher.py\nImportError: boom ghp_abcdef1234567890",
+            )
+            self.assertEqual(rep["category"], "crash")
+            self.assertNotIn("Tester", rep["sanitized_detail"])
+            self.assertNotIn("ghp_abcdef", rep["sanitized_detail"])
+            self.assertIn("<USER>", rep["description"])
+            self.assertIn("<REDACTED_TOKEN>", rep["description"])
+
         # 3. 热更白名单 & 公开仓白名单/黑名单审计
         for mod in ("src/local_ocr.py", "src/note_visual_scanner.py", "src/cloud_sync.py"):
             self.assertIn(mod, build_update_bundle.PATCH_SRC_FILES)
@@ -721,48 +736,21 @@ class TestP1BCP2Integration(unittest.TestCase):
                 getattr(export_public_repo, "PUBLIC_TESTS", ())
             )
             for tfile in (
+                "tests/_ev_fixtures.py",
+                "tests/_visual_test_helpers.py",
+                "tests/worker/d1_mock.mjs",
+                "tests/worker/cloud_sync.test.mjs",
+                "tests/test_local_ocr.py",
+                "tests/test_note_auto_capture.py",
+                "tests/test_note_card_parser.py",
+                "tests/test_note_scan_session.py",
                 "tests/test_note_visual_scanner.py",
+                "tests/test_win_hud_interactions.py",
                 "tests/test_cloud_sync.py",
                 "tests/test_integration_p1bc_p2.py",
             ):
                 self.assertIn(tfile, public_files)
             self.assertIn("config/cloud_sync.json", export_public_repo.FORBIDDEN_PATHS)
-
-    def test_dashboard_live_scan_start_status_stop_endpoints(self) -> None:
-        import dashboard_server as ds
-        import screen_capture as sc
-
-        engine = ds.DashboardEngine()
-        orig_cap = sc.capture_game_frame
-        sc.capture_game_frame = lambda *a, **kw: None
-        try:
-            st0 = engine.get_equip_live_scan_status()
-            self.assertTrue(st0["ok"])
-            self.assertFalse(st0["active"])
-
-            started = engine.start_equip_live_scan(interval_sec=0.2, max_duration_sec=10.0)
-            self.assertTrue(started["ok"])
-            self.assertTrue(started["active"])
-            self.assertIn("器材库", started["phase_hint"])
-
-            stopped = engine.stop_equip_live_scan(commit=False)
-            self.assertTrue(stopped["ok"])
-            self.assertFalse(stopped["active"])
-
-            nst0 = engine.get_note_live_scan_status()
-            self.assertTrue(nst0["ok"])
-            self.assertFalse(nst0["active"])
-
-            nstarted = engine.start_note_live_scan(interval_sec=0.2, max_duration_sec=10.0)
-            self.assertTrue(nstarted["ok"])
-            self.assertTrue(nstarted["active"])
-            self.assertIn("three_lights", nstarted)
-
-            nstopped = engine.stop_note_live_scan(commit=False)
-            self.assertTrue(nstopped["ok"])
-            self.assertFalse(nstopped["active"])
-        finally:
-            sc.capture_game_frame = orig_cap
 
     def test_screen_capture_win32_helpers_do_not_shadow_ctypes(self) -> None:
         """回归测试：防止函数体内局部 `import ctypes.wintypes` 遮蔽模块级 `ctypes` 导致 UnboundLocalError。"""
@@ -783,11 +771,9 @@ class TestP1BCP2Integration(unittest.TestCase):
     def test_dashboard_clear_visual_notes_endpoint(self) -> None:
         """端到端测试：POST /api/notes/clear-visual 仅清视觉临时笔记且保留日志真值。"""
         import dashboard_server as ds
-        import note_advisor as na
 
-        with tempfile.TemporaryDirectory() as td:
-            pool_file = os.path.join(td, "note_pool.json")
-            with open(pool_file, "w", encoding="utf-8") as f:
+        with isolated_dashboard_env(prefix="lqsncoach_clear_vnotes_") as env:
+            with open(env.note_pool_path, "w", encoding="utf-8") as f:
                 json.dump(
                     {
                         "owned_actors": [1007],
@@ -802,21 +788,13 @@ class TestP1BCP2Integration(unittest.TestCase):
                     ensure_ascii=False,
                 )
 
-            orig_pool = ds.NOTE_POOL_FILE
-            orig_vcache = na.NOTE_VISUAL_CACHE_FILE
-            ds.NOTE_POOL_FILE = pool_file
-            na.NOTE_VISUAL_CACHE_FILE = os.path.join(td, "note_visual_cache.json")
-            try:
-                engine = ds.DashboardEngine()
-                res = engine.clear_visual_notes(bucket="own")
-                self.assertTrue(res["ok"])
-                self.assertEqual(res["total_removed"], 1)
-                with open(pool_file, "r", encoding="utf-8") as f:
-                    after = json.load(f)
-                self.assertEqual(list(after["own_notes"].keys()), ["123456"])
-            finally:
-                ds.NOTE_POOL_FILE = orig_pool
-                na.NOTE_VISUAL_CACHE_FILE = orig_vcache
+            engine = ds.DashboardEngine()
+            res = engine.clear_visual_notes(bucket="own")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["total_removed"], 1)
+            with open(env.note_pool_path, "r", encoding="utf-8") as f:
+                after = json.load(f)
+            self.assertEqual(list(after["own_notes"].keys()), ["123456"])
 
 
 if __name__ == "__main__":

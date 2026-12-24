@@ -6,13 +6,18 @@ import os
 import sys
 import unittest
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(ROOT, "src"))
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(TESTS_DIR)
+SRC_DIR = os.path.join(ROOT, "src")
+for _p in (TESTS_DIR, SRC_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import edu_state_machine as sm  # noqa: E402
 import ev_engine as ev  # noqa: E402
 import hud_badges  # noqa: E402
 import live_coach as lc  # noqa: E402
+from _ev_fixtures import make_dummy_train_cmds as _make_dummy_train_cmds  # noqa: E402
 from hud_controller_base import HUDControllerBase  # noqa: E402
 
 
@@ -58,30 +63,6 @@ class _DummyHud(HUDControllerBase):
         self._mini = mini_summary
         self._tip = tip_markup
         self._trough = trough_summary
-
-
-def _make_dummy_train_cmds(gain_val: int = 18) -> list[dict]:
-    cmds = []
-    for idx in range(1, 7):
-        stat_id = 100 + idx
-        cmds.append({
-            "idx": idx,
-            "cmd_idx": idx,
-            "ps": 12 if idx == 6 else -20,
-            "pt": 15,
-            "fail_rate": 0,
-            "is_manager": False,
-            "gains": {stat_id: gain_val},
-            "total_stat_gain": gain_val,
-            "sup_cards": [],
-            "sup_count": 0,
-            "mate_ids": [],
-            "mate_count": 0,
-            "gold_count": 0,
-            "rainbow_count": 0,
-            "white_count": 0,
-        })
-    return cmds
 
 
 class TestGachaChainAndRealWeights(unittest.TestCase):

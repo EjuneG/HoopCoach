@@ -13,9 +13,12 @@ import unittest
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC_DIR = os.path.join(BASE_DIR, "src")
-if SRC_DIR not in sys.path:
-    sys.path.insert(0, SRC_DIR)
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+for _p in (TESTS_DIR, SRC_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
+from helpers import isolated_dashboard_server  # noqa: E402
 import skill_advisor as sa  # noqa: E402
 
 
@@ -677,73 +680,214 @@ class TestDashboardPlannerAndHudConfigAPI(unittest.TestCase):
     """第 4 刀：作战室 /api/planner 双维画像输出与 GET/POST /api/hud-config 双向同步验收。"""
 
     def test_planner_offense_profile_and_hud_config_http_roundtrip(self):
-        import tempfile
         import urllib.request
         import urllib.error
-        import dashboard_server as ds
         import live_coach as lc
 
-        orig_cfg_file = lc.HUD_CONFIG_FILE
-        orig_cfg_dir = lc.CONFIG_DIR
-        srv = None
-        try:
-            with tempfile.TemporaryDirectory() as td:
-                lc.CONFIG_DIR = td
-                lc.HUD_CONFIG_FILE = os.path.join(td, "hud_config.json")
+        with isolated_dashboard_server(prefix="hc_skill_v2_") as srv:
+            url = srv.url
 
-                srv, url, _engine, _monitor = ds.start_background_server(host="127.0.0.1", port=0)
+            # 1) GET /api/hud-config 默认为 score
+            with urllib.request.urlopen(f"{url}/api/hud-config", timeout=5) as resp:
+                cfg0 = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(cfg0["ok"])
+            self.assertEqual(cfg0["skill_mode"], "score")
 
-                # 1) GET /api/hud-config 默认为 score
-                with urllib.request.urlopen(f"{url}/api/hud-config", timeout=5) as resp:
-                    cfg0 = json.loads(resp.read().decode("utf-8"))
-                self.assertTrue(cfg0["ok"])
-                self.assertEqual(cfg0["skill_mode"], "score")
+            # 2) GET /api/planner?char_id=1020 返回佐久间双维画像与当前 skill_mode
+            with urllib.request.urlopen(f"{url}/api/planner?char_id=1020", timeout=5) as resp:
+                pl0 = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(pl0["skill_mode"], "score")
+            op = pl0.get("offense_profile") or {}
+            self.assertEqual(op.get("archetype_label"), "内线扣篮")
+            self.assertEqual(op.get("stance_label"), "中距起手")
+            self.assertIn("扣篮", op.get("prefer_hints") or [])
+            self.assertIn("三分", op.get("avoid_hints") or [])
 
-                # 2) GET /api/planner?char_id=1020 返回佐久间双维画像与当前 skill_mode
-                with urllib.request.urlopen(f"{url}/api/planner?char_id=1020", timeout=5) as resp:
-                    pl0 = json.loads(resp.read().decode("utf-8"))
-                self.assertEqual(pl0["skill_mode"], "score")
-                op = pl0.get("offense_profile") or {}
-                self.assertEqual(op.get("archetype_label"), "内线扣篮")
-                self.assertEqual(op.get("stance_label"), "中距起手")
-                self.assertIn("扣篮", op.get("prefer_hints") or [])
-                self.assertIn("三分", op.get("avoid_hints") or [])
+            # 3) POST /api/hud-config 切换至 combat 并持久落盘
+            req = urllib.request.Request(
+                f"{url}/api/hud-config",
+                data=json.dumps({"skill_mode": "combat"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                upd = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(upd["ok"])
+            self.assertEqual(upd["skill_mode"], "combat")
+            self.assertEqual(lc.load_hud_config()["skill_mode"], "combat")
 
-                # 3) POST /api/hud-config 切换至 combat 并持久落盘
-                req = urllib.request.Request(
-                    f"{url}/api/hud-config",
-                    data=json.dumps({"skill_mode": "combat"}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=5) as resp:
-                    upd = json.loads(resp.read().decode("utf-8"))
-                self.assertTrue(upd["ok"])
-                self.assertEqual(upd["skill_mode"], "combat")
-                self.assertEqual(lc.load_hud_config()["skill_mode"], "combat")
+            # 4) 再查 /api/planner 立即反映 combat
+            with urllib.request.urlopen(f"{url}/api/planner?char_id=1002", timeout=5) as resp:
+                pl1 = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(pl1["skill_mode"], "combat")
+            self.assertEqual(pl1["offense_profile"]["archetype_label"], "外线投射")
 
-                # 4) 再查 /api/planner 立即反映 combat
-                with urllib.request.urlopen(f"{url}/api/planner?char_id=1002", timeout=5) as resp:
-                    pl1 = json.loads(resp.read().decode("utf-8"))
-                self.assertEqual(pl1["skill_mode"], "combat")
-                self.assertEqual(pl1["offense_profile"]["archetype_label"], "外线投射")
+            # 5) 非法值返回 400
+            bad_req = urllib.request.Request(
+                f"{url}/api/hud-config",
+                data=json.dumps({"skill_mode": "hack"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(bad_req, timeout=5)
+            self.assertEqual(ctx.exception.code, 400)
 
-                # 5) 非法值返回 400
-                bad_req = urllib.request.Request(
-                    f"{url}/api/hud-config",
-                    data=json.dumps({"skill_mode": "hack"}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with self.assertRaises(urllib.error.HTTPError) as ctx:
-                    urllib.request.urlopen(bad_req, timeout=5)
-                self.assertEqual(ctx.exception.code, 400)
-        finally:
-            if srv is not None:
-                srv.shutdown()
-                srv.server_close()
-            lc.HUD_CONFIG_FILE = orig_cfg_file
-            lc.CONFIG_DIR = orig_cfg_dir
+
+class TestSkillCatalogCoverageAndSlotGuard(unittest.TestCase):
+    """自原 test_win_feedback_bugfixes.py 迁入：蓝卡/未知槽位防贴错与技能目录全覆盖升级链。"""
+
+    def test_skill_choice_blue_rarity_and_unknown_slot_guard(self):
+        import hud_badges as hb
+
+        sa.reload_skill_catalog()
+        # 1. 按实机品质降序 + skill_id 升序：金卡 210418(q=2) 居左，同为 q=1 的蓝卡 210223 < 白卡 210408 居中/居右
+        known_cards = [
+            {"skill_id": 210408},  # 白(q=1) · 后段稳定
+            {"skill_id": 210223},  # 蓝(q=1) · 灵巧背打（动作卡）
+            {"skill_id": 210418},  # 金(q=2) · 后段稳固
+        ]
+        evals_known = sa.evaluate_skill_choices(1001, known_cards)
+        self.assertEqual([x["skill_id"] for x in evals_known], [210418, 210223, 210408])
+        self.assertEqual([x["slot_idx"] for x in evals_known], [0, 1, 2])
+        self.assertFalse(any(x.get("slot_uncertain") for x in evals_known))
+        specs_k, trough_k = hb.build_badges_for_mode("skill_choice", {"main_char_id": 1001}, last_skill_evals=evals_known)
+        self.assertGreaterEqual(len(specs_k), 1)
+        self.assertIn("后段稳固", trough_k)
+
+        # 2. 同品质三金卡按 skill_id 升序对齐左/中/右（复现 2026-11-29 实机截图三金卡案例）
+        all_gold_cards = [
+            {"skill_id": 210386},  # 无惧重围 (金/q=2)
+            {"skill_id": 210007},  # 耐力恢复 (金/q=2)
+            {"skill_id": 210377},  # 看破提升 (金/q=2)
+        ]
+        evals_gold = sa.evaluate_skill_choices(1001, all_gold_cards)
+        self.assertEqual([x["skill_id"] for x in evals_gold], [210007, 210377, 210386])
+        self.assertEqual([x["slot_idx"] for x in evals_gold], [0, 1, 2])
+
+        # 3. 混入未收录技能时标记 slot_uncertain=True，隐藏可能贴错槽位的卡顶角标，仅在底槽按名称提示已知优选
+        mixed_cards = [
+            {"skill_id": 219999},  # 未收录
+            {"skill_id": 210418},  # 金 · 后段稳固
+            {"skill_id": 210408},  # 白 · 后段稳定
+        ]
+        evals_mixed = sa.evaluate_skill_choices(1001, mixed_cards)
+        self.assertTrue(all(x.get("slot_uncertain") for x in evals_mixed))
+        self.assertTrue(any(x["skill_id"] == 219999 and x["is_unknown"] and x["style_key"] == "unknown" for x in evals_mixed))
+        specs_m, trough_m = hb.build_badges_for_mode("skill_choice", {"main_char_id": 1001}, last_skill_evals=evals_mixed)
+        self.assertEqual(specs_m, [])
+        self.assertIn("后段稳固", trough_m)
+        self.assertIn("免贴错位", trough_m)
+
+    def test_skill_catalog_full_coverage_and_upgrade_chain(self):
+        cat = sa.reload_skill_catalog()
+        skills = cat.get("skills") or {}
+        self.assertGreaterEqual(len(skills), 600)
+        # 校验真值纠偏：200101=投射擅长，210286=速度优势，210413=前期加持，2001001=澪奈被动斗志昂扬
+        self.assertEqual(skills["200101"]["name"], "投射擅长")
+        self.assertEqual(skills["210286"]["name"], "速度优势")
+        self.assertEqual(skills["210413"]["name"], "前期加持")
+        self.assertEqual(skills["2001001"]["name"], "斗志昂扬")
+        self.assertEqual(skills["2001001"]["owner_char_id"], 1001)
+
+        # 1) 已学上位金技 210418(后段稳固) 时，下位白技 210408(后段稳定) 自动识别为 ♻️ 已学上位
+        ev_sup = sa.evaluate_skill_choices(
+            1001,
+            [{"skill_id": 210408}, {"skill_id": 210406}],
+            learned_skills={210418},
+        )
+        by_sid = {x["skill_id"]: x for x in ev_sup}
+        self.assertTrue(by_sid[210408]["is_learned"])
+        self.assertTrue(by_sid[210408]["is_superseded"])
+        self.assertIn("已学上位", by_sid[210408]["badge_text"])
+        self.assertEqual(by_sid[210406]["rank"], 1)
+
+        # 2) 已学下位白技 210408 时，覆盖升级金技 210418(净评+25) 优先级低于全新同档金技 210416(净评+50)
+        ev_upg = sa.evaluate_skill_choices(
+            1001,
+            [{"skill_id": 210418}, {"skill_id": 210416}],
+            learned_skills={210408},
+        )
+        by_upg = {x["skill_id"]: x for x in ev_upg}
+        self.assertTrue(by_upg[210418]["upgrades_learned"])
+        self.assertIn("覆盖下位", by_upg[210418]["reason"])
+        self.assertEqual(by_upg[210416]["rank"], 1)
+        self.assertGreater(by_upg[210416]["score"], by_upg[210418]["score"])
+
+        # 3) 硬性限定（210171 快攻倾向 受组织者天赋加成；203201 篮板倾向 限中锋）对纯得分手小前 1001(澪奈) 判空转，
+        #    但普通跨职责白技（210307 二次手感）不误判空转，仅评分低于契合得分手白技（210296 远投擅长）
+        ev_roles = sa.evaluate_skill_choices(
+            1001,
+            [{"skill_id": 210171}, {"skill_id": 210307}, {"skill_id": 210296}],
+        )
+        by_r = {x["skill_id"]: x for x in ev_roles}
+        self.assertFalse(by_r[210171]["role_match"])
+        self.assertEqual(by_r[210171]["style_key"], "warn")
+        self.assertTrue(by_r[210307]["role_match"])
+        self.assertEqual(by_r[210296]["rank"], 1)
+        self.assertGreater(by_r[210296]["score"], by_r[210307]["score"])
+
+        ev_pos = sa.evaluate_skill_choices(1001, [{"skill_id": 203201}, {"skill_id": 210408}])
+        by_p = {x["skill_id"]: x for x in ev_pos}
+        self.assertFalse(by_p[203201]["role_match"])
+        self.assertFalse(by_p[203201]["pos_match"])
+        self.assertIn("位置不符", by_p[203201]["badge_text"])
+
+        # 4) note_id > 0 仅表示来源为笔记 #601 词条（提高出现率），不消耗/节省 PT，不得拼“省PT”文案或附加虚高加权
+        ev_plain = sa.evaluate_skill_choices(1001, [{"skill_id": 210286, "note_id": 0}, {"skill_id": 210408, "note_id": 0}])
+        ev_noted = sa.evaluate_skill_choices(
+            1001,
+            [{"skill_id": 210286, "note_id": 1011000949050545}, {"skill_id": 210408, "note_id": 0}],
+        )
+        plain_map = {x["skill_id"]: x for x in ev_plain}
+        noted_map = {x["skill_id"]: x for x in ev_noted}
+        self.assertEqual(plain_map[210286]["score"], noted_map[210286]["score"])
+        self.assertTrue(noted_map[210286]["from_note"])
+        self.assertFalse(noted_map[210286]["has_note_discount"])
+        self.assertNotIn("省PT", noted_map[210286]["badge_text"])
+        self.assertNotIn("省PT", noted_map[210286]["reason"])
+
+    def test_verified_skill_210539_and_210540_upgrade_chain(self):
+        """实锤收录 210539 克制提升(白) 与上位金技 210540 克制加深 构成 +25 净增覆盖链。"""
+        cat = sa.reload_skill_catalog()
+        skills = cat.get("skills") or {}
+        e_low = skills.get("210539")
+        e_high = skills.get("210540")
+        self.assertIsNotNone(e_low)
+        self.assertIsNotNone(e_high)
+        self.assertEqual(e_low["name"], "克制提升")
+        self.assertEqual(e_low["rarity"], "白")
+        self.assertEqual(e_low["rank"], 25)
+        self.assertEqual(e_low["pt_cost"], 10)
+        self.assertEqual(e_low.get("replaced_by_skill_ids"), [210540])
+        self.assertEqual(e_high["name"], "克制加深")
+        self.assertEqual(e_high["rarity"], "金")
+        self.assertEqual(e_high["rank"], 50)
+        self.assertEqual(e_high["pt_cost"], 20)
+        self.assertEqual(e_high.get("replaces_skill_ids"), [210539])
+        self.assertEqual(e_high.get("net_score_delta_on_upgrade"), 25)
+
+        # 已学下位 210539 时，选 210540 按覆盖下位净增 +25 计分，低于全新同档通用金技 210416(+50)
+        ev_upg = sa.evaluate_skill_choices(
+            1001,
+            [{"skill_id": 210540}, {"skill_id": 210416}],
+            learned_skills={210539},
+        )
+        by_upg = {x["skill_id"]: x for x in ev_upg}
+        self.assertTrue(by_upg[210540]["upgrades_learned"])
+        self.assertIn("覆盖下位", by_upg[210540]["reason"])
+        self.assertGreater(by_upg[210416]["score"], by_upg[210540]["score"])
+
+        # 已学上位 210540 时，下位 210539 自动标 ♻️ 已学上位
+        ev_sup = sa.evaluate_skill_choices(
+            1001,
+            [{"skill_id": 210539}, {"skill_id": 210406}],
+            learned_skills={210540},
+        )
+        by_sup = {x["skill_id"]: x for x in ev_sup}
+        self.assertTrue(by_sup[210539]["is_learned"])
+        self.assertTrue(by_sup[210539]["is_superseded"])
+        self.assertIn("已学上位", by_sup[210539]["badge_text"])
 
 
 if __name__ == "__main__":

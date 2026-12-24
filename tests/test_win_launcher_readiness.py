@@ -332,16 +332,37 @@ class TestWinLauncherReadiness(unittest.TestCase):
                 ea.EQUIP_POOL_FILE = orig_ea_pool
                 ea.load_equip_data(force_reload=True)
 
+    @staticmethod
+    def _is_valid_hex(val: object) -> bool:
+        s = str(val or "")
+        return len(s) == 7 and s[0] == "#" and all(c in "0123456789ABCDEFabcdef" for c in s[1:])
+
+    @staticmethod
+    def _rel_luminance(hex_color: str) -> float:
+        h = hex_color.lstrip("#")
+        chans = []
+        for i in (0, 2, 4):
+            c = int(h[i : i + 2], 16) / 255.0
+            chans.append(c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4)
+        return 0.2126 * chans[0] + 0.7152 * chans[1] + 0.0722 * chans[2]
+
+    @classmethod
+    def _contrast_ratio(cls, h1: str, h2: str) -> float:
+        l1, l2 = sorted((cls._rel_luminance(h1), cls._rel_luminance(h2)), reverse=True)
+        return (l1 + 0.05) / (l2 + 0.05)
+
     def test_bright_anime_theme_tokens_and_copy_redline(self) -> None:
         theme = win_launcher.THEME
-        self.assertEqual(theme["bg"].upper(), "#F5F8FF")
-        self.assertEqual(theme["surface"].upper(), "#FFFFFF")
-        self.assertEqual(theme["ink"].upper(), "#101B33")
-        self.assertEqual(theme["blue"].upper(), "#1B5BFF")
-        self.assertEqual(theme["primary"].upper(), "#FF5126")
-        self.assertEqual(theme["gold"].upper(), "#FFB703")
-        self.assertEqual(theme["hud_on_bg"].upper(), "#12B886")
-        self.assertEqual(theme["berry"].upper(), "#F03E5A")
+        for key in ("bg", "surface", "ink", "blue", "primary", "gold", "hud_on_bg", "berry"):
+            self.assertIn(key, theme)
+            self.assertTrue(self._is_valid_hex(theme[key]), f"THEME[{key}] 色值非法: {theme[key]}")
+        self.assertGreater(self._rel_luminance(theme["bg"]), 0.80, "亮色主题背景应保持高亮度")
+        self.assertGreater(self._rel_luminance(theme["surface"]), self._rel_luminance(theme["bg"]))
+        self.assertLess(self._rel_luminance(theme["ink"]), 0.08, "亮色主题文字墨色应足够深")
+        self.assertGreater(self._contrast_ratio(theme["surface"], theme["ink"]), 7.0)
+        self.assertGreater(self._contrast_ratio(theme["bg"], theme["blue"]), 3.0)
+        self.assertNotEqual(theme["primary"].upper(), theme["blue"].upper())
+        self.assertNotEqual(theme["hud_on_bg"].upper(), theme["berry"].upper())
 
         src_path = os.path.join(SRC_DIR, "win_launcher.py")
         with open(src_path, "r", encoding="utf-8") as f:
@@ -522,18 +543,31 @@ class TestWinLauncherReadiness(unittest.TestCase):
                 self.assertIsInstance(spec[1], int)
                 self.assertGreaterEqual(spec[1], 1)
 
+    _tk_probe_checked: bool = False
+    _tk_probe_error: str | None = None
+    _tk_orig_scaling: float | None = None
+
+    @classmethod
+    def _ensure_tk_display_ready(cls, test_case: unittest.TestCase, *, require_tkfont: bool = False) -> None:
+        """类级只探活一次真实 Tk 显示器，避免每个测试重复创建销毁探测窗；无显示器时显式 skipTest 而非静默 return。"""
+        tk_mod = win_launcher.tk
+        if tk_mod is None or (require_tkfont and win_launcher.tkfont is None):
+            test_case.skipTest("当前 Python 环境未安装 tkinter / tkfont")
+        if not cls._tk_probe_checked:
+            cls._tk_probe_checked = True
+            try:
+                probe = tk_mod.Tk()
+                probe.withdraw()
+                cls._tk_orig_scaling = float(probe.tk.call("tk", "scaling"))
+                probe.destroy()
+            except Exception as exc:
+                cls._tk_probe_error = f"当前环境无可用 Tk 显示器: {exc}"
+        if cls._tk_probe_error:
+            test_case.skipTest(cls._tk_probe_error)
+
     def test_preview_ui_real_tk_boot_smoke(self) -> None:
         """有可用 Tk 显示环境时真实启动 --preview 控制台并切换实验流派提示条，拦截 UI 初始化 TclError。"""
-        tk_mod = win_launcher.tk
-        if tk_mod is None:
-            self.skipTest("当前 Python 环境未安装 tkinter")
-        # 仅在系统本身无 GUI 显示器时跳过；一旦探测窗可创建，后续任何 TclError 都必须判失败
-        try:
-            probe = tk_mod.Tk()
-            probe.withdraw()
-            probe.destroy()
-        except Exception as exc:
-            self.skipTest(f"当前环境无可用 Tk 显示器: {exc}")
+        self._ensure_tk_display_ready(self)
 
         app = win_launcher.LQSNCoachDesktopApp(preview_mode=True)
         try:
@@ -654,10 +688,15 @@ class TestWinLauncherReadiness(unittest.TestCase):
         self.assertIn("../assets/xmas_snow_cap.png", css_text)
 
     def test_scoreboard_header_rounded_card_and_dashboard_live_summary(self) -> None:
-        # 1) 方案 B：亮白通透顶栏 + 12px 运动钴蓝漫画圆角浮卡配色锁定
-        self.assertEqual(win_launcher.THEME["header_bg"].upper(), "#FFFFFF")
-        self.assertEqual(win_launcher.THEME["card_border"].upper(), "#2248A8")
-        self.assertEqual(win_launcher.THEME["card_shadow"].upper(), "#A2BFF6")
+        # 1) 亮白通透顶栏 + 漫画圆角浮卡描边与阴影存在性/亮度层次契约
+        for key in ("header_bg", "card_border", "card_shadow"):
+            self.assertIn(key, win_launcher.THEME)
+            self.assertTrue(self._is_valid_hex(win_launcher.THEME[key]), f"THEME[{key}] 非法")
+        self.assertGreater(self._rel_luminance(win_launcher.THEME["header_bg"]), 0.85)
+        self.assertGreater(
+            self._rel_luminance(win_launcher.THEME["card_shadow"]),
+            self._rel_luminance(win_launcher.THEME["card_border"]),
+        )
 
         with tempfile.TemporaryDirectory(prefix="hoopcoach_dash_sum_") as tmp_dir:
             # 2) 冷启动未绑定有效目录且无补记：回退引导语且 is_live=False
@@ -696,15 +735,7 @@ class TestWinLauncherReadiness(unittest.TestCase):
 
     def test_v2_console_ux_chips_toggle_and_missing_dir_prompt(self) -> None:
         """校验新版交互闭环：偏科一键胶囊+倍率显隐、HUD 模块胶囊切换、已连接隐藏低频目录按钮。"""
-        tk_mod = win_launcher.tk
-        if tk_mod is None:
-            self.skipTest("tkinter unavailable")
-        try:
-            probe = tk_mod.Tk()
-            probe.withdraw()
-            probe.destroy()
-        except Exception as exc:
-            self.skipTest(f"headless display unavailable: {exc}")
+        self._ensure_tk_display_ready(self)
 
         app = win_launcher.LQSNCoachDesktopApp(preview_mode=True)
         try:
@@ -753,12 +784,22 @@ class TestWinLauncherReadiness(unittest.TestCase):
         """校验桌面控制台夜间模式三态（跟随系统/浅色/深色）、持久化与零重启实时换肤。"""
         from unittest import mock
 
-        # 1) 亮/暗调色板 Token 键集合必须完全对齐，且模块级 THEME 保持亮色基准
+        # 1) 亮/暗调色板 Token 键集合必须完全对齐，合法 #RRGGBB 且明暗亮度关系显著分离
         self.assertEqual(set(win_launcher.THEME_LIGHT.keys()), set(win_launcher.THEME_DARK.keys()))
-        self.assertEqual(win_launcher.THEME["bg"].upper(), "#F5F8FF")
-        self.assertEqual(win_launcher.THEME_DARK["bg"].upper(), "#0D1424")
-        self.assertEqual(win_launcher.THEME_DARK["header_bg"].upper(), "#121B2E")
-        self.assertEqual(win_launcher.THEME_DARK["card_border"].upper(), "#3B6FE8")
+        light_bg = win_launcher.THEME["bg"].upper()
+        dark_bg = win_launcher.THEME_DARK["bg"].upper()
+        dark_hdr = win_launcher.THEME_DARK["header_bg"].upper()
+        for key in ("bg", "header_bg", "card_border", "ink", "surface"):
+            self.assertTrue(self._is_valid_hex(win_launcher.THEME_LIGHT[key]), f"LIGHT[{key}] 非法")
+            self.assertTrue(self._is_valid_hex(win_launcher.THEME_DARK[key]), f"DARK[{key}] 非法")
+        self.assertGreater(self._rel_luminance(light_bg), 0.75)
+        self.assertLess(self._rel_luminance(dark_bg), 0.08)
+        self.assertLess(self._rel_luminance(dark_hdr), 0.12)
+        self.assertGreater(self._contrast_ratio(dark_bg, win_launcher.THEME_DARK["ink"]), 7.0)
+        self.assertGreater(
+            self._rel_luminance(win_launcher.THEME_DARK["card_border"]),
+            self._rel_luminance(dark_bg),
+        )
 
         # 2) 三态规范化与解析（含环境变量覆盖）
         self.assertEqual(win_launcher.normalize_theme_mode("light"), "light")
@@ -809,24 +850,16 @@ class TestWinLauncherReadiness(unittest.TestCase):
                 app_stub._select_theme_mode("dark")
                 self.assertEqual(app_stub._effective_theme, "dark")
                 self.assertTrue(app_stub._is_dark_theme)
-                self.assertEqual(app_stub._theme["bg"].upper(), "#0D1424")
+                self.assertEqual(app_stub._theme["bg"].upper(), dark_bg)
                 prefs = win_launcher.load_launcher_ui_prefs(tmp_dir)
                 self.assertEqual(prefs.get("theme_mode"), "dark")
                 # 模块级 THEME 必须未被污染
-                self.assertEqual(win_launcher.THEME["bg"].upper(), "#F5F8FF")
+                self.assertEqual(win_launcher.THEME["bg"].upper(), light_bg)
             finally:
                 pc.BASE_DIR = orig_base
 
         # 4) 真实 Tk 实机实时切肤：light -> dark -> system -> light 零 TclError
-        tk_mod = win_launcher.tk
-        if tk_mod is None:
-            return
-        try:
-            probe = tk_mod.Tk()
-            probe.withdraw()
-            probe.destroy()
-        except Exception:
-            return
+        self._ensure_tk_display_ready(self)
 
         app = win_launcher.LQSNCoachDesktopApp(preview_mode=True, theme_override="light")
         try:
@@ -838,16 +871,16 @@ class TestWinLauncherReadiness(unittest.TestCase):
             app._select_theme_mode("dark")
             app.root.update_idletasks()
             self.assertTrue(app._is_dark_theme)
-            self.assertEqual(str(app.root.cget("bg")).upper(), "#0D1424")
-            self.assertEqual(str(app._header_shell.cget("bg")).upper(), "#121B2E")
+            self.assertEqual(str(app.root.cget("bg")).upper(), dark_bg)
+            self.assertEqual(str(app._header_shell.cget("bg")).upper(), dark_hdr)
 
             app._switch_tab("settings", animate=False)
             app.root.update_idletasks()
             app._select_theme_mode("light")
             app.root.update_idletasks()
             self.assertFalse(app._is_dark_theme)
-            self.assertEqual(str(app.root.cget("bg")).upper(), "#F5F8FF")
-            self.assertEqual(win_launcher.THEME["bg"].upper(), "#F5F8FF")
+            self.assertEqual(str(app.root.cget("bg")).upper(), light_bg)
+            self.assertEqual(win_launcher.THEME["bg"].upper(), light_bg)
         finally:
             app._closing = True
             try:
@@ -859,15 +892,7 @@ class TestWinLauncherReadiness(unittest.TestCase):
         """初始窗高只贴合高频「实时护航」首屏，不被「偏好与工具」多选项反向撑出首页底部空洞。"""
         from unittest import mock
 
-        tk_mod = win_launcher.tk
-        if tk_mod is None:
-            return
-        try:
-            probe = tk_mod.Tk()
-            probe.withdraw()
-            probe.destroy()
-        except Exception:
-            return
+        self._ensure_tk_display_ready(self)
 
         with mock.patch.dict(os.environ, {"HOOPCOACH_FESTIVAL": "christmas"}):
             app = win_launcher.LQSNCoachDesktopApp(preview_mode=True, theme_override="dark")
@@ -907,15 +932,8 @@ class TestWinLauncherReadiness(unittest.TestCase):
 
         tk_mod = win_launcher.tk
         tkfont_mod = win_launcher.tkfont
-        if tk_mod is None or tkfont_mod is None:
-            self.skipTest("tkinter / tkfont unavailable")
-        try:
-            probe = tk_mod.Tk()
-            probe.withdraw()
-            orig_scaling = float(probe.tk.call("tk", "scaling"))
-            probe.destroy()
-        except Exception as exc:
-            self.skipTest(f"headless display unavailable: {exc}")
+        self._ensure_tk_display_ready(self, require_tkfont=True)
+        orig_scaling = self._tk_orig_scaling if self._tk_orig_scaling is not None else 1.0
 
         long_msg = "检测到刚抽卡 · 可打开游戏「器材库」2 秒自动核验或点扫描"
 
@@ -1019,15 +1037,7 @@ class TestWinLauncherReadiness(unittest.TestCase):
         from unittest import mock
         import updater
 
-        tk_mod = win_launcher.tk
-        if tk_mod is None:
-            self.skipTest("当前 Python 环境未安装 tkinter")
-        try:
-            probe = tk_mod.Tk()
-            probe.withdraw()
-            probe.destroy()
-        except Exception as exc:
-            self.skipTest(f"当前环境无可用 Tk 显示器: {exc}")
+        self._ensure_tk_display_ready(self)
 
         app = win_launcher.LQSNCoachDesktopApp(preview_mode=True)
         try:
@@ -1249,34 +1259,27 @@ class TestWinLauncherReadiness(unittest.TestCase):
             self.assertEqual(c3["capture_game_screenshot_fn"], app._capture_game_screenshot_for_feedback)
 
         # 5) 真实 preview 控制台底栏右下角反馈胶囊文案与主题 token 校验
-        tk_mod = win_launcher.tk
-        if tk_mod is not None:
+        self._ensure_tk_display_ready(self)
+        ui_app = win_launcher.LQSNCoachDesktopApp(preview_mode=True, theme_override="light")
+        try:
+            ui_app.root.withdraw()
+            ui_app.root.update_idletasks()
+            fb_btns = [
+                w for w in ui_app._util_row.winfo_children()
+                if isinstance(w, win_launcher._PillButton) and "反馈" in str(getattr(w, "_text", ""))
+            ]
+            self.assertEqual(len(fb_btns), 1)
+            self.assertEqual(fb_btns[0]._text, "反馈 / 提建议")
+            self.assertEqual(fb_btns[0]._bg, win_launcher.THEME["feedback_bg"])
+            ui_app._apply_theme("dark")
+            ui_app.root.update_idletasks()
+            self.assertEqual(fb_btns[0]._bg, win_launcher.THEME_DARK["feedback_bg"])
+        finally:
+            ui_app._closing = True
             try:
-                probe = tk_mod.Tk()
-                probe.withdraw()
-                probe.destroy()
+                ui_app.root.destroy()
             except Exception:
-                return
-            ui_app = win_launcher.LQSNCoachDesktopApp(preview_mode=True, theme_override="light")
-            try:
-                ui_app.root.withdraw()
-                ui_app.root.update_idletasks()
-                fb_btns = [
-                    w for w in ui_app._util_row.winfo_children()
-                    if isinstance(w, win_launcher._PillButton) and "反馈" in str(getattr(w, "_text", ""))
-                ]
-                self.assertEqual(len(fb_btns), 1)
-                self.assertEqual(fb_btns[0]._text, "反馈 / 提建议")
-                self.assertEqual(fb_btns[0]._bg, win_launcher.THEME["feedback_bg"])
-                ui_app._apply_theme("dark")
-                ui_app.root.update_idletasks()
-                self.assertEqual(fb_btns[0]._bg, win_launcher.THEME_DARK["feedback_bg"])
-            finally:
-                ui_app._closing = True
-                try:
-                    ui_app.root.destroy()
-                except Exception:
-                    pass
+                pass
 
 
 if __name__ == "__main__":

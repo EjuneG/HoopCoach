@@ -48,12 +48,18 @@ EQUIP_DIRTY_EVENT_LABELS = {
 STAT_NAMES = dict(game_constants.STAT_NAMES)
 TRAIN_NAME_TO_ID = dict(game_constants.STAT_NAME_TO_ID)
 
+CURRENT_ASSIST_EQUIP_ID = 11010
+LEGACY_ASSIST_EQUIP_IDS = frozenset({11004})
+ALL_ASSIST_EQUIP_IDS = frozenset({11010, 11004})
+_ALL_ASSIST_EQUIP_ID_STRS = frozenset(str(x) for x in ALL_ASSIST_EQUIP_IDS)
+
 COMMUNITY_TIER_SCORE = {
     "夯": 34.0,
     "顶级": 26.0,
     "人上人": 17.0,
     "未上榜": 14.0,
     "NPC": 9.0,
+    "旧赛季": 4.0,
     "拉完了": 2.0,
 }
 
@@ -1465,8 +1471,15 @@ def evaluate_skill_match(eq: dict, char_obj: dict) -> dict:
     返回 {"active": bool, "score": float, "badge": str, "warn": str}
     """
     eid = int(eq["id"])
-    if eid == 11004:
-        return {"active": True, "score": 60.0, "badge": "🎺T0必锁", "warn": ""}
+    if eid == CURRENT_ASSIST_EQUIP_ID:
+        return {"active": True, "score": 60.0, "badge": "🏮雪原核心", "warn": ""}
+    if eid in LEGACY_ASSIST_EQUIP_IDS:
+        return {
+            "active": False,
+            "score": -20.0,
+            "badge": "旧赛季协助",
+            "warn": "东部剧本专属协助卡，雪原育成请改带薪火之灯",
+        }
 
     tag = eq.get("official_tag", "通用")
     roles = set(char_obj.get("role_type") or [])
@@ -1562,11 +1575,21 @@ def _load_active_focus_stat_name() -> str:
 def _score_equip_for_char(eq: dict, char_obj: dict, break_level: int = 4, focus_stat_name: str = "") -> dict:
     """综合评估单件器材对目标球员的「比赛技能适配 + 育成推荐训练契合 + 满级三维 + 专项特化联动」。"""
     eid = int(eq["id"])
-    if eid == 11004:
+    if eid == CURRENT_ASSIST_EQUIP_ID:
         return {
             "equip": eq,
+            "break_level": break_level,
             "total_score": 999.0,
             "train_match": "协助核心",
+            "skill_eval": evaluate_skill_match(eq, char_obj),
+            "icon_path": get_equip_icon_path(eq),
+        }
+    if eid in LEGACY_ASSIST_EQUIP_IDS:
+        return {
+            "equip": eq,
+            "break_level": break_level,
+            "total_score": 10.0,
+            "train_match": "旧赛季协助",
             "skill_eval": evaluate_skill_match(eq, char_obj),
             "icon_path": get_equip_icon_path(eq),
         }
@@ -1617,13 +1640,13 @@ def _score_equip_for_char(eq: dict, char_obj: dict, break_level: int = 4, focus_
 
 def classify_loadout_pattern(loadout: list[dict], char_obj: dict) -> dict:
     """
-    识别除 11004 支援口哨外的 4 张实战器材训练位集中度：
+    识别除协助核心（薪火之灯/旧赛季口哨）外的 4 张实战器材训练位集中度：
     - 3+1 极攻：主单维 3 张 + 1 张（实战极攻暴击，主属性易冲 2500~3400）
     - 2+2 专精：双属性各 2 张（双核暴击）
     - 2+1+1 轻度集中：主属性 2 张 + 2 张辅维
     - 1+1+1+1 均衡冲分：四维分散（偏水桶冲总评分）
     """
-    non_whistle = [x for x in (loadout or []) if int(x["equip"]["id"]) != 11004]
+    non_whistle = [x for x in (loadout or []) if int(x["equip"]["id"]) not in ALL_ASSIST_EQUIP_IDS]
     rec_trains = list(char_obj.get("recommend_train") or [])
     counts: dict[str, int] = {}
     for item in non_whistle:
@@ -1716,8 +1739,8 @@ def _is_qualified_pvp_loadout(
         if not concentrated_stats or any(st not in core_allowed for st in concentrated_stats):
             return False
 
-    trial_non_w = [x for x in (trial_loadout or []) if int(x["equip"]["id"]) != 11004]
-    score_non_w = [x for x in (score_loadout or []) if int(x["equip"]["id"]) != 11004]
+    trial_non_w = [x for x in (trial_loadout or []) if int(x["equip"]["id"]) not in ALL_ASSIST_EQUIP_IDS]
+    score_non_w = [x for x in (score_loadout or []) if int(x["equip"]["id"]) not in ALL_ASSIST_EQUIP_IDS]
     if len(trial_non_w) < len(score_non_w):
         return False
     trial_sum = sum(float(x.get("total_score") or 0.0) for x in trial_non_w)
@@ -1826,8 +1849,8 @@ def recommend_equipments_for_character(
 ) -> dict:
     """
     为指定球员生成：
-    1. owned_loadout: 基于玩家已识别自有器材池 + 支援口哨（未满破必借满破 11004；自有已满破则走「自有口哨 + 自有 3 + 借 1 缺失 SSR」）
-    2. bis_loadout: 全图鉴 73 件公测器材中的「本命毕业 5 卡方案」（mode='score' 默认冲评分均衡；'pvp_22'/'pvp_31' 切换实战偏科集中）
+    1. owned_loadout: 基于玩家已识别自有器材池 + 薪火之灯（未满 3★ 满破必借好友满破 3★ 薪火之灯；自有满破 3★ 则走「自有 3★ 薪火之灯 + 自有 3 + 借 1 缺失 SSR」）
+    2. bis_loadout: 全图鉴公测器材中的「本命毕业 5 卡方案」（mode='score' 默认冲评分均衡；'pvp_22'/'pvp_31' 切换实战偏科集中）
     3. pvp_22_loadout / pvp_31_loadout / owned_pvp_loadout: PVP 实战偏科集中双视角参考（防 9000 水桶虚战）
     4. wish_tip / non_stack_pairs: 角色专属星愿攻略与同名陪练防踩坑提示
     """
@@ -1842,13 +1865,14 @@ def recommend_equipments_for_character(
         "style": "全能",
     })
 
-    whistle_eq = equips.get("11004")
+    assist_id_str = str(CURRENT_ASSIST_EQUIP_ID)
+    assist_eq = equips.get(assist_id_str)
     focus_stat_name = _resolve_focus_stat_name(focus_stat)
 
-    # 先构建全图鉴有效金技 SSR 候选列表，供毕业顶配与「自有满破口哨借缺失 SSR」复用
+    # 先构建全图鉴有效金技 SSR 候选列表（排除全部协助卡，供毕业顶配与「自有满破3★灯借缺失SSR」复用）
     all_candidates = []
     for eid_str, eq in equips.items():
-        if eid_str == "11004" or not eq.get("released", False) or eq.get("rarity") != "SSR":
+        if eid_str in _ALL_ASSIST_EQUIP_ID_STRS or not eq.get("released", False) or eq.get("rarity") != "SSR":
             continue
         sc = _score_equip_for_char(eq, char_obj, break_level=4, focus_stat_name=focus_stat_name)
         if not sc["skill_eval"]["active"]:
@@ -1856,30 +1880,30 @@ def recommend_equipments_for_character(
         all_candidates.append(sc)
     all_candidates.sort(key=lambda x: -x["total_score"])
 
-    # 检测自有池是否已有满破（break_level >= 4 且 awake_level >= 1）11004 支援口哨
+    # 检测自有池是否已有满破 3★（break_level >= 4 且 awake_level >= 3）11010 薪火之灯
     owned_raw = equip_pool.get("owned_cards", {})
-    owned_whistle_info = owned_raw.get("11004") or owned_raw.get(11004)
-    has_max_owned_whistle = bool(
-        isinstance(owned_whistle_info, dict)
-        and int(owned_whistle_info.get("break_level", 0) or 0) >= 4
-        and int(owned_whistle_info.get("awake_level", 0) or 0) >= 1
+    owned_assist_info = owned_raw.get(assist_id_str) or owned_raw.get(CURRENT_ASSIST_EQUIP_ID)
+    has_max_owned_assist = bool(
+        isinstance(owned_assist_info, dict)
+        and int(owned_assist_info.get("break_level", 0) or 0) >= 4
+        and int(owned_assist_info.get("awake_level", 0) or 0) >= 3
     )
 
-    if whistle_eq:
-        w_break = int(owned_whistle_info.get("break_level", 4)) if has_max_owned_whistle else 4
-        whistle_entry = _score_equip_for_char(whistle_eq, char_obj, break_level=w_break, focus_stat_name=focus_stat_name)
-        if has_max_owned_whistle:
-            whistle_entry["owned_info"] = owned_whistle_info
-            whistle_entry["is_borrow"] = False
+    if assist_eq:
+        a_break = int(owned_assist_info.get("break_level", 4)) if has_max_owned_assist else 4
+        assist_entry = _score_equip_for_char(assist_eq, char_obj, break_level=a_break, focus_stat_name=focus_stat_name)
+        if has_max_owned_assist:
+            assist_entry["owned_info"] = owned_assist_info
+            assist_entry["is_borrow"] = False
         else:
-            whistle_entry["is_borrow"] = True
+            assist_entry["is_borrow"] = True
     else:
-        whistle_entry = None
+        assist_entry = None
 
-    # 1. 玩家实盘自有池评估
+    # 1. 玩家实盘自有池评估（排除 11010 薪火之灯与 11004 旧赛季口哨，防止混入 4 张普通训练位）
     owned_scored = []
     for cfg_str, oinfo in owned_raw.items():
-        if str(cfg_str) == "11004":
+        if str(cfg_str) in _ALL_ASSIST_EQUIP_ID_STRS:
             continue
         eq = equips.get(str(cfg_str))
         if not eq or not eq.get("released", True):
@@ -1890,26 +1914,26 @@ def recommend_equipments_for_character(
         owned_scored.append(sc)
     owned_scored.sort(key=lambda x: -x["total_score"])
 
-    if has_max_owned_whistle:
+    if has_max_owned_assist:
         owned_top3 = owned_scored[:3]
         picked_own_ids = {int(x["equip"]["id"]) for x in owned_top3}
         borrowed_ssr = _pick_best_missing_ssr(all_candidates, owned_raw, picked_own_ids)
         if borrowed_ssr is not None:
-            owned_score_loadout = ([whistle_entry] if whistle_entry else []) + owned_top3 + [borrowed_ssr]
+            owned_score_loadout = ([assist_entry] if assist_entry else []) + owned_top3 + [borrowed_ssr]
         else:
-            owned_score_loadout = ([whistle_entry] if whistle_entry else []) + owned_scored[:4]
+            owned_score_loadout = ([assist_entry] if assist_entry else []) + owned_scored[:4]
     else:
         owned_top4 = owned_scored[:4]
-        owned_score_loadout = ([whistle_entry] if whistle_entry else []) + owned_top4
+        owned_score_loadout = ([assist_entry] if assist_entry else []) + owned_top4
 
     # 评估玩家自有池能否凑出高质量实战集中组合 (核心属性真 2+2 / 3+1)；
     # 当有效 SSR 已足够填满自有槽位时，优先仅用有效 SSR 凑阵型，不为凑形式降级换上低分 SR/R
     owned_active = [x for x in owned_scored if x["skill_eval"]["active"]]
     owned_active_ssr = [x for x in owned_active if x["equip"].get("rarity") == "SSR"]
-    min_ssr_needed = 3 if has_max_owned_whistle else 4
+    min_ssr_needed = 3 if has_max_owned_assist else 4
     owned_pvp_pool = owned_active_ssr if len(owned_active_ssr) >= min_ssr_needed else (owned_active or owned_scored)
     owned_pvp_target = "pvp_31" if norm_mode == "pvp_31" else "pvp_22"
-    if has_max_owned_whistle:
+    if has_max_owned_assist:
         base_own_pool = owned_pvp_pool
         best_pvp_loadout = None
         best_pvp_score = -1.0
@@ -1930,9 +1954,9 @@ def recommend_equipments_for_character(
             trial_pool = list(base_own_pool)
             if b_cand is not None:
                 trial_pool = sorted(trial_pool + [b_cand], key=lambda x: -x["total_score"])
-            trial_loadout = _build_specialized_loadout(trial_pool, char_obj, whistle_entry, owned_pvp_target, focus_stat_name)
-            # 严格保证非哨子位至多 1 张借卡
-            non_w = [x for x in trial_loadout if int(x["equip"]["id"]) != 11004]
+            trial_loadout = _build_specialized_loadout(trial_pool, char_obj, assist_entry, owned_pvp_target, focus_stat_name)
+            # 严格保证非协助位至多 1 张借卡
+            non_w = [x for x in trial_loadout if int(x["equip"]["id"]) not in ALL_ASSIST_EQUIP_IDS]
             if sum(1 for x in non_w if x.get("is_borrow")) > 1:
                 continue
             if _is_qualified_pvp_loadout(trial_loadout, owned_score_loadout, char_obj, owned_pvp_target, focus_stat_name):
@@ -1942,7 +1966,7 @@ def recommend_equipments_for_character(
                     best_pvp_score = sc_sum
         owned_pvp_loadout = best_pvp_loadout if best_pvp_loadout is not None else owned_score_loadout
     else:
-        cand_pvp_loadout = _build_specialized_loadout(owned_pvp_pool, char_obj, whistle_entry, owned_pvp_target, focus_stat_name)
+        cand_pvp_loadout = _build_specialized_loadout(owned_pvp_pool, char_obj, assist_entry, owned_pvp_target, focus_stat_name)
         if _is_qualified_pvp_loadout(cand_pvp_loadout, owned_score_loadout, char_obj, owned_pvp_target, focus_stat_name):
             owned_pvp_loadout = cand_pvp_loadout
         else:
@@ -1964,7 +1988,7 @@ def recommend_equipments_for_character(
     picked_ids = {int(x["equip"]["id"]) for x in owned_loadout}
     owned_benched = [x for x in owned_scored if int(x["equip"]["id"]) not in picked_ids]
 
-    # 2. 全图鉴毕业顶配 5 卡（1 支援口哨 + 4 张金技能必生效的 SSR）
+    # 2. 全图鉴毕业顶配 5 卡（1 薪火之灯 + 4 张金技能必生效的 SSR）
 
     # 2a. 冲评分向均衡方案（原有逻辑：尽量覆盖双主练属性且同属性不超 2 张）
     bis_four = []
@@ -1985,11 +2009,11 @@ def recommend_equipments_for_character(
             continue
         bis_four.append(c)
         stat_counts[pt] = stat_counts.get(pt, 0) + 1
-    bis_score_loadout = ([whistle_entry] if whistle_entry else []) + bis_four
+    bis_score_loadout = ([assist_entry] if assist_entry else []) + bis_four
 
     # 2b. PVP 实战偏科集中方案（2+2 双核专精 & 3+1 极攻专精）
-    pvp_22_loadout = _build_specialized_loadout(all_candidates, char_obj, whistle_entry, "pvp_22", focus_stat_name)
-    pvp_31_loadout = _build_specialized_loadout(all_candidates, char_obj, whistle_entry, "pvp_31", focus_stat_name)
+    pvp_22_loadout = _build_specialized_loadout(all_candidates, char_obj, assist_entry, "pvp_22", focus_stat_name)
+    pvp_31_loadout = _build_specialized_loadout(all_candidates, char_obj, assist_entry, "pvp_31", focus_stat_name)
 
     if norm_mode == "pvp_22":
         bis_loadout = pvp_22_loadout
@@ -2041,13 +2065,14 @@ def validate_equip_loadout(
     equip_pool: dict = None,
 ) -> dict:
     """
-    检查已选器材中是否包含 11004 支援口哨（纯事实查询，不做强行必带告警）：
-    不带口哨在借 3★ 专武、扭蛋/商店流或极限破限场景完全合法，因此 ok 恒为 True、warnings 为空。
-    返回 {"ok": bool, "has_whistle": bool, "warnings": list[str]}。
+    检查已选器材中是否包含 11010 薪火之灯（同时向后兼容返回 has_whistle 查询 11004）：
+    纯事实查询，不做强行必带告警，因此 ok 恒为 True、warnings 为空。
+    返回 {"ok": bool, "has_lamp": bool, "has_whistle": bool, "warnings": list[str]}。
     """
     ids = [int(x) for x in (equipped_cfg_ids or []) if x]
+    has_lamp = CURRENT_ASSIST_EQUIP_ID in ids
     has_whistle = 11004 in ids
-    return {"ok": True, "has_whistle": has_whistle, "warnings": []}
+    return {"ok": True, "has_lamp": has_lamp, "has_whistle": has_whistle, "warnings": []}
 
 
 def check_lineup_and_equip_synergy(
@@ -2109,7 +2134,7 @@ def build_equip_hud_summary(core_id: int, focus_stat: Any = _UNSET) -> dict:
     if used_owned:
         for item in rec["owned_loadout"]:
             eq = item["equip"]
-            is_b = bool(item.get("is_borrow", eq["id"] == 11004 and not item.get("owned_info")))
+            is_b = bool(item.get("is_borrow", int(eq["id"]) == CURRENT_ASSIST_EQUIP_ID and not item.get("owned_info")))
             short_nm = str(eq["name"])[:4]
             pref_c = str(eq["preferred_training"])[:1]
             lbl_s = f"借{short_nm}" if is_b else (f"{short_nm}({pref_c})" if item["skill_eval"]["active"] else f"{short_nm}[白]")
@@ -2138,7 +2163,7 @@ def build_equip_hud_summary(core_id: int, focus_stat: Any = _UNSET) -> dict:
     if not icon_items and rec["bis_loadout"]:
         for item in rec["bis_loadout"][:5]:
             eq = item["equip"]
-            is_b = (eq["id"] == 11004)
+            is_b = (int(eq["id"]) == CURRENT_ASSIST_EQUIP_ID)
             short_nm = str(eq["name"])[:4]
             pref_c = str(eq["preferred_training"])[:1]
             lbl_s = f"借{short_nm}" if is_b else f"{short_nm}({pref_c})"
@@ -2259,11 +2284,11 @@ def format_terminal_report(core_id: int, mode: str = "score", focus_stat: Any = 
     c = rec["character"]
     cname = c.get("show_name") or c.get("short_name")
     mode_lbl = {"score": "冲评分向(默认)", "pvp_22": "PVP实战·2+2双核专精", "pvp_31": "PVP实战·3+1极攻暴击"}.get(rec["mode"], "冲评分向")
-    own_whistle = any(int(it["equip"]["id"]) == 11004 and it.get("owned_info") for it in rec["owned_loadout"])
+    own_assist = any(int(it["equip"]["id"]) == CURRENT_ASSIST_EQUIP_ID and it.get("owned_info") for it in rec["owned_loadout"])
     slot_title = (
-        "💎 一、你的账号实盘最优 5 卡（自有满破支援口哨 + 自有 3 + 借 1 缺失 SSR）"
-        if own_whistle
-        else "💎 一、你的账号实盘最优 5 卡（1 好友满破支援口哨 + 自有高破 SSR 选 4）"
+        "💎 一、你的账号实盘最优 5 卡（自有满破3★薪火之灯 + 自有 3 + 借 1 缺失 SSR）"
+        if own_assist
+        else "💎 一、你的账号实盘最优 5 卡（1 好友满破3★薪火之灯 + 自有高破 SSR 选 4）"
     )
     lines = [
         "=" * 92,
@@ -2311,12 +2336,12 @@ def format_terminal_report(core_id: int, mode: str = "score", focus_stat: Any = 
         return " + ".join(
             f"{it['equip']['name']}({it['equip']['preferred_training']})"
             for it in loadout
-            if int(it["equip"]["id"]) != 11004
+            if int(it["equip"]["id"]) not in ALL_ASSIST_EQUIP_IDS
         )
 
     lines.append("\n⚔️ 三、PVP 实战偏科集中配装参考（高配防 9000 水桶虚战，主属性直冲 2500~3400）：")
-    lines.append(f"  • 【2+2 双核专精】{rec['pvp_22_pattern']['tag']}：支援口哨 + {_fmt_compact_cards(rec['pvp_22_loadout'])}")
-    lines.append(f"  • 【3+1 极攻暴击】{rec['pvp_31_pattern']['tag']}：支援口哨 + {_fmt_compact_cards(rec['pvp_31_loadout'])}")
+    lines.append(f"  • 【2+2 双核专精】{rec['pvp_22_pattern']['tag']}：薪火之灯 + {_fmt_compact_cards(rec['pvp_22_loadout'])}")
+    lines.append(f"  • 【3+1 极攻暴击】{rec['pvp_31_pattern']['tag']}：薪火之灯 + {_fmt_compact_cards(rec['pvp_31_loadout'])}")
     lines.append("  💡 实战铁律：防守属性在防守回合无论选哪张卡都会生效（体能之下第一属性）；3+1/2+2 高度依赖卡池深度，前期优先拉满主属性卡熟练度，后期死磕主维再补体能/意识。")
 
     if rec["wish_headline"]:

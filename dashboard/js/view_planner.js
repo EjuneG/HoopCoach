@@ -6,6 +6,7 @@ import {
   equipIcoHtml,
   formatEquipTier,
   noteTierBadgeHtml,
+  renderScenarioFactorBadge,
   syncSlidingPill,
   showNoteUndoToast,
   hasSubstantialContent,
@@ -813,20 +814,17 @@ export function renderPlannerNotes(opts = {}) {
     const s2 = cb.sp_known_2 ? `${cb.sp_star_2}★` : "?";
     const k1 = String(cb.sp_kind_1 || "");
     const k2 = String(cb.sp_kind_2 || "");
-    const knownSum = (cb.sp_known_1 ? Number(cb.sp_star_1 || 0) : 0) + (cb.sp_known_2 ? Number(cb.sp_star_2 || 0) : 0);
     const hasSnow = k1 === "snow_exp" || k2 === "snow_exp";
     const hasEast = k1 === "superpower" || k2 === "superpower";
     if (hasSnow && !hasEast) {
-      return `<span class="badge badge-ice" title="两本笔记『雪原的历练』星级（触发时大幅提高属性，并有概率获得或升级踏雪游龙）">❄️ 雪原 ${s1}+${s2}</span>`;
+      return `<span class="badge badge-ice" title="两本笔记『雪原的历练』星级（可获取/升级踏雪游龙，任意等级优先于旧赛季超能力）">❄️ 雪原 ${s1}+${s2}</span>`;
     }
     if (hasSnow && hasEast) {
-      const p1 = (k1 === "snow_exp" ? `❄️雪原${s1}` : `✨超能力${s1}`);
-      const p2 = (k2 === "snow_exp" ? `❄️雪原${s2}` : `✨超能力${s2}`);
-      const cls = knownSum >= 5 ? "badge badge-gold" : "badge";
-      return `<span class="${cls}" title="两本笔记顶级剧本因子星级（经理的超能力 + 雪原的历练，均大幅提高属性）">${p1} + ${p2}</span>`;
+      const b1 = renderScenarioFactorBadge(k1, cb.sp_known_1 ? cb.sp_star_1 : null, { compact: true });
+      const b2 = renderScenarioFactorBadge(k2, cb.sp_known_2 ? cb.sp_star_2 : null, { compact: true });
+      return `${b1}${b2}`;
     }
-    const cls = knownSum >= 5 ? "badge badge-gold" : "badge";
-    return `<span class="${cls}" title="两本笔记『经理的超能力』星级（彩3★单轮期望约+214原始，高于彩1★约+128）">✨ 超能力 ${s1}+${s2}</span>`;
+    return `<span class="badge badge-legacy-sp" title="旧赛季东部剧本因子『经理的超能力』，雪原开荒期仅作过渡；有雪原笔记时优先替换">旧·超能力 ${s1}+${s2}</span>`;
   };
 
   const renderPosOutcomeBadge = (cb) => {
@@ -961,18 +959,26 @@ export function renderPlannerEquips(opts = {}) {
       const verifyBadge = it.needs_verify
         ? `<span class="badge" style="opacity:.82" title="${esc(it.verify_hint || "部分字段待实机详情截图核验")}">待核验</span>`
         : "";
+      const isLamp = Number(it.id) === 11010;
+      const isLegacy = Number(it.id) === 11004;
+      const lampBadge = isLamp
+        ? `<span class="badge badge-ice" title="雪原剧本T0核心协助卡：3★解锁3/6/9建筑九宫格馈赠">❄️ 雪原核心${(it.is_borrow || Number(it.awake_level || 0) >= 3) ? " · 3★馈赠" : ""}</span>`
+        : (isLegacy ? '<span class="badge badge-legacy-sp" title="东部老剧本专属协助卡，雪原育成请改带薪火之灯">旧赛季</span>' : "");
+      const skillTitle = it.skill_reason || (it.skill_ok ? "金技能对当前球员生效" : "金技能与该球员定位不匹配");
+      const warnSuffix = (!it.skill_ok && it.skill_reason) ? ` · ⚠️ ${it.skill_reason}` : "";
       return `
-      <div class="equip-row-card ${it.is_borrow ? "borrow" : ""}">
-        ${equipIcoHtml(it.icon, it.name)}
+      <div class="equip-row-card ${it.is_borrow ? "borrow" : ""} ${isLamp ? "is-lamp-core" : ""} ${isLegacy ? "is-legacy-equip" : ""}">
+        ${equipIcoHtml(it.icon, it.name, "", it.id)}
         <div class="equip-row-info">
           <div class="equip-row-title">
             <span>${esc(it.name)}</span>
             <span class="badge">${esc(it.preferred_training)}</span>
+            ${lampBadge}
             ${borrowBadge}
-            <span class="badge ${it.skill_ok ? "badge-green" : "badge-red"}">${it.skill_ok ? "金技生效" : "金技空转"}</span>
+            <span class="badge ${it.skill_ok ? "badge-green" : "badge-red"}" title="${esc(skillTitle)}">${it.skill_ok ? "金技生效" : "金技空转"}</span>
             ${verifyBadge}
           </div>
-          <div class="equip-row-sub">${esc(it.skill_name || "")} · ${esc(it.train_match || "")} · ${esc(formatEquipTier(it.community_tier, it.stat_tier, "SSR"))}${esc(extraLendersHint)}</div>
+          <div class="equip-row-sub">${esc(it.skill_name || "")} · ${esc(it.train_match || "")} · ${esc(formatEquipTier(it.community_tier, it.stat_tier, "SSR"))}${esc(extraLendersHint)}${esc(warnSuffix)}</div>
         </div>
       </div>
     `;

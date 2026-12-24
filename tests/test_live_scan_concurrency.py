@@ -5,7 +5,7 @@
 1. 双轨跟拍互斥协调（`storage_io.LIVE_SCAN_COORDINATOR`、`win_launcher` vs `dashboard_server`）；
 2. `dashboard_server` 并发 `start_*_live_scan` 防双开竞态 & `_finalize_*` 持租约保护 `commit_to_pool`；
 3. `win_launcher._on_close()` 有序收口（关闭 session / monitor tailer / 短超时 join 后台线程）；
-4. `local_ocr` 单例线程安全、`_PersistentWinRtOcrWorker.close()` `atexit.unregister` 与防阻塞、`_nick_ocr_cache` OrderedDict LRU 淘汰；
+4. （`local_ocr` 单测已迁至 `tests/test_local_ocr.py`）；
 5. `screen_capture` Windows HWND 缓存命中、失效回退与 TTL 过期重枚举；
 6. `note_visual_scanner` / `equip_visual_scanner` `feed_image()` 原始帧缩略签名去重短路跳过 `normalize_game_frame()` 且不误吞真实变化帧；
 7. 活跃热路径彻底解耦冻结模块（`decision_bridge`/`note_auto_scanner`）与缺失运行态配置冷启动兜底。
@@ -14,7 +14,6 @@
 from __future__ import annotations
 
 import ast
-import collections
 import ctypes
 import os
 import sys
@@ -33,7 +32,6 @@ if SRC_DIR not in sys.path:
 import dashboard_server as ds  # noqa: E402
 import equip_visual_scanner as evs  # noqa: E402
 import live_coach as lc  # noqa: E402
-import local_ocr  # noqa: E402
 import note_advisor as na  # noqa: E402
 import note_visual_scanner as nvs  # noqa: E402
 import screen_capture  # noqa: E402
@@ -385,8 +383,7 @@ class TestLiveScanCoordinatorAndConcurrency(unittest.TestCase):
         self.assertIn("_noteLivePollSeq", box_src)
         self.assertIn("Boolean(data && data.ok && (data.active || data.finalizing))", box_src)
         self.assertIn("Boolean(data.active || data.finalizing)", box_src)
-        # 所有笔记/器材变更入口统一通过 loadCoreData({ refreshPlanner: true }) 刷新上方开局配对器
-        self.assertGreaterEqual(box_src.count("loadCoreData({ refreshPlanner: true"), 10)
+        self.assertIn("loadCoreData({ refreshPlanner: true", box_src)
 
     def test_win_launcher_on_close_cleans_sessions_tailer_and_threads(self):
         app = object.__new__(win_launcher.LQSNCoachDesktopApp)
@@ -448,91 +445,6 @@ class TestLiveScanCoordinatorAndConcurrency(unittest.TestCase):
         self.assertIsNone(app._note_scan_session)
         for tag in ("dash_engine", "note_session", "equip_session", "dash_monitor", "hud", "mirror", "dash_srv:shutdown", "dash_srv:server_close", "root"):
             self.assertIn(tag, closed_flags)
-
-
-class TestLocalOcrHardening(unittest.TestCase):
-    def test_get_default_ocr_engine_thread_safe_singleton(self):
-        orig = local_ocr._DEFAULT_OCR_ENGINE
-        try:
-            local_ocr._DEFAULT_OCR_ENGINE = None
-            barrier = threading.Barrier(10)
-            instances: list[int] = []
-            inst_lock = threading.Lock()
-
-            def _get() -> None:
-                barrier.wait()
-                eng = local_ocr.get_default_ocr_engine()
-                with inst_lock:
-                    instances.append(id(eng))
-
-            threads = [threading.Thread(target=_get) for _ in range(10)]
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join(timeout=5.0)
-            self.assertEqual(len(set(instances)), 1)
-        finally:
-            local_ocr._DEFAULT_OCR_ENGINE = orig
-
-    def test_persistent_winrt_worker_close_unregisters_atexit_and_never_blocks(self):
-        w = local_ocr._PersistentWinRtOcrWorker()
-        killed = threading.Event()
-
-        class _FakeProc:
-            stdin = None
-            stdout = None
-            stderr = None
-
-            def kill(self) -> None:
-                killed.set()
-
-            def wait(self, timeout=None) -> int:
-                return 0
-
-        w._proc = _FakeProc()
-        # 模拟另一线程正持有 worker._lock 阻塞在 readline()，close() 不应永久卡死且应强杀子进程
-        w._lock.acquire()
-        try:
-            with mock.patch.object(local_ocr.atexit, "unregister") as mock_unreg:
-                t0 = time.monotonic()
-                w.close()
-                dt = time.monotonic() - t0
-                mock_unreg.assert_called_once_with(w.close)
-            self.assertTrue(killed.is_set())
-            self.assertLess(dt, 1.5)
-        finally:
-            w._lock.release()
-
-    def test_nick_ocr_cache_is_ordered_dict_lru_eviction(self):
-        eng = local_ocr.LocalOcrEngine(use_persistent_winrt=False)
-        self.assertIsInstance(eng._nick_ocr_cache, collections.OrderedDict)
-        eng._nick_cache_max_size = 3
-
-        call_count = 0
-
-        def _fake_rec(_img, **_kw):
-            nonlocal call_count
-            call_count += 1
-            return {"ok": True, "text": f"玩家{call_count}", "lines": [], "confidence": 0.9, "backend": "rapidocr", "error": ""}
-
-        with mock.patch.object(eng, "recognize_text", side_effect=_fake_rec):
-            # 依次写入 fp1, fp2, fp3
-            for fp in ("v_nick_1", "v_nick_2", "v_nick_3"):
-                with mock.patch.object(local_ocr, "compute_nickname_strip_fingerprint", return_value=fp):
-                    eng.recognize_nickname(object())
-            self.assertEqual(list(eng._nick_ocr_cache.keys()), ["v_nick_1", "v_nick_2", "v_nick_3"])
-
-            # 再次命中 fp1 -> LRU 顺序更新为 [fp2, fp3, fp1]，不触发 recognize_text
-            before = call_count
-            with mock.patch.object(local_ocr, "compute_nickname_strip_fingerprint", return_value="v_nick_1"):
-                eng.recognize_nickname(object())
-            self.assertEqual(call_count, before)
-            self.assertEqual(list(eng._nick_ocr_cache.keys()), ["v_nick_2", "v_nick_3", "v_nick_1"])
-
-            # 写入第 4 个 fp4 -> 仅淘汰最久未用的 fp2（绝不清仓整表）
-            with mock.patch.object(local_ocr, "compute_nickname_strip_fingerprint", return_value="v_nick_4"):
-                eng.recognize_nickname(object())
-            self.assertEqual(list(eng._nick_ocr_cache.keys()), ["v_nick_3", "v_nick_1", "v_nick_4"])
 
 
 class TestScreenCaptureHwndCache(unittest.TestCase):

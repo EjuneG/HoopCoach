@@ -665,6 +665,19 @@ class TestThrottledErrorLogging(unittest.TestCase):
             )
             self.assertTrue(wrote4)
 
+            # 超过 max_bytes 时自动截尾保留最新记录且不抛错
+            storage_io.reset_error_log_throttle()
+            for idx in range(12):
+                storage_io.log_throttled_error(
+                    f"unit.trim.{idx}",
+                    RuntimeError("x" * 60),
+                    cooldown_sec=0.0,
+                    log_path=log_file,
+                    max_bytes=220,
+                )
+            self.assertLessEqual(os.path.getsize(log_file), 400)
+        storage_io.reset_error_log_throttle()
+
 
 if __name__ == "__main__":
     unittest.main()

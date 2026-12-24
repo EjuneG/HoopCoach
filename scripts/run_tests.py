@@ -30,32 +30,46 @@ MANIFEST_PATH = os.path.join(ROOT_DIR, "packaging", "release_manifest.json")
 
 # 仅在 release_manifest.json 尚未落盘或导出仓无 manifest 时作为回退
 PRIVATE_ONLY_TESTS = {
-    "test_phase15_driver.py",
-    "test_phase2_snapshot.py",
-    "test_phase3_planner.py",
+    "test_anti_spam_guard.py",
+    "test_notify_discord_release.py",
     "test_public_packaging.py",
+    "test_skill_ocr_learner.py",
+    "test_worker_github_app.py",
 }
 
-# 可能会读写共享 dashboard/data/snapshot.js 的测试归入同一分片，避免并发写冲突
-SNAPSHOT_SERIAL_GROUP = {
-    "test_dashboard_compat.py",
-    "test_skill_advisor_v2.py",
-    "test_v0120_stranger_friendly.py",
-}
-
-# 估算单文件耗时权重（秒），用于均衡分片
+# 估算单文件耗时权重（秒），基于实测校准用于均衡分片
 ESTIMATED_WEIGHT_SEC = {
-    "test_note_visual_scanner.py": 8.0,
-    "test_dashboard_compat.py": 4.5,
-    "test_updater.py": 2.5,
-    "test_p0_web_and_scanner.py": 2.4,
-    "test_skill_advisor_v2.py": 2.1,
-    "test_cloud_sync.py": 2.1,
-    "test_integration_p1bc_p2.py": 2.0,
-    "test_engineering_guards.py": 1.6,
-    "test_pool_auto_sync.py": 1.2,
-    "test_equip_visual_scanner.py": 1.0,
-    "test_v0120_stranger_friendly.py": 0.9,
+    "test_roster_detail_parser.py": 12.9,
+    "test_win_launcher_readiness.py": 11.6,
+    "test_dashboard_api.py": 11.4,
+    "test_dashboard_compat.py": 9.2,
+    "test_gacha_visual_parser.py": 8.6,
+    "test_engineering_guards.py": 5.1,
+    "test_note_auto_capture.py": 5.1,
+    "test_note_card_parser.py": 3.8,
+    "test_public_packaging.py": 3.8,
+    "test_non_training_archetypes.py": 3.3,
+    "test_updater.py": 2.8,
+    "test_p0_web_and_scanner.py": 2.6,
+    "test_note_scan_session.py": 2.3,
+    "test_note_visual_scanner.py": 2.2,
+    "test_integration_p1bc_p2.py": 2.1,
+    "test_roster_visual_scanner.py": 2.1,
+    "test_cloud_sync.py": 2.0,
+    "test_analyzer_regression.py": 1.8,
+    "test_equip_visual_scanner.py": 1.7,
+    "test_local_ocr.py": 1.5,
+    "test_blizzard_ev.py": 1.5,
+    "test_win_hud_interactions.py": 1.3,
+    "test_notify_discord_release.py": 1.2,
+    "test_blizzard_archive_replayer.py": 1.0,
+    "test_pool_auto_sync.py": 1.0,
+    "test_feedback_v2.py": 0.8,
+    "test_skill_advisor_v2.py": 0.8,
+    "test_v0120_stranger_friendly.py": 0.8,
+    "test_daily_tracker.py": 0.7,
+    "test_bootstrap_rollback.py": 0.7,
+    "test_ev_audit_fixes.py": 0.6,
 }
 
 
@@ -117,7 +131,7 @@ def build_suite(mode: str) -> tuple[unittest.TestSuite, list[str]]:
 
 
 def _partition_files(files: list[str], jobs: int) -> list[list[str]]:
-    """按估算耗时均衡切分测试文件，并保证同组共享状态测试落在同一分片。"""
+    """按估算耗时贪心均衡切分测试文件（全部 Dashboard 测试已隔离，无需串行锁组）。"""
     n = max(1, min(jobs, len(files)))
     if n == 1:
         return [list(files)]
@@ -125,16 +139,8 @@ def _partition_files(files: list[str], jobs: int) -> list[list[str]]:
     shards: list[list[str]] = [[] for _ in range(n)]
     loads = [0.0 for _ in range(n)]
 
-    # 先将 snapshot 组整组放入 shard 0，避免并发写 snapshot.js
-    snapshot_files = [f for f in files if os.path.basename(f) in SNAPSHOT_SERIAL_GROUP]
-    other_files = [f for f in files if os.path.basename(f) not in SNAPSHOT_SERIAL_GROUP]
-
-    for rel in snapshot_files:
-        shards[0].append(rel)
-        loads[0] += ESTIMATED_WEIGHT_SEC.get(os.path.basename(rel), 0.6)
-
-    other_files.sort(key=lambda r: ESTIMATED_WEIGHT_SEC.get(os.path.basename(r), 0.6), reverse=True)
-    for rel in other_files:
+    ordered = sorted(files, key=lambda r: ESTIMATED_WEIGHT_SEC.get(os.path.basename(r), 0.6), reverse=True)
+    for rel in ordered:
         idx = min(range(n), key=lambda i: loads[i])
         shards[idx].append(rel)
         loads[idx] += ESTIMATED_WEIGHT_SEC.get(os.path.basename(rel), 0.6)

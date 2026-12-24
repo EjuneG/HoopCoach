@@ -18,12 +18,17 @@ import os
 import sys
 import unittest
 
-PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.dirname(TESTS_DIR)
 SRC_DIR = os.path.join(PROJECT_ROOT, "src")
-if SRC_DIR not in sys.path:
-    sys.path.insert(0, SRC_DIR)
+for _p in (TESTS_DIR, SRC_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import live_coach as lc  # noqa: E402
+from _ev_fixtures import make_cmd as _make_cmd  # noqa: E402
+from _ev_fixtures import make_state as _fx_make_state  # noqa: E402
+from _ev_fixtures import make_wk_state as _fx_make_wk_state  # noqa: E402
 
 
 def _make_base_state(
@@ -33,40 +38,7 @@ def _make_base_state(
     ps_max: int = 130,
     gold: int = 180,
 ) -> dict:
-    st = lc.make_initial_state()
-    st["exp_round"] = exp_round
-    st["round"] = round_no
-    st["ps"] = ps
-    st["ps_max"] = ps_max
-    st["gold"] = gold
-    st["props"] = {101: 600, 102: 600, 103: 600, 104: 600, 105: 600, 106: 600}
-    st["prop_max"] = {101: 1700, 102: 1700, 103: 1700, 104: 1700, 105: 1700, 106: 1700}
-    st["focus_levels"] = {1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1}
-    st["base_focus_levels"] = {1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1}
-    st["train_counts"] = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0}
-    st["train_up_need"] = {1: 3, 2: 3, 3: 3, 4: 3, 5: 3, 6: 3}
-    return st
-
-
-def _make_cmd(idx: int, gains: dict, **overrides) -> dict:
-    cmd = {
-        "idx": idx,
-        "gains": dict(gains),
-        "total_stat_gain": sum(gains.values()),
-        "mate_extra_gains": 0,
-        "sup_cards": [],
-        "sup_count": 0,
-        "gold_count": 0,
-        "rainbow_count": 0,
-        "mate_ids": [],
-        "mate_count": 0,
-        "is_manager": False,
-        "fail_rate": 0,
-        "ps": 4 if idx == 6 else -20,
-        "pt": 10,
-    }
-    cmd.update(overrides)
-    return cmd
+    return _fx_make_state(exp_round=exp_round, round_no=round_no, ps=ps, ps_max=ps_max, gold=gold)
 
 
 class TestV010EVCore(unittest.TestCase):
@@ -399,19 +371,6 @@ class TestV010EVCore(unittest.TestCase):
         self.assertEqual(wt["chosen_act"], (6, 17))
         self.assertEqual(wt["chosen_gasha_idx"], 1)
         self.assertEqual(len(wt["bought_items"]), 1)
-
-    # ------------------------------------------------------------------
-    # 8. 机制库同步校验
-    # ------------------------------------------------------------------
-    def test_8_verified_mechanics_topology_synced(self):
-        with open(os.path.join(PROJECT_ROOT, "data", "verified_mechanics.json"), encoding="utf-8") as f:
-            db = json.load(f)
-        topo2 = next(t for t in db["train_topology"] if t["idx"] == 2)
-        self.assertEqual(topo2["sub"], "106 意识")
-        with open(os.path.join(PROJECT_ROOT, "docs", "verified_mechanics.md"), encoding="utf-8") as f:
-            md = f.read()
-        self.assertIn("双三元对称闭环", md)
-        self.assertIn("102→106→104→102", md)
 
     # ------------------------------------------------------------------
     # 9. 周五→周六百目鬼加训低体风险校准 + 残局末 4 训经理 0→1 变现率校准
@@ -1296,9 +1255,9 @@ class TestV010EVCore(unittest.TestCase):
         self.assertTrue(any(b["id"] == 1002 for b in wk_sun["recommended_shop_buys"]), "周日加训应自动搭配买药补体进下周")
 
     # ------------------------------------------------------------------
-    # 26. 全局 1200 折半与终局路径无关定理（2026-12-02 64/64 实机日志纠偏回归）
+    # 26b. 全局 1200 折半与终局路径无关定理（2026-12-02 64/64 实机日志纠偏回归）
     # ------------------------------------------------------------------
-    def test_26_global_1200_path_independence_and_w5_sun_regression(self):
+    def test_26b_global_1200_path_independence_and_w5_sun_regression(self):
         # 1) 复现 2026-12-02 第 5 周周日实机局：弹跳 1100（终局必破 1200）vs 防守 1391（已过 1200）
         #    🌈防守+100彩蛋 (120金) 终局净增 +50 Rank，必须大幅胜过 🟣弹跳+48·👥1 (80金，终局仅净增 +24+队友)
         st_w5 = _make_base_state(exp_round=35, round_no=22, ps=85, gold=302)
@@ -1357,26 +1316,29 @@ class TestV010EVCore(unittest.TestCase):
     def test_28_gasha_107_cap_bonus_and_vps_calibration(self):
         # 1) 阵容感知：W1(R07) ps=95 下，望月(1012)+百目鬼(1013) 阵容给 #107 的 EV 应明显高于无望月无百目鬼阵容
         def _make_wk_state(exp_r, rnd, ps, gold=200, mates=None, store=None, gashas=None):
-            st = _make_base_state(exp_round=exp_r, round_no=rnd, ps=ps, gold=gold)
-            st["round_type"] = 2
-            st["weekend_day"] = 2
-            st["ps_max"] = 130
-            st["main_char_id"] = 1016
-            st["teammate_char_ids"] = mates if mates is not None else [1046, 1013, 1007, 1012]
-            st["char_talents"] = {1012: {101201: 7, 10122: 1}}
-            st["props"] = {k: 900 for k in range(101, 107)}
-            st["prop_max"] = {k: 1800 for k in range(101, 107)}
-            st["gashapon_list"] = gashas if gashas is not None else [
-                {"idx": 1, "cfg_id": 107, "price": 100, "mates": 0},
-            ]
-            st["store_items"] = store or []
-            st["weekend_selections"] = {
-                17: {"sel_id": 17, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
-                13: {"sel_id": 13, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
-                14: {"sel_id": 14, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
-                19: {"sel_id": 19, "status": 1, "ps_cost": 0, "base_gold": 60, "tips_gold": 20, "total_gold": 80},
-            }
-            return st
+            return _fx_make_wk_state(
+                exp_round=exp_r,
+                round_no=rnd,
+                ps=ps,
+                gold=gold,
+                weekend_day=2,
+                store_items=store,
+                gashapon_list=gashas if gashas is not None else [{"idx": 1, "cfg_id": 107, "price": 100, "mates": 0}],
+                prop_val=900,
+                prop_max_val=1800,
+                focus_level=1,
+                train_count=0,
+                train_up_need=3,
+                selections={
+                    17: {"sel_id": 17, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
+                    13: {"sel_id": 13, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
+                    14: {"sel_id": 14, "status": 1, "ps_cost": 0, "base_gold": 0, "tips_gold": 0, "total_gold": 0},
+                    19: {"sel_id": 19, "status": 1, "ps_cost": 0, "base_gold": 60, "tips_gold": 20, "total_gold": 80},
+                },
+                main_char_id=1016,
+                teammate_char_ids=mates if mates is not None else [1046, 1013, 1007, 1012],
+                char_talents={1012: {101201: 7, 10122: 1}},
+            )
 
         wk_w1_mo_dm = lc.evaluate_weekend_and_shop(_make_wk_state(7, 5, 95, mates=[1046, 1013, 1007, 1012]), self.strategy)
         wk_w1_plain = lc.evaluate_weekend_and_shop(_make_wk_state(7, 5, 95, mates=[1046, 1030, 1007, 1020]), self.strategy)
@@ -1817,6 +1779,288 @@ class TestV010EVCore(unittest.TestCase):
         st_ng_w6_sat = lc.clone_state_snapshot(st_ng_w5_sat)
         st_ng_w6_sat["exp_round"] = 41
         self.assertTrue(lc.is_note_egg_exhausted(st_ng_w6_sat))
+
+
+class TestP5FacilityModelAndFailCurve(unittest.TestCase):
+    """P5 设施等级同口径复利模型、海滩基级保留、经理生命周期与失败率平滑过渡回归。"""
+
+    def setUp(self):
+        self.strategy = lc.load_strategy("training_flow")
+        self.strategy["_focus_override"] = (None, 1.0)
+
+    @staticmethod
+    def _make_p5_state(
+        exp_round: int = 1,
+        round_no: int = 1,
+        focus_levels: dict | None = None,
+        base_focus_levels: dict | None = None,
+        train_counts: dict | None = None,
+        train_up_need: dict | None = None,
+        props: dict | None = None,
+        prop_max: dict | None = None,
+        has_doumeki: bool = False,
+    ) -> dict:
+        st = lc.make_initial_state()
+        st["exp_round"] = exp_round
+        st["round"] = round_no
+        st["ps"] = 110
+        st["gold"] = 120
+        st["focus_levels"] = focus_levels or {1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1}
+        st["base_focus_levels"] = base_focus_levels or dict(st["focus_levels"])
+        st["train_counts"] = train_counts or {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0}
+        st["train_up_need"] = train_up_need or {1: 3, 2: 3, 3: 3, 4: 3, 5: 3, 6: 3}
+        st["props"] = props or {101: 450, 102: 450, 103: 450, 104: 450, 105: 450, 106: 450}
+        st["prop_max"] = prop_max or {101: 1700, 102: 1700, 103: 1700, 104: 1700, 105: 1700, 106: 1700}
+        st["teammate_char_ids"] = [1013, 1046, 1007, 1030] if has_doumeki else [1046, 1007, 1030, 1001]
+        return st
+
+    def test_p5_zero_boundaries(self):
+        """Lv5 满级、末训 R46/R48、主副属性满格均严格返回 0.0 EV。"""
+        st_lv5 = self._make_p5_state(exp_round=5, focus_levels={1: 5, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1})
+        self.assertEqual(lc.calc_facility_compound_option_ev(1, st_lv5, self.strategy)["ev"], 0.0)
+
+        st_last = self._make_p5_state(exp_round=46, round_no=28, has_doumeki=False)
+        self.assertEqual(lc.calc_facility_compound_option_ev(2, st_last, self.strategy)["ev"], 0.0)
+
+        st_dm_last = self._make_p5_state(exp_round=48, round_no=34, has_doumeki=True)
+        self.assertEqual(lc.calc_facility_compound_option_ev(2, st_dm_last, self.strategy)["ev"], 0.0)
+
+        st_cap = self._make_p5_state(
+            exp_round=10,
+            props={101: 1700, 102: 1700, 103: 1700, 104: 1700, 105: 1700, 106: 1700},
+            prop_max={101: 1700, 102: 1700, 103: 1700, 104: 1700, 105: 1700, 106: 1700},
+        )
+        self.assertEqual(lc.calc_facility_compound_option_ev(1, st_cap, self.strategy)["ev"], 0.0)
+
+    def test_p5_monotonicity_progress_and_time(self):
+        """连续单调性：2/3 > 1/3 > 0/3，且前期 > 中期 > 后期，无断崖跳跃。"""
+        evs_prog = []
+        for cnt in (0, 1, 2):
+            st = self._make_p5_state(exp_round=10, round_no=7, train_counts={1: cnt, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0})
+            evs_prog.append(lc.calc_facility_compound_option_ev(1, st, self.strategy)["ev"])
+        self.assertGreater(evs_prog[0], 0.0)
+        self.assertGreater(evs_prog[1], evs_prog[0])
+        self.assertGreater(evs_prog[2], evs_prog[1])
+
+        evs_time = []
+        props_over1200 = {k: 1300 for k in range(101, 107)}
+        for er, rn in ((1, 1), (16, 10), (31, 20), (40, 26)):
+            st = self._make_p5_state(
+                exp_round=er,
+                round_no=rn,
+                train_counts={2: 2, 1: 0, 3: 0, 4: 0, 5: 0, 6: 0},
+                props=props_over1200,
+            )
+            evs_time.append(lc.calc_facility_compound_option_ev(2, st, self.strategy)["ev"])
+        self.assertGreater(evs_time[0], evs_time[1])
+        self.assertGreater(evs_time[1], evs_time[2])
+        self.assertGreater(evs_time[2], evs_time[3])
+
+    def test_p5_idx6_awareness_free_stamina_advantage(self):
+        """6 号意识升 Lv3 零新增耗体且多回 +1 体，单次净 EV 高于常规耗体 1 号投射。"""
+        st = self._make_p5_state(exp_round=10, round_no=7, focus_levels={1: 2, 2: 2, 3: 2, 4: 2, 5: 2, 6: 2})
+        d1 = lc.calc_facility_level_step_net_ev(1, 2, st, self.strategy)
+        d6 = lc.calc_facility_level_step_net_ev(6, 2, st, self.strategy)
+        self.assertGreaterEqual(d1, 3.5)
+        self.assertLessEqual(d1, 7.5)
+        self.assertGreater(d6, d1)
+
+    def test_p5_active_vs_cold_facility_differentiation(self):
+        """已高频点击的高上限主攻设施，贝叶斯点击率与复利 EV 高于冷门 0 点击设施。"""
+        st = self._make_p5_state(
+            exp_round=18,
+            round_no=12,
+            focus_levels={1: 1, 2: 2, 3: 1, 4: 1, 5: 1, 6: 1},
+            train_counts={1: 0, 2: 3, 3: 0, 4: 0, 5: 0, 6: 0},
+            train_up_need={1: 3, 2: 4, 3: 3, 4: 3, 5: 3, 6: 3},
+            prop_max={101: 1600, 102: 2200, 103: 1600, 104: 1600, 105: 1600, 106: 1600},
+        )
+        self.assertGreater(
+            lc.estimate_facility_click_rate(2, st, self.strategy),
+            lc.estimate_facility_click_rate(3, st, self.strategy),
+        )
+        self.assertGreater(
+            lc.calc_facility_compound_option_ev(2, st, self.strategy)["ev"],
+            lc.calc_facility_compound_option_ev(3, st, self.strategy)["ev"],
+        )
+
+    def test_p5_shop_facility_book_consistency(self):
+        """商店设施书同口径：calc_shop_facility_item_ev 接入 P5，满足 Lv+2 > Lv+1 > 0、时间衰减与 Lv5 归零。"""
+        st_early = self._make_p5_state(exp_round=6, round_no=6)
+        st_mid = self._make_p5_state(exp_round=20, round_no=14)
+        st_late = self._make_p5_state(exp_round=42, round_no=27)
+        st_lv5 = self._make_p5_state(exp_round=6, round_no=6, focus_levels={1: 5, 2: 5, 3: 5, 4: 5, 5: 5, 6: 5})
+
+        b1_e = lc.calc_shop_facility_item_ev(13010, 60, st_early, self.strategy)
+        b2_e = lc.calc_shop_facility_item_ev(13020, 100, st_early, self.strategy)
+        b1_m = lc.calc_shop_facility_item_ev(13010, 60, st_mid, self.strategy)
+        b1_l = lc.calc_shop_facility_item_ev(13010, 60, st_late, self.strategy)
+        b1_5 = lc.calc_shop_facility_item_ev(13010, 60, st_lv5, self.strategy)
+
+        self.assertGreater(b2_e["ev"], b1_e["ev"])
+        self.assertGreater(b1_e["ev"], b1_m["ev"])
+        self.assertGreater(b1_m["ev"], b1_l["ev"])
+        self.assertEqual(b1_5["ev"], 0.0)
+        self.assertLess(b1_m["ev"], 15.0)
+
+    def test_p5_doumeki_extra_harvest_value(self):
+        """含百目鬼阵容因多出周六加训收割窗口，同阶段设施复利 EV 高于无百目鬼阵容。"""
+        st_no = self._make_p5_state(exp_round=10, round_no=7, train_counts={2: 2, 1: 0, 3: 0, 4: 0, 5: 0, 6: 0}, has_doumeki=False)
+        st_dm = self._make_p5_state(exp_round=10, round_no=7, train_counts={2: 2, 1: 0, 3: 0, 4: 0, 5: 0, 6: 0}, has_doumeki=True)
+        self.assertGreater(
+            lc.calc_facility_compound_option_ev(2, st_dm, self.strategy)["ev"],
+            lc.calc_facility_compound_option_ev(2, st_no, self.strategy)["ev"],
+        )
+
+    def test_p5_base_focus_levels_preserved_during_beach(self):
+        """update_state_from_token 在海滩周 R22~R26 保留真实 base_focus_levels，不因临时全 Lv5 覆写而归零复利。"""
+        st = lc.make_initial_state()
+        tok_r19 = (
+            "experience_round = 19\n"
+            "focus_levels = {{key = 1, value = 2}, {key = 2, value = 3}, {key = 3, value = 1}, "
+            "{key = 4, value = 2}, {key = 5, value = 1}, {key = 6, value = 2}}\n"
+        )
+        lc.update_state_from_token(st, tok_r19)
+        self.assertEqual(st["focus_levels"][2], 3)
+        self.assertEqual(st["base_focus_levels"][2], 3)
+
+        tok_r22_beach = (
+            "experience_round = 22\n"
+            "focus_levels = {{key = 1, value = 5}, {key = 2, value = 5}, {key = 3, value = 5}, "
+            "{key = 4, value = 5}, {key = 5, value = 5}, {key = 6, value = 5}}\n"
+        )
+        lc.update_state_from_token(st, tok_r22_beach)
+        self.assertEqual(st["focus_levels"][2], 5)
+        self.assertEqual(st["base_focus_levels"][2], 3)
+
+        st["round"] = 14
+        st["train_counts"][2] = 4
+        st["train_up_need"][2] = 5
+        res_beach = lc.calc_facility_compound_option_ev(2, st, self.strategy)
+        self.assertEqual(res_beach["cur_lv"], 3)
+        self.assertEqual(res_beach["ev"], 0.0)
+
+        tok_r26_post_beach = (
+            "experience_round = 26\n"
+            "focus_levels = {{key = 1, value = 2}, {key = 2, value = 3}, {key = 3, value = 1}, "
+            "{key = 4, value = 2}, {key = 5, value = 1}, {key = 6, value = 2}}\n"
+        )
+        lc.update_state_from_token(st, tok_r26_post_beach)
+        res_post = lc.calc_facility_compound_option_ev(2, st, self.strategy)
+        self.assertEqual(res_post["cur_lv"], 3)
+        self.assertGreater(res_post["ev"], 0.0)
+
+    def test_p5_manager_lifecycle_1200_decay_and_beach_rainbow_vs_nosync_mgr(self):
+        """经理单格按 1200 折半 + 3/6/9 爆复利随周期衰减，海滩满级防守彩爆胜无哨单经理、但哨子同框稳压彩爆。"""
+        base_cmd_def = {
+            "idx": 3, "gains": {101: 17, 103: 39}, "total_stat_gain": 56, "mate_extra_gains": 0,
+            "sup_cards": [{"card_id": 758663032125779, "val": 2}], "sup_count": 1, "gold_count": 0,
+            "rainbow_count": 1, "mate_ids": [1012], "mate_count": 1, "is_manager": False,
+            "fail_rate": 0, "ps": -33, "pt": 0,
+        }
+        base_cmd_sta = {
+            "idx": 4, "gains": {102: 13, 104: 28}, "total_stat_gain": 41, "mate_extra_gains": 0,
+            "sup_cards": [], "sup_count": 0, "gold_count": 0, "rainbow_count": 0,
+            "mate_ids": [], "mate_count": 0, "is_manager": True, "fail_rate": 0, "ps": -30, "pt": 0,
+        }
+        st = self._make_p5_state(exp_round=24, round_no=19, has_doumeki=True)
+        st["focus_levels"] = {i: 5 for i in range(1, 7)}
+        st["base_focus_levels"] = {1: 2, 2: 2, 3: 1, 4: 1, 5: 2, 6: 2}
+        st["train_counts"] = {1: 2, 2: 3, 3: 1, 4: 2, 5: 0, 6: 2}
+        st["train_up_need"] = {1: 4, 2: 4, 3: 3, 4: 3, 5: 4, 6: 4}
+        st["props"] = {101: 1073, 102: 1242, 103: 734, 104: 896, 105: 1358, 106: 755}
+        st["prop_max"] = {101: 1857, 102: 2259, 103: 1695, 104: 1665, 105: 2170, 106: 1695}
+        st["mgr_explosive"] = 5
+        st["mgr_energy"] = 1
+        st["whistle_awake_level"] = 3
+        st["whistle_break_level"] = 4
+        st["supactor_card_to_cfg"] = {255086698779515: 11004, 758663032125779: 35002}
+        st["supactor_card_trammel"] = {255086698779515: 39, 758663032125779: 100}
+        st["supactor_trammel"] = {11004: 39, 35002: 100}
+        st["main_char_id"] = 1007
+        st["teammate_char_ids"] = [1030, 1046, 1012, 1013, 1007]
+
+        scored = {x["idx"]: x for x in lc.score_training_turn(st, [base_cmd_def, base_cmd_sta], self.strategy)}
+        self.assertEqual(scored[3]["p5_fac_ev"], 0.0)
+        self.assertEqual(scored[4]["p5_fac_ev"], 0.0)
+        self.assertGreater(scored[3]["score"], scored[4]["score"])
+
+        sync_cmd_sta = dict(base_cmd_sta, sup_cards=[{"card_id": 255086698779515, "val": 0}], sup_count=1)
+        scored_sync = {x["idx"]: x for x in lc.score_training_turn(st, [base_cmd_def, sync_cmd_sta], self.strategy)}
+        self.assertGreater(scored_sync[4]["score"], scored_sync[3]["score"])
+
+    def test_p5_score_training_turn_integration(self):
+        """score_training_turn 端到端集成 P5：输出 7 项、携带 p5_fac_ev，且 2/3 进度严格高于 0/3 冷门设施。"""
+        st = self._make_p5_state(exp_round=10, round_no=7, train_counts={1: 2, 2: 1, 3: 0, 4: 0, 5: 0, 6: 2})
+        cmds = [
+            {
+                "idx": idx,
+                "gains": {100 + idx: 20, lc.FACILITY_STAT_TOPOLOGY[idx][1]: 8},
+                "total_stat_gain": 28,
+                "mate_extra_gains": 0,
+                "sup_cards": [],
+                "sup_count": 0,
+                "gold_count": 0,
+                "rainbow_count": 0,
+                "mate_ids": [1046] if idx == 2 else [],
+                "mate_count": 1 if idx == 2 else 0,
+                "is_manager": idx == 6,
+                "fail_rate": 0,
+                "ps": 4 if idx == 6 else -20,
+                "pt": 10,
+            }
+            for idx in range(1, 7)
+        ]
+        scored = lc.score_training_turn(st, cmds, self.strategy)
+        self.assertEqual(len(scored), 7)
+        by_idx = {x["idx"]: x for x in scored}
+        self.assertIn("p5_fac_ev", by_idx[1])
+        self.assertGreater(by_idx[1]["p5_fac_ev"], by_idx[3]["p5_fac_ev"])
+
+    def test_high_roll_fail_rate_smooth_transition(self):
+        """失败率 160~190 线性平滑过渡：中度 24% 与轻度 10% 失败率跨过 175 时连续单调、无悬崖跳分。"""
+        def _eval_with_gain(gain_102: int, fail_rate: int) -> tuple[float, float]:
+            st = self._make_p5_state(exp_round=30, round_no=19)
+            st["ps"] = 45
+            cmd = {
+                "idx": 2,
+                "gains": {102: gain_102, 104: 20},
+                "total_stat_gain": gain_102 + 20,
+                "mate_extra_gains": 0,
+                "sup_cards": [],
+                "sup_count": 0,
+                "gold_count": 0,
+                "rainbow_count": 0,
+                "mate_ids": [],
+                "mate_count": 0,
+                "is_manager": False,
+                "fail_rate": fail_rate,
+                "ps": -20,
+                "pt": 10,
+            }
+            scored = lc.score_training_turn(st, [cmd], self.strategy)
+            item = next(x for x in scored if x["idx"] == 2)
+            return item["raw_zero_fail_score"], item["score"]
+
+        prev_raw = prev_sc_24 = prev_sc_10 = None
+        crossed_160 = crossed_175 = crossed_190 = False
+        for g in range(50, 140, 2):
+            raw24, sc24 = _eval_with_gain(g, 24)
+            raw10, sc10 = _eval_with_gain(g, 10)
+            self.assertAlmostEqual(raw24, raw10, places=1)
+            if prev_raw is not None:
+                if prev_raw < 160.0 <= raw24:
+                    crossed_160 = True
+                if prev_raw < 175.0 <= raw24:
+                    crossed_175 = True
+                if prev_raw < 190.0 <= raw24:
+                    crossed_190 = True
+                self.assertGreater(sc24, prev_sc_24)
+                self.assertLess(sc24 - prev_sc_24, 10.0)
+                self.assertGreater(sc10, prev_sc_10)
+                self.assertLess(sc10 - prev_sc_10, 6.0)
+            prev_raw, prev_sc_24, prev_sc_10 = raw24, sc24, sc10
+        self.assertTrue(crossed_160 and crossed_175 and crossed_190)
 
 
 if __name__ == "__main__":

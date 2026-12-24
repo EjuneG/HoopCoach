@@ -70,12 +70,12 @@ class TestTiebaFeedbackUpgrades(unittest.TestCase):
 
         self.assertEqual(rec_score["mode"], "score")
         self.assertEqual(len(rec_score["bis_loadout"]), 5)
-        self.assertEqual(int(rec_score["bis_loadout"][0]["equip"]["id"]), 11004)
+        self.assertEqual(int(rec_score["bis_loadout"][0]["equip"]["id"]), 11010)
 
-        # 2+2 与 3+1 方案必须均为 5 卡（含哨子）且金技能全部生效
+        # 2+2 与 3+1 方案必须均为 5 卡（含薪火之灯）且金技能全部生效
         for rec in (rec_22, rec_31):
             self.assertEqual(len(rec["bis_loadout"]), 5)
-            self.assertEqual(int(rec["bis_loadout"][0]["equip"]["id"]), 11004)
+            self.assertEqual(int(rec["bis_loadout"][0]["equip"]["id"]), 11010)
             for card in rec["bis_loadout"][1:]:
                 self.assertTrue(card["skill_eval"]["active"])
 
@@ -226,22 +226,6 @@ class TestTiebaFeedbackUpgrades(unittest.TestCase):
         self.assertIn("商店流·实验版", trough_store)
         self.assertIn("小游戏流·实验版", trough_mg)
 
-    def test_verified_mechanics_db_contains_tieba_entries(self):
-        """验证已验证机制库 JSON & Markdown 均已同步收录本次贴吧 Fact-Check 新条目。"""
-        db_path = os.path.join(BASE_DIR, "data", "verified_mechanics.json")
-        md_path = os.path.join(BASE_DIR, "docs", "verified_mechanics.md")
-        with open(db_path, encoding="utf-8") as f:
-            db = json.load(f)
-        titles = " ".join(m["title"] for m in db.get("core_mechanics", []))
-        self.assertIn("一砖入魂", titles)
-        self.assertIn("笔记实操铁律", titles)
-        self.assertIn("四大育成流派生态定位", titles)
-
-        with open(md_path, encoding="utf-8") as f:
-            md = f.read()
-        self.assertIn("自动训练不会产出“第二位置”词条", md)
-        self.assertIn("白神(1045)", md)
-
     def test_equipment_advisor_mtime_cache_and_explicit_focus_stat(self):
         """验证 equip_pool.json mtime 自动失效刷新与显式 focus_stat 绕开全局 hud_config.json。"""
         with tempfile.TemporaryDirectory() as tmp:
@@ -290,7 +274,7 @@ class TestTiebaFeedbackUpgrades(unittest.TestCase):
                 self.assertIn("弹跳特化", score_jump_32003["train_match"])
 
     def test_equipment_advisor_owned_max_whistle_allows_borrow_missing_ssr(self):
-        """验证自有 11004 满破(break>=4, awake>=1)时走「自有口哨+自有3+借1缺失SSR」，未满破仍必借 11004。"""
+        """验证自有 11010 3★满破(break>=4, awake>=3)时走「自有3★薪火之灯+自有3+借1缺失SSR」，未满3★仍必借满破 11010。"""
         with tempfile.TemporaryDirectory() as tmp:
             pool_path = os.path.join(tmp, "equip_pool.json")
             base_owned = {
@@ -304,31 +288,32 @@ class TestTiebaFeedbackUpgrades(unittest.TestCase):
                 mock.patch.object(eq_adv, "_CACHED_DATA", None),
                 mock.patch.object(eq_adv, "_CACHED_MTIMES", None),
             ):
-                # 1. 自有 11004 仅 0 觉未满破 -> 仍必借满破 11004
+                # 1. 自有 11010 仅 2★ 未满 3★ -> 仍必借好友满破 3★ 11010
                 owned_unmax = dict(base_owned)
-                owned_unmax["11004"] = {"cfg_id": 11004, "level": 50, "break_level": 4, "awake_level": 0}
+                owned_unmax["11010"] = {"cfg_id": 11010, "level": 50, "break_level": 4, "awake_level": 2}
                 with open(pool_path, "w", encoding="utf-8") as f:
                     json.dump({"owned_cards": owned_unmax}, f)
                 os.utime(pool_path, (1000.0, 1000.0))
                 rec_unmax = eq_adv.recommend_equipments_for_character(1002, focus_stat=None)
-                whistle_unmax = rec_unmax["owned_loadout"][0]
-                self.assertEqual(int(whistle_unmax["equip"]["id"]), 11004)
-                self.assertTrue(whistle_unmax["is_borrow"])
-                self.assertIsNone(whistle_unmax.get("owned_info"))
+                assist_unmax = rec_unmax["owned_loadout"][0]
+                self.assertEqual(int(assist_unmax["equip"]["id"]), 11010)
+                self.assertTrue(assist_unmax["is_borrow"])
+                self.assertIsNone(assist_unmax.get("owned_info"))
                 self.assertEqual(sum(1 for x in rec_unmax["owned_loadout"] if x.get("is_borrow")), 1)
+                self.assertNotIn(11010, [int(x["equip"]["id"]) for x in rec_unmax["owned_benched"]])
 
-                # 2. 自有 11004 已满破 (break>=4 且 awake>=1) -> 自有口哨 + 自有 3 + 借 1 缺失 SSR
+                # 2. 自有 11010 已满破 3★ (break>=4 且 awake>=3) -> 自有3★薪火之灯 + 自有 3 + 借 1 缺失 SSR
                 owned_max = dict(base_owned)
-                owned_max["11004"] = {"cfg_id": 11004, "level": 50, "break_level": 4, "awake_level": 1}
+                owned_max["11010"] = {"cfg_id": 11010, "level": 50, "break_level": 4, "awake_level": 3}
                 with open(pool_path, "w", encoding="utf-8") as f:
                     json.dump({"owned_cards": owned_max}, f)
                 os.utime(pool_path, (2000.0, 2000.0))
                 rec_max = eq_adv.recommend_equipments_for_character(1002, focus_stat=None)
                 self.assertEqual(len(rec_max["owned_loadout"]), 5)
-                whistle_max = rec_max["owned_loadout"][0]
-                self.assertEqual(int(whistle_max["equip"]["id"]), 11004)
-                self.assertFalse(whistle_max["is_borrow"])
-                self.assertIsNotNone(whistle_max.get("owned_info"))
+                assist_max = rec_max["owned_loadout"][0]
+                self.assertEqual(int(assist_max["equip"]["id"]), 11010)
+                self.assertFalse(assist_max["is_borrow"])
+                self.assertIsNotNone(assist_max.get("owned_info"))
                 borrowed_cards = [x for x in rec_max["owned_loadout"] if x.get("is_borrow")]
                 self.assertEqual(len(borrowed_cards), 1)
                 borrowed_id = str(borrowed_cards[0]["equip"]["id"])

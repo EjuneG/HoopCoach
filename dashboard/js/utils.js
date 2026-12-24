@@ -21,12 +21,53 @@ export function avatarHtml(src, name, cls) {
   return `<span class="${c} avatar-fallback">${esc(ch)}</span>`;
 }
 
-export function equipIcoHtml(src, name, extraCls) {
+export function equipIcoHtml(src, name, extraCls, cfgId = null) {
   const cls = extraCls ? `equip-ico ${extraCls}` : "equip-ico";
   if (src) {
     return `<img class="${cls}" src="${esc(src)}" alt="${esc(name || "")}" loading="lazy" onerror="this.style.display='none'" />`;
   }
+  const isLamp = Number(cfgId) === 11010 || String(name || "").includes("薪火之灯");
+  if (isLamp) {
+    return `<span class="${cls} equip-ico-lamp" aria-hidden="true" title="薪火之灯">🏮</span>`;
+  }
   return `<span class="${cls} avatar-fallback">${esc((name || "器").slice(0, 1))}</span>`;
+}
+
+export function isSnowNote(n) {
+  if (!n || typeof n !== "object") return false;
+  if (n.sp_kind === "snow_exp") return true;
+  const hl = String(n.highlights || "");
+  return hl.includes("雪原");
+}
+
+export function renderScenarioFactorBadge(spKind, spStar = null, opts = {}) {
+  const kind = String(spKind || "").trim();
+  const hasStar = spStar !== null && spStar !== undefined && Number(spStar) > 0;
+  const starTxt = hasStar ? `${Number(spStar)}★` : "";
+  const compact = Boolean(opts && opts.compact);
+  if (kind === "snow_exp") {
+    const label = starTxt ? `❄️ 雪原${starTxt}` : "❄️ 雪原";
+    const tip = "『雪原的历练』：触发大幅提属性并可获取/升级踏雪游龙，雪原剧本下任意品阶/星级优先于旧赛季超能力";
+    return `<span class="badge badge-ice${compact ? " badge-compact" : ""}" title="${esc(tip)}">${esc(label)}</span>`;
+  }
+  if (kind === "superpower") {
+    const label = starTxt ? `旧·超能力${starTxt}` : "旧·超能力";
+    const tip = "旧赛季东部剧本因子『经理的超能力』，雪原开荒期仅作过渡，有雪原笔记时优先替换";
+    return `<span class="badge badge-legacy-sp${compact ? " badge-compact" : ""}" title="${esc(tip)}">${esc(label)}</span>`;
+  }
+  return "";
+}
+
+export function stripLeadingFactorFromHighlights(highlights, spKind) {
+  const raw = String(highlights || "").trim();
+  if (!raw || !spKind) return raw;
+  const parts = raw.split(/\s*[·|]\s*/).filter(Boolean);
+  const filtered = parts.filter((seg) => {
+    if (spKind === "snow_exp" && /雪原/.test(seg)) return false;
+    if (spKind === "superpower" && /超能力/.test(seg)) return false;
+    return true;
+  });
+  return filtered.join(" · ");
 }
 
 export function formatEquipTier(communityTier, statTier, fallback = "") {

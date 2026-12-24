@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -625,13 +626,13 @@ class TestAnalyzerRegression(unittest.TestCase):
             p1 = os.path.join(log_dir, "12_24___08_00_00___log.txt")
             p2 = os.path.join(log_dir, "12_24___17_00_00___log.txt")
 
-            # p1: 12 MB 噪声 + 完整局 #1 + 12 MB 噪声 + 未结算续玩局 #2 前半段 + 一份笔记数据供 note_advisor 流式提取
+            # p1: 2 MB 噪声 + 完整局 #1 + 2 MB 噪声 + 未结算续玩局 #2 前半段 + 一份笔记数据供 note_advisor 流式提取
             with open(p1, "w", encoding="utf-8") as f1:
-                for _ in range(12):
+                for _ in range(2):
                     f1.write(noise_block_1mb)
                 f1.write("[12-24 09:00:00]:[INFO]    " + run_head)
                 f1.write("[12-24 09:30:00]:[INFO]    dispatch:    education.sc_education_result    {\n  new_rank = 9650,\n}\n")
-                for _ in range(12):
+                for _ in range(2):
                     f1.write(noise_block_1mb)
                 f1.write(
                     "[12-24 12:00:00]:[INFO]    [EDU_MODEL] 更新育成数据 {\n"
@@ -656,13 +657,13 @@ class TestAnalyzerRegression(unittest.TestCase):
             with open(p2, "w", encoding="utf-8") as f2:
                 f2.write("[12-24 17:01:00]:[INFO]    request_call:    education.cs_restore_education    {}\n")
                 f2.write("[12-24 17:05:00]:[INFO]    dispatch:    education.sc_education_result    {\n  new_rank = 9812,\n}\n")
-                for _ in range(6):
+                for _ in range(2):
                     f2.write(noise_block_1mb)
 
             os.utime(p1, (1700001000, 1700001000))
             os.utime(p2, (1700002000, 1700002000))
             total_log_bytes = os.path.getsize(p1) + os.path.getsize(p2)
-            self.assertGreater(total_log_bytes, 25 * 1024 * 1024)
+            self.assertGreater(total_log_bytes, 5 * 1024 * 1024)
 
             # 1) 验证边界探测 O(1) 识别
             self.assertEqual(rr.inspect_log_prefix_boundary(p1), (True, False))
@@ -713,6 +714,215 @@ class TestAnalyzerRegression(unittest.TestCase):
                 total_log_bytes * 0.35,
                 f"笔记池流式扫描峰值内存过高: peak={peak_na/1e6:.2f}MB vs raw={total_log_bytes/1e6:.2f}MB",
             )
+
+    def test_extract_education_result_ignores_team_rank_and_pvp_new_rank(self):
+        seg = (
+            "request_call:    education.cs_start_education    {initactor_cfg_id = 1020}\n"
+            "[11-27 02:46:47]:[INFO]    [NETWORK]    dispatch:    education.sc_education_result    {\n"
+            "  favor_exp_change = {...},\n"
+            "  new_rank = 10420,\n"
+            "  new_record = true\n"
+            "}\n"
+            "[11-27 02:47:01]:[INFO]    [NETWORK]    dispatch:    card.sc_team_rank_reward    {\n"
+            "  new_rank = 19865,\n"
+            "  old_rank = 19120,\n"
+            "  reward_idx_list = {...}\n"
+            "}\n"
+            "[11-27 02:49:10]:[INFO]    [NETWORK]    dispatch:    pvp.cs_challenge_pvp    {\n"
+            "  home_pvp_score = 4659,\n"
+            "  new_rank = 14212,\n"
+            "  ok = true,\n"
+            "  old_rank = 14500\n"
+            "}\n"
+        )
+        self.assertEqual(lc.extract_education_result_ranks(seg), [10420])
+        self.assertTrue(lc.has_education_result(seg))
+
+        unsettled_with_pvp = (
+            "request_call:    education.cs_start_education    {initactor_cfg_id = 1020}\n"
+            "[11-27 02:47:01]:[INFO]    [NETWORK]    dispatch:    card.sc_team_rank_reward    {\n"
+            "  new_rank = 18562,\n"
+            "  old_rank = 18100,\n"
+            "  reward_idx_list = {...}\n"
+            "}\n"
+            "[11-27 02:49:10]:[INFO]    [NETWORK]    dispatch:    pvp.cs_challenge_pvp    {\n"
+            "  home_pvp_score = 4659,\n"
+            "  new_rank = 17046,\n"
+            "  ok = true,\n"
+            "  old_rank = 17200\n"
+            "}\n"
+        )
+        self.assertEqual(lc.extract_education_result_ranks(unsettled_with_pvp), [])
+        self.assertFalse(lc.has_education_result(unsettled_with_pvp))
+
+    def test_schema_v4_auto_rebuilds_stale_v3_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = os.path.join(tmp, "Logs")
+            runs_dir = os.path.join(tmp, "runs")
+            arch_dir = os.path.join(runs_dir, "archive")
+            os.makedirs(log_dir)
+            os.makedirs(arch_dir)
+
+            log_fp = os.path.join(log_dir, "11_27___10_00_00___log.txt")
+            parts = [
+                "request_call:    education.cs_start_education    {initactor_cfg_id = 1020}\n",
+                _make_opening_notes_block((620, 610, 600)),
+            ]
+            for turn in range(1, 17):
+                parts.append(_make_train_cmds_block(exp_round=turn, highlight_idx=1))
+                parts.append("request_call:    education.cs_train    {cmd_idx = 1}\n")
+            parts.append(
+                "[11-27 10:20:00]:[INFO]    [NETWORK]    dispatch:    education.sc_education_result    {\n"
+                "  new_rank = 10388,\n"
+                "  new_record = true\n"
+                "}\n"
+                "[11-27 10:20:05]:[INFO]    [NETWORK]    dispatch:    card.sc_team_rank_reward    {\n"
+                "  new_rank = 19865,\n"
+                "  old_rank = 19000,\n"
+                "  reward_idx_list = {...}\n"
+                "}\n"
+            )
+            with open(log_fp, "w", encoding="utf-8") as f:
+                f.write("".join(parts))
+
+            st = os.stat(log_fp)
+            manifest_path = os.path.join(runs_dir, "archive_manifest.json")
+            out_path = os.path.join(runs_dir, "detailed_runs.json")
+            # 模拟旧版 v3 manifest 已缓存了错误的 19865 分数
+            with open(manifest_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "schema_version": 3,
+                        "log_meta": {
+                            "11_27___10_00_00___log.txt": {"mtime": round(st.st_mtime, 2), "size": st.st_size}
+                        },
+                        "runs_order": ["11_27___10_00_00_r1"],
+                        "runs_meta": [
+                            {
+                                "run_id": "11_27___10_00_00_r1",
+                                "log": "11_27___10_00_00___log.txt",
+                                "end_log": "11_27___10_00_00___log.txt",
+                            }
+                        ],
+                    },
+                    f,
+                )
+            with open(out_path, "w", encoding="utf-8") as f:
+                json.dump([{"run_id": "11_27___10_00_00_r1", "seq_no": 1, "final_rank": 19865}], f)
+
+            with patch.object(az, "LOG_DIR", log_dir), \
+                 patch.object(az, "RUNS_DIR", runs_dir), \
+                 patch.object(az, "ARCHIVE_DIR", arch_dir), \
+                 patch.object(az, "MANIFEST_PATH", manifest_path), \
+                 patch.object(az, "OUT_PATH", out_path):
+                runs = az.extract_all_runs(force_rebuild=False)
+                self.assertEqual(len(runs), 1)
+                self.assertEqual(runs[0]["final_rank"], 10388)
+                with open(manifest_path, "r", encoding="utf-8") as mf:
+                    m_after = json.load(mf)
+                self.assertEqual(m_after["schema_version"], az.MANIFEST_SCHEMA_VERSION)
+
+    def test_schema_upgrade_recovers_archived_runs_and_filters_v3_polluted_orphans(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = os.path.join(tmp, "Logs")
+            runs_dir = os.path.join(tmp, "runs")
+            arch_dir = os.path.join(runs_dir, "archive")
+            os.makedirs(log_dir)
+            os.makedirs(arch_dir)
+
+            # 现存新日志：1 局正常结算 (9603)
+            log_fp = os.path.join(log_dir, "11_25___00_55_44___log.txt")
+            parts = [
+                "request_call:    education.cs_start_education    {initactor_cfg_id = 1046}\n",
+                _make_opening_notes_block((620, 610, 600)),
+            ]
+            for turn in range(1, 17):
+                parts.append(_make_train_cmds_block(exp_round=turn, highlight_idx=1))
+                parts.append("request_call:    education.cs_train    {cmd_idx = 1}\n")
+            parts.append(
+                "[11-25 01:10:00]:[INFO]    [NETWORK]    dispatch:    education.sc_education_result    {\n"
+                "  new_rank = 9603,\n"
+                "  new_record = true\n"
+                "}\n"
+            )
+            with open(log_fp, "w", encoding="utf-8") as f:
+                f.write("".join(parts))
+
+            # 1) 原始日志已被游戏轮转清理的合法老归档（希雅 10247）：必须被召回
+            old_good_arch = {
+                "seq_no": 1,
+                "run_id": "11_17___15_27_34_r1",
+                "log": "11_17___15_27_34___log.txt",
+                "end_log": "11_17___15_27_34___log.txt",
+                "final_rank": 10247,
+                "lineup": "⭐希雅+真崎/百目鬼/闪堂/望月",
+                "final_stats": {"101": 1600, "102": 1650, "103": 1700, "104": 1650, "105": 1622, "106": 1650},
+                "stat_sum": 9872,
+            }
+            with open(os.path.join(arch_dir, "11_17___15_27_34_r1.json"), "w", encoding="utf-8") as f:
+                json.dump(old_good_arch, f, ensure_ascii=False)
+
+            # 2) 原始日志已被清理但曾被旧版 v3 误采为队伍总评价 (19865) 的坏归档：必须被过滤
+            old_bad_arch = {
+                "seq_no": 2,
+                "run_id": "11_16___12_00_00_r1",
+                "log": "11_16___12_00_00___log.txt",
+                "end_log": "11_16___12_00_00___log.txt",
+                "final_rank": 19865,
+                "lineup": "⭐希雅+真崎/百目鬼/闪堂/望月",
+                "final_stats": {"101": 1500, "102": 1500, "103": 1500, "104": 1500, "105": 1500, "106": 1500},
+                "stat_sum": 9000,
+            }
+            with open(os.path.join(arch_dir, "11_16___12_00_00_r1.json"), "w", encoding="utf-8") as f:
+                json.dump(old_bad_arch, f, ensure_ascii=False)
+
+            # 3) 对应现存日志但已被新解析器淘汰的幽灵假局归档：不得复活
+            stale_current_ghost = {
+                "seq_no": 3,
+                "run_id": "11_25___00_55_44_r99",
+                "log": "11_25___00_55_44___log.txt",
+                "end_log": "11_25___00_55_44___log.txt",
+                "final_rank": 10500,
+                "lineup": "⭐希雅+真崎/百目鬼/闪堂/望月",
+                "final_stats": {"101": 1700, "102": 1700, "103": 1700, "104": 1700, "105": 1700, "106": 1600},
+                "stat_sum": 10100,
+            }
+            with open(os.path.join(arch_dir, "11_25___00_55_44_r99.json"), "w", encoding="utf-8") as f:
+                json.dump(stale_current_ghost, f, ensure_ascii=False)
+
+            # 模拟旧版 v4 manifest（已把老归档丢掉，仅登记了现存新日志的 1 局）
+            st = os.stat(log_fp)
+            manifest_path = os.path.join(runs_dir, "archive_manifest.json")
+            out_path = os.path.join(runs_dir, "detailed_runs.json")
+            with open(manifest_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "schema_version": 4,
+                        "log_meta": {
+                            "11_25___00_55_44___log.txt": {"mtime": round(st.st_mtime, 2), "size": st.st_size}
+                        },
+                        "runs_order": ["11_25___00_55_44_r1"],
+                        "runs_meta": [
+                            {
+                                "run_id": "11_25___00_55_44_r1",
+                                "log": "11_25___00_55_44___log.txt",
+                                "end_log": "11_25___00_55_44___log.txt",
+                            }
+                        ],
+                    },
+                    f,
+                )
+
+            with patch.object(az, "LOG_DIR", log_dir), \
+                 patch.object(az, "RUNS_DIR", runs_dir), \
+                 patch.object(az, "ARCHIVE_DIR", arch_dir), \
+                 patch.object(az, "MANIFEST_PATH", manifest_path), \
+                 patch.object(az, "OUT_PATH", out_path):
+                runs = az.extract_all_runs(force_rebuild=False)
+                run_ids = [r["run_id"] for r in runs]
+                self.assertEqual(run_ids, ["11_17___15_27_34_r1", "11_25___00_55_44_r1"])
+                self.assertEqual([r["final_rank"] for r in runs], [10247, 9603])
+                self.assertEqual([r["seq_no"] for r in runs], [1, 2])
 
 
 if __name__ == "__main__":

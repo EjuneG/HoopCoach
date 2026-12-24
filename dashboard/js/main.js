@@ -705,6 +705,16 @@ function bindEvents() {
   });
 
   // 趋势图控制
+  const trendSnowBtn = $("btn-trend-only-snow");
+  if (trendSnowBtn) {
+    trendSnowBtn.addEventListener("click", () => {
+      state.trendOnlySnow = !state.trendOnlySnow;
+      trendSnowBtn.classList.toggle("active", state.trendOnlySnow);
+      trendSnowBtn.setAttribute("aria-pressed", state.trendOnlySnow ? "true" : "false");
+      renderOverview();
+      triggerTempClass($("trend-chart"), "hc-swap-in", 200);
+    });
+  }
   $("trend-char-filter").addEventListener("change", (e) => {
     state.trendChar = e.target.value;
     renderTrendChart();
@@ -814,6 +824,15 @@ function bindEvents() {
       renderBoxSubTab({ animate: true });
     });
   });
+  const boxSnowBtn = $("btn-box-only-snow");
+  if (boxSnowBtn) {
+    boxSnowBtn.addEventListener("click", () => {
+      state.boxOnlySnow = !state.boxOnlySnow;
+      boxSnowBtn.classList.toggle("active", state.boxOnlySnow);
+      boxSnowBtn.setAttribute("aria-pressed", state.boxOnlySnow ? "true" : "false");
+      renderBoxSubTab();
+    });
+  }
   $("box-search").addEventListener("input", (e) => {
     state.boxSearch = e.target.value;
     renderBoxSubTab();
