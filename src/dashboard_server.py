@@ -3636,6 +3636,8 @@ class DashboardEngine:
                 "sp_star_2": c.get("sp_star_2"),
                 "sp_known_1": bool(c.get("sp_known_1")),
                 "sp_known_2": bool(c.get("sp_known_2")),
+                "sp_kind_1": str(c.get("sp_kind_1") or ""),
+                "sp_kind_2": str(c.get("sp_kind_2") or ""),
                 "sp_ev_per_round": round(float(c.get("sp_ev_per_round") or 0.0), 1),
                 "plan_mode": c.get("plan_mode", eff_plan_mode),
                 "native_pos": c.get("native_pos", ""),

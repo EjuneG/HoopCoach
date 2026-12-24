@@ -1011,7 +1011,9 @@ def classify_note_border_rank(card_img) -> int:
             silver_white += 1
 
     # 7 阶彩框：边框同时包含 >= 3 种高饱和色相（红/金/青蓝/紫等虹彩渐变），
-    # 且整体高饱和占比 >= 40%、单一主导色相不超过饱和像素的 58%（防止单色红/金卡叠加底栏青蓝或立绘渗边误判为彩框）
+    # 且整体高饱和占比 >= 40%、单一主导色相不超过饱和像素的 58%（防止单色红/金卡叠加底栏青蓝或立绘渗边误判为彩框）；
+    # 兼容雪原新剧本「白内衬 + 顶边雪花」装帧：白边占比 >= 25% 且总高饱和 >= 24% 时，
+    # 按饱和像素归一化校验 >= 3 种色相各占 >= 16% 且单一主色 <= 58%（单色雪原红/金卡仅 1~2 色相绝不误判，老白银卡饱和 < 5% 零误伤）。
     sat_total = sum(hue_buckets.values())
     active_hues = [k for k, cnt in hue_buckets.items() if (cnt / total) >= 0.09]
     if (
@@ -1021,6 +1023,15 @@ def classify_note_border_rank(card_img) -> int:
         and (max(hue_buckets.values()) / float(sat_total)) <= 0.58
     ):
         return 7
+    if (
+        sat_total > 0
+        and (silver_white / total) >= 0.25
+        and (sat_total / total) >= 0.24
+        and (max(hue_buckets.values()) / float(sat_total)) <= 0.58
+    ):
+        norm_hues = [k for k, cnt in hue_buckets.items() if (cnt / float(sat_total)) >= 0.16]
+        if len(norm_hues) >= 3:
+            return 7
     # 单色边框按主导色相（占比最高且 >= 14%）判别，避免偏橙金框被红通道误抢占为 6 阶红
     best_rank = 0
     best_ratio = 0.0
@@ -1909,8 +1920,12 @@ def parse_real_stat_box_line(
 
 
 _SUPERPOWER_RANK_TO_EID = {7: 314, 6: 317, 5: 316, 4: 315}
+SNOW_EXP_NAME = "雪原的历练"
+SNOW_EXP_ENTRY_TYPE = 104
+# 待首份携带雪原笔记进局日志实锤真实 entry_id 后填入（未验真前保持空映射，绝不猜测假 ID）
+_SNOW_EXP_RANK_TO_EID: dict[int, int] = {}
 
-# 实机正面下槽剧本/超能力贴纸封闭词表（优先匹配『东部』-> 经理的超能力，兼顾旧剧本）
+# 实机正面下槽剧本/超能力贴纸封闭词表（优先匹配『东部』-> 经理的超能力、『雪原』-> 雪原的历练，兼顾旧剧本）
 _SCENARIO_STICKER_MAP: dict[str, tuple[int, str, int]] = {
     "星菱": (301, "星菱", 101),
     "山垣": (302, "山垣", 101),
@@ -1922,10 +1937,40 @@ _SCENARIO_STICKER_MAP: dict[str, tuple[int, str, int]] = {
 }
 
 
+def _detect_snow_scenario_icon_blue(rgb, star_x0: int) -> bool:
+    """
+    纯 Pillow 检测实机笔记正面下槽左侧的蓝色『雪原』小屋艺术字图标：
+    - 实机测绘冰蓝像素集中在 H∈[185°, 235°], S>=0.38, V>=0.35（中位 H≈208°），
+      左半区占比实测 ~18.8%，老东部/位置贴纸/旧校名均为 0%；
+    - 同时兼容 1~2★ 白底与 3★ 金箔底药丸贴纸（蓝标与金底形成强烈互补色对比）。
+    """
+    if Image is None or rgb is None:
+        return False
+    w, h = rgb.size
+    tx1 = max(int(w * 0.44), min(w, int(star_x0) - 1))
+    if tx1 < 12 or h < 8:
+        return False
+    left_crop = rgb.crop((0, 0, tx1, h))
+    pxs = img_pixels(left_crop)
+    if not pxs:
+        return False
+    blue_cnt = 0
+    blue_xs: list[int] = []
+    for idx, (r, g, b) in enumerate(pxs):
+        hh, s, v = _rgb_to_hsv_simple(r, g, b)
+        if 185.0 <= hh <= 235.0 and s >= 0.38 and v >= 0.35:
+            blue_cnt += 1
+            blue_xs.append(idx % tx1)
+    if blue_cnt < max(10, int(round(len(pxs) * 0.055))):
+        return False
+    span = (max(blue_xs) - min(blue_xs) + 1) if blue_xs else 0
+    return span >= max(6, int(round(tx1 * 0.22)))
+
+
 def _detect_front_pill_stars(rgb) -> tuple[int, int]:
     """
     检测实机笔记卡正面右中药丸贴纸（位置适性 / 剧本超能力）的星级与星区左边界：
-    - 1★ / 2★：白底药丸（white >= 36%）+ 右半边（x >= 0.46w）亮黄五角星，按跨度宽度判星；
+    - 1★ / 2★：白底药丸（white >= 36%，或含蓝色雪原图标时 white + snow_blue >= 38% 且 white >= 24%）+ 右半边亮黄五角星；
     - 3★：金箔底药丸（gold >= 36%）+ 右半边（x >= 0.46w）橙红五角星，直接判 3★；
     - 无贴纸区域（含红卡橙红底画）0.05ms 秒跳过零 OCR 开销，返回 (0, 0)。
     """
@@ -1938,6 +1983,7 @@ def _detect_front_pill_stars(rgb) -> tuple[int, int]:
 
     white_cnt = 0
     gold_bg_cnt = 0
+    snow_blue_cnt = 0
     yellow_cols = [0] * w
     orange_cols = [0] * w
     for idx, (r, g, b) in enumerate(pxs):
@@ -1947,6 +1993,8 @@ def _detect_front_pill_stars(rgb) -> tuple[int, int]:
             white_cnt += 1
         if 34.0 <= hh <= 58.0 and s >= 0.35 and v >= 0.80:
             gold_bg_cnt += 1
+        if x < int(w * 0.62) and 185.0 <= hh <= 235.0 and s >= 0.38 and v >= 0.35:
+            snow_blue_cnt += 1
         if 24.0 <= hh <= 58.0 and s >= 0.45 and v >= 0.72:
             yellow_cols[x] += 1
         if 6.0 <= hh <= 26.0 and s >= 0.50 and v >= 0.72:
@@ -1957,15 +2005,19 @@ def _detect_front_pill_stars(rgb) -> tuple[int, int]:
     x_start = int(w * 0.46)
 
     # 3★ 金底 + 橙红星（优先于白底分支，免疫红卡背景误触发：红卡背景 gold ≈ 0）
-    if (gold_bg_cnt / tot) >= 0.36:
+    if (gold_bg_cnt / tot) >= 0.36 or (
+        (gold_bg_cnt / tot) >= 0.26 and ((gold_bg_cnt + snow_blue_cnt) / tot) >= 0.36
+    ):
         org_xs = [x for x in range(x_start, w) if orange_cols[x] >= min_ch]
         if len(org_xs) >= max(4, int(round(h * 0.35))):
             org_span = org_xs[-1] - org_xs[0] + 1
             if org_span >= max(4, int(round(h * 0.80))):
                 return 3, org_xs[0]
 
-    # 1★ / 2★ 白底 + 亮黄星
-    if (white_cnt / tot) >= 0.36:
+    # 1★ / 2★ 白底 + 亮黄星（兼容左半区较大蓝色雪原图标挤占白底）
+    if (white_cnt / tot) >= 0.36 or (
+        (white_cnt / tot) >= 0.24 and ((white_cnt + snow_blue_cnt) / tot) >= 0.38
+    ):
         star_xs = [x for x in range(x_start, w) if yellow_cols[x] >= min_ch]
         if len(star_xs) >= max(3, int(round(h * 0.22))):
             star_x0, star_x1 = star_xs[0], star_xs[-1]
@@ -2021,10 +2073,10 @@ def read_real_card_scenario_sticker(
     ocr_engine: Optional[LocalOcrEngine] = None,
 ) -> Optional[dict]:
     """
-    识别实机笔记卡正面右中下槽「剧本/经理超能力」药丸贴纸（紧贴白框 y1 上方，如『东部 ★/★★/★★★』）：
+    识别实机笔记卡正面右中下槽「剧本/超能力」药丸贴纸（紧贴白框 y1 上方，如『东部 ★~★★★』或蓝色『雪原 ★~★★★』）：
     - 复用 `_detect_front_pill_stars` 0.05ms 门禁与 1~3★ 精确判星（兼容 1~2★ 白底黄星与 3★ 金底橙红星）；
-    - 识别到『东部』按卡片品阶 `rank` 映射为『经理的超能力』(314 彩 / 317 红 / 316 金 / 315 紫)；
-    - 同步兼容旧剧本贴纸（星菱/山垣/御影/花咲/育英/白鸟/崇德馆）。
+    - 优先按 OCR 识别『东部』->『经理的超能力』(314/317/316/315)、『雪原』->『雪原的历练』及旧剧本校名；
+    - 针对雪原蓝色小屋艺术字图标（纯 OCR 易吐空串或无 OCR 环境），采用左半区冰蓝图标色块指纹兜底识别。
     """
     if Image is None or scenario_crop is None:
         return None
@@ -2034,25 +2086,31 @@ def read_real_card_scenario_sticker(
     if stars <= 0:
         return None
 
-    ocr = ocr_engine
-    if ocr is None:
-        return None
     tx1 = max(int(w * 0.44), min(w, star_x0 - 2))
-    if tx1 < 12:
-        return None
-    res = ocr.recognize_text(rgb.crop((0, 0, tx1, h)), single_line=True)
-    txt = clean_ocr_text(res.get("text") or "").replace(" ", "")
-    if not txt:
-        return None
+    txt = ""
+    if ocr_engine is not None and tx1 >= 12:
+        res = ocr_engine.recognize_text(rgb.crop((0, 0, tx1, h)), single_line=True)
+        txt = clean_ocr_text(res.get("text") or "").replace(" ", "")
 
-    # 东部赛区剧本贴纸 -> 经理的超能力（按品阶映射 entry_id: 7->314, 6->317, 5->316, 4->315）
-    if any(k in txt for k in ("东部", "东都", "东邵", "东郊")) or (len(txt) <= 3 and ("东" in txt or "部" in txt)):
-        eid = _SUPERPOWER_RANK_TO_EID.get(int(rank or 0), 314)
-        return {"entry_id": eid, "name": "经理的超能力", "star": int(stars), "type": 103}
+    if txt:
+        # 东部赛区剧本贴纸 -> 经理的超能力（按品阶映射 entry_id: 7->314, 6->317, 5->316, 4->315）
+        if any(k in txt for k in ("东部", "东都", "东邵", "东郊")) or (len(txt) <= 3 and ("东" in txt or "部" in txt)):
+            eid = _SUPERPOWER_RANK_TO_EID.get(int(rank or 0), 314)
+            return {"entry_id": eid, "name": "经理的超能力", "star": int(stars), "type": 103}
 
-    for cn_key, (eid, ename, etype) in _SCENARIO_STICKER_MAP.items():
-        if cn_key in txt:
-            return {"entry_id": eid, "name": ename, "star": int(stars), "type": etype}
+        # 雪原剧本贴纸 -> 雪原的历练
+        if any(k in txt for k in ("雪原", "历练", "历炼")) or (len(txt) <= 3 and "雪" in txt):
+            eid = _SNOW_EXP_RANK_TO_EID.get(int(rank or 0), 0)
+            return {"entry_id": eid, "name": SNOW_EXP_NAME, "star": int(stars), "type": SNOW_EXP_ENTRY_TYPE}
+
+        for cn_key, (eid, ename, etype) in _SCENARIO_STICKER_MAP.items():
+            if cn_key in txt:
+                return {"entry_id": eid, "name": ename, "star": int(stars), "type": etype}
+
+    # 蓝色『雪原』小屋艺术字图标视觉指纹兜底（实机 RapidOCR / WinRT 常返回空串，纯 Pillow 毫秒级精准检出）
+    if _detect_snow_scenario_icon_blue(rgb, star_x0):
+        eid = _SNOW_EXP_RANK_TO_EID.get(int(rank or 0), 0)
+        return {"entry_id": eid, "name": SNOW_EXP_NAME, "star": int(stars), "type": SNOW_EXP_ENTRY_TYPE}
     return None
 
 
@@ -3353,15 +3411,28 @@ def parse_detail_entry_lines(
         if matched_stat:
             continue
 
-        # 4. 已知词条/适性/白因子纠偏，或开放技能词条
+        # 4. 已知词条/适性/白因子/新剧本因子纠偏，或开放技能词条
         matched_name = core
         entry_id = 0
         entry_type = 6
-        if core in cat:
+        is_known_special = False
+        compact_core = core.replace(" ", "")
+        if (
+            SNOW_EXP_NAME in compact_core
+            or "雪原历练" in compact_core
+            or "雪原的历炼" in compact_core
+            or ("雪原" in compact_core and ("历练" in compact_core or "历炼" in compact_core))
+        ):
+            matched_name = SNOW_EXP_NAME
+            entry_id = int(cat.get(SNOW_EXP_NAME, {}).get("entry_id") or 0)
+            entry_type = int(cat.get(SNOW_EXP_NAME, {}).get("type") or SNOW_EXP_ENTRY_TYPE)
+            is_known_special = True
+        elif core in cat:
             meta = cat[core]
             matched_name = meta["name"]
             entry_id = meta["entry_id"]
             entry_type = meta["type"]
+            is_known_special = True
         elif known_entry_names:
             m_ent = match_known_nickname(core, known_entry_names, min_similarity=0.62)
             if m_ent.get("matched"):
@@ -3369,9 +3440,10 @@ def parse_detail_entry_lines(
                 matched_name = meta["name"]
                 entry_id = meta["entry_id"]
                 entry_type = meta["type"]
+                is_known_special = True
 
         item = {"entry_id": entry_id, "name": matched_name, "star": star, "type": entry_type}
-        if entry_id > 0:
+        if entry_id > 0 or is_known_special:
             special_entries.append(item)
         else:
             sk_id = 0
@@ -3518,8 +3590,15 @@ def _scan_real_note_detail_popup(
         ocr_lines = [ln for ln in re.split(r"[\n;；]+", str(ocr_res["text"])) if ln.strip()]
     parsed_entries = parse_detail_entry_lines(ocr_lines, avatar_matcher.chars_by_id, entry_catalog=entry_catalog)
     for sp in parsed_entries.get("special_entries") or []:
-        if isinstance(sp, dict) and sp.get("name") == "经理的超能力":
+        if not isinstance(sp, dict):
+            continue
+        if sp.get("name") == "经理的超能力":
             sp["entry_id"] = _SUPERPOWER_RANK_TO_EID.get(int(rank or 0), 314)
+        elif sp.get("name") == SNOW_EXP_NAME:
+            if not int(sp.get("entry_id") or 0):
+                sp["entry_id"] = _SNOW_EXP_RANK_TO_EID.get(int(rank or 0), 0)
+            if not int(sp.get("type") or 0):
+                sp["type"] = SNOW_EXP_ENTRY_TYPE
 
     # 若无 OCR（如 Linux）或 OCR 漏掉专属契合行，用纯 Pillow 统计「其他效果」行内的圆头图标与黄星颗数
     if not parsed_entries["harmony_targets"]:
@@ -3571,7 +3650,7 @@ def _scan_real_note_detail_popup(
             if stars <= 0:
                 continue
 
-            # 检查左侧是否有豆豆眼 Q 头圆图标（含肤色 + 发色，区别于纯文字「控卫适性 / 速度优势」）
+            # 检查左侧是否有豆豆眼 Q 头圆图标（含肤色 + 发色）或蓝色『雪原』小屋图标
             ic_x0 = left_border_x + int(round(12.0 * sx))
             ic_x1 = min(w, left_border_x + int(round(72.0 * sx)))
             ic_y0 = ry0 + max(3, int(round(4.0 * sy)))
@@ -3580,16 +3659,31 @@ def _scan_real_note_detail_popup(
                 continue
             skin_cnt = 0
             hair_cnt = 0
+            snow_blue_cnt = 0
+            ic_samples = 0
             for y in range(ic_y0, ic_y1, 2):
                 for x in range(ic_x0, ic_x1, 2):
                     r, g, b = px[x, y]
+                    ic_samples += 1
                     if r > 238 and g > 238 and b > 238:
                         continue
                     h_deg, sat, val = _rgb_to_hsv_simple(r, g, b)
+                    if 185.0 <= h_deg <= 235.0 and sat >= 0.40 and val >= 0.35:
+                        snow_blue_cnt += 1
                     if 5.0 <= h_deg <= 38.0 and 0.05 <= sat <= 0.36 and val > 0.78:
                         skin_cnt += 1
                     elif val < 0.85:
                         hair_cnt += 1
+            if snow_blue_cnt >= max(16, int(round(ic_samples * 0.10))) and skin_cnt < 10:
+                sp_list = parsed_entries.setdefault("special_entries", [])
+                if not any(isinstance(it, dict) and it.get("name") == SNOW_EXP_NAME for it in sp_list):
+                    sp_list.append({
+                        "entry_id": _SNOW_EXP_RANK_TO_EID.get(int(rank or 0), 0),
+                        "name": SNOW_EXP_NAME,
+                        "star": max(1, min(3, stars)),
+                        "type": SNOW_EXP_ENTRY_TYPE,
+                    })
+                continue
             if skin_cnt >= 12 and hair_cnt >= 18:
                 q_crop = norm.crop((ic_x0, ic_y0, ic_x1, ic_y1))
                 qm = avatar_matcher.match_color_hist(
@@ -4645,6 +4739,16 @@ def _scan_real_note_trans_single_popup(
                 avatar_matcher.chars_by_id,
                 entry_catalog=entry_catalog,
             )
+            for sp in parsed_entries.get("special_entries") or []:
+                if not isinstance(sp, dict):
+                    continue
+                if sp.get("name") == "经理的超能力":
+                    sp["entry_id"] = _SUPERPOWER_RANK_TO_EID.get(int(rank or 0), 314)
+                elif sp.get("name") == SNOW_EXP_NAME:
+                    if not int(sp.get("entry_id") or 0):
+                        sp["entry_id"] = _SNOW_EXP_RANK_TO_EID.get(int(rank or 0), 0)
+                    if not int(sp.get("type") or 0):
+                        sp["type"] = SNOW_EXP_ENTRY_TYPE
 
     merged_sb = dict(parsed_entries.get("stat_bonuses") or {})
     merged_sb.update(stat_bonuses)

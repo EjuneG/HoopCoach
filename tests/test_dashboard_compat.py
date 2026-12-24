@@ -1076,6 +1076,110 @@ class TestDashboardCompatibility(unittest.TestCase):
         self.assertIn("/api/box", promise_all_slice)
         self.assertIn("/api/plans", promise_all_slice)
 
+    def test_snow_exp_note_advisor_dual_track_and_hud_pill(self) -> None:
+        """雪原的历练：同档计价 + kind='snow_exp' 双轨标签 + 混搭/纯雪原 HUD 贴纸渲染零异常。"""
+        import note_advisor as na
+
+        snow_red_2 = {
+            "actor_id": 1037,
+            "actor_name": "野上",
+            "rank": 6,
+            "score": 477,
+            "precision_layer": "visual_front",
+            "stat_bonuses": {"105": 66},
+            "cap_bonuses": {"103": 149},
+            "special_entries": [
+                {"entry_id": 209, "name": "大前适性", "star": 2, "type": 3},
+                {"entry_id": 0, "name": "雪原的历练", "star": 2, "type": 104},
+            ],
+        }
+        snow_rb_3 = {
+            "actor_id": 1018,
+            "actor_name": "毒岛",
+            "rank": 7,
+            "score": 660,
+            "precision_layer": "visual_detail",
+            "special_entries": [
+                {"entry_id": 0, "name": "雪原的历练", "star": 3, "type": 104},
+            ],
+        }
+        east_rb_3 = {
+            "actor_id": 1012,
+            "actor_name": "亚理纱",
+            "rank": 7,
+            "score": 660,
+            "precision_layer": "log_gt",
+            "special_entries": [
+                {"entry_id": 314, "name": "经理的超能力", "star": 3, "type": 103},
+            ],
+        }
+
+        info_s2 = na.get_note_superpower_info(snow_red_2)
+        self.assertTrue(info_s2["known"])
+        self.assertEqual(info_s2["star"], 2)
+        self.assertEqual(info_s2["kind"], "snow_exp")
+        # 6 阶红 2★ 应与 317 红 2★ 同档计价（180 * 0.63 = 113.4）
+        self.assertAlmostEqual(info_s2["ev_per_round"], 113.4, places=1)
+
+        info_s3 = na.get_note_superpower_info(snow_rb_3)
+        info_e3 = na.get_note_superpower_info(east_rb_3)
+        self.assertEqual(info_s3["kind"], "snow_exp")
+        self.assertEqual(info_e3["kind"], "superpower")
+        self.assertEqual(info_s3["ev_per_round"], info_e3["ev_per_round"])
+
+        hl_snow = na.format_note_highlights(snow_red_2)
+        self.assertIn("❄️雪原2★", hl_snow)
+        self.assertNotIn("雪原的历练", hl_snow)  # 不可重复展示
+        self.assertIn("大前适性2★", hl_snow)
+
+        self.assertEqual(na._format_combo_superpower_tag(snow_red_2, snow_rb_3), "雪原 2★+3★")
+        self.assertEqual(na._format_combo_superpower_tag(east_rb_3, snow_red_2), "超能力3★+雪原2★")
+        self.assertEqual(na._format_combo_superpower_tag(east_rb_3, east_rb_3), "超能力 3★+3★")
+
+        # 确认 win_diegetic_hud 渲染纯雪原冰蓝胶囊 & 混搭淡紫胶囊均零异常
+        try:
+            import win_diegetic_hud as wdh
+            if wdh.PIL_AVAILABLE:
+                card_img = wdh.render_pregame_card_rgba(
+                    {
+                        "char_id": 1012,
+                        "char_name": "亚理纱",
+                        "pos_code": "SG",
+                        "pos_cn": "分卫",
+                        "rows": [
+                            {
+                                "kind": "borrow",
+                                "primary": True,
+                                "badge_text": "借 42·特级",
+                                "badge_tone": "orange",
+                                "left_name": "野上",
+                                "left_score": 477,
+                                "right_name": "毒岛",
+                                "right_score": 660,
+                                "right_is_borrow": True,
+                                "friend": "好友A",
+                                "superpower": "雪原 2★+3★",
+                            },
+                            {
+                                "kind": "own",
+                                "primary": False,
+                                "badge_text": "自 38·高级",
+                                "badge_tone": "soft_blue",
+                                "left_name": "亚理纱",
+                                "left_score": 660,
+                                "right_name": "野上",
+                                "right_score": 477,
+                                "right_is_borrow": False,
+                                "friend": "",
+                                "superpower": "超能力3★+雪原2★",
+                            },
+                        ],
+                    }
+                )
+                self.assertGreater(card_img.size[0], 200)
+        except ImportError:
+            pass
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -736,6 +736,10 @@ def format_harmony_targets(note: dict, chars: dict, active_core_id: Optional[int
 
 
 SUPERPOWER_ENTRY_IDS = (314, 315, 316, 317)
+# 雪原新剧本同类顶级词条『雪原的历练』（实机气泡实锤：触发时大幅提高属性，有一定概率获得或升级技能踏雪游龙）
+# 真实 entry_id 待首份带雪原笔记进局日志验真后填入，严禁盲猜假 ID；未填前通过名称锚定与 type=104 双轨识别
+SNOW_EXP_NAME = "雪原的历练"
+SNOW_EXP_ENTRY_IDS: tuple[int, ...] = ()
 # 实机配表（inheritance_rules.json）单次触发全六维总计原始均值（per_stat_avg × 6）：
 # 314 彩(7阶): 1★=228, 2★=255, 3★=285 | 317 红(6阶): 156/180/204 | 316 金(5阶): 114/126/138 | 315 紫(4阶): 78/90/102
 SUPERPOWER_RAW_MEAN_6D = {
@@ -753,44 +757,63 @@ SUPERPOWER_UNKNOWN_PRIOR_FRAC = 0.59
 SUPERPOWER_EVAL_WEIGHT = 0.90
 
 
+def _is_snow_exp_entry(item: dict) -> bool:
+    if not isinstance(item, dict):
+        return False
+    eid = int(item.get("entry_id") or 0)
+    if eid and eid in SNOW_EXP_ENTRY_IDS:
+        return True
+    nm = str(item.get("name") or "").strip()
+    return nm == SNOW_EXP_NAME
+
+
 def get_note_superpower_info(note: dict) -> dict:
     """
-    提取单本笔记的『经理的超能力』(entry_id 314~317) 星级与 40 满档基准单轮六维原始属性期望。
+    提取单本笔记的顶级剧本因子（东部『经理的超能力』314~317 或 雪原『雪原的历练』）星级与 40 满档基准单轮六维原始属性期望。
+    实机气泡已证实『雪原的历练』同样为「触发时大幅提高属性」+ 概率获得/升级踏雪游龙，在首份雪原传承六维日志校准前按同品阶同档基线计价。
     严格区分三种状态：
-      - known=True, star in 1..3：日志已实锤星级，按『配表均值 × 星级实测触发率』计价；
-      - known=True, star == 0：已拿全背面词条(log_gt / ≥5特殊词条)但确认无超能力，记 0；
-      - known=False, star is None：仅扫正面视觉卡(rank 4~7)给保守中性先验，虚拟空笔记(rank=0)记 0。
+      - known=True, star in 1..3：已实锤星级，kind 为 "superpower"（东部）或 "snow_exp"（雪原），按『均值 × 星级触发率』计价；
+      - known=True, star == 0：已拿全背面词条(log_gt / ≥5特殊词条)但确认无此类顶级剧本词条，记 0；
+      - known=False, star is None：仅扫正面视觉卡且未识别出剧本贴纸(rank 4~7)给保守中性先验，虚拟空笔记(rank=0)记 0。
     """
     if not isinstance(note, dict):
-        return {"known": False, "entry_id": 0, "star": None, "ev_per_round": 0.0}
+        return {"known": False, "entry_id": 0, "star": None, "ev_per_round": 0.0, "kind": ""}
     sp_entries = note.get("special_entries") or []
+    rank = int(note.get("rank") or 0)
     best_eid = 0
     best_star = 0
+    best_kind = ""
     total_ev = 0.0
     for item in sp_entries:
         if not isinstance(item, dict):
             continue
         eid = int(item.get("entry_id") or 0)
-        if eid in SUPERPOWER_RAW_MEAN_6D:
+        nm = str(item.get("name") or "").strip()
+        is_east_sp = eid in SUPERPOWER_RAW_MEAN_6D or nm == "经理的超能力"
+        is_snow_sp = _is_snow_exp_entry(item)
+        if is_east_sp or is_snow_sp:
             st = max(1, min(3, int(item.get("star") or 1)))
-            ev = SUPERPOWER_RAW_MEAN_6D[eid][st] * SUPERPOWER_BASE_TRIG_PROB[st]
+            ref_eid = eid if eid in SUPERPOWER_RAW_MEAN_6D else SUPERPOWER_RANK_TO_EID.get(rank, 314)
+            ev = SUPERPOWER_RAW_MEAN_6D[ref_eid][st] * SUPERPOWER_BASE_TRIG_PROB[st]
             total_ev += ev
-            if st > best_star or (st == best_star and eid == 314):
+            cur_kind = "snow_exp" if is_snow_sp else "superpower"
+            if st > best_star or (st == best_star and (eid == 314 or (not best_kind))):
                 best_star = st
                 best_eid = eid
+                best_kind = cur_kind
     if best_star > 0:
         return {
             "known": True,
             "entry_id": best_eid,
             "star": best_star,
             "ev_per_round": round(total_ev, 1),
+            "kind": best_kind,
         }
 
     pl = str(note.get("precision_layer") or "")
     if pl == "log_gt" or len(sp_entries) >= 5:
-        return {"known": True, "entry_id": 0, "star": 0, "ev_per_round": 0.0}
+        return {"known": True, "entry_id": 0, "star": 0, "ev_per_round": 0.0, "kind": ""}
 
-    rank = int(note.get("rank") or 0)
     if rank in SUPERPOWER_RANK_TO_EID:
         eid = SUPERPOWER_RANK_TO_EID[rank]
         prior_ev = SUPERPOWER_RAW_MEAN_6D[eid][2] * SUPERPOWER_UNKNOWN_PRIOR_FRAC
@@ -799,8 +822,9 @@ def get_note_superpower_info(note: dict) -> dict:
             "entry_id": eid,
             "star": None,
             "ev_per_round": round(prior_ev, 1),
+            "kind": "",
         }
-    return {"known": False, "entry_id": 0, "star": None, "ev_per_round": 0.0}
+    return {"known": False, "entry_id": 0, "star": None, "ev_per_round": 0.0, "kind": ""}
 
 
 # ==================== 位置适性实证触发率与实战 EV 标尺（2026-12-13 实机 21 份日志 / 92 次暴露标定）====================
@@ -1639,14 +1663,18 @@ def format_note_highlights(note: dict, target_rec_stats: Optional[list] = None) 
 
     sp_info = get_note_superpower_info(note)
     if sp_info["known"] and (sp_info["star"] or 0) > 0:
-        parts.append(f"✨超能力{sp_info['star']}★")
+        if sp_info.get("kind") == "snow_exp":
+            parts.append(f"❄️雪原{sp_info['star']}★")
+        else:
+            parts.append(f"✨超能力{sp_info['star']}★")
 
     sp = note.get("special_entries", [])
     high_sp = [
         x for x in sp
         if int(x.get("entry_id") or 0) not in SUPERPOWER_ENTRY_IDS
-        and str(x.get("name") or "").strip() not in ("", "技能")
-        and (x.get("type") in (101, 102, 103, 3, 6) or x.get("star", 1) >= 2)
+        and not _is_snow_exp_entry(x)
+        and str(x.get("name") or "").strip() not in ("", "技能", "经理的超能力")
+        and (x.get("type") in (101, 102, 103, 104, 3, 6) or x.get("star", 1) >= 2)
     ]
     if high_sp:
         # 优先展示已解析出真名的 #601 技能词条，其次位置适性/高星词条
@@ -4560,6 +4588,8 @@ def evaluate_compatibility(
         "sp_star_2": sp2["star"],
         "sp_known_1": sp1["known"],
         "sp_known_2": sp2["known"],
+        "sp_kind_1": sp1.get("kind", ""),
+        "sp_kind_2": sp2.get("kind", ""),
         "sp_ev_per_round": round(sp_ev_per_round, 1),
         "sp_score_bonus": round(sp_score_bonus, 1),
         "plan_mode": norm_mode,
@@ -5285,8 +5315,17 @@ def format_character_note_advice_terminal(adv: dict) -> str:
     def _fmt_sp_header(cb: dict) -> str:
         if not (cb.get("sp_known_1") or cb.get("sp_known_2")):
             return ""
+        k1 = str(cb.get("sp_kind_1") or "")
+        k2 = str(cb.get("sp_kind_2") or "")
         s1 = f"{cb['sp_star_1']}★" if cb.get("sp_known_1") else "?"
         s2 = f"{cb['sp_star_2']}★" if cb.get("sp_known_2") else "?"
+        kinds = {k for k in (k1, k2) if k}
+        if kinds == {"snow_exp"}:
+            return f" | ❄️雪原 {s1}+{s2}"
+        if kinds == {"superpower", "snow_exp"}:
+            p1 = f"{'❄️雪原' if k1 == 'snow_exp' else '✨超能力'}{s1}"
+            p2 = f"{'❄️雪原' if k2 == 'snow_exp' else '✨超能力'}{s2}"
+            return f" | {p1}+{p2}"
         return f" | ✨超能力 {s1}+{s2}"
 
     if adv["borrow_combos"]:
@@ -5367,20 +5406,29 @@ def format_character_note_advice_terminal(adv: dict) -> str:
 
 
 def _format_combo_superpower_tag(note1: dict, note2: dict) -> str:
-    """将双本笔记的「经理的超能力」星级浓缩为极简标签（如「超能力 3★+2★」或「超能力 3★」）。"""
-    stars: list[int] = []
+    """将双本笔记的顶级剧本因子（经理的超能力 / 雪原的历练）星级浓缩为极简标签（如「超能力 3★+2★」「雪原 3★+2★」「超能力3★+雪原2★」）。"""
+    items: list[tuple[str, int]] = []
     for n in (note1, note2):
         if not isinstance(n, dict):
             continue
         info = get_note_superpower_info(n)
         st = int(info.get("star") or 0) if info.get("known") else 0
         if st > 0:
-            stars.append(st)
-    if not stars:
+            kind = str(info.get("kind") or "superpower")
+            items.append((kind, st))
+    if not items:
         return ""
-    if len(stars) == 1:
-        return f"超能力 {stars[0]}★"
-    return f"超能力 {stars[0]}★+{stars[1]}★"
+    if len(items) == 1:
+        k, st = items[0]
+        lbl = "雪原" if k == "snow_exp" else "超能力"
+        return f"{lbl} {st}★"
+    (k1, s1), (k2, s2) = items[0], items[1]
+    if k1 == k2:
+        lbl = "雪原" if k1 == "snow_exp" else "超能力"
+        return f"{lbl} {s1}★+{s2}★"
+    l1 = "雪原" if k1 == "snow_exp" else "超能力"
+    l2 = "雪原" if k2 == "snow_exp" else "超能力"
+    return f"{l1}{s1}★+{l2}{s2}★"
 
 
 def format_character_note_advice_hud_markup(adv: dict, scan_status_line: str = "") -> str:

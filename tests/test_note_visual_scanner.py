@@ -3613,6 +3613,81 @@ class TestRainbowNoteAutoCapture(unittest.TestCase):
         self.assertEqual(g_light["unmatched_slots"], 2)
         self.assertEqual(g_light["unmatched_reasons"], {"avatar_none": 1, "score_none": 1})
 
+    def test_snow_note_border_blue_sticker_and_detail_parsing(self) -> None:
+        """雪原新版笔记适配：白内衬雪花 7 阶彩框抗降阶 + 蓝色『雪原』图标 1~3★ 视觉/OCR双轨 + 详情不误归技能。"""
+        import note_card_parser as ncp
+        from PIL import Image, ImageDraw
+
+        # 1) 雪原白内衬 + 7 阶虹彩外框（高饱和仅占 ~32%、白内衬占 ~55%），应稳判 7 阶彩
+        snow_rb = Image.new("RGB", (160, 180), (248, 250, 252))
+        dr = ImageDraw.Draw(snow_rb)
+        # 仅画外圈 3px 虹彩（保留内侧 4px 纯白雪框进入采样带）
+        dr.rectangle([0, 0, 159, 2], fill=(235, 70, 65))      # 红
+        dr.rectangle([0, 177, 159, 179], fill=(242, 185, 45)) # 金
+        dr.rectangle([0, 3, 2, 176], fill=(55, 165, 235))     # 青蓝
+        dr.rectangle([157, 3, 159, 176], fill=(175, 95, 230)) # 紫
+        self.assertEqual(ncp.classify_note_border_rank(snow_rb), 7)
+
+        # 2) 雪原白内衬 + 单色红框（仅红+少量金，绝不误判为 7 阶彩）
+        snow_red = Image.new("RGB", (160, 180), (248, 250, 252))
+        dr_r = ImageDraw.Draw(snow_red)
+        dr_r.rectangle([0, 0, 159, 3], fill=(235, 72, 55))
+        dr_r.rectangle([0, 176, 159, 179], fill=(235, 150, 50))
+        dr_r.rectangle([0, 4, 3, 175], fill=(235, 72, 55))
+        dr_r.rectangle([156, 4, 159, 175], fill=(235, 72, 55))
+        self.assertEqual(ncp.classify_note_border_rank(snow_red), 6)
+
+        # 3) 老白银卡（四边纯白）仍判 1 阶
+        silver = Image.new("RGB", (160, 180), (242, 245, 248))
+        self.assertEqual(ncp.classify_note_border_rank(silver), 1)
+
+        # 4) 小卡下槽：2★ 白底 + 左半冰蓝雪原小屋图标（纯 Pillow / OCR 返回空串也能稳准检出）
+        pill_2 = Image.new("RGB", (84, 22), (242, 244, 247))
+        dp2 = ImageDraw.Draw(pill_2)
+        dp2.rectangle([6, 4, 34, 18], fill=(38, 121, 189))    # 蓝色雪原图标
+        dp2.rectangle([46, 4, 58, 17], fill=(247, 173, 0))    # 黄星 1
+        dp2.rectangle([61, 4, 73, 17], fill=(247, 173, 0))    # 黄星 2
+
+        class _EmptyOcr:
+            def recognize_text(self, *_a, **_kw):
+                return {"ok": False, "text": "", "lines": []}
+
+        sc_no_ocr = ncp.read_real_card_scenario_sticker(pill_2, rank=6, ocr_engine=None)
+        sc_empty_ocr = ncp.read_real_card_scenario_sticker(pill_2, rank=6, ocr_engine=_EmptyOcr())
+        self.assertIsNotNone(sc_no_ocr)
+        self.assertEqual(sc_no_ocr["name"], "雪原的历练")
+        self.assertEqual(sc_no_ocr["star"], 2)
+        self.assertEqual(sc_no_ocr["type"], 104)
+        self.assertEqual(sc_empty_ocr, sc_no_ocr)
+
+        # 5) 3★ 金箔底 + 蓝色雪原图标 + 橙红三星
+        pill_3 = Image.new("RGB", (84, 22), (245, 212, 84))
+        dp3 = ImageDraw.Draw(pill_3)
+        dp3.rectangle([6, 4, 32, 18], fill=(38, 121, 189))
+        dp3.rectangle([42, 4, 78, 17], fill=(238, 92, 32))
+        sc_3 = ncp.read_real_card_scenario_sticker(pill_3, rank=7, ocr_engine=_EmptyOcr())
+        self.assertIsNotNone(sc_3)
+        self.assertEqual(sc_3["name"], "雪原的历练")
+        self.assertEqual(sc_3["star"], 3)
+
+        # 6) 负对照：橙字位置贴纸（无蓝色雪原图标 + 空 OCR）不得误认雪原
+        pill_pos = Image.new("RGB", (84, 22), (242, 244, 247))
+        dpp = ImageDraw.Draw(pill_pos)
+        dpp.rectangle([8, 4, 34, 18], fill=(240, 104, 60))
+        dpp.rectangle([46, 4, 73, 17], fill=(247, 173, 0))
+        self.assertIsNone(ncp.read_real_card_scenario_sticker(pill_pos, rank=6, ocr_engine=_EmptyOcr()))
+
+        # 7) 详情弹窗文本解析：『雪原的历练』归入 special_entries，绝不污染 skill_entries
+        parsed = ncp.parse_detail_entry_lines(
+            ["运控 +66", "防守上限 +149", "大前适性 ★★", "掌落无声 ★", "雪原的历练 ★★", "钢铁壁垒 ★★"],
+            {},
+        )
+        sp_names = {x["name"]: x["star"] for x in parsed["special_entries"]}
+        sk_names = {x["name"]: x["star"] for x in parsed["skill_entries"]}
+        self.assertEqual(sp_names.get("雪原的历练"), 2)
+        self.assertNotIn("雪原的历练", sk_names)
+        self.assertEqual(sk_names.get("掌落无声"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

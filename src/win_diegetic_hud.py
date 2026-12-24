@@ -1568,11 +1568,15 @@ def render_pregame_card_rgba(
             sp_h_box = int(round(20 * scale * ss))
             sp_x = x0 + card_w - pad_x - mr["sp_pill_w"]
             sp_y = ry + (row_h - sp_h_box) // 2
+            is_snow_only = str(mr["sp_text"]).startswith("雪原") and ("超能力" not in str(mr["sp_text"]))
+            sp_fill = (224, 242, 254, 255) if is_snow_only else (243, 232, 255, 255)
+            sp_outline = (125, 211, 252, 255) if is_snow_only else (221, 214, 254, 255)
+            sp_fg = "#0369A1" if is_snow_only else "#7C3AED"
             ImageDraw.Draw(canvas).rounded_rectangle(
                 [sp_x, sp_y, sp_x + mr["sp_pill_w"], sp_y + sp_h_box],
                 radius=min(int(round(6 * scale * ss)), sp_h_box // 2),
-                fill=(243, 232, 255, 255),
-                outline=(221, 214, 254, 255),
+                fill=sp_fill,
+                outline=sp_outline,
                 width=max(1, int(round(1.0 * ss))),
             )
             tdraw = ImageDraw.Draw(canvas)
@@ -1581,7 +1585,7 @@ def render_pregame_card_rgba(
                 sp_x + sp_pad_x,
                 sp_y,
                 sp_h_box,
-                [(mr["sp_text"], "#7C3AED", 1.0, True)],
+                [(mr["sp_text"], sp_fg, 1.0, True)],
                 sp_px,
                 False,
                 mr["sp_h"],

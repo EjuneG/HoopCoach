@@ -811,7 +811,20 @@ export function renderPlannerNotes(opts = {}) {
     if (isGenericFallback || !(cb.sp_known_1 || cb.sp_known_2)) return "";
     const s1 = cb.sp_known_1 ? `${cb.sp_star_1}★` : "?";
     const s2 = cb.sp_known_2 ? `${cb.sp_star_2}★` : "?";
+    const k1 = String(cb.sp_kind_1 || "");
+    const k2 = String(cb.sp_kind_2 || "");
     const knownSum = (cb.sp_known_1 ? Number(cb.sp_star_1 || 0) : 0) + (cb.sp_known_2 ? Number(cb.sp_star_2 || 0) : 0);
+    const hasSnow = k1 === "snow_exp" || k2 === "snow_exp";
+    const hasEast = k1 === "superpower" || k2 === "superpower";
+    if (hasSnow && !hasEast) {
+      return `<span class="badge badge-ice" title="两本笔记『雪原的历练』星级（触发时大幅提高属性，并有概率获得或升级踏雪游龙）">❄️ 雪原 ${s1}+${s2}</span>`;
+    }
+    if (hasSnow && hasEast) {
+      const p1 = (k1 === "snow_exp" ? `❄️雪原${s1}` : `✨超能力${s1}`);
+      const p2 = (k2 === "snow_exp" ? `❄️雪原${s2}` : `✨超能力${s2}`);
+      const cls = knownSum >= 5 ? "badge badge-gold" : "badge";
+      return `<span class="${cls}" title="两本笔记顶级剧本因子星级（经理的超能力 + 雪原的历练，均大幅提高属性）">${p1} + ${p2}</span>`;
+    }
     const cls = knownSum >= 5 ? "badge badge-gold" : "badge";
     return `<span class="${cls}" title="两本笔记『经理的超能力』星级（彩3★单轮期望约+214原始，高于彩1★约+128）">✨ 超能力 ${s1}+${s2}</span>`;
   };
@@ -830,7 +843,7 @@ export function renderPlannerNotes(opts = {}) {
     const pRain = Math.round(Number(cb.p_rainbow || 0) * 100);
     const pGold = Math.round(Number(cb.p_gold || 0) * 100);
     if (!cb.pos_apt_count) {
-      return `<span class="badge badge-muted" title="未携带本位(${esc(targetPos)})位置适性词条，纯靠面板与超能力">无本位适性</span>`;
+      return `<span class="badge badge-muted" title="未携带本位(${esc(targetPos)})位置适性词条，纯靠面板与剧本因子">无本位适性</span>`;
     }
     const cls = pRain >= 15 ? "badge badge-pos-outcome is-high" : "badge badge-pos-outcome";
     const altTag = cb.is_max_rainbow_alt

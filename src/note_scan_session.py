@@ -486,7 +486,11 @@ class NoteVisualScanSession:
                     continue
                 nm = str(sp["name"])
                 prev_sp = by_name.get(nm)
-                if prev_sp is None or int(sp.get("star") or 0) > int(prev_sp.get("star") or 0):
+                prev_star = int(prev_sp.get("star") or 0) if prev_sp is not None else -1
+                new_star = int(sp.get("star") or 0)
+                prev_eid = int(prev_sp.get("entry_id") or 0) if prev_sp is not None else 0
+                new_eid = int(sp.get("entry_id") or 0)
+                if prev_sp is None or new_star > prev_star or (new_star == prev_star and new_eid > 0 and prev_eid <= 0):
                     by_name[nm] = dict(sp)
                     sp_changed = True
             if sp_changed:
@@ -2514,12 +2518,14 @@ class RainbowNoteAutoCaptureController:
                 len((prev or {}).get("stat_bonuses") or {})
                 + len((prev or {}).get("cap_bonuses") or {})
                 + len((prev or {}).get("harmony_targets") or {})
+                + len((prev or {}).get("special_entries") or [])
                 + (1 if (prev or {}).get("position_sticker") else 0)
             )
             cur_rich = (
                 len(c.get("stat_bonuses") or {})
                 + len(c.get("cap_bonuses") or {})
                 + len(c.get("harmony_targets") or {})
+                + len(c.get("special_entries") or [])
                 + (1 if c.get("position_sticker") else 0)
             )
             if prev is None or cur_rich >= prev_rich:
