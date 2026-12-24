@@ -2330,10 +2330,11 @@ class TestBlizzardW5StaminaAndSnowLanternKeepGoldCalibration(unittest.TestCase):
             "}",
             "[12-24 23:16:42]:[INFO] request_call: education.cs_select_edu_activity {building_cfg_id = 9,selection_cfg_id = 103}",
         ]) + "\n"
-        with tempfile.NamedTemporaryFile("w", suffix=".txt", encoding="utf-8", delete=True) as tf:
-            tf.write(sample_log)
-            tf.flush()
-            runs = [x for x in rr.iter_compact_runs_from_log_file(tf.name, need_prefix=False) if x[0] == "run"]
+        with tempfile.TemporaryDirectory() as td:
+            log_path = os.path.join(td, "sample_eff66.txt")
+            with open(log_path, "w", encoding="utf-8") as tf:
+                tf.write(sample_log)
+            runs = [x for x in rr.iter_compact_runs_from_log_file(log_path, need_prefix=False) if x[0] == "run"]
             self.assertEqual(len(runs), 1)
             compact_txt = runs[0][2]
             self.assertIn("更新后的通用效果数据", compact_txt)
@@ -2341,10 +2342,9 @@ class TestBlizzardW5StaminaAndSnowLanternKeepGoldCalibration(unittest.TestCase):
             _, final_st = rr.parse_state_and_turns_from_text(compact_txt, return_final_state=True)
             self.assertEqual(final_st["store_extra_effect_pct"], 12)
             # 后续若通用效果清空，压缩流同样透传归零
-            tf.seek(0, 2)
-            tf.write("[12-24 23:20:00]:[INFO][EDU_MODEL] 更新后的通用效果数据：    {\n}\n")
-            tf.flush()
-            runs_clr = [x for x in rr.iter_compact_runs_from_log_file(tf.name, need_prefix=False) if x[0] == "run"]
+            with open(log_path, "a", encoding="utf-8") as tf:
+                tf.write("[12-24 23:20:00]:[INFO][EDU_MODEL] 更新后的通用效果数据：    {\n}\n")
+            runs_clr = [x for x in rr.iter_compact_runs_from_log_file(log_path, need_prefix=False) if x[0] == "run"]
             _, final_st_clr = rr.parse_state_and_turns_from_text(runs_clr[0][2], return_final_state=True)
             self.assertEqual(final_st_clr["store_extra_effect_pct"], 0)
 
