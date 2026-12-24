@@ -715,6 +715,13 @@ function bindEvents() {
     state.runSearch = e.target.value;
     renderRunsList();
   });
+  const runChapterEl = $("run-chapter-filter");
+  if (runChapterEl) {
+    runChapterEl.addEventListener("change", (e) => {
+      state.runChapter = e.target.value;
+      renderRunsList();
+    });
+  }
   $("run-char-filter").addEventListener("change", (e) => {
     state.runChar = e.target.value;
     renderRunsList();

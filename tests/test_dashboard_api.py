@@ -1310,6 +1310,287 @@ class TestDashboardApiAndConcurrency(unittest.TestCase):
             self.assertFalse(res_exc["ok"])
             self.assertIn("unexpected boom", res_exc["error"])
 
+    def test_blizzard_and_legacy_ch5_runs_api_passthrough(self):
+        """验证雪原大师/普通对局在 /api/overview 与 /api/run/<id> 完整透传，且老东部 ch5 零污染向后兼容。"""
+        runs_payload = [
+            {
+                "run_id": "12_01___10_00_00_r1",
+                "seq_no": 1,
+                "final_rank": 10200,
+                "lineup": "远野+闪堂",
+                "log": "12_01___10_00_00___log.txt",
+                "final_stats": {"101": 1200, "102": 1150},
+            },
+            {
+                "run_id": "12_24___18_36_12_r1",
+                "seq_no": 2,
+                "chapter_cfg_id": 6,
+                "season_id": 2,
+                "final_rank": 9845,
+                "lineup": "希雅+远野",
+                "log": "12_24___18_36_12___log.txt",
+                "final_stats": {"101": 1300, "102": 1250},
+                "final_temperature": -18,
+                "final_temperature_tier": "severe_cold",
+                "building_levels": {"1": 7, "2": 8, "3": 6, "4": 8},
+                "building_levels_by_mat": {"21": 8, "22": 6, "23": 8},
+                "building_total_level": 7,
+                "building_milestone_rounds": {
+                    "court": {"3": 10, "6": 24},
+                    "diner": {"3": 12, "6": 30},
+                    "camp": {"3": 9, "6": 22},
+                },
+                "has_lamp": True,
+                "lamp_trammel": 100,
+                "lamp_awake_level": 3,
+                "lamp_break_level": 4,
+                "lamp_max_turn": 14,
+                "lamp_max_round": 21,
+                "witch_burst_triggered": True,
+                "normal_store_buy_cnt": 7,
+                "blizzard_events": [
+                    {
+                        "index": 1,
+                        "blizzard_id": 1,
+                        "exp_round": 8,
+                        "result": 1,
+                        "result_label": "成功",
+                        "temp_before": -5,
+                        "change_temperature": 3,
+                        "temp_after": -2,
+                    },
+                    {
+                        "index": 2,
+                        "blizzard_id": 2,
+                        "exp_round": 21,
+                        "result": 2,
+                        "result_label": "大成功",
+                        "temp_before": -14,
+                        "change_temperature": 6,
+                        "temp_after": -8,
+                    },
+                    {
+                        "index": 3,
+                        "blizzard_id": 3,
+                        "exp_round": 36,
+                        "result": 1,
+                        "result_label": "成功",
+                        "temp_before": -22,
+                        "change_temperature": 4,
+                        "temp_after": -18,
+                    },
+                ],
+                "blizzard_pass_count": 3,
+                "blizzard_great_count": 1,
+                "blizzard_fail_count": 0,
+                "blizzard_total_count": 3,
+                "note_cold_resist_stars": [2, 3],
+                "note_cold_resist_carry_stars": 5,
+                "note_cold_resist_carry_count": 2,
+                "note_cold_resist_trigger_stars": 3,
+                "note_cold_resist_trigger_count": 1,
+                "note_cold_resist_settle_count": 3,
+                "note_cold_resist_skill_level": 4,
+                "note_extra_scenario_carry_stars": 2,
+                "note_extra_scenario_trigger_stars": 1,
+                "note_extra_scenario_trigger_count": 1,
+            },
+            {
+                "run_id": "12_24___14_58_09_r1",
+                "seq_no": 3,
+                "chapter_cfg_id": 7,
+                "mode_label": "雪原普通·测",
+                "final_rank": 8515,
+                "lineup": "远野",
+                "log": "12_24___14_58_09___log.txt",
+                "final_stats": {"101": 1100},
+            },
+            {
+                "run_id": "12_24___20_00_00_r1",
+                "seq_no": 4,
+                "final_rank": 9100,
+                "lineup": "远野",
+                "log": "12_24___20_00_00___log.txt",
+                "final_stats": {"101": 1180},
+            },
+        ]
+        with open(self.detailed_runs_path, "w", encoding="utf-8") as f:
+            json.dump(runs_payload, f, ensure_ascii=False)
+
+        with open(os.path.join(self.archive_dir, "12_01___10_00_00_r1.json"), "w", encoding="utf-8") as f:
+            json.dump({"run_id": "12_01___10_00_00_r1", "final_stats": {"101": 1200}}, f, ensure_ascii=False)
+
+        with open(os.path.join(self.archive_dir, "12_24___18_36_12_r1.json"), "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "run_id": "12_24___18_36_12_r1",
+                    "chapter_cfg_id": 6,
+                    "season_id": 2,
+                    "final_stats": {"101": 1300, "102": 1250},
+                    "building_upgrade_events": [
+                        {
+                            "exp_round": 9,
+                            "temperature": -6,
+                            "build_id": 4,
+                            "role": "camp",
+                            "label": "营舍",
+                            "build_level": 3,
+                        }
+                    ],
+                    "note_cold_resist_stars": [2, 3],
+                    "note_cold_resist_carry_stars": 5,
+                    "note_cold_resist_carry_count": 2,
+                    "note_cold_resist_trigger_stars": 3,
+                    "note_cold_resist_trigger_count": 1,
+                    "note_cold_resist_settle_count": 3,
+                    "note_cold_resist_skill_level": 4,
+                    "note_cold_resist_events": [{"exp_round": 12, "entry_id": 320, "stars": 3}],
+                    "note_extra_scenario_carry_stars": 2,
+                    "note_extra_scenario_trigger_stars": 1,
+                    "note_extra_scenario_trigger_count": 1,
+                    "note_extra_scenario_events": [{"exp_round": 18, "entry_id": 321, "stars": 1}],
+                },
+                f,
+                ensure_ascii=False,
+            )
+
+        with open(os.path.join(self.archive_dir, "12_24___14_58_09_r1.json"), "w", encoding="utf-8") as f:
+            json.dump({"run_id": "12_24___14_58_09_r1", "chapter_cfg_id": 7, "final_stats": {"101": 1100}}, f)
+
+        # detail 拥有真实 chapter_cfg_id=6 时，即使 summary 缺失并被默认为 ch5，详情也要纠偏为雪原大师
+        with open(os.path.join(self.archive_dir, "12_24___20_00_00_r1.json"), "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "run_id": "12_24___20_00_00_r1",
+                    "chapter_cfg_id": 6,
+                    "final_stats": {"101": 1180},
+                    "blizzard_events": [{"index": 1, "blizzard_id": 1, "exp_round": 8, "result": 1}],
+                },
+                f,
+            )
+
+        self.engine.invalidate_caches()
+
+        # 1. GET /api/overview
+        st_ov, _, raw_ov = _raw_http_request(self.port, "GET", "/api/overview")
+        self.assertEqual(st_ov, 200)
+        ov_runs = {r["run_id"]: r for r in json.loads(raw_ov.decode("utf-8"))["runs"]}
+
+        # 老东部 ch5：默认元数据正确且不被雪原/抗寒字段污染
+        ov_ch5 = ov_runs["12_01___10_00_00_r1"]
+        self.assertEqual(ov_ch5["chapter_cfg_id"], 5)
+        self.assertEqual(ov_ch5["season_id"], 1)
+        self.assertFalse(ov_ch5["is_blizzard"])
+        self.assertEqual(ov_ch5["mode_label"], "东部")
+        for k in (
+            "final_temperature",
+            "building_levels",
+            "blizzard_events",
+            "lamp_max_turn",
+            "note_cold_resist_stars",
+            "note_extra_scenario_carry_stars",
+        ):
+            self.assertNotIn(k, ov_ch5)
+
+        # 雪原大师 ch6：完整透传
+        ov_ch6 = ov_runs["12_24___18_36_12_r1"]
+        self.assertEqual(ov_ch6["chapter_cfg_id"], 6)
+        self.assertEqual(ov_ch6["season_id"], 2)
+        self.assertTrue(ov_ch6["is_blizzard"])
+        self.assertEqual(ov_ch6["mode_label"], "雪原大师")
+        self.assertEqual(ov_ch6["final_temperature"], -18)
+        self.assertEqual(ov_ch6["final_temperature_tier"], "severe_cold")
+        self.assertEqual(ov_ch6["building_levels"], {"1": 7, "2": 8, "3": 6, "4": 8})
+        self.assertEqual(ov_ch6["building_levels_by_mat"], {"21": 8, "22": 6, "23": 8})
+        self.assertEqual(ov_ch6["building_total_level"], 7)
+        self.assertEqual(ov_ch6["building_milestone_rounds"]["court"], {"3": 10, "6": 24})
+        self.assertTrue(ov_ch6["has_lamp"])
+        self.assertEqual(ov_ch6["lamp_trammel"], 100)
+        self.assertEqual(ov_ch6["lamp_awake_level"], 3)
+        self.assertEqual(ov_ch6["lamp_break_level"], 4)
+        self.assertEqual(ov_ch6["lamp_max_turn"], 14)
+        self.assertEqual(ov_ch6["lamp_max_round"], 21)
+        self.assertTrue(ov_ch6["witch_burst_triggered"])
+        self.assertEqual(ov_ch6["normal_store_buy_cnt"], 7)
+        self.assertEqual(len(ov_ch6["blizzard_events"]), 3)
+        self.assertEqual(ov_ch6["blizzard_pass_count"], 3)
+        self.assertEqual(ov_ch6["blizzard_great_count"], 1)
+        self.assertEqual(ov_ch6["blizzard_fail_count"], 0)
+        self.assertEqual(ov_ch6["blizzard_total_count"], 3)
+        self.assertEqual(ov_ch6["note_cold_resist_stars"], [2, 3])
+        self.assertEqual(ov_ch6["note_cold_resist_carry_stars"], 5)
+        self.assertEqual(ov_ch6["note_cold_resist_carry_count"], 2)
+        self.assertEqual(ov_ch6["note_cold_resist_trigger_stars"], 3)
+        self.assertEqual(ov_ch6["note_cold_resist_trigger_count"], 1)
+        self.assertEqual(ov_ch6["note_cold_resist_settle_count"], 3)
+        self.assertEqual(ov_ch6["note_cold_resist_skill_level"], 4)
+        self.assertEqual(ov_ch6["note_extra_scenario_carry_stars"], 2)
+        self.assertEqual(ov_ch6["note_extra_scenario_trigger_stars"], 1)
+        self.assertEqual(ov_ch6["note_extra_scenario_trigger_count"], 1)
+
+        # 雪原普通 ch7：保留显式 mode_label 并补齐安全缺省
+        ov_ch7 = ov_runs["12_24___14_58_09_r1"]
+        self.assertEqual(ov_ch7["chapter_cfg_id"], 7)
+        self.assertEqual(ov_ch7["season_id"], 2)
+        self.assertTrue(ov_ch7["is_blizzard"])
+        self.assertEqual(ov_ch7["mode_label"], "雪原普通·测")
+        self.assertEqual(ov_ch7["blizzard_events"], [])
+        self.assertEqual(ov_ch7["blizzard_total_count"], 0)
+        self.assertEqual(ov_ch7["building_levels"], {})
+        self.assertEqual(ov_ch7["building_milestone_rounds"], {})
+        self.assertIsNone(ov_ch7["final_temperature"])
+        self.assertIsNone(ov_ch7["lamp_max_turn"])
+        self.assertIsNone(ov_ch7["lamp_max_round"])
+
+        # 2. GET /api/run/<id>：雪原大师包含 detail 专属流水数组，且不丢 summary 字段
+        st_d6, _, raw_d6 = _raw_http_request(self.port, "GET", "/api/run/12_24___18_36_12_r1")
+        self.assertEqual(st_d6, 200)
+        det6 = json.loads(raw_d6.decode("utf-8"))
+        self.assertEqual(det6["chapter_cfg_id"], 6)
+        self.assertEqual(det6["season_id"], 2)
+        self.assertTrue(det6["is_blizzard"])
+        self.assertEqual(det6["mode_label"], "雪原大师")
+        self.assertEqual(det6["building_total_level"], 7)
+        self.assertEqual(det6["blizzard_pass_count"], 3)
+        self.assertEqual(det6["lamp_max_turn"], 14)
+        self.assertEqual(det6["lamp_max_round"], 21)
+        self.assertEqual(len(det6["building_upgrade_events"]), 1)
+        self.assertEqual(det6["building_upgrade_events"][0]["role"], "camp")
+        self.assertEqual(len(det6["note_cold_resist_events"]), 1)
+        self.assertEqual(len(det6["note_extra_scenario_events"]), 1)
+
+        # 老东部 ch5 详情：零污染 + 默认元数据正确
+        st_d5, _, raw_d5 = _raw_http_request(self.port, "GET", "/api/run/12_01___10_00_00_r1")
+        self.assertEqual(st_d5, 200)
+        det5 = json.loads(raw_d5.decode("utf-8"))
+        self.assertEqual(det5["chapter_cfg_id"], 5)
+        self.assertEqual(det5["season_id"], 1)
+        self.assertFalse(det5["is_blizzard"])
+        self.assertEqual(det5["mode_label"], "东部")
+        for k in (
+            "building_upgrade_events",
+            "blizzard_events",
+            "note_cold_resist_events",
+            "note_extra_scenario_events",
+        ):
+            self.assertNotIn(k, det5)
+
+        # 雪原普通详情：补齐 building_upgrade_events=[]
+        st_d7, _, raw_d7 = _raw_http_request(self.port, "GET", "/api/run/12_24___14_58_09_r1")
+        self.assertEqual(st_d7, 200)
+        det7 = json.loads(raw_d7.decode("utf-8"))
+        self.assertEqual(det7["building_upgrade_events"], [])
+
+        # summary 缺失 chapter_cfg_id 但 detail 为 ch6：正确升级元数据与 blizzard_total_count
+        st_dm, _, raw_dm = _raw_http_request(self.port, "GET", "/api/run/12_24___20_00_00_r1")
+        self.assertEqual(st_dm, 200)
+        detm = json.loads(raw_dm.decode("utf-8"))
+        self.assertEqual(detm["chapter_cfg_id"], 6)
+        self.assertEqual(detm["season_id"], 2)
+        self.assertTrue(detm["is_blizzard"])
+        self.assertEqual(detm["mode_label"], "雪原大师")
+        self.assertEqual(detm["blizzard_total_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -248,6 +248,7 @@ _STREAM_KEEP_DISPATCH_PROTOS = frozenset({
     "education.sc_train_result_end",
     "education.sc_upgrade_building",
     "education.sc_refresh_witch_burst",
+    "education.cs_confirm_enter_blizzard",
     "education.cs_select_edu_slot_machines",
 })
 
@@ -571,6 +572,12 @@ def iter_compact_runs_from_log_file(log_path: str, *, need_prefix: bool = True):
 
             # 8. 剧情分支选择锚点
             if "[SCENARIO]进入选择节点" in line:
+                _emit_line(line)
+                recent_lines.clear()
+                continue
+
+            # 8b. 雪原暴风雪结算兜底行
+            if "[EDU_BLIZZARD]" in line:
                 _emit_line(line)
                 recent_lines.clear()
                 continue

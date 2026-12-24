@@ -262,6 +262,144 @@ def _extract_main_name(lineup: str) -> str:
     return m.group(1) if m else s.split("+")[0].replace("⭐", "").strip()
 
 
+_BLIZZARD_PASSTHROUGH_KEYS = (
+    "final_temperature",
+    "final_temperature_tier",
+    "building_levels",
+    "building_levels_by_mat",
+    "building_total_level",
+    "building_milestone_rounds",
+    "has_lamp",
+    "lamp_trammel",
+    "lamp_awake_level",
+    "lamp_break_level",
+    "lamp_max_turn",
+    "lamp_max_round",
+    "witch_burst_triggered",
+    "normal_store_buy_cnt",
+    "blizzard_events",
+    "blizzard_pass_count",
+    "blizzard_great_count",
+    "blizzard_fail_count",
+    "blizzard_total_count",
+)
+
+_COLD_RESIST_SUMMARY_KEYS = (
+    "note_cold_resist_stars",
+    "note_cold_resist_carry_stars",
+    "note_cold_resist_carry_count",
+    "note_cold_resist_trigger_stars",
+    "note_cold_resist_trigger_count",
+    "note_cold_resist_settle_count",
+    "note_cold_resist_skill_level",
+)
+
+_EXTRA_SCENARIO_SUMMARY_KEYS = (
+    "note_extra_scenario_carry_stars",
+    "note_extra_scenario_trigger_stars",
+    "note_extra_scenario_trigger_count",
+)
+
+
+def _opt_int(val: Any) -> Optional[int]:
+    if val is None or val == "" or isinstance(val, bool):
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    out = _opt_int(val)
+    return default if out is None else out
+
+
+def _normalize_scenario_meta(src: dict) -> dict[str, Any]:
+    raw_ch = _opt_int(src.get("chapter_cfg_id"))
+    ch_id = raw_ch if raw_ch and raw_ch > 0 else 5
+    is_blizzard = (ch_id in (6, 7)) or bool(src.get("is_blizzard"))
+    raw_season = _opt_int(src.get("season_id"))
+    season_id = raw_season if raw_season and raw_season > 0 else (2 if is_blizzard else 1)
+    raw_mode = str(src.get("mode_label") or "").strip()
+    if raw_mode:
+        mode_label = raw_mode
+    elif ch_id == 6:
+        mode_label = "雪原大师"
+    elif ch_id == 7:
+        mode_label = "雪原普通"
+    else:
+        mode_label = "东部"
+    return {
+        "chapter_cfg_id": ch_id,
+        "season_id": season_id,
+        "is_blizzard": is_blizzard,
+        "mode_label": mode_label,
+    }
+
+
+def _normalize_blizzard_field(key: str, val: Any) -> Any:
+    if key in ("final_temperature", "lamp_max_turn", "lamp_max_round"):
+        return _opt_int(val)
+    if key == "final_temperature_tier":
+        return str(val or "")
+    if key in ("building_levels", "building_levels_by_mat", "building_milestone_rounds"):
+        return dict(val) if isinstance(val, dict) else {}
+    if key in ("has_lamp", "witch_burst_triggered"):
+        return bool(val)
+    if key in ("blizzard_events", "building_upgrade_events"):
+        return list(val) if isinstance(val, list) else []
+    return _safe_int(val, 0)
+
+
+def _extract_blizzard_fields(
+    src: dict,
+    *,
+    include_defaults: bool = False,
+    include_detail: bool = False,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key in _BLIZZARD_PASSTHROUGH_KEYS:
+        if include_defaults or key in src:
+            out[key] = _normalize_blizzard_field(key, src.get(key))
+    if include_defaults and "blizzard_total_count" not in src and out.get("blizzard_events"):
+        out["blizzard_total_count"] = len(out["blizzard_events"])
+    if include_detail and (include_defaults or "building_upgrade_events" in src):
+        out["building_upgrade_events"] = _normalize_blizzard_field(
+            "building_upgrade_events",
+            src.get("building_upgrade_events"),
+        )
+    return out
+
+
+def _extract_note_scenario_fields(
+    src: dict,
+    *,
+    include_detail: bool = False,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key in _COLD_RESIST_SUMMARY_KEYS:
+        if key in src:
+            val = src.get(key)
+            if key == "note_cold_resist_stars":
+                out[key] = list(val) if isinstance(val, list) else []
+            elif key == "note_cold_resist_skill_level":
+                out[key] = _opt_int(val)
+            else:
+                out[key] = _safe_int(val, 0)
+    for key in _EXTRA_SCENARIO_SUMMARY_KEYS:
+        if key in src:
+            out[key] = _safe_int(src.get(key), 0)
+    if include_detail:
+        if "note_cold_resist_events" in src or any(k in src for k in _COLD_RESIST_SUMMARY_KEYS):
+            ev = src.get("note_cold_resist_events")
+            out["note_cold_resist_events"] = list(ev) if isinstance(ev, list) else []
+        if "note_extra_scenario_events" in src or any(k in src for k in _EXTRA_SCENARIO_SUMMARY_KEYS):
+            ev = src.get("note_extra_scenario_events")
+            out["note_extra_scenario_events"] = list(ev) if isinstance(ev, list) else []
+    return out
+
+
 class DashboardEngine:
     """带文件 mtime 感知的本地作战室聚合引擎。"""
 
@@ -395,8 +533,9 @@ class DashboardEngine:
                 run_index = int(r.get("run_index") or 0)
                 started_at = str(r.get("started_at") or "")
                 ended_at = str(r.get("ended_at") or "")
+                scenario_meta = _normalize_scenario_meta(r)
 
-                enriched.append({
+                entry = {
                     "seq_no": int(r.get("seq_no") or (idx + 1)),
                     "run_id": run_id,
                     "date_label": _parse_run_date_label(
@@ -412,6 +551,7 @@ class DashboardEngine:
                     "started_at": started_at,
                     "ended_at": ended_at,
                     "time_estimated": not bool(ended_at or started_at),
+                    **scenario_meta,
                     "final_rank": int(r.get("final_rank") or 0),
                     "lineup": r.get("lineup", ""),
                     "main_name": main_name,
@@ -464,7 +604,10 @@ class DashboardEngine:
                     "note_superpower_trigger_count": int(r.get("note_superpower_trigger_count") or 0),
                     "note_superpower_stat_gain": int(r.get("note_superpower_stat_gain") or 0),
                     "note_superpower_settle_count": int(r.get("note_superpower_settle_count") or 0),
-                })
+                }
+                entry.update(_extract_blizzard_fields(r, include_defaults=scenario_meta["is_blizzard"]))
+                entry.update(_extract_note_scenario_fields(r, include_detail=False))
+                enriched.append(entry)
 
             # 统一按真实对局时间升序排列（修复历史补扫日志与跨日志 seq_no 乱序），并重编展示序号
             enriched.sort(
@@ -3103,13 +3246,38 @@ class DashboardEngine:
                 merged["note_ranks"] = list(detail.get("note_ranks") or [])
             if "note_superpower_stars" in detail:
                 merged["note_superpower_stars"] = list(detail.get("note_superpower_stars") or [])
+            meta_src = dict(merged)
+            prev_ch = _safe_int(merged.get("chapter_cfg_id"), 5)
+            det_ch = _opt_int(detail.get("chapter_cfg_id"))
+            if det_ch and det_ch > 0:
+                meta_src["chapter_cfg_id"] = det_ch
+                if det_ch != prev_ch and not str(detail.get("mode_label") or "").strip():
+                    meta_src.pop("mode_label", None)
+                if det_ch != prev_ch and not _opt_int(detail.get("season_id")):
+                    meta_src.pop("season_id", None)
+            for mk in ("season_id", "is_blizzard", "mode_label"):
+                if mk in detail and detail.get(mk) not in (None, ""):
+                    meta_src[mk] = detail.get(mk)
+            merged.update(_normalize_scenario_meta(meta_src))
+            merged.update(_extract_blizzard_fields(detail, include_defaults=False, include_detail=True))
+            if merged.get("is_blizzard"):
+                for k, v in _extract_blizzard_fields(merged, include_defaults=True, include_detail=True).items():
+                    merged.setdefault(k, v)
+                if "blizzard_total_count" not in detail and (not summary or "blizzard_total_count" not in summary):
+                    if merged.get("blizzard_events"):
+                        merged["blizzard_total_count"] = len(merged["blizzard_events"])
+            merged.update(_extract_note_scenario_fields(detail, include_detail=True))
         else:
+            merged.update(_normalize_scenario_meta(merged))
             merged["has_archive"] = False
             merged["weekday_timeline"] = []
             merged["weekend_timeline"] = []
             merged["slot_machine_results"] = []
             merged["top_suboptimal_turns"] = []
             merged["story_choices"] = []
+            if merged.get("is_blizzard"):
+                for k, v in _extract_blizzard_fields(merged, include_defaults=True, include_detail=True).items():
+                    merged.setdefault(k, v)
 
         # 补充器材名称，便于前端直接展示「哪张卡第几回合满级」
         eq_names = {}

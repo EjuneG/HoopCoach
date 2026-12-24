@@ -17,9 +17,11 @@ from collections import Counter
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from coach_catalogs import (
+    BLIZZARD_BUILDING_ID_META,
     BLIZZARD_WEEKEND_BUILDINGS,
     BLIZZARD_WEEKEND_OPTIONS,
     is_blizzard_chapter,
+    resolve_blizzard_gashapon_base_id,
 )
 from edu_log_parser import parse_train_cmd_block  # noqa: F401 (re-export 兼容)
 from platform_compat import BASE_DIR, resolve_game_dirs
@@ -144,6 +146,8 @@ def compute_chapter_baseline_stats(
 
 
 MANAGER_SUPERPOWER_ENTRY_IDS = (314, 315, 316, 317)
+# `[雪原] 雪原的历练`（踏雪游龙）精确 entry_id 待首份实机携带雪原笔记日志验真后填入，严禁盲猜
+SNOW_RESIST_ENTRY_IDS: tuple[int, ...] = ()
 
 
 def _extract_braced_block(seg: str, brace_start: int, max_len: int = 300000) -> str:
@@ -160,12 +164,18 @@ def _extract_braced_block(seg: str, brace_start: int, max_len: int = 300000) -> 
     return ""
 
 
-def _extract_opening_notes(seg: str) -> tuple[list[int], list[int], list[int]]:
+def _extract_opening_notes(
+    seg: str,
+    *,
+    include_cold_resist: bool = False,
+) -> tuple[list[int], list[int], list[int]] | tuple[list[int], list[int], list[int], list[int]]:
     """
     定位当局首个含 edu_note_list 的 [EDU_MODEL] 块，仅从 edu_note_list 子块逐本提取
-    (note_score, note_rank, superpower_star)，避免将外层 borrow_note_info 重复统计成 3 本。
-    其中 superpower_star 为该本笔记内『经理的超能力』(entry_id 314~317) 的星级之和（未携带为 0）。
+    (note_score, note_rank, superpower_star[, cold_resist_star])，避免将外层 borrow_note_info 重复统计成 3 本。
+    其中 superpower_star 为该本笔记内『经理的超能力』(entry_id 314~317) 的星级之和（未携带为 0）；
+    当 include_cold_resist=True 时额外返回每本笔记内『雪原的历练』(SNOW_RESIST_ENTRY_IDS) 的星级之和。
     """
+    snow_ids = frozenset(int(x) for x in SNOW_RESIST_ENTRY_IDS)
     for m in re.finditer(r"\[EDU_MODEL\][^\n]*\{", seg):
         blk = _extract_braced_block(seg, m.end() - 1, max_len=300000)
         if not blk or "note_score" not in blk:
@@ -181,6 +191,7 @@ def _extract_opening_notes(seg: str) -> tuple[list[int], list[int], list[int]]:
         scores: list[int] = []
         ranks: list[int] = []
         sp_stars: list[int] = []
+        cold_stars: list[int] = []
         note_blocks = list(re.finditer(r"note_data\s*=\s*\{", scan_blk))
         if note_blocks:
             for nm in note_blocks:
@@ -193,15 +204,21 @@ def _extract_opening_notes(seg: str) -> tuple[list[int], list[int], list[int]]:
                 scores.append(int(sm.group(1)))
                 rm = re.search(r"\bnote_rank\s*=\s*(\d+)", nblk)
                 ranks.append(int(rm.group(1)) if rm else 0)
-                sp_star = sum(
-                    int(em.group(2))
-                    for em in re.finditer(
-                        r"entry_id\s*=\s*(314|315|316|317)\b\s*,\s*entry_star_id\s*=\s*(\d+)",
-                        nblk,
-                        re.S,
-                    )
-                )
+                sp_star = 0
+                cold_star = 0
+                for em in re.finditer(
+                    r"entry_id\s*=\s*(\d+)\b\s*,\s*entry_star_id\s*=\s*(\d+)",
+                    nblk,
+                    re.S,
+                ):
+                    eid = int(em.group(1))
+                    star = int(em.group(2))
+                    if eid in MANAGER_SUPERPOWER_ENTRY_IDS:
+                        sp_star += star
+                    if snow_ids and eid in snow_ids:
+                        cold_star += star
                 sp_stars.append(sp_star)
+                cold_stars.append(cold_star)
         else:
             for sm in re.finditer(r"\bnote_score\s*=\s*(\d+)", scan_blk):
                 scores.append(int(sm.group(1)))
@@ -214,8 +231,13 @@ def _extract_opening_notes(seg: str) -> tuple[list[int], list[int], list[int]]:
                     rm_after = re.search(r"\bnote_rank\s*=\s*(\d+)", after_ctx)
                     ranks.append(int(rm_after.group(1)) if rm_after else 0)
                 sp_stars.append(0)
+                cold_stars.append(0)
         if scores:
+            if include_cold_resist:
+                return scores, ranks, sp_stars, cold_stars
             return scores, ranks, sp_stars
+    if include_cold_resist:
+        return [], [], [], []
     return [], [], []
 
 
@@ -303,6 +325,288 @@ def _extract_note_superpower_stats(seg: str) -> dict:
         "settle_count": len(events),
         "events": events,
     }
+
+
+def _extract_note_cold_resist_stats(seg: str) -> dict:
+    """
+    双轨统计雪原抗寒词条『雪原的历练』(SNOW_RESIST_ENTRY_IDS) 与未知新剧本词条段 (318 <= entry_id <= 499)：
+    - 当 SNOW_RESIST_ENTRY_IDS 已填实机 ID 时，精准统计携带条数/星数、传承结算触发次数/星数与明细；
+    - 对尚未纳入已知范围的 318..499 段词条做只读自动捕获（严禁盲猜 ID），便于首份雪原笔记日志即时验真。
+    """
+    snow_ids = frozenset(int(x) for x in SNOW_RESIST_ENTRY_IDS)
+    cold_carry_count = 0
+    cold_carry_stars = 0
+    extra_carry_stars = 0
+
+    for m in re.finditer(r"\[EDU_MODEL\][^\n]*\{", seg):
+        blk = _extract_braced_block(seg, m.end() - 1, max_len=300000)
+        if not blk or "edu_note_list" not in blk:
+            continue
+        enl_m = re.search(r"edu_note_list\s*=\s*\{", blk)
+        if not enl_m:
+            continue
+        enl_blk = _extract_braced_block(blk, enl_m.end() - 1, max_len=200000)
+        if not enl_blk:
+            continue
+        for em in re.finditer(
+            r"entry_id\s*=\s*(\d+)\b\s*,\s*entry_star_id\s*=\s*(\d+)",
+            enl_blk,
+            re.S,
+        ):
+            eid = int(em.group(1))
+            star = int(em.group(2))
+            if snow_ids and eid in snow_ids:
+                cold_carry_count += 1
+                cold_carry_stars += star
+            elif 318 <= eid <= 499:
+                extra_carry_stars += star
+        break
+
+    er_positions = [(m.start(), int(m.group(1))) for m in re.finditer(r"\bexperience_round\s*=\s*(\d+)", seg)]
+    er_idx = 0
+    cur_er = 0
+    total_settle_count = 0
+    raw_cold_events: list[dict] = []
+    cold_trigger_count = 0
+    cold_trigger_stars = 0
+    extra_events: list[dict] = []
+    extra_trigger_count = 0
+    extra_trigger_stars = 0
+
+    for m in re.finditer(r"\[EDU_MODEL\]_SwitchState\s+进入状态:\s*15\s*\{", seg):
+        pos = m.start()
+        while er_idx < len(er_positions) and er_positions[er_idx][0] < pos:
+            cur_er = er_positions[er_idx][1]
+            er_idx += 1
+        blk = _extract_braced_block(seg, m.end() - 1, max_len=80000)
+        if not blk or "note_effect_result_list" not in blk:
+            continue
+        total_settle_count += 1
+        cold_items: list[dict] = []
+        extra_items: list[dict] = []
+        for bm in re.finditer(r"\{([^{}]*)\}", blk):
+            body = bm.group(1)
+            if "entry_id" not in body or "star_id" not in body:
+                continue
+            em_id = re.search(r"\bentry_id\s*=\s*(\d+)\b", body)
+            sm_id = re.search(r"\bstar_id\s*=\s*(\d+)\b", body)
+            if not em_id or not sm_id:
+                continue
+            eid = int(em_id.group(1))
+            star = int(sm_id.group(1))
+            is_cold = bool(snow_ids and eid in snow_ids)
+            is_extra = (not is_cold) and (318 <= eid <= 499)
+            if not is_cold and not is_extra:
+                continue
+            et_m = re.search(r"\beffect_type\s*=\s*(-?\d+)\b", body)
+            ek_m = re.search(r"\beffect_key\s*=\s*(-?\d+)\b", body)
+            ev_m = re.search(r"\beffect_value\s*=\s*(-?\d+)\b", body)
+            item = {
+                "entry_id": eid,
+                "star": star,
+                "effect_type": int(et_m.group(1)) if et_m else None,
+                "effect_key": int(ek_m.group(1)) if ek_m else None,
+                "effect_value": int(ev_m.group(1)) if ev_m else None,
+            }
+            if is_cold:
+                cold_items.append(item)
+            else:
+                extra_items.append(item)
+
+        cold_ev_stars = sum(x["star"] for x in cold_items)
+        cold_trigger_count += len(cold_items)
+        cold_trigger_stars += cold_ev_stars
+        raw_cold_events.append({
+            "index": total_settle_count,
+            "exp_round": cur_er,
+            "count": len(cold_items),
+            "stars": cold_ev_stars,
+            "items": cold_items,
+        })
+
+        if extra_items:
+            extra_ev_stars = sum(x["star"] for x in extra_items)
+            extra_trigger_count += len(extra_items)
+            extra_trigger_stars += extra_ev_stars
+            extra_events.append({
+                "index": len(extra_events) + 1,
+                "exp_round": cur_er,
+                "count": len(extra_items),
+                "stars": extra_ev_stars,
+                "items": extra_items,
+            })
+
+    cold_events = raw_cold_events if (cold_carry_count > 0 or cold_trigger_count > 0) else []
+    return {
+        "carry_count": cold_carry_count,
+        "carry_stars": cold_carry_stars,
+        "trigger_count": cold_trigger_count,
+        "trigger_stars": cold_trigger_stars,
+        "settle_count": total_settle_count if cold_events else 0,
+        "skill_level": None,
+        "events": cold_events,
+        "extra_carry_stars": extra_carry_stars,
+        "extra_trigger_stars": extra_trigger_stars,
+        "extra_trigger_count": extra_trigger_count,
+        "extra_events": extra_events,
+    }
+
+
+def _blizzard_result_label(result: int) -> str:
+    if result <= 0:
+        return "失败"
+    if result == 1:
+        return "成功"
+    return "大成功"
+
+
+def _extract_blizzard_events(seg: str) -> list[dict]:
+    """
+    提取雪原剧本 3 轮暴风雪结算记录：
+    - 优先解析 `dispatch: education.cs_confirm_enter_blizzard { blizzard_id, change_temperature, code, ok, result, round, temperature }`；
+    - 兜底解析 `[EDU_BLIZZARD] 暴风雪结算 <blizzard_id> <round> <result>`（仅补缺失回合）。
+    返回至多 3 条按时间顺序排列的结构化事件。
+    """
+    events: list[dict] = []
+    seen_rounds: set[int] = set()
+
+    for m in re.finditer(r"dispatch:\s+education\.cs_confirm_enter_blizzard\s*\{", seg):
+        blk = _extract_braced_block(seg, m.end() - 1, max_len=8000)
+        if not blk:
+            continue
+        ok_m = re.search(r"\bok\s*=\s*(true|false)\b", blk)
+        if ok_m and ok_m.group(1) == "false":
+            continue
+        code_m = re.search(r"\bcode\s*=\s*(-?\d+)\b", blk)
+        if code_m and int(code_m.group(1)) != 0:
+            continue
+        bid_m = re.search(r"\bblizzard_id\s*=\s*(\d+)\b", blk)
+        rnd_m = re.search(r"\bround\s*=\s*(\d+)\b", blk)
+        res_m = re.search(r"\bresult\s*=\s*(-?\d+)\b", blk)
+        if not rnd_m or not res_m:
+            continue
+        exp_round = int(rnd_m.group(1))
+        if exp_round in seen_rounds:
+            continue
+        seen_rounds.add(exp_round)
+        bid = int(bid_m.group(1)) if bid_m else 0
+        res_v = int(res_m.group(1))
+        ct_m = re.search(r"\bchange_temperature\s*=\s*(-?\d+)\b", blk)
+        ta_m = re.search(r"(?<![a-zA-Z0-9_])temperature\s*=\s*(-?\d+)\b", blk)
+        change_temp = int(ct_m.group(1)) if ct_m else None
+        temp_after = int(ta_m.group(1)) if ta_m else None
+        temp_before = (
+            temp_after - change_temp
+            if (temp_after is not None and change_temp is not None)
+            else None
+        )
+        events.append({
+            "index": len(events) + 1,
+            "blizzard_id": bid,
+            "exp_round": exp_round,
+            "result": res_v,
+            "result_label": _blizzard_result_label(res_v),
+            "temp_before": temp_before,
+            "change_temperature": change_temp,
+            "temp_after": temp_after,
+        })
+        if len(events) >= 3:
+            break
+
+    if len(events) < 3:
+        for fm in re.finditer(r"\[EDU_BLIZZARD\]\s*暴风雪结算\s+(\d+)\s+(\d+)\s+(-?\d+)", seg):
+            bid = int(fm.group(1))
+            exp_round = int(fm.group(2))
+            res_v = int(fm.group(3))
+            if exp_round in seen_rounds:
+                continue
+            seen_rounds.add(exp_round)
+            events.append({
+                "index": len(events) + 1,
+                "blizzard_id": bid,
+                "exp_round": exp_round,
+                "result": res_v,
+                "result_label": _blizzard_result_label(res_v),
+                "temp_before": None,
+                "change_temperature": None,
+                "temp_after": None,
+            })
+            if len(events) >= 3:
+                break
+
+    events.sort(key=lambda x: x["exp_round"])
+    for idx_e, ev in enumerate(events, start=1):
+        ev["index"] = idx_e
+    return events[:3]
+
+
+def _extract_building_upgrade_events(seg: str, ch_id: int | None = None) -> tuple[list[dict], dict[str, dict[str, int]]]:
+    """
+    解析雪原营地建筑升级流水 `dispatch: education.sc_upgrade_building`，锚定当前 `experience_round` 与 `temperature`，
+    按 `(build_id, build_level)` 去重并经 `BLIZZARD_BUILDING_ID_META` 映射到 role/label。
+    返回 `(building_upgrade_events, building_milestone_rounds)`。
+    """
+    er_positions = [(m.start(), int(m.group(1))) for m in re.finditer(r"\bexperience_round\s*=\s*(\d+)", seg)]
+    temp_positions = [
+        (m.start(), int(m.group(1)))
+        for m in re.finditer(r"(?<![a-zA-Z0-9_])temperature\s*=\s*(-?\d+)", seg)
+    ]
+    er_idx = 0
+    cur_er = 0
+    temp_idx = 0
+    cur_temp: int | None = None
+
+    events: list[dict] = []
+    seen_pairs: set[tuple[int, int]] = set()
+    milestones: dict[str, dict[str, int]] = {"court": {}, "diner": {}, "camp": {}}
+
+    for m in re.finditer(r"dispatch:\s+education\.sc_upgrade_building\s*\{", seg):
+        pos = m.start()
+        while er_idx < len(er_positions) and er_positions[er_idx][0] < pos:
+            cur_er = er_positions[er_idx][1]
+            er_idx += 1
+        while temp_idx < len(temp_positions) and temp_positions[temp_idx][0] < pos:
+            cur_temp = temp_positions[temp_idx][1]
+            temp_idx += 1
+        blk = _extract_braced_block(seg, m.end() - 1, max_len=100000)
+        if not blk:
+            continue
+        bm = re.search(r"\bbuild_id\s*=\s*(\d+)\b", blk)
+        lm = re.search(r"\bbuild_level\s*=\s*(\d+)\b", blk)
+        if not bm or not lm:
+            continue
+        bid = int(bm.group(1))
+        blv = int(lm.group(1))
+        if blv <= 0:
+            continue
+        pair = (bid, blv)
+        if pair in seen_pairs:
+            continue
+        seen_pairs.add(pair)
+
+        meta = BLIZZARD_BUILDING_ID_META.get(bid)
+        if meta:
+            role = str(meta.get("category") or "unknown")
+            label = str(meta.get("name") or f"建筑#{bid}")
+        else:
+            role = "unknown"
+            label = f"建筑#{bid}"
+
+        events.append({
+            "exp_round": cur_er,
+            "temperature": cur_temp,
+            "build_id": bid,
+            "role": role,
+            "label": label,
+            "build_level": blv,
+        })
+        if role in milestones:
+            for target_lv in (3, 6, 9):
+                key_s = str(target_lv)
+                if blv >= target_lv and key_s not in milestones[role]:
+                    milestones[role][key_s] = cur_er
+
+    return events, milestones
 
 
 _RE_SLOT_ANCHOR = re.compile(
@@ -778,8 +1082,8 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
             wk_match += 1
 
         g_pool = st.get("gashapon_list", []) or []
-        has_note_egg = False if is_blizz else any(
-            lc.is_note_egg_cfg_id(int(g.get("cfg_id", 0) or 0)) for g in g_pool
+        has_note_egg = any(
+            lc.is_note_egg_cfg_id(int(g.get("cfg_id", 0) or 0), st) for g in g_pool
         )
         if has_note_egg:
             note_egg_rounds.append(int(st.get("exp_round", 0) or 0))
@@ -790,12 +1094,22 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
             if 1 <= g_idx <= len(g_pool):
                 g_cfg = int(g_pool[g_idx - 1].get("cfg_id", 0) or 0)
                 if is_blizz:
-                    gasha_picked = {"index": g_idx, "cfg_id": g_cfg, "desc": f"雪原扭蛋#{g_cfg}"}
+                    base_g_cfg = resolve_blizzard_gashapon_base_id(g_cfg)
+                    g_meta = lc.GASHAPON_CFG_NOTES.get(base_g_cfg) if base_g_cfg is not None else None
+                    if isinstance(g_meta, dict):
+                        g_note = str(g_meta.get("tag") or g_meta.get("short") or f"雪原扭蛋#{g_cfg}")
+                    elif isinstance(g_meta, str) and g_meta:
+                        g_note = g_meta
+                    else:
+                        g_note = f"雪原扭蛋#{g_cfg}"
+                    gasha_picked = {"index": g_idx, "cfg_id": g_cfg, "desc": g_note}
+                    if lc.is_note_egg_cfg_id(g_cfg, st):
+                        note_egg_picked_count += 1
                 else:
                     base_g_cfg, _ = lc.normalize_gashapon_cfg_id(g_cfg)
                     g_note = lc.GASHAPON_CFG_NOTES.get(g_cfg) or lc.GASHAPON_CFG_NOTES.get(base_g_cfg) or f"扭蛋#{g_cfg}"
                     gasha_picked = {"index": g_idx, "cfg_id": g_cfg, "desc": g_note}
-                    if lc.is_note_egg_cfg_id(g_cfg):
+                    if lc.is_note_egg_cfg_id(g_cfg, st):
                         note_egg_picked_count += 1
 
         if b_id == 0:
@@ -836,8 +1150,15 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
     slot_results = _extract_slot_machine_results(seg, lc)
     slot_success_count = sum(1 for x in slot_results if x.get("reward_result") is True)
     slot_fail_count = sum(1 for x in slot_results if x.get("reward_result") is False)
-    note_scores, note_ranks, note_sp_stars = _extract_opening_notes(seg)
+    note_scores, note_ranks, note_sp_stars, note_cold_stars = _extract_opening_notes(seg, include_cold_resist=True)
     note_superpower = _extract_note_superpower_stats(seg)
+    note_cold_resist = _extract_note_cold_resist_stats(seg)
+    blizzard_events: list[dict] = []
+    building_upgrade_events: list[dict] = []
+    building_milestone_rounds: dict[str, dict[str, int]] = {"court": {}, "diner": {}, "camp": {}}
+    if is_blizz:
+        blizzard_events = _extract_blizzard_events(seg)
+        building_upgrade_events, building_milestone_rounds = _extract_building_upgrade_events(seg, ch_id)
     started_at, ended_at = _extract_run_timestamps(seg)
     lineup_str = lc.format_lineup_summary(final_st) or "未知阵容"
     log_tag = (
@@ -848,10 +1169,14 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
     run_id = sanitize_run_id(log_tag)
 
     # v0.8.0 北极星指标：每张可暴击器材首次达到 100 熟练度（满彩）的训次（归属到触发满 100 的那一训，消除晚记 1 训偏移）
-    non_crit = getattr(lc, "NON_CRIT_EQUIPMENT_IDS", {11004, 11005})
+    non_crit = set(getattr(lc, "NON_CRIT_EQUIPMENT_IDS", {11004, 11005}))
+    if is_blizz:
+        non_crit.add(11010)
     equip_max_turns = {}
     equip_max_rounds = {}
     crit_cfg_seen = set()
+    lamp_max_turn: int | None = None
+    lamp_max_round: int | None = None
     prev_turn = None
     for t in turns:
         ct = t["state"].get("supactor_card_trammel", {}) or {}
@@ -859,6 +1184,9 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
         trigger_t = prev_turn if prev_turn is not None else t
         for cid, v in ct.items():
             cfg = int(c2c.get(cid, cid))
+            if is_blizz and cfg == 11010 and int(v) >= 100 and lamp_max_turn is None:
+                lamp_max_turn = int(trigger_t["turn_no"])
+                lamp_max_round = int(trigger_t["state"].get("exp_round", 0) or 0)
             if cfg in non_crit:
                 continue
             crit_cfg_seen.add(cfg)
@@ -868,6 +1196,10 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
         prev_turn = t
     for cid, v in (final_st.get("supactor_card_trammel", {}) or {}).items():
         cfg = int((final_st.get("supactor_card_to_cfg", {}) or {}).get(cid, cid))
+        if is_blizz and cfg == 11010 and int(v) >= 100 and lamp_max_turn is None:
+            last_t = turns[-1] if turns else None
+            lamp_max_turn = int(last_t["turn_no"]) if last_t else 1
+            lamp_max_round = int(last_t["state"].get("exp_round", 0) or 0) if last_t else 0
         if cfg not in non_crit:
             crit_cfg_seen.add(cfg)
             if int(v) >= 100 and str(cfg) not in equip_max_turns:
@@ -944,6 +1276,16 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
         "note_superpower_trigger_count": note_superpower["trigger_count"],
         "note_superpower_stat_gain": note_superpower["total_stat_gain"],
         "note_superpower_settle_count": note_superpower["settle_count"],
+        "note_cold_resist_stars": note_cold_stars[:3],
+        "note_cold_resist_carry_stars": note_cold_resist["carry_stars"],
+        "note_cold_resist_carry_count": note_cold_resist["carry_count"],
+        "note_cold_resist_trigger_stars": note_cold_resist["trigger_stars"],
+        "note_cold_resist_trigger_count": note_cold_resist["trigger_count"],
+        "note_cold_resist_settle_count": note_cold_resist["settle_count"],
+        "note_cold_resist_skill_level": note_cold_resist["skill_level"],
+        "note_extra_scenario_carry_stars": note_cold_resist["extra_carry_stars"],
+        "note_extra_scenario_trigger_stars": note_cold_resist["extra_trigger_stars"],
+        "note_extra_scenario_trigger_count": note_cold_resist["extra_trigger_count"],
     }
     if is_blizz:
         b_lvs = final_st.get("building_levels") or {}
@@ -954,14 +1296,22 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
             "building_levels": {str(k): int(v) for k, v in sorted(b_lvs.items(), key=lambda x: int(x[0]))},
             "building_levels_by_mat": {str(k): int(v) for k, v in sorted(m_lvs.items(), key=lambda x: int(x[0]))},
             "building_total_level": int(final_st.get("building_total_level", 0) or 0),
+            "building_milestone_rounds": building_milestone_rounds,
             "has_lamp": bool(final_st.get("has_lamp", False)),
             "lamp_trammel": int(final_st.get("lamp_trammel", 0) or 0),
             "lamp_awake_level": int(final_st.get("lamp_awake_level", 0) or 0),
             "lamp_break_level": int(final_st.get("lamp_break_level", 0) or 0),
+            "lamp_max_turn": lamp_max_turn,
+            "lamp_max_round": lamp_max_round,
             "witch_burst_triggered": bool(
                 any(t["state"].get("witch_burst") for t in turns) or final_st.get("witch_burst")
             ),
             "normal_store_buy_cnt": int(final_st.get("normal_store_buy_cnt", 0) or 0),
+            "blizzard_events": blizzard_events,
+            "blizzard_pass_count": sum(1 for e in blizzard_events if int(e.get("result", 0)) >= 1),
+            "blizzard_great_count": sum(1 for e in blizzard_events if int(e.get("result", 0)) >= 2),
+            "blizzard_fail_count": sum(1 for e in blizzard_events if int(e.get("result", 0)) == 0),
+            "blizzard_total_count": len(blizzard_events),
         })
 
     detail = dict(summary)
@@ -969,6 +1319,10 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
     detail["weekend_timeline"] = weekend_timeline
     detail["slot_machine_results"] = slot_results
     detail["note_superpower_events"] = note_superpower["events"]
+    detail["note_cold_resist_events"] = note_cold_resist["events"]
+    detail["note_extra_scenario_events"] = note_cold_resist["extra_events"]
+    if is_blizz:
+        detail["building_upgrade_events"] = building_upgrade_events
     detail["top_suboptimal_turns"] = suboptimal_list[:8]
     detail["story_choices"] = [
         {"ev_id": s["ev_id"], "ev_name": s["ev_name"], "chosen_branch": s["chosen_branch"]}
@@ -977,7 +1331,16 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
     return {"summary": summary, "detail": detail}
 
 
-MANIFEST_SCHEMA_VERSION = 10
+MANIFEST_SCHEMA_VERSION = 11
+_SUMMARY_STRIP_DETAIL_KEYS = (
+    "weekday_timeline",
+    "weekend_timeline",
+    "top_suboptimal_turns",
+    "story_choices",
+    "building_upgrade_events",
+    "note_cold_resist_events",
+    "note_extra_scenario_events",
+)
 
 
 def parse_run_timestamp_tuple(ts: str) -> tuple[int, int, int, int, int, int] | None:
@@ -1239,7 +1602,7 @@ def _extract_all_runs_locked(
                     summ = {
                         k: v
                         for k, v in arch_data.items()
-                        if k not in ("weekday_timeline", "weekend_timeline", "top_suboptimal_turns", "story_choices")
+                        if k not in _SUMMARY_STRIP_DETAIL_KEYS
                     }
                     summ["seq_no"] = len(all_summaries) + 1
                     all_summaries.append(summ)
@@ -1275,7 +1638,7 @@ def _extract_all_runs_locked(
                 summ = {
                     k: v
                     for k, v in arch_data.items()
-                    if k not in ("weekday_timeline", "weekend_timeline", "top_suboptimal_turns", "story_choices")
+                    if k not in _SUMMARY_STRIP_DETAIL_KEYS
                 }
                 summ["seq_no"] = len(all_summaries) + 1
                 all_summaries.append(summ)
@@ -1373,7 +1736,7 @@ def _extract_all_runs_locked(
         summ = {
             k: v
             for k, v in arch_data.items()
-            if k not in ("weekday_timeline", "weekend_timeline", "top_suboptimal_turns", "story_choices")
+            if k not in _SUMMARY_STRIP_DETAIL_KEYS
         }
         summ["run_id"] = rid
         all_summaries.append(summ)

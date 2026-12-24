@@ -18,6 +18,7 @@ export const state = {
   trendChar: "",
   trendLimit: 0,
   runSearch: "",
+  runChapter: "",
   runChar: "",
   runSortByRank: false,
   selectedRunId: null,

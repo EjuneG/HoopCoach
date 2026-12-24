@@ -117,8 +117,8 @@ html[data-festival="christmas"] body {
   box-shadow: 0 0 8px rgba(255, 198, 92, 0.35);
 }
 
-/* 2. 主面板顶沿极薄微积雪霜檐（仅顶边 2px 内光 + 右上极轻小雪丘，不侵占内部空间） */
-[data-festival="christmas"] .panel {
+/* 2. 主面板顶沿极薄微积雪霜檐（零权重 :where() 避免压过 sticky 侧栏的 position: sticky） */
+:where([data-festival="christmas"] .panel) {
   position: relative;
 }
 

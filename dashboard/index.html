@@ -173,19 +173,26 @@
       <div class="runs-layout">
         <aside class="panel runs-sidebar">
           <div class="sidebar-filters">
-            <input id="run-search" class="ctrl-input" type="search" placeholder="搜主力、阵容或日期…" />
+            <input id="run-search" class="ctrl-input" type="search" placeholder="搜主力、剧本、阵容或日期…" aria-label="搜索对局" />
             <div class="filter-inline">
-              <select id="run-char-filter" class="ctrl-select grow">
+              <select id="run-chapter-filter" class="ctrl-select grow" aria-label="按剧本筛选">
+                <option value="">全部剧本</option>
+                <option value="blizzard">❄️ 雪原</option>
+                <option value="5">东部</option>
+              </select>
+              <select id="run-char-filter" class="ctrl-select grow" aria-label="按角色筛选">
                 <option value="">全部角色</option>
               </select>
-              <label class="chk-pill" title="按最终评分从高到低排序">
+            </div>
+            <div class="compare-bar" id="compare-bar">
+              <div class="compare-bar-left">
+                <span class="hint" id="compare-hint">勾选 2 局可对比</span>
+                <button id="btn-clear-compare" class="link-btn hidden" type="button">清空</button>
+              </div>
+              <label class="chk-pill chk-pill-compact" title="按最终评分从高到低排序">
                 <input type="checkbox" id="run-sort-rank" />
                 <span>高分优先</span>
               </label>
-            </div>
-            <div class="compare-bar" id="compare-bar">
-              <span class="hint" id="compare-hint">勾选 2 局可开启左右对比</span>
-              <button id="btn-clear-compare" class="link-btn hidden" type="button">清空对比</button>
             </div>
           </div>
           <div class="runs-list" id="runs-list"></div>
