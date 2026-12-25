@@ -138,9 +138,10 @@ def build_patch_zip(
         for rel in PATCH_HOOPGIRLS_JSON:
             _add_file(rel)
 
-        _add_dir("strategies", skip_dirs=("__pycache__",))
+        _add_dir("strategies", skip_dirs=("__pycache__", "custom"))
         _add_dir("dashboard", skip_dirs=("__pycache__", "data"))
         _add_file("packaging/assets/hoopcoach.ico")
+        _add_file("docs/custom_strategy_guide.md")
         _add_file("docs/quickstart_guide.md")
         _add_file("docs/holy_mountain_guide.md")
         _add_file("docs/verified_mechanics.md")

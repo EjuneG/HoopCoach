@@ -2317,6 +2317,15 @@ def apply_sync_bundle_to_local(bundle: dict, base_dir: Optional[str] = None) -> 
                     merged_hud = dict(existing_hud) if isinstance(existing_hud, dict) else {}
                     for k, v in hud_updates.items():
                         if k in SAFE_PREF_TOP_KEYS:
+                            if k == "strategy_name" and isinstance(v, str) and v.strip().lower().startswith("custom:"):
+                                try:
+                                    import coach_catalogs
+                                    if not coach_catalogs.is_valid_custom_strategy_in_dir(v, base_dir=root):
+                                        merged_hud[k] = "training_flow"
+                                        continue
+                                except Exception:
+                                    merged_hud[k] = "training_flow"
+                                    continue
                             merged_hud[k] = copy.deepcopy(v)
                     storage_io.atomic_write_json(
                         hud_path,

@@ -764,6 +764,97 @@ class TestResilientHttpsOpen(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_silent_recheck_reuses_verified_missing_assets_without_rescan(self) -> None:
+        """静默复查同一新版与同一 assets_hash 时应复用缺图清单，跳过重复拉取 assets_manifest 与重算本地 PNG 哈希。"""
+        with tempfile.TemporaryDirectory() as td:
+            repo_dir = os.path.join(td, "repo")
+            dist_dir = os.path.join(td, "dist")
+            client_dir = os.path.join(td, "client")
+            os.makedirs(os.path.join(repo_dir, "src"), exist_ok=True)
+            os.makedirs(os.path.join(repo_dir, "config"), exist_ok=True)
+            os.makedirs(os.path.join(repo_dir, "dashboard"), exist_ok=True)
+            os.makedirs(os.path.join(repo_dir, "strategies"), exist_ok=True)
+            os.makedirs(os.path.join(repo_dir, "data", "hoopgirls", "heads"), exist_ok=True)
+            os.makedirs(os.path.join(client_dir, "data", "hoopgirls", "heads"), exist_ok=True)
+
+            with open(os.path.join(repo_dir, "src", "win_launcher.py"), "w", encoding="utf-8") as f:
+                f.write("X = 2\n")
+            with open(os.path.join(repo_dir, "data", "hoopgirls", "heads", "new_char.png"), "wb") as f:
+                f.write(b"\x89PNG\r\n\x1a\nNEW_ICON_DATA")
+
+            out = build_update_bundle.build_all(
+                repo_root=repo_dir,
+                dist_dir=dist_dir,
+                version="v0.29.0",
+                repo="EjuneG/HoopCoach",
+                notes="- 新增图片",
+            )
+            srv, base_url = _start_local_http_server(dist_dir)
+            try:
+                # 改写 manifest.json 中 assets_manifest.url 指向本地测试服务器
+                with open(out["manifest_path"], "r", encoding="utf-8") as f:
+                    mf = json.load(f)
+                mf["assets_manifest"]["url"] = f"{base_url}/assets_manifest.json"
+                with open(out["manifest_path"], "w", encoding="utf-8") as f:
+                    json.dump(mf, f, ensure_ascii=False)
+
+                client_meta = {
+                    "version": "v0.28.0",
+                    "runtime_version": mf["runtime_version"],
+                    "github_repo": "EjuneG/HoopCoach",
+                    "manifest_proxy_url": f"{base_url}/manifest.json",
+                }
+
+                # 首次检查：拉取 assets_manifest 并扫描缺图，标记 assets_checked=True
+                res1 = updater.check_for_updates(meta=client_meta, base_dir=client_dir)
+                self.assertTrue(res1.ok)
+                self.assertTrue(res1.has_update)
+                self.assertTrue(res1.assets_checked)
+                self.assertEqual(len(res1.missing_assets), 1)
+                self.assertEqual(res1.missing_assets[0].rel_path, "data/hoopgirls/heads/new_char.png")
+
+                # 再次静默复查（携带 previous_result=res1）：绝不调用 compute_missing_assets，且只发 1 次 manifest 请求
+                with mock.patch.object(
+                    updater, "compute_missing_assets", side_effect=AssertionError("不应重复扫描本地图片")
+                ), mock.patch.object(
+                    updater, "_http_fetch_bytes", wraps=updater._http_fetch_bytes
+                ) as m_fetch:
+                    res2 = updater.check_for_updates(
+                        meta=client_meta,
+                        base_dir=client_dir,
+                        previous_result=res1,
+                    )
+                self.assertTrue(res2.ok)
+                self.assertTrue(res2.has_update)
+                self.assertTrue(res2.assets_checked)
+                self.assertEqual(m_fetch.call_count, 1)
+                self.assertEqual(res2.missing_assets, res1.missing_assets)
+                self.assertEqual(res2.total_download_bytes, res1.total_download_bytes)
+
+                # 若上次图片清单拉取曾失败（assets_checked=False），则下次复查仍会正常重拉并扫描
+                res_unchecked = updater.UpdateCheckResult(
+                    ok=True,
+                    has_update=True,
+                    mode="patch",
+                    latest_version=res1.latest_version,
+                    assets_hash=res1.assets_hash,
+                    assets_checked=False,
+                )
+                with mock.patch.object(
+                    updater, "_http_fetch_bytes", wraps=updater._http_fetch_bytes
+                ) as m_fetch_retry:
+                    res3 = updater.check_for_updates(
+                        meta=client_meta,
+                        base_dir=client_dir,
+                        previous_result=res_unchecked,
+                    )
+                self.assertTrue(res3.assets_checked)
+                self.assertEqual(m_fetch_retry.call_count, 2)
+                self.assertEqual(len(res3.missing_assets), 1)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

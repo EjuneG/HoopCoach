@@ -254,7 +254,7 @@ class TestBlizzardHudBadges(unittest.TestCase):
         self.assertEqual(r_spec["style"], "shop")
         self.assertIn("已补3次", r_spec["right"])
         self.assertIn("可补2件(含1件0金)", r_spec["right"])
-        self.assertIn("已补3次", trough)
+        self.assertLessEqual(len(trough), 18)
 
         # 未触发过补货时保持平静 dup 风格，不挂告警红
         st_idle = _blizzard_state(
@@ -491,7 +491,7 @@ class TestBlizzardHudBadges(unittest.TestCase):
         # 2. +40金 / 🏮日程提示绝不被误吸进商店推荐买单
         self.assertNotIn("薪火之灯", trough_na)
         self.assertNotIn("+40金", trough_na)
-        self.assertIn("当前无必买道具", trough_na)
+        self.assertEqual(trough_na, "商店｜暂无必买")
 
         # 3. 若真有 0金免费 提示则正常保留，且队友含 1041 岚山时正常显示「岚山补货」
         st_ara_mate = _blizzard_state(
@@ -511,12 +511,15 @@ class TestBlizzardHudBadges(unittest.TestCase):
                 "💡 🏮薪火之灯50熟：下训前可触发回体(+40体/+40金) | 0金免费领老板赠礼 | ❄️极寒降温"
             ),
         )
-        self.assertEqual([sp.get("left") for sp in specs_am], ["岚山补货"])
-        self.assertAlmostEqual(specs_am[0]["ry"], 0.118, places=3)
+        restock_am = [sp for sp in specs_am if sp.get("left") == "岚山补货"]
+        self.assertEqual(len(restock_am), 1)
+        self.assertAlmostEqual(restock_am[0]["ry"], 0.118, places=3)
+        cl_am = [sp for sp in specs_am if sp.get("row_group") == "store_checklist"]
+        self.assertEqual([(sp["left"], sp["right"]) for sp in cl_am], [("0金", "老板赠礼")])
+        self.assertEqual(trough_am, "商店｜待买 1 件")
         self.assertNotIn("买5赠礼", trough_am)
-        self.assertIn("0金免费领老板赠礼", trough_am)
-        self.assertNotIn("薪火之灯", trough_am)
-        self.assertNotIn("极寒降温", trough_am)
+        self.assertNotIn("薪火之灯", _flatten_output(specs_am, trough_am))
+        self.assertNotIn("极寒降温", _flatten_output(specs_am, trough_am))
 
     def test_blizzard_disables_predictive_weekend_click_and_handles_frozen_store_items(self) -> None:
         rect = (0, 0, 1600, 900)
@@ -552,9 +555,11 @@ class TestBlizzardHudBadges(unittest.TestCase):
         self.assertNotIn("买5赠礼", trough_f)
         self.assertNotIn("0元礼", _flatten_output(specs_f, trough_f))
         # 冻结的 31077 不应出现在决赛清仓推荐中，也不计入可补货（仅未冻结的 31031 计入）
-        self.assertIn("运控秘籍", trough_f)
-        self.assertNotIn("特调专属饮料+", trough_f)
-        self.assertIn("可补1件", trough_f)
+        flat_f = _flatten_output(specs_f, trough_f)
+        self.assertEqual(trough_f, "决赛清仓｜余 200 金")
+        self.assertIn("运控秘籍", flat_f)
+        self.assertNotIn("特调专属饮料+", flat_f)
+        self.assertIn("可补1件", flat_f)
 
     def test_blizzard_weekday_trough_hides_redundant_left_panel_info_and_compacts_lamp_tips(self) -> None:
         """雪原平日顶栏严禁重复展示左侧面板已可见的温度、建筑缺材与暴风雪算术缺口，仅保留灯熟度与隐藏前瞻/Buff。"""
@@ -650,9 +655,10 @@ class TestBlizzardHudBadges(unittest.TestCase):
             state=st_wk,
         )
         shop_sp = next(sp for sp in specs if sp.get("left") == "商店")
-        self.assertIn("防守秘籍(实+12)", shop_sp["right"])
-        self.assertIn("特调专属饮料(实均+18)", shop_sp["right"])
+        self.assertIn("防守秘籍", shop_sp["right"])
+        self.assertIn("特调专属饮料", shop_sp["right"])
         self.assertNotIn("实均+)", shop_sp["right"])
+        self.assertNotIn("实+12", shop_sp["right"])
 
     def test_blizzard_unknown_gasha_honest_muted_badge_and_never_steals_star(self) -> None:
         """未知 30xxx 挂平静 muted 标（未收录/识卡中）、不显假 EV、绝不抢 ★ 头标、绝不挤飞已知第二/三卡。"""
@@ -734,7 +740,7 @@ class TestBlizzardHudBadges(unittest.TestCase):
             format_weekday_shop_tip_fn=lambda _s, **kw: "",
         )
         self.assertFalse(any(sp.get("left") == "买5赠礼" for sp in specs_st))
-        self.assertIn("建筑加成", trough_st)
+        self.assertEqual(trough_st, "商店｜赠礼留周末领")
         self.assertNotIn("买5赠礼", trough_st)
         self.assertNotIn("PPA", _flatten_output(specs_st, trough_st))
 
@@ -750,17 +756,19 @@ class TestBlizzardHudBadges(unittest.TestCase):
         self.assertFalse(any(sp.get("left") == "商店" for sp in specs_m))
         self.assertNotIn("0金", trough_m)
 
-        # 3) 周末进店：不再留置，顶栏恢复 0 金领奖提示且不挂冗余「买5赠礼」进度胶囊
+        # 3) 周末进店：不再留置，底部恢复 0金 贴纸且剥离括号后缀，不挂冗余「买5赠礼」进度胶囊
         st_wknd = dict(st_wd, exp_round=20, round_type=2)
         specs_wk, trough_wk = hud_badges.build_badges_for_mode(
             "store",
             st_wknd,
             hud_config={"recommendations": {"shop": True}},
             store_item_catalog=coach_catalogs.BLIZZARD_STORE_ITEM_CATALOG,
-            last_wk_adv={"hud_free_tip": "🎁 商店有 0金【买5赠礼(随机+20)】先领", "recommended_shop_buys": []},
+            last_wk_adv={"hud_free_tip": "🎁 0金：买5赠礼", "recommended_shop_buys": []},
         )
         self.assertFalse(any(sp.get("left") == "买5赠礼" for sp in specs_wk))
-        self.assertIn("0金领买5赠礼", trough_wk)
+        self.assertEqual(trough_wk, "商店｜待买 1 件")
+        wk_cl = [sp for sp in specs_wk if sp.get("row_group") == "store_checklist"]
+        self.assertEqual([(sp["left"], sp["right"]) for sp in wk_cl], [("0金", "买5赠礼")])
 
     def test_story_choice_blizzard_skill_event_badge(self):
         """《雪原的历练》HUD 贴纸在选项 2 挂金色「★ 必选技能」角标，选项 1 降为 muted 备选。"""

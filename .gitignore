@@ -24,11 +24,13 @@ data/note_visual_cache.json
 data/live_scan_hud_state.json
 data/equip_pool.json
 data/roster_pool.json
+data/card_swap_state.json
 data/account_snapshot.json
 data/daily_queue.json
 data/daily_status.json
 data/learned_skills_staging.json
 dashboard/data/
+strategies/custom/*.json
 worker/.wrangler/
 *.log
 *.tmp

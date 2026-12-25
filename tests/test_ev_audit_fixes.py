@@ -1483,8 +1483,8 @@ class TestInvariantCut4WeekendDPAndMechanics(unittest.TestCase):
         badge = lc.extract_weekday_shop_badge(st, scored_cmds=scored)
         self.assertIn("明日刷店囤药", tip)
         self.assertIn("精力饮料×2", tip)
-        self.assertTrue(any("刷店前囤" in t and "精力饮料×2" in t for t in hud_tips))
-        self.assertIn("刷店前买精力饮料×2(60金)", badge)
+        self.assertTrue(any("刷店囤药" in t and "精力饮料×2" in t for t in hud_tips))
+        self.assertIn("囤药 精力饮料×2(60金)", badge)
 
         # 2) 余钱刚好只够 1 瓶（gold=170, reserve=120 -> spendable=50）：只买 1 瓶严守底仓；gold=140 跌穿 120 金底仓时拦截
         st_1 = lc.clone_state_snapshot(st)
@@ -2445,7 +2445,7 @@ class TestFridayAndZeroFailShieldVpsFixes(unittest.TestCase):
             hud_config={"recommendations": {"shop": True}},
         )
         self.assertNotIn("苦味饮料", store_trough)
-        self.assertIn("无必买道具", store_trough)
+        self.assertEqual(store_trough, "商店｜暂无必买")
 
         # 2) 同局平日满体：三端商店提示（tip / hud / badge）均不得把 0 金苦味饮料或满体 0 金精力饮料误报为 0 金免费领
         st_wd_full = _make_state(exp_round=31, round_no=21, ps=130, gold=660)
@@ -2655,13 +2655,13 @@ class TestFridayAndZeroFailShieldVpsFixes(unittest.TestCase):
 
         st_52_150 = lc.clone_state_snapshot(st_52)
         st_52_150["gold"] = 150
-        self.assertIn("保望月55体", lc.extract_weekday_shop_badge(st_52_150, scored_cmds=sc_52, strategy=self.strategy))
+        self.assertIn("保55体", lc.extract_weekday_shop_badge(st_52_150, scored_cmds=sc_52, strategy=self.strategy))
 
         st_52_done = lc.clone_state_snapshot(st_52)
         st_52_done["note_egg_bought"] = True
-        self.assertIn("保望月55体", lc.extract_weekday_shop_badge(st_52_done, scored_cmds=sc_52, strategy=self.strategy))
+        self.assertIn("保55体", lc.extract_weekday_shop_badge(st_52_done, scored_cmds=sc_52, strategy=self.strategy))
 
-        # 4a) ps=30、货架仅剩 1 瓶 +20 体药（喝完仅 50 < 55）：绝不误报「保望月55体」，有高危训练时诚实报「低体买」
+        # 4a) ps=30、货架仅剩 1 瓶 +20 体药（喝完仅 50 < 55）：绝不误报「保55体」，有高危训练时诚实报「买药」
         st_30 = lc.clone_state_snapshot(st_r26)
         st_30["ps"] = 30
         st_30["gold"] = 200
@@ -2671,15 +2671,15 @@ class TestFridayAndZeroFailShieldVpsFixes(unittest.TestCase):
             {"idx": 0, "name": "💤休息", "score": 95.0, "cmd": {"fail_rate": 0, "ps": 75}},
         ]
         badge_30 = lc.extract_weekday_shop_badge(st_30, scored_cmds=sc_30_hi, strategy=self.strategy)
-        self.assertNotIn("保望月", badge_30)
-        self.assertIn("低体买精力饮料(30金)", badge_30)
+        self.assertNotIn("保55体", badge_30)
+        self.assertIn("买药 精力饮料(30金)", badge_30)
 
-        # 4b) 同为 ps=30 但货架有 2 瓶 +20 体药且余钱够 60 金（200-120=80>=60，喝2瓶达 70>=55）：正确提示连买 2 瓶保望月55体
+        # 4b) 同为 ps=30 但货架有 2 瓶 +20 体药且余钱够 60 金（200-120=80>=60，喝2瓶达 70>=55）：正确提示连买 2 瓶保55体
         st_30_pair = lc.clone_state_snapshot(st_30)
         st_30_pair["store_items"] = [{"id": 1001, "num": 2, "price": 30}]
         badge_30_pair = lc.extract_weekday_shop_badge(st_30_pair, scored_cmds=sc_30_hi, strategy=self.strategy)
         self.assertIn("精力饮料×2(60金)", badge_30_pair)
-        self.assertIn("保望月55体", badge_30_pair)
+        self.assertIn("保55体", badge_30_pair)
 
         # 5) ps=42、首选休息 (95 EV)、货架有稳定 +40 体药 (50金) 可救出 220 EV 超级大训（净赚 +125 >= 60）：
         #    - 余钱够 (200金) 正常推荐救场且不带破底仓警示
@@ -2776,7 +2776,7 @@ class TestFridayAndZeroFailShieldVpsFixes(unittest.TestCase):
             format_weekday_shop_tip_fn=lc.format_weekday_shop_tip,
         )
         self.assertNotIn("同心护符", trough_st)
-        self.assertIn("比赛日无必买道具", trough_st)
+        self.assertEqual(trough_st, "商店｜暂无必买")
 
         # 2) 0 金同心护符在比赛日（非买单末日）暂缓至周二，买单最后 1 天则放行抢领
         st_r15_free = lc.clone_state_snapshot(st_r15)
@@ -2786,7 +2786,7 @@ class TestFridayAndZeroFailShieldVpsFixes(unittest.TestCase):
         st_r15_free["state_rounds"] = {377: 1}
         self.assertTrue(ev_engine.is_recommended_free_store_item({"id": 21010, "num": 1, "price": 0}, st_r15_free))
 
-        # 3) 次日 R16 周二训练日：正常必买同心护符，带百目鬼覆 5 训
+        # 3) 次日 R16 周二训练日：正常推同心护符，带百目鬼覆 5 训
         st_r16 = lc.clone_state_snapshot(st_r15)
         st_r16["exp_round"] = 16
         st_r16["round_type"] = 1
@@ -2794,7 +2794,7 @@ class TestFridayAndZeroFailShieldVpsFixes(unittest.TestCase):
         self.assertFalse(ev_engine.is_match_day_round(st_r16))
         badge_r16 = lc.extract_weekday_shop_badge(st_r16, scored_cmds=stale_scored, strategy=self.strategy)
         tip_r16 = lc.format_weekday_shop_tip(st_r16, scored_cmds=stale_scored, strategy=self.strategy)
-        self.assertIn("必买同心护符", badge_r16)
+        self.assertIn("同心护符", badge_r16)
         self.assertIn("覆5训", tip_r16)
 
         # 4) 无比赛周一 R01 与海滩周一 R22：不视为比赛日，同心护符照常可推
@@ -2803,7 +2803,7 @@ class TestFridayAndZeroFailShieldVpsFixes(unittest.TestCase):
             st_ok["exp_round"] = er_ok
             st_ok["round_type"] = 1
             self.assertFalse(ev_engine.is_match_day_round(st_ok))
-            self.assertIn("必买同心护符", lc.extract_weekday_shop_badge(st_ok, scored_cmds=stale_scored, strategy=self.strategy))
+            self.assertIn("同心护符", lc.extract_weekday_shop_badge(st_ok, scored_cmds=stale_scored, strategy=self.strategy))
 
     def test_r08_r09_no_camp_double_counting_and_story_note_reserve_valuation(self) -> None:
         """2026-12-20 百目鬼实盘回归：R08/R09 严禁提前扣除 R10 集训 30 金导致与+30体双重记账，且剧情选金缺口低于 120 金底仓时按保底仓计价。"""

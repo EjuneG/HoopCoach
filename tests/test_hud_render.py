@@ -650,8 +650,8 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
         lc, st, cmd, strat, scored = self._make_shop_stack_fixture()
 
         badge_str = lc.extract_weekday_shop_badge(st, scored)
-        self.assertIn("0金免费领", badge_str)
-        self.assertIn("保望月55体", badge_str)
+        self.assertIn("0金 老板的赠礼", badge_str)
+        self.assertIn("保55体", badge_str)
         self.assertIn("特训牛奶+", badge_str)
 
         for mode in ("ycjm01", "ycjm02"):
@@ -662,8 +662,8 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
                 hud_config={"recommendations": {"train": True, "shop": True, "secondary": True}},
             )
             shop_specs = [sp for sp in specs if sp.get("style") == "shop"]
-            self.assertEqual(len(shop_specs), 3, f"{mode} 应拆分为 3 枚独立胶囊(买药/商店/免费): {shop_specs}")
-            self.assertEqual([sp["left"] for sp in shop_specs], ["买药", "商店", "免费"])
+            self.assertEqual(len(shop_specs), 3, f"{mode} 应拆分为 3 枚独立胶囊(买药/商店/0金): {shop_specs}")
+            self.assertEqual([sp["left"] for sp in shop_specs], ["买药", "商店", "0金"])
             self.assertLess(shop_specs[0]["ry"], shop_specs[1]["ry"])
             self.assertLess(shop_specs[1]["ry"], shop_specs[2]["ry"])
             self.assertIn("65/100", trough, f"{mode} 顶栏不应被 Buff 吞掉哨子进度: {trough}")
@@ -693,7 +693,7 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
         )
         scored_full = lc.score_training_turn(st_full, [cmd_crit], strat)
         badge_full = lc.extract_weekday_shop_badge(st_full, scored_full)
-        for kw in ("0金免费领", "保望月55体", "特训牛奶", "同心护符", "器材指导书+"):
+        for kw in ("0金 老板的赠礼", "保55体", "特训牛奶", "同心护符", "器材指导书+"):
             self.assertIn(kw, badge_full, f"全成立时不应吞掉 {kw}: {badge_full}")
         specs_f, trough_f = hud_badges.build_badges_for_mode("ycjm02", st_full, last_turn_scored=scored_full)
         self.assertIn("75/100", trough_f)
@@ -729,9 +729,9 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
         st_wk["weekend_train"] = True
         for wk_mode in ("weekend_main", "ycjm02"):
             w_specs, w_trough = hud_badges.build_badges_for_mode(wk_mode, st_wk, last_wk_adv=wk_mock)
-            side_lefts = [sp["left"] for sp in w_specs if sp.get("left") in ("彩蛋", "买药", "商店", "免费")]
-            self.assertEqual(side_lefts, ["彩蛋", "买药", "商店", "免费"], f"{wk_mode} 应独立堆叠4轨胶囊: {w_specs}")
-            side_rys = [sp["ry"] for sp in w_specs if sp.get("left") in ("彩蛋", "买药", "商店", "免费")]
+            side_lefts = [sp["left"] for sp in w_specs if sp.get("left") in ("彩蛋", "买药", "商店", "0金")]
+            self.assertEqual(side_lefts, ["彩蛋", "买药", "商店", "0金"], f"{wk_mode} 应独立堆叠4轨胶囊: {w_specs}")
+            side_rys = [sp["ry"] for sp in w_specs if sp.get("left") in ("彩蛋", "买药", "商店", "0金")]
             self.assertEqual(side_rys, sorted(side_rys))
             self.assertGreater(side_rys[-1] - side_rys[0], 0.10)
             self.assertIn("留待周日加训", w_trough, f"{wk_mode} 顶栏不应截断2星百目鬼两步路线: {w_trough}")
@@ -810,27 +810,33 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
         return lc, st, wk_adv
 
     def test_store_mode_consistency_and_multi_item_priority(self) -> None:
-        """进商店前后推荐严格同源、不把货架库存当推荐、多件店货时核心行动恒置顶。"""
+        """进商店前后推荐严格同源、不把货架库存当推荐、多件店货时顶栏解耦且店内底部逐件列明。"""
         lc, st, wk_adv = self._make_store_consistency_fixture()
         w_specs, w_trough = hud_badges.build_badges_for_mode(
             "weekend_main", st, last_wk_adv=wk_adv, store_item_catalog=lc.STORE_ITEM_CATALOG
         )
-        _, s_trough = hud_badges.build_badges_for_mode(
+        s_specs, s_trough = hud_badges.build_badges_for_mode(
             "store", st, last_wk_adv=wk_adv, store_item_catalog=lc.STORE_ITEM_CATALOG
         )
-        self.assertIn("意识秘籍(60金·实+19)", s_trough)
-        self.assertIn("弹跳秘籍(60金·实+10)", s_trough)
-        self.assertNotIn("精力饮料", s_trough)
-        self.assertNotIn("怪味饮料", s_trough)
+        self.assertEqual(s_trough, "商店｜待买 2 件")
+        self.assertLessEqual(len(s_trough), 18)
+        checklist = [sp for sp in s_specs if sp.get("row_group") == "store_checklist"]
+        self.assertEqual([(sp["left"], sp["right"]) for sp in checklist], [
+            ("买", "意识秘籍 · 60金"),
+            ("买", "弹跳秘籍 · 60金"),
+        ])
+        flat_s = " ".join(f"{sp.get('left')} {sp.get('right')}" for sp in s_specs) + " " + s_trough
+        self.assertNotIn("精力饮料", flat_s)
+        self.assertNotIn("怪味饮料", flat_s)
         self.assertNotIn("商店｜商店:", s_trough)
 
         shop_pill = next(sp for sp in w_specs if sp.get("left") == "商店")
         self.assertIn("意识秘籍", shop_pill["right"])
         self.assertIn("弹跳秘籍", shop_pill["right"])
-        self.assertIn("买意识秘籍+弹跳秘籍", w_trough)
+        self.assertIn("逛店(2件)", w_trough)
         self.assertIn("抽扭蛋", w_trough)
         w_body = w_trough.split("｜", 1)[1]
-        self.assertTrue(w_body.startswith(("🎰抽扭蛋", "抽扭蛋")), f"周末顶栏应把核心行动置顶防 44 字截断: {w_trough}")
+        self.assertTrue(w_body.startswith(("🎰抽扭蛋", "抽扭蛋")), f"周末顶栏应把核心行动置顶防截断: {w_trough}")
         self.assertLessEqual(len(w_body), 44)
 
         wk_many = dict(
@@ -855,15 +861,16 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
             many_body.startswith(("🎰抽扭蛋【🌈投射+100彩蛋(实+50)】(120金)", "抽扭蛋【投射+100彩蛋(实+50)】(120金)")),
             f"多件店货时核心行动应完整置顶: {many_trough}",
         )
-        self.assertIn("逛店买4件", many_body)
+        self.assertIn("逛店(4件)", many_body)
         self.assertNotIn("精力饮料+", many_body)
         self.assertLessEqual(len(many_body), 44)
 
         wk_empty = dict(wk_adv, recommended_shop_buys=[])
-        _, s_empty = hud_badges.build_badges_for_mode(
+        e_specs, s_empty = hud_badges.build_badges_for_mode(
             "store", st, last_wk_adv=wk_empty, store_item_catalog=lc.STORE_ITEM_CATALOG
         )
-        self.assertIn("无必买", s_empty)
+        self.assertEqual(s_empty, "商店｜暂无必买")
+        self.assertEqual(e_specs, [])
         self.assertNotIn("精力饮料", s_empty)
 
     def test_gamble_potion_order_in_hud_and_ev_engine(self) -> None:
@@ -881,12 +888,17 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
         m_specs, _ = hud_badges.build_badges_for_mode(
             "weekend_main", st, last_wk_adv=wk_mix, store_item_catalog=lc.STORE_ITEM_CATALOG
         )
-        _, m_store = hud_badges.build_badges_for_mode(
+        s_specs_mix, m_store = hud_badges.build_badges_for_mode(
             "store", st, last_wk_adv=wk_mix, store_item_catalog=lc.STORE_ITEM_CATALOG
         )
         pot_pill = next(sp for sp in m_specs if sp.get("left") == "买药")
-        self.assertIn("先赌怪味饮料+→未中补精力饮料+", pot_pill["right"])
-        self.assertIn("先赌怪味饮料+(40金·50%+60/0体)→未中补精力饮料+(50金+45体)", m_store)
+        self.assertIn("先赌怪味饮料+(40金) → 备精力饮料+(50金)", pot_pill["right"])
+        self.assertEqual(m_store, "商店｜待买 2 件")
+        mix_cl = [sp for sp in s_specs_mix if sp.get("row_group") == "store_checklist"]
+        self.assertEqual([(sp["left"], sp["right"], sp["style"]) for sp in mix_cl], [
+            ("①赌", "怪味饮料+ · 40金", "warn"),
+            ("②备", "精力饮料+ · 50金", "second"),
+        ])
 
         st_low = lc.make_initial_state()
         st_low["round_type"] = 2
@@ -936,14 +948,16 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
         st_wd["exp_round"] = 9
         st_wd["ps"] = 85
         st_wd["gold"] = 250
-        _, wd_store = hud_badges.build_badges_for_mode(
+        wd_specs, wd_store = hud_badges.build_badges_for_mode(
             "store",
             st_wd,
             store_item_catalog=lc.STORE_ITEM_CATALOG,
             extract_weekday_shop_badge_fn=lambda _s, _sc: "🛒 刷店前买精力饮料×2(60金)",
             format_weekday_shop_tip_fn=lambda _s, **_kw: "💡 ✨Buff:同心护符(3天) | 📅明日R10集训回+30体 | 🛒明日刷店囤药",
         )
-        self.assertIn("推荐买：刷店前买精力饮料×2(60金)", wd_store)
+        self.assertEqual(wd_store, "商店｜待买 2 件")
+        wd_cl = [sp for sp in wd_specs if sp.get("row_group") == "store_checklist"]
+        self.assertEqual([(sp["left"], sp["right"]) for sp in wd_cl], [("囤药×2", "精力饮料 · 30金")])
         self.assertNotIn("Buff", wd_store)
 
         st_tr = lc.make_initial_state()
@@ -1553,6 +1567,235 @@ class TestWindowsFloatingHudGlue(unittest.TestCase):
         t.start()
         t.join(timeout=5.0)
         self.assertEqual(worker_err, [])
+
+
+class TestShopChecklistAndZeroNoiseHUD(unittest.TestCase):
+    """商店底部逐件清单贴纸、水平居中排布防溢出、局内零实验/流派噪音与商店流平日透传回归。"""
+
+    def test_store_checklist_semantics_buy_one_disappear_one_and_overflow_cap(self) -> None:
+        import live_coach as lc
+
+        # 1) 语义分级与超 4 种收口（第 5 枚「其余｜还有N种」）
+        items_6 = [
+            {"kind": "free_urgent", "name": "老板的赠礼(50金)", "count": 1, "price": 0},
+            {"kind": "gamble_pot", "name": "怪味饮料+", "count": 1, "price": 40},
+            {"kind": "backup_pot", "name": "精力饮料+", "count": 1, "price": 50},
+            {"kind": "stat", "name": "投射秘籍", "count": 2, "price": 60},
+            {"kind": "stat", "name": "防守秘籍", "count": 1, "price": 60},
+            {"kind": "stat", "name": "运控秘籍", "count": 1, "price": 60},
+        ]
+        cl_specs = hud_badges._build_store_checklist_specs(items_6, rx=0.5, ry=0.918, max_slots=4)
+        self.assertEqual(len(cl_specs), 5)
+        self.assertEqual(
+            [(sp["left"], sp["right"], sp["style"]) for sp in cl_specs],
+            [
+                ("0金·速领", "老板的赠礼", "best"),
+                ("①赌", "怪味饮料+ · 40金", "warn"),
+                ("②备", "精力饮料+ · 50金", "second"),
+                ("买×2", "投射秘籍 · 60金", "shop"),
+                ("其余", "还有2种", "muted"),
+            ],
+        )
+        for sp in cl_specs:
+            self.assertEqual(sp.get("row_group"), "store_checklist")
+            self.assertAlmostEqual(sp["ry"], 0.918, places=3)
+            self.assertNotIn("(50金)", sp["right"])
+
+        # 2) 保体力线 + 买药 + 囤药颜色语义
+        cl_pot = hud_badges._build_store_checklist_specs([
+            {"kind": "passive_pot", "name": "精力饮料", "count": 1, "price": 30, "passive_thresh": 55},
+            {"kind": "potion", "name": "精力饮料+", "count": 1, "price": 50},
+            {"kind": "restock_pot", "name": "精力饮料", "count": 2, "price": 30},
+        ])
+        self.assertEqual(
+            [(sp["left"], sp["right"], sp["style"]) for sp in cl_pot],
+            [
+                ("保55体", "精力饮料 · 30金", "warn"),
+                ("买药", "精力饮料+ · 50金", "shop"),
+                ("囤药×2", "精力饮料 · 30金", "shop"),
+            ],
+        )
+
+        # 3) 模拟「买 1 件消 1 枚」：买完 1 件库存归 0 后贴纸即时消失、顶栏同步倒数至暂无必买
+        st = lc.make_initial_state()
+        st["round_type"] = 2
+        st["exp_round"] = 20
+        st["weekend_day"] = 2
+        st["gold"] = 300
+        st["store_items"] = [
+            {"id": 1151, "num": 1, "price": 0},
+            {"id": 1101, "num": 1, "price": 60},
+            {"id": 1061, "num": 1, "price": 60},
+        ]
+        wk_adv = {
+            "day_tag": "第3周·周日(2/2)",
+            "recommended_shop_buys": [
+                {"id": 1151, "count": 1, "cat": "free", "reason": "0金免费领"},
+                {"id": 1101, "count": 1, "cat": "stat", "reason": "周末投资"},
+                {"id": 1061, "count": 1, "cat": "stat", "reason": "周末投资"},
+            ],
+        }
+        sp3, tr3 = hud_badges.build_badges_for_mode("store", st, last_wk_adv=wk_adv, store_item_catalog=lc.STORE_ITEM_CATALOG)
+        self.assertEqual(tr3, "商店｜待买 3 件")
+        self.assertEqual(len([s for s in sp3 if s.get("row_group") == "store_checklist"]), 3)
+        self.assertLessEqual(len(tr3), 18)
+
+        # 买完第 1 件（0金赠礼 num=0）
+        st["store_items"][0]["num"] = 0
+        sp2, tr2 = hud_badges.build_badges_for_mode("store", st, last_wk_adv=wk_adv, store_item_catalog=lc.STORE_ITEM_CATALOG)
+        self.assertEqual(tr2, "商店｜待买 2 件")
+        self.assertEqual(
+            [s["right"] for s in sp2 if s.get("row_group") == "store_checklist"],
+            ["意识秘籍 · 60金", "弹跳秘籍 · 60金"],
+        )
+
+        # 全买完后清空贴纸、顶栏变为暂无必买
+        st["store_items"][1]["num"] = 0
+        st["store_items"][2]["num"] = 0
+        sp0, tr0 = hud_badges.build_badges_for_mode("store", st, last_wk_adv=wk_adv, store_item_catalog=lc.STORE_ITEM_CATALOG)
+        self.assertEqual(tr0, "商店｜暂无必买")
+        self.assertEqual(sp0, [])
+
+    def test_layout_badge_row_positions_center_and_overflow_guard(self) -> None:
+        # 1) 1920x1080 标准屏：3 枚居中对称、间距严格等于 gap_px、零重叠
+        rect_1080 = (0, 0, 1920, 1080)
+        sizes = [(180, 36), (220, 36), (200, 36)]
+        boxes = hud_badges.layout_badge_row_positions(rect_1080, sizes, rx=0.5, ry=0.918, gap_px=12)
+        self.assertEqual(len(boxes), 3)
+        # 相邻净距严格 12px
+        self.assertEqual(boxes[1][0] - (boxes[0][0] + boxes[0][2]), 12)
+        self.assertEqual(boxes[2][0] - (boxes[1][0] + boxes[1][2]), 12)
+        # 整体水平居中于 960
+        row_center = (boxes[0][0] + (boxes[-1][0] + boxes[-1][2])) / 2.0
+        self.assertLessEqual(abs(row_center - 960.0), 1.0)
+        # 全部落在 ry=0.918 底部留白带
+        for tx, ty, pw, ph in boxes:
+            self.assertGreaterEqual(tx, 0)
+            self.assertLessEqual(tx + pw, 1920)
+            self.assertLessEqual(abs((ty + ph / 2.0) - 1080 * 0.918), 2.0)
+
+        # 2) 极端窄屏 (480x270) 放 5 枚宽贴纸：严守内容盒左右边界零溢出
+        rect_narrow = (100, 50, 480, 270)
+        wide_sizes = [(150, 30)] * 5
+        boxes_narrow = hud_badges.layout_badge_row_positions(rect_narrow, wide_sizes, rx=0.5, ry=0.918, gap_px=10)
+        self.assertEqual(len(boxes_narrow), 5)
+        for tx, ty, pw, ph in boxes_narrow:
+            self.assertGreaterEqual(tx, 100)
+            self.assertLessEqual(tx + pw, 100 + 480)
+            self.assertGreaterEqual(ty, 50)
+            self.assertLessEqual(ty + ph, 50 + 270)
+
+        # 3) Win32BadgePool.apply_specs 端到端 Pillow 渲染 row_group 零重叠居中
+        if win_diegetic_hud.PIL_AVAILABLE:
+            pool = win_diegetic_hud.Win32BadgePool(size=8)
+            cl_specs = hud_badges._build_store_checklist_specs([
+                {"kind": "free", "name": "老板的赠礼", "count": 1, "price": 0},
+                {"kind": "gamble_pot", "name": "怪味饮料+", "count": 1, "price": 40},
+                {"kind": "backup_pot", "name": "精力饮料+", "count": 1, "price": 50},
+                {"kind": "stat", "name": "投射秘籍+", "count": 1, "price": 100},
+            ])
+            rendered_boxes = pool.apply_specs(cl_specs, (0, 0, 1920, 1080), dpi_scale=1.0)
+            self.assertEqual(len(rendered_boxes), 4)
+            for i in range(len(rendered_boxes) - 1):
+                self.assertGreater(
+                    rendered_boxes[i + 1][0],
+                    rendered_boxes[i][0] + rendered_boxes[i][2],
+                    f"第 {i} 与 {i + 1} 枚底部清单贴纸重叠: {rendered_boxes}",
+                )
+            mid = (rendered_boxes[0][0] + rendered_boxes[-1][0] + rendered_boxes[-1][2]) / 2.0
+            self.assertLessEqual(abs(mid - 960.0), 2.0)
+
+    def test_in_game_hud_zero_archetype_and_experimental_noise(self) -> None:
+        import hud_controller_base as hcb
+        import live_coach as lc
+
+        st = lc.make_initial_state()
+        st["round"] = 8
+        st["exp_round"] = 10
+        st["round_type"] = 1
+        st["ps"] = 90
+        st["gold"] = 260
+        st["store_items"] = [{"id": 1061, "num": 1, "price": 40}]
+
+        for key, exp_name in (("store_flow", "商店流"), ("gacha_flow", "扭蛋流"), ("minigame_flow", "小游戏流")):
+            strat = lc.load_strategy(key)
+            # 控制台保留识别能力
+            self.assertEqual(hud_badges.get_experimental_strategy_label(strat), exp_name)
+            # 局内全视图模式零流派/实验版噪音
+            for mode in ("ycjm01", "ycjm02", "store"):
+                specs, trough = hud_badges.build_badges_for_mode(
+                    mode, st, strategy=strat, last_turn_scored=[], store_item_catalog=lc.STORE_ITEM_CATALOG
+                )
+                flat = trough + " " + " ".join(f"{s.get('left')} {s.get('right')}" for s in specs)
+                for bad in ("实验版", "🧪", "商店流", "扭蛋流", "小游戏流"):
+                    self.assertNotIn(bad, flat, f"局内 {mode} ({key}) 不应出现 {bad}: {flat}")
+
+        # 控制器实验提示恒返回空串
+        ctrl = hcb.HUDControllerBase()
+        ctrl.strategy = lc.load_strategy("store_flow")
+        self.assertEqual(ctrl._experimental_strategy_tip_markup(), "")
+
+    def test_weekday_store_flow_strategy_passthrough_and_linux_slot_cleanup(self) -> None:
+        import linux_diegetic_hud as ldh
+        import live_coach as lc
+
+        store_strat = lc.load_strategy("store_flow")
+        train_strat = lc.load_strategy("training_flow")
+
+        st = lc.make_initial_state()
+        st["main_char_id"] = 1002
+        st["teammate_char_ids"] = [1045, 1011, 1006, 1037]
+        st["char_talents"] = {1045: {104501: 5}, 1011: {101101: 5}, 1006: {100601: 5}}
+        st["exp_round"] = 10
+        st["round"] = 7
+        st["round_type"] = 1
+        st["ps"] = 98
+        st["gold"] = 360
+        st["store_spent_gold"] = 320
+        st["store_items"] = [
+            {"id": 1061, "num": 1, "price": 40},
+            {"id": 30001, "num": 1, "price": 30},
+        ]
+
+        # 1) 商店流平日：ycjm01 与 store 正确透传 strategy，推出白神30金特供与低价弹跳秘籍
+        sp_01_st, _ = hud_badges.build_badges_for_mode("ycjm01", st, strategy=store_strat, last_turn_scored=[])
+        flat_01_st = " ".join(f"{s.get('left')} {s.get('right')}" for s in sp_01_st)
+        self.assertIn("白神超强力商品#30001", flat_01_st)
+
+        sp_store_st, tr_store_st = hud_badges.build_badges_for_mode("store", st, strategy=store_strat, last_turn_scored=[])
+        cl_st = [s for s in sp_store_st if s.get("row_group") == "store_checklist"]
+        self.assertGreaterEqual(len(cl_st), 2, f"商店流平日进店应透传 strategy 列出底部逐件贴纸: {sp_store_st}")
+        self.assertTrue(tr_store_st.startswith("商店｜待买 "))
+
+        # 2) 同局切回训练流：不推平日属性货
+        sp_store_tr, tr_store_tr = hud_badges.build_badges_for_mode("store", st, strategy=train_strat, last_turn_scored=[])
+        self.assertEqual(tr_store_tr, "商店｜暂无必买")
+        self.assertEqual(sp_store_tr, [])
+
+        # 3) 周末路线与购物明细解耦（含经典卡片与两天连招）
+        simp1 = hud_badges.simplify_weekend_route_for_display(
+            "🛒投射秘籍+(100金·实+20) + 🛒防守秘籍(60金) + 💼重度打工(-25体+140金)",
+            rec_buys=[
+                {"id": 1022, "count": 1, "cat": "stat"},
+                {"id": 1081, "count": 1, "cat": "stat"},
+            ],
+            catalog=lc.STORE_ITEM_CATALOG,
+            strip_emoji=False,
+        )
+        self.assertEqual(simp1, "💼重度打工(-25体+140金) · 逛店(2件)")
+
+        simp2 = hud_badges.simplify_weekend_route_for_display(
+            "①周六 🛒投射秘籍+(100金) + 💼重度打工 ➔ ②周日 🛒精力饮料+(50金) + 🎰抽盲盒",
+            rec_buys=[{"id": 1022, "count": 1, "cat": "stat"}],
+            catalog=lc.STORE_ITEM_CATALOG,
+            strip_emoji=True,
+        )
+        self.assertEqual(simp2, "①周六 💼重度打工(逛店1件) ➔ ②周日 🎰抽盲盒(先逛店)")
+
+        # 4) Linux 顶栏 Emoji 清理与安全截断
+        cleaned_em = ldh.FloatingHUD._strip_slot_emoji("🛍️ 投射秘籍+ ➔ 💼打工")
+        self.assertEqual(cleaned_em, " 投射秘籍+ → 打工")
+        self.assertEqual(hud_badges.truncate_badge_label("抽扭蛋【彩蛋】(120金)", 12), "抽扭蛋【彩蛋】")
 
 
 if __name__ == "__main__":

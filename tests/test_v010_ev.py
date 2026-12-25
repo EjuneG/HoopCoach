@@ -467,9 +467,9 @@ class TestV010EVCore(unittest.TestCase):
         scored = lc.score_training_turn(st, [cmd_ok], self.strategy)
 
         badge = lc.extract_weekday_shop_badge(st, scored)
-        self.assertIn("保望月", badge)
+        self.assertIn("保60体", badge)
         hud_tips = lc.format_weekday_hud_tips(st, scored, include_shop=True)
-        self.assertTrue(any("保望月" in line for line in hud_tips), f"HUD 未提示保望月买药: {hud_tips}")
+        self.assertTrue(any("保60体" in line for line in hud_tips), f"HUD 未提示保60体买药: {hud_tips}")
         shop_tip = lc.format_weekday_shop_tip(st, scored_cmds=scored, strategy=self.strategy)
         self.assertIn("望月", shop_tip)
 
@@ -478,7 +478,7 @@ class TestV010EVCore(unittest.TestCase):
         st_120["gold"] = 120
         self.assertEqual(lc.extract_weekday_shop_badge(st_120, scored), "")
         st_120["note_egg_bought"] = True
-        self.assertIn("保望月", lc.extract_weekday_shop_badge(st_120, scored))
+        self.assertIn("保60体", lc.extract_weekday_shop_badge(st_120, scored))
 
     # ------------------------------------------------------------------
     # 12. 望月无药烂回合提前休息 vs 有药不乱休 vs 好回合不乱休
@@ -563,18 +563,18 @@ class TestV010EVCore(unittest.TestCase):
         st_below["ps"] = 56
         scored_below = lc.score_training_turn(st_below, [cmd_ok], self.strategy)
         badge_below = lc.extract_weekday_shop_badge(st_below, scored_below)
-        self.assertIn("保望月60体", badge_below)
+        self.assertIn("保60体", badge_below)
         specs_02, trough_02 = hb.build_badges_for_mode("ycjm02", st_below, last_turn_scored=scored_below)
         shop_specs_02 = [sp for sp in specs_02 if sp.get("style") == "shop"]
         self.assertEqual(len(shop_specs_02), 1, f"ycjm02 缺少独立商店提示微窗: {specs_02}")
-        self.assertIn("保望月60体", shop_specs_02[0]["right"])
+        self.assertIn("保60体", shop_specs_02[0]["right"])
         self.assertLess(shop_specs_02[0]["ry"], 0.16, "ycjm02 商店微窗应位于右上角留白区，避免与1号训练按钮重叠")
-        self.assertNotIn("保望月60体", trough_02, "已有独立商店微窗时，顶栏第4槽应与商店提示解耦")
+        self.assertNotIn("保60体", trough_02, "已有独立商店微窗时，顶栏第4槽应与商店提示解耦")
 
-        # 3) 若回退单行顶栏模式（include_shop=True），望月「先买」关键字也不得被哨子70回体前瞻覆盖
+        # 3) 若回退单行顶栏模式（include_shop=True），望月「保60体」关键字也不得被哨子70回体前瞻覆盖
         st_below["supactor_trammel"] = {11004: 75}
         trough_fallback = hb.build_weekday_trough_line(st_below, scored_below, include_shop=True)
-        self.assertIn("保望月", trough_fallback, f"单行顶栏兜底模式望月买药被覆盖: {trough_fallback}")
+        self.assertIn("保60体", trough_fallback, f"单行顶栏兜底模式望月买药被覆盖: {trough_fallback}")
 
         # 4) 复现实机 58 体现场：望月 Lv7 (55体线) 当前 58 体、0% 失败率 -> 严禁提前一回合提示买精力药；跌至 54 体时立刻提醒
         st_58 = _make_base_state(exp_round=5, round_no=5, ps=58, gold=200)
@@ -590,7 +590,7 @@ class TestV010EVCore(unittest.TestCase):
         st_54 = lc.clone_state_snapshot(st_58)
         st_54["ps"] = 54
         scored_54 = lc.score_training_turn(st_54, [cmd_58], self.strategy)
-        self.assertIn("保望月55体", lc.extract_weekday_shop_badge(st_54, scored_54))
+        self.assertIn("保55体", lc.extract_weekday_shop_badge(st_54, scored_54))
 
         # 5) 第5周周五 (ER=33) 百目鬼+望月：weekday_next_turn_heal 保持 0（R36许愿在周六加训之后）
         st_er33 = _make_base_state(exp_round=33, round_no=26, ps=76, gold=180)
@@ -723,7 +723,7 @@ class TestV010EVCore(unittest.TestCase):
         badge_milk = lc.extract_weekday_shop_badge(st_milk, scored_cmds=[])
         self.assertIn("特训牛奶+", tip_milk)
         self.assertIn("省60%体力", tip_milk)
-        self.assertIn("必买特训牛奶+", badge_milk)
+        self.assertIn("特训牛奶+", badge_milk)
 
         scored_crit = [{"idx": 1, "name": "投射", "score": 110.0, "cmd": {"gold_count": 1, "rainbow_count": 0, "total_stat_gain": 60, "ps": -20, "fail_rate": 0}}]
         st_eb = lc.clone_state_snapshot(st_milk)
@@ -733,11 +733,11 @@ class TestV010EVCore(unittest.TestCase):
         self.assertTrue(eb1["recommend"] and eb2["recommend"])
         self.assertGreater(eb2["now_boost"], eb1["now_boost"])
 
-        # 4) R25 商店含 0 金 1152(老板的赠礼+) 时只弹「🎁 0金免费领」，绝不再误弹「🛒 特调专属饮+」
+        # 4) R25 商店含 0 金 1152(老板的赠礼+) 时只弹「🎁 0金 老板的赠礼+」，绝不再误弹「🛒 特调专属饮+」
         st_gift = _make_base_state(exp_round=25, round_no=25, ps=110, gold=150)
         st_gift["store_items"] = [{"id": 1152, "num": 1, "price": 0}]
         badge_gift = lc.extract_weekday_shop_badge(st_gift, scored_cmds=[])
-        self.assertIn("0金免费领", badge_gift)
+        self.assertIn("0金 老板的赠礼+", badge_gift)
         self.assertNotIn("特调专属饮+", badge_gift)
 
         # 5) 大师课程已收录
@@ -1035,11 +1035,11 @@ class TestV010EVCore(unittest.TestCase):
             self.assertNotIn("特训牛奶", lc.format_weekday_shop_tip(st_w1, []))
             self.assertFalse(any("特训牛奶" in x for x in lc.format_weekday_hud_tips(st_w1, [])))
 
-        # 2) 第 1 周 R03 事件加钱到 200 金：买 60 金特训牛奶+ 后仍余 140 >= 120，正常推荐「必买特训牛奶+」
+        # 2) 第 1 周 R03 事件加钱到 200 金：买 60 金特训牛奶+ 后仍余 140 >= 120，正常推荐特训牛奶+
         st_w1_rich = _make_base_state(exp_round=3, round_no=3, ps=106, gold=200)
         st_w1_rich["teammate_char_ids"] = [1007, 1012, 1013, 1030]
         st_w1_rich["store_items"] = [{"id": 1192, "num": 1, "price": 60}]
-        self.assertIn("必买特训牛奶+", lc.extract_weekday_shop_badge(st_w1_rich, []))
+        self.assertIn("特训牛奶+", lc.extract_weekday_shop_badge(st_w1_rich, []))
 
         # 3) 第 1 周 R06 周六百目鬼加训（即便有 200 金）严禁推荐多日 Buff（特训牛奶+）
         st_sat = _make_base_state(exp_round=6, round_no=6, ps=70, gold=200)
@@ -1686,7 +1686,7 @@ class TestV010EVCore(unittest.TestCase):
         self.assertTrue(any(sp["left"] == "商店" and "6号意识设施书II(150金)" in sp["right"] for sp in m_specs))
         self.assertTrue(any(sp["right"] == "扫完商店 → 开赛" for sp in m_specs))
 
-        _, s_trough = hb.build_badges_for_mode(
+        s_specs, s_trough = hb.build_badges_for_mode(
             "store",
             st_xy_mon,
             hud_config={"recommendations": {"shop": True}},
@@ -1695,7 +1695,11 @@ class TestV010EVCore(unittest.TestCase):
             extract_weekday_shop_badge_fn=lc.extract_weekday_shop_badge,
             format_weekday_shop_tip_fn=lc.format_weekday_shop_tip,
         )
-        self.assertIn("6号意识设施书II(150金)", s_trough)
+        self.assertEqual(s_trough, "商店｜待买 2 件")
+        self.assertTrue(
+            any(sp.get("row_group") == "store_checklist" and "6号意识设施书II · 150金" in sp.get("right", "") for sp in s_specs),
+            f"商店底部清单应展示设施书II: {s_specs}",
+        )
 
     # ------------------------------------------------------------------
     # 32. 2026-12-14 实锤：#82 笔记继承仅限前 4 周周末 + 野上(1037)前 6 周周五出行

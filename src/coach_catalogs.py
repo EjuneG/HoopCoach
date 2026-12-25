@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import sys
 import tempfile
@@ -30,6 +31,10 @@ from platform_compat import (
 # 仅执行非交互静态/注册表默认探测，彻底杜绝导入期弹窗副作用
 _, LOG_DIR = resolve_game_dirs(interactive_on_missing=False)
 STRATEGY_DIR = os.path.join(BASE_DIR, "strategies")
+CUSTOM_STRATEGY_DIR = os.path.join(STRATEGY_DIR, "custom")
+CUSTOM_STRATEGY_PREFIX = "custom:"
+CUSTOM_STRATEGY_SCHEMA_VERSION = 1
+CUSTOM_STRATEGY_SUPPORTED_KINDS: tuple[str, ...] = ("weights",)
 CONFIG_DIR = os.path.join(BASE_DIR, "config")
 COORDS_FILE = os.path.join(CONFIG_DIR, "button_coords.json")
 HUD_CONFIG_FILE = os.path.join(CONFIG_DIR, "hud_config.json")
@@ -45,6 +50,8 @@ _DEFAULT_HUD_CONFIG_FILE = HUD_CONFIG_FILE
 _DEFAULT_CONFIG_DIR = CONFIG_DIR
 _DEFAULT_LOG_DIR = LOG_DIR
 _DEFAULT_EVENTS_FILE = EVENTS_FILE
+_DEFAULT_STRATEGY_DIR = STRATEGY_DIR
+_DEFAULT_CUSTOM_STRATEGY_DIR = CUSTOM_STRATEGY_DIR
 
 
 def register_facade_config_bridge(facade_module) -> None:
@@ -72,6 +79,26 @@ def get_effective_events_file() -> str:
         if val != _DEFAULT_EVENTS_FILE:
             return val
     return EVENTS_FILE
+
+
+def get_effective_strategy_dir() -> str:
+    bridge = _FACADE_BRIDGE
+    if bridge is not None:
+        val = getattr(bridge, "STRATEGY_DIR", _DEFAULT_STRATEGY_DIR)
+        if val != _DEFAULT_STRATEGY_DIR:
+            return val
+    return STRATEGY_DIR
+
+
+def get_effective_custom_strategy_dir() -> str:
+    bridge = _FACADE_BRIDGE
+    if bridge is not None:
+        val = getattr(bridge, "CUSTOM_STRATEGY_DIR", _DEFAULT_CUSTOM_STRATEGY_DIR)
+        if val != _DEFAULT_CUSTOM_STRATEGY_DIR:
+            return val
+    if CUSTOM_STRATEGY_DIR != _DEFAULT_CUSTOM_STRATEGY_DIR:
+        return CUSTOM_STRATEGY_DIR
+    return os.path.join(get_effective_strategy_dir(), "custom")
 
 
 def get_effective_log_dir(interactive_on_missing: bool = False) -> str:
@@ -695,8 +722,167 @@ STRATEGY_CLI_ALIASES: dict[str, str] = {
 }
 
 
-def resolve_strategy_name(raw: Optional[str]) -> Optional[str]:
-    """将中英文流派别名解析为标准策略键；无法识别返回 None。"""
+# ev_engine.py 当前真实生效的 36 个权重键 + 2 个可选流派标量覆盖键 + 2 个风控键（单一白名单）
+ACTIVE_STRATEGY_WEIGHT_KEYS: frozenset[str] = frozenset({
+    # 六维与上限 (5)
+    "stat_base_value",
+    "cap_proximity_decay_start_ratio",
+    "stamina_104_early_decay_ratio",
+    "isolated_106_catchup_extra_mult",
+    "growth_rate_synergy_scale",
+    # 器材与助教 (9)
+    "supactor_head_early",
+    "supactor_head_mid_late",
+    "supactor_gold_bonus",
+    "supactor_rainbow_bonus",
+    "equip_card_click_rate",
+    "equip_rainbow_harvest_prob",
+    "equip_rainbow_realized_delta",
+    "equip_gold_realized_delta",
+    "equip_option_turn_discount",
+    # 队友合训 (3)
+    "teammate_head_bonus",
+    "teammate_3plus_synergy_bonus",
+    "teammate_skill_mult_by_count",
+    # 经理与老虎机 (4)
+    "manager_unit_bar_ev",
+    "manager_milestone_scale",
+    "manager_sync_2bar_save_turn_bonus",
+    "manager_sync_3bar_save_turn_bonus",
+    # 设施升级 (5)
+    "facility_base_click_rate",
+    "facility_harvest_bonus_mult",
+    "facility_stamina_opp_cost",
+    "facility_idx6_heal_ev_per_ps",
+    "facility_max_lookahead_levels",
+    # 体力与日程 (5)
+    "weekday_rest_expected_ps_gain",
+    "stamina_potential_scale_weekday",
+    "stamina_potential_scale_weekend",
+    "weekend_target_ps_offset",
+    "friday_work_ps_floor",
+    # 非训练流与锁训特化 (5)
+    "lock_train_penalty_scale",
+    "store_stat_ev_mult_fallback",
+    "gasha_stat_ev_mult_fallback",
+    "minigame_flat_add_fallback",
+    "minigame_pct_mult_fallback",
+})
+
+OPTIONAL_STRATEGY_WEIGHT_OVERRIDE_KEYS: frozenset[str] = frozenset({
+    "keep_gold_mult",
+    "gasha_ev_mult",
+})
+
+ALL_ALLOWED_STRATEGY_WEIGHT_KEYS: frozenset[str] = (
+    ACTIVE_STRATEGY_WEIGHT_KEYS | OPTIONAL_STRATEGY_WEIGHT_OVERRIDE_KEYS
+)
+
+LEGACY_DEAD_STRATEGY_WEIGHT_KEYS: frozenset[str] = frozenset({
+    "cap_overflow_multiplier",
+    "dead_turn_whistle_ev_threshold",
+    "high_roll_compound_mult",
+    "manager_3star_whistle_bonus",
+    "manager_base_bonus",
+    "manager_capped_11_bonus",
+    "manager_energy_2_guaranteed_burst_bonus",
+    "manager_no_whistle_0_1_bonus",
+    "manager_no_whistle_burst_bonus",
+    "stamina_cost_penalty_per_ps",
+    "supactor_noncrit_head_scale",
+    "under_cap_catchup_bonus",
+    "weekday_rest_ps_unit_ev",
+})
+
+ACTIVE_STRATEGY_RISK_KEYS: frozenset[str] = frozenset({
+    "max_acceptable_fail_rate",
+    "hard_reject_fail_rate",
+})
+
+LEGACY_DEAD_STRATEGY_RISK_KEYS: frozenset[str] = frozenset({
+    "fail_rate_penalty_per_pct",
+})
+
+_SCALAR_WEIGHT_BOUNDS: dict[str, tuple[float, float, bool]] = {
+    # (min_val, max_val, cast_to_int)
+    "cap_proximity_decay_start_ratio": (0.5, 1.0, False),
+    "stamina_104_early_decay_ratio": (0.5, 1.0, False),
+    "isolated_106_catchup_extra_mult": (0.0, 5.0, False),
+    "growth_rate_synergy_scale": (0.0, 5.0, False),
+    "supactor_head_early": (0.0, 200.0, False),
+    "supactor_head_mid_late": (0.0, 200.0, False),
+    "supactor_gold_bonus": (0.0, 100.0, False),
+    "supactor_rainbow_bonus": (0.0, 100.0, False),
+    "equip_card_click_rate": (0.0, 1.0, False),
+    "equip_rainbow_harvest_prob": (0.0, 1.0, False),
+    "equip_rainbow_realized_delta": (0.0, 500.0, False),
+    "equip_gold_realized_delta": (0.0, 500.0, False),
+    "equip_option_turn_discount": (0.0, 5.0, False),
+    "teammate_head_bonus": (0.0, 200.0, False),
+    "teammate_3plus_synergy_bonus": (0.0, 200.0, False),
+    "manager_unit_bar_ev": (0.0, 200.0, False),
+    "manager_milestone_scale": (0.0, 5.0, False),
+    "manager_sync_2bar_save_turn_bonus": (0.0, 200.0, False),
+    "manager_sync_3bar_save_turn_bonus": (0.0, 200.0, False),
+    "facility_base_click_rate": (0.0, 1.0, False),
+    "facility_harvest_bonus_mult": (0.0, 10.0, False),
+    "facility_stamina_opp_cost": (0.0, 10.0, False),
+    "facility_idx6_heal_ev_per_ps": (0.0, 10.0, False),
+    "facility_max_lookahead_levels": (0.0, 5.0, True),
+    "weekday_rest_expected_ps_gain": (10.0, 200.0, False),
+    "stamina_potential_scale_weekday": (0.0, 5.0, False),
+    "stamina_potential_scale_weekend": (0.0, 5.0, False),
+    "weekend_target_ps_offset": (-80.0, 80.0, False),
+    "friday_work_ps_floor": (0.0, 150.0, False),
+    "lock_train_penalty_scale": (0.0, 5.0, False),
+    "store_stat_ev_mult_fallback": (0.1, 5.0, False),
+    "gasha_stat_ev_mult_fallback": (0.1, 5.0, False),
+    "minigame_flat_add_fallback": (0.0, 200.0, False),
+    "minigame_pct_mult_fallback": (0.1, 5.0, False),
+    "keep_gold_mult": (0.1, 5.0, False),
+    "gasha_ev_mult": (0.1, 5.0, False),
+}
+
+_VALID_STRATEGY_ARCHETYPES: tuple[str, ...] = ("training", "store", "gacha", "minigame")
+_LAST_CUSTOM_STRATEGY_ERRORS: list[dict] = []
+
+
+def _is_finite_number(val: object) -> bool:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False
+    return math.isfinite(float(val))
+
+
+def _is_safe_custom_stem(stem: str) -> bool:
+    """严格校验自定义策略文件名 stem：禁止路径穿越、分隔符、控制字符及 _/. 开头。"""
+    if not isinstance(stem, str):
+        return False
+    s = stem.strip()
+    if not s or s != stem or len(s) > 80:
+        return False
+    if s.startswith(("_", ".")):
+        return False
+    if ".." in s or "/" in s or "\\" in s or ":" in s or "\0" in s:
+        return False
+    if any(ord(ch) < 32 for ch in s):
+        return False
+    if os.path.basename(s) != s:
+        return False
+    return True
+
+
+def _resolve_custom_strategy_path(stem: str) -> Optional[str]:
+    """将安全 stem 解析为 strategies/custom/<stem>.json 绝对路径；任何越界返回 None。"""
+    if not _is_safe_custom_stem(stem):
+        return None
+    custom_dir = os.path.abspath(get_effective_custom_strategy_dir())
+    cand = os.path.abspath(os.path.join(custom_dir, f"{stem}.json"))
+    if not cand.startswith(custom_dir + os.sep):
+        return None
+    return cand
+
+
+def _resolve_builtin_strategy_name(raw: Optional[str]) -> Optional[str]:
     tok = str(raw or "").strip().lower()
     if not tok:
         return None
@@ -705,19 +891,360 @@ def resolve_strategy_name(raw: Optional[str]) -> Optional[str]:
     return STRATEGY_CLI_ALIASES.get(tok)
 
 
+def _validate_custom_strategy_payload(
+    raw_data: object,
+    stem: str,
+) -> tuple[Optional[dict], list[str], Optional[str]]:
+    """
+    校验并清洗自定义策略 JSON 载荷（L1 Schema v1，前向兼容 L2/L3 扩展字段）。
+    返回 `(sanitized_spec | None, warnings, error_message | None)`。
+    """
+    if not isinstance(raw_data, dict):
+        return None, [], "顶层必须为 JSON 对象"
+
+    warnings: list[str] = []
+
+    raw_sv = raw_data.get("schema_version", CUSTOM_STRATEGY_SCHEMA_VERSION)
+    if isinstance(raw_sv, bool) or not isinstance(raw_sv, int) or raw_sv < 1:
+        return None, [], f"schema_version 非法（需 >=1 整数，收到 {raw_sv!r}）"
+    if raw_sv > CUSTOM_STRATEGY_SCHEMA_VERSION:
+        warnings.append(f"schema_version={raw_sv} 高于当前支持版本 v{CUSTOM_STRATEGY_SCHEMA_VERSION}，已按兼容模式读取")
+
+    raw_kind = str(raw_data.get("kind") or "weights").strip().lower()
+    if raw_kind not in CUSTOM_STRATEGY_SUPPORTED_KINDS:
+        return None, [], f"暂不支持的策略类型 kind={raw_kind!r}（当前支持: {', '.join(CUSTOM_STRATEGY_SUPPORTED_KINDS)}）"
+
+    raw_base = raw_data.get("base", "training_flow")
+    base_key = _resolve_builtin_strategy_name(raw_base if isinstance(raw_base, str) else None)
+    if not base_key:
+        warnings.append(f"无效基座 base={raw_base!r}，已回退 training_flow")
+        base_key = "training_flow"
+
+    base_arch = str(STRATEGY_CATALOG[base_key]["archetype"])
+    raw_arch = raw_data.get("archetype")
+    if raw_arch is None or str(raw_arch).strip() == "":
+        archetype = base_arch
+    else:
+        arch_tok = str(raw_arch).strip().lower()
+        if arch_tok in _VALID_STRATEGY_ARCHETYPES:
+            archetype = arch_tok
+        else:
+            warnings.append(f"无效流派底盘 archetype={raw_arch!r}，已继承基座 {base_arch}")
+            archetype = base_arch
+
+    raw_name = raw_data.get("name")
+    if isinstance(raw_name, str) and raw_name.strip():
+        display_name = " ".join(raw_name.strip().split())[:36]
+    else:
+        display_name = stem[:36]
+
+    raw_short = raw_data.get("short_label")
+    if isinstance(raw_short, str) and raw_short.strip():
+        short_label = " ".join(raw_short.strip().split())[:10]
+    else:
+        short_label = (f"自·{display_name[:6]}" if len(display_name) > 6 else f"自·{display_name}")[:10]
+
+    desc = str(raw_data.get("description") or "").strip()[:240]
+
+    # 校验并清洗 weights
+    raw_weights = raw_data.get("weights")
+    clean_weights: dict = {}
+    if raw_weights is not None:
+        if not isinstance(raw_weights, dict):
+            return None, [], "weights 必须为 JSON 对象"
+        for k, v in raw_weights.items():
+            ks = str(k)
+            if ks == "stat_base_value":
+                if not isinstance(v, dict):
+                    return None, [], "weights.stat_base_value 必须为对象（键 101..106）"
+                sub_sbv: dict[str, float] = {}
+                for sk, sv in v.items():
+                    sk_s = str(sk).strip()
+                    if sk_s not in ("101", "102", "103", "104", "105", "106"):
+                        warnings.append(f"weights.stat_base_value.{sk_s} 不是有效六维键(101..106)，已忽略")
+                        continue
+                    if not _is_finite_number(sv):
+                        return None, [], f"weights.stat_base_value.{sk_s} 必须为有限数字"
+                    fv = float(sv)
+                    if fv < 0.0 or fv > 10.0:
+                        return None, [], f"weights.stat_base_value.{sk_s}={fv} 超出安全范围 [0.0, 10.0]"
+                    sub_sbv[sk_s] = fv
+                if sub_sbv:
+                    clean_weights["stat_base_value"] = sub_sbv
+                continue
+
+            if ks == "teammate_skill_mult_by_count":
+                if not isinstance(v, dict):
+                    return None, [], "weights.teammate_skill_mult_by_count 必须为对象（键 0..4）"
+                sub_tm: dict[str, float] = {}
+                for tk_k, tv in v.items():
+                    tk_s = str(tk_k).strip()
+                    if tk_s not in ("0", "1", "2", "3", "4"):
+                        warnings.append(f"weights.teammate_skill_mult_by_count.{tk_s} 不是有效人头键(0..4)，已忽略")
+                        continue
+                    if not _is_finite_number(tv):
+                        return None, [], f"weights.teammate_skill_mult_by_count.{tk_s} 必须为有限数字"
+                    fv = float(tv)
+                    if fv < 0.0 or fv > 20.0:
+                        return None, [], f"weights.teammate_skill_mult_by_count.{tk_s}={fv} 超出安全范围 [0.0, 20.0]"
+                    sub_tm[tk_s] = fv
+                if sub_tm:
+                    clean_weights["teammate_skill_mult_by_count"] = sub_tm
+                continue
+
+            if ks in LEGACY_DEAD_STRATEGY_WEIGHT_KEYS:
+                warnings.append(f"weights.{ks} 为已废弃历史键，不会被评分引擎读取")
+                continue
+
+            if ks not in ALL_ALLOWED_STRATEGY_WEIGHT_KEYS:
+                # 注释性质键静默放行，拼写错误或未知键温和告警
+                if not (ks.startswith("_") or ks.endswith("_notes") or ks in ("note", "notes", "comment", "comments")):
+                    warnings.append(f"weights.{ks} 为未识别键，已忽略")
+                continue
+
+            lo, hi, is_int = _SCALAR_WEIGHT_BOUNDS[ks]
+            if not _is_finite_number(v):
+                return None, [], f"weights.{ks} 必须为有限数字"
+            fv = float(v)
+            if fv < lo or fv > hi:
+                return None, [], f"weights.{ks}={fv} 超出安全范围 [{lo}, {hi}]"
+            clean_weights[ks] = int(round(fv)) if is_int else fv
+
+    # 校验并清洗 risk_control
+    raw_rc = raw_data.get("risk_control")
+    clean_rc: dict = {}
+    if raw_rc is not None:
+        if not isinstance(raw_rc, dict):
+            return None, [], "risk_control 必须为 JSON 对象"
+        for k, v in raw_rc.items():
+            ks = str(k)
+            if ks in LEGACY_DEAD_STRATEGY_RISK_KEYS:
+                warnings.append(f"risk_control.{ks} 为已废弃历史键，已忽略")
+                continue
+            if ks not in ACTIVE_STRATEGY_RISK_KEYS:
+                if not (ks.startswith("_") or ks.endswith("_notes") or ks in ("note", "notes", "comment")):
+                    warnings.append(f"risk_control.{ks} 为未识别键，已忽略")
+                continue
+            if not _is_finite_number(v):
+                return None, [], f"risk_control.{ks} 必须为有限数字"
+            fv = float(v)
+            if fv < 0.0 or fv > 100.0:
+                return None, [], f"risk_control.{ks}={fv} 超出安全范围 [0, 100]"
+            clean_rc[ks] = int(round(fv))
+        if (
+            "max_acceptable_fail_rate" in clean_rc
+            and "hard_reject_fail_rate" in clean_rc
+            and clean_rc["hard_reject_fail_rate"] < clean_rc["max_acceptable_fail_rate"]
+        ):
+            return None, [], "risk_control.hard_reject_fail_rate 不能小于 max_acceptable_fail_rate"
+
+    spec = {
+        "schema_version": raw_sv,
+        "kind": raw_kind,
+        "key": f"{CUSTOM_STRATEGY_PREFIX}{stem}",
+        "stem": stem,
+        "name": display_name,
+        "short_label": short_label,
+        "base": base_key,
+        "archetype": archetype,
+        "description": desc,
+        "weights": clean_weights,
+        "risk_control": clean_rc,
+    }
+    return spec, warnings, None
+
+
+def _deep_merge_strategy_dict(base_d: dict, override_d: dict) -> dict:
+    """递归深合并策略权重/风控字典（不修改入参）。"""
+    out = copy.deepcopy(base_d)
+    for k, v in (override_d or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge_strategy_dict(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def get_custom_strategy_diagnostics() -> list[dict]:
+    """返回最近一次扫描 strategies/custom/ 时记录的畸形或拒载文件诊断列表。"""
+    return [dict(item) for item in _LAST_CUSTOM_STRATEGY_ERRORS]
+
+
+def is_valid_custom_strategy_in_dir(strategy_name: Optional[str], base_dir: Optional[str] = None) -> bool:
+    """校验指定根目录下的 `strategies/custom/<stem>.json` 是否存在且合法（供云同步等按目标根目录校验）。"""
+    raw = str(strategy_name or "").strip()
+    if not raw.lower().startswith(CUSTOM_STRATEGY_PREFIX):
+        return False
+    stem = raw[len(CUSTOM_STRATEGY_PREFIX):].strip()
+    if not _is_safe_custom_stem(stem):
+        return False
+    custom_dir = (
+        os.path.abspath(os.path.join(base_dir, "strategies", "custom"))
+        if base_dir
+        else os.path.abspath(get_effective_custom_strategy_dir())
+    )
+    cand = os.path.abspath(os.path.join(custom_dir, f"{stem}.json"))
+    if not cand.startswith(custom_dir + os.sep) or not os.path.isfile(cand):
+        return False
+    try:
+        with open(cand, "r", encoding="utf-8") as f:
+            raw_data = json.load(f)
+        spec, _warns, err_msg = _validate_custom_strategy_payload(raw_data, stem)
+        return (err_msg is None) and (spec is not None)
+    except Exception:
+        return False
+
+
+def discover_custom_strategies() -> list[dict]:
+    """
+    扫描 strategies/custom/*.json（按文件名排序），过滤 _/. 开头文件与非法路径，
+    返回合法自定义策略元数据列表，并更新畸形文件诊断缓存。
+    """
+    global _LAST_CUSTOM_STRATEGY_ERRORS
+    custom_dir = get_effective_custom_strategy_dir()
+    errors: list[dict] = []
+    entries: list[dict] = []
+
+    if not os.path.isdir(custom_dir):
+        _LAST_CUSTOM_STRATEGY_ERRORS = []
+        return []
+
+    try:
+        names = sorted(os.listdir(custom_dir))
+    except OSError as exc:
+        storage_io.log_throttled_error("coach_catalogs.discover_custom_strategies", exc, context=custom_dir)
+        _LAST_CUSTOM_STRATEGY_ERRORS = [{"file": custom_dir, "error": str(exc)}]
+        return []
+
+    for fn in names:
+        if fn.startswith(("_", ".")) or not fn.lower().endswith(".json"):
+            continue
+        stem = fn[:-5]
+        abs_path = _resolve_custom_strategy_path(stem)
+        if not abs_path or not os.path.isfile(abs_path):
+            continue
+        try:
+            with open(abs_path, "r", encoding="utf-8") as f:
+                raw_data = json.load(f)
+        except Exception as exc:
+            err_msg = f"JSON 解析失败: {exc}"
+            errors.append({"file": fn, "path": abs_path, "error": err_msg})
+            storage_io.log_throttled_error(f"custom_strategy.parse.{fn}", exc, context=abs_path)
+            continue
+
+        spec, warnings, err_msg = _validate_custom_strategy_payload(raw_data, stem)
+        if err_msg or spec is None:
+            reason = err_msg or "校验失败"
+            errors.append({"file": fn, "path": abs_path, "error": reason})
+            storage_io.log_throttled_error(
+                f"custom_strategy.validate.{fn}",
+                ValueError(reason),
+                context=abs_path,
+            )
+            continue
+
+        entries.append({
+            "key": spec["key"],
+            "stem": stem,
+            "name": spec["name"],
+            "label": f"自定义 · {spec['name']}",
+            "short_label": spec["short_label"],
+            "base": spec["base"],
+            "base_strategy": spec["base"],
+            "archetype": spec["archetype"],
+            "experimental": False,
+            "is_custom": True,
+            "description": spec["description"],
+            "path": abs_path,
+            "warnings": warnings,
+        })
+
+    # 若存在多个自定义文件使用相同展示名，追加 (stem) 消歧，保证下拉框 label->key 一一对应
+    label_counts: dict[str, int] = {}
+    for item in entries:
+        lbl = item["label"]
+        label_counts[lbl] = label_counts.get(lbl, 0) + 1
+    for item in entries:
+        if label_counts.get(item["label"], 0) > 1:
+            item["label"] = f"{item['label']} ({item['stem']})"
+
+    _LAST_CUSTOM_STRATEGY_ERRORS = errors
+    return entries
+
+
+def list_strategy_options() -> list[tuple[str, str]]:
+    """返回「内置 4 流派 + 动态发现的自定义策略」下拉选项列表 `[(key, label), ...]`。"""
+    opts: list[tuple[str, str]] = [(k, meta["label"]) for k, meta in STRATEGY_CATALOG.items()]
+    for item in discover_custom_strategies():
+        opts.append((item["key"], item["label"]))
+    return opts
+
+
+def resolve_strategy_name(raw: Optional[str]) -> Optional[str]:
+    """将中英文流派别名或自定义策略键/文件名解析为标准策略键；无法识别或不存在返回 None。"""
+    raw_str = str(raw or "").strip()
+    if not raw_str:
+        return None
+    builtin = _resolve_builtin_strategy_name(raw_str)
+    if builtin:
+        return builtin
+
+    custom_items = discover_custom_strategies()
+    by_stem = {item["stem"]: item["key"] for item in custom_items}
+    by_stem_low = {item["stem"].lower(): item["key"] for item in custom_items}
+
+    if raw_str.lower().startswith(CUSTOM_STRATEGY_PREFIX):
+        stem = raw_str[len(CUSTOM_STRATEGY_PREFIX):].strip()
+        if not _is_safe_custom_stem(stem):
+            return None
+        if stem in by_stem:
+            return by_stem[stem]
+        return by_stem_low.get(stem.lower())
+
+    if raw_str in by_stem:
+        return by_stem[raw_str]
+    if raw_str.lower() in by_stem_low:
+        return by_stem_low[raw_str.lower()]
+    for item in custom_items:
+        if raw_str == item["name"] or raw_str == item["label"]:
+            return item["key"]
+    return None
+
+
 def normalize_strategy_name(raw: Optional[str]) -> str:
-    """规范化策略名，确保一定回落至 STRATEGY_CATALOG 中的合法策略键。"""
+    """规范化策略名，确保一定回落至内置或当前存在的合法自定义策略键；失效时平滑回退 training_flow。"""
     resolved = resolve_strategy_name(raw)
-    return resolved if resolved in STRATEGY_CATALOG else "training_flow"
+    if resolved in STRATEGY_CATALOG:
+        return resolved
+    if resolved and resolved.startswith(CUSTOM_STRATEGY_PREFIX):
+        return resolved
+    return "training_flow"
 
 
 def get_strategy_meta(strategy_or_name=None) -> dict:
     """统一解析策略名或策略字典对应的流派元数据（单一真值，默认回落训练流）。"""
-    key = ""
-    if isinstance(strategy_or_name, str):
-        key = strategy_or_name.strip()
-    elif isinstance(strategy_or_name, dict):
+    if isinstance(strategy_or_name, dict):
         key = str(strategy_or_name.get("_strategy_key") or "").strip()
+        is_custom = bool(strategy_or_name.get("_is_custom")) or key.lower().startswith(CUSTOM_STRATEGY_PREFIX)
+        if is_custom:
+            base_key = _resolve_builtin_strategy_name(strategy_or_name.get("_base_strategy")) or "training_flow"
+            arch = str(strategy_or_name.get("archetype") or STRATEGY_CATALOG[base_key]["archetype"]).strip().lower()
+            if arch not in _VALID_STRATEGY_ARCHETYPES:
+                arch = STRATEGY_CATALOG[base_key]["archetype"]
+            stem = key[len(CUSTOM_STRATEGY_PREFIX):] if key.lower().startswith(CUSTOM_STRATEGY_PREFIX) else "custom"
+            name = str(strategy_or_name.get("name") or stem).strip() or stem
+            label = str(strategy_or_name.get("_custom_label") or f"自定义 · {name}")
+            short_label = str(strategy_or_name.get("_custom_short_label") or (f"自·{name[:6]}" if len(name) > 6 else f"自·{name}"))
+            return {
+                "key": key or f"{CUSTOM_STRATEGY_PREFIX}{stem}",
+                "archetype": arch,
+                "label": label,
+                "short_label": short_label,
+                "experimental": False,
+                "is_custom": True,
+                "base_strategy": base_key,
+                "warnings": list(strategy_or_name.get("_custom_warnings") or []),
+            }
         if not key:
             arch = str(strategy_or_name.get("archetype") or "").strip().lower()
             if arch in ("store", "gacha", "minigame", "training"):
@@ -737,27 +1264,116 @@ def get_strategy_meta(strategy_or_name=None) -> dict:
                 key = "minigame_flow"
             else:
                 key = "training_flow"
+        meta = dict(STRATEGY_CATALOG.get(key) or STRATEGY_CATALOG["training_flow"])
+        meta["is_custom"] = False
+        meta["base_strategy"] = meta["key"]
+        if "experimental" in strategy_or_name:
+            meta["experimental"] = bool(strategy_or_name["experimental"])
+        return meta
+
+    key = str(strategy_or_name or "").strip() if isinstance(strategy_or_name, str) else ""
+    if key.lower().startswith(CUSTOM_STRATEGY_PREFIX):
+        resolved = resolve_strategy_name(key)
+        if resolved:
+            for item in discover_custom_strategies():
+                if item["key"] == resolved:
+                    return {
+                        "key": item["key"],
+                        "archetype": item["archetype"],
+                        "label": item["label"],
+                        "short_label": item["short_label"],
+                        "experimental": False,
+                        "is_custom": True,
+                        "base_strategy": item["base"],
+                        "warnings": list(item.get("warnings") or []),
+                    }
+        meta_fb = dict(STRATEGY_CATALOG["training_flow"])
+        meta_fb["is_custom"] = False
+        meta_fb["base_strategy"] = "training_flow"
+        return meta_fb
+
     meta = dict(STRATEGY_CATALOG.get(key) or STRATEGY_CATALOG["training_flow"])
-    if isinstance(strategy_or_name, dict) and "experimental" in strategy_or_name:
-        meta["experimental"] = bool(strategy_or_name["experimental"])
+    meta["is_custom"] = False
+    meta["base_strategy"] = meta["key"]
     return meta
 
 
 def is_experimental_strategy(strategy_or_name=None) -> bool:
-    """判断给定流派（策略名或策略 dict）是否为尚未经过实机充分测试的实验流派。"""
-    return bool(get_strategy_meta(strategy_or_name).get("experimental", False))
+    """判断给定流派（策略名或策略 dict）是否为尚未经过实机充分测试的实验流派（自定义策略恒返回 False）。"""
+    meta = get_strategy_meta(strategy_or_name)
+    if meta.get("is_custom"):
+        return False
+    return bool(meta.get("experimental", False))
 
 
-def load_strategy(name="training_flow"):
-    path = os.path.join(STRATEGY_DIR, f"{name}.json")
+def _load_builtin_strategy(name: str = "training_flow") -> dict:
+    strat_dir = get_effective_strategy_dir()
+    key = str(name or "training_flow").strip() or "training_flow"
+    path = os.path.join(strat_dir, f"{key}.json")
     with open(path, "r", encoding="utf-8") as f:
         data = json.load(f)
     if isinstance(data, dict):
-        data["_strategy_key"] = str(name or "training_flow").strip() or "training_flow"
+        data["_strategy_key"] = key
+        data["_is_custom"] = False
         meta = get_strategy_meta(data)
         data.setdefault("archetype", meta["archetype"])
         data.setdefault("experimental", meta["experimental"])
     return data
+
+
+def load_strategy(name="training_flow"):
+    """加载内置流派或 `custom:<stem>` 自定义策略（深合并官方基座；自定义异常时限流记录并安全回退 training_flow）。"""
+    raw_name = str(name or "training_flow").strip() or "training_flow"
+    if raw_name.lower().startswith(CUSTOM_STRATEGY_PREFIX):
+        stem = raw_name[len(CUSTOM_STRATEGY_PREFIX):].strip()
+        abs_path = _resolve_custom_strategy_path(stem)
+        if not abs_path or not os.path.isfile(abs_path):
+            storage_io.log_throttled_error(
+                f"custom_strategy.missing.{raw_name}",
+                FileNotFoundError(f"自定义策略不存在或路径非法: {raw_name}"),
+                context=abs_path or raw_name,
+            )
+            return _load_builtin_strategy("training_flow")
+        try:
+            with open(abs_path, "r", encoding="utf-8") as f:
+                raw_data = json.load(f)
+            spec, warnings, err_msg = _validate_custom_strategy_payload(raw_data, stem)
+            if err_msg or spec is None:
+                raise ValueError(err_msg or "自定义策略校验失败")
+            base_key = spec["base"]
+            merged = _load_builtin_strategy(base_key)
+            merged["weights"] = _deep_merge_strategy_dict(merged.get("weights") or {}, spec["weights"])
+            merged["risk_control"] = _deep_merge_strategy_dict(merged.get("risk_control") or {}, spec["risk_control"])
+            if (
+                merged["risk_control"].get("hard_reject_fail_rate", 35)
+                < merged["risk_control"].get("max_acceptable_fail_rate", 15)
+            ):
+                merged["risk_control"]["hard_reject_fail_rate"] = merged["risk_control"]["max_acceptable_fail_rate"]
+                warnings = list(warnings) + ["risk_control.hard_reject_fail_rate 低于 max_acceptable_fail_rate，已自动对齐"]
+            merged["schema_version"] = spec["schema_version"]
+            merged["kind"] = spec["kind"]
+            merged["name"] = spec["name"]
+            merged["archetype"] = spec["archetype"]
+            merged["experimental"] = False
+            if spec["description"]:
+                merged["description"] = spec["description"]
+            merged["_strategy_key"] = spec["key"]
+            merged["_is_custom"] = True
+            merged["_base_strategy"] = base_key
+            merged["_custom_short_label"] = spec["short_label"]
+            merged["_custom_label"] = f"自定义 · {spec['name']}"
+            merged["_custom_warnings"] = list(warnings)
+            merged["_custom_path"] = abs_path
+            return merged
+        except Exception as exc:
+            storage_io.log_throttled_error(
+                f"custom_strategy.load.{stem}",
+                exc,
+                context=abs_path,
+            )
+            return _load_builtin_strategy("training_flow")
+
+    return _load_builtin_strategy(raw_name)
 
 
 def load_event_db():
@@ -1200,21 +1816,23 @@ def print_hud_config_summary(cfg: Optional[dict] = None, header_note: str = ""):
 
 
 def apply_hud_strategy_cli_action(raw_args: Optional[list[str]] = None) -> int:
-    """处理 CLI 育成流派切换（训练 / 商店 / 扭蛋 / 小游戏），写入 hud_config.json 热生效。"""
+    """处理 CLI 育成流派切换（训练 / 商店 / 扭蛋 / 小游戏 / 自定义策略），写入 hud_config.json 热生效。"""
     cfg = load_hud_config()
     cur_key = normalize_strategy_name(cfg.get("strategy_name"))
     cur_meta = get_strategy_meta(cur_key)
     args = [str(a).strip() for a in (raw_args or []) if str(a).strip()]
-    order = list(STRATEGY_CATALOG.keys())
+    all_options = list_strategy_options()
+    order = [k for k, _ in all_options]
 
     if not args or args[0].lower() in ("show", "status", "ls", "list"):
-        icon = "🧪" if cur_meta.get("experimental") else "🏀"
+        icon = "🧩" if cur_meta.get("is_custom") else ("🧪" if cur_meta.get("experimental") else "🏀")
         print(f"🎯 当前育成流派：{icon} {cur_meta['label']} ({cur_key})")
         print("   可选流派：")
-        for key, meta in STRATEGY_CATALOG.items():
+        for key, lbl in all_options:
+            meta = get_strategy_meta(key)
             mark = "👉" if key == cur_key else "  "
-            print(f"   {mark} {meta['short_label']:<4} ({key:<13}) — {meta['label']}")
-        print("💡 用法: hud flow 扭蛋 | hud flow 训练 | hud flow 商店 | hud flow 小游戏 | hud flow next")
+            print(f"   {mark} {meta['short_label']:<6} ({key:<16}) — {lbl}")
+        print("💡 用法: hud flow 扭蛋 | hud flow 训练 | hud flow custom:<文件名> | hud flow next")
         return 0
 
     tok0 = args[0].lower()
@@ -1225,13 +1843,13 @@ def apply_hud_strategy_cli_action(raw_args: Optional[list[str]] = None) -> int:
         next_key = resolve_strategy_name(args[0])
         if not next_key:
             print(f"❌ 无法识别的育成流派: {args[0]}")
-            print("   可用流派: 训练(training_flow) / 商店(store_flow) / 扭蛋(gacha_flow) / 小游戏(minigame_flow)")
+            print("   可用流派: 训练(training_flow) / 商店(store_flow) / 扭蛋(gacha_flow) / 小游戏(minigame_flow) / custom:<自定义策略名>")
             return 1
 
     cfg["strategy_name"] = next_key
     save_hud_config(cfg)
     meta = get_strategy_meta(next_key)
-    icon = "🧪" if meta.get("experimental") else "🏀"
+    icon = "🧩" if meta.get("is_custom") else ("🧪" if meta.get("experimental") else "🏀")
     print(f"{icon} 育成流派已切为【{meta['label']}】({next_key})（后台 HUD 与作战室自动热生效，无需重启）。")
     if meta.get("experimental"):
         print("⚠️ 提示：该流派当前为实验性策略，如实机中发现估值或提示异常，欢迎记录回合与日志反馈一起打磨！")
@@ -1313,7 +1931,7 @@ def run_hud_config_interactive_menu(input_fn: Optional[Callable[[str], str]] = N
         return 0
 
     reader = input_fn or input
-    strategy_cycle_order = list(STRATEGY_CATALOG.keys())
+    strategy_cycle_order = [k for k, _ in list_strategy_options()]
     focus_cycle_order = list(STAT_NAMES.keys())
     spec_keys = [spec[0] for spec in HUD_RECOMMENDATION_SPECS]
     spec_labels = {spec[0]: spec[1] for spec in HUD_RECOMMENDATION_SPECS}
@@ -1322,7 +1940,7 @@ def run_hud_config_interactive_menu(input_fn: Optional[Callable[[str], str]] = N
     def _render(cur_cfg: dict, note: str = "") -> None:
         strat_key = normalize_strategy_name(cur_cfg.get("strategy_name"))
         strat_meta = get_strategy_meta(strat_key)
-        strat_icon = "🧪" if strat_meta.get("experimental") else "🏀"
+        strat_icon = "🧩" if strat_meta.get("is_custom") else ("🧪" if strat_meta.get("experimental") else "🏀")
         strat_now = f"{strat_icon} {strat_meta['label']}"
         is_diegetic = bool(cur_cfg.get("diegetic_mode", True))
         style_now = "🏷️ 贴身角标" if is_diegetic else "🃏 紧凑卡片"

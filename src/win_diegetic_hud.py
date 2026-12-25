@@ -40,6 +40,7 @@ from hud_badges import (
     HUD_TEXT_INK,
     compute_badge_position,
     compute_game_content_box,
+    layout_badge_row_positions,
     resolve_badge_markups,
     resolve_q_avatar_path,
     strip_markup_to_clean_text,
@@ -2084,24 +2085,29 @@ class Win32LayeredBadgeWindow:
         *,
         dpi_scale: float = 1.0,
         left_of_box: Optional[tuple[int, int, int, int]] = None,
+        override_box: Optional[tuple[int, int, int, int]] = None,
+        pre_img=None,
     ) -> Optional[tuple[int, int, int, int]]:
         if self._closing or not PIL_AVAILABLE or not content_rect:
             return None
         _gx, _gy, _gw, gh = content_rect
-        img = render_badge_rgba(spec, dpi_scale=dpi_scale, gh=gh)
+        img = pre_img if pre_img is not None else render_badge_rgba(spec, dpi_scale=dpi_scale, gh=gh)
         pw, ph = img.size
-        tx, ty, pw, ph = compute_badge_position(
-            content_rect,
-            pw=pw,
-            ph=ph,
-            rx=float(spec.get("rx", 0.5)),
-            ry=float(spec.get("ry", 0.5)),
-            anchor=str(spec.get("anchor", "right")),
-            dx_px=int(spec.get("dx", 0)),
-            dy_px=int(spec.get("dy", 0)),
-            left_of_box=left_of_box,
-            min_top_y=0,
-        )
+        if override_box is not None:
+            tx, ty, pw, ph = override_box
+        else:
+            tx, ty, pw, ph = compute_badge_position(
+                content_rect,
+                pw=pw,
+                ph=ph,
+                rx=float(spec.get("rx", 0.5)),
+                ry=float(spec.get("ry", 0.5)),
+                anchor=str(spec.get("anchor", "right")),
+                dx_px=int(spec.get("dx", 0)),
+                dy_px=int(spec.get("dy", 0)),
+                left_of_box=left_of_box,
+                min_top_y=0,
+            )
         sig = (
             spec.get("left"),
             spec.get("right"),
@@ -2182,16 +2188,51 @@ class Win32BadgePool:
             self.hide_all()
             return []
         content_rect = compute_game_content_box(game_rect) or game_rect
+        gh = content_rect[3]
+        active_specs = list(specs[: len(self.windows)])
+
+        # 同 row_group 的贴纸先批量测宽，再经 layout_badge_row_positions 水平居中零重叠排布
+        row_groups: dict[str, list[int]] = {}
+        for idx, sp in enumerate(active_specs):
+            rg = sp.get("row_group")
+            if rg:
+                row_groups.setdefault(str(rg), []).append(idx)
+
+        pre_imgs: dict[int, object] = {}
+        override_boxes: dict[int, tuple[int, int, int, int]] = {}
+        if row_groups:
+            scale_gap = max(0.80, min(1.30, max(360, int(gh or 1080)) / 1080.0)) * max(0.75, float(dpi_scale or 1.0))
+            default_gap = max(6, int(round(10 * scale_gap)))
+            for grp_indices in row_groups.values():
+                sizes: list[tuple[int, int]] = []
+                for i in grp_indices:
+                    img = render_badge_rgba(active_specs[i], dpi_scale=dpi_scale, gh=gh)
+                    pre_imgs[i] = img
+                    sizes.append(img.size)
+                first_sp = active_specs[grp_indices[0]]
+                row_boxes = layout_badge_row_positions(
+                    content_rect,
+                    sizes,
+                    rx=float(first_sp.get("rx", 0.5)),
+                    ry=float(first_sp.get("ry", 0.918)),
+                    gap_px=int(first_sp.get("row_gap", default_gap) or default_gap),
+                    min_top_y=0,
+                )
+                for i, box in zip(grp_indices, row_boxes):
+                    override_boxes[i] = box
+
         boxes: list[tuple[int, int, int, int]] = []
         prev_box: Optional[tuple[int, int, int, int]] = None
         for idx, win in enumerate(self.windows):
-            if idx < len(specs):
-                sp = specs[idx]
+            if idx < len(active_specs):
+                sp = active_specs[idx]
                 box = win.show_spec(
                     sp,
                     content_rect,
                     dpi_scale=dpi_scale,
                     left_of_box=(prev_box if sp.get("left_of_prev") else None),
+                    override_box=override_boxes.get(idx),
+                    pre_img=pre_imgs.get(idx),
                 )
                 prev_box = box
                 if box:

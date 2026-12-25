@@ -2211,6 +2211,12 @@ class _CustomDropdown(_PillButton):
         except Exception:
             pass
 
+    def set_values(self, values: list[str]) -> None:
+        """动态更新下拉可选项并关闭可能打开的旧菜单浮层。"""
+        self._close_popup()
+        self._values = list(values)
+        self._sync_var_text()
+
     def _close_popup(self, _event=None) -> None:
         pop = self._popup
         self._popup = None
@@ -2516,8 +2522,9 @@ class LQSNCoachDesktopApp:
             auto_migrate=not self._preview_mode,
             create_if_missing=not self._preview_mode,
         )
-        valid_strat_keys = {k for k, _ in STRATEGY_OPTIONS}
-        saved_strat = str(self.hud_cfg.get("strategy_name") or "training_flow").strip()
+        self._strategy_options: list[tuple[str, str]] = lc.list_strategy_options()
+        valid_strat_keys = {k for k, _ in self._strategy_options}
+        saved_strat = lc.normalize_strategy_name(self.hud_cfg.get("strategy_name"))
         self.strategy_name = saved_strat if saved_strat in valid_strat_keys else "training_flow"
         self.strategy = lc.load_strategy(self.strategy_name)
 
@@ -2552,8 +2559,8 @@ class LQSNCoachDesktopApp:
         )
         self.var_hud_hint = tk.StringVar(value="")
         init_strat_lbl = next(
-            (lbl for k, lbl in STRATEGY_OPTIONS if k == self.strategy_name),
-            STRATEGY_OPTIONS[0][1],
+            (lbl for k, lbl in self._strategy_options if k == self.strategy_name),
+            self._strategy_options[0][1],
         )
         self.var_strategy = tk.StringVar(value=init_strat_lbl)
         cur_fc = self.hud_cfg.get("focus") or {}
@@ -2610,6 +2617,7 @@ class LQSNCoachDesktopApp:
                 format_weekday_tips_fn=lc.format_weekday_hud_tips,
                 format_weekday_shop_tip_fn=lc.format_weekday_shop_tip,
                 extract_weekday_shop_badge_fn=lc.extract_weekday_shop_badge,
+                extract_weekday_shop_items_fn=lc.extract_weekday_shop_items,
                 check_synergy_fn=equipment_advisor.check_lineup_and_equip_synergy,
                 get_char_role_tags_fn=get_char_role_tags,
                 store_item_catalog=lc.STORE_ITEM_CATALOG,
@@ -5217,7 +5225,7 @@ class LQSNCoachDesktopApp:
         cb_strat = _CustomDropdown(
             row_strat,
             variable=self.var_strategy,
-            values=[lbl for _, lbl in STRATEGY_OPTIONS],
+            values=[lbl for _, lbl in self._strategy_options],
             on_select=self._on_strategy_changed,
             font=self._font(9),
             outer_bg=T["surface"],
@@ -5228,6 +5236,77 @@ class LQSNCoachDesktopApp:
         cb_strat.pack(side="left", fill="x", expand=True)
         self._guard_combobox_wheel(cb_strat)
         self.cb_strategy = cb_strat
+
+        # 自定义策略极简操作按钮：打开自定义目录 / 刷新列表
+        btn_custom_dir = _PillButton(
+            row_strat,
+            text="目录",
+            command=self._on_open_custom_strategy_dir,
+            font=self._font(8),
+            outer_bg=T["surface"],
+            bg=T["input_bg"],
+            hover_bg=T["input_hover"],
+            fg=T["text_secondary"],
+            border=T["border_soft"],
+            disabled_bg=T["disabled_bg"],
+            disabled_fg=T["disabled_fg"],
+            radius=self._s(7),
+            padx=self._s(8),
+            pady=self._s(4),
+            height=self._s(32),
+        )
+        btn_custom_dir.pack(side="left", padx=(self._s(6), 0))
+        self._bind_theme_pill(
+            btn_custom_dir,
+            outer_bg="surface",
+            bg="input_bg",
+            hover_bg="input_hover",
+            fg="text_secondary",
+            border="border_soft",
+        )
+        self.btn_custom_strategy_dir = btn_custom_dir
+
+        btn_custom_refresh = _PillButton(
+            row_strat,
+            text="↻",
+            command=self._on_refresh_strategies,
+            font=self._font(9, bold=True),
+            outer_bg=T["surface"],
+            bg=T["input_bg"],
+            hover_bg=T["input_hover"],
+            fg=T["text_secondary"],
+            border=T["border_soft"],
+            disabled_bg=T["disabled_bg"],
+            disabled_fg=T["disabled_fg"],
+            radius=self._s(7),
+            padx=self._s(8),
+            pady=self._s(4),
+            height=self._s(32),
+        )
+        btn_custom_refresh.pack(side="left", padx=(self._s(4), 0))
+        self._bind_theme_pill(
+            btn_custom_refresh,
+            outer_bg="surface",
+            bg="input_bg",
+            hover_bg="input_hover",
+            fg="text_secondary",
+            border="border_soft",
+        )
+        self.btn_custom_strategy_refresh = btn_custom_refresh
+
+        # 自定义策略轻量校验提示行（仅当前选中自定义策略有温和告警或目录存在畸形 JSON 时显示）
+        self._lbl_custom_strat_note = tk.Label(
+            c2,
+            text="",
+            bg=T["surface"],
+            fg=T["gold_fg"],
+            font=self._font(8),
+            justify="left",
+            anchor="w",
+            wraplength=self._s(360),
+        )
+        self._wrap_labels.append((self._lbl_custom_strat_note, self._s(96)))
+        self._bind_theme_fg(self._lbl_custom_strat_note, "surface", "gold_fg")
 
         # 非训练流实验性提示条（选中商店流 / 扭蛋流 / 小游戏流时原地展开真圆角暖金卡）
         self._strategy_warn_frame = tk.Frame(c2, bg=T["surface"])
@@ -6302,9 +6381,15 @@ class LQSNCoachDesktopApp:
             ctx = {}
         fc = self.hud_cfg.get("focus") or {}
         st = self.mirror.state if self.mirror else None
+        strat_obj = getattr(self, "strategy", None)
+        strat_meta = lc.get_strategy_meta(strat_obj if isinstance(strat_obj, dict) else self.strategy_name)
+        is_custom_strat = bool(strat_meta.get("is_custom", False))
+        base_strat = str(strat_meta.get("base_strategy") or self.strategy_name)
         extra_snap = {
             "last_train_cmds_count": len(self.mirror.last_train_cmds) if self.mirror else 0,
             "strategy": self.strategy_name,
+            "is_custom_strategy": is_custom_strat,
+            "base_strategy": base_strat,
         }
         game_rect = self._resolve_feedback_game_rect()
         last_active_mode = str(
@@ -6315,6 +6400,8 @@ class LQSNCoachDesktopApp:
         ctx.update({
             "last_active_view_mode": last_active_mode,
             "strategy": self.strategy_name,
+            "is_custom_strategy": is_custom_strat,
+            "base_strategy": base_strat,
             "focus_stat": fc.get("stat"),
             "focus_bonus": fc.get("bonus"),
             "log_path": (self.mirror.log_path if self.mirror else ""),
@@ -6335,7 +6422,7 @@ class LQSNCoachDesktopApp:
         except Exception as e:
             messagebox.showerror("打开反馈窗口失败", str(e), parent=self.root)
 
-    UPDATE_POLL_INTERVAL_MS = 20 * 60 * 1000  # 每 20 分钟静默复查 1.5 KB manifest（零偷跑流量、零弹窗）
+    UPDATE_POLL_INTERVAL_MS = 60 * 60 * 1000  # 每 60 分钟静默复查 1.5 KB manifest（零偷跑流量、零弹窗）
 
     def _cancel_update_poll_job(self) -> None:
         job = getattr(self, "_update_poll_job", None)
@@ -6608,8 +6695,10 @@ class LQSNCoachDesktopApp:
             )
             self.var_scan_status.set("正在检查新版本...")
 
+        prev_res = self._latest_update_res if silent else None
+
         def _worker() -> None:
-            res = updater.check_for_updates(meta=self._app_meta)
+            res = updater.check_for_updates(meta=self._app_meta, previous_result=prev_res)
             try:
                 self.root.after(0, lambda r=res, s=silent: self._on_check_updates_done(r, s))
             except Exception:
@@ -6856,12 +6945,20 @@ class LQSNCoachDesktopApp:
 
     def _on_strategy_changed(self, _event=None) -> None:
         sel = self.var_strategy.get()
-        for key, lbl in STRATEGY_OPTIONS:
+        for key, lbl in self._strategy_options:
             if lbl == sel:
                 self.strategy_name = key
                 break
         try:
             self.strategy = lc.load_strategy(self.strategy_name)
+            actual_key = str((self.strategy or {}).get("_strategy_key") or self.strategy_name)
+            if actual_key != self.strategy_name:
+                self.strategy_name = actual_key
+                fb_lbl = next(
+                    (lbl for k, lbl in self._strategy_options if k == self.strategy_name),
+                    self._strategy_options[0][1],
+                )
+                self.var_strategy.set(fb_lbl)
             self.hud.strategy = self.strategy
             if self._dashboard_engine is not None:
                 self._dashboard_engine.strategy_name = self.strategy_name
@@ -6877,30 +6974,118 @@ class LQSNCoachDesktopApp:
         self._flash_strategy_saved("✓ 流派已切换")
         self._render_current_state(force=True)
 
+    def _on_open_custom_strategy_dir(self) -> None:
+        """首次点击自动创建 strategies/custom/ 并在系统文件管理器中打开。"""
+        custom_dir = lc.get_effective_custom_strategy_dir()
+        try:
+            os.makedirs(custom_dir, exist_ok=True)
+            if pc.IS_WINDOWS:
+                os.startfile(os.path.normpath(custom_dir))  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                import subprocess
+
+                subprocess.Popen(["open", custom_dir])
+            else:
+                import subprocess
+
+                subprocess.Popen(["xdg-open", custom_dir])
+        except Exception as e:
+            if messagebox is not None:
+                messagebox.showerror("打开自定义策略目录失败", f"{custom_dir}\n\n{e}", parent=self.root)
+
+    def _on_refresh_strategies(self) -> None:
+        """重新扫描 strategies/custom/*.json，动态更新下拉列表并平滑处理已删除条目。"""
+        prev_key = self.strategy_name
+        self._strategy_options = lc.list_strategy_options()
+        valid_keys = {k for k, _ in self._strategy_options}
+        cb = getattr(self, "cb_strategy", None)
+        if cb is not None and hasattr(cb, "set_values"):
+            cb.set_values([lbl for _, lbl in self._strategy_options])
+
+        fell_back = False
+        if prev_key not in valid_keys:
+            self.strategy_name = "training_flow"
+            fell_back = True
+
+        target_lbl = next(
+            (lbl for k, lbl in self._strategy_options if k == self.strategy_name),
+            self._strategy_options[0][1],
+        )
+        self.var_strategy.set(target_lbl)
+
+        try:
+            self.strategy = lc.load_strategy(self.strategy_name)
+            self.hud.strategy = self.strategy
+            if self._dashboard_engine is not None:
+                self._dashboard_engine.strategy_name = self.strategy_name
+            if self._dashboard_monitor is not None:
+                self._dashboard_monitor.strategy = self.strategy
+            if fell_back or self.hud_cfg.get("strategy_name") != self.strategy_name:
+                self.hud_cfg["strategy_name"] = self.strategy_name
+                self._save_hud_cfg()
+        except Exception as exc:
+            storage_io.log_throttled_error("win_launcher.refresh_strategies", exc)
+
+        self._refresh_strategy_warning()
+        custom_cnt = sum(1 for k, _ in self._strategy_options if k.startswith(lc.CUSTOM_STRATEGY_PREFIX))
+        err_cnt = len(lc.get_custom_strategy_diagnostics())
+        if fell_back:
+            self._flash_strategy_saved("↩ 已回退训练流")
+        elif err_cnt > 0:
+            self._flash_strategy_saved(f"✓ 自定义 {custom_cnt} 份 · {err_cnt} 份跳过")
+        elif custom_cnt > 0:
+            self._flash_strategy_saved(f"✓ 已刷新 ({custom_cnt} 份自定义)")
+        else:
+            self._flash_strategy_saved("✓ 已刷新")
+        self._render_current_state(force=True)
+
     def _refresh_strategy_warning(self) -> None:
-        """非训练流时在流派行下方展示柔和暖黄实验提醒与反馈入口；切回训练流时自动收起。"""
+        """非训练流时在流派行下方展示柔和暖黄实验提醒与反馈入口；自定义策略不弹实验卡，仅按需轻显 1 行校验提示。"""
         frame = getattr(self, "_strategy_warn_frame", None)
         lbl = getattr(self, "_lbl_strategy_warn", None)
-        if frame is None or lbl is None:
-            return
-        meta = lc.get_strategy_meta(self.strategy_name)
-        if meta.get("experimental"):
-            short_lbl = meta.get("short_label", "该流派")
-            lbl.configure(
-                text=(
-                    f"▲ 实验版流派提醒：「{short_lbl}」仍处于持续校准阶段，数值与节奏可能不如「训练流」稳定，"
-                    f"欢迎抢先试用体验！如果你主玩该流派或发现估价偏差，"
-                    f"随时通过反馈入口 / GitHub Issue 分享思路或对局日志，一起把算法打磨得更准！"
+        custom_note = getattr(self, "_lbl_custom_strat_note", None)
+        meta = lc.get_strategy_meta(self.strategy if isinstance(self.strategy, dict) else self.strategy_name)
+        is_custom = bool(meta.get("is_custom", False))
+
+        if frame is not None and lbl is not None:
+            if meta.get("experimental") and not is_custom:
+                short_lbl = meta.get("short_label", "该流派")
+                lbl.configure(
+                    text=(
+                        f"▲ 实验版流派提醒：「{short_lbl}」仍处于持续校准阶段，数值与节奏可能不如「训练流」稳定，"
+                        f"欢迎抢先试用体验！如果你主玩该流派或发现估价偏差，"
+                        f"随时通过反馈入口 / GitHub Issue 分享思路或对局日志，一起把算法打磨得更准！"
+                    )
                 )
-            )
-            if not frame.winfo_manager():
-                frame.pack(fill="x", pady=(self._s(9), 0))
-        else:
-            if frame.winfo_manager():
-                frame.pack_forget()
+                if not frame.winfo_manager():
+                    frame.pack(fill="x", pady=(self._s(9), 0))
+            else:
+                if frame.winfo_manager():
+                    frame.pack_forget()
+
+        if custom_note is not None:
+            warns = list(meta.get("warnings") or []) if is_custom else []
+            diags = lc.get_custom_strategy_diagnostics()
+            note_parts: list[str] = []
+            if warns:
+                note_parts.append(f"提示：{warns[0]}" + (f"（等 {len(warns)} 项）" if len(warns) > 1 else ""))
+            if diags:
+                bad_files = "、".join(str(d.get("file") or "") for d in diags[:2] if d.get("file"))
+                more = f" 等 {len(diags)} 份" if len(diags) > 2 else ""
+                note_parts.append(f"已跳过格式异常文件：{bad_files}{more}")
+            if note_parts:
+                custom_note.configure(text=" · ".join(note_parts))
+                if not custom_note.winfo_manager():
+                    custom_note.pack(fill="x", pady=(self._s(6), 0))
+            else:
+                if custom_note.winfo_manager():
+                    custom_note.pack_forget()
 
     def _on_reset_to_training_flow(self) -> None:
-        train_lbl = next((lbl for k, lbl in STRATEGY_OPTIONS if k == "training_flow"), STRATEGY_OPTIONS[0][1])
+        train_lbl = next(
+            (lbl for k, lbl in self._strategy_options if k == "training_flow"),
+            self._strategy_options[0][1],
+        )
         self.var_strategy.set(train_lbl)
         self._on_strategy_changed()
 

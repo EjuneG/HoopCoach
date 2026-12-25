@@ -297,6 +297,7 @@ class HUDControllerBase:
         format_weekday_tips_fn: Optional[Callable] = None,
         format_weekday_shop_tip_fn: Optional[Callable] = None,
         extract_weekday_shop_badge_fn: Optional[Callable] = None,
+        extract_weekday_shop_items_fn: Optional[Callable] = None,
         check_synergy_fn: Optional[Callable] = None,
         get_char_role_tags_fn: Optional[Callable] = None,
         store_item_catalog: Optional[dict] = None,
@@ -315,6 +316,7 @@ class HUDControllerBase:
         self._format_weekday_tips_fn = format_weekday_tips_fn
         self._format_weekday_shop_tip_fn = format_weekday_shop_tip_fn
         self._extract_weekday_shop_badge_fn = extract_weekday_shop_badge_fn
+        self._extract_weekday_shop_items_fn = extract_weekday_shop_items_fn
         self._check_synergy_fn = check_synergy_fn
         self._get_char_role_tags_fn = get_char_role_tags_fn
         self._store_item_catalog = store_item_catalog
@@ -628,6 +630,7 @@ class HUDControllerBase:
             check_lineup_and_equip_synergy_fn=self._resolve_cb(
                 self._check_synergy_fn, "check_lineup_and_equip_synergy_fn"
             ),
+            strategy=getattr(self, "strategy", None),
         )
 
     def _build_badges_for_mode(self, mode: str, state: dict) -> tuple[list[dict], str]:
@@ -636,7 +639,7 @@ class HUDControllerBase:
             state,
             hud_config=self.hud_config,
             anchors=self.anchors,
-            strategy=self.strategy,
+            strategy=getattr(self, "strategy", None),
             last_turn_scored=self._last_turn_scored,
             last_wk_adv=self._last_wk_adv,
             last_story_adv=self._last_story_adv,
@@ -645,6 +648,9 @@ class HUDControllerBase:
             store_item_catalog=self._resolve_cb(self._store_item_catalog, "store_item_catalog"),
             extract_weekday_shop_badge_fn=self._resolve_cb(
                 self._extract_weekday_shop_badge_fn, "extract_weekday_shop_badge_fn"
+            ),
+            extract_weekday_shop_items_fn=self._resolve_cb(
+                self._extract_weekday_shop_items_fn, "extract_weekday_shop_items_fn"
             ),
             format_weekday_hud_tips_fn=self._resolve_cb(
                 self._format_weekday_tips_fn, "format_weekday_hud_tips_fn"
@@ -1096,13 +1102,8 @@ class HUDControllerBase:
         )
 
     def _experimental_strategy_tip_markup(self) -> str:
-        exp_lbl = hud_badges.get_experimental_strategy_label(getattr(self, "strategy", None))
-        if not exp_lbl:
-            return ""
-        return (
-            f"<span foreground='#B45309' weight='bold'>🧪 {html.escape(exp_lbl)}·实验版</span>  "
-            f"<span foreground='#64748B'>请谨慎试用 · 欢迎通过控制台反馈/Issue 共建</span>"
-        )
+        # 流派/实验版提示仅保留在桌面控制台选择流派时展示，游戏内 HUD 与训练流一视同仁保持清爽
+        return ""
 
     def render_weekend_advice(self, state: dict, wk: dict) -> None:
         self._last_state = state
@@ -1119,12 +1120,29 @@ class HUDControllerBase:
             self._update_header(f"<span weight='bold' foreground='#E03A12'>★ {day_esc}</span>")
         else:
             self._update_header(f"<span weight='bold' foreground='#7C3AED'>★ {day_esc}</span>")
-        best_c = html.escape(wk.get("best_compact") or wk.get("headline", ""))
+        raw_best_c = wk.get("best_compact") or wk.get("headline", "")
+        if not is_cont:
+            raw_best_c = hud_badges.simplify_weekend_route_for_display(
+                raw_best_c,
+                wk.get("recommended_shop_buys"),
+                catalog=self._resolve_cb(self._store_item_catalog, "store_item_catalog"),
+                state=state,
+                strip_emoji=False,
+            )
+        best_c = html.escape(raw_best_c)
         best_ev = float(wk.get("best_ev", 0.0))
         base_kg = float(wk.get("base_keep_gold_ev", 0.0) or 0.0)
         best_ev_disp = float(wk.get("net_best_ev", best_ev - base_kg))
         best_act = wk.get("best_act") or (8, 19)
         alt_raw = wk.get("alt_compact", "")
+        if alt_raw and not is_cont:
+            alt_raw = hud_badges.simplify_weekend_route_for_display(
+                alt_raw,
+                None,
+                catalog=self._resolve_cb(self._store_item_catalog, "store_item_catalog"),
+                state=state,
+                strip_emoji=False,
+            )
 
         if is_cont:
             # 连抽扭蛋专属紧凑视图：
@@ -1433,7 +1451,16 @@ class HUDControllerBase:
                 if callable(hdr_fn)
                 else f"<span weight='bold' foreground='#E03A12'>★ 第{state['round']:02d}/28训</span>"
             )
-            tip_lines = list(tips_fn(state, scored, include_shop=show_shop)) if callable(tips_fn) else []
+            tip_lines = (
+                list(
+                    hud_badges.call_with_optional_strategy(
+                        tips_fn, state, scored, strategy=getattr(self, "strategy", None), include_shop=show_shop
+                    )
+                    or []
+                )
+                if callable(tips_fn)
+                else []
+            )
         except Exception as exc:
             storage_io.log_throttled_error("hud_controller.render_turn_header", exc)
             hdr_str = f"<span weight='bold' foreground='#E03A12'>★ 第{state['round']:02d}/28训</span>"

@@ -947,10 +947,14 @@ class TestNonTrainingArchetypes(unittest.TestCase):
         tip_wk = ev.format_weekday_shop_tip(st_wk_shop, sc_wk[0]["score"], st_strat, sc_wk)
         hud_wk = "\n".join(ev.format_weekday_hud_tips(st_wk_shop, sc_wk, include_shop=True, strategy=st_strat))
         bdg_wk = ev.extract_weekday_shop_badge(st_wk_shop, sc_wk, strategy=st_strat)
+        self.assertIn("必买", tip_wk)
         for out_txt in (tip_wk, hud_wk, bdg_wk):
-            self.assertIn("必买", out_txt)
             self.assertIn("30001", out_txt)
             self.assertIn("30金", out_txt)
+        # HUD 与右上角胶囊去冗余动词（必买/商店流）
+        self.assertNotIn("必买", hud_wk)
+        self.assertNotIn("必买", bdg_wk)
+        self.assertNotIn("商店流", bdg_wk)
 
         # R09 刷店前(exp_r=9) 门槛放宽至 2.0，R10(exp_r=10) 仍需 >= 6.0
         st_r09 = _make_state(

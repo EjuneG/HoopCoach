@@ -67,11 +67,13 @@
     "data/live_scan_hud_state.json",
     "data/equip_pool.json",
     "data/roster_pool.json",
+    "data/card_swap_state.json",
     "data/account_snapshot.json",
     "data/daily_queue.json",
     "data/daily_status.json",
     "data/learned_skills_staging.json",
     "dashboard/data",
+    "strategies/custom",
     "worker/.wrangler"
   ],
   "public_static_files": [
@@ -79,10 +81,12 @@
     "strategies/store_flow.json",
     "strategies/gacha_flow.json",
     "strategies/minigame_flow.json",
+    "strategies/custom_template.example.json",
     "data/equipment_guide_db.json",
     "data/event_choices.json",
     "data/skill_catalog.json",
     "data/verified_mechanics.json",
+    "docs/custom_strategy_guide.md",
     "docs/verified_mechanics.md",
     "docs/holy_mountain_guide.md",
     "packaging/lqsncoach.spec",
@@ -119,6 +123,7 @@
     "tests/test_blizzard_parser_sm.py",
     "tests/test_bootstrap_rollback.py",
     "tests/test_cloud_sync.py",
+    "tests/test_custom_strategies.py",
     "tests/test_daily_tracker.py",
     "tests/test_dashboard_api.py",
     "tests/test_dashboard_compat.py",
@@ -175,10 +180,12 @@
     "data/live_scan_hud_state.json",
     "data/equip_pool.json",
     "data/roster_pool.json",
+    "data/card_swap_state.json",
     "data/account_snapshot.json",
     "data/daily_queue.json",
     "data/daily_status.json",
-    "dashboard/data"
+    "dashboard/data",
+    "strategies/custom"
   ],
   "frozen_hidden_imports": [
     "PIL",

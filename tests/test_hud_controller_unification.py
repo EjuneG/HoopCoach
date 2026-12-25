@@ -1186,13 +1186,15 @@ class TestHudControllerUnification(unittest.TestCase):
 
         trough = hb.build_weekday_trough_line(state, [], include_shop=True)
         clean = hb.strip_markup_to_clean_text(trough)
-        self.assertIn("0金免费", clean)
+        self.assertIn("0金", clean)
+        self.assertIn("老板的赠礼", clean)
         self.assertIn("哨70", clean)
 
         state["fired_70"] = True
         trough_after = hb.build_weekday_trough_line(state, [], include_shop=True)
         clean_after = hb.strip_markup_to_clean_text(trough_after)
-        self.assertIn("0金免费", clean_after)
+        self.assertIn("0金", clean_after)
+        self.assertIn("老板的赠礼", clean_after)
         self.assertNotIn("哨70", clean_after)
         self.assertNotIn("ID70", clean_after)
 

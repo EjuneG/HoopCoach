@@ -731,25 +731,27 @@ class TestIssue24To26GachaWakaNogamiAndShiragami(unittest.TestCase):
         bdg_s = ev.extract_weekday_shop_badge(st, scored, strategy=self.store_strat)
         self.assertIn("白神0金强力商品", tip_s)
         self.assertIn("白神超强力商品#30008", tip_s)
-        self.assertIn("白神0金强力商品", hud_s)
+        self.assertIn("白神强力商品", hud_s)
         self.assertIn("白神超强力商品#30008", hud_s)
-        self.assertIn("0金领白神特供", bdg_s)
+        self.assertIn("0金 白神强力商品", bdg_s)
         self.assertIn("白神超强力商品#30008", bdg_s)
 
-        # 3) 周末商店弹窗推荐同源：周六 recommended_shop_buys 同时包含 0★免费与 2★ 30金商品
+        # 3) 周末商店弹窗推荐同源：周六 recommended_shop_buys 同时包含 0★免费与 2★ 30金商品，底部清单逐件列出
         st_sat = dict(st, round_type=2, weekend_day=1, exp_round=13, round=9, gold=160)
         wk_sat = ev.evaluate_weekend_and_shop(st_sat, self.store_strat)
         rec_ids = {b["id"] for b in (wk_sat.get("recommended_shop_buys") or [])}
         self.assertIn(30001, rec_ids)
         self.assertIn(30008, rec_ids)
-        _, store_trough = hud_badges.build_badges_for_mode(
+        store_specs, store_trough = hud_badges.build_badges_for_mode(
             "store",
             st_sat,
             last_wk_adv=wk_sat,
             hud_config={"recommendations": {"shop": True}},
         )
-        self.assertIn("白神强力商品", store_trough)
-        self.assertIn("白神超强力商品", store_trough)
+        self.assertEqual(store_trough, "商店｜待买 2 件")
+        flat_st = " ".join(f"{sp.get('left')} {sp.get('right')}" for sp in store_specs)
+        self.assertIn("白神强力商品", flat_st)
+        self.assertIn("白神超强力商品", flat_st)
 
     def test_stale_chain_low_gold_never_raises_name_error(self) -> None:
         """实机回归(2026-12-11 W6周日剩103金/3金)：连抽过期池金币买不起彩蛋/任何蛋时严禁 NameError。"""

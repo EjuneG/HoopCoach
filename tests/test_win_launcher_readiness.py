@@ -1108,6 +1108,32 @@ class TestWinLauncherReadiness(unittest.TestCase):
 
                 app._on_check_updates_done(res_high, silent=True)
                 self.assertEqual(app._update_banner_frame.winfo_manager(), "")
+
+                # 5) 定时静默轮询间隔为 60 分钟；静默复查透传上次结果以复用缺图校验，手动检查强制全量重查
+                self.assertEqual(app.UPDATE_POLL_INTERVAL_MS, 60 * 60 * 1000)
+                captured_prev: list = []
+
+                def _fake_check(*, meta=None, previous_result=None, **kwargs):
+                    captured_prev.append(previous_result)
+                    return res_high
+
+                class _SyncThread:
+                    def __init__(self, target=None, daemon=None):
+                        self._target = target
+
+                    def start(self):
+                        if self._target:
+                            self._target()
+
+                with mock.patch.object(updater, "check_for_updates", side_effect=_fake_check), \
+                        mock.patch.object(win_launcher.threading, "Thread", _SyncThread), \
+                        mock.patch.object(app.root, "after", side_effect=lambda _ms, fn: fn()):
+                    app._checking_updates = False
+                    app._start_check_updates(silent=True)
+                    app._checking_updates = False
+                    app._start_check_updates(silent=False)
+                self.assertIs(captured_prev[0], res_high)
+                self.assertIsNone(captured_prev[1])
         finally:
             app._closing = True
             try:

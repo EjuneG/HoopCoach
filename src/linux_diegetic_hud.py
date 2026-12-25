@@ -69,6 +69,7 @@ from ev_engine import (
     evaluate_story_event,
     evaluate_weekend_and_shop,
     extract_weekday_shop_badge,
+    extract_weekday_shop_items,
     format_hud_turn_header,
     format_weekday_hud_tips,
     format_weekday_shop_tip,
@@ -97,10 +98,12 @@ from hud_badges import (
     hit_test_train_entry_click,
     hit_test_weekend_back_click,
     hit_test_weekend_outing_entry_click,
+    layout_badge_row_positions,
     read_active_live_scan_hud_state,
     resolve_badge_markups,
     resolve_q_avatar_path,
     split_legacy_markup,
+    truncate_badge_label,
 )
 from hud_controller_base import HUDControllerBase, HoldToDragController
 from linux_focus_tracker import LinuxGameFocusTracker
@@ -420,6 +423,45 @@ class BadgePillWindow:
     def _split_legacy_markup(cls, markup: str, style_key: str) -> tuple[str, str]:
         return split_legacy_markup(markup, style_key)
 
+    def prepare_and_measure(
+        self,
+        markup: str = "",
+        rect: tuple = None,
+        style_key: str = "best",
+        left_markup: str = "",
+        right_markup: str = "",
+        with_tail: bool = False,
+        font_scale: float = 1.0,
+    ) -> tuple[int, int]:
+        """预计算同排居中贴纸的精确窗口像素尺寸 (pw, ph)，供 row_group 排布使用。"""
+        if self._closing or not rect:
+            return (40, 24)
+        content_rect = compute_game_content_box(rect) or rect
+        gh = content_rect[3]
+        lm, rm = resolve_badge_markups(
+            left_markup=left_markup,
+            right_markup=right_markup,
+            markup=markup,
+            style_key=style_key,
+        )
+        base_pt = 14.2 if style_key == "best" else 13.0
+        scale = max(0.82, min(1.32, (gh / 1080.0) * font_scale))
+        f_pt = round(base_pt * scale, 1)
+        sig = (lm, rm, style_key, bool(with_tail), f_pt)
+        if sig != self._render_sig:
+            self._render_sig = sig
+            self._prepared_dirty = True
+            self.style_key = style_key
+            self._left_markup = lm
+            self._right_markup = rm
+            self._with_tail = bool(with_tail)
+            self._font_pt = f_pt
+            return self._measure_size()
+        return (
+            max(40, self._card_geom[0] + 8),
+            max(24, self._card_geom[1] + self._card_geom[5] + 8),
+        )
+
     def show_at(
         self,
         markup: str = "",
@@ -435,6 +477,7 @@ class BadgePillWindow:
         with_tail: bool = False,
         font_scale: float = 1.0,
         left_of_box: tuple = None,
+        override_box: Optional[tuple[int, int, int, int]] = None,
     ) -> Optional[tuple[int, int, int, int]]:
         if self._closing or not rect:
             return None
@@ -452,8 +495,11 @@ class BadgePillWindow:
         f_pt = round(base_pt * scale, 1)
 
         sig = (lm, rm, style_key, bool(with_tail), f_pt)
-        need_redraw = sig != self._render_sig
-        if need_redraw:
+        prepared_dirty = bool(getattr(self, "_prepared_dirty", False))
+        self._prepared_dirty = False
+        sig_changed = sig != self._render_sig
+        need_redraw = sig_changed or prepared_dirty
+        if sig_changed:
             self._render_sig = sig
             self.style_key = style_key
             self._left_markup = lm
@@ -465,18 +511,21 @@ class BadgePillWindow:
             pw = max(40, self._card_geom[0] + 8)
             ph = max(24, self._card_geom[1] + self._card_geom[5] + 8)
 
-        tx, ty, pw, ph = compute_badge_position(
-            content_rect,
-            pw=pw,
-            ph=ph,
-            rx=rx,
-            ry=ry,
-            anchor=anchor,
-            dx_px=dx_px,
-            dy_px=dy_px,
-            left_of_box=left_of_box,
-            min_top_y=30,
-        )
+        if override_box is not None:
+            tx, ty, pw, ph = override_box
+        else:
+            tx, ty, pw, ph = compute_badge_position(
+                content_rect,
+                pw=pw,
+                ph=ph,
+                rx=rx,
+                ry=ry,
+                anchor=anchor,
+                dx_px=dx_px,
+                dy_px=dy_px,
+                left_of_box=left_of_box,
+                min_top_y=30,
+            )
 
         was_hidden = (not self._visible) or (not self.win.get_visible())
         pos_changed = self._last_pos is None or abs(self._last_pos[0] - tx) > 1 or abs(self._last_pos[1] - ty) > 1
@@ -626,6 +675,7 @@ class FloatingHUD(HUDControllerBase):
             format_weekday_tips_fn=format_weekday_hud_tips,
             format_weekday_shop_tip_fn=format_weekday_shop_tip,
             extract_weekday_shop_badge_fn=extract_weekday_shop_badge,
+            extract_weekday_shop_items_fn=extract_weekday_shop_items,
             check_synergy_fn=check_lineup_and_equip_synergy,
             get_char_role_tags_fn=get_char_role_tags,
             store_item_catalog=STORE_ITEM_CATALOG,
@@ -962,7 +1012,7 @@ class FloatingHUD(HUDControllerBase):
             pill.hide_pill()
 
     def _apply_badge_specs(self, specs: list):
-        """将计算出的风格B角标规格投射到微窗复用池（支持 left_of_prev 自动无重叠并排）。"""
+        """将计算出的风格B角标规格投射到微窗复用池（支持 left_of_prev 与 row_group 水平居中无重叠排布）。"""
         self._active_badge_specs = list(specs or [])
         if getattr(self, "_closing", False) or not self.diegetic_mode or self._is_effectively_hidden():
             for pill in self.badge_pool:
@@ -974,10 +1024,50 @@ class FloatingHUD(HUDControllerBase):
                 pill.hide_pill()
             return
         self.last_game_rect = rect
+        content_rect = compute_game_content_box(rect) or rect
+        gh = content_rect[3]
+        active_specs = self._active_badge_specs[: len(self.badge_pool)]
+
+        row_groups: dict[str, list[int]] = {}
+        for idx, sp in enumerate(active_specs):
+            rg = sp.get("row_group")
+            if rg:
+                row_groups.setdefault(str(rg), []).append(idx)
+
+        override_boxes: dict[int, tuple[int, int, int, int]] = {}
+        if row_groups:
+            scale_gap = max(0.80, min(1.30, max(360, int(gh or 1080)) / 1080.0))
+            default_gap = max(6, int(round(10 * scale_gap)))
+            for grp_indices in row_groups.values():
+                sizes: list[tuple[int, int]] = []
+                for i in grp_indices:
+                    sp = active_specs[i]
+                    pw, ph = self.badge_pool[i].prepare_and_measure(
+                        markup=sp.get("markup", ""),
+                        rect=rect,
+                        style_key=sp.get("style", "best"),
+                        left_markup=sp.get("left", ""),
+                        right_markup=sp.get("right", ""),
+                        with_tail=bool(sp.get("tail", False)),
+                        font_scale=float(sp.get("font_scale", 1.0)),
+                    )
+                    sizes.append((pw, ph))
+                first_sp = active_specs[grp_indices[0]]
+                row_boxes = layout_badge_row_positions(
+                    content_rect,
+                    sizes,
+                    rx=float(first_sp.get("rx", 0.5)),
+                    ry=float(first_sp.get("ry", 0.918)),
+                    gap_px=int(first_sp.get("row_gap", default_gap) or default_gap),
+                    min_top_y=30,
+                )
+                for i, box in zip(grp_indices, row_boxes):
+                    override_boxes[i] = box
+
         prev_box = None
         for idx, pill in enumerate(self.badge_pool):
-            if idx < len(self._active_badge_specs):
-                sp = self._active_badge_specs[idx]
+            if idx < len(active_specs):
+                sp = active_specs[idx]
                 prev_box = pill.show_at(
                     markup=sp.get("markup", ""),
                     rect=rect,
@@ -992,6 +1082,7 @@ class FloatingHUD(HUDControllerBase):
                     with_tail=bool(sp.get("tail", False)),
                     font_scale=float(sp.get("font_scale", 1.0)),
                     left_of_box=(prev_box if sp.get("left_of_prev") else None),
+                    override_box=override_boxes.get(idx),
                 )
             else:
                 pill.hide_pill()
@@ -2516,8 +2607,24 @@ class FloatingHUD(HUDControllerBase):
             if refresh_markup:
                 self._apply_current_markup(sync_badges=False)
 
+    _SLOT_EMOJI_STRIP_RE = re.compile(
+        "["
+        "\U0001F300-\U0001FAFF"
+        "\u26A0\u26A1\u2705\u2728\u274C\u2757\u23F3\u23F8"
+        "\uFE0F"
+        "]+"
+    )
+
+    @classmethod
+    def _strip_slot_emoji(cls, text: str) -> str:
+        """与 Windows 渲染器同口径清理彩色 Emoji 与缺字箭头，杜绝 Linux/Windows 顶栏视觉差异。"""
+        if not text:
+            return ""
+        cleaned = text.replace("➔", "→").replace("▸", "▶")
+        return cls._SLOT_EMOJI_STRIP_RE.sub("", cleaned)
+
     def _format_native_slot_labels(self, raw_trough: str):
-        """将『标签｜正文』格式化进顶栏浅冰灰原生第4槽（自动按游戏窗口高度缩放字号）。"""
+        """将『标签｜正文』格式化进顶栏浅冰灰原生第4槽（自动按游戏窗口高度缩放字号，并与 Windows 同口径清理 Emoji）。"""
         gh = self.last_game_rect[3] if self.last_game_rect else 1080
         scale = max(0.84, min(1.30, gh / 1080.0))
         pt_tag = round(12.6 * scale, 1)
@@ -2529,26 +2636,29 @@ class FloatingHUD(HUDControllerBase):
             plain = self._strip_markup_to_clean_text(raw_trough)
             tag_s, body_s = "星奈", (plain or "军师待命")
 
-        tag_clean = self._strip_markup_to_clean_text(tag_s)[:8] or "星奈"
+        tag_clean = self._strip_slot_emoji(self._strip_markup_to_clean_text(tag_s)).strip()[:10] or "星奈"
         self.slot_tag_label.set_markup(
             f"<span font_desc='Noto Sans CJK SC Black {pt_tag}' foreground='#FFFFFF'>{html.escape(tag_clean)}</span>"
         )
         self.slot_tag_label.show()
 
-        # 若 body_s 已带显式深色系 span 则直接包裹字号，否则自动着深墨蓝并高亮关键数字
+        # 若 body_s 已带显式深色系 span 则仅清理彩色 Emoji 后包裹字号，否则自动着深墨蓝并高亮关键数字
         if "<span" in body_s and any(
             c in body_s for c in (HUD_TEXT_INK, "#1B5BFF", "#E03A12", "#F03E5A", "#253B52", "#1E88E5", "#C2410C", "#B91C1C")
         ):
-            body_mk = f"<span font_desc='Noto Sans CJK SC Bold {pt_body}'>{body_s}</span>"
+            body_no_emoji = self._strip_slot_emoji(body_s)
+            body_mk = f"<span font_desc='Noto Sans CJK SC Bold {pt_body}'>{body_no_emoji}</span>"
         else:
-            b_clean = self._strip_markup_to_clean_text(body_s)[:44]
+            is_warn_body = ("⚠️" in body_s) or ("高危" in body_s) or ("空转" in body_s)
+            b_clean = self._strip_slot_emoji(self._strip_markup_to_clean_text(body_s))
+            b_clean = truncate_badge_label(re.sub(r"\s+", " ", b_clean).strip(), 64)
             b_esc = html.escape(b_clean)
             b_esc = re.sub(
                 r"(\d+/\d+|EV\s*\d+|\+\d+)",
                 r"<span foreground='#1B5BFF'>\1</span>",
                 b_esc,
             )
-            fg_main = "#F03E5A" if ("⚠️" in body_s or "高危" in b_clean or "空转" in b_clean) else HUD_TEXT_INK
+            fg_main = "#F03E5A" if is_warn_body else HUD_TEXT_INK
             body_mk = f"<span font_desc='Noto Sans CJK SC Bold {pt_body}' foreground='{fg_main}'>{b_esc}</span>"
         self.header_label.set_markup(body_mk)
 
@@ -3020,6 +3130,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     format_weekday_tips_fn=format_weekday_hud_tips,
                     format_weekday_shop_tip_fn=format_weekday_shop_tip,
                     extract_weekday_shop_badge_fn=extract_weekday_shop_badge,
+                    extract_weekday_shop_items_fn=extract_weekday_shop_items,
                     check_synergy_fn=check_lineup_and_equip_synergy,
                     get_char_role_tags_fn=get_char_role_tags,
                     store_item_catalog=STORE_ITEM_CATALOG,

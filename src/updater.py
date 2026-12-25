@@ -84,10 +84,12 @@ PROTECTED_REL_PATHS: tuple[str, ...] = (
     "data/live_scan_hud_state.json",
     "data/equip_pool.json",
     "data/roster_pool.json",
+    "data/card_swap_state.json",
     "data/account_snapshot.json",
     "data/daily_queue.json",
     "data/daily_status.json",
     "dashboard/data",
+    "strategies/custom",
 )
 
 # 记住本次会话最近一次连通成功的镜像前缀（"" 表示直连/系统代理）
@@ -122,6 +124,7 @@ class UpdateCheckResult:
     patch_info: dict = field(default_factory=dict)
     full_info: dict = field(default_factory=dict)
     assets_hash: str = ""
+    assets_checked: bool = False
     missing_assets: list[AssetDownloadItem] = field(default_factory=list)
     patch_bytes: int = 0
     missing_assets_bytes: int = 0
@@ -566,6 +569,7 @@ def check_for_updates(
     meta: Optional[dict] = None,
     base_dir: Optional[str] = None,
     timeout: float = 5.0,
+    previous_result: Optional[UpdateCheckResult] = None,
 ) -> UpdateCheckResult:
     """
     拉取远端 `manifest.json`（~1.5 KB）并精确计算本次是否需要更新、更新模式与精确下载体积。
@@ -643,27 +647,44 @@ def check_for_updates(
         res.mode = "patch"
         res.patch_bytes = int(res.patch_info.get("size") or 0)
 
-        # 仅当远端图片资源总哈希与本地不同时，才拉取 assets_manifest.json 检查增量缺图
+        # 仅当远端图片资源总哈希与本地不同时，才拉取 assets_manifest.json 检查增量缺图；
+        # 后台静默复查若已校验过同一版本与同一 assets_hash，则直接复用结果避免重复拉取与全目录哈希
         assets_info = manifest.get("assets_manifest") if isinstance(manifest.get("assets_manifest"), dict) else {}
         local_assets_hash = _load_local_assets_hash(bdir)
         if res.assets_hash and res.assets_hash != local_assets_hash and assets_info.get("url"):
-            try:
-                am_bytes, _ = _http_fetch_bytes(
-                    str(assets_info["url"]),
-                    custom_mirrors=custom_mirrors,
-                    timeout=timeout,
-                    max_bytes=2 * 1024 * 1024,
-                )
-                exp_am_sha = str(assets_info.get("sha256") or "").strip().lower()
-                if exp_am_sha and hashlib.sha256(am_bytes).hexdigest().lower() != exp_am_sha:
-                    raise ValueError("assets_manifest.json 校验失败")
-                am_data = json.loads(am_bytes.decode("utf-8"))
-                res.missing_assets = compute_missing_assets(bdir, am_data, repo, remote_ver)
-                res.missing_assets_bytes = sum(a.size for a in res.missing_assets)
-            except Exception:
-                # 图片清单偶发失败不阻塞主代码热更新
-                res.missing_assets = []
-                res.missing_assets_bytes = 0
+            can_reuse_prev_assets = (
+                previous_result is not None
+                and bool(getattr(previous_result, "ok", False))
+                and bool(getattr(previous_result, "has_update", False))
+                and getattr(previous_result, "mode", "") == "patch"
+                and bool(getattr(previous_result, "assets_checked", False))
+                and getattr(previous_result, "latest_version", "") == remote_ver
+                and getattr(previous_result, "assets_hash", "") == res.assets_hash
+            )
+            if can_reuse_prev_assets:
+                res.missing_assets = list(previous_result.missing_assets)
+                res.missing_assets_bytes = int(previous_result.missing_assets_bytes)
+                res.assets_checked = True
+            else:
+                try:
+                    am_bytes, _ = _http_fetch_bytes(
+                        str(assets_info["url"]),
+                        custom_mirrors=custom_mirrors,
+                        timeout=timeout,
+                        max_bytes=2 * 1024 * 1024,
+                    )
+                    exp_am_sha = str(assets_info.get("sha256") or "").strip().lower()
+                    if exp_am_sha and hashlib.sha256(am_bytes).hexdigest().lower() != exp_am_sha:
+                        raise ValueError("assets_manifest.json 校验失败")
+                    am_data = json.loads(am_bytes.decode("utf-8"))
+                    res.missing_assets = compute_missing_assets(bdir, am_data, repo, remote_ver)
+                    res.missing_assets_bytes = sum(a.size for a in res.missing_assets)
+                    res.assets_checked = True
+                except Exception:
+                    # 图片清单偶发失败不阻塞主代码热更新（assets_checked 保持 False，下次轮询允许重试）
+                    res.missing_assets = []
+                    res.missing_assets_bytes = 0
+                    res.assets_checked = False
 
         res.total_download_bytes = res.patch_bytes + res.missing_assets_bytes
     else:

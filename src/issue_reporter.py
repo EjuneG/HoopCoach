@@ -800,6 +800,10 @@ def collect_diagnostic_info(app_context: Optional[dict] = None) -> dict:
     except Exception:
         cloud_sync_diag = None
 
+    strat_str = str(ctx.get("strategy") or "training_flow").strip() or "training_flow"
+    is_custom_strat = bool(ctx.get("is_custom_strategy", strat_str.lower().startswith("custom:")))
+    base_strat = str(ctx.get("base_strategy") or "").strip() or None
+
     diag = {
         "app_name": meta["app_name"],
         "version": meta["version"],
@@ -814,7 +818,9 @@ def collect_diagnostic_info(app_context: Optional[dict] = None) -> dict:
         "content_box_size": ctx.get("content_box_size"),
         "hud_mode": ctx.get("hud_mode") or "unknown",
         "follow_game_focus": ctx.get("follow_game_focus"),
-        "strategy": ctx.get("strategy") or "training_flow",
+        "strategy": strat_str,
+        "is_custom_strategy": is_custom_strat,
+        "base_strategy": base_strat,
         "focus_stat": ctx.get("focus_stat"),
         "focus_bonus": ctx.get("focus_bonus"),
         "active_view_mode": ctx.get("active_view_mode") or "unknown",
@@ -1043,13 +1049,17 @@ def _format_env_lines(diag_info: Optional[dict]) -> str:
         return ""
     safe_d = _sanitize_recursive(diag_info)
     scene_label = _format_scene_mode_label(safe_d)
+    strat_disp = f"`{safe_d.get('strategy')}`"
+    if safe_d.get("is_custom_strategy"):
+        base_s = safe_d.get("base_strategy") or "training_flow"
+        strat_disp = f"`{safe_d.get('strategy')}` (自定义 · 基座=`{base_s}`)"
     lines = [
         f"- **版本**: `{safe_d.get('version', 'unknown')}` (exe={safe_d.get('frozen_exe')})",
         f"- **系统**: `{safe_d.get('os', 'unknown')}` / Python `{safe_d.get('python', '')}`",
         f"- **屏幕 / DPI**: `{safe_d.get('screen_resolution', '未知')}` @ `{safe_d.get('dpi_scale', 1.0)}x`",
         f"- **游戏客户区**: `{safe_d.get('game_client_size', '未知')}` (比例 `{safe_d.get('game_aspect_ratio')}`, 16:9内容盒 `{safe_d.get('content_box_size')}`)",
         f"- **HUD 状态**: `{safe_d.get('hud_mode', 'unknown')}` | Pillow=`{safe_d.get('pil_available')}` | 焦点跟随=`{safe_d.get('follow_game_focus')}`",
-        f"- **策略与场景**: 流派=`{safe_d.get('strategy')}` | 偏科=`{safe_d.get('focus_stat')}`×`{safe_d.get('focus_bonus')}` | 场景=`{scene_label}` (第{safe_d.get('round')}训 / R{safe_d.get('exp_round')})",
+        f"- **策略与场景**: 流派={strat_disp} | 偏科=`{safe_d.get('focus_stat')}`×`{safe_d.get('focus_bonus')}` | 场景=`{scene_label}` (第{safe_d.get('round')}训 / R{safe_d.get('exp_round')})",
     ]
     return "\n".join(lines)
 

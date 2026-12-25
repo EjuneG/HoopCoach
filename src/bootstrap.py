@@ -298,10 +298,12 @@ PROTECTED_REL_PATHS = (
     "data/live_scan_hud_state.json",
     "data/equip_pool.json",
     "data/roster_pool.json",
+    "data/card_swap_state.json",
     "data/account_snapshot.json",
     "data/daily_queue.json",
     "data/daily_status.json",
     "dashboard/data",
+    "strategies/custom",
 )
 
 

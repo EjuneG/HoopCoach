@@ -178,7 +178,7 @@ class TestTiebaFeedbackUpgrades(unittest.TestCase):
         self.assertIn("实验", arch_mg["badge"])
         self.assertGreater(arch_mg["minigame_ev_mult"], 1.1)
 
-        # 4. 显式商店流留钱边际价值 > 训练流；周末标题显式携带实验标记
+        # 4. 显式商店流留钱边际价值 > 训练流；游戏内周末标题与 HUD 均不再刷流派/实验标签（保留控制台提示卡）
         self.assertGreater(
             lc.calc_keep_gold_ev(100, st_store, strategy=store_strat),
             lc.calc_keep_gold_ev(100, st_train, strategy=self.strategy),
@@ -187,14 +187,14 @@ class TestTiebaFeedbackUpgrades(unittest.TestCase):
         res_gacha = lc.evaluate_weekend_and_shop(st_gacha, gacha_strat)
         res_mg = lc.evaluate_weekend_and_shop(st_mg, mg_strat)
         self.assertEqual(res_store["lineup_archetype"]["archetype"], "store")
-        self.assertIn("商店流", res_store["day_tag"])
-        self.assertIn("实验", res_store["day_tag"])
+        self.assertNotIn("商店流", res_store["day_tag"])
+        self.assertNotIn("实验", res_store["day_tag"])
         self.assertEqual(res_gacha["lineup_archetype"]["archetype"], "gacha")
-        self.assertIn("扭蛋流", res_gacha["day_tag"])
-        self.assertIn("实验", res_gacha["day_tag"])
+        self.assertNotIn("扭蛋流", res_gacha["day_tag"])
+        self.assertNotIn("实验", res_gacha["day_tag"])
         self.assertEqual(res_mg["lineup_archetype"]["archetype"], "minigame")
-        self.assertIn("小游戏流", res_mg["day_tag"])
-        self.assertIn("实验", res_mg["day_tag"])
+        self.assertNotIn("小游戏流", res_mg["day_tag"])
+        self.assertNotIn("实验", res_mg["day_tag"])
 
         # 5. 显式商店流遇到 #82 彩蛋笔记时依旧 100% 必拿，不被降温系数误伤
         st_store_82 = self._make_weekend_state(
@@ -211,7 +211,7 @@ class TestTiebaFeedbackUpgrades(unittest.TestCase):
         self.assertEqual(res_store_82["best_act"], (6, 17))
         self.assertIn("笔记", res_store_82["best_compact"])
 
-        # 6. 贴身角标顶栏仅在实验流派时追加「实验版」提醒，训练流零噪音
+        # 6. 游戏内贴身角标顶栏与训练流一视同仁零流派/实验噪音；控制台 helper 仍可识别实验流派名
         import hud_badges
         _, trough_train = hud_badges.build_badges_for_mode(
             "ycjm01", st_train, strategy=self.strategy, last_turn_scored=[]
@@ -222,9 +222,13 @@ class TestTiebaFeedbackUpgrades(unittest.TestCase):
         _, trough_mg = hud_badges.build_badges_for_mode(
             "ycjm01", st_mg, strategy=mg_strat, last_turn_scored=[]
         )
-        self.assertNotIn("实验版", trough_train)
-        self.assertIn("商店流·实验版", trough_store)
-        self.assertIn("小游戏流·实验版", trough_mg)
+        for tr_line in (trough_train, trough_store, trough_mg):
+            self.assertNotIn("实验版", tr_line)
+            self.assertNotIn("商店流", tr_line)
+            self.assertNotIn("小游戏流", tr_line)
+        self.assertEqual(hud_badges.get_experimental_strategy_label(store_strat), "商店流")
+        self.assertEqual(hud_badges.get_experimental_strategy_label(mg_strat), "小游戏流")
+        self.assertEqual(hud_badges.get_experimental_strategy_label(self.strategy), "")
 
     def test_equipment_advisor_mtime_cache_and_explicit_focus_stat(self):
         """验证 equip_pool.json mtime 自动失效刷新与显式 focus_stat 绕开全局 hud_config.json。"""
