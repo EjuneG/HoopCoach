@@ -94,7 +94,7 @@
 - `weekday_rest_expected_ps_gain`：平日休息期望回体（`75`，范围 `10～200`）
 - `stamina_potential_scale_weekday` / `stamina_potential_scale_weekend`：平日 / 周末体力势能缩放（`1.0`，范围 `0.0～5.0`）
 - `weekend_target_ps_offset`：周末目标精力偏移（`0`，范围 `-80～80`）
-- `friday_work_ps_floor`：周五保底打工体力线（训练 `0` / 商店 `55` / 扭蛋 `35`，范围 `0～150`）
+- `friday_work_ps_floor`：周五保底打工体力线（训练 `0` / 商店 `25` / 扭蛋 `20`，范围 `0～150`）
 
 ### 3.7 非训练流、锁训与可选流派倍率（5 + 2）
 - `lock_train_penalty_scale`：锁训惩罚缩放（训练 `1.0` / 商店&小游戏 `0.45` / 扭蛋 `0.35`，范围 `0.0～5.0`）

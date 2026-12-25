@@ -3,7 +3,7 @@
   "archetype": "store",
   "experimental": true,
   "version": "0.15.0-exp",
-  "description": "v0.15.0-exp 实验性商店流底座：针对「四拖一」低合训倍率（~165%）下调平日器材与设施乘区，突出追经理爆气老虎机与哨子同框；下调体力势能并保留周五打工体力保底与高留金斜率，围绕打折属性道具、白神 2★ 专属特货、羽田/清水升阶乘区与周末打工攒金决策构建（尚未经实机全量校准）",
+  "description": "v0.15.0-exp 实验性商店流底座：针对「四拖一」低合训倍率（~165%）下调平日器材与设施乘区，突出追经理爆气老虎机与哨子同框；校准平日体力势能（0.48）并与买药/事件补给解耦（维持 0.68），将周五打工体力保底压至 25 以贴合渔港重打工物理门槛，围绕打折属性道具、白神 2★ 专属特货、羽田/清水升阶乘区与周末打工攒金决策构建",
   "pre_game": {
     "note_selection": {
       "prefer_high_note_rank": true,
@@ -77,13 +77,13 @@
     "weekday_rest_ps_unit_ev": 1.05,
     "cap_proximity_decay_start_ratio": 0.92,
     "under_cap_catchup_bonus": 1.0,
-    "stamina_potential_scale_weekday": 0.72,
+    "stamina_potential_scale_weekday": 0.48,
     "stamina_potential_scale_weekend": 0.68,
     "weekend_target_ps_offset": -18,
-    "friday_work_ps_floor": 55,
+    "friday_work_ps_floor": 25,
     "lock_train_penalty_scale": 0.45,
     "store_stat_ev_mult_fallback": 1.45,
-    "manager_bar_notes": "老虎机单格固定 28.5 EV 不吃合训倍率，在低合训流派中自然成为平日核心；仅按 manager_milestone_scale=0.65 折算经理高分红利并下调周中/周末体力势能（0.72/0.68）以让位重打工与买店资金"
+    "manager_bar_notes": "老虎机单格固定 28.5 EV 不吃合训倍率，在低合训流派中自然成为平日核心；按 manager_milestone_scale=0.65 折算经理高分红利，平日训练/休息体力势能校准为 0.48（买药/事件自动解耦走周末补给标尺 0.68），周五打工底线压至 25 贴合重打工 -25 体物理门槛"
   },
   "risk_control": {
     "max_acceptable_fail_rate": 15,

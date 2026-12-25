@@ -1328,7 +1328,7 @@ def calc_blizzard_weekday_rest_material_ev(
     - 2026-12-24/25 实机 12/12 次日志实锤（ch7 普通 + ch6 大师 + 伍樱日志，正常休/充分休）：
       平日休息均随休息事件结算单种建材 +12（基础 +10 + 满级 11010 薪火之灯「额外材料 +2」，无事前预报字段）；
     - 周末湖边步道休息与周末加训（官方 FAQ Q6 + 实机 0 建材）、ch7 普通模式 R1 营地未解锁引导回合（实测 6/6 训练格 currency_tbl={}）及老剧本 ch5 恒返 0.0；
-    - 按三栋功能建筑（21 营舍 / 22 餐车 / 23 球场）各 1/3 等权复用同源计价，并对不可控 1/3 随机升温悬崖分施加 0.65 折算，防止把确定性保暴风雪悬崖奖金过度塞入随机休息。
+    - 按三栋功能建筑（21 营舍 / 22 餐车 / 23 球场）各 1/3 等权复用同源计价，并对不可控 1/3 随机建材施加 0.75、随机升温悬崖分施加 0.65 折算，防止把确定性定向收益与保暴风雪悬崖奖金过度塞入随机休息。
     """
     if not is_blizzard_chapter(state):
         return {"ev": 0.0, "bldg_ev": 0.0, "temp_ev": 0.0, "mat_qty": 0}
@@ -1369,8 +1369,8 @@ def calc_blizzard_weekday_rest_material_ev(
         bldg_sum += float(b_res.get("ev", 0.0) or 0.0)
         temp_sum += float(t_res.get("ev", 0.0) or 0.0)
 
-    exp_bldg = bldg_sum / 3.0
-    # 休息建材为 1/3 随机不可定向选建筑，对暴风雪/极寒升温悬崖分按 0.65 可控折算（bldg_ev 保留 100%）
+    # 休息建材为 1/3 随机不可定向选建筑，对建材建筑价值施加 0.75、暴风雪/极寒升温悬崖分施加 0.65 不可控折算
+    exp_bldg = (bldg_sum / 3.0) * 0.75
     exp_temp = (temp_sum / 3.0) * 0.65
     return {
         "ev": round(exp_bldg + exp_temp, 1),
@@ -1497,6 +1497,8 @@ def _get_blizzard_schedule_context(
     next_week_trains = 4
     lookahead_notes: list[str] = []
     weekday_next_turn_heal = 0
+    weekday_next_turn_auto_heal = 0
+    weekday_next_turn_choice_heal = 0
     weekday_heal_note = ""
     fri_camp_heal = _blizzard_camp_lv3_fri_heal(state, exp_r=exp_r)
 
@@ -1515,13 +1517,13 @@ def _get_blizzard_schedule_context(
             and not _blizzard_is_final_train(state, exp_r, int(state.get("round", 1) or 1))
         )
         if lamp_next_ev == 6101002 and can_pop_lamp_next:
-            weekday_next_turn_heal = 40
+            weekday_next_turn_choice_heal = 40
             weekday_heal_note = "🏮薪火之灯50熟：下训前可触发回体(+40体/+40金)"
         elif lamp_next_ev == 6101004 and can_pop_lamp_next:
-            weekday_next_turn_heal = 60
-            weekday_heal_note = "🏮薪火之灯70熟：下训前可触发事件(+60体/上限+100)"
+            weekday_next_turn_choice_heal = 70
+            weekday_heal_note = "🏮薪火之灯70熟：下训前可触发事件(+70体/上限+100)"
         elif lamp_next_ev == 6101006 and can_pop_lamp_next:
-            weekday_next_turn_heal = 70
+            weekday_next_turn_choice_heal = 70
             weekday_heal_note = "🏮薪火之灯满熟：下训前可触发事件(+70体/+50金)"
 
         if not weekday_heal_note:
@@ -1538,9 +1540,10 @@ def _get_blizzard_schedule_context(
 
         active_regen_daily_b, active_regen_rem_b = _get_active_nightly_ps_regen(state)
         if active_regen_daily_b > 0:
-            weekday_next_turn_heal = max(weekday_next_turn_heal, active_regen_daily_b)
+            weekday_next_turn_auto_heal = max(weekday_next_turn_auto_heal, active_regen_daily_b)
             regen_note_b = f"💚持续回体+{active_regen_daily_b}/晚(剩{active_regen_rem_b}天)"
             weekday_heal_note = f"{weekday_heal_note} | {regen_note_b}".strip(" | ")
+        weekday_next_turn_heal = max(weekday_next_turn_choice_heal, weekday_next_turn_auto_heal)
         if fri_camp_heal > 0:
             camp_note_b = f"⛺营舍Lv3今晚回+{fri_camp_heal}体"
             weekday_heal_note = f"{weekday_heal_note} | {camp_note_b}".strip(" | ")
@@ -1660,6 +1663,8 @@ def _get_blizzard_schedule_context(
         "lookahead_notes": lookahead_notes,
         "hud_lookahead": hud_lookahead,
         "weekday_next_turn_heal": weekday_next_turn_heal,
+        "weekday_next_turn_auto_heal": weekday_next_turn_auto_heal,
+        "weekday_next_turn_choice_heal": weekday_next_turn_choice_heal,
         "weekday_heal_note": weekday_heal_note,
         "friday_night_camp_heal": fri_camp_heal,
         "is_blizzard": True,
@@ -2455,6 +2460,19 @@ def _has_next_week_note_egg_window(
     return (week_no <= 5) if has_nogami else (week_no <= 3)
 
 
+def _get_weekday_supply_vps_scale(strategy: Optional[dict]) -> Optional[float]:
+    """
+    平日补给/买药/剧情事件回体势能标定：
+    - 非训练流（或社区自定义权重）压低 stamina_potential_scale_weekday（vps_wd < vps_wk）
+      以抑制低合训期盲目休息时，买药与剧情事件回体回退到更稳健的 vps_wk 标尺，避免连坐误杀补给；
+    - training_flow（1.0/1.0）及未压低平日势能的策略恒返 None（零漂移）。
+    """
+    w = (strategy or {}).get("weights") or {}
+    vps_wd = float(w.get("stamina_potential_scale_weekday", 1.0))
+    vps_wk = float(w.get("stamina_potential_scale_weekend", 1.0))
+    return max(0.0, vps_wk) if vps_wd < vps_wk else None
+
+
 def calc_stamina_potential(
     ps: int,
     state: dict,
@@ -2464,6 +2482,8 @@ def calc_stamina_potential(
     sched_ctx: Optional[dict] = None,
     is_weekend: Optional[bool] = None,
     strategy: Optional[dict] = None,
+    vps_scale_override: Optional[float] = None,
+    pre_train_buffer: int = 0,
 ) -> float:
     """
     全引擎唯一凹形体力势函数 V_ps(ps)（统一驱动平日扣体、6号回体、平时休息、剧情事件与周末 DP）：
@@ -2647,17 +2667,40 @@ def calc_stamina_potential(
                 # W1 (R01~R04) / W2 (R08~R11 常规周中)
                 s1, s2, s3, s4, s5 = 1.75, 1.52, 1.30, 1.00, 0.30
 
+    # 3. 周中周一~周四次日回体前瞻分流（彻底区分「多选一排队事件」与「真·强制自动回体」）：
+    #    - 多选一排队事件 (R10/ID70/ID71/6101002/6101004/6101006)：高体时次日可改拿金币/上限而不必强行溢体，
+    #      效仿周末曲线做三档温和斜率折扣并强制非递增，绝不再硬平移水位截顶归零（根治 74~106 体事件回体误报 EV 0）；
+    #    - 强制自动回体 (每晚持续回体 306/307/308、ch5 R24 自动回体)：保持水位右移 min(cap, ps + max(0, 0.80*auto - pre_train_buffer))，
+    #      训前剧情事件通过 pre_train_buffer 扣除本回合 1 训耗体缓冲，避免与次日自动回体误判提前撞顶；
+    #    - 常规周五已走周末延续曲线（内化下周初全部固定/哨子/灯回体），不再重复折算防双计。
+    if "weekday_next_turn_auto_heal" in ctx or "weekday_next_turn_choice_heal" in ctx:
+        auto_heal = int(ctx.get("weekday_next_turn_auto_heal", 0) or 0)
+        choice_heal = int(ctx.get("weekday_next_turn_choice_heal", 0) or 0)
+    else:
+        auto_heal = int(ctx.get("weekday_next_turn_heal", 0) or 0)
+        choice_heal = 0
+
+    if not use_wk_curve and choice_heal > 0:
+        if choice_heal >= 60:
+            m1, m2, m3, m4, m5 = 0.62, 0.48, 0.36, 0.28, 0.55
+        elif choice_heal >= 40:
+            m1, m2, m3, m4, m5 = 0.72, 0.58, 0.45, 0.34, 0.65
+        else:
+            m1, m2, m3, m4, m5 = 0.82, 0.72, 0.62, 0.52, 0.75
+        s1 = round(s1 * m1, 2)
+        s2 = min(s1, round(s2 * m2, 2))
+        s3 = min(s2, round(s3 * m3, 2))
+        s4 = min(s3, round(s4 * m4, 2))
+        s5 = min(s4, round(s5 * m5, 2))
+
     if has_next_day_zero_fail_shield and s1 > s2:
         s1 = s2
 
-    # 3. 周中周一~周四若下回合训练前必有免费回体事件 (R10+30/R24+25/ID70+40/ID71+70)，
-    #    将有效评估水位自然上移至 min(cap, ps + 0.80 * next_heal)，保持严格凹且满体自动趋零防溢出；
-    #    常规周五已走周末延续曲线（内化下周初全部固定/哨子回体），不再重复平移防双计。
     x_raw = max(0, min(cap, int(ps)))
     if not use_wk_curve:
-        next_heal = int(ctx.get("weekday_next_turn_heal", 0) or 0)
-        if next_heal > 0:
-            x = min(cap, x_raw + int(round(next_heal * 0.80)))
+        if auto_heal > 0:
+            eff_auto_shift = max(0, int(round(auto_heal * 0.80)) - max(0, int(pre_train_buffer or 0)))
+            x = min(cap, x_raw + eff_auto_shift)
         else:
             x = x_raw
     else:
@@ -2666,15 +2709,18 @@ def calc_stamina_potential(
     # 4. 流派体力势能标定（默认 training_flow 或 strategy=None 恒为 1.0 零漂移）：
     #    对各段非递增斜率先行 round(s * scale, 2)，既忠实保持 α * V_train(x) 标定比例，
     #    又保证所有斜率均为精确两位小数且 s1 >= s2 >= ... >= 0，在整数网格上严格满足 Δ²V <= 0（零舍入锯齿）。
-    w_vps = (strategy or {}).get("weights") or {}
-    vps_scale = max(
-        0.0,
-        float(
-            w_vps.get("stamina_potential_scale_weekend", 1.0)
-            if wk_mode
-            else w_vps.get("stamina_potential_scale_weekday", 1.0)
-        ),
-    )
+    if vps_scale_override is not None:
+        vps_scale = max(0.0, float(vps_scale_override))
+    else:
+        w_vps = (strategy or {}).get("weights") or {}
+        vps_scale = max(
+            0.0,
+            float(
+                w_vps.get("stamina_potential_scale_weekend", 1.0)
+                if wk_mode
+                else w_vps.get("stamina_potential_scale_weekday", 1.0)
+            ),
+        )
     if vps_scale != 1.0:
         s1 = round(s1 * vps_scale, 2)
         s2 = round(s2 * vps_scale, 2)
@@ -2707,6 +2753,8 @@ def calc_stamina_potential_delta(
     sched_ctx: Optional[dict] = None,
     is_weekend: Optional[bool] = None,
     strategy: Optional[dict] = None,
+    vps_scale_override: Optional[float] = None,
+    pre_train_buffer: int = 0,
 ) -> float:
     """全引擎统一凹势函数的严格单步增量 V_ps(end_ps) - V_ps(start_ps)（可正可负，跨步 Telescoping 零双计）。"""
     v_end = calc_stamina_potential(
@@ -2717,6 +2765,8 @@ def calc_stamina_potential_delta(
         sched_ctx=sched_ctx,
         is_weekend=is_weekend,
         strategy=strategy,
+        vps_scale_override=vps_scale_override,
+        pre_train_buffer=pre_train_buffer,
     )
     v_start = calc_stamina_potential(
         start_ps,
@@ -2726,6 +2776,8 @@ def calc_stamina_potential_delta(
         sched_ctx=sched_ctx,
         is_weekend=is_weekend,
         strategy=strategy,
+        vps_scale_override=vps_scale_override,
+        pre_train_buffer=pre_train_buffer,
     )
     return round(v_end - v_start, 2)
 
@@ -2853,10 +2905,20 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
         eff_parts = []
 
         # 1. 精力收益/消耗 EV（统一由全引擎凹势函数 calc_stamina_potential_delta 驱动，自动处理溢出/破限/封顶）
+        #    平日训前剧情事件发生在当天训练之前，传入 pre_train_buffer=22 避免每晚自动回体与次日撞顶误杀
+        supply_vps_scale = _get_weekday_supply_vps_scale(strategy)
+        ev_pre_train_buf = 22 if int(state.get("round_type", 1) or 1) == 1 else 0
         if b_ps > 0:
             eff_ps = min(b_ps, max(0, ps_cap - ps))
             over_ps = b_ps - eff_ps
-            ps_delta_ev = calc_stamina_potential_delta(ps, min(ps_cap, ps + b_ps), ps_eval_state, strategy=strategy)
+            ps_delta_ev = calc_stamina_potential_delta(
+                ps,
+                min(ps_cap, ps + b_ps),
+                ps_eval_state,
+                strategy=strategy,
+                vps_scale_override=supply_vps_scale,
+                pre_train_buffer=ev_pre_train_buf,
+            )
             # 龙宫寺攒钱心愿期：未溢出的回体享有续航溢价，优先选 +10 精力保住周末打工位
             gold_task_ps_bonus = (eff_ps * 0.95) if (gold_task_active and eff_ps > 0) else 0.0
             ev_score += ps_delta_ev + gold_task_ps_bonus
@@ -2865,7 +2927,14 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
             else:
                 eff_parts.append(f"⚡精力+{b_ps}(➔{ps + eff_ps})")
         elif b_ps < 0:
-            ps_delta_ev = calc_stamina_potential_delta(ps, max(0, ps + b_ps), ps_eval_state, strategy=strategy)
+            ps_delta_ev = calc_stamina_potential_delta(
+                ps,
+                max(0, ps + b_ps),
+                ps_eval_state,
+                strategy=strategy,
+                vps_scale_override=supply_vps_scale,
+                pre_train_buffer=ev_pre_train_buf,
+            )
             ev_score += ps_delta_ev
             eff_parts.append(f"⚡精力{b_ps}(➔{max(0, ps + b_ps)})")
 
@@ -2959,7 +3028,14 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
         # 2.5 概率分支失败扣体期望与残血防爆惩罚 (fail_ps < 0, 如 400105 理疗2/3 与 5200094 神秘的梦2/3)
         if win_rate < 1.0 and fail_ps < 0:
             fail_prob = max(0.0, 1.0 - win_rate)
-            fail_ps_ev = calc_stamina_potential_delta(ps, max(0, ps + fail_ps), ps_eval_state, strategy=strategy)
+            fail_ps_ev = calc_stamina_potential_delta(
+                ps,
+                max(0, ps + fail_ps),
+                ps_eval_state,
+                strategy=strategy,
+                vps_scale_override=supply_vps_scale,
+                pre_train_buffer=ev_pre_train_buf,
+            )
             low_ps_risk_unit = 8.0 if (ps + fail_ps < 55) else (3.0 if ps < 70 else 0.0)
             ev_score += fail_prob * (fail_ps_ev - low_ps_risk_unit)
             eff_parts.append(f"{int(round(fail_prob * 100))}%失败⚡{fail_ps}(➔{max(0, ps + fail_ps)})")
@@ -3359,6 +3435,8 @@ def get_upcoming_schedule_context(
     next_week_trains = 4
     lookahead_notes = []
     weekday_next_turn_heal = 0
+    weekday_next_turn_auto_heal = 0
+    weekday_next_turn_choice_heal = 0
     weekday_heal_note = ""
 
     # 平日训练前瞻：检查下一训之前是否有必出的回体事件（严格区分海滩固定剧情占位日 R22/R24/R25 与空闲可弹日 R23/R26）
@@ -3366,18 +3444,18 @@ def get_upcoming_schedule_context(
         # 哨子事件仅在『下一训前无强制全屏剧情锁死』时才能在下一训前立刻弹出（R05/R12/R19/R26/R33/R40 为周五，之后进周末）
         can_pop_whistle_next_turn = exp_r not in (5, 9, 12, 19, 23, 24, 26, 33, 40, 44, 46)
         if exp_r == 9:
-            weekday_next_turn_heal = 30
+            weekday_next_turn_choice_heal = 30
             weekday_heal_note = "📅下训前必出集训(+30体/+30金)"
         elif exp_r == 23:
-            weekday_next_turn_heal = 25
+            weekday_next_turn_auto_heal = 25
             weekday_heal_note = "🏖️下训前合宿活动自动回+20~60体"
         elif exp_r == 33:
             if has_doumeki_in_lineup(state):
                 # 百目鬼阵容在周五(R33)后紧接周六加训(R34)，下周一R36许愿(+40体)在周六加训之后，不可计入下训前回体
-                weekday_next_turn_heal = 0
+                weekday_next_turn_choice_heal = 0
                 weekday_heal_note = "🌠下周一R36必出许愿(+40体/周六加训先不吃)"
             else:
-                weekday_next_turn_heal = 40
+                weekday_next_turn_choice_heal = 40
                 weekday_heal_note = "🌠下周一R36必出许愿(+40体/+50金)"
         elif exp_r == 44:
             weekday_heal_note = (
@@ -3394,22 +3472,23 @@ def get_upcoming_schedule_context(
 
         if next_whistle_event == "id70":
             if can_pop_whistle_next_turn:
-                weekday_next_turn_heal = max(weekday_next_turn_heal, 40)
+                weekday_next_turn_choice_heal = max(weekday_next_turn_choice_heal, 40)
                 weekday_heal_note = "🎁哨子达70：下训前必弹ID70(+40体/上限+80)"
             elif exp_r in (23, 24):
                 weekday_heal_note = (weekday_heal_note + " | ⏳ID70将于周五R26弹出").strip(" | ")
         elif next_whistle_event == "id71":
             if can_pop_whistle_next_turn:
-                weekday_next_turn_heal = max(weekday_next_turn_heal, 70)
+                weekday_next_turn_choice_heal = max(weekday_next_turn_choice_heal, 70)
                 weekday_heal_note = "🎁哨子满100：下训前必弹ID71(+70体/上限+100)"
             elif exp_r in (23, 24):
                 weekday_heal_note = (weekday_heal_note + " | ⏳ID71被合宿剧情顺延至周五R26弹出").strip(" | ")
 
         active_regen_daily_c, active_regen_rem_c = _get_active_nightly_ps_regen(state)
         if active_regen_daily_c > 0:
-            weekday_next_turn_heal = max(weekday_next_turn_heal, active_regen_daily_c)
+            weekday_next_turn_auto_heal = max(weekday_next_turn_auto_heal, active_regen_daily_c)
             regen_note_c = f"💚持续回体+{active_regen_daily_c}/晚(剩{active_regen_rem_c}天)"
             weekday_heal_note = f"{weekday_heal_note} | {regen_note_c}".strip(" | ")
+        weekday_next_turn_heal = max(weekday_next_turn_choice_heal, weekday_next_turn_auto_heal)
 
     # 周末规划前瞻 (按所属周次 week_no = 1..7)
     hud_lookahead = ""
@@ -3530,6 +3609,8 @@ def get_upcoming_schedule_context(
         "lookahead_notes": lookahead_notes,
         "hud_lookahead": hud_lookahead,
         "weekday_next_turn_heal": weekday_next_turn_heal,
+        "weekday_next_turn_auto_heal": weekday_next_turn_auto_heal,
+        "weekday_next_turn_choice_heal": weekday_next_turn_choice_heal,
         "weekday_heal_note": weekday_heal_note,
     }
 
@@ -3719,12 +3800,18 @@ def calc_lineup_ps_passive_turn_ev(state: dict, strategy: Optional[dict] = None)
     return {"thresh": th, "label": lbl, "char_name": "克拉丽丝", "turn_loss_ev": loss_ev}
 
 
-def estimate_potion_stat_ev(meta: dict, state: Optional[dict] = None) -> float:
+def estimate_potion_stat_ev(
+    meta: dict,
+    state: Optional[dict] = None,
+    *,
+    strategy: Optional[dict] = None,
+) -> float:
     """
-    估算体力恢复药水附带的属性增减期望 EV（统一原始属性当量口径）：
+    估算体力恢复药水附带的属性增减期望 EV：
     - 1201/1202/31073/31074 苦味饮料：实测倒扣随机属性 (-10/-15)，按全额负 EV 计入隐性成本；
-    - 1141/1142/31053/31054 酸奶：随机六维加点，按未触上限维数比例折算（雪原 31053/31054 同步按 store_ppa[3] 经 apply_blizzard_ppa 结算）；
-    - 31200 牧场牛奶（mode="rec_1"）：随机 1 个推荐属性 +30（吃商店 PPA[3]），仅按当前主角推荐属性维结算。
+    - 1141/1142/31053/31054 酸奶：随机六维加点，31200 牧场牛奶（mode="rec_1"）：随机 1 个推荐属性 +30（吃商店 PPA[3]）；
+    - strategy=None：保持原始属性当量口径（兼容基础工具调用与单测精确断言）；
+    - strategy!=None（EV 比价调用点）：按 target_sids 均值复用 calc_stat_gain_ev 统一 1200 分段绝对标尺（先算未折半 PPA 放大增量，不重复折半、不叠加未实证商店升阶乘区）。
     """
     raw_delta = float((meta or {}).get("stat_delta", 0) or 0)
     if raw_delta == 0.0:
@@ -3739,6 +3826,30 @@ def estimate_potion_stat_ev(meta: dict, state: Optional[dict] = None) -> float:
         target_sids = rec_sids or (101, 102, 103, 104, 105, 106)
     else:
         target_sids = (101, 102, 103, 104, 105, 106)
+    if strategy is not None and state is not None:
+        if is_blizzard_chapter(state) and (meta or {}).get("uses_store_ppa"):
+            bucket = int((meta or {}).get("ppa_bucket", 3) or 3)
+            ppa_pct = _get_blizzard_store_eff_ppa(state, bucket)
+            base_i = int(round(raw_delta))
+            eff_raw = float((base_i * (100 + ppa_pct)) // 100) if ppa_pct > 0 else float(base_i)
+        else:
+            eff_raw = raw_delta
+        round_num = int(state.get("round", 1) or 1)
+        rem_trains = get_remaining_trains(state)
+        tot_ev = 0.0
+        for sid in target_sids:
+            ev_k, _ = calc_stat_gain_ev(
+                sid,
+                eff_raw,
+                props,
+                prop_max,
+                strategy=strategy,
+                round_num=round_num,
+                apply_1200_discount=True,
+                rem_trains=rem_trains,
+            )
+            tot_ev += ev_k
+        return round(tot_ev / float(len(target_sids)), 1)
     if state is not None and is_blizzard_chapter(state) and (meta or {}).get("uses_store_ppa"):
         bucket = int((meta or {}).get("ppa_bucket", 3) or 3)
         ppa_pct = _get_blizzard_store_eff_ppa(state, bucket)
@@ -3800,14 +3911,15 @@ def find_best_stamina_potion(
         eff_gain = min(ps_gain, room_ps)
         if eff_gain <= 0:
             continue
-        stat_ev = estimate_potion_stat_ev(meta, state)
+        stat_ev = estimate_potion_stat_ev(meta, state, strategy=strategy)
         if state is not None:
+            supply_vps_scale = _get_weekday_supply_vps_scale(strategy)
             if is_gamble:
-                v0 = calc_stamina_potential(cur_ps, state, strategy=strategy)
-                v_win = calc_stamina_potential(min(ps_cap, cur_ps + max_ps), state, strategy=strategy)
+                v0 = calc_stamina_potential(cur_ps, state, strategy=strategy, vps_scale_override=supply_vps_scale)
+                v_win = calc_stamina_potential(min(ps_cap, cur_ps + max_ps), state, strategy=strategy, vps_scale_override=supply_vps_scale)
                 ps_ev = 0.5 * (v_win - v0)
             else:
-                ps_ev = calc_stamina_potential_delta(cur_ps, min(ps_cap, cur_ps + ps_gain), state, strategy=strategy)
+                ps_ev = calc_stamina_potential_delta(cur_ps, min(ps_cap, cur_ps + ps_gain), state, strategy=strategy, vps_scale_override=supply_vps_scale)
             marg_ev = ps_ev + stat_ev
             if marg_ev <= 0.0:
                 continue
@@ -10918,7 +11030,7 @@ def _build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dic
             if meta["cat"] == "stamina":
                 is_gamble = bool(meta.get("is_gamble", False))
                 ps_gain, max_ps = get_store_potion_effective_ps(meta, state)
-                stat_ev = estimate_potion_stat_ev(meta, state)
+                stat_ev = estimate_potion_stat_ev(meta, state, strategy=strategy)
                 eff_gold_cost = max(1.0, price - stat_ev / max(0.35, gold_keep_unit_ev))
                 cost_per_ps = round(eff_gold_cost / max(1, ps_gain), 2)
                 stamina_items.append({
@@ -17060,8 +17172,15 @@ def eval_weekday_store_refresh_potion_buy(
             if eff_carry < max(8, ps_gain * 0.5):
                 continue
 
-            dv_ps = calc_stamina_potential_delta(ps_next_0, ps_next_1, st_next, is_weekend=False, strategy=strategy)
-            stat_ev = estimate_potion_stat_ev(meta, state)
+            dv_ps = calc_stamina_potential_delta(
+                ps_next_0,
+                ps_next_1,
+                st_next,
+                is_weekend=False,
+                strategy=strategy,
+                vps_scale_override=_get_weekday_supply_vps_scale(strategy),
+            )
+            stat_ev = estimate_potion_stat_ev(meta, state, strategy=strategy)
             gold_opp = (
                 calc_keep_gold_ev(cur_gold, st_next, strategy=strategy)
                 - calc_keep_gold_ev(cur_gold - price, st_next, strategy=strategy)
@@ -17595,12 +17714,14 @@ def _eval_weekday_stamina_potion_advice(
         ps_cost = int(rescue_info.get("ps_cost", 0) or 0)
         ps_end_old = max(0, ps - ps_cost)
         ps_end_new = max(0, ps_after - ps_cost)
+        supply_vps_scale = _get_weekday_supply_vps_scale(strategy)
         fri_camp_heal_p = _blizzard_camp_lv3_fri_heal(state, exp_r=exp_r) if is_bliz else 0
         dv_end = calc_stamina_potential_delta(
             min(ps_cap, ps_end_old + fri_camp_heal_p),
             min(ps_cap, ps_end_new + fri_camp_heal_p),
             state,
             strategy=strategy,
+            vps_scale_override=supply_vps_scale,
         )
         price_p = int(pot.get("price", 0) or 0)
         gold_opp_p = (
@@ -17649,6 +17770,7 @@ def _eval_weekday_stamina_potion_advice(
                     min(ps_cap, ps_top_tom + fri_camp_heal_p),
                     state,
                     strategy=strategy,
+                    vps_scale_override=supply_vps_scale,
                 )
                 top_sat_relieved = (
                     float((top_cmd or {}).get("sat_risk_ev", 0.0) or 0.0)
@@ -17691,7 +17813,7 @@ def _eval_weekday_stamina_potion_advice(
             ps_u, max_ps_u = get_store_potion_effective_ps(meta, state)
             if ps_u <= 0:
                 continue
-            stat_ev_u = float(estimate_potion_stat_ev(meta, state))
+            stat_ev_u = float(estimate_potion_stat_ev(meta, state, strategy=strategy))
             nm = str(meta.get("name") or f"精力药#{iid}")
             unit_rec = {
                 "id": iid,
@@ -17785,16 +17907,17 @@ def _eval_weekday_stamina_potion_advice(
                     })
 
         scored_cands: list[dict] = []
+        supply_vps_scale_cand = _get_weekday_supply_vps_scale(strategy)
         for c in raw_bundles:
             eff_gain = min(int(c["ps"]), room_ps)
             if eff_gain <= 0:
                 continue
             if c["is_gamble"]:
-                v0 = calc_stamina_potential(ps, state, strategy=strategy)
-                v_win = calc_stamina_potential(min(ps_cap, ps + int(c["max_ps"])), state, strategy=strategy)
+                v0 = calc_stamina_potential(ps, state, strategy=strategy, vps_scale_override=supply_vps_scale_cand)
+                v_win = calc_stamina_potential(min(ps_cap, ps + int(c["max_ps"])), state, strategy=strategy, vps_scale_override=supply_vps_scale_cand)
                 ps_ev = 0.5 * (v_win - v0)
             else:
-                ps_ev = calc_stamina_potential_delta(ps, min(ps_cap, ps + int(c["ps"])), state, strategy=strategy)
+                ps_ev = calc_stamina_potential_delta(ps, min(ps_cap, ps + int(c["ps"])), state, strategy=strategy, vps_scale_override=supply_vps_scale_cand)
             marg_ev = ps_ev + float(c["stat_ev"])
             if marg_ev <= 0.0:
                 continue
@@ -18448,7 +18571,12 @@ def format_weekday_shop_tip(state: dict, best_ev: float = None, strategy: dict =
                         saved_ps_fin = cov_trains * per_save
                         ps_base_fin = max(0, ps - 26)
                         est_ps_ev_fin = calc_stamina_potential_delta(
-                            ps_base_fin, min(ps_cap, ps_base_fin + saved_ps_fin), state, is_weekend=False, strategy=strategy
+                            ps_base_fin,
+                            min(ps_cap, ps_base_fin + saved_ps_fin),
+                            state,
+                            is_weekend=False,
+                            strategy=strategy,
+                            vps_scale_override=_get_weekday_supply_vps_scale(strategy),
                         )
                         finals_ps_ok = est_ps_ev_fin > _calc_finals_weekday_buff_gold_opp(gold, price, state, strategy=strategy) + 2.0
                     _mon_ok_tip = (exp_r in (1, 8, 22, 36)) if is_blizzard_chapter(state) else (exp_r in (1, 22))
@@ -18773,7 +18901,12 @@ def extract_weekday_shop_items(
                 if exp_r >= 43:
                     ps_base_b = max(0, ps - 26)
                     est_ps_b = calc_stamina_potential_delta(
-                        ps_base_b, min(ps_cap, ps_base_b + cov_trains * per_save_b), state, is_weekend=False, strategy=strategy
+                        ps_base_b,
+                        min(ps_cap, ps_base_b + cov_trains * per_save_b),
+                        state,
+                        is_weekend=False,
+                        strategy=strategy,
+                        vps_scale_override=_get_weekday_supply_vps_scale(strategy),
                     )
                     finals_ps_ok_b = est_ps_b > _calc_finals_weekday_buff_gold_opp(gold, price, state, strategy=strategy) + 2.0
                 picked_buff = bool(finals_ps_ok_b)

@@ -3,7 +3,7 @@
   "archetype": "gacha",
   "experimental": true,
   "version": "0.15.0-exp",
-  "description": "v0.15.0-exp 实验性扭蛋流底座：针对「四拖一」低合训倍率下调平日器材与设施乘区，凸显追经理老虎机与哨子同框；按真实阵容建模千圣/先斗/卧云/和歌（12/3 实机扭蛋占星真值）/野上额外出行与羽濑川/春澄连抽弹药门禁，强化锁训爆发蛋与高额周末留金斜率（尚未经实机全量校准）",
+  "description": "v0.15.0-exp 实验性扭蛋流底座：针对「四拖一」低合训倍率下调平日器材与设施乘区，凸显追经理老虎机与哨子同框；校准平日体力势能（0.54，与买药/事件补给 0.72 解耦）与周五打工保底（20），按真实阵容建模千圣/先斗/卧云/和歌（12/3 实机扭蛋占星真值）/野上额外出行与羽濑川/春澄连抽弹药门禁，强化锁训爆发蛋与高额周末留金斜率",
   "pre_game": {
     "note_selection": {
       "prefer_high_note_rank": true,
@@ -77,13 +77,13 @@
     "weekday_rest_ps_unit_ev": 1.05,
     "cap_proximity_decay_start_ratio": 0.92,
     "under_cap_catchup_bonus": 1.0,
-    "stamina_potential_scale_weekday": 0.75,
+    "stamina_potential_scale_weekday": 0.54,
     "stamina_potential_scale_weekend": 0.72,
     "weekend_target_ps_offset": -14,
-    "friday_work_ps_floor": 35,
+    "friday_work_ps_floor": 20,
     "lock_train_penalty_scale": 0.35,
     "gasha_stat_ev_mult_fallback": 1.4,
-    "manager_bar_notes": "老虎机单格固定 28.5 EV 不吃合训倍率，manager_milestone_scale=0.65；下调锁训惩罚（0.35）与体力势能（0.75/0.72），缺现金（<260）时周五保留最低打工精力门槛（35）以供羽濑川/春澄连抽弹药"
+    "manager_bar_notes": "老虎机单格固定 28.5 EV 不吃合训倍率，manager_milestone_scale=0.65；下调锁训惩罚（0.35）并将平日体力势能校准为 0.54（买药/事件自动解耦走周末补给标尺 0.72），缺现金（<260）时周五保留打工底线 20 以兼顾连抽弹药与低体不误休"
   },
   "risk_control": {
     "max_acceptable_fail_rate": 15,

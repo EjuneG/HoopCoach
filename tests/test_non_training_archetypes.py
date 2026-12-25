@@ -693,7 +693,8 @@ class TestNonTrainingArchetypes(unittest.TestCase):
         self.assertGreater(by_idx[1], by_idx[2], "四拖一哨子+经理同框应压过无经理单彩爆")
         self.assertGreater(by_idx[6], by_idx[3], "四拖一普通垃圾白圈应让位于 6 号意识回体")
 
-        # 7b. 周五低体保周末打工：store_flow 下 exp_r=12, ps=60 时，1 号常规耗体(-22->38<55)应吃周五打工底线惩罚，被 6 号回体反超
+        # 7b. 周五低体保周末打工：store_flow 下 friday_work_ps_floor=25，exp_r=12, ps=38 时
+        #     1 号常规耗体(-22->16<25)吃周五打工底线惩罚被 6 号回体反超；而健康高体 ps=60(-22->38>=25)不误触发底线惩罚
         st_fri = _make_state(
             main_id=1002,
             teammates=[1045, 1011, 1006, 1038],
@@ -701,7 +702,7 @@ class TestNonTrainingArchetypes(unittest.TestCase):
             round_no=9,
             round_type=1,
             weekend_day=0,
-            ps=60,
+            ps=38,
             gold=140,
         )
         cmds_fri = [
@@ -714,7 +715,11 @@ class TestNonTrainingArchetypes(unittest.TestCase):
         ]
         scored_fri = ev.score_training_turn(st_fri, cmds_fri, store_strat)
         fri_scores = {x["idx"]: x["score"] for x in scored_fri}
-        self.assertGreater(fri_scores[6], fri_scores[1], "周五低体保打工应使 6 号回体压过低价值耗体训")
+        self.assertGreater(fri_scores[6], fri_scores[1], "周五低体保打工(ps=38->16<25)应使 6 号回体压过低价值耗体训")
+        st_fri_hi = dict(st_fri, ps=60)
+        scored_fri_hi = ev.score_training_turn(st_fri_hi, cmds_fri, store_strat)
+        fri_hi_1 = next(x for x in scored_fri_hi if x["idx"] == 1)
+        self.assertNotIn("周五保打工", str(fri_hi_1.get("reasons") or ""))
 
         # 7c. 剧情事件高体时选金币（#70 器材70熟练事件，ps=126 时选3(+40金) > 选1(+40体)）
         st_ev = _make_state(
@@ -1124,6 +1129,105 @@ class TestNonTrainingArchetypes(unittest.TestCase):
             by_rx = {round(float(sp["rx"]), 4): str(sp.get("right") or "") for sp in specs}
             self.assertIn(exp_mid, by_rx.get(round(float(m_opts["2"]["rx"]), 4), ""))
             self.assertIn(exp_right, by_rx.get(round(float(m_opts["3"]["rx"]), 4), ""))
+
+    # ------------------------------------------------------------------
+    # 12. 平日买药/事件回体势能与训练/休息势能解耦守卫（含自定义 0.38 权重保护）
+    # ------------------------------------------------------------------
+    def test_weekday_supply_vps_decoupling_and_r09_milk_stockpile(self) -> None:
+        import copy
+        store_strat = self.strats["store_flow"]
+        custom_38 = copy.deepcopy(store_strat)
+        custom_38["weights"]["stamina_potential_scale_weekday"] = 0.38
+        store_ref_68 = copy.deepcopy(store_strat)
+        store_ref_68["weights"]["stamina_potential_scale_weekday"] = 0.68
+
+        # 1) R09 刷店前夜：无论 0.48 还是自定义 0.38，均果断推荐囤 31200 牧场牛奶
+        st_r09 = _make_state(
+            main_id=1002,
+            teammates=[1045, 1011, 1006, 1038],
+            exp_round=9,
+            round_no=6,
+            round_type=1,
+            weekend_day=0,
+            ps=68,
+            gold=260,
+        )
+        st_r09.update(
+            chapter_cfg_id=6,
+            season_id=2,
+            props={k: 450 for k in range(101, 107)},
+            prop_max={k: 1800 for k in range(101, 107)},
+            store_ppa={2: 10, 3: 10},
+            store_items=[{"id": 31200, "num": 1, "price": 70}],
+        )
+        cmds_r09 = [_make_cmd(1, {101: 25, 105: 8}, mate_ids=[1045], mate_count=1, ps=-26)]
+        for s_tag, strat in (("store_0.48", store_strat), ("custom_0.38", custom_38)):
+            scored_r09 = ev.score_training_turn(st_r09, cmds_r09, strat)
+            plan = ev.eval_weekday_store_refresh_potion_buy(
+                st_r09, st_r09["store_items"], scored_cmds=scored_r09, strategy=strat
+            )
+            self.assertIsNotNone(plan, f"{s_tag} R09 刷店前夜不应漏囤牧场牛奶")
+            self.assertIn("牧场牛奶", plan["summary_text"])
+            self.assertGreater(plan["total_net_ev"], 20.0)
+
+        # 2) W3 残体高光局 (ps=38, fr=22%)：0.48 与 0.38 均正常推荐买药救场（含仅纯精力饮料），且 ps=70 健康态不误推买药
+        st_w3 = _make_state(
+            main_id=1002,
+            teammates=[1045, 1011, 1006, 1038],
+            exp_round=16,
+            round_no=11,
+            round_type=1,
+            weekend_day=0,
+            ps=38,
+            gold=280,
+        )
+        st_w3.update(
+            chapter_cfg_id=6,
+            season_id=2,
+            props={k: 650 for k in range(101, 107)},
+            prop_max={k: 1800 for k in range(101, 107)},
+            store_ppa={2: 20, 3: 20},
+            store_items=[{"id": 31001, "num": 2, "price": 30}],
+        )
+        cmds_w3_low = [
+            _make_cmd(1, {101: 42, 105: 14}, mate_ids=[1045, 1011], mate_count=2, is_manager=True, fail_rate=22, ps=-26),
+            _make_cmd(6, {106: 18, 104: 6}, ps=4),
+        ]
+        cmds_w3_hi = [
+            _make_cmd(1, {101: 42, 105: 14}, mate_ids=[1045, 1011], mate_count=2, is_manager=True, fail_rate=0, ps=-26),
+            _make_cmd(6, {106: 18, 104: 6}, ps=4),
+        ]
+        for s_tag, strat in (("store_0.48", store_strat), ("custom_0.38", custom_38)):
+            scored_low = ev.score_training_turn(st_w3, cmds_w3_low, strat)
+            adv_low = ev._eval_weekday_stamina_potion_advice(st_w3, st_w3["store_items"], scored_low, strategy=strat)
+            self.assertIsNotNone(adv_low, f"{s_tag} ps=38 高危局应正常推荐买纯精力饮料救场")
+            self.assertGreater(float(adv_low["net_ev"]), 20.0)
+
+            st_w3_hi = dict(st_w3, ps=70)
+            scored_hi = ev.score_training_turn(st_w3_hi, cmds_w3_hi, strat)
+            adv_hi = ev._eval_weekday_stamina_potion_advice(st_w3_hi, st_w3_hi["store_items"], scored_hi, strategy=strat)
+            self.assertIsNone(adv_hi, f"{s_tag} ps=70 健康局不得误推买药")
+
+        # 3) 剧情事件回体解耦：0.48 与 0.38 下事件 #70 (+40体) EV 与 0.68 基准严格一致，不被腰斩
+        st_ev_mid = _make_state(
+            main_id=1002,
+            teammates=[1045, 1011, 1006, 1038],
+            exp_round=11,
+            round_no=8,
+            round_type=1,
+            weekend_day=0,
+            ps=55,
+            ps_max=130,
+            gold=200,
+        )
+        ev_48 = ev.evaluate_story_event("70", "器材加成-70熟练度", st_ev_mid, store_strat, self.event_db)
+        ev_38 = ev.evaluate_story_event("70", "器材加成-70熟练度", st_ev_mid, custom_38, self.event_db)
+        ev_68 = ev.evaluate_story_event("70", "器材加成-70熟练度", st_ev_mid, store_ref_68, self.event_db)
+        s48 = {int(o["b_idx"]): o["ev"] for o in ev_48["scored_options"]}
+        s38 = {int(o["b_idx"]): o["ev"] for o in ev_38["scored_options"]}
+        s68 = {int(o["b_idx"]): o["ev"] for o in ev_68["scored_options"]}
+        self.assertAlmostEqual(s48[1], s68[1], places=2)
+        self.assertAlmostEqual(s38[1], s68[1], places=2)
 
 
 if __name__ == "__main__":

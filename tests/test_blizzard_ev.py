@@ -1230,11 +1230,13 @@ class TestBlizzardWeekendShopGashaMinigame(unittest.TestCase):
         self.assertEqual(c_50["lamp_next_event"], "6101002")
         self.assertEqual(c_50["weekday_next_turn_heal"], 40)
 
-        # 2) 已触发 6101002 且满 70 熟 -> 推进至 6101004 (+60体)；全触发后彻底清零
+        # 2) 已触发 6101002 且满 70 熟 -> 推进至 6101004 (+70体)；全触发后彻底清零
         st_70 = _make_blizzard_state(chapter_cfg_id=6, exp_round=16, round=11, lamp_trammel=70, lamp_fired_events={"6101002"})
         c_70 = ev.get_upcoming_schedule_context(st_70)
         self.assertEqual(c_70["lamp_next_event"], "6101004")
-        self.assertEqual(c_70["weekday_next_turn_heal"], 60)
+        self.assertEqual(c_70["weekday_next_turn_heal"], 70)
+        self.assertEqual(c_70["weekday_next_turn_choice_heal"], 70)
+        self.assertEqual(c_70["weekday_next_turn_auto_heal"], 0)
 
         st_done = _make_blizzard_state(
             chapter_cfg_id=6,
@@ -1258,7 +1260,90 @@ class TestBlizzardWeekendShopGashaMinigame(unittest.TestCase):
         st_er22 = _make_blizzard_state(chapter_cfg_id=7, exp_round=22, round=15, lamp_trammel=80, lamp_fired_events={"6101002"})
         c_er22 = ev.get_upcoming_schedule_context(st_er22)
         self.assertEqual(c_er22["lamp_next_event"], "6101004")
-        self.assertEqual(c_er22["weekday_next_turn_heal"], 60)
+        self.assertEqual(c_er22["weekday_next_turn_heal"], 70)
+
+    def test_queued_choice_heal_never_zeroes_story_stamina_ev_and_keeps_concavity(self):
+        """回归：次日排队多选一回体事件 (6101004/ID71) 不得硬平移截顶把训前事件有效回体算成 EV 0，且全区保持严格凹性与档位支配。"""
+        strat = _base_strategy()
+        # 1) 实机复现：ch6 R11 触发 50 熟 6101002，ps=106/130 (实回+24)，小灯已 70 熟（次日排队 6101004）
+        st_106 = _make_blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=11,
+            round=10,
+            round_type=1,
+            ps=106,
+            ps_max=130,
+            gold=217,
+            has_lamp=True,
+            lamp_trammel=70,
+            lamp_fired_events={"6101002"},
+            props={k: 450 for k in range(101, 107)},
+            prop_max={k: 1800 for k in range(101, 107)},
+        )
+        res_106 = ev.evaluate_story_event("6101002", "薪火之灯-50熟练度", st_106, strat, {})
+        evs_106 = {o["b_idx"]: o["ev"] for o in res_106["scored_options"]}
+        self.assertGreaterEqual(evs_106["2"], 4.5, f"实回+24精力不得因次日6101004被清零: {evs_106}")
+        self.assertLess(evs_106["2"], evs_106["3"], f"106体次日有6101004时仍应推荐+40金币: {evs_106}")
+
+        # 2) 中低体零溢出守卫：ps=74/82 时 +40 精力回体绝不得被次日 +70 排队事件清零
+        for ps_mid in (74, 82):
+            st_mid = dict(st_106, ps=ps_mid)
+            res_mid = ev.evaluate_story_event("6101002", "薪火之灯-50熟练度", st_mid, strat, {})
+            evs_mid = {o["b_idx"]: o["ev"] for o in res_mid["scored_options"]}
+            self.assertGreaterEqual(evs_mid["2"], 12.0, f"ps={ps_mid} 零溢出+40回体应有显著正EV: {evs_mid}")
+
+        # 3) 强制每晚自动回体 (+30/晚, state 308)：训前事件扣除本回合 1 训耗体缓冲，ps=106 实回+24 同样不得清零
+        st_regen = _make_blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=11,
+            round=10,
+            round_type=1,
+            ps=106,
+            ps_max=130,
+            gold=217,
+            has_lamp=True,
+            lamp_trammel=50,
+            lamp_fired_events={"6101002"},
+            active_states={308},
+            state_rounds={308: 3},
+            props={k: 450 for k in range(101, 107)},
+            prop_max={k: 1800 for k in range(101, 107)},
+        )
+        ctx_regen = ev.get_upcoming_schedule_context(st_regen, strategy=strat)
+        self.assertEqual(ctx_regen["weekday_next_turn_auto_heal"], 30)
+        self.assertEqual(ctx_regen["weekday_next_turn_choice_heal"], 0)
+        res_regen = ev.evaluate_story_event("6101002", "薪火之灯-50熟练度", st_regen, strat, {})
+        evs_regen = {o["b_idx"]: o["ev"] for o in res_regen["scored_options"]}
+        self.assertGreaterEqual(evs_regen["2"], 10.0, f"每晚+30回体下训前106体实回+24不应撞顶归零: {evs_regen}")
+
+        # 4) 全定义域严格单调、严格凹性与三档斜率单调支配 (dry >= +30 >= +40 >= +70)
+        for er_c in (3, 10, 16, 22, 30, 37):
+            st_dry = _make_blizzard_state(
+                chapter_cfg_id=6, exp_round=er_c, round=max(1, er_c - 2), round_type=1,
+                ps=80, ps_max=140, has_lamp=True, lamp_trammel=100,
+                lamp_fired_events={"6101002", "6101004", "6101006"},
+            )
+            ctx_dry = dict(ev.get_upcoming_schedule_context(st_dry, strategy=strat), weekday_next_turn_auto_heal=0, weekday_next_turn_choice_heal=0)
+            ctx_30 = dict(ctx_dry, weekday_next_turn_choice_heal=30)
+            ctx_40 = dict(ctx_dry, weekday_next_turn_choice_heal=40)
+            ctx_70 = dict(ctx_dry, weekday_next_turn_choice_heal=70)
+            for tag, cx in (("dry", ctx_dry), ("c30", ctx_30), ("c40", ctx_40), ("c70", ctx_70)):
+                vals = [ev.calc_stamina_potential(p, st_dry, sched_ctx=cx, is_weekend=False, strategy=strat) for p in range(141)]
+                for p in range(140):
+                    self.assertGreaterEqual(vals[p + 1], vals[p], f"ER={er_c} {tag} ps={p} 必须单调非减")
+                for p in range(1, 140):
+                    d_left = round(vals[p] - vals[p - 1], 4)
+                    d_right = round(vals[p + 1] - vals[p], 4)
+                    self.assertLessEqual(d_right, d_left + 1e-6, f"ER={er_c} {tag} ps={p} 违反凹性: {d_left} -> {d_right}")
+            for p in range(140):
+                sl_dry = ev.calc_stamina_potential_delta(p, p + 1, st_dry, sched_ctx=ctx_dry, is_weekend=False, strategy=strat)
+                sl_30 = ev.calc_stamina_potential_delta(p, p + 1, st_dry, sched_ctx=ctx_30, is_weekend=False, strategy=strat)
+                sl_40 = ev.calc_stamina_potential_delta(p, p + 1, st_dry, sched_ctx=ctx_40, is_weekend=False, strategy=strat)
+                sl_70 = ev.calc_stamina_potential_delta(p, p + 1, st_dry, sched_ctx=ctx_70, is_weekend=False, strategy=strat)
+                self.assertGreaterEqual(sl_dry, sl_30 - 1e-6)
+                self.assertGreaterEqual(sl_30, sl_40 - 1e-6)
+                self.assertGreaterEqual(sl_40, sl_70 - 1e-6)
+                self.assertGreater(sl_70, 0.0, f"ER={er_c} ps={p} 多选一排队不得把未满体边际斜率清零")
 
 
 class TestBlizzardSnowLanternEconomyAndBlindGasha(unittest.TestCase):
@@ -3186,6 +3271,107 @@ class TestBlizzardLampSmoothAndBuildingLv369Calibration(unittest.TestCase):
         specs_a1, _ = hb.build_badges_for_mode("store", st_after1, last_wk_adv=adv_after1, strategy=strat)
         cl_a1 = [(sp["left"], sp["right"]) for sp in specs_a1 if sp.get("row_group") == "store_checklist"]
         self.assertEqual(cl_a1, [("0金·速领", "买5赠礼"), ("买", "专属饮料++ · 130金")])
+
+    def test_blizzard_all_archetypes_low_synergy_rest_and_potion_stat_ev_1200(self):
+        """2026-12-26 守卫：
+        1) 四流派雪原 W2 低顺局：ps=65 (0% 失败) 全部严禁推休息，ps=40 (高危失败) 全部正常推休息；
+        2) estimate_potion_stat_ev 传 strategy 时按 calc_stat_gain_ev 1200 分段加权，strategy=None 维持裸当量。
+        """
+        import json
+        strat_names = ("training_flow", "store_flow", "gacha_flow", "minigame_flow")
+        strats = {}
+        for sname in strat_names:
+            with open(os.path.join(PROJECT_ROOT, "strategies", f"{sname}.json"), encoding="utf-8") as f:
+                strats[sname] = json.load(f)
+
+        # 1) 雪原 W2 (exp_r=10, 低顺无彩无经理、仅常规基础面板 +12 建材)
+        base_st = _make_blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=10,
+            round=7,
+            round_type=1,
+            ps=65,
+            ps_max=130,
+            gold=220,
+            temperature=-5,
+            building_levels_by_mat={21: 1, 22: 1, 23: 1},
+            building_materials={21: 6, 22: 6, 23: 6},
+            props={k: 450 for k in range(101, 107)},
+            prop_max={k: 1800 for k in range(101, 107)},
+            has_lamp=True,
+            lamp_trammel=80,
+            lamp_awake_level=3,
+        )
+        cmds_65 = [
+            _make_cmd(1, gains={101: 22, 105: 7}, mate_ids=[1045], mate_count=1, ps=-24, fail_rate=0, currency_tbl={21: 12}),
+            _make_cmd(2, gains={102: 20, 106: 6}, ps=-22, fail_rate=0, currency_tbl={22: 12}),
+            _make_cmd(3, gains={103: 18, 101: 6}, ps=-22, fail_rate=0, currency_tbl={23: 12}),
+            _make_cmd(4, gains={104: 18, 102: 6}, ps=-22, fail_rate=0, currency_tbl={21: 12}),
+            _make_cmd(5, gains={105: 18, 103: 6}, ps=-22, fail_rate=0, currency_tbl={22: 12}),
+            _make_cmd(6, gains={106: 14, 104: 5}, ps=4, fail_rate=0, currency_tbl={23: 12}),
+        ]
+        cmds_40 = [
+            _make_cmd(1, gains={101: 22, 105: 7}, mate_ids=[1045], mate_count=1, ps=-24, fail_rate=25, currency_tbl={21: 12}),
+            _make_cmd(2, gains={102: 20, 106: 6}, ps=-22, fail_rate=25, currency_tbl={22: 12}),
+            _make_cmd(3, gains={103: 18, 101: 6}, ps=-22, fail_rate=25, currency_tbl={23: 12}),
+            _make_cmd(4, gains={104: 18, 102: 6}, ps=-22, fail_rate=25, currency_tbl={21: 12}),
+            _make_cmd(5, gains={105: 18, 103: 6}, ps=-22, fail_rate=25, currency_tbl={22: 12}),
+            _make_cmd(6, gains={106: 14, 104: 5}, ps=4, fail_rate=0, currency_tbl={23: 12}),
+        ]
+        for sname in strat_names:
+            st_65 = dict(base_st, ps=65)
+            scored_65 = ev.score_training_turn(st_65, cmds_65, strats[sname])
+            self.assertNotEqual(
+                scored_65[0]["idx"],
+                0,
+                f"{sname} 在雪原 W2 ps=65 (0%失败) 不得误推休息: top={scored_65[:2]}",
+            )
+            st_40 = dict(base_st, ps=40)
+            scored_40 = ev.score_training_turn(st_40, cmds_40, strats[sname])
+            self.assertEqual(
+                scored_40[0]["idx"],
+                0,
+                f"{sname} 在雪原 W2 ps=40 (高危失败) 应正常推休息: top={scored_40[:2]}",
+            )
+
+        # 2) estimate_potion_stat_ev 1200 分段加权校验（strategy=None 维持裸当量 45.0 / 33.0 / 0.0）
+        st_ppa = _make_blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=28,
+            round=19,
+            store_ppa={2: 20, 3: 50},
+            prop_max={k: 2200 for k in range(101, 107)},
+        )
+        meta_200 = ev._get_store_item_meta(31200, st_ppa)
+        rec_ids = set(ev.get_char_rec_stats(st_ppa))
+        st_under = dict(
+            st_ppa,
+            props={k: (700 if k in rec_ids else 1800) for k in range(101, 107)},
+            prop_max={k: (2200 if k in rec_ids else 1800) for k in range(101, 107)},
+        )
+        st_over = dict(
+            st_ppa,
+            props={k: (1350 if k in rec_ids else 1800) for k in range(101, 107)},
+            prop_max={k: (2200 if k in rec_ids else 1800) for k in range(101, 107)},
+        )
+        st_full = dict(
+            st_ppa,
+            props={k: (1800 if k in rec_ids else 900) for k in range(101, 107)},
+            prop_max={k: (1800 if k in rec_ids else 2200) for k in range(101, 107)},
+        )
+        st_10 = dict(st_under, store_ppa={2: 10, 3: 10})
+        # strategy=None 严格维持裸当量 45.0 / 33.0 / 0.0
+        self.assertEqual(ev.estimate_potion_stat_ev(meta_200, st_under), 45.0)
+        self.assertEqual(ev.estimate_potion_stat_ev(meta_200, st_10), 33.0)
+        self.assertEqual(ev.estimate_potion_stat_ev(meta_200, st_full), 0.0)
+        # strategy!=None：未超 1200（终局难破 1200）按 1200 分段加权严格高于裸当量 45.0；已超 1200 折半锚定 45.0（不重复折半）
+        ev_under = ev.estimate_potion_stat_ev(meta_200, st_under, strategy=strats["store_flow"])
+        ev_over = ev.estimate_potion_stat_ev(meta_200, st_over, strategy=strats["store_flow"])
+        ev_full = ev.estimate_potion_stat_ev(meta_200, st_full, strategy=strats["store_flow"])
+        self.assertGreater(ev_under, 45.0)
+        self.assertGreater(ev_under, ev_over)
+        self.assertAlmostEqual(ev_over, 45.0, places=1)
+        self.assertEqual(ev_full, 0.0)
 
 
 if __name__ == "__main__":

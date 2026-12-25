@@ -3,7 +3,7 @@
   "archetype": "minigame",
   "experimental": true,
   "version": "0.15.0-exp",
-  "description": "v0.15.0-exp 实验性小游戏流底座：针对「四拖一」低合训倍率下调平日器材与设施乘区，凸显追经理老虎机与哨子同框；完整建模毒岛/稻叶加法底数 × 林原/绿川乘法倍率、稻叶+林原叠层复利期权、远野幸运台与常规周日街机双打路线（尚未经实机全量校准）",
+  "description": "v0.15.0-exp 实验性小游戏流底座：针对「四拖一」低合训倍率下调平日器材与设施乘区，凸显追经理老虎机与哨子同框；校准平日体力势能（0.54，与买药/事件补给 0.75 解耦）以抑制雪原低顺局误推休息，完整建模毒岛/稻叶加法底数 × 林原/绿川乘法倍率、稻叶+林原叠层复利期权、远野幸运台与常规周日街机双打路线",
   "pre_game": {
     "note_selection": {
       "prefer_high_note_rank": true,
@@ -77,14 +77,14 @@
     "weekday_rest_ps_unit_ev": 1.05,
     "cap_proximity_decay_start_ratio": 0.92,
     "under_cap_catchup_bonus": 1.0,
-    "stamina_potential_scale_weekday": 0.76,
+    "stamina_potential_scale_weekday": 0.54,
     "stamina_potential_scale_weekend": 0.75,
     "weekend_target_ps_offset": -12,
     "friday_work_ps_floor": 0,
     "lock_train_penalty_scale": 0.45,
     "minigame_flat_add_fallback": 22.0,
     "minigame_pct_mult_fallback": 1.22,
-    "manager_bar_notes": "老虎机单格固定 28.5 EV 不吃合训倍率，manager_milestone_scale=0.65；周六/周日双打街机几乎不额外耗体（friday_work_ps_floor=0），温和下调体力势能（0.76/0.75）以支撑高频电玩城现金流"
+    "manager_bar_notes": "老虎机单格固定 28.5 EV 不吃合训倍率，manager_milestone_scale=0.65；周六/周日双打街机几乎不额外耗体（friday_work_ps_floor=0），将平日体力势能校准为 0.54（买药/事件自动解耦走周末补给标尺 0.75）以支撑高频电玩城现金流并杜绝高体误休"
   },
   "risk_control": {
     "max_acceptable_fail_rate": 15,
