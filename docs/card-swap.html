@@ -19,7 +19,7 @@
     })();
   </script>
   <title>球星杂志在线换卡 · HoopCoach</title>
-  <meta name="description" content="《篮球少女：飞跃巅峰》S2 雪原球星杂志免安装在线换卡工具：点开好友换卡链接、上传截图自动识图去重 8/8 套，当场算出彩/金/银同稀有度 1:1 双向撮合清单，100% 本地浏览器离线运行。" />
+  <meta name="description" content="《篮球少女：飞跃巅峰》球星杂志免安装在线换卡工具：点开好友换卡链接、上传截图自动识图去重，当场算出彩/金/银同稀有度 1:1 双向撮合清单，纯本地浏览器运行。" />
   <link rel="canonical" href="https://ejuneg.github.io/HoopCoach/card-swap.html" />
   <link rel="icon" type="image/png" href="./assets/site/logo.png" />
   <style>
@@ -1034,15 +1034,133 @@
     .legend-swatch.is-owned { background: var(--tile-owned-bg); color: var(--tile-owned-fg); }
     .legend-swatch.is-extra { background: var(--tile-extra-bg); color: var(--tile-extra-fg); }
 
-    /* ── 8 套特刊 2×5 卡格网格 ── */
+    /* ── 分享 Popover 与多套筛选条 ── */
+    .share-popover {
+      padding: 6px;
+      min-width: 210px;
+      border-radius: 12px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text);
+      box-shadow: 0 10px 30px rgba(12, 20, 38, 0.18);
+    }
+
+    .share-popover:is(:popover-open, .is-open) {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    @supports not selector(:popover-open) {
+      .share-popover:not(.is-open) { display: none; }
+      .share-popover.is-open {
+        position: fixed;
+        inset: 50% auto auto 50%;
+        transform: translate(-50%, -50%);
+        z-index: 60;
+      }
+    }
+
+    @supports (position-area: block-end) {
+      .share-popover {
+        inset: auto;
+        margin: 0;
+        margin-block-start: 6px;
+        position-area: block-end span-inline-start;
+        position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+      }
+    }
+
+    .popover-item {
+      width: 100%;
+      text-align: left;
+      padding: 8px 10px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 650;
+      color: var(--text);
+      transition: background 120ms ease;
+    }
+
+    .popover-item:hover { background: var(--surface-3); }
+
+    .popover-divider {
+      height: 1px;
+      margin: 4px;
+      background: var(--border);
+    }
+
+    .popover-field {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      padding: 4px 6px 6px;
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text-muted);
+    }
+
+    .popover-field .nickname-input {
+      width: 100%;
+    }
+
+    .matrix-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-top: 12px;
+    }
+
+    .filter-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px;
+      border-radius: 9px;
+      background: var(--surface-3);
+      border: 1px solid var(--border);
+    }
+
+    .filter-pill {
+      padding: 4px 10px;
+      border-radius: 7px;
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text-muted);
+      transition: background 120ms ease, color 120ms ease;
+    }
+
+    .filter-pill:hover { color: var(--text); }
+    .filter-pill.active {
+      background: var(--surface);
+      color: var(--text);
+      box-shadow: 0 1px 2px rgba(22, 34, 56, 0.08);
+    }
+
     .sets-grid {
       display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
+      grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
       gap: 12px;
       margin-top: 12px;
     }
 
-    @media (max-width: 860px) {
+    .sets-grid.is-scrollable {
+      max-height: 540px;
+      overflow-y: auto;
+      padding-right: 4px;
+    }
+
+    .sets-empty {
+      grid-column: 1 / -1;
+      padding: 22px;
+      text-align: center;
+      font-size: 13px;
+      color: var(--text-dim);
+    }
+
+    @media (max-width: 640px) {
       .sets-grid {
         grid-template-columns: 1fr;
       }
@@ -1378,6 +1496,81 @@
       }
     }
 
+    .dropzone-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      flex-shrink: 0;
+    }
+
+    .kbd-chip {
+      display: inline-flex;
+      align-items: center;
+      padding: 0 5px;
+      margin-left: 5px;
+      border-radius: 5px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text-dim);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 10.5px;
+      font-weight: 700;
+      line-height: 1.5;
+    }
+
+    .cov-strip {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      width: 100%;
+    }
+
+    .cov-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 8px 3px 4px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--text);
+      line-height: 1.2;
+    }
+
+    .cov-item.is-done {
+      border-color: color-mix(in srgb, var(--green) 40%, var(--border));
+      background: color-mix(in srgb, var(--green-soft) 65%, var(--surface));
+    }
+
+    .cov-item.is-pending {
+      border-style: dashed;
+      background: transparent;
+      color: var(--text-dim);
+      opacity: 0.72;
+    }
+
+    .cov-avatar {
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      object-fit: cover;
+      object-position: center 20%;
+    }
+
+    .cov-item.is-pending .cov-avatar {
+      filter: grayscale(0.75);
+    }
+
+    .cov-check {
+      font-size: 10.5px;
+      font-weight: 900;
+      color: var(--green);
+    }
+
     [hidden] { display: none !important; }
   </style>
 </head>
@@ -1388,11 +1581,10 @@
         <img class="brand-logo" src="./assets/site/logo.png" alt="HoopCoach" width="34" height="34" />
         <div class="brand-text">
           <span class="brand-title">球星杂志<em>换卡助手</em></span>
-          <span class="brand-sub" id="book-subtitle">S2 雪原球星杂志 · 8 套共 80 张</span>
+          <span class="brand-sub" id="book-subtitle">S2 雪原球星杂志</span>
         </div>
       </div>
       <div class="topbar-actions">
-        <span class="offline-pill">本地离线 · 零上传</span>
         <button type="button" class="theme-btn" id="theme-toggle" aria-label="切换浅色或暗色主题">
           <span class="icon-moon" aria-hidden="true">🌙</span>
           <span class="icon-sun" aria-hidden="true">☀️</span>
@@ -1403,7 +1595,7 @@
   </header>
 
   <main class="container">
-    <!-- 1. 对换对象区（自动解析 URL hash，或粘贴好友短码/链接/扫描对方截图） -->
+    <!-- 1. 对换好友 -->
     <section class="panel partner-panel" aria-label="对换好友">
       <div id="partner-active-view" class="partner-active" hidden>
         <div class="partner-identity">
@@ -1415,23 +1607,24 @@
         </div>
         <div class="partner-controls">
           <button type="button" class="btn btn-sm btn-soft" id="btn-view-partner">看对方卡集</button>
-          <button type="button" class="btn btn-sm btn-soft" id="btn-switch-partner">换一位朋友</button>
+          <button type="button" class="btn btn-sm btn-soft" id="btn-switch-partner">换一位</button>
           <button type="button" class="btn btn-sm btn-danger-ghost" id="btn-clear-partner">清除</button>
         </div>
       </div>
 
       <div id="partner-input-wrap">
         <form id="partner-form" class="partner-form" autocomplete="off">
-          <label class="sr-only" for="partner-code-input">粘贴朋友的换卡短码或链接</label>
+          <label class="sr-only" for="partner-code-input">粘贴朋友的换卡码或链接</label>
           <input
             id="partner-code-input"
             class="text-input"
             type="text"
-            placeholder="粘贴朋友的 HC2- 短码、换卡链接或整段微信消息…"
+            placeholder="粘贴朋友的换卡码或链接…"
             spellcheck="false"
           />
           <button type="submit" class="btn btn-accent">开始比对</button>
-          <button type="button" class="btn btn-soft" id="btn-scan-partner-img" title="直接上传朋友发来的卡集截图">📷 识对方截图</button>
+          <button type="button" class="btn btn-soft" id="btn-scan-partner-img">选对方截图</button>
+          <button type="button" class="btn btn-soft" id="btn-paste-partner-img">粘贴对方图</button>
         </form>
         <input id="partner-file-input" type="file" accept="image/*" multiple hidden />
       </div>
@@ -1439,12 +1632,11 @@
       <p id="partner-error" class="inline-error" role="alert" hidden></p>
     </section>
 
-    <!-- 2. 双向同稀有度撮合清单（载入好友后展现） -->
-    <section id="swap-section" class="panel" aria-label="同稀有度双向撮合" hidden>
+    <!-- 2. 双向换卡清单（载入好友后展现） -->
+    <section id="swap-section" class="panel" aria-label="双向换卡清单" hidden>
       <div class="panel-head">
         <div class="panel-title-group">
           <h2 class="panel-title">双向换卡清单</h2>
-          <span class="panel-sub">同稀有度 1:1 优先 · 凑齐整套排最前</span>
         </div>
         <div class="swap-mode-btns" id="swap-mode-btns" hidden>
           <button type="button" class="btn btn-sm btn-soft" id="btn-select-fair">推荐 1:1</button>
@@ -1454,7 +1646,7 @@
       </div>
 
       <div id="swap-need-mine" class="swap-empty-prompt" hidden>
-        <span>👇 在下方传 1～2 张「分享我的卡集」截图，或直接点 2×5 格子录入你的卡集，立刻算出彩/金/银双向互换清单。</span>
+        <span>在下方导入你的卡集截图或点格录入，即可自动算出可换清单。</span>
       </div>
 
       <div id="swap-result-wrap" hidden>
@@ -1470,75 +1662,87 @@
           </div>
           <label class="inline-check">
             <input type="checkbox" id="chk-append-code" checked />
-            <span>话术末尾附带我的 27 字换卡码</span>
+            <span>附带我的换卡码</span>
           </label>
           <div class="action-row">
-            <button type="button" class="btn btn-primary" id="btn-copy-msg" command="--copy" commandfor="swap-msg-preview">📋 复制换卡话术</button>
-            <button type="button" class="btn" id="btn-copy-link-swap">🔗 复制我的换卡链接</button>
-            <button type="button" class="btn" id="btn-copy-code-swap">🔑 复制 27 字短码</button>
-            <button type="button" class="btn" id="btn-export-png-swap">🖼️ 导出全景图</button>
-            <button type="button" class="btn btn-accent" id="btn-open-writeoff">✅ 换完销账</button>
-            <button type="button" class="btn btn-undo" id="btn-undo-writeoff" hidden>↩ 撤销销账</button>
+            <button type="button" class="btn btn-primary" id="btn-copy-msg" command="--copy" commandfor="swap-msg-preview">复制换卡清单</button>
+            <button type="button" class="btn btn-soft" id="btn-open-writeoff">换完销账</button>
+            <button type="button" class="btn btn-undo" id="btn-undo-writeoff" hidden>撤销销账</button>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- 3. 我的卡集（截图自动去重识别 + 2×5 点击手录 + 分享/导出） -->
+    <!-- 3. 我的卡集 -->
     <section class="panel" id="my-collection-section" aria-label="我的卡集">
       <div class="panel-head">
         <div class="panel-title-group">
           <h2 class="panel-title">我的卡集</h2>
-          <span class="panel-sub" id="my-summary-text">已集 0/80 · 多余可送 0</span>
+          <span class="panel-sub" id="my-summary-text"></span>
         </div>
         <div class="action-row">
-          <button type="button" class="btn btn-sm btn-undo" id="btn-undo-writeoff-my" hidden>↩ 撤销销账</button>
-          <button type="button" class="btn btn-sm btn-danger-ghost" id="btn-open-clear" hidden>清空重录</button>
+          <button type="button" class="btn btn-sm btn-undo" id="btn-undo-writeoff-my" hidden>撤销</button>
+          <button type="button" class="btn btn-sm btn-primary" id="btn-upload-my">导入截图</button>
+          <button type="button" class="btn btn-sm btn-soft" id="btn-share-menu" popovertarget="share-popover">分享 ▾</button>
+          <div id="share-popover" popover="auto" class="share-popover">
+            <button type="button" class="popover-item" id="btn-copy-link-my">复制换卡链接</button>
+            <button type="button" class="popover-item" id="btn-copy-code-my">复制换卡码</button>
+            <button type="button" class="popover-item" id="btn-export-png-my">导出全景图</button>
+            <div class="popover-divider"></div>
+            <label class="popover-field">
+              <span>我的昵称</span>
+              <input id="my-name-input" class="nickname-input" type="text" maxlength="20" placeholder="选填，发链接显示" />
+            </label>
+          </div>
+          <button type="button" class="btn btn-sm btn-soft" id="btn-toggle-my-grid" hidden>收起</button>
+          <button type="button" class="btn btn-sm btn-danger-ghost" id="btn-open-clear" hidden>清空</button>
         </div>
       </div>
 
-      <div id="dropzone" class="dropzone">
-        <div class="dropzone-copy">
-          <span class="dropzone-title" id="dropzone-title">导入「分享我的卡集」截图</span>
-          <span class="dropzone-hint" id="dropzone-hint">支持多选 / 拖拽 / Ctrl+V 贴图，多张重叠截图自动去重拼齐 8/8，图片不离开本机</span>
+      <input id="my-file-input" type="file" accept="image/*" multiple hidden />
+
+      <div id="dropzone" class="dropzone" style="flex-direction:column;align-items:stretch;gap:10px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+          <div class="dropzone-copy">
+            <span class="dropzone-title" id="dropzone-title">导入你的卡集截图（支持一次选 2 张）</span>
+            <span class="dropzone-hint" id="dropzone-hint">兼容游戏内「分享我的卡集」与「生成分享图」，可点选文件、拖入此框或直接粘贴</span>
+          </div>
+          <div class="dropzone-actions">
+            <button type="button" class="btn btn-sm btn-primary" id="btn-drop-upload-my">选择截图（可多选）</button>
+            <button type="button" class="btn btn-sm btn-soft" id="btn-drop-paste-my">粘贴剪贴板截图<kbd class="kbd-chip" aria-hidden="true">Ctrl+V</kbd></button>
+          </div>
         </div>
-        <div class="dropzone-actions">
-          <button type="button" class="btn btn-primary" id="btn-upload-my">📷 选图识别</button>
-        </div>
-        <input id="my-file-input" type="file" accept="image/*" multiple hidden />
+        <div class="cov-strip" id="my-cov-strip" aria-label="8 套特刊录入进度"></div>
       </div>
 
-      <div class="my-toolbar">
-        <label class="nickname-box">
-          <span>我的昵称</span>
-          <input id="my-name-input" class="nickname-input" type="text" maxlength="20" placeholder="选填，发链接显示" />
-        </label>
-        <div class="action-row">
-          <button type="button" class="btn btn-accent btn-sm" id="btn-copy-link-my">🔗 复制换卡链接发朋友</button>
-          <button type="button" class="btn btn-sm" id="btn-copy-code-my">🔑 复制短码</button>
-          <button type="button" class="btn btn-sm" id="btn-export-png-my">🖼️ 导出 1 张全景图</button>
+      <div id="my-grid-wrap">
+        <div class="matrix-toolbar">
+          <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
+            <div class="filter-group" id="my-filter-group" role="group" aria-label="筛选特刊">
+              <button type="button" class="filter-pill active" data-my-filter="all">全部</button>
+              <button type="button" class="filter-pill" data-my-filter="incomplete">未齐</button>
+              <button type="button" class="filter-pill" data-my-filter="extra">可送</button>
+            </div>
+            <div class="filter-group" id="my-wave-group" role="group" aria-label="按波次筛选" hidden></div>
+          </div>
+          <div class="legend-items" style="font-size:12px;color:var(--text-muted);font-weight:650;">
+            <span class="legend-item"><span class="legend-swatch is-missing"></span>缺</span>
+            <span class="legend-item"><span class="legend-swatch is-owned"></span>有</span>
+            <span class="legend-item"><span class="legend-swatch is-extra">多</span>可送</span>
+          </div>
         </div>
-      </div>
 
-      <div class="legend-bar">
-        <div class="legend-items">
-          <span class="legend-item"><span class="legend-swatch is-missing"></span>缺</span>
-          <span class="legend-item"><span class="legend-swatch is-owned"></span>有(不送)</span>
-          <span class="legend-item"><span class="legend-swatch is-extra">多</span>多(可送)</span>
-        </div>
-        <span>点格子切换：缺 → 有 → 多 · 底条 1~4银 / 5~8金 / 9~10彩</span>
+        <div class="sets-grid" id="my-sets-grid"></div>
       </div>
-
-      <div class="sets-grid" id="my-sets-grid"></div>
     </section>
 
     <footer class="site-footer">
-      <span>纯前端本地运行 · 卡集自动保存在当前浏览器 · 零安装零侵入</span>
+      <span>纯本地浏览器运行 · 不上传任何图片</span>
       <a class="back-home-link" href="./">← 返回 HoopCoach 官网</a>
     </footer>
   </main>
 
-  <!-- 换完一键销账确认弹窗 -->
+  <!-- 换完销账确认弹窗 -->
   <dialog id="writeoff-dialog" closedby="any" aria-labelledby="writeoff-title">
     <div class="dialog-head">
       <h1 class="dialog-title" id="writeoff-title">确认换完销账</h1>
@@ -1572,7 +1776,7 @@
       <button type="button" class="dialog-close" data-close-dialog="clear-dialog" aria-label="关闭">✕</button>
     </div>
     <div class="dialog-body">
-      <p style="margin:0;color:var(--text-muted);font-size:14px;">这会把当前浏览器里保存的 80 张卡集重置为空，对方卡集不受影响。</p>
+      <p id="clear-desc" style="margin:0;color:var(--text-muted);font-size:14px;">将重置当前浏览器保存的我的卡集，对方记录不受影响。</p>
     </div>
     <div class="dialog-foot">
       <button type="button" class="btn btn-soft" data-close-dialog="clear-dialog" autofocus>取消</button>
@@ -1599,6 +1803,8 @@
       extractSharePayloadFromText,
       formatSwapMessage,
       getBook,
+      getBookSubtitle,
+      getBookWaves,
       getSlotRarity,
       normalizeCoveredSets,
       normalizeStates,
@@ -1612,12 +1818,17 @@
 
     const STORAGE_KEY = "hoopcoach_card_swap_v1";
     const THEME_KEY = "hc-card-swap-theme";
+    const SUPPORTS_POPOVER = typeof HTMLElement !== "undefined" && Object.hasOwn(HTMLElement.prototype, "popover");
     const book = getBook(DEFAULT_BOOK_ID);
+    const bookWaves = getBookWaves(book);
 
     // ---------- 状态 ----------
     let myStates = createEmptyStates(book);
     let myCoveredSets = new Array(book.sets.length).fill(false);
     let myName = "";
+    let myGridExpanded = true;
+    let myFilter = "all"; // "all" | "incomplete" | "extra"
+    let myWave = 0; // 0 = 全部波次
     let partner = null; // { name, states, coveredSets, code }
     let partnerInputOpen = false;
     let currentPlan = null;
@@ -1649,14 +1860,45 @@
     const elBtnUndoMy = $("btn-undo-writeoff-my");
     const elBtnOpenWriteoff = $("btn-open-writeoff");
 
+    const elMySection = $("my-collection-section");
     const elMySummaryText = $("my-summary-text");
+    const elBtnUploadMy = $("btn-upload-my");
+    const elBtnToggleMyGrid = $("btn-toggle-my-grid");
     const elBtnOpenClear = $("btn-open-clear");
+    const elSharePopover = $("share-popover");
     const elDropzone = $("dropzone");
     const elDropzoneTitle = $("dropzone-title");
     const elDropzoneHint = $("dropzone-hint");
+    const elMyCovStrip = $("my-cov-strip");
+    const elMyGridWrap = $("my-grid-wrap");
+    const elMyFilterGroup = $("my-filter-group");
+    const elMyWaveGroup = $("my-wave-group");
     const elMyFileInput = $("my-file-input");
     const elMyNameInput = $("my-name-input");
     const elMySetsGrid = $("my-sets-grid");
+
+    function closeSharePopover() {
+      if (!elSharePopover) return;
+      if (SUPPORTS_POPOVER && typeof elSharePopover.hidePopover === "function") {
+        try {
+          if (elSharePopover.matches(":popover-open")) elSharePopover.hidePopover();
+        } catch (_) {}
+      } else {
+        elSharePopover.classList.remove("is-open");
+      }
+    }
+
+    if (!SUPPORTS_POPOVER) {
+      $("btn-share-menu").addEventListener("click", (e) => {
+        e.stopPropagation();
+        elSharePopover.classList.toggle("is-open");
+      });
+      document.addEventListener("click", (e) => {
+        if (!e.target.closest("#share-popover") && !e.target.closest("#btn-share-menu")) {
+          elSharePopover.classList.remove("is-open");
+        }
+      });
+    }
 
     const elWriteoffDialog = $("writeoff-dialog");
     const elWriteoffBody = $("writeoff-body");
@@ -1969,12 +2211,12 @@
         elPartnerNameText.textContent = partner.name;
         elPartnerMetaChips.innerHTML = "";
         const chips = [
-          { text: `已集 ${pSum.owned}/${pSum.total}` },
-          { text: `可送 ${pSum.extra} 张`, cls: "is-accent" },
-          { text: `缺 ${pSum.missing} 张` },
+          { text: `${pSum.owned}/${pSum.total}` },
+          { text: `可送 ${pSum.extra}`, cls: "is-accent" },
+          { text: `缺 ${pSum.missing}` },
         ];
         if (pSum.byRarity.prism.extra > 0) {
-          chips.push({ text: `🌈彩多 ${pSum.byRarity.prism.extra}`, cls: "is-prism" });
+          chips.push({ text: `彩多 ${pSum.byRarity.prism.extra}`, cls: "is-prism" });
         }
         for (const c of chips) {
           const span = document.createElement("span");
@@ -2094,8 +2336,8 @@
         const pill = document.createElement("span");
         pill.className = `chip-pill is-${rKey}`;
         pill.textContent = t.pairedCount > 0
-          ? `${t.meta.icon}${t.meta.short} ${t.pairedCount}对`
-          : `${t.meta.icon}${t.meta.short} 要${t.want.length}/给${t.give.length}`;
+          ? `${t.meta.short} ${t.pairedCount}对`
+          : `${t.meta.short} 要${t.want.length}/给${t.give.length}`;
         elSwapKpis.append(pill);
       }
 
@@ -2104,7 +2346,7 @@
       if (!currentPlan.hasAnyMatch) {
         const empty = document.createElement("div");
         empty.className = "swap-empty-prompt";
-        empty.textContent = "核对完毕：对方手里没有你缺的多余卡，你手里也没有对方缺的多余卡，等抽新包再来碰～";
+        empty.textContent = "目前暂无互补卡片";
         elTierStack.append(empty);
         elSwapOutputBox.hidden = true;
         return;
@@ -2125,26 +2367,26 @@
         title.className = "tier-title";
         const bar = document.createElement("span");
         bar.className = `tier-bar is-${rKey}`;
-        const slotRange = `${t.meta.slots[0]}～${t.meta.slots[t.meta.slots.length - 1]}号`;
-        title.append(bar, `${t.meta.icon} ${t.meta.label}（${slotRange}）`);
+        const slotRange = `${t.meta.slots[0]}～${t.meta.slots[t.meta.slots.length - 1]}`;
+        title.append(bar, `${t.meta.label} · ${slotRange}`);
 
         const badge = document.createElement("span");
         badge.className = `chip-pill is-${rKey}`;
         badge.textContent = t.pairedCount > 0
-          ? `同档 1:1 可换 ${t.pairedCount} 对`
-          : `想要 ${t.want.length} · 可给 ${t.give.length}`;
+          ? `可换 ${t.pairedCount} 对`
+          : `要 ${t.want.length} · 给 ${t.give.length}`;
         head.append(title, badge);
 
         const cols = document.createElement("div");
         cols.className = "tier-cols";
 
-        // 左列：想要对方
+        // 左列：我想要
         const colWant = document.createElement("div");
         colWant.className = "tier-col";
         const selW = t.want.filter((c) => selectedWantIds.has(c.id)).length;
         const wHead = document.createElement("div");
         wHead.className = "tier-col-head";
-        wHead.innerHTML = `<span>想要对方</span><span>已选 ${selW}/${t.want.length}</span>`;
+        wHead.innerHTML = `<span>我想要</span><span>${selW}/${t.want.length}</span>`;
         colWant.append(wHead);
         if (t.want.length) {
           const wrap = document.createElement("div");
@@ -2154,17 +2396,17 @@
         } else {
           const none = document.createElement("div");
           none.className = "tier-none";
-          none.textContent = "本档暂无对方多余且你缺的卡";
+          none.textContent = "无";
           colWant.append(none);
         }
 
-        // 右列：我能给对方
+        // 右列：我能给
         const colGive = document.createElement("div");
         colGive.className = "tier-col";
         const selG = t.give.filter((c) => selectedGiveIds.has(c.id)).length;
         const gHead = document.createElement("div");
         gHead.className = "tier-col-head";
-        gHead.innerHTML = `<span>我能给对方</span><span>已选 ${selG}/${t.give.length}</span>`;
+        gHead.innerHTML = `<span>我能给</span><span>${selG}/${t.give.length}</span>`;
         colGive.append(gHead);
         if (t.give.length) {
           const wrap = document.createElement("div");
@@ -2174,7 +2416,7 @@
         } else {
           const none = document.createElement("div");
           none.className = "tier-none";
-          none.textContent = "本档暂无你多余且对方缺的卡";
+          none.textContent = "无";
           colGive.append(none);
         }
 
@@ -2186,13 +2428,32 @@
       renderSwapMessagePreview();
     }
 
-    // ---------- 渲染：8 套特刊 2×5 卡格 ----------
-    const STATE_NAMES = ["缺", "有（仅1张不可送）", "多（可送）"];
+    // ---------- 渲染：多套特刊 2×5 卡格 ----------
+    const STATE_NAMES = ["缺", "有（不送）", "多（可送）"];
 
-    function renderSetGrid(container, states, coveredSets, interactive = true) {
+    function renderSetGrid(container, states, coveredSets, interactive = true, opts = {}) {
       const sum = summarizeStates(states, coveredSets, book);
+      const filter = opts.filter || "all";
+      const wave = opts.wave || 0;
+      const list = book.sets.filter((s) => {
+        if (wave > 0 && (Number(s.wave) || 1) !== wave) return false;
+        const ps = sum.perSet[s.idx];
+        if (filter === "incomplete") return !ps.complete;
+        if (filter === "extra") return ps.extra > 0;
+        return true;
+      });
+
+      container.classList.toggle("is-scrollable", book.sets.length > 8);
       container.innerHTML = "";
-      for (const s of book.sets) {
+      if (!list.length) {
+        const empty = document.createElement("div");
+        empty.className = "sets-empty";
+        empty.textContent = "当前筛选下没有特刊";
+        container.append(empty);
+        return;
+      }
+
+      for (const s of list) {
         const ps = sum.perSet[s.idx];
         const card = document.createElement("article");
         card.className = "set-card" + (ps.complete ? " is-complete" : "");
@@ -2219,7 +2480,7 @@
         const statEl = document.createElement("div");
         statEl.className = "set-stat" + (ps.complete ? " is-complete" : "");
         statEl.textContent = ps.complete
-          ? `10/10 已齐套 · 可送 ${ps.extra}`
+          ? `10/10 · 可送 ${ps.extra}`
           : `${ps.owned}/10 · 缺 ${ps.missing} · 多 ${ps.extra}`;
 
         meta.append(nameEl, statEl);
@@ -2241,7 +2502,7 @@
           if (interactive) {
             tile.type = "button";
             tile.dataset.cardIdx = String(idx);
-            tile.setAttribute("aria-label", `${s.name} ${slot}号 ${rarLabel}：${STATE_NAMES[st]}，点击切换`);
+            tile.setAttribute("aria-label", `${s.name} ${slot}号 ${rarLabel}：${STATE_NAMES[st]}`);
           }
           tile.className = "card-tile" + (interactive ? "" : " is-readonly");
           tile.dataset.state = String(st);
@@ -2268,18 +2529,76 @@
 
     function renderMySection() {
       const sum = summarizeStates(myStates, myCoveredSets, book);
-      elMySummaryText.textContent = `已集 ${sum.owned}/${sum.total} · 缺 ${sum.missing}（彩${sum.byRarity.prism.missing} 金${sum.byRarity.gold.missing} 银${sum.byRarity.silver.missing}）· 可送 ${sum.extra}`;
+      const totalSets = book.sets.length;
+      const covSuffix = sum.hasAnyData && sum.coveredCount < totalSets
+        ? ` · 已录 ${sum.coveredCount}/${totalSets} 套`
+        : "";
+      elMySummaryText.textContent = sum.hasAnyData
+        ? `${sum.owned}/${sum.total} · 可送 ${sum.extra}${covSuffix}`
+        : `0/${sum.total}`;
       elBtnOpenClear.hidden = !sum.hasAnyData;
 
-      if (sum.coveredCount >= book.sets.length) {
-        elDropzoneTitle.textContent = `已录入 8/8 套 · 抽新包可随时补传截图更新`;
-      } else if (sum.coveredCount > 0) {
-        elDropzoneTitle.textContent = `已录入 ${sum.coveredCount}/8 套 · 再传剩下几套的截图即可自动拼齐`;
+      // 主行动视觉层级：未录卡时「导入截图」为橙色主按钮；已有卡后降为次级按钮
+      elBtnUploadMy.classList.toggle("btn-primary", !sum.hasAnyData);
+      elBtnUploadMy.classList.toggle("btn-soft", sum.hasAnyData);
+      elBtnUploadMy.textContent = sum.hasAnyData ? "更新截图" : "导入截图";
+
+      // 已有好友且自己已录卡时支持折叠我的卡集，首屏聚焦换卡清单
+      elBtnToggleMyGrid.hidden = !sum.hasAnyData;
+      elBtnToggleMyGrid.textContent = myGridExpanded ? "收起" : "展开卡集";
+
+      // 未录满时显示清晰导入区 + 8 角色进度条；录满后自动藏起省空间（整张卡片依然支持拖拽/Ctrl+V）
+      elDropzone.hidden = sum.coveredCount >= totalSets;
+      const missingNames = book.sets.filter((s) => !sum.perSet[s.idx]?.covered).map((s) => s.name);
+      if (sum.coveredCount > 0 && sum.coveredCount < totalSets) {
+        elDropzoneTitle.textContent = `已录 ${sum.coveredCount}/${totalSets} 套 · 还差 ${missingNames.join("、")}`;
+        elDropzoneHint.textContent = "翻页截第 2 张，点右侧「选择截图」或「粘贴剪贴板截图」即可自动补齐";
       } else {
-        elDropzoneTitle.textContent = "导入「分享我的卡集」截图";
+        elDropzoneTitle.textContent = "导入你的卡集截图（支持一次选 2 张）";
+        elDropzoneHint.textContent = "兼容游戏内「分享我的卡集」与「生成分享图」，可点选文件、拖入此框或直接粘贴";
+      }
+      if (elMyCovStrip && !elDropzone.hidden) {
+        elMyCovStrip.innerHTML = book.sets.map((s) => {
+          const done = Boolean(sum.perSet[s.idx]?.covered);
+          return `
+            <span class="cov-item ${done ? "is-done" : "is-pending"}">
+              <img class="cov-avatar" src="./assets/site/${s.siteHead}" alt="" aria-hidden="true" loading="lazy" />
+              <span>${s.name}</span>
+              <span class="cov-check" aria-hidden="true">${done ? "✓" : ""}</span>
+            </span>
+          `;
+        }).join("");
       }
 
-      renderSetGrid(elMySetsGrid, myStates, myCoveredSets, true);
+      // 筛选胶囊与多波次切换
+      elMyFilterGroup.querySelectorAll("[data-my-filter]").forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.myFilter === myFilter);
+      });
+      if (bookWaves.length > 1) {
+        elMyWaveGroup.hidden = false;
+        elMyWaveGroup.innerHTML = "";
+        const allBtn = document.createElement("button");
+        allBtn.type = "button";
+        allBtn.className = "filter-pill" + (myWave === 0 ? " active" : "");
+        allBtn.dataset.myWave = "0";
+        allBtn.textContent = "全部波次";
+        elMyWaveGroup.append(allBtn);
+        for (const w of bookWaves) {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = "filter-pill" + (myWave === w ? " active" : "");
+          b.dataset.myWave = String(w);
+          b.textContent = `第 ${w} 波`;
+          elMyWaveGroup.append(b);
+        }
+      } else {
+        elMyWaveGroup.hidden = true;
+      }
+
+      elMyGridWrap.hidden = !myGridExpanded && sum.hasAnyData;
+      if (!elMyGridWrap.hidden) {
+        renderSetGrid(elMySetsGrid, myStates, myCoveredSets, true, { filter: myFilter, wave: myWave });
+      }
     }
 
     function renderAll(syncSelection = true) {
@@ -2290,37 +2609,82 @@
     }
 
     // ---------- 截图识别流程（我的卡集 & 对方卡集） ----------
+    async function readClipboardImagesFor(scope) {
+      if (!navigator.clipboard || typeof navigator.clipboard.read !== "function") {
+        showToast("当前浏览器不支持一键读剪贴板，请直接按 Ctrl+V 粘贴");
+        return;
+      }
+      try {
+        const clipItems = await navigator.clipboard.read();
+        const imgs = [];
+        let txt = "";
+        for (const item of clipItems) {
+          const imgType = (item.types || []).find((t) => t.startsWith("image/"));
+          if (imgType) {
+            const b = await item.getType(imgType);
+            if (b) imgs.push(b);
+          } else if (!txt && (item.types || []).includes("text/plain")) {
+            const tb = await item.getType("text/plain");
+            if (tb) txt = await tb.text();
+          }
+        }
+        if (imgs.length) {
+          if (scope === "partner") await handlePartnerImages(imgs);
+          else await handleMyImages(imgs);
+          return;
+        }
+        if (scope === "partner" && txt) {
+          const parsed = extractSharePayloadFromText(txt);
+          if (parsed && parsed.ok) {
+            setPartner(parsed, { toast: `已载入「${parsed.name || "好友"}」的卡集` });
+            return;
+          }
+        }
+        showToast("剪贴板里暂无截图，请先截图或复制图片后再试", true);
+      } catch (_) {
+        showToast("浏览器未放行剪贴板读取，可直接按 Ctrl+V 粘贴截图");
+      }
+    }
+
     async function handleMyImages(files) {
-      const list = Array.from(files || []).filter((f) => f && f.type && f.type.startsWith("image/"));
+      const list = Array.from(files || []).filter((f) => f && (!f.type || f.type.startsWith("image/")));
       if (!list.length) {
         showToast("未检测到图片文件", true);
         return;
       }
-      elDropzoneHint.textContent = `正在本地识别 ${list.length} 张截图…`;
+      elDropzoneHint.textContent = `正在识别 ${list.length} 张截图…`;
       const res = await recognizeStarCardImages(list, {
         bookId: book.id,
         baseStates: myStates,
         baseCoveredSets: myCoveredSets,
       });
-      elDropzoneHint.textContent = "支持多选 / 拖拽 / Ctrl+V 贴图，多张重叠截图自动去重拼齐 8/8，图片不离开本机";
 
       if (!res.ok) {
-        showToast(res.error || "未能识别截图中的 2×5 卡集格子", true);
+        renderMySection();
+        showToast(res.error || "未能识别截图中的卡集格子", true);
         return;
       }
 
       myStates = res.states;
       myCoveredSets = res.coveredSets;
+      if (partner && res.summary.coveredCount >= book.sets.length) {
+        myGridExpanded = false;
+      }
       saveMyData();
       recomputePlanAndSelectDefault();
       renderAll(false);
 
-      const overlapTip = res.overlapCount > 0 ? `（去重 ${res.overlapCount} 套重叠）` : "";
-      showToast(`识别成功：本次 ${res.recognizedSetIndices.length} 套${overlapTip}，当前已覆盖 ${res.summary.coveredCount}/8 套`);
+      const names = (res.recognizedSetNames || []).join("、");
+      const missing = book.sets.filter((s) => !res.summary.perSet[s.idx]?.covered).map((s) => s.name);
+      const extraWarn = res.unmatchedCount > 0 ? `（另有 ${res.unmatchedCount} 张未认出）` : "";
+      const toastMsg = missing.length
+        ? `已识别：${names}（${res.summary.coveredCount}/${book.sets.length} 套，还差 ${missing.join("、")}）${extraWarn}`
+        : `已补齐：${names}（${book.sets.length}/${book.sets.length} 套已全！）${extraWarn}`;
+      showToast(toastMsg, res.unmatchedCount > 0);
     }
 
     async function handlePartnerImages(files) {
-      const list = Array.from(files || []).filter((f) => f && f.type && f.type.startsWith("image/"));
+      const list = Array.from(files || []).filter((f) => f && (!f.type || f.type.startsWith("image/")));
       if (!list.length) return;
       showToast(`正在本地识别对方 ${list.length} 张截图…`);
       const res = await recognizeStarCardImages(list, {
@@ -2333,6 +2697,11 @@
         return;
       }
       const prevName = partner ? partner.name : "截图好友";
+      const names = (res.recognizedSetNames || []).join("、");
+      const missing = book.sets.filter((s) => !res.summary.perSet[s.idx]?.covered).map((s) => s.name);
+      const toastMsg = missing.length
+        ? `已识别对方：${names}（${res.summary.coveredCount}/${book.sets.length} 套，还差 ${missing.join("、")}）`
+        : `已识别对方全部 ${book.sets.length}/${book.sets.length} 套`;
       setPartner({
         ok: true,
         name: prevName,
@@ -2340,7 +2709,7 @@
         coveredSets: res.coveredSets,
         code: encodeCardCode(res.states, book.id),
       }, {
-        toast: `已识别对方 ${res.summary.coveredCount}/8 套卡集`,
+        toast: toastMsg,
       });
     }
 
@@ -2532,34 +2901,61 @@
     elBtnUndoMy.addEventListener("click", undoLastWriteoff);
 
     const copyMyLink = () => {
+      closeSharePopover();
       const sum = summarizeStates(myStates, myCoveredSets, book);
       if (!sum.hasAnyData) {
         showToast("先录入你的卡集，再生成换卡链接", true);
         return;
       }
-      copyText(getMyShareLink(), "已复制你的换卡链接，发给微信/QQ 好友点开即对换");
+      copyText(getMyShareLink(), "已复制换卡链接");
     };
 
     const copyMyCode = () => {
+      closeSharePopover();
       const sum = summarizeStates(myStates, myCoveredSets, book);
       if (!sum.hasAnyData) {
         showToast("先录入你的卡集，再复制短码", true);
         return;
       }
-      copyText(getMyShareCode(), `已复制 27 字短码：${getMyShareCode()}`);
+      copyText(getMyShareCode(), `已复制换卡码：${getMyShareCode()}`);
     };
 
-    $("btn-copy-link-swap").addEventListener("click", copyMyLink);
     $("btn-copy-link-my").addEventListener("click", copyMyLink);
-    $("btn-copy-code-swap").addEventListener("click", copyMyCode);
     $("btn-copy-code-my").addEventListener("click", copyMyCode);
-    $("btn-export-png-swap").addEventListener("click", exportPanoramaPng);
-    $("btn-export-png-my").addEventListener("click", exportPanoramaPng);
+    $("btn-export-png-my").addEventListener("click", () => {
+      closeSharePopover();
+      exportPanoramaPng();
+    });
+
+    elBtnToggleMyGrid.addEventListener("click", () => {
+      myGridExpanded = !myGridExpanded;
+      renderMySection();
+    });
+
+    elMyFilterGroup.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-my-filter]");
+      if (!btn) return;
+      myFilter = btn.dataset.myFilter || "all";
+      renderMySection();
+    });
+
+    elMyWaveGroup.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-my-wave]");
+      if (!btn) return;
+      myWave = Number(btn.dataset.myWave) || 0;
+      renderMySection();
+    });
 
     $("btn-upload-my").addEventListener("click", () => {
       elMyFileInput.value = "";
       elMyFileInput.click();
     });
+    $("btn-drop-upload-my").addEventListener("click", () => {
+      elMyFileInput.value = "";
+      elMyFileInput.click();
+    });
+    $("btn-drop-paste-my").addEventListener("click", () => readClipboardImagesFor("my"));
+    $("btn-paste-partner-img").addEventListener("click", () => readClipboardImagesFor("partner"));
 
     elMyFileInput.addEventListener("change", () => {
       if (elMyFileInput.files && elMyFileInput.files.length) {
@@ -2567,21 +2963,21 @@
       }
     });
 
-    // 拖拽上传
+    // 整张「我的卡集」面板支持拖拽上传
     let dragCounter = 0;
-    elDropzone.addEventListener("dragenter", (e) => {
+    elMySection.addEventListener("dragenter", (e) => {
       e.preventDefault();
       dragCounter++;
       elDropzone.classList.add("is-dragover");
     });
-    elDropzone.addEventListener("dragover", (e) => {
+    elMySection.addEventListener("dragover", (e) => {
       e.preventDefault();
     });
-    elDropzone.addEventListener("dragleave", () => {
+    elMySection.addEventListener("dragleave", () => {
       dragCounter = Math.max(0, dragCounter - 1);
       if (!dragCounter) elDropzone.classList.remove("is-dragover");
     });
-    elDropzone.addEventListener("drop", (e) => {
+    elMySection.addEventListener("drop", (e) => {
       e.preventDefault();
       dragCounter = 0;
       elDropzone.classList.remove("is-dragover");
@@ -2642,9 +3038,12 @@
     window.addEventListener("hashchange", loadPartnerFromHash);
 
     // ---------- 初始化 ----------
-    $("book-subtitle").textContent = `${book.title} · ${book.subtitle}`;
+    $("book-subtitle").textContent = `${book.title} · ${getBookSubtitle(book)}`;
     loadMyData();
     loadPartnerFromHash();
+    if (partner && summarizeStates(myStates, myCoveredSets, book).coveredCount >= book.sets.length) {
+      myGridExpanded = false;
+    }
     renderAll(false);
   </script>
 </body>

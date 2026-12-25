@@ -9231,6 +9231,19 @@ tr.note-row-rainbow.is-holo-flash td {
   font-variant-numeric: tabular-nums;
 }
 
+.cs-cov-pill.is-done {
+  background: var(--green-soft);
+  border-color: color-mix(in srgb, var(--mint) 36%, transparent);
+  color: var(--green);
+}
+
+.cs-cov-pill.is-warn,
+.cs-meta-pill.is-warn {
+  background: var(--gold-soft);
+  border-color: color-mix(in srgb, var(--gold) 44%, transparent);
+  color: var(--gold-text);
+}
+
 .cs-hero-stats {
   display: flex;
   align-items: center;
@@ -9455,16 +9468,198 @@ tr.note-row-rainbow.is-holo-flash td {
   box-shadow: 0 0 0 3px rgba(77, 141, 255, 0.28), var(--card-shadow) !important;
 }
 
-/* 我的卡集展开编辑区 */
+/* 首次空态极简引导 + 第二步轻卡片 */
+.cs-onboard-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.cs-onboard-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 320px;
+}
+
+.cs-onboard-sub {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.cs-step2-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 14px 18px;
+}
+
+.cs-step2-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.cs-step-num {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: var(--surface-3);
+  border: 1px solid var(--border-strong);
+  color: var(--text-muted);
+  font-size: 12.5px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.cs-step2-title {
+  font-size: 13.5px;
+  font-weight: 800;
+  color: var(--text);
+}
+
+.cs-step2-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cs-step2-actions .cs-code-import-row {
+  width: 250px;
+  max-width: 100%;
+}
+
+/* 原生 Popover 次级动作菜单（遵循 Modern Web Guidance：渐进增强锚点定位 + 安全降级） */
+.cs-more-trigger {
+  min-width: 32px;
+  padding-inline: 8px;
+  font-weight: 900;
+  letter-spacing: 0.05em;
+}
+
+.cs-popover {
+  padding: 6px;
+  min-width: 184px;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 10px 30px rgba(16, 27, 51, 0.16), 0 2px 6px rgba(16, 27, 51, 0.08);
+}
+
+[data-theme="dark"] .cs-popover {
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.55);
+}
+
+.cs-popover:is(:popover-open, .is-open) {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+@supports not selector(:popover-open) {
+  .cs-popover:not(.is-open) {
+    display: none;
+  }
+  .cs-popover.is-open {
+    position: fixed;
+    inset: 50% auto auto 50%;
+    transform: translate(-50%, -50%);
+    z-index: 60;
+  }
+}
+
+@supports (position-area: block-end) {
+  .cs-popover {
+    inset: auto;
+    margin: 0;
+    margin-block-start: 6px;
+    position-area: block-end span-inline-start;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+  }
+}
+
+.cs-popover-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cs-popover-item {
+  appearance: none;
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.cs-popover-item:hover {
+  background: var(--surface-3);
+}
+
+.cs-popover-item.is-danger {
+  color: var(--red);
+}
+
+.cs-popover-item.is-danger:hover {
+  background: var(--red-soft);
+}
+
+.cs-popover-divider {
+  height: 1px;
+  margin: 4px 4px;
+  background: var(--border);
+}
+
+.cs-popover-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 4px 6px 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text-muted);
+}
+
+.cs-share-popover {
+  min-width: 210px;
+}
+
+.cs-share-popover .cs-my-name-input {
+  width: 100%;
+  min-width: 0;
+}
+
+/* 卡集展开编辑区 + 多套/多波次筛选条 */
 .cs-my-editor {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
   padding-top: 12px;
   border-top: 1px solid var(--border);
 }
 
-.cs-my-editor-bar {
+.cs-matrix-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -9472,63 +9667,113 @@ tr.note-row-rainbow.is-holo-flash td {
   flex-wrap: wrap;
 }
 
-.cs-my-editor-left {
-  flex: 1 1 320px;
-  min-width: 0;
-}
-
-.cs-my-editor-right {
+.cs-matrix-toolbar-left,
+.cs-matrix-toolbar-right {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
 }
 
-.cs-drop-hint {
-  font-size: 12px;
-  color: var(--text-muted);
-  line-height: 1.5;
+.cs-filter-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--surface-3);
+  border: 1px solid var(--border);
 }
 
-.cs-drop-hint kbd,
-.cs-empty-stage-desc kbd,
-.cs-drop-callout kbd {
+.cs-filter-pill {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
   font-family: inherit;
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 700;
-  padding: 1px 5px;
-  border-radius: 5px;
-  background: var(--surface-3);
-  border: 1px solid var(--border-strong);
+  padding: 3px 9px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.cs-filter-pill:hover {
   color: var(--text);
 }
 
-.cs-my-name-input {
-  height: 29px;
-  min-width: 150px;
-  width: 176px;
-  font-size: 12px;
-  padding: 0 9px;
+.cs-filter-pill.active {
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 1px 2px rgba(22, 34, 56, 0.08);
 }
 
-.mini-btn.is-paste-active {
-  background: var(--accent-soft);
-  color: var(--accent);
-  border-color: color-mix(in srgb, var(--accent) 52%, transparent);
-  font-weight: 800;
+.cs-legend-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-dim);
 }
 
-[data-theme="dark"] .mini-btn.is-paste-active {
-  background: rgba(77, 141, 255, 0.22);
-  color: #cfe3ff;
-  border-color: rgba(77, 141, 255, 0.56);
+.cs-lg-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  font-size: 9.5px;
+  font-weight: 900;
+  line-height: 1;
 }
 
-/* 8 套特刊矩阵（桌面 4×2 对齐游戏实机 8 套布局） */
+.cs-lg-dot.is-missing {
+  background: #e5ebf4;
+  border: 1px solid rgba(22, 34, 56, 0.14);
+}
+
+.cs-lg-dot.is-owned {
+  background: #fef3c7;
+  border: 1px solid #dfba54;
+}
+
+.cs-lg-dot.is-extra {
+  background: #f59e0b;
+  color: #141b29;
+}
+
+[data-theme="dark"] .cs-lg-dot.is-missing {
+  background: #182640;
+  border-color: rgba(148, 184, 255, 0.2);
+}
+
+[data-theme="dark"] .cs-lg-dot.is-owned {
+  background: #3a3115;
+  border-color: rgba(250, 204, 21, 0.44);
+}
+
+/* 自适应多套特刊网格（标准桌面 4 列整齐适配 8/12/16+ 套，窄屏自动折列，超 8 套内部平滑滚动） */
 .cs-sets-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(270px, 1fr));
   gap: 10px;
+}
+
+.cs-sets-grid.is-scrollable {
+  max-height: 520px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.cs-sets-empty {
+  grid-column: 1 / -1;
+  padding: 20px;
+  text-align: center;
+  color: var(--text-dim);
+  font-size: 12.5px;
 }
 
 .cs-sub-editor {
@@ -9542,12 +9787,7 @@ tr.note-row-rainbow.is-holo-flash td {
 }
 
 .cs-sub-editor .cs-sets-grid {
-  grid-template-columns: repeat(auto-fill, minmax(226px, 1fr));
-}
-
-.cs-sub-editor-tip {
-  font-size: 12px;
-  color: var(--text-muted);
+  grid-template-columns: repeat(auto-fill, minmax(222px, 1fr));
 }
 
 .cs-set-card {
@@ -9773,7 +10013,7 @@ tr.note-row-rainbow.is-holo-flash td {
 /* 下半区双栏工作台（左朋友池 / 右撮合台） */
 .cs-workbench {
   display: grid;
-  grid-template-columns: 300px minmax(0, 1fr);
+  grid-template-columns: 260px minmax(0, 1fr);
   gap: 16px;
   align-items: start;
 }
@@ -10085,6 +10325,186 @@ tr.note-row-rainbow.is-holo-flash td {
   color: var(--text);
 }
 
+/* 傻瓜式显式导入面板（选图多选 / 显式读剪贴板 / 拖拽 / 8 角色头像进度条） */
+.cs-import-dock {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1.5px dashed var(--border-strong);
+  background: var(--surface-3);
+  text-align: left;
+  width: 100%;
+  transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.cs-import-dock.is-paste-active {
+  border-color: color-mix(in srgb, var(--accent) 44%, var(--border-strong));
+}
+
+.cs-import-dock.is-partial {
+  padding: 11px 14px;
+  gap: 9px;
+  background: color-mix(in srgb, var(--accent) 4%, var(--surface-3));
+}
+
+.cs-import-empty-head,
+.cs-import-partial-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.cs-import-empty-copy,
+.cs-import-partial-info {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 300px;
+}
+
+.cs-import-empty-title {
+  font-size: 14px;
+  font-weight: 800;
+  color: var(--text);
+  line-height: 1.35;
+}
+
+.cs-import-empty-sub {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  line-height: 1.48;
+}
+
+.cs-import-partial-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.cs-import-missing-text {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.cs-import-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.cs-paste-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cs-kbd {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text-dim);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.55;
+}
+
+/* 原生语义 <progress> 进度条（遵循 Modern Web Guidance：appearance:none + 独立伪元素规则） */
+.cs-cov-progress {
+  appearance: none;
+  border: 0 solid;
+  overflow: clip;
+  width: 100%;
+  max-width: 340px;
+  height: 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--border-strong) 55%, var(--surface));
+}
+
+.cs-cov-progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+.cs-cov-progress::-webkit-progress-value {
+  background: var(--accent);
+  border-radius: 999px;
+  transition: inline-size 0.25s ease;
+}
+
+.cs-cov-progress::-moz-progress-bar {
+  background: var(--accent);
+  border-radius: 999px;
+  transition: inline-size 0.25s ease;
+}
+
+/* 8 角色已录/待补头像进度条 */
+.cs-cov-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.cs-cov-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px 3px 4px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text);
+  line-height: 1.2;
+}
+
+.cs-cov-item.is-done {
+  border-color: color-mix(in srgb, var(--mint) 42%, var(--border));
+  background: color-mix(in srgb, var(--green-soft) 58%, var(--surface));
+}
+
+.cs-cov-item.is-pending {
+  border-style: dashed;
+  background: transparent;
+  color: var(--text-dim);
+  opacity: 0.72;
+}
+
+.cs-cov-avatar {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  object-fit: cover;
+  object-position: center 20%;
+  flex-shrink: 0;
+  background: var(--surface-3);
+}
+
+.cs-cov-item.is-pending .cs-cov-avatar {
+  filter: grayscale(0.75);
+}
+
+.cs-cov-state {
+  font-size: 10.5px;
+  font-weight: 900;
+  color: var(--green);
+}
+
 /* 同稀有度 1:1 概览条 */
 .cs-fair-strip {
   display: flex;
@@ -10103,6 +10523,47 @@ tr.note-row-rainbow.is-holo-flash td {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.cs-fair-headline {
+  font-size: 14px;
+  font-weight: 800;
+  color: var(--text);
+  margin-right: 2px;
+}
+
+.cs-fair-headline strong {
+  color: var(--orange);
+  font-weight: 900;
+}
+
+.cs-tier-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.cs-tier-dot.is-prism {
+  background: linear-gradient(135deg, #38bdf8, #8b5cf6 52%, #ec4899);
+}
+
+.cs-tier-dot.is-gold {
+  background: #e09f1f;
+}
+
+.cs-tier-dot.is-silver {
+  background: #8496b0;
+}
+
+.cs-no-match-box {
+  padding: 22px 16px;
+  border-radius: 11px;
+  border: 1px dashed var(--border-strong);
+  background: var(--surface-3);
+  text-align: center;
+  font-size: 13px;
+  color: var(--text-muted);
 }
 
 .cs-fair-kpi {
@@ -10684,11 +11145,8 @@ tr.note-row-rainbow.is-holo-flash td {
 
 /* 换卡视图响应式适配 */
 @media (max-width: 1160px) {
-  .cs-sets-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
   .cs-workbench {
-    grid-template-columns: 260px minmax(0, 1fr);
+    grid-template-columns: 240px minmax(0, 1fr);
   }
 }
 

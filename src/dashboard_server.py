@@ -4321,14 +4321,14 @@ class DashboardEngine:
         return os.path.join(DATA_DIR, "card_swap_state.json")
 
     def get_card_swap_state(self) -> dict[str, Any]:
-        """读取本地换卡池持久化状态（缺失返回 None，损坏安全降级且不覆写磁盘原文件）。"""
+        """读取本地换卡池持久化状态（缺失返回 None，损坏安全降级且不覆写磁盘原文件；同赛季扩套自动右补 0）。"""
         path = self._card_swap_path()
         data, status = storage_io.read_json_safe(path, default=None, locked=True)
         if status == "missing":
             return {"ok": True, "state": None}
         if status == "corrupt" or not isinstance(data, dict):
             return {"ok": True, "state": None, "corrupt": True}
-        return {"ok": True, "state": data}
+        return {"ok": True, "state": _upgrade_card_swap_state_length(data)}
 
     def save_card_swap_state(self, payload: dict[str, Any]) -> dict[str, Any]:
         """严格校验并原子持久化换卡池状态到 data/card_swap_state.json。"""
@@ -4353,6 +4353,35 @@ _CARD_SWAP_MAX_ID_LEN = 64
 _CARD_SWAP_MAX_TS_LEN = 64
 _CARD_SWAP_MAX_BODY_BYTES = 256 * 1024
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def _pad_profile_for_book(profile: Any, num_sets: int, slots_per_set: int) -> Any:
+    if not isinstance(profile, dict):
+        return profile
+    total_cards = num_sets * slots_per_set
+    out = dict(profile)
+    st = out.get("states")
+    if isinstance(st, list) and len(st) < total_cards and len(st) % slots_per_set == 0:
+        out["states"] = list(st) + [0] * (total_cards - len(st))
+    cov = out.get("coveredSets")
+    if isinstance(cov, list) and len(cov) < num_sets:
+        out["coveredSets"] = list(cov) + [False] * (num_sets - len(cov))
+    return out
+
+
+def _upgrade_card_swap_state_length(data: dict[str, Any]) -> dict[str, Any]:
+    """同赛季新增波次套数后，平滑向后兼容旧版磁盘状态（右补 0 / False，不篡改原文件）。"""
+    book_id = str(data.get("book_id") or "s2").strip().lower()
+    spec = _CARD_SWAP_BOOKS.get(book_id)
+    if not spec:
+        return data
+    num_sets, slots_per_set = spec
+    out = dict(data)
+    if "me" in out:
+        out["me"] = _pad_profile_for_book(out["me"], num_sets, slots_per_set)
+    if isinstance(out.get("friends"), list):
+        out["friends"] = [_pad_profile_for_book(f, num_sets, slots_per_set) for f in out["friends"]]
+    return out
 
 
 def _clean_card_swap_str(value: Any, max_len: int, field_name: str) -> str:

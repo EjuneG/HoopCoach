@@ -26,17 +26,16 @@ export const CARD_BOOKS = Object.freeze({
     codePrefix: "HC2-",
     versionByte: 2,
     title: "S2 雪原球星杂志",
-    subtitle: "8 套特刊 · 共 80 张",
     slotsPerSet: 10,
     sets: Object.freeze([
-      Object.freeze({ idx: 0, charId: 1041, name: "岚山", fullName: "岚山 吟子", head: "portrait_head_1041_岚山.png", siteHead: "head_1041.png", color: "#58b4e8" }),
-      Object.freeze({ idx: 1, charId: 1014, name: "藤松", fullName: "藤松 玖怜", head: "portrait_head_1014_藤松.png", siteHead: "head_1014.png", color: "#c95b3e" }),
-      Object.freeze({ idx: 2, charId: 1038, name: "降旗", fullName: "降旗 千红纱", head: "portrait_head_1038_降旗.png", siteHead: "head_1038.png", color: "#d64e6c" }),
-      Object.freeze({ idx: 3, charId: 1042, name: "远野", fullName: "远野 桐", head: "portrait_head_1042_远野.png", siteHead: "head_1042.png", color: "#e8a845" }),
-      Object.freeze({ idx: 4, charId: 1040, name: "美星", fullName: "美星 栗栖", head: "portrait_head_1040_美星.png", siteHead: "head_1040.png", color: "#5f5d9c" }),
-      Object.freeze({ idx: 5, charId: 1039, name: "林原", fullName: "林原 树里", head: "portrait_head_1039_林原.png", siteHead: "head_1039.png", color: "#7f7a68" }),
-      Object.freeze({ idx: 6, charId: 1001, name: "澪奈", fullName: "澪奈·贾妮丝", head: "portrait_head_1001_澪奈.png", siteHead: "head_1001.png", color: "#e04a4a" }),
-      Object.freeze({ idx: 7, charId: 1002, name: "龙宫寺", fullName: "龙宫寺 心叶", head: "portrait_head_1002_龙宫寺.png", siteHead: "head_1002.png", color: "#534887" }),
+      Object.freeze({ idx: 0, wave: 1, charId: 1041, name: "岚山", fullName: "岚山 吟子", head: "portrait_head_1041_岚山.png", siteHead: "head_1041.png", color: "#58b4e8" }),
+      Object.freeze({ idx: 1, wave: 1, charId: 1014, name: "藤松", fullName: "藤松 玖怜", head: "portrait_head_1014_藤松.png", siteHead: "head_1014.png", color: "#c95b3e" }),
+      Object.freeze({ idx: 2, wave: 1, charId: 1038, name: "降旗", fullName: "降旗 千红纱", head: "portrait_head_1038_降旗.png", siteHead: "head_1038.png", color: "#d64e6c" }),
+      Object.freeze({ idx: 3, wave: 1, charId: 1042, name: "远野", fullName: "远野 桐", head: "portrait_head_1042_远野.png", siteHead: "head_1042.png", color: "#e8a845" }),
+      Object.freeze({ idx: 4, wave: 1, charId: 1040, name: "美星", fullName: "美星 栗栖", head: "portrait_head_1040_美星.png", siteHead: "head_1040.png", color: "#5f5d9c" }),
+      Object.freeze({ idx: 5, wave: 1, charId: 1039, name: "林原", fullName: "林原 树里", head: "portrait_head_1039_林原.png", siteHead: "head_1039.png", color: "#7f7a68" }),
+      Object.freeze({ idx: 6, wave: 1, charId: 1001, name: "澪奈", fullName: "澪奈·贾妮丝", head: "portrait_head_1001_澪奈.png", siteHead: "head_1001.png", color: "#e04a4a" }),
+      Object.freeze({ idx: 7, wave: 1, charId: 1002, name: "龙宫寺", fullName: "龙宫寺 心叶", head: "portrait_head_1002_龙宫寺.png", siteHead: "head_1002.png", color: "#534887" }),
     ]),
   }),
 });
@@ -47,6 +46,23 @@ export function getBook(bookId = DEFAULT_BOOK_ID) {
 
 export function getBookCardCount(book = getBook()) {
   return book.sets.length * book.slotsPerSet;
+}
+
+export function getBookSubtitle(book = getBook()) {
+  return `${book.sets.length} 套 · ${getBookCardCount(book)} 张`;
+}
+
+export function getBookWaves(book = getBook()) {
+  const waves = [];
+  const seen = new Set();
+  for (const s of book.sets) {
+    const w = Number(s.wave) || 1;
+    if (!seen.has(w)) {
+      seen.add(w);
+      waves.push(w);
+    }
+  }
+  return waves.toSorted((a, b) => a - b);
 }
 
 export function getSlotRarity(slot) {
@@ -245,7 +261,7 @@ export function encodeCardCode(states, bookId = DEFAULT_BOOK_ID) {
   return book.codePrefix + bytesToBase64Url(raw);
 }
 
-const CODE_EXTRACT_RE = /\bHC(\d+)-([A-Za-z0-9_-]{18,40})\b/;
+const CODE_EXTRACT_RE = /\bHC(\d+)-([A-Za-z0-9_-]{4,96})\b/;
 
 export function extractSharePayloadFromText(input) {
   const rawText = String(input || "").trim();
@@ -296,14 +312,22 @@ export function decodeCardCode(codeInput) {
   }
   const payloadBytes = base64UrlToBytes(m[2]);
   const total = getBookCardCount(book);
-  const packLen = Math.ceil(total / 5);
-  if (!payloadBytes || payloadBytes.length !== packLen + 1) {
+  const fullPackLen = Math.ceil(total / 5);
+  const bytesPerSet = Math.ceil(book.slotsPerSet / 5);
+  if (!payloadBytes || payloadBytes.length < bytesPerSet + 1) {
+    return { ok: false, error: "换卡短码长度不完整，请确认已复制整段短码" };
+  }
+  const packLen = payloadBytes.length - 1;
+  // 兼容同赛季后续加新波次：允许旧波次短码（套数整数倍且 <= 当前总套数）无损解码，缺省新套自动补 0
+  if (packLen > fullPackLen || packLen % bytesPerSet !== 0) {
     return { ok: false, error: "换卡短码长度不完整，请确认已复制整段短码" };
   }
   const expectedCrc = crc8(payloadBytes.subarray(0, packLen), book.versionByte);
   if (payloadBytes[packLen] !== expectedCrc) {
     return { ok: false, error: "换卡短码校验未通过，可能漏字或粘贴有误" };
   }
+  const codedSets = Math.min(book.sets.length, Math.floor(packLen / bytesPerSet));
+  const codedCards = codedSets * book.slotsPerSet;
   const states = new Array(total).fill(0);
   for (let i = 0; i < packLen; i++) {
     let val = payloadBytes[i];
@@ -314,17 +338,18 @@ export function decodeCardCode(codeInput) {
       const idx = i * 5 + k;
       const trit = val % 3;
       val = Math.floor(val / 3);
-      if (idx < total) {
+      if (idx < codedCards) {
         states[idx] = trit;
       }
     }
   }
+  const coveredSets = book.sets.map((_, idx) => idx < codedSets);
   return {
     ok: true,
     bookId: book.id,
     code: `${book.codePrefix}${m[2]}`,
     states,
-    coveredSets: new Array(book.sets.length).fill(true),
+    coveredSets,
   };
 }
 

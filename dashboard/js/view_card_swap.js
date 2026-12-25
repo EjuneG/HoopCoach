@@ -1,6 +1,6 @@
-// 视图：球星杂志换卡助手（作战室内置版 · 100% 本地视觉识别 + 同稀有度撮合 + 免安装链接联动）
+// 视图：球星杂志换卡助手（作战室内置版 · 极简主路径 + 分层更多菜单 + 多波次多套自适应）
 import { state } from "./state.js";
-import { $, esc, syncSlidingPill } from "./utils.js";
+import { $, esc } from "./utils.js";
 import { isFeedbackModalOpen } from "./feedback_modal.js";
 import {
   CARD_STATE,
@@ -17,6 +17,7 @@ import {
   extractSharePayloadFromText,
   formatSwapMessage,
   getBook,
+  getBookWaves,
   getSlotRarity,
   normalizeCoveredSets,
   normalizeStates,
@@ -29,31 +30,38 @@ import {
 } from "./card_swap_vision.js";
 
 const STORAGE_KEY = "lqsn_card_swap_state_v1";
+const SUPPORTS_POPOVER = typeof HTMLElement !== "undefined" && Object.hasOwn(HTMLElement.prototype, "popover");
+
+function _createInitialProfile(book = getBook()) {
+  return {
+    name: "",
+    states: createEmptyStates(book),
+    coveredSets: new Array(book.sets.length).fill(false),
+  };
+}
 
 const _ui = {
   loaded: false,
   serverLoaded: false,
   loading: false,
-  saving: false,
   recognizing: false,
   saveTimer: null,
   bookId: DEFAULT_BOOK_ID,
-  me: {
-    name: "",
-    states: createEmptyStates(),
-    coveredSets: new Array(8).fill(false),
-  },
+  me: _createInitialProfile(),
   friends: [],
   activeFriendId: "",
-  pasteTarget: "me", // "me" | "friend"
-  showMyEditor: true,
+  showMyEditor: false,
   showFriendEditor: false,
-  msgMode: "selected", // "selected" | "fair" | "all"
+  myFilter: "all", // "all" | "incomplete" | "extra"
+  myWave: 0, // 0 = 全部波次
+  friendFilter: "all",
+  friendWave: 0,
   includeMyCode: true,
   selectionByFriend: new Map(), // friendId -> { fp, want: Set, give: Set }
   settleOpen: false,
   settleKeepExtra: new Set(),
   lastUndo: null, // { label, restore: () => void }
+  pasteFocus: null, // "me" | "friend" | null（用户最近交互的导入区，用于明确 Ctrl+V 落点）
   bannerMsg: "",
   bannerTone: "info", // "info" | "ok" | "warn"
   lastAnnounceMsg: "",
@@ -110,7 +118,7 @@ function _legacyCopyText(text) {
 }
 
 async function _copyTextWithFeedback(button, text, okLabel = "已复制") {
-  if (!text) return;
+  if (!text) return false;
   let ok = false;
   try {
     if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
@@ -123,6 +131,7 @@ async function _copyTextWithFeedback(button, text, okLabel = "已复制") {
     ok = _legacyCopyText(text);
   }
   _reportCopyButton(button, ok, ok ? okLabel : "复制失败");
+  return ok;
 }
 
 function _reportCopyButton(button, ok, label) {
@@ -150,8 +159,20 @@ function _reportCopyButton(button, ok, label) {
       button.removeAttribute("data-copied");
       button.removeAttribute("data-failed");
       if (tip) tip.textContent = "";
-    }, 2200)
+    }, 2000)
   );
+}
+
+function _closePopoverById(id) {
+  const el = $(id);
+  if (!el) return;
+  if (SUPPORTS_POPOVER && typeof el.hidePopover === "function") {
+    try {
+      if (el.matches(":popover-open")) el.hidePopover();
+    } catch (_) {}
+  } else {
+    el.classList.remove("is-open");
+  }
 }
 
 // ---------- 本地与服务端持久化 ----------
@@ -208,15 +229,8 @@ function _hydrateStore(raw) {
   } else {
     _ui.activeFriendId = "";
   }
-  const mySum = summarizeStates(_ui.me.states, _ui.me.coveredSets, book);
-  // 已有完整 8 套且有朋友时，默认收起“我的卡集”编辑矩阵，让撮合台直冲首屏
-  if (mySum.coveredCount >= book.sets.length && _ui.friends.length > 0) {
-    _ui.showMyEditor = false;
-    _ui.pasteTarget = "friend";
-  } else {
-    _ui.showMyEditor = true;
-    _ui.pasteTarget = mySum.coveredCount >= book.sets.length ? "friend" : "me";
-  }
+  // 默认保持紧凑收起，聚焦主路径；用户需要微调时再展开
+  _ui.showMyEditor = false;
 }
 
 function _saveStoreSoon() {
@@ -265,7 +279,6 @@ async function _loadStoreOnce(forceServer = false) {
       } catch (_) {}
     }
 
-    // 取更新时间戳较新的一份，避免本地刚改完被旧文件覆盖
     const sTime = Date.parse(serverData?.updated_at || "") || 0;
     const lTime = Date.parse(localData?.updated_at || "") || 0;
     if (!_ui.loaded) {
@@ -300,12 +313,13 @@ function _getActiveFriend() {
 function _ensureFriend(nameHint = "") {
   let active = _getActiveFriend();
   if (active) return active;
+  const book = getBook(_ui.bookId);
   const idx = _ui.friends.length + 1;
   active = {
     id: _genId(),
     name: String(nameHint || "").trim().slice(0, 24) || `朋友 ${idx}`,
-    states: createEmptyStates(getBook(_ui.bookId)),
-    coveredSets: new Array(getBook(_ui.bookId).sets.length).fill(false),
+    states: createEmptyStates(book),
+    coveredSets: new Array(book.sets.length).fill(false),
     updated_at: new Date().toISOString(),
   };
   _ui.friends.push(active);
@@ -321,21 +335,82 @@ function _getSelectionForFriend(friendId, plan) {
   const fp = _planFingerprint(plan);
   const prev = _ui.selectionByFriend.get(friendId);
   if (prev && prev.fp === fp) return prev;
-  // 默认按「同稀有度 1:1 凑套优先」自动预选
   const next = {
     fp,
-    want: new Set(plan.suggestedWantIds),
-    give: new Set(plan.suggestedGiveIds),
+    want: new Set(plan.totalPaired > 0 ? plan.suggestedWantIds : plan.want.map((c) => c.id)),
+    give: new Set(plan.totalPaired > 0 ? plan.suggestedGiveIds : plan.give.map((c) => c.id)),
   };
   _ui.selectionByFriend.set(friendId, next);
   return next;
+}
+
+// 智能决定 Ctrl+V 贴图落点（未录满 8 套时优先继续补录我的卡集，不再误塞给朋友）
+function _resolvePasteTarget() {
+  const book = getBook(_ui.bookId);
+  const mySum = summarizeStates(_ui.me.states, _ui.me.coveredSets, book);
+  if (!mySum.hasAnyData || _ui.showMyEditor) return "me";
+  if (mySum.coveredCount < book.sets.length) {
+    if (_ui.pasteFocus === "friend" && _getActiveFriend()) return "friend";
+    return "me";
+  }
+  if (_ui.pasteFocus === "me") return "me";
+  return "friend";
+}
+
+function _getMissingSetNames(summary, book) {
+  return book.sets
+    .filter((s) => !summary.perSet[s.idx]?.covered)
+    .map((s) => s.name);
+}
+
+// 显式「粘贴剪贴板截图」主按钮：直接读取剪贴板图片并明确落入指定对象（零猜测）
+async function _handleClipboardReadClick(target, friendIdOverride = null) {
+  _ui.pasteFocus = target;
+  const targetLabel = target === "me"
+    ? "我的卡集"
+    : ((friendIdOverride && _ui.friends.find((f) => f.id === friendIdOverride)?.name) || _getActiveFriend()?.name || "朋友卡集");
+
+  if (!navigator.clipboard || typeof navigator.clipboard.read !== "function") {
+    renderCardSwapView();
+    _setBanner(`当前浏览器不支持一键读取剪贴板，请直接按 Ctrl+V 粘贴（将录入「${targetLabel}」）`, "info");
+    return;
+  }
+
+  try {
+    const clipItems = await navigator.clipboard.read();
+    const imgFiles = [];
+    let textFallback = "";
+    for (const item of clipItems) {
+      const imgType = (item.types || []).find((t) => t.startsWith("image/"));
+      if (imgType) {
+        const blob = await item.getType(imgType);
+        if (blob) imgFiles.push(blob);
+      } else if (!textFallback && (item.types || []).includes("text/plain")) {
+        const tb = await item.getType("text/plain");
+        if (tb) textFallback = await tb.text();
+      }
+    }
+    if (imgFiles.length) {
+      await _handleImportImages(target, imgFiles, friendIdOverride);
+      return;
+    }
+    if (textFallback && /\bHC\d+-[A-Za-z0-9_-]{4,96}\b/.test(textFallback)) {
+      _handleImportCodeOrLink(textFallback, target === "me" ? "me" : "auto");
+      return;
+    }
+    renderCardSwapView();
+    _setBanner(`剪贴板里暂无截图，请先在游戏或聊天中截图/复制图片后再点（或直接按 Ctrl+V）`, "warn");
+  } catch (_) {
+    renderCardSwapView();
+    _setBanner(`未能直接读取剪贴板权限，请直接按 Ctrl+V 粘贴（将录入「${targetLabel}」）`, "info");
+  }
 }
 
 // ---------- 截图识别 & 短码导入 ----------
 
 async function _handleImportImages(target, files, friendIdOverride = null) {
   if (_ui.recognizing) {
-    _setBanner("正在识别上一批截图，请稍候片刻…", "info");
+    _setBanner("正在识别上一批截图，请稍候…", "info");
     return;
   }
   const list = [...(files || [])].filter((f) => f && (!f.type || f.type.startsWith("image/")));
@@ -348,17 +423,15 @@ async function _handleImportImages(target, files, friendIdOverride = null) {
   if (target === "me") {
     targetProfile = _ui.me;
   } else {
-    if (friendIdOverride) {
-      targetProfile = _ui.friends.find((f) => f.id === friendIdOverride) || _ensureFriend();
-    } else {
-      targetProfile = _ensureFriend();
-    }
+    targetProfile = friendIdOverride
+      ? (_ui.friends.find((f) => f.id === friendIdOverride) || _ensureFriend())
+      : _ensureFriend();
     _ui.activeFriendId = targetProfile.id;
-    targetLabel = `朋友「${targetProfile.name}」`;
+    targetLabel = targetProfile.name;
   }
 
   _ui.recognizing = true;
-  _setBanner(`正在本地识别 ${list.length} 张截图并导入「${targetLabel}」…`, "info");
+  _setBanner(`正在识别 ${list.length} 张截图…`, "info");
 
   let res = null;
   try {
@@ -368,14 +441,14 @@ async function _handleImportImages(target, files, friendIdOverride = null) {
       baseCoveredSets: targetProfile.coveredSets,
     });
   } catch (err) {
-    _setBanner(`截图识别异常：${err?.message || err}`, "warn");
+    _setBanner(`识别失败：${err?.message || err}`, "warn");
     return;
   } finally {
     _ui.recognizing = false;
   }
 
   if (!res.ok) {
-    _setBanner(res.error || "未能识别截图，请确认截取的是游戏内「分享我的卡集」窗口", "warn");
+    _setBanner(res.error || "未识别到卡集格子，请截取游戏内「分享我的卡集」窗口", "warn");
     return;
   }
 
@@ -388,33 +461,49 @@ async function _handleImportImages(target, files, friendIdOverride = null) {
   } else {
     _ui.selectionByFriend.clear();
     _ui.settleOpen = false;
+    // 录满后自动收起，让下方撮合区直冲首屏
     if (res.summary.coveredCount >= book.sets.length) {
-      _ui.pasteTarget = "friend";
+      _ui.showMyEditor = false;
     }
   }
 
-  const overlapTip = res.overlapCount > 0 ? `（自动合并去重 ${res.overlapCount} 套重叠）` : "";
-  const remainTip =
-    res.summary.coveredCount < book.sets.length
-      ? ` · 当前已录 ${res.summary.coveredCount}/${book.sets.length} 套，继续贴另一半截图可自动拼全`
-      : ` · 已完整拼齐 ${book.sets.length}/${book.sets.length} 套（${res.summary.owned}/${res.summary.total}，多余可送 ${res.summary.extra} 张）`;
+  const targetNames = (res.recognizedSetNames || []).join("、");
+  const missingNames = _getMissingSetNames(res.summary, book);
+  const unmatchedHint = res.unmatchedCount > 0
+    ? ` · 另有 ${res.unmatchedCount} 张卡片未认出，可核对截图`
+    : "";
+
+  if (target === "me" && res.summary.coveredCount >= book.sets.length) {
+    // 8/8 录满后自然切换加速粘贴焦点到朋友，省去二次切换
+    _ui.pasteFocus = "friend";
+  } else {
+    _ui.pasteFocus = target;
+  }
+
+  let msg = "";
+  if (missingNames.length > 0) {
+    msg = `已录入「${targetLabel}」：${targetNames}（${res.summary.coveredCount}/${book.sets.length} 套，还差 ${missingNames.join("、")}）${unmatchedHint}`;
+  } else {
+    msg = `已补齐「${targetLabel}」：${targetNames}（${book.sets.length}/${book.sets.length} 套已全 · 已集 ${res.summary.owned}/${res.summary.total} · 可送 ${res.summary.extra}）${unmatchedHint}`;
+  }
 
   _saveStoreSoon();
   renderCardSwapView();
-  _setBanner(`✓ 已为${targetLabel}识别 ${res.recognizedSetIndices.length} 套特刊${overlapTip}${remainTip}`, "ok");
+  _setBanner(msg, res.unmatchedCount > 0 ? "warn" : "ok");
 }
 
 function _handleImportCodeOrLink(rawText, mode = "auto") {
   const parsed = extractSharePayloadFromText(rawText);
   if (!parsed) {
-    _setBanner("未找到有效的换卡短码（格式如 HC2-...）或换卡链接", "warn");
+    _setBanner("未识别到换卡码或换卡链接", "warn");
     return false;
   }
   if (!parsed.ok) {
-    _setBanner(parsed.error || "换卡短码校验失败", "warn");
+    _setBanner(parsed.error || "换卡码校验失败", "warn");
     return false;
   }
 
+  const book = getBook(parsed.bookId);
   if (mode === "me") {
     _ui.bookId = parsed.bookId;
     _ui.me.states = parsed.states;
@@ -423,19 +512,14 @@ function _handleImportCodeOrLink(rawText, mode = "auto") {
     _ui.selectionByFriend.clear();
     _saveStoreSoon();
     renderCardSwapView();
-    const s = summarizeStates(_ui.me.states, _ui.me.coveredSets, getBook(_ui.bookId));
-    _setBanner(`✓ 已通过短码导入我的卡集（${s.owned}/${s.total}，多余可送 ${s.extra} 张）`, "ok");
+    const s = summarizeStates(_ui.me.states, _ui.me.coveredSets, book);
+    _setBanner(`已导入我的卡集（${s.owned}/${s.total}）`, "ok");
     return true;
   }
 
-  // 导入为好友：若当前选中好友尚无数据则直接填入，否则新建或按同名覆盖
-  const book = getBook(parsed.bookId);
   let target = null;
   if (parsed.name) {
     target = _ui.friends.find((f) => f.name === parsed.name) || null;
-  }
-  if (!target && mode === "current_friend") {
-    target = _getActiveFriend();
   }
   if (!target) {
     const active = _getActiveFriend();
@@ -458,7 +542,6 @@ function _handleImportCodeOrLink(rawText, mode = "auto") {
   target.coveredSets = parsed.coveredSets;
   target.updated_at = new Date().toISOString();
   _ui.activeFriendId = target.id;
-  _ui.pasteTarget = "friend";
   _ui.selectionByFriend.delete(target.id);
   _ui.settleOpen = false;
   _saveStoreSoon();
@@ -466,9 +549,9 @@ function _handleImportCodeOrLink(rawText, mode = "auto") {
 
   const plan = computeSwapPlan(_ui.me.states, target.states, _ui.bookId);
   const tip = plan.totalPaired > 0
-    ? `可同稀有度互换 ${plan.totalPaired} 对（🌈${plan.tiers.prism.pairedCount} 🥇${plan.tiers.gold.pairedCount} 🥈${plan.tiers.silver.pairedCount}）`
-    : `TA 有 ${plan.totalWant} 张我缺 · 我有 ${plan.totalGive} 张 TA 缺`;
-  _setBanner(`✓ 已载入「${target.name}」的卡集 · ${tip}`, "ok");
+    ? `可互换 ${plan.totalPaired} 对`
+    : (plan.hasAnyMatch ? `想要 ${plan.totalWant} / 可给 ${plan.totalGive}` : "暂无互补");
+  _setBanner(`已载入「${target.name}」· ${tip}`, "ok");
   return true;
 }
 
@@ -482,11 +565,106 @@ function _renderRarityDotsHtml(byRarity, kind) {
   }).join("");
 }
 
+function _renderCoveragePillsHtml(summary, book) {
+  return `
+    <div class="cs-cov-strip" aria-label="8 套特刊录入进度">
+      ${book.sets.map((s) => {
+        const ps = summary.perSet[s.idx];
+        const done = Boolean(ps?.covered);
+        return `
+          <span class="cs-cov-item ${done ? "is-done" : "is-pending"}" title="${esc(s.name)}：${done ? `已录 ${ps.owned}/10` : "待补截图"}">
+            ${_avatarHtml(s, "cs-cov-avatar")}
+            <span class="cs-cov-name">${esc(s.name)}</span>
+            <span class="cs-cov-state" aria-hidden="true">${done ? "✓" : ""}</span>
+          </span>
+        `;
+      }).join("")}
+    </div>
+  `;
+}
+
+function _renderImportDockHtml(scope, summary, book, opts = {}) {
+  const isMe = scope === "me";
+  const isPartial = summary.hasAnyData && summary.coveredCount < book.sets.length;
+  const missingNames = _getMissingSetNames(summary, book);
+  const activePaste = _resolvePasteTarget() === scope;
+  const kbdHtml = activePaste ? `<kbd class="cs-kbd" aria-hidden="true">Ctrl+V</kbd>` : "";
+  const uploadBtnId = opts.uploadBtnId || (isMe ? "btn-cs-my-upload" : "btn-cs-friend-upload-inline");
+  const pasteBtnId = opts.pasteBtnId || (isMe ? "btn-cs-my-paste" : "btn-cs-friend-paste");
+  const manualBtnId = opts.manualBtnId || "";
+  const labelName = opts.labelName || (isMe ? "我的卡集" : "朋友卡集");
+
+  if (isPartial) {
+    return `
+      <div class="cs-import-dock is-partial ${activePaste ? "is-paste-active" : ""}" data-cs-drop="${scope}" data-cs-focus-scope="${scope}">
+        <div class="cs-import-partial-top">
+          <div class="cs-import-partial-info">
+            <div class="cs-import-partial-title">
+              <strong>已录 ${summary.coveredCount}/${book.sets.length} 套</strong>
+              <span class="cs-import-missing-text">还差 ${esc(missingNames.join("、"))} — 翻页截第 2 张传进来即可补齐</span>
+            </div>
+            <progress class="cs-cov-progress" value="${summary.coveredCount}" max="${book.sets.length}" aria-label="${esc(labelName)}录入进度 ${summary.coveredCount}/${book.sets.length}"></progress>
+          </div>
+          <div class="cs-import-actions">
+            <button type="button" class="action-btn action-btn-primary action-btn-sm" id="${uploadBtnId}">补传第 2 张</button>
+            <button type="button" class="action-btn action-btn-sm cs-paste-btn" id="${pasteBtnId}">粘贴剪贴板图${kbdHtml}</button>
+          </div>
+        </div>
+        ${_renderCoveragePillsHtml(summary, book)}
+      </div>
+    `;
+  }
+
+  const titleText = isMe
+    ? "第一步：导入你的卡集截图（支持一次选 2 张）"
+    : `导入「${esc(labelName)}」的卡集截图（支持一次选 2 张）`;
+  const subText = "兼容游戏内「分享我的卡集」和「生成分享图」两种截图；拖入此框、点选文件，或直接粘贴刚截好的图";
+
+  return `
+    <div class="cs-import-dock is-empty ${activePaste ? "is-paste-active" : ""}" data-cs-drop="${scope}" data-cs-focus-scope="${scope}">
+      <div class="cs-import-empty-head">
+        <div class="cs-import-empty-copy">
+          <div class="cs-import-empty-title">${titleText}</div>
+          <div class="cs-import-empty-sub">${subText}</div>
+        </div>
+        <div class="cs-import-actions">
+          <button type="button" class="action-btn action-btn-primary" id="${uploadBtnId}">选择截图（可多选）</button>
+          <button type="button" class="action-btn cs-paste-btn" id="${pasteBtnId}">粘贴剪贴板截图${kbdHtml}</button>
+          ${manualBtnId ? `<button type="button" class="action-btn" id="${manualBtnId}">手动点格</button>` : ""}
+        </div>
+      </div>
+      ${_renderCoveragePillsHtml(summary, book)}
+    </div>
+  `;
+}
+
 function _renderSetMatrixHtml(states, coveredSets, scope, book) {
   const summary = summarizeStates(states, coveredSets, book);
-  return `
-    <div class="cs-sets-grid">
-      ${book.sets
+  const waves = getBookWaves(book);
+  const filterKey = scope === "me" ? _ui.myFilter : _ui.friendFilter;
+  const waveKey = scope === "me" ? _ui.myWave : _ui.friendWave;
+
+  const filteredSets = book.sets.filter((s) => {
+    if (waveKey > 0 && (Number(s.wave) || 1) !== waveKey) return false;
+    const ps = summary.perSet[s.idx];
+    if (filterKey === "incomplete") return !ps.complete;
+    if (filterKey === "extra") return ps.extra > 0;
+    return true;
+  });
+
+  const waveButtons = waves.length > 1
+    ? `
+      <div class="cs-filter-group" role="group" aria-label="按波次筛选">
+        <button type="button" class="cs-filter-pill ${waveKey === 0 ? "active" : ""}" data-cs-wave-scope="${scope}" data-cs-wave="0">全部波次</button>
+        ${waves.map((w) => `<button type="button" class="cs-filter-pill ${waveKey === w ? "active" : ""}" data-cs-wave-scope="${scope}" data-cs-wave="${w}">第 ${w} 波</button>`).join("")}
+      </div>
+    `
+    : "";
+
+  const isScrollable = book.sets.length > 8;
+
+  const cardsHtml = filteredSets.length
+    ? filteredSets
         .map((s) => {
           const ps = summary.perSet[s.idx];
           const base = s.idx * book.slotsPerSet;
@@ -496,15 +674,15 @@ function _renderSetMatrixHtml(states, coveredSets, scope, book) {
             const st = states[base + k];
             const rar = getSlotRarity(slot);
             const stateCls = st === CARD_STATE.EXTRA ? "is-extra" : (st === CARD_STATE.OWNED ? "is-owned" : "is-missing");
-            const stateText = st === CARD_STATE.EXTRA ? "多余可送" : (st === CARD_STATE.OWNED ? "已有1张(不送)" : "缺失");
+            const stateText = st === CARD_STATE.EXTRA ? "多" : (st === CARD_STATE.OWNED ? "有" : "缺");
             tilesHtml.push(`
               <button
                 type="button"
                 class="cs-tile ${stateCls} is-rar-${rar}"
                 data-cs-tile-scope="${scope}"
                 data-cs-idx="${base + k}"
-                aria-label="${esc(s.name)}${slot} · ${RARITY_META[rar].label} · ${stateText} · 点击切换"
-                title="${esc(s.name)}${slot}（${RARITY_META[rar].label}）· ${stateText}，点击循环切换"
+                aria-label="${esc(s.name)}${slot} ${RARITY_META[rar].label} ${stateText}"
+                title="${esc(s.name)}${slot}（${RARITY_META[rar].label}）· 点击切换"
               >
                 <span class="cs-tile-num">${slot}</span>
                 <span class="cs-tile-mark">${st === CARD_STATE.EXTRA ? "多" : ""}</span>
@@ -512,19 +690,16 @@ function _renderSetMatrixHtml(states, coveredSets, scope, book) {
             `);
           }
           const badge = ps.complete
-            ? `<span class="cs-set-badge is-done">10/10 齐套</span>`
+            ? `<span class="cs-set-badge is-done">10/10</span>`
             : ps.covered
               ? `<span class="cs-set-badge">${ps.owned}/10 · 多${ps.extra}</span>`
-              : `<span class="cs-set-badge is-uncovered">待录入</span>`;
+              : `<span class="cs-set-badge is-uncovered">未录</span>`;
           return `
             <div class="cs-set-card ${ps.complete ? "is-complete" : ""}">
               <div class="cs-set-head">
                 <div class="cs-set-char">
                   ${_avatarHtml(s, "cs-set-avatar")}
-                  <div>
-                    <div class="cs-set-name">${esc(s.name)}</div>
-                    <div class="cs-set-sub">${esc(s.fullName)}</div>
-                  </div>
+                  <span class="cs-set-name">${esc(s.name)}</span>
                 </div>
                 ${badge}
               </div>
@@ -532,22 +707,38 @@ function _renderSetMatrixHtml(states, coveredSets, scope, book) {
             </div>
           `;
         })
-        .join("")}
+        .join("")
+    : `<div class="cs-sets-empty">当前筛选下没有特刊</div>`;
+
+  return `
+    <div class="cs-matrix-toolbar">
+      <div class="cs-matrix-toolbar-left">
+        <div class="cs-filter-group" role="group" aria-label="筛选特刊">
+          <button type="button" class="cs-filter-pill ${filterKey === "all" ? "active" : ""}" data-cs-filter-scope="${scope}" data-cs-filter="all">全部 ${book.sets.length}</button>
+          <button type="button" class="cs-filter-pill ${filterKey === "incomplete" ? "active" : ""}" data-cs-filter-scope="${scope}" data-cs-filter="incomplete">未齐</button>
+          <button type="button" class="cs-filter-pill ${filterKey === "extra" ? "active" : ""}" data-cs-filter-scope="${scope}" data-cs-filter="extra">可送</button>
+        </div>
+        ${waveButtons}
+      </div>
+      <div class="cs-matrix-toolbar-right">
+        <span class="cs-legend-inline" aria-hidden="true">
+          <span class="cs-lg-dot is-missing"></span>缺
+          <span class="cs-lg-dot is-owned"></span>有
+          <span class="cs-lg-dot is-extra">多</span>可送
+        </span>
+        ${scope === "me" && summary.hasAnyData ? `<button type="button" class="mini-btn cs-danger-btn" id="btn-cs-clear-me">清空</button>` : ""}
+      </div>
+    </div>
+    <div class="cs-sets-grid ${isScrollable ? "is-scrollable" : ""}">
+      ${cardsHtml}
     </div>
   `;
 }
 
 function _renderTradeChipHtml(card, side, selected, setObj) {
-  const rowNum = card.slot <= 5 ? 1 : 2;
-  const colNum = card.slot <= 5 ? card.slot : card.slot - 5;
-  const finishTip = card.completesSet
-    ? (side === "want" ? "拿到后整套 10/10 齐套" : "送出可帮对方齐套")
-    : (card.missingInSet === 2 ? "距齐套差2张" : `当前 ${card.setOwned}/10`);
   const badge = card.completesSet
-    ? `<span class="cs-chip-tag is-finish">${side === "want" ? "🏆 齐套" : "帮齐套"}</span>`
-    : card.missingInSet === 2
-      ? `<span class="cs-chip-tag">差2齐</span>`
-      : "";
+    ? `<span class="cs-chip-tag is-finish">${side === "want" ? "齐套" : "帮齐套"}</span>`
+    : (card.missingInSet === 2 ? `<span class="cs-chip-tag">差2</span>` : "");
   return `
     <button
       type="button"
@@ -555,7 +746,6 @@ function _renderTradeChipHtml(card, side, selected, setObj) {
       data-cs-toggle-side="${side}"
       data-cs-card-id="${esc(card.id)}"
       aria-pressed="${selected ? "true" : "false"}"
-      title="${esc(card.label)} · 第${rowNum}行第${colNum}张 · ${RARITY_META[card.rarity].label} · ${finishTip}"
     >
       ${_avatarHtml(setObj, "cs-chip-avatar")}
       <span class="cs-chip-label">${esc(card.label)}</span>
@@ -569,19 +759,20 @@ function _renderSwapStageHtml(activeFriend, book) {
   const mySum = summarizeStates(_ui.me.states, _ui.me.coveredSets, book);
 
   if (!activeFriend) {
+    const emptyFrSum = summarizeStates(createEmptyStates(book), null, book);
     return `
-      <div class="panel cs-empty-stage" data-cs-drop="friend">
-        <div class="cs-empty-stage-orb" aria-hidden="true">🃏</div>
-        <h3 class="cs-empty-stage-title">拖入或粘贴朋友的卡集截图，秒出双向换卡清单</h3>
-        <p class="cs-empty-stage-desc">
-          朋友完全不用装软件——把 TA 发来的 2 张「分享我的卡集」截图直接拖进这里（或按 <kbd>Ctrl+V</kbd>），
-          也可在左侧粘贴 TA 的 27 字换卡码，系统按 <strong>🌈彩(9～10) / 🥇金(5～8) / 🥈银(1～4)</strong> 自动撮合 1:1 对换。
-        </p>
-        <div class="cs-empty-stage-actions">
-          <button type="button" class="action-btn action-btn-primary" id="btn-cs-first-friend-upload">📷 选图导入第一位朋友</button>
-          <button type="button" class="action-btn" id="btn-cs-first-friend-manual">✏️ 先建空白朋友槽</button>
+      <section class="panel cs-stage-panel" data-cs-drop="friend" data-cs-focus-scope="friend">
+        <div class="cs-hero-title-row">
+          <h3 class="cs-panel-sub-title">第二步：导入朋友卡集</h3>
+          <span class="cs-meta-pill">支持多图截图 · 换卡码</span>
         </div>
-      </div>
+        ${_renderImportDockHtml("friend", emptyFrSum, book, {
+          uploadBtnId: "btn-cs-first-friend-upload",
+          pasteBtnId: "btn-cs-first-friend-paste",
+          manualBtnId: "btn-cs-first-friend-manual",
+          labelName: "朋友",
+        })}
+      </section>
     `;
   }
 
@@ -589,93 +780,93 @@ function _renderSwapStageHtml(activeFriend, book) {
   const plan = computeSwapPlan(_ui.me.states, activeFriend.states, _ui.bookId);
   const sel = _getSelectionForFriend(activeFriend.id, plan);
   const myCode = encodeCardCode(_ui.me.states, _ui.bookId);
+  const hasSel = sel.want.size > 0 || sel.give.size > 0;
   const previewText = formatSwapMessage(plan, {
-    mode: _ui.msgMode,
+    mode: hasSel ? "selected" : "all",
     friendName: activeFriend.name,
     selectedWantIds: sel.want,
     selectedGiveIds: sel.give,
     shareCode: _ui.includeMyCode && mySum.hasAnyData ? myCode : "",
   });
 
-  const selWantCount = sel.want.size;
-  const selGiveCount = sel.give.size;
+  const activeTiers = RARITY_ORDER.filter((rKey) => {
+    const t = plan.tiers[rKey];
+    return t.want.length > 0 || t.give.length > 0;
+  });
 
-  const tiersHtml = RARITY_ORDER.map((rKey) => {
-    const tier = plan.tiers[rKey];
-    const m = tier.meta;
-    const rangeTxt = rKey === "prism" ? "9～10 号位" : (rKey === "gold" ? "5～8 号位" : "1～4 号位");
-    const emptyTier = tier.want.length === 0 && tier.give.length === 0;
-    if (emptyTier) {
-      return `
-        <div class="cs-tier-card is-empty is-${rKey}">
-          <div class="cs-tier-head">
-            <span class="cs-tier-title">${m.icon} ${m.label}<span class="cs-tier-range">${rangeTxt}</span></span>
-            <span class="cs-tier-summary-muted">暂无互补可换</span>
-          </div>
-        </div>
-      `;
-    }
-    const pairPill = tier.pairedCount > 0
-      ? `<span class="cs-pair-pill is-${rKey}">同稀有度可互换 ${tier.pairedCount} 对</span>`
-      : `<span class="cs-pair-pill is-neutral">单边互补（可跨档商量或互赠）</span>`;
+  const tiersHtml = activeTiers.length
+    ? activeTiers
+        .map((rKey) => {
+          const tier = plan.tiers[rKey];
+          const m = tier.meta;
+          const rangeTxt = rKey === "prism" ? "9～10" : (rKey === "gold" ? "5～8" : "1～4");
+          const pairPill = tier.pairedCount > 0
+            ? `<span class="cs-pair-pill is-${rKey}">可换 ${tier.pairedCount} 对</span>`
+            : `<span class="cs-pair-pill is-neutral">单边互补</span>`;
 
-    return `
-      <div class="cs-tier-card is-${rKey}">
-        <div class="cs-tier-head">
-          <span class="cs-tier-title">${m.icon} ${m.label}<span class="cs-tier-range">${rangeTxt}</span></span>
-          ${pairPill}
-        </div>
-        <div class="cs-tier-cols">
-          <div class="cs-tier-col">
-            <div class="cs-tier-col-head">
-              <span>✨ TA 多且我缺（我想要）</span>
-              <span class="cs-tier-col-cnt">${tier.want.length} 张</span>
+          return `
+            <div class="cs-tier-card is-${rKey}">
+              <div class="cs-tier-head">
+                <span class="cs-tier-title">
+                  <span class="cs-tier-dot is-${rKey}" aria-hidden="true"></span>
+                  ${m.label}
+                  <span class="cs-tier-range">${rangeTxt}</span>
+                </span>
+                ${pairPill}
+              </div>
+              <div class="cs-tier-cols">
+                <div class="cs-tier-col">
+                  <div class="cs-tier-col-head">
+                    <span>我想要</span>
+                    <span class="cs-tier-col-cnt">${tier.want.length}</span>
+                  </div>
+                  <div class="cs-chip-list">
+                    ${tier.want.length
+                      ? tier.want.map((c) => _renderTradeChipHtml(c, "want", sel.want.has(c.id), book.sets[c.setIdx])).join("")
+                      : `<span class="cs-col-empty">无</span>`}
+                  </div>
+                </div>
+                <div class="cs-tier-col">
+                  <div class="cs-tier-col-head">
+                    <span>我能给</span>
+                    <span class="cs-tier-col-cnt">${tier.give.length}</span>
+                  </div>
+                  <div class="cs-chip-list">
+                    ${tier.give.length
+                      ? tier.give.map((c) => _renderTradeChipHtml(c, "give", sel.give.has(c.id), book.sets[c.setIdx])).join("")
+                      : `<span class="cs-col-empty">无</span>`}
+                  </div>
+                </div>
+              </div>
             </div>
-            <div class="cs-chip-list">
-              ${tier.want.length
-                ? tier.want.map((c) => _renderTradeChipHtml(c, "want", sel.want.has(c.id), book.sets[c.setIdx])).join("")
-                : `<span class="cs-col-empty">这一档 TA 暂无多余卡能补我</span>`}
-            </div>
-          </div>
-          <div class="cs-tier-col">
-            <div class="cs-tier-col-head">
-              <span>🎁 我多且 TA 缺（我能给）</span>
-              <span class="cs-tier-col-cnt">${tier.give.length} 张</span>
-            </div>
-            <div class="cs-chip-list">
-              ${tier.give.length
-                ? tier.give.map((c) => _renderTradeChipHtml(c, "give", sel.give.has(c.id), book.sets[c.setIdx])).join("")
-                : `<span class="cs-col-empty">这一档我暂无多余卡可给 TA</span>`}
-            </div>
-          </div>
-        </div>
-      </div>
-    `;
-  }).join("");
+          `;
+        })
+        .join("")
+    : `<div class="cs-no-match-box">目前暂无互补卡片</div>`;
 
-  // 换完销账内联面板
+  // 换完销账内联确认条
   let settleHtml = "";
-  if (_ui.settleOpen && (selWantCount > 0 || selGiveCount > 0)) {
+  if (_ui.settleOpen && hasSel) {
     const recCards = plan.want.filter((c) => sel.want.has(c.id));
     const sentCards = plan.give.filter((c) => sel.give.has(c.id));
     settleHtml = `
       <div class="cs-settle-box">
         <div class="cs-settle-head">
-          <strong>确认本次换卡销账（自动更新我的卡集与「${esc(activeFriend.name)}」记录）</strong>
+          <strong>确认销账</strong>
           <button type="button" class="link-btn" id="btn-cs-settle-cancel">取消</button>
         </div>
         <div class="cs-settle-body">
-          ${recCards.length ? `<div class="cs-settle-row"><span class="cs-settle-tag is-in">我收到（缺→有）</span><span>${recCards.map((c) => esc(c.label)).join("、")}</span></div>` : ""}
+          ${recCards.length ? `<div class="cs-settle-row"><span class="cs-settle-tag is-in">收到</span><span>${recCards.map((c) => esc(c.label)).join("、")}</span></div>` : ""}
           ${sentCards.length ? `
             <div class="cs-settle-row is-out-wrap">
-              <span class="cs-settle-tag is-out">我送出（多→有）</span>
+              <span class="cs-settle-tag is-out">送出</span>
               <div class="cs-settle-sent-list">
                 ${sentCards.map((c) => {
                   const keep = _ui.settleKeepExtra.has(c.id);
                   return `
-                    <label class="cs-keep-extra-pill ${keep ? "is-keep" : ""}" title="如果这张你原本有 3 张以上，送出 1 张后仍有多余可勾选">
+                    <label class="cs-keep-extra-pill ${keep ? "is-keep" : ""}" title="送出 1 张后若仍有多余请勾选">
                       <input type="checkbox" data-cs-keep-extra="${esc(c.id)}" ${keep ? "checked" : ""} />
-                      <span>${esc(c.label)}${keep ? "（仍留多）" : ""}</span>
+                      <span>${esc(c.label)}${keep ? " · 留多" : ""}</span>
                     </label>
                   `;
                 }).join("")}
@@ -684,15 +875,15 @@ function _renderSwapStageHtml(activeFriend, book) {
           ` : ""}
         </div>
         <div class="cs-settle-foot">
-          <span class="panel-sub">若送出的卡原本有 3+ 张，勾选「仍留多」就不会消掉它的多余标记；更新后随时可点撤销</span>
-          <button type="button" class="action-btn action-btn-primary" id="btn-cs-settle-confirm">✓ 确认更新库存</button>
+          <span class="panel-sub">多于 2 张的卡可勾选保留「多」</span>
+          <button type="button" class="action-btn action-btn-primary action-btn-sm" id="btn-cs-settle-confirm">确认更新库存</button>
         </div>
       </div>
     `;
   }
 
   return `
-    <section class="panel cs-stage-panel" data-cs-drop="friend">
+    <section class="panel cs-stage-panel" data-cs-drop="friend" data-cs-focus-scope="friend">
       <div class="cs-friend-bar">
         <div class="cs-friend-bar-left">
           <input
@@ -702,103 +893,104 @@ function _renderSwapStageHtml(activeFriend, book) {
             value="${esc(activeFriend.name)}"
             maxlength="24"
             autocomplete="off"
-            aria-label="当前朋友备注名"
-            title="点击修改朋友备注名"
+            aria-label="朋友备注名"
+            title="点击修改备注名"
           />
-          <span class="cs-meta-pill">${frSum.hasAnyData ? `已集 ${frSum.owned}/${frSum.total} · 可送 ${frSum.extra}` : "待导入 TA 的截图"}</span>
-          ${frSum.hasAnyData && frSum.coveredCount < book.sets.length ? `<span class="cs-meta-pill">已录 ${frSum.coveredCount}/${book.sets.length} 套</span>` : ""}
+          <span class="cs-meta-pill">${frSum.hasAnyData ? `${frSum.owned}/${frSum.total} · 可送 ${frSum.extra}` : "待录入"}</span>
+          ${frSum.hasAnyData && frSum.coveredCount < book.sets.length ? `<span class="cs-meta-pill is-warn">已录 ${frSum.coveredCount}/${book.sets.length} 套</span>` : ""}
         </div>
         <div class="cs-friend-bar-actions">
+          ${frSum.coveredCount >= book.sets.length ? `<button type="button" class="action-btn action-btn-sm" id="btn-cs-friend-upload">传截图</button><button type="button" class="action-btn action-btn-sm cs-paste-btn" id="btn-cs-friend-paste-bar">粘贴截图${_resolvePasteTarget() === "friend" ? `<kbd class="cs-kbd" aria-hidden="true">Ctrl+V</kbd>` : ""}</button>` : ""}
           <button
             type="button"
-            class="mini-btn ${_ui.pasteTarget === "friend" ? "is-paste-active" : ""}"
-            id="btn-cs-set-paste-friend"
-            aria-pressed="${_ui.pasteTarget === "friend" ? "true" : "false"}"
-            title="点击后直接按 Ctrl+V 贴图会导入给当前朋友"
-          >${_ui.pasteTarget === "friend" ? "📋 Ctrl+V → 贴给 TA" : "设为 Ctrl+V 贴图目标"}</button>
-          <button type="button" class="action-btn action-btn-sm action-btn-primary" id="btn-cs-friend-upload">📷 传 TA 截图</button>
-          <button type="button" class="action-btn action-btn-sm" id="btn-cs-toggle-friend-editor" aria-expanded="${_ui.showFriendEditor ? "true" : "false"}">${_ui.showFriendEditor ? "收起 TA 卡集" : "查看/微调 TA 卡集"}</button>
-          <button type="button" class="action-btn action-btn-sm cs-danger-btn" id="btn-cs-delete-friend" title="移除该朋友记录">删除</button>
+            class="action-btn action-btn-sm cs-more-trigger"
+            id="btn-cs-friend-more"
+            popovertarget="cs-friend-more-popover"
+            aria-label="更多朋友操作"
+          >⋯</button>
+          <div id="cs-friend-more-popover" popover="auto" class="cs-popover">
+            <button type="button" class="cs-popover-item" id="btn-cs-toggle-friend-editor">${_ui.showFriendEditor ? "收起 TA 卡集" : "查看 / 微调 TA 卡集"}</button>
+            <button type="button" class="cs-popover-item is-danger" id="btn-cs-delete-friend">删除此朋友</button>
+          </div>
         </div>
       </div>
 
       ${_ui.showFriendEditor ? `
         <div class="cs-sub-editor">
-          <div class="cs-sub-editor-tip">直接拖入或按 Ctrl+V 粘贴「${esc(activeFriend.name)}」的 2 张截图即可自动识别并合并重叠；点击任意小格可手工修正（缺 → 有 → 多）。</div>
           ${_renderSetMatrixHtml(activeFriend.states, activeFriend.coveredSets, "friend", book)}
         </div>
       ` : ""}
 
-      ${!frSum.hasAnyData ? `
-        <div class="cs-drop-callout" id="cs-friend-empty-drop">
-          <div>
-            <strong>还没录入「${esc(activeFriend.name)}」的卡集</strong>
-            <p class="panel-sub">直接把 TA 发来的 2 张游戏截图拖进此框、点上方「传 TA 截图」，或直接按 <kbd>Ctrl+V</kbd> 贴图即可秒出结果</p>
-          </div>
-          <button type="button" class="action-btn action-btn-primary" id="btn-cs-friend-upload-inline">📷 选择 TA 的截图（支持多选）</button>
-        </div>
-      ` : !mySum.hasAnyData ? `
+      ${frSum.hasAnyData && frSum.coveredCount < book.sets.length ? _renderImportDockHtml("friend", frSum, book, {
+        uploadBtnId: "btn-cs-friend-upload-inline",
+        pasteBtnId: "btn-cs-friend-paste",
+        labelName: activeFriend.name,
+      }) : ""}
+
+      ${!frSum.hasAnyData ? _renderImportDockHtml("friend", frSum, book, {
+        uploadBtnId: "btn-cs-friend-upload-inline",
+        pasteBtnId: "btn-cs-friend-paste",
+        manualBtnId: "btn-cs-friend-manual-inline",
+        labelName: activeFriend.name,
+      }) : !mySum.hasAnyData ? `
         <div class="cs-drop-callout">
           <div>
-            <strong>已识别「${esc(activeFriend.name)}」的卡集（${frSum.owned}/${frSum.total}），还差录入你自己的卡集</strong>
-            <p class="panel-sub">点上方「导入我的截图」或展开「我的卡集」贴入你的 2 张截图，马上自动交叉配对</p>
+            <strong>还差录入你的卡集</strong>
+            <p class="panel-sub">在上方导入你的 1～2 张截图后，立即自动算出可换清单</p>
           </div>
-          <button type="button" class="action-btn action-btn-primary" id="btn-cs-open-my-upload">📷 导入我的截图</button>
+          <button type="button" class="action-btn action-btn-primary" id="btn-cs-open-my-upload">选择我的截图</button>
         </div>
       ` : `
         <div class="cs-fair-strip">
           <div class="cs-fair-kpis">
-            <span class="cs-fair-kpi is-prism">🌈 彩换彩 <strong>${plan.tiers.prism.pairedCount}</strong> 对 <small>(要${plan.tiers.prism.want.length}/给${plan.tiers.prism.give.length})</small></span>
-            <span class="cs-fair-kpi is-gold">🥇 金换金 <strong>${plan.tiers.gold.pairedCount}</strong> 对 <small>(要${plan.tiers.gold.want.length}/给${plan.tiers.gold.give.length})</small></span>
-            <span class="cs-fair-kpi is-silver">🥈 银换银 <strong>${plan.tiers.silver.pairedCount}</strong> 对 <small>(要${plan.tiers.silver.want.length}/给${plan.tiers.silver.give.length})</small></span>
+            <span class="cs-fair-headline">${plan.totalPaired > 0 ? `可互换 <strong>${plan.totalPaired}</strong> 对` : (plan.hasAnyMatch ? `单边可补 ${plan.totalWant + plan.totalGive} 张` : "暂无互补")}</span>
+            ${RARITY_ORDER.map((rk) => {
+              const t = plan.tiers[rk];
+              if (!t.want.length && !t.give.length) return "";
+              const m = t.meta;
+              return `<span class="cs-fair-kpi is-${rk}">${m.short} ${t.pairedCount > 0 ? `${t.pairedCount}对` : `要${t.want.length}/给${t.give.length}`}</span>`;
+            }).join("")}
           </div>
-          <div class="cs-fair-tools">
-            <button type="button" class="mini-btn" id="btn-cs-pick-fair" title="每档自动预选等量凑套优先卡片">✨ 同稀有度 1:1</button>
-            <button type="button" class="mini-btn" id="btn-cs-pick-all">全选互补</button>
-            <button type="button" class="mini-btn" id="btn-cs-pick-clear">清空勾选</button>
-          </div>
+          ${plan.hasAnyMatch ? `
+            <div class="cs-fair-tools">
+              <button type="button" class="mini-btn" id="btn-cs-pick-fair">推荐 1:1</button>
+              <button type="button" class="mini-btn" id="btn-cs-pick-all">全选</button>
+              <button type="button" class="mini-btn" id="btn-cs-pick-clear">清空</button>
+            </div>
+          ` : ""}
         </div>
 
         <div class="cs-tiers-wrap">${tiersHtml}</div>
 
-        <div class="cs-output-dock">
-          <div class="cs-output-head">
-            <div class="cs-output-head-left">
-              <span class="cs-output-title">发给「${esc(activeFriend.name)}」的换卡清单</span>
-              <span class="cs-sel-badge">已选：要 ${selWantCount} 张 · 给 ${selGiveCount} 张</span>
-            </div>
-            <div class="cs-output-controls">
-              <div class="seg seg-sm" id="cs-msg-mode-seg">
-                <button type="button" class="seg-btn ${_ui.msgMode === "selected" ? "active" : ""}" data-cs-mmode="selected">按勾选</button>
-                <button type="button" class="seg-btn ${_ui.msgMode === "fair" ? "active" : ""}" data-cs-mmode="fair">仅同稀有度</button>
-                <button type="button" class="seg-btn ${_ui.msgMode === "all" ? "active" : ""}" data-cs-mmode="all">全部互补</button>
-              </div>
+        ${plan.hasAnyMatch ? `
+          <div class="cs-output-dock">
+            <div class="cs-output-head">
+              <span class="cs-sel-badge">已选 要 ${sel.want.size} · 给 ${sel.give.size}</span>
               <label class="cs-chk-inline">
                 <input type="checkbox" id="cs-chk-include-code" ${_ui.includeMyCode ? "checked" : ""} />
                 <span>附我的换卡码</span>
               </label>
             </div>
+
+            <pre class="cs-msg-preview" id="cs-msg-preview">${esc(previewText)}</pre>
+
+            <div class="cs-output-actions">
+              <span class="cs-copy-wrap">
+                <button type="button" class="action-btn action-btn-primary" id="btn-cs-copy-msg">复制换卡清单</button>
+                <span class="cs-copy-tip" role="status"></span>
+              </span>
+              <button
+                type="button"
+                class="action-btn"
+                id="btn-cs-open-settle"
+                aria-expanded="${_ui.settleOpen ? "true" : "false"}"
+                ${hasSel ? "" : "disabled"}
+              >已换完 · 销账</button>
+            </div>
+
+            ${settleHtml}
           </div>
-
-          <pre class="cs-msg-preview" id="cs-msg-preview">${esc(previewText)}</pre>
-
-          <div class="cs-output-actions">
-            <span class="cs-copy-wrap">
-              <button type="button" class="action-btn action-btn-primary" id="btn-cs-copy-msg">📋 一键复制换卡清单</button>
-              <span class="cs-copy-tip" role="status"></span>
-            </span>
-            <button
-              type="button"
-              class="action-btn"
-              id="btn-cs-open-settle"
-              aria-expanded="${_ui.settleOpen ? "true" : "false"}"
-              ${(selWantCount === 0 && selGiveCount === 0) ? "disabled" : ""}
-              title="换完卡后点此一键同步双方库存"
-            >✅ 标记已换完（更新库存）</button>
-          </div>
-
-          ${settleHtml}
-        </div>
+        ` : ""}
       `}
     </section>
   `;
@@ -817,9 +1009,6 @@ function _captureFocusKey(root) {
   if (el.dataset.csSelectFriend) {
     return { type: "friend", id: el.dataset.csSelectFriend };
   }
-  if (el.dataset.csMmode) {
-    return { type: "mmode", mode: el.dataset.csMmode };
-  }
   if (el.dataset.csKeepExtra) {
     return { type: "keep", id: el.dataset.csKeepExtra };
   }
@@ -837,8 +1026,6 @@ function _restoreFocusKey(root, key) {
     target = root.querySelector(`[data-cs-toggle-side="${CSS.escape(key.side)}"][data-cs-card-id="${CSS.escape(key.id)}"]`);
   } else if (key.type === "friend") {
     target = root.querySelector(`[data-cs-select-friend="${CSS.escape(key.id)}"]`);
-  } else if (key.type === "mmode") {
-    target = root.querySelector(`[data-cs-mmode="${CSS.escape(key.mode)}"]`);
   } else if (key.type === "keep") {
     target = root.querySelector(`[data-cs-keep-extra="${CSS.escape(key.id)}"]`);
   }
@@ -856,12 +1043,13 @@ export function renderCardSwapView() {
   const mySum = summarizeStates(_ui.me.states, _ui.me.coveredSets, book);
   const rankedFriends = rankFriendsForMyNeeds(_ui.me.states, _ui.friends, _ui.bookId);
   const activeFriend = _getActiveFriend();
+  const isFreshStart = !mySum.hasAnyData && _ui.friends.length === 0;
 
   const undoBarHtml = _ui.lastUndo
     ? `
       <div class="cs-undo-bar" role="status">
         <span>${esc(_ui.lastUndo.label)}</span>
-        <button type="button" class="mini-btn" id="btn-cs-undo-trade">↩️ 撤销</button>
+        <button type="button" class="mini-btn" id="btn-cs-undo-trade">撤销</button>
       </div>
     `
     : "";
@@ -870,20 +1058,16 @@ export function renderCardSwapView() {
     ? rankedFriends
         .map(({ friend, plan, summary }) => {
           const isActive = activeFriend && friend.id === activeFriend.id;
-          let badgeHtml = `<span class="cs-fr-badge is-muted">待导入截图</span>`;
+          let badgeHtml = `<span class="cs-fr-badge is-muted">待导入</span>`;
           if (summary.hasAnyData) {
             if (plan.totalPaired > 0) {
-              const parts = [];
-              if (plan.tiers.prism.pairedCount) parts.push(`🌈${plan.tiers.prism.pairedCount}`);
-              if (plan.tiers.gold.pairedCount) parts.push(`🥇${plan.tiers.gold.pairedCount}`);
-              if (plan.tiers.silver.pairedCount) parts.push(`🥈${plan.tiers.silver.pairedCount}`);
-              badgeHtml = `<span class="cs-fr-badge is-good">可互换 ${plan.totalPaired} 对 · ${parts.join(" ")}</span>`;
+              badgeHtml = `<span class="cs-fr-badge is-good">可换 ${plan.totalPaired} 对</span>`;
             } else if (plan.totalWant > 0) {
-              badgeHtml = `<span class="cs-fr-badge is-want">TA 多 ${plan.totalWant} 张我缺</span>`;
+              badgeHtml = `<span class="cs-fr-badge is-want">我缺 ${plan.totalWant}</span>`;
             } else if (plan.totalGive > 0) {
-              badgeHtml = `<span class="cs-fr-badge is-give">我可送 ${plan.totalGive} 张</span>`;
+              badgeHtml = `<span class="cs-fr-badge is-give">可送 ${plan.totalGive}</span>`;
             } else {
-              badgeHtml = `<span class="cs-fr-badge is-muted">暂无互补</span>`;
+              badgeHtml = `<span class="cs-fr-badge is-muted">无互补</span>`;
             }
           }
           return `
@@ -897,62 +1081,41 @@ export function renderCardSwapView() {
           `;
         })
         .join("")
-    : `<div class="cs-friends-empty">还没有朋友记录；点「+ 新增」或直接拖入 TA 的截图即可开始</div>`;
+    : `<div class="cs-friends-empty">暂无朋友</div>`;
 
-  root.innerHTML = `
-    <input type="file" id="cs-file-me" accept="image/*" multiple class="hidden" />
-    <input type="file" id="cs-file-friend" accept="image/*" multiple class="hidden" />
-
-    <section class="panel cs-hero-panel" data-cs-drop="me">
+  const myBarHtml = mySum.hasAnyData
+    ? `
       <div class="cs-hero-top">
         <div class="cs-hero-info">
           <div class="cs-hero-title-row">
-            <h2 class="panel-title">球星杂志换卡助手</h2>
+            <h2 class="panel-title">我的卡集</h2>
             <span class="pill">${esc(book.title)}</span>
-            ${mySum.hasAnyData ? `<span class="cs-cov-pill">${mySum.coveredCount >= book.sets.length ? `已齐录 ${book.sets.length}/${book.sets.length} 套` : `已录 ${mySum.coveredCount}/${book.sets.length} 套 · 补贴余下截图可拼全`}</span>` : ""}
+            ${mySum.coveredCount < book.sets.length ? `<span class="cs-cov-pill is-warn">已录 ${mySum.coveredCount}/${book.sets.length} 套</span>` : `<span class="cs-cov-pill is-done">${book.sets.length}/${book.sets.length} 套已全</span>`}
           </div>
           <div class="cs-hero-stats">
             <span class="cs-stat-chip">已集 <strong>${mySum.owned}</strong>/${mySum.total}</span>
             <span class="cs-stat-chip">缺 <strong>${mySum.missing}</strong> ${_renderRarityDotsHtml(mySum.byRarity, "missing")}</span>
-            <span class="cs-stat-chip is-extra">多余可送 <strong>${mySum.extra}</strong> ${_renderRarityDotsHtml(mySum.byRarity, "extra")}</span>
-            <span class="cs-stat-hint">1～4 银 · 5～8 金 · 9～10 彩 · 仅「多」可赠</span>
+            <span class="cs-stat-chip is-extra">可送 <strong>${mySum.extra}</strong> ${_renderRarityDotsHtml(mySum.byRarity, "extra")}</span>
           </div>
         </div>
 
         <div class="cs-hero-actions">
-          <button type="button" class="action-btn action-btn-primary" id="btn-cs-my-upload">📷 导入我的截图</button>
-          <span class="cs-copy-wrap">
-            <button type="button" class="action-btn" id="btn-cs-copy-link" ${mySum.hasAnyData ? "" : "disabled"} title="生成免安装网页链接发给朋友，手机/电脑点开即可直接贴图比对">🔗 复制换卡链接</button>
-            <span class="cs-copy-tip" role="status"></span>
-          </span>
-          <span class="cs-copy-wrap">
-            <button type="button" class="action-btn" id="btn-cs-copy-code" ${mySum.hasAnyData ? "" : "disabled"} title="复制 27 字紧凑换卡码">🏷️ 复制短码</button>
-            <span class="cs-copy-tip" role="status"></span>
-          </span>
-          <span class="cs-copy-wrap">
-            <button type="button" class="action-btn" id="btn-cs-export-png" ${mySum.hasAnyData ? "" : "disabled"} title="把 8 套卡压成 1 张高清全景图（支持直接贴到群里）">🖼️ 导出全景图</button>
-            <span class="cs-copy-tip" role="status"></span>
-          </span>
-          <button type="button" class="action-btn" id="btn-cs-toggle-my-editor" aria-expanded="${_ui.showMyEditor ? "true" : "false"}">${_ui.showMyEditor ? "收起我的卡集 ▴" : "展开我的卡集 ▾"}</button>
-        </div>
-      </div>
-
-      <div id="cs-status-banner" class="cs-status-banner ${_ui.bannerMsg ? "is-" + _ui.bannerTone : "hidden"}" role="status">${esc(_ui.bannerMsg)}</div>
-      ${undoBarHtml}
-
-      ${_ui.showMyEditor ? `
-        <div class="cs-my-editor">
-          <div class="cs-my-editor-bar">
-            <div class="cs-my-editor-left">
-              <span class="cs-drop-hint">直接拖入或 <kbd>Ctrl+V</kbd> 粘贴游戏「分享我的卡集」上下 2 张截图（重叠自动合并），也可点小格手动切 <strong>缺 → 有 → 多</strong></span>
+          ${mySum.coveredCount >= book.sets.length ? `<button type="button" class="action-btn action-btn-sm" id="btn-cs-my-upload">传截图</button><button type="button" class="action-btn action-btn-sm cs-paste-btn" id="btn-cs-my-paste-bar">粘贴截图${_resolvePasteTarget() === "me" ? `<kbd class="cs-kbd" aria-hidden="true">Ctrl+V</kbd>` : ""}</button>` : ""}
+          <button
+            type="button"
+            class="action-btn action-btn-sm"
+            id="btn-cs-share-menu"
+            popovertarget="cs-share-popover"
+          >分享 ▾</button>
+          <div id="cs-share-popover" popover="auto" class="cs-popover cs-share-popover">
+            <div class="cs-popover-group">
+              <button type="button" class="cs-popover-item" id="btn-cs-copy-link">复制换卡链接</button>
+              <button type="button" class="cs-popover-item" id="btn-cs-copy-code">复制换卡码</button>
+              <button type="button" class="cs-popover-item" id="btn-cs-export-png">导出全景图</button>
             </div>
-            <div class="cs-my-editor-right">
-              <button
-                type="button"
-                class="mini-btn ${_ui.pasteTarget === "me" ? "is-paste-active" : ""}"
-                id="btn-cs-set-paste-me"
-                aria-pressed="${_ui.pasteTarget === "me" ? "true" : "false"}"
-              >${_ui.pasteTarget === "me" ? "📋 Ctrl+V → 贴给自己" : "设为 Ctrl+V 贴图目标"}</button>
+            <div class="cs-popover-divider"></div>
+            <label class="cs-popover-field">
+              <span>我的昵称</span>
               <input
                 type="text"
                 id="cs-my-name-input"
@@ -960,60 +1123,126 @@ export function renderCardSwapView() {
                 value="${esc(_ui.me.name)}"
                 maxlength="20"
                 autocomplete="off"
-                placeholder="我的昵称（分享用，可选）"
-                aria-label="我的昵称"
+                placeholder="选填"
               />
-              <button type="button" class="mini-btn" id="btn-cs-clear-me" title="清空我的 80 张卡">清空</button>
-            </div>
+            </label>
           </div>
+          <button type="button" class="action-btn action-btn-sm" id="btn-cs-toggle-my-editor" aria-expanded="${_ui.showMyEditor ? "true" : "false"}">${_ui.showMyEditor ? "收起卡集" : "编辑卡集"}</button>
+        </div>
+      </div>
+      ${mySum.coveredCount < book.sets.length ? _renderImportDockHtml("me", mySum, book, {
+        uploadBtnId: "btn-cs-my-upload-partial",
+        pasteBtnId: "btn-cs-my-paste",
+        labelName: "我的卡集",
+      }) : ""}
+    `
+    : `
+      <div class="cs-hero-title-row">
+        <h2 class="panel-title">球星杂志换卡助手</h2>
+        <span class="pill">${esc(book.title)}</span>
+      </div>
+      ${_renderImportDockHtml("me", mySum, book, {
+        uploadBtnId: "btn-cs-my-upload",
+        pasteBtnId: "btn-cs-my-paste",
+        manualBtnId: "btn-cs-toggle-my-editor",
+        labelName: "我的卡集",
+      })}
+    `;
+
+  const lowerAreaHtml = isFreshStart
+    ? `
+      <section class="panel cs-step2-card" data-cs-drop="friend">
+        <div class="cs-step2-left">
+          <span class="cs-step-num">2</span>
+          <div>
+            <div class="cs-step2-title">已有朋友的换卡码或截图？</div>
+            <div class="panel-sub">可先导入朋友卡集，再补录自己的</div>
+          </div>
+        </div>
+        <div class="cs-step2-actions">
+          <div class="cs-code-import-row">
+            <input
+              type="text"
+              id="cs-quick-code-input"
+              class="ctrl-input grow"
+              autocomplete="off"
+              placeholder="粘贴换卡码或链接…"
+              aria-label="粘贴朋友的换卡码或链接"
+            />
+            <button type="button" class="action-btn action-btn-sm" id="btn-cs-import-code">导入</button>
+          </div>
+          <button type="button" class="action-btn action-btn-sm" id="btn-cs-first-friend-upload">传朋友截图</button>
+        </div>
+      </section>
+    `
+    : `
+      <div class="cs-workbench">
+        <aside class="panel cs-friends-panel">
+          <div class="cs-friends-head">
+            <h3 class="cs-panel-sub-title">朋友${_ui.friends.length ? ` (${_ui.friends.length})` : ""}</h3>
+            <button type="button" class="action-btn action-btn-sm" id="btn-cs-add-friend">+ 新增</button>
+          </div>
+
+          <div class="cs-code-import-row">
+            <input
+              type="text"
+              id="cs-quick-code-input"
+              class="ctrl-input grow"
+              autocomplete="off"
+              placeholder="粘贴换卡码或链接…"
+              aria-label="粘贴朋友的换卡码或链接"
+            />
+            <button type="button" class="action-btn action-btn-sm" id="btn-cs-import-code">导入</button>
+          </div>
+
+          <div class="cs-friends-list">${friendsListHtml}</div>
+        </aside>
+
+        <div class="cs-stage-wrap">
+          ${_renderSwapStageHtml(activeFriend, book)}
+        </div>
+      </div>
+    `;
+
+  root.innerHTML = `
+    <input type="file" id="cs-file-me" accept="image/*" multiple class="hidden" />
+    <input type="file" id="cs-file-friend" accept="image/*" multiple class="hidden" />
+
+    <section class="panel cs-hero-panel" data-cs-drop="me" data-cs-focus-scope="me">
+      ${myBarHtml}
+      <div id="cs-status-banner" class="cs-status-banner ${_ui.bannerMsg ? "is-" + _ui.bannerTone : "hidden"}" role="status">${esc(_ui.bannerMsg)}</div>
+      ${undoBarHtml}
+      ${_ui.showMyEditor ? `
+        <div class="cs-my-editor">
           ${_renderSetMatrixHtml(_ui.me.states, _ui.me.coveredSets, "me", book)}
         </div>
       ` : ""}
     </section>
 
-    <div class="cs-workbench">
-      <aside class="panel cs-friends-panel">
-        <div class="cs-friends-head">
-          <div>
-            <h3 class="cs-panel-sub-title">朋友 / 群友换卡池</h3>
-            <span class="panel-sub">按同稀有度可换度自动排前</span>
-          </div>
-          <button type="button" class="action-btn action-btn-sm action-btn-primary" id="btn-cs-add-friend">+ 新增</button>
-        </div>
-
-        <div class="cs-code-import-row">
-          <input
-            type="text"
-            id="cs-quick-code-input"
-            class="ctrl-input grow"
-            autocomplete="off"
-            placeholder="粘贴朋友的 HC2- 短码或换卡链接…"
-            aria-label="粘贴朋友的换卡短码或链接"
-          />
-          <button type="button" class="action-btn action-btn-sm" id="btn-cs-import-code">导入</button>
-        </div>
-
-        <div class="cs-friends-list">${friendsListHtml}</div>
-      </aside>
-
-      <div class="cs-stage-wrap">
-        ${_renderSwapStageHtml(activeFriend, book)}
-      </div>
-    </div>
+    ${lowerAreaHtml}
   `;
 
   _bindRenderedEvents(root);
   _restoreFocusKey(root, focusKey);
-  requestAnimationFrame(() => {
-    const seg = $("cs-msg-mode-seg");
-    if (seg) syncSlidingPill(seg, ".seg-btn.active", { immediate: true });
-  });
 }
 
 function _bindRenderedEvents(root) {
   const book = getBook(_ui.bookId);
 
-  // 文件选择器
+  // 老浏览器 Popover 极简降级（现代 Chrome/Edge/Firefox/Safari 原生支持 popovertarget）
+  if (!SUPPORTS_POPOVER) {
+    root.querySelectorAll("[popovertarget]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const target = $(btn.getAttribute("popovertarget"));
+        if (!target) return;
+        const willOpen = !target.classList.contains("is-open");
+        root.querySelectorAll(".cs-popover.is-open").forEach((p) => p.classList.remove("is-open"));
+        if (willOpen) target.classList.add("is-open");
+      });
+    });
+  }
+
   const fileMe = $("cs-file-me");
   const fileFriend = $("cs-file-friend");
   fileMe?.addEventListener("change", () => {
@@ -1025,54 +1254,70 @@ function _bindRenderedEvents(root) {
     fileFriend.value = "";
   });
 
-  $("btn-cs-my-upload")?.addEventListener("click", () => {
-    _ui.pasteTarget = "me";
-    fileMe?.click();
-  });
-  $("btn-cs-open-my-upload")?.addEventListener("click", () => {
-    _ui.pasteTarget = "me";
-    _ui.showMyEditor = true;
-    fileMe?.click();
-  });
-  $("btn-cs-friend-upload")?.addEventListener("click", () => {
-    _ui.pasteTarget = "friend";
-    fileFriend?.click();
-  });
-  $("btn-cs-friend-upload-inline")?.addEventListener("click", () => {
-    _ui.pasteTarget = "friend";
-    fileFriend?.click();
-  });
-  $("btn-cs-first-friend-upload")?.addEventListener("click", () => {
-    _ui.pasteTarget = "friend";
-    fileFriend?.click();
-  });
+  $("btn-cs-my-upload")?.addEventListener("click", () => { _ui.pasteFocus = "me"; fileMe?.click(); });
+  $("btn-cs-my-upload-partial")?.addEventListener("click", () => { _ui.pasteFocus = "me"; fileMe?.click(); });
+  $("btn-cs-open-my-upload")?.addEventListener("click", () => { _ui.pasteFocus = "me"; fileMe?.click(); });
+  $("btn-cs-friend-upload")?.addEventListener("click", () => { _ui.pasteFocus = "friend"; fileFriend?.click(); });
+  $("btn-cs-friend-upload-inline")?.addEventListener("click", () => { _ui.pasteFocus = "friend"; fileFriend?.click(); });
+  $("btn-cs-first-friend-upload")?.addEventListener("click", () => { _ui.pasteFocus = "friend"; fileFriend?.click(); });
+
+  $("btn-cs-my-paste")?.addEventListener("click", () => _handleClipboardReadClick("me"));
+  $("btn-cs-my-paste-bar")?.addEventListener("click", () => _handleClipboardReadClick("me"));
+  $("btn-cs-friend-paste")?.addEventListener("click", () => _handleClipboardReadClick("friend"));
+  $("btn-cs-friend-paste-bar")?.addEventListener("click", () => _handleClipboardReadClick("friend"));
+  $("btn-cs-first-friend-paste")?.addEventListener("click", () => _handleClipboardReadClick("friend"));
+
   $("btn-cs-first-friend-manual")?.addEventListener("click", () => {
     _ensureFriend();
+    _ui.pasteFocus = "friend";
     _ui.showFriendEditor = true;
-    _ui.pasteTarget = "friend";
     _saveStoreSoon();
     renderCardSwapView();
+  });
+  $("btn-cs-friend-manual-inline")?.addEventListener("click", () => {
+    _ui.pasteFocus = "friend";
+    _ui.showFriendEditor = true;
+    renderCardSwapView();
+  });
+
+  // 点击任意卡片区域自动记录最近焦点（仅更新 Ctrl+V 落点，不打断交互）
+  root.querySelectorAll("[data-cs-focus-scope]").forEach((el) => {
+    el.addEventListener("pointerdown", () => {
+      const sc = el.dataset.csFocusScope;
+      if (sc === "me" || sc === "friend") _ui.pasteFocus = sc;
+    });
   });
 
   $("btn-cs-toggle-my-editor")?.addEventListener("click", () => {
     _ui.showMyEditor = !_ui.showMyEditor;
     renderCardSwapView();
   });
+
   $("btn-cs-toggle-friend-editor")?.addEventListener("click", () => {
+    _closePopoverById("cs-friend-more-popover");
     _ui.showFriendEditor = !_ui.showFriendEditor;
     renderCardSwapView();
   });
 
-  $("btn-cs-set-paste-me")?.addEventListener("click", () => {
-    _ui.pasteTarget = "me";
-    renderCardSwapView();
-    _setBanner("已切换：接下来直接按 Ctrl+V 贴图会导入到「我的卡集」", "info");
+  // 筛选与波次切换
+  root.querySelectorAll("[data-cs-filter-scope]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const scope = btn.dataset.csFilterScope;
+      const val = btn.dataset.csFilter || "all";
+      if (scope === "me") _ui.myFilter = val;
+      else _ui.friendFilter = val;
+      renderCardSwapView();
+    });
   });
-  $("btn-cs-set-paste-friend")?.addEventListener("click", () => {
-    _ui.pasteTarget = "friend";
-    renderCardSwapView();
-    const fr = _getActiveFriend();
-    _setBanner(`已切换：接下来直接按 Ctrl+V 贴图会导入给「${fr ? fr.name : "朋友"}」`, "info");
+
+  root.querySelectorAll("[data-cs-wave-scope]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const scope = btn.dataset.csWaveScope;
+      const val = Number(btn.dataset.csWave) || 0;
+      if (scope === "me") _ui.myWave = val;
+      else _ui.friendWave = val;
+      renderCardSwapView();
+    });
   });
 
   $("cs-my-name-input")?.addEventListener("change", (e) => {
@@ -1097,24 +1342,29 @@ function _bindRenderedEvents(root) {
     };
     _saveStoreSoon();
     renderCardSwapView();
-    _setBanner("已清空我的卡集，随时可重新贴图或点撤销恢复", "info");
   });
 
-  // 复制换卡链接 / 27字短码 / 导出全景图
-  $("btn-cs-copy-link")?.addEventListener("click", (e) => {
+  // 分享菜单内：复制换卡链接 / 复制短码 / 导出全景图
+  $("btn-cs-copy-link")?.addEventListener("click", async () => {
     const link = buildShareLink(_ui.me.states, {
       bookId: _ui.bookId,
       name: _ui.me.name,
       baseUrl: PUBLIC_CARD_SWAP_URL,
     });
-    _copyTextWithFeedback(e.currentTarget, link, "已复制链接");
+    const ok = await _copyTextWithFeedback($("btn-cs-share-menu"), link, "已复制链接");
+    _closePopoverById("cs-share-popover");
+    _setBanner(ok ? "已复制换卡链接" : "复制失败", ok ? "ok" : "warn");
   });
-  $("btn-cs-copy-code")?.addEventListener("click", (e) => {
+
+  $("btn-cs-copy-code")?.addEventListener("click", async () => {
     const code = encodeCardCode(_ui.me.states, _ui.bookId);
-    _copyTextWithFeedback(e.currentTarget, code, "已复制短码");
+    const ok = await _copyTextWithFeedback($("btn-cs-share-menu"), code, "已复制短码");
+    _closePopoverById("cs-share-popover");
+    _setBanner(ok ? `已复制换卡码：${code}` : "复制失败", ok ? "ok" : "warn");
   });
-  $("btn-cs-export-png")?.addEventListener("click", async (e) => {
-    const btn = e.currentTarget;
+
+  $("btn-cs-export-png")?.addEventListener("click", async () => {
+    _closePopoverById("cs-share-popover");
     try {
       const blob = await renderCompactCardSheetBlob(_ui.me.states, {
         bookId: _ui.bookId,
@@ -1130,8 +1380,7 @@ function _bindRenderedEvents(root) {
         } catch (_) {}
       }
       if (copiedImg) {
-        _reportCopyButton(btn, true, "已复制图片");
-        _setBanner("✓ 已生成 1 张全景卡集图并复制到剪贴板，去微信/QQ 直接 Ctrl+V 即可发送！", "ok");
+        _setBanner("已复制全景图到剪贴板，可直接粘贴发送", "ok");
       } else {
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
@@ -1139,12 +1388,10 @@ function _bindRenderedEvents(root) {
         a.download = `hoopcoach_starcards_${_ui.bookId}.png`;
         a.click();
         setTimeout(() => URL.revokeObjectURL(url), 5000);
-        _reportCopyButton(btn, true, "已下载 PNG");
-        _setBanner("✓ 已下载 1 张全景卡集 PNG（含 27 字换卡码）", "ok");
+        _setBanner("已下载全景卡集图", "ok");
       }
     } catch (err) {
-      _reportCopyButton(btn, false, "导出失败");
-      _setBanner("全景图导出失败：" + (err?.message || err), "warn");
+      _setBanner("导出失败：" + (err?.message || err), "warn");
     }
   });
 
@@ -1159,7 +1406,7 @@ function _bindRenderedEvents(root) {
     };
     _ui.friends.push(f);
     _ui.activeFriendId = f.id;
-    _ui.pasteTarget = "friend";
+    _ui.pasteFocus = "friend";
     _ui.showFriendEditor = false;
     _ui.settleOpen = false;
     _saveStoreSoon();
@@ -1170,8 +1417,8 @@ function _bindRenderedEvents(root) {
   const triggerCodeImport = () => {
     const val = String(codeInput?.value || "").trim();
     if (!val) return;
-    if (_handleImportCodeOrLink(val, "auto")) {
-      if (codeInput) codeInput.value = "";
+    if (_handleImportCodeOrLink(val, "auto") && codeInput) {
+      codeInput.value = "";
     }
   };
   $("btn-cs-import-code")?.addEventListener("click", triggerCodeImport);
@@ -1185,7 +1432,6 @@ function _bindRenderedEvents(root) {
   root.querySelectorAll("[data-cs-select-friend]").forEach((btn) => {
     btn.addEventListener("click", () => {
       _ui.activeFriendId = btn.dataset.csSelectFriend || "";
-      _ui.pasteTarget = "friend";
       _ui.settleOpen = false;
       _saveStoreSoon();
       renderCardSwapView();
@@ -1202,6 +1448,7 @@ function _bindRenderedEvents(root) {
   });
 
   $("btn-cs-delete-friend")?.addEventListener("click", () => {
+    _closePopoverById("cs-friend-more-popover");
     const fr = _getActiveFriend();
     if (!fr) return;
     const removedIdx = _ui.friends.findIndex((x) => x.id === fr.id);
@@ -1211,7 +1458,7 @@ function _bindRenderedEvents(root) {
     _ui.activeFriendId = _ui.friends[0]?.id || "";
     _ui.settleOpen = false;
     _ui.lastUndo = {
-      label: `已移除「${removedCopy.name}」的卡集记录`,
+      label: `已删除「${removedCopy.name}」`,
       restore: () => {
         const at = Math.max(0, Math.min(removedIdx, _ui.friends.length));
         _ui.friends.splice(at, 0, removedCopy);
@@ -1220,7 +1467,6 @@ function _bindRenderedEvents(root) {
     };
     _saveStoreSoon();
     renderCardSwapView();
-    _setBanner(`已移除「${removedCopy.name}」的卡集记录`, "info");
   });
 
   // 2×5 卡格点击循环切换 缺 -> 有 -> 多
@@ -1248,7 +1494,7 @@ function _bindRenderedEvents(root) {
     });
   });
 
-  // 撮合卡片勾选 / 快捷预选 / 文案模式 / 复制清单
+  // 撮合芯片勾选 / 快捷预选 / 复制 / 销账
   const fr = _getActiveFriend();
   if (fr) {
     const plan = computeSwapPlan(_ui.me.states, fr.states, _ui.bookId);
@@ -1261,7 +1507,6 @@ function _bindRenderedEvents(root) {
         const set = side === "want" ? sel.want : sel.give;
         if (set.has(cid)) set.delete(cid);
         else set.add(cid);
-        _ui.msgMode = "selected";
         renderCardSwapView();
       });
     });
@@ -1269,13 +1514,11 @@ function _bindRenderedEvents(root) {
     $("btn-cs-pick-fair")?.addEventListener("click", () => {
       sel.want = new Set(plan.suggestedWantIds);
       sel.give = new Set(plan.suggestedGiveIds);
-      _ui.msgMode = "selected";
       renderCardSwapView();
     });
     $("btn-cs-pick-all")?.addEventListener("click", () => {
       sel.want = new Set(plan.want.map((c) => c.id));
       sel.give = new Set(plan.give.map((c) => c.id));
-      _ui.msgMode = "selected";
       renderCardSwapView();
     });
     $("btn-cs-pick-clear")?.addEventListener("click", () => {
@@ -1283,13 +1526,6 @@ function _bindRenderedEvents(root) {
       sel.give = new Set();
       _ui.settleOpen = false;
       renderCardSwapView();
-    });
-
-    root.querySelectorAll("[data-cs-mmode]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        _ui.msgMode = btn.dataset.csMmode || "selected";
-        renderCardSwapView();
-      });
     });
 
     $("cs-chk-include-code")?.addEventListener("change", (e) => {
@@ -1300,10 +1536,9 @@ function _bindRenderedEvents(root) {
     $("btn-cs-copy-msg")?.addEventListener("click", (e) => {
       const pre = $("cs-msg-preview");
       const text = pre ? pre.textContent.trim() : "";
-      _copyTextWithFeedback(e.currentTarget, text, "已复制清单");
+      _copyTextWithFeedback(e.currentTarget, text, "已复制");
     });
 
-    // 换完一键销账
     $("btn-cs-open-settle")?.addEventListener("click", () => {
       _ui.settleOpen = !_ui.settleOpen;
       _ui.settleKeepExtra = new Set();
@@ -1337,7 +1572,7 @@ function _bindRenderedEvents(root) {
       _ui.settleOpen = false;
       _ui.settleKeepExtra = new Set();
       _ui.lastUndo = {
-        label: `✓ 已同步库存：收到 ${res.receivedApplied} 张、送出 ${res.sentApplied} 张（与「${fr.name}」）`,
+        label: `已更新库存：收 ${res.receivedApplied} · 送 ${res.sentApplied}`,
         restore: () => {
           _ui.me.states = snapMy;
           const target = _ui.friends.find((x) => x.id === fr.id);
@@ -1357,15 +1592,16 @@ function _bindRenderedEvents(root) {
     _ui.selectionByFriend.clear();
     _saveStoreSoon();
     renderCardSwapView();
-    _setBanner("已撤销刚才的操作", "info");
+    _setBanner("已撤销", "info");
   });
 
-  // 拖放图片直传（支持分别拖到「我的卡集」或「朋友撮合台」）
+  // 拖放图片直传（stopPropagation 防止内层导入框与外层面板重复触发）
   root.querySelectorAll("[data-cs-drop]").forEach((zone) => {
     const target = zone.dataset.csDrop;
     zone.addEventListener("dragover", (e) => {
       if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes("Files")) return;
       e.preventDefault();
+      e.stopPropagation();
       e.dataTransfer.dropEffect = "copy";
       zone.classList.add("is-dragover");
     });
@@ -1376,9 +1612,11 @@ function _bindRenderedEvents(root) {
     });
     zone.addEventListener("drop", (e) => {
       e.preventDefault();
-      zone.classList.remove("is-dragover");
+      e.stopPropagation();
+      root.querySelectorAll("[data-cs-drop].is-dragover").forEach((z) => z.classList.remove("is-dragover"));
       const files = e.dataTransfer?.files;
       if (files && files.length) {
+        _ui.pasteFocus = target;
         _handleImportImages(target, files);
       }
     });
@@ -1394,7 +1632,7 @@ export function handleCardSwapPaste(e) {
   const cd = e.clipboardData;
   if (!cd) return false;
 
-  // 1) 剪贴板有图片：支持多图/单图直接贴入当前目标（我的卡集 / 朋友）
+  // 1) 剪贴板图片按当前上下文自动落位（空/展开我的卡集 → 我；其余 → 朋友）
   const imgFiles = [];
   for (const item of cd.items || []) {
     if (item.type && item.type.startsWith("image/")) {
@@ -1404,15 +1642,15 @@ export function handleCardSwapPaste(e) {
   }
   if (imgFiles.length) {
     e.preventDefault();
-    _handleImportImages(_ui.pasteTarget, imgFiles);
+    _handleImportImages(_resolvePasteTarget(), imgFiles);
     return true;
   }
 
-  // 2) 若不在输入框内且粘贴了 HC2- 短码/换卡链接，自动导入为好友
+  // 2) 非输入框内粘贴换卡短码/链接自动导入为好友
   const tag = (document.activeElement?.tagName || "").toUpperCase();
   if (tag === "INPUT" || tag === "TEXTAREA") return false;
   const txt = cd.getData("text/plain") || "";
-  if (/\bHC\d+-[A-Za-z0-9_-]{18,40}\b/.test(txt)) {
+  if (/\bHC\d+-[A-Za-z0-9_-]{4,96}\b/.test(txt)) {
     e.preventDefault();
     _handleImportCodeOrLink(txt, "auto");
     return true;
@@ -1425,6 +1663,13 @@ export async function ensureCardSwapReady(opts = {}) {
   if (!_ui.bound) {
     _ui.bound = true;
     window.addEventListener("paste", handleCardSwapPaste);
+    if (!SUPPORTS_POPOVER) {
+      document.addEventListener("click", (e) => {
+        if (!e.target.closest(".cs-popover") && !e.target.closest("[popovertarget]")) {
+          document.querySelectorAll(".cs-popover.is-open").forEach((p) => p.classList.remove("is-open"));
+        }
+      });
+    }
     document.addEventListener("keydown", (e) => {
       if (
         e.key === "Escape"

@@ -1,7 +1,7 @@
-// 球星杂志「分享我的卡集」纯前端 Canvas 视觉识别 & 单张全景图导出模块（零依赖、100% 本地离线）
+// 球星杂志「分享我的卡集 / 生成分享图」纯前端 Canvas 视觉识别 & 单张全景图导出模块（零依赖、100% 本地离线）
 // 支持：
-// 1. 任意分辨率/裁切比例的「分享我的卡集」弹窗多图（自动识别 2×5 色块矩阵 +「多」字 + 角色立绘指纹）
-// 2. 自动合并多张重叠截图（如上半屏 6 套 + 下半屏 6 套 → 精准去重拼出完整 8/8）
+// 1. 任意分辨率/裁切比例的「分享我的卡集」选卡弹窗与「快来看看我的卡集！」分享预览图（2×5 色块矩阵 +「多」字 + 多形态立绘指纹）
+// 2. 自动合并多张重叠或分页截图（如 6 套 + 2 套 / 上半 6 套 + 下半 6 套 → 精准去重拼出完整 8/8）
 // 3. 一键渲染 1 张紧凑高清全景卡集 PNG（带角色头像、稀有度色标与 27 字换卡码）
 
 import {
@@ -28,8 +28,22 @@ const S2_PORTRAIT_FINGERPRINTS_B64 = Object.freeze({
   "龙宫寺": "oNTnXmB6OjZMPjRNV0ljUENdT0JdUUhkUkplST5ZTkxml8XZmsvgWVhyNjJIPTJLWkxlV0hhYE9kVUhhVUhiUkReUUxnjLTKlcHWU1BqMS5FQjdOXU9mZVVqiXSAaVhubVxwZlVpUk5qdKS+kbjOT0plMjBHV0daZlZrhXN9ppKVh3OCloKIiXN7VVFreaa/ja/GSkZfNDRKYk9dblxxhmuBq5Sg3cjFr5WbhGVuU0xkpL3Mh6W7RUFZNTVMSUNXbmB0wq216tbY+uTd2L/KlICKTkVeys3Vf5quQT1UNzdNXGR5cmR6zra1997W++ff8trTiYeRWU9m2NfbepKmREFYOjlQZW+Dcmd7ybKx+ebd/Onh8eDbe4mXa2J17ezu",
 });
 
+// 「生成分享图（快来看看我的卡集！）」分页预览里部分角色使用另一套立绘裁切（如澪奈、龙宫寺），作为多形态补充指纹
+const S2_PORTRAIT_ALT_FINGERPRINTS_B64 = Object.freeze({
+  "澪奈": [
+    "tOf3pNzr48yi5Mmd7tvR6te07tmy8t6489+23L6Vw5+CvJN7sen6uOHn4Mee6dGw++zh6dfC79iv69Ot6tOp3sCUr4NntotzsOn6x+Pk3cWf5M+z/Ovj8+PW3Miq69St5smf1rSHrX1gsop1sen6w97e38Sh08Cq/Ozj/Ovh0byu0sCr1cGezqyEs4RjtZB8sOn6vt7i27yc08G05NPJ+ejgvq2pWFVntp+K0LSUp3peyrKnsOn6teLs1sKls6aijIOQ/Ovi08nJkZa21MGz0KOMqXth3dDMsen6qOT2zcy5qpeRgoyt/Ozi++rg6tfT7dPJ1bObrYFn4dbQsen6neT4sr66samn59rX+urh+urh+ePZ4cm8upB4tKug+fj5",
+  ],
+  "龙宫寺": [
+    "s+f2m8reSUZgT0ZfU05nZF56VExoVElkU0hhYFJrUEZdOTRKsej4ibfQQzdVUENdST5YTkJeT0JcWEpjUEJcXU1nQzdQLyo/sOj4ganCSDtXVUZhWEteXlBqWkxhdmRyVkdgXE1lTUBYKiQ7sOj4gaO6STxYZ1dqhHZ+allxe2t4nJGWXE5iXU9mU0dcPDZLsOf3iKe/SDpWiXN4rqCci3iAoJCYn4uMe2ZtY1Rrc2Fvf3uHquDwh6S8RTlUfWRqdl5y6djS4NHNiHWThW2CaFhvd19qvrrArePyhae+Oi9Khnd/xrDC8NzW+eXe69raxLK2aFhvUEhbwcHHsej4jrLITENbd3uI59HN9ePe+OXe9NnPy7W0aFduh5Gh+fn5",
+  ],
+});
+
 const BOOK_FINGERPRINTS = Object.freeze({
   s2: S2_PORTRAIT_FINGERPRINTS_B64,
+});
+
+const BOOK_ALT_FINGERPRINTS = Object.freeze({
+  s2: S2_PORTRAIT_ALT_FINGERPRINTS_B64,
 });
 
 function _decodeBase64Bytes(b64) {
@@ -55,9 +69,17 @@ const _decodedFpCache = new Map();
 function _getBookFingerprints(bookId) {
   if (_decodedFpCache.has(bookId)) return _decodedFpCache.get(bookId);
   const rawMap = BOOK_FINGERPRINTS[bookId] || {};
+  const altMap = BOOK_ALT_FINGERPRINTS[bookId] || {};
   const decoded = new Map();
   for (const [name, b64] of Object.entries(rawMap)) {
-    decoded.set(name, _decodeBase64Bytes(b64));
+    const list = Array.isArray(b64) ? b64.map(_decodeBase64Bytes) : [_decodeBase64Bytes(b64)];
+    const alts = altMap[name];
+    if (Array.isArray(alts)) {
+      for (const a of alts) list.push(_decodeBase64Bytes(a));
+    } else if (typeof alts === "string" && alts) {
+      list.push(_decodeBase64Bytes(alts));
+    }
+    decoded.set(name, list);
   }
   _decodedFpCache.set(bookId, decoded);
   return decoded;
@@ -178,6 +200,19 @@ function _portraitSimilarity(v1, v2) {
   return 0.55 * _ncc(v1, v2) + 0.45 * _ncc(_chromaFeature(v1), _chromaFeature(v2));
 }
 
+function _bestPortraitSimilarity(vec, refList) {
+  if (!refList || !refList.length) return -1;
+  let best = -Infinity;
+  for (let i = 0; i < refList.length; i++) {
+    const sc = _portraitSimilarity(vec, refList[i]);
+    if (sc > best) best = sc;
+  }
+  return best;
+}
+
+// 原始立绘相似度接受门槛：宁可显式报「未认出」也绝不把陌生裁切/皮肤误判去覆盖另一位角色
+const MIN_PORTRAIT_CONFIDENCE = 0.78;
+
 function _median(nums) {
   const s = nums.toSorted((a, b) => a - b);
   return s[Math.floor(s.length / 2)];
@@ -199,70 +234,87 @@ function _assignSetsOptimally(cards, book, fpMap) {
     ? (Math.min(...cards.map((c) => c.gx0)) + Math.max(...cards.map((c) => c.gx0))) * 0.5
     : 0;
 
-  const scores = cards.map((c) => {
+  const rawScores = cards.map((c) =>
+    book.sets.map((s) => _bestPortraitSimilarity(c.vec, fpMap.get(s.name)))
+  );
+
+  const scores = cards.map((c, ci) => {
     const colParity = hasTwoCols ? (c.gx0 < midX ? 0 : 1) : -1;
-    return book.sets.map((s) => {
-      const ref = fpMap.get(s.name);
-      if (!ref) return -1;
-      let sc = _portraitSimilarity(c.vec, ref);
+    return book.sets.map((s, si) => {
+      let sc = rawScores[ci][si];
+      if (sc < 0) return -1;
       if (colParity !== -1 && (s.idx % 2) === colParity) {
-        sc += 0.025;
+        sc += 0.035;
       }
       return sc;
     });
   });
 
-  // 卡片最多 8 张，用无重分配搜索求精确全局最优（< 0.1 ms）
+  // 单张截图内通常 2~8 张卡片：<= 10 张走无重分配精确全局最优（< 0.2 ms），超大拼接图走贪心匹配兜底
   const used = new Array(setCount).fill(false);
-  let bestSum = -Infinity;
   let bestAssign = new Array(n).fill(-1);
-  const curAssign = new Array(n).fill(-1);
 
-  // 为每张卡预排前 4 候选，保证最多 4^8 最坏分支也能毫秒级结束
-  const topCands = scores.map((row) =>
-    row
-      .map((sc, idx) => ({ idx, sc }))
-      .toSorted((a, b) => b.sc - a.sc)
-      .slice(0, Math.min(4, setCount))
-  );
-
-  function dfs(ci, acc) {
-    if (ci === n) {
-      if (acc > bestSum) {
-        bestSum = acc;
-        bestAssign = curAssign.slice();
+  if (n > 10) {
+    const pairs = [];
+    for (let ci = 0; ci < n; ci++) {
+      for (let si = 0; si < setCount; si++) {
+        pairs.push({ ci, si, sc: scores[ci][si] });
       }
-      return;
     }
-    // 简单上界剪枝
-    let optimistic = acc;
-    for (let k = ci; k < n; k++) {
-      optimistic += topCands[k][0].sc;
+    pairs.sort((a, b) => b.sc - a.sc);
+    const assignedCard = new Array(n).fill(false);
+    for (const p of pairs) {
+      if (assignedCard[p.ci] || used[p.si]) continue;
+      assignedCard[p.ci] = true;
+      used[p.si] = true;
+      bestAssign[p.ci] = p.si;
     }
-    if (optimistic <= bestSum) return;
+  } else {
+    let bestSum = -Infinity;
+    const curAssign = new Array(n).fill(-1);
+    const topCands = scores.map((row) =>
+      row
+        .map((sc, idx) => ({ idx, sc }))
+        .toSorted((a, b) => b.sc - a.sc)
+        .slice(0, Math.min(4, setCount))
+    );
 
-    let triedAny = false;
-    for (const cand of topCands[ci]) {
-      if (used[cand.idx]) continue;
-      triedAny = true;
-      used[cand.idx] = true;
-      curAssign[ci] = cand.idx;
-      dfs(ci + 1, acc + cand.sc);
-      used[cand.idx] = false;
+    function dfs(ci, acc) {
+      if (ci === n) {
+        if (acc > bestSum) {
+          bestSum = acc;
+          bestAssign = curAssign.slice();
+        }
+        return;
+      }
+      let optimistic = acc;
+      for (let k = ci; k < n; k++) {
+        optimistic += topCands[k][0].sc;
+      }
+      if (optimistic <= bestSum) return;
+
+      let triedAny = false;
+      for (const cand of topCands[ci]) {
+        if (used[cand.idx]) continue;
+        triedAny = true;
+        used[cand.idx] = true;
+        curAssign[ci] = cand.idx;
+        dfs(ci + 1, acc + cand.sc);
+        used[cand.idx] = false;
+      }
+      if (!triedAny) {
+        curAssign[ci] = -1;
+        dfs(ci + 1, acc - 1);
+      }
     }
-    if (!triedAny) {
-      // 允许兜底未分配
-      curAssign[ci] = -1;
-      dfs(ci + 1, acc - 1);
-    }
+
+    dfs(0, 0);
   }
-
-  dfs(0, 0);
 
   return bestAssign.map((sIdx, ci) => {
     if (sIdx < 0) return { setIdx: -1, setName: "", score: 0 };
-    const rawScore = _portraitSimilarity(cards[ci].vec, fpMap.get(book.sets[sIdx].name));
-    if (rawScore < 0.62) {
+    const rawScore = rawScores[ci][sIdx];
+    if (rawScore < MIN_PORTRAIT_CONFIDENCE) {
       return { setIdx: -1, setName: "", score: rawScore };
     }
     return { setIdx: sIdx, setName: book.sets[sIdx].name, score: rawScore };
@@ -589,6 +641,7 @@ export async function recognizeStarCardImages(sources, opts = {}) {
 
   const bestBySet = new Map();
   let totalRawCards = 0;
+  let unmatchedCount = 0;
   let overlapCount = 0;
   let failedImages = 0;
   const errors = [];
@@ -610,9 +663,11 @@ export async function recognizeStarCardImages(sources, opts = {}) {
       const res = recognizeCardGridFromRgba(imageData.data, w, h, book.id);
       if (!res.ok) {
         failedImages++;
+        unmatchedCount += Number(res.unmatchedCount) || 0;
         if (res.error) errors.push(res.error);
         continue;
       }
+      unmatchedCount += Number(res.unmatchedCount) || 0;
       for (const card of res.cards) {
         if (card.setIdx < 0) continue;
         totalRawCards++;
@@ -640,9 +695,11 @@ export async function recognizeStarCardImages(sources, opts = {}) {
       states: baseStates,
       coveredSets: baseCovered,
       recognizedSetIndices: [],
+      recognizedSetNames: [],
       overlapCount: 0,
+      unmatchedCount,
       failedImages,
-      error: errors[0] || "未能从截图中识别出「分享我的卡集」2×5 格子，请确认截取的是游戏内分享卡集窗口",
+      error: errors[0] || "未能从截图中识别出卡集 2×5 格子，请截取游戏内「分享我的卡集」或「生成分享图」界面",
     };
   }
 
@@ -666,6 +723,7 @@ export async function recognizeStarCardImages(sources, opts = {}) {
     recognizedSetIndices,
     recognizedSetNames: recognizedSetIndices.map((idx) => book.sets[idx].name),
     overlapCount,
+    unmatchedCount,
     totalRawCards,
     failedImages,
     summary: summarizeStates(nextStates, nextCovered, book),
@@ -706,8 +764,17 @@ export async function renderCompactCardSheetBlob(statesRaw, opts = {}) {
 
   const avatars = await Promise.all(book.sets.map((s) => _tryLoadAvatar(resolveAvatarUrl(s))));
 
-  const W = 1040;
-  const H = 688;
+  const setCount = book.sets.length;
+  const cols = setCount > 12 ? 3 : 2;
+  const rows = Math.max(1, Math.ceil(setCount / cols));
+  const cardW = 486;
+  const cardH = 122;
+  const gapX = 20;
+  const gapY = 14;
+  const startX = 24;
+  const startY = 106;
+  const W = startX * 2 + cols * cardW + (cols - 1) * gapX;
+  const H = startY + rows * cardH + (rows - 1) * gapY + 48;
   const canvas = document.createElement("canvas");
   canvas.width = W;
   canvas.height = H;
@@ -762,23 +829,17 @@ export async function renderCompactCardSheetBlob(statesRaw, opts = {}) {
     lx += lg.label.length > 2 ? 92 : 52;
   }
 
-  // 8 套特刊 2 列 × 4 行网格
-  const cardW = 486;
-  const cardH = 122;
-  const gapX = 20;
-  const gapY = 14;
-  const startX = 24;
-  const startY = 106;
-
+  // 动态多套特刊网格（随赛季新增波次自动扩行/扩列，不裁切）
   const rarityBarColor = {
     silver: "#8ea0b8",
     gold: "#e09d23",
     prism: "#c654d8",
   };
 
-  for (const s of book.sets) {
-    const col = s.idx % 2;
-    const row = Math.floor(s.idx / 2);
+  for (let i = 0; i < book.sets.length; i++) {
+    const s = book.sets[i];
+    const col = i % cols;
+    const row = Math.floor(i / cols);
     const cx = startX + col * (cardW + gapX);
     const cy = startY + row * (cardH + gapY);
 
