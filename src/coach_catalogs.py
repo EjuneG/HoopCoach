@@ -2327,7 +2327,13 @@ BLIZZARD_TEMP_TIERS = (
     {"state_id": 9903421, "label": "寒冷", "max_temp": None, "min_temp": -20, "train_penalty_pct": 0},
 )
 
-# 暴风雪目标双门槛（R8 实机图实锤 ≥-20°C / ≥5°C；R21 实机图实锤 0°C；R36 实机图 17-19-05 实锤 ≧5°C 全属性上限+100 vs 成功+50）
+# 暴风雪目标双门槛：
+# - R8 实机图实锤：成功 >=-20°C / 大成功 >=5°C（全属性+10, 全上限+50/+100, 全材各+10/+15）
+# - R21 按剧本分轨（2026-12-25 17:09 大师 ch6 R21 实拍弹窗实锤纠偏）：
+#   * 普通 ch7：成功 >=-20°C / 大成功 >=0°C（全属性+15/+30, 温泉材+40%/+60%, 全材各+10/+25, 无上限）
+#   * 大师 ch6：成功 >=-20°C / 大成功 >=5°C（全属性+15/+15, 温泉材+40%/+60%, 全上限+50/+100, 全材各+10/+15）
+# - R36 实机图实锤：成功 >=-20°C / 大成功 >=5°C（全属性+20, 全上限+50/+100, 全材各+10/+15）
+# （顶层 success / great_success / great_minus_success 保留普通 ch7 R21 口径以向后兼容；分轨读取请调用 get_blizzard_target_threshold）
 BLIZZARD_TARGET_THRESHOLDS = {
     "success": {
         "min_temp": -20,
@@ -2366,6 +2372,30 @@ BLIZZARD_TARGET_THRESHOLDS = {
             "great_onsen_mat_pct": 60,
             "success_materials_each": 10,
             "great_materials_each": 25,
+            "by_chapter": {
+                7: {
+                    "success_min_temp": -20,
+                    "great_min_temp": 0,
+                    "success_all_stats": 15,
+                    "great_all_stats": 30,
+                    "success_onsen_mat_pct": 40,
+                    "great_onsen_mat_pct": 60,
+                    "success_materials_each": 10,
+                    "great_materials_each": 25,
+                },
+                6: {
+                    "success_min_temp": -20,
+                    "great_min_temp": 5,
+                    "success_all_stats": 15,
+                    "great_all_stats": 15,
+                    "success_onsen_mat_pct": 40,
+                    "great_onsen_mat_pct": 60,
+                    "success_all_prop_cap": 50,
+                    "great_all_prop_cap": 100,
+                    "success_materials_each": 10,
+                    "great_materials_each": 15,
+                },
+            },
         },
         36: {
             "success_min_temp": -20,
@@ -2455,7 +2485,7 @@ BLIZZARD_BUILDING_UPGRADE_COSTS: dict[int, dict[int, int]] = {
     6: {1: 10, 2: 15, 3: 20, 4: 25, 5: 30, 6: 38, 7: 48, 8: 58, 9: 70, 10: 85},
 }
 
-# 已实锤建筑升级直接奖励（含 3★ 薪火之灯 ×1.2；属性在 >=1200 严格折半，Lv8 双上限 +80 不折半）
+# 已实锤建筑升级直接奖励（含 3★ 薪火之灯 ×1.2；属性在 >=1200 严格折半，Lv8 双上限 +80 不折半；2026-12-25 实机日志校准 5 处偏差）
 BLIZZARD_BUILDING_UPGRADE_REWARDS: dict[str, dict[int, dict]] = {
     "court": {
         1: {"stat": 12},
@@ -2463,10 +2493,10 @@ BLIZZARD_BUILDING_UPGRADE_REWARDS: dict[str, dict[int, dict]] = {
         3: {"stat": 24},
         4: {"stat": 18},
         5: {"stat": 18},
-        6: {"stat": 18},
+        6: {"stat": 36},
         7: {"stat": 12},
-        8: {"stat": 12, "dual_prop_max": 80},
-        9: {"stat": 48},
+        8: {"stat": 24, "dual_prop_max": 80},
+        9: {"stat": 24},
     },
     "diner": {
         1: {"gold": 24},
@@ -2474,6 +2504,8 @@ BLIZZARD_BUILDING_UPGRADE_REWARDS: dict[str, dict[int, dict]] = {
         3: {"gold": 36},
         4: {"gold": 24},
         5: {"gold": 24},
+        6: {"gold": 60},
+        7: {"gold": 24},
     },
     "camp_ch7": {
         1: {"stat": 12},
@@ -2492,6 +2524,123 @@ BLIZZARD_BUILDING_UPGRADE_REWARDS: dict[str, dict[int, dict]] = {
         6: {"stat": 36},
         7: {"stat": 24},
         8: {"stat": 12, "dual_prop_max": 80},
+        9: {"stat": 24},
+        10: {},
+    },
+}
+
+# 三栋功能建筑 Lv.3 常驻被动（2026-12-25 5 份实机日志 100% 实锤：均在 Lv.3 一次性解锁，Lv.4~10 不加码）
+BLIZZARD_BUILDING_LV3_PASSIVES: dict[int, dict] = {
+    22: {
+        "category": "diner",
+        "name": "餐车",
+        "unlock_lv": 3,
+        "state_id": 9910303,
+        "effect_id": 9406513,
+        "effect_type": 147,
+        "sat_gold_bonus": 30,
+        "trigger_rounds": (6, 13, 20, 27, 34, 41),
+        "desc": "餐车 Lv.3 常驻被动：此后每个周六开局自动固定发 +30 零用钱（Lv.4~10 不加码）",
+    },
+    21: {
+        "category": "camp",
+        "name": "营舍",
+        "unlock_lv": 3,
+        "state_id": 9910403,
+        "effect_id": 9406524,
+        "event_id": 6001807,
+        "fri_night_ps_heal": 20,
+        "trigger_rounds": (5, 12, 19, 26, 33, 40),
+        "desc": "营舍 Lv.3 常驻被动：此后每周五训后进周六前自动固定回 +20 精力（Lv.4~10 不加码）",
+    },
+    23: {
+        "category": "court",
+        "name": "球场",
+        "unlock_lv": 3,
+        "state_id": 9910203,
+        "appear_effect_id": 9406012,
+        "appear_effect_type": 6,
+        "appear_rate_params": 100,
+        "extra_effect_id": 9962100,
+        "extra_effect_type": 59,
+        "lv8_9_extra_effects": (9984701, 9984702),
+        "desc": "球场 Lv.3 常驻被动：永久挂载 9406012（出现率 params=100）与 9962100（effect_type=59，文案待补保守建模）",
+    },
+}
+
+# 球场自身训练属性加成真实跳档曲线（effect_type=229 主属性% / effect_type=230 副属性%，实机日志核销）
+BLIZZARD_COURT_TRAIN_BONUS_BY_LV: dict[int, tuple[int, int]] = {
+    0: (0, 0),
+    1: (10, 0),
+    2: (10, 5),
+    3: (10, 5),
+    4: (15, 5),
+    5: (15, 10),
+    6: (20, 10),
+    7: (25, 10),
+    8: (25, 10),
+    9: (30, 10),
+}
+
+# 强化树 100 级 (Lv.6) / 390 级 (Lv.9) 跨建筑联动常驻加成（实机实锤餐车/球场/营舍 Lv.6 与球场 Lv.9）
+BLIZZARD_CROSS_BUILDING_LINKS: dict[int, dict[int, dict]] = {
+    100: {
+        22: {
+            "target_lv": 6,
+            "effect_id": 9958618,
+            "source_id": 99013,
+            "kind": "train_main_pct",
+            "pct": 10,
+            "verified": True,
+            "desc": "餐车 Lv.6 ➔ 训练主属性永久 +10%",
+        },
+        23: {
+            "target_lv": 6,
+            "effect_id": (9958616, 9958617),
+            "source_id": 99012,
+            "kind": "gacha_minigame_ppa_pct",
+            "pct": 10,
+            "verified": True,
+            "desc": "球场 Lv.6 ➔ 扭蛋与小游戏永久 +10% PPA",
+        },
+        21: {
+            "target_lv": 6,
+            "effect_id": 9958615,
+            "source_id": 99015,
+            "kind": "store_ppa_pct",
+            "pct": 10,
+            "verified": True,
+            "desc": "营舍 Lv.6 ➔ 商店永久 +10% PPA",
+        },
+    },
+    390: {
+        23: {
+            "target_lv": 9,
+            "effect_id": 9958615,
+            "source_id": 99011,
+            "kind": "store_ppa_pct",
+            "pct": 10,
+            "verified": True,
+            "desc": "球场 Lv.9 ➔ 商店再叠加 +10% PPA",
+        },
+        22: {
+            "target_lv": 9,
+            "effect_id": (9958616, 9958617),
+            "source_id": None,
+            "kind": "gacha_minigame_ppa_pct",
+            "pct": 10,
+            "verified": False,
+            "desc": "餐车 Lv.9 ➔ 扭蛋/小游戏互抬 +10% PPA（对称规则稳健建模，待 Lv.9 日志复核）",
+        },
+        21: {
+            "target_lv": 9,
+            "effect_id": 9958618,
+            "source_id": None,
+            "kind": "train_main_pct",
+            "pct": 10,
+            "verified": False,
+            "desc": "营舍 Lv.9 ➔ 训练主属性互抬 +10%（对称规则稳健建模，待 Lv.9 日志复核）",
+        },
     },
 }
 
@@ -3497,6 +3646,20 @@ def get_blizzard_temp_tier(temp_c: int) -> dict:
     if t <= -21:
         return dict(BLIZZARD_TEMP_TIERS[1])
     return dict(BLIZZARD_TEMP_TIERS[2])
+
+
+def get_blizzard_target_threshold(chapter_cfg_id, target_round: int) -> dict:
+    """按剧本模式 (ch6 大师 / ch7 普通) 与暴风雪轮次 (8 / 21 / 36) 返回分轨后的双门槛与奖励字典。"""
+    base = (BLIZZARD_TARGET_THRESHOLDS.get("by_round") or {}).get(int(target_round)) or {}
+    by_ch = base.get("by_chapter")
+    if isinstance(by_ch, dict):
+        try:
+            cid = int(chapter_cfg_id)
+        except (TypeError, ValueError):
+            cid = 7
+        if cid in by_ch:
+            return dict(by_ch[cid])
+    return {k: v for k, v in base.items() if k != "by_chapter"}
 
 
 def apply_blizzard_ppa(base_val: int, ppa_pct: int, cur_prop: int, prop_cap: Optional[int] = None) -> int:

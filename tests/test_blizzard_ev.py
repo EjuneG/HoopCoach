@@ -80,14 +80,25 @@ class TestBlizzardTemperatureAndThresholds(unittest.TestCase):
 
     def test_pre_blizzard_dual_threshold_great_success_vs_success(self):
         strat = _base_strategy()
-        # R19 (暴风雪 R21 前最后 1 平日升温回合)：-4°C + 5°C 达 0°C 大成功
-        st_great = _make_blizzard_state(exp_round=19, round=14, temperature=-4)
-        res_great = ev.calc_blizzard_temperature_ev(_make_cmd(1, preview_temperature=5), st_great, strat)
-        res_miss_great = ev.calc_blizzard_temperature_ev(_make_cmd(1, preview_temperature=2), st_great, strat)
-        self.assertTrue(res_great["can_reach_great"])
-        self.assertGreater(res_great["sprint_ev"], res_miss_great["sprint_ev"] + 40.0)
+        # 1) 普通模式 ch7 R19 (暴风雪 R21 前最后 1 平日升温回合)：-4°C + 5°C = +1°C 达 0°C 大成功
+        st_ch7_great = _make_blizzard_state(chapter_cfg_id=7, exp_round=19, round=14, temperature=-4)
+        res_great_7 = ev.calc_blizzard_temperature_ev(_make_cmd(1, preview_temperature=5), st_ch7_great, strat)
+        res_miss_7 = ev.calc_blizzard_temperature_ev(_make_cmd(1, preview_temperature=2), st_ch7_great, strat)
+        self.assertTrue(res_great_7["can_reach_great"])
+        self.assertGreater(res_great_7["sprint_ev"], res_miss_7["sprint_ev"] + 40.0)
 
-        # R19 -24°C：够不到 0°C 大成功，应冲 -20°C 成功线
+        # 2) 大师模式 ch6 R19：实机纠偏 R21 大成功门槛为 ≧5°C（与 R8/R36 统一），0°C+5°C=5°C 达大成功，而 -4°C+5°C=+1°C 未达 5°C！
+        st_ch6_great = _make_blizzard_state(chapter_cfg_id=6, exp_round=19, round=14, temperature=0)
+        res_great_6 = ev.calc_blizzard_temperature_ev(_make_cmd(1, preview_temperature=5), st_ch6_great, strat)
+        res_miss_6 = ev.calc_blizzard_temperature_ev(_make_cmd(1, preview_temperature=4), st_ch6_great, strat)
+        self.assertTrue(res_great_6["can_reach_great"])
+        self.assertFalse(res_miss_6["can_reach_great"])
+        self.assertGreater(res_great_6["sprint_ev"], res_miss_6["sprint_ev"] + 40.0)
+        st_ch6_only_0c = _make_blizzard_state(chapter_cfg_id=6, exp_round=19, round=14, temperature=-4)
+        res_only_0c = ev.calc_blizzard_temperature_ev(_make_cmd(1, preview_temperature=5), st_ch6_only_0c, strat)
+        self.assertFalse(res_only_0c["can_reach_great"])
+
+        # 3) R19 -24°C：够不到大成功，应冲 -20°C 成功线
         st_succ = _make_blizzard_state(exp_round=19, round=14, temperature=-24)
         res_save = ev.calc_blizzard_temperature_ev(_make_cmd(1, preview_temperature=5), st_succ, strat)
         res_fail = ev.calc_blizzard_temperature_ev(_make_cmd(1, preview_temperature=2), st_succ, strat)
@@ -2127,6 +2138,196 @@ class TestBlizzardSnowLanternEconomyAndBlindGasha(unittest.TestCase):
             )
         )
 
+    def test_weekday_zero_fail_shield_unified_ev_and_hud_disambiguation(self):
+        """
+        神之庇佑统一 EV 账本 + 与回体药互斥择优 + HUD 主屏/训练屏救训消歧回归：
+        1) 截图复现 A（付完 70 金打不过休息 EV 56）：不再按旧 >=35 粗门槛误推「神之庇佑」，主界面干净留「★ EV 56 | 休息回体」；
+        2) 截图复现 B（神之庇佑解封超级大彩圈净赚远超休息）：主界面休息摘星降级为「先买庇佑救训·不买再休」且训练入口标「庇佑→EV」，
+           训练界面顶栏与跌出前排的高危目标按钮同步高亮「庇佑→EV / 先买庇佑」；
+        3) 多日护盾跨回合红利：周中 0 体地板白嫖 > 普通周五 0 红利；带望月低体续训被动折损严格压低多日红利；
+           周五带百目鬼覆盖周六加训退回 sat_risk_ev；
+        4) 多档神之庇佑 (70金/100金) 同架仅选最优单档，严禁同时推两张；
+        5) 与回体药同台互斥择优：稳药更赚只推稳药、残体大彩圈庇佑压倒稳药/赌药时只推庇佑；
+        6) 120 金底仓保护与 decision_bridge 同步收敛。
+        """
+        try:
+            import decision_bridge as db
+        except ImportError:
+            db = None
+        import hud_badges as hb
+
+        strat = _base_strategy()
+
+        # 1) 截图复现 A：普通周五（无百目鬼，后续覆盖 0 训），休息 EV 56，高危训 0% 失败仅 EV 95 (+39)，
+        #    扣除 70 金真实留金机会成本后净亏 -> 必须静默不推神之庇佑，避免与「★ EV 56 | 休息回体」左右互搏
+        st_fri_lose = _make_blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=26,
+            round=19,
+            round_type=1,
+            ps=40,
+            ps_max=130,
+            gold=240,
+            main_char_id=1007,
+            teammate_char_ids=[1046, 1020, 1030, 1029],
+            store_items=[{"id": 31049, "num": 1, "price": 70}],
+        )
+        sc_lose = [
+            {"idx": 0, "name": "💤休息", "score": 56.0, "raw_zero_fail_score": 0.0, "sat_risk_ev": 0.0, "cmd": {"fail_rate": 0, "ps": 75}},
+            {"idx": 6, "name": "6号·意识", "score": 44.0, "raw_zero_fail_score": 44.0, "sat_risk_ev": 0.0, "cmd": {"fail_rate": 0, "ps": 4}},
+            {"idx": 2, "name": "2号·弹跳", "score": 10.0, "raw_zero_fail_score": 95.0, "sat_risk_ev": 0.0, "cmd": {"fail_rate": 42, "ps": -26}},
+        ]
+        self.assertIsNone(
+            ev.eval_weekday_zero_fail_advice(st_fri_lose, st_fri_lose["store_items"], scored_cmds=sc_lose, strategy=strat)
+        )
+        self.assertEqual(ev.extract_weekday_shop_badge(st_fri_lose, scored_cmds=sc_lose, strategy=strat), "")
+        specs_lose, _ = hb.build_badges_for_mode(
+            "ycjm01", st_fri_lose, last_turn_scored=sc_lose, strategy=strat,
+            extract_weekday_shop_badge_fn=ev.extract_weekday_shop_badge,
+            format_weekday_shop_tip_fn=ev.format_weekday_shop_tip,
+        )
+        self.assertTrue(any(sp.get("style") == "best" and sp.get("right") == "休息回体" for sp in specs_lose))
+        self.assertFalse(any("神之庇佑" in str(sp.get("right", "")) for sp in specs_lose))
+
+        # 2) 截图复现 B：同局高危 2 号大彩圈 0% 失败 EV 195（原 penalized score -25 跌出前排），扣 70 金仍净赚极大
+        sc_win = [
+            {"idx": 0, "name": "💤休息", "score": 56.0, "raw_zero_fail_score": 0.0, "sat_risk_ev": 0.0, "cmd": {"fail_rate": 0, "ps": 75}},
+            {"idx": 6, "name": "6号·意识", "score": 44.0, "raw_zero_fail_score": 44.0, "sat_risk_ev": 0.0, "cmd": {"fail_rate": 0, "ps": 4}},
+            {"idx": 5, "name": "5号·运控", "score": 22.0, "raw_zero_fail_score": 60.0, "sat_risk_ev": 0.0, "cmd": {"fail_rate": 20, "ps": -22}},
+            {"idx": 4, "name": "4号·体能", "score": 5.0, "raw_zero_fail_score": 55.0, "sat_risk_ev": 0.0, "cmd": {"fail_rate": 25, "ps": -24}},
+            {"idx": 2, "name": "2号·弹跳", "score": -25.0, "raw_zero_fail_score": 195.0, "sat_risk_ev": 0.0, "cmd": {"fail_rate": 55, "ps": -28}},
+        ]
+        zf_win = ev.eval_weekday_zero_fail_advice(st_fri_lose, st_fri_lose["store_items"], scored_cmds=sc_win, strategy=strat)
+        self.assertIsNotNone(zf_win)
+        self.assertEqual(zf_win["id"], 31049)
+        self.assertEqual(zf_win["target_idx"], 2)
+        self.assertTrue(zf_win["flips_rest"])
+        self.assertEqual(zf_win["future_shield_ev"], 0.0)
+        self.assertGreater(zf_win["net_ev"], 50.0)
+
+        badge_win = ev.extract_weekday_shop_badge(st_fri_lose, scored_cmds=sc_win, strategy=strat)
+        self.assertIn("神之庇佑", badge_win)
+        specs_01_w, _ = hb.build_badges_for_mode(
+            "ycjm01", st_fri_lose, last_turn_scored=sc_win, strategy=strat,
+            extract_weekday_shop_badge_fn=ev.extract_weekday_shop_badge,
+            format_weekday_shop_tip_fn=ev.format_weekday_shop_tip,
+        )
+        rest_w = next(sp for sp in specs_01_w if "先买庇佑救训·不买再休" in str(sp.get("right", "")))
+        self.assertEqual(rest_w["style"], "warn")
+        self.assertNotIn("★", rest_w["left"])
+        self.assertTrue(any("庇佑→EV 195" in str(sp.get("left", "")) for sp in specs_01_w))
+
+        specs_02_w, trough_02_w = hb.build_badges_for_mode(
+            "ycjm02", st_fri_lose, last_turn_scored=sc_win, strategy=strat,
+            extract_weekday_shop_badge_fn=ev.extract_weekday_shop_badge,
+            format_weekday_shop_tip_fn=ev.format_weekday_shop_tip,
+        )
+        self.assertIn("可先买庇佑救训（神之庇佑），不买再休息 (EV 56)", trough_02_w)
+        # 2 号大彩圈虽跌至第 4 名，但训练页仍为其补挂橙色「庇佑→EV 195 | ... 先买庇佑」
+        self.assertTrue(
+            any("庇佑→EV 195" in str(sp.get("left", "")) and "先买庇佑" in str(sp.get("right", "")) for sp in specs_02_w)
+        )
+
+        # 3) 多日护盾跨回合红利：周二 0 体地板白嫖 > 0，望月低体折损压低红利，周五带百目鬼退回 sat_risk_ev
+        st_tue_no_mo = _make_blizzard_state(
+            chapter_cfg_id=6, exp_round=16, round=12, round_type=1, ps=20, ps_max=130, gold=300,
+            main_char_id=1007, teammate_char_ids=[1046, 1020, 1030, 1029],
+            store_items=[{"id": 31049, "num": 1, "price": 70}],
+        )
+        st_tue_with_mo = dict(st_tue_no_mo, teammate_char_ids=[1046, 1012, 1020, 1030])
+        sc_tue = [
+            {"idx": 0, "name": "💤休息", "score": 110.0, "raw_zero_fail_score": 0.0, "sat_risk_ev": 0.0, "cmd": {"fail_rate": 0, "ps": 75}},
+            {"idx": 2, "name": "2号·弹跳", "score": -60.0, "raw_zero_fail_score": 210.0, "sat_risk_ev": 0.0, "cmd": {"fail_rate": 68, "ps": -26}},
+        ]
+        zf_no_mo = ev.eval_weekday_zero_fail_advice(st_tue_no_mo, st_tue_no_mo["store_items"], scored_cmds=sc_tue, strategy=strat)
+        zf_with_mo = ev.eval_weekday_zero_fail_advice(st_tue_with_mo, st_tue_with_mo["store_items"], scored_cmds=sc_tue, strategy=strat)
+        self.assertIsNotNone(zf_no_mo)
+        self.assertIsNotNone(zf_with_mo)
+        self.assertGreater(zf_no_mo["future_shield_ev"], 35.0)
+        self.assertLess(zf_with_mo["future_shield_ev"], zf_no_mo["future_shield_ev"] - 10.0)
+
+        st_fri_dm = dict(st_fri_lose, main_char_id=1013, teammate_char_ids=[1046, 1020, 1030, 1007])
+        sc_fri_dm = [
+            {"idx": 0, "name": "💤休息", "score": 95.0, "raw_zero_fail_score": 0.0, "sat_risk_ev": 0.0, "cmd": {"fail_rate": 0, "ps": 75}},
+            {"idx": 2, "name": "2号·弹跳", "score": -30.0, "raw_zero_fail_score": 140.0, "sat_risk_ev": 42.0, "cmd": {"fail_rate": 45, "ps": -26}},
+        ]
+        zf_dm = ev.eval_weekday_zero_fail_advice(st_fri_dm, st_fri_dm["store_items"], scored_cmds=sc_fri_dm, strategy=strat)
+        self.assertIsNotNone(zf_dm)
+        self.assertAlmostEqual(zf_dm["future_shield_ev"], 42.0, places=1)
+
+        # 4) 周四同时在架 2 天 (70金) 与 3 天 (100金)：后续均仅覆盖周五 1 训，仅推更便宜的 70 金单档，绝不双推
+        st_thu_both = _make_blizzard_state(
+            chapter_cfg_id=6, exp_round=18, round=14, round_type=1, ps=20, ps_max=130, gold=350,
+            main_char_id=1007, teammate_char_ids=[1046, 1020, 1030, 1029],
+            store_items=[
+                {"id": 31049, "num": 1, "price": 70},
+                {"id": 31050, "num": 1, "price": 100},
+            ],
+        )
+        wd_items_both = ev.extract_weekday_shop_items(st_thu_both, scored_cmds=sc_tue, strategy=strat)
+        zf_entries = [x for x in wd_items_both if x.get("subcat") == "zero_fail"]
+        self.assertEqual(len(zf_entries), 1)
+        self.assertEqual(zf_entries[0]["id"], 31049)
+
+        # 5) 药水与神之庇佑同台互斥择优：
+        # 5a) ps=40 且货架有便宜稳药 31001 (+40体/50金) + 31049 (70金) -> 稳药既救训又补体，只推稳药、压掉神之庇佑
+        st_both_pot = dict(
+            st_fri_lose,
+            ps=40,
+            gold=320,
+            store_items=[
+                {"id": 31001, "num": 1, "price": 50},
+                {"id": 31049, "num": 1, "price": 70},
+            ],
+        )
+        pot_pick, zf_pick = ev.resolve_weekday_rescue_advice(
+            st_both_pot, st_both_pot["store_items"], scored_cmds=sc_win, strategy=strat
+        )
+        self.assertIsNotNone(pot_pick)
+        self.assertIsNone(zf_pick)
+        badge_pot_wins = ev.extract_weekday_shop_badge(st_both_pot, scored_cmds=sc_win, strategy=strat)
+        self.assertIn("精力饮料+", badge_pot_wins)
+        self.assertNotIn("神之庇佑", badge_pot_wins)
+
+        # 5b) ps=15 且货架仅有 50% 赌药 31060 (+60/0体, 40金) + 31049 (70金) 面对超大彩圈 -> 100% 确定庇佑压倒赌药，只推神之庇佑
+        st_shield_beats_gamble = dict(
+            st_tue_no_mo,
+            ps=15,
+            gold=320,
+            store_items=[
+                {"id": 31060, "num": 1, "price": 40},
+                {"id": 31049, "num": 1, "price": 70},
+            ],
+        )
+        sc_mega = [
+            {"idx": 0, "name": "💤休息", "score": 115.0, "raw_zero_fail_score": 0.0, "sat_risk_ev": 0.0, "cmd": {"fail_rate": 0, "ps": 75}},
+            {"idx": 2, "name": "2号·弹跳", "score": -120.0, "raw_zero_fail_score": 310.0, "sat_risk_ev": 0.0, "cmd": {"fail_rate": 78, "ps": -26}},
+        ]
+        pot_pick_b, zf_pick_b = ev.resolve_weekday_rescue_advice(
+            st_shield_beats_gamble, st_shield_beats_gamble["store_items"], scored_cmds=sc_mega, strategy=strat
+        )
+        self.assertIsNone(pot_pick_b)
+        self.assertIsNotNone(zf_pick_b)
+        badge_zf_wins = ev.extract_weekday_shop_badge(st_shield_beats_gamble, scored_cmds=sc_mega, strategy=strat)
+        self.assertIn("神之庇佑", badge_zf_wins)
+        self.assertNotIn("怪味饮料+", badge_zf_wins)
+
+        # 6) 120 金底仓保护 + decision_bridge 同步收敛
+        st_tight = dict(st_fri_lose, gold=140, note_egg_bought=False)
+        self.assertIsNone(
+            ev.eval_weekday_zero_fail_advice(st_tight, st_tight["store_items"], scored_cmds=sc_lose, strategy=strat)
+        )
+        zf_tight_win = ev.eval_weekday_zero_fail_advice(st_tight, st_tight["store_items"], scored_cmds=sc_win, strategy=strat)
+        if zf_tight_win is not None:
+            self.assertTrue(zf_tight_win["breaks_reserve"])
+            self.assertIn("留120金", ev.extract_weekday_shop_badge(st_tight, scored_cmds=sc_win, strategy=strat))
+
+        if db is not None:
+            plan_lose = db.compute_shop_buy_plan(st_fri_lose, strat, scored_cmds=sc_lose)
+            self.assertFalse(any(p["store_item_id"] == 31049 for p in plan_lose))
+            plan_win = db.compute_shop_buy_plan(st_fri_lose, strat, scored_cmds=sc_win)
+            self.assertTrue(any(p["store_item_id"] == 31049 for p in plan_win))
+
 
 class TestBlizzardW5StaminaAndSnowLanternKeepGoldCalibration(unittest.TestCase):
     """2026-12-25 雪原 W5 体力势、W3/W5 薪火之灯同构降档、ch6 雪灯祭 W5 留金与离线通用效果透传专项回归。"""
@@ -2617,9 +2818,10 @@ class TestBlizzardW5StaminaAndSnowLanternKeepGoldCalibration(unittest.TestCase):
         """Issue #36 校准：雪原暴风雪大成功线 delta_t==0 蓄水 + 结转余料前瞻 + 小灯同框 vs 单站区分。"""
         strat_g = ev.load_strategy("gacha_flow")
 
-        # 1) W3 R17 (T=-12°C，已过 -20°C 线但未到 0°C 大成功，delta_t==0)：应正确识别 R21 0°C 大成功蓄水
+        # 1) W3 R17 (大师 ch6 R21 大成功实锤 5°C：T=-7°C 距 5°C 差 12°C，delta_t==0)：应正确识别 R21 5°C 大成功蓄水；
+        #    而 T=-12°C 距 5°C 差 17°C 仅剩 2 训则不误判可达！
         st_r17 = _make_blizzard_state(
-            chapter_cfg_id=6, exp_round=17, round=12, temperature=-12, ps=95,
+            chapter_cfg_id=6, exp_round=17, round=12, temperature=-7, ps=95,
             main_char_id=1041, teammate_char_ids=[1029, 1037, 1036, 1021],
             building_levels_by_mat={21: 4, 22: 4, 23: 4},
             building_materials={21: 10, 22: 10, 23: 10},
@@ -2636,9 +2838,11 @@ class TestBlizzardW5StaminaAndSnowLanternKeepGoldCalibration(unittest.TestCase):
         t_pair = ev.calc_blizzard_temperature_ev(cmd_xd_pair, st_r17, strat_g)
         t_plain = ev.calc_blizzard_temperature_ev(cmd_plain, st_r17, strat_g)
         self.assertTrue(t_pair["can_reach_great"])
-        self.assertGreater(t_pair["reserve_heat_ev"], 25.0)
-        self.assertGreater(t_pair["ev"], t_plain["ev"] + 15.0)
+        self.assertGreater(t_pair["reserve_heat_ev"], 15.0)
+        self.assertGreater(t_pair["ev"], t_plain["ev"] + 10.0)
         self.assertTrue(any("蓄水冲R21大成功" in r for r in t_pair["reasons"]))
+        t_r17_far = ev.calc_blizzard_temperature_ev(cmd_xd_pair, dict(st_r17, temperature=-12), strat_g)
+        self.assertFalse(t_r17_far["can_reach_great"])
 
         # 2) W5 R31 (T=-5°C, delta_t==0)：小灯同框结转 +30 材把 R36 5°C 大成功拉入射程，普通 +12 材则够不到
         st_r31 = _make_blizzard_state(
@@ -2672,10 +2876,267 @@ class TestBlizzardW5StaminaAndSnowLanternKeepGoldCalibration(unittest.TestCase):
         )
         self.assertGreater(b_pair["ev"], b_solo["ev"] + 35.0)
 
-        # 4) 决战日 (rem_heat_turns==1, R19 T=-6, dt=+4 -> -2°C < 0°C) 严守不误判大成功
+        # 4) 决战日 (rem_heat_turns==1, R19 T=-6, dt=+4 -> -2°C < 5°C) 严守不误判大成功
         st_r19_miss = _make_blizzard_state(chapter_cfg_id=6, exp_round=19, round=14, temperature=-6, has_lamp=True, lamp_trammel=100)
         t_miss = ev.calc_blizzard_temperature_ev(_make_cmd(1, preview_temperature=4, currency_tbl={22: 12}), st_r19_miss, strat_g)
         self.assertFalse(t_miss["can_reach_great"])
+
+
+class TestBlizzardLampSmoothAndBuildingLv369Calibration(unittest.TestCase):
+    """2026-12-25 雪原提灯 11010 前期平滑、大师 ch6 R21 5°C 纠偏、三建筑 Lv.3 常驻被动与 100/390 跨建筑联动专项回归。"""
+
+    def test_master_ch6_r21_5c_threshold_and_decoupled_rewards_vs_ch7(self):
+        strat = _base_strategy()
+        # 大师 ch6 R19 (0°C + 5°C = 5°C) 精确吃全上限 +50×6 + 温泉材 +20% + 全材 +5×3（不含虚假 +90 全属性）
+        st_lo_headroom = _make_blizzard_state(
+            chapter_cfg_id=6, exp_round=19, round=14, temperature=0,
+            props={k: 1300 for k in range(101, 107)},
+            prop_max={k: 1600 for k in range(101, 107)},
+        )
+        st_hi_headroom = dict(st_lo_headroom, props={k: 500 for k in range(101, 107)})
+        r_near = ev.calc_blizzard_temperature_ev(_make_cmd(1, preview_temperature=5), st_lo_headroom, strat)
+        r_far = ev.calc_blizzard_temperature_ev(_make_cmd(1, preview_temperature=5), st_hi_headroom, strat)
+        self.assertTrue(r_near["can_reach_great"])
+        self.assertIn("达5°C大成功", r_near["hud_tags"])
+        # 近上限时全属性上限 +50×6 价值更高（反向证明走的上限+温泉材而非全属性+90，否则低属性<1200反而更高！）
+        self.assertGreater(r_near["sprint_ev"], r_far["sprint_ev"] + 25.0)
+        # 差 1°C (0°C + 4°C = 4°C < 5°C) 严守不误判达大成功
+        r_4c = ev.calc_blizzard_temperature_ev(_make_cmd(1, preview_temperature=4), st_lo_headroom, strat)
+        self.assertFalse(r_4c["can_reach_great"])
+
+        # 普通 ch7 R19 (-1°C + 1°C = 0°C) 保持 0°C 门槛与 +90 全属性计价（低属性 <1200 时反超近顶属性）
+        st_ch7_lo = _make_blizzard_state(
+            chapter_cfg_id=7, exp_round=19, round=14, temperature=-1,
+            props={k: 500 for k in range(101, 107)},
+            prop_max={k: 1600 for k in range(101, 107)},
+        )
+        st_ch7_hi = dict(st_ch7_lo, props={k: 1400 for k in range(101, 107)})
+        r7_lo = ev.calc_blizzard_temperature_ev(_make_cmd(1, preview_temperature=2), st_ch7_lo, strat)
+        r7_hi = ev.calc_blizzard_temperature_ev(_make_cmd(1, preview_temperature=2), st_ch7_hi, strat)
+        self.assertTrue(r7_lo["can_reach_great"])
+        self.assertIn("达0°C大成功", r7_lo["hud_tags"])
+        self.assertGreater(r7_lo["sprint_ev"], r7_hi["sprint_ev"])
+
+    def test_lamp_11010_smooth_curve_and_t1_t2_calibration(self):
+        strat = _base_strategy()
+        w = strat["weights"]
+        st_ch6 = _make_blizzard_state(
+            chapter_cfg_id=6, exp_round=1, round=1, ps=120, temperature=-35,
+            supactor_trammel={11010: 0, 12001: 20, 13001: 20, 14001: 20, 15001: 20},
+            supactor_card_to_cfg={1: 11010, 2: 12001, 3: 13001, 4: 14001, 5: 15001},
+            supactor_card_trammel={1: 0, 2: 20, 3: 20, 4: 20, 5: 20},
+            lamp_trammel=0,
+            lamp_fired_events=set(),
+        )
+        # 1) W1 (rem=26) 8 刀完整曲线：前期非跨线刀 13~15.5 EV，跨 50/70 温和上浮 18~26 EV，全 8 刀总盘 125~135 EV
+        steps = [(0, 13), (13, 13), (26, 13), (39, 13), (52, 13), (65, 13), (78, 13), (91, 9)]
+        evs = []
+        for cur_v, g in steps:
+            v, _ = ev._eval_single_card_trammel_gain_ev(11010, cur_v, g, 26, st_ch6, w, strategy=strat)
+            evs.append(v)
+        # 非跨线刀 (0->13, 13->26, 26->39, 52->65, 78->91) 落入 [13.0, 15.5]
+        for idx_nc in (0, 1, 2, 4, 6):
+            self.assertGreaterEqual(evs[idx_nc], 13.0, f"step {steps[idx_nc]} got {evs[idx_nc]}")
+            self.assertLessEqual(evs[idx_nc], 15.5, f"step {steps[idx_nc]} got {evs[idx_nc]}")
+        # 跨 50 / 70 里程碑刀落入 [18.0, 26.0]；W3 实战 (rem=18) 跨 100 刀落入 [18.0, 26.0]
+        self.assertTrue(18.0 <= evs[3] <= 26.0, f"cross-50 got {evs[3]}")
+        self.assertTrue(18.0 <= evs[5] <= 26.0, f"cross-70 got {evs[5]}")
+        ev_100_w3, _ = ev._eval_single_card_trammel_gain_ev(11010, 91, 9, 18, st_ch6, w, strategy=strat)
+        self.assertTrue(18.0 <= ev_100_w3 <= 26.5, f"W3 cross-100 got {ev_100_w3}")
+        total_8 = sum(evs)
+        self.assertTrue(125.0 <= total_8 <= 135.5, f"8-step total got {total_8}")
+
+        # 2) 前期单刀仍严格低于未满核心暴击 SSR（20~24 EV）
+        crit_ev, _ = ev._eval_single_card_trammel_gain_ev(12001, 20, 13, 26, st_ch6, w, strategy=strat)
+        self.assertGreater(crit_ev, evs[0] + 5.0)
+
+        # 3) T1 场景（3号防守含提灯+双暴击卡+双队友+16营舍材 vs 2号弹跳仅比面板略高但无提灯）：防守自然反超
+        cmd_t1_def = _make_cmd(
+            3, gains={103: 24, 101: 8}, ps=-20, mate_count=2, mate_ids=[1011, 1021],
+            sup_count=3,
+            sup_cards=[{"card_id": 1, "val": 0}, {"card_id": 2, "val": 0}, {"card_id": 3, "val": 0}],
+            currency_tbl={21: 16},
+        )
+        cmd_t1_jmp = _make_cmd(
+            2, gains={102: 29, 104: 10}, ps=-20, mate_count=2, mate_ids=[1011, 1021],
+            sup_count=2,
+            sup_cards=[{"card_id": 4, "val": 0}, {"card_id": 5, "val": 0}],
+            currency_tbl={21: 16},
+        )
+        sc_t1 = {x["idx"]: x for x in ev.score_training_turn(st_ch6, [cmd_t1_def, cmd_t1_jmp], strat)}
+        self.assertGreater(sc_t1[3]["score"], sc_t1[2]["score"])
+
+        # 4) T2 场景（4号体能单提灯 vs 5号运控单核心暴击 SSR，同面板同材）：单提灯仍让位于单暴击卡
+        cmd_t2_lamp = _make_cmd(
+            4, gains={104: 20, 103: 6}, ps=-20, sup_count=1,
+            sup_cards=[{"card_id": 1, "val": 0}], currency_tbl={23: 12},
+        )
+        cmd_t2_crit = _make_cmd(
+            5, gains={105: 20, 101: 6}, ps=-20, sup_count=1,
+            sup_cards=[{"card_id": 2, "val": 0}], currency_tbl={23: 12},
+        )
+        sc_t2 = {x["idx"]: x for x in ev.score_training_turn(st_ch6, [cmd_t2_lamp, cmd_t2_crit], strat)}
+        self.assertGreater(sc_t2[5]["score"], sc_t2[4]["score"])
+
+        # 5) 普通模式 ch7 保持温和斜率（0->13 远低于大师 ch6）
+        st_ch7 = dict(st_ch6, chapter_cfg_id=7)
+        ev_ch7_0, _ = ev._eval_single_card_trammel_gain_ev(11010, 0, 13, 26, st_ch7, w, strategy=strat)
+        self.assertLess(ev_ch7_0, 7.0)
+
+    def test_diner_lv3_friday_rush_bonus_and_passive_sat_allowance(self):
+        strat = _base_strategy()
+        # 1) 餐车 Lv.2 -> Lv.3：W1 周五 (exp_r=5) 压线次日周六多吃一期 +30 金，显著高于 W2 周一 (exp_r=8) 且高于 W1 周四 (exp_r=4)
+        base_diner = dict(
+            chapter_cfg_id=6, temperature=-18, gold=120,
+            building_levels_by_mat={21: 2, 22: 2, 23: 2},
+            building_materials={21: 0, 22: 10, 23: 0},
+        )
+        cmd_up_diner = _make_cmd(1, currency_tbl={22: 12})
+        r_thu = ev.calc_blizzard_building_material_ev(cmd_up_diner, _make_blizzard_state(exp_round=4, round=4, **base_diner), strat)
+        r_fri = ev.calc_blizzard_building_material_ev(cmd_up_diner, _make_blizzard_state(exp_round=5, round=5, **base_diner), strat)
+        r_mon = ev.calc_blizzard_building_material_ev(cmd_up_diner, _make_blizzard_state(exp_round=8, round=6, **base_diner), strat)
+        self.assertIn((22, 3), r_fri["immediate_ups"])
+        # 本训贡献 12/20 材 (归属系数 0.78)，周五压线多吃明天 R6 一期 +30 金净增约 +7.8 EV
+        self.assertGreater(r_fri["ev"], r_mon["ev"] + 6.5)
+        self.assertGreater(r_fri["ev"], r_thu["ev"])
+
+        # 2) _get_passive_sat_allowance 接入雪原餐车 Lv.3 +30 金（双路兼容，Lv.4~10 不加码，ch5 严格零漂移）
+        st_d2 = _make_blizzard_state(chapter_cfg_id=6, building_levels_by_mat={21: 2, 22: 2, 23: 2})
+        st_d3 = _make_blizzard_state(chapter_cfg_id=6, building_levels_by_mat={21: 2, 22: 3, 23: 2})
+        st_d7 = _make_blizzard_state(chapter_cfg_id=6, building_levels_by_mat={21: 2, 22: 7, 23: 2})
+        st_d3_state = _make_blizzard_state(chapter_cfg_id=6, building_levels_by_mat={21: 0, 22: 0, 23: 0}, active_states={9910303})
+        self.assertEqual(ev._get_passive_sat_allowance(st_d2, strategy=strat), 0.0)
+        self.assertEqual(ev._get_passive_sat_allowance(st_d3, strategy=strat), 30.0)
+        self.assertEqual(ev._get_passive_sat_allowance(st_d7, strategy=strat), 30.0)
+        self.assertEqual(ev._get_passive_sat_allowance(st_d3_state, strategy=strat), 30.0)
+        # 叠加 state_id=502 (+140) -> 170.0
+        self.assertEqual(ev._get_passive_sat_allowance(dict(st_d3, active_states={502}), strategy=strat), 170.0)
+        # 老剧本 ch5 零漂移
+        st_ch5 = _make_blizzard_state(chapter_cfg_id=5, season_id=1, building_levels_by_mat={21: 3, 22: 5, 23: 3}, active_states={9910303})
+        self.assertEqual(ev._get_passive_sat_allowance(st_ch5, strategy=strat), 0.0)
+
+    def test_camp_lv3_friday_heal_valuation_and_sat_risk_offset_no_double_count(self):
+        strat = _base_strategy()
+        # 1) 营舍 Lv.2 -> Lv.3：W1 周五 (exp_r=5) 当晚即触发第 1 期 +20 体（共 6 期），显著高于 W2 周一 (exp_r=8, 剩 5 期)
+        base_camp = dict(
+            chapter_cfg_id=6, temperature=-18, ps=85,
+            building_levels_by_mat={21: 2, 22: 2, 23: 2},
+            building_materials={21: 10, 22: 0, 23: 0},
+        )
+        cmd_up_camp = _make_cmd(1, currency_tbl={21: 12})
+        r_fri = ev.calc_blizzard_building_material_ev(cmd_up_camp, _make_blizzard_state(exp_round=5, round=5, **base_camp), strat)
+        r_mon = ev.calc_blizzard_building_material_ev(cmd_up_camp, _make_blizzard_state(exp_round=8, round=6, **base_camp), strat)
+        self.assertIn((21, 3), r_fri["immediate_ups"])
+        self.assertGreater(r_fri["ev"], r_mon["ev"] + 8.0)
+
+        # 2) 周五百目鬼 (1013 1★)：ps=54 训 -20体 ➔ 训末 34体 (<49体)
+        dm_base = dict(
+            chapter_cfg_id=6, exp_round=12, round=9, ps=54, temperature=-15,
+            main_char_id=1004, teammate_char_ids=[1013, 1011, 1021, 1031],
+            char_talents={1013: {10131: 5}},  # 1★ 百目鬼，不可推迟至周日
+        )
+        cmd_plain = _make_cmd(1, gains={101: 35, 102: 12}, ps=-20, currency_tbl={23: 10})
+        # 营舍 Lv.2 且本训不升营舍 -> 正常触发周六加训低体风险
+        st_c2 = _make_blizzard_state(**dm_base, building_levels_by_mat={21: 2, 22: 2, 23: 2}, building_materials={21: 0, 22: 0, 23: 0})
+        sc_c2 = next(x for x in ev.score_training_turn(st_c2, [cmd_plain], strat) if x["idx"] == 1)
+        self.assertGreater(sc_c2["sat_risk_ev"], 20.0)
+
+        # 营舍 Lv.3 已解锁 -> 周五晚自动回 +20 体 (34+20=54 >= 49)，彻底解除虚假低体险！
+        st_c3 = _make_blizzard_state(**dm_base, building_levels_by_mat={21: 3, 22: 2, 23: 2}, building_materials={21: 0, 22: 0, 23: 0})
+        ctx_c3 = ev.get_upcoming_schedule_context(st_c3, strategy=strat)
+        self.assertEqual(ctx_c3["friday_night_camp_heal"], 20)
+        self.assertEqual(ctx_c3["weekday_next_turn_heal"], 0)
+        sc_c3 = next(x for x in ev.score_training_turn(st_c3, [cmd_plain], strat) if x["idx"] == 1)
+        self.assertEqual(sc_c3["sat_risk_ev"], 0.0)
+
+        # 营舍 Lv.2 但本训刚好令营舍当场升至 Lv.3 -> 当晚同步抵扣 +20 体，解除低体险！
+        st_c2_edge = _make_blizzard_state(**dm_base, building_levels_by_mat={21: 2, 22: 2, 23: 2}, building_materials={21: 12, 22: 0, 23: 0})
+        cmd_hit_lv3 = _make_cmd(1, gains={101: 35, 102: 12}, ps=-20, currency_tbl={21: 10})
+        sc_hit_lv3 = next(x for x in ev.score_training_turn(st_c2_edge, [cmd_hit_lv3], strat) if x["idx"] == 1)
+        self.assertEqual(sc_hit_lv3["sat_risk_ev"], 0.0)
+
+        # 3) 防双计校验：周五高体 ps=115 且已解锁营舍 Lv.3 时，平时休息 (+75体) 不把今晚白给的 20 体重复算进休息净增益
+        st_c3_hi = _make_blizzard_state(
+            chapter_cfg_id=6, exp_round=12, round=9, ps=115, temperature=-15,
+            building_levels_by_mat={21: 3, 22: 2, 23: 2},
+        )
+        st_c2_hi = dict(st_c3_hi, building_levels_by_mat={21: 2, 22: 2, 23: 2})
+        rest_c3 = next(x for x in ev.score_training_turn(st_c3_hi, [_make_cmd(1)], strat) if x["idx"] == 0)
+        rest_c2 = next(x for x in ev.score_training_turn(st_c2_hi, [_make_cmd(1)], strat) if x["idx"] == 0)
+        self.assertLess(rest_c3["score"], rest_c2["score"])
+
+    def test_diner_lv6_rewards_court_steps_camp10_zero_and_cross_building_links(self):
+        strat = _base_strategy()
+        strat_g = ev.load_strategy("gacha_flow")
+
+        # 1) 餐车 Lv.5 -> Lv.6：直给 60 金 (+3★ 100 金) 且强化 >=100 级激活跨建筑训练主属性 +10% (9958618)
+        st_d6_e80 = _make_blizzard_state(
+            chapter_cfg_id=6, exp_round=18, round=13, temperature=-15, gold=100,
+            season_enhance_total_lv=80, lamp_awake_level=3,
+            building_levels_by_mat={21: 4, 22: 5, 23: 4},
+            building_materials={21: 0, 22: 30, 23: 0},
+        )
+        st_d6_e100 = dict(st_d6_e80, season_enhance_total_lv=100)
+        cmd_d6 = _make_cmd(1, currency_tbl={22: 12})
+        r_d6_80 = ev.calc_blizzard_building_material_ev(cmd_d6, st_d6_e80, strat)
+        r_d6_100 = ev.calc_blizzard_building_material_ev(cmd_d6, st_d6_e100, strat)
+        self.assertIn((22, 6), r_d6_100["immediate_ups"])
+        # 本训贡献 12/38 材 (归属系数 ~0.624)，160金直给折算 ~54.5 EV；强化 100 级再叠训练主+10% 跨建筑联动
+        self.assertGreater(r_d6_80["ev"], 50.0)
+        self.assertGreater(r_d6_100["ev"], r_d6_80["ev"] + 15.0)
+
+        # 2) 球场 Lv.6 (100 级扭蛋/小游戏 +10% PPA) 与营舍 Lv.6 (100 级商店 +10% PPA) & 球场 Lv.9 (390 级商店 +10% PPA)
+        st_c6_80 = _make_blizzard_state(
+            chapter_cfg_id=6, exp_round=22, round=15, temperature=-15, season_enhance_total_lv=80,
+            building_levels_by_mat={21: 5, 22: 5, 23: 5},
+            building_materials={21: 30, 22: 0, 23: 30},
+        )
+        st_c6_100 = dict(st_c6_80, season_enhance_total_lv=100)
+        self.assertGreater(
+            ev.calc_blizzard_building_material_ev(_make_cmd(1, currency_tbl={23: 12}), st_c6_100, strat_g)["ev"],
+            ev.calc_blizzard_building_material_ev(_make_cmd(1, currency_tbl={23: 12}), st_c6_80, strat_g)["ev"] + 20.0,
+        )
+        self.assertGreater(
+            ev.calc_blizzard_building_material_ev(_make_cmd(1, currency_tbl={21: 12}), st_c6_100, strat)["ev"],
+            ev.calc_blizzard_building_material_ev(_make_cmd(1, currency_tbl={21: 12}), st_c6_80, strat)["ev"] + 10.0,
+        )
+        st_c9_300 = _make_blizzard_state(
+            chapter_cfg_id=6, exp_round=30, round=21, temperature=-15, season_enhance_total_lv=300,
+            building_levels_by_mat={21: 8, 22: 7, 23: 8},
+            building_materials={21: 0, 22: 0, 23: 65},
+        )
+        st_c9_390 = dict(st_c9_300, season_enhance_total_lv=390)
+        self.assertGreater(
+            ev.calc_blizzard_building_material_ev(_make_cmd(1, currency_tbl={23: 12}), st_c9_390, strat)["ev"],
+            ev.calc_blizzard_building_material_ev(_make_cmd(1, currency_tbl={23: 12}), st_c9_300, strat)["ev"] + 8.0,
+        )
+
+        # 3) 球场真实跳档：Lv.0->1 (+10%主) > Lv.1->2 (+5%副)
+        st_court_0 = _make_blizzard_state(
+            chapter_cfg_id=6, exp_round=2, round=2, temperature=-30,
+            building_levels_by_mat={21: 0, 22: 0, 23: 0}, building_materials={21: 0, 22: 0, 23: 0},
+        )
+        st_court_1 = _make_blizzard_state(
+            chapter_cfg_id=6, exp_round=2, round=2, temperature=-30,
+            building_levels_by_mat={21: 0, 22: 0, 23: 1}, building_materials={21: 0, 22: 0, 23: 5},
+        )
+        r_lv1 = ev.calc_blizzard_building_material_ev(_make_cmd(1, currency_tbl={23: 10}), st_court_0, strat)
+        r_lv2 = ev.calc_blizzard_building_material_ev(_make_cmd(1, currency_tbl={23: 10}), st_court_1, strat)
+        self.assertGreater(r_lv1["ev"], r_lv2["ev"] + 15.0)
+
+        # 4) 营舍 camp_ch6[10] = {} 实机 0 直接属性（刚好 75+10=85 材 0 溢出，高低属性下完全相等且远低于错回落 18 属性！）
+        st_camp9_lo = _make_blizzard_state(
+            chapter_cfg_id=6, exp_round=38, round=25, temperature=-15,
+            props={k: 600 for k in range(101, 107)},
+            building_levels_by_mat={21: 9, 22: 6, 23: 6},
+            building_materials={21: 75, 22: 0, 23: 0},
+        )
+        st_camp9_hi = dict(st_camp9_lo, props={k: 1400 for k in range(101, 107)})
+        r_c10_lo = ev.calc_blizzard_building_material_ev(_make_cmd(1, currency_tbl={21: 10}), st_camp9_lo, strat)
+        r_c10_hi = ev.calc_blizzard_building_material_ev(_make_cmd(1, currency_tbl={21: 10}), st_camp9_hi, strat)
+        self.assertIn((21, 10), r_c10_lo["immediate_ups"])
+        self.assertAlmostEqual(r_c10_lo["ev"], r_c10_hi["ev"], places=2)
+        self.assertLess(r_c10_lo["ev"], 4.0)
 
 
 if __name__ == "__main__":

@@ -1012,7 +1012,7 @@ def render_pregame_card_rgba(
 
     card = card if isinstance(card, dict) else {}
     dpi = max(0.75, min(3.0, float(dpi_scale or 1.0)))
-    scale = max(0.84, min(1.26, max(360, int(gh or 1080)) / 1080.0)) * dpi
+    scale = max(0.84, min(1.20, max(360, int(gh or 1080)) / 1080.0)) * dpi
     ss = 2
 
     char_id = card.get("char_id")
@@ -1109,16 +1109,16 @@ def render_pregame_card_rgba(
         _BADGE_IMG_CACHE.move_to_end(cache_key)
         return cached
 
-    # ── 字号与尺寸（严格与 render_trough_pill_rgba 同步比例） ──
-    tag_px = max(14, int(round(11.6 * scale * 1.28 * ss)))
+    # ── 黄金字号梯度：主角名最大 > 笔记主体 > 器材名 >= 辅助标签/胶囊/底栏（克制蓝标不喧宾夺主） ──
+    tag_px = max(13, int(round(9.8 * scale * 1.28 * ss)))
     title_px = max(16, int(round(13.2 * scale * 1.28 * ss)))
-    pos_px = max(13, int(round(10.0 * scale * 1.28 * ss)))
-    row_px = max(15, int(round(12.2 * scale * 1.28 * ss)))
-    badge_px = max(13, int(round(10.4 * scale * 1.28 * ss)))
-    sp_px = max(13, int(round(10.0 * scale * 1.28 * ss)))
+    pos_px = max(12, int(round(9.4 * scale * 1.28 * ss)))
+    row_px = max(14, int(round(11.6 * scale * 1.28 * ss)))
+    badge_px = max(12, int(round(9.6 * scale * 1.28 * ss)))
+    sp_px = max(12, int(round(9.4 * scale * 1.28 * ss)))
     eq_px = max(13, int(round(10.6 * scale * 1.28 * ss)))
-    stat_px = max(12, int(round(9.8 * scale * 1.28 * ss)))
-    foot_px = max(13, int(round(10.6 * scale * 1.28 * ss)))
+    stat_px = max(11, int(round(9.0 * scale * 1.28 * ss)))
+    foot_px = max(12, int(round(10.0 * scale * 1.28 * ss)))
 
     probe = Image.new("RGBA", (8, 8), (0, 0, 0, 0))
     pdraw = ImageDraw.Draw(probe)
@@ -1190,17 +1190,17 @@ def render_pregame_card_rgba(
         sp_s = _strip_unsupported_emoji(str(r.get("superpower") or "").strip())
 
         runs: list[tuple[str, str, float, bool]] = []
-        runs.append((left_nm, name_fg, 1.0, is_primary))
+        runs.append((left_nm, name_fg, 1.0 if is_primary else 0.96, True))
         if left_sc > 0:
-            runs.append((f" {left_sc}", "#64748B", 0.88, False))
-        runs.append(("  +  ", "#94A3B8", 0.92, False))
+            runs.append((f" {left_sc}", "#64748B", 0.86, False))
+        runs.append(("  +  ", "#94A3B8", 0.90, False))
         if right_is_b:
             runs.append(("借 ", "#047857", 0.94, True))
-        runs.append((right_nm, name_fg, 1.0, is_primary))
+        runs.append((right_nm, name_fg, 1.0 if is_primary else 0.96, True))
         if right_sc > 0:
-            runs.append((f" {right_sc}", "#64748B", 0.88, False))
+            runs.append((f" {right_sc}", "#64748B", 0.86, False))
         if friend_s:
-            runs.append((f" · {friend_s}", "#526585", 0.88, False))
+            runs.append((f" · {friend_s}", "#526585", 0.86, False))
 
         mw, mh, mtop = _measure_runs(pdraw, runs, row_px, black=False)
         sp_w, sp_h, sp_top = (

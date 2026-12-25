@@ -567,7 +567,7 @@ function _renderRarityDotsHtml(byRarity, kind) {
 
 function _renderCoveragePillsHtml(summary, book) {
   return `
-    <div class="cs-cov-strip" aria-label="8 套特刊录入进度">
+    <div class="cs-cov-strip" aria-label="${book.sets.length} 套特刊录入进度">
       ${book.sets.map((s) => {
         const ps = summary.perSet[s.idx];
         const done = Boolean(ps?.covered);

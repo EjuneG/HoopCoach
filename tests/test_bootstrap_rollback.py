@@ -6,7 +6,9 @@ test_bootstrap_rollback.py — 热更新防变砖（Boot-Health Rollback）、�
 
 from __future__ import annotations
 
+import contextlib
 import http.server
+import io
 import json
 import os
 import sys
@@ -222,9 +224,14 @@ class TestBootstrapRollbackAndGuards(unittest.TestCase):
             orig_mod = sys.modules.pop("win_launcher", None)
             try:
                 sys.path.insert(0, os.path.join(td, "src"))
-                with mock.patch.object(bootstrap, "IS_FROZEN", False):
+                stderr_buf = io.StringIO()
+                with (
+                    mock.patch.object(bootstrap, "IS_FROZEN", False),
+                    contextlib.redirect_stderr(stderr_buf),
+                ):
                     rc = bootstrap.launch_with_boot_guard(td, rollback_restarted=False)
                 self.assertEqual(rc, 0)
+                self.assertIn("init failed before mainloop", stderr_buf.getvalue())
             finally:
                 sys.modules.pop("win_launcher", None)
                 if orig_mod is not None:

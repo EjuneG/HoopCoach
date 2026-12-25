@@ -1656,6 +1656,85 @@ class TestShopChecklistAndZeroNoiseHUD(unittest.TestCase):
         self.assertEqual(tr0, "商店｜暂无必买")
         self.assertEqual(sp0, [])
 
+    def test_store_checklist_multi_count_weekday_and_weekend_shrink(self) -> None:
+        import live_coach as lc
+
+        # 1) 平日商店流货架有双库存属性书且预算充足：底部清单标「买×2」、右上微窗标「×2(总价金)」，买 1 件后自动缩回「买」
+        store_strat = {
+            "archetype": "store",
+            "strategy_key": "store",
+            "char_name": "测试",
+            "rec_stats": [101, 102],
+        }
+        st_wd = lc.make_initial_state()
+        st_wd["chapter_cfg_id"] = 5
+        st_wd["round_type"] = 1
+        st_wd["round"] = 10
+        st_wd["exp_round"] = 10
+        st_wd["ps"] = 130
+        st_wd["gold"] = 800
+        st_wd["props"] = {101: 500, 102: 500, 103: 400, 104: 400, 105: 400, 106: 400}
+        st_wd["prop_max"] = {k: 1600 for k in range(101, 107)}
+        st_wd["store_items"] = [
+            {"id": 1072, "num": 2, "price": 100},  # 防守秘籍+
+            {"id": 1091, "num": 2, "price": 60},   # 体能秘籍
+        ]
+        wd_items = lc.extract_weekday_shop_items(st_wd, scored_cmds=[], strategy=store_strat)
+        by_id = {int(it["id"]): it for it in wd_items}
+        self.assertEqual(by_id[1072]["count"], 2)
+        self.assertEqual(by_id[1091]["count"], 2)
+
+        badge_s = lc.extract_weekday_shop_badge(st_wd, scored_cmds=[], strategy=store_strat)
+        self.assertIn("×2(200金)", badge_s)
+        self.assertIn("×2(120金)", badge_s)
+
+        sp_wd, tr_wd = hud_badges.build_badges_for_mode(
+            "store",
+            st_wd,
+            strategy=store_strat,
+            store_item_catalog=lc.STORE_ITEM_CATALOG,
+            extract_weekday_shop_items_fn=lc.extract_weekday_shop_items,
+        )
+        cl_wd = [s for s in sp_wd if s.get("row_group") == "store_checklist"]
+        self.assertEqual(tr_wd, "商店｜待买 4 件")
+        self.assertTrue(all(s["left"] == "买×2" for s in cl_wd))
+
+        # 玩家买掉 1 本防守秘籍+（库存 2 -> 1，金币 800 -> 700），贴纸即时从「买×2」缩为「买」
+        st_wd["store_items"][0]["num"] = 1
+        st_wd["gold"] = 700
+        sp_wd_after, tr_wd_after = hud_badges.build_badges_for_mode(
+            "store",
+            st_wd,
+            strategy=store_strat,
+            store_item_catalog=lc.STORE_ITEM_CATALOG,
+            extract_weekday_shop_items_fn=lc.extract_weekday_shop_items,
+        )
+        cl_wd_after = {s["right"].split(" · ")[0]: s["left"] for s in sp_wd_after if s.get("row_group") == "store_checklist"}
+        self.assertEqual(tr_wd_after, "商店｜待买 3 件")
+        self.assertEqual(cl_wd_after.get("防守秘籍+"), "买")
+        self.assertEqual(cl_wd_after.get("体能秘籍"), "买×2")
+
+        # 2) 周末推荐买 2 件，玩家先买 1 件（库存 2 -> 1）后，_filter_available_rec_buys 自动把 count 缩减为 1 且不污染原清单
+        st_wk = lc.make_initial_state()
+        st_wk["round_type"] = 2
+        st_wk["exp_round"] = 20
+        st_wk["weekend_day"] = 2
+        st_wk["gold"] = 400
+        st_wk["store_items"] = [{"id": 1072, "num": 2, "price": 100}]
+        wk_adv = {
+            "day_tag": "第3周·周日(2/2)",
+            "recommended_shop_buys": [{"id": 1072, "count": 2, "cat": "stat", "reason": "周末投资"}],
+        }
+        sp_wk2, tr_wk2 = hud_badges.build_badges_for_mode("store", st_wk, last_wk_adv=wk_adv, store_item_catalog=lc.STORE_ITEM_CATALOG)
+        self.assertEqual(tr_wk2, "商店｜待买 2 件")
+        self.assertEqual([s["left"] for s in sp_wk2 if s.get("row_group") == "store_checklist"], ["买×2"])
+
+        st_wk["store_items"][0]["num"] = 1
+        sp_wk1, tr_wk1 = hud_badges.build_badges_for_mode("store", st_wk, last_wk_adv=wk_adv, store_item_catalog=lc.STORE_ITEM_CATALOG)
+        self.assertEqual(tr_wk1, "商店｜待买 1 件")
+        self.assertEqual([s["left"] for s in sp_wk1 if s.get("row_group") == "store_checklist"], ["买"])
+        self.assertEqual(wk_adv["recommended_shop_buys"][0]["count"], 2)
+
     def test_layout_badge_row_positions_center_and_overflow_guard(self) -> None:
         # 1) 1920x1080 标准屏：3 枚居中对称、间距严格等于 gap_px、零重叠
         rect_1080 = (0, 0, 1920, 1080)
@@ -1796,6 +1875,94 @@ class TestShopChecklistAndZeroNoiseHUD(unittest.TestCase):
         cleaned_em = ldh.FloatingHUD._strip_slot_emoji("🛍️ 投射秘籍+ ➔ 💼打工")
         self.assertEqual(cleaned_em, " 投射秘籍+ → 打工")
         self.assertEqual(hud_badges.truncate_badge_label("抽扭蛋【彩蛋】(120金)", 12), "抽扭蛋【彩蛋】")
+
+    def test_linux_cairo_pregame_card_hierarchy_and_reveal_guard(self) -> None:
+        """验证 Linux 原生 Cairo 选人配装卡片字号层级（主角名 > 蓝标、器材清晰）及主窗首帧防黑框守卫。"""
+        import linux_diegetic_hud as ldh
+
+        try:
+            import cairo
+            import gi
+            gi.require_version("Pango", "1.0")
+            gi.require_version("PangoCairo", "1.0")
+            from gi.repository import Pango, PangoCairo
+        except Exception:
+            self.skipTest("Cairo / PangoCairo 未就绪，跳过 Linux Cairo 渲染验收")
+
+        card = {
+            "char_id": 1013,
+            "char_name": "百目鬼",
+            "pos_code": "SF",
+            "pos_cn": "小前",
+            "rows": [
+                {
+                    "kind": "borrow",
+                    "primary": True,
+                    "badge_text": "借 40·优",
+                    "badge_tone": "orange",
+                    "left_name": "早濑",
+                    "left_score": 517,
+                    "right_name": "榎本",
+                    "right_score": 784,
+                    "right_is_borrow": True,
+                    "friend": "鸠鸠呀",
+                    "superpower": "超能力 1★+3★",
+                },
+                {
+                    "kind": "own",
+                    "primary": False,
+                    "badge_text": "自 30·优",
+                    "badge_tone": "soft_blue",
+                    "left_name": "远野",
+                    "left_score": 587,
+                    "right_name": "希雅",
+                    "right_score": 612,
+                    "right_is_borrow": False,
+                    "friend": "",
+                    "superpower": "超能力 2★+3★",
+                },
+            ],
+            "note_hint": "",
+            "equip_items": [
+                {"id": 11010, "name": "薪火之灯", "pref": "协", "icon_path": "", "active": True, "is_borrow": False},
+                {"id": 32003, "name": "起跳之星", "pref": "弹", "icon_path": "", "active": True, "is_borrow": False},
+                {"id": 31003, "name": "一砖入魂", "pref": "投", "icon_path": "", "active": True, "is_borrow": True},
+            ],
+            "formation_short": "3+1 极攻",
+            "formation_tone": "green",
+            "wish_short": "豪门 → 爽文 → 权谋",
+            "is_generic_equip": False,
+            "alerts": [{"tone": "amber", "text": "轮休：高级跳绳（金技不适配）"}],
+        }
+        lay = ldh.measure_pregame_card_cairo(
+            cairo, Pango, PangoCairo, card, gh=1372, focus_badge="◆ 投射", drag_status=""
+        )
+        self.assertGreater(lay["win_w"], 420)
+        self.assertGreater(lay["win_h"], 140)
+        # 核心视觉层级守卫：主角名字高必须严格大于克制蓝标「选人配装」，杜绝头重脚轻
+        self.assertGreater(lay["nh"], lay["th"])
+        self.assertEqual(len(lay["measured_rows"]), 2)
+        self.assertEqual(len(lay["measured_eqs"]), 3)
+
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, lay["win_w"], lay["win_h"])
+        cr = cairo.Context(surf)
+        ldh.draw_pregame_card_cairo(cr, cairo, None, PangoCairo, lay)
+        # 卡片中心像素不透明（奶白底板已绘制），四角保留透明抗锯齿外沿
+        surf.flush()
+        data = bytes(surf.get_data())
+        stride = surf.get_stride()
+        mid_off = (lay["win_h"] // 2) * stride + (lay["win_w"] // 2) * 4
+        self.assertGreater(data[mid_off + 3], 240)
+
+        # 验证主窗防黑框守卫：_on_note_selection_before_render 绝不提前 refresh_markup=True 亮出旧框
+        calls: list[tuple] = []
+        stub = ldh.FloatingHUD.__new__(ldh.FloatingHUD)
+        stub.hud_config = {"recommendations": {"note": True}}
+        stub._set_scene_hidden = lambda hidden, refresh_markup=True: calls.append((hidden, refresh_markup))
+        stub.hide_all_badges = lambda: None
+        stub._cancel_deferred_hide = lambda: None
+        self.assertTrue(stub._on_note_selection_before_render({}, "", ""))
+        self.assertEqual(calls, [(False, False)])
 
 
 if __name__ == "__main__":

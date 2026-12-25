@@ -1922,8 +1922,8 @@ def parse_real_stat_box_line(
 _SUPERPOWER_RANK_TO_EID = {7: 314, 6: 317, 5: 316, 4: 315}
 SNOW_EXP_NAME = "雪原的历练"
 SNOW_EXP_ENTRY_TYPE = 104
-# 待首份携带雪原笔记进局日志实锤真实 entry_id 后填入（未验真前保持空映射，绝不猜测假 ID）
-_SNOW_EXP_RANK_TO_EID: dict[int, int] = {}
+# 2026-12-24/25 实机日志已验真 5 阶金 entry_id=319、6 阶红 entry_id=320 (entry_type=104)；其余品阶待带入日志验真后补齐
+_SNOW_EXP_RANK_TO_EID: dict[int, int] = {5: 319, 6: 320}
 
 # 实机正面下槽剧本/超能力贴纸封闭词表（优先匹配『东部』-> 经理的超能力、『雪原』-> 雪原的历练，兼顾旧剧本）
 _SCENARIO_STICKER_MAP: dict[str, tuple[int, str, int]] = {

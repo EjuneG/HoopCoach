@@ -774,17 +774,12 @@ class TestDashboardCompatibility(unittest.TestCase):
                 n_sk_none["note_id"]: n_sk_none,
             },
         }
-        with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8", delete=False) as tf:
-            json.dump(synthetic_pool, tf, ensure_ascii=False)
-            tmp_pool_path = tf.name
-        try:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_pool_path = os.path.join(tmp_dir, "note_pool.json")
+            with open(tmp_pool_path, "w", encoding="utf-8") as tf:
+                json.dump(synthetic_pool, tf, ensure_ascii=False)
             with patch.object(ds, "NOTE_POOL_FILE", tmp_pool_path):
                 res_combat = self.engine.get_planner(1005, plan_mode="combat", equip_mode="pvp_22")
-        finally:
-            try:
-                os.remove(tmp_pool_path)
-            except OSError:
-                pass
         combos = res_combat["notes"]["borrow_combos"]
         self.assertTrue(combos)
         c0 = combos[0]

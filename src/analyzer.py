@@ -147,8 +147,8 @@ def compute_chapter_baseline_stats(
 
 
 MANAGER_SUPERPOWER_ENTRY_IDS = (314, 315, 316, 317)
-# `[雪原] 雪原的历练`（踏雪游龙）精确 entry_id 待首份实机携带雪原笔记日志验真后填入，严禁盲猜
-SNOW_RESIST_ENTRY_IDS: tuple[int, ...] = ()
+# `[雪原] 雪原的历练`（踏雪游龙）：2026-12-24/25 实机日志验真 5 阶金 entry_id=319、6 阶红 entry_id=320 (entry_type=104)；其余品阶待带入日志验真后补齐
+SNOW_RESIST_ENTRY_IDS: tuple[int, ...] = (319, 320)
 
 
 def _extract_braced_block(seg: str, brace_start: int, max_len: int = 300000) -> str:
@@ -208,15 +208,16 @@ def _extract_opening_notes(
                 sp_star = 0
                 cold_star = 0
                 for em in re.finditer(
-                    r"entry_id\s*=\s*(\d+)\b\s*,\s*entry_star_id\s*=\s*(\d+)",
+                    r"entry_id\s*=\s*(\d+)\b\s*,\s*entry_star_id\s*=\s*(\d+)(?:\s*,\s*entry_type\s*=\s*(\d+))?",
                     nblk,
                     re.S,
                 ):
                     eid = int(em.group(1))
                     star = int(em.group(2))
+                    etype = int(em.group(3)) if em.group(3) else 0
                     if eid in MANAGER_SUPERPOWER_ENTRY_IDS:
                         sp_star += star
-                    if snow_ids and eid in snow_ids:
+                    if (snow_ids and eid in snow_ids) or etype == 104:
                         cold_star += star
                 sp_stars.append(sp_star)
                 cold_stars.append(cold_star)
@@ -350,13 +351,14 @@ def _extract_note_cold_resist_stats(seg: str) -> dict:
         if not enl_blk:
             continue
         for em in re.finditer(
-            r"entry_id\s*=\s*(\d+)\b\s*,\s*entry_star_id\s*=\s*(\d+)",
+            r"entry_id\s*=\s*(\d+)\b\s*,\s*entry_star_id\s*=\s*(\d+)(?:\s*,\s*entry_type\s*=\s*(\d+))?",
             enl_blk,
             re.S,
         ):
             eid = int(em.group(1))
             star = int(em.group(2))
-            if snow_ids and eid in snow_ids:
+            etype = int(em.group(3)) if em.group(3) else 0
+            if (snow_ids and eid in snow_ids) or etype == 104:
                 cold_carry_count += 1
                 cold_carry_stars += star
             elif 318 <= eid <= 499:

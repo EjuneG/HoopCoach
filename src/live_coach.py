@@ -191,6 +191,8 @@ from ev_engine import (  # noqa: E402
     eval_single_card_trammel_gain_ev,
     eval_weekday_stamina_potion_advice,
     eval_weekday_store_refresh_potion_buy,
+    eval_weekday_zero_fail_advice,
+    resolve_weekday_rescue_advice,
     evaluate_story_event,
     evaluate_waka_divination_refresh,
     evaluate_weekend_and_shop,

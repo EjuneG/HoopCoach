@@ -2421,7 +2421,7 @@
     "name": "薪火之灯-50熟练度",
     "branches": {
       "2": {
-        "count": 6,
+        "count": 7,
         "effect_id": 6110004,
         "ps": 40,
         "coins": 0,
@@ -2429,7 +2429,7 @@
         "max_props": {}
       },
       "3": {
-        "count": 3,
+        "count": 4,
         "effect_id": 6110006,
         "ps": 0,
         "coins": 40,
@@ -2451,7 +2451,7 @@
         "random_max_prop": 100
       },
       "2": {
-        "count": 5,
+        "count": 7,
         "effect_id": 6110010,
         "ps": 68,
         "coins": 0,
@@ -2472,7 +2472,7 @@
     "name": "薪火之灯-100熟练度",
     "branches": {
       "2": {
-        "count": 8,
+        "count": 9,
         "effect_id": 6110016,
         "ps": 70,
         "coins": 0,
@@ -2480,7 +2480,7 @@
         "max_props": {}
       },
       "3": {
-        "count": 2,
+        "count": 3,
         "effect_id": 6110018,
         "ps": 0,
         "coins": 50,
@@ -2544,6 +2544,32 @@
           "102": 15,
           "103": 15
         },
+        "max_props": {}
+      }
+    }
+  },
+  "100249": {
+    "name": "特大号御寒法",
+    "branches": {
+      "2": {
+        "count": 1,
+        "effect_id": 7000,
+        "ps": 10,
+        "coins": 0,
+        "props": {},
+        "max_props": {}
+      }
+    }
+  },
+  "100179": {
+    "name": "合拍的鼓点声",
+    "branches": {
+      "1": {
+        "count": 1,
+        "effect_id": 7000,
+        "ps": 10,
+        "coins": 0,
+        "props": {},
         "max_props": {}
       }
     }

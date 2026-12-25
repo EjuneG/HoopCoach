@@ -3028,6 +3028,59 @@ class TestFridayAndZeroFailShieldVpsFixes(unittest.TestCase):
         self.assertEqual(wk_sat["recommended_shop_buys"], [])
         self.assertEqual(wk_sat["hud_shop_tip"], "")
 
+    def test_camp_r10_branch1_random_two_props_zero_ps_cost(self) -> None:
+        """2026-12-25 16:56 实机日志 (81001 澪奈集训事件 b1) 回归：
+        R10 集训事件选1严格 0 耗体、随机 2 项属性各 +10 (共 +20)，绝不得沿用旧脏样本 ps=-20 / est_stat_ev=32。"""
+        import hud_badges
+
+        st_r10 = _make_state(exp_round=10, round_no=7, ps=112, gold=200)
+        st_r10["main_char_id"] = 1001
+        st_r10["props"] = {101: 559, 102: 701, 103: 603, 104: 592, 105: 426, 106: 531}
+        st_r10["prop_max"] = {101: 2094, 102: 2376, 103: 1963, 104: 2120, 105: 2085, 106: 1981}
+
+        rem_tr = lc.get_remaining_trains(st_r10)
+        exp_b1_ev = round(
+            sum(
+                lc.calc_stat_gain_ev(
+                    k, 10, st_r10["props"], st_r10["prop_max"],
+                    strategy=self.strategy, round_num=7, apply_1200_discount=True, rem_trains=rem_tr,
+                )[0]
+                for k in range(101, 107)
+            ) / 6.0 * 2.0,
+            1,
+        )
+
+        for ev_id, ev_name in (("81001", "澪奈集训事件"), ("5200186", "希雅集训事件")):
+            adv = lc.evaluate_story_event(ev_id, ev_name, st_r10, self.strategy, {})
+            opts = {o["b_idx"]: o for o in adv["scored_options"]}
+            self.assertAlmostEqual(opts["1"]["ev"], exp_b1_ev, places=1)
+            self.assertNotIn("精力-20", opts["1"]["effects"])
+            self.assertNotIn("比赛/属性", opts["1"]["effects"])
+            self.assertIn("随机2项各+10(共+20)", opts["1"]["effects"])
+            self.assertEqual(
+                hud_badges._format_story_badge_effect(opts["1"]["effects"]),
+                "随机2项各+10(共+20)",
+            )
+            self.assertIn("精力+30", opts["2"]["effects"])
+            self.assertIn("金币+30", opts["3"]["effects"])
+            self.assertAlmostEqual(opts["3"]["ev"], 11.4, places=1)
+
+        # 低体场景选1亦绝不扣体（EV 与高体严格相等），不因 ps=40 被扣成负分
+        st_low_ps = lc.clone_state_snapshot(st_r10)
+        st_low_ps["ps"] = 40
+        adv_low = lc.evaluate_story_event("81001", "澪奈集训事件", st_low_ps, self.strategy, {})
+        opts_low = {o["b_idx"]: o for o in adv_low["scored_options"]}
+        self.assertAlmostEqual(opts_low["1"]["ev"], exp_b1_ev, places=1)
+        self.assertEqual(adv_low["scored_options"][0]["b_idx"], "2")
+
+        # 过 1200 折半场景：随机 2 项各 +10 折半后精确均实 +10
+        st_1200 = lc.clone_state_snapshot(st_r10)
+        st_1200["props"] = {k: 1300 for k in range(101, 107)}
+        adv_1200 = lc.evaluate_story_event("81001", "澪奈集训事件", st_1200, self.strategy, {})
+        opts_1200 = {o["b_idx"]: o for o in adv_1200["scored_options"]}
+        self.assertAlmostEqual(opts_1200["1"]["ev"], 20.0, places=1)
+        self.assertIn("随机2项各+10(均实+10)", opts_1200["1"]["effects"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -328,6 +328,70 @@ class TestEngineeringGuards(unittest.TestCase):
 
         self.assertEqual(violations, {}, f"公开源码中存在私有/冻结模块导入残留: {violations}")
 
+    def test_public_tests_guard_private_imports_and_win_tempfiles(self):
+        """公开单测防 CI 红灯守卫：私有模块导入必须包在 try/except ImportError 内，且禁用 NamedTemporaryFile 避免 Windows 句柄锁。"""
+        forbidden_mods = {
+            os.path.splitext(os.path.basename(p))[0]
+            for p in self.manifest["private_forbidden_paths"]
+            if p.startswith("src/") and p.endswith(".py")
+        }
+        unguarded_priv: list[str] = []
+        named_temp_hits: list[str] = []
+
+        def _is_import_error_handler(handler: ast.ExceptHandler) -> bool:
+            t = handler.type
+            if t is None:
+                return True
+            if isinstance(t, ast.Name):
+                return t.id in ("ImportError", "ModuleNotFoundError", "Exception")
+            if isinstance(t, ast.Tuple):
+                return any(
+                    isinstance(elt, ast.Name) and elt.id in ("ImportError", "ModuleNotFoundError", "Exception")
+                    for elt in t.elts
+                )
+            return False
+
+        def _walk_check(rel: str, node: ast.AST, in_import_try: bool) -> None:
+            if isinstance(node, ast.Try):
+                protects = any(_is_import_error_handler(h) for h in node.handlers)
+                for stmt in node.body:
+                    _walk_check(rel, stmt, in_import_try or protects)
+                for h in node.handlers:
+                    _walk_check(rel, h, in_import_try)
+                for stmt in node.orelse + node.finalbody:
+                    _walk_check(rel, stmt, in_import_try)
+                return
+            if isinstance(node, ast.Import) and not in_import_try:
+                for alias in node.names:
+                    m0 = alias.name.split(".")[0]
+                    if m0 in forbidden_mods:
+                        unguarded_priv.append(f"{rel}:{node.lineno} import {alias.name}")
+            elif isinstance(node, ast.ImportFrom) and not in_import_try and node.level == 0 and node.module:
+                parts = node.module.split(".")
+                target = parts[1] if (parts[0] == "src" and len(parts) >= 2) else parts[0]
+                if target in forbidden_mods:
+                    unguarded_priv.append(f"{rel}:{node.lineno} from {node.module}")
+            elif isinstance(node, ast.Call):
+                fn = node.func
+                is_ntf = (isinstance(fn, ast.Attribute) and fn.attr == "NamedTemporaryFile") or (
+                    isinstance(fn, ast.Name) and fn.id == "NamedTemporaryFile"
+                )
+                if is_ntf:
+                    named_temp_hits.append(f"{rel}:{node.lineno}")
+            for child in ast.iter_child_nodes(node):
+                _walk_check(rel, child, in_import_try)
+
+        for rel in self.manifest["public_tests"]:
+            abs_p = os.path.join(ROOT_DIR, rel)
+            if not os.path.isfile(abs_p):
+                continue
+            with open(abs_p, "r", encoding="utf-8") as f:
+                tree = ast.parse(f.read(), filename=abs_p)
+            _walk_check(rel, tree, False)
+
+        self.assertEqual(unguarded_priv, [], f"公开单测存在未加 try/except ImportError 保护的私有模块导入: {unguarded_priv}")
+        self.assertEqual(named_temp_hits, [], f"公开单测禁用 NamedTemporaryFile（Windows CI 会因句柄锁报 PermissionError），请改用 TemporaryDirectory: {named_temp_hits}")
+
     @staticmethod
     def _collect_public_src_deps(rel: str, tree: ast.Module, public_mods: set[str]) -> list[tuple[str, int]]:
         """

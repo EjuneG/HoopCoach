@@ -696,8 +696,8 @@ class TestBlizzardArchiveReplayer(unittest.TestCase):
         self.assertEqual(ranks, [22, 20])
         self.assertEqual(sp_stars, [3, 0])
 
-        # 2) 默认 SNOW_RESIST_ENTRY_IDS=() 时：325 & 330 均由 318..499 自动捕获器客观落盘
-        self.assertEqual(az.SNOW_RESIST_ENTRY_IDS, ())
+        # 2) 默认 SNOW_RESIST_ENTRY_IDS=(319, 320)（已验真 5 阶金/6 阶红）时：未收录的 325 & 330 仍由 318..499 自动捕获器客观落盘
+        self.assertEqual(az.SNOW_RESIST_ENTRY_IDS, (319, 320))
         cr_default = az._extract_note_cold_resist_stats(note_seg)
         self.assertEqual(cr_default["carry_stars"], 0)
         self.assertEqual(cr_default["trigger_stars"], 0)
@@ -710,6 +710,35 @@ class TestBlizzardArchiveReplayer(unittest.TestCase):
         self.assertEqual(cr_default["extra_events"][0]["exp_round"], 18)
         self.assertEqual(cr_default["extra_events"][0]["items"][0]["entry_id"], 325)
         self.assertIsNone(cr_default["extra_events"][0]["items"][0]["effect_value"])
+
+        # 2b) 实机验真的 319(5阶金) / 320(6阶红) 与 entry_type=104 双轨直接归入 cold_resist
+        verified_seg = (
+            "[EDU_MODEL] 更新育成数据 {\n"
+            "  experience_round = 1,\n"
+            "  edu_note_list = {\n"
+            "    { note_data = { note_score = 4300, note_rank = 23, entry = {\n"
+            "      [1] = { entry_id = 320, entry_star_id = 3, entry_type = 104 }\n"
+            "    } } },\n"
+            "    { note_data = { note_score = 3800, note_rank = 19, entry = {\n"
+            "      [1] = { entry_id = 319, entry_star_id = 2 }\n"
+            "    } } }\n"
+            "  }\n"
+            "}\n"
+            "[EDU_MODEL] 更新育成数据 { experience_round = 18 }\n"
+            "[EDU_MODEL]_SwitchState 进入状态:    15    {\n"
+            "  note_effect_result_list = { { note_effect_list = {\n"
+            "    [1] = { effect_type = 7, effect_value = 3, entry_id = 320, star_id = 3 }\n"
+            "  } } }\n"
+            "}\n"
+        )
+        _, _, _, v_cold = az._extract_opening_notes(verified_seg, include_cold_resist=True)
+        self.assertEqual(v_cold, [3, 2])
+        cr_verified = az._extract_note_cold_resist_stats(verified_seg)
+        self.assertEqual(cr_verified["carry_count"], 2)
+        self.assertEqual(cr_verified["carry_stars"], 5)
+        self.assertEqual(cr_verified["trigger_count"], 1)
+        self.assertEqual(cr_verified["trigger_stars"], 3)
+        self.assertEqual(cr_verified["extra_carry_stars"], 0)
 
         # 原有经理的超能力零回归
         sp_stats = az._extract_note_superpower_stats(note_seg)

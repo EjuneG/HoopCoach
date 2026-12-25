@@ -454,10 +454,20 @@ class TestFeedbackV2DesktopDialogTk(unittest.TestCase):
         self.root.withdraw()
 
     def tearDown(self) -> None:
-        try:
-            self.root.destroy()
-        except Exception:
-            pass
+        import gc
+
+        root = getattr(self, "root", None)
+        self.root = None
+        if root is not None:
+            try:
+                root.update_idletasks()
+            except Exception:
+                pass
+            try:
+                root.destroy()
+            except Exception:
+                pass
+        gc.collect()
 
     def test_layout_guard_preserved(self) -> None:
         """通过真实 Tk 布局契约确保底部操作栏在主容器先占位锚定、且在矮窗口下仍位于正文下方不被挤出。"""

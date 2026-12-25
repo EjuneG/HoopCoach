@@ -701,7 +701,11 @@ def _parse_entries(entries_raw: str, entries_catalog: dict, chars: Optional[dict
             cap_stars[pid] = cap_stars.get(pid, 0) + star
         else:
             ecat = entries_catalog.get(eid, {})
-            ename = ecat.get("name", f"词条#{eid}").replace("${role_name}", "").replace("${skill_name}", "技能")
+            if eid in SNOW_EXP_ENTRY_IDS or etype == 104:
+                ename = str(ecat.get("name") or SNOW_EXP_NAME)
+            else:
+                ename = ecat.get("name", f"词条#{eid}")
+            ename = ename.replace("${role_name}", "").replace("${skill_name}", "技能")
             special_entries.append({"entry_id": eid, "name": ename, "star": star, "type": etype})
 
     harmony_targets, clean_entries, max_h_star, max_h_bonus = summarize_harmony_map(harmony_entries)
@@ -737,9 +741,12 @@ def format_harmony_targets(note: dict, chars: dict, active_core_id: Optional[int
 
 SUPERPOWER_ENTRY_IDS = (314, 315, 316, 317)
 # 雪原新剧本同类顶级词条『雪原的历练』（实机气泡实锤：触发时大幅提高属性，有一定概率获得或升级技能踏雪游龙）
-# 真实 entry_id 待首份带雪原笔记进局日志验真后填入，严禁盲猜假 ID；未填前通过名称锚定与 type=104 双轨识别
+# 2026-12-24/25 实机日志验真：5 阶金 entry_id=319、6 阶红 entry_id=320 (entry_type=104)；
+# 其余 4/7 阶严禁盲猜 ID，未实锤前统一由 entry_type=104 与名称锚定双轨兜底识别
 SNOW_EXP_NAME = "雪原的历练"
-SNOW_EXP_ENTRY_IDS: tuple[int, ...] = ()
+SNOW_EXP_ENTRY_IDS: tuple[int, ...] = (319, 320)
+# 仅 6 阶红及以上雪原笔记才带技能词条并享有「雪原绝对优先」待遇；5 阶金及以下无技能，不压老彩超能力
+SNOW_EXP_MIN_PRIORITY_RANK = 6
 # 实机配表（inheritance_rules.json）单次触发全六维总计原始均值（per_stat_avg × 6）：
 # 314 彩(7阶): 1★=228, 2★=255, 3★=285 | 317 红(6阶): 156/180/204 | 316 金(5阶): 114/126/138 | 315 紫(4阶): 78/90/102
 SUPERPOWER_RAW_MEAN_6D = {
@@ -765,8 +772,27 @@ def _is_snow_exp_entry(item: dict) -> bool:
     eid = int(item.get("entry_id") or 0)
     if eid and eid in SNOW_EXP_ENTRY_IDS:
         return True
+    if int(item.get("type") or 0) == 104:
+        return True
     nm = str(item.get("name") or "").strip()
     return nm == SNOW_EXP_NAME
+
+
+def _is_priority_snow_note(
+    note: dict,
+    sp_kind: Optional[str] = None,
+    *,
+    core_id: Optional[int] = None,
+) -> bool:
+    """判定单本笔记是否享有「雪原绝对优先」档位：须为雪原词条 + 红阶及以上(rank>=6，金及以下无技能) + 非目标角色本人同名卡。"""
+    if not isinstance(note, dict):
+        return False
+    if int(note.get("rank") or 0) < SNOW_EXP_MIN_PRIORITY_RANK:
+        return False
+    if core_id is not None and int(note.get("actor_id") or 0) == int(core_id):
+        return False
+    kind = sp_kind if sp_kind is not None else str(get_note_superpower_info(note).get("kind") or "")
+    return kind == "snow_exp"
 
 
 def get_note_superpower_info(note: dict) -> dict:
@@ -1740,6 +1766,16 @@ def sync_note_and_actor_pool(
         override_archived, manual_borrows = _load_note_overrides()
         archived_ids = set(str(x) for x in cached.get("archived_ids", [])) | override_archived
         scanned_logs = {} if force_rescan else dict(cached.get("scanned_logs") or {})
+        legacy_601_checked_logs: dict[str, dict] = (
+            {}
+            if force_rescan
+            else (
+                dict(cached.get("legacy_601_checked_logs") or {})
+                if isinstance(cached.get("legacy_601_checked_logs"), dict)
+                else {}
+            )
+        )
+        had_legacy_checked_key = "legacy_601_checked_logs" in cached
         owned_set = set() if force_rescan else set(int(x) for x in cached.get("owned_actors", []) if int(x) in chars)
         bucket_sweeps = dict(cached.get("bucket_sweeps") or {}) if isinstance(cached.get("bucket_sweeps"), dict) else {}
         own_sweep_ts = max(
@@ -1887,8 +1923,9 @@ def sync_note_and_actor_pool(
                         pass
 
         # 2. 扫描 Logs/*.txt 提取完整笔记结构、玩家选人记录与库存变动脏标（空日志不占配额）
+        # S2 新版日志部分 note_data 块会在 entry 前多出标量字段（如 chapter_cfg_id = 6,），须兼容跳过且绝不跨过嵌套 { }
         note_block_re = re.compile(
-            r"note_data\s*=\s*\{\s*entry\s*=\s*\{(.*?)\},\s*entry_num\s*=\s*(\d+),\s*initactor_id\s*=\s*(\d+),\s*is_locked\s*=\s*(true|false),\s*mark_type\s*=\s*(\d+),\s*note_id\s*=\s*(\d+),\s*note_rank\s*=\s*(\d+),\s*note_score\s*=\s*(\d+)",
+            r"note_data\s*=\s*\{\s*(?:[a-zA-Z_][a-zA-Z0-9_]*\s*=\s*[^{},]+\s*,\s*)*entry\s*=\s*\{(.*?)\},\s*entry_num\s*=\s*(\d+),\s*initactor_id\s*=\s*(\d+),\s*is_locked\s*=\s*(true|false),\s*mark_type\s*=\s*(\d+),\s*note_id\s*=\s*(\d+),\s*note_rank\s*=\s*(\d+),\s*note_score\s*=\s*(\d+)",
             re.S,
         )
         note_dirty_markers = (
@@ -1907,8 +1944,15 @@ def sync_note_and_actor_pool(
             lp_path: str,
             *,
             skill_group_only: bool = False,
-        ) -> tuple[bool, str]:
-            """逐行流式提取笔记同步所需切片（严禁整文件 f.read()，避免超大日志触发 MemoryError）。"""
+            fast_delta_prev_size: int = 0,
+            cur_file_size: int = 0,
+        ) -> tuple[bool, str, Optional[str]]:
+            """
+            逐行流式提取笔记同步所需切片（严禁整文件 f.read()，避免超大日志触发 MemoryError）。
+            返回 (has_rel, extracted_text, fast_delta_only_text)：
+            - 当 fast_delta_prev_size > 0 且末尾追加 <=2MB 的增量段不含 note_data / borrow_note_info / 脏标时，
+              在同一文件句柄上直接返回 (False, "", delta_txt)，彻底跳过数十 MB 前缀扫描且严格保持单次 open。
+            """
             has_rel = False
             out_chunks: list[str] = []
             last_ts_ln = ""
@@ -1924,10 +1968,28 @@ def sync_note_and_actor_pool(
                 d = s.count("{", bp) - s.count("}", bp)
                 return d if d > 0 else 0
 
-            with open(lp_path, "r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    if not line:
+            with open(lp_path, "rb") as fb:
+                if (
+                    not skill_group_only
+                    and fast_delta_prev_size > 0
+                    and cur_file_size > fast_delta_prev_size
+                    and (cur_file_size - fast_delta_prev_size) <= 2 * 1024 * 1024
+                ):
+                    fb.seek(max(0, fast_delta_prev_size - 4096))
+                    delta_txt = fb.read().decode("utf-8", errors="ignore")
+                    has_delta_note_change = (
+                        "note_data" in delta_txt
+                        or "borrow_note_info" in delta_txt
+                        or any(mk in delta_txt for mk, _ in note_dirty_markers)
+                    )
+                    if not has_delta_note_change:
+                        return False, "", delta_txt
+                    fb.seek(0)
+
+                for raw_line in fb:
+                    if not raw_line:
                         continue
+                    line = raw_line.decode("utf-8", errors="ignore")
                     is_ts_hdr = False
                     if line[0] == "[" or line[0] == "\ufeff":
                         tm_h = _note_ts_hdr_re.match(line)
@@ -2016,7 +2078,7 @@ def sync_note_and_actor_pool(
                                 blk_chars = len(line)
                         continue
 
-            return has_rel, "".join(out_chunks)
+            return has_rel, "".join(out_chunks), None
 
         if has_valid_logs:
             all_logs_desc = sorted(
@@ -2034,12 +2096,32 @@ def sync_note_and_actor_pool(
                     log_sig = {"mtime": round(st.st_mtime, 6), "size": int(st.st_size)}
                 except OSError:
                     continue
-                if not force_rescan and scanned_logs.get(log_name) == log_sig:
+                prev_sig = None if force_rescan else scanned_logs.get(log_name)
+                if prev_sig == log_sig:
                     continue
-                # 单次打开逐行流式过滤：空日常日志记入 scanned_logs 不占 max_new_logs 配额，且彻底零整文件内存峰值
+                prev_size = int(prev_sig.get("size") or 0) if (not force_rescan and isinstance(prev_sig, dict)) else 0
+                # 单次打开逐行流式过滤：活跃大日志小幅追加且无笔记变动时在同句柄快检跳过，空日常日志不占 max_new_logs 配额
                 try:
-                    has_relevant, t = _stream_extract_note_sync_text(lp, skill_group_only=False)
+                    has_relevant, t, fast_delta_txt = _stream_extract_note_sync_text(
+                        lp,
+                        skill_group_only=False,
+                        fast_delta_prev_size=prev_size,
+                        cur_file_size=int(st.st_size),
+                    )
                 except Exception:
+                    continue
+                if fast_delta_txt is not None:
+                    if "cs_edu_initactor_record" in fast_delta_txt:
+                        for _m_init in re.finditer(
+                            r"education\.cs_edu_initactor_record\s*\{initactor_cfg_id\s*=\s*(\d+)\}",
+                            fast_delta_txt,
+                        ):
+                            _cid = int(_m_init.group(1))
+                            if _cid in chars:
+                                owned_set.add(_cid)
+                    scanned_logs[log_name] = log_sig
+                    if log_name in legacy_601_checked_logs:
+                        legacy_601_checked_logs[log_name] = log_sig
                     continue
                 if not has_relevant:
                     scanned_logs[log_name] = log_sig
@@ -2279,10 +2361,19 @@ def sync_note_and_actor_pool(
                 for lp in cand_log_paths:
                     if not remaining_legacy:
                         break
+                    bf_log_name = os.path.basename(lp)
                     try:
-                        _, t_bf = _stream_extract_note_sync_text(lp, skill_group_only=True)
+                        bf_st = os.stat(lp)
+                        bf_sig = {"mtime": round(bf_st.st_mtime, 6), "size": int(bf_st.st_size)}
+                    except OSError:
+                        continue
+                    if not force_rescan and legacy_601_checked_logs.get(bf_log_name) == bf_sig:
+                        continue
+                    try:
+                        _, t_bf, _ = _stream_extract_note_sync_text(lp, skill_group_only=True)
                     except Exception:
                         continue
+                    legacy_601_checked_logs[bf_log_name] = bf_sig
                     if "skill_group" not in t_bf:
                         continue
                     for m_bf in note_block_re.finditer(t_bf):
@@ -2295,6 +2386,14 @@ def sync_note_and_actor_pool(
                             nb_ref["special_entries"] = parsed_bf["special_entries"]
                             nb_ref["skill_entries"] = parsed_bf["skill_entries"]
                             remaining_legacy.discard(nid_bf)
+                # 仅保留最近 80 条回填检查签名，避免字典随月份无限增长
+                if len(legacy_601_checked_logs) > 80:
+                    _keep_bf = sorted(
+                        legacy_601_checked_logs.items(),
+                        key=lambda kv: float((kv[1] or {}).get("mtime") or 0.0),
+                        reverse=True,
+                    )[:80]
+                    legacy_601_checked_logs = dict(_keep_bf)
 
         # 同一好友若有更新的助战笔记（严格按真实观测时间谁新听谁，彻底杜绝旧日志反杀新视觉），自动淘汰该好友的旧助战记录
         by_friend = {}
@@ -2337,6 +2436,8 @@ def sync_note_and_actor_pool(
             "soft_archived_own": soft_archived_own,
             "soft_archived_borrowed": soft_archived_borrowed,
         }
+        if legacy_601_checked_logs or had_legacy_checked_key:
+            result["legacy_601_checked_logs"] = legacy_601_checked_logs
         result["freshness"] = compute_note_freshness(result)
         should_write = bool(force_rescan or not has_existing_cache or prev_serialized is None)
         if not should_write:
@@ -4481,10 +4582,12 @@ def evaluate_compatibility(
         compat_sp_mult = (avg_trig / 7.5) * (learn_times / 5.0)
     sp_ev_per_round = (sp1["ev_per_round"] + sp2["ev_per_round"]) * compat_sp_mult
     sp_score_bonus = sp_ev_per_round * SUPERPOWER_EVAL_WEIGHT
-    snow_exp_count = int(sp1.get("kind") == "snow_exp") + int(sp2.get("kind") == "snow_exp")
+    prio_snow1 = _is_priority_snow_note(note1, sp1.get("kind", ""), core_id=core_id)
+    prio_snow2 = _is_priority_snow_note(note2, sp2.get("kind", ""), core_id=core_id)
+    snow_exp_count = int(prio_snow1) + int(prio_snow2)
     snow_raw_bonus = (
-        (SNOW_COMBAT_STAR_BONUS.get(int(sp1.get("star") or 0), 0.0) if sp1.get("kind") == "snow_exp" else 0.0)
-        + (SNOW_COMBAT_STAR_BONUS.get(int(sp2.get("star") or 0), 0.0) if sp2.get("kind") == "snow_exp" else 0.0)
+        (SNOW_COMBAT_STAR_BONUS.get(int(sp1.get("star") or 0), 0.0) if prio_snow1 else 0.0)
+        + (SNOW_COMBAT_STAR_BONUS.get(int(sp2.get("star") or 0), 0.0) if prio_snow2 else 0.0)
     )
 
     base_eval_score = (
@@ -4929,10 +5032,10 @@ def recommend_notes_for_character(
     get_pos_apt = shared_cache["get_pos_apt"]
     get_apt_outcome = shared_cache["get_apt_outcome"]
 
-    # 任意品阶（含 4 阶紫）的『雪原的历练』笔记均豁免 min_kept_rank 过滤，确保开荒期不漏排
+    # 6 阶红及以上『雪原的历练』笔记豁免 min_kept_rank（例如玩家调高至 7 阶彩过滤时仍保留红雪原）；5 阶金及以下无技能不豁免
     own_list = [
         n for n in pool.get("own_notes", {}).values()
-        if int(n.get("rank", 0)) >= min_rank or get_note_base(n)[3] == "snow_exp"
+        if int(n.get("rank", 0)) >= min_rank or _is_priority_snow_note(n, get_note_base(n)[3])
     ]
     if len(own_list) < 2:
         own_list = list(pool.get("own_notes", {}).values())
@@ -5019,7 +5122,7 @@ def recommend_notes_for_character(
             sp_ev = info[8]
             sp_kind = info[9]
             sp_star = info[10]
-            is_snow = 1 if sp_kind == "snow_exp" else 0
+            is_snow = 1 if _is_priority_snow_note(n, sp_kind, core_id=core_id) else 0
             q_val = sc * 0.175 + m_cap * 0.12 + t_cap * 0.05 + m_stat * 0.10 + sp_ev * SUPERPOWER_EVAL_WEIGHT
             if norm_mode == "combat":
                 if is_snow:
@@ -5030,7 +5133,7 @@ def recommend_notes_for_character(
                     else:
                         q_val += float(calc_note_combat_attr_bonus(n, combat_attr_prof)["eval_bonus"])
                         q_val += float(evaluate_note_skill_synergy(n, core_id, combat_attr_prof)["eval_bonus"])
-            # 将 is_snow 纳入分桶键，保证同角色红/金/紫雪原笔记拥有独立保留名额，不被老彩超能力挤出候选池
+            # 将 is_snow 纳入分桶键，保证同角色红/彩雪原笔记拥有独立保留名额，不被老彩超能力挤出候选池
             if use_pos_bucket:
                 bkey = (aid, h_bonus, info[13], is_snow)
             else:
@@ -5069,7 +5172,10 @@ def recommend_notes_for_character(
             exp_trig, tier_bonus, sp_mult, _ = get_compat_metrics(total_compat)
             avg_sc = (p1[4] + p2[4]) / 2.0
             sp_score_bonus = (p1[8] + p2[8]) * sp_mult * SUPERPOWER_EVAL_WEIGHT
-            snow_cnt = int(p1[9] == "snow_exp") + int(p2[9] == "snow_exp")
+            snow_cnt = (
+                int(_is_priority_snow_note(p1[0], p1[9], core_id=core_id))
+                + int(_is_priority_snow_note(p2[0], p2[9], core_id=core_id))
+            )
             base_ev = (
                 exp_trig * 8.0
                 + tier_bonus
@@ -5103,10 +5209,12 @@ def recommend_notes_for_character(
             exp_trig, tier_bonus, sp_mult, pos_mult = get_compat_metrics(total_compat)
             avg_sc = (p1[4] + p2[4]) / 2.0
             sp_score_bonus = (p1[8] + p2[8]) * sp_mult * SUPERPOWER_EVAL_WEIGHT
-            snow_cnt = int(p1[9] == "snow_exp") + int(p2[9] == "snow_exp")
+            prio_s1 = _is_priority_snow_note(p1[0], p1[9], core_id=core_id)
+            prio_s2 = _is_priority_snow_note(p2[0], p2[9], core_id=core_id)
+            snow_cnt = int(prio_s1) + int(prio_s2)
             snow_raw_b = (
-                (SNOW_COMBAT_STAR_BONUS.get(p1[10], 0.0) if p1[9] == "snow_exp" else 0.0)
-                + (SNOW_COMBAT_STAR_BONUS.get(p2[10], 0.0) if p2[9] == "snow_exp" else 0.0)
+                (SNOW_COMBAT_STAR_BONUS.get(p1[10], 0.0) if prio_s1 else 0.0)
+                + (SNOW_COMBAT_STAR_BONUS.get(p2[10], 0.0) if prio_s2 else 0.0)
             )
             snow_combat_b = round(snow_raw_b * sp_mult, 1)
             base_ev = (
@@ -5243,12 +5351,12 @@ def recommend_notes_for_character(
     ]
     borrow_top = _select_combos(borrow_pairs, top_k=5)
 
-    # 3. 助战淘金指南：固定手头最契合的 1 本自备笔记（优先雪原笔记），推荐去好友/社团列表里搜哪几位高相性球员
+    # 3. 助战淘金指南：固定手头最契合的 1 本自备笔记（优先红/彩非同名雪原笔记），推荐去好友/社团列表里搜哪几位高相性球员
     best_single_own = None
     best_single_val = (-1, -1.0)
     for n1 in own_list:
         info1 = _get_core_note_info(n1)
-        is_snow1 = 1 if info1[9] == "snow_exp" else 0
+        is_snow1 = 1 if _is_priority_snow_note(n1, info1[9], core_id=core_id) else 0
         v = (is_snow1, (info1[2] + info1[3]) * 15 + info1[4] * 0.2)
         if v > best_single_val:
             best_single_val = v

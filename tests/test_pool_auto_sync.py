@@ -1046,6 +1046,101 @@ console.log("NODE_SYNC_TIP_OK");
                 self.assertNotIn("v_ocr_old", borrowed_mix)
                 self.assertIn("v_borrow_TestFriendX_1012_530", borrowed_mix)
 
+    def test_legacy_601_backfill_persists_checked_logs_no_repeat_rescan(self):
+        """存在无法在现有日志回填的旧版 #601 笔记时，后续同步不得重复扫描已检查过的历史日志。"""
+        import builtins
+        import note_advisor as na
+
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir = os.path.join(tmp, "Documents")
+            log_dir = os.path.join(docs_dir, "Logs")
+            os.makedirs(log_dir, exist_ok=True)
+            cache_file = os.path.join(tmp, "note_pool.json")
+            vcache_file = os.path.join(tmp, "note_visual_cache.json")
+            ov_file = os.path.join(tmp, "note_overrides.json")
+
+            for i in range(3):
+                with open(os.path.join(log_dir, f"hist_{i}.txt"), "w", encoding="utf-8") as f:
+                    f.write("[12-24 10:00:00] normal log line without skill_group\n" * 50)
+
+            seed_pool = {
+                "owned_actors": [1013],
+                "own_notes": {
+                    "999001": {
+                        "note_id": 999001,
+                        "actor_id": 1013,
+                        "actor_name": "百目鬼",
+                        "rank": 7,
+                        "score": 587,
+                        "last_seen": "11_27___01_00_00___log.txt",
+                        "precision_layer": "log_gt",
+                        "special_entries": [{"entry_id": 601, "name": "技能", "star": 3, "type": 6}],
+                    }
+                },
+                "borrowed_notes": {},
+                "min_kept_rank": 5,
+                "archived_ids": [],
+                "scanned_logs": {},
+                "dirty_events": [],
+            }
+            with open(cache_file, "w", encoding="utf-8") as f:
+                json.dump(seed_pool, f, ensure_ascii=False)
+
+            with (
+                patch.object(na, "NOTE_POOL_CACHE_FILE", cache_file),
+                patch.object(na, "NOTE_VISUAL_CACHE_FILE", vcache_file),
+                patch.object(na, "NOTE_OVERRIDES_FILE", ov_file),
+            ):
+                # 首次同步建立 scanned_logs 与 legacy_601_checked_logs
+                res1 = na.sync_note_and_actor_pool(self.chars, self.entries_cat, docs_dir=docs_dir, log_dir=log_dir)
+                self.assertIn("legacy_601_checked_logs", res1)
+                self.assertEqual(len(res1["legacy_601_checked_logs"]), 3)
+
+                # 二次同步：不得再打开任何历史日志
+                opened_second: list[str] = []
+                real_open = builtins.open
+
+                def spy_open(file, *args, **kwargs):
+                    if isinstance(file, str) and file.startswith(log_dir) and file.endswith(".txt"):
+                        opened_second.append(os.path.basename(file))
+                    return real_open(file, *args, **kwargs)
+
+                with patch("builtins.open", side_effect=spy_open):
+                    na.sync_note_and_actor_pool(self.chars, self.entries_cat, docs_dir=docs_dir, log_dir=log_dir)
+                self.assertEqual(opened_second, [], f"已检历史日志不应被旧版 #601 反复重扫: {opened_second}")
+
+    def test_active_log_tail_append_without_note_data_skips_full_rescan(self):
+        """活跃大日志仅末尾追加非笔记行与选人请求时，单次打开尾部快检即同步角色并跳过前缀全扫。"""
+        import note_advisor as na
+
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir = os.path.join(tmp, "Documents")
+            log_dir = os.path.join(docs_dir, "Logs")
+            os.makedirs(log_dir, exist_ok=True)
+            cache_file = os.path.join(tmp, "note_pool.json")
+            vcache_file = os.path.join(tmp, "note_visual_cache.json")
+            ov_file = os.path.join(tmp, "note_overrides.json")
+
+            active_lp = os.path.join(log_dir, "12_25___15_35_14___log.txt")
+            with open(active_lp, "w", encoding="utf-8") as f:
+                f.write("[12-25 15:35:14] request_call: education.cs_edu_initactor_record {initactor_cfg_id = 1013}\n")
+                f.write(("[12-25 15:36:00] heartbeat padding line 0123456789abcdef\n") * 2000)
+
+            with (
+                patch.object(na, "NOTE_POOL_CACHE_FILE", cache_file),
+                patch.object(na, "NOTE_VISUAL_CACHE_FILE", vcache_file),
+                patch.object(na, "NOTE_OVERRIDES_FILE", ov_file),
+            ):
+                p1 = na.sync_note_and_actor_pool(self.chars, self.entries_cat, docs_dir=docs_dir, log_dir=log_dir)
+                self.assertIn(1013, p1["owned_actors"])
+
+                # 追加一次新的选人记录（无 note_data / borrow_note_info / 脏标）
+                with open(active_lp, "a", encoding="utf-8") as f:
+                    f.write("[12-25 16:44:38] request_call: education.cs_edu_initactor_record {initactor_cfg_id = 1046}\n")
+                p2 = na.sync_note_and_actor_pool(self.chars, self.entries_cat, docs_dir=docs_dir, log_dir=log_dir)
+                self.assertIn(1013, p2["owned_actors"])
+                self.assertIn(1046, p2["owned_actors"])
+
 
 if __name__ == "__main__":
     unittest.main()

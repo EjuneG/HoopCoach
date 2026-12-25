@@ -1712,7 +1712,7 @@
             <button type="button" class="btn btn-sm btn-soft" id="btn-drop-paste-my">粘贴剪贴板截图<kbd class="kbd-chip" aria-hidden="true">Ctrl+V</kbd></button>
           </div>
         </div>
-        <div class="cov-strip" id="my-cov-strip" aria-label="8 套特刊录入进度"></div>
+        <div class="cov-strip" id="my-cov-strip" aria-label="特刊录入进度"></div>
       </div>
 
       <div id="my-grid-wrap">
@@ -2558,6 +2558,7 @@
         elDropzoneHint.textContent = "兼容游戏内「分享我的卡集」与「生成分享图」，可点选文件、拖入此框或直接粘贴";
       }
       if (elMyCovStrip && !elDropzone.hidden) {
+        elMyCovStrip.setAttribute("aria-label", `${book.sets.length} 套特刊录入进度`);
         elMyCovStrip.innerHTML = book.sets.map((s) => {
           const done = Boolean(sum.perSet[s.idx]?.covered);
           return `

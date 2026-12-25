@@ -1602,8 +1602,14 @@ def _filter_available_rec_buys(rec_buys: list, state: Optional[dict]) -> list:
     out = []
     for b in rec_buys:
         iid = int(b.get("id", 0) or 0)
-        if iid and iid in avail_map and avail_map[iid] <= 0:
-            continue
+        if iid and iid in avail_map:
+            avail = avail_map[iid]
+            if avail <= 0:
+                continue
+            orig_cnt = max(1, int(b.get("count", 1) or 1))
+            if orig_cnt > avail:
+                b = dict(b)
+                b["count"] = avail
         out.append(b)
     return out
 
@@ -1995,6 +2001,47 @@ def _extract_weekday_potion_rescue_info(shop_badge: str) -> Optional[dict]:
     return None
 
 
+def _extract_weekday_shield_rescue_info(
+    shop_badge: str,
+    scored: Optional[list] = None,
+) -> Optional[dict]:
+    """从平日商店角标中提取神之庇佑系救训段，供主界面/训练界面与休息提示联动消歧。"""
+    clean_sh = strip_markup_to_clean_text(shop_badge) if shop_badge else ""
+    if not clean_sh:
+        return None
+    matched_part = ""
+    for part in (p.strip() for p in re.split(r"\s+·\s+", clean_sh) if p.strip()):
+        if "神之庇佑" in part:
+            matched_part = part
+            break
+    if not matched_part:
+        return None
+
+    train_only = [x for x in (scored or []) if 1 <= int(x.get("idx", 0) or 0) <= 6]
+    fail_cands = [
+        x for x in train_only if int((x.get("cmd") or {}).get("fail_rate", 0) or 0) >= 8
+    ]
+    has_sat_risk = any(float(x.get("sat_risk_ev", 0.0) or 0.0) > 0.0 for x in train_only)
+    if scored and (not fail_cands) and (not has_sat_risk):
+        return None
+
+    zf_target = (
+        max(fail_cands, key=lambda x: float(x.get("raw_zero_fail_score", x.get("score", 0.0)) or 0.0))
+        if fail_cands
+        else None
+    )
+    m_lbl = re.search(r"(神之庇佑\+{0,2})", matched_part)
+    label = m_lbl.group(1) if m_lbl else "神之庇佑"
+    is_free = bool(re.search(r"(?<!\d)0金", matched_part)) or ("免费" in matched_part)
+    return {
+        "kind": "shield",
+        "text": matched_part,
+        "label": label,
+        "is_free": is_free,
+        "target": zf_target,
+    }
+
+
 def _build_badges_empty(ctx: dict) -> tuple[list[dict], str]:
     return [], ""
 
@@ -2031,6 +2078,11 @@ def _build_badges_ycjm01(ctx: dict) -> tuple[list[dict], str]:
         else ""
     ) or ""
     pot_rescue_01 = _extract_weekday_potion_rescue_info(shop_badge) if shop_badge else None
+    shield_rescue_01 = (
+        None
+        if pot_rescue_01 is not None
+        else (_extract_weekday_shield_rescue_info(shop_badge, scored) if shop_badge else None)
+    )
 
     if show_train and scored:
         best = scored[0]
@@ -2042,6 +2094,12 @@ def _build_badges_ycjm01(ctx: dict) -> tuple[list[dict], str]:
             elif pot_rescue_01 is not None:
                 rest_left_01 = f"EV {best['score']:.0f}"
                 rest_right_01 = "先赌药救训·未中再休" if pot_rescue_01["is_gamble"] else "先买药救训·不买再休"
+                rest_style_01 = "warn"
+            elif shield_rescue_01 is not None:
+                rest_left_01 = f"EV {best['score']:.0f}"
+                rest_right_01 = (
+                    "先领庇佑救训·不领再休" if shield_rescue_01["is_free"] else "先买庇佑救训·不买再休"
+                )
                 rest_style_01 = "warn"
             else:
                 rest_left_01 = f"★ EV {best['score']:.0f}"
@@ -2056,7 +2114,21 @@ def _build_badges_ycjm01(ctx: dict) -> tuple[list[dict], str]:
                 "style": rest_style_01,
                 "tail": True,
             })
-            if show_sec and len(scored) > 1:
+            if shield_rescue_01 is not None and shield_rescue_01.get("target") is not None:
+                zf_t01 = shield_rescue_01["target"]
+                zf_ev_01 = float(zf_t01.get("raw_zero_fail_score", zf_t01.get("score", 0.0)) or 0.0)
+                specs.append({
+                    "left": f"庇佑→EV {zf_ev_01:.0f}",
+                    "right": format_train_subject_markup(
+                        zf_t01, state, stat_names=snames, style_key="second", include_tag=False
+                    ),
+                    "rx": tr_btn["rx"],
+                    "ry": tr_top_ry,
+                    "anchor": "bottom_center",
+                    "style": "second",
+                    "tail": True,
+                })
+            elif show_sec and len(scored) > 1:
                 s2 = scored[1]
                 diff = max(0.0, best["score"] - s2["score"])
                 if diff <= 30.0:
@@ -2320,11 +2392,24 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
         else ""
     ) or ""
     pot_rescue_02 = _extract_weekday_potion_rescue_info(shop_badge) if shop_badge else None
+    shield_rescue_02 = (
+        None
+        if pot_rescue_02 is not None
+        else (_extract_weekday_shield_rescue_info(shop_badge, scored) if shop_badge else None)
+    )
+    zf_target_02 = (
+        shield_rescue_02.get("target")
+        if (rest_top and not wd_out_best_02 and shield_rescue_02 is not None)
+        else None
+    )
+    zf_target_idx_02 = int(zf_target_02.get("idx", 0) or 0) if zf_target_02 else 0
+    zf_target_rendered_02 = False
     if show_train and scored:
         for rank_i, item in enumerate(train_only[:max_n]):
             b_coord = btns.get(str(item["idx"]))
             if not b_coord:
                 continue
+            item_idx_02 = int(item.get("idx", 0) or 0)
             if rank_i == 0 and not rest_top and not wd_out_best_02:
                 r_txt = format_train_subject_markup(
                     item, state, stat_names=snames, style_key="best", include_tag=True
@@ -2344,10 +2429,17 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
                         warn_s_02 = "退回野上外出更优"
                     elif pot_rescue_02 is not None:
                         warn_s_02 = "先赌药救训" if pot_rescue_02["is_gamble"] else "先买药救训"
+                    elif shield_rescue_02 is not None:
+                        warn_s_02 = "先领庇佑救训" if shield_rescue_02["is_free"] else "先买庇佑救训"
                     else:
                         warn_s_02 = "退回休息更赚"
+                    left_02 = f"EV {item['score']:.0f}"
+                    if shield_rescue_02 is not None and item_idx_02 == zf_target_idx_02:
+                        zf_ev_02 = float(item.get("raw_zero_fail_score", item["score"]) or 0.0)
+                        left_02 = f"庇佑→EV {zf_ev_02:.0f}"
+                        zf_target_rendered_02 = True
                     specs.append({
-                        "left": f"EV {item['score']:.0f}",
+                        "left": left_02,
                         "right": format_train_subject_markup(
                             item,
                             state,
@@ -2361,6 +2453,25 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
                         "anchor": "right",
                         "style": "warn",
                     })
+                elif zf_target_idx_02 and item_idx_02 == zf_target_idx_02:
+                    zf_ev_02 = float(item.get("raw_zero_fail_score", item["score"]) or 0.0)
+                    s_act_02 = "先领庇佑" if shield_rescue_02["is_free"] else "先买庇佑"
+                    specs.append({
+                        "left": f"庇佑→EV {zf_ev_02:.0f}",
+                        "right": format_train_subject_markup(
+                            item,
+                            state,
+                            stat_names=snames,
+                            style_key="warn",
+                            include_tag=False,
+                            suffix_warn=s_act_02,
+                        ),
+                        "rx": right_rx,
+                        "ry": b_coord["ry"],
+                        "anchor": "right",
+                        "style": "warn",
+                    })
+                    zf_target_rendered_02 = True
                 elif show_sec and diff <= 32.0:
                     r_txt = format_train_subject_markup(
                         item, state, stat_names=snames, style_key="second", include_tag=True
@@ -2373,6 +2484,26 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
                         "anchor": "right",
                         "style": "second",
                     })
+        if zf_target_02 is not None and not zf_target_rendered_02:
+            zf_coord_02 = btns.get(str(zf_target_idx_02))
+            if zf_coord_02:
+                zf_ev_02 = float(zf_target_02.get("raw_zero_fail_score", zf_target_02.get("score", 0.0)) or 0.0)
+                s_act_02 = "先领庇佑" if shield_rescue_02["is_free"] else "先买庇佑"
+                specs.append({
+                    "left": f"庇佑→EV {zf_ev_02:.0f}",
+                    "right": format_train_subject_markup(
+                        zf_target_02,
+                        state,
+                        stat_names=snames,
+                        style_key="warn",
+                        include_tag=False,
+                        suffix_warn=s_act_02,
+                    ),
+                    "rx": right_rx,
+                    "ry": zf_coord_02["ry"],
+                    "anchor": "right",
+                    "style": "warn",
+                })
     if show_shop:
         specs.extend(
             _build_stacked_shop_specs(
@@ -2404,6 +2535,18 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
                 trough_line = (
                     f"{int(state.get('round', 1)):02d}训｜"
                     f"<span foreground='#D97706'>可先买药救训（{p_lbl_02}），不买再休息 (EV {scored[0]['score']:.0f})</span>"
+                )
+        elif shield_rescue_02 is not None:
+            s_lbl_02 = html.escape(shield_rescue_02["label"])
+            if shield_rescue_02["is_free"]:
+                trough_line = (
+                    f"{int(state.get('round', 1)):02d}训｜"
+                    f"<span foreground='#D97706'>可先领庇佑救训（{s_lbl_02}），不领再休息 (EV {scored[0]['score']:.0f})</span>"
+                )
+            else:
+                trough_line = (
+                    f"{int(state.get('round', 1)):02d}训｜"
+                    f"<span foreground='#D97706'>可先买庇佑救训（{s_lbl_02}），不买再休息 (EV {scored[0]['score']:.0f})</span>"
                 )
         else:
             has_any_fail = any(int((x.get("cmd") or {}).get("fail_rate", 0) or 0) > 0 for x in train_only)

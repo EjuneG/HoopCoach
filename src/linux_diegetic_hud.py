@@ -635,6 +635,791 @@ class BadgePillWindow:
             pass
 
 
+_PREGAME_STAT_PILL_STYLES: dict[str, tuple[tuple[int, int, int], tuple[int, int, int], str]] = {
+    "投": ((255, 241, 232), (253, 186, 116), "#C2410C"),
+    "弹": ((254, 243, 199), (252, 211, 77), "#B45309"),
+    "运": ((224, 242, 254), (125, 211, 252), "#0369A1"),
+    "体": ((220, 252, 231), (134, 239, 172), "#047857"),
+    "防": ((224, 231, 255), (165, 180, 252), "#4338CA"),
+    "意": ((243, 232, 255), (216, 180, 254), "#7C3AED"),
+    "协": ((238, 244, 255), (191, 211, 248), "#3B527A"),
+}
+
+
+def _clean_pregame_text(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = str(text).replace("➔", "→").replace("▸", "▶")
+    return FloatingHUD._SLOT_EMOJI_STRIP_RE.sub("", cleaned).strip()
+
+
+def _cairo_rounded_rect_path(cr, x0: float, y0: float, rw: float, rh: float, rad: float) -> None:
+    import math
+
+    r = max(0.0, min(float(rad), rw / 2.0, rh / 2.0))
+    cr.new_sub_path()
+    cr.arc(x0 + rw - r, y0 + r, r, -math.pi / 2.0, 0.0)
+    cr.arc(x0 + rw - r, y0 + rh - r, r, 0.0, math.pi / 2.0)
+    cr.arc(x0 + r, y0 + rh - r, r, math.pi / 2.0, math.pi)
+    cr.arc(x0 + r, y0 + r, r, math.pi, 3.0 * math.pi / 2.0)
+    cr.close_path()
+
+
+def measure_pregame_card_cairo(
+    cairo_mod,
+    pango_mod,
+    pangocairo_mod,
+    card: dict,
+    *,
+    gh: int = 1080,
+    focus_badge: str = "",
+    drag_status: str = "",
+    has_equip_icon_fn=None,
+) -> dict:
+    """
+    使用原生 PangoCairo 精确测量「选人配装」漫画贴纸卡片布局：
+    - 黄金字号层级：主角名(12.8pt) > 笔记主体(11.2/10.8pt) > 器材名(10.2pt) >= 底栏(9.8pt) / 克制蓝标(9.6pt) / 徽章胶囊(9.2~9.5pt) / 属性微标(8.8pt)
+    - 单次测量+绘制仅需 ~2~4ms，彻底替代多层 GTK Label 混拼并消除字号倒挂与重排抖动。
+    """
+    card = card if isinstance(card, dict) else {}
+    scale = max(0.86, min(1.16, max(360, int(gh or 1080)) / 1080.0))
+
+    char_id = card.get("char_id")
+    norm_cid: Optional[int] = None
+    if char_id is not None:
+        try:
+            v = int(char_id)
+            if v > 0:
+                norm_cid = v
+        except (TypeError, ValueError):
+            norm_cid = None
+
+    char_name = _clean_pregame_text(card.get("char_name") or "") or "选人"
+    pos_code = _clean_pregame_text(card.get("pos_code") or "")
+    pos_cn = _clean_pregame_text(card.get("pos_cn") or "")
+    pos_pill_text = f"{pos_code} {pos_cn}".strip() if (pos_code or pos_cn) else _clean_pregame_text(card.get("pos_full") or "")
+
+    clean_focus = _clean_pregame_text(focus_badge or "")
+    if clean_focus and not clean_focus.startswith(("★", "◆", "▸", "●", "✓")):
+        clean_focus = f"◆ {clean_focus}"
+
+    drag_mode = str(drag_status or "").strip().lower()
+    if drag_mode == "snapped":
+        tag_text = "已居中"
+        tag_top = (6 / 255.0, 182 / 255.0, 212 / 255.0)
+        tag_bot = (2 / 255.0, 132 / 255.0, 199 / 255.0)
+    elif drag_mode == "dragging":
+        tag_text = "拖动中"
+        tag_top = (255 / 255.0, 81 / 255.0, 38 / 255.0)
+        tag_bot = (224 / 255.0, 58 / 255.0, 18 / 255.0)
+    else:
+        tag_text = "选人配装"
+        tag_top = (27 / 255.0, 91 / 255.0, 255 / 255.0)
+        tag_bot = (17 / 255.0, 57 / 255.0, 166 / 255.0)
+
+    # 黄金字号阶梯（pt）
+    pt_title = round(12.8 * scale, 1)
+    pt_row_p = round(11.2 * scale, 1)
+    pt_row_s = round(10.8 * scale, 1)
+    pt_row_b = round(10.6 * scale, 1)
+    pt_row_meta = round(9.6 * scale, 1)
+    pt_eq = round(10.2 * scale, 1)
+    pt_foot = round(9.8 * scale, 1)
+    pt_tag = round(9.6 * scale, 1)
+    pt_badge = round(9.4 * scale, 1)
+    pt_pill = round(9.2 * scale, 1)
+    pt_stat = round(8.8 * scale, 1)
+
+    probe_surf = cairo_mod.ImageSurface(cairo_mod.FORMAT_ARGB32, 8, 8)
+    pcr = cairo_mod.Context(probe_surf)
+
+    def _m_markup(mk: str) -> tuple[int, int]:
+        lay = pangocairo_mod.create_layout(pcr)
+        lay.set_markup(mk, -1)
+        _, log = lay.get_pixel_extents()
+        return int(log.width), int(log.height)
+
+    pad_x = max(10, int(round(12 * scale)))
+    av_px = max(20, int(round(24 * scale)))
+    slant = max(5.5, round(6.5 * scale, 1))
+
+    tag_mk = f"<span font_desc='Noto Sans CJK SC Black {pt_tag}' foreground='#FFFFFF'>{html.escape(tag_text)}</span>"
+    tw, th = _m_markup(tag_mk)
+
+    name_mk = f"<span font_desc='Noto Sans CJK SC Black {pt_title}' foreground='{HUD_TEXT_INK}'>{html.escape(char_name)}</span>"
+    nw, nh = _m_markup(name_mk)
+
+    pos_mk = (
+        f"<span font_desc='Noto Sans CJK SC Bold {pt_pill}' foreground='#3B527A'>{html.escape(pos_pill_text)}</span>"
+        if pos_pill_text
+        else ""
+    )
+    pos_w, pos_h = _m_markup(pos_mk) if pos_mk else (0, 0)
+
+    focus_mk = (
+        f"<span font_desc='Noto Sans CJK SC Black {pt_pill}' foreground='#FFFFFF'>{html.escape(clean_focus)}</span>"
+        if clean_focus
+        else ""
+    )
+    fw, fh = _m_markup(focus_mk) if focus_mk else (0, 0)
+
+    header_h = max(int(round(36 * scale)), av_px + 11, nh + 12, th + 14)
+    tag_pad_l = int(round(8 * scale))
+    tag_pad_r = int(round(8 * scale))
+    tag_pill_w = tw + tag_pad_l + tag_pad_r + int(round(slant * 0.55))
+    pos_pill_w = (pos_w + int(round(12 * scale))) if pos_mk else 0
+    focus_pill_w = (fw + int(round(14 * scale))) if focus_mk else 0
+
+    header_content_w = (
+        pad_x
+        + av_px
+        + int(round(7 * scale))
+        + tag_pill_w
+        + int(round(9 * scale))
+        + nw
+        + (int(round(7 * scale)) + pos_pill_w if pos_pill_w else 0)
+        + (int(round(14 * scale)) + focus_pill_w if focus_pill_w else int(round(18 * scale)))
+        + pad_x
+    )
+
+    # 笔记推荐行（最多 2 行，左侧等宽胶囊，右侧对齐超能力微胶囊）
+    rows = [r for r in (card.get("rows") or []) if isinstance(r, dict)][:2]
+    badge_pad_x = int(round(8 * scale))
+    max_badge_w = int(round(64 * scale))
+    row_badges_tmp = []
+    for r in rows:
+        btxt = _clean_pregame_text(r.get("badge_text") or "")
+        tone = str(r.get("badge_tone") or "blue")
+        b_fg = "#1D4ED8" if tone == "soft_blue" else "#FFFFFF"
+        b_wt = "Bold" if tone == "soft_blue" else "Black"
+        b_mk = f"<span font_desc='Noto Sans CJK SC {b_wt} {pt_badge}' foreground='{b_fg}'>{html.escape(btxt)}</span>"
+        bw, bh = _m_markup(b_mk)
+        max_badge_w = max(max_badge_w, bw + badge_pad_x * 2)
+        row_badges_tmp.append((btxt, tone, b_mk, bw, bh))
+
+    row_gap_after_badge = int(round(9 * scale))
+    sp_pad_x = int(round(8 * scale))
+    sp_min_gap = int(round(12 * scale))
+    row_h = max(int(round(25 * scale)), int(round(pt_row_p * 1.95)))
+    max_row_w = 0
+    measured_rows = []
+
+    for r, (_btxt, tone, b_mk, bw, bh) in zip(rows, row_badges_tmp):
+        is_primary = bool(r.get("primary", False))
+        name_fg = HUD_TEXT_INK if is_primary else "#334155"
+        pt_nm = pt_row_p if is_primary else pt_row_s
+        left_nm = html.escape(_clean_pregame_text(r.get("left_name") or ""))
+        right_nm = html.escape(_clean_pregame_text(r.get("right_name") or ""))
+        left_sc = int(r.get("left_score") or 0)
+        right_sc = int(r.get("right_score") or 0)
+        right_is_b = bool(r.get("right_is_borrow", False))
+        friend_s = _clean_pregame_text(r.get("friend") or "")
+        sp_s = _clean_pregame_text(r.get("superpower") or "")
+
+        parts = [f"<span font_desc='Noto Sans CJK SC Bold {pt_nm}' foreground='{name_fg}'>{left_nm}</span>"]
+        if left_sc > 0:
+            parts.append(f"<span font_desc='Noto Sans CJK SC Medium {pt_row_meta}' foreground='#64748B'> {left_sc}</span>")
+        parts.append(f"<span font_desc='Noto Sans CJK SC Regular {pt_row_meta}' foreground='#94A3B8'>  +  </span>")
+        if right_is_b:
+            parts.append(f"<span font_desc='Noto Sans CJK SC Bold {pt_row_b}' foreground='#047857'>借 </span>")
+        parts.append(f"<span font_desc='Noto Sans CJK SC Bold {pt_nm}' foreground='{name_fg}'>{right_nm}</span>")
+        if right_sc > 0:
+            parts.append(f"<span font_desc='Noto Sans CJK SC Medium {pt_row_meta}' foreground='#64748B'> {right_sc}</span>")
+        if friend_s:
+            parts.append(
+                f"<span font_desc='Noto Sans CJK SC Regular {pt_row_meta}' foreground='#526585'> · {html.escape(friend_s)}</span>"
+            )
+        main_mk = "".join(parts)
+        mw, mh = _m_markup(main_mk)
+
+        sp_mk = ""
+        sp_w, sp_h, sp_pill_w = 0, 0, 0
+        is_snow_only = sp_s.startswith("雪原") and ("超能力" not in sp_s)
+        if sp_s:
+            sp_fg = "#0369A1" if is_snow_only else "#7C3AED"
+            sp_mk = f"<span font_desc='Noto Sans CJK SC Bold {pt_pill}' foreground='{sp_fg}'>{html.escape(sp_s)}</span>"
+            sp_w, sp_h = _m_markup(sp_mk)
+            sp_pill_w = sp_w + sp_pad_x * 2
+
+        line_w = pad_x + max_badge_w + row_gap_after_badge + mw + (sp_min_gap + sp_pill_w if sp_pill_w else 0) + pad_x
+        max_row_w = max(max_row_w, line_w)
+        measured_rows.append({
+            "tone": tone,
+            "b_mk": b_mk,
+            "bw": bw,
+            "bh": bh,
+            "main_mk": main_mk,
+            "mw": mw,
+            "mh": mh,
+            "sp_mk": sp_mk,
+            "sp_w": sp_w,
+            "sp_h": sp_h,
+            "sp_pill_w": sp_pill_w,
+            "is_snow_only": is_snow_only,
+        })
+
+    note_hint = _clean_pregame_text(card.get("note_hint") or "")
+    hint_mk = ""
+    hint_w, hint_h = 0, 0
+    if note_hint:
+        hint_mk = f"<span font_desc='Noto Sans CJK SC Regular {pt_foot}' foreground='#64748B'>● {html.escape(note_hint)}</span>"
+        hint_w, hint_h = _m_markup(hint_mk)
+        max_row_w = max(max_row_w, pad_x * 2 + hint_w)
+
+    # 5 枚本命器材圆角微卡片
+    equip_items = [it for it in (card.get("equip_items") or []) if isinstance(it, dict)][:5]
+    eq_h = max(int(round(29 * scale)), int(round(pt_eq * 2.45)))
+    eq_icon_px = max(18, int(round(20 * scale)))
+    eq_gap = max(5, int(round(6 * scale)))
+    eq_pad_l = max(5, int(round(6 * scale)))
+    eq_pad_r = max(5, int(round(6 * scale)))
+    eq_inner_gap = max(4, int(round(5 * scale)))
+    stat_box_w = max(16, int(round(18 * scale)))
+    stat_box_h = max(16, int(round(18 * scale)))
+
+    measured_eqs = []
+    total_eq_w = 0
+    for it in equip_items:
+        nm = _clean_pregame_text(str(it.get("name") or "")[:4])
+        pref = _clean_pregame_text(str(it.get("pref") or "")[:1])
+        is_b = bool(it.get("is_borrow", False))
+        is_act = bool(it.get("active", True))
+        icon_path = str(it.get("icon_path") or "")
+        has_icon = bool(
+            has_equip_icon_fn(icon_path, eq_icon_px)
+            if callable(has_equip_icon_fn)
+            else (icon_path and os.path.isfile(icon_path))
+        )
+
+        fg_nm = "#047857" if is_b else (HUD_TEXT_INK if is_act else "#64748B")
+        wt_nm = "Bold" if (is_b or is_act) else "Regular"
+        nm_mk = f"<span font_desc='Noto Sans CJK SC {wt_nm} {pt_eq}' foreground='{fg_nm}'>{html.escape(nm)}</span>"
+        nw_e, nh_e = _m_markup(nm_mk)
+
+        tag_s = "借" if is_b else (pref if (is_act and pref) else ("白" if not is_act else ""))
+        tag_mk_e = ""
+        tw_e, th_e, tbox_w = 0, 0, 0
+        s_bg, s_bd, s_fg = (238, 244, 255), (191, 211, 248), "#334155"
+        if tag_s:
+            if is_b:
+                t_fg = "#FFFFFF"
+                t_wt = "Black"
+            elif is_act:
+                s_bg, s_bd, s_fg = _PREGAME_STAT_PILL_STYLES.get(tag_s, ((238, 244, 255), (191, 211, 248), "#334155"))
+                t_fg = s_fg
+                t_wt = "Bold"
+            else:
+                s_bg, s_bd, s_fg = ((226, 232, 240), (203, 213, 225), "#64748B")
+                t_fg = s_fg
+                t_wt = "Bold"
+            tag_mk_e = f"<span font_desc='Noto Sans CJK SC {t_wt} {pt_stat}' foreground='{t_fg}'>{html.escape(tag_s)}</span>"
+            tw_e, th_e = _m_markup(tag_mk_e)
+            tbox_w = max(stat_box_w, tw_e + int(round(6 * scale)))
+
+        chip_w = (
+            eq_pad_l
+            + (eq_icon_px + eq_inner_gap if has_icon else 0)
+            + (tbox_w + int(round(4 * scale)) if (is_b and tag_s) else 0)
+            + nw_e
+            + (int(round(5 * scale)) + tbox_w if (not is_b and tag_s) else 0)
+            + eq_pad_r
+        )
+        measured_eqs.append({
+            "icon_path": icon_path if has_icon else "",
+            "is_borrow": is_b,
+            "active": is_act,
+            "nm_mk": nm_mk,
+            "nw": nw_e,
+            "nh": nh_e,
+            "tag": tag_s,
+            "tag_mk": tag_mk_e,
+            "tw": tw_e,
+            "th": th_e,
+            "tbox_w": tbox_w,
+            "s_bg": s_bg,
+            "s_bd": s_bd,
+            "chip_w": chip_w,
+        })
+        total_eq_w += chip_w
+    if measured_eqs:
+        total_eq_w += eq_gap * (len(measured_eqs) - 1) + pad_x * 2
+
+    # 底栏（阵型 ｜ 星愿 + 可选提醒）
+    formation_short = _clean_pregame_text(card.get("formation_short") or "")
+    formation_tone = str(card.get("formation_tone") or "neutral")
+    wish_short = _clean_pregame_text(card.get("wish_short") or "")
+    is_generic_equip = bool(card.get("is_generic_equip", False))
+
+    foot_parts = []
+    if is_generic_equip:
+        gen_txt = f"通用毕业 5 卡推荐 · 阵型 {formation_short}" if formation_short else "通用毕业 5 卡推荐"
+        foot_parts.append(f"<span font_desc='Noto Sans CJK SC Bold {pt_foot}' foreground='#1D4ED8'>{html.escape(gen_txt)}</span>")
+    elif formation_short:
+        pat_fg = "#047857" if formation_tone == "green" else "#1E293B"
+        foot_parts.append(f"<span font_desc='Noto Sans CJK SC Regular {pt_foot}' foreground='#64748B'>阵型 </span>")
+        foot_parts.append(f"<span font_desc='Noto Sans CJK SC Bold {pt_foot}' foreground='{pat_fg}'>{html.escape(formation_short)}</span>")
+    if wish_short:
+        if foot_parts:
+            foot_parts.append(f"<span font_desc='Noto Sans CJK SC Regular {pt_foot}' foreground='#CBD5E1'>   |   </span>")
+        foot_parts.append(f"<span font_desc='Noto Sans CJK SC Regular {pt_foot}' foreground='#7C3AED'>星愿 </span>")
+        foot_parts.append(f"<span font_desc='Noto Sans CJK SC Bold {pt_foot}' foreground='#5B21B6'>{html.escape(wish_short)}</span>")
+    foot_mk = "".join(foot_parts)
+    foot_w, foot_h = _m_markup(foot_mk) if foot_mk else (0, 0)
+    footer_content_w = (pad_x * 2 + foot_w) if foot_mk else 0
+
+    alerts = [
+        {"tone": str(al.get("tone") or "amber"), "text": _clean_pregame_text(al.get("text") or "")}
+        for al in (card.get("alerts") or [])
+        if isinstance(al, dict) and _clean_pregame_text(al.get("text") or "")
+    ][:2]
+    measured_alerts = []
+    al_pill_pad_x = int(round(6 * scale))
+    al_pill_gap = int(round(6 * scale))
+    for al in alerts:
+        raw_t = al["text"]
+        if "：" in raw_t and len(raw_t.split("：", 1)[0]) <= 4:
+            al_tag, al_body = raw_t.split("：", 1)
+        else:
+            al_tag = "同步" if al["tone"] == "green" else "提示"
+            al_body = raw_t
+        if al["tone"] == "rose":
+            p_bg, p_bd, p_fg, b_fg = ((255, 228, 230), (253, 164, 175), "#BE123C", "#9F1239")
+        elif al["tone"] == "green":
+            p_bg, p_bd, p_fg, b_fg = ((209, 250, 229), (110, 231, 183), "#047857", "#065F46")
+        else:
+            p_bg, p_bd, p_fg, b_fg = ((254, 243, 199), (252, 211, 77), "#B45309", "#92400E")
+        at_mk = f"<span font_desc='Noto Sans CJK SC Bold {pt_stat}' foreground='{p_fg}'>{html.escape(al_tag)}</span>"
+        ab_mk = f"<span font_desc='Noto Sans CJK SC Regular {pt_foot}' foreground='{b_fg}'>{html.escape(al_body.strip())}</span>"
+        tw_a, th_a = _m_markup(at_mk)
+        bw_a, bh_a = _m_markup(ab_mk)
+        tpill_w = tw_a + al_pill_pad_x * 2
+        measured_alerts.append({
+            "p_bg": p_bg,
+            "p_bd": p_bd,
+            "at_mk": at_mk,
+            "tw": tw_a,
+            "th": th_a,
+            "tpill_w": tpill_w,
+            "ab_mk": ab_mk,
+            "bh": bh_a,
+        })
+        footer_content_w = max(footer_content_w, pad_x * 2 + tpill_w + al_pill_gap + bw_a)
+
+    min_card_w = int(round(396 * scale))
+    card_w = max(min_card_w, header_content_w, max_row_w, total_eq_w, footer_content_w)
+
+    body_pad_top = int(round(9 * scale))
+    row_spacing = int(round(5 * scale))
+    section_gap = int(round(8 * scale))
+    body_pad_bot = int(round(9 * scale))
+
+    cur_y = header_h + body_pad_top
+    row_ys = []
+    for i in range(len(measured_rows)):
+        row_ys.append(cur_y)
+        cur_y += row_h + (row_spacing if i < len(measured_rows) - 1 else 0)
+    hint_y = 0
+    if hint_mk:
+        if measured_rows:
+            cur_y += int(round(4 * scale))
+        hint_y = cur_y
+        cur_y += max(int(round(18 * scale)), hint_h + 2)
+
+    eq_y = 0
+    if measured_eqs:
+        if measured_rows or hint_mk:
+            cur_y += section_gap
+        eq_y = cur_y
+        cur_y += eq_h
+
+    cur_y += body_pad_bot
+    has_footer = bool(foot_mk or measured_alerts)
+    footer_y = cur_y
+    footer_line_h = max(int(round(27 * scale)), foot_h + 10)
+    alert_line_h = int(round(22 * scale))
+    footer_h = 0
+    if has_footer:
+        if foot_mk:
+            footer_h += footer_line_h
+        if measured_alerts:
+            footer_h += alert_line_h * len(measured_alerts) + int(round(4 * scale))
+
+    card_h = footer_y + footer_h
+    x0, y0 = 2.0, 2.0
+    win_w = int(card_w + 6)
+    win_h = int(card_h + 6)
+
+    return {
+        "scale": scale,
+        "char_id": norm_cid,
+        "x0": x0,
+        "y0": y0,
+        "card_w": card_w,
+        "card_h": card_h,
+        "win_w": win_w,
+        "win_h": win_h,
+        "header_h": header_h,
+        "pad_x": pad_x,
+        "av_px": av_px,
+        "slant": slant,
+        "tag_top": tag_top,
+        "tag_bot": tag_bot,
+        "tag_mk": tag_mk,
+        "tw": tw,
+        "th": th,
+        "tag_pad_l": tag_pad_l,
+        "tag_pill_w": tag_pill_w,
+        "name_mk": name_mk,
+        "nw": nw,
+        "nh": nh,
+        "pos_mk": pos_mk,
+        "pos_w": pos_w,
+        "pos_h": pos_h,
+        "pos_pill_w": pos_pill_w,
+        "focus_mk": focus_mk,
+        "fw": fw,
+        "fh": fh,
+        "focus_pill_w": focus_pill_w,
+        "max_badge_w": max_badge_w,
+        "row_gap_after_badge": row_gap_after_badge,
+        "row_h": row_h,
+        "row_ys": row_ys,
+        "measured_rows": measured_rows,
+        "sp_pad_x": sp_pad_x,
+        "hint_mk": hint_mk,
+        "hint_y": hint_y,
+        "hint_h": hint_h,
+        "eq_y": eq_y,
+        "eq_h": eq_h,
+        "eq_icon_px": eq_icon_px,
+        "eq_gap": eq_gap,
+        "eq_pad_l": eq_pad_l,
+        "eq_inner_gap": eq_inner_gap,
+        "stat_box_h": stat_box_h,
+        "measured_eqs": measured_eqs,
+        "has_footer": has_footer,
+        "footer_y": footer_y,
+        "footer_line_h": footer_line_h,
+        "alert_line_h": alert_line_h,
+        "foot_mk": foot_mk,
+        "foot_h": foot_h,
+        "measured_alerts": measured_alerts,
+        "al_pill_pad_x": al_pill_pad_x,
+        "al_pill_gap": al_pill_gap,
+    }
+
+
+def draw_pregame_card_cairo(
+    cr,
+    cairo_mod,
+    gdk_mod,
+    pangocairo_mod,
+    layout: dict,
+    *,
+    get_avatar_pixbuf_fn=None,
+    get_equip_pixbuf_fn=None,
+) -> None:
+    """将 measure_pregame_card_cairo() 计算好的选人配装卡片以原生矢量 Cairo/PangoCairo 渲染。"""
+    import math
+
+    scale = float(layout["scale"])
+    x0 = float(layout["x0"])
+    y0 = float(layout["y0"])
+    card_w = float(layout["card_w"])
+    card_h = float(layout["card_h"])
+    header_h = float(layout["header_h"])
+    pad_x = float(layout["pad_x"])
+    av_px = int(layout["av_px"])
+    slant = float(layout["slant"])
+    rad = min(11.5 * scale, header_h * 0.5)
+
+    def _show_mk(mk: str, x: float, y: float) -> None:
+        if not mk:
+            return
+        lay = pangocairo_mod.create_layout(cr)
+        lay.set_markup(mk, -1)
+        cr.move_to(x, y)
+        pangocairo_mod.show_layout(cr, lay)
+
+    # 1. 轻巧 2px 硬偏移阴影
+    _cairo_rounded_rect_path(cr, x0 + 2.0, y0 + 2.0, card_w, card_h, rad)
+    cr.set_source_rgba(*HUD_SHADOW_RGBA)
+    cr.fill()
+
+    # 2. 画纸奶白主体底板 (#F8FCFF)
+    _cairo_rounded_rect_path(cr, x0, y0, card_w, card_h, rad)
+    cr.set_source_rgba(HUD_PAPER_RGB[0], HUD_PAPER_RGB[1], HUD_PAPER_RGB[2], 0.99)
+    cr.fill_preserve()
+
+    # 3. 内部裁切区：浅冰蓝顶栏 + 右端 3 条斜向漫画速度线 + 浅冰蓝底栏 + 细分割线
+    cr.save()
+    cr.clip()
+
+    cr.set_source_rgba(239 / 255.0, 245 / 255.0, 255 / 255.0, 0.985)
+    cr.rectangle(x0, y0, card_w, header_h)
+    cr.fill()
+
+    tag_top = layout["tag_top"]
+    right_edge = x0 + card_w
+    for offset_r, thick, alpha in ((5.5, 3.6, 0.095), (13.0, 2.2, 0.07), (19.5, 1.4, 0.045)):
+        tx_s = right_edge - offset_r + slant * 0.35
+        bx_s = right_edge - offset_r - slant * 0.65
+        cr.new_path()
+        cr.move_to(tx_s, y0)
+        cr.line_to(tx_s + thick, y0)
+        cr.line_to(bx_s + thick, y0 + header_h)
+        cr.line_to(bx_s, y0 + header_h)
+        cr.close_path()
+        cr.set_source_rgba(tag_top[0], tag_top[1], tag_top[2], alpha)
+        cr.fill()
+
+    if layout["has_footer"]:
+        fy_bg = y0 + float(layout["footer_y"])
+        cr.set_source_rgba(238 / 255.0, 244 / 255.0, 255 / 255.0, 0.98)
+        cr.rectangle(x0, fy_bg, card_w, max(0.0, card_h - float(layout["footer_y"])))
+        cr.fill()
+
+    # 分割线
+    cr.set_source_rgba(20 / 255.0, 35 / 255.0, 66 / 255.0, 0.14)
+    cr.set_line_width(1.0)
+    cr.move_to(x0 + 1.0, y0 + header_h + 0.5)
+    cr.line_to(x0 + card_w - 1.0, y0 + header_h + 0.5)
+    cr.stroke()
+    if layout["has_footer"]:
+        fy_div = y0 + float(layout["footer_y"])
+        cr.move_to(x0 + 1.0, fy_div + 0.5)
+        cr.line_to(x0 + card_w - 1.0, fy_div + 0.5)
+        cr.stroke()
+    cr.restore()
+
+    # 4. 顶栏元素：24×24 Q 版头像 + 克制斜切宝蓝标签 + 主角名 + 位置微胶囊 + 可选偏科胶囊
+    av_x = x0 + pad_x
+    av_y = y0 + (header_h - av_px) * 0.5
+    if callable(get_avatar_pixbuf_fn):
+        av_pb = get_avatar_pixbuf_fn(layout["char_id"], av_px)
+        if av_pb is not None and gdk_mod is not None:
+            cr.save()
+            gdk_mod.cairo_set_source_pixbuf(cr, av_pb, av_x, av_y)
+            cr.paint()
+            cr.restore()
+
+    tx = av_x + av_px + 7.0 * scale
+    th_box = max(19.0, float(layout["th"]) + 6.0 * scale)
+    ty = y0 + (header_h - th_box) * 0.5
+    tag_pill_w = float(layout["tag_pill_w"])
+    t_rad = min(6.0 * scale, th_box * 0.5)
+    cr.save()
+    cr.new_path()
+    cr.arc(tx + t_rad, ty + t_rad, t_rad, math.pi, 3.0 * math.pi / 2.0)
+    cr.line_to(tx + tag_pill_w, ty)
+    cr.line_to(tx + tag_pill_w - slant * 0.85, ty + th_box)
+    cr.arc(tx + t_rad, ty + th_box - t_rad, t_rad, math.pi / 2.0, math.pi)
+    cr.close_path()
+    grad_t = cairo_mod.LinearGradient(0, ty, 0, ty + th_box)
+    grad_t.add_color_stop_rgb(0.0, *layout["tag_top"])
+    grad_t.add_color_stop_rgb(1.0, *layout["tag_bot"])
+    cr.set_source(grad_t)
+    cr.fill()
+    cr.restore()
+    _show_mk(layout["tag_mk"], tx + float(layout["tag_pad_l"]), ty + (th_box - layout["th"]) * 0.5 - 0.5)
+
+    name_x = tx + tag_pill_w + 9.0 * scale
+    _show_mk(layout["name_mk"], name_x, y0 + (header_h - layout["nh"]) * 0.5 - 0.5)
+
+    if layout["pos_pill_w"] > 0:
+        px_pill = name_x + float(layout["nw"]) + 7.0 * scale
+        ph_pill = max(18.0, float(layout["pos_h"]) + 5.0 * scale)
+        py_pill = y0 + (header_h - ph_pill) * 0.5
+        _cairo_rounded_rect_path(cr, px_pill, py_pill, float(layout["pos_pill_w"]), ph_pill, min(5.5 * scale, ph_pill * 0.5))
+        cr.set_source_rgba(226 / 255.0, 236 / 255.0, 255 / 255.0, 1.0)
+        cr.fill_preserve()
+        cr.set_source_rgba(191 / 255.0, 211 / 255.0, 248 / 255.0, 1.0)
+        cr.set_line_width(1.0)
+        cr.stroke()
+        _show_mk(layout["pos_mk"], px_pill + (float(layout["pos_pill_w"]) - layout["pos_w"]) * 0.5, py_pill + (ph_pill - layout["pos_h"]) * 0.5 - 0.5)
+
+    if layout["focus_pill_w"] > 0:
+        fx = x0 + card_w - pad_x - float(layout["focus_pill_w"])
+        fh_box = th_box
+        fy = y0 + (header_h - fh_box) * 0.5
+        _cairo_rounded_rect_path(cr, fx, fy, float(layout["focus_pill_w"]), fh_box, min(6.5 * scale, fh_box * 0.5))
+        grad_f = cairo_mod.LinearGradient(0, fy, 0, fy + fh_box)
+        grad_f.add_color_stop_rgb(0.0, 255 / 255.0, 81 / 255.0, 38 / 255.0)
+        grad_f.add_color_stop_rgb(1.0, 224 / 255.0, 58 / 255.0, 18 / 255.0)
+        cr.set_source(grad_f)
+        cr.fill_preserve()
+        cr.set_source_rgba(*HUD_INK_STROKE_RGBA)
+        cr.set_line_width(1.1)
+        cr.stroke()
+        _show_mk(layout["focus_mk"], fx + (float(layout["focus_pill_w"]) - layout["fw"]) * 0.5, fy + (fh_box - layout["fh"]) * 0.5 - 0.5)
+
+    # 5. 中段 A：笔记推荐行
+    max_badge_w = float(layout["max_badge_w"])
+    row_h = float(layout["row_h"])
+    b_box_h = max(19.0, min(row_h - 2.0, 21.0 * scale))
+    b_rad = 5.5 * scale
+    for mr, ry_rel in zip(layout["measured_rows"], layout["row_ys"]):
+        ry = y0 + float(ry_rel)
+        bx = x0 + pad_x
+        by = ry + (row_h - b_box_h) * 0.5
+        tone = mr["tone"]
+        _cairo_rounded_rect_path(cr, bx, by, max_badge_w, b_box_h, b_rad)
+        if tone == "soft_blue":
+            cr.set_source_rgba(234 / 255.0, 242 / 255.0, 255 / 255.0, 1.0)
+            cr.fill_preserve()
+            cr.set_source_rgba(186 / 255.0, 209 / 255.0, 250 / 255.0, 1.0)
+            cr.set_line_width(1.0)
+            cr.stroke()
+        else:
+            if tone == "orange":
+                bt, bb = (255 / 255.0, 81 / 255.0, 38 / 255.0), (224 / 255.0, 58 / 255.0, 18 / 255.0)
+            elif tone == "green":
+                bt, bb = (16 / 255.0, 185 / 255.0, 129 / 255.0), (4 / 255.0, 120 / 255.0, 87 / 255.0)
+            else:
+                bt, bb = (27 / 255.0, 91 / 255.0, 255 / 255.0), (17 / 255.0, 57 / 255.0, 166 / 255.0)
+            grad_b = cairo_mod.LinearGradient(0, by, 0, by + b_box_h)
+            grad_b.add_color_stop_rgb(0.0, *bt)
+            grad_b.add_color_stop_rgb(1.0, *bb)
+            cr.set_source(grad_b)
+            cr.fill()
+        _show_mk(mr["b_mk"], bx + (max_badge_w - mr["bw"]) * 0.5, by + (b_box_h - mr["bh"]) * 0.5 - 0.5)
+
+        main_x = bx + max_badge_w + float(layout["row_gap_after_badge"])
+        _show_mk(mr["main_mk"], main_x, ry + (row_h - mr["mh"]) * 0.5 - 0.5)
+
+        if mr["sp_pill_w"] > 0:
+            sp_h_box = max(18.0, float(mr["sp_h"]) + 5.0 * scale)
+            sp_x = x0 + card_w - pad_x - float(mr["sp_pill_w"])
+            sp_y = ry + (row_h - sp_h_box) * 0.5
+            _cairo_rounded_rect_path(cr, sp_x, sp_y, float(mr["sp_pill_w"]), sp_h_box, min(5.5 * scale, sp_h_box * 0.5))
+            if mr["is_snow_only"]:
+                cr.set_source_rgba(224 / 255.0, 242 / 255.0, 254 / 255.0, 1.0)
+                cr.fill_preserve()
+                cr.set_source_rgba(125 / 255.0, 211 / 255.0, 252 / 255.0, 1.0)
+            else:
+                cr.set_source_rgba(243 / 255.0, 232 / 255.0, 255 / 255.0, 1.0)
+                cr.fill_preserve()
+                cr.set_source_rgba(221 / 255.0, 214 / 255.0, 254 / 255.0, 1.0)
+            cr.set_line_width(1.0)
+            cr.stroke()
+            _show_mk(mr["sp_mk"], sp_x + float(layout["sp_pad_x"]), sp_y + (sp_h_box - mr["sp_h"]) * 0.5 - 0.5)
+
+    if layout["hint_mk"]:
+        _show_mk(layout["hint_mk"], x0 + pad_x, y0 + float(layout["hint_y"]))
+
+    # 6. 中段 B：5 枚本命器材圆角微卡片
+    measured_eqs = layout["measured_eqs"]
+    if measured_eqs:
+        eq_rad = 6.5 * scale
+        ex = x0 + pad_x
+        ey = y0 + float(layout["eq_y"])
+        eq_h = float(layout["eq_h"])
+        eq_icon_px = int(layout["eq_icon_px"])
+        eq_gap = float(layout["eq_gap"])
+        eq_pad_l = float(layout["eq_pad_l"])
+        eq_inner_gap = float(layout["eq_inner_gap"])
+        stat_box_h = float(layout["stat_box_h"])
+
+        avail_eq_w = card_w - pad_x * 2.0
+        raw_chips_w = sum(float(m["chip_w"]) for m in measured_eqs)
+        extra_gap = 0.0
+        if len(measured_eqs) > 1 and avail_eq_w > raw_chips_w + eq_gap * (len(measured_eqs) - 1):
+            extra_gap = min(
+                8.0 * scale,
+                (avail_eq_w - raw_chips_w - eq_gap * (len(measured_eqs) - 1)) / (len(measured_eqs) - 1),
+            )
+        step_gap = eq_gap + extra_gap
+
+        for me in measured_eqs:
+            cw = float(me["chip_w"])
+            _cairo_rounded_rect_path(cr, ex, ey, cw, eq_h, eq_rad)
+            if me["is_borrow"]:
+                cr.set_source_rgba(236 / 255.0, 253 / 255.0, 245 / 255.0, 1.0)
+                cr.fill_preserve()
+                cr.set_source_rgba(110 / 255.0, 231 / 255.0, 183 / 255.0, 1.0)
+            elif me["active"]:
+                cr.set_source_rgba(1.0, 1.0, 1.0, 1.0)
+                cr.fill_preserve()
+                cr.set_source_rgba(203 / 255.0, 216 / 255.0, 240 / 255.0, 1.0)
+            else:
+                cr.set_source_rgba(241 / 255.0, 245 / 255.0, 249 / 255.0, 1.0)
+                cr.fill_preserve()
+                cr.set_source_rgba(203 / 255.0, 213 / 255.0, 225 / 255.0, 1.0)
+            cr.set_line_width(1.0)
+            cr.stroke()
+
+            cx = ex + eq_pad_l
+            if me["icon_path"] and callable(get_equip_pixbuf_fn) and gdk_mod is not None:
+                eq_pb = get_equip_pixbuf_fn(me["icon_path"], eq_icon_px)
+                if eq_pb is not None:
+                    iy = ey + (eq_h - eq_icon_px) * 0.5
+                    cr.save()
+                    _cairo_rounded_rect_path(cr, cx, iy, eq_icon_px, eq_icon_px, max(3.0, 3.5 * scale))
+                    cr.clip()
+                    gdk_mod.cairo_set_source_pixbuf(cr, eq_pb, cx, iy)
+                    cr.paint()
+                    cr.restore()
+                    cx += eq_icon_px + eq_inner_gap
+
+            if me["is_borrow"] and me["tag"]:
+                tbw = float(me["tbox_w"])
+                tby = ey + (eq_h - stat_box_h) * 0.5
+                _cairo_rounded_rect_path(cr, cx, tby, tbw, stat_box_h, 4.0 * scale)
+                cr.set_source_rgba(5 / 255.0, 150 / 255.0, 105 / 255.0, 1.0)
+                cr.fill()
+                _show_mk(me["tag_mk"], cx + (tbw - me["tw"]) * 0.5, tby + (stat_box_h - me["th"]) * 0.5 - 0.5)
+                cx += tbw + 4.0 * scale
+
+            _show_mk(me["nm_mk"], cx, ey + (eq_h - me["nh"]) * 0.5 - 0.5)
+            cx += float(me["nw"])
+
+            if not me["is_borrow"] and me["tag"]:
+                cx += 5.0 * scale
+                tbw = float(me["tbox_w"])
+                tby = ey + (eq_h - stat_box_h) * 0.5
+                s_bg = me["s_bg"]
+                s_bd = me["s_bd"]
+                _cairo_rounded_rect_path(cr, cx, tby, tbw, stat_box_h, 4.0 * scale)
+                cr.set_source_rgba(s_bg[0] / 255.0, s_bg[1] / 255.0, s_bg[2] / 255.0, 1.0)
+                cr.fill_preserve()
+                cr.set_source_rgba(s_bd[0] / 255.0, s_bd[1] / 255.0, s_bd[2] / 255.0, 1.0)
+                cr.set_line_width(0.9)
+                cr.stroke()
+                _show_mk(me["tag_mk"], cx + (tbw - me["tw"]) * 0.5, tby + (stat_box_h - me["th"]) * 0.5 - 0.5)
+
+            ex += cw + step_gap
+
+    # 7. 底栏（阵型 ｜ 星愿 + 可选提醒）
+    if layout["has_footer"]:
+        fy_cur = y0 + float(layout["footer_y"])
+        if layout["foot_mk"]:
+            _show_mk(layout["foot_mk"], x0 + pad_x, fy_cur + (float(layout["footer_line_h"]) - layout["foot_h"]) * 0.5 - 0.5)
+            fy_cur += float(layout["footer_line_h"])
+        al_pill_h = max(16.0, 18.0 * scale)
+        al_line_h = float(layout["alert_line_h"])
+        for ma in layout["measured_alerts"]:
+            ax = x0 + pad_x
+            ay = fy_cur + (al_line_h - al_pill_h) * 0.5
+            p_bg = ma["p_bg"]
+            p_bd = ma["p_bd"]
+            _cairo_rounded_rect_path(cr, ax, ay, float(ma["tpill_w"]), al_pill_h, 4.0 * scale)
+            cr.set_source_rgba(p_bg[0] / 255.0, p_bg[1] / 255.0, p_bg[2] / 255.0, 1.0)
+            cr.fill_preserve()
+            cr.set_source_rgba(p_bd[0] / 255.0, p_bd[1] / 255.0, p_bd[2] / 255.0, 1.0)
+            cr.set_line_width(0.9)
+            cr.stroke()
+            _show_mk(ma["at_mk"], ax + float(layout["al_pill_pad_x"]), ay + (al_pill_h - ma["th"]) * 0.5 - 0.5)
+            _show_mk(ma["ab_mk"], ax + float(ma["tpill_w"]) + float(layout["al_pill_gap"]), fy_cur + (al_line_h - ma["bh"]) * 0.5 - 0.5)
+            fy_cur += al_line_h
+
+    # 8. 最外层 1.5px 深墨蓝外描边 (#142342)
+    _cairo_rounded_rect_path(cr, x0, y0, card_w, card_h, rad)
+    cr.set_source_rgba(*HUD_INK_STROKE_RGBA)
+    cr.set_line_width(1.5)
+    cr.set_line_join(cairo_mod.LINE_JOIN_ROUND)
+    cr.stroke()
+
+
 class FloatingHUD(HUDControllerBase):
     BADGE_POOL_SIZE = 14
     HIDE_DEBOUNCE_MS = 80
@@ -648,7 +1433,8 @@ class FloatingHUD(HUDControllerBase):
         gi.require_version("Gtk", "3.0")
         gi.require_version("Gdk", "3.0")
         gi.require_version("GdkPixbuf", "2.0")
-        from gi.repository import Gtk, Gdk, GdkPixbuf, GLib, Pango
+        gi.require_version("PangoCairo", "1.0")
+        from gi.repository import Gtk, Gdk, GdkPixbuf, GLib, Pango, PangoCairo
 
         self.cairo = cairo
         self.Gtk = Gtk
@@ -656,11 +1442,19 @@ class FloatingHUD(HUDControllerBase):
         self.GdkPixbuf = GdkPixbuf
         self.GLib = GLib
         self.Pango = Pango
+        self.PangoCairo = PangoCairo
         from collections import OrderedDict as _OrderedDict
         self._pixbuf_cache = {}
         self._q_avatar_pixbuf_cache = _OrderedDict()
         self._active_char_id = None
         self.equip_icons_data = []
+        self._pregame_layout_cache = None
+        self._pregame_layout_sig = None
+        self._pregame_header_h = 38
+        self._main_pending_reveal = False
+        self._main_reveal_src_id = None
+        self._main_reveal_target_size = None
+        self._main_visible_opacity = 1.0
 
         self._init_controller_base(
             strategy=strategy,
@@ -841,6 +1635,15 @@ class FloatingHUD(HUDControllerBase):
         self.tip_box.pack_start(self.tip_label, False, False, 0)
         vbox.pack_start(self.tip_box, False, False, 0)
 
+        # 原生 Cairo/PangoCairo 选人配装漫画贴纸画布占位（非 initactor 时隐藏，零 GTK Label 排版抖动）
+        self.pregame_canvas = Gtk.DrawingArea()
+        self.pregame_canvas.set_no_show_all(True)
+        self.pregame_canvas.add_events(drag_mask)
+        self.pregame_canvas.connect("button-press-event", self._on_header_press)
+        self.pregame_canvas.connect("button-release-event", self._on_header_release)
+        self.pregame_canvas.connect("motion-notify-event", self._on_header_motion)
+        vbox.pack_start(self.pregame_canvas, False, False, 0)
+
         self.win.add(vbox)
         self.win.connect("size-allocate", self._on_size_allocate)
 
@@ -876,6 +1679,7 @@ class FloatingHUD(HUDControllerBase):
         # 首次映射前保持屏内安全坐标 + 透明启动（避免在 (-8192,-8192) 首次 XMapWindow 导致 cosmic-comp 丢窗）
         if self._focus_hidden:
             self.Gtk.Widget.set_opacity(self.win, 0.0)
+            self._main_visible_opacity = 0.0
         self.win.move(1280, 72)
         self.win.show_all()
         while Gtk.events_pending():
@@ -915,8 +1719,44 @@ class FloatingHUD(HUDControllerBase):
             except Exception:
                 pass
 
+    def _cancel_main_reveal_timer(self) -> None:
+        src_id = getattr(self, "_main_reveal_src_id", None)
+        if src_id is not None:
+            self._main_reveal_src_id = None
+            try:
+                self.GLib.source_remove(src_id)
+            except Exception:
+                pass
+
+    def _reveal_main_if_pending(self) -> bool:
+        self._main_reveal_src_id = None
+        if getattr(self, "_closing", False) or self._is_effectively_hidden():
+            self._main_pending_reveal = False
+            self._main_reveal_target_size = None
+            return False
+        if self._main_pending_reveal:
+            self._main_pending_reveal = False
+            self._main_reveal_target_size = None
+            ctrl = getattr(self, "_drag_ctrl", None)
+            target_op = 0.85 if (ctrl is not None and ctrl.is_unlocked()) else 1.0
+            if self._gdk_display:
+                self._gdk_display.error_trap_push()
+            try:
+                self.Gtk.Widget.set_opacity(self.win, target_op)
+                self._main_visible_opacity = target_op
+                gdk_win = self.win.get_window()
+                if gdk_win:
+                    gdk_win.raise_()
+            finally:
+                if self._gdk_display:
+                    self._gdk_display.error_trap_pop_ignored()
+        return False
+
     def _hide_overlay_offscreen(self, clear_specs: bool = False, hide_live_scan: bool = False) -> None:
         """保持窗口映射并透明移至屏外 + 置空点击区，避免 cosmic-comp 高频 unmap/map 导致丢窗。"""
+        self._cancel_main_reveal_timer()
+        self._main_pending_reveal = False
+        self._main_reveal_target_size = None
         if clear_specs:
             self._active_badge_specs = []
         for pill in getattr(self, "badge_pool", ()):
@@ -927,6 +1767,7 @@ class FloatingHUD(HUDControllerBase):
             self._gdk_display.error_trap_push()
         try:
             self.Gtk.Widget.set_opacity(self.win, 0.0)
+            self._main_visible_opacity = 0.0
             cur_x, cur_y = self.win.get_position()
             if cur_x > -4000 or cur_y > -4000:
                 self.win.move(-8192, -8192)
@@ -1087,6 +1928,70 @@ class FloatingHUD(HUDControllerBase):
             else:
                 pill.hide_pill()
 
+    def _is_pregame_card_mode(self) -> bool:
+        return bool(
+            self._active_view_mode == "initactor"
+            and isinstance(getattr(self, "_last_pregame_card", None), dict)
+            and (self.diegetic_mode or not self.collapsed)
+        )
+
+    def _get_pregame_focus_and_drag(self) -> tuple[str, str]:
+        fc = _normalize_focus_dict((self.hud_config or {}).get("focus"))
+        st_id = fc["stat"]
+        focus_txt = f"◆ {STAT_NAMES.get(st_id, '投射')}" if st_id is not None else ""
+        drag_status = ""
+        ctrl = getattr(self, "_drag_ctrl", None)
+        if ctrl is not None:
+            vs = ctrl.get_visual_state()
+            if vs.get("phase") == "unlocked":
+                drag_status = "snapped" if vs.get("snapped_center") else "dragging"
+        return focus_txt, drag_status
+
+    def _compute_pregame_card_layout(self) -> Optional[dict]:
+        card = getattr(self, "_last_pregame_card", None)
+        if not isinstance(card, dict):
+            self._pregame_layout_cache = None
+            self._pregame_layout_sig = None
+            return None
+        gh = self.last_game_rect[3] if self.last_game_rect else 1080
+        focus_txt, drag_status = self._get_pregame_focus_and_drag()
+        sig = (
+            id(card),
+            card.get("char_id"),
+            card.get("char_name"),
+            len(card.get("rows") or ()),
+            len(card.get("equip_items") or ()),
+            card.get("formation_short"),
+            card.get("wish_short"),
+            len(card.get("alerts") or ()),
+            int(gh or 1080),
+            focus_txt,
+            drag_status,
+        )
+        if self._pregame_layout_cache is not None and self._pregame_layout_sig == sig:
+            return self._pregame_layout_cache
+        layout = measure_pregame_card_cairo(
+            self.cairo,
+            self.Pango,
+            self.PangoCairo,
+            card,
+            gh=gh,
+            focus_badge=focus_txt,
+            drag_status=drag_status,
+            has_equip_icon_fn=lambda p, sz: bool(self._load_scaled_pixbuf(p, size=sz) is not None),
+        )
+        self._pregame_layout_cache = layout
+        self._pregame_layout_sig = sig
+        self._pregame_header_h = max(32, int(round(layout["header_h"] + layout["y0"])))
+        return layout
+
+    def _maybe_finish_main_reveal_after_draw(self, w: int, h: int) -> None:
+        if not getattr(self, "_main_pending_reveal", False) or self._is_effectively_hidden():
+            return
+        tgt = getattr(self, "_main_reveal_target_size", None)
+        if tgt is None or (abs(w - int(tgt[0])) <= 6 and abs(h - int(tgt[1])) <= 6):
+            self.GLib.idle_add(self._reveal_main_if_pending)
+
     def _on_draw_bg(self, widget, cr):
         if getattr(self, "_closing", False) or self._is_effectively_hidden():
             cr.set_operator(self.cairo.OPERATOR_CLEAR)
@@ -1100,6 +2005,32 @@ class FloatingHUD(HUDControllerBase):
 
         alloc = widget.get_allocation()
         w, h = max(4, alloc.width), max(4, alloc.height)
+
+        if self._is_pregame_card_mode():
+            layout = self._compute_pregame_card_layout()
+            if layout is not None:
+                draw_pregame_card_cairo(
+                    cr,
+                    self.cairo,
+                    self.Gdk,
+                    self.PangoCairo,
+                    layout,
+                    get_avatar_pixbuf_fn=self._build_q_avatar_pixbuf,
+                    get_equip_pixbuf_fn=self._load_scaled_pixbuf,
+                )
+                rad_pg = min(11.5 * float(layout["scale"]), float(layout["header_h"]) * 0.5)
+                self._draw_drag_overlay_fx(
+                    cr,
+                    float(layout["card_w"]),
+                    float(layout["card_h"]),
+                    rad_pg,
+                    x_off=float(layout["x0"]),
+                    y_off=float(layout["y0"]),
+                    is_native_slot=False,
+                )
+                self._maybe_finish_main_reveal_after_draw(w, h)
+                return True
+
         is_initactor_card = self.diegetic_mode and (self._active_view_mode == "initactor") and bool(
             self.equip_icons_data or self.full_markup
         )
@@ -1197,6 +2128,7 @@ class FloatingHUD(HUDControllerBase):
                     cr.set_line_width(1.1)
                     cr.stroke()
             self._draw_drag_overlay_fx(cr, pw, ph, r, x_off=1.0, y_off=1.0, is_native_slot=True)
+            self._maybe_finish_main_reveal_after_draw(w, h)
             return False
 
         # 选人配装展开卡片 & 经典紧凑悬浮卡片（统一升级为新版奶白画纸漫画硬边贴纸风）
@@ -1331,6 +2263,7 @@ class FloatingHUD(HUDControllerBase):
         cr.stroke()
 
         self._draw_drag_overlay_fx(cr, pw, ph, r, x_off=1.0, y_off=1.0, is_native_slot=False)
+        self._maybe_finish_main_reveal_after_draw(w, h)
         return False
 
     def _draw_drag_overlay_fx(
@@ -1442,6 +2375,10 @@ class FloatingHUD(HUDControllerBase):
         elif self._is_native_slot_mode():
             # 贴身模式整条状态胶囊均支持长按 0.35s 解锁拖动（右侧🎯特化开关继续独立响应短按）
             reg = self.cairo.Region(self.cairo.RectangleInt(0, 0, max(1, alloc.width), max(1, alloc.height)))
+        elif self._is_pregame_card_mode():
+            raw_hdr_h = max(32, int(getattr(self, "_pregame_header_h", 38) or 38))
+            header_h = min(raw_hdr_h, alloc.height)
+            reg = self.cairo.Region(self.cairo.RectangleInt(0, 0, max(1, alloc.width), max(1, header_h)))
         else:
             h_alloc = self.header_ev.get_allocation()
             raw_hdr_h = max(30, h_alloc.height if h_alloc.height > 1 else 30)
@@ -1466,6 +2403,9 @@ class FloatingHUD(HUDControllerBase):
         self._closing = True
         self._cancel_deferred_hide()
         self._cancel_deferred_focus_hide()
+        self._cancel_main_reveal_timer()
+        self._main_pending_reveal = False
+        self._main_reveal_target_size = None
         self._cancel_pred_timeout()
         self._cancel_drag_anim_timer()
         tracker = getattr(self, "_focus_tracker", None)
@@ -1628,6 +2568,14 @@ class FloatingHUD(HUDControllerBase):
         if not note_enabled:
             self._on_scene_hidden()
             return
+        # 若刚切进选人页但尚无任何可渲染配装内容，保持隐藏等待推荐就绪，杜绝亮出空框/旧框
+        if not (
+            isinstance(getattr(self, "_last_pregame_card", None), dict)
+            or self.equip_icons_data
+            or self.full_markup
+        ):
+            self.hide_all_badges()
+            return
         self._cancel_deferred_hide()
         self.hide_all_badges()
         self._set_scene_hidden(False, refresh_markup=False)
@@ -1712,7 +2660,8 @@ class FloatingHUD(HUDControllerBase):
             return False
         self._scene_suppressed_by_config = False
         self._cancel_deferred_hide()
-        self._set_scene_hidden(False)
+        # 严禁在新数据装填完前提前 refresh_markup 亮出旧尺寸窗口；统一在 render_note_selection 末尾原子测寸+首帧揭透明
+        self._set_scene_hidden(False, refresh_markup=False)
         self.hide_all_badges()
         return True
 
@@ -1747,7 +2696,11 @@ class FloatingHUD(HUDControllerBase):
         is_initactor_card = (
             self.diegetic_mode
             and (self._active_view_mode == "initactor")
-            and bool(self.equip_icons_data or self.full_markup)
+            and bool(
+                isinstance(getattr(self, "_last_pregame_card", None), dict)
+                or self.equip_icons_data
+                or self.full_markup
+            )
         )
         return bool(self.diegetic_mode and not is_initactor_card)
 
@@ -1808,13 +2761,16 @@ class FloatingHUD(HUDControllerBase):
         phase = vs["phase"]
         try:
             if phase == "unlocked":
-                self.Gtk.Widget.set_opacity(self.win, 0.85)
+                if not getattr(self, "_main_pending_reveal", False):
+                    self.Gtk.Widget.set_opacity(self.win, 0.85)
+                    self._main_visible_opacity = 0.85
                 if self._drag_base_pos is not None:
                     bx, by = self._drag_base_pos
                     self.win.move(bx, max(0, by + int(vs["unlock_pop_dy"])))
             else:
-                if not self._is_effectively_hidden():
+                if not self._is_effectively_hidden() and not getattr(self, "_main_pending_reveal", False):
                     self.Gtk.Widget.set_opacity(self.win, 1.0)
+                    self._main_visible_opacity = 1.0
             self.win.queue_draw()
         except Exception:
             pass
@@ -1962,6 +2918,9 @@ class FloatingHUD(HUDControllerBase):
                 if self._is_native_slot_mode():
                     hit_w = alloc.width
                     hit_h = alloc.height
+                elif self._is_pregame_card_mode():
+                    hit_w = alloc.width
+                    hit_h = max(32, int(getattr(self, "_pregame_header_h", 38) or 38))
                 else:
                     h_alloc = self.header_ev.get_allocation()
                     hit_w = alloc.width
@@ -2158,19 +3117,29 @@ class FloatingHUD(HUDControllerBase):
                 return True
             now = time.time()
             prev_rect = self.last_game_rect
-            if force or (now - self._last_rect_query_ts >= 1.2):
+            rect_ttl = 0.6 if force else 1.2
+            if self.last_game_rect is None or (now - self._last_rect_query_ts >= rect_ttl):
                 self._last_rect_query_ts = now
                 rect = self._query_game_rect()
             else:
                 rect = self.last_game_rect
-            try:
-                _, nat_req = self.win.get_preferred_size()
-                pref_w, pref_h = nat_req.width, nat_req.height
-            except Exception:
-                pref_w, pref_h = 0, 0
-            alloc = self.win.get_allocation()
-            hud_w = max(40, int(pref_w)) if pref_w > 40 else (alloc.width if alloc.width > 40 else 280)
-            hud_h = max(20, int(pref_h)) if pref_h > 18 else (alloc.height if alloc.height > 18 else 36)
+            if self._is_pregame_card_mode():
+                pg_layout = self._compute_pregame_card_layout()
+                if pg_layout is not None:
+                    self.pregame_canvas.set_size_request(int(pg_layout["win_w"]), int(pg_layout["win_h"]))
+                    hud_w = max(40, int(pg_layout["win_w"]))
+                    hud_h = max(20, int(pg_layout["win_h"]))
+                else:
+                    hud_w, hud_h = 280, 36
+            else:
+                try:
+                    _, nat_req = self.win.get_preferred_size()
+                    pref_w, pref_h = nat_req.width, nat_req.height
+                except Exception:
+                    pref_w, pref_h = 0, 0
+                alloc = self.win.get_allocation()
+                hud_w = max(40, int(pref_w)) if pref_w > 40 else (alloc.width if alloc.width > 40 else 280)
+                hud_h = max(20, int(pref_h)) if pref_h > 18 else (alloc.height if alloc.height > 18 else 36)
 
             if self._gdk_display:
                 self._gdk_display.error_trap_push()
@@ -2227,24 +3196,36 @@ class FloatingHUD(HUDControllerBase):
                     cur_x, cur_y = self.win.get_position()
                     cur_w, cur_h = self.win.get_size()
                     returning_from_offscreen = cur_x <= -4000 or cur_y <= -4000
+                    size_changed = abs(cur_w - hud_w) > 1 or abs(cur_h - hud_h) > 1
+                    size_jump = abs(cur_w - hud_w) > 16 or abs(cur_h - hud_h) > 16
+                    was_transparent = float(getattr(self, "_main_visible_opacity", 1.0)) < 0.95
+                    defer_main_reveal = bool(returning_from_offscreen or was_transparent or size_jump)
                     need_geom = (
                         force
                         or returning_from_offscreen
                         or abs(cur_x - target_x) > 2
                         or abs(cur_y - target_y) > 2
-                        or abs(cur_w - hud_w) > 1
-                        or abs(cur_h - hud_h) > 1
+                        or size_changed
                     )
+                    if defer_main_reveal:
+                        self._cancel_main_reveal_timer()
+                        self._main_pending_reveal = True
+                        self._main_reveal_target_size = (hud_w, hud_h)
+                        self.Gtk.Widget.set_opacity(self.win, 0.0)
+                        self._main_visible_opacity = 0.0
                     if need_geom:
                         gdk_w = self.win.get_window()
                         if gdk_w is not None:
                             gdk_w.move_resize(target_x, target_y, hud_w, hud_h)
-                        if abs(cur_w - hud_w) > 1 or abs(cur_h - hud_h) > 1:
+                        if size_changed:
                             self.win.resize(hud_w, hud_h)
                         self.win.move(target_x, target_y)
-                        if returning_from_offscreen:
+                        if returning_from_offscreen or size_changed:
                             self._on_size_allocate(self.win, self.win.get_allocation())
                             self.win.queue_draw()
+                    if defer_main_reveal:
+                        self.win.queue_draw()
+                        self._main_reveal_src_id = self.GLib.timeout_add(55, self._reveal_main_if_pending)
                     should_sync_badges = (
                         bool(sync_badges)
                         if sync_badges is not None
@@ -2265,7 +3246,9 @@ class FloatingHUD(HUDControllerBase):
 
                 if not self.win.get_visible():
                     self.win.show()
-                self.Gtk.Widget.set_opacity(self.win, 1.0)
+                if not getattr(self, "_main_pending_reveal", False):
+                    self.Gtk.Widget.set_opacity(self.win, 1.0)
+                    self._main_visible_opacity = 1.0
                 gdk_win = self.win.get_window()
                 if gdk_win:
                     if hasattr(gdk_win, "is_viewable") and not gdk_win.is_viewable():
@@ -2585,6 +3568,9 @@ class FloatingHUD(HUDControllerBase):
             return
         self._scene_hidden = hidden
         if hidden:
+            self._cancel_main_reveal_timer()
+            self._main_pending_reveal = False
+            self._main_reveal_target_size = None
             self.drag_active = False
             self.hide_all_badges()
             if self._gdk_display:
@@ -2592,6 +3578,7 @@ class FloatingHUD(HUDControllerBase):
             try:
                 # 保持窗口映射并透明移至屏外 + 置空点击区，避免 cosmic-comp 高频 unmap/map 导致丢窗
                 self.Gtk.Widget.set_opacity(self.win, 0.0)
+                self._main_visible_opacity = 0.0
                 self.win.move(-8192, -8192)
                 gdk_win = self.win.get_window()
                 if gdk_win:
@@ -2668,6 +3655,28 @@ class FloatingHUD(HUDControllerBase):
         if self._is_effectively_hidden():
             return
 
+        if self._is_pregame_card_mode():
+            layout = self._compute_pregame_card_layout()
+            if layout is not None:
+                self.header_ev.hide()
+                self.rows_box.hide()
+                self.equip_strip_box.hide()
+                self.tip_box.hide()
+                self.pregame_canvas.set_size_request(int(layout["win_w"]), int(layout["win_h"]))
+                self.pregame_canvas.show()
+                self.sync_position_and_raise(force=True, sync_badges=sync_badges)
+                if self._gdk_display:
+                    self._gdk_display.error_trap_push()
+                try:
+                    self.win.queue_draw()
+                finally:
+                    if self._gdk_display:
+                        self._gdk_display.error_trap_pop_ignored()
+                self.GLib.idle_add(self._idle_redraw_and_raise)
+                return
+
+        self.pregame_canvas.hide()
+        self.header_ev.show()
         if self.diegetic_mode:
             is_initactor = (self._active_view_mode == "initactor") and bool(self.equip_icons_data or self.full_markup)
             if is_initactor:
@@ -3161,9 +4170,74 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
 
     cur_pre_edu_cid = None
     auto_scan_running = False
+    bg_pool_sync_running = False
+    last_bg_pool_sync_ts = time.monotonic()
     last_rendered_skill_sig = None
     skill_state_buf = [""]
     note_pool_mtime = os.path.getmtime(os.path.join(BASE_DIR, "data", "note_pool.json")) if os.path.exists(os.path.join(BASE_DIR, "data", "note_pool.json")) else 0.0
+
+    def _note_pool_brief_sig(pool_obj: Optional[dict]) -> tuple:
+        if not isinstance(pool_obj, dict):
+            return ()
+        own = pool_obj.get("own_notes") or {}
+        bor = pool_obj.get("borrowed_notes") or {}
+        return (
+            tuple(sorted(str(k) for k in own.keys())),
+            tuple(sorted(str(k) for k in bor.keys())),
+            tuple(sorted(int(x) for x in (pool_obj.get("owned_actors") or []))),
+        )
+
+    def _trigger_bg_note_pool_sync_if_due(req_cid: int) -> None:
+        nonlocal bg_pool_sync_running, last_bg_pool_sync_ts
+        now_m = time.monotonic()
+        if bg_pool_sync_running or (now_m - last_bg_pool_sync_ts) < 2.0:
+            return
+        bg_pool_sync_running = True
+        last_bg_pool_sync_ts = now_m
+        prev_sig = _note_pool_brief_sig(note_pool)
+
+        def _bg_sync_worker():
+            nonlocal bg_pool_sync_running
+            try:
+                synced = sync_note_and_actor_pool(note_chars, note_entries_cat)
+                pool_f = os.path.join(BASE_DIR, "data", "note_pool.json")
+                new_mt = os.path.getmtime(pool_f) if os.path.exists(pool_f) else 0.0
+                changed = _note_pool_brief_sig(synced) != prev_sig
+
+                def _apply_bg_synced():
+                    nonlocal note_pool, note_pool_mtime
+                    note_pool = synced
+                    if new_mt > note_pool_mtime:
+                        note_pool_mtime = new_mt
+                    if (
+                        changed
+                        and hud
+                        and cur_pre_edu_cid == req_cid
+                        and state.get("pre_edu_char_id") == req_cid
+                        and compute_active_hud_view_mode(state) == "initactor"
+                    ):
+                        adv_fresh = recommend_notes_for_character(
+                            req_cid,
+                            note_chars,
+                            note_rules,
+                            note_rel_scores,
+                            note_pool,
+                            plan_mode=hud_cfg.get("skill_mode", "score"),
+                        )
+                        if adv_fresh:
+                            hud.render_note_selection(adv_fresh, "", "")
+                    return False
+
+                if hud and hasattr(hud, "GLib"):
+                    hud.GLib.idle_add(_apply_bg_synced)
+                else:
+                    _apply_bg_synced()
+            except Exception:
+                pass
+            finally:
+                bg_pool_sync_running = False
+
+        threading.Thread(target=_bg_sync_worker, daemon=True).start()
     rainbow_auto_capture = None
     try:
         from note_scan_session import RainbowNoteAutoCaptureController
@@ -3892,10 +4966,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                 elif int(state_pre_cid) != cur_pre_edu_cid:
                     pre_cid = int(state_pre_cid)
                     cur_pre_edu_cid = pre_cid
-                    note_pool = sync_note_and_actor_pool(note_chars, note_entries_cat)
-                    pool_f = os.path.join(BASE_DIR, "data", "note_pool.json")
-                    if os.path.exists(pool_f):
-                        note_pool_mtime = os.path.getmtime(pool_f)
+                    # 选人切换热路径零磁盘 IO：立刻用内存 note_pool 计算并秒绘卡片（~4ms），增量日志同步放后台线程无感热刷新
                     adv_note = recommend_notes_for_character(
                         pre_cid,
                         note_chars,
@@ -3912,8 +4983,11 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     elif hud:
                         if hasattr(hud, "_last_note_adv"):
                             hud._last_note_adv = None
+                        if hasattr(hud, "_last_pregame_card"):
+                            hud._last_pregame_card = None
                         if hasattr(hud, "_on_scene_hidden"):
                             hud._on_scene_hidden()
+                    _trigger_bg_note_pool_sync_if_due(pre_cid)
 
                 if "request_call:" in line and "education.cs_start_education" in line:
                     cur_pre_edu_cid = None
