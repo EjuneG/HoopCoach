@@ -155,6 +155,11 @@ _RE_DOUMEKI_1 = re.compile(
 # 解决实机 team_mate_map.talent_tbl 不下发 5 位心结 ID 导致 1★/2★ 技能（千圣/羽濑川/先斗/卧云/和歌/野上/春澄/近江/和泉）与 Lv1..7 核心天赋漏识的问题。
 # 仅针对扭蛋流角色白名单触发，严格保证训练流角色 0.000 零漂移。
 _GACHA_EFFECT_STAR_CIDS = frozenset({1003, 1004, 1008, 1021, 1025, 1027, 1029, 1032, 1033, 1036, 1037})
+# 商店流角色中需从 effect_list (source_type=3) 同步核心天赋等级的白名单（1047 日向巡：104701..104707 -> Lv1..7）
+_STORE_CORE_EFFECT_TO_LV: dict[int, tuple[int, int]] = {
+    **{104700 + lv: (1047, lv) for lv in range(1, 8)},  # 日向 巡 1047: 104701..104707 (购物返钱)
+}
+_EFFECT_SRC3_WATCH_CIDS = _GACHA_EFFECT_STAR_CIDS | frozenset({1047})
 _RE_CHAR_EFFECT_SRC3 = re.compile(
     r"effect_cfg_id\s*=\s*(\d+)\b[^{}]*source_data\s*=\s*\{\s*source_id\s*=\s*(\d+)\s*,\s*source_type\s*=\s*3\s*\}",
     re.S,
@@ -404,6 +409,7 @@ def _reset_blizzard_run_fields(state: dict, *, reset_chapter: bool = False) -> N
     state["witch_burst_left_rounds"] = 0
     state["blizzard_data"] = {"auto_select": False, "option_list": []}
     state["normal_store_buy_cnt"] = 0
+    state["_saw_normal_store_buy_cnt"] = False
     state["store_cur_buy_cnt"] = 0
     state["store_ppa"] = {}
     state["store_extra_effect_pct"] = 0
@@ -825,6 +831,7 @@ def make_initial_state():
         "witch_burst_left_rounds": 0,
         "blizzard_data": {"auto_select": False, "option_list": []},
         "normal_store_buy_cnt": 0,
+        "_saw_normal_store_buy_cnt": False,
         "store_cur_buy_cnt": 0,
         "store_ppa": {},
         "store_extra_effect_pct": 0,
@@ -998,6 +1005,7 @@ def clone_state_snapshot(state: dict) -> dict:
             "option_list": [dict(x) for x in ((state.get("blizzard_data") or {}).get("option_list") or [])],
         },
         "normal_store_buy_cnt": int(state.get("normal_store_buy_cnt", 0) or 0),
+        "_saw_normal_store_buy_cnt": bool(state.get("_saw_normal_store_buy_cnt", False)),
         "store_cur_buy_cnt": int(state.get("store_cur_buy_cnt", 0) or 0),
         "store_ppa": dict(state.get("store_ppa", {})),
         "store_extra_effect_pct": int(state.get("store_extra_effect_pct", 0) or 0),
@@ -1222,11 +1230,12 @@ def update_state_from_token(state: dict, tok: str):
                         })
                 bz_state["option_list"] = opts
 
-    # 提取雪原普通商店累计购买计数 (normal_store_buy_cnt: 4->5 送 0 元 31222)
+    # 提取普通商店累计购买计数 (normal_store_buy_cnt: 4->5 送 0 元 31222；日向巡 1047 每 3 件返 30 金 1:1 同源)
     if "normal_store_buy_cnt" in tok:
         ns_m = _RE_NORMAL_STORE_BUY_CNT.search(tok)
         if ns_m:
             state["normal_store_buy_cnt"] = int(ns_m.group(1))
+            state["_saw_normal_store_buy_cnt"] = True
 
     # 提取买 5 赠送商品增量包 (add_store_item_list)
     if "add_store_item_list" in tok:
@@ -1548,16 +1557,22 @@ def update_state_from_token(state: dict, tok: str):
         for eff_m in _RE_CHAR_EFFECT_SRC3.finditer(tok):
             ecid = int(eff_m.group(1))
             src_cid = int(eff_m.group(2))
-            if src_cid not in _GACHA_EFFECT_STAR_CIDS:
+            if src_cid not in _EFFECT_SRC3_WATCH_CIDS:
                 continue
             tmap_g = state["char_talents"].setdefault(src_cid, {})
-            if ecid in (src_cid * 1000 + 2, src_cid * 1000 + 12, src_cid * 1000 + 22):
-                tmap_g[src_cid * 10 + 1] = 1
-                tmap_g[src_cid * 10 + 2] = 1
-            elif ecid in (src_cid * 1000 + 1, src_cid * 1000 + 11):
-                tmap_g[src_cid * 10 + 1] = 1
+            if src_cid in _GACHA_EFFECT_STAR_CIDS:
+                if ecid in (src_cid * 1000 + 2, src_cid * 1000 + 12, src_cid * 1000 + 22):
+                    tmap_g[src_cid * 10 + 1] = 1
+                    tmap_g[src_cid * 10 + 2] = 1
+                elif ecid in (src_cid * 1000 + 1, src_cid * 1000 + 11):
+                    tmap_g[src_cid * 10 + 1] = 1
+                else:
+                    lv_pair = _GACHA_CORE_EFFECT_TO_LV.get(ecid)
+                    if lv_pair is not None and lv_pair[0] == src_cid:
+                        core_tid = src_cid * 100 + 1
+                        tmap_g[core_tid] = max(int(tmap_g.get(core_tid, 0) or 0), lv_pair[1])
             else:
-                lv_pair = _GACHA_CORE_EFFECT_TO_LV.get(ecid)
+                lv_pair = _STORE_CORE_EFFECT_TO_LV.get(ecid)
                 if lv_pair is not None and lv_pair[0] == src_cid:
                     core_tid = src_cid * 100 + 1
                     tmap_g[core_tid] = max(int(tmap_g.get(core_tid, 0) or 0), lv_pair[1])
@@ -1945,6 +1960,12 @@ def update_state_from_token(state: dict, tok: str):
                         state["_store_gold_credit"] = 0
                 state["store_items"] = store_items
                 state["store_added_items"] = []
+
+    # 老剧本等未下发 normal_store_buy_cnt 时，在客户端发起 cs_buy_edu_item 请求时兜底累加购买件数（供日向巡 1047 返现追踪；一旦见过服务端 normal_store_buy_cnt 则完全以服务端权威值为准防双计）
+    if "request_call:" in tok and "cs_buy_edu_item" in tok and not state.get("_saw_normal_store_buy_cnt", False):
+        m_bnum_fb = re.search(r"buy_num\s*=\s*(\d+)", tok)
+        buy_n_fb = max(1, int(m_bnum_fb.group(1))) if m_bnum_fb else 1
+        state["normal_store_buy_cnt"] = int(state.get("normal_store_buy_cnt", 0) or 0) + buy_n_fb
 
     # 兼容单测直接喂入 cs_buy_edu_item 请求（无 currency_list 与 items_data 变动时按货架单价兜底累加）
     if "cs_buy_edu_item" in tok and gold_spent_in_tok == 0 and inv_spent_in_tok == 0:

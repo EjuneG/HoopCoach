@@ -317,6 +317,7 @@ class WindowsFloatingHUD(HUDControllerBase):
         self.badge_pool = Win32BadgePool(size=self.BADGE_POOL_SIZE)
         self._live_scan_badge = Win32LayeredBadgeWindow()
         self._pending_hide_job = None
+        self._trough_hidden = False
         self.trough_markup = "待命｜进入选人或育成自动贴标"
         self._top_slot_custom_offset = None
         self._trough_custom_offset = None
@@ -532,6 +533,8 @@ class WindowsFloatingHUD(HUDControllerBase):
     def _set_scene_hidden(self, hidden: bool) -> None:
         if not hidden:
             self._cancel_deferred_hide()
+        else:
+            self._trough_hidden = False
         self._scene_hidden = bool(hidden)
         if self._scene_hidden:
             self.hide_all_badges()
@@ -569,6 +572,7 @@ class WindowsFloatingHUD(HUDControllerBase):
             self._on_scene_hidden()
             return
         self._cancel_deferred_hide()
+        self._trough_hidden = False
         self._scene_hidden = False
         self.hide_all_badges()
         self._apply_current_markup()
@@ -576,10 +580,12 @@ class WindowsFloatingHUD(HUDControllerBase):
     def _on_scene_badges_ready(self, mode: str, state: dict, specs: list[dict], trough_line: str) -> None:
         self._cancel_deferred_hide()
         self._scene_hidden = False
+        self._trough_hidden = bool(self.diegetic_mode and specs and not trough_line)
         self._active_badge_specs = list(specs or [])
         if trough_line:
             self.trough_markup = trough_line
         if not self.diegetic_mode:
+            self._trough_hidden = False
             self.badge_pool.hide_all()
         self._apply_current_markup()
         if self.diegetic_mode and (
@@ -589,6 +595,7 @@ class WindowsFloatingHUD(HUDControllerBase):
 
     def _on_scene_fallback(self, mode: str, state: dict) -> None:
         self._cancel_deferred_hide()
+        self._trough_hidden = False
         self._scene_hidden = False
         self._apply_current_markup()
 
@@ -954,9 +961,9 @@ class WindowsFloatingHUD(HUDControllerBase):
         except Exception:
             self._prewarm_job = None
 
-    def _set_windows_visible(self, show_header: bool, show_body: bool):
+    def _set_windows_visible(self, show_header: bool, show_body: bool, *, hide_badges: bool = True):
         try:
-            if not show_header:
+            if not show_header and hide_badges:
                 self.badge_pool.hide_all()
             if show_header:
                 if self.root.state() == "withdrawn":
@@ -1739,78 +1746,86 @@ class WindowsFloatingHUD(HUDControllerBase):
                 return True
 
         native_slot = self._is_native_slot_mode()
+        trough_only_hidden = bool(native_slot and getattr(self, "_trough_hidden", False))
         was_shown = self._is_shown
-        self._set_windows_visible(True, (not self.collapsed) and (not native_slot))
+        if trough_only_hidden:
+            self._set_windows_visible(False, False, hide_badges=False)
+        else:
+            self._set_windows_visible(True, (not self.collapsed) and (not native_slot))
 
-        self.root.update_idletasks()
-        hud_w = max(self.root.winfo_reqwidth(), 220 if native_slot else 360)
-        hud_h = max(self.root.winfo_reqheight(), 28)
-
-        target_x, target_y = self.root.winfo_x(), self.root.winfo_y()
-        moved = False
         prev_rect = self.last_game_rect
-        if rect:
-            self.last_game_rect = rect
-            content_rect = hud_badges.compute_game_content_box(rect) or rect
-            gx, gy, gw, gh = content_rect
-            slot_key = self._get_active_position_slot(native_slot)
-            saved_xy = self._resolve_saved_slot_xy(slot_key, content_rect, hud_w, hud_h, min_y_pad=4)
-            if native_slot:
-                use_bot = self._uses_bottom_trough()
-                cust_off = self._trough_custom_offset if use_bot else self._top_slot_custom_offset
-                if cust_off is not None:
-                    target_x = max(0, gx + cust_off[0])
-                    target_y = max(0, gy + cust_off[1])
-                elif saved_xy is not None:
-                    target_x, target_y = saved_xy
-                elif use_bot:
-                    tr_cfg = self.anchors.get("bottom_trough", {"rx": 0.500, "ry": 0.915})
-                    cx = int(gx + gw * float(tr_cfg.get("rx", 0.500)))
-                    cy = int(gy + gh * float(tr_cfg.get("ry", 0.915)))
-                    min_x = gx + 8
-                    max_x = max(min_x, gx + gw - hud_w - 8)
-                    target_x = max(min_x, min(max_x, cx - hud_w // 2))
-                    target_y = max(gy + 4, min(gy + gh - hud_h - 4, cy - hud_h // 2))
+        moved = False
+        target_x, target_y = self.root.winfo_x(), self.root.winfo_y()
+        if trough_only_hidden:
+            if rect:
+                self.last_game_rect = rect
+        else:
+            self.root.update_idletasks()
+            hud_w = max(self.root.winfo_reqwidth(), 220 if native_slot else 360)
+            hud_h = max(self.root.winfo_reqheight(), 28)
+
+            if rect:
+                self.last_game_rect = rect
+                content_rect = hud_badges.compute_game_content_box(rect) or rect
+                gx, gy, gw, gh = content_rect
+                slot_key = self._get_active_position_slot(native_slot)
+                saved_xy = self._resolve_saved_slot_xy(slot_key, content_rect, hud_w, hud_h, min_y_pad=4)
+                if native_slot:
+                    use_bot = self._uses_bottom_trough()
+                    cust_off = self._trough_custom_offset if use_bot else self._top_slot_custom_offset
+                    if cust_off is not None:
+                        target_x = max(0, gx + cust_off[0])
+                        target_y = max(0, gy + cust_off[1])
+                    elif saved_xy is not None:
+                        target_x, target_y = saved_xy
+                    elif use_bot:
+                        tr_cfg = self.anchors.get("bottom_trough", {"rx": 0.500, "ry": 0.915})
+                        cx = int(gx + gw * float(tr_cfg.get("rx", 0.500)))
+                        cy = int(gy + gh * float(tr_cfg.get("ry", 0.915)))
+                        min_x = gx + 8
+                        max_x = max(min_x, gx + gw - hud_w - 8)
+                        target_x = max(min_x, min(max_x, cx - hud_w // 2))
+                        target_y = max(gy + 4, min(gy + gh - hud_h - 4, cy - hud_h // 2))
+                    else:
+                        ts_cfg = self.anchors.get("top_bar_slot", {"rx": 0.500, "ry": 0.095})
+                        cx = int(gx + gw * float(ts_cfg.get("rx", 0.500)))
+                        cy = int(gy + gh * float(ts_cfg.get("ry", 0.095)))
+                        min_x = gx + 8
+                        max_x = max(min_x, gx + gw - hud_w - 8)
+                        target_x = max(min_x, min(max_x, cx - hud_w // 2))
+                        target_y = max(gy + 4, min(gy + gh - hud_h - 4, cy - hud_h // 2))
                 else:
-                    ts_cfg = self.anchors.get("top_bar_slot", {"rx": 0.500, "ry": 0.095})
-                    cx = int(gx + gw * float(ts_cfg.get("rx", 0.500)))
-                    cy = int(gy + gh * float(ts_cfg.get("ry", 0.095)))
-                    min_x = gx + 8
-                    max_x = max(min_x, gx + gw - hud_w - 8)
-                    target_x = max(min_x, min(max_x, cx - hud_w // 2))
-                    target_y = max(gy + 4, min(gy + gh - hud_h - 4, cy - hud_h // 2))
-            else:
-                if self.custom_offset is not None:
-                    margin_r, margin_t = self.custom_offset
-                    target_x = max(0, gx + gw - hud_w - margin_r)
-                    target_y = max(0, gy + margin_t)
-                elif saved_xy is not None:
-                    target_x, target_y = saved_xy
-                elif self._active_view_mode == "initactor":
-                    min_x = gx + 8
-                    max_x = max(min_x, gx + gw - hud_w - 8)
-                    target_x = max(min_x, min(max_x, gx + (gw - hud_w) // 2))
-                    target_y = self._compute_initactor_default_y(
-                        content_rect,
-                        hud_h,
-                        base_y=max(0, gy + 12),
-                    )
+                    if self.custom_offset is not None:
+                        margin_r, margin_t = self.custom_offset
+                        target_x = max(0, gx + gw - hud_w - margin_r)
+                        target_y = max(0, gy + margin_t)
+                    elif saved_xy is not None:
+                        target_x, target_y = saved_xy
+                    elif self._active_view_mode == "initactor":
+                        min_x = gx + 8
+                        max_x = max(min_x, gx + gw - hud_w - 8)
+                        target_x = max(min_x, min(max_x, gx + (gw - hud_w) // 2))
+                        target_y = self._compute_initactor_default_y(
+                            content_rect,
+                            hud_h,
+                            base_y=max(0, gy + 12),
+                        )
+                    else:
+                        margin_r, margin_t = (14, 12)
+                        target_x = max(0, gx + gw - hud_w - margin_r)
+                        target_y = max(0, gy + margin_t)
+                if force or abs(self.root.winfo_x() - target_x) > 3 or abs(self.root.winfo_y() - target_y) > 3:
+                    self.root.geometry(f"+{target_x}+{target_y}")
+                    moved = True
+            elif force and self.manual_pos is None:
+                sw = self.root.winfo_screenwidth()
+                if self._active_view_mode == "initactor" or native_slot:
+                    target_x = max(0, (sw - hud_w) // 2)
                 else:
-                    margin_r, margin_t = (14, 12)
-                    target_x = max(0, gx + gw - hud_w - margin_r)
-                    target_y = max(0, gy + margin_t)
-            if force or abs(self.root.winfo_x() - target_x) > 3 or abs(self.root.winfo_y() - target_y) > 3:
+                    target_x = max(0, sw - hud_w - 30)
+                target_y = 96 if native_slot else 40
                 self.root.geometry(f"+{target_x}+{target_y}")
                 moved = True
-        elif force and self.manual_pos is None:
-            sw = self.root.winfo_screenwidth()
-            if self._active_view_mode == "initactor" or native_slot:
-                target_x = max(0, (sw - hud_w) // 2)
-            else:
-                target_x = max(0, sw - hud_w - 30)
-            target_y = 96 if native_slot else 40
-            self.root.geometry(f"+{target_x}+{target_y}")
-            moved = True
 
         if native_slot:
             if sync_badges is False:
@@ -1818,7 +1833,7 @@ class WindowsFloatingHUD(HUDControllerBase):
             elif rect and self._active_badge_specs:
                 need_reapply = (
                     force
-                    or not was_shown
+                    or (not was_shown and not trough_only_hidden)
                     or rect != prev_rect
                     or bool(sync_badges)
                     or any(
@@ -1850,6 +1865,11 @@ class WindowsFloatingHUD(HUDControllerBase):
         pill_lbl = getattr(self, "_slot_pill_lbl", None)
         card_row = getattr(self, "_card_header_row", None)
         if self._is_native_slot_mode():
+            if getattr(self, "_trough_hidden", False):
+                self._set_windows_visible(False, False, hide_badges=False)
+                if sync_badges is not False:
+                    self.sync_position_and_raise(force=False, sync_badges=sync_badges)
+                return
             raw_t = self.trough_markup or "HoopCoach｜实时参谋就绪"
             rendered_pill = self._render_native_slot_pill(raw_t)
             self._using_pill_visual = rendered_pill

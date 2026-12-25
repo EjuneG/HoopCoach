@@ -186,6 +186,7 @@ BLIZZARD_STORE_ITEM_FALLBACK: dict[int, dict] = {
     31130: {"name": "奇妙意识秘籍++", "cat": "stat", "orig_price": 70},
     31200: {"name": "牧场牛奶", "cat": "stamina", "orig_price": 70, "ps": 60, "stat_delta": 30},
     31202: {"name": "招牌三明治", "cat": "stat", "orig_price": 150},
+    31204: {"name": "自选三明治", "cat": "stat", "orig_price": 130},
     31206: {"name": "盲盒三明治", "cat": "stat", "orig_price": 60},
     31222: {"name": "买5赠礼(随机+20)", "cat": "stat", "orig_price": 0, "is_free_gift": True},
     31223: {"name": "神秘补给箱(随机+30)", "cat": "stat", "orig_price": 0, "is_free_gift": True},
@@ -2819,10 +2820,18 @@ def resolve_story_option_layout(ev_id: Any, ev_name: str, n_opts: int) -> str:
         if eid_s in _HORIZONTAL_THREE_OPTION_STORY_IDS:
             return "three_options"
         return "vertical_three_options"
+    ename_s = str(ev_name or "").strip()
     if (
         eid_s in _VERTICAL_TWO_OPTION_STORY_IDS
         or (910000 <= eid_num <= 919999)
         or (9100000 <= eid_num <= 9199999)
+        or (
+            "熟练度" not in ename_s
+            and (
+                (11000000 <= eid_num <= 39999999)
+                or bool(re.search(r"[·・][一二三四五1-5]$", ename_s))
+            )
+        )
     ):
         return "vertical_two_options"
     return "two_options"
@@ -2943,11 +2952,9 @@ def _build_badges_story_choice(ctx: dict) -> tuple[list[dict], str]:
                     "tail": True,
                     "font_scale": 0.92,
                 })
-    ev_t = _format_story_trough_title(adv.get("ev_name", "事件"))
-    rec_1 = strip_markup_to_clean_text(
-        (adv.get("recommendation") or "").splitlines()[0] if adv.get("recommendation") else ""
-    )
-    return specs, f"{ev_t}｜{rec_1}"
+    # 剧情选项页已由按钮正上方贴纸直接给出各选项 EV/收益，不再在顶栏重复挂老旧横幅
+    # （未知事件无贴纸时返回空串自然整组隐藏，不再弹出过期的『属性/技能优先』兜底条）
+    return specs, ""
 
 
 def _prepare_weekend_context(ctx: dict, mode: str) -> tuple[Optional[dict], list[dict], Optional[tuple[list[dict], str]]]:
@@ -4011,6 +4018,158 @@ def _collect_match_day_shop_parts(
     return parts
 
 
+def _fallback_final_match_shop_clearance(
+    state: dict,
+    catalog: dict,
+) -> dict:
+    """独立调用 hud_badges（未注册 ev_engine 回调）时的轻量本地背包兜底：严守预算上限、绝不平铺互斥商品。"""
+    gold_now = max(0, int((state or {}).get("gold", 0) or 0))
+    s_items = (state or {}).get("store_items") or []
+    free_gold_items: list[dict] = []
+    free_other_items: list[dict] = []
+    paid_cands: list[dict] = []
+    seen_ids: set[int] = set()
+    free_gold_bonus = 0
+
+    for it in s_items:
+        iid = int(it.get("id", 0) or 0)
+        inum = int(it.get("num", 0) or 0)
+        iprice = int(it.get("price", 0) or 0)
+        if iid <= 0 or inum <= 0 or bool(it.get("frozen", False)) or iid in seen_ids:
+            continue
+        meta_i = (catalog or {}).get(iid, {})
+        is_shira_sp = _is_legacy_shira_item_id(iid, state) and iprice <= 40
+        is_free_ok = iprice == 0 and _is_recommended_free_item_for_hud(it, state, catalog)
+        if is_free_ok:
+            seen_ids.add(iid)
+            nm = _resolve_store_item_label(iid, iprice, catalog, state)
+            gg = int(meta_i.get("gold_gain", 0) or 0)
+            entry_f = {
+                "id": iid,
+                "kind": "free_urgent" if gg > 0 else "free",
+                "name": nm,
+                "count": inum,
+                "price": 0,
+                "ev": 0.0,
+                "real_gain": 0.0,
+            }
+            if gg > 0:
+                free_gold_bonus += gg * inum
+                free_gold_items.append(entry_f)
+            else:
+                free_other_items.append(entry_f)
+            continue
+
+        if iprice <= 0:
+            continue
+
+        is_stat_paid = (
+            meta_i.get("cat") == "stat"
+            or meta_i.get("type") in ("stat", "stat_special")
+            or (meta_i.get("cat") == "stamina" and float(meta_i.get("stat_delta", 0) or 0) > 0.0)
+            or is_shira_sp
+        )
+        if not is_stat_paid:
+            continue
+        raw_g = meta_i.get("gain")
+        raw_p = meta_i.get("per_stat")
+        raw_sd = meta_i.get("stat_delta")
+        if is_shira_sp:
+            est_val = 95.0
+        elif raw_g is not None:
+            est_val = float(raw_g)
+        elif raw_p is not None:
+            mode_m = str(meta_i.get("mode") or "")
+            mult_m = 6.0 if mode_m == "all_6" else (2.0 if mode_m in ("rec_2", "dual_observed") else 1.0)
+            est_val = float(raw_p) * mult_m
+        elif raw_sd is not None and float(raw_sd) > 0.0:
+            est_val = float(raw_sd)
+        elif meta_i.get("mode") == "dual_observed":
+            continue
+        else:
+            est_val = float(iprice) * 0.4
+        if est_val <= 0.0:
+            continue
+        seen_ids.add(iid)
+        paid_cands.append({
+            "id": iid,
+            "name": _resolve_store_item_label(iid, iprice, catalog, state),
+            "num": inum,
+            "price": iprice,
+            "val": est_val,
+        })
+
+    eff_gold = gold_now + free_gold_bonus
+    paid_cands = [c for c in paid_cands if c["price"] <= eff_gold]
+    paid_cands.sort(key=lambda x: (-(x["val"] / max(1, x["price"])), -x["val"], x["id"]))
+    paid_cands = paid_cands[:12]
+
+    best_key = (0.0, 0, 0, ())
+    best_picked: list[dict] = []
+    best_spent = 0
+
+    def _dfs(idx: int, rem_g: int, acc_v: float, spent_g: int, qty: int, picked: list[dict]) -> None:
+        nonlocal best_key, best_picked, best_spent
+        if idx >= len(paid_cands) or rem_g <= 0:
+            if picked:
+                ck = (round(acc_v, 2), -spent_g, -qty, tuple(-int(x["id"]) for x in picked))
+                if ck > best_key:
+                    best_key = ck
+                    best_picked = [dict(x) for x in picked]
+                    best_spent = spent_g
+            return
+        _dfs(idx + 1, rem_g, acc_v, spent_g, qty, picked)
+        c = paid_cands[idx]
+        max_c = min(int(c["num"]), rem_g // int(c["price"]))
+        for cnt in range(1, max_c + 1):
+            picked.append({
+                "id": c["id"],
+                "kind": "stat",
+                "name": c["name"],
+                "count": cnt,
+                "price": c["price"],
+                "ev": round(c["val"] * cnt, 1),
+                "real_gain": 0.0,
+            })
+            _dfs(idx + 1, rem_g - cnt * c["price"], acc_v + c["val"] * cnt, spent_g + cnt * c["price"], qty + cnt, picked)
+            picked.pop()
+
+    if paid_cands and eff_gold > 0:
+        _dfs(0, eff_gold, 0.0, 0, 0, [])
+
+    best_picked.sort(key=lambda x: (-float(x.get("ev", 0.0)), -int(x.get("price", 0)) * int(x.get("count", 1)), int(x.get("id", 0))))
+    return {
+        "gold": gold_now,
+        "effective_gold": eff_gold,
+        "free_gold_bonus": free_gold_bonus,
+        "cost": best_spent,
+        "rem_gold": max(0, eff_gold - best_spent),
+        "ev": round(best_key[0], 1),
+        "real_gain": 0.0,
+        "gift_triggered": [],
+        "items": free_gold_items + free_other_items + best_picked,
+    }
+
+
+def _resolve_final_match_clearance_plan(
+    state: dict,
+    catalog: dict,
+    *,
+    strategy: Optional[dict] = None,
+    plan_fn: Optional[Callable] = None,
+) -> dict:
+    """获取终局决赛清仓最优购买方案（优先复用 ev_engine 单源真值，未注册时回退轻量本地背包）。"""
+    cb = plan_fn if callable(plan_fn) else get_registered_hud_callback("plan_final_match_shop_clearance_fn")
+    if callable(cb):
+        try:
+            res = _call_with_optional_strategy(cb, state, strategy=strategy)
+            if isinstance(res, dict) and isinstance(res.get("items"), list):
+                return res
+        except Exception:
+            pass
+    return _fallback_final_match_shop_clearance(state, catalog)
+
+
 def _build_badges_match_ready(ctx: dict) -> tuple[list[dict], str]:
     state = ctx["state"]
     anc = ctx["anc"]
@@ -4024,31 +4183,61 @@ def _build_badges_match_ready(ctx: dict) -> tuple[list[dict], str]:
     is_final_match = _is_final_match_round(state)
     match_tag = "决赛日" if is_final_match else "比赛日"
 
-    gold_now = int(state.get("gold", 0) or 0)
-    s_items = state.get("store_items") or []
-    buyable_final = []
-    free_items = []
-    for it in s_items:
-        iid, inum, iprice = int(it.get("id", 0)), int(it.get("num", 0)), int(it.get("price", 0))
-        if inum <= 0 or bool(it.get("frozen", False)):
-            continue
-        if iprice == 0:
-            if _is_recommended_free_item_for_hud(it, state, catalog) and not _is_blizzard_deferred_free_gift_for_hud(it, state, catalog):
-                free_items.append(_resolve_store_item_label(iid, iprice, catalog, state))
-        elif is_final_match and iprice <= gold_now:
-            meta_i = catalog.get(iid, {})
-            if (
-                meta_i.get("cat") == "stat"
-                or meta_i.get("type") in ("stat", "stat_special")
-                or (_is_legacy_shira_item_id(iid, state) and iprice <= 40)
-            ):
-                buyable_final.append((_resolve_store_item_label(iid, iprice, catalog, state), iprice))
-
     need_shop = False
     match_shop_parts: list[str] = []
-    if show_shop and is_final_match and free_items:
-        match_shop_parts.append(f"0金 {clean_store_item_display_name(free_items[0])}")
+    final_plan: Optional[dict] = None
+    free_items: list[str] = []
+
+    if show_shop and is_final_match:
+        final_plan = _resolve_final_match_clearance_plan(
+            state,
+            catalog,
+            strategy=ctx.get("strategy"),
+            plan_fn=ctx.get("plan_final_match_shop_clearance_fn"),
+        )
+        plan_items = final_plan.get("items") or []
+        free_plan = [x for x in plan_items if int(x.get("price", 0) or 0) == 0]
+        paid_plan = [x for x in plan_items if int(x.get("price", 0) or 0) > 0]
+        free_items = [str(x.get("name") or "") for x in free_plan if x.get("name")]
+
+        if paid_plan:
+            need_shop = True
+            plan_cost = int(final_plan.get("cost", 0) or 0)
+            total_qty = sum(max(1, int(x.get("count", 1) or 1)) for x in plan_items)
+            if len(paid_plan) == 1 and not free_plan:
+                p0 = paid_plan[0]
+                cnt_s = f"×{int(p0['count'])}" if int(p0.get("count", 1) or 1) > 1 else ""
+                shop_right = f"买 {clean_store_item_display_name(str(p0.get('name') or ''))}{cnt_s} · {plan_cost}金"
+            else:
+                shop_right = f"买{total_qty}件 · 花{plan_cost}金"
+            specs.append({
+                "left": "决赛清仓",
+                "right": shop_right,
+                "rx": float(sh_btn.get("badge_rx", 0.862)),
+                "ry": float(sh_btn.get("badge_ry", 0.215)),
+                "anchor": "right",
+                "style": "shop",
+            })
+        elif free_items:
+            need_shop = True
+            match_shop_parts.append(f"0金 {clean_store_item_display_name(free_items[0])}")
+            specs.append({
+                "left": "商店",
+                "right": match_shop_parts[0],
+                "rx": float(sh_btn.get("badge_rx", 0.862)),
+                "ry": float(sh_btn.get("badge_ry", 0.215)),
+                "anchor": "right",
+                "style": "shop",
+            })
     elif show_shop and not is_final_match:
+        s_items = state.get("store_items") or []
+        for it in s_items:
+            iid, inum, iprice = int(it.get("id", 0)), int(it.get("num", 0)), int(it.get("price", 0))
+            if inum <= 0 or bool(it.get("frozen", False)):
+                continue
+            if iprice == 0:
+                if _is_recommended_free_item_for_hud(it, state, catalog) and not _is_blizzard_deferred_free_gift_for_hud(it, state, catalog):
+                    free_items.append(_resolve_store_item_label(iid, iprice, catalog, state))
         match_shop_parts = _collect_match_day_shop_parts(
             state,
             catalog,
@@ -4056,28 +4245,17 @@ def _build_badges_match_ready(ctx: dict) -> tuple[list[dict], str]:
             free_items,
             strategy=ctx.get("strategy"),
         )
-
-    if show_shop and match_shop_parts:
-        need_shop = True
-        shop_right = " · ".join(match_shop_parts[:2])
-        specs.append({
-            "left": "商店",
-            "right": shop_right,
-            "rx": float(sh_btn.get("badge_rx", 0.862)),
-            "ry": float(sh_btn.get("badge_ry", 0.215)),
-            "anchor": "right",
-            "style": "shop",
-        })
-    elif show_shop and is_final_match and buyable_final:
-        need_shop = True
-        specs.append({
-            "left": "决赛清仓",
-            "right": f"花光{gold_now}金买属性",
-            "rx": float(sh_btn.get("badge_rx", 0.862)),
-            "ry": float(sh_btn.get("badge_ry", 0.215)),
-            "anchor": "right",
-            "style": "shop",
-        })
+        if match_shop_parts:
+            need_shop = True
+            shop_right = " · ".join(match_shop_parts[:2])
+            specs.append({
+                "left": "商店",
+                "right": shop_right,
+                "rx": float(sh_btn.get("badge_rx", 0.862)),
+                "ry": float(sh_btn.get("badge_ry", 0.215)),
+                "anchor": "right",
+                "style": "shop",
+            })
 
     specs.append({
         "left": f"★ {match_tag}",
@@ -4088,8 +4266,8 @@ def _build_badges_match_ready(ctx: dict) -> tuple[list[dict], str]:
         "style": "best",
         "tail": True,
     })
-    if is_final_match and need_shop:
-        trough_line = f"{match_tag}｜先清商店花光{gold_now}金再开赛"
+    if is_final_match and need_shop and final_plan and int(final_plan.get("cost", 0) or 0) > 0:
+        trough_line = f"{match_tag}｜先清商店花{int(final_plan['cost'])}金再开赛"
     elif need_shop and free_items and len(match_shop_parts) == 1:
         trough_line = f"{match_tag}｜0金免费领完直接开赛"
     elif need_shop:
@@ -4342,11 +4520,24 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
             step_ry=0.044,
         )
 
-    def _finish(items: list[dict], *, final_gold: Optional[int] = None) -> tuple[list[dict], str]:
+    def _finish(
+        items: list[dict],
+        *,
+        final_gold: Optional[int] = None,
+        final_cost: Optional[int] = None,
+    ) -> tuple[list[dict], str]:
         checklist_specs = _build_store_checklist_specs(items, rx=0.5, ry=checklist_ry, max_slots=4)
         all_specs = list(blz_specs) + checklist_specs
         if final_gold is not None:
-            return all_specs, f"决赛清仓｜余 {int(final_gold)} 金"
+            if items:
+                total_qty = sum(max(1, int(it.get("count", 1) or 1)) for it in items)
+                cost_v = int(final_cost or 0)
+                if cost_v > 0:
+                    return all_specs, f"决赛清仓｜买{total_qty}件 · 花{cost_v}金"
+                return all_specs, f"决赛清仓｜免费领{total_qty}件"
+            if int(final_gold) > 0:
+                return all_specs, f"决赛清仓｜余{int(final_gold)}金 · 可开赛"
+            return all_specs, "决赛清仓｜已清完"
         if items:
             total_qty = sum(max(1, int(it.get("count", 1) or 1)) for it in items)
             return all_specs, f"商店｜待买 {total_qty} 件"
@@ -4354,37 +4545,20 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
             return all_specs, "商店｜赠礼留周末领"
         return all_specs, "商店｜暂无必买"
 
-    # 1. 终局决赛清仓
+    # 1. 终局决赛清仓（走精确背包求解，只展示当前预算下唯一最优购买组合）
     if _is_final_match_round(state):
         gold_now = int(state.get("gold", 0) or 0)
-        s_items = state.get("store_items") or []
-        final_free: list[dict] = []
-        final_paid: list[dict] = []
-        seen_ids: set[int] = set()
-        for it in s_items:
-            iid = int(it.get("id", 0) or 0)
-            inum = int(it.get("num", 0) or 0)
-            iprice = int(it.get("price", 0) or 0)
-            if inum <= 0 or bool(it.get("frozen", False)) or iprice > gold_now or iid in seen_ids:
-                continue
-            meta_i = catalog.get(iid, {})
-            is_shira_sp = _is_legacy_shira_item_id(iid, state) and iprice <= 40
-            is_free_ok = iprice == 0 and _is_recommended_free_item_for_hud(it, state, catalog)
-            if (
-                is_free_ok
-                or meta_i.get("cat") == "stat"
-                or meta_i.get("type") in ("stat", "stat_special")
-                or is_shira_sp
-            ):
-                seen_ids.add(iid)
-                nm = _resolve_store_item_label(iid, iprice, catalog, state)
-                if is_free_ok:
-                    final_free.append({"id": iid, "kind": "free", "name": nm, "count": inum, "price": 0})
-                else:
-                    max_aff = min(inum, gold_now // iprice) if iprice > 0 else inum
-                    final_paid.append({"id": iid, "kind": "stat", "name": nm, "count": max(1, max_aff), "price": iprice})
-        final_paid.sort(key=lambda x: -int(x.get("price", 0) or 0))
-        return _finish(final_free + final_paid, final_gold=gold_now)
+        plan = _resolve_final_match_clearance_plan(
+            state,
+            catalog,
+            strategy=strategy,
+            plan_fn=ctx.get("plan_final_match_shop_clearance_fn"),
+        )
+        return _finish(
+            plan.get("items") or [],
+            final_gold=gold_now,
+            final_cost=int(plan.get("cost", 0) or 0),
+        )
 
     # 2. 周末进店（严格与 DP recommended_shop_buys 同源）
     if int(state.get("round_type", 1) or 1) == 2 and last_wk_adv:
@@ -4623,6 +4797,7 @@ def build_badges_for_mode(
     store_item_catalog: Optional[dict] = None,
     extract_weekday_shop_badge_fn: Optional[Callable] = None,
     extract_weekday_shop_items_fn: Optional[Callable] = None,
+    plan_final_match_shop_clearance_fn: Optional[Callable] = None,
     format_weekday_hud_tips_fn: Optional[Callable] = None,
     format_weekday_shop_tip_fn: Optional[Callable] = None,
     get_whistle_step_fn: Optional[Callable] = None,
@@ -4655,6 +4830,7 @@ def build_badges_for_mode(
         "explicit_shop_tip_fn": format_weekday_shop_tip_fn,
         "extract_weekday_shop_badge_fn": extract_weekday_shop_badge_fn or get_registered_hud_callback("extract_weekday_shop_badge_fn"),
         "extract_weekday_shop_items_fn": extract_weekday_shop_items_fn or get_registered_hud_callback("extract_weekday_shop_items_fn"),
+        "plan_final_match_shop_clearance_fn": plan_final_match_shop_clearance_fn or get_registered_hud_callback("plan_final_match_shop_clearance_fn"),
         "format_weekday_hud_tips_fn": format_weekday_hud_tips_fn or get_registered_hud_callback("format_weekday_hud_tips_fn"),
         "format_weekday_shop_tip_fn": format_weekday_shop_tip_fn or get_registered_hud_callback("format_weekday_shop_tip_fn"),
         "get_whistle_step_fn": get_whistle_step_fn or get_registered_hud_callback("get_whistle_step_fn"),

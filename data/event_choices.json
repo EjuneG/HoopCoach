@@ -337,14 +337,15 @@
         "label": "选项1(婉拒加练·⚡精力+10)"
       },
       "2": {
-        "count": 0,
+        "count": 1,
         "effect_id": 439,
         "ps": 0,
         "coins": 0,
-        "props": {},
+        "props": {
+          "104": 10
+        },
         "max_props": {},
-        "label": "选项2(陪同加练·💪属性+5~10+队友成长)",
-        "est_stat_ev": 18.0
+        "label": "选项2(陪同加练·💪属性+5~10+队友成长)"
       }
     }
   },
@@ -439,7 +440,7 @@
         "label": "选项1(陪同加练·💪属性+5~10+队友成长)"
       },
       "2": {
-        "count": 18,
+        "count": 19,
         "effect_id": 392,
         "ps": 10,
         "coins": 0,
@@ -2429,7 +2430,7 @@
         "max_props": {}
       },
       "3": {
-        "count": 4,
+        "count": 8,
         "effect_id": 6110006,
         "ps": 0,
         "coins": 40,
@@ -2451,15 +2452,15 @@
         "random_max_prop": 100
       },
       "2": {
-        "count": 7,
+        "count": 10,
         "effect_id": 6110010,
-        "ps": 68,
+        "ps": 70,
         "coins": 0,
         "props": {},
         "max_props": {}
       },
       "3": {
-        "count": 3,
+        "count": 4,
         "effect_id": 6110012,
         "ps": 0,
         "coins": 50,
@@ -2472,7 +2473,7 @@
     "name": "薪火之灯-100熟练度",
     "branches": {
       "2": {
-        "count": 9,
+        "count": 13,
         "effect_id": 6110016,
         "ps": 70,
         "coins": 0,
@@ -2484,19 +2485,6 @@
         "effect_id": 6110018,
         "ps": 0,
         "coins": 50,
-        "props": {},
-        "max_props": {}
-      }
-    }
-  },
-  "5200290": {
-    "name": "岚山吟子圣诞事件",
-    "branches": {
-      "2": {
-        "count": 1,
-        "effect_id": null,
-        "ps": 30,
-        "coins": 0,
         "props": {},
         "max_props": {}
       }
@@ -2570,6 +2558,110 @@
         "ps": 10,
         "coins": 0,
         "props": {},
+        "max_props": {}
+      }
+    }
+  },
+  "36004010": {
+    "name": "瓶中青芽·一",
+    "branches": {
+      "1": {
+        "count": 1,
+        "effect_id": 1,
+        "ps": 0,
+        "coins": 0,
+        "props": {
+          "102": 20
+        },
+        "max_props": {}
+      }
+    }
+  },
+  "36004011": {
+    "name": "瓶中青芽·二",
+    "branches": {
+      "1": {
+        "count": 1,
+        "effect_id": 1,
+        "ps": 0,
+        "coins": 0,
+        "props": {
+          "102": 20
+        },
+        "max_props": {}
+      }
+    }
+  },
+  "31003016": {
+    "name": "充能汉堡·一",
+    "branches": {
+      "1": {
+        "count": 1,
+        "effect_id": 1,
+        "ps": 0,
+        "coins": 0,
+        "props": {
+          "104": 40
+        },
+        "max_props": {}
+      }
+    }
+  },
+  "31003017": {
+    "name": "充能汉堡·二",
+    "branches": {
+      "1": {
+        "count": 1,
+        "effect_id": 1,
+        "ps": 0,
+        "coins": 0,
+        "props": {
+          "104": 20
+        },
+        "max_props": {}
+      }
+    }
+  },
+  "31003018": {
+    "name": "充能汉堡·三",
+    "branches": {
+      "1": {
+        "count": 1,
+        "effect_id": 1,
+        "ps": 0,
+        "coins": 0,
+        "props": {
+          "102": 15,
+          "104": 15
+        },
+        "max_props": {}
+      }
+    }
+  },
+  "9104727": {
+    "name": "日向巡训练后加训",
+    "branches": {
+      "2": {
+        "count": 1,
+        "effect_id": 392,
+        "ps": 10,
+        "coins": 0,
+        "props": {},
+        "max_props": {}
+      }
+    }
+  },
+  "15028": {
+    "name": "名雪加练事件",
+    "branches": {
+      "2": {
+        "count": 1,
+        "effect_id": 439,
+        "ps": 0,
+        "coins": 0,
+        "props": {
+          "104": 5
+        },
         "max_props": {}
       }
     }

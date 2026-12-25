@@ -219,6 +219,53 @@ class TestCut1StatScaleAndCapTruncation(unittest.TestCase):
             f"毕业无剩余训练时上限应归零推选1: {adv_burst_r48['scored_options']}",
         )
 
+        # 全器材冒头二选一覆盖（36004010 瓶中青芽·一 / 31003027 千金一掷·三 / 未来未收录新器材）：
+        # 低精力(40/130)下绝不得退回『低精力续航/精力+15~30』误导文案，严格在属性 vs 属性上限间算 EV
+        self.assertEqual(lc.classify_shared_story_event("36004010", "瓶中青芽·一"), "equip_burst")
+        self.assertEqual(lc.classify_shared_story_event("39009010", "未来新器材·一"), "equip_burst")
+        self.assertNotEqual(lc.classify_shared_story_event("70", "器材加成-70熟练度"), "equip_burst")
+        self.assertNotEqual(lc.classify_shared_story_event("6101004", "薪火之灯-70熟练度"), "equip_burst")
+
+        st_low_ps = _make_state(exp_round=18, round_no=12, ps=40)
+        st_low_ps["props"] = {101: 600, 102: 600, 103: 600, 104: 600, 105: 600, 106: 600}
+        st_low_ps["prop_max"] = {101: 1600, 102: 1600, 103: 1600, 104: 1600, 105: 1600, 106: 1600}
+        # 1) 瓶中青芽·一 首次未入库时自动识别弹跳(102)属性 vs 上限
+        adv_bud_unseen = lc.evaluate_story_event("36004010", "瓶中青芽·一", st_low_ps, self.strategy, {})
+        self.assertEqual({o["b_idx"] for o in adv_bud_unseen["scored_options"]}, {"1", "2"})
+        self.assertEqual(adv_bud_unseen["scored_options"][0]["b_idx"], "1")
+        self.assertNotIn("低精力续航", adv_bud_unseen["recommendation"])
+        self.assertNotIn("精力+15", adv_bud_unseen["recommendation"])
+        self.assertIn("弹跳", adv_bud_unseen["scored_options"][0]["effects"])
+        # 2) 瓶中青芽·一 已观测 b1=+20 时对偶补全 b2 上限+20（不虚胀为+40），近顶切选上限
+        bud_db = {
+            "36004010": {
+                "name": "瓶中青芽·一",
+                "branches": {"1": {"count": 1, "effect_id": 1, "ps": 0, "coins": 0, "props": {"102": 20}, "max_props": {}}},
+            }
+        }
+        st_bud_cap = lc.clone_state_snapshot(st_low_ps)
+        st_bud_cap["props"][102] = 1520
+        adv_bud_cap = lc.evaluate_story_event("36004010", "瓶中青芽·一", st_bud_cap, self.strategy, bud_db)
+        self.assertEqual(adv_bud_cap["scored_options"][0]["b_idx"], "2")
+        self.assertIn("弹跳上限+20", adv_bud_cap["scored_options"][0]["effects"])
+        # 3) 多属性器材（千金一掷·三 101+106）完整对偶镜像双维上限
+        multi_db = {
+            "31003027": {
+                "name": "千金一掷·三",
+                "branches": {
+                    "1": {"count": 1, "effect_id": 1, "ps": 0, "coins": 0, "props": {"101": 15, "106": 30}, "max_props": {}}
+                },
+            }
+        }
+        br_multi = lc.infer_event_branches("31003027", "千金一掷·三", multi_db, state=st_low_ps)
+        self.assertEqual(br_multi["2"]["max_props"], {"101": 15, "106": 30})
+        # 4) 未来全新未入库器材：即使查不到单维属性，也恒按 属性 vs 属性上限 算分，绝不输出回体兜底
+        adv_future = lc.evaluate_story_event("39009010", "未来新器材·一", st_low_ps, self.strategy, {})
+        self.assertEqual({o["b_idx"] for o in adv_future["scored_options"]}, {"1", "2"})
+        self.assertEqual(adv_future["scored_options"][0]["b_idx"], "1")
+        self.assertNotIn("低精力续航", adv_future["recommendation"])
+        self.assertNotIn("精力+15", adv_future["recommendation"])
+
         # 上限增量严格单调性：低剩余训练(rem=1)近顶(1580/1600)时 +40 < +80 < +130 严格递增
         st_cap_mono = _make_state(exp_round=46, round_no=28, ps=90)
         st_cap_mono["props"] = {101: 1580, 102: 1300, 103: 1300, 104: 1300, 105: 1300, 106: 1300}
@@ -3050,9 +3097,16 @@ class TestFridayAndZeroFailShieldVpsFixes(unittest.TestCase):
             1,
         )
 
-        for ev_id, ev_name in (("81001", "澪奈集训事件"), ("5200186", "希雅集训事件")):
+        for ev_id, ev_name in (
+            ("81001", "澪奈集训事件"),
+            ("5200186", "希雅集训事件"),
+            ("5200290", "岚山吟子圣诞事件"),
+            ("9104720", "日向巡圣诞事件"),
+        ):
+            self.assertEqual(lc.classify_shared_story_event(ev_id, ev_name), "camp_r10")
             adv = lc.evaluate_story_event(ev_id, ev_name, st_r10, self.strategy, {})
             opts = {o["b_idx"]: o for o in adv["scored_options"]}
+            self.assertEqual(set(opts.keys()), {"1", "2", "3"})
             self.assertAlmostEqual(opts["1"]["ev"], exp_b1_ev, places=1)
             self.assertNotIn("精力-20", opts["1"]["effects"])
             self.assertNotIn("比赛/属性", opts["1"]["effects"])
@@ -3064,6 +3118,51 @@ class TestFridayAndZeroFailShieldVpsFixes(unittest.TestCase):
             self.assertIn("精力+30", opts["2"]["effects"])
             self.assertIn("金币+30", opts["3"]["effects"])
             self.assertAlmostEqual(opts["3"]["ev"], 11.4, places=1)
+            # HUD 贴纸应完整贴出 3 条选项，且顶栏返回空串不挂过时横条
+            specs, trough = hud_badges.build_badges_for_mode(
+                "story_choice",
+                st_r10,
+                hud_config={"recommendations": {"story": True}, "show_secondary_badges": True},
+                last_story_adv=adv,
+                anchors=hud_badges.load_ui_anchor_coords(),
+            )
+            self.assertEqual(len(specs), 3)
+            self.assertEqual(trough, "")
+
+        # R30/R36 新年事件（如 9104722 日向巡新年事件）同样归类为 wish_r36 并完整出齐 3 条贴纸、无顶栏横条
+        st_r30 = lc.clone_state_snapshot(st_r10)
+        st_r30["main_char_id"] = 1047
+        st_r30["exp_round"] = 30
+        self.assertEqual(lc.classify_shared_story_event("9104722", "日向巡新年事件"), "wish_r36")
+        adv_ny = lc.evaluate_story_event("9104722", "日向巡新年事件", st_r30, self.strategy, {})
+        opts_ny = {o["b_idx"]: o for o in adv_ny["scored_options"]}
+        self.assertEqual(set(opts_ny.keys()), {"1", "2", "3"})
+        self.assertIn("精力+40", opts_ny["2"]["effects"])
+        self.assertIn("金币+50", opts_ny["3"]["effects"])
+        specs_ny, trough_ny = hud_badges.build_badges_for_mode(
+            "story_choice",
+            st_r30,
+            hud_config={"recommendations": {"story": True}, "show_secondary_badges": True},
+            last_story_adv=adv_ny,
+            anchors=hud_badges.load_ui_anchor_coords(),
+        )
+        self.assertEqual(len(specs_ny), 3)
+        self.assertEqual(trough_ny, "")
+
+        # 未知新剧情事件（无已观测分支）：不挂贴纸、也不弹过期『属性/技能优先』顶栏横条
+        adv_unknown = lc.evaluate_story_event("9999999", "未知测试剧情", st_r10, self.strategy, {})
+        specs_unk, trough_unk = hud_badges.build_badges_for_mode(
+            "story_choice",
+            st_r10,
+            hud_config={"recommendations": {"story": True}, "show_secondary_badges": True},
+            last_story_adv=adv_unknown,
+            anchors=hud_badges.load_ui_anchor_coords(),
+        )
+        self.assertEqual(specs_unk, [])
+        self.assertEqual(trough_unk, "")
+        # 角色专属心愿链（910xxxx 非固定日程名）仍严格归类为 char_wish，不被误伤
+        self.assertEqual(lc.classify_shared_story_event("9104601", "古典乐爱好者"), "char_wish")
+        self.assertEqual(lc.classify_shared_story_event("9104607", "河神的祝福"), "char_wish")
 
         # 低体场景选1亦绝不扣体（EV 与高体严格相等），不因 ps=40 被扣成负分
         st_low_ps = lc.clone_state_snapshot(st_r10)

@@ -459,6 +459,14 @@ _ACTIVE_FOCUS_SOURCE_SIG: Optional[tuple[str, Optional[tuple[int, int]], int]] =
 
 
 _EQUIP_PREF_STAT_CACHE: Optional[dict[int, int]] = None
+_EQUIP_PREF_STAT_BY_NAME_CACHE: Optional[dict[str, int]] = None
+# 已实机验真擅长属性但尚未正式入表 equipment_guide_db.json 的新器材兜底（仅做属性/事件识别，不编造完整器材库条目）
+_VERIFIED_EXTRA_EQUIP_PREF_BY_ID: dict[int, int] = {
+    36004: 102,  # 瓶中青芽（实机截图+12-26 日志 36004010 实锤：SSR 弹跳）
+}
+_VERIFIED_EXTRA_EQUIP_PREF_BY_NAME: dict[str, int] = {
+    "瓶中青芽": 102,
+}
 
 
 FOCUS_STAT_ALIASES = {
@@ -1574,11 +1582,11 @@ for _rk, _rlabel, _rdesc, _raliases in HUD_RECOMMENDATION_SPECS:
         _HUD_REC_ALIAS_MAP[_ra.lower()] = _rk
 
 
-def _get_equip_pref_stat(cfg_id: int) -> int:
-    """懒加载器材 cfg_id -> 擅长训练属性 ID (101..106) 映射，供专项特化联动器材彩圈期权使用。"""
-    global _EQUIP_PREF_STAT_CACHE
-    if _EQUIP_PREF_STAT_CACHE is None:
-        mp: dict[int, int] = {}
+def _load_equip_pref_caches() -> tuple[dict[int, int], dict[str, int]]:
+    global _EQUIP_PREF_STAT_CACHE, _EQUIP_PREF_STAT_BY_NAME_CACHE
+    if _EQUIP_PREF_STAT_CACHE is None or _EQUIP_PREF_STAT_BY_NAME_CACHE is None:
+        mp_id: dict[int, int] = dict(_VERIFIED_EXTRA_EQUIP_PREF_BY_ID)
+        mp_nm: dict[str, int] = dict(_VERIFIED_EXTRA_EQUIP_PREF_BY_NAME)
         guide_f = os.path.join(BASE_DIR, "data", "equipment_guide_db.json")
         try:
             if os.path.exists(guide_f):
@@ -1587,12 +1595,39 @@ def _get_equip_pref_stat(cfg_id: int) -> int:
                 for k_s, eq in (gd.get("equipments") or {}).items():
                     pref_nm = str(eq.get("preferred_training") or "").strip()
                     st_id = STAT_NAME_TO_ID.get(pref_nm, 0)
-                    if st_id and str(k_s).isdigit():
-                        mp[int(k_s)] = st_id
+                    if st_id:
+                        if str(k_s).isdigit():
+                            mp_id[int(k_s)] = st_id
+                        eq_nm = str(eq.get("name") or "").strip()
+                        if eq_nm:
+                            mp_nm[eq_nm] = st_id
         except Exception as exc:
             storage_io.log_throttled_error("live_coach.get_equip_pref_stat", exc, context=guide_f)
-        _EQUIP_PREF_STAT_CACHE = mp
-    return _EQUIP_PREF_STAT_CACHE.get(int(cfg_id), 0)
+        _EQUIP_PREF_STAT_CACHE = mp_id
+        _EQUIP_PREF_STAT_BY_NAME_CACHE = mp_nm
+    return _EQUIP_PREF_STAT_CACHE, _EQUIP_PREF_STAT_BY_NAME_CACHE
+
+
+def _get_equip_pref_stat(cfg_id: int) -> int:
+    """懒加载器材 cfg_id -> 擅长训练属性 ID (101..106) 映射，供专项特化联动器材彩圈期权使用。"""
+    mp_id, _ = _load_equip_pref_caches()
+    return mp_id.get(int(cfg_id), 0)
+
+
+def _get_equip_pref_stat_by_name(ev_name: str) -> int:
+    """按器材名（支持「器材名·一/二/三」前缀）反查擅长属性 ID (101..106)，仅精确匹配器材全名防误伤无关剧情。"""
+    raw = str(ev_name or "").strip()
+    if not raw or "熟练度" in raw:
+        return 0
+    _, mp_nm = _load_equip_pref_caches()
+    if raw in mp_nm:
+        return mp_nm[raw]
+    for sep in ("·", "・", "-", "—"):
+        if sep in raw:
+            prefix = raw.split(sep, 1)[0].strip()
+            if prefix and prefix in mp_nm:
+                return mp_nm[prefix]
+    return 0
 
 
 def _sync_active_focus_from_cfg(
@@ -2696,7 +2731,7 @@ BLIZZARD_LAMP_3STAR_GIFTS: dict[str, dict[int, dict]] = {
     },
 }
 
-# 雪原商店 97 种 31xxx 道具目录（31000～31130 与老剧本 92 种严格 1:1 双射 + 31200/31202/31206/31222/31223；12/24～12/25 实机日志与截图双交叉全量验真）
+# 雪原商店 98 种 31xxx 道具目录（31000～31130 与老剧本 92 种严格 1:1 双射 + 31200/31202/31204/31206/31222/31223；12/24～12/26 实机日志与截图双交叉全量验真）
 # 重要：每项必须保留 orig_price（岚山吟子补货判定严格看 orig_price > 0，绝不看折后价！）
 # 三系 PPA 精确公式：floor(base * (1 + ppa / 100)) -> >=1200 再 //2
 BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
@@ -3461,6 +3496,20 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "verified_from_log": True,
         "desc": "🥪全属性+13（六维共+78，150金，实机截图确认吃商店PPA橙色泡泡+1）",
     },
+    31204: {
+        "name": "自选三明治",
+        "cat": "stat",
+        "orig_price": 130,
+        "mode": "rec_2",
+        "stat": 0,
+        "per_stat": 40,
+        "gain": 80,
+        "uses_store_ppa": True,
+        "ppa_bucket": 3,
+        "tier": "T0",
+        "verified_from_log": True,
+        "desc": "🥪两个推荐属性各+40（共+80，130金，12/26 R36实机截图+日志实锤：sPPA[2]=60%/sPPA[3]=55%时卡面+40(+22)，确认吃商店PPA[3]）",
+    },
     31206: {
         "name": "盲盒三明治",
         "cat": "stat",
@@ -3729,6 +3778,7 @@ normalize_focus_dict = _normalize_focus_dict
 sync_active_focus_from_cfg = _sync_active_focus_from_cfg
 refresh_active_focus_if_stale = _refresh_active_focus_if_stale
 get_equip_pref_stat = _get_equip_pref_stat
+get_equip_pref_stat_by_name = _get_equip_pref_stat_by_name
 EQUIP_POOL_CACHE = _EQUIP_POOL_CACHE
 get_whistle_awake_level = _get_whistle_awake_level
 MOCHIZUKI_PS_THRESH_BY_LV = _MOCHIZUKI_PS_THRESH_BY_LV

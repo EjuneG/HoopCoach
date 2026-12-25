@@ -1044,6 +1044,21 @@ class TestBlizzardWeekendShopGashaMinigame(unittest.TestCase):
             prop_max={k: (1800 if k in rec_ids else 2200) for k in range(101, 107)},
         )
         self.assertEqual(ev.estimate_potion_stat_ev(meta_200, st_milk_rec_full), 0.0)
+        # 31204 自选三明治（原价130金 两个推荐属性各+40，12/26 R36 实机截图+日志：sPPA[2]=60%/sPPA[3]=55% 时卡面+40(+22)，确认吃 PPA[3]）
+        meta_204 = ev._get_store_item_meta(31204, st_ppa)
+        self.assertIsNotNone(meta_204)
+        self.assertEqual(meta_204["name"], "自选三明治")
+        self.assertTrue(ev.is_blizzard_item_restockable({"id": 31204, "price": 125, "num": 1}, st_ppa))
+        st_204_real = dict(
+            st_ppa,
+            store_ppa={0: 40, 1: 40, 2: 60, 3: 55, 4: 55, 5: 55},
+            store_extra_effect_pct=0,
+            props={k: 950 for k in range(101, 107)},
+            prop_max={k: 2100 for k in range(101, 107)},
+        )
+        r_204 = ev.calc_shop_stat_item_ev(31204, st_204_real, strategy=strat)
+        # 两个推荐属性各 floor(40 * 1.55) = 62，合计实收 124（若误用 PPA[2]=60% 则会错算为 128）
+        self.assertAlmostEqual(r_204["real_gain"], 124.0, places=6)
         # 31206 盲盒三明治（60金 随机1属性+40，12/25 实机截图+日志：sPPA=30% + eff66=12% 过1200 实收 floor(40*1.42)//2 = +28）
         meta_206 = ev._get_store_item_meta(31206, st_ppa)
         self.assertIsNotNone(meta_206)
@@ -1410,6 +1425,54 @@ class TestBlizzardSnowLanternEconomyAndBlindGasha(unittest.TestCase):
         adv_r28 = ev.evaluate_weekend_and_shop(st_r28, strat)
         self.assertNotIn("体能秘籍", adv_r28.get("headline", ""))
         self.assertNotIn("奇妙投射秘籍", adv_r28.get("headline", ""))
+
+        # 复现 2026-12-26 希雅雪原大师 R28：餐车 Lv6(PPA+25%) + eff66(+12%) = +37%，周六+140金印钞机，342金：
+        # 应拦住 60金 奇妙弹跳秘籍+×2 (0.567/g)，把钱留给 W6 雪灯祭；但 31206 盲盒三明治 (0.90/g) 或真溢出 650金 仍精准放行
+        st_r28_hi = _make_blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=28,
+            round=23,
+            round_type=2,
+            weekend_day=2,
+            ps=106,
+            gold=342,
+            temperature=1,
+            props={101: 1070, 102: 1526, 103: 1262, 104: 1036, 105: 914, 106: 1040},
+            prop_max={101: 2038, 102: 2725, 103: 2450, 104: 2605, 105: 2038, 106: 2056},
+            building_levels_by_mat={21: 7, 22: 6, 23: 7},
+            store_ppa={1: 10, 2: 25, 3: 25, 4: 25, 5: 25},
+            store_extra_effect_pct=12,
+            normal_store_buy_cnt=6,
+            note_egg_seen=True,
+            active_states={492},  # 周六 +110金 + 餐车 Lv3+ +30金 = 140金印钞机
+            store_items=[
+                {"id": 31113, "num": 2, "price": 60},  # 奇妙弹跳秘籍+ (0.567/g)
+                {"id": 31016, "num": 1, "price": 50},  # 随机属性饮+ (0.546/g)
+                {"id": 31019, "num": 2, "price": 60},  # 投射秘籍 (0.453/g)
+            ],
+            weekend_selections={102: {"status": 1}, 103: {"status": 1}, 104: {"status": 1}, 105: {"status": 1}},
+        )
+        adv_r28_hi = ev.evaluate_weekend_and_shop(st_r28_hi, strat)
+        self.assertNotIn("奇妙弹跳秘籍+", adv_r28_hi.get("headline", ""))
+        self.assertNotIn("投射秘籍", adv_r28_hi.get("headline", ""))
+        self.assertNotIn("随机属性饮+", adv_r28_hi.get("headline", ""))
+
+        # 同局势若刷出超模 31206 盲盒三明治 (60金, ~0.90/g) 仍应精准放行
+        st_r28_sw = dict(
+            st_r28_hi,
+            store_items=[
+                {"id": 31113, "num": 2, "price": 60},
+                {"id": 31206, "num": 1, "price": 60},
+            ],
+        )
+        adv_r28_sw = ev.evaluate_weekend_and_shop(st_r28_sw, strat)
+        self.assertIn("盲盒三明治", adv_r28_sw.get("headline", ""))
+        self.assertNotIn("奇妙弹跳秘籍+", adv_r28_sw.get("headline", ""))
+
+        # 真溢出 650金 时仍正常清仓防爆仓
+        st_r28_ovf = dict(st_r28_hi, gold=650)
+        adv_r28_ovf = ev.evaluate_weekend_and_shop(st_r28_ovf, strat)
+        self.assertIn("奇妙弹跳秘籍+", adv_r28_ovf.get("headline", ""))
 
     def test_w5_snow_lantern_unreachable_falls_back_naturally(self):
         """W5 周末温度 < -20°C（雪灯祭无望）低于雪灯祭档且与 W6 无倒挂：富余金放行普书，低金低体护住买药与流动底仓。"""
@@ -2579,7 +2642,9 @@ class TestBlizzardW5StaminaAndSnowLanternKeepGoldCalibration(unittest.TestCase):
             (15, 0, 0.58, 0.50),
             (20, 0, 0.60, 0.50),
             (25, 0, 0.62, 0.52),
-            (20, 12, 0.64, 0.54),
+            (20, 12, 0.65, 0.55),
+            (25, 12, 0.67, 0.57),
+            (40, 20, 0.72, 0.62),
         ):
             st = _make_blizzard_state(
                 chapter_cfg_id=6, exp_round=35, round=24, round_type=2, weekend_day=2,
@@ -2959,7 +3024,7 @@ class TestBlizzardW5StaminaAndSnowLanternKeepGoldCalibration(unittest.TestCase):
             _make_cmd(2, has_xiaodeng=True, currency_tbl={22: 12}, npc_currency_tbl={22: 3}),
             st_camp10, strat_g,
         )
-        self.assertGreater(b_pair["ev"], b_solo["ev"] + 35.0)
+        self.assertGreater(b_pair["ev"], b_solo["ev"] + 30.0)
 
         # 4) 决战日 (rem_heat_turns==1, R19 T=-6, dt=+4 -> -2°C < 5°C) 严守不误判大成功
         st_r19_miss = _make_blizzard_state(chapter_cfg_id=6, exp_round=19, round=14, temperature=-6, has_lamp=True, lamp_trammel=100)
@@ -3166,9 +3231,10 @@ class TestBlizzardLampSmoothAndBuildingLv369Calibration(unittest.TestCase):
         r_d6_80 = ev.calc_blizzard_building_material_ev(cmd_d6, st_d6_e80, strat)
         r_d6_100 = ev.calc_blizzard_building_material_ev(cmd_d6, st_d6_e100, strat)
         self.assertIn((22, 6), r_d6_100["immediate_ups"])
-        # 本训贡献 12/38 材 (归属系数 ~0.624)，160金直给折算 ~54.5 EV；强化 100 级再叠训练主+10% 跨建筑联动
-        self.assertGreater(r_d6_80["ev"], 50.0)
-        self.assertGreater(r_d6_100["ev"], r_d6_80["ev"] + 15.0)
+        # 本训实际补缺 8/38 材 (守恒归属 21.1% + 溢出 4/48)，不再虚增 0.45 抢功底数；强化 100 级再叠训练主+10% 长期占比 + 提前生效时间差
+        self.assertGreater(r_d6_80["ev"], 15.0)
+        self.assertLess(r_d6_80["ev"], 35.0)
+        self.assertGreater(r_d6_100["ev"], r_d6_80["ev"] + 7.0)
 
         # 2) 球场 Lv.6 (100 级扭蛋/小游戏 +10% PPA) 与营舍 Lv.6 (100 级商店 +10% PPA) & 球场 Lv.9 (390 级商店 +10% PPA)
         st_c6_80 = _make_blizzard_state(
@@ -3179,11 +3245,11 @@ class TestBlizzardLampSmoothAndBuildingLv369Calibration(unittest.TestCase):
         st_c6_100 = dict(st_c6_80, season_enhance_total_lv=100)
         self.assertGreater(
             ev.calc_blizzard_building_material_ev(_make_cmd(1, currency_tbl={23: 12}), st_c6_100, strat_g)["ev"],
-            ev.calc_blizzard_building_material_ev(_make_cmd(1, currency_tbl={23: 12}), st_c6_80, strat_g)["ev"] + 20.0,
+            ev.calc_blizzard_building_material_ev(_make_cmd(1, currency_tbl={23: 12}), st_c6_80, strat_g)["ev"] + 8.0,
         )
         self.assertGreater(
             ev.calc_blizzard_building_material_ev(_make_cmd(1, currency_tbl={21: 12}), st_c6_100, strat)["ev"],
-            ev.calc_blizzard_building_material_ev(_make_cmd(1, currency_tbl={21: 12}), st_c6_80, strat)["ev"] + 10.0,
+            ev.calc_blizzard_building_material_ev(_make_cmd(1, currency_tbl={21: 12}), st_c6_80, strat)["ev"] + 3.5,
         )
         st_c9_300 = _make_blizzard_state(
             chapter_cfg_id=6, exp_round=30, round=21, temperature=-15, season_enhance_total_lv=300,
@@ -3193,7 +3259,7 @@ class TestBlizzardLampSmoothAndBuildingLv369Calibration(unittest.TestCase):
         st_c9_390 = dict(st_c9_300, season_enhance_total_lv=390)
         self.assertGreater(
             ev.calc_blizzard_building_material_ev(_make_cmd(1, currency_tbl={23: 12}), st_c9_390, strat)["ev"],
-            ev.calc_blizzard_building_material_ev(_make_cmd(1, currency_tbl={23: 12}), st_c9_300, strat)["ev"] + 8.0,
+            ev.calc_blizzard_building_material_ev(_make_cmd(1, currency_tbl={23: 12}), st_c9_300, strat)["ev"] + 1.5,
         )
 
         # 3) 球场真实跳档：Lv.0->1 (+10%主) > Lv.1->2 (+5%副)
@@ -3222,6 +3288,93 @@ class TestBlizzardLampSmoothAndBuildingLv369Calibration(unittest.TestCase):
         self.assertIn((21, 10), r_c10_lo["immediate_ups"])
         self.assertAlmostEqual(r_c10_lo["ev"], r_c10_hi["ev"], places=2)
         self.assertLess(r_c10_lo["ev"], 4.0)
+
+    def test_building_conservative_attribution_no_overflow_double_count_and_deadline_dp(self):
+        """2026-12-26 实机 W4D3 回归：
+        1) 消除「存量白嫖 + 溢出双计」：餐车 34/38 差 4 材收尾给 22 材时，只按 4/38 归属 Lv.6 + 18/48 归属 Lv.7，
+           不再把迟早必拿的一次性 160 金虚算成 ~92 EV 压平金爆+小灯投射；
+        2) 全生命周期守恒：拆成 20+14+4 材三刀之和贴近单次 38 材整级价值，不出现 140%+ 通胀；
+        3) 截止日窗口 ΔP(K) 单调梯度：餐车 Lv.3 / 营舍 Lv.3 严格满足 周五 > 周四 > 周三 > 下周一；
+        4) 周四蓄水防周五一刀不够：周四差 24 材蓄 14 材压入单刀射程，显著高于周一无紧迫感同缺口蓄水；
+        5) 整局末班车防错过：W6 周五不点必失 160 金的 EV 远高于 W4 周三必升局。"""
+        strat = _base_strategy()
+
+        # 1) 复现 2026-12-26 W4D3 (exp_r=24)：餐车 34/38 (+22材) vs 营舍 22/48 (+30材) + 球场 17/48 (+15材) + 小灯
+        st_w4d3 = _make_blizzard_state(
+            chapter_cfg_id=6, exp_round=24, round=19, temperature=-12, gold=142,
+            season_enhance_total_lv=40, lamp_awake_level=3,
+            building_levels_by_mat={21: 6, 22: 5, 23: 6},
+            building_materials={21: 22, 22: 34, 23: 17},
+        )
+        b_shoot = ev.calc_blizzard_building_material_ev(
+            _make_cmd(1, has_xiaodeng=True, sup_count=2, currency_tbl={21: 26}, npc_currency_tbl={21: 4, 23: 15}),
+            st_w4d3, strat,
+        )
+        b_drib = ev.calc_blizzard_building_material_ev(
+            _make_cmd(5, has_xiaodeng=False, sup_count=1, currency_tbl={22: 22}),
+            st_w4d3, strat,
+        )
+        self.assertGreater(b_shoot["ev"], b_drib["ev"] + 8.0)
+        self.assertLess(b_drib["ev"], 32.0)
+
+        # 2) 全生命周期守恒性：W4D3 餐车 0->20->34->38 三刀加总不应远超整级 0->38 单刀价值
+        st_d5_0 = dict(st_w4d3, building_materials={21: 22, 22: 0, 23: 17})
+        st_d5_20 = dict(st_w4d3, building_materials={21: 22, 22: 20, 23: 17})
+        st_d5_34 = dict(st_w4d3, building_materials={21: 22, 22: 34, 23: 17})
+        ev_one_shot = ev.calc_blizzard_building_material_ev(_make_cmd(1, currency_tbl={22: 38}), st_d5_0, strat)["ev"]
+        ev_split_sum = (
+            ev.calc_blizzard_building_material_ev(_make_cmd(1, currency_tbl={22: 20}), st_d5_0, strat)["ev"]
+            + ev.calc_blizzard_building_material_ev(_make_cmd(1, currency_tbl={22: 14}), st_d5_20, strat)["ev"]
+            + ev.calc_blizzard_building_material_ev(_make_cmd(1, currency_tbl={22: 4}), st_d5_34, strat)["ev"]
+        )
+        self.assertLessEqual(ev_split_sum, ev_one_shot * 1.10)
+        self.assertGreaterEqual(ev_split_sum, ev_one_shot * 0.85)
+
+        # 3) 截止日窗口 ΔP(K) 梯度：餐车 Lv.2->3 差 10 材，周五 (K=0) > 周四 (K=1) > 周三 (K=2) > 下周一 (错过 R6)
+        base_lv2 = dict(
+            chapter_cfg_id=6, temperature=-18, gold=120,
+            building_levels_by_mat={21: 2, 22: 2, 23: 2},
+            building_materials={21: 0, 22: 10, 23: 0},
+        )
+        cmd_d3 = _make_cmd(1, currency_tbl={22: 10})
+        e_wed = ev.calc_blizzard_building_material_ev(cmd_d3, _make_blizzard_state(exp_round=3, round=3, **base_lv2), strat)["ev"]
+        e_thu = ev.calc_blizzard_building_material_ev(cmd_d3, _make_blizzard_state(exp_round=4, round=4, **base_lv2), strat)["ev"]
+        e_fri = ev.calc_blizzard_building_material_ev(cmd_d3, _make_blizzard_state(exp_round=5, round=5, **base_lv2), strat)["ev"]
+        e_mon = ev.calc_blizzard_building_material_ev(cmd_d3, _make_blizzard_state(exp_round=8, round=6, **base_lv2), strat)["ev"]
+        self.assertGreater(e_fri, e_thu + 5.0)
+        self.assertGreater(e_thu, e_wed + 2.0)
+        self.assertGreater(e_wed, e_mon)
+
+        # 4) 周四蓄水防周五一刀不够：0/20 先蓄 12 材 (缺口 20->8，把周五单刀概率显著拉升)
+        #    周四 (K=1) 蓄水 ΔP 严格高于周一 (K=4)，且大幅高于周五当天已来不及升 Lv.3 的同量蓄水 (K=0, ΔP=0)
+        base_res = dict(
+            chapter_cfg_id=6, temperature=-18, gold=120,
+            building_levels_by_mat={21: 2, 22: 2, 23: 2},
+            building_materials={21: 0, 22: 0, 23: 0},
+        )
+        cmd_res = _make_cmd(1, currency_tbl={22: 12})
+        res_thu = ev.calc_blizzard_building_material_ev(cmd_res, _make_blizzard_state(exp_round=4, round=4, **base_res), strat)["ev"]
+        res_mon = ev.calc_blizzard_building_material_ev(cmd_res, _make_blizzard_state(exp_round=1, round=1, **base_res), strat)["ev"]
+        res_fri_miss = ev.calc_blizzard_building_material_ev(cmd_res, _make_blizzard_state(exp_round=5, round=5, **base_res), strat)["ev"]
+        self.assertGreater(res_thu, res_mon)
+        self.assertGreater(res_thu, res_fri_miss + 4.0)
+
+        # 5) 整局末班车防错过：同样差 16 材升餐车 Lv.6 (160 金)，ch6 真正最后一平日 (exp_r=46, rem_wd_after=0, p_miss=1.0)
+        #    远高于 W6 周五 (exp_r=40, rem_wd_after=2) 与 W4 周三 (exp_r=24, rem_wd_after=13)
+        st_mid = _make_blizzard_state(
+            chapter_cfg_id=6, exp_round=24, round=19, temperature=-12, gold=142,
+            season_enhance_total_lv=40, lamp_awake_level=3,
+            building_levels_by_mat={21: 6, 22: 5, 23: 6},
+            building_materials={21: 0, 22: 22, 23: 0},
+        )
+        st_w6_fri = dict(st_mid, exp_round=40, round=29)
+        st_last = dict(st_mid, exp_round=46, round=33)
+        cmd_16 = _make_cmd(1, currency_tbl={22: 16})
+        e_mid = ev.calc_blizzard_building_material_ev(cmd_16, st_mid, strat)["ev"]
+        e_w6_fri = ev.calc_blizzard_building_material_ev(cmd_16, st_w6_fri, strat)["ev"]
+        e_last = ev.calc_blizzard_building_material_ev(cmd_16, st_last, strat)["ev"]
+        self.assertGreater(e_last, e_w6_fri + 20.0)
+        self.assertGreater(e_last, e_mid + 20.0)
 
     def test_weekend_non_store_archetype_multi_qty_stat_buy_once(self):
         """2026-12-25 实机回归：雪原大师 R28 周日均衡流（547金、货架 31013 专属饮料++×2），

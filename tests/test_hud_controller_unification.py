@@ -1287,6 +1287,67 @@ class TestHudControllerUnification(unittest.TestCase):
             finally:
                 mirror.close()
 
+    def test_story_choice_badges_only_hides_trough_on_linux_and_windows(self):
+        """贴身角标模式下，剧情选项返回非空 specs 与空 trough_line 时，双端均隐藏主顶栏并保留选项贴纸，切回训练后恢复顶栏。"""
+        import linux_diegetic_hud as ldh
+        import win_floating_hud as wfh
+
+        dummy_specs = [
+            {"left": "★ EV 35", "right": "精力+30", "rx": 0.5, "ry": 0.45, "style": "best"},
+            {"left": "EV 29", "right": "随机2项各+10(共+20)", "rx": 0.5, "ry": 0.30, "style": "second"},
+        ]
+
+        # 1) Linux 端：_on_scene_badges_ready 进入纯贴纸态时隐藏主顶栏但不清空角标，切回带顶栏场景恢复
+        lhud = ldh.FloatingHUD.__new__(ldh.FloatingHUD)
+        lhud.diegetic_mode = True
+        lhud._scene_hidden = False
+        lhud._trough_hidden = False
+        lhud.trough_markup = "旧训练顶栏｜EV 40"
+        lhud._active_badge_specs = []
+        lhud._calls = []
+        lhud._cancel_deferred_hide = lambda: lhud._calls.append("cancel_hide")
+        lhud._set_scene_hidden = lambda h, refresh_markup=True: setattr(lhud, "_scene_hidden", h)
+        lhud._set_header_avatar_by_char = lambda cid: None
+        lhud._hide_main_trough_offscreen = lambda: lhud._calls.append("hide_trough")
+        lhud._apply_current_markup = lambda sync_badges=False: lhud._calls.append("apply_markup")
+        lhud._apply_badge_specs = lambda sp: lhud._calls.append(("apply_badges", len(sp)))
+        lhud.hide_all_badges = lambda: lhud._calls.append("hide_badges")
+
+        lhud._on_scene_badges_ready("story_choice", {"main_char_id": 1047}, dummy_specs, "")
+        self.assertTrue(lhud._trough_hidden)
+        self.assertIn("hide_trough", lhud._calls)
+        self.assertNotIn("apply_markup", lhud._calls)
+        self.assertIn(("apply_badges", 2), lhud._calls)
+
+        lhud._calls.clear()
+        lhud._on_scene_badges_ready("ycjm02", {"main_char_id": 1047}, dummy_specs, "训练｜推荐投射")
+        self.assertFalse(lhud._trough_hidden)
+        self.assertEqual(lhud.trough_markup, "训练｜推荐投射")
+        self.assertIn("apply_markup", lhud._calls)
+        self.assertNotIn("hide_trough", lhud._calls)
+
+        # 2) Windows 端：同步验证 _trough_hidden 切入/退出与 _set_windows_visible(hide_badges=False)
+        whud = wfh.WindowsFloatingHUD.__new__(wfh.WindowsFloatingHUD)
+        whud.diegetic_mode = True
+        whud._scene_hidden = False
+        whud._trough_hidden = False
+        whud.trough_markup = "旧训练顶栏｜EV 40"
+        whud._active_badge_specs = []
+        whud._calls = []
+        whud._cancel_deferred_hide = lambda: None
+        whud._apply_current_markup = lambda sync_badges=True: whud._calls.append(("apply_markup", whud._trough_hidden))
+        whud._schedule_prewarm_ycjm02 = lambda st: None
+        whud.badge_pool = type("_Pool", (), {"hide_all": lambda self_p: whud._calls.append("pool_hide_all")})()
+
+        whud._on_scene_badges_ready("story_choice", {"main_char_id": 1047}, dummy_specs, "")
+        self.assertTrue(whud._trough_hidden)
+        self.assertEqual(whud._calls[-1], ("apply_markup", True))
+
+        whud._on_scene_badges_ready("ycjm02", {"main_char_id": 1047}, dummy_specs, "训练｜推荐投射")
+        self.assertFalse(whud._trough_hidden)
+        self.assertEqual(whud.trough_markup, "训练｜推荐投射")
+        self.assertEqual(whud._calls[-1], ("apply_markup", False))
+
 
 if __name__ == "__main__":
     unittest.main()

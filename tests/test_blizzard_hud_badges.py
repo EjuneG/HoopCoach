@@ -556,7 +556,7 @@ class TestBlizzardHudBadges(unittest.TestCase):
         self.assertNotIn("0元礼", _flatten_output(specs_f, trough_f))
         # 冻结的 31077 不应出现在决赛清仓推荐中，也不计入可补货（仅未冻结的 31031 计入）
         flat_f = _flatten_output(specs_f, trough_f)
-        self.assertEqual(trough_f, "决赛清仓｜余 200 金")
+        self.assertEqual(trough_f, "决赛清仓｜买2件 · 花120金")
         self.assertIn("运控秘籍", flat_f)
         self.assertNotIn("特调专属饮料+", flat_f)
         self.assertIn("可补1件", flat_f)
@@ -788,7 +788,7 @@ class TestBlizzardHudBadges(unittest.TestCase):
         self.assertEqual(specs[0]["style"], "best")
         self.assertIn("踏雪游龙", specs[0]["right"])
         self.assertEqual(specs[1]["style"], "muted")
-        self.assertIn("必选", trough)
+        self.assertEqual(trough, "")
 
     def test_story_choice_firelamp_vertical_layout_and_clean_copy(self):
         """回归：薪火之灯-70/100熟不被老口哨70/71截胡、角标对齐竖排三选一正上方且文案不截断不漏括号。"""
@@ -842,8 +842,10 @@ class TestBlizzardHudBadges(unittest.TestCase):
             anchors=hud_badges.load_ui_anchor_coords(),
         )
         self.assertEqual(len(specs), 3)
-        # 顶栏标题不截成 '薪火之灯-7'
-        self.assertTrue(trough.startswith("薪火之灯70熟｜"), trough)
+        # 剧情选项页已由按钮正上方贴纸直接给出收益与 EV，顶栏不再挂老旧重复横条
+        self.assertEqual(trough, "")
+        # 保留标题精简工具自身单测覆盖，确保其他引用口径不退化
+        self.assertEqual(hud_badges._format_story_trough_title("薪火之灯-70熟练度"), "薪火之灯70熟")
         # 全部落在竖排三选一居中正上方（rx=0.500，ry 依次对应 1/2/3 号按钮上沿，不再落在底部 0.825）
         for sp in specs:
             self.assertAlmostEqual(sp["rx"], 0.500, places=3)
@@ -872,7 +874,115 @@ class TestBlizzardHudBadges(unittest.TestCase):
         self.assertEqual(hud_badges.resolve_story_option_layout("5200094", "神秘的梦", 3), "three_options")
         self.assertEqual(hud_badges.resolve_story_option_layout("70", "器材加成-70熟练度", 3), "vertical_three_options")
         self.assertEqual(hud_badges.resolve_story_option_layout("910021", "陌生人来访", 2), "vertical_two_options")
+        self.assertEqual(hud_badges.resolve_story_option_layout("36004010", "瓶中青芽·一", 2), "vertical_two_options")
+        self.assertEqual(hud_badges.resolve_story_option_layout("31003010", "一砖入魂·一", 2), "vertical_two_options")
+        self.assertEqual(hud_badges.resolve_story_option_layout("39009010", "未来新器材·一", 2), "vertical_two_options")
         self.assertEqual(hud_badges.resolve_story_option_layout("5300226", "经理技能事件", 2), "two_options")
+
+    def test_final_match_shop_clearance_optimal_knapsack_and_hud_sync(self) -> None:
+        """实机回归：决战前商店清仓走精确有界背包，绝不把互斥货平铺一排，正确处理跨1200折半、买5赠礼、0金送钱与牧场牛奶。"""
+        import live_coach as lc
+
+        base_items = [
+            {"id": 31028, "num": 1, "price": 95, "frozen": False},  # 防守秘籍+
+            {"id": 31040, "num": 2, "price": 95, "frozen": False},  # 意识秘籍+
+            {"id": 31027, "num": 2, "price": 55, "frozen": False},  # 防守秘籍
+            {"id": 31031, "num": 2, "price": 55, "frozen": False},  # 运控秘籍
+            {"id": 31039, "num": 2, "price": 55, "frozen": False},  # 意识秘籍
+            {"id": 31076, "num": 1, "price": 55, "frozen": False},  # 特调专属饮料
+            {"id": 31083, "num": 2, "price": 55, "frozen": False},  # 双维特调饮(待核验EV=0)
+        ]
+
+        # 1) 实机 127 金 R49 现场（全6维>=1200）：只给唯一最优 1x95 金，不平铺 4+3 互斥项、不推未核验 31083
+        st_127 = _blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=49,
+            round_type=3,
+            left_round=0,
+            gold=127,
+            ps=65,
+            props={101: 1321, 102: 2200, 103: 1356, 104: 2614, 105: 1246, 106: 1297},
+            prop_max={101: 1713, 102: 2500, 103: 2513, 104: 2800, 105: 2075, 106: 2161},
+            store_ppa={0: 15, 1: 15, 2: 35, 3: 30, 4: 30, 5: 30},
+            store_extra_effect_pct=12,
+            normal_store_buy_cnt=22,
+            store_items=base_items,
+        )
+        plan_127 = lc.plan_final_match_shop_clearance(st_127)
+        self.assertEqual(plan_127["cost"], 95)
+        self.assertEqual(len(plan_127["items"]), 1)
+        self.assertNotIn(31083, [x["id"] for x in plan_127["items"]])
+
+        specs_s, tr_s = hud_badges.build_badges_for_mode("store", st_127, hud_config={"recommendations": {"shop": True}})
+        cl_s = [sp for sp in specs_s if sp.get("row_group") == "store_checklist"]
+        self.assertEqual(len(cl_s), 1)
+        self.assertEqual(tr_s, "决赛清仓｜买1件 · 花95金")
+        self.assertLessEqual(len(tr_s), 18)
+        self.assertNotIn("其余", _flatten_output(specs_s, tr_s))
+        self.assertNotIn("双维特调饮", _flatten_output(specs_s, tr_s))
+
+        specs_m, tr_m = hud_badges.build_badges_for_mode("match_ready", st_127, hud_config={"recommendations": {"shop": True}})
+        self.assertIn("花95金", tr_m)
+        self.assertTrue(any(sp.get("left") == "决赛清仓" and "95金" in sp.get("right", "") for sp in specs_m))
+
+        # 2) 同 127 金若运控=1150 (<1200 不折半)：2x55 运控秘籍反超 1x95
+        st_under = dict(st_127, props={**st_127["props"], 105: 1150})
+        plan_u = lc.plan_final_match_shop_clearance(st_under)
+        self.assertEqual(plan_u["cost"], 110)
+        self.assertEqual([(x["id"], x["count"]) for x in plan_u["items"]], [(31031, 2)])
+        specs_u, tr_u = hud_badges.build_badges_for_mode("store", st_under, hud_config={"recommendations": {"shop": True}})
+        cl_u = [sp for sp in specs_u if sp.get("row_group") == "store_checklist"]
+        self.assertEqual([(sp["left"], sp["right"]) for sp in cl_u], [("买×2", "运控秘籍 · 55金")])
+        self.assertEqual(tr_u, "决赛清仓｜买2件 · 花110金")
+
+        # 3) 雪原买5赠礼凑单跳档（normal_store_buy_cnt=3）：买 2x55 凑满5件触发买5赠礼反超 1x95
+        st_gift5 = dict(st_127, normal_store_buy_cnt=3)
+        plan_g5 = lc.plan_final_match_shop_clearance(st_gift5)
+        self.assertEqual(plan_g5["cost"], 110)
+        self.assertIn("买5赠礼", plan_g5["gift_triggered"])
+        self.assertEqual(sum(x["count"] for x in plan_g5["items"]), 2)
+
+        # 4) 0金老板的赠礼(50金) 自动计入后续清仓预算（60+50=110 解锁 100金 秘籍+）
+        st_free_g = dict(
+            st_127,
+            gold=60,
+            store_items=[
+                {"id": 31056, "num": 1, "price": 0, "frozen": False},
+                {"id": 31028, "num": 1, "price": 100, "frozen": False},
+                {"id": 31027, "num": 1, "price": 60, "frozen": False},
+            ],
+        )
+        plan_fg = lc.plan_final_match_shop_clearance(st_free_g)
+        self.assertEqual(plan_fg["effective_gold"], 110)
+        self.assertEqual(plan_fg["cost"], 100)
+        self.assertEqual([(x["id"], x["kind"]) for x in plan_fg["items"]], [(31056, "free_urgent"), (31028, "stat")])
+
+        # 5) 带正属性体力药（31200 牧场牛奶 70金 +30推）在决赛清仓被纳入预算求解
+        st_milk = dict(
+            st_127,
+            gold=70,
+            store_items=[
+                {"id": 31028, "num": 1, "price": 95, "frozen": False},
+                {"id": 31200, "num": 1, "price": 70, "frozen": False},
+            ],
+        )
+        plan_mk = lc.plan_final_match_shop_clearance(st_milk)
+        self.assertEqual([(x["id"], x["count"]) for x in plan_mk["items"]], [(31200, 1)])
+
+        # 6) 买完后仅余 32 金无正收益可买项：店内清空贴纸提示可开赛，进店前不再催进空店
+        st_rem = dict(st_127, gold=32)
+        specs_rs, tr_rs = hud_badges.build_badges_for_mode("store", st_rem, hud_config={"recommendations": {"shop": True}})
+        self.assertEqual([sp for sp in specs_rs if sp.get("row_group") == "store_checklist"], [])
+        self.assertEqual(tr_rs, "决赛清仓｜余32金 · 可开赛")
+        specs_rm, tr_rm = hud_badges.build_badges_for_mode("match_ready", st_rem, hud_config={"recommendations": {"shop": True}})
+        self.assertFalse(any(sp.get("left") == "决赛清仓" for sp in specs_rm))
+        self.assertIn("直接开赛", _flatten_output(specs_rm, tr_rm))
+
+        # 7) 独立兜底路径（未注册回调时）同样严守预算、不平铺超支组合
+        fb_plan = hud_badges._fallback_final_match_shop_clearance(st_127, coach_catalogs.BLIZZARD_STORE_ITEM_CATALOG)
+        self.assertLessEqual(fb_plan["cost"], 127)
+        self.assertEqual(len(fb_plan["items"]), 1)
+        self.assertNotIn(31083, [x["id"] for x in fb_plan["items"]])
 
 
 if __name__ == "__main__":

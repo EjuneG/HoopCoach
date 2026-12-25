@@ -1508,6 +1508,7 @@ class FloatingHUD(HUDControllerBase):
         self.win.connect("delete-event", lambda *_a: True)
 
         self.collapsed = False
+        self._trough_hidden = False
         self.full_markup = ""
         self.tip_markup = ""
         self.trough_markup = "待命｜进入选人或育成自动贴标"
@@ -1732,7 +1733,11 @@ class FloatingHUD(HUDControllerBase):
 
     def _reveal_main_if_pending(self) -> bool:
         self._main_reveal_src_id = None
-        if getattr(self, "_closing", False) or self._is_effectively_hidden():
+        if (
+            getattr(self, "_closing", False)
+            or self._is_effectively_hidden()
+            or (self.diegetic_mode and getattr(self, "_trough_hidden", False))
+        ):
             self._main_pending_reveal = False
             self._main_reveal_target_size = None
             return False
@@ -2574,6 +2579,27 @@ class FloatingHUD(HUDControllerBase):
                 self._pending_hide_src_id = None
                 self._set_scene_hidden(True)
 
+    def _hide_main_trough_offscreen(self) -> None:
+        """仅将主顶栏窗透明移至屏外并置空点击区，保留屏幕上的独立贴纸角标（用于剧情选项纯贴纸模式）。"""
+        self._cancel_main_reveal_timer()
+        self._main_pending_reveal = False
+        self._main_reveal_target_size = None
+        self.drag_active = False
+        if self._gdk_display:
+            self._gdk_display.error_trap_push()
+        try:
+            self.Gtk.Widget.set_opacity(self.win, 0.0)
+            self._main_visible_opacity = 0.0
+            self.win.move(-8192, -8192)
+            gdk_win = self.win.get_window()
+            if gdk_win:
+                empty_reg = self.cairo.Region(self.cairo.RectangleInt(0, 0, 0, 0))
+                gdk_win.input_shape_combine_region(empty_reg, 0, 0)
+            self.win.queue_draw()
+        finally:
+            if self._gdk_display:
+                self._gdk_display.error_trap_pop_ignored()
+
     def _on_scene_initactor(self, note_enabled: bool) -> None:
         if not note_enabled:
             self._on_scene_hidden()
@@ -2587,26 +2613,33 @@ class FloatingHUD(HUDControllerBase):
             self.hide_all_badges()
             return
         self._cancel_deferred_hide()
+        self._trough_hidden = False
         self.hide_all_badges()
         self._set_scene_hidden(False, refresh_markup=False)
         self._apply_current_markup(sync_badges=False)
 
     def _on_scene_badges_ready(self, mode: str, state: dict, specs: list[dict], trough_line: str) -> None:
         self._cancel_deferred_hide()
+        self._trough_hidden = bool(self.diegetic_mode and specs and not trough_line)
         if trough_line:
             self.trough_markup = trough_line
         self._set_scene_hidden(False, refresh_markup=False)
         self._set_header_avatar_by_char(extract_active_char_id(state))
         if not self.diegetic_mode:
+            self._trough_hidden = False
             self.hide_all_badges()
             self._apply_current_markup(sync_badges=False)
             return
         self._active_badge_specs = list(specs or [])
-        self._apply_current_markup(sync_badges=False)
+        if self._trough_hidden:
+            self._hide_main_trough_offscreen()
+        else:
+            self._apply_current_markup(sync_badges=False)
         self._apply_badge_specs(specs)
 
     def _on_scene_fallback(self, mode: str, state: dict) -> None:
         self._cancel_deferred_hide()
+        self._trough_hidden = False
         self._set_scene_hidden(False, refresh_markup=False)
         self._apply_current_markup(sync_badges=False)
 
@@ -2950,7 +2983,7 @@ class FloatingHUD(HUDControllerBase):
         """25ms GDK X11 根窗口指针轮询：支持全屏游戏下长按 0.35s 解锁拖拽、右侧🎯小开关热切、左键双击扫笔记与紧凑模式右键折叠。"""
         if getattr(self, "_closing", False) or not self._gdk_root or not self._gdk_pointer:
             return False
-        if self._is_effectively_hidden():
+        if self._is_effectively_hidden() or (self.diegetic_mode and getattr(self, "_trough_hidden", False)):
             return True
         try:
             if self._gdk_display:
@@ -3198,7 +3231,18 @@ class FloatingHUD(HUDControllerBase):
             if self._gdk_display:
                 self._gdk_display.error_trap_push()
             try:
-                if rect:
+                trough_only_hidden = bool(self.diegetic_mode and getattr(self, "_trough_hidden", False))
+                if trough_only_hidden:
+                    if rect:
+                        self.last_game_rect = rect
+                        should_sync_badges = (
+                            bool(sync_badges)
+                            if sync_badges is not None
+                            else bool(rect != prev_rect)
+                        )
+                        if self._active_badge_specs and should_sync_badges:
+                            self._apply_badge_specs(self._active_badge_specs)
+                elif rect:
                     self.last_game_rect = rect
                     content_rect = compute_game_content_box(rect) or rect
                     gx, gy, gw, gh = content_rect
@@ -3302,16 +3346,17 @@ class FloatingHUD(HUDControllerBase):
                     else:
                         self.win.move(1980, 40)
 
-                if not self.win.get_visible():
-                    self.win.show()
-                if not getattr(self, "_main_pending_reveal", False):
-                    self.Gtk.Widget.set_opacity(self.win, 1.0)
-                    self._main_visible_opacity = 1.0
-                gdk_win = self.win.get_window()
-                if gdk_win:
-                    if hasattr(gdk_win, "is_viewable") and not gdk_win.is_viewable():
+                if not trough_only_hidden:
+                    if not self.win.get_visible():
                         self.win.show()
-                    gdk_win.raise_()
+                    if not getattr(self, "_main_pending_reveal", False):
+                        self.Gtk.Widget.set_opacity(self.win, 1.0)
+                        self._main_visible_opacity = 1.0
+                    gdk_win = self.win.get_window()
+                    if gdk_win:
+                        if hasattr(gdk_win, "is_viewable") and not gdk_win.is_viewable():
+                            self.win.show()
+                        gdk_win.raise_()
                 if self.diegetic_mode:
                     for pill in self.badge_pool[: len(self._active_badge_specs)]:
                         if pill._visible and not pill._closing:
@@ -3630,6 +3675,7 @@ class FloatingHUD(HUDControllerBase):
             return
         self._scene_hidden = hidden
         if hidden:
+            self._trough_hidden = False
             self._cancel_main_reveal_timer()
             self._main_pending_reveal = False
             self._main_reveal_target_size = None
@@ -3715,6 +3761,11 @@ class FloatingHUD(HUDControllerBase):
         if getattr(self, "_closing", False):
             return
         if self._is_effectively_hidden():
+            return
+        if self.diegetic_mode and getattr(self, "_trough_hidden", False):
+            self._hide_main_trough_offscreen()
+            if sync_badges:
+                self.sync_position_and_raise(force=False, sync_badges=True)
             return
 
         if self._is_pregame_card_mode():

@@ -1229,6 +1229,178 @@ class TestNonTrainingArchetypes(unittest.TestCase):
         self.assertAlmostEqual(s48[1], s68[1], places=2)
         self.assertAlmostEqual(s38[1], s68[1], places=2)
 
+    # ------------------------------------------------------------------
+    # 13. 日向巡 (1047) 『购物返钱』(每买 3 件返 30 金) 全链路建模与零漂移守卫
+    # ------------------------------------------------------------------
+    def test_hinata_1047_rebate_math_cap_and_store_fallback_guard(self) -> None:
+        st_strat = self.strats["store_flow"]
+
+        # 1) 未带 1047 恒返 0；主控/陪练上限对齐实机（陪练 Lv1×90%=270，主控 Lv1=300 / Lv7=360）
+        st_none = _make_state(main_id=1002, teammates=[1045, 1011, 1006, 1038], exp_round=12)
+        self.assertEqual(ev.get_hinata_rebate_cap(st_none), 0)
+        self.assertEqual(ev.calc_hinata_buy3_rebate(st_none, cur_buy_cnt=2, step_buys=1), (0, 0.0))
+
+        st_tm_lv1 = _make_state(
+            main_id=1002, teammates=[1047, 1001, 1007, 1013], exp_round=12, char_talents={1047: {104701: 1}}
+        )
+        self.assertEqual(ev.get_hinata_rebate_cap(st_tm_lv1), 270)
+        st_main_lv7 = _make_state(
+            main_id=1047, teammates=[1001, 1007, 1013, 1012], exp_round=12, char_talents={1047: {104701: 7}}
+        )
+        self.assertEqual(ev.get_hinata_rebate_cap(st_main_lv7), 360)
+
+        # 2) 伸缩求和零双计 + 凑 3 阶跃激励 + 终局只认实金 + 满上限归零
+        i0, e0 = ev.calc_hinata_buy3_rebate(st_tm_lv1, cur_buy_cnt=0, step_buys=1)
+        i1, e1 = ev.calc_hinata_buy3_rebate(st_tm_lv1, cur_buy_cnt=1, step_buys=1)
+        i2, e2 = ev.calc_hinata_buy3_rebate(st_tm_lv1, cur_buy_cnt=2, step_buys=1)
+        i_all, e_all = ev.calc_hinata_buy3_rebate(st_tm_lv1, cur_buy_cnt=0, step_buys=3)
+        self.assertEqual((i0, i1, i2, i_all), (0, 0, 30, 30))
+        self.assertAlmostEqual(e0 + e1 + e2, 30.0, places=2)
+        self.assertAlmostEqual(e_all, 30.0, places=2)
+        self.assertGreater(e2, e0)  # 凑满 3 阶跃激励严格大于前两件
+
+        # 终局窗口只认实金（非满 3 不记进度折现）
+        self.assertEqual(
+            ev.calc_hinata_buy3_rebate(st_tm_lv1, cur_buy_cnt=0, step_buys=1, allow_progress_credit=False),
+            (0, 0.0),
+        )
+        self.assertEqual(
+            ev.calc_hinata_buy3_rebate(st_tm_lv1, cur_buy_cnt=2, step_buys=1, allow_progress_credit=False),
+            (30, 30.0),
+        )
+        # 陪练 Lv1 满 27 件（已返满 270 金）后彻底归零
+        self.assertEqual(ev.calc_hinata_buy3_rebate(st_tm_lv1, cur_buy_cnt=27, step_buys=3), (0, 0.0))
+
+        # 3) 修坑守卫：雪原单带 1047 切商店流不得跳过 fallback 掉成 1.0，且徽章 core_names 识别日向/岚山
+        st_solo_1047 = _make_state(
+            main_id=1002, teammates=[1047, 1001, 1007, 1013], exp_round=12
+        )
+        st_solo_1047["chapter_cfg_id"] = 6
+        self.assertGreater(ev.calc_store_lineup_mult(st_solo_1047, st_strat, "mid"), 1.3)
+        arch_solo = ev.detect_lineup_archetype(st_solo_1047, st_strat)
+        self.assertIn("日向", arch_solo["core_names"])
+        st_arashi = _make_state(main_id=1002, teammates=[1041, 1047, 1001, 1007], exp_round=12)
+        self.assertEqual(ev.detect_lineup_archetype(st_arashi, st_strat)["core_names"], ["岚山", "日向"])
+
+    def test_hinata_1047_weekday_final_clearance_and_state_machine(self) -> None:
+        st_strat = self.strats["store_flow"]
+
+        # 1) 平日属性货比价：带 1047 在 buy_cnt=2（差 1 件凑 3）时净 EV 严格高于无 1047 对照组
+        st_base = _make_state(
+            main_id=1002,
+            teammates=[1045, 1011, 1006, 1038],
+            exp_round=16,
+            round_no=11,
+            round_type=1,
+            weekend_day=0,
+            ps=95,
+            gold=260,
+            store_items=[{"id": 1062, "num": 1, "price": 75}],
+        )
+        st_base["normal_store_buy_cnt"] = 2
+        st_hinata = dict(st_base, teammate_char_ids=[1045, 1011, 1006, 1047])
+        st_hinata["char_talents"] = {1047: {104701: 1}}
+        # 对照只差 1047 返现（保持同为非 1038 阵容以便纯看返现增益）
+        st_ctrl = dict(st_base, teammate_char_ids=[1045, 1011, 1006, 1001])
+        adv_ctrl = ev.eval_weekday_store_stat_buy_advice(st_ctrl, st_ctrl["store_items"], strategy=st_strat)
+        adv_h = ev.eval_weekday_store_stat_buy_advice(st_hinata, st_hinata["store_items"], strategy=st_strat)
+        self.assertIsNotNone(adv_ctrl)
+        self.assertIsNotNone(adv_h)
+        self.assertGreater(float(adv_h["best"]["net_ev"]), float(adv_ctrl["best"]["net_ev"]) + 4.0)
+
+        # 2) 终局清仓（雪原 ch6 R49）：先买便宜件凑满 3 触发 +30 金，反手解封原本买不起的高价大书
+        # 50 金 + buy_cnt=2，货架有 31015(随机属性饮 30金) + 31020(投射秘籍+ 50金)：
+        # 无日向只能二选一买 50 金；带日向先买 30 金触发 +30 金变 50 金，两件全拿下！
+        st_fin_ctrl = _make_state(
+            main_id=1002,
+            teammates=[1001, 1007, 1013, 1012],
+            exp_round=49,
+            round_no=49,
+            round_type=2,
+            weekend_day=0,
+            ps=80,
+            gold=50,
+            store_items=[
+                {"id": 31015, "num": 1, "price": 30},
+                {"id": 31020, "num": 1, "price": 50},
+            ],
+        )
+        st_fin_ctrl["chapter_cfg_id"] = 6
+        st_fin_ctrl["left_round"] = 0
+        st_fin_ctrl["normal_store_buy_cnt"] = 2
+        st_fin_ctrl["store_ppa"] = {2: 20}
+        st_fin_h = dict(
+            st_fin_ctrl, teammate_char_ids=[1047, 1007, 1013, 1012], char_talents={1047: {104701: 1}}
+        )
+
+        plan_ctrl = ev.plan_final_match_shop_clearance(st_fin_ctrl, st_strat)
+        plan_h = ev.plan_final_match_shop_clearance(st_fin_h, st_strat)
+        self.assertEqual(len(plan_ctrl["items"]), 1)
+        self.assertEqual(len(plan_h["items"]), 2)
+        self.assertGreater(plan_h["ev"], plan_ctrl["ev"])
+        self.assertEqual(plan_h["rem_gold"], 0)
+
+        # 3) 终局清仓：0 元常客赠礼 31222 在 buy_cnt=2 时领取即跨过 3 触发 +30 金并入 effective_gold
+        st_fin_free = dict(
+            st_fin_h,
+            gold=20,
+            store_items=[
+                {"id": 31222, "num": 1, "price": 0},
+                {"id": 31020, "num": 1, "price": 50},
+            ],
+        )
+        plan_free = ev.plan_final_match_shop_clearance(st_fin_free, st_strat)
+        self.assertEqual(plan_free["effective_gold"], 50)
+        self.assertIn(31020, [x["id"] for x in plan_free["items"]])
+
+        # 3b) 周末商店优化器：带日向巡在 buy_cnt=2 时走 3 桶 Pareto + 返现，推荐商店投资净 EV 严格高于对照组
+        st_wk_ctrl = _make_state(
+            main_id=1002,
+            teammates=[1045, 1011, 1006, 1001],
+            exp_round=20,
+            round_no=14,
+            round_type=2,
+            weekend_day=1,
+            ps=95,
+            gold=220,
+            store_items=[
+                {"id": 1061, "num": 1, "price": 50},
+                {"id": 1062, "num": 1, "price": 75},
+            ],
+        )
+        st_wk_ctrl["normal_store_buy_cnt"] = 2
+        st_wk_h = dict(
+            st_wk_ctrl, teammate_char_ids=[1045, 1011, 1006, 1047], char_talents={1047: {104701: 1}}
+        )
+        wk_ctrl = ev.evaluate_weekend_and_shop(st_wk_ctrl, st_strat)
+        wk_h = ev.evaluate_weekend_and_shop(st_wk_h, st_strat)
+        self.assertGreater(float(wk_h["best_ev"]), float(wk_ctrl["best_ev"]))
+
+        # 4) 状态机同步解析 104701..104707 核心天赋等级 + 老剧本未下发 normal_store_buy_cnt 时安全兜底计数
+        from edu_state_machine import make_initial_state, update_state_from_token
+
+        sm_st = make_initial_state()
+        update_state_from_token(
+            sm_st,
+            "effect_cfg_id = 104705, effect_unique_id = 12345, source_data = {source_id = 1047,source_type = 3}",
+        )
+        self.assertEqual(sm_st["char_talents"][1047][104701], 5)
+
+        # 未收到服务端 normal_store_buy_cnt 前按 cs_buy_edu_item 兜底累加
+        update_state_from_token(
+            sm_st,
+            "request_call: education.cs_buy_edu_item {buy_num = 2,store_item_id = 1001}",
+        )
+        self.assertEqual(sm_st["normal_store_buy_cnt"], 2)
+        # 一旦收到服务端权威 normal_store_buy_cnt 则直接覆盖且后续不再按请求重复累加
+        update_state_from_token(sm_st, "normal_store_buy_cnt = 5,")
+        self.assertEqual(sm_st["normal_store_buy_cnt"], 5)
+        update_state_from_token(
+            sm_st,
+            "request_call: education.cs_buy_edu_item {buy_num = 1,store_item_id = 31000}",
+        )
+        self.assertEqual(sm_st["normal_store_buy_cnt"], 5)
+
 
 if __name__ == "__main__":
     unittest.main()

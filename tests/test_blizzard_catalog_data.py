@@ -140,6 +140,7 @@ class TestBlizzardCatalogData(unittest.TestCase):
 
         # 关键商品锚点
         anchors = {
+            31204: {"name": "自选三明治", "cat": "stat", "orig_price": 130, "mode": "rec_2", "per_stat": 40, "gain": 80, "uses_store_ppa": True, "ppa_bucket": 3},
             31206: {"name": "盲盒三明治", "cat": "stat", "orig_price": 60, "mode": "rand_1", "gain": 40, "uses_store_ppa": True, "ppa_bucket": 2},
             31223: {"name": "神秘补给箱(随机+30)", "orig_price": 0, "gain": 30, "is_free_gift": True, "uses_store_ppa": True},
             31200: {"name": "牧场牛奶", "cat": "stamina", "orig_price": 70, "ps": 60, "stat_delta": 30, "mode": "rec_1", "uses_store_ppa": True, "ppa_bucket": 3},
@@ -283,13 +284,15 @@ class TestBlizzardCatalogData(unittest.TestCase):
         self.assertEqual(ev["6101002"]["branches"]["2"]["effect_id"], 6110004)
         self.assertEqual(ev["6101002"]["branches"]["3"]["coins"], 40)
         self.assertEqual(ev["6101004"]["branches"]["1"]["random_max_prop"], 100)
-        self.assertEqual(ev["6101004"]["branches"]["2"]["ps"], 68)
+        self.assertEqual(ev["6101004"]["branches"]["2"]["ps"], 70)
         self.assertEqual(ev["6101004"]["branches"]["2"]["effect_id"], 6110010)
         self.assertEqual(ev["6101006"]["branches"]["2"]["ps"], 70)
         self.assertEqual(ev["6101006"]["branches"]["3"]["coins"], 50)
         self.assertEqual(ev["6101006"]["branches"]["3"]["effect_id"], 6110018)
         self.assertNotIn("5200186", ev)
-        self.assertEqual(ev["5200290"]["branches"]["2"]["ps"], 30)
+        self.assertNotIn("5200290", ev)
+        self.assertNotIn("9104720", ev)
+        self.assertNotIn("9104722", ev)
 
     def test_verified_mechanics_artifacts_updated(self):
         with open(os.path.join(BASE_DIR, "data", "verified_mechanics.json"), encoding="utf-8") as f:
