@@ -185,6 +185,7 @@ _RE_PENDING_NOTE_EGG = re.compile(
     re.S,
 )
 _RE_CURRENCY = re.compile(r"currency_list\s*=\s*\{\s*(?:\[\d+\]\s*=\s*)?\{key\s*=\s*1,\s*value\s*=\s*(\d+)\}")
+_RE_UNLOCK_EDU_CURRENCY = re.compile(r"\[EDU_MODEL\]解锁育成货币\s+(\d+)\s+(\d+)")
 _RE_REST_STATUS = re.compile(r"\brest_status\s*=\s*(true|false)")
 _RE_ROUND_TYPE = re.compile(r"\bround_type\s*=\s*(\d+)")
 _RE_STORE_OPEN = re.compile(r"edu_store_open_status\s*=\s*(true|false)")
@@ -254,7 +255,7 @@ _RE_EFFECT_SOURCE_TYPE = re.compile(r"\bsource_type\s*=\s*(-?\d+)\b")
 _RE_EFFECT_SHOW_NAME = re.compile(r'\bshow_name\s*=\s*"([^"]*)"')
 _RE_UINT_TOKEN = re.compile(r"\b(\d+)\b")
 _UI_LINE_TRIGGER_SEARCH = re.compile(
-    r"\[(?:SceneMgr|UIManager|CameraStack\]ResetBaseCamera:|SCENARIO\]进入选择节点|EDU_MODEL\](?:_SwitchState|UnlockData|UnlockState|\s*更新后的通用效果数据))"
+    r"\[(?:SceneMgr|UIManager|CameraStack\]ResetBaseCamera:|SCENARIO\]进入选择节点|EDU_MODEL\](?:_SwitchState|UnlockData|UnlockState|解锁育成货币|\s*更新后的通用效果数据))"
     r"|request_call:|dispatch:\s+(?:education\.(?:sc_team_building_effect|sc_switch_state|sc_upgrade_building|sc_refresh_witch_burst)"
     r"|edu_enhance\.cs_edu_season_enhance_lv_up)"
     r"|PostAMBEvent:|PostBGMEvent:|UI节点没有对应的Transform配置:\s*公园|UnityEngineUIToggleWrap:_s_set_isOn"
@@ -1798,6 +1799,8 @@ def update_state_from_token(state: dict, tok: str):
         for mk in (21, 22, 23):
             if mk in parsed_curr:
                 mats[mk] = parsed_curr[mk]
+    if "解锁育成货币" in tok:
+        apply_unlock_edu_currency_line(state, tok)
 
     if "rest_status" in tok:
         rsm = _RE_REST_STATUS.search(tok)
@@ -2479,6 +2482,32 @@ def parse_skill_state_block(block_text: str) -> list[dict]:
     return cards
 
 
+def apply_unlock_edu_currency_line(state: dict, text: str) -> bool:
+    """解析雪原等剧本在 LockData 期间单独吐出的 `[EDU_MODEL]解锁育成货币    <key>    <value>` 权威余额。
+
+    实机（如扭蛋 `cs_select_team_building` 结算）提前按此单行解锁 key=1 金币后，
+    紧随其后的 `UnlockPartialData` / `currency_list` 会省略 key=1（仅留 21/22/23 建材）。
+    本函数仅同步权威余额，绝不计入 `store_spent_gold` / `_store_gold_credit`。
+    返回本次是否有余额数值变化。
+    """
+    if not text or "解锁育成货币" not in text:
+        return False
+    changed = False
+    for um in _RE_UNLOCK_EDU_CURRENCY.finditer(text):
+        c_key = int(um.group(1))
+        c_val = int(um.group(2))
+        if c_key == 1:
+            if int(state.get("gold", 0) or 0) != c_val:
+                changed = True
+            state["gold"] = c_val
+        elif c_key in (21, 22, 23):
+            mats = state.setdefault("building_materials", {21: 0, 22: 0, 23: 0})
+            if int(mats.get(c_key, 0) or 0) != c_val:
+                changed = True
+            mats[c_key] = c_val
+    return changed
+
+
 def update_ui_state_from_line(
     state: dict,
     line: str,
@@ -2529,8 +2558,12 @@ def update_ui_state_from_line(
     prev_mode = compute_active_hud_view_mode(state)
     prev_pre_cid = state.get("pre_edu_char_id")
     skill_popup_ready = False
+    currency_changed = False
     views = state.setdefault("active_ui_views", set())
     learned = state.setdefault("learned_skills", set())
+
+    if "解锁育成货币" in line:
+        currency_changed = apply_unlock_edu_currency_line(state, line)
 
     def _apply_scene_activation(sc_str: str) -> None:
         if not sc_str:
@@ -3466,7 +3499,7 @@ def update_ui_state_from_line(
 
     new_mode = compute_active_hud_view_mode(state)
     return {
-        "changed": (new_mode != prev_mode) or skill_popup_ready or (state.get("pre_edu_char_id") != prev_pre_cid),
+        "changed": (new_mode != prev_mode) or skill_popup_ready or (state.get("pre_edu_char_id") != prev_pre_cid) or currency_changed,
         "skill_popup_ready": skill_popup_ready,
         "mode": new_mode,
     }

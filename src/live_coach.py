@@ -139,6 +139,7 @@ from edu_log_parser import (  # noqa: E402
 from edu_state_machine import (  # noqa: E402
     OCCLUDING_UI_VIEW_SUFFIXES,
     STALE_MODAL_CLEANUP_SUFFIXES,
+    apply_unlock_edu_currency_line,
     clone_state_snapshot,
     compute_active_hud_view_mode,
     get_ps_max,

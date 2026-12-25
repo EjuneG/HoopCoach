@@ -1226,6 +1226,151 @@ class TestBlizzardParserAndStateMachine(unittest.TestCase):
         )
         self.assertTrue(st["note_egg_seen"])
 
+    def test_unlock_edu_currency_syncs_gold_across_realtime_and_replay_issue37(self):
+        """Issue #37 回归：雪原抽扭蛋 LockData 期间单独吐出 `[EDU_MODEL]解锁育成货币    1    <gold>`，
+        随后 UnlockPartialData 仅吐 21/22/23 建材不含 key=1 时，必须精确扣金且不误计商店消费。"""
+        import tempfile
+        import coach_catalogs as cc
+        import ev_engine as ev
+        import hud_badges as hb
+        import log_mirror as lm
+        import run_replayer as rr
+        import linux_diegetic_hud as ldh
+
+        # 1) 状态机 + UI 实时行解析：168 -> 68，后续仅含 21/22/23 的 currency_list 绝不冲掉 gold=68，也不污染 store_spent_gold
+        st = esm.make_initial_state()
+        esm.update_state_from_token(
+            st,
+            "[EDU_MODEL] 更新育成数据 {\n"
+            "  chapter_cfg_id = 6,\n"
+            "  experience_round = 6,\n"
+            "  round_type = 2,\n"
+            "  ps = 90,\n"
+            "  ps_max = 130,\n"
+            "  currency_list = {\n"
+            "    [1] = {key = 1,value = 168},\n"
+            "    [2] = {key = 21,value = 13},\n"
+            "    [3] = {key = 22,value = 13},\n"
+            "    [4] = {key = 23,value = 12} }\n"
+            "}\n",
+        )
+        # 即便当时 store_open / 商店视图有残留，扭蛋解锁货币也绝不误记为 store_spent_gold
+        st["store_open"] = True
+        st["active_ui_views"].add("ui.view.education.chapter.blizzard.edu_chapter_blizzard_store_view")
+        res = esm.update_ui_state_from_line(
+            st,
+            "[12-25 22:41:19]:[INFO][EDU_MODEL]解锁育成货币    1    68\n",
+        )
+        self.assertEqual(st["gold"], 68)
+        self.assertTrue(res["changed"])
+        self.assertEqual(st["store_spent_gold"], 0)
+        self.assertEqual(st["_store_gold_credit"], 0)
+        self.assertEqual(st["building_materials"], {21: 13, 22: 13, 23: 12})
+
+        # 随后 UnlockPartialData 吐出仅含 21/22/23 的 currency_list，gold 保持 68
+        esm.update_state_from_token(
+            st,
+            "[EDU_MODEL] 更新育成数据 {\n"
+            "  currency_list = { {key = 21,value = 13}, {key = 22,value = 13}, {key = 23,value = 12} }\n"
+            "}\n",
+        )
+        self.assertEqual(st["gold"], 68)
+
+        # 切到周日 R7（30012=80金, 30015=80金, 30043=100金）且打开雪原扭蛋界面：68 金买不起任何一颗，绝不标 ★
+        st["store_open"] = False
+        st["active_ui_views"].clear()
+        esm.update_state_from_token(
+            st,
+            "[EDU_MODEL] 更新育成数据 {\n"
+            "  experience_round = 7,\n"
+            "  round_type = 2,\n"
+            "  edu_team_building_data = {\n"
+            "    edu_team_building_state_data = {\n"
+            "      is_special_team_building = false,\n"
+            "      select_cnt = 0,\n"
+            "      team_building_list = {\n"
+            "        { price = { {key = 1,value = 80} }, team_building_cfg_id = 30012, teammate_data_list = {} },\n"
+            "        { price = { {key = 1,value = 80} }, team_building_cfg_id = 30015, teammate_data_list = {} },\n"
+            "        { price = { {key = 1,value = 100} }, team_building_cfg_id = 30043, teammate_data_list = {} }\n"
+            "      }\n"
+            "    },\n"
+            "    is_continue = false,\n"
+            "    selection_cfg_id = 17\n"
+            "  }\n"
+            "}\n",
+        )
+        esm.update_ui_state_from_line(
+            st,
+            "[12-25 22:41:49]:[INFO][UIManager] <color=cyan>OpenUIView</color> 645272 true "
+            "ui.view.education.chapter.blizzard.edu_chapter_blizzard_item_select_view\n",
+        )
+        strat = cc.load_strategy("training_flow")
+        wk = ev.evaluate_weekend_and_shop(st, strat)
+        self.assertEqual(wk["gold"], 68)
+        badges, _ = hb.build_badges_for_mode("weekend_gashapon", st, strategy=strat, last_wk_adv=wk)
+        self.assertTrue(len(badges) > 0)
+        self.assertFalse(any("★" in str(b.get("left", "")) for b in badges), f"68金买不起80/80/100蛋，不应出现★推荐: {badges}")
+        self.assertTrue(any("需" in str(b.get("left", "")) for b in badges))
+
+        # 2) Windows LogMirror 实时/快进 + Linux 冷启动 history_prefix + run_replayer 归档回放全链路验证
+        sample_log = (
+            "[12-25 22:39:04]:[INFO] [NETWORK] request_call: education.cs_start_education {chapter_cfg_id = 6,initactor_cfg_id = 1045}\n"
+            "[12-25 22:41:00]:[INFO][EDU_MODEL] 更新育成数据 {\n"
+            "  chapter_cfg_id = 6,\n"
+            "  experience_round = 6,\n"
+            "  round_type = 2,\n"
+            "  ps = 90,\n"
+            "  ps_max = 130,\n"
+            "  currency_list = { [1] = {key = 1,value = 168}, [2] = {key = 21,value = 13}, [3] = {key = 22,value = 13}, [4] = {key = 23,value = 12} }\n"
+            "}\n"
+            "[12-25 22:41:19]:[INFO][EDU_MODEL]解锁育成货币    1    68\n"
+            "[12-25 22:41:20]:[INFO][EDU_MODEL] 更新育成数据 {\n"
+            "  currency_list = { {key = 21,value = 13}, {key = 22,value = 13}, {key = 23,value = 12} }\n"
+            "}\n"
+            "[12-25 22:41:21]:[INFO][EDU_MODEL] 更新育成数据 {\n"
+            "  experience_round = 7,\n"
+            "  round_type = 2,\n"
+            "  edu_team_building_data = {\n"
+            "    edu_team_building_state_data = {\n"
+            "      team_building_list = {\n"
+            "        { price = { {key = 1,value = 80} }, team_building_cfg_id = 30012, teammate_data_list = {} },\n"
+            "        { price = { {key = 1,value = 80} }, team_building_cfg_id = 30015, teammate_data_list = {} },\n"
+            "        { price = { {key = 1,value = 100} }, team_building_cfg_id = 30043, teammate_data_list = {} }\n"
+            "      }\n"
+            "    }\n"
+            "  }\n"
+            "}\n"
+            "[12-25 22:41:50]:[INFO] [NETWORK] request_call: education.cs_select_edu_activity {building_cfg_id = 10,selection_cfg_id = 19}\n"
+        )
+        # 2a) LiveLogMirror 逐行监听
+        mirror = lm.LiveLogMirror(log_dir="")
+        mirror._reset_for_new_run(clear_main_actor=True)
+        got_unlock_event = False
+        for ln in sample_log.splitlines(True):
+            evs = mirror._feed_line(ln, record_events=True)
+            if "解锁育成货币" in ln and any(e.get("kind") == "state_changed" for e in evs):
+                got_unlock_event = True
+        self.assertEqual(mirror.state["gold"], 68)
+        self.assertTrue(got_unlock_event)
+
+        # 2b) Linux 冷启动回放（含 history_prefix include_ui=False）
+        st_cold = esm.make_initial_state()
+        ldh.hydrate_startup_state(st_cold, [], sample_log)
+        self.assertEqual(st_cold["gold"], 68)
+
+        # 2c) run_replayer 压缩归档流 + 全量/周末回放
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_log = os.path.join(tmp_dir, "issue37_unlock_currency.txt")
+            with open(tmp_log, "w", encoding="utf-8") as tf:
+                tf.write(sample_log)
+            compact_runs = [seg for kind, _, seg in rr.iter_compact_runs_from_log_file(tmp_log) if kind == "run"]
+            self.assertEqual(len(compact_runs), 1)
+            self.assertIn("解锁育成货币", compact_runs[0])
+            _, final_st, wk_turns, _ = rr.parse_run_all_from_text(compact_runs[0])
+            self.assertEqual(final_st["gold"], 68)
+            self.assertEqual(len(wk_turns), 1)
+            self.assertEqual(wk_turns[0]["state"]["gold"], 68)
+
 
 if __name__ == "__main__":
     unittest.main()

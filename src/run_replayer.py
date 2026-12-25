@@ -116,6 +116,7 @@ def _apply_blizzard_dispatch_token(state: dict, tok: str) -> bool:
 _RE_TURN_ANCHOR = re.compile(
     r"\[EDU_MODEL\] 更新育成数据\s*\{"
     r"|\[EDU_MODEL\] 更新后的通用效果数据[：:]?\s*\{"
+    r"|\[EDU_MODEL\]解锁育成货币\s+\d+\s+\d+"
     r"|\[EDU_MODEL\]_LoadStory:\s+\d+\s+[^\s\t\r\n]+"
     r"|request_call:\s+education\.(?:cs_train|cs_decide|cs_buy_edu_item)\s*\{[^\r\n]*\}"
     r"|dispatch:\s+education\.(?:sc_train_result_end|sc_upgrade_building|sc_refresh_witch_burst)\s*\{"
@@ -123,6 +124,7 @@ _RE_TURN_ANCHOR = re.compile(
 _RE_WK_ANCHOR = re.compile(
     r"\[EDU_MODEL\] 更新育成数据\s*\{"
     r"|\[EDU_MODEL\] 更新后的通用效果数据[：:]?\s*\{"
+    r"|\[EDU_MODEL\]解锁育成货币\s+\d+\s+\d+"
     r"|\[EDU_MODEL\]_LoadStory:\s+\d+\s+[^\s\t\r\n]+"
     r"|request_call:\s+education\.(?:cs_train|cs_decide|cs_select_edu_activity|cs_buy_edu_item|cs_exit_state)\s*\{[^\n]*\}"
     r"|dispatch:\s+education\.(?:sc_upgrade_building|sc_refresh_witch_burst)\s*\{"
@@ -130,6 +132,7 @@ _RE_WK_ANCHOR = re.compile(
 _RE_STORY_ANCHOR = re.compile(
     r"\[EDU_MODEL\] 更新育成数据\s*\{"
     r"|\[EDU_MODEL\] 更新后的通用效果数据[：:]?\s*\{"
+    r"|\[EDU_MODEL\]解锁育成货币\s+\d+\s+\d+"
     r"|\[EDU_MODEL\]_LoadStory:\s+\d+\s+[^\s\t\r\n]+"
     r"|\[SCENARIO\]进入选择节点"
     r"|request_call:\s+education\.(?:cs_train|cs_decide|cs_buy_edu_item|cs_event_branch)\s*\{[^\n]*\}"
@@ -138,6 +141,7 @@ _RE_STORY_ANCHOR = re.compile(
 _RE_ALL_ANCHOR = re.compile(
     r"\[EDU_MODEL\] 更新育成数据\s*\{"
     r"|\[EDU_MODEL\] 更新后的通用效果数据[：:]?\s*\{"
+    r"|\[EDU_MODEL\]解锁育成货币\s+\d+\s+\d+"
     r"|\[EDU_MODEL\]_LoadStory:\s+\d+\s+[^\s\t\r\n]+"
     r"|\[SCENARIO\]进入选择节点"
     r"|request_call:\s+education\.(?:cs_train|cs_decide|cs_select_edu_activity|cs_buy_edu_item|cs_exit_state|cs_event_branch)\s*\{[^\r\n]*\}"
@@ -233,6 +237,7 @@ def has_education_result(text: str) -> bool:
 
 _RE_STARTUP_ANCHOR = re.compile(
     r"\[EDU_MODEL\] 更新育成数据\s*\{"
+    r"|\[EDU_MODEL\]解锁育成货币\s+\d+\s+\d+"
     r"|request_call:\s+education\.(?:cs_train|cs_buy_edu_item)\s*\{[^\n]*\}"
 )
 
@@ -628,7 +633,7 @@ def iter_compact_runs_from_log_file(log_path: str, *, need_prefix: bool = True):
                         ce_buf = [line]
                         recent_lines.clear()
                         continue
-                if "[EDU_MODEL]_LoadStory:" in line:
+                if "[EDU_MODEL]_LoadStory:" in line or "[EDU_MODEL]解锁育成货币" in line:
                     _emit_line(line)
                     recent_lines.clear()
                     continue

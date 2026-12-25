@@ -54,6 +54,7 @@ from edu_log_parser import (
 )
 from edu_state_machine import (
     apply_load_story_event,
+    apply_unlock_edu_currency_line,
     compute_active_hud_view_mode,
     has_weekday_outing,
     infer_exp_round,
@@ -4004,6 +4005,8 @@ def hydrate_startup_state(state: dict, logs: list[str], tail_text: str) -> dict:
 
             if include_ui:
                 update_ui_state_from_line(state, line, sk_buf)
+            elif "解锁育成货币" in line:
+                apply_unlock_edu_currency_line(state, line)
             elif "request_call:" in line:
                 if "education.cs_edu_choice_skill" in line:
                     sk_m = _RE_STARTUP_CHOICE_SKILL_ID.search(line)

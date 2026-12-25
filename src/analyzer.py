@@ -614,6 +614,7 @@ def _extract_building_upgrade_events(seg: str, ch_id: int | None = None) -> tupl
 
 _RE_SLOT_ANCHOR = re.compile(
     r"\[EDU_MODEL\] 更新育成数据\s*\{"
+    r"|\[EDU_MODEL\]解锁育成货币\s+\d+\s+\d+"
     r"|request_call:\s+education\.cs_select_edu_slot_machines\s*\{[^\n]*\}"
     r"|dispatch:\s+education\.cs_select_edu_slot_machines\s*\{"
 )
@@ -762,6 +763,9 @@ def _extract_slot_machine_results(seg: str, lc) -> list[dict]:
 
     for tok in _iter_slot_tokens(seg):
         if tok.startswith("[EDU_MODEL]"):
+            if "解锁育成货币" in tok:
+                lc.update_state_from_token(cur_state, tok)
+                continue
             if pending is not None:
                 # 跳过空的 [EDU_MODEL] 更新育成数据 {}
                 if _RE_EMPTY_EDU_UPDATE.search(tok):
