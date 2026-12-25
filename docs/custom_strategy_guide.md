@@ -43,7 +43,7 @@
 | 字段 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `schema_version` | 否 | `1` | Schema 版本号（整数 `>= 1`） |
-| `kind` | 否 | `"weights"` | 策略类型，当前支持 `"weights"` |
+| `kind` | 否 | `"weights"` | 策略类型，支持 `"weights"`（权重调参）与 `"http_scorer"`（本机 HTTP 评分接口） |
 | `name` | 否 | 文件名 | 下拉框展示名（显示为 `自定义 · <name>`） |
 | `short_label` | 否 | `自·<前6字>` | 简洁短标签 |
 | `base` | 否 | `"training_flow"` | 继承基座：`training_flow` / `store_flow` / `gacha_flow` / `minigame_flow` |
@@ -114,3 +114,41 @@
 - 工具会自动校验 JSON 语法、字段类型（拒绝 `NaN` / `Inf` / 字符串 / 布尔混入数值）与安全上下界，异常文件会被安全跳过并在控制台提示，**不会导致软件崩溃**。
 - 删除正在使用的自定义策略文件后，重新启动或刷新列表时会自动平滑回退到默认「训练流」。
 - 多端云同步场景下，若另一台设备没有同名自定义策略文件，也会自动平滑回退到「训练流」而不污染配置。
+
+---
+
+## 5. 进阶：接入本机 HTTP 评分服务（`kind: "http_scorer"` · `weekday` v1）
+
+适合社区模型作者或 RL 玩家在不分叉 HoopCoach 的前提下，通过本机回环 HTTP 服务接管**平日七选一（6 训 + 休息）**的 HUD 展示评分。默认完全关闭；非 `http_scorer` 策略不创建后台线程、不发任何请求。
+
+### 5.1 启用方法
+
+1. 复制 `strategies/custom_http_template.example.json` 到 `strategies/custom/` 并重命名（不要以 `_` 或 `.` 开头）。
+2. 启动你自己的本机评分服务（监听 `127.0.0.1`），在控制台点击 **刷新** 并选中该策略。
+3. 商店、事件、周末、野上平日出行以及服务未启动 / 超时 / 返回 `unsupported` 时，一律自动无缝回落 `base` 官方基座。
+
+```json
+{
+  "schema_version": 1,
+  "kind": "http_scorer",
+  "name": "本机雪原 RL 评分",
+  "short_label": "外部·RL",
+  "base": "store_flow",
+  "archetype": "store",
+  "description": "连接本机 127.0.0.1 评分服务，异常自动回退官方基座",
+  "http_scorer": {
+    "endpoint": "http://127.0.0.1:17685/v1/score",
+    "timeout_ms": 150,
+    "enabled_nodes": ["weekday"],
+    "auth_token": ""
+  }
+}
+```
+
+### 5.2 安全与字段约束
+
+- **仅限本机回环**：`endpoint` 必须为 `http://127.0.0.1:...` 或 `http://localhost:...`（拒绝外网地址、`https` 或凭据段）；请求显式绕过系统代理，且只发脱敏状态快照、只收分数用于只读展示，**绝不执行任何游戏操作**。
+- **超时与退避**：`timeout_ms` 允许范围 `50～1000`（默认 `150`）；官方 EV 首帧照常绘制，外部结果到达后异步刷新角标，服务未开时按 `2s → 5s → 10s` 自动退避。
+- **v1 请求（`POST` UTF-8 JSON）**：仅在平日 7 项齐全且快照变化时触发 1 次，包含 `version=1`、`request_id`（跨局单调不复用）、`node="weekday"`、`chapter_cfg_id`、`exp_round`、`team_ids`、`stars=null`、`enhance_level`（未观测为 `null`）、`equip_ids`（配置 ID，绝不传 64 位 `card_id`）、`props`/`prop_max`（101..106）、`ps`/`ps_max`、`temperature`、`materials`/`building_levels`（21/22/23）、`next_cost=null`、`lamp_bond`（带 `11010` 时 `0..100`，否则 `null`）、`train_progress`（1..6）与 `actions`（`idx=0` 及 `1..6` 的 `gains`/`ps`/`fail_rate`/`mate_count`/`has_xiaodeng`/`equip_ids`/`material_gains`）。
+- **v1 响应与回退**：需返回 HTTP 200 JSON，含 `version=1`、匹配的 `request_id`、`status="ok"`、`best_idx (0..6)`、`model` 与完整覆盖 `0..6` 的 `results`（每项含 `idx`、有限浮点 `score`、`rank (1..7)`、`tag`）；外部相对分（允许负数）展示时去 `EV` 前缀并保留原生 `fail_rate` 提示，**绝不覆写官方 `EV`**。
+- **隐私保护**：可选 `auth_token` 经 `Authorization: Bearer <token>` 仅发往本机回环，严禁写入日志、诊断反馈包或云同步。

@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "kind": "http_scorer",
+  "name": "本机雪原 RL 评分",
+  "short_label": "外部·RL",
+  "base": "store_flow",
+  "archetype": "store",
+  "description": "复制到 strategies/custom/ 目录并改名（不要以 _ 开头）即可在控制台「育成流派」中启用；仅连接本机 127.0.0.1 评分服务，未启动或超时自动回退官方基座。",
+  "http_scorer": {
+    "endpoint": "http://127.0.0.1:17685/v1/score",
+    "timeout_ms": 150,
+    "enabled_nodes": ["weekday"],
+    "auth_token": ""
+  }
+}

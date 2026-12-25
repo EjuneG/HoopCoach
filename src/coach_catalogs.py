@@ -16,6 +16,7 @@ import tempfile
 from typing import Callable, Optional
 
 import game_constants
+import http_scorer_client
 import storage_io
 from hud_badges import (
     DEFAULT_HUD_ANCHORS,
@@ -34,7 +35,7 @@ STRATEGY_DIR = os.path.join(BASE_DIR, "strategies")
 CUSTOM_STRATEGY_DIR = os.path.join(STRATEGY_DIR, "custom")
 CUSTOM_STRATEGY_PREFIX = "custom:"
 CUSTOM_STRATEGY_SCHEMA_VERSION = 1
-CUSTOM_STRATEGY_SUPPORTED_KINDS: tuple[str, ...] = ("weights",)
+CUSTOM_STRATEGY_SUPPORTED_KINDS: tuple[str, ...] = ("weights", "http_scorer")
 CONFIG_DIR = os.path.join(BASE_DIR, "config")
 COORDS_FILE = os.path.join(CONFIG_DIR, "button_coords.json")
 HUD_CONFIG_FILE = os.path.join(CONFIG_DIR, "hud_config.json")
@@ -1038,6 +1039,16 @@ def _validate_custom_strategy_payload(
         ):
             return None, [], "risk_control.hard_reject_fail_rate 不能小于 max_acceptable_fail_rate"
 
+    clean_http_scorer: Optional[dict] = None
+    if raw_kind == "http_scorer":
+        http_cfg, http_msgs = http_scorer_client.validate_http_scorer_config(raw_data.get("http_scorer"))
+        if http_cfg is None:
+            return None, [], (http_msgs[0] if http_msgs else "http_scorer 配置非法")
+        warnings.extend(http_msgs)
+        clean_http_scorer = http_cfg
+    elif raw_data.get("http_scorer") is not None:
+        warnings.append("kind 不是 http_scorer，已忽略 http_scorer 配置段")
+
     spec = {
         "schema_version": raw_sv,
         "kind": raw_kind,
@@ -1050,6 +1061,7 @@ def _validate_custom_strategy_payload(
         "description": desc,
         "weights": clean_weights,
         "risk_control": clean_rc,
+        "http_scorer": clean_http_scorer,
     }
     return spec, warnings, None
 
@@ -1146,6 +1158,7 @@ def discover_custom_strategies() -> list[dict]:
         entries.append({
             "key": spec["key"],
             "stem": stem,
+            "kind": spec["kind"],
             "name": spec["name"],
             "label": f"自定义 · {spec['name']}",
             "short_label": spec["short_label"],
@@ -1154,6 +1167,8 @@ def discover_custom_strategies() -> list[dict]:
             "archetype": spec["archetype"],
             "experimental": False,
             "is_custom": True,
+            "is_http_scorer": spec["kind"] == "http_scorer",
+            "http_scorer_nodes": list((spec.get("http_scorer") or {}).get("enabled_nodes") or []),
             "description": spec["description"],
             "path": abs_path,
             "warnings": warnings,
@@ -1235,13 +1250,19 @@ def get_strategy_meta(strategy_or_name=None) -> dict:
             name = str(strategy_or_name.get("name") or stem).strip() or stem
             label = str(strategy_or_name.get("_custom_label") or f"自定义 · {name}")
             short_label = str(strategy_or_name.get("_custom_short_label") or (f"自·{name[:6]}" if len(name) > 6 else f"自·{name}"))
+            kind_s = str(strategy_or_name.get("kind") or "weights").strip().lower()
+            http_cfg_m = strategy_or_name.get("_http_scorer") if isinstance(strategy_or_name.get("_http_scorer"), dict) else None
+            is_http_s = bool(strategy_or_name.get("_is_http_scorer")) or kind_s == "http_scorer" or http_cfg_m is not None
             return {
                 "key": key or f"{CUSTOM_STRATEGY_PREFIX}{stem}",
+                "kind": kind_s,
                 "archetype": arch,
                 "label": label,
                 "short_label": short_label,
                 "experimental": False,
                 "is_custom": True,
+                "is_http_scorer": is_http_s,
+                "http_scorer_nodes": list((http_cfg_m or {}).get("enabled_nodes") or []),
                 "base_strategy": base_key,
                 "warnings": list(strategy_or_name.get("_custom_warnings") or []),
             }
@@ -1266,6 +1287,7 @@ def get_strategy_meta(strategy_or_name=None) -> dict:
                 key = "training_flow"
         meta = dict(STRATEGY_CATALOG.get(key) or STRATEGY_CATALOG["training_flow"])
         meta["is_custom"] = False
+        meta["is_http_scorer"] = False
         meta["base_strategy"] = meta["key"]
         if "experimental" in strategy_or_name:
             meta["experimental"] = bool(strategy_or_name["experimental"])
@@ -1279,21 +1301,26 @@ def get_strategy_meta(strategy_or_name=None) -> dict:
                 if item["key"] == resolved:
                     return {
                         "key": item["key"],
+                        "kind": item.get("kind", "weights"),
                         "archetype": item["archetype"],
                         "label": item["label"],
                         "short_label": item["short_label"],
                         "experimental": False,
                         "is_custom": True,
+                        "is_http_scorer": bool(item.get("is_http_scorer", False)),
+                        "http_scorer_nodes": list(item.get("http_scorer_nodes") or []),
                         "base_strategy": item["base"],
                         "warnings": list(item.get("warnings") or []),
                     }
         meta_fb = dict(STRATEGY_CATALOG["training_flow"])
         meta_fb["is_custom"] = False
+        meta_fb["is_http_scorer"] = False
         meta_fb["base_strategy"] = "training_flow"
         return meta_fb
 
     meta = dict(STRATEGY_CATALOG.get(key) or STRATEGY_CATALOG["training_flow"])
     meta["is_custom"] = False
+    meta["is_http_scorer"] = False
     meta["base_strategy"] = meta["key"]
     return meta
 
@@ -1364,6 +1391,12 @@ def load_strategy(name="training_flow"):
             merged["_custom_label"] = f"自定义 · {spec['name']}"
             merged["_custom_warnings"] = list(warnings)
             merged["_custom_path"] = abs_path
+            if spec["kind"] == "http_scorer" and spec.get("http_scorer"):
+                merged["_http_scorer"] = copy.deepcopy(spec["http_scorer"])
+                merged["_is_http_scorer"] = True
+            else:
+                merged.pop("_http_scorer", None)
+                merged["_is_http_scorer"] = False
             return merged
         except Exception as exc:
             storage_io.log_throttled_error(

@@ -74,6 +74,7 @@ import cloud_sync
 import daily_tracker
 import dashboard_server
 import equipment_advisor
+import http_scorer_client
 import issue_reporter
 import live_coach as lc
 from log_mirror import LiveLogMirror, NOTE_VISUAL_VIEWS
@@ -2529,6 +2530,9 @@ class LQSNCoachDesktopApp:
         self.strategy = lc.load_strategy(self.strategy_name)
 
         self.mirror: Optional[LiveLogMirror] = None
+        self._http_scorer = http_scorer_client.AsyncHttpScorerClient()
+        self._last_http_scorer_status_sig: tuple = ()
+        self._last_official_weekday_ctx: Optional[dict] = None
         self._last_rendered_sig = ""
         self._last_data_sig = ""
         self._last_rendered_mode = ""
@@ -6219,6 +6223,7 @@ class LQSNCoachDesktopApp:
         if ok and mirror.log_path:
             self._conn_detail_text = f"当前日志：{os.path.basename(mirror.log_path)}"
             self._set_connection_status("ok", "已连接")
+            self._invalidate_http_scorer(new_run=True)
             self._last_rendered_sig = ""
             self._render_current_state(force=True)
         elif err:
@@ -6385,12 +6390,15 @@ class LQSNCoachDesktopApp:
         strat_meta = lc.get_strategy_meta(strat_obj if isinstance(strat_obj, dict) else self.strategy_name)
         is_custom_strat = bool(strat_meta.get("is_custom", False))
         base_strat = str(strat_meta.get("base_strategy") or self.strategy_name)
+        http_diag = http_scorer_client.get_safe_http_scorer_diag(strat_obj)
         extra_snap = {
             "last_train_cmds_count": len(self.mirror.last_train_cmds) if self.mirror else 0,
             "strategy": self.strategy_name,
             "is_custom_strategy": is_custom_strat,
             "base_strategy": base_strat,
         }
+        if http_diag:
+            extra_snap.update(http_diag)
         game_rect = self._resolve_feedback_game_rect()
         last_active_mode = str(
             ctx.get("last_active_view_mode")
@@ -6402,6 +6410,11 @@ class LQSNCoachDesktopApp:
             "strategy": self.strategy_name,
             "is_custom_strategy": is_custom_strat,
             "base_strategy": base_strat,
+            "is_http_scorer": bool(http_diag),
+            "http_scorer_nodes": list((http_diag or {}).get("http_scorer_nodes") or []),
+            "http_scorer_port": (http_diag or {}).get("http_scorer_port"),
+            "http_scorer_timeout_ms": (http_diag or {}).get("http_scorer_timeout_ms"),
+            "http_scorer_has_token": bool((http_diag or {}).get("http_scorer_has_token", False)),
             "focus_stat": fc.get("stat"),
             "focus_bonus": fc.get("bonus"),
             "log_path": (self.mirror.log_path if self.mirror else ""),
@@ -6970,6 +6983,7 @@ class LQSNCoachDesktopApp:
             if messagebox is not None:
                 messagebox.showerror("加载策略失败", str(e), parent=self.root)
             return
+        self._invalidate_http_scorer(reset_status=True)
         self._refresh_strategy_warning()
         self._flash_strategy_saved("✓ 流派已切换")
         self._render_current_state(force=True)
@@ -7026,6 +7040,7 @@ class LQSNCoachDesktopApp:
         except Exception as exc:
             storage_io.log_throttled_error("win_launcher.refresh_strategies", exc)
 
+        self._invalidate_http_scorer(reset_status=True)
         self._refresh_strategy_warning()
         custom_cnt = sum(1 for k, _ in self._strategy_options if k.startswith(lc.CUSTOM_STRATEGY_PREFIX))
         err_cnt = len(lc.get_custom_strategy_diagnostics())
@@ -7067,6 +7082,11 @@ class LQSNCoachDesktopApp:
             warns = list(meta.get("warnings") or []) if is_custom else []
             diags = lc.get_custom_strategy_diagnostics()
             note_parts: list[str] = []
+            scorer = getattr(self, "_http_scorer", None)
+            if scorer is not None and http_scorer_client.is_http_scorer_strategy(self.strategy, "weekday"):
+                http_line = scorer.format_status_line(self.strategy)
+                if http_line:
+                    note_parts.append(http_line)
             if warns:
                 note_parts.append(f"提示：{warns[0]}" + (f"（等 {len(warns)} 项）" if len(warns) > 1 else ""))
             if diags:
@@ -7703,10 +7723,71 @@ class LQSNCoachDesktopApp:
                 self.hud.set_hud_config(self.hud_cfg, state=(self.mirror.state if self.mirror else None))
             self._render_current_state(force=True)
 
+    def _invalidate_http_scorer(self, *, new_run: bool = False, reset_status: bool = False) -> None:
+        self._last_official_weekday_ctx = None
+        scorer = getattr(self, "_http_scorer", None)
+        if scorer is not None:
+            scorer.invalidate(new_run=new_run, reset_status=reset_status)
+        if reset_status:
+            self._last_http_scorer_status_sig = ()
+
+    def _consume_http_scorer_tick(self) -> None:
+        scorer = getattr(self, "_http_scorer", None)
+        strat = getattr(self, "strategy", None)
+        if scorer is None or not http_scorer_client.is_http_scorer_strategy(strat, "weekday"):
+            return
+        st_info = scorer.get_status_info()
+        st_sig = (st_info.get("state"), st_info.get("model"), st_info.get("reason"))
+        if st_sig != getattr(self, "_last_http_scorer_status_sig", ()):
+            self._last_http_scorer_status_sig = st_sig
+            self._refresh_strategy_warning()
+        resp = scorer.poll_result()
+        if resp is None:
+            return
+        ctx = getattr(self, "_last_official_weekday_ctx", None)
+        mirror = getattr(self, "mirror", None)
+        if not ctx or mirror is None:
+            return
+        cur_state = mirror.state
+        if resp.get("request_id") != ctx.get("req_id"):
+            return
+        cur_mode = lc.compute_active_hud_view_mode(cur_state)
+        if (
+            cur_mode not in ("ycjm01", "ycjm02", "store")
+            or int(cur_state.get("round_type") or 1) != 1
+            or (cur_state.get("exp_round"), cur_state.get("round")) != (ctx.get("exp_round"), ctx.get("round"))
+            or not mirror.last_train_cmds
+            or len(mirror.last_train_cmds) != 6
+            or lc.has_weekday_outing(cur_state)
+            or lc.is_in_weekday_special_gasha(cur_state)
+        ):
+            self._invalidate_http_scorer()
+            return
+        ext_scored = http_scorer_client.apply_external_scores(ctx["scored"], resp)
+        if not ext_scored or ext_scored[0].get("external_score") is None:
+            return
+        if cur_mode == "store":
+            if hasattr(self.hud, "_last_turn_scored"):
+                self.hud._last_turn_scored = ext_scored
+            return
+        self.hud.render_turn(ctx["state"], ext_scored, ctx["shop_tip"])
+        best_ext = ext_scored[0]
+        ext_s = float(best_ext.get("external_score", 0.0) or 0.0)
+        if abs(ext_s) < 0.05:
+            ext_s = 0.0
+        ext_mdl = str(best_ext.get("external_model") or "").strip()
+        mdl_sfx = f" · {ext_mdl}" if ext_mdl else ""
+        if hasattr(self, "var_live_preview"):
+            self.var_live_preview.set(
+                f"◆ 第{int(cur_state.get('round') or 0):02d}/28训 · 体{int(cur_state.get('ps') or 0)} 金{int(cur_state.get('gold') or 0)} ▶ ★ {best_ext['name']} ({ext_s:.1f}{mdl_sfx})"
+            )
+        self.hud.refresh_scene_overlay(ctx["state"])
+
     def _poll_log_tick(self) -> None:
         if self._closing:
             return
         try:
+            self._consume_http_scorer_tick()
             self._sync_external_hud_config_if_changed()
             if self.mirror is None:
                 if self.log_dir and os.path.isdir(self.log_dir) and glob.glob(os.path.join(self.log_dir, "*.txt")):
@@ -7715,6 +7796,7 @@ class LQSNCoachDesktopApp:
                 prev_log = self.mirror.log_path
                 evs = self.mirror.poll()
                 if self.mirror.log_path and self.mirror.log_path != prev_log:
+                    self._invalidate_http_scorer(new_run=True)
                     self._set_connection_status("ok", f"已连接 · {os.path.basename(self.mirror.log_path)}")
                     self._render_current_state(force=True)
                 elif evs:
@@ -7740,8 +7822,15 @@ class LQSNCoachDesktopApp:
                             self._start_support_select_follow()
                         elif ek == "view_close" and en == "formation_support_select_view_v2":
                             self._stop_support_select_follow()
+                        elif ek == "rpc" and en == "education.cs_start_education":
+                            self._invalidate_http_scorer(new_run=True)
+                        elif ek == "rpc" and en == "education.cs_restore_education":
+                            self._invalidate_http_scorer(new_run=False)
                         elif ek == "rpc" and en == "education.cs_end_education":
+                            self._invalidate_http_scorer(new_run=False)
                             self._trigger_cloud_push_async(reason="edu_end")
+                        elif ek == "edu_settled":
+                            self._invalidate_http_scorer(new_run=False)
                     self._handle_rainbow_auto_capture_events(evs)
                     self._handle_roster_detail_auto_capture_events(evs)
                     self._render_current_state(force=False)
@@ -7772,6 +7861,9 @@ class LQSNCoachDesktopApp:
                 int(c.get("pt") or 0),
                 int(c.get("fail_rate") or 0),
                 bool(c.get("is_manager", False)),
+                bool(c.get("has_xiaodeng", False)),
+                tuple(sorted((c.get("currency_tbl") or {}).items())),
+                tuple(sorted((c.get("npc_currency_tbl") or {}).items())),
                 gains_t,
                 mates_t,
                 sup_t,
@@ -7782,6 +7874,7 @@ class LQSNCoachDesktopApp:
         if not self.mirror or not self.mirror.last_train_cmds or len(self.mirror.last_train_cmds) != 6:
             if hasattr(self.hud, "_last_turn_scored"):
                 self.hud._last_turn_scored = None
+            self._invalidate_http_scorer()
         if (
             int(state.get("round_type") or 1) != 2
             and not lc.has_weekday_outing(state)
@@ -7880,6 +7973,11 @@ class LQSNCoachDesktopApp:
             bool(state.get("fired_71", False)),
             int(state.get("lamp_trammel") or 0),
             tuple(sorted(str(x) for x in (state.get("lamp_fired_events") or ()))),
+            state.get("temperature"),
+            tuple(sorted((state.get("building_materials") or {}).items())),
+            tuple(sorted((state.get("building_levels_by_mat") or {}).items())),
+            tuple(sorted((state.get("train_counts") or {}).items())),
+            tuple(sorted((state.get("focus_levels") or {}).items())),
             bool(state.get("store_open", False)),
             store_sig,
             state.get("cur_story"),
@@ -7932,6 +8030,7 @@ class LQSNCoachDesktopApp:
 
         # 1. 开局选人笔记与本命器材推荐
         if mode == "initactor" and state.get("pre_edu_char_id"):
+            self._invalidate_http_scorer()
             rendered_ok = False
             try:
                 chars, rules, rel_scores, _entries_cat = self._get_note_static_db()
@@ -7970,6 +8069,7 @@ class LQSNCoachDesktopApp:
         # 2. 选技能三选一
         skill_choices = state.get("cur_skill_choices") or state.get("skill_choices")
         if mode in ("skill", "skill_choice") and skill_choices:
+            self._invalidate_http_scorer()
             try:
                 pool = self._get_note_pool()
                 sk_mode = "combat" if str(self.hud_cfg.get("skill_mode", "score")).strip().lower() == "combat" else "score"
@@ -7991,6 +8091,7 @@ class LQSNCoachDesktopApp:
 
         # 3. 剧情分支选项
         if mode in ("story", "story_choice") and state.get("cur_story"):
+            self._invalidate_http_scorer()
             try:
                 sid, sname = state["cur_story"]
                 event_db = self._get_event_db()
@@ -8006,6 +8107,7 @@ class LQSNCoachDesktopApp:
 
         # 4. 周末 / 商店 / 扭蛋 / 街机 / 公园（含扭蛋连抽态）
         if int(state.get("round_type") or 1) == 2 and int(state.get("exp_round") or 0) > 0:
+            self._invalidate_http_scorer()
             try:
                 wk = lc.evaluate_weekend_and_shop(state, self.strategy)
                 if wk:
@@ -8020,6 +8122,7 @@ class LQSNCoachDesktopApp:
 
         # 4a. 平日经理老虎机弹出的特惠扭蛋三选一（cfg_id >= 20000，非野上平日额外出行）
         if int(state.get("round_type") or 1) == 1 and lc.is_in_weekday_special_gasha(state):
+            self._invalidate_http_scorer()
             try:
                 wk_sp = lc.evaluate_weekend_and_shop(state, self.strategy)
                 if wk_sp:
@@ -8035,6 +8138,7 @@ class LQSNCoachDesktopApp:
         # 4b. 平日野上额外出行（round_type == 1）：同时比价平日 6 训与单动外出；点进大地图/扭蛋/街机/公园/餐厅或触发连抽时直接渲染外出参谋
         is_wd_out_now = lc.has_weekday_outing(state) and int(state.get("exp_round") or 0) > 0
         if is_wd_out_now:
+            self._invalidate_http_scorer()
             scored_wd = None
             shop_tip_wd = ""
             if self.mirror.last_train_cmds and len(self.mirror.last_train_cmds) == 6:
@@ -8104,12 +8208,36 @@ class LQSNCoachDesktopApp:
                     self.var_live_preview.set(
                         f"◆ 第{int(state.get('round') or 0):02d}/28训 · 体{int(state.get('ps') or 0)} 金{int(state.get('gold') or 0)} ▶ ★ {best['name']} (EV {best['score']:.0f})"
                     )
+                    scorer = getattr(self, "_http_scorer", None)
+                    if (
+                        scorer is not None
+                        and int(state.get("round_type") or 1) == 1
+                        and http_scorer_client.is_http_scorer_strategy(self.strategy, "weekday")
+                    ):
+                        req_id_sub = scorer.submit_weekday(
+                            state,
+                            self.mirror.last_train_cmds,
+                            self.strategy,
+                            is_weekday_outing=False,
+                        )
+                        if req_id_sub is not None:
+                            self._last_official_weekday_ctx = {
+                                "state": state,
+                                "scored": scored,
+                                "shop_tip": shop_tip,
+                                "req_id": req_id_sub,
+                                "exp_round": state.get("exp_round"),
+                                "round": state.get("round"),
+                            }
+                    else:
+                        self._last_official_weekday_ctx = None
             except Exception as e:
                 self._record_runtime_error("平日训练推荐", e)
             self.hud.refresh_scene_overlay(state)
             return
 
         # 6. 其他场景（大厅 / 加载 / 过场 / 结算）自动隐藏悬浮窗
+        self._invalidate_http_scorer()
         self.hud.refresh_scene_overlay(state)
         if mode == "hidden":
             self.var_live_preview.set("○ 当前处于大厅 / 剧情 / 过场界面，游戏内浮窗已自动隐藏")
@@ -9081,6 +9209,12 @@ class LQSNCoachDesktopApp:
         self._closing = True
         self._cancel_conn_tooltip()
         self._cancel_update_poll_job()
+        scorer = getattr(self, "_http_scorer", None)
+        if scorer is not None:
+            try:
+                scorer.close()
+            except Exception:
+                pass
 
         for anim_key in list(getattr(self, "_anim_jobs", {}).keys()):
             self._cancel_anim(anim_key)

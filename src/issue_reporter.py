@@ -389,15 +389,15 @@ def sanitize_text(text: str) -> str:
     out = re.sub(r"\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{12,}\b", "<REDACTED_TOKEN>", out)
     out = re.sub(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b", "<REDACTED_TOKEN>", out)
     out = re.sub(r"\bsk-[A-Za-z0-9_\-]{16,}\b", "<REDACTED_KEY>", out)
-    out = re.sub(r"(?i)(Bearer\s+)[A-Za-z0-9._\-]{16,}", r"\1<REDACTED>", out)
+    out = re.sub(r"(?i)(Bearer\s+)[A-Za-z0-9._\-]{6,}", r"\1<REDACTED>", out)
     out = re.sub(r"\bob_[A-Za-z0-9_.\-]{4,64}\b", "ob_<UID>", out)
     out = re.sub(
-        r'(?i)("?(?:passphrase|account_uid_override|account_uid)"?\s*[:=]\s*["\']?)([^"\'\r\n,}]+)(["\']?)',
+        r'(?i)("?(?:passphrase|account_uid_override|account_uid|auth_token|api_key|x-api-key)"?\s*[:=]\s*["\']?)([^"\'\r\n,}]+)(["\']?)',
         r"\1<REDACTED_SECRET>\3",
         out,
     )
 
-    # 5. 若本机存在 config/cloud_sync.json，精确脱敏其中配置的明文漫游口令与显式 UID
+    # 5. 若本机存在 config/cloud_sync.json 或 strategies/custom/*.json，精确脱敏其中配置的明文口令/UID/本机评分 auth_token
     try:
         cs_path = os.path.join(pc.CONFIG_DIR, "cloud_sync.json")
         if os.path.isfile(cs_path):
@@ -413,14 +413,64 @@ def sanitize_text(text: str) -> str:
                     out = out.replace(raw_uid, "<REDACTED_UID>")
     except Exception:
         pass
+    try:
+        custom_strat_dirs: list[str] = []
+        base_custom_dir = os.path.join(pc.BASE_DIR, "strategies", "custom")
+        if base_custom_dir:
+            custom_strat_dirs.append(base_custom_dir)
+        try:
+            import coach_catalogs
+
+            eff_custom_dir = coach_catalogs.get_effective_custom_strategy_dir()
+            if eff_custom_dir and eff_custom_dir not in custom_strat_dirs:
+                custom_strat_dirs.append(eff_custom_dir)
+        except Exception:
+            pass
+        for custom_strat_dir in custom_strat_dirs:
+            if not os.path.isdir(custom_strat_dir):
+                continue
+            for fn in os.listdir(custom_strat_dir):
+                if fn.startswith(("_", ".")) or not fn.lower().endswith(".json"):
+                    continue
+                fp = os.path.join(custom_strat_dir, fn)
+                if not os.path.isfile(fp):
+                    continue
+                try:
+                    with open(fp, "r", encoding="utf-8") as sf:
+                        scfg = json.load(sf)
+                    if isinstance(scfg, dict) and isinstance(scfg.get("http_scorer"), dict):
+                        raw_tok = str(scfg["http_scorer"].get("auth_token") or "").strip()
+                        if len(raw_tok) >= 3:
+                            out = out.replace(raw_tok, "<REDACTED_HTTP_TOKEN>")
+                except Exception:
+                    continue
+    except Exception:
+        pass
     return out
+
+
+_SENSITIVE_DIAG_KEYS: frozenset[str] = frozenset((
+    "auth_token",
+    "passphrase",
+    "api_key",
+    "x-api-key",
+    "authorization",
+))
 
 
 def sanitize_recursive(obj):
     if isinstance(obj, str):
         return sanitize_text(obj)
     if isinstance(obj, dict):
-        return {str(k): sanitize_recursive(v) for k, v in obj.items()}
+        cleaned = {}
+        for k, v in obj.items():
+            ks = str(k)
+            if ks.strip().lower() in _SENSITIVE_DIAG_KEYS:
+                if v not in (None, ""):
+                    cleaned[ks] = "<REDACTED_SECRET>"
+                continue
+            cleaned[ks] = sanitize_recursive(v)
+        return cleaned
     if isinstance(obj, (list, tuple)):
         return [sanitize_recursive(v) for v in obj]
     if isinstance(obj, set):
@@ -803,6 +853,11 @@ def collect_diagnostic_info(app_context: Optional[dict] = None) -> dict:
     strat_str = str(ctx.get("strategy") or "training_flow").strip() or "training_flow"
     is_custom_strat = bool(ctx.get("is_custom_strategy", strat_str.lower().startswith("custom:")))
     base_strat = str(ctx.get("base_strategy") or "").strip() or None
+    is_http_scorer = bool(ctx.get("is_http_scorer", False))
+    http_nodes_raw = ctx.get("http_scorer_nodes") if is_http_scorer else []
+    http_nodes = [str(n).strip() for n in (http_nodes_raw or ()) if isinstance(n, str) and str(n).strip()]
+    raw_http_port = ctx.get("http_scorer_port") if is_http_scorer else None
+    http_port = int(raw_http_port) if (isinstance(raw_http_port, int) and not isinstance(raw_http_port, bool) and 1 <= raw_http_port <= 65535) else None
 
     diag = {
         "app_name": meta["app_name"],
@@ -821,6 +876,9 @@ def collect_diagnostic_info(app_context: Optional[dict] = None) -> dict:
         "strategy": strat_str,
         "is_custom_strategy": is_custom_strat,
         "base_strategy": base_strat,
+        "is_http_scorer": is_http_scorer,
+        "http_scorer_nodes": http_nodes,
+        "http_scorer_port": http_port,
         "focus_stat": ctx.get("focus_stat"),
         "focus_bonus": ctx.get("focus_bonus"),
         "active_view_mode": ctx.get("active_view_mode") or "unknown",
@@ -1052,7 +1110,16 @@ def _format_env_lines(diag_info: Optional[dict]) -> str:
     strat_disp = f"`{safe_d.get('strategy')}`"
     if safe_d.get("is_custom_strategy"):
         base_s = safe_d.get("base_strategy") or "training_flow"
-        strat_disp = f"`{safe_d.get('strategy')}` (自定义 · 基座=`{base_s}`)"
+        if safe_d.get("is_http_scorer"):
+            nodes_s = ",".join(safe_d.get("http_scorer_nodes") or ["weekday"])
+            port_v = safe_d.get("http_scorer_port")
+            port_s = f", port={port_v}" if port_v else ""
+            strat_disp = f"`{safe_d.get('strategy')}` (本机HTTP评分 · nodes=`{nodes_s}`{port_s} · 基座=`{base_s}`)"
+        else:
+            strat_disp = f"`{safe_d.get('strategy')}` (自定义 · 基座=`{base_s}`)"
+    elif safe_d.get("is_http_scorer"):
+        nodes_s = ",".join(safe_d.get("http_scorer_nodes") or ["weekday"])
+        strat_disp = f"`{safe_d.get('strategy')}` (本机HTTP评分 · nodes=`{nodes_s}`)"
     lines = [
         f"- **版本**: `{safe_d.get('version', 'unknown')}` (exe={safe_d.get('frozen_exe')})",
         f"- **系统**: `{safe_d.get('os', 'unknown')}` / Python `{safe_d.get('python', '')}`",

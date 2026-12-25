@@ -21,6 +21,7 @@ import time
 import traceback
 from typing import Optional
 
+import http_scorer_client
 import storage_io
 from coach_catalogs import (
     BASE_DIR,
@@ -4457,6 +4458,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
         sk_list = state.get("cur_skill_choices") or []
         if not sk_list:
             return
+        invalidate_http_scorer()
         cur_skill_mode = _normalize_skill_mode(hud_cfg.get("skill_mode"))
         sig = (cur_skill_mode, tuple(int(c.get("skill_id", 0)) for c in sk_list))
         if not force and sig == last_rendered_skill_sig:
@@ -4564,6 +4566,41 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
         threading.Thread(target=_bg, daemon=True).start()
 
     last_train_cmds = last_init_cmds
+    http_scorer = http_scorer_client.AsyncHttpScorerClient()
+    atexit.register(http_scorer.close)
+    last_official_weekday_ctx: Optional[dict] = None
+
+    def invalidate_http_scorer(*, new_run: bool = False, reset_status: bool = False) -> None:
+        nonlocal last_official_weekday_ctx
+        last_official_weekday_ctx = None
+        http_scorer.invalidate(new_run=new_run, reset_status=reset_status)
+
+    def submit_weekday_http_if_enabled(
+        st_obj: dict,
+        cmds_6: list,
+        scored_official: list,
+        shop_tip_s: str,
+        *,
+        is_wd_out: bool = False,
+    ) -> None:
+        nonlocal last_official_weekday_ctx
+        if (
+            is_wd_out
+            or int(st_obj.get("round_type", 1) or 1) != 1
+            or not http_scorer_client.is_http_scorer_strategy(strategy, "weekday")
+        ):
+            invalidate_http_scorer()
+            return
+        req_id_sub = http_scorer.submit_weekday(st_obj, cmds_6, strategy, is_weekday_outing=False)
+        if req_id_sub is not None:
+            last_official_weekday_ctx = {
+                "state": st_obj,
+                "scored": scored_official,
+                "shop_tip": shop_tip_s,
+                "req_id": req_id_sub,
+                "exp_round": st_obj.get("exp_round"),
+                "round": st_obj.get("round"),
+            }
 
     def recompute_current_scene_for_config(new_cfg: dict):
         nonlocal hud_cfg, hud_cfg_mtime, strategy, strategy_name
@@ -4576,6 +4613,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                 strategy_name = want_strat
                 if hud:
                     hud.strategy = strategy
+                invalidate_http_scorer(reset_status=True)
             except Exception as strat_err:
                 print(f"⚠️ [流派热切换失败] {want_strat}: {strat_err}")
         if os.path.exists(get_effective_hud_config_file()):
@@ -4590,25 +4628,30 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
         try:
             cur_mode = compute_active_hud_view_mode(state)
             if cur_mode == "skill_choice" and state.get("cur_skill_choices"):
+                invalidate_http_scorer()
                 trigger_skill_choice_advice(force=True)
                 return
             if cur_mode == "story_choice" and state.get("cur_story") and state["cur_story"][0]:
+                invalidate_http_scorer()
                 ev_id_c, ev_name_c = state["cur_story"]
                 adv_c = evaluate_story_event(ev_id_c, ev_name_c, state, strategy, event_db)
                 if hud:
                     hud.render_story_choice(state, adv_c)
                 return
             if state.get("round_type") == 2 and (state.get("gashapon_list") or state.get("minigame_list") or state.get("weekend_train_cmds")):
+                invalidate_http_scorer()
                 wk_c = evaluate_weekend_and_shop(state, strategy)
                 if hud:
                     hud.render_weekend_advice(state, wk_c)
                 return
             if state.get("round_type", 1) == 1 and is_in_weekday_special_gasha(state):
+                invalidate_http_scorer()
                 wk_c = evaluate_weekend_and_shop(state, strategy)
                 if hud:
                     hud.render_weekend_advice(state, wk_c)
                 return
             if state.get("round_type", 1) == 1 and has_weekday_outing(state):
+                invalidate_http_scorer()
                 scored_c = (
                     score_training_turn(state, last_train_cmds, strategy)
                     if (last_train_cmds and len(last_train_cmds) == 6)
@@ -4633,6 +4676,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                 )
                 if hud:
                     hud.render_turn(state, scored_c, shop_tip_c)
+                submit_weekday_http_if_enabled(state, last_train_cmds, scored_c, shop_tip_c, is_wd_out=False)
                 return
         except Exception as rec_err:
             print(f"⚠️ [热切换重算异常] {rec_err}")
@@ -4707,6 +4751,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     hud.render_weekend_advice(state, wk_init_wd)
                 else:
                     hud.render_turn(state, scored, shop_tip, weekday_outing_wk=wk_init_wd)
+                    submit_weekday_http_if_enabled(state, last_init_cmds, scored, shop_tip, is_wd_out=bool(wk_init_wd))
         elif hud and hasattr(hud, "refresh_scene_overlay"):
             hud.refresh_scene_overlay(state)
     except Exception as init_err:
@@ -4815,8 +4860,39 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
         nonlocal hud_cfg, hud_cfg_mtime, last_train_cmds
         nonlocal last_cfg_check_ts, last_dir_scan_ts, last_dir_mtime, last_pool_check_ts
         if hud and getattr(hud, "_closing", False):
+            http_scorer.close()
             return False
         try:
+            if http_scorer_client.is_http_scorer_strategy(strategy, "weekday"):
+                ext_resp = http_scorer.poll_result()
+                if ext_resp is not None and last_official_weekday_ctx is not None:
+                    cur_mode_ext = compute_active_hud_view_mode(state)
+                    if (
+                        ext_resp.get("request_id") == last_official_weekday_ctx.get("req_id")
+                        and cur_mode_ext in ("ycjm01", "ycjm02", "store")
+                        and int(state.get("round_type", 1) or 1) == 1
+                        and (state.get("exp_round"), state.get("round"))
+                        == (last_official_weekday_ctx.get("exp_round"), last_official_weekday_ctx.get("round"))
+                        and last_train_cmds
+                        and len(last_train_cmds) == 6
+                        and not has_weekday_outing(state)
+                        and not is_in_weekday_special_gasha(state)
+                    ):
+                        ext_scored = http_scorer_client.apply_external_scores(
+                            last_official_weekday_ctx["scored"], ext_resp
+                        )
+                        if hud and ext_scored and ext_scored[0].get("external_score") is not None:
+                            if cur_mode_ext == "store":
+                                if hasattr(hud, "_last_turn_scored"):
+                                    hud._last_turn_scored = ext_scored
+                            else:
+                                hud.render_turn(
+                                    last_official_weekday_ctx["state"],
+                                    ext_scored,
+                                    last_official_weekday_ctx["shop_tip"],
+                                )
+                    else:
+                        invalidate_http_scorer()
             now_mono = time.monotonic()
             if (now_mono - last_cfg_check_ts) >= 0.35:
                 last_cfg_check_ts = now_mono
@@ -4851,6 +4927,8 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     buf = ""
                     partial_line = b""
                     skill_state_buf[0] = ""
+                    last_train_cmds = []
+                    invalidate_http_scorer(new_run=True)
 
             ui_mode_dirty = False
 
@@ -5029,6 +5107,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                 elif int(state_pre_cid) != cur_pre_edu_cid:
                     pre_cid = int(state_pre_cid)
                     cur_pre_edu_cid = pre_cid
+                    invalidate_http_scorer()
                     # 选人切换热路径零磁盘 IO：立刻用内存 note_pool 计算并秒绘卡片（~4ms），增量日志同步放后台线程无感热刷新
                     adv_note = recommend_notes_for_character(
                         pre_cid,
@@ -5057,6 +5136,8 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     pending_event_learn = None
                     last_rendered_skill_sig = None
                     skill_state_buf[0] = ""
+                    last_train_cmds = []
+                    invalidate_http_scorer(new_run=True)
                     prev_blz_learned = dict(state.get("blizzard_gasha_learned_map") or {})
                     prev_blz_diag = dict(state.get("_gasha_blizzard_learned_diag") or {})
                     fresh = make_initial_state()
@@ -5081,6 +5162,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
 
                 if "dispatch:" in line and "education.sc_education_result" in line:
                     state["_in_edu_result_block"] = True
+                    invalidate_http_scorer()
                 elif state.get("_in_edu_result_block") and line.strip() == "}":
                     state["_in_edu_result_block"] = False
 
@@ -5089,6 +5171,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     and "new_rank =" in line
                     and re.search(r"new_rank\s*=\s*(\d+)\b", line)
                 ):
+                    invalidate_http_scorer()
                     rk_m = re.search(r"new_rank\s*=\s*(\d+)", line)
                     if rk_m and 1000 <= int(rk_m.group(1)) <= 20000 and not state.get("_settled_archived"):
                         state["_settled_archived"] = True
@@ -5118,6 +5201,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                         threading.Thread(target=_bg_archive, daemon=True).start()
 
                 if "request_call:" in line and "education.cs_train" in line:
+                    invalidate_http_scorer()
                     cm_t = re.search(r"cmd_idx\s*=\s*(\d+)", line)
                     if cm_t:
                         c_idx = int(cm_t.group(1))
@@ -5126,6 +5210,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     state["round"] = state.get("round", 1) + 1
 
                 if "request_call:" in line and "education.cs_decide" in line and "decide_type = 2" in line:
+                    invalidate_http_scorer()
                     state["round"] = state.get("round", 1) + 1
 
                 if "request_call:" in line and "education.cs_buy_edu_item" in line:
@@ -5162,6 +5247,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     finalize_event_learn()
 
                 if "[SCENARIO]进入选择节点" in line:
+                    invalidate_http_scorer()
                     ev_id, ev_name = state["cur_story"]
                     adv = evaluate_story_event(ev_id, ev_name, state, strategy, event_db)
                     print("\n" + "-" * 78)
@@ -5243,6 +5329,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                             )
                         )
                         print_weekend_advice(state, wk_adv, title_prefix=title_p)
+                        invalidate_http_scorer()
                         if hud:
                             if scored_for_wd and hasattr(hud, "_last_turn_scored"):
                                 hud._last_turn_scored = scored_for_wd
@@ -5283,6 +5370,9 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                             if hud:
                                 hud.render_turn(state, scored, shop_tip, weekday_outing_wk=wk_wd_turn)
                                 ui_mode_dirty = False
+                            submit_weekday_http_if_enabled(
+                                state, cmds, scored, shop_tip, is_wd_out=bool(wk_wd_turn)
+                            )
 
             if hud and hasattr(hud, "refresh_scene_overlay"):
                 final_batch_mode = compute_active_hud_view_mode(state)

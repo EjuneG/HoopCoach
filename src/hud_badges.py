@@ -2046,6 +2046,83 @@ def _build_badges_empty(ctx: dict) -> tuple[list[dict], str]:
     return [], ""
 
 
+def _is_external_scored_list(scored: Any) -> bool:
+    return bool(scored) and all(
+        isinstance(x, dict) and x.get("external_score") is not None for x in scored
+    )
+
+
+def _official_scored_order(scored: list) -> list:
+    if not _is_external_scored_list(scored):
+        return scored
+    return sorted(scored, key=lambda x: float(x.get("score", 0.0)), reverse=True)
+
+
+def _external_scored_order(scored: list) -> list:
+    return sorted(
+        scored,
+        key=lambda x: (
+            0 if x.get("external_is_best") else 1,
+            int(x.get("external_rank", 99)),
+            -float(x.get("external_score", 0.0)),
+            int(x.get("idx", 0)),
+        ),
+    )
+
+
+def _format_external_score_num(val: Any) -> str:
+    fv = float(val or 0.0)
+    if abs(fv) < 0.05:
+        fv = 0.0
+    return f"{fv:.1f}"
+
+
+def _format_external_subject_markup(
+    item: dict,
+    state: Optional[dict] = None,
+    *,
+    stat_names: Optional[dict] = None,
+    style_key: str = "best",
+    include_tag: bool = True,
+    suffix_warn: str = "",
+) -> str:
+    """外部评分模式右侧文案：保留主属性/休息名、首选短标签，并显式保留原生 `fail_rate` 提示。"""
+    idx = int((item or {}).get("idx", 0) or 0)
+    if idx == 0:
+        base_mk = "休息回体"
+    else:
+        props = (state or {}).get("props") or {}
+        prop_max = (state or {}).get("prop_max") or {}
+        snames = stat_names or DEFAULT_STAT_NAMES
+        main_id = 100 + idx
+        main_name = snames.get(main_id, short_cmd_label(item.get("name", "")))
+        if prop_max and (int(prop_max.get(main_id, 9999)) - int(props.get(main_id, 0))) <= 0:
+            base_mk = f"{html.escape(main_name)}(满)"
+        else:
+            base_mk = html.escape(main_name)
+
+    extra_plain = ""
+    parts = [base_mk]
+    if suffix_warn:
+        extra_plain = suffix_warn
+        parts.append(f" · {html.escape(suffix_warn)}")
+    elif include_tag:
+        ext_tag = str((item or {}).get("external_tag") or "").strip()
+        if ext_tag:
+            extra_plain = ext_tag
+            tag_fg = "#E03A12" if style_key == "best" else "#1B5BFF"
+            parts.append(f"<span size='88%' foreground='{tag_fg}'> · {html.escape(ext_tag)}</span>")
+
+    if idx != 0:
+        fail_rate = int((((item or {}).get("cmd") or {}).get("fail_rate", 0)) or 0)
+        if fail_rate > 0 and ("失败" not in extra_plain) and (f"{fail_rate}%" not in extra_plain):
+            if style_key == "warn":
+                parts.append(f" · 失败{fail_rate}%")
+            else:
+                parts.append(f"<span size='88%' foreground='#D97706'> · 失败{fail_rate}%</span>")
+    return "".join(parts)
+
+
 def _build_badges_ycjm01(ctx: dict) -> tuple[list[dict], str]:
     state = ctx["state"]
     anc = ctx["anc"]
@@ -2054,6 +2131,8 @@ def _build_badges_ycjm01(ctx: dict) -> tuple[list[dict], str]:
     show_shop = ctx["show_shop"]
     show_sec = ctx["show_sec"]
     scored = ctx["last_turn_scored"] or []
+    is_ext_mode = _is_external_scored_list(scored)
+    official_scored = _official_scored_order(scored) if is_ext_mode else scored
     last_wk_adv = ctx.get("last_wk_adv")
     wd_out_wk = (
         last_wk_adv
@@ -2073,7 +2152,7 @@ def _build_badges_ycjm01(ctx: dict) -> tuple[list[dict], str]:
 
     extract_shop_fn = ctx["extract_weekday_shop_badge_fn"]
     shop_badge = (
-        _call_with_optional_strategy(extract_shop_fn, state, scored, strategy=ctx.get("strategy"))
+        _call_with_optional_strategy(extract_shop_fn, state, official_scored, strategy=ctx.get("strategy"))
         if (show_shop and extract_shop_fn)
         else ""
     ) or ""
@@ -2081,10 +2160,77 @@ def _build_badges_ycjm01(ctx: dict) -> tuple[list[dict], str]:
     shield_rescue_01 = (
         None
         if pot_rescue_01 is not None
-        else (_extract_weekday_shield_rescue_info(shop_badge, scored) if shop_badge else None)
+        else (_extract_weekday_shield_rescue_info(shop_badge, official_scored) if shop_badge else None)
     )
 
-    if show_train and scored:
+    if show_train and scored and is_ext_mode and not wd_out_best:
+        ext_ordered = _external_scored_order(scored)
+        best_ext = ext_ordered[0]
+        if int(best_ext.get("idx", 0) or 0) == 0:
+            specs.append({
+                "left": f"★ {_format_external_score_num(best_ext['external_score'])}",
+                "right": _format_external_subject_markup(
+                    best_ext, state, stat_names=snames, style_key="best", include_tag=True
+                ),
+                "rx": rs_btn["rx"] - 0.015,
+                "ry": rs_top_ry,
+                "anchor": "bottom_center",
+                "style": "best",
+                "tail": True,
+            })
+            if show_sec:
+                t1_ext = next((x for x in ext_ordered[1:] if 1 <= int(x.get("idx", 0) or 0) <= 6), None)
+                if t1_ext is not None:
+                    specs.append({
+                        "left": f"#{int(t1_ext.get('external_rank', 2))} {_format_external_score_num(t1_ext['external_score'])}",
+                        "right": _format_external_subject_markup(
+                            t1_ext, state, stat_names=snames, style_key="second", include_tag=False
+                        ),
+                        "rx": tr_btn["rx"],
+                        "ry": tr_top_ry,
+                        "anchor": "bottom_center",
+                        "style": "second",
+                        "tail": True,
+                    })
+        else:
+            train_alts_ext = [x for x in ext_ordered[1:] if 1 <= int(x.get("idx", 0) or 0) <= 6]
+            t2_ext = train_alts_ext[0] if (show_sec and train_alts_ext) else None
+            primary_rx_ext = (tr_btn["rx"] + 0.032) if t2_ext else tr_btn["rx"]
+            specs.append({
+                "left": f"★ {_format_external_score_num(best_ext['external_score'])}",
+                "right": _format_external_subject_markup(
+                    best_ext, state, stat_names=snames, style_key="best", include_tag=True
+                ),
+                "rx": primary_rx_ext,
+                "ry": tr_top_ry,
+                "anchor": "bottom_center",
+                "style": "best",
+                "tail": True,
+            })
+            if t2_ext is not None:
+                specs.append({
+                    "left": f"#{int(t2_ext.get('external_rank', 2))} {_format_external_score_num(t2_ext['external_score'])}",
+                    "right": _format_external_subject_markup(
+                        t2_ext, state, stat_names=snames, style_key="second", include_tag=False
+                    ),
+                    "style": "second",
+                    "tail": False,
+                    "font_scale": 0.92,
+                    "left_of_prev": True,
+                })
+            rest_ext = next((x for x in ext_ordered[1:] if int(x.get("idx", 0) or 0) == 0), None)
+            if show_sec and rest_ext is not None:
+                specs.append({
+                    "left": f"#{int(rest_ext.get('external_rank', 7))} {_format_external_score_num(rest_ext['external_score'])}",
+                    "right": "休息回体",
+                    "rx": rs_btn["rx"] - 0.015,
+                    "ry": rs_top_ry,
+                    "anchor": "bottom_center",
+                    "style": "second",
+                    "tail": True,
+                    "font_scale": 0.92,
+                })
+    elif show_train and scored:
         best = scored[0]
         if best.get("idx", 0) == 0:
             if wd_out_best:
@@ -2214,7 +2360,7 @@ def _build_badges_ycjm01(ctx: dict) -> tuple[list[dict], str]:
         else:
             trough_line = build_weekday_trough_line(
                 state,
-                scored,
+                official_scored,
                 include_shop=False,
                 format_weekday_hud_tips_fn=ctx["format_weekday_hud_tips_fn"],
                 get_whistle_step_fn=ctx["get_whistle_step_fn"],
@@ -2375,6 +2521,8 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
         return specs, trough_line
 
     scored = ctx["last_turn_scored"] or []
+    is_ext_mode_02 = _is_external_scored_list(scored)
+    official_scored_02 = _official_scored_order(scored) if is_ext_mode_02 else scored
     train_only = [x for x in scored if 1 <= int(x.get("idx", 0)) <= 6]
     rest_top = bool(scored and scored[0].get("idx", 0) == 0)
     wd_out_wk_02 = (
@@ -2388,7 +2536,7 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
         max_n = 3 if show_sec else 1
     extract_shop_fn = ctx["extract_weekday_shop_badge_fn"]
     shop_badge = (
-        _call_with_optional_strategy(extract_shop_fn, state, scored, strategy=ctx.get("strategy"))
+        _call_with_optional_strategy(extract_shop_fn, state, official_scored_02, strategy=ctx.get("strategy"))
         if (show_shop and extract_shop_fn)
         else ""
     ) or ""
@@ -2396,7 +2544,7 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
     shield_rescue_02 = (
         None
         if pot_rescue_02 is not None
-        else (_extract_weekday_shield_rescue_info(shop_badge, scored) if shop_badge else None)
+        else (_extract_weekday_shield_rescue_info(shop_badge, official_scored_02) if shop_badge else None)
     )
     zf_target_02 = (
         shield_rescue_02.get("target")
@@ -2405,6 +2553,90 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
     )
     zf_target_idx_02 = int(zf_target_02.get("idx", 0) or 0) if zf_target_02 else 0
     zf_target_rendered_02 = False
+
+    if is_ext_mode_02 and not wd_out_best_02:
+        ext_ordered_02 = _external_scored_order(scored)
+        rest_top_ext_02 = bool(ext_ordered_02 and int(ext_ordered_02[0].get("idx", 0) or 0) == 0)
+        train_ext_02 = [x for x in ext_ordered_02 if 1 <= int(x.get("idx", 0) or 0) <= 6]
+        if show_train and train_ext_02:
+            visible_ext_02 = train_ext_02 if show_sec else train_ext_02[:1]
+            for rank_i, item in enumerate(visible_ext_02):
+                b_coord = btns.get(str(item["idx"]))
+                if not b_coord:
+                    continue
+                is_best_item = bool(item.get("external_is_best")) and not rest_top_ext_02
+                if is_best_item:
+                    specs.append({
+                        "left": f"★ {_format_external_score_num(item['external_score'])}",
+                        "right": _format_external_subject_markup(
+                            item, state, stat_names=snames, style_key="best", include_tag=True
+                        ),
+                        "rx": right_rx,
+                        "ry": b_coord["ry"],
+                        "anchor": "right",
+                        "style": "best",
+                    })
+                elif rank_i == 0 and rest_top_ext_02:
+                    specs.append({
+                        "left": f"#{int(item.get('external_rank', 2))} {_format_external_score_num(item['external_score'])}",
+                        "right": _format_external_subject_markup(
+                            item,
+                            state,
+                            stat_names=snames,
+                            style_key="warn",
+                            include_tag=False,
+                            suffix_warn="退回休息更优",
+                        ),
+                        "rx": right_rx,
+                        "ry": b_coord["ry"],
+                        "anchor": "right",
+                        "style": "warn",
+                    })
+                else:
+                    specs.append({
+                        "left": f"#{int(item.get('external_rank', rank_i + 1))} {_format_external_score_num(item['external_score'])}",
+                        "right": _format_external_subject_markup(
+                            item, state, stat_names=snames, style_key="second", include_tag=False
+                        ),
+                        "rx": right_rx,
+                        "ry": b_coord["ry"],
+                        "anchor": "right",
+                        "style": "second",
+                    })
+        if show_shop:
+            specs.extend(
+                _build_stacked_shop_specs(
+                    shop_badge,
+                    rx=float(tr_shop_a.get("rx", 0.972)),
+                    ry=float(tr_shop_a.get("ry", 0.118)),
+                    font_scale_active=0.92,
+                    font_scale_muted=0.88,
+                    step_ry=0.042,
+                )
+            )
+        if not show_train:
+            if shop_badge:
+                trough_line = f"商店｜<span foreground='#E03A12'>{html.escape(strip_markup_to_clean_text(shop_badge))}</span>"
+        elif rest_top_ext_02 and ext_ordered_02:
+            r0 = ext_ordered_02[0]
+            r0_tag = str(r0.get("external_tag") or "").strip()
+            r0_tag_sfx = f" · {html.escape(r0_tag)}" if r0_tag else ""
+            trough_line = (
+                f"{int(state.get('round', 1)):02d}训｜"
+                f"<span foreground='#F03E5A'>退回休息 (★ {_format_external_score_num(r0['external_score'])}{r0_tag_sfx})</span>"
+            )
+        else:
+            trough_line = build_weekday_trough_line(
+                state,
+                official_scored_02,
+                include_shop=False,
+                format_weekday_hud_tips_fn=ctx["format_weekday_hud_tips_fn"],
+                get_whistle_step_fn=ctx["get_whistle_step_fn"],
+                check_lineup_and_equip_synergy_fn=ctx["check_lineup_and_equip_synergy_fn"],
+                strategy=ctx.get("strategy"),
+            )
+        return specs, trough_line
+
     if show_train and scored:
         for rank_i, item in enumerate(train_only[:max_n]):
             b_coord = btns.get(str(item["idx"]))

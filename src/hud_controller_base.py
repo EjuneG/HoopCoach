@@ -1493,6 +1493,14 @@ class HUDControllerBase:
         if weekday_outing_wk is not None:
             self._last_wk_adv = weekday_outing_wk
         self._on_header_avatar_char(hud_badges.extract_active_char_id(state))
+        is_ext_mode = bool(scored) and all(
+            isinstance(x, dict) and x.get("external_score") is not None for x in scored
+        )
+        official_scored = (
+            sorted(scored, key=lambda x: float(x.get("score", 0.0)), reverse=True)
+            if is_ext_mode
+            else scored
+        )
         show_shop = self._rec_enabled("shop")
         hdr_fn = self._resolve_cb(self._format_turn_header_fn, "format_hud_turn_header_fn")
         tips_fn = self._resolve_cb(self._format_weekday_tips_fn, "format_weekday_hud_tips_fn")
@@ -1505,7 +1513,7 @@ class HUDControllerBase:
             tip_lines = (
                 list(
                     hud_badges.call_with_optional_strategy(
-                        tips_fn, state, scored, strategy=getattr(self, "strategy", None), include_shop=show_shop
+                        tips_fn, state, official_scored, strategy=getattr(self, "strategy", None), include_shop=show_shop
                     )
                     or []
                 )
@@ -1520,11 +1528,22 @@ class HUDControllerBase:
         self._update_header(hdr_str)
 
         lines: list[str] = []
-        top_ev = scored[0]["score"] if scored else 0.0
+        top_ev = official_scored[0]["score"] if official_scored else 0.0
         show_sec = self._rec_enabled("secondary")
         wd_out_active = bool(isinstance(weekday_outing_wk, dict) and weekday_outing_wk.get("is_weekday_outing"))
         wd_out_act = (weekday_outing_wk.get("best_act") or (0, 0)) if wd_out_active else (0, 0)
         wd_out_wins = bool(wd_out_active and wd_out_act[0] > 0)
+        ext_ordered: list = []
+        if is_ext_mode:
+            ext_ordered = sorted(
+                scored,
+                key=lambda x: (
+                    0 if x.get("external_is_best") else 1,
+                    int(x.get("external_rank", 99)),
+                    -float(x.get("external_score", 0.0)),
+                    int(x.get("idx", 0)),
+                ),
+            )
         if wd_out_wins:
             out_c_top = html.escape(str(weekday_outing_wk.get("best_compact") or "野上额外出行"))
             wd_net_top = float(weekday_outing_wk.get("net_best_ev", 0.0))
@@ -1533,8 +1552,8 @@ class HUDControllerBase:
                 f"<span foreground='#047857' weight='bold'>EV {wd_net_top:.0f}</span>  "
                 f"<span foreground='#101B33' weight='bold'>{out_c_top}</span>"
             )
-            if show_sec and scored:
-                best_tr0 = scored[0]
+            if show_sec and official_scored:
+                best_tr0 = official_scored[0]
                 diff_tr0 = max(0.0, wd_net_top - float(best_tr0["score"]))
                 name_tr0 = html.escape(best_tr0["name"])
                 tag_tr0 = self._format_hud_tag_spans(best_tr0.get("hud_tags") or [], muted=(diff_tr0 >= 35.0))
@@ -1547,6 +1566,40 @@ class HUDControllerBase:
                         f"<span foreground='#B45309' weight='bold'>◆ 平日训练 {name_tr0}</span> "
                         f"<span foreground='#526585'>-{diff_tr0:.0f} EV</span>{tag_tr0}"
                     )
+        elif is_ext_mode and ext_ordered:
+            for i, item in enumerate(ext_ordered[: (3 if show_sec else 1)]):
+                name_esc = html.escape(item["name"])
+                ext_s = float(item.get("external_score", 0.0) or 0.0)
+                if abs(ext_s) < 0.05:
+                    ext_s = 0.0
+                ext_rk = int(item.get("external_rank", i + 1) or (i + 1))
+                ext_tag = str(item.get("external_tag") or "").strip()
+                fr_val = int(((item.get("cmd") or {}).get("fail_rate", 0)) or 0)
+                fail_sfx = (
+                    f" <span foreground='#D97706'>失败{fr_val}%</span>"
+                    if (fr_val > 0 and ("失败" not in ext_tag or i > 0) and (f"{fr_val}%" not in ext_tag or i > 0))
+                    else ""
+                )
+                if i == 0:
+                    tag_sfx = (
+                        f" <span foreground='#526585'>· {html.escape(ext_tag)}</span>"
+                        if ext_tag
+                        else ""
+                    )
+                    lines.append(
+                        f"<span foreground='#E03A12' weight='bold'>★ {name_esc}</span> "
+                        f"<span foreground='#047857' weight='bold'>{ext_s:.1f}</span>"
+                        f"{tag_sfx}{fail_sfx}"
+                    )
+                else:
+                    lines.append(
+                        f"<span foreground='#1B5BFF' weight='bold'>◆ {name_esc}</span> "
+                        f"<span foreground='#526585'>#{ext_rk} {ext_s:.1f}</span>"
+                        f"{fail_sfx}"
+                    )
+            ext_model = str(ext_ordered[0].get("external_model") or "").strip()
+            if ext_model:
+                tip_lines.append(f"<span foreground='#64748B'>本机评分：{html.escape(ext_model)}</span>")
         else:
             for i, item in enumerate(scored[: (2 if show_sec else 1)]):
                 name_esc = html.escape(item["name"])
@@ -1612,6 +1665,15 @@ class HUDControllerBase:
                 f"<span foreground='#7C3AED' weight='bold'>★{state['round']:02d}训·野上外出</span>  "
                 f"<span foreground='#047857' weight='bold'>{out_mini} (EV {float(weekday_outing_wk.get('net_best_ev', 0.0)):.0f})</span>"
             )
+        elif is_ext_mode and ext_ordered:
+            best_m = ext_ordered[0]
+            ext_m_s = float(best_m.get("external_score", 0.0) or 0.0)
+            if abs(ext_m_s) < 0.05:
+                ext_m_s = 0.0
+            mini = (
+                f"<span foreground='#1B5BFF' weight='bold'>★{state['round']:02d}训</span>  "
+                f"<span foreground='#E03A12' weight='bold'>{html.escape(best_m['name'])} ({ext_m_s:.1f})</span>"
+            )
         elif scored:
             best = scored[0]
             mini = (
@@ -1620,7 +1682,7 @@ class HUDControllerBase:
             )
         else:
             mini = f"<span foreground='#1B5BFF' weight='bold'>★{state['round']:02d}训</span>"
-        trough_s = self._build_weekday_trough_line(state, scored, include_shop=show_shop)
+        trough_s = self._build_weekday_trough_line(state, official_scored, include_shop=show_shop)
         self._finish_rendered_scene(
             "\n".join(lines),
             mini_summary=mini,
