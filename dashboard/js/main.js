@@ -56,6 +56,7 @@ import {
   playFreshRainbowNoteCelebrationIfVisible,
 } from "./view_box.js";
 import { ensureBattlesReady, renderBattlesRoot, selectBattle } from "./view_battles.js";
+import { ensureCardSwapReady, renderCardSwapView, handleCardSwapPaste } from "./view_card_swap.js";
 import {
   startLiveLoop,
   stopLiveLoop,
@@ -141,6 +142,9 @@ function switchView(viewName) {
   }
   if (viewName === "battles") {
     hooks.ensureBattlesReady?.();
+  }
+  if (viewName === "card_swap") {
+    ensureCardSwapReady();
   }
 }
 
@@ -483,8 +487,23 @@ function applyThemeMode(nextMode, { persist = true, animateOriginEl = null, popB
 }
 
 function bindEvents() {
-  document.querySelectorAll(".nav-btn").forEach((btn) => {
+  const navBtns = [...document.querySelectorAll(".nav-btn")];
+  navBtns.forEach((btn, idx) => {
     btn.addEventListener("click", () => switchView(btn.dataset.view));
+    btn.addEventListener("keydown", (e) => {
+      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
+      e.preventDefault();
+      let nextIdx = idx;
+      if (e.key === "ArrowRight") nextIdx = (idx + 1) % navBtns.length;
+      else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + navBtns.length) % navBtns.length;
+      else if (e.key === "Home") nextIdx = 0;
+      else if (e.key === "End") nextIdx = navBtns.length - 1;
+      const target = navBtns[nextIdx];
+      if (target) {
+        target.focus();
+        switchView(target.dataset.view);
+      }
+    });
   });
 
   const celChk = $("setting-celebration-enabled");
@@ -581,6 +600,7 @@ function bindEvents() {
           if (state.view === "box") ensurePlannerReady(true);
           if (state.view === "runs" && state.selectedRunId) selectRun(state.selectedRunId);
           if (state.view === "battles") hooks.ensureBattlesReady?.(true);
+          if (state.view === "card_swap") ensureCardSwapReady({ forceServer: true });
         }
       } finally {
         reconnectBusy = false;
@@ -681,6 +701,7 @@ function bindEvents() {
         }
       }
       if (state.view === "battles") hooks.ensureBattlesReady?.(true);
+      if (state.view === "card_swap") ensureCardSwapReady({ forceServer: true });
       if (state.liveDrawerOpen) pollLiveNow();
 
       if (refreshInfo && refreshInfo.runs_error) {
@@ -1272,6 +1293,9 @@ Object.assign(hooks, {
   ensureBattlesReady,
   renderBattlesRoot,
   selectBattle,
+  ensureCardSwapReady,
+  renderCardSwapView,
+  handleCardSwapPaste,
   clearEquipLiveTimer: _clearEquipLiveTimer,
   clearNoteLiveTimer: _clearNoteLiveTimer,
   clearRosterLiveTimer: stopRosterPollTimer,
@@ -1314,7 +1338,23 @@ function boot() {
   if (document.fonts && document.fonts.ready) {
     document.fonts.ready.then(() => syncAllSliders(true)).catch(() => {});
   }
-  loadCoreData();
+  const requestedView = (() => {
+    try {
+      const q = (new URLSearchParams(window.location.search || "").get("view") || "").trim();
+      const h = (window.location.hash || "").replace(/^#/, "").trim();
+      const cand = q || h;
+      if (cand && document.querySelector(`.nav-btn[data-view="${cand}"]`)) return cand;
+    } catch (_) {}
+    return "";
+  })();
+  if (requestedView && requestedView !== state.view) {
+    switchView(requestedView);
+  }
+  loadCoreData().then(() => {
+    if (state.view === "card_swap" && state.online) {
+      ensureCardSwapReady({ forceServer: true });
+    }
+  });
 }
 
 if (document.readyState === "loading") {

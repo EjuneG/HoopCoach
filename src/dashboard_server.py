@@ -4314,6 +4314,175 @@ class DashboardEngine:
             item["head"] = _head_url(item.get("char_id"), self.head_map)
         return res
 
+    def _card_swap_path(self) -> str:
+        explicit = getattr(self, "card_swap_state_file", None)
+        if explicit:
+            return str(explicit)
+        return os.path.join(DATA_DIR, "card_swap_state.json")
+
+    def get_card_swap_state(self) -> dict[str, Any]:
+        """读取本地换卡池持久化状态（缺失返回 None，损坏安全降级且不覆写磁盘原文件）。"""
+        path = self._card_swap_path()
+        data, status = storage_io.read_json_safe(path, default=None, locked=True)
+        if status == "missing":
+            return {"ok": True, "state": None}
+        if status == "corrupt" or not isinstance(data, dict):
+            return {"ok": True, "state": None, "corrupt": True}
+        return {"ok": True, "state": data}
+
+    def save_card_swap_state(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """严格校验并原子持久化换卡池状态到 data/card_swap_state.json。"""
+        normalized = _validate_card_swap_payload(payload)
+        path = self._card_swap_path()
+        storage_io.atomic_write_json(
+            path,
+            normalized,
+            indent=2,
+            ensure_ascii=False,
+            trailing_newline=True,
+        )
+        return {"ok": True, "updated_at": normalized["updated_at"]}
+
+
+_CARD_SWAP_BOOKS: dict[str, tuple[int, int]] = {
+    "s2": (8, 10),
+}
+_CARD_SWAP_MAX_FRIENDS = 60
+_CARD_SWAP_MAX_NAME_LEN = 24
+_CARD_SWAP_MAX_ID_LEN = 64
+_CARD_SWAP_MAX_TS_LEN = 64
+_CARD_SWAP_MAX_BODY_BYTES = 256 * 1024
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def _clean_card_swap_str(value: Any, max_len: int, field_name: str) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} 必须为字符串")
+    cleaned = _CTRL_CHARS_RE.sub("", value).strip()
+    return cleaned[:max_len]
+
+
+def _validate_card_swap_states(raw: Any, expected_len: int, field_name: str) -> list[int]:
+    if not isinstance(raw, list) or len(raw) != expected_len:
+        raise ValueError(f"{field_name} 必须为长度为 {expected_len} 的数组")
+    out: list[int] = []
+    for v in raw:
+        if isinstance(v, bool) or not isinstance(v, int) or v not in (0, 1, 2):
+            raise ValueError(f"{field_name} 元素必须为 0/1/2 整数")
+        out.append(v)
+    return out
+
+
+def _validate_card_swap_covered(
+    raw: Any,
+    states: list[int],
+    num_sets: int,
+    slots_per_set: int,
+    field_name: str,
+) -> list[bool]:
+    if raw is None:
+        out = [False] * num_sets
+    else:
+        if not isinstance(raw, list) or len(raw) != num_sets:
+            raise ValueError(f"{field_name} 必须为长度为 {num_sets} 的布尔数组")
+        if not all(isinstance(v, bool) for v in raw):
+            raise ValueError(f"{field_name} 元素必须为布尔值")
+        out = list(raw)
+    for s in range(num_sets):
+        base = s * slots_per_set
+        if any(states[base + k] > 0 for k in range(slots_per_set)):
+            out[s] = True
+    return out
+
+
+def _validate_card_swap_payload(payload: Any) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise ValueError("请求体必须为 JSON 对象")
+
+    raw_schema = payload.get("schema", 1)
+    if raw_schema is None:
+        schema = 1
+    elif isinstance(raw_schema, bool) or not isinstance(raw_schema, int) or raw_schema != 1:
+        raise ValueError("不支持的 schema 版本")
+    else:
+        schema = raw_schema
+
+    raw_book_id = payload.get("book_id", "s2")
+    book_id = _clean_card_swap_str("s2" if raw_book_id is None else raw_book_id, 16, "book_id").lower()
+    if book_id not in _CARD_SWAP_BOOKS:
+        raise ValueError(f"不支持的 book_id: {book_id or '(空)'}")
+    num_sets, slots_per_set = _CARD_SWAP_BOOKS[book_id]
+    total_cards = num_sets * slots_per_set
+
+    updated_at = _clean_card_swap_str(payload.get("updated_at"), _CARD_SWAP_MAX_TS_LEN, "updated_at")
+    if not updated_at:
+        updated_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+    raw_me = payload.get("me")
+    if not isinstance(raw_me, dict):
+        raise ValueError("缺少有效 me 对象")
+    me_states = _validate_card_swap_states(raw_me.get("states"), total_cards, "me.states")
+    me_covered = _validate_card_swap_covered(
+        raw_me.get("coveredSets"), me_states, num_sets, slots_per_set, "me.coveredSets"
+    )
+    me_norm = {
+        "name": _clean_card_swap_str(raw_me.get("name"), _CARD_SWAP_MAX_NAME_LEN, "me.name"),
+        "states": me_states,
+        "coveredSets": me_covered,
+    }
+
+    raw_friends = payload.get("friends", [])
+    if raw_friends is None:
+        raw_friends = []
+    if not isinstance(raw_friends, list):
+        raise ValueError("friends 必须为数组")
+    if len(raw_friends) > _CARD_SWAP_MAX_FRIENDS:
+        raise ValueError(f"friends 数量超过上限 ({_CARD_SWAP_MAX_FRIENDS})")
+
+    friends_norm: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for idx, item in enumerate(raw_friends):
+        if not isinstance(item, dict):
+            raise ValueError(f"friends[{idx}] 必须为对象")
+        fid = _clean_card_swap_str(item.get("id"), _CARD_SWAP_MAX_ID_LEN, f"friends[{idx}].id")
+        if not fid:
+            raise ValueError(f"friends[{idx}].id 不能为空")
+        if fid in seen_ids:
+            raise ValueError(f"friends[{idx}].id 重复: {fid}")
+        seen_ids.add(fid)
+        fname = _clean_card_swap_str(item.get("name"), _CARD_SWAP_MAX_NAME_LEN, f"friends[{idx}].name") or "好友"
+        f_states = _validate_card_swap_states(item.get("states"), total_cards, f"friends[{idx}].states")
+        f_covered = _validate_card_swap_covered(
+            item.get("coveredSets"), f_states, num_sets, slots_per_set, f"friends[{idx}].coveredSets"
+        )
+        f_updated_at = _clean_card_swap_str(
+            item.get("updated_at"), _CARD_SWAP_MAX_TS_LEN, f"friends[{idx}].updated_at"
+        )
+        friends_norm.append({
+            "id": fid,
+            "name": fname,
+            "states": f_states,
+            "coveredSets": f_covered,
+            "updated_at": f_updated_at,
+        })
+
+    active_friend_id = _clean_card_swap_str(
+        payload.get("active_friend_id"), _CARD_SWAP_MAX_ID_LEN, "active_friend_id"
+    )
+    if active_friend_id not in seen_ids:
+        active_friend_id = ""
+
+    return {
+        "schema": schema,
+        "book_id": book_id,
+        "updated_at": updated_at,
+        "me": me_norm,
+        "friends": friends_norm,
+        "active_friend_id": active_friend_id,
+    }
+
 
 class LiveMonitor:
     """复用 log_mirror.LiveLogMirror 的只读实时监控器（零侵入、增量读取）。"""
@@ -4360,7 +4529,8 @@ class LiveMonitor:
 
     def _sync_strategy_from_config(self, force: bool = False) -> None:
         try:
-            saved_strat = str((lc.load_hud_config() or {}).get("strategy_name") or "training_flow").strip() or "training_flow"
+            raw_strat = str((lc.load_hud_config() or {}).get("strategy_name") or "training_flow").strip() or "training_flow"
+            saved_strat = lc.normalize_strategy_name(raw_strat)
         except Exception:
             saved_strat = "training_flow"
         if not force and self.strategy is not None and saved_strat == self._strategy_key:
@@ -4394,6 +4564,8 @@ class LiveMonitor:
             "label": meta["label"],
             "short_label": meta["short_label"],
             "is_experimental": bool(meta.get("experimental", False)),
+            "is_custom": bool(meta.get("is_custom", False)),
+            "base_strategy": meta.get("base_strategy") or meta["key"],
             "github_repo": github_repo,
         }
 
@@ -5106,6 +5278,9 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
 
         def _send_file(self, base_dir: str, rel_path: str) -> None:
             rel_clean = urllib.parse.unquote(rel_path).lstrip("/")
+            if "\x00" in rel_clean:
+                self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
+                return
             full = os.path.realpath(os.path.join(base_dir, rel_clean))
             base_real = os.path.realpath(base_dir)
             if not (full == base_real or full.startswith(base_real + os.sep)) or not os.path.isfile(full):
@@ -5411,6 +5586,15 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
                 res = engine.trigger_cloud_sync_now(docs_dir=dd)
                 self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
                 return
+            if parsed.path == "/api/card-swap":
+                body = self._read_json_body(max_bytes=_CARD_SWAP_MAX_BODY_BYTES)
+                try:
+                    res = engine.save_card_swap_state(body)
+                except (ValueError, TypeError) as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    return
+                self._send_json(res, HTTPStatus.OK)
+                return
             if parsed.path == "/api/feedback":
                 body = self._read_json_body(max_bytes=512 * 1024)
                 status_code, res = submit_dashboard_feedback(engine, live_monitor, body)
@@ -5526,6 +5710,9 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
                         os.path.dirname(ld) if (ld and os.path.basename(ld).lower() == "logs") else None
                     )
                     self._send_json(engine.get_cloud_sync_status(docs_dir=dd))
+                    return
+                if path == "/api/card-swap":
+                    self._send_json(engine.get_card_swap_state())
                     return
                 if path == "/api/feedback/meta":
                     self._send_json(get_feedback_meta(engine, live_monitor))

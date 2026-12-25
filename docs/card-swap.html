@@ -1,0 +1,2651 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("hc-card-swap-theme");
+        var meta = document.querySelector('meta[name="color-scheme"]');
+        if (saved === "light" || saved === "dark") {
+          if (meta) meta.content = saved;
+          document.documentElement.dataset.theme = saved;
+        } else if (meta) {
+          meta.content = "light dark";
+        }
+      } catch (_) {}
+    })();
+  </script>
+  <title>球星杂志在线换卡 · HoopCoach</title>
+  <meta name="description" content="《篮球少女：飞跃巅峰》S2 雪原球星杂志免安装在线换卡工具：点开好友换卡链接、上传截图自动识图去重 8/8 套，当场算出彩/金/银同稀有度 1:1 双向撮合清单，100% 本地浏览器离线运行。" />
+  <link rel="canonical" href="https://ejuneg.github.io/HoopCoach/card-swap.html" />
+  <link rel="icon" type="image/png" href="./assets/site/logo.png" />
+  <style>
+    :root {
+      color-scheme: light dark;
+
+      /* 清爽球馆浅色基调（#e9eef5 画布 + #fafcff 柔白卡片） */
+      --bg: #e9eef5;
+      --bg-pattern:
+        radial-gradient(rgba(36, 87, 214, 0.04) 1px, transparent 1px),
+        linear-gradient(180deg, #eff3f9 0%, #e9eef5 260px);
+      --surface: #fafcff;
+      --surface-2: #e3e9f3;
+      --surface-3: #f2f5fa;
+      --surface-hover: #dae2f0;
+      --topbar-bg: rgba(247, 250, 254, 0.92);
+
+      --ink: #162238;
+      --text: #18253d;
+      --text-muted: #4b5d7a;
+      --text-dim: #6c7f9c;
+      --border: rgba(22, 34, 56, 0.11);
+      --border-strong: rgba(22, 34, 56, 0.22);
+      --card-shadow: 0 2px 8px rgba(22, 34, 56, 0.048), 0 1px 2px rgba(22, 34, 56, 0.035);
+      --anchor-border: #162238;
+      --anchor-shadow: 2px 2px 0 #162238;
+
+      --accent: #2457d6;
+      --accent-deep: #1a42a6;
+      --accent-soft: rgba(36, 87, 214, 0.095);
+
+      --orange: #e2542b;
+      --orange-deep: #c5401b;
+      --orange-soft: rgba(226, 84, 43, 0.11);
+
+      --green: #0f8a63;
+      --green-soft: rgba(15, 138, 99, 0.12);
+
+      --gold: #dfa018;
+      --gold-text: #945200;
+      --gold-soft: rgba(223, 160, 24, 0.14);
+
+      --prism: #9b3fd1;
+      --prism-text: #7b22b0;
+      --prism-soft: rgba(155, 63, 209, 0.11);
+      --prism-grad: linear-gradient(90deg, #4f7cff 0%, #c84ee0 52%, #f09528 100%);
+
+      --silver: #7d90aa;
+      --silver-text: #465872;
+      --silver-soft: rgba(125, 144, 170, 0.14);
+
+      --danger: #cc2e4b;
+      --danger-soft: rgba(204, 46, 75, 0.10);
+
+      /* 2×5 卡格状态色 */
+      --tile-missing-bg: #d4dce8;
+      --tile-missing-fg: #51627c;
+      --tile-owned-bg: #fde0a3;
+      --tile-owned-fg: #7e4b08;
+      --tile-extra-bg: #ffb747;
+      --tile-extra-fg: #172133;
+      --tile-extra-num: #6e3d00;
+
+      --radius: 14px;
+      --radius-sm: 10px;
+      --ease-snappy: cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) {
+      color-scheme: dark;
+    }
+
+    :root:has(> head > meta[name="color-scheme"][content="light"]) {
+      color-scheme: light;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        --bg: #0c1426;
+        --bg-pattern:
+          radial-gradient(rgba(77, 141, 255, 0.09) 1.1px, transparent 1.1px),
+          linear-gradient(180deg, #101b33 0%, #0c1426 260px);
+        --surface: #131f38;
+        --surface-2: #1b2b4a;
+        --surface-3: #172542;
+        --surface-hover: #23375e;
+        --topbar-bg: rgba(13, 21, 39, 0.92);
+
+        --ink: #070d1c;
+        --text: #eef4ff;
+        --text-muted: #a4b6d8;
+        --text-dim: #798eb5;
+        --border: rgba(148, 184, 255, 0.16);
+        --border-strong: rgba(148, 184, 255, 0.34);
+        --card-shadow: 0 3px 12px rgba(4, 9, 20, 0.45);
+        --anchor-border: rgba(148, 184, 255, 0.38);
+        --anchor-shadow: 2px 2px 0 rgba(4, 9, 20, 0.85);
+
+        --accent: #5a96ff;
+        --accent-deep: #3b7ef5;
+        --accent-soft: rgba(90, 150, 255, 0.18);
+
+        --orange: #ff6a40;
+        --orange-deep: #e85328;
+        --orange-soft: rgba(255, 106, 64, 0.18);
+
+        --green: #22d39c;
+        --green-soft: rgba(34, 211, 156, 0.16);
+
+        --gold: #ffb703;
+        --gold-text: #ffd059;
+        --gold-soft: rgba(255, 183, 3, 0.16);
+
+        --prism: #d28cff;
+        --prism-text: #e2b5ff;
+        --prism-soft: rgba(210, 140, 255, 0.16);
+
+        --silver: #9bb0cc;
+        --silver-text: #c2d2e8;
+        --silver-soft: rgba(155, 176, 204, 0.16);
+
+        --danger: #ff6b84;
+        --danger-soft: rgba(255, 107, 132, 0.16);
+
+        --tile-missing-bg: #22324f;
+        --tile-missing-fg: #8fa4c7;
+        --tile-owned-bg: #654b1f;
+        --tile-owned-fg: #ffdfa0;
+        --tile-extra-bg: #e39522;
+        --tile-extra-fg: #121a2a;
+        --tile-extra-num: #492800;
+      }
+    }
+
+    :root[data-theme="dark"] {
+      --bg: #0c1426;
+      --bg-pattern:
+        radial-gradient(rgba(77, 141, 255, 0.09) 1.1px, transparent 1.1px),
+        linear-gradient(180deg, #101b33 0%, #0c1426 260px);
+      --surface: #131f38;
+      --surface-2: #1b2b4a;
+      --surface-3: #172542;
+      --surface-hover: #23375e;
+      --topbar-bg: rgba(13, 21, 39, 0.92);
+
+      --ink: #070d1c;
+      --text: #eef4ff;
+      --text-muted: #a4b6d8;
+      --text-dim: #798eb5;
+      --border: rgba(148, 184, 255, 0.16);
+      --border-strong: rgba(148, 184, 255, 0.34);
+      --card-shadow: 0 3px 12px rgba(4, 9, 20, 0.45);
+      --anchor-border: rgba(148, 184, 255, 0.38);
+      --anchor-shadow: 2px 2px 0 rgba(4, 9, 20, 0.85);
+
+      --accent: #5a96ff;
+      --accent-deep: #3b7ef5;
+      --accent-soft: rgba(90, 150, 255, 0.18);
+
+      --orange: #ff6a40;
+      --orange-deep: #e85328;
+      --orange-soft: rgba(255, 106, 64, 0.18);
+
+      --green: #22d39c;
+      --green-soft: rgba(34, 211, 156, 0.16);
+
+      --gold: #ffb703;
+      --gold-text: #ffd059;
+      --gold-soft: rgba(255, 183, 3, 0.16);
+
+      --prism: #d28cff;
+      --prism-text: #e2b5ff;
+      --prism-soft: rgba(210, 140, 255, 0.16);
+
+      --silver: #9bb0cc;
+      --silver-text: #c2d2e8;
+      --silver-soft: rgba(155, 176, 204, 0.16);
+
+      --danger: #ff6b84;
+      --danger-soft: rgba(255, 107, 132, 0.16);
+
+      --tile-missing-bg: #22324f;
+      --tile-missing-fg: #8fa4c7;
+      --tile-owned-bg: #654b1f;
+      --tile-owned-fg: #ffdfa0;
+      --tile-extra-bg: #e39522;
+      --tile-extra-fg: #121a2a;
+      --tile-extra-num: #492800;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html {
+      scroll-behavior: smooth;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100dvh;
+      background-color: var(--bg);
+      background-image: var(--bg-pattern);
+      background-size: 20px 20px, 100% 100%;
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif;
+      font-size: 15px;
+      line-height: 1.5;
+      overflow-x: hidden;
+    }
+
+    a { color: inherit; text-decoration: none; }
+    button { font: inherit; color: inherit; cursor: pointer; background: none; border: none; }
+    input { font: inherit; color: inherit; }
+    img { display: block; max-width: 100%; }
+
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0 0 0 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    .container {
+      width: min(1140px, 100%);
+      margin: 0 auto;
+      padding-inline: clamp(12px, 3vw, 24px);
+    }
+
+    /* ── 顶栏 ── */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: var(--topbar-bg);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .topbar-inner {
+      min-height: 58px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding-block: 8px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .brand-logo {
+      width: 34px;
+      height: 34px;
+      aspect-ratio: 1;
+      flex: none;
+      border-radius: 10px;
+      border: 1.5px solid var(--anchor-border);
+      box-shadow: var(--anchor-shadow);
+      background: #ffffff;
+      padding: 2px;
+    }
+
+    .brand-text {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      line-height: 1.15;
+    }
+
+    .brand-title {
+      font-size: clamp(15px, 2.2vw, 17.5px);
+      font-weight: 850;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .brand-title em {
+      font-style: normal;
+      color: var(--orange);
+    }
+
+    .brand-sub {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--text-dim);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex: none;
+    }
+
+    .offline-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--green-soft);
+      color: var(--green);
+      font-size: 12px;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+
+    .theme-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      min-inline-size: 38px;
+      min-block-size: 38px;
+      padding: 0 10px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-muted);
+      font-size: 13px;
+      font-weight: 700;
+      transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+    }
+
+    .theme-btn:hover {
+      background: var(--surface-3);
+      border-color: var(--border-strong);
+      color: var(--text);
+    }
+
+    .theme-btn .icon-sun { display: none; }
+    .theme-btn .icon-moon { display: inline-flex; }
+
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) .theme-btn .icon-sun { display: inline-flex; }
+      :root:not([data-theme="light"]) .theme-btn .icon-moon { display: none; }
+    }
+    :root[data-theme="dark"] .theme-btn .icon-sun { display: inline-flex; }
+    :root[data-theme="dark"] .theme-btn .icon-moon { display: none; }
+    :root[data-theme="light"] .theme-btn .icon-sun { display: none; }
+    :root[data-theme="light"] .theme-btn .icon-moon { display: inline-flex; }
+
+    /* ── 通用卡片与按钮 ── */
+    main {
+      padding-block: 16px 36px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--card-shadow);
+      padding: clamp(14px, 2.4vw, 20px);
+    }
+
+    .panel-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+
+    .panel-title-group {
+      display: flex;
+      align-items: baseline;
+      flex-wrap: wrap;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .panel-title {
+      margin: 0;
+      font-size: clamp(16px, 2vw, 18px);
+      font-weight: 850;
+      letter-spacing: -0.01em;
+    }
+
+    .panel-sub {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      min-block-size: 38px;
+      padding: 7px 14px;
+      border-radius: 10px;
+      font-size: 13.5px;
+      font-weight: 750;
+      white-space: nowrap;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      transition: transform 90ms ease, background 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+    }
+
+    .btn:hover {
+      background: var(--surface-3);
+      border-color: var(--border-strong);
+    }
+
+    .btn:active { transform: translateY(1px); }
+
+    .btn:disabled {
+      opacity: 0.48;
+      cursor: not-allowed;
+      transform: none;
+    }
+
+    .btn-primary {
+      background: var(--orange);
+      color: #ffffff;
+      border: 1.5px solid var(--anchor-border);
+      box-shadow: var(--anchor-shadow);
+    }
+
+    .btn-primary:hover {
+      background: var(--orange-deep);
+      border-color: var(--anchor-border);
+    }
+
+    .btn-accent {
+      background: var(--accent);
+      color: #ffffff;
+      border: 1.5px solid var(--anchor-border);
+      box-shadow: var(--anchor-shadow);
+    }
+
+    .btn-accent:hover {
+      background: var(--accent-deep);
+      border-color: var(--anchor-border);
+    }
+
+    .btn-soft {
+      background: var(--surface-3);
+      border-color: var(--border);
+      color: var(--text-muted);
+    }
+
+    .btn-soft:hover {
+      background: var(--surface-2);
+      color: var(--text);
+    }
+
+    .btn-sm {
+      min-block-size: 32px;
+      padding: 4px 10px;
+      font-size: 12.5px;
+      border-radius: 8px;
+    }
+
+    .btn-danger-ghost {
+      color: var(--danger);
+      border-color: transparent;
+      background: transparent;
+    }
+
+    .btn-danger-ghost:hover {
+      background: var(--danger-soft);
+      border-color: transparent;
+    }
+
+    .btn-undo {
+      background: var(--accent-soft);
+      color: var(--accent);
+      border-color: rgba(36, 87, 214, 0.28);
+    }
+
+    .btn-undo:hover {
+      background: rgba(36, 87, 214, 0.16);
+    }
+
+    .chip-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      background: var(--surface-3);
+      color: var(--text-muted);
+    }
+
+    .chip-pill.is-prism { background: var(--prism-soft); color: var(--prism-text); }
+    .chip-pill.is-gold { background: var(--gold-soft); color: var(--gold-text); }
+    .chip-pill.is-silver { background: var(--silver-soft); color: var(--silver-text); }
+    .chip-pill.is-green { background: var(--green-soft); color: var(--green); }
+    .chip-pill.is-accent { background: var(--accent-soft); color: var(--accent); }
+
+    /* ── 对换对象横幅 / 粘贴条 ── */
+    .partner-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .partner-active {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .partner-identity {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    .partner-badge {
+      width: 40px;
+      height: 40px;
+      border-radius: 12px;
+      flex: none;
+      display: grid;
+      place-items: center;
+      font-size: 18px;
+      font-weight: 900;
+      background: var(--accent-soft);
+      color: var(--accent);
+      border: 1.5px solid rgba(36, 87, 214, 0.24);
+    }
+
+    .partner-headline {
+      font-size: clamp(16px, 2.2vw, 19px);
+      font-weight: 850;
+      line-height: 1.25;
+      color: var(--text);
+    }
+
+    .partner-headline strong {
+      color: var(--accent);
+    }
+
+    .partner-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 4px;
+      font-size: 12.5px;
+      color: var(--text-muted);
+    }
+
+    .partner-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .partner-form {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .text-input {
+      flex: 1 1 240px;
+      min-width: 0;
+      min-block-size: 40px;
+      padding: 8px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface-3);
+      color: var(--text);
+      font-size: 14px;
+      outline: none;
+      transition: border-color 140ms ease, background 140ms ease, box-shadow 140ms ease;
+    }
+
+    .text-input:focus {
+      background: var(--surface);
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--accent-soft);
+    }
+
+    .text-input::placeholder { color: var(--text-dim); }
+
+    .inline-error {
+      margin: 0;
+      padding: 8px 12px;
+      border-radius: 9px;
+      background: var(--danger-soft);
+      color: var(--danger);
+      font-size: 13px;
+      font-weight: 650;
+    }
+
+    /* ── 双向撮合区 ── */
+    .swap-empty-prompt {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 12px 14px;
+      border-radius: 11px;
+      background: var(--surface-3);
+      border: 1px dashed var(--border-strong);
+      color: var(--text-muted);
+      font-size: 13.5px;
+      font-weight: 600;
+    }
+
+    .swap-summary-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 14px;
+    }
+
+    .swap-kpis {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .swap-kpi-main {
+      font-size: 16px;
+      font-weight: 850;
+      color: var(--text);
+    }
+
+    .swap-kpi-main em {
+      font-style: normal;
+      color: var(--orange);
+    }
+
+    .swap-mode-btns {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .tier-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .tier-box {
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: var(--surface-3);
+      overflow: hidden;
+      container-type: inline-size;
+    }
+
+    .tier-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 9px 13px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .tier-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 14px;
+      font-weight: 850;
+    }
+
+    .tier-bar {
+      width: 4px;
+      height: 16px;
+      border-radius: 99px;
+      flex: none;
+    }
+
+    .tier-bar.is-prism { background: var(--prism-grad); }
+    .tier-bar.is-gold { background: var(--gold); }
+    .tier-bar.is-silver { background: var(--silver); }
+
+    .tier-cols {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 1px;
+      background: var(--border);
+    }
+
+    @container (max-width: 540px) {
+      .tier-cols {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .tier-col {
+      background: var(--surface-3);
+      padding: 11px 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .tier-col-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12.5px;
+      font-weight: 750;
+      color: var(--text-muted);
+    }
+
+    .trade-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+    }
+
+    .trade-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-block-size: 36px;
+      padding: 5px 10px;
+      border-radius: 9px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 750;
+      transition: background 120ms ease, border-color 120ms ease, transform 90ms ease, box-shadow 120ms ease;
+    }
+
+    .trade-chip:hover {
+      border-color: var(--accent);
+    }
+
+    .trade-chip:active { transform: scale(0.97); }
+
+    .trade-chip[aria-pressed="true"] {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      box-shadow: inset 0 0 0 1px var(--accent);
+    }
+
+    .trade-chip.is-give[aria-pressed="true"] {
+      background: var(--orange-soft);
+      border-color: var(--orange);
+      box-shadow: inset 0 0 0 1px var(--orange);
+    }
+
+    .trade-check {
+      width: 16px;
+      height: 16px;
+      border-radius: 5px;
+      border: 1.5px solid var(--border-strong);
+      display: grid;
+      place-items: center;
+      font-size: 11px;
+      font-weight: 900;
+      line-height: 1;
+      flex: none;
+      background: var(--surface);
+      color: transparent;
+    }
+
+    .trade-chip[aria-pressed="true"] .trade-check {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+
+    .trade-chip.is-give[aria-pressed="true"] .trade-check {
+      background: var(--orange);
+      border-color: var(--orange);
+      color: #ffffff;
+    }
+
+    .trade-avatar {
+      width: 20px;
+      height: 20px;
+      aspect-ratio: 1;
+      border-radius: 6px;
+      object-fit: cover;
+      flex: none;
+    }
+
+    .trade-tag {
+      padding: 1px 6px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 800;
+      line-height: 1.35;
+    }
+
+    .trade-tag.is-complete {
+      background: var(--green-soft);
+      color: var(--green);
+    }
+
+    .trade-tag.is-near {
+      background: var(--gold-soft);
+      color: var(--gold-text);
+    }
+
+    .tier-none {
+      font-size: 12.5px;
+      color: var(--text-dim);
+      padding-block: 4px;
+    }
+
+    /* ── 话术预览 & 操作底条 ── */
+    .swap-output-box {
+      margin-top: 14px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .msg-preview-wrap {
+      position: relative;
+      border-radius: 11px;
+      border: 1px solid var(--border);
+      background: var(--surface-3);
+      padding: 10px 12px;
+    }
+
+    .msg-preview {
+      margin: 0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "PingFang SC", monospace;
+      font-size: 12.5px;
+      line-height: 1.55;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: var(--text);
+    }
+
+    .action-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .inline-check {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12.5px;
+      font-weight: 650;
+      color: var(--text-muted);
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .inline-check input {
+      width: 15px;
+      height: 15px;
+      accent-color: var(--accent);
+    }
+
+    /* ── 截图识别区 & 我的卡集 ── */
+    .dropzone {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 13px 15px;
+      border-radius: 12px;
+      border: 1.5px dashed var(--border-strong);
+      background: var(--surface-3);
+      transition: border-color 140ms ease, background 140ms ease;
+    }
+
+    .dropzone.is-dragover {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .dropzone-copy {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+
+    .dropzone-title {
+      font-size: 14px;
+      font-weight: 800;
+      color: var(--text);
+    }
+
+    .dropzone-hint {
+      font-size: 12.5px;
+      color: var(--text-muted);
+    }
+
+    .dropzone-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .my-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-top: 12px;
+    }
+
+    .nickname-box {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--text-muted);
+    }
+
+    .nickname-input {
+      width: 132px;
+      min-block-size: 34px;
+      padding: 4px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface-3);
+      color: var(--text);
+      font-size: 13px;
+      outline: none;
+    }
+
+    .nickname-input:focus {
+      background: var(--surface);
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--accent-soft);
+    }
+
+    .legend-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-top: 12px;
+      padding: 8px 11px;
+      border-radius: 10px;
+      background: var(--surface-3);
+      font-size: 12px;
+      font-weight: 650;
+      color: var(--text-muted);
+    }
+
+    .legend-items {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .legend-swatch {
+      width: 16px;
+      height: 16px;
+      border-radius: 4px;
+      display: inline-grid;
+      place-items: center;
+      font-size: 10px;
+      font-weight: 900;
+      line-height: 1;
+    }
+
+    .legend-swatch.is-missing { background: var(--tile-missing-bg); color: var(--tile-missing-fg); }
+    .legend-swatch.is-owned { background: var(--tile-owned-bg); color: var(--tile-owned-fg); }
+    .legend-swatch.is-extra { background: var(--tile-extra-bg); color: var(--tile-extra-fg); }
+
+    /* ── 8 套特刊 2×5 卡格网格 ── */
+    .sets-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+      margin-top: 12px;
+    }
+
+    @media (max-width: 860px) {
+      .sets-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .set-card {
+      background: var(--surface-3);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 11px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      container-type: inline-size;
+    }
+
+    .set-card.is-complete {
+      border-color: rgba(15, 138, 99, 0.34);
+    }
+
+    .set-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .set-char {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+    }
+
+    .set-avatar {
+      width: 40px;
+      height: 40px;
+      aspect-ratio: 1;
+      border-radius: 10px;
+      object-fit: cover;
+      border: 1px solid var(--border-strong);
+      background: var(--surface-2);
+      flex: none;
+    }
+
+    .set-name {
+      font-size: 15px;
+      font-weight: 850;
+      line-height: 1.2;
+      color: var(--text);
+    }
+
+    .set-stat {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text-muted);
+    }
+
+    .set-stat.is-complete { color: var(--green); }
+
+    .tiles-grid {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 6px;
+    }
+
+    .card-tile {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-block-size: 46px;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      user-select: none;
+      touch-action: manipulation;
+      transition: transform 80ms ease, filter 120ms ease, border-color 120ms ease;
+    }
+
+    .card-tile:hover { filter: brightness(0.97); border-color: var(--border-strong); }
+    .card-tile:active { transform: scale(0.95); }
+    .card-tile.is-readonly { cursor: default; }
+    .card-tile.is-readonly:hover { filter: none; border-color: transparent; }
+    .card-tile.is-readonly:active { transform: none; }
+
+    .card-tile[data-state="0"] {
+      background: var(--tile-missing-bg);
+      color: var(--tile-missing-fg);
+    }
+
+    .card-tile[data-state="1"] {
+      background: var(--tile-owned-bg);
+      color: var(--tile-owned-fg);
+    }
+
+    .card-tile[data-state="2"] {
+      background: var(--tile-extra-bg);
+      color: var(--tile-extra-fg);
+    }
+
+    .tile-num {
+      position: absolute;
+      top: 3px;
+      left: 5px;
+      font-size: 10.5px;
+      font-weight: 800;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      line-height: 1;
+      opacity: 0.85;
+    }
+
+    .card-tile[data-state="2"] .tile-num {
+      color: var(--tile-extra-num);
+    }
+
+    .tile-mark {
+      font-size: 17px;
+      font-weight: 900;
+      line-height: 1;
+      margin-top: 2px;
+    }
+
+    .tile-rarity-bar {
+      position: absolute;
+      left: 6px;
+      right: 6px;
+      bottom: 4px;
+      height: 3px;
+      border-radius: 99px;
+      pointer-events: none;
+    }
+
+    .tile-rarity-bar.is-silver { background: var(--silver); }
+    .tile-rarity-bar.is-gold { background: var(--gold); }
+    .tile-rarity-bar.is-prism { background: var(--prism-grad); }
+
+    /* ── 原生 Modal Dialog（遵循 Modern Web Guidance） ── */
+    dialog {
+      width: min(560px, calc(100vw - 24px));
+      max-height: min(86dvh, 720px);
+      margin: auto;
+      padding: 0;
+      border: 1px solid var(--border-strong);
+      border-radius: 16px;
+      background: var(--surface);
+      color: var(--text);
+      box-shadow: 0 18px 48px rgba(7, 13, 28, 0.28);
+      overflow: hidden;
+    }
+
+    dialog.dialog-wide {
+      width: min(880px, calc(100vw - 24px));
+    }
+
+    dialog[open] {
+      display: flex;
+      flex-direction: column;
+    }
+
+    dialog:modal {
+      overscroll-behavior: contain;
+    }
+
+    dialog::backdrop {
+      background: rgba(12, 20, 38, 0.56);
+      backdrop-filter: blur(4px);
+      overflow: hidden;
+      overscroll-behavior: contain;
+    }
+
+    .dialog-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .dialog-title {
+      margin: 0;
+      font-size: 16.5px;
+      font-weight: 850;
+    }
+
+    .dialog-close {
+      min-inline-size: 32px;
+      min-block-size: 32px;
+      border-radius: 8px;
+      display: grid;
+      place-items: center;
+      color: var(--text-muted);
+      font-size: 18px;
+    }
+
+    .dialog-close:hover {
+      background: var(--surface-2);
+      color: var(--text);
+    }
+
+    .dialog-body {
+      padding: 16px 18px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .dialog-foot {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      gap: 8px;
+      padding: 12px 18px;
+      border-top: 1px solid var(--border);
+      background: var(--surface-3);
+    }
+
+    .writeoff-group-title {
+      font-size: 13px;
+      font-weight: 800;
+      color: var(--text-muted);
+      margin: 0 0 6px;
+    }
+
+    .writeoff-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+    }
+
+    .keep-extra-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--surface-3);
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .keep-extra-item input {
+      accent-color: var(--orange);
+      width: 15px;
+      height: 15px;
+    }
+
+    /* ── 状态提示（无障碍 live region） ── */
+    .status-toast {
+      position: fixed;
+      left: 50%;
+      bottom: max(18px, env(safe-area-inset-bottom, 18px));
+      transform: translate(-50%, 10px);
+      z-index: 60;
+      max-width: min(440px, calc(100vw - 28px));
+      padding: 9px 15px;
+      border-radius: 999px;
+      background: #162238;
+      color: #ffffff;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      box-shadow: 0 8px 24px rgba(10, 18, 34, 0.28);
+      font-size: 13px;
+      font-weight: 700;
+      text-align: center;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 180ms ease, transform 180ms var(--ease-snappy);
+    }
+
+    .status-toast.is-show {
+      opacity: 1;
+      transform: translate(-50%, 0);
+    }
+
+    .status-toast.is-err {
+      background: var(--danger);
+    }
+
+    /* ── 页脚 ── */
+    .site-footer {
+      padding: 8px 0 30px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 12.5px;
+      color: var(--text-dim);
+    }
+
+    .back-home-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+      font-weight: 700;
+      transition: color 140ms ease, border-color 140ms ease;
+    }
+
+    .back-home-link:hover {
+      color: var(--accent);
+      border-color: var(--accent);
+    }
+
+    /* ── 移动端单手优化（390px 等小屏） ── */
+    @media (max-width: 600px) {
+      .offline-pill { display: none; }
+      .theme-label { display: none; }
+      .action-row .btn { flex: 1 1 auto; }
+      .action-row .btn-primary { flex: 1 1 100%; }
+      .dropzone-actions { width: 100%; }
+      .dropzone-actions .btn { flex: 1 1 auto; }
+      .partner-controls { width: 100%; }
+      .partner-controls .btn { flex: 1 1 auto; }
+      .partner-form .btn { flex: 1 1 auto; }
+      .nickname-box { width: 100%; justify-content: space-between; }
+      .nickname-input { flex: 1 1 auto; }
+      .site-footer { justify-content: center; text-align: center; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        transition-duration: 0.01ms !important;
+        animation-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+      }
+    }
+
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand">
+        <img class="brand-logo" src="./assets/site/logo.png" alt="HoopCoach" width="34" height="34" />
+        <div class="brand-text">
+          <span class="brand-title">球星杂志<em>换卡助手</em></span>
+          <span class="brand-sub" id="book-subtitle">S2 雪原球星杂志 · 8 套共 80 张</span>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span class="offline-pill">本地离线 · 零上传</span>
+        <button type="button" class="theme-btn" id="theme-toggle" aria-label="切换浅色或暗色主题">
+          <span class="icon-moon" aria-hidden="true">🌙</span>
+          <span class="icon-sun" aria-hidden="true">☀️</span>
+          <span class="theme-label">主题</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- 1. 对换对象区（自动解析 URL hash，或粘贴好友短码/链接/扫描对方截图） -->
+    <section class="panel partner-panel" aria-label="对换好友">
+      <div id="partner-active-view" class="partner-active" hidden>
+        <div class="partner-identity">
+          <div class="partner-badge" aria-hidden="true">⇄</div>
+          <div>
+            <div class="partner-headline">正在与 <strong id="partner-name-text">好友</strong> 对换</div>
+            <div class="partner-meta" id="partner-meta-chips"></div>
+          </div>
+        </div>
+        <div class="partner-controls">
+          <button type="button" class="btn btn-sm btn-soft" id="btn-view-partner">看对方卡集</button>
+          <button type="button" class="btn btn-sm btn-soft" id="btn-switch-partner">换一位朋友</button>
+          <button type="button" class="btn btn-sm btn-danger-ghost" id="btn-clear-partner">清除</button>
+        </div>
+      </div>
+
+      <div id="partner-input-wrap">
+        <form id="partner-form" class="partner-form" autocomplete="off">
+          <label class="sr-only" for="partner-code-input">粘贴朋友的换卡短码或链接</label>
+          <input
+            id="partner-code-input"
+            class="text-input"
+            type="text"
+            placeholder="粘贴朋友的 HC2- 短码、换卡链接或整段微信消息…"
+            spellcheck="false"
+          />
+          <button type="submit" class="btn btn-accent">开始比对</button>
+          <button type="button" class="btn btn-soft" id="btn-scan-partner-img" title="直接上传朋友发来的卡集截图">📷 识对方截图</button>
+        </form>
+        <input id="partner-file-input" type="file" accept="image/*" multiple hidden />
+      </div>
+
+      <p id="partner-error" class="inline-error" role="alert" hidden></p>
+    </section>
+
+    <!-- 2. 双向同稀有度撮合清单（载入好友后展现） -->
+    <section id="swap-section" class="panel" aria-label="同稀有度双向撮合" hidden>
+      <div class="panel-head">
+        <div class="panel-title-group">
+          <h2 class="panel-title">双向换卡清单</h2>
+          <span class="panel-sub">同稀有度 1:1 优先 · 凑齐整套排最前</span>
+        </div>
+        <div class="swap-mode-btns" id="swap-mode-btns" hidden>
+          <button type="button" class="btn btn-sm btn-soft" id="btn-select-fair">推荐 1:1</button>
+          <button type="button" class="btn btn-sm btn-soft" id="btn-select-all">全选</button>
+          <button type="button" class="btn btn-sm btn-soft" id="btn-select-none">清空</button>
+        </div>
+      </div>
+
+      <div id="swap-need-mine" class="swap-empty-prompt" hidden>
+        <span>👇 在下方传 1～2 张「分享我的卡集」截图，或直接点 2×5 格子录入你的卡集，立刻算出彩/金/银双向互换清单。</span>
+      </div>
+
+      <div id="swap-result-wrap" hidden>
+        <div class="swap-summary-bar">
+          <div class="swap-kpis" id="swap-kpis"></div>
+        </div>
+
+        <div class="tier-stack" id="tier-stack"></div>
+
+        <div class="swap-output-box" id="swap-output-box">
+          <div class="msg-preview-wrap">
+            <pre class="msg-preview" id="swap-msg-preview"></pre>
+          </div>
+          <label class="inline-check">
+            <input type="checkbox" id="chk-append-code" checked />
+            <span>话术末尾附带我的 27 字换卡码</span>
+          </label>
+          <div class="action-row">
+            <button type="button" class="btn btn-primary" id="btn-copy-msg" command="--copy" commandfor="swap-msg-preview">📋 复制换卡话术</button>
+            <button type="button" class="btn" id="btn-copy-link-swap">🔗 复制我的换卡链接</button>
+            <button type="button" class="btn" id="btn-copy-code-swap">🔑 复制 27 字短码</button>
+            <button type="button" class="btn" id="btn-export-png-swap">🖼️ 导出全景图</button>
+            <button type="button" class="btn btn-accent" id="btn-open-writeoff">✅ 换完销账</button>
+            <button type="button" class="btn btn-undo" id="btn-undo-writeoff" hidden>↩ 撤销销账</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. 我的卡集（截图自动去重识别 + 2×5 点击手录 + 分享/导出） -->
+    <section class="panel" id="my-collection-section" aria-label="我的卡集">
+      <div class="panel-head">
+        <div class="panel-title-group">
+          <h2 class="panel-title">我的卡集</h2>
+          <span class="panel-sub" id="my-summary-text">已集 0/80 · 多余可送 0</span>
+        </div>
+        <div class="action-row">
+          <button type="button" class="btn btn-sm btn-undo" id="btn-undo-writeoff-my" hidden>↩ 撤销销账</button>
+          <button type="button" class="btn btn-sm btn-danger-ghost" id="btn-open-clear" hidden>清空重录</button>
+        </div>
+      </div>
+
+      <div id="dropzone" class="dropzone">
+        <div class="dropzone-copy">
+          <span class="dropzone-title" id="dropzone-title">导入「分享我的卡集」截图</span>
+          <span class="dropzone-hint" id="dropzone-hint">支持多选 / 拖拽 / Ctrl+V 贴图，多张重叠截图自动去重拼齐 8/8，图片不离开本机</span>
+        </div>
+        <div class="dropzone-actions">
+          <button type="button" class="btn btn-primary" id="btn-upload-my">📷 选图识别</button>
+        </div>
+        <input id="my-file-input" type="file" accept="image/*" multiple hidden />
+      </div>
+
+      <div class="my-toolbar">
+        <label class="nickname-box">
+          <span>我的昵称</span>
+          <input id="my-name-input" class="nickname-input" type="text" maxlength="20" placeholder="选填，发链接显示" />
+        </label>
+        <div class="action-row">
+          <button type="button" class="btn btn-accent btn-sm" id="btn-copy-link-my">🔗 复制换卡链接发朋友</button>
+          <button type="button" class="btn btn-sm" id="btn-copy-code-my">🔑 复制短码</button>
+          <button type="button" class="btn btn-sm" id="btn-export-png-my">🖼️ 导出 1 张全景图</button>
+        </div>
+      </div>
+
+      <div class="legend-bar">
+        <div class="legend-items">
+          <span class="legend-item"><span class="legend-swatch is-missing"></span>缺</span>
+          <span class="legend-item"><span class="legend-swatch is-owned"></span>有(不送)</span>
+          <span class="legend-item"><span class="legend-swatch is-extra">多</span>多(可送)</span>
+        </div>
+        <span>点格子切换：缺 → 有 → 多 · 底条 1~4银 / 5~8金 / 9~10彩</span>
+      </div>
+
+      <div class="sets-grid" id="my-sets-grid"></div>
+    </section>
+
+    <footer class="site-footer">
+      <span>纯前端本地运行 · 卡集自动保存在当前浏览器 · 零安装零侵入</span>
+      <a class="back-home-link" href="./">← 返回 HoopCoach 官网</a>
+    </footer>
+  </main>
+
+  <!-- 换完一键销账确认弹窗 -->
+  <dialog id="writeoff-dialog" closedby="any" aria-labelledby="writeoff-title">
+    <div class="dialog-head">
+      <h1 class="dialog-title" id="writeoff-title">确认换完销账</h1>
+      <button type="button" class="dialog-close" data-close-dialog="writeoff-dialog" aria-label="关闭">✕</button>
+    </div>
+    <div class="dialog-body" id="writeoff-body"></div>
+    <div class="dialog-foot">
+      <button type="button" class="btn btn-soft" data-close-dialog="writeoff-dialog">取消</button>
+      <button type="button" class="btn btn-primary" id="btn-confirm-writeoff">确认销账</button>
+    </div>
+  </dialog>
+
+  <!-- 查看对方卡集弹窗 -->
+  <dialog id="partner-dialog" class="dialog-wide" closedby="any" aria-labelledby="partner-dialog-title">
+    <div class="dialog-head">
+      <h1 class="dialog-title" id="partner-dialog-title">对方卡集</h1>
+      <button type="button" class="dialog-close" data-close-dialog="partner-dialog" aria-label="关闭">✕</button>
+    </div>
+    <div class="dialog-body">
+      <div class="sets-grid" id="partner-sets-grid"></div>
+    </div>
+    <div class="dialog-foot">
+      <button type="button" class="btn btn-soft" data-close-dialog="partner-dialog">关闭</button>
+    </div>
+  </dialog>
+
+  <!-- 清空重录确认弹窗 -->
+  <dialog id="clear-dialog" closedby="any" aria-labelledby="clear-title">
+    <div class="dialog-head">
+      <h1 class="dialog-title" id="clear-title">清空我的卡集？</h1>
+      <button type="button" class="dialog-close" data-close-dialog="clear-dialog" aria-label="关闭">✕</button>
+    </div>
+    <div class="dialog-body">
+      <p style="margin:0;color:var(--text-muted);font-size:14px;">这会把当前浏览器里保存的 80 张卡集重置为空，对方卡集不受影响。</p>
+    </div>
+    <div class="dialog-foot">
+      <button type="button" class="btn btn-soft" data-close-dialog="clear-dialog" autofocus>取消</button>
+      <button type="button" class="btn btn-primary" id="btn-confirm-clear">确认清空</button>
+    </div>
+  </dialog>
+
+  <!-- 全局无障碍状态提示 -->
+  <div id="status-toast" class="status-toast" role="status" aria-live="polite"></div>
+
+  <script type="module">
+    import {
+      CARD_STATE,
+      DEFAULT_BOOK_ID,
+      PUBLIC_CARD_SWAP_URL,
+      RARITY_META,
+      RARITY_ORDER,
+      applyCompletedTrade,
+      buildShareLink,
+      computeSwapPlan,
+      createEmptyStates,
+      cycleCardState,
+      encodeCardCode,
+      extractSharePayloadFromText,
+      formatSwapMessage,
+      getBook,
+      getSlotRarity,
+      normalizeCoveredSets,
+      normalizeStates,
+      parseShareHash,
+      summarizeStates,
+    } from "./js/card_swap_core.js";
+    import {
+      recognizeStarCardImages,
+      renderCompactCardSheetBlob,
+    } from "./js/card_swap_vision.js";
+
+    const STORAGE_KEY = "hoopcoach_card_swap_v1";
+    const THEME_KEY = "hc-card-swap-theme";
+    const book = getBook(DEFAULT_BOOK_ID);
+
+    // ---------- 状态 ----------
+    let myStates = createEmptyStates(book);
+    let myCoveredSets = new Array(book.sets.length).fill(false);
+    let myName = "";
+    let partner = null; // { name, states, coveredSets, code }
+    let partnerInputOpen = false;
+    let currentPlan = null;
+    let selectedWantIds = new Set();
+    let selectedGiveIds = new Set();
+    let undoSnapshot = null; // { myStates, myCoveredSets, partnerStates, label }
+
+    // ---------- DOM 引用 ----------
+    const $ = (id) => document.getElementById(id);
+    const elPartnerActiveView = $("partner-active-view");
+    const elPartnerNameText = $("partner-name-text");
+    const elPartnerMetaChips = $("partner-meta-chips");
+    const elPartnerInputWrap = $("partner-input-wrap");
+    const elPartnerForm = $("partner-form");
+    const elPartnerCodeInput = $("partner-code-input");
+    const elPartnerFileInput = $("partner-file-input");
+    const elPartnerError = $("partner-error");
+
+    const elSwapSection = $("swap-section");
+    const elSwapModeBtns = $("swap-mode-btns");
+    const elSwapNeedMine = $("swap-need-mine");
+    const elSwapResultWrap = $("swap-result-wrap");
+    const elSwapKpis = $("swap-kpis");
+    const elTierStack = $("tier-stack");
+    const elSwapOutputBox = $("swap-output-box");
+    const elSwapMsgPreview = $("swap-msg-preview");
+    const elChkAppendCode = $("chk-append-code");
+    const elBtnUndoSwap = $("btn-undo-writeoff");
+    const elBtnUndoMy = $("btn-undo-writeoff-my");
+    const elBtnOpenWriteoff = $("btn-open-writeoff");
+
+    const elMySummaryText = $("my-summary-text");
+    const elBtnOpenClear = $("btn-open-clear");
+    const elDropzone = $("dropzone");
+    const elDropzoneTitle = $("dropzone-title");
+    const elDropzoneHint = $("dropzone-hint");
+    const elMyFileInput = $("my-file-input");
+    const elMyNameInput = $("my-name-input");
+    const elMySetsGrid = $("my-sets-grid");
+
+    const elWriteoffDialog = $("writeoff-dialog");
+    const elWriteoffBody = $("writeoff-body");
+    const elPartnerDialog = $("partner-dialog");
+    const elPartnerDialogTitle = $("partner-dialog-title");
+    const elPartnerSetsGrid = $("partner-sets-grid");
+    const elClearDialog = $("clear-dialog");
+    const elToast = $("status-toast");
+
+    // ---------- Toast / Live Region 提示 ----------
+    let toastTimer = null;
+    let lastToastMsg = "";
+
+    function showToast(msg, isError = false) {
+      let text = String(msg || "").trim();
+      if (!text) return;
+      if (text === lastToastMsg) text += "\u00A0";
+      lastToastMsg = text;
+      clearTimeout(toastTimer);
+      elToast.classList.remove("is-show", "is-err");
+      if (isError) elToast.classList.add("is-err");
+      elToast.textContent = text;
+      requestAnimationFrame(() => elToast.classList.add("is-show"));
+      toastTimer = setTimeout(() => {
+        elToast.classList.remove("is-show");
+      }, 2600);
+    }
+
+    // ---------- 剪贴板复制（Clipboard API + legacyCopy 兜底） ----------
+    function legacyCopy(text) {
+      const previousFocus = document.activeElement;
+      const field = Object.assign(document.createElement("textarea"), { value: text });
+      field.setAttribute("readonly", "");
+      field.style.cssText = "position:fixed;inset-block-start:0;opacity:0";
+      document.body.append(field);
+      field.select();
+      try {
+        return document.execCommand("copy");
+      } finally {
+        field.remove();
+        previousFocus?.focus?.({ preventScroll: true });
+      }
+    }
+
+    async function copyText(text, successMsg = "已复制到剪贴板") {
+      const content = String(text || "").trim();
+      if (!content) return false;
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(content);
+        } else if (!legacyCopy(content)) {
+          throw new Error("copy_failed");
+        }
+        showToast(successMsg);
+        return true;
+      } catch (_) {
+        try {
+          if (legacyCopy(content)) {
+            showToast(successMsg);
+            return true;
+          }
+        } catch (_) {}
+        showToast("复制失败，请手动选中复制", true);
+        return false;
+      }
+    }
+
+    // Invoker Commands (`command="--copy"`) + 兼容 fallback
+    function handleCopyCommand(target) {
+      if (!target) return;
+      const text = target.matches("input, textarea") ? target.value : target.innerText.trim();
+      copyText(text, "已复制换卡话术，可直接发给朋友");
+    }
+
+    if ("CommandEvent" in window) {
+      document.addEventListener("command", (event) => {
+        if (event.command === "--copy") {
+          handleCopyCommand(event.target);
+        }
+      }, true);
+    } else {
+      document.addEventListener("click", (event) => {
+        if (event.defaultPrevented) return;
+        const btn = event.target.closest('button[command="--copy"]');
+        if (!btn) return;
+        const target = document.getElementById(btn.getAttribute("commandfor"));
+        if (target) handleCopyCommand(target);
+      });
+    }
+
+    // ---------- 主题切换（遵循 Modern Web Guidance dark-mode-toggle） ----------
+    const colorSchemeMeta = document.querySelector('meta[name="color-scheme"]');
+    const osDarkMedia = window.matchMedia("(prefers-color-scheme: dark)");
+
+    function applyThemeFromStorage() {
+      let saved = null;
+      try {
+        saved = localStorage.getItem(THEME_KEY);
+      } catch (_) {}
+      if (saved === "light" || saved === "dark") {
+        if (colorSchemeMeta) colorSchemeMeta.content = saved;
+        document.documentElement.dataset.theme = saved;
+      } else {
+        if (colorSchemeMeta) colorSchemeMeta.content = "light dark";
+        delete document.documentElement.dataset.theme;
+      }
+    }
+
+    $("theme-toggle").addEventListener("click", () => {
+      let saved = null;
+      try { saved = localStorage.getItem(THEME_KEY); } catch (_) {}
+      const osScheme = osDarkMedia.matches ? "dark" : "light";
+      const rendered = saved === "light" || saved === "dark" ? saved : osScheme;
+      const target = rendered === "dark" ? "light" : "dark";
+      try {
+        if (target === osScheme) {
+          localStorage.removeItem(THEME_KEY);
+        } else {
+          localStorage.setItem(THEME_KEY, target);
+        }
+      } catch (_) {}
+      if (target === osScheme) {
+        if (colorSchemeMeta) colorSchemeMeta.content = "light dark";
+        delete document.documentElement.dataset.theme;
+      } else {
+        if (colorSchemeMeta) colorSchemeMeta.content = target;
+        document.documentElement.dataset.theme = target;
+      }
+      showToast(target === "dark" ? "已切换深海军蓝夜间模式" : "已切换清爽球馆浅色模式");
+    });
+
+    window.addEventListener("storage", (e) => {
+      if (e.key === THEME_KEY) applyThemeFromStorage();
+      if (e.key === STORAGE_KEY) {
+        loadMyData();
+        renderAll(false);
+      }
+    });
+
+    // ---------- Dialog Light Dismiss Safari Fallback ----------
+    if (!("closedBy" in HTMLDialogElement.prototype)) {
+      const outside = (e, dialog) => {
+        const r = dialog.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      for (const dialog of document.querySelectorAll('dialog[closedby="any"]')) {
+        let pressedOutside = false;
+        dialog.addEventListener("pointerdown", (e) => { pressedOutside = outside(e, dialog); });
+        dialog.addEventListener("pointerup", (e) => {
+          if (pressedOutside && outside(e, dialog)) dialog.close();
+        });
+      }
+    }
+
+    document.addEventListener("click", (e) => {
+      const closeBtn = e.target.closest("[data-close-dialog]");
+      if (!closeBtn) return;
+      const dlg = document.getElementById(closeBtn.dataset.closeDialog);
+      if (dlg && dlg.open) dlg.close();
+    });
+
+    // ---------- 本地持久化 ----------
+    function loadMyData() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") {
+          myStates = normalizeStates(parsed.states, book);
+          myCoveredSets = normalizeCoveredSets(parsed.coveredSets, myStates, book);
+          myName = String(parsed.name || "").slice(0, 20);
+        }
+      } catch (_) {}
+      elMyNameInput.value = myName;
+    }
+
+    function saveMyData() {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify({
+          bookId: book.id,
+          name: myName,
+          states: myStates,
+          coveredSets: myCoveredSets,
+          updatedAt: Date.now(),
+        }));
+      } catch (_) {}
+    }
+
+    // ---------- 分享链接 & 全景图 ----------
+    function getMyShareCode() {
+      return encodeCardCode(myStates, book.id);
+    }
+
+    function getMyShareLink() {
+      return buildShareLink(myStates, {
+        bookId: book.id,
+        name: myName,
+        baseUrl: PUBLIC_CARD_SWAP_URL,
+      });
+    }
+
+    async function exportPanoramaPng() {
+      const sum = summarizeStates(myStates, myCoveredSets, book);
+      if (!sum.hasAnyData) {
+        showToast("先上传截图或点几张卡，再导出全景图", true);
+        return;
+      }
+      showToast("正在生成高清全景卡集图…");
+      try {
+        const blob = await renderCompactCardSheetBlob(myStates, {
+          bookId: book.id,
+          coveredSets: myCoveredSets,
+          ownerName: myName || "我的卡集",
+          resolveAvatarUrl: (s) => `./assets/site/${s.siteHead}`,
+        });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        const safeName = (myName || "我的卡集").replace(/[\\/:*?"<>|\s]+/g, "_");
+        a.href = url;
+        a.download = `HoopCoach-${safeName}-球星杂志卡集.png`;
+        document.body.append(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 4000);
+        showToast("全景卡集 PNG 已开始下载");
+      } catch (err) {
+        showToast(err && err.message ? err.message : "导出全景图失败", true);
+      }
+    }
+
+    // ---------- URL Hash 与好友解析 ----------
+    function setPartner(payload, opts = {}) {
+      if (!payload || !payload.ok) return;
+      partner = {
+        name: String(payload.name || "").trim() || "好友",
+        states: normalizeStates(payload.states, book),
+        coveredSets: normalizeCoveredSets(payload.coveredSets, payload.states, book),
+        code: payload.code || encodeCardCode(payload.states, book.id),
+      };
+      partnerInputOpen = false;
+      elPartnerError.hidden = true;
+      elPartnerCodeInput.value = "";
+      recomputePlanAndSelectDefault();
+      renderAll(false);
+      if (opts.toast) showToast(opts.toast);
+    }
+
+    function loadPartnerFromHash() {
+      if (!location.hash || location.hash === "#") return;
+      const parsed = parseShareHash(location.hash);
+      if (!parsed) return;
+      if (!parsed.ok) {
+        elPartnerError.textContent = parsed.error || "链接里的换卡短码格式有误";
+        elPartnerError.hidden = false;
+        return;
+      }
+      setPartner(parsed);
+    }
+
+    // ---------- 撮合与勾选 ----------
+    function recomputePlanAndSelectDefault() {
+      if (!partner) {
+        currentPlan = null;
+        selectedWantIds = new Set();
+        selectedGiveIds = new Set();
+        return;
+      }
+      currentPlan = computeSwapPlan(myStates, partner.states, book.id);
+      if (currentPlan.totalPaired > 0) {
+        selectedWantIds = new Set(currentPlan.suggestedWantIds);
+        selectedGiveIds = new Set(currentPlan.suggestedGiveIds);
+      } else {
+        selectedWantIds = new Set(currentPlan.want.map((c) => c.id));
+        selectedGiveIds = new Set(currentPlan.give.map((c) => c.id));
+      }
+    }
+
+    function syncSelectionToCurrentPlan() {
+      if (!partner) {
+        currentPlan = null;
+        selectedWantIds.clear();
+        selectedGiveIds.clear();
+        return;
+      }
+      const nextPlan = computeSwapPlan(myStates, partner.states, book.id);
+      const validWant = new Set(nextPlan.want.map((c) => c.id));
+      const validGive = new Set(nextPlan.give.map((c) => c.id));
+      const nextWant = new Set([...selectedWantIds].filter((id) => validWant.has(id)));
+      const nextGive = new Set([...selectedGiveIds].filter((id) => validGive.has(id)));
+      currentPlan = nextPlan;
+      if (!nextWant.size && !nextGive.size && nextPlan.hasAnyMatch) {
+        if (nextPlan.totalPaired > 0) {
+          selectedWantIds = new Set(nextPlan.suggestedWantIds);
+          selectedGiveIds = new Set(nextPlan.suggestedGiveIds);
+        } else {
+          selectedWantIds = new Set(nextPlan.want.map((c) => c.id));
+          selectedGiveIds = new Set(nextPlan.give.map((c) => c.id));
+        }
+      } else {
+        selectedWantIds = nextWant;
+        selectedGiveIds = nextGive;
+      }
+    }
+
+    // ---------- 渲染：对方横幅 ----------
+    function renderPartnerBanner() {
+      if (partner) {
+        const pSum = summarizeStates(partner.states, partner.coveredSets, book);
+        elPartnerActiveView.hidden = false;
+        elPartnerNameText.textContent = partner.name;
+        elPartnerMetaChips.innerHTML = "";
+        const chips = [
+          { text: `已集 ${pSum.owned}/${pSum.total}` },
+          { text: `可送 ${pSum.extra} 张`, cls: "is-accent" },
+          { text: `缺 ${pSum.missing} 张` },
+        ];
+        if (pSum.byRarity.prism.extra > 0) {
+          chips.push({ text: `🌈彩多 ${pSum.byRarity.prism.extra}`, cls: "is-prism" });
+        }
+        for (const c of chips) {
+          const span = document.createElement("span");
+          span.className = "chip-pill" + (c.cls ? ` ${c.cls}` : "");
+          span.textContent = c.text;
+          elPartnerMetaChips.append(span);
+        }
+        elPartnerInputWrap.hidden = !partnerInputOpen;
+      } else {
+        elPartnerActiveView.hidden = true;
+        elPartnerInputWrap.hidden = false;
+      }
+    }
+
+    // ---------- 渲染：双向撮合清单 ----------
+    function renderSwapMessagePreview() {
+      if (!currentPlan) {
+        elSwapMsgPreview.textContent = "";
+        return;
+      }
+      const hasSel = selectedWantIds.size > 0 || selectedGiveIds.size > 0;
+      const msg = formatSwapMessage(currentPlan, {
+        mode: hasSel ? "selected" : "all",
+        friendName: partner ? partner.name : "",
+        selectedWantIds: [...selectedWantIds],
+        selectedGiveIds: [...selectedGiveIds],
+        shareCode: elChkAppendCode.checked ? getMyShareCode() : "",
+      });
+      elSwapMsgPreview.textContent = msg;
+      elBtnOpenWriteoff.disabled = !hasSel;
+    }
+
+    function createTradeChip(card, side) {
+      const isGive = side === "give";
+      const setRef = isGive ? selectedGiveIds : selectedWantIds;
+      const selected = setRef.has(card.id);
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "trade-chip" + (isGive ? " is-give" : "");
+      btn.setAttribute("aria-pressed", String(selected));
+      btn.dataset.side = side;
+      btn.dataset.cardId = card.id;
+
+      const chk = document.createElement("span");
+      chk.className = "trade-check";
+      chk.setAttribute("aria-hidden", "true");
+      chk.textContent = "✓";
+
+      const img = document.createElement("img");
+      img.className = "trade-avatar";
+      img.src = `./assets/site/${card.siteHead}`;
+      img.alt = "";
+      img.width = 20;
+      img.height = 20;
+      img.loading = "lazy";
+
+      const label = document.createElement("span");
+      label.textContent = card.label;
+
+      btn.append(chk, img, label);
+
+      if (card.completesSet) {
+        const tag = document.createElement("span");
+        tag.className = "trade-tag is-complete";
+        tag.textContent = isGive ? "帮齐套" : "凑齐整套";
+        btn.append(tag);
+      } else if (card.missingInSet <= 2) {
+        const tag = document.createElement("span");
+        tag.className = "trade-tag is-near";
+        tag.textContent = `差${card.missingInSet}齐`;
+        btn.append(tag);
+      }
+      return btn;
+    }
+
+    function renderSwapSection() {
+      elBtnUndoSwap.hidden = !undoSnapshot;
+      elBtnUndoMy.hidden = !undoSnapshot;
+
+      if (!partner) {
+        elSwapSection.hidden = true;
+        return;
+      }
+      elSwapSection.hidden = false;
+
+      const mySum = summarizeStates(myStates, myCoveredSets, book);
+      if (!mySum.hasAnyData) {
+        elSwapNeedMine.hidden = false;
+        elSwapResultWrap.hidden = true;
+        elSwapModeBtns.hidden = true;
+        return;
+      }
+
+      elSwapNeedMine.hidden = true;
+      elSwapResultWrap.hidden = false;
+
+      if (!currentPlan) recomputePlanAndSelectDefault();
+
+      elSwapModeBtns.hidden = !currentPlan.hasAnyMatch;
+
+      // KPI 摘要
+      elSwapKpis.innerHTML = "";
+      const mainKpi = document.createElement("span");
+      mainKpi.className = "swap-kpi-main";
+      if (currentPlan.totalPaired > 0) {
+        mainKpi.innerHTML = `同稀有度可互换 <em>${currentPlan.totalPaired} 对</em>`;
+      } else if (currentPlan.hasAnyMatch) {
+        mainKpi.textContent = `单向可补：想要 ${currentPlan.totalWant} 张 · 可给 ${currentPlan.totalGive} 张`;
+      } else {
+        mainKpi.textContent = "目前暂无刚好互补的多余卡";
+      }
+      elSwapKpis.append(mainKpi);
+
+      for (const rKey of RARITY_ORDER) {
+        const t = currentPlan.tiers[rKey];
+        if (!t.want.length && !t.give.length) continue;
+        const pill = document.createElement("span");
+        pill.className = `chip-pill is-${rKey}`;
+        pill.textContent = t.pairedCount > 0
+          ? `${t.meta.icon}${t.meta.short} ${t.pairedCount}对`
+          : `${t.meta.icon}${t.meta.short} 要${t.want.length}/给${t.give.length}`;
+        elSwapKpis.append(pill);
+      }
+
+      // 分档清单
+      elTierStack.innerHTML = "";
+      if (!currentPlan.hasAnyMatch) {
+        const empty = document.createElement("div");
+        empty.className = "swap-empty-prompt";
+        empty.textContent = "核对完毕：对方手里没有你缺的多余卡，你手里也没有对方缺的多余卡，等抽新包再来碰～";
+        elTierStack.append(empty);
+        elSwapOutputBox.hidden = true;
+        return;
+      }
+
+      elSwapOutputBox.hidden = false;
+      for (const rKey of RARITY_ORDER) {
+        const t = currentPlan.tiers[rKey];
+        if (!t.want.length && !t.give.length) continue;
+
+        const box = document.createElement("div");
+        box.className = "tier-box";
+
+        const head = document.createElement("div");
+        head.className = "tier-head";
+
+        const title = document.createElement("div");
+        title.className = "tier-title";
+        const bar = document.createElement("span");
+        bar.className = `tier-bar is-${rKey}`;
+        const slotRange = `${t.meta.slots[0]}～${t.meta.slots[t.meta.slots.length - 1]}号`;
+        title.append(bar, `${t.meta.icon} ${t.meta.label}（${slotRange}）`);
+
+        const badge = document.createElement("span");
+        badge.className = `chip-pill is-${rKey}`;
+        badge.textContent = t.pairedCount > 0
+          ? `同档 1:1 可换 ${t.pairedCount} 对`
+          : `想要 ${t.want.length} · 可给 ${t.give.length}`;
+        head.append(title, badge);
+
+        const cols = document.createElement("div");
+        cols.className = "tier-cols";
+
+        // 左列：想要对方
+        const colWant = document.createElement("div");
+        colWant.className = "tier-col";
+        const selW = t.want.filter((c) => selectedWantIds.has(c.id)).length;
+        const wHead = document.createElement("div");
+        wHead.className = "tier-col-head";
+        wHead.innerHTML = `<span>想要对方</span><span>已选 ${selW}/${t.want.length}</span>`;
+        colWant.append(wHead);
+        if (t.want.length) {
+          const wrap = document.createElement("div");
+          wrap.className = "trade-chips";
+          for (const card of t.want) wrap.append(createTradeChip(card, "want"));
+          colWant.append(wrap);
+        } else {
+          const none = document.createElement("div");
+          none.className = "tier-none";
+          none.textContent = "本档暂无对方多余且你缺的卡";
+          colWant.append(none);
+        }
+
+        // 右列：我能给对方
+        const colGive = document.createElement("div");
+        colGive.className = "tier-col";
+        const selG = t.give.filter((c) => selectedGiveIds.has(c.id)).length;
+        const gHead = document.createElement("div");
+        gHead.className = "tier-col-head";
+        gHead.innerHTML = `<span>我能给对方</span><span>已选 ${selG}/${t.give.length}</span>`;
+        colGive.append(gHead);
+        if (t.give.length) {
+          const wrap = document.createElement("div");
+          wrap.className = "trade-chips";
+          for (const card of t.give) wrap.append(createTradeChip(card, "give"));
+          colGive.append(wrap);
+        } else {
+          const none = document.createElement("div");
+          none.className = "tier-none";
+          none.textContent = "本档暂无你多余且对方缺的卡";
+          colGive.append(none);
+        }
+
+        cols.append(colWant, colGive);
+        box.append(head, cols);
+        elTierStack.append(box);
+      }
+
+      renderSwapMessagePreview();
+    }
+
+    // ---------- 渲染：8 套特刊 2×5 卡格 ----------
+    const STATE_NAMES = ["缺", "有（仅1张不可送）", "多（可送）"];
+
+    function renderSetGrid(container, states, coveredSets, interactive = true) {
+      const sum = summarizeStates(states, coveredSets, book);
+      container.innerHTML = "";
+      for (const s of book.sets) {
+        const ps = sum.perSet[s.idx];
+        const card = document.createElement("article");
+        card.className = "set-card" + (ps.complete ? " is-complete" : "");
+
+        const head = document.createElement("div");
+        head.className = "set-head";
+
+        const charBox = document.createElement("div");
+        charBox.className = "set-char";
+
+        const img = document.createElement("img");
+        img.className = "set-avatar";
+        img.src = `./assets/site/${s.siteHead}`;
+        img.alt = s.name;
+        img.width = 40;
+        img.height = 40;
+        img.loading = "lazy";
+
+        const meta = document.createElement("div");
+        const nameEl = document.createElement("div");
+        nameEl.className = "set-name";
+        nameEl.textContent = s.name;
+
+        const statEl = document.createElement("div");
+        statEl.className = "set-stat" + (ps.complete ? " is-complete" : "");
+        statEl.textContent = ps.complete
+          ? `10/10 已齐套 · 可送 ${ps.extra}`
+          : `${ps.owned}/10 · 缺 ${ps.missing} · 多 ${ps.extra}`;
+
+        meta.append(nameEl, statEl);
+        charBox.append(img, meta);
+        head.append(charBox);
+
+        const tiles = document.createElement("div");
+        tiles.className = "tiles-grid";
+        const base = s.idx * book.slotsPerSet;
+
+        for (let k = 0; k < book.slotsPerSet; k++) {
+          const idx = base + k;
+          const slot = k + 1;
+          const st = states[idx];
+          const rar = getSlotRarity(slot);
+          const rarLabel = RARITY_META[rar].label;
+
+          const tile = document.createElement(interactive ? "button" : "div");
+          if (interactive) {
+            tile.type = "button";
+            tile.dataset.cardIdx = String(idx);
+            tile.setAttribute("aria-label", `${s.name} ${slot}号 ${rarLabel}：${STATE_NAMES[st]}，点击切换`);
+          }
+          tile.className = "card-tile" + (interactive ? "" : " is-readonly");
+          tile.dataset.state = String(st);
+
+          const num = document.createElement("span");
+          num.className = "tile-num";
+          num.textContent = String(slot);
+
+          const mark = document.createElement("span");
+          mark.className = "tile-mark";
+          mark.textContent = st === CARD_STATE.EXTRA ? "多" : "";
+
+          const bar = document.createElement("span");
+          bar.className = `tile-rarity-bar is-${rar}`;
+
+          tile.append(num, mark, bar);
+          tiles.append(tile);
+        }
+
+        card.append(head, tiles);
+        container.append(card);
+      }
+    }
+
+    function renderMySection() {
+      const sum = summarizeStates(myStates, myCoveredSets, book);
+      elMySummaryText.textContent = `已集 ${sum.owned}/${sum.total} · 缺 ${sum.missing}（彩${sum.byRarity.prism.missing} 金${sum.byRarity.gold.missing} 银${sum.byRarity.silver.missing}）· 可送 ${sum.extra}`;
+      elBtnOpenClear.hidden = !sum.hasAnyData;
+
+      if (sum.coveredCount >= book.sets.length) {
+        elDropzoneTitle.textContent = `已录入 8/8 套 · 抽新包可随时补传截图更新`;
+      } else if (sum.coveredCount > 0) {
+        elDropzoneTitle.textContent = `已录入 ${sum.coveredCount}/8 套 · 再传剩下几套的截图即可自动拼齐`;
+      } else {
+        elDropzoneTitle.textContent = "导入「分享我的卡集」截图";
+      }
+
+      renderSetGrid(elMySetsGrid, myStates, myCoveredSets, true);
+    }
+
+    function renderAll(syncSelection = true) {
+      if (syncSelection) syncSelectionToCurrentPlan();
+      renderPartnerBanner();
+      renderSwapSection();
+      renderMySection();
+    }
+
+    // ---------- 截图识别流程（我的卡集 & 对方卡集） ----------
+    async function handleMyImages(files) {
+      const list = Array.from(files || []).filter((f) => f && f.type && f.type.startsWith("image/"));
+      if (!list.length) {
+        showToast("未检测到图片文件", true);
+        return;
+      }
+      elDropzoneHint.textContent = `正在本地识别 ${list.length} 张截图…`;
+      const res = await recognizeStarCardImages(list, {
+        bookId: book.id,
+        baseStates: myStates,
+        baseCoveredSets: myCoveredSets,
+      });
+      elDropzoneHint.textContent = "支持多选 / 拖拽 / Ctrl+V 贴图，多张重叠截图自动去重拼齐 8/8，图片不离开本机";
+
+      if (!res.ok) {
+        showToast(res.error || "未能识别截图中的 2×5 卡集格子", true);
+        return;
+      }
+
+      myStates = res.states;
+      myCoveredSets = res.coveredSets;
+      saveMyData();
+      recomputePlanAndSelectDefault();
+      renderAll(false);
+
+      const overlapTip = res.overlapCount > 0 ? `（去重 ${res.overlapCount} 套重叠）` : "";
+      showToast(`识别成功：本次 ${res.recognizedSetIndices.length} 套${overlapTip}，当前已覆盖 ${res.summary.coveredCount}/8 套`);
+    }
+
+    async function handlePartnerImages(files) {
+      const list = Array.from(files || []).filter((f) => f && f.type && f.type.startsWith("image/"));
+      if (!list.length) return;
+      showToast(`正在本地识别对方 ${list.length} 张截图…`);
+      const res = await recognizeStarCardImages(list, {
+        bookId: book.id,
+        baseStates: partner ? partner.states : createEmptyStates(book),
+        baseCoveredSets: partner ? partner.coveredSets : new Array(book.sets.length).fill(false),
+      });
+      if (!res.ok) {
+        showToast(res.error || "未能识别对方截图中的卡集格子", true);
+        return;
+      }
+      const prevName = partner ? partner.name : "截图好友";
+      setPartner({
+        ok: true,
+        name: prevName,
+        states: res.states,
+        coveredSets: res.coveredSets,
+        code: encodeCardCode(res.states, book.id),
+      }, {
+        toast: `已识别对方 ${res.summary.coveredCount}/8 套卡集`,
+      });
+    }
+
+    // ---------- 换完一键销账弹窗 ----------
+    function openWriteoffDialog() {
+      if (!partner || !currentPlan) return;
+      const recvCards = currentPlan.want.filter((c) => selectedWantIds.has(c.id));
+      const sentCards = currentPlan.give.filter((c) => selectedGiveIds.has(c.id));
+      if (!recvCards.length && !sentCards.length) {
+        showToast("请先勾选要核销的交换卡片", true);
+        return;
+      }
+
+      elWriteoffBody.innerHTML = "";
+      if (recvCards.length) {
+        const sec = document.createElement("div");
+        sec.innerHTML = `<p class="writeoff-group-title">收到对方 ${recvCards.length} 张（你的状态：缺 → 有）</p>`;
+        const list = document.createElement("div");
+        list.className = "writeoff-list";
+        for (const c of recvCards) {
+          const pill = document.createElement("span");
+          pill.className = `chip-pill is-${c.rarity}`;
+          pill.textContent = `${RARITY_META[c.rarity].icon} ${c.label}`;
+          list.append(pill);
+        }
+        sec.append(list);
+        elWriteoffBody.append(sec);
+      }
+
+      if (sentCards.length) {
+        const sec = document.createElement("div");
+        sec.innerHTML = `<p class="writeoff-group-title">送出给对方 ${sentCards.length} 张（默认：多 → 有；若你有多张余卡可勾选保留「多」）</p>`;
+        const list = document.createElement("div");
+        list.className = "writeoff-list";
+        for (const c of sentCards) {
+          const lbl = document.createElement("label");
+          lbl.className = "keep-extra-item";
+          const cb = document.createElement("input");
+          cb.type = "checkbox";
+          cb.dataset.keepExtraId = c.id;
+          lbl.append(cb, `${c.label} 保留「多」`);
+          list.append(lbl);
+        }
+        sec.append(list);
+        elWriteoffBody.append(sec);
+      }
+
+      elWriteoffDialog.showModal();
+    }
+
+    $("btn-confirm-writeoff").addEventListener("click", () => {
+      if (!partner || !currentPlan) return;
+      const receivedIds = [...selectedWantIds];
+      const sentIds = [...selectedGiveIds];
+      const keepExtraIds = Array.from(elWriteoffBody.querySelectorAll("input[data-keep-extra-id]:checked"))
+        .map((el) => el.dataset.keepExtraId);
+
+      undoSnapshot = {
+        myStates: myStates.slice(),
+        myCoveredSets: myCoveredSets.slice(),
+        partnerStates: partner.states.slice(),
+      };
+
+      const applied = applyCompletedTrade(myStates, partner.states, {
+        bookId: book.id,
+        receivedIds,
+        sentIds,
+        keepExtraIds,
+      });
+
+      myStates = applied.myStates;
+      myCoveredSets = normalizeCoveredSets(myCoveredSets, myStates, book);
+      if (applied.friendStates) {
+        partner.states = applied.friendStates;
+        partner.code = encodeCardCode(partner.states, book.id);
+      }
+      saveMyData();
+      recomputePlanAndSelectDefault();
+      elWriteoffDialog.close();
+      renderAll(false);
+      showToast(`销账完成（收 ${applied.receivedApplied} · 送 ${applied.sentApplied}），误点可随时撤销`);
+    });
+
+    function undoLastWriteoff() {
+      if (!undoSnapshot) return;
+      myStates = undoSnapshot.myStates.slice();
+      myCoveredSets = undoSnapshot.myCoveredSets.slice();
+      if (partner && undoSnapshot.partnerStates) {
+        partner.states = undoSnapshot.partnerStates.slice();
+        partner.code = encodeCardCode(partner.states, book.id);
+      }
+      undoSnapshot = null;
+      saveMyData();
+      recomputePlanAndSelectDefault();
+      renderAll(false);
+      showToast("已撤销刚才的换卡销账");
+    }
+
+    // ---------- 事件绑定 ----------
+    elPartnerForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const raw = elPartnerCodeInput.value.trim();
+      if (!raw) {
+        elPartnerError.textContent = "请先粘贴朋友的 HC2- 短码或换卡链接";
+        elPartnerError.hidden = false;
+        return;
+      }
+      const parsed = extractSharePayloadFromText(raw);
+      if (!parsed || !parsed.ok) {
+        elPartnerError.textContent = (parsed && parsed.error) || "未识别到有效的 HC2- 换卡短码或链接";
+        elPartnerError.hidden = false;
+        return;
+      }
+      setPartner(parsed, { toast: `已载入「${parsed.name || "好友"}」的卡集` });
+    });
+
+    $("btn-switch-partner").addEventListener("click", () => {
+      partnerInputOpen = !partnerInputOpen;
+      renderPartnerBanner();
+      if (partnerInputOpen) elPartnerCodeInput.focus();
+    });
+
+    $("btn-clear-partner").addEventListener("click", () => {
+      partner = null;
+      partnerInputOpen = false;
+      currentPlan = null;
+      selectedWantIds.clear();
+      selectedGiveIds.clear();
+      elPartnerError.hidden = true;
+      if (location.hash) {
+        history.replaceState(null, "", location.pathname + location.search);
+      }
+      renderAll(false);
+      showToast("已清除当前对换对象");
+    });
+
+    $("btn-view-partner").addEventListener("click", () => {
+      if (!partner) return;
+      const pSum = summarizeStates(partner.states, partner.coveredSets, book);
+      elPartnerDialogTitle.textContent = `${partner.name} 的卡集（已集 ${pSum.owned}/${pSum.total} · 可送 ${pSum.extra}）`;
+      renderSetGrid(elPartnerSetsGrid, partner.states, partner.coveredSets, false);
+      elPartnerDialog.showModal();
+    });
+
+    $("btn-scan-partner-img").addEventListener("click", () => {
+      elPartnerFileInput.value = "";
+      elPartnerFileInput.click();
+    });
+
+    elPartnerFileInput.addEventListener("change", () => {
+      if (elPartnerFileInput.files && elPartnerFileInput.files.length) {
+        handlePartnerImages(elPartnerFileInput.files);
+      }
+    });
+
+    elTierStack.addEventListener("click", (e) => {
+      const chip = e.target.closest(".trade-chip");
+      if (!chip) return;
+      const id = chip.dataset.cardId;
+      const setRef = chip.dataset.side === "give" ? selectedGiveIds : selectedWantIds;
+      if (setRef.has(id)) setRef.delete(id);
+      else setRef.add(id);
+      renderSwapSection();
+    });
+
+    $("btn-select-fair").addEventListener("click", () => {
+      if (!currentPlan) return;
+      selectedWantIds = new Set(currentPlan.suggestedWantIds);
+      selectedGiveIds = new Set(currentPlan.suggestedGiveIds);
+      renderSwapSection();
+    });
+
+    $("btn-select-all").addEventListener("click", () => {
+      if (!currentPlan) return;
+      selectedWantIds = new Set(currentPlan.want.map((c) => c.id));
+      selectedGiveIds = new Set(currentPlan.give.map((c) => c.id));
+      renderSwapSection();
+    });
+
+    $("btn-select-none").addEventListener("click", () => {
+      selectedWantIds.clear();
+      selectedGiveIds.clear();
+      renderSwapSection();
+    });
+
+    elChkAppendCode.addEventListener("change", renderSwapMessagePreview);
+    elBtnOpenWriteoff.addEventListener("click", openWriteoffDialog);
+    elBtnUndoSwap.addEventListener("click", undoLastWriteoff);
+    elBtnUndoMy.addEventListener("click", undoLastWriteoff);
+
+    const copyMyLink = () => {
+      const sum = summarizeStates(myStates, myCoveredSets, book);
+      if (!sum.hasAnyData) {
+        showToast("先录入你的卡集，再生成换卡链接", true);
+        return;
+      }
+      copyText(getMyShareLink(), "已复制你的换卡链接，发给微信/QQ 好友点开即对换");
+    };
+
+    const copyMyCode = () => {
+      const sum = summarizeStates(myStates, myCoveredSets, book);
+      if (!sum.hasAnyData) {
+        showToast("先录入你的卡集，再复制短码", true);
+        return;
+      }
+      copyText(getMyShareCode(), `已复制 27 字短码：${getMyShareCode()}`);
+    };
+
+    $("btn-copy-link-swap").addEventListener("click", copyMyLink);
+    $("btn-copy-link-my").addEventListener("click", copyMyLink);
+    $("btn-copy-code-swap").addEventListener("click", copyMyCode);
+    $("btn-copy-code-my").addEventListener("click", copyMyCode);
+    $("btn-export-png-swap").addEventListener("click", exportPanoramaPng);
+    $("btn-export-png-my").addEventListener("click", exportPanoramaPng);
+
+    $("btn-upload-my").addEventListener("click", () => {
+      elMyFileInput.value = "";
+      elMyFileInput.click();
+    });
+
+    elMyFileInput.addEventListener("change", () => {
+      if (elMyFileInput.files && elMyFileInput.files.length) {
+        handleMyImages(elMyFileInput.files);
+      }
+    });
+
+    // 拖拽上传
+    let dragCounter = 0;
+    elDropzone.addEventListener("dragenter", (e) => {
+      e.preventDefault();
+      dragCounter++;
+      elDropzone.classList.add("is-dragover");
+    });
+    elDropzone.addEventListener("dragover", (e) => {
+      e.preventDefault();
+    });
+    elDropzone.addEventListener("dragleave", () => {
+      dragCounter = Math.max(0, dragCounter - 1);
+      if (!dragCounter) elDropzone.classList.remove("is-dragover");
+    });
+    elDropzone.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dragCounter = 0;
+      elDropzone.classList.remove("is-dragover");
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+        handleMyImages(e.dataTransfer.files);
+      }
+    });
+
+    // 全局 Ctrl+V 贴图识别
+    document.addEventListener("paste", (e) => {
+      const items = e.clipboardData && e.clipboardData.items;
+      if (!items) return;
+      const images = [];
+      for (const item of items) {
+        if (item.type && item.type.startsWith("image/")) {
+          const f = item.getAsFile();
+          if (f) images.push(f);
+        }
+      }
+      if (images.length) {
+        e.preventDefault();
+        handleMyImages(images);
+      }
+    });
+
+    // 点击 2×5 卡格循环切换 缺→有→多
+    elMySetsGrid.addEventListener("click", (e) => {
+      const tile = e.target.closest("button.card-tile[data-card-idx]");
+      if (!tile) return;
+      const idx = Number(tile.dataset.cardIdx);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= myStates.length) return;
+      myStates[idx] = cycleCardState(myStates[idx]);
+      myCoveredSets = normalizeCoveredSets(myCoveredSets, myStates, book);
+      saveMyData();
+      renderAll(true);
+    });
+
+    elMyNameInput.addEventListener("input", () => {
+      myName = elMyNameInput.value.trim().slice(0, 20);
+      saveMyData();
+    });
+
+    elBtnOpenClear.addEventListener("click", () => {
+      elClearDialog.showModal();
+    });
+
+    $("btn-confirm-clear").addEventListener("click", () => {
+      myStates = createEmptyStates(book);
+      myCoveredSets = new Array(book.sets.length).fill(false);
+      undoSnapshot = null;
+      saveMyData();
+      elClearDialog.close();
+      recomputePlanAndSelectDefault();
+      renderAll(false);
+      showToast("已清空我的卡集");
+    });
+
+    window.addEventListener("hashchange", loadPartnerFromHash);
+
+    // ---------- 初始化 ----------
+    $("book-subtitle").textContent = `${book.title} · ${book.subtitle}`;
+    loadMyData();
+    loadPartnerFromHash();
+    renderAll(false);
+  </script>
+</body>
+</html>
