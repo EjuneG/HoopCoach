@@ -1747,6 +1747,7 @@ class FloatingHUD(HUDControllerBase):
                 gdk_win = self.win.get_window()
                 if gdk_win:
                     gdk_win.raise_()
+                self._raise_live_scan_badge_if_needed()
             finally:
                 if self._gdk_display:
                     self._gdk_display.error_trap_pop_ignored()
@@ -2408,6 +2409,13 @@ class FloatingHUD(HUDControllerBase):
         self._main_reveal_target_size = None
         self._cancel_pred_timeout()
         self._cancel_drag_anim_timer()
+        reposition_src = getattr(self, "_live_scan_reposition_src_id", None)
+        if reposition_src is not None:
+            self._live_scan_reposition_src_id = None
+            try:
+                self.GLib.source_remove(reposition_src)
+            except Exception:
+                pass
         tracker = getattr(self, "_focus_tracker", None)
         if tracker is not None:
             self._focus_tracker = None
@@ -2616,6 +2624,45 @@ class FloatingHUD(HUDControllerBase):
     def _is_live_scan_badge_visible(self) -> bool:
         pill = getattr(self, "_live_scan_pill", None)
         return bool(pill is not None and getattr(pill, "_visible", False))
+
+    def _get_live_scan_badge_box(self) -> Optional[tuple[int, int, int, int]]:
+        pill = getattr(self, "_live_scan_pill", None)
+        if pill is None or not getattr(pill, "_visible", False) or getattr(pill, "_closing", False):
+            return None
+        pos = getattr(pill, "_last_pos", None)
+        size = getattr(pill, "_last_size", None)
+        if not pos or not size or len(pos) < 2 or len(size) < 2:
+            return None
+        bx, by = int(pos[0]), int(pos[1])
+        bw, bh = int(size[0]), int(size[1])
+        if bx <= -4000 or by <= -4000 or bw <= 0 or bh <= 0:
+            return None
+        return (bx, by, bw, bh)
+
+    def _on_live_scan_overlay_bounds_changed(self) -> None:
+        if (
+            getattr(self, "_closing", False)
+            or getattr(self, "_in_sync_position_and_raise", False)
+            or getattr(self, "_active_view_mode", "") != "initactor"
+            or self._is_effectively_hidden()
+        ):
+            return
+        if getattr(self, "_live_scan_reposition_src_id", None) is not None:
+            return
+        glib = getattr(self, "GLib", None)
+        if glib is None or not hasattr(glib, "idle_add"):
+            return
+
+        def _do_reposition() -> bool:
+            self._live_scan_reposition_src_id = None
+            if not getattr(self, "_closing", False):
+                self.sync_position_and_raise()
+            return False
+
+        try:
+            self._live_scan_reposition_src_id = glib.idle_add(_do_reposition)
+        except Exception:
+            self._live_scan_reposition_src_id = None
 
     def _show_live_scan_badge(self, spec: dict, rect: tuple[int, int, int, int], scan_state: dict) -> None:
         pill = getattr(self, "_live_scan_pill", None)
@@ -3081,8 +3128,9 @@ class FloatingHUD(HUDControllerBase):
     def sync_position_and_raise(self, force=False, sync_badges: Optional[bool] = None):
         if getattr(self, "_closing", False):
             return False
+        self._in_sync_position_and_raise = True
         try:
-            self._sync_live_scan_overlay(force=force)
+            self._sync_live_scan_overlay(force=force, raise_badge=False)
             # 400ms 守护自愈：若底层 state 真实视图模式与当前 HUD 缓存模式/显隐失步（如跨行批次切换后），立即自动重刷对齐
             if (
                 not force
@@ -3107,13 +3155,17 @@ class FloatingHUD(HUDControllerBase):
                     self.refresh_scene_overlay(self._last_state)
                     return True
             if self._is_effectively_hidden():
+                hide_scan = bool(getattr(self, "_focus_hidden", False))
                 self._hide_overlay_offscreen(
                     clear_specs=False,
-                    hide_live_scan=bool(getattr(self, "_focus_hidden", False)),
+                    hide_live_scan=hide_scan,
                 )
+                if not hide_scan:
+                    self._raise_live_scan_badge_if_needed()
                 return True
             drag_ctrl = getattr(self, "_drag_ctrl", None)
             if self.drag_active or (drag_ctrl is not None and (drag_ctrl.is_arming() or drag_ctrl.is_unlocked())):
+                self._raise_live_scan_badge_if_needed()
                 return True
             now = time.time()
             prev_rect = self.last_game_rect
@@ -3188,7 +3240,11 @@ class FloatingHUD(HUDControllerBase):
                             min_x = gx + 8
                             max_x = max(min_x, gx + gw - hud_w - 8)
                             target_x = max(min_x, min(max_x, gx + (gw - hud_w) // 2))
-                            target_y = max(38, gy + 10)
+                            target_y = self._compute_initactor_default_y(
+                                content_rect,
+                                hud_h,
+                                base_y=max(38, gy + 10),
+                            )
                         else:
                             margin_r, margin_t = 14, 10
                             target_x = max(0, gx + gw - hud_w - margin_r)
@@ -3276,11 +3332,15 @@ class FloatingHUD(HUDControllerBase):
                                 if hasattr(pw_gdk, "is_viewable") and not pw_gdk.is_viewable():
                                     pill.win.show_all()
                                 pw_gdk.raise_()
+                # 统一在主窗与贴身角标之后再保活独立跟拍/更新胶囊 Z 序，杜绝与选人配装卡互抢置顶狂闪
+                self._raise_live_scan_badge_if_needed()
             finally:
                 if self._gdk_display:
                     self._gdk_display.error_trap_pop_ignored()
         except Exception as exc:
             storage_io.log_throttled_error("linux_hud.sync_position_and_raise", exc)
+        finally:
+            self._in_sync_position_and_raise = False
         return True
 
     def _load_scaled_pixbuf(self, path: str, size: int = 22):

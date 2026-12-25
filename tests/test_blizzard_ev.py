@@ -3138,6 +3138,55 @@ class TestBlizzardLampSmoothAndBuildingLv369Calibration(unittest.TestCase):
         self.assertAlmostEqual(r_c10_lo["ev"], r_c10_hi["ev"], places=2)
         self.assertLess(r_c10_lo["ev"], 4.0)
 
+    def test_weekend_non_store_archetype_multi_qty_stat_buy_once(self):
+        """2026-12-25 实机回归：雪原大师 R28 周日均衡流（547金、货架 31013 专属饮料++×2），
+        全流派周末背包均按库存拆件，买前一次报清 count=2（买×2），绝不再出现买 1 瓶后又冒出第 2 瓶。"""
+        import hud_badges as hb
+        strat = ev.load_strategy()
+        self.assertNotEqual(strat.get("archetype"), "store")
+        base_props = {101: 1250, 102: 1449, 103: 1335, 104: 1250, 105: 1250, 106: 1250}
+        st_before = _make_blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=28,
+            round=20,
+            round_type=2,
+            weekend_day=2,
+            ps=124,
+            ps_max=130,
+            gold=547,
+            props=base_props,
+            store_ppa={0: 5, 1: 5, 2: 20, 3: 20, 4: 20, 5: 20},
+            normal_store_buy_cnt=4,
+            store_items=[
+                {"id": 31013, "num": 2, "price": 130},
+            ],
+        )
+        adv_before = ev.evaluate_weekend_and_shop(st_before, strategy=strat)
+        buys_before = [b for b in (adv_before.get("recommended_shop_buys") or []) if int(b.get("id", 0)) == 31013]
+        self.assertEqual(len(buys_before), 1)
+        self.assertEqual(buys_before[0]["count"], 2, f"547金应一次报清2瓶31013: {adv_before.get('recommended_shop_buys')}")
+
+        specs_b, top_b = hb.build_badges_for_mode("store", st_before, last_wk_adv=adv_before, strategy=strat)
+        cl_b = [(sp["left"], sp["right"]) for sp in specs_b if sp.get("row_group") == "store_checklist"]
+        self.assertEqual(top_b, "商店｜待买 2 件")
+        self.assertIn(("买×2", "专属饮料++ · 130金"), cl_b)
+
+        # 买完第 1 瓶后（417金、库存剩 1、触发 31222 买5赠礼）应平滑递减为 0金速领 + 买 1 瓶
+        st_after1 = dict(
+            st_before,
+            gold=417,
+            normal_store_buy_cnt=5,
+            props={101: 1250, 102: 1467, 103: 1353, 104: 1250, 105: 1250, 106: 1250},
+            store_items=[
+                {"id": 31013, "num": 1, "price": 130},
+                {"id": 31222, "num": 1, "price": 0},
+            ],
+        )
+        adv_after1 = ev.evaluate_weekend_and_shop(st_after1, strategy=strat)
+        specs_a1, _ = hb.build_badges_for_mode("store", st_after1, last_wk_adv=adv_after1, strategy=strat)
+        cl_a1 = [(sp["left"], sp["right"]) for sp in specs_a1 if sp.get("row_group") == "store_checklist"]
+        self.assertEqual(cl_a1, [("0金·速领", "买5赠礼"), ("买", "专属饮料++ · 130金")])
+
 
 if __name__ == "__main__":
     unittest.main()

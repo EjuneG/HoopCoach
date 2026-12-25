@@ -836,7 +836,11 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
         self.assertIn("逛店(2件)", w_trough)
         self.assertIn("抽扭蛋", w_trough)
         w_body = w_trough.split("｜", 1)[1]
-        self.assertTrue(w_body.startswith(("🎰抽扭蛋", "抽扭蛋")), f"周末顶栏应把核心行动置顶防截断: {w_trough}")
+        self.assertTrue(
+            w_body.startswith("先逛店(2件) → "),
+            f"第2~6周周日顶栏应将购物建议置于建筑行为前: {w_trough}",
+        )
+        self.assertLess(w_body.index("逛店(2件)"), w_body.index("抽扭蛋"))
         self.assertLessEqual(len(w_body), 44)
 
         wk_many = dict(
@@ -858,8 +862,13 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
         )
         many_body = many_trough.split("｜", 1)[1]
         self.assertTrue(
-            many_body.startswith(("🎰抽扭蛋【🌈投射+100彩蛋(实+50)】(120金)", "抽扭蛋【投射+100彩蛋(实+50)】(120金)")),
-            f"多件店货时核心行动应完整置顶: {many_trough}",
+            many_body.startswith(
+                (
+                    "先逛店(4件) → 🎰抽扭蛋【🌈投射+100彩蛋(实+50)】(120金)",
+                    "先逛店(4件) → 抽扭蛋【投射+100彩蛋(实+50)】(120金)",
+                )
+            ),
+            f"周日多件店货时应先提示逛店再接完整核心行动: {many_trough}",
         )
         self.assertIn("逛店(4件)", many_body)
         self.assertNotIn("精力饮料+", many_body)
@@ -1869,12 +1878,144 @@ class TestShopChecklistAndZeroNoiseHUD(unittest.TestCase):
             catalog=lc.STORE_ITEM_CATALOG,
             strip_emoji=True,
         )
-        self.assertEqual(simp2, "①周六 💼重度打工(逛店1件) ➔ ②周日 🎰抽盲盒(先逛店)")
+        self.assertEqual(simp2, "①周六 💼重度打工(逛店1件) ➔ ②周日 先逛店 → 🎰抽盲盒")
 
         # 4) Linux 顶栏 Emoji 清理与安全截断
         cleaned_em = ldh.FloatingHUD._strip_slot_emoji("🛍️ 投射秘籍+ ➔ 💼打工")
         self.assertEqual(cleaned_em, " 投射秘籍+ → 打工")
         self.assertEqual(hud_badges.truncate_badge_label("抽扭蛋【彩蛋】(120金)", 12), "抽扭蛋【彩蛋】")
+
+    def test_sunday_shop_before_action_except_week1(self) -> None:
+        """除第1周跨周日不刷店外，周日与R48末周购买建议永远排在建筑行为前；周六与平日外出保持行动置顶。"""
+        import coach_catalogs
+        import live_coach as lc
+
+        # 1) 雪原第 5 周周日单件购物（复现截图场景）：先买体能秘籍 → 抽扭蛋...
+        st_w5_sun = lc.make_initial_state()
+        st_w5_sun["chapter_cfg_id"] = 6
+        st_w5_sun["round_type"] = 2
+        st_w5_sun["exp_round"] = 35
+        st_w5_sun["weekend_day"] = 2
+        st_w5_sun["gold"] = 260
+        st_w5_sun["store_items"] = [{"id": 31035, "num": 1, "price": 60}]
+        wk_w5_sun = {
+            "day_tag": "第5周·周日(2/2)",
+            "wk_day": 2,
+            "is_two_day_plan": False,
+            "best_ev": 195.0,
+            "best_act": (12, 17),
+            "best_compact": "🛒体能秘籍(60金) + 🎰抽扭蛋【体能+72(+18)·2】(100金)",
+            "recommended_shop_buys": [{"id": 31035, "count": 1, "cat": "stat", "reason": "周末投资(+20体能)"}],
+        }
+        _, tr_w5_sun = hud_badges.build_badges_for_mode(
+            "weekend_main",
+            st_w5_sun,
+            last_wk_adv=wk_w5_sun,
+            store_item_catalog=coach_catalogs.BLIZZARD_STORE_ITEM_CATALOG,
+        )
+        self.assertEqual(tr_w5_sun, "第5周·周日｜先买体能秘籍 → 🎰抽扭蛋【体能+72(+18)·2】(100金)")
+
+        # 2) 第 1 周周日例外（store_id=8 跨周日保留至下周二不刷店）：不强行前置，且下周一后置买法保持原样
+        st_w1_sun = lc.make_initial_state()
+        st_w1_sun["round_type"] = 2
+        st_w1_sun["exp_round"] = 7
+        st_w1_sun["weekend_day"] = 2
+        st_w1_sun["gold"] = 200
+        st_w1_sun["store_items"] = [{"id": 1091, "num": 1, "price": 60}]
+        wk_w1_sun = {
+            "day_tag": "第1周·周日(2/2)",
+            "wk_day": 2,
+            "is_two_day_plan": False,
+            "best_ev": 130.0,
+            "best_act": (6, 17),
+            "best_compact": "🛒体能秘籍(60金) + 🎰抽扭蛋【体能+72(+18)·2】(100金)",
+            "recommended_shop_buys": [{"id": 1091, "count": 1, "cat": "stat", "reason": "周末投资"}],
+        }
+        _, tr_w1_sun = hud_badges.build_badges_for_mode(
+            "weekend_main",
+            st_w1_sun,
+            last_wk_adv=wk_w1_sun,
+            store_item_catalog=lc.STORE_ITEM_CATALOG,
+        )
+        self.assertEqual(tr_w1_sun, "第1周·周日｜🎰抽扭蛋【体能+72(+18)·2】(100金) · 买体能秘籍")
+
+        wk_w1_post = dict(
+            wk_w1_sun,
+            best_act=(8, 20),
+            best_compact="💼重度打工(-25体+140金) + 下周一🛒全器材熟练度(100金)",
+            recommended_shop_buys=[],
+        )
+        _, tr_w1_post = hud_badges.build_badges_for_mode(
+            "weekend_main",
+            st_w1_sun,
+            last_wk_adv=wk_w1_post,
+            store_item_catalog=lc.STORE_ITEM_CATALOG,
+        )
+        self.assertEqual(tr_w1_post, "第1周·周日｜💼重度打工(-25体+140金) + 下周一全器材熟练度(100金)")
+
+        # 3) 第 5 周周六（非末周）：单步保持核心行动置顶；两天连招仅②周日段购物前置
+        st_w5_sat = lc.make_initial_state()
+        st_w5_sat["round_type"] = 2
+        st_w5_sat["exp_round"] = 34
+        st_w5_sat["weekend_day"] = 1
+        st_w5_sat["store_items"] = [{"id": 1091, "num": 1, "price": 60}]
+        wk_w5_sat = {"day_tag": "第5周·周六(1/2)", "wk_day": 1}
+        simp_sat = hud_badges.simplify_weekend_route_for_display(
+            "🛒体能秘籍(60金) + 🎰抽扭蛋【体能+72】(100金)",
+            rec_buys=[{"id": 1091, "count": 1, "cat": "stat"}],
+            catalog=lc.STORE_ITEM_CATALOG,
+            state=st_w5_sat,
+            wk=wk_w5_sat,
+            strip_emoji=True,
+        )
+        self.assertEqual(simp_sat, "🎰抽扭蛋【体能+72】(100金) · 买体能秘籍")
+
+        # 第 1 周两天连招：②周日段也遵循第 1 周例外
+        st_w1_sat = lc.make_initial_state()
+        st_w1_sat["round_type"] = 2
+        st_w1_sat["exp_round"] = 6
+        st_w1_sat["weekend_day"] = 1
+        simp_w1_two = hud_badges.simplify_weekend_route_for_display(
+            "①周六 🛒投射秘籍+(100金) + 💼重度打工 ➔ ②周日 🛒精力饮料+(50金) + 🎰抽盲盒",
+            rec_buys=[{"id": 1022, "count": 1, "cat": "stat"}],
+            catalog=lc.STORE_ITEM_CATALOG,
+            state=st_w1_sat,
+            wk={"day_tag": "第1周·周六(1/2)", "wk_day": 1},
+            strip_emoji=True,
+        )
+        self.assertEqual(simp_w1_two, "①周六 💼重度打工(逛店1件) ➔ ②周日 🎰抽盲盒(先逛店)")
+
+        # 4) 第 7 周末周 R48 单动（执行完直接毕业无法再买）：购物必须置前
+        st_r48 = lc.make_initial_state()
+        st_r48["round_type"] = 2
+        st_r48["exp_round"] = 48
+        st_r48["weekend_day"] = 1
+        st_r48["store_items"] = [{"id": 1091, "num": 1, "price": 60}]
+        simp_r48 = hud_badges.simplify_weekend_route_for_display(
+            "🛒体能秘籍(60金) + 🎰抽扭蛋【投射+100】(120金)",
+            rec_buys=[{"id": 1091, "count": 1, "cat": "stat"}],
+            catalog=lc.STORE_ITEM_CATALOG,
+            state=st_r48,
+            wk={"day_tag": "第7周(末周)·周六(仅1动·无周日)", "wk_day": 1},
+            strip_emoji=True,
+        )
+        self.assertEqual(simp_r48, "先买体能秘籍 → 🎰抽扭蛋【投射+100】(120金)")
+
+        # 5) 野上平日额外出行（不刷店）：保持核心行动置顶
+        st_wd_out = lc.make_initial_state()
+        st_wd_out["round_type"] = 1
+        st_wd_out["exp_round"] = 17
+        st_wd_out["weekend_day"] = 0
+        st_wd_out["store_items"] = [{"id": 1091, "num": 1, "price": 60}]
+        simp_wd_out = hud_badges.simplify_weekend_route_for_display(
+            "🛒体能秘籍(60金) + 🎰抽扭蛋【投射+100】(120金)",
+            rec_buys=[{"id": 1091, "count": 1, "cat": "stat"}],
+            catalog=lc.STORE_ITEM_CATALOG,
+            state=st_wd_out,
+            wk={"day_tag": "第3周·野上额外出行", "wk_day": 2, "is_weekday_outing": True},
+            strip_emoji=True,
+        )
+        self.assertEqual(simp_wd_out, "🎰抽扭蛋【投射+100】(120金) · 买体能秘籍")
 
     def test_linux_cairo_pregame_card_hierarchy_and_reveal_guard(self) -> None:
         """验证 Linux 原生 Cairo 选人配装卡片字号层级（主角名 > 蓝标、器材清晰）及主窗首帧防黑框守卫。"""

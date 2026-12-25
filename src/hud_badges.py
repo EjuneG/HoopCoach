@@ -2364,6 +2364,7 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
                 wk.get("recommended_shop_buys"),
                 catalog=ctx["catalog"],
                 state=state,
+                wk=wk,
                 strip_emoji=True,
             )
             trough_line = f"{ne_tr_prefix}{wk.get('day_tag', '周六')}｜{sat_bc}"
@@ -2798,17 +2799,77 @@ def _extract_weekend_single_action_tail(raw_bc: str) -> tuple[str, str]:
     return " + ".join(segs[:act_idx]).strip(), " + ".join(segs[act_idx:]).strip()
 
 
+def _infer_weekend_week_no(state: Optional[dict] = None, wk: Optional[dict] = None) -> Optional[int]:
+    """推断当前周末所属周次（1~7），优先读 state.exp_round，缺省回退 wk.day_tag。"""
+    if isinstance(state, dict):
+        exp_r = int(state.get("exp_round", 0) or 0)
+        if exp_r > 0:
+            return min(7, (exp_r - 1) // 7 + 1)
+    if isinstance(wk, dict):
+        day_tag = str(wk.get("day_tag") or "")
+        m_wk = re.search(r"第(\d+)周", day_tag)
+        if m_wk:
+            return int(m_wk.group(1))
+    return None
+
+
+def _is_shop_before_action_weekend(state: Optional[dict] = None, wk: Optional[dict] = None) -> bool:
+    """
+    判定当前周末单步行动执行后商店是否会立即刷新/关闭（导致无法再买）：
+    - 第 2~6 周周日（执行完周日建筑行动即切下周一刷新商店）：True（购买建议必须排在建筑行为前）；
+    - 第 7 周末周 R48 单动（无周日，执行完即进 R49 毕业）：True；
+    - 第 1 周周日（store_id=8 跨周日保留至下周二 R09 不刷新）：False（明确例外）；
+    - 常规周六 / 野上平日额外出行 / 经理特惠扭蛋：False。
+    """
+    if isinstance(wk, dict) and (wk.get("is_weekday_outing") or wk.get("is_special_event_gasha")):
+        return False
+    if isinstance(state, dict):
+        r_type = int(state.get("round_type", 0) or 0)
+        wk_d_st = int(state.get("weekend_day", 0) or 0)
+        if r_type == 1 and wk_d_st == 0:
+            return False
+
+    week_no = _infer_weekend_week_no(state=state, wk=wk)
+    day_tag = str(wk.get("day_tag") or "") if isinstance(wk, dict) else ""
+    exp_r = int(state.get("exp_round", 0) or 0) if isinstance(state, dict) else 0
+
+    # 第 7 周末周单动 (R48 无周日)：执行完直接结算毕业，同样必须先买后做建筑行动
+    if exp_r == 48 or ("末周" in day_tag) or ("无周日" in day_tag):
+        return True
+
+    is_sunday = False
+    if "周日" in day_tag:
+        is_sunday = True
+    elif "周六" in day_tag:
+        is_sunday = False
+    elif isinstance(state, dict) and int(state.get("weekend_day", 0) or 0) in (1, 2):
+        is_sunday = int(state.get("weekend_day", 0) or 0) == 2
+    elif isinstance(wk, dict) and int(wk.get("wk_day", 0) or 0) in (1, 2):
+        is_sunday = int(wk.get("wk_day", 0) or 0) == 2
+    elif exp_r > 0 and exp_r % 7 == 0:
+        is_sunday = True
+
+    if not is_sunday:
+        return False
+    # 第 1 周商店跨周日保留至下周二，周日执行完建筑行动后下周一仍可购买
+    if week_no == 1:
+        return False
+    return True
+
+
 def simplify_weekend_route_for_display(
     raw_bc: str,
     rec_buys: Optional[list] = None,
     *,
     catalog: Optional[dict] = None,
     state: Optional[dict] = None,
+    wk: Optional[dict] = None,
     strip_emoji: bool = False,
 ) -> str:
     """
     将周末行动路线与冗长购物明细解耦：
-    - 核心行动始终置顶，前置商店长串收束为 `逛店(N件)` 或单件干净原名；
+    - 第 2~6 周周日与 R48 末周单动：执行完建筑行动即刷店/毕业，购物建议永远置顶于建筑行动前（`先买xxx → 行动` / `先逛店(N件) → 行动`）；
+    - 第 1 周周日（跨周日不刷店）与常规周六：核心行动置顶，前置商店长串收束为 `逛店(N件)` 或单件干净原名；
     - 严禁把多件商品 + 价格 + 实得公式塞进路线展示文本，明细统一由右上角胶囊与店内底部贴纸承接。
     """
     if not raw_bc:
@@ -2821,6 +2882,8 @@ def simplify_weekend_route_for_display(
     eff_cat = _get_effective_store_catalog(cat_map, state)
     avail_buys = _filter_available_rec_buys(rec_buys or [], state)
     total_cnt = sum(max(1, int(b.get("count", 1) or 1)) for b in avail_buys)
+    shop_first = _is_shop_before_action_weekend(state=state, wk=wk)
+    is_week1 = _infer_weekend_week_no(state=state, wk=wk) == 1
 
     def _single_clean_name() -> str:
         if len(avail_buys) != 1 or total_cnt != 1:
@@ -2843,9 +2906,15 @@ def simplify_weekend_route_for_display(
         shop_head, act_tail = _extract_weekend_single_action_tail(bc)
         if shop_head and act_tail:
             if total_cnt >= 2 or len(avail_buys) >= 2:
-                return f"{act_tail} · 逛店({total_cnt}件)"
+                return f"先逛店({total_cnt}件) → {act_tail}" if shop_first else f"{act_tail} · 逛店({total_cnt}件)"
             if total_cnt == 1:
                 sn = _single_clean_name()
+                if shop_first:
+                    verb = "领" if str(avail_buys[0].get("cat") or "") == "free" else "买"
+                    cand = f"先{verb}{sn} → {act_tail}"
+                    if sn and len(sn) <= 10 and len(cand) <= 44:
+                        return cand
+                    return f"先逛店(1件) → {act_tail}"
                 if sn and len(sn) <= 10 and len(f"{act_tail} · 买{sn}") <= 44:
                     return f"{act_tail} · 买{sn}"
                 return f"{act_tail} · 逛店(1件)"
@@ -2853,15 +2922,20 @@ def simplify_weekend_route_for_display(
             clean_head = re.sub(r"[🛒🛍️🎁⚡]+", "", shop_head).strip()
             head_parts = [p.strip() for p in re.split(r"\s+\+\s+|\s*/\s*", clean_head) if p.strip()]
             if len(head_parts) >= 2:
-                return f"{act_tail} · 逛店({len(head_parts)}件)"
+                return f"先逛店({len(head_parts)}件) → {act_tail}" if shop_first else f"{act_tail} · 逛店({len(head_parts)}件)"
             short_h = re.sub(r"\([^)]*\)", "", head_parts[0]).strip() if head_parts else ""
             short_h = re.sub(r"^(?:先买|买|领)\s*", "", short_h).strip()
+            if shop_first:
+                cand_h = f"先买{short_h} → {act_tail}"
+                if short_h and len(short_h) <= 10 and len(cand_h) <= 44:
+                    return cand_h
+                return f"先逛店 → {act_tail}"
             if short_h and len(short_h) <= 10 and len(f"{act_tail} · 买{short_h}") <= 44:
                 return f"{act_tail} · 买{short_h}"
             return f"{act_tail} · 先逛店"
         return bc
 
-    # 两天连招：逐段解耦周六/周日前置商店长串
+    # 两天连招：逐段解耦周六/周日前置商店长串（除第 1 周外，②周日段购物永远排在建筑行为前）
     legs = [p.strip() for p in bc.split("➔") if p.strip()]
     new_legs: list[str] = []
     for idx_l, leg in enumerate(legs):
@@ -2871,7 +2945,9 @@ def simplify_weekend_route_for_display(
             body_leg = leg[len(pfx):].strip() if pfx else leg
             s_h, a_t = _extract_weekend_single_action_tail(body_leg)
             if s_h and a_t:
-                if idx_l == 0 and total_cnt > 0:
+                if pfx.startswith("②周日") and not is_week1:
+                    new_legs.append(f"{pfx}先逛店 → {a_t}")
+                elif idx_l == 0 and total_cnt > 0:
                     new_legs.append(f"{pfx}{a_t}(逛店{total_cnt}件)")
                 else:
                     new_legs.append(f"{pfx}{a_t}(先逛店)")
@@ -2893,6 +2969,7 @@ def _format_weekend_trough(
         rec_buys,
         catalog=catalog,
         state=state,
+        wk=wk,
         strip_emoji=True,
     )
     best_c = _truncate_badge_label(simplified, 56)

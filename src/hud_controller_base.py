@@ -445,6 +445,38 @@ class HUDControllerBase:
     def _raise_live_scan_badge_if_needed(self) -> None:
         return None
 
+    def _get_live_scan_badge_box(self) -> Optional[tuple[int, int, int, int]]:
+        """返回当前可见跟拍/更新胶囊的屏幕包围盒 (x, y, w, h)，隐藏或屏外时返回 None。"""
+        return None
+
+    def _on_live_scan_overlay_bounds_changed(self) -> None:
+        """跟拍/更新胶囊显隐或几何变化时的可选回调（供独立定时器触发选人卡即时避让）。"""
+        return None
+
+    def _compute_initactor_default_y(
+        self,
+        content_rect: tuple[int, int, int, int],
+        hud_h: int,
+        *,
+        base_y: int,
+        gap_px: int = 8,
+    ) -> int:
+        """计算选人配装卡默认纵坐标：若顶部跟拍/更新胶囊可见，自动下移至胶囊正下方留白排开，避免重叠。"""
+        if not self._is_live_scan_badge_visible():
+            return int(base_y)
+        box = self._get_live_scan_badge_box()
+        if not box or len(box) < 4:
+            return int(base_y)
+        bx, by, bw, bh = int(box[0]), int(box[1]), int(box[2]), int(box[3])
+        if bx <= -4000 or by <= -4000 or bw <= 0 or bh <= 0:
+            return int(base_y)
+        _gx, gy, _gw, gh = content_rect
+        shifted_y = by + bh + max(0, int(gap_px))
+        if shifted_y <= int(base_y):
+            return int(base_y)
+        max_y = gy + gh - max(1, int(hud_h)) - 4
+        return max(int(base_y), min(int(max_y), shifted_y))
+
     def _on_note_selection_before_render(self, adv: dict, scan_badge: str, scan_status_line: str) -> bool:
         """返回 False 时中止后续笔记渲染（例如用户关闭了开局选人推荐开关）。"""
         return True
@@ -894,12 +926,27 @@ class HUDControllerBase:
         rect: Optional[tuple[int, int, int, int]] = None,
         *,
         force: bool = False,
+        raise_badge: bool = True,
     ) -> bool:
         """在游戏窗口顶部居中实时同步跨入口跟拍胶囊或远端新版/公告轻条（完全鼠标穿透）。"""
         if getattr(self, "_closing", False):
             self._hide_live_scan_badge()
             self._live_scan_sig = None
             return False
+
+        prev_bounds = (
+            self._is_live_scan_badge_visible(),
+            self._get_live_scan_badge_box(),
+        )
+
+        def _finish() -> bool:
+            cur_bounds = (
+                self._is_live_scan_badge_visible(),
+                self._get_live_scan_badge_box(),
+            )
+            if cur_bounds != prev_bounds:
+                self._on_live_scan_overlay_bounds_changed()
+            return True
 
         try:
             scan_state = hud_badges.read_active_live_scan_hud_state()
@@ -921,7 +968,7 @@ class HUDControllerBase:
             allowed_pre, eff_rect_pre = self._live_scan_overlay_allowed(game_hwnd, rect, force)
             if not allowed_pre or not eff_rect_pre:
                 self._hide_live_scan_badge()
-                return True
+                return _finish()
             remote_spec, remote_state = self._resolve_active_remote_banner_spec()
             if remote_spec is not None:
                 active_spec = remote_spec
@@ -937,19 +984,20 @@ class HUDControllerBase:
                 if force or sig != self._live_scan_sig or not self._is_live_scan_badge_visible():
                     self._show_live_scan_badge(active_spec, eff_rect_pre, active_payload or {})
                     self._live_scan_sig = sig
-                self._raise_live_scan_badge_if_needed()
-                return True
+                if raise_badge:
+                    self._raise_live_scan_badge_if_needed()
+                return _finish()
 
         if active_spec is None:
             if self._live_scan_sig is not None or self._is_live_scan_badge_visible():
                 self._hide_live_scan_badge()
                 self._live_scan_sig = None
-            return True
+            return _finish()
 
         allowed, eff_rect = self._live_scan_overlay_allowed(game_hwnd, rect, force)
         if not allowed or not eff_rect:
             self._hide_live_scan_badge()
-            return True
+            return _finish()
 
         sig = (
             eff_rect,
@@ -961,8 +1009,9 @@ class HUDControllerBase:
         if force or sig != self._live_scan_sig or not self._is_live_scan_badge_visible():
             self._show_live_scan_badge(active_spec, eff_rect, active_payload or {})
             self._live_scan_sig = sig
-        self._raise_live_scan_badge_if_needed()
-        return True
+        if raise_badge:
+            self._raise_live_scan_badge_if_needed()
+        return _finish()
 
     # ── 共享五大场景 Pango 富文本渲染器 ──
 
@@ -1127,6 +1176,7 @@ class HUDControllerBase:
                 wk.get("recommended_shop_buys"),
                 catalog=self._resolve_cb(self._store_item_catalog, "store_item_catalog"),
                 state=state,
+                wk=wk,
                 strip_emoji=False,
             )
         best_c = html.escape(raw_best_c)
@@ -1141,6 +1191,7 @@ class HUDControllerBase:
                 None,
                 catalog=self._resolve_cb(self._store_item_catalog, "store_item_catalog"),
                 state=state,
+                wk=wk,
                 strip_emoji=False,
             )
 

@@ -2149,6 +2149,7 @@ class Win32LayeredBadgeWindow:
             return
         self._visible = False
         self._last_sig = None
+        self._last_box = None
         if IS_WINDOWS and self.hwnd:
             try:
                 _user32.ShowWindow(self.hwnd, _SW_HIDE)

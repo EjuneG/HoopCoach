@@ -602,6 +602,239 @@ class TestWinHudInteractions(unittest.TestCase):
         self.assertTrue(hud.collapsed)
         self.assertEqual(len(apply_calls), 3)
 
+    def test_windows_initactor_live_scan_dodge_and_topmost_order(self):
+        """回归：Windows 选人配装 HUD 与跟拍胶囊同开时自动下移排开且跟拍胶囊始终最后置顶，杜绝压盖/瞬闪。"""
+        import hud_badges as hb
+        import win_floating_hud as wfh
+
+        anchors = hb.load_ui_anchor_coords(coords_file="__nonexistent_coords__.json")
+        hud = _make_stub_windows_hud(wfh, active_view_mode="initactor", reqw=560, reqh=180, anchors=anchors)
+        z_order: list[str] = []
+
+        class _DummyScanBadge:
+            def __init__(self):
+                self._visible = False
+                self._closing = False
+                self._last_box = None
+                self.hwnd = 777
+
+            def ensure_topmost(self):
+                z_order.append("live_scan")
+
+        hud._live_scan_badge = _DummyScanBadge()
+        hud._set_windows_visible = lambda show_h, _show_b: z_order.append("main_header") if show_h else None
+
+        # 1) 跟拍胶囊可见（中心 y=60, 底边 y=82）→ 选人卡自动下移至 82 + 8 = 90，且 Z 序 main_header -> live_scan
+        hud._live_scan_badge._visible = True
+        hud._live_scan_badge._last_box = (640, 38, 640, 44)
+        with patch.object(wfh, "IS_WINDOWS", True), \
+             patch.object(wfh, "win32_find_game_hwnd", return_value=12345), \
+             patch.object(wfh, "win32_query_game_rect", return_value=(0, 0, 1920, 1080)):
+            hud.sync_position_and_raise(force=True)
+        self.assertEqual(hud.root._x, (1920 - 560) // 2)
+        self.assertEqual(hud.root._y, 90)
+        self.assertEqual(z_order, ["main_header", "live_scan"])
+
+        # 2) 用户有手动拖拽槽位时保持用户位置不被自动避让改写
+        hud.hud_config = {"hud_positions": {"initactor": {"rx": 0.1, "ry": 0.02}}}
+        z_order.clear()
+        with patch.object(wfh, "IS_WINDOWS", True), \
+             patch.object(wfh, "win32_find_game_hwnd", return_value=12345), \
+             patch.object(wfh, "win32_query_game_rect", return_value=(0, 0, 1920, 1080)):
+            hud.sync_position_and_raise(force=True)
+        self.assertLess(hud.root._y, 40)
+        self.assertEqual(z_order, ["main_header", "live_scan"])
+
+        # 3) 清除手动位置并关闭跟拍胶囊 → 选人卡平滑回到默认 y=12，且不再置顶已隐藏胶囊
+        hud.hud_config = {"hud_positions": {}}
+        hud._live_scan_badge._visible = False
+        hud._live_scan_badge._last_box = None
+        z_order.clear()
+        with patch.object(wfh, "IS_WINDOWS", True), \
+             patch.object(wfh, "win32_find_game_hwnd", return_value=12345), \
+             patch.object(wfh, "win32_query_game_rect", return_value=(0, 0, 1920, 1080)):
+            hud.sync_position_and_raise(force=True)
+        self.assertEqual(hud.root._y, 12)
+        self.assertEqual(z_order, ["main_header"])
+
+        # 4) 局外过场/笔记背包 _scene_hidden=True 但用户开启 HUD 且跟拍激活 → 跟拍胶囊仍需保活置顶
+        hud._scene_hidden = True
+        hud._live_scan_badge._visible = True
+        hud._live_scan_badge._last_box = (640, 38, 640, 44)
+        z_order.clear()
+        with patch.object(wfh, "IS_WINDOWS", True), \
+             patch.object(wfh, "win32_find_game_hwnd", return_value=12345), \
+             patch.object(wfh, "win32_query_game_rect", return_value=(0, 0, 1920, 1080)):
+            hud.sync_position_and_raise(force=False)
+        self.assertEqual(z_order, ["live_scan"])
+
+    def test_linux_initactor_live_scan_dodge_z_order_and_idle_reposition(self):
+        """回归：Linux 选人配装 HUD 与跟拍胶囊同开时不互抢 Z 序狂闪，自动下移排开且独立 160ms 刷出时即时避让。"""
+        import hud_badges as hb
+        import linux_diegetic_hud as ldh
+
+        z_order: list[str] = []
+        idle_callbacks: list[object] = []
+
+        class _DummyGdkWin:
+            def __init__(self, tag: str):
+                self._tag = tag
+                self.moved_to: list[tuple[int, int, int, int]] = []
+
+            def move_resize(self, x: int, y: int, w: int, h: int) -> None:
+                self.moved_to.append((x, y, w, h))
+
+            def is_viewable(self) -> bool:
+                return True
+
+            def raise_(self) -> None:
+                z_order.append(self._tag)
+
+        class _DummyGtkWin:
+            def __init__(self, tag: str, w: int = 560, h: int = 180):
+                self._gdk = _DummyGdkWin(tag)
+                self._pos = (680, 38)
+                self._size = (w, h)
+                self._visible = True
+
+            def get_window(self):
+                return self._gdk
+
+            def get_position(self):
+                return self._pos
+
+            def get_size(self):
+                return self._size
+
+            def get_visible(self):
+                return self._visible
+
+            def show(self):
+                self._visible = True
+
+            def show_all(self):
+                self._visible = True
+
+            def move(self, x: int, y: int):
+                self._pos = (x, y)
+
+            def resize(self, w: int, h: int):
+                self._size = (w, h)
+
+            def get_allocation(self):
+                return types.SimpleNamespace(width=self._size[0], height=self._size[1])
+
+            def get_preferred_size(self):
+                req = types.SimpleNamespace(width=self._size[0], height=self._size[1])
+                return (req, req)
+
+            def queue_draw(self):
+                pass
+
+        class _DummyGtkWidget:
+            @staticmethod
+            def set_opacity(_win, _op):
+                pass
+
+        hud = object.__new__(ldh.FloatingHUD)
+        hud._init_controller_base(hud_config={"diegetic_mode": True})
+        hud._closing = False
+        hud._scene_hidden = False
+        hud._focus_hidden = False
+        hud._scene_suppressed_by_config = False
+        hud._in_scene_refresh = False
+        hud._pending_hide_src_id = None
+        hud._last_state = None
+        hud.drag_active = False
+        hud._drag_ctrl = None
+        hud.diegetic_mode = True
+        hud._active_view_mode = "initactor"
+        hud._last_pregame_card = None
+        hud.equip_icons_data = []
+        hud.full_markup = "选人配装"
+        hud.custom_offset = None
+        hud.manual_pos = None
+        hud.trough_custom_offset = None
+        hud.anchors = {}
+        hud._active_badge_specs = []
+        hud.badge_pool = []
+        hud._gdk_display = None
+        hud._main_visible_opacity = 1.0
+        hud._main_pending_reveal = False
+        hud._last_rect_query_ts = 1e18
+        hud.last_game_rect = (0, 0, 1920, 1080)
+        hud._query_game_rect = lambda: (0, 0, 1920, 1080)
+        hud._on_size_allocate = lambda *_a, **_kw: None
+        hud._cancel_main_reveal_timer = lambda: None
+        hud.win = _DummyGtkWin("main", w=560, h=180)
+        hud.Gtk = types.SimpleNamespace(Widget=_DummyGtkWidget)
+        hud.GLib = types.SimpleNamespace(
+            idle_add=lambda cb: (idle_callbacks.append(cb), len(idle_callbacks))[1],
+            timeout_add=lambda _ms, _cb: 1,
+            source_remove=lambda _sid: None,
+        )
+
+        scan_pill = types.SimpleNamespace(
+            win=_DummyGtkWin("live_scan", w=640, h=44),
+            _visible=False,
+            _closing=False,
+            _pending_reveal=False,
+            _last_pos=(-8192, -8192),
+            _last_size=(640, 44),
+        )
+
+        def _show_at(**_kw):
+            scan_pill._visible = True
+            scan_pill._last_pos = (640, 38)
+            scan_pill._last_size = (640, 44)
+            z_order.append("live_scan_show")
+
+        def _hide_pill():
+            scan_pill._visible = False
+            scan_pill._last_pos = (-8192, -8192)
+
+        scan_pill.show_at = _show_at
+        scan_pill.hide_pill = _hide_pill
+        hud._live_scan_pill = scan_pill
+
+        fake_scan = {
+            "kind": "note",
+            "active": True,
+            "phase_state": "scanning",
+            "rainbow_count": 8,
+            "red_count": 0,
+            "min_rank": 6,
+            "active_view": "formation_train_note_select_view",
+        }
+
+        # 1) 独立 160ms _sync_live_scan_overlay 首次拉起跟拍胶囊 → 触发 1 次合并 idle_add 重排选人卡
+        with patch.object(hb, "read_active_live_scan_hud_state", return_value=fake_scan):
+            hud._sync_live_scan_overlay()
+        self.assertTrue(scan_pill._visible)
+        self.assertEqual(len(idle_callbacks), 1)
+
+        # 2) 执行 sync_position_and_raise（主循环稳态 400ms 拍）：选人卡自动下移至 38+44+8=90，且严格先 main 后 live_scan，零乒乓
+        z_order.clear()
+        with patch.object(hb, "read_active_live_scan_hud_state", return_value=fake_scan):
+            idle_callbacks.pop(0)()
+        self.assertEqual(hud.win.get_position(), ((1920 - 560) // 2, 90))
+        self.assertEqual(z_order, ["main", "live_scan"])
+        self.assertEqual(len(idle_callbacks), 0)
+
+        # 3) 再次运行稳态 400ms sync_position_and_raise：不会先 raise live_scan 再被 main 压盖
+        z_order.clear()
+        with patch.object(hb, "read_active_live_scan_hud_state", return_value=fake_scan):
+            hud.sync_position_and_raise(force=False)
+        self.assertEqual(z_order, ["main", "live_scan"])
+
+        # 4) 跟拍结束胶囊隐藏 → 选人卡自动回到默认 y=38
+        z_order.clear()
+        with patch.object(hb, "read_active_live_scan_hud_state", return_value=None):
+            hud.sync_position_and_raise(force=False)
+        self.assertFalse(scan_pill._visible)
+        self.assertEqual(hud.win.get_position(), ((1920 - 560) // 2, 38))
+        self.assertEqual(z_order, ["main"])
+
 
 if __name__ == "__main__":
     unittest.main()

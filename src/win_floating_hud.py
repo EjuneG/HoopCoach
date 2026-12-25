@@ -616,7 +616,20 @@ class WindowsFloatingHUD(HUDControllerBase):
         return True, rect
 
     def _is_live_scan_badge_visible(self) -> bool:
-        return bool(getattr(self._live_scan_badge, "_visible", False))
+        badge = getattr(self, "_live_scan_badge", None)
+        return bool(badge is not None and getattr(badge, "_visible", False))
+
+    def _get_live_scan_badge_box(self) -> Optional[tuple[int, int, int, int]]:
+        badge = getattr(self, "_live_scan_badge", None)
+        if badge is None or not getattr(badge, "_visible", False) or getattr(badge, "_closing", False):
+            return None
+        box = getattr(badge, "_last_box", None)
+        if not box or len(box) < 4:
+            return None
+        bx, by, bw, bh = int(box[0]), int(box[1]), int(box[2]), int(box[3])
+        if bx <= -4000 or by <= -4000 or bw <= 0 or bh <= 0:
+            return None
+        return (bx, by, bw, bh)
 
     def _show_live_scan_badge(
         self,
@@ -629,6 +642,11 @@ class WindowsFloatingHUD(HUDControllerBase):
 
     def _hide_live_scan_badge(self) -> None:
         self._live_scan_badge.hide()
+
+    def _raise_live_scan_badge_if_needed(self) -> None:
+        badge = getattr(self, "_live_scan_badge", None)
+        if badge is not None and getattr(badge, "_visible", False) and not getattr(badge, "_closing", False):
+            badge.ensure_topmost()
 
     def _on_note_selection_before_render(self, adv: dict, scan_badge: str, scan_status_line: str) -> bool:
         self._last_note_scan_badge = str(scan_badge or "")
@@ -1669,7 +1687,8 @@ class WindowsFloatingHUD(HUDControllerBase):
         rect = win32_query_game_rect() if game_hwnd else None
 
         # 独立同步游戏内顶部「跟拍 HUD 胶囊」（即使当前在笔记页/器材库等 _scene_hidden 画面也能实时提示！）
-        self._sync_live_scan_overlay(game_hwnd, rect, force=force)
+        # Z 序保活延后到本拍主窗/角标池置顶之后，避免 win32_ensure_topmost(header) 反向压盖跟拍胶囊
+        self._sync_live_scan_overlay(game_hwnd, rect, force=force, raise_badge=False)
 
         # 守护自愈（对齐 Linux 端）：若底层 state 真实视图模式与当前 HUD 缓存模式/显隐失步（如进训练切场景跨批次落盘后），立即自动重刷拉回
         if (
@@ -1698,6 +1717,8 @@ class WindowsFloatingHUD(HUDControllerBase):
         # 1. 用户关闭或过场隐身 → 全隐藏（含角标池）
         if not self.user_enabled or self._scene_hidden:
             self._set_windows_visible(False, False)
+            if self.user_enabled:
+                self._raise_live_scan_badge_if_needed()
             return True
 
         # 2. 仅游戏在前台时显示
@@ -1769,7 +1790,11 @@ class WindowsFloatingHUD(HUDControllerBase):
                     min_x = gx + 8
                     max_x = max(min_x, gx + gw - hud_w - 8)
                     target_x = max(min_x, min(max_x, gx + (gw - hud_w) // 2))
-                    target_y = max(0, gy + 12)
+                    target_y = self._compute_initactor_default_y(
+                        content_rect,
+                        hud_h,
+                        base_y=max(0, gy + 12),
+                    )
                 else:
                     margin_r, margin_t = (14, 12)
                     target_x = max(0, gx + gw - hud_w - margin_r)
@@ -1812,6 +1837,7 @@ class WindowsFloatingHUD(HUDControllerBase):
             self.badge_pool.hide_all()
             if not self.collapsed and (force or moved):
                 self._sync_body_geometry(target_x, target_y)
+        self._raise_live_scan_badge_if_needed()
         return True
 
     def _update_header(self, header_markup: str):

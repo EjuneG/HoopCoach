@@ -9170,6 +9170,7 @@ def eval_shop_facility_buy_advice(
     state: dict,
     strategy: Optional[dict] = None,
     scored_cmds: Optional[list] = None,
+    cur_lv_override: Optional[int] = None,
 ) -> dict:
     """
     [待测 · EV 推荐行为改动 · 下一大版本暂不推公开仓]
@@ -9192,7 +9193,7 @@ def eval_shop_facility_buy_advice(
         }
 
     strat_eff = strategy if strategy is not None else _get_default_strategy()
-    f_info = calc_shop_facility_book_p5_ev(iid, state, strat_eff)
+    f_info = calc_shop_facility_book_p5_ev(iid, state, strat_eff, cur_lv_override=cur_lv_override)
     f_ev = float(f_info.get("ev", 0.0) or 0.0)
     eff_lv = int(f_info.get("eff_lv", 0) or 0)
     exp_r = infer_exp_round(state)
@@ -10887,21 +10888,22 @@ def _build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dic
                 "desc": "🌟白神2★超强力商品",
             })
             if next_week_trains > 0:
-                inv_candidates.append({
-                    "id": iid,
-                    "cat": "special",
-                    "name": sp_name,
-                    "num": 1,
-                    "price": price,
-                    "unit_ev": sp_ev,
-                    "w_gain": 0,
-                    "tag": sp_tag,
-                })
+                for _ in range(max(1, min(int(num), 3))):
+                    inv_candidates.append({
+                        "id": iid,
+                        "cat": "special",
+                        "name": sp_name,
+                        "num": 1,
+                        "price": price,
+                        "unit_ev": sp_ev,
+                        "w_gain": 0,
+                        "tag": sp_tag,
+                    })
             else:
                 stat_shop_items.append({
                     "id": iid,
                     "name": sp_name,
-                    "num": min(int(num), 1),
+                    "num": max(1, int(num)),
                     "price": price,
                     "stat": 0,
                     "gain": 95,
@@ -11084,9 +11086,9 @@ def _build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dic
                     })
                     # 仅在允许常规周末直购纯属性的窗口（W6 清仓 / 商店流 / W4~W5 高额印钞机 / 雪原高PPA）纳入商店投资候选，
                     # 统一由 plan_shop_investments 按真实非线性边际金价裁决（W1~W5 常规局保留现金给 #82/彩蛋/药水/Buff）；
-                    # 商店流支持同种高优属性书按 min(num, 3) 拆件进入 0/1 背包，支持一次买空同种多件。
+                    # 全流派同款属性货均按 min(num, 3) 拆件进入 0/1 背包，一次报清应买件数（×2/×3），避免买 1 件后又冒出第 2 件。
                     if (next_week_trains > 0 or is_bliz_shop) and unit_ev >= 4.0 and allow_weekend_stat_buy:
-                        split_cnt = min(int(num), 3) if arch_key_shop == "store" else 1
+                        split_cnt = min(int(num), 3)
                         for _ in range(max(1, split_cnt)):
                             inv_candidates.append({
                                 "id": iid,
@@ -11256,7 +11258,7 @@ def _build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dic
             _pareto_inv_frontier = []
             return
 
-        max_inv_cands = 12 if arch_key_shop == "store" else 10
+        max_inv_cands = 14 if arch_key_shop == "store" else 12
         if len(inv_candidates) > max_inv_cands:
             prio_c = [x for x in inv_candidates if x["cat"] in ("special", "bond")]
             other_c = [x for x in inv_candidates if x["cat"] not in ("special", "bond")]
@@ -11270,7 +11272,7 @@ def _build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dic
         spec_idx = [i for i, x in enumerate(cands) if x["cat"] == "special"]
         stat_idx = [i for i, x in enumerate(cands) if x["cat"] == "stat"]
 
-        # 1) bond 子表（含 w_gain，按 cost 保留最大 ev；同 ev 保留更大 w_gain）
+        # 1) bond 子表（含 w_gain，按 cost 保留最大 ev；同 ev 保留更大 w_gain；支持同款多件递推）
         base_tram = dict(state.get("supactor_trammel") or state.get("supactor_card_trammel") or {})
         bond_tbl: dict[int, tuple[float, int, list[tuple[int, str]]]] = {0: (0.0, 0, [])}
 
@@ -11284,22 +11286,38 @@ def _build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dic
             _enum_bond(pos + 1, cur_tram, acc_ev, cost, w_g, picked)
             ci = bond_idx[pos]
             it = cands[ci]
-            if not (cur_tram and all(int(v) >= 100 for v in cur_tram.values())):
-                b_ck = (it["id"], it["price"], tuple(sorted(cur_tram.items())) if cur_tram else ())
+            max_qty_b = max(1, min(int(it.get("num", 1) or 1), 3))
+            gain_v = (_get_store_item_meta(it["id"], state) or {}).get("trammel_gain", 5)
+            tram_run = cur_tram
+            ev_run = acc_ev
+            cost_run = cost
+            wg_run = w_g
+            added_b = 0
+            for _ in range(max_qty_b):
+                if tram_run and all(int(v) >= 100 for v in tram_run.values()):
+                    break
+                b_ck = (it["id"], it["price"], tuple(sorted(tram_run.items())) if tram_run else ())
                 b_res = _bond_eval_cache.get(b_ck)
                 if b_res is None:
-                    b_res = calc_shop_bond_item_ev(it["id"], it["price"], state, trammel_override=cur_tram, strategy=strategy)
+                    b_res = calc_shop_bond_item_ev(it["id"], it["price"], state, trammel_override=tram_run, strategy=strategy)
                     _bond_eval_cache[b_ck] = b_res
-                gain_v = (_get_store_item_meta(it["id"], state) or {}).get("trammel_gain", 5)
-                nxt_tram = {k: min(100, v + gain_v) for k, v in cur_tram.items()} if cur_tram else {}
+                b_ev_one = float(b_res["ev"])
+                if b_ev_one <= 0.0 and int(b_res.get("eff_total", 0) or 0) <= 0:
+                    break
+                tram_run = {k: min(100, v + gain_v) for k, v in tram_run.items()} if tram_run else {}
+                ev_run += b_ev_one
+                cost_run += it["price"]
+                wg_run += int(b_res["w_gain"])
                 picked.append((ci, str(b_res["tag"])))
-                _enum_bond(pos + 1, nxt_tram, acc_ev + float(b_res["ev"]), cost + it["price"], w_g + int(b_res["w_gain"]), picked)
+                added_b += 1
+                _enum_bond(pos + 1, tram_run, ev_run, cost_run, wg_run, picked)
+            for _ in range(added_b):
                 picked.pop()
 
         if bond_idx:
             _enum_bond(0, base_tram, 0.0, 0, 0, [])
 
-        # 2) facility 子表（与原 _dfs_inv 100% 同口径：从 base_fac_lvs 起点递推 cur_lv_override）
+        # 2) facility 子表（与原 _dfs_inv 100% 同口径：从 base_fac_lvs 起点递推 cur_lv_override；支持同款多本递推）
         base_fac_lvs = dict(_resolve_effective_focus_levels(state))
         fac_tbl: dict[int, tuple[float, list[tuple[int, str]]]] = {0: (0.0, [])}
 
@@ -11314,20 +11332,33 @@ def _build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dic
             ci = fac_idx[pos]
             it = cands[ci]
             t_idx_f = int(it.get("train_idx", 1))
-            cur_lv_f = int(cur_lvs.get(t_idx_f, 1))
-            if cur_lv_f < 5:
+            max_qty_f = max(1, min(int(it.get("num", 1) or 1), 3))
+            lvs_run = cur_lvs
+            ev_run = acc_ev
+            cost_run = cost
+            added_f = 0
+            for _ in range(max_qty_f):
+                cur_lv_f = int(lvs_run.get(t_idx_f, 1))
+                if cur_lv_f >= 5:
+                    break
                 f_ck = (it["id"], cur_lv_f)
                 f_res = _fac_eval_cache.get(f_ck)
                 if f_res is None:
                     f_res = calc_shop_facility_item_ev(it["id"], it["price"], state, strategy, cur_lv_override=cur_lv_f)
                     _fac_eval_cache[f_ck] = f_res
                 f_ev_v = float(f_res.get("ev", 0.0))
-                if f_ev_v > 0.0:
-                    nxt_lvs = dict(cur_lvs)
-                    nxt_lvs[t_idx_f] = min(5, cur_lv_f + int(it.get("lv_gain", 1)))
-                    picked.append((ci, str(f_res.get("tag", it["tag"]))))
-                    _enum_fac(pos + 1, nxt_lvs, acc_ev + f_ev_v, cost + it["price"], picked)
-                    picked.pop()
+                if f_ev_v <= 0.0:
+                    break
+                nxt_lvs = dict(lvs_run)
+                nxt_lvs[t_idx_f] = min(5, cur_lv_f + int(it.get("lv_gain", 1)))
+                lvs_run = nxt_lvs
+                ev_run += f_ev_v
+                cost_run += it["price"]
+                picked.append((ci, str(f_res.get("tag", it["tag"]))))
+                added_f += 1
+                _enum_fac(pos + 1, lvs_run, ev_run, cost_run, picked)
+            for _ in range(added_f):
+                picked.pop()
 
         if fac_idx:
             _enum_fac(0, base_fac_lvs, 0.0, 0, [])
@@ -11544,17 +11575,20 @@ def _build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dic
             best_res = {"str": "", "cost": 0, "ev": 0.0, "net_ev": 0.0, "w_gain": 0, "items": []}
         else:
             b_spent, b_ev, b_net, b_w, b_picked = best_entry
-            str_parts: list[str] = []
             merged_items: list[dict] = []
+            merged_str_meta: list[dict] = []
             by_key: dict[tuple[int, str], dict] = {}
+            by_str_key: dict[tuple[int, str], dict] = {}
             cands_ref = _pareto_inv_cands
             for p_idx, p_tag in b_picked:
                 pit = cands_ref[p_idx]
-                str_parts.append(f"{pit['name']}({pit['price']}金·{p_tag})")
                 mk = (int(pit["id"]), str(pit["cat"]))
                 ex = by_key.get(mk)
                 if ex is not None:
                     ex["count"] = int(ex["count"]) + 1
+                    sm = by_str_key[mk]
+                    sm["count"] += 1
+                    sm["total_price"] += int(pit["price"])
                 else:
                     cp = {
                         "id": pit["id"],
@@ -11564,6 +11598,18 @@ def _build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dic
                     }
                     by_key[mk] = cp
                     merged_items.append(cp)
+                    sm = {
+                        "name": pit["name"],
+                        "count": 1,
+                        "total_price": int(pit["price"]),
+                        "tag": p_tag,
+                    }
+                    by_str_key[mk] = sm
+                    merged_str_meta.append(sm)
+            str_parts = [
+                f"{sm['name']}{'×' + str(sm['count']) if sm['count'] > 1 else ''}({sm['total_price']}金·{sm['tag']})"
+                for sm in merged_str_meta
+            ]
             best_res = {
                 "str": "+".join(str_parts),
                 "cost": b_spent,
@@ -18751,7 +18797,7 @@ def extract_weekday_shop_items(
                     buff_entry["net_ev"] = float(zf_picked_meta["net_ev"])
                 out.append(buff_entry)
 
-    # 4. 全器材熟练度道具
+    # 4. 全器材熟练度道具（支持同款多件递推连买，避免买 1 件后又冒出第 2 件）
     bond_cands = []
     for it in store_items:
         meta_bb = _get_store_item_meta(it["id"], state)
@@ -18762,19 +18808,40 @@ def extract_weekday_shop_items(
     if bond_cands:
         bond_cands.sort(key=lambda x: -x[0])
         _, best_it, meta_bb = bond_cands[0]
-        spent_planned += int(best_it["price"])
+        p_bb = int(best_it["price"])
+        stock_bb = max(1, min(int(best_it.get("num", 1) or 1), 3))
+        buy_cnt_bb = 1
+        sim_gold_bb = max(0, int(gold) - spent_planned - p_bb)
+        if stock_bb > 1 and p_bb > 0 and sim_gold_bb >= p_bb:
+            gain_bb = int(meta_bb.get("trammel_gain", 5) or 5)
+            base_tram_bb = dict(state.get("supactor_trammel") or state.get("supactor_card_trammel") or {})
+            sim_tram_bb = {k: min(100, int(v) + gain_bb) for k, v in base_tram_bb.items()} if base_tram_bb else {}
+            while buy_cnt_bb < stock_bb and sim_gold_bb >= p_bb:
+                if sim_tram_bb and all(int(v) >= 100 for v in sim_tram_bb.values()):
+                    break
+                st_sim_bb = dict(state, gold=sim_gold_bb)
+                adv_next_bb = eval_shop_bond_buy_advice(
+                    best_it["id"], p_bb, st_sim_bb, trammel_override=sim_tram_bb or None, strategy=strategy
+                )
+                if not adv_next_bb["recommend"]:
+                    break
+                buy_cnt_bb += 1
+                sim_gold_bb = max(0, sim_gold_bb - p_bb)
+                if sim_tram_bb:
+                    sim_tram_bb = {k: min(100, int(v) + gain_bb) for k, v in sim_tram_bb.items()}
+        spent_planned += p_bb * buy_cnt_bb
         out.append({
             "id": int(best_it["id"]),
             "kind": "bond",
             "name": clean_store_item_display_name(str(meta_bb.get("name") or f"道具#{best_it['id']}")),
-            "count": 1,
-            "price": int(best_it["price"]),
+            "count": buy_cnt_bb,
+            "price": p_bb,
             "note": "",
             "is_gamble": False,
             "breaks_reserve": False,
         })
 
-    # 5. 训练设施升级书
+    # 5. 训练设施升级书（支持同款多本递推连买，避免买 1 本后又冒出第 2 本）
     fac_cands_b = []
     for it in store_items:
         meta_f = _get_store_item_meta(it["id"], state)
@@ -18785,13 +18852,32 @@ def extract_weekday_shop_items(
     if fac_cands_b:
         fac_cands_b.sort(key=lambda x: -x[0])
         _, best_fit, meta_f = fac_cands_b[0]
-        spent_planned += int(best_fit["price"])
+        p_ff = int(best_fit["price"])
+        stock_ff = max(1, min(int(best_fit.get("num", 1) or 1), 3))
+        buy_cnt_ff = 1
+        sim_gold_ff = max(0, int(gold) - spent_planned - p_ff)
+        if stock_ff > 1 and p_ff > 0 and sim_gold_ff >= p_ff:
+            t_idx_ff = int(meta_f.get("train_idx", 1) or 1)
+            lv_gain_ff = int(meta_f.get("lv_gain") or (2 if (int(best_fit["id"]) % 100 == 20) else 1))
+            eff_lvs_ff = _resolve_effective_focus_levels(state)
+            sim_lv_ff = min(5, int(eff_lvs_ff.get(t_idx_ff, 1)) + lv_gain_ff)
+            while buy_cnt_ff < stock_ff and sim_gold_ff >= p_ff and sim_lv_ff < 5:
+                st_sim_ff = dict(state, gold=sim_gold_ff)
+                adv_next_ff = eval_shop_facility_buy_advice(
+                    best_fit["id"], p_ff, st_sim_ff, strategy=strategy, scored_cmds=scored_cmds, cur_lv_override=sim_lv_ff
+                )
+                if not adv_next_ff["recommend"]:
+                    break
+                buy_cnt_ff += 1
+                sim_gold_ff = max(0, sim_gold_ff - p_ff)
+                sim_lv_ff = min(5, sim_lv_ff + lv_gain_ff)
+        spent_planned += p_ff * buy_cnt_ff
         out.append({
             "id": int(best_fit["id"]),
             "kind": "facility",
             "name": clean_store_item_display_name(str(meta_f.get("name") or f"道具#{best_fit['id']}")),
-            "count": 1,
-            "price": int(best_fit["price"]),
+            "count": buy_cnt_ff,
+            "price": p_ff,
             "note": "",
             "is_gamble": False,
             "breaks_reserve": False,
