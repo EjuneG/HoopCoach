@@ -764,6 +764,82 @@ class TestResilientHttpsOpen(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_urgency_scoped_to_version_prevents_sticky_high(self) -> None:
+        """高优重要更新应绑定单版版本号，跨版本构建或发版时自动复位为 normal。"""
+        # 1) build_update_bundle 解析规则：仅当 update_urgency_version 精确匹配或旧配置同版本时才为 high
+        self.assertEqual(
+            build_update_bundle._resolve_manifest_urgency(
+                {"version": "v0.28.0", "update_urgency": "high", "update_urgency_version": "v0.28.0"},
+                "v0.28.0",
+            ),
+            "high",
+        )
+        self.assertEqual(
+            build_update_bundle._resolve_manifest_urgency(
+                {"version": "v0.29.0", "update_urgency": "high", "update_urgency_version": "v0.28.0"},
+                "v0.29.0",
+            ),
+            "normal",
+        )
+        self.assertEqual(
+            build_update_bundle._resolve_manifest_urgency(
+                {"version": "v0.28.0", "update_urgency": "high"},
+                "v0.29.0",
+            ),
+            "normal",
+        )
+        self.assertEqual(
+            build_update_bundle._resolve_manifest_urgency(
+                {"version": "v0.30.0", "update_urgency": "normal"},
+                "v0.30.0",
+            ),
+            "normal",
+        )
+
+        # 2) release_public._sync_local_app_meta（仅私有主仓存在时验证）
+        release_script = os.path.join(ROOT_DIR, "scripts", "release_public.py")
+        if os.path.isfile(release_script):
+            import release_public
+
+            with tempfile.TemporaryDirectory() as td:
+                os.makedirs(os.path.join(td, "config"), exist_ok=True)
+                orig_root = release_public.ROOT_DIR
+                try:
+                    release_public.ROOT_DIR = td
+                    meta_file = os.path.join(td, "config", "app_meta.json")
+                    # 显式开启 v0.40.0 高优重要更新
+                    release_public._sync_local_app_meta("v0.40.0", "EjuneG/HoopCoach", "rt1", "跨赛季首版", urgency="high")
+                    with open(meta_file, "r", encoding="utf-8") as f:
+                        m1 = json.load(f)
+                    self.assertEqual(m1.get("update_urgency"), "high")
+                    self.assertEqual(m1.get("update_urgency_version"), "v0.40.0")
+
+                    # 同版本二次同步（例如预检后补 --push）不传 urgency 时保留同版锁定的 high
+                    release_public._sync_local_app_meta("v0.40.0", "EjuneG/HoopCoach", "rt1", "跨赛季首版", urgency="")
+                    with open(meta_file, "r", encoding="utf-8") as f:
+                        m2 = json.load(f)
+                    self.assertEqual(m2.get("update_urgency"), "high")
+                    self.assertEqual(m2.get("update_urgency_version"), "v0.40.0")
+
+                    # 跨到下一版 v0.40.1 且未传 --urgency high -> 自动归位 normal 并清理绑定版本号
+                    release_public._sync_local_app_meta("v0.40.1", "EjuneG/HoopCoach", "rt1", "常规优化", urgency="")
+                    with open(meta_file, "r", encoding="utf-8") as f:
+                        m3 = json.load(f)
+                    self.assertEqual(m3.get("update_urgency"), "normal")
+                    self.assertNotIn("update_urgency_version", m3)
+
+                    # 手工遗留无版本号绑定的旧 high -> 同步新版本时自动归位 normal
+                    m3["update_urgency"] = "high"
+                    with open(meta_file, "w", encoding="utf-8") as f:
+                        json.dump(m3, f)
+                    release_public._sync_local_app_meta("v0.40.2", "EjuneG/HoopCoach", "rt1", "日常修复", urgency="")
+                    with open(meta_file, "r", encoding="utf-8") as f:
+                        m4 = json.load(f)
+                    self.assertEqual(m4.get("update_urgency"), "normal")
+                    self.assertNotIn("update_urgency_version", m4)
+                finally:
+                    release_public.ROOT_DIR = orig_root
+
     def test_silent_recheck_reuses_verified_missing_assets_without_rescan(self) -> None:
         """静默复查同一新版与同一 assets_hash 时应复用缺图清单，跳过重复拉取 assets_manifest 与重算本地 PNG 哈希。"""
         with tempfile.TemporaryDirectory() as td:

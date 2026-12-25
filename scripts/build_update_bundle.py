@@ -197,6 +197,27 @@ def _find_prev_version_tag(repo_root: str, cur_version: str) -> str:
     return ""
 
 
+def _resolve_manifest_urgency(disk: dict, target_version: str) -> str:
+    """解析发版紧急度，防止上一版的 high 粘滞到后续常规版本。
+
+    规则：
+    - 仅当 update_urgency 为 high/urgent/critical 时考虑开启 high；
+    - 若配置了 update_urgency_version，必须与本次发布的 target_version 精确一致才生效；
+    - 未配置 update_urgency_version 时（兼容旧配置/单测），要求 app_meta.json 自身 version 与 target_version 一致。
+    """
+    urg_v = str(disk.get("update_urgency") or "").strip().lower()
+    if urg_v not in ("high", "urgent", "critical"):
+        return "normal"
+    ver_target = str(target_version or "").strip()
+    urg_ver = str(disk.get("update_urgency_version") or "").strip()
+    if urg_ver:
+        return "high" if (ver_target and urg_ver == ver_target) else "normal"
+    disk_ver = str(disk.get("version") or "").strip()
+    if disk_ver and ver_target and disk_ver != ver_target:
+        return "normal"
+    return "high"
+
+
 def build_all(
     repo_root: str,
     dist_dir: str,
@@ -236,9 +257,7 @@ def build_all(
                     app_meta["runtime_version"] = disk["runtime_version"].strip() or "rt1"
                 if not repo and isinstance(disk.get("github_repo"), str):
                     app_meta["github_repo"] = disk["github_repo"].strip()
-                urg_v = str(disk.get("update_urgency") or "").strip().lower()
-                if urg_v in ("high", "urgent", "critical"):
-                    manifest_urgency = "high"
+                manifest_urgency = _resolve_manifest_urgency(disk, version)
                 if isinstance(disk.get("update_hud_hint"), str) and disk["update_hud_hint"].strip():
                     manifest_hud_hint = disk["update_hud_hint"].strip()
                 if isinstance(disk.get("remote_notice"), (str, dict)) and disk.get("remote_notice"):
