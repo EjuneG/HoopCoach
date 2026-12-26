@@ -1,0 +1,40 @@
+name: Weekly Issue Digest
+
+on:
+  schedule:
+    # 每周五北京时间 20:00（UTC 12:00）推送一次未闭单分级清理简报
+    - cron: "0 12 * * 5"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "干跑模式（仅打印简报 JSON，不推送 Discord）"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  issues: read
+
+concurrency:
+  group: issue-digest
+  cancel-in-progress: false
+
+jobs:
+  digest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Checkout triage script only
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/scripts/issue_triage.py
+          sparse-checkout-cone-mode: false
+
+      - name: Build and send weekly Discord digest
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DISCORD_ISSUES_WEBHOOK: ${{ secrets.DISCORD_ISSUES_WEBHOOK }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+        run: python3 .github/scripts/issue_triage.py digest

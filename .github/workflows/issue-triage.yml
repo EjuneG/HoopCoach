@@ -1,0 +1,60 @@
+name: AI Issue Triage
+
+on:
+  issues:
+    types: [opened, edited]
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: "手动指定要重跑分诊的 Issue 编号"
+        required: true
+        type: string
+      force:
+        description: "即使已有 priority:* 标签也强制重判"
+        required: false
+        default: true
+        type: boolean
+      dry_run:
+        description: "干跑模式（仅打印结果，不贴标签也不推送 Discord）"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: issue-triage-${{ github.event.issue.number || inputs.issue_number || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Checkout triage script only
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/scripts/issue_triage.py
+          sparse-checkout-cone-mode: false
+
+      - name: Run AI triage and tiered Discord notification
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_DECISION_MODEL: ${{ vars.GEMINI_TRIAGE_MODEL || 'gemini-decision-2' }}
+          DISCORD_ISSUES_WEBHOOK: ${{ secrets.DISCORD_ISSUES_WEBHOOK }}
+          DISCORD_P0_MENTION: ${{ vars.DISCORD_P0_MENTION || '@here' }}
+          NOTIFY_P1_IMMEDIATE: ${{ vars.NOTIFY_P1_IMMEDIATE || 'true' }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+        run: |
+          ARGS=("triage")
+          if [ -n "${{ inputs.issue_number }}" ]; then
+            ARGS+=("--issue" "${{ inputs.issue_number }}")
+          fi
+          if [ "${{ inputs.force }}" = "true" ]; then
+            ARGS+=("--force")
+          fi
+          python3 .github/scripts/issue_triage.py "${ARGS[@]}"
