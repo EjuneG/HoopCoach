@@ -516,7 +516,8 @@ class TestBlizzardWeekendShopGashaMinigame(unittest.TestCase):
         tip_30052 = ev.format_weekday_shop_tip(st_ch7_no_shira, best_ev=80.0, strategy=_base_strategy()) or ""
         self.assertNotIn("白神", tip_30052)
         st_ch5 = {"chapter_cfg_id": 5, "main_char_id": 1004, "teammate_char_ids": [1004, 1011]}
-        self.assertEqual(ev.is_shirakami_special_store_item(30052, 0, st_ch5), (True, True))
+        self.assertEqual(ev.is_shirakami_special_store_item(30035, 0, st_ch5), (True, True))
+        self.assertEqual(ev.is_shirakami_special_store_item(30052, 0, st_ch5), (True, False))
         self.assertEqual(ev.is_shirakami_special_store_item(30053, 30, st_ch5), (True, False))
 
     def test_gashapon_30xxx_and_minigame_ppa_never_multiply_mates(self):
@@ -2035,7 +2036,7 @@ class TestBlizzardSnowLanternEconomyAndBlindGasha(unittest.TestCase):
         wk_sun_free = ev.evaluate_weekend_and_shop(st_sun_free, gacha_strat)
         self.assertIn("刷店前领0金", wk_sun_free.get("hud_free_tip", ""))
 
-        # 雪原商店流平日吃 PPA 属性货延后周末（白神 2★ 30 金特供不受延迟）
+        # 雪原商店流平日餐车 <9 级时，吃 PPA 属性货与白神 2★ 特供（同吃商店加成且占岚山补货槽）一并延后至刷店前/满级餐车再买
         st_defer = _make_blizzard_state(
             chapter_cfg_id=6, exp_round=18, round=12, round_type=1, gold=500, ps=120,
             main_char_id=1045, teammate_char_ids=[1001, 1002, 1003, 1004],
@@ -2046,7 +2047,9 @@ class TestBlizzardSnowLanternEconomyAndBlindGasha(unittest.TestCase):
         )
         self.assertIsNone(ev.eval_weekday_store_stat_buy_advice(st_defer, st_defer["store_items"], strategy=store_strat))
         st_defer_shira = dict(st_defer, store_items=[{"id": 30021, "num": 1, "price": 30}])
-        adv_shira_wd = ev.eval_weekday_store_stat_buy_advice(st_defer_shira, st_defer_shira["store_items"], strategy=store_strat)
+        self.assertIsNone(ev.eval_weekday_store_stat_buy_advice(st_defer_shira, st_defer_shira["store_items"], strategy=store_strat))
+        st_diner9_shira = dict(st_defer_shira, building_levels_by_mat={21: 3, 22: 9, 23: 3})
+        adv_shira_wd = ev.eval_weekday_store_stat_buy_advice(st_diner9_shira, st_diner9_shira["store_items"], strategy=store_strat)
         self.assertIsNotNone(adv_shira_wd)
         self.assertEqual(adv_shira_wd["best"]["cat"], "special")
 
@@ -3799,7 +3802,8 @@ class TestBlizzardStoreFlowThreeCalibrations(unittest.TestCase):
         self.assertEqual(ev.resolve_shirakami_store_item_name(30035, 0), "白神的笔记")
         self.assertEqual(ev.resolve_shirakami_store_item_name(30043, 0), "白神特制饮料")
         self.assertEqual(ev.resolve_shirakami_store_item_name(30049, 0), "白神特制饮料")
-        self.assertEqual(ev.resolve_shirakami_store_item_name(30088, 0), "白神强力商品")
+        self.assertEqual(ev.resolve_shirakami_store_item_name(30057, 0), "白神超强力商品")
+        self.assertEqual(ev.resolve_shirakami_store_item_name(30088, 0), "白神超强力商品")
         self.assertEqual(ev.resolve_shirakami_store_item_name(30021, 30), "白神超强力商品")
 
         # 3) 30021 白神的馈赠吃「物超所值！」eff66：雪原每周初（含 W1 平日/W1 周末/常规平日、即便餐车 Lv9）延后至刷店前最后窗口与其他道具同买；
@@ -4845,6 +4849,104 @@ class TestBlizzardStoreW6R48AndWorkTips(unittest.TestCase):
         buys_r14_ids = [b["id"] for b in (adv_r14.get("recommended_shop_buys") or [])]
         self.assertIn(30049, buys_r14_ids, f"W2 R14 应优先推荐 30049: {adv_r14.get('recommended_shop_buys')}")
         self.assertNotIn(31000, buys_r14_ids, f"W2 R14 带羽田时应先喝 30049 再决定是否买 31000: {adv_r14.get('recommended_shop_buys')}")
+
+    def test_issue41_shirakami_2star_discounted_to_zero_not_free_and_restockable(self):
+        """Issue #41 回归：2★名雪把2★白神商品(30057, 原价30)减到0元时，严禁误判为0★免费并刷屏必领，且正确计入岚山补货。"""
+        store_strat = ev.load_strategy("store_flow")
+        st_wd = self._make_top_store_ch6_state(
+            exp_round=36,
+            round=14,
+            round_type=1,
+            ps=98,
+            gold=960,
+            main_char_id=1041,
+            teammate_char_ids=[1045, 1011, 1019, 1038],
+            building_levels_by_mat={21: 7, 22: 7, 23: 7},
+            store_items=[
+                {"id": 30035, "price": 0, "num": 0},
+                {"id": 30057, "price": 0, "num": 1},
+                {"id": 31040, "price": 70, "num": 1},
+                {"id": 31000, "price": 0, "num": 2},
+            ],
+        )
+        # 1) 精准分层：30035 为 0★ 真免费(不占补货槽)，30057 即使折至 0 元仍属 2★ 超强力商品(原价30·占岚山补货槽)
+        self.assertEqual(ev.is_shirakami_special_store_item(30035, 0, st_wd), (True, True))
+        self.assertEqual(ev.is_shirakami_special_store_item(30057, 0, st_wd), (True, False))
+        self.assertFalse(ev.is_blizzard_item_restockable({"id": 30035, "price": 0}, st_wd))
+        self.assertTrue(ev.is_blizzard_item_restockable({"id": 30057, "price": 0}, st_wd))
+        self.assertTrue(ev.is_store_item_arashiyama_restockable({"id": 30057, "price": 0}, st_wd))
+        self.assertFalse(ev.is_recommended_free_store_item({"id": 30057, "price": 0, "num": 1}, st_wd))
+        self.assertEqual(ev.resolve_shirakami_store_item_name(30057, 0, st_wd), "白神超强力商品")
+
+        # 2) 雪原常规平日(餐车 Lv7<9)不再狂喊「白神0金强力商品必领」
+        tip_wd = ev.format_weekday_shop_tip(st_wd, 80.0, strategy=store_strat, scored_cmds=[])
+        self.assertNotIn("白神", tip_wd)
+        self.assertEqual(ev.extract_weekday_shop_items(st_wd, [], strategy=store_strat), [])
+
+        # 3) 周日刷店前统筹时作为 cat="special" 正常入选，且不与 0★ 免费品混淆
+        st_sun = dict(st_wd, round_type=2, weekend_day=2, exp_round=42)
+        wk_sun = ev.evaluate_weekend_and_shop(st_sun, store_strat)
+        buys_sun = {b["id"]: b for b in (wk_sun.get("recommended_shop_buys") or [])}
+        self.assertIn(30057, buys_sun)
+        self.assertEqual(buys_sun[30057]["cat"], "special")
+
+        # 4) 终局清仓支持 0 金 2★ 白神不丢失
+        st_fin = dict(st_wd, round_type=3, exp_round=49, gold=200)
+        clr = ev.plan_final_match_shop_clearance(st_fin, store_strat)
+        clr_ids = [x["id"] for x in (clr.get("items") or [])]
+        self.assertIn(30057, clr_ids)
+
+    def test_issue42_gold_lottery_modeled_across_weekday_weekend_and_clearance(self):
+        """Issue #42 回归：大乐透(31047/1121, 随机20~200零用钱, 均110金)在平日/周末/终局缺钱清仓均前置入列，终局溢出与存钱任务受护栏约束。"""
+        store_strat = ev.load_strategy("store_flow")
+        # 1) R45 实拍现场：214 金，大乐透 30 金必作为首项前置买入，且不挤掉后续三明治/秘籍+/专属饮料
+        st_r45 = self._make_top_store_ch6_state(
+            exp_round=45,
+            round=30,
+            round_type=1,
+            ps=101,
+            gold=214,
+            main_char_id=1045,
+            teammate_char_ids=[1011, 1019, 1041, 1038],
+            building_levels_by_mat={21: 7, 22: 8, 23: 8},
+            store_items=[
+                {"id": 31036, "price": 70, "num": 2},
+                {"id": 31204, "price": 100, "num": 1},
+                {"id": 31040, "price": 70, "num": 2},
+                {"id": 31011, "price": 30, "num": 2},
+                {"id": 31015, "price": 0, "num": 2},
+                {"id": 31076, "price": 30, "num": 2},
+                {"id": 31047, "price": 30, "num": 1},
+            ],
+        )
+        wd_items = ev.extract_weekday_shop_items(st_r45, [], strategy=store_strat)
+        self.assertTrue(wd_items)
+        self.assertEqual(wd_items[0]["id"], 31047)
+        self.assertEqual(wd_items[0]["kind"], "gold_arb")
+        self.assertIn(31204, [x["id"] for x in wd_items])
+        tip_r45 = ev.format_weekday_shop_tip(st_r45, 80.0, strategy=store_strat, scored_cmds=[])
+        self.assertIn("大乐透", tip_r45)
+        badge_r45 = ev.extract_weekday_shop_badge(st_r45, [], strategy=store_strat)
+        self.assertIn("大乐透", badge_r45)
+
+        # 2) 终局清仓：缺钱买不空货架(cash_gap > 0)时前置买大乐透；现金已足够买空货架时不买大乐透防占岚山补货槽
+        st_clr_tight = dict(st_r45, round_type=3, exp_round=49, gold=200)
+        clr_tight = ev.plan_final_match_shop_clearance(st_clr_tight, store_strat)
+        self.assertEqual(clr_tight["items"][0]["id"], 31047)
+        self.assertEqual(clr_tight["items"][0]["kind"], "gold_arb")
+
+        st_clr_rich = dict(st_r45, round_type=3, exp_round=49, gold=900)
+        clr_rich = ev.plan_final_match_shop_clearance(st_clr_rich, store_strat)
+        self.assertNotIn(31047, [x["id"] for x in clr_rich["items"]])
+
+        # 3) 龙宫寺 650 金存钱任务期临门一脚(如 655 金，原价 60 最坏亏 40 跌破 650)护栏不盲赌
+        st_task = dict(
+            st_r45,
+            exp_round=25,
+            gold=655,
+            active_gold_task={"status": 1, "target_gold": 650, "deadline_round": 31},
+        )
+        self.assertIsNone(ev.eval_store_gold_lottery_buy({"id": 31047, "price": 60, "num": 1}, st_task, strategy=store_strat))
 
 
 if __name__ == "__main__":

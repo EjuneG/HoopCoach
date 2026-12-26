@@ -192,8 +192,8 @@ def get_store_potion_effective_ps(meta: Optional[dict], state: Optional[dict] = 
     return eff_ps, eff_ps
 
 
-def resolve_blizzard_item_orig_price(item: Optional[dict]) -> Optional[int]:
-    """解析雪原商店商品的原价：优先读协议下发的 orig_price，缺失时回落查 BLIZZARD_STORE_ITEM_CATALOG。"""
+def resolve_blizzard_item_orig_price(item: Optional[dict], state: Optional[dict] = None) -> Optional[int]:
+    """解析雪原商店商品的原价：优先读协议下发的 orig_price，缺失时回落查目录与白神 2★ 30 金原价。"""
     if not isinstance(item, dict):
         return None
     raw_orig = item.get("orig_price")
@@ -208,17 +208,22 @@ def resolve_blizzard_item_orig_price(item: Optional[dict]) -> Optional[int]:
     meta = BLIZZARD_STORE_ITEM_CATALOG.get(iid)
     if meta is not None and meta.get("orig_price") is not None:
         return int(meta["orig_price"])
+    if isinstance(state, dict) and 30001 <= iid <= 30099:
+        price = int(item.get("price", 0) or 0)
+        is_shira_sp, is_shira_free = is_shirakami_special_store_item(iid, price, state)
+        if is_shira_sp:
+            return 0 if is_shira_free else 30
     return None
 
 
 def is_blizzard_item_restockable(item: Optional[dict], state: Optional[dict] = None) -> bool:
     """
     岚山吟子补货资格严格按原价 orig_price > 0 判定：
-    - 兼容 2★ 白神原价 30 金被 2★ 名雪减至 0 金仍合法触发补货；
-    - 31056/31057/31222 原价 0 严格返回 False；
+    - 兼容 2★ 白神原价 30 金被 2★ 名雪减至 0 金（如 30057 协议未下发 orig_price）仍合法触发补货；
+    - 31056/31057/31222 与白神 0★ 免费 28 ID 原价 0 严格返回 False；
     - 未知 31xxx 未带 orig_price 时保守返回 False。
     """
-    orig_p = resolve_blizzard_item_orig_price(item)
+    orig_p = resolve_blizzard_item_orig_price(item, state=state)
     return orig_p is not None and orig_p > 0
 
 
@@ -2316,7 +2321,9 @@ def order_items_for_arashiyama_restock(
 
     gold_now = int(state.get("gold", 0) or 0) if avail_gold is None else int(avail_gold)
     # 1. 分离原价 0 的真免费品（不耗补货槽，永远最先领并把送金币纳入后续预算）
+    #    以及正期望大乐透（gold_arb：先开奖生钱扩大后续买大件/吃连补的预算）
     pure_free: list[dict] = []
+    gold_arb_front: list[dict] = []
     rest_items: list[dict] = []
     free_gold_gain = 0
     pure_free_qty = 0
@@ -2337,11 +2344,13 @@ def order_items_for_arashiyama_restock(
             pure_free_qty += cnt
             meta_f = _get_store_item_meta(iid, state) or {}
             free_gold_gain += int(meta_f.get("gold_gain", 0) or 0) * cnt
+        elif kind == "gold_arb":
+            gold_arb_front.append(dict(it))
         else:
             rest_items.append(dict(it))
 
     if len(rest_items) <= 1:
-        return pure_free + rest_items
+        return pure_free + gold_arb_front + rest_items
 
     has_hinata = get_hinata_rebate_cap(state) > 0
     base_buy_cnt = max(0, int(state.get("normal_store_buy_cnt", 0) or 0))
@@ -2432,7 +2441,7 @@ def order_items_for_arashiyama_restock(
         scored_rest.append((idx_r, it, is_high_slot, metrics, u_ev, price))
 
     if not any(x[2] for x in scored_rest):
-        return pure_free + rest_items
+        return pure_free + gold_arb_front + rest_items
 
     # 期望排在前面的大件按「正在叠层 → 单槽净变现 → 单件 EV → 单价」降序；非大件保持原相对顺序
     # 注意：被名雪折成 0 金但原价 > 0 的低 EV 便宜货 (per_slot_net_ev < 高大件) 自动落入低优先级，在大件吃完补货槽后再领！
@@ -2505,7 +2514,7 @@ def order_items_for_arashiyama_restock(
         it_chosen, _ = remaining.pop(picked_pos)
         ordered_rest.append(it_chosen)
 
-    return pure_free + ordered_rest
+    return pure_free + gold_arb_front + ordered_rest
 
 
 # 可被 1011 羽田（道具升级，全品质 55%~65% 升 1 阶）或 1023 清水（商品升级，蓝/紫 40%~50% 升 1 阶）
@@ -6003,47 +6012,6 @@ def is_note_egg_cfg_id(cid: int, state: Optional[dict] = None) -> bool:
     return base_id == 82
 
 
-def is_shirakami_special_store_item(
-    iid: int,
-    price: int,
-    state: Optional[dict] = None,
-) -> tuple[bool, bool]:
-    """
-    判定商店货架条目是否为 1045 白神时久 专属特殊商品，返回 `(is_shirakami_special, is_free)`：
-    - 核心天赋 0★（characters.json 实锤 weight_tbl 30001..30049 及扩展至 30099）：0 金免费强力商品 -> (True, True)
-    - 2★ 心结「超·强力商品」：30 金（兼容 ≤35 金）超强力商品 -> (True, False)
-    - 当阵容明确含 1045 白神时，同步放宽未收录的 30000..39999（price==0 或 price<=40）防新档位漏报。
-    """
-    iid_i = int(iid or 0)
-    p_i = int(price or 0)
-    # 雪原剧本商店常规商品切为 31xxx，但阵容含 1045 白神时仍照常刷新 30001..30099 专属特供（不含白神则保守静默）
-    if isinstance(state, dict) and is_blizzard_chapter(state):
-        main_id_b = int(state.get("main_char_id") or 0)
-        tm_ids_b = state.get("teammate_char_ids") or []
-        has_1045_b = (main_id_b == 1045) or any(int(c or 0) == 1045 for c in tm_ids_b)
-        if has_1045_b and 30001 <= iid_i <= 30099:
-            if p_i == 0:
-                return True, True
-            if 0 < p_i <= 35:
-                return True, False
-        return False, False
-    if 30001 <= iid_i <= 30099:
-        if p_i == 0:
-            return True, True
-        if 0 < p_i <= 35:
-            return True, False
-    if isinstance(state, dict) and iid_i not in STORE_ITEM_CATALOG and 30000 <= iid_i <= 39999:
-        main_id = int(state.get("main_char_id") or 0)
-        tm_ids = state.get("teammate_char_ids") or []
-        has_1045 = (main_id == 1045) or any(int(c or 0) == 1045 for c in tm_ids)
-        if has_1045:
-            if p_i == 0:
-                return True, True
-            if 0 < p_i <= 40:
-                return True, False
-    return False, False
-
-
 SHIRAKAMI_TRAINING_MANUAL_IDS = range(30001, 30008)  # 白神 0★ Lv1..Lv7 双推荐属性组（实机截图实锤：白神的训练手册，Lv7 +28，吃商店 PPA）
 SHIRAKAMI_GOLD_GIFT_IDS = range(30015, 30022)        # 白神 0★ Lv1..Lv7 零用钱组（实机日志 3/3 实锤：白神的馈赠，Lv7 基数 +84 金，吃物超所值 eff66 与降旗效果激增）
 SHIRAKAMI_NOTE_IDS = range(30029, 30036)             # 白神 0★ Lv1..Lv7 随机属性组（实机截图实锤：白神的笔记，Lv7 随机+55，吃商店 PPA）
@@ -6056,6 +6024,62 @@ SHIRAKAMI_SPECIAL_DRINK_PS: dict[int, int] = {       # 白神 0★ Lv1..Lv7 纯�
     30048: 67,
     30049: 70,
 }
+# characters.json 104501 全 7 级 weight_tbl 并集精确 28 个 0★ 免费商品 ID（原价 0 金、不占岚山补货槽）；
+# 区间内其余 ID（如实机 30057）为 2★ 心结「超·强力商品」（原价 30 金、占岚山补货槽，即使被 2★ 名雪减至 0 金也不属于 0★ 免费品）
+SHIRAKAMI_FREE_ITEM_IDS: frozenset[int] = frozenset(
+    list(SHIRAKAMI_TRAINING_MANUAL_IDS)
+    + list(SHIRAKAMI_GOLD_GIFT_IDS)
+    + list(SHIRAKAMI_NOTE_IDS)
+    + list(SHIRAKAMI_SPECIAL_DRINK_PS.keys())
+)
+
+
+def is_shirakami_special_store_item(
+    iid: int,
+    price: int,
+    state: Optional[dict] = None,
+    orig_price: Optional[int] = None,
+) -> tuple[bool, bool]:
+    """
+    判定商店货架条目是否为 1045 白神时久 专属特殊商品，返回 `(is_shirakami_special, is_free)`：
+    - 核心天赋 0★（characters.json 精确 28 ID：30001..30007 / 30015..30021 / 30029..30035 / 30043..30049）：
+      原价 0 金免费强力商品（不占岚山补货槽） -> (True, True)
+    - 2★ 心结「超·强力商品」（原价 30 金、占岚山补货槽）：
+      * price in (0, 35] 恒为 (True, False)（兼容单测用 30001/30008 + price=30 作 2★ 桩）；
+      * 被 2★ 名雪减价或买单减至 price == 0 但不在 0★ 28-ID 池内（如实机 30057）时，精准判为 (True, False)，
+        彻底避免与 0★ 免费商品混淆导致 HUD 无限提示领取且漏算岚山补货槽！
+    - 若显式传入 orig_price，则按原价 orig_price == 0 判 0★、orig_price > 0 判 2★。
+    """
+    iid_i = int(iid or 0)
+    p_i = int(price or 0)
+
+    def _classify_tier(in_free_pool: bool, max_paid: int) -> tuple[bool, bool]:
+        if orig_price is not None:
+            op = int(orig_price)
+            return True, (op == 0)
+        if p_i == 0:
+            return True, in_free_pool
+        if 0 < p_i <= max_paid:
+            return True, False
+        return False, False
+
+    # 雪原剧本商店常规商品切为 31xxx，但阵容含 1045 白神时仍照常刷新 30001..30099 专属特供（不含白神则保守静默）
+    if isinstance(state, dict) and is_blizzard_chapter(state):
+        main_id_b = int(state.get("main_char_id") or 0)
+        tm_ids_b = state.get("teammate_char_ids") or []
+        has_1045_b = (main_id_b == 1045) or any(int(c or 0) == 1045 for c in tm_ids_b)
+        if has_1045_b and 30001 <= iid_i <= 30099:
+            return _classify_tier(iid_i in SHIRAKAMI_FREE_ITEM_IDS, 35)
+        return False, False
+    if 30001 <= iid_i <= 30099:
+        return _classify_tier(iid_i in SHIRAKAMI_FREE_ITEM_IDS, 35)
+    if isinstance(state, dict) and iid_i not in STORE_ITEM_CATALOG and 30000 <= iid_i <= 39999:
+        main_id = int(state.get("main_char_id") or 0)
+        tm_ids = state.get("teammate_char_ids") or []
+        has_1045 = (main_id == 1045) or any(int(c or 0) == 1045 for c in tm_ids)
+        if has_1045:
+            return _classify_tier(iid_i in SHIRAKAMI_FREE_ITEM_IDS, 40)
+    return False, False
 
 
 def resolve_shirakami_store_item_name(
@@ -6067,16 +6091,16 @@ def resolve_shirakami_store_item_name(
     fallback_paid: str = "白神超强力商品",
 ) -> str:
     """
-    解析 1045 白神时久专属商店商品实锤原名（0★ 四大特供 4/4 全覆盖，2★ 付费组零猜测）：
+    解析 1045 白神时久专属商店商品实锤原名（0★ 四大特供 4/4 全覆盖，2★ 付费组/折0金统一返回白神超强力商品）：
     - 30001..30007 (0 金)：白神的训练手册（双推荐属性，Lv7 +28，吃商店 PPA）
     - 30015..30021 (0 金)：白神的馈赠（零用钱，Lv7 基数 +84 金，吃物超所值 eff66，雪原留至刷店前最后窗口同买）
     - 30029..30035 (0 金)：白神的笔记（随机属性，Lv7 +55，吃商店 PPA）
     - 30043..30049 (0 金)：白神特制饮料（纯回体，Lv1 +50 ~ Lv7 +70 精力，不吃 PPA，受防溢体限购保护）
-    - 其余未截图确认的扩展 0 金 ID 与 2★ 30 金组保持原兜底名。
+    - 非 0★ 池内 ID（如 2★ 30057 即使被名雪减至 0 金）或付费项统一返回 fallback_paid（白神超强力商品）。
     """
     iid_i = int(iid or 0)
     p_i = int(price or 0)
-    if p_i == 0:
+    if p_i == 0 and iid_i in SHIRAKAMI_FREE_ITEM_IDS:
         if iid_i in SHIRAKAMI_TRAINING_MANUAL_IDS:
             return "白神的训练手册"
         if iid_i in SHIRAKAMI_GOLD_GIFT_IDS:
@@ -6201,7 +6225,11 @@ def is_recommended_free_store_item(it: dict, state: Optional[dict] = None) -> bo
     st = state if isinstance(state, dict) else {}
     is_bliz = is_blizzard_chapter(st)
     meta = _get_store_item_meta(iid, st)
-    _, is_shira_free = is_shirakami_special_store_item(iid, price, st)
+    is_shira_sp, is_shira_free = is_shirakami_special_store_item(iid, price, st)
+    if is_shira_sp and not is_shira_free:
+        # 2★ 白神超强力商品原价 30 金（被名雪/买单减至 0 金），会触发岚山补货占槽且应走 2★ 专卖/统筹通道，
+        # 严禁混入 0★ 免费必领通道无限刷屏「白神0金强力商品必领」
+        return False
     if is_shira_free and iid in SHIRAKAMI_SPECIAL_DRINK_PS:
         ps_v = SHIRAKAMI_SPECIAL_DRINK_PS[iid]
         meta = {"name": "白神特制饮料", "cat": "stamina", "ps": ps_v, "max_ps": ps_v, "stat_delta": 0}
@@ -12951,6 +12979,40 @@ def _build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dic
                         "lv_gain": int(meta.get("lv_gain") or (2 if (iid % 100 == 20) else 1)),
                         "tag": f_info["tag"],
                     })
+            elif meta["cat"] == "gold":
+                lot_res = eval_store_gold_lottery_buy(
+                    it,
+                    state,
+                    strategy=strategy,
+                    avail_gold=int(state.get("gold", 0) or 0),
+                    is_final=is_final_single_weekend,
+                )
+                if lot_res and lot_res.get("recommend"):
+                    lot_gross_ev = float(lot_res["gross_ev"])
+                    lot_net_ev = float(lot_res["net_ev"])
+                    lot_tag = str(lot_res["tag"])
+                    value_items.append({
+                        "id": iid,
+                        "cat": "gold_arb",
+                        "name": meta["name"],
+                        "price": price,
+                        "ev": lot_gross_ev,
+                        "tag": lot_tag,
+                        "prio": round(78.0 + lot_net_ev, 1),
+                        "desc": clean_desc,
+                    })
+                    if next_week_trains > 0 or is_bliz_shop:
+                        inv_candidates.append({
+                            "id": iid,
+                            "cat": "gold_arb",
+                            "name": meta["name"],
+                            "num": 1,
+                            "price": price,
+                            "unit_ev": lot_gross_ev,
+                            "w_gain": 0,
+                            "tag": lot_tag,
+                            "is_restockable": is_store_item_arashiyama_restockable(it, state),
+                        })
             elif meta["cat"] == "stat":
                 st_id = int(meta.get("stat", 0) or 0)
                 gain_v = int(meta.get("gain") or 0)
@@ -13197,7 +13259,7 @@ def _build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dic
 
         bond_idx = [i for i, x in enumerate(cands) if x["cat"] == "bond"]
         fac_idx = [i for i, x in enumerate(cands) if x["cat"] == "facility"]
-        spec_idx = [i for i, x in enumerate(cands) if x["cat"] == "special"]
+        spec_idx = [i for i, x in enumerate(cands) if x["cat"] in ("special", "gold_arb")]
         stat_idx = [i for i, x in enumerate(cands) if x["cat"] == "stat"]
 
         # 1) bond 子表（含 w_gain，按 cost 保留最大 ev；同 ev 保留更大 w_gain；支持同款多件递推）
@@ -13430,11 +13492,11 @@ def _build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dic
             bucket_by_mod: dict[int, dict[int, tuple[float, int, list[tuple[int, str]]]]] = {0: {}, 1: {}, 2: {}}
             for cb, (eb, wb, pkb) in bond_tbl.items():
                 for cnb, enb, pknb in non_bond_pareto:
-                    nc = cb + cnb
-                    if nc == 0:
-                        continue
-                    ne = eb + enb
                     pk_all = pkb + pknb
+                    if not pk_all:
+                        continue
+                    nc = cb + cnb
+                    ne = eb + enb
                     mod_k = len(pk_all) % 3
                     tbl_m = bucket_by_mod[mod_k]
                     prev = tbl_m.get(nc)
@@ -13454,13 +13516,14 @@ def _build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dic
             total_by_cost: dict[int, tuple[float, int, list[tuple[int, str]]]] = {}
             for cb, (eb, wb, pkb) in bond_tbl.items():
                 for cnb, enb, pknb in non_bond_pareto:
-                    nc = cb + cnb
-                    if nc == 0:
+                    pk_all = pkb + pknb
+                    if not pk_all:
                         continue
+                    nc = cb + cnb
                     ne = eb + enb
                     prev = total_by_cost.get(nc)
                     if prev is None or (ne, wb) > (prev[0], prev[1]):
-                        total_by_cost[nc] = (ne, wb, pkb + pknb)
+                        total_by_cost[nc] = (ne, wb, pk_all)
 
             frontier: list[tuple[int, float, int, list[tuple[int, str]]]] = []
             best_tot_ev = 0.0
@@ -19868,6 +19931,7 @@ def plan_final_match_shop_clearance(
     free_gold_items: list[dict] = []
     free_other_items: list[dict] = []
     zero_restock_cands: list[dict] = []
+    gold_arb_cands: list[dict] = []
     paid_cands: list[dict] = []
     seen_ids: set[int] = set()
     free_gold_bonus = 0
@@ -19935,14 +19999,33 @@ def plan_final_match_shop_clearance(
                 free_other_items.append(entry_f)
             continue
 
-        if iprice <= 0:
+        if iprice <= 0 and not (is_shira_sp and not is_shira_free):
             continue
 
-        # 暂先收录所有可能买得起的付费属性候选（后续按 effective_gold 过滤）
+        # 暂先收录所有可能买得起的付费属性候选（含 2★ 白神折 0 金，后续按 effective_gold 与补货槽统筹）
         cand_kind = ""
         det_rank = 0
         tie_score = 0.0
         if is_shira_sp and not is_shira_free:
+            if iprice == 0:
+                seen_ids.add(iid)
+                nm_sp0 = _resolve_clean_name(iid, meta, is_shira_free, is_shira_sp)
+                entry_sp0 = {
+                    "id": iid,
+                    "kind": "special",
+                    "name": nm_sp0,
+                    "count": inum,
+                    "price": 0,
+                    "ev": round(95.0 * inum, 1),
+                    "real_gain": 0.0,
+                    "tag": "白神2★折0金",
+                }
+                if arashi_clr_active and is_store_item_arashiyama_restockable(it, state):
+                    zero_restock_cands.append({"entry": entry_sp0, "unit_ev": 95.0})
+                else:
+                    free_buy_cnt += inum
+                    free_other_items.append(entry_sp0)
+                continue
             cand_kind = "special"
             det_rank = 5
             tie_score = 1000.0
@@ -19957,6 +20040,9 @@ def plan_final_match_shop_clearance(
                 tie_score = (1000.0 if st_k in rec_set else 0.0) + (1.0 - min(1.0, cur_v / float(max_v))) * 100.0
             elif mode_m in ("rec_2", "rec_1"):
                 tie_score = 500.0
+        elif isinstance(meta, dict) and meta.get("cat") == "gold":
+            gold_arb_cands.append(it)
+            continue
         elif isinstance(meta, dict) and meta.get("cat") == "stamina" and float(meta.get("stat_delta", 0) or 0) > 0.0:
             cand_kind = "stamina_stat"
             mode_m = str(meta.get("mode") or "rand_1")
@@ -20338,7 +20424,35 @@ def plan_final_match_shop_clearance(
                 )
                 ordered_paid.extend(remaining)
                 break
-    all_items = free_all + ordered_paid + deferred_restock_free_items
+    gold_arb_items: list[dict] = []
+    if gold_arb_cands:
+        total_viable_cost = sum(int(c["price"]) * int(c["num"]) for c in viable_cands)
+        cash_gap_final = max(0, total_viable_cost - effective_gold)
+        if cash_gap_final > 0:
+            for it_g in gold_arb_cands:
+                lot_f = eval_store_gold_lottery_buy(
+                    it_g,
+                    state,
+                    strategy=strat_eff,
+                    avail_gold=effective_gold,
+                    is_final=True,
+                    cash_gap=cash_gap_final,
+                )
+                if lot_f and lot_f.get("recommend"):
+                    iid_g = int(it_g.get("id", 0) or 0)
+                    p_g = max(0, int(it_g.get("price", 0) or 0))
+                    gold_arb_items.append({
+                        "id": iid_g,
+                        "kind": "gold_arb",
+                        "name": clean_store_item_display_name(str(lot_f["name"])),
+                        "count": 1,
+                        "price": p_g,
+                        "ev": float(lot_f["net_ev"]),
+                        "real_gain": 0.0,
+                        "tag": str(lot_f["tag"]),
+                        "is_restockable": is_store_item_arashiyama_restockable(it_g, state),
+                    })
+    all_items = free_all + gold_arb_items + ordered_paid + deferred_restock_free_items
     return {
         "gold": base_gold,
         "effective_gold": effective_gold,
@@ -20349,6 +20463,101 @@ def plan_final_match_shop_clearance(
         "real_gain": round(best_real, 1),
         "gift_triggered": best_gifts,
         "items": all_items,
+    }
+
+
+def eval_store_gold_lottery_buy(
+    it: dict,
+    state: dict,
+    *,
+    strategy: Optional[dict] = None,
+    avail_gold: Optional[int] = None,
+    pot_reserve: int = 0,
+    is_final: bool = False,
+    cash_gap: Optional[int] = None,
+) -> Optional[dict]:
+    """
+    统一评估商店随机零用钱商品（cat == 'gold'，即大乐透 31047 / 1121，面板随机 20~200 零用钱、均值 110 金）：
+    - 正期望套利卡：只要基础均值 > 售价、买得起且不会因极端保底(20金)击穿救命药或龙宫寺存钱线即推荐先买生钱；
+    - 终局清仓(is_final=True)仅在当前现金买不空货架正 EV 属性货（cash_gap > 0）时推荐，现金已溢出时不抢岚山补货槽；
+    - 雪原实机证实吃商店效果加成（实测单次开出 +229 金），此处保守按基础均值 110 金核算确保绝不虚高。
+    """
+    if not isinstance(it, dict) or not is_store_item_buyable(it):
+        return None
+    iid = int(it.get("id", 0) or 0)
+    meta = _get_store_item_meta(iid, state)
+    if not meta or meta.get("cat") != "gold":
+        return None
+    price = max(0, int(it.get("price", 0) or 0))
+    gold_now = int(state.get("gold", 0) or 0) if avail_gold is None else int(avail_gold)
+    if gold_now < price:
+        return None
+
+    gold_min = max(0, int(meta.get("gold_min", 20) or 20))
+    gold_max = max(gold_min, int(meta.get("gold_max", 200) or 200))
+    base_gold_ev = float(meta.get("gold_ev", (gold_min + gold_max) / 2.0) or 110.0)
+    net_gold_ev = base_gold_ev - float(price)
+    if net_gold_ev <= 0.0:
+        return None
+
+    worst_loss = max(0, price - gold_min)
+    # 龙宫寺存钱任务期护栏：若存在极端亏损风险且开出保底会跌破目标线，保守不赌
+    exp_r = infer_exp_round(state)
+    gold_task = state.get("active_gold_task")
+    has_gold_task = bool(
+        isinstance(gold_task, dict)
+        and gold_task.get("status") == 1
+        and exp_r <= int(gold_task.get("deadline_round", 31) or 31)
+    )
+    if has_gold_task and worst_loss > 0:
+        target_g = int(gold_task.get("target_gold", 650) or 650)
+        if gold_now - worst_loss < target_g:
+            return None
+
+    # 救命药现金安全护栏：开出保底 20 金后仍须买得起当前救命药
+    if pot_reserve > 0 and (gold_now - worst_loss) < int(pot_reserve):
+        return None
+
+    if is_final:
+        if cash_gap is not None and int(cash_gap) <= 0:
+            return None
+        # 终局缺钱时，期望净增的每一金都能转化成高 ROI 属性货（保守 0.70 EV/金）
+        eff_unit_g = 0.70
+        gross_ev = round(base_gold_ev * eff_unit_g, 1)
+        net_ev = round(net_gold_ev * eff_unit_g, 1)
+    else:
+        kg_now = calc_keep_gold_ev(gold_now, state, strategy=strategy)
+        kg_after_net = calc_keep_gold_ev(gold_now + net_gold_ev, state, strategy=strategy)
+        kg_unit = max(0.0, (kg_after_net - kg_now) / max(1.0, net_gold_ev))
+        arch_k, _, _ = _fast_strategy_archetype(strategy)
+        # 商店流或本轮货架尚有买不空的高 EV 商品时，生钱边际价值不低于货架置换底线
+        floor_unit = 0.45 if arch_k == "store" else 0.30
+        if cash_gap is not None and int(cash_gap) > 0:
+            floor_unit = max(floor_unit, 0.55)
+        eff_unit_g = max(kg_unit, floor_unit)
+        buy5_ev = calc_blizzard_buy5_marginal_ev(state, strategy=strategy, step_buys=1) if is_blizzard_chapter(state) else 0.0
+        _, hinata_eff = calc_hinata_buy3_rebate(state, step_buys=1)
+        extra_ev = buy5_ev + float(hinata_eff) * eff_unit_g
+        gross_ev = round(base_gold_ev * eff_unit_g + extra_ev, 1)
+        net_ev = round(net_gold_ev * eff_unit_g + extra_ev, 1)
+
+    if net_ev < 8.0 and worst_loss > 0:
+        return None
+
+    nm = clean_store_item_display_name(str(meta.get("name") or "大乐透"))
+    return {
+        "recommend": True,
+        "id": iid,
+        "name": nm,
+        "price": price,
+        "gold_min": gold_min,
+        "gold_max": gold_max,
+        "gold_ev": round(base_gold_ev, 1),
+        "net_gold_ev": round(net_gold_ev, 1),
+        "worst_loss": worst_loss,
+        "gross_ev": gross_ev,
+        "net_ev": net_ev,
+        "tag": f"均赚+{int(round(net_gold_ev))}金",
     }
 
 
@@ -20428,12 +20637,16 @@ def eval_weekday_store_stat_buy_advice(
         if is_shira_sp and not is_shira_free:
             if arch_key != "store":
                 continue
-            # 白神 2★ 30 金超强力商品（~95 EV / 30 金，ROI > 3.1 EV/金）豁免常规属性书底仓拦截，只要买得起且净赚为正即必买
-            if price <= 0 or price > gold:
+            if is_blz_defer_ppa_weekday:
+                # 雪原常规平日（非 R09/R44 刷店前夜且餐车 < 9 级）：2★ 白神超强力商品同吃商店加成且占岚山补货槽，
+                # 与常规吃 PPA 属性货及 0★ 赠礼一致延后至刷店前最后窗口统筹，避免周一刚开店即催买白耗补货槽
+                continue
+            # 白神 2★ 原价 30 金超强力商品（含被 2★ 名雪减至 0 金；~95 EV）豁免常规属性书底仓拦截，买得起且净赚为正即必买
+            if price < 0 or price > gold:
                 continue
             gross_ev = 95.0
-            name = f"白神超强力商品#{iid}"
-            tag = "白神2★特供"
+            name = "白神超强力商品" if price == 0 else f"白神超强力商品#{iid}"
+            tag = "白神2★折0金" if price == 0 else "白神2★特供"
             cat = "special"
         else:
             if has_gold_task or price <= 0 or price > spendable:
@@ -21508,9 +21721,19 @@ def format_weekday_shop_tip(state: dict, best_ev: float = None, strategy: dict =
             elif free_cnt > 0:
                 tips.append("🎁商店有0金免费道具未领")
 
-        # 2. 望月/克拉丽丝精力被动门槛买药优先提醒 + 常规低体药水/神之庇佑同台互斥裁决（走统一真值 _resolve_weekday_rescue_advice）
+        # 1.5 正期望随机金币商品（大乐透 31047 / 1121：20~200 零用钱，均值 110 金，先买生钱扩大后续预算）
         gold_reserve, reserve_reason = get_weekday_gold_reserve(state, strategy=strategy)
         pot_reserve, _ = calc_weekday_shop_potion_reserve(state, scored_cmds=scored_cmds)
+        for it_g in store_items:
+            lot_t = eval_store_gold_lottery_buy(
+                it_g, state, strategy=strategy, avail_gold=gold, pot_reserve=pot_reserve
+            )
+            if lot_t and lot_t.get("recommend"):
+                tips.append(
+                    f"🎰必买【{lot_t['name']}({lot_t['price']}金·{lot_t['gold_min']}~{lot_t['gold_max']}金·{lot_t['tag']})】"
+                )
+
+        # 2. 望月/克拉丽丝精力被动门槛买药优先提醒 + 常规低体药水/神之庇佑同台互斥裁决（走统一真值 _resolve_weekday_rescue_advice）
         spendable_gold = gold - gold_reserve
         non_pot_spendable = gold - gold_reserve - pot_reserve
         pot_adv, zf_adv = _resolve_weekday_rescue_advice(
@@ -21774,7 +21997,7 @@ def format_weekday_hud_tips(
                 shop_alerts.append(f"⚡ 买药：{p_names} ({p_tot}金{res_sfx})")
 
         for x in items:
-            if x["kind"] in ("buff", "bond", "facility", "special", "stat"):
+            if x["kind"] in ("gold_arb", "buff", "bond", "facility", "special", "stat"):
                 cnt = max(1, int(x.get("count", 1) or 1))
                 cnt_s = f"×{cnt}" if cnt > 1 else ""
                 tot_p = int(x["price"]) * cnt
@@ -21857,10 +22080,30 @@ def extract_weekday_shop_items(
     pot_reserve, _ = calc_weekday_shop_potion_reserve(state, scored_cmds=scored_cmds)
     spendable_gold = gold - gold_reserve
     non_pot_spendable = gold - gold_reserve - pot_reserve
+    spent_planned = 0
+
+    # 1.5 正期望大乐透（31047 / 1121）：先开奖拿钱再继续买后续好货；
+    # 后续清单预算按保守最坏净支出 worst_loss = max(0, price - gold_min) 扣减，避免把后续高优大件误挤出清单
+    for it_g in store_items:
+        lot_x = eval_store_gold_lottery_buy(
+            it_g, state, strategy=strategy, avail_gold=gold, pot_reserve=pot_reserve
+        )
+        if lot_x and lot_x.get("recommend"):
+            spent_planned += int(lot_x["worst_loss"])
+            out.append({
+                "id": int(lot_x["id"]),
+                "kind": "gold_arb",
+                "name": str(lot_x["name"]),
+                "count": 1,
+                "price": int(lot_x["price"]),
+                "note": str(lot_x["tag"]),
+                "is_gamble": False,
+                "breaks_reserve": False,
+            })
+
     pot_adv, zf_adv = _resolve_weekday_rescue_advice(
         state, store_items, scored_cmds=scored_cmds, sched_ctx=sched_ctx, strategy=strategy
     )
-    spent_planned = 0
     if pot_adv is not None:
         pot = pot_adv["pot"]
         breaks_res = bool(pot_adv["breaks_reserve"])
@@ -22231,7 +22474,9 @@ def extract_weekday_shop_badge(
     stat_shown = 0
     for x in items:
         k = x["kind"]
-        if k == "buff":
+        if k == "gold_arb":
+            alerts.append(f"🎰 {x['name']}({int(x['price'])}金)")
+        elif k == "buff":
             res_s = f"({x['note']})" if (x.get("breaks_reserve") and x.get("note")) else ""
             alerts.append(f"🛒 {x['name']}{res_s}")
         elif k in ("bond", "facility"):
@@ -22242,7 +22487,9 @@ def extract_weekday_shop_badge(
             if stat_shown < 2:
                 cnt = max(1, int(x.get("count", 1) or 1))
                 cnt_s = f"×{cnt}" if cnt > 1 else ""
-                alerts.append(f"🛍️ {x['name']}{cnt_s}({int(x['price']) * cnt}金)")
+                p_val = int(x["price"]) * cnt
+                p_txt = "原30折0" if (k == "special" and p_val == 0) else f"{p_val}金"
+                alerts.append(f"🛍️ {x['name']}{cnt_s}({p_txt})")
                 stat_shown += 1
 
     return " · ".join(alerts)

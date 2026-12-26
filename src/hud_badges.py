@@ -318,10 +318,23 @@ def clean_store_item_display_name(name: str) -> str:
     return re.sub(r"\((?:随机[+-]?\d+|\d+金)\)$", "", s).strip()
 
 
+_SHIRAKAMI_FREE_ITEM_IDS: frozenset[int] = frozenset(
+    list(range(30001, 30008))
+    + list(range(30015, 30022))
+    + list(range(30029, 30036))
+    + list(range(30043, 30050))
+)
+
+
+def _is_shirakami_free_item_id(iid: int) -> bool:
+    """判定 30001..30099 是否属于白神 0★ 免费特供 28-ID 精确池（不占岚山补货槽）。"""
+    return int(iid or 0) in _SHIRAKAMI_FREE_ITEM_IDS
+
+
 def _resolve_shirakami_item_name(iid: int, is_free: bool) -> str:
     """解析 1045 白神时久专属商品实锤原名（0★ 四大特供 4/4）：30001..30007=白神的训练手册，30015..30021=白神的馈赠，30029..30035=白神的笔记，30043..30049=白神特制饮料。"""
     iid_i = int(iid or 0)
-    if is_free:
+    if is_free and _is_shirakami_free_item_id(iid_i):
         if 30001 <= iid_i <= 30007:
             return "白神的训练手册"
         if 30015 <= iid_i <= 30021:
@@ -347,7 +360,7 @@ def _resolve_store_item_label(
     if nm:
         return nm
     if _is_legacy_shira_item_id(iid, state):
-        return _resolve_shirakami_item_name(iid, price == 0)
+        return _resolve_shirakami_item_name(iid, price == 0 and _is_shirakami_free_item_id(iid))
     if is_blizzard_chapter(state):
         if 31000 <= iid <= 31999:
             return f"道具#{iid}"
@@ -359,13 +372,15 @@ def _resolve_store_item_label(
 def resolve_store_item_orig_price(
     item: Optional[dict],
     catalog: Optional[dict] = None,
+    state: Optional[dict] = None,
 ) -> Optional[int]:
     """
     严格解析商店商品原价：
     1. 优先读取 item["orig_price"]（非 None 即信，兼容协议显式下发或测试桩）；
     2. 次选 catalog[id]["orig_price"]（含外部注入的 BLIZZARD_STORE_ITEM_CATALOG）；
     3. 兜底查询内置 95 种 31xxx 原价表；
-    4. 未收录项返回 None（保守不误判为可补货）。
+    4. 阵容含白神时，2★ 白神超强力商品（30001..30099 非 0★ 28-ID 池，如 30057）原价固定 30 金；
+    5. 未收录项返回 None（保守不误判为可补货）。
     """
     if not isinstance(item, dict):
         return None
@@ -391,19 +406,26 @@ def resolve_store_item_orig_price(
                 pass
     if iid in BLIZZARD_DEFAULT_ORIG_PRICES:
         return BLIZZARD_DEFAULT_ORIG_PRICES[iid]
+    if isinstance(state, dict) and _is_legacy_shira_item_id(iid, state):
+        ip = int(item.get("price", 0) or 0)
+        if ip == 0 and _is_shirakami_free_item_id(iid):
+            return 0
+        if 0 <= ip <= 35:
+            return 30
     return None
 
 
 def can_trigger_arashiyama_restock(
     item: Optional[dict],
     catalog: Optional[dict] = None,
+    state: Optional[dict] = None,
 ) -> bool:
     """
     判定某商品是否满足岚山吟子补货触发条件：严格按 **orig_price > 0** 判定。
-    兼容 2★ 白神原价 30 金被名雪减至 0 金（price=0, orig_price=30）仍合法触发补货；
-    原价 0（如 31056/31057/31222）及未收录未知原价项均返回 False。
+    兼容 2★ 白神原价 30 金被名雪减至 0 金（price=0, orig_price=30 或 30057 缺 orig_price）仍合法触发补货；
+    原价 0（如 31056/31057/31222 与白神 0★ 免费 28 ID）及未收录未知原价项均返回 False。
     """
-    orig = resolve_store_item_orig_price(item, catalog=catalog)
+    orig = resolve_store_item_orig_price(item, catalog=catalog, state=state)
     return bool(orig is not None and orig > 0)
 
 
@@ -484,7 +506,7 @@ def build_blizzard_shop_status_summary(
             nm_dg = _resolve_store_item_label(iid, iprice, catalog or {}, st)
             if nm_dg not in deferred_gift_names:
                 deferred_gift_names.append(nm_dg)
-        if can_trigger_arashiyama_restock(it, catalog=catalog):
+        if can_trigger_arashiyama_restock(it, catalog=catalog, state=st):
             restockable_cnt += 1
             restockable_ids.append(iid)
             if iprice == 0:
@@ -1534,7 +1556,7 @@ def _build_stacked_shop_specs(
     pot_parts: list[str] = []
     item_parts: list[str] = []
     for p in raw_parts:
-        if bool(re.search(r"(?<!\d)0金", p)) or "免费" in p:
+        if (bool(re.search(r"(?<!\d)(?<!折)0金", p)) or "免费" in p) and "原30折0" not in p:
             if "速领" in p or "刷店前" in p:
                 free_urgent = True
             f_clean = re.sub(r"^(?:⚠️\s*)?(?:刷店前(?:必?领)?\s*)?(?:0金(?:·速领|免费领|领|[：:])?|免费领?)\s*", "", p).strip()
@@ -3991,11 +4013,13 @@ def _is_recommended_free_item_for_hud(it: dict, state: dict, catalog: dict) -> b
     iid = int(it.get("id", 0) or 0)
     iprice = int(it.get("price", 0) or 0)
     _shira_drink_ps = {30043: 50, 30044: 55, 30045: 60, 30046: 62, 30047: 65, 30048: 67, 30049: 70}
+    if _is_legacy_shira_item_id(iid, state) and iprice == 0 and not _is_shirakami_free_item_id(iid):
+        return False
     if _is_legacy_shira_item_id(iid, state) and iprice == 0 and iid in _shira_drink_ps:
         ps_sd = _shira_drink_ps[iid]
         meta = {"cat": "stamina", "ps": ps_sd, "max_ps": ps_sd, "stat_delta": 0}
     elif iid in (1151, 1152, 31056, 31057) or iid in BLIZZARD_STORE_FREE_GIFT_IDS or (
-        _is_legacy_shira_item_id(iid, state) and iprice == 0
+        _is_legacy_shira_item_id(iid, state) and iprice == 0 and _is_shirakami_free_item_id(iid)
     ):
         return True
     else:
@@ -4498,6 +4522,7 @@ def _order_store_checklist_items(
     kind_rank = {
         "free_urgent": 0,
         "free": 1,
+        "gold_arb": 1,
         "gamble_pot": 2,
         "passive_pot": 3,
         "backup_pot": 4,
@@ -4525,6 +4550,8 @@ def _order_store_checklist_items(
             # 真免费不占槽(0/1) → 引擎高优吃槽大件(2, 保原序) → 其余项(按常规层级保原序，其中0金折后偷槽小件压后)
             if k in ("free_urgent", "free") and not in_restock:
                 return (0 if k == "free_urgent" else 1, 0, orig_idx)
+            if k == "gold_arb":
+                return (1, 1, orig_idx)
             if bool(it.get("arashiyama_restock_prio")):
                 return (2, 0, orig_idx)
             if k in ("free_urgent", "free") and in_restock:
@@ -4599,6 +4626,14 @@ def _build_store_checklist_specs(
         elif kind == "restock_pot":
             left = f"{step_badge}囤药{cnt_s}"
             right = f"{nm} · {price}金" if price > 0 else nm
+            style = "best" if is_first else "shop"
+        elif kind == "gold_arb":
+            left = f"{step_badge}买{cnt_s}"
+            right = f"{nm} · {price}金" if price > 0 else f"{nm} · 折0金"
+            style = "best" if is_first else "shop"
+        elif kind == "special":
+            left = f"{step_badge}买{cnt_s}"
+            right = f"{nm} · {price}金" if price > 0 else f"{nm} · 折0金"
             style = "best" if is_first else "shop"
         else:
             left = f"{step_badge}买{cnt_s}"
@@ -4779,6 +4814,24 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
                         "arashiyama_restock_prio": arashi_flag,
                     }
                     (gamble_b if is_gamb else safe_b).append(entry_p)
+                elif cat == "gold_arb":
+                    other_b.append({
+                        "id": iid,
+                        "kind": "gold_arb",
+                        "name": nm,
+                        "count": cnt,
+                        "price": unit_p,
+                        "arashiyama_restock_prio": arashi_flag,
+                    })
+                elif cat == "special":
+                    other_b.append({
+                        "id": iid,
+                        "kind": "special",
+                        "name": nm,
+                        "count": cnt,
+                        "price": unit_p,
+                        "arashiyama_restock_prio": arashi_flag,
+                    })
                 else:
                     other_b.append({
                         "id": iid,

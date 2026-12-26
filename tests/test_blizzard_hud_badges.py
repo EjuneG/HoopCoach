@@ -1168,7 +1168,8 @@ class TestBlizzardHudBadges(unittest.TestCase):
         self.assertEqual(hud_badges._resolve_store_item_label(30035, 0, coach_catalogs.BLIZZARD_STORE_ITEM_CATALOG, st_wk), "白神的笔记")
         self.assertEqual(hud_badges._resolve_store_item_label(30049, 0, coach_catalogs.BLIZZARD_STORE_ITEM_CATALOG, st_wk), "白神特制饮料")
         self.assertEqual(hud_badges._resolve_store_item_label(31015, 30, coach_catalogs.BLIZZARD_STORE_ITEM_CATALOG, st_wk), "偶然饮料")
-        self.assertEqual(hud_badges._resolve_store_item_label(30088, 0, coach_catalogs.BLIZZARD_STORE_ITEM_CATALOG, st_wk), "白神强力商品")
+        self.assertEqual(hud_badges._resolve_store_item_label(30057, 0, coach_catalogs.BLIZZARD_STORE_ITEM_CATALOG, st_wk), "白神超强力商品")
+        self.assertEqual(hud_badges._resolve_store_item_label(30088, 0, coach_catalogs.BLIZZARD_STORE_ITEM_CATALOG, st_wk), "白神超强力商品")
 
     def test_hud_store_checklist_respects_arashiyama_big_item_priority_over_potion_and_zero_discounted_item(self) -> None:
         """2026-12-26 回归：带岚山且已补 < 6 次时，HUD 商店贴纸严格保留引擎排好的「真免费不占槽 → 大件吃满补货 → 药水/0金折后小件」顺序。"""
@@ -1213,6 +1214,47 @@ class TestBlizzardHudBadges(unittest.TestCase):
         self.assertIn("精力饮料", cl[2][1])
         self.assertIn("偶然饮料", cl[3][1])
         self.assertIn("老板的赠礼", trough)
+
+    def test_issue41_and_42_hud_checklist_labels_and_restock_summary(self) -> None:
+        """Issue #41 & #42 HUD 回归：2★白神折0金计入可补货且贴纸标「折0金」区别于0★；大乐透(gold_arb)置顶先买。"""
+        cat = coach_catalogs.BLIZZARD_STORE_ITEM_CATALOG
+        st_41 = _blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=42,
+            round_type=2,
+            weekend_day=2,
+            gold=500,
+            main_char_id=1041,
+            teammate_char_ids=[1045, 1011, 1019, 1038],
+            store_items=[
+                {"id": 30057, "num": 1, "price": 0},
+                {"id": 31040, "num": 1, "price": 70},
+                {"id": 31047, "num": 1, "price": 30},
+            ],
+        )
+        summary = hud_badges.build_blizzard_shop_status_summary(st_41, cat)
+        self.assertIn(30057, summary["restockable_ids"])
+        self.assertEqual(summary["zero_price_restockable_cnt"], 1)
+
+        wk_adv = {
+            "recommended_shop_buys": [
+                {"id": 31040, "count": 1, "cat": "stat", "price": 70, "arashiyama_restock_prio": True, "reason": "周末投资(意识秘籍+)"},
+                {"id": 30057, "count": 1, "cat": "special", "price": 0, "arashiyama_restock_prio": True, "reason": "周末投资(白神2★特供)"},
+                {"id": 31047, "count": 1, "cat": "gold_arb", "price": 30, "reason": "周末投资(大乐透)"},
+            ],
+        }
+        specs, trough = hud_badges.build_badges_for_mode(
+            "store",
+            st_41,
+            last_wk_adv=wk_adv,
+            hud_config={"recommendations": {"shop": True}},
+            store_item_catalog=cat,
+        )
+        cl = [(sp["left"], sp["right"]) for sp in specs if sp.get("row_group") == "store_checklist"]
+        self.assertEqual(cl[0], ("①买", "大乐透 · 30金"))
+        self.assertEqual(cl[1], ("②买", "意识秘籍+ · 70金"))
+        self.assertEqual(cl[2], ("③买", "白神超强力商品 · 折0金"))
+        self.assertIn("先买①大乐透", trough)
 
 
 if __name__ == "__main__":
