@@ -350,11 +350,10 @@ def detect_card_locked_heart(img: Any, geo: FrameGeometry, cx_1080: float, cy_10
 
 def detect_badge_tier_hint(img: Any, geo: FrameGeometry, cx_1080: float, cy_1080: float) -> str:
     """
-    辅助复核左上角段位徽章颜色/高亮：
-      - 紫红/彩紫徽章 -> `SSS`
-      - 橙红深饱和徽章 -> `SS` / `SS+`
+    辅助复核左上角段位徽章颜色/高亮（仅调试参考，段位主裁一律以 `infer_tier_from_score` 为准）：
+      - 紫红/彩紫徽章 -> `SSS` / `SSS+`
+      - 橙红深饱和徽章 -> `SS` / `SS+`（红星金盾 `★A+` 以上亦含高饱和红星像素）
       - 金黄偏黄徽章 -> `S` / `S+`
-    仅作主裁分数（`infer_tier_from_score`）的交叉复核。
     """
     patch = geo.crop_1080(img, cx_1080 - 152, cy_1080 - 122, cx_1080 - 74, cy_1080 - 52)
     small = patch.resize((20, 18))
@@ -872,9 +871,6 @@ def scan_roster_list_frame(
             positions = read_card_positions(img, geo, cx, cy, ocr_engine=eng)
             badge_hint = detect_badge_tier_hint(img, geo, cx, cy)
             tier = rp.infer_tier_from_score(score)
-            # 若徽章明显呈 SSS 紫彩而分数接近 11500 阈值，保留 SSS 复核
-            if badge_hint == "SSS" and score >= 11000:
-                tier = "SSS"
 
             circle_crop = geo.crop_1080(img, cx - rad, cy - rad, cx + rad, cy + rad)
             av = matcher.match(
@@ -944,7 +940,7 @@ class RosterVisualScanSession:
         self,
         *,
         cutoff_tier: str = "SS",
-        min_score: int = 8500,
+        min_score: int = 9000,
         pool_path: Optional[str] = None,
         docs_dir: Optional[str] = None,
         runs_path: Optional[str] = None,
@@ -1281,7 +1277,7 @@ def _cli_main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="LQSNCoach 注册球员列表只读视觉扫描工具")
     parser.add_argument("--image", action="append", default=[], help="输入列表页截图路径（可多次传入模拟滚屏）")
     parser.add_argument("--cutoff-tier", default="SS", choices=list(rp.CUTOFF_TIER_CHOICES), help="停扫段位门槛")
-    parser.add_argument("--min-score", type=int, default=8500, help="自定义最低分门槛")
+    parser.add_argument("--min-score", type=int, default=9000, help="自定义最低分门槛")
     parser.add_argument("--save", action="store_true", help="将扫描结果合并写入 data/roster_pool.json")
     parser.add_argument("--no-layer2", action="store_true", help="禁用层 2 战报/日志辅助提示")
     args = parser.parse_args(argv)

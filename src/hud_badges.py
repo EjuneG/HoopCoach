@@ -5427,7 +5427,7 @@ def build_live_scan_badge_specs(scan_state: Optional[dict]) -> list[dict]:
         cnt = int(scan_state.get("card_count") or 0)
         in_team = int(scan_state.get("in_team_count") or 0)
         tier = str(scan_state.get("cutoff_tier") or "SS")
-        min_sc = int(scan_state.get("min_score") or 8500)
+        min_sc = int(scan_state.get("min_score") or 9000)
         reached = bool(scan_state.get("cutoff_reached") or scan_state.get("bottom_reached"))
         mixed = bool(scan_state.get("mixed_order_detected") or scan_state.get("filter_active"))
         broken = bool(scan_state.get("continuity_broken"))

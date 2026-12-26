@@ -1108,7 +1108,7 @@ class RosterDetailAutoCaptureController:
 
         min_score = rp.resolve_cutoff_min_score(
             str(cfg.get("detail_filter_tier") or cfg.get("cutoff_tier") or "SS"),
-            int(cfg.get("detail_min_score") or cfg.get("min_score") or 8500),
+            int(cfg.get("detail_min_score") or cfg.get("min_score") or rp.DEFAULT_ROSTER_CONFIG["min_score"]),
         )
         parsed = scan_roster_detail_frame(
             frame,

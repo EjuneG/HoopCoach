@@ -1802,7 +1802,7 @@ class DashboardEngine:
                 "new_count": int(snap.get("new_count") or 0),
                 "reached_sr_boundary": bool(snap.get("reached_sr_boundary")),
                 "cutoff_tier": str(snap.get("cutoff_tier") or "SS"),
-                "min_score": int(snap.get("min_score") or 8500),
+                "min_score": int(snap.get("min_score") or 9000),
                 "card_count": int(snap.get("card_count") or 0),
                 "in_team_count": int(snap.get("in_team_count") or 0),
                 "cutoff_reached": bool(snap.get("cutoff_reached")),
@@ -2631,7 +2631,7 @@ class DashboardEngine:
 
         cfg = _rp.load_roster_pool().get("config") or _rp.DEFAULT_ROSTER_CONFIG
         cutoff_tier = str(data.get("cutoff_tier") or cfg.get("cutoff_tier") or "SS")
-        min_score = int(data.get("min_score") or cfg.get("min_score") or 8500)
+        min_score = int(data.get("min_score") or cfg.get("min_score") or _rp.DEFAULT_ROSTER_CONFIG["min_score"])
         eff_min = _rp.resolve_cutoff_min_score(cutoff_tier, min_score)
         keep_cards = [c for c in lst["cards"] if c.get("in_team") or int(c.get("score") or 0) >= eff_min]
         merged = _rp.merge_roster_sweep(
@@ -2659,7 +2659,7 @@ class DashboardEngine:
             "active": False,
             "phase_state": "idle",
             "cutoff_tier": "SS",
-            "min_score": 8500,
+            "min_score": 9000,
             "card_count": 0,
             "in_team_count": 0,
             "non_team_count": 0,
@@ -2765,7 +2765,7 @@ class DashboardEngine:
                 try:
                     pool_cfg = (_rp.load_roster_pool().get("config") or _rp.DEFAULT_ROSTER_CONFIG)
                     use_tier = str(cutoff_tier or pool_cfg.get("cutoff_tier") or "SS").strip().upper()
-                    use_min = int(min_score) if (min_score is not None and int(min_score) > 0) else int(pool_cfg.get("min_score") or 8500)
+                    use_min = int(min_score) if (min_score is not None and int(min_score) > 0) else int(pool_cfg.get("min_score") or _rp.DEFAULT_ROSTER_CONFIG["min_score"])
                     use_min = _rp.resolve_cutoff_min_score(use_tier, use_min)
 
                     stop_evt = threading.Event()

@@ -78,6 +78,108 @@ export function formatEquipTier(communityTier, statTier, fallback = "") {
   return fallback;
 }
 
+// 球员总分评级表（与 src/roster_pool.py 严格 1:1 零漂移，2026-12-24 雪原改版实机锁死）
+export const ROSTER_TIER_THRESHOLDS = [
+  { tier: "★SSS+", min: 17500 },
+  { tier: "★SSS", min: 16750 },
+  { tier: "★SS+", min: 16000 },
+  { tier: "★SS", min: 15250 },
+  { tier: "★S+", min: 14500 },
+  { tier: "★S", min: 13750 },
+  { tier: "★A+", min: 13000 },
+  { tier: "★A", min: 12250 },
+  { tier: "SSS+", min: 11500 },
+  { tier: "SSS", min: 10750 },
+  { tier: "SS+", min: 10000 },
+  { tier: "SS", min: 9000 },
+  { tier: "S+", min: 7750 },
+  { tier: "S", min: 6500 },
+  { tier: "A+", min: 5500 },
+  { tier: "A", min: 0 },
+];
+
+export const ROSTER_CUTOFF_CHOICES = [
+  "★S+", "★S", "★A+", "★A", "SSS+", "SSS", "SS+", "SS", "S+", "S",
+];
+
+// 单项属性评级表（与 src/roster_pool.py 严格 1:1 零漂移，66/66 实拍样本零误差）
+export const ATTR_TIER_THRESHOLDS = [
+  { tier: "★S+", min: 4650 },
+  { tier: "★S", min: 4500 },
+  { tier: "★A+", min: 4350 },
+  { tier: "★A", min: 4200 },
+  { tier: "★B+", min: 4050 },
+  { tier: "★B", min: 3900 },
+  { tier: "★C+", min: 3750 },
+  { tier: "★C", min: 3600 },
+  { tier: "★D+", min: 3450 },
+  { tier: "★D", min: 3300 },
+  { tier: "★E+", min: 3150 },
+  { tier: "★E", min: 3000 },
+  { tier: "★F+", min: 2850 },
+  { tier: "★F", min: 2700 },
+  { tier: "★G+", min: 2500 },
+  { tier: "★G", min: 2300 },
+  { tier: "SSS+", min: 2100 },
+  { tier: "SSS", min: 1900 },
+  { tier: "SS+", min: 1700 },
+  { tier: "SS", min: 1500 },
+  { tier: "S+", min: 1200 },
+  { tier: "S", min: 1000 },
+  { tier: "A+", min: 800 },
+  { tier: "A", min: 650 },
+  { tier: "B+", min: 550 },
+  { tier: "B", min: 450 },
+  { tier: "C+", min: 350 },
+  { tier: "C", min: 250 },
+  { tier: "D+", min: 180 },
+  { tier: "D", min: 120 },
+  { tier: "E", min: 60 },
+  { tier: "F", min: 30 },
+  { tier: "G", min: 0 },
+];
+
+export function scoreToRosterTier(score) {
+  const s = Number(score || 0);
+  if (s <= 0) return "";
+  for (const row of ROSTER_TIER_THRESHOLDS) {
+    if (s >= row.min) return row.tier;
+  }
+  return "A";
+}
+
+export function attrValueToTier(val) {
+  const v = Number(val || 0);
+  if (v <= 0) return "";
+  for (const row of ATTR_TIER_THRESHOLDS) {
+    if (v >= row.min) return row.tier;
+  }
+  return "G";
+}
+
+export function rosterTierBadgeClass(tier) {
+  const t = String(tier || "").trim().toUpperCase();
+  if (t.startsWith("★SS") || t.startsWith("★SSS")) return "badge-roster-star-top";
+  if (t.startsWith("★")) return "badge-roster-star";
+  if (t === "SSS+") return "badge-roster-sssp";
+  if (t === "SSS") return "badge-roster-sss";
+  if (t === "SS+") return "badge-roster-ssp";
+  if (t === "SS") return "badge-roster-ss";
+  if (t === "S+") return "badge-roster-sp";
+  return "badge-blue";
+}
+
+export function attrTierBadgeHtml(val) {
+  const tier = attrValueToTier(val);
+  if (!tier) return "";
+  let cls = "attr-tier-low";
+  if (tier.startsWith("★")) cls = "attr-tier-star";
+  else if (tier === "SSS+" || tier === "SSS") cls = "attr-tier-sss";
+  else if (tier === "SS+" || tier === "SS") cls = "attr-tier-ss";
+  else if (tier === "S+" || tier === "S") cls = "attr-tier-s";
+  return `<span class="attr-tier-pill ${cls}" title="${esc(`属性评级 ${tier}`)}">${esc(tier)}</span>`;
+}
+
 const NOTE_TIER_META = {
   7: { name: "彩", cls: "badge-note-rainbow", color: "var(--note-rainbow-text, var(--purple))" },
   6: { name: "红", cls: "badge-note-red", color: "var(--red)" },

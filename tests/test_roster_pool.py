@@ -22,15 +22,114 @@ import roster_pool as rp
 
 class TestRosterPoolCore(unittest.TestCase):
     def test_tier_and_cutoff_resolution(self) -> None:
-        self.assertEqual(rp.infer_tier_from_score(11800), "SSS")
-        self.assertEqual(rp.infer_tier_from_score(10514), "SS+")
-        self.assertEqual(rp.infer_tier_from_score(10383), "SS")
-        self.assertEqual(rp.infer_tier_from_score(8500), "SS")
-        self.assertEqual(rp.infer_tier_from_score(7800), "S+")
-        self.assertEqual(rp.infer_tier_from_score(7070), "S")
-        self.assertEqual(rp.resolve_cutoff_min_score("SS"), 8500)
-        self.assertEqual(rp.resolve_cutoff_min_score("SS+"), 10500)
+        # 2026-12-24 雪原改版球员总分实机实锤点全覆盖
+        score_cases = [
+            (17500, "★SSS+"),
+            (16750, "★SSS"),
+            (16000, "★SS+"),
+            (15928, "★SS"),
+            (15133, "★S+"),
+            (14518, "★S+"),
+            (14492, "★S"),
+            (13802, "★S"),
+            (13724, "★A+"),
+            (13642, "★A+"),
+            (12307, "★A"),
+            (12040, "SSS+"),
+            (11500, "SSS+"),
+            (11294, "SSS"),
+            (10830, "SSS"),
+            (10797, "SSS"),
+            (10738, "SS+"),
+            (10014, "SS+"),
+            (9922, "SS"),
+            (9012, "SS"),
+            (8951, "S+"),
+            (8515, "S+"),
+            (6762, "S"),
+            (5500, "A+"),
+            (5499, "A"),
+        ]
+        for score, expected in score_cases:
+            with self.subTest(score=score):
+                self.assertEqual(rp.infer_tier_from_score(score), expected)
+
+        # 5 人小队编队总分评级（单人门槛 × 5）
+        self.assertEqual(rp.infer_team_tier_from_score(73177), "★S+")
+        self.assertEqual(rp.infer_team_tier_from_score(71284), "★S")
+        self.assertEqual(rp.infer_team_tier_from_score(69501), "★S")
+
+        # 停扫档位解析
+        self.assertEqual(rp.resolve_cutoff_min_score("SS"), 9000)
+        self.assertEqual(rp.resolve_cutoff_min_score("SS+"), 10000)
+        self.assertEqual(rp.resolve_cutoff_min_score("SSS"), 10750)
+        self.assertEqual(rp.resolve_cutoff_min_score("SSS+"), 11500)
+        self.assertEqual(rp.resolve_cutoff_min_score("★A"), 12250)
+        self.assertEqual(rp.resolve_cutoff_min_score("★S"), 13750)
         self.assertEqual(rp.resolve_cutoff_min_score("CUSTOM", 9200), 9200)
+
+    def test_attr_tier_66_real_samples(self) -> None:
+        # 2026-12-26 66 个实拍单项属性样本 66/66 零误差锁死回归
+        samples = [
+            (826, "A+"),
+            (1087, "S"), (1191, "S"),
+            (1247, "S+"), (1298, "S+"), (1312, "S+"), (1322, "S+"), (1336, "S+"),
+            (1340, "S+"), (1385, "S+"), (1400, "S+"), (1428, "S+"), (1466, "S+"), (1488, "S+"),
+            (1536, "SS"), (1569, "SS"), (1583, "SS"), (1609, "SS"), (1618, "SS"), (1638, "SS"),
+            (1760, "SS+"), (1766, "SS+"), (1814, "SS+"), (1826, "SS+"), (1827, "SS+"), (1862, "SS+"),
+            (1905, "SSS"), (1908, "SSS"), (1920, "SSS"), (1925, "SSS"), (1927, "SSS"), (1932, "SSS"),
+            (1939, "SSS"), (1954, "SSS"), (1999, "SSS"), (2019, "SSS"), (2053, "SSS"), (2073, "SSS"),
+            (2102, "SSS+"), (2131, "SSS+"), (2132, "SSS+"), (2192, "SSS+"), (2200, "SSS+"),
+            (2201, "SSS+"), (2202, "SSS+"), (2215, "SSS+"), (2219, "SSS+"), (2299, "SSS+"),
+            (2316, "★G"), (2385, "★G"), (2390, "★G"), (2428, "★G"),
+            (2570, "★G+"), (2584, "★G+"), (2615, "★G+"), (2678, "★G+"),
+            (3093, "★E"), (3124, "★E"),
+            (3247, "★E+"),
+            (3401, "★D"),
+            (3635, "★C"), (3730, "★C"), (3745, "★C"),
+            (3781, "★C+"),
+            (4008, "★B"),
+            (4487, "★A+"),
+        ]
+        self.assertEqual(len(samples), 66)
+        for val, expected in samples:
+            with self.subTest(val=val):
+                self.assertEqual(rp.infer_attr_tier(val), expected)
+
+    def test_normalize_roster_card_migrates_legacy_tier(self) -> None:
+        # 存量旧 tier（如 12307 旧 SSS、10797 旧 SS+、10383 旧 SS）规范化时自动按新版重算
+        c1 = rp.normalize_roster_card({"actor_id": 1041, "score": 12307, "tier": "SSS", "positions": ["PF"]})
+        self.assertEqual(c1["tier"], "★A")
+        c2 = rp.normalize_roster_card({"actor_id": 1020, "score": 10797, "tier": "SS+", "positions": ["C"]})
+        self.assertEqual(c2["tier"], "SSS")
+        c3 = rp.normalize_roster_card({"actor_id": 1013, "score": 10383, "tier": "SS", "positions": ["SF"]})
+        self.assertEqual(c3["tier"], "SS+")
+
+    def test_python_js_grade_tables_zero_drift(self) -> None:
+        import re
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        js_path = os.path.join(root, "dashboard", "js", "utils.js")
+        with open(js_path, "r", encoding="utf-8") as f:
+            js = f.read()
+
+        def _extract_pairs(const_name: str) -> list[tuple[str, int]]:
+            m = re.search(rf"export const {const_name}\s*=\s*\[(.*?)\];", js, re.S)
+            self.assertIsNotNone(m, f"{const_name} not found in dashboard/js/utils.js")
+            return [(t, int(v)) for t, v in re.findall(r'tier:\s*"([^"]+)",\s*min:\s*(\d+)', m.group(1))]
+
+        js_roster = _extract_pairs("ROSTER_TIER_THRESHOLDS")
+        py_roster = [(t, rp.ROSTER_TIER_THRESHOLDS[t]) for t in rp.ROSTER_TIER_ORDER]
+        self.assertEqual(js_roster, py_roster)
+
+        js_attr = _extract_pairs("ATTR_TIER_THRESHOLDS")
+        py_attr = [(t, rp.ATTR_TIER_THRESHOLDS[t]) for t in rp.ATTR_TIER_ORDER]
+        self.assertEqual(js_attr, py_attr)
+
+        m_cut = re.search(r"export const ROSTER_CUTOFF_CHOICES\s*=\s*\[(.*?)\];", js, re.S)
+        self.assertIsNotNone(m_cut)
+        js_cut = re.findall(r'"([^"]+)"', m_cut.group(1))
+        py_cut = [t for t in rp.CUTOFF_TIER_CHOICES if t != "CUSTOM"]
+        self.assertEqual(js_cut, py_cut)
 
     def test_positions_and_card_key(self) -> None:
         self.assertEqual(rp.normalize_positions(["小前", "控卫"]), ["PG", "SF"])

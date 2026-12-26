@@ -32,7 +32,7 @@ class TestRosterVisualScannerLogic(unittest.TestCase):
             "active": True,
             "phase_state": "waiting",
             "cutoff_tier": "SS",
-            "min_score": 8500,
+            "min_score": 9000,
         })
         self.assertEqual(len(s_wait), 1)
         self.assertEqual(s_wait[0]["left"], "跟拍球员")
@@ -73,7 +73,7 @@ class TestRosterVisualScannerLogic(unittest.TestCase):
             )
             sess = rvs.RosterVisualScanSession(
                 cutoff_tier="SS",
-                min_score=8500,
+                min_score=9000,
                 pool_path=pool_path,
                 use_layer2_hints=False,
             )
@@ -160,7 +160,7 @@ class TestRosterVisualScannerLogic(unittest.TestCase):
                 rvs.vp.raw_thumbs_similar = orig_sim
 
     def test_filter_on_and_mixed_order_block_authoritative_sweep(self) -> None:
-        sess = rvs.RosterVisualScanSession(cutoff_tier="SS", min_score=8500, use_layer2_hints=False)
+        sess = rvs.RosterVisualScanSession(cutoff_tier="SS", min_score=9000, use_layer2_hints=False)
         orig_load = rvs.load_and_prepare_frame
         orig_scan = rvs.scan_roster_list_frame
         orig_strip = rvs.extract_roster_viewport_strip
@@ -201,7 +201,7 @@ class TestRosterVisualScannerLogic(unittest.TestCase):
           1. 启动瞬间 phase_state 保持 scanning，连续 2 帧非列表页才切 waiting（避免已在界面时误报「请打开」）；
           2. 滑到低于门槛的非编队卡后立刻停手，下一张静态重复帧即可确认停扫完工（不卡在 streak=1）。
         """
-        sess = rvs.RosterVisualScanSession(cutoff_tier="SS", min_score=8500, use_layer2_hints=False)
+        sess = rvs.RosterVisualScanSession(cutoff_tier="SS", min_score=9000, use_layer2_hints=False)
         self.assertEqual(sess.get_status_snapshot()["phase_state"], "scanning")
 
         orig_load = rvs.load_and_prepare_frame
@@ -273,12 +273,12 @@ class TestRosterVisualScannerLogic(unittest.TestCase):
         self.assertEqual(len(top_map), 8)
         expected_top = {
             10514: (1046, "SS+", "全能", ["C"], True),
-            10383: (1013, "SS", "技巧", ["PG", "SF"], True),
-            10199: (1007, "SS", "速度", ["PG", "SG", "SF"], True),
-            10131: (1012, "SS", "速度", ["SF"], True),
-            10098: (1030, "SS", "速度", ["PG"], True),
-            10014: (1001, "SS", "力量", ["SF"], True),
-            10006: (1011, "SS", "技巧", ["SG"], True),
+            10383: (1013, "SS+", "技巧", ["PG", "SF"], True),
+            10199: (1007, "SS+", "速度", ["PG", "SG", "SF"], True),
+            10131: (1012, "SS+", "速度", ["SF"], True),
+            10098: (1030, "SS+", "速度", ["PG"], True),
+            10014: (1001, "SS+", "力量", ["SF"], True),
+            10006: (1011, "SS+", "技巧", ["SG"], True),
             9939: (1002, "SS", "技巧", ["PF"], True),
         }
         for sc_val, (aid, tier, style, pos, in_team) in expected_top.items():
@@ -299,8 +299,8 @@ class TestRosterVisualScannerLogic(unittest.TestCase):
             9696: (1017, "SS", "技巧", ["SF"], True),
             9379: (1018, "SS", "力量", ["SG"], True),
             9310: (1016, "SS", "技巧", ["PF"], True),
-            10247: (1046, "SS", "全能", ["PF", "C"], False),
-            10035: (1009, "SS", "技巧", ["PG"], False),
+            10247: (1046, "SS+", "全能", ["PF", "C"], False),
+            10035: (1009, "SS+", "技巧", ["PG"], False),
             9928: (1011, "SS", "技巧", ["SG"], False),
             7070: (1012, "S", "速度", ["SF"], False),
             7042: (1012, "S", "速度", ["SF"], False),

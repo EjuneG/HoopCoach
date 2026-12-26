@@ -1,5 +1,5 @@
 {
-  "updated_at": "2026-12-26 18:15",
+  "updated_at": "2026-12-26 19:30",
   "training_levels": [
     {
       "level": "Lv1",
@@ -3744,6 +3744,177 @@
         "icon": "建筑",
         "desc": "任一建筑达到15级时，触发满级营地建设奖励事件",
         "note": "单15满级事件"
+      }
+    ]
+  },
+  "grade_system": {
+    "summary": "2026-12-24 雪原版本重划了球员总分与单项属性评级：球员总分在 SSS+ 之上直接从 ★A 起排（10000 起严格每档 +750，5 人编队小队总分评级直接等于单人门槛 ×5）；单项属性在 SSS+ 之上则从 ★G 起排（★G=2300 / ★G+=2500 每档 +200，★F=2700 起收窄为每档 +150，已由 66 个实拍样本 66/66 零误差锁死）。",
+    "player_score_grades": [
+      {
+        "rank_lv": 28,
+        "tier": "★SSS+",
+        "min_score": 17500,
+        "team_5_min": 87500,
+        "evidence": "等差外推 (+750)"
+      },
+      {
+        "rank_lv": 27,
+        "tier": "★SSS",
+        "min_score": 16750,
+        "team_5_min": 83750,
+        "evidence": "等差外推 (+750)"
+      },
+      {
+        "rank_lv": 26,
+        "tier": "★SS+",
+        "min_score": 16000,
+        "team_5_min": 80000,
+        "evidence": "等差外推 (+750)"
+      },
+      {
+        "rank_lv": 25,
+        "tier": "★SS",
+        "min_score": 15250,
+        "team_5_min": 76250,
+        "evidence": "实拍 15928=★SS"
+      },
+      {
+        "rank_lv": 24,
+        "tier": "★S+",
+        "min_score": 14500,
+        "team_5_min": 72500,
+        "evidence": "实拍 14492=★S vs 14518~15133=★S+；编队 73177=★S+"
+      },
+      {
+        "rank_lv": 23,
+        "tier": "★S",
+        "min_score": 13750,
+        "team_5_min": 68750,
+        "evidence": "实拍 13724=★A+ vs 13802~14492=★S；编队 69501/71284=★S"
+      },
+      {
+        "rank_lv": 22,
+        "tier": "★A+",
+        "min_score": 13000,
+        "team_5_min": 65000,
+        "evidence": "实拍 13642/13682/13724=★A+"
+      },
+      {
+        "rank_lv": 21,
+        "tier": "★A",
+        "min_score": 12250,
+        "team_5_min": 61250,
+        "evidence": "实拍 12040=SSS+ vs 12307=★A (日志 rank_lv=21)"
+      },
+      {
+        "rank_lv": 20,
+        "tier": "SSS+",
+        "min_score": 11500,
+        "team_5_min": 57500,
+        "evidence": "实拍 11294=SSS vs 12040=SSS+"
+      },
+      {
+        "rank_lv": 19,
+        "tier": "SSS",
+        "min_score": 10750,
+        "team_5_min": 53750,
+        "evidence": "实拍 10738=SS+ vs 10797/10830(lv19)/11294=SSS"
+      },
+      {
+        "rank_lv": 18,
+        "tier": "SS+",
+        "min_score": 10000,
+        "team_5_min": 50000,
+        "evidence": "实拍 9922=SS vs 10014~10738(lv18)=SS+"
+      },
+      {
+        "rank_lv": 17,
+        "tier": "SS",
+        "min_score": 9000,
+        "team_5_min": 45000,
+        "evidence": "实拍 8951=S+ vs 9012(lv17)~9922=SS"
+      },
+      {
+        "rank_lv": 16,
+        "tier": "S+",
+        "min_score": 7750,
+        "team_5_min": 38750,
+        "evidence": "日志 8515(lv16)、实拍 8897~8951=S+"
+      },
+      {
+        "rank_lv": 15,
+        "tier": "S",
+        "min_score": 6500,
+        "team_5_min": 32500,
+        "evidence": "实拍 6762=S"
+      }
+    ],
+    "attr_grades": [
+      {
+        "tier": "★S+ / ★S",
+        "min_val": "4650 / 4500",
+        "step": "+150",
+        "evidence": "等差外推"
+      },
+      {
+        "tier": "★A+ / ★A",
+        "min_val": "4350 / 4200",
+        "step": "+150",
+        "evidence": "实拍 4487=★A+"
+      },
+      {
+        "tier": "★B+ / ★B",
+        "min_val": "4050 / 3900",
+        "step": "+150",
+        "evidence": "实拍 4008=★B"
+      },
+      {
+        "tier": "★C+ / ★C",
+        "min_val": "3750 / 3600",
+        "step": "+150",
+        "evidence": "实拍 3635/3730/3745=★C vs 3781=★C+"
+      },
+      {
+        "tier": "★D+ / ★D",
+        "min_val": "3450 / 3300",
+        "step": "+150",
+        "evidence": "实拍 3401=★D"
+      },
+      {
+        "tier": "★E+ / ★E",
+        "min_val": "3150 / 3000",
+        "step": "+150",
+        "evidence": "实拍 3093/3124=★E vs 3247=★E+"
+      },
+      {
+        "tier": "★F+ / ★F",
+        "min_val": "2850 / 2700",
+        "step": "+150",
+        "evidence": "2678 仍为 ★G+ → ★F=2700 锁死"
+      },
+      {
+        "tier": "★G+ / ★G",
+        "min_val": "2500 / 2300",
+        "step": "+200",
+        "evidence": "实拍 2299=SSS+ vs 2316~2428=★G；2570~2678=★G+"
+      },
+      {
+        "tier": "SSS+ / SSS",
+        "min_val": "2100 / 1900",
+        "step": "+200",
+        "evidence": "实拍 1905~2073=SSS；2102~2299=SSS+"
+      },
+      {
+        "tier": "SS+ / SS",
+        "min_val": "1700 / 1500",
+        "step": "+200",
+        "evidence": "实拍 1536~1638=SS；1760~1862=SS+"
+      },
+      {
+        "tier": "S+ / S / A+",
+        "min_val": "1200 / 1000 / 800",
+        "step": "300 / 200",
+        "evidence": "实拍 826=A+；1087/1191=S；1247~1488=S+"
       }
     ]
   }

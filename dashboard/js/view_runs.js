@@ -1,5 +1,5 @@
 import { STAT_LIST, state } from "./state.js";
-import { $, esc, avatarHtml, equipIcoHtml, computeRunRecords, noteTierName, triggerTempClass, hasSubstantialContent, setSoftLoading, swapContentSmoothly } from "./utils.js";
+import { $, esc, avatarHtml, equipIcoHtml, computeRunRecords, noteTierName, attrTierBadgeHtml, triggerTempClass, hasSubstantialContent, setSoftLoading, swapContentSmoothly } from "./utils.js";
 import { apiGet } from "./api.js";
 import {
   getPendingCelebrationsForRun,
@@ -682,7 +682,7 @@ export function renderSingleRunDetail(d, { animate = false } = {}) {
       <div class="stat-row">
         <div class="stat-row-top">
           <span class="stat-label">${esc(st.name)}</span>
-          <span class="stat-num"><strong>${val}</strong> <span style="color:var(--text-dim)">/ ${cap}</span></span>
+          <span class="stat-num">${attrTierBadgeHtml(val)}<strong>${val}</strong> <span style="color:var(--text-dim)">/ ${cap}</span></span>
         </div>
         <div class="stat-track"><div class="stat-fill ${fillCls}" style="width:${pct}%"></div></div>
       </div>

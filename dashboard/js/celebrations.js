@@ -1,5 +1,5 @@
 // 作战室轻彩蛋与高光纪念模块（零外部依赖 · 克制不打扰 · 支持一键静音）
-import { esc } from "./utils.js";
+import { esc, ROSTER_TIER_THRESHOLDS } from "./utils.js";
 
 const STORAGE_KEY = "lqsn_dash_celebrations_v1";
 const STORE_VERSION = 2;
@@ -7,15 +7,7 @@ const FRESH_TTL_MS = 20 * 60 * 1000;
 const BULK_IMPORT_POS_THRESHOLD = 3;
 const BULK_IMPORT_RAINBOW_THRESHOLD = 3;
 
-const TIER_THRESHOLDS = [
-  { tier: "SSS", min: 11500 },
-  { tier: "SS+", min: 10500 },
-  { tier: "SS", min: 8500 },
-  { tier: "S+", min: 7500 },
-  { tier: "S", min: 6500 },
-  { tier: "A+", min: 5500 },
-  { tier: "A", min: 0 },
-];
+const TIER_THRESHOLDS = ROSTER_TIER_THRESHOLDS;
 
 const PALETTES = {
   gold: ["#ffb703", "#ff5126", "#1b5bff", "#ffd166", "#fff1b8"],

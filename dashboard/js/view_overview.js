@@ -1,5 +1,16 @@
 import { state, hooks, STAT_LIST } from "./state.js";
-import { $, esc, avatarHtml, computeRunRecords, syncSlidingPill, swapContentSmoothly, setVerticalCollapse } from "./utils.js";
+import {
+  $,
+  esc,
+  avatarHtml,
+  computeRunRecords,
+  syncSlidingPill,
+  swapContentSmoothly,
+  setVerticalCollapse,
+  ROSTER_CUTOFF_CHOICES,
+  rosterTierBadgeClass,
+  attrTierBadgeHtml,
+} from "./utils.js";
 import { apiGet, loadCoreData } from "./api.js";
 import {
   syncCelebrationState,
@@ -915,15 +926,6 @@ const ROSTER_SOURCE_LABEL = {
   list_only: "列表跟拍",
 };
 
-function rosterTierBadgeClass(tier) {
-  const t = String(tier || "").toUpperCase();
-  if (t === "SSS") return "badge-roster-sss";
-  if (t === "SS+") return "badge-roster-ssp";
-  if (t === "SS") return "badge-roster-ss";
-  if (t === "S+") return "badge-roster-sp";
-  return "badge-blue";
-}
-
 function renderPosSuitBadges(card) {
   const positions = Array.isArray(card.positions) ? card.positions : [];
   const suit = (card.pos_suit && typeof card.pos_suit === "object") ? card.pos_suit : {};
@@ -946,7 +948,7 @@ function renderRosterToolbar(summary) {
 
   const hasRoster = Boolean(summary && summary.counts && summary.counts.active > 0);
   const activeCount = hasRoster ? Number(summary.counts.active || 0) : 0;
-  const cfg = (summary && summary.config) || { cutoff_tier: "SS", min_score: 8500 };
+  const cfg = (summary && summary.config) || { cutoff_tier: "SS", min_score: 9000 };
   const isScanning = Boolean(state.rosterLiveScan && state.rosterLiveScan.active);
 
   let curMode = state.rosterWallMode || "auto";
@@ -990,10 +992,13 @@ function renderRosterToolbar(summary) {
     </div>
   ` : "";
 
+  const tierChoices = (summary && Array.isArray(summary.cutoff_tier_choices) && summary.cutoff_tier_choices.length)
+    ? summary.cutoff_tier_choices
+    : ROSTER_CUTOFF_CHOICES;
   const tierSelectHtml = state.online ? `
     <select id="roster-cutoff-select" class="ctrl-select" title="跟拍收录与详情自动补全的最低段位（仅保留该段位及以上）">
-      ${["SSS", "SS+", "SS", "S+", "S"].map((t) =>
-        `<option value="${t}" ${cfg.cutoff_tier === t ? "selected" : ""}>≥ ${t}</option>`
+      ${tierChoices.map((t) =>
+        `<option value="${esc(t)}" ${cfg.cutoff_tier === t ? "selected" : ""}>≥ ${esc(t)}</option>`
       ).join("")}
     </select>
   ` : "";
@@ -1077,7 +1082,7 @@ function renderRosterLiveScanBar() {
   const cnt = Number((d && d.card_count) || 0);
   const inTeam = Number((d && d.in_team_count) || 0);
   const tier = (d && d.cutoff_tier) || "SS";
-  const minSc = Number((d && d.min_score) || 8500);
+  const minSc = Number((d && d.min_score) || 9000);
   const defaultActiveMsg = (d && d.phase_state === "waiting")
     ? `请切回游戏打开「注册球员」，慢滑至低于 ${tier}(${minSc}) 自动停`
     : `已开启跟拍，慢滑至低于 ${tier}(${minSc}) 自动停`;
@@ -1796,12 +1801,18 @@ function renderRosterDetailDrawer(drawerEl, visibleList, allCards, archivedCards
 
   const statsHtml = showStats ? `
     <div class="roster-drawer-stats">
-      ${STAT_LIST.map((st) => `
-        <div class="roster-stat-cell">
-          <span class="roster-stat-lbl">${esc(st.name)}</span>
-          <span class="roster-stat-val num">${Number(showStats[st.id] || 0).toLocaleString()}</span>
-        </div>
-      `).join("")}
+      ${STAT_LIST.map((st) => {
+        const sv = Number(showStats[st.id] || 0);
+        return `
+          <div class="roster-stat-cell">
+            <span class="roster-stat-lbl">${esc(st.name)}</span>
+            <div class="roster-stat-val-row">
+              ${attrTierBadgeHtml(sv)}
+              <span class="roster-stat-val num">${sv.toLocaleString()}</span>
+            </div>
+          </div>
+        `;
+      }).join("")}
     </div>
   ` : `<p class="panel-sub">在游戏中点开该球员详情页（已开启自动监听）即可自动补齐裸卡六维与技能。</p>`;
 
@@ -1902,9 +1913,15 @@ function renderRosterDetailDrawer(drawerEl, visibleList, allCards, archivedCards
       theme: "gold",
       palette: "gold",
     });
-  } else if (Number(card.score || 0) >= (isBlizzardRecord(card) ? 13500 : 11500)) {
+  } else if (Number(card.score || 0) >= 12250) {
     stampHtml = renderCelebrationStampHtml({
-      label: "SSS 殿堂卡",
+      label: `${card.tier || "★A"} 星级殿堂`,
+      theme: "rainbow",
+      palette: "rainbow",
+    });
+  } else if (Number(card.score || 0) >= 11500) {
+    stampHtml = renderCelebrationStampHtml({
+      label: "SSS+ 殿堂卡",
       theme: "rainbow",
       palette: "rainbow",
     });

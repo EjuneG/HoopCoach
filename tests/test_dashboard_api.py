@@ -693,7 +693,7 @@ class TestDashboardApiAndConcurrency(unittest.TestCase):
                 self.assertEqual(st_cfg, 200)
                 cfg_res = json.loads(raw_cfg.decode("utf-8"))
                 self.assertEqual(cfg_res["config"]["cutoff_tier"], "SS+")
-                self.assertEqual(cfg_res["config"]["min_score"], 10500)
+                self.assertEqual(cfg_res["config"]["min_score"], 10000)
 
                 # 3. POST /api/roster/image 缺图返回 400
                 st_img, _, _ = _raw_http_request(self.port, "POST", "/api/roster/image", json.dumps({}))

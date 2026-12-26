@@ -4655,7 +4655,14 @@ def format_hud_props_bar(state: dict) -> str:
     rank_v = int(state.get("rank", 0) or 0)
     tail = f" <span foreground='#fbbf24'>∑<b>{total_sum}</b></span>"
     if rank_v > 0:
-        r_col = "#f43f5e" if rank_v >= 9500 else ("#34d399" if rank_v >= 8500 else "#fde047")
+        if rank_v >= 12250:
+            r_col = "#f43f5e"  # ★A 及以上
+        elif rank_v >= 10750:
+            r_col = "#c084fc"  # SSS / SSS+
+        elif rank_v >= 9000:
+            r_col = "#34d399"  # SS / SS+
+        else:
+            r_col = "#fde047"
         tail += f" <span foreground='{r_col}'>⭐<b>{rank_v}</b></span>"
     return " ".join(parts) + tail
 

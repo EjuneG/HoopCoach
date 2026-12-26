@@ -7782,6 +7782,28 @@ details[open] > .cloud-sync-adv-inner {
   color: var(--text-muted);
 }
 
+.badge-roster-star-top {
+  background: linear-gradient(135deg, #ef4444, #f59e0b 58%, #fbbf24);
+  color: #ffffff;
+  border-color: rgba(185, 28, 28, 0.45);
+  box-shadow: 0 1px 4px rgba(239, 68, 68, 0.25);
+  font-weight: 800;
+}
+
+.badge-roster-star {
+  background: linear-gradient(135deg, #f97316, #eab308);
+  color: #ffffff;
+  border-color: rgba(217, 119, 6, 0.45);
+  font-weight: 800;
+}
+
+.badge-roster-sssp {
+  background: linear-gradient(135deg, #a855f7, #ec4899 55%, #38bdf8);
+  color: #ffffff;
+  border-color: transparent;
+  font-weight: 800;
+}
+
 .badge-roster-sss {
   background: linear-gradient(135deg, #c084fc, #38bdf8);
   color: #ffffff;
@@ -7945,10 +7967,71 @@ details[open] > .cloud-sync-adv-inner {
   color: var(--text-muted);
 }
 
+.roster-stat-val-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
 .roster-stat-val {
   font-size: 15px;
   font-weight: 800;
 }
+
+.attr-tier-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 5px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 800;
+  line-height: 1.35;
+  letter-spacing: 0.01em;
+  vertical-align: middle;
+  margin-right: 2px;
+  border: 1px solid transparent;
+}
+
+.attr-tier-star {
+  background: linear-gradient(135deg, rgba(239, 68, 68, 0.14), rgba(245, 158, 11, 0.22));
+  color: #b45309;
+  border-color: rgba(217, 119, 6, 0.45);
+}
+
+.attr-tier-sss {
+  background: color-mix(in srgb, #a855f7 14%, var(--surface));
+  color: #7e22ce;
+  border-color: color-mix(in srgb, #a855f7 38%, transparent);
+}
+
+.attr-tier-ss {
+  background: color-mix(in srgb, #f97316 14%, var(--surface));
+  color: #c2410c;
+  border-color: color-mix(in srgb, #f97316 36%, transparent);
+}
+
+.attr-tier-s {
+  background: color-mix(in srgb, #eab308 16%, var(--surface));
+  color: #a16207;
+  border-color: color-mix(in srgb, #eab308 38%, transparent);
+}
+
+.attr-tier-low {
+  background: var(--surface-3);
+  color: var(--text-muted);
+  border-color: var(--border);
+}
+
+:root[data-theme="dark"] .attr-tier-star {
+  background: linear-gradient(135deg, rgba(239, 68, 68, 0.26), rgba(245, 158, 11, 0.28));
+  color: #fde68a;
+  border-color: rgba(251, 191, 36, 0.48);
+}
+:root[data-theme="dark"] .attr-tier-sss { color: #d8b4fe; }
+:root[data-theme="dark"] .attr-tier-ss { color: #fdba74; }
+:root[data-theme="dark"] .attr-tier-s { color: #fde047; }
 
 .roster-drawer-skills {
   display: flex;

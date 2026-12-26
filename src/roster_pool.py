@@ -45,20 +45,92 @@ SKILL_CATALOG_PATH = os.path.join(DATA_DIR, "skill_catalog.json")
 
 SCHEMA_VERSION = 1
 
-# 段位 -> 最低评价分映射（2026-12-08 实机铁证：SS+ 10514 vs SS 10383，SS 9310 vs S 7070）
-ROSTER_TIER_ORDER: tuple[str, ...] = ("SSS", "SS+", "SS", "S+", "S", "A+", "A")
+# 球员总分评级 -> 最低评价分映射（2026-12-24 雪原改版实机截图 + 日志 rank_lv 全线交叉实锤：
+#   6762=S, 8515~8951=S+(lv16), 9012~9922=SS(lv17), 10014~10738=SS+(lv18),
+#   10797~11294=SSS(lv19), 12040=SSS+(lv20), 12307=★A(lv21), 13642~13724=★A+,
+#   13802~14492=★S, 14518~15133=★S+, 15928=★SS；10000 起严格每档 +750）
+ROSTER_TIER_ORDER: tuple[str, ...] = (
+    "★SSS+", "★SSS", "★SS+", "★SS", "★S+", "★S", "★A+", "★A",
+    "SSS+", "SSS", "SS+", "SS", "S+", "S", "A+", "A",
+)
 ROSTER_TIER_THRESHOLDS: dict[str, int] = {
-    "SSS": 11500,
-    "SS+": 10500,
-    "SS": 8500,
-    "S+": 7500,
+    "★SSS+": 17500,
+    "★SSS": 16750,
+    "★SS+": 16000,
+    "★SS": 15250,
+    "★S+": 14500,
+    "★S": 13750,
+    "★A+": 13000,
+    "★A": 12250,
+    "SSS+": 11500,
+    "SSS": 10750,
+    "SS+": 10000,
+    "SS": 9000,
+    "S+": 7750,
     "S": 6500,
     "A+": 5500,
     "A": 0,
 }
 
+# 日志内部整数字段 `rank_lv` -> 展示段位映射（2026-12-26 实机日志实锤 lv9/10/16/17/18/19/21）
+RANK_LV_TO_TIER: dict[int, str] = {
+    1: "G", 2: "G+", 3: "F", 4: "F+", 5: "E", 6: "E+", 7: "D", 8: "D+",
+    9: "C", 10: "C+", 11: "B", 12: "B+", 13: "A", 14: "A+", 15: "S", 16: "S+",
+    17: "SS", 18: "SS+", 19: "SSS", 20: "SSS+",
+    21: "★A", 22: "★A+", 23: "★S", 24: "★S+", 25: "★SS", 26: "★SS+", 27: "★SSS", 28: "★SSS+",
+}
+
+# 单项属性评级 -> 最低属性值映射（2026-12-26 66 个实拍样本 66/66 零误差锁死：
+#   S=1000, S+=1200, SS=1500, SS+=1700, SSS=1900, SSS+=2100(2299仍SSS+),
+#   ★G=2300(2316起), ★G+=2500(2570~2678), ★F=2700 起每档 +150：
+#   ★E=3000(3093/3124), ★E+=3150(3247), ★D=3300(3401), ★C=3600(3635~3745),
+#   ★C+=3750(3781), ★B=3900(4008), ★A+=4350(4487)）
+ATTR_TIER_ORDER: tuple[str, ...] = (
+    "★S+", "★S", "★A+", "★A", "★B+", "★B", "★C+", "★C",
+    "★D+", "★D", "★E+", "★E", "★F+", "★F", "★G+", "★G",
+    "SSS+", "SSS", "SS+", "SS", "S+", "S", "A+", "A",
+    "B+", "B", "C+", "C", "D+", "D", "E", "F", "G",
+)
+ATTR_TIER_THRESHOLDS: dict[str, int] = {
+    "★S+": 4650,
+    "★S": 4500,
+    "★A+": 4350,
+    "★A": 4200,
+    "★B+": 4050,
+    "★B": 3900,
+    "★C+": 3750,
+    "★C": 3600,
+    "★D+": 3450,
+    "★D": 3300,
+    "★E+": 3150,
+    "★E": 3000,
+    "★F+": 2850,
+    "★F": 2700,
+    "★G+": 2500,
+    "★G": 2300,
+    "SSS+": 2100,
+    "SSS": 1900,
+    "SS+": 1700,
+    "SS": 1500,
+    "S+": 1200,
+    "S": 1000,
+    "A+": 800,
+    "A": 650,
+    "B+": 550,
+    "B": 450,
+    "C+": 350,
+    "C": 250,
+    "D+": 180,
+    "D": 120,
+    "E": 60,
+    "F": 30,
+    "G": 0,
+}
+
 # 支持在界面/跟拍栏快速切换的停扫档位
-CUTOFF_TIER_CHOICES: tuple[str, ...] = ("SSS", "SS+", "SS", "S+", "S", "CUSTOM")
+CUTOFF_TIER_CHOICES: tuple[str, ...] = (
+    "★S+", "★S", "★A+", "★A", "SSS+", "SSS", "SS+", "SS", "S+", "S", "CUSTOM",
+)
 
 POS_ORDER: tuple[str, ...] = ("PG", "SG", "SF", "PF", "C")
 POS_CN_TO_CODE: dict[str, str] = {
@@ -122,9 +194,9 @@ SOURCE_PRIORITY: dict[str, int] = {
 
 DEFAULT_ROSTER_CONFIG: dict[str, Any] = {
     "cutoff_tier": "SS",
-    "min_score": 8500,
+    "min_score": 9000,
     "detail_filter_tier": "SS",
-    "detail_min_score": 8500,
+    "detail_min_score": 9000,
     "auto_capture_detail": True,
 }
 
@@ -241,12 +313,27 @@ def get_actor_meta(actor_id: int) -> dict[str, Any]:
 
 
 def infer_tier_from_score(score: int) -> str:
-    """根据评价分推算段位标签。"""
+    """根据新版（2026-12-24+）球员总分评价推算段位标签。"""
     s = int(score or 0)
     for tier in ROSTER_TIER_ORDER:
         if s >= ROSTER_TIER_THRESHOLDS[tier]:
             return tier
     return "A"
+
+
+def infer_team_tier_from_score(team_score: int, *, member_count: int = 5) -> str:
+    """根据编队小队总分推算段位（实拍验证：5 人编队门槛 = 单人门槛 × 5）。"""
+    cnt = max(1, int(member_count or 5))
+    return infer_tier_from_score(int(team_score or 0) // cnt)
+
+
+def infer_attr_tier(stat_val: int) -> str:
+    """根据新版（2026-12-24+）单项属性值推算属性评级标签（S～SSS+、★G～★S+）。"""
+    v = int(stat_val or 0)
+    for tier in ATTR_TIER_ORDER:
+        if v >= ATTR_TIER_THRESHOLDS[tier]:
+            return tier
+    return "G"
 
 
 def resolve_cutoff_min_score(tier: str, custom_min_score: int = 0) -> int:
@@ -751,7 +838,8 @@ def normalize_roster_card(raw: dict[str, Any]) -> dict[str, Any]:
         actor_name = str(meta.get("short_name") or meta.get("show_name") or "")
 
     score = int(raw.get("score") or 0)
-    tier = str(raw.get("tier") or "").strip().upper() or infer_tier_from_score(score)
+    # 始终以当前新版评级表按评价分实时重算，自动迁移旧版落盘段位（如 12307 旧 SSS -> ★A）
+    tier = infer_tier_from_score(score) if score > 0 else (str(raw.get("tier") or "").strip().upper() or "A")
     style = str(raw.get("style") or meta.get("style") or "").strip()
     positions = normalize_positions(raw.get("positions"))
     if not positions and meta.get("best_pos"):
@@ -1010,7 +1098,7 @@ def merge_roster_sweep(
     *,
     authoritative_sweep: bool = False,
     cutoff_tier: str = "SS",
-    min_score: int = 8500,
+    min_score: int = 9000,
     pool_path: Optional[str] = None,
     docs_dir: Optional[str] = None,
     runs_path: Optional[str] = None,
@@ -1478,6 +1566,11 @@ def summarize_roster_pool(
         "dirty": bool(data.get("dirty", False)),
         "dirty_reasons": list(data.get("dirty_reasons") or []),
         "config": _normalize_config(data.get("config")),
+        "tier_thresholds": [
+            {"tier": t, "min": int(ROSTER_TIER_THRESHOLDS[t])}
+            for t in ROSTER_TIER_ORDER
+        ],
+        "cutoff_tier_choices": [t for t in CUTOFF_TIER_CHOICES if t != "CUSTOM"],
         "counts": {
             "active": len(enriched_cards),
             "archived": len(archived),
@@ -1500,6 +1593,9 @@ __all__ = [
     "ROSTER_POOL_PATH",
     "ROSTER_TIER_ORDER",
     "ROSTER_TIER_THRESHOLDS",
+    "RANK_LV_TO_TIER",
+    "ATTR_TIER_ORDER",
+    "ATTR_TIER_THRESHOLDS",
     "CUTOFF_TIER_CHOICES",
     "POS_ORDER",
     "POS_CN_TO_CODE",
@@ -1515,6 +1611,8 @@ __all__ = [
     "resolve_actor_id_by_name",
     "get_actor_meta",
     "infer_tier_from_score",
+    "infer_team_tier_from_score",
+    "infer_attr_tier",
     "resolve_cutoff_min_score",
     "normalize_positions",
     "format_pos_sig",
