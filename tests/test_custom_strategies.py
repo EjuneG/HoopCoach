@@ -376,8 +376,13 @@ class TestCustomStrategies(unittest.TestCase):
         self.assertIn("自定义 · 自调商店流", app.cb_strategy.values)
         self.assertFalse(app._strategy_warn_frame.packed)
 
-        # 切到官方实验流派商店流时暖黄卡应展开
+        # 切到已转正的商店流时暖黄卡仍保持隐藏
         app.var_strategy.set(dict(lc.STRATEGY_OPTIONS)["store_flow"])
+        app._on_strategy_changed()
+        self.assertFalse(app._strategy_warn_frame.packed)
+
+        # 切到官方实验流派扭蛋流时暖黄卡应展开
+        app.var_strategy.set(dict(lc.STRATEGY_OPTIONS)["gacha_flow"])
         app._on_strategy_changed()
         self.assertTrue(app._strategy_warn_frame.packed)
 

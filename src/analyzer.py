@@ -866,7 +866,40 @@ def sanitize_run_id(log_tag: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_\-]", "_", s)
 
 
-def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dict | None:
+_ARCHETYPE_TO_STRATEGY = {
+    "training": "training_flow",
+    "store": "store_flow",
+    "gacha": "gacha_flow",
+    "minigame": "minigame_flow",
+}
+
+
+def _resolve_run_eval_strategy_name(
+    final_st: dict,
+    requested_strategy_name: str | None = None,
+) -> str:
+    """将请求策略名解析为单局实际评估策略 key；None/""/"auto" 时按阵容自然流派映射。"""
+    req = str(requested_strategy_name or "").strip()
+    if req and req.lower() != "auto":
+        return req
+    try:
+        import ev_engine as _ev
+        arch_info = _ev.detect_lineup_archetype(final_st, strategy=None)
+        det = str((arch_info or {}).get("detected_archetype") or "training").strip().lower()
+    except Exception:
+        det = "training"
+    return _ARCHETYPE_TO_STRATEGY.get(det, "training_flow")
+
+
+def build_single_run_archive(
+    item: dict,
+    seq_no: int,
+    lc,
+    strategy: dict | None,
+    *,
+    strategy_name: str | None = None,
+    strategy_cache: dict[str, dict] | None = None,
+) -> dict | None:
     """从单局拼接日志文本 seg 中提取汇总指标与完整逐回合时间线。"""
     seg = item["seg"]
     res = lc.extract_education_result_ranks(seg)
@@ -919,6 +952,24 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
     is_blizz = is_blizzard_chapter(ch_id)
     season_id = int(final_st.get("season_id", 2 if is_blizz else 1) or (2 if is_blizz else 1))
 
+    # 自动按阵容自然流派选择复盘评估策略（显式传入具体策略时严格尊重覆盖）
+    req_sname = str(strategy_name or "").strip()
+    is_auto_strategy = (strategy is None) or (req_sname.lower() == "auto")
+    if is_auto_strategy:
+        eval_sname = _resolve_run_eval_strategy_name(final_st, None)
+        if strategy_cache is not None and eval_sname in strategy_cache:
+            eff_strategy = strategy_cache[eval_sname]
+        else:
+            eff_strategy = lc.load_strategy(eval_sname)
+            if strategy_cache is not None:
+                strategy_cache[eval_sname] = eff_strategy
+    else:
+        eff_strategy = strategy
+        eval_sname = req_sname or str(eff_strategy.get("_strategy_key") or "").strip()
+        if not eval_sname:
+            cand_name = str(eff_strategy.get("name") or "").strip()
+            eval_sname = cand_name if cand_name in _ARCHETYPE_TO_STRATEGY.values() else "training_flow"
+
     # 1. 平时训练逐回合轨迹与 EV 损耗（周六加训仅在 weekend_timeline 计入匹配率，避免与平日 coach_match_pct 双计）
     t_match = 0
     t_top2 = 0
@@ -941,7 +992,7 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
         st = t["state"]
         is_wk_train = bool(t.get("is_weekend_train"))
         train_dist[c_idx] += 1
-        scored = lc.score_training_turn(st, t["cmds"], strategy)
+        scored = lc.score_training_turn(st, t["cmds"], eff_strategy)
         best = scored[0]
         chosen = next((x for x in scored if x["idx"] == c_idx), None)
         diff = round(best["score"] - chosen["score"], 1) if (chosen and best["score"] > chosen["score"]) else 0.0
@@ -1042,7 +1093,7 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
 
         if not is_wk_train and chosen and diff >= 12.0:
             shop_tip = lc.format_weekday_shop_tip(
-                st, best_ev=best["score"], strategy=strategy, scored_cmds=scored
+                st, best_ev=best["score"], strategy=eff_strategy, scored_cmds=scored
             )
             suboptimal_list.append({
                 "turn_no": t["turn_no"],
@@ -1073,7 +1124,7 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
         b_id, s_id = wt["chosen_act"]
         st = wt["state"]
         bldg_dist[b_id] += 1
-        wk_adv = lc.evaluate_weekend_and_shop(st, strategy)
+        wk_adv = lc.evaluate_weekend_and_shop(st, eff_strategy)
         best_act_raw = (wk_adv.get("blizzard_best_act") or wk_adv.get("best_act")) if is_blizz else wk_adv.get("best_act")
         best_act = tuple(best_act_raw) if best_act_raw else None
         base_kg_ev = round(float(wk_adv.get("base_keep_gold_ev", 0.0) or 0.0), 1)
@@ -1263,6 +1314,7 @@ def build_single_run_archive(item: dict, seq_no: int, lc, strategy: dict) -> dic
         "train_bingo_pct": round(train_bingo_count / train_coop_turns * 100, 1) if train_coop_turns > 0 else 0.0,
         "weekend_count": len(wk_turns),
         "weekend_match_pct": round(wk_match / max(1, len(wk_turns)) * 100, 1),
+        "eval_strategy_name": eval_sname,
         "building_dist": {str(k): v for k, v in bldg_dist.items()},
         "team_building_choices": blds,
         "store_buys": buys,
@@ -1553,7 +1605,7 @@ def _compute_seg_sig(seg_text: str) -> str:
 
 
 def extract_all_runs(
-    strategy_name: str = "training_flow",
+    strategy_name: str = "auto",
     force_rebuild: bool = False,
     log_dir: str | None = None,
 ) -> list[dict]:
@@ -1571,7 +1623,7 @@ def extract_all_runs(
 
 
 def _extract_all_runs_locked(
-    strategy_name: str = "training_flow",
+    strategy_name: str = "auto",
     force_rebuild: bool = False,
     log_dir: str | None = None,
 ) -> list[dict]:
@@ -1692,7 +1744,10 @@ def _extract_all_runs_locked(
                 pass
 
     import live_coach as lc
-    strategy = lc.load_strategy(strategy_name)
+    req_strategy_name = str(strategy_name or "auto").strip() or "auto"
+    is_auto_strategy = req_strategy_name.lower() == "auto"
+    strategy = None if is_auto_strategy else lc.load_strategy(req_strategy_name)
+    strategy_cache: dict[str, dict] = {}
 
     # 计算需要真正打开读取的最小日志集合：支持跨 3+ 文件续玩拼接，确保不丢弃前驱开局或中间段
     log_basenames = [os.path.basename(lp) for lp in logs]
@@ -1825,6 +1880,8 @@ def _extract_all_runs_locked(
             seq_no,
             lc,
             strategy,
+            strategy_name=req_strategy_name,
+            strategy_cache=strategy_cache,
         )
         if not res_built:
             return
@@ -2123,7 +2180,7 @@ def print_learning_report(runs: list[dict], *, chapter_cfg_id: int | None = None
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="LQSNCoach 历史战绩增量归档与复盘分析器")
-    parser.add_argument("--strategy", default="training_flow", help="策略名称")
+    parser.add_argument("--strategy", default="auto", help="策略名称（默认 auto 按每局阵容流派自动映射）")
     parser.add_argument("--rebuild", action="store_true", help="强制重新扫描全部原始日志并重建 archive/")
     parser.add_argument("--chapter", type=int, default=None, help="按 chapter_cfg_id 筛选展示（如 5/6/7）")
     args = parser.parse_args()

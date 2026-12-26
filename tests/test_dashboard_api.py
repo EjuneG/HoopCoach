@@ -1357,13 +1357,41 @@ class TestDashboardApiAndConcurrency(unittest.TestCase):
                     self.assertEqual(len(det["building_upgrade_events"]), 1)
                     self.assertEqual(det["building_upgrade_events"][0]["role"], "camp")
                     self.assertEqual((len(det["note_cold_resist_events"]), len(det["note_extra_scenario_events"])), (1, 1))
+                    self.assertTrue(det.get("lamp_icon", "").startswith("/assets/equips/11010_"))
                 elif rid == "12_01___10_00_00_r1":
-                    for k in ("building_upgrade_events", "blizzard_events", "note_cold_resist_events", "note_extra_scenario_events"):
+                    for k in ("building_upgrade_events", "blizzard_events", "note_cold_resist_events", "note_extra_scenario_events", "lamp_icon"):
                         self.assertNotIn(k, det)
                 elif rid == "12_24___14_58_09_r1":
                     self.assertEqual(det["building_upgrade_events"], [])
                 elif rid == "12_24___20_00_00_r1":
                     self.assertEqual(det["blizzard_total_count"], 1)
+
+    def test_run_detail_unmaxed_lamp_still_exposes_lamp_icon(self):
+        """雪原局携带薪火之灯(11010)但未满熟（不在 equip_max_turns 中）时，复盘详情仍应返回 lamp_icon，避免前端回退旧 SVG。"""
+        runs_payload = [
+            {
+                "run_id": "12_26___16_58_00_r1",
+                "seq_no": 1,
+                "final_rank": 10560,
+                "lineup": "希雅+望月",
+                "log": "12_26___16_58_00___log.txt",
+                "final_stats": {"101": 1392, "102": 2671},
+                "chapter_cfg_id": 6,
+                "season_id": 2,
+                "has_lamp": True,
+                "lamp_trammel": 93,
+                "equip_max_turns": {"12002": 7, "13002": 9},
+            },
+        ]
+        with open(self.detailed_runs_path, "w", encoding="utf-8") as f:
+            json.dump(runs_payload, f, ensure_ascii=False)
+        self.engine.invalidate_caches()
+
+        st_d, _, raw_d = _raw_http_request(self.port, "GET", "/api/run/12_26___16_58_00_r1")
+        self.assertEqual(st_d, 200)
+        det = json.loads(raw_d.decode("utf-8"))
+        self.assertNotIn("11010", det.get("equip_max_named") or {})
+        self.assertTrue(det.get("lamp_icon", "").startswith("/assets/equips/11010_"))
 
     def test_run_detail_direct_path_lru_cache_and_invalidation(self):
         """验证单局复盘 O(1) 直达路径绕开全目录扫盘、LRU 字节缓存命中、文件变更自动失效与旧命名回退。"""

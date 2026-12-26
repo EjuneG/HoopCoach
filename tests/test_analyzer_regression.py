@@ -924,6 +924,79 @@ class TestAnalyzerRegression(unittest.TestCase):
                 self.assertEqual([r["final_rank"] for r in runs], [10247, 9603])
                 self.assertEqual([r["seq_no"] for r in runs], [1, 2])
 
+    def test_resolve_run_eval_strategy_name_all_archetypes_and_override(self):
+        cases = [
+            # (main_char_id, teammate_char_ids, expected_auto_strategy)
+            (1041, [1045, 1011, 1019, 1038], "store_flow"),
+            (1003, [1004, 1008, 1021], "gacha_flow"),
+            (1015, [1017, 1018, 1022], "minigame_flow"),
+            (1001, [1002, 1005, 1007], "training_flow"),
+        ]
+        for main_cid, tm_cids, expected in cases:
+            st = {"main_char_id": main_cid, "teammate_char_ids": tm_cids}
+            self.assertEqual(az._resolve_run_eval_strategy_name(st, None), expected)
+            self.assertEqual(az._resolve_run_eval_strategy_name(st, ""), expected)
+            self.assertEqual(az._resolve_run_eval_strategy_name(st, "auto"), expected)
+            self.assertEqual(az._resolve_run_eval_strategy_name(st, "AUTO"), expected)
+            # 显式传入具体策略时必须尊重覆盖
+            self.assertEqual(az._resolve_run_eval_strategy_name(st, "training_flow"), "training_flow")
+            self.assertEqual(az._resolve_run_eval_strategy_name(st, "store_flow"), "store_flow")
+
+    def test_build_single_run_archive_auto_vs_explicit_strategy(self):
+        tm_block = (
+            "  team_mate_map = {\n"
+            "    [1] = {cfg_id = 1045, talent_tbl = {[1] = {key = 1, value = 1}}},\n"
+            "    [2] = {cfg_id = 1011, talent_tbl = {[1] = {key = 1, value = 1}}},\n"
+            "    [3] = {cfg_id = 1019, talent_tbl = {[1] = {key = 1, value = 1}}},\n"
+            "    [4] = {cfg_id = 1038, talent_tbl = {[1] = {key = 1, value = 1}}}\n"
+            "    },\n"
+        )
+        base_seg = _make_synthetic_run_text().replace("cfg_id = 1046", "cfg_id = 1041")
+        # 在开局快照后注入完整的岚山+白神/羽田/名雪/降旗商店流队友表
+        store_seg = base_seg.replace(
+            "  supactor_dict =",
+            tm_block + "  supactor_dict =",
+            1,
+        )
+        item = {"log": "store_test.txt", "end_log": "store_test.txt", "run_index": 1, "seg": store_seg}
+
+        # 1) auto 模式：自动识别为 store_flow，且实际以 store_flow 策略调用评分函数并写入 cache
+        cache: dict[str, dict] = {}
+        seen_keys: list[str] = []
+        orig_score = lc.score_training_turn
+
+        def _spy_score(st, cmds, strat):
+            seen_keys.append(str((strat or {}).get("_strategy_key") or ""))
+            return orig_score(st, cmds, strat)
+
+        with patch.object(lc, "score_training_turn", side_effect=_spy_score):
+            res_auto = az.build_single_run_archive(
+                item, seq_no=1, lc=lc, strategy=None, strategy_name="auto", strategy_cache=cache
+            )
+        self.assertIsNotNone(res_auto)
+        self.assertEqual(res_auto["summary"]["eval_strategy_name"], "store_flow")
+        self.assertEqual(res_auto["detail"]["eval_strategy_name"], "store_flow")
+        self.assertIn("store_flow", cache)
+        self.assertTrue(seen_keys and all(k == "store_flow" for k in seen_keys))
+
+        # 2) 显式传入 training_flow：尊重覆盖，写入 standard key 而非中文名
+        seen_keys.clear()
+        train_strat = lc.load_strategy("training_flow")
+        with patch.object(lc, "score_training_turn", side_effect=_spy_score):
+            res_explicit = az.build_single_run_archive(
+                item, seq_no=1, lc=lc, strategy=train_strat, strategy_name="training_flow"
+            )
+        self.assertIsNotNone(res_explicit)
+        self.assertEqual(res_explicit["summary"]["eval_strategy_name"], "training_flow")
+        self.assertEqual(res_explicit["detail"]["eval_strategy_name"], "training_flow")
+        self.assertTrue(seen_keys and all(k == "training_flow" for k in seen_keys))
+
+        # 3) 显式传入策略 dict 但不传 strategy_name：应读取 _strategy_key 而非中文展示名
+        store_strat = lc.load_strategy("store_flow")
+        res_dict_only = az.build_single_run_archive(item, seq_no=1, lc=lc, strategy=store_strat)
+        self.assertIsNotNone(res_dict_only)
+        self.assertEqual(res_dict_only["summary"]["eval_strategy_name"], "store_flow")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9406,53 +9406,178 @@ tr.note-row-rainbow.is-holo-flash td {
   background: var(--red-soft);
 }
 
-/* 状态横幅与撤销条 */
-.cs-status-banner {
-  padding: 8px 12px;
-  border-radius: 10px;
-  font-size: 12.5px;
+/* 顶层悬浮 Toast（popover="manual" 不挤占页面流，悬停/聚焦暂停计时，可一键关闭或撤销） */
+.cs-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.cs-toast-region {
+  position: fixed;
+  inset: auto 0 0 0;
+  pointer-events: none;
+  z-index: 90;
+}
+
+.cs-toast {
+  position: fixed;
+  inset: auto auto max(20px, env(safe-area-inset-bottom, 20px)) 50%;
+  margin: 0;
+  transform: translate(-50%, 10px);
+  display: none;
+  align-items: center;
+  gap: 10px;
+  max-width: min(520px, calc(100vw - 28px));
+  padding: 9px 10px 9px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background: #162238;
+  color: #f4f8ff;
+  box-shadow: 0 10px 28px rgba(8, 15, 30, 0.28), 0 2px 6px rgba(8, 15, 30, 0.16);
+  font-size: 13px;
   font-weight: 600;
   line-height: 1.45;
-  border: 1px solid var(--border);
-  background: var(--surface-3);
-  color: var(--text);
+  pointer-events: auto;
+  opacity: 0;
+  transition: opacity 0.18s ease, transform 0.18s var(--ease-snappy), display 0.18s, overlay 0.18s;
+  transition-behavior: allow-discrete;
 }
 
-.cs-status-banner.is-info {
-  background: var(--accent-soft);
-  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
-  color: var(--accent-deep);
+.cs-toast:is(:popover-open, .is-open) {
+  display: inline-flex;
+  opacity: 1;
+  transform: translate(-50%, 0);
 }
 
-[data-theme="dark"] .cs-status-banner.is-info {
-  color: #b7d3ff;
+@starting-style {
+  .cs-toast:is(:popover-open, .is-open) {
+    opacity: 0;
+    transform: translate(-50%, 10px);
+  }
 }
 
-.cs-status-banner.is-ok {
-  background: var(--green-soft);
-  border-color: color-mix(in srgb, var(--mint) 36%, transparent);
-  color: var(--green);
+.cs-toast.is-ok {
+  border-color: color-mix(in srgb, var(--mint) 48%, rgba(255, 255, 255, 0.18));
 }
 
-.cs-status-banner.is-warn {
-  background: var(--gold-soft);
-  border-color: color-mix(in srgb, var(--gold) 44%, transparent);
-  color: var(--gold-text);
+.cs-toast.is-warn {
+  border-color: color-mix(in srgb, var(--gold) 58%, rgba(255, 255, 255, 0.18));
 }
 
-.cs-undo-bar {
+[data-theme="dark"] .cs-toast {
+  background: #1a2a47;
+  border-color: rgba(148, 184, 255, 0.32);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+}
+
+.cs-toast-text {
+  min-width: 0;
+  word-break: break-word;
+}
+
+.cs-toast-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.cs-toast-action {
+  appearance: none;
+  padding: 4px 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(122, 178, 255, 0.42);
+  background: rgba(90, 150, 255, 0.22);
+  color: #cfe3ff;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 800;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.cs-toast-action:hover {
+  background: rgba(90, 150, 255, 0.34);
+  color: #ffffff;
+}
+
+.cs-toast-close {
+  appearance: none;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  border: none;
+  background: transparent;
+  color: rgba(226, 236, 255, 0.72);
+  font-size: 13px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.cs-toast-close:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+}
+
+/* 内联同步我的换卡码条 & 清空二次确认 */
+.cs-inline-import-bar {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
-  padding: 8px 12px;
+  padding: 9px 12px;
   border-radius: 10px;
-  background: var(--green-soft);
-  border: 1px solid color-mix(in srgb, var(--mint) 36%, transparent);
-  color: var(--green);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-3);
+}
+
+.cs-inline-import-label {
+  font-size: 12px;
+  font-weight: 800;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.cs-inline-import-bar .ctrl-input {
+  min-width: 180px;
+  height: 30px;
   font-size: 12.5px;
+  padding: 0 10px;
+}
+
+.cs-clear-confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 6px 2px 9px;
+  border-radius: 8px;
+  background: var(--red-soft);
+  border: 1px solid color-mix(in srgb, var(--red) 38%, transparent);
+  color: var(--red);
+  font-size: 12px;
   font-weight: 700;
+}
+
+.cs-danger-confirm-btn {
+  background: var(--red);
+  border-color: var(--red);
+  color: #ffffff;
+}
+
+.cs-danger-confirm-btn:hover {
+  filter: brightness(0.94);
 }
 
 /* 拖拽高亮态（清晰明确） */
@@ -9534,11 +9659,6 @@ tr.note-row-rainbow.is-holo-flash td {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-}
-
-.cs-step2-actions .cs-code-import-row {
-  width: 250px;
-  max-width: 100%;
 }
 
 /* 原生 Popover 次级动作菜单（遵循 Modern Web Guidance：渐进增强锚点定位 + 安全降级） */
@@ -9943,9 +10063,7 @@ tr.note-row-rainbow.is-holo-flash td {
 }
 
 .cs-tile:focus-visible,
-.cs-trade-chip:focus-visible,
-.cs-friend-item:focus-visible,
-.cs-inline-name-input:focus-visible {
+.cs-trade-chip:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -10010,222 +10128,47 @@ tr.note-row-rainbow.is-holo-flash td {
   color: #0e1420;
 }
 
-/* 下半区双栏工作台（左朋友池 / 右撮合台） */
-.cs-workbench {
-  display: grid;
-  grid-template-columns: 260px minmax(0, 1fr);
-  gap: 16px;
-  align-items: start;
-}
-
-.cs-friends-panel {
-  position: sticky;
-  top: 76px;
-  max-height: calc(100vh - 96px);
-  display: flex;
-  flex-direction: column;
-  gap: 11px;
-  padding: 15px 16px;
-}
-
-.cs-friends-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 8px;
-}
-
+/* 即时对换主舞台（单栏无常驻朋友卡册） */
 .cs-panel-sub-title {
   margin: 0;
-  font-size: 14.5px;
+  font-size: 15px;
   font-weight: 800;
   color: var(--text);
   line-height: 1.25;
 }
 
-.cs-code-import-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
+.cs-partner-idle {
+  gap: 12px;
 }
 
-.cs-code-import-row .ctrl-input {
-  min-width: 0;
-  height: 30px;
-  font-size: 12px;
-  padding: 0 9px;
-}
-
-.cs-friends-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  overflow-y: auto;
-  padding-right: 2px;
-}
-
-.cs-friends-empty {
-  padding: 18px 12px;
-  border-radius: 10px;
-  border: 1px dashed var(--border-strong);
-  background: var(--surface-3);
-  color: var(--text-muted);
-  font-size: 12px;
-  text-align: center;
-  line-height: 1.55;
-}
-
-.cs-friend-item {
-  appearance: none;
-  width: 100%;
-  text-align: left;
-  padding: 9px 11px;
-  border-radius: 10px;
-  border: 1px solid var(--border);
-  background: var(--surface-3);
-  color: var(--text);
-  font-family: inherit;
-  cursor: pointer;
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  transition: background-color 0.13s ease, border-color 0.13s ease, box-shadow 0.13s ease, transform 85ms ease;
-}
-
-.cs-friend-item:hover {
-  background: var(--surface-2);
-  border-color: var(--border-strong);
-}
-
-.cs-friend-item:active {
-  transform: scale(0.985);
-}
-
-.cs-friend-item.active {
-  background: var(--surface);
-  border-color: var(--accent);
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 26%, transparent), var(--card-shadow-sm);
-}
-
-[data-theme="dark"] .cs-friend-item.active {
-  background: var(--surface-2);
-  border-color: var(--accent);
-  box-shadow: 0 0 0 1px rgba(77, 141, 255, 0.34);
-}
-
-.cs-friend-item-top {
+.cs-partner-idle-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-}
-
-.cs-friend-item-name {
-  font-size: 13px;
-  font-weight: 800;
-  color: var(--text);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.cs-friend-item-prog {
-  font-size: 11.5px;
-  font-weight: 700;
-  color: var(--text-dim);
-  font-variant-numeric: tabular-nums;
-  flex-shrink: 0;
-}
-
-.cs-friend-item-bottom {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-
-.cs-fr-badge {
-  display: inline-flex;
-  align-items: center;
-  font-size: 11px;
-  font-weight: 700;
-  padding: 1px 7px;
-  border-radius: 6px;
-  line-height: 1.45;
-  font-variant-numeric: tabular-nums;
-}
-
-.cs-fr-badge.is-good {
-  background: var(--green-soft);
-  color: var(--green);
-}
-
-.cs-fr-badge.is-want {
-  background: var(--accent-soft);
-  color: var(--accent);
-}
-
-.cs-fr-badge.is-give {
-  background: var(--gold-soft);
-  color: var(--gold-text);
-}
-
-.cs-fr-badge.is-muted {
-  background: var(--surface-2);
-  color: var(--text-dim);
-}
-
-/* 右侧撮合主舞台 */
-.cs-stage-wrap {
-  min-width: 0;
-}
-
-.cs-empty-stage {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  text-align: center;
-  padding: 40px 24px;
-  gap: 12px;
-  border-style: dashed;
-  border-color: var(--border-strong);
-  transition: border-color 0.16s ease, background-color 0.16s ease, box-shadow 0.16s ease;
-}
-
-.cs-empty-stage-orb {
-  width: 52px;
-  height: 52px;
-  border-radius: 15px;
-  background: var(--accent-soft);
-  border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 25px;
-}
-
-.cs-empty-stage-title {
-  margin: 0;
-  font-size: 16px;
-  font-weight: 800;
-  color: var(--text);
-}
-
-.cs-empty-stage-desc {
-  margin: 0;
-  max-width: 560px;
-  font-size: 13px;
-  color: var(--text-muted);
-  line-height: 1.6;
-}
-
-.cs-empty-stage-actions {
-  display: flex;
-  align-items: center;
-  justify-content: center;
   gap: 10px;
   flex-wrap: wrap;
-  margin-top: 4px;
+}
+
+.cs-partner-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cs-partner-input-row.is-switch {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-3);
+}
+
+.cs-partner-input-row .ctrl-input {
+  flex: 1 1 260px;
+  min-width: 0;
+  height: 34px;
+  font-size: 13px;
+  padding: 0 11px;
 }
 
 .cs-stage-panel {
@@ -10235,7 +10178,7 @@ tr.note-row-rainbow.is-holo-flash td {
   transition: border-color 0.16s ease, background-color 0.16s ease, box-shadow 0.16s ease;
 }
 
-.cs-friend-bar {
+.cs-partner-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -10245,37 +10188,37 @@ tr.note-row-rainbow.is-holo-flash td {
   border-bottom: 1px solid var(--border);
 }
 
-.cs-friend-bar-left {
+.cs-partner-bar-left {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 9px;
   flex-wrap: wrap;
   min-width: 0;
 }
 
-.cs-inline-name-input {
-  height: 31px;
-  width: 150px;
-  max-width: 100%;
-  padding: 0 9px;
+.cs-partner-badge {
+  width: 28px;
+  height: 28px;
   border-radius: 8px;
-  border: 1px solid transparent;
-  background: var(--surface-3);
-  color: var(--text);
-  font-family: inherit;
-  font-size: 14.5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent);
+  font-size: 14px;
+  font-weight: 900;
+  flex-shrink: 0;
+}
+
+.cs-partner-headline {
+  font-size: 15px;
   font-weight: 800;
-  transition: border-color 0.14s ease, background-color 0.14s ease;
+  color: var(--text);
 }
 
-.cs-inline-name-input:hover {
-  border-color: var(--border-strong);
-}
-
-.cs-inline-name-input:focus {
-  border-color: var(--accent);
-  background: var(--surface);
-  outline: none;
+.cs-partner-headline strong {
+  color: var(--accent);
 }
 
 .cs-meta-pill {
@@ -10291,7 +10234,7 @@ tr.note-row-rainbow.is-holo-flash td {
   font-variant-numeric: tabular-nums;
 }
 
-.cs-friend-bar-actions {
+.cs-partner-bar-actions {
   display: flex;
   align-items: center;
   gap: 7px;
@@ -10409,6 +10352,11 @@ tr.note-row-rainbow.is-holo-flash td {
   gap: 6px;
 }
 
+.cs-paste-btn.is-paste-active {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border-strong));
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+}
+
 .cs-kbd {
   display: inline-flex;
   align-items: center;
@@ -10421,6 +10369,15 @@ tr.note-row-rainbow.is-holo-flash td {
   font-size: 10.5px;
   font-weight: 700;
   line-height: 1.55;
+}
+
+.cs-kbd[hidden] {
+  display: none;
+}
+
+.cs-paste-btn.is-paste-active .cs-kbd {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border-strong));
+  color: var(--accent);
 }
 
 /* 原生语义 <progress> 进度条（遵循 Modern Web Guidance：appearance:none + 独立伪元素规则） */
@@ -11144,23 +11101,6 @@ tr.note-row-rainbow.is-holo-flash td {
 }
 
 /* 换卡视图响应式适配 */
-@media (max-width: 1160px) {
-  .cs-workbench {
-    grid-template-columns: 240px minmax(0, 1fr);
-  }
-}
-
-@media (max-width: 960px) {
-  .cs-workbench {
-    grid-template-columns: 1fr;
-  }
-  .cs-friends-panel {
-    position: relative;
-    top: auto;
-    max-height: 320px;
-  }
-}
-
 @media (max-width: 720px) {
   .cs-tier-cols {
     grid-template-columns: 1fr;

@@ -1805,9 +1805,9 @@ class TestShopChecklistAndZeroNoiseHUD(unittest.TestCase):
         st["gold"] = 260
         st["store_items"] = [{"id": 1061, "num": 1, "price": 40}]
 
-        for key, exp_name in (("store_flow", "商店流"), ("gacha_flow", "扭蛋流"), ("minigame_flow", "小游戏流")):
+        for key, exp_name in (("store_flow", ""), ("gacha_flow", "扭蛋流"), ("minigame_flow", "小游戏流")):
             strat = lc.load_strategy(key)
-            # 控制台保留识别能力
+            # 控制台保留识别能力（商店流已转正返回空串，扭蛋/小游戏流保留实验版短名）
             self.assertEqual(hud_badges.get_experimental_strategy_label(strat), exp_name)
             # 局内全视图模式零流派/实验版噪音
             for mode in ("ycjm01", "ycjm02", "store"):

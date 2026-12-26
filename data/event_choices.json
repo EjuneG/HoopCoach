@@ -2581,7 +2581,7 @@
     "name": "瓶中青芽·二",
     "branches": {
       "1": {
-        "count": 1,
+        "count": 2,
         "effect_id": 1,
         "ps": 0,
         "coins": 0,
@@ -2670,7 +2670,7 @@
     "name": "不经意的惊艳",
     "branches": {
       "2": {
-        "count": 1,
+        "count": 2,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -2739,7 +2739,7 @@
     "name": "烘干机的香气",
     "branches": {
       "2": {
-        "count": 1,
+        "count": 2,
         "effect_id": 7218,
         "ps": 0,
         "coins": 0,
@@ -2774,6 +2774,51 @@
         "ps": 10,
         "coins": 0,
         "props": {},
+        "max_props": {}
+      }
+    }
+  },
+  "100157": {
+    "name": "合脚的护踝",
+    "branches": {
+      "2": {
+        "count": 1,
+        "effect_id": 7227,
+        "ps": 0,
+        "coins": 0,
+        "props": {
+          "103": 10
+        },
+        "max_props": {}
+      }
+    }
+  },
+  "100149": {
+    "name": "家政课的余温",
+    "branches": {
+      "2": {
+        "count": 1,
+        "effect_id": 7219,
+        "ps": 0,
+        "coins": 0,
+        "props": {
+          "103": 5
+        },
+        "max_props": {}
+      }
+    }
+  },
+  "100238": {
+    "name": "本能反应",
+    "branches": {
+      "1": {
+        "count": 1,
+        "effect_id": 7308,
+        "ps": 0,
+        "coins": 0,
+        "props": {
+          "102": 5
+        },
         "max_props": {}
       }
     }

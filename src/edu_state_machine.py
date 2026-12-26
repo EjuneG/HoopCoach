@@ -155,11 +155,15 @@ _RE_DOUMEKI_1 = re.compile(
 # 解决实机 team_mate_map.talent_tbl 不下发 5 位心结 ID 导致 1★/2★ 技能（千圣/羽濑川/先斗/卧云/和歌/野上/春澄/近江/和泉）与 Lv1..7 核心天赋漏识的问题。
 # 仅针对扭蛋流角色白名单触发，严格保证训练流角色 0.000 零漂移。
 _GACHA_EFFECT_STAR_CIDS = frozenset({1003, 1004, 1008, 1021, 1025, 1027, 1029, 1032, 1033, 1036, 1037})
+# 商店流核心全员（含陪练）1★/2★ 心结效果块白名单：实机日志已核验 1038001/1038002(降旗)、1019001/1019002(名雪)、
+# 1047001/1047002(日向) 严格按 <cid>001/<cid>002 下发，0★ 角色(1011/1041/1045)不含对应 ID 零误判，
+# 且训练流下 calc_store_lineup_mult 恒返回 1.0 严保 0.000 零漂移。
+_STORE_EFFECT_STAR_CIDS = frozenset({1006, 1010, 1011, 1019, 1023, 1026, 1038, 1040, 1041, 1045, 1047})
 # 商店流角色中需从 effect_list (source_type=3) 同步核心天赋等级的白名单（1047 日向巡：104701..104707 -> Lv1..7）
 _STORE_CORE_EFFECT_TO_LV: dict[int, tuple[int, int]] = {
     **{104700 + lv: (1047, lv) for lv in range(1, 8)},  # 日向 巡 1047: 104701..104707 (购物返钱)
 }
-_EFFECT_SRC3_WATCH_CIDS = _GACHA_EFFECT_STAR_CIDS | frozenset({1047})
+_EFFECT_SRC3_WATCH_CIDS = _GACHA_EFFECT_STAR_CIDS | _STORE_EFFECT_STAR_CIDS
 _RE_CHAR_EFFECT_SRC3 = re.compile(
     r"effect_cfg_id\s*=\s*(\d+)\b[^{}]*source_data\s*=\s*\{\s*source_id\s*=\s*(\d+)\s*,\s*source_type\s*=\s*3\s*\}",
     re.S,
@@ -1414,8 +1418,12 @@ def update_state_from_token(state: dict, tok: str):
                     state["supactor_trammel"][BLIZZARD_LAMP_CFG_ID] = lt
                 else:
                     state["supactor_trammel"].setdefault(BLIZZARD_LAMP_CFG_ID, 0)
-        # 雪原局外强化节点下界反推（source_type = 4 的 9957xxx/9958xxx/9959xxx 效果）：
-        # 仅在面板回包尚未下发真实 season_enhance_total_lv 时作为保守下界回退，一旦下发真实值则以真实值为准。
+        # 雪原局外强化总等级解码（source_type = 4 的 9957xxx/9958xxx/9959xxx 效果）：
+        # 2026-12-26 5 份实机日志（tlv=45/54/72/84/96/110）0 误差实锤：
+        # 6 槽属性强化固定编码为 9958001..9958100 (槽30, 1..100)、9958101..9958200 (槽31, 1..100)、
+        # 9958201..9958300 (槽32, 1..100)、9958301..9958390 (槽33, 1..90)、9958391..9958480 (槽34, 1..90)、
+        # 9958481..9958570 (槽35, 1..90)，6 槽上限之和恰为 570（即强化树满级），求和即精确 total_lv；
+        # 同时叠加里程碑节点 9957004(40)/9957062(50)/9957019·20·23(100)/9957039(110) 下界兜底。
         if "source_type = 4" in tok and ("9957" in tok or "9958" in tok or "9959" in tok):
             s4_set = state.setdefault("_blizzard_enhance_s4_eids", set())
             found_s4 = False
@@ -1424,6 +1432,28 @@ def update_state_from_token(state: dict, tok: str):
                 found_s4 = True
             if found_s4:
                 cur_inf = int(state.get("season_enhance_total_lv_inferred") or 0)
+                slot_lvs: dict[int, int] = {}
+                for eid_s4 in s4_set:
+                    if 9958001 <= eid_s4 <= 9958100:
+                        slot_lvs[30] = max(slot_lvs.get(30, 0), eid_s4 - 9958000)
+                    elif 9958101 <= eid_s4 <= 9958200:
+                        slot_lvs[31] = max(slot_lvs.get(31, 0), eid_s4 - 9958100)
+                    elif 9958201 <= eid_s4 <= 9958300:
+                        slot_lvs[32] = max(slot_lvs.get(32, 0), eid_s4 - 9958200)
+                    elif 9958301 <= eid_s4 <= 9958390:
+                        slot_lvs[33] = max(slot_lvs.get(33, 0), eid_s4 - 9958300)
+                    elif 9958391 <= eid_s4 <= 9958480:
+                        slot_lvs[34] = max(slot_lvs.get(34, 0), eid_s4 - 9958390)
+                    elif 9958481 <= eid_s4 <= 9958570:
+                        slot_lvs[35] = max(slot_lvs.get(35, 0), eid_s4 - 9958480)
+                if slot_lvs:
+                    cur_inf = max(cur_inf, sum(slot_lvs.values()))
+                if 9957039 in s4_set:
+                    cur_inf = max(cur_inf, 110)
+                if (9957019 in s4_set) or (9957020 in s4_set) or (9957023 in s4_set):
+                    cur_inf = max(cur_inf, 100)
+                if 9957062 in s4_set:
+                    cur_inf = max(cur_inf, 50)
                 if 9957004 in s4_set or len(s4_set) >= 6:
                     cur_inf = max(cur_inf, 40)
                 if cur_inf > 0:
@@ -1551,8 +1581,8 @@ def update_state_from_token(state: dict, tok: str):
         elif _RE_DOUMEKI_1.search(tok):
             state["char_talents"].setdefault(1013, {})[10131] = 1
 
-    # 实机同步识别扭蛋流全员 1★/2★ 心结 (<cid>001/<cid>011、 <cid>002/<cid>012/<cid>022) 与核心天赋 Lv1..7：
-    # 2026-12-11 12_10 实机日志 + Issue #27 实机日志交叉验证（source_type = 3 角色效果源精确绑定）。
+    # 实机同步识别扭蛋流与商店流全员 1★/2★ 心结 (<cid>001/<cid>011、 <cid>002/<cid>012/<cid>022) 与核心天赋 Lv1..7：
+    # 2026-12-11 12_10 + Issue #27 + 2026-12-26 商店流实机日志交叉验证（source_type = 3 角色效果源精确绑定）。
     if "effect_cfg_id" in tok and "source_type = 3" in tok:
         for eff_m in _RE_CHAR_EFFECT_SRC3.finditer(tok):
             ecid = int(eff_m.group(1))
@@ -1560,17 +1590,16 @@ def update_state_from_token(state: dict, tok: str):
             if src_cid not in _EFFECT_SRC3_WATCH_CIDS:
                 continue
             tmap_g = state["char_talents"].setdefault(src_cid, {})
-            if src_cid in _GACHA_EFFECT_STAR_CIDS:
-                if ecid in (src_cid * 1000 + 2, src_cid * 1000 + 12, src_cid * 1000 + 22):
-                    tmap_g[src_cid * 10 + 1] = 1
-                    tmap_g[src_cid * 10 + 2] = 1
-                elif ecid in (src_cid * 1000 + 1, src_cid * 1000 + 11):
-                    tmap_g[src_cid * 10 + 1] = 1
-                else:
-                    lv_pair = _GACHA_CORE_EFFECT_TO_LV.get(ecid)
-                    if lv_pair is not None and lv_pair[0] == src_cid:
-                        core_tid = src_cid * 100 + 1
-                        tmap_g[core_tid] = max(int(tmap_g.get(core_tid, 0) or 0), lv_pair[1])
+            if ecid in (src_cid * 1000 + 2, src_cid * 1000 + 12, src_cid * 1000 + 22):
+                tmap_g[src_cid * 10 + 1] = 1
+                tmap_g[src_cid * 10 + 2] = 1
+            elif ecid in (src_cid * 1000 + 1, src_cid * 1000 + 11):
+                tmap_g[src_cid * 10 + 1] = 1
+            elif src_cid in _GACHA_EFFECT_STAR_CIDS:
+                lv_pair = _GACHA_CORE_EFFECT_TO_LV.get(ecid)
+                if lv_pair is not None and lv_pair[0] == src_cid:
+                    core_tid = src_cid * 100 + 1
+                    tmap_g[core_tid] = max(int(tmap_g.get(core_tid, 0) or 0), lv_pair[1])
             else:
                 lv_pair = _STORE_CORE_EFFECT_TO_LV.get(ecid)
                 if lv_pair is not None and lv_pair[0] == src_cid:

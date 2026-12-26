@@ -51,7 +51,7 @@ DEFAULT_Q_AVATAR_CHAR_ID = 1001  # 默认降级角色：澪奈
 # ── 新赛季「雪原越冬合训 (blizzard)」常量与视图集合（与 edu_state_machine / coach_catalogs 对齐，零反向 import） ──
 BLIZZARD_CHAPTER_IDS: frozenset[int] = frozenset((6, 7))  # 7=普通(43R), 6=大师(49R)
 BLIZZARD_STORE_FREE_GIFT_ID: int = 31222
-BLIZZARD_STORE_FREE_GIFT_IDS: frozenset[int] = frozenset((31222, 31223))
+BLIZZARD_STORE_FREE_GIFT_IDS: frozenset[int] = frozenset((31222, 31223, 31224, 31226))
 BLIZZARD_STORE_FREE_GIFT_THRESHOLD: int = 5
 BLIZZARD_LAMP_CFG_ID: int = 11010
 BLIZZARD_NOTE_EGG_CFG_IDS: frozenset[int] = frozenset((30052, 30120, 30202))
@@ -190,6 +190,8 @@ BLIZZARD_STORE_ITEM_FALLBACK: dict[int, dict] = {
     31206: {"name": "盲盒三明治", "cat": "stat", "orig_price": 60},
     31222: {"name": "买5赠礼(随机+20)", "cat": "stat", "orig_price": 0, "is_free_gift": True},
     31223: {"name": "神秘补给箱(随机+30)", "cat": "stat", "orig_price": 0, "is_free_gift": True},
+    31224: {"name": "神秘补给箱(随机+40)", "cat": "stat", "orig_price": 0, "is_free_gift": True},
+    31226: {"name": "神秘补给箱(随机+40)", "cat": "stat", "orig_price": 0, "is_free_gift": True},
 }
 # 由内联回退表派生原价兜底（仅在 item["orig_price"] 为 None 且 catalog 未提供 orig_price 时查询）
 BLIZZARD_DEFAULT_ORIG_PRICES: dict[int, int] = {
@@ -3947,13 +3949,14 @@ def _is_blizzard_deferred_free_gift_for_hud(it: dict, state: dict, catalog: Opti
         return False
     iid = int(it.get("id", 0) or 0)
     meta = (catalog or {}).get(iid) or BLIZZARD_STORE_ITEM_FALLBACK.get(iid) or {}
+    is_shira_gold_gift = bool(_is_legacy_shira_item_id(iid, state) and (30015 <= iid <= 30021))
     is_ppa_target = (
         (iid in BLIZZARD_STORE_FREE_GIFT_IDS)
         or bool(meta.get("is_free_gift") and meta.get("uses_store_ppa", True))
         or bool(meta.get("cat") == "stat" and meta.get("uses_store_ppa"))
         or bool(_is_legacy_shira_item_id(iid, state) and (30001 <= iid <= 30007 or 30029 <= iid <= 30035))
     )
-    if not is_ppa_target:
+    if not (is_ppa_target or is_shira_gold_gift):
         return False
     active_states = state.get("active_states") or set()
     state_rounds = state.get("state_rounds") or {}
@@ -3969,6 +3972,8 @@ def _is_blizzard_deferred_free_gift_for_hud(it: dict, state: dict, catalog: Opti
         return False
     if 13 <= exp_r <= 42 and (exp_r - 1) % 7 == 6:
         return False
+    if is_shira_gold_gift:
+        return True
     diner_lv = int((state.get("building_levels_by_mat") or {}).get(22, 0) or 0)
     return diner_lv < 9
 
@@ -4014,21 +4019,20 @@ def _is_recommended_free_item_for_hud(it: dict, state: dict, catalog: dict) -> b
         deficit = ps_cap - ps
         if deficit <= 0:
             return False
-        base_ps = int(meta.get("max_ps") or meta.get("ps") or 20)
-        extra_pct = max(0, int(state.get("store_extra_effect_pct", 0) or 0)) if is_blizzard_chapter(state) else 0
-        eff_gain = max(1, (base_ps * (100 + extra_pct)) // 100 if extra_pct > 0 else base_ps)
         exp_r = int(state.get("exp_round", 0) or 0)
         active_states = state.get("active_states") or set()
         state_rounds = state.get("state_rounds") or {}
         free_spree_last = (377 in active_states) and (int(state_rounds.get(377, 1) or 1) <= 1)
         is_rf_eve = (exp_r in (9, 44)) or (
-            int(state.get("round_type", 1) or 1) == 2
-            and int(state.get("weekend_day", 1) or 1) == 2
-            and not (is_blizzard_chapter(state) and exp_r in (6, 7))
+            exp_r not in (6, 7)
+            and (
+                (int(state.get("round_type", 1) or 1) == 2 and int(state.get("weekend_day", 1) or 1) == 2)
+                or (14 <= exp_r <= 42 and (exp_r - 1) % 7 == 6)
+            )
         )
         if is_rf_eve or free_spree_last:
             return deficit >= 8
-        return deficit >= eff_gain
+        return False
     if cat == "buff":
         if is_final:
             return False
@@ -4930,7 +4934,7 @@ _EXPERIMENTAL_WARN_MODES = frozenset({
 
 
 def get_experimental_strategy_label(strategy: Optional[dict]) -> str:
-    """零外部依赖判断策略是否为实验版流派；若是返回短名称（如「商店流」），否则返回空串。自定义策略恒返回空串。"""
+    """零外部依赖判断策略是否为实验版流派；若是返回短名称（如「扭蛋流」），否则返回空串。自定义策略恒返回空串。"""
     if not isinstance(strategy, dict):
         return ""
     key = str(strategy.get("_strategy_key") or "").strip().lower()
@@ -4941,8 +4945,6 @@ def get_experimental_strategy_label(strategy: Optional[dict]) -> str:
         return ""
     arch = str(strategy.get("archetype") or "").strip().lower()
     sname = str(strategy.get("name") or "")
-    if key == "store_flow" or arch == "store" or "商店流" in sname or "Store Flow" in sname:
-        return "商店流"
     if key == "gacha_flow" or arch == "gacha" or "扭蛋" in sname or "Gacha" in sname:
         return "扭蛋流"
     if key == "minigame_flow" or arch == "minigame" or "小游戏" in sname or "Minigame" in sname:

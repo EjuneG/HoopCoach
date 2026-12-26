@@ -1439,10 +1439,10 @@ class TestInvariantCut4WeekendDPAndMechanics(unittest.TestCase):
         self.assertEqual(wk_w3["recommended_shop_buys"], [])
         self.assertEqual(wk_w3["hud_shop_tip"], "")
 
-        # 3) 显式商店流（白神核）：W1 160 金面对 130 金弹跳秘籍++ 仍被校准后的 120 金底仓斜率拦住；W2 260 金溢出时正常买入
+        # 3) 显式商店流（白神核+羽田+洺瑶双拐）：W1 140 金面对 130 金弹跳秘籍++（含 0★羽田金→彩升阶）仍被 120 金底仓斜率拦住；W2 260 金溢出时正常买入
         store_strat = lc.load_strategy("store_flow")
         st_store_w1 = _make_wk_state(
-            exp_round=7, round_no=7, ps=70, gold=160, weekend_day=2,
+            exp_round=7, round_no=7, ps=70, gold=140, weekend_day=2,
             store_items=[{"id": 1063, "price": 130, "num": 1}],
         )
         st_store_w1["props"] = {k: 300 for k in range(101, 107)}
@@ -1451,7 +1451,7 @@ class TestInvariantCut4WeekendDPAndMechanics(unittest.TestCase):
         st_store_w1["teammate_char_ids"] = [1037, 1011, 1023, 1006]
         st_store_w1["note_egg_bought"] = False
         shop_sw1 = _build_shop_opt(st_store_w1, store_strat)
-        self.assertEqual(shop_sw1["plan_shop_investments"](160)["cost"], 0)
+        self.assertEqual(shop_sw1["plan_shop_investments"](140)["cost"], 0)
 
         st_store_w2 = _make_wk_state(
             exp_round=14, round_no=10, ps=70, gold=260, weekend_day=2,

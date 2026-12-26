@@ -372,8 +372,9 @@ export function renderLive(data) {
     const awk = Number((lampEq && lampEq.awake_level != null) ? lampEq.awake_level : (e.lamp_awake_level || 0));
     const starTxt = awk > 0 ? ` ${awk}★` : (brk > 0 ? ` ${brk}破` : "");
     const tip = `功能器材 · 薪火之灯${starTxt}${brk > 0 ? ` (${brk}破)` : ""} · 熟度 ${tram}/100`;
-    const icoHtml = lampEq && lampEq.icon
-      ? equipIcoHtml(lampEq.icon, "薪火之灯")
+    const lampIconUrl = (lampEq && lampEq.icon) || e.lamp_icon || "";
+    const icoHtml = lampIconUrl
+      ? equipIcoHtml(lampIconUrl, "薪火之灯", "", 11010)
       : `<span class="equip-func-ico" aria-hidden="true">${liveLampIconSvg()}</span>`;
     return `
       <div class="equip-chip equip-chip-func${isMax ? "" : " is-unmaxed"}" title="${esc(tip)}">

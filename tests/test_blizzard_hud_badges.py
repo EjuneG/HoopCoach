@@ -216,9 +216,12 @@ class TestBlizzardHudBadges(unittest.TestCase):
         self.assertEqual(hud_badges.resolve_store_item_orig_price(shira_2star, catalog=cat), 30)
 
         # 实锤 0 元赠礼 -> 原价 0，绝不可触发岚山补货
-        for free_id in (31056, 31057, 31222):
+        for free_id in (31056, 31057, 31222, 31223, 31224, 31226):
             self.assertFalse(
                 hud_badges.can_trigger_arashiyama_restock({"id": free_id, "num": 1, "price": 0, "orig_price": None}, catalog=cat)
+            )
+            self.assertFalse(
+                hud_badges.can_trigger_arashiyama_restock({"id": free_id, "num": 1, "price": 0}, catalog={})
             )
 
         # 协议省略 orig_price 时回落目录原价：31077 原价 100 即使折后 0 金仍可补货
@@ -781,6 +784,32 @@ class TestBlizzardHudBadges(unittest.TestCase):
         self.assertEqual(trough_wk, "商店｜先领①买5赠礼")
         wk_cl = [sp for sp in specs_wk if sp.get("row_group") == "store_checklist"]
         self.assertEqual([(sp["left"], sp["right"]) for sp in wk_cl], [("①0金", "买5赠礼")])
+
+        # 4) 端到端回归：30 件(31224)与 60 件(31226)神秘补给箱周末进店正常显示「神秘补给箱」，不再回退成 道具#31224 / 道具#31226
+        import ev_engine
+        strat = coach_catalogs.load_strategy("store_flow")
+        for gift_id, buy_cnt in ((31224, 30), (31226, 60)):
+            st_g = dict(
+                st_wd,
+                exp_round=35,
+                round=22,
+                round_type=2,
+                gold=200,
+                normal_store_buy_cnt=buy_cnt,
+                store_items=[{"id": gift_id, "num": 1, "price": 0, "orig_price": 0}],
+            )
+            wk_adv_g = ev_engine.evaluate_weekend_and_shop(st_g, strat)
+            specs_g, trough_g = hud_badges.build_badges_for_mode(
+                "store",
+                st_g,
+                hud_config={"recommendations": {"shop": True}},
+                store_item_catalog=coach_catalogs.BLIZZARD_STORE_ITEM_CATALOG,
+                last_wk_adv=wk_adv_g,
+            )
+            flat_g = _flatten_output(specs_g, trough_g)
+            self.assertIn("神秘补给箱", flat_g)
+            self.assertNotIn(f"道具#{gift_id}", flat_g)
+            self.assertNotIn("随机+", flat_g)
 
     def test_story_choice_blizzard_skill_event_badge(self):
         """《雪原的历练》HUD 贴纸在选项 2 挂金色「★ 必选技能」角标，选项 1 降为 muted 备选。"""

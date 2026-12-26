@@ -673,9 +673,9 @@ STRATEGY_CATALOG: dict[str, dict] = {
     "store_flow": {
         "key": "store_flow",
         "archetype": "store",
-        "label": "商店流（实验版）",
+        "label": "商店流（已实测）",
         "short_label": "商店流",
-        "experimental": True,
+        "experimental": False,
     },
     "gacha_flow": {
         "key": "gacha_flow",
@@ -2574,6 +2574,9 @@ BLIZZARD_BUILDING_UPGRADE_REWARDS: dict[str, dict[int, dict]] = {
         5: {"gold": 24},
         6: {"gold": 60},
         7: {"gold": 24},
+        8: {"gold": 24, "dual_prop_max": 80},
+        9: {"gold": 120},
+        10: {"gold": 20},
     },
     "camp_ch7": {
         1: {"stat": 12},
@@ -2650,17 +2653,60 @@ BLIZZARD_COURT_TRAIN_BONUS_BY_LV: dict[int, tuple[int, int]] = {
     9: (30, 10),
 }
 
-# 强化树 100 级 (Lv.6) / 390 级 (Lv.9) 跨建筑联动常驻加成（实机实锤餐车/球场/营舍 Lv.6 与球场 Lv.9）
-BLIZZARD_CROSS_BUILDING_LINKS: dict[int, dict[int, dict]] = {
-    100: {
+# 餐车自身升级对商店各品质桶位 (2=蓝 / 3=紫 / 4=金 / 5=彩) 的 store_ppa 净增量（2026-12-26 5 份实机日志 358 次升级零误差核销）
+# 实锤节律：Lv1~3 依次 +10% (桶2 / 桶3 / 桶4·5)；Lv4~6 依次 +5% (桶2 / 桶3 / 桶4·5，50级强化 9957062 在 Lv6 额外全桶 +5%)；
+# Lv7 桶2 +5%；Lv8 仅给双上限+80 + 24金 (0% PPA)；Lv9 补齐桶3·4·5 各 +5% (+120金直奖/+150金3★馈赠)；Lv10 全属性桶 2~5 齐跳 +8%。
+BLIZZARD_DINER_STORE_PPA_DELTA_BY_LV: dict[int, dict[int, int]] = {
+    1: {2: 10},
+    2: {3: 10},
+    3: {4: 10, 5: 10},
+    4: {2: 5},
+    5: {3: 5},
+    6: {4: 5, 5: 5},
+    7: {2: 5},
+    8: {},
+    9: {3: 5, 4: 5, 5: 5},
+    10: {2: 8, 3: 8, 4: 8, 5: 8},
+}
+
+
+def get_blizzard_diner_eff_ppa_delta(target_lv: int, enhance_lv: int = 0) -> float:
+    """
+    返回餐车升至 target_lv 对商店属性商品篮子（蓝桶2:35% / 紫桶3:35% / 金彩桶4·5:30%）的等效 store_ppa 净增百分点：
+    - 叠加 50 级强化 9957062（Lv.6 全桶 +5%，实机日志 100% 实锤）与 420 级强化（Lv.9 商店收益提升，保守 +5%）；
+    - ch6 高阶 Lv.11+（320级强化上限 15）保守外推 +5.0%。
+    """
+    lv = int(target_lv or 0)
+    enh = max(0, int(enhance_lv or 0))
+    if lv <= 0:
+        return 0.0
+    if lv in BLIZZARD_DINER_STORE_PPA_DELTA_BY_LV:
+        deltas = BLIZZARD_DINER_STORE_PPA_DELTA_BY_LV[lv]
+        d2 = float(deltas.get(2, 0))
+        d3 = float(deltas.get(3, 0))
+        d45 = float(max(deltas.get(4, 0), deltas.get(5, 0)))
+        eff = 0.35 * d2 + 0.35 * d3 + 0.30 * d45
+    else:
+        eff = 5.0
+    if lv == 6 and enh >= 50:
+        eff += 5.0
+    elif lv == 9 and enh >= 420:
+        eff += 5.0
+    return round(eff, 3)
+
+
+# 三建筑 Lv.6 / Lv.9 自带跨流派常驻加成（2026-12-26 5 份实机日志 tlv=1~110 交叉实锤：9958615~9958618 无需 100/390 级强化即自带生效）
+BLIZZARD_BUILTIN_CROSS_BUILDING_LINKS: dict[int, dict[int, dict]] = {
+    6: {
         22: {
             "target_lv": 6,
             "effect_id": 9958618,
             "source_id": 99013,
             "kind": "train_main_pct",
             "pct": 10,
+            "sub_pct": 0,
             "verified": True,
-            "desc": "餐车 Lv.6 ➔ 训练主属性永久 +10%",
+            "desc": "餐车 Lv.6 自带 ➔ 训练主属性永久 +10%",
         },
         23: {
             "target_lv": 6,
@@ -2669,36 +2715,36 @@ BLIZZARD_CROSS_BUILDING_LINKS: dict[int, dict[int, dict]] = {
             "kind": "gacha_minigame_ppa_pct",
             "pct": 10,
             "verified": True,
-            "desc": "球场 Lv.6 ➔ 扭蛋与小游戏永久 +10% PPA",
+            "desc": "球场 Lv.6 自带 ➔ 扭蛋与小游戏永久 +10% PPA",
         },
         21: {
             "target_lv": 6,
             "effect_id": 9958615,
             "source_id": 99015,
             "kind": "store_ppa_pct",
-            "pct": 10,
+            "pct": 5,
             "verified": True,
-            "desc": "营舍 Lv.6 ➔ 商店永久 +10% PPA",
+            "desc": "营舍 Lv.6 自带 ➔ 商店全桶永久 +5% PPA",
         },
     },
-    390: {
+    9: {
         23: {
             "target_lv": 9,
             "effect_id": 9958615,
             "source_id": 99011,
             "kind": "store_ppa_pct",
-            "pct": 10,
+            "pct": 5,
             "verified": True,
-            "desc": "球场 Lv.9 ➔ 商店再叠加 +10% PPA",
+            "desc": "球场 Lv.9 自带 ➔ 商店全桶永久 +5% PPA",
         },
         22: {
             "target_lv": 9,
             "effect_id": (9958616, 9958617),
-            "source_id": None,
+            "source_id": 99014,
             "kind": "gacha_minigame_ppa_pct",
             "pct": 10,
-            "verified": False,
-            "desc": "餐车 Lv.9 ➔ 扭蛋/小游戏互抬 +10% PPA（对称规则稳健建模，待 Lv.9 日志复核）",
+            "verified": True,
+            "desc": "餐车 Lv.9 自带 ➔ 扭蛋与小游戏永久 +10% PPA",
         },
         21: {
             "target_lv": 9,
@@ -2706,8 +2752,73 @@ BLIZZARD_CROSS_BUILDING_LINKS: dict[int, dict[int, dict]] = {
             "source_id": None,
             "kind": "train_main_pct",
             "pct": 10,
+            "sub_pct": 0,
             "verified": False,
-            "desc": "营舍 Lv.9 ➔ 训练主属性互抬 +10%（对称规则稳健建模，待 Lv.9 日志复核）",
+            "desc": "营舍 Lv.9 自带 ➔ 训练主属性互抬 +10%（对称稳健建模，待 Lv.9 日志复核）",
+        },
+    },
+}
+
+# 强化树 100 级 (Lv.6，9957019/20/23 -> 9980001~9980005) / 390 级 (Lv.9) 额外叠加跨建筑联动（2026-12-26 tlv=96 vs 110 双局实机实锤）
+BLIZZARD_CROSS_BUILDING_LINKS: dict[int, dict[int, dict]] = {
+    100: {
+        22: {
+            "target_lv": 6,
+            "effect_id": (9980004, 9980005),
+            "source_id": 99021,
+            "kind": "train_main_pct",
+            "pct": 10,
+            "sub_pct": 5,
+            "verified": True,
+            "desc": "100级强化·餐车 Lv.6 额外叠加 ➔ 训练主属性 +10%、副属性 +5%",
+        },
+        23: {
+            "target_lv": 6,
+            "effect_id": (9980002, 9980003),
+            "source_id": 99020,
+            "kind": "gacha_minigame_ppa_pct",
+            "pct": 4,
+            "verified": True,
+            "desc": "100级强化·球场 Lv.6 额外叠加 ➔ 扭蛋与小游戏再 +4% PPA（含自带共 +14%）",
+        },
+        21: {
+            "target_lv": 6,
+            "effect_id": 9980001,
+            "source_id": 99022,
+            "kind": "store_ppa_pct",
+            "pct": 18,
+            "verified": True,
+            "desc": "100级强化·营舍 Lv.6 额外叠加 ➔ 商店全桶再 +18% PPA（含自带共 +23%）",
+        },
+    },
+    390: {
+        23: {
+            "target_lv": 9,
+            "effect_id": None,
+            "source_id": None,
+            "kind": "store_ppa_pct",
+            "pct": 10,
+            "verified": False,
+            "desc": "390级强化·球场 Lv.9 额外叠加 ➔ 商店再叠 +10% PPA（待 tlv>=390 日志实测精确值）",
+        },
+        22: {
+            "target_lv": 9,
+            "effect_id": None,
+            "source_id": None,
+            "kind": "gacha_minigame_ppa_pct",
+            "pct": 10,
+            "verified": False,
+            "desc": "390级强化·餐车 Lv.9 额外叠加 ➔ 扭蛋/小游戏互抬 +10% PPA（待 tlv>=390 日志复核）",
+        },
+        21: {
+            "target_lv": 9,
+            "effect_id": None,
+            "source_id": None,
+            "kind": "train_main_pct",
+            "pct": 10,
+            "sub_pct": 0,
+            "verified": False,
+            "desc": "390级强化·营舍 Lv.9 额外叠加 ➔ 训练主属性互抬 +10%（待 tlv>=390 日志复核）",
         },
     },
 }
@@ -2731,7 +2842,7 @@ BLIZZARD_LAMP_3STAR_GIFTS: dict[str, dict[int, dict]] = {
     },
 }
 
-# 雪原商店 98 种 31xxx 道具目录（31000～31130 与老剧本 92 种严格 1:1 双射 + 31200/31202/31204/31206/31222/31223；12/24～12/26 实机日志与截图双交叉全量验真）
+# 雪原商店 100 种 31xxx 道具目录（31000～31130 与老剧本 92 种严格 1:1 双射 + 31200/31202/31204/31206/31222/31223/31224/31226；12/24～12/26 实机日志与截图双交叉全量验真）
 # 重要：每项必须保留 orig_price（岚山吟子补货判定严格看 orig_price > 0，绝不看折后价！）
 # 三系 PPA 精确公式：floor(base * (1 + ppa / 100)) -> >=1200 再 //2
 BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
@@ -3550,6 +3661,34 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "tier": "T0",
         "verified_from_log": True,
         "desc": "🎁买5后再买10件（累计15件）赠送0元随机1属性+30（原价0不触发补货，吃商店PPA[2]；12/25实机卡面截图实锤+30[+9]，叠物超所值+12%过1200实收+21，与伍樱白神+20%同为42//2=+21零误差）",
+    },
+    31224: {
+        "name": "神秘补给箱(随机+40)",
+        "cat": "stat",
+        "orig_price": 0,
+        "mode": "rand_1",
+        "stat": 0,
+        "gain": 40,
+        "is_free_gift": True,
+        "uses_store_ppa": True,
+        "ppa_bucket": 2,
+        "tier": "T0",
+        "verified_from_log": True,
+        "desc": "🎁累计买满30件赠送0元随机1属性+40（原价0不触发补货，吃商店PPA与羽田升阶+40→+50；12/26双局实测：sPPA43%羽田升阶跨1200实收+57[50×1.43=71→44+13=57]、sPPA15%羽田升阶+降旗×1.5过1200实收+43[86//2=43]，均零误差）",
+    },
+    31226: {
+        "name": "神秘补给箱(随机+40)",
+        "cat": "stat",
+        "orig_price": 0,
+        "mode": "rand_1",
+        "stat": 0,
+        "gain": 40,
+        "is_free_gift": True,
+        "uses_store_ppa": True,
+        "ppa_bucket": 3,
+        "tier": "T0",
+        "verified_from_log": True,
+        "desc": "🎁累计买满60件赠送0元金卡随机1属性+40（原价0不触发补货，吃商店PPA[3]；12/26官方详情面板实拍随机+40[橙泡+19@48%]，R22叠物超所值+12%+降旗×1.5过1200实收+41[40×1.37×1.5=82.2→82//2=41]零误差）",
     },
 }
 

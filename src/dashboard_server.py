@@ -905,7 +905,7 @@ class DashboardEngine:
 
                         _az.LOG_DIR = active_logs
                         runs = _az.extract_all_runs(
-                            strategy_name=(strategy_name or self.strategy_name or "training_flow"),
+                            strategy_name=(strategy_name or "auto"),
                             force_rebuild=False,
                             log_dir=active_logs,
                         )
@@ -1066,7 +1066,7 @@ class DashboardEngine:
 
                     _az.LOG_DIR = active_logs
                     runs = _az.extract_all_runs(
-                        strategy_name=(strategy_name or self.strategy_name or "training_flow"),
+                        strategy_name=(strategy_name or "auto"),
                         force_rebuild=False,
                         log_dir=active_logs,
                     )
@@ -1411,10 +1411,8 @@ class DashboardEngine:
                 import analyzer as _az
 
                 _az.LOG_DIR = l_dir
-                cfg = lc.load_hud_config()
-                strat_name = str(cfg.get("strategy_name") or "training_flow")
                 extracted = _az.extract_all_runs(
-                    strategy_name=strat_name,
+                    strategy_name="auto",
                     force_rebuild=False,
                     log_dir=l_dir,
                 )
@@ -3467,6 +3465,11 @@ class DashboardEngine:
                 "turn": merged["equip_max_turns"][eid_str],
             }
         merged["equip_max_named"] = eq_names
+        if merged.get("has_lamp") or "11010" in eq_names:
+            lamp_meta = self._get_equip_meta(11010) or {}
+            merged["lamp_icon"] = _equip_icon_url(
+                11010, self.equip_icon_map, lamp_meta.get("icon_file", "")
+            )
         return merged
 
     def get_run_detail_json_bytes(self, run_id: str) -> Optional[bytes]:
@@ -4972,6 +4975,7 @@ class LiveMonitor:
                         "lamp_trammel": 0,
                         "lamp_awake_level": 0,
                         "lamp_break_level": 0,
+                        "lamp_icon": "",
                         "mgr_energy": 0,
                         "mgr_explosive": 0,
                         "mgr_max_explosive": 0,
@@ -5166,6 +5170,15 @@ class LiveMonitor:
                     "lamp_trammel": int(st.get("lamp_trammel") or 0),
                     "lamp_awake_level": lamp_awake_lv,
                     "lamp_break_level": lamp_break_lv,
+                    "lamp_icon": (
+                        _equip_icon_url(
+                            11010,
+                            self.engine.equip_icon_map,
+                            (self.engine.equip_db.get(11010) or {}).get("icon_file", ""),
+                        )
+                        if st.get("has_lamp")
+                        else ""
+                    ),
                     "mgr_energy": int(st.get("mgr_energy") or 0),
                     "mgr_explosive": int(st.get("mgr_explosive") or 0),
                     "mgr_max_explosive": int(st.get("mgr_max_explosive") or 0),

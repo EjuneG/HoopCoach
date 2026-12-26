@@ -92,13 +92,29 @@ class TestBlizzardCatalogData(unittest.TestCase):
         self.assertEqual(cc.BLIZZARD_BUILDING_UPGRADE_REWARDS["court"][9]["stat"], 24)
         self.assertEqual(cc.BLIZZARD_BUILDING_UPGRADE_REWARDS["diner"][6]["gold"], 60)
         self.assertEqual(cc.BLIZZARD_BUILDING_UPGRADE_REWARDS["diner"][7]["gold"], 24)
+        self.assertEqual(cc.BLIZZARD_BUILDING_UPGRADE_REWARDS["diner"][8]["gold"], 24)
+        self.assertEqual(cc.BLIZZARD_BUILDING_UPGRADE_REWARDS["diner"][8]["dual_prop_max"], 80)
+        self.assertEqual(cc.BLIZZARD_BUILDING_UPGRADE_REWARDS["diner"][9]["gold"], 120)
+        self.assertEqual(cc.BLIZZARD_BUILDING_UPGRADE_REWARDS["diner"][10]["gold"], 20)
+        self.assertEqual(cc.BLIZZARD_DINER_STORE_PPA_DELTA_BY_LV[8], {})
+        self.assertEqual(cc.BLIZZARD_DINER_STORE_PPA_DELTA_BY_LV[10], {2: 8, 3: 8, 4: 8, 5: 8})
+        self.assertEqual(cc.get_blizzard_diner_eff_ppa_delta(6, 40), 1.5)
+        self.assertEqual(cc.get_blizzard_diner_eff_ppa_delta(6, 50), 6.5)
+        self.assertEqual(cc.get_blizzard_diner_eff_ppa_delta(8, 110), 0.0)
+        self.assertEqual(cc.get_blizzard_diner_eff_ppa_delta(10, 110), 8.0)
         self.assertEqual(cc.BLIZZARD_BUILDING_UPGRADE_REWARDS["camp_ch6"][9]["stat"], 24)
         self.assertEqual(cc.BLIZZARD_BUILDING_UPGRADE_REWARDS["camp_ch6"][10], {})
         self.assertEqual(cc.BLIZZARD_BUILDING_LV3_PASSIVES[22]["sat_gold_bonus"], 30)
         self.assertEqual(cc.BLIZZARD_BUILDING_LV3_PASSIVES[21]["fri_night_ps_heal"], 20)
         self.assertEqual(cc.BLIZZARD_COURT_TRAIN_BONUS_BY_LV[6], (20, 10))
         self.assertEqual(cc.BLIZZARD_COURT_TRAIN_BONUS_BY_LV[9], (30, 10))
+        self.assertEqual(cc.BLIZZARD_BUILTIN_CROSS_BUILDING_LINKS[6][21]["pct"], 5)
+        self.assertEqual(cc.BLIZZARD_BUILTIN_CROSS_BUILDING_LINKS[6][22]["pct"], 10)
+        self.assertEqual(cc.BLIZZARD_BUILTIN_CROSS_BUILDING_LINKS[9][23]["pct"], 5)
+        self.assertEqual(cc.BLIZZARD_CROSS_BUILDING_LINKS[100][21]["pct"], 18)
         self.assertEqual(cc.BLIZZARD_CROSS_BUILDING_LINKS[100][22]["kind"], "train_main_pct")
+        self.assertEqual(cc.BLIZZARD_CROSS_BUILDING_LINKS[100][22]["sub_pct"], 5)
+        self.assertEqual(cc.BLIZZARD_CROSS_BUILDING_LINKS[100][23]["pct"], 4)
         self.assertEqual(cc.BLIZZARD_CROSS_BUILDING_LINKS[390][23]["kind"], "store_ppa_pct")
         self.assertEqual(cc.BLIZZARD_LAMP_3STAR_GIFTS["diner"][3]["gold"], 50)
 
@@ -106,7 +122,7 @@ class TestBlizzardCatalogData(unittest.TestCase):
         cat = cc.BLIZZARD_STORE_ITEM_CATALOG
         # 规模与来源标签不变量（替代手抄 96 个 ID 集合）
         self.assertGreaterEqual(len(cat), 90)
-        free_zero_ids = {31056, 31057, 31222, 31223}
+        free_zero_ids = {31056, 31057, 31222, 31223, 31224, 31226}
         for unknown_iid in (31999,):
             self.assertNotIn(unknown_iid, cat)
 
@@ -143,6 +159,8 @@ class TestBlizzardCatalogData(unittest.TestCase):
             31204: {"name": "自选三明治", "cat": "stat", "orig_price": 130, "mode": "rec_2", "per_stat": 40, "gain": 80, "uses_store_ppa": True, "ppa_bucket": 3},
             31206: {"name": "盲盒三明治", "cat": "stat", "orig_price": 60, "mode": "rand_1", "gain": 40, "uses_store_ppa": True, "ppa_bucket": 2},
             31223: {"name": "神秘补给箱(随机+30)", "orig_price": 0, "gain": 30, "is_free_gift": True, "uses_store_ppa": True},
+            31224: {"name": "神秘补给箱(随机+40)", "orig_price": 0, "gain": 40, "is_free_gift": True, "uses_store_ppa": True, "ppa_bucket": 2},
+            31226: {"name": "神秘补给箱(随机+40)", "orig_price": 0, "gain": 40, "is_free_gift": True, "uses_store_ppa": True, "ppa_bucket": 3},
             31200: {"name": "牧场牛奶", "cat": "stamina", "orig_price": 70, "ps": 60, "stat_delta": 30, "mode": "rec_1", "uses_store_ppa": True, "ppa_bucket": 3},
             31202: {"orig_price": 150, "per_stat": 13, "uses_store_ppa": True},
             31007: {"per_stat": 3, "orig_price": 70},

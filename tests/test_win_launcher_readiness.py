@@ -503,15 +503,18 @@ class TestWinLauncherReadiness(unittest.TestCase):
             set(opts.keys()),
             {"training_flow", "store_flow", "gacha_flow", "minigame_flow"},
         )
-        self.assertIn("已实测", opts["training_flow"])
-        for exp_key in ("store_flow", "gacha_flow", "minigame_flow"):
+        for stable_key in ("training_flow", "store_flow"):
+            self.assertIn("已实测", opts[stable_key])
+            self.assertNotIn("实验", opts[stable_key])
+            strat = lc.load_strategy(stable_key)
+            self.assertFalse(lc.is_experimental_strategy(strat))
+            self.assertFalse(lc.is_experimental_strategy(stable_key))
+        for exp_key in ("gacha_flow", "minigame_flow"):
             self.assertIn("实验", opts[exp_key])
             self.assertIn("实验版", opts[exp_key])
             strat = lc.load_strategy(exp_key)
             self.assertTrue(lc.is_experimental_strategy(strat))
             self.assertTrue(lc.is_experimental_strategy(exp_key))
-        self.assertFalse(lc.is_experimental_strategy("training_flow"))
-        self.assertFalse(lc.is_experimental_strategy(lc.load_strategy("training_flow")))
 
     def test_tkinter_font_sizes_are_strict_integers(self) -> None:
         """防止 Tcl/Tk 因浮点字号触发启动崩溃（Issue #22）：静态审计 + _font 兜底校验。"""
@@ -573,12 +576,19 @@ class TestWinLauncherReadiness(unittest.TestCase):
         try:
             app.root.withdraw()
             app.root.update_idletasks()
-            # 验证非训练流提示条展开与切回训练流收起均无异常
+            # 验证已转正商店流不弹实验暖黄卡，实验流派扭蛋流正常展开，切回训练流正常收起
             store_lbl = dict(win_launcher.STRATEGY_OPTIONS)["store_flow"]
             app.var_strategy.set(store_lbl)
             app._on_strategy_changed()
             app.root.update_idletasks()
             self.assertEqual(app.strategy_name, "store_flow")
+            self.assertFalse(bool(app._strategy_warn_frame.winfo_manager()))
+
+            gacha_lbl = dict(win_launcher.STRATEGY_OPTIONS)["gacha_flow"]
+            app.var_strategy.set(gacha_lbl)
+            app._on_strategy_changed()
+            app.root.update_idletasks()
+            self.assertEqual(app.strategy_name, "gacha_flow")
             self.assertTrue(bool(app._strategy_warn_frame.winfo_manager()))
 
             app._on_reset_to_training_flow()

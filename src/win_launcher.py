@@ -5312,7 +5312,7 @@ class LQSNCoachDesktopApp:
         self._wrap_labels.append((self._lbl_custom_strat_note, self._s(96)))
         self._bind_theme_fg(self._lbl_custom_strat_note, "surface", "gold_fg")
 
-        # 非训练流实验性提示条（选中商店流 / 扭蛋流 / 小游戏流时原地展开真圆角暖金卡）
+        # 实验流派提示条（选中扭蛋流 / 小游戏流等实验版流派时原地展开真圆角暖金卡）
         self._strategy_warn_frame = tk.Frame(c2, bg=T["surface"])
         _attach_rounded_bg(
             self._strategy_warn_frame,
@@ -7389,7 +7389,7 @@ class LQSNCoachDesktopApp:
                 # 显式传入当前控制台绑定的日志目录，避免首次启动未识别导致 analyzer.LOG_DIR 为空
                 analyzer.LOG_DIR = self.log_dir
                 runs = analyzer.extract_all_runs(
-                    strategy_name=self.strategy_name,
+                    strategy_name="auto",
                     force_rebuild=False,
                     log_dir=self.log_dir,
                 )

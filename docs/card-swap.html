@@ -1411,35 +1411,119 @@
       height: 15px;
     }
 
-    /* ── 状态提示（无障碍 live region） ── */
-    .status-toast {
+    /* ── 状态提示（popover="manual" 顶层悬浮，悬停/聚焦暂停，可撤销或手动关闭） ── */
+    .status-toast-region {
       position: fixed;
-      left: 50%;
-      bottom: max(18px, env(safe-area-inset-bottom, 18px));
-      transform: translate(-50%, 10px);
-      z-index: 60;
-      max-width: min(440px, calc(100vw - 28px));
-      padding: 9px 15px;
-      border-radius: 999px;
-      background: #162238;
-      color: #ffffff;
-      border: 1px solid rgba(255, 255, 255, 0.16);
-      box-shadow: 0 8px 24px rgba(10, 18, 34, 0.28);
-      font-size: 13px;
-      font-weight: 700;
-      text-align: center;
+      inset: auto 0 0 0;
       pointer-events: none;
-      opacity: 0;
-      transition: opacity 180ms ease, transform 180ms var(--ease-snappy);
+      z-index: 60;
     }
 
-    .status-toast.is-show {
+    .status-toast {
+      position: fixed;
+      inset: auto auto max(18px, env(safe-area-inset-bottom, 18px)) 50%;
+      margin: 0;
+      transform: translate(-50%, 10px);
+      display: none;
+      align-items: center;
+      gap: 10px;
+      max-width: min(500px, calc(100vw - 28px));
+      padding: 9px 10px 9px 14px;
+      border-radius: 12px;
+      background: #162238;
+      color: #ffffff;
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      box-shadow: 0 10px 26px rgba(10, 18, 34, 0.30);
+      font-size: 13px;
+      font-weight: 700;
+      line-height: 1.45;
+      pointer-events: auto;
+      opacity: 0;
+      transition: opacity 180ms ease, transform 180ms var(--ease-snappy), display 180ms, overlay 180ms;
+      transition-behavior: allow-discrete;
+    }
+
+    .status-toast:is(:popover-open, .is-show) {
+      display: inline-flex;
       opacity: 1;
       transform: translate(-50%, 0);
     }
 
+    @starting-style {
+      .status-toast:is(:popover-open, .is-show) {
+        opacity: 0;
+        transform: translate(-50%, 10px);
+      }
+    }
+
     .status-toast.is-err {
-      background: var(--danger);
+      background: #6d182b;
+      border-color: rgba(255, 130, 152, 0.45);
+    }
+
+    .status-toast-text {
+      min-width: 0;
+      word-break: break-word;
+    }
+
+    .status-toast-controls {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    .status-toast-action {
+      padding: 4px 10px;
+      border-radius: 7px;
+      border: 1px solid rgba(122, 178, 255, 0.45);
+      background: rgba(90, 150, 255, 0.24);
+      color: #d8e8ff;
+      font-size: 12px;
+      font-weight: 800;
+      white-space: nowrap;
+      transition: background 120ms ease, color 120ms ease;
+    }
+
+    .status-toast-action:hover {
+      background: rgba(90, 150, 255, 0.38);
+      color: #ffffff;
+    }
+
+    .status-toast-close {
+      width: 26px;
+      height: 26px;
+      border-radius: 7px;
+      color: rgba(235, 242, 255, 0.72);
+      font-size: 13px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: background 120ms ease, color 120ms ease;
+    }
+
+    .status-toast-close:hover {
+      background: rgba(255, 255, 255, 0.14);
+      color: #ffffff;
+    }
+
+    .my-code-import-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 12px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface-3);
+    }
+
+    .my-code-import-bar .text-input {
+      min-block-size: 34px;
+      padding: 5px 10px;
+      font-size: 13px;
     }
 
     /* ── 页脚 ── */
@@ -1504,6 +1588,11 @@
       flex-shrink: 0;
     }
 
+    .btn-paste.is-paste-active {
+      border-color: color-mix(in srgb, var(--accent) 55%, var(--border-strong));
+      background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+    }
+
     .kbd-chip {
       display: inline-flex;
       align-items: center;
@@ -1517,6 +1606,15 @@
       font-size: 10.5px;
       font-weight: 700;
       line-height: 1.5;
+    }
+
+    .kbd-chip[hidden] {
+      display: none;
+    }
+
+    .btn-paste.is-paste-active .kbd-chip {
+      border-color: color-mix(in srgb, var(--accent) 45%, var(--border-strong));
+      color: var(--accent);
     }
 
     .cov-strip {
@@ -1601,14 +1699,14 @@
         <div class="partner-identity">
           <div class="partner-badge" aria-hidden="true">⇄</div>
           <div>
-            <div class="partner-headline">正在与 <strong id="partner-name-text">好友</strong> 对换</div>
+            <div class="partner-headline" id="partner-headline-text">正在与对方对换</div>
             <div class="partner-meta" id="partner-meta-chips"></div>
           </div>
         </div>
         <div class="partner-controls">
           <button type="button" class="btn btn-sm btn-soft" id="btn-view-partner">看对方卡集</button>
           <button type="button" class="btn btn-sm btn-soft" id="btn-switch-partner">换一位</button>
-          <button type="button" class="btn btn-sm btn-danger-ghost" id="btn-clear-partner">清除</button>
+          <button type="button" class="btn btn-sm btn-danger-ghost" id="btn-clear-partner">结束</button>
         </div>
       </div>
 
@@ -1619,12 +1717,12 @@
             id="partner-code-input"
             class="text-input"
             type="text"
-            placeholder="粘贴朋友的换卡码或链接…"
+            placeholder="粘贴对方换卡码或链接（贴入即自动比对）…"
             spellcheck="false"
           />
           <button type="submit" class="btn btn-accent">开始比对</button>
           <button type="button" class="btn btn-soft" id="btn-scan-partner-img">选对方截图</button>
-          <button type="button" class="btn btn-soft" id="btn-paste-partner-img">粘贴对方图</button>
+          <button type="button" class="btn btn-soft btn-paste" id="btn-paste-partner-img">粘贴对方图<kbd class="kbd-chip" id="partner-paste-kbd" aria-hidden="true" hidden>Ctrl+V</kbd></button>
         </form>
         <input id="partner-file-input" type="file" accept="image/*" multiple hidden />
       </div>
@@ -1667,7 +1765,6 @@
           <div class="action-row">
             <button type="button" class="btn btn-primary" id="btn-copy-msg" command="--copy" commandfor="swap-msg-preview">复制换卡清单</button>
             <button type="button" class="btn btn-soft" id="btn-open-writeoff">换完销账</button>
-            <button type="button" class="btn btn-undo" id="btn-undo-writeoff" hidden>撤销销账</button>
           </div>
         </div>
       </div>
@@ -1681,22 +1778,36 @@
           <span class="panel-sub" id="my-summary-text"></span>
         </div>
         <div class="action-row">
-          <button type="button" class="btn btn-sm btn-undo" id="btn-undo-writeoff-my" hidden>撤销</button>
+          <button type="button" class="btn btn-sm btn-soft btn-paste" id="btn-paste-my" hidden title="直接读取剪贴板更新我的卡集（也可按 Ctrl+V）">粘贴截图<kbd class="kbd-chip" id="my-header-paste-kbd" aria-hidden="true" hidden>Ctrl+V</kbd></button>
           <button type="button" class="btn btn-sm btn-primary" id="btn-upload-my">导入截图</button>
+          <button type="button" class="btn btn-sm btn-accent" id="btn-copy-code-my" hidden>复制换卡码</button>
           <button type="button" class="btn btn-sm btn-soft" id="btn-share-menu" popovertarget="share-popover">分享 ▾</button>
           <div id="share-popover" popover="auto" class="share-popover">
             <button type="button" class="popover-item" id="btn-copy-link-my">复制换卡链接</button>
-            <button type="button" class="popover-item" id="btn-copy-code-my">复制换卡码</button>
             <button type="button" class="popover-item" id="btn-export-png-my">导出全景图</button>
+            <button type="button" class="popover-item" id="btn-open-my-code-import">从换卡码导入我的卡集</button>
             <div class="popover-divider"></div>
             <label class="popover-field">
               <span>我的昵称</span>
               <input id="my-name-input" class="nickname-input" type="text" maxlength="20" placeholder="选填，发链接显示" />
             </label>
           </div>
-          <button type="button" class="btn btn-sm btn-soft" id="btn-toggle-my-grid" hidden>收起</button>
+          <button type="button" class="btn btn-sm btn-soft" id="btn-toggle-my-grid" aria-controls="my-grid-wrap" aria-expanded="true" hidden>收起</button>
           <button type="button" class="btn btn-sm btn-danger-ghost" id="btn-open-clear" hidden>清空</button>
         </div>
+      </div>
+
+      <div id="my-code-import-bar" class="my-code-import-bar" hidden>
+        <input
+          id="my-code-import-input"
+          class="text-input"
+          type="text"
+          placeholder="粘贴你的换卡码或链接（贴入即自动同步）…"
+          spellcheck="false"
+          aria-label="粘贴我的换卡码或链接"
+        />
+        <button type="button" class="btn btn-sm btn-accent" id="btn-confirm-my-code-import">导入</button>
+        <button type="button" class="btn btn-sm btn-soft" id="btn-cancel-my-code-import">取消</button>
       </div>
 
       <input id="my-file-input" type="file" accept="image/*" multiple hidden />
@@ -1709,7 +1820,8 @@
           </div>
           <div class="dropzone-actions">
             <button type="button" class="btn btn-sm btn-primary" id="btn-drop-upload-my">选择截图（可多选）</button>
-            <button type="button" class="btn btn-sm btn-soft" id="btn-drop-paste-my">粘贴剪贴板截图<kbd class="kbd-chip" aria-hidden="true">Ctrl+V</kbd></button>
+            <button type="button" class="btn btn-sm btn-soft btn-paste" id="btn-drop-paste-my">粘贴剪贴板截图<kbd class="kbd-chip" id="my-paste-kbd" aria-hidden="true">Ctrl+V</kbd></button>
+            <button type="button" class="btn btn-sm btn-soft" id="btn-drop-import-code-my">导入换卡码</button>
           </div>
         </div>
         <div class="cov-strip" id="my-cov-strip" aria-label="特刊录入进度"></div>
@@ -1784,8 +1896,17 @@
     </div>
   </dialog>
 
-  <!-- 全局无障碍状态提示 -->
-  <div id="status-toast" class="status-toast" role="status" aria-live="polite"></div>
+  <!-- 全局顶层悬浮提示（popover="manual" + 可撤销/手动关闭） -->
+  <div class="status-toast-region" role="region" aria-label="换卡提示">
+    <div id="status-toast-live" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+    <div id="status-toast" class="status-toast" popover="manual">
+      <span class="status-toast-text" id="status-toast-text"></span>
+      <div class="status-toast-controls">
+        <button type="button" class="status-toast-action" id="btn-toast-action" hidden></button>
+        <button type="button" class="status-toast-close" id="btn-toast-close" popovertarget="status-toast" popovertargetaction="hide" aria-label="关闭提示">✕</button>
+      </div>
+    </div>
+  </div>
 
   <script type="module">
     import {
@@ -1819,6 +1940,7 @@
     const STORAGE_KEY = "hoopcoach_card_swap_v1";
     const THEME_KEY = "hc-card-swap-theme";
     const SUPPORTS_POPOVER = typeof HTMLElement !== "undefined" && Object.hasOwn(HTMLElement.prototype, "popover");
+    const CODE_QUICK_RE = /\bHC\d+-[A-Za-z0-9_-]{8,96}\b/;
     const book = getBook(DEFAULT_BOOK_ID);
     const bookWaves = getBookWaves(book);
 
@@ -1829,23 +1951,26 @@
     let myGridExpanded = true;
     let myFilter = "all"; // "all" | "incomplete" | "extra"
     let myWave = 0; // 0 = 全部波次
-    let partner = null; // { name, states, coveredSets, code }
+    let partner = null; // { name, hasCustomName, states, coveredSets, code }
     let partnerInputOpen = false;
+    let pasteFocus = null; // "my" | "partner" | null
     let currentPlan = null;
     let selectedWantIds = new Set();
     let selectedGiveIds = new Set();
-    let undoSnapshot = null; // { myStates, myCoveredSets, partnerStates, label }
 
     // ---------- DOM 引用 ----------
     const $ = (id) => document.getElementById(id);
+    const elPartnerSection = document.querySelector(".partner-panel");
     const elPartnerActiveView = $("partner-active-view");
-    const elPartnerNameText = $("partner-name-text");
+    const elPartnerHeadlineText = $("partner-headline-text");
     const elPartnerMetaChips = $("partner-meta-chips");
     const elPartnerInputWrap = $("partner-input-wrap");
     const elPartnerForm = $("partner-form");
     const elPartnerCodeInput = $("partner-code-input");
     const elPartnerFileInput = $("partner-file-input");
     const elPartnerError = $("partner-error");
+    const elBtnPastePartner = $("btn-paste-partner-img");
+    const elPartnerPasteKbd = $("partner-paste-kbd");
 
     const elSwapSection = $("swap-section");
     const elSwapModeBtns = $("swap-mode-btns");
@@ -1856,19 +1981,24 @@
     const elSwapOutputBox = $("swap-output-box");
     const elSwapMsgPreview = $("swap-msg-preview");
     const elChkAppendCode = $("chk-append-code");
-    const elBtnUndoSwap = $("btn-undo-writeoff");
-    const elBtnUndoMy = $("btn-undo-writeoff-my");
     const elBtnOpenWriteoff = $("btn-open-writeoff");
 
     const elMySection = $("my-collection-section");
     const elMySummaryText = $("my-summary-text");
+    const elBtnCopyCodeMy = $("btn-copy-code-my");
+    const elBtnPasteMy = $("btn-paste-my");
+    const elMyHeaderPasteKbd = $("my-header-paste-kbd");
     const elBtnUploadMy = $("btn-upload-my");
     const elBtnToggleMyGrid = $("btn-toggle-my-grid");
     const elBtnOpenClear = $("btn-open-clear");
     const elSharePopover = $("share-popover");
+    const elMyCodeImportBar = $("my-code-import-bar");
+    const elMyCodeImportInput = $("my-code-import-input");
     const elDropzone = $("dropzone");
     const elDropzoneTitle = $("dropzone-title");
     const elDropzoneHint = $("dropzone-hint");
+    const elBtnDropPasteMy = $("btn-drop-paste-my");
+    const elMyPasteKbd = $("my-paste-kbd");
     const elMyCovStrip = $("my-cov-strip");
     const elMyGridWrap = $("my-grid-wrap");
     const elMyFilterGroup = $("my-filter-group");
@@ -1907,24 +2037,149 @@
     const elPartnerSetsGrid = $("partner-sets-grid");
     const elClearDialog = $("clear-dialog");
     const elToast = $("status-toast");
+    const elToastText = $("status-toast-text");
+    const elToastAction = $("btn-toast-action");
+    const elToastClose = $("btn-toast-close");
+    const elToastLive = $("status-toast-live");
 
-    // ---------- Toast / Live Region 提示 ----------
-    let toastTimer = null;
-    let lastToastMsg = "";
+    // ---------- 顶层悬浮 Toast（悬停/聚焦暂停，可撤销或手动关闭） ----------
+    const toastState = {
+      timer: null,
+      remainingMs: 0,
+      startedAt: 0,
+      paused: false,
+      onAction: null,
+      prevFocus: null,
+      lastMsg: "",
+    };
 
-    function showToast(msg, isError = false) {
-      let text = String(msg || "").trim();
+    function clearToastTimer() {
+      if (toastState.timer) {
+        clearTimeout(toastState.timer);
+        toastState.timer = null;
+      }
+    }
+
+    function pauseToastTimer() {
+      if (toastState.paused || !toastState.timer) return;
+      toastState.paused = true;
+      const elapsed = Date.now() - toastState.startedAt;
+      toastState.remainingMs = Math.max(1200, toastState.remainingMs - elapsed);
+      clearToastTimer();
+    }
+
+    function resumeToastTimer() {
+      if (!toastState.paused) return;
+      if (elToast.matches(":hover") || elToast.contains(document.activeElement)) return;
+      toastState.paused = false;
+      toastState.startedAt = Date.now();
+      toastState.timer = setTimeout(() => hideToast(), Math.max(1200, toastState.remainingMs));
+    }
+
+    function hideToast(restoreFocus = false) {
+      clearToastTimer();
+      toastState.paused = false;
+      toastState.onAction = null;
+      const hadFocus = elToast.contains(document.activeElement);
+      if (SUPPORTS_POPOVER && typeof elToast.hidePopover === "function") {
+        try {
+          if (elToast.matches(":popover-open")) elToast.hidePopover();
+        } catch (_) {}
+      }
+      elToast.classList.remove("is-show");
+      if ((hadFocus || restoreFocus) && toastState.prevFocus && toastState.prevFocus.isConnected) {
+        try {
+          toastState.prevFocus.focus({ preventScroll: true });
+        } catch (_) {}
+      }
+      toastState.prevFocus = null;
+    }
+
+    elToast.addEventListener("pointerenter", pauseToastTimer);
+    elToast.addEventListener("pointerleave", resumeToastTimer);
+    elToast.addEventListener("focusin", pauseToastTimer);
+    elToast.addEventListener("focusout", (e) => {
+      if (!elToast.contains(e.relatedTarget)) resumeToastTimer();
+    });
+    elToastAction.addEventListener("click", () => {
+      const fn = toastState.onAction;
+      hideToast(true);
+      if (typeof fn === "function") fn();
+    });
+    elToastClose.addEventListener("click", () => hideToast(true));
+    if (SUPPORTS_POPOVER) {
+      elToast.addEventListener("toggle", (e) => {
+        if (e.newState === "closed") {
+          clearToastTimer();
+          toastState.onAction = null;
+        }
+      });
+    }
+
+    function showToast(msg, isErrorOrOpts = false) {
+      const text = String(msg || "").trim();
       if (!text) return;
-      if (text === lastToastMsg) text += "\u00A0";
-      lastToastMsg = text;
-      clearTimeout(toastTimer);
-      elToast.classList.remove("is-show", "is-err");
-      if (isError) elToast.classList.add("is-err");
-      elToast.textContent = text;
-      requestAnimationFrame(() => elToast.classList.add("is-show"));
-      toastTimer = setTimeout(() => {
-        elToast.classList.remove("is-show");
-      }, 2600);
+      const opts = typeof isErrorOrOpts === "object" && isErrorOrOpts !== null
+        ? isErrorOrOpts
+        : { isError: Boolean(isErrorOrOpts) };
+      const isError = Boolean(opts.isError);
+      const actionLabel = opts.actionLabel || "";
+      const onAction = typeof opts.onAction === "function" ? opts.onAction : null;
+      const duration = Number(opts.duration) > 0
+        ? Number(opts.duration)
+        : (onAction ? 6500 : (isError ? 4200 : 2800));
+
+      clearToastTimer();
+      const active = document.activeElement;
+      if (active && !elToast.contains(active) && active !== document.body) {
+        toastState.prevFocus = active;
+      }
+
+      elToast.classList.toggle("is-err", isError);
+      elToastText.textContent = text;
+      if (actionLabel && onAction) {
+        elToastAction.textContent = actionLabel;
+        elToastAction.hidden = false;
+        toastState.onAction = onAction;
+      } else {
+        elToastAction.textContent = "";
+        elToastAction.hidden = true;
+        toastState.onAction = null;
+      }
+
+      if (SUPPORTS_POPOVER && typeof elToast.showPopover === "function") {
+        try {
+          if (!elToast.matches(":popover-open")) elToast.showPopover();
+        } catch (_) {}
+      }
+      elToast.classList.add("is-show");
+
+      toastState.paused = false;
+      toastState.remainingMs = duration;
+      toastState.startedAt = Date.now();
+      toastState.timer = setTimeout(() => {
+        if (elToast.matches(":hover") || elToast.contains(document.activeElement)) {
+          toastState.paused = true;
+          toastState.remainingMs = 1500;
+          return;
+        }
+        hideToast();
+      }, duration);
+
+      const spokenBase = actionLabel && onAction ? `${text}，可撤销` : text;
+      if (typeof document.ariaNotify === "function") {
+        try {
+          document.ariaNotify(spokenBase);
+          return;
+        } catch (_) {}
+      }
+      let spoken = spokenBase;
+      if (spoken === toastState.lastMsg) spoken += "\u00A0";
+      toastState.lastMsg = spoken;
+      elToastLive.textContent = "";
+      requestAnimationFrame(() => {
+        elToastLive.textContent = spoken;
+      });
     }
 
     // ---------- 剪贴板复制（Clipboard API + legacyCopy 兜底） ----------
@@ -2132,18 +2387,48 @@
     // ---------- URL Hash 与好友解析 ----------
     function setPartner(payload, opts = {}) {
       if (!payload || !payload.ok) return;
+      const wasIdle = !partner;
+      const mySum = summarizeStates(myStates, myCoveredSets, book);
+      const cleanName = String(payload.name || "").trim().slice(0, 24);
       partner = {
-        name: String(payload.name || "").trim() || "好友",
+        name: cleanName,
+        hasCustomName: Boolean(cleanName),
         states: normalizeStates(payload.states, book),
         coveredSets: normalizeCoveredSets(payload.coveredSets, payload.states, book),
         code: payload.code || encodeCardCode(payload.states, book.id),
       };
       partnerInputOpen = false;
+      pasteFocus = "partner";
+      if (wasIdle && mySum.coveredCount >= book.sets.length) {
+        myGridExpanded = false;
+      }
       elPartnerError.hidden = true;
       elPartnerCodeInput.value = "";
       recomputePlanAndSelectDefault();
       renderAll(false);
       if (opts.toast) showToast(opts.toast);
+    }
+
+    function resolveImagePasteTarget() {
+      const mySum = summarizeStates(myStates, myCoveredSets, book);
+      if (!mySum.hasAnyData) return "my";
+      if (mySum.coveredCount < book.sets.length) {
+        return pasteFocus === "partner" ? "partner" : "my";
+      }
+      if (pasteFocus === "my" || pasteFocus === "partner") return pasteFocus;
+      return partner ? "partner" : "my";
+    }
+
+    function syncPasteIndicators() {
+      const pasteTarget = resolveImagePasteTarget();
+      const isPartner = pasteTarget === "partner";
+      const isMy = pasteTarget === "my";
+      if (elPartnerPasteKbd) elPartnerPasteKbd.hidden = !isPartner;
+      if (elBtnPastePartner) elBtnPastePartner.classList.toggle("is-paste-active", isPartner);
+      if (elMyPasteKbd) elMyPasteKbd.hidden = !isMy;
+      if (elBtnDropPasteMy) elBtnDropPasteMy.classList.toggle("is-paste-active", isMy);
+      if (elMyHeaderPasteKbd) elMyHeaderPasteKbd.hidden = !isMy;
+      if (elBtnPasteMy) elBtnPasteMy.classList.toggle("is-paste-active", isMy);
     }
 
     function loadPartnerFromHash() {
@@ -2205,10 +2490,19 @@
 
     // ---------- 渲染：对方横幅 ----------
     function renderPartnerBanner() {
+      syncPasteIndicators();
+
       if (partner) {
         const pSum = summarizeStates(partner.states, partner.coveredSets, book);
         elPartnerActiveView.hidden = false;
-        elPartnerNameText.textContent = partner.name;
+        elPartnerHeadlineText.textContent = "";
+        if (partner.hasCustomName) {
+          const strong = document.createElement("strong");
+          strong.textContent = partner.name;
+          elPartnerHeadlineText.append("正在与 ", strong, " 对换");
+        } else {
+          elPartnerHeadlineText.textContent = "正在与对方对换";
+        }
         elPartnerMetaChips.innerHTML = "";
         const chips = [
           { text: `${pSum.owned}/${pSum.total}` },
@@ -2240,7 +2534,7 @@
       const hasSel = selectedWantIds.size > 0 || selectedGiveIds.size > 0;
       const msg = formatSwapMessage(currentPlan, {
         mode: hasSel ? "selected" : "all",
-        friendName: partner ? partner.name : "",
+        friendName: partner && partner.hasCustomName ? partner.name : "",
         selectedWantIds: [...selectedWantIds],
         selectedGiveIds: [...selectedGiveIds],
         shareCode: elChkAppendCode.checked ? getMyShareCode() : "",
@@ -2293,9 +2587,6 @@
     }
 
     function renderSwapSection() {
-      elBtnUndoSwap.hidden = !undoSnapshot;
-      elBtnUndoMy.hidden = !undoSnapshot;
-
       if (!partner) {
         elSwapSection.hidden = true;
         return;
@@ -2537,15 +2828,22 @@
         ? `${sum.owned}/${sum.total} · 可送 ${sum.extra}${covSuffix}`
         : `0/${sum.total}`;
       elBtnOpenClear.hidden = !sum.hasAnyData;
+      elBtnCopyCodeMy.hidden = !sum.hasAnyData;
+      elBtnCopyCodeMy.classList.toggle("btn-accent", !partner);
+      elBtnCopyCodeMy.classList.toggle("btn-soft", Boolean(partner));
 
-      // 主行动视觉层级：未录卡时「导入截图」为橙色主按钮；已有卡后降为次级按钮
+      // 主行动视觉层级：未录卡时「导入截图」为橙色主按钮；录满 8 套后顶栏常驻「粘贴截图」+「选截图」
+      const isFull = sum.coveredCount >= totalSets;
+      if (elBtnPasteMy) elBtnPasteMy.hidden = !isFull;
       elBtnUploadMy.classList.toggle("btn-primary", !sum.hasAnyData);
       elBtnUploadMy.classList.toggle("btn-soft", sum.hasAnyData);
-      elBtnUploadMy.textContent = sum.hasAnyData ? "更新截图" : "导入截图";
+      elBtnUploadMy.textContent = isFull ? "选截图" : (sum.hasAnyData ? "补传截图" : "导入截图");
 
       // 已有好友且自己已录卡时支持折叠我的卡集，首屏聚焦换卡清单
       elBtnToggleMyGrid.hidden = !sum.hasAnyData;
-      elBtnToggleMyGrid.textContent = myGridExpanded ? "收起" : "展开卡集";
+      elBtnToggleMyGrid.setAttribute("aria-expanded", String(myGridExpanded));
+      elBtnToggleMyGrid.textContent = myGridExpanded ? "收起卡集" : "展开卡集";
+      syncPasteIndicators();
 
       // 未录满时显示清晰导入区 + 8 角色进度条；录满后自动藏起省空间（整张卡片依然支持拖拽/Ctrl+V）
       elDropzone.hidden = sum.coveredCount >= totalSets;
@@ -2666,10 +2964,15 @@
         return;
       }
 
+      const prevStates = myStates.slice();
+      const prevCovered = myCoveredSets.slice();
+      const hadPrev = summarizeStates(prevStates, prevCovered, book).hasAnyData;
+
       myStates = res.states;
       myCoveredSets = res.coveredSets;
-      if (partner && res.summary.coveredCount >= book.sets.length) {
-        myGridExpanded = false;
+      pasteFocus = "my";
+      if (!partner) {
+        myGridExpanded = true;
       }
       saveMyData();
       recomputePlanAndSelectDefault();
@@ -2681,7 +2984,20 @@
       const toastMsg = missing.length
         ? `已识别：${names}（${res.summary.coveredCount}/${book.sets.length} 套，还差 ${missing.join("、")}）${extraWarn}`
         : `已补齐：${names}（${book.sets.length}/${book.sets.length} 套已全！）${extraWarn}`;
-      showToast(toastMsg, res.unmatchedCount > 0);
+      showToast(toastMsg, {
+        isError: res.unmatchedCount > 0,
+        actionLabel: hadPrev ? "撤销" : "",
+        onAction: hadPrev
+          ? () => {
+              myStates = prevStates;
+              myCoveredSets = prevCovered;
+              saveMyData();
+              recomputePlanAndSelectDefault();
+              renderAll(false);
+              showToast("已恢复贴图前的我的卡集");
+            }
+          : null,
+      });
     }
 
     async function handlePartnerImages(files) {
@@ -2697,7 +3013,7 @@
         showToast(res.error || "未能识别对方截图中的卡集格子", true);
         return;
       }
-      const prevName = partner ? partner.name : "截图好友";
+      const prevName = partner && partner.hasCustomName ? partner.name : "";
       const names = (res.recognizedSetNames || []).join("、");
       const missing = book.sets.filter((s) => !res.summary.perSet[s.idx]?.covered).map((s) => s.name);
       const toastMsg = missing.length
@@ -2723,6 +3039,15 @@
         showToast("请先勾选要核销的交换卡片", true);
         return;
       }
+
+      const sim = applyCompletedTrade(myStates, partner.states, {
+        bookId: book.id,
+        receivedIds: [...selectedWantIds],
+        sentIds: [...selectedGiveIds],
+        keepExtraIds: [],
+      });
+      const simRemPlan = computeSwapPlan(sim.myStates, sim.friendStates, book.id);
+      const defaultClosePartner = simRemPlan.totalPaired === 0;
 
       elWriteoffBody.innerHTML = "";
       if (recvCards.length) {
@@ -2758,6 +3083,18 @@
         elWriteoffBody.append(sec);
       }
 
+      const closeRow = document.createElement("label");
+      closeRow.className = "inline-check";
+      closeRow.style.marginTop = "4px";
+      const closeCb = document.createElement("input");
+      closeCb.type = "checkbox";
+      closeCb.id = "chk-writeoff-close-partner";
+      closeCb.checked = defaultClosePartner;
+      const closeSpan = document.createElement("span");
+      closeSpan.textContent = "销账后结束本次比对（下次换卡直接贴新码）";
+      closeRow.append(closeCb, closeSpan);
+      elWriteoffBody.append(closeRow);
+
       elWriteoffDialog.showModal();
     }
 
@@ -2767,12 +3104,11 @@
       const sentIds = [...selectedGiveIds];
       const keepExtraIds = Array.from(elWriteoffBody.querySelectorAll("input[data-keep-extra-id]:checked"))
         .map((el) => el.dataset.keepExtraId);
+      const closeAfter = Boolean($("chk-writeoff-close-partner")?.checked);
 
-      undoSnapshot = {
-        myStates: myStates.slice(),
-        myCoveredSets: myCoveredSets.slice(),
-        partnerStates: partner.states.slice(),
-      };
+      const snapMyStates = myStates.slice();
+      const snapMyCovered = myCoveredSets.slice();
+      const snapPartner = structuredClone(partner);
 
       const applied = applyCompletedTrade(myStates, partner.states, {
         bookId: book.id,
@@ -2787,45 +3123,181 @@
         partner.states = applied.friendStates;
         partner.code = encodeCardCode(partner.states, book.id);
       }
+      const remPlan = computeSwapPlan(myStates, partner.states, book.id);
+      const shouldClose = closeAfter || !remPlan.hasAnyMatch;
+      if (shouldClose) {
+        partner = null;
+        partnerInputOpen = false;
+        pasteFocus = null;
+        if (summarizeStates(myStates, myCoveredSets, book).hasAnyData) {
+          myGridExpanded = true;
+        }
+        if (location.hash) {
+          history.replaceState(null, "", location.pathname + location.search);
+        }
+      }
       saveMyData();
       recomputePlanAndSelectDefault();
       elWriteoffDialog.close();
       renderAll(false);
-      showToast(`销账完成（收 ${applied.receivedApplied} · 送 ${applied.sentApplied}），误点可随时撤销`);
+      showToast(
+        shouldClose
+          ? `已销账（收 ${applied.receivedApplied} · 送 ${applied.sentApplied}），本次比对已结束`
+          : `销账完成（收 ${applied.receivedApplied} · 送 ${applied.sentApplied}）`,
+        {
+          actionLabel: "撤销",
+          onAction: () => {
+            myStates = snapMyStates.slice();
+            myCoveredSets = snapMyCovered.slice();
+            partner = structuredClone(snapPartner);
+            pasteFocus = "partner";
+            myGridExpanded = false;
+            saveMyData();
+            recomputePlanAndSelectDefault();
+            renderAll(false);
+            showToast("已撤销刚才的换卡销账");
+          },
+        }
+      );
     });
 
-    function undoLastWriteoff() {
-      if (!undoSnapshot) return;
-      myStates = undoSnapshot.myStates.slice();
-      myCoveredSets = undoSnapshot.myCoveredSets.slice();
-      if (partner && undoSnapshot.partnerStates) {
-        partner.states = undoSnapshot.partnerStates.slice();
-        partner.code = encodeCardCode(partner.states, book.id);
-      }
-      undoSnapshot = null;
-      saveMyData();
-      recomputePlanAndSelectDefault();
-      renderAll(false);
-      showToast("已撤销刚才的换卡销账");
-    }
-
     // ---------- 事件绑定 ----------
-    elPartnerForm.addEventListener("submit", (e) => {
-      e.preventDefault();
-      const raw = elPartnerCodeInput.value.trim();
-      if (!raw) {
-        elPartnerError.textContent = "请先粘贴朋友的 HC2- 短码或换卡链接";
+    function importPartnerText(raw) {
+      const txt = String(raw || "").trim();
+      if (!txt) {
+        elPartnerError.textContent = "请先粘贴对方的 HC2- 短码或换卡链接";
         elPartnerError.hidden = false;
-        return;
+        return false;
       }
-      const parsed = extractSharePayloadFromText(raw);
+      const parsed = extractSharePayloadFromText(txt);
       if (!parsed || !parsed.ok) {
         elPartnerError.textContent = (parsed && parsed.error) || "未识别到有效的 HC2- 换卡短码或链接";
         elPartnerError.hidden = false;
-        return;
+        return false;
       }
-      setPartner(parsed, { toast: `已载入「${parsed.name || "好友"}」的卡集` });
+      const who = parsed.name ? `「${parsed.name}」` : "对方卡集";
+      setPartner(parsed, { toast: `已载入${who}` });
+      return true;
+    }
+
+    function importMyCodeText(raw) {
+      const txt = String(raw || "").trim();
+      if (!txt) return false;
+      const parsed = extractSharePayloadFromText(txt);
+      if (!parsed || !parsed.ok) {
+        showToast((parsed && parsed.error) || "未识别到有效的换卡短码或链接", true);
+        return false;
+      }
+      const prevStates = myStates.slice();
+      const prevCovered = myCoveredSets.slice();
+      const prevName = myName;
+      const hadPrev = summarizeStates(prevStates, prevCovered, book).hasAnyData;
+
+      myStates = normalizeStates(parsed.states, book);
+      myCoveredSets = normalizeCoveredSets(parsed.coveredSets, myStates, book);
+      if (parsed.name && !myName) {
+        myName = parsed.name;
+        elMyNameInput.value = myName;
+      }
+      elMyCodeImportBar.hidden = true;
+      elMyCodeImportInput.value = "";
+      saveMyData();
+      recomputePlanAndSelectDefault();
+      renderAll(false);
+
+      const s = summarizeStates(myStates, myCoveredSets, book);
+      showToast(`已导入我的卡集（${s.owned}/${s.total} · 可送 ${s.extra}）`, {
+        actionLabel: hadPrev ? "撤销" : "",
+        onAction: hadPrev
+          ? () => {
+              myStates = prevStates;
+              myCoveredSets = prevCovered;
+              myName = prevName;
+              elMyNameInput.value = myName;
+              saveMyData();
+              recomputePlanAndSelectDefault();
+              renderAll(false);
+              showToast("已恢复之前的我的卡集");
+            }
+          : null,
+      });
+      return true;
+    }
+
+    elPartnerForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      importPartnerText(elPartnerCodeInput.value);
     });
+
+    elPartnerCodeInput.addEventListener("paste", (e) => {
+      const txt = e.clipboardData && e.clipboardData.getData("text/plain");
+      if (!txt || !CODE_QUICK_RE.test(txt)) return;
+      const parsed = extractSharePayloadFromText(txt);
+      if (parsed && parsed.ok) {
+        e.preventDefault();
+        importPartnerText(txt);
+      }
+    });
+
+    elPartnerCodeInput.addEventListener("input", () => {
+      const val = elPartnerCodeInput.value.trim();
+      if (!CODE_QUICK_RE.test(val)) return;
+      const parsed = extractSharePayloadFromText(val);
+      if (parsed && parsed.ok) {
+        importPartnerText(val);
+      }
+    });
+
+    elMyCodeImportInput.addEventListener("paste", (e) => {
+      const txt = e.clipboardData && e.clipboardData.getData("text/plain");
+      if (!txt || !CODE_QUICK_RE.test(txt)) return;
+      const parsed = extractSharePayloadFromText(txt);
+      if (parsed && parsed.ok) {
+        e.preventDefault();
+        importMyCodeText(txt);
+      }
+    });
+
+    elMyCodeImportInput.addEventListener("input", () => {
+      const val = elMyCodeImportInput.value.trim();
+      if (!CODE_QUICK_RE.test(val)) return;
+      const parsed = extractSharePayloadFromText(val);
+      if (parsed && parsed.ok) {
+        importMyCodeText(val);
+      }
+    });
+
+    elMyCodeImportInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        importMyCodeText(elMyCodeImportInput.value);
+      } else if (e.key === "Escape") {
+        elMyCodeImportBar.hidden = true;
+      }
+    });
+
+    const toggleMyCodeImport = () => {
+      closeSharePopover();
+      elMyCodeImportBar.hidden = !elMyCodeImportBar.hidden;
+      if (!elMyCodeImportBar.hidden) elMyCodeImportInput.focus();
+    };
+    $("btn-open-my-code-import").addEventListener("click", toggleMyCodeImport);
+    $("btn-drop-import-code-my").addEventListener("click", toggleMyCodeImport);
+    $("btn-confirm-my-code-import").addEventListener("click", () => importMyCodeText(elMyCodeImportInput.value));
+    $("btn-cancel-my-code-import").addEventListener("click", () => {
+      elMyCodeImportBar.hidden = true;
+    });
+
+    const setPasteFocus = (nextFocus) => {
+      if (pasteFocus !== nextFocus) {
+        pasteFocus = nextFocus;
+        syncPasteIndicators();
+      }
+    };
+    elPartnerSection?.addEventListener("pointerdown", () => setPasteFocus("partner"));
+    elPartnerSection?.addEventListener("focusin", () => setPasteFocus("partner"));
+    elMySection?.addEventListener("pointerdown", () => setPasteFocus("my"));
+    elMySection?.addEventListener("focusin", () => setPasteFocus("my"));
 
     $("btn-switch-partner").addEventListener("click", () => {
       partnerInputOpen = !partnerInputOpen;
@@ -2834,8 +3306,13 @@
     });
 
     $("btn-clear-partner").addEventListener("click", () => {
+      const prevPartner = partner ? structuredClone(partner) : null;
       partner = null;
       partnerInputOpen = false;
+      pasteFocus = null;
+      if (summarizeStates(myStates, myCoveredSets, book).hasAnyData) {
+        myGridExpanded = true;
+      }
       currentPlan = null;
       selectedWantIds.clear();
       selectedGiveIds.clear();
@@ -2844,13 +3321,26 @@
         history.replaceState(null, "", location.pathname + location.search);
       }
       renderAll(false);
-      showToast("已清除当前对换对象");
+      showToast("已结束本次比对", {
+        actionLabel: prevPartner ? "撤销" : "",
+        onAction: prevPartner
+          ? () => {
+              partner = prevPartner;
+              pasteFocus = "partner";
+              myGridExpanded = false;
+              recomputePlanAndSelectDefault();
+              renderAll(false);
+              showToast("已恢复刚才的比对对象");
+            }
+          : null,
+      });
     });
 
     $("btn-view-partner").addEventListener("click", () => {
       if (!partner) return;
       const pSum = summarizeStates(partner.states, partner.coveredSets, book);
-      elPartnerDialogTitle.textContent = `${partner.name} 的卡集（已集 ${pSum.owned}/${pSum.total} · 可送 ${pSum.extra}）`;
+      const who = partner.hasCustomName ? `${partner.name} 的卡集` : "对方卡集";
+      elPartnerDialogTitle.textContent = `${who}（已集 ${pSum.owned}/${pSum.total} · 可送 ${pSum.extra}）`;
       renderSetGrid(elPartnerSetsGrid, partner.states, partner.coveredSets, false);
       elPartnerDialog.showModal();
     });
@@ -2898,8 +3388,6 @@
 
     elChkAppendCode.addEventListener("change", renderSwapMessagePreview);
     elBtnOpenWriteoff.addEventListener("click", openWriteoffDialog);
-    elBtnUndoSwap.addEventListener("click", undoLastWriteoff);
-    elBtnUndoMy.addEventListener("click", undoLastWriteoff);
 
     const copyMyLink = () => {
       closeSharePopover();
@@ -2931,6 +3419,7 @@
     elBtnToggleMyGrid.addEventListener("click", () => {
       myGridExpanded = !myGridExpanded;
       renderMySection();
+      renderPartnerBanner();
     });
 
     elMyFilterGroup.addEventListener("click", (e) => {
@@ -2956,6 +3445,7 @@
       elMyFileInput.click();
     });
     $("btn-drop-paste-my").addEventListener("click", () => readClipboardImagesFor("my"));
+    $("btn-paste-my")?.addEventListener("click", () => readClipboardImagesFor("my"));
     $("btn-paste-partner-img").addEventListener("click", () => readClipboardImagesFor("partner"));
 
     elMyFileInput.addEventListener("change", () => {
@@ -2987,12 +3477,13 @@
       }
     });
 
-    // 全局 Ctrl+V 贴图识别
+    // 全局 Ctrl+V 贴图识别（智能落点）与贴短码/链接即时比对
     document.addEventListener("paste", (e) => {
-      const items = e.clipboardData && e.clipboardData.items;
-      if (!items) return;
+      const cd = e.clipboardData;
+      if (!cd) return;
+      const items = cd.items;
       const images = [];
-      for (const item of items) {
+      for (const item of items || []) {
         if (item.type && item.type.startsWith("image/")) {
           const f = item.getAsFile();
           if (f) images.push(f);
@@ -3000,7 +3491,23 @@
       }
       if (images.length) {
         e.preventDefault();
-        handleMyImages(images);
+        if (resolveImagePasteTarget() === "partner") {
+          handlePartnerImages(images);
+        } else {
+          handleMyImages(images);
+        }
+        return;
+      }
+
+      const tag = (document.activeElement && document.activeElement.tagName || "").toUpperCase();
+      if (tag === "INPUT" || tag === "TEXTAREA") return;
+      const txt = cd.getData("text/plain") || "";
+      if (CODE_QUICK_RE.test(txt)) {
+        const parsed = extractSharePayloadFromText(txt);
+        if (parsed && parsed.ok) {
+          e.preventDefault();
+          importPartnerText(txt);
+        }
       }
     });
 
@@ -3026,14 +3533,25 @@
     });
 
     $("btn-confirm-clear").addEventListener("click", () => {
+      const prevStates = myStates.slice();
+      const prevCovered = myCoveredSets.slice();
       myStates = createEmptyStates(book);
       myCoveredSets = new Array(book.sets.length).fill(false);
-      undoSnapshot = null;
       saveMyData();
       elClearDialog.close();
       recomputePlanAndSelectDefault();
       renderAll(false);
-      showToast("已清空我的卡集");
+      showToast("已清空我的卡集", {
+        actionLabel: "撤销",
+        onAction: () => {
+          myStates = prevStates;
+          myCoveredSets = prevCovered;
+          saveMyData();
+          recomputePlanAndSelectDefault();
+          renderAll(false);
+          showToast("已恢复我的卡集");
+        },
+      });
     });
 
     window.addEventListener("hashchange", loadPartnerFromHash);

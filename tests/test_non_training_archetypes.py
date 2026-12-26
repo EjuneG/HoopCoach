@@ -151,17 +151,20 @@ class TestNonTrainingArchetypes(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_strategy_jsons_integrity_and_redlines(self) -> None:
         expected_meta = {
-            "store_flow": ("store", "store_stat_ev_mult_fallback"),
-            "gacha_flow": ("gacha", "gasha_stat_ev_mult_fallback"),
-            "minigame_flow": ("minigame", "minigame_flat_add_fallback"),
+            "store_flow": ("store", "store_stat_ev_mult_fallback", False),
+            "gacha_flow": ("gacha", "gasha_stat_ev_mult_fallback", True),
+            "minigame_flow": ("minigame", "minigame_flat_add_fallback", True),
         }
-        for sname, (arch_name, extra_key) in expected_meta.items():
+        for sname, (arch_name, extra_key, exp_flag) in expected_meta.items():
             path = os.path.join(PROJECT_ROOT, "strategies", f"{sname}.json")
             with open(path, encoding="utf-8") as f:
                 raw = json.load(f)
             self.assertEqual(raw.get("archetype"), arch_name)
-            self.assertTrue(raw.get("experimental") is True, f"{sname} 必须保留 experimental=true")
-            self.assertEqual(raw.get("version"), "0.15.0-exp")
+            self.assertIs(raw.get("experimental"), exp_flag, f"{sname} experimental 标记不符预期")
+            if exp_flag:
+                self.assertEqual(raw.get("version"), "0.15.0-exp")
+            else:
+                self.assertFalse(str(raw.get("version", "")).endswith("-exp"))
             w = raw.get("weights", {})
             for dk in DEAD_STRATEGY_KEYS:
                 self.assertNotIn(dk, w, f"{sname} 仍含死键 {dk}")
@@ -380,6 +383,57 @@ class TestNonTrainingArchetypes(unittest.TestCase):
         m_1023 = ev.calc_store_lineup_mult(st_1023, store_strat, item_tier="low")
         m_both = ev.calc_store_lineup_mult(st_both, store_strat, item_tier="low")
         self.assertEqual(m_both, max(m_1011, m_1023))
+
+        # 4e-2. 0★羽田(1011)对金品(high/++)同样享受金→彩(+++)升阶，2★再+10%概率；清水(1023)限蓝紫对金品不升阶
+        st_1011_2s = _make_state(main_id=1002, teammates=[1011], char_talents={1011: {101101: 5, 10112: 1}})
+        m_1011_hi = ev.calc_store_lineup_mult(st_1011, store_strat, item_tier="high")
+        m_1011_2s_hi = ev.calc_store_lineup_mult(st_1011_2s, store_strat, item_tier="high")
+        m_1023_hi = ev.calc_store_lineup_mult(st_1023, store_strat, item_tier="high")
+        self.assertGreater(m_1011_hi, 1.15)
+        self.assertGreater(m_1011_2s_hi, m_1011_hi)
+        self.assertEqual(m_1023_hi, 1.0)
+        # 同价 30 金雪原货架：31017 偶然饮料++(+30金品) 必须严格高于 31027 防守秘籍(+20蓝品)
+        st_bliz_cmp = _make_state(
+            main_id=1041,
+            teammates=[1011, 1019, 1038, 1045],
+            char_talents={1011: {101101: 5}, 1038: {103801: 4}, 1041: {104101: 5}},
+        )
+        st_bliz_cmp["chapter_cfg_id"] = 6
+        st_bliz_cmp["exp_round"] = 14
+        st_bliz_cmp["props"] = {101: 1076, 102: 1277, 103: 1047, 104: 1057, 105: 614, 106: 850}
+        st_bliz_cmp["store_ppa"] = {2: 20}
+        ev_drink = ev.calc_shop_stat_item_ev(31017, st_bliz_cmp, store_strat, cnt=1)["ev"]
+        ev_def = ev.calc_shop_stat_item_ev(31027, st_bliz_cmp, store_strat, cnt=1)["ev"]
+        self.assertGreater(ev_drink, ev_def + 5.0)
+
+        # 4e-3. 实机 effect_list (source_type=3) 同步识别 2★降旗(1038002)/2★名雪(1019002)心结，0★羽田(101181/101182)零误判
+        st_hk = esm.make_initial_state()
+        st_hk["main_char_id"] = 1041
+        st_hk["teammate_char_ids"] = [1011, 1019, 1038, 1045]
+        st_hk["char_talents"] = {1038: {103801: 4}, 1011: {101101: 5}}
+        esm.update_state_from_token(
+            st_hk,
+            """[EDU_MODEL] 更新育成数据 {
+              effect_list = {
+                [1] = {effect_cfg_id = 1038001, effect_type = 18, source_data = {source_id = 1038, source_type = 3}},
+                [2] = {effect_cfg_id = 1038002, effect_type = 170, source_data = {source_id = 1038, source_type = 3}},
+                [3] = {effect_cfg_id = 1019002, effect_type = 61, source_data = {source_id = 1019, source_type = 3}},
+                [4] = {effect_cfg_id = 101182, effect_type = 105, source_data = {source_id = 1011, source_type = 3}},
+                [5] = {effect_cfg_id = 1041147, effect_type = 96, source_data = {source_id = 1041, source_type = 3}}
+              }
+            }""",
+        )
+        self.assertEqual(st_hk["char_talents"][1038].get(10382), 1)
+        self.assertEqual(st_hk["char_talents"][1019].get(10192), 1)
+        self.assertNotIn(10112, st_hk["char_talents"].get(1011, {}))
+        self.assertNotIn(10411, st_hk["char_talents"].get(1041, {}))
+        # 2★ 降旗(+65%) 商店倍率应严格高于 0★ 降旗(+50%)
+        st_hk_0s = esm.clone_state_snapshot(st_hk)
+        st_hk_0s["char_talents"][1038].pop(10382, None)
+        self.assertGreater(
+            ev.calc_store_lineup_mult(st_hk, store_strat, item_tier="high"),
+            ev.calc_store_lineup_mult(st_hk_0s, store_strat, item_tier="high"),
+        )
 
         # 4f. edu_state_machine store_spent_gold 防假阳性 & 同店减库零双计
         st_sm = esm.make_initial_state()

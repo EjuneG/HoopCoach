@@ -1,4 +1,4 @@
-// 视图：球星杂志换卡助手（作战室内置版 · 极简主路径 + 分层更多菜单 + 多波次多套自适应）
+// 视图：球星杂志换卡助手（作战室内置版 · 悬浮 Toast + 单次即时比对 + 贴码即出结果）
 import { state } from "./state.js";
 import { $, esc } from "./utils.js";
 import { isFeedbackModalOpen } from "./feedback_modal.js";
@@ -21,7 +21,6 @@ import {
   getSlotRarity,
   normalizeCoveredSets,
   normalizeStates,
-  rankFriendsForMyNeeds,
   summarizeStates,
 } from "./card_swap_core.js";
 import {
@@ -31,6 +30,7 @@ import {
 
 const STORAGE_KEY = "lqsn_card_swap_state_v1";
 const SUPPORTS_POPOVER = typeof HTMLElement !== "undefined" && Object.hasOwn(HTMLElement.prototype, "popover");
+const CODE_QUICK_RE = /\bHC\d+-[A-Za-z0-9_-]{8,96}\b/;
 
 function _createInitialProfile(book = getBook()) {
   return {
@@ -48,30 +48,37 @@ const _ui = {
   saveTimer: null,
   bookId: DEFAULT_BOOK_ID,
   me: _createInitialProfile(),
-  friends: [],
-  activeFriendId: "",
+  // 临时对换对象（仅会话内存，不持久化，换完自动收尾）
+  partner: null, // { name, hasCustomName, states, coveredSets, code }
+  partnerInputOpen: false,
   showMyEditor: false,
-  showFriendEditor: false,
+  showPartnerEditor: false,
+  importMyCodeOpen: false,
+  confirmClearMe: false,
   myFilter: "all", // "all" | "incomplete" | "extra"
   myWave: 0, // 0 = 全部波次
-  friendFilter: "all",
-  friendWave: 0,
+  partnerFilter: "all",
+  partnerWave: 0,
   includeMyCode: true,
-  selectionByFriend: new Map(), // friendId -> { fp, want: Set, give: Set }
+  selection: null, // { fp, want: Set, give: Set }
   settleOpen: false,
   settleKeepExtra: new Set(),
-  lastUndo: null, // { label, restore: () => void }
-  pasteFocus: null, // "me" | "friend" | null（用户最近交互的导入区，用于明确 Ctrl+V 落点）
-  bannerMsg: "",
-  bannerTone: "info", // "info" | "ok" | "warn"
+  settleClosePartner: true,
+  pasteFocus: null, // "me" | "partner" | null
   lastAnnounceMsg: "",
   copyTimers: new WeakMap(),
+  toast: {
+    timer: null,
+    remainingMs: 0,
+    startedAt: 0,
+    paused: false,
+    sticky: false,
+    onAction: null,
+    prevFocus: null,
+    lastMsg: "",
+  },
   bound: false,
 };
-
-function _genId() {
-  return "f_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 6);
-}
 
 function _headUrl(setObj) {
   const encoded = encodeURIComponent(setObj.head);
@@ -86,18 +93,191 @@ function _avatarHtml(setObj, cls = "cs-mini-avatar") {
   return `<img class="${cls}" src="${url}" alt="" aria-hidden="true" loading="lazy" onerror="this.style.display='none'" />`;
 }
 
-function _setBanner(msg, tone = "info") {
-  _ui.bannerMsg = msg || "";
-  _ui.bannerTone = tone;
-  const el = $("cs-status-banner");
-  if (!el) return;
-  if (!msg) {
-    el.className = "cs-status-banner hidden";
-    el.textContent = "";
+// ---------- 顶层悬浮 Toast（遵循 Modern Web Guidance persistent-toast-notifications） ----------
+
+function _ensureToastNodes() {
+  let region = document.getElementById("cs-toast-region");
+  if (!region) {
+    region = document.createElement("div");
+    region.id = "cs-toast-region";
+    region.className = "cs-toast-region";
+    region.setAttribute("role", "region");
+    region.setAttribute("aria-label", "换卡提示");
+    region.innerHTML = `
+      <div id="cs-toast-live" class="cs-sr-only" aria-live="polite" aria-atomic="true"></div>
+      <div id="cs-toast" class="cs-toast" popover="manual">
+        <span class="cs-toast-text" id="cs-toast-text"></span>
+        <div class="cs-toast-controls">
+          <button type="button" class="cs-toast-action hidden" id="btn-cs-toast-action"></button>
+          <button type="button" class="cs-toast-close" id="btn-cs-toast-close" popovertarget="cs-toast" popovertargetaction="hide" aria-label="关闭提示">✕</button>
+        </div>
+      </div>
+    `;
+    document.body.append(region);
+
+    const toastEl = region.querySelector("#cs-toast");
+    const actionBtn = region.querySelector("#btn-cs-toast-action");
+    const closeBtn = region.querySelector("#btn-cs-toast-close");
+
+    toastEl.addEventListener("pointerenter", _pauseToastTimer);
+    toastEl.addEventListener("pointerleave", _resumeToastTimer);
+    toastEl.addEventListener("focusin", _pauseToastTimer);
+    toastEl.addEventListener("focusout", (e) => {
+      if (!toastEl.contains(e.relatedTarget)) _resumeToastTimer();
+    });
+
+    actionBtn.addEventListener("click", () => {
+      const fn = _ui.toast.onAction;
+      _hideToast({ restoreFocus: true });
+      if (typeof fn === "function") fn();
+    });
+
+    closeBtn.addEventListener("click", () => {
+      _hideToast({ restoreFocus: true });
+    });
+
+    if (SUPPORTS_POPOVER) {
+      toastEl.addEventListener("toggle", (e) => {
+        if (e.newState === "closed") {
+          _clearToastTimer();
+          _ui.toast.onAction = null;
+        }
+      });
+    }
+  }
+  return {
+    region,
+    liveEl: region.querySelector("#cs-toast-live"),
+    toastEl: region.querySelector("#cs-toast"),
+    textEl: region.querySelector("#cs-toast-text"),
+    actionBtn: region.querySelector("#btn-cs-toast-action"),
+  };
+}
+
+function _clearToastTimer() {
+  if (_ui.toast.timer) {
+    clearTimeout(_ui.toast.timer);
+    _ui.toast.timer = null;
+  }
+}
+
+function _pauseToastTimer() {
+  if (_ui.toast.sticky || _ui.toast.paused || !_ui.toast.timer) return;
+  _ui.toast.paused = true;
+  const elapsed = Date.now() - _ui.toast.startedAt;
+  _ui.toast.remainingMs = Math.max(1200, _ui.toast.remainingMs - elapsed);
+  _clearToastTimer();
+}
+
+function _resumeToastTimer() {
+  if (_ui.toast.sticky || !_ui.toast.paused) return;
+  const toastEl = document.getElementById("cs-toast");
+  if (!toastEl) return;
+  if (toastEl.matches(":hover") || toastEl.contains(document.activeElement)) return;
+  _ui.toast.paused = false;
+  _ui.toast.startedAt = Date.now();
+  _ui.toast.timer = setTimeout(() => _hideToast(), Math.max(1200, _ui.toast.remainingMs));
+}
+
+function _hideToast(opts = {}) {
+  _clearToastTimer();
+  _ui.toast.paused = false;
+  _ui.toast.sticky = false;
+  _ui.toast.onAction = null;
+  const toastEl = document.getElementById("cs-toast");
+  if (!toastEl) return;
+  const hadFocus = toastEl.contains(document.activeElement);
+  if (SUPPORTS_POPOVER && typeof toastEl.hidePopover === "function") {
+    try {
+      if (toastEl.matches(":popover-open")) toastEl.hidePopover();
+    } catch (_) {}
+  }
+  toastEl.classList.remove("is-open");
+  if ((hadFocus || opts.restoreFocus) && _ui.toast.prevFocus && _ui.toast.prevFocus.isConnected) {
+    try {
+      _ui.toast.prevFocus.focus({ preventScroll: true });
+    } catch (_) {}
+  }
+  _ui.toast.prevFocus = null;
+}
+
+function _announceToast(msg, hasAction = false) {
+  const clean = String(msg || "").trim();
+  if (!clean) return;
+  const text = hasAction ? `${clean}，可撤销` : clean;
+  if (typeof document.ariaNotify === "function") {
+    try {
+      document.ariaNotify(text);
+      return;
+    } catch (_) {}
+  }
+  const { liveEl } = _ensureToastNodes();
+  let spoken = text;
+  if (spoken === _ui.toast.lastMsg) spoken += "\u00A0";
+  _ui.toast.lastMsg = spoken;
+  liveEl.textContent = "";
+  requestAnimationFrame(() => {
+    liveEl.textContent = spoken;
+  });
+}
+
+function _showToast(msg, opts = {}) {
+  const text = String(msg || "").trim();
+  if (!text) {
+    _hideToast();
     return;
   }
-  el.className = `cs-status-banner is-${tone}`;
-  el.textContent = msg;
+  const tone = opts.tone || "info"; // "info" | "ok" | "warn"
+  const actionLabel = opts.actionLabel || "";
+  const onAction = typeof opts.onAction === "function" ? opts.onAction : null;
+  const sticky = Boolean(opts.sticky);
+  const duration = Number(opts.duration) > 0
+    ? Number(opts.duration)
+    : (onAction ? 6500 : (tone === "warn" ? 4200 : 2800));
+
+  const { toastEl, textEl, actionBtn } = _ensureToastNodes();
+  _clearToastTimer();
+
+  const active = document.activeElement;
+  if (active && !toastEl.contains(active) && active !== document.body) {
+    _ui.toast.prevFocus = active;
+  }
+
+  toastEl.className = `cs-toast is-${tone}`;
+  textEl.textContent = text;
+  if (actionLabel && onAction) {
+    actionBtn.textContent = actionLabel;
+    actionBtn.classList.remove("hidden");
+    _ui.toast.onAction = onAction;
+  } else {
+    actionBtn.textContent = "";
+    actionBtn.classList.add("hidden");
+    _ui.toast.onAction = null;
+  }
+
+  if (SUPPORTS_POPOVER && typeof toastEl.showPopover === "function") {
+    try {
+      if (!toastEl.matches(":popover-open")) toastEl.showPopover();
+    } catch (_) {}
+  }
+  toastEl.classList.add("is-open");
+
+  _ui.toast.sticky = sticky;
+  _ui.toast.paused = false;
+  if (!sticky) {
+    _ui.toast.remainingMs = duration;
+    _ui.toast.startedAt = Date.now();
+    _ui.toast.timer = setTimeout(() => {
+      if (toastEl.matches(":hover") || toastEl.contains(document.activeElement)) {
+        _ui.toast.paused = true;
+        _ui.toast.remainingMs = 1500;
+        return;
+      }
+      _hideToast();
+    }, duration);
+  }
+
+  _announceToast(text, Boolean(actionLabel && onAction));
 }
 
 function _legacyCopyText(text) {
@@ -175,7 +355,7 @@ function _closePopoverById(id) {
   }
 }
 
-// ---------- 本地与服务端持久化 ----------
+// ---------- 本地与服务端持久化（仅持久化我的卡集，不保留过期朋友卡册） ----------
 
 function _serializeStore() {
   const book = getBook(_ui.bookId);
@@ -188,14 +368,8 @@ function _serializeStore() {
       states: normalizeStates(_ui.me.states, book),
       coveredSets: normalizeCoveredSets(_ui.me.coveredSets, _ui.me.states, book),
     },
-    friends: _ui.friends.slice(0, 60).map((f) => ({
-      id: String(f.id),
-      name: String(f.name || "好友").trim().slice(0, 24) || "好友",
-      states: normalizeStates(f.states, book),
-      coveredSets: normalizeCoveredSets(f.coveredSets, f.states, book),
-      updated_at: f.updated_at || new Date().toISOString(),
-    })),
-    active_friend_id: _ui.activeFriendId || "",
+    friends: [],
+    active_friend_id: "",
   };
 }
 
@@ -210,27 +384,8 @@ function _hydrateStore(raw) {
       coveredSets: normalizeCoveredSets(raw.me.coveredSets, raw.me.states, book),
     };
   }
-  if (Array.isArray(raw.friends)) {
-    _ui.friends = raw.friends
-      .filter((f) => f && typeof f === "object")
-      .slice(0, 60)
-      .map((f, idx) => ({
-        id: String(f.id || _genId()),
-        name: String(f.name || `朋友 ${idx + 1}`).trim().slice(0, 24) || `朋友 ${idx + 1}`,
-        states: normalizeStates(f.states, book),
-        coveredSets: normalizeCoveredSets(f.coveredSets, f.states, book),
-        updated_at: f.updated_at || "",
-      }));
-  }
-  if (raw.active_friend_id && _ui.friends.some((f) => f.id === raw.active_friend_id)) {
-    _ui.activeFriendId = raw.active_friend_id;
-  } else if (_ui.friends.length) {
-    _ui.activeFriendId = _ui.friends[0].id;
-  } else {
-    _ui.activeFriendId = "";
-  }
-  // 默认保持紧凑收起，聚焦主路径；用户需要微调时再展开
-  _ui.showMyEditor = false;
+  const mySum = summarizeStates(_ui.me.states, _ui.me.coveredSets, book);
+  _ui.showMyEditor = mySum.hasAnyData && !_ui.partner;
 }
 
 function _saveStoreSoon() {
@@ -303,58 +458,96 @@ async function _loadStoreOnce(forceServer = false) {
   return hydrated;
 }
 
-// ---------- 朋友与选择状态管理 ----------
+// ---------- 临时对方 & 撮合勾选管理 ----------
 
-function _getActiveFriend() {
-  if (!_ui.activeFriendId) return null;
-  return _ui.friends.find((f) => f.id === _ui.activeFriendId) || null;
+function _partnerDisplayName(partner = _ui.partner) {
+  if (!partner) return "对方";
+  return partner.hasCustomName && partner.name ? partner.name : "对方";
 }
 
-function _ensureFriend(nameHint = "") {
-  let active = _getActiveFriend();
-  if (active) return active;
+function _ensurePartner() {
+  if (_ui.partner) return _ui.partner;
   const book = getBook(_ui.bookId);
-  const idx = _ui.friends.length + 1;
-  active = {
-    id: _genId(),
-    name: String(nameHint || "").trim().slice(0, 24) || `朋友 ${idx}`,
+  _ui.partner = {
+    name: "",
+    hasCustomName: false,
     states: createEmptyStates(book),
     coveredSets: new Array(book.sets.length).fill(false),
-    updated_at: new Date().toISOString(),
+    code: "",
   };
-  _ui.friends.push(active);
-  _ui.activeFriendId = active.id;
-  return active;
+  return _ui.partner;
+}
+
+function _clearPartner(opts = {}) {
+  const prevPartner = _ui.partner ? structuredClone(_ui.partner) : null;
+  const book = getBook(_ui.bookId);
+  const mySum = summarizeStates(_ui.me.states, _ui.me.coveredSets, book);
+  _ui.partner = null;
+  _ui.partnerInputOpen = false;
+  _ui.showPartnerEditor = false;
+  _ui.pasteFocus = null;
+  if (mySum.hasAnyData) _ui.showMyEditor = true;
+  _ui.selection = null;
+  _ui.settleOpen = false;
+  _ui.settleKeepExtra = new Set();
+  renderCardSwapView();
+  if (opts.toast && prevPartner) {
+    _showToast("已结束本次比对", {
+      tone: "info",
+      actionLabel: "撤销",
+      onAction: () => {
+        _ui.partner = prevPartner;
+        _ui.pasteFocus = "partner";
+        _ui.showMyEditor = false;
+        _ui.selection = null;
+        renderCardSwapView();
+        _showToast("已恢复刚才的比对对象", { tone: "info" });
+      },
+    });
+  }
 }
 
 function _planFingerprint(plan) {
   return plan.want.map((c) => c.id).join(",") + "|" + plan.give.map((c) => c.id).join(",");
 }
 
-function _getSelectionForFriend(friendId, plan) {
+function _getSelectionForPlan(plan) {
   const fp = _planFingerprint(plan);
-  const prev = _ui.selectionByFriend.get(friendId);
-  if (prev && prev.fp === fp) return prev;
-  const next = {
+  if (_ui.selection && _ui.selection.fp === fp) return _ui.selection;
+  _ui.selection = {
     fp,
     want: new Set(plan.totalPaired > 0 ? plan.suggestedWantIds : plan.want.map((c) => c.id)),
     give: new Set(plan.totalPaired > 0 ? plan.suggestedGiveIds : plan.give.map((c) => c.id)),
   };
-  _ui.selectionByFriend.set(friendId, next);
-  return next;
+  return _ui.selection;
 }
 
-// 智能决定 Ctrl+V 贴图落点（未录满 8 套时优先继续补录我的卡集，不再误塞给朋友）
+// 智能决定 Ctrl+V 贴图落点（与是否展开解耦：待命优先落自己，比对中优先落对方，点哪块面板角标即跟随到哪块）
 function _resolvePasteTarget() {
   const book = getBook(_ui.bookId);
   const mySum = summarizeStates(_ui.me.states, _ui.me.coveredSets, book);
-  if (!mySum.hasAnyData || _ui.showMyEditor) return "me";
+  if (!mySum.hasAnyData) return "me";
   if (mySum.coveredCount < book.sets.length) {
-    if (_ui.pasteFocus === "friend" && _getActiveFriend()) return "friend";
-    return "me";
+    return _ui.pasteFocus === "partner" ? "partner" : "me";
   }
-  if (_ui.pasteFocus === "me") return "me";
-  return "friend";
+  if (_ui.pasteFocus === "me" || _ui.pasteFocus === "partner") {
+    return _ui.pasteFocus;
+  }
+  return _ui.partner ? "partner" : "me";
+}
+
+function _syncPasteTargetIndicators(root) {
+  if (!root) return;
+  const activeTarget = _resolvePasteTarget();
+  root.querySelectorAll("[data-cs-paste-btn]").forEach((btn) => {
+    const active = btn.dataset.csPasteBtn === activeTarget;
+    btn.classList.toggle("is-paste-active", active);
+    const kbd = btn.querySelector(".cs-kbd");
+    if (kbd) kbd.hidden = !active;
+  });
+  root.querySelectorAll(".cs-import-dock[data-cs-focus-scope]").forEach((dock) => {
+    dock.classList.toggle("is-paste-active", dock.dataset.csFocusScope === activeTarget);
+  });
 }
 
 function _getMissingSetNames(summary, book) {
@@ -363,16 +556,14 @@ function _getMissingSetNames(summary, book) {
     .map((s) => s.name);
 }
 
-// 显式「粘贴剪贴板截图」主按钮：直接读取剪贴板图片并明确落入指定对象（零猜测）
-async function _handleClipboardReadClick(target, friendIdOverride = null) {
+// 显式「粘贴剪贴板截图」按钮：直接读取剪贴板图片并明确落入指定对象
+async function _handleClipboardReadClick(target) {
   _ui.pasteFocus = target;
-  const targetLabel = target === "me"
-    ? "我的卡集"
-    : ((friendIdOverride && _ui.friends.find((f) => f.id === friendIdOverride)?.name) || _getActiveFriend()?.name || "朋友卡集");
+  const targetLabel = target === "me" ? "我的卡集" : "对方卡集";
 
   if (!navigator.clipboard || typeof navigator.clipboard.read !== "function") {
     renderCardSwapView();
-    _setBanner(`当前浏览器不支持一键读取剪贴板，请直接按 Ctrl+V 粘贴（将录入「${targetLabel}」）`, "info");
+    _showToast(`当前浏览器不支持一键读取剪贴板，请直接按 Ctrl+V 粘贴（将录入${targetLabel}）`, { tone: "info" });
     return;
   }
 
@@ -391,167 +582,210 @@ async function _handleClipboardReadClick(target, friendIdOverride = null) {
       }
     }
     if (imgFiles.length) {
-      await _handleImportImages(target, imgFiles, friendIdOverride);
+      await _handleImportImages(target, imgFiles);
       return;
     }
-    if (textFallback && /\bHC\d+-[A-Za-z0-9_-]{4,96}\b/.test(textFallback)) {
-      _handleImportCodeOrLink(textFallback, target === "me" ? "me" : "auto");
+    if (textFallback && CODE_QUICK_RE.test(textFallback)) {
+      _handleImportCodeOrLink(textFallback, target === "me" ? "me" : "partner");
       return;
     }
     renderCardSwapView();
-    _setBanner(`剪贴板里暂无截图，请先在游戏或聊天中截图/复制图片后再点（或直接按 Ctrl+V）`, "warn");
+    _showToast("剪贴板里暂无截图，请先截图或复制图片后再点（或直接按 Ctrl+V）", { tone: "warn" });
   } catch (_) {
     renderCardSwapView();
-    _setBanner(`未能直接读取剪贴板权限，请直接按 Ctrl+V 粘贴（将录入「${targetLabel}」）`, "info");
+    _showToast(`未能直接读取剪贴板权限，请直接按 Ctrl+V 粘贴（将录入${targetLabel}）`, { tone: "info" });
   }
 }
 
 // ---------- 截图识别 & 短码导入 ----------
 
-async function _handleImportImages(target, files, friendIdOverride = null) {
+async function _handleImportImages(target, files, opts = {}) {
   if (_ui.recognizing) {
-    _setBanner("正在识别上一批截图，请稍候…", "info");
+    _showToast("正在识别上一批截图，请稍候…", { tone: "info" });
     return;
   }
   const list = [...(files || [])].filter((f) => f && (!f.type || f.type.startsWith("image/")));
   if (!list.length) return;
 
   const book = getBook(_ui.bookId);
-  let targetProfile = null;
-  let targetLabel = "我的卡集";
-
-  if (target === "me") {
-    targetProfile = _ui.me;
-  } else {
-    targetProfile = friendIdOverride
-      ? (_ui.friends.find((f) => f.id === friendIdOverride) || _ensureFriend())
-      : _ensureFriend();
-    _ui.activeFriendId = targetProfile.id;
-    targetLabel = targetProfile.name;
-  }
+  const isMe = target === "me";
+  const freshPartner = !isMe && (Boolean(opts.replacePartner) || !_ui.partner || _ui.partnerInputOpen);
+  const baseStates = isMe
+    ? _ui.me.states
+    : (freshPartner ? createEmptyStates(book) : _ui.partner.states);
+  const baseCoveredSets = isMe
+    ? _ui.me.coveredSets
+    : (freshPartner ? new Array(book.sets.length).fill(false) : _ui.partner.coveredSets);
 
   _ui.recognizing = true;
-  _setBanner(`正在识别 ${list.length} 张截图…`, "info");
+  _showToast(`正在识别 ${list.length} 张截图…`, { tone: "info", sticky: true });
 
   let res = null;
   try {
     res = await recognizeStarCardImages(list, {
       bookId: _ui.bookId,
-      baseStates: targetProfile.states,
-      baseCoveredSets: targetProfile.coveredSets,
+      baseStates,
+      baseCoveredSets,
     });
   } catch (err) {
-    _setBanner(`识别失败：${err?.message || err}`, "warn");
+    _showToast(`识别失败：${err?.message || err}`, { tone: "warn" });
     return;
   } finally {
     _ui.recognizing = false;
   }
 
   if (!res.ok) {
-    _setBanner(res.error || "未识别到卡集格子，请截取游戏内「分享我的卡集」窗口", "warn");
+    _showToast(res.error || "未识别到卡集格子，请截取游戏内「分享我的卡集」窗口", { tone: "warn" });
     return;
   }
 
-  targetProfile.states = res.states;
-  targetProfile.coveredSets = res.coveredSets;
-  if (target !== "me") {
-    targetProfile.updated_at = new Date().toISOString();
-    _ui.selectionByFriend.delete(targetProfile.id);
+  let targetLabel = "我的卡集";
+  let prevMyStates = null;
+  let prevMyCovered = null;
+  let hadPrevMy = false;
+  if (isMe) {
+    prevMyStates = structuredClone(_ui.me.states);
+    prevMyCovered = structuredClone(_ui.me.coveredSets);
+    hadPrevMy = summarizeStates(prevMyStates, prevMyCovered, book).hasAnyData;
+    _ui.me.states = res.states;
+    _ui.me.coveredSets = res.coveredSets;
+    _ui.selection = null;
     _ui.settleOpen = false;
-  } else {
-    _ui.selectionByFriend.clear();
-    _ui.settleOpen = false;
-    // 录满后自动收起，让下方撮合区直冲首屏
-    if (res.summary.coveredCount >= book.sets.length) {
-      _ui.showMyEditor = false;
+    _ui.confirmClearMe = false;
+    if (!_ui.partner) {
+      _ui.showMyEditor = true;
     }
+    _ui.pasteFocus = "me";
+    _saveStoreSoon();
+  } else {
+    const wasIdle = !_ui.partner;
+    const prevName = !freshPartner && _ui.partner?.hasCustomName ? _ui.partner.name : "";
+    _ui.partner = {
+      name: prevName,
+      hasCustomName: Boolean(prevName),
+      states: res.states,
+      coveredSets: res.coveredSets,
+      code: encodeCardCode(res.states, _ui.bookId),
+    };
+    _ui.partnerInputOpen = false;
+    if (wasIdle) _ui.showMyEditor = false;
+    _ui.selection = null;
+    _ui.settleOpen = false;
+    _ui.pasteFocus = "partner";
+    targetLabel = _partnerDisplayName(_ui.partner) + "卡集";
   }
 
   const targetNames = (res.recognizedSetNames || []).join("、");
   const missingNames = _getMissingSetNames(res.summary, book);
   const unmatchedHint = res.unmatchedCount > 0
-    ? ` · 另有 ${res.unmatchedCount} 张卡片未认出，可核对截图`
+    ? ` · 另有 ${res.unmatchedCount} 张未认出`
     : "";
-
-  if (target === "me" && res.summary.coveredCount >= book.sets.length) {
-    // 8/8 录满后自然切换加速粘贴焦点到朋友，省去二次切换
-    _ui.pasteFocus = "friend";
-  } else {
-    _ui.pasteFocus = target;
-  }
 
   let msg = "";
   if (missingNames.length > 0) {
-    msg = `已录入「${targetLabel}」：${targetNames}（${res.summary.coveredCount}/${book.sets.length} 套，还差 ${missingNames.join("、")}）${unmatchedHint}`;
+    msg = `已录入${targetLabel}：${targetNames}（${res.summary.coveredCount}/${book.sets.length} 套，还差 ${missingNames.join("、")}）${unmatchedHint}`;
   } else {
-    msg = `已补齐「${targetLabel}」：${targetNames}（${book.sets.length}/${book.sets.length} 套已全 · 已集 ${res.summary.owned}/${res.summary.total} · 可送 ${res.summary.extra}）${unmatchedHint}`;
+    msg = `已补齐${targetLabel}（${book.sets.length}/${book.sets.length} 套 · 已集 ${res.summary.owned}/${res.summary.total} · 可送 ${res.summary.extra}）${unmatchedHint}`;
   }
 
-  _saveStoreSoon();
   renderCardSwapView();
-  _setBanner(msg, res.unmatchedCount > 0 ? "warn" : "ok");
+  _showToast(msg, {
+    tone: res.unmatchedCount > 0 ? "warn" : "ok",
+    actionLabel: isMe && hadPrevMy ? "撤销" : "",
+    onAction: isMe && hadPrevMy
+      ? () => {
+          _ui.me.states = prevMyStates;
+          _ui.me.coveredSets = prevMyCovered;
+          _ui.selection = null;
+          _saveStoreSoon();
+          renderCardSwapView();
+          _showToast("已恢复贴图前的我的卡集", { tone: "info" });
+        }
+      : null,
+  });
 }
 
-function _handleImportCodeOrLink(rawText, mode = "auto") {
+function _handleImportCodeOrLink(rawText, mode = "partner") {
   const parsed = extractSharePayloadFromText(rawText);
   if (!parsed) {
-    _setBanner("未识别到换卡码或换卡链接", "warn");
+    _showToast("未识别到有效的换卡码或换卡链接", { tone: "warn" });
     return false;
   }
   if (!parsed.ok) {
-    _setBanner(parsed.error || "换卡码校验失败", "warn");
+    _showToast(parsed.error || "换卡码校验失败", { tone: "warn" });
     return false;
   }
 
   const book = getBook(parsed.bookId);
   if (mode === "me") {
+    const prevStates = structuredClone(_ui.me.states);
+    const prevCovered = structuredClone(_ui.me.coveredSets);
+    const prevName = _ui.me.name;
+    const hadPrev = summarizeStates(prevStates, prevCovered, book).hasAnyData;
+
     _ui.bookId = parsed.bookId;
     _ui.me.states = parsed.states;
     _ui.me.coveredSets = parsed.coveredSets;
     if (parsed.name && !_ui.me.name) _ui.me.name = parsed.name;
-    _ui.selectionByFriend.clear();
+    _ui.importMyCodeOpen = false;
+    _ui.confirmClearMe = false;
+    if (!_ui.partner) _ui.showMyEditor = true;
+    _ui.pasteFocus = "me";
+    _ui.selection = null;
+    _ui.settleOpen = false;
     _saveStoreSoon();
     renderCardSwapView();
+
     const s = summarizeStates(_ui.me.states, _ui.me.coveredSets, book);
-    _setBanner(`已导入我的卡集（${s.owned}/${s.total}）`, "ok");
+    _showToast(`已导入我的卡集（${s.owned}/${s.total} · 可送 ${s.extra}）`, {
+      tone: "ok",
+      actionLabel: hadPrev ? "撤销" : "",
+      onAction: hadPrev
+        ? () => {
+            _ui.me.states = prevStates;
+            _ui.me.coveredSets = prevCovered;
+            _ui.me.name = prevName;
+            _ui.selection = null;
+            _saveStoreSoon();
+            renderCardSwapView();
+            _showToast("已恢复之前的我的卡集", { tone: "info" });
+          }
+        : null,
+    });
     return true;
   }
 
-  let target = null;
-  if (parsed.name) {
-    target = _ui.friends.find((f) => f.name === parsed.name) || null;
-  }
-  if (!target) {
-    const active = _getActiveFriend();
-    if (active && !summarizeStates(active.states, active.coveredSets, book).hasAnyData) {
-      target = active;
-      if (parsed.name) target.name = parsed.name;
-    } else {
-      target = {
-        id: _genId(),
-        name: parsed.name || `朋友 ${_ui.friends.length + 1}`,
-        states: createEmptyStates(book),
-        coveredSets: new Array(book.sets.length).fill(false),
-        updated_at: new Date().toISOString(),
-      };
-      _ui.friends.push(target);
-    }
-  }
-
-  target.states = parsed.states;
-  target.coveredSets = parsed.coveredSets;
-  target.updated_at = new Date().toISOString();
-  _ui.activeFriendId = target.id;
-  _ui.selectionByFriend.delete(target.id);
+  const wasIdle = !_ui.partner;
+  const cleanName = String(parsed.name || "").trim().slice(0, 24);
+  _ui.partner = {
+    name: cleanName,
+    hasCustomName: Boolean(cleanName),
+    states: parsed.states,
+    coveredSets: parsed.coveredSets,
+    code: parsed.code || encodeCardCode(parsed.states, parsed.bookId),
+  };
+  _ui.partnerInputOpen = false;
+  _ui.showPartnerEditor = false;
+  if (wasIdle) _ui.showMyEditor = false;
+  _ui.selection = null;
   _ui.settleOpen = false;
-  _saveStoreSoon();
+  _ui.pasteFocus = "partner";
   renderCardSwapView();
 
-  const plan = computeSwapPlan(_ui.me.states, target.states, _ui.bookId);
-  const tip = plan.totalPaired > 0
-    ? `可互换 ${plan.totalPaired} 对`
-    : (plan.hasAnyMatch ? `想要 ${plan.totalWant} / 可给 ${plan.totalGive}` : "暂无互补");
-  _setBanner(`已载入「${target.name}」· ${tip}`, "ok");
+  const plan = computeSwapPlan(_ui.me.states, _ui.partner.states, _ui.bookId);
+  const mySum = summarizeStates(_ui.me.states, _ui.me.coveredSets, book);
+  const who = _ui.partner.hasCustomName ? `「${_ui.partner.name}」` : "对方卡集";
+  let tip = "";
+  if (!mySum.hasAnyData) {
+    tip = "请先导入你的卡集即可算出清单";
+  } else if (plan.totalPaired > 0) {
+    tip = `可互换 ${plan.totalPaired} 对`;
+  } else if (plan.hasAnyMatch) {
+    tip = `想要 ${plan.totalWant} / 可给 ${plan.totalGive}`;
+  } else {
+    tip = "暂无互补";
+  }
+  _showToast(`已载入${who} · ${tip}`, { tone: "ok" });
   return true;
 }
 
@@ -588,11 +822,12 @@ function _renderImportDockHtml(scope, summary, book, opts = {}) {
   const isPartial = summary.hasAnyData && summary.coveredCount < book.sets.length;
   const missingNames = _getMissingSetNames(summary, book);
   const activePaste = _resolvePasteTarget() === scope;
-  const kbdHtml = activePaste ? `<kbd class="cs-kbd" aria-hidden="true">Ctrl+V</kbd>` : "";
-  const uploadBtnId = opts.uploadBtnId || (isMe ? "btn-cs-my-upload" : "btn-cs-friend-upload-inline");
-  const pasteBtnId = opts.pasteBtnId || (isMe ? "btn-cs-my-paste" : "btn-cs-friend-paste");
+  const kbdHtml = `<kbd class="cs-kbd" aria-hidden="true" ${activePaste ? "" : "hidden"}>Ctrl+V</kbd>`;
+  const uploadBtnId = opts.uploadBtnId || (isMe ? "btn-cs-my-upload" : "btn-cs-partner-upload-inline");
+  const pasteBtnId = opts.pasteBtnId || (isMe ? "btn-cs-my-paste" : "btn-cs-partner-paste");
   const manualBtnId = opts.manualBtnId || "";
-  const labelName = opts.labelName || (isMe ? "我的卡集" : "朋友卡集");
+  const importCodeBtnId = opts.importCodeBtnId || "";
+  const labelName = opts.labelName || (isMe ? "我的卡集" : "对方卡集");
 
   if (isPartial) {
     return `
@@ -607,7 +842,7 @@ function _renderImportDockHtml(scope, summary, book, opts = {}) {
           </div>
           <div class="cs-import-actions">
             <button type="button" class="action-btn action-btn-primary action-btn-sm" id="${uploadBtnId}">补传第 2 张</button>
-            <button type="button" class="action-btn action-btn-sm cs-paste-btn" id="${pasteBtnId}">粘贴剪贴板图${kbdHtml}</button>
+            <button type="button" class="action-btn action-btn-sm cs-paste-btn ${activePaste ? "is-paste-active" : ""}" id="${pasteBtnId}" data-cs-paste-btn="${scope}">粘贴剪贴板图${kbdHtml}</button>
           </div>
         </div>
         ${_renderCoveragePillsHtml(summary, book)}
@@ -617,7 +852,7 @@ function _renderImportDockHtml(scope, summary, book, opts = {}) {
 
   const titleText = isMe
     ? "第一步：导入你的卡集截图（支持一次选 2 张）"
-    : `导入「${esc(labelName)}」的卡集截图（支持一次选 2 张）`;
+    : `导入${esc(labelName)}截图（支持一次选 2 张）`;
   const subText = "兼容游戏内「分享我的卡集」和「生成分享图」两种截图；拖入此框、点选文件，或直接粘贴刚截好的图";
 
   return `
@@ -629,7 +864,8 @@ function _renderImportDockHtml(scope, summary, book, opts = {}) {
         </div>
         <div class="cs-import-actions">
           <button type="button" class="action-btn action-btn-primary" id="${uploadBtnId}">选择截图（可多选）</button>
-          <button type="button" class="action-btn cs-paste-btn" id="${pasteBtnId}">粘贴剪贴板截图${kbdHtml}</button>
+          <button type="button" class="action-btn cs-paste-btn ${activePaste ? "is-paste-active" : ""}" id="${pasteBtnId}" data-cs-paste-btn="${scope}">粘贴剪贴板截图${kbdHtml}</button>
+          ${importCodeBtnId ? `<button type="button" class="action-btn" id="${importCodeBtnId}">导入换卡码</button>` : ""}
           ${manualBtnId ? `<button type="button" class="action-btn" id="${manualBtnId}">手动点格</button>` : ""}
         </div>
       </div>
@@ -638,11 +874,31 @@ function _renderImportDockHtml(scope, summary, book, opts = {}) {
   `;
 }
 
+function _renderMyCodeImportBarHtml() {
+  if (!_ui.importMyCodeOpen) return "";
+  return `
+    <div class="cs-inline-import-bar">
+      <span class="cs-inline-import-label">同步我的卡集</span>
+      <input
+        type="text"
+        id="cs-my-code-input"
+        class="ctrl-input grow"
+        autocomplete="off"
+        spellcheck="false"
+        placeholder="粘贴你的换卡码或链接（贴入即自动同步）…"
+        aria-label="粘贴我的换卡码或链接"
+      />
+      <button type="button" class="action-btn action-btn-primary action-btn-sm" id="btn-cs-confirm-my-code">导入</button>
+      <button type="button" class="action-btn action-btn-sm" id="btn-cs-cancel-my-code">取消</button>
+    </div>
+  `;
+}
+
 function _renderSetMatrixHtml(states, coveredSets, scope, book) {
   const summary = summarizeStates(states, coveredSets, book);
   const waves = getBookWaves(book);
-  const filterKey = scope === "me" ? _ui.myFilter : _ui.friendFilter;
-  const waveKey = scope === "me" ? _ui.myWave : _ui.friendWave;
+  const filterKey = scope === "me" ? _ui.myFilter : _ui.partnerFilter;
+  const waveKey = scope === "me" ? _ui.myWave : _ui.partnerWave;
 
   const filteredSets = book.sets.filter((s) => {
     if (waveKey > 0 && (Number(s.wave) || 1) !== waveKey) return false;
@@ -710,6 +966,18 @@ function _renderSetMatrixHtml(states, coveredSets, scope, book) {
         .join("")
     : `<div class="cs-sets-empty">当前筛选下没有特刊</div>`;
 
+  const clearControlsHtml = scope === "me" && summary.hasAnyData
+    ? (_ui.confirmClearMe
+        ? `
+          <span class="cs-clear-confirm">
+            <span>清空全部卡？</span>
+            <button type="button" class="mini-btn cs-danger-confirm-btn" id="btn-cs-clear-me-confirm">确认</button>
+            <button type="button" class="mini-btn" id="btn-cs-clear-me-cancel">取消</button>
+          </span>
+        `
+        : `<button type="button" class="mini-btn cs-danger-btn" id="btn-cs-clear-me">清空</button>`)
+    : "";
+
   return `
     <div class="cs-matrix-toolbar">
       <div class="cs-matrix-toolbar-left">
@@ -726,7 +994,7 @@ function _renderSetMatrixHtml(states, coveredSets, scope, book) {
           <span class="cs-lg-dot is-owned"></span>有
           <span class="cs-lg-dot is-extra">多</span>可送
         </span>
-        ${scope === "me" && summary.hasAnyData ? `<button type="button" class="mini-btn cs-danger-btn" id="btn-cs-clear-me">清空</button>` : ""}
+        ${clearControlsHtml}
       </div>
     </div>
     <div class="cs-sets-grid ${isScrollable ? "is-scrollable" : ""}">
@@ -755,35 +1023,56 @@ function _renderTradeChipHtml(card, side, selected, setObj) {
   `;
 }
 
-function _renderSwapStageHtml(activeFriend, book) {
-  const mySum = summarizeStates(_ui.me.states, _ui.me.coveredSets, book);
+function _renderPartnerInputRowHtml(isSwitch = false) {
+  const activePaste = _resolvePasteTarget() === "partner";
+  const kbdHtml = `<kbd class="cs-kbd" aria-hidden="true" ${activePaste ? "" : "hidden"}>Ctrl+V</kbd>`;
+  return `
+    <div class="cs-partner-input-row ${isSwitch ? "is-switch" : ""}">
+      <input
+        type="text"
+        id="cs-quick-code-input"
+        class="ctrl-input grow"
+        autocomplete="off"
+        spellcheck="false"
+        placeholder="${isSwitch ? "粘贴下一位的换卡码或链接（贴入即自动切换）…" : "粘贴对方换卡码或链接（贴入即自动比对）…"}"
+        aria-label="粘贴对方换卡码或链接"
+      />
+      <button type="button" class="action-btn action-btn-sm" id="btn-cs-import-code">比对</button>
+      <button type="button" class="action-btn action-btn-sm" id="btn-cs-partner-upload">选对方截图</button>
+      <button type="button" class="action-btn action-btn-sm cs-paste-btn ${activePaste ? "is-paste-active" : ""}" id="btn-cs-partner-paste-bar" data-cs-paste-btn="partner">粘贴对方图${kbdHtml}</button>
+      ${isSwitch ? `<button type="button" class="action-btn action-btn-sm" id="btn-cs-cancel-switch">取消</button>` : ""}
+    </div>
+  `;
+}
 
-  if (!activeFriend) {
-    const emptyFrSum = summarizeStates(createEmptyStates(book), null, book);
+function _renderSwapStageHtml(book) {
+  const mySum = summarizeStates(_ui.me.states, _ui.me.coveredSets, book);
+  const partner = _ui.partner;
+
+  // 待命态：清爽单行入口条，贴码/贴图/拖图即刻比对，不留存朋友卡册
+  if (!partner) {
     return `
-      <section class="panel cs-stage-panel" data-cs-drop="friend" data-cs-focus-scope="friend">
-        <div class="cs-hero-title-row">
-          <h3 class="cs-panel-sub-title">第二步：导入朋友卡集</h3>
-          <span class="cs-meta-pill">支持多图截图 · 换卡码</span>
+      <section class="panel cs-stage-panel cs-partner-idle" data-cs-drop="partner" data-cs-focus-scope="partner">
+        <div class="cs-partner-idle-head">
+          <div class="cs-hero-title-row">
+            <h3 class="cs-panel-sub-title">${mySum.hasAnyData ? "即时比对换卡" : "第二步：即时比对换卡"}</h3>
+            <span class="cs-meta-pill">贴码即出结果 · 换完即清不留存</span>
+          </div>
         </div>
-        ${_renderImportDockHtml("friend", emptyFrSum, book, {
-          uploadBtnId: "btn-cs-first-friend-upload",
-          pasteBtnId: "btn-cs-first-friend-paste",
-          manualBtnId: "btn-cs-first-friend-manual",
-          labelName: "朋友",
-        })}
+        ${_renderPartnerInputRowHtml(false)}
       </section>
     `;
   }
 
-  const frSum = summarizeStates(activeFriend.states, activeFriend.coveredSets, book);
-  const plan = computeSwapPlan(_ui.me.states, activeFriend.states, _ui.bookId);
-  const sel = _getSelectionForFriend(activeFriend.id, plan);
+  const frSum = summarizeStates(partner.states, partner.coveredSets, book);
+  const plan = computeSwapPlan(_ui.me.states, partner.states, _ui.bookId);
+  const sel = _getSelectionForPlan(plan);
   const myCode = encodeCardCode(_ui.me.states, _ui.bookId);
   const hasSel = sel.want.size > 0 || sel.give.size > 0;
   const previewText = formatSwapMessage(plan, {
     mode: hasSel ? "selected" : "all",
-    friendName: activeFriend.name,
+    // 仅当链接真的带了对方昵称时才拼接名字，纯短码/截图不带「朋友 1 / 好友」假名
+    friendName: partner.hasCustomName ? partner.name : "",
     selectedWantIds: sel.want,
     selectedGiveIds: sel.give,
     shareCode: _ui.includeMyCode && mySum.hasAnyData ? myCode : "",
@@ -875,64 +1164,51 @@ function _renderSwapStageHtml(activeFriend, book) {
           ` : ""}
         </div>
         <div class="cs-settle-foot">
-          <span class="panel-sub">多于 2 张的卡可勾选保留「多」</span>
+          <label class="cs-chk-inline">
+            <input type="checkbox" id="cs-chk-settle-close" ${_ui.settleClosePartner ? "checked" : ""} />
+            <span>销账后结束本次比对</span>
+          </label>
           <button type="button" class="action-btn action-btn-primary action-btn-sm" id="btn-cs-settle-confirm">确认更新库存</button>
         </div>
       </div>
     `;
   }
 
+  const headlineHtml = partner.hasCustomName
+    ? `正在与 <strong>${esc(partner.name)}</strong> 比对`
+    : "正在与对方比对";
+
   return `
-    <section class="panel cs-stage-panel" data-cs-drop="friend" data-cs-focus-scope="friend">
-      <div class="cs-friend-bar">
-        <div class="cs-friend-bar-left">
-          <input
-            type="text"
-            id="cs-friend-name-input"
-            class="cs-inline-name-input"
-            value="${esc(activeFriend.name)}"
-            maxlength="24"
-            autocomplete="off"
-            aria-label="朋友备注名"
-            title="点击修改备注名"
-          />
+    <section class="panel cs-stage-panel" data-cs-drop="partner" data-cs-focus-scope="partner">
+      <div class="cs-partner-bar">
+        <div class="cs-partner-bar-left">
+          <span class="cs-partner-badge" aria-hidden="true">⇄</span>
+          <span class="cs-partner-headline">${headlineHtml}</span>
           <span class="cs-meta-pill">${frSum.hasAnyData ? `${frSum.owned}/${frSum.total} · 可送 ${frSum.extra}` : "待录入"}</span>
           ${frSum.hasAnyData && frSum.coveredCount < book.sets.length ? `<span class="cs-meta-pill is-warn">已录 ${frSum.coveredCount}/${book.sets.length} 套</span>` : ""}
         </div>
-        <div class="cs-friend-bar-actions">
-          ${frSum.coveredCount >= book.sets.length ? `<button type="button" class="action-btn action-btn-sm" id="btn-cs-friend-upload">传截图</button><button type="button" class="action-btn action-btn-sm cs-paste-btn" id="btn-cs-friend-paste-bar">粘贴截图${_resolvePasteTarget() === "friend" ? `<kbd class="cs-kbd" aria-hidden="true">Ctrl+V</kbd>` : ""}</button>` : ""}
-          <button
-            type="button"
-            class="action-btn action-btn-sm cs-more-trigger"
-            id="btn-cs-friend-more"
-            popovertarget="cs-friend-more-popover"
-            aria-label="更多朋友操作"
-          >⋯</button>
-          <div id="cs-friend-more-popover" popover="auto" class="cs-popover">
-            <button type="button" class="cs-popover-item" id="btn-cs-toggle-friend-editor">${_ui.showFriendEditor ? "收起 TA 卡集" : "查看 / 微调 TA 卡集"}</button>
-            <button type="button" class="cs-popover-item is-danger" id="btn-cs-delete-friend">删除此朋友</button>
-          </div>
+        <div class="cs-partner-bar-actions">
+          <button type="button" class="action-btn action-btn-sm" id="btn-cs-toggle-partner-editor" aria-expanded="${_ui.showPartnerEditor ? "true" : "false"}">${_ui.showPartnerEditor ? "收起对方卡集" : "看对方卡集"}</button>
+          <button type="button" class="action-btn action-btn-sm" id="btn-cs-switch-partner" aria-expanded="${_ui.partnerInputOpen ? "true" : "false"}">换一位</button>
+          <button type="button" class="action-btn action-btn-sm cs-danger-btn" id="btn-cs-clear-partner" title="结束本次比对">结束</button>
         </div>
       </div>
 
-      ${_ui.showFriendEditor ? `
+      ${_ui.partnerInputOpen ? _renderPartnerInputRowHtml(true) : ""}
+
+      ${_ui.showPartnerEditor ? `
         <div class="cs-sub-editor">
-          ${_renderSetMatrixHtml(activeFriend.states, activeFriend.coveredSets, "friend", book)}
+          ${_renderSetMatrixHtml(partner.states, partner.coveredSets, "partner", book)}
         </div>
       ` : ""}
 
-      ${frSum.hasAnyData && frSum.coveredCount < book.sets.length ? _renderImportDockHtml("friend", frSum, book, {
-        uploadBtnId: "btn-cs-friend-upload-inline",
-        pasteBtnId: "btn-cs-friend-paste",
-        labelName: activeFriend.name,
+      ${frSum.hasAnyData && frSum.coveredCount < book.sets.length ? _renderImportDockHtml("partner", frSum, book, {
+        uploadBtnId: "btn-cs-partner-upload-inline",
+        pasteBtnId: "btn-cs-partner-paste",
+        labelName: _partnerDisplayName(partner) + "卡集",
       }) : ""}
 
-      ${!frSum.hasAnyData ? _renderImportDockHtml("friend", frSum, book, {
-        uploadBtnId: "btn-cs-friend-upload-inline",
-        pasteBtnId: "btn-cs-friend-paste",
-        manualBtnId: "btn-cs-friend-manual-inline",
-        labelName: activeFriend.name,
-      }) : !mySum.hasAnyData ? `
+      ${!mySum.hasAnyData ? `
         <div class="cs-drop-callout">
           <div>
             <strong>还差录入你的卡集</strong>
@@ -1006,9 +1282,6 @@ function _captureFocusKey(root) {
   if (el.dataset.csToggleSide && el.dataset.csCardId) {
     return { type: "chip", side: el.dataset.csToggleSide, id: el.dataset.csCardId };
   }
-  if (el.dataset.csSelectFriend) {
-    return { type: "friend", id: el.dataset.csSelectFriend };
-  }
   if (el.dataset.csKeepExtra) {
     return { type: "keep", id: el.dataset.csKeepExtra };
   }
@@ -1024,8 +1297,6 @@ function _restoreFocusKey(root, key) {
     target = root.querySelector(`[data-cs-tile-scope="${CSS.escape(key.scope)}"][data-cs-idx="${CSS.escape(key.idx)}"]`);
   } else if (key.type === "chip") {
     target = root.querySelector(`[data-cs-toggle-side="${CSS.escape(key.side)}"][data-cs-card-id="${CSS.escape(key.id)}"]`);
-  } else if (key.type === "friend") {
-    target = root.querySelector(`[data-cs-select-friend="${CSS.escape(key.id)}"]`);
   } else if (key.type === "keep") {
     target = root.querySelector(`[data-cs-keep-extra="${CSS.escape(key.id)}"]`);
   }
@@ -1041,47 +1312,9 @@ export function renderCardSwapView() {
   const focusKey = _captureFocusKey(root);
   const book = getBook(_ui.bookId);
   const mySum = summarizeStates(_ui.me.states, _ui.me.coveredSets, book);
-  const rankedFriends = rankFriendsForMyNeeds(_ui.me.states, _ui.friends, _ui.bookId);
-  const activeFriend = _getActiveFriend();
-  const isFreshStart = !mySum.hasAnyData && _ui.friends.length === 0;
-
-  const undoBarHtml = _ui.lastUndo
-    ? `
-      <div class="cs-undo-bar" role="status">
-        <span>${esc(_ui.lastUndo.label)}</span>
-        <button type="button" class="mini-btn" id="btn-cs-undo-trade">撤销</button>
-      </div>
-    `
-    : "";
-
-  const friendsListHtml = rankedFriends.length
-    ? rankedFriends
-        .map(({ friend, plan, summary }) => {
-          const isActive = activeFriend && friend.id === activeFriend.id;
-          let badgeHtml = `<span class="cs-fr-badge is-muted">待导入</span>`;
-          if (summary.hasAnyData) {
-            if (plan.totalPaired > 0) {
-              badgeHtml = `<span class="cs-fr-badge is-good">可换 ${plan.totalPaired} 对</span>`;
-            } else if (plan.totalWant > 0) {
-              badgeHtml = `<span class="cs-fr-badge is-want">我缺 ${plan.totalWant}</span>`;
-            } else if (plan.totalGive > 0) {
-              badgeHtml = `<span class="cs-fr-badge is-give">可送 ${plan.totalGive}</span>`;
-            } else {
-              badgeHtml = `<span class="cs-fr-badge is-muted">无互补</span>`;
-            }
-          }
-          return `
-            <button type="button" class="cs-friend-item ${isActive ? "active" : ""}" data-cs-select-friend="${esc(friend.id)}" ${isActive ? 'aria-current="true"' : ""}>
-              <div class="cs-friend-item-top">
-                <span class="cs-friend-item-name">${esc(friend.name)}</span>
-                <span class="cs-friend-item-prog">${summary.hasAnyData ? `${summary.owned}/${summary.total}` : "—"}</span>
-              </div>
-              <div class="cs-friend-item-bottom">${badgeHtml}</div>
-            </button>
-          `;
-        })
-        .join("")
-    : `<div class="cs-friends-empty">暂无朋友</div>`;
+  const copyCodeBtnCls = _ui.partner ? "action-btn action-btn-sm" : "action-btn action-btn-primary action-btn-sm";
+  const myPasteActive = _resolvePasteTarget() === "me";
+  const myHeroKbdHtml = `<kbd class="cs-kbd" aria-hidden="true" ${myPasteActive ? "" : "hidden"}>Ctrl+V</kbd>`;
 
   const myBarHtml = mySum.hasAnyData
     ? `
@@ -1100,7 +1333,14 @@ export function renderCardSwapView() {
         </div>
 
         <div class="cs-hero-actions">
-          ${mySum.coveredCount >= book.sets.length ? `<button type="button" class="action-btn action-btn-sm" id="btn-cs-my-upload">传截图</button><button type="button" class="action-btn action-btn-sm cs-paste-btn" id="btn-cs-my-paste-bar">粘贴截图${_resolvePasteTarget() === "me" ? `<kbd class="cs-kbd" aria-hidden="true">Ctrl+V</kbd>` : ""}</button>` : ""}
+          ${mySum.coveredCount >= book.sets.length ? `
+            <button type="button" class="action-btn action-btn-sm cs-paste-btn ${myPasteActive ? "is-paste-active" : ""}" id="btn-cs-my-paste-hero" data-cs-paste-btn="me" title="直接读取剪贴板更新我的卡集（也可按 Ctrl+V）">粘贴截图${myHeroKbdHtml}</button>
+            <button type="button" class="action-btn action-btn-sm" id="btn-cs-my-upload" title="从本地文件选择截图更新我的卡集">选截图</button>
+          ` : ""}
+          <span class="cs-copy-wrap">
+            <button type="button" class="${copyCodeBtnCls}" id="btn-cs-copy-code">复制换卡码</button>
+            <span class="cs-copy-tip" role="status"></span>
+          </span>
           <button
             type="button"
             class="action-btn action-btn-sm"
@@ -1110,8 +1350,8 @@ export function renderCardSwapView() {
           <div id="cs-share-popover" popover="auto" class="cs-popover cs-share-popover">
             <div class="cs-popover-group">
               <button type="button" class="cs-popover-item" id="btn-cs-copy-link">复制换卡链接</button>
-              <button type="button" class="cs-popover-item" id="btn-cs-copy-code">复制换卡码</button>
               <button type="button" class="cs-popover-item" id="btn-cs-export-png">导出全景图</button>
+              <button type="button" class="cs-popover-item" id="btn-cs-open-my-code-import">从换卡码导入我的卡集</button>
             </div>
             <div class="cs-popover-divider"></div>
             <label class="cs-popover-field">
@@ -1123,13 +1363,14 @@ export function renderCardSwapView() {
                 value="${esc(_ui.me.name)}"
                 maxlength="20"
                 autocomplete="off"
-                placeholder="选填"
+                placeholder="选填，发链接显示"
               />
             </label>
           </div>
-          <button type="button" class="action-btn action-btn-sm" id="btn-cs-toggle-my-editor" aria-expanded="${_ui.showMyEditor ? "true" : "false"}">${_ui.showMyEditor ? "收起卡集" : "编辑卡集"}</button>
+          <button type="button" class="action-btn action-btn-sm" id="btn-cs-toggle-my-editor" aria-controls="cs-my-editor-panel" aria-expanded="${_ui.showMyEditor ? "true" : "false"}">${_ui.showMyEditor ? "收起卡集" : "展开卡集"}</button>
         </div>
       </div>
+      ${_renderMyCodeImportBarHtml()}
       ${mySum.coveredCount < book.sets.length ? _renderImportDockHtml("me", mySum, book, {
         uploadBtnId: "btn-cs-my-upload-partial",
         pasteBtnId: "btn-cs-my-paste",
@@ -1144,92 +1385,78 @@ export function renderCardSwapView() {
       ${_renderImportDockHtml("me", mySum, book, {
         uploadBtnId: "btn-cs-my-upload",
         pasteBtnId: "btn-cs-my-paste",
+        importCodeBtnId: "btn-cs-open-my-code-import-empty",
         manualBtnId: "btn-cs-toggle-my-editor",
         labelName: "我的卡集",
       })}
-    `;
-
-  const lowerAreaHtml = isFreshStart
-    ? `
-      <section class="panel cs-step2-card" data-cs-drop="friend">
-        <div class="cs-step2-left">
-          <span class="cs-step-num">2</span>
-          <div>
-            <div class="cs-step2-title">已有朋友的换卡码或截图？</div>
-            <div class="panel-sub">可先导入朋友卡集，再补录自己的</div>
-          </div>
-        </div>
-        <div class="cs-step2-actions">
-          <div class="cs-code-import-row">
-            <input
-              type="text"
-              id="cs-quick-code-input"
-              class="ctrl-input grow"
-              autocomplete="off"
-              placeholder="粘贴换卡码或链接…"
-              aria-label="粘贴朋友的换卡码或链接"
-            />
-            <button type="button" class="action-btn action-btn-sm" id="btn-cs-import-code">导入</button>
-          </div>
-          <button type="button" class="action-btn action-btn-sm" id="btn-cs-first-friend-upload">传朋友截图</button>
-        </div>
-      </section>
-    `
-    : `
-      <div class="cs-workbench">
-        <aside class="panel cs-friends-panel">
-          <div class="cs-friends-head">
-            <h3 class="cs-panel-sub-title">朋友${_ui.friends.length ? ` (${_ui.friends.length})` : ""}</h3>
-            <button type="button" class="action-btn action-btn-sm" id="btn-cs-add-friend">+ 新增</button>
-          </div>
-
-          <div class="cs-code-import-row">
-            <input
-              type="text"
-              id="cs-quick-code-input"
-              class="ctrl-input grow"
-              autocomplete="off"
-              placeholder="粘贴换卡码或链接…"
-              aria-label="粘贴朋友的换卡码或链接"
-            />
-            <button type="button" class="action-btn action-btn-sm" id="btn-cs-import-code">导入</button>
-          </div>
-
-          <div class="cs-friends-list">${friendsListHtml}</div>
-        </aside>
-
-        <div class="cs-stage-wrap">
-          ${_renderSwapStageHtml(activeFriend, book)}
-        </div>
-      </div>
+      ${_renderMyCodeImportBarHtml()}
     `;
 
   root.innerHTML = `
     <input type="file" id="cs-file-me" accept="image/*" multiple class="hidden" />
-    <input type="file" id="cs-file-friend" accept="image/*" multiple class="hidden" />
+    <input type="file" id="cs-file-partner" accept="image/*" multiple class="hidden" />
 
     <section class="panel cs-hero-panel" data-cs-drop="me" data-cs-focus-scope="me">
       ${myBarHtml}
-      <div id="cs-status-banner" class="cs-status-banner ${_ui.bannerMsg ? "is-" + _ui.bannerTone : "hidden"}" role="status">${esc(_ui.bannerMsg)}</div>
-      ${undoBarHtml}
       ${_ui.showMyEditor ? `
-        <div class="cs-my-editor">
+        <div class="cs-my-editor" id="cs-my-editor-panel">
           ${_renderSetMatrixHtml(_ui.me.states, _ui.me.coveredSets, "me", book)}
         </div>
       ` : ""}
     </section>
 
-    ${lowerAreaHtml}
+    ${_renderSwapStageHtml(book)}
   `;
 
   _bindRenderedEvents(root);
   _restoreFocusKey(root, focusKey);
 }
 
+function _bindAutoCodeInput(inputEl, mode, opts = {}) {
+  if (!inputEl) return;
+  const trigger = (raw) => {
+    const val = String(raw !== undefined ? raw : inputEl.value || "").trim();
+    if (!val) return false;
+    const ok = _handleImportCodeOrLink(val, mode);
+    if (ok && inputEl.isConnected) inputEl.value = "";
+    return ok;
+  };
+
+  inputEl.addEventListener("paste", (e) => {
+    const txt = e.clipboardData?.getData("text/plain") || "";
+    if (!txt || !CODE_QUICK_RE.test(txt)) return;
+    const parsed = extractSharePayloadFromText(txt);
+    if (parsed && parsed.ok) {
+      e.preventDefault();
+      trigger(txt);
+    }
+  });
+
+  inputEl.addEventListener("input", () => {
+    const val = String(inputEl.value || "").trim();
+    if (!CODE_QUICK_RE.test(val)) return;
+    const parsed = extractSharePayloadFromText(val);
+    if (parsed && parsed.ok) {
+      trigger(val);
+    }
+  });
+
+  inputEl.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      trigger();
+    } else if (e.key === "Escape" && typeof opts.onEscape === "function") {
+      e.preventDefault();
+      opts.onEscape();
+    }
+  });
+
+  return trigger;
+}
+
 function _bindRenderedEvents(root) {
   const book = getBook(_ui.bookId);
 
-  // 老浏览器 Popover 极简降级（现代 Chrome/Edge/Firefox/Safari 原生支持 popovertarget）
   if (!SUPPORTS_POPOVER) {
     root.querySelectorAll("[popovertarget]").forEach((btn) => {
       btn.addEventListener("click", (e) => {
@@ -1244,60 +1471,86 @@ function _bindRenderedEvents(root) {
   }
 
   const fileMe = $("cs-file-me");
-  const fileFriend = $("cs-file-friend");
+  const filePartner = $("cs-file-partner");
   fileMe?.addEventListener("change", () => {
     if (fileMe.files?.length) _handleImportImages("me", fileMe.files);
     fileMe.value = "";
   });
-  fileFriend?.addEventListener("change", () => {
-    if (fileFriend.files?.length) _handleImportImages("friend", fileFriend.files);
-    fileFriend.value = "";
+  filePartner?.addEventListener("change", () => {
+    if (filePartner.files?.length) {
+      const replace = Boolean(filePartner.dataset.replacePartner === "1");
+      filePartner.dataset.replacePartner = "";
+      _handleImportImages("partner", filePartner.files, { replacePartner: replace });
+    }
+    filePartner.value = "";
   });
 
   $("btn-cs-my-upload")?.addEventListener("click", () => { _ui.pasteFocus = "me"; fileMe?.click(); });
   $("btn-cs-my-upload-partial")?.addEventListener("click", () => { _ui.pasteFocus = "me"; fileMe?.click(); });
   $("btn-cs-open-my-upload")?.addEventListener("click", () => { _ui.pasteFocus = "me"; fileMe?.click(); });
-  $("btn-cs-friend-upload")?.addEventListener("click", () => { _ui.pasteFocus = "friend"; fileFriend?.click(); });
-  $("btn-cs-friend-upload-inline")?.addEventListener("click", () => { _ui.pasteFocus = "friend"; fileFriend?.click(); });
-  $("btn-cs-first-friend-upload")?.addEventListener("click", () => { _ui.pasteFocus = "friend"; fileFriend?.click(); });
+
+  $("btn-cs-partner-upload")?.addEventListener("click", () => {
+    _ui.pasteFocus = "partner";
+    if (filePartner) filePartner.dataset.replacePartner = "1";
+    filePartner?.click();
+  });
+  $("btn-cs-partner-upload-inline")?.addEventListener("click", () => {
+    _ui.pasteFocus = "partner";
+    if (filePartner) filePartner.dataset.replacePartner = "";
+    filePartner?.click();
+  });
 
   $("btn-cs-my-paste")?.addEventListener("click", () => _handleClipboardReadClick("me"));
-  $("btn-cs-my-paste-bar")?.addEventListener("click", () => _handleClipboardReadClick("me"));
-  $("btn-cs-friend-paste")?.addEventListener("click", () => _handleClipboardReadClick("friend"));
-  $("btn-cs-friend-paste-bar")?.addEventListener("click", () => _handleClipboardReadClick("friend"));
-  $("btn-cs-first-friend-paste")?.addEventListener("click", () => _handleClipboardReadClick("friend"));
+  $("btn-cs-my-paste-hero")?.addEventListener("click", () => _handleClipboardReadClick("me"));
+  $("btn-cs-partner-paste")?.addEventListener("click", () => _handleClipboardReadClick("partner"));
+  $("btn-cs-partner-paste-bar")?.addEventListener("click", () => _handleClipboardReadClick("partner"));
 
-  $("btn-cs-first-friend-manual")?.addEventListener("click", () => {
-    _ensureFriend();
-    _ui.pasteFocus = "friend";
-    _ui.showFriendEditor = true;
-    _saveStoreSoon();
-    renderCardSwapView();
-  });
-  $("btn-cs-friend-manual-inline")?.addEventListener("click", () => {
-    _ui.pasteFocus = "friend";
-    _ui.showFriendEditor = true;
-    renderCardSwapView();
-  });
-
-  // 点击任意卡片区域自动记录最近焦点（仅更新 Ctrl+V 落点，不打断交互）
   root.querySelectorAll("[data-cs-focus-scope]").forEach((el) => {
-    el.addEventListener("pointerdown", () => {
+    const activateScope = () => {
       const sc = el.dataset.csFocusScope;
-      if (sc === "me" || sc === "friend") _ui.pasteFocus = sc;
-    });
+      if ((sc === "me" || sc === "partner") && _ui.pasteFocus !== sc) {
+        _ui.pasteFocus = sc;
+        _syncPasteTargetIndicators(root);
+      }
+    };
+    el.addEventListener("pointerdown", activateScope);
+    el.addEventListener("focusin", activateScope);
   });
 
   $("btn-cs-toggle-my-editor")?.addEventListener("click", () => {
     _ui.showMyEditor = !_ui.showMyEditor;
+    _ui.confirmClearMe = false;
     renderCardSwapView();
   });
 
-  $("btn-cs-toggle-friend-editor")?.addEventListener("click", () => {
-    _closePopoverById("cs-friend-more-popover");
-    _ui.showFriendEditor = !_ui.showFriendEditor;
+  $("btn-cs-toggle-partner-editor")?.addEventListener("click", () => {
+    _ui.showPartnerEditor = !_ui.showPartnerEditor;
     renderCardSwapView();
   });
+
+  // 从换卡码导入我的卡集（跨设备 / 网页↔作战室同步）
+  const openMyCodeImport = () => {
+    _closePopoverById("cs-share-popover");
+    _ui.importMyCodeOpen = !_ui.importMyCodeOpen;
+    renderCardSwapView();
+    if (_ui.importMyCodeOpen) {
+      requestAnimationFrame(() => $("cs-my-code-input")?.focus());
+    }
+  };
+  $("btn-cs-open-my-code-import")?.addEventListener("click", openMyCodeImport);
+  $("btn-cs-open-my-code-import-empty")?.addEventListener("click", openMyCodeImport);
+  $("btn-cs-cancel-my-code")?.addEventListener("click", () => {
+    _ui.importMyCodeOpen = false;
+    renderCardSwapView();
+  });
+
+  const triggerMyCode = _bindAutoCodeInput($("cs-my-code-input"), "me", {
+    onEscape: () => {
+      _ui.importMyCodeOpen = false;
+      renderCardSwapView();
+    },
+  });
+  $("btn-cs-confirm-my-code")?.addEventListener("click", () => triggerMyCode?.());
 
   // 筛选与波次切换
   root.querySelectorAll("[data-cs-filter-scope]").forEach((btn) => {
@@ -1305,7 +1558,7 @@ function _bindRenderedEvents(root) {
       const scope = btn.dataset.csFilterScope;
       const val = btn.dataset.csFilter || "all";
       if (scope === "me") _ui.myFilter = val;
-      else _ui.friendFilter = val;
+      else _ui.partnerFilter = val;
       renderCardSwapView();
     });
   });
@@ -1315,7 +1568,7 @@ function _bindRenderedEvents(root) {
       const scope = btn.dataset.csWaveScope;
       const val = Number(btn.dataset.csWave) || 0;
       if (scope === "me") _ui.myWave = val;
-      else _ui.friendWave = val;
+      else _ui.partnerWave = val;
       renderCardSwapView();
     });
   });
@@ -1325,26 +1578,52 @@ function _bindRenderedEvents(root) {
     _saveStoreSoon();
   });
 
+  // 清空我的卡集（两步轻量确认 + 悬浮撤销 Toast）
   $("btn-cs-clear-me")?.addEventListener("click", () => {
+    _ui.confirmClearMe = true;
+    renderCardSwapView();
+  });
+  $("btn-cs-clear-me-cancel")?.addEventListener("click", () => {
+    _ui.confirmClearMe = false;
+    renderCardSwapView();
+  });
+  $("btn-cs-clear-me-confirm")?.addEventListener("click", () => {
     const mySum = summarizeStates(_ui.me.states, _ui.me.coveredSets, book);
-    if (!mySum.hasAnyData) return;
+    _ui.confirmClearMe = false;
+    if (!mySum.hasAnyData) {
+      renderCardSwapView();
+      return;
+    }
     const prevStates = structuredClone(_ui.me.states);
     const prevCovered = structuredClone(_ui.me.coveredSets);
     _ui.me.states = createEmptyStates(book);
     _ui.me.coveredSets = new Array(book.sets.length).fill(false);
-    _ui.selectionByFriend.clear();
-    _ui.lastUndo = {
-      label: "已清空我的卡集",
-      restore: () => {
-        _ui.me.states = prevStates;
-        _ui.me.coveredSets = prevCovered;
-      },
-    };
+    _ui.selection = null;
+    _ui.settleOpen = false;
     _saveStoreSoon();
     renderCardSwapView();
+    _showToast("已清空我的卡集", {
+      tone: "ok",
+      actionLabel: "撤销",
+      onAction: () => {
+        _ui.me.states = prevStates;
+        _ui.me.coveredSets = prevCovered;
+        _ui.selection = null;
+        _saveStoreSoon();
+        renderCardSwapView();
+        _showToast("已恢复我的卡集", { tone: "info" });
+      },
+    });
   });
 
-  // 分享菜单内：复制换卡链接 / 复制短码 / 导出全景图
+  // 一键复制换卡码（顶栏主动作）
+  $("btn-cs-copy-code")?.addEventListener("click", async (e) => {
+    const code = encodeCardCode(_ui.me.states, _ui.bookId);
+    const ok = await _copyTextWithFeedback(e.currentTarget, code, "已复制短码");
+    _showToast(ok ? `已复制换卡码：${code}` : "复制失败", { tone: ok ? "ok" : "warn" });
+  });
+
+  // 分享菜单内：复制换卡链接 / 导出全景图
   $("btn-cs-copy-link")?.addEventListener("click", async () => {
     const link = buildShareLink(_ui.me.states, {
       bookId: _ui.bookId,
@@ -1353,14 +1632,7 @@ function _bindRenderedEvents(root) {
     });
     const ok = await _copyTextWithFeedback($("btn-cs-share-menu"), link, "已复制链接");
     _closePopoverById("cs-share-popover");
-    _setBanner(ok ? "已复制换卡链接" : "复制失败", ok ? "ok" : "warn");
-  });
-
-  $("btn-cs-copy-code")?.addEventListener("click", async () => {
-    const code = encodeCardCode(_ui.me.states, _ui.bookId);
-    const ok = await _copyTextWithFeedback($("btn-cs-share-menu"), code, "已复制短码");
-    _closePopoverById("cs-share-popover");
-    _setBanner(ok ? `已复制换卡码：${code}` : "复制失败", ok ? "ok" : "warn");
+    _showToast(ok ? "已复制换卡链接" : "复制失败", { tone: ok ? "ok" : "warn" });
   });
 
   $("btn-cs-export-png")?.addEventListener("click", async () => {
@@ -1380,7 +1652,7 @@ function _bindRenderedEvents(root) {
         } catch (_) {}
       }
       if (copiedImg) {
-        _setBanner("已复制全景图到剪贴板，可直接粘贴发送", "ok");
+        _showToast("已复制全景图到剪贴板，可直接粘贴发送", { tone: "ok" });
       } else {
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
@@ -1388,85 +1660,37 @@ function _bindRenderedEvents(root) {
         a.download = `hoopcoach_starcards_${_ui.bookId}.png`;
         a.click();
         setTimeout(() => URL.revokeObjectURL(url), 5000);
-        _setBanner("已下载全景卡集图", "ok");
+        _showToast("已下载全景卡集图", { tone: "ok" });
       }
     } catch (err) {
-      _setBanner("导出失败：" + (err?.message || err), "warn");
+      _showToast("导出失败：" + (err?.message || err), { tone: "warn" });
     }
   });
 
-  // 新增 / 切换 / 改名 / 删除朋友
-  $("btn-cs-add-friend")?.addEventListener("click", () => {
-    const f = {
-      id: _genId(),
-      name: `朋友 ${_ui.friends.length + 1}`,
-      states: createEmptyStates(book),
-      coveredSets: new Array(book.sets.length).fill(false),
-      updated_at: new Date().toISOString(),
-    };
-    _ui.friends.push(f);
-    _ui.activeFriendId = f.id;
-    _ui.pasteFocus = "friend";
-    _ui.showFriendEditor = false;
-    _ui.settleOpen = false;
-    _saveStoreSoon();
-    renderCardSwapView();
+  // 即时比对输入框：粘贴即自动导入，回车/点击按钮作为兜底
+  const triggerPartnerCode = _bindAutoCodeInput($("cs-quick-code-input"), "partner", {
+    onEscape: () => {
+      if (_ui.partnerInputOpen) {
+        _ui.partnerInputOpen = false;
+        renderCardSwapView();
+      }
+    },
   });
+  $("btn-cs-import-code")?.addEventListener("click", () => triggerPartnerCode?.());
 
-  const codeInput = $("cs-quick-code-input");
-  const triggerCodeImport = () => {
-    const val = String(codeInput?.value || "").trim();
-    if (!val) return;
-    if (_handleImportCodeOrLink(val, "auto") && codeInput) {
-      codeInput.value = "";
-    }
-  };
-  $("btn-cs-import-code")?.addEventListener("click", triggerCodeImport);
-  codeInput?.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      triggerCodeImport();
+  $("btn-cs-switch-partner")?.addEventListener("click", () => {
+    _ui.partnerInputOpen = !_ui.partnerInputOpen;
+    renderCardSwapView();
+    if (_ui.partnerInputOpen) {
+      requestAnimationFrame(() => $("cs-quick-code-input")?.focus());
     }
   });
-
-  root.querySelectorAll("[data-cs-select-friend]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      _ui.activeFriendId = btn.dataset.csSelectFriend || "";
-      _ui.settleOpen = false;
-      _saveStoreSoon();
-      renderCardSwapView();
-    });
-  });
-
-  $("cs-friend-name-input")?.addEventListener("change", (e) => {
-    const fr = _getActiveFriend();
-    if (!fr) return;
-    fr.name = String(e.target.value || "").trim().slice(0, 24) || fr.name;
-    fr.updated_at = new Date().toISOString();
-    _saveStoreSoon();
+  $("btn-cs-cancel-switch")?.addEventListener("click", () => {
+    _ui.partnerInputOpen = false;
     renderCardSwapView();
   });
-
-  $("btn-cs-delete-friend")?.addEventListener("click", () => {
-    _closePopoverById("cs-friend-more-popover");
-    const fr = _getActiveFriend();
-    if (!fr) return;
-    const removedIdx = _ui.friends.findIndex((x) => x.id === fr.id);
-    const removedCopy = structuredClone(fr);
-    _ui.friends = _ui.friends.filter((x) => x.id !== fr.id);
-    _ui.selectionByFriend.delete(fr.id);
-    _ui.activeFriendId = _ui.friends[0]?.id || "";
-    _ui.settleOpen = false;
-    _ui.lastUndo = {
-      label: `已删除「${removedCopy.name}」`,
-      restore: () => {
-        const at = Math.max(0, Math.min(removedIdx, _ui.friends.length));
-        _ui.friends.splice(at, 0, removedCopy);
-        _ui.activeFriendId = removedCopy.id;
-      },
-    };
-    _saveStoreSoon();
-    renderCardSwapView();
+  $("btn-cs-clear-partner")?.addEventListener("click", () => {
+    _clearPartner({ toast: true });
   });
 
   // 2×5 卡格点击循环切换 缺 -> 有 -> 多
@@ -1479,26 +1703,25 @@ function _bindRenderedEvents(root) {
       if (scope === "me") {
         _ui.me.states[idx] = cycleCardState(_ui.me.states[idx]);
         _ui.me.coveredSets[setIdx] = true;
-        _ui.selectionByFriend.clear();
+        _ui.selection = null;
+        _saveStoreSoon();
       } else {
-        const fr = _getActiveFriend();
-        if (!fr) return;
-        fr.states[idx] = cycleCardState(fr.states[idx]);
-        fr.coveredSets[setIdx] = true;
-        fr.updated_at = new Date().toISOString();
-        _ui.selectionByFriend.delete(fr.id);
+        const partner = _ensurePartner();
+        partner.states[idx] = cycleCardState(partner.states[idx]);
+        partner.coveredSets[setIdx] = true;
+        partner.code = encodeCardCode(partner.states, _ui.bookId);
+        _ui.selection = null;
       }
       _ui.settleOpen = false;
-      _saveStoreSoon();
       renderCardSwapView();
     });
   });
 
   // 撮合芯片勾选 / 快捷预选 / 复制 / 销账
-  const fr = _getActiveFriend();
-  if (fr) {
-    const plan = computeSwapPlan(_ui.me.states, fr.states, _ui.bookId);
-    const sel = _getSelectionForFriend(fr.id, plan);
+  if (_ui.partner) {
+    const partner = _ui.partner;
+    const plan = computeSwapPlan(_ui.me.states, partner.states, _ui.bookId);
+    const sel = _getSelectionForPlan(plan);
 
     root.querySelectorAll("[data-cs-toggle-side]").forEach((chip) => {
       chip.addEventListener("click", () => {
@@ -1533,21 +1756,39 @@ function _bindRenderedEvents(root) {
       renderCardSwapView();
     });
 
-    $("btn-cs-copy-msg")?.addEventListener("click", (e) => {
+    $("btn-cs-copy-msg")?.addEventListener("click", async (e) => {
       const pre = $("cs-msg-preview");
       const text = pre ? pre.textContent.trim() : "";
-      _copyTextWithFeedback(e.currentTarget, text, "已复制");
+      const ok = await _copyTextWithFeedback(e.currentTarget, text, "已复制");
+      if (ok) _showToast("已复制换卡清单，可直接发给对方", { tone: "ok" });
     });
 
     $("btn-cs-open-settle")?.addEventListener("click", () => {
       _ui.settleOpen = !_ui.settleOpen;
       _ui.settleKeepExtra = new Set();
+      if (_ui.settleOpen) {
+        // 预演销账后是否还有可配对卡：没有剩余配对时默认勾选「销账后结束本次比对」
+        const sim = applyCompletedTrade(_ui.me.states, partner.states, {
+          bookId: _ui.bookId,
+          receivedIds: [...sel.want],
+          sentIds: [...sel.give],
+          keepExtraIds: [],
+        });
+        const remPlan = computeSwapPlan(sim.myStates, sim.friendStates, _ui.bookId);
+        _ui.settleClosePartner = remPlan.totalPaired === 0;
+      }
       renderCardSwapView();
     });
+
     $("btn-cs-settle-cancel")?.addEventListener("click", () => {
       _ui.settleOpen = false;
       renderCardSwapView();
     });
+
+    $("cs-chk-settle-close")?.addEventListener("change", (e) => {
+      _ui.settleClosePartner = Boolean(e.target.checked);
+    });
+
     root.querySelectorAll("[data-cs-keep-extra]").forEach((chk) => {
       chk.addEventListener("change", () => {
         const cid = chk.dataset.csKeepExtra;
@@ -1556,46 +1797,62 @@ function _bindRenderedEvents(root) {
         renderCardSwapView();
       });
     });
+
     $("btn-cs-settle-confirm")?.addEventListener("click", () => {
       const snapMy = structuredClone(_ui.me.states);
-      const snapFr = structuredClone(fr.states);
-      const res = applyCompletedTrade(_ui.me.states, fr.states, {
+      const snapMyCov = structuredClone(_ui.me.coveredSets);
+      const snapPartner = structuredClone(partner);
+      const res = applyCompletedTrade(_ui.me.states, partner.states, {
         bookId: _ui.bookId,
         receivedIds: [...sel.want],
         sentIds: [...sel.give],
         keepExtraIds: [..._ui.settleKeepExtra],
       });
       _ui.me.states = res.myStates;
-      fr.states = res.friendStates;
-      fr.updated_at = new Date().toISOString();
-      _ui.selectionByFriend.clear();
+      _ui.me.coveredSets = normalizeCoveredSets(_ui.me.coveredSets, _ui.me.states, book);
+      partner.states = res.friendStates;
+      partner.code = encodeCardCode(partner.states, _ui.bookId);
+
+      const remPlan = computeSwapPlan(_ui.me.states, partner.states, _ui.bookId);
+      const shouldClose = _ui.settleClosePartner || !remPlan.hasAnyMatch;
+
+      _ui.selection = null;
       _ui.settleOpen = false;
       _ui.settleKeepExtra = new Set();
-      _ui.lastUndo = {
-        label: `已更新库存：收 ${res.receivedApplied} · 送 ${res.sentApplied}`,
-        restore: () => {
-          _ui.me.states = snapMy;
-          const target = _ui.friends.find((x) => x.id === fr.id);
-          if (target) target.states = snapFr;
-        },
-      };
+      if (shouldClose) {
+        _ui.partner = null;
+        _ui.partnerInputOpen = false;
+        _ui.showPartnerEditor = false;
+        _ui.pasteFocus = null;
+        if (summarizeStates(_ui.me.states, _ui.me.coveredSets, book).hasAnyData) {
+          _ui.showMyEditor = true;
+        }
+      }
       _saveStoreSoon();
       renderCardSwapView();
+
+      const msg = shouldClose
+        ? `已销账（收 ${res.receivedApplied} · 送 ${res.sentApplied}），本次比对已结束`
+        : `已更新库存：收 ${res.receivedApplied} · 送 ${res.sentApplied}`;
+      _showToast(msg, {
+        tone: "ok",
+        actionLabel: "撤销",
+        onAction: () => {
+          _ui.me.states = snapMy;
+          _ui.me.coveredSets = snapMyCov;
+          _ui.partner = snapPartner;
+          _ui.pasteFocus = "partner";
+          _ui.showMyEditor = false;
+          _ui.selection = null;
+          _saveStoreSoon();
+          renderCardSwapView();
+          _showToast("已撤销刚才的换卡销账", { tone: "info" });
+        },
+      });
     });
   }
 
-  $("btn-cs-undo-trade")?.addEventListener("click", () => {
-    if (!_ui.lastUndo) return;
-    const fn = _ui.lastUndo.restore;
-    _ui.lastUndo = null;
-    if (typeof fn === "function") fn();
-    _ui.selectionByFriend.clear();
-    _saveStoreSoon();
-    renderCardSwapView();
-    _setBanner("已撤销", "info");
-  });
-
-  // 拖放图片直传（stopPropagation 防止内层导入框与外层面板重复触发）
+  // 拖放图片直传
   root.querySelectorAll("[data-cs-drop]").forEach((zone) => {
     const target = zone.dataset.csDrop;
     zone.addEventListener("dragover", (e) => {
@@ -1632,7 +1889,7 @@ export function handleCardSwapPaste(e) {
   const cd = e.clipboardData;
   if (!cd) return false;
 
-  // 1) 剪贴板图片按当前上下文自动落位（空/展开我的卡集 → 我；其余 → 朋友）
+  // 1) 剪贴板图片按当前上下文自动落位（空/未满/展开我的卡集 → 我；其余 → 对方）
   const imgFiles = [];
   for (const item of cd.items || []) {
     if (item.type && item.type.startsWith("image/")) {
@@ -1646,13 +1903,13 @@ export function handleCardSwapPaste(e) {
     return true;
   }
 
-  // 2) 非输入框内粘贴换卡短码/链接自动导入为好友
+  // 2) 非输入框内粘贴换卡短码/链接直接进入即时比对
   const tag = (document.activeElement?.tagName || "").toUpperCase();
   if (tag === "INPUT" || tag === "TEXTAREA") return false;
   const txt = cd.getData("text/plain") || "";
-  if (/\bHC\d+-[A-Za-z0-9_-]{4,96}\b/.test(txt)) {
+  if (CODE_QUICK_RE.test(txt)) {
     e.preventDefault();
-    _handleImportCodeOrLink(txt, "auto");
+    _handleImportCodeOrLink(txt, "partner");
     return true;
   }
   return false;
@@ -1674,14 +1931,24 @@ export async function ensureCardSwapReady(opts = {}) {
       if (
         e.key === "Escape"
         && state.view === "card_swap"
-        && _ui.settleOpen
         && !isFeedbackModalOpen()
         && !(state.picker && state.picker.open)
         && !state.settingsDrawerOpen
         && !state.liveDrawerOpen
       ) {
-        _ui.settleOpen = false;
-        renderCardSwapView();
+        if (_ui.settleOpen) {
+          _ui.settleOpen = false;
+          renderCardSwapView();
+        } else if (_ui.confirmClearMe) {
+          _ui.confirmClearMe = false;
+          renderCardSwapView();
+        } else if (_ui.importMyCodeOpen) {
+          _ui.importMyCodeOpen = false;
+          renderCardSwapView();
+        } else if (_ui.partnerInputOpen) {
+          _ui.partnerInputOpen = false;
+          renderCardSwapView();
+        }
       }
     });
   }

@@ -891,9 +891,9 @@ class TestBlizzardArchiveReplayer(unittest.TestCase):
                 orig_build = az.build_single_run_archive
                 built_indices = []
 
-                def _spy_build(item, seq_no, lc_mod, strategy):
+                def _spy_build(item, seq_no, lc_mod, strategy, **kwargs):
                     built_indices.append(item["run_index"])
-                    return orig_build(item, seq_no, lc_mod, strategy)
+                    return orig_build(item, seq_no, lc_mod, strategy, **kwargs)
 
                 with patch.object(az, "build_single_run_archive", side_effect=_spy_build):
                     runs2 = az.extract_all_runs()

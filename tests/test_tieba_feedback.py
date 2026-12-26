@@ -154,11 +154,11 @@ class TestTiebaFeedbackUpgrades(unittest.TestCase):
             self.assertEqual(arch_default["minigame_ev_mult"], 1.0)
             self.assertFalse(arch_default["shop_stat_weekend_buy"])
 
-        # 2. 显式选择商店流（白神1045 + 羽田1011 + 清水1023 + 野上1037，练龙宫寺1002）
+        # 2. 显式选择商店流（已转正非实验版；白神1045 + 羽田1011 + 清水1023 + 野上1037，练龙宫寺1002）
         arch_store = lc.detect_lineup_archetype(st_store, store_strat)
         self.assertEqual(arch_store["archetype"], "store")
-        self.assertTrue(arch_store["is_experimental"])
-        self.assertIn("实验", arch_store["badge"])
+        self.assertFalse(arch_store["is_experimental"])
+        self.assertNotIn("实验", arch_store["badge"])
         self.assertTrue(arch_store["shop_stat_weekend_buy"])
         self.assertGreater(arch_store["keep_gold_mult"], 1.2)
         self.assertEqual(arch_store["work_ev_bonus"], 4.0)
@@ -226,7 +226,7 @@ class TestTiebaFeedbackUpgrades(unittest.TestCase):
             self.assertNotIn("实验版", tr_line)
             self.assertNotIn("商店流", tr_line)
             self.assertNotIn("小游戏流", tr_line)
-        self.assertEqual(hud_badges.get_experimental_strategy_label(store_strat), "商店流")
+        self.assertEqual(hud_badges.get_experimental_strategy_label(store_strat), "")
         self.assertEqual(hud_badges.get_experimental_strategy_label(mg_strat), "小游戏流")
         self.assertEqual(hud_badges.get_experimental_strategy_label(self.strategy), "")
 

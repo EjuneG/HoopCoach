@@ -709,8 +709,9 @@ export function renderSingleRunDetail(d, { animate = false } = {}) {
     const lampBreakNote = Number(d.lamp_break_level || 0) > 0 ? ` · ${d.lamp_break_level}破` : "";
     const lampAwakeNote = Number(d.lamp_awake_level || 0) > 0 ? ` · 觉醒${d.lamp_awake_level}` : "";
     const lampTip = `功能器材 · 薪火之灯 ${lampTurnLbl}${lampRoundNote}${lampBreakNote}${lampAwakeNote}（不计入暴击器材统计）`;
-    const icoHtml = lampNamedMeta && lampNamedMeta.icon
-      ? equipIcoHtml(lampNamedMeta.icon, "薪火之灯")
+    const lampIconUrl = (lampNamedMeta && lampNamedMeta.icon) || d.lamp_icon || "";
+    const icoHtml = lampIconUrl
+      ? equipIcoHtml(lampIconUrl, "薪火之灯", "", 11010)
       : `<span class="equip-func-ico" aria-hidden="true">${lampIconSvg()}</span>`;
     return `
       <div class="equip-chip equip-chip-func${lampMaxed ? "" : " is-unmaxed"}" title="${esc(lampTip)}">
