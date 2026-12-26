@@ -1630,11 +1630,14 @@ class TestBlizzardSnowLanternEconomyAndBlindGasha(unittest.TestCase):
         self.assertAlmostEqual(diff_ins_0, diff_ins_60, delta=0.2)
 
     def test_ch6_w4_w5_w6_keep_gold_monotone_and_strictly_concave_grid(self):
-        """雪原大师 ch6 W4/W5/W6 四流派在整数网格 0..1200 上严格单调递增且二阶差分 <= 0（零锯齿）。"""
+        """雪原大师 ch6 W1~W6 四流派在整数网格 0..1200 上严格单调递增且二阶差分 <= 0（零锯齿）。"""
         base = _base_strategy()
         for arch in ("training", "store", "gacha", "minigame"):
             strat = dict(base, archetype=arch)
             for er, temp, witch, sp2 in (
+                (7, -18, False, 10),
+                (14, -15, False, 20),
+                (21, -16, False, 38),
                 (27, -8, False, 20),
                 (34, -15, False, 20),
                 (35, -15, False, 32),
@@ -1644,7 +1647,7 @@ class TestBlizzardSnowLanternEconomyAndBlindGasha(unittest.TestCase):
                 for end_ps in (None, 45):
                     st = _make_blizzard_state(
                         chapter_cfg_id=6, exp_round=er, round=max(1, er - 10),
-                        round_type=2, weekend_day=2 if er in (35, 42) else 1,
+                        round_type=2, weekend_day=2 if er in (7, 14, 21, 35, 42) else 1,
                         temperature=temp, witch_burst=witch,
                         active_states=({9903300} if witch else set()),
                         teammate_char_ids=[1004, 1037, 1029, 1036],
@@ -1663,6 +1666,141 @@ class TestBlizzardSnowLanternEconomyAndBlindGasha(unittest.TestCase):
                             d2, 1e-6,
                             f"non-concave arch={arch} er={er} end_ps={end_ps} g={g} d2={d2}",
                         )
+
+    def test_ch6_w1_to_w3_snow_lantern_aligned_blocks_pre_onsen_shopping_spree(self):
+        """2026-12-26 实机回归：ch6 W1~W3 接入雪灯祭前瞻，消除 W3->W4 3× 倒挂导致的温泉前 R21 疯狂扫店。"""
+        strat = _base_strategy()
+
+        # 1) 复现朋友第 5 局 R21（闪堂电·训练流）：营舍 Lv.6 (+18%) 推高 store_ppa=38%，358 金、+140 周补助、#82 已买；
+        #    应拦住 6 件常规属性货（31125/31016/31124）改推湖边大休，但 31206 盲盒三明治与 680 金真溢出仍精准放行
+        st_r21_run5 = _make_blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=21,
+            round=15,
+            round_type=2,
+            weekend_day=2,
+            main_char_id=1007,
+            teammate_char_ids=[1046, 1012, 1013, 1030],
+            ps=67,
+            max_ps=130,
+            gold=358,
+            temperature=-16,
+            props={101: 720, 102: 880, 103: 680, 104: 750, 105: 690, 106: 760},
+            prop_max={k: 1800 for k in range(101, 107)},
+            building_levels_by_mat={21: 6, 22: 4, 23: 6},
+            store_ppa={1: 10, 2: 38, 3: 38, 4: 38, 5: 38},
+            normal_store_buy_cnt=4,
+            note_egg_seen=True,
+            active_states={492},  # 周六 +110 金 + 餐车 Lv3+ +30 金 = 140 金
+            store_items=[
+                {"id": 31125, "num": 2, "price": 60},  # 奇妙体能秘籍+ (~0.579/g)
+                {"id": 31016, "num": 2, "price": 50},  # 偶然饮料+ (~0.546/g)
+                {"id": 31124, "num": 2, "price": 45},  # 奇妙体能秘籍 (~0.451/g)
+            ],
+            weekend_selections={102: {"status": 1}, 103: {"status": 1}, 104: {"status": 1}, 105: {"status": 1}},
+        )
+        adv_r21 = ev.evaluate_weekend_and_shop(st_r21_run5, strat)
+        hl_r21 = adv_r21.get("headline", "")
+        self.assertNotIn("奇妙体能秘籍", hl_r21)
+        self.assertNotIn("偶然饮料", hl_r21)
+        self.assertIn("湖边大休", hl_r21)
+
+        # 超模 31206 盲盒三明治仍精准放行，不连带放行常规属性书
+        st_r21_sw = dict(
+            st_r21_run5,
+            store_items=list(st_r21_run5["store_items"]) + [{"id": 31206, "num": 1, "price": 60}],
+        )
+        hl_sw = ev.evaluate_weekend_and_shop(st_r21_sw, strat).get("headline", "")
+        self.assertIn("盲盒三明治", hl_sw)
+        self.assertNotIn("奇妙体能秘籍", hl_sw)
+
+        # 680 金真溢出仍允许泄洪买高优属性书
+        st_r21_ovf = dict(st_r21_run5, gold=680)
+        hl_ovf = ev.evaluate_weekend_and_shop(st_r21_ovf, strat).get("headline", "")
+        self.assertIn("奇妙体能秘籍+", hl_ovf)
+
+        # 2) 复现朋友第 3 局 R21（雨乃·训练流）：PPA+20%、#82 未买、周补助 30 金 ->
+        #    480 金时（即使叠轻打工 +100 仍 <= c2=590）零购入全部 6 件常规货；552 金时最多消化打工溢出端 1 件，绝不再扫空 6 件，且护住 #82 底仓
+        st_r21_run3 = _make_blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=21,
+            round=15,
+            round_type=2,
+            weekend_day=2,
+            main_char_id=1020,
+            teammate_char_ids=[1046, 1012, 1013, 1007],
+            ps=121,
+            max_ps=130,
+            gold=480,
+            temperature=-14,
+            props={k: 950 for k in range(101, 107)},
+            prop_max={k: 1800 for k in range(101, 107)},
+            building_levels_by_mat={21: 5, 22: 5, 23: 5},
+            store_ppa={1: 5, 2: 20, 3: 20},
+            note_egg_seen=False,
+            store_items=[
+                {"id": 31015, "num": 2, "price": 30},  # 偶然饮料 (~0.413/g)
+                {"id": 31019, "num": 2, "price": 60},  # 投射秘籍 (~0.410/g)
+                {"id": 31076, "num": 2, "price": 60},  # 特调专属饮料 (~0.405/g)
+            ],
+            weekend_selections={102: {"status": 1}, 103: {"status": 1}, 104: {"status": 1}, 105: {"status": 1}},
+        )
+        hl_run3 = ev.evaluate_weekend_and_shop(st_r21_run3, strat).get("headline", "")
+        self.assertNotIn("偶然饮料", hl_run3)
+        self.assertNotIn("投射秘籍", hl_run3)
+        self.assertNotIn("特调专属饮料", hl_run3)
+        hl_run3_552 = ev.evaluate_weekend_and_shop(dict(st_r21_run3, gold=552), strat).get("headline", "")
+        self.assertNotIn("偶然饮料", hl_run3_552)
+        self.assertNotIn("投射秘籍", hl_run3_552)
+        self.assertGreater(
+            ev.calc_keep_gold_ev(120, st_r21_run3, strategy=strat),
+            ev.calc_keep_gold_ev(120, dict(st_r21_run3, note_egg_seen=True), strategy=strat) + 5.0,
+        )
+
+        # 3) 全 4 流派消除 W3->W4 跨周断崖，且无野上扭蛋流消除 W2->W3->W4 V 型凹陷；预计算缓存与原路径比特一致
+        for arch in ("training", "store", "minigame", "gacha"):
+            st_arch = dict(strat, archetype=arch)
+            st_w3 = _make_blizzard_state(
+                chapter_cfg_id=6, exp_round=21, round=15, round_type=2, weekend_day=2,
+                temperature=-15, store_ppa={2: 20}, note_egg_seen=True,
+                teammate_char_ids=[1046, 1012, 1013, 1030],
+            )
+            st_w4 = dict(st_w3, exp_round=28, round=19)
+            s_w3 = (ev.calc_keep_gold_ev(350, st_w3, strategy=st_arch) - ev.calc_keep_gold_ev(200, st_w3, strategy=st_arch)) / 150.0
+            s_w4 = (ev.calc_keep_gold_ev(350, st_w4, strategy=st_arch) - ev.calc_keep_gold_ev(200, st_w4, strategy=st_arch)) / 150.0
+            self.assertLessEqual(abs(s_w4 - s_w3), 0.06, f"arch={arch} W3->W4 cliff: {s_w3:.3f} vs {s_w4:.3f}")
+            pre = ev._build_keep_gold_precomp(st_w3, strategy=st_arch)
+            for g_chk in (0, 90, 220, 358, 600):
+                self.assertEqual(
+                    ev.calc_keep_gold_ev(g_chk, st_w3, strategy=st_arch),
+                    ev.calc_keep_gold_ev(g_chk, st_w3, strategy=st_arch, _precomp=pre),
+                )
+
+        # 4) 闪堂电炒股心愿 (396) 在 ch6 W3 下不低于常规雪灯祭留金线且保持离散凹性
+        st_stock_w3 = dict(st_r21_run5, active_states={396})
+        st_plain_w3 = dict(st_r21_run5, active_states=set())
+        self.assertGreaterEqual(
+            ev.calc_keep_gold_ev(358, st_stock_w3, strategy=strat),
+            ev.calc_keep_gold_ev(358, st_plain_w3, strategy=strat) - 1e-6,
+        )
+        vals_st = [ev.calc_keep_gold_ev(g, st_stock_w3, strategy=strat) for g in range(0, 701)]
+        for g in range(0, 699):
+            self.assertLessEqual((vals_st[g + 2] - vals_st[g + 1]) - (vals_st[g + 1] - vals_st[g]), 1e-6)
+
+        # 5) 小游戏流在 +140 金周补助 (492) 温泉前 R21：温和 50% 封顶折抵不砸穿核心仓，358 金不漏买 31125，680 金真溢出仍放行，且 W1~W5 跨周单调
+        strat_mg = dict(strat, archetype="minigame")
+        adv_mg_r21 = ev.evaluate_weekend_and_shop(st_r21_run5, strat_mg)
+        self.assertEqual([b["id"] for b in (adv_mg_r21.get("recommended_shop_buys") or [])], [])
+        adv_mg_ovf = ev.evaluate_weekend_and_shop(dict(st_r21_run5, gold=680), strat_mg)
+        self.assertIn(31125, {int(b["id"]) for b in (adv_mg_ovf.get("recommended_shop_buys") or [])})
+        for g_chk in (100, 260, 420, 600):
+            s_w2 = ev.calc_keep_gold_ev(g_chk + 20, dict(st_r21_run5, exp_round=14, round=10), strategy=strat_mg) - ev.calc_keep_gold_ev(g_chk, dict(st_r21_run5, exp_round=14, round=10), strategy=strat_mg)
+            s_w3 = ev.calc_keep_gold_ev(g_chk + 20, st_r21_run5, strategy=strat_mg) - ev.calc_keep_gold_ev(g_chk, st_r21_run5, strategy=strat_mg)
+            s_w4 = ev.calc_keep_gold_ev(g_chk + 20, dict(st_r21_run5, exp_round=28, round=19), strategy=strat_mg) - ev.calc_keep_gold_ev(g_chk, dict(st_r21_run5, exp_round=28, round=19), strategy=strat_mg)
+            s_w5 = ev.calc_keep_gold_ev(g_chk + 20, dict(st_r21_run5, exp_round=35, round=24), strategy=strat_mg) - ev.calc_keep_gold_ev(g_chk, dict(st_r21_run5, exp_round=35, round=24), strategy=strat_mg)
+            self.assertLessEqual(s_w2, s_w3 + 1e-6)
+            self.assertLessEqual(s_w3, s_w4 + 1e-6)
+            self.assertLessEqual(s_w4, s_w5 + 1e-6)
 
     def test_ch5_and_ch7_zero_drift(self):
         """老剧本 ch5 与雪原普通模式 ch7 留金曲线及无 PPA 周日盲盒严格 0 漂移。"""
@@ -3317,9 +3455,9 @@ class TestBlizzardLampSmoothAndBuildingLv369Calibration(unittest.TestCase):
         r_d6_80 = ev.calc_blizzard_building_material_ev(cmd_d6, st_d6_e80, strat)
         r_d6_100 = ev.calc_blizzard_building_material_ev(cmd_d6, st_d6_e100, strat)
         self.assertIn((22, 6), r_d6_100["immediate_ups"])
-        # 本训实际补缺 8/38 材 (守恒归属 21.1% + 溢出 4/48)，不再虚增 0.45 抢功底数；强化 100 级再叠训练主+10% 长期占比 + 提前生效时间差
+        # 本训实际补缺 8/38 材 (守恒归属 21.1% + 溢出 4/48)，不再虚增 0.45 抢功底数（ch6 W3 留金对齐 W4 雪灯祭后约 36.6，仍远低于旧版 ~60 通胀）
         self.assertGreater(r_d6_80["ev"], 15.0)
-        self.assertLess(r_d6_80["ev"], 35.0)
+        self.assertLess(r_d6_80["ev"], 40.0)
         self.assertGreater(r_d6_100["ev"], r_d6_80["ev"] + 7.0)
 
         # 2) 球场 Lv.6 (100 级扭蛋/小游戏 +10% PPA) 与营舍 Lv.6 (100 级商店 +10% PPA) & 球场 Lv.9 (390 级商店 +10% PPA)
@@ -4434,6 +4572,140 @@ class TestBlizzardStoreW6R48AndWorkTips(unittest.TestCase):
         )
         self.assertIn("重打工", adv_cleared["headline"])
 
+    def test_ch6_store_flow_w1_to_w5_dynamic_no_w5_w6_inversion_and_no_shelf_block(self):
+        """雪原大师 ch6 商店流 W1~W5 接入动态乘区、岚山扩仓与 50% sat 折抵：消除 W5<W6 倒挂、守住高金段重打工、绝不误拦正常货架。"""
+        store_strat = self._load_store_strat()
+        # 1) 全网格单调与零倒挂：有/无岚山 × 常规/+140 补助 × 不同 sppa 下，W1<=W3<=W4<=W5 且 W5>=W6，预计算比特一致
+        for teammates in ([1041, 1019, 1011, 1038], [1045, 1019, 1011, 1038], [1041, 1045, 1004, 1030]):
+            for extra_states in (set(), {502}):
+                for sp2 in (20, 42, 60):
+                    st_base = self._make_top_store_ch6_state(
+                        exp_round=35,
+                        round=24,
+                        round_type=2,
+                        weekend_day=2,
+                        ps=120,
+                        gold=700,
+                        temperature=-12,
+                        witch_burst=False,
+                        active_states=set(extra_states),
+                        teammate_char_ids=teammates,
+                        note_egg_seen=True,
+                        store_ppa={0: sp2, 1: sp2, 2: sp2, 3: sp2, 4: sp2, 5: sp2},
+                        store_items=[],
+                    )
+                    st_w1 = dict(st_base, exp_round=7, round=5)
+                    st_w3 = dict(st_base, exp_round=21, round=15)
+                    st_w4 = dict(st_base, exp_round=28, round=19)
+                    st_w5 = st_base
+                    st_w6 = dict(
+                        st_base,
+                        exp_round=42,
+                        round=29,
+                        witch_burst=True,
+                        active_states=set(extra_states) | {9903300},
+                        store_ppa={k: sp2 + 30 for k in range(6)},
+                    )
+                    pre_w5 = ev._build_keep_gold_precomp(st_w5, strategy=store_strat)
+                    for g in range(0, 1400, 25):
+                        d1 = ev.calc_keep_gold_ev(g + 25, st_w1, strategy=store_strat) - ev.calc_keep_gold_ev(g, st_w1, strategy=store_strat)
+                        d3 = ev.calc_keep_gold_ev(g + 25, st_w3, strategy=store_strat) - ev.calc_keep_gold_ev(g, st_w3, strategy=store_strat)
+                        d4 = ev.calc_keep_gold_ev(g + 25, st_w4, strategy=store_strat) - ev.calc_keep_gold_ev(g, st_w4, strategy=store_strat)
+                        d5 = ev.calc_keep_gold_ev(g + 25, st_w5, strategy=store_strat) - ev.calc_keep_gold_ev(g, st_w5, strategy=store_strat)
+                        d6 = ev.calc_keep_gold_ev(g + 25, st_w6, strategy=store_strat) - ev.calc_keep_gold_ev(g, st_w6, strategy=store_strat)
+                        self.assertLessEqual(d1, d3 + 1e-6, f"W1>W3 at g={g}")
+                        self.assertLessEqual(d3, d4 + 1e-6, f"W3>W4 at g={g}")
+                        self.assertLessEqual(d4, d5 + 1e-6, f"W4>W5 at g={g}")
+                        self.assertGreaterEqual(d5 + 1e-6, d6, f"W5<W6 inversion at g={g}: d5={d5:.3f} d6={d6:.3f}")
+                    self.assertEqual(
+                        ev.calc_keep_gold_ev(850, st_w5, strategy=store_strat),
+                        ev.calc_keep_gold_ev(850, st_w5, strategy=store_strat, _precomp=pre_w5),
+                    )
+
+        # 1B) W5 无雪灯祭 (严寒 -33°C, fest_reachable=False)：全金段仍 >= W6 无祭且 0 倒挂
+        st_w5_nofest = self._make_top_store_ch6_state(
+            exp_round=35, round=24, round_type=2, weekend_day=2, ps=120, gold=700,
+            temperature=-33, witch_burst=False, active_states={502}, note_egg_seen=True,
+            store_ppa={0: 42, 1: 42, 2: 42, 3: 42, 4: 42, 5: 42}, store_items=[],
+        )
+        st_w6_nofest = dict(st_w5_nofest, exp_round=42, round=29)
+        for g in range(0, 1400, 50):
+            d5_nf = ev.calc_keep_gold_ev(g + 50, st_w5_nofest, strategy=store_strat) - ev.calc_keep_gold_ev(g, st_w5_nofest, strategy=store_strat)
+            d6_nf = ev.calc_keep_gold_ev(g + 50, st_w6_nofest, strategy=store_strat) - ev.calc_keep_gold_ev(g, st_w6_nofest, strategy=store_strat)
+            self.assertGreaterEqual(d5_nf + 1e-6, d6_nf, f"nofest W5<W6 at g={g}")
+
+        # 2) 实机高金段重打工守卫（复现满配岚山 W5 R35 买空货架后余 700/950 金与叠 +140 补助 502）：
+        #    重打工 (+180+50 金) 应稳压普通/困难街机，不再因 c2=740 / sat 全额砸穿到 0.30 而弃打工打街机
+        st_r35_cleared = self._make_top_store_ch6_state(
+            exp_round=35,
+            round=24,
+            round_type=2,
+            weekend_day=2,
+            ps=126,
+            gold=700,
+            temperature=-12,
+            witch_burst=False,
+            active_states={502},
+            note_egg_seen=True,
+            store_ppa={0: 60, 1: 60, 2: 60, 3: 60, 4: 60, 5: 60},
+            store_items=[],
+            minigame_list=[{"idx": 1, "game_id": 2, "price": 80, "mates": 0}],
+            work_base_salaries={
+                104: {"base_gold": 80, "tips_gold": 20, "ps_cost": 0},
+                105: {"base_gold": 180, "tips_gold": 50, "ps_cost": -25},
+            },
+        )
+        for g_hi in (700, 950):
+            adv_hi = ev.evaluate_weekend_and_shop(dict(st_r35_cleared, gold=g_hi), store_strat)
+            self.assertIn("重打工", adv_hi["headline"])
+            self.assertGreater(
+                adv_hi["act_ev_map"][(10, 105)]["total_ev"],
+                adv_hi["act_ev_map"][(11, 106)]["total_ev"] + 50.0,
+            )
+
+        # 3) 绝不误拦正常货架：W2/W5 满配（含低效常规货 31007 全能饮料 / 31084 双维特调饮+）与无名雪原价商店流均正常清货
+        w2_shelf = [
+            {"id": 31007, "num": 2, "price": 40},
+            {"id": 31084, "num": 1, "price": 70},
+            {"id": 31011, "num": 2, "price": 30},
+        ]
+        st_w2_full = self._make_top_store_ch6_state(
+            exp_round=14,
+            round=10,
+            round_type=2,
+            weekend_day=2,
+            ps=100,
+            gold=550,
+            witch_burst=False,
+            active_states=set(),
+            note_egg_seen=True,
+            store_ppa={0: 15, 1: 15, 2: 15, 3: 15, 4: 15, 5: 15},
+            store_items=w2_shelf,
+        )
+        bought_w2 = {int(x["id"]) for x in (ev.evaluate_weekend_and_shop(st_w2_full, store_strat).get("recommended_shop_buys") or [])}
+        self.assertTrue({31007, 31084, 31011}.issubset(bought_w2))
+
+        st_w5_no_nayuki = self._make_top_store_ch6_state(
+            exp_round=35,
+            round=24,
+            round_type=2,
+            weekend_day=2,
+            ps=100,
+            gold=650,
+            temperature=-12,
+            witch_burst=False,
+            active_states=set(),
+            teammate_char_ids=[1041, 1045, 1011, 1038],
+            note_egg_seen=True,
+            store_ppa={0: 42, 1: 42, 2: 42, 3: 42, 4: 42, 5: 42},
+            store_items=[
+                {"id": 31028, "num": 2, "price": 100},  # 无名雪原价 100 金秘籍+
+                {"id": 31016, "num": 2, "price": 30},
+            ],
+        )
+        bought_w5_nn = {int(x["id"]) for x in (ev.evaluate_weekend_and_shop(st_w5_no_nayuki, store_strat).get("recommended_shop_buys") or [])}
+        self.assertTrue({31028, 31016}.issubset(bought_w5_nn))
+
     def test_blizzard_work_tips_guaranteed_cash_and_ch5_zero_drift(self):
         store_strat = self._load_store_strat()
         # 1) 雪原重打工 (base=180, tips=50)：文案展示 +180+50金，且保底小费真计入现金流
@@ -4492,6 +4764,87 @@ class TestBlizzardStoreW6R48AndWorkTips(unittest.TestCase):
         adv_ch5 = ev.evaluate_weekend_and_shop(st_ch5, _base_strategy())
         self.assertIn("轻打工(+60金)", adv_ch5["act_ev_map"][(8, 19)]["compact"])
         self.assertIn("重打工(-25体+110金)", adv_ch5["act_ev_map"][(8, 20)]["compact"])
+
+    def test_issue40_shirakami_drink_weekend_dp_and_heavy_work(self):
+        """
+        回归 Issue #40（2026-12-26 实机快照）：
+        商店有 0 金白神特制饮料 (30049, +70体) 与 0 金精力饮料 (31000, +20体×2) 时：
+        1) W1 R6 周六 / R7 周日低体 (ps=34) 必须将 0 金纯回体药纳入周末 DP 与重打工前置补体，
+           不再因 w1_shop_persists 盲筛或 ps<40 剪枝误推吃便当/湖边大休；
+        2) 带 1011 羽田 + 1041 岚山时，与可升阶 31000 拼单优先先喝不升阶、不占补货槽的 30049；
+        3) W1 R7 周日高体 (ps=105) 仍保持 0 金纯回体药顺延下周一领，不提前在周日催买；
+        4) W2 R13 周六 / R14 周日刷店前夜低体 (ps=34)，30049 不再被盲吞进 free_items 导致 DP 失明，
+           重打工与补体比价一致生效；
+        5) 同步验证 local_ocr.time 正常导入（修复快照中 63 次 NameError）。
+        """
+        import json
+        import local_ocr
+
+        self.assertTrue(hasattr(local_ocr, "time") and callable(local_ocr.time.monotonic))
+
+        with open(os.path.join(PROJECT_ROOT, "strategies", "store_flow.json"), encoding="utf-8") as f:
+            store_strat = json.load(f)
+
+        store_items_i40 = [
+            {"id": 31080, "price": 70, "num": 1},
+            {"id": 31023, "price": 30, "num": 2},
+            {"id": 30049, "price": 0, "num": 1},
+            {"id": 31045, "price": 50, "num": 1},
+            {"id": 31019, "price": 30, "num": 2},
+            {"id": 31017, "price": 30, "num": 2},
+            {"id": 31000, "price": 0, "num": 2},
+            {"id": 31020, "price": 70, "num": 2},
+        ]
+        base_kw = dict(
+            ps_max=130,
+            gold=562,
+            main_char_id=1041,
+            teammate_char_ids=[1045, 1011, 1019, 1038],
+            building_levels={1: 1, 2: 0, 3: 3, 4: 2},
+            store_items=store_items_i40,
+            weekend_teammates={102: 0, 103: 1, 104: 0, 105: 0, 17: 0},
+            gasha_items=[
+                {"cfg_id": 30030, "price": 60},
+                {"cfg_id": 30025, "price": 60},
+                {"cfg_id": 30054, "price": 80},
+            ],
+        )
+
+        # 1) W1 R6 周六 ps=34：先喝 30049 白神特制饮料 + 重打工，绝不推荐吃便当/湖边大休
+        st_r6 = self._make_top_store_ch6_state(exp_round=6, round=6, round_type=2, weekend_day=1, ps=34, **base_kw)
+        adv_r6 = ev.evaluate_weekend_and_shop(st_r6, store_strat)
+        self.assertIn(adv_r6["best_act"], ((8, 20), (10, 105)), f"R6 低体有白神特制饮料应先喝药重打工: {adv_r6['headline']}")
+        self.assertIn("白神特制饮料", adv_r6["headline"])
+        buys_r6_ids = [b["id"] for b in (adv_r6.get("recommended_shop_buys") or [])]
+        self.assertIn(30049, buys_r6_ids, f"R6 周六前置补体应推荐先买 30049: {adv_r6.get('recommended_shop_buys')}")
+
+        # 2) W1 R7 周日 ps=34（含 gold=562 与 gold=722）：优先先买 30049 + 重打工，且羽田单步优先 30049 而非 31000
+        for g_v in (562, 722):
+            st_r7 = self._make_top_store_ch6_state(
+                exp_round=7, round=7, round_type=2, weekend_day=2, ps=34, **{**base_kw, "gold": g_v}
+            )
+            adv_r7 = ev.evaluate_weekend_and_shop(st_r7, store_strat)
+            self.assertIn(adv_r7["best_act"], ((8, 20), (10, 105)), f"R7 gold={g_v} 应推重打工: {adv_r7['headline']}")
+            buys_r7 = adv_r7.get("recommended_shop_buys") or []
+            buys_r7_ids = [b["id"] for b in buys_r7]
+            self.assertIn(30049, buys_r7_ids, f"R7 gold={g_v} 应优先推荐 30049 白神特制饮料: {buys_r7}")
+            self.assertNotIn(31000, buys_r7_ids, f"R7 gold={g_v} 带羽田时应先喝定额 30049 再看是否需要 31000: {buys_r7}")
+
+        # 3) W1 R7 周日高体 ps=105：仍顺延至下周一，不在周日当场催买 30049/31000
+        st_r7_hi = self._make_top_store_ch6_state(exp_round=7, round=7, round_type=2, weekend_day=2, ps=105, **base_kw)
+        adv_r7_hi = ev.evaluate_weekend_and_shop(st_r7_hi, store_strat)
+        buys_r7_hi_ids = [b["id"] for b in (adv_r7_hi.get("recommended_shop_buys") or [])]
+        self.assertNotIn(30049, buys_r7_hi_ids, f"W1 R7 高体不应提前催买 30049: {adv_r7_hi.get('recommended_shop_buys')}")
+        self.assertNotIn(31000, buys_r7_hi_ids, f"W1 R7 高体不应提前催买 31000: {adv_r7_hi.get('recommended_shop_buys')}")
+        self.assertIn("下周一🛒", adv_r7_hi["headline"])
+
+        # 4) W2 R14 周日刷店前夜 ps=34：30049 不再被 free_items 吞掉导致 DP 失明，解锁重打工且单步先喝 30049
+        st_r14 = self._make_top_store_ch6_state(exp_round=14, round=10, round_type=2, weekend_day=2, ps=34, **base_kw)
+        adv_r14 = ev.evaluate_weekend_and_shop(st_r14, store_strat)
+        self.assertIn(adv_r14["best_act"], ((8, 20), (10, 105)), f"W2 R14 刷店前夜低体应先喝 30049 重打工: {adv_r14['headline']}")
+        buys_r14_ids = [b["id"] for b in (adv_r14.get("recommended_shop_buys") or [])]
+        self.assertIn(30049, buys_r14_ids, f"W2 R14 应优先推荐 30049: {adv_r14.get('recommended_shop_buys')}")
+        self.assertNotIn(31000, buys_r14_ids, f"W2 R14 带羽田时应先喝 30049 再决定是否买 31000: {adv_r14.get('recommended_shop_buys')}")
 
 
 if __name__ == "__main__":

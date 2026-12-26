@@ -25,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unicodedata
 from typing import Callable, Iterable, Optional
 
