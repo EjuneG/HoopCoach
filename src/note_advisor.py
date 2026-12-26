@@ -2766,17 +2766,45 @@ def _merge_note_three_layer(
                 merged[dkey] = d
 
         if incoming.get("special_entries"):
-            by_sp = {str(x.get("name")): dict(x) for x in (merged.get("special_entries") or []) if isinstance(x, dict)}
+            by_sp = {
+                str(x.get("name")): dict(x)
+                for x in (merged.get("special_entries") or [])
+                if isinstance(x, dict) and x.get("name")
+            }
             for sp in incoming["special_entries"]:
-                if isinstance(sp, dict) and sp.get("name"):
-                    by_sp[str(sp["name"])] = dict(sp)
+                if not isinstance(sp, dict) or not sp.get("name"):
+                    continue
+                nm = str(sp["name"])
+                prev_sp = by_sp.get(nm)
+                sp_clean = dict(sp)
+                if prev_sp is not None and sp_clean.get("star_verified") is False:
+                    prev_star = int(prev_sp.get("star") or 0)
+                    inc_star = int(sp_clean.get("star") or 0)
+                    if prev_star > inc_star:
+                        sp_clean["star"] = prev_star
+                        sp_clean.pop("star_verified", None)
+                by_sp[nm] = sp_clean
             merged["special_entries"] = list(by_sp.values())
 
         if incoming.get("skill_entries"):
-            by_sk = {str(x.get("name")): dict(x) for x in (merged.get("skill_entries") or []) if isinstance(x, dict)}
+            by_sk = {
+                str(x.get("name")): dict(x)
+                for x in (merged.get("skill_entries") or [])
+                if isinstance(x, dict) and x.get("name")
+            }
             for sk in incoming["skill_entries"]:
-                if isinstance(sk, dict) and sk.get("name"):
-                    by_sk[str(sk["name"])] = dict(sk)
+                if not isinstance(sk, dict) or not sk.get("name"):
+                    continue
+                nm = str(sk["name"])
+                prev_sk = by_sk.get(nm)
+                sk_clean = dict(sk)
+                if prev_sk is not None and sk_clean.get("star_verified") is False:
+                    prev_star = int(prev_sk.get("star") or 0)
+                    inc_star = int(sk_clean.get("star") or 0)
+                    if prev_star > inc_star:
+                        sk_clean["star"] = prev_star
+                        sk_clean.pop("star_verified", None)
+                by_sk[nm] = sk_clean
             merged["skill_entries"] = list(by_sk.values())
 
         if incoming.get("last_seen"):
@@ -3484,21 +3512,42 @@ def merge_visual_note_scan(
                 if matched_key is None and fuzzy_same_card_key is not None:
                     matched_key = fuzzy_same_card_key
 
-                # 若本次扫描退化为 v_nick_*，且池内恰好存在唯一 1 条同 (actor_id, score) 的真实好友记录，自动关联并记忆绑定
+                # 若本次扫描退化为 v_nick_*，且池内恰好存在唯一 1 条同 (actor_id, score) 的真实好友记录：
+                # 仅在该真实记录尚未绑定冲突指纹（无指纹或汉明距离 <=20）且属性无明确冲突时才允许关联绑定，
+                # 严禁无视指纹距离把不同好友的同分同角色卡强绑串人！
                 if matched_key is None and fr_is_fp:
-                    real_same_as = [
-                        k for k, nb in borrowed_notes.items()
-                        if not _is_nickname_fp(str(nb.get("friend") or ""))
-                        and int(nb.get("actor_id") or 0) == inc["actor_id"]
-                        and int(nb.get("score") or 0) == inc["score"]
-                    ]
+                    real_same_as: list[str] = []
+                    for k, nb in borrowed_notes.items():
+                        if _is_nickname_fp(str(nb.get("friend") or "")):
+                            continue
+                        if int(nb.get("actor_id") or 0) != inc["actor_id"] or int(nb.get("score") or 0) != inc["score"]:
+                            continue
+                        nb_fp = str(nb.get("nickname_fingerprint") or "").strip()
+                        if nick_fp and nb_fp and _nick_fp_distance(nick_fp, nb_fp) > 20:
+                            continue
+                        # 若双方均已有正面主属性/上限且键不兼容或数值矛盾，判定为不同卡
+                        stat_conflict = False
+                        for dkey in ("stat_bonuses", "cap_bonuses"):
+                            inc_m = inc.get(dkey) if isinstance(inc.get(dkey), dict) else {}
+                            nb_m = nb.get(dkey) if isinstance(nb.get(dkey), dict) else {}
+                            if inc_m and nb_m:
+                                common_keys = set(inc_m.keys()) & set(nb_m.keys())
+                                if not common_keys or any(int(inc_m[ck]) != int(nb_m[ck]) for ck in common_keys):
+                                    stat_conflict = True
+                                    break
+                        if stat_conflict:
+                            continue
+                        real_same_as.append(k)
                     if len(real_same_as) == 1:
-                        matched_key = real_same_as[0]
-                        real_fr_name = str(borrowed_notes[matched_key].get("friend") or "").strip()
-                        if nick_fp and real_fr_name:
-                            nickname_bindings[nick_fp] = real_fr_name
-                            inc["friend"] = real_fr_name
-                            seen_friends_in_bucket.add(real_fr_name)
+                        cand_k = real_same_as[0]
+                        real_fr_name = str(borrowed_notes[cand_k].get("friend") or "").strip()
+                        existing_bound = str(nickname_bindings.get(nick_fp) or "").strip() if nick_fp else ""
+                        if (not existing_bound) or existing_bound == real_fr_name:
+                            matched_key = cand_k
+                            if nick_fp and real_fr_name:
+                                nickname_bindings[nick_fp] = real_fr_name
+                                inc["friend"] = real_fr_name
+                                seen_friends_in_bucket.add(real_fr_name)
 
                 if matched_key is not None:
                     borrowed_notes[matched_key] = _merge_note_three_layer(
@@ -5503,8 +5552,11 @@ def format_character_note_advice_terminal(adv: dict) -> str:
             lines.append(
                 f"     ├─ 📗 自备：{n1['actor_name']} ({QUALITY_NAMES.get(n1['rank'], '')} {n1['score']}分 | 关系+{cb['r1']} {h1}) ➔ {hl1}"
             )
+            _term_fr = str(nb.get("friend") or "助战").strip() or "助战"
+            if _is_nickname_fp(_term_fr):
+                _term_fr = "待识名"
             lines.append(
-                f"     └─ 🤝 借用：{nb['actor_name']} [好友:{nb.get('friend', '助战')}] ({QUALITY_NAMES.get(nb['rank'], '')} {nb['score']}分 | 关系+{cb['r2']} {h2}) ➔ {hl2}"
+                f"     └─ 🤝 借用：{nb['actor_name']} [好友:{_term_fr}] ({QUALITY_NAMES.get(nb['rank'], '')} {nb['score']}分 | 关系+{cb['r2']} {h2}) ➔ {hl2}"
             )
 
     if adv["pure_own_combos"]:
@@ -5614,7 +5666,12 @@ def format_character_note_advice_hud_markup(adv: dict, scan_status_line: str = "
         badge_tone = "orange" if compat >= 35 else "green"
         badge_color = "#E03A12" if compat >= 35 else "#047857"
         friend_raw = str(nb.get("friend") or "").strip()
-        friend_disp = friend_raw if friend_raw and friend_raw != "助战" else ""
+        if not friend_raw or friend_raw == "助战":
+            friend_disp = ""
+        elif _is_nickname_fp(friend_raw):
+            friend_disp = "待识名"
+        else:
+            friend_disp = friend_raw
         sp_tag = _format_combo_superpower_tag(n1, nb)
 
         friend_mk = f"<span foreground='#526585'>（{html.escape(friend_disp)}）</span>" if friend_disp else ""

@@ -894,7 +894,14 @@ class TestWinLauncherReadiness(unittest.TestCase):
 
         self._ensure_tk_display_ready(self)
 
-        with mock.patch.dict(os.environ, {"HOOPCOACH_FESTIVAL": "christmas"}):
+        with (
+            mock.patch.dict(os.environ, {"HOOPCOACH_FESTIVAL": "christmas"}),
+            mock.patch.object(
+                win_launcher.lc,
+                "load_hud_config",
+                return_value=win_launcher.lc.normalize_hud_config_dict({"strategy_name": "training_flow"}),
+            ),
+        ):
             app = win_launcher.LQSNCoachDesktopApp(preview_mode=True, theme_override="dark")
             try:
                 app.root.withdraw()

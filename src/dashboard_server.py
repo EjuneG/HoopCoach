@@ -480,6 +480,7 @@ class DashboardEngine:
             "before_borrowed": 0,
             "status": None,
             "auto_stopped": False,
+            "auto_stop_reason": "",
             "last_error": "",
             "commit_result": None,
         }
@@ -2053,7 +2054,11 @@ class DashboardEngine:
         }
         tab_labels = {"own": "我的", "friend": "好友", "guild": "协会"}
 
-        snap = sess.status_snapshot() if sess is not None else {}
+        snap = (
+            sess.status_snapshot()
+            if sess is not None
+            else (state_dict.get("status") if isinstance(state_dict.get("status"), dict) else {})
+        )
         active_view = str(snap.get("active_view") or "")
         active_tab = str(snap.get("active_tab") or "")
         active_view_label = view_labels.get(active_view, "")
@@ -2087,13 +2092,15 @@ class DashboardEngine:
                 for c in snap_cards:
                     aid = int(c.get("actor_id") or 0)
                     cname = str(c.get("actor_name") or (self.chars.get(aid, {}) or {}).get("short_name") or (f"#{aid}" if aid else "未知"))
+                    raw_fr = str(c.get("friend") or "").strip()
+                    disp_fr = "待识名" if raw_fr.startswith("v_nick_") else raw_fr
                     recent_cards.append({
                         "bucket": bname,
                         "bucket_label": tab_labels.get(bname, bname),
                         "actor_name": cname,
                         "rank": int(c.get("rank") or 0),
                         "score": int(c.get("score") or 0),
-                        "friend": str(c.get("friend") or ""),
+                        "friend": disp_fr,
                         "_seq": int(c.get("_seq") or 0),
                     })
             # 按最新扫入顺序倒序展示，让玩家滚动到哪里就实时看到哪张新卡
@@ -2102,6 +2109,15 @@ class DashboardEngine:
                 rc.pop("_seq", None)
 
         commit_res = state_dict.get("commit_result") if isinstance(state_dict.get("commit_result"), dict) else None
+        auto_stop_reason = str(state_dict.get("auto_stop_reason") or "").strip()
+        ocr_diag: dict[str, Any] = {}
+        try:
+            import local_ocr as _local_ocr
+            ocr_diag = _local_ocr.get_ocr_diagnostics()
+        except Exception:
+            ocr_diag = {}
+        ocr_lang_missing = bool(ocr_diag.get("language_unavailable"))
+        ocr_lang_tip = "（未检测到系统中文 OCR 语言包，好友名将在开局后自动补全）" if ocr_lang_missing else ""
         green_buckets = [tab_labels[k] for k in ("own", "friend", "guild") if (three_lights.get(k) or {}).get("light") == "green"]
         min_rank = int(snap.get("min_rank") or state_dict.get("min_rank") or 6)
         if min_rank not in (5, 6, 7):
@@ -2131,22 +2147,32 @@ class DashboardEngine:
             elif total_cards == 0:
                 phase_state = "scanning"
                 extra_newbie = "（新手首屏带金卡会顺手一起收）" if min_rank == 6 else ""
-                phase_hint = f"已开启【{mode_lbl}】高频跟拍！切回游戏先点【品质排序（降序）】，往下滑至露出{cutoff_lbl}即自动完成{extra_newbie}。"
+                phase_hint = f"已开启【{mode_lbl}】高频跟拍！切回游戏先点【品质排序（降序）】，往下滑至露出{cutoff_lbl}即自动完成{extra_newbie}。{ocr_lang_tip}"
             elif active_view == "formation_train_note_select_view":
                 done_txt = f"已扫完【{'/'.join(green_buckets)}】栏；" if green_buckets else ""
                 phase_state = "scanning"
-                phase_hint = f"正在跟拍（{active_view_label} · {tier_summary}）：{done_txt}露{cutoff_lbl}即自动亮绿，可切下一栏或随时点「停止并保存」。"
+                phase_hint = f"正在跟拍（{active_view_label} · {tier_summary}）：{done_txt}露{cutoff_lbl}即自动亮绿，可切下一栏或随时点「停止并保存」。{ocr_lang_tip}"
             else:
                 phase_state = "scanning"
-                phase_hint = f"正在跟拍（{active_view_label or '笔记页'} · {tier_summary}）：往下滑至露出{cutoff_lbl}即自动完成，或随时点「停止并保存」。"
+                phase_hint = f"正在跟拍（{active_view_label or '笔记页'} · {tier_summary}）：往下滑至露出{cutoff_lbl}即自动完成，或随时点「停止并保存」。{ocr_lang_tip}"
         else:
             if commit_res and commit_res.get("ok") and (total_cards > 0 or int(snap.get("detail_updates_count") or 0) > 0):
                 phase_state = "done"
                 done_txt = f"（核验完整：{'/'.join(green_buckets)}）" if green_buckets else "（安全增量入库）"
-                phase_hint = f"笔记跟拍完成！已记录 {tier_summary}（我的 {counts.get('own', 0)} / 好友 {counts.get('friend', 0)} / 协会 {counts.get('guild', 0)} 本）{done_txt}。"
+                if auto_stop_reason == "timeout":
+                    phase_hint = f"跟拍已达时长上限并自动保存：{tier_summary}（我的 {counts.get('own', 0)} / 好友 {counts.get('friend', 0)} / 协会 {counts.get('guild', 0)} 本）{done_txt}，如需补扫其余栏位可重新开启跟拍。{ocr_lang_tip}"
+                elif auto_stop_reason == "bottom":
+                    phase_hint = f"已滑至列表末尾并自动完成！已记录 {tier_summary}（我的 {counts.get('own', 0)} / 好友 {counts.get('friend', 0)} / 协会 {counts.get('guild', 0)} 本）{done_txt}。{ocr_lang_tip}"
+                elif auto_stop_reason == "cutoff":
+                    phase_hint = f"已扫到{cutoff_lbl}边界并自动完成！已记录 {tier_summary}（我的 {counts.get('own', 0)} / 好友 {counts.get('friend', 0)} / 协会 {counts.get('guild', 0)} 本）{done_txt}。{ocr_lang_tip}"
+                else:
+                    phase_hint = f"笔记跟拍完成！已记录 {tier_summary}（我的 {counts.get('own', 0)} / 好友 {counts.get('friend', 0)} / 协会 {counts.get('guild', 0)} 本）{done_txt}。{ocr_lang_tip}"
             elif started_at > 0:
                 phase_state = "idle"
-                phase_hint = last_error or "本次笔记跟拍已停止，暂未识别到笔记卡片；请打开游戏笔记页再试。"
+                if auto_stop_reason == "timeout" and not last_error:
+                    phase_hint = f"本次跟拍已达时长上限并自动停止，暂未识别到笔记卡片；请打开游戏笔记页再试。{ocr_lang_tip}"
+                else:
+                    phase_hint = f"{last_error or '本次笔记跟拍已停止，暂未识别到笔记卡片；请打开游戏笔记页再试。'}{ocr_lang_tip}"
             else:
                 phase_state = "idle"
                 phase_hint = ""
@@ -2178,6 +2204,8 @@ class DashboardEngine:
             "order_warning": order_warning,
             "recent_cards": recent_cards[:18],
             "auto_stopped": auto_stopped,
+            "auto_stop_reason": auto_stop_reason,
+            "ocr_language_unavailable": ocr_lang_missing,
             "last_error": last_error,
             "committed": bool(commit_res and commit_res.get("ok")),
             "commit_result": commit_res,
@@ -2196,7 +2224,7 @@ class DashboardEngine:
         cur_main_actor_id: Optional[int] = None,
         min_rank: Optional[int] = None,
         interval_sec: float = 0.15,
-        max_duration_sec: float = 150.0,
+        max_duration_sec: float = 360.0,
     ) -> dict[str, Any]:
         """开启笔记页后台高频只读跟拍（按用户品阶偏好：仅彩 / 默认彩+红 / 彩+红+金），并实时推送游戏内 HUD。"""
         try:
@@ -2267,6 +2295,7 @@ class DashboardEngine:
                         "finished_at": 0.0,
                         "valid_frames": 0,
                         "auto_stopped": False,
+                        "auto_stop_reason": "",
                         "last_error": "",
                         "commit_result": None,
                     })
@@ -2277,7 +2306,7 @@ class DashboardEngine:
 
                     def _worker() -> None:
                         poll = max(0.10, min(2.0, float(interval_sec or 0.15)))
-                        deadline = time.time() + max(15.0, float(max_duration_sec or 150.0))
+                        deadline = time.time() + max(15.0, float(max_duration_sec or 360.0))
                         vt = str(view_type or "auto").strip() or "auto"
                         last_pub = time.monotonic()
                         finalized_by_worker = False
@@ -2286,7 +2315,12 @@ class DashboardEngine:
                                 t_loop = time.monotonic()
                                 if time.time() >= deadline:
                                     finalized_by_worker = True
-                                    self._finalize_note_live_scan(auto_stopped=True, commit=True, expected_token=my_token)
+                                    self._finalize_note_live_scan(
+                                        auto_stopped=True,
+                                        auto_stop_reason="timeout",
+                                        commit=True,
+                                        expected_token=my_token,
+                                    )
                                     return
                                 try:
                                     img = screen_capture.capture_game_frame()
@@ -2318,16 +2352,33 @@ class DashboardEngine:
                                             and session.is_bucket_authoritative("own")
                                             and len(session.buckets["own"].cards) >= 1
                                         ):
+                                            own_bs = session.buckets["own"]
+                                            stop_rsn = "cutoff" if getattr(own_bs, "gold_boundary_seen", False) else "bottom"
                                             finalized_by_worker = True
-                                            self._finalize_note_live_scan(auto_stopped=True, commit=True, expected_token=my_token)
+                                            self._finalize_note_live_scan(
+                                                auto_stopped=True,
+                                                auto_stop_reason=stop_rsn,
+                                                commit=True,
+                                                expected_token=my_token,
+                                            )
                                             return
                                         # 选笔记三栏若三个桶全绿 -> 自动完成收尾！
                                         if (
                                             session.active_view == "formation_train_note_select_view"
                                             and all(session.is_bucket_authoritative(b) for b in ("own", "friend", "guild"))
                                         ):
+                                            all_cut = all(
+                                                getattr(session.buckets[b], "gold_boundary_seen", False)
+                                                for b in ("own", "friend", "guild")
+                                            )
+                                            stop_rsn = "cutoff" if all_cut else "bottom"
                                             finalized_by_worker = True
-                                            self._finalize_note_live_scan(auto_stopped=True, commit=True, expected_token=my_token)
+                                            self._finalize_note_live_scan(
+                                                auto_stopped=True,
+                                                auto_stop_reason=stop_rsn,
+                                                commit=True,
+                                                expected_token=my_token,
+                                            )
                                             return
                                 except Exception as exc:
                                     with self._live_scan_lock:
@@ -2353,6 +2404,7 @@ class DashboardEngine:
         self,
         *,
         auto_stopped: bool,
+        auto_stop_reason: str = "",
         commit: bool,
         expected_token: Optional[str] = None,
     ) -> dict[str, Any]:
@@ -2371,6 +2423,8 @@ class DashboardEngine:
                 st["finalizing"] = True
                 if auto_stopped:
                     st["auto_stopped"] = True
+                    if auto_stop_reason:
+                        st["auto_stop_reason"] = str(auto_stop_reason)
                 stop_evt = st.get("stop_event")
                 if stop_evt is not None:
                     stop_evt.set()

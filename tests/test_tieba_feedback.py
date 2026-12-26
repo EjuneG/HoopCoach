@@ -422,6 +422,59 @@ class TestTiebaFeedbackUpgrades(unittest.TestCase):
             self.assertEqual(len(captured_envs), 1)
             self.assertNotIn("DISPLAY", captured_envs[0])
 
+    def test_36004_sprout_in_bottle_registered_and_preferred_for_arashiyama(self):
+        """验证 36004 瓶中青芽正式入库、带高清图标、自动清洗占位名且在岚山借卡推荐中稳压明日叶队徽。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            pool_path = os.path.join(tmp, "equip_pool.json")
+            with open(pool_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "owned_cards": {
+                            "11010": {"cfg_id": 11010, "name": "薪火之灯", "level": 50, "break_level": 4, "awake_level": 3},
+                            "32003": {"cfg_id": 32003, "name": "起跳之星", "level": 50, "break_level": 4, "awake_level": 0},
+                            "35002": {"cfg_id": 35002, "name": "伊澄11号球衣", "level": 50, "break_level": 4, "awake_level": 1},
+                            "15002": {"cfg_id": 15002, "name": "经典录像带", "level": 50, "break_level": 4, "awake_level": 1},
+                        },
+                        "borrowed_cards": {
+                            "36004": {
+                                "cfg_id": 36004,
+                                "name": "器材36004",
+                                "level": 50,
+                                "break_level": 4,
+                                "awake_level": 3,
+                                "borrow_friend": "测试好友",
+                            },
+                        },
+                    },
+                    f,
+                    ensure_ascii=False,
+                )
+
+            with (
+                mock.patch.object(eq_adv, "EQUIP_POOL_FILE", pool_path),
+                mock.patch.object(eq_adv, "_CACHED_DATA", None),
+                mock.patch.object(eq_adv, "_CACHED_MTIMES", None),
+            ):
+                guide_db, pool, _ = eq_adv.load_equip_data(force_reload=True)
+                eq_36004 = guide_db["equipments"].get("36004")
+                self.assertIsNotNone(eq_36004)
+                self.assertTrue(eq_36004["released"])
+                self.assertEqual(eq_36004["name"], "瓶中青芽")
+                self.assertEqual(eq_36004["preferred_training"], "弹跳")
+                self.assertEqual(eq_36004["action_card_style"], "力")
+                self.assertEqual(eq_36004["lv50_composite"], 165)
+                self.assertEqual(eq_36004["icon_file"], "36004_瓶中青芽.png")
+                if os.path.isdir(eq_adv.ICONS_DIR):
+                    self.assertTrue(os.path.isfile(eq_adv.get_equip_icon_path(eq_36004)))
+                # 旧缓存占位名自动纠正为正式名
+                self.assertEqual(pool["borrowed_cards"]["36004"]["name"], "瓶中青芽")
+
+                rec = eq_adv.recommend_equipments_for_character(1041, focus_stat=None)
+                borrowed = [x for x in rec["owned_loadout"] if x.get("is_borrow")]
+                self.assertEqual(len(borrowed), 1)
+                self.assertEqual(int(borrowed[0]["equip"]["id"]), 36004)
+                self.assertEqual(borrowed[0].get("borrow_lender"), "测试好友")
+
 
 if __name__ == "__main__":
     unittest.main()

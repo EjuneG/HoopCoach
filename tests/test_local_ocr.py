@@ -239,6 +239,108 @@ class TestLocalOcrHardening(unittest.TestCase):
                 eng.recognize_nickname(object())
             self.assertEqual(list(eng._nick_ocr_cache.keys()), ["v_nick_3", "v_nick_1", "v_nick_4"])
 
+    def test_winrt_ps_scripts_avoid_bare_console_encoding_for_gui_exe(self):
+        """守卫 PyInstaller console=False + CREATE_NO_WINDOW 下不触碰裸 [Console]::*Encoding 句柄。"""
+        import base64
+
+        for name, script, encoded in (
+            ("oneshot", local_ocr._WINRT_OCR_PS_SCRIPT, local_ocr._WINRT_OCR_ENCODED_CMD),
+            ("persistent", local_ocr._WINRT_OCR_PERSISTENT_PS_SCRIPT, local_ocr._WINRT_OCR_PERSISTENT_ENCODED_CMD),
+        ):
+            with self.subTest(script=name):
+                self.assertNotIn("[Console]::InputEncoding", script)
+                self.assertNotIn("[Console]::OutputEncoding", script)
+                self.assertIn("OpenStandardOutput", script)
+                self.assertIn("UTF8Encoding", script)
+                decoded = base64.b64decode(encoded).decode("utf-16-le")
+                self.assertEqual(decoded, script)
+        self.assertIn("OpenStandardInput", local_ocr._WINRT_OCR_PERSISTENT_PS_SCRIPT)
+
+    def test_winrt_single_line_quiet_zone_and_diagnostics(self):
+        """单行模式紧裁+纯白 Quiet Zone 留白，且诊断准确记录成功/失败/缺语言包状态。"""
+        strip = Image.new("RGB", (90, 22), (245, 246, 248))
+        ImageDraw.Draw(strip).rectangle((4, 3, 70, 18), fill=(25, 30, 42))
+        prepped = local_ocr._prepare_winrt_ocr_image(strip, single_line=True)
+        self.assertGreater(prepped.size[0], strip.size[0])
+        self.assertGreater(prepped.size[1], strip.size[1])
+        # 四角留白均为纯白 Quiet Zone
+        pw, ph = prepped.size
+        for pt in ((0, 0), (pw - 1, 0), (0, ph - 1), (pw - 1, ph - 1)):
+            self.assertEqual(prepped.getpixel(pt), (255, 255, 255))
+
+        eng = local_ocr.LocalOcrEngine(use_persistent_winrt=False)
+        captured_single_line: list[bool] = []
+
+        def _fake_winrt(im, *, lang="zh-Hans", timeout=4.0, single_line=False):
+            captured_single_line.append(bool(single_line))
+            return {"ok": False, "text": "", "lines": [], "confidence": 0.0, "backend": "winrt", "error": "ocr_language_unavailable"}
+
+        with (
+            patch.object(local_ocr, "IS_WINDOWS", True),
+            patch.object(local_ocr, "_winrt_ocr_image", side_effect=_fake_winrt),
+        ):
+            res = eng.recognize_text(strip, single_line=True)
+            self.assertFalse(res["ok"])
+            self.assertEqual(captured_single_line, [True])
+            diag = eng.get_diagnostics()
+            self.assertTrue(diag["language_unavailable"])
+            self.assertEqual(diag["disabled_reason"], "ocr_language_unavailable")
+            self.assertEqual(diag["fail_calls"], 1)
+
+    def test_nick_ocr_cache_never_caches_failures_or_empty_or_placeholders(self):
+        """OCR 失败、空文本或占位词严禁写入 _nick_ocr_cache，后续清晰帧必须可重试转正。"""
+        eng = local_ocr.LocalOcrEngine(use_persistent_winrt=False)
+        seq = iter([
+            {"ok": False, "text": "", "lines": [], "confidence": 0.0, "backend": "winrt_persistent", "error": "timeout"},
+            {"ok": True, "text": "", "lines": [], "confidence": 0.0, "backend": "winrt_persistent", "error": ""},
+            {"ok": True, "text": "好友助战", "lines": ["好友助战"], "confidence": 0.85, "backend": "winrt_persistent", "error": ""},
+            {"ok": True, "text": "九曜", "lines": ["九曜"], "confidence": 0.90, "backend": "winrt_persistent", "error": ""},
+        ])
+        calls = {"n": 0}
+
+        def _rec(_img, **_kw):
+            calls["n"] += 1
+            return next(seq)
+
+        with (
+            mock.patch.object(eng, "recognize_text", side_effect=_rec),
+            mock.patch.object(local_ocr, "compute_nickname_strip_fingerprint", return_value="v_nick_737373237c40c000"),
+        ):
+            r1 = eng.recognize_nickname(object())
+            self.assertTrue(r1["is_fingerprint_fallback"])
+            self.assertNotIn("v_nick_737373237c40c000", eng._nick_ocr_cache)
+
+            r2 = eng.recognize_nickname(object())
+            self.assertTrue(r2["is_fingerprint_fallback"])
+            self.assertNotIn("v_nick_737373237c40c000", eng._nick_ocr_cache)
+
+            r3 = eng.recognize_nickname(object())
+            self.assertTrue(r3["is_fingerprint_fallback"])
+            self.assertNotIn("v_nick_737373237c40c000", eng._nick_ocr_cache)
+
+            r4 = eng.recognize_nickname(object())
+            self.assertFalse(r4["is_fingerprint_fallback"])
+            self.assertEqual(r4["name"], "九曜")
+            self.assertIn("v_nick_737373237c40c000", eng._nick_ocr_cache)
+
+            # 成功后第 5 次命中缓存，不再重复调用 OCR
+            r5 = eng.recognize_nickname(object())
+            self.assertEqual(r5["name"], "九曜")
+            self.assertEqual(calls["n"], 4)
+
+    def test_persistent_winrt_worker_circuit_breaker_on_repeated_start_failures(self):
+        """常驻 WinRT 进程连续启动失败 3 次后自动熔断，避免后续每张卡空等启动超时。"""
+        w = local_ocr._PersistentWinRtOcrWorker()
+        strip = Image.new("RGB", (80, 20), (255, 255, 255))
+        with (
+            patch.object(local_ocr, "IS_WINDOWS", True),
+            patch.object(local_ocr.subprocess, "Popen", side_effect=OSError("blocked_by_av")) as mock_popen,
+        ):
+            for _ in range(5):
+                self.assertIsNone(w.recognize(strip, timeout=1.0))
+            self.assertTrue(w._dead)
+            self.assertEqual(mock_popen.call_count, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

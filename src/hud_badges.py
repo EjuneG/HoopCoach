@@ -101,9 +101,9 @@ BLIZZARD_STORE_ITEM_FALLBACK: dict[int, dict] = {
     31011: {"name": "专属饮料", "cat": "stat", "orig_price": 60},
     31012: {"name": "专属饮料+", "cat": "stat", "orig_price": 100},
     31013: {"name": "专属饮料++", "cat": "stat", "orig_price": 130},
-    31015: {"name": "随机属性饮", "cat": "stat", "orig_price": 30},
-    31016: {"name": "随机属性饮+", "cat": "stat", "orig_price": 50},
-    31017: {"name": "随机属性饮++", "cat": "stat", "orig_price": 60},
+    31015: {"name": "偶然饮料", "cat": "stat", "orig_price": 30, "uses_store_ppa": True},
+    31016: {"name": "偶然饮料+", "cat": "stat", "orig_price": 50, "uses_store_ppa": True},
+    31017: {"name": "偶然饮料++", "cat": "stat", "orig_price": 60, "uses_store_ppa": True},
     31019: {"name": "投射秘籍", "cat": "stat", "orig_price": 60},
     31020: {"name": "投射秘籍+", "cat": "stat", "orig_price": 100},
     31021: {"name": "投射秘籍++", "cat": "stat", "orig_price": 130},
@@ -316,6 +316,22 @@ def clean_store_item_display_name(name: str) -> str:
     return re.sub(r"\((?:随机[+-]?\d+|\d+金)\)$", "", s).strip()
 
 
+def _resolve_shirakami_item_name(iid: int, is_free: bool) -> str:
+    """解析 1045 白神时久专属商品实锤原名（0★ 四大特供 4/4）：30001..30007=白神的训练手册，30015..30021=白神的馈赠，30029..30035=白神的笔记，30043..30049=白神特制饮料。"""
+    iid_i = int(iid or 0)
+    if is_free:
+        if 30001 <= iid_i <= 30007:
+            return "白神的训练手册"
+        if 30015 <= iid_i <= 30021:
+            return "白神的馈赠"
+        if 30029 <= iid_i <= 30035:
+            return "白神的笔记"
+        if 30043 <= iid_i <= 30049:
+            return "白神特制饮料"
+        return "白神强力商品"
+    return "白神超强力商品"
+
+
 def _resolve_store_item_label(
     iid: int,
     price: int,
@@ -329,7 +345,7 @@ def _resolve_store_item_label(
     if nm:
         return nm
     if _is_legacy_shira_item_id(iid, state):
-        return "白神强力商品" if price == 0 else "白神超强力商品"
+        return _resolve_shirakami_item_name(iid, price == 0)
     if is_blizzard_chapter(state):
         if 31000 <= iid <= 31999:
             return f"道具#{iid}"
@@ -516,21 +532,13 @@ def _build_blizzard_store_status_specs(
     ry: float = 0.118,
     step_ry: float = 0.044,
 ) -> tuple[list[dict], dict]:
-    """构建雪原商店右上角轻量平静状态胶囊（仅按需展示岚山补货；常客回馈计数游戏内已有老板娘提示且存在后续档位，HUD 不重复展示；不展示遮挡关闭 X 的冰封胶囊）。"""
+    """
+    提取雪原商店状态摘要供 HUD 排序/文案决策使用。
+    游戏内商店界面已原生展示「本期商店已补给：X/6 次」横幅与单格「补给」标牌，
+    常客回馈与冰封状态同样已在画面直观可见，故右上角不再绘制重复的纯信息状态胶囊。
+    """
     summary = build_blizzard_shop_status_summary(state, catalog=catalog)
-    specs: list[dict] = []
-    if summary["show_restock"]:
-        specs.append({
-            "left": "岚山补货",
-            "right": summary["restock_text"],
-            "rx": rx,
-            "ry": ry,
-            "anchor": "right",
-            "style": "shop" if summary["restock_total"] > 0 else "dup",
-            "tail": False,
-            "font_scale": 0.90,
-        })
-    return specs, summary
+    return [], summary
 
 
 def _extract_blizzard_lamp_trammel(state: dict) -> Optional[int]:
@@ -1544,9 +1552,12 @@ def _build_stacked_shop_specs(
     if pot_parts:
         grouped.append(("买药", " · ".join(pot_parts)))
     if item_parts:
-        # 商店好货最多 2 项合 1 枚，超 2 项另起独立胶囊，绝不吞掉
-        for i in range(0, len(item_parts), 2):
-            grouped.append(("商店", " · ".join(item_parts[i:i + 2])))
+        # 进店前入口胶囊保持精简：<=3 项按最多 2 项合 1 枚直接展示商品名；>=4 种大扫货收敛为 1 枚总览防炸屏，进店看底栏逐件清单
+        if len(item_parts) >= 4:
+            grouped.append(("商店", f"扫货{len(item_parts)}种 · 进店看清单"))
+        else:
+            for i in range(0, len(item_parts), 2):
+                grouped.append(("商店", " · ".join(item_parts[i:i + 2])))
     if free_parts:
         grouped.append(("0金·速领" if free_urgent else "0金", " / ".join(free_parts)))
 
@@ -1715,7 +1726,7 @@ def _format_rec_buys_for_hud(
         if nm:
             return nm
         if _is_legacy_shira_item_id(iid, state):
-            return "白神强力商品" if str(b.get("cat") or "") == "free" else "白神超强力商品"
+            return _resolve_shirakami_item_name(iid, str(b.get("cat") or "") == "free")
         if is_blizzard_chapter(state) and 30000 <= iid <= 31999:
             return _resolve_store_item_label(iid, int(price_map.get(iid, 0) or 0), eff_cat, state)
         return clean_store_item_display_name(
@@ -1829,6 +1840,8 @@ def _build_weekend_stacked_side_specs(
         free_items: list[str] = []
         pot_items: list[str] = []
         shop_items: list[str] = []
+        shop_total_cnt = 0
+        shop_total_gold = 0
 
         if rec_buys:
             gamble_pot_lbls: list[str] = []
@@ -1842,7 +1855,7 @@ def _build_weekend_stacked_side_specs(
                 meta = eff_cat.get(iid, {})
                 nm = clean_store_item_display_name(str(meta.get("name") or "").strip())
                 if not nm and _is_legacy_shira_item_id(iid, state):
-                    nm = "白神强力商品" if cat == "free" else "白神超强力商品"
+                    nm = _resolve_shirakami_item_name(iid, cat == "free")
                 elif not nm and is_blizzard_chapter(state) and 30000 <= iid <= 31999:
                     nm = _resolve_store_item_label(iid, 0 if cat == "free" else 1, eff_cat, state)
                 unit_p = price_map.get(iid)
@@ -1850,7 +1863,7 @@ def _build_weekend_stacked_side_specs(
                     unit_p = int(b.get("price") or 0)
                 p_sfx = f"({unit_p * cnt}金)" if (unit_p is not None and unit_p > 0) else ""
                 if cat == "free":
-                    free_items.append(nm or "免费赠礼")
+                    free_items.append(f"{nm or '免费赠礼'}{cnt_s}")
                 elif cat == "stamina":
                     is_gamb = bool(b.get("is_gamble") or meta.get("is_gamble"))
                     base_nm = nm or clean_store_item_display_name(_extract_reason_paren_label(rsn, "体力药"))
@@ -1859,6 +1872,9 @@ def _build_weekend_stacked_side_specs(
                 else:
                     base_nm = nm or clean_store_item_display_name(_extract_reason_paren_label(rsn, "商店好货"))
                     shop_items.append(f"{base_nm}{cnt_s}{p_sfx}")
+                    shop_total_cnt += cnt
+                    if unit_p is not None and unit_p > 0:
+                        shop_total_gold += int(unit_p) * cnt
             if gamble_pot_lbls and safe_pot_lbls:
                 pot_items.append(f"先赌{' / '.join(gamble_pot_lbls)} → 备{' / '.join(safe_pot_lbls)}")
             elif gamble_pot_lbls:
@@ -1908,7 +1924,7 @@ def _build_weekend_stacked_side_specs(
                     if tail_s:
                         segs.append(tail_s)
                     for seg_c in segs:
-                        if any(k in seg_c for k in ("饮料", "酸奶", "牛奶")) and ("特训" not in seg_c) and ("全能" not in seg_c) and ("专属" not in seg_c) and ("随机" not in seg_c) and ("特调" not in seg_c):
+                        if any(k in seg_c for k in ("饮料", "酸奶", "牛奶")) and ("特训" not in seg_c) and ("全能" not in seg_c) and ("专属" not in seg_c) and ("随机" not in seg_c) and ("偶然" not in seg_c) and ("特调" not in seg_c):
                             pot_items.append(seg_c)
                         elif re.search(r"\+\d+体", seg_c):
                             pot_items.append(seg_c)
@@ -1929,8 +1945,20 @@ def _build_weekend_stacked_side_specs(
         if pot_items:
             grouped.append(("买药", " · ".join(pot_items), "shop"))
         if shop_items:
-            for i in range(0, len(shop_items), 2):
-                grouped.append(("商店", " · ".join(shop_items[i:i + 2]), "shop"))
+            # 进商店前入口胶囊防炸屏：1~2 种直接展示商品名；>=3 种扫货（商店流/清仓）收敛为 1 条精简摘要，具体逐件进店看底栏清单
+            if len(shop_items) >= 3:
+                if shop_total_cnt > 0:
+                    cnt_txt = (
+                        f"{len(shop_items)}种·共{shop_total_cnt}件"
+                        if shop_total_cnt > len(shop_items)
+                        else f"{shop_total_cnt}件"
+                    )
+                    sum_txt = f"扫货{cnt_txt}({shop_total_gold}金)" if shop_total_gold > 0 else f"扫货{cnt_txt} · 进店看清单"
+                else:
+                    sum_txt = f"扫货{len(shop_items)}种 · 进店看清单"
+                grouped.append(("商店", sum_txt, "shop"))
+            else:
+                grouped.append(("商店", " · ".join(shop_items), "shop"))
         if free_items:
             grouped.append(("0金·速领" if free_urgent else "0金", " / ".join(free_items), "shop"))
 
@@ -3132,7 +3160,7 @@ def simplify_weekend_route_for_display(
         meta = eff_cat.get(iid, {})
         nm = clean_store_item_display_name(str(meta.get("name") or "").strip())
         if not nm and _is_legacy_shira_item_id(iid, state):
-            nm = "白神强力商品" if str(b0.get("cat") or "") == "free" else "白神超强力商品"
+            nm = _resolve_shirakami_item_name(iid, str(b0.get("cat") or "") == "free")
         elif not nm and is_blizzard_chapter(state) and 30000 <= iid <= 31999:
             nm = _resolve_store_item_label(iid, 0 if str(b0.get("cat") or "") == "free" else 1, eff_cat, state)
         if not nm:
@@ -3904,7 +3932,7 @@ def _build_badges_skill_choice(ctx: dict) -> tuple[list[dict], str]:
 
 
 def _is_blizzard_deferred_free_gift_for_hud(it: dict, state: dict, catalog: Optional[dict] = None) -> bool:
-    """判定雪原 0 金买满赠礼（31222 买5赠礼 / 31223 神秘补给箱）是否处于平日非刷店前夜且餐车未满的「留周末吃建筑加成」窗口。"""
+    """判定雪原 0 金吃商店 PPA 属性货（买满赠礼 / 名雪 0 金属性货 / 白神的训练手册）是否处于延后至刷店前最后窗口的静默期。"""
     cb = get_registered_hud_callback("is_blizzard_deferred_free_gift_fn")
     if callable(cb):
         try:
@@ -3919,9 +3947,17 @@ def _is_blizzard_deferred_free_gift_for_hud(it: dict, state: dict, catalog: Opti
         return False
     iid = int(it.get("id", 0) or 0)
     meta = (catalog or {}).get(iid) or BLIZZARD_STORE_ITEM_FALLBACK.get(iid) or {}
-    if iid not in BLIZZARD_STORE_FREE_GIFT_IDS and not meta.get("is_free_gift"):
+    is_ppa_target = (
+        (iid in BLIZZARD_STORE_FREE_GIFT_IDS)
+        or bool(meta.get("is_free_gift") and meta.get("uses_store_ppa", True))
+        or bool(meta.get("cat") == "stat" and meta.get("uses_store_ppa"))
+        or bool(_is_legacy_shira_item_id(iid, state) and (30001 <= iid <= 30007 or 30029 <= iid <= 30035))
+    )
+    if not is_ppa_target:
         return False
-    if int(state.get("round_type", 1) or 1) == 2:
+    active_states = state.get("active_states") or set()
+    state_rounds = state.get("state_rounds") or {}
+    if (377 in active_states) and (int(state_rounds.get(377, 1) or 1) <= 1):
         return False
     exp_r = int(state.get("exp_round", 0) or 0)
     cid = int(state.get("chapter_cfg_id", 7) or 7)
@@ -3929,7 +3965,9 @@ def _is_blizzard_deferred_free_gift_for_hud(it: dict, state: dict, catalog: Opti
         return False
     if (cid == 7 and exp_r >= 43) or (cid == 6 and exp_r >= 48):
         return False
-    if 0 < exp_r <= 42 and (exp_r - 1) % 7 == 6:
+    if int(state.get("round_type", 1) or 1) == 2 and exp_r not in (6, 7):
+        return False
+    if 13 <= exp_r <= 42 and (exp_r - 1) % 7 == 6:
         return False
     diner_lv = int((state.get("building_levels_by_mat") or {}).get(22, 0) or 0)
     return diner_lv < 9
@@ -3947,15 +3985,20 @@ def _is_recommended_free_item_for_hud(it: dict, state: dict, catalog: dict) -> b
         return False
     iid = int(it.get("id", 0) or 0)
     iprice = int(it.get("price", 0) or 0)
-    if iid in (1151, 1152, 31056, 31057) or iid in BLIZZARD_STORE_FREE_GIFT_IDS or (
+    _shira_drink_ps = {30043: 50, 30044: 55, 30045: 60, 30046: 62, 30047: 65, 30048: 67, 30049: 70}
+    if _is_legacy_shira_item_id(iid, state) and iprice == 0 and iid in _shira_drink_ps:
+        ps_sd = _shira_drink_ps[iid]
+        meta = {"cat": "stamina", "ps": ps_sd, "max_ps": ps_sd, "stat_delta": 0}
+    elif iid in (1151, 1152, 31056, 31057) or iid in BLIZZARD_STORE_FREE_GIFT_IDS or (
         _is_legacy_shira_item_id(iid, state) and iprice == 0
     ):
         return True
-    if iprice != 0:
-        return False
-    meta = catalog.get(iid, {})
-    if not meta:
-        return True
+    else:
+        if iprice != 0:
+            return False
+        meta = catalog.get(iid, {})
+        if not meta:
+            return True
     cat = str(meta.get("cat") or "")
     is_final = _is_final_match_round(state)
     if cat == "stamina":
@@ -3966,7 +4009,26 @@ def _is_recommended_free_item_for_hud(it: dict, state: dict, catalog: dict) -> b
             return stat_delta > 0.0
         ps = int(state.get("ps", 130) or 0)
         ps_cap = int(state.get("ps_max", 130) or 130)
-        return stat_delta > 0.0 or ps < ps_cap
+        if stat_delta > 0.0:
+            return True
+        deficit = ps_cap - ps
+        if deficit <= 0:
+            return False
+        base_ps = int(meta.get("max_ps") or meta.get("ps") or 20)
+        extra_pct = max(0, int(state.get("store_extra_effect_pct", 0) or 0)) if is_blizzard_chapter(state) else 0
+        eff_gain = max(1, (base_ps * (100 + extra_pct)) // 100 if extra_pct > 0 else base_ps)
+        exp_r = int(state.get("exp_round", 0) or 0)
+        active_states = state.get("active_states") or set()
+        state_rounds = state.get("state_rounds") or {}
+        free_spree_last = (377 in active_states) and (int(state_rounds.get(377, 1) or 1) <= 1)
+        is_rf_eve = (exp_r in (9, 44)) or (
+            int(state.get("round_type", 1) or 1) == 2
+            and int(state.get("weekend_day", 1) or 1) == 2
+            and not (is_blizzard_chapter(state) and exp_r in (6, 7))
+        )
+        if is_rf_eve or free_spree_last:
+            return deficit >= 8
+        return deficit >= eff_gain
     if cat == "buff":
         if is_final:
             return False
@@ -4404,6 +4466,77 @@ def _parse_shop_badge_text_to_items(
     return out
 
 
+_STORE_STEP_CIRCLES: tuple[str, ...] = ("①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧")
+
+
+def _order_store_checklist_items(
+    items: list[dict],
+    *,
+    is_final: bool = False,
+    blz_summary: Optional[dict] = None,
+) -> list[dict]:
+    """
+    统一商店推荐项的真实购买先后序：
+    - 决赛清仓：严格尊重背包求解输出的可执行先后序（先原价 0 免费品 → 垫件触发日向返现 / 岚山大件优先吃补货 → 其余付费项）；
+    - 常规平日/周末/比赛日：
+      * 常规阵容：0金速领 → 0金 → 赌药 → 保体药 → 备药 → 常规/囤药 → 其余商品；
+      * 带岚山且本轮仍有补货机会（已补 < 6 次）时：
+        - 原价 0 的真免费品（不占补货槽）稳居最前；
+        - 引擎标注 `arashiyama_restock_prio=True` 的高单槽 EV 可补货大件直接优先于药水/Buff/便宜小件与
+          名雪折至 0 金但原价 > 0 的低 EV 偷槽货，并严格保留引擎排好的先后序（确保连点叠层与防日向死锁）；
+        - 未标注该旗标的同桶常规商品仍优先把可触发补货项排在不可补货项之前。
+    """
+    if not items:
+        return []
+    if is_final:
+        return list(items)
+
+    kind_rank = {
+        "free_urgent": 0,
+        "free": 1,
+        "gamble_pot": 2,
+        "passive_pot": 3,
+        "backup_pot": 4,
+        "potion": 5,
+        "restock_pot": 5,
+    }
+    summary = blz_summary if isinstance(blz_summary, dict) else {}
+    can_restock_now = bool(summary.get("show_restock")) and int(summary.get("restock_total", 0) or 0) < 6
+    restockable_set = {int(x) for x in (summary.get("restockable_ids") or ()) if x is not None}
+    has_engine_arashi_prio = can_restock_now and any(bool(it.get("arashiyama_restock_prio")) for it in items)
+
+    indexed = list(enumerate(items))
+
+    def _sort_key(pair: tuple[int, dict]) -> tuple:
+        orig_idx, it = pair
+        k = str(it.get("kind") or "other")
+        iid_v = it.get("id")
+        try:
+            iid_i = int(iid_v) if iid_v is not None else 0
+        except (TypeError, ValueError):
+            iid_i = 0
+        in_restock = iid_i in restockable_set
+        if has_engine_arashi_prio:
+            # 引擎已按岚山补货槽 + 预算可执行顺序精确排过：
+            # 真免费不占槽(0/1) → 引擎高优吃槽大件(2, 保原序) → 其余项(按常规层级保原序，其中0金折后偷槽小件压后)
+            if k in ("free_urgent", "free") and not in_restock:
+                return (0 if k == "free_urgent" else 1, 0, orig_idx)
+            if bool(it.get("arashiyama_restock_prio")):
+                return (2, 0, orig_idx)
+            if k in ("free_urgent", "free") and in_restock:
+                return (8, 0, orig_idx)
+            return (kind_rank.get(k, 6) + 1, 0 if in_restock else 1, orig_idx)
+
+        tier = kind_rank.get(k, 6)
+        restock_prio = 0
+        if can_restock_now and tier == 6:
+            restock_prio = 0 if in_restock else 1
+        return (tier, restock_prio, orig_idx)
+
+    indexed.sort(key=_sort_key)
+    return [it for _, it in indexed]
+
+
 def _build_store_checklist_specs(
     items: list[dict],
     *,
@@ -4412,57 +4545,61 @@ def _build_store_checklist_specs(
     max_slots: int = 4,
 ) -> list[dict]:
     """
-    构建商店底部安全留白带（ry=0.918）的『买 1 件消 1 件』逐件居中清单贴纸。
-    单行最多 max_slots 枚，超额追加第 5 枚 `其余 | 还有N种`。
+    构建商店底部安全留白带（ry=0.918）的『按序逐件购买 · 买1消1/补后重算』居中清单贴纸。
+    每枚带清晰购买顺序序号（①②③④），首项醒目高亮；单行最多 max_slots 枚，超额追加 `其余 | 还有N种`。
     """
     if not items:
         return []
 
     specs: list[dict] = []
     shown = items[:max_slots]
+    step_no = 0
     for it in shown:
         kind = str(it.get("kind") or "other")
         nm = clean_store_item_display_name(str(it.get("name") or "").strip())
         if not nm:
             continue
+        step_no += 1
+        step_badge = _STORE_STEP_CIRCLES[step_no - 1] if step_no <= len(_STORE_STEP_CIRCLES) else f"#{step_no}"
+        is_first = (step_no == 1)
         cnt = max(1, int(it.get("count", 1) or 1))
         price = max(0, int(it.get("price", 0) or 0))
         cnt_s = f"×{cnt}" if cnt > 1 else ""
 
         if kind == "free_urgent":
-            left = "0金·速领"
+            left = f"{step_badge}0金·速领"
             right = f"{nm}{cnt_s}"
             style = "best"
         elif kind == "free":
-            left = "0金"
+            left = f"{step_badge}0金"
             right = f"{nm}{cnt_s}"
             style = "best"
         elif kind == "gamble_pot":
-            left = f"①赌{cnt_s}"
+            left = f"{step_badge}赌{cnt_s}"
             right = f"{nm} · {price}金" if price > 0 else nm
             style = "warn"
         elif kind == "passive_pot":
             th = int(it.get("passive_thresh", 0) or 0)
             base_l = f"保{th}体" if th > 0 else "保体"
-            left = f"{base_l}{cnt_s}"
+            left = f"{step_badge}{base_l}{cnt_s}"
             right = f"{nm} · {price}金" if price > 0 else nm
             style = "warn"
         elif kind == "backup_pot":
-            left = f"②备{cnt_s}"
+            left = f"{step_badge}备{cnt_s}"
             right = f"{nm} · {price}金" if price > 0 else nm
             style = "second"
         elif kind == "potion":
-            left = f"买药{cnt_s}"
+            left = f"{step_badge}买药{cnt_s}"
             right = f"{nm} · {price}金" if price > 0 else nm
-            style = "shop"
+            style = "best" if is_first else "shop"
         elif kind == "restock_pot":
-            left = f"囤药{cnt_s}"
+            left = f"{step_badge}囤药{cnt_s}"
             right = f"{nm} · {price}金" if price > 0 else nm
-            style = "shop"
+            style = "best" if is_first else "shop"
         else:
-            left = f"买{cnt_s}"
+            left = f"{step_badge}买{cnt_s}"
             right = f"{nm} · {price}金" if price > 0 else nm
-            style = "shop"
+            style = "best" if is_first else "shop"
 
         specs.append({
             "left": left,
@@ -4494,9 +4631,9 @@ def _build_store_checklist_specs(
 def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
     """
     进商店（mode='store'）统一输出：
-    - 极简顶栏（永远 ≤ 18 字）：`商店｜待买 N 件` / `商店｜暂无必买` / `决赛清仓｜余 X 金`；
-    - 底部安全留白带（ry=0.918）逐件水平居中清单贴纸（row_group='store_checklist'），买 1 件日志刷新即消 1 枚；
-    - 雪原带岚山时右上角保留 1 枚平静「岚山补货」胶囊。
+    - 紧凑首步指令顶栏：`商店｜先买① <商品名> · 共N件` / `商店｜先领① <商品名>` / `决赛清仓｜先买① <商品名> · 共N件/X金`；
+    - 底部安全留白带（ry=0.918）按购买先后序带 ①②③④ 编号的居中清单贴纸（row_group='store_checklist'），买完/补货后立即重算下一步；
+    - 游戏原生已展示「本期商店已补给：X/6 次」横幅与单格「补给」标牌，右上角不再重复绘制状态胶囊。
     """
     if not ctx["show_shop"]:
         return [], ""
@@ -4526,21 +4663,39 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
         final_gold: Optional[int] = None,
         final_cost: Optional[int] = None,
     ) -> tuple[list[dict], str]:
-        checklist_specs = _build_store_checklist_specs(items, rx=0.5, ry=checklist_ry, max_slots=4)
+        is_final = (final_gold is not None)
+        ordered_items = _order_store_checklist_items(
+            items,
+            is_final=is_final,
+            blz_summary=blz_summary,
+        )
+        checklist_specs = _build_store_checklist_specs(ordered_items, rx=0.5, ry=checklist_ry, max_slots=4)
         all_specs = list(blz_specs) + checklist_specs
-        if final_gold is not None:
-            if items:
-                total_qty = sum(max(1, int(it.get("count", 1) or 1)) for it in items)
+        first_it = ordered_items[0] if ordered_items else None
+        first_nm = clean_store_item_display_name(str((first_it or {}).get("name") or "").strip())
+        if len(first_nm) > 7:
+            first_nm = first_nm[:7]
+        first_kind = str((first_it or {}).get("kind") or "other")
+        first_verb = "先领①" if first_kind in ("free", "free_urgent") else "先买①"
+        if is_final:
+            if ordered_items:
+                total_qty = sum(max(1, int(it.get("count", 1) or 1)) for it in ordered_items)
                 cost_v = int(final_cost or 0)
                 if cost_v > 0:
-                    return all_specs, f"决赛清仓｜买{total_qty}件 · 花{cost_v}金"
-                return all_specs, f"决赛清仓｜免费领{total_qty}件"
+                    if total_qty > 1:
+                        return all_specs, f"决赛清仓｜{first_verb}{first_nm} · 共{total_qty}件/{cost_v}金"
+                    return all_specs, f"决赛清仓｜{first_verb}{first_nm} · {cost_v}金"
+                if total_qty > 1:
+                    return all_specs, f"决赛清仓｜{first_verb}{first_nm} · 共{total_qty}件"
+                return all_specs, f"决赛清仓｜{first_verb}{first_nm}"
             if int(final_gold) > 0:
                 return all_specs, f"决赛清仓｜余{int(final_gold)}金 · 可开赛"
             return all_specs, "决赛清仓｜已清完"
-        if items:
-            total_qty = sum(max(1, int(it.get("count", 1) or 1)) for it in items)
-            return all_specs, f"商店｜待买 {total_qty} 件"
+        if ordered_items:
+            total_qty = sum(max(1, int(it.get("count", 1) or 1)) for it in ordered_items)
+            if total_qty > 1:
+                return all_specs, f"商店｜{first_verb}{first_nm} · 共{total_qty}件"
+            return all_specs, f"商店｜{first_verb}{first_nm}"
         if blz_summary.get("has_deferred_gift"):
             return all_specs, "商店｜赠礼留周末领"
         return all_specs, "商店｜暂无必买"
@@ -4587,7 +4742,7 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
                 meta = catalog.get(iid, {})
                 nm = clean_store_item_display_name(str(meta.get("name") or "").strip())
                 if not nm and _is_legacy_shira_item_id(iid, state):
-                    nm = "白神强力商品" if cat == "free" else "白神超强力商品"
+                    nm = _resolve_shirakami_item_name(iid, cat == "free")
                 elif not nm and is_blz and 30000 <= iid <= 31999:
                     nm = _resolve_store_item_label(iid, int(price_map.get(iid, 0) or 0), catalog, state)
                 if not nm:
@@ -4600,6 +4755,7 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
                 if unit_p is None and meta.get("orig_price") is not None:
                     unit_p = int(meta.get("orig_price") or 0)
                 unit_p = max(0, int(unit_p or 0))
+                arashi_flag = bool(b.get("arashiyama_restock_prio"))
                 if cat == "free":
                     free_b.append({
                         "id": iid,
@@ -4607,13 +4763,27 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
                         "name": nm,
                         "count": cnt,
                         "price": 0,
+                        "arashiyama_restock_prio": arashi_flag,
                     })
                 elif cat == "stamina":
                     is_gamb = bool(b.get("is_gamble") or meta.get("is_gamble"))
-                    entry_p = {"id": iid, "name": nm, "count": cnt, "price": unit_p}
+                    entry_p = {
+                        "id": iid,
+                        "name": nm,
+                        "count": cnt,
+                        "price": unit_p,
+                        "arashiyama_restock_prio": arashi_flag,
+                    }
                     (gamble_b if is_gamb else safe_b).append(entry_p)
                 else:
-                    other_b.append({"id": iid, "kind": "other", "name": nm, "count": cnt, "price": unit_p})
+                    other_b.append({
+                        "id": iid,
+                        "kind": "other",
+                        "name": nm,
+                        "count": cnt,
+                        "price": unit_p,
+                        "arashiyama_restock_prio": arashi_flag,
+                    })
 
             for g_it in gamble_b:
                 g_it["kind"] = "gamble_pot"

@@ -142,8 +142,8 @@ def extract_viewport_strip(norm, view_type: str, bucket: str):
         return strip, 2.0, (490.0 if bucket in ("friend", "guild") else 490.0)
 
     if view_type == "train_note_main_view_v2":
-        x0 = max(0, int(round(w * 0.21)))
-        x1 = min(w, int(round(w * 0.96)))
+        x0 = max(0, int(round(385.0 * sx)))
+        x1 = min(w, int(round(1870.0 * sx + extra)))
         y0 = max(0, int(round(140.0 * sy)))
         y1 = min(h, int(round(940.0 * sy)))
         if x1 - x0 < 120 or y1 - y0 < 120:
@@ -316,6 +316,8 @@ class BucketState:
         self.unmatched_reasons: dict[str, int] = {}
         self.stranger_keys_skipped: set[str] = set()
         self.co_seen_pairs: set[frozenset[str]] = set()
+        self.last_layout_mode: str = ""
+        self.static_rescan_attempts: int = 0
 
     def reset(self) -> None:
         self.cards.clear()
@@ -354,6 +356,8 @@ class BucketState:
         self.unmatched_reasons.clear()
         self.stranger_keys_skipped.clear()
         self.co_seen_pairs.clear()
+        self.last_layout_mode = ""
+        self.static_rescan_attempts = 0
 
     def tier_counts(self) -> dict[str, int]:
         rainbow = 0
@@ -427,9 +431,16 @@ class NoteVisualScanSession:
         }
         self.detail_updates: list[dict] = []
 
-        # 慢轨后台异步 OCR 队列与单线程 Worker（主循环零阻塞；同时承担借用昵称与全三桶正面属性/上限/贴纸精读）
-        self._ocr_queue: queue.Queue = queue.Queue(maxsize=512)
+        # 慢轨后台异步 OCR 优先级队列与单线程 Worker：
+        # priority=0 轻量借用昵称（nick）绝对优先于 priority=1 正面属性/贴纸精读（stats），
+        # 杜绝重型 stats 排队把 nick 饿死截断；同时允许首帧模糊仍为 v_nick_* 的卡在后续清晰帧限次重试（最多 3 次）。
+        self._ocr_queue: queue.PriorityQueue = queue.PriorityQueue(maxsize=512)
+        self._ocr_seq: int = 0
+        self._pending_nick_ocr: int = 0
+        self._max_nick_ocr_attempts: int = 3
         self._ocr_submitted_fps: set[str] = set()
+        self._ocr_nick_attempts: dict[str, int] = {}
+        self._ocr_nick_inflight: set[str] = set()
         self._stat_ocr_submitted_keys: set[str] = set()
         self._ocr_stop_evt = threading.Event()
         self._ocr_thread: Optional[threading.Thread] = None
@@ -501,22 +512,29 @@ class NoteVisualScanSession:
     def _async_ocr_worker_loop(self) -> None:
         while True:
             try:
-                item = self._ocr_queue.get(timeout=0.15)
+                queued = self._ocr_queue.get(timeout=0.15)
             except queue.Empty:
                 if self._ocr_stop_evt.is_set():
                     break
                 continue
+            item = queued[2] if isinstance(queued, tuple) and len(queued) == 3 and isinstance(queued[0], int) else queued
+            nick_retry_key: Optional[str] = None
+            is_nick_job = False
             try:
                 if item is None:
                     break
                 kind = item[0]
                 if kind == "nick":
-                    _, bucket, old_key, fp, nick_crop = item
+                    is_nick_job = True
+                    _, bucket, old_key, fp, nick_crop = item[:5]
+                    nick_retry_key = str(item[5]) if len(item) >= 6 else f"{bucket}:{fp or old_key}"
                     nick_res = self.ocr_engine.recognize_nickname(nick_crop, known_names=self.known_friends)
                     if nick_res.get("ok") and not nick_res.get("is_fingerprint_fallback"):
                         real_name = str(nick_res.get("name") or "").strip()
                         if real_name and not is_nickname_fingerprint(real_name):
                             self._apply_async_ocr_result(bucket, old_key, fp, real_name, str(nick_res.get("raw_text") or ""))
+                            with self._lock:
+                                self._ocr_nick_attempts[nick_retry_key] = self._max_nick_ocr_attempts
                 elif kind == "stats":
                     _, bucket, old_key, fp, aid, score, stat_crops = item[:7]
                     card_rank = int(item[7]) if len(item) >= 8 else 7
@@ -542,6 +560,11 @@ class NoteVisualScanSession:
             except Exception:
                 pass
             finally:
+                if is_nick_job:
+                    with self._lock:
+                        if nick_retry_key:
+                            self._ocr_nick_inflight.discard(nick_retry_key)
+                        self._pending_nick_ocr = max(0, self._pending_nick_ocr - 1)
                 self._ocr_queue.task_done()
 
     def _enqueue_async_ocr(self, bucket: str, card_key: str, card: dict) -> None:
@@ -552,27 +575,51 @@ class NoteVisualScanSession:
         aid = int(card.get("actor_id") or 0)
         sc = int(card.get("score") or 0)
 
-        # 1. 借用桶好友/协会昵称异步识别
+        # 1. 借用桶好友/协会昵称异步识别（最高优先级 priority=0；允许首帧模糊失败后在后续清晰帧限次重试最多 3 次）
         nick_crop = card.get("_nick_crop")
         if bucket in ("friend", "guild") and nick_crop is not None and (not fr or is_nickname_fingerprint(fr)):
+            ocr_permanently_disabled = getattr(self.ocr_engine, "_winrt_disabled_reason", "") == "ocr_language_unavailable"
+            retry_key = f"{bucket}:{fp or card_key}"
             dedup_tok = f"{bucket}:{card_key}:{fp}"
             should_put_nick = False
+            nick_seq = 0
             with self._lock:
-                if dedup_tok not in self._ocr_submitted_fps:
+                bstate = self.buckets.get(bucket)
+                existing_card = (bstate.cards.get(card_key) or bstate.pending_cards.get(card_key)) if bstate else None
+                cur_fr = str((existing_card or {}).get("friend") or "").strip()
+                already_resolved = bool(cur_fr and not is_nickname_fingerprint(cur_fr))
+                attempts = int(self._ocr_nick_attempts.get(retry_key, 0))
+                if (
+                    (not already_resolved)
+                    and (not ocr_permanently_disabled)
+                    and (retry_key not in self._ocr_nick_inflight)
+                    and attempts < self._max_nick_ocr_attempts
+                ):
                     self._ocr_submitted_fps.add(dedup_tok)
+                    self._ocr_nick_inflight.add(retry_key)
+                    self._ocr_nick_attempts[retry_key] = attempts + 1
+                    self._ocr_seq += 1
+                    nick_seq = self._ocr_seq
+                    self._pending_nick_ocr += 1
                     should_put_nick = True
             if should_put_nick:
                 try:
-                    self._ocr_queue.put_nowait(("nick", bucket, card_key, fp, nick_crop))
+                    self._ocr_queue.put_nowait((0, nick_seq, ("nick", bucket, card_key, fp, nick_crop, retry_key)))
                 except queue.Full:
-                    pass
+                    with self._lock:
+                        self._ocr_nick_inflight.discard(retry_key)
+                        self._pending_nick_ocr = max(0, self._pending_nick_ocr - 1)
+                        cur_att = int(self._ocr_nick_attempts.get(retry_key, 0))
+                        if cur_att > 0:
+                            self._ocr_nick_attempts[retry_key] = cur_att - 1
 
-        # 2. 全三桶（own / friend / guild）正面两行白框属性+上限与位置贴纸异步精读（每张独立卡片全会话只跑 1 次）
+        # 2. 全三桶（own / friend / guild）正面两行白框属性+上限与位置贴纸异步精读（priority=1，每张独立卡片全会话只跑 1 次）
         stat_crops = card.get("_stat_crops")
         if stat_crops is not None and not card.get("is_stranger_assist"):
             id_tok = fp or fr if bucket in ("friend", "guild") else ""
             stat_tok = f"{bucket}:{id_tok}:{aid}:{sc}"
             should_put_stats = False
+            stat_seq = 0
             with self._lock:
                 bstate = self.buckets.get(bucket)
                 existing = (bstate.cards.get(card_key) or bstate.pending_cards.get(card_key)) if bstate else None
@@ -583,11 +630,13 @@ class NoteVisualScanSession:
                 )
                 if (not already_done) and (stat_tok not in self._stat_ocr_submitted_keys):
                     self._stat_ocr_submitted_keys.add(stat_tok)
+                    self._ocr_seq += 1
+                    stat_seq = self._ocr_seq
                     should_put_stats = True
             if should_put_stats:
                 try:
                     self._ocr_queue.put_nowait(
-                        ("stats", bucket, card_key, fp, aid, sc, stat_crops, int(card.get("rank") or 7))
+                        (1, stat_seq, ("stats", bucket, card_key, fp, aid, sc, stat_crops, int(card.get("rank") or 7)))
                     )
                 except queue.Full:
                     pass
@@ -697,25 +746,39 @@ class NoteVisualScanSession:
                     bstate.pending_cards[new_key]["friend_raw_ocr"] = raw_text
 
     def flush_async_ocr(self, timeout: float = 5.0) -> None:
-        """等待后台 OCR 队列处理完成（提交入库前调用，保证落盘 v_nick_left=0）。"""
+        """等待后台 OCR 队列处理完成（优先确保高优先级 nick 全部清空，再留合理时间排空 stats）。"""
         if not self.async_ocr or self._ocr_thread is None or not self._ocr_thread.is_alive():
             return
-        deadline = time.monotonic() + max(0.2, float(timeout))
-        while time.monotonic() < deadline:
+        base_wait = max(0.2, float(timeout))
+        deadline = time.monotonic() + base_wait
+        nick_grace_deadline = deadline + min(6.0, base_wait * 0.5)
+        while True:
+            now = time.monotonic()
             if self._ocr_queue.unfinished_tasks <= 0:
                 break
+            with self._lock:
+                pending_nicks = int(self._pending_nick_ocr)
+            if now >= deadline:
+                if pending_nicks <= 0 or now >= nick_grace_deadline:
+                    break
             time.sleep(0.02)
 
     def close(self) -> None:
-        """优雅关闭后台 OCR 线程并清理资源。"""
-        if self._ocr_thread is not None:
+        """优雅关闭后台 OCR 线程并清理资源（幂等，重复调用绝不向 PriorityQueue 重复压入同序哨兵）。"""
+        thread_ref = self._ocr_thread
+        if thread_ref is not None:
+            already_stopping = self._ocr_stop_evt.is_set()
             self._ocr_stop_evt.set()
-            try:
-                self._ocr_queue.put_nowait(None)
-            except queue.Full:
-                pass
-            if self._ocr_thread.is_alive() and self._ocr_thread is not threading.current_thread():
-                self._ocr_thread.join(timeout=1.5)
+            if not already_stopping:
+                with self._lock:
+                    self._ocr_seq += 1
+                    stop_seq = -self._ocr_seq
+                try:
+                    self._ocr_queue.put_nowait((-1, stop_seq, None))
+                except queue.Full:
+                    pass
+            if thread_ref.is_alive() and thread_ref is not threading.current_thread():
+                thread_ref.join(timeout=1.5)
             self._ocr_thread = None
 
     def set_main_actor(self, actor_id: Optional[int]) -> None:
@@ -1044,17 +1107,20 @@ class NoteVisualScanSession:
                             best_rank_score = cand_score
                             best_key = ek
                 elif (not fr_is_fp) and efr_is_fp:
-                    # 新帧读出真名、旧帧是指纹 -> 若指纹接近或仅有这 1 个同 (aid, sc) 候选则升格合并
-                    dist = nickname_fingerprint_distance(fp, efp) if (fp and efp) else 0
-                    if dist <= 20 or len(same_as_cands) == 1:
+                    # 新帧读出真名、旧帧是指纹：若双方均有指纹，严格要求指纹距离 <=20（禁止同分不同人强并）；
+                    # 仅在至少一方缺失指纹时，才允许唯一同 (aid, sc) 候选升格合并
+                    has_both_fp = bool(fp and efp)
+                    dist = nickname_fingerprint_distance(fp, efp) if has_both_fp else 0
+                    if (has_both_fp and dist <= 20) or ((not has_both_fp) and len(same_as_cands) == 1):
                         cand_score = (1, dist)
                         if cand_score < best_rank_score:
                             best_rank_score = cand_score
                             best_key = ek
                 elif fr_is_fp and (not efr_is_fp):
-                    # 旧帧已有真名、新帧退化成指纹 -> 归并到旧真名
-                    dist = nickname_fingerprint_distance(fp, efp) if (fp and efp) else 0
-                    if dist <= 20 or len(same_as_cands) == 1:
+                    # 旧帧已有真名、新帧退化成指纹：同样严格校验双方指纹距离 <=20，防同分不同好友张冠李戴
+                    has_both_fp = bool(fp and efp)
+                    dist = nickname_fingerprint_distance(fp, efp) if has_both_fp else 0
+                    if (has_both_fp and dist <= 20) or ((not has_both_fp) and len(same_as_cands) == 1):
                         cand_score = (1, dist)
                         if cand_score < best_rank_score:
                             best_rank_score = cand_score
@@ -1068,13 +1134,18 @@ class NoteVisualScanSession:
                             best_rank_score = cand_score
                             best_key = ek
 
-            # 若同 (aid, sc) 在全桶仅存在唯一未占用 v_nick_* 候选，且本帧也只有 1 张该 (aid, sc) 卡，直接归并防极端亚像素偏移分裂
+            # 若同 (aid, sc) 在全桶仅存在唯一未占用 v_nick_* 候选，且本帧也只有 1 张该 (aid, sc) 卡，
+            # 仅在指纹相近（<=22 bit）或任一方缺失指纹时归并，严禁把明显不同昵称条的两人强并！
             if best_key is None and fr_is_fp and len(same_as_cands) == 1:
                 same_in_cur = sum(
                     1 for x in cards if int(x.get("actor_id") or 0) == aid and int(x.get("score") or 0) == sc
                 )
-                if same_in_cur == 1 and is_nickname_fingerprint(str(same_as_cands[0][1].get("friend") or "")):
-                    best_key = same_as_cands[0][0]
+                cand_k, cand_c = same_as_cands[0]
+                cand_fr = str(cand_c.get("friend") or "")
+                cand_fp = str(cand_c.get("nickname_fingerprint") or (cand_fr if is_nickname_fingerprint(cand_fr) else "")).strip()
+                fp_ok = (not fp or not cand_fp) or (nickname_fingerprint_distance(fp, cand_fp) <= 22)
+                if same_in_cur == 1 and is_nickname_fingerprint(cand_fr) and fp_ok:
+                    best_key = cand_k
 
             # 2b. 同角色 ±1 分 OCR 微抖兜底：严格仅对「双方均为真实文字昵称且完全同名」放行，
             # 严禁对尚未跑完 OCR 的 v_nick_* 跨分合并（避免程煜 673 野上吞掉 Motto 672 野上）
@@ -1151,11 +1222,35 @@ class NoteVisualScanSession:
 
         return out_cards
 
+    def _needs_static_rescan_verification(self) -> bool:
+        """
+        判断当前静止帧是否需要穿透静态跳过做一次原地重扫复核：
+        - 杜绝慢滑停顿 0.15s 时复读上一滚屏模糊帧的脏 last_frame_had_bottom / real_4line 边界标志永久锁死；
+        - 限每轮静止最多原地重扫 boundary_confirm_frames 次，避免无意义的重复扫描。
+        """
+        with self._lock:
+            bstate_cur = self.buckets.get(self.active_tab or "") if self.active_tab else None
+            if bstate_cur is None or bstate_cur.locked_green:
+                return False
+            need_bottom = bool(bstate_cur.last_frame_had_bottom and not bstate_cur.at_list_bottom)
+            need_real_boundary = bool(
+                bstate_cur.last_layout_mode == "real_4line"
+                and bstate_cur.last_frame_had_boundary
+                and not bstate_cur.gold_boundary_seen
+            )
+            if not (need_bottom or need_real_boundary):
+                return False
+            if bstate_cur.static_rescan_attempts >= max(1, int(self.boundary_confirm_frames)):
+                return False
+            bstate_cur.static_rescan_attempts += 1
+            return True
+
     def _confirm_settled_frame(self, bstate: BucketState) -> bool:
         """
         当前帧与上一有效扫描帧高度相似（玩家已停手静止），证明上一帧不是滚屏运动模糊残影：
         1. 将上一帧暂存的待确认卡晋升为正式卡；
-        2. 推进金卡边界 / 混排的连续确认计数，避免停在边界时因 skip 帧而卡死不自动停。
+        2. 严禁盲目复读上一帧脏 last_frame_had_bottom 推高 bottom_streak 锁死自动停（触底必须由清晰帧独立重扫验证）；
+           实机 real_4line 的金卡边界同样由清晰帧原地重扫验证，仅经典模式/混排沿用静止确认。
         """
         changed = False
         if bstate.pending_cards:
@@ -1168,7 +1263,11 @@ class NoteVisualScanSession:
             if promoted_keys:
                 self._update_clusters(bstate, promoted_keys | set(bstate.last_frame_keys))
 
-        if bstate.last_frame_had_boundary and not bstate.gold_boundary_seen:
+        if (
+            bstate.last_layout_mode != "real_4line"
+            and bstate.last_frame_had_boundary
+            and not bstate.gold_boundary_seen
+        ):
             bstate.boundary_streak += 1
             if bstate.boundary_streak >= self.boundary_confirm_frames:
                 bstate.reached_cutoff = True
@@ -1184,12 +1283,6 @@ class NoteVisualScanSession:
                     for c in bstate.last_frame_cards:
                         if int(c.get("rank") or 0) == 5 and self._merge_card_into_bucket(bstate, c):
                             changed = True
-                changed = True
-
-        if bstate.last_frame_had_bottom and not bstate.at_list_bottom:
-            bstate.bottom_streak += 1
-            if bstate.bottom_streak >= self.boundary_confirm_frames:
-                bstate.at_list_bottom = True
                 changed = True
 
         if bstate.last_frame_had_mixed and not bstate.mixed_order_detected:
@@ -1208,8 +1301,11 @@ class NoteVisualScanSession:
             bstate_cur = self.buckets.get(self.active_tab or "") if self.active_tab else None
             if bstate_cur is not None and (
                 bstate_cur.pending_cards
-                or (bstate_cur.last_frame_had_boundary and not bstate_cur.gold_boundary_seen)
-                or (bstate_cur.last_frame_had_bottom and not bstate_cur.at_list_bottom)
+                or (
+                    bstate_cur.last_layout_mode != "real_4line"
+                    and bstate_cur.last_frame_had_boundary
+                    and not bstate_cur.gold_boundary_seen
+                )
                 or (bstate_cur.last_frame_had_mixed and not bstate_cur.mixed_order_detected)
             ):
                 settled_changed = self._confirm_settled_frame(bstate_cur)
@@ -1244,14 +1340,21 @@ class NoteVisualScanSession:
     ) -> dict:
         if img is None:
             return {"processed": False, "changed": False, "valid": False}
+        is_static_rescan = False
         raw_sig = _compute_raw_thumb_sig(img)
         if not force and not at_list_bottom and _raw_thumbs_similar(self._last_raw_sig, raw_sig):
-            return self._handle_static_frame_skip()
+            if self._needs_static_rescan_verification():
+                is_static_rescan = True
+            else:
+                return self._handle_static_frame_skip()
         norm = _resolve_hook("normalize_game_frame", normalize_game_frame)(img)
         sig = _compute_frame_sig(norm)
-        if not force and not at_list_bottom and _frames_similar(self.last_sig, sig):
+        if not is_static_rescan and not force and not at_list_bottom and _frames_similar(self.last_sig, sig):
             self._last_raw_sig = raw_sig
-            return self._handle_static_frame_skip()
+            if self._needs_static_rescan_verification():
+                is_static_rescan = True
+            else:
+                return self._handle_static_frame_skip()
         self._last_raw_sig = raw_sig
         self.last_sig = sig
         self.frames_processed += 1
@@ -1355,9 +1458,14 @@ class NoteVisualScanSession:
                 bstate.reset()
                 prefix = f"{bucket}:"
                 self._ocr_submitted_fps = {t for t in self._ocr_submitted_fps if not t.startswith(prefix)}
+                self._ocr_nick_attempts = {k: v for k, v in self._ocr_nick_attempts.items() if not k.startswith(prefix)}
+                self._ocr_nick_inflight = {t for t in self._ocr_nick_inflight if not t.startswith(prefix)}
                 self._stat_ocr_submitted_keys = {t for t in self._stat_ocr_submitted_keys if not t.startswith(prefix)}
                 changed = True
 
+            bstate.last_layout_mode = str(res.get("layout_mode") or "")
+            if not is_static_rescan:
+                bstate.static_rescan_attempts = 0
             bstate.unmatched_slots_total += int(res.get("unmatched_slots") or 0)
             frame_unmatched_reasons = res.get("unmatched_reasons")
             if isinstance(frame_unmatched_reasons, dict):
@@ -1608,7 +1716,7 @@ class NoteVisualScanSession:
             clipped_cnt = int(res.get("clipped_slots") or 0)
             unmatched_cnt = int(res.get("unmatched_slots") or 0)
             # 仅借用桶在首帧一屏不满、未滚动且上下无残卡/无漏槽时允许记录 single_screen_complete；
-            # own 桶严格要求滑到金卡边界或明确触底，严禁仅因单帧缺卡或半行裁剪绕过核销门禁！
+            # 实机 real_4line 下还必须经 frame_at_bottom 实像素验证右侧空槽与底部空板，杜绝首帧少检 1 卡就一帧锁绿！
             if (
                 bucket in ("friend", "guild")
                 and bstate.frames_seen == 1
@@ -1617,6 +1725,7 @@ class NoteVisualScanSession:
                 and clipped_cnt == 0
                 and unmatched_cnt == 0
                 and vt == "formation_train_note_select_view"
+                and (not is_real_layout or bool(res.get("frame_at_bottom")))
             ):
                 bstate.single_screen_complete = True
 
@@ -1845,8 +1954,8 @@ class NoteVisualScanSession:
         """
         import note_advisor
 
-        # 排空后台慢轨异步 OCR，确保写入前好友/协会真名与全三桶正面属性/上限完整回填落盘
-        self.flush_async_ocr(timeout=10.0)
+        # 排空后台慢轨异步 OCR（高优先级 nick 先清空，并放宽总超时至 18s 兼容慢速 Windows 环境）
+        self.flush_async_ocr(timeout=18.0)
 
         target_buckets = list(buckets) if buckets is not None else ["own", "friend", "guild"]
         use_date = sweep_date or self.sweep_date

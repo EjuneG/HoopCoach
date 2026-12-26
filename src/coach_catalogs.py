@@ -460,7 +460,7 @@ _ACTIVE_FOCUS_SOURCE_SIG: Optional[tuple[str, Optional[tuple[int, int]], int]] =
 
 _EQUIP_PREF_STAT_CACHE: Optional[dict[int, int]] = None
 _EQUIP_PREF_STAT_BY_NAME_CACHE: Optional[dict[str, int]] = None
-# 已实机验真擅长属性但尚未正式入表 equipment_guide_db.json 的新器材兜底（仅做属性/事件识别，不编造完整器材库条目）
+# 已实机验真擅长属性的新器材静态兜底（36004 瓶中青芽已正式入表 equipment_guide_db.json，保留供缺表测试环境兜底）
 _VERIFIED_EXTRA_EQUIP_PREF_BY_ID: dict[int, int] = {
     36004: 102,  # 瓶中青芽（实机截图+12-26 日志 36004010 实锤：SSR 弹跳）
 }
@@ -2850,7 +2850,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "desc": "🍹两个推荐属性各+30（共+60，130金，对应1033严格双射，吃商店PPA[2]）",
     },
     31015: {
-        "name": "随机属性饮",
+        "name": "偶然饮料",
         "cat": "stat",
         "orig_price": 30,
         "mode": "rand_1",
@@ -2859,11 +2859,11 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "uses_store_ppa": True,
         "ppa_bucket": 2,
         "tier": "T2",
-        "inferred_from_bijection": True,
-        "desc": "✨随机1属性+10（30金，日志实见17次价格/库存吻合，对应1041双射，吃商店PPA[2]）",
+        "verified_from_log": True,
+        "desc": "✨随机1属性+10（30金，实机截图确认原名「偶然饮料」，吃商店PPA[2]）",
     },
     31016: {
-        "name": "随机属性饮+",
+        "name": "偶然饮料+",
         "cat": "stat",
         "orig_price": 50,
         "mode": "rand_1",
@@ -2873,10 +2873,10 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "ppa_bucket": 2,
         "tier": "T2",
         "inferred_from_bijection": True,
-        "desc": "✨随机1属性+20（50金，对应1042严格双射，吃商店PPA[2]）",
+        "desc": "✨随机1属性+20（50金，对应31015升档，吃商店PPA[2]）",
     },
     31017: {
-        "name": "随机属性饮++",
+        "name": "偶然饮料++",
         "cat": "stat",
         "orig_price": 60,
         "mode": "rand_1",

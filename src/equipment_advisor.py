@@ -242,6 +242,15 @@ def apply_equip_overrides(
     if not isinstance(equips_meta, dict):
         equips_meta = {}
 
+    # 若缓存中残留旧版占位名（如「器材36004」/空串），实时用正式器材库名称纠正
+    for bucket in (owned_cards, borrowed_cards):
+        for cfg_str, entry in bucket.items():
+            cur_name = str(entry.get("name") or "").strip()
+            if not cur_name or cur_name == f"器材{cfg_str}":
+                meta = equips_meta.get(cfg_str) or (equips_meta.get(int(cfg_str)) if str(cfg_str).isdigit() else None)
+                if isinstance(meta, dict) and meta.get("name"):
+                    entry["name"] = str(meta["name"])
+
     for cfg_str in excluded_ids:
         owned_cards.pop(cfg_str, None)
         if cfg_str in borrowed_cards:
@@ -276,6 +285,15 @@ def apply_equip_overrides(
 
     base["owned_cards"] = owned_cards
     base["borrowed_cards"] = borrowed_cards
+    unknown_cfg_ids = sorted(
+        {
+            int(cfg_str)
+            for bucket in (owned_cards, borrowed_cards)
+            for cfg_str in bucket.keys()
+            if str(cfg_str).isdigit() and str(cfg_str) not in equips_meta and int(cfg_str) not in equips_meta
+        }
+    )
+    base["unknown_cfg_ids"] = unknown_cfg_ids
     base["manual_overrides"] = {
         "owned_cfg_ids": sorted(owned_ov.keys(), key=int),
         "excluded_cfg_ids": excluded_ids,
@@ -2369,6 +2387,9 @@ def main():
                 f"  • {info['name']} (ID:{cfg}) — Lv.{info['level']} ({info['break_level']}破/{info['awake_level']}觉) "
                 f"| 主练:{eq.get('preferred_training')} | 官方标签:{eq.get('official_tag')} | 三维:{eq.get('stat_tier')}({eq.get('lv50_composite')}) | 实战:{eq.get('community_tier')}"
             )
+        unknown_ids = equip_pool.get("unknown_cfg_ids") or []
+        if unknown_ids:
+            print(f"\n⚠️ 检测到未收录进 equipment_guide_db.json 的新器材 cfg_id：{unknown_ids}（请补录 scripts/build_equipment_guide_db.py 并重建）")
         if not args.char:
             print("\n💡 用法提示：输入 `hud equip 望月` 或 `python3 src/equipment_advisor.py -c 龙宫寺 --mode pvp_22` 查看专属 5 卡配装与 PVP 集中方案！")
             return

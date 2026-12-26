@@ -616,6 +616,203 @@ class TestNoteFrontStickersAndBorders(unittest.TestCase):
             finally:
                 sess_sp.close()
 
+    def test_pill_stars_small_list_scales_and_bright_card_edge_resistance(self):
+        """
+        回归 Issue #38：
+        1. 按实机卡片比例在 bw=118..214、dy=-2..+2 全档位压测雪原 3★ 与东部 3★，必须 100% 稳判 3★；
+        2. 1★/2★ 白底贴纸右缘紧贴彩金/黄橙卡片外框杂黄时，绝不被拉爆星级。
+        """
+        # 1) 构造 1080p 基准大尺寸实机比例贴纸（含上下 14% 卡片深色/白雪背景带 + 圆角描边 + 3 颗橙红星）
+        def _make_realistic_3star(with_snow_blue: bool) -> Image.Image:
+            # 以高分辨率 220x64 画完再缩放到各个列表 bw 对应药丸尺寸，还原真实抗锯齿与金底占比衰减
+            im = Image.new("RGB", (220, 64), (228, 234, 244))
+            dr = ImageDraw.Draw(im)
+            # 顶部/底部卡片外背景条带（约占上下各 14%）
+            dr.rectangle((0, 0, 219, 8), fill=(196, 206, 224))
+            dr.rectangle((0, 55, 219, 63), fill=(196, 206, 224))
+            # 药丸本体金箔底 + 细暗描边（右侧刻意留 8px 卡片背景模拟边缘贴靠）
+            dr.rounded_rectangle((4, 9, 210, 54), radius=20, fill=(246, 214, 98), outline=(72, 68, 60), width=2)
+            if with_snow_blue:
+                # 左侧蓝色『雪原』艺术字小屋块
+                dr.rectangle((14, 15, 92, 48), fill=(36, 126, 198))
+            else:
+                # 东部深褐汉字笔画
+                for bx in (24, 52, 74):
+                    dr.rectangle((bx, 18, bx + 12, 46), fill=(68, 46, 26))
+            # 右半边 3 颗实机橙红五角星 RGB(236, 123, 68)
+            for sx0 in (106, 138, 170):
+                dr.polygon(
+                    [(sx0 + 12, 16), (sx0 + 24, 30), (sx0 + 19, 46), (sx0 + 5, 46), (sx0, 30)],
+                    fill=(236, 123, 68),
+                )
+            return im
+
+        base_snow3 = _make_realistic_3star(with_snow_blue=True)
+        base_east3 = _make_realistic_3star(with_snow_blue=False)
+        for kind, src_im in (("snow3", base_snow3), ("east3", base_east3)):
+            for bw in (118, 135, 145, 174, 190, 214):
+                pw = max(24, int(round(bw * 0.515)))
+                ph = max(12, int(round(bw * 0.15)))
+                # 先放到稍大画布以便执行 dy=-2..+2 垂直裁剪偏移
+                pad_h = ph + 6
+                canvas = Image.new("RGB", (pw, pad_h), (210, 218, 230))
+                scaled = src_im.resize((pw, ph), Image.Resampling.BILINEAR)
+                canvas.paste(scaled, (0, 3))
+                for dy in (-2, -1, 0, 1, 2):
+                    crop = canvas.crop((0, 3 + dy, pw, 3 + dy + ph))
+                    stars, _sx0 = ncp._detect_front_pill_stars(crop)
+                    self.assertEqual(stars, 3, f"{kind} failed at bw={bw}, dy={dy}: got {stars}")
+
+        # 2) 1★ / 2★ 白底贴纸右缘紧贴彩金发光卡片背景（旧代码 st_x1 多裁踩入导致 1★->2★ / 2★->3★）
+        for exp_stars, star_boxes in (
+            (1, [(52, 5, 65, 19)]),
+            (2, [(46, 5, 58, 19), (61, 5, 73, 19)]),
+        ):
+            im = Image.new("RGB", (96, 24), (246, 248, 252))
+            dr = ImageDraw.Draw(im)
+            # 左侧文字笔画
+            dr.rectangle((10, 6, 36, 18), fill=(50, 56, 68))
+            # 真实星区
+            for sb in star_boxes:
+                dr.rectangle(sb, fill=(250, 190, 18))
+            # 药丸右描边 + 外侧卡片发光彩金背景（右缘 7px 杂黄/橙）
+            dr.rectangle((86, 2, 87, 22), fill=(62, 66, 74))
+            dr.rectangle((88, 0, 95, 23), fill=(252, 188, 36))
+            got_stars, _ = ncp._detect_front_pill_stars(im)
+            self.assertEqual(got_stars, exp_stars, f"white pill {exp_stars}* polluted by card edge -> {got_stars}")
+
+    def test_detail_popup_orange_3star_and_unverified_merge_no_downgrade(self):
+        """
+        回归 Issue #38：
+        1. 详情弹窗像素数星必须同时认出 3★ 橙红星 RGB(236, 123, 68) 并校准无星号 OCR 词条；
+        2. OCR 读不出图形星号的词条带 star_verified=False，三层合并绝不得降级覆盖 visual_front 高星。
+        """
+        # 1) parse_detail_entry_lines 标记未验真星级 & _merge_note_three_layer 不降级覆写
+        parsed_unverified = ncp.parse_detail_entry_lines(["雪原的历练", "小前适性", "经理的超能力 3★"], {})
+        sp_map = {x["name"]: x for x in parsed_unverified["special_entries"]}
+        self.assertIs(sp_map["雪原的历练"].get("star_verified"), False)
+        self.assertIs(sp_map["小前适性"].get("star_verified"), False)
+        self.assertNotIn("star_verified", sp_map["经理的超能力"])
+        self.assertEqual(sp_map["经理的超能力"]["star"], 3)
+
+        front_note = {
+            "actor_id": 1029, "actor_name": "羽濑川", "score": 475, "rank": 7,
+            "precision_layer": "visual_front",
+            "special_entries": [
+                {"entry_id": 0, "name": "雪原的历练", "star": 3, "type": 104},
+                {"entry_id": 203, "name": "小前适性", "star": 2, "type": 3},
+            ],
+        }
+        detail_inc = {
+            "actor_id": 1029, "actor_name": "羽濑川", "score": 475, "rank": 7,
+            "precision_layer": "visual_detail",
+            "special_entries": parsed_unverified["special_entries"],
+        }
+        merged = na._merge_note_three_layer("v_borrow_x", front_note, detail_inc, incoming_layer="visual_detail")
+        merged_sp = {x["name"]: x["star"] for x in merged["special_entries"]}
+        self.assertEqual(merged_sp["雪原的历练"], 3)
+        self.assertEqual(merged_sp["小前适性"], 2)
+        self.assertEqual(merged_sp["经理的超能力"], 3)
+
+        # 2) 实机居中详情弹窗像素数星直接识别 3★ 橙红星 RGB(236, 123, 68)
+        w, h = 1920, 1080
+        cx = w // 2
+        popup = Image.new("RGB", (w, h), (78, 84, 96))  # 外围暗化背景
+        dr = ImageDraw.Draw(popup)
+        dr.rectangle((cx - 282, 142, cx + 282, 922), fill=(244, 246, 250), outline=(40, 48, 62), width=4)
+        # 顶部评分 475 与角色名区（用 mock OCR 返回 羽濑川 + 词条无星文本）
+        score_canvas = Image.new("RGB", (108, 60), (244, 246, 250))
+        from _visual_test_helpers import draw_baked_digits
+        draw_baked_digits(score_canvas, "475", 10, 14, dw=18, dh=28, gap=4, color=(22, 34, 54))
+        popup.paste(score_canvas, (cx + 150, 230))
+        # 中部基础属性 2 条黑线 + 下部「其他效果」1 行白框（y=640..700）
+        for ly in (420, 480, 640, 700):
+            dr.rectangle((cx - 252, ly, cx + 252, ly + 2), fill=(42, 46, 56))
+        # 左侧雪原蓝小屋图标 + 右侧 3 颗 3★ 橙红星 RGB(236, 123, 68)
+        dr.rectangle((cx - 236, 650, cx - 186, 692), fill=(36, 126, 198))
+        for sx0 in (cx + 128, cx + 164, cx + 200):
+            dr.rectangle((sx0, 656, sx0 + 22, 684), fill=(236, 123, 68))
+
+        def _detail_ocr(im, _lang=None):
+            iw, ih = im.size
+            if ih < 90:
+                return {"ok": True, "text": "羽濑川", "lines": ["羽濑川"]}
+            return {"ok": True, "lines": ["雪原的历练"]}
+
+        det_res = ncp._scan_real_note_detail_popup(
+            popup,
+            avatar_matcher=self.matcher,
+            ocr_engine=local_ocr.LocalOcrEngine(backend=_detail_ocr),
+        )
+        self.assertIsNotNone(det_res)
+        snow_sp = next(
+            (x for x in det_res["detail_note"]["special_entries"] if x.get("name") == "雪原的历练"),
+            None,
+        )
+        self.assertIsNotNone(snow_sp)
+        self.assertEqual(snow_sp["star"], 3)
+        self.assertNotIn("star_verified", snow_sp)
+
+    def test_bottom_no_short_circuit_when_last_row_missing_card_and_widescreen_bag(self):
+        """
+        回归 Issue #38：
+        1. 最末行漏检 1 张卡（last_row_cnt < col_cap, unmatched_slots=0）但右侧空槽或下方非空时，严禁短路判触底；
+        2. 真正不满行触底（右侧空槽与下方全空）正常判触底；
+        3. 1920×1009 (1.903) 无黑边宽屏笔记背包 6 列全部完整扫出不切边列。
+        """
+        bw = int(round(ncp.REAL_BAG_BOX_W_1080))
+        hbox = 67
+        actors = [1030, 1011, 1010, 1007, 1018, 1020, 1016, 1009, 1001, 1012, 1033, 1046]
+
+        # 1) 满 2 行 12 张，把第 2 行第 6 张卡的 4 线横框擦掉（保留上方彩卡立绘像素），模拟滚屏丢线少检 1 卡
+        img_miss_col6 = Image.new("RGB", (1920, 1080), (236, 243, 250))
+        for idx, aid in enumerate(actors):
+            r, col = idx // 6, idx % 6
+            draw_real_4line_card(img_miss_col6, 435 + col * 232, bw, 305 + r * 285, hbox, {"actor_id": aid, "score": 650 - idx * 10, "rank": 7})
+        # 仅擦除第 2 行第 6 列 stat_box 4 条横线（不删头像与卡体），使 col_spans 仅检出 5 列且 unmatched_slots==0
+        bx0_c6 = 435 + 5 * 232
+        ImageDraw.Draw(img_miss_col6).rectangle((bx0_c6 - 4, 305 + 285 - 4, bx0_c6 + bw + 4, 305 + 285 + hbox + 4), fill=(236, 243, 250))
+        res_miss = ncp.scan_note_bag_frame(img_miss_col6, avatar_matcher=self.matcher)
+        self.assertTrue(res_miss["valid"])
+        self.assertEqual(len(res_miss["cards"]), 11)
+        self.assertEqual(res_miss["unmatched_slots"], 0)
+        self.assertFalse(res_miss["frame_at_bottom"], "漏检 1 卡绝不可短路误判触底")
+
+        # 2) 真触底不满行（第 2 行仅 4 张卡，右侧 2 列与下方纯空白底板）
+        img_true_short = Image.new("RGB", (1920, 1080), (236, 243, 250))
+        for idx, aid in enumerate(actors[:10]):
+            r, col = idx // 6, idx % 6
+            draw_real_4line_card(img_true_short, 435 + col * 232, bw, 305 + r * 285, hbox, {"actor_id": aid, "score": 650 - idx * 10, "rank": 7})
+        res_true_short = ncp.scan_note_bag_frame(img_true_short, avatar_matcher=self.matcher)
+        self.assertTrue(res_true_short["valid"])
+        self.assertEqual(len(res_true_short["cards"]), 10)
+        self.assertTrue(res_true_short["frame_at_bottom"])
+
+        # 3) Sebastian 实机宽屏分辨率 1920×1009 (extra ≈ 126px) 6 列笔记背包完整扫出
+        w_ws, h_ws = 1920, 1009
+        sx, sy, extra = ncp.note_ui_scale(w_ws, h_ws)
+        bw_ws = int(round(ncp.REAL_BAG_BOX_W_1080 * sx))
+        hbox_ws = int(round(67 * sy))
+        pitch_ws = int(round(232 * sx))
+        for anchor_name, x_start in (
+            ("left_anchored", int(round(405 * sx))),
+            ("centered", int(round(435 * sx + extra * 0.5))),
+        ):
+            with self.subTest(widescreen_bag=anchor_name):
+                img_ws = Image.new("RGB", (w_ws, h_ws), (236, 243, 250))
+                for col, aid in enumerate(actors[:6]):
+                    draw_real_4line_card(
+                        img_ws,
+                        x_start + col * pitch_ws,
+                        bw_ws,
+                        int(round(305 * sy)),
+                        hbox_ws,
+                        {"actor_id": aid, "score": 660 - col * 10, "rank": 7},
+                    )
+                res_ws = ncp.scan_note_bag_frame(img_ws, avatar_matcher=self.matcher)
+                self.assertTrue(res_ws["valid"])
+                self.assertEqual(len(res_ws["cards"]), 6, f"{anchor_name} cut off column at 1920x1009")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -771,6 +771,7 @@ class AsyncHttpScorerClient:
         self._last_sent_sig: Optional[tuple] = None
         self._queued_job: Optional[dict[str, Any]] = None
         self._pending_result: Optional[dict[str, Any]] = None
+        self._display_response: Optional[dict[str, Any]] = None
         self._backoff_until: float = 0.0
         self._consecutive_failures: int = 0
         self._status_info: dict[str, Any] = {
@@ -822,6 +823,7 @@ class AsyncHttpScorerClient:
             self._last_sent_sig = None
             self._queued_job = None
             self._pending_result = None
+            self._display_response = None
             if reset_status:
                 self._backoff_until = 0.0
                 self._consecutive_failures = 0
@@ -839,6 +841,7 @@ class AsyncHttpScorerClient:
             self._active_req_id = None
             self._queued_job = None
             self._pending_result = None
+            self._display_response = None
             th = self._worker_thread
         self._wake_event.set()
         if th is not None and th.is_alive() and th is not threading.current_thread():
@@ -882,6 +885,7 @@ class AsyncHttpScorerClient:
                 # 面板已变化但仍在退避期内：作废旧结果避免错配，等待退避结束再重试
                 self._active_req_id = None
                 self._pending_result = None
+                self._display_response = None
                 self._queued_job = None
                 return None
 
@@ -893,6 +897,7 @@ class AsyncHttpScorerClient:
             with self._lock:
                 self._active_req_id = None
                 self._pending_result = None
+                self._display_response = None
                 self._queued_job = None
             return None
 
@@ -902,6 +907,7 @@ class AsyncHttpScorerClient:
             self._active_req_id = req_id
             self._last_sent_sig = sig
             self._pending_result = None
+            self._display_response = None
             self._queued_job = {
                 "req_id": req_id,
                 "sig": sig,
@@ -930,7 +936,31 @@ class AsyncHttpScorerClient:
                 self._pending_result = None
                 return None
             self._pending_result = None
+            self._display_response = res
             return res
+
+    def current_display_response(
+        self,
+        state: dict,
+        cmds: list,
+        strategy: Optional[dict],
+    ) -> Optional[dict[str, Any]]:
+        """仅当已消费的有效响应仍归属于当前活动快照时才允许重绘复用。"""
+        cfg = get_http_scorer_config(strategy)
+        if not cfg:
+            return None
+        sig = compute_weekday_snapshot_sig(state, cmds, cfg)
+        with self._lock:
+            resp = self._display_response
+            if (
+                not self._closed
+                and resp is not None
+                and self._active_req_id is not None
+                and self._active_req_id == resp.get("request_id")
+                and self._last_sent_sig == sig
+            ):
+                return resp
+        return None
 
     def _worker_loop(self) -> None:
         while True:

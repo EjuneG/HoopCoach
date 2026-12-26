@@ -4653,6 +4653,37 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                 "round": st_obj.get("round"),
             }
 
+    def render_weekday_turn_with_http_cache(
+        st_obj: dict,
+        cmds_6: list,
+        scored_official: list,
+        shop_tip_s: str,
+        *,
+        weekday_outing_wk=None,
+    ) -> None:
+        is_wd_out = bool(weekday_outing_wk)
+        if (
+            not is_wd_out
+            and int(st_obj.get("round_type", 1) or 1) == 1
+            and http_scorer_client.is_http_scorer_strategy(strategy, "weekday")
+        ):
+            cached_resp = http_scorer.current_display_response(st_obj, cmds_6, strategy)
+            if cached_resp is not None:
+                decorated = http_scorer_client.apply_external_scores(scored_official, cached_resp)
+                if decorated and decorated[0].get("external_score") is not None:
+                    if hud:
+                        hud.render_turn(st_obj, decorated, shop_tip_s)
+                    return
+        if hud:
+            hud.render_turn(st_obj, scored_official, shop_tip_s, weekday_outing_wk=weekday_outing_wk)
+        submit_weekday_http_if_enabled(
+            st_obj,
+            cmds_6,
+            scored_official,
+            shop_tip_s,
+            is_wd_out=is_wd_out,
+        )
+
     def recompute_current_scene_for_config(new_cfg: dict):
         nonlocal hud_cfg, hud_cfg_mtime, strategy, strategy_name
         hud_cfg = new_cfg
@@ -4725,9 +4756,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                 shop_tip_c = format_weekday_shop_tip(
                     state, best_ev=scored_c[0]["score"], strategy=strategy, scored_cmds=scored_c
                 )
-                if hud:
-                    hud.render_turn(state, scored_c, shop_tip_c)
-                submit_weekday_http_if_enabled(state, last_train_cmds, scored_c, shop_tip_c, is_wd_out=False)
+                render_weekday_turn_with_http_cache(state, last_train_cmds, scored_c, shop_tip_c)
                 return
         except Exception as rec_err:
             print(f"⚠️ [热切换重算异常] {rec_err}")
@@ -4801,8 +4830,9 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                         hud._last_turn_scored = scored
                     hud.render_weekend_advice(state, wk_init_wd)
                 else:
-                    hud.render_turn(state, scored, shop_tip, weekday_outing_wk=wk_init_wd)
-                    submit_weekday_http_if_enabled(state, last_init_cmds, scored, shop_tip, is_wd_out=bool(wk_init_wd))
+                    render_weekday_turn_with_http_cache(
+                        state, last_init_cmds, scored, shop_tip, weekday_outing_wk=wk_init_wd
+                    )
         elif hud and hasattr(hud, "refresh_scene_overlay"):
             hud.refresh_scene_overlay(state)
     except Exception as init_err:
@@ -4929,19 +4959,20 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                         and not has_weekday_outing(state)
                         and not is_in_weekday_special_gasha(state)
                     ):
-                        ext_scored = http_scorer_client.apply_external_scores(
-                            last_official_weekday_ctx["scored"], ext_resp
-                        )
-                        if hud and ext_scored and ext_scored[0].get("external_score") is not None:
-                            if cur_mode_ext == "store":
-                                if hasattr(hud, "_last_turn_scored"):
-                                    hud._last_turn_scored = ext_scored
-                            else:
-                                hud.render_turn(
-                                    last_official_weekday_ctx["state"],
-                                    ext_scored,
-                                    last_official_weekday_ctx["shop_tip"],
-                                )
+                        if http_scorer.current_display_response(state, last_train_cmds, strategy) is not None:
+                            ext_scored = http_scorer_client.apply_external_scores(
+                                last_official_weekday_ctx["scored"], ext_resp
+                            )
+                            if hud and ext_scored and ext_scored[0].get("external_score") is not None:
+                                if cur_mode_ext == "store":
+                                    if hasattr(hud, "_last_turn_scored"):
+                                        hud._last_turn_scored = ext_scored
+                                else:
+                                    hud.render_turn(
+                                        state,
+                                        ext_scored,
+                                        last_official_weekday_ctx["shop_tip"],
+                                    )
                     else:
                         invalidate_http_scorer()
             now_mono = time.monotonic()
@@ -5418,12 +5449,11 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                                 print(f"  {shop_tip}")
                             print("=" * 84)
 
-                            if hud:
-                                hud.render_turn(state, scored, shop_tip, weekday_outing_wk=wk_wd_turn)
-                                ui_mode_dirty = False
-                            submit_weekday_http_if_enabled(
-                                state, cmds, scored, shop_tip, is_wd_out=bool(wk_wd_turn)
+                            render_weekday_turn_with_http_cache(
+                                state, cmds, scored, shop_tip, weekday_outing_wk=wk_wd_turn
                             )
+                            if hud:
+                                ui_mode_dirty = False
 
             if hud and hasattr(hud, "refresh_scene_overlay"):
                 final_batch_mode = compute_active_hud_view_mode(state)

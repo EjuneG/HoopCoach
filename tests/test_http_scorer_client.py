@@ -913,6 +913,89 @@ class TestExternalHudBadgesAndRedaction(unittest.TestCase):
                 self.assertNotIn(secret_tok, md)
                 self.assertIn("本机HTTP评分", md)
 
+    def test_display_response_lifecycle_and_win_redraw_preserves_external_score(self) -> None:
+        """同快照重绘必须保留已消费的外部评分，仅在快照签名变动/切局/关闭后失效。"""
+        from types import SimpleNamespace
+        import win_launcher as launcher
+
+        def reply(payload, headers):
+            return 200, _appendix_b_response(payload["request_id"])
+
+        server = _MockScorerServer(reply)
+        self.addCleanup(server.close)
+
+        app = object.__new__(launcher.LQSNCoachDesktopApp)
+        state = _make_blizzard_weekday_state(gold=120)
+        cmds = _make_blizzard_weekday_cmds()
+        official = _make_official_scored_list(cmds)
+        app.mirror = SimpleNamespace(state=state, last_train_cmds=cmds)
+        app.strategy_name = "custom:redraw_test"
+        app.strategy = dict(launcher.lc.load_strategy("store_flow"))
+        app.strategy.update(
+            _is_http_scorer=True,
+            _http_scorer={
+                "endpoint": server.endpoint,
+                "timeout_ms": 500,
+                "enabled_nodes": ["weekday"],
+                "auth_token": "",
+            },
+        )
+        client = app._http_scorer = hsc.AsyncHttpScorerClient()
+        self.addCleanup(client.close)
+        app.hud_cfg = {}
+        app.hud = mock.Mock()
+        app.var_live_preview = mock.Mock()
+        app._last_rendered_sig = ""
+        app._refresh_strategy_warning = mock.Mock()
+        app._sync_gacha_chain_auto_capture = mock.Mock()
+        app._record_runtime_error = lambda msg, exc: self.fail(f"{msg}: {exc}")
+
+        def first():
+            return app.hud.render_turn.call_args.args[1][0]
+
+        with mock.patch.object(launcher.lc, "compute_active_hud_view_mode", return_value="ycjm02"), \
+             mock.patch.object(launcher.lc, "score_training_turn", return_value=official), \
+             mock.patch.object(launcher.lc, "format_weekday_shop_tip", return_value=""):
+            # 1. 首次渲染先展示官方首选 0 号休息并异步发包
+            app._render_current_state(force=True)
+            self.assertEqual(first()["idx"], 0)
+            status = _wait_for_status(client, ("connected",))
+            self.assertEqual(status["state"], "connected", status)
+
+            # 2. 消费回包后切到外部首选 4 号体能，同时保留缓存用于重绘复用
+            app._consume_http_scorer_tick()
+            self.assertEqual(first()["idx"], 4)
+            self.assertEqual(first()["external_score"], 85.045)
+            self.assertIsNotNone(client.current_display_response(state, cmds, app.strategy))
+
+            # 3. 同一局面强制重绘不得回退官方 EV，且官方原分完好保留
+            app._render_current_state(force=True)
+            self.assertEqual(first()["idx"], 4)
+            self.assertEqual(first()["score"], 76.0)
+            self.assertEqual(first()["external_score"], 85.045)
+
+            # 4. 仅余额变化（不改变 weekday 快照签名）仍复用模型分且不重复请求
+            state["gold"] += 1
+            app._render_current_state(force=True)
+            self.assertEqual(first()["idx"], 4)
+            self.assertEqual(len(server.received_payloads), 1)
+
+            # 5. 精力变化触发新快照，旧显示缓存立即可失效并先展示官方过渡
+            state["ps"] -= 1
+            app._render_current_state(force=True)
+            self.assertNotIn("external_score", first())
+            self.assertIsNone(client.current_display_response(state, cmds, app.strategy))
+
+            # 6. 切局作废必须彻底清空 _display_response 与待消费结果
+            app._invalidate_http_scorer(new_run=True)
+            self.assertIsNone(client.poll_result())
+            self.assertIsNone(client._display_response)
+
+        # 7. close 后 _display_response 同步清空且不再命中
+        client.close()
+        self.assertIsNone(client._display_response)
+        self.assertIsNone(client.current_display_response(state, cmds, app.strategy))
+
 
 if __name__ == "__main__":
     unittest.main()

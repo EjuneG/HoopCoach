@@ -1958,6 +1958,15 @@ def update_state_from_token(state: dict, tok: str):
                                 state["store_spent_gold"] = int(state.get("store_spent_gold", 0) or 0) + extra_inv_spent
                     else:
                         state["_store_gold_credit"] = 0
+                        # 跨期刷店兜底：若本次换货包未显式携带 item_restock_tbl，且确属大换血刷店
+                        # （排除同店内仅新上架买5/15/30/60 补给箱 31222/31223/31224/31226 的情况），清空旧期补货计数防残留
+                        if "item_restock_tbl" not in store_scope:
+                            _gift_ids = {31222, 31223, 31224, 31226}
+                            _removed_cnt = len(prev_ids - new_ids)
+                            _added_non_gift_cnt = len((new_ids - prev_ids) - _gift_ids)
+                            if _removed_cnt >= 2 and _added_non_gift_cnt >= 2:
+                                state["item_restock_tbl"] = {}
+                                state["store_cur_buy_cnt"] = 0
                 state["store_items"] = store_items
                 state["store_added_items"] = []
 

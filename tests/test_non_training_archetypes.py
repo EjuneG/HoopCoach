@@ -1401,6 +1401,100 @@ class TestNonTrainingArchetypes(unittest.TestCase):
         )
         self.assertEqual(sm_st["normal_store_buy_cnt"], 5)
 
+    def test_upgrade_chance_caps_multi_stamina_potion_to_one(self) -> None:
+        """带概率升级（1011 羽田 / 1023 清水）时，推荐多瓶可升阶精力药先推 1 瓶防升级溢出，且不破坏 DP 估值。"""
+        st_strat = self.strats["store_flow"]
+
+        # 1) 角色与白名单判定
+        self.assertTrue(ev.has_shop_item_upgrade_chance(_make_state(teammates=[1011])))
+        self.assertTrue(ev.has_shop_item_upgrade_chance(_make_state(teammates=[1023])))
+        self.assertTrue(ev.has_shop_item_upgrade_chance(_make_state(main_id=1011, teammates=[])))
+        self.assertFalse(ev.has_shop_item_upgrade_chance(_make_state(main_id=1045, teammates=[1006, 1038, 1041])))
+        self.assertTrue(ev.is_upgradeable_stamina_store_item(1001, _make_state()))
+        self.assertTrue(ev.is_upgradeable_stamina_store_item(1002, _make_state()))
+        self.assertFalse(ev.is_upgradeable_stamina_store_item(1003, _make_state()))  # 精力饮料++ 满阶不升
+        self.assertFalse(ev.is_upgradeable_stamina_store_item(1142, _make_state()))  # 酸奶+ 满阶不升
+        self.assertTrue(ev.is_upgradeable_stamina_store_item(31000, {"chapter_cfg_id": 6}))
+        self.assertFalse(ev.is_upgradeable_stamina_store_item(31002, {"chapter_cfg_id": 6}))
+
+        # 2) 单步收口纯函数：同款 ×2、双瓶拼单优先高回体可升阶、混合满阶优先可升阶、赌+备双组、满阶不误伤、决赛清仓豁免
+        st_haneda = _make_state(main_id=1045, teammates=[1011, 1006, 1038])
+        st_shimizu = _make_state(main_id=1045, teammates=[1023, 1006, 1038])
+        st_ctrl = _make_state(main_id=1045, teammates=[1006, 1038, 1019])
+
+        # 2a. 同款可升阶 ×2 -> 1（羽田/清水均生效，对照组保持 ×2）
+        same_x2 = [{"id": 1001, "kind": "potion", "name": "精力饮料", "count": 2, "price": 30}]
+        out_h = ev.cap_upgradeable_stamina_buys_for_step(same_x2, st_haneda)
+        self.assertEqual(len(out_h), 1)
+        self.assertEqual(out_h[0]["count"], 1)
+        self.assertTrue(out_h[0].get("step_buy_one_for_upgrade"))
+        out_s = ev.cap_upgradeable_stamina_buys_for_step(same_x2, st_shimizu)
+        self.assertEqual(out_s[0]["count"], 1)
+        out_c = ev.cap_upgradeable_stamina_buys_for_step(same_x2, st_ctrl)
+        self.assertEqual(out_c[0]["count"], 2)
+
+        # 2b. 双款可升阶稳药拼单（1001 +20 与 1002 +45）：先买单瓶回体更高的 1002（升阶直接 +70 省小药）
+        pair_upg = [
+            {"id": 1001, "kind": "potion", "name": "精力饮料", "count": 1, "price": 30},
+            {"id": 1002, "kind": "potion", "name": "精力饮料+", "count": 1, "price": 50},
+            {"id": 1022, "kind": "stat", "name": "全能饮料+", "count": 2, "price": 110},
+        ]
+        out_pair = ev.cap_upgradeable_stamina_buys_for_step(pair_upg, st_haneda)
+        self.assertEqual([(x["id"], x["count"]) for x in out_pair], [(1002, 1), (1022, 2)])
+
+        # 2c. 可升阶(1001) + 满阶不可升阶(1003) 拼单：先买可升阶的 1001 定格升阶波动
+        pair_mix = [
+            {"id": 1003, "kind": "potion", "name": "精力饮料++", "count": 1, "price": 70},
+            {"id": 1001, "kind": "potion", "name": "精力饮料", "count": 1, "price": 30},
+        ]
+        out_mix = ev.cap_upgradeable_stamina_buys_for_step(pair_mix, st_haneda)
+        self.assertEqual([(x["id"], x["count"]) for x in out_mix], [(1001, 1)])
+
+        # 2d. 满阶不可升阶精力药 ×2（1003 精力饮料++）：绝不误伤，保持 count=2
+        max_tier_x2 = [{"id": 1003, "kind": "potion", "name": "精力饮料++", "count": 2, "price": 70}]
+        self.assertEqual(ev.cap_upgradeable_stamina_buys_for_step(max_tier_x2, st_haneda)[0]["count"], 2)
+
+        # 2e. 决赛日清仓（is_final=True）：买酸奶纯为属性，不限制瓶数
+        final_yogurt = [{"id": 1141, "kind": "stamina", "name": "酸奶", "count": 2, "price": 100}]
+        self.assertEqual(
+            ev.cap_upgradeable_stamina_buys_for_step(final_yogurt, st_haneda, is_final=True)[0]["count"],
+            2,
+        )
+
+        # 2f. 周末先赌怪味饮料×2 → 备精力饮料×2：各自收敛至 1 瓶并清洗 reason 中的 ×2
+        gamble_and_safe = [
+            {"id": 1161, "cat": "stamina", "is_gamble": True, "count": 2, "reason": "先赌回体(怪味饮料×2)"},
+            {"id": 1001, "cat": "stamina", "is_gamble": False, "count": 2, "reason": "周末回体(精力饮料×2)"},
+        ]
+        out_gs = ev.cap_upgradeable_stamina_buys_for_step(gamble_and_safe, st_haneda)
+        self.assertEqual([(x["id"], x["count"]) for x in out_gs], [(1161, 1), (1001, 1)])
+        self.assertNotIn("×2", out_gs[0]["reason"])
+        self.assertNotIn("×2", out_gs[1]["reason"])
+
+        # 3) 端到端周末 DP：带 1011 羽田在低体周末需要买 2 瓶 1001 精力饮料时，recommended_shop_buys 收敛为先买 1 瓶
+        st_wk_h = _make_state(
+            main_id=1045,
+            teammates=[1011, 1006, 1038, 1019],
+            char_talents={1011: {101101: 5}},
+            exp_round=14,
+            round_no=14,
+            round_type=2,
+            weekend_day=2,
+            ps=50,
+            gold=260,
+            store_items=[{"id": 1001, "num": 3, "price": 30}],
+        )
+        st_wk_h["note_egg_bought"] = True
+        st_wk_ctrl = dict(st_wk_h, teammate_char_ids=[1006, 1038, 1019, 1001], char_talents={})
+        wk_h = ev.evaluate_weekend_and_shop(st_wk_h, st_strat)
+        wk_ctrl = ev.evaluate_weekend_and_shop(st_wk_ctrl, st_strat)
+        pots_ctrl = [b for b in (wk_ctrl.get("recommended_shop_buys") or []) if int(b.get("id", 0)) == 1001]
+        pots_h = [b for b in (wk_h.get("recommended_shop_buys") or []) if int(b.get("id", 0)) == 1001]
+        self.assertTrue(pots_ctrl and pots_ctrl[0]["count"] >= 2, f"对照组应买多瓶精力药: {pots_ctrl}")
+        self.assertEqual(len(pots_h), 1)
+        self.assertEqual(pots_h[0]["count"], 1, f"带羽田周末应先推 1 瓶: {pots_h}")
+        self.assertNotIn("×", str(pots_h[0].get("reason") or ""))
+
 
 if __name__ == "__main__":
     unittest.main()

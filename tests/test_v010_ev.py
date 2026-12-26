@@ -1695,7 +1695,7 @@ class TestV010EVCore(unittest.TestCase):
             extract_weekday_shop_badge_fn=lc.extract_weekday_shop_badge,
             format_weekday_shop_tip_fn=lc.format_weekday_shop_tip,
         )
-        self.assertEqual(s_trough, "商店｜待买 2 件")
+        self.assertEqual(s_trough, "商店｜先买①精力饮料 · 共2件")
         self.assertTrue(
             any(sp.get("row_group") == "store_checklist" and "6号意识设施书II · 150金" in sp.get("right", "") for sp in s_specs),
             f"商店底部清单应展示设施书II: {s_specs}",

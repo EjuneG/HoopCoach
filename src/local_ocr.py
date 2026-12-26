@@ -88,13 +88,16 @@ def collapse_cjk_ocr_spaces(text: str) -> str:
     return s
 
 # Windows.Media.Ocr PowerShell WinRT 脚本（通过环境变量接收图片路径与语言，杜绝路径引号/元字符注入）
+# 严禁操作 [Console]::InputEncoding/OutputEncoding：在 PyInstaller console=False + CREATE_NO_WINDOW 无控制台句柄下会抛 IOException 崩溃，
+# 一律改为基于 OpenStandardOutput 的无 BOM UTF-8 StreamWriter 直接写 stdout 管道。
 _WINRT_OCR_PS_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$utf8Out = [System.IO.StreamWriter]::new([Console]::OpenStandardOutput(), [System.Text.UTF8Encoding]::new($false))
+$utf8Out.AutoFlush = $true
 $imgPath = $env:LQSN_OCR_IMG
 $langTag = $env:LQSN_OCR_LANG
 if ([string]::IsNullOrWhiteSpace($imgPath) -or -not (Test-Path -LiteralPath $imgPath)) {
-    @{ ok = $false; error = 'image_not_found'; text = ''; lines = @() } | ConvertTo-Json -Compress
+    $utf8Out.WriteLine((@{ ok = $false; error = 'image_not_found'; text = ''; lines = @() } | ConvertTo-Json -Compress))
     exit 0
 }
 try {
@@ -130,34 +133,43 @@ try {
         $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
     }
     if ($null -eq $engine) {
-        @{ ok = $false; error = 'ocr_language_unavailable'; text = ''; lines = @() } | ConvertTo-Json -Compress
+        $utf8Out.WriteLine((@{ ok = $false; error = 'ocr_language_unavailable'; text = ''; lines = @() } | ConvertTo-Json -Compress))
         exit 0
     }
 
     $file = Await-WinRt ([Windows.Storage.StorageFile]::GetFileFromPathAsync($imgPath)) ([Windows.Storage.StorageFile])
-    $stream = Await-WinRt ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
-    $decoder = Await-WinRt ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
-    $bitmap = Await-WinRt ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-    $ocrRes = Await-WinRt ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-    $lines = @()
-    foreach ($ln in $ocrRes.Lines) {
-        if ($ln.Text) {
-            $lines += [string]$ln.Text
+    $stream = $null
+    $bitmap = $null
+    try {
+        $stream = Await-WinRt ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+        $decoder = Await-WinRt ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+        $bitmap = Await-WinRt ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+        $ocrRes = Await-WinRt ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+        $lines = @()
+        foreach ($ln in $ocrRes.Lines) {
+            if ($ln.Text) {
+                $lines += [string]$ln.Text
+            }
         }
+        $utf8Out.WriteLine((@{ ok = $true; error = ''; text = [string]$ocrRes.Text; lines = $lines } | ConvertTo-Json -Compress))
+    } finally {
+        if ($null -ne $bitmap) { try { $bitmap.Dispose() } catch {} }
+        if ($null -ne $stream) { try { $stream.Dispose() } catch {} }
     }
-    @{ ok = $true; error = ''; text = [string]$ocrRes.Text; lines = $lines } | ConvertTo-Json -Compress
 } catch {
-    @{ ok = $false; error = $_.Exception.Message; text = ''; lines = @() } | ConvertTo-Json -Compress
+    $utf8Out.WriteLine((@{ ok = $false; error = $_.Exception.Message; text = ''; lines = @() } | ConvertTo-Json -Compress))
 }
 """.strip()
 
 _WINRT_OCR_ENCODED_CMD = base64.b64encode(_WINRT_OCR_PS_SCRIPT.encode("utf-16-le")).decode("ascii")
 
 # Windows.Media.Ocr 常驻单进程管道脚本：整个跟拍会话仅冷启一次 PowerShell，后续每条昵称仅 ~15~30ms
+# 同样基于 OpenStandardInput/OpenStandardOutput + UTF-8 StreamReader/StreamWriter，彻底免疫无控制台句柄崩溃与代码页乱码
 _WINRT_OCR_PERSISTENT_PS_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
-[Console]::InputEncoding = [System.Text.Encoding]::UTF8
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$utf8In = [System.IO.StreamReader]::new([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8)
+$utf8Out = [System.IO.StreamWriter]::new([Console]::OpenStandardOutput(), [System.Text.UTF8Encoding]::new($false))
+$utf8Out.AutoFlush = $true
 try {
     Add-Type -AssemblyName System.Runtime.WindowsRuntime
     $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
@@ -193,45 +205,45 @@ try {
         $engineCache[$key] = $eng
         return $eng
     }
-    [Console]::Out.WriteLine((@{ ready = $true } | ConvertTo-Json -Compress))
-    [Console]::Out.Flush()
-    while ($null -ne ($line = [Console]::In.ReadLine())) {
+    $utf8Out.WriteLine((@{ ready = $true } | ConvertTo-Json -Compress))
+    while ($null -ne ($line = $utf8In.ReadLine())) {
         if ($line -eq '__QUIT__') { break }
         try {
             $req = $line | ConvertFrom-Json
             $imgPath = [string]$req.path
             $langTag = [string]$req.lang
             if ([string]::IsNullOrWhiteSpace($imgPath) -or -not (Test-Path -LiteralPath $imgPath)) {
-                [Console]::Out.WriteLine((@{ ok = $false; error = 'image_not_found'; text = ''; lines = @() } | ConvertTo-Json -Compress))
-                [Console]::Out.Flush()
+                $utf8Out.WriteLine((@{ ok = $false; error = 'image_not_found'; text = ''; lines = @() } | ConvertTo-Json -Compress))
                 continue
             }
             $engine = Get-OcrEngine $langTag
             if ($null -eq $engine) {
-                [Console]::Out.WriteLine((@{ ok = $false; error = 'ocr_language_unavailable'; text = ''; lines = @() } | ConvertTo-Json -Compress))
-                [Console]::Out.Flush()
+                $utf8Out.WriteLine((@{ ok = $false; error = 'ocr_language_unavailable'; text = ''; lines = @() } | ConvertTo-Json -Compress))
                 continue
             }
             $file = Await-WinRt ([Windows.Storage.StorageFile]::GetFileFromPathAsync($imgPath)) ([Windows.Storage.StorageFile])
-            $stream = Await-WinRt ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
-            $decoder = Await-WinRt ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
-            $bitmap = Await-WinRt ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-            $ocrRes = Await-WinRt ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-            $lines = @()
-            foreach ($ln in $ocrRes.Lines) {
-                if ($ln.Text) { $lines += [string]$ln.Text }
+            $stream = $null
+            $bitmap = $null
+            try {
+                $stream = Await-WinRt ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+                $decoder = Await-WinRt ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+                $bitmap = Await-WinRt ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+                $ocrRes = Await-WinRt ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+                $lines = @()
+                foreach ($ln in $ocrRes.Lines) {
+                    if ($ln.Text) { $lines += [string]$ln.Text }
+                }
+                $utf8Out.WriteLine((@{ ok = $true; error = ''; text = [string]$ocrRes.Text; lines = $lines } | ConvertTo-Json -Compress))
+            } finally {
+                if ($null -ne $bitmap) { try { $bitmap.Dispose() } catch {} }
+                if ($null -ne $stream) { try { $stream.Dispose() } catch {} }
             }
-            try { $stream.Dispose() } catch {}
-            [Console]::Out.WriteLine((@{ ok = $true; error = ''; text = [string]$ocrRes.Text; lines = $lines } | ConvertTo-Json -Compress))
-            [Console]::Out.Flush()
         } catch {
-            [Console]::Out.WriteLine((@{ ok = $false; error = $_.Exception.Message; text = ''; lines = @() } | ConvertTo-Json -Compress))
-            [Console]::Out.Flush()
+            $utf8Out.WriteLine((@{ ok = $false; error = $_.Exception.Message; text = ''; lines = @() } | ConvertTo-Json -Compress))
         }
     }
 } catch {
-    [Console]::Out.WriteLine((@{ ready = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress))
-    [Console]::Out.Flush()
+    $utf8Out.WriteLine((@{ ready = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress))
 }
 """.strip()
 
@@ -496,7 +508,56 @@ def nickname_fingerprint_distance(fp_a: str, fp_b: str) -> int:
     return xor_val.bit_count() if hasattr(xor_val, "bit_count") else bin(xor_val).count("1")
 
 
-def _winrt_ocr_image(img, *, lang: str = "zh-Hans", timeout: float = 4.0) -> dict:
+def _prepare_winrt_ocr_image(img, *, single_line: bool = False):
+    """
+    为 Windows.Media.Ocr 预处理图像：
+    - single_line=True（昵称条/单行属性框/药丸贴纸）：先紧裁剥离边缘杂边，适度放大至 ~64px 行高，
+      并在四周补齐 Quiet Zone 留白，大幅提升 WinRT 对 1~6 字短文本的召回率；
+    - single_line=False：仅对小图 (<48px) 适度放大 2~3×。
+    """
+    work_img = img.convert("RGB")
+    resample = getattr(getattr(Image, "Resampling", Image), "BILINEAR", 2)
+    if single_line:
+        tight = _tight_crop_single_line_text(work_img)
+        if tight is not None and tight.size[0] >= 8 and tight.size[1] >= 8:
+            work_img = tight
+        w, h = work_img.size
+        if w > 0 and h > 0 and h < 48:
+            scale = max(2, min(3, int(round(64.0 / float(h)))))
+            work_img = work_img.resize((w * scale, h * scale), resample)
+        w, h = work_img.size
+        if w > 0 and h > 0:
+            # 估算四周边沿底色：仅低饱和度浅灰白底使用纯白 Quiet Zone，金箔底/暗底统一沿用边沿中位色避免高反差伪边框
+            px = work_img.load()
+            step_x = max(1, w // 12)
+            edge_rgb = [px[x, 0] for x in range(0, w, step_x)] + [px[x, h - 1] for x in range(0, w, step_x)]
+            lumas = sorted(0.299 * r + 0.587 * g + 0.114 * b for (r, g, b) in edge_rgb)
+            sats = sorted((max(r, g, b) - min(r, g, b)) for (r, g, b) in edge_rgb)
+            med_luma = lumas[len(lumas) // 2] if lumas else 255.0
+            med_chroma = sats[len(sats) // 2] if sats else 0
+            if med_luma >= 210.0 and med_chroma <= 24:
+                bg_rgb = (255, 255, 255)
+            else:
+                rs = sorted(c[0] for c in edge_rgb)
+                gs = sorted(c[1] for c in edge_rgb)
+                bs = sorted(c[2] for c in edge_rgb)
+                mid = len(edge_rgb) // 2
+                bg_rgb = (rs[mid], gs[mid], bs[mid]) if edge_rgb else (24, 28, 38)
+            pad_x = max(16, int(round(h * 0.45)))
+            pad_y = max(12, int(round(h * 0.35)))
+            canvas = Image.new("RGB", (w + pad_x * 2, h + pad_y * 2), bg_rgb)
+            canvas.paste(work_img, (pad_x, pad_y))
+            work_img = canvas
+        return work_img
+
+    w, h = work_img.size
+    if h < 48 and w > 0 and h > 0:
+        scale = max(2, min(3, int(round(64.0 / float(h)))))
+        work_img = work_img.resize((w * scale, h * scale), resample)
+    return work_img
+
+
+def _winrt_ocr_image(img, *, lang: str = "zh-Hans", timeout: float = 4.0, single_line: bool = False) -> dict:
     """
     Windows 10/11 零依赖调用系统内置 Windows.Media.Ocr。
     使用 -EncodedCommand + 环境变量传递临时图片路径，避免任何 shell 注入风险，
@@ -525,13 +586,7 @@ def _winrt_ocr_image(img, *, lang: str = "zh-Hans", timeout: float = 4.0) -> dic
     try:
         with tempfile.NamedTemporaryFile(prefix="lqsn_ocr_", suffix=".png", delete=False) as tf:
             tmp_path = tf.name
-        # 小字条适度放大 2x 提升 Windows.Media.Ocr 中文小字召回率
-        work_img = img.convert("RGB")
-        w, h = work_img.size
-        if h < 48 and w > 0 and h > 0:
-            resample = getattr(getattr(Image, "Resampling", Image), "BILINEAR", 2)
-            scale = max(2, min(3, int(round(64.0 / float(h)))))
-            work_img = work_img.resize((w * scale, h * scale), resample)
+        work_img = _prepare_winrt_ocr_image(img, single_line=single_line)
         work_img.save(tmp_path, format="PNG")
 
         env = os.environ.copy()
@@ -559,13 +614,17 @@ def _winrt_ocr_image(img, *, lang: str = "zh-Hans", timeout: float = 4.0) -> dic
         )
         stdout = (proc.stdout or "").strip()
         if proc.returncode != 0 or not stdout:
+            stderr_tail = clean_ocr_text(str(proc.stderr or ""))[:160]
+            err_msg = f"powershell_failed_rc_{proc.returncode}"
+            if stderr_tail:
+                err_msg = f"{err_msg}: {stderr_tail}"
             return {
                 "ok": False,
                 "text": "",
                 "lines": [],
                 "confidence": 0.0,
                 "backend": "winrt",
-                "error": f"powershell_failed_rc_{proc.returncode}",
+                "error": err_msg,
             }
         # 取最后一个 JSON 对象，过滤可能混入的控制台提示
         m = re.search(r"\{.*\}\s*$", stdout, re.S)
@@ -648,6 +707,8 @@ class _PersistentWinRtOcrWorker:
         self._resp_q: queue.Queue = queue.Queue()
         self._ready = False
         self._dead = False
+        self.last_error: str = ""
+        self.start_failures: int = 0
 
     def _start_locked(self, startup_timeout: float = 6.0) -> bool:
         if self._proc is not None and self._proc.poll() is None and self._ready:
@@ -694,55 +755,107 @@ class _PersistentWinRtOcrWorker:
             self._reader_thread = rt
             self._resp_q = q
 
-            first = q.get(timeout=max(1.5, float(startup_timeout)))
-            if not first:
+            # 跳过 PowerShell 启动偶发空行或系统提示行，提取末尾 JSON 对象；连续启动失败 >=3 次熔断避免反复空等
+            deadline = time.monotonic() + max(1.5, float(startup_timeout))
+            parsed = None
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise queue.Empty()
+                line = q.get(timeout=left)
+                if line is None:
+                    break
+                s_line = line.strip()
+                if not s_line:
+                    continue
+                m_json = re.search(r"\{.*\}\s*$", s_line)
+                if not m_json:
+                    continue
+                parsed = json.loads(m_json.group(0))
+                break
+            if not isinstance(parsed, dict):
+                rc = proc.poll()
+                self.last_error = f"worker_empty_ready_rc_{rc}"
+                self.start_failures += 1
+                if self.start_failures >= 3:
+                    self._dead = True
                 self._close_locked()
                 return False
-            parsed = json.loads(first.strip())
             if not parsed.get("ready"):
+                self.last_error = str(parsed.get("error") or "worker_not_ready")[:180]
+                self.start_failures += 1
+                if self.start_failures >= 3:
+                    self._dead = True
                 self._close_locked()
                 return False
             self._ready = True
+            self.start_failures = 0
+            self.last_error = ""
             return True
-        except Exception:
+        except Exception as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"[:180]
+            self.start_failures += 1
+            if self.start_failures >= 3:
+                self._dead = True
             self._close_locked()
             return False
 
-    def recognize(self, img, *, lang: str = "zh-Hans", timeout: float = 4.0) -> Optional[dict]:
+    def recognize(
+        self,
+        img,
+        *,
+        lang: str = "zh-Hans",
+        timeout: float = 4.0,
+        single_line: bool = False,
+    ) -> Optional[dict]:
         if not IS_WINDOWS or Image is None or img is None:
             return None
         tmp_path = ""
         try:
             with tempfile.NamedTemporaryFile(prefix="lqsn_ocr_p_", suffix=".png", delete=False) as tf:
                 tmp_path = tf.name
-            work_img = img.convert("RGB")
-            w, h = work_img.size
-            if h < 48 and w > 0 and h > 0:
-                resample = getattr(getattr(Image, "Resampling", Image), "BILINEAR", 2)
-                scale = max(2, min(3, int(round(64.0 / float(h)))))
-                work_img = work_img.resize((w * scale, h * scale), resample)
+            work_img = _prepare_winrt_ocr_image(img, single_line=single_line)
             work_img.save(tmp_path, format="PNG")
 
             with self._lock:
                 if self._dead or not self._start_locked(startup_timeout=max(5.0, float(timeout))):
                     return None
                 assert self._proc is not None and self._proc.stdin is not None
-                req = json.dumps({"path": tmp_path, "lang": str(lang or "zh-Hans")}, ensure_ascii=False)
+                req = json.dumps({"path": tmp_path, "lang": str(lang or "zh-Hans")}, ensure_ascii=True)
                 self._proc.stdin.write(req + "\n")
                 self._proc.stdin.flush()
-                raw_line = self._resp_q.get(timeout=max(1.0, float(timeout)))
-                if not raw_line:
+                req_deadline = time.monotonic() + max(1.0, float(timeout))
+                parsed = None
+                while True:
+                    left = req_deadline - time.monotonic()
+                    if left <= 0:
+                        raise queue.Empty()
+                    raw_line = self._resp_q.get(timeout=left)
+                    if raw_line is None:
+                        break
+                    s_line = raw_line.strip()
+                    if not s_line:
+                        continue
+                    m_json = re.search(r"\{.*\}\s*$", s_line)
+                    if not m_json:
+                        continue
+                    parsed = json.loads(m_json.group(0))
+                    break
+                if not isinstance(parsed, dict):
+                    rc = self._proc.poll()
+                    self.last_error = f"worker_eof_rc_{rc}"
                     self._close_locked()
                     return None
-                parsed = json.loads(raw_line.strip())
                 if not parsed.get("ok"):
+                    err = str(parsed.get("error") or "winrt_ocr_failed")
+                    self.last_error = err[:180]
                     return {
                         "ok": False,
                         "text": "",
                         "lines": [],
                         "confidence": 0.0,
                         "backend": "winrt_persistent",
-                        "error": str(parsed.get("error") or "winrt_ocr_failed"),
+                        "error": err,
                     }
                 raw_lines = parsed.get("lines") or []
                 if isinstance(raw_lines, str):
@@ -750,6 +863,7 @@ class _PersistentWinRtOcrWorker:
                 lines = [clean_ocr_text(collapse_cjk_ocr_spaces(x)) for x in raw_lines]
                 lines = [x for x in lines if x]
                 text = clean_ocr_text(collapse_cjk_ocr_spaces(parsed.get("text") or " ".join(lines)))
+                self.last_error = ""
                 return {
                     "ok": bool(text or lines),
                     "text": text,
@@ -758,7 +872,8 @@ class _PersistentWinRtOcrWorker:
                     "backend": "winrt_persistent",
                     "error": "",
                 }
-        except Exception:
+        except Exception as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"[:180]
             with self._lock:
                 self._close_locked()
             return None
@@ -1064,11 +1179,53 @@ class LocalOcrEngine:
         self.timeout = float(timeout)
         self.use_persistent_winrt = bool(use_persistent_winrt)
         self._winrt_disabled_reason: str = ""
+        self._last_backend: str = ""
+        self._last_error: str = ""
+        self._last_failure: str = ""
+        self._total_calls: int = 0
+        self._ok_calls: int = 0
+        self._fail_calls: int = 0
         self._nick_ocr_cache: OrderedDict[str, dict] = OrderedDict()
         self._nick_cache_max_size: int = 512
         self._cache_lock = threading.Lock()
         self._worker_init_lock = threading.Lock()
         self._winrt_worker: Optional[_PersistentWinRtOcrWorker] = None
+
+    def _record_ocr_diag(self, res: dict) -> dict:
+        self._total_calls += 1
+        bk = str(res.get("backend") or "")
+        err = str(res.get("error") or "")
+        if bk:
+            self._last_backend = bk
+        if res.get("ok"):
+            self._ok_calls += 1
+            self._last_error = ""
+        else:
+            self._fail_calls += 1
+            if err:
+                self._last_error = err[:180]
+                self._last_failure = err[:180]
+        return res
+
+    def get_diagnostics(self) -> dict:
+        worker = self._winrt_worker
+        worker_err = str(getattr(worker, "last_error", "") or "")
+        return {
+            "platform": "windows" if IS_WINDOWS else sys.platform,
+            "backend": self._last_backend or ("custom" if callable(self.backend) else ("winrt" if IS_WINDOWS else "rapidocr")),
+            "last_error": self._last_error,
+            "last_failure": self._last_failure,
+            "disabled_reason": self._winrt_disabled_reason,
+            "language_unavailable": (
+                self._winrt_disabled_reason == "ocr_language_unavailable"
+                or self._last_error == "ocr_language_unavailable"
+            ),
+            "persistent_worker_ready": bool(worker is not None and getattr(worker, "_ready", False)),
+            "worker_last_error": worker_err,
+            "calls": int(self._total_calls),
+            "ok_calls": int(self._ok_calls),
+            "fail_calls": int(self._fail_calls),
+        }
 
     def close(self) -> None:
         with self._worker_init_lock:
@@ -1117,25 +1274,25 @@ class LocalOcrEngine:
         if not IS_WINDOWS:
             rap = _rapidocr_image(img, single_line=single_line)
             if rap.get("backend") == "rapidocr":
-                return rap
-            return {
+                return self._record_ocr_diag(rap)
+            return self._record_ocr_diag({
                 "ok": False,
                 "text": "",
                 "lines": [],
                 "confidence": 0.0,
                 "backend": "unavailable",
                 "error": "non_windows_no_local_ocr_backend",
-            }
+            })
 
         if self._winrt_disabled_reason:
-            return {
+            return self._record_ocr_diag({
                 "ok": False,
                 "text": "",
                 "lines": [],
                 "confidence": 0.0,
                 "backend": "winrt_disabled",
                 "error": self._winrt_disabled_reason,
-            }
+            })
 
         res: Optional[dict] = None
         if self.use_persistent_winrt:
@@ -1146,12 +1303,12 @@ class LocalOcrEngine:
                         self._winrt_worker = _PersistentWinRtOcrWorker()
                         atexit.register(self._winrt_worker.close)
                     worker = self._winrt_worker
-            res = worker.recognize(img, lang=use_lang, timeout=use_timeout)
+            res = worker.recognize(img, lang=use_lang, timeout=use_timeout, single_line=single_line)
         if res is None:
-            res = _winrt_ocr_image(img, lang=use_lang, timeout=use_timeout)
+            res = _winrt_ocr_image(img, lang=use_lang, timeout=use_timeout, single_line=single_line)
         if not res.get("ok") and res.get("error") in ("ocr_language_unavailable", "FileNotFoundError"):
             self._winrt_disabled_reason = str(res.get("error"))
-        return res
+        return self._record_ocr_diag(res)
 
     def recognize_nickname(
         self,
@@ -1165,7 +1322,8 @@ class LocalOcrEngine:
         识别昵称条：
         1. 先尝试本地 OCR（单行快速模式）；
         2. 过滤占位词黑名单并尝试日志真值好友名模糊编辑距离纠偏；
-        3. 若 OCR 不可用或结果无效，自动退化为 `v_nick_<hash>` 感知指纹临时槽位。
+        3. 若 OCR 不可用或结果无效，自动退化为 `v_nick_<hash>` 感知指纹临时槽位；
+           仅将成功读出非空有效文本的结果写入缓存，禁止把失败/超时/模糊空帧锁死在缓存中。
         """
         fp = compute_nickname_strip_fingerprint(img)
         cached = None
@@ -1174,22 +1332,30 @@ class LocalOcrEngine:
                 cached = self._nick_ocr_cache.get(fp)
                 if cached is not None:
                     self._nick_ocr_cache.move_to_end(fp)
+        placeholder_norms = {normalize_for_match(w) for w in OCR_PLACEHOLDER_WORDS}
         if cached is not None:
             ocr_res = cached
+            raw_text = clean_ocr_text(ocr_res.get("text") or "")
+            if raw_text and normalize_for_match(raw_text) in placeholder_norms:
+                raw_text = ""
         else:
             ocr_res = self.recognize_text(img, lang=lang, single_line=True)
-            if fp and self.backend is None and ocr_res.get("backend") not in ("unavailable", "none"):
+            raw_text = clean_ocr_text(ocr_res.get("text") or "")
+            if raw_text and normalize_for_match(raw_text) in placeholder_norms:
+                raw_text = ""
+            if (
+                fp
+                and self.backend is None
+                and ocr_res.get("ok")
+                and bool(normalize_for_match(raw_text))
+                and ocr_res.get("backend") not in ("unavailable", "none", "winrt_disabled")
+            ):
                 with self._cache_lock:
                     self._nick_ocr_cache[fp] = ocr_res
                     self._nick_ocr_cache.move_to_end(fp)
                     max_sz = max(1, int(self._nick_cache_max_size or 512))
                     while len(self._nick_ocr_cache) > max_sz:
                         self._nick_ocr_cache.popitem(last=False)
-        raw_text = clean_ocr_text(ocr_res.get("text") or "")
-
-        # 过滤掉纯占位词（如 "好友助战" / "COACH"）
-        if raw_text and normalize_for_match(raw_text) in {normalize_for_match(w) for w in OCR_PLACEHOLDER_WORDS}:
-            raw_text = ""
 
         if ocr_res.get("ok") and raw_text:
             if known_names:
@@ -1250,6 +1416,26 @@ def get_default_ocr_engine() -> LocalOcrEngine:
                 _DEFAULT_OCR_ENGINE = LocalOcrEngine()
             eng = _DEFAULT_OCR_ENGINE
     return eng
+
+
+def get_ocr_diagnostics() -> dict:
+    """获取当前进程默认 OCR 引擎的脱敏运行诊断（不触发懒初始化）。"""
+    eng = _DEFAULT_OCR_ENGINE
+    if eng is None:
+        return {
+            "platform": "windows" if IS_WINDOWS else sys.platform,
+            "backend": "winrt" if IS_WINDOWS else "rapidocr",
+            "last_error": "",
+            "last_failure": "",
+            "disabled_reason": "",
+            "language_unavailable": False,
+            "persistent_worker_ready": False,
+            "worker_last_error": "",
+            "calls": 0,
+            "ok_calls": 0,
+            "fail_calls": 0,
+        }
+    return eng.get_diagnostics()
 
 
 def recognize_text(

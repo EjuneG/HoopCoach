@@ -7763,6 +7763,11 @@ class LQSNCoachDesktopApp:
         ):
             self._invalidate_http_scorer()
             return
+        if (
+            isinstance(scorer, http_scorer_client.AsyncHttpScorerClient)
+            and scorer.current_display_response(cur_state, mirror.last_train_cmds, strat) is None
+        ):
+            return
         ext_scored = http_scorer_client.apply_external_scores(ctx["scored"], resp)
         if not ext_scored or ext_scored[0].get("external_score") is None:
             return
@@ -7770,7 +7775,11 @@ class LQSNCoachDesktopApp:
             if hasattr(self.hud, "_last_turn_scored"):
                 self.hud._last_turn_scored = ext_scored
             return
-        self.hud.render_turn(ctx["state"], ext_scored, ctx["shop_tip"])
+        self._render_model_turn(cur_state, ext_scored, ctx["shop_tip"])
+        self.hud.refresh_scene_overlay(cur_state)
+
+    def _render_model_turn(self, cur_state: dict, ext_scored: list, shop_tip: str) -> None:
+        self.hud.render_turn(cur_state, ext_scored, shop_tip)
         best_ext = ext_scored[0]
         ext_s = float(best_ext.get("external_score", 0.0) or 0.0)
         if abs(ext_s) < 0.05:
@@ -7781,7 +7790,6 @@ class LQSNCoachDesktopApp:
             self.var_live_preview.set(
                 f"◆ 第{int(cur_state.get('round') or 0):02d}/28训 · 体{int(cur_state.get('ps') or 0)} 金{int(cur_state.get('gold') or 0)} ▶ ★ {best_ext['name']} ({ext_s:.1f}{mdl_sfx})"
             )
-        self.hud.refresh_scene_overlay(ctx["state"])
 
     def _poll_log_tick(self) -> None:
         if self._closing:
@@ -7955,7 +7963,19 @@ class LQSNCoachDesktopApp:
             repr(state.get("gashapon_list") or []),
             repr(state.get("minigame_list") or []),
         )
+        model_sig = None
+        if (
+            self.mirror.last_train_cmds
+            and len(self.mirror.last_train_cmds) == 6
+            and http_scorer_client.is_http_scorer_strategy(getattr(self, "strategy", None), "weekday")
+        ):
+            model_sig = http_scorer_client.compute_weekday_snapshot_sig(
+                state,
+                self.mirror.last_train_cmds,
+                http_scorer_client.get_http_scorer_config(self.strategy),
+            )
         data_sig = (
+            model_sig,
             int(state.get("exp_round") or 0),
             int(state.get("round") or 0),
             int(state.get("round_type") or 1),
@@ -8203,6 +8223,23 @@ class LQSNCoachDesktopApp:
                     scored_cmds=scored,
                 )
                 if scored:
+                    active_client = getattr(self, "_http_scorer", None)
+                    if (
+                        model_sig is not None
+                        and int(state.get("round_type") or 1) == 1
+                        and isinstance(active_client, http_scorer_client.AsyncHttpScorerClient)
+                    ):
+                        cached_resp = active_client.current_display_response(
+                            state,
+                            self.mirror.last_train_cmds,
+                            self.strategy,
+                        )
+                        if cached_resp is not None:
+                            decorated = http_scorer_client.apply_external_scores(scored, cached_resp)
+                            if decorated and decorated[0].get("external_score") is not None:
+                                self._render_model_turn(state, decorated, shop_tip)
+                                self.hud.refresh_scene_overlay(state)
+                                return
                     self.hud.render_turn(state, scored, shop_tip)
                     best = scored[0]
                     self.var_live_preview.set(

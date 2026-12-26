@@ -616,6 +616,86 @@ class TestEngineeringGuards(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, f"JS 语法校验失败 ({wp}):\n{proc.stderr}\n{proc.stdout}")
                 break
 
+    def test_equipment_catalog_zero_drift(self):
+        """防新限定器材漏入库/缺图标/掉进「未上榜」的五重零漂移守卫。"""
+        import coach_catalogs
+
+        guide_path = os.path.join(ROOT_DIR, "data", "equipment_guide_db.json")
+        icons_dir = os.path.join(ROOT_DIR, "data", "hoopgirls", "equipment_icons")
+        with open(guide_path, "r", encoding="utf-8") as f:
+            guide_db = json.load(f)
+        equips = guide_db.get("equipments") or {}
+        self.assertTrue(equips, "equipment_guide_db.json 不能为空")
+
+        # 1. 禁止「仅写 coach_catalogs 兜底字典却未正式入表 equipment_guide_db.json」的旁路脱节
+        for cid, stat_id in getattr(coach_catalogs, "_VERIFIED_EXTRA_EQUIP_PREF_BY_ID", {}).items():
+            key = str(cid)
+            self.assertIn(
+                key,
+                equips,
+                f"coach_catalogs 兜底器材 {cid} 尚未正式录入 data/equipment_guide_db.json，请先同步 build_equipment_guide_db.py 并重建！",
+            )
+            self.assertTrue(equips[key].get("released"), f"器材 {cid} 在 equipment_guide_db.json 中未标记 released=True")
+            self.assertEqual(
+                int(equips[key].get("stat_id", -1)),
+                int(stat_id),
+                f"器材 {cid} 在 coach_catalogs 与 equipment_guide_db.json 的 stat_id 不一致",
+            )
+
+        # 2. 所有实装 SSR 器材必须字段完整、有物理图标，且动作卡动作色非空
+        valid_stat_ids = {0, 101, 102, 103, 104, 105, 106}
+        for cid, eq in equips.items():
+            if not eq.get("released") or eq.get("rarity") != "SSR":
+                continue
+            self.assertIn(int(eq.get("stat_id", -1)), valid_stat_ids, f"SSR 器材 {cid}({eq.get('name')}) 缺少合法 stat_id")
+            self.assertNotEqual(eq.get("official_tag"), "待确认", f"SSR 器材 {cid}({eq.get('name')}) 仍为待确认标签")
+            icon_file = str(eq.get("icon_file") or "")
+            self.assertTrue(icon_file, f"SSR 器材 {cid}({eq.get('name')}) 缺少 icon_file")
+            self.assertTrue(
+                os.path.isfile(os.path.join(icons_dir, icon_file)),
+                f"SSR 器材 {cid}({eq.get('name')}) 图标缺失: {os.path.join(icons_dir, icon_file)}",
+            )
+            if "动作" in str(eq.get("official_tag") or "") or "行为卡" in str(eq.get("official_tag") or ""):
+                self.assertIn(
+                    eq.get("action_card_style"),
+                    ("速", "技", "力", "待核验"),
+                    f"动作卡 SSR {cid}({eq.get('name')}) 缺少 action_card_style",
+                )
+
+        # 3. 主仓存在构建脚本时，守卫 NEW_SEASON_EQUIP_STUBS / COMMUNITY_TIERS / pending_icons 零漂移
+        build_script = os.path.join(ROOT_DIR, "scripts", "build_equipment_guide_db.py")
+        if os.path.isfile(build_script):
+            spec = importlib.util.spec_from_file_location("build_equipment_guide_db_guard", build_script)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            pending_dir = os.path.join(ROOT_DIR, "screenshots", "pending_icons")
+            for stub_name, stub in getattr(mod, "NEW_SEASON_EQUIP_STUBS", {}).items():
+                sid = stub.get("id")
+                if sid is None:
+                    continue
+                key = str(sid)
+                self.assertIn(
+                    key,
+                    equips,
+                    f"NEW_SEASON_EQUIP_STUBS 已定 ID 的新器材 {stub_name}({sid}) 未生成进 equipment_guide_db.json，请运行 build_equipment_guide_db.py --guide-only",
+                )
+                self.assertIn(stub_name, mod.CALIBRATED_73_BY_NAME, f"新器材 {stub_name} 缺少 CALIBRATED_73_BY_NAME 面板配置")
+                self.assertIn(
+                    stub_name,
+                    mod.COMMUNITY_TIERS,
+                    f"新器材 {stub_name}({sid}) 缺少 COMMUNITY_TIERS 实战分档，会掉进「未上榜」低分而被旧卡反超！",
+                )
+                self.assertNotEqual(
+                    equips[key].get("community_tier"),
+                    "未上榜",
+                    f"新器材 {stub_name}({sid}) 在 equipment_guide_db.json 仍为未上榜，请重跑 build_equipment_guide_db.py --guide-only",
+                )
+                pending_icon = os.path.join(pending_dir, f"{stub_name}.png")
+                self.assertFalse(
+                    os.path.isfile(pending_icon),
+                    f"新器材 {stub_name}({sid}) 已定 ID，请将 {pending_icon} 迁入 data/hoopgirls/equipment_icons/{sid}_{stub_name}.png",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -253,7 +253,7 @@ class TestBlizzardCatalogData(unittest.TestCase):
         self.assertEqual(r8["success_materials_each"], 10)
         self.assertEqual(r8["great_materials_each"], 15)
 
-    def test_equipment_guide_db_has_11010_only(self):
+    def test_equipment_guide_db_has_11010_and_36004(self):
         with open(os.path.join(BASE_DIR, "data", "equipment_guide_db.json"), encoding="utf-8") as f:
             gd = json.load(f)
         eqs = gd["equipments"]
@@ -264,18 +264,31 @@ class TestBlizzardCatalogData(unittest.TestCase):
         self.assertEqual(lamp["official_tag"], "通用")
         self.assertEqual(lamp["skill_name"], "克制加深")
         self.assertIn("克制时的选卡威力", lamp["skill_summary"])
-        # 瓶中青芽 cfg_id 未实锤，不得强行编造条目；但实机截图已验真动作卡属性色为【力】
-        self.assertFalse(any(v.get("name") == "瓶中青芽" for v in eqs.values()))
+
+        # 瓶中青芽 cfg_id=36004 已实机日志+截图双实锤正式入库
+        self.assertIn("36004", eqs)
+        sprout = eqs["36004"]
+        self.assertEqual(sprout["name"], "瓶中青芽")
+        self.assertTrue(sprout["released"])
+        self.assertEqual(sprout["preferred_training"], "弹跳")
+        self.assertEqual(sprout["stat_id"], 102)
+        self.assertEqual(sprout["official_tag"], "得分手/动作")
+        self.assertEqual(sprout["action_card_style"], "力")
+        self.assertEqual(sprout["lv50_composite"], 165)
+        self.assertEqual(sprout["stat_tier"], "S")
+        self.assertNotEqual(sprout["community_tier"], "未上榜")
+        self.assertIn("近距落位1分钟", sprout["skill_summary"])
+        self.assertIn("背抵千钧+", sprout["skill_summary"])
+        self.assertIn("近距落位升2分钟", sprout["skill_summary"])
+
         build_script = os.path.join(BASE_DIR, "scripts", "build_equipment_guide_db.py")
         if os.path.isfile(build_script):
             import importlib.util
             spec = importlib.util.spec_from_file_location("build_equipment_guide_db", build_script)
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
+            self.assertEqual(mod.NEW_SEASON_EQUIP_STUBS["瓶中青芽"]["id"], 36004)
             self.assertEqual(mod.VERIFIED_ACTION_CARD_STYLES.get("瓶中青芽"), "力")
-            self.assertIn("近距落位1分钟", mod.CALIBRATED_73_BY_NAME["瓶中青芽"][6])
-            self.assertIn("背抵千钧+", mod.CALIBRATED_73_BY_NAME["瓶中青芽"][6])
-            self.assertIn("近距落位升2分钟", mod.CALIBRATED_73_BY_NAME["瓶中青芽"][6])
 
     def test_event_choices_preserved_and_incrementally_added(self):
         with open(os.path.join(BASE_DIR, "data", "event_choices.json"), encoding="utf-8") as f:

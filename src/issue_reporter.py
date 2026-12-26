@@ -822,6 +822,22 @@ def build_state_snapshot(state: Optional[dict], extra: Optional[dict] = None) ->
         snap["temperature"] = state.get("temperature")
         snap["temperature_tier"] = str(state.get("temperature_tier") or "")
         snap["witch_burst"] = bool(state.get("witch_burst", False))
+    try:
+        import local_ocr as _local_ocr
+
+        _od = _local_ocr.get_ocr_diagnostics()
+        snap["ocr_diag"] = {
+            "backend": str(_od.get("backend") or ""),
+            "last_error": str(_od.get("last_error") or ""),
+            "last_failure": str(_od.get("last_failure") or ""),
+            "disabled_reason": str(_od.get("disabled_reason") or ""),
+            "worker_last_error": str(_od.get("worker_last_error") or ""),
+            "calls": int(_od.get("calls") or 0),
+            "ok_calls": int(_od.get("ok_calls") or 0),
+            "fail_calls": int(_od.get("fail_calls") or 0),
+        }
+    except Exception:
+        pass
     if isinstance(extra, dict):
         snap.update(extra)
     return _sanitize_recursive(snap)

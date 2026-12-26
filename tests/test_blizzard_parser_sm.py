@@ -1371,6 +1371,50 @@ class TestBlizzardParserAndStateMachine(unittest.TestCase):
             self.assertEqual(len(wk_turns), 1)
             self.assertEqual(wk_turns[0]["state"]["gold"], 68)
 
+    def test_store_refresh_fallback_clears_stale_restock_tbl_without_wiping_gift_addition(self):
+        """跨期大换血刷店若局部包未显式携带 item_restock_tbl，必须兜底清零；同店新上架 31222 补给箱时严禁误清。"""
+        st = esm.make_initial_state()
+        st["chapter_cfg_id"] = 6
+        st["store_items"] = [
+            {"id": 31015, "num": 1, "price": 30},
+            {"id": 31020, "num": 1, "price": 100},
+            {"id": 31028, "num": 1, "price": 100},
+        ]
+        st["item_restock_tbl"] = {31015: 2, 31028: 1}
+        st["store_cur_buy_cnt"] = 4
+
+        # 1) 同店买满 5 件新增 31222 赠礼（无大换血）：item_restock_tbl 绝不被误清
+        tok_gift = (
+            "[EDU_MODEL] 更新育成数据 {\n"
+            "  edu_store_info = {\n"
+            "    items_data = {\n"
+            "      { edu_item_id = 31015, edu_item_num = 1, edu_item_price = 30 },\n"
+            "      { edu_item_id = 31020, edu_item_num = 1, edu_item_price = 100 },\n"
+            "      { edu_item_id = 31028, edu_item_num = 1, edu_item_price = 100 },\n"
+            "      { edu_item_id = 31222, edu_item_num = 1, edu_item_price = 0 }\n"
+            "    }\n"
+            "  }\n"
+            "}\n"
+        )
+        esm.update_state_from_token(st, tok_gift)
+        self.assertEqual(st["item_restock_tbl"], {31015: 2, 31028: 1})
+
+        # 2) 跨期刷新（3 件旧货下架、3 件新货上架且协议包未带 item_restock_tbl）：自动清零防残留
+        tok_refresh = (
+            "[EDU_MODEL] 更新育成数据 {\n"
+            "  edu_store_info = {\n"
+            "    items_data = {\n"
+            "      { edu_item_id = 31204, edu_item_num = 1, edu_item_price = 130 },\n"
+            "      { edu_item_id = 31202, edu_item_num = 1, edu_item_price = 150 },\n"
+            "      { edu_item_id = 31076, edu_item_num = 2, edu_item_price = 60 }\n"
+            "    }\n"
+            "  }\n"
+            "}\n"
+        )
+        esm.update_state_from_token(st, tok_refresh)
+        self.assertEqual(st["item_restock_tbl"], {})
+        self.assertEqual(st["store_cur_buy_cnt"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

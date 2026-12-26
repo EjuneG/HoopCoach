@@ -702,5 +702,290 @@ class TestSingleTruthWatermarkAndPruning(unittest.TestCase):
                 na.NOTE_OVERRIDES_FILE = orig_ov
 
 
+class TestIssue38RegressionGuards(unittest.TestCase):
+    """Issue #38 专项回归防线：队列优先级、模糊帧重试、静止防误停、指纹强绑隔离、HUD 掩码与诊断。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.matcher = nvs.get_default_avatar_matcher()
+        cls.matcher.ensure_loaded()
+
+    def test_async_ocr_priority_nick_before_stats_and_blurry_retry(self):
+        """PriorityQueue 下 nick 优先于排队的 stats；首帧模糊失败后清晰帧可限次重试转正（最多 3 次）。"""
+        import threading
+
+        # 1) 验证 nick 优先级高于 stats
+        gate = threading.Event()
+        order: list[str] = []
+
+        def _ordered_ocr(im, _lang=None):
+            w, _h = im.size
+            if w == 121:
+                order.append("nick")
+                return {"ok": True, "text": "九曜", "lines": ["九曜"]}
+            return {"ok": True, "text": "体能+70", "lines": ["体能+70"]}
+
+        def _fake_front_stats(*_a, **_kw):
+            gate.wait(timeout=2.0)
+            order.append("stats")
+            return {"stat_bonuses": {"104": 70}, "cap_bonuses": {}, "stat_ids": [104], "cap_ids": [], "position_sticker": "", "special_entries": []}
+
+        sess_p = nvs.NoteVisualScanSession(
+            avatar_matcher=self.matcher,
+            ocr_engine=local_ocr.LocalOcrEngine(backend=_ordered_ocr),
+            async_ocr=True,
+        )
+        try:
+            row1 = Image.new("RGB", (160, 28), (255, 255, 255))
+            nick_img = Image.new("RGB", (121, 28), (255, 255, 255))
+            with mock.patch.object(nvs, "read_real_card_front_stats", side_effect=_fake_front_stats):
+                # 先投递 3 个 stats（第 1 个被 worker 立即取出并阻塞在 gate，第 2/3 个留在队列），再投递 1 个 nick
+                for idx in range(3):
+                    c_st = {"actor_id": 1001 + idx, "score": 600 + idx, "rank": 7, "_stat_crops": (row1, None, None, None)}
+                    sess_p.buckets["own"].cards[f"own:{1001 + idx}:{600 + idx}"] = {"actor_id": 1001 + idx, "score": 600 + idx, "rank": 7}
+                    sess_p._enqueue_async_ocr("own", f"own:{1001 + idx}:{600 + idx}", c_st)
+                time.sleep(0.05)
+                fp = "v_nick_1122334455667788"
+                c_nk = {"actor_id": 1029, "score": 475, "rank": 7, "friend": fp, "nickname_fingerprint": fp, "_nick_crop": nick_img}
+                sess_p.buckets["friend"].cards[f"friend:{fp}:1029:475"] = {
+                    "actor_id": 1029, "score": 475, "rank": 7, "friend": fp, "nickname_fingerprint": fp, "nickname_is_fallback": True
+                }
+                sess_p._enqueue_async_ocr("friend", f"friend:{fp}:1029:475", c_nk)
+                gate.set()
+                sess_p.flush_async_ocr(timeout=3.0)
+
+            self.assertIn("nick", order)
+            # 第 1 个 stats 已在 worker 跑，排队的第 2、3 个 stats 必须排在 nick 之后
+            self.assertLess(order.index("nick"), len(order) - 1)
+            self.assertEqual([c["friend"] for c in sess_p.buckets["friend"].cards.values()], ["九曜"])
+        finally:
+            gate.set()
+            sess_p.close()
+            # 验证重复调用 close() 幂等且绝不触发 PriorityQueue 同序 NoneType 比较异常
+            sess_p.close()
+
+        # 2) 首帧模糊 OCR 返回空 -> 第 2 帧清晰重投成功转正；连续失败 3 次后停止重试
+        attempts_ok = {"n": 0}
+
+        def _flaky_ocr(_im, _lang=None):
+            attempts_ok["n"] += 1
+            if attempts_ok["n"] == 1:
+                return {"ok": False, "text": "", "lines": [], "error": "blurry_empty"}
+            return {"ok": True, "text": "风波糖藕鱼", "lines": ["风波糖藕鱼"]}
+
+        sess_r = nvs.NoteVisualScanSession(
+            avatar_matcher=self.matcher,
+            ocr_engine=local_ocr.LocalOcrEngine(backend=_flaky_ocr),
+            async_ocr=True,
+        )
+        try:
+            fp_r = "v_nick_737373237c40c000"
+            nc1 = Image.new("RGB", (140, 30), (240, 240, 240))
+            nc2 = Image.new("RGB", (140, 30), (255, 255, 255))
+            f1 = make_mock_frame([{
+                "actor_id": 1029, "actor_name": "羽濑川", "score": 475, "rank": 7, "border_rank": 7,
+                "confidence": 0.9, "friend": fp_r, "nickname_fingerprint": fp_r,
+                "nickname_is_fallback": True, "_nick_crop": nc1, "row": 0, "col": 0,
+            }], view_type="formation_train_note_select_view", bucket="friend", full_screen_capacity=4)
+            f2 = make_mock_frame([{
+                "actor_id": 1029, "actor_name": "羽濑川", "score": 475, "rank": 7, "border_rank": 7,
+                "confidence": 0.92, "friend": fp_r, "nickname_fingerprint": fp_r,
+                "nickname_is_fallback": True, "_nick_crop": nc2, "row": 0, "col": 0,
+            }], view_type="formation_train_note_select_view", bucket="friend", full_screen_capacity=4)
+            with mock.patch.object(nvs, "scan_note_frame", side_effect=[f1, f2]):
+                sess_r.feed_image(make_solid_img(10, (1920, 1080)))
+                sess_r.flush_async_ocr(timeout=2.0)
+                self.assertEqual([c["friend"] for c in sess_r.buckets["friend"].cards.values()], [fp_r])
+                sess_r.feed_image(make_solid_img(20, (1920, 1080)))
+                sess_r.flush_async_ocr(timeout=2.0)
+                self.assertEqual([c["friend"] for c in sess_r.buckets["friend"].cards.values()], ["风波糖藕鱼"])
+        finally:
+            sess_r.close()
+
+        # 3) 连续失败 3 次达上限后不再无限重投
+        fail_cnt = {"n": 0}
+
+        def _always_fail(_im, _lang=None):
+            fail_cnt["n"] += 1
+            return {"ok": False, "text": "", "lines": [], "error": "empty"}
+
+        sess_cap = nvs.NoteVisualScanSession(
+            avatar_matcher=self.matcher,
+            ocr_engine=local_ocr.LocalOcrEngine(backend=_always_fail),
+            async_ocr=True,
+        )
+        try:
+            fp_c = "v_nick_abcdef0123456789"
+            nc = Image.new("RGB", (140, 30), (245, 245, 245))
+            frames = [
+                make_mock_frame([{
+                    "actor_id": 1029, "actor_name": "羽濑川", "score": 475, "rank": 7, "border_rank": 7,
+                    "confidence": 0.9, "friend": fp_c, "nickname_fingerprint": fp_c,
+                    "nickname_is_fallback": True, "_nick_crop": nc, "row": 0, "col": 0,
+                }], view_type="formation_train_note_select_view", bucket="friend", full_screen_capacity=4)
+                for _ in range(5)
+            ]
+            with mock.patch.object(nvs, "scan_note_frame", side_effect=frames):
+                for idx in range(5):
+                    sess_cap.feed_image(make_solid_img(30 + idx * 10, (1920, 1080)))
+                    sess_cap.flush_async_ocr(timeout=2.0)
+            self.assertEqual(fail_cnt["n"], 3)
+        finally:
+            sess_cap.close()
+
+    def test_static_frame_rescan_rejects_dirty_bottom_flag_and_confirms_true_bottom(self):
+        """静止帧绝不复读上一帧脏 frame_at_bottom 锁死自动停；实机 single_screen_complete 需触底确认。"""
+        c1 = {"actor_id": 1007, "actor_name": "闪堂", "score": 605, "rank": 7, "border_rank": 7, "confidence": 0.92, "row": 0, "col": 0, "bucket": "own"}
+        c2 = {"actor_id": 1030, "actor_name": "真崎", "score": 520, "rank": 6, "border_rank": 6, "confidence": 0.90, "row": 0, "col": 1, "bucket": "own"}
+        im = make_solid_img(5, (1920, 1080))
+
+        # 1) 第 1 帧滚屏误报 frame_at_bottom=True -> 第 2 帧静止触发原地重扫返回 False -> streak 清零不锁死
+        f_dirty_bottom = make_mock_frame([c1, c2], layout_mode="real_4line", full_screen_capacity=12)
+        f_dirty_bottom["frame_at_bottom"] = True
+        f_clean_not_bottom = make_mock_frame([c1, c2], layout_mode="real_4line", full_screen_capacity=12)
+        f_clean_not_bottom["frame_at_bottom"] = False
+
+        sess = nvs.NoteVisualScanSession(avatar_matcher=self.matcher, boundary_confirm_frames=2, async_ocr=False)
+        with mock.patch.object(nvs, "scan_note_frame", side_effect=[f_dirty_bottom, f_clean_not_bottom]):
+            sess.feed_image(im, view_type="train_note_main_view_v2")
+            self.assertEqual(sess.buckets["own"].bottom_streak, 1)
+            self.assertFalse(sess.buckets["own"].at_list_bottom)
+            # 同一张静止图喂入 -> 穿透静态跳过重扫，澄清不是触底！
+            sess.feed_image(im, view_type="train_note_main_view_v2")
+            self.assertEqual(sess.buckets["own"].bottom_streak, 0)
+            self.assertFalse(sess.buckets["own"].at_list_bottom)
+            self.assertFalse(sess.is_bucket_authoritative("own"))
+
+        # 2) 真触底停手：原地重扫再次返回 frame_at_bottom=True -> 正常确认触底亮绿
+        f_true_bottom = make_mock_frame([c1, c2], layout_mode="real_4line", full_screen_capacity=12)
+        f_true_bottom["frame_at_bottom"] = True
+        sess_ok = nvs.NoteVisualScanSession(avatar_matcher=self.matcher, boundary_confirm_frames=2, async_ocr=False)
+        with mock.patch.object(nvs, "scan_note_frame", side_effect=[f_true_bottom, f_true_bottom]):
+            sess_ok.feed_image(im, view_type="train_note_main_view_v2")
+            self.assertFalse(sess_ok.buckets["own"].at_list_bottom)
+            sess_ok.feed_image(im, view_type="train_note_main_view_v2")
+            self.assertTrue(sess_ok.buckets["own"].at_list_bottom)
+            self.assertTrue(sess_ok.is_bucket_authoritative("own"))
+
+        # 3) 实机 real_4line 借用栏首帧少检出卡但 frame_at_bottom=False，严禁一帧锁绿 single_screen_complete
+        f_partial_fr = make_mock_frame([
+            {"actor_id": 1029, "actor_name": "羽濑川", "score": 475, "rank": 7, "border_rank": 7,
+             "confidence": 0.9, "friend": "九曜", "row": 0, "col": 0},
+        ], view_type="formation_train_note_select_view", bucket="friend", layout_mode="real_4line", full_screen_capacity=4)
+        f_partial_fr["frame_at_bottom"] = False
+        sess_fr = nvs.NoteVisualScanSession(avatar_matcher=self.matcher, async_ocr=False)
+        with mock.patch.object(nvs, "scan_note_frame", return_value=f_partial_fr):
+            sess_fr.feed_image(im, view_type="formation_train_note_select_view")
+            self.assertFalse(sess_fr.buckets["friend"].single_screen_complete)
+            self.assertFalse(sess_fr.is_bucket_authoritative("friend"))
+
+    def test_borrow_same_actor_score_distant_fingerprints_never_cross_bind(self):
+        """同 (actor_id, score) 若双方均有指纹且距离 >20 bit，会话规范化与入库均严禁强绑串人。"""
+        fp_a = "v_nick_0000000000000000"
+        fp_b = "v_nick_ffffffffffffffff"
+        sess = nvs.NoteVisualScanSession(avatar_matcher=self.matcher, async_ocr=False)
+        f1 = make_mock_frame([{
+            "actor_id": 1029, "actor_name": "羽濑川", "score": 475, "rank": 7, "border_rank": 7,
+            "confidence": 0.9, "friend": "张三", "nickname_fingerprint": fp_a, "nickname_is_fallback": False, "row": 0, "col": 0,
+        }], view_type="formation_train_note_select_view", bucket="friend", full_screen_capacity=4)
+        f2 = make_mock_frame([{
+            "actor_id": 1029, "actor_name": "羽濑川", "score": 475, "rank": 7, "border_rank": 7,
+            "confidence": 0.9, "friend": fp_b, "nickname_fingerprint": fp_b, "nickname_is_fallback": True, "row": 0, "col": 0,
+        }], view_type="formation_train_note_select_view", bucket="friend", full_screen_capacity=4)
+        with mock.patch.object(nvs, "scan_note_frame", side_effect=[f1, f2]):
+            sess.feed_image(make_solid_img(1, (1920, 1080)))
+            sess.feed_image(make_solid_img(2, (1920, 1080)))
+        friends = {c["friend"] for c in sess.buckets["friend"].cards.values()}
+        self.assertEqual(friends, {"张三", fp_b})
+
+        with tempfile.TemporaryDirectory() as td:
+            pool_file = os.path.join(td, "note_pool.json")
+            with open(pool_file, "w", encoding="utf-8") as f:
+                json.dump({
+                    "owned_actors": [], "own_notes": {},
+                    "borrowed_notes": {
+                        "v_borrow_a": {
+                            "note_id": "v_borrow_a", "actor_id": 1029, "actor_name": "羽濑川",
+                            "rank": 7, "score": 475, "friend": "张三", "nickname_fingerprint": fp_a,
+                            "precision_layer": "visual_front", "borrow_sources": ["friend"],
+                        }
+                    },
+                    "nickname_bindings": {}, "archived_ids": [],
+                }, f, ensure_ascii=False)
+            na.merge_visual_note_scan(
+                [{
+                    "actor_id": 1029, "actor_name": "羽濑川", "score": 475, "rank": 7,
+                    "friend": fp_b, "nickname_fingerprint": fp_b, "borrow_sources": ["friend"],
+                }],
+                bucket="friend", authoritative_sweep=False, pool_file=pool_file,
+            )
+            with open(pool_file, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            self.assertNotIn(fp_b, saved.get("nickname_bindings") or {})
+            self.assertEqual(len(saved["borrowed_notes"]), 2)
+
+    def test_hud_and_terminal_mask_v_nick_and_issue_reporter_ocr_diag(self):
+        """HUD/终端绝不裸露 v_nick_*，且 issue_reporter 状态快照附带脱敏 ocr_diag 与跟拍停机原因。"""
+        import dashboard_server
+        import issue_reporter
+
+        adv = {
+            "character": {"id": 1012, "short_name": "望月", "show_name": "望月", "best_pos": "SG 分卫"},
+            "rec_stats": [101, 106],
+            "rec_stats_str": "投射/意识",
+            "borrow_combos": [{
+                "total_compat": 42, "rank_name": "彩", "level": 6, "learn_times": 3,
+                "trig_min": 5, "trig_max": 10, "expected_triggers": 7.5, "compat_tier_note": "",
+                "r1": 20, "r2": 22, "b1": 0, "b2": 0,
+                "note1": {"actor_name": "真崎", "score": 520, "rank": 7, "stat_bonuses": {}, "cap_bonuses": {}, "special_entries": []},
+                "note2": {
+                    "actor_name": "羽濑川", "score": 475, "rank": 7,
+                    "friend": "v_nick_737373237c40c000",
+                    "stat_bonuses": {}, "cap_bonuses": {}, "special_entries": [],
+                },
+            }],
+            "pure_own_combos": [],
+            "scout_targets": [],
+            "auto_breeders": {},
+        }
+        mk = na.format_character_note_advice_hud_markup(adv)
+        self.assertNotIn("v_nick_", mk)
+        self.assertIn("待识名", mk)
+        self.assertEqual(adv["pregame_card"]["rows"][0]["friend"], "待识名")
+
+        term = na.format_character_note_advice_terminal(adv)
+        self.assertNotIn("v_nick_", term)
+        self.assertIn("待识名", term)
+
+        snap = issue_reporter.build_state_snapshot({"round": 10})
+        self.assertIn("ocr_diag", snap)
+        self.assertIsInstance(snap["ocr_diag"], dict)
+        self.assertIn("backend", snap["ocr_diag"])
+        self.assertIn("disabled_reason", snap["ocr_diag"])
+
+        # 验证 DashboardEngine._build_note_live_snapshot 区分 auto_stop_reason 与缺语言包温和提示
+        ds = dashboard_server.DashboardEngine.__new__(dashboard_server.DashboardEngine)
+        ds.chars = {}
+        fake_state = {
+            "active": False, "finalizing": False, "min_rank": 6,
+            "started_at": 100.0, "finished_at": 460.0, "valid_frames": 20,
+            "auto_stopped": True, "auto_stop_reason": "timeout",
+            "last_error": "", "commit_result": {"ok": True},
+            "session": None,
+            "status": {
+                "counts": {"own": 12, "friend": 5, "guild": 0},
+                "tier_counts": {"rainbow": 10, "red": 7, "gold": 0},
+                "three_lights": {},
+                "detail_updates_count": 0,
+            },
+        }
+        with mock.patch.object(local_ocr, "get_ocr_diagnostics", return_value={"language_unavailable": True}):
+            out = ds._build_note_live_snapshot(fake_state)
+        self.assertEqual(out["auto_stop_reason"], "timeout")
+        self.assertTrue(out["ocr_language_unavailable"])
+        self.assertIn("时长上限", out["phase_hint"])
+        self.assertIn("语言包", out["phase_hint"])
+
+
 if __name__ == "__main__":
     unittest.main()
