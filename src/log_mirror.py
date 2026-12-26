@@ -361,9 +361,35 @@ class LiveLogMirror:
 
         # 跟踪剧情加载事件 ID 与名称（同步标记哨子 70/100 熟练度事件与薪火之灯 50/70/100 专属事件已触发）
         if "[EDU_MODEL]_LoadStory:" in line:
+            if record_events:
+                events.append({
+                    "kind": "story_finalize_learn",
+                    "post_state": {
+                        "ps": int(self.state.get("ps", 0) or 0),
+                        "gold": int(self.state.get("gold", 0) or 0),
+                        "props": dict(self.state.get("props") or {}),
+                        "prop_max": dict(self.state.get("prop_max") or {}),
+                    },
+                })
             sm = re.search(r"\[EDU_MODEL\]_LoadStory:\s+(\d+)\s+([^\s\t\r\n]+)", line)
             if sm:
                 apply_load_story_event(self.state, sm.group(1), sm.group(2))
+
+        if record_events and "[SCENARIO]触发事件效果:" in line:
+            efm = re.search(r"\[SCENARIO\]触发事件效果:\s*(\d+)", line)
+            if efm:
+                events.append({"kind": "story_effect_id", "eff_id": int(efm.group(1))})
+
+        if record_events and "[EDU_MODEL]_SwitchState 离开状态:" in line and re.search(r"离开状态:\s+2\b", line):
+            events.append({
+                "kind": "story_finalize_learn",
+                "post_state": {
+                    "ps": int(self.state.get("ps", 0) or 0),
+                    "gold": int(self.state.get("gold", 0) or 0),
+                    "props": dict(self.state.get("props") or {}),
+                    "prop_max": dict(self.state.get("prop_max") or {}),
+                },
+            })
 
         # 跟踪商店购买、新局重置、平日训练/休息训次推进与关键 RPC 生命周期
         if "request_call:" in line and "education." in line:
@@ -383,6 +409,25 @@ class LiveLogMirror:
                     am_init = re.search(r"\b(?:initactor_cfg_id|initactor_id|actor_cfg_id)\s*=\s*(\d+)", line)
                     if am_init:
                         self._set_cur_main_actor_id(int(am_init.group(1)))
+                elif rpc_name == "education.cs_event_branch":
+                    if record_events:
+                        bm_ev = re.search(r"branch_idx\s*=\s*(\d+)", line)
+                        cur_st_ev = self.state.get("cur_story")
+                        if bm_ev and cur_st_ev:
+                            sv_ocr_snap = self.state.get("story_visual_ocr")
+                            events.append({
+                                "kind": "story_branch_chosen",
+                                "ev_id": str(cur_st_ev[0]),
+                                "ev_name": str(cur_st_ev[1]),
+                                "br_idx": bm_ev.group(1),
+                                "snap_state": {
+                                    "ps": int(self.state.get("ps", 0) or 0),
+                                    "gold": int(self.state.get("gold", 0) or 0),
+                                    "props": dict(self.state.get("props") or {}),
+                                    "prop_max": dict(self.state.get("prop_max") or {}),
+                                    "story_visual_ocr": dict(sv_ocr_snap) if isinstance(sv_ocr_snap, dict) else None,
+                                },
+                            })
                 elif rpc_name == "education.cs_buy_edu_item":
                     self.state["store_buy_pending"] = True
                     bm = re.search(r"buy_num\s*=\s*(\d+),\s*store_item_id\s*=\s*(\d+)", line)

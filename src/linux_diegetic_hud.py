@@ -4504,6 +4504,53 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
         if prev_pend and hud and hasattr(hud, "refresh_scene_overlay"):
             hud.refresh_scene_overlay(state)
 
+    # 剧情事件选项白底胶囊按需 OCR 控制器（球星卡升级数值动态真值 + 任意未知/反序事件自动识别）
+    story_ocr_lock = threading.Lock()
+    pending_story_ocr_result: list[tuple[str, int, dict]] = []
+    story_choice_auto_capture = None
+    try:
+        from story_visual_parser import (
+            StoryChoiceAutoCaptureController,
+            StoryEventLearner,
+            apply_visual_story_choice_to_state,
+            should_trigger_story_visual_ocr,
+        )
+
+        def _is_linux_story_choice_pending(ev_id_s: str, expected_seq: int) -> bool:
+            cur_st = state.get("cur_story")
+            return bool(
+                state.get("in_story_choice")
+                and cur_st
+                and str(cur_st[0]) == str(ev_id_s)
+                and int(state.get("story_choice_seq", 0) or 0) == int(expected_seq)
+            )
+
+        def _on_linux_story_ocr_resolved(ev_id_s: str, ev_seq: int, parsed: dict) -> None:
+            with story_ocr_lock:
+                pending_story_ocr_result.clear()
+                pending_story_ocr_result.append((str(ev_id_s), int(ev_seq), dict(parsed)))
+
+        story_choice_auto_capture = StoryChoiceAutoCaptureController(
+            on_resolved=_on_linux_story_ocr_resolved,
+            is_event_still_pending=_is_linux_story_choice_pending,
+        )
+    except Exception:
+        story_choice_auto_capture = None
+        StoryEventLearner = None  # type: ignore
+        apply_visual_story_choice_to_state = None  # type: ignore
+        should_trigger_story_visual_ocr = None  # type: ignore
+
+    def _sync_linux_story_auto_capture() -> None:
+        if story_choice_auto_capture is None or should_trigger_story_visual_ocr is None:
+            return
+        if state.get("in_story_choice") and state.get("cur_story"):
+            sid, sname = state["cur_story"]
+            shared_kind = classify_shared_story_event(str(sid), str(sname), state=state)
+            if should_trigger_story_visual_ocr(str(sid), str(sname), state, event_db, shared_kind=shared_kind):
+                story_choice_auto_capture.trigger_for_story(str(sid), int(state.get("story_choice_seq", 0) or 0))
+                return
+        story_choice_auto_capture.cancel_pending()
+
     def trigger_skill_choice_advice(force: bool = False):
         nonlocal last_rendered_skill_sig
         sk_list = state.get("cur_skill_choices") or []
@@ -4839,96 +4886,16 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
         print(f"⚠️ [星奈军师] 启动初始面板恢复异常（已忽略并继续监听）: {init_err}")
 
     buf = ""
-    pending_event_learn = None  # {ev_id, ev_name, br_idx, snap_ps, snap_gold, snap_props, snap_max, eff_id}
+    story_event_learner = StoryEventLearner() if StoryEventLearner is not None else None
 
     def finalize_event_learn():
-        nonlocal pending_event_learn
-        if not pending_event_learn:
-            return
-        info = pending_event_learn
-        pending_event_learn = None
-        ev_id = str(info["ev_id"])
-        ev_name = info["ev_name"]
-        # R10 集训、R36 许愿、角色/经理技能事件 100% 由通用模板托管，禁止按角色重复回写脏条目
-        if classify_shared_story_event(ev_id, ev_name, state=state) in SHARED_TEMPLATE_NO_PERSIST_TYPES:
-            return
-        br_idx = str(info["br_idx"])
-        d_ps = state["ps"] - info["snap_ps"]
-        d_gold = state.get("gold", 0) - info["snap_gold"]
-        d_props = {
-            str(k): state["props"][k] - info["snap_props"].get(k, 0)
-            for k in state["props"]
-            if 0 < abs(state["props"][k] - info["snap_props"].get(k, 0)) < 250
-        }
-        d_max = {
-            str(k): state["prop_max"][k] - info["snap_max"].get(k, 0)
-            for k in state["prop_max"]
-            if 0 < abs(state["prop_max"][k] - info["snap_max"].get(k, 0)) < 250
-        }
-        rec = event_db.setdefault(ev_id, {"name": ev_name, "branches": {}})
-        rec["name"] = ev_name
-        br_entry = rec["branches"].setdefault(
-            br_idx,
-            {"count": 0, "effect_id": info.get("eff_id"), "ps": 0, "coins": 0, "props": {}, "max_props": {}},
-        )
-        br_entry["count"] = int(br_entry.get("count", 0)) + 1
-        if info.get("eff_id") is not None:
-            br_entry["effect_id"] = info["eff_id"]
-        has_any_gain = bool(
-            br_entry.get("props")
-            or br_entry.get("random_prop")
-            or br_entry.get("max_props")
-            or br_entry.get("random_max_prop")
-        )
-        if d_ps < 0 and not d_props and not d_max and has_any_gain:
-            br_entry["fail_ps"] = min(int(br_entry.get("fail_ps", 0) or 0), d_ps)
-            br_entry["ps"] = 0
-            br_entry.setdefault("win_rate", 0.50)
-        elif d_ps == 0 and (d_props or d_max) and int(br_entry.get("ps", 0) or 0) < 0 and not br_entry.get("props") and not br_entry.get("random_prop"):
-            br_entry["fail_ps"] = int(br_entry["ps"])
-            br_entry["ps"] = 0
-            br_entry.setdefault("win_rate", 0.50)
-        elif d_ps != 0 and abs(d_ps) > abs(br_entry.get("ps", 0)) and not br_entry.get("fail_ps"):
-            br_entry["ps"] = d_ps
-        if d_gold != 0 and abs(d_gold) > abs(br_entry.get("coins", 0)):
-            br_entry["coins"] = d_gold
-        if len(d_props) == 1 and "许愿" not in ev_name:
-            pk, pv = next(iter(d_props.items()))
-            if pv > 0 and (br_entry.get("random_prop") or (br_entry.get("props") and pk not in br_entry["props"])):
-                prev_p = max((abs(int(v)) for v in br_entry.get("props", {}).values()), default=0)
-                br_entry["random_prop"] = max(int(br_entry.get("random_prop", 0) or 0), prev_p, pv)
-                br_entry["props"] = {}
-                br_entry.pop("est_stat_ev", None)
-            elif abs(pv) > abs(br_entry.setdefault("props", {}).get(pk, 0)):
-                br_entry["props"][pk] = pv
-                br_entry.pop("est_stat_ev", None)
-        else:
-            for pk, pv in d_props.items():
-                if abs(pv) > abs(br_entry.setdefault("props", {}).get(pk, 0)):
-                    br_entry["props"][pk] = pv
-                    br_entry.pop("est_stat_ev", None)
-
-        if len(d_max) == 1:
-            mk, mv = next(iter(d_max.items()))
-            eid_int = int(ev_id) if ev_id.isdigit() else 0
-            if mv > 0 and (
-                eid_int in (70, 71)
-                or br_entry.get("random_max_prop")
-                or (br_entry.get("max_props") and mk not in br_entry["max_props"])
-            ):
-                prev_m = max((abs(int(v)) for v in br_entry.get("max_props", {}).values()), default=0)
-                br_entry["random_max_prop"] = max(int(br_entry.get("random_max_prop", 0) or 0), prev_m, mv)
-                br_entry["max_props"] = {}
-                br_entry.pop("est_stat_ev", None)
-            elif abs(mv) > abs(br_entry.setdefault("max_props", {}).get(mk, 0)):
-                br_entry["max_props"][mk] = mv
-                br_entry.pop("est_stat_ev", None)
-        else:
-            for mk, mv in d_max.items():
-                if abs(mv) > abs(br_entry.setdefault("max_props", {}).get(mk, 0)):
-                    br_entry["max_props"][mk] = mv
-                    br_entry.pop("est_stat_ev", None)
-        save_event_db(event_db)
+        if story_event_learner is not None:
+            story_event_learner.finalize(
+                state,
+                event_db,
+                classify_fn=classify_shared_story_event,
+                save_fn=save_event_db,
+            )
 
     last_cfg_check_ts = 0.0
     last_dir_scan_ts = 0.0
@@ -4936,7 +4903,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
     last_pool_check_ts = 0.0
 
     def poll_log():
-        nonlocal f, latest_log, buf, partial_line, pending_event_learn
+        nonlocal f, latest_log, buf, partial_line
         nonlocal cur_pre_edu_cid, note_pool, note_pool_mtime, last_rendered_skill_sig
         nonlocal hud_cfg, hud_cfg_mtime, last_train_cmds
         nonlocal last_cfg_check_ts, last_dir_scan_ts, last_dir_mtime, last_pool_check_ts
@@ -5014,7 +4981,26 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
 
             ui_mode_dirty = False
 
-            # 消费按需连抽 3 卡视觉识别回调（主线程安全回填，绝不阻塞抓屏或日志监听）
+            # 消费按需连抽 3 卡与剧情白底胶囊视觉识别回调（主线程安全回填，绝不阻塞抓屏或日志监听）
+            story_ocr_payload = None
+            with story_ocr_lock:
+                if pending_story_ocr_result:
+                    story_ocr_payload = pending_story_ocr_result.pop()
+            if story_ocr_payload is not None and apply_visual_story_choice_to_state is not None:
+                ev_id_s, ev_seq_s, parsed_s = story_ocr_payload
+                if apply_visual_story_choice_to_state(state, ev_id_s, ev_seq_s, parsed_s):
+                    ev_cur = state.get("cur_story") or (ev_id_s, "")
+                    adv_s = evaluate_story_event(str(ev_cur[0]), str(ev_cur[1]), state, strategy, event_db)
+                    ms_s = float((parsed_s or {}).get("elapsed_ms", 0.0) or 0.0)
+                    print("\n" + "-" * 78)
+                    print(f"👁️ 【剧情白底胶囊实拍补全：《{ev_cur[1]}》(ID:{ev_cur[0]}) ({ms_s:.0f}ms)】当前精力: {state['ps']}/{get_ps_max(state)}")
+                    for ol in adv_s["opt_lines"]:
+                        print(f"  {ol}")
+                    print(f"  {adv_s['recommendation']}")
+                    print("-" * 78)
+                    if hud:
+                        hud.render_story_choice(state, adv_s)
+
             ocr_payload = None
             blz_ocr_payloads: list[tuple[tuple, dict, dict]] = []
             blz_ocr_finished: list[tuple[tuple, dict]] = []
@@ -5215,7 +5201,10 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
 
                 if "request_call:" in line and "education.cs_start_education" in line:
                     cur_pre_edu_cid = None
-                    pending_event_learn = None
+                    if story_event_learner is not None:
+                        story_event_learner.reset()
+                    if story_choice_auto_capture is not None:
+                        story_choice_auto_capture.cancel_pending()
                     last_rendered_skill_sig = None
                     skill_state_buf[0] = ""
                     last_train_cmds = []
@@ -5308,25 +5297,23 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
 
                 if "request_call:" in line and "education.cs_event_branch" in line:
                     bm = re.search(r"branch_idx\s*=\s*(\d+)", line)
-                    if bm and state.get("cur_story"):
-                        pending_event_learn = {
-                            "ev_id": state["cur_story"][0],
-                            "ev_name": state["cur_story"][1],
-                            "br_idx": bm.group(1),
-                            "snap_ps": state["ps"],
-                            "snap_gold": state.get("gold", 0),
-                            "snap_props": dict(state["props"]),
-                            "snap_max": dict(state["prop_max"]),
-                            "eff_id": None,
-                        }
+                    if bm and state.get("cur_story") and story_event_learner is not None:
+                        story_event_learner.on_branch_selected(
+                            state["cur_story"][0],
+                            state["cur_story"][1],
+                            bm.group(1),
+                            state,
+                        )
+                    _sync_linux_story_auto_capture()
 
-                if "[SCENARIO]触发事件效果:" in line and pending_event_learn:
+                if "[SCENARIO]触发事件效果:" in line and story_event_learner is not None:
                     efm = re.search(r"\[SCENARIO\]触发事件效果:\s*(\d+)", line)
                     if efm:
-                        pending_event_learn["eff_id"] = int(efm.group(1))
+                        story_event_learner.on_effect_id(int(efm.group(1)))
 
                 if "[EDU_MODEL]_SwitchState 离开状态:" in line and re.search(r"离开状态:\s+2\b", line):
                     finalize_event_learn()
+                    _sync_linux_story_auto_capture()
 
                 if "[SCENARIO]进入选择节点" in line:
                     invalidate_http_scorer()
@@ -5341,6 +5328,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     if hud:
                         hud.render_story_choice(state, adv)
                         ui_mode_dirty = False
+                    _sync_linux_story_auto_capture()
 
                 tok = extract_complete_edu_model_token(buf, line) if buf else None
                 if tok:
@@ -5543,6 +5531,11 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     gacha_chain_auto_capture.close()
                 except Exception:
                     pass
+            if story_choice_auto_capture is not None:
+                try:
+                    story_choice_auto_capture.close()
+                except Exception:
+                    pass
             hud.close_cleanly(quit_main_loop=False)
             try:
                 f.close()
@@ -5580,6 +5573,11 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
             if gacha_chain_auto_capture is not None:
                 try:
                     gacha_chain_auto_capture.close()
+                except Exception:
+                    pass
+            if story_choice_auto_capture is not None:
+                try:
+                    story_choice_auto_capture.close()
                 except Exception:
                     pass
             try:

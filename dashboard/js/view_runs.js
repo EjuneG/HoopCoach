@@ -767,9 +767,10 @@ export function renderSingleRunDetail(d, { animate = false } = {}) {
   const wdList = d.weekday_timeline || [];
   const hasLuckCol = wdList.some((t) => t.actual_stat_gain_est != null);
   const hasTempCol = wdList.some((t) => t.temperature != null);
+  const hasWeekdayOuting = wkList.some((w) => w.is_weekday_outing);
   const timelineHtml = d.has_archive ? `
     <details class="fold-block">
-      <summary>展开 7 周周末决策记录（${wkList.length} 条）</summary>
+      <summary>展开 7 周${hasWeekdayOuting ? "周末/野上外出" : "周末"}决策记录（${wkList.length} 条）</summary>
       <div class="table-wrap" tabindex="0" role="region" aria-label="周末决策记录表" style="margin-top:10px">
         <table class="data-table">
           <thead><tr><th>周次</th><th>体力 / 金币</th><th>实际行动</th><th>吻合</th><th>军师首选</th></tr></thead>

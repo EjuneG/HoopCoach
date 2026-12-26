@@ -903,6 +903,61 @@ class TestBlizzardArchiveReplayer(unittest.TestCase):
                 self.assertEqual(os.stat(r1_arch).st_mtime_ns, r1_mtime_1, "已完赛第 1 局归档文件不应被覆盖写盘")
                 self.assertEqual(sorted(r["final_rank"] for r in runs2), [7420, 8120])
 
+    def test_nogami_friday_weekday_outing_captured_without_slot_false_positive(self):
+        """第 4 刀回归：run_replayer 补采野上周五额外出行 (round_type=1) 进 weekend_timeline，同时绝不误录常规平日训练与老虎机特殊扭蛋。"""
+        parts = [
+            "request_call:    education.cs_start_education    {chapter_cfg_id = 6}\n",
+        ]
+        # R1~R3 常规平日训练 + R4 老虎机特殊扭蛋 (20001) -> 绝不可录入 weekend_turns
+        for er_i in (1, 2, 3):
+            parts.append(_make_blizzard_train_block(chapter_cfg_id=6, exp_round=er_i, round_type=1, temperature=-28))
+            parts.append("request_call:    education.cs_train    {cmd_idx = 1}\n")
+        parts.extend([
+            _make_blizzard_train_block(chapter_cfg_id=6, exp_round=4, round_type=1, temperature=-25, include_team_building=True)
+            .replace("team_building_cfg_id = 30052", "team_building_cfg_id = 20001")
+            .replace("team_building_cfg_id = 30065", "team_building_cfg_id = 20002")
+            .replace("team_building_cfg_id = 30070", "team_building_cfg_id = 20003"),
+            "request_call:    education.cs_train    {cmd_idx = 1}\n",
+            # R5 周五野上额外出行 (round_type=1, 常规 30xxx 扭蛋池): 先看商业街再退出，改选重打工 (10, 105)
+            _make_blizzard_train_block(chapter_cfg_id=6, exp_round=5, round_type=1, temperature=-18, include_team_building=True),
+            "request_call:    education.cs_select_edu_activity    {building_cfg_id = 12,selection_cfg_id = 17}\n",
+            "request_call:    education.cs_exit_state    {state = 11}\n",
+            "request_call:    education.cs_select_edu_activity    {building_cfg_id = 10,selection_cfg_id = 105}\n",
+            # R6 周六正常外出选商业街买 1 号蛋
+            _make_blizzard_train_block(chapter_cfg_id=6, exp_round=6, round_type=2, temperature=-16, include_team_building=True),
+            "request_call:    education.cs_select_edu_activity    {building_cfg_id = 12,selection_cfg_id = 17}\n",
+            "request_call:    education.cs_select_team_building    {\n  index = 1,\n  is_choose = true\n}\n",
+        ])
+        for er_i in range(8, 22):
+            parts.append(_make_blizzard_train_block(chapter_cfg_id=6, exp_round=er_i, round_type=1, temperature=-16))
+            parts.append("request_call:    education.cs_train    {cmd_idx = 2}\n")
+        parts.append("[12-27 01:00:00]:[INFO]    dispatch:    education.sc_education_result    {\n  new_rank = 9999,\n}\n")
+        seg = "".join(parts)
+        _, _, wk_all, _ = rr.parse_run_all_from_text(seg)
+        wk_only = rr.parse_weekend_turns_from_text(seg)
+        self.assertEqual(len(wk_all), 2)
+        self.assertEqual(len(wk_only), 2)
+        self.assertEqual(wk_all[0]["state"]["exp_round"], 5)
+        self.assertEqual(wk_all[0]["state"]["round_type"], 1)
+        self.assertTrue(wk_all[0]["state"]["weekday_outing"])
+        self.assertEqual(wk_all[0]["chosen_act"], (10, 105))
+        self.assertEqual(wk_all[1]["state"]["exp_round"], 6)
+        self.assertEqual(wk_all[1]["chosen_act"], (12, 17))
+        self.assertEqual(wk_only[0]["chosen_act"], (10, 105))
+
+        res = az.build_single_run_archive(
+            {"log": "nogami_fri.txt", "end_log": "nogami_fri.txt", "run_index": 1, "seg": seg},
+            seq_no=1,
+            lc=lc,
+            strategy=lc.load_strategy("gacha_flow"),
+        )
+        self.assertIsNotNone(res)
+        tl = res["detail"]["weekend_timeline"]
+        self.assertEqual(len(tl), 2)
+        self.assertTrue(tl[0]["is_weekday_outing"])
+        self.assertEqual(tl[0]["day_tag"], "第1周·周五外出(野上)")
+        self.assertFalse(tl[1]["is_weekday_outing"])
+
 
 if __name__ == "__main__":
     unittest.main()

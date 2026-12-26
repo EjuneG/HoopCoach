@@ -938,6 +938,22 @@ def print_weekend_advice(state: dict, wk: dict, title_prefix: str = "🌴 【周
     print("=" * 80)
 
 
+def _is_weekday_outing_capture_ready(state: dict) -> bool:
+    """
+    判定当前平日状态是否处于野上(1037)额外出行窗口（周五 R5/12/19/26/33/40 或 2★ 周二）：
+    - 严格要求 round_type == 1、state['weekday_outing'] == True（已由状态机用 is_normal_gasha_cfg_id 排除老虎机 20xxx 特殊扭蛋），
+      且具备常规扭蛋池，严防把常规平日训练或老虎机特殊扭蛋误录为外出回合。
+    """
+    if int(state.get("round_type", 1) or 1) != 1:
+        return False
+    if not bool(state.get("weekday_outing", False)):
+        return False
+    exp_r = int(state.get("exp_round", 0) or 0)
+    if exp_r > 0 and (exp_r % 7) not in (2, 5):
+        return False
+    return bool(state.get("gashapon_list"))
+
+
 def parse_weekend_turns_from_text(text: str):
     state = make_initial_state()
     weekend_turns = []
@@ -971,9 +987,15 @@ def parse_weekend_turns_from_text(text: str):
                     })
                     pending_weekend_snapshot = None
                     pre_shop_snapshot = None
+                elif state.get("round_type") == 1:
+                    pending_weekend_snapshot = None
+                    pre_shop_snapshot = None
                 state["round"] = state.get("round", 1) + 1
                 bought_in_turn = []
             elif "cs_decide" in tok and "decide_type = 2" in tok:
+                if state.get("round_type") == 1:
+                    pending_weekend_snapshot = None
+                    pre_shop_snapshot = None
                 state["round"] = state.get("round", 1) + 1
                 bought_in_turn = []
             elif "cs_buy_edu_item" in tok:
@@ -981,7 +1003,9 @@ def parse_weekend_turns_from_text(text: str):
                 if bm:
                     iid = int(bm.group(1))
                     _apply_facility_book_purchase(state, iid)
-                    if state.get("round_type") == 2:
+                    if state.get("round_type") == 2 or (
+                        state.get("round_type") == 1 and pending_weekend_snapshot is not None
+                    ):
                         inm = _get_store_item_name(iid)
                         bought_in_turn.append(f"{inm}({iid})")
             elif "cs_select_edu_activity" in tok and pending_weekend_snapshot:
@@ -1016,9 +1040,23 @@ def parse_weekend_turns_from_text(text: str):
         else:
             update_state_from_token(state, tok)
             if state.get("round_type") == 1:
-                pending_weekend_snapshot = None
-                pre_shop_snapshot = None
-                bought_in_turn = []
+                if _is_weekday_outing_capture_ready(state):
+                    if "team_building_list" in tok and pre_shop_snapshot is None:
+                        pre_snap = clone_state_snapshot(state)
+                        pre_snap["round_type"] = 1
+                        pre_snap["weekend_day"] = 0
+                        pre_snap["weekday_outing"] = True
+                        pre_shop_snapshot = pre_snap
+                    if "team_building_list" in tok or pending_weekend_snapshot is not None:
+                        snap = clone_state_snapshot(state)
+                        snap["round_type"] = 1
+                        snap["weekend_day"] = 0
+                        snap["weekday_outing"] = True
+                        pending_weekend_snapshot = snap
+                else:
+                    pending_weekend_snapshot = None
+                    pre_shop_snapshot = None
+                    bought_in_turn = []
             elif state.get("round_type") == 2:
                 # v0.10.0 修复买药后采样失真：
                 # 首次收到 team_building_list 记录买前 pre_shop_snapshot；
@@ -1155,6 +1193,8 @@ def parse_run_all_from_text(text: str) -> tuple[list, dict, list, list]:
                     inm = _get_store_item_name(iid)
                     if state.get("round_type", 1) == 1:
                         bought_in_weekday.append(f"{inm}({iid})")
+                        if pending_weekend_snapshot is not None:
+                            bought_in_wk.append(f"{inm}({iid})")
                     elif state.get("round_type") == 2:
                         bought_in_wk.append(f"{inm}({iid})")
                 continue
@@ -1256,9 +1296,15 @@ def parse_run_all_from_text(text: str) -> tuple[list, dict, list, list]:
                     })
                     pending_weekend_snapshot = None
                     pre_shop_snapshot = None
+                elif state.get("round_type") == 1:
+                    pending_weekend_snapshot = None
+                    pre_shop_snapshot = None
                 wk_round += 1
                 bought_in_wk = []
             elif is_rest:
+                if state.get("round_type") == 1:
+                    pending_weekend_snapshot = None
+                    pre_shop_snapshot = None
                 wk_round += 1
                 bought_in_wk = []
         else:
@@ -1294,9 +1340,23 @@ def parse_run_all_from_text(text: str) -> tuple[list, dict, list, list]:
                     snap["weekend_day"] = state.get("weekend_day", 1) or 1
                     pending_weekend_snapshot = snap
             elif state.get("round_type") == 1:
-                pending_weekend_snapshot = None
-                pre_shop_snapshot = None
-                bought_in_wk = []
+                if _is_weekday_outing_capture_ready(state):
+                    if "team_building_list" in tok and pre_shop_snapshot is None:
+                        pre_snap = clone_state_snapshot(state)
+                        pre_snap["round_type"] = 1
+                        pre_snap["weekend_day"] = 0
+                        pre_snap["weekday_outing"] = True
+                        pre_shop_snapshot = pre_snap
+                    if "team_building_list" in tok or pending_weekend_snapshot is not None:
+                        snap = clone_state_snapshot(state)
+                        snap["round_type"] = 1
+                        snap["weekend_day"] = 0
+                        snap["weekday_outing"] = True
+                        pending_weekend_snapshot = snap
+                else:
+                    pending_weekend_snapshot = None
+                    pre_shop_snapshot = None
+                    bought_in_wk = []
 
             if "train_cmds" in tok and "train_cmds = {}" not in tok:
                 cmds = parse_train_cmd_block(tok)

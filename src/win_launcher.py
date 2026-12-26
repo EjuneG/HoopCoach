@@ -2416,6 +2416,8 @@ class LQSNCoachDesktopApp:
         self._rainbow_auto_capture = None
         self._roster_detail_auto_capture = None
         self._gacha_chain_auto_capture = None
+        self._story_choice_auto_capture = None
+        self._story_event_learner = None
         self._blizzard_gasha_learned_cache: dict[int, dict] = {}
         self._blizzard_gasha_learned_diag_cache: dict[int, dict] = {}
         self._cloud_sync_lock = threading.Lock()
@@ -7805,6 +7807,8 @@ class LQSNCoachDesktopApp:
                 evs = self.mirror.poll()
                 if self.mirror.log_path and self.mirror.log_path != prev_log:
                     self._invalidate_http_scorer(new_run=True)
+                    if getattr(self, "_story_event_learner", None) is not None:
+                        self._story_event_learner.reset()
                     self._set_connection_status("ok", f"已连接 · {os.path.basename(self.mirror.log_path)}")
                     self._render_current_state(force=True)
                 elif evs:
@@ -7832,6 +7836,14 @@ class LQSNCoachDesktopApp:
                             self._stop_support_select_follow()
                         elif ek == "rpc" and en == "education.cs_start_education":
                             self._invalidate_http_scorer(new_run=True)
+                            if getattr(self, "_story_event_learner", None) is not None:
+                                self._story_event_learner.reset()
+                        elif ek == "story_branch_chosen":
+                            self._handle_story_learn_event(ev)
+                        elif ek == "story_effect_id":
+                            self._handle_story_learn_event(ev)
+                        elif ek == "story_finalize_learn":
+                            self._handle_story_learn_event(ev)
                         elif ek == "rpc" and en == "education.cs_restore_education":
                             self._invalidate_http_scorer(new_run=False)
                         elif ek == "rpc" and en == "education.cs_end_education":
@@ -7999,9 +8011,17 @@ class LQSNCoachDesktopApp:
             tuple(sorted((state.get("train_counts") or {}).items())),
             tuple(sorted((state.get("focus_levels") or {}).items())),
             bool(state.get("store_open", False)),
+            bool(state.get("store_feature_open", False)),
             store_sig,
             state.get("cur_story"),
             bool(state.get("in_story_choice", False)),
+            int(state.get("story_choice_seq", 0) or 0),
+            (
+                str((state.get("story_visual_ocr") or {}).get("ev_id") or ""),
+                int((state.get("story_visual_ocr") or {}).get("seq", -1) or -1),
+                str((state.get("story_visual_ocr") or {}).get("layout_key") or ""),
+                bool((state.get("story_visual_ocr") or {}).get("ok")),
+            ) if isinstance(state.get("story_visual_ocr"), dict) else None,
             state.get("pre_edu_char_id"),
             state.get("main_char_id"),
             skill_sig,
@@ -8044,6 +8064,7 @@ class LQSNCoachDesktopApp:
         self._last_data_sig = data_sig_str
         self._last_rendered_mode = mode
         self._sync_gacha_chain_auto_capture(state, mode)
+        self._sync_story_choice_auto_capture(state, mode)
         if fast_train_switch:
             self.hud.refresh_scene_overlay(state)
             return
@@ -9044,6 +9065,124 @@ class LQSNCoachDesktopApp:
         if ctrl is not None:
             ctrl.cancel_pending()
 
+    def _get_story_event_learner(self):
+        learner = getattr(self, "_story_event_learner", None)
+        if learner is None:
+            try:
+                import story_visual_parser
+
+                learner = story_visual_parser.StoryEventLearner()
+                self._story_event_learner = learner
+            except Exception as exc:
+                storage_io.log_throttled_error("win_launcher.init_story_event_learner", exc)
+                return None
+        return learner
+
+    def _handle_story_learn_event(self, ev: dict) -> None:
+        learner = self._get_story_event_learner()
+        if learner is None or not isinstance(ev, dict):
+            return
+        try:
+            ek = ev.get("kind")
+            if ek == "story_branch_chosen":
+                learner.on_branch_selected(
+                    ev.get("ev_id"),
+                    str(ev.get("ev_name") or ""),
+                    ev.get("br_idx"),
+                    ev.get("snap_state") or {},
+                )
+            elif ek == "story_effect_id":
+                if ev.get("eff_id") is not None:
+                    learner.on_effect_id(int(ev["eff_id"]))
+            elif ek == "story_finalize_learn":
+                if learner.has_pending:
+                    event_db = self._get_event_db()
+                    learner.finalize(
+                        ev.get("post_state") or {},
+                        event_db,
+                        classify_fn=lc.classify_shared_story_event,
+                        save_fn=lc.save_event_db,
+                    )
+        except Exception as exc:
+            storage_io.log_throttled_error("win_launcher.story_event_learn", exc)
+
+    def _get_story_choice_auto_capture(self):
+        ctrl = getattr(self, "_story_choice_auto_capture", None)
+        if ctrl is None:
+            try:
+                import story_visual_parser
+
+                def _is_pending(ev_id: str, expected_seq: int) -> bool:
+                    if getattr(self, "_closing", False) or getattr(self, "mirror", None) is None:
+                        return False
+                    st = self.mirror.state
+                    cur_st = st.get("cur_story")
+                    return bool(
+                        st.get("in_story_choice")
+                        and cur_st
+                        and str(cur_st[0]) == str(ev_id)
+                        and int(st.get("story_choice_seq", 0) or 0) == int(expected_seq)
+                    )
+
+                def _on_resolved(ev_id: str, ev_seq: int, parsed: dict) -> None:
+                    if getattr(self, "_closing", False):
+                        return
+                    try:
+                        root_w = getattr(self, "root", None)
+                        if root_w is not None:
+                            root_w.after(0, lambda e=ev_id, s=ev_seq, p=parsed: self._on_story_choice_ocr_resolved(e, s, p))
+                    except Exception:
+                        pass
+
+                ctrl = story_visual_parser.StoryChoiceAutoCaptureController(
+                    on_resolved=_on_resolved,
+                    is_event_still_pending=_is_pending,
+                )
+                self._story_choice_auto_capture = ctrl
+            except Exception as exc:
+                storage_io.log_throttled_error("win_launcher.init_story_choice_auto_capture", exc)
+                return None
+        return ctrl
+
+    def _sync_story_choice_auto_capture(self, state: dict, mode: str) -> None:
+        if getattr(self, "_closing", False):
+            return
+        if mode in ("story", "story_choice") and state.get("in_story_choice") and state.get("cur_story"):
+            try:
+                import story_visual_parser
+
+                sid, sname = state["cur_story"]
+                event_db = self._get_event_db()
+                shared_kind = lc.classify_shared_story_event(str(sid), str(sname), state=state)
+                if story_visual_parser.should_trigger_story_visual_ocr(
+                    str(sid), str(sname), state, event_db, shared_kind=shared_kind
+                ):
+                    ctrl = self._get_story_choice_auto_capture()
+                    if ctrl is not None:
+                        ctrl.trigger_for_story(str(sid), int(state.get("story_choice_seq", 0) or 0))
+                    return
+            except Exception as exc:
+                storage_io.log_throttled_error("win_launcher.sync_story_choice_ocr", exc)
+        ctrl = getattr(self, "_story_choice_auto_capture", None)
+        if ctrl is not None:
+            ctrl.cancel_pending()
+
+    def _on_story_choice_ocr_resolved(self, ev_id: str, ev_seq: int, parsed: dict) -> None:
+        if getattr(self, "_closing", False) or getattr(self, "mirror", None) is None:
+            return
+        try:
+            import story_visual_parser
+
+            if story_visual_parser.apply_visual_story_choice_to_state(
+                self.mirror.state,
+                str(ev_id),
+                int(ev_seq),
+                parsed,
+            ):
+                self._render_current_state(force=True)
+        except Exception as exc:
+            storage_io.log_throttled_error("win_launcher.on_story_choice_ocr_resolved", exc)
+
     def _on_gacha_chain_ocr_resolved(self, ev_seq: int, g_list: list[dict], meta: dict) -> None:
         if getattr(self, "_closing", False) or getattr(self, "mirror", None) is None:
             return
@@ -9299,7 +9438,7 @@ class LQSNCoachDesktopApp:
                     pass
 
         # 显式关闭可能仍挂在实例上的视觉扫描会话（释放异步 OCR 队列与工作线程）
-        for sess_attr in ("_note_scan_session", "_equip_scan_session", "_support_scan_session", "_rainbow_auto_capture", "_roster_detail_auto_capture", "_gacha_chain_auto_capture"):
+        for sess_attr in ("_note_scan_session", "_equip_scan_session", "_support_scan_session", "_rainbow_auto_capture", "_roster_detail_auto_capture", "_gacha_chain_auto_capture", "_story_choice_auto_capture"):
             sess = getattr(self, sess_attr, None)
             if sess is not None:
                 try:

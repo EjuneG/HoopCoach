@@ -122,7 +122,7 @@ class TestBlizzardCatalogData(unittest.TestCase):
         cat = cc.BLIZZARD_STORE_ITEM_CATALOG
         # 规模与来源标签不变量（替代手抄 96 个 ID 集合）
         self.assertGreaterEqual(len(cat), 90)
-        free_zero_ids = {31056, 31057, 31222, 31223, 31224, 31226}
+        free_zero_ids = {31056, 31057, 31208, 31222, 31223, 31224, 31226}
         for unknown_iid in (31999,):
             self.assertNotIn(unknown_iid, cat)
 
@@ -158,6 +158,7 @@ class TestBlizzardCatalogData(unittest.TestCase):
         anchors = {
             31204: {"name": "自选三明治", "cat": "stat", "orig_price": 130, "mode": "rec_2", "per_stat": 40, "gain": 80, "uses_store_ppa": True, "ppa_bucket": 3},
             31206: {"name": "盲盒三明治", "cat": "stat", "orig_price": 60, "mode": "rand_1", "gain": 40, "uses_store_ppa": True, "ppa_bucket": 2},
+            31208: {"name": "年货福袋", "cat": "stat", "orig_price": 0, "mode": "rand_1", "gain": 20, "gold_gain": 20, "is_free_gift": True, "uses_store_ppa": True, "ppa_bucket": 4},
             31223: {"name": "神秘补给箱(随机+30)", "orig_price": 0, "gain": 30, "is_free_gift": True, "uses_store_ppa": True},
             31224: {"name": "神秘补给箱(随机+40)", "orig_price": 0, "gain": 40, "is_free_gift": True, "uses_store_ppa": True, "ppa_bucket": 2},
             31226: {"name": "神秘补给箱(随机+40)", "orig_price": 0, "gain": 40, "is_free_gift": True, "uses_store_ppa": True, "ppa_bucket": 3},
@@ -198,7 +199,7 @@ class TestBlizzardCatalogData(unittest.TestCase):
             30061: 109, 30062: 110, 30063: 111, 30064: 112,
             30070: 118, 30139: 1119, 30140: 1120, 30141: 1121, 30142: 1122,
             30143: 1123, 30144: 1124, 30145: 1125, 30146: 1126, 30147: 1127,
-            30148: 10143, 30152: 10151,
+            30148: 10143, 30149: 10144, 30152: 10151,
         }
         for cid, exp_base in base_map_anchors.items():
             self.assertEqual(cc.resolve_blizzard_gashapon_base_id(cid), exp_base, f"base id mismatch for {cid}")
@@ -210,18 +211,29 @@ class TestBlizzardCatalogData(unittest.TestCase):
         tier_anchors = {
             30080: (10, 1), 30082: (12, 1), 30095: (31, 1), 30096: (32, 1), 30097: (33, 1),
             30116: (58, 1), 30117: (59, 1), 30118: (60, 1),
-            30176: (23, 2), 30125: (30057, 1), 30207: (30057, 2), 30127: (107, 1),
+            30176: (23, 2), 30119: (76, 1), 30202: (76, 2),
+            30125: (30057, 1), 30127: (107, 1),
             30130: (110, 1), 30131: (111, 1), 30132: (112, 1),
-            30133: (113, 1), 30134: (114, 1), 30120: (82, 1), 30202: (82, 2),
+            30133: (113, 1), 30134: (114, 1), 30120: (82, 1),
+            30208: (106, 2), 30215: (113, 2),
             30228: (1126, 1), 30229: (1127, 1), 30240: (1126, 2), 30241: (1127, 2),
+            30150: (10143, 1), 30151: (10144, 1), 30230: (10143, 2), 30231: (10144, 2),
         }
         for cid, exp_pair in tier_anchors.items():
             self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(cid), exp_pair, f"tier mismatch for {cid}")
         self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30080, trans_id_list=[30010, 30080]), (10, 1))
         self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30176, trans_id_list=[30023, 30093, 30176]), (23, 2))
         self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30241, trans_id_list=[30147, 30229, 30241]), (1127, 2))
-        # 真未知 ID 严禁猜映（30060 实测 100 金绝非 #108，30053/30054 存在多候选）
-        for unk_cid in (30053, 30054, 30060, 30999):
+        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30202, trans_id_list=[30051, 30119, 30202]), (76, 2))
+        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30230, trans_id_list=[30148, 30150, 30230]), (10143, 2))
+        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30231, trans_id_list=[30149, 30151, 30231]), (10144, 2))
+        # 1 阶起跳再升 2 阶（伍樱实机路径 [30133, 30215] / [30134, 30216]）：不得提前 return (None, 0)，应回落偏移精准解为 2 阶
+        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30215, trans_id_list=[30133, 30215]), (113, 2))
+        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30216, trans_id_list=[30134, 30216]), (114, 2))
+        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30121, trans_id_list=[30053, 30121]), (None, 0))
+        self.assertNotIn(30202, cc.BLIZZARD_NOTE_EGG_CFG_IDS)
+        # 真未知 ID 与跳号未实锤区间严禁猜映（30060 实测 100 金绝非 #108，30053/30054 多候选，30203..30207 含跳号）
+        for unk_cid in (30053, 30054, 30060, 30203, 30204, 30205, 30206, 30207, 30999):
             self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(unk_cid), (None, 0))
             self.assertIsNone(cc.resolve_blizzard_gashapon_base_id(unk_cid))
 

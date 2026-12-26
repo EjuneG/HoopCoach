@@ -1415,6 +1415,56 @@ class TestBlizzardParserAndStateMachine(unittest.TestCase):
         self.assertEqual(st["item_restock_tbl"], {})
         self.assertEqual(st["store_cur_buy_cnt"], 0)
 
+    def test_store_popup_close_keeps_store_feature_open_true(self):
+        """任务 #9 回归：UI 关闭商店弹窗仅重置 store_open=False，绝不覆写服务端商店开放态 store_feature_open。"""
+        st = esm.make_initial_state()
+        self.assertFalse(st["store_open"])
+        self.assertFalse(st["store_feature_open"])
+
+        # 1) 服务端下发 edu_store_open_status = true：仅置 store_feature_open=True，不误将弹窗态 store_open 置 True
+        esm.update_state_from_token(
+            st,
+            "[EDU_MODEL] 更新育成数据 {\n"
+            "  edu_store_info = {\n"
+            "    edu_store_open_status = true,\n"
+            "    items_data = {\n"
+            "      { edu_item_id = 31027, edu_item_num = 2, edu_item_price = 30 }\n"
+            "    }\n"
+            "  }\n"
+            "}\n",
+        )
+        self.assertTrue(st["store_feature_open"])
+        self.assertFalse(st["store_open"])
+
+        # 2) 打开商店弹窗：store_open=True, store_feature_open=True
+        esm.update_ui_state_from_line(
+            st,
+            "[12-26 10:00:01]:[INFO] [UIManager] <color=cyan>OpenUIView</color> 1 true ui.view.education.chapter.blizzard.edu_chapter_blizzard_store_view\n",
+        )
+        self.assertTrue(st["store_open"])
+        self.assertTrue(st["store_feature_open"])
+
+        # 3) 关闭商店弹窗切回主界面：store_open=False，但 store_feature_open 必须保持 True！
+        esm.update_ui_state_from_line(
+            st,
+            "[12-26 10:00:05]:[INFO] [UIManager] <color=cyan>CloseUIView</color> 1 ui.view.education.chapter.blizzard.edu_chapter_blizzard_store_view\n",
+        )
+        self.assertFalse(st["store_open"])
+        self.assertTrue(st["store_feature_open"])
+        snap = esm.clone_state_snapshot(st)
+        self.assertFalse(snap["store_open"])
+        self.assertTrue(snap["store_feature_open"])
+
+        # 4) 服务端显式关店 edu_store_open_status = false：两者一并归 False
+        esm.update_state_from_token(
+            st,
+            "[EDU_MODEL] 更新育成数据 {\n"
+            "  edu_store_info = { edu_store_open_status = false }\n"
+            "}\n",
+        )
+        self.assertFalse(st["store_feature_open"])
+        self.assertFalse(st["store_open"])
+
 
 if __name__ == "__main__":
     unittest.main()

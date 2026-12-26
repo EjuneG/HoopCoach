@@ -34,7 +34,7 @@ if SCRIPT_DIR not in sys.path:
 
 import local_ocr as locr
 import screen_capture as sc
-from coach_catalogs import is_blizzard_chapter, resolve_blizzard_gashapon_base_id
+from coach_catalogs import BLIZZARD_NOTE_EGG_CFG_IDS, is_blizzard_chapter, resolve_blizzard_gashapon_base_id
 from visual_primitives import img_pixels
 
 # 六维属性名 -> (偏移 0..5, stat_id 101..106)
@@ -1591,7 +1591,7 @@ def apply_visual_gacha_pool_to_state(
     state["gasha_last_bought_idx"] = 0
     for g in gashapon_list:
         gid_v = int(g.get("cfg_id", 0) or 0)
-        if gid_v in (82, 1082, 11082) or (int(state.get("chapter_cfg_id", 5) or 5) in (6, 7) and gid_v in (30052, 30120, 30202)):
+        if gid_v in (82, 1082, 11082) or (int(state.get("chapter_cfg_id", 5) or 5) in (6, 7) and gid_v in BLIZZARD_NOTE_EGG_CFG_IDS):
             state["note_egg_seen"] = True
     return True
 

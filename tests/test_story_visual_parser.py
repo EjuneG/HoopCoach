@@ -1,0 +1,418 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""剧情事件白底胶囊按需 OCR、估值接入、角标布局与双端自学习单测。"""
+
+from __future__ import annotations
+
+import os
+import sys
+import threading
+import unittest
+
+from PIL import Image, ImageDraw
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SRC_DIR = os.path.join(ROOT_DIR, "src")
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+
+import edu_state_machine as esm
+import ev_engine
+import hud_badges
+import local_ocr
+import log_mirror
+import story_visual_parser as svp
+
+
+def _make_synthetic_story_frame(layout: str, size: tuple[int, int] = (1280, 720)) -> Image.Image:
+    """构造含黄按钮 + 白底胶囊的标准 16:9 合成帧，供零外部依赖视觉布局单测使用。"""
+    w, h = size
+    img = Image.new("RGB", (w, h), (22, 30, 44))
+    draw = ImageDraw.Draw(img)
+    yellow = (242, 200, 62)
+    white = (248, 248, 248)
+
+    if layout == "two_options":
+        for x0, x1 in ((0.21, 0.49), (0.51, 0.79)):
+            draw.rectangle((int(w * x0), int(h * 0.80), int(w * x1), int(h * 0.93)), fill=yellow)
+            draw.rectangle((int(w * (x0 + 0.03)), int(h * 0.865), int(w * (x1 - 0.03)), int(h * 0.915)), fill=white)
+    elif layout == "three_options":
+        for x0, x1 in ((0.09, 0.35), (0.37, 0.63), (0.65, 0.91)):
+            draw.rectangle((int(w * x0), int(h * 0.80), int(w * x1), int(h * 0.93)), fill=yellow)
+            draw.rectangle((int(w * (x0 + 0.025)), int(h * 0.865), int(w * (x1 - 0.025)), int(h * 0.915)), fill=white)
+    elif layout == "vertical_two_options":
+        for cy in (0.400, 0.531):
+            draw.rectangle((int(w * 0.29), int(h * (cy - 0.036)), int(w * 0.71), int(h * (cy + 0.044))), fill=yellow)
+            draw.rectangle((int(w * 0.34), int(h * (cy + 0.002)), int(w * 0.66), int(h * (cy + 0.036))), fill=white)
+    elif layout == "vertical_three_options":
+        for cy in (0.338, 0.466, 0.594):
+            draw.rectangle((int(w * 0.29), int(h * (cy - 0.036)), int(w * 0.71), int(h * (cy + 0.044))), fill=yellow)
+            draw.rectangle((int(w * 0.34), int(h * (cy + 0.002)), int(w * 0.66), int(h * (cy + 0.036))), fill=white)
+    return img
+
+
+def _make_stub_ocr_engine(outputs: list[tuple[str, float]]) -> local_ocr.LocalOcrEngine:
+    idx = {"i": 0}
+
+    def _backend(_img, *_args, **_kwargs):
+        i = idx["i"]
+        idx["i"] += 1
+        if i < len(outputs):
+            txt, conf = outputs[i]
+            return {"ok": True, "text": txt, "lines": [txt], "confidence": conf, "backend": "stub"}
+        return {"ok": False, "text": "", "lines": [], "confidence": 0.0, "backend": "stub", "error": "exhausted"}
+
+    return local_ocr.LocalOcrEngine(backend=_backend)
+
+
+class TestStoryPillGrammar(unittest.TestCase):
+    def test_common_card_pills(self):
+        r1 = svp.parse_story_pill_text("随机属性+10")
+        self.assertTrue(r1["ok"])
+        self.assertEqual(r1["branch"]["random_prop"], 10)
+        self.assertEqual(r1["branch"]["source"], "ocr")
+
+        r2 = svp.parse_story_pill_text("⚡ 精 力 + 10")
+        self.assertTrue(r2["ok"])
+        self.assertEqual(r2["branch"]["ps"], 10)
+
+        r3 = svp.parse_story_pill_text("4 精力+15")
+        self.assertTrue(r3["ok"])
+        self.assertEqual(r3["branch"]["ps"], 15)
+
+        r4 = svp.parse_story_pill_text("投射上限+30")
+        self.assertTrue(r4["ok"])
+        self.assertEqual(r4["branch"]["max_props"], {"101": 30})
+
+        r5 = svp.parse_story_pill_text("随机属性上限+15")
+        self.assertTrue(r5["ok"])
+        self.assertEqual(r5["branch"]["random_max_prop"], 15)
+
+        r6 = svp.parse_story_pill_text("随机2项属性+10")
+        self.assertTrue(r6["ok"])
+        self.assertEqual(r6["branch"]["random_prop"], 10)
+        self.assertEqual(r6["branch"]["random_prop_count"], 2)
+
+        r7 = svp.parse_story_pill_text("全属性+5")
+        self.assertTrue(r7["ok"])
+        self.assertEqual(r7["branch"]["props"], {str(k): 5 for k in range(101, 107)})
+
+        r8 = svp.parse_story_pill_text("精力上限+10")
+        self.assertTrue(r8["ok"])
+        self.assertEqual(r8["branch"]["max_ps"], 10)
+
+        r9 = svp.parse_story_pill_text("体能+15 精力-10 金币+30")
+        self.assertTrue(r9["ok"])
+        self.assertEqual(r9["branch"]["props"], {"104": 15})
+        self.assertEqual(r9["branch"]["ps"], -10)
+        self.assertEqual(r9["branch"]["coins"], 30)
+
+        # OCR 形近字容错
+        r10 = svp.parse_story_pill_text("投时+20")
+        self.assertTrue(r10["ok"])
+        self.assertEqual(r10["branch"]["props"], {"101": 20})
+
+        r11 = svp.parse_story_pill_text("休能上跟+25")
+        self.assertTrue(r11["ok"])
+        self.assertEqual(r11["branch"]["max_props"], {"104": 25})
+
+    def test_unmodeled_and_out_of_range_rejected(self):
+        for bad in (
+            "",
+            "概率获得投射+30",
+            "获得随机比赛技能",
+            "心情大幅提升",
+            "精力+10 队友亲密升温",
+            "精力+999",
+            "随便聊聊吧",
+        ):
+            res = svp.parse_story_pill_text(bad)
+            self.assertFalse(res["ok"], f"Expected rejection for: {bad!r}, got {res}")
+
+
+class TestStoryFrameAndLayoutDetection(unittest.TestCase):
+    def test_two_options_frame_parsed(self):
+        frame = _make_synthetic_story_frame("two_options")
+        eng = _make_stub_ocr_engine([("随机属性+10", 0.99), ("精力+10", 0.98)])
+        res = svp.parse_story_choice_frame(frame, ocr_engine=eng)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["layout_key"], "two_options")
+        self.assertEqual(res["branches"]["1"]["random_prop"], 10)
+        self.assertEqual(res["branches"]["2"]["ps"], 10)
+
+    def test_three_options_frame_parsed(self):
+        frame = _make_synthetic_story_frame("three_options")
+        eng = _make_stub_ocr_engine([("投射+15", 0.95), ("精力+20", 0.96), ("金币+30", 0.97)])
+        res = svp.parse_story_choice_frame(frame, ocr_engine=eng)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["layout_key"], "three_options")
+        self.assertEqual(len(res["branches"]), 3)
+        self.assertEqual(res["branches"]["3"]["coins"], 30)
+
+    def test_vertical_two_options_detected(self):
+        frame = _make_synthetic_story_frame("vertical_two_options")
+        eng = _make_stub_ocr_engine([("弹跳+25", 0.93), ("弹跳上限+30", 0.94)])
+        res = svp.parse_story_choice_frame(frame, ocr_engine=eng)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["layout_key"], "vertical_two_options")
+        self.assertEqual(res["branches"]["1"]["props"], {"102": 25})
+        self.assertEqual(res["branches"]["2"]["max_props"], {"102": 30})
+
+    def test_blank_frame_or_low_conf_rejected(self):
+        blank = Image.new("RGB", (1280, 720), (15, 20, 28))
+        eng = _make_stub_ocr_engine([("精力+10", 0.99), ("随机属性+10", 0.99)])
+        r_blank = svp.parse_story_choice_frame(blank, ocr_engine=eng)
+        self.assertFalse(r_blank["ok"])
+        self.assertEqual(r_blank["reason"], "no_story_buttons_detected")
+
+        frame = _make_synthetic_story_frame("two_options")
+        eng_low = _make_stub_ocr_engine([("随机属性+10", 0.40), ("精力+10", 0.99)])
+        r_low = svp.parse_story_choice_frame(frame, ocr_engine=eng_low)
+        self.assertFalse(r_low["ok"])
+        self.assertIn("low_conf", r_low["reason"])
+
+
+class TestTriggerPolicyEvEngineAndBadges(unittest.TestCase):
+    def _base_state(self) -> dict:
+        st = esm.make_initial_state()
+        st["ps"] = 53
+        st["ps_max"] = 130
+        st["round"] = 36
+        st["exp_round"] = 36
+        st["round_type"] = 1
+        st["props"] = {101: 650, 102: 700, 103: 680, 104: 660, 105: 620, 106: 640}
+        st["prop_max"] = {101: 1500, 102: 1500, 103: 1500, 104: 1500, 105: 1500, 106: 1500}
+        st["in_story_choice"] = True
+        st["story_choice_seq"] = 3
+        return st
+
+    def test_should_trigger_policy(self):
+        st = self._base_state()
+        event_db = {
+            "100050": {
+                "name": "旧球星卡",
+                "branches": {
+                    "1": {"count": 2, "ps": 10, "coins": 0, "props": {}, "max_props": {}},
+                    "2": {"count": 2, "ps": 0, "coins": 0, "props": {"101": 20}, "max_props": {}},
+                },
+            },
+            "555001": {
+                "name": "普通固定事件",
+                "branches": {
+                    "1": {"count": 2, "ps": 10, "coins": 0, "props": {}, "max_props": {}},
+                    "2": {"count": 2, "ps": 0, "coins": 30, "props": {}, "max_props": {}},
+                },
+            },
+        }
+        # 1) 可升级的球星卡事件（即便已在库里）也实时触发 OCR 读本号真实档位
+        self.assertTrue(svp.should_trigger_story_visual_ocr("100050", "旧球星卡", st, event_db, shared_kind="card_daily"))
+        self.assertTrue(svp.should_trigger_story_visual_ocr("100255", "窗台新芽", st, event_db, shared_kind="card_daily"))
+        # 2) 已收录完整双分支的普通固定事件走 0ms 快路径
+        self.assertFalse(svp.should_trigger_story_visual_ocr("555001", "普通固定事件", st, event_db, shared_kind=None))
+        # 3) 未收录的未知事件触发 OCR
+        self.assertTrue(svp.should_trigger_story_visual_ocr("999123", "神秘新事件", st, event_db, shared_kind=None))
+        # 4) 固定特殊模板事件跳过 OCR
+        self.assertFalse(svp.should_trigger_story_visual_ocr("81001", "集训", st, event_db, shared_kind="camp_r10"))
+        self.assertFalse(svp.should_trigger_story_visual_ocr("70", "器材加成-70熟练度", st, event_db, shared_kind=None))
+        # 5) 同一 seq 已解析过则不重复触发
+        st["story_visual_ocr"] = {"ok": True, "ev_id": "100255", "seq": 3, "branches": {"1": {}, "2": {}}}
+        self.assertFalse(svp.should_trigger_story_visual_ocr("100255", "窗台新芽", st, event_db, shared_kind="card_daily"))
+
+    def test_ev_engine_uses_live_ocr_over_stale_db_and_supports_new_card_fallback(self):
+        st = self._base_state()
+        strategy = ev_engine.load_strategy("training_flow")
+        # A. 静态库里旧号录的是投射+20，但实拍 OCR 读出本号未升级版是 随机属性+10 vs 精力+10
+        stale_db = {
+            "100255": {
+                "name": "窗台新芽",
+                "branches": {
+                    "1": {"count": 1, "ps": 0, "coins": 0, "props": {"101": 20}, "max_props": {}},
+                    "2": {"count": 1, "ps": 10, "coins": 0, "props": {}, "max_props": {}},
+                },
+            }
+        }
+        st["cur_story"] = ("100255", "窗台新芽")
+        applied = svp.apply_visual_story_choice_to_state(
+            st,
+            "100255",
+            3,
+            {
+                "ok": True,
+                "layout_key": "two_options",
+                "branches": {
+                    "1": {"count": 0, "ps": 0, "coins": 0, "props": {}, "max_props": {}, "random_prop": 10, "label": "随机属性+10", "source": "ocr"},
+                    "2": {"count": 0, "ps": 10, "coins": 0, "props": {}, "max_props": {}, "label": "精力+10", "source": "ocr"},
+                },
+                "elapsed_ms": 42.0,
+            },
+        )
+        self.assertTrue(applied)
+        adv = ev_engine.evaluate_story_event("100255", "窗台新芽", st, strategy, stale_db)
+        self.assertTrue(adv["visual_ocr_used"])
+        self.assertEqual(adv["layout_key"], "two_options")
+        self.assertEqual(len(adv["scored_options"]), 2)
+        by_idx = {o["b_idx"]: o for o in adv["scored_options"]}
+        self.assertIn("随机", by_idx["1"]["effects"])
+        self.assertIn("精力+10", by_idx["2"]["effects"])
+
+        # 角标系统优先采用 adv["layout_key"]
+        badges, _ = hud_badges.build_badges_for_mode(
+            "story_choice",
+            st,
+            last_story_adv=adv,
+        )
+        self.assertEqual(len(badges), 2)
+        # 若 OCR 动态判定为 vertical_two_options，角标 rx 切换到 0.500 竖排坐标
+        adv_vert = dict(adv, layout_key="vertical_two_options")
+        badges_v, _ = hud_badges.build_badges_for_mode(
+            "story_choice",
+            st,
+            last_story_adv=adv_vert,
+        )
+        self.assertEqual(len(badges_v), 2)
+        self.assertAlmostEqual(badges_v[0]["rx"], 0.500, places=3)
+
+        # B. 无屏/无 OCR 兜底：>=100200 新卡反序（1=属性，2=精力+10），<100200 老卡保序（1=精力+10，2=属性）
+        st["story_visual_ocr"] = None
+        adv_new_fb = ev_engine.evaluate_story_event("100299", "未收录新球星卡", st, strategy, {})
+        by_new = {o["b_idx"]: o for o in adv_new_fb["scored_options"]}
+        self.assertIn("精力+10", by_new["2"]["effects"])
+        self.assertIn("属性/上限", by_new["1"]["effects"])
+
+        adv_old_fb = ev_engine.evaluate_story_event("100199", "未收录老球星卡", st, strategy, {})
+        by_old = {o["b_idx"]: o for o in adv_old_fb["scored_options"]}
+        self.assertIn("精力+10", by_old["1"]["effects"])
+
+        # C. 精力上限+10 估值支持
+        st["cur_story"] = ("998877", "精力上限测试")
+        st["story_visual_ocr"] = {
+            "ok": True,
+            "ev_id": "998877",
+            "seq": 3,
+            "layout_key": "two_options",
+            "branches": {
+                "1": {"count": 0, "ps": 0, "max_ps": 10, "coins": 0, "props": {}, "max_props": {}, "label": "精力上限+10"},
+                "2": {"count": 0, "ps": 10, "coins": 0, "props": {}, "max_props": {}, "label": "精力+10"},
+            },
+        }
+        adv_mp = ev_engine.evaluate_story_event("998877", "精力上限测试", st, strategy, {})
+        by_mp = {o["b_idx"]: o for o in adv_mp["scored_options"]}
+        self.assertGreater(by_mp["1"]["ev"], 0.0)
+        self.assertIn("精力上限+10", by_mp["1"]["effects"])
+
+
+class TestControllerAndCrossPlatformLearner(unittest.TestCase):
+    def test_controller_retries_and_stale_guard(self):
+        calls = {"n": 0}
+        resolved_ev = threading.Event()
+        got = {}
+
+        def _cap():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return Image.new("RGB", (1280, 720), (10, 10, 10))
+            return _make_synthetic_story_frame("two_options")
+
+        eng = _make_stub_ocr_engine([("随机属性+10", 0.99), ("精力+10", 0.99)])
+
+        def _on_res(ev_id, seq, parsed):
+            got["ev_id"] = ev_id
+            got["seq"] = seq
+            got["parsed"] = parsed
+            resolved_ev.set()
+
+        ctrl = svp.StoryChoiceAutoCaptureController(
+            on_resolved=_on_res,
+            is_event_still_pending=lambda eid, s: eid == "100255" and s == 7,
+            capture_fn=_cap,
+            ocr_engine=eng,
+            initial_delay_sec=0.0,
+            retry_delay_sec=0.01,
+            max_attempts=3,
+        )
+        try:
+            self.assertTrue(ctrl.trigger_for_story("100255", 7))
+            self.assertFalse(ctrl.trigger_for_story("100255", 7))  # 同 (ev_id, seq) 去重
+            self.assertTrue(resolved_ev.wait(timeout=2.0))
+            self.assertEqual(calls["n"], 2)
+            self.assertTrue(got["parsed"]["ok"])
+        finally:
+            ctrl.close()
+
+        # 序列过期守卫：seq 不一致拒绝写入
+        st = esm.make_initial_state()
+        st["in_story_choice"] = True
+        st["cur_story"] = ("100255", "窗台新芽")
+        st["story_choice_seq"] = 8
+        self.assertFalse(svp.apply_visual_story_choice_to_state(st, "100255", 7, got["parsed"]))
+
+    def test_story_event_learner_and_log_mirror_batch_snapshots(self):
+        event_db: dict = {}
+        saved = {"n": 0}
+
+        def _save(_db):
+            saved["n"] += 1
+
+        learner = svp.StoryEventLearner()
+        pre_state = {
+            "ps": 53,
+            "gold": 530,
+            "props": {101: 600, 102: 600, 103: 600, 104: 600, 105: 600, 106: 600},
+            "prop_max": {101: 1500, 102: 1500, 103: 1500, 104: 1500, 105: 1500, 106: 1500},
+            "story_visual_ocr": {
+                "ok": True,
+                "ev_id": "100255",
+                "seq": 2,
+                "layout_key": "two_options",
+                "branches": {
+                    "1": {"ps": 0, "coins": 0, "props": {}, "max_props": {}, "random_prop": 10, "label": "随机属性+10", "source": "ocr"},
+                    "2": {"ps": 10, "coins": 0, "props": {}, "max_props": {}, "label": "精力+10", "source": "ocr"},
+                },
+            },
+        }
+        learner.on_branch_selected("100255", "窗台新芽", "2", pre_state)
+        learner.on_effect_id(7000)
+        post_state = dict(pre_state, ps=63)
+        ok = learner.finalize(post_state, event_db, classify_fn=ev_engine.classify_shared_story_event, save_fn=_save)
+        self.assertTrue(ok)
+        self.assertEqual(saved["n"], 1)
+        self.assertEqual(event_db["100255"]["branches"]["2"]["ps"], 10)
+        self.assertEqual(event_db["100255"]["branches"]["2"]["effect_id"], 7000)
+        self.assertEqual(event_db["100255"]["branches"]["2"]["count"], 1)
+        # 未选的另一侧由 OCR 顺手补齐并标记 source='ocr'
+        self.assertEqual(event_db["100255"]["branches"]["1"]["random_prop"], 10)
+        self.assertEqual(event_db["100255"]["branches"]["1"]["source"], "ocr")
+
+        # 通用固定模板事件禁止落盘
+        learner.on_branch_selected("81001", "澪奈集训事件", "2", pre_state)
+        ok_skip = learner.finalize(post_state, event_db, classify_fn=ev_engine.classify_shared_story_event, save_fn=_save)
+        self.assertFalse(ok_skip)
+        self.assertNotIn("81001", event_db)
+
+        # LogMirror 单次批量喂入能保持选前/选后快照隔离，且捕捉 source_type=13
+        m = log_mirror.LiveLogMirror("")
+        m.state["ps"] = 53
+        m.state["gold"] = 530
+        batch_lines = [
+            "  event_source_data = {source_id = 20310,source_type = 13}\n",
+            "[EDU_MODEL]_LoadStory:    100255    窗台新芽    new_disable_speed_up=    false\n",
+            "[SCENARIO]进入选择节点\n",
+            "[NETWORK] request_call:    education.cs_event_branch {branch_idx = 2,branch_node_id = 19999}\n",
+            "[SCENARIO]触发事件效果:    7000\n",
+            "[EDU_MODEL]_SwitchState 离开状态:    2\n",
+        ]
+        evs = []
+        for ln in batch_lines:
+            evs.extend(m._feed_line(ln, record_events=True))
+        kinds = [e.get("kind") for e in evs if isinstance(e, dict)]
+        self.assertIn("story_branch_chosen", kinds)
+        self.assertIn("story_effect_id", kinds)
+        self.assertIn("story_finalize_learn", kinds)
+        br_ev = next(e for e in evs if e.get("kind") == "story_branch_chosen")
+        self.assertEqual(br_ev["ev_id"], "100255")
+        self.assertEqual(br_ev["br_idx"], "2")
+        self.assertEqual(br_ev["snap_state"]["ps"], 53)
+
+
+if __name__ == "__main__":
+    unittest.main()

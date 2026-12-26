@@ -1176,10 +1176,21 @@ def build_single_run_archive(
             chosen_bldg_str = BLIZZARD_WEEKEND_OPTIONS[(b_id, s_id)]["name"]
         else:
             chosen_bldg_str = BUILDING_NAMES.get(b_id, f"建筑#{b_id}")
+        exp_r_wt = int(st.get("exp_round", 0) or 0)
+        is_wd_outing_wt = bool(
+            wk_adv.get("is_weekday_outing")
+            or (int(st.get("round_type", 2) or 2) == 1 and bool(st.get("weekday_outing", False)))
+        )
+        day_tag_wt = str(wk_adv.get("day_tag", "") or "")
+        if is_wd_outing_wt and exp_r_wt > 0:
+            wk_idx_wt = min(7, (exp_r_wt - 1) // 7 + 1)
+            dow_lbl = "周五" if (exp_r_wt % 7) == 5 else ("周二" if (exp_r_wt % 7) == 2 else "平日")
+            day_tag_wt = f"第{wk_idx_wt}周·{dow_lbl}外出(野上)"
         weekend_timeline.append({
             "wk_no": wt["wk_no"],
-            "exp_round": st.get("exp_round", 0),
-            "day_tag": wk_adv.get("day_tag", ""),
+            "exp_round": exp_r_wt,
+            "day_tag": day_tag_wt,
+            "is_weekday_outing": is_wd_outing_wt,
             "ps": st.get("ps", 0),
             "gold": st.get("gold", 0),
             "chosen_act": [b_id, s_id],

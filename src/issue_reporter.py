@@ -788,6 +788,7 @@ def build_state_snapshot(state: Optional[dict], extra: Optional[dict] = None) ->
         "focus_levels": {str(k): int(v) for k, v in (state.get("focus_levels") or {}).items()},
         "train_counts": {str(k): int(v) for k, v in (state.get("train_counts") or {}).items()},
         "store_open": bool(state.get("store_open", False)),
+        "store_feature_open": bool(state.get("store_feature_open", False)),
         "store_items": [
             {"id": int(it.get("id") or 0), "price": int(it.get("price") or 0), "num": int(it.get("num") or 0)}
             for it in (state.get("store_items") or [])

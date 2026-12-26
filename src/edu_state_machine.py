@@ -9,7 +9,11 @@ from __future__ import annotations
 import re
 from typing import Any, Optional
 
-from coach_catalogs import CHARACTER_DB, resolve_blizzard_gashapon_base_and_tier
+from coach_catalogs import (
+    BLIZZARD_NOTE_EGG_CFG_IDS,
+    CHARACTER_DB,
+    resolve_blizzard_gashapon_base_and_tier,
+)
 from edu_log_parser import (
     extract_lua_table_body as _extract_lua_table_body,
     iter_lua_top_tables as _iter_lua_top_tables,
@@ -450,6 +454,8 @@ def apply_load_story_event(state: dict, ev_id: str, ev_name: str = "") -> None:
     if not eid:
         return
     state["cur_story"] = (eid, str(ev_name or ""))
+    state["story_choice_seq"] = int(state.get("story_choice_seq", 0) or 0) + 1
+    state["story_visual_ocr"] = None
     if eid == "70":
         state["fired_70"] = True
     elif eid == "71":
@@ -769,7 +775,11 @@ def make_initial_state():
         "state_rounds": {},
         "active_gold_task": None,
         "cur_story": ("unknown", "未知事件"),
+        "cur_story_source_type": 0,
+        "story_choice_seq": 0,
+        "story_visual_ocr": None,
         "store_open": False,
+        "store_feature_open": False,
         "store_items": [],
         "weekend_selections": {},
         "weekend_teammates": {},
@@ -923,7 +933,13 @@ def clone_state_snapshot(state: dict) -> dict:
         "state_rounds": dict(state.get("state_rounds", {})),
         "active_gold_task": dict(state["active_gold_task"]) if isinstance(state.get("active_gold_task"), dict) else None,
         "cur_story": state.get("cur_story", ("unknown", "未知事件")),
+        "cur_story_source_type": int(state.get("cur_story_source_type", 0) or 0),
+        "story_choice_seq": int(state.get("story_choice_seq", 0) or 0),
+        "story_visual_ocr": (
+            dict(state["story_visual_ocr"]) if isinstance(state.get("story_visual_ocr"), dict) else None
+        ),
         "store_open": state.get("store_open", False),
+        "store_feature_open": bool(state.get("store_feature_open", False)),
         "store_items": [dict(x) for x in state.get("store_items", [])],
         "weekend_selections": {k: dict(v) for k, v in state.get("weekend_selections", {}).items()},
         "weekend_teammates": dict(state.get("weekend_teammates", {})),
@@ -1699,6 +1715,7 @@ def update_state_from_token(state: dict, tok: str):
             state["minigame_play_cnt"] = 0
             state["store_spent_gold"] = 0
             state["_store_gold_credit"] = 0
+            state["store_feature_open"] = False
         state["exp_round"] = exp_r_new
         if prev_exp_r > 0 and exp_r_new != prev_exp_r:
             # 真正跨回合推进时先清掉上一回合残留的出行与连抽状态（若本包携带新回合出行数据，后文会立刻重新写入）
@@ -1775,7 +1792,7 @@ def update_state_from_token(state: dict, tok: str):
             prev_pcnt = int(state.get("gasha_pending_cnt", 0) or 0)
             state["gasha_pending_cnt"] = len(p_ids)
             if any(
-                pid in (82, 1082, 11082) or (is_blizzard_chapter(state) and pid in (30052, 30120, 30202))
+                pid in (82, 1082, 11082) or (is_blizzard_chapter(state) and pid in BLIZZARD_NOTE_EGG_CFG_IDS)
                 for pid in p_ids
             ):
                 state["note_egg_bought"] = True
@@ -1914,8 +1931,10 @@ def update_state_from_token(state: dict, tok: str):
         store_scope = _extract_lua_table_body(tok, "edu_store_info") or tok
         op_m = _RE_STORE_OPEN.search(store_scope)
         if op_m:
-            state["store_open"] = op_m.group(1) == "true"
-            if not state["store_open"]:
+            feat_open = op_m.group(1) == "true"
+            state["store_feature_open"] = feat_open
+            if not feat_open:
+                state["store_open"] = False
                 state["_store_gold_credit"] = 0
         cb_m = _RE_STORE_CUR_BUY_CNT.search(store_scope)
         if cb_m:
@@ -3226,12 +3245,19 @@ def update_ui_state_from_line(
                 state["weekend_map_open"] = False
                 state["travel_sub_scene"] = ""
 
-    # 4. 剧情分支节点进出
+    # 4. 剧情分支节点进出与事件来源类型捕捉
+    if "event_source_data" in line and "source_type" in line:
+        st_src_m = re.search(r"\bsource_type\s*=\s*(\d+)", line)
+        if st_src_m:
+            state["cur_story_source_type"] = int(st_src_m.group(1))
     if "[SCENARIO]进入选择节点" in line:
         state["in_story_choice"] = True
+        state["story_choice_seq"] = int(state.get("story_choice_seq", 0) or 0) + 1
+        state["story_visual_ocr"] = None
     if "request_call:" in line and ("education.cs_event_branch" in line or "education.cs_event_finish" in line):
         state["in_story_choice"] = False
         if "education.cs_event_finish" in line:
+            state["story_visual_ocr"] = None
             _ui_views_discard_suffix(views, "story_view", "story_popup_view", "story_end_transition_view")
 
     # 5. [EDU_MODEL]_SwitchState 状态机（22=选技能，104=周末外出大地图，11=扭蛋三选一，14=街机三选一，105=建筑确认框）
@@ -3243,6 +3269,7 @@ def update_ui_state_from_line(
             state["edu_state_id"] = st_id
             if st_id in (1, 104):
                 state["in_story_choice"] = False
+                state["story_visual_ocr"] = None
                 _ui_views_discard_suffix(views, *_STALE_MODAL_CLEANUP_SUFFIXES, *_LOADING_VIEW_SUFFIXES)
                 if st_id == 104:
                     state["weekend_map_open"] = True
@@ -3311,6 +3338,8 @@ def update_ui_state_from_line(
             lv_id = int(leave_m.group(1))
             if lv_id == 2:
                 state["in_story_choice"] = False
+                state["cur_story_source_type"] = 0
+                state["story_visual_ocr"] = None
                 _ui_views_discard_suffix(views, "story_view", "story_popup_view", "story_end_transition_view")
                 # 实机 100% 在「离开状态: 2」后紧跟下发「进入状态: <next_id>」（73% 仍为 4/7/8/21/111 等隐藏过渡态），
                 # 保持 edu_state_id=2 至下一状态显式接管，避免剧情结束瞬间闪出假 ycjm01 触发高频 SHOW<->HIDDEN 震荡
@@ -3419,6 +3448,7 @@ def update_ui_state_from_line(
                 state["minigame_play_cnt"] = 0
                 state["store_spent_gold"] = 0
                 state["_store_gold_credit"] = 0
+                state["store_feature_open"] = False
                 _reset_blizzard_run_fields(state, reset_chapter=True)
             _ui_views_discard_suffix(views, *_OCCLUDING_UI_VIEW_SUFFIXES)
         elif "education.cs_end_education" in line:
@@ -3427,6 +3457,8 @@ def update_ui_state_from_line(
             state["is_beach_scene"] = False
             state["is_onsen_scene"] = False
             state["in_story_choice"] = False
+            state["store_open"] = False
+            state["store_feature_open"] = False
             state["cur_skill_choices"] = []
             state["weekend_map_open"] = False
             state["travel_sub_scene"] = ""

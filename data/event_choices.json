@@ -2430,7 +2430,7 @@
         "max_props": {}
       },
       "3": {
-        "count": 9,
+        "count": 10,
         "effect_id": 6110006,
         "ps": 0,
         "coins": 40,
@@ -2452,7 +2452,7 @@
         "random_max_prop": 100
       },
       "2": {
-        "count": 11,
+        "count": 12,
         "effect_id": 6110010,
         "ps": 70,
         "coins": 0,
@@ -2473,7 +2473,7 @@
     "name": "薪火之灯-100熟练度",
     "branches": {
       "2": {
-        "count": 14,
+        "count": 15,
         "effect_id": 6110016,
         "ps": 70,
         "coins": 0,
@@ -2566,7 +2566,7 @@
     "name": "瓶中青芽·一",
     "branches": {
       "1": {
-        "count": 2,
+        "count": 3,
         "effect_id": 1,
         "ps": 0,
         "coins": 0,
@@ -2589,6 +2589,16 @@
           "102": 20
         },
         "max_props": {}
+      },
+      "2": {
+        "count": 1,
+        "effect_id": 2,
+        "ps": 0,
+        "coins": 0,
+        "props": {},
+        "max_props": {
+          "102": 70
+        }
       }
     }
   },
@@ -2732,6 +2742,16 @@
         "coins": 0,
         "props": {},
         "max_props": {}
+      },
+      "2": {
+        "count": 1,
+        "effect_id": 7221,
+        "ps": 0,
+        "coins": 0,
+        "props": {},
+        "max_props": {
+          "105": 30
+        }
       }
     }
   },
@@ -2739,7 +2759,7 @@
     "name": "烘干机的香气",
     "branches": {
       "2": {
-        "count": 2,
+        "count": 3,
         "effect_id": 7218,
         "ps": 0,
         "coins": 0,
@@ -2805,6 +2825,14 @@
           "103": 5
         },
         "max_props": {}
+      },
+      "1": {
+        "count": 1,
+        "effect_id": 7000,
+        "ps": 10,
+        "coins": 0,
+        "props": {},
+        "max_props": {}
       }
     }
   },
@@ -2820,6 +2848,21 @@
           "102": 5
         },
         "max_props": {}
+      }
+    }
+  },
+  "36004012": {
+    "name": "瓶中青芽·三",
+    "branches": {
+      "2": {
+        "count": 1,
+        "effect_id": 2,
+        "ps": 0,
+        "coins": 0,
+        "props": {},
+        "max_props": {
+          "102": 70
+        }
       }
     }
   }
