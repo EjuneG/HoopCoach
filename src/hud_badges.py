@@ -1588,18 +1588,18 @@ def _build_stacked_shop_specs(
     pot_parts: list[str] = []
     item_parts: list[str] = []
     for p in raw_parts:
-        if (bool(re.search(r"(?<!\d)(?<!折)0金", p)) or "免费" in p) and "原30折0" not in p:
-            if "速领" in p or "刷店前" in p:
-                free_urgent = True
-            f_clean = re.sub(r"^(?:⚠️\s*)?(?:刷店前(?:必?领)?\s*)?(?:0金(?:·速领|免费领|领|[：:])?|免费领?)\s*", "", p).strip()
-            free_parts.append(f_clean or p)
-        elif (
+        if (
             bool(re.search(r"保\d+体", p))
             or any(k in p for k in ("保望月", "保训后", "保克拉", "低体买", "低体赌", "买药", "囤药", "刷店前买"))
             or p.startswith("赌 ")
         ):
             p_clean = re.sub(r"^买药[\s：:]+", "", p).strip()
             pot_parts.append(p_clean or p)
+        elif (bool(re.search(r"(?<!\d)(?<!折)0金", p)) or "免费" in p) and "原30折0" not in p:
+            if "速领" in p or "刷店前" in p:
+                free_urgent = True
+            f_clean = re.sub(r"^(?:⚠️\s*)?(?:刷店前(?:必?领)?\s*)?(?:0金(?:·速领|免费领|领|[：:])?|免费领?)\s*", "", p).strip()
+            free_parts.append(f_clean or p)
         else:
             i_clean = re.sub(r"^(?:商店好货[：:]|推荐买[：:]|必买|推荐)\s*", "", p).strip()
             item_parts.append(i_clean or p)
@@ -1891,7 +1891,8 @@ def _build_weekend_stacked_side_specs(
         grouped.append(("彩蛋", ne_right, "best" if can_b else "warn"))
 
     if show_shop:
-        rec_buys = _filter_available_rec_buys(wk.get("recommended_shop_buys") or [], state)
+        raw_rec_buys = wk.get("recommended_shop_buys") or []
+        rec_buys = _filter_available_rec_buys(raw_rec_buys, state)
         free_urgent = ("刷店前" in str(wk.get("hud_free_tip") or ""))
         free_items: list[str] = []
         pot_items: list[str] = []
@@ -1937,7 +1938,7 @@ def _build_weekend_stacked_side_specs(
                 pot_items.append(f"赌 {' / '.join(gamble_pot_lbls)}")
             elif safe_pot_lbls:
                 pot_items.extend(safe_pot_lbls)
-        else:
+        elif not raw_rec_buys:
             fu, f_names = _extract_free_tip_names(wk.get("hud_free_tip") or "")
             if fu:
                 free_urgent = True
@@ -2208,6 +2209,63 @@ def _format_external_subject_markup(
     return "".join(parts)
 
 
+def _has_actionable_shop_spec(specs: list[dict]) -> bool:
+    """判定当前气泡池中是否包含待执行的可行动商店胶囊（排除 muted「暂无必买」与纯彩蛋标）。"""
+    return any(sp.get("style") == "shop" for sp in (specs or ()))
+
+
+def _is_strict_weekday_shop_first(
+    shop_badge: str,
+    pot_rescue: Optional[dict],
+    shield_rescue: Optional[dict],
+) -> bool:
+    """
+    判定平日主界面是否存在严格「先 A(商店) → 再 B(训练/休息)」前置动作：
+    - 买药/赌药救训 (pot_rescue) 或 买/领神之庇佑救训 (shield_rescue)；
+    - 望月/克拉丽丝保体线买药 (`保XX体`)；
+    - 刷店前急领/急买 (`0金·速领` / `刷店前`)。
+    常规可选投资好货（如非刷店前的器材手册/普通属性书）返回 False，不阻断训练气泡。
+    """
+    if pot_rescue is not None or shield_rescue is not None:
+        return True
+    clean = strip_markup_to_clean_text(shop_badge or "")
+    if not clean:
+        return False
+    return bool(
+        "0金·速领" in clean
+        or "刷店前" in clean
+        or re.search(r"保\d+体", clean)
+    )
+
+
+def _format_ycjm01_shop_first_trough(
+    base_trough: str,
+    pot_rescue: Optional[dict],
+    shield_rescue: Optional[dict],
+    scored: list,
+) -> str:
+    """平日主界面启用先逛店门控压掉 B 气泡时，把关键救训/后继说明补在顶栏中防止丢信息。"""
+    prefix = ""
+    best = scored[0] if scored else None
+    is_rest_top = bool(best and int(best.get("idx", 0) or 0) == 0)
+    if pot_rescue is not None:
+        if is_rest_top:
+            act_txt = "先赌药救训·未中再休" if pot_rescue.get("is_gamble") else "先买药救训·不买再休"
+        else:
+            act_txt = "先赌药再训" if pot_rescue.get("is_gamble") else "先买药再训"
+        prefix = f"<span foreground='#D97706' weight='bold'>{act_txt}</span>"
+    elif shield_rescue is not None:
+        base_s = "先领庇佑救训·不领再休" if shield_rescue.get("is_free") else "先买庇佑救训·不买再休"
+        tgt = shield_rescue.get("target")
+        if tgt is not None:
+            zf_ev = float(tgt.get("raw_zero_fail_score", tgt.get("score", 0.0)) or 0.0)
+            base_s = f"{base_s}(庇佑→EV {zf_ev:.0f})"
+        prefix = f"<span foreground='#D97706' weight='bold'>{base_s}</span>"
+    if not prefix:
+        return base_trough
+    return f"{prefix}｜{base_trough}" if base_trough else prefix
+
+
 def _build_badges_ycjm01(ctx: dict) -> tuple[list[dict], str]:
     state = ctx["state"]
     anc = ctx["anc"]
@@ -2247,8 +2305,13 @@ def _build_badges_ycjm01(ctx: dict) -> tuple[list[dict], str]:
         if pot_rescue_01 is not None
         else (_extract_weekday_shield_rescue_info(shop_badge, official_scored) if shop_badge else None)
     )
+    strict_shop_first_01 = bool(
+        show_shop
+        and shop_badge
+        and _is_strict_weekday_shop_first(shop_badge, pot_rescue_01, shield_rescue_01)
+    )
 
-    if show_train and scored and is_ext_mode and not wd_out_best:
+    if show_train and scored and is_ext_mode and not wd_out_best and not strict_shop_first_01:
         ext_ordered = _external_scored_order(scored)
         best_ext = ext_ordered[0]
         if int(best_ext.get("idx", 0) or 0) == 0:
@@ -2315,7 +2378,7 @@ def _build_badges_ycjm01(ctx: dict) -> tuple[list[dict], str]:
                     "tail": True,
                     "font_scale": 0.92,
                 })
-    elif show_train and scored:
+    elif show_train and scored and not strict_shop_first_01:
         best = scored[0]
         if best.get("idx", 0) == 0:
             if wd_out_best:
@@ -2459,6 +2522,10 @@ def _build_badges_ycjm01(ctx: dict) -> tuple[list[dict], str]:
                     f"{trough_line}｜<span foreground='#7C3AED'>🌴野上可外出(EV {o_net:.0f})</span>"
                     if trough_line
                     else f"<span foreground='#7C3AED'>🌴野上可外出(EV {o_net:.0f})</span>"
+                )
+            if strict_shop_first_01:
+                trough_line = _format_ycjm01_shop_first_trough(
+                    trough_line, pot_rescue_01, shield_rescue_01, official_scored
                 )
     elif shop_badge:
         trough_line = f"商店｜<span foreground='#E03A12'>{html.escape(strip_markup_to_clean_text(shop_badge))}</span>"
@@ -3233,6 +3300,9 @@ def simplify_weekend_route_for_display(
     if "➔" not in bc:
         shop_head, act_tail = _extract_weekend_single_action_tail(bc)
         if shop_head and act_tail:
+            # 若上游传了结构化 rec_buys 但玩家已全买完（avail_buys 为空），直接吐出干净行动尾，避免顶栏残留陈旧「先买…」
+            if rec_buys and total_cnt == 0:
+                return act_tail
             if total_cnt >= 2 or len(avail_buys) >= 2:
                 return f"先逛店({total_cnt}件) → {act_tail}" if shop_first else f"{act_tail} · 逛店({total_cnt}件)"
             if total_cnt == 1:
@@ -3329,30 +3399,36 @@ def _build_badges_weekend_main(ctx: dict) -> tuple[list[dict], str]:
     sat_rx = float(sat_btn.get("rx", 0.860))
     sat_top_ry = float(sat_btn.get("top_edge_ry", float(sat_btn.get("ry", 0.665)) - 0.051))
     has_wt = bool(wk.get("has_weekend_train") and wk.get("best_train_opt"))
-    if has_wt and best_act[0] == 0:
-        top_t = wk["best_train_opt"]["train_item"]
-        specs.append({
-            "left": left_main_ev,
-            "right": format_train_subject_markup(
-                top_t, state, stat_names=snames, style_key="best", include_tag=False, prefix="加训·"
-            ) + sat_cur_sfx,
-            "rx": sat_rx,
-            "ry": sat_top_ry,
-            "anchor": "bottom_center",
-            "style": "best",
-            "tail": True,
-        })
-    else:
-        act_lbl = _WEEKEND_ACT_MAIN_LABELS.get(best_act[0], "周末外出")
-        specs.append({
-            "left": left_main_ev,
-            "right": f"外出·{act_lbl}{sat_cur_sfx}",
-            "rx": entry_btn["rx"],
-            "ry": float(entry_btn.get("top_edge_ry", 0.790)),
-            "anchor": "bottom_center",
-            "style": "best",
-            "tail": True,
-        })
+    gate_by_shop = bool(
+        ctx["show_shop"]
+        and _is_shop_before_action_weekend(state=state, wk=wk)
+        and _has_actionable_shop_spec(specs)
+    )
+    if not gate_by_shop:
+        if has_wt and best_act[0] == 0:
+            top_t = wk["best_train_opt"]["train_item"]
+            specs.append({
+                "left": left_main_ev,
+                "right": format_train_subject_markup(
+                    top_t, state, stat_names=snames, style_key="best", include_tag=False, prefix="加训·"
+                ) + sat_cur_sfx,
+                "rx": sat_rx,
+                "ry": sat_top_ry,
+                "anchor": "bottom_center",
+                "style": "best",
+                "tail": True,
+            })
+        else:
+            act_lbl = _WEEKEND_ACT_MAIN_LABELS.get(best_act[0], "周末外出")
+            specs.append({
+                "left": left_main_ev,
+                "right": f"外出·{act_lbl}{sat_cur_sfx}",
+                "rx": entry_btn["rx"],
+                "ry": float(entry_btn.get("top_edge_ry", 0.790)),
+                "anchor": "bottom_center",
+                "style": "best",
+                "tail": True,
+            })
     return specs, _format_weekend_trough(wk, catalog=ctx["catalog"], state=ctx["state"])
 
 
@@ -4431,15 +4507,16 @@ def _build_badges_match_ready(ctx: dict) -> tuple[list[dict], str]:
                 "style": "shop",
             })
 
-    specs.append({
-        "left": f"★ {match_tag}",
-        "right": "扫完商店 → 开赛" if need_shop else "直接开赛",
-        "rx": tr_btn["rx"],
-        "ry": float(tr_btn.get("top_edge_ry", 0.790)),
-        "anchor": "bottom_center",
-        "style": "best",
-        "tail": True,
-    })
+    if not need_shop:
+        specs.append({
+            "left": f"★ {match_tag}",
+            "right": "直接开赛",
+            "rx": tr_btn["rx"],
+            "ry": float(tr_btn.get("top_edge_ry", 0.790)),
+            "anchor": "bottom_center",
+            "style": "best",
+            "tail": True,
+        })
     if is_final_match and need_shop and final_plan and int(final_plan.get("cost", 0) or 0) > 0:
         trough_line = f"{match_tag}｜先清商店花{int(final_plan['cost'])}金再开赛"
     elif need_shop and free_items and len(match_shop_parts) == 1:
@@ -4666,7 +4743,9 @@ def _build_store_checklist_specs(
 ) -> list[dict]:
     """
     构建商店底部安全留白带（ry=0.918）的『按序逐件购买 · 买1消1/补后重算』居中清单贴纸。
-    每枚带清晰购买顺序序号（①②③④），首项醒目高亮；单行最多 max_slots 枚，超额追加 `其余 | 还有N种`。
+    每枚带清晰购买顺序序号（①②③④⑤），首项醒目高亮；
+    单行最多展示 max_slots + 1 枚：恰好超出 1 种时直接展示第 max_slots + 1 枚（不浪费 1 格去写「其余｜还有1种」），
+    超出 ≥ 2 种时展示前 max_slots 枚并追加 `其余 | 还有N种`。
     """
     if not items:
         return []
@@ -4676,14 +4755,20 @@ def _build_store_checklist_specs(
     restockable_set = {
         int(x) for x in (summary.get("restockable_ids") or ()) if x is not None
     }
-    specs: list[dict] = []
-    shown = items[:max_slots]
-    step_no = 0
-    for it in shown:
-        kind = str(it.get("kind") or "other")
+    valid_entries: list[tuple[dict, str]] = []
+    for it in items:
         nm = clean_store_item_display_name(str(it.get("name") or "").strip())
-        if not nm:
-            continue
+        if nm:
+            valid_entries.append((it, nm))
+    if not valid_entries:
+        return []
+
+    overflow_fold = len(valid_entries) > max_slots + 1
+    shown = valid_entries[:max_slots] if overflow_fold else valid_entries
+    specs: list[dict] = []
+    step_no = 0
+    for it, nm in shown:
+        kind = str(it.get("kind") or "other")
         step_no += 1
         step_badge = _STORE_STEP_CIRCLES[step_no - 1] if step_no <= len(_STORE_STEP_CIRCLES) else f"#{step_no}"
         is_first = (step_no == 1)
@@ -4731,7 +4816,12 @@ def _build_store_checklist_specs(
             style = "second"
         elif kind == "potion":
             left = f"{step_badge}买药{cnt_s}"
-            right = f"{nm} · {price}金" if price > 0 else nm
+            if price > 0:
+                right = f"{nm} · {price}金"
+            elif is_disc_zero:
+                right = f"{nm} · 折0金"
+            else:
+                right = nm
             style = "best" if is_first else "shop"
         elif kind == "restock_pot":
             left = f"{step_badge}囤药{cnt_s}"
@@ -4762,10 +4852,10 @@ def _build_store_checklist_specs(
             "row_group": "store_checklist",
         })
 
-    if len(items) > max_slots:
+    if overflow_fold:
         specs.append({
             "left": "其余",
-            "right": f"还有{len(items) - max_slots}种",
+            "right": f"还有{len(valid_entries) - max_slots}种",
             "rx": rx,
             "ry": ry,
             "anchor": "center",

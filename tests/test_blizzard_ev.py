@@ -2363,14 +2363,14 @@ class TestBlizzardSnowLanternEconomyAndBlindGasha(unittest.TestCase):
         self.assertIn("先赌", tip_g)
         self.assertIn("未中再休息", tip_g)
 
-        specs_01, _ = hb.build_badges_for_mode(
+        specs_01, trough_01 = hb.build_badges_for_mode(
             "ycjm01", st_r33, last_turn_scored=sc_r33, strategy=strat,
             extract_weekday_shop_badge_fn=ev.extract_weekday_shop_badge,
             format_weekday_shop_tip_fn=ev.format_weekday_shop_tip,
         )
-        rest_sp = next(sp for sp in specs_01 if "救训" in str(sp.get("right", "")))
-        self.assertEqual(rest_sp["style"], "warn")
-        self.assertIn("先赌药救训·未中再休", rest_sp["right"])
+        # 严格「先赌药救训 → 再行动」门控：ycjm01 只亮商店买药胶囊、压掉休息/训练 B 气泡，救训说明移入顶栏
+        self.assertFalse(any(sp.get("style") in ("best", "warn", "second") for sp in specs_01), f"先买药救训应压掉 B 气泡: {specs_01}")
+        self.assertIn("先赌药救训·未中再休", trough_01)
         shop_sp = next(sp for sp in specs_01 if sp.get("style") == "shop")
         self.assertEqual(shop_sp["left"], "买药")
         self.assertIn("赌 怪味饮料+(40金)", shop_sp["right"])
@@ -2520,15 +2520,16 @@ class TestBlizzardSnowLanternEconomyAndBlindGasha(unittest.TestCase):
 
         badge_win = ev.extract_weekday_shop_badge(st_fri_lose, scored_cmds=sc_win, strategy=strat)
         self.assertIn("神之庇佑", badge_win)
-        specs_01_w, _ = hb.build_badges_for_mode(
+        specs_01_w, trough_01_w = hb.build_badges_for_mode(
             "ycjm01", st_fri_lose, last_turn_scored=sc_win, strategy=strat,
             extract_weekday_shop_badge_fn=ev.extract_weekday_shop_badge,
             format_weekday_shop_tip_fn=ev.format_weekday_shop_tip,
         )
-        rest_w = next(sp for sp in specs_01_w if "先买庇佑救训·不买再休" in str(sp.get("right", "")))
-        self.assertEqual(rest_w["style"], "warn")
-        self.assertNotIn("★", rest_w["left"])
-        self.assertTrue(any("庇佑→EV 195" in str(sp.get("left", "")) for sp in specs_01_w))
+        # 严格「先买庇佑救训 → 再训/休」门控：ycjm01 只亮商店庇佑胶囊、压掉休息/训练 B 气泡，顶栏完整保留救训与 EV 引导
+        self.assertFalse(any(sp.get("style") in ("best", "warn", "second") for sp in specs_01_w), f"先买庇佑救训应压掉 B 气泡: {specs_01_w}")
+        self.assertTrue(any(sp.get("style") == "shop" and "神之庇佑" in str(sp.get("right", "")) for sp in specs_01_w))
+        self.assertIn("先买庇佑救训·不买再休", trough_01_w)
+        self.assertIn("庇佑→EV 195", trough_01_w)
 
         specs_02_w, trough_02_w = hb.build_badges_for_mode(
             "ycjm02", st_fri_lose, last_turn_scored=sc_win, strategy=strat,
@@ -5546,6 +5547,179 @@ class TestBlizzardStoreW6R48AndWorkTips(unittest.TestCase):
             self.assertIn("单件", hl)
             self.assertIn("共实+", hl)
 
+    def test_w1_sunday_defers_ppa_milk_and_r8_shirakami_drink_beats_milk_plus_restockable_drink(self):
+        """
+        2026-12-27 实机回归（W1 周日 R7 + W2 周一 R8）：
+        1) W1 周日 (R7, ps=38, gold=184, 餐车 Lv3 未满级) 商店含 31200 牧场牛奶(40金, 吃PPA) + 30049 白神特制饮料(0金) + 31045 器材手册(50金)：
+           牧场牛奶不得提前在 W1 周日催买（延后至 W2 更高 PPA 窗口），而不吃 PPA 的 31045 器材手册仍允许早买；
+        2) W2 周一 (R8, ps=38, gold=128, 含 1045 白神 + 1011 羽田 + 1041 岚山) 货架同时有 30049 白神特制饮料(0金,+70体,不占槽)、
+           31200 牧场牛奶(40金,+60体+30PPA,占槽) 与 31000 精力饮料(原30折0,+20体,占槽)：
+           必须优先推 30049 白神特制饮料，绝不再被 31200+31000 组合反超后被羽田单步裁成只剩 31000 精力饮料；
+        3) 凹函数延迟期权场景（top 非休息且非高危）下 30049 同样完胜占岚山槽的 31000；
+        4) 货架无 30049 仅有 31000 时，低体仍可正常用 31000 救训（零误杀）。
+        """
+        import json
+
+        with open(os.path.join(PROJECT_ROOT, "strategies", "store_flow.json"), encoding="utf-8") as f:
+            store_strat = json.load(f)
+
+        shelf = [
+            {"id": 31200, "num": 1, "price": 40},
+            {"id": 31128, "num": 2, "price": 15},
+            {"id": 31040, "num": 1, "price": 70},
+            {"id": 31045, "num": 1, "price": 50},
+            {"id": 31110, "num": 1, "price": 40},
+            {"id": 30049, "num": 1, "price": 0},
+            {"id": 31124, "num": 2, "price": 15},
+            {"id": 31000, "num": 2, "price": 0},
+        ]
+        # 1) W1 周日 (R7)
+        st_r7 = self._make_top_store_ch6_state(
+            exp_round=7,
+            round=7,
+            round_type=2,
+            weekend_day=2,
+            ps=38,
+            max_ps=130,
+            gold=184,
+            main_char_id=1046,
+            teammate_char_ids=[1045, 1011, 1041, 1019],
+            building_levels_by_mat={21: 0, 22: 3, 23: 2},
+            store_ppa={0: 0, 1: 0, 2: 10, 3: 10, 4: 10, 5: 10},
+            supactor_trammel={11010: 25, 32003: 30, 16004: 32, 35002: 45, 36004: 35},
+            store_items=shelf,
+            gashapon_list=[{"idx": 1, "cfg_id": 30025, "price": 80, "mates": 0}],
+        )
+        adv_r7 = ev.evaluate_weekend_and_shop(st_r7, store_strat)
+        buys_r7_ids = [int(b["id"]) for b in (adv_r7.get("recommended_shop_buys") or [])]
+        self.assertNotIn(31200, buys_r7_ids, f"W1 周日餐车未满级不得提前推 31200 牧场牛奶: {adv_r7}")
+        self.assertNotIn(31000, buys_r7_ids, f"W1 周日不得提前推占槽 31000 精力饮料: {adv_r7}")
+
+        # 2) W2 周一 (R8) 低体救训实机现场
+        st_r8 = self._make_top_store_ch6_state(
+            exp_round=8,
+            round=6,
+            round_type=1,
+            weekend_day=0,
+            ps=38,
+            max_ps=130,
+            gold=128,
+            main_char_id=1046,
+            teammate_char_ids=[1045, 1011, 1041, 1019],
+            building_levels_by_mat={21: 1, 22: 4, 23: 3},
+            store_ppa={0: 0, 1: 0, 2: 15, 3: 10, 4: 10, 5: 10},
+            supactor_trammel={11010: 31, 32003: 43, 16004: 45, 35002: 58, 36004: 35},
+            store_items=shelf,
+        )
+        scored_r8 = [
+            {"idx": 4, "name": "4号·体能", "score": 116.8, "raw_zero_fail_score": 136.0, "sat_risk_ev": 0.0, "reasons": "失败率9%", "cmd": {"fail_rate": 9, "ps": -18}},
+            {"idx": 0, "name": "💤休息", "score": 81.2, "raw_zero_fail_score": 0.0, "sat_risk_ev": 0.0, "reasons": "⚡精力+70~80", "cmd": {"fail_rate": 0, "ps": 75}},
+            {"idx": 6, "name": "6号·意识", "score": 49.6, "raw_zero_fail_score": 49.6, "sat_risk_ev": 0.0, "reasons": "回体+4", "cmd": {"fail_rate": 0, "ps": 4}},
+            {"idx": 1, "name": "1号·投射", "score": -2.8, "raw_zero_fail_score": 62.9, "sat_risk_ev": 0.0, "reasons": "失败率31%", "cmd": {"fail_rate": 31, "ps": -21}},
+        ]
+        items_r8 = ev.extract_weekday_shop_items(st_r8, scored_r8, strategy=store_strat)
+        pot_items_r8 = [x for x in items_r8 if x.get("kind") == "potion"]
+        self.assertTrue(pot_items_r8, f"R8 低体应推荐买药: {items_r8}")
+        self.assertEqual(pot_items_r8[0]["id"], 30049, f"必须首选不占槽 30049 白神特制饮料而非 31000/31200: {items_r8}")
+        self.assertNotIn(31000, [x["id"] for x in items_r8], f"有 30049 时绝不推占槽 31000 精力饮料: {items_r8}")
+
+        # 3) 非高危凹函数延迟期权场景：30049 同样完胜占槽 31000
+        scored_concave = [
+            {"idx": 4, "name": "4号·体能", "score": 100.0, "raw_zero_fail_score": 100.0, "sat_risk_ev": 0.0, "reasons": "", "cmd": {"fail_rate": 0, "ps": -20}},
+            {"idx": 2, "name": "2号·弹跳", "score": 95.0, "raw_zero_fail_score": 122.0, "sat_risk_ev": 0.0, "reasons": "", "cmd": {"fail_rate": 5, "ps": -18}},
+        ]
+        st_r8_only_zero = dict(st_r8, store_items=[{"id": 30049, "num": 1, "price": 0}, {"id": 31000, "num": 2, "price": 0}])
+        adv_conc = ev.eval_weekday_stamina_potion_advice(st_r8_only_zero, st_r8_only_zero["store_items"], scored_cmds=scored_concave, strategy=store_strat)
+        self.assertIsNotNone(adv_conc)
+        self.assertEqual(adv_conc["pot"]["id"], 30049, f"凹函数场景下 30049 仍必须压过占槽 31000: {adv_conc}")
+
+        # 4) 无 30049 仅有 31000 时，低体仍正常放行 31000 救训（零误杀）
+        st_r8_no_shira = dict(st_r8, store_items=[{"id": 31000, "num": 2, "price": 0}])
+        adv_only_31000 = ev.eval_weekday_stamina_potion_advice(st_r8_no_shira, st_r8_no_shira["store_items"], scored_cmds=scored_r8, strategy=store_strat)
+        self.assertIsNotNone(adv_only_31000)
+        self.assertEqual(adv_only_31000["pot"]["id"], 31000)
+
+    def test_bond_book_haneda_shimizu_upgrade_ev_calibration(self):
+        """
+        2026-12-27 实机日志实锤（31045 器材手册 +5 触发 1011 羽田升阶直接翻倍为 +10 全员熟度）：
+        - 无羽田/清水时保持基础 EV 零漂移；
+        - 带 1011 羽田时 31045(+5→+10)、31043(+10→+15)、31044(+15→+20) 均正确计入升阶期望 EV；
+        - 带 1023 清水仅对蓝/紫档 (+5/+10) 生效，金档 (+15) 不越权。
+        """
+        import json
+
+        with open(os.path.join(PROJECT_ROOT, "strategies", "store_flow.json"), encoding="utf-8") as f:
+            store_strat = json.load(f)
+
+        base_tr = {11010: 44, 32003: 43, 16004: 45, 35002: 58, 36004: 48}
+        st_plain = self._make_top_store_ch6_state(
+            exp_round=9, round=7, round_type=1, gold=128,
+            main_char_id=1046, teammate_char_ids=[1045, 1041, 1019, 1038],
+            supactor_trammel=base_tr,
+        )
+        st_haneda = dict(st_plain, teammate_char_ids=[1045, 1011, 1041, 1019])
+        st_shimizu = dict(st_plain, teammate_char_ids=[1045, 1023, 1041, 1019])
+
+        ev_plain_5 = ev.calc_shop_bond_item_ev(31045, 50, st_plain, strategy=store_strat)["ev"]
+        ev_haneda_5 = ev.calc_shop_bond_item_ev(31045, 50, st_haneda, strategy=store_strat)["ev"]
+        ev_shimizu_5 = ev.calc_shop_bond_item_ev(31045, 50, st_shimizu, strategy=store_strat)["ev"]
+        self.assertGreater(ev_haneda_5, ev_plain_5 + 10.0, f"羽田应显著抬升 31045 期望 EV: plain={ev_plain_5}, haneda={ev_haneda_5}")
+        self.assertGreater(ev_shimizu_5, ev_plain_5 + 5.0, f"清水应抬升蓝档 31045 期望 EV: plain={ev_plain_5}, shimizu={ev_shimizu_5}")
+        self.assertGreater(ev_haneda_5, ev_shimizu_5)
+
+        ev_plain_15 = ev.calc_shop_bond_item_ev(31044, 110, st_plain, strategy=store_strat)["ev"]
+        ev_shimizu_15 = ev.calc_shop_bond_item_ev(31044, 110, st_shimizu, strategy=store_strat)["ev"]
+        self.assertEqual(ev_shimizu_15, ev_plain_15, "清水不升金档 31044(+15)")
+
+    def test_tier1_enhanced_gacha_exact_values_and_ppa_bubble_alignment(self):
+        """
+        2026-12-27 实机扭蛋流连抽截图回归（消除常规增强 tier=1 粗乘 1.25 导致基数与雪原 PPA 紫字双偏）：
+        - 意识猛增增强 (101430 / 30150): 基数 100+30=130，金档 PPA 15% 下精确为 +130(+19)（旧 125(+18)）；
+        - 防守增加增强 (1006 / 30076): 基数 30+6=36，蓝档 PPA 35% 下精确为 +36(+12)（旧 38(+13)）；
+        - 紫单维 30082 -> +58、金单维 30088 -> +86、彩单维 30136 -> +127、紫升级包 30106 -> +40；
+        - OCR 显式传 enh_extra_gain 时严禁二次叠乘 1.25；30057 防守暴涨稳落金档 bucket 3 且精确显示 +200。
+        """
+        st_g = {
+            "chapter_cfg_id": 6,
+            "round": 12,
+            "round_type": 1,
+            "weekend_day": 1,
+            "ps": 97,
+            "ps_max": 130,
+            "gold": 461,
+            "props": {101: 400, 102: 400, 103: 400, 104: 400, 105: 400, 106: 400},
+            "prop_max": {101: 1600, 102: 1600, 103: 1600, 104: 1600, 105: 1600, 106: 1600},
+            "gasha_ppa": {1: 35, 2: 35, 3: 15, 4: 0},
+            "active_states": set(),
+            "state_rounds": {},
+            "focus_levels": {1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1},
+        }
+        # 日志模式与 OCR 模式结果完全一致
+        ev_log_s, tag_log_s, _ = ev.calc_gashapon_dynamic_ev(30150, 85, 0, st_g)
+        ev_ocr_s, tag_ocr_s, _ = ev.calc_gashapon_dynamic_ev(101430, 85, 0, st_g, visual_override={"upgrade_tier": 1, "enh_extra_gain": 30})
+        self.assertIn("意识+130(+19)", tag_log_s)
+        self.assertIn("意识+130(+19)", tag_ocr_s)
+        self.assertEqual(ev_log_s, ev_ocr_s)
+
+        ev_log_d, tag_log_d, _ = ev.calc_gashapon_dynamic_ev(30076, 45, 0, st_g)
+        ev_ocr_d, tag_ocr_d, _ = ev.calc_gashapon_dynamic_ev(1006, 45, 0, st_g, visual_override={"enh_extra_gain": 6})
+        self.assertIn("防守+36(+12)", tag_log_d)
+        self.assertIn("防守+36(+12)", tag_ocr_d)
+        self.assertEqual(ev_log_d, ev_ocr_d)
+
+        # 其余实锤常规增强系列
+        self.assertIn("防守+58(+20)", ev.calc_gashapon_dynamic_ev(30082, 80, 0, st_g)[1])
+        self.assertIn("防守+86(+12)", ev.calc_gashapon_dynamic_ev(30088, 100, 0, st_g)[1])
+        self.assertIn("体能+127", ev.calc_gashapon_dynamic_ev(30136, 120, 0, st_g)[1])
+        self.assertIn("Lv+2&+40(+14)", ev.calc_gashapon_dynamic_ev(30106, 80, 0, st_g)[1])
+
+        # OCR 覆盖未入静态表的常规增强卡（如蓝升级包 1042 +8）：精准 20+8=28，绝不二次乘 1.25
+        _, tag_blue_up, _ = ev.calc_gashapon_dynamic_ev(1042, 60, 0, st_g, visual_override={"enh_extra_gain": 8})
+        self.assertIn("Lv+1&+28(+9)", tag_blue_up)
+
+        # 30057 防守暴涨稳落金档 bucket 3 且精确显示 +200(+30)
+        self.assertEqual(ev._BLIZZARD_GASHA_TIER_BY_BASE_ID.get(30057), 3)
+        self.assertIn("防守+200(+30)", ev.calc_gashapon_dynamic_ev(30057, 90, 0, st_g)[1])
 
     def test_blizzard_gacha_w1_diner_lv3_lookahead_and_non_gacha_zero_drift(self):
         """第 2 刀回归：雪原扭蛋流 W1 餐车 Lv0->1 / Lv1->2 阶梯前瞻领先营舍与球场，餐车达 Lv3 后营舍反超，且训练/商店流零漂移。"""
@@ -5678,57 +5852,6 @@ class TestBlizzardStoreW6R48AndWorkTips(unittest.TestCase):
             ev.calc_sunday_blind_gasha_ev(200, st_w3_sat, strategy=gacha_strat)["machine_ev"],
             ev.calc_sunday_blind_gasha_ev(200, dict(st_w3_sat, active_states={322, 323, 502}), strategy=gacha_strat)["machine_ev"],
         )
-
-
-    def test_tier1_enhanced_gacha_exact_values_and_ppa_bubble_alignment(self):
-        """
-        2026-12-27 实机扭蛋流连抽截图回归（消除常规增强 tier=1 粗乘 1.25 导致基数与雪原 PPA 紫字双偏）：
-        - 意识猛增增强 (101430 / 30150): 基数 100+30=130，金档 PPA 15% 下精确为 +130(+19)（旧 125(+18)）；
-        - 防守增加增强 (1006 / 30076): 基数 30+6=36，蓝档 PPA 35% 下精确为 +36(+12)（旧 38(+13)）；
-        - 紫单维 30082 -> +58、金单维 30088 -> +86、彩单维 30136 -> +127、紫升级包 30106 -> +40；
-        - OCR 显式传 enh_extra_gain 时严禁二次叠乘 1.25；30057 防守暴涨稳落金档 bucket 3 且精确显示 +200。
-        """
-        st_g = {
-            "chapter_cfg_id": 6,
-            "round": 12,
-            "round_type": 1,
-            "weekend_day": 1,
-            "ps": 97,
-            "ps_max": 130,
-            "gold": 461,
-            "props": {101: 400, 102: 400, 103: 400, 104: 400, 105: 400, 106: 400},
-            "prop_max": {101: 1600, 102: 1600, 103: 1600, 104: 1600, 105: 1600, 106: 1600},
-            "gasha_ppa": {1: 35, 2: 35, 3: 15, 4: 0},
-            "active_states": set(),
-            "state_rounds": {},
-            "focus_levels": {1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1},
-        }
-        # 日志模式与 OCR 模式结果完全一致
-        ev_log_s, tag_log_s, _ = ev.calc_gashapon_dynamic_ev(30150, 85, 0, st_g)
-        ev_ocr_s, tag_ocr_s, _ = ev.calc_gashapon_dynamic_ev(101430, 85, 0, st_g, visual_override={"upgrade_tier": 1, "enh_extra_gain": 30})
-        self.assertIn("意识+130(+19)", tag_log_s)
-        self.assertIn("意识+130(+19)", tag_ocr_s)
-        self.assertEqual(ev_log_s, ev_ocr_s)
-
-        ev_log_d, tag_log_d, _ = ev.calc_gashapon_dynamic_ev(30076, 45, 0, st_g)
-        ev_ocr_d, tag_ocr_d, _ = ev.calc_gashapon_dynamic_ev(1006, 45, 0, st_g, visual_override={"enh_extra_gain": 6})
-        self.assertIn("防守+36(+12)", tag_log_d)
-        self.assertIn("防守+36(+12)", tag_ocr_d)
-        self.assertEqual(ev_log_d, ev_ocr_d)
-
-        # 其余实锤常规增强系列
-        self.assertIn("防守+58(+20)", ev.calc_gashapon_dynamic_ev(30082, 80, 0, st_g)[1])
-        self.assertIn("防守+86(+12)", ev.calc_gashapon_dynamic_ev(30088, 100, 0, st_g)[1])
-        self.assertIn("体能+127", ev.calc_gashapon_dynamic_ev(30136, 120, 0, st_g)[1])
-        self.assertIn("Lv+2&+40(+14)", ev.calc_gashapon_dynamic_ev(30106, 80, 0, st_g)[1])
-
-        # OCR 覆盖未入静态表的常规增强卡（如蓝升级包 1042 +8）：精准 20+8=28，绝不二次乘 1.25
-        _, tag_blue_up, _ = ev.calc_gashapon_dynamic_ev(1042, 60, 0, st_g, visual_override={"enh_extra_gain": 8})
-        self.assertIn("Lv+1&+28(+9)", tag_blue_up)
-
-        # 30057 防守暴涨稳落金档 bucket 3 且精确显示 +200(+30)
-        self.assertEqual(ev._BLIZZARD_GASHA_TIER_BY_BASE_ID.get(30057), 3)
-        self.assertIn("防守+200(+30)", ev.calc_gashapon_dynamic_ev(30057, 90, 0, st_g)[1])
 
 
 if __name__ == "__main__":

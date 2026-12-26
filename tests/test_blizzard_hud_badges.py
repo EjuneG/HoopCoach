@@ -1669,6 +1669,89 @@ class TestBlizzardHudBadges(unittest.TestCase):
         summary_ch7 = hud_badges.build_blizzard_shop_status_summary(st_ch7_r43, catalog=cat)
         self.assertFalse(summary_ch7["has_deferred_gift"])
 
+    def test_zero_gold_potion_pill_stays_in_potion_track_and_discounted_zero_marked(self):
+        """
+        2026-12-27 实机回归：
+        1) `🛒 买药 白神特制饮料(0金)` / `🛒 买药 精力饮料(0金)` 必须归入「买药」轨，严禁被 `(0金)` 正则误归「0金」轨输出 `0金 | 买药 XXX(0金)`；
+        2) 进店底栏清单中，不占岚山槽的 0 金白神特制饮料保持干净原名，占岚山补给槽的折 0 金精力饮料 (31000) 明确标 `· 折0金`。
+        """
+        specs_shira = hud_badges._build_stacked_shop_specs("🛒 买药 白神特制饮料(0金)", rx=0.86, ry=0.22)
+        self.assertEqual(len(specs_shira), 1)
+        self.assertEqual(specs_shira[0]["left"], "买药")
+        self.assertEqual(specs_shira[0]["right"], "白神特制饮料(0金)")
+
+        specs_disc = hud_badges._build_stacked_shop_specs("🛒 买药 精力饮料(0金)", rx=0.86, ry=0.22)
+        self.assertEqual(len(specs_disc), 1)
+        self.assertEqual(specs_disc[0]["left"], "买药")
+        self.assertEqual(specs_disc[0]["right"], "精力饮料(0金)")
+
+        blz_sum = {"show_restock": True, "restock_total": 0, "restockable_ids": {31000}}
+        chk_specs = hud_badges._build_store_checklist_specs(
+            [
+                {"id": 30049, "kind": "potion", "name": "白神特制饮料", "count": 1, "price": 0},
+                {"id": 31000, "kind": "potion", "name": "精力饮料", "count": 1, "price": 0},
+            ],
+            rx=0.5,
+            ry=0.918,
+            blz_summary=blz_sum,
+        )
+        self.assertEqual(chk_specs[0]["right"], "白神特制饮料")
+        self.assertEqual(chk_specs[1]["right"], "精力饮料 · 折0金")
+
+    def test_step_gating_shop_before_action_hides_b_badge_until_cleared(self):
+        """
+        2026-12-27 UX 升级：严格「先 A(逛店/买药/清仓) → 再 B(外出/训练/休息/开赛)」气泡门控回归：
+        1) weekend_main 第 2 周周日有未买完商店项时只亮商店胶囊、压掉外出红标，顶栏保留完整预告；
+           玩家买空最后一件（即使 last_wk_adv 未重算）立刻解锁外出红标且顶栏消去陈旧「先买…」；
+        2) weekend_main 第 1 周周日（跨周不刷店）与周六不压 B 气泡；
+        3) ycjm01 仅对严格前置（买药救训/速领/保体）压掉训练/休息气泡；普通可选好货（如常规器材手册）不压训练气泡；
+        4) match_ready 决赛清仓未买完时只亮清仓胶囊、压掉开赛红标，清完立刻恢复「直接开赛」。
+        """
+        cat = coach_catalogs.BLIZZARD_STORE_ITEM_CATALOG
+        # 1) 第 2 周周日门控前/后
+        st_w2_sun = {
+            "chapter_cfg_id": 6, "exp_round": 14, "round_type": 2, "weekend_day": 2,
+            "gold": 200, "ps": 60, "max_ps": 130,
+            "store_items": [{"id": 31045, "price": 50, "num": 1}],
+        }
+        wk14 = {
+            "day_tag": "第2周·周日", "is_two_day_plan": False, "best_ev": 379.0, "best_act": (8, 20),
+            "best_compact": "🛒器材手册(50金) + 💼重打工(-25体+130+30金)",
+            "hud_shop_tip": "商店好货：器材手册(50金)",
+            "recommended_shop_buys": [{"id": 31045, "count": 1, "cat": "bond", "price": 50, "reason": "周末投资"}],
+        }
+        sp_pre, tr_pre = hud_badges.build_badges_for_mode("weekend_main", st_w2_sun, last_wk_adv=wk14, store_item_catalog=cat)
+        self.assertTrue(any(s.get("style") == "shop" for s in sp_pre))
+        self.assertFalse(any(s.get("style") == "best" for s in sp_pre), f"先逛店未买完应压掉外出 B 标: {sp_pre}")
+        self.assertIn("先买器材手册 →", tr_pre)
+
+        st_w2_sun_done = dict(st_w2_sun, store_items=[{"id": 31045, "price": 50, "num": 0}])
+        sp_post, tr_post = hud_badges.build_badges_for_mode("weekend_main", st_w2_sun_done, last_wk_adv=wk14, store_item_catalog=cat)
+        self.assertTrue(any(s.get("style") == "best" and "外出·餐厅打工" in str(s.get("right", "")) for s in sp_post))
+        self.assertNotIn("先买器材手册", tr_post)
+
+        # 2) 第 1 周周日不刷店不压 B 标
+        st_w1_sun = dict(st_w2_sun, exp_round=7)
+        wk7 = dict(wk14, day_tag="第1周·周日")
+        sp_w1, _ = hud_badges.build_badges_for_mode("weekend_main", st_w1_sun, last_wk_adv=wk7, store_item_catalog=cat)
+        self.assertTrue(any(s.get("style") == "shop" for s in sp_w1))
+        self.assertTrue(any(s.get("style") == "best" for s in sp_w1))
+
+        # 3) ycjm01 仅普通可选好货不压训练标，买药救训才压
+        st_wd = {"chapter_cfg_id": 6, "exp_round": 8, "round_type": 1, "gold": 128, "ps": 90, "max_ps": 130}
+        sc_wd = [{"idx": 4, "name": "4号·体能", "score": 120.0, "raw_zero_fail_score": 120.0, "reasons": "+40", "cmd": {"fail_rate": 0, "ps": -18}}]
+        sp_opt, _ = hud_badges.build_badges_for_mode(
+            "ycjm01", st_wd, last_turn_scored=sc_wd,
+            extract_weekday_shop_badge_fn=lambda *_a, **_kw: "🛒 器材手册(50金)",
+        )
+        self.assertTrue(any(s.get("style") == "best" for s in sp_opt), f"普通可选好货不得压掉训练标: {sp_opt}")
+        sp_pot, tr_pot = hud_badges.build_badges_for_mode(
+            "ycjm01", st_wd, last_turn_scored=sc_wd,
+            extract_weekday_shop_badge_fn=lambda *_a, **_kw: "🛒 买药 白神特制饮料(0金)",
+        )
+        self.assertFalse(any(s.get("style") == "best" for s in sp_pot), f"严格先买药应压掉训练标: {sp_pot}")
+        self.assertIn("先买药再训", tr_pot)
+
 
 if __name__ == "__main__":
     unittest.main()

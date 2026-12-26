@@ -2430,7 +2430,7 @@
         "max_props": {}
       },
       "3": {
-        "count": 10,
+        "count": 11,
         "effect_id": 6110006,
         "ps": 0,
         "coins": 40,
@@ -2460,7 +2460,7 @@
         "max_props": {}
       },
       "3": {
-        "count": 5,
+        "count": 6,
         "effect_id": 6110012,
         "ps": 0,
         "coins": 50,
@@ -2473,7 +2473,7 @@
     "name": "薪火之灯-100熟练度",
     "branches": {
       "2": {
-        "count": 15,
+        "count": 16,
         "effect_id": 6110016,
         "ps": 70,
         "coins": 0,
@@ -2574,6 +2574,16 @@
           "102": 40
         },
         "max_props": {}
+      },
+      "2": {
+        "count": 1,
+        "effect_id": 2,
+        "ps": 0,
+        "coins": 0,
+        "props": {},
+        "max_props": {
+          "102": 70
+        }
       }
     }
   },
@@ -2581,7 +2591,7 @@
     "name": "瓶中青芽·二",
     "branches": {
       "1": {
-        "count": 2,
+        "count": 3,
         "effect_id": 1,
         "ps": 0,
         "coins": 0,
@@ -2714,6 +2724,16 @@
         "coins": 0,
         "props": {},
         "max_props": {}
+      },
+      "2": {
+        "count": 1,
+        "effect_id": 7220,
+        "ps": 0,
+        "coins": 0,
+        "props": {},
+        "max_props": {
+          "104": 14
+        }
       }
     }
   },
@@ -2736,7 +2756,7 @@
     "name": "整洁的白板笔",
     "branches": {
       "1": {
-        "count": 2,
+        "count": 3,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -2863,6 +2883,17 @@
         "max_props": {
           "102": 70
         }
+      },
+      "1": {
+        "count": 1,
+        "effect_id": 1,
+        "ps": 0,
+        "coins": 0,
+        "props": {
+          "102": 15,
+          "105": 30
+        },
+        "max_props": {}
       }
     }
   }

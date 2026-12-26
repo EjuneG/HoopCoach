@@ -2681,6 +2681,15 @@ def cap_upgradeable_stamina_buys_for_step(
     drop_idxs: set[int] = set()
     cap_one_idxs: set[int] = set()
 
+    arashi_prof_cap = get_arashiyama_restock_profile(state)
+    arashi_active_cap = bool(arashi_prof_cap.get("active") and int(arashi_prof_cap.get("rem_total", 0)) > 0)
+
+    def _idx_occupies_arashi_slot(idx_i: int) -> bool:
+        if not arashi_active_cap:
+            return False
+        it_i = items[idx_i]
+        return bool(is_store_item_arashiyama_restockable(it_i, state))
+
     def _cap_group_to_one(group_idxs: list[int]) -> bool:
         if not group_idxs:
             return False
@@ -2701,8 +2710,11 @@ def cap_upgradeable_stamina_buys_for_step(
                 key=lambda i: _stamina_item_upgrade_sort_key(int(items[i].get("id", 0) or 0), state, i),
             )
         else:
+            has_slot_in_group = arashi_active_cap and any(_idx_occupies_arashi_slot(i) for i in group_idxs)
+            non_slot_idxs = [i for i in group_idxs if not _idx_occupies_arashi_slot(i)] if has_slot_in_group else []
+            pool_pick = non_slot_idxs if non_slot_idxs else upg_idxs
             keep_idx = min(
-                upg_idxs,
+                pool_pick,
                 key=lambda i: _stamina_item_upgrade_sort_key(int(items[i].get("id", 0) or 0), state, i),
             )
         cap_one_idxs.add(keep_idx)
@@ -2712,18 +2724,31 @@ def cap_upgradeable_stamina_buys_for_step(
         return True
 
     # 1. 若有 0 金可升阶精力药，先领 1 瓶看升阶结果，延后其余免费/付费精力药避免白溢体或花冤枉钱
+    #    （若同清单已含 0 金不占槽白神特制饮料，仍绝对优先先喝白神特制饮料再看余缺）
     if free_stamina_idxs:
+        all_stamina_idxs = free_stamina_idxs + gamble_idxs + safe_stamina_idxs
         tot_all_stamina = sum(
             max(1, int(items[i].get("count", 1) or 1))
-            for i in (free_stamina_idxs + gamble_idxs + safe_stamina_idxs)
+            for i in all_stamina_idxs
         )
         if tot_all_stamina > 1:
-            keep_f = min(
-                free_stamina_idxs,
-                key=lambda i: _stamina_item_upgrade_sort_key(int(items[i].get("id", 0) or 0), state, i),
-            )
+            shira_all_idxs = [
+                i for i in all_stamina_idxs
+                if int(items[i].get("id", 0) or 0) in SHIRAKAMI_SPECIAL_DRINK_PS
+                and int(items[i].get("price", 0) or 0) == 0
+            ]
+            if shira_all_idxs:
+                keep_f = min(
+                    shira_all_idxs,
+                    key=lambda i: _stamina_item_upgrade_sort_key(int(items[i].get("id", 0) or 0), state, i),
+                )
+            else:
+                keep_f = min(
+                    free_stamina_idxs,
+                    key=lambda i: _stamina_item_upgrade_sort_key(int(items[i].get("id", 0) or 0), state, i),
+                )
             cap_one_idxs.add(keep_f)
-            for i in (free_stamina_idxs + gamble_idxs + safe_stamina_idxs):
+            for i in all_stamina_idxs:
                 if i != keep_f:
                     drop_idxs.add(i)
     else:
@@ -5407,6 +5432,8 @@ def find_best_stamina_potion(
     cands = []
     room_ps = max(0, ps_cap - cur_ps)
     gold_ev_rate = 0.45
+    arashi_prof_fb = get_arashiyama_restock_profile(state) if isinstance(state, dict) else {}
+    arashi_slot_active_fb = bool(arashi_prof_fb.get("active") and int(arashi_prof_fb.get("rem_total", 0)) > 0)
     for it in (store_items or []):
         if not is_store_item_buyable(it):
             continue
@@ -5442,6 +5469,7 @@ def find_best_stamina_potion(
         reaches_target = (cur_ps + (0 if is_gamble else ps_gain)) >= target_ps
         # 防止带负面扣属性的苦味饮料靠大体积 reaches_target 强行压过更干净的高性价比稳药
         clean_reach = reaches_target and (stat_ev >= 0.0)
+        occ_slot_fb = bool(arashi_slot_active_fb and isinstance(state, dict) and is_store_item_arashiyama_restockable(it, state))
         cands.append({
             "id": iid,
             "name": meta["name"],
@@ -5454,12 +5482,23 @@ def find_best_stamina_potion(
             "is_gamble": is_gamble,
             "reaches_target": reaches_target,
             "clean_reach": clean_reach,
+            "occupies_arashiyama_slot": occ_slot_fb,
             "unit_cost": unit_cost,
         })
     if not cands:
         return None
-    # 排序：稳定药优先 > 无负属性达标优先 > 达标且不过度扣分 > 真实每 EV 成本最优 > 边际净 EV 更高 > 标价更低
-    cands.sort(key=lambda x: (x["is_gamble"], not x["clean_reach"], not x["reaches_target"], x["unit_cost"], -x["marg_ev"], x["price"]))
+    # 排序：稳定药优先 > 无负属性达标优先 > 达标且不过度扣分 > 真实每 EV 成本最优 > 不占岚山补货槽优先 > 边际净 EV 更高 > 标价更低
+    cands.sort(
+        key=lambda x: (
+            x["is_gamble"],
+            not x["clean_reach"],
+            not x["reaches_target"],
+            x["unit_cost"],
+            1 if x.get("occupies_arashiyama_slot") else 0,
+            -x["marg_ev"],
+            x["price"],
+        )
+    )
     return cands[0]
 
 
@@ -10940,14 +10979,22 @@ def calc_shop_bond_item_ev(
     )
     card_to_cfg = state.get("supactor_card_to_cfg", {})
 
+    # 实机日志实锤（12_26 31045 器材手册 +5 触发 1011 羽田升阶直接翻倍为 +10 全员熟度）：
+    # 1011 羽田（全品质）与 1023 清水（仅蓝/紫 +5/+10 档）互斥取大，按真实升阶率对 +5 跃迁态求期望 EV。
+    p_bond_upgrade = 0.0
+    if isinstance(state, dict) and gain in (5, 10, 15):
+        _, lineup_b, _lv5_b, _has_hk_b, _role_scale_b, _ = _build_lineup_talent_readers(state)
+        p_h_b = (0.55 + 0.025 * (_lv5_b(1011) - 1)) * _role_scale_b(1011) if 1011 in lineup_b else 0.0
+        if p_h_b > 0.0 and gain >= 15 and _has_hk_b(1011, 2):
+            p_h_b = min(1.0, p_h_b + 0.10)
+        p_s_b = (
+            (0.40 + 0.025 * (_lv5_b(1023) - 1)) * _role_scale_b(1023)
+            if (1023 in lineup_b and gain <= 10)
+            else 0.0
+        )
+        p_bond_upgrade = min(1.0, max(p_h_b, p_s_b))
+
     if raw_map:
-        m_eff = float(_count_maxed_crit_cards(raw_map, card_to_cfg, state=state))
-        eff_total = 0
-        maxed_new = 0
-        saved_clicks = 0
-        w_gain = 0
-        ev_sum = 0.0
-        whistle_tag = ""
         ordered_items = sorted(
             raw_map.items(),
             key=lambda kv: (
@@ -10956,34 +11003,63 @@ def calc_shop_bond_item_ev(
             ),
         )
         step_click_shop = 20 if 421 in (state.get("active_states") or set()) else 13
-        for k_id, cur_t in ordered_items:
-            cfg_id = card_to_cfg.get(k_id, k_id)
-            cur_v = min(100, max(0, int(cur_t)))
-            if cur_v >= 100:
-                continue
-            eff_g = min(gain, 100 - cur_v)
-            eff_total += eff_g
-            new_v = cur_v + eff_g
-            if not _is_non_crit_equip(int(cfg_id), state):
-                if new_v >= 100:
-                    maxed_new += 1
-                n_before = -(-max(0, 100 - cur_v) // step_click_shop)
-                n_after = -(-max(0, 100 - new_v) // step_click_shop)
-                saved_clicks += max(0, n_before - n_after)
-            if int(cfg_id) == 11004 and not is_blizzard_chapter(state):
-                w_gain = eff_g
-            ev_k, w_tag_k = _eval_single_card_trammel_gain_ev(
-                cfg_id, cur_v, eff_g, rem_turns, state, w_strat,
-                already_maxed_crit_cnt=m_eff,
-                whistle_70_ev=8.0, whistle_100_ev=10.0,
-                strategy=strategy,
-            )
-            ev_sum += ev_k
-            if w_tag_k:
-                whistle_tag = w_tag_k
-            m_eff += _trammel_comp_increment(cfg_id, cur_v, eff_g, state=state)
 
-        ev = round(ev_sum, 1)
+        def _eval_bond_gain_once(g_val: int) -> dict:
+            m_eff = float(_count_maxed_crit_cards(raw_map, card_to_cfg, state=state))
+            eff_total = 0
+            maxed_new = 0
+            saved_clicks = 0
+            w_gain = 0
+            ev_sum = 0.0
+            whistle_tag = ""
+            for k_id, cur_t in ordered_items:
+                cfg_id = card_to_cfg.get(k_id, k_id)
+                cur_v = min(100, max(0, int(cur_t)))
+                if cur_v >= 100:
+                    continue
+                eff_g = min(g_val, 100 - cur_v)
+                eff_total += eff_g
+                new_v = cur_v + eff_g
+                if not _is_non_crit_equip(int(cfg_id), state):
+                    if new_v >= 100:
+                        maxed_new += 1
+                    n_before = -(-max(0, 100 - cur_v) // step_click_shop)
+                    n_after = -(-max(0, 100 - new_v) // step_click_shop)
+                    saved_clicks += max(0, n_before - n_after)
+                if int(cfg_id) == 11004 and not is_blizzard_chapter(state):
+                    w_gain = eff_g
+                ev_k, w_tag_k = _eval_single_card_trammel_gain_ev(
+                    cfg_id, cur_v, eff_g, rem_turns, state, w_strat,
+                    already_maxed_crit_cnt=m_eff,
+                    whistle_70_ev=8.0, whistle_100_ev=10.0,
+                    strategy=strategy,
+                )
+                ev_sum += ev_k
+                if w_tag_k:
+                    whistle_tag = w_tag_k
+                m_eff += _trammel_comp_increment(cfg_id, cur_v, eff_g, state=state)
+            return {
+                "ev": round(ev_sum, 1),
+                "eff_total": eff_total,
+                "maxed_new": maxed_new,
+                "saved_clicks": saved_clicks,
+                "w_gain": w_gain,
+                "whistle_tag": whistle_tag,
+            }
+
+        base_res = _eval_bond_gain_once(gain)
+        ev = base_res["ev"]
+        if p_bond_upgrade > 0.0 and base_res["eff_total"] > 0:
+            up_res = _eval_bond_gain_once(gain + 5)
+            exp_ev = round((1.0 - p_bond_upgrade) * base_res["ev"] + p_bond_upgrade * up_res["ev"], 1)
+            if exp_ev > ev:
+                ev = exp_ev
+
+        eff_total = base_res["eff_total"]
+        maxed_new = base_res["maxed_new"]
+        saved_clicks = base_res["saved_clicks"]
+        w_gain = base_res["w_gain"]
+        whistle_tag = base_res["whistle_tag"]
         tag_parts = [f"+{eff_total}熟"]
         if saved_clicks > 0:
             tag_parts.append(f"省{saved_clicks}训")
@@ -11002,10 +11078,15 @@ def calc_shop_bond_item_ev(
             "tag": "·".join(tag_parts),
         }
 
-    approx_one = calc_equip_trammel_option_ev(45, gain, rem_turns, w_strat, fractional_step=True)["ev"]
-    small_disc = 0.75 if gain < 10 else 1.0
+    def _approx_bond_ev(g_val: int) -> float:
+        approx_one = calc_equip_trammel_option_ev(45, g_val, rem_turns, w_strat, fractional_step=True)["ev"]
+        small_disc = 0.75 if g_val < 10 else 1.0
+        return round((4.0 * approx_one * small_disc) + g_val * 0.45 * min(1.0, rem_turns / 20.0), 1)
+
     eff_total = 5 * gain
-    ev = round((4.0 * approx_one * small_disc) + gain * 0.45 * min(1.0, rem_turns / 20.0), 1)
+    ev = _approx_bond_ev(gain)
+    if p_bond_upgrade > 0.0:
+        ev = max(ev, round((1.0 - p_bond_upgrade) * ev + p_bond_upgrade * _approx_bond_ev(gain + 5), 1))
     return {"ev": ev, "eff_total": eff_total, "maxed_new": 0, "saved_clicks": 0, "w_gain": gain, "tag": f"约+{eff_total}熟"}
 
 
@@ -13342,7 +13423,16 @@ def _build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dic
             if meta["cat"] == "stamina":
                 is_gamble = bool(meta.get("is_gamble", False))
                 ps_gain, max_ps = get_store_potion_effective_ps(meta, state)
-                stat_ev = estimate_potion_stat_ev(meta, state, strategy=strategy)
+                # 雪原 W1 周末 (R06/R07) 商店跨周不刷新且 R08 暴风雪送建材升建筑：
+                # 带 uses_store_ppa 的体力药（如 31200 牧场牛奶）不提前按低 PPA 计入 stat_ev 诱买，留待 R08/R09 更高 PPA 窗口；
+                # 但仍保留其完整回体值，确保无其他药且低体刚需时可正常救急。
+                defer_ppa_stam_w1 = bool(
+                    is_bliz_shop
+                    and bool(meta.get("uses_store_ppa"))
+                    and (exp_r_shop in (6, 7))
+                    and has_pending_blizzard_shop_ppa_growth(state)
+                )
+                stat_ev = 0.0 if defer_ppa_stam_w1 else estimate_potion_stat_ev(meta, state, strategy=strategy)
                 if price <= 0 and stat_ev >= 0.0:
                     eff_gold_cost = 0.0
                 else:
@@ -13358,6 +13448,8 @@ def _build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dic
                     "stat_ev": stat_ev,
                     "is_gamble": is_gamble,
                     "cost_per_ps": cost_per_ps,
+                    "uses_store_ppa": bool(meta.get("uses_store_ppa", False)),
+                    "deferred_ppa_stamina": defer_ppa_stam_w1,
                     "is_restockable": is_store_item_arashiyama_restockable(it, state),
                 })
             elif meta["cat"] == "bond" and next_week_trains > 0:
@@ -18647,7 +18739,11 @@ def _solve_weekend_dp_routes(
             return any(int(x.get("id", 0) or 0) in _zero_gold_pure_pot_map for x in (pot_res.get("items") or []))
 
         def _split_w1_deferred_pots(pot_res: dict, *, allow_defer: bool = True) -> tuple[list[dict], str, str]:
-            """W1 周日商店跨周保留：非前置刚需的 0 金纯回体药不催当场买（防高体溢体/抢岚山槽），保留全额 EV 并标注下周一领。"""
+            """
+            W1 周日商店跨周保留：非当日行动前置刚需的 0 金纯回体药与常规回体药均不催在周日当场下单
+            （防下周一事件送体溢体、防雪原餐车升级前提前消耗 PPA 药水、防提前抢占岚山补货槽），
+            保留全额下周蓄水 EV 并统一标注「下周一🛒...」。
+            """
             items_p = list(pot_res.get("items") or [])
             if not (allow_defer and _defer_w1_free_pure_pot and items_p):
                 return items_p, str(pot_res.get("str") or ""), ""
@@ -18658,12 +18754,18 @@ def _solve_weekend_dp_routes(
                 pid = int(it_p.get("id", 0) or 0)
                 cnt = max(1, int(it_p.get("count", 1) or 1))
                 cnt_s = f"×{cnt}" if cnt > 1 else ""
+                st_m = next((s for s in stamina_items if int(s["id"]) == pid), None)
                 z_meta = _zero_gold_pure_pot_map.get(pid)
-                if z_meta is not None:
-                    defer_parts.append(f"{z_meta['name']}{cnt_s}(+{int(z_meta.get('ps', 0)) * cnt}体)")
+                should_defer_pot = (z_meta is not None) or (
+                    st_m is not None and not bool(st_m.get("is_gamble", False))
+                )
+                if should_defer_pot:
+                    src_m = z_meta if z_meta is not None else st_m
+                    ps_m = int(src_m.get("ps", 0)) if src_m else 0
+                    nm_d = src_m["name"] if src_m else f"药水#{pid}"
+                    defer_parts.append(f"{nm_d}{cnt_s}(+{ps_m * cnt}体)" if ps_m > 0 else f"{nm_d}{cnt_s}")
                 else:
                     now_items.append(it_p)
-                    st_m = next((s for s in stamina_items if int(s["id"]) == pid), None)
                     nm = st_m["name"] if st_m else f"药水#{pid}"
                     ps_m = int(st_m.get("ps", 0)) if st_m else 0
                     now_parts.append(f"{nm}{cnt_s}(+{ps_m * cnt}体)" if ps_m > 0 else f"{nm}{cnt_s}")
@@ -21658,10 +21760,20 @@ def _eval_weekday_stamina_potion_advice(
         p_hit = 0.5 if is_gamble else 1.0
         net_val = (p_hit * max(0.0, delta_win) if is_gamble else delta_win) + stat_ev_p - gold_opp_p
 
+        shop_refreshes_next = (exp_r == 9) or (
+            is_bliz and int(state.get("chapter_cfg_id", 7) or 7) == 6 and exp_r == 44
+        ) or (
+            is_bliz and int(state.get("chapter_cfg_id", 7) or 7) == 7 and exp_r >= 43
+        )
+        is_early_ppa_pot = bool(
+            is_bliz
+            and not shop_refreshes_next
+            and stat_ev_p > 0.0
+            and bool(pot.get("uses_store_ppa"))
+            and has_pending_blizzard_shop_ppa_growth(state)
+        )
+
         if not rescue_info.get("is_fail_rescue") and not top_is_rest:
-            shop_refreshes_next = (exp_r == 9) or (
-                is_bliz and int(state.get("chapter_cfg_id", 7) or 7) == 6 and exp_r == 44
-            )
             if not shop_refreshes_next:
                 ps_top_end = min(ps_cap, max(0, ps + top_cmd_ps_delta))
                 ps_top_tom = min(ps_cap, ps_top_end + gain)
@@ -21679,6 +21791,13 @@ def _eval_weekday_stamina_potion_advice(
                 )
                 b2_extra = max(0.0, p_hit * (dv_tom + top_sat_relieved) + stat_ev_p - gold_opp_p)
                 net_val -= b2_extra
+                if is_early_ppa_pot:
+                    net_val -= stat_ev_p * 0.15
+        elif is_early_ppa_pot:
+            # 非刷店前夜且雪原餐车/建筑未满级：带 uses_store_ppa 的付费体力药（如 31200 牧场牛奶）
+            # 留到刷店前一样买得到且 PPA 更高，严禁把明天照样能拿的净属性套利当成本日独享收益去压过 0 金不占槽白神特制饮料。
+            deferred_stat_arb = max(0.0, stat_ev_p - gold_opp_p)
+            net_val -= (deferred_stat_arb + stat_ev_p * 0.15)
 
         return round(net_val, 1)
 
@@ -21724,6 +21843,7 @@ def _eval_weekday_stamina_potion_advice(
             stat_ev_u = float(estimate_potion_stat_ev(meta, state, strategy=strategy))
             nm = str(meta.get("name") or f"精力药#{iid}")
             occ_slot = bool(arashi_slot_active_pot and is_store_item_arashiyama_restockable(it, state))
+            uses_ppa_u = bool(meta.get("uses_store_ppa", False))
             unit_rec = {
                 "id": iid,
                 "name": nm,
@@ -21733,6 +21853,7 @@ def _eval_weekday_stamina_potion_advice(
                 "max_ps": max_ps_u,
                 "stat_ev": stat_ev_u,
                 "is_gamble": is_gamble,
+                "uses_store_ppa": uses_ppa_u,
                 "occupies_arashiyama_slot": occ_slot,
             }
             singles.append(unit_rec)
@@ -21752,7 +21873,9 @@ def _eval_weekday_stamina_potion_advice(
                 "price": u["price"],
                 "stat_ev": u["stat_ev"],
                 "is_gamble": u["is_gamble"],
+                "uses_store_ppa": u["uses_store_ppa"],
                 "occupies_arashiyama_slot": u["occupies_arashiyama_slot"],
+                "arashi_slot_count": 1 if u["occupies_arashiyama_slot"] else 0,
                 "bundle_items": [{"id": u["id"], "name": u["name"], "qty": 1, "price": u["price"]}],
             })
 
@@ -21782,7 +21905,9 @@ def _eval_weekday_stamina_potion_advice(
                         "price": tot_price,
                         "stat_ev": u["stat_ev"] * q,
                         "is_gamble": False,
+                        "uses_store_ppa": u["uses_store_ppa"],
                         "occupies_arashiyama_slot": u["occupies_arashiyama_slot"],
+                        "arashi_slot_count": q if u["occupies_arashiyama_slot"] else 0,
                         "bundle_items": [{"id": u["id"], "name": u["name"], "qty": q, "price": u["price"]}],
                     })
             # 2) 两款不同无负属性稳药各买 1 瓶（例如 +20 + +45 = +65）
@@ -21812,7 +21937,9 @@ def _eval_weekday_stamina_potion_advice(
                         "price": tot_price,
                         "stat_ev": u1["stat_ev"] + u2["stat_ev"],
                         "is_gamble": False,
+                        "uses_store_ppa": bool(u1["uses_store_ppa"] or u2["uses_store_ppa"]),
                         "occupies_arashiyama_slot": bool(u1["occupies_arashiyama_slot"] or u2["occupies_arashiyama_slot"]),
+                        "arashi_slot_count": (1 if u1["occupies_arashiyama_slot"] else 0) + (1 if u2["occupies_arashiyama_slot"] else 0),
                         "bundle_items": [
                             {"id": u1["id"], "name": u1["name"], "qty": 1, "price": u1["price"]},
                             {"id": u2["id"], "name": u2["name"], "qty": 1, "price": u2["price"]},
@@ -21874,10 +22001,19 @@ def _eval_weekday_stamina_potion_advice(
             else:
                 passing_multi_stable.append((best_gain, c))
 
+        def _arashi_slot_cmp_pen(cand: dict) -> float:
+            # 仅用于同池候选优劣排序，不扣减准入门槛（无替代药时仍可救训）：
+            # 消耗 1041 岚山 6 槽补货配额的买药方案承担槽位机会成本，杜绝折 0 金小药（31000）凭凹函数微小噪声反超不占槽 0 金白神特制饮料（30049）。
+            if not arashi_slot_active_pot or not bool(cand.get("occupies_arashiyama_slot", False)):
+                return 0.0
+            slot_cnt = max(1, int(cand.get("arashi_slot_count", 1) or 1))
+            return 8.0 * slot_cnt
+
         def _rank_key(pair: tuple[float, dict]):
             g_val, cand = pair
+            adj_gain = g_val - _arashi_slot_cmp_pen(cand)
             return (
-                -g_val,
+                -adj_gain,
                 0 if float(cand.get("stat_ev", 0.0) or 0.0) >= 0.0 else 1,
                 int(cand.get("price", 0) or 0),
                 1 if bool(cand.get("occupies_arashiyama_slot", False)) else 0,

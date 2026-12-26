@@ -1684,7 +1684,20 @@ class TestV010EVCore(unittest.TestCase):
         )
         self.assertIn("6号意识设施书II(150金)", m_trough)
         self.assertTrue(any(sp["left"] == "商店" and "6号意识设施书II(150金)" in sp["right"] for sp in m_specs))
-        self.assertTrue(any(sp["right"] == "扫完商店 → 开赛" for sp in m_specs))
+        # 先 A(逛店) 后 B(开赛) 门控：有未买完商店必买时压掉开赛红标；买完后立即亮出「直接开赛」
+        self.assertFalse(any(sp.get("style") == "best" for sp in m_specs), f"未买完商店货时应压掉开赛标: {m_specs}")
+        st_xy_mon_bought = lc.clone_state_snapshot(st_xy_mon)
+        st_xy_mon_bought["store_items"] = [{"id": 18020, "num": 0, "price": 150}, {"id": 1001, "num": 2, "price": 30}]
+        m_specs_done, _ = hb.build_badges_for_mode(
+            "match_ready",
+            st_xy_mon_bought,
+            hud_config={"recommendations": {"shop": True}},
+            strategy=self.strategy,
+            store_item_catalog=lc.STORE_ITEM_CATALOG,
+            extract_weekday_shop_badge_fn=lc.extract_weekday_shop_badge,
+            format_weekday_shop_tip_fn=lc.format_weekday_shop_tip,
+        )
+        self.assertTrue(any(sp["right"] == "直接开赛" for sp in m_specs_done))
 
         s_specs, s_trough = hb.build_badges_for_mode(
             "store",

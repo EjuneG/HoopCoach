@@ -736,7 +736,7 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
             self.assertGreater(side_rys[-1] - side_rys[0], 0.10)
             self.assertIn("留待周日加训", w_trough, f"{wk_mode} 顶栏不应截断2星百目鬼两步路线: {w_trough}")
 
-        # 2) hud_shop_tip 含道具后缀「+」与括号内「+」「·」时不得切碎，周日单步不标「两天」
+        # 2) hud_shop_tip 含道具后缀「+」与括号内「+」「·」时不得切碎；第5周周日「先逛店→行动」门控期间只亮商店不冒 B 标，无店时单步不标「两天」
         wk_tip_only = {
             "day_tag": "第5周·周日(2/2)",
             "is_two_day_plan": False,
@@ -750,7 +750,11 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
         shop_t_pills = [sp for sp in w_sp_t if sp.get("left") == "商店"]
         self.assertEqual(len(shop_t_pills), 1, f"完整单个商品不得被切碎为多枚胶囊: {shop_t_pills}")
         self.assertEqual(shop_t_pills[0]["right"], "防守秘籍+(100金+40防守·实+39)")
-        best_sun_pill = next(sp for sp in w_sp_t if sp.get("style") == "best")
+        self.assertFalse(any(sp.get("style") == "best" for sp in w_sp_t), f"周日先逛店未买完时应压掉 B 气泡: {w_sp_t}")
+
+        wk_sun_clear = dict(wk_tip_only, hud_shop_tip="")
+        w_sp_clear, _ = hud_badges.build_badges_for_mode("weekend_main", st_wk, last_wk_adv=wk_sun_clear)
+        best_sun_pill = next(sp for sp in w_sp_clear if sp.get("style") == "best")
         self.assertEqual(best_sun_pill["left"], "★ EV 143")
 
         # 3) 周六两步规划明确标明「两天EV」并在右章提示当步单独 EV「(今+xxx)」
@@ -1584,7 +1588,28 @@ class TestShopChecklistAndZeroNoiseHUD(unittest.TestCase):
     def test_store_checklist_semantics_buy_one_disappear_one_and_overflow_cap(self) -> None:
         import live_coach as lc
 
-        # 1) 语义分级与超 4 种收口（第 5 枚「其余｜还有N种」）
+        # 1a) 恰好 5 种（max_slots + 1）时不浪费 1 格折叠成「其余｜还有1种」，直接展开第 ⑤ 枚
+        items_5 = [
+            {"kind": "stat", "name": "意识秘籍", "count": 2, "price": 30},
+            {"kind": "stat", "name": "专属饮料", "count": 2, "price": 30},
+            {"kind": "gamble_pot", "name": "怪味饮料+", "count": 1, "price": 10},
+            {"kind": "stat", "name": "特调专属饮料++", "count": 1, "price": 100},
+            {"kind": "stat", "name": "全能饮料++", "count": 1, "price": 120},
+        ]
+        cl_specs_5 = hud_badges._build_store_checklist_specs(items_5, rx=0.5, ry=0.918, max_slots=4)
+        self.assertEqual(len(cl_specs_5), 5)
+        self.assertEqual(
+            [(sp["left"], sp["right"], sp["style"]) for sp in cl_specs_5],
+            [
+                ("①买×2", "意识秘籍 · 30金", "best"),
+                ("②买×2", "专属饮料 · 30金", "shop"),
+                ("③赌", "怪味饮料+ · 10金", "warn"),
+                ("④买", "特调专属饮料++ · 100金", "shop"),
+                ("⑤买", "全能饮料++ · 120金", "shop"),
+            ],
+        )
+
+        # 1b) 语义分级与超 5 种收口（第 5 枚「其余｜还有N种」，N>=2）
         items_6 = [
             {"kind": "free_urgent", "name": "老板的赠礼(50金)", "count": 1, "price": 0},
             {"kind": "gamble_pot", "name": "怪味饮料+", "count": 1, "price": 40},
