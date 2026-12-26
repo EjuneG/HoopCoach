@@ -509,6 +509,52 @@ _STRONG_TITLE_TOKENS: tuple[str, ...] = (
 )
 
 
+# 常规增强款（upgrade_tier == 1）属性增量正则：严格锚定在游戏原生「额外获得/获取/增加/提升」词条后，
+# 避免误吞残影或角标数字；同时严格排除零用钱/精力/熟练度/百分比等非属性词条。
+_TIER1_SINGLE_STAT_BASE_IDS: frozenset[int] = frozenset(
+    list(range(4, 22))
+    + list(range(40, 58))
+    + [104, 105, 106, 30057, 10143, 10144]
+    + list(range(113, 119))
+)
+_TIER1_PER_DIM_STAT_BASE_IDS: frozenset[int] = frozenset((1, 2, 3, 97, 98, 1125, 1126, 1127))
+_RE_ENH_EXTRA_PER_DIM = re.compile(
+    r"(?:额外|再)(?:获得|获取|增加|提升)\s*(?:主力|全队)?(?:两项)?(?:全属性|所有属性|多维属性|推荐属性)\s*(?:\+|属性\+)?\s*(\d{1,2})(?!\s*%)"
+)
+_RE_ENH_EXTRA_STAT_AFTER = re.compile(
+    r"(?:额外|再)(?:获得|获取|增加|提升)\s*(?:主力)?(?:投射|弹跳|防守|体能|运控|意识|该属性|对应属性|随机(?:一|1)?(?:项)?属性)\s*(?:属性)?\s*\+?\s*(\d{1,3})(?!\s*%)"
+)
+_RE_ENH_EXTRA_STAT_BEFORE = re.compile(
+    r"(?:额外|再)(?:获得|获取|增加|提升)\s*\+?\s*(\d{1,3})\s*(?:点)?(?:投射|弹跳|防守|体能|运控|意识|随机(?:一|1)?(?:项)?属性)(?!\s*%)"
+)
+
+
+def _extract_tier1_enh_extra_from_text(enh_line: str, base_id: int) -> dict[str, int]:
+    """
+    从常规增强款（upgrade_tier == 1）的 `[增强]` 词条中提取卡面明确标出的属性额外增量：
+    - 单维/升级包/暴涨/猛增/随机单维 -> `{"enh_extra_gain": int}`（如 `额外获得30意识` -> 30、`额外获得防守+6` -> 6）；
+    - 全属性 / 延迟满足 / 推荐双维 -> `{"enh_extra_per_dim": int}`（如 `额外获得全属性+5` -> 5）；
+    - 非属性增强（回体/零用钱/熟练度/暴击等）或未命中则返回空字典，下游自动回落至实锤静态表。
+    """
+    if not enh_line or base_id <= 0:
+        return {}
+    s = re.sub(r"\s+", "", str(enh_line))
+    if base_id in _TIER1_PER_DIM_STAT_BASE_IDS:
+        m = _RE_ENH_EXTRA_PER_DIM.search(s)
+        if m:
+            v = int(m.group(1))
+            if 1 <= v <= 60:
+                return {"enh_extra_per_dim": v}
+        return {}
+    if base_id in _TIER1_SINGLE_STAT_BASE_IDS:
+        m = _RE_ENH_EXTRA_STAT_AFTER.search(s) or _RE_ENH_EXTRA_STAT_BEFORE.search(s)
+        if m:
+            v = int(m.group(1))
+            if 1 <= v <= 150:
+                return {"enh_extra_gain": v}
+    return {}
+
+
 def _split_title_and_body(content_lines: list[str], *, title_covered: bool = False) -> tuple[str, str]:
     """
     从清洗后的文本行中稳健分离标题行与正文：
@@ -743,13 +789,18 @@ def match_gacha_card_from_text(
         if dim is not None:
             _, st_id = dim
             is_one_week = ("1周" in compact_full) or ("一周" in compact_full) or ("7天" in compact_full) or (100 in nums_plus) or ("猛增" in compact_title)
+            # 容错识别正文 200 vs 250（防御 WinRT OCR 把「获得」二字读偏成「茯得/荻得」而漏掉「获得200」导致误退回旧版 +250）
+            has_body_200 = bool(re.search(r"(?<!\d)200(?!\d)", body_ns))
+            has_body_250 = bool(re.search(r"(?<!\d)250(?!\d)", body_ns))
             if st_id == 106:
                 base_id = 10143 if is_one_week else 104
+                if (not is_one_week) and has_body_200 and not has_body_250:
+                    visual_override = {"exact_base_gain": 200}
                 reason = "lock_train_106"
             elif st_id == 103:
                 if is_one_week:
                     base_id = 10144
-                elif ("获得200" in compact_full) or (200 in nums_plus and 250 not in nums_plus):
+                elif ("获得200" in compact_full) or (200 in nums_plus and 250 not in nums_plus) or (has_body_200 and not has_body_250):
                     base_id = 30057
                 else:
                     base_id = 105
@@ -758,7 +809,8 @@ def match_gacha_card_from_text(
                 upgrade_tier >= 2
                 or any(k in compact_enh for k in ("仍可获得", "仍可从训练", "不禁止", "取消锁", "解除"))
             ):
-                visual_override = {"no_lock_train": True}
+                visual_override = dict(visual_override or {})
+                visual_override["no_lock_train"] = True
 
     # ── 5. 破限满体蛋 (#107 / 雪原 #30059「精力补充」) 与持续回体系列 (#22/#23/#24) ──
     elif ("精力补充" in compact_title) or (
@@ -983,6 +1035,12 @@ def match_gacha_card_from_text(
         }
 
     cfg_id = _compose_upgraded_cfg_id(base_id, upgrade_tier)
+    # 常规增强款（tier=1）：若 OCR 已清晰读出 `[增强] 额外获得...` 的精确属性增量，直传给下游估值器避免依赖近似倍率
+    if upgrade_tier == 1 and enh_line:
+        tier1_enh_extra = _extract_tier1_enh_extra_from_text(enh_line, base_id)
+        if tier1_enh_extra:
+            visual_override = dict(visual_override or {})
+            visual_override.update(tier1_enh_extra)
     # 4/5 位基础 ID 在增强/超增强时同步把 upgrade_tier 写入 visual_override，确保下游估值器零丢失
     if upgrade_tier >= 1 and base_id >= 1000:
         if visual_override is None:

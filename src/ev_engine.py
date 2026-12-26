@@ -5859,7 +5859,7 @@ def normalize_gashapon_cfg_id(cid: int) -> tuple[int, int]:
 _BLIZZARD_GASHA_TIER_BY_BASE_ID: dict[int, int] = {
     **{i: 1 for i in (1, 4, 5, 6, 7, 8, 9, 22, 25, 28, 31, 40, 41, 42, 43, 44, 45, 58, 108, 109, 110, 111, 112, 205, 1119, 1120, 1121, 1122, 1123, 1124, 1125)},
     **{i: 2 for i in (2, 10, 11, 12, 13, 14, 15, 23, 26, 29, 32, 46, 47, 48, 49, 50, 51, 59, 95, 97, 99, 1126)},
-    **{i: 3 for i in (3, 16, 17, 18, 19, 20, 21, 24, 27, 30, 33, 52, 53, 54, 55, 56, 57, 60, 96, 98, 100, 104, 105, 106, 107, 1127, 10143, 10144, 10151)},
+    **{i: 3 for i in (3, 16, 17, 18, 19, 20, 21, 24, 27, 30, 33, 52, 53, 54, 55, 56, 57, 60, 96, 98, 100, 104, 105, 30057, 106, 107, 1127, 10143, 10144, 10151)},
     **{i: 4 for i in (76, 82, 113, 114, 115, 116, 117, 118)},
 }
 _BLIZZARD_GASHA_TIER_META: dict[int, tuple[str, str]] = {
@@ -10302,7 +10302,14 @@ def calc_gashapon_dynamic_ev(
             if upg_tier >= 2:
                 per_d = 22.0 if cid == 97 else 39.0
             else:
-                per_d = (13.0 if cid == 97 else 20.0) * upg_stat_mult
+                base_per_97 = 13.0 if cid == 97 else 20.0
+                ocr_per_97 = int((visual_override or {}).get("enh_extra_per_dim") or 0) if (upg_tier == 1 and isinstance(visual_override, dict)) else 0
+                if upg_tier == 1 and ocr_per_97 > 0:
+                    per_d = base_per_97 + float(ocr_per_97)
+                elif upg_tier == 1 and cid == 98:
+                    per_d = 25.0  # 实拍铁证：延迟满足+ [增强] 额外获得全属性+5 (20+5=25)
+                else:
+                    per_d = base_per_97 * upg_stat_mult
             stat_ev_97 = 0.0
             real_tot_97 = 0
             if is_imm_97:
@@ -10355,9 +10362,35 @@ def calc_gashapon_dynamic_ev(
             short_tag = f"{short_tag}(+100金)"
     elif g_meta and ("stat" in g_meta or "foc_idx" in g_meta):
         st_id = int(g_meta.get("stat", 0))
-        gain = float(g_meta.get("gain", 0)) * upg_stat_mult
+        base_gain_raw = float(g_meta.get("gain", 0))
+        if isinstance(visual_override, dict) and int(visual_override.get("exact_base_gain") or 0) > 0:
+            base_gain_raw = float(int(visual_override["exact_base_gain"]))
+        gain = base_gain_raw * upg_stat_mult
         extra_rec_stat_bonus = 0.0
         no_lock_train_super = bool(isinstance(visual_override, dict) and visual_override.get("no_lock_train"))
+        # 常规增强款（upg_tier == 1）精确增量：优先消费 OCR 直读的 `[增强] 额外获得...` 精确值，
+        # 其次查实机实锤表（避免统一粗乘 1.25 把 100+30 算成 125、30+6 算成 38 进而传导算偏紫字 PPA），未实锤系列保留 1.25 回落。
+        if upg_tier == 1 and not is_no_drain_enh:
+            ocr_enh_extra = int((visual_override or {}).get("enh_extra_gain") or 0) if isinstance(visual_override, dict) else 0
+            ocr_enh_per = int((visual_override or {}).get("enh_extra_per_dim") or 0) if isinstance(visual_override, dict) else 0
+            if ocr_enh_extra > 0 and base_gain_raw > 0:
+                gain = base_gain_raw + float(ocr_enh_extra)
+            elif ocr_enh_per > 0 and cid in (1, 2, 3):
+                gain = base_gain_raw + float(ocr_enh_per * 6)
+            elif ocr_enh_per > 0 and cid in (1125, 1126, 1127):
+                gain = base_gain_raw + float(ocr_enh_per * 2)
+            elif 4 <= cid <= 9:
+                gain = 36.0   # 蓝单维 30+6（2026-12-27 实机截图实锤）
+            elif 10 <= cid <= 15:
+                gain = 58.0   # 紫单维 48+10（伍樱 30082 实机日志实锤）
+            elif 16 <= cid <= 21:
+                gain = 86.0   # 金单维 72+14（12_10 实机 1018 + 04 实拍 + 伍樱日志实锤）
+            elif 113 <= cid <= 118:
+                gain = 127.0  # 彩单维 100+27（12_10 实机 1117 + 02 实拍实锤）
+            elif 46 <= cid <= 51:
+                gain = 40.0   # 紫升级包 30+10（01 实拍 1050 运控升级包+ 实锤）
+            elif cid in (10143, 10144):
+                gain = 130.0  # 意识/防守猛增 100+30（2026-12-27 实机截图 + 图鉴实锤）
         # 和歌占星超增强（全 89 种图鉴精确真值，仅作用于 upg_tier >= 2，严守原版与 tier=1 零漂移）
         if upg_tier >= 2:
             if cid == 1:
@@ -10640,7 +10673,7 @@ def calc_gashapon_dynamic_ev(
                 short_tag = f"{upg_pfx}⚡{st_nm_l}{gain_disp_l}({real_part}{lock_lbl}-{lock_loss:.0f})"
 
         # 队友属性微调分 (2~4 EV) 按 get_teammate_stat_weight() 自动衰减：开荒新手保留，毕业冲分自动归 0
-        is_gold_tier = orig_p >= 95 or cid in (3, 16, 17, 18, 19, 20, 21, 52, 53, 54, 55, 56, 57, 104, 105, 106, 1127, 10143, 10144)
+        is_gold_tier = orig_p >= 95 or cid in (3, 16, 17, 18, 19, 20, 21, 52, 53, 54, 55, 56, 57, 104, 105, 30057, 106, 1127, 10143, 10144)
         raw_mate_boost = 4.0 if (orig_p >= 115 or cid in (113, 114, 115, 116, 117, 118)) else (3.0 if is_gold_tier else 2.0)
         tie_mate_boost = round(raw_mate_boost * mate_w, 2)
         # 大师 ch6 商业街正向属性/升级包扭蛋另附克制队友战力保险分（耗体惩罚蛋与非属性蛋不加，ch5/ch7 恒为 0）
@@ -15009,7 +15042,7 @@ def _build_weekend_action_candidates(state: dict, strategy: dict, ctx: dict, sho
     p_woyun_cand = _WOYUN_LV_CAND[_lv7_cand(1033)] if 1033 in lineup_set_cand else 0.0
     _GOLD_RAINBOW_BASE_IDS = {
         3, 16, 17, 18, 19, 20, 21, 52, 53, 54, 55, 56, 57,
-        104, 105, 106, 113, 114, 115, 116, 117, 118, 1127, 10143, 10144,
+        104, 105, 30057, 106, 113, 114, 115, 116, 117, 118, 1127, 10143, 10144,
     }
     _GOLD_RAINBOW_STATE_IDS = {24, 27, 60, 96, 98, 100, 107, 10151}
     for g in gashapons:

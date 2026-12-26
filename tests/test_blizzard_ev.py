@@ -5680,5 +5680,56 @@ class TestBlizzardStoreW6R48AndWorkTips(unittest.TestCase):
         )
 
 
+    def test_tier1_enhanced_gacha_exact_values_and_ppa_bubble_alignment(self):
+        """
+        2026-12-27 实机扭蛋流连抽截图回归（消除常规增强 tier=1 粗乘 1.25 导致基数与雪原 PPA 紫字双偏）：
+        - 意识猛增增强 (101430 / 30150): 基数 100+30=130，金档 PPA 15% 下精确为 +130(+19)（旧 125(+18)）；
+        - 防守增加增强 (1006 / 30076): 基数 30+6=36，蓝档 PPA 35% 下精确为 +36(+12)（旧 38(+13)）；
+        - 紫单维 30082 -> +58、金单维 30088 -> +86、彩单维 30136 -> +127、紫升级包 30106 -> +40；
+        - OCR 显式传 enh_extra_gain 时严禁二次叠乘 1.25；30057 防守暴涨稳落金档 bucket 3 且精确显示 +200。
+        """
+        st_g = {
+            "chapter_cfg_id": 6,
+            "round": 12,
+            "round_type": 1,
+            "weekend_day": 1,
+            "ps": 97,
+            "ps_max": 130,
+            "gold": 461,
+            "props": {101: 400, 102: 400, 103: 400, 104: 400, 105: 400, 106: 400},
+            "prop_max": {101: 1600, 102: 1600, 103: 1600, 104: 1600, 105: 1600, 106: 1600},
+            "gasha_ppa": {1: 35, 2: 35, 3: 15, 4: 0},
+            "active_states": set(),
+            "state_rounds": {},
+            "focus_levels": {1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1},
+        }
+        # 日志模式与 OCR 模式结果完全一致
+        ev_log_s, tag_log_s, _ = ev.calc_gashapon_dynamic_ev(30150, 85, 0, st_g)
+        ev_ocr_s, tag_ocr_s, _ = ev.calc_gashapon_dynamic_ev(101430, 85, 0, st_g, visual_override={"upgrade_tier": 1, "enh_extra_gain": 30})
+        self.assertIn("意识+130(+19)", tag_log_s)
+        self.assertIn("意识+130(+19)", tag_ocr_s)
+        self.assertEqual(ev_log_s, ev_ocr_s)
+
+        ev_log_d, tag_log_d, _ = ev.calc_gashapon_dynamic_ev(30076, 45, 0, st_g)
+        ev_ocr_d, tag_ocr_d, _ = ev.calc_gashapon_dynamic_ev(1006, 45, 0, st_g, visual_override={"enh_extra_gain": 6})
+        self.assertIn("防守+36(+12)", tag_log_d)
+        self.assertIn("防守+36(+12)", tag_ocr_d)
+        self.assertEqual(ev_log_d, ev_ocr_d)
+
+        # 其余实锤常规增强系列
+        self.assertIn("防守+58(+20)", ev.calc_gashapon_dynamic_ev(30082, 80, 0, st_g)[1])
+        self.assertIn("防守+86(+12)", ev.calc_gashapon_dynamic_ev(30088, 100, 0, st_g)[1])
+        self.assertIn("体能+127", ev.calc_gashapon_dynamic_ev(30136, 120, 0, st_g)[1])
+        self.assertIn("Lv+2&+40(+14)", ev.calc_gashapon_dynamic_ev(30106, 80, 0, st_g)[1])
+
+        # OCR 覆盖未入静态表的常规增强卡（如蓝升级包 1042 +8）：精准 20+8=28，绝不二次乘 1.25
+        _, tag_blue_up, _ = ev.calc_gashapon_dynamic_ev(1042, 60, 0, st_g, visual_override={"enh_extra_gain": 8})
+        self.assertIn("Lv+1&+28(+9)", tag_blue_up)
+
+        # 30057 防守暴涨稳落金档 bucket 3 且精确显示 +200(+30)
+        self.assertEqual(ev._BLIZZARD_GASHA_TIER_BY_BASE_ID.get(30057), 3)
+        self.assertIn("防守+200(+30)", ev.calc_gashapon_dynamic_ev(30057, 90, 0, st_g)[1])
+
+
 if __name__ == "__main__":
     unittest.main()

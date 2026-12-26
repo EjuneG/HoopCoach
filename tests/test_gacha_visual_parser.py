@@ -945,6 +945,66 @@ class TestGachaChainOfflineReferenceImages(unittest.TestCase):
         )
         self.assertTrue(st_note["note_egg_seen"])
 
+    def test_tier1_enh_extra_extraction_and_200_ocr_typo_resilience(self) -> None:
+        """2026-12-27 实机连抽回归：提取常规增强 [增强] 属性增量防 1.25 粗乘，并容错 WinRT OCR 错读「获得200」防退回 250。"""
+        # 1) 意识猛增 [增强] 额外获得30意识 -> enh_extra_gain=30
+        r_surge = gvp.match_gacha_card_from_text(
+            ["增强款", "意识猛增", "增强", "额外获得30意识", "获得100+19", "意识，接下来的一周，不再能从训练中获得意识。", "打折", "10085"],
+            tier_color="gold",
+        )
+        self.assertTrue(r_surge["matched"])
+        self.assertEqual(r_surge["base_cfg_id"], 10143)
+        self.assertEqual(r_surge["upgrade_tier"], 1)
+        self.assertEqual((r_surge.get("visual_override") or {}).get("enh_extra_gain"), 30)
+
+        # 2) 防守增加 [增强] 额外获得防守+6 -> enh_extra_gain=6
+        r_def = gvp.match_gacha_card_from_text(
+            ["增强款", "防守增加", "增强", "额外获得防守+6", "主力防守+30 +12，队友属性小幅提升", "打折", "6045"],
+            tier_color="blue",
+        )
+        self.assertTrue(r_def["matched"])
+        self.assertEqual(r_def["base_cfg_id"], 6)
+        self.assertEqual(r_def["cfg_id"], 1006)
+        self.assertEqual((r_def.get("visual_override") or {}).get("enh_extra_gain"), 6)
+
+        # 3) 紫升级包 [增强] 额外获得运控+10 -> enh_extra_gain=10；延迟满足+ 全属性+5 -> enh_extra_per_dim=5
+        r_up = gvp.match_gacha_card_from_text(
+            ["增强款", "运控升级包+", "增强", "额外获得运控+10", "运控属性+30，运控训练的训练等级+2", "80"],
+            tier_color="purple",
+        )
+        self.assertEqual((r_up.get("visual_override") or {}).get("enh_extra_gain"), 10)
+        r_delay = gvp.match_gacha_card_from_text(
+            ["增强款", "延迟满足+", "[增强] 额外获得全属性+5", "5天后，全队成员获得全属性+20", "100"],
+            tier_color="gold",
+        )
+        self.assertEqual((r_delay.get("visual_override") or {}).get("enh_extra_per_dim"), 5)
+
+        # 4) 负向守卫：非属性增强（零用钱 / 精力上限）绝不误写 enh_extra_gain
+        r_gold = gvp.match_gacha_card_from_text(
+            ["增强款", "超前消费", "[增强] 额外获得100零用钱", "立刻获得300零用钱，接下来打工收益-60", "100"],
+            tier_color="gold",
+        )
+        self.assertNotIn("enh_extra_gain", r_gold.get("visual_override") or {})
+        r_ps = gvp.match_gacha_card_from_text(
+            ["增强款", "精力恢复++", "增强", "额外获取20精力上限", "立刻恢复90精力，之后每天恢复30点，持续4天", "100"],
+            tier_color="gold",
+        )
+        self.assertNotIn("enh_extra_gain", r_ps.get("visual_override") or {})
+
+        # 5) WinRT OCR 错读「获得」为「茯得」时，防守暴涨仍稳落 30057(+200)，意识暴涨带 exact_base_gain=200
+        r_def_typo = gvp.match_gacha_card_from_text(
+            ["防守暴涨", "茯得200防守，主力不再能从训练中获得防守。队友属性大幅提升", "10090"],
+            tier_color="gold",
+        )
+        self.assertEqual(r_def_typo["cfg_id"], 30057)
+        self.assertEqual(r_def_typo["price"], 90)
+        r_aware_200 = gvp.match_gacha_card_from_text(
+            ["意识暴涨", "茯得200意识，主力不再能从训练中获得意识。队友属性大幅提升", "10090"],
+            tier_color="gold",
+        )
+        self.assertEqual(r_aware_200["base_cfg_id"], 104)
+        self.assertEqual((r_aware_200.get("visual_override") or {}).get("exact_base_gain"), 200)
+
 
 if __name__ == "__main__":
     unittest.main()
