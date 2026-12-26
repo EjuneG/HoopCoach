@@ -1556,6 +1556,81 @@ def build_weekday_trough_line(
     return f"{tag}｜<span foreground='{HUD_TEXT_INK}'>实时参谋就绪</span>"
 
 
+def _format_shop_sweep_summary(
+    shop_kinds: int,
+    shop_total_cnt: int = 0,
+    shop_total_gold: int = 0,
+    *,
+    pot_kinds: int = 0,
+    pot_total_cnt: int = 0,
+    pot_total_gold: int = 0,
+    pot_has_gamble: bool = False,
+) -> str:
+    """
+    统一格式化平日/周末进商店前的大扫货摘要胶囊文案（>=3 种商店货触发，扫店时一并整合精力药）：
+    - 无买药：沿用 `扫货6种·共12件(350金)` / `扫货4件(220金)` / `扫货4种 · 进店看清单`；
+    - 含买药/赌药：合并计入总种数、总件数与总花费，并附 `含买药` 或 `含赌药` 标注。
+    """
+    total_kinds = max(0, int(shop_kinds or 0)) + max(0, int(pot_kinds or 0))
+    has_pot = int(pot_kinds or 0) > 0
+    s_cnt = max(0, int(shop_total_cnt or 0))
+    p_cnt = max(0, int(pot_total_cnt or 0))
+    total_cnt = (s_cnt + p_cnt) if (s_cnt > 0 and (not has_pot or p_cnt > 0)) else 0
+    total_gold = max(0, int(shop_total_gold or 0)) + max(0, int(pot_total_gold or 0))
+
+    if total_cnt > 0:
+        cnt_txt = f"{total_kinds}种·共{total_cnt}件" if total_cnt > total_kinds else f"{total_cnt}件"
+    else:
+        cnt_txt = f"{total_kinds}种"
+
+    pot_tag = ("含赌药" if pot_has_gamble else "含买药") if has_pot else ""
+    if total_gold > 0:
+        meta_txt = f"{total_gold}金·{pot_tag}" if pot_tag else f"{total_gold}金"
+        return f"扫货{cnt_txt}({meta_txt})"
+    tag_sfx = f"({pot_tag})" if pot_tag else ""
+    return f"扫货{cnt_txt}{tag_sfx} · 进店看清单"
+
+
+def _parse_badge_part_qty_and_gold(part: str) -> tuple[int, int, int, bool]:
+    """
+    从平日/周末商店文本分段中尽力提取 (种数, 总件数, 总金额, 价格是否完整)，供纯文本回退模式扫货汇总使用。
+    兼容 `体能秘籍×2(60金)`、`折0金 偶然饮料×2 / 投射秘籍`、`赌 怪味饮料+(10金)`；
+    对无价格标注且非折0金的条目（如 `同心护符`）返回 `gold_complete=False`，防展示残缺总金额。
+    """
+    txt = str(part or "").strip()
+    if not txt:
+        return 0, 0, 0, True
+    gold_matches = list(re.finditer(r"(\d+)金", txt))
+    gold = sum(int(m.group(1)) for m in gold_matches)
+    is_zero_tagged = bool("折0" in txt or "原30折0" in txt or re.search(r"(?<!\d)0金", txt))
+    gold_complete = bool(gold_matches or is_zero_tagged)
+    # 拆分子项（仅对 ` / ` 分隔的并列项如 `折0金 A×2 / B` 或 `赌 A / B` 计多种）
+    body = re.sub(r"^(?:折0金|保\d+体|赌|囤药|买药)\s+", "", txt).strip()
+    sub_parts = [s.strip() for s in re.split(r"\s*/\s*", body) if s.strip()] if " / " in body else [body]
+    kinds = max(1, len(sub_parts))
+    cnt_sum = 0
+    for sp in sub_parts:
+        m_q = re.search(r"[×xX](\d+)", sp)
+        cnt_sum += max(1, int(m_q.group(1))) if m_q else 1
+    return kinds, cnt_sum, gold, gold_complete
+
+
+def _resolve_weekday_shop_items_for_hud(ctx: dict, state: dict, scored: list) -> Optional[list]:
+    """
+    为平日入口视图（ycjm01 / ycjm02）提取结构化待买清单（与 store 视图同源）：
+    若外部/单测显式注入自定义 `extract_weekday_shop_badge_fn` 桩且未同时注入 `extract_weekday_shop_items_fn`，
+    返回 None 以平滑回退到解析该自定义 badge 文本，零破坏既有测试桩。
+    """
+    explicit_items_fn = ctx.get("explicit_shop_items_fn")
+    explicit_badge_fn = ctx.get("explicit_shop_badge_fn")
+    items_fn = ctx.get("extract_weekday_shop_items_fn")
+    if explicit_items_fn or (items_fn and not explicit_badge_fn):
+        res_it = _call_with_optional_strategy(items_fn, state, scored, strategy=ctx.get("strategy"))
+        if isinstance(res_it, list):
+            return list(res_it)
+    return None
+
+
 def _build_stacked_shop_specs(
     shop_badge: str,
     *,
@@ -1564,61 +1639,173 @@ def _build_stacked_shop_specs(
     font_scale_active: float = 1.0,
     font_scale_muted: float = 0.90,
     step_ry: float = 0.044,
+    shop_items: Optional[list] = None,
 ) -> list[dict]:
     """
-    将平日商店提示按语义分轨（0金 / 买药 / 商店好货）拆分为右上角独立纵向堆叠胶囊，
-    严守不复读动词、不用 `+` 拼接两件商品，且避免 `0金·速领` 内部点号被误切。
+    将平日商店提示按语义分轨（买药 / 商店好货 / 0金）拆分为右上角独立纵向堆叠胶囊：
+    - 优先读取结构化 `shop_items`（与周末口径 100% 统一），未传入时平滑回退到解析 `shop_badge` 文本；
+    - 1~2 种商店货直展商品名，买药与 0金 独立成轨；
+    - >=3 种商店货触发大扫货整合：收敛为单条 `商店 | 扫货...` 胶囊，并将精力药（买药/赌药）一并整合进扫货汇总，
+      彻底避免右上角 3~4 条绿胶囊叠罗汉。
     """
-    clean_sh = strip_markup_to_clean_text(shop_badge) if shop_badge else ""
-    if not clean_sh:
-        return [{
-            "left": "商店",
-            "right": "暂无必买",
-            "rx": rx,
-            "ry": ry,
-            "anchor": "right",
-            "style": "muted",
-            "tail": False,
-            "font_scale": font_scale_muted,
-        }]
-
-    raw_parts = [p.strip() for p in re.split(r"\s+·\s+", clean_sh) if p.strip()]
     free_urgent = False
     free_parts: list[str] = []
     pot_parts: list[str] = []
     item_parts: list[str] = []
-    for p in raw_parts:
-        if (
-            bool(re.search(r"保\d+体", p))
-            or any(k in p for k in ("保望月", "保训后", "保克拉", "低体买", "低体赌", "买药", "囤药", "刷店前买"))
-            or p.startswith("赌 ")
-        ):
-            p_clean = re.sub(r"^买药[\s：:]+", "", p).strip()
-            pot_parts.append(p_clean or p)
-        elif (bool(re.search(r"(?<!\d)(?<!折)0金", p)) or "免费" in p) and "原30折0" not in p:
-            if "速领" in p or "刷店前" in p:
-                free_urgent = True
-            f_clean = re.sub(r"^(?:⚠️\s*)?(?:刷店前(?:必?领)?\s*)?(?:0金(?:·速领|免费领|领|[：:])?|免费领?)\s*", "", p).strip()
-            free_parts.append(f_clean or p)
-        else:
-            i_clean = re.sub(r"^(?:商店好货[：:]|推荐买[：:]|必买|推荐)\s*", "", p).strip()
-            item_parts.append(i_clean or p)
+    shop_kinds = 0
+    shop_total_cnt = 0
+    shop_total_gold = 0
+    pot_kinds = 0
+    pot_total_cnt = 0
+    pot_total_gold = 0
+    pot_has_gamble = False
+    gold_complete = True
+
+    if shop_items is not None:
+        if not shop_items:
+            return [{
+                "left": "商店",
+                "right": "暂无必买",
+                "rx": rx,
+                "ry": ry,
+                "anchor": "right",
+                "style": "muted",
+                "tail": False,
+                "font_scale": font_scale_muted,
+            }]
+        pot_grp: list[dict] = []
+        for x in shop_items:
+            k = str(x.get("kind") or "")
+            cnt = max(1, int(x.get("count", 1) or 1))
+            cnt_s = f"×{cnt}" if cnt > 1 else ""
+            unit_p = max(0, int(x.get("price", 0) or 0))
+            tot_p = unit_p * cnt
+            nm = clean_store_item_display_name(str(x.get("name") or "").strip()) or str(x.get("name") or "").strip()
+            is_disc_zero = bool(x.get("is_discounted_zero"))
+            if k in ("free", "free_urgent") and not is_disc_zero:
+                if k == "free_urgent":
+                    free_urgent = True
+                if nm:
+                    free_parts.append(f"{nm}{cnt_s}")
+            elif k in ("passive_pot", "gamble_pot", "potion", "restock_pot"):
+                pot_grp.append(x)
+                pot_kinds += 1
+                pot_total_cnt += cnt
+                pot_total_gold += tot_p
+                if k == "gamble_pot" or bool(x.get("is_gamble")):
+                    pot_has_gamble = True
+            else:
+                shop_kinds += 1
+                shop_total_cnt += cnt
+                shop_total_gold += tot_p
+                if is_disc_zero:
+                    item_parts.append(f"折0金 {nm}{cnt_s}")
+                elif k == "gold_arb":
+                    item_parts.append(f"{nm}({unit_p}金)")
+                elif k == "buff":
+                    res_s = f"({x['note']})" if (x.get("breaks_reserve") and x.get("note")) else ""
+                    item_parts.append(f"{nm}{res_s}")
+                elif k in ("bond", "facility"):
+                    item_parts.append(f"{nm}{cnt_s}({tot_p}金)")
+                elif k == "special" and tot_p == 0:
+                    item_parts.append(f"{nm}{cnt_s}(原30折0)")
+                else:
+                    p_sfx = f"({tot_p}金)" if tot_p > 0 else ""
+                    item_parts.append(f"{nm}{cnt_s}{p_sfx}")
+
+        if pot_grp:
+            k0 = str(pot_grp[0].get("kind") or "potion")
+            p_names = " / ".join(
+                f"{clean_store_item_display_name(str(x.get('name') or ''))}×{int(x.get('count', 1) or 1)}"
+                if int(x.get("count", 1) or 1) > 1
+                else clean_store_item_display_name(str(x.get("name") or ""))
+                for x in pot_grp
+            )
+            res_tag = f"/{pot_grp[0]['note']}" if (pot_grp[0].get("breaks_reserve") and pot_grp[0].get("note")) else ""
+            if k0 == "passive_pot":
+                th = int(pot_grp[0].get("passive_thresh", 0) or 0)
+                pot_parts.append(f"保{th}体 {p_names}({pot_total_gold}金{res_tag})")
+            elif k0 == "gamble_pot":
+                pot_parts.append(f"赌 {p_names}({pot_total_gold}金{res_tag})")
+            elif k0 == "restock_pot":
+                pot_parts.append(f"囤药 {p_names}({pot_total_gold}金)")
+            else:
+                pot_parts.append(f"{p_names}({pot_total_gold}金{res_tag})")
+    else:
+        clean_sh = strip_markup_to_clean_text(shop_badge) if shop_badge else ""
+        if not clean_sh:
+            return [{
+                "left": "商店",
+                "right": "暂无必买",
+                "rx": rx,
+                "ry": ry,
+                "anchor": "right",
+                "style": "muted",
+                "tail": False,
+                "font_scale": font_scale_muted,
+            }]
+
+        raw_parts = [p.strip() for p in re.split(r"\s+·\s+", clean_sh) if p.strip()]
+        for p in raw_parts:
+            if (
+                bool(re.search(r"保\d+体", p))
+                or any(k in p for k in ("保望月", "保训后", "保克拉", "低体买", "低体赌", "买药", "囤药", "刷店前买"))
+                or p.startswith("赌 ")
+            ):
+                p_clean = re.sub(r"^买药[\s：:]+", "", p).strip()
+                lbl_p = p_clean or p
+                pot_parts.append(lbl_p)
+                pk, pc, pg, pg_ok = _parse_badge_part_qty_and_gold(lbl_p)
+                pot_kinds += pk
+                pot_total_cnt += pc
+                pot_total_gold += pg
+                if not pg_ok:
+                    gold_complete = False
+                if "赌" in lbl_p:
+                    pot_has_gamble = True
+            elif (bool(re.search(r"(?<!\d)(?<!折)0金", p)) or "免费" in p) and "原30折0" not in p:
+                if "速领" in p or "刷店前" in p:
+                    free_urgent = True
+                f_clean = re.sub(r"^(?:⚠️\s*)?(?:刷店前(?:必?领)?\s*)?(?:0金(?:·速领|免费领|领|[：:])?|免费领?)\s*", "", p).strip()
+                free_parts.append(f_clean or p)
+            else:
+                i_clean = re.sub(r"^(?:商店好货[：:]|推荐买[：:]|必买|推荐)\s*", "", p).strip()
+                lbl_i = i_clean or p
+                item_parts.append(lbl_i)
+                ik, ic, ig, ig_ok = _parse_badge_part_qty_and_gold(lbl_i)
+                shop_kinds += ik
+                shop_total_cnt += ic
+                shop_total_gold += ig
+                if not ig_ok:
+                    gold_complete = False
 
     grouped: list[tuple[str, str]] = []
-    if pot_parts:
-        grouped.append(("买药", " · ".join(pot_parts)))
-    if item_parts:
-        # 进店前入口胶囊保持精简：<=3 项按最多 2 项合 1 枚直接展示商品名；>=4 种大扫货收敛为 1 枚总览防炸屏，进店看底栏逐件清单
-        if len(item_parts) >= 4:
-            grouped.append(("商店", f"扫货{len(item_parts)}种 · 进店看清单"))
-        else:
-            for i in range(0, len(item_parts), 2):
-                grouped.append(("商店", " · ".join(item_parts[i:i + 2])))
+    # 与周末统一口径：>=3 种商店货触发扫货折叠，并将精力药（买药/赌药）一并整合进单条「商店」扫货摘要
+    is_bulk_sweep = shop_kinds >= 3
+    if is_bulk_sweep:
+        grouped.append((
+            "商店",
+            _format_shop_sweep_summary(
+                shop_kinds,
+                shop_total_cnt,
+                shop_total_gold if gold_complete else 0,
+                pot_kinds=pot_kinds,
+                pot_total_cnt=pot_total_cnt,
+                pot_total_gold=pot_total_gold if gold_complete else 0,
+                pot_has_gamble=pot_has_gamble,
+            ),
+        ))
+    else:
+        if pot_parts:
+            grouped.append(("买药", " · ".join(pot_parts)))
+        if item_parts:
+            grouped.append(("商店", " · ".join(item_parts)))
     if free_parts:
         grouped.append(("0金·速领" if free_urgent else "0金", " / ".join(free_parts)))
 
     if not grouped:
-        grouped = [("商店", clean_sh)]
+        fallback_txt = strip_markup_to_clean_text(shop_badge) if shop_badge else "暂无必买"
+        grouped = [("商店", fallback_txt or "暂无必买")]
 
     out_specs: list[dict] = []
     for idx, (lbl, txt) in enumerate(grouped):
@@ -1899,6 +2086,10 @@ def _build_weekend_stacked_side_specs(
         shop_items: list[str] = []
         shop_total_cnt = 0
         shop_total_gold = 0
+        pot_kinds = 0
+        pot_total_cnt = 0
+        pot_total_gold = 0
+        pot_has_gamble = False
 
         if rec_buys:
             gamble_pot_lbls: list[str] = []
@@ -1919,16 +2110,26 @@ def _build_weekend_stacked_side_specs(
                 if unit_p is None and b.get("price") is not None:
                     unit_p = int(b.get("price") or 0)
                 p_sfx = f"({unit_p * cnt}金)" if (unit_p is not None and unit_p > 0) else ""
-                if cat == "free":
+                is_disc_zero = bool(b.get("is_discounted_zero"))
+                if cat == "free" and not is_disc_zero:
                     free_items.append(f"{nm or '免费赠礼'}{cnt_s}")
                 elif cat == "stamina":
                     is_gamb = bool(b.get("is_gamble") or meta.get("is_gamble"))
                     base_nm = nm or clean_store_item_display_name(_extract_reason_paren_label(rsn, "体力药"))
                     lbl = f"{base_nm}{cnt_s}{p_sfx}"
                     (gamble_pot_lbls if is_gamb else safe_pot_lbls).append(lbl)
+                    pot_kinds += 1
+                    pot_total_cnt += cnt
+                    if unit_p is not None and unit_p > 0:
+                        pot_total_gold += int(unit_p) * cnt
+                    if is_gamb:
+                        pot_has_gamble = True
                 else:
                     base_nm = nm or clean_store_item_display_name(_extract_reason_paren_label(rsn, "商店好货"))
-                    shop_items.append(f"{base_nm}{cnt_s}{p_sfx}")
+                    if is_disc_zero:
+                        shop_items.append(f"折0金 {base_nm}{cnt_s}")
+                    else:
+                        shop_items.append(f"{base_nm}{cnt_s}{p_sfx}")
                     shop_total_cnt += cnt
                     if unit_p is not None and unit_p > 0:
                         shop_total_gold += int(unit_p) * cnt
@@ -1983,8 +2184,14 @@ def _build_weekend_stacked_side_specs(
                     for seg_c in segs:
                         if any(k in seg_c for k in ("饮料", "酸奶", "牛奶")) and ("特训" not in seg_c) and ("全能" not in seg_c) and ("专属" not in seg_c) and ("随机" not in seg_c) and ("偶然" not in seg_c) and ("特调" not in seg_c):
                             pot_items.append(seg_c)
+                            pot_kinds += 1
+                            if "赌" in seg_c:
+                                pot_has_gamble = True
                         elif re.search(r"\+\d+体", seg_c):
                             pot_items.append(seg_c)
+                            pot_kinds += 1
+                            if "赌" in seg_c:
+                                pot_has_gamble = True
                         else:
                             shop_items.append(seg_c)
             elif "🛒" in _extract_current_step_compact(wk.get("best_compact") or ""):
@@ -1999,22 +2206,23 @@ def _build_weekend_stacked_side_specs(
         pot_items = list(dict.fromkeys(pot_items))
         shop_items = list(dict.fromkeys(shop_items))
 
-        if pot_items:
-            grouped.append(("买药", " · ".join(pot_items), "shop"))
-        if shop_items:
-            # 进商店前入口胶囊防炸屏：1~2 种直接展示商品名；>=3 种扫货（商店流/清仓）收敛为 1 条精简摘要，具体逐件进店看底栏清单
-            if len(shop_items) >= 3:
-                if shop_total_cnt > 0:
-                    cnt_txt = (
-                        f"{len(shop_items)}种·共{shop_total_cnt}件"
-                        if shop_total_cnt > len(shop_items)
-                        else f"{shop_total_cnt}件"
-                    )
-                    sum_txt = f"扫货{cnt_txt}({shop_total_gold}金)" if shop_total_gold > 0 else f"扫货{cnt_txt} · 进店看清单"
-                else:
-                    sum_txt = f"扫货{len(shop_items)}种 · 进店看清单"
-                grouped.append(("商店", sum_txt, "shop"))
-            else:
+        # 进商店前入口胶囊防炸屏：1~2 种直接展示商品名且买药独立成轨；
+        # >=3 种大扫货（商店流/清仓）收敛为 1 条精简摘要，并将精力药（买药/赌药）一并整合进扫货汇总
+        if len(shop_items) >= 3:
+            sum_txt = _format_shop_sweep_summary(
+                len(shop_items),
+                shop_total_cnt,
+                shop_total_gold,
+                pot_kinds=pot_kinds if pot_items else 0,
+                pot_total_cnt=pot_total_cnt if pot_items else 0,
+                pot_total_gold=pot_total_gold if pot_items else 0,
+                pot_has_gamble=pot_has_gamble,
+            )
+            grouped.append(("商店", sum_txt, "shop"))
+        else:
+            if pot_items:
+                grouped.append(("买药", " · ".join(pot_items), "shop"))
+            if shop_items:
                 grouped.append(("商店", " · ".join(shop_items), "shop"))
         if free_items:
             grouped.append(("0金·速领" if free_urgent else "0金", " / ".join(free_items), "shop"))
@@ -2487,6 +2695,7 @@ def _build_badges_ycjm01(ctx: dict) -> tuple[list[dict], str]:
                 })
 
     if show_shop:
+        wd_shop_items_01 = _resolve_weekday_shop_items_for_hud(ctx, state, official_scored)
         specs.extend(
             _build_stacked_shop_specs(
                 shop_badge,
@@ -2495,6 +2704,7 @@ def _build_badges_ycjm01(ctx: dict) -> tuple[list[dict], str]:
                 font_scale_active=1.0,
                 font_scale_muted=0.90,
                 step_ry=0.044,
+                shop_items=wd_shop_items_01,
             )
         )
     if show_train:
@@ -2756,6 +2966,7 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
                         "style": "second",
                     })
         if show_shop:
+            wd_shop_items_02e = _resolve_weekday_shop_items_for_hud(ctx, state, official_scored_02)
             specs.extend(
                 _build_stacked_shop_specs(
                     shop_badge,
@@ -2764,6 +2975,7 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
                     font_scale_active=0.92,
                     font_scale_muted=0.88,
                     step_ry=0.042,
+                    shop_items=wd_shop_items_02e,
                 )
             )
         if not show_train:
@@ -2890,6 +3102,7 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
                     "style": "warn",
                 })
     if show_shop:
+        wd_shop_items_02 = _resolve_weekday_shop_items_for_hud(ctx, state, official_scored_02)
         specs.extend(
             _build_stacked_shop_specs(
                 shop_badge,
@@ -2898,6 +3111,7 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
                 font_scale_active=0.92,
                 font_scale_muted=0.88,
                 step_ry=0.042,
+                shop_items=wd_shop_items_02,
             )
         )
     if not show_train:

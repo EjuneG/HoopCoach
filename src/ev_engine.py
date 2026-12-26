@@ -2608,55 +2608,54 @@ def order_items_for_arashiyama_restock(
             non_stat_paid_cost += price * cnt
             non_stat_paid_qty += cnt
 
-    # 补齐货架上未被组合器纳入的正净 EV 属性货（避免预算截断导致低估整店包圆成本）
-    if not prof.get("has_hk2"):
-        for sid, sit in shelf_by_id.items():
-            if sid in stat_cands_by_id:
-                continue
-            s_price = max(0, int(sit.get("price", 0) or 0))
-            s_num = max(0, int(sit.get("num", 0) or 0))
-            if s_num <= 0:
-                continue
-            s_restockable = is_store_item_arashiyama_restockable(sit, state)
-            s_shira_sp, s_shira_free = is_shirakami_special_store_item(sid, s_price, state)
-            if s_shira_free:
-                continue
-            s_meta = _get_store_item_meta(sid, state)
-            s_is_stat = bool(
-                s_shira_sp
-                or (isinstance(s_meta, dict) and s_meta.get("cat") == "stat")
-                or (is_final and isinstance(s_meta, dict) and s_meta.get("cat") == "stamina" and float(s_meta.get("stat_delta", 0) or 0) > 0)
+    # 补齐货架上未被组合器纳入的正净 EV 属性货（避免预算截断导致低估整店包圆成本；全星级通用，供缺钱分流与满补原地收尾共用）
+    for sid, sit in shelf_by_id.items():
+        if sid in stat_cands_by_id:
+            continue
+        s_price = max(0, int(sit.get("price", 0) or 0))
+        s_num = max(0, int(sit.get("num", 0) or 0))
+        if s_num <= 0:
+            continue
+        s_restockable = is_store_item_arashiyama_restockable(sit, state)
+        s_shira_sp, s_shira_free = is_shirakami_special_store_item(sid, s_price, state)
+        if s_shira_free:
+            continue
+        s_meta = _get_store_item_meta(sid, state)
+        s_is_stat = bool(
+            s_shira_sp
+            or (isinstance(s_meta, dict) and s_meta.get("cat") == "stat")
+            or (is_final and isinstance(s_meta, dict) and s_meta.get("cat") == "stamina" and float(s_meta.get("stat_delta", 0) or 0) > 0)
+        )
+        if not s_is_stat:
+            continue
+        s_disc_zero = bool(s_price == 0 and s_restockable and not s_shira_sp)
+        if s_disc_zero:
+            continue
+        s_u_ev = 0.0
+        if s_shira_sp:
+            s_u_ev = 95.0
+        elif isinstance(s_meta, dict) and s_meta.get("cat") == "stat":
+            s_u_ev = float(
+                calc_shop_stat_item_ev(
+                    sid, state, strat_eff, cnt=1, rem_trains_override=(0 if is_final else None)
+                ).get("ev", 0.0)
+                or 0.0
             )
-            if not s_is_stat:
-                continue
-            s_disc_zero = bool(s_price == 0 and s_restockable and not s_shira_sp)
-            if s_disc_zero:
-                continue
-            s_u_ev = 0.0
-            if s_shira_sp:
-                s_u_ev = 95.0
-            elif isinstance(s_meta, dict) and s_meta.get("cat") == "stat":
-                s_u_ev = float(
-                    calc_shop_stat_item_ev(
-                        sid, state, strat_eff, cnt=1, rem_trains_override=(0 if is_final else None)
-                    ).get("ev", 0.0)
-                    or 0.0
-                )
-            elif is_final and isinstance(s_meta, dict) and s_meta.get("cat") == "stamina" and float(s_meta.get("stat_delta", 0) or 0) > 0:
-                s_u_ev = float(
-                    _eval_final_clearance_stamina_stat_item(
-                        sid, state, strat_eff, dict(state.get("props") or {}), cnt=1
-                    ).get("ev", 0.0)
-                    or 0.0
-                )
-            stat_cands_by_id[sid] = {
-                "id": sid,
-                "price": s_price,
-                "stock_num": s_num,
-                "unit_ev": s_u_ev,
-                "is_restockable": s_restockable,
-                "is_discounted_zero": False,
-            }
+        elif is_final and isinstance(s_meta, dict) and s_meta.get("cat") == "stamina" and float(s_meta.get("stat_delta", 0) or 0) > 0:
+            s_u_ev = float(
+                _eval_final_clearance_stamina_stat_item(
+                    sid, state, strat_eff, dict(state.get("props") or {}), cnt=1
+                ).get("ev", 0.0)
+                or 0.0
+            )
+        stat_cands_by_id[sid] = {
+            "id": sid,
+            "price": s_price,
+            "stock_num": s_num,
+            "unit_ev": s_u_ev,
+            "is_restockable": s_restockable,
+            "is_discounted_zero": False,
+        }
 
     full_clear_cost, est_hinata_reb = _estimate_arashiyama_full_clear_cost(
         state,
@@ -2667,9 +2666,12 @@ def order_items_for_arashiyama_restock(
         gold_unit_opp=gold_unit_opp,
         cur_buy_cnt=base_buy_cnt + pure_free_qty,
     )
-    is_gold_bottleneck = (not prof.get("has_hk2")) and ((eff_gold + est_hinata_reb) < full_clear_cost)
+    can_afford_full_clear = (eff_gold + est_hinata_reb) >= full_clear_cost
+    is_gold_bottleneck = (not prof.get("has_hk2")) and (not can_afford_full_clear)
+    rem_after_full_clear = max(0, eff_gold + est_hinata_reb - full_clear_cost)
+    per_cap_cur = int(prof.get("per_item_cap", 2) or 2)
 
-    scored_rest: list[tuple[int, dict, bool, dict, float, int, bool, bool, bool, bool]] = []
+    scored_rest: list[tuple[int, dict, bool, dict, float, int, bool, bool, bool, bool, bool]] = []
     for (
         idx_r,
         it,
@@ -2681,9 +2683,38 @@ def order_items_for_arashiyama_restock(
         is_discounted_zero_restock,
         is_shira_sp,
     ) in raw_scored:
-        # 门槛：必须是可补货属性大件/白神特供，且严禁给折后 0 金占槽小件（orig_price > 0）贴高优旗标；
+        # 满补原地收尾（0 占槽且无 EV 损耗）：
+        # 某属性大件已达单品补货上限（cur_r >= per_item_cap，再买绝不消耗全店补货槽），
+        # 且当前预算足以包圆全店待买货 + 剩余全部补货槽，且即便扣完满补货后在低余金处边际净 EV 仍 > 0：
+        # 留在高优队首让玩家鼠标原地连点清完刚补出的 1~2 本，避免白白绕开再转一圈回来；
+        # 若预算不足包圆（缺钱/挤穿留金线），严格放回后置以保留现金抽取其他商品的补货期权。
+        cur_r_i = int(metrics.get("cur_restocked", 0) or 0)
+        is_capped_finish = False
+        if (
+            can_afford_full_clear
+            and restockable
+            and is_stat_like
+            and (not is_discounted_zero_restock)
+            and (not metrics["can_restock"])
+            and cur_r_i >= per_cap_cur
+            and u_ev > 0.0
+        ):
+            if is_final or price <= 0:
+                is_capped_finish = True
+            else:
+                cnt_i = max(1, int(it.get("count", 1) or 1))
+                spend_i = price * cnt_i
+                kg_after_hi = calc_keep_gold_ev(rem_after_full_clear + spend_i, state, strategy=strat_eff)
+                kg_after_lo = calc_keep_gold_ev(rem_after_full_clear, state, strategy=strat_eff)
+                post_clear_opp = max(gold_unit_opp, max(0.0, (kg_after_hi - kg_after_lo) / float(spend_i)))
+                if u_ev > float(price) * post_clear_opp:
+                    is_capped_finish = True
+
+        # 门槛：必须是可补货属性大件/白神特供（或满足零损耗条件的满补原地收尾大件），严禁给折后 0 金占槽小件贴高优旗标；
         # 缺钱模式下放宽 12.0 硬门槛为 expected_extra_buys > 0 且 per_slot_net_ev > 0，防止 30 金蓝书或 1200+ 折半后被误踢
-        if is_gold_bottleneck:
+        if is_capped_finish:
+            is_high_slot = True
+        elif is_gold_bottleneck:
             is_high_slot = bool(
                 restockable
                 and is_stat_like
@@ -2711,6 +2742,7 @@ def order_items_for_arashiyama_restock(
             is_stat_like,
             is_discounted_zero_restock,
             is_shira_sp,
+            is_capped_finish,
         ))
 
     has_paid_restock_stat = any(x[6] and x[7] and x[5] > 0 for x in scored_rest)
@@ -2720,13 +2752,15 @@ def order_items_for_arashiyama_restock(
         if not (has_paid_restock_stat and has_discounted_zero):
             return pure_free + gold_arb_front + rest_items
 
+    # 满补原地收尾（0 占槽且够包圆零损耗）稳居高优队首，避免玩家绕开刚补出的 1~2 本再转一圈回来；
     # 缺钱模式按「白神特供 → EV/金 → 单槽净变现 → 单件 EV」死磕高性价比可补货小件；
-    # 缺槽模式（含 2★ 叠层）按「正在叠层 → 单槽净变现 → 单件 EV → 单价」喂给贵大件；非大件保持原相对顺序。
+    # 缺槽模式（含 2★ 叠层）按「满补原地收尾 → 正在叠层 → 单槽净变现 → 单件 EV → 单价」喂给贵大件；非大件保持原相对顺序。
     # 注意：只要存在可补货付费属性大件，即使 1200+ 折半导致 per_slot_net_ev < 12.0 或低金买不起连补，
     # 所有折后 0 金占槽小件（is_discounted_zero_restock）一律压到可补货付费大件之后，且绝不贴 arashiyama_restock_prio=True！
     def _arashi_entry_sort_key(x: tuple) -> tuple:
         if is_gold_bottleneck:
             return (
+                1 if x[10] else 0,
                 1 if x[9] else 0,
                 x[4] / max(1, x[5]),
                 x[3]["per_slot_net_ev"],
@@ -2734,6 +2768,7 @@ def order_items_for_arashiyama_restock(
                 -x[0],
             )
         return (
+            1 if x[10] else 0,
             1 if x[3]["is_stacking"] else 0,
             x[3]["per_slot_net_ev"],
             x[4],
@@ -2746,12 +2781,12 @@ def order_items_for_arashiyama_restock(
     high_entries.sort(key=_arashi_entry_sort_key, reverse=True)
     # 若存在特别高单槽 EV 大件（>= 25 EV/槽），把原本因价格=0 而被标为 free 的低 EV 折后货压到 low_entries
     if high_entries:
-        top_slot_ev = high_entries[0][3]["per_slot_net_ev"]
+        top_slot_ev = max(x[3]["per_slot_net_ev"] for x in high_entries)
         if top_slot_ev >= 25.0:
             kept_high = []
             demoted_zero_low = []
             for x in high_entries:
-                if x[5] == 0 and x[3]["per_slot_net_ev"] < top_slot_ev * 0.55 and not x[3]["is_stacking"]:
+                if x[5] == 0 and x[3]["per_slot_net_ev"] < top_slot_ev * 0.55 and not x[3]["is_stacking"] and not x[10]:
                     demoted_zero_low.append(x)
                 else:
                     kept_high.append(x)
@@ -9996,8 +10031,14 @@ def _eval_single_card_trammel_gain_ev(
             u_below, u_above = (1.02, 1.06) if has_companion else (0.42, 0.48)
             rem_soft = min(1.0, max(0.0, rem_turns / 3.0))
             ev += (below_70 * u_below + above_70 * u_above) * rem_ratio * rem_soft
-            if has_companion and _fast_strategy_archetype(strategy)[0] == "gacha":
-                ev *= 1.35
+            if has_companion:
+                arch_l = _fast_strategy_archetype(strategy)[0]
+                if arch_l == "gacha":
+                    ev *= 1.35
+                elif arch_l == "store":
+                    # 2026-12-27 校准：ch6 商店流同享 50/100 熟事件高金价(+90金)与满熟小灯 +10➔+15 建材
+                    # （冲营舍 Lv6 全桶 +23% PPA / 餐车 Lv9-10），按物理总盘对称补齐 1.30×（仅 ch6 商店流生效）
+                    ev *= 1.30
             return round(ev, 1), "+".join(tags_l)
         if int(cfg_id) == 11004 and not is_blizzard_chapter(state):
             rem_ratio = max(0.0, min(1.0, rem_turns / 20.0))
@@ -22070,10 +22111,12 @@ def plan_final_match_shop_clearance(
                             gold_unit_opp=0.0,
                             cur_buy_cnt=sim_buy_cnt,
                         )
+                        can_clr_full_clear = (sim_gold + clr_est_hinata) >= clr_full_cost
                         is_clr_gold_bottleneck = (
                             (not arashi_prof_clr.get("has_hk2"))
-                            and ((sim_gold + clr_est_hinata) < clr_full_cost)
+                            and (not can_clr_full_clear)
                         )
+                        per_cap_clr = int(arashi_prof_clr.get("per_item_cap", 2) or 2)
 
                         def _clr_arashi_key(t: tuple[int, dict, int, int]) -> tuple:
                             it_t = t[1]
@@ -22093,6 +22136,13 @@ def plan_final_match_shop_clearance(
                                 is_stat_like=True,
                             )
                             can_rst_pos = bool(m_t["can_restock"] and m_t["per_slot_net_ev"] > 0.0)
+                            is_capped_finish_clr = bool(
+                                can_clr_full_clear
+                                and bool(it_t.get("is_restockable", False))
+                                and (not m_t["can_restock"])
+                                and int(m_t.get("cur_restocked", 0) or 0) >= per_cap_clr
+                                and u_ev_t > 0.0
+                            )
                             if is_clr_gold_bottleneck:
                                 return (
                                     -(1 if can_rst_pos else 0),
@@ -22102,6 +22152,7 @@ def plan_final_match_shop_clearance(
                                     int(it_t.get("id", 0) or 0),
                                 )
                             return (
+                                -(1 if is_capped_finish_clr else 0),
                                 -(1 if m_t["is_stacking"] else 0),
                                 -(1 if can_rst_pos else 0),
                                 -m_t["per_slot_net_ev"],
@@ -24734,7 +24785,6 @@ def extract_weekday_shop_badge(
         else:
             alerts.append(f"🛒 买药 {p_names}({p_tot}金{res_tag})")
 
-    stat_shown = 0
     for x in items:
         k = x["kind"]
         if k == "gold_arb":
@@ -24747,13 +24797,11 @@ def extract_weekday_shop_badge(
             cnt_s = f"×{cnt}" if cnt > 1 else ""
             alerts.append(f"🛒 {x['name']}{cnt_s}({int(x['price']) * cnt}金)")
         elif k in ("special", "stat"):
-            if stat_shown < 2:
-                cnt = max(1, int(x.get("count", 1) or 1))
-                cnt_s = f"×{cnt}" if cnt > 1 else ""
-                p_val = int(x["price"]) * cnt
-                p_txt = "原30折0" if (k == "special" and p_val == 0) else f"{p_val}金"
-                alerts.append(f"🛍️ {x['name']}{cnt_s}({p_txt})")
-                stat_shown += 1
+            cnt = max(1, int(x.get("count", 1) or 1))
+            cnt_s = f"×{cnt}" if cnt > 1 else ""
+            p_val = int(x["price"]) * cnt
+            p_txt = "原30折0" if (k == "special" and p_val == 0) else f"{p_val}金"
+            alerts.append(f"🛍️ {x['name']}{cnt_s}({p_txt})")
 
     if disc_zero_n:
         alerts.append(f"🏷️ 折0金 {' / '.join(disc_zero_n)}")

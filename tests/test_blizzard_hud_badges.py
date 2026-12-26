@@ -1752,6 +1752,133 @@ class TestBlizzardHudBadges(unittest.TestCase):
         self.assertFalse(any(s.get("style") == "best" for s in sp_pot), f"严格先买药应压掉训练标: {sp_pot}")
         self.assertIn("先买药再训", tr_pot)
 
+    def test_w7_tue_weekday_and_weekend_bulk_sweep_consolidate_potions(self):
+        """
+        2026-12-27 实机回归（第七周周二 R44 平日扫店 & 周末大扫货整合精力药）：
+        1) 平日 R44 刷店前夜同时有「0金速领 + 赌药 + >=3种商店货（含折0金）」时，不再拆出 4 条胶囊，
+           也绝不因旧 stat_shown<2 截断丢失第 3+ 种商品；统一收口为 `商店 | 扫货X种·共Y件(Z金·含赌药)` + `0金·速领`（2 条），
+           且 ycjm01 先逛店门控仍正常压掉训练标并在顶栏保留救训提示；
+        2) 周末大扫货（>=3 种商店货）含买药/赌药时，同样把精力药整合进单条 `商店` 扫货胶囊；
+        3) 非扫店（1~2 种商店货 + 买药）仍保持 `买药` 独立胶囊与直展商品名；
+        4) 纯文本回退 `_build_stacked_shop_specs(badge_str)` 在 >=3 种商品 + 买药时同样收口为单条扫货摘要。
+        """
+        cat = coach_catalogs.BLIZZARD_STORE_ITEM_CATALOG
+        st_r44 = _blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=44,
+            round_type=1,
+            gold=300,
+            ps=45,
+            main_char_id=1045,
+            teammate_char_ids=[1041, 1011, 1038, 1019],
+        )
+        sc_r44 = [
+            {
+                "idx": 4,
+                "name": "4号·体能",
+                "score": 160.0,
+                "raw_zero_fail_score": 180.0,
+                "reasons": "+50",
+                "cmd": {"fail_rate": 25, "ps": -20},
+            }
+        ]
+        # 复刻截图场景（并额外含第 3 种付费属性货以验证不再被 stat_shown<2 截断）
+        wd_items = [
+            {"id": 30007, "kind": "free_urgent", "name": "白神的训练手册", "count": 1, "price": 0, "is_discounted_zero": False},
+            {"id": 31002, "kind": "gamble_pot", "name": "怪味饮料+", "count": 1, "price": 10, "is_gamble": True},
+            {"id": 31034, "kind": "stat", "name": "双维特调饮++", "count": 1, "price": 100},
+            {"id": 31023, "kind": "stat", "name": "体能秘籍", "count": 2, "price": 30},
+            {"id": 31019, "kind": "stat", "name": "投射秘籍", "count": 1, "price": 30},
+            {"id": 31015, "kind": "free", "name": "偶然饮料", "count": 2, "price": 0, "is_discounted_zero": True},
+        ]
+        wd_badge = (
+            "🎁 0金·速领 白神的训练手册 · 🛒 赌 怪味饮料+(10金) · "
+            "🛍️ 双维特调饮++(100金) · 🛍️ 体能秘籍×2(60金) · 🛍️ 投射秘籍(30金) · 🏷️ 折0金 偶然饮料×2"
+        )
+        for mode in ("ycjm01", "ycjm02"):
+            specs, trough = hud_badges.build_badges_for_mode(
+                mode,
+                st_r44,
+                last_turn_scored=sc_r44,
+                hud_config={"recommendations": {"train": True, "shop": True, "secondary": True}},
+                store_item_catalog=cat,
+                extract_weekday_shop_items_fn=lambda *_a, **_kw: wd_items,
+                extract_weekday_shop_badge_fn=lambda *_a, **_kw: wd_badge,
+            )
+            shop_pills = [sp for sp in specs if sp.get("style") == "shop"]
+            self.assertEqual([sp["left"] for sp in shop_pills], ["商店", "0金·速领"], f"{mode} 扫店应收口为2条: {shop_pills}")
+            # 4 种商店货(6件,190金) + 1 种赌药(1件,10金) = 5种·共7件(200金·含赌药)
+            self.assertEqual(shop_pills[0]["right"], "扫货5种·共7件(200金·含赌药)")
+            self.assertEqual(shop_pills[1]["right"], "白神的训练手册")
+            if mode == "ycjm01":
+                self.assertFalse(any(sp.get("style") == "best" for sp in specs), f"ycjm01 严格先逛店应压掉训练标: {specs}")
+                self.assertIn("先赌药再训", trough)
+
+        # 2) 周末大扫货 + 买药/赌药整合进单条「商店」胶囊
+        st_wk = _blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=35,
+            round_type=2,
+            weekend_day=2,
+            gold=400,
+            main_char_id=1045,
+            teammate_char_ids=[1041, 1011, 1038, 1019],
+            store_items=[
+                {"id": 30007, "num": 1, "price": 0},
+                {"id": 31001, "num": 1, "price": 30},
+                {"id": 31034, "num": 1, "price": 100},
+                {"id": 31023, "num": 2, "price": 30},
+                {"id": 31015, "num": 2, "price": 0},
+            ],
+        )
+        wk_sweep_pot = {
+            "day_tag": "第5周·周日",
+            "best_ev": 380.0,
+            "best_act": (10, 104),
+            "best_compact": "💼轻度打工(+80金)",
+            "hud_free_tip": "⚠️ 刷店前领0金：白神的训练手册",
+            "recommended_shop_buys": [
+                {"id": 30007, "count": 1, "cat": "free", "price": 0, "reason": "0金免费领取(白神的训练手册)"},
+                {"id": 31001, "count": 1, "cat": "stamina", "price": 30, "reason": "周末回体(精力饮料)"},
+                {"id": 31034, "count": 1, "cat": "stat", "price": 100, "reason": "周末扫货"},
+                {"id": 31023, "count": 2, "cat": "stat", "price": 30, "reason": "周末扫货"},
+                {"id": 31015, "count": 2, "cat": "free", "price": 0, "is_discounted_zero": True, "reason": "折0金(偶然饮料)"},
+            ],
+        }
+        specs_wk, _ = hud_badges.build_badges_for_mode(
+            "weekend_main",
+            st_wk,
+            last_wk_adv=wk_sweep_pot,
+            hud_config={"recommendations": {"weekend": True, "shop": True}},
+            store_item_catalog=cat,
+        )
+        wk_shop_pills = [sp for sp in specs_wk if sp.get("style") == "shop"]
+        self.assertEqual([sp["left"] for sp in wk_shop_pills], ["商店", "0金·速领"], f"周末扫店含买药应收口为2条: {wk_shop_pills}")
+        # 3 种商店货(含折0金偶然饮料×2，共5件160金) + 1 种精力药(1件30金) = 4种·共6件(190金·含买药)
+        self.assertEqual(wk_shop_pills[0]["right"], "扫货4种·共6件(190金·含买药)")
+        self.assertEqual(wk_shop_pills[1]["right"], "白神的训练手册")
+
+        # 3) 非扫店（2 种商店货 + 买药）保持买药独立胶囊与直展商品名
+        wd_small = [
+            {"id": 31002, "kind": "gamble_pot", "name": "怪味饮料+", "count": 1, "price": 10, "is_gamble": True},
+            {"id": 31034, "kind": "stat", "name": "双维特调饮++", "count": 1, "price": 100},
+            {"id": 31023, "kind": "stat", "name": "体能秘籍", "count": 2, "price": 30},
+        ]
+        sp_small = hud_badges._build_stacked_shop_specs("", rx=0.86, ry=0.22, shop_items=wd_small)
+        self.assertEqual([sp["left"] for sp in sp_small], ["买药", "商店"])
+        self.assertEqual(sp_small[0]["right"], "赌 怪味饮料+(10金)")
+        self.assertEqual(sp_small[1]["right"], "双维特调饮++(100金) · 体能秘籍×2(60金)")
+
+        # 4) 纯文本回退模式（与截图完全相同的 4 段文本）：同样折叠为 2 条且正确统计件数与含赌药
+        sp_txt = hud_badges._build_stacked_shop_specs(
+            "🎁 0金·速领 白神的训练手册 · 🛒 赌 怪味饮料+(10金) · 🛍️ 双维特调饮++(100金) · 🛍️ 体能秘籍×2(60金) · 🏷️ 折0金 偶然饮料×2",
+            rx=0.86,
+            ry=0.22,
+        )
+        self.assertEqual([sp["left"] for sp in sp_txt], ["商店", "0金·速领"])
+        self.assertEqual(sp_txt[0]["right"], "扫货4种·共6件(170金·含赌药)")
+        self.assertEqual(sp_txt[1]["right"], "白神的训练手册")
+
 
 if __name__ == "__main__":
     unittest.main()

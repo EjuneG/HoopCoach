@@ -700,7 +700,10 @@ class TestFastTrainBadgeTransition(unittest.TestCase):
         self.assertIn("下训哨70+40体", trough_f)
         self.assertIn("牛奶+2天", trough_f)
         shop_f = [sp for sp in specs_f if sp.get("style") == "shop"]
-        self.assertGreaterEqual(len(shop_f), 4, f"5项商店提示应纵向拆出至少4枚胶囊: {shop_f}")
+        # 含 3 种商店货 + 1 种买药 + 1 种 0金免费领：平日与周末统一口径，大扫货将买药整合进单条「商店」摘要 + 独立「0金」胶囊
+        self.assertEqual([sp["left"] for sp in shop_f], ["商店", "0金"], f"3+种商店货扫店应整合买药为单条商店+0金胶囊: {shop_f}")
+        self.assertEqual(shop_f[0]["right"], "扫货4件(310金·含买药)")
+        self.assertEqual(shop_f[1]["right"], "老板的赠礼")
         import linux_diegetic_hud as ldh
         self.assertGreaterEqual(ldh.FloatingHUD.BADGE_POOL_SIZE, 14)
         self.assertGreaterEqual(win_diegetic_hud.Win32BadgePool().size, 14)

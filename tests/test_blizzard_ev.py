@@ -3370,10 +3370,31 @@ class TestBlizzardLampSmoothAndBuildingLv369Calibration(unittest.TestCase):
         sc_t2 = {x["idx"]: x for x in ev.score_training_turn(st_ch6, [cmd_t2_lamp, cmd_t2_crit], strat)}
         self.assertGreater(sc_t2[5]["score"], sc_t2[4]["score"])
 
-        # 5) 普通模式 ch7 保持温和斜率（0->13 远低于大师 ch6）
+        # 5) 普通模式 ch7 保持温和斜率（0->13 远低于大师 ch6），且商店流 ch7 零漂移
         st_ch7 = dict(st_ch6, chapter_cfg_id=7)
         ev_ch7_0, _ = ev._eval_single_card_trammel_gain_ev(11010, 0, 13, 26, st_ch7, w, strategy=strat)
         self.assertLess(ev_ch7_0, 7.0)
+        store_strat = ev.load_strategy("store_flow")
+        gacha_strat = ev.load_strategy("gacha_flow")
+        ev_ch7_st, _ = ev._eval_single_card_trammel_gain_ev(
+            11010, 0, 13, 26, st_ch7, store_strat["weights"], strategy=store_strat
+        )
+        self.assertAlmostEqual(ev_ch7_st, ev_ch7_0, places=1)
+
+        # 6) 2026-12-27 校准：大师 ch6 商店流同步享有 1.30× 小灯熟度系数（gacha 1.35 > store 1.30 > training 1.00）
+        ev_st_100, tag_st_100 = ev._eval_single_card_trammel_gain_ev(
+            11010, 90, 10, 20, st_ch6, store_strat["weights"], strategy=store_strat
+        )
+        ev_tr_100, _ = ev._eval_single_card_trammel_gain_ev(
+            11010, 90, 10, 20, st_ch6, w, strategy=strat
+        )
+        ev_ga_100, _ = ev._eval_single_card_trammel_gain_ev(
+            11010, 90, 10, 20, st_ch6, gacha_strat["weights"], strategy=gacha_strat
+        )
+        self.assertEqual(tag_st_100, "灯➔100")
+        self.assertAlmostEqual(ev_st_100, round(ev_tr_100 * 1.30, 1), delta=0.2)
+        self.assertGreater(ev_st_100, ev_tr_100 * 1.28)
+        self.assertLess(ev_st_100, ev_ga_100)
 
     def test_diner_lv3_friday_rush_bonus_and_passive_sat_allowance(self):
         strat = _base_strategy()
@@ -6422,6 +6443,131 @@ class TestBlizzardStoreW6R48AndWorkTips(unittest.TestCase):
         clr_2star = ev.plan_final_match_shop_clearance(st_clr_2star, store_strat)
         clr_2star_ids = [int(x["id"]) for x in (clr_2star.get("items") or []) if int(x.get("price", 0) or 0) > 0]
         self.assertEqual(clr_2star_ids[0], 31040, f"2★岚山叠层中 31040 应保持最优先: {clr_2star_ids}")
+
+    def test_arashiyama_capped_item_inline_finish_vs_gold_bottleneck(self):
+        """
+        岚山补货「满补原地收尾（0 占槽零损耗）」动线优化回归：
+        1) 够包圆（缺槽）且买完后低余金仍净赚 > 0 时，已达单品补货上限的高额书（如 0★ 2/2 刚补出的 2 本）
+           稳居高优队首（紧随真免费之后），让玩家鼠标原地连点清完不再绕圈；
+        2) 预算不够包圆（缺钱）时，已满补高额书严格后置，让位给可补货高 ROI 书或 2★ 叠层书保留现金期权；
+        3) 终局 R49 清仓同步遵循「够包圆原地清完 vs 缺钱让位期权」。
+        """
+        store_strat = self._load_store_strat()
+
+        # --- 1) W2 R14 586 金 / 426 金（31032 已满补 2/2 剩 2 本，够包圆全货架+剩槽） ---
+        w2_shelf_586 = [
+            {"id": 31056, "num": 1, "price": 0, "orig_price": 0},    # 真免费不占槽
+            {"id": 31015, "num": 1, "price": 0, "orig_price": 30},   # 折 0 金占槽
+            {"id": 31129, "num": 2, "price": 30, "orig_price": 60},
+            {"id": 31035, "num": 2, "price": 30, "orig_price": 60},
+            {"id": 31032, "num": 2, "price": 70, "orig_price": 100}, # 已满补 2/2
+            {"id": 31008, "num": 1, "price": 80, "orig_price": 110},
+        ]
+        raw_w2_586 = [
+            {"id": 31056, "count": 1, "cat": "free", "kind": "free_urgent", "price": 0, "name": "老板的赠礼"},
+            {"id": 31015, "count": 1, "cat": "free", "kind": "free_urgent", "price": 0, "name": "偶然饮料"},
+            {"id": 31129, "count": 2, "cat": "stat", "kind": "stat", "price": 30, "name": "抢断秘籍"},
+            {"id": 31035, "count": 2, "cat": "stat", "kind": "stat", "price": 30, "name": "体能秘籍"},
+            {"id": 31032, "count": 2, "cat": "stat", "kind": "stat", "price": 70, "name": "运控秘籍+"},
+            {"id": 31008, "count": 1, "cat": "stat", "kind": "stat", "price": 80, "name": "全能饮料+"},
+        ]
+        st_w2_586 = _make_blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=14,
+            round=10,
+            round_type=2,
+            weekend_day=2,
+            gold=586,
+            ps=90,
+            main_char_id=1001,
+            teammate_char_ids=[1011, 1019, 1041, 1045],
+            char_talents={1041: {104101: 5}, 1011: {101101: 5}, 1045: {104501: 5}},
+            item_restock_tbl={31032: 2},
+            props={k: 420 for k in range(101, 107)},
+            prop_max={k: 2400 for k in range(101, 107)},
+            store_ppa={0: 5, 1: 5, 2: 20, 3: 20, 4: 20, 5: 20},
+            store_items=w2_shelf_586,
+        )
+        ord_w2_586 = ev.order_items_for_arashiyama_restock(raw_w2_586, st_w2_586, strategy=store_strat, avail_gold=586)
+        ids_w2_586 = [int(x["id"]) for x in ord_w2_586]
+        self.assertEqual(ids_w2_586[0], 31056, f"真免费不占槽须稳居第 1: {ids_w2_586}")
+        self.assertEqual(ids_w2_586[1], 31032, f"够包圆时已满补 31032 须原地收尾紧随真免费: {ids_w2_586}")
+        self.assertTrue(bool(ord_w2_586[1].get("arashiyama_restock_prio")))
+        self.assertEqual(ids_w2_586[-1], 31015, f"折0金占槽 31015 须仍严格压底: {ids_w2_586}")
+
+        # --- 2) R44 800 金（够包圆）vs 454 金（缺钱）与 2★ 岚山对照 ---
+        r44_shelf = [
+            {"id": 31040, "num": 2, "price": 70, "orig_price": 100},  # 已满补
+            {"id": 31024, "num": 2, "price": 70, "orig_price": 100},
+            {"id": 31035, "num": 2, "price": 30, "orig_price": 60},
+            {"id": 31039, "num": 2, "price": 30, "orig_price": 60},
+        ]
+        raw_r44 = [
+            {"id": 31040, "count": 2, "cat": "stat", "kind": "stat", "price": 70, "name": "意识秘籍+"},
+            {"id": 31024, "count": 2, "cat": "stat", "kind": "stat", "price": 70, "name": "弹跳秘籍+"},
+            {"id": 31035, "count": 2, "cat": "stat", "kind": "stat", "price": 30, "name": "体能秘籍"},
+            {"id": 31039, "count": 2, "cat": "stat", "kind": "stat", "price": 30, "name": "意识秘籍"},
+        ]
+        st_r44_capped = _make_blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=44,
+            round=31,
+            round_type=1,
+            weekend_day=1,
+            gold=800,
+            ps=120,
+            main_char_id=1046,
+            teammate_char_ids=[1011, 1019, 1041, 1045],
+            char_talents={1041: {104101: 5}, 1011: {101101: 5}, 1045: {104501: 5, 10451: 1}},
+            item_restock_tbl={31040: 2},
+            props={k: 1100 for k in range(101, 107)},
+            prop_max={k: 2600 for k in range(101, 107)},
+            store_ppa={0: 60, 1: 60, 2: 80, 3: 80, 4: 80, 5: 80},
+            store_items=r44_shelf,
+        )
+        # 800 金够包圆：满补 31040 原地收尾稳居第 1
+        ord_r44_800 = ev.order_items_for_arashiyama_restock(raw_r44, st_r44_capped, strategy=store_strat, avail_gold=800)
+        self.assertEqual(int(ord_r44_800[0]["id"]), 31040, f"R44 800金够包圆时满补 31040 须原地收尾排第1: {[x['id'] for x in ord_r44_800]}")
+        self.assertTrue(bool(ord_r44_800[0].get("arashiyama_restock_prio")))
+
+        # 454 金缺钱：满补 31040 须让位给 30 金蓝书保留现金期权
+        st_r44_454 = dict(st_r44_capped, gold=454)
+        ord_r44_454 = ev.order_items_for_arashiyama_restock(raw_r44, st_r44_454, strategy=store_strat, avail_gold=454)
+        ids_r44_454 = [int(x["id"]) for x in ord_r44_454]
+        self.assertIn(ids_r44_454[0], (31035, 31039), f"R44 454金缺钱时满补 31040 不得抢占队首: {ids_r44_454}")
+        self.assertNotEqual(ids_r44_454[0], 31040)
+
+        # 2★ 岚山（单品上限 3）：满补 3/3 时 800 金够包圆原地收尾；454 金不够包圆仍让位给未满补 31024 叠层
+        st_r44_2star_rich = dict(
+            st_r44_capped,
+            gold=800,
+            char_talents={1041: {104101: 5, 10411: 1, 10412: 1}, 1011: {101101: 5}, 1045: {104501: 5, 10451: 1}},
+            item_restock_tbl={31040: 3},
+        )
+        ord_2star_rich = ev.order_items_for_arashiyama_restock(raw_r44, st_r44_2star_rich, strategy=store_strat, avail_gold=800)
+        self.assertEqual(int(ord_2star_rich[0]["id"]), 31040, f"2★岚山 800金够包圆时满补 31040 须原地收尾: {[x['id'] for x in ord_2star_rich]}")
+
+        st_r44_2star_tight = dict(st_r44_2star_rich, gold=454)
+        ord_2star_tight = ev.order_items_for_arashiyama_restock(raw_r44, st_r44_2star_tight, strategy=store_strat, avail_gold=454)
+        self.assertEqual(int(ord_2star_tight[0]["id"]), 31024, f"2★岚山 454金不够包圆时须先叠未满补 31024: {[x['id'] for x in ord_2star_tight]}")
+
+        # --- 3) R49 终局清仓同步对齐：800 金够包圆原地收尾 vs 454 金缺钱让位 ---
+        st_clr_capped = dict(
+            st_r44_capped,
+            exp_round=49,
+            round=34,
+            round_type=3,
+            left_round=0,
+            store_open=True,
+            store_feature_open=True,
+        )
+        clr_800 = ev.plan_final_match_shop_clearance(dict(st_clr_capped, gold=800), store_strat)
+        clr_800_ids = [int(x["id"]) for x in (clr_800.get("items") or []) if int(x.get("price", 0) or 0) > 0]
+        self.assertEqual(clr_800_ids[0], 31040, f"R49 800金够包圆清仓满补 31040 须排第1原地清完: {clr_800_ids}")
+
+        clr_454 = ev.plan_final_match_shop_clearance(dict(st_clr_capped, gold=454), store_strat)
+        clr_454_ids = [int(x["id"]) for x in (clr_454.get("items") or []) if int(x.get("price", 0) or 0) > 0]
+        self.assertIn(clr_454_ids[0], (31035, 31039), f"R49 454金缺钱清仓满补 31040 须让位给高ROI可补货蓝书: {clr_454_ids}")
 
 
 if __name__ == "__main__":

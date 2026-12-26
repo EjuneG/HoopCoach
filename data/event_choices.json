@@ -2430,7 +2430,7 @@
         "max_props": {}
       },
       "3": {
-        "count": 11,
+        "count": 12,
         "effect_id": 6110006,
         "ps": 0,
         "coins": 40,
@@ -2460,7 +2460,7 @@
         "max_props": {}
       },
       "3": {
-        "count": 6,
+        "count": 7,
         "effect_id": 6110012,
         "ps": 0,
         "coins": 50,
@@ -2481,7 +2481,7 @@
         "max_props": {}
       },
       "3": {
-        "count": 5,
+        "count": 6,
         "effect_id": 6110018,
         "ps": 0,
         "coins": 50,
@@ -2703,7 +2703,7 @@
     "name": "值日生的特权",
     "branches": {
       "2": {
-        "count": 1,
+        "count": 2,
         "effect_id": 7229,
         "ps": 0,
         "coins": 0,
@@ -2718,7 +2718,7 @@
     "name": "顺风的单车",
     "branches": {
       "1": {
-        "count": 2,
+        "count": 3,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -2822,7 +2822,7 @@
     "name": "合脚的护踝",
     "branches": {
       "2": {
-        "count": 1,
+        "count": 2,
         "effect_id": 7227,
         "ps": 0,
         "coins": 0,
@@ -2837,7 +2837,7 @@
     "name": "家政课的余温",
     "branches": {
       "2": {
-        "count": 2,
+        "count": 3,
         "effect_id": 7219,
         "ps": 0,
         "coins": 0,
@@ -2922,6 +2922,21 @@
         "coins": 0,
         "props": {},
         "max_props": {}
+      }
+    }
+  },
+  "100161": {
+    "name": "校门口烤红薯",
+    "branches": {
+      "2": {
+        "count": 1,
+        "effect_id": 7231,
+        "ps": 0,
+        "coins": 0,
+        "props": {},
+        "max_props": {
+          "101": 18
+        }
       }
     }
   }
