@@ -2422,7 +2422,7 @@
     "name": "薪火之灯-50熟练度",
     "branches": {
       "2": {
-        "count": 8,
+        "count": 9,
         "effect_id": 6110004,
         "ps": 40,
         "coins": 0,
@@ -2452,7 +2452,7 @@
         "random_max_prop": 100
       },
       "2": {
-        "count": 12,
+        "count": 13,
         "effect_id": 6110010,
         "ps": 70,
         "coins": 0,
@@ -2481,7 +2481,7 @@
         "max_props": {}
       },
       "3": {
-        "count": 4,
+        "count": 5,
         "effect_id": 6110018,
         "ps": 0,
         "coins": 50,
@@ -2616,7 +2616,7 @@
     "name": "充能汉堡·一",
     "branches": {
       "1": {
-        "count": 1,
+        "count": 2,
         "effect_id": 1,
         "ps": 0,
         "coins": 0,
@@ -2631,12 +2631,12 @@
     "name": "充能汉堡·二",
     "branches": {
       "1": {
-        "count": 1,
+        "count": 2,
         "effect_id": 1,
         "ps": 0,
         "coins": 0,
         "props": {
-          "104": 20
+          "104": 40
         },
         "max_props": {}
       }
@@ -2646,12 +2646,12 @@
     "name": "充能汉堡·三",
     "branches": {
       "1": {
-        "count": 1,
+        "count": 2,
         "effect_id": 1,
         "ps": 0,
         "coins": 0,
         "props": {
-          "102": 15,
+          "102": 30,
           "104": 15
         },
         "max_props": {}
@@ -2718,7 +2718,7 @@
     "name": "顺风的单车",
     "branches": {
       "1": {
-        "count": 1,
+        "count": 2,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -2741,12 +2741,12 @@
     "name": "热玉米浓汤",
     "branches": {
       "2": {
-        "count": 1,
+        "count": 2,
         "effect_id": 7217,
         "ps": 0,
         "coins": 0,
         "props": {
-          "101": 10
+          "101": 12
         },
         "max_props": {}
       }
@@ -2756,7 +2756,7 @@
     "name": "整洁的白板笔",
     "branches": {
       "1": {
-        "count": 3,
+        "count": 4,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -2779,12 +2779,12 @@
     "name": "烘干机的香气",
     "branches": {
       "2": {
-        "count": 3,
+        "count": 5,
         "effect_id": 7218,
         "ps": 0,
         "coins": 0,
         "props": {
-          "102": 10
+          "102": 14
         },
         "max_props": {}
       }
@@ -2837,12 +2837,12 @@
     "name": "家政课的余温",
     "branches": {
       "2": {
-        "count": 1,
+        "count": 2,
         "effect_id": 7219,
         "ps": 0,
         "coins": 0,
         "props": {
-          "103": 5
+          "103": 16
         },
         "max_props": {}
       },
@@ -2893,6 +2893,34 @@
           "102": 15,
           "105": 30
         },
+        "max_props": {}
+      }
+    }
+  },
+  "100178": {
+    "name": "借来的拍立得",
+    "branches": {
+      "2": {
+        "count": 1,
+        "effect_id": 7248,
+        "ps": 0,
+        "coins": 0,
+        "props": {
+          "102": 5
+        },
+        "max_props": {}
+      }
+    }
+  },
+  "20102": {
+    "name": "白神加练事件",
+    "branches": {
+      "2": {
+        "count": 1,
+        "effect_id": 392,
+        "ps": 10,
+        "coins": 0,
+        "props": {},
         "max_props": {}
       }
     }
