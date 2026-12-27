@@ -721,7 +721,8 @@ def eval_single_card_trammel_gain_ev(
                     ev *= 1.35
                 elif arch_l == "store":
                     # 2026-12-27 校准：ch6 商店流同享 50/100 熟事件高金价(+90金)与满熟小灯 +10➔+15 建材
-                    # （冲营舍 Lv6 全桶 +23% PPA / 餐车 Lv9-10），按物理总盘对称补齐 1.30×（仅 ch6 商店流生效）
+                    # （冲营舍 Lv6 全桶 +23% PPA / 餐车 Lv9-10），按物理总盘对称补齐 1.30×（仅 ch6 商店流生效）；
+                    # 护栏：10,000 局仿真证实 2★/3★ 灯已达甜点区（再抬权会推迟营舍 Lv6 反降总分，详证见 docs/ev_strategy_decisions.md DEC-001）
                     ev *= 1.30
             return round(ev, 1), "+".join(tags_l)
         if int(cfg_id) == 11004 and not is_blizzard_chapter(state):

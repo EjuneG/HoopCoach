@@ -1973,13 +1973,56 @@ class TestShopChecklistAndZeroNoiseHUD(unittest.TestCase):
             best_compact="💼重度打工(-25体+140金) + 下周一🛒全器材熟练度(100金)",
             recommended_shop_buys=[],
         )
-        _, tr_w1_post = hud_badges.build_badges_for_mode(
+        specs_w1_post, tr_w1_post = hud_badges.build_badges_for_mode(
             "weekend_main",
             st_w1_sun,
             last_wk_adv=wk_w1_post,
             store_item_catalog=lc.STORE_ITEM_CATALOG,
         )
         self.assertEqual(tr_w1_post, "第1周·周日｜💼重度打工(-25体+140金) + 下周一全器材熟练度(100金)")
+        shop_pill_w1_post = next(sp for sp in specs_w1_post if sp.get("left") == "商店")
+        self.assertEqual(shop_pill_w1_post["right"], "暂无必买")
+        self.assertEqual(shop_pill_w1_post["style"], "muted")
+        self.assertEqual(hud_badges._extract_weekend_shop_badge_text(wk_w1_post), "")
+
+        # 回归：W1 周日延后到下周一领白神特制饮料(+70体) / R48 延后到决赛前清仓，严禁误弹当日商店气泡或被 '+' 截出半截左括号
+        wk_w1_shira_defer = dict(
+            wk_w1_sun,
+            best_act=(10, 105),
+            best_compact="🔨重打工(-25体+110+30金) + 下周一🛒白神特制饮料(+70体)",
+            recommended_shop_buys=[],
+            hud_shop_tip="",
+            hud_free_tip="",
+        )
+        specs_shira_defer, _ = hud_badges.build_badges_for_mode(
+            "weekend_main",
+            st_w1_sun,
+            last_wk_adv=wk_w1_shira_defer,
+            store_item_catalog=lc.STORE_ITEM_CATALOG,
+        )
+        shop_pill_shira = next(sp for sp in specs_shira_defer if sp.get("left") == "商店")
+        self.assertEqual(shop_pill_shira["right"], "暂无必买")
+        self.assertEqual(shop_pill_shira["style"], "muted")
+        self.assertEqual(hud_badges._extract_weekend_shop_badge_text(wk_w1_shira_defer), "")
+
+        wk_r48_defer = dict(
+            wk_w1_sun,
+            best_compact="🔨重打工(-25体+110+30金) + 决赛前🛒体能秘籍+(60金)",
+            recommended_shop_buys=[],
+            hud_shop_tip="",
+            hud_free_tip="",
+        )
+        self.assertEqual(hud_badges._extract_weekend_shop_badge_text(wk_r48_defer), "")
+
+        # 回归：当步前置确实包含带 '(+20体)' 的药水时，兜底正则不得在 '+' 处截断留半截左括号
+        wk_cur_pot = dict(
+            wk_w1_sun,
+            best_compact="🛒精力饮料(+20体) + 🔨重打工(-25体+110+30金) + 下周一🛒白神特制饮料(+70体)",
+            recommended_shop_buys=[],
+            hud_shop_tip="",
+            hud_free_tip="",
+        )
+        self.assertEqual(hud_badges._extract_weekend_shop_badge_text(wk_cur_pot), "精力饮料(+20体)")
 
         # 3) 第 5 周周六（非末周）：单步保持核心行动置顶；两天连招仅②周日段购物前置
         st_w5_sat = lc.make_initial_state()

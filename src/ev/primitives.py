@@ -11,6 +11,7 @@ from typing import Optional
 
 from coach_catalogs import (
     BLIZZARD_BUILDING_LV3_PASSIVES,
+    BLIZZARD_DINER_STORE_PPA_DELTA_BY_LV,
     BLIZZARD_LAMP_EQUIP_ID,
     BLIZZARD_MATERIAL_TO_BUILDING,
     BLIZZARD_NOTE_EGG_CFG_IDS,
@@ -1445,9 +1446,15 @@ def estimate_gasha_whistle_gain(cfg_id: int, state: dict) -> int:
 
 
 def is_shop_refresh_eve(st: dict) -> bool:
-    """判断当前是否为次日商店刷新的最后窗口（W1 周末 R06/R07 跨周不刷新，R09 首刷；W2~W6 周日刷新；R44 刷店前夜）。"""
+    """判断当前是否为次日商店刷新的最后窗口（W1 周末 R06/R07 跨周不刷新，R09 首刷；W2~W6 周日刷新；R44 与终局单日）。"""
     exp_r = infer_exp_round(st) if st else 0
     if exp_r in (9, 44):
+        return True
+    if is_blizzard_chapter(st):
+        cid = int(st.get("chapter_cfg_id", 7) or 7)
+        if (cid == 7 and exp_r >= 43) or (cid == 6 and exp_r >= 48):
+            return True
+    elif exp_r >= 48:
         return True
     if exp_r in (6, 7):
         return False
@@ -1506,6 +1513,144 @@ def has_pending_blizzard_shop_ppa_growth(state: Optional[dict]) -> bool:
     if court_cap >= 9 and court_lv < 9:
         return True
     return False
+
+
+def get_blizzard_shop_cycle_refresh_round(state: Optional[dict]) -> int:
+    """
+    返回当前商店周期的最后有效回合（刷店前夜/周日，次日刷新商店）：
+    - W1：R09；W2~W6：周日 R14 / R21 / R28 / R35 / R42；
+    - 终局：ch7 为 R43，ch6 R43~44 为 R44、R45~48 为 R48。
+    """
+    st = state if isinstance(state, dict) else {}
+    exp_r = infer_exp_round(st)
+    cid = int(st.get("chapter_cfg_id", 7) or 7)
+    if exp_r <= 9:
+        return 9
+    if exp_r <= 42:
+        week_idx = (exp_r - 1) // 7
+        return (week_idx + 1) * 7
+    if cid == 7:
+        return 43
+    return 44 if exp_r <= 44 else 48
+
+
+def calc_blizzard_cycle_expected_dppa(state: Optional[dict]) -> dict:
+    """
+    估算雪原剧本在「当前时刻 ~ 本轮商店刷新前」可获得的各品质桶位预期 store_ppa 增量（百分点）：
+    - 非雪原剧本、或已达刷店最后日（R09/R44/周日/终店前夜）恒返全 0；
+    - 按剩余平日产材回合数 k_mat_turns（含今日，若 exp_r<=7 跨 R8 暴风雪各建筑预估 +15 材），
+      分别用 blizzard_material_reach_prob 精确评估三建筑增量：
+      1) 营舍 (21)：仅 Lv.6（100 级强化全桶 +23%，否则 +5%），camp_lv >= 6 恒 0；
+      2) 餐车 (22)：精确按 BLIZZARD_DINER_STORE_PPA_DELTA_BY_LV 分桶（Lv.8 = 0%，50 级强化 Lv.6 全桶 +5%，
+         420 级强化 Lv.9 全桶 +5%，Lv.11+ 外推全桶 +5%），覆盖 cur_lv+1 与可达的 cur_lv+2；
+      3) 球场 (23)：仅 Lv.9（390 级强化全桶 +15%，否则 +5%），court_lv >= 9 恒 0。
+    返回 {2: float, 3: float, 4: float, 5: float, "avg": float, "k_mat_turns": int}。
+    """
+    zero_res = {2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0, "avg": 0.0, "k_mat_turns": 0}
+    st = state if isinstance(state, dict) else {}
+    if not is_blizzard_chapter(st):
+        return zero_res
+    exp_r = infer_exp_round(st)
+    refresh_r = get_blizzard_shop_cycle_refresh_round(st)
+    if exp_r in (9, 44) or exp_r >= refresh_r:
+        return zero_res
+
+    wd_rounds = blizzard_weekday_rounds_for_state(st)
+    k_mat_turns = sum(1 for r in wd_rounds if exp_r <= r < refresh_r)
+    storm_bonus_mat = 15 if (exp_r <= 7 and refresh_r == 9) else 0
+    if k_mat_turns <= 0 and storm_bonus_mat <= 0:
+        return zero_res
+
+    cid = int(st.get("chapter_cfg_id", 7) or 7)
+    levels = st.get("building_levels_by_mat") or {}
+    mats = st.get("building_materials") or {}
+    enh = get_effective_season_enhance_total_lv(st)
+
+    d_buckets = {2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0}
+
+    # 1) 营舍 (mat=21): 仅 target_lv == 6 带来商店全桶 PPA 跃升
+    camp_lv = int(levels.get(21, 0) or 0)
+    camp_cap = get_blizzard_building_cap(st, 21)
+    if camp_cap >= 6 and camp_lv < 6:
+        tot_cost_c = 0
+        ok_c = True
+        for lv_step in range(camp_lv, 6):
+            c_step = blizzard_next_building_cost(cid, lv_step, mat_key=21, state=st)
+            if c_step is None:
+                ok_c = False
+                break
+            tot_cost_c += int(c_step)
+        if ok_c:
+            mat_21 = int(mats.get(21, 0) or 0) + storm_bonus_mat
+            gap_21 = max(0, tot_cost_c - mat_21)
+            p_21 = blizzard_material_reach_prob(k_mat_turns, gap_21, avg_gain=16.0, base_p=0.45)
+            if p_21 > 0.0:
+                camp_d = 23.0 if enh >= 100 else 5.0
+                for b in (2, 3, 4, 5):
+                    d_buckets[b] += p_21 * camp_d
+
+    # 2) 餐车 (mat=22): 精确分桶（评估 cur_lv+1 及可达时的 cur_lv+2）
+    diner_lv = int(levels.get(22, 0) or 0)
+    diner_cap = get_blizzard_building_cap(st, 22)
+    if diner_lv < diner_cap:
+        mat_22 = int(mats.get(22, 0) or 0) + storm_bonus_mat
+        cum_cost_22 = 0
+        for step_off in (1, 2):
+            t_lv = diner_lv + step_off
+            if t_lv > diner_cap:
+                break
+            c_step = blizzard_next_building_cost(cid, t_lv - 1, mat_key=22, state=st)
+            if c_step is None:
+                break
+            cum_cost_22 += int(c_step)
+            gap_22 = max(0, cum_cost_22 - mat_22)
+            p_22 = blizzard_material_reach_prob(k_mat_turns, gap_22, avg_gain=20.0, base_p=0.55)
+            if p_22 <= 0.0:
+                continue
+            if t_lv in BLIZZARD_DINER_STORE_PPA_DELTA_BY_LV:
+                lv_deltas = BLIZZARD_DINER_STORE_PPA_DELTA_BY_LV[t_lv]
+                for b in (2, 3, 4, 5):
+                    db = float(lv_deltas.get(b, 0))
+                    if db > 0.0:
+                        d_buckets[b] += p_22 * db
+                if t_lv == 6 and enh >= 50:
+                    for b in (2, 3, 4, 5):
+                        d_buckets[b] += p_22 * 5.0
+                elif t_lv == 9 and enh >= 420:
+                    for b in (2, 3, 4, 5):
+                        d_buckets[b] += p_22 * 5.0
+            else:
+                for b in (2, 3, 4, 5):
+                    d_buckets[b] += p_22 * 5.0
+
+    # 3) 球场 (mat=23): 仅 target_lv == 9 带来商店全桶 PPA 跃升
+    court_lv = int(levels.get(23, 0) or 0)
+    court_cap = get_blizzard_building_cap(st, 23)
+    if court_cap >= 9 and court_lv < 9:
+        tot_cost_ct = 0
+        ok_ct = True
+        for lv_step in range(court_lv, 9):
+            c_step = blizzard_next_building_cost(cid, lv_step, mat_key=23, state=st)
+            if c_step is None:
+                ok_ct = False
+                break
+            tot_cost_ct += int(c_step)
+        if ok_ct:
+            mat_23 = int(mats.get(23, 0) or 0) + storm_bonus_mat
+            gap_23 = max(0, tot_cost_ct - mat_23)
+            p_23 = blizzard_material_reach_prob(k_mat_turns, gap_23, avg_gain=16.0, base_p=0.35)
+            if p_23 > 0.0:
+                court_d = 15.0 if enh >= 390 else 5.0
+                for b in (2, 3, 4, 5):
+                    d_buckets[b] += p_23 * court_d
+
+    out_d = {b: round(d_buckets[b], 3) for b in (2, 3, 4, 5)}
+    out_d["avg"] = round(
+        0.35 * out_d[2] + 0.35 * out_d[3] + 0.30 * 0.5 * (out_d[4] + out_d[5]),
+        3,
+    )
+    out_d["k_mat_turns"] = int(k_mat_turns)
+    return out_d
 
 
 def calc_allowance_missing_ratio(state: dict) -> float:

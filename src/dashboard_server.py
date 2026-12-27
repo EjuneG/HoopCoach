@@ -6042,7 +6042,11 @@ def submit_dashboard_feedback(
             "latest_run_rank": int(latest_run.get("final_rank") or 0) if latest_run else 0,
         }
         if tailer_state:
-            state_snapshot = ir.build_state_snapshot(tailer_state, extra={"dashboard_context": dash_ctx})
+            tailer_cmds = getattr(tailer, "last_train_cmds", None) if tailer is not None else None
+            snap_extra: dict[str, Any] = {"dashboard_context": dash_ctx}
+            if tailer_cmds:
+                snap_extra["last_train_cmds"] = list(tailer_cmds)
+            state_snapshot = ir.build_state_snapshot(tailer_state, extra=snap_extra)
         else:
             state_snapshot = ir.sanitize_recursive({"dashboard_context": dash_ctx})
         log_path = _find_latest_game_log_path(engine, live_monitor)

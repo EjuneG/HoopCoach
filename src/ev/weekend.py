@@ -18,6 +18,7 @@ from .constants import BLIZZARD_CANON_TO_NATIVE_ACT
 from .primitives import (
     clean_store_item_display_name,
     format_gasha_weights_summary,
+    get_store_item_meta,
     is_note_egg_cfg_id,
     normalize_gashapon_cfg_id,
 )
@@ -244,18 +245,38 @@ def format_weekend_summary_and_badges(
     _is_blz_pre_refresh_wk = is_blizzard_chapter(state) and (
         wk_day == 2 or _exp_r_free_wk in (14, 21, 28, 35, 42) or bool(ctx.get("is_final_single_weekend", False))
     )
-    if free_items:
-        _pure_free_wk = [x for x in free_items if not x.get("is_discounted_zero")]
-        _disc_zero_wk = [x for x in free_items if x.get("is_discounted_zero")]
-        if _pure_free_wk:
-            _free_names_wk = " / ".join(clean_store_item_display_name(x["name"]) for x in _pure_free_wk)
+    # 周末 hud_free_tip 同样与 recommended_shop_buys 同源：
+    # 非末周周六延后至周日的 0 金道具不再弹出周六进店催领，仅在周六动态凑钱解封 / 买单末日 / 周日清仓时显示
+    _free_by_id_wk = {int(x.get("id", 0) or 0): x for x in free_items}
+    _rec_free_buys_wk = [b for b in (recommended_shop_buys or []) if b.get("cat") == "free"]
+    if _rec_free_buys_wk:
+        def _resolve_rec_free_name(b_it: dict) -> str:
+            bid = int(b_it.get("id", 0) or 0)
+            if bid in _free_by_id_wk:
+                return clean_store_item_display_name(str(_free_by_id_wk[bid].get("name") or ""))
+            rsn_b = str(b_it.get("reason") or "")
+            if "(" in rsn_b and rsn_b.endswith(")"):
+                return clean_store_item_display_name(rsn_b.split("(", 1)[1][:-1])
+            meta_b = get_store_item_meta(bid, state)
+            if meta_b and meta_b.get("name"):
+                return clean_store_item_display_name(str(meta_b["name"]))
+            return f"免费道具#{bid}"
+
+        _cash_unlock_wk = [b for b in _rec_free_buys_wk if b.get("is_cash_unlock")]
+        _pure_free_wk = [b for b in _rec_free_buys_wk if not b.get("is_discounted_zero") and not b.get("is_cash_unlock")]
+        _disc_zero_wk = [b for b in _rec_free_buys_wk if b.get("is_discounted_zero")]
+        if _cash_unlock_wk and not _pure_free_wk:
+            _cash_names_wk = " / ".join(_resolve_rec_free_name(x) for x in _cash_unlock_wk)
+            hud_free_tip = f"🎁 0金凑钱：{_cash_names_wk}"
+        elif _pure_free_wk:
+            _free_names_wk = " / ".join(_resolve_rec_free_name(x) for x in _pure_free_wk)
             hud_free_tip = (
                 f"⚠️ 刷店前领0金：{_free_names_wk}"
                 if _is_blz_pre_refresh_wk
                 else f"🎁 0金：{_free_names_wk}"
             )
         else:
-            _disc_names_wk = " / ".join(clean_store_item_display_name(x["name"]) for x in _disc_zero_wk)
+            _disc_names_wk = " / ".join(_resolve_rec_free_name(x) for x in _disc_zero_wk)
             hud_free_tip = f"🏷️ 折0金：{_disc_names_wk}"
     else:
         hud_free_tip = ""

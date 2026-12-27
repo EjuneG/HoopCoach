@@ -962,10 +962,11 @@ class TestBlizzardHudBadges(unittest.TestCase):
             {"id": 31031, "num": 2, "price": 55, "frozen": False},  # 运控秘籍
             {"id": 31039, "num": 2, "price": 55, "frozen": False},  # 意识秘籍
             {"id": 31076, "num": 1, "price": 55, "frozen": False},  # 特调专属饮料
-            {"id": 31083, "num": 2, "price": 55, "frozen": False},  # 双维特调饮(待核验EV=0)
+            {"id": 31083, "num": 2, "price": 55, "frozen": False},  # 摇摆专属饮料（110金双买<95金单买40点）
+            {"id": 31999, "num": 2, "price": 20, "frozen": False},  # 未知道具(待核验EV=0)
         ]
 
-        # 1) 实机 127 金 R49 现场（全6维>=1200）：只给唯一最优 1x95 金，不平铺 4+3 互斥项、不推未核验 31083
+        # 1) 实机 127 金 R49 现场（全6维>=1200）：只给唯一最优 1x95 金，不平铺 4+3 互斥项、不推未知 31999
         st_127 = _blizzard_state(
             chapter_cfg_id=6,
             exp_round=49,
@@ -983,14 +984,14 @@ class TestBlizzardHudBadges(unittest.TestCase):
         plan_127 = lc.plan_final_match_shop_clearance(st_127)
         self.assertEqual(plan_127["cost"], 95)
         self.assertEqual(len(plan_127["items"]), 1)
-        self.assertNotIn(31083, [x["id"] for x in plan_127["items"]])
+        self.assertNotIn(31999, [x["id"] for x in plan_127["items"]])
 
         specs_s, tr_s = hud_badges.build_badges_for_mode("store", st_127, hud_config={"recommendations": {"shop": True}})
         cl_s = [sp for sp in specs_s if sp.get("row_group") == "store_checklist"]
         self.assertEqual(len(cl_s), 1)
         self.assertEqual(tr_s, "决赛清仓｜先买①防守秘籍+ · 95金")
         self.assertNotIn("其余", _flatten_output(specs_s, tr_s))
-        self.assertNotIn("双维特调饮", _flatten_output(specs_s, tr_s))
+        self.assertNotIn("摇摆专属饮料", _flatten_output(specs_s, tr_s))
 
         specs_m, tr_m = hud_badges.build_badges_for_mode("match_ready", st_127, hud_config={"recommendations": {"shop": True}})
         self.assertIn("花95金", tr_m)
@@ -1053,7 +1054,7 @@ class TestBlizzardHudBadges(unittest.TestCase):
         fb_plan = hud_badges._fallback_final_match_shop_clearance(st_127, coach_catalogs.BLIZZARD_STORE_ITEM_CATALOG)
         self.assertLessEqual(fb_plan["cost"], 127)
         self.assertEqual(len(fb_plan["items"]), 1)
-        self.assertNotIn(31083, [x["id"] for x in fb_plan["items"]])
+        self.assertNotIn(31999, [x["id"] for x in fb_plan["items"]])
 
     def test_store_purchase_order_hinata_rebate_dependency_and_restock_priority(self):
         """商店购买顺序守卫：

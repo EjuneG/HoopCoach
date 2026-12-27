@@ -2853,7 +2853,7 @@ BLIZZARD_LAMP_3STAR_GIFTS: dict[str, dict[int, dict]] = {
     },
 }
 
-# 雪原商店 101 种 31xxx 道具目录（31000～31130 与老剧本 92 种严格 1:1 双射 + 31200/31202/31204/31206/31208/31222/31223/31224/31226；12/24～12/26 实机日志与截图双交叉全量验真）
+# 雪原商店 102 种 31xxx 道具目录（31000～31130 与老剧本 92 种严格 1:1 双射 + 31200/31202/31204/31206/31208/31212/31222/31223/31224/31226；12/24～12/27 实机日志与截图双交叉全量验真）
 # 重要：每项必须保留 orig_price（岚山吟子补货判定严格看 orig_price > 0，绝不看折后价！）
 # 三系 PPA 精确公式：floor(base * (1 + ppa / 100)) -> >=1200 再 //2
 BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
@@ -3368,20 +3368,19 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "desc": "📈1号投射训练等级+2（150金，对应13020严格双射）",
     },
     31083: {
-        "name": "双维特调饮",
+        "name": "摇摆专属饮料",
         "cat": "stat",
         "orig_price": 60,
-        "mode": "dual_observed",
+        "mode": "rec_2",
         "stat": 0,
-        "per_stat": None,
-        "gain": None,
+        "per_stat": 10,
+        "gain": 20,
         "uses_store_ppa": True,
         "ppa_bucket": 2,
-        "tier": "T2",
+        "tier": "T1",
         "verified_from_log": True,
-        "observed_stats": (102, 103),
-        "observed_note": "ch7 希雅(推荐弹跳/防守)单次购入ppa[2]=10%、未触顶(1712/1493)下实测102+2/103+2，疑似小档双维或随机区间(待复核，不编造精确基数)",
-        "desc": "🍹双维药（60金，实机卡名「摇摆专属饮料」，实测102弹跳+103防守各+2[>1200未触顶]，精确基础值待多样本复核）",
+        "verified_from_screenshot": True,
+        "desc": "🍹摇摆专属饮料（60金，卡面+10笔日志实锤：两个推荐属性随机+5~15，数学期望双推各+10/共+20，吃商店PPA[2]）",
     },
     31084: {
         "name": "双维特调饮+",
@@ -3662,6 +3661,18 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "tier": "T0",
         "verified_from_log": True,
         "desc": "🎁随机一个属性+20，零用钱+20（无划线原价故orig_price=0，吃商店PPA；R10实机+20(+2)=10%吃4/5桶，待跨局复核4与5分流）",
+    },
+    31212: {
+        "name": "巧克力夹心薄饼",
+        "cat": "stamina",
+        "orig_price": 130,
+        "ps": 120,
+        "stat_delta": 30,
+        "uses_store_ppa": True,
+        "ppa_bucket": 4,  # R10实机sPPA={2:15%,3:15%,4:10%,5:10%}下卡面+30(+3)=10%吃4/5桶，待跨局复核4与5分流
+        "tier": "T0",
+        "verified_from_log": True,
+        "desc": "🍪精力+120+随机1属性+30（130金，强化120级进阶雪原特殊商品；12/27实机截图+日志实锤sPPA={2:15%,3:15%,4:10%,5:10%}下卡面+30(+3)=10%吃4/5桶，暂记ppa_bucket=4）",
     },
     31222: {
         "name": "买5赠礼(随机+20)",

@@ -10,6 +10,7 @@ from typing import Optional
 from edu_state_machine import infer_exp_round, is_blizzard_chapter
 
 from .primitives import (
+    calc_blizzard_cycle_expected_dppa,
     calc_blizzard_master_teammate_insurance_ev,
     estimate_gasha_whistle_gain,
     get_blizzard_blind_gasha_stat_mults,
@@ -20,6 +21,7 @@ from .primitives import (
     has_nogami_in_lineup,
     is_note_egg_cfg_id,
     is_note_egg_exhausted,
+    is_shop_refresh_eve,
     normalize_gashapon_cfg_id,
 )
 from .strategy import (
@@ -29,11 +31,14 @@ from .strategy import (
     get_lineup_ps_bonus_thresholds,
     get_passive_sat_allowance,
 )
+from .constants import SHIRAKAMI_GOLD_GIFT_GOLD, SHIRAKAMI_GOLD_GIFT_IDS
 from .shop_core import (
     arashiyama_restock_bonus_pct,
+    can_item_consume_arashiyama_slot,
     cap_upgradeable_stamina_buys_for_step,
     get_arashiyama_restock_profile,
     get_shelf_item_restock_effect_pct,
+    pick_blizzard_cash_unlock_gifts,
 )
 from .gacha import (
     calc_minigame_dynamic_ev,
@@ -41,7 +46,11 @@ from .gacha import (
     estimate_blind_sunday_minigame_ev,
     eval_gacha_chain_addon,
 )
-from .shop_advice import order_items_for_arashiyama_restock, plan_final_match_shop_clearance
+from .shop_advice import (
+    calc_arashiyama_slot_opp_cost,
+    order_items_for_arashiyama_restock,
+    plan_final_match_shop_clearance,
+)
 from .training import estimate_sunday_blind_train_dist, score_training_turn
 
 
@@ -304,19 +313,83 @@ def solve_weekend_dp_routes(
 
     # 5. 生成基于统一 EV 的极简决策路线（去掉标题与分步的重复啰嗦，直接单行呈现①周六➔②周日）
     plan_steps = []
-    if free_items:
+    _is_normal_saturday_dp = (
+        wk_day == 1
+        and not is_final_single_weekend
+        and not is_weekday_outing
+        and not is_gasha_continue
+        and not is_special_event_gasha
+        and not is_shop_refresh_eve(state)
+    )
+    if free_items and not _is_normal_saturday_dp:
         f_names = "、".join(x["name"] for x in free_items)
         plan_steps.append(f"🎁 先领商店 0 金【{f_names}】")
 
     arashi_prof_resc = get_arashiyama_restock_profile(state)
     arashi_slot_active_resc = bool(arashi_prof_resc.get("active") and int(arashi_prof_resc.get("rem_total", 0)) > 0)
+    _shelf_by_id_dp = {
+        int(sit.get("id", 0) or 0): sit
+        for sit in (state.get("store_items") or [])
+        if isinstance(sit, dict) and int(sit.get("id", 0) or 0) > 0
+    }
+    _is_sat_defer_arashi_slot = bool(_is_normal_saturday_dp and arashi_slot_active_resc)
+    _sat_dppa_dp = calc_blizzard_cycle_expected_dppa(state) if _is_sat_defer_arashi_slot else None
+    _sat_slot_opp_cache: dict[tuple, float] = {}
+
+    def _item_consumes_arashi_slot_dp(st_it: dict) -> bool:
+        if not arashi_slot_active_resc:
+            return False
+        iid_d = int(st_it.get("id", 0) or 0)
+        shelf_d = _shelf_by_id_dp.get(iid_d) or {"id": iid_d, "price": int(st_it.get("price", 0) or 0), "num": 1}
+        return bool(can_item_consume_arashiyama_slot(shelf_d, state, profile=arashi_prof_resc))
+
+    def _calc_sat_pre_drink_slot_opp(pre_items: list[dict], *, extra_budget_adj: float = 0.0) -> float:
+        """常规周六前置买药（重打工/加训）在周日清属性货之前触发，扣除真实岚山补货槽机会成本。"""
+        if not _is_sat_defer_arashi_slot or not pre_items:
+            return 0.0
+        occ_items_d: list[dict] = []
+        for pi in pre_items:
+            iid_p = int(pi.get("id", 0) or 0)
+            if iid_p <= 0:
+                continue
+            shelf_p = _shelf_by_id_dp.get(iid_p) or {"id": iid_p, "price": int(pi.get("price", 0) or 0), "num": 1}
+            if not can_item_consume_arashiyama_slot(shelf_p, state, profile=arashi_prof_resc):
+                continue
+            p_p = int(pi.get("price", shelf_p.get("price", 0)) or 0)
+            q_p = max(1, int(pi.get("count", pi.get("qty", 1)) or 1))
+            occ_items_d.append({"id": iid_p, "qty": q_p, "price": p_p})
+        if not occ_items_d:
+            return 0.0
+        ck = (
+            tuple(sorted((x["id"], x["qty"], x["price"]) for x in occ_items_d)),
+            int(round(extra_budget_adj)),
+        )
+        cached_s = _sat_slot_opp_cache.get(ck)
+        if cached_s is not None:
+            return cached_s
+        val_s = calc_arashiyama_slot_opp_cost(
+            state,
+            state.get("store_items") or [],
+            occ_items_d,
+            strategy=strategy,
+            expected_dppa=_sat_dppa_dp,
+            extra_budget_adj=extra_budget_adj,
+        )
+        _sat_slot_opp_cache[ck] = val_s
+        return val_s
+
     has_free_stamina_pot_wk = any(
         int(x.get("price", 0) or 0) == 0 and int(x.get("num", 0) or 0) > 0 and not x.get("is_gamble")
         for x in stamina_items
     )
 
     def _find_cheapest_safe_rescue_potions(
-        start_p_in: int, need_ps_min: int, budget_g: int, reason_prefix: str = "加训低体防炸"
+        start_p_in: int,
+        need_ps_min: int,
+        budget_g: int,
+        reason_prefix: str = "加训低体防炸",
+        *,
+        exclude_arashi_slot: bool = False,
     ) -> Optional[dict]:
         """寻找成本最低的稳药组合（1~2 瓶，严禁 50% 赌狗药）将体力拉至 >= need_ps_min；同价优先不占岚山补货槽且单瓶回体更高者。"""
         if start_p_in >= need_ps_min or budget_g < 0:
@@ -324,6 +397,8 @@ def solve_weekend_dp_routes(
         safe_units = []
         for st_it in stamina_items:
             if st_it.get("is_gamble") or int(st_it.get("ps", 0)) <= 0 or int(st_it.get("price", 0)) > budget_g:
+                continue
+            if exclude_arashi_slot and _item_consumes_arashi_slot_dp(st_it):
                 continue
             for _ in range(int(st_it.get("num", 0))):
                 safe_units.append(st_it)
@@ -335,7 +410,7 @@ def solve_weekend_dp_routes(
             u1 = safe_units[i_u]
             c1 = int(u1["price"])
             p1 = int(u1["ps"])
-            r1 = 1 if (arashi_slot_active_resc and u1.get("is_restockable")) else 0
+            r1 = 1 if _item_consumes_arashi_slot_dp(u1) else 0
             if c1 <= budget_g and start_p_in + p1 >= need_ps_min:
                 cand = (c1, r1, -p1, -float(u1.get("stat_ev", 0.0) or 0.0), [u1])
                 if best_combo is None or cand[:4] < best_combo[:4]:
@@ -344,7 +419,7 @@ def solve_weekend_dp_routes(
                 u2 = safe_units[j_u]
                 c2 = c1 + int(u2["price"])
                 p2 = p1 + int(u2["ps"])
-                r2 = r1 + (1 if (arashi_slot_active_resc and u2.get("is_restockable")) else 0)
+                r2 = r1 + (1 if _item_consumes_arashi_slot_dp(u2) else 0)
                 if c2 <= budget_g and start_p_in + p2 >= need_ps_min:
                     s2 = float(u1.get("stat_ev", 0.0) or 0.0) + float(u2.get("stat_ev", 0.0) or 0.0)
                     cand = (c2, r2, -p2, -s2, [u1, u2])
@@ -365,6 +440,7 @@ def solve_weekend_dp_routes(
                 "id": uid,
                 "count": ucnt,
                 "cat": "stamina",
+                "price": int(u_meta.get("price", 0) or 0),
                 "reason": f"{reason_prefix}({u_meta['name']})",
             })
         return {
@@ -463,6 +539,7 @@ def solve_weekend_dp_routes(
                                     "id": uid,
                                     "count": 1,
                                     "cat": "stamina",
+                                    "price": int(st_it.get("price", 0) or 0),
                                     "reason": f"{reason_pfx}({st_it['name']})",
                                 }
                             ],
@@ -1648,9 +1725,27 @@ def solve_weekend_dp_routes(
                 pre_sat_wh = _find_cheapest_safe_rescue_potions(ps, 40, gold, reason_prefix="周六重打工补体")
                 if pre_sat_wh is None:
                     continue
+                sat_wh_slot_opp = _calc_sat_pre_drink_slot_opp(pre_sat_wh["items"], extra_budget_adj=float(w_today_g))
+                if sat_wh_slot_opp > 0.0:
+                    pre_sat_wh_ns = _find_cheapest_safe_rescue_potions(
+                        ps, 40, gold, reason_prefix="周六重打工补体", exclude_arashi_slot=True
+                    )
+                    if pre_sat_wh_ns is not None:
+                        sl_val = (
+                            float(pre_sat_wh.get("stat_ev", 0.0) or 0.0)
+                            - (keep_gold_ev(gold) - keep_gold_ev(max(0, gold - pre_sat_wh["cost"])))
+                            - sat_wh_slot_opp
+                        )
+                        ns_val = (
+                            float(pre_sat_wh_ns.get("stat_ev", 0.0) or 0.0)
+                            - (keep_gold_ev(gold) - keep_gold_ev(max(0, gold - pre_sat_wh_ns["cost"])))
+                        )
+                        if ns_val >= sl_val:
+                            pre_sat_wh = pre_sat_wh_ns
+                            sat_wh_slot_opp = 0.0
                 ps_sat_work_start = min(ps_cap, ps + pre_sat_wh["ps_gain"])
                 gold_sat_work_start = gold - pre_sat_wh["cost"]
-                pre_wh_stat_ev = float(pre_sat_wh.get("stat_ev", 0.0) or 0.0)
+                pre_wh_stat_ev = float(pre_sat_wh.get("stat_ev", 0.0) or 0.0) - sat_wh_slot_opp
                 ps_after_w_raw = ps_sat_work_start + w_info["ps_cost"]
                 w_dir_ev_base = round(
                     v_ps_delta(ps, ps_sat_work_start)
@@ -2157,7 +2252,7 @@ def solve_weekend_dp_routes(
                             else f"周六加训激活{th_lbl}"
                         )
                         sat_targets.append((th_ps, pfx))
-                if sat_targets and gold > 0:
+                if sat_targets and (gold > 0 or has_free_stamina_pot_wk):
                     for cand_i, res_sat in enumerate(
                         _collect_safe_pre_drink_candidates(ps, sat_targets, gold)
                     ):
@@ -2167,7 +2262,8 @@ def solve_weekend_dp_routes(
                             continue
                         ps_res_after = max(0, min(ps_cap, ps_before_var + ps_delta))
                         gold_res_after = gold - res_sat["cost"]
-                        res_base_non_ps = lifted_non_ps_var + res_sat["stat_ev"]
+                        res_slot_opp = _calc_sat_pre_drink_slot_opp(res_sat["items"])
+                        res_base_non_ps = lifted_non_ps_var + res_sat["stat_ev"] - res_slot_opp
                         res_t_ev = round(res_base_non_ps + v_ps_delta(ps, ps_res_after, extra_w_gain=t_w_gain), 1)
                         res_gold_opp = keep_gold_ev(gold) - keep_gold_ev(max(0, gold_res_after))
                         fail_lbl_var = f"·⚠️{t_fail_sat}%失败" if (t_fail_sat > 0 and ps_before_var < 50) else ""
@@ -2513,40 +2609,185 @@ def solve_weekend_dp_routes(
         best_act = _route_to_act(top_route)
         best_ev = top_route["total_ev"]
         best_compact = top_route["compact"]
-        # 周六(非末周)结构化推荐购物清单：先领 0 金白嫖（含白神免费强力商品）与白神 2★ 30 金超强力特供；
-        # 商店周六➔周日不刷新，常规药水/投资留到周日看新扭蛋池后买；
-        # 若周六加训最优路线经双步 DP 证明需先喝稳药（清零低体失败率或激活望月/克拉丽丝精力线），直接同步进推荐购物清单
-        recommended_shop_buys = [
-            {
-                "id": x["id"],
-                "count": x["num"],
-                "cat": "free",
-                "is_discounted_zero": bool(x.get("is_discounted_zero")),
-                "reason": f"{'折0金' if x.get('is_discounted_zero') else '0金免费领取'}({x['name']})",
-            }
-            for x in free_items
-        ]
-        for v_sp in (shop_ctx.get("value_items") or []):
-            if v_sp.get("cat") == "special" and gold >= int(v_sp.get("price", 0) or 0):
+        # 周六(非末周)结构化推荐购物清单：
+        # 商店周六➔周日不刷新，常规 0 金属性/送钱道具（含白神 0★ 训练手册/笔记/馈赠与老板的赠礼）及白神 2★ 特供
+        # 均默认留到周日与常规货架一趟清完，避免周六多跑一趟商店或误抢周六行动预算/岚山补货槽；
+        # 仅以下 3 类周六刚需例外才在周六提醒进店：
+        #   1) 龙宫寺免费买单 (state_id=377) 剩最后 1 回合（周六到期，不领次日恢复原价）；
+        #   2) 周六行动（如 #82 笔记继承 / 高净收益扭蛋或街机 / 加训救训稳药）当前现金不足，按最小缺口动态解封 0 金送钱礼凑钱；
+        #   3) 百目鬼周六加训 (best_act[0]==0) 所需的低体救训稳药或当日生效的 0 金训练增益/设施/器材书。
+        _sat_active_states = state.get("active_states") or set()
+        _sat_state_rounds = state.get("state_rounds") or {}
+        _is_sat_free_spree_last = (377 in _sat_active_states) and (int(_sat_state_rounds.get(377, 1) or 1) <= 1)
+        _is_sat_refresh_eve = is_shop_refresh_eve(state)
+        _is_sat_train_act = (best_act[0] == 0)
+        recommended_shop_buys = []
+        sat_free_step_names: list[str] = []
+        sat_cash_unlock_names: list[str] = []
+        sat_unlocked_gold = 0
+
+        if _is_sat_free_spree_last or _is_sat_refresh_eve:
+            for x in free_items:
                 recommended_shop_buys.append({
-                    "id": v_sp["id"],
-                    "count": 1,
-                    "cat": "special",
-                    "reason": f"{v_sp.get('tag', '白神2★特供')}({v_sp['name']})",
+                    "id": x["id"],
+                    "count": x["num"],
+                    "cat": "free",
+                    "is_discounted_zero": bool(x.get("is_discounted_zero")),
+                    "reason": f"{'折0金' if x.get('is_discounted_zero') else '0金免费领取'}({x['name']})",
                 })
+                if not _is_sat_refresh_eve:
+                    sat_free_step_names.append(x["name"])
+            for v_sp in (shop_ctx.get("value_items") or []):
+                if v_sp.get("cat") == "special" and (
+                    (_is_sat_free_spree_last and int(v_sp.get("price", 0) or 0) == 0)
+                    or (_is_sat_refresh_eve and gold >= int(v_sp.get("price", 0) or 0))
+                ):
+                    recommended_shop_buys.append({
+                        "id": v_sp["id"],
+                        "count": 1,
+                        "cat": "special",
+                        "is_discounted_zero": int(v_sp.get("price", 0) or 0) == 0,
+                        "reason": f"{'买单末日0金' if _is_sat_free_spree_last else v_sp.get('tag', '白神2★特供')}({v_sp['name']})",
+                    })
+        else:
+            if _is_sat_train_act:
+                for x in free_items:
+                    x_meta = get_store_item_meta(int(x.get("id", 0) or 0), state) or {}
+                    if x_meta.get("cat") in ("buff", "facility", "equip", "bond"):
+                        recommended_shop_buys.append({
+                            "id": x["id"],
+                            "count": x["num"],
+                            "cat": "free",
+                            "is_discounted_zero": bool(x.get("is_discounted_zero")),
+                            "reason": f"{'折0金' if x.get('is_discounted_zero') else '0金免费领取'}({x['name']})",
+                        })
+                        sat_free_step_names.append(x["name"])
+
+            # 检查周六是否因缺现金卡住高优行动（#82 笔记继承 / 高净 EV 扭蛋或街机 / 加训救训稳药），若是则按最小缺口解封 0 金送钱礼
+            sat_cash_deficit = 0
+            best_sat_ref_ev = float(sat_single_ev_map.get(best_act, 0.0) or 0.0)
+            for g_un in (scored_gashapon or []):
+                g_p_u = int(g_un.get("price", 0) or 0)
+                if g_p_u <= gold:
+                    continue
+                g_cid_u = int(g_un.get("cfg_id", 0) or 0)
+                is_ne_u = (not g_un.get("is_unknown_cfg")) and (
+                    is_note_egg_cfg_id(g_cid_u, state) or int(g_un.get("base_cfg_id", 0) or 0) == 82
+                )
+                if is_ne_u:
+                    sat_cash_deficit = max(sat_cash_deficit, g_p_u - gold)
+                    break
+            if sat_cash_deficit <= 0:
+                best_unaff_ev = -1e9
+                for g_un in (scored_gashapon or []):
+                    g_p_u = int(g_un.get("price", 0) or 0)
+                    g_nev_u = float(g_un.get("net_ev", 0.0) or 0.0)
+                    if g_p_u > gold and float(g_un.get("ev", 0.0) or 0.0) > 0.0 and g_nev_u > 0.0:
+                        if g_nev_u >= best_sat_ref_ev - 15.0 and g_nev_u > best_unaff_ev:
+                            best_unaff_ev = g_nev_u
+                            sat_cash_deficit = g_p_u - gold
+                for m_un in (scored_minigame or []):
+                    m_p_u = int(m_un.get("price", 0) or 0)
+                    m_nev_u = float(m_un.get("net_ev", 0.0) or 0.0)
+                    if m_p_u > gold and m_nev_u > 0.0:
+                        if m_nev_u >= best_sat_ref_ev - 15.0 and m_nev_u > best_unaff_ev:
+                            best_unaff_ev = m_nev_u
+                            sat_cash_deficit = m_p_u - gold
+            if sat_cash_deficit <= 0 and _is_sat_train_act and scored_sat_trains and not (top_route.get("sat_pre_items") or []):
+                sat_pick_u = next((t for t in scored_sat_trains if t["idx"] == best_act[1]), None)
+                if sat_pick_u and int((sat_pick_u.get("cmd") or {}).get("fail_rate", 0) or 0) >= 10:
+                    safe_all_pots = [x for x in stamina_items if not x.get("is_gamble")]
+                    if safe_all_pots and not any(int(x.get("price", 0) or 0) <= gold for x in safe_all_pots):
+                        min_pot_p = min(int(x.get("price", 0) or 0) for x in safe_all_pots)
+                        sat_cash_deficit = max(0, min_pot_p - gold)
+
+            if sat_cash_deficit > 0:
+                unlocked_sat_gifts: list[dict] = []
+                if is_blizzard_chapter(state):
+                    unlocked_sat_gifts = pick_blizzard_cash_unlock_gifts(
+                        state,
+                        sat_cash_deficit,
+                        allow_ppa_mixed=True,
+                        require_full_cover=True,
+                    )
+                else:
+                    # 老剧本 ch5：从 free_items 中挑选 0 金送钱礼（1151/1152 老板的赠礼、30015..30021 白神的馈赠）按最小缺口凑钱
+                    ch5_cash_cands: list[dict] = []
+                    for x in free_items:
+                        iid_c = int(x.get("id", 0) or 0)
+                        if iid_c in (1151, 1152):
+                            ug_c = 80 if iid_c == 1152 else 50
+                            tier_c = 1
+                        elif iid_c in SHIRAKAMI_GOLD_GIFT_IDS:
+                            ug_c = int(SHIRAKAMI_GOLD_GIFT_GOLD.get(iid_c, 60))
+                            tier_c = 2
+                        else:
+                            continue
+                        ch5_cash_cands.append({
+                            "id": iid_c,
+                            "name": x["name"],
+                            "num": max(1, int(x.get("num", 1) or 1)),
+                            "unit_gold": ug_c,
+                            "tier": tier_c,
+                        })
+                    ch5_cash_cands.sort(key=lambda e: (e["tier"], e["unit_gold"], e["id"]))
+                    if sum(e["unit_gold"] * e["num"] for e in ch5_cash_cands) >= sat_cash_deficit:
+                        rem_c5 = sat_cash_deficit
+                        for e in ch5_cash_cands:
+                            if rem_c5 <= 0:
+                                break
+                            take_n = min(e["num"], (rem_c5 + e["unit_gold"] - 1) // e["unit_gold"])
+                            if take_n > 0:
+                                unlocked_sat_gifts.append({
+                                    "id": e["id"],
+                                    "name": e["name"],
+                                    "count": take_n,
+                                    "gold_gain": take_n * e["unit_gold"],
+                                })
+                                rem_c5 -= take_n * e["unit_gold"]
+                for ug_it in unlocked_sat_gifts:
+                    sat_unlocked_gold += int(ug_it.get("gold_gain", 0) or 0)
+                    recommended_shop_buys.append({
+                        "id": ug_it["id"],
+                        "count": int(ug_it.get("count", 1) or 1),
+                        "cat": "free",
+                        "is_discounted_zero": False,
+                        "is_cash_unlock": True,
+                        "reason": f"周六凑钱({ug_it['name']})",
+                    })
+                    sat_cash_unlock_names.append(ug_it["name"])
+
+        if sat_cash_unlock_names:
+            plan_steps.insert(0, f"🎁 先领商店 0 金【{'、'.join(sat_cash_unlock_names)}】(周六凑钱)")
+        elif sat_free_step_names:
+            plan_steps.insert(0, f"🎁 先领商店 0 金【{'、'.join(sat_free_step_names)}】")
+
         top_sat_pre_items = top_route.get("sat_pre_items") or []
         if top_sat_pre_items:
             recommended_shop_buys.extend(top_sat_pre_items)
         elif best_act[0] == 0 and scored_sat_trains:
             sat_pick = next((t for t in scored_sat_trains if t["idx"] == best_act[1]), None)
             if sat_pick and int((sat_pick.get("cmd") or {}).get("fail_rate", 0) or 0) >= 10:
-                safe_sat_pots = [x for x in stamina_items if not x.get("is_gamble") and x["price"] <= gold]
+                eff_sat_gold = gold + sat_unlocked_gold
+                safe_sat_pots = [x for x in stamina_items if not x.get("is_gamble") and x["price"] <= eff_sat_gold]
+                if _is_sat_defer_arashi_slot and sat_unlocked_gold <= 0:
+                    # 常规周六带岚山有余槽且未触发周六凑钱时，sat_variants 已按槽位机会成本权衡过占槽药，
+                    # 兜底仅放行不占槽稳药，避免把 DP 主动放弃的占槽药塞回推荐清单
+                    safe_sat_pots = [x for x in safe_sat_pots if not _item_consumes_arashi_slot_dp(x)]
                 if safe_sat_pots:
+                    safe_sat_pots.sort(
+                        key=lambda x: (
+                            1 if _item_consumes_arashi_slot_dp(x) else 0,
+                            int(x.get("price", 0) or 0),
+                            -int(x.get("ps", 0) or 0),
+                        )
+                    )
                     sp = safe_sat_pots[0]
                     recommended_shop_buys.append({
                         "id": sp["id"],
                         "count": 1,
                         "cat": "stamina",
+                        "price": int(sp.get("price", 0) or 0),
                         "reason": f"周六加训低体防炸({sp['name']})",
                     })
     elif is_special_event_gasha:

@@ -101,7 +101,7 @@ class TestV010EVCore(unittest.TestCase):
         }
         w = self.strategy["weights"]
 
-        # 5 人满配训练队 head_cnt = 1 / 2 / 3 预测倍率应贴近实测 250% / 310% / 385%
+        # 5 人满配训练队 head_cnt = 1 / 2 / 3 预测倍率应贴近实测 250% / 310% / 340%
         mults = {}
         for hc, m_ids, is_mgr in (
             (1, [], True),
@@ -117,10 +117,33 @@ class TestV010EVCore(unittest.TestCase):
         self.assertLessEqual(mults[1], 285.0)
         self.assertGreaterEqual(mults[2], 275.0)
         self.assertLessEqual(mults[2], 345.0)
-        self.assertGreaterEqual(mults[3], 355.0)
+        self.assertGreaterEqual(mults[3], 325.0)
         self.assertLessEqual(mults[3], 430.0)
         self.assertLess(mults[1], mults[2])
         self.assertLess(mults[2], mults[3])
+
+        # 无闪堂 4 人合训 (head_cnt=3，2 队友 + 小灯)：Bingo 率回归实测 24% 后，预期倍率应落在 [165%, 185%]
+        st_no_shantang = _make_base_state()
+        st_no_shantang["main_char_id"] = 1013
+        st_no_shantang["teammate_char_ids"] = [1019, 1041, 1045, 1047]
+        st_no_shantang["char_talents"] = {}
+        cmd_no_shantang = _make_cmd(
+            2, {102: 40, 106: 15}, mate_ids=[1045, 1047], mate_count=2, is_manager=True
+        )
+        out_stats_no_st = {}
+        lc.calc_lineup_teammate_ev(
+            st_no_shantang,
+            cmd_no_shantang,
+            10000.0,
+            2,
+            st_no_shantang["props"],
+            st_no_shantang["prop_max"],
+            st_no_shantang["growth_rates"],
+            w,
+            out_stats=out_stats_no_st,
+        )
+        self.assertGreaterEqual(out_stats_no_st["exp_bonus_pct"], 165.0)
+        self.assertLessEqual(out_stats_no_st["exp_bonus_pct"], 185.0)
 
         # 满上限硬编码残留清理：102 弹跳和 106 意识全满时，stat_ev=0 且 flat_talent_ev 必须严格为 0.0
         st_cap = _make_base_state()

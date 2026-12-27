@@ -4412,6 +4412,7 @@ class LQSNCoachDesktopApp:
         http_diag = http_scorer_client.get_safe_http_scorer_diag(strat_obj)
         extra_snap = {
             "last_train_cmds_count": len(self.mirror.last_train_cmds) if self.mirror else 0,
+            "last_train_cmds": list(self.mirror.last_train_cmds) if (self.mirror and self.mirror.last_train_cmds) else [],
             "strategy": self.strategy_name,
             "is_custom_strategy": is_custom_strat,
             "base_strategy": base_strat,

@@ -736,16 +736,20 @@ class TestIssue24To26GachaWakaNogamiAndShiragami(unittest.TestCase):
         self.assertIn("0金 白神的训练手册", bdg_s)
         self.assertIn("白神超强力商品#30008", bdg_s)
 
-        # 3) 周末商店弹窗推荐同源：周六 recommended_shop_buys 同时包含 0★免费与 2★ 30金商品，底部清单逐件列出
+        # 3) 周末商店弹窗推荐同源：非末周周六现金充裕时不催跑空商店，周日一趟同时包含 0★免费与 2★ 30金商品并逐件列出
         st_sat = dict(st, round_type=2, weekend_day=1, exp_round=13, round=9, gold=160)
         wk_sat = ev.evaluate_weekend_and_shop(st_sat, self.store_strat)
-        rec_ids = {b["id"] for b in (wk_sat.get("recommended_shop_buys") or [])}
+        self.assertEqual(wk_sat.get("recommended_shop_buys"), [])
+
+        st_sun = dict(st, round_type=2, weekend_day=2, exp_round=14, round=9, gold=160)
+        wk_sun = ev.evaluate_weekend_and_shop(st_sun, self.store_strat)
+        rec_ids = {b["id"] for b in (wk_sun.get("recommended_shop_buys") or [])}
         self.assertIn(30001, rec_ids)
         self.assertIn(30008, rec_ids)
         store_specs, store_trough = hud_badges.build_badges_for_mode(
             "store",
-            st_sat,
-            last_wk_adv=wk_sat,
+            st_sun,
+            last_wk_adv=wk_sun,
             hud_config={"recommendations": {"shop": True}},
         )
         self.assertEqual(store_trough, "商店｜先领①白神的训练手册 · 共2件")

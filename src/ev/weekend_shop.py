@@ -18,6 +18,7 @@ from edu_state_machine import infer_exp_round, is_blizzard_chapter
 
 from .constants import SHIRAKAMI_SPECIAL_DRINK_PS, SHIRAKAMI_SUPER_DRINK_PS
 from .primitives import (
+    calc_blizzard_cycle_expected_dppa,
     calc_stat_gain_ev,
     classify_store_stat_tier,
     count_training_days_in_window,
@@ -42,6 +43,7 @@ from .shop_core import (
     calc_hinata_buy3_rebate,
     calc_recommended_free_store_qty,
     calc_shop_bond_item_ev,
+    can_item_consume_arashiyama_slot,
     estimate_potion_stat_ev,
     get_arashiyama_restock_profile,
     get_hinata_rebate_cap,
@@ -54,7 +56,10 @@ from .shop_core import (
     resolve_shirakami_store_item_name,
 )
 from .blizzard import calc_blizzard_buy5_marginal_ev
-from .shop_advice import eval_store_gold_lottery_buy
+from .shop_advice import (
+    calc_arashiyama_slot_opp_cost,
+    eval_store_gold_lottery_buy,
+)
 
 
 def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict:
@@ -592,6 +597,9 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
                             buff_ev = round(saved_ps * 1.45, 1)
                         elif subcat == "teammate_emoji":
                             buff_ev = round(cov_onsen * 18.0, 1)
+                        # R21 周日同趟清仓：order_items_for_arashiyama_restock 会先买可补货属性大件清满补货槽再点 Buff，
+                        # 预算层面 Buff 与属性件连补的权衡也已在 plan_shop_investments 的 calc_arashiyama_bundle_restock_bonus 中建模，
+                        # 此处严禁再前置硬扣岚山占槽损，避免双扣并误杀 R21 温泉 Buff。
                         tag_b = f"覆温泉{cov_onsen}训"
                         net_over_keep_b = round(buff_ev - price * gold_keep_unit_ev, 1)
                         value_items.append({
@@ -937,7 +945,7 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
 
         bond_idx = [i for i, x in enumerate(cands) if x["cat"] == "bond"]
         fac_idx = [i for i, x in enumerate(cands) if x["cat"] == "facility"]
-        spec_idx = [i for i, x in enumerate(cands) if x["cat"] in ("special", "gold_arb")]
+        spec_idx = [i for i, x in enumerate(cands) if x["cat"] in ("special", "gold_arb", "buff")]
         stat_idx = [i for i, x in enumerate(cands) if x["cat"] == "stat"]
 
         # 1) bond 子表（含 w_gain，按 cost 保留最大 ev；同 ev 保留更大 w_gain；支持同款多件递推）
@@ -1423,6 +1431,20 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
 
         arashi_prof_pot = get_arashiyama_restock_profile(state)
         arashi_slot_active_pot = bool(arashi_prof_pot.get("active") and int(arashi_prof_pot.get("rem_total", 0)) > 0)
+        is_bliz_w1_defer_slot = bool(
+            is_bliz_shop
+            and (exp_r_shop in (6, 7))
+            and has_pending_blizzard_shop_ppa_growth(state)
+            and arashi_slot_active_pot
+        )
+        w1_dppa_pot = calc_blizzard_cycle_expected_dppa(state) if is_bliz_w1_defer_slot else None
+        _w1_slot_opp_cache: dict[tuple, float] = {}
+        shelf_by_id_pot = {
+            int(sit.get("id", 0) or 0): sit
+            for sit in store_items
+            if isinstance(sit, dict) and int(sit.get("id", 0) or 0) > 0
+        }
+        w1_budget_adj = float(int(avail_gold) - int(state.get("gold", 0) or 0))
 
         avail_pots = []
         for st_it in stamina_items:
@@ -1460,10 +1482,10 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
         end_gold_base = max(0, int(avail_gold)) + max(0, int(extra_gold_after or 0))
         base_keep_ev = keep_gold_ev(end_gold_base, note_egg_bought=note_egg_bought, end_ps=base_p_fin)
 
-        # 精确小背包 DFS：最大化全局目标 (ΔV_ps + stat_ev + KeepGold(rem_gold_end) - KeepGold(init_gold_end))
+        # 精确小背包 DFS：最大化全局目标 (ΔV_ps + stat_ev + KeepGold(rem_gold_end) - KeepGold(init_gold_end) - W1延后槽位机会成本)
         # 商店药水通常 1~5 种、总库存极小，自然兼顾稳定药与 50% 赌狗药两点分布卷积，彻底消除顺序贪心次优
         best_key = (0.0, 0, 0, 0, 0)  # (net_obj, -gamble_cnt, -cost_g, -restock_cnt, -total_cnt)
-        best_state = (base_dist, base_v, 0.0, 0, [])  # (dist, v_val, stat_ev, cost_g, picks[(st_it, take_n)])
+        best_state = (base_dist, base_v, 0.0, 0, [])  # (dist, v_val, stat_ev_after_slot, cost_g, picks[(st_it, take_n)])
 
         def _convolve_one(dist: dict[int, float], is_gamb: bool, step_max_p: int, step_exp_p: int) -> dict[int, float]:
             if (not is_gamb) and len(dist) == 1:
@@ -1496,7 +1518,17 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
                 int(st_it.get("max_ps", st_it["ps"])),
                 int(st_it["ps"]),
                 float(st_it.get("stat_ev", 0.0) or 0.0),
-                1 if (arashi_slot_active_pot and bool(st_it.get("is_restockable", False))) else 0,
+                1
+                if (
+                    arashi_slot_active_pot
+                    and bool(st_it.get("is_restockable", False))
+                    and can_item_consume_arashiyama_slot(
+                        shelf_by_id_pot.get(int(st_it["id"]), {"id": st_it["id"], "price": st_it["price"], "num": rem_cnt}),
+                        state,
+                        profile=arashi_prof_pot,
+                    )
+                )
+                else 0,
             )
             for st_it, rem_cnt in avail_pots
         ]
@@ -1554,7 +1586,28 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
                                     keep_gold_ev(rem_end_with_h, note_egg_bought=note_egg_bought, end_ps=p_k) - k_no_h
                                 )
                     gold_opp = base_keep_ev - cur_keep_no_h
-                    eff_stat_acc = stat_acc + hinata_pot_ev
+                    w1_slot_opp = 0.0
+                    if is_bliz_w1_defer_slot and restock_cnt > 0:
+                        occ_key = tuple(
+                            (int(st_p["id"]), int(tk_p), int(st_p["price"]))
+                            for st_p, tk_p in picks
+                        )
+                        w1_slot_opp = _w1_slot_opp_cache.get(occ_key)
+                        if w1_slot_opp is None:
+                            occ_items_w1 = [
+                                {"id": int(st_p["id"]), "qty": int(tk_p), "price": int(st_p["price"])}
+                                for st_p, tk_p in picks
+                            ]
+                            w1_slot_opp = calc_arashiyama_slot_opp_cost(
+                                state,
+                                store_items,
+                                occ_items_w1,
+                                strategy=strategy,
+                                expected_dppa=w1_dppa_pot,
+                                extra_budget_adj=w1_budget_adj,
+                            )
+                            _w1_slot_opp_cache[occ_key] = w1_slot_opp
+                    eff_stat_acc = stat_acc + hinata_pot_ev - w1_slot_opp
                     net_obj = round((v_now - base_v) + eff_stat_acc - gold_opp, 2)
                     cand_key = (net_obj, -gamble_cnt, -cost_acc, -restock_cnt, -tot_cnt)
                     if net_obj > 0.5 and cand_key > best_key:

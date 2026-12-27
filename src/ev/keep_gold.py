@@ -63,7 +63,8 @@ def extract_ch6_store_keep_gold_meta(state: dict, strategy: Optional[dict]) -> t
     _, lineup_st, _, has_hk_st, _, _ = build_lineup_talent_readers(state)
     store_mult = float(calc_store_lineup_mult(state, strategy, item_tier="mid"))
     if 1019 in lineup_st:
-        store_disc = 1.28 if has_hk_st(1019, 2) else (1.24 if has_hk_st(1019, 1) else 1.20)
+        # 2026-12-27 物理校准：名雪固定折价 -20/-25/-30 金覆盖 60/100/130 金商品的实机加权篮子折价乘数
+        store_disc = 1.55 if has_hk_st(1019, 2) else (1.42 if has_hk_st(1019, 1) else 1.30)
     else:
         store_disc = 1.0
     has_arashi = (1041 in lineup_st)
@@ -91,6 +92,7 @@ def calc_ch6_snow_lantern_keep_gold_ev(
     store_lineup_mult: float = 1.0,
     store_disc_mult: float = 1.0,
     has_arashiyama: bool = False,
+    store_extra_effect_pct: int = 0,
 ) -> Optional[float]:
     """
     雪原大师 ch6 雪灯祭跨周留金四段凹折线（全部经 _eval_keep_gold_pw4 与两位小数斜率构造，确保全局单调且整数网格严格凹）：
@@ -117,15 +119,19 @@ def calc_ch6_snow_lantern_keep_gold_ev(
         ppa_adj = min(0.04, max(0.0, round(base_w7_ppa * 0.0012, 2)))
         c0 = 80.0
         if arch_key == "store":
-            c1_gross = 960.0 if has_arashiyama else 680.0
-            c2_gross = 1400.0 if has_arashiyama else 1040.0
+            has_nayuki_w6 = float(store_disc_mult or 1.0) > 1.05
+            c1_gross = 1180.0 if has_arashiyama else 760.0
+            c2_gross = 1600.0 if has_arashiyama else 1120.0
             c1 = max(c0, c1_gross - passive_w7)
             c2 = max(c1, c2_gross - passive_w7)
             eff_mult_w7 = max(1.0, float(store_lineup_mult or 1.0)) * max(1.0, float(store_disc_mult or 1.0))
-            dyn_r1 = round(0.24 * (1.0 + base_w7_ppa / 100.0) * eff_mult_w7, 2)
-            r1 = min(0.84, max(round(0.40 + ppa_adj, 2), dyn_r1))
-            r0 = min(0.88, max(r1, round(r1 + 0.04, 2)))
-            r2 = min(r1, max(round(0.34 + ppa_adj, 2), round(r1 * 0.84, 2)))
+            ext_mult_w7 = 1.0 + max(0, int(store_extra_effect_pct or 0)) / 100.0
+            r1_cap_w6 = 1.06 if has_nayuki_w6 else 0.88
+            r0_cap_w6 = 1.10 if has_nayuki_w6 else 0.92
+            dyn_r1 = round(0.28 * (1.0 + base_w7_ppa / 100.0) * ext_mult_w7 * eff_mult_w7, 2)
+            r1 = min(r1_cap_w6, max(round(0.40 + ppa_adj, 2), dyn_r1))
+            r0 = min(r0_cap_w6, max(r1, round(r1 + 0.04, 2)))
+            r2 = min(r1, max(round(0.34 + ppa_adj, 2), round(r1 * 0.86, 2)))
             r3 = min(r2, max(round(0.20 + ppa_adj, 2), round(r1 * 0.48, 2)))
         elif arch_key == "gacha":
             c1 = max(c0, 460.0 - passive_w7)
@@ -203,12 +209,17 @@ def calc_ch6_snow_lantern_keep_gold_ev(
     r1_w5_tr = min(0.72, max(0.58, round(w6_purple_eff, 2)))
     r2_w5_tr = min(0.62, max(0.50, round(r1_w5_tr - 0.10, 2)))
     r3_w5_tr = 0.28
+    has_nayuki_st = float(store_disc_mult or 1.0) > 1.05
     eff_mult_st = max(1.0, float(store_lineup_mult or 1.0)) * max(1.0, float(store_disc_mult or 1.0))
+    ext_mult_st = 1.0 + max(0, int(store_extra_effect_pct or 0)) / 100.0
     # 商店流在雪灯祭可达时必升餐车（W5/W6 餐车至少 45% + 雪灯祭 30% = 75% PPA），
     # 严禁在 W1~W4 用当前尚未升级的餐车 15% PPA 估算远期动态乘区，避免满配阵容乘区失效与跨周断崖倒挂；
-    # 同时静态锚点 r1_stat 从同一 W5 基准按 0.02/阶严格递增，代数保证全网格 W1/W2 <= W3 <= W4 <= W5 且 W5 >= W6。
+    # 同时静态锚点 r1_stat 与 W1~W4 顺阶折现均锚定同一 W5 基准，代数保证全网格 W1/W2 <= W3 <= W4 <= W5 且 W5 >= W6。
     exp_w6_ppa_st = max(exp_w6_ppa, 75)
     r1_stat_w5_st = min(0.78, max(0.68, round(r1_w5_tr + 0.06, 2)))
+    r1_cap_w5_st = 1.10 if has_nayuki_st else 0.90
+    dyn_r1_w5_st = round(0.28 * (1.0 + exp_w6_ppa_st / 100.0) * ext_mult_st * eff_mult_st, 2)
+    r1_w5_st = min(r1_cap_w5_st, max(r1_stat_w5_st, dyn_r1_w5_st))
 
     # 1A. W5 雪灯祭可达 -> 留金进 W6 黄金窗
     if week_no == 5:
@@ -217,16 +228,18 @@ def calc_ch6_snow_lantern_keep_gold_ev(
             # c1/c2/r0/r1/r2/r3 全空间严格 >= W6，彻底消除 W5 < W6 倒挂导致买空货架后在高金段弃重打工去打街机，
             # 同时最高斜率严格低于满配/无名雪当周正常属性书，绝不误拦正常货架。
             c0 = max(need_120, 80.0) if has_note_floor else 80.0
-            c1_base = 760.0 if has_arashiyama else 480.0
-            c2_base = 1200.0 if has_arashiyama else 840.0
+            c1_base = 1080.0 if has_arashiyama else 620.0
+            c2_base = 1520.0 if has_arashiyama else 980.0
             c1 = max(c0 + 120.0, c1_base - sat_deduct_st)
             c2 = max(c1 + (260.0 if has_arashiyama else 220.0), c2_base - sat_deduct_st)
-            r1_stat = r1_stat_w5_st
-            dyn_r1 = round(0.26 * (1.0 + exp_w6_ppa_st / 100.0) * eff_mult_st, 2)
-            r1 = min(0.85, max(r1_stat, dyn_r1))
-            r2 = min(r1, max(0.56, round(r1 - 0.10, 2), round(r1 * 0.85, 2)))
+            r1 = r1_w5_st
+            r2 = min(r1, max(0.56, round(r1 - 0.10, 2), round(r1 * 0.86, 2)))
             r3 = min(r2, max(0.30, round(r1 * 0.48, 2)))
-            r0 = max(1.08, round(r1 + 0.40, 2)) if has_note_floor else min(0.88, max(r1, round(r1 + 0.04, 2)))
+            r0 = (
+                max(1.10, round(r1 + 0.40, 2))
+                if has_note_floor
+                else min(round(r1_cap_w5_st + 0.04, 2), max(r1, round(r1 + 0.04, 2)))
+            )
             return eval_keep_gold_pw4(g, c0, c1, c2, r0, r1, r2, r3, pot_reserve=pr_eff)
         if arch_key == "gacha":
             # 雪原大师 ch6 W5 扭蛋流：W6 营舍 Lv9~10 (gPPA 55%->70%) + 野上 R40+R41+R42 三天连抽真实消化 600~900+ 金
@@ -277,13 +290,13 @@ def calc_ch6_snow_lantern_keep_gold_ev(
         c0_pad = need_120 if has_note_floor else 0.0
         if arch_key == "store":
             c0 = c0_pad
-            c1_base = (640.0 if is_w3 else 600.0) if has_arashiyama else (420.0 if is_w3 else 400.0)
-            c2_base = (1020.0 if is_w3 else 960.0) if has_arashiyama else (720.0 if is_w3 else 680.0)
+            c1_base = (720.0 if is_w3 else 600.0) if has_arashiyama else (440.0 if is_w3 else 400.0)
+            c2_base = (1120.0 if is_w3 else 960.0) if has_arashiyama else (760.0 if is_w3 else 680.0)
             c1 = max(c0 + 120.0, c1_base - sat_deduct_st)
             c2 = max(c1 + 220.0, c2_base + c0_pad - sat_deduct_st)
             r1_stat = round(r1_stat_w5_st - (0.04 if is_w3 else 0.06), 2)
-            dyn_r1 = round((0.245 if is_w3 else 0.24) * (1.0 + exp_w6_ppa_st / 100.0) * eff_mult_st, 2)
-            r1 = min(0.80 if is_w3 else 0.78, max(r1_stat, dyn_r1))
+            r1_cap_w13 = (0.86 if is_w3 else 0.78) if has_nayuki_st else (0.82 if is_w3 else 0.76)
+            r1 = min(r1_cap_w13, r1_w5_st, max(r1_stat, round(r1_w5_st * (0.80 if is_w3 else 0.72), 2)))
             r2 = min(r1, max(0.54 if is_w3 else 0.52, round(r1 - 0.10, 2), round(r1 * 0.85, 2)))
             r3 = min(r2, max(0.28, round(r1 * 0.44, 2)))
             r0 = max(1.20, round(r1 + 0.54, 2)) if has_note_floor else r1
@@ -323,14 +336,14 @@ def calc_ch6_snow_lantern_keep_gold_ev(
 
     if arch_key == "store":
         c0 = need_120 if has_note_floor else 0.0
-        c1_base = 700.0 if has_arashiyama else 450.0
-        c2_base = 1100.0 if has_arashiyama else 780.0
+        c1_base = 860.0 if has_arashiyama else 520.0
+        c2_base = 1280.0 if has_arashiyama else 860.0
         c1 = max(c0 + 120.0, c1_base - sat_deduct_st)
         c2 = max(c1 + (240.0 if has_arashiyama else 220.0), c2_base - sat_deduct_st)
         r1_stat = round(r1_stat_w5_st - 0.02, 2)
-        dyn_r1 = round(0.25 * (1.0 + exp_w6_ppa_st / 100.0) * eff_mult_st, 2)
-        r1 = min(0.82, max(r1_stat, dyn_r1))
-        r2 = min(r1, max(0.55, round(r1 - 0.10, 2), round(r1 * 0.85, 2)))
+        r1_cap_w4 = 0.96 if has_nayuki_st else 0.86
+        r1 = min(r1_cap_w4, r1_w5_st, max(r1_stat, round(r1_w5_st * 0.88, 2)))
+        r2 = min(r1, max(0.55, round(r1 - 0.10, 2), round(r1 * 0.86, 2)))
         r3 = min(r2, max(0.28, round(r1 * 0.46, 2)))
         r0 = max(1.20, round(r1 + 0.54, 2)) if has_note_floor else r1
         return eval_keep_gold_pw4(g, c0, c1, c2, r0, r1, r2, r3, pot_reserve=pr_eff)
@@ -382,6 +395,7 @@ def build_keep_gold_precomp(state: dict, strategy: Optional[dict] = None) -> dic
         ch6_witch_active = bool(state.get("witch_burst")) or (9903300 in act_st_p)
         ch6_fest_reachable = is_ch6_snow_lantern_reachable(state, exp_r_now)
         ch6_sppa_b2 = get_blizzard_store_eff_ppa(state, 2)
+        ch6_store_extra_pct = max(0, int(state.get("store_extra_effect_pct", 0) or 0))
         if arch_info[0] == "store" and (week_no in (1, 2, 3, 4, 5) or (week_no == 6 and ch6_witch_active)):
             ch6_store_mult, ch6_store_disc, ch6_has_arashi = extract_ch6_store_keep_gold_meta(state, strategy)
         else:
@@ -392,6 +406,7 @@ def build_keep_gold_precomp(state: dict, strategy: Optional[dict] = None) -> dic
         ch6_witch_active = False
         ch6_fest_reachable = False
         ch6_sppa_b2 = 0
+        ch6_store_extra_pct = 0
         ch6_store_mult = 1.0
         ch6_store_disc = 1.0
         ch6_has_arashi = False
@@ -408,6 +423,7 @@ def build_keep_gold_precomp(state: dict, strategy: Optional[dict] = None) -> dic
         "ch6_witch_active": ch6_witch_active,
         "ch6_fest_reachable": ch6_fest_reachable,
         "ch6_sppa_b2": ch6_sppa_b2,
+        "ch6_store_extra_pct": ch6_store_extra_pct,
         "ch6_store_mult": ch6_store_mult,
         "ch6_store_disc": ch6_store_disc,
         "ch6_has_arashi": ch6_has_arashi,
@@ -529,12 +545,15 @@ def calc_keep_gold_ev(
                         w6_st_mult = float(_precomp.get("ch6_store_mult", 1.0))
                         w6_st_disc = float(_precomp.get("ch6_store_disc", 1.0))
                         w6_has_ar = bool(_precomp.get("ch6_has_arashi", False))
+                        w6_ext_pct = int(_precomp.get("ch6_store_extra_pct", 0) or 0)
                     else:
                         w6_st_mult, w6_st_disc, w6_has_ar = extract_ch6_store_keep_gold_meta(state, strategy)
+                        w6_ext_pct = max(0, int(state.get("store_extra_effect_pct", 0) or 0))
                 else:
                     w6_st_mult = 1.0
                     w6_st_disc = 1.0
                     w6_has_ar = False
+                    w6_ext_pct = 0
                 ch6_w6_nt = calc_ch6_snow_lantern_keep_gold_ev(
                     g,
                     week_no=6,
@@ -551,6 +570,7 @@ def calc_keep_gold_ev(
                     store_lineup_mult=w6_st_mult,
                     store_disc_mult=w6_st_disc,
                     has_arashiyama=w6_has_ar,
+                    store_extra_effect_pct=w6_ext_pct,
                 )
                 if ch6_w6_nt is not None:
                     return ch6_w6_nt
@@ -598,8 +618,10 @@ def calc_keep_gold_ev(
                     st_mult_ch6 = float(_precomp.get("ch6_store_mult", 1.0))
                     st_disc_ch6 = float(_precomp.get("ch6_store_disc", 1.0))
                     has_ar_ch6 = bool(_precomp.get("ch6_has_arashi", False))
+                    ext_pct_ch6 = int(_precomp.get("ch6_store_extra_pct", 0) or 0)
                 else:
                     st_mult_ch6, st_disc_ch6, has_ar_ch6 = extract_ch6_store_keep_gold_meta(state, strategy)
+                    ext_pct_ch6 = max(0, int(state.get("store_extra_effect_pct", 0) or 0))
                 ch6_st_ev = calc_ch6_snow_lantern_keep_gold_ev(
                     g,
                     week_no=week_no,
@@ -616,6 +638,7 @@ def calc_keep_gold_ev(
                     store_lineup_mult=st_mult_ch6,
                     store_disc_mult=st_disc_ch6,
                     has_arashiyama=has_ar_ch6,
+                    store_extra_effect_pct=ext_pct_ch6,
                 )
                 if ch6_st_ev is not None:
                     return ch6_st_ev

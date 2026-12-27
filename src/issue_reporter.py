@@ -754,6 +754,91 @@ def build_state_snapshot(state: Optional[dict], extra: Optional[dict] = None) ->
     if not isinstance(state, dict):
         return {}
 
+    def _compact_int_dict(raw) -> dict[str, int]:
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, int] = {}
+        for k, v in raw.items():
+            if isinstance(v, bool) or not isinstance(v, int):
+                continue
+            out[str(k)] = v
+        return out
+
+    def _compact_train_cmds(raw) -> list[dict]:
+        if not isinstance(raw, (list, tuple)):
+            return []
+        out: list[dict] = []
+        for cmd in raw:
+            if not isinstance(cmd, dict):
+                continue
+            item: dict = {}
+            gains_compact = _compact_int_dict(cmd.get("gains"))
+            if gains_compact:
+                item["gains"] = gains_compact
+            sg_val = cmd.get("stat_gain") if "stat_gain" in cmd else cmd.get("total_stat_gain")
+            if isinstance(sg_val, dict):
+                sg_dict = _compact_int_dict(sg_val)
+                if sg_dict:
+                    item["stat_gain"] = sg_dict
+                    item.setdefault("gains", sg_dict)
+            elif sg_val is not None and not isinstance(sg_val, bool):
+                try:
+                    item["stat_gain"] = int(sg_val)
+                except (TypeError, ValueError):
+                    pass
+            elif gains_compact:
+                item["stat_gain"] = sum(gains_compact.values())
+            for dst, src_keys in (
+                ("idx", ("idx",)),
+                ("ps", ("ps",)),
+                ("fail_rate", ("fail_rate",)),
+                ("sup_cnt", ("sup_cnt", "sup_count")),
+                ("crit_cnt", ("crit_cnt", "rainbow_count")),
+            ):
+                for sk in src_keys:
+                    val = cmd.get(sk)
+                    if val is not None and not isinstance(val, bool):
+                        try:
+                            item[dst] = int(val)
+                        except (TypeError, ValueError):
+                            pass
+                        break
+            for sk in ("is_mgr", "is_manager"):
+                if sk in cmd and cmd.get(sk) is not None:
+                    item["is_mgr"] = bool(cmd.get(sk))
+                    break
+            for tbl_key in ("currency_tbl", "npc_currency_tbl"):
+                if isinstance(cmd.get(tbl_key), dict):
+                    item[tbl_key] = _compact_int_dict(cmd.get(tbl_key))
+            if item:
+                out.append(item)
+        return out
+
+    def _compact_gasha_ocr_items(raw) -> list[dict]:
+        if not isinstance(raw, (list, tuple)):
+            return []
+        out: list[dict] = []
+        for it in raw:
+            if not isinstance(it, dict):
+                continue
+            item: dict = {}
+            for k in ("slot", "cfg_id"):
+                val = it.get(k)
+                if val is not None and not isinstance(val, bool):
+                    try:
+                        item[k] = int(val)
+                    except (TypeError, ValueError):
+                        pass
+            if "enhanced" in it and it.get("enhanced") is not None:
+                item["enhanced"] = bool(it.get("enhanced"))
+            if item:
+                out.append(item)
+        return out
+
+    extra_dict = dict(extra) if isinstance(extra, dict) else {}
+    raw_train_cmds = extra_dict.pop("last_train_cmds", state.get("last_train_cmds"))
+    raw_gasha_ocr = extra_dict.pop("gasha_ocr_items", state.get("gasha_ocr_items"))
+
     chapter_cfg_id = int(state.get("chapter_cfg_id") or 5)
     b_data = state.get("blizzard_data")
     b_opts = b_data.get("option_list") if isinstance(b_data, dict) else None
@@ -774,6 +859,9 @@ def build_state_snapshot(state: Optional[dict], extra: Optional[dict] = None) ->
         "ps": int(state.get("ps") or 0),
         "ps_max": int(state.get("ps_max") or 130),
         "gold": int(state.get("gold") or 0),
+        "props": _compact_int_dict(state.get("props")),
+        "prop_max": _compact_int_dict(state.get("prop_max")),
+        "last_train_cmds": _compact_train_cmds(raw_train_cmds),
         "main_char_id": state.get("main_char_id"),
         "pre_edu_char_id": state.get("pre_edu_char_id"),
         "teammate_char_ids": list(state.get("teammate_char_ids") or []),
@@ -819,6 +907,9 @@ def build_state_snapshot(state: Optional[dict], extra: Optional[dict] = None) ->
         "lamp_fired_events": lamp_fired,
         "blizzard_option_count": blizzard_opt_cnt,
     }
+    gasha_ocr_compact = _compact_gasha_ocr_items(raw_gasha_ocr)
+    if gasha_ocr_compact:
+        snap["gasha_ocr_items"] = gasha_ocr_compact
     if chapter_cfg_id in (6, 7) or state.get("temperature") is not None:
         snap["temperature"] = state.get("temperature")
         snap["temperature_tier"] = str(state.get("temperature_tier") or "")
@@ -839,8 +930,8 @@ def build_state_snapshot(state: Optional[dict], extra: Optional[dict] = None) ->
         }
     except Exception:
         pass
-    if isinstance(extra, dict):
-        snap.update(extra)
+    if extra_dict:
+        snap.update(extra_dict)
     return _sanitize_recursive(snap)
 
 

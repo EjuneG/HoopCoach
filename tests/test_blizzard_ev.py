@@ -571,6 +571,7 @@ class TestBlizzardWeekendShopGashaMinigame(unittest.TestCase):
             round=7,
             gold=200,
             ps=80,
+            main_char_id=1011,  # 羽田：推荐 [105 运控, 101 投射]
             store_ppa={1: 20, 2: 20, 3: 20},
             store_items=[
                 {"id": 31083, "num": 1, "price": 50},
@@ -579,12 +580,48 @@ class TestBlizzardWeekendShopGashaMinigame(unittest.TestCase):
                 {"id": 31017, "num": 1, "price": 30},
             ],
         )
-        # 31083 与未知 31999 安全兜底不抛错
+        # 31083 摇摆专属饮料已实锤（双推随机+5~15，期望各+10/共+20，吃商店 PPA[2]），未知 31999 仍安全兜底 0
         r_83 = ev.calc_shop_stat_item_ev(31083, st, strategy=strat)
-        self.assertEqual(r_83["ev"], 0.0)
-        self.assertEqual(r_83["tag"], "数值待核验")
+        self.assertGreater(r_83["ev"], 20.0)
+        self.assertEqual(r_83["raw_gain"], 24)  # floor(10 * 1.20) * 2
+        self.assertEqual(r_83["real_gain"], 24)
+        self.assertIn("双推+24", r_83["tag"])
         r_unk = ev.calc_shop_stat_item_ev(31999, st, strategy=strat)
         self.assertEqual(r_unk["ev"], 0.0)
+
+        # 实机回归（2026-12-27 第7周 R29 612金，31083 半价 30金×2 + 苦味饮料 30金×1）：必推摇摆专属饮料×2
+        st_real = _make_blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=44,
+            round=29,
+            round_type=1,
+            gold=612,
+            ps=130,
+            max_ps=130,
+            main_char_id=1011,
+            teammate_char_ids=[1038, 1041, 1045, 1047],
+            props={101: 1979, 102: 1644, 103: 1585, 104: 1675, 105: 1760, 106: 1698},
+            prop_max={101: 3081, 102: 2310, 103: 2235, 104: 2810, 105: 2665, 106: 2161},
+            store_ppa={0: 28, 1: 28, 2: 48, 3: 48, 4: 48, 5: 48},
+            store_items=[
+                {"id": 31073, "num": 1, "price": 30},  # 苦味饮料
+                {"id": 31083, "num": 2, "price": 30},  # 摇摆专属饮料（半价）
+                {"id": 30049, "num": 0, "price": 0},
+            ],
+        )
+        strat_store = ev.load_strategy("store_flow")
+        badge_real = ev.extract_weekday_shop_badge(st_real, strategy=strat_store) or ""
+        self.assertIn("摇摆专属饮料×2", badge_real, f"612金半价30金摇摆专属饮料应上平日角标，实得: {badge_real}")
+        try:
+            import decision_bridge as db
+        except ImportError:
+            db = None
+        if db is not None:
+            plan_real = db.compute_shop_buy_plan(st_real, strat_store)
+            hit_83 = [x for x in plan_real if int(x.get("store_item_id", 0)) == 31083]
+            self.assertEqual(len(hit_83), 1, f"612金半价30金摇摆专属饮料应被推荐，实得: {plan_real}")
+            self.assertEqual(hit_83[0]["num"], 2)
+            self.assertEqual(hit_83[0]["name"], "摇摆专属饮料")
 
         # 平日商店提示、HUD 提示与角标无说教词
         scored = ev.score_training_turn(st, [_make_cmd(i) for i in range(1, 7)], strat)
@@ -4105,8 +4142,8 @@ class TestBlizzardStoreFlowThreeCalibrations(unittest.TestCase):
             {"id": 30035, "num": 1, "price": 0},
             {"id": 31222, "num": 1, "price": 0},
         ]
-        # W1 平日 R03 & W1 周末 R06/R07：全部静默延后
-        for exp_r, rt, wday in ((3, 1, 1), (6, 2, 1), (7, 2, 2)):
+        # W1 平日 R03 & W1 周末 R06/R07 & W2 周六 R13（跨周六➔周日不刷店）：全部静默延后
+        for exp_r, rt, wday in ((3, 1, 1), (6, 2, 1), (7, 2, 2), (13, 2, 1)):
             st_d = self._make_top_store_state(
                 exp_round=exp_r, round=exp_r, round_type=rt, weekend_day=wday, store_items=ppa_free_items
             )
@@ -4123,10 +4160,9 @@ class TestBlizzardStoreFlowThreeCalibrations(unittest.TestCase):
                 rec_ids_d = {b["id"] for b in (wk_d.get("recommended_shop_buys") or [])}
                 self.assertFalse(rec_ids_d & {31015, 30007, 30035, 31222})
 
-        # W1 R09 刷店前夜 / W2 周末 R13&R14 / 三建筑商店PPA全满(ch6: 营舍6+餐车12+球场9) / 买单末日：全部立即解除延后
+        # W1 R09 刷店前夜 / W2 周日 R14 / 平日三建筑商店PPA全满(ch6: 营舍6+餐车12+球场9) / 买单末日：全部立即解除延后
         for kw_open in (
             dict(exp_round=9, round=9, round_type=1),
-            dict(exp_round=13, round=10, round_type=2, weekend_day=1),
             dict(exp_round=14, round=10, round_type=2, weekend_day=2),
             dict(exp_round=3, round=3, round_type=1, building_levels_by_mat={21: 6, 22: 12, 23: 9}),
             dict(exp_round=3, round=3, round_type=1, active_states={377}, state_rounds={377: 1}),
@@ -4137,6 +4173,15 @@ class TestBlizzardStoreFlowThreeCalibrations(unittest.TestCase):
                     ev.is_blizzard_deferred_free_gift(it, st_o),
                     f"{kw_open} 应解除延后 {it['id']}",
                 )
+
+        # W2 周六即便三建筑满级，商店跨周六➔周日仍不刷新，不催周六单独跑一趟商店
+        st_sat_max = self._make_top_store_state(
+            exp_round=13, round=10, round_type=2, weekend_day=1,
+            building_levels_by_mat={21: 6, 22: 12, 23: 9},
+            store_items=ppa_free_items,
+        )
+        for it in ppa_free_items:
+            self.assertTrue(ev.is_blizzard_deferred_free_gift(it, st_sat_max))
 
         # 2) 顶配商店流付费吃 PPA 属性货：W1 平日（即使 net EV 远超 16）与 W1 周末 (R06/R07) 全部延后；R09 恢复催买
         paid_ppa_items = [
@@ -4302,6 +4347,98 @@ class TestArashiyamaRestockOrderAndQuotaOptimization(unittest.TestCase):
             {"id": 31204, "kind": "stat", "price": 130, "count": 1},
         ]
         self.assertEqual(ev.order_items_for_arashiyama_restock(sample_in, st_full, strategy=strat), sample_in)
+
+    def test_arashiyama_non_stat_buff_slot_opp_ev_and_multi_buff_budget_guard(self):
+        """2026-12-27 实盘 Store 36 回归：
+        1) 带岚山(1041)且 6 补货槽未满时，31104 器材指导教程+ / 同心护符 / 特训牛奶必须扣除挤占竞品属性件的边际槽位机会成本；
+           雪原商店流(Store 36: +78% PPA, 1042金, 盲盒三明治/专属饮料+/全能饮料+/秘籍满货架)下稳拦截 31104；
+        2) 先填满 6/6 补货槽后（used_total == 6）或货架无足够竞品属性件时，arashi_slot_opp 严格归 0.0 不误杀零占槽窗口；
+        3) 2★ 岚山（首购必补 + 25/50/75% 叠层）槽位机会成本严格高于 0★ 岚山；
+        4) plan_weekday_paid_shop_items 连续评估多个持续 Buff 时必须扣减已排 Buff 预算，严防重复花同一笔金币。"""
+        strat_st = ev.load_strategy("store_flow")
+        strat_tr = _base_strategy()
+        shelf_s36 = [
+            {"id": 31008, "num": 2, "price": 80, "orig_price": 110},
+            {"id": 31039, "num": 2, "price": 30, "orig_price": 60},
+            {"id": 31206, "num": 1, "price": 30, "orig_price": 60},
+            {"id": 31012, "num": 1, "price": 70, "orig_price": 100},
+            {"id": 31104, "num": 1, "price": 90, "orig_price": 120},
+            {"id": 31031, "num": 2, "price": 30, "orig_price": 60},
+        ]
+        st_s36 = _make_blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=36,
+            round=24,
+            round_type=1,
+            gold=1042,
+            ps=105,
+            main_char_id=1011,
+            teammate_char_ids=[1045, 1038, 1019, 1041],
+            store_ppa={0: 58, 1: 58, 2: 78, 3: 73, 4: 73, 5: 73},
+            props={101: 1638, 102: 1421, 103: 1497, 104: 1510, 105: 1465, 106: 1157},
+            prop_max={k: 2000 for k in range(101, 107)},
+            supactor_trammel={11010: 100, 32003: 100, 35002: 100, 16002: 65},
+            item_restock_tbl={},
+            store_items=shelf_s36,
+        )
+        scored_s36 = [{
+            "idx": 1,
+            "name": "1号·投射",
+            "score": 140.0,
+            "expected_bonus_pct": 143.0,
+            "cmd": {"idx": 1, "ps": -20, "fail_rate": 0, "gold_count": 0, "rainbow_count": 1, "total_stat_gain": 78},
+        }]
+        meta_31104 = ev.get_store_item_meta(31104, st_s36)
+
+        # 1) 0/6 槽时：商店流准确算出高占槽机会成本并拦截 31104，且校准后 est_ev 贴合实测 (~63 EV)
+        eb_open = ev.eval_equip_boost_shop_advice(
+            "equip_boost_ps", meta_31104, 90, st_s36, scored_s36, 36, 0, strategy=strat_st, item_id=31104
+        )
+        self.assertFalse(eb_open["recommend"])
+        self.assertGreater(eb_open["arashi_slot_opp"], 25.0)
+        self.assertLess(eb_open["est_ev"], 70.0)
+
+        # 2) 6/6 槽填满后：arashi_slot_opp 严格归 0.0，零占槽窗口正常放行
+        st_full = dict(st_s36, item_restock_tbl={31206: 2, 31012: 2, 31008: 2})
+        eb_full = ev.eval_equip_boost_shop_advice(
+            "equip_boost_ps", meta_31104, 90, st_full, scored_s36, 36, 0, strategy=strat_st, item_id=31104
+        )
+        self.assertEqual(eb_full["arashi_slot_opp"], 0.0)
+        self.assertTrue(eb_full["recommend"])
+
+        # 3) 货架无竞品属性件时 arashi_slot_opp == 0.0；2★ 岚山占槽机会成本严格高于 0★
+        st_empty = dict(st_s36, store_items=[{"id": 31104, "num": 1, "price": 90, "orig_price": 120}])
+        self.assertEqual(
+            ev.calc_arashiyama_non_stat_slot_opp_ev(31104, 90, st_empty, strategy=strat_st, meta=meta_31104),
+            0.0,
+        )
+        st_2s = dict(st_s36, char_talents={1041: {104101: 7, 10411: 1, 10412: 1}})
+        opp_0s = ev.calc_arashiyama_non_stat_slot_opp_ev(31104, 90, st_s36, strategy=strat_st, meta=meta_31104)
+        opp_2s = ev.calc_arashiyama_non_stat_slot_opp_ev(31104, 90, st_2s, strategy=strat_st, meta=meta_31104)
+        self.assertGreater(opp_2s, opp_0s)
+
+        # 4) 平日多 Buff 预算扣减防超支：150 金（无底仓）货架同时有 90 金 31104 和 100 金 31067，绝不同时推两件超预算
+        st_tight = _make_blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=36,
+            round=24,
+            round_type=1,
+            gold=150,
+            ps=120,
+            main_char_id=1011,
+            teammate_char_ids=[1045, 1038, 1019, 1008],  # 无岚山
+            note_egg_seen=True,
+            supactor_trammel={11010: 100, 32003: 100, 35002: 100},
+            store_items=[
+                {"id": 31104, "num": 1, "price": 90, "orig_price": 120},
+                {"id": 31067, "num": 1, "price": 100, "orig_price": 100},
+            ],
+        )
+        plan_tight = ev.plan_weekday_paid_shop_items(
+            st_tight, st_tight["store_items"], scored_cmds=scored_s36, strategy=strat_tr
+        )
+        buff_spent_tot = sum(int(x["price"]) * int(x.get("count", 1)) for x in plan_tight if x.get("kind") == "buff")
+        self.assertLessEqual(buff_spent_tot, 150)
 
     def test_diner_dynamic_store_ppa_lv10_cross_links_and_exact_enhance_decode(self):
         """2026-12-26 实机 16:23 雪原商店流回归：
@@ -6706,6 +6843,914 @@ class TestBlizzardStoreW6R48AndWorkTips(unittest.TestCase):
         buys_paid = {b["id"]: b for b in (adv_paid.get("recommended_shop_buys") or [])}
         self.assertIn(30063, buys_paid, f"无名雪 30 金 +70 体应正常走买药比价入选: {adv_paid.get('recommended_shop_buys')}")
         self.assertEqual(buys_paid[30063]["cat"], "stamina")
+
+    def test_saturday_defers_shirakami_free_and_special_items_until_sunday(self):
+        """
+        周六(非末周)跨周六➔周日不刷店：
+        1) 雪原 W5 周六现金充裕时，0 金白神属性/送钱道具 (30021/30035)、老板的赠礼+ (31057) 与白神 2★ 30 金特供 (30057)
+           均不催周六单独跑一趟商店，hud_free_tip 为空，HUD 状态角标温和提示留周日一起领；
+        2) 周六刷出 #82 笔记继承 (120 金) 且现金不足 (50 金) 时，仅按最小缺口动态解封 Tier 1 送钱礼 (31057)，不乱拆属性货或 2★ 特供；
+        3) 龙宫寺买单末日 (377 剩 1 回合) 周六立即放行；
+        4) 周日 (weekend_day=2) 一趟清完全部 0 金道具与 2★ 白神特供；
+        5) 老剧本 ch5 周六同样收紧：现金够时不催 0 金属性/钱与 2★ 特供，缺钱买 #82 时仅解封 1152 老板的赠礼+。
+        """
+        import json
+        import hud_badges as hb
+        import coach_catalogs as cc
+
+        with open(os.path.join(PROJECT_ROOT, "strategies", "store_flow.json"), encoding="utf-8") as f:
+            store_strat = json.load(f)
+
+        shelf_blz = [
+            {"id": 30021, "num": 1, "price": 0},   # 白神的馈赠 (+84金)
+            {"id": 30035, "num": 1, "price": 0},   # 白神的笔记 (随机属性)
+            {"id": 31057, "num": 1, "price": 0},   # 老板的赠礼+ (+80金)
+            {"id": 30057, "num": 1, "price": 30},  # 白神 2★ 超强力商品 (30金)
+            {"id": 31023, "num": 2, "price": 30},  # 弹跳秘籍
+        ]
+        # 1) 雪原 W5 周六 (R34) 现金充裕 (500 金)：零周六购物催促
+        st_sat_rich = self._make_top_store_ch6_state(
+            exp_round=34, round=24, round_type=2, weekend_day=1,
+            ps=120, gold=500,
+            main_char_id=1011,
+            teammate_char_ids=[1045, 1029, 1038, 1007],
+            store_items=shelf_blz,
+            gashapon_list=[{"idx": 1, "cfg_id": 30005, "price": 60, "bought": 0, "mates": 0}],
+        )
+        wk_sat_rich = ev.evaluate_weekend_and_shop(st_sat_rich, store_strat)
+        self.assertEqual(wk_sat_rich.get("recommended_shop_buys"), [])
+        self.assertEqual(wk_sat_rich.get("hud_free_tip"), "")
+        self.assertFalse(any("先领商店 0 金" in s for s in (wk_sat_rich.get("plan_steps") or [])))
+        self.assertTrue(hb._is_blizzard_deferred_free_gift_for_hud(shelf_blz[0], st_sat_rich, cc.BLIZZARD_STORE_ITEM_CATALOG))
+        st_sum_sat = hb.build_blizzard_shop_status_summary(st_sat_rich, cc.BLIZZARD_STORE_ITEM_CATALOG)
+        self.assertEqual(st_sum_sat.get("deferred_gift_badge"), "商店｜赠礼留周日一起领")
+
+        # 2) 雪原 W5 周六现金不足 (50 金) 且扭蛋池有 #82 笔记继承 (30052, 120 金)：仅按最小缺口解封 31057 (+80 金)
+        st_sat_short = dict(
+            st_sat_rich,
+            gold=50,
+            gashapon_list=[{"idx": 1, "cfg_id": 30052, "price": 120, "bought": 0, "mates": 0}],
+        )
+        wk_sat_short = ev.evaluate_weekend_and_shop(st_sat_short, store_strat)
+        short_ids = [b["id"] for b in (wk_sat_short.get("recommended_shop_buys") or [])]
+        self.assertEqual(short_ids, [31057], f"缺 70 金应仅解封 Tier1 31057，实际: {wk_sat_short.get('recommended_shop_buys')}")
+        self.assertIn("0金凑钱", wk_sat_short.get("hud_free_tip") or "")
+        self.assertTrue(any("周六凑钱" in s for s in (wk_sat_short.get("plan_steps") or [])))
+
+        # 3) 龙宫寺免费买单末日 (377 剩 1 回合)：周六立即放行 0 金福利
+        st_sat_377 = dict(st_sat_rich, active_states={377}, state_rounds={377: 1})
+        wk_sat_377 = ev.evaluate_weekend_and_shop(st_sat_377, store_strat)
+        ids_377 = {b["id"] for b in (wk_sat_377.get("recommended_shop_buys") or [])}
+        self.assertTrue({30021, 30035, 31057}.issubset(ids_377))
+
+        # 4) 雪原 W5 周日 (R35, weekend_day=2)：全部 0 金道具与 2★ 白神特供一趟清完
+        st_sun = dict(st_sat_rich, exp_round=35, round=24, weekend_day=2)
+        wk_sun = ev.evaluate_weekend_and_shop(st_sun, store_strat)
+        sun_ids = {b["id"] for b in (wk_sun.get("recommended_shop_buys") or [])}
+        self.assertTrue({30021, 30035, 31057, 30057}.issubset(sun_ids), f"周日应一趟清完，实际: {wk_sun.get('recommended_shop_buys')}")
+        self.assertIn("刷店前领0金", wk_sun.get("hud_free_tip") or "")
+
+        # 5) 老剧本 ch5 周六同步收紧：现金够时留周日，缺钱买 #82 时仅解封 1152
+        st_ch5_sat = {
+            "chapter_cfg_id": 5,
+            "exp_round": 20,
+            "round": 20,
+            "round_type": 2,
+            "weekend_day": 1,
+            "ps": 120,
+            "ps_max": 130,
+            "gold": 500,
+            "main_char_id": 1045,
+            "teammate_char_ids": [1045, 1029, 1038, 1007],
+            "props": {101: 700, 102: 700, 103: 700, 104: 700, 105: 700, 106: 700},
+            "prop_max": {101: 2000, 102: 2000, 103: 2000, 104: 2000, 105: 2000, 106: 2000},
+            "store_items": [
+                {"id": 30007, "num": 1, "price": 0},   # 白神的训练手册
+                {"id": 30021, "num": 1, "price": 0},   # 白神的馈赠
+                {"id": 1152, "num": 1, "price": 0},    # 老板的赠礼+ (+80金)
+                {"id": 30057, "num": 1, "price": 30},  # 白神 2★ 30金特供
+            ],
+            "gashapon_list": [{"idx": 1, "cfg_id": 22, "price": 80, "bought": 0, "mates": 0}],
+            "minigame_list": [],
+            "active_states": set(),
+            "state_rounds": {},
+        }
+        wk_ch5_rich = ev.evaluate_weekend_and_shop(st_ch5_sat, store_strat)
+        self.assertEqual(wk_ch5_rich.get("recommended_shop_buys"), [])
+        self.assertEqual(wk_ch5_rich.get("hud_free_tip"), "")
+
+        st_ch5_short = dict(
+            st_ch5_sat,
+            gold=50,
+            gashapon_list=[{"idx": 1, "cfg_id": 82, "price": 120, "bought": 0, "mates": 0}],
+        )
+        wk_ch5_short = ev.evaluate_weekend_and_shop(st_ch5_short, store_strat)
+        ch5_short_ids = [b["id"] for b in (wk_ch5_short.get("recommended_shop_buys") or [])]
+        self.assertEqual(ch5_short_ids, [1152], f"ch5 缺 70 金应仅解封 1152，实际: {wk_ch5_short.get('recommended_shop_buys')}")
+        self.assertIn("0金凑钱", wk_ch5_short.get("hud_free_tip") or "")
+
+
+class TestArashiyamaMidweekPotionVsEarlyClear(unittest.TestCase):
+    """岚山吟子（1041）周中买药/神之庇佑 vs 提前清槽（至 0 槽即停）三选一 EV 决策与 W1 周末对齐回归。"""
+
+    @staticmethod
+    def _store_strat() -> dict:
+        strat = dict(ev.get_default_strategy())
+        strat["archetype"] = "store"
+        strat["strategy_archetype"] = "store"
+        return strat
+
+    @staticmethod
+    def _make_bliz_arashi_state(**overrides) -> dict:
+        st = {
+            "chapter_cfg_id": 6,
+            "exp_round": 31,
+            "round": 21,
+            "round_type": 1,
+            "weekend_day": 0,
+            "ps": 43,
+            "ps_max": 130,
+            "gold": 1103,
+            "main_char_id": 1046,
+            "teammate_char_ids": [1041, 1045, 1047, 1011],
+            "char_talents": {},
+            "props": {101: 720, 102: 710, 103: 700, 104: 740, 105: 730, 106: 700},
+            "prop_max": {101: 2000, 102: 2000, 103: 2000, 104: 2000, 105: 2000, 106: 2000},
+            "building_levels_by_mat": {21: 7, 22: 7, 23: 5},
+            "building_materials": {21: 17, 22: 7, 23: 1},
+            "season_enhance_total_lv": 110,
+            "store_ppa": {0: 0, 1: 0, 2: 43, 3: 38, 4: 38, 5: 38},
+            "store_extra_effect_pct": 0,
+            "item_restock_tbl": {31036: 2},  # 已用 2 槽 -> rem_total = 4/6，且 31036 已达 0★ 上限
+            "normal_store_buy_cnt": 0,
+            "active_states": set(),
+            "state_rounds": {},
+            "store_items": [
+                {"id": 31200, "num": 1, "price": 40},   # 牧场牛奶（占槽，+40体）
+                {"id": 31036, "num": 1, "price": 120},  # 已满补属性大件（cur_r=2 == per_cap=2，绝不可被清槽放行）
+                {"id": 31037, "num": 1, "price": 120},  # 可补货属性大件 1（体能秘籍++）
+                {"id": 31013, "num": 1, "price": 120},  # 可补货属性大件 2（专属饮料++）
+                {"id": 31021, "num": 1, "price": 120},  # 可补货属性大件 3（投射秘籍++）
+                {"id": 31025, "num": 1, "price": 120},  # 可补货属性大件 4（弹跳秘籍++）
+                {"id": 31009, "num": 1, "price": 120},  # 可补货属性大件 5（全能饮料++）
+                {"id": 31012, "num": 1, "price": 90},   # 可补货属性大件 6（专属饮料+）
+                {"id": 30035, "num": 1, "price": 0},    # 0 金延后白神赠礼（必须留周末）
+                {"id": 31057, "num": 1, "price": 0},    # 0 金纯送钱赠礼（现金充足时必须留周末）
+            ],
+        }
+        st.update(overrides)
+        return st
+
+    def test_r31_zero_dppa_triggers_early_clear_and_stops_at_zero_slots(self):
+        strat = self._store_strat()
+        st = self._make_bliz_arashi_state()
+        dppa = ev.calc_blizzard_cycle_expected_dppa(st)
+        self.assertEqual(dppa["avg"], 0.0, f"R31 营7/餐7(7/58)/球5 刷店前 ΔPPA 应为 0%: {dppa}")
+
+        scored = [
+            {"idx": 0, "name": "💤休息", "score": 82.0, "raw_zero_fail_score": 0.0, "sat_risk_ev": 0.0, "cmd": {"fail_rate": 0, "ps": 75}},
+            {"idx": 1, "name": "1号·投射", "score": 76.0, "raw_zero_fail_score": 126.0, "sat_risk_ev": 0.0, "cmd": {"fail_rate": 24, "ps": -22}},
+        ]
+        pot_adv = ev.eval_weekday_stamina_potion_advice(st, st["store_items"], scored_cmds=scored, strategy=strat)
+        self.assertIsNotNone(pot_adv)
+        self.assertTrue(pot_adv.get("arashi_early_clear"), f"R31 零 ΔPPA 应选方案 B 先清槽再喝药: {pot_adv}")
+
+        items = ev.extract_weekday_shop_items(st, scored_cmds=scored, strategy=strat)
+        kinds = [x["kind"] for x in items]
+        ids = [x["id"] for x in items]
+        self.assertIn("stat", kinds, f"方案 B 应放行可补货属性大件清槽: {items}")
+        self.assertIn("potion", kinds, f"方案 B 清槽后应保留精力药: {items}")
+        self.assertLess(kinds.index("stat"), kinds.index("potion"), f"可补货属性大件必须排在精力药之前: {items}")
+        self.assertNotIn(31036, ids, f"已达单品补货上限的 31036 绝不可在周中清槽放行: {items}")
+        self.assertNotIn(30035, ids, f"0 金吃 PPA 赠礼 30035 必须留周末: {items}")
+
+        # 模拟 rem_total 清到 0：立刻只剩精力药，余货与 0 金赠礼全部留周末
+        st_zero = dict(st, item_restock_tbl={31036: 2, 31037: 2, 31013: 2})
+        items_zero = ev.extract_weekday_shop_items(st_zero, scored_cmds=scored, strategy=strat)
+        self.assertEqual([x["id"] for x in items_zero], [31200], f"rem_total 归 0 后应立刻停清只剩精力药: {items_zero}")
+
+    def test_r22_camp_lv5_to_lv6_blocks_early_clear_and_arbitrates_a_vs_c(self):
+        strat = self._store_strat()
+        st = self._make_bliz_arashi_state(
+            exp_round=22,
+            round=15,
+            gold=920,
+            ps=56,
+            building_levels_by_mat={21: 5, 22: 6, 23: 4},
+            building_materials={21: 31, 22: 40, 23: 13},
+            item_restock_tbl={},  # rem_total = 6/6
+            store_items=[
+                {"id": 31000, "num": 1, "price": 0},    # 2★名雪折 0 金精力饮料（仍占补货槽）
+                {"id": 31037, "num": 1, "price": 100},
+                {"id": 31013, "num": 1, "price": 100},
+                {"id": 31012, "num": 1, "price": 70},
+                {"id": 31020, "num": 1, "price": 70},
+                {"id": 31024, "num": 1, "price": 70},
+                {"id": 31023, "num": 1, "price": 40},
+            ],
+        )
+        dppa = ev.calc_blizzard_cycle_expected_dppa(st)
+        self.assertGreaterEqual(dppa[2], 24.0, f"R22 营5(31/38) 预期 ΔPPA 应 >= +24%: {dppa}")
+        self.assertGreaterEqual(dppa[3], 20.0, f"R22 营5(31/38) 全桶 ΔPPA 应 >= +20%: {dppa}")
+        opp_r22 = ev.calc_arashiyama_slot_opp_cost(
+            st, st["store_items"], [{"id": 31000, "qty": 1, "price": 0}], strategy=strat
+        )
+        self.assertGreater(opp_r22, 20.0, f"R22 富余高槽值货架下 31000 占槽机会成本应 > 20 EV: {opp_r22}")
+
+        # 1) 普通低收益救训（RescueNetEV < SlotOppCost）：选方案 C，既不开清也不误推折 0 金 31000 偷烧槽
+        scored_small = [
+            {"idx": 6, "name": "6号·意识", "score": 115.0, "raw_zero_fail_score": 115.0, "sat_risk_ev": 0.0, "cmd": {"fail_rate": 0, "ps": 4}},
+            {"idx": 1, "name": "1号·投射", "score": 82.0, "raw_zero_fail_score": 96.0, "sat_risk_ev": 0.0, "cmd": {"fail_rate": 12, "ps": -20}},
+        ]
+        adv_small = ev.eval_weekday_stamina_potion_advice(st, st["store_items"], scored_cmds=scored_small, strategy=strat)
+        self.assertIsNone(adv_small, f"R22 低收益救训不应为了小赚去烧高价值补货槽: {adv_small}")
+
+        # 2) 超级大训（RescueNetEV >> SlotOppCost）：严禁开清，但方案 A 依然推荐直接买药救大训
+        scored_mega = [
+            {"idx": 0, "name": "💤休息", "score": 80.0, "raw_zero_fail_score": 0.0, "sat_risk_ev": 0.0, "cmd": {"fail_rate": 0, "ps": 75}},
+            {"idx": 1, "name": "1号·投射", "score": 70.0, "raw_zero_fail_score": 185.0, "sat_risk_ev": 0.0, "cmd": {"fail_rate": 28, "ps": -22}},
+        ]
+        adv_mega = ev.eval_weekday_stamina_potion_advice(st, st["store_items"], scored_cmds=scored_mega, strategy=strat)
+        self.assertIsNotNone(adv_mega, "R22 超级大训方案 A 扣完槽损仍大赚，应继续推荐买药")
+        self.assertFalse(adv_mega.get("arashi_early_clear"), f"R22 营舍即将升 Lv6 严禁周中清槽: {adv_mega}")
+        items_mega = ev.extract_weekday_shop_items(st, scored_cmds=scored_mega, strategy=strat)
+        self.assertFalse(any(x["kind"] == "stat" for x in items_mega), f"R22 方案 A 不得放出属性书: {items_mega}")
+
+    def test_free_shirakami_beats_zero_gold_restockable_without_early_clear(self):
+        strat = self._store_strat()
+        st = self._make_bliz_arashi_state(
+            exp_round=31,
+            store_items=[
+                {"id": 30049, "num": 1, "price": 0},    # 0★ 白神特制饮料（不占槽）
+                {"id": 31000, "num": 1, "price": 0},    # 折 0 金占槽精力饮料
+                {"id": 31037, "num": 1, "price": 120},
+                {"id": 31013, "num": 1, "price": 120},
+                {"id": 31021, "num": 1, "price": 120},
+                {"id": 31025, "num": 1, "price": 120},
+                {"id": 31009, "num": 1, "price": 120},
+            ],
+        )
+        scored = [
+            {"idx": 0, "name": "💤休息", "score": 80.0, "raw_zero_fail_score": 0.0, "sat_risk_ev": 0.0, "cmd": {"fail_rate": 0, "ps": 75}},
+            {"idx": 1, "name": "1号·投射", "score": 72.0, "raw_zero_fail_score": 120.0, "sat_risk_ev": 0.0, "cmd": {"fail_rate": 20, "ps": -20}},
+        ]
+        adv = ev.eval_weekday_stamina_potion_advice(st, st["store_items"], scored_cmds=scored, strategy=strat)
+        self.assertIsNotNone(adv)
+        self.assertEqual(adv["pot"]["id"], 30049, f"有不占槽 30049 时应直接喝 30049: {adv}")
+        self.assertFalse(adv.get("arashi_early_clear"), "喝不占槽免费饮不得触发清槽")
+        self.assertEqual(adv.get("arashi_slot_cost", 0.0), 0.0)
+
+    def test_poor_gold_slack_slots_zero_opp_cost(self):
+        strat = self._store_strat()
+        st = self._make_bliz_arashi_state(
+            exp_round=23,
+            round=16,
+            gold=162,
+            ps=42,
+            item_restock_tbl={},  # rem_total = 6/6，但穷局加周末零用钱也填不满 6 槽
+            store_items=[
+                {"id": 31000, "num": 1, "price": 30},
+                {"id": 31037, "num": 1, "price": 120},
+                {"id": 31013, "num": 1, "price": 120},
+                {"id": 31021, "num": 1, "price": 120},
+                {"id": 31025, "num": 1, "price": 120},
+            ],
+        )
+        opp = ev.calc_arashiyama_slot_opp_cost(
+            st, st["store_items"], [{"id": 31000, "qty": 1, "price": 30}], strategy=strat
+        )
+        self.assertEqual(opp, 0.0, f"162 金缺钱局松弛槽机会成本应为 0.0: {opp}")
+        scored = [
+            {"idx": 0, "name": "💤休息", "score": 80.0, "raw_zero_fail_score": 0.0, "sat_risk_ev": 0.0, "cmd": {"fail_rate": 0, "ps": 75}},
+            {"idx": 1, "name": "1号·投射", "score": 74.0, "raw_zero_fail_score": 115.0, "sat_risk_ev": 0.0, "cmd": {"fail_rate": 22, "ps": -20}},
+        ]
+        adv = ev.eval_weekday_stamina_potion_advice(st, st["store_items"], scored_cmds=scored, strategy=strat)
+        self.assertIsNotNone(adv, "缺钱松弛槽下低体救训不应被误杀")
+        self.assertEqual(adv.get("arashi_slot_cost", 0.0), 0.0)
+
+    def test_item_at_per_item_cap_zero_slot_opp_cost(self):
+        strat = self._store_strat()
+        st = self._make_bliz_arashi_state(
+            exp_round=22,
+            gold=1150,
+            building_levels_by_mat={21: 5, 22: 6, 23: 4},
+            building_materials={21: 31, 22: 40, 23: 13},
+            item_restock_tbl={31000: 2},  # 0★ per_item_cap=2 已满补，再买 31000 绝不占槽
+            store_items=[
+                {"id": 31000, "num": 1, "price": 30},
+                {"id": 31037, "num": 1, "price": 120},
+                {"id": 31013, "num": 1, "price": 120},
+                {"id": 31021, "num": 1, "price": 120},
+                {"id": 31025, "num": 1, "price": 120},
+                {"id": 31009, "num": 1, "price": 120},
+            ],
+        )
+        self.assertFalse(ev.can_item_consume_arashiyama_slot({"id": 31000, "num": 1, "price": 30}, st))
+        opp = ev.calc_arashiyama_slot_opp_cost(
+            st, st["store_items"], [{"id": 31000, "qty": 1, "price": 30}], strategy=strat
+        )
+        self.assertEqual(opp, 0.0, f"单品已达补货上限 (cur_r>=per_cap) 时槽位机会成本必须为 0.0: {opp}")
+
+    def test_zero_fail_shield_w1_weekend_and_no_arashi_zero_drift(self):
+        strat = self._store_strat()
+        # 1) 神之庇佑：R31 零 ΔPPA 触发方案 B 清槽，R22 低收益被槽位机会成本拦下
+        st_r31_zf = self._make_bliz_arashi_state(
+            ps=25,
+            store_items=[
+                {"id": 31049, "num": 1, "price": 50},   # 神之庇佑
+                {"id": 31037, "num": 1, "price": 120},
+                {"id": 31013, "num": 1, "price": 120},
+                {"id": 31021, "num": 1, "price": 120},
+                {"id": 31025, "num": 1, "price": 120},
+                {"id": 31009, "num": 1, "price": 120},
+                {"id": 31012, "num": 1, "price": 90},
+            ],
+        )
+        scored_zf = [
+            {"idx": 0, "name": "💤休息", "score": 82.0, "raw_zero_fail_score": 0.0, "sat_risk_ev": 0.0, "cmd": {"fail_rate": 0, "ps": 75}},
+            {"idx": 1, "name": "1号·投射", "score": 45.0, "raw_zero_fail_score": 115.0, "sat_risk_ev": 0.0, "cmd": {"fail_rate": 45, "ps": -24}},
+        ]
+        zf_r31 = ev.eval_weekday_zero_fail_advice(st_r31_zf, st_r31_zf["store_items"], scored_cmds=scored_zf, strategy=strat)
+        self.assertIsNotNone(zf_r31)
+        self.assertTrue(zf_r31.get("arashi_early_clear"), f"R31 零 ΔPPA 下神之庇佑应触发先清槽再买庇佑: {zf_r31}")
+
+        st_r22_zf = dict(
+            st_r31_zf,
+            exp_round=22,
+            round=15,
+            ps=58,
+            gold=920,
+            building_levels_by_mat={21: 5, 22: 6, 23: 4},
+            building_materials={21: 31, 22: 40, 23: 13},
+            item_restock_tbl={},
+            store_items=[
+                {"id": 31049, "num": 1, "price": 50},
+                {"id": 31037, "num": 1, "price": 100},
+                {"id": 31013, "num": 1, "price": 100},
+                {"id": 31012, "num": 1, "price": 70},
+                {"id": 31020, "num": 1, "price": 70},
+                {"id": 31024, "num": 1, "price": 70},
+                {"id": 31023, "num": 1, "price": 40},
+            ],
+        )
+        scored_zf_low = [
+            {"idx": 0, "name": "💤休息", "score": 88.0, "raw_zero_fail_score": 0.0, "sat_risk_ev": 0.0, "cmd": {"fail_rate": 0, "ps": 75}},
+            {"idx": 1, "name": "1号·投射", "score": 78.0, "raw_zero_fail_score": 106.0, "sat_risk_ev": 0.0, "cmd": {"fail_rate": 18, "ps": -22}},
+        ]
+        zf_r22 = ev.eval_weekday_zero_fail_advice(st_r22_zf, st_r22_zf["store_items"], scored_cmds=scored_zf_low, strategy=strat)
+        self.assertIsNone(zf_r22, f"R22 禁清窗下低收益神之庇佑不应偷烧高价值补货槽: {zf_r22}")
+
+        # 2) W1 周末 (R07) 延后窗：带 1041（2★）且富余预算下，plan_shop_potions 扣除真实 SlotOppCost 不再乱买微利占槽药
+        st_w1_r07 = self._make_bliz_arashi_state(
+            exp_round=7,
+            round=5,
+            round_type=2,
+            weekend_day=2,
+            ps=105,
+            gold=920,
+            char_talents={1041: {10411: 1, 10412: 1}},
+            building_levels_by_mat={21: 1, 22: 2, 23: 1},
+            building_materials={21: 5, 22: 5, 23: 5},
+            store_ppa={0: 0, 1: 0, 2: 10, 3: 10, 4: 0, 5: 0},
+            item_restock_tbl={},
+            store_items=[
+                {"id": 31000, "num": 1, "price": 0},    # 折 0 金占槽精力饮料（仅回 +20 体）
+                {"id": 31037, "num": 1, "price": 100},
+                {"id": 31013, "num": 1, "price": 100},
+                {"id": 31012, "num": 1, "price": 70},
+                {"id": 31020, "num": 1, "price": 70},
+                {"id": 31024, "num": 1, "price": 70},
+                {"id": 31023, "num": 1, "price": 40},
+            ],
+            gashapon_list=[{"idx": 1, "cfg_id": 30025, "price": 80, "bought": 0, "mates": 0}],
+            minigame_list=[],
+        )
+        wk_arashi = ev.evaluate_weekend_and_shop(st_w1_r07, strat)
+        self.assertNotIn("精力饮料", wk_arashi.get("best_compact") or "", f"W1 周末 R07 延后窗高槽损下不应乱买微利折 0 金占槽 31000: {wk_arashi}")
+
+        # 3) 未带 1041 岚山时全链路严格 0.000 零漂移
+        st_no_arashi = dict(st_w1_r07, teammate_char_ids=[1045, 1047, 1011, 1019])
+        self.assertEqual(
+            ev.calc_arashiyama_slot_opp_cost(
+                st_no_arashi, st_no_arashi["store_items"], [{"id": 31000, "qty": 1, "price": 0}], strategy=strat
+            ),
+            0.0,
+        )
+        self.assertFalse(
+            ev.eval_arashiyama_midweek_early_drain(
+                dict(st_r31_zf, teammate_char_ids=[1045, 1047, 1011, 1019]),
+                st_r31_zf["store_items"],
+                50,
+                strategy=strat,
+            )["feasible"]
+        )
+        wk_no_arashi = ev.evaluate_weekend_and_shop(st_no_arashi, strat)
+        self.assertIn("精力饮料", wk_no_arashi.get("best_compact") or "", f"未带 1041 时 W1 R07 折 0 金 31000 仍应零漂移正常纳入规划: {wk_no_arashi}")
+
+    def test_cross_strategy_unified_arashi_slot_opp_poor_gold_and_r21_onsen_buff(self):
+        """跨策略回归 1：
+        1) 穷局松弛槽下 calc_arashiyama_non_stat_slot_opp_ev 与 calc_arashiyama_slot_opp_cost 同源归 0，不误杀平日 Buff；
+        2) R21 温泉前夜周日同趟清仓时不再前置硬扣岚山占槽损，31104 器材指导教程+ 正常入选且排在属性大件之后（0 占槽）。"""
+        strat = self._store_strat()
+        # 1) 穷局 (162 金，松弛槽) 下 31104 槽位机会成本必须为 0.0
+        st_poor = self._make_bliz_arashi_state(
+            exp_round=23,
+            round=16,
+            gold=162,
+            item_restock_tbl={},
+            store_items=[
+                {"id": 31104, "num": 1, "price": 90, "orig_price": 120},
+                {"id": 31037, "num": 1, "price": 120},
+                {"id": 31013, "num": 1, "price": 120},
+                {"id": 31021, "num": 1, "price": 120},
+                {"id": 31025, "num": 1, "price": 120},
+            ],
+        )
+        meta_31104 = ev.get_store_item_meta(31104, st_poor)
+        self.assertEqual(
+            ev.calc_arashiyama_non_stat_slot_opp_ev(31104, 90, st_poor, strategy=strat, meta=meta_31104),
+            0.0,
+            "缺钱松弛槽下 non_stat 占槽机会成本必须与 slot_opp_cost 一致归 0",
+        )
+
+        # 2) R21 周日同趟清仓：带岚山 0/6 槽且预算足以包圆属性货连补 + 31104 时，31104 温泉 Buff 正常入选且排在可补货属性大件之后
+        st_r21 = self._make_bliz_arashi_state(
+            exp_round=21,
+            round=14,
+            round_type=2,
+            weekend_day=2,
+            gold=1500,
+            ps=120,
+            item_restock_tbl={},
+            supactor_trammel={11010: 100, 32003: 100, 35002: 100},
+            store_items=[
+                {"id": 31104, "num": 1, "price": 90, "orig_price": 120},
+                {"id": 31037, "num": 1, "price": 120},
+                {"id": 31013, "num": 1, "price": 120},
+                {"id": 31021, "num": 1, "price": 120},
+                {"id": 31025, "num": 1, "price": 120},
+                {"id": 31009, "num": 1, "price": 120},
+            ],
+            gashapon_list=[{"idx": 1, "cfg_id": 30005, "price": 60, "bought": 0, "mates": 0}],
+            minigame_list=[],
+        )
+        wk_r21 = ev.evaluate_weekend_and_shop(st_r21, strat)
+        buys_r21 = wk_r21.get("recommended_shop_buys") or []
+        buy_ids_r21 = [int(b["id"]) for b in buys_r21]
+        self.assertIn(31104, buy_ids_r21, f"R21 周日同趟清仓不应误杀 31104 温泉 Buff: {buys_r21}")
+        stat_pos = [i for i, b in enumerate(buys_r21) if b.get("cat") == "stat"]
+        self.assertTrue(stat_pos, f"R21 富余预算应同步购入属性大件: {buys_r21}")
+        self.assertLess(
+            stat_pos[0],
+            buy_ids_r21.index(31104),
+            f"岚山排序应把属性大件排在 31104 温泉 Buff 之前: {buys_r21}",
+        )
+
+    def test_cross_strategy_saturday_cash_unlock_emits_rescue_potion(self):
+        """跨策略回归 2：常规周六百目鬼加训高危缺钱，动态解封 0 金送钱礼凑钱后必须同步推荐救训稳药。"""
+        strat = self._store_strat()
+        st_sat = self._make_bliz_arashi_state(
+            exp_round=34,
+            round=24,
+            round_type=2,
+            weekend_day=1,
+            ps=32,
+            gold=20,
+            teammate_char_ids=[1026, 1045, 1038, 1011],  # 百目鬼周六加训，无岚山
+            weekend_train=True,
+            weekend_train_cmds=[
+                _make_cmd(1, gains={101: 110, 102: 50}, ps=-20, fail_rate=28, gold_count=1, rainbow_count=1, mate_count=3, mate_ids=[1026, 1045, 1038]),
+                _make_cmd(2, gains={102: 20}, ps=-20, fail_rate=28),
+                _make_cmd(3, gains={103: 20}, ps=-20, fail_rate=28),
+                _make_cmd(4, gains={104: 20}, ps=-20, fail_rate=28),
+                _make_cmd(5, gains={105: 20}, ps=-20, fail_rate=28),
+                _make_cmd(6, gains={106: 12}, ps=4, fail_rate=0),
+            ],
+            store_items=[
+                {"id": 31057, "num": 1, "price": 0},   # 老板的赠礼+ (+80金)
+                {"id": 31000, "num": 1, "price": 30},  # 精力饮料 (+20体, 30金 > 当前20金)
+            ],
+            gashapon_list=[{"idx": 1, "cfg_id": 30005, "price": 60, "bought": 0, "mates": 0}],
+            minigame_list=[],
+        )
+        wk_sat = ev.evaluate_weekend_and_shop(st_sat, strat)
+        self.assertEqual(wk_sat.get("best_act"), (0, 1), f"超级彩圈周六加训应为首选: {wk_sat.get('headline')}")
+        buys_sat = wk_sat.get("recommended_shop_buys") or []
+        buy_ids_sat = [int(b["id"]) for b in buys_sat]
+        self.assertIn(31057, buy_ids_sat, f"周六加训高危缺钱应先解封 31057 凑钱: {buys_sat}")
+        self.assertIn(31000, buy_ids_sat, f"解封凑够 100 金后必须同步推救训稳药 31000，不得漏药: {buys_sat}")
+        self.assertLess(buy_ids_sat.index(31057), buy_ids_sat.index(31000))
+
+    def test_cross_strategy_step_cap_respects_arashi_per_item_cap(self):
+        """跨策略回归 3：cap_upgradeable_stamina_buys_for_step 规则 A/B 接入单品补货上限判定。"""
+        st_base = self._make_bliz_arashi_state(
+            exp_round=14,
+            round=10,
+            round_type=2,
+            weekend_day=2,
+            ps=80,
+            ps_max=130,
+            teammate_char_ids=[1041, 1047, 1011, 1045],  # 0★ 岚山 + 日向 + 羽田升阶
+            normal_store_buy_cnt=2,
+            store_items=[
+                {"id": 31000, "num": 1, "price": 0, "orig_price": 30},  # 名雪折 0 金精力饮料
+                {"id": 31054, "num": 1, "price": 40, "orig_price": 40}, # 付费酸奶+
+            ],
+        )
+        # 1) 单品未满补 (cur_r=1 < per_cap=2)：仍占岚山槽，规则 A/B 必须跳过 31000
+        st_uncapped = dict(st_base, item_restock_tbl={31000: 1})
+        out_rule_a_uncap = ev.cap_upgradeable_stamina_buys_for_step(
+            [{"id": 31054, "count": 1, "cat": "stamina", "price": 40}],
+            st_uncapped,
+            entry_style="weekend",
+        )
+        self.assertEqual([x["id"] for x in out_rule_a_uncap], [31054])
+        out_rule_b_uncap = ev.cap_upgradeable_stamina_buys_for_step([], dict(st_uncapped, ps=130), entry_style="weekend")
+        self.assertEqual(out_rule_b_uncap, [])
+
+        # 2) 单品已满补 (cur_r=2 == per_cap=2)：买 31000 实际 0 占槽，规则 A 前置博升阶且规则 B 自动领满凑日向返现
+        st_capped = dict(st_base, item_restock_tbl={31000: 2})
+        out_rule_a_cap = ev.cap_upgradeable_stamina_buys_for_step(
+            [{"id": 31054, "count": 1, "cat": "stamina", "price": 40}],
+            st_capped,
+            entry_style="weekend",
+        )
+        self.assertEqual([x["id"] for x in out_rule_a_cap], [31000])
+        self.assertFalse(out_rule_a_cap[0].get("is_discounted_zero"))
+
+        out_rule_b_cap = ev.cap_upgradeable_stamina_buys_for_step([], dict(st_capped, ps=130), entry_style="weekend")
+        self.assertEqual([x["id"] for x in out_rule_b_cap], [31000])
+        self.assertFalse(out_rule_b_cap[0].get("is_discounted_zero"))
+
+    def test_cross_strategy_early_drain_never_opens_31208_and_aligns_low_margin_items(self):
+        """跨策略回归 4：方案 B 早清槽绝不连带拆封 31208 吃 PPA 福袋，且纯送钱礼/单件低净 EV 门槛对齐。"""
+        strat = self._store_strat()
+        scored = [
+            {"idx": 0, "name": "💤休息", "score": 82.0, "raw_zero_fail_score": 0.0, "sat_risk_ev": 0.0, "cmd": {"fail_rate": 0, "ps": 75}},
+            {"idx": 1, "name": "1号·投射", "score": 76.0, "raw_zero_fail_score": 126.0, "sat_risk_ev": 0.0, "cmd": {"fail_rate": 24, "ps": -22}},
+        ]
+        # 1) 仅有 31208 年货福袋（无纯送钱礼）且当前 30 金买不起 40 金牧场牛奶：
+        #    即便开启方案 B，31208 最多仅补救训药 10 金缺口（1 盒），绝不为 360 金清槽大件狂拆 4 盒 31208！
+        st_mixed = self._make_bliz_arashi_state(
+            gold=30,
+            item_restock_tbl={31036: 2, 31037: 2},  # rem_total = 2
+            store_items=[
+                {"id": 31200, "num": 1, "price": 40},   # 牧场牛奶（救训药 40 金）
+                {"id": 31208, "num": 4, "price": 0},    # 4 盒年货福袋 (+100金/盒，吃 PPA 混合礼)
+                {"id": 31013, "num": 1, "price": 120},
+                {"id": 31021, "num": 1, "price": 120},
+                {"id": 31025, "num": 1, "price": 120},
+            ],
+        )
+        unlocked_m, paid_m, _ = ev.resolve_weekday_cash_unlock_plan(
+            st_mixed, st_mixed["store_items"], scored_cmds=scored, strategy=strat
+        )
+        cnt_31208 = sum(int(x.get("count", 1) or 1) for x in unlocked_m if int(x.get("id", 0) or 0) == 31208)
+        self.assertLessEqual(cnt_31208, 1, f"严禁为方案 B 清槽大件连带拆封多盒 31208: unlocked={unlocked_m}, paid={paid_m}")
+
+        # 2) 当前 100 金已买得起 40 金救训药，仅清槽大件缺钱且货架只有 31208（无纯送钱礼）：严格 0 拆 31208！
+        st_mixed_afford_pot = dict(st_mixed, gold=100)
+        unlocked_m2, _, _ = ev.resolve_weekday_cash_unlock_plan(
+            st_mixed_afford_pot, st_mixed_afford_pot["store_items"], scored_cmds=scored, strategy=strat
+        )
+        self.assertFalse(
+            any(int(x.get("id", 0) or 0) == 31208 for x in unlocked_m2),
+            f"仅清槽大件缺钱时绝不可拆封 31208: {unlocked_m2}",
+        )
+
+        # 3) 货架有纯送钱礼 31057 (+80金×3) 时，可按需解封 31057 凑清槽钱，绝不动同架 31208
+        st_pure_plus_mixed = dict(
+            st_mixed,
+            gold=280,
+            store_items=[
+                {"id": 31200, "num": 1, "price": 40},
+                {"id": 31057, "num": 3, "price": 0},    # 纯送钱礼 (+80金×3)
+                {"id": 31208, "num": 2, "price": 0},    # 混合礼（严禁动）
+                {"id": 31013, "num": 1, "price": 120},
+                {"id": 31021, "num": 1, "price": 120},
+                {"id": 31025, "num": 1, "price": 120},
+            ],
+        )
+        unlocked_pm, paid_pm, _ = ev.resolve_weekday_cash_unlock_plan(
+            st_pure_plus_mixed, st_pure_plus_mixed["store_items"], scored_cmds=scored, strategy=strat
+        )
+        self.assertFalse(
+            any(int(x.get("id", 0) or 0) == 31208 for x in unlocked_pm),
+            f"纯送钱礼存在时绝不可动 31208: {unlocked_pm}",
+        )
+        if any(x.get("kind") == "potion" for x in paid_pm):
+            self.assertTrue(
+                any(x.get("arashi_early_drain") for x in paid_pm)
+                or ev.calc_arashiyama_slot_opp_cost(
+                    dict(st_pure_plus_mixed, gold=280 + sum(int(g.get("gold_gain", 0) or 0) for g in unlocked_pm)),
+                    st_pure_plus_mixed["store_items"],
+                    [{"id": 31200, "qty": 1, "price": 40}],
+                    strategy=strat,
+                ) < 20.0
+            )
+
+    def test_cross_strategy_w2_to_w6_saturday_pre_drink_slot_cost_and_refresh_eve_alignment(self):
+        """跨策略回归 5：
+        1) W2~W6 周六重打工前置喝药带 2★ 岚山时优先选不占槽 30049 避开占槽折 0 金 31000；
+        2) is_shop_refresh_eve 与 ch7 R43 / ch6 R48 终局单日对齐；
+        3) build_blizzard_shop_status_summary 周日即使缺省 weekend_day=1 也不误报留周日。"""
+        import hud_badges as hb
+        import coach_catalogs as cc
+
+        strat = self._store_strat()
+        # 1) W5 周六低体 ps=20，重打工(-25体，需拉到>=40体)前置喝药：同架有 0 金占槽 31000 与 30 金不占槽白神 30049(0金)
+        st_sat_wh = self._make_bliz_arashi_state(
+            exp_round=34,
+            round=24,
+            round_type=2,
+            weekend_day=1,
+            ps=20,
+            gold=950,
+            char_talents={1041: {10411: 1, 10412: 1}},
+            item_restock_tbl={},
+            store_items=[
+                {"id": 31000, "num": 1, "price": 0, "orig_price": 30},  # 折 0 金占槽精力饮料 (+20体)
+                {"id": 30049, "num": 1, "price": 0},                    # 0★ 白神特制饮料 (不占槽, +60体)
+                {"id": 31037, "num": 1, "price": 120},
+                {"id": 31013, "num": 1, "price": 120},
+                {"id": 31021, "num": 1, "price": 120},
+                {"id": 31025, "num": 1, "price": 120},
+                {"id": 31009, "num": 1, "price": 120},
+            ],
+            gashapon_list=[{"idx": 1, "cfg_id": 30005, "price": 60, "bought": 0, "mates": 0}],
+            minigame_list=[],
+        )
+        wk_sat_wh = ev.evaluate_weekend_and_shop(st_sat_wh, strat)
+        sat_buys = wk_sat_wh.get("recommended_shop_buys") or []
+        self.assertFalse(
+            any(int(b.get("id", 0) or 0) == 31000 for b in sat_buys),
+            f"W5 周六有不占槽 30049 时绝不可选占槽 31000 烧 2★ 岚山补货槽: {sat_buys}",
+        )
+
+        # 1b) W5 周六仅有占槽 0 金 31000（无 30049）时，周六重打工前置喝药须扣除真实 2★ 岚山槽损，
+        #     对比无岚山对照组应显著拉低周六重打工路由 EV，防止周六抢在周日清属性货前白烧高价值补货槽
+        st_sat_only_slot = dict(
+            st_sat_wh,
+            store_items=[x for x in st_sat_wh["store_items"] if int(x["id"]) != 30049],
+        )
+        wk_sat_arashi = ev.evaluate_weekend_and_shop(st_sat_only_slot, strat)
+        sat_wh_arashi_ev = ((wk_sat_arashi.get("act_ev_map") or {}).get((8, 20)) or {}).get("total_ev")
+        st_sat_no_arashi = dict(st_sat_only_slot, teammate_char_ids=[1045, 1047, 1011, 1019], char_talents={})
+        wk_sat_no_arashi = ev.evaluate_weekend_and_shop(st_sat_no_arashi, strat)
+        sat_wh_no_arashi_ev = ((wk_sat_no_arashi.get("act_ev_map") or {}).get((8, 20)) or {}).get("total_ev")
+        self.assertIsNotNone(sat_wh_arashi_ev)
+        self.assertIsNotNone(sat_wh_no_arashi_ev)
+        # 2★ 岚山虽然提高周日清仓收益，但周六前置买占槽 31000 相对轻打工(8,19)的净优势必须被槽损显著压低
+        sat_wl_arashi_ev = ((wk_sat_arashi.get("act_ev_map") or {}).get((8, 19)) or {}).get("total_ev")
+        sat_wl_no_arashi_ev = ((wk_sat_no_arashi.get("act_ev_map") or {}).get((8, 19)) or {}).get("total_ev")
+        self.assertLess(
+            float(sat_wh_arashi_ev) - float(sat_wl_arashi_ev),
+            float(sat_wh_no_arashi_ev) - float(sat_wl_no_arashi_ev) - 20.0,
+            f"W5 周六前置占槽药应扣除高额 2★ 岚山槽损: arashi={(sat_wh_arashi_ev, sat_wl_arashi_ev)}, no_arashi={(sat_wh_no_arashi_ev, sat_wl_no_arashi_ev)}",
+        )
+
+        # 2) is_shop_refresh_eve 终局单日对齐
+        self.assertTrue(ev.is_shop_refresh_eve({"chapter_cfg_id": 7, "exp_round": 43, "round_type": 2, "weekend_day": 1}))
+        self.assertTrue(ev.is_shop_refresh_eve({"chapter_cfg_id": 6, "exp_round": 48, "round_type": 2, "weekend_day": 1}))
+        self.assertFalse(ev.is_shop_refresh_eve({"chapter_cfg_id": 5, "exp_round": 43, "round_type": 1}))
+        self.assertTrue(ev.is_shop_refresh_eve({"chapter_cfg_id": 5, "exp_round": 48, "round_type": 2, "weekend_day": 1}))
+
+        # 3) build_blizzard_shop_status_summary 周日 (exp_round=35) 缺省 weekend_day=1 不误报留周日
+        st_sun_def = self._make_bliz_arashi_state(
+            exp_round=35,
+            round=24,
+            round_type=2,
+            weekend_day=1,
+            store_items=[{"id": 31057, "num": 1, "price": 0}],
+        )
+        sum_sun = hb.build_blizzard_shop_status_summary(st_sun_def, cc.BLIZZARD_STORE_ITEM_CATALOG)
+        self.assertNotEqual(sum_sun.get("deferred_gift_badge"), "商店｜赠礼留周日一起领")
+
+    def test_ch6_store_flow_doumeki_sat_work_vs_train_and_w6_high_gold_regression(self):
+        """雪原 ch6 商店流留金曲线物理校准 + 百目鬼周六加训 vs 重打工回归：
+        1) store_extra_effect_pct 预计算路径与直调路径全网格比特一致，W1~W6 跨周单调且超 1600 金真实溢仓衰减；
+        2) 复现 22_04_16_r2：W5 R34 与 W6 R41 稳推周六重打工，W3 R20（急招+金爆）稳保周六加训 ➔ 周日急招重工；
+        3) 复现 22_04_16_r1：W6 R41（1141金/ext=12%）不再误推街机，优先打工留金进 W7 双店。"""
+        strat = self._store_strat()
+        # 1) 预计算比特一致 + W1/W2 <= W3 <= W4 <= W5 >= W6 + 超 1600 金真实溢仓衰减
+        base_kg = {
+            "chapter_cfg_id": 6,
+            "season_id": 2,
+            "main_char_id": 1013,
+            "teammate_char_ids": [1019, 1045, 1011, 1041],
+            "char_talents": {1019: {10191: 1, 10192: 1}},
+            "active_states": {9903300},
+            "witch_burst": True,
+            "store_ppa": {2: 90, 3: 90},
+            "store_extra_effect_pct": 12,
+            "note_egg_bought": True,
+            "temperature": -10,
+            "weekend_day": 1,
+            "round_type": 2,
+        }
+        wk_rounds = {1: 6, 2: 13, 3: 20, 4: 27, 5: 34, 6: 41}
+        curves = {}
+        for wk, er in wk_rounds.items():
+            st_k = dict(base_kg, exp_round=er, round=max(1, er - wk))
+            if wk < 6:
+                st_k["witch_burst"] = False
+                st_k["active_states"] = set()
+                st_k["building_levels_by_mat"] = {21: 6, 22: 7, 23: 5}
+                st_k["lamp_level"] = 3
+            pre_k = ev.build_keep_gold_precomp(st_k, strategy=strat)
+            for g_probe in (0, 80, 200, 450, 750, 1100, 1500, 1900):
+                v_dir = ev.calc_keep_gold_ev(float(g_probe), st_k, strategy=strat)
+                v_pre = ev.calc_keep_gold_ev(float(g_probe), st_k, strategy=strat, _precomp=pre_k)
+                self.assertEqual(v_dir, v_pre, f"W{wk} g={g_probe} 预计算与直调必须比特一致")
+            curves[wk] = {g_p: ev.calc_keep_gold_ev(float(g_p), st_k, strategy=strat) for g_p in (300, 600, 1000, 1500, 1800)}
+        for g_p in (300, 600, 1000):
+            self.assertLessEqual(curves[1][g_p], curves[3][g_p] + 1e-6)
+            self.assertLessEqual(curves[3][g_p], curves[4][g_p] + 1e-6)
+            self.assertLessEqual(curves[4][g_p], curves[5][g_p] + 1e-6)
+            self.assertGreaterEqual(curves[5][g_p], curves[6][g_p] - 1e-6)
+        # W6 超 1600 金真实溢仓衰减：g=1700->1800 边际斜率须显著低于 g=400->500
+        st_w6_ov = dict(base_kg, exp_round=41, round=29)
+        slope_mid = (ev.calc_keep_gold_ev(500.0, st_w6_ov, strategy=strat) - ev.calc_keep_gold_ev(400.0, st_w6_ov, strategy=strat)) / 100.0
+        slope_hi = (ev.calc_keep_gold_ev(1800.0, st_w6_ov, strategy=strat) - ev.calc_keep_gold_ev(1700.0, st_w6_ov, strategy=strat)) / 100.0
+        self.assertGreaterEqual(slope_mid, 0.95)
+        self.assertLessEqual(slope_hi, slope_mid * 0.55)
+
+        def _make_6_sat_cmds(highlight_cmd):
+            cmds = []
+            for idx in range(1, 7):
+                if idx == int(highlight_cmd["idx"]):
+                    cmds.append(highlight_cmd)
+                else:
+                    attr_id = 100 + idx
+                    cmds.append({
+                        "idx": idx,
+                        "gains": {attr_id: 24},
+                        "total_stat_gain": 24,
+                        "sup_cards": [],
+                        "sup_count": 0,
+                        "gold_count": 0,
+                        "rainbow_count": 0,
+                        "mate_ids": [],
+                        "mate_count": 0,
+                        "is_manager": False,
+                        "fail_rate": 0,
+                        "ps": 4 if idx == 6 else -4,
+                        "pt": 10,
+                    })
+            return cmds
+
+        def _make_doumeki_sat_state(**overrides):
+            st = {
+                "chapter_cfg_id": 6,
+                "season_id": 2,
+                "main_char_id": 1013,
+                "teammate_char_ids": [1019, 1045, 1011, 1041],
+                "char_talents": {1019: {10191: 1, 10192: 1}},
+                "props": {101: 1500, 102: 1350, 103: 1100, 104: 1100, 105: 900, 106: 1400},
+                "prop_max": {k: 2600 for k in range(101, 107)},
+                "growth_rates": {k: 1.0 for k in range(101, 107)},
+                "ps": 90,
+                "ps_max": 130,
+                "gold": 580,
+                "round_type": 2,
+                "weekend_day": 1,
+                "weekend_train": True,
+                "store_ppa": {2: 90, 3: 90},
+                "store_extra_effect_pct": 12,
+                "note_egg_bought": True,
+                "temperature": -10,
+                "active_states": {9903300},
+                "witch_burst": True,
+                "building_levels_by_mat": {21: 7, 22: 9, 23: 7},
+                "lamp_level": 3,
+                "weekend_selections": {
+                    104: {"base_gold": 80, "tips_gold": 20, "status": 1},
+                    105: {"base_gold": 180, "tips_gold": 50, "status": 1, "work_level": 3, "work_cnt": 6},
+                },
+                "store_items": [
+                    {"id": 31023, "num": 2, "price": 30},
+                    {"id": 31031, "num": 2, "price": 30},
+                    {"id": 31027, "num": 2, "price": 30},
+                    {"id": 31039, "num": 2, "price": 30},
+                    {"id": 31000, "num": 1, "price": 0, "orig_price": 30},
+                ],
+                "gashapon_list": [{"idx": 1, "cfg_id": 30005, "price": 60, "bought": 0, "mates": 0}],
+                "minigame_list": [
+                    {"idx": 1, "game_id": 12, "price": 100, "mates": 0},
+                ],
+                "weekend_train_cmds": _make_6_sat_cmds({
+                    "idx": 2,
+                    "gains": {102: 52, 104: 18},
+                    "total_stat_gain": 70,
+                    "sup_cards": [],
+                    "sup_count": 0,
+                    "gold_count": 0,
+                    "rainbow_count": 0,
+                    "mate_ids": [1045, 1011],
+                    "mate_count": 2,
+                    "is_manager": True,
+                    "fail_rate": 0,
+                    "ps": -6,
+                    "pt": 10,
+                }),
+            }
+            st.update(overrides)
+            return st
+
+        # 2a) W5 R34（104体 / 393金 / Lv3 重打工 180+50）：真实加训 PK 下稳推周六重打工 (8, 20)
+        st_r34 = _make_doumeki_sat_state(
+            exp_round=34,
+            round=24,
+            ps=104,
+            gold=393,
+            active_states=set(),
+            witch_burst=False,
+            store_ppa={2: 60, 3: 60},
+            weekend_train_cmds=_make_6_sat_cmds({
+                "idx": 1,
+                "gains": {101: 50, 105: 16},
+                "total_stat_gain": 66,
+                "sup_cards": [],
+                "sup_count": 0,
+                "gold_count": 0,
+                "rainbow_count": 0,
+                "mate_ids": [1045, 1011],
+                "mate_count": 2,
+                "is_manager": True,
+                "fail_rate": 0,
+                "ps": -5,
+                "pt": 10,
+            }),
+        )
+        wk_r34 = ev.evaluate_weekend_and_shop(st_r34, strat)
+        self.assertIn((0, 1), wk_r34["act_ev_map"])
+        self.assertEqual(wk_r34["best_act"], (8, 20), f"W5 R34 应主推周六重打工: {wk_r34.get('headline')}")
+
+        # 2b) W6 R41（90体 / 580金 / Lv3 重打工 + 羽田/白神/小灯 hc=3）：真实加训 PK 下稳推周六重打工 (8, 20)
+        st_r41 = _make_doumeki_sat_state(exp_round=41, round=29, ps=90, gold=580)
+        wk_r41 = ev.evaluate_weekend_and_shop(st_r41, strat)
+        self.assertIn((0, 2), wk_r41["act_ev_map"])
+        self.assertEqual(wk_r41["best_act"], (8, 20), f"W6 R41 应主推周六重打工: {wk_r41.get('headline')}")
+
+        # 2c) W3 R20（68体 / 314金 / 急招 310+40 + 金爆名雪小灯高光加训）：稳保周六加训 (0, 2)
+        st_r20 = _make_doumeki_sat_state(
+            exp_round=20,
+            round=15,
+            ps=68,
+            gold=314,
+            active_states=set(),
+            witch_burst=False,
+            props={101: 1100, 102: 950, 103: 635, 104: 545, 105: 442, 106: 1032},
+            store_ppa={2: 38, 3: 38},
+            building_levels_by_mat={21: 6, 22: 5, 23: 4},
+            weekend_selections={
+                104: {"base_gold": 80, "tips_gold": 20, "status": 1},
+                105: {"base_gold": 310, "tips_gold": 40, "status": 4, "work_level": 2, "work_cnt": 3},
+            },
+            store_items=[
+                {"id": 31031, "num": 2, "price": 30},
+                {"id": 31027, "num": 2, "price": 30},
+            ],
+            weekend_train_cmds=_make_6_sat_cmds({
+                "idx": 2,
+                "gains": {102: 72, 104: 22},
+                "total_stat_gain": 94,
+                "sup_cards": [{"card_id": 10001, "trammel": 78, "val": 2, "is_gold": True, "is_rainbow": False}],
+                "sup_count": 1,
+                "gold_count": 1,
+                "rainbow_count": 0,
+                "mate_ids": [1019],
+                "mate_count": 1,
+                "is_manager": True,
+                "fail_rate": 0,
+                "ps": -5,
+                "pt": 10,
+            }),
+        )
+        wk_r20 = ev.evaluate_weekend_and_shop(st_r20, strat)
+        self.assertIn((0, 2), wk_r20["act_ev_map"])
+        self.assertEqual(wk_r20["best_act"], (0, 2), f"W3 R20 急招+金爆应稳保周六加训: {wk_r20.get('headline')}")
+
+        # 3) 复现 22_04_16_r1 W6 R41（74体 / 1141金 / ext=12%）：不得误推街机，优先打工留金进 W7
+        st_r1_w6 = _make_doumeki_sat_state(
+            main_char_id=1002,
+            exp_round=41,
+            round=29,
+            ps=74,
+            gold=1141,
+            weekend_train=False,
+            weekend_train_cmds=[],
+            store_items=[
+                {"id": 31020, "num": 2, "price": 70},
+                {"id": 31035, "num": 2, "price": 30},
+                {"id": 31031, "num": 2, "price": 30},
+            ],
+            minigame_list=[
+                {"idx": 3, "game_id": 11, "price": 100, "mates": 0},
+            ],
+        )
+        wk_r1_w6 = ev.evaluate_weekend_and_shop(st_r1_w6, strat)
+        self.assertEqual(wk_r1_w6["best_act"][0], 8, f"W6 R41 高金 1141g 不得误推街机: {wk_r1_w6.get('headline')}")
 
 
 if __name__ == "__main__":

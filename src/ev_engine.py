@@ -117,6 +117,7 @@ from ev.primitives import (
     calc_1200_marginal_weight,
     calc_allowance_missing_ratio,
     calc_blizzard_cap_ev_single,
+    calc_blizzard_cycle_expected_dppa,
     calc_blizzard_heavy_work_upgrade_ev,
     calc_blizzard_master_teammate_insurance_ev,
     calc_early_flat_stat_scale,
@@ -240,6 +241,7 @@ from ev.shop_core import (
     calc_recommended_free_store_qty,
     calc_shop_bond_item_ev,
     calc_shop_stat_item_ev,
+    can_item_consume_arashiyama_slot,
     cap_upgradeable_stamina_buys_for_step,
     clean_single_buy_reason,
     collect_blizzard_deferred_cash_gifts,
@@ -292,7 +294,10 @@ from ev.gacha import (
     evaluate_waka_divination_refresh,
 )
 from ev.shop_advice import (
+    calc_arashiyama_non_stat_slot_opp_ev,
+    calc_arashiyama_slot_opp_cost,
     calc_finals_weekday_buff_gold_opp,
+    eval_arashiyama_midweek_early_drain,
     eval_equip_boost_shop_advice,
     eval_shop_bond_buy_advice,
     eval_shop_facility_buy_advice,

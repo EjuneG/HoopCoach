@@ -227,9 +227,10 @@ def is_blizzard_deferred_free_gift(it: dict, state: Optional[dict] = None) -> bo
       5) 目录未收录且非白神专属的任意 0 金新品（如新活动福袋/补给，避免误判为立即必领而错失餐车/事件加成）；
       * 豁免：老剧本 1151/1152 老板的赠礼、纯回体药（另有活期血库规则）、Buff、器材/设施书。
     - 延后窗（非龙宫寺买单末日）：
-      * 常规周一～周五（非 R09/R44、非决赛日）及 W1 周末 R06/R07（W1 商店跨周末不刷新，R08 暴风雪送建材后 R09 才刷店）返回 True；
-      * W1 R09 / W2～W6 周末 / W7 R44 / 决赛日 / 买单末日 返回 False，立刻恢复正常领取/速领提示；
-      * 仅吃餐车 PPA 的属性组在餐车 Lv9 满级时可提前解封，事件送钱礼（30015..30021 / 31056 / 31057）与未收录 0 金新品始终延至刷店前最后窗口。
+      * 常规周一～周五（非 R09/R44、非决赛日）、W1 周末 R06/R07（W1 商店跨周末不刷新，R08 暴风雪送建材后 R09 才刷店），
+        以及 W2～W6 周六（商店跨周六➔周日不刷新，无论餐车是否满级均延至周日与常规货架一趟清完；若周六行动缺现金由周末 DP 动态按需解封送钱礼）返回 True；
+      * W1 R09 / W2～W6 周日 / W7 R44 / 末周单日周末(R48/R43) / 决赛日 / 买单末日 返回 False，立刻恢复正常领取/速领提示；
+      * 常规平日下仅吃餐车 PPA 的属性组在餐车满级时可提前解封，事件送钱礼（30015..30021 / 31056 / 31057）与未收录 0 金新品始终延至刷店前最后窗口。
     """
     st = state if isinstance(state, dict) else {}
     if not is_blizzard_chapter(st) or not is_store_item_buyable(it):
@@ -266,11 +267,14 @@ def is_blizzard_deferred_free_gift(it: dict, state: Optional[dict] = None) -> bo
         return False
     if (cid == 7 and exp_r >= 43) or (cid == 6 and exp_r >= 48):
         return False
-    # W1 周末 R06/R07 商店跨周末不刷新且 R08 暴风雪大送建材，继续延后至 R09；W2~W6 周末正常放开
-    if round_type == 2 and exp_r not in (6, 7):
+    # W2~W6 周日 (exp_r=14/21/28/35/42 或 weekend_day==2) 为刷店前最后窗口立刻放开；
+    # W1 周末 (R06/R07) 跨周不刷新延至 R09；W2~W6 周六 (weekend_day==1) 跨日不刷店，统一延至周日一趟清完
+    if 14 <= exp_r <= 42 and (exp_r - 1) % 7 == 6:
         return False
-    if 13 <= exp_r <= 42 and (exp_r - 1) % 7 == 6:
-        return False
+    if round_type == 2:
+        if exp_r in (6, 7):
+            return True
+        return int(st.get("weekend_day", 1) or 1) != 2
     if is_event_gold_gift or is_unknown_free or (cid == 6 and exp_r == 43):
         return True
     return has_pending_blizzard_shop_ppa_growth(st)
@@ -439,6 +443,31 @@ def get_arashiyama_restock_profile(state: Optional[dict]) -> dict:
         "base_prob": 0.75,
         "restock_tbl": restock_tbl,
     }
+
+
+def can_item_consume_arashiyama_slot(
+    item: Optional[dict],
+    state: Optional[dict],
+    *,
+    profile: Optional[dict] = None,
+) -> bool:
+    """
+    判定在当前 1041 岚山周期内，购买该商品是否真会消耗补货槽：
+    必须同时满足 active、全店 rem_total > 0、商品 orig_price > 0 可补货，且单品尚未达补货上限 (cur_r < per_item_cap)。
+    """
+    if not isinstance(item, dict) or not isinstance(state, dict):
+        return False
+    prof = profile if profile is not None else get_arashiyama_restock_profile(state)
+    if not prof.get("active") or int(prof.get("rem_total", 0) or 0) <= 0:
+        return False
+    if not is_store_item_arashiyama_restockable(item, state):
+        return False
+    iid = int(item.get("id", 0) or 0)
+    if iid <= 0:
+        return False
+    per_cap = int(prof.get("per_item_cap", 2) or 2)
+    cur_r = int((prof.get("restock_tbl") or {}).get(iid, 0) or 0)
+    return cur_r < per_cap
 
 
 def arashiyama_restock_bonus_pct(restock_step: int, profile: dict) -> int:
@@ -975,6 +1004,11 @@ def cap_upgradeable_stamina_buys_for_step(
         for s in store_items_raw
         if int(s.get("id", 0) or 0) > 0
     }
+    store_item_map = {
+        int(s.get("id", 0) or 0): s
+        for s in store_items_raw
+        if int(s.get("id", 0) or 0) > 0
+    }
 
     arashi_prof_cap = get_arashiyama_restock_profile(st)
     arashi_active_cap = bool(arashi_prof_cap.get("active") and int(arashi_prof_cap.get("rem_total", 0)) > 0)
@@ -982,7 +1016,7 @@ def cap_upgradeable_stamina_buys_for_step(
     def _store_item_occupies_arashi_slot(store_it: dict) -> bool:
         if not arashi_active_cap:
             return False
-        return bool(is_store_item_arashiyama_restockable(store_it, st))
+        return bool(can_item_consume_arashiyama_slot(store_it, st, profile=arashi_prof_cap))
 
     def _resolve_item_price(it: dict) -> Optional[int]:
         if it.get("price") is not None:
@@ -1028,7 +1062,7 @@ def cap_upgradeable_stamina_buys_for_step(
         iid_e = int(store_it.get("id", 0) or 0)
         nm_e = clean_store_item_display_name(str(meta_s.get("name") or "")) or f"道具#{iid_e}"
         cnt_s = f"×{cnt_n}" if cnt_n > 1 else ""
-        is_disc_zero_e = bool(is_store_item_arashiyama_restockable(store_it, st))
+        is_disc_zero_e = _store_item_occupies_arashi_slot(store_it)
         if resolved_style == "weekday":
             entry = {
                 "id": iid_e,
@@ -1157,7 +1191,9 @@ def cap_upgradeable_stamina_buys_for_step(
                 if not arashi_active_cap:
                     return False
                 it_i = out[idx_i]
-                return bool(is_store_item_arashiyama_restockable(it_i, st))
+                iid_i = int(it_i.get("id", 0) or 0)
+                shelf_i = store_item_map.get(iid_i) or it_i
+                return bool(can_item_consume_arashiyama_slot(shelf_i, st, profile=arashi_prof_cap))
 
             def _cap_group_to_one(group_idxs: list[int]) -> bool:
                 if not group_idxs:

@@ -900,12 +900,14 @@ def calc_lineup_teammate_ev(
     base_emoji_bonus = eff_total_people * per_person_bonus + extra_pull_bonus_pct
 
     # 『全部表情一致』(Bingo)：主控 + 至少 1 名同伴（队友或经理，总人数 >= 2）即可触发全员同表情共鸣
+    # 713 训实机双向验真（无闪堂 N=236 + 含闪堂 ch6_pull N=477）：Bingo 率随人数严格单调递减，
+    # hc>=3 回归 0.24 后无闪堂（实测 23.5%）与含闪堂（0.24 + 0.245~0.28 ≈ 49%~52%，实测 51.1%）双双对齐
     if head_cnt == 1:
         base_align_prob = 0.31
     elif head_cnt == 2:
         base_align_prob = 0.29
     else:
-        base_align_prob = 0.42
+        base_align_prob = 0.24
     if 1007 in lineup_set:
         scale_1007 = _role_scale(1007)
         lv_1007 = _get_talent_lv(1007, 100701, 5)

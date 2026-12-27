@@ -1241,6 +1241,7 @@ class TestNonTrainingArchetypes(unittest.TestCase):
             props={k: 650 for k in range(101, 107)},
             prop_max={k: 1800 for k in range(101, 107)},
             store_ppa={2: 20, 3: 20},
+            building_levels_by_mat={21: 4, 22: 5, 23: 4},
             store_items=[{"id": 31001, "num": 2, "price": 30}],
         )
         cmds_w3_low = [

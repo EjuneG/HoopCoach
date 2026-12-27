@@ -159,6 +159,7 @@ class TestBlizzardCatalogData(unittest.TestCase):
             31204: {"name": "自选三明治", "cat": "stat", "orig_price": 130, "mode": "rec_2", "per_stat": 40, "gain": 80, "uses_store_ppa": True, "ppa_bucket": 3},
             31206: {"name": "盲盒三明治", "cat": "stat", "orig_price": 60, "mode": "rand_1", "gain": 40, "uses_store_ppa": True, "ppa_bucket": 2},
             31208: {"name": "年货福袋", "cat": "stat", "orig_price": 0, "mode": "rand_1", "gain": 20, "gold_gain": 20, "is_free_gift": True, "uses_store_ppa": True, "ppa_bucket": 4},
+            31212: {"name": "巧克力夹心薄饼", "cat": "stamina", "orig_price": 130, "ps": 120, "stat_delta": 30, "uses_store_ppa": True, "ppa_bucket": 4},
             31223: {"name": "神秘补给箱(随机+30)", "orig_price": 0, "gain": 30, "is_free_gift": True, "uses_store_ppa": True},
             31224: {"name": "神秘补给箱(随机+40)", "orig_price": 0, "gain": 40, "is_free_gift": True, "uses_store_ppa": True, "ppa_bucket": 2},
             31226: {"name": "神秘补给箱(随机+40)", "orig_price": 0, "gain": 40, "is_free_gift": True, "uses_store_ppa": True, "ppa_bucket": 3},

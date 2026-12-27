@@ -150,7 +150,7 @@ BLIZZARD_STORE_ITEM_FALLBACK: dict[int, dict] = {
     31078: {"name": "特调专属饮料++", "cat": "stat", "orig_price": 130},
     31080: {"name": "投射教科书", "cat": "facility", "orig_price": 100, "ps": 0},
     31081: {"name": "投射教科书+", "cat": "facility", "orig_price": 150, "ps": 0},
-    31083: {"name": "双维特调饮", "cat": "stat", "orig_price": 60},
+    31083: {"name": "摇摆专属饮料", "cat": "stat", "orig_price": 60},
     31084: {"name": "双维特调饮+", "cat": "stat", "orig_price": 100},
     31085: {"name": "双维特调饮++", "cat": "stat", "orig_price": 130},
     31087: {"name": "弹跳教科书", "cat": "facility", "orig_price": 100, "ps": 0},
@@ -189,6 +189,7 @@ BLIZZARD_STORE_ITEM_FALLBACK: dict[int, dict] = {
     31204: {"name": "自选三明治", "cat": "stat", "orig_price": 130},
     31206: {"name": "盲盒三明治", "cat": "stat", "orig_price": 60},
     31208: {"name": "年货福袋", "cat": "stat", "orig_price": 0, "is_free_gift": True, "gold_gain": 20},
+    31212: {"name": "巧克力夹心薄饼", "cat": "stamina", "orig_price": 130, "ps": 120, "stat_delta": 30},
     31222: {"name": "买5赠礼(随机+20)", "cat": "stat", "orig_price": 0, "is_free_gift": True},
     31223: {"name": "神秘补给箱(随机+30)", "cat": "stat", "orig_price": 0, "is_free_gift": True},
     31224: {"name": "神秘补给箱(随机+40)", "cat": "stat", "orig_price": 0, "is_free_gift": True},
@@ -553,16 +554,28 @@ def build_blizzard_shop_status_summary(
         else:
             exp_r_now = int(st.get("exp_round", 0) or 0)
             rt_now = int(st.get("round_type", 1) or 1)
-            if exp_r_now >= 43 and deferred_gift_has_ppa and not _has_pending_blizzard_shop_ppa_growth_for_hud(st):
-                reason_text = "等周二刷店前统筹"
+            is_w2_to_w6_sun = 14 <= exp_r_now <= 42 and (exp_r_now - 1) % 7 == 6
+            is_w2_to_w6_sat = (
+                rt_now == 2
+                and 13 <= exp_r_now < 43
+                and not is_w2_to_w6_sun
+                and int(st.get("weekend_day", 1) or 1) == 1
+            )
+            if is_w2_to_w6_sat:
+                reason_text = "周日与商店货架一趟清"
+                deferred_gift_badge = "商店｜赠礼留周日一起领"
+                gift_text = f"0金礼留周日一起领({reason_text})"
             else:
-                reason_text = "等餐车建筑加成" if deferred_gift_has_ppa else "等刷店前事件加成"
-            if exp_r_now <= 8 or exp_r_now >= 43 or rt_now == 2:
-                deferred_gift_badge = "商店｜赠礼留刷店前领"
-                gift_text = f"0金礼留刷店前领({reason_text})"
-            else:
-                deferred_gift_badge = "商店｜赠礼留周末领"
-                gift_text = f"0金礼可留周末领({reason_text})"
+                if exp_r_now >= 43 and deferred_gift_has_ppa and not _has_pending_blizzard_shop_ppa_growth_for_hud(st):
+                    reason_text = "等周二刷店前统筹"
+                else:
+                    reason_text = "等餐车建筑加成" if deferred_gift_has_ppa else "等刷店前事件加成"
+                if exp_r_now <= 8 or exp_r_now >= 43 or rt_now == 2:
+                    deferred_gift_badge = "商店｜赠礼留刷店前领"
+                    gift_text = f"0金礼留刷店前领({reason_text})"
+                else:
+                    deferred_gift_badge = "商店｜赠礼留周末领"
+                    gift_text = f"0金礼可留周末领({reason_text})"
 
     return {
         "buy_cnt": buy_cnt,
@@ -2017,10 +2030,12 @@ def _format_rec_buys_for_hud(
 
 
 def _extract_current_step_compact(bc: str) -> str:
-    """仅截取周末当前步路线文本（遇两天连招的 '➔ ②' / '→ ②' 时截断，防止周六商店角标误抓周日备选购物）。"""
+    """仅截取周末当前步路线文本：遇两天连招的 '➔ ②' / '→ ②' 截断，并剥离跨日延后后缀（'+ 下周一🛒...' / '+ 决赛前🛒...'），防止当日商店角标误抓次日购物。"""
     if not bc:
         return ""
-    return re.split(r"\s*[➔→]\s*②", bc, maxsplit=1)[0]
+    step = re.split(r"\s*[➔→]\s*②", bc, maxsplit=1)[0]
+    step = re.split(r"\s*\+\s*(?:下周一|决赛前)🛒", step, maxsplit=1)[0]
+    return step.strip()
 
 
 def _extract_free_tip_names(free_t: str) -> tuple[bool, list[str]]:
@@ -2201,7 +2216,7 @@ def _build_weekend_stacked_side_specs(
                             shop_items.append(seg_c)
             elif "🛒" in _extract_current_step_compact(wk.get("best_compact") or ""):
                 bc = _extract_current_step_compact(wk.get("best_compact") or "")
-                m_buy = re.search(r"🛒([^+➔→|]+)", bc)
+                m_buy = re.search(r"🛒(.+?)(?=\s+\+\s+|\s+[➔→]\s+|\||$)", bc)
                 if m_buy:
                     buy_s = strip_markup_to_clean_text(m_buy.group(1)).strip()
                     if buy_s:
@@ -2269,7 +2284,7 @@ def _extract_weekend_shop_badge_text(wk: Optional[dict]) -> str:
             parts.append(_truncate_badge_label(cleaned, 24))
     elif "🛒" in _extract_current_step_compact(wk.get("best_compact") or ""):
         bc = _extract_current_step_compact(wk.get("best_compact") or "")
-        m_buy = re.search(r"🛒([^+➔→|]+)", bc)
+        m_buy = re.search(r"🛒(.+?)(?=\s+\+\s+|\s+[➔→]\s+|\||$)", bc)
         if m_buy:
             buy_s = _truncate_badge_label(strip_markup_to_clean_text(m_buy.group(1)), 24)
             if buy_s:
@@ -4368,10 +4383,12 @@ def _is_blizzard_deferred_free_gift_for_hud(it: dict, state: dict, catalog: Opti
         return False
     if (cid == 7 and exp_r >= 43) or (cid == 6 and exp_r >= 48):
         return False
-    if int(state.get("round_type", 1) or 1) == 2 and exp_r not in (6, 7):
+    if 14 <= exp_r <= 42 and (exp_r - 1) % 7 == 6:
         return False
-    if 13 <= exp_r <= 42 and (exp_r - 1) % 7 == 6:
-        return False
+    if int(state.get("round_type", 1) or 1) == 2:
+        if exp_r in (6, 7):
+            return True
+        return int(state.get("weekend_day", 1) or 1) != 2
     if is_event_gold_gift or is_unknown_free or (cid == 6 and exp_r == 43):
         return True
     return _has_pending_blizzard_shop_ppa_growth_for_hud(state)
