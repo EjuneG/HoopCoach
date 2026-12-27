@@ -1621,6 +1621,7 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
                 "id": st_it["id"],
                 "count": take_n,
                 "cat": "stamina",
+                "price": int(st_it["price"]),
                 "is_gamble": is_gamb,
                 "reason": f"{'先赌回体' if is_gamb else '周末回体'}({st_it['name']}{cnt_s})",
             })

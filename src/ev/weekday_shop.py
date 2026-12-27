@@ -2294,7 +2294,9 @@ def extract_weekday_shop_items(
     ordered_items = order_items_for_arashiyama_restock(
         out, state, strategy=strategy, avail_gold=gold, is_final=False
     )
-    return cap_upgradeable_stamina_buys_for_step(ordered_items, state, is_final=False)
+    return cap_upgradeable_stamina_buys_for_step(
+        ordered_items, state, is_final=False, entry_style="weekday"
+    )
 
 
 def extract_weekday_shop_badge(

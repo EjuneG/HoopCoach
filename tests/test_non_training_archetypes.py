@@ -1549,6 +1549,127 @@ class TestNonTrainingArchetypes(unittest.TestCase):
         self.assertEqual(pots_h[0]["count"], 1, f"带羽田周末应先推 1 瓶: {pots_h}")
         self.assertNotIn("×", str(pots_h[0].get("reason") or ""))
 
+        # 4) 回归（2026-12-27 雪原 W2 周日实机）：主力 1011 羽田 + 0 金名雪精力饮料 (31000, cat="stamina") + 30 金苦味饮料 (31073)
+        #    必须先领 1 瓶 0 金精力饮料看升阶结果并延后 30 金扣属性苦味饮料，绝不能因回体量 +80 > +20 反而剪掉免费精力饮料
+        st_blz_free_vs_bitter = _make_state(
+            main_id=1011,
+            teammates=[1038, 1019, 1041, 1045],
+            exp_round=14,
+            round_no=14,
+            round_type=2,
+            weekend_day=2,
+            ps=36,
+            gold=92,
+            store_items=[
+                {"id": 31073, "num": 1, "price": 30},
+                {"id": 31000, "num": 2, "price": 0},
+                {"id": 31120, "num": 1, "price": 15},
+                {"id": 31212, "num": 1, "price": 100},
+            ],
+        )
+        st_blz_free_vs_bitter["chapter_cfg_id"] = 6
+        # 4a. 纯函数（即使 item 未显式传 price 字段也能回查货架价认出 0 金 31000）
+        wk_pair_no_price = [
+            {"id": 31120, "count": 1, "cat": "stat", "reason": "周末投资(+18运控)"},
+            {"id": 31000, "count": 1, "cat": "stamina", "is_gamble": False, "reason": "周末回体(精力饮料)"},
+            {"id": 31073, "count": 1, "cat": "stamina", "is_gamble": False, "reason": "周末回体(苦味饮料)"},
+        ]
+        out_fb = ev.cap_upgradeable_stamina_buys_for_step(wk_pair_no_price, st_blz_free_vs_bitter)
+        self.assertEqual(
+            [(x["id"], x["count"]) for x in out_fb],
+            [(31120, 1), (31000, 1)],
+            f"0 金精力饮料应优先于 30 金苦味饮料保留: {out_fb}",
+        )
+        # 4b. 0 金满阶不可升阶稳药 ×2（整组无任何可升阶项）绝不误截成 ×1
+        max_free_x2 = [{"id": 31002, "count": 2, "cat": "stamina", "price": 0, "is_gamble": False}]
+        self.assertEqual(
+            ev.cap_upgradeable_stamina_buys_for_step(max_free_x2, st_blz_free_vs_bitter)[0]["count"],
+            2,
+        )
+        # 4c. 端到端雪原 W2 周日复现：recommended_shop_buys 必推荐 0 金 31000，绝不跳过免费饮料先推 30 金苦味饮料
+        wk_blz = ev.evaluate_weekend_and_shop(st_blz_free_vs_bitter, st_strat)
+        rec_ids = [int(b.get("id", 0)) for b in (wk_blz.get("recommended_shop_buys") or [])]
+        self.assertIn(31000, rec_ids, f"雪原 W2 周日应优先推 0 金精力饮料: {wk_blz.get('recommended_shop_buys')}")
+        self.assertNotIn(31073, rec_ids, f"先领 0 金精力饮料看升阶前应延后 30 金苦味饮料: {wk_blz.get('recommended_shop_buys')}")
+
+        # 5) 规则 A（刷店前夜 + 不占岚山余槽 + 羽田 0 金免费博升阶前置）：
+        #    领完第 1 瓶未升阶后 ps=56，DP 静态算 56+80=130 原本只推 31073 苦味饮料；
+        #    在岚山 6/6 已满（不占余槽）时必须前置货架剩余 1 瓶 0 金 31000 博升阶、暂缓 31073；
+        #    但若岚山还有余槽或非刷店前夜（周六 R13），绝不误触发！
+        st_ps56_full_arashi = dict(
+            st_blz_free_vs_bitter,
+            ps=56,
+            store_items=[
+                {"id": 31073, "num": 1, "price": 30},
+                {"id": 31000, "num": 1, "price": 0},
+                {"id": 31120, "num": 1, "price": 15},
+            ],
+            item_restock_tbl={31125: 2, 31128: 2, 31027: 1, 31120: 1},
+        )
+        wk_a_on = ev.evaluate_weekend_and_shop(st_ps56_full_arashi, st_strat)
+        ids_a_on = [int(b.get("id", 0)) for b in (wk_a_on.get("recommended_shop_buys") or [])]
+        self.assertIn(31000, ids_a_on, f"规则 A 应在岚山满补且刷店前夜前置 0 金 31000 博升阶: {wk_a_on.get('recommended_shop_buys')}")
+        self.assertNotIn(31073, ids_a_on, f"规则 A 应暂缓 30 金苦味饮料: {wk_a_on.get('recommended_shop_buys')}")
+
+        # 岚山仍有余槽（used=0 < 6）：31000 占槽，规则 A 必须拦截不烧岚山补货槽
+        st_ps56_arashi_avail = dict(st_ps56_full_arashi, item_restock_tbl={})
+        out_a_slot_guard = ev.cap_upgradeable_stamina_buys_for_step(
+            [{"id": 31073, "count": 1, "cat": "stamina", "price": 30, "is_gamble": False}],
+            st_ps56_arashi_avail,
+            entry_style="weekend",
+        )
+        self.assertEqual([x["id"] for x in out_a_slot_guard], [31073])
+
+        # 周六 R13 非刷店前夜：规则 A 必须拦截不提前透支活期血库
+        st_ps56_sat = dict(st_ps56_full_arashi, exp_round=13, round=13, weekend_day=1)
+        out_a_sat_guard = ev.cap_upgradeable_stamina_buys_for_step(
+            [{"id": 31073, "count": 1, "cat": "stamina", "price": 30, "is_gamble": False}],
+            st_ps56_sat,
+            entry_style="weekend",
+        )
+        self.assertEqual([x["id"] for x in out_a_sat_guard], [31073])
+
+        # 6) 规则 B（刷店前夜 + 不占岚山余槽 + 满体零成本凑计数：雪原补给箱 <60 / 日向 1047 返现未满）：
+        st_full_cnt = dict(
+            st_ps56_full_arashi,
+            ps=130,
+            normal_store_buy_cnt=27,
+            store_items=[{"id": 31000, "num": 2, "price": 0}],
+        )
+        wk_b_on = ev.evaluate_weekend_and_shop(st_full_cnt, st_strat)
+        buys_b_on = wk_b_on.get("recommended_shop_buys") or []
+        self.assertTrue(
+            any(int(b.get("id", 0)) == 31000 and int(b.get("count", 0)) == 2 and b.get("cat") == "free" for b in buys_b_on),
+            f"规则 B 应在满体+岚山满补+刷店前夜白嫖 0 金 31000×2 凑补给箱计数: {buys_b_on}",
+        )
+
+        # 岚山仍有余槽时：满体 31000 占槽，规则 B 必须拦截
+        st_full_slot_guard = dict(st_full_cnt, item_restock_tbl={})
+        wk_b_slot_guard = ev.evaluate_weekend_and_shop(st_full_slot_guard, st_strat)
+        self.assertNotIn(31000, [int(b.get("id", 0)) for b in (wk_b_slot_guard.get("recommended_shop_buys") or [])])
+
+        # 老剧本无日向 1047 满体买单末日：无计数收益，规则 B 不误推满体 0 金精力饮料
+        st_old_full = _make_state(
+            main_id=1011,
+            teammates=[1038, 1006, 1019],
+            exp_round=14,
+            round_no=14,
+            round_type=2,
+            weekend_day=2,
+            ps=130,
+            gold=200,
+            store_items=[{"id": 1001, "num": 2, "price": 0}],
+        )
+        self.assertEqual(
+            ev.cap_upgradeable_stamina_buys_for_step([], st_old_full, entry_style="weekend"),
+            [],
+        )
+
+        # 老剧本带 1047 日向巡（返现未满上限）在刷店前夜满体：规则 B 放行白嫖 0 金 1001 凑返现
+        st_old_hinata = dict(st_old_full, teammate_char_ids=[1038, 1006, 1047], normal_store_buy_cnt=2)
+        out_hinata = ev.cap_upgradeable_stamina_buys_for_step([], st_old_hinata, entry_style="weekend")
+        self.assertEqual([(x["id"], x["count"], x["cat"]) for x in out_hinata], [(1001, 2, "free")])
+
 
 if __name__ == "__main__":
     unittest.main()

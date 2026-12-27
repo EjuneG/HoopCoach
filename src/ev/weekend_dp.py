@@ -3467,10 +3467,12 @@ def solve_weekend_dp_routes(
             avail_gold=gold,
             is_final=is_final_single_weekend,
         )
+    if not is_final_single_weekend:
         recommended_shop_buys = cap_upgradeable_stamina_buys_for_step(
             recommended_shop_buys,
             state,
-            is_final=is_final_single_weekend,
+            is_final=False,
+            entry_style="weekend",
         )
 
     return {

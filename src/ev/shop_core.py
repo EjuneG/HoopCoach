@@ -904,153 +904,426 @@ def clean_single_buy_reason(reason: str) -> str:
     return re.sub(r"×\d+", "", reason)
 
 
+def _is_free_stamina_expiring_window(state: Optional[dict]) -> bool:
+    """判定当前是否为商店次日刷新或买单末日（0 金精力药明天即过期作废的最后窗口）。"""
+    if not isinstance(state, dict):
+        return False
+    active_states = state.get("active_states") or set()
+    state_rounds = state.get("state_rounds") or {}
+    free_spree_last_day = (377 in active_states) and (int(state_rounds.get(377, 1) or 1) <= 1)
+    return bool(is_shop_refresh_eve(state) or free_spree_last_day)
+
+
+def has_zero_gold_buy_count_benefit(state: Optional[dict]) -> bool:
+    """
+    判定当前领 1 件 0 金无负属性商品是否具备真实商店计数收益：
+    1) 1047 日向巡『每买 3 件返 30 零用钱』尚未达到本局返现上限；
+    2) 雪原剧本累计购买件数尚未打满 5 / 15 / 30 / 60 件神秘补给箱上限。
+    """
+    if not isinstance(state, dict):
+        return False
+    cnt = max(0, int(state.get("normal_store_buy_cnt", 0) or 0))
+    hinata_cap = get_hinata_rebate_cap(state)
+    if hinata_cap > 0 and (cnt // 3) * 30 < hinata_cap:
+        return True
+    if is_blizzard_chapter(state) and cnt < 60:
+        return True
+    return False
+
+
 def cap_upgradeable_stamina_buys_for_step(
     items: list[dict],
     state: Optional[dict],
     *,
     is_final: bool = False,
+    entry_style: Optional[str] = None,
 ) -> list[dict]:
     """
-    带商店道具概率升阶（1011 羽田 / 1023 清水）时的精力药单步防溢出收口：
-    - 仅作用于最终输出给玩家的当前下单清单（在 DP 估值与岚山补货预算预留之后执行），
-      不破坏低体救场、周末路线 EV 与药水预算预留；
-    - 决赛日清仓（is_final=True）买酸奶纯为属性，不限购；
-    - 平日/周末当推荐买药包含可升阶精力药且总瓶数 > 1（同款 ×2/×3 或多款拼单）时，
-      先只推荐买 1 瓶（买完日志实时刷新体力，若升阶即可省钱防溢出，未升阶自动续推下一瓶）；
-    - 若同时含赌狗药与备选稳药，分别把各自组内可升阶精力药收敛为先买 1 瓶。
+    精力药单步下单收口（不污染 DP 估值与路线比价，仅作用于最终输出给玩家的当前下单清单）：
+    1. 带商店道具概率升阶（1011 羽田 / 1023 清水）时：
+       - 若刷店前最后窗口（W2~W6 周日 / W1 R09 / R44 / 买单末日）未满体且 DP 已决定买付费或扣属性精力药，
+         但货架上仍有未入选的「0 金、无负属性、可升阶且不占岚山余槽」精力药，先领 1 瓶博升阶并暂缓付费/扣属性药；
+       - 多瓶可升阶精力药拼单（含 0 金与付费混合）先推 1 瓶（0 金无负属性药绝对优先于付费/扣属性药），
+         买完刷新体力后再按余缺续推；赌狗药与备选稳药各自收敛至先买 1 瓶；
+    2. 刷店前最后窗口零成本凑计数（规则 B，严守不占岚山余槽 + 0 金无负属性 + 非比赛日 + 存在日向返现或雪原补给箱计数收益）：
+       - 避免即将刷新作废的 0 金无负属性精力药被白白浪费；若当前正有未满体升阶单步挂起则暂缓追加，待该瓶刷新后再续推；
+    3. 决赛日清仓（is_final=True）走专用终局背包求解，直接原样放行。
     """
-    if is_final or not items or not has_shop_item_upgrade_chance(state):
+    if is_final:
         return list(items)
+
+    st = state if isinstance(state, dict) else {}
+    has_upgrade_chance = has_shop_item_upgrade_chance(st)
+    expiring_window = _is_free_stamina_expiring_window(st)
+
+    if entry_style is None:
+        if any("kind" in it for it in items):
+            resolved_style = "weekday"
+        elif any("cat" in it for it in items):
+            resolved_style = "weekend"
+        else:
+            resolved_style = "weekend" if int(st.get("round_type", 1) or 1) == 2 else "weekday"
+    else:
+        resolved_style = entry_style
+
+    store_items_raw = [
+        s for s in (st.get("store_items") or [])
+        if isinstance(s, dict) and is_store_item_buyable(s)
+    ]
+    store_price_map = {
+        int(s.get("id", 0) or 0): int(s.get("price", 0) or 0)
+        for s in store_items_raw
+        if int(s.get("id", 0) or 0) > 0
+    }
+
+    arashi_prof_cap = get_arashiyama_restock_profile(st)
+    arashi_active_cap = bool(arashi_prof_cap.get("active") and int(arashi_prof_cap.get("rem_total", 0)) > 0)
+
+    def _store_item_occupies_arashi_slot(store_it: dict) -> bool:
+        if not arashi_active_cap:
+            return False
+        return bool(is_store_item_arashiyama_restockable(store_it, st))
+
+    def _resolve_item_price(it: dict) -> Optional[int]:
+        if it.get("price") is not None:
+            try:
+                return int(it.get("price"))
+            except (TypeError, ValueError):
+                pass
+        iid_p = int(it.get("id", 0) or 0)
+        if iid_p in store_price_map:
+            return store_price_map[iid_p]
+        kind_p = str(it.get("kind") or it.get("cat") or "")
+        if kind_p in ("free", "free_urgent"):
+            return 0
+        return None
 
     def _is_gamble_entry(it: dict) -> bool:
         if bool(it.get("is_gamble")) or str(it.get("kind") or "") == "gamble_pot":
             return True
-        meta_g = get_store_item_meta(int(it.get("id", 0) or 0), state) or {}
+        meta_g = get_store_item_meta(int(it.get("id", 0) or 0), st) or {}
         return bool(meta_g.get("is_gamble"))
 
-    free_stamina_idxs: list[int] = []
-    gamble_idxs: list[int] = []
-    safe_stamina_idxs: list[int] = []
+    def _get_stamina_meta(iid_s: int, eff_price: Optional[int]) -> Optional[dict]:
+        p_lookup = 0 if eff_price is None else eff_price
+        meta_s = get_stamina_potion_meta(iid_s, p_lookup, st) or get_store_item_meta(iid_s, st)
+        if meta_s and meta_s.get("cat") == "stamina":
+            return meta_s
+        return None
 
-    for idx, it in enumerate(items):
-        iid = int(it.get("id", 0) or 0)
-        kind_or_cat = str(it.get("kind") or it.get("cat") or "")
-        if kind_or_cat in ("free", "free_urgent"):
-            if is_upgradeable_stamina_store_item(iid, state):
-                free_stamina_idxs.append(idx)
-        elif kind_or_cat in STAMINA_BUY_KINDS:
-            if _is_gamble_entry(it):
-                gamble_idxs.append(idx)
-            else:
-                safe_stamina_idxs.append(idx)
-
-    drop_idxs: set[int] = set()
-    cap_one_idxs: set[int] = set()
-
-    arashi_prof_cap = get_arashiyama_restock_profile(state)
-    arashi_active_cap = bool(arashi_prof_cap.get("active") and int(arashi_prof_cap.get("rem_total", 0)) > 0)
-
-    def _idx_occupies_arashi_slot(idx_i: int) -> bool:
-        if not arashi_active_cap:
+    def _is_non_negative_stamina_entry(iid_s: int, eff_price: Optional[int]) -> bool:
+        meta_s = _get_stamina_meta(iid_s, eff_price)
+        if not meta_s:
             return False
-        it_i = items[idx_i]
-        return bool(is_store_item_arashiyama_restockable(it_i, state))
+        return float(meta_s.get("stat_delta", 0) or 0) >= 0.0
 
-    def _cap_group_to_one(group_idxs: list[int]) -> bool:
-        if not group_idxs:
-            return False
-        tot_qty = sum(max(1, int(items[i].get("count", 1) or 1)) for i in group_idxs)
-        upg_idxs = [i for i in group_idxs if is_upgradeable_stamina_store_item(int(items[i].get("id", 0) or 0), state)]
-        if tot_qty <= 1 or not upg_idxs:
-            return False
-        # 0 金白神特制饮料 (30043..30049) 不升阶、不占岚山补货槽且单瓶大回体：
-        # 与可升阶精力饮料（如名雪 0 金 31000）拼单时，优先先喝白神特制饮料定格大部分缺口，刷新体力后再按余缺决定是否动用可升阶药。
-        shira_free_idxs = [
-            i for i in group_idxs
-            if int(items[i].get("id", 0) or 0) in SHIRAKAMI_SPECIAL_DRINK_PS
-            and int(items[i].get("price", 0) or 0) == 0
-        ]
-        if shira_free_idxs:
-            keep_idx = min(
-                shira_free_idxs,
-                key=lambda i: stamina_item_upgrade_sort_key(int(items[i].get("id", 0) or 0), state, i),
-            )
+    def _make_step_free_stamina_entry(
+        store_it: dict,
+        meta_s: dict,
+        cnt_n: int,
+        *,
+        as_free_count: bool,
+        step_one_flag: bool,
+    ) -> dict:
+        iid_e = int(store_it.get("id", 0) or 0)
+        nm_e = clean_store_item_display_name(str(meta_s.get("name") or "")) or f"道具#{iid_e}"
+        cnt_s = f"×{cnt_n}" if cnt_n > 1 else ""
+        is_disc_zero_e = bool(is_store_item_arashiyama_restockable(store_it, st))
+        if resolved_style == "weekday":
+            entry = {
+                "id": iid_e,
+                "kind": ("free_urgent" if as_free_count else "potion"),
+                "name": nm_e,
+                "count": cnt_n,
+                "price": 0,
+                "note": ("0金凑计数" if as_free_count else "0金博升阶"),
+                "is_gamble": False,
+                "breaks_reserve": False,
+                "is_discounted_zero": is_disc_zero_e if arashi_active_cap else False,
+            }
         else:
-            has_slot_in_group = arashi_active_cap and any(_idx_occupies_arashi_slot(i) for i in group_idxs)
-            non_slot_idxs = [i for i in group_idxs if not _idx_occupies_arashi_slot(i)] if has_slot_in_group else []
-            shira_super_zero_idxs = [
-                i for i in group_idxs
-                if int(items[i].get("id", 0) or 0) in SHIRAKAMI_SUPER_DRINK_PS
-                and int(items[i].get("price", 0) or 0) == 0
-            ]
-            pool_pick = non_slot_idxs if non_slot_idxs else (shira_super_zero_idxs if shira_super_zero_idxs else upg_idxs)
-            keep_idx = min(
-                pool_pick,
-                key=lambda i: stamina_item_upgrade_sort_key(int(items[i].get("id", 0) or 0), state, i),
-            )
-        cap_one_idxs.add(keep_idx)
-        for i in group_idxs:
-            if i != keep_idx:
-                drop_idxs.add(i)
-        return True
+            entry = {
+                "id": iid_e,
+                "count": cnt_n,
+                "cat": ("free" if as_free_count else "stamina"),
+                "price": 0,
+                "is_gamble": False,
+                "is_discounted_zero": is_disc_zero_e if arashi_active_cap else False,
+                "reason": (
+                    f"0金凑计数({nm_e}{cnt_s})"
+                    if as_free_count
+                    else f"先领0金博升阶({nm_e})"
+                ),
+            }
+        if step_one_flag:
+            entry["step_buy_one_for_upgrade"] = True
+        return entry
 
-    # 1. 若有 0 金可升阶精力药，先领 1 瓶看升阶结果，延后其余免费/付费精力药避免白溢体或花冤枉钱
-    #    （若同清单已含 0 金不占槽白神特制饮料，仍绝对优先先喝白神特制饮料；其次若全占槽，优先 0 金定额大回体超·白神特制饮料）
-    if free_stamina_idxs:
-        all_stamina_idxs = free_stamina_idxs + gamble_idxs + safe_stamina_idxs
-        tot_all_stamina = sum(
-            max(1, int(items[i].get("count", 1) or 1))
-            for i in all_stamina_idxs
-        )
-        if tot_all_stamina > 1:
-            shira_all_idxs = [
-                i for i in all_stamina_idxs
-                if int(items[i].get("id", 0) or 0) in SHIRAKAMI_SPECIAL_DRINK_PS
-                and int(items[i].get("price", 0) or 0) == 0
-            ]
-            shira_super_all_idxs = [
-                i for i in all_stamina_idxs
-                if int(items[i].get("id", 0) or 0) in SHIRAKAMI_SUPER_DRINK_PS
-                and int(items[i].get("price", 0) or 0) == 0
-            ]
-            if shira_all_idxs:
-                keep_f = min(
-                    shira_all_idxs,
-                    key=lambda i: stamina_item_upgrade_sort_key(int(items[i].get("id", 0) or 0), state, i),
+    def _find_shelf_zero_gold_non_slot_stamina(*, upgradeable_only: bool = False) -> list[tuple[dict, dict]]:
+        cands: list[tuple[dict, dict]] = []
+        for s_it in store_items_raw:
+            iid_s = int(s_it.get("id", 0) or 0)
+            num_s = int(s_it.get("num", 0) or 0)
+            price_s = int(s_it.get("price", 0) or 0)
+            if iid_s <= 0 or num_s <= 0 or price_s != 0:
+                continue
+            if _store_item_occupies_arashi_slot(s_it):
+                continue
+            meta_s = _get_stamina_meta(iid_s, 0)
+            if not meta_s:
+                continue
+            if bool(meta_s.get("is_gamble", False)):
+                continue
+            if float(meta_s.get("stat_delta", 0) or 0) < 0.0:
+                continue
+            if upgradeable_only and not is_upgradeable_stamina_store_item(iid_s, st):
+                continue
+            cands.append((s_it, meta_s))
+        cands.sort(key=lambda pair: stamina_item_upgrade_sort_key(int(pair[0].get("id", 0) or 0), st, 0))
+        return cands
+
+    out: list[dict] = [dict(it) for it in items]
+
+    ps_now = int(st.get("ps", 130) or 0)
+    ps_cap = get_ps_max(st)
+    is_below_cap = (ps_cap - ps_now) >= 8
+
+    # ===== 阶段 1：带羽田/清水时的单步防升阶收口（含规则 A：刷店前夜 0 金不占槽可升阶精力药前置博升阶） =====
+    if has_upgrade_chance and out:
+        free_stamina_idxs: list[int] = []
+        gamble_idxs: list[int] = []
+        safe_stamina_idxs: list[int] = []
+        paid_or_neg_stamina_idxs: list[int] = []
+
+        for idx, it in enumerate(out):
+            iid = int(it.get("id", 0) or 0)
+            kind_or_cat = str(it.get("kind") or it.get("cat") or "")
+            eff_price = _resolve_item_price(it)
+            if kind_or_cat in ("free", "free_urgent"):
+                if _is_non_negative_stamina_entry(iid, 0) or is_upgradeable_stamina_store_item(iid, st):
+                    free_stamina_idxs.append(idx)
+            elif kind_or_cat in STAMINA_BUY_KINDS:
+                if _is_gamble_entry(it):
+                    gamble_idxs.append(idx)
+                    paid_or_neg_stamina_idxs.append(idx)
+                elif eff_price == 0 and _is_non_negative_stamina_entry(iid, 0):
+                    # 周末 DP（cat="stamina"）与平日救训中真实售价为 0 金的无负属性稳药（如名雪折 0 金精力饮料、白神特制饮料），
+                    # 统一归入 free_stamina_idxs：有概率升阶时必先领 0 金药看升阶结果，严禁被同组高回体付费/扣属性药（如苦味饮料）误剪。
+                    free_stamina_idxs.append(idx)
+                else:
+                    safe_stamina_idxs.append(idx)
+                    meta_ck = _get_stamina_meta(iid, eff_price)
+                    stat_d_ck = float((meta_ck or {}).get("stat_delta", 0) or 0)
+                    if (eff_price is not None and eff_price > 0) or stat_d_ck < 0.0:
+                        paid_or_neg_stamina_idxs.append(idx)
+
+        # 规则 A：刷店前最后窗口 + 未满体 + 清单已决定买付费/扣属性精力药 + 货架仍有未选中的 0 金不占岚山余槽可升阶稳药
+        # 先领 1 瓶 0 金药博羽田/清水升阶，暂缓付费/扣属性药（最坏没升阶终态与原方案完全一致，升阶则省钱且免吃负属性）
+        injected_rule_a = False
+        if (
+            expiring_window
+            and is_below_cap
+            and (not free_stamina_idxs)
+            and paid_or_neg_stamina_idxs
+        ):
+            opt_cands = _find_shelf_zero_gold_non_slot_stamina(upgradeable_only=True)
+            if opt_cands:
+                pick_store_it, pick_meta = opt_cands[0]
+                first_paid_idx = min(paid_or_neg_stamina_idxs)
+                drop_paid_set = set(gamble_idxs) | set(safe_stamina_idxs)
+                new_out_a: list[dict] = []
+                for idx, it in enumerate(out):
+                    if idx == first_paid_idx:
+                        new_out_a.append(
+                            _make_step_free_stamina_entry(
+                                pick_store_it,
+                                pick_meta,
+                                1,
+                                as_free_count=False,
+                                step_one_flag=True,
+                            )
+                        )
+                    if idx in drop_paid_set:
+                        continue
+                    new_out_a.append(it)
+                out = new_out_a
+                injected_rule_a = True
+
+        if not injected_rule_a:
+            drop_idxs: set[int] = set()
+            cap_one_idxs: set[int] = set()
+
+            def _idx_occupies_arashi_slot(idx_i: int) -> bool:
+                if not arashi_active_cap:
+                    return False
+                it_i = out[idx_i]
+                return bool(is_store_item_arashiyama_restockable(it_i, st))
+
+            def _cap_group_to_one(group_idxs: list[int]) -> bool:
+                if not group_idxs:
+                    return False
+                tot_qty = sum(max(1, int(out[i].get("count", 1) or 1)) for i in group_idxs)
+                upg_idxs = [i for i in group_idxs if is_upgradeable_stamina_store_item(int(out[i].get("id", 0) or 0), st)]
+                if tot_qty <= 1 or not upg_idxs:
+                    return False
+                # 0 金白神特制饮料 (30043..30049) 不升阶、不占岚山补货槽且单瓶大回体：
+                # 与可升阶精力饮料（如名雪 0 金 31000）拼单时，优先先喝白神特制饮料定格大部分缺口，刷新体力后再按余缺决定是否动用可升阶药。
+                shira_free_idxs = [
+                    i for i in group_idxs
+                    if int(out[i].get("id", 0) or 0) in SHIRAKAMI_SPECIAL_DRINK_PS
+                    and _resolve_item_price(out[i]) == 0
+                ]
+                if shira_free_idxs:
+                    keep_idx = min(
+                        shira_free_idxs,
+                        key=lambda i: stamina_item_upgrade_sort_key(int(out[i].get("id", 0) or 0), st, i),
+                    )
+                else:
+                    has_slot_in_group = arashi_active_cap and any(_idx_occupies_arashi_slot(i) for i in group_idxs)
+                    non_slot_idxs = [i for i in group_idxs if not _idx_occupies_arashi_slot(i)] if has_slot_in_group else []
+                    shira_super_zero_idxs = [
+                        i for i in group_idxs
+                        if int(out[i].get("id", 0) or 0) in SHIRAKAMI_SUPER_DRINK_PS
+                        and _resolve_item_price(out[i]) == 0
+                    ]
+                    pool_pick = non_slot_idxs if non_slot_idxs else (shira_super_zero_idxs if shira_super_zero_idxs else upg_idxs)
+                    keep_idx = min(
+                        pool_pick,
+                        key=lambda i: stamina_item_upgrade_sort_key(int(out[i].get("id", 0) or 0), st, i),
+                    )
+                cap_one_idxs.add(keep_idx)
+                for i in group_idxs:
+                    if i != keep_idx:
+                        drop_idxs.add(i)
+                return True
+
+            # 1. 若含 0 金无负属性精力药且整组存在可升阶精力药，先领 1 瓶 0 金药看升阶结果，延后其余免费/付费精力药避免白溢体或花冤枉钱
+            #    （同清单内优先级：0 金不占槽白神特制饮料 > 0 金不占岚山槽药 > 0 金超·白神特制饮料 > 其余 0 金无负属性精力药）
+            if free_stamina_idxs:
+                all_stamina_idxs = free_stamina_idxs + gamble_idxs + safe_stamina_idxs
+                tot_all_stamina = sum(
+                    max(1, int(out[i].get("count", 1) or 1))
+                    for i in all_stamina_idxs
                 )
-            elif shira_super_all_idxs:
-                keep_f = min(
-                    shira_super_all_idxs,
-                    key=lambda i: stamina_item_upgrade_sort_key(int(items[i].get("id", 0) or 0), state, i),
+                has_any_upgradeable = any(
+                    is_upgradeable_stamina_store_item(int(out[i].get("id", 0) or 0), st)
+                    for i in all_stamina_idxs
                 )
+                if tot_all_stamina > 1 and has_any_upgradeable:
+                    shira_all_idxs = [
+                        i for i in all_stamina_idxs
+                        if int(out[i].get("id", 0) or 0) in SHIRAKAMI_SPECIAL_DRINK_PS
+                        and _resolve_item_price(out[i]) == 0
+                    ]
+                    non_slot_free_idxs = (
+                        [i for i in free_stamina_idxs if not _idx_occupies_arashi_slot(i)]
+                        if (arashi_active_cap and any(_idx_occupies_arashi_slot(i) for i in free_stamina_idxs))
+                        else []
+                    )
+                    shira_super_all_idxs = [
+                        i for i in all_stamina_idxs
+                        if int(out[i].get("id", 0) or 0) in SHIRAKAMI_SUPER_DRINK_PS
+                        and _resolve_item_price(out[i]) == 0
+                    ]
+                    if shira_all_idxs:
+                        keep_f = min(
+                            shira_all_idxs,
+                            key=lambda i: stamina_item_upgrade_sort_key(int(out[i].get("id", 0) or 0), st, i),
+                        )
+                    elif non_slot_free_idxs:
+                        keep_f = min(
+                            non_slot_free_idxs,
+                            key=lambda i: stamina_item_upgrade_sort_key(int(out[i].get("id", 0) or 0), st, i),
+                        )
+                    elif shira_super_all_idxs:
+                        keep_f = min(
+                            shira_super_all_idxs,
+                            key=lambda i: stamina_item_upgrade_sort_key(int(out[i].get("id", 0) or 0), st, i),
+                        )
+                    else:
+                        keep_f = min(
+                            free_stamina_idxs,
+                            key=lambda i: stamina_item_upgrade_sort_key(int(out[i].get("id", 0) or 0), st, i),
+                        )
+                    cap_one_idxs.add(keep_f)
+                    for i in all_stamina_idxs:
+                        if i != keep_f:
+                            drop_idxs.add(i)
             else:
-                keep_f = min(
-                    free_stamina_idxs,
-                    key=lambda i: stamina_item_upgrade_sort_key(int(items[i].get("id", 0) or 0), state, i),
-                )
-            cap_one_idxs.add(keep_f)
-            for i in all_stamina_idxs:
-                if i != keep_f:
-                    drop_idxs.add(i)
-    else:
-        # 2. 付费精力药：赌狗药与稳药各自按组收敛至先买 1 瓶
-        _cap_group_to_one(gamble_idxs)
-        _cap_group_to_one(safe_stamina_idxs)
+                # 2. 付费精力药：赌狗药与稳药各自按组收敛至先买 1 瓶
+                _cap_group_to_one(gamble_idxs)
+                _cap_group_to_one(safe_stamina_idxs)
 
-    if not drop_idxs and not cap_one_idxs:
-        return list(items)
+            if drop_idxs or cap_one_idxs:
+                filtered_out: list[dict] = []
+                for idx, it in enumerate(out):
+                    if idx in drop_idxs:
+                        continue
+                    it_cp = dict(it)
+                    if idx in cap_one_idxs:
+                        it_cp["count"] = 1
+                        it_cp["step_buy_one_for_upgrade"] = True
+                        if isinstance(it_cp.get("reason"), str):
+                            it_cp["reason"] = clean_single_buy_reason(it_cp["reason"])
+                    filtered_out.append(it_cp)
+                out = filtered_out
 
-    out: list[dict] = []
-    for idx, it in enumerate(items):
-        if idx in drop_idxs:
-            continue
-        it_cp = dict(it)
-        if idx in cap_one_idxs:
-            it_cp["count"] = 1
-            it_cp["step_buy_one_for_upgrade"] = True
-            if isinstance(it_cp.get("reason"), str):
-                it_cp["reason"] = clean_single_buy_reason(it_cp["reason"])
-        out.append(it_cp)
+    # ===== 阶段 2（规则 B）：刷店前最后窗口零成本凑计数（严守不占岚山余槽 + 0 金无负属性 + 非比赛日） =====
+    exp_r_b = infer_exp_round(st)
+    has_pending_upgrade_step = any(bool(it.get("step_buy_one_for_upgrade")) for it in out)
+    if (
+        expiring_window
+        and (not is_match_day_round(st, exp_r_b))
+        and (not has_pending_upgrade_step)
+        and has_zero_gold_buy_count_benefit(st)
+        and store_items_raw
+    ):
+        free_cnt_cands = _find_shelf_zero_gold_non_slot_stamina(upgradeable_only=False)
+        if free_cnt_cands:
+            planned_qty_by_id: dict[int, int] = {}
+            planned_idx_by_id: dict[int, int] = {}
+            for idx, it in enumerate(out):
+                iid_p = int(it.get("id", 0) or 0)
+                if iid_p > 0:
+                    planned_qty_by_id[iid_p] = planned_qty_by_id.get(iid_p, 0) + max(1, int(it.get("count", 1) or 1))
+                    if iid_p not in planned_idx_by_id:
+                        planned_idx_by_id[iid_p] = idx
+            for s_it, meta_s in free_cnt_cands:
+                iid_s = int(s_it.get("id", 0) or 0)
+                num_s = max(0, int(s_it.get("num", 0) or 0))
+                cur_q = planned_qty_by_id.get(iid_s, 0)
+                rem_q = num_s - cur_q
+                if rem_q <= 0:
+                    continue
+                is_upg_s = is_upgradeable_stamina_store_item(iid_s, st)
+                # 未满体且带羽田/清水遇到可升阶 0 金药：仍遵循单步领 1 瓶防溢体（已有 1 瓶就不追加第 2 瓶，领完刷新再继续）
+                if has_upgrade_chance and is_below_cap and is_upg_s:
+                    if cur_q >= 1:
+                        continue
+                    out.append(
+                        _make_step_free_stamina_entry(
+                            s_it,
+                            meta_s,
+                            1,
+                            as_free_count=True,
+                            step_one_flag=True,
+                        )
+                    )
+                    break
+                if iid_s in planned_idx_by_id:
+                    idx_ex = planned_idx_by_id[iid_s]
+                    out[idx_ex]["count"] = num_s
+                else:
+                    out.append(
+                        _make_step_free_stamina_entry(
+                            s_it,
+                            meta_s,
+                            rem_q,
+                            as_free_count=True,
+                            step_one_flag=False,
+                        )
+                    )
+
     return out
 
 
