@@ -6569,6 +6569,134 @@ class TestBlizzardStoreW6R48AndWorkTips(unittest.TestCase):
         clr_454_ids = [int(x["id"]) for x in (clr_454.get("items") or []) if int(x.get("price", 0) or 0) > 0]
         self.assertIn(clr_454_ids[0], (31035, 31039), f"R49 454金缺钱清仓满补 31040 须让位给高ROI可补货蓝书: {clr_454_ids}")
 
+    def test_issue44_45_46_shirakami_super_drink_30063_full_chain(self):
+        """
+        回归 Issue #44 / #45 / #46：2★ 白神「超·白神特制饮料」(30063, 原价30金, 精力+70, 占岚山补货槽) 全链路识别。
+        """
+        store_strat = ev.load_strategy("store_flow")
+        train_strat = ev.load_strategy("training_flow")
+
+        base_kw = dict(
+            ps_max=130,
+            gold=250,
+            main_char_id=1041,
+            teammate_char_ids=[1045, 1011, 1019, 1038],
+            building_levels={1: 1, 2: 0, 3: 3, 4: 2},
+            building_levels_by_mat={21: 2, 22: 2, 23: 1},
+            weekend_teammates={102: 0, 103: 1, 104: 0, 105: 0, 17: 0},
+            store_items=[
+                {"id": 30063, "price": 0, "num": 1},
+                {"id": 31020, "price": 70, "num": 2},
+                {"id": 31015, "price": 0, "num": 2},
+            ],
+            gasha_items=[
+                {"cfg_id": 30030, "price": 60},
+                {"cfg_id": 30025, "price": 60},
+                {"cfg_id": 30054, "price": 80},
+            ],
+        )
+
+        # 1) 常量/命名/元数据/岚山占槽校验
+        st_r6 = self._make_top_store_ch6_state(exp_round=6, round=6, round_type=2, weekend_day=1, ps=66, **base_kw)
+        self.assertEqual(ev.SHIRAKAMI_SUPER_DRINK_PS.get(30063), 70)
+        self.assertNotIn(30063, ev.SHIRAKAMI_FREE_ITEM_IDS)
+        self.assertEqual(ev.is_shirakami_special_store_item(30063, 0, st_r6), (True, False))
+        self.assertEqual(ev.is_shirakami_special_store_item(30063, 30, st_r6), (True, False))
+        self.assertEqual(ev.resolve_shirakami_store_item_name(30063, 0, st_r6), "超·白神特制饮料")
+        self.assertEqual(ev.resolve_shirakami_store_item_name(30063, 30, st_r6), "超·白神特制饮料")
+        self.assertTrue(ev.is_store_item_arashiyama_restockable({"id": 30063, "price": 0}, st_r6))
+        self.assertTrue(ev.is_store_item_arashiyama_restockable({"id": 30063, "price": 30}, st_r6))
+        meta_0 = ev._get_stamina_potion_meta(30063, 0, st_r6)
+        meta_30 = ev._get_stamina_potion_meta(30063, 30, st_r6)
+        self.assertIsNotNone(meta_0)
+        self.assertEqual(meta_0["name"], "超·白神特制饮料")
+        self.assertEqual(meta_0["cat"], "stamina")
+        self.assertEqual(meta_0["ps"], 70)
+        self.assertEqual(meta_0["orig_price"], 30)
+        self.assertFalse(meta_0["is_shirakami_free"])
+        self.assertEqual(meta_30["ps"], 70)
+        self.assertFalse(meta_30["is_shirakami_free"])
+
+        # 同时存在 0★ 不占槽 30049 与 2★ 占槽 30063 时，优先不占槽 30049
+        st_both = dict(
+            st_r6,
+            exp_round=17,
+            round_type=1,
+            ps=40,
+            store_items=[{"id": 30063, "price": 0, "num": 1}, {"id": 30049, "price": 0, "num": 1}],
+        )
+        best_pot = ev.find_best_stamina_potion(st_both["store_items"], 200, 40, 130, 100, state=st_both, strategy=store_strat)
+        self.assertEqual(best_pot["id"], 30049)
+        self.assertFalse(best_pot["occupies_arashiyama_slot"])
+
+        # 2) #44：W1 R6 周六 66/130 体不催当场买 30063 防溢体，绝不以 cat="special" 强推
+        adv_44 = ev.evaluate_weekend_and_shop(st_r6, store_strat)
+        buys_44 = adv_44.get("recommended_shop_buys") or []
+        self.assertNotIn(30063, [b["id"] for b in buys_44], f"#44 R6 66/130 体不应催买 30063: {buys_44}")
+        self.assertFalse(any(b.get("cat") == "special" for b in buys_44))
+
+        # 3) #45：W1 R7 周日 41/130 体识别 30063 (0金+70体) 进周末补体规划，不再盲推湖边大休 (9, 103)
+        st_r7_41 = self._make_top_store_ch6_state(exp_round=7, round=7, round_type=2, weekend_day=2, ps=41, **base_kw)
+        adv_45_st = ev.evaluate_weekend_and_shop(st_r7_41, store_strat)
+        adv_45_tr = ev.evaluate_weekend_and_shop(st_r7_41, train_strat)
+        self.assertNotEqual(adv_45_st["best_act"], (9, 103), f"#45 商店流有 30063 不得盲推湖边大休: {adv_45_st['headline']}")
+        self.assertNotEqual(adv_45_tr["best_act"], (9, 103), f"#45 训练流有 30063 不得盲推湖边大休: {adv_45_tr['headline']}")
+        self.assertIn("超·白神特制饮料", adv_45_st["headline"])
+        self.assertIn("超·白神特制饮料", adv_45_tr["headline"])
+
+        # R7 周日低体 ps=34（不够直接重打工）：先喝 30063(cat="stamina") 再重打工
+        st_r7_34 = dict(st_r7_41, ps=34)
+        adv_45_low = ev.evaluate_weekend_and_shop(st_r7_34, store_strat)
+        self.assertIn(adv_45_low["best_act"], ((8, 20), (10, 105)))
+        buys_low = {b["id"]: b for b in (adv_45_low.get("recommended_shop_buys") or [])}
+        self.assertIn(30063, buys_low)
+        self.assertEqual(buys_low[30063]["cat"], "stamina")
+
+        # 4) #46：满体 130/130（周日与平日）以及决赛日清仓均不推荐 30063
+        st_46_wk = self._make_top_store_ch6_state(exp_round=14, round=10, round_type=2, weekend_day=2, ps=130, **base_kw)
+        adv_46_wk = ev.evaluate_weekend_and_shop(st_46_wk, store_strat)
+        self.assertNotIn(30063, [b["id"] for b in (adv_46_wk.get("recommended_shop_buys") or [])])
+        st_46_wd = self._make_top_store_ch6_state(exp_round=12, round=10, round_type=1, ps=130, **base_kw)
+        self.assertNotIn(30063, [x["id"] for x in ev.extract_weekday_shop_items(st_46_wd, [], strategy=store_strat)])
+
+        st_fin = dict(
+            st_46_wd,
+            exp_round=49,
+            round_type=3,
+            ps=40,
+            gold=200,
+            store_items=[{"id": 30063, "price": 0, "num": 1}, {"id": 30057, "price": 0, "num": 1}, {"id": 31020, "price": 70, "num": 1}],
+        )
+        clr_ids = [x["id"] for x in (ev.plan_final_match_shop_clearance(st_fin, store_strat).get("items") or [])]
+        self.assertNotIn(30063, clr_ids)
+        self.assertIn(30057, clr_ids)
+
+        # 5) 免费血库（无 eff66 为 70、叠 eff66 +12% 为 floor(70*1.12)=78）与无名雪原价 30 金比价分流
+        st_bank_0 = dict(st_46_wd, exp_round=17, ps=54, store_extra_effect_pct=0, store_items=[{"id": 30063, "price": 0, "num": 1}])
+        st_bank_0_eff66 = dict(st_bank_0, store_extra_effect_pct=12)
+        st_bank_30 = dict(st_bank_0, teammate_char_ids=[1045, 1011, 1038, 1007], store_items=[{"id": 30063, "price": 30, "num": 1}])
+        self.assertEqual(ev._get_store_free_stamina_bank(st_bank_0)[0], 70)
+        self.assertEqual(ev._get_store_free_stamina_bank(st_bank_0_eff66)[0], 78)
+        self.assertEqual(ev._get_store_free_stamina_bank(st_bank_30), (0, 0))
+        self.assertFalse(ev.is_recommended_free_store_item({"id": 30063, "price": 30, "num": 1}, st_bank_30))
+
+        st_paid_wk = self._make_top_store_ch6_state(
+            exp_round=14,
+            round=10,
+            round_type=2,
+            weekend_day=2,
+            ps=41,
+            **{
+                **base_kw,
+                "teammate_char_ids": [1045, 1011, 1038, 1007],
+                "store_items": [{"id": 30063, "price": 30, "num": 1}, {"id": 31000, "price": 30, "num": 2}],
+            },
+        )
+        adv_paid = ev.evaluate_weekend_and_shop(st_paid_wk, store_strat)
+        buys_paid = {b["id"]: b for b in (adv_paid.get("recommended_shop_buys") or [])}
+        self.assertIn(30063, buys_paid, f"无名雪 30 金 +70 体应正常走买药比价入选: {adv_paid.get('recommended_shop_buys')}")
+        self.assertEqual(buys_paid[30063]["cat"], "stamina")
+
 
 if __name__ == "__main__":
     unittest.main()

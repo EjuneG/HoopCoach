@@ -325,6 +325,9 @@ _SHIRAKAMI_FREE_ITEM_IDS: frozenset[int] = frozenset(
     + list(range(30029, 30036))
     + list(range(30043, 30050))
 )
+_SHIRAKAMI_SUPER_DRINK_PS: dict[int, int] = {
+    30063: 70,  # 2★ 超·白神特制饮料（原价 30 金、占岚山补货槽，精力 +70）
+}
 
 
 def _is_shirakami_free_item_id(iid: int) -> bool:
@@ -333,8 +336,10 @@ def _is_shirakami_free_item_id(iid: int) -> bool:
 
 
 def _resolve_shirakami_item_name(iid: int, is_free: bool) -> str:
-    """解析 1045 白神时久专属商品实锤原名（0★ 四大特供 4/4）：30001..30007=白神的训练手册，30015..30021=白神的馈赠，30029..30035=白神的笔记，30043..30049=白神特制饮料。"""
+    """解析 1045 白神时久专属商品实锤原名（0★ 四大特供 4/4 + 2★ 超·白神特制饮料 30063）。"""
     iid_i = int(iid or 0)
+    if iid_i in _SHIRAKAMI_SUPER_DRINK_PS:
+        return "超·白神特制饮料"
     if is_free and _is_shirakami_free_item_id(iid_i):
         if 30001 <= iid_i <= 30007:
             return "白神的训练手册"
@@ -4385,9 +4390,12 @@ def _is_recommended_free_item_for_hud(it: dict, state: dict, catalog: dict) -> b
     iid = int(it.get("id", 0) or 0)
     iprice = int(it.get("price", 0) or 0)
     _shira_drink_ps = {30043: 50, 30044: 55, 30045: 60, 30046: 62, 30047: 65, 30048: 67, 30049: 70}
-    if _is_legacy_shira_item_id(iid, state) and iprice == 0 and not _is_shirakami_free_item_id(iid):
+    if _is_legacy_shira_item_id(iid, state) and iprice == 0 and iid in _SHIRAKAMI_SUPER_DRINK_PS:
+        ps_sd = _SHIRAKAMI_SUPER_DRINK_PS[iid]
+        meta = {"cat": "stamina", "ps": ps_sd, "max_ps": ps_sd, "orig_price": 30, "stat_delta": 0}
+    elif _is_legacy_shira_item_id(iid, state) and iprice == 0 and not _is_shirakami_free_item_id(iid):
         return False
-    if _is_legacy_shira_item_id(iid, state) and iprice == 0 and iid in _shira_drink_ps:
+    elif _is_legacy_shira_item_id(iid, state) and iprice == 0 and iid in _shira_drink_ps:
         ps_sd = _shira_drink_ps[iid]
         meta = {"cat": "stamina", "ps": ps_sd, "max_ps": ps_sd, "stat_delta": 0}
     elif iid in (1151, 1152, 31056, 31057) or iid in BLIZZARD_STORE_FREE_GIFT_IDS or (
@@ -4502,7 +4510,7 @@ def _fallback_final_match_shop_clearance(
         if iid <= 0 or inum <= 0 or bool(it.get("frozen", False)) or iid in seen_ids:
             continue
         meta_i = (catalog or {}).get(iid, {})
-        is_shira_sp = _is_legacy_shira_item_id(iid, state) and iprice <= 40
+        is_shira_sp = _is_legacy_shira_item_id(iid, state) and iprice <= 40 and iid not in _SHIRAKAMI_SUPER_DRINK_PS
         is_free_ok = iprice == 0 and _is_recommended_free_item_for_hud(it, state, catalog)
         if is_free_ok:
             seen_ids.add(iid)

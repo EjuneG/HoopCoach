@@ -2540,15 +2540,18 @@ def order_items_for_arashiyama_restock(
         shelf_it = shelf_lookup or {"id": iid, "price": price, "num": cnt}
         restockable = is_store_item_arashiyama_restockable(shelf_it, state)
         is_shira_sp, _ = is_shirakami_special_store_item(iid, price, state)
+        is_shira_stat_sp = bool(
+            is_shira_sp and iid not in SHIRAKAMI_SUPER_DRINK_PS and iid not in SHIRAKAMI_SPECIAL_DRINK_PS
+        )
         meta = _get_store_item_meta(iid, state)
         is_stat_like = bool(
-            is_shira_sp
+            is_shira_stat_sp
             or kind in ("special", "stat", "stamina_stat")
             or (isinstance(meta, dict) and meta.get("cat") == "stat")
             or (is_final and isinstance(meta, dict) and meta.get("cat") == "stamina" and float(meta.get("stat_delta", 0) or 0) > 0)
         )
         u_ev = 0.0
-        if is_shira_sp or kind == "special":
+        if is_shira_stat_sp or kind == "special":
             u_ev = 95.0
         elif isinstance(meta, dict) and meta.get("cat") == "stat":
             s_res = calc_shop_stat_item_ev(
@@ -2579,7 +2582,7 @@ def order_items_for_arashiyama_restock(
             stock_num=stock_eff,
             is_stat_like=is_stat_like,
         )
-        is_discounted_zero_restock = bool(price == 0 and restockable and not is_shira_sp)
+        is_discounted_zero_restock = bool(price == 0 and restockable and not is_shira_stat_sp)
         raw_scored.append((
             idx_r,
             it,
@@ -2589,7 +2592,7 @@ def order_items_for_arashiyama_restock(
             restockable,
             is_stat_like,
             is_discounted_zero_restock,
-            is_shira_sp,
+            is_shira_stat_sp,
         ))
         if is_stat_like:
             prev_sc = stat_cands_by_id.get(iid)
@@ -2618,7 +2621,7 @@ def order_items_for_arashiyama_restock(
             continue
         s_restockable = is_store_item_arashiyama_restockable(sit, state)
         s_shira_sp, s_shira_free = is_shirakami_special_store_item(sid, s_price, state)
-        if s_shira_free:
+        if s_shira_free or sid in SHIRAKAMI_SUPER_DRINK_PS:
             continue
         s_meta = _get_store_item_meta(sid, state)
         s_is_stat = bool(
@@ -2976,7 +2979,12 @@ def cap_upgradeable_stamina_buys_for_step(
         else:
             has_slot_in_group = arashi_active_cap and any(_idx_occupies_arashi_slot(i) for i in group_idxs)
             non_slot_idxs = [i for i in group_idxs if not _idx_occupies_arashi_slot(i)] if has_slot_in_group else []
-            pool_pick = non_slot_idxs if non_slot_idxs else upg_idxs
+            shira_super_zero_idxs = [
+                i for i in group_idxs
+                if int(items[i].get("id", 0) or 0) in SHIRAKAMI_SUPER_DRINK_PS
+                and int(items[i].get("price", 0) or 0) == 0
+            ]
+            pool_pick = non_slot_idxs if non_slot_idxs else (shira_super_zero_idxs if shira_super_zero_idxs else upg_idxs)
             keep_idx = min(
                 pool_pick,
                 key=lambda i: _stamina_item_upgrade_sort_key(int(items[i].get("id", 0) or 0), state, i),
@@ -2988,7 +2996,7 @@ def cap_upgradeable_stamina_buys_for_step(
         return True
 
     # 1. 若有 0 金可升阶精力药，先领 1 瓶看升阶结果，延后其余免费/付费精力药避免白溢体或花冤枉钱
-    #    （若同清单已含 0 金不占槽白神特制饮料，仍绝对优先先喝白神特制饮料再看余缺）
+    #    （若同清单已含 0 金不占槽白神特制饮料，仍绝对优先先喝白神特制饮料；其次若全占槽，优先 0 金定额大回体超·白神特制饮料）
     if free_stamina_idxs:
         all_stamina_idxs = free_stamina_idxs + gamble_idxs + safe_stamina_idxs
         tot_all_stamina = sum(
@@ -3001,9 +3009,19 @@ def cap_upgradeable_stamina_buys_for_step(
                 if int(items[i].get("id", 0) or 0) in SHIRAKAMI_SPECIAL_DRINK_PS
                 and int(items[i].get("price", 0) or 0) == 0
             ]
+            shira_super_all_idxs = [
+                i for i in all_stamina_idxs
+                if int(items[i].get("id", 0) or 0) in SHIRAKAMI_SUPER_DRINK_PS
+                and int(items[i].get("price", 0) or 0) == 0
+            ]
             if shira_all_idxs:
                 keep_f = min(
                     shira_all_idxs,
+                    key=lambda i: _stamina_item_upgrade_sort_key(int(items[i].get("id", 0) or 0), state, i),
+                )
+            elif shira_super_all_idxs:
+                keep_f = min(
+                    shira_super_all_idxs,
                     key=lambda i: _stamina_item_upgrade_sort_key(int(items[i].get("id", 0) or 0), state, i),
                 )
             else:
@@ -6951,8 +6969,11 @@ SHIRAKAMI_SPECIAL_DRINK_PS: dict[int, int] = {       # 白神 0★ Lv1..Lv7 纯�
     30048: 67,
     30049: 70,
 }
+SHIRAKAMI_SUPER_DRINK_PS: dict[int, int] = {         # 白神 2★ 心结「超·强力商品」纯回体组（原价 30 金、占岚山补货槽；2★ 名雪可减至 0 金，不属于 0★ 免费品）
+    30063: 70,                                       # 超·白神特制饮料（Issue #44/#45/#46 实机截图+快照实锤：原价 30 金，精力 +70，不吃 PPA）
+}
 # characters.json 104501 全 7 级 weight_tbl 并集精确 28 个 0★ 免费商品 ID（原价 0 金、不占岚山补货槽）；
-# 区间内其余 ID（如实机 30057）为 2★ 心结「超·强力商品」（原价 30 金、占岚山补货槽，即使被 2★ 名雪减至 0 金也不属于 0★ 免费品）
+# 区间内其余 ID（如实机 30057/30059/30063）为 2★ 心结「超·强力商品」（原价 30 金、占岚山补货槽，即使被 2★ 名雪减至 0 金也不属于 0★ 免费品）
 SHIRAKAMI_FREE_ITEM_IDS: frozenset[int] = frozenset(
     list(SHIRAKAMI_TRAINING_MANUAL_IDS)
     + list(SHIRAKAMI_GOLD_GIFT_IDS)
@@ -7023,10 +7044,13 @@ def resolve_shirakami_store_item_name(
     - 30015..30021 (0 金)：白神的馈赠（零用钱，Lv7 基数 +84 金，吃物超所值 eff66，雪原留至刷店前最后窗口同买）
     - 30029..30035 (0 金)：白神的笔记（随机属性，Lv7 +55，吃商店 PPA）
     - 30043..30049 (0 金)：白神特制饮料（纯回体，Lv1 +50 ~ Lv7 +70 精力，不吃 PPA，受防溢体限购保护）
-    - 非 0★ 池内 ID（如 2★ 30057 即使被名雪减至 0 金）或付费项统一返回 fallback_paid（白神超强力商品）。
+    - 30063 (2★ 原价 30 金，名雪可减至 0 金)：超·白神特制饮料（纯回体 +70 精力，不吃 PPA，占岚山补货槽）
+    - 非 0★ 池内其余 ID（如 2★ 30057/30059 即使被名雪减至 0 金）或付费项统一返回 fallback_paid（白神超强力商品）。
     """
     iid_i = int(iid or 0)
     p_i = int(price or 0)
+    if iid_i in SHIRAKAMI_SUPER_DRINK_PS:
+        return "超·白神特制饮料"
     if p_i == 0 and iid_i in SHIRAKAMI_FREE_ITEM_IDS:
         if iid_i in SHIRAKAMI_TRAINING_MANUAL_IDS:
             return "白神的训练手册"
@@ -7041,11 +7065,11 @@ def resolve_shirakami_store_item_name(
 
 
 def _get_stamina_potion_meta(iid: int, price: int, state: Optional[dict] = None) -> Optional[dict]:
-    """统一解析常规补体药与白神 0★ 特制饮料 (30043..30049) 的回体元数据，供平日急救与周末 DP 同源复用。"""
+    """统一解析常规补体药、白神 0★ 特制饮料 (30043..30049) 与 2★ 超·白神特制饮料 (30063) 的回体元数据，供平日急救与周末 DP 同源复用。"""
     iid_i = int(iid or 0)
     price_i = int(price or 0)
     st = state if isinstance(state, dict) else {}
-    _, is_shira_free = is_shirakami_special_store_item(iid_i, price_i, st)
+    is_shira_sp, is_shira_free = is_shirakami_special_store_item(iid_i, price_i, st)
     if is_shira_free and iid_i in SHIRAKAMI_SPECIAL_DRINK_PS:
         ps_v = SHIRAKAMI_SPECIAL_DRINK_PS[iid_i]
         return {
@@ -7057,6 +7081,19 @@ def _get_stamina_potion_meta(iid: int, price: int, state: Optional[dict] = None)
             "is_gamble": False,
             "desc": f"白神特制饮料(+{ps_v}精力)",
             "is_shirakami_free": True,
+        }
+    if is_shira_sp and (not is_shira_free) and iid_i in SHIRAKAMI_SUPER_DRINK_PS:
+        ps_v = SHIRAKAMI_SUPER_DRINK_PS[iid_i]
+        return {
+            "name": "超·白神特制饮料",
+            "cat": "stamina",
+            "ps": ps_v,
+            "max_ps": ps_v,
+            "orig_price": 30,
+            "stat_delta": 0,
+            "is_gamble": False,
+            "desc": f"超·白神特制饮料(+{ps_v}精力)",
+            "is_shirakami_free": False,
         }
     meta = _get_store_item_meta(iid_i, st)
     if meta and str(meta.get("cat") or "") == "stamina":
@@ -7154,10 +7191,15 @@ def is_recommended_free_store_item(it: dict, state: Optional[dict] = None) -> bo
     meta = _get_store_item_meta(iid, st)
     is_shira_sp, is_shira_free = is_shirakami_special_store_item(iid, price, st)
     if is_shira_sp and not is_shira_free:
-        # 2★ 白神超强力商品原价 30 金（被名雪/买单减至 0 金），会触发岚山补货占槽且应走 2★ 专卖/统筹通道，
-        # 严禁混入 0★ 免费必领通道无限刷屏「白神0金强力商品必领」
-        return False
-    if is_shira_free and iid in SHIRAKAMI_SPECIAL_DRINK_PS:
+        if price == 0 and iid in SHIRAKAMI_SUPER_DRINK_PS:
+            # 2★ 超·白神特制饮料 (30063) 被名雪/买单减至 0 金：按纯回体稳药走统一防溢体/刷店前夜限购门控，绝不无条件催领
+            ps_v = SHIRAKAMI_SUPER_DRINK_PS[iid]
+            meta = {"name": "超·白神特制饮料", "cat": "stamina", "ps": ps_v, "max_ps": ps_v, "orig_price": 30, "stat_delta": 0}
+        else:
+            # 2★ 非回体白神超强力商品原价 30 金（被名雪/买单减至 0 金），会触发岚山补货占槽且应走 2★ 专卖/统筹通道，
+            # 严禁混入 0★ 免费必领通道无限刷屏「白神0金强力商品必领」
+            return False
+    elif is_shira_free and iid in SHIRAKAMI_SPECIAL_DRINK_PS:
         ps_v = SHIRAKAMI_SPECIAL_DRINK_PS[iid]
         meta = {"name": "白神特制饮料", "cat": "stamina", "ps": ps_v, "max_ps": ps_v, "stat_delta": 0}
     elif is_shira_free or (meta and (meta.get("cat") == "free" or meta.get("is_free_gift"))) or (
@@ -14145,7 +14187,7 @@ def _build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dic
                 continue
             name = (
                 resolve_shirakami_store_item_name(iid, price, state, fallback_free="白神免费强力商品")
-                if is_shira_free
+                if is_shira_sp
                 else (meta["name"] if meta else f"免费道具#{iid}")
             )
             is_disc_zero_wk = bool(price == 0 and is_store_item_arashiyama_restockable(it, state))
@@ -14160,7 +14202,8 @@ def _build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dic
             continue
 
         # 白神(1045) 2★ 专属超强力商品 (30001..30099, 售价 <= 35 金)：STORE_ITEM_CATALOG 未收录，须显式放行作为 cat="special" 必买级
-        if is_shira_sp and not is_shira_free:
+        # 但 2★ 纯回体饮料 (30063 超·白神特制饮料) 严禁进入 cat="special" 拿 95.0 EV 属性分，必须下落走 stamina_items
+        if is_shira_sp and not is_shira_free and iid not in SHIRAKAMI_SUPER_DRINK_PS:
             sp_ev = 95.0
             sp_name = "白神超强力商品"
             sp_tag = "白神2★特供"
@@ -14204,7 +14247,10 @@ def _build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dic
                 })
             continue
 
-        if meta is None and is_shira_free and iid in SHIRAKAMI_SPECIAL_DRINK_PS:
+        if meta is None and (
+            (is_shira_free and iid in SHIRAKAMI_SPECIAL_DRINK_PS)
+            or (is_shira_sp and not is_shira_free and iid in SHIRAKAMI_SUPER_DRINK_PS)
+        ):
             meta = _get_stamina_potion_meta(iid, price, state)
 
         if meta:
@@ -21630,10 +21676,10 @@ def plan_final_match_shop_clearance(
     rec_set = set(rec_stats)
 
     def _resolve_clean_name(iid: int, meta: Optional[dict], is_shira_free: bool, is_shira_sp: bool) -> str:
-        if is_shira_free:
-            return resolve_shirakami_store_item_name(iid, 0, state, fallback_free="白神免费强力商品")
-        if is_shira_sp:
-            return "白神超强力商品"
+        if is_shira_free or is_shira_sp:
+            return resolve_shirakami_store_item_name(
+                iid, 0 if is_shira_free else 30, state, fallback_free="白神免费强力商品", fallback_paid="白神超强力商品"
+            )
         if isinstance(meta, dict) and meta.get("name"):
             return clean_store_item_display_name(str(meta["name"]))
         if is_bliz and 30000 <= iid <= 30999:
@@ -21714,11 +21760,11 @@ def plan_final_match_shop_clearance(
         if iprice <= 0 and not (is_shira_sp and not is_shira_free):
             continue
 
-        # 暂先收录所有可能买得起的付费属性候选（含 2★ 白神折 0 金，后续按 effective_gold 与补货槽统筹）
+        # 暂先收录所有可能买得起的付费属性候选（含 2★ 白神折 0 金，后续按 effective_gold 与补货槽统筹；2★ 纯回体 30063 在决赛日 0 属性收益跳过）
         cand_kind = ""
         det_rank = 0
         tie_score = 0.0
-        if is_shira_sp and not is_shira_free:
+        if is_shira_sp and not is_shira_free and iid not in SHIRAKAMI_SUPER_DRINK_PS:
             if iprice == 0:
                 seen_ids.add(iid)
                 nm_sp0 = _resolve_clean_name(iid, meta, is_shira_free, is_shira_sp)
@@ -22353,6 +22399,7 @@ def eval_weekday_store_stat_buy_advice(
         arch_key == "store"
         and any(
             (lambda r: r[0] and not r[1])(is_shirakami_special_store_item(it.get("id", 0), it.get("price", 0), state))
+            and int(it.get("id", 0) or 0) not in SHIRAKAMI_SUPER_DRINK_PS
             for it in store_items
             if is_store_item_buyable(it)
         )
@@ -22405,7 +22452,7 @@ def eval_weekday_store_stat_buy_advice(
         is_shira_sp, is_shira_free = is_shirakami_special_store_item(iid, price, state)
         uses_ppa_stat = False
         is_restockable = bool(is_store_item_arashiyama_restockable(it, state))
-        if is_shira_sp and not is_shira_free:
+        if is_shira_sp and not is_shira_free and iid not in SHIRAKAMI_SUPER_DRINK_PS:
             if arch_key != "store":
                 continue
             if is_blz_defer_ppa_weekday:
@@ -23494,7 +23541,7 @@ def format_weekday_shop_tip(state: dict, best_ev: float = None, strategy: dict =
                 for it_f in rec_free_items_t:
                     iid_f = int(it_f.get("id", 0) or 0)
                     price_f = int(it_f.get("price", 0) or 0)
-                    if is_shirakami_special_store_item(iid_f, price_f, state)[1]:
+                    if is_shirakami_special_store_item(iid_f, price_f, state)[0]:
                         free_nms_t.append(resolve_shirakami_store_item_name(iid_f, price_f, state, fallback_free="白神0金特供"))
                     else:
                         mf = _get_store_item_meta(iid_f, state)
@@ -24689,7 +24736,7 @@ def extract_weekday_shop_items(
         rec_qty_f = calc_recommended_free_store_qty(it_f, state)
         if rec_qty_f <= 0:
             continue
-        if is_shirakami_special_store_item(iid_f, price_f, state)[1]:
+        if is_shirakami_special_store_item(iid_f, price_f, state)[0]:
             nm_f = resolve_shirakami_store_item_name(iid_f, price_f, state, fallback_free="白神强力商品")
         else:
             mf = _get_store_item_meta(iid_f, state)

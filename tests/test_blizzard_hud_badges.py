@@ -1879,6 +1879,75 @@ class TestBlizzardHudBadges(unittest.TestCase):
         self.assertEqual(sp_txt[0]["right"], "扫货4种·共6件(170金·含赌药)")
         self.assertEqual(sp_txt[1]["right"], "白神的训练手册")
 
+    def test_issue44_45_46_shirakami_super_drink_30063_hud_parity(self) -> None:
+        """Issue #44/#45/#46 HUD 回归：30063 超·白神特制饮料精确命名、占岚山补货槽、防溢体/终局清仓与引擎零漂移。"""
+        from unittest import mock
+
+        cat = coach_catalogs.BLIZZARD_STORE_ITEM_CATALOG
+        st_r6 = _blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=6,
+            round_type=2,
+            weekend_day=1,
+            ps=66,
+            ps_max=130,
+            gold=250,
+            main_char_id=1041,
+            teammate_char_ids=[1045, 1011, 1019, 1038],
+            store_items=[{"id": 30063, "num": 1, "price": 0}],
+        )
+        # 1) 精确命名 + 原价 30 + 占岚山补货槽
+        self.assertEqual(hud_badges._resolve_shirakami_item_name(30063, False), "超·白神特制饮料")
+        self.assertEqual(hud_badges._resolve_shirakami_item_name(30063, True), "超·白神特制饮料")
+        self.assertEqual(hud_badges._resolve_store_item_label(30063, 0, cat, st_r6), "超·白神特制饮料")
+        self.assertEqual(hud_badges._resolve_store_item_label(30063, 30, cat, st_r6), "超·白神特制饮料")
+        self.assertEqual(hud_badges.resolve_store_item_orig_price({"id": 30063, "price": 0}, cat, st_r6), 30)
+        self.assertTrue(hud_badges.can_trigger_arashiyama_restock({"id": 30063, "price": 0}, cat, st_r6))
+        self.assertTrue(hud_badges.can_trigger_arashiyama_restock({"id": 30063, "price": 30}, cat, st_r6))
+        summary = hud_badges.build_blizzard_shop_status_summary(st_r6, cat)
+        self.assertIn(30063, summary["restockable_ids"])
+        self.assertEqual(summary["zero_price_restockable_cnt"], 1)
+
+        # 2) 独立兜底（无 ev_engine 回调）：防溢体、付费拒绝、刷店前夜放行、终局清仓排除 30063
+        with mock.patch.object(hud_badges, "get_registered_hud_callback", return_value=None):
+            self.assertFalse(hud_badges._is_recommended_free_item_for_hud({"id": 30063, "num": 1, "price": 0}, st_r6, cat))
+            st_r7 = dict(st_r6, exp_round=7, weekend_day=2, ps=41)
+            self.assertFalse(hud_badges._is_recommended_free_item_for_hud({"id": 30063, "num": 1, "price": 0}, st_r7, cat))
+            st_r14_full = dict(st_r6, exp_round=14, weekend_day=2, ps=130)
+            self.assertFalse(hud_badges._is_recommended_free_item_for_hud({"id": 30063, "num": 1, "price": 0}, st_r14_full, cat))
+            st_r14_low = dict(st_r6, exp_round=14, weekend_day=2, ps=41)
+            self.assertTrue(hud_badges._is_recommended_free_item_for_hud({"id": 30063, "num": 1, "price": 0}, st_r14_low, cat))
+            self.assertFalse(hud_badges._is_recommended_free_item_for_hud({"id": 30063, "num": 1, "price": 30}, st_r14_low, cat))
+
+            st_fin = dict(
+                st_r6,
+                exp_round=49,
+                round_type=3,
+                ps=40,
+                gold=200,
+                store_items=[{"id": 30063, "num": 1, "price": 0}, {"id": 30063, "num": 1, "price": 30}, {"id": 31020, "num": 1, "price": 70}],
+            )
+            fb_clr = hud_badges._fallback_final_match_shop_clearance(st_fin, cat)
+            self.assertNotIn(30063, [x["id"] for x in (fb_clr.get("items") or [])])
+
+        # 3) 进店清单贴纸：0 金标「折0金」，30 金标「30金」
+        for p_v, exp_right in ((0, "超·白神特制饮料 · 折0金"), (30, "超·白神特制饮料 · 30金")):
+            st_store = dict(st_r6, exp_round=14, weekend_day=2, ps=41, store_items=[{"id": 30063, "num": 1, "price": p_v}])
+            wk_adv = {
+                "recommended_shop_buys": [
+                    {"id": 30063, "count": 1, "cat": "stamina", "price": p_v, "reason": "周末回体(超·白神特制饮料)"},
+                ],
+            }
+            specs, _ = hud_badges.build_badges_for_mode(
+                "store",
+                st_store,
+                last_wk_adv=wk_adv,
+                hud_config={"recommendations": {"shop": True}},
+                store_item_catalog=cat,
+            )
+            cl = [(sp["left"], sp["right"]) for sp in specs if sp.get("row_group") == "store_checklist"]
+            self.assertEqual(cl, [("①买药", exp_right)])
+
 
 if __name__ == "__main__":
     unittest.main()
