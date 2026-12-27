@@ -222,11 +222,18 @@ manifest_path = os.path.join(root_dir, "packaging", "release_manifest.json")
 with open(manifest_path, "r", encoding="utf-8") as f:
     mf = json.load(f)
 
+def _rel_to_mod(rel):
+    sub = rel.replace("\\\\", "/")[4:-3]
+    if sub.endswith("/__init__"):
+        sub = sub[:-9]
+    return sub.replace("/", ".")
+
 mods = [
-    os.path.splitext(os.path.basename(rel))[0]
+    _rel_to_mod(rel)
     for rel in mf.get("public_src_files", [])
     if rel.startswith("src/") and rel.endswith(".py")
 ]
+mods = [m for m in mods if m and m != "__init__"]
 assert "analyzer" in mods and "live_coach" in mods, mods
 
 for mod_name in mods:

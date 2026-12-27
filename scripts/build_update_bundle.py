@@ -7,7 +7,7 @@ build_update_bundle.py — 生成 HoopCoach 轻量热更包、图片增量清单
 也可在本地直接运行验证热更包结构与体积。
 
 输出产物（位于 --dist-dir，默认 dist/）：
-1. HoopCoach-Patch-<ver>.zip      （仅含平铺 src/*.py、dashboard、strategies、data/*.json、app_meta.json，约 0.6 MB）
+1. HoopCoach-Patch-<ver>.zip      （仅含 src/ 公开源码（含子包）、dashboard、strategies、data/*.json、app_meta.json，约 0.6 MB）
 2. assets_manifest.json           （data/hoopgirls/ 下全部图片 PNG 的 rel_path / size / sha256 清单）
 3. manifest.json                  （约 1.5 KB 轻清单，供客户端启动时静默检查更新）
 4. （可选）同步将 `assets_state.json` 写入 `--portable-dir/config/assets_state.json`

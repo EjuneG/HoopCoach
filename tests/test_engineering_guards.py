@@ -58,43 +58,140 @@ def _load_manifest() -> dict:
         return json.load(f)
 
 
-def _collect_ast_imports(tree: ast.AST, local_mods: set[str]) -> tuple[set[str], set[str], set[str]]:
+def _src_rel_to_mod(rel: str) -> str:
+    """将 `src/...` 相对路径转为标准点分模块名（兼容子包与目录项）。"""
+    norm = str(rel).replace("\\", "/").rstrip("/")
+    if not norm.startswith("src/"):
+        return ""
+    sub = norm[4:]
+    if sub.endswith(".py"):
+        sub = sub[:-3]
+    if sub.endswith("/__init__"):
+        sub = sub[:-9]
+    if not sub or sub == "__init__":
+        return ""
+    return sub.replace("/", ".")
+
+
+def _src_rel_to_spec_excludes(rel: str) -> list[str]:
+    """返回 `packaging/lqsncoach.spec` 应为该 `src/...` 路径生成的排除模块名列表。"""
+    mod = _src_rel_to_mod(rel)
+    if not mod:
+        return []
+    top = mod.split(".")[0]
+    return [top] if top == mod else [top, mod]
+
+
+def _resolve_relative_import(current_rel: str, level: int, module: str | None) -> str:
+    """将 `from .xxx import ...` / `from .. import ...` 解析为相对 `src/` 的点分模块路径。"""
+    cur_mod = _src_rel_to_mod(current_rel)
+    if not cur_mod or level <= 0:
+        return ""
+    parts = cur_mod.split(".")
+    is_pkg = str(current_rel).replace("\\", "/").endswith("/__init__.py")
+    pkg_parts = parts if is_pkg else parts[:-1]
+    up = level - 1
+    if up > len(pkg_parts):
+        return ""
+    anchor = pkg_parts[: len(pkg_parts) - up]
+    tail = module.split(".") if module else []
+    return ".".join([p for p in (anchor + tail) if p])
+
+
+def _match_known_mod(name: str, known_mods: set[str]) -> str:
+    """返回 `name` 在 `known_mods` 中的最长前缀匹配（精确点分优先于顶层包）。"""
+    if not name:
+        return ""
+    parts = name.split(".")
+    for idx in range(len(parts), 0, -1):
+        cand = ".".join(parts[:idx])
+        if cand in known_mods:
+            return cand
+    return ""
+
+
+def _attr_chain(node: ast.AST) -> list[str] | None:
+    if isinstance(node, ast.Name):
+        return [node.id]
+    if isinstance(node, ast.Attribute):
+        prefix = _attr_chain(node.value)
+        if prefix is not None:
+            return prefix + [node.attr]
+    return None
+
+
+def _collect_ast_imports(
+    tree: ast.AST,
+    local_mods: set[str],
+    current_rel: str = "",
+) -> tuple[set[str], set[str], set[str]]:
     """
-    收集 AST 中的全部模块导入（含顶层与函数/分支内）：
-    返回 (top_external_mods, strict_dotted_mods, all_imported_roots)。
+    收集 AST 中的全部模块导入（含顶层、函数/分支内及子包相对导入）：
+    返回 (top_external_mods, strict_dotted_mods, all_imported_mods)。
     """
+    local_top = {m.split(".")[0] for m in local_mods if m}
     top_external: set[str] = set()
     dotted_strict: set[str] = set()
-    all_roots: set[str] = set()
+    all_imported: set[str] = set()
+
+    def _record_imported(mod_name: str) -> None:
+        if not mod_name:
+            return
+        all_imported.add(mod_name)
+        all_imported.add(mod_name.split(".")[0])
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 name = alias.name
                 m0 = name.split(".")[0]
-                all_roots.add(m0)
-                if m0 in local_mods or m0 in _OPTIONAL_OR_PLATFORM_MODS or m0 == "__future__":
+                if m0 == "src":
+                    inner = name[4:] if name.startswith("src.") else ""
+                    _record_imported(inner)
+                    continue
+                _record_imported(name)
+                if (
+                    _match_known_mod(name, local_mods)
+                    or m0 in local_top
+                    or m0 in _OPTIONAL_OR_PLATFORM_MODS
+                    or m0 == "__future__"
+                ):
                     continue
                 top_external.add(m0)
                 if "." in name and m0 in _STRICT_DOTTED_TOP_MODS:
                     dotted_strict.add(name)
         elif isinstance(node, ast.ImportFrom):
-            if node.level != 0 or not node.module:
+            if node.level > 0:
+                base = _resolve_relative_import(current_rel, node.level, node.module)
+                _record_imported(base)
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    cand = f"{base}.{alias.name}" if base else alias.name
+                    _record_imported(cand)
+                continue
+            if not node.module:
                 continue
             mod = node.module
             m0 = mod.split(".")[0]
-            # 兼容 `from src import storage_io` / `from src.skill_advisor import ...`
+            # 兼容 `from src import storage_io` / `from src.ev.constants import ...`
             if m0 == "src":
-                parts = mod.split(".")
-                if len(parts) >= 2:
-                    all_roots.add(parts[1])
-                else:
-                    for alias in node.names:
-                        all_roots.add(alias.name.split(".")[0])
+                inner = mod[4:] if mod.startswith("src.") else ""
+                _record_imported(inner)
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    cand = f"{inner}.{alias.name}" if inner else alias.name
+                    _record_imported(cand)
                 continue
 
-            all_roots.add(m0)
-            if m0 in local_mods or m0 in _OPTIONAL_OR_PLATFORM_MODS or m0 == "__future__":
+            _record_imported(mod)
+            if (
+                _match_known_mod(mod, local_mods)
+                or m0 in local_top
+                or m0 in _OPTIONAL_OR_PLATFORM_MODS
+                or m0 == "__future__"
+            ):
                 continue
             top_external.add(m0)
             if m0 in _STRICT_DOTTED_TOP_MODS:
@@ -124,9 +221,10 @@ def _collect_ast_imports(tree: ast.AST, local_mods: set[str]) -> tuple[set[str],
             if fn_name in ("__import__", "import_module") and node.args:
                 arg0 = node.args[0]
                 if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
-                    all_roots.add(arg0.value.split(".")[0])
+                    raw_mod = arg0.value[4:] if arg0.value.startswith("src.") else arg0.value
+                    _record_imported(raw_mod)
 
-    return top_external, dotted_strict, all_roots
+    return top_external, dotted_strict, all_imported
 
 
 class TestEngineeringGuards(unittest.TestCase):
@@ -143,10 +241,10 @@ class TestEngineeringGuards(unittest.TestCase):
 
     def test_public_src_imports_covered_by_bootstrap_and_manifest(self):
         public_src = self.public_src_files
-        local_mods = {os.path.splitext(os.path.basename(p))[0] for p in public_src}
+        local_mods = {m for m in (_src_rel_to_mod(p) for p in public_src) if m}
 
         boot_tree = self.public_src_trees["src/bootstrap.py"]
-        boot_top, boot_dotted, _ = _collect_ast_imports(boot_tree, local_mods)
+        boot_top, boot_dotted, _ = _collect_ast_imports(boot_tree, local_mods, current_rel="src/bootstrap.py")
 
         frozen_list = list(self.manifest["frozen_hidden_imports"])
         frozen_set = set(frozen_list)
@@ -168,7 +266,7 @@ class TestEngineeringGuards(unittest.TestCase):
         for rel in public_src:
             self.assertIn(rel, self.public_src_trees, f"缺少公开源码文件: {rel}")
             tree = self.public_src_trees[rel]
-            top_ext, dotted_strict, _ = _collect_ast_imports(tree, local_mods)
+            top_ext, dotted_strict, _ = _collect_ast_imports(tree, local_mods, current_rel=rel)
 
             if rel != "src/bootstrap.py":
                 bad_boot = sorted(m for m in top_ext if m not in boot_top)
@@ -297,13 +395,15 @@ class TestEngineeringGuards(unittest.TestCase):
         ):
             exec(compile(spec_src, spec_path, "exec"), spec_ns)
         self.assertEqual(spec_ns["hiddenimports"], list(self.manifest["frozen_hidden_imports"]))
+        self.assertNotIn("__init__", spec_ns["excludes"])
         for rel in self.manifest["public_src_files"]:
-            mod = os.path.splitext(os.path.basename(rel))[0]
             if rel != "src/bootstrap.py":
-                self.assertIn(mod, spec_ns["excludes"])
+                for mod in _src_rel_to_spec_excludes(rel):
+                    self.assertIn(mod, spec_ns["excludes"])
         for rel in self.manifest["private_forbidden_paths"]:
-            if rel.startswith("src/") and rel.endswith(".py"):
-                self.assertIn(os.path.splitext(os.path.basename(rel))[0], spec_ns["excludes"])
+            if rel.startswith("src/"):
+                for mod in _src_rel_to_spec_excludes(rel):
+                    self.assertIn(mod, spec_ns["excludes"])
 
         # 校验真值表中列出的公开静态文件与测试文件真实存在
         for rel in self.manifest["public_static_files"] + self.manifest["public_tests"]:
@@ -311,18 +411,20 @@ class TestEngineeringGuards(unittest.TestCase):
 
     def test_no_forbidden_private_imports_in_public_src(self):
         public_src = self.public_src_files
-        local_mods = {os.path.splitext(os.path.basename(p))[0] for p in public_src}
+        local_mods = {m for m in (_src_rel_to_mod(p) for p in public_src) if m}
         forbidden_mods = {
-            os.path.splitext(os.path.basename(p))[0]
+            m
             for p in self.manifest["private_forbidden_paths"]
-            if p.startswith("src/") and p.endswith(".py")
+            if p.startswith("src/")
+            for m in (_src_rel_to_mod(p),)
+            if m
         }
 
         violations: dict[str, list[str]] = {}
         for rel in public_src:
             tree = self.public_src_trees[rel]
-            _, _, all_roots = _collect_ast_imports(tree, local_mods)
-            hit = sorted(m for m in all_roots if m in forbidden_mods)
+            _, _, all_imported = _collect_ast_imports(tree, local_mods, current_rel=rel)
+            hit = sorted({m for imp in all_imported for m in (_match_known_mod(imp, forbidden_mods),) if m})
             if hit:
                 violations[rel] = hit
 
@@ -331,9 +433,11 @@ class TestEngineeringGuards(unittest.TestCase):
     def test_public_tests_guard_private_imports_and_win_tempfiles(self):
         """公开单测防 CI 红灯守卫：私有模块导入必须包在 try/except ImportError 内，且禁用 NamedTemporaryFile 避免 Windows 句柄锁。"""
         forbidden_mods = {
-            os.path.splitext(os.path.basename(p))[0]
+            m
             for p in self.manifest["private_forbidden_paths"]
-            if p.startswith("src/") and p.endswith(".py")
+            if p.startswith("src/")
+            for m in (_src_rel_to_mod(p),)
+            if m
         }
         unguarded_priv: list[str] = []
         named_temp_hits: list[str] = []
@@ -363,14 +467,18 @@ class TestEngineeringGuards(unittest.TestCase):
                 return
             if isinstance(node, ast.Import) and not in_import_try:
                 for alias in node.names:
-                    m0 = alias.name.split(".")[0]
-                    if m0 in forbidden_mods:
+                    norm = alias.name[4:] if alias.name.startswith("src.") else alias.name
+                    if _match_known_mod(norm, forbidden_mods):
                         unguarded_priv.append(f"{rel}:{node.lineno} import {alias.name}")
             elif isinstance(node, ast.ImportFrom) and not in_import_try and node.level == 0 and node.module:
-                parts = node.module.split(".")
-                target = parts[1] if (parts[0] == "src" and len(parts) >= 2) else parts[0]
-                if target in forbidden_mods:
-                    unguarded_priv.append(f"{rel}:{node.lineno} from {node.module}")
+                if node.module == "src":
+                    for alias in node.names:
+                        if _match_known_mod(alias.name, forbidden_mods):
+                            unguarded_priv.append(f"{rel}:{node.lineno} from src import {alias.name}")
+                else:
+                    norm = node.module[4:] if node.module.startswith("src.") else node.module
+                    if _match_known_mod(norm, forbidden_mods):
+                        unguarded_priv.append(f"{rel}:{node.lineno} from {node.module}")
             elif isinstance(node, ast.Call):
                 fn = node.func
                 is_ntf = (isinstance(fn, ast.Attribute) and fn.attr == "NamedTemporaryFile") or (
@@ -395,10 +503,10 @@ class TestEngineeringGuards(unittest.TestCase):
     @staticmethod
     def _collect_public_src_deps(rel: str, tree: ast.Module, public_mods: set[str]) -> list[tuple[str, int]]:
         """
-        收集单个公开 `src/*.py` 对其他公开 `src/*.py` 的全部依赖边 `(target_mod, lineno)`。
+        收集单个公开 `src/` 模块（含 `src/<pkg>/*.py` 子包）对其他公开模块的依赖边 `(target_mod, lineno)`。
         仅豁免 `src/platform_compat.py` 中模块级 `def __getattr__` 弃用兼容 shim。
         """
-        me = os.path.splitext(os.path.basename(rel))[0]
+        me = _src_rel_to_mod(rel)
         skip_nodes: set[int] = set()
         if rel == "src/platform_compat.py":
             for stmt in tree.body:
@@ -412,22 +520,32 @@ class TestEngineeringGuards(unittest.TestCase):
                 continue
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    m0 = alias.name.split(".")[0]
-                    if m0 in public_mods and m0 != me and m0 not in edges:
-                        edges[m0] = node.lineno
-            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                mod = node.module
-                m0 = mod.split(".")[0]
-                if m0 == "src":
-                    parts = mod.split(".")
-                    if len(parts) >= 2 and parts[1] in public_mods and parts[1] != me:
-                        edges.setdefault(parts[1], node.lineno)
-                    else:
-                        for alias in node.names:
-                            if alias.name in public_mods and alias.name != me:
-                                edges.setdefault(alias.name, node.lineno)
-                elif m0 in public_mods and m0 != me:
-                    edges.setdefault(m0, node.lineno)
+                    norm = alias.name[4:] if alias.name.startswith("src.") else alias.name
+                    target = _match_known_mod(norm, public_mods)
+                    if target and target != me:
+                        edges.setdefault(target, node.lineno)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    base_mod = _resolve_relative_import(rel, node.level, node.module)
+                elif node.module == "src":
+                    base_mod = ""
+                elif node.module and node.module.startswith("src."):
+                    base_mod = node.module[4:]
+                elif node.module:
+                    base_mod = node.module
+                else:
+                    continue
+
+                base_hit = _match_known_mod(base_mod, public_mods) if base_mod else ""
+                for alias in node.names:
+                    target = ""
+                    if alias.name != "*":
+                        cand = f"{base_mod}.{alias.name}" if base_mod else alias.name
+                        target = _match_known_mod(cand, public_mods)
+                    if not target:
+                        target = base_hit
+                    if target and target != me:
+                        edges.setdefault(target, node.lineno)
         return sorted(edges.items())
 
     @staticmethod
@@ -496,13 +614,91 @@ class TestEngineeringGuards(unittest.TestCase):
                 cycle_msgs.append(f"SCC({', '.join(comp)})")
         return cycle_msgs
 
+    @staticmethod
+    def _collect_cross_module_private_hits(
+        rel: str,
+        tree: ast.Module,
+        public_mods: set[str],
+    ) -> list[str]:
+        """检测单个公开模块是否存在跨模块导入或访问其他公开模块私有符号 `_xxx`。"""
+        me = _src_rel_to_mod(rel)
+        mod_aliases: dict[str, str] = {}
+        dotted_mod_refs: dict[str, str] = {}
+        bad_hits: list[str] = []
+
+        def _is_private_name(name: str) -> bool:
+            return name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    norm = alias.name[4:] if alias.name.startswith("src.") else alias.name
+                    target = _match_known_mod(norm, public_mods)
+                    if not target or target == me:
+                        continue
+                    if alias.asname:
+                        mod_aliases[alias.asname] = target
+                    elif "." not in alias.name:
+                        mod_aliases[alias.name] = target
+                    else:
+                        dotted_mod_refs[alias.name] = target
+                        if not alias.name.startswith("src."):
+                            top = alias.name.split(".")[0]
+                            if top in public_mods and top != me:
+                                mod_aliases.setdefault(top, top)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    base_mod = _resolve_relative_import(rel, node.level, node.module)
+                elif node.module == "src":
+                    base_mod = ""
+                elif node.module and node.module.startswith("src."):
+                    base_mod = node.module[4:]
+                elif node.module:
+                    base_mod = node.module
+                else:
+                    continue
+
+                base_hit = _match_known_mod(base_mod, public_mods) if base_mod else ""
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    cand = f"{base_mod}.{alias.name}" if base_mod else alias.name
+                    if cand in public_mods:
+                        if cand != me:
+                            mod_aliases[alias.asname or alias.name] = cand
+                        continue
+                    if base_hit and base_hit != me and _is_private_name(alias.name):
+                        bad_hits.append(f"L{node.lineno}: from {base_mod or '.'} import {alias.name}")
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and _is_private_name(node.attr):
+                chain = _attr_chain(node.value)
+                if not chain:
+                    continue
+                if len(chain) == 1:
+                    target_mod = mod_aliases.get(chain[0])
+                    if target_mod and target_mod != me:
+                        bad_hits.append(f"L{node.lineno}: {chain[0]}({target_mod}).{node.attr}")
+                else:
+                    dotted_key = ".".join(chain)
+                    target_mod = dotted_mod_refs.get(dotted_key)
+                    if not target_mod and chain[0] in mod_aliases:
+                        cand_mod = f"{mod_aliases[chain[0]]}.{'.'.join(chain[1:])}"
+                        target_mod = _match_known_mod(cand_mod, public_mods)
+                    if target_mod and target_mod != me:
+                        bad_hits.append(f"L{node.lineno}: {dotted_key}({target_mod}).{node.attr}")
+
+        return sorted(set(bad_hits))
+
     def test_public_src_dependency_graph_is_strict_dag(self):
-        """第 3 刀 DAG 守卫：断言公开 src/ 顶层与运行期依赖构成严格有向无环图（0 循环依赖）。"""
+        """第 3 刀 DAG 守卫：断言公开 src/（含递归子包）顶层与运行期依赖构成严格有向无环图（0 循环依赖）。"""
         public_src = self.public_src_files
-        public_mods = {os.path.splitext(os.path.basename(p))[0] for p in public_src}
+        public_mods = {m for m in (_src_rel_to_mod(p) for p in public_src) if m}
         graph: dict[str, dict[str, int]] = {}
         for rel in public_src:
-            me = os.path.splitext(os.path.basename(rel))[0]
+            me = _src_rel_to_mod(rel)
+            if not me:
+                continue
             tree = self.public_src_trees[rel]
             graph[me] = dict(self._collect_public_src_deps(rel, tree, public_mods))
 
@@ -510,60 +706,79 @@ class TestEngineeringGuards(unittest.TestCase):
         self.assertEqual(cycles, [], f"检测到公开 src/ 存在循环依赖环路: {cycles}")
 
     def test_no_cross_module_private_symbol_imports(self):
-        """第 3 刀封装守卫：禁止任何公开 src/ 模块跨模块导入或访问其他公开模块的私有符号 `_xxx`。"""
+        """第 3 刀封装守卫：禁止任何公开 src/ 模块（含子包）跨模块导入或访问其他公开模块的私有符号 `_xxx`。"""
         public_src = list(self.manifest["public_src_files"])
-        public_mods = {os.path.splitext(os.path.basename(p))[0] for p in public_src}
+        public_mods = {m for m in (_src_rel_to_mod(p) for p in public_src) if m}
         violations: dict[str, list[str]] = {}
 
-        def _is_private_name(name: str) -> bool:
-            return name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
-
         for rel in public_src:
-            me = os.path.splitext(os.path.basename(rel))[0]
             tree = self.public_src_trees[rel]
-            mod_aliases: dict[str, str] = {}
-            bad_hits: list[str] = []
-
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        parts = alias.name.split(".")
-                        m0 = parts[0]
-                        if m0 in public_mods and m0 != me and len(parts) == 1:
-                            mod_aliases[alias.asname or m0] = m0
-                        elif m0 == "src" and len(parts) == 2 and parts[1] in public_mods and parts[1] != me and alias.asname:
-                            mod_aliases[alias.asname] = parts[1]
-                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                    mod = node.module
-                    m0 = mod.split(".")[0]
-                    target_mod = ""
-                    if m0 == "src":
-                        parts = mod.split(".")
-                        if len(parts) >= 2 and parts[1] in public_mods and parts[1] != me:
-                            target_mod = parts[1]
-                        elif len(parts) == 1:
-                            for alias in node.names:
-                                if alias.name in public_mods and alias.name != me:
-                                    mod_aliases[alias.asname or alias.name] = alias.name
-                            continue
-                    elif m0 in public_mods and m0 != me:
-                        target_mod = m0
-
-                    if target_mod:
-                        for alias in node.names:
-                            if _is_private_name(alias.name):
-                                bad_hits.append(f"L{node.lineno}: from {mod} import {alias.name}")
-
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-                    target_mod = mod_aliases.get(node.value.id)
-                    if target_mod and _is_private_name(node.attr):
-                        bad_hits.append(f"L{node.lineno}: {node.value.id}({target_mod}).{node.attr}")
-
+            bad_hits = self._collect_cross_module_private_hits(rel, tree, public_mods)
             if bad_hits:
-                violations[rel] = sorted(set(bad_hits))
+                violations[rel] = bad_hits
 
         self.assertEqual(violations, {}, f"检测到公开源码存在跨模块私有符号导入/访问: {violations}")
+
+    def test_subpackage_guard_helpers_handle_nested_and_relative_imports(self):
+        """Phase 0 子包守卫自检：验证递归 `src/<pkg>/*.py` 的白名单、DAG 环检、相对导入与跨模块私有符号拦截。"""
+        fake_public_src = [
+            "src/ev/__init__.py",
+            "src/ev/constants.py",
+            "src/ev/shop.py",
+            "src/ev_engine.py",
+        ]
+        local_mods = {_src_rel_to_mod(p) for p in fake_public_src}
+        self.assertEqual(local_mods, {"ev", "ev.constants", "ev.shop", "ev_engine"})
+        self.assertEqual(_src_rel_to_spec_excludes("src/ev/__init__.py"), ["ev"])
+        self.assertEqual(_src_rel_to_spec_excludes("src/ev/constants.py"), ["ev", "ev.constants"])
+        self.assertEqual(_src_rel_to_spec_excludes("src/experimental"), ["experimental"])
+
+        # 1. 子包内相对导入 / 点分导入识别为本地模块，不误报外部依赖或违反 rt1 白名单
+        shop_tree = ast.parse(
+            "import json\n"
+            "import ev.constants\n"
+            "from . import constants\n"
+            "from .constants import FOO\n"
+            "from src.ev.constants import BAR\n",
+            "src/ev/shop.py",
+        )
+        top_ext, _, all_imp = _collect_ast_imports(shop_tree, local_mods, current_rel="src/ev/shop.py")
+        self.assertEqual(top_ext, {"json"})
+        self.assertIn("ev.constants", all_imp)
+
+        # 2. 相对导入穿透私有模块也必须被捕获
+        bad_rel_tree = ast.parse("from .. import auto_driver\n", "src/ev/shop.py")
+        _, _, bad_imp = _collect_ast_imports(bad_rel_tree, local_mods, current_rel="src/ev/shop.py")
+        self.assertIn("auto_driver", bad_imp)
+
+        # 3. 合法分层 DAG（ev -> ev.shop -> ev.constants）应 0 环；引入相对环路必须检出
+        init_tree = ast.parse("from .shop import calc\n", "src/ev/__init__.py")
+        const_ok_tree = ast.parse("FOO = 1\n", "src/ev/constants.py")
+        ok_graph = {
+            "ev": dict(self._collect_public_src_deps("src/ev/__init__.py", init_tree, local_mods)),
+            "ev.shop": dict(self._collect_public_src_deps("src/ev/shop.py", shop_tree, local_mods)),
+            "ev.constants": dict(self._collect_public_src_deps("src/ev/constants.py", const_ok_tree, local_mods)),
+        }
+        self.assertEqual(ok_graph["ev"], {"ev.shop": 1})
+        self.assertEqual(ok_graph["ev.shop"], {"ev.constants": 2})
+        self.assertEqual(self._find_cycle_paths(ok_graph), [])
+
+        const_cycle_tree = ast.parse("from .shop import calc\n", "src/ev/constants.py")
+        bad_graph = dict(ok_graph)
+        bad_graph["ev.constants"] = dict(
+            self._collect_public_src_deps("src/ev/constants.py", const_cycle_tree, local_mods)
+        )
+        self.assertTrue(self._find_cycle_paths(bad_graph))
+
+        # 4. 子包相对/点分私有符号访问必须被封装守卫拦截
+        priv_tree = ast.parse(
+            "import ev.constants\n"
+            "from .constants import _secret\n"
+            "x = ev.constants._hidden\n",
+            "src/ev/shop.py",
+        )
+        hits = self._collect_cross_module_private_hits("src/ev/shop.py", priv_tree, local_mods)
+        self.assertEqual(len(hits), 2, hits)
 
     def test_js_syntax_with_node(self):
         node_bin = shutil.which("node")

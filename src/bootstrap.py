@@ -378,6 +378,16 @@ def _remove_path_quiet(path: str) -> None:
         pass
 
 
+def _remove_pycache_tree(root_dir: str) -> None:
+    """递归清理 root_dir（如 src/）下的顶层与所有子包 __pycache__ 目录。"""
+    if not os.path.isdir(root_dir):
+        return
+    for cur_root, dirs, _files in os.walk(root_dir):
+        if "__pycache__" in dirs:
+            _remove_path_quiet(os.path.join(cur_root, "__pycache__"))
+            dirs.remove("__pycache__")
+
+
 def _resolve_safe_target(base_dir: str, rel_path: str) -> str | None:
     """校验相对路径安全且不跨越 base_dir 边界，合法则返回规范目标绝对路径。"""
     norm = rel_path.replace("\\", "/").strip("/")
@@ -455,7 +465,7 @@ def rollback_pending_update(base_dir: str, error_detail: str = "") -> tuple[bool
             except Exception:
                 pass
 
-    _remove_path_quiet(os.path.join(base_dir, "src", "__pycache__"))
+    _remove_pycache_tree(os.path.join(base_dir, "src"))
     _remove_path_quiet(pending_file)
     _remove_path_quiet(backup_dir)
 
@@ -528,8 +538,8 @@ def apply_staged_patch_update(base_dir: str) -> tuple[bool, str]:
             os.makedirs(os.path.dirname(dst_abs), exist_ok=True)
             shutil.copy2(src_abs, dst_abs)
 
-        # 清理旧 .pyc 缓存，防止导入旧字节码
-        _remove_path_quiet(os.path.join(base_dir, "src", "__pycache__"))
+        # 清理旧 .pyc 缓存（含递归子包），防止导入旧字节码
+        _remove_pycache_tree(os.path.join(base_dir, "src"))
         _remove_path_quiet(staging_dir)
 
         ver = str(meta.get("target_version") or "").strip()

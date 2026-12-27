@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+launcher — HoopCoach 桌面控制台 UI 主题、2× 超采样圆角绘制、自绘轻控件、看板娘视觉装饰与预览替身子包。
+"""
+
+from __future__ import annotations
+
+from .drawing import (
+    ROUNDED_PIL_CACHE,
+    ROUNDED_PIL_CACHE_MAX,
+    attach_rounded_bg,
+    draw_vector_icon_2x,
+    pil_to_tk_photo,
+    render_rounded_box_pil,
+)
+from .mascot import (
+    MASCOT_COACH_QUIPS,
+    MASCOT_FALLBACK_NAMES,
+    MASCOT_FEATURED_IDS,
+    MASCOT_GENERIC_QUIPS,
+    MASCOT_XMAS_QUIPS,
+    XMAS_ACCENT_COLORS,
+    XMAS_ACCENT_COLORS_DARK,
+    XMAS_ACCENT_COLORS_LIGHT,
+    XMAS_BULB_COUNT,
+    XMAS_BULB_PALETTE,
+    XMAS_BULB_PALETTE_DARK,
+    XMAS_BULB_PALETTE_LIGHT,
+    XMAS_FESTIVAL_AUTO_ENABLED,
+    XMAS_GARLAND_FULL_H,
+    discover_mascot_stickers,
+    is_christmas_dismissed_in_prefs,
+    is_christmas_festival_window,
+    render_mascot_sticker_image,
+    render_xmas_garland_image,
+)
+from .preview_hud import PreviewDummyHUD
+from .theme import (
+    FONT_FAMILY,
+    THEME,
+    THEME_DARK,
+    THEME_LIGHT,
+    THEME_MODE_OPTIONS,
+    apply_win32_window_dark_titlebar,
+    darken_hex,
+    detect_system_theme_is_dark,
+    ease_out_back,
+    ease_out_cubic,
+    get_theme_palette,
+    lerp_hex,
+    normalize_theme_mode,
+    parse_hex_rgb,
+    resolve_effective_theme_mode,
+)
+from .widgets import CustomDropdown, PillButton, ToggleSwitch
+
+__all__ = [
+    "CustomDropdown",
+    "FONT_FAMILY",
+    "MASCOT_COACH_QUIPS",
+    "MASCOT_FALLBACK_NAMES",
+    "MASCOT_FEATURED_IDS",
+    "MASCOT_GENERIC_QUIPS",
+    "MASCOT_XMAS_QUIPS",
+    "PillButton",
+    "PreviewDummyHUD",
+    "ROUNDED_PIL_CACHE",
+    "ROUNDED_PIL_CACHE_MAX",
+    "THEME",
+    "THEME_DARK",
+    "THEME_LIGHT",
+    "THEME_MODE_OPTIONS",
+    "ToggleSwitch",
+    "XMAS_ACCENT_COLORS",
+    "XMAS_ACCENT_COLORS_DARK",
+    "XMAS_ACCENT_COLORS_LIGHT",
+    "XMAS_BULB_COUNT",
+    "XMAS_BULB_PALETTE",
+    "XMAS_BULB_PALETTE_DARK",
+    "XMAS_BULB_PALETTE_LIGHT",
+    "XMAS_FESTIVAL_AUTO_ENABLED",
+    "XMAS_GARLAND_FULL_H",
+    "apply_win32_window_dark_titlebar",
+    "attach_rounded_bg",
+    "darken_hex",
+    "detect_system_theme_is_dark",
+    "discover_mascot_stickers",
+    "draw_vector_icon_2x",
+    "ease_out_back",
+    "ease_out_cubic",
+    "get_theme_palette",
+    "is_christmas_dismissed_in_prefs",
+    "is_christmas_festival_window",
+    "lerp_hex",
+    "normalize_theme_mode",
+    "parse_hex_rgb",
+    "pil_to_tk_photo",
+    "render_mascot_sticker_image",
+    "render_rounded_box_pil",
+    "render_xmas_garland_image",
+    "resolve_effective_theme_mode",
+]

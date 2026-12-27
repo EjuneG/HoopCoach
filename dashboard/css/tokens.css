@@ -1,0 +1,190 @@
+/* ==========================================================================
+   HoopCoach 作战室 — 清爽球馆战术板 × 克制日漫锚点数据面板样式
+   默认亮色主题（清透冷灰蓝画布 + 柔白卡片 + 90% 安静容器 / 10% 漫画硬边锚点）
+   + 深海军蓝夜间球场护眼暗色主题
+   ========================================================================== */
+
+:root,
+[data-theme="light"] {
+  /* 基础画布与表面（微沉冷灰蓝底 + 柔白卡面，零死白刺眼感） */
+  --bg: #e9eef5;
+  --bg-pattern:
+    radial-gradient(rgba(36, 87, 214, 0.038) 1px, transparent 1px),
+    linear-gradient(180deg, #eff3f9 0%, #e9eef5 320px);
+  --surface: #fafcff;
+  --surface-2: #e3e9f3;
+  --surface-3: #f2f5fa;
+  --surface-hover: #dae2f0;
+  --topbar-bg: rgba(247, 250, 254, 0.92);
+
+  /* 墨青文字层级与安静容器边框 */
+  --ink: #162238;
+  --text: #18253d;
+  --text-muted: #4b5d7a;
+  --text-dim: #70829e;
+  --border: rgba(22, 34, 56, 0.10);
+  --border-strong: rgba(22, 34, 56, 0.22);
+  --card-border: 1px solid rgba(22, 34, 56, 0.12);
+  --card-shadow: 0 2px 8px rgba(22, 34, 56, 0.048), 0 1px 2px rgba(22, 34, 56, 0.035);
+  --card-shadow-sm: 0 1px 3px rgba(22, 34, 56, 0.06);
+  --subcard-border: 1px solid rgba(22, 34, 56, 0.11);
+
+  /* 10% 漫画硬边锚点（仅用于 Logo、选中 Tab、主按钮、冠军徽章与悬停微回弹） */
+  --anchor-border: #162238;
+  --anchor-shadow: 2px 2px 0 #162238;
+  --hover-card-shadow: 0 4px 12px rgba(22, 34, 56, 0.08), 2px 2px 0 rgba(22, 34, 56, 0.14);
+
+  /* 运动番主色板（退饱和更耐看，球衣蓝 + 篮球橙双主色领衔） */
+  --accent: #2457d6;
+  --accent-deep: #1a42a6;
+  --sky: #2f8be6;
+  --accent-soft: rgba(36, 87, 214, 0.095);
+
+  --orange: #e2542b;
+  --orange-deep: #c5401b;
+  --orange-soft: rgba(226, 84, 43, 0.10);
+
+  --gold: #dfa018;
+  --gold-text: #9c5800;
+  --gold-soft: rgba(223, 160, 24, 0.14);
+  --gold-grad: linear-gradient(135deg, #df7f16 0%, #eab222 100%);
+  --champ-bg: #fdfaf1;
+
+  --green: #0f8a63;
+  --mint: #159d72;
+  --green-soft: rgba(21, 157, 114, 0.11);
+
+  --red: #cc2e4b;
+  --berry: #dc3b57;
+  --red-soft: rgba(220, 59, 87, 0.10);
+
+  --purple: #6b42c8;
+  --purple-soft: rgba(107, 66, 200, 0.10);
+
+  /* 雪原剧本冰蓝与雪灯祭暖琥珀色板（日间高对比护眼） */
+  --ice: #0369a1;
+  --ice-deep: #075985;
+  --ice-soft: rgba(14, 140, 210, 0.11);
+  --ice-border: rgba(3, 105, 161, 0.28);
+  --ice-surface: #eef7fd;
+
+  --lantern: #b45309;
+  --lantern-soft: rgba(245, 158, 11, 0.14);
+  --lantern-border: rgba(217, 119, 6, 0.36);
+
+  /* 图表专用高对比柔和色 */
+  --chart-grid: rgba(22, 34, 56, 0.085);
+  --chart-axis: #596b89;
+  --chart-line: #2457d6;
+  --chart-grad-top: rgba(36, 87, 214, 0.15);
+  --chart-grad-bot: rgba(36, 87, 214, 0.01);
+  --chart-dot-stroke: #fafcff;
+  --chart-ref-line: #d4830c;
+  --chart-ref-label: #9c5800;
+  --chart-ref-pill-bg: #fcf3d7;
+  --chart-peak-dot: #e68216;
+  --chart-peak-dot-stroke: #162238;
+
+  --console-bg: #111b31;
+  --console-text: #dce7ff;
+
+  --nav-active-bg: #18253d;
+  --nav-active-text: #ffffff;
+  --nav-active-shadow: 2px 2px 0 #e2542b;
+
+  --shadow: 0 2px 8px rgba(22, 34, 56, 0.055);
+  --radius: 14px;
+  --radius-sm: 9px;
+  --ease-snappy: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --dur-press: 85ms;
+  --dur-fast: 150ms;
+  --dur-med: 210ms;
+}
+
+[data-theme="dark"] {
+  /* 深海军蓝夜间球场护眼主题 */
+  --bg: #0c1426;
+  --bg-pattern:
+    radial-gradient(rgba(56, 152, 255, 0.09) 1.1px, transparent 1.1px),
+    linear-gradient(180deg, #101b33 0%, #0c1426 300px);
+  --surface: #131f38;
+  --surface-2: #1b2b4a;
+  --surface-3: #172542;
+  --surface-hover: #23375e;
+  --topbar-bg: rgba(13, 21, 39, 0.9);
+
+  --ink: #070d1c;
+  --text: #eef4ff;
+  --text-muted: #a4b6d8;
+  --text-dim: #7388b0;
+  --border: rgba(148, 184, 255, 0.15);
+  --border-strong: rgba(148, 184, 255, 0.36);
+  --card-border: 1.5px solid rgba(130, 174, 255, 0.28);
+  --card-shadow: 3px 3px 0 rgba(4, 9, 20, 0.85);
+  --card-shadow-sm: 2px 2px 0 rgba(4, 9, 20, 0.78);
+  --subcard-border: 1px solid rgba(148, 184, 255, 0.2);
+
+  --anchor-border: rgba(148, 184, 255, 0.36);
+  --anchor-shadow: 2px 2px 0 rgba(4, 9, 20, 0.78);
+  --hover-card-shadow: 2px 2px 0 rgba(4, 9, 20, 0.78);
+
+  --accent: #4d8dff;
+  --accent-deep: #22a7ff;
+  --sky: #38bdf8;
+  --accent-soft: rgba(77, 141, 255, 0.18);
+
+  --orange: #ff6a40;
+  --orange-deep: #ff5126;
+  --orange-soft: rgba(255, 106, 64, 0.18);
+
+  --gold: #ffb703;
+  --gold-text: #ffc83d;
+  --gold-soft: rgba(255, 183, 3, 0.18);
+  --gold-grad: linear-gradient(135deg, #ff8a00 0%, #ffb703 100%);
+  --champ-bg: rgba(255, 183, 3, 0.08);
+
+  --green: #22d39c;
+  --mint: #12b886;
+  --green-soft: rgba(34, 211, 156, 0.17);
+
+  --red: #ff667e;
+  --berry: #f03e5a;
+  --red-soft: rgba(255, 102, 126, 0.18);
+
+  --purple: #b892ff;
+  --purple-soft: rgba(184, 146, 255, 0.18);
+
+  /* 雪原剧本冰蓝与雪灯祭暖琥珀色板（夜间深海军蓝护眼高对比） */
+  --ice: #56ccf2;
+  --ice-deep: #7dd3fc;
+  --ice-soft: rgba(56, 189, 248, 0.16);
+  --ice-border: rgba(125, 211, 252, 0.34);
+  --ice-surface: rgba(56, 189, 248, 0.085);
+
+  --lantern: #fbbf24;
+  --lantern-soft: rgba(251, 191, 36, 0.16);
+  --lantern-border: rgba(251, 191, 36, 0.38);
+
+  --chart-grid: rgba(148, 184, 255, 0.13);
+  --chart-axis: #98acd0;
+  --chart-line: #4d8dff;
+  --chart-grad-top: rgba(77, 141, 255, 0.30);
+  --chart-grad-bot: rgba(77, 141, 255, 0.02);
+  --chart-dot-stroke: #131f38;
+  --chart-ref-line: #ffb703;
+  --chart-ref-label: #ffc83d;
+  --chart-ref-pill-bg: rgba(255, 183, 3, 0.18);
+  --chart-peak-dot: #ffb703;
+  --chart-peak-dot-stroke: #131f38;
+
+  --console-bg: #091020;
+  --console-text: #c9daf7;
+
+  --nav-active-bg: #1b5bff;
+  --nav-active-text: #ffffff;
+  --nav-active-shadow: 2px 2px 0 rgba(255, 81, 38, 0.9);
+
+  --shadow: 3px 3px 0 rgba(4, 9, 20, 0.85);
+}
+

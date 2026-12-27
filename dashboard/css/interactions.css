@@ -1,0 +1,794 @@
+/* ==========================================================================
+   轻量级微交互与实体触感系统（漫画卡片 × 实体拨杆手感）
+   ========================================================================== */
+
+/* 1. 滑动胶囊指示器（主导航 / 分段开关 / 相性模式大 Tab） */
+.main-nav,
+.seg,
+.compat-mode-tabs {
+  position: relative;
+}
+
+.main-nav > .nav-btn,
+.seg > .seg-btn,
+.compat-mode-tabs > .compat-mode-btn {
+  position: relative;
+  z-index: 1;
+}
+
+.slide-indicator {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  pointer-events: none;
+  opacity: 0;
+  will-change: transform, width, height;
+  transition:
+    transform 200ms var(--ease-snappy),
+    width 190ms var(--ease-snappy),
+    height 190ms var(--ease-snappy),
+    opacity 120ms ease;
+}
+
+.slide-indicator.is-ready {
+  opacity: 1;
+}
+
+.slide-indicator.no-anim {
+  transition: none !important;
+}
+
+.main-nav > .slide-indicator {
+  border-radius: 8px;
+  background: var(--nav-active-bg);
+  border: 1.5px solid var(--border-strong);
+  box-shadow: var(--nav-active-shadow);
+  transition:
+    transform 210ms cubic-bezier(0.22, 1.06, 0.36, 1),
+    width 190ms var(--ease-snappy),
+    height 190ms var(--ease-snappy),
+    opacity 120ms ease;
+}
+
+.main-nav.has-slider > .nav-btn.active {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.seg > .slide-indicator {
+  border-radius: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: 0 1px 3px rgba(16, 27, 51, 0.14);
+  transition:
+    transform 200ms cubic-bezier(0.26, 1.15, 0.48, 1),
+    width 185ms var(--ease-snappy),
+    height 185ms var(--ease-snappy),
+    opacity 120ms ease;
+}
+
+[data-theme="light"] .seg > .slide-indicator {
+  background: var(--ink);
+  border-color: var(--ink);
+}
+
+.seg.has-slider > .seg-btn.active,
+[data-theme="light"] .seg.has-slider > .seg-btn.active {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.compat-mode-tabs > .slide-indicator {
+  border-radius: 11px;
+  background: var(--nav-active-bg);
+  border: 1.5px solid var(--border-strong);
+  box-shadow: var(--nav-active-shadow);
+  transition:
+    transform 185ms var(--ease-snappy),
+    width 185ms var(--ease-snappy),
+    height 185ms var(--ease-snappy),
+    opacity 110ms ease;
+}
+
+.compat-mode-tabs.has-slider > .compat-mode-btn.active,
+.compat-mode-tabs.has-slider > .compat-mode-btn.active:hover,
+.compat-mode-tabs.has-slider > .compat-mode-btn.active:active {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  transform: none;
+}
+
+/* 2. 全站实体按压手感（硬阴影下压贴地 / 扁平项轻压缩） */
+.nav-btn:active,
+.seg-btn:active {
+  transform: scale(0.96);
+}
+
+.compat-mode-btn:not(.active):active {
+  transform: scale(0.99);
+}
+
+.pos-card:active:not(.is-empty),
+.goal-card:active,
+.plan-card:active,
+.plan-char-chip:active {
+  transform: translate(1px, 1px) !important;
+  box-shadow: var(--card-shadow-sm) !important;
+}
+
+.run-item:active,
+.picker-char-card:active,
+.picker-note-card:active,
+.mini-btn:active,
+.chk-pill:active,
+.link-btn:active {
+  transform: scale(0.982);
+}
+
+.mini-btn,
+.chk-pill,
+.link-btn,
+.plan-char-chip {
+  transition: transform var(--dur-press) var(--ease-snappy), background var(--dur-fast) ease, border-color var(--dur-fast) ease, color var(--dur-fast) ease, box-shadow var(--dur-fast) ease;
+}
+
+/* 3. 主视图 / 子面板 / 详情切换轻上浮淡入 + 全站统一内容换帧与条件控件平滑展开 */
+@keyframes hcPanelEnter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes hcSubPaneFade {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes hcSwapIn {
+  from {
+    opacity: 0.22;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.view-panel.active {
+  animation: hcPanelEnter 180ms var(--ease-snappy);
+}
+
+.compat-pane.active {
+  animation: hcSubPaneFade 170ms var(--ease-snappy);
+}
+
+.detail-fade-in {
+  animation: hcPanelEnter 175ms var(--ease-snappy);
+}
+
+.hc-swap-in {
+  animation: hcSwapIn 185ms var(--ease-snappy);
+}
+
+.hc-soft-loading {
+  opacity: 0.54;
+  pointer-events: none;
+  transition: opacity 140ms var(--ease-snappy);
+}
+
+.hc-height-transition {
+  transition: height 220ms var(--ease-snappy);
+  will-change: height;
+}
+
+/* 行内条件控件平滑滑入/收拢（不闪现、不硬跳） */
+.hc-reveal-inline {
+  --reveal-gap: 8px;
+  display: inline-grid;
+  grid-template-columns: 0fr;
+  align-items: center;
+  opacity: 0;
+  transform: translateX(-4px) scale(0.96);
+  transform-origin: left center;
+  pointer-events: none;
+  margin-left: calc(var(--reveal-gap) * -1);
+  transition:
+    grid-template-columns 220ms var(--ease-snappy),
+    opacity 170ms var(--ease-snappy),
+    transform 220ms var(--ease-snappy),
+    margin-left 220ms var(--ease-snappy);
+}
+
+.hc-reveal-inline > .hc-reveal-inline-inner {
+  overflow: hidden;
+  min-width: 0;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 0;
+}
+
+.hc-reveal-inline > .hc-reveal-inline-inner > * {
+  flex-shrink: 0;
+}
+
+.hc-reveal-inline.is-open {
+  grid-template-columns: 1fr;
+  opacity: 1;
+  transform: translateX(0) scale(1);
+  pointer-events: auto;
+  margin-left: 0;
+}
+
+.hc-reveal-inline.hc-reveal-right {
+  --reveal-gap: 0px;
+  transform-origin: right center;
+  transform: translateX(4px) scale(0.96);
+}
+
+.hc-reveal-inline.hc-reveal-right.is-open {
+  transform: translateX(0) scale(1);
+}
+
+/* 纵向条件横幅 / 筛选栏 / 抽屉平滑展开与收拢 */
+.hc-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    grid-template-rows 220ms var(--ease-snappy),
+    opacity 175ms var(--ease-snappy);
+}
+
+.hc-collapse > .hc-collapse-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+.hc-collapse.is-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.hc-reveal-inline.no-anim,
+.hc-collapse.no-anim {
+  transition: none !important;
+}
+
+/* 总览筛选条 / 补记条 / 球员详情抽屉与 .hc-collapse 联动，收拢时零占位、零残影 */
+.hc-collapse.daily-adjust-collapse > .hc-collapse-inner > .daily-adjust-bar {
+  margin: 0;
+}
+
+.hc-collapse.roster-filter-collapse {
+  margin-bottom: 0;
+  transition:
+    grid-template-rows 220ms var(--ease-snappy),
+    opacity 175ms var(--ease-snappy),
+    margin-bottom 220ms var(--ease-snappy);
+}
+
+.hc-collapse.roster-filter-collapse.is-open {
+  margin-bottom: 12px;
+}
+
+.hc-collapse.roster-filter-collapse > .hc-collapse-inner > .roster-filter-bar {
+  margin-bottom: 0;
+}
+
+.hc-collapse.roster-drawer-collapse {
+  margin-top: 0;
+  transition:
+    grid-template-rows 230ms var(--ease-snappy),
+    opacity 180ms var(--ease-snappy),
+    margin-top 230ms var(--ease-snappy);
+}
+
+.hc-collapse.roster-drawer-collapse.is-open {
+  margin-top: 14px;
+}
+
+.hc-collapse.roster-drawer-collapse > .hc-collapse-inner > .roster-detail-drawer {
+  margin-top: 0;
+}
+
+/* 4. 全局极速选人 / 选笔记浮层（缩放淡入淡出，随时可打断） */
+.modal-backdrop {
+  opacity: 0;
+  transition: opacity 165ms var(--ease-snappy);
+}
+
+.modal-backdrop.is-open {
+  opacity: 1;
+}
+
+.modal-backdrop .modal-dialog {
+  opacity: 0;
+  transform: translateY(10px) scale(0.965);
+  transition: transform 200ms var(--ease-spring), opacity 160ms var(--ease-snappy);
+  will-change: transform, opacity;
+}
+
+.modal-backdrop.is-open .modal-dialog {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+
+/* 5. 折叠面板内容展开轻滑入 */
+@keyframes hcFoldReveal {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+details[open] > .run-fold-body,
+details[open] > .cloud-sync-body,
+details[open] > .ai-collab-body,
+details[open] > .equip-picker-drawer-body,
+details[open] > .cloud-sync-adv-inner {
+  animation: hcFoldReveal 180ms var(--ease-snappy);
+}
+
+/* 6. 相性沙盒填槽 / 互换 / 达标徽章微反馈 */
+@keyframes hcSlotPop {
+  0% {
+    transform: scale(0.965);
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 45%, transparent);
+  }
+  55% {
+    transform: scale(1.018);
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 26%, transparent), var(--card-shadow-sm);
+  }
+  100% {
+    transform: scale(1);
+    box-shadow: var(--card-shadow-sm);
+  }
+}
+
+@keyframes hcBadgePop {
+  0% { transform: scale(0.88); }
+  60% { transform: scale(1.08); }
+  100% { transform: scale(1); }
+}
+
+.sandbox-slot.is-popping {
+  animation: hcSlotPop 280ms var(--ease-spring);
+}
+
+.compat-result-bar.is-tier-pop .compat-tier-badge,
+.compat-result-bar.is-tier-pop .compat-score-num {
+  animation: hcBadgePop 260ms var(--ease-spring);
+}
+
+.compat-meter-fill {
+  transition: width 260ms var(--ease-snappy);
+}
+
+/* 7. 走势图节点微放大 & 提示框丝滑跟随 */
+.chart-dot {
+  transform-box: fill-box;
+  transform-origin: center;
+  transition: transform 140ms var(--ease-spring), stroke-width 140ms ease;
+}
+
+.chart-dot:hover {
+  transform: scale(1.38);
+  stroke-width: 2.2;
+}
+
+.chart-tooltip {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  transition:
+    left 110ms var(--ease-snappy),
+    top 110ms var(--ease-snappy),
+    opacity 120ms ease,
+    transform 130ms var(--ease-snappy);
+}
+
+.chart-tooltip.hidden {
+  display: block !important;
+  opacity: 0;
+  transform: translateY(4px) scale(0.97);
+  pointer-events: none;
+}
+
+/* 8. 主题切换图标微旋 & View Transition 圆形扩散（渐进增强） */
+@keyframes hcThemeSpin {
+  0% { transform: rotate(-75deg) scale(0.76); opacity: 0.6; }
+  100% { transform: rotate(0deg) scale(1); opacity: 1; }
+}
+
+#btn-theme.is-theme-pop svg {
+  animation: hcThemeSpin 260ms var(--ease-spring);
+}
+
+.action-btn.is-copied {
+  background: var(--green) !important;
+  color: #ffffff !important;
+  border-color: var(--border-strong) !important;
+  animation: hcBadgePop 220ms var(--ease-spring);
+}
+
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+/* 9. 实时在线绿点柔和呼吸（纯 transform + opacity 合成层，零重绘） */
+@keyframes hcLiveBreath {
+  0% { transform: scale(1); opacity: 0.62; }
+  70%, 100% { transform: scale(2.3); opacity: 0; }
+}
+
+.live-indicator.online {
+  position: relative;
+  overflow: visible;
+}
+
+.live-indicator.online::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: var(--mint);
+  pointer-events: none;
+  will-change: transform, opacity;
+  animation: hcLiveBreath 2.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+/* ---------- 顶栏实时脉冲胶囊 & 右侧滑出监测抽屉 ---------- */
+.live-pulse-pill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 33px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1.5px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  max-width: 210px;
+  box-shadow: var(--card-shadow-sm);
+  transition: background 0.14s, border-color 0.14s, transform 0.12s, box-shadow 0.14s;
+}
+
+.live-pulse-pill:hover {
+  background: var(--surface-hover);
+  transform: translateY(-1px);
+}
+
+.live-pulse-pill.is-running {
+  background: var(--green-soft);
+  color: var(--green);
+  border-color: color-mix(in srgb, var(--mint) 60%, var(--border-strong));
+}
+
+.live-pulse-pill.is-prep {
+  background: var(--gold-soft);
+  color: var(--gold-text);
+  border-color: color-mix(in srgb, var(--gold) 60%, var(--border-strong));
+}
+
+.live-pulse-pill.is-offline {
+  color: var(--text-muted);
+}
+
+.live-pulse-pill.is-open {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.live-pulse-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.live-pulse-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-dim);
+  flex-shrink: 0;
+  position: relative;
+}
+
+.live-pulse-dot.running {
+  background: var(--mint);
+}
+
+.live-pulse-dot.running::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: var(--mint);
+  pointer-events: none;
+  animation: hcLiveBreath 2.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.live-pulse-dot.prep {
+  background: var(--gold);
+}
+
+.live-pulse-dot.idle {
+  background: var(--accent);
+  opacity: 0.7;
+}
+
+.live-pulse-dot.offline {
+  background: var(--text-dim);
+  opacity: 0.55;
+}
+
+/* 总览页顶部单行轻条（仅育成进行中展示） */
+.overview-live-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 14px;
+  margin-bottom: 14px;
+  border-radius: var(--radius-sm);
+  border: 1.5px solid color-mix(in srgb, var(--mint) 55%, var(--border-strong));
+  background: var(--green-soft);
+  color: var(--text);
+  cursor: pointer;
+  box-shadow: var(--card-shadow-sm);
+  transition: transform 0.12s, background 0.14s;
+}
+
+.overview-live-banner:hover {
+  transform: translateY(-1px);
+}
+
+.ov-live-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  min-width: 0;
+}
+
+.ov-live-kv {
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.ov-live-cta {
+  font-size: 12px;
+  font-weight: 800;
+  color: var(--green);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* 右侧滑出实时监测抽屉 */
+.live-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  background: rgba(16, 27, 51, 0.34);
+  backdrop-filter: blur(2px);
+  display: flex;
+  justify-content: flex-end;
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+
+.live-drawer-backdrop.open {
+  opacity: 1;
+}
+
+.live-drawer {
+  width: min(640px, 94vw);
+  height: 100%;
+  background: var(--bg);
+  border-left: 2px solid var(--border-strong);
+  box-shadow: -8px 0 30px rgba(16, 27, 51, 0.22);
+  display: flex;
+  flex-direction: column;
+  transform: translateX(100%);
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.live-drawer.settings-drawer {
+  width: min(460px, 94vw);
+}
+
+.live-drawer-backdrop.open .live-drawer {
+  transform: translateX(0);
+}
+
+.live-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+  background: var(--surface);
+  border-bottom: 1.5px solid var(--border);
+  flex-shrink: 0;
+}
+
+.drawer-settings-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.drawer-setting-card {
+  background: var(--surface);
+  border: var(--subcard-border);
+  border-radius: 12px;
+  padding: 14px 16px;
+  box-shadow: var(--card-shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.drawer-setting-card.cloud-sync-panel {
+  margin-top: 0;
+}
+
+.drawer-setting-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.drawer-setting-title-row {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.drawer-setting-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 800;
+  color: var(--text);
+}
+
+.setting-help-tip {
+  appearance: none;
+  width: 17px;
+  height: 17px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1.5px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: help;
+  transition: color 0.14s, border-color 0.14s, background 0.14s;
+}
+
+.drawer-setting-title-row:hover .setting-help-tip,
+.setting-help-tip:focus-visible {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  outline: none;
+}
+
+.setting-help-tip::after {
+  content: attr(data-tip);
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  width: min(320px, calc(100vw - 80px));
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1.5px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--card-shadow);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.55;
+  text-align: left;
+  white-space: normal;
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(-4px);
+  transition: opacity 0.16s ease, transform 0.16s ease, visibility 0.16s ease;
+  pointer-events: none;
+  z-index: 30;
+}
+
+.drawer-setting-title-row:hover .setting-help-tip::after,
+.setting-help-tip:focus-visible::after {
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(0);
+}
+
+.drawer-setting-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-muted);
+}
+
+.drawer-setting-toggle {
+  align-self: flex-start;
+}
+
+.drawer-setting-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.drawer-cloud-body {
+  padding: 0 !important;
+  border-top: none !important;
+  margin-top: 0 !important;
+}
+
+.live-drawer-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 18px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.live-drawer-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 14px 18px 24px;
+}
+
+.live-drawer-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+

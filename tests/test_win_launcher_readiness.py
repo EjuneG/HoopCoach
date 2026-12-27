@@ -37,13 +37,17 @@ for _p in (SRC_DIR, TESTS_DIR):
 
 import analyzer
 import bootstrap
+import daily_tracker
 import dashboard_server
 import equipment_advisor as ea
+import glob
 from helpers import DummyHUD as _DummyHUD, DummyVar as _DummyVar, FakeTk
 import issue_reporter
+import launcher
 import live_coach as lc
 import note_advisor as na
 import platform_compat as pc
+import storage_io
 import updater
 import win_launcher
 
@@ -72,16 +76,24 @@ def _make_sample_train_cmds() -> list[dict]:
 
 
 class TestWinLauncherReadiness(unittest.TestCase):
-    def test_win_launcher_ast_module_calls_exist(self) -> None:
-        src_path = os.path.join(SRC_DIR, "win_launcher.py")
-        with open(src_path, "r", encoding="utf-8") as f:
-            tree = ast.parse(f.read(), filename=src_path)
+    @staticmethod
+    def _iter_launcher_source_files() -> list[tuple[str, str]]:
+        files = [("win_launcher.py", os.path.join(SRC_DIR, "win_launcher.py"))]
+        pkg_dir = os.path.join(SRC_DIR, "launcher")
+        if os.path.isdir(pkg_dir):
+            for fp in sorted(glob.glob(os.path.join(pkg_dir, "*.py"))):
+                rel = os.path.relpath(fp, SRC_DIR).replace("\\", "/")
+                files.append((rel, fp))
+        return files
 
+    def test_win_launcher_ast_module_calls_exist(self) -> None:
         module_map = {
             "lc": lc,
             "analyzer": analyzer,
             "dashboard_server": dashboard_server,
+            "daily_tracker": daily_tracker,
             "pc": pc,
+            "storage_io": storage_io,
             "updater": updater,
             "issue_reporter": issue_reporter,
             "bootstrap": bootstrap,
@@ -89,16 +101,33 @@ class TestWinLauncherReadiness(unittest.TestCase):
 
         missing: list[str] = []
         checked = 0
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-                alias = node.value.id
-                if alias in module_map:
-                    checked += 1
-                    if not hasattr(module_map[alias], node.attr):
-                        missing.append(f"{alias}.{node.attr} (line {node.lineno})")
+        for rel, src_path in self._iter_launcher_source_files():
+            with open(src_path, "r", encoding="utf-8") as f:
+                tree = ast.parse(f.read(), filename=src_path)
+
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+                    alias = node.value.id
+                    if alias in module_map:
+                        checked += 1
+                        if not hasattr(module_map[alias], node.attr):
+                            missing.append(f"{rel}:{node.lineno} {alias}.{node.attr}")
 
         self.assertGreater(checked, 20, "AST 审计应覆盖至少 20 处跨模块属性访问")
-        self.assertEqual(missing, [], f"win_launcher.py 存在指向不存在属性的调用: {missing}")
+        self.assertEqual(missing, [], f"launcher 模块群存在指向不存在属性的调用: {missing}")
+
+        # 校验启动契约与子包公开/兼容门面符号一致
+        self.assertTrue(callable(getattr(win_launcher, "LQSNCoachDesktopApp", None)))
+        self.assertTrue(callable(getattr(win_launcher, "main", None)))
+        for pub_name, legacy_name in (
+            ("PreviewDummyHUD", "_PreviewDummyHUD"),
+            ("PillButton", "_PillButton"),
+            ("ToggleSwitch", "_ToggleSwitch"),
+            ("CustomDropdown", "_CustomDropdown"),
+            ("ROUNDED_PIL_CACHE", "_ROUNDED_PIL_CACHE"),
+        ):
+            self.assertTrue(hasattr(launcher, pub_name), f"launcher 子包缺少公开导出 {pub_name}")
+            self.assertIs(getattr(win_launcher, legacy_name), getattr(launcher, pub_name))
 
     def test_render_all_five_scenes_empty_user_pool(self) -> None:
         with tempfile.TemporaryDirectory(prefix="hoopcoach_empty_pool_") as tmp_dir:
@@ -364,13 +393,13 @@ class TestWinLauncherReadiness(unittest.TestCase):
         self.assertNotEqual(theme["primary"].upper(), theme["blue"].upper())
         self.assertNotEqual(theme["hud_on_bg"].upper(), theme["berry"].upper())
 
-        src_path = os.path.join(SRC_DIR, "win_launcher.py")
-        with open(src_path, "r", encoding="utf-8") as f:
-            src = f.read()
-
-        self.assertIn("HoopCoach · 实时军师", src)
-        for forbidden in ("纯只读", "零侵入", "Win32 分层", "免命令行", "🏀", "👑", "📒", "🎯", "📖", "🌴", "⏳", "⚠️"):
-            self.assertNotIn(forbidden, src, f"win_launcher.py 不应再包含旧术语或易出豆腐块 Emoji: {forbidden}")
+        self.assertEqual(win_launcher.APP_TITLE, "HoopCoach · 实时军师")
+        forbidden_tokens = ("纯只读", "零侵入", "Win32 分层", "免命令行", "🏀", "👑", "📒", "🎯", "📖", "🌴", "⏳", "⚠️")
+        for rel, src_path in self._iter_launcher_source_files():
+            with open(src_path, "r", encoding="utf-8") as f:
+                src = f.read()
+            for forbidden in forbidden_tokens:
+                self.assertNotIn(forbidden, src, f"{rel} 不应再包含旧术语或易出豆腐块 Emoji: {forbidden}")
 
     def test_mascot_sticker_discovery_render_and_fallback(self) -> None:
         items = win_launcher.discover_mascot_stickers(ROOT_DIR)
@@ -517,10 +546,12 @@ class TestWinLauncherReadiness(unittest.TestCase):
             self.assertTrue(lc.is_experimental_strategy(exp_key))
 
     def test_tkinter_font_sizes_are_strict_integers(self) -> None:
-        """防止 Tcl/Tk 因浮点字号触发启动崩溃（Issue #22）：静态审计 + _font 兜底校验。"""
+        """防止 Tcl/Tk 因浮点字号触发启动崩溃（Issue #22）：静态审计（含 launcher 子包）+ _font 兜底校验。"""
         bad_float_fonts: list[str] = []
-        for fname in ("win_launcher.py", "win_floating_hud.py"):
-            fpath = os.path.join(SRC_DIR, fname)
+        audit_files = self._iter_launcher_source_files() + [
+            ("win_floating_hud.py", os.path.join(SRC_DIR, "win_floating_hud.py")),
+        ]
+        for rel, fpath in audit_files:
             with open(fpath, "r", encoding="utf-8") as f:
                 tree = ast.parse(f.read(), filename=fpath)
             for node in ast.walk(tree):
@@ -529,12 +560,12 @@ class TestWinLauncherReadiness(unittest.TestCase):
                     if isinstance(fn, ast.Attribute) and fn.attr == "_font" and node.args:
                         arg0 = node.args[0]
                         if isinstance(arg0, ast.Constant) and isinstance(arg0.value, float):
-                            bad_float_fonts.append(f"{fname}:{node.lineno} _font({arg0.value})")
+                            bad_float_fonts.append(f"{rel}:{node.lineno} _font({arg0.value})")
                     for kw in node.keywords:
                         if kw.arg == "font" and isinstance(kw.value, ast.Tuple):
                             for elt in kw.value.elts:
                                 if isinstance(elt, ast.Constant) and isinstance(elt.value, float):
-                                    bad_float_fonts.append(f"{fname}:{node.lineno} font tuple float {elt.value}")
+                                    bad_float_fonts.append(f"{rel}:{node.lineno} font tuple float {elt.value}")
 
         self.assertEqual(bad_float_fonts, [], f"发现禁止向 Tkinter 传入的浮点字号: {bad_float_fonts}")
 

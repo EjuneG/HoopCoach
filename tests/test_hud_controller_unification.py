@@ -30,11 +30,23 @@ class TestHudControllerUnification(unittest.TestCase):
         manifest_path = os.path.join(ROOT_DIR, "packaging", "release_manifest.json")
         with open(manifest_path, "r", encoding="utf-8") as f:
             manifest = json.load(f)
+        def _rel_to_mod(rel: str) -> str:
+            norm = rel.replace("\\", "/")
+            if not (norm.startswith("src/") and norm.endswith(".py")):
+                return ""
+            sub = norm[4:-3]
+            if sub.endswith("/__init__"):
+                sub = sub[:-9]
+            return "" if sub == "__init__" else sub.replace("/", ".")
+
         other_public_mods = {
-            os.path.splitext(os.path.basename(rel))[0]
+            m
             for rel in manifest["public_src_files"]
             if rel != "src/platform_compat.py"
+            for m in (_rel_to_mod(rel),)
+            if m
         }
+        other_public_top_pkgs = {m.split(".")[0] for m in other_public_mods}
 
         pc_path = os.path.join(ROOT_DIR, "src", "platform_compat.py")
         with open(pc_path, "r", encoding="utf-8") as f:
@@ -53,17 +65,20 @@ class TestHudControllerUnification(unittest.TestCase):
                 continue
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    m0 = alias.name.split(".")[0]
-                    if m0 in other_public_mods:
+                    norm = alias.name[4:] if alias.name.startswith("src.") else alias.name
+                    m0 = norm.split(".")[0]
+                    if norm in other_public_mods or m0 in other_public_top_pkgs:
                         leaked.append(f"L{node.lineno}: import {alias.name}")
             elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                m0 = node.module.split(".")[0]
-                if m0 in other_public_mods:
-                    leaked.append(f"L{node.lineno}: from {node.module} import ...")
-                elif m0 == "src":
+                if node.module == "src":
                     for alias in node.names:
-                        if alias.name in other_public_mods:
+                        if alias.name in other_public_mods or alias.name in other_public_top_pkgs:
                             leaked.append(f"L{node.lineno}: from src import {alias.name}")
+                else:
+                    norm = node.module[4:] if node.module.startswith("src.") else node.module
+                    m0 = norm.split(".")[0]
+                    if norm in other_public_mods or m0 in other_public_top_pkgs:
+                        leaked.append(f"L{node.lineno}: from {node.module} import ...")
 
         self.assertEqual(leaked, [], f"platform_compat.py 不应导入业务模块: {leaked}")
 

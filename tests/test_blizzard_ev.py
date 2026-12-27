@@ -1,6 +1,7 @@
 import os
 import sys
 import unittest
+from unittest import mock
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(TESTS_DIR)
@@ -3027,6 +3028,15 @@ class TestBlizzardW5StaminaAndSnowLanternKeepGoldCalibration(unittest.TestCase):
             ev._estimate_blizzard_max_future_heat(dict(st_crit, teammate_char_ids=[1037, 1021, 1029, 1036]), [12]),
             0.0,
         )
+        # build_lineup_talent_readers 异常时回退 has_nogami_in_lineup，绝不再抛 NameError
+        with mock.patch("ev.stamina.build_lineup_talent_readers", side_effect=RuntimeError("boom")):
+            self.assertGreater(
+                ev._estimate_blizzard_max_future_heat(
+                    dict(st_crit, teammate_char_ids=[1037, 1021, 1029, 1036]), [12]
+                ),
+                0.0,
+            )
+            self.assertEqual(ev._estimate_blizzard_max_future_heat(st_crit, [12]), 0.0)
 
         # 3) 雪原超增强扭蛋校准 & 老剧本 ch5 零漂移
         common_props = {k: 700 for k in range(101, 107)}

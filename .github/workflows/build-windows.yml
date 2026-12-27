@@ -64,8 +64,8 @@ jobs:
           New-Item -ItemType Directory -Force -Path "$out/strategies" | Out-Null
           New-Item -ItemType Directory -Force -Path "$out/dashboard" | Out-Null
 
-          # 平铺纯只读业务源码（与运行时壳分离，后续 99% 更新仅替换此处 ~0.6 MB）
-          Copy-Item -Path "src/*.py" -Destination "$out/src/" -Force
+          # 按 release_manifest.json 递归拷贝纯只读业务源码（支持 src/<pkg>/*.py 子包结构，后续 99% 更新仅替换此处 ~0.6 MB）
+          python -c 'import json, os, shutil; mf = json.load(open("packaging/release_manifest.json", encoding="utf-8")); out = "dist/HoopCoach"; files = mf["public_src_files"]; [os.makedirs(os.path.dirname(os.path.join(out, p)), exist_ok=True) or shutil.copy2(p, os.path.join(out, p)) for p in files]; print(f"Copied {len(files)} public src files recursively.")'
           if (Test-Path "config/hud_config.json") {
             Copy-Item -Path "config/hud_config.json" -Destination "$out/config/hud_config.json" -Force
           } elseif (Test-Path "config/hud_config.example.json") {
@@ -182,7 +182,7 @@ jobs:
       - name: Post-build smoke verification
         shell: pwsh
         run: |
-          python -c 'import json, os, re, sys; mf = json.load(open("packaging/release_manifest.json", encoding="utf-8")); out = "dist/HoopCoach"; assert os.path.isfile(os.path.join(out, "HoopCoach.exe")), "Missing HoopCoach.exe"; missing = [p for p in mf["public_src_files"] if not os.path.isfile(os.path.join(out, p))]; assert not missing, f"Missing flat src files: {missing}"; forbidden = [p for p in mf["private_forbidden_paths"] if os.path.exists(os.path.join(out, p))]; assert not forbidden, f"Forbidden files in dist: {forbidden}"; biz_mods = {os.path.splitext(os.path.basename(p))[0] for p in mf["public_src_files"] if p != "src/bootstrap.py"} | {os.path.splitext(os.path.basename(p))[0] for p in mf["private_forbidden_paths"] if p.startswith("src/") and p.endswith(".py")}; toc = "build/lqsncoach/PYZ-00.toc"; toc_txt = open(toc, encoding="utf-8", errors="ignore").read() if os.path.isfile(toc) else ""; leaked = sorted(m for m in biz_mods if re.search(rf"[\x27\x22]{re.escape(m)}[\x27\x22]", toc_txt)); assert not leaked, f"Business/private modules leaked into PYZ TOC: {leaked}"; print("Post-build smoke verification passed.")'
+          python -c 'import json, os, re; mf = json.load(open("packaging/release_manifest.json", encoding="utf-8")); out = "dist/HoopCoach"; assert os.path.isfile(os.path.join(out, "HoopCoach.exe")), "Missing HoopCoach.exe"; missing = [p for p in mf["public_src_files"] if not os.path.isfile(os.path.join(out, p))]; assert not missing, f"Missing public src files: {missing}"; forbidden = [p for p in mf["private_forbidden_paths"] if os.path.exists(os.path.join(out, p))]; assert not forbidden, f"Forbidden files in dist: {forbidden}"; to_mods = lambda p: (lambda d: ({d, d.split(".")[0]} if d and d != "__init__" else set()))((p[4:].rstrip("/")[:-3] if p.endswith(".py") else p[4:].rstrip("/")).removesuffix("/__init__").replace("/", ".")); biz_mods = set().union(*(to_mods(p) for p in mf["public_src_files"] if p.startswith("src/") and p != "src/bootstrap.py"), *(to_mods(p) for p in mf["private_forbidden_paths"] if p.startswith("src/"))); toc = "build/lqsncoach/PYZ-00.toc"; toc_txt = open(toc, encoding="utf-8", errors="ignore").read() if os.path.isfile(toc) else ""; leaked = sorted(m for m in biz_mods if re.search(rf"[\x27\x22]{re.escape(m)}[\x27\x22]", toc_txt)); assert not leaked, f"Business/private modules leaked into PYZ TOC: {leaked}"; print("Post-build smoke verification passed.")'
 
       - name: Upload Windows Zip Artifact
         uses: actions/upload-artifact@v4

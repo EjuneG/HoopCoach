@@ -939,9 +939,9 @@ try {{
         }}
     }}
 
-    $pycacheDir = Join-Path (Join-Path $baseDir 'src') '__pycache__'
-    if (Test-Path $pycacheDir) {{
-        Remove-Item -Path $pycacheDir -Recurse -Force -ErrorAction SilentlyContinue
+    $srcDir = Join-Path $baseDir 'src'
+    if (Test-Path $srcDir) {{
+        Get-ChildItem -Path $srcDir -Directory -Recurse -Filter '__pycache__' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     }}
     Remove-Item -Path $backupDir -Recurse -Force -ErrorAction SilentlyContinue
 }} catch {{

@@ -170,23 +170,43 @@ class TestVisualPrimitives(unittest.TestCase):
             self.assertEqual(sc.query_game_window_display_and_xid(), ("", ""))
 
     def test_visual_modules_zero_reverse_or_private_imports(self) -> None:
-        # 1. visual_primitives 零反向业务模块 import
+        # 1. visual_primitives 零反向业务模块 import（递归扫描 src/ 含子包）
         vp_path = os.path.join(SRC_DIR, "visual_primitives.py")
         with open(vp_path, "r", encoding="utf-8") as f:
             vp_tree = ast.parse(f.read(), filename=vp_path)
-        local_mods = {
-            os.path.splitext(fn)[0]
-            for fn in os.listdir(SRC_DIR)
-            if fn.endswith(".py") and fn != "visual_primitives.py"
-        }
+        local_mods: set[str] = set()
+        for cur_root, dirs, files in os.walk(SRC_DIR):
+            dirs[:] = [d for d in dirs if d not in ("__pycache__", "experimental")]
+            for fn in files:
+                if not fn.endswith(".py"):
+                    continue
+                rel = os.path.relpath(os.path.join(cur_root, fn), SRC_DIR).replace("\\", "/")
+                if rel == "visual_primitives.py":
+                    continue
+                sub = rel[:-3]
+                if sub.endswith("/__init__"):
+                    sub = sub[:-9]
+                if sub and sub != "__init__":
+                    local_mods.add(sub.replace("/", "."))
+        local_top_pkgs = {m.split(".")[0] for m in local_mods}
+
         for node in ast.walk(vp_tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    self.assertNotIn(alias.name.split(".")[0], local_mods)
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                self.assertNotIn(node.module.split(".")[0], local_mods)
+                    norm = alias.name[4:] if alias.name.startswith("src.") else alias.name
+                    self.assertNotIn(norm.split(".")[0], local_top_pkgs)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    self.fail(f"visual_primitives.py 不应存在相对业务导入: L{node.lineno}")
+                if node.module == "src":
+                    for alias in node.names:
+                        self.assertNotIn(alias.name, local_top_pkgs)
+                elif node.module:
+                    norm = node.module[4:] if node.module.startswith("src.") else node.module
+                    self.assertNotIn(norm.split(".")[0], local_top_pkgs)
 
-        # 2. 视觉层与相关模块无跨模块私有 import
+        # 2. 视觉层与相关模块无跨模块私有 import（兼容子包与相对导入）
+        all_local_top = local_top_pkgs | {"visual_primitives"}
         for fname in (
             "screen_capture.py",
             "equip_visual_scanner.py",
@@ -198,9 +218,19 @@ class TestVisualPrimitives(unittest.TestCase):
             with open(fpath, "r", encoding="utf-8") as f:
                 tree = ast.parse(f.read(), filename=fpath)
             for node in ast.walk(tree):
-                if isinstance(node, ast.ImportFrom) and node.module:
-                    mod_root = node.module.split(".")[0]
-                    if mod_root in local_mods or mod_root == "visual_primitives":
+                if isinstance(node, ast.ImportFrom):
+                    if node.level > 0:
+                        for alias in node.names:
+                            self.assertFalse(
+                                alias.name.startswith("_"),
+                                f"{fname} 存在跨模块相对私有导入: L{node.lineno} import {alias.name}",
+                            )
+                        continue
+                    if not node.module:
+                        continue
+                    norm = node.module[4:] if node.module.startswith("src.") else node.module
+                    mod_root = norm.split(".")[0]
+                    if mod_root in all_local_top:
                         for alias in node.names:
                             self.assertFalse(
                                 alias.name.startswith("_"),

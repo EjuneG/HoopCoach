@@ -33,19 +33,37 @@ with open(RELEASE_MANIFEST_PATH, "r", encoding="utf-8") as _mf_f:
 # 运行时壳必须预装的标准库与第三方依赖（单一真值来源：packaging/release_manifest.json）
 hiddenimports = list(_RELEASE_MANIFEST["frozen_hidden_imports"])
 
-# 排除业务模块（使其平铺在外部 src/ 以支持 ~0.6 MB 轻量热更新）+ 排除一切私有自动化模块
-_public_business_mods = [
-    os.path.splitext(os.path.basename(p))[0]
-    for p in _RELEASE_MANIFEST["public_src_files"]
-    if p != "src/bootstrap.py"
-]
-_private_src_mods = [
-    os.path.splitext(os.path.basename(p))[0]
-    for p in _RELEASE_MANIFEST["private_forbidden_paths"]
-    if p.startswith("src/") and p.endswith(".py")
-]
+# 排除业务模块（使其外置在 src/（含子包）以支持 ~0.6 MB 轻量热更新）+ 排除一切私有自动化模块
+# 严禁将子包文件拍平为 basename（如 constants / __init__），以免误排除标准库或三方库子模块
+def _extract_src_excludes(paths, skip_bootstrap=True):
+    out = []
+    seen = set()
+    for raw in paths:
+        p = str(raw).replace("\\", "/").rstrip("/")
+        if not p.startswith("src/"):
+            continue
+        if skip_bootstrap and p == "src/bootstrap.py":
+            continue
+        sub = p[4:]
+        if sub.endswith(".py"):
+            sub = sub[:-3]
+        if sub.endswith("/__init__"):
+            sub = sub[:-9]
+        if not sub or sub == "__init__":
+            continue
+        dotted = sub.replace("/", ".")
+        top = dotted.split(".")[0]
+        for mod in (top, dotted):
+            if mod and mod not in seen:
+                seen.add(mod)
+                out.append(mod)
+    return out
+
+
+_public_business_mods = _extract_src_excludes(_RELEASE_MANIFEST["public_src_files"], skip_bootstrap=True)
+_private_src_mods = _extract_src_excludes(_RELEASE_MANIFEST["private_forbidden_paths"], skip_bootstrap=False)
 _extra_excludes = list(_RELEASE_MANIFEST.get("spec_extra_excludes") or ["gi", "cairo", "pytest", "unittest"])
-excludes = _public_business_mods + _private_src_mods + _extra_excludes
+excludes = list(dict.fromkeys(_public_business_mods + _private_src_mods + _extra_excludes))
 
 a = Analysis(
     [os.path.join(SRC_DIR, "bootstrap.py")],
