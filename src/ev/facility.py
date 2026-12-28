@@ -668,6 +668,8 @@ def eval_single_card_trammel_gain_ev(
     whistle_70_ev: float = 10.0,
     whistle_100_ev: float = 12.0,
     strategy: Optional[dict] = None,
+    *,
+    has_blizzard_material: Optional[bool] = None,
 ) -> tuple[float, str]:
     """
     统一训练/商店/扭蛋单张器材熟练度增量估值（与训练期权 calc_equip_trammel_option_ev 严格同口径）：
@@ -724,6 +726,17 @@ def eval_single_card_trammel_gain_ev(
                     # （冲营舍 Lv6 全桶 +23% PPA / 餐车 Lv9-10），按物理总盘对称补齐 1.30×（仅 ch6 商店流生效）；
                     # 护栏：10,000 局仿真证实 2★/3★ 灯已达甜点区（再抬权会推迟营舍 Lv6 反降总分，详证见 docs/ev_strategy_decisions.md DEC-001）
                     ev *= 1.30
+                # 2026-12-28 Phase 4 Knife 3（Blood Phase 1 20k 局实锤）：
+                # 0★/1★ 低星灯同框率仅 24%/26%（漏 100 熟率 51%~58%），仅在「显式低星灯 + 本格有建材」时
+                # 将单站灯估值上调至 ~28~34 EV（净赚 +44~+56 分）；0 材空格硬锁不加权防 -220 崩盘，2★/3★ 零漂移。
+                raw_lamp_lv = state.get("lamp_awake_level")
+                if (
+                    has_blizzard_material is True
+                    and lamp.get("has_lamp")
+                    and raw_lamp_lv is not None
+                    and int(raw_lamp_lv) <= 1
+                ):
+                    ev *= 1.72 if int(raw_lamp_lv) == 0 else 1.62
             return round(ev, 1), "+".join(tags_l)
         if int(cfg_id) == 11004 and not is_blizzard_chapter(state):
             rem_ratio = max(0.0, min(1.0, rem_turns / 20.0))

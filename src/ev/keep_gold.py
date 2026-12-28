@@ -110,29 +110,33 @@ def calc_ch6_snow_lantern_keep_gold_ev(
          名雪折价与岚山双店 12 补货槽容量扩容，同时以 0.24*(1+base_w7_ppa/100) < 0.30*(1+sppa_b2/100)
          严格保证 r0/r1 低于 W6 当期货架高优属性书，先买空 W6 商店再留金进 W7 绝不倒挂。
     """
-    # 1B. W6 雪灯祭生效中 -> 进 W7 (R43 立刻失 -30% PPA)
-    if week_no == 6 and witch_active:
+    # 商店流名雪减价反向缩放系数：减价越多，买空同样货架所需实付总金越少
+    # （无名雪 1.00 / 0★ 0.837 / 1★ 0.786 / 2★ 0.737；对齐 Blood Phase 2 全 6 周精确 DP 满仓边界）
+    st_pay_scale = 1.0 / (1.0 + 0.65 * max(0.0, float(store_disc_mult or 1.0) - 1.0))
+
+    # 1B. W6 -> 进 W7 (R43 立刻失 -30% 雪灯祭 PPA；商店流无论是否开雪灯祭均保留 W7 阵容动态乘区与岚山扩仓)
+    if week_no == 6 and (witch_active or arch_key == "store"):
         if g <= 0.0:
             return 0.0
         passive_w7 = 210.0 + sat_allow
-        base_w7_ppa = max(0, int(sppa_b2) - 30)
+        base_w7_ppa = max(0, int(sppa_b2) - 30) if witch_active else min(55, max(0, int(sppa_b2)))
         ppa_adj = min(0.04, max(0.0, round(base_w7_ppa * 0.0012, 2)))
         c0 = 80.0
         if arch_key == "store":
             has_nayuki_w6 = float(store_disc_mult or 1.0) > 1.05
-            c1_gross = 1180.0 if has_arashiyama else 760.0
-            c2_gross = 1600.0 if has_arashiyama else 1120.0
-            c1 = max(c0, c1_gross - passive_w7)
-            c2 = max(c1, c2_gross - passive_w7)
+            c1_gross = round((1420.0 if has_arashiyama else 860.0) * st_pay_scale)
+            c2_gross = round((2020.0 if has_arashiyama else 1200.0) * st_pay_scale)
+            c1 = max(c0, float(c1_gross) - passive_w7)
+            c2 = max(c1, float(c2_gross) - passive_w7)
             eff_mult_w7 = max(1.0, float(store_lineup_mult or 1.0)) * max(1.0, float(store_disc_mult or 1.0))
             ext_mult_w7 = 1.0 + max(0, int(store_extra_effect_pct or 0)) / 100.0
             r1_cap_w6 = 1.06 if has_nayuki_w6 else 0.88
             r0_cap_w6 = 1.10 if has_nayuki_w6 else 0.92
-            dyn_r1 = round(0.28 * (1.0 + base_w7_ppa / 100.0) * ext_mult_w7 * eff_mult_w7, 2)
-            r1 = min(r1_cap_w6, max(round(0.40 + ppa_adj, 2), dyn_r1))
+            dyn_r1 = round(0.32 * (1.0 + base_w7_ppa / 100.0) * ext_mult_w7 * eff_mult_w7, 2)
+            r1 = min(r1_cap_w6, max(round(0.44 + ppa_adj, 2), dyn_r1))
             r0 = min(r0_cap_w6, max(r1, round(r1 + 0.04, 2)))
-            r2 = min(r1, max(round(0.34 + ppa_adj, 2), round(r1 * 0.86, 2)))
-            r3 = min(r2, max(round(0.20 + ppa_adj, 2), round(r1 * 0.48, 2)))
+            r2 = min(r1, max(round(0.36 + ppa_adj, 2), round(r1 * 0.84, 2)))
+            r3 = min(r2, 0.08)
         elif arch_key == "gacha":
             c1 = max(c0, 460.0 - passive_w7)
             c2 = max(c1, 780.0 - passive_w7)
@@ -164,20 +168,10 @@ def calc_ch6_snow_lantern_keep_gold_ev(
     has_note_floor = (not note_egg_done) and (need_120 > 0.0)
     pr_eff = 0.0 if (note_egg_done or sat_printer_eff or need_120 <= 0.0) else pot_reserve
 
-    # 1D. W5 无雪灯祭（fest_reachable=False，非扭蛋流）：
+    # 1D. W5 无雪灯祭（fest_reachable=False，非扭蛋/非商店流）：
     # 大师 ch6 在 R36 暴风雪无 +70 比赛金，且后续仍有 W6 商店 + W6 周末街机/扭蛋 + W7 双店 (store 14+23)；
-    # 严禁回落到老剧本 W5 的 0.38/0.26/0.14（与 W6 的 0.40/0.35/0.22 跨周倒挂并把钱包掏空连药都不买），
-    # 改为：首段 0~120 金护住 W6 流动底仓（周中买药+周末街机/扭蛋），中后段与 W6 无祭曲线平滑衔接（零倒挂）。
-    if week_no == 5 and (not fest_reachable) and arch_key != "gacha":
-        if arch_key == "store":
-            c0_base = max(0.0, 120.0 - sat_deduct_st)
-            c0 = max(need_120, c0_base) if has_note_floor else c0_base
-            c1_base = 620.0 if has_arashiyama else 480.0
-            c2_base = 1040.0 if has_arashiyama else 840.0
-            c1 = max(c0 + 140.0, c1_base - sat_deduct_st)
-            c2 = max(c1 + 260.0, c2_base - sat_deduct_st)
-            r0 = 1.08 if has_note_floor else 0.58
-            return eval_keep_gold_pw4(g, c0, c1, c2, r0, 0.52, 0.44, 0.28, pot_reserve=pr_eff)
+    # 商店流将动态乘区与雪灯祭 +30% 解耦（走下方统一动态路径仅扣去 +30% 祭溢价，绝不清零名雪/羽田/白神/岚山乘区）。
+    if week_no == 5 and (not fest_reachable) and arch_key not in ("gacha", "store"):
         if arch_key == "minigame":
             c0_base = max(0.0, 120.0 - sat_deduct_mg)
             c0 = max(need_120, c0_base) if has_note_floor else c0_base
@@ -196,10 +190,10 @@ def calc_ch6_snow_lantern_keep_gold_ev(
         r3 = min(r2, round(0.22 * arch_gold_mult, 2))
         return eval_keep_gold_pw4(g, c0, c1, c2, r0, r1, r2, r3, pot_reserve=pr_eff)
 
-    if (not fest_reachable) and arch_key != "gacha":
+    if (not fest_reachable) and arch_key not in ("gacha", "store"):
         return None
 
-    exp_w6_ppa = int(sppa_b2) + (0 if witch_active else 30)
+    exp_w6_ppa = int(sppa_b2) + (30 if (fest_reachable and not witch_active) else 0)
     w6_purple_eff = (100.0 + exp_w6_ppa) / 250.0
     # 2026-12-26 校准：W5 训练流雪灯祭可达首段核心弹药仓锚定次日 W6 紫书+/专属+ 效率 (100+exp_w6_ppa)/250，
     # 上限放宽至 0.72 避免高餐车+eff66 (sppa>=30%) 时 W5/W4 留金线被硬封顶截断而与当周商店效率倒挂：
@@ -212,35 +206,59 @@ def calc_ch6_snow_lantern_keep_gold_ev(
     has_nayuki_st = float(store_disc_mult or 1.0) > 1.05
     eff_mult_st = max(1.0, float(store_lineup_mult or 1.0)) * max(1.0, float(store_disc_mult or 1.0))
     ext_mult_st = 1.0 + max(0, int(store_extra_effect_pct or 0)) / 100.0
-    # 商店流在雪灯祭可达时必升餐车（W5/W6 餐车至少 45% + 雪灯祭 30% = 75% PPA），
-    # 严禁在 W1~W4 用当前尚未升级的餐车 15% PPA 估算远期动态乘区，避免满配阵容乘区失效与跨周断崖倒挂；
-    # 同时静态锚点 r1_stat 与 W1~W4 顺阶折现均锚定同一 W5 基准，代数保证全网格 W1/W2 <= W3 <= W4 <= W5 且 W5 >= W6。
-    exp_w6_ppa_st = max(exp_w6_ppa, 75)
-    r1_stat_w5_st = min(0.78, max(0.68, round(r1_w5_tr + 0.06, 2)))
-    r1_cap_w5_st = 1.10 if has_nayuki_st else 0.90
-    dyn_r1_w5_st = round(0.28 * (1.0 + exp_w6_ppa_st / 100.0) * ext_mult_st * eff_mult_st, 2)
+    # 商店流将动态阵容乘区（名雪/羽田/降旗/白神/岚山）与雪灯祭 +30% PPA 解耦：
+    # - 雪灯祭可达时：预期 W6 PPA 至少 75%（餐车 45% + 雪灯祭 30%）；
+    # - 无雪灯祭时：仅扣去雪灯祭 +30% 溢价（按无祭至少 45% 餐车 PPA 计价），严禁清零阵容动态乘区，
+    #   且代数保证全网格无祭 W5 >= W6、W1<=W3<=W4<=W5，同时同状态下有祭 >= 无祭。
+    exp_w6_ppa_st = max(exp_w6_ppa, 75) if fest_reachable else max(int(sppa_b2), 45)
+    r1_stat_w5_st = (
+        min(0.78, max(0.68, round(r1_w5_tr + 0.06, 2)))
+        if fest_reachable
+        else min(0.64, max(0.52, round((100.0 + exp_w6_ppa_st) / 250.0, 2)))
+    )
+    r1_cap_w5_st = (1.10 if has_nayuki_st else 0.90) if fest_reachable else (1.06 if has_nayuki_st else 0.88)
+    dyn_r1_w5_st = round(0.32 * (1.0 + exp_w6_ppa_st / 100.0) * ext_mult_st * eff_mult_st, 2)
     r1_w5_st = min(r1_cap_w5_st, max(r1_stat_w5_st, dyn_r1_w5_st))
+    r2_w5_st = min(r1_w5_st, max(0.48 if not fest_reachable else 0.56, round(r1_w5_st - 0.10, 2), round(r1_w5_st * 0.86, 2)))
+    r3_w5_st = min(r2_w5_st, max(0.10, round(r1_w5_st * 0.22, 2)))
+    r0_w5_st_no_note = min(round(r1_cap_w5_st + 0.06, 2), max(r1_w5_st, round(r1_w5_st + 0.06, 2)))
+    # 商店流全周共用药费流动底仓挤出（即使 #82 笔记已完成，低体进下周仍在 0~80 金区保护救命药流动性）
+    pr_eff_st = 0.0 if sat_printer_eff else pot_reserve
+    # 预先构造 W4 / W3 / W1~W2 顺阶斜率，代数锁死 W1/W2 <= W3 <= W4 <= W5 >= W6 零跨周倒挂
+    # （W1/W2 保持温和确保 T0 笔记彩蛋 #82 与低价货架零拦货，W3 温泉前夕重点收窄消除急招重工输给百目鬼）
+    r1_cap_w4_st = (1.04 if has_nayuki_st else 0.88) if fest_reachable else (1.02 if has_nayuki_st else 0.86)
+    r1_w4_st = min(r1_cap_w4_st, r1_w5_st, max(round(r1_stat_w5_st - 0.02, 2), round(r1_w5_st * 0.94, 2)))
+    r2_w4_st = min(r1_w4_st, r2_w5_st, max(0.46 if not fest_reachable else 0.54, round(r1_w4_st - 0.10, 2), round(r1_w4_st * 0.86, 2)))
+    r3_w4_st = min(r2_w4_st, r3_w5_st, max(0.09, round(r3_w5_st * 0.92, 2)))
+    r0_w4_st_no_note = min(r0_w5_st_no_note, max(r1_w4_st, round(r1_w4_st + 0.06, 2)))
+
+    r1_cap_w3_st = (0.98 if has_nayuki_st else 0.85) if fest_reachable else (0.96 if has_nayuki_st else 0.83)
+    r1_w3_st = min(r1_cap_w3_st, r1_w4_st, max(round(r1_stat_w5_st - 0.04, 2), round(r1_w5_st * 0.90, 2)))
+    r2_w3_st = min(r1_w3_st, r2_w4_st, max(0.45 if not fest_reachable else 0.52, round(r1_w3_st - 0.10, 2), round(r1_w3_st * 0.86, 2)))
+    r3_w3_st = min(r2_w3_st, r3_w4_st, max(0.08, round(r3_w5_st * 0.86, 2)))
+    r0_w3_st_no_note = min(r0_w4_st_no_note, max(r1_w3_st, round(r1_w3_st + 0.06, 2)))
+
+    r1_cap_w12_st = (0.80 if has_nayuki_st else 0.76) if fest_reachable else (0.78 if has_nayuki_st else 0.74)
+    r1_w12_st = min(r1_cap_w12_st, r1_w3_st, max(round(r1_stat_w5_st - 0.06, 2), round(r1_w5_st * 0.74, 2)))
+    r2_w12_st = min(r1_w12_st, r2_w3_st, max(0.44 if not fest_reachable else 0.50, round(r1_w12_st - 0.10, 2), round(r1_w12_st * 0.85, 2)))
+    r3_w12_st = min(r2_w12_st, r3_w3_st, max(0.08, round(r3_w5_st * 0.80, 2)))
+    r0_w12_st_no_note = min(r0_w3_st_no_note, max(r1_w12_st, round(r1_w12_st + 0.06, 2)))
 
     # 1A. W5 雪灯祭可达 -> 留金进 W6 黄金窗
     if week_no == 5:
         if arch_key == "store":
-            # 与 W6->W7 动态乘区/岚山扩仓严格对齐：首段保底 80 金进 W6 R36 无赛暴风雪周买药缓冲，
-            # c1/c2/r0/r1/r2/r3 全空间严格 >= W6，彻底消除 W5 < W6 倒挂导致买空货架后在高金段弃重打工去打街机，
-            # 同时最高斜率严格低于满配/无名雪当周正常属性书，绝不误拦正常货架。
+            # 与 W6->W7 动态乘区/名雪反向满仓缩放/岚山扩仓严格对齐：首段保底 80 金护住下周买药缓冲，
+            # c1/c2/r0/r1/r2/r3 全空间严格 >= W6，彻底消除 W5 < W6 倒挂，超满仓尾段温和收敛。
             c0 = max(need_120, 80.0) if has_note_floor else 80.0
-            c1_base = 1080.0 if has_arashiyama else 620.0
-            c2_base = 1520.0 if has_arashiyama else 980.0
+            c1_base = float(round((1380.0 if has_arashiyama else 820.0) * st_pay_scale))
+            c2_base = float(round((1980.0 if has_arashiyama else 1160.0) * st_pay_scale))
             c1 = max(c0 + 120.0, c1_base - sat_deduct_st)
             c2 = max(c1 + (260.0 if has_arashiyama else 220.0), c2_base - sat_deduct_st)
             r1 = r1_w5_st
-            r2 = min(r1, max(0.56, round(r1 - 0.10, 2), round(r1 * 0.86, 2)))
-            r3 = min(r2, max(0.30, round(r1 * 0.48, 2)))
-            r0 = (
-                max(1.10, round(r1 + 0.40, 2))
-                if has_note_floor
-                else min(round(r1_cap_w5_st + 0.04, 2), max(r1, round(r1 + 0.04, 2)))
-            )
-            return eval_keep_gold_pw4(g, c0, c1, c2, r0, r1, r2, r3, pot_reserve=pr_eff)
+            r2 = r2_w5_st
+            r3 = r3_w5_st
+            r0 = max(1.14, round(r1 + 0.40, 2)) if has_note_floor else r0_w5_st_no_note
+            return eval_keep_gold_pw4(g, c0, c1, c2, r0, r1, r2, r3, pot_reserve=pr_eff_st)
         if arch_key == "gacha":
             # 雪原大师 ch6 W5 扭蛋流：W6 营舍 Lv9~10 (gPPA 55%->70%) + 野上 R40+R41+R42 三天连抽真实消化 600~900+ 金
             # （无论是否进雪灯祭，仅对雪灯祭可达加 +0.04 溢价；高额每周补助只温和折抵仓位不砸穿斜率）
@@ -289,18 +307,16 @@ def calc_ch6_snow_lantern_keep_gold_ev(
         r3_tr_w = 0.26 if is_w3 else 0.25
         c0_pad = need_120 if has_note_floor else 0.0
         if arch_key == "store":
-            c0 = c0_pad
-            c1_base = (720.0 if is_w3 else 600.0) if has_arashiyama else (440.0 if is_w3 else 400.0)
-            c2_base = (1120.0 if is_w3 else 960.0) if has_arashiyama else (760.0 if is_w3 else 680.0)
+            c0 = max(c0_pad, 80.0) if has_note_floor else 80.0
+            c1_base = float(round(((960.0 if is_w3 else 800.0) if has_arashiyama else (560.0 if is_w3 else 480.0)) * st_pay_scale))
+            c2_base = float(round(((1440.0 if is_w3 else 1240.0) if has_arashiyama else (860.0 if is_w3 else 760.0)) * st_pay_scale))
             c1 = max(c0 + 120.0, c1_base - sat_deduct_st)
             c2 = max(c1 + 220.0, c2_base + c0_pad - sat_deduct_st)
-            r1_stat = round(r1_stat_w5_st - (0.04 if is_w3 else 0.06), 2)
-            r1_cap_w13 = (0.86 if is_w3 else 0.78) if has_nayuki_st else (0.82 if is_w3 else 0.76)
-            r1 = min(r1_cap_w13, r1_w5_st, max(r1_stat, round(r1_w5_st * (0.80 if is_w3 else 0.72), 2)))
-            r2 = min(r1, max(0.54 if is_w3 else 0.52, round(r1 - 0.10, 2), round(r1 * 0.85, 2)))
-            r3 = min(r2, max(0.28, round(r1 * 0.44, 2)))
-            r0 = max(1.20, round(r1 + 0.54, 2)) if has_note_floor else r1
-            return eval_keep_gold_pw4(g, c0, c1, c2, r0, r1, r2, r3, pot_reserve=pr_eff)
+            r1 = r1_w3_st if is_w3 else r1_w12_st
+            r2 = r2_w3_st if is_w3 else r2_w12_st
+            r3 = r3_w3_st if is_w3 else r3_w12_st
+            r0 = max(1.20, round(r1 + 0.54, 2)) if has_note_floor else (r0_w3_st_no_note if is_w3 else r0_w12_st_no_note)
+            return eval_keep_gold_pw4(g, c0, c1, c2, r0, r1, r2, r3, pot_reserve=pr_eff_st)
         if arch_key == "gacha":
             # 仅 W3 无野上扭蛋流接入，消除 W2(359) -> W3(188) -> W4(387) 的 V 型凹陷（W1~W2 保留 is_bliz_gacha 专属曲线）
             if not is_w3:
@@ -335,18 +351,16 @@ def calc_ch6_snow_lantern_keep_gold_ev(
         return eval_keep_gold_pw4(g, c0, c1, c2, r0, r1, r2, r3, pot_reserve=pr_eff)
 
     if arch_key == "store":
-        c0 = need_120 if has_note_floor else 0.0
-        c1_base = 860.0 if has_arashiyama else 520.0
-        c2_base = 1280.0 if has_arashiyama else 860.0
+        c0 = max(need_120, 80.0) if has_note_floor else 80.0
+        c1_base = float(round((1160.0 if has_arashiyama else 680.0) * st_pay_scale))
+        c2_base = float(round((1660.0 if has_arashiyama else 980.0) * st_pay_scale))
         c1 = max(c0 + 120.0, c1_base - sat_deduct_st)
         c2 = max(c1 + (240.0 if has_arashiyama else 220.0), c2_base - sat_deduct_st)
-        r1_stat = round(r1_stat_w5_st - 0.02, 2)
-        r1_cap_w4 = 0.96 if has_nayuki_st else 0.86
-        r1 = min(r1_cap_w4, r1_w5_st, max(r1_stat, round(r1_w5_st * 0.88, 2)))
-        r2 = min(r1, max(0.55, round(r1 - 0.10, 2), round(r1 * 0.86, 2)))
-        r3 = min(r2, max(0.28, round(r1 * 0.46, 2)))
-        r0 = max(1.20, round(r1 + 0.54, 2)) if has_note_floor else r1
-        return eval_keep_gold_pw4(g, c0, c1, c2, r0, r1, r2, r3, pot_reserve=pr_eff)
+        r1 = r1_w4_st
+        r2 = r2_w4_st
+        r3 = r3_w4_st
+        r0 = max(1.20, round(r1 + 0.54, 2)) if has_note_floor else r0_w4_st_no_note
+        return eval_keep_gold_pw4(g, c0, c1, c2, r0, r1, r2, r3, pot_reserve=pr_eff_st)
     if arch_key == "gacha":
         # 雪原大师 ch6 W4 扭蛋流：严格保障各段斜率 >= W5，消除 W4->W5 跨周倒挂
         sat_deduct_g4 = min(140.0, sat_allow * 0.5) if high_sat_printer else 0.0
@@ -539,7 +553,7 @@ def calc_keep_gold_ev(
         if week_no >= 6:
             if g <= 0.0:
                 return 0.0
-            if is_bliz_ch6 and week_no == 6 and ch6_witch_active:
+            if is_bliz_ch6 and week_no == 6 and (ch6_witch_active or arch_key == "store"):
                 if arch_key == "store":
                     if _precomp is not None:
                         w6_st_mult = float(_precomp.get("ch6_store_mult", 1.0))
@@ -564,8 +578,8 @@ def calc_keep_gold_ev(
                     note_egg_done=True,
                     pot_reserve=0.0,
                     high_sat_printer=False,
-                    fest_reachable=True,
-                    witch_active=True,
+                    fest_reachable=ch6_witch_active,
+                    witch_active=ch6_witch_active,
                     sppa_b2=ch6_sppa_b2,
                     store_lineup_mult=w6_st_mult,
                     store_disc_mult=w6_st_disc,
@@ -598,7 +612,7 @@ def calc_keep_gold_ev(
             sat_for_120 = get_passive_sat_allowance(state, strategy=strategy, include_friday_nogami=False)
         high_sat_printer = (sat_allow >= 80.0 and week_no >= 4)
         pot_reserve = 0.0
-        if (end_ps is not None) and (not note_egg_done) and (not high_sat_printer):
+        if (end_ps is not None) and ((not note_egg_done) or (is_bliz_ch6 and arch_key == "store")) and (not high_sat_printer):
             safe_floor_kg = (
                 int(safe_ps_floor)
                 if safe_ps_floor is not None
@@ -613,7 +627,7 @@ def calc_keep_gold_ev(
         need_120 = 0.0 if note_egg_done else max(0.0, 120.0 - passive_next)
 
         if arch_key == "store":
-            if is_bliz_ch6 and ((week_no == 5) or (ch6_fest_reachable and week_no in (1, 2, 3, 4))):
+            if is_bliz_ch6 and week_no in (1, 2, 3, 4, 5):
                 if _precomp is not None:
                     st_mult_ch6 = float(_precomp.get("ch6_store_mult", 1.0))
                     st_disc_ch6 = float(_precomp.get("ch6_store_disc", 1.0))

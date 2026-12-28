@@ -283,8 +283,12 @@ def get_blizzard_schedule_context(
             hud_lookahead = "🏁 普通模式终战前周末 · 无需留体，余钱可购属性"
         else:
             next_week_trains = 2
-            target_pot_ps = 90
-            safe_ps_floor = 74
+            raw_lamp_lv_w6 = state.get("lamp_awake_level")
+            is_low_star_lamp_w6 = bool(
+                lamp.get("has_lamp") and raw_lamp_lv_w6 is not None and int(raw_lamp_lv_w6) <= 1
+            )
+            target_pot_ps = 98 if is_low_star_lamp_w6 else 90
+            safe_ps_floor = 82 if is_low_star_lamp_w6 else 74
             if witch_burst:
                 lookahead_notes.append("🏮 雪灯祭爆发期(训练+20%·三系加成+30%)")
             lookahead_notes.append("🏆 大师决赛周剩2训(R44+R46)，周日补至 80~92 体即可")
@@ -650,6 +654,20 @@ def resolve_stamina_potential_curve(
     use_five_seg = False
     b4 = cap
     s5 = 0.0
+    # Phase 4 Knife 3（Blood Phase 1 20k 局实锤）：0★/1★ 薪火之灯仅 -5%/-8% 失败减免（对比 3★ -15%），
+    # 显式携带低星灯时将雪原常规分段拐点 b1/b2/b3 (55/75/95) 右移 +10 (65/85/105)，cap 截断严格保持单调凹。
+    raw_lamp_lv_vps = state.get("lamp_awake_level") if is_bliz_vps else None
+    low_lamp_shift = (
+        10
+        if (
+            is_bliz_vps
+            and raw_lamp_lv_vps is not None
+            and int(raw_lamp_lv_vps) <= 1
+            and get_blizzard_lamp_info(state).get("has_lamp")
+        )
+        else 0
+    )
+
     if is_bliz_vps and bliz_cid_vps == 7 and (not wk_mode) and exp_r == 40 and has_dm:
         # 雪原普通模式 R40 周五（百目鬼阵容）：训后仅剩 R41 省体周六加训
         b1, b2, b3 = min(cap, 38), min(cap, 50), min(cap, 56)
@@ -679,8 +697,8 @@ def resolve_stamina_potential_curve(
             b1, b2, b3 = min(cap, 55), t_r44, t_r44
             s1, s2, s3, s4 = 1.30, 0.85, 0.0, 0.0
     elif use_wk_curve:
-        b1 = min(cap, 55)
-        b2 = min(cap, 75)
+        b1 = min(cap, 55 + low_lamp_shift)
+        b2 = min(cap, 75 + low_lamp_shift)
         raw_target = int(ctx.get("target_pot_ps", 110))
         lamp_next_ev = str(ctx.get("lamp_next_event") or "") if is_bliz_vps else ""
         has_queued_lamp_heal = lamp_next_ev in ("6101002", "6101004", "6101006")
@@ -697,12 +715,12 @@ def resolve_stamina_potential_curve(
         )
         if week_no == 3 and not has_queued_heal_ev:
             use_five_seg = True
-            b3 = min(cap, 95)
+            b3 = min(cap, 95 + low_lamp_shift)
             b4 = min(cap, max(b3, raw_target))
             s1, s2, s3, s4, s5 = 1.90, 1.75, 1.60, 1.40, 0.42
         elif is_bliz_w5_high and not has_queued_heal_ev:
             use_five_seg = True
-            b3 = min(cap, 95)
+            b3 = min(cap, 95 + low_lamp_shift)
             b4 = min(cap, max(b3, raw_target))
             s1, s2, s3, s4, s5 = 1.90, 1.75, 1.55, 1.25, 0.40
         else:
@@ -735,9 +753,9 @@ def resolve_stamina_potential_curve(
                 s4 = min(s4, 0.28)
     else:
         use_five_seg = True
-        b1 = min(cap, 55)
-        b2 = min(cap, 75)
-        b3 = min(cap, 95)
+        b1 = min(cap, 55 + low_lamp_shift)
+        b2 = min(cap, 75 + low_lamp_shift)
+        b3 = min(cap, 95 + low_lamp_shift)
         if exp_r == 40:
             raw_target = 96 + (6 if has_mo_or_cl else 0)
             b4 = min(cap, max(b3, raw_target))

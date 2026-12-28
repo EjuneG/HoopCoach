@@ -472,6 +472,7 @@ class LQSNCoachDesktopApp:
         self._changelog_win: Optional[tk.Toplevel] = None
         self._first_time_dir_prompt_active: bool = False
         self._crowd_optin_win: Optional[tk.Toplevel] = None
+        self._crowd_optin_after_id: Optional[str] = None
         self._crowd_audit_win: Optional[tk.Toplevel] = None
         self._crowd_preview_expanded: bool = False
         self._crowd_preview_box: Optional[tk.Frame] = None
@@ -4367,6 +4368,8 @@ class LQSNCoachDesktopApp:
                 self._on_choose_game_dir()
         finally:
             self._first_time_dir_prompt_active = False
+            # 首次运行未自动定位目录的分支不会同帧弹更新日志，选完/关闭目录提示后延迟 300ms 顺滑续弹图鉴互助确认卡
+            self._schedule_crowd_dict_optin_after_modal(delay_ms=300, ignore_pending_changelog=True)
 
     def _on_choose_game_dir(self) -> None:
         chosen, selected_raw, err_reason = pc.choose_game_dir_with_status(parent=self.root)
@@ -4871,7 +4874,26 @@ class LQSNCoachDesktopApp:
         if cur_ver:
             self.hud_cfg["last_seen_changelog_version"] = cur_ver
             self.hud_cfg = lc.save_hud_config(self.hud_cfg)
-        self._changelog_win = self._on_open_changelog(is_post_update=True)
+        win = self._on_open_changelog(is_post_update=True)
+        self._changelog_win = win
+        if win is not None and hasattr(win, "bind"):
+            _chained = {"done": False}
+
+            def _on_changelog_destroy(ev=None) -> None:
+                # Tk <Destroy> 会对子控件冒泡触发，仅在顶层更新日志窗口自身销毁时续弹一次
+                if ev is not None and getattr(ev, "widget", None) is not win:
+                    return
+                if _chained["done"]:
+                    return
+                _chained["done"] = True
+                if getattr(self, "_changelog_win", None) is win:
+                    self._changelog_win = None
+                self._schedule_crowd_dict_optin_after_modal(delay_ms=300)
+
+            try:
+                win.bind("<Destroy>", _on_changelog_destroy, add="+")
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------
     # 共享新剧本图鉴：首次单次 Opt-in 轻确认卡、词典拉取与透明审计交互
@@ -4960,7 +4982,7 @@ class LQSNCoachDesktopApp:
                 pass
         return False
 
-    def _should_show_crowd_dict_optin(self) -> bool:
+    def _should_show_crowd_dict_optin(self, *, ignore_pending_changelog: bool = False) -> bool:
         """判定是否应展示单次 Opt-in 轻确认卡：已提示过终生永不复弹，绝不与其他启动弹窗同帧撞车。"""
         if getattr(self, "_closing", False) or getattr(self, "_preview_mode", False):
             return False
@@ -4971,17 +4993,56 @@ class LQSNCoachDesktopApp:
             return False
         if self._has_active_startup_modal():
             return False
-        app_meta = getattr(self, "_app_meta", None)
-        if isinstance(app_meta, dict) and app_meta:
-            try:
-                if updater.should_show_post_update_changelog(app_meta, cfg):
-                    return False
-            except Exception:
-                pass
+        if not ignore_pending_changelog:
+            app_meta = getattr(self, "_app_meta", None)
+            if isinstance(app_meta, dict) and app_meta:
+                try:
+                    if updater.should_show_post_update_changelog(app_meta, cfg):
+                        return False
+                except Exception:
+                    pass
         return True
 
-    def _maybe_show_crowd_dict_optin(self) -> None:
-        if not self._should_show_crowd_dict_optin():
+    def _cancel_crowd_optin_schedule(self) -> None:
+        job_id = getattr(self, "_crowd_optin_after_id", None)
+        if job_id is None:
+            return
+        self._crowd_optin_after_id = None
+        root = getattr(self, "root", None)
+        if root is not None:
+            try:
+                root.after_cancel(job_id)
+            except Exception:
+                pass
+
+    def _schedule_crowd_dict_optin_after_modal(
+        self,
+        delay_ms: int = 300,
+        *,
+        ignore_pending_changelog: bool = False,
+    ) -> None:
+        """在前置启动弹窗（更新日志 / 首次选目录）关闭后平滑延迟续弹一次确认卡，避免被推迟到下次启动。"""
+        if getattr(self, "_closing", False) or getattr(self, "_preview_mode", False):
+            return
+        cfg = getattr(self, "hud_cfg", None)
+        if isinstance(cfg, dict) and bool(cfg.get("crowd_dict_prompted", False)):
+            return
+        root = getattr(self, "root", None)
+        if root is None:
+            return
+        self._cancel_crowd_optin_schedule()
+
+        def _fire() -> None:
+            self._crowd_optin_after_id = None
+            self._maybe_show_crowd_dict_optin(ignore_pending_changelog=ignore_pending_changelog)
+
+        try:
+            self._crowd_optin_after_id = root.after(max(0, int(delay_ms)), _fire)
+        except Exception:
+            self._crowd_optin_after_id = None
+
+    def _maybe_show_crowd_dict_optin(self, *, ignore_pending_changelog: bool = False) -> None:
+        if not self._should_show_crowd_dict_optin(ignore_pending_changelog=ignore_pending_changelog):
             return
         self._open_crowd_dict_optin_dialog()
 
@@ -5041,7 +5102,7 @@ class LQSNCoachDesktopApp:
         T = self._t()
         dlg = tk.Toplevel(self.root)
         self._crowd_optin_win = dlg
-        dlg.title("共建共享新剧本图鉴 — HoopCoach")
+        dlg.title("新剧本开荒，一起探路图鉴 — HoopCoach")
         dlg.configure(bg=T["bg"])
         dlg.resizable(False, False)
         apply_win32_window_dark_titlebar(dlg, bool(getattr(self, "_is_dark_theme", False)))
@@ -5054,7 +5115,7 @@ class LQSNCoachDesktopApp:
         top.pack(side="top", fill="x")
         tk.Label(
             top,
-            text="共建共享新剧本图鉴",
+            text="新剧本开荒，一起探路图鉴",
             bg=T["surface"],
             fg=T["ink"],
             font=self._font(12, bold=True),
@@ -5092,7 +5153,7 @@ class LQSNCoachDesktopApp:
 
         btn_enable = _PillButton(
             btn_bar,
-            text="开启共享图鉴",
+            text="开启图鉴互助",
             command=lambda: self._apply_crowd_optin_decision(True),
             font=self._font(9, bold=True),
             outer_bg=T["bg"],
@@ -5127,12 +5188,12 @@ class LQSNCoachDesktopApp:
         wrap_w = self._s(376)
         facts = (
             (
-                "1. 只传未知 ID 与脱敏数值结构",
-                "遇到未收录的新道具或扭蛋时，仅上报编号与脱敏数值变动，绝不上传账号、昵称、阵容、战绩或游戏原图；随时可在设置页查看最近发送记录或关闭。",
+                "1. 一人遇到新道具，全服更快有参考",
+                "跑局遇到不认识的新道具、扭蛋或数值改动时，仅匿名汇总编号与效果变化；绝不上传账号、昵称、阵容、战绩或截图，设置页随时可查发送记录或关闭。",
             ),
             (
-                "2. 不开启也同样免费同步公共图鉴词典",
-                "无论是否开启匿名共享，都会照常免费同步公共新剧本图鉴，选择「暂不参与」不会限制任何功能，本提示今后也不再弹出。",
+                "2. 只问一次无打扰，不开也同享新图鉴",
+                "大家探出的新图鉴经核实后会免费同步给全服。无论开不开，都能照常免费更新公共图鉴；点「暂不参与」不影响军师任何功能，本窗口只问一次、不再打扰。",
             ),
         )
         for idx, (ftitle, fbody) in enumerate(facts):
@@ -8278,6 +8339,7 @@ class LQSNCoachDesktopApp:
         self._closing = True
         self._cancel_conn_tooltip()
         self._cancel_update_poll_job()
+        self._cancel_crowd_optin_schedule()
         scorer = getattr(self, "_http_scorer", None)
         if scorer is not None:
             try:

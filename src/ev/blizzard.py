@@ -198,10 +198,17 @@ def calc_blizzard_temperature_ev(
                 gap_succ = max(1, -20 - eff_cur)
                 slack_if_skip = (eff_cur + max_future_heat) - (-20.0)
                 must_now_succ = slack_if_skip < 0.0
+                is_ch6_fest_emerg = bool(cid == 6 and next_bliz == 36 and must_now_succ)
+                eff_succ_line_ev = succ_line_ev * 1.15 if is_ch6_fest_emerg else succ_line_ev
                 if rem_heat_turns == 1:
                     w_push = 0.85
                 elif must_now_succ:
-                    w_push = 0.80 if rem_heat_turns <= 2 else (0.75 if rem_heat_turns == 3 else (0.70 if rem_heat_turns == 4 else 0.62))
+                    if is_ch6_fest_emerg:
+                        # Phase 4 Knife 3：低强化局 R22~R25 冲 R36 雪灯祭一旦跳过即无退路，
+                        # 抬升保祭紧迫度（对安全局 must_now_succ=False 100% 零影响）
+                        w_push = 0.85 if rem_heat_turns <= 2 else (0.82 if rem_heat_turns == 3 else (0.80 if rem_heat_turns == 4 else 0.78))
+                    else:
+                        w_push = 0.80 if rem_heat_turns <= 2 else (0.75 if rem_heat_turns == 3 else (0.70 if rem_heat_turns == 4 else 0.62))
                 elif slack_if_skip < 5.0:
                     w_push = 0.56 - (slack_if_skip / 5.0) * 0.22
                 else:
@@ -211,7 +218,7 @@ def calc_blizzard_temperature_ev(
                     deg_succ = min(delta_t, gap_succ)
                     if rem_heat_turns == 1:
                         if eff_new >= -20:
-                            sprint_ev += succ_line_ev * 0.85
+                            sprint_ev += eff_succ_line_ev * 0.85
                             reasons.append(f"🔥R{next_bliz}暴风雪保底达-20°C")
                             hud_tags.append("保-20°C成功")
                         else:
@@ -220,12 +227,12 @@ def calc_blizzard_temperature_ev(
                         if eff_new >= -20:
                             if must_now_succ:
                                 sprint_ev += min(
-                                    succ_line_ev * 0.72,
-                                    succ_line_ev * (float(deg_succ) / max(4.0, float(gap_succ))) * 0.82 + 28.0,
+                                    eff_succ_line_ev * 0.72,
+                                    eff_succ_line_ev * (float(deg_succ) / max(4.0, float(gap_succ))) * 0.82 + 28.0,
                                 )
                             else:
                                 per_deg_lock = 8.0 if (cid == 6 and next_bliz == 36) else 4.0
-                                sprint_ev += min(succ_line_ev * 0.45, 22.0 + deg_succ * per_deg_lock)
+                                sprint_ev += min(eff_succ_line_ev * 0.45, 22.0 + deg_succ * per_deg_lock)
                             reasons.append(f"🌡️R{next_bliz}锁-20°C成功线")
                             if not hud_tags:
                                 hud_tags.append("锁-20°C")
@@ -239,7 +246,7 @@ def calc_blizzard_temperature_ev(
                                 if must_now_succ
                                 else 0.0
                             )
-                            sprint_ev += (succ_line_ev * frac_succ * w_push + urgent_bonus) * reach_scale
+                            sprint_ev += (eff_succ_line_ev * frac_succ * w_push + urgent_bonus) * reach_scale
                             if cid == 6 and next_bliz == 36 and (must_now_succ or slack_if_skip < 4.0):
                                 reasons.append(f"🔥冲R36雪灯祭(+{delta_t}°C)")
                                 hud_tags.insert(0, f"冲雪灯+{delta_t}°C")
@@ -250,7 +257,7 @@ def calc_blizzard_temperature_ev(
                     b_mats_r = state.get("building_materials") or {}
                     if rem_heat_turns >= 2:
                         urg_u = min(24.0, abs(slack_if_skip) * 2.5) if must_now_succ else 0.0
-                        one_up_ev = succ_line_ev * min(1.0, 4.0 / float(gap_succ)) * w_push + urg_u
+                        one_up_ev = eff_succ_line_ev * min(1.0, 4.0 / float(gap_succ)) * w_push + urg_u
                     else:
                         # 最后 1 训全图 delta_t==0 时，为暴风雪后快速破极寒保留低费蓄水价值
                         one_up_ev = 85.0 if cid == 6 else 45.0
@@ -704,11 +711,18 @@ def calc_blizzard_building_material_ev(
     # W1~W3（R21 温泉合宿 +20% 建材加成前）普通单刀实测常态 15~16 材；W4+ 温泉加持后均值为 18 材
     mat_avg_gain = 16.0 if exp_r <= 21 else 18.0
 
-    def _compress_guaranteed_onetime(onetime_val: float) -> float:
+    # 小灯同框推荐喂养建筑（商店流=22餐车 / 扭蛋流=21营舍 / 训练·小游戏流=23球场）
+    xd_preferred_mk = 22 if arch_key == "store" else (21 if arch_key == "gacha" else 23)
+
+    def _compress_guaranteed_onetime(onetime_val: float, *, mk_i: int = 0, target_lv: int = 0) -> float:
         """早中期（剩余平日充裕、跳过仍几乎必然升到该级）对不会过期的一次性断崖大礼包
-        （如 3★薪火之灯 Lv.6 双推荐+50 / Lv.9 全属性+150）施加低机会成本替代上界凹折减；
-        临近末班车（rem_wd_after <= 3）或末班车挽损（1B / dp_end_res）始终保留全额 onetime。"""
+        （如 3★薪火之灯 Lv.6 双推荐+50）施加低机会成本替代上界凹折减；
+        临近末班车（rem_wd_after <= 3）、末班车挽损（1B / dp_end_res），以及
+        非小灯推荐喂养建筑的 3★ Lv.9 巨额终局馈赠（如商店流 3★ 营舍 Lv.9 全属性+180，跳过并非自然必然达成）
+        始终保留全额 onetime。"""
         if onetime_val <= 75.0 or rem_wd_after <= 3:
+            return onetime_val
+        if lamp_3star and target_lv == 9 and mk_i in (21, 22, 23) and mk_i != xd_preferred_mk:
             return onetime_val
         slope = max(0.25, 1.0 - 0.15 * float(rem_wd_after - 3))
         return 75.0 + (onetime_val - 75.0) * slope
@@ -1040,8 +1054,12 @@ def calc_blizzard_building_material_ev(
 
             bd = _eval_single_level_up_breakdown(mk_i, sim_lv)
             mat_share = min(1.0, float(used_m) / float(max(1, c_need_i)))
+            # 终局死胡同级离散回合底线（如 3★ 营舍 Lv.9 后接 0 收益 Lv.10）：
+            # 训练按整回合离散消费，跳过最后几材未来仍须整回合（~mat_avg_gain）买单且溢出报废，故有效份额不低于 1 刀占比（封顶 0.32）
+            if lamp_3star and mk_i == 21 and sim_lv == 9 and arch_key != "gacha":
+                mat_share = max(mat_share, min(0.32, float(min(int(gain_m), int(round(mat_avg_gain)))) / float(max(1, c_need_i))))
             static_full = bd["onetime"] + bd["long_passive"]
-            static_guar = _compress_guaranteed_onetime(bd["onetime"]) + bd["long_passive"]
+            static_guar = _compress_guaranteed_onetime(bd["onetime"], mk_i=mk_i, target_lv=sim_lv) + bd["long_passive"]
 
             # 1A) 纯材料边际基底（全生命周期从 0 -> c_need 严格守恒累加至 100%）
             ev_up = mat_share * static_guar
@@ -1093,7 +1111,10 @@ def calc_blizzard_building_material_ev(
                     # 终局凑齐概率 × 0.90 温和折现，并在终局末班车阶段 (rem_wd_after <= 6) 与真实终局达标 ΔP（全额 onetime）取大防低估
                     p_finish_after = blizzard_material_reach_prob(rem_wd_after, nxt_gap_after, avg_gain=mat_avg_gain)
                     nxt_static_full = nxt_bd["onetime"] + nxt_bd["long_passive"]
-                    nxt_static_guar = _compress_guaranteed_onetime(nxt_bd["onetime"]) + nxt_bd["long_passive"]
+                    nxt_static_guar = (
+                        _compress_guaranteed_onetime(nxt_bd["onetime"], mk_i=mk_i, target_lv=sim_lv + 1)
+                        + nxt_bd["long_passive"]
+                    )
                     partial_ev = (frac * (0.90 * p_finish_after)) * nxt_static_guar
                     if rem_wd_after <= 6 and nxt_gap_before > nxt_gap_after:
                         dp_end_res = max(
@@ -1147,6 +1168,33 @@ def calc_blizzard_building_material_ev(
                     lv3_lookahead_pool = lv3_core
                     disc = 0.24
                 total_bldg_ev += lv3_lookahead_pool * (float(used_pre_lv2) / float(rem_to_lv3)) * disc
+
+        # 3B) 3★ 薪火之灯非小灯喂养「营舍 Lv.7->8->9」门控期权传导（严格限定 lamp_3star、mk_i==21、cur_lv==7、exp_r>=22）：
+        #     仅针对消耗在 Lv.7->8 的材料 used_pre_lv8（与溢出进入 Lv.8->9 的 rem_gain 严格互斥零双计），
+        #     自动读取实时降耗表（enh>=140 时 Lv8=46/Lv9=56 总仅 102 材），避免 Lv.8 单级近视错失 Lv.9 全六维+30（+180属）巨奖。
+        if lamp_3star and mk_i == 21 and cur_lv == 7 and exp_r >= 22:
+            c_lv8 = blizzard_next_building_cost(cid, 7, mat_key=21, state=state)
+            c_lv9 = blizzard_next_building_cost(cid, 8, mat_key=21, state=state)
+            if c_lv8 and c_lv9 and c_lv8 > 0 and c_lv9 > 0:
+                c_lv8_i, c_lv9_i = int(c_lv8), int(c_lv9)
+                gap_lv8 = max(0, c_lv8_i - cur_stock)
+                used_pre_lv8 = min(int(gain_m), gap_lv8)
+                tot_to_lv9 = gap_lv8 + c_lv9_i
+                if used_pre_lv8 > 0 and tot_to_lv9 > 0:
+                    bd_lv9 = _eval_single_level_up_breakdown(21, 9)
+                    lv9_pool = bd_lv9["onetime"] + bd_lv9["long_passive"]
+                    if lv9_pool > 0.0:
+                        rem_after_lv9 = max(0, tot_to_lv9 - int(gain_m))
+                        p_chase = 0.74
+                        p_reach_9 = blizzard_material_reach_prob(
+                            rem_wd_after, rem_after_lv9, avg_gain=mat_avg_gain, base_p=p_chase
+                        )
+                        p_skip_9 = blizzard_material_reach_prob(
+                            rem_wd_after, tot_to_lv9, avg_gain=mat_avg_gain, base_p=p_chase
+                        )
+                        share_9 = (float(used_pre_lv8) / float(c_lv8_i + c_lv9_i)) * (0.75 * p_reach_9) * lv9_pool
+                        dp_9 = max(0.0, p_reach_9 - p_skip_9) * (0.95 * lv9_pool) if rem_wd_after <= 6 else 0.0
+                        total_bldg_ev += max(share_9, dp_9)
 
     # 小灯同框 + 器材同框（npc_currency_tbl 已全额计入上面材料估值；区分「小灯+薪火之灯同框 +13~18 材」与「小灯单站 +3 材」，扭蛋流强化营舍与同框建材节奏）
     has_xd = bool(cmd.get("has_xiaodeng"))

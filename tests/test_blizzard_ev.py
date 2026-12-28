@@ -4403,6 +4403,8 @@ class TestArashiyamaRestockOrderAndQuotaOptimization(unittest.TestCase):
             round_type=1,
             gold=1042,
             ps=105,
+            witch_burst=True,
+            active_states={9903300},
             main_char_id=1011,
             teammate_char_ids=[1045, 1038, 1019, 1041],
             store_ppa={0: 58, 1: 58, 2: 78, 3: 73, 4: 73, 5: 73},
@@ -4429,8 +4431,8 @@ class TestArashiyamaRestockOrderAndQuotaOptimization(unittest.TestCase):
         self.assertGreater(eb_open["arashi_slot_opp"], 25.0)
         self.assertLess(eb_open["est_ev"], 70.0)
 
-        # 2) 6/6 槽填满后：arashi_slot_opp 严格归 0.0，零占槽窗口正常放行
-        st_full = dict(st_s36, item_restock_tbl={31206: 2, 31012: 2, 31008: 2})
+        # 2) 6/6 槽填满且现金充裕覆盖 W7 双店后：arashi_slot_opp 严格归 0.0，零占槽窗口正常放行
+        st_full = dict(st_s36, gold=1500, item_restock_tbl={31206: 2, 31012: 2, 31008: 2})
         eb_full = ev.eval_equip_boost_shop_advice(
             "equip_boost_ps", meta_31104, 90, st_full, scored_s36, 36, 0, strategy=strat_st, item_id=31104
         )
@@ -7782,6 +7784,307 @@ class TestArashiyamaMidweekPotionVsEarlyClear(unittest.TestCase):
         )
         wk_r1_w6 = ev.evaluate_weekend_and_shop(st_r1_w6, strat)
         self.assertEqual(wk_r1_w6["best_act"][0], 8, f"W6 R41 高金 1141g 不得误推街机: {wk_r1_w6.get('headline')}")
+
+
+class TestPhase4BloodEvBackportRegression(unittest.TestCase):
+    """Phase 4（Blood 离线实验室实锤反哺）Knife 1～3 专项回归测试。"""
+
+    def test_k1_r46_final_shop_cap_ev_nonzero_for_capped_rec_stat(self):
+        """Knife 1: R46 末训 (rem_trains=0) 双推维已触顶时，雪原 ch6 仍计入 R48 终店+决赛属性入流；ch5 零漂移。"""
+        store_strat = ev.load_strategy("store_flow")
+        st_r46 = _make_blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=46,
+            round=33,
+            ps=130,
+            gold=380,
+            main_char_id=1004,
+            teammate_char_ids=[1019, 1045, 1020, 1013],
+            props={101: 1800, 102: 1800, 103: 2411, 104: 1800, 105: 2390, 106: 1800},
+            prop_max={101: 2400, 102: 2400, 103: 2411, 104: 2400, 105: 2411, 106: 2400},
+            building_levels_by_mat={21: 7, 22: 9, 23: 8},
+            store_ppa={2: 45, 3: 45},
+        )
+        cap_ev = ev.calc_blizzard_cap_ev_single(103, 80, st_r46, store_strat, rem_trains=0)
+        self.assertGreater(cap_ev, 25.0, f"R46 顶死维 +80 上限应吸收终店入流而非归零: {cap_ev}")
+
+        # 普通 ch5 场景（非雪原）不受影响
+        st_ch5 = dict(st_r46, chapter_cfg_id=5, season_id=1)
+        cap_ev_ch5 = ev.calc_blizzard_cap_ev_single(103, 80, st_ch5, store_strat, rem_trains=0)
+        self.assertEqual(cap_ev_ch5, 0.0)
+
+    def test_k1_material_reach_prob_smooth_no_integer_cliff(self):
+        """Knife 1: blizzard_material_reach_prob 在 3×avg_gain=54 整数边界连续光滑无断崖。"""
+        prev = 1.0
+        for gap in range(1, 95):
+            p = ev.blizzard_material_reach_prob(5, gap, avg_gain=18.0)
+            self.assertLessEqual(p, prev + 1e-9, f"gap={gap} 必须单调非增: {prev} -> {p}")
+            self.assertLess(prev - p, 0.08, f"gap={gap-1}->{gap} 不得出现断崖跳变: {prev:.4f}->{p:.4f}")
+            prev = p
+
+    def test_k1_no_fest_store_dynamic_multiplier_preserved(self):
+        """Knife 1: 无雪灯祭下商店流仍保留名雪/岚山/羽田动态乘区，仅扣去雪灯祭 +30% 溢价。"""
+        store_strat = ev.load_strategy("store_flow")
+        st_top_nofest = _make_blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=35,
+            round=24,
+            round_type=2,
+            weekend_day=2,
+            ps=120,
+            gold=800,
+            temperature=-28,
+            witch_burst=False,
+            teammate_char_ids=[1019, 1045, 1041, 1011],
+            char_talents={1019: {10192: 1}},
+            store_ppa={2: 35, 3: 35},
+            building_levels_by_mat={21: 6, 22: 7, 23: 5},
+        )
+        st_base_nofest = dict(st_top_nofest, teammate_char_ids=[1001, 1002, 1003, 1004], char_talents={})
+        top_slope = ev.calc_keep_gold_ev(600.0, st_top_nofest, strategy=store_strat) - ev.calc_keep_gold_ev(
+            200.0, st_top_nofest, strategy=store_strat
+        )
+        base_slope = ev.calc_keep_gold_ev(600.0, st_base_nofest, strategy=store_strat) - ev.calc_keep_gold_ev(
+            200.0, st_base_nofest, strategy=store_strat
+        )
+        self.assertGreater(top_slope, base_slope + 30.0, f"无祭顶配商店流动态乘区不应被清零: {top_slope} vs {base_slope}")
+
+    def test_k1_3star_camp_lv7_to_8_to_9_gating_and_no_compress(self):
+        """Knife 1: 3★ 薪火之灯非小灯喂养营舍 Lv.9 免折减且压过 0-PPA 餐车 Lv.8，Lv.7->8 具门控传导。"""
+        store_strat = ev.load_strategy("store_flow")
+        st_lv8 = _make_blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=36,
+            round=25,
+            ps=100,
+            gold=700,
+            temperature=-17,
+            has_lamp=True,
+            lamp_awake_level=3,
+            lamp_trammel=100,
+            season_enhance_total_lv=148,
+            building_levels_by_mat={21: 8, 22: 7, 23: 7},
+            building_materials={21: 50, 22: 40, 23: 10},
+            store_ppa={2: 50, 3: 50},
+        )
+        cmd_camp9 = _make_cmd(6, gains={106: 20}, ps=10, currency_tbl={21: 16})
+        cmd_diner8 = _make_cmd(3, gains={103: 20}, ps=-20, currency_tbl={22: 16})
+        r_camp9 = ev.calc_blizzard_building_material_ev(cmd_camp9, st_lv8, store_strat)
+        r_diner8 = ev.calc_blizzard_building_material_ev(cmd_diner8, st_lv8, store_strat)
+        self.assertGreater(r_camp9["ev"], r_diner8["ev"] + 30.0, f"3★营舍Lv9应远胜0-PPA餐车Lv8: {r_camp9} vs {r_diner8}")
+
+        # Lv.7 -> Lv.8 在 3★ 灯下享有高于 0★ 灯的 Lv.9 门控传导（含 enh>=140 降耗表）
+        st_lv7_3s = dict(
+            st_lv8,
+            exp_round=38,
+            building_levels_by_mat={21: 7, 22: 9, 23: 6},
+            building_materials={21: 32, 22: 0, 23: 0},
+            building_consume_tbl={21: {7: 46, 8: 56}},
+        )
+        st_lv7_0s = dict(st_lv7_3s, lamp_awake_level=0)
+        cmd_camp8 = _make_cmd(1, gains={101: 20}, ps=-20, currency_tbl={21: 20})
+        ev_3s = ev.calc_blizzard_building_material_ev(cmd_camp8, st_lv7_3s, store_strat)["ev"]
+        ev_0s = ev.calc_blizzard_building_material_ev(cmd_camp8, st_lv7_0s, store_strat)["ev"]
+        self.assertGreater(ev_3s, ev_0s + 8.0, f"3★营舍Lv7->8应传导Lv9门控价值: 3★={ev_3s} vs 0★={ev_0s}")
+
+    def test_k2_nayuki_discount_inverse_cap_scaling_and_r3_convergence(self):
+        """Knife 2: 名雪减价反向缩小满仓需求，且 W6 超满仓尾段收敛至 ~0.08 EV/金、全程严格凹。"""
+        store_strat = ev.load_strategy("store_flow")
+        st_2s_nayuki = _make_blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=42,
+            round=30,
+            round_type=2,
+            weekend_day=2,
+            ps=100,
+            gold=1800,
+            witch_burst=True,
+            teammate_char_ids=[1019, 1045, 1041, 1011],
+            char_talents={1019: {10192: 1}},
+            store_ppa={2: 65, 3: 65},
+            building_levels_by_mat={21: 7, 22: 9, 23: 7},
+        )
+        st_no_nayuki = dict(st_2s_nayuki, teammate_char_ids=[1045, 1041, 1011, 1004], char_talents={})
+        tail_2s = (
+            ev.calc_keep_gold_ev(2000.0, st_2s_nayuki, strategy=store_strat)
+            - ev.calc_keep_gold_ev(1800.0, st_2s_nayuki, strategy=store_strat)
+        ) / 200.0
+        mid_2s = (
+            ev.calc_keep_gold_ev(1600.0, st_2s_nayuki, strategy=store_strat)
+            - ev.calc_keep_gold_ev(1400.0, st_2s_nayuki, strategy=store_strat)
+        ) / 200.0
+        mid_no = (
+            ev.calc_keep_gold_ev(1600.0, st_no_nayuki, strategy=store_strat)
+            - ev.calc_keep_gold_ev(1400.0, st_no_nayuki, strategy=store_strat)
+        ) / 200.0
+        self.assertAlmostEqual(tail_2s, 0.08, delta=0.02, msg=f"W6 超满仓尾段应压至 ~0.08: {tail_2s}")
+        self.assertLess(mid_2s, mid_no, f"2★名雪+岚山在 1400~1600g 应比无名雪+岚山更早满仓收敛: {mid_2s} vs {mid_no}")
+
+    def test_k2_store_note_egg_done_low_gold_pot_crowdout_and_concavity(self):
+        """Knife 2: note_egg_done=True 时商店流仍保低金救命药流动性底仓，且全网格单调凹。"""
+        store_strat = ev.load_strategy("store_flow")
+        st_done = _make_blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=21,
+            round=15,
+            round_type=2,
+            weekend_day=2,
+            ps=50,
+            gold=200,
+            temperature=-10,
+            note_egg_done=True,
+            teammate_char_ids=[1019, 1045, 1020, 1039],
+            char_talents={1019: {10192: 1}},
+            store_ppa={2: 35, 3: 35},
+            building_levels_by_mat={21: 5, 22: 6, 23: 4},
+        )
+        vals = [ev.calc_keep_gold_ev(float(g), st_done, strategy=store_strat) for g in range(0, 2001, 20)]
+        for i in range(len(vals) - 1):
+            self.assertGreaterEqual(vals[i + 1], vals[i] - 1e-6)
+        for i in range(1, len(vals) - 1):
+            d_l = vals[i] - vals[i - 1]
+            d_r = vals[i + 1] - vals[i]
+            self.assertLessEqual(d_r, d_l + 1e-4, f"g={i*20} 违反凹性: {d_l} -> {d_r}")
+        low_slope = (vals[4] - vals[0]) / 80.0
+        mid_slope = (vals[14] - vals[10]) / 80.0
+        self.assertGreater(low_slope, mid_slope + 0.03, f"note_egg_done 低金救命药底仓应高于中段: {low_slope} vs {mid_slope}")
+
+    def test_k3_low_star_lamp_material_gated_boost_and_3star_zero_drift(self):
+        """Knife 3: 0★/1★ 低星灯仅在 ch6 有建材格提权至 ~28~34 EV，0 材空格硬锁不加权，2★/3★ 与 ch7 零漂移。"""
+        store_strat = ev.load_strategy("store_flow")
+        w = store_strat["weights"]
+        st_3s = _make_blizzard_state(chapter_cfg_id=6, exp_round=4, round=4, has_lamp=True, lamp_awake_level=3, lamp_trammel=13)
+        st_2s = dict(st_3s, lamp_awake_level=2)
+        st_1s = dict(st_3s, lamp_awake_level=1)
+        st_0s = dict(st_3s, lamp_awake_level=0)
+        st_ch7_0s = dict(st_0s, chapter_cfg_id=7)
+
+        v3_mat, _ = ev._eval_single_card_trammel_gain_ev(11010, 13, 13, 24, st_3s, w, strategy=store_strat, has_blizzard_material=True)
+        v2_mat, _ = ev._eval_single_card_trammel_gain_ev(11010, 13, 13, 24, st_2s, w, strategy=store_strat, has_blizzard_material=True)
+        v1_mat, _ = ev._eval_single_card_trammel_gain_ev(11010, 13, 13, 24, st_1s, w, strategy=store_strat, has_blizzard_material=True)
+        v0_mat, _ = ev._eval_single_card_trammel_gain_ev(11010, 13, 13, 24, st_0s, w, strategy=store_strat, has_blizzard_material=True)
+        v0_nomat, _ = ev._eval_single_card_trammel_gain_ev(11010, 13, 13, 24, st_0s, w, strategy=store_strat, has_blizzard_material=False)
+        vch7_0, _ = ev._eval_single_card_trammel_gain_ev(11010, 13, 13, 24, st_ch7_0s, w, strategy=store_strat, has_blizzard_material=True)
+
+        self.assertAlmostEqual(v3_mat, v2_mat, places=2)
+        self.assertAlmostEqual(v0_nomat, v3_mat, places=2, msg="0 材空格严禁提权防 -220 崩盘")
+        self.assertTrue(27.0 <= v1_mat <= 34.0, f"1★有材单灯应落入 27~34 EV: {v1_mat}")
+        self.assertTrue(28.0 <= v0_mat <= 35.5, f"0★有材单灯应落入 28~35.5 EV: {v0_mat}")
+        self.assertGreater(v0_mat, v1_mat)
+        self.assertLess(vch7_0, 8.0, f"普通 ch7 0★灯不应触发大师提权: {vch7_0}")
+
+    def test_k3_low_star_lamp_stamina_curve_shift_and_concavity(self):
+        """Knife 3: 显式 0★/1★ 低星灯将雪原体力势拐点右移 +10 且 W6 target_pot_ps +8，全区严格凹且未标星级零漂移。"""
+        strat = _base_strategy()
+        st_3s = _make_blizzard_state(chapter_cfg_id=6, exp_round=16, round=11, round_type=1, ps=70, lamp_awake_level=3)
+        st_0s = dict(st_3s, lamp_awake_level=0)
+        st_unspec = {k: v for k, v in st_3s.items() if k != "lamp_awake_level"}
+
+        c3 = ev._resolve_stamina_potential_curve(st_3s, is_weekend=False, strategy=strat)
+        c0 = ev._resolve_stamina_potential_curve(st_0s, is_weekend=False, strategy=strat)
+        cu = ev._resolve_stamina_potential_curve(st_unspec, is_weekend=False, strategy=strat)
+        self.assertEqual((c3["b1"], c3["b2"], c3["b3"]), (55, 75, 95))
+        self.assertEqual((c0["b1"], c0["b2"], c0["b3"]), (65, 85, 105))
+        self.assertEqual((cu["b1"], cu["b2"], cu["b3"]), (55, 75, 95))
+
+        # 全区 0..140 严格单调凹
+        st_0s_140 = dict(st_0s, ps_max=140)
+        vals = [ev.calc_stamina_potential(p, st_0s_140, is_weekend=False, strategy=strat) for p in range(141)]
+        for p in range(140):
+            self.assertGreaterEqual(vals[p + 1], vals[p])
+        for p in range(1, 140):
+            self.assertLessEqual(vals[p + 1] - vals[p], (vals[p] - vals[p - 1]) + 1e-6)
+
+        # W6 进 W7 target_pot_ps 对低星灯温和 +8 (90 -> 98)
+        ctx_w6_3s = ev.get_upcoming_schedule_context(
+            _make_blizzard_state(chapter_cfg_id=6, exp_round=42, round=30, round_type=2, weekend_day=2, lamp_awake_level=3),
+            strategy=strat,
+        )
+        ctx_w6_0s = ev.get_upcoming_schedule_context(
+            _make_blizzard_state(chapter_cfg_id=6, exp_round=42, round=30, round_type=2, weekend_day=2, lamp_awake_level=0),
+            strategy=strat,
+        )
+        self.assertEqual(ctx_w6_3s["target_pot_ps"], 90)
+        self.assertEqual(ctx_w6_0s["target_pot_ps"], 98)
+
+    def test_k3_r36_snow_lantern_emergency_heat_push_preserves_safe_runs(self):
+        """Knife 3: 低强化局 R22/R23 冲 R36 雪灯祭 must_now_succ 抬升保祭紧迫度，安全局零漂移。"""
+        strat = _base_strategy()
+        # 濒死局 (enh=45, R23, temp=-25, 经 R29 -10°C 后 eff=-35°C，距 -20°C 差 15°C)
+        st_emerg = _make_blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=23,
+            round=16,
+            ps=82,
+            temperature=-25,
+            season_enhance_total_lv=45,
+            building_levels_by_mat={21: 4, 22: 3, 23: 7},
+            building_materials={21: 12, 22: 10, 23: 12},
+        )
+        cmd_heat = _make_cmd(1, gains={101: 40}, ps=-20, currency_tbl={21: 18}, preview_temperature=4)
+        res_emerg = ev.calc_blizzard_temperature_ev(cmd_heat, st_emerg, strat)
+        self.assertGreater(res_emerg["ev"], 88.0, f"R23 濒死保祭 +4°C 升温 EV 应抬升至 >88: {res_emerg}")
+
+        # 安全局 (R23, temp=-8°C -> eff=-18 >= -20，must_now_succ=False) 显著低于濒死保祭态
+        st_safe = dict(st_emerg, temperature=-8)
+        res_safe = ev.calc_blizzard_temperature_ev(cmd_heat, st_safe, strat)
+        self.assertGreater(res_emerg["sprint_ev"], res_safe["sprint_ev"] + 30.0, f"濒死保祭冲刺 EV 应远高于安全局: {res_emerg} vs {res_safe}")
+        self.assertGreater(res_emerg["ev"], res_safe["ev"] + 25.0, f"濒死保祭总升温 EV 应远高于安全局: {res_emerg} vs {res_safe}")
+
+    def test_k3_blizzard_high_fail_risk_and_choice_heal_rest_rescue(self):
+        """Knife 3: 雪原高危失败率 (39%) 平滑重罚且 ch5 零漂移；残体全红下待弹弹性灯事件不得误杀休息。"""
+        # 1) C1 光滑性 + 雪原高危加罚 vs ch5 零漂移
+        pen_ch5_39 = ev.calc_train_fail_penalty(250.0, 39)
+        pen_bliz_39 = ev.calc_train_fail_penalty(250.0, 39, high_risk_quad=2200.0)
+        self.assertGreater(pen_bliz_39, pen_ch5_39 + 12.0)
+        self.assertAlmostEqual(
+            ev.calc_train_fail_penalty(250.0, 25),
+            ev.calc_train_fail_penalty(250.0, 25, high_risk_quad=2200.0),
+            places=6,
+            msg="<=25% 失败率应严格零漂移",
+        )
+        step_35 = (
+            ev.calc_train_fail_penalty(220.0, 35, high_risk_quad=2200.0)
+            - ev.calc_train_fail_penalty(220.0, 34, high_risk_quad=2200.0)
+        )
+        self.assertLess(step_35, 7.5, f"雪原 34%->35% 步长必须保持光滑无悬崖: {step_35:.2f}")
+
+        # 2) 复现 #9：R22 温泉 ps=38、次日待弹 6101006 (+70体/+50金)、1~5号全红高危，休息应回收弹性折损并胜过 39% 失败格
+        store_strat = ev.load_strategy("store_flow")
+        st_r22 = _make_blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=22,
+            round=16,
+            ps=38,
+            gold=364,
+            temperature=-21,
+            props={101: 1300, 102: 1300, 103: 1300, 104: 1300, 105: 1300, 106: 1300},
+            prop_max={101: 2000, 102: 2000, 103: 2000, 104: 2000, 105: 2000, 106: 2000},
+            has_lamp=True,
+            lamp_awake_level=3,
+            lamp_trammel=100,
+            lamp_fired_events={"6101002", "6101004"},
+            season_enhance_total_lv=143,
+            teammate_char_ids=[1019, 1045, 1041, 1011],
+            building_levels_by_mat={21: 6, 22: 5, 23: 4},
+            building_materials={21: 25, 22: 22, 23: 25},
+            store_ppa={2: 35, 3: 35},
+        )
+        cmds = [
+            _make_cmd(1, gains={101: 40}, ps=-30, fail_rate=48),
+            _make_cmd(2, gains={102: 54, 104: 20}, ps=-35, fail_rate=39, currency_tbl={21: 15}, npc_currency_tbl={22: 15}, preview_temperature=9),
+            _make_cmd(3, gains={103: 35}, ps=-30, fail_rate=52),
+            _make_cmd(4, gains={104: 35}, ps=-30, fail_rate=52),
+            _make_cmd(5, gains={105: 35}, ps=-30, fail_rate=52),
+            _make_cmd(6, gains={106: 25}, ps=6, fail_rate=10),
+        ]
+        scored = {x["idx"]: x for x in ev.score_training_turn(st_r22, cmds, store_strat)}
+        self.assertGreater(
+            scored[0]["score"],
+            scored[2]["score"],
+            f"R22 ps=38 残体全红下休息应胜过 39% 高危格: rest={scored[0]['score']} vs cmd2={scored[2]['score']}",
+        )
+        self.assertNotIn("无需提前休息", scored[0]["reasons"])
 
 
 if __name__ == "__main__":

@@ -229,6 +229,11 @@ def score_single_training_cmd(cmd: dict, state: dict, strategy: dict, turn_ctx: 
                                 hud_whistle_tag = "养哨子"
                         elif is_bliz and cfg_id == BLIZZARD_LAMP_EQUIP_ID and rem_after_sup > 0:
                             eff_l_step = min(step_tram, 100 - cur_t)
+                            cmd_has_bliz_mat = any(
+                                str(mk_l).isdigit() and int(mk_l) in (21, 22, 23) and int(mv_l or 0) > 0
+                                for tbl_l in (cmd.get("currency_tbl") or {}, cmd.get("npc_currency_tbl") or {})
+                                for mk_l, mv_l in tbl_l.items()
+                            )
                             l_ev_tr, l_tag_tr = eval_single_card_trammel_gain_ev(
                                 BLIZZARD_LAMP_EQUIP_ID,
                                 cur_t,
@@ -237,6 +242,7 @@ def score_single_training_cmd(cmd: dict, state: dict, strategy: dict, turn_ctx: 
                                 state,
                                 w,
                                 strategy=strategy,
+                                has_blizzard_material=cmd_has_bliz_mat,
                             )
                             whistle_milestone_bonus += l_ev_tr
                             lamp_trammel_ev += l_ev_tr
@@ -749,10 +755,12 @@ def score_single_training_cmd(cmd: dict, state: dict, strategy: dict, turn_ctx: 
     non_ps_score = pre_ps_score
     if fail_rate > 0:
         # 扣体训练（ps_cost <= 0）失败时体力已付出、受损对象为毛收益 pre_ps_score（避免 score=0 非物理折点与失败退体）；
-        # 回体训练（ps_cost > 0，如 6 号意识）失败时连带失去回体收益，按 score 计受损
+        # 回体训练（ps_cost > 0，如 6 号意识）失败时连带失去回体收益，按 score 计受损；
+        # 雪原下高危失败（>=35%）叠加建材/升温节奏双损，采用更高二次风险厌恶系数（ch5 保持 450.0 零漂移）。
         at_risk_score = pre_ps_score if ps_cost <= 0 else score
-        score -= calc_train_fail_penalty(at_risk_score, fail_rate)
-        non_ps_score -= calc_train_fail_penalty(non_ps_score, fail_rate)
+        fail_quad = 2200.0 if is_bliz else 450.0
+        score -= calc_train_fail_penalty(at_risk_score, fail_rate, high_risk_quad=fail_quad)
+        non_ps_score -= calc_train_fail_penalty(non_ps_score, fail_rate, high_risk_quad=fail_quad)
         if fail_rate >= rc.get("hard_reject_fail_rate", 35) or fail_rate >= 35:
             reasons.append(f"⚠️高危失败率{fail_rate}%")
             hud_tags.append(f"⚠️高危{fail_rate}%")
@@ -804,6 +812,8 @@ def score_weekday_rest_candidate(
     ps = state.get("ps", 130)
     sched_ctx = get_upcoming_schedule_context(state, strategy=strategy)
     next_heal = sched_ctx.get("weekday_next_turn_heal", 0)
+    next_auto_heal = int(sched_ctx.get("weekday_next_turn_auto_heal", 0) or 0)
+    next_choice_heal = int(sched_ctx.get("weekday_next_turn_choice_heal", 0) or 0)
     fri_camp_heal_r = int(sched_ctx.get("friday_night_camp_heal", 0) or 0) if is_bliz else 0
     exp_r_now = sched_ctx.get("exp_round", 1)
     exp_gain = int(w.get("weekday_rest_expected_ps_gain", 75))
@@ -815,6 +825,7 @@ def score_weekday_rest_candidate(
     is_week_last_r = exp_r_now in ((5, 12, 19, 26, 33, 40) if (is_bliz and bliz_cid_r == 7) else (5, 12, 19, 26, 33, 40, 46))
     # 雪原下取消 6 号意识 0% 失败率写死（实测 ps=28 出现 13%、ps=22 出现 22%）
     high_fail_cnt = sum(1 for c in cmds if (is_bliz or c["idx"] != 6) and c["fail_rate"] >= 15)
+    is_bliz_choice_rescue = False
     is_last_r = (
         blizzard_is_final_train(state, exp_r_now, round_num)
         if is_bliz
@@ -835,6 +846,31 @@ def score_weekday_rest_candidate(
         if ps <= 44 and next_heal == 0 and not is_week_last_r and high_fail_cnt >= 4:
             # 周中残体(<=44体，1~5号全红高危)且非本周最后一训：及时休息一次回满，防止硬点6号意识(+4体)导致次日依然无法点彩圈/同框
             rest_score += 9.0
+        elif (
+            is_bliz
+            and ps <= 44
+            and next_auto_heal == 0
+            and next_choice_heal > 0
+            and not is_week_last_r
+            and high_fail_cnt >= 4
+        ):
+            # Phase 4 Knife 3：雪原周中残体且全红高危时，次日待弹薪火之灯三选一（可改选 +50金/+100上限）
+            # 属于弹性事件而非强制回体——今天休息可解放明日选金/上限选项并避开今日高危炸训，回收部分折损并补回残体补正。
+            ctx_no_choice = dict(
+                sched_ctx,
+                weekday_next_turn_choice_heal=0,
+                weekday_next_turn_heal=next_auto_heal,
+            )
+            raw_rest_pot = calc_stamina_potential_delta(
+                min(ps_cap_rest, ps + fri_camp_heal_r),
+                min(ps_cap_rest, ps + exp_gain + fri_camp_heal_r),
+                state,
+                sched_ctx=ctx_no_choice,
+                is_weekend=False,
+                strategy=strategy,
+            )
+            rest_score += 0.55 * max(0.0, raw_rest_pot - rest_score) + 9.0
+            is_bliz_choice_rescue = True
 
     # 望月(1012)/克拉丽丝(1009)体力线挽救评估：
     # 仅当「当前已跌破精力线 + 商店无买得起的稳定补体药 + 下回合无免费回体 + 本周后续还有连训日」时，
@@ -878,7 +914,10 @@ def score_weekday_rest_candidate(
     if rest_passive_rescue > 0:
         rest_reasons.append(f"无药提前蓄力保{rest_passive_info['label']}(+{rest_passive_rescue:.0f})")
         rest_hud_tags.append(f"保{rest_passive_info['char_name']}被动")
-    if next_heal > 0:
+    if is_bliz_choice_rescue:
+        rest_reasons.append(f"残体全红先休息，明日灯事件可改选金币/上限")
+        rest_hud_tags.append("先休保明日选金")
+    elif next_heal > 0:
         rest_reasons.append(f"下回合有+{next_heal}体事件，无需提前休息")
         rest_hud_tags.append(f"下训有+{next_heal}体")
     elif over_ps > 0 and ps < 85:
@@ -886,6 +925,8 @@ def score_weekday_rest_candidate(
     if high_fail_cnt >= 3 and best_train and best_train["score"] < rest_score:
         rest_reasons.append(f"1~5号高危失败率，攒体下回合爆发优于低效{best_train['idx']}号({best_train['score']:.1f})")
         rest_hud_tags.append("攒体防炸")
+    elif is_bliz_choice_rescue:
+        pass
     elif ps <= 55 and next_heal == 0:
         is_zero_fail_today = bool(cmds) and all(int(c.get("fail_rate", 0) or 0) == 0 for c in cmds)
         has_sat_risk_any = any("周六加训低体风险" in str(x.get("reasons") or "") for x in scored)

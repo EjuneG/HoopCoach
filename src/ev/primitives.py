@@ -390,8 +390,11 @@ def calc_blizzard_cap_ev_single(
     strategy: dict,
     rem_trains: int,
 ) -> float:
-    """计算单个维度上限 +cap_gain（不折半）的闭式期望填充 EV。"""
-    if cap_gain <= 0 or rem_trains <= 0:
+    """计算单个维度上限 +cap_gain（不折半）的闭式期望填充 EV（雪原末期同步计入终局商店与大赛属性入流）。"""
+    if cap_gain <= 0:
+        return 0.0
+    is_bliz = is_blizzard_chapter(state)
+    if rem_trains <= 0 and not is_bliz:
         return 0.0
     props = state.get("props") or {}
     prop_max = state.get("prop_max") or {}
@@ -401,8 +404,60 @@ def calc_blizzard_cap_ev_single(
     if raw_cap_gain <= 0.0:
         return 0.0
     raw_headroom = float(calc_raw_cap_headroom(cur_v, max_v))
-    mu_in, sigma_in = estimate_cap_raw_flow(rem_trains)
-    sigma_safe = max(1.0, sigma_in)
+
+    train_mu, train_sigma = estimate_cap_raw_flow(rem_trains) if rem_trains > 0 else (0.0, 0.0)
+    end_mu = 0.0
+    end_sigma = 0.0
+    if is_bliz and rem_trains <= 5:
+        exp_r = infer_exp_round(state)
+        cid = int(state.get("chapter_cfg_id", 7) or 7)
+        max_shop_r = 48 if cid == 6 else 43
+        if exp_r <= max_shop_r:
+            w_end = max(0.0, min(1.0, (6.0 - float(max(0, rem_trains))) / 6.0))
+            gold_now = max(0.0, float(state.get("gold", 0) or 0))
+            rem_m_gold = 70.0 * sum(1 for mr in ((43, 45, 47) if cid == 6 else ()) if mr > exp_r)
+            rem_sats = sum(1 for sr in blizzard_sat_rounds_for_state(state) if sr > exp_r)
+            rem_diner_sat = 30.0 * rem_sats if blizzard_has_building_lv(state, 22, 3) else 0.0
+            arch_raw = str((strategy or {}).get("archetype") or (strategy or {}).get("name") or "").lower()
+            is_store_arch = ("store" in arch_raw)
+            work_est = (110.0 if is_store_arch else 45.0) * float(min(rem_sats, 1)) if exp_r < max_shop_r else 0.0
+            gold_pool = gold_now + rem_m_gold + rem_diner_sat + work_est
+
+            lineup_s: set[int] = set()
+            for cid_raw in (state.get("teammate_char_ids") or ()):
+                try:
+                    lineup_s.add(int(cid_raw))
+                except (TypeError, ValueError):
+                    pass
+            try:
+                if state.get("main_char_id"):
+                    lineup_s.add(int(state["main_char_id"]))
+            except (TypeError, ValueError):
+                pass
+            sppa_b2 = get_blizzard_store_eff_ppa(state, 2)
+            disc_m = 1.40 if 1019 in lineup_s else 1.0
+            post_m = 1.25 if (1011 in lineup_s or 1038 in lineup_s) else 1.0
+            raw_per_g = 0.46 * (1.0 + sppa_b2 / 100.0) * disc_m * post_m
+            free_raw = (55.0 * (1.0 + sppa_b2 / 100.0)) if (1045 in lineup_s and exp_r <= max_shop_r) else 0.0
+            f_stat = 0.85 if is_store_arch else 0.55
+            rec_stats = get_char_rec_stats(state)
+            dim_share = 0.28 if (int(st_id) in rec_stats[:2]) else 0.14
+            shop_mu = (gold_pool * f_stat * raw_per_g + free_raw) * dim_share
+
+            if cid == 6:
+                n_fin_m = sum(1 for mr in (47, 49) if mr > exp_r)
+                match_mu = 20.0 * float(n_fin_m)
+            else:
+                match_mu = 20.0 if exp_r < 43 else 0.0
+            raw_end_mu = shop_mu + match_mu
+            if raw_end_mu > 0.0:
+                end_mu = w_end * raw_end_mu
+                end_sigma = w_end * max(25.0, 0.35 * raw_end_mu)
+
+    mu_in = train_mu + end_mu
+    if mu_in <= 0.0:
+        return 0.0
+    sigma_safe = max(1.0, math.hypot(train_sigma, end_sigma))
     z_hi = (mu_in - raw_headroom) / sigma_safe
     z_lo = (mu_in - (raw_headroom + raw_cap_gain)) / sigma_safe
     exp_fill = max(0.0, sigma_safe * (softplus(z_hi) - softplus(z_lo)))
@@ -437,7 +492,7 @@ def blizzard_binom_at_least(n: int, k_req: int, p: float) -> float:
     total = 0.0
     for k in range(k_req, n + 1):
         total += math.comb(n, k) * (p ** k) * (q ** (n - k))
-    return min(1.0, max(0.0, total))
+    return 0.0 if total < 1e-6 else min(1.0, max(0.0, total))
 
 
 def blizzard_material_reach_prob(
@@ -448,27 +503,28 @@ def blizzard_material_reach_prob(
     base_p: float = 0.45,
 ) -> float:
     """
-    估计在剩余 k_turns 个平日训练回合内，自然凑齐 gap_mat 建筑材料的概率：
-    - 6 项训练固定 2 项产该建材，适度倾向下单回合命中概率约 base_p=0.45、单刀均值约 avg_gain=18 材；
+    估计在剩余 k_turns 个平日训练回合内，自然凑齐 gap_mat 建筑材料的连续光滑概率（Compound Binomial-Normal）：
+    - 6 项训练固定 2 项产该建材，适度倾向下单回合命中概率约 base_p=0.45、单刀均值 avg_gain（波动 sigma≈0.20*avg_gain）；
     - 小缺口 (gap_mat <= avg_gain) 容易被单次顺手训练或休息补平，给予温和的有效命中率抬升；
-    - k_turns == 1 且缺口略超一刀均值 (18 < gap_mat <= 26) 时保留小灯/双人单刀爆材的低概率平滑尾。
+    - 全定义域 gap_mat > 0 严格连续单调递减，根治 ceil(gap/avg_gain) 在 2×/3×avg_gain 整数边界触发 30% 垂直跳变导致 2 材溢出被吹成 90+ EV 的断崖失真。
     """
     if gap_mat <= 0:
         return 1.0
     if k_turns <= 0:
         return 0.0
-    hits = int(math.ceil(float(gap_mat) / float(avg_gain)))
-    if hits <= 1:
-        p_eff = min(0.65, base_p + 0.10 * max(0.0, 1.0 - float(gap_mat) / float(avg_gain)))
-        return min(1.0, max(0.0, 1.0 - ((1.0 - p_eff) ** k_turns)))
-    p_std = blizzard_binom_at_least(k_turns, hits, base_p)
-    if hits == 2 and gap_mat <= (float(avg_gain) + 8.0):
-        # 单刀高波动/小灯爆材平滑尾（与 hits==1 在 gap==avg_gain 处连续衔接，避免 k>=2 在 avg_gain+1 处断崖归零）
-        excess = float(gap_mat) - float(avg_gain)
-        p_burst_1 = base_p * (0.35 ** excess)
-        p_union = p_std + float(k_turns) * p_burst_1 * ((1.0 - base_p) ** max(0, k_turns - 1))
-        return min(1.0, max(p_std, p_union))
-    return p_std
+    avg_f = max(1.0, float(avg_gain))
+    gap_f = float(gap_mat)
+    p_hit = min(0.65, base_p + 0.10 * max(0.0, 1.0 - gap_f / avg_f))
+    sigma_hit = max(1.5, 0.10 * avg_f)
+    q_hit = 1.0 - p_hit
+    total = 0.0
+    for m in range(1, k_turns + 1):
+        pm = math.comb(k_turns, m) * (p_hit ** m) * (q_hit ** (k_turns - m))
+        if pm <= 1e-12:
+            continue
+        z = (gap_f - float(m) * avg_f) / (math.sqrt(2.0 * float(m)) * sigma_hit)
+        total += pm * (0.5 * math.erfc(z))
+    return 0.0 if total < 1e-6 else min(1.0, max(0.0, total))
 
 
 def get_active_nightly_ps_regen(state: Optional[dict]) -> tuple[int, int]:
@@ -749,14 +805,14 @@ def get_weekday_supply_vps_scale(strategy: Optional[dict]) -> Optional[float]:
     return max(0.0, vps_wk) if vps_wd < vps_wk else None
 
 
-def calc_train_fail_penalty(score: float, fail_rate: int) -> float:
+def calc_train_fail_penalty(score: float, fail_rate: int, *, high_risk_quad: float = 450.0) -> float:
     """
     内域 (score > 0, 0 < fail_rate < 100) C1 连续平滑失败率惩罚：
     pen = p_fail * ((1 - eps) * max(0.0, score) + C_fail(fail_rate))，eps = 1e-3。
     - 彻底消除 15%→16%、26%→27% 与 34%→35% 垂直断崖（p=0.25 拐点 C1 连续）；
     - 对 score >= 0 在含 fail_rate=100% 的全闭区间 [0, 100] 上均保持严格线性单调递增（导数 >= 1e-3 > 0），
       确保极端 100% 失败下更高毛收益选项在 0.1 EV 展示精度上仍可区分排序；
-    - 高危 (>=35%~100%) 通过二次风险厌恶项平滑拉低至远逊安全选项/垫底。
+    - 高危 (>=35%~100%) 通过二次风险厌恶项平滑拉低至远逊安全选项/垫底（默认 450.0 保 ch5 零漂移，雪原可传入更高权重）。
     """
     sc_val = float(score or 0.0)
     if not math.isfinite(sc_val):
@@ -769,7 +825,7 @@ def calc_train_fail_penalty(score: float, fail_rate: int) -> float:
         return 0.0
     p_fail = fr / 100.0
     excess = max(0.0, p_fail - 0.25)
-    c_fail = 55.0 + 180.0 * p_fail + 450.0 * (excess ** 2)
+    c_fail = 55.0 + 180.0 * p_fail + float(high_risk_quad) * (excess ** 2)
     return p_fail * (0.999 * max(0.0, sc_val) + c_fail)
 
 
@@ -1627,7 +1683,7 @@ def calc_blizzard_cycle_expected_dppa(state: Optional[dict]) -> dict:
     cid = int(st.get("chapter_cfg_id", 7) or 7)
     levels = st.get("building_levels_by_mat") or {}
     mats = st.get("building_materials") or {}
-    enh = get_effective_season_enhance_total_lv(st)
+    enh = int(get_effective_season_enhance_total_lv(st) or 0)
 
     d_buckets = {2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0}
 

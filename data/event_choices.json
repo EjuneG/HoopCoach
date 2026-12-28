@@ -1531,7 +1531,7 @@
     "name": "一砖入魂·一",
     "branches": {
       "1": {
-        "count": 4,
+        "count": 6,
         "effect_id": 1,
         "ps": 0,
         "coins": 0,
@@ -1559,7 +1559,7 @@
     "name": "一砖入魂·二",
     "branches": {
       "2": {
-        "count": 2,
+        "count": 3,
         "effect_id": 2,
         "ps": 0,
         "coins": 0,
@@ -1569,7 +1569,7 @@
         }
       },
       "1": {
-        "count": 2,
+        "count": 3,
         "effect_id": 1,
         "ps": 0,
         "coins": 0,
@@ -2452,7 +2452,7 @@
     "name": "薪火之灯-50熟练度",
     "branches": {
       "2": {
-        "count": 12,
+        "count": 13,
         "effect_id": 6110004,
         "ps": 40,
         "coins": 0,
@@ -2460,7 +2460,7 @@
         "max_props": {}
       },
       "3": {
-        "count": 13,
+        "count": 14,
         "effect_id": 6110006,
         "ps": 0,
         "coins": 40,
@@ -2490,7 +2490,7 @@
         "max_props": {}
       },
       "3": {
-        "count": 8,
+        "count": 10,
         "effect_id": 6110012,
         "ps": 0,
         "coins": 50,
@@ -2511,7 +2511,7 @@
         "max_props": {}
       },
       "3": {
-        "count": 7,
+        "count": 8,
         "effect_id": 6110018,
         "ps": 0,
         "coins": 50,
@@ -2756,7 +2756,7 @@
     "name": "顺风的单车",
     "branches": {
       "1": {
-        "count": 5,
+        "count": 6,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -2817,12 +2817,12 @@
     "name": "烘干机的香气",
     "branches": {
       "2": {
-        "count": 5,
+        "count": 6,
         "effect_id": 7218,
         "ps": 0,
         "coins": 0,
         "props": {
-          "102": 14
+          "102": 20
         },
         "max_props": {}
       }
@@ -2875,12 +2875,12 @@
     "name": "家政课的余温",
     "branches": {
       "2": {
-        "count": 4,
+        "count": 5,
         "effect_id": 7219,
         "ps": 0,
         "coins": 0,
         "props": {
-          "103": 18
+          "103": 20
         },
         "max_props": {}
       },
@@ -2898,17 +2898,16 @@
     "name": "本能反应",
     "branches": {
       "1": {
-        "count": 2,
+        "count": 3,
         "effect_id": 7308,
         "ps": 0,
         "coins": 0,
-        "props": {
-          "102": 11
-        },
-        "max_props": {}
+        "props": {},
+        "max_props": {},
+        "random_prop": 26
       },
       "2": {
-        "count": 1,
+        "count": 2,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -3025,6 +3024,62 @@
         "ps": 10,
         "coins": 0,
         "props": {},
+        "max_props": {}
+      }
+    }
+  },
+  "31003012": {
+    "name": "一砖入魂·三",
+    "branches": {
+      "1": {
+        "count": 1,
+        "effect_id": 1,
+        "ps": 0,
+        "coins": 0,
+        "props": {
+          "101": 15,
+          "102": 30
+        },
+        "max_props": {}
+      },
+      "2": {
+        "count": 1,
+        "effect_id": 2,
+        "ps": 0,
+        "coins": 0,
+        "props": {},
+        "max_props": {
+          "101": 70
+        }
+      }
+    }
+  },
+  "100165": {
+    "name": "旧机械节拍器",
+    "branches": {
+      "2": {
+        "count": 1,
+        "effect_id": 7235,
+        "ps": 0,
+        "coins": 0,
+        "props": {},
+        "max_props": {
+          "101": 22
+        }
+      }
+    }
+  },
+  "100162": {
+    "name": "一路畅通绿灯",
+    "branches": {
+      "2": {
+        "count": 1,
+        "effect_id": 7232,
+        "ps": 0,
+        "coins": 0,
+        "props": {
+          "104": 5
+        },
         "max_props": {}
       }
     }
