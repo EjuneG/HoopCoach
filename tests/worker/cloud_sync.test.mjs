@@ -4,20 +4,23 @@
  * 用法：
  *   node tests/worker/cloud_sync.test.mjs
  * 环境变量（Python 跨语言往返验真传入）：
- *   WORKER_JS_PATH — 可选，默认 ../../packaging/worker/index.js
+ *   WORKER_JS_PATH — 可选，默认 ../../packaging/worker/index.js（公开仓回退 ../../worker/index.js）
  *   TEST_SLOT_ID   — 可选，默认 64 位十六进制占位 ID
  *   TEST_CIPHER_V1 — 可选，默认合法 Base64 占位密文
  *   TEST_CIPHER_V2 — 可选，默认合法 Base64 占位密文
  */
 
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { createMockD1 } from "./d1_mock.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const defaultWorkerPath = path.resolve(__dirname, "..", "..", "packaging", "worker", "index.js");
+const repoWorkerPath = path.resolve(__dirname, "..", "..", "packaging", "worker", "index.js");
+const publicWorkerPath = path.resolve(__dirname, "..", "..", "worker", "index.js");
+const defaultWorkerPath = fs.existsSync(repoWorkerPath) ? repoWorkerPath : publicWorkerPath;
 const workerPath = process.env.WORKER_JS_PATH || defaultWorkerPath;
 const mod = await import(pathToFileURL(workerPath).href);
 const worker = mod.default;

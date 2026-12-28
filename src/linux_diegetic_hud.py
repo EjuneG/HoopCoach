@@ -21,6 +21,7 @@ import time
 import traceback
 from typing import Optional
 
+import crowd_dict
 import http_scorer_client
 import storage_io
 from coach_catalogs import (
@@ -5485,6 +5486,16 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
             print(f"⚠️ [星奈军师] 实时日志解析异常（已自动恢复继续监听）: {e}")
         return True
 
+    # 错峰 2.2s 后静默同步只读公共图鉴词典（默认开启、零上报、不阻塞启动）
+    def _start_crowd_overlay_refresh_async() -> bool:
+        try:
+            cfg_snap = dict(hud_cfg) if isinstance(hud_cfg, dict) else {}
+            if bool(cfg_snap.get("crowd_dict_pull_enabled", True)):
+                crowd_dict.refresh_overlay_async(force=False, hud_config=cfg_snap)
+        except Exception:
+            pass
+        return False
+
     if hud:
         def _graceful_quit(*_args):
             print(f"\n🛑 [{time.strftime('%H:%M:%S')}] 收到退出信号，正在优雅卸载星奈 HUD...")
@@ -5507,6 +5518,11 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     pass
 
         hud.GLib.timeout_add(25, poll_log)
+        try:
+            if bool(hud_cfg.get("crowd_dict_pull_enabled", True)):
+                hud.GLib.timeout_add(2200, _start_crowd_overlay_refresh_async)
+        except Exception:
+            pass
         try:
             hud.Gtk.main()
         except KeyboardInterrupt:
@@ -5553,6 +5569,14 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                 signal.signal(_qsig, _stop_cli)
             except Exception:
                 pass
+        crowd_refresh_timer = None
+        try:
+            if bool(hud_cfg.get("crowd_dict_pull_enabled", True)):
+                crowd_refresh_timer = threading.Timer(2.2, _start_crowd_overlay_refresh_async)
+                crowd_refresh_timer.daemon = True
+                crowd_refresh_timer.start()
+        except Exception:
+            crowd_refresh_timer = None
         try:
             while not stop_loop:
                 poll_log()
@@ -5560,6 +5584,11 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
         except KeyboardInterrupt:
             pass
         finally:
+            if crowd_refresh_timer is not None:
+                try:
+                    crowd_refresh_timer.cancel()
+                except Exception:
+                    pass
             if rainbow_auto_capture is not None:
                 try:
                     rainbow_auto_capture.close()
