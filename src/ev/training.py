@@ -26,6 +26,7 @@ from .primitives import (
     calc_train_fail_penalty,
     get_remaining_trains,
     get_store_item_meta,
+    get_store_potion_effective_ps,
     get_whistle_step,
     has_doumeki_in_lineup,
     has_doumeki_star2,
@@ -36,6 +37,7 @@ from .strategy import (
     calc_lineup_ps_passive_turn_ev,
     calc_lineup_teammate_ev,
     fast_strategy_archetype,
+    get_weekday_gold_reserve,
     resolve_turn_strategy,
 )
 from .facility import (
@@ -46,12 +48,95 @@ from .facility import (
 )
 from .stamina import calc_stamina_potential_delta, get_upcoming_schedule_context
 from .keep_gold import calc_keep_gold_ev
-from .shop_core import find_best_stamina_potion
+from .shop_core import find_best_stamina_potion, get_stamina_potion_meta
 from .blizzard import (
     calc_blizzard_building_material_ev,
     calc_blizzard_temperature_ev,
     calc_blizzard_weekday_rest_material_ev,
 )
+
+
+def _calc_safe_potion_reach_min_opp(
+    state: dict,
+    base_ps: int,
+    target_ps: int,
+    budget_gold: int,
+    strategy: Optional[dict] = None,
+    *,
+    min_opp: float = 6.0,
+) -> Optional[float]:
+    """
+    雪原专属真实抬线药极小背包校验：
+    - 覆盖 31xxx 稳药 + 白神特制饮料（30043..30049 / 30063），排除 is_gamble=True；
+    - 计入雪原 eff66 实际单瓶回体量（get_store_potion_effective_ps）与库存 num 约束；
+    - 0 金白神药在 budget_gold=0 时照常放行；付费药严格受 budget_gold 约束；
+    - 可达时返回最小真实总成本（calc_keep_gold_ev 金币机会成本 + 苦味饮料扣属性罚分），不可达返 None。
+    """
+    need_ps = int(target_ps) - int(base_ps)
+    if need_ps <= 0:
+        return 0.0
+    budget = max(0, int(budget_gold or 0))
+    units: list[tuple[int, int, float]] = []
+    for it in (state.get("store_items") or []):
+        if not is_store_item_buyable(it):
+            continue
+        iid = int(it.get("id", 0) or 0)
+        price = max(0, int(it.get("price", 0) or 0))
+        num = max(0, int(it.get("num", 1) or 0))
+        if num <= 0 or price > budget:
+            continue
+        meta = get_stamina_potion_meta(iid, price, state)
+        if not meta or meta.get("cat") != "stamina" or meta.get("is_gamble", False):
+            continue
+        ps_gain, _ = get_store_potion_effective_ps(meta, state)
+        ps_gain = int(ps_gain or 0)
+        if ps_gain <= 0:
+            continue
+        stat_pen = max(0.0, -float(meta.get("stat_delta", 0) or 0))
+        take_cap = min(num, (need_ps + ps_gain - 1) // ps_gain)
+        for _ in range(take_cap):
+            units.append((ps_gain, price, stat_pen))
+    if not units:
+        return None
+
+    # dp[(gain_capped, spent_gold)] = min_stat_pen；单店稳药数量极少，直接做精确 0-1 背包
+    dp: dict[tuple[int, int], float] = {(0, 0): 0.0}
+    best_reach: dict[int, float] = {}
+    for ps_gain, price, stat_pen in units:
+        nxt = dict(dp)
+        for (g_acc, s_acc), p_acc in dp.items():
+            ns = s_acc + price
+            if ns > budget:
+                continue
+            ng = min(need_ps, g_acc + ps_gain)
+            np = p_acc + stat_pen
+            if ng >= need_ps:
+                prev_r = best_reach.get(ns)
+                if prev_r is None or np < prev_r:
+                    best_reach[ns] = np
+            key = (ng, ns)
+            prev = nxt.get(key)
+            if prev is None or np < prev:
+                nxt[key] = np
+        dp = nxt
+    if not best_reach:
+        return None
+
+    g_now = float(state.get("gold", 0) or 0)
+    keep_now = calc_keep_gold_ev(g_now, state, strategy=strategy)
+    best_opp: Optional[float] = None
+    for spent, pen in best_reach.items():
+        if spent > 0:
+            gold_opp = max(
+                min_opp,
+                keep_now - calc_keep_gold_ev(max(0.0, g_now - spent), state, strategy=strategy),
+            )
+        else:
+            gold_opp = 0.0
+        tot = gold_opp + pen
+        if best_opp is None or tot < best_opp:
+            best_opp = tot
+    return best_opp
 
 
 def score_single_training_cmd(cmd: dict, state: dict, strategy: dict, turn_ctx: dict) -> dict:
@@ -615,21 +700,40 @@ def score_single_training_cmd(cmd: dict, state: dict, strategy: dict, turn_ctx: 
             and cur_ps >= lineup_ps_thresh
             and next_ps_est < lineup_ps_thresh
         ):
-            raw_drop_pen = passive_turn_loss * 0.85
-            if has_safe_pot:
-                cheapest_p = min(safe_pots_avail, key=lambda it: it["price"])
-                g_now_p = float(state.get("gold", 0) or 0)
-                pot_opp = max(
-                    6.0,
-                    calc_keep_gold_ev(g_now_p, state, strategy=strategy)
-                    - calc_keep_gold_ev(max(0.0, g_now_p - cheapest_p["price"]), state, strategy=strategy),
+            if is_bliz:
+                day_in_wk_tr = ((exp_r_now - 1) % 7) if exp_r_now > 0 else 1
+                rem_wk_tr = (1 if exp_r_now == 44 else 0) if exp_r_now >= 43 else (max(0, 4 - day_in_wk_tr) + (1 if has_dm else 0))
+                is_deep_drop = (next_ps_est <= lineup_ps_thresh - 15) and (rem_wk_tr >= 2)
+                raw_drop_pen = passive_turn_loss * (1.35 if is_deep_drop else 1.05)
+                gold_res_tr, _ = get_weekday_gold_reserve(state, strategy=strategy)
+                spendable_tr = max(0, int(state.get("gold", 0) or 0) - int(gold_res_tr or 0))
+                pot_opp_tr = _calc_safe_potion_reach_min_opp(
+                    state,
+                    max(0, next_ps_est),
+                    lineup_ps_thresh,
+                    spendable_tr,
+                    strategy=strategy,
+                    min_opp=6.0,
                 )
-                drop_pen = min(raw_drop_pen, pot_opp * 0.65)
+                has_safe_pot_eff = pot_opp_tr is not None
+                drop_pen = min(raw_drop_pen, pot_opp_tr * 0.65) if has_safe_pot_eff else raw_drop_pen
             else:
-                drop_pen = raw_drop_pen
+                has_safe_pot_eff = has_safe_pot
+                raw_drop_pen = passive_turn_loss * 0.85
+                if has_safe_pot_eff:
+                    cheapest_p = min(safe_pots_avail, key=lambda it: it["price"])
+                    g_now_p = float(state.get("gold", 0) or 0)
+                    pot_opp = max(
+                        6.0,
+                        calc_keep_gold_ev(g_now_p, state, strategy=strategy)
+                        - calc_keep_gold_ev(max(0.0, g_now_p - cheapest_p["price"]), state, strategy=strategy),
+                    )
+                    drop_pen = min(raw_drop_pen, pot_opp * 0.65)
+                else:
+                    drop_pen = raw_drop_pen
             score -= drop_pen
             reasons.append(f"下训破{thresh_label}(-{drop_pen:.0f})")
-            if not has_safe_pot:
+            if not has_safe_pot_eff:
                 hud_tags.append(f"破{lineup_ps_thresh}体被动")
     elif ps_cost > 0:
         # 6号·意识训练：与 1~5 号扣体、平时休息、周末 DP 严格共享同一凹势函数 calc_stamina_potential_delta，
@@ -706,22 +810,69 @@ def score_single_training_cmd(cmd: dict, state: dict, strategy: dict, turn_ctx: 
                 else it["id"] in (1131, 1132, 1133)
             )
         ]
-        sat_mitigators = safe_pots_avail + safe_shields_avail
-        if sat_mitigators:
-            cheapest_mit = min(sat_mitigators, key=lambda it: it["price"])
-            g_now = float(state.get("gold", 0) or 0)
-            mit_opp = max(
-                8.0,
-                calc_keep_gold_ev(g_now, state, strategy=strategy)
-                - calc_keep_gold_ev(max(0.0, g_now - cheapest_mit["price"]), state, strategy=strategy),
+        if is_bliz:
+            mit_opps: list[float] = []
+            pot_opp_sat49 = _calc_safe_potion_reach_min_opp(
+                state,
+                sat_ps_est,
+                49,
+                int(state.get("gold", 0) or 0),
+                strategy=strategy,
+                min_opp=8.0,
             )
-            sat_risk_ev = min(sat_risk_ev, mit_opp)
+            if pot_opp_sat49 is not None:
+                mit_opps.append(pot_opp_sat49)
+            if safe_shields_avail:
+                cheapest_sh = min(safe_shields_avail, key=lambda it: it["price"])
+                g_now = float(state.get("gold", 0) or 0)
+                mit_opps.append(max(
+                    8.0,
+                    calc_keep_gold_ev(g_now, state, strategy=strategy)
+                    - calc_keep_gold_ev(max(0.0, g_now - cheapest_sh["price"]), state, strategy=strategy),
+                ))
+            if mit_opps:
+                sat_risk_ev = min(sat_risk_ev, min(mit_opps))
+        else:
+            sat_mitigators = safe_pots_avail + safe_shields_avail
+            if sat_mitigators:
+                cheapest_mit = min(sat_mitigators, key=lambda it: it["price"])
+                g_now = float(state.get("gold", 0) or 0)
+                mit_opp = max(
+                    8.0,
+                    calc_keep_gold_ev(g_now, state, strategy=strategy)
+                    - calc_keep_gold_ev(max(0.0, g_now - cheapest_mit["price"]), state, strategy=strategy),
+                )
+                sat_risk_ev = min(sat_risk_ev, mit_opp)
         if sat_risk_ev >= 8.0:
             score -= sat_risk_ev
             sat_risk_applied = round(sat_risk_ev, 1)
             reasons.append(f"周六加训低体风险-{sat_risk_ev:.0f}")
             if sat_risk_ev >= 45.0:
                 hud_tags.append(f"周六险-{sat_risk_ev:.0f}")
+
+    # 雪原周五百目鬼周六望月/克拉丽丝断档（覆盖 1~6 号全部训练；神之庇佑 205 不豁免；绝不混入 sat_risk_ev）
+    if (
+        is_bliz
+        and is_fri_before_sat_dm
+        and lineup_ps_thresh > 0
+        and sat_ps_est < lineup_ps_thresh
+    ):
+        sat_passive_risk = passive_turn_loss * (0.35 if can_defer_dm_to_sun else 1.00)
+        pot_opp_sat_pass = _calc_safe_potion_reach_min_opp(
+            state,
+            sat_ps_est,
+            lineup_ps_thresh,
+            int(state.get("gold", 0) or 0),
+            strategy=strategy,
+            min_opp=8.0,
+        )
+        if pot_opp_sat_pass is not None:
+            sat_passive_risk = min(sat_passive_risk, pot_opp_sat_pass * 0.65)
+        if sat_passive_risk >= 1.0:
+            score -= sat_passive_risk
+            reasons.append(f"周六破{thresh_label}(-{sat_passive_risk:.0f})")
+            if sat_passive_risk >= 18.0:
+                hud_tags.append(f"周六破{lineup_ps_thresh}体")
 
     # 周五「保周末打工精力」前瞻（紧接百目鬼周六加训前瞻之后；默认 training_flow friday_work_ps_floor=0 零漂移）：
     # 仅在非百目鬼、非周六、常规周五(W1~W5)且策略配置了 friday_work_ps_floor > 0 时启用（扭蛋流仅在金币 < 260 缺弹药时启用）。
@@ -878,7 +1029,40 @@ def score_weekday_rest_candidate(
     rest_passive_info = calc_lineup_ps_passive_turn_ev(state, strategy)
     rest_ps_th = rest_passive_info["thresh"]
     rest_passive_rescue = 0.0
-    if not is_last_r and rest_ps_th > 0 and ps < rest_ps_th and next_heal == 0 and not is_week_last_r:
+    if is_bliz:
+        if (
+            not is_last_r
+            and rest_ps_th > 0
+            and ps < rest_ps_th
+            and (ps + next_auto_heal) < rest_ps_th
+            and not is_week_last_r
+        ):
+            gold_res_r, _ = get_weekday_gold_reserve(state, strategy=strategy)
+            spendable_r = max(0, int(state.get("gold", 0) or 0) - int(gold_res_r or 0))
+            has_affordable_pot = (
+                _calc_safe_potion_reach_min_opp(
+                    state,
+                    ps,
+                    rest_ps_th,
+                    spendable_r,
+                    strategy=strategy,
+                    min_opp=6.0,
+                )
+                is not None
+            )
+            if not has_affordable_pot:
+                day_in_wk = ((exp_r_now - 1) % 7) if exp_r_now > 0 else 1  # 0=周一,1=周二,2=周三,3=周四,4=周五
+                rem_wk_trains = max(0, 4 - day_in_wk) + (1 if has_dm else 0)
+                if exp_r_now >= 43:
+                    rem_wk_trains = 1 if exp_r_now == 44 else 0
+                if rem_wk_trains >= 1:
+                    choice_mult = 0.45 if next_choice_heal > 0 else 1.0
+                    rest_passive_rescue = round(
+                        min(2, rem_wk_trains) * rest_passive_info["turn_loss_ev"] * 0.80 * choice_mult,
+                        1,
+                    )
+                    rest_score += rest_passive_rescue
+    elif not is_last_r and rest_ps_th > 0 and ps < rest_ps_th and next_heal == 0 and not is_week_last_r:
         has_affordable_pot = find_best_stamina_potion(
             state.get("store_items", []),
             int(state.get("gold", 0) or 0),

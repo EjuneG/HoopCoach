@@ -8087,5 +8087,236 @@ class TestPhase4BloodEvBackportRegression(unittest.TestCase):
         self.assertNotIn("无需提前休息", scored[0]["reasons"])
 
 
+class TestIssue51MochizukiStaminaFix(unittest.TestCase):
+    """Issue #51 回归：雪原训练流望月透(1012) + 百目鬼(1013) 卡精力 B_std 四处修复与零漂移守卫。"""
+
+    def test_01_char_talents_str_and_int_keys_equivalent(self):
+        """1) char_talents 与 lineup 字符 ID 的 str/int 键在阈值、奖励表、被动损失与队友评分中完全等价。"""
+        strat = _base_strategy()
+        for lv, exp_th in ((1, 65), (4, 59), (7, 55)):
+            st_int = _make_blizzard_state(
+                chapter_cfg_id=6, exp_round=16, round=12, ps=70,
+                main_char_id=1004, teammate_char_ids=[1012, 1013, 1046, 1030],
+                char_talents={1012: {101201: lv, 10122: 1}, 1013: {101301: 5}},
+            )
+            st_str = _make_blizzard_state(
+                chapter_cfg_id=6, exp_round=16, round=12, ps=70,
+                main_char_id="1004", teammate_char_ids=["1012", "1013", "1046", "1030"],
+                char_talents={"1012": {"101201": lv, "10122": 1}, "1013": {"101301": 5}},
+            )
+            self.assertEqual(ev.get_lineup_ps_threshold(st_int), (exp_th, f"望月{exp_th}体线"))
+            self.assertEqual(ev.get_lineup_ps_threshold(st_str), ev.get_lineup_ps_threshold(st_int))
+            self.assertEqual(ev.get_lineup_ps_bonus_thresholds(st_str), ev.get_lineup_ps_bonus_thresholds(st_int))
+            self.assertEqual(
+                ev.calc_lineup_ps_passive_turn_ev(st_str, strat),
+                ev.calc_lineup_ps_passive_turn_ev(st_int, strat),
+            )
+        cmd = _make_cmd(1, gains={101: 30, 102: 10}, mate_count=2, mate_ids=[1012, 1046], ps=-20)
+        st_int_tm = _make_blizzard_state(
+            chapter_cfg_id=6, exp_round=16, round=12, ps=70,
+            main_char_id=1004, teammate_char_ids=[1012, 1013, 1046, 1030],
+            char_talents={1012: {101201: 7, 10122: 1}, 1013: {101301: 5}},
+        )
+        st_str_ct = _make_blizzard_state(
+            chapter_cfg_id=6, exp_round=16, round=12, ps=70,
+            main_char_id=1004, teammate_char_ids=[1012, 1013, 1046, 1030],
+            char_talents={"1012": {"101201": 7, "10122": 1}, "1013": {"101301": 5}},
+        )
+        sc_int = ev.calc_lineup_teammate_ev(
+            st_int_tm, cmd, 50.0, 1, st_int_tm["props"], st_int_tm["prop_max"], {}, strat["weights"]
+        )
+        sc_str = ev.calc_lineup_teammate_ev(
+            st_str_ct, cmd, 50.0, 1, st_str_ct["props"], st_str_ct["prop_max"], {}, strat["weights"]
+        )
+        self.assertEqual(sc_str, sc_int)
+
+    def test_02_midweek_drop_penalty_real_potion_knapsack_and_reserve(self):
+        """2) 盲区 1：单瓶小药抬不回望月线不减免；双瓶/大药可达按总价封顶；120 金底仓锁住时不误算有药；0 金白神药照常放行。"""
+        strat = _base_strategy()
+        base = dict(
+            chapter_cfg_id=6, exp_round=16, round=12, ps=60,
+            main_char_id=1004, teammate_char_ids=[1012, 1013, 1046, 1030],
+            char_talents={1012: {101201: 4}},  # Lv4 -> 59体线
+        )
+        # 60 - 25 = 35，需 +24 体才能抬回 59 体线
+        cmd_drop = _make_cmd(1, gains={101: 35, 102: 10}, ps=-25, fail_rate=0)
+        st_no_pot = _make_blizzard_state(**base, gold=300, store_items=[])
+        st_one_small = _make_blizzard_state(**base, gold=300, store_items=[{"id": 31000, "num": 1, "price": 30}])
+        st_two_small = _make_blizzard_state(**base, gold=300, store_items=[{"id": 31000, "num": 2, "price": 30}])
+        st_big_pot = _make_blizzard_state(**base, gold=300, store_items=[{"id": 31001, "num": 1, "price": 50}])
+        st_reserve_lock = _make_blizzard_state(**base, gold=140, store_items=[{"id": 31001, "num": 1, "price": 50}])
+        st_free_shira = _make_blizzard_state(
+            **dict(base, teammate_char_ids=[1012, 1013, 1045, 1030]),
+            gold=100,
+            store_items=[{"id": 30049, "num": 1, "price": 0}],
+        )
+        st_lock_shira = _make_blizzard_state(
+            **dict(base, teammate_char_ids=[1012, 1013, 1045, 1030]),
+            gold=140,
+            store_items=[{"id": 31001, "num": 1, "price": 50}],
+        )
+
+        def _s1(st):
+            return next(x for x in ev.score_training_turn(st, [cmd_drop], strat) if x["idx"] == 1)
+
+        s_none = _s1(st_no_pot)
+        s_one = _s1(st_one_small)
+        s_two = _s1(st_two_small)
+        s_big = _s1(st_big_pot)
+        s_lock = _s1(st_reserve_lock)
+        s_lock_shira = _s1(st_lock_shira)
+        s_free = _s1(st_free_shira)
+
+        self.assertEqual(s_one["score"], s_none["score"], "单瓶 31000(+20) 抬不回 59 线时不得减免罚分")
+        self.assertIn("破59体被动", s_one["hud_tags"])
+        self.assertGreater(s_two["score"], s_none["score"] + 5.0, "双瓶 31000(+40) 可达时应按总价封顶")
+        self.assertNotIn("破59体被动", s_two["hud_tags"])
+        self.assertGreater(s_big["score"], s_two["score"], "单瓶 31001(50金) 应比双瓶 31000(60金) 封顶更宽松")
+        self.assertIn("破59体被动", s_lock["hud_tags"], "120 金底仓锁住后仅剩 20 金买不起 50 金药，不得误判有药")
+        self.assertGreater(s_free["score"], s_lock_shira["score"] + 15.0, "0 金白神特制饮料不受底仓限制，应照常放行抬线")
+        self.assertNotIn("破59体被动", s_free["hud_tags"])
+
+    def test_03_friday_doumeki_saturday_mochizuki_risk_isolated_from_sat_risk_ev(self):
+        """3) 盲区 2：周五百目鬼 sat_ps_est 落 [49, th-1]（含 6 号意识与神之庇佑 205）扣周六破望月分且不污染 sat_risk_ev。"""
+        strat = _base_strategy()
+        base = dict(
+            chapter_cfg_id=6, exp_round=12, round=9, ps=55, gold=200,
+            main_char_id=1004, teammate_char_ids=[1012, 1013, 1046, 1030],
+            building_levels_by_mat={21: 2, 22: 2, 23: 2},
+            building_materials={21: 0, 22: 0, 23: 0},
+        )
+        # 6 号意识回 +3 体后 sat_ps_est=58，处于 [49, 58]（望月 Lv4=59 体线以下、但 >=49 体）
+        cmd_c6 = _make_cmd(6, gains={106: 22}, ps=3, fail_rate=0)
+        st_1star = _make_blizzard_state(
+            **base,
+            char_talents={1012: {101201: 4}, 1013: {10131: 5}},  # 1★ 百目鬼
+            active_states={205}, state_rounds={205: 2},  # 神之庇佑 205 不豁免望月断档
+        )
+        st_no_mo = _make_blizzard_state(
+            **dict(base, teammate_char_ids=[1011, 1013, 1046, 1030]),
+            char_talents={1013: {10131: 5}},
+            active_states={205}, state_rounds={205: 2},
+        )
+        st_2star = _make_blizzard_state(
+            **base,
+            char_talents={1012: {101201: 4}, 1013: {10131: 5, 10132: 5}},  # 2★ 百目鬼常规周
+            active_states={205}, state_rounds={205: 2},
+        )
+
+        sc_1s = next(x for x in ev.score_training_turn(st_1star, [cmd_c6], strat) if x["idx"] == 6)
+        sc_nm = next(x for x in ev.score_training_turn(st_no_mo, [cmd_c6], strat) if x["idx"] == 6)
+        sc_2s = next(x for x in ev.score_training_turn(st_2star, [cmd_c6], strat) if x["idx"] == 6)
+
+        self.assertEqual(sc_1s["sat_risk_ev"], 0.0, "望月断档罚分严禁混入 sat_risk_ev")
+        self.assertIn("周六破望月59体线", sc_1s["reasons"])
+        self.assertIn("周六破望月59体线", sc_2s["reasons"])
+        self.assertLess(sc_1s["score"], sc_nm["score"], "神之庇佑 205 不得豁免周六望月断档罚分")
+        self.assertLess(sc_1s["score"], sc_2s["score"], "1★ 百目鬼(1.0×)扣分应重于 2★ 常规周(0.35×)")
+
+    def test_04_low_ps_rest_passive_rescue_snow_potions_and_lamp_choice(self):
+        """4) 盲区 3：rest_passive_rescue 识别雪原 31xxx 药、小药抬不回线不归零、次日有灯三选一按 0.45× 弹性保留且周五不双计。"""
+        strat = _base_strategy()
+        base = dict(
+            chapter_cfg_id=6, exp_round=16, round=12, ps=30, gold=300,
+            main_char_id=1004, teammate_char_ids=[1012, 1013, 1046, 1030],
+            char_talents={1012: {101201: 4}},  # Lv4 -> 59体线
+            building_levels_by_mat={21: 2, 22: 2, 23: 2},
+            building_materials={21: 0, 22: 0, 23: 0},
+        )
+        cmds = [_make_cmd(1, gains={101: 20}, ps=-15, fail_rate=25)]
+
+        def _rest(st):
+            return next(x for x in ev.score_training_turn(st, cmds, strat) if x["idx"] == 0)
+
+        r_none = _rest(_make_blizzard_state(**base, store_items=[]))
+        r_one_small = _rest(_make_blizzard_state(**base, store_items=[{"id": 31000, "num": 1, "price": 30}]))
+        r_big = _rest(_make_blizzard_state(**base, store_items=[{"id": 31001, "num": 1, "price": 50}]))
+        # 次日待弹薪火之灯三选一 6101002（弹性事件）
+        r_choice = _rest(_make_blizzard_state(
+            **base, store_items=[],
+            has_lamp=True, lamp_awake_level=3, lamp_trammel=50, lamp_fired_events=set(),
+        ))
+        # 周五带百目鬼不得再在休息侧重复加挽救分
+        r_fri = _rest(_make_blizzard_state(**dict(base, exp_round=12, round=9), store_items=[]))
+
+        self.assertIn("无药提前蓄力保望月59体线", r_none["reasons"])
+        self.assertIn("无药提前蓄力保望月59体线", r_one_small["reasons"], "单瓶 +20 抬不回 59 线不应抹掉挽救分")
+        self.assertNotIn("无药提前蓄力保望月59体线", r_big["reasons"], "单瓶 +45 可从 30 抬回 75 >= 59 时应抑制挽救分")
+        self.assertIn("无药提前蓄力保望月59体线", r_choice["reasons"], "次日灯三选一为弹性事件，应按 0.45× 保留挽救分")
+        self.assertNotIn("无药提前蓄力保望月59体线", r_fri["reasons"], "周五由训练侧统一扣分，休息侧不得双计")
+
+    def test_05_midweek_concave_curve_and_er39_er40_regression(self):
+        """5) 盲区 4：周中凹势曲线对 Lv1/Lv4/Lv7 望月保持全局单调凹；复现 ER39(ps=56)/ER40(ps=27) 休息反超。"""
+        strat = _base_strategy()
+        for lv in (1, 4, 7):
+            st_c = _make_blizzard_state(
+                chapter_cfg_id=6, exp_round=16, round=12, ps=60,
+                main_char_id=1004, teammate_char_ids=[1012, 1013, 1046, 1030],
+                char_talents={1012: {101201: lv}},
+            )
+            curve = ev.resolve_stamina_potential_curve(st_c, is_weekend=False, strategy=strat)
+            self.assertIsNotNone(curve)
+            self.assertGreaterEqual(curve["s1"], curve["s2"])
+            self.assertGreaterEqual(curve["s2"], curve["s3"])
+            self.assertGreaterEqual(curve["s3"], curve["s4"])
+            self.assertGreaterEqual(curve["s4"], curve["s5"])
+            self.assertGreaterEqual(curve["s5"], 0.0)
+            self.assertLessEqual(curve["b1"], curve["b2"])
+            self.assertLessEqual(curve["b2"], curve["b3"])
+            self.assertLessEqual(curve["b3"], curve["b4"])
+            self.assertLessEqual(curve["b4"], curve["cap"])
+
+        # ER39(ps=56, Lv4=59线以下无药) & ER40(ps=27 低体全红) 休息应高于普通弱训
+        st_er39 = _make_blizzard_state(
+            chapter_cfg_id=6, exp_round=16, round=12, ps=56, gold=110,
+            main_char_id=1004, teammate_char_ids=[1012, 1013, 1046, 1030],
+            char_talents={1012: {101201: 4}},
+            building_levels_by_mat={21: 2, 22: 2, 23: 2},
+            building_materials={21: 0, 22: 0, 23: 0},
+        )
+        cmds_er39 = [
+            _make_cmd(1, gains={101: 28, 102: 8}, ps=-20, fail_rate=0),
+            _make_cmd(6, gains={106: 18}, ps=4, fail_rate=0),
+        ]
+        sc39 = {x["idx"]: x for x in ev.score_training_turn(st_er39, cmds_er39, strat)}
+        self.assertGreater(sc39[0]["score"], sc39[1]["score"])
+
+        st_er40 = _make_blizzard_state(
+            chapter_cfg_id=6, exp_round=16, round=12, ps=27, gold=100,
+            main_char_id=1004, teammate_char_ids=[1012, 1013, 1046, 1030],
+            char_talents={1012: {101201: 4}},
+            building_levels_by_mat={21: 2, 22: 2, 23: 2},
+            building_materials={21: 0, 22: 0, 23: 0},
+        )
+        cmds_er40 = [
+            _make_cmd(1, gains={101: 30}, ps=-20, fail_rate=40),
+            _make_cmd(6, gains={106: 20}, ps=4, fail_rate=12),
+        ]
+        sc40 = {x["idx"]: x for x in ev.score_training_turn(st_er40, cmds_er40, strat)}
+        self.assertGreater(sc40[0]["score"], sc40[1]["score"])
+        self.assertGreater(sc40[0]["score"], sc40[6]["score"])
+
+    def test_06_ch5_and_blizzard_non_mochizuki_zero_drift(self):
+        """6) 零漂移守卫：ch5 望月被动断档保持原 12~22 区间，雪原非望月/非克拉丽丝曲线拐点保持 55/75/95。"""
+        strat = _base_strategy()
+        st_ch5 = {
+            "chapter_cfg_id": 5, "round": 15, "exp_round": 22, "round_type": 1, "ps": 65, "ps_max": 130,
+            "main_char_id": 1004, "teammate_char_ids": [1012, 1013, 1046, 1030],
+            "char_talents": {1012: {101201: 4}},
+            "active_states": set(),
+        }
+        p_ch5 = ev.calc_lineup_ps_passive_turn_ev(st_ch5, strat)
+        self.assertTrue(12.0 <= p_ch5["turn_loss_ev"] <= 22.0, p_ch5)
+
+        st_bliz_no_mo = _make_blizzard_state(
+            chapter_cfg_id=6, exp_round=16, round=12, ps=65,
+            main_char_id=1004, teammate_char_ids=[1011, 1013, 1046, 1030],
+        )
+        curve_no_mo = ev.resolve_stamina_potential_curve(st_bliz_no_mo, is_weekend=False, strategy=strat)
+        self.assertIsNotNone(curve_no_mo)
+        self.assertEqual((curve_no_mo["b1"], curve_no_mo["b2"], curve_no_mo["b3"]), (55, 75, 95))
+        self.assertEqual((curve_no_mo["s1"], curve_no_mo["s2"]), (1.80, 1.58))
+
+
 if __name__ == "__main__":
     unittest.main()

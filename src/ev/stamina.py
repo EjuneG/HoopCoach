@@ -768,6 +768,16 @@ def resolve_stamina_potential_curve(
                 s1, s2, s3, s4, s5 = 1.80, 1.58, 1.38, 1.05, 0.32
             else:
                 s1, s2, s3, s4, s5 = 1.75, 1.52, 1.30, 1.00, 0.30
+            if is_bliz_vps and exp_r not in (39, 40, 44, 45, 46, 47):
+                lineup_ps_th_vps, _ = get_lineup_ps_threshold(state)
+                if lineup_ps_th_vps > 0:
+                    th_shift = max(0, lineup_ps_th_vps - 55)
+                    b1 = min(cap, max(b1, lineup_ps_th_vps) + 3)
+                    b2 = min(cap, max(b1, b2 + th_shift + 3))
+                    b3 = min(cap, max(b2, b3 + th_shift))
+                    b4 = min(cap, max(b3, b4))
+                    s1 = round(s1 + 0.14, 2)
+                    s2 = round(min(s1, s2 + 0.08), 2)
 
     if "weekday_next_turn_auto_heal" in ctx or "weekday_next_turn_choice_heal" in ctx:
         auto_heal = int(ctx.get("weekday_next_turn_auto_heal", 0) or 0)

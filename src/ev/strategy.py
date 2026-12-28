@@ -526,6 +526,41 @@ def calc_minigame_lineup_profile(state: dict, strategy: Optional[dict]) -> dict:
     }
 
 
+def _read_char_talent(char_talents: dict, cid: int, tid: int, default: int = 0) -> int:
+    """读取 char_talents[cid][tid]，同时兼容 int 与 str 键。"""
+    if not isinstance(char_talents, dict):
+        return default
+    tmap = char_talents.get(cid)
+    if tmap is None:
+        tmap = char_talents.get(str(cid))
+    if not isinstance(tmap, dict):
+        return default
+    val = tmap.get(tid)
+    if val is None:
+        val = tmap.get(str(tid))
+    if val is None:
+        return default
+    return int(val)
+
+
+def _normalize_lineup_id_set(state: dict) -> set[int]:
+    """收集阵容 5 人字符 ID（兼容 int 与 str ID）。"""
+    lineup_set: set[int] = set()
+    for c in (state.get("teammate_char_ids") or []):
+        try:
+            if c is not None and str(c) != "":
+                lineup_set.add(int(c))
+        except (TypeError, ValueError):
+            continue
+    mc = state.get("main_char_id")
+    if mc is not None and str(mc) != "":
+        try:
+            lineup_set.add(int(mc))
+        except (TypeError, ValueError):
+            pass
+    return lineup_set
+
+
 def get_lineup_ps_threshold(state: dict) -> tuple[int, str]:
     """
     检查本局 5 人阵容中是否存在依赖精力水位触发的核心育成天赋（按官方 characters.json Lv1..Lv7 精确查表）：
@@ -533,16 +568,14 @@ def get_lineup_ps_threshold(state: dict) -> tuple[int, str]:
     - 克拉丽丝 (1009 / 100901)：Lv1=60 / Lv2=58 / Lv3=55 / Lv4=53 / Lv5=50 / Lv6=47 / Lv7=45。
     返回 (阈值体力, 提示标签)；若无则返回 (0, "")。
     """
-    lineup_set = set(state.get("teammate_char_ids", []))
-    if state.get("main_char_id"):
-        lineup_set.add(state.get("main_char_id"))
-    char_talents = state.get("char_talents", {})
+    lineup_set = _normalize_lineup_id_set(state)
+    char_talents = state.get("char_talents") or {}
     if 1012 in lineup_set:
-        lv_1012 = max(1, min(7, int(char_talents.get(1012, {}).get(101201, 4))))
+        lv_1012 = max(1, min(7, _read_char_talent(char_talents, 1012, 101201, 4)))
         th = MOCHIZUKI_PS_THRESH_BY_LV[lv_1012]
         return th, f"望月{th}体线"
     if 1009 in lineup_set:
-        lv_1009 = max(1, min(7, int(char_talents.get(1009, {}).get(100901, 4))))
+        lv_1009 = max(1, min(7, _read_char_talent(char_talents, 1009, 100901, 4)))
         th = CLARICE_PS_THRESH_BY_LV[lv_1009]
         return th, f"克拉丽丝{th}体线"
     return 0, ""
@@ -554,19 +587,17 @@ def get_lineup_ps_bonus_thresholds(state: dict) -> list[tuple[int, str]]:
     - 望月透 (1012)：核心天赋 101201 (Lv1..7 -> 65..55 体，全表情 +5%/人) + ★2 心结 10122 (>=55 体，主属性底数 +2)；
     - 克拉丽丝 (1009)：核心天赋 100901 (Lv1..7 -> 60..45 体，全表情 +4%/人)。
     """
-    lineup_set = set(state.get("teammate_char_ids") or [])
-    if state.get("main_char_id"):
-        lineup_set.add(state["main_char_id"])
+    lineup_set = _normalize_lineup_id_set(state)
     char_talents = state.get("char_talents") or {}
     by_th: dict[int, list[str]] = {}
     if 1012 in lineup_set:
-        lv_1012 = max(1, min(7, int(char_talents.get(1012, {}).get(101201, 4))))
+        lv_1012 = max(1, min(7, _read_char_talent(char_talents, 1012, 101201, 4)))
         th_1012 = MOCHIZUKI_PS_THRESH_BY_LV[lv_1012]
         by_th.setdefault(th_1012, []).append(f"望月{th_1012}体线")
-        if int(char_talents.get(1012, {}).get(10122, 0)) > 0 and 55 != th_1012:
+        if _read_char_talent(char_talents, 1012, 10122, 0) > 0 and 55 != th_1012:
             by_th.setdefault(55, []).append("望月★2(55体)")
     if 1009 in lineup_set:
-        lv_1009 = max(1, min(7, int(char_talents.get(1009, {}).get(100901, 4))))
+        lv_1009 = max(1, min(7, _read_char_talent(char_talents, 1009, 100901, 4)))
         th_1009 = CLARICE_PS_THRESH_BY_LV[lv_1009]
         by_th.setdefault(th_1009, []).append(f"克拉丽丝{th_1009}体线")
     return [(th, "+".join(lbls)) for th, lbls in sorted(by_th.items())]
@@ -578,18 +609,15 @@ def calc_lineup_ps_passive_turn_ev(state: dict, strategy: Optional[dict] = None)
     - 2026-12-04 实机日志零误差核销：望月(1012) 0★ 陪练核心天赋 100% 满额生效（不打 7 折），
       且按含主控与经理在内的总人数 N_total = 1 + typical_mates 逐人叠加（ps >= th 额外 +5%/人，
       ★2 心结精力 >=55 额外主属性基础 +2），整体吃 Bingo 独立乘区放大；
-    - 克拉丽丝(1009)：精力 >= th 时按总人数全表情基础 Bonus +4%/人。
+    - 克拉丽丝(1009)：精力 >= th 时按总人数全表情基础 Bonus +4%/人；
+    - 雪原剧本中后期面板更高，按实测校准 ×1.25（雪灯祭激活再 ×1.18），封顶保持 42.0 / 32.0；ch5 严格不变。
     """
     th, lbl = get_lineup_ps_threshold(state)
     if th <= 0:
         return {"thresh": 0, "label": "", "char_name": "", "turn_loss_ev": 0.0}
 
-    main_cid = state.get("main_char_id")
-    tm_cids = [c for c in (state.get("teammate_char_ids") or []) if c != main_cid]
-    lineup_set = set(tm_cids)
-    if main_cid:
-        lineup_set.add(main_cid)
-    char_talents = state.get("char_talents", {}) or {}
+    lineup_set = _normalize_lineup_id_set(state)
+    char_talents = state.get("char_talents") or {}
 
     # 估算当前阶段典型合训的裸面板底数（主+副）、拉人后总人数（含主控）与 Bingo 期望倍率
     round_num = int(state.get("round", 1) or 1)
@@ -598,17 +626,23 @@ def calc_lineup_ps_passive_turn_ev(state: dict, strategy: Optional[dict] = None)
     typical_total_people = 3.68 if has_pull else 2.50
     bingo_factor = 1.82 if (1007 in lineup_set or 1030 in lineup_set or 1031 in lineup_set) else 1.28
 
+    bliz_mult = 1.0
+    if is_blizzard_chapter(state):
+        bliz_mult = 1.25
+        if bool(state.get("witch_burst")) or (9903300 in (state.get("active_states") or ())):
+            bliz_mult *= 1.18
+
     if 1012 in lineup_set:
-        has_hk2 = int(char_talents.get(1012, {}).get(10122, 0)) > 0
+        has_hk2 = _read_char_talent(char_talents, 1012, 10122, 0) > 0
         # 实机零误差核销：精力 >= th 时含主控在内全员每人额外 +5% 表情 Bonus（不打 7 折），整体吃 Bingo 乘区
         emoji_ev = typical_panel * (0.05 * typical_total_people) * bingo_factor
         # ★2 心结：精力 >=55 额外主属性 +2（进 total_bonus 乘区，望月局均值约 2.95x）
         hk2_ev = (2.0 * 2.95) if has_hk2 else 0.0
-        loss_ev = round(max(12.0, min(42.0, emoji_ev + hk2_ev)), 1)
+        loss_ev = round(max(12.0, min(42.0, (emoji_ev + hk2_ev) * bliz_mult)), 1)
         return {"thresh": th, "label": lbl, "char_name": "望月", "turn_loss_ev": loss_ev}
 
     emoji_ev = typical_panel * (0.04 * typical_total_people) * bingo_factor
-    loss_ev = round(max(9.0, min(32.0, emoji_ev)), 1)
+    loss_ev = round(max(9.0, min(32.0, emoji_ev * bliz_mult)), 1)
     return {"thresh": th, "label": lbl, "char_name": "克拉丽丝", "turn_loss_ev": loss_ev}
 
 
@@ -656,9 +690,7 @@ def calc_lineup_teammate_ev(
     tm_cids = [c for c in state.get("teammate_char_ids", []) if c != main_cid]
     char_talents = state.get("char_talents", {})
 
-    lineup_set = set(tm_cids)
-    if main_cid:
-        lineup_set.add(main_cid)
+    lineup_set = _normalize_lineup_id_set(state)
 
     rem_trains_eff = max(0, get_remaining_trains(state) - 1) if rem_trains is None else max(0, int(rem_trains))
     focus_st_tm, focus_bonus_tm = get_active_focus(strategy)
@@ -794,12 +826,11 @@ def calc_lineup_teammate_ev(
     tag_notes = []
 
     def _get_talent_lv(cid: int, tid: int, default: int = 5) -> int:
-        return int(char_talents.get(cid, {}).get(tid, default))
+        return _read_char_talent(char_talents, cid, tid, default)
 
     def _has_hk(cid: int, hk_idx: int) -> bool:
-        tmap = char_talents.get(cid, {})
         # 5位 ID (如 10461, 10462) 为星级心结
-        return tmap.get(cid * 10 + hk_idx, 0) > 0
+        return _read_char_talent(char_talents, cid, cid * 10 + hk_idx, 0) > 0
 
     def _role_scale(cid: int) -> float:
         if cid == main_cid:
