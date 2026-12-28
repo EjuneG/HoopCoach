@@ -354,6 +354,26 @@ def _resolve_shirakami_item_name(iid: int, is_free: bool) -> str:
     return "白神超强力商品"
 
 
+def _is_shirakami_free_rec_buy(
+    b: dict,
+    iid: int,
+    price_map: Optional[dict[int, int]] = None,
+) -> bool:
+    """判定周末推荐购买项是否对应白神 0★ 免费特供（兼容 0 金白神特制饮料 30043..30049 走 cat='stamina'）。"""
+    cat = str(b.get("cat") or "")
+    if cat == "free":
+        return True
+    iid_i = int(iid or 0)
+    if not _is_shirakami_free_item_id(iid_i):
+        return False
+    p = price_map.get(iid_i) if isinstance(price_map, dict) else None
+    if p is None and b.get("price") is not None:
+        p = int(b.get("price") or 0)
+    if p is not None:
+        return int(p) == 0
+    return cat == "stamina" and (30043 <= iid_i <= 30049)
+
+
 def _resolve_store_item_label(
     iid: int,
     price: int,
@@ -1987,7 +2007,7 @@ def _format_rec_buys_for_hud(
         if nm:
             return nm
         if _is_legacy_shira_item_id(iid, state):
-            return _resolve_shirakami_item_name(iid, str(b.get("cat") or "") == "free")
+            return _resolve_shirakami_item_name(iid, _is_shirakami_free_rec_buy(b, iid, price_map))
         if is_blizzard_chapter(state) and 30000 <= iid <= 31999:
             return _resolve_store_item_label(iid, int(price_map.get(iid, 0) or 0), eff_cat, state)
         return clean_store_item_display_name(
@@ -2122,13 +2142,14 @@ def _build_weekend_stacked_side_specs(
                 rsn = strip_markup_to_clean_text(str(b.get("reason") or ""))
                 meta = eff_cat.get(iid, {})
                 nm = clean_store_item_display_name(str(meta.get("name") or "").strip())
-                if not nm and _is_legacy_shira_item_id(iid, state):
-                    nm = _resolve_shirakami_item_name(iid, cat == "free")
-                elif not nm and is_blizzard_chapter(state) and 30000 <= iid <= 31999:
-                    nm = _resolve_store_item_label(iid, 0 if cat == "free" else 1, eff_cat, state)
                 unit_p = price_map.get(iid)
                 if unit_p is None and b.get("price") is not None:
                     unit_p = int(b.get("price") or 0)
+                if not nm and _is_legacy_shira_item_id(iid, state):
+                    nm = _resolve_shirakami_item_name(iid, _is_shirakami_free_rec_buy(b, iid, price_map))
+                elif not nm and is_blizzard_chapter(state) and 30000 <= iid <= 31999:
+                    eff_p = int(unit_p) if unit_p is not None else (0 if cat == "free" else 1)
+                    nm = _resolve_store_item_label(iid, eff_p, eff_cat, state)
                 p_sfx = f"({unit_p * cnt}金)" if (unit_p is not None and unit_p > 0) else ""
                 is_disc_zero = bool(b.get("is_discounted_zero"))
                 if cat == "free" and not is_disc_zero:
@@ -3519,12 +3540,21 @@ def simplify_weekend_route_for_display(
             return ""
         b0 = avail_buys[0]
         iid = int(b0.get("id", 0) or 0)
+        price_map_s = {
+            int(it.get("id", 0) or 0): int(it.get("price", 0) or 0)
+            for it in ((state or {}).get("store_items") or [])
+            if int(it.get("num", 0) or 0) > 0
+        }
+        unit_p0 = price_map_s.get(iid)
+        if unit_p0 is None and b0.get("price") is not None:
+            unit_p0 = int(b0.get("price") or 0)
         meta = eff_cat.get(iid, {})
         nm = clean_store_item_display_name(str(meta.get("name") or "").strip())
         if not nm and _is_legacy_shira_item_id(iid, state):
-            nm = _resolve_shirakami_item_name(iid, str(b0.get("cat") or "") == "free")
+            nm = _resolve_shirakami_item_name(iid, _is_shirakami_free_rec_buy(b0, iid, price_map_s))
         elif not nm and is_blizzard_chapter(state) and 30000 <= iid <= 31999:
-            nm = _resolve_store_item_label(iid, 0 if str(b0.get("cat") or "") == "free" else 1, eff_cat, state)
+            eff_p0 = int(unit_p0) if unit_p0 is not None else (0 if str(b0.get("cat") or "") == "free" else 1)
+            nm = _resolve_store_item_label(iid, eff_p0, eff_cat, state)
         if not nm:
             nm = clean_store_item_display_name(
                 _extract_reason_paren_label(strip_markup_to_clean_text(str(b0.get("reason") or "")), "")
@@ -5232,7 +5262,7 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
                 meta = catalog.get(iid, {})
                 nm = clean_store_item_display_name(str(meta.get("name") or "").strip())
                 if not nm and _is_legacy_shira_item_id(iid, state):
-                    nm = _resolve_shirakami_item_name(iid, cat == "free")
+                    nm = _resolve_shirakami_item_name(iid, _is_shirakami_free_rec_buy(b, iid, price_map))
                 elif not nm and is_blz and 30000 <= iid <= 31999:
                     nm = _resolve_store_item_label(iid, int(price_map.get(iid, 0) or 0), catalog, state)
                 if not nm:

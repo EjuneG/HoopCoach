@@ -63,13 +63,13 @@
       </div>
 
       <nav class="main-nav" role="tablist" aria-label="主视图导航">
-        <button class="nav-btn active" data-view="overview" role="tab" aria-selected="true" type="button">总览</button>
-        <button class="nav-btn" data-view="runs" role="tab" aria-selected="false" type="button">育成复盘</button>
-        <button class="nav-btn" data-view="battles" role="tab" aria-selected="false" type="button">战斗复盘</button>
-        <button class="nav-btn" data-view="box" role="tab" aria-selected="false" type="button">笔记与配装</button>
-        <button class="nav-btn" data-view="compat" role="tab" aria-selected="false" type="button">相性查询</button>
+        <button class="nav-btn active" data-view="overview" role="tab" aria-selected="true" aria-controls="view-overview" type="button">总览</button>
+        <button class="nav-btn" data-view="runs" role="tab" aria-selected="false" aria-controls="view-runs" type="button">育成复盘</button>
+        <button class="nav-btn" data-view="battles" role="tab" aria-selected="false" aria-controls="view-battles" type="button">战斗复盘</button>
+        <button class="nav-btn" data-view="box" role="tab" aria-selected="false" aria-controls="view-box" type="button">笔记与配装</button>
+        <button class="nav-btn" data-view="compat" role="tab" aria-selected="false" aria-controls="view-compat" type="button">相性查询</button>
         <button class="nav-btn" data-view="card_swap" role="tab" aria-selected="false" aria-controls="view-card_swap" type="button">换卡助手</button>
-        <button class="nav-btn" data-view="plans" role="tab" aria-selected="false" type="button">计划与攻略</button>
+        <button class="nav-btn" data-view="plans" role="tab" aria-selected="false" aria-controls="view-plans" type="button">计划与攻略</button>
       </nav>
 
       <div class="topbar-actions">
@@ -102,7 +102,7 @@
 
   <main class="container">
     <!-- ==================== 视图 1：总览 ==================== -->
-    <section id="view-overview" class="view-panel active">
+    <section id="view-overview" class="view-panel active" role="tabpanel">
       <div id="overview-live-banner" class="overview-live-banner hidden" role="button" tabindex="0" title="点击展开实时育成抽屉"></div>
       <div class="kpi-grid" id="overview-kpis"></div>
 
@@ -181,7 +181,7 @@
     </section>
 
     <!-- ==================== 视图 2：单局复盘 ==================== -->
-    <section id="view-runs" class="view-panel">
+    <section id="view-runs" class="view-panel" role="tabpanel">
       <div class="runs-layout">
         <aside class="panel runs-sidebar">
           <div class="sidebar-filters">
@@ -217,21 +217,10 @@
     </section>
 
     <!-- ==================== 视图 3：我的笔记库 & 实盘配装 ==================== -->
-    <section id="view-box" class="view-panel">
+    <section id="view-box" class="view-panel" role="tabpanel">
       <section class="panel">
         <div class="panel-head">
           <h2 class="panel-title">实盘开局配对器</h2>
-          <div class="head-controls">
-            <select id="planner-focus-select" class="ctrl-select" title="器材配装属性偏科筛选">
-              <option value="">无偏科</option>
-              <option value="投射">偏投射</option>
-              <option value="弹跳">偏弹跳</option>
-              <option value="防守">偏防守</option>
-              <option value="体能">偏体能</option>
-              <option value="运控">偏运控</option>
-              <option value="意识">偏意识</option>
-            </select>
-          </div>
         </div>
 
         <div id="planner-char-banner" class="char-banner"></div>
@@ -269,9 +258,20 @@
                   </div>
                 </div>
               </div>
-              <div class="seg" id="planner-equip-tab">
-                <button type="button" class="seg-btn active" data-etab="owned">实盘 4+借1</button>
-                <button type="button" class="seg-btn" data-etab="bis">理论顶配</button>
+              <div class="head-controls planner-equip-controls">
+                <select id="planner-focus-select" class="ctrl-select ctrl-select-sm" title="器材配装属性偏科筛选" aria-label="器材配装属性偏科筛选">
+                  <option value="">无偏科</option>
+                  <option value="投射">偏投射</option>
+                  <option value="弹跳">偏弹跳</option>
+                  <option value="防守">偏防守</option>
+                  <option value="体能">偏体能</option>
+                  <option value="运控">偏运控</option>
+                  <option value="意识">偏意识</option>
+                </select>
+                <div class="seg" id="planner-equip-tab">
+                  <button type="button" class="seg-btn active" data-etab="owned">实盘 4+借1</button>
+                  <button type="button" class="seg-btn" data-etab="bis">理论顶配</button>
+                </div>
               </div>
             </div>
             <div id="planner-equips-body"></div>
@@ -297,7 +297,7 @@
     </section>
 
     <!-- ==================== 视图 4：笔记相性查询与沙盒 ==================== -->
-    <section id="view-compat" class="view-panel">
+    <section id="view-compat" class="view-panel" role="tabpanel">
       <div class="panel compat-mode-bar">
         <div class="compat-mode-tabs" id="compat-mode-seg" role="tablist" aria-label="相性查询工作台模式">
           <button type="button" class="compat-mode-btn active" data-cmode="forward" role="tab" aria-selected="true">
@@ -373,7 +373,7 @@
     </section>
 
     <!-- ==================== 视图 4.5：计划与攻略（含可选 AI 协作区） ==================== -->
-    <section id="view-plans" class="view-panel">
+    <section id="view-plans" class="view-panel" role="tabpanel">
       <div class="plans-layout">
         <aside class="panel plans-sidebar">
           <div class="panel-head" style="margin-bottom:10px">
@@ -407,7 +407,7 @@
     </section>
 
     <!-- ==================== 视图 3：战斗复盘 ==================== -->
-    <section id="view-battles" class="view-panel">
+    <section id="view-battles" class="view-panel" role="tabpanel">
       <div id="battles-root" class="battles-root">
         <div class="panel empty-state">正在加载战斗复盘引擎…</div>
       </div>
@@ -509,7 +509,7 @@
               <span class="panel-sub" id="cloud-sync-ver-meta"></span>
             </div>
             <div class="cloud-sync-row">
-              <input id="cloud-sync-passphrase" class="ctrl-input grow" type="text" placeholder="输入或生成漫游口令（例：北空-三分-8421）" autocomplete="off" />
+              <input id="cloud-sync-passphrase" class="ctrl-input grow" type="text" placeholder="输入或随机生成口令（例：北空-三分-8421）" autocomplete="off" />
               <button type="button" class="action-btn action-btn-sm" id="btn-cloud-gen-pass">🎲 随机口令</button>
             </div>
             <div class="cloud-sync-row">
@@ -528,13 +528,30 @@
           </div>
         </section>
 
+        <section class="drawer-setting-card" id="crowd-dict-panel">
+          <div class="drawer-setting-head">
+            <h3 class="drawer-setting-title">共享新剧本图鉴</h3>
+            <span class="cloud-sync-brief" id="crowd-dict-status-badge">词典版本: v0</span>
+          </div>
+          <p class="drawer-setting-desc">只传未知新道具/扭蛋编号与脱敏数值，不传账号、昵称、阵容、战绩或原图；不开启共享也可免费同步公共图鉴词典。</p>
+          <label class="chk-pill drawer-setting-toggle">
+            <input type="checkbox" id="setting-crowd-dict-enabled" />
+            <span>开启匿名图鉴共享</span>
+          </label>
+          <label class="chk-pill drawer-setting-toggle">
+            <input type="checkbox" id="setting-crowd-dict-pull-enabled" checked />
+            <span>自动同步公共图鉴词典</span>
+          </label>
+          <span class="panel-sub" id="crowd-dict-save-msg" aria-live="polite"></span>
+        </section>
+
         <section class="drawer-setting-card">
           <div class="drawer-setting-head">
             <h3 class="drawer-setting-title">排查与诊断</h3>
           </div>
           <p class="drawer-setting-desc">遇到新剧本适配、识别异常或有顺手好点子可直接递纸条；需要排查复杂问题时也可导出脱敏诊断包。</p>
           <div class="drawer-setting-actions">
-            <button id="btn-settings-open-feedback" class="action-btn action-btn-sm action-btn-primary" type="button">🏀 一键反馈 / 提建议</button>
+            <button id="btn-settings-open-feedback" class="action-btn action-btn-sm action-btn-primary" type="button"><svg class="btn-svg-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 2L11 13" /><polygon points="22 2 15 22 11 13 2 9 22 2" /></svg><span>一键反馈 / 提建议</span></button>
             <button id="btn-export-diag" class="action-btn action-btn-sm" type="button">导出脱敏诊断包</button>
           </div>
         </section>
@@ -550,7 +567,7 @@
           <h3 class="panel-title" id="picker-modal-title">极速选人</h3>
           <p class="panel-sub" id="picker-modal-sub">支持中文名、简称、拼音首字母（如 lgs / st / zq）、位置（PF）或学校名，按 Enter 秒选首项</p>
         </div>
-        <button id="btn-picker-close" class="icon-btn" type="button" title="关闭 (Esc)">✕</button>
+        <button id="btn-picker-close" class="icon-btn" type="button" title="关闭 (Esc)" aria-label="关闭选人弹窗">✕</button>
       </div>
 
       <div class="picker-toolbar">
@@ -683,7 +700,7 @@
           </div>
           <div class="fb-foot-actions">
             <button type="button" class="action-btn" id="btn-fb-cancel">取消</button>
-            <button type="button" class="action-btn action-btn-primary fb-submit-btn" id="btn-fb-submit">🏀 递出纸条 · 免登直投</button>
+            <button type="button" class="action-btn action-btn-primary fb-submit-btn" id="btn-fb-submit"><svg class="btn-svg-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 2L11 13" /><polygon points="22 2 15 22 11 13 2 9 22 2" /></svg><span>递出纸条 · 免登直投</span></button>
           </div>
         </div>
       </div>
@@ -717,5 +734,140 @@
   </div>
 
   <script type="module" src="js/main.js" fetchpriority="high"></script>
+  <script>
+    (function () {
+      var chkShare = document.getElementById("setting-crowd-dict-enabled");
+      var chkPull = document.getElementById("setting-crowd-dict-pull-enabled");
+      var badge = document.getElementById("crowd-dict-status-badge");
+      var msgEl = document.getElementById("crowd-dict-save-msg");
+      var backdrop = document.getElementById("settings-drawer-backdrop");
+      var btnSettings = document.getElementById("btn-settings");
+      if (!chkShare || !chkPull) return;
+
+      var msgTimer = null;
+      var inflight = false;
+
+      function setMsg(text) {
+        if (!msgEl) return;
+        msgEl.textContent = text || "";
+        if (msgTimer) {
+          clearTimeout(msgTimer);
+          msgTimer = null;
+        }
+        if (text) {
+          msgTimer = setTimeout(function () {
+            if (msgEl && msgEl.textContent === text) msgEl.textContent = "";
+          }, 2200);
+        }
+      }
+
+      function applyFromPayload(data) {
+        if (!data || typeof data !== "object") return;
+        var cfg = (data.config && typeof data.config === "object") ? data.config : {};
+        var shareVal = typeof data.crowd_dict_enabled === "boolean"
+          ? data.crowd_dict_enabled
+          : Boolean(cfg.crowd_dict_enabled);
+        var pullVal = typeof data.crowd_dict_pull_enabled === "boolean"
+          ? data.crowd_dict_pull_enabled
+          : (cfg.crowd_dict_pull_enabled !== false);
+        chkShare.checked = shareVal;
+        chkPull.checked = pullVal;
+        if (badge) {
+          var ver = String(data.crowd_dict_version || "0");
+          badge.textContent = "词典版本: v" + ver;
+        }
+      }
+
+      function loadCrowdDictConfig() {
+        if (window.location && window.location.protocol === "file:") return;
+        fetch("/api/hud-config", { method: "GET", cache: "no-store" })
+          .then(function (resp) {
+            if (!resp || !resp.ok) return null;
+            return resp.json();
+          })
+          .then(function (data) {
+            if (data && data.ok) applyFromPayload(data);
+          })
+          .catch(function () {});
+      }
+
+      function saveCrowdDictPatch(patch, revertFn) {
+        if (window.location && window.location.protocol === "file:") {
+          setMsg("离线快照模式下无法修改本机配置");
+          if (typeof revertFn === "function") revertFn();
+          return;
+        }
+        if (inflight) return;
+        inflight = true;
+        chkShare.disabled = true;
+        chkPull.disabled = true;
+        fetch("/api/hud-config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(patch),
+        })
+          .then(function (resp) {
+            return resp.json().then(function (data) {
+              return { ok: resp.ok && data && data.ok, data: data };
+            });
+          })
+          .then(function (res) {
+            if (res.ok) {
+              applyFromPayload(res.data);
+              setMsg("已保存并同步至控制台");
+            } else {
+              if (typeof revertFn === "function") revertFn();
+              setMsg((res.data && res.data.error) ? String(res.data.error) : "保存失败");
+            }
+          })
+          .catch(function () {
+            if (typeof revertFn === "function") revertFn();
+            setMsg("保存失败，请确认作战室服务运行中");
+          })
+          .finally(function () {
+            inflight = false;
+            chkShare.disabled = false;
+            chkPull.disabled = false;
+          });
+      }
+
+      chkShare.addEventListener("change", function () {
+        var nextVal = Boolean(chkShare.checked);
+        saveCrowdDictPatch(
+          { crowd_dict_enabled: nextVal },
+          function () { chkShare.checked = !nextVal; }
+        );
+      });
+
+      chkPull.addEventListener("change", function () {
+        var nextVal = Boolean(chkPull.checked);
+        saveCrowdDictPatch(
+          { crowd_dict_pull_enabled: nextVal },
+          function () { chkPull.checked = !nextVal; }
+        );
+      });
+
+      if (btnSettings) {
+        btnSettings.addEventListener("click", function () {
+          setTimeout(loadCrowdDictConfig, 0);
+        });
+      }
+
+      if (backdrop && typeof MutationObserver === "function") {
+        var observer = new MutationObserver(function () {
+          if (backdrop.getAttribute("aria-hidden") === "false" && !backdrop.classList.contains("hidden")) {
+            loadCrowdDictConfig();
+          }
+        });
+        observer.observe(backdrop, { attributes: true, attributeFilter: ["aria-hidden", "class"] });
+      }
+
+      if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", loadCrowdDictConfig, { once: true });
+      } else {
+        loadCrowdDictConfig();
+      }
+    })();
+  </script>
 </body>
 </html>

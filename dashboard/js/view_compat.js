@@ -1,8 +1,10 @@
 import { POS_ORDER, HARMONY_BONUS_DEFAULT, state, hooks } from "./state.js";
-import { $, esc, avatarHtml, isSnowNote, renderScenarioFactorBadge, stripLeadingFactorFromHighlights, noteTierName, noteTierBadgeHtml, noteTierTextColor, syncSlidingPill, triggerTempClass, hasSubstantialContent, setSoftLoading, swapContentSmoothly } from "./utils.js";
+import { $, esc, avatarHtml, isSnowNote, renderScenarioFactorBadge, stripLeadingFactorFromHighlights, noteTierName, noteTierBadgeHtml, noteTierTextColor, syncSlidingPill, triggerTempClass, hasSubstantialContent, setSoftLoading, swapContentSmoothly, bindImeSafeInput, openOverlayA11y, closeOverlayA11y } from "./utils.js";
 
 let _prevSandboxSig = null;
 let _pickerCloseTimer = null;
+let _pickerTriggerEl = null;
+let _lastCompatLiveSig = "";
 let _pendingCompatAutoFill = false;
 let _pendingCompatCombo = null;
 import { apiGet, ensureCompatDataLoaded } from "./api.js";
@@ -288,14 +290,29 @@ function getLiveMainCharInfo(liveData = state.liveLast) {
 export function syncCompatCoreFromLive(liveData = state.liveLast, shouldRender = true) {
   if (!state.compat) return false;
   const liveInfo = getLiveMainCharInfo(liveData);
+  const liveSig = liveInfo
+    ? `${liveInfo.id}:${liveInfo.isRunning ? 1 : 0}:${liveInfo.isPreEdu ? 1 : 0}:${liveInfo.name}`
+    : "";
+  const liveSigChanged = liveSig !== _lastCompatLiveSig;
+  const pickerOpen = Boolean(state.picker && state.picker.open);
+  const shouldRefreshSandbox = Boolean(
+    shouldRender &&
+    state.view === "compat" &&
+    state.compatSubMode === "forward" &&
+    !pickerOpen &&
+    liveSigChanged
+  );
+
   if (!liveInfo) {
-    if (shouldRender && state.view === "compat" && state.compatSubMode === "forward") {
+    if (!pickerOpen) _lastCompatLiveSig = liveSig;
+    if (shouldRefreshSandbox) {
       renderCompatSandbox();
     }
     return false;
   }
   if (state.compatCoreManual) {
-    if (shouldRender && state.view === "compat" && state.compatSubMode === "forward") {
+    if (!pickerOpen) _lastCompatLiveSig = liveSig;
+    if (shouldRefreshSandbox) {
       renderCompatSandbox();
     }
     return false;
@@ -303,7 +320,8 @@ export function syncCompatCoreFromLive(liveData = state.liveLast, shouldRender =
   const liveCid = liveInfo.id;
   const changed = Number(state.compatCoreId) !== liveCid;
   if (!changed && (state.compatSlotA || state.compatSlotB)) {
-    if (shouldRender && state.view === "compat" && state.compatSubMode === "forward") {
+    if (!pickerOpen) _lastCompatLiveSig = liveSig;
+    if (shouldRefreshSandbox) {
       renderCompatSandbox();
     }
     return false;
@@ -312,8 +330,11 @@ export function syncCompatCoreFromLive(liveData = state.liveLast, shouldRender =
   const [sA, sB] = findBestAutoPairForCore(liveCid);
   state.compatSlotA = sA;
   state.compatSlotB = sB;
-  if (shouldRender && state.view === "compat") {
-    renderCompatView();
+  if (!pickerOpen) {
+    _lastCompatLiveSig = liveSig;
+    if (shouldRender && state.view === "compat") {
+      renderCompatView();
+    }
   }
   return changed;
 }
@@ -969,24 +990,10 @@ export function renderCompatSandbox() {
   }
 }
 
-export function renderCompatForward() {
+function renderCompatForwardGrid() {
   const core = getCompatChar(state.compatCoreId);
-  const host = $("compat-forward-body");
-  const titleEl = $("compat-forward-title");
-  const subEl = $("compat-forward-sub");
-  if (!host) return;
-  if (!core || !state.compat) {
-    host.innerHTML = '<div class="empty-state">暂无角色数据</div>';
-    return;
-  }
-  if (titleEl) titleEl.textContent = `谁最搭【${core.short_name}】`;
-  if (subEl) subEl.textContent = `按对【${core.short_name}】的基础关系分降序，点击卡片智能填入上方槽位 A/B；自动训练刷彩优先选【同位刷彩】`;
-
-  const posFilters = [
-    { key: "ALL", label: "全部" },
-    { key: "SAME", label: `★同位刷彩 (${core.pos})` },
-    ...POS_ORDER.map((p) => ({ key: p, label: p })),
-  ];
+  const gridHost = $("compat-fwd-grid-host");
+  if (!gridHost || !core || !state.compat) return;
 
   const slotAId = state.compatSlotA ? Number(state.compatSlotA.actorId) : 0;
   const slotBId = state.compatSlotB ? Number(state.compatSlotB.actorId) : 0;
@@ -1010,97 +1017,50 @@ export function renderCompatForward() {
     })
     .sort((a, b) => b.rel - a.rel || Number(b.owned) - Number(a.owned) || b.best_own_note_score - a.best_own_note_score || a.id - b.id);
 
-  host.innerHTML = `
-    <div class="compat-filter-bar">
-      <div class="pill-group">
-        ${posFilters.map((f) => `<button type="button" class="filter-pill ${state.compatFwdPos === f.key ? "active" : ""}" data-fwd-pos="${f.key}">${esc(f.label)}</button>`).join("")}
-      </div>
-      <div class="head-controls">
-        <input id="compat-fwd-search" class="ctrl-input" type="search" value="${esc(state.compatFwdSearch)}" placeholder="搜角色 / 拼音(lgs) / 学校…" />
-        <label class="chk-pill"><input type="checkbox" id="compat-fwd-owned" ${state.compatFwdOnlyOwned ? "checked" : ""} /><span>仅已拥有</span></label>
-        <label class="chk-pill"><input type="checkbox" id="compat-fwd-hasnote" ${state.compatFwdOnlyHasNote ? "checked" : ""} /><span>有自备/借用笔记</span></label>
-      </div>
-    </div>
-
-    ${partners.length ? `
-      <div class="compat-partner-grid">
-        ${partners.map((p) => {
-          const inA = p.id === slotAId;
-          const inB = p.id === slotBId;
-          const cardCls = inA ? "in-slot-a" : inB ? "in-slot-b" : "";
-          const noteBadge = p.has_rainbow_note
-            ? `<span class="badge badge-purple">彩 ${p.best_own_note_score}</span>`
-            : p.best_own_note_rank
-            ? `<span class="badge">自备 ${p.best_own_note_score}</span>`
-            : "";
-          const borBadge = p.best_borrow_score
-            ? `<span class="badge badge-gold">借 ${p.best_borrow_score}</span>`
-            : "";
-          return `
-            <div class="partner-card ${cardCls}" data-partner-cid="${p.id}">
-              <div class="partner-card-top">
-                ${avatarHtml(p.head, p.short_name, "avatar")}
-                <div class="partner-card-meta">
-                  <div class="partner-card-name">
-                    <span>${esc(p.short_name)}</span>
-                    <span class="badge">${esc(p.pos)}</span>
-                    ${p.owned ? '<span style="color:var(--green);font-size:11px" title="已拥有角色">★</span>' : ""}
-                  </div>
-                  <div class="partner-card-sub">${esc(p.school || "—")} · 反向 +${p.revRel}</div>
+  gridHost.innerHTML = partners.length ? `
+    <div class="compat-partner-grid">
+      ${partners.map((p) => {
+        const inA = p.id === slotAId;
+        const inB = p.id === slotBId;
+        const cardCls = inA ? "in-slot-a" : inB ? "in-slot-b" : "";
+        const noteBadge = p.has_rainbow_note
+          ? `<span class="badge badge-purple">彩 ${p.best_own_note_score}</span>`
+          : p.best_own_note_rank
+          ? `<span class="badge">自备 ${p.best_own_note_score}</span>`
+          : "";
+        const borBadge = p.best_borrow_score
+          ? `<span class="badge badge-gold">借 ${p.best_borrow_score}</span>`
+          : "";
+        return `
+          <div class="partner-card ${cardCls}" data-partner-cid="${p.id}">
+            <div class="partner-card-top">
+              ${avatarHtml(p.head, p.short_name, "avatar")}
+              <div class="partner-card-meta">
+                <div class="partner-card-name">
+                  <span>${esc(p.short_name)}</span>
+                  <span class="badge">${esc(p.pos)}</span>
+                  ${p.owned ? '<span style="color:var(--green);font-size:11px" title="已拥有角色">★</span>' : ""}
                 </div>
-                <span class="partner-rel-badge ${relBadgeClass(p.rel)}" title="对${esc(core.short_name)}基础关系分">+${p.rel}</span>
+                <div class="partner-card-sub">${esc(p.school || "—")} · 反向 +${p.revRel}</div>
               </div>
-              <div class="partner-card-foot">
-                <div class="partner-badges">
-                  ${p.samePos ? '<span class="badge badge-blue">同位刷彩</span>' : ""}
-                  ${noteBadge}
-                  ${borBadge}
-                </div>
-                <div class="partner-card-actions">
-                  <button type="button" class="mini-btn ${inA ? "active" : ""}" data-put-slot="A:${p.id}">${inA ? "已在A" : "+槽A"}</button>
-                  <button type="button" class="mini-btn ${inB ? "active" : ""}" data-put-slot="B:${p.id}">${inB ? "已在B" : "+槽B"}</button>
-                </div>
+              <span class="partner-rel-badge ${relBadgeClass(p.rel)}" title="对${esc(core.short_name)}基础关系分">+${p.rel}</span>
+            </div>
+            <div class="partner-card-foot">
+              <div class="partner-badges">
+                ${p.samePos ? '<span class="badge badge-blue">同位刷彩</span>' : ""}
+                ${noteBadge}
+                ${borBadge}
+              </div>
+              <div class="partner-card-actions">
+                <button type="button" class="mini-btn ${inA ? "active" : ""}" data-put-slot="A:${p.id}">${inA ? "已在A" : "+槽A"}</button>
+                <button type="button" class="mini-btn ${inB ? "active" : ""}" data-put-slot="B:${p.id}">${inB ? "已在B" : "+槽B"}</button>
               </div>
             </div>
-          `;
-        }).join("")}
-      </div>
-    ` : '<div class="empty-state">当前筛选条件下无匹配搭档，可清空搜索或取消勾选筛选</div>'}
-  `;
-
-  const sInput = $("compat-fwd-search");
-  if (sInput) {
-    sInput.addEventListener("input", (e) => {
-      state.compatFwdSearch = e.target.value;
-      const curPos = e.target.selectionStart;
-      renderCompatForward();
-      const nextInp = $("compat-fwd-search");
-      if (nextInp) {
-        nextInp.focus();
-        if (curPos != null) nextInp.setSelectionRange(curPos, curPos);
-      }
-    });
-  }
-  host.querySelectorAll("[data-fwd-pos]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.compatFwdPos = btn.dataset.fwdPos;
-      renderCompatForward();
-    });
-  });
-  const ownChk = $("compat-fwd-owned");
-  if (ownChk) {
-    ownChk.addEventListener("change", (e) => {
-      state.compatFwdOnlyOwned = e.target.checked;
-      renderCompatForward();
-    });
-  }
-  const noteChk = $("compat-fwd-hasnote");
-  if (noteChk) {
-    noteChk.addEventListener("change", (e) => {
-      state.compatFwdOnlyHasNote = e.target.checked;
-      renderCompatForward();
-    });
-  }
+          </div>
+        `;
+      }).join("")}
+    </div>
+  ` : '<div class="empty-state">当前筛选条件下无匹配搭档，可清空搜索或取消勾选筛选</div>';
 
   const assignPartnerToSlot = (which, cid) => {
     const bestN = getBestNoteForActor(cid, which === "A");
@@ -1110,7 +1070,7 @@ export function renderCompatForward() {
     renderCompatView();
   };
 
-  host.querySelectorAll("[data-put-slot]").forEach((btn) => {
+  gridHost.querySelectorAll("[data-put-slot]").forEach((btn) => {
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
       const [which, cidStr] = btn.dataset.putSlot.split(":");
@@ -1118,7 +1078,7 @@ export function renderCompatForward() {
     });
   });
 
-  host.querySelectorAll(".partner-card[data-partner-cid]").forEach((card) => {
+  gridHost.querySelectorAll(".partner-card[data-partner-cid]").forEach((card) => {
     card.addEventListener("click", () => {
       const cid = Number(card.dataset.partnerCid);
       if (cid === slotAId || cid === slotBId) return;
@@ -1126,6 +1086,92 @@ export function renderCompatForward() {
       assignPartnerToSlot(target, cid);
     });
   });
+}
+
+export function renderCompatForward() {
+  const core = getCompatChar(state.compatCoreId);
+  const host = $("compat-forward-body");
+  const titleEl = $("compat-forward-title");
+  const subEl = $("compat-forward-sub");
+  if (!host) return;
+  if (!core || !state.compat) {
+    delete host.dataset.fwdShellReady;
+    host.innerHTML = '<div class="empty-state">暂无角色数据</div>';
+    return;
+  }
+  if (titleEl) titleEl.textContent = `谁最搭【${core.short_name}】`;
+  if (subEl) subEl.textContent = `按对【${core.short_name}】的基础关系分降序，点击卡片智能填入上方槽位 A/B；自动训练刷彩优先选【同位刷彩】`;
+
+  const posFilters = [
+    { key: "ALL", label: "全部" },
+    { key: "SAME", label: `★同位刷彩 (${core.pos})` },
+    ...POS_ORDER.map((p) => ({ key: p, label: p })),
+  ];
+
+  // 搜索框与筛选外壳仅首次挂载，后续重绘只更新下方网格，确保输入与中文 IME 不被销毁打断
+  if (host.dataset.fwdShellReady !== "1" || !$("compat-fwd-search") || !$("compat-fwd-grid-host")) {
+    host.dataset.fwdShellReady = "1";
+    host.innerHTML = `
+      <div class="compat-filter-bar">
+        <div class="pill-group" id="compat-fwd-pos-pills"></div>
+        <div class="head-controls">
+          <input id="compat-fwd-search" class="ctrl-input" type="search" value="${esc(state.compatFwdSearch)}" placeholder="搜角色 / 拼音(lgs) / 学校…" />
+          <label class="chk-pill"><input type="checkbox" id="compat-fwd-owned" ${state.compatFwdOnlyOwned ? "checked" : ""} /><span>仅已拥有</span></label>
+          <label class="chk-pill"><input type="checkbox" id="compat-fwd-hasnote" ${state.compatFwdOnlyHasNote ? "checked" : ""} /><span>有自备/借用笔记</span></label>
+        </div>
+      </div>
+      <div id="compat-fwd-grid-host"></div>
+    `;
+
+    const sInput = $("compat-fwd-search");
+    if (sInput) {
+      bindImeSafeInput(sInput, (val) => {
+        state.compatFwdSearch = val;
+        renderCompatForwardGrid();
+      });
+    }
+    const ownChk = $("compat-fwd-owned");
+    if (ownChk) {
+      ownChk.addEventListener("change", (e) => {
+        state.compatFwdOnlyOwned = e.target.checked;
+        renderCompatForwardGrid();
+      });
+    }
+    const noteChk = $("compat-fwd-hasnote");
+    if (noteChk) {
+      noteChk.addEventListener("change", (e) => {
+        state.compatFwdOnlyHasNote = e.target.checked;
+        renderCompatForwardGrid();
+      });
+    }
+  } else {
+    const sInput = $("compat-fwd-search");
+    if (sInput && document.activeElement !== sInput && sInput.value !== state.compatFwdSearch) {
+      sInput.value = state.compatFwdSearch;
+    }
+    const ownChk = $("compat-fwd-owned");
+    if (ownChk) ownChk.checked = Boolean(state.compatFwdOnlyOwned);
+    const noteChk = $("compat-fwd-hasnote");
+    if (noteChk) noteChk.checked = Boolean(state.compatFwdOnlyHasNote);
+  }
+
+  const posPillsEl = $("compat-fwd-pos-pills");
+  if (posPillsEl) {
+    posPillsEl.innerHTML = posFilters
+      .map((f) => `<button type="button" class="filter-pill ${state.compatFwdPos === f.key ? "active" : ""}" data-fwd-pos="${f.key}">${esc(f.label)}</button>`)
+      .join("");
+    posPillsEl.querySelectorAll("[data-fwd-pos]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.compatFwdPos = btn.dataset.fwdPos;
+        posPillsEl.querySelectorAll("[data-fwd-pos]").forEach((b) => {
+          b.classList.toggle("active", b.dataset.fwdPos === state.compatFwdPos);
+        });
+        renderCompatForwardGrid();
+      });
+    });
+  }
+
+  renderCompatForwardGrid();
 }
 
 export function computeReverseActivationOffline() {
@@ -1625,10 +1671,11 @@ export function renderCompatBreeding() {
     <h3 class="sub-title" style="margin-bottom:10px">★ 黄金三角互哺圈（3 人天生相性保底 ≥32 分，凑齐后可无限互刷高分彩笔记）</h3>
     <div class="triangle-grid">
       ${br.triangles.map((t, idx) => {
+        const missingCnt = (t.members || []).filter((m) => !m.has_own).length;
         const stBadge = t.status === "complete"
           ? '<span class="badge badge-green">已闭环</span>'
           : t.status === "near"
-          ? '<span class="badge badge-gold">仅差1人</span>'
+          ? `<span class="badge badge-gold">${missingCnt > 0 ? `仅差${missingCnt}人` : "接近闭环"}</span>`
           : t.status === "reference"
           ? '<span class="badge badge-blue">全图鉴参考</span>'
           : '<span class="badge">待开拓</span>';
@@ -1682,10 +1729,11 @@ export function renderCompatBreeding() {
       ${filteredLoops.length ? `
         <div class="triangle-grid" style="margin-bottom:0">
           ${filteredLoops.map((lp) => {
+            const missingCnt = (lp.members || []).filter((m) => !m.has_own).length;
             const stBadge = lp.status === "complete"
               ? '<span class="badge badge-green">已闭环</span>'
               : lp.status === "near"
-              ? '<span class="badge badge-gold">仅差1人</span>'
+              ? `<span class="badge badge-gold">${missingCnt > 0 ? `仅差${missingCnt}人` : "接近闭环"}</span>`
               : lp.status === "reference"
               ? '<span class="badge badge-blue">全图鉴参考</span>'
               : '<span class="badge">待开拓</span>';
@@ -1844,21 +1892,36 @@ export function openQuickPicker(opts) {
   const inp = $("picker-search-input");
   inp.value = "";
   const modal = $("compat-picker-modal");
+  const triggerEl = (opts && opts.triggerEl) || (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+  _pickerTriggerEl = triggerEl;
   clearTimeout(_pickerCloseTimer);
   _pickerCloseTimer = null;
   modal.classList.remove("hidden");
   renderQuickPicker();
+  openOverlayA11y(modal, { focusTarget: inp, triggerEl });
   requestAnimationFrame(() => {
     modal.classList.add("is-open");
     if (pk.allowNotes) syncSlidingPill(srcSeg, ".seg-btn.active", { immediate: true });
   });
-  setTimeout(() => inp.focus(), 20);
 }
 
 export function closeQuickPicker() {
+  const prevTarget = state.picker.target;
+  const prevTrigger = _pickerTriggerEl;
+  _pickerTriggerEl = null;
   state.picker.open = false;
   const modal = $("compat-picker-modal");
   if (!modal) return;
+  closeOverlayA11y(modal);
+  if ((!prevTrigger || !prevTrigger.isConnected || document.activeElement === document.body) && prevTarget) {
+    const safeKey = String(prevTarget).replace(/[^a-zA-Z0-9_-]/g, "");
+    const fallback = safeKey
+      ? document.querySelector(`button[data-slot-open="${safeKey}"], [data-slot-open="${safeKey}"]`)
+      : null;
+    if (fallback && typeof fallback.focus === "function") {
+      fallback.focus({ preventScroll: true });
+    }
+  }
   modal.classList.remove("is-open");
   clearTimeout(_pickerCloseTimer);
   const reduceMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;

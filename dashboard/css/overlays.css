@@ -8,8 +8,19 @@
   width: 100vw;
   height: 100vh;
   pointer-events: none;
-  z-index: 9999;
+  z-index: var(--z-celebration, 9999);
   display: none;
+}
+
+/* Toast 始终位于抽屉与弹层之上 */
+.note-undo-toast {
+  z-index: var(--z-toast, 1400);
+}
+
+.btn-svg-ico {
+  display: inline-block;
+  flex-shrink: 0;
+  vertical-align: -2px;
 }
 
 /* 左上角篮球 Logo 隐藏连点投篮小彩蛋 */
@@ -598,7 +609,7 @@ tr.note-row-rainbow.is-holo-flash td {
 }
 
 [data-theme="dark"] .modal-dialog.fb-dialog {
-  box-shadow: 0 22px 48px rgba(4, 9, 20, 0.72), 3px 3px 0 rgba(4, 9, 20, 0.85);
+  box-shadow: 0 20px 44px rgba(4, 9, 20, 0.62), 0 2px 8px rgba(4, 9, 20, 0.36);
 }
 
 .fb-head {
@@ -1181,5 +1192,103 @@ tr.note-row-rainbow.is-holo-flash td {
     width: 100%;
     justify-content: flex-end;
   }
+}
+
+/* ==========================================================================
+   非阻塞轻量确认弹层（showInlineConfirm · 冷灰蓝日/夜双适配）
+   ========================================================================== */
+.hc-confirm-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-modal, 1200);
+  background: rgba(16, 27, 51, 0.42);
+  backdrop-filter: blur(3px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  opacity: 0;
+  transition: opacity 150ms var(--ease-snappy);
+}
+
+.hc-confirm-backdrop.is-open {
+  opacity: 1;
+}
+
+.hc-confirm-dialog {
+  width: min(420px, 100%);
+  background: var(--surface);
+  color: var(--text);
+  border: var(--card-border);
+  border-radius: 14px;
+  box-shadow: 0 18px 42px rgba(16, 27, 51, 0.22), 0 2px 8px rgba(16, 27, 51, 0.08);
+  padding: 18px 20px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  opacity: 0;
+  transform: translateY(8px) scale(0.97);
+  transition: transform 180ms var(--ease-spring), opacity 150ms var(--ease-snappy);
+}
+
+[data-theme="dark"] .hc-confirm-dialog {
+  box-shadow: 0 20px 44px rgba(4, 9, 20, 0.62), 0 2px 8px rgba(4, 9, 20, 0.36);
+}
+
+.hc-confirm-backdrop.is-open .hc-confirm-dialog {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+
+.hc-confirm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.hc-confirm-title {
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 800;
+  color: var(--text);
+  line-height: 1.3;
+}
+
+.hc-confirm-msg {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-muted);
+  line-height: 1.55;
+  word-break: break-word;
+}
+
+.hc-confirm-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.hc-confirm-danger-btn {
+  background: var(--red);
+  color: #ffffff;
+  border: 1.5px solid var(--anchor-border);
+  box-shadow: var(--anchor-shadow);
+  font-weight: 800;
+}
+
+.hc-confirm-danger-btn:hover {
+  background: var(--berry);
+  border-color: var(--anchor-border);
+  color: #ffffff;
+  transform: translate(-1px, -1px);
+  box-shadow: 3px 3px 0 var(--anchor-border);
+}
+
+.hc-confirm-danger-btn:active {
+  transform: translate(1px, 1px);
+  box-shadow: 1px 1px 0 var(--anchor-border);
 }
 

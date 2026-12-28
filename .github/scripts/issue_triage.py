@@ -13,10 +13,12 @@ issue_triage.py — HoopCoach GitHub Issue 自动分诊（Gemini Decision 2）+ 
      以及与最近 15 条 Issue 的逐条重复度（dup_<num>）；
    - 自带校准置信度：P0 需高置信度或强崩溃概率才响 `@here` 强提醒，低置信度自动挂 `needs-triage`；
    - 未配置 GEMINI_API_KEY 或接口临时抖动时，自动降级为确定性规则分诊，绝不拖垮 CI；
-4. 仅内部贴标 + 私有 Discord 分级推送，**绝不**自动在公开 Issue 下发 AI 客服回复：
+4. 默认仅内部贴标 + 私有 Discord 分级推送，**绝不**在普通 Issue 下发 AI 客服回复；仅对高置信重复单自动贴 `duplicate`、发固定温和中文归并/升级提示并关闭：
    - P0（紧急）：立刻推 Discord 强提醒（默认附 `@here`）
    - P1（高优）：推静音 Discord 卡片（无 `@`，可通过 NOTIFY_P1_IMMEDIATE=false 并入周报）
    - P2 / P3（常规/低优）：静默贴标排队，0 弹窗打扰，统一进定期巡检简报；
+   - 高置信重复（`duplicate_prob >= 0.88` 或 5 分钟内连点）：自动归并关闭并静音（命中已闭单但非旧版时防误杀，保留开启）
+   - 中置信疑重（`0.75 <= duplicate_prob < 0.88`）：保守不关单，周报折叠缩进至主单下方；
 5. 支持 `triage`（单条实时分诊/干跑）与 `digest`（全部 open Issue 分级周报）两种模式。
 """
 
@@ -73,6 +75,10 @@ AUX_LABELS: dict[str, dict[str, str]] = {
     "old-version": {
         "color": "fef2c0",
         "description": "客户端版本落后于最新 Release",
+    },
+    "duplicate": {
+        "color": "cfd3d7",
+        "description": "已确认与已有 Issue 重复并自动归并关闭",
     },
     "possible-duplicate": {
         "color": "d876e3",
@@ -139,10 +145,42 @@ CATEGORY_CRITERIA: dict[str, str] = {
 }
 
 DUP_PROB_THRESHOLD = 0.75
+AUTO_CLOSE_DUP_PROB = 0.88
+RAPID_DUP_WINDOW_SECONDS = 300
+MULTI_REPORT_P1_THRESHOLD = 3
 P0_MIN_CONFIDENCE = 0.65
 P0_MIN_BLOCKING_PROB = 0.70
 LOW_CONFIDENCE_THRESHOLD = 0.55
 MAX_DUP_CANDIDATES = 15
+
+_GENERIC_FALLBACK_TITLES: frozenset[str] = frozenset(
+    {
+        "新剧本适配问题",
+        "角标显示或位置异常",
+        "策略建议反馈",
+        "识别或战绩统计异常",
+        "功能改进建议",
+        "问题反馈",
+        "程序运行异常上报",
+    }
+)
+_PLACEHOLDER_DESCRIPTIONS: frozenset[str] = frozenset(
+    {
+        "（未填写详细描述）",
+        "(未填写详细描述)",
+        "（见截图/诊断包）",
+        "(见截图/诊断包)",
+        "（请简述触发场景与期望表现）",
+        "(请简述触发场景与期望表现)",
+        "（无正文）",
+        "(无正文)",
+    }
+)
+_PLUS_ONE_REF_RE = re.compile(r"\+1\s*同类上报[：:]\s*#(\d+)\b")
+_DUP_REF_IN_TEXT_RE = re.compile(
+    r"(?:疑似重复|重复|duplicate(?:\s+of)?|归并(?:追踪)?至|关联主单)\s*[`（(]?\s*#(\d+)\b",
+    re.IGNORECASE,
+)
 
 _SEMVER_RE = re.compile(r"v?(\d+)\.(\d+)(?:\.(\d+))?")
 _DETAILS_LOG_RE = re.compile(
@@ -208,6 +246,7 @@ class IssueSignals:
     author: str
     html_url: str
     existing_labels: list[str]
+    created_at: str = ""
     feedback_type: str = ""
     description: str = ""
     app_version: str = ""
@@ -236,6 +275,10 @@ class TriageDecision:
     reason: str
     duplicate_of: int = 0
     duplicate_prob: float = 0.0
+    duplicate_target_state: str = ""
+    is_rapid_duplicate: bool = False
+    dup_action: str = "none"
+    escalated_to_p1: bool = False
     similar_open_count: int = 1
     recommended_action: str = ""
     source: str = "decision2"  # "decision2" | "fallback"
@@ -331,6 +374,7 @@ def parse_issue_signals(issue: dict[str, Any], latest_release: str = "") -> Issu
         author=author,
         html_url=html_url,
         existing_labels=labels,
+        created_at=str(issue.get("created_at") or issue.get("createdAt") or "").strip(),
         latest_release=latest_release.strip(),
         is_from_app=("from-app" in label_set or "hoopcoach-feedback-bot" in author.lower()),
         is_auto_report=("auto-report" in label_set or "[自动报错]" in title),
@@ -430,6 +474,18 @@ def parse_issue_signals(issue: dict[str, Any], latest_release: str = "") -> Issu
     return sig
 
 
+def _extract_candidate_summary(item: dict[str, Any], max_len: int = 120) -> str:
+    """为查重候选 Issue 提取去模板噪音的单行精简正文摘要。"""
+    cand_sig = parse_issue_signals(item)
+    cleaned_desc = _IMG_URL_RE.sub("", cand_sig.description or "")
+    # 剥离可能残留的模板小节标题与代码块围栏
+    cleaned_desc = re.sub(r"(?m)^###\s+.*$", " ", cleaned_desc)
+    cleaned_desc = re.sub(r"```[\s\S]*?```", " ", cleaned_desc)
+    cleaned_desc = re.sub(r"\s+", " ", cleaned_desc).strip()
+    cand_sig.description = cleaned_desc
+    return _build_clean_player_excerpt(cand_sig, max_len=max_len)
+
+
 def build_decision_request(
     sig: IssueSignals,
     recent_issues: list[dict[str, Any]],
@@ -448,19 +504,31 @@ def build_decision_request(
         num = int(item.get("number") or 0)
         if not num or num in seen_nums:
             continue
+        item_state = str(item.get("state") or "open").lower()
+        item_labels = {x.lower() for x in _extract_label_names(item.get("labels"))}
+        item_reason = str(item.get("state_reason") or "").lower()
+        # 已关闭的 duplicate / not_planned 闭单并非「已修复」，绝不作为查重主单候选
+        if item_state == "closed" and ("duplicate" in item_labels or item_reason == "not_planned"):
+            continue
         seen_nums.add(num)
         candidates.append(item)
         if len(candidates) >= max_dup_candidates:
             break
+
+    cand_summaries: dict[int, str] = {}
+    for it in candidates:
+        num = int(it.get("number") or 0)
+        cand_summaries[num] = _extract_candidate_summary(it, max_len=120)
 
     text_body = sig.clean_text_for_ai
     if candidates:
         cand_lines = ["\n\n=== 近期仓库已有 Issue 列表（仅供逐条查重对照）==="]
         for it in candidates:
             num = int(it.get("number") or 0)
-            st = str(it.get("state") or "open").lower()
-            ttl = str(it.get("title") or "").strip()[:90]
-            cand_lines.append(f"- #{num} [{st}] {ttl}")
+            st = str(it.get("state") or "open").upper()
+            ttl = str(it.get("title") or "").strip()[:75]
+            summary = cand_summaries.get(num, "")
+            cand_lines.append(f"- #{num} [{st}] {ttl} | 摘要: {summary}")
         text_body += "\n".join(cand_lines)
 
     questions: dict[str, dict[str, Any]] = {
@@ -500,11 +568,14 @@ def build_decision_request(
 
     for it in candidates:
         num = int(it.get("number") or 0)
+        st = str(it.get("state") or "open").upper()
         ttl = str(it.get("title") or "").strip()[:75]
+        summary = cand_summaries.get(num, "")
         questions[f"dup_{num}"] = {
             "type": "noul",
             "instructions": (
-                f"上方这篇新 Issue 反馈的具体故障或策略诉求，是否与仓库已有 Issue #{num}（标题：「{ttl}」）"
+                f"上方这篇新 Issue 反馈的具体故障或策略诉求，是否与仓库已有 Issue #{num}"
+                f"（状态：{st}；标题：「{ttl}」；摘要：「{summary}」）"
                 "实质上指向同一个根因、同一个具体道具/角色机制漏洞或同一个程序 Bug？"
             ),
             "criteria": {
@@ -550,9 +621,11 @@ def parse_decision_response(
     blocking_prob = float(b_ans.get("noul") or 0.0)
     needs_info_prob = float(m_ans.get("noul") or 0.0)
 
-    # 解析并发逐条查重结果
+    # 解析并发逐条查重结果（优先选择早于当前单的 OPEN 主单或已修复 CLOSED 单，避免被更晚 OPEN 单遮蔽）
     best_dup_num = 0
     best_dup_prob = 0.0
+    best_dup_state = ""
+    best_dup_rank = -1
     similar_open_count = 1
     for it in candidates:
         num = int(it.get("number") or 0)
@@ -561,10 +634,15 @@ def parse_decision_response(
             continue
         prob = float(d_ans.get("noul") or 0.0)
         if prob >= DUP_PROB_THRESHOLD:
-            if prob > best_dup_prob:
+            st = str(it.get("state") or "open").lower()
+            is_valid_parent = (st != "open") or (sig.number <= 0) or (num < sig.number)
+            rank = 1 if is_valid_parent else 0
+            if (rank, prob) > (best_dup_rank, best_dup_prob):
+                best_dup_rank = rank
                 best_dup_prob = prob
                 best_dup_num = num
-            if str(it.get("state") or "open").lower() == "open":
+                best_dup_state = st
+            if st == "open":
                 similar_open_count += 1
 
     usage = resp_obj.get("usage") if isinstance(resp_obj.get("usage"), dict) else {}
@@ -588,6 +666,7 @@ def parse_decision_response(
         reason=reason,
         duplicate_of=best_dup_num,
         duplicate_prob=best_dup_prob,
+        duplicate_target_state=best_dup_state,
         similar_open_count=similar_open_count,
         recommended_action=PRIORITY_RECOMMENDED_ACTIONS.get(prio, "按队列排期处理"),
         source="decision2",
@@ -699,19 +778,127 @@ def fallback_rule_triage(sig: IssueSignals) -> TriageDecision:
     )
 
 
+def _normalize_dup_text(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip()).lower()
+
+
+def _strip_title_prefix(title: str) -> str:
+    return re.sub(r"^\[[^\]]+\]\s*", "", (title or "").strip()).strip()
+
+
+def detect_rapid_duplicate(
+    sig: IssueSignals,
+    recent_issues: list[dict[str, Any]],
+    window_seconds: int = RAPID_DUP_WINDOW_SECONDS,
+) -> dict[str, Any] | None:
+    """检测 5 分钟内同标题/正文连点重复单（严格仅归并至编号更小的更早主单，防双向互关与自引用）。"""
+    sig_dt = _parse_iso_dt(sig.created_at)
+    if sig_dt is None or sig.number <= 0:
+        return None
+
+    cur_title = _normalize_dup_text(_strip_title_prefix(sig.title))
+    cur_desc = _normalize_dup_text(sig.description)
+    if cur_desc in _PLACEHOLDER_DESCRIPTIONS:
+        cur_desc = ""
+    matches: list[dict[str, Any]] = []
+
+    for it in recent_issues:
+        cand_num = int(it.get("number") or 0)
+        if cand_num <= 0 or cand_num >= sig.number:
+            continue
+        cand_dt = _parse_iso_dt(str(it.get("created_at") or it.get("createdAt") or ""))
+        if cand_dt is None:
+            continue
+        delta = (sig_dt - cand_dt).total_seconds()
+        if delta < -5.0 or delta > float(window_seconds):
+            continue
+
+        cand_sig = parse_issue_signals(it)
+        cand_title = _normalize_dup_text(_strip_title_prefix(cand_sig.title))
+        cand_desc = _normalize_dup_text(cand_sig.description)
+        if cand_desc in _PLACEHOLDER_DESCRIPTIONS:
+            cand_desc = ""
+
+        is_same = False
+        if cur_desc and cand_desc:
+            if len(cur_desc) >= 4 and cur_desc == cand_desc:
+                is_same = True
+        else:
+            if (
+                cur_title
+                and len(cur_title) >= 4
+                and cur_title not in _GENERIC_FALLBACK_TITLES
+                and cur_title == cand_title
+            ):
+                is_same = True
+
+        if is_same:
+            matches.append(it)
+
+    if not matches:
+        return None
+
+    # 优先选最早且仍 OPEN、未标 duplicate 的主单，避免链式挂到中间连点单
+    def _sort_key(item: dict[str, Any]) -> tuple[int, int, int]:
+        st = str(item.get("state") or "open").lower()
+        lbls = {x.lower() for x in _extract_label_names(item.get("labels"))}
+        return (
+            0 if st == "open" else 1,
+            1 if "duplicate" in lbls else 0,
+            int(item.get("number") or 0),
+        )
+
+    matches.sort(key=_sort_key)
+    return matches[0]
+
+
 def apply_triage_guardrails(
     decision: TriageDecision,
     sig: IssueSignals,
     recent_issue_numbers: set[int] | None = None,
+    recent_issues: list[dict[str, Any]] | None = None,
+    auto_close_duplicates: bool = True,
 ) -> TriageDecision:
-    """对 Decision 2（或规则）分诊结果执行硬保护：置信度防误响铃、旧版降权、高频撞车升格与自动报错保底。"""
+    """对 Decision 2（或规则）分诊结果执行硬保护：置信度防误响铃、旧版降权、高频撞车升格、连点查重与三档重复防误杀。"""
     notes: list[str] = []
     prio = decision.priority if decision.priority in PRIORITY_ORDER else "P2"
+    recent_by_num: dict[int, dict[str, Any]] = {}
+    if recent_issues:
+        for it in recent_issues:
+            num = int(it.get("number") or 0)
+            if num > 0:
+                recent_by_num[num] = it
+        if recent_issue_numbers is None:
+            recent_issue_numbers = set(recent_by_num.keys())
+
     dup_of = int(decision.duplicate_of or 0)
     if dup_of == sig.number or (recent_issue_numbers is not None and dup_of not in recent_issue_numbers):
         dup_of = 0
 
+    dup_prob = float(decision.duplicate_prob or 0.0) if dup_of > 0 else 0.0
+    is_rapid_dup = bool(decision.is_rapid_duplicate)
     sim_cnt = max(1, int(decision.similar_open_count or 1))
+    dup_target_state = (decision.duplicate_target_state or "").lower()
+
+    # 0. 5 分钟内同标题/正文连点重复确定性兜底检测（即使走 fallback 或 AI 漏判也能秒抓）
+    if recent_issues:
+        rapid_hit = detect_rapid_duplicate(sig, recent_issues)
+        if rapid_hit is not None:
+            rapid_num = int(rapid_hit.get("number") or 0)
+            if rapid_num > 0 and rapid_num != sig.number:
+                dup_of = rapid_num
+                dup_prob = max(dup_prob, 1.0)
+                is_rapid_dup = True
+                dup_target_state = str(rapid_hit.get("state") or "open").lower()
+                if dup_target_state == "open":
+                    sim_cnt = max(sim_cnt, 2)
+                notes.append(f"5 分钟内同内容连点重复 #{dup_of}")
+
+    if dup_of > 0 and dup_of in recent_by_num:
+        dup_target_state = str(recent_by_num[dup_of].get("state") or "open").lower()
+    elif dup_of <= 0:
+        dup_target_state = ""
+
     low_conf = decision.source == "decision2" and decision.priority_confidence < LOW_CONFIDENCE_THRESHOLD
 
     # 1. P0 置信度防误报闸门：非自动报错且置信度/阻塞概率都偏低时降为 P1，避免半夜乱响 @here
@@ -746,8 +933,10 @@ def apply_triage_guardrails(
         notes.append("检测到 OCR 持续报错（>=50% 失败），升至 P1")
 
     # 4. 多个 Open Issue 同根因撞车（>=3 条），P2 自动升 P1 提醒集中关注
-    if sim_cnt >= 3 and prio == "P2" and not sig.is_outdated_version:
+    escalated_to_p1 = bool(decision.escalated_to_p1)
+    if sim_cnt >= MULTI_REPORT_P1_THRESHOLD and prio == "P2" and not sig.is_outdated_version:
         prio = "P1"
+        escalated_to_p1 = True
         notes.append(f"近期已有 {sim_cnt} 条同类未闭单，升至 P1")
 
     # 5. 客户端版本落后于最新 Release：非高置信度 P0 自动降一级（最低 P3）并打 old-version
@@ -762,23 +951,90 @@ def apply_triage_guardrails(
             prio = "P3"
             notes.append(f"旧版本 {sig.app_version} < {sig.latest_release}，P2 降为 P3")
 
+    # 6. 三档分级重复自动处置判定（防误杀核心边界）
+    dup_action = "none"
+    dup_label = ""
+    dup_target_item = recent_by_num.get(dup_of) if dup_of > 0 else None
+    dup_target_labels = (
+        {x.lower() for x in _extract_label_names(dup_target_item.get("labels"))}
+        if isinstance(dup_target_item, dict)
+        else set()
+    )
+    dup_target_reason = (
+        str(dup_target_item.get("state_reason") or "").lower()
+        if isinstance(dup_target_item, dict)
+        else ""
+    )
+    if dup_of > 0:
+        is_high_conf_dup = is_rapid_dup or dup_prob >= AUTO_CLOSE_DUP_PROB
+        if is_high_conf_dup:
+            if dup_target_state == "closed":
+                if "duplicate" in dup_target_labels or dup_target_reason == "not_planned":
+                    dup_action = "mark_possible_duplicate"
+                    dup_label = "possible-duplicate"
+                    notes.append(f"目标闭单 #{dup_of} 为 duplicate/not_planned 非修复关闭，保守不自动关单")
+                elif sig.is_outdated_version:
+                    if auto_close_duplicates:
+                        dup_action = "auto_close_outdated_closed"
+                        dup_label = "duplicate"
+                        notes.append(f"旧版高置信重复已闭单 #{dup_of}，自动归并关闭")
+                    else:
+                        dup_action = "mark_possible_duplicate"
+                        dup_label = "possible-duplicate"
+                else:
+                    # 主单已 CLOSED 但新单非旧版本 -> 疑似新版回归复发，严禁误杀关单
+                    dup_action = "keep_open_possible_regression"
+                    dup_label = "possible-duplicate"
+                    notes.append(f"高置信匹配已闭单 #{dup_of} 但非旧版本，疑似回归复发，保守保留开启")
+            elif dup_target_state == "open":
+                if sig.number > 0 and dup_of >= sig.number:
+                    dup_action = "mark_possible_duplicate"
+                    dup_label = "possible-duplicate"
+                    notes.append(f"目标未闭单 #{dup_of} 编号不早于当前单 #{sig.number}，保守不自动关单防并发互关")
+                elif auto_close_duplicates:
+                    dup_action = "auto_close_open_merge"
+                    dup_label = "duplicate"
+                    notes.append(f"高置信重复未闭主单 #{dup_of}，自动归并关闭")
+                else:
+                    dup_action = "mark_possible_duplicate"
+                    dup_label = "possible-duplicate"
+            else:
+                dup_action = "mark_possible_duplicate"
+                dup_label = "possible-duplicate"
+        else:
+            dup_action = "mark_possible_duplicate"
+            dup_label = "possible-duplicate"
+
     labels_to_add = [f"priority:{prio}"]
     if sig.is_outdated_version:
         labels_to_add.append("old-version")
-    if dup_of > 0:
-        labels_to_add.append("possible-duplicate")
+    if dup_label:
+        labels_to_add.append(dup_label)
     if decision.source == "fallback" or low_conf:
         labels_to_add.append("needs-triage")
 
     decision.priority = prio
     decision.duplicate_of = dup_of
+    decision.duplicate_prob = dup_prob
+    decision.duplicate_target_state = dup_target_state
+    decision.is_rapid_duplicate = is_rapid_dup
+    decision.dup_action = dup_action
+    decision.escalated_to_p1 = escalated_to_p1
     decision.similar_open_count = sim_cnt
     decision.labels_to_add = labels_to_add
     decision.guardrail_notes = notes
     decision.recommended_action = (
-        "确认最新版是否已修，周清时提醒升级"
-        if sig.is_outdated_version and prio in ("P2", "P3")
-        else PRIORITY_RECOMMENDED_ACTIONS.get(prio, decision.recommended_action)
+        f"已自动归并至 #{dup_of} 并关闭"
+        if dup_action in ("auto_close_outdated_closed", "auto_close_open_merge")
+        else (
+            f"核查是否与 #{dup_of} 回归复发"
+            if dup_action == "keep_open_possible_regression"
+            else (
+                "确认最新版是否已修，周清时提醒升级"
+                if sig.is_outdated_version and prio in ("P2", "P3")
+                else PRIORITY_RECOMMENDED_ACTIONS.get(prio, decision.recommended_action)
+            )
+        )
     )
     if notes:
         suffix = "（" + "；".join(notes) + "）"
@@ -850,6 +1106,36 @@ class GitHubClient:
                 if exc.code != 422:
                     raise
 
+    def list_comments(self, issue_number: int, per_page: int = 100) -> list[dict[str, Any]]:
+        q = urllib.parse.urlencode({"per_page": min(100, max(1, per_page))})
+        items = self._request("GET", f"issues/{int(issue_number)}/comments?{q}")
+        if not isinstance(items, list):
+            return []
+        return [it for it in items if isinstance(it, dict)]
+
+    def has_comment_containing(
+        self,
+        issue_number: int,
+        marker: str,
+        comments: list[dict[str, Any]] | None = None,
+    ) -> bool:
+        target = (marker or "").strip()
+        if not target:
+            return False
+        rows = comments if comments is not None else self.list_comments(issue_number)
+        return any(target in str(c.get("body") or "") for c in rows)
+
+    def post_comment(self, issue_number: int, body: str) -> dict[str, Any]:
+        obj = self._request("POST", f"issues/{int(issue_number)}/comments", {"body": body})
+        return obj if isinstance(obj, dict) else {}
+
+    def close_issue(self, issue_number: int, state_reason: str = "not_planned") -> dict[str, Any]:
+        payload: dict[str, Any] = {"state": "closed"}
+        if state_reason:
+            payload["state_reason"] = state_reason
+        obj = self._request("PATCH", f"issues/{int(issue_number)}", payload)
+        return obj if isinstance(obj, dict) else {}
+
     def apply_priority_labels(
         self,
         issue_number: int,
@@ -865,6 +1151,54 @@ class GitHubClient:
         return final_labels
 
 
+def build_duplicate_comments(
+    sig: IssueSignals,
+    decision: TriageDecision,
+) -> tuple[str, str]:
+    """按重复处置档位生成 (新单评论, 主单追加引用评论)；无需评论处返回空串。"""
+    orig = int(decision.duplicate_of or 0)
+    if orig <= 0 or orig == sig.number:
+        return "", ""
+    if decision.dup_action == "auto_close_outdated_closed":
+        return (
+            f"该问题已在最新版修复并归档至 #{orig}，重启软件即可自动热更新体验，感谢反馈！",
+            "",
+        )
+    if decision.dup_action == "auto_close_open_merge":
+        return (
+            f"已自动归并追踪至 #{orig}，你附带的截图与状态快照会继续保留供排查，感谢反馈！",
+            f"+1 同类上报：#{sig.number}",
+        )
+    return "", ""
+
+
+def count_prior_plus_one_reports(
+    parent_comments: list[dict[str, Any]],
+    *,
+    exclude_issue: int = 0,
+) -> int:
+    """统计主单已有评论里不同 Issue 的 `+1 同类上报：#N` 引用数。"""
+    seen: set[int] = set()
+    for c in parent_comments:
+        body = str(c.get("body") or "")
+        for m in _PLUS_ONE_REF_RE.finditer(body):
+            ref = int(m.group(1))
+            if ref > 0 and ref != exclude_issue:
+                seen.add(ref)
+    return len(seen)
+
+
+def has_plus_one_reference(
+    parent_comments: list[dict[str, Any]],
+    child_issue_number: int,
+) -> bool:
+    """检查主单评论中是否已存在针对 `#child_issue_number` 的精确 `+1 同类上报` 引用（防 #4 误匹配 #45）。"""
+    if child_issue_number <= 0:
+        return False
+    pat = re.compile(rf"\+1\s*同类上报[：:]\s*#{int(child_issue_number)}(?!\d)")
+    return any(pat.search(str(c.get("body") or "")) for c in parent_comments)
+
+
 def should_notify_discord(priority: str, notify_p1_immediate: bool = True) -> bool:
     p = priority.upper()
     if p == "P0":
@@ -872,6 +1206,20 @@ def should_notify_discord(priority: str, notify_p1_immediate: bool = True) -> bo
     if p == "P1":
         return bool(notify_p1_immediate)
     return False
+
+
+def should_notify_discord_for_decision(
+    decision: TriageDecision,
+    notify_p1_immediate: bool = True,
+) -> bool:
+    """结合分级重复自动处置策略判断是否应实时推送 Discord。"""
+    if decision.dup_action == "auto_close_outdated_closed":
+        return False
+    if decision.dup_action == "auto_close_open_merge":
+        if decision.escalated_to_p1:
+            return should_notify_discord("P1", notify_p1_immediate)
+        return False
+    return should_notify_discord(decision.priority, notify_p1_immediate)
 
 
 def build_triage_discord_payload(
@@ -914,9 +1262,18 @@ def build_triage_discord_payload(
 
     extra_notes: list[str] = []
     if decision.duplicate_of > 0:
-        extra_notes.append(f"疑似重复 `#{decision.duplicate_of}` ({decision.duplicate_prob:.0%})")
+        if decision.dup_action == "auto_close_open_merge":
+            extra_notes.append(f"已自动归并至 `#{decision.duplicate_of}` ({decision.duplicate_prob:.0%})")
+        elif decision.dup_action == "keep_open_possible_regression":
+            extra_notes.append(f"高置信匹配已闭单 `#{decision.duplicate_of}` ({decision.duplicate_prob:.0%}，非旧版疑回归)")
+        else:
+            extra_notes.append(f"疑似重复 `#{decision.duplicate_of}` ({decision.duplicate_prob:.0%})")
     if decision.similar_open_count >= 2:
-        extra_notes.append(f"同类未闭单约 {decision.similar_open_count} 条")
+        extra_notes.append(
+            f"主单累计同类上报 {decision.similar_open_count} 条"
+            if decision.dup_action == "auto_close_open_merge"
+            else f"同类未闭单约 {decision.similar_open_count} 条"
+        )
     if sig.ocr_worker_error:
         extra_notes.append(f"OCR报错: `{sig.ocr_worker_error[:80]}`")
     if extra_notes:
@@ -976,17 +1333,133 @@ def _parse_iso_dt(ts: str) -> dt.datetime | None:
         return None
 
 
+def _extract_explicit_dup_parent(issue: dict[str, Any], valid_nums: set[int]) -> int:
+    num = int(issue.get("number") or 0)
+    raw_dup = issue.get("duplicate_of")
+    try:
+        cand = int(raw_dup or 0)
+    except (TypeError, ValueError):
+        cand = 0
+    if cand > 0 and cand != num and cand in valid_nums:
+        return cand
+
+    texts: list[str] = [str(issue.get("body") or "")]
+    comments = issue.get("comments")
+    if isinstance(comments, list):
+        for c in comments:
+            if isinstance(c, dict):
+                texts.append(str(c.get("body") or ""))
+            elif isinstance(c, str):
+                texts.append(c)
+    for txt in texts:
+        for m in _DUP_REF_IN_TEXT_RE.finditer(txt):
+            cand = int(m.group(1))
+            if cand > 0 and cand != num and cand in valid_nums:
+                return cand
+    return 0
+
+
+def _text_bigrams(text: str) -> set[str]:
+    clean = re.sub(r"[^\w\u4e00-\u9fff]+", "", (text or "").lower())
+    if len(clean) < 2:
+        return {clean} if clean else set()
+    return {clean[i : i + 2] for i in range(len(clean) - 1)}
+
+
+def _guess_dup_parent_by_similarity(
+    issue: dict[str, Any],
+    root_candidates: list[dict[str, Any]],
+) -> int:
+    num = int(issue.get("number") or 0)
+    title_clean = _strip_title_prefix(str(issue.get("title") or ""))
+    summary = _extract_candidate_summary(issue, max_len=120)
+    grams = _text_bigrams(f"{title_clean} {summary}")
+    if not grams:
+        return 0
+
+    best_num = 0
+    best_score = 0.0
+    for cand in root_candidates:
+        cnum = int(cand.get("number") or 0)
+        if cnum <= 0 or cnum >= num:
+            continue
+        ctitle = _strip_title_prefix(str(cand.get("title") or ""))
+        csummary = _extract_candidate_summary(cand, max_len=120)
+        cgrams = _text_bigrams(f"{ctitle} {csummary}")
+        if not cgrams:
+            continue
+        union = len(grams | cgrams)
+        score = len(grams & cgrams) / float(union) if union else 0.0
+        # 标题互含（处理玩家长标题被截断成 `…`）
+        t1 = title_clean.rstrip("….").strip().lower()
+        t2 = ctitle.rstrip("….").strip().lower()
+        if len(t1) >= 6 and len(t2) >= 6 and (t1 in t2 or t2 in t1):
+            score = max(score, 0.90)
+        if score > best_score:
+            best_score = score
+            best_num = cnum
+
+    return best_num if best_score >= 0.35 else 0
+
+
 def build_digest_discord_payload(
     open_issues: list[dict[str, Any]],
     repo: str = DEFAULT_REPO,
     now_utc: dt.datetime | None = None,
     stale_days: int = 14,
+    duplicate_map: dict[int, int] | None = None,
 ) -> dict[str, Any] | None:
-    """汇总全部 Open Issue，生成按 P0→P1→P2→P3 分组的定期清理简报。"""
+    """汇总全部 Open Issue，生成按 P0→P1→P2→P3 分组的定期清理简报（中置信疑重自动折叠缩进到主单下方）。"""
     if not open_issues:
         return None
 
     now = now_utc or dt.datetime.now(dt.timezone.utc)
+    by_num: dict[int, dict[str, Any]] = {}
+    for it in open_issues:
+        num = int(it.get("number") or 0)
+        if num > 0:
+            by_num[num] = it
+    valid_nums = set(by_num.keys())
+
+    # 识别可折叠的 possible-duplicate 条目及其关联主单
+    non_dup_roots = [
+        it
+        for it in open_issues
+        if "possible-duplicate" not in _extract_label_names(it.get("labels"))
+    ]
+    raw_parent: dict[int, int] = {}
+    for it in open_issues:
+        num = int(it.get("number") or 0)
+        if num <= 0:
+            continue
+        lbls = _extract_label_names(it.get("labels"))
+        if "possible-duplicate" not in lbls:
+            continue
+        parent = 0
+        if duplicate_map and num in duplicate_map:
+            cand = int(duplicate_map[num] or 0)
+            if cand > 0 and cand != num and cand in valid_nums:
+                parent = cand
+        if parent <= 0:
+            parent = _extract_explicit_dup_parent(it, valid_nums)
+        if parent <= 0:
+            parent = _guess_dup_parent_by_similarity(it, non_dup_roots)
+        if parent > 0 and parent != num:
+            raw_parent[num] = parent
+
+    # 沿父链收敛至顶层主单（带防环保护）
+    folded_children: dict[int, list[dict[str, Any]]] = {}
+    folded_nums: set[int] = set()
+    for child_num, pnum in raw_parent.items():
+        cur = pnum
+        visited = {child_num}
+        while cur in raw_parent and raw_parent[cur] not in visited:
+            visited.add(cur)
+            cur = raw_parent[cur]
+        if cur != child_num and cur in by_num and cur not in raw_parent:
+            folded_children.setdefault(cur, []).append(by_num[child_num])
+            folded_nums.add(child_num)
+
     buckets: dict[str, list[dict[str, Any]]] = {
         "P0": [],
         "P1": [],
@@ -1000,9 +1473,11 @@ def build_digest_discord_payload(
     dup_count = 0
 
     for it in open_issues:
+        num = int(it.get("number") or 0)
         labels = _extract_label_names(it.get("labels"))
         prio = _extract_priority_from_labels(labels)
-        buckets[prio].append(it)
+        if num not in folded_nums:
+            buckets[prio].append(it)
 
         created = _parse_iso_dt(str(it.get("created_at") or it.get("createdAt") or ""))
         if created:
@@ -1052,6 +1527,27 @@ def build_digest_discord_payload(
                 tags.append("疑重")
             tag_str = f" `{'/'.join(tags)}`" if tags else ""
             lines.append(f"• [#{num}]({url}) {ttl}{tag_str}")
+            children = folded_children.get(num) or []
+            if children:
+                children_sorted = sorted(children, key=lambda c: int(c.get("number") or 0))
+                if len(children_sorted) == 1:
+                    ch = children_sorted[0]
+                    cnum = int(ch.get("number") or 0)
+                    curl = str(ch.get("html_url") or f"https://github.com/{repo}/issues/{cnum}")
+                    cttl = _strip_title_prefix(str(ch.get("title") or "").strip())
+                    if len(cttl) > 28:
+                        cttl = cttl[:27] + "…"
+                    lines.append(f"  └ 疑重: [#{cnum}]({curl}) {cttl}")
+                else:
+                    shown = children_sorted[:5]
+                    link_parts: list[str] = []
+                    for ch in shown:
+                        cnum = int(ch.get("number") or 0)
+                        curl = str(ch.get("html_url") or f"https://github.com/{repo}/issues/{cnum}")
+                        link_parts.append(f"[#{cnum}]({curl})")
+                    links = ", ".join(link_parts)
+                    more = " 等" if len(children_sorted) > 5 else ""
+                    lines.append(f"  └ 疑重({len(children_sorted)}): {links}{more}")
         if len(items) > max_items:
             lines.append(f"• … 还有 {len(items) - max_items} 条")
         val = "\n".join(lines)
@@ -1182,6 +1678,7 @@ def run_triage_mode(args: argparse.Namespace) -> int:
     discord_webhook = (os.environ.get("DISCORD_ISSUES_WEBHOOK") or "").strip()
     p0_mention = os.environ.get("DISCORD_P0_MENTION", "@here")
     notify_p1_immediate = _env_truthy("NOTIFY_P1_IMMEDIATE", default=True)
+    auto_close_duplicates = _env_truthy("AUTO_CLOSE_DUPLICATES", default=True)
     dry_run = bool(args.dry_run or _env_truthy("DRY_RUN", default=False))
 
     gh = GitHubClient(repo, gh_token)
@@ -1207,7 +1704,8 @@ def run_triage_mode(args: argparse.Namespace) -> int:
     recent_open = gh.list_issues(state="open", per_page=30)
     recent_closed = gh.list_issues(state="closed", per_page=15)
     recent_all = recent_open + recent_closed
-    recent_numbers = {int(it.get("number") or 0) for it in recent_all if it.get("number")}
+    recent_by_num = {int(it.get("number") or 0): it for it in recent_all if it.get("number")}
+    recent_numbers = set(recent_by_num.keys())
 
     sig = parse_issue_signals(issue_obj, latest_release=latest_release)
 
@@ -1221,7 +1719,55 @@ def run_triage_mode(args: argparse.Namespace) -> int:
         print("[issue-triage] 未配置 GEMINI_API_KEY，使用规则分诊兜底。")
         decision = fallback_rule_triage(sig)
 
-    decision = apply_triage_guardrails(decision, sig, recent_issue_numbers=recent_numbers)
+    decision = apply_triage_guardrails(
+        decision,
+        sig,
+        recent_issue_numbers=recent_numbers,
+        recent_issues=recent_all,
+        auto_close_duplicates=auto_close_duplicates,
+    )
+
+    new_comment, parent_comment = build_duplicate_comments(sig, decision)
+    parent_already_referenced = False
+    parent_should_escalate_p1 = False
+    parent_labels: list[str] = []
+
+    if (
+        decision.dup_action == "auto_close_open_merge"
+        and decision.duplicate_of > 0
+        and decision.duplicate_of != sig.number
+    ):
+        parent_issue = recent_by_num.get(decision.duplicate_of) or {}
+        parent_labels = _extract_label_names(parent_issue.get("labels"))
+        parent_prio = _extract_priority_from_labels(parent_labels)
+        parent_comments: list[dict[str, Any]] = []
+        try:
+            parent_comments = gh.list_comments(decision.duplicate_of)
+        except Exception as exc:
+            print(f"[issue-triage] 读取主单 #{decision.duplicate_of} 评论失败（将保守跳过计数）: {exc}", file=sys.stderr)
+        parent_already_referenced = has_plus_one_reference(parent_comments, sig.number)
+        prior_plus1 = count_prior_plus_one_reports(parent_comments, exclude_issue=sig.number)
+        total_reports = max(1 + prior_plus1 + 1, decision.similar_open_count)
+        decision.similar_open_count = total_reports
+
+        if parent_prio in ("P0", "P1") or decision.is_rapid_duplicate:
+            # 主单此前已处于高优，或仅为 5 分钟内手滑连点，不触发/重复触发升 P1 轰炸
+            decision.escalated_to_p1 = False
+        elif total_reports >= MULTI_REPORT_P1_THRESHOLD and not sig.is_outdated_version:
+            parent_should_escalate_p1 = True
+            decision.escalated_to_p1 = True
+            if decision.priority in ("P2", "P3"):
+                decision.priority = "P1"
+                decision.labels_to_add = [
+                    "priority:P1" if lbl.startswith("priority:") else lbl for lbl in decision.labels_to_add
+                ]
+            esc_note = f"主单 #{decision.duplicate_of} 累计已达 {total_reports} 人同类上报，自动升 P1"
+            if esc_note not in decision.guardrail_notes:
+                decision.guardrail_notes.append(esc_note)
+                decision.reason = f"{decision.reason}（{esc_note}）"
+
+    will_auto_close = decision.dup_action in ("auto_close_outdated_closed", "auto_close_open_merge")
+    will_notify_discord = should_notify_discord_for_decision(decision, notify_p1_immediate)
 
     result_preview = {
         "issue": sig.number,
@@ -1235,12 +1781,22 @@ def run_triage_mode(args: argparse.Namespace) -> int:
         "reason": decision.reason,
         "duplicate_of": decision.duplicate_of,
         "duplicate_prob": round(decision.duplicate_prob, 4),
+        "duplicate_target_state": decision.duplicate_target_state,
+        "is_rapid_duplicate": decision.is_rapid_duplicate,
+        "dup_action": decision.dup_action,
+        "auto_close_duplicates": auto_close_duplicates,
+        "will_auto_close": will_auto_close,
+        "auto_close_comment": new_comment,
+        "parent_comment": "" if parent_already_referenced else parent_comment,
+        "parent_already_referenced": parent_already_referenced,
+        "escalated_to_p1": decision.escalated_to_p1,
+        "parent_will_escalate_p1": parent_should_escalate_p1,
         "similar_open_count": decision.similar_open_count,
         "labels_to_add": decision.labels_to_add,
         "source": decision.source,
         "model": decision.model,
         "input_tokens": decision.input_tokens,
-        "will_notify_discord": should_notify_discord(decision.priority, notify_p1_immediate),
+        "will_notify_discord": will_notify_discord,
     }
     print(json.dumps(result_preview, indent=2, ensure_ascii=False))
 
@@ -1254,11 +1810,40 @@ def run_triage_mode(args: argparse.Namespace) -> int:
     if gh_token:
         final_labels = gh.apply_priority_labels(sig.number, existing_labels, decision.labels_to_add)
         print(f"[issue-triage] 已更新 #{sig.number} 标签: {final_labels}")
-    else:
-        print("[issue-triage] 未提供 GITHUB_TOKEN，跳过写回标签。")
 
-    notify_status = "静音排队（P2/P3 不实时推送）"
-    if should_notify_discord(decision.priority, notify_p1_immediate):
+        if will_auto_close:
+            if new_comment:
+                existing_new_comments: list[dict[str, Any]] = []
+                try:
+                    existing_new_comments = gh.list_comments(sig.number)
+                except Exception:
+                    existing_new_comments = []
+                if not gh.has_comment_containing(sig.number, new_comment, comments=existing_new_comments):
+                    gh.post_comment(sig.number, new_comment)
+                    print(f"[issue-triage] 已在 #{sig.number} 留言归并说明")
+            if str(issue_obj.get("state") or "open").lower() != "closed":
+                gh.close_issue(sig.number, state_reason="not_planned")
+                print(f"[issue-triage] 已自动关闭重复单 #{sig.number} (state_reason=not_planned)")
+            if (
+                parent_comment
+                and decision.duplicate_of > 0
+                and decision.duplicate_of != sig.number
+                and not parent_already_referenced
+            ):
+                gh.post_comment(decision.duplicate_of, parent_comment)
+                print(f"[issue-triage] 已在主单 #{decision.duplicate_of} 追加引用: {parent_comment}")
+            if parent_should_escalate_p1 and decision.duplicate_of > 0 and decision.duplicate_of != sig.number:
+                parent_aux = [lbl for lbl in parent_labels if lbl in AUX_LABELS]
+                gh.apply_priority_labels(decision.duplicate_of, parent_labels, ["priority:P1"] + parent_aux)
+                print(f"[issue-triage] 主单 #{decision.duplicate_of} 因多人同类上报自动升为 priority:P1")
+    else:
+        print("[issue-triage] 未提供 GITHUB_TOKEN，跳过写回标签与关单操作。")
+
+    if will_auto_close and not will_notify_discord:
+        notify_status = f"高置信重复已自动归并关闭至 `#{decision.duplicate_of}`（静音不推 Discord）"
+    else:
+        notify_status = "静音排队（P2/P3 不实时推送）"
+    if will_notify_discord:
         if discord_webhook:
             payload = build_triage_discord_payload(sig, decision, repo=repo, p0_mention=p0_mention)
             status = post_discord_webhook(discord_webhook, payload)
@@ -1274,6 +1859,7 @@ def run_triage_mode(args: argparse.Namespace) -> int:
             f"- **优先级**: `{decision.priority}` ({decision.source} / `{decision.model}` · 置信度 `{decision.priority_confidence:.0%}`)",
             f"- **反馈**: {decision.summary}",
             f"- **依据**: {decision.reason}",
+            f"- **重复处置**: `{decision.dup_action}`" + (f" (主单 `#{decision.duplicate_of}`)" if decision.duplicate_of else ""),
             f"- **标签**: {', '.join(f'`{x}`' for x in decision.labels_to_add)}",
             f"- **通知**: {notify_status}",
         ]

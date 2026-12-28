@@ -7,26 +7,6 @@
   gap: 16px;
 }
 
-/* 顶部导航 7 Tab 窄屏防挤爆 */
-@media (max-width: 1220px) {
-  .topbar-inner {
-    gap: 10px;
-    padding: 0 14px;
-  }
-  .main-nav {
-    overflow-x: auto;
-    max-width: 100%;
-    scrollbar-width: none;
-  }
-  .main-nav::-webkit-scrollbar {
-    display: none;
-  }
-  .nav-btn {
-    padding: 6px 10px;
-    font-size: 12.5px;
-  }
-}
-
 /* 顶部个人卡集总控面板 */
 .cs-hero-panel {
   display: flex;

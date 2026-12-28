@@ -8,8 +8,8 @@
 
 .plans-sidebar {
   position: sticky;
-  top: 76px;
-  max-height: calc(100vh - 96px);
+  top: calc(var(--topbar-h, 62px) + 12px);
+  max-height: calc(100vh - var(--topbar-h, 62px) - 34px);
   display: flex;
   flex-direction: column;
 }
@@ -19,7 +19,9 @@
   flex-direction: column;
   gap: 10px;
   overflow-y: auto;
-  padding-right: 2px;
+  padding: 2px 4px 24px 2px;
+  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 20px), transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 20px), transparent 100%);
 }
 
 .plan-card {
@@ -78,8 +80,24 @@
 .plan-card-meta {
   display: flex;
   justify-content: space-between;
+  align-items: center;
+  gap: 10px;
   font-size: 11px;
   color: var(--text-dim);
+  min-width: 0;
+}
+
+.plan-card-meta > :first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.plan-card-meta > :last-child:not(:first-child) {
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 .plan-doc-shell {
@@ -116,8 +134,8 @@
 
 .plan-chars-rail {
   position: sticky;
-  top: 76px;
-  max-height: calc(100vh - 96px);
+  top: calc(var(--topbar-h, 62px) + 12px);
+  max-height: calc(100vh - var(--topbar-h, 62px) - 34px);
   padding: 12px 10px;
   display: flex;
   flex-direction: column;
@@ -1229,6 +1247,9 @@
 }
 
 @media (max-width: 760px) {
+  .plan-doc-panel {
+    padding: 16px 14px;
+  }
   .char-banner-top-right {
     justify-content: flex-start;
   }

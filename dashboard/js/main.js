@@ -1,5 +1,19 @@
 import { state, hooks } from "./state.js";
-import { $, esc, setConnBadge, renderMarkdown, syncSlidingPill, syncAllSliders, triggerTempClass, showNoteUndoToast, swapContentSmoothly } from "./utils.js";
+import {
+  $,
+  esc,
+  setConnBadge,
+  renderMarkdown,
+  syncSlidingPill,
+  syncAllSliders,
+  triggerTempClass,
+  showNoteUndoToast,
+  swapContentSmoothly,
+  bindImeSafeInput,
+  openOverlayA11y,
+  closeOverlayA11y,
+  prefersReducedMotion,
+} from "./utils.js";
 import { apiGet, loadCoreData, computeBoxPoolFingerprint, invalidateCompatCache, scheduleCompatPrewarm } from "./api.js";
 import {
   isCelebrationEnabled,
@@ -87,19 +101,95 @@ import {
   renderQuickPicker,
 } from "./view_compat.js";
 
-function switchView(viewName) {
-  state.view = viewName;
+const _viewScrollY = new Map();
+
+function _isValidView(name) {
+  return Boolean(name && document.querySelector(`.nav-btn[data-view="${name}"]`));
+}
+
+function _resolveViewFromLocation() {
+  try {
+    const h = (window.location.hash || "").replace(/^#/, "").trim();
+    if (_isValidView(h)) return h;
+    const q = (new URLSearchParams(window.location.search || "").get("view") || "").trim();
+    if (_isValidView(q)) return q;
+  } catch (_) {}
+  return "";
+}
+
+function _syncNavScrollFade() {
+  const nav = document.querySelector(".main-nav");
+  if (!nav) return;
+  const overflowing = nav.scrollWidth > nav.clientWidth + 2;
+  nav.classList.toggle("is-overflowing", overflowing);
+  nav.classList.toggle("can-scroll-left", overflowing && nav.scrollLeft > 2);
+  nav.classList.toggle("can-scroll-right", overflowing && nav.scrollLeft + nav.clientWidth < nav.scrollWidth - 2);
+}
+
+function _syncViewHistory(viewName, { fromHistory = false, replaceHistory = false } = {}) {
+  if (fromHistory) return;
+  const targetHash = `#${viewName}`;
+  try {
+    if (replaceHistory) {
+      window.history.replaceState({ view: viewName }, "", targetHash);
+    } else if (window.location.hash !== targetHash) {
+      window.history.pushState({ view: viewName }, "", targetHash);
+    }
+  } catch (_) {
+    try {
+      if (window.location.hash !== targetHash) {
+        window.location.hash = targetHash;
+      }
+    } catch (__) {}
+  }
+}
+
+function switchView(viewName, opts = {}) {
+  const targetView = _isValidView(viewName) ? viewName : "overview";
+  const prevView = state.view;
+  const { fromHistory = false, replaceHistory = false, scrollTop = false } = opts || {};
+
+  if (prevView && prevView !== targetView) {
+    _viewScrollY.set(prevView, window.scrollY || window.pageYOffset || 0);
+  }
+
+  state.view = targetView;
+  let activeNavBtn = null;
   document.querySelectorAll(".nav-btn").forEach((btn) => {
-    const active = btn.dataset.view === viewName;
+    const active = btn.dataset.view === targetView;
     btn.classList.toggle("active", active);
     btn.setAttribute("aria-selected", active ? "true" : "false");
+    if (active) activeNavBtn = btn;
   });
   document.querySelectorAll(".view-panel").forEach((p) => {
-    p.classList.toggle("active", p.id === "view-" + viewName);
+    p.classList.toggle("active", p.id === "view-" + targetView);
   });
+
+  if (scrollTop) {
+    window.scrollTo({ top: 0, behavior: "auto" });
+  } else if (prevView !== targetView) {
+    const savedY = _viewScrollY.has(targetView) ? _viewScrollY.get(targetView) : 0;
+    window.scrollTo({ top: savedY, behavior: "auto" });
+  }
+
+  _syncViewHistory(targetView, { fromHistory, replaceHistory });
+
+  if (activeNavBtn && typeof activeNavBtn.scrollIntoView === "function") {
+    try {
+      activeNavBtn.scrollIntoView({
+        inline: "center",
+        block: "nearest",
+        behavior: prefersReducedMotion() ? "auto" : "smooth",
+      });
+    } catch (_) {}
+  }
+
   syncSlidingPill(document.querySelector(".main-nav"), ".nav-btn.active");
-  requestAnimationFrame(() => syncAllSliders(true));
-  if (viewName === "overview") {
+  requestAnimationFrame(() => {
+    syncAllSliders(true);
+    _syncNavScrollFade();
+  });
+  if (targetView === "overview") {
     requestAnimationFrame(() => playFreshOverviewCelebrationIfVisible());
     if (state.online && state.rosterLiveScan && state.rosterLiveScan.active && !state.rosterLiveScan.timer) {
       pollRosterLiveScan();
@@ -109,7 +199,7 @@ function switchView(viewName) {
       refreshDailyProgressSilently();
     }
   }
-  if (viewName === "runs") {
+  if (targetView === "runs") {
     if (!state.selectedRunId && state.overview && state.overview.runs.length) {
       const latest = state.overview.runs[state.overview.runs.length - 1];
       selectRun(latest.run_id);
@@ -119,7 +209,7 @@ function switchView(viewName) {
   } else {
     cancelRunsPrefetch();
   }
-  if (viewName === "box") {
+  if (targetView === "box") {
     ensurePlannerReady(false);
     requestAnimationFrame(() => playFreshRainbowNoteCelebrationIfVisible());
     if (state.online && state.equipLiveScan.active && !state.equipLiveScan.timer) {
@@ -134,18 +224,24 @@ function switchView(viewName) {
     _clearEquipLiveTimer();
     _clearNoteLiveTimer();
   }
-  if (viewName === "compat") {
+  if (targetView === "compat") {
     ensureCompatReady();
   }
-  if (viewName === "plans") {
+  if (targetView === "plans") {
     renderPlansView();
   }
-  if (viewName === "battles") {
+  if (targetView === "battles") {
     hooks.ensureBattlesReady?.();
   }
-  if (viewName === "card_swap") {
+  if (targetView === "card_swap") {
     ensureCardSwapReady();
   }
+}
+
+function _formatPlanShortSource(relPath) {
+  const raw = String(relPath || "").trim();
+  if (!raw) return "";
+  return raw.replace(/^(?:data\/plans|docs)\//i, "");
 }
 
 function renderPlansView() {
@@ -179,8 +275,8 @@ function renderPlansView() {
         <div class="plan-card-title">${esc(p.title)}</div>
         <div class="plan-card-summary">${esc(p.summary || "")}</div>
         <div class="plan-card-meta">
-          <span>${esc(p.rel_path)}</span>
-          <span>${esc(p.updated_at)}</span>
+          <span class="plan-card-src" title="${esc(p.rel_path)}">${esc(_formatPlanShortSource(p.rel_path))}</span>
+          <span class="plan-card-date">${esc(p.updated_at)}</span>
         </div>
       </div>
     `;
@@ -373,6 +469,10 @@ function openSettingsDrawer() {
   state.settingsDrawerOpen = true;
   backdrop.classList.remove("hidden");
   backdrop.setAttribute("aria-hidden", "false");
+  openOverlayA11y(backdrop, {
+    focusTarget: $("btn-settings-drawer-close"),
+    triggerEl: btn,
+  });
   requestAnimationFrame(() => {
     backdrop.classList.add("open");
     syncSlidingPill($("setting-theme-seg"), ".seg-btn.active", { immediate: true });
@@ -392,6 +492,7 @@ function closeSettingsDrawer() {
     btn.classList.remove("is-open");
   }
   if (!backdrop) return;
+  closeOverlayA11y(backdrop);
   backdrop.classList.remove("open");
   backdrop.setAttribute("aria-hidden", "true");
   setTimeout(() => {
@@ -577,9 +678,25 @@ function bindEvents() {
     });
   });
 
+  const mainNav = document.querySelector(".main-nav");
+  if (mainNav) {
+    mainNav.addEventListener("scroll", _syncNavScrollFade, { passive: true });
+  }
+
+  const handleHistoryNav = (e) => {
+    const fromState = e && e.state && e.state.view;
+    const resolved = _isValidView(fromState) ? fromState : (_resolveViewFromLocation() || "overview");
+    if (resolved !== state.view) {
+      switchView(resolved, { fromHistory: true });
+    }
+  };
+  window.addEventListener("popstate", handleHistoryNav);
+  window.addEventListener("hashchange", handleHistoryNav);
+
   let resizeTimer = null;
   window.addEventListener("resize", () => {
     syncAllSliders(true);
+    _syncNavScrollFade();
     if (state.view !== "overview") return;
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => renderTrendChart(), 120);
@@ -616,7 +733,7 @@ function bindEvents() {
   if (btnExportDiag) {
     btnExportDiag.addEventListener("click", () => {
       if (!state.online) {
-        alert("当前为离线静态快照模式，请通过桌面控制台启动本地作战室后再导出诊断包。");
+        showNoteUndoToast("当前为离线静态快照模式，请通过桌面控制台启动本地作战室后再导出诊断包");
         return;
       }
       window.location.href = "/api/export-diag";
@@ -755,10 +872,10 @@ function bindEvents() {
   });
 
   // 单局筛选
-  $("run-search").addEventListener("input", (e) => {
-    state.runSearch = e.target.value;
+  bindImeSafeInput($("run-search"), (val) => {
+    state.runSearch = val;
     renderRunsList();
-  });
+  }, 160);
   const runChapterEl = $("run-chapter-filter");
   if (runChapterEl) {
     runChapterEl.addEventListener("change", (e) => {
@@ -854,10 +971,10 @@ function bindEvents() {
       renderBoxSubTab();
     });
   }
-  $("box-search").addEventListener("input", (e) => {
-    state.boxSearch = e.target.value;
+  bindImeSafeInput($("box-search"), (val) => {
+    state.boxSearch = val;
     renderBoxSubTab();
-  });
+  }, 160);
 
   // 相性查询沙盒与工作台控制
   $("btn-compat-autofill").addEventListener("click", () => {
@@ -881,11 +998,29 @@ function bindEvents() {
     state.compatSlotB = null;
     renderCompatView();
   });
-  $("compat-mode-seg").querySelectorAll("[data-cmode]").forEach((b) => {
+  const compatModeBtns = [...$("compat-mode-seg").querySelectorAll("[data-cmode]")];
+  compatModeBtns.forEach((b, idx) => {
     b.addEventListener("click", () => {
       if (b.dataset.cmode === state.compatSubMode) return;
       state.compatSubMode = b.dataset.cmode;
       renderCompatView();
+    });
+    b.addEventListener("keydown", (e) => {
+      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
+      e.preventDefault();
+      let nextIdx = idx;
+      if (e.key === "ArrowRight") nextIdx = (idx + 1) % compatModeBtns.length;
+      else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + compatModeBtns.length) % compatModeBtns.length;
+      else if (e.key === "Home") nextIdx = 0;
+      else if (e.key === "End") nextIdx = compatModeBtns.length - 1;
+      const target = compatModeBtns[nextIdx];
+      if (target) {
+        target.focus();
+        if (target.dataset.cmode !== state.compatSubMode) {
+          state.compatSubMode = target.dataset.cmode;
+          renderCompatView();
+        }
+      }
     });
   });
 
@@ -905,10 +1040,10 @@ function bindEvents() {
       $("picker-search-input").focus();
     });
   });
-  $("picker-search-input").addEventListener("input", (e) => {
-    state.picker.search = e.target.value;
+  bindImeSafeInput($("picker-search-input"), (val) => {
+    state.picker.search = val;
     renderQuickPicker();
-  });
+  }, 120);
   $("picker-search-input").addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
       const items = getPickerFilteredItems();
@@ -921,8 +1056,51 @@ function bindEvents() {
       }
     }
   });
+
+  const isTextInputTarget = (el) => {
+    if (!el || !(el instanceof HTMLElement)) return false;
+    if (el.isContentEditable) return true;
+    const tag = el.tagName;
+    if (tag === "TEXTAREA" || tag === "SELECT") return true;
+    if (tag === "INPUT") {
+      const t = (el.type || "text").toLowerCase();
+      return !["checkbox", "radio", "button", "submit", "reset"].includes(t);
+    }
+    return false;
+  };
+
+  const hasOpenOverlay = () => (
+    isFeedbackModalOpen()
+    || Boolean(state.picker.open)
+    || Boolean(state.settingsDrawerOpen)
+    || Boolean(state.liveDrawerOpen)
+    || Boolean(document.querySelector(".hc-confirm-backdrop.is-open"))
+  );
+
+  const focusCurrentViewSearch = () => {
+    let target = null;
+    if (state.view === "runs") {
+      target = $("run-search");
+    } else if (state.view === "battles") {
+      target = state.battlesView === "char" ? $("battle-char-filter-inp") : $("battle-search-input");
+    } else if (state.view === "box") {
+      target = $("box-search");
+    } else if (state.view === "compat") {
+      target = $("compat-fwd-search");
+    } else if (state.view === "overview") {
+      target = $("roster-kw-filter");
+    }
+    if (target && target.getClientRects().length > 0 && !target.closest(".hc-collapse:not(.is-open)")) {
+      target.focus();
+      if (typeof target.select === "function") target.select();
+      return true;
+    }
+    return false;
+  };
+
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
+      if (document.querySelector(".hc-confirm-backdrop.is-open")) return;
       if (isFeedbackModalOpen()) {
         closeFeedbackModal();
       } else if (state.picker.open) {
@@ -931,6 +1109,47 @@ function bindEvents() {
         closeSettingsDrawer();
       } else if (state.liveDrawerOpen) {
         closeLiveDrawer();
+      }
+      return;
+    }
+
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && String(e.key || "").toLowerCase() === "k") {
+      if (isFeedbackModalOpen() || document.querySelector(".hc-confirm-backdrop.is-open")) return;
+      if (state.picker.open) {
+        e.preventDefault();
+        closeQuickPicker();
+        return;
+      }
+      if (state.view === "runs" || state.view === "battles") {
+        if (focusCurrentViewSearch()) {
+          e.preventDefault();
+        }
+        return;
+      }
+      e.preventDefault();
+      if (state.settingsDrawerOpen) closeSettingsDrawer();
+      if (state.liveDrawerOpen) closeLiveDrawer();
+      const inCompat = state.view === "compat";
+      openQuickPicker({
+        target: inCompat ? "core" : "planner",
+        title: inCompat ? "极速切换主力 C" : "极速选人 · 直达配装",
+        allowNotes: false,
+        currentId: inCompat ? state.compatCoreId : state.plannerCharId,
+        onPick: (picked) => {
+          if (!picked || !picked.char) return;
+          if (inCompat) {
+            openCompatForCore(picked.char.id);
+          } else {
+            openPlannerForChar(picked.char.id, { manual: true, scrollTop: true });
+          }
+        },
+      });
+      return;
+    }
+
+    if (e.key === "/" && !e.ctrlKey && !e.metaKey && !e.altKey && !isTextInputTarget(e.target) && !hasOpenOverlay()) {
+      if (focusCurrentViewSearch()) {
+        e.preventDefault();
       }
     }
   });
@@ -1334,21 +1553,20 @@ function boot() {
     }
     _pollLiveOnForeground();
   });
-  requestAnimationFrame(() => syncAllSliders(true));
+  requestAnimationFrame(() => {
+    syncAllSliders(true);
+    _syncNavScrollFade();
+  });
   if (document.fonts && document.fonts.ready) {
-    document.fonts.ready.then(() => syncAllSliders(true)).catch(() => {});
+    document.fonts.ready.then(() => {
+      syncAllSliders(true);
+      _syncNavScrollFade();
+    }).catch(() => {});
   }
-  const requestedView = (() => {
-    try {
-      const q = (new URLSearchParams(window.location.search || "").get("view") || "").trim();
-      const h = (window.location.hash || "").replace(/^#/, "").trim();
-      const cand = q || h;
-      if (cand && document.querySelector(`.nav-btn[data-view="${cand}"]`)) return cand;
-    } catch (_) {}
-    return "";
-  })();
+  const requestedView = _resolveViewFromLocation() || state.view || "overview";
+  _syncViewHistory(requestedView, { replaceHistory: true });
   if (requestedView && requestedView !== state.view) {
-    switchView(requestedView);
+    switchView(requestedView, { fromHistory: true, scrollTop: true });
   }
   loadCoreData().then(() => {
     if (state.view === "card_swap" && state.online) {

@@ -735,3 +735,382 @@ export function setVerticalCollapse(wrapEl, open, { immediate = false } = {}) {
     wrapEl.classList.remove("no-anim");
   }
 }
+
+/* ---------- 通用防抖、IME 安全输入、错误重试卡、弹层 A11y 与非阻塞确认框 ---------- */
+export function debounce(fn, wait = 160) {
+  let timer = null;
+  let lastArgs = null;
+  let lastCtx = null;
+  const delay = Math.max(0, Number(wait) || 0);
+
+  function debounced(...args) {
+    lastArgs = args;
+    lastCtx = this;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      const a = lastArgs;
+      const ctx = lastCtx;
+      lastArgs = null;
+      lastCtx = null;
+      fn.apply(ctx, a);
+    }, delay);
+  }
+
+  debounced.cancel = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    lastArgs = null;
+    lastCtx = null;
+  };
+
+  debounced.flush = () => {
+    if (!timer) return;
+    clearTimeout(timer);
+    timer = null;
+    const a = lastArgs;
+    const ctx = lastCtx;
+    lastArgs = null;
+    lastCtx = null;
+    fn.apply(ctx, a);
+  };
+
+  return debounced;
+}
+
+export function bindImeSafeInput(inputEl, onSearch, wait = 160) {
+  if (!inputEl || typeof onSearch !== "function") {
+    return () => {};
+  }
+  if (typeof inputEl._hcImeUnbind === "function") {
+    inputEl._hcImeUnbind();
+  }
+
+  let composing = false;
+  let lastCompVal = null;
+  let lastCompAt = 0;
+  let lastEmptyAt = 0;
+  const debounced = debounce((val) => {
+    onSearch(val);
+  }, wait);
+
+  const onCompositionStart = () => {
+    composing = true;
+    debounced.cancel();
+  };
+
+  const onCompositionEnd = () => {
+    composing = false;
+    debounced.cancel();
+    const val = String(inputEl.value == null ? "" : inputEl.value);
+    lastCompVal = val;
+    lastCompAt = Date.now();
+    onSearch(val);
+  };
+
+  const onInput = (e) => {
+    if (composing || (e && e.isComposing)) return;
+    const val = String(inputEl.value == null ? "" : inputEl.value);
+    if (val === "") {
+      debounced.cancel();
+      lastCompVal = null;
+      lastCompAt = 0;
+      lastEmptyAt = Date.now();
+      onSearch("");
+      return;
+    }
+    if (lastCompAt && Date.now() - lastCompAt < 60 && val === lastCompVal) {
+      lastCompAt = 0;
+      return;
+    }
+    debounced(val);
+  };
+
+  const onSearchEvent = () => {
+    if (composing) return;
+    const val = String(inputEl.value == null ? "" : inputEl.value);
+    if (val === "" && Date.now() - lastEmptyAt > 40) {
+      debounced.cancel();
+      lastEmptyAt = Date.now();
+      onSearch("");
+    }
+  };
+
+  inputEl.addEventListener("compositionstart", onCompositionStart);
+  inputEl.addEventListener("compositionend", onCompositionEnd);
+  inputEl.addEventListener("input", onInput);
+  inputEl.addEventListener("search", onSearchEvent);
+  inputEl.dataset.imeBound = "1";
+
+  const unbind = () => {
+    debounced.cancel();
+    inputEl.removeEventListener("compositionstart", onCompositionStart);
+    inputEl.removeEventListener("compositionend", onCompositionEnd);
+    inputEl.removeEventListener("input", onInput);
+    inputEl.removeEventListener("search", onSearchEvent);
+    delete inputEl.dataset.imeBound;
+    if (inputEl._hcImeUnbind === unbind) {
+      delete inputEl._hcImeUnbind;
+    }
+  };
+
+  inputEl._hcImeUnbind = unbind;
+  return unbind;
+}
+
+export function renderErrorRetryHtml(
+  message,
+  { retryAttr = 'data-retry-action="reload"', label = "重试", sub = "" } = {}
+) {
+  const safeMsg = esc(message || "加载失败，请稍后重试");
+  const safeSub = sub ? `<div class="hc-error-retry-sub">${esc(sub)}</div>` : "";
+  const safeLabel = esc(label || "重试");
+  const attrStr = String(retryAttr || 'data-retry-action="reload"').trim();
+  return `
+    <div class="hc-error-retry" role="alert">
+      <div class="hc-error-retry-body">
+        <div class="hc-error-retry-msg">${safeMsg}</div>
+        ${safeSub}
+      </div>
+      <button type="button" class="action-btn action-btn-sm hc-error-retry-btn" ${attrStr}>${safeLabel}</button>
+    </div>
+  `;
+}
+
+const _OVERLAY_FOCUSABLE_SELECTOR = [
+  "a[href]",
+  "area[href]",
+  "button:not([disabled])",
+  'input:not([disabled]):not([type="hidden"])',
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  "summary",
+  '[tabindex]:not([tabindex="-1"])',
+].join(", ");
+
+const _activeOverlays = new Map();
+let _savedBodyOverflow = "";
+let _savedBodyPaddingRight = "";
+
+function _getFocusableInOverlay(root) {
+  if (!root || typeof root.querySelectorAll !== "function") return [];
+  return [...root.querySelectorAll(_OVERLAY_FOCUSABLE_SELECTOR)].filter((el) => {
+    if (!el || el.disabled) return false;
+    if (el.getClientRects().length === 0) return false;
+    let cur = el;
+    while (cur && cur !== root) {
+      if (cur.hidden || cur.inert || (cur.classList && cur.classList.contains("hidden"))) {
+        return false;
+      }
+      cur = cur.parentElement;
+    }
+    return true;
+  });
+}
+
+function _isTopmostOverlay(overlayEl) {
+  if (!_activeOverlays.has(overlayEl)) return false;
+  let lastKey = null;
+  for (const k of _activeOverlays.keys()) lastKey = k;
+  return lastKey === overlayEl;
+}
+
+export function openOverlayA11y(overlayEl, { focusTarget = null, triggerEl = null } = {}) {
+  if (!overlayEl) return;
+
+  const focusResolved = () => {
+    if (!_activeOverlays.has(overlayEl)) return;
+    let target = null;
+    if (typeof focusTarget === "string") {
+      target = overlayEl.querySelector(focusTarget);
+    } else if (focusTarget instanceof HTMLElement) {
+      target = focusTarget;
+    }
+    if (!target || target.getClientRects().length === 0) {
+      const list = _getFocusableInOverlay(overlayEl);
+      target = list[0] || overlayEl;
+    }
+    if (target === overlayEl && !overlayEl.hasAttribute("tabindex")) {
+      overlayEl.setAttribute("tabindex", "-1");
+    }
+    try {
+      target.focus({ preventScroll: true });
+    } catch (_) {}
+  };
+
+  if (_activeOverlays.has(overlayEl)) {
+    const existing = _activeOverlays.get(overlayEl);
+    _activeOverlays.delete(overlayEl);
+    _activeOverlays.set(overlayEl, existing);
+    requestAnimationFrame(focusResolved);
+    return;
+  }
+
+  const prevTrigger = triggerEl instanceof HTMLElement
+    ? triggerEl
+    : (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+
+  if (_activeOverlays.size === 0 && document.body) {
+    _savedBodyOverflow = document.body.style.overflow;
+    _savedBodyPaddingRight = document.body.style.paddingRight;
+    const sbw = window.innerWidth - document.documentElement.clientWidth;
+    document.body.style.overflow = "hidden";
+    if (sbw > 0) {
+      document.body.style.paddingRight = `${sbw}px`;
+    }
+    document.body.classList.add("hc-scroll-locked");
+  }
+
+  const onKeydown = (e) => {
+    if (e.key !== "Tab") return;
+    if (!_isTopmostOverlay(overlayEl)) return;
+    const focusables = _getFocusableInOverlay(overlayEl);
+    if (!focusables.length) {
+      e.preventDefault();
+      if (!overlayEl.hasAttribute("tabindex")) overlayEl.setAttribute("tabindex", "-1");
+      try {
+        overlayEl.focus({ preventScroll: true });
+      } catch (_) {}
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement;
+    if (e.shiftKey) {
+      if (active === first || !overlayEl.contains(active)) {
+        e.preventDefault();
+        last.focus();
+      }
+    } else if (active === last || !overlayEl.contains(active)) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
+
+  document.addEventListener("keydown", onKeydown, true);
+  _activeOverlays.set(overlayEl, { triggerEl: prevTrigger, onKeydown });
+  requestAnimationFrame(focusResolved);
+}
+
+export function closeOverlayA11y(overlayEl) {
+  if (!overlayEl || !_activeOverlays.has(overlayEl)) return;
+  const entry = _activeOverlays.get(overlayEl);
+  _activeOverlays.delete(overlayEl);
+  document.removeEventListener("keydown", entry.onKeydown, true);
+
+  if (_activeOverlays.size === 0 && document.body) {
+    document.body.style.overflow = _savedBodyOverflow;
+    document.body.style.paddingRight = _savedBodyPaddingRight;
+    document.body.classList.remove("hc-scroll-locked");
+  }
+
+  const trig = entry.triggerEl;
+  if (trig && trig.isConnected && typeof trig.focus === "function") {
+    requestAnimationFrame(() => {
+      try {
+        if (trig.isConnected && trig.getClientRects().length > 0) {
+          trig.focus({ preventScroll: true });
+        }
+      } catch (_) {}
+    });
+  }
+}
+
+let _confirmUid = 0;
+
+export function showInlineConfirm({
+  title = "确认操作",
+  message = "",
+  confirmLabel = "确认",
+  cancelLabel = "取消",
+  danger = false,
+  triggerEl = null,
+} = {}) {
+  return new Promise((resolve) => {
+    _confirmUid += 1;
+    const titleId = `hc-confirm-title-${_confirmUid}`;
+    const msgId = `hc-confirm-msg-${_confirmUid}`;
+    const capturedTrigger = triggerEl instanceof HTMLElement
+      ? triggerEl
+      : (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+
+    const backdrop = document.createElement("div");
+    backdrop.className = "hc-confirm-backdrop";
+    backdrop.setAttribute("role", "alertdialog");
+    backdrop.setAttribute("aria-modal", "true");
+    backdrop.setAttribute("aria-labelledby", titleId);
+    if (message) backdrop.setAttribute("aria-describedby", msgId);
+
+    const msgHtml = message
+      ? `<p class="hc-confirm-msg" id="${msgId}">${esc(message).replace(/\n/g, "<br/>")}</p>`
+      : "";
+    const confirmCls = danger
+      ? "action-btn hc-confirm-danger-btn"
+      : "action-btn action-btn-primary";
+
+    backdrop.innerHTML = `
+      <div class="hc-confirm-dialog">
+        <div class="hc-confirm-head">
+          <h3 class="hc-confirm-title" id="${titleId}">${esc(title)}</h3>
+        </div>
+        ${msgHtml}
+        <div class="hc-confirm-foot">
+          <button type="button" class="action-btn" data-confirm-act="cancel">${esc(cancelLabel)}</button>
+          <button type="button" class="${confirmCls}" data-confirm-act="ok">${esc(confirmLabel)}</button>
+        </div>
+      </div>
+    `;
+
+    document.body.appendChild(backdrop);
+    const cancelBtn = backdrop.querySelector('[data-confirm-act="cancel"]');
+    const okBtn = backdrop.querySelector('[data-confirm-act="ok"]');
+
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      document.removeEventListener("keydown", onKeydown, true);
+      closeOverlayA11y(backdrop);
+      backdrop.classList.remove("is-open");
+      const removeNode = () => {
+        if (backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);
+      };
+      if (prefersReducedMotion()) {
+        removeNode();
+      } else {
+        setTimeout(removeNode, 180);
+      }
+      resolve(Boolean(val));
+    };
+
+    const onKeydown = (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        finish(false);
+      } else if (e.key === "Enter") {
+        if (document.activeElement === cancelBtn) return;
+        e.preventDefault();
+        e.stopPropagation();
+        finish(true);
+      }
+    };
+
+    document.addEventListener("keydown", onKeydown, true);
+    backdrop.addEventListener("click", (e) => {
+      if (e.target === backdrop) finish(false);
+    });
+    cancelBtn?.addEventListener("click", () => finish(false));
+    okBtn?.addEventListener("click", () => finish(true));
+
+    openOverlayA11y(backdrop, {
+      focusTarget: danger ? cancelBtn : okBtn,
+      triggerEl: capturedTrigger,
+    });
+    requestAnimationFrame(() => {
+      backdrop.classList.add("is-open");
+    });
+  });
+}

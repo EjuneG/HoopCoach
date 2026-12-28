@@ -213,6 +213,7 @@ class TestBlizzardCatalogData(unittest.TestCase):
             30080: (10, 1), 30082: (12, 1), 30095: (31, 1), 30096: (32, 1), 30097: (33, 1),
             30116: (58, 1), 30117: (59, 1), 30118: (60, 1),
             30176: (23, 2), 30119: (76, 1), 30202: (76, 2),
+            30054: (96, 0), 30122: (96, 1),
             30125: (30057, 1), 30127: (107, 1),
             30130: (110, 1), 30131: (111, 1), 30132: (112, 1),
             30133: (113, 1), 30134: (114, 1), 30120: (82, 1),
@@ -233,8 +234,8 @@ class TestBlizzardCatalogData(unittest.TestCase):
         self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30216, trans_id_list=[30134, 30216]), (114, 2))
         self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30121, trans_id_list=[30053, 30121]), (None, 0))
         self.assertNotIn(30202, cc.BLIZZARD_NOTE_EGG_CFG_IDS)
-        # 真未知 ID 与跳号未实锤区间严禁猜映（30060 实测 100 金绝非 #108，30053/30054 多候选，30203..30207 含跳号）
-        for unk_cid in (30053, 30054, 30060, 30203, 30204, 30205, 30206, 30207, 30999):
+        # 真未知 ID 与跳号未实锤区间严禁猜映（30060 实测 100 金绝非 #108，30053 多候选，30203..30207 含跳号；30054 已实锤核销为 #96）
+        for unk_cid in (30053, 30060, 30203, 30204, 30205, 30206, 30207, 30999):
             self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(unk_cid), (None, 0))
             self.assertIsNone(cc.resolve_blizzard_gashapon_base_id(unk_cid))
 

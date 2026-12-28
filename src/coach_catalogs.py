@@ -1714,6 +1714,10 @@ def get_default_hud_config() -> dict:
         "strategy_name": "training_flow",
         "follow_game_focus": True,
         "minimize_to_tray": True,
+        "crowd_dict_enabled": False,
+        "crowd_dict_prompted": False,
+        "crowd_dict_pull_enabled": True,
+        "crowd_dict_install_salt": "",
         "hud_positions": {},
         "recommendations": {key: True for key, *_ in HUD_RECOMMENDATION_SPECS},
         "focus": {
@@ -1784,6 +1788,19 @@ def _normalize_note_scan_min_rank(val: object) -> int:
     return rk if rk in (5, 6, 7) else 6
 
 
+_CROWD_SALT_HEX_CHARS = frozenset("0123456789abcdef")
+
+
+def _normalize_crowd_dict_install_salt(val: object) -> str:
+    """规范化可重置匿名盐：仅保留 0..32 位小写 hex，其余非法内容一律归零为空串。"""
+    if not isinstance(val, str):
+        return ""
+    s = val.strip()
+    if len(s) > 32:
+        return ""
+    return s if all(ch in _CROWD_SALT_HEX_CHARS for ch in s) else ""
+
+
 def _normalize_hud_config_dict(raw: Optional[dict]) -> dict:
     """将磁盘或调用方传入的配置字典按最新 schema 迁移并与默认开关合并规范化。"""
     normalized = get_default_hud_config()
@@ -1809,6 +1826,16 @@ def _normalize_hud_config_dict(raw: Optional[dict]) -> dict:
         normalized["follow_game_focus"] = bool(raw["follow_game_focus"])
     if "minimize_to_tray" in raw:
         normalized["minimize_to_tray"] = bool(raw["minimize_to_tray"])
+    if "crowd_dict_enabled" in raw:
+        normalized["crowd_dict_enabled"] = bool(raw["crowd_dict_enabled"])
+    if "crowd_dict_prompted" in raw:
+        normalized["crowd_dict_prompted"] = bool(raw["crowd_dict_prompted"])
+    if "crowd_dict_pull_enabled" in raw:
+        normalized["crowd_dict_pull_enabled"] = bool(raw["crowd_dict_pull_enabled"])
+    if "crowd_dict_install_salt" in raw:
+        normalized["crowd_dict_install_salt"] = _normalize_crowd_dict_install_salt(
+            raw.get("crowd_dict_install_salt")
+        )
     if "hud_positions" in raw:
         normalized["hud_positions"] = normalize_hud_positions(raw.get("hud_positions"))
     recs = raw.get("recommendations", raw)
@@ -3740,6 +3767,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
 # - 30046..30048 -> 58..60（每周补助 60/80/90 金，偏移 -12；30048=60 伍樱实机日志实锤 state_id=502 每周+140金，30046/30047 紧接 30028..45 同偏移且实测原价零反例）
 # - 30051 -> 76（球员位置：随机获得1个新的位置，队友属性大幅提升，主控0属性；实机路径 {30051, 30119, 30202} (+68/+151)，30202 为换位陷阱蛋2阶绝非笔记彩蛋！）
 # - 30052 -> 82（笔记继承 T0 真神彩蛋；FRIEND L175749 实买触发十余连 initactor 六维暴涨 +119..+218；增强 30120）
+# - 30054 -> 96（小游戏强化+ · 金 100 金，本局所有小游戏额外获得30点体能·队友属性大幅提升；2026-12-28 Issue #50 实机截图+日志 100% 实锤，感谢 Sebastian；1 阶增强 30122 走 +68）
 # - 30057 -> 30057（防守暴涨 · 金 100 金，雪原实锤下调为防守+200·永久锁防守训；2026-12-25 00:10 实机截图 L1749602 实锤）
 # - 30058 -> 106（随机加成 · 金 100 金，随机一项属性+80；2026-12-25 00:06 实机截图 L1697297 实锤）
 # - 30059 -> 107（精力补充 · 金 100 金，精力上限+10并恢复所有精力；2026-12-25 00:01 & 00:10 双实机截图 L1638969/L1749614 实锤）
@@ -3754,7 +3782,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
 # - 30152 -> 10151（超前消费 · 金 100 金，立刻得300金·打工基础-60；2026-12-24 实机截图 + 日志实锤）
 # 🚨 严禁猜映（未实锤 ID）：
 # - 30060：3 份日志 3/3 次均为 100 金（且老 #108 全库 0 次出现），绝非 60 金蓝蛋「投射专注」；
-# - 30053(80金) / 30054(100金)：老表存在 3 对 80/100 金候选（小游戏强化 95/96、延迟满足 97/98、熟练度暴涨 99/100），留待实机截图核销；
+# - 30053(80金)：老表存在 3 个 80 金候选（小游戏强化 95 / 延迟满足 97 / 熟练度暴涨 99），留待实机截图核销（30054 已于 2026-12-28 Issue #50 实锤核销为 #96 小游戏强化+）；
 # - 30203..30207：对应 30052..30057 超增强段含 1 处未实锤跳号，严禁靠 -150 盲推，待实机 trans_id_list 核销。
 BLIZZARD_GASHAPON_ID_MAP: dict[int, int] = {
     **{30000 + i: i for i in range(1, 25)},
@@ -3763,6 +3791,7 @@ BLIZZARD_GASHAPON_ID_MAP: dict[int, int] = {
     **{30046 + i: 58 + i for i in range(3)},
     30051: 76,
     30052: 82,
+    30054: 96,
     30057: 30057,
     30058: 106,
     30059: 107,

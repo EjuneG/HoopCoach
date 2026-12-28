@@ -502,11 +502,142 @@ def detect_story_layout_and_rois(
     return "", {}, diag
 
 
+def _prepare_story_pill_crop_for_ocr(crop: Any) -> Any:
+    """白底效果胶囊 OCR 预处理：紧裁纯白内盒、涂白高饱和图标/边框杂色并留白边，降低 WinRT 误识（如 +10 -> +70）。"""
+    if crop is None or Image is None:
+        return crop
+    try:
+        rgb = crop.convert("RGB")
+        cw, ch = rgb.size
+        if cw < 24 or ch < 10:
+            return crop
+        px = rgb.load()
+        # 1) 定位纯白胶囊内盒纵向范围（剥离上方按钮大标题下沿与底部黄边框）
+        white_rows: list[int] = []
+        for y in range(ch):
+            w_cnt = 0
+            for x in range(cw):
+                r, g, b = px[x, y]
+                if r >= 225 and g >= 225 and b >= 225:
+                    w_cnt += 1
+            if w_cnt >= cw * 0.40:
+                white_rows.append(y)
+        if len(white_rows) < 8:
+            return crop
+        y0 = min(white_rows)
+        y1 = max(white_rows)
+        # 若检测到明显上下非白边框，各内缩 1px 避开半透明抗锯齿边缘
+        if y0 > 0 and (y1 - y0) >= 12:
+            y0 += 1
+        if y1 < ch - 1 and (y1 - y0) >= 12:
+            y1 -= 1
+
+        # 2) 定位纯白胶囊内盒横向范围
+        row_h = max(1, y1 - y0 + 1)
+        white_cols: list[int] = []
+        for x in range(cw):
+            w_cnt = 0
+            for y in range(y0, y1 + 1):
+                r, g, b = px[x, y]
+                if r >= 225 and g >= 225 and b >= 225:
+                    w_cnt += 1
+            if w_cnt >= row_h * 0.45:
+                white_cols.append(x)
+        if len(white_cols) < 20:
+            return crop
+        x0 = min(white_cols)
+        x1 = max(white_cols)
+        if x0 > 0 and (x1 - x0) >= 30:
+            x0 += 1
+        if x1 < cw - 1 and (x1 - x0) >= 30:
+            x1 -= 1
+
+        inner = rgb.crop((x0, y0, x1 + 1, y1 + 1))
+        iw, ih = inner.size
+        ipx = inner.load()
+        # 3) 涂白高饱和彩色像素（黄闪电⚡、金币图标、边缘黄框），保留低饱和深灰/黑色正文
+        for y in range(ih):
+            for x in range(iw):
+                r, g, b = ipx[x, y]
+                sat = max(r, g, b) - min(r, g, b)
+                if sat >= 45:
+                    ipx[x, y] = (255, 255, 255)
+
+        pad = 8
+        out = Image.new("RGB", (iw + pad * 2, ih + pad * 2), (255, 255, 255))
+        out.paste(inner, (pad, pad))
+        return out
+    except Exception:
+        return crop
+
+
+def _build_story_pill_binary_upscale(crop: Any) -> Any:
+    """生成 2x 放大高对比灰度二值图，用于无置信度 OCR 后端（如 WinRT）的可疑大数值二次复核。"""
+    if crop is None or Image is None:
+        return crop
+    try:
+        gray = crop.convert("L")
+        gw, gh = gray.size
+        if gw < 16 or gh < 8:
+            return crop
+        resample = getattr(getattr(Image, "Resampling", Image), "BICUBIC", getattr(Image, "BICUBIC", 3))
+        big = gray.resize((gw * 2, gh * 2), resample=resample)
+        bw = big.point(lambda v: 0 if v < 175 else 255)
+        return bw.convert("RGB")
+    except Exception:
+        return crop
+
+
+def _call_ocr_single_line(eng: Any, crop: Any) -> Any:
+    """优先以 single_line=True 调用 OCR，并兼容仅接收单参数的测试 stub。"""
+    try:
+        return eng.recognize_text(crop, single_line=True)
+    except TypeError:
+        return eng.recognize_text(crop)
+
+
+_KNOWN_HIGH_PS_STORY_IDS: frozenset[str] = frozenset({"70", "71", "5100005"})
+
+
+def _is_known_high_ps_story_id(ev_id: Any) -> bool:
+    eid_s = str(ev_id or "").strip()
+    if not eid_s:
+        return False
+    if eid_s in _KNOWN_HIGH_PS_STORY_IDS:
+        return True
+    # 雪原薪火之灯熟练度里程碑事件（6101002/04/06 等，可达 +40/+70 精力）
+    if eid_s.isdigit() and 6101000 <= int(eid_s) <= 6101099:
+        return True
+    return False
+
+
+def is_plausible_story_ocr_branch(
+    ev_id: Any,
+    branch: Any,
+    *,
+    state: Optional[dict] = None,
+) -> tuple[bool, str]:
+    """校验单条剧情 OCR 分支的数值合理性，拦截常见数字错识（如球星卡 100xxx 的 精力+10 -> +70）。"""
+    if not isinstance(branch, dict):
+        return False, "invalid_branch"
+    ps = int(branch.get("ps", 0) or 0)
+    if abs(ps) > 150:
+        return False, f"ps_out_of_range:{ps}"
+    if is_scalable_player_card_story(ev_id, state=state):
+        # 全库 77 条 100xxx 球星卡事件（126 分支）实证 ps 严格在 {0, 10}；
+        # 安全留足上界 30，坚决拦下 +70 这类 WinRT 1->7 误识。
+        if abs(ps) > 30:
+            return False, f"implausible_player_card_ps:{ps}"
+    return True, "ok"
+
+
 def parse_story_choice_frame(
     frame_img: Any,
     *,
     ocr_engine: Optional[locr.LocalOcrEngine] = None,
     min_confidence: float = 0.65,
+    ev_id: str = "",
+    state: Optional[dict] = None,
 ) -> dict[str, Any]:
     """
     从单帧剧情选项截图中自动检测按钮排布、裁切每颗按钮的白底效果胶囊并解析为结构化分支字典。
@@ -562,7 +693,8 @@ def parse_story_choice_frame(
             min(h, int(round(h * ry1))),
         )
         crop = norm.crop(box)
-        ocr_res = eng.recognize_text(crop)
+        prep_crop = _prepare_story_pill_crop_for_ocr(crop)
+        ocr_res = _call_ocr_single_line(eng, prep_crop)
         raw_txt = str((ocr_res or {}).get("text") or "").strip()
         conf = float((ocr_res or {}).get("confidence") or 0.0)
         ocr_ok = bool((ocr_res or {}).get("ok"))
@@ -575,6 +707,16 @@ def parse_story_choice_frame(
             "branch": None,
         }
 
+        # 若预处理后未命中，兼容退一层试扫原始裁切框（防极少数特殊底色胶囊）
+        if not parsed.get("ok") and prep_crop is not crop:
+            ocr_res_raw = _call_ocr_single_line(eng, crop)
+            raw_txt_r = str((ocr_res_raw or {}).get("text") or "").strip()
+            conf_r = float((ocr_res_raw or {}).get("confidence") or 0.0)
+            if bool((ocr_res_raw or {}).get("ok")) and raw_txt_r:
+                parsed_r = parse_story_pill_text(raw_txt_r)
+                if parsed_r.get("ok"):
+                    raw_txt, conf, ocr_ok, parsed = raw_txt_r, conf_r, True, parsed_r
+
         # 竖排按钮若下半胶囊区域未命中（部分竖排长条无白底胶囊而是整行文字），退一层试扫整颗按钮
         if not parsed.get("ok") and layout_key.startswith("vertical_"):
             cy = _VERT_THREE_CENTERS.get(b_idx) if layout_key == "vertical_three_options" else _VERT_TWO_CENTERS.get(b_idx)
@@ -585,13 +727,60 @@ def parse_story_choice_frame(
                     min(w, int(round(w * 0.72))),
                     min(h, int(round(h * (cy + 0.044)))),
                 )
-                ocr_res2 = eng.recognize_text(norm.crop(full_box))
+                ocr_res2 = _call_ocr_single_line(eng, norm.crop(full_box))
                 raw_txt2 = str((ocr_res2 or {}).get("text") or "").strip()
                 conf2 = float((ocr_res2 or {}).get("confidence") or 0.0)
                 if bool((ocr_res2 or {}).get("ok")) and raw_txt2:
                     parsed2 = parse_story_pill_text(raw_txt2)
                     if parsed2.get("ok"):
                         raw_txt, conf, ocr_ok, parsed = raw_txt2, conf2, True, parsed2
+
+        # 数值合理性域守卫 + 无置信度后端（如 WinRT）可疑大回体二次交叉复核
+        if parsed.get("ok") and isinstance(parsed.get("branch"), dict):
+            plausible_ok, plausible_reason = is_plausible_story_ocr_branch(
+                ev_id, parsed["branch"], state=state
+            )
+            if not plausible_ok:
+                # 若是可疑高回体（如球星卡 10->70），尝试高对比二值图重认一次；仅当重认落入合理域时才采纳
+                verify_crop = _build_story_pill_binary_upscale(prep_crop)
+                ocr_v = _call_ocr_single_line(eng, verify_crop)
+                raw_v = str((ocr_v or {}).get("text") or "").strip()
+                conf_v = float((ocr_v or {}).get("confidence") or 0.0)
+                parsed_v = parse_story_pill_text(raw_v) if (bool((ocr_v or {}).get("ok")) and raw_v) else None
+                if (
+                    isinstance(parsed_v, dict)
+                    and parsed_v.get("ok")
+                    and isinstance(parsed_v.get("branch"), dict)
+                    and is_plausible_story_ocr_branch(ev_id, parsed_v["branch"], state=state)[0]
+                ):
+                    raw_txt, conf, parsed = raw_v, conf_v, parsed_v
+                else:
+                    parsed = {
+                        "ok": False,
+                        "reason": plausible_reason,
+                        "raw_text": raw_txt,
+                        "clean_text": str(parsed.get("clean_text") or ""),
+                        "branch": None,
+                    }
+            elif (
+                abs(int(parsed["branch"].get("ps", 0) or 0)) >= 50
+                and not _is_known_high_ps_story_id(ev_id)
+            ):
+                # 非已知里程碑大回体事件（注意 WinRT 经包装层会默认报 0.9 置信度），要求高对比二值放大复核一致才放行
+                verify_crop = _build_story_pill_binary_upscale(prep_crop)
+                ocr_v = _call_ocr_single_line(eng, verify_crop)
+                raw_v = str((ocr_v or {}).get("text") or "").strip()
+                parsed_v = parse_story_pill_text(raw_v) if (bool((ocr_v or {}).get("ok")) and raw_v) else None
+                v_ps = int((parsed_v.get("branch") or {}).get("ps", 0) or 0) if (isinstance(parsed_v, dict) and parsed_v.get("ok")) else None
+                cur_ps = int(parsed["branch"].get("ps", 0) or 0)
+                if v_ps != cur_ps:
+                    parsed = {
+                        "ok": False,
+                        "reason": f"ocr_ps_mismatch:{cur_ps}_vs_{v_ps}",
+                        "raw_text": raw_txt,
+                        "clean_text": str(parsed.get("clean_text") or ""),
+                        "branch": None,
+                    }
 
         opt_ok = bool(parsed.get("ok")) and (conf >= float(min_confidence) or conf == 0.0)
         # 注意：某些后端/单测 stub 不返回置信度（0.0 且 ok=True），仅当显式返回 >0 且低于阈值时拒绝
@@ -745,6 +934,21 @@ def apply_visual_story_choice_to_state(
     branches = parsed.get("branches")
     if not isinstance(branches, dict) or len(branches) < 2:
         return False
+    for b_val in branches.values():
+        ok_b, _ = is_plausible_story_ocr_branch(ev_id, b_val, state=state)
+        if not ok_b:
+            return False
+
+    opts_dbg = []
+    for item in (parsed.get("options_debug") or []):
+        if isinstance(item, dict):
+            opts_dbg.append({
+                "b_idx": str(item.get("b_idx") or ""),
+                "raw_text": str(item.get("raw_text") or "")[:64],
+                "clean_text": str(item.get("clean_text") or "")[:64],
+                "reason": str(item.get("reason") or ""),
+                "confidence": float(item.get("confidence") or 0.0),
+            })
 
     state["story_visual_ocr"] = {
         "ok": True,
@@ -753,6 +957,7 @@ def apply_visual_story_choice_to_state(
         "layout_key": str(parsed.get("layout_key") or ""),
         "branches": {str(k): dict(v) for k, v in branches.items() if isinstance(v, dict)},
         "elapsed_ms": float(parsed.get("elapsed_ms") or 0.0),
+        "options_debug": opts_dbg,
     }
     return True
 
@@ -884,7 +1089,7 @@ class StoryChoiceAutoCaptureController:
 
             if frame is not None:
                 try:
-                    parsed = parse_story_choice_frame(frame, ocr_engine=self.ocr_engine)
+                    parsed = parse_story_choice_frame(frame, ocr_engine=self.ocr_engine, ev_id=ev_id)
                 except Exception as exc:
                     parsed = {"ok": False, "reason": f"parse_error:{type(exc).__name__}", "elapsed_ms": 0.0}
                 self._record_diag(ev_id, seq, attempt, parsed)
@@ -1084,6 +1289,8 @@ class StoryEventLearner:
             for ob_idx, ob_data in ocr_branches.items():
                 ob_s = str(ob_idx)
                 if ob_s == br_idx or not isinstance(ob_data, dict):
+                    continue
+                if not is_plausible_story_ocr_branch(ev_id, ob_data, state=state)[0]:
                     continue
                 existing_other = rec["branches"].get(ob_s)
                 if existing_other and int(existing_other.get("count", 0) or 0) > 0:

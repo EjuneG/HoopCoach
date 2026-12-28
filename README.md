@@ -82,16 +82,19 @@
 <details>
 <summary><b>开发者源码运行 / 本地构建（点击展开）</b></summary>
 
-需要 Python 3.10+ 与 `tkinter`（安装 `pillow` 开启 Windows 贴身角标，未安装时自动回退紧凑浮窗）：
+需要 Python 3.10+ 与 `tkinter`（安装 `pillow` 开启 Windows 贴身角标，未安装时自动回退紧凑浮窗；依赖说明见 [`requirements.txt`](requirements.txt)）：
 
 ```bash
-pip install pillow
+pip install -r requirements.txt
 
 # 启动桌面控制台 + 实时 HUD
 python src/win_launcher.py
 
 # 启动本地作战室网页
 python src/dashboard_server.py --open
+
+# 跑公开快速单测（与 PR CI 一致）
+python3 scripts/run_tests.py --fast
 ```
 
 本地构建 Windows 绿色包：
@@ -108,6 +111,8 @@ pyinstaller --noconfirm --clean packaging/lqsncoach.spec
 ## 社区与反馈
 
 遇到贴身角标遮挡、游戏更新后识别异常，或者想交流流派策略、笔记配装与新功能建议，欢迎加入 **[HoopCoach Discord 社区](https://discord.gg/h7N4PQKfF8)** 直接发截图交流，也可以在桌面控制台一键脱敏反馈或提交 [GitHub Issue](https://github.com/EjuneG/HoopCoach/issues)。
+
+想一起改代码、补数据或分享自定义流派 JSON？先看一页速查的 **[CONTRIBUTING.md](CONTRIBUTING.md)**：公开仓 PR 审核合入后会**直接保留 GitHub Merged 贡献记录并同步回主开发仓**，不会在下一次版本导出时被覆盖。
 
 <details>
 <summary><b>☕ 请作者喝杯咖啡</b></summary>

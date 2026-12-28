@@ -44,6 +44,7 @@ if SRC_DIR not in sys.path:
 import analyzer
 import battle_analyzer
 import cloud_sync
+import crowd_dict
 import daily_tracker
 import equipment_advisor
 import live_coach as lc
@@ -4034,7 +4035,7 @@ class DashboardEngine:
         }
 
     def get_hud_config(self) -> dict:
-        """读取当前 HUD 配置（含 skill_mode 与 note_scan_min_rank），供作战室与控制台双向同步。"""
+        """读取当前 HUD 配置（含 skill_mode、note_scan_min_rank 与共享图鉴开关），供作战室与控制台双向同步。"""
         cfg = lc.load_hud_config()
         raw_mr = cfg.get("note_scan_min_rank", 6)
         try:
@@ -4043,15 +4044,26 @@ class DashboardEngine:
             mr = 6
         if mr not in (5, 6, 7):
             mr = 6
+        try:
+            ov_status = crowd_dict.get_overlay_status() or {}
+            dict_ver = str(ov_status.get("dict_version") or "0")
+        except Exception:
+            dict_ver = "0"
+        safe_cfg = dict(cfg)
+        safe_cfg.pop("crowd_dict_install_salt", None)
         return {
             "ok": True,
             "skill_mode": skill_advisor.normalize_skill_mode(cfg.get("skill_mode")),
             "note_scan_min_rank": mr,
-            "config": cfg,
+            "crowd_dict_enabled": bool(cfg.get("crowd_dict_enabled", False)),
+            "crowd_dict_pull_enabled": bool(cfg.get("crowd_dict_pull_enabled", True)),
+            "crowd_dict_prompted": bool(cfg.get("crowd_dict_prompted", False)),
+            "crowd_dict_version": dict_ver,
+            "config": safe_cfg,
         }
 
     def update_hud_config(self, patch: dict) -> dict:
-        """安全更新 HUD 配置（如 skill_mode / note_scan_min_rank）并落盘至 config/hud_config.json。"""
+        """安全更新 HUD 配置（含 skill_mode / note_scan_min_rank / 共享图鉴开关）并落盘至 config/hud_config.json。"""
         if not isinstance(patch, dict):
             return {"ok": False, "error": "请求体必须为 JSON 对象"}
         cfg = lc.load_hud_config()
@@ -4072,13 +4084,42 @@ class DashboardEngine:
             cfg["diegetic_mode"] = bool(patch["diegetic_mode"])
         if "follow_game_focus" in patch:
             cfg["follow_game_focus"] = bool(patch["follow_game_focus"])
+        if "crowd_dict_prompted" in patch:
+            if not isinstance(patch["crowd_dict_prompted"], bool):
+                return {"ok": False, "error": "crowd_dict_prompted 必须为布尔值"}
+            cfg["crowd_dict_prompted"] = patch["crowd_dict_prompted"]
+        if "crowd_dict_enabled" in patch:
+            if not isinstance(patch["crowd_dict_enabled"], bool):
+                return {"ok": False, "error": "crowd_dict_enabled 必须为布尔值"}
+            prev_crowd = bool(cfg.get("crowd_dict_enabled", False))
+            new_crowd = patch["crowd_dict_enabled"]
+            cfg["crowd_dict_enabled"] = new_crowd
+            if new_crowd:
+                if not prev_crowd and "crowd_dict_prompted" not in patch:
+                    cfg["crowd_dict_prompted"] = True
+                crowd_dict.ensure_install_salt(cfg, persist=False)
+        if "crowd_dict_pull_enabled" in patch:
+            if not isinstance(patch["crowd_dict_pull_enabled"], bool):
+                return {"ok": False, "error": "crowd_dict_pull_enabled 必须为布尔值"}
+            cfg["crowd_dict_pull_enabled"] = patch["crowd_dict_pull_enabled"]
         saved = lc.save_hud_config(cfg)
         self.invalidate_caches()
+        try:
+            ov_status = crowd_dict.get_overlay_status() or {}
+            dict_ver = str(ov_status.get("dict_version") or "0")
+        except Exception:
+            dict_ver = "0"
+        safe_saved = dict(saved)
+        safe_saved.pop("crowd_dict_install_salt", None)
         return {
             "ok": True,
             "skill_mode": skill_advisor.normalize_skill_mode(saved.get("skill_mode")),
             "note_scan_min_rank": int(saved.get("note_scan_min_rank") or 6),
-            "config": saved,
+            "crowd_dict_enabled": bool(saved.get("crowd_dict_enabled", False)),
+            "crowd_dict_pull_enabled": bool(saved.get("crowd_dict_pull_enabled", True)),
+            "crowd_dict_prompted": bool(saved.get("crowd_dict_prompted", False)),
+            "crowd_dict_version": dict_ver,
+            "config": safe_saved,
         }
 
     def _compat_fingerprint(self) -> tuple:
@@ -5035,7 +5076,7 @@ class LiveMonitor:
             for card_id, tram in card_trammel.items():
                 cfg_id = card_to_cfg.get(card_id) or card_to_cfg.get(str(card_id))
                 cfg_int = int(cfg_id) if cfg_id else 0
-                eq = self.engine.equip_db.get(cfg_int, {}) if cfg_int else {}
+                eq = self.engine._get_equip_meta(cfg_int) if cfg_int else {}
                 item_d = {
                     "cfg_id": cfg_int,
                     "name": eq.get("name", f"器材#{cfg_id or card_id}"),
@@ -5174,7 +5215,7 @@ class LiveMonitor:
                         _equip_icon_url(
                             11010,
                             self.engine.equip_icon_map,
-                            (self.engine.equip_db.get(11010) or {}).get("icon_file", ""),
+                            (self.engine._get_equip_meta(11010) or {}).get("icon_file", ""),
                         )
                         if st.get("has_lamp")
                         else ""

@@ -290,6 +290,35 @@ class TestBlizzardParserAndStateMachine(unittest.TestCase):
         esm.update_state_from_token(st, tok_init)
         self.assertEqual(st["building_max_levels"], {1: 15, 2: 12, 3: 12, 4: 12})
         self.assertEqual(st["building_levels_by_mat"], {21: 0, 22: 0, 23: 0})
+        self.assertEqual(st["building_consume_tbl"], {})
+
+        # 实机高强化嵌套 building_consume_tbl（按 build_id 独立存储目标等级->耗材，互不覆盖）
+        tok_consume = (
+            "[EDU_MODEL] 更新育成数据    {\n"
+            "  building_data = {\n"
+            "    building_consume_tbl = {\n"
+            "      [2] = {\n"
+            "        build_id = 2,\n"
+            "        level_consume_tbl = {\n"
+            "          [1] = {key = 6,value = 30},\n"
+            "          [2] = {key = 7,value = 38},\n"
+            "          [3] = {key = 8,value = 46} }\n"
+            "      },\n"
+            "      [4] = {\n"
+            "        build_id = 4,\n"
+            "        level_consume_tbl = {\n"
+            "          [1] = {key = 6,value = 28},\n"
+            "          [2] = {key = 7,value = 36} }\n"
+            "      }\n"
+            "    }\n"
+            "  }\n"
+            "}\n"
+        )
+        esm.update_state_from_token(st, tok_consume)
+        self.assertEqual(st["building_consume_tbl"], {2: {6: 30, 7: 38, 8: 46}, 4: {6: 28, 7: 36}})
+        snap = esm.clone_state_snapshot(st)
+        snap["building_consume_tbl"][2][6] = 999
+        self.assertEqual(st["building_consume_tbl"][2][6], 30)
 
         # 路径 1：dispatch: education.sc_upgrade_building 多行推送
         upgrade_lines = (

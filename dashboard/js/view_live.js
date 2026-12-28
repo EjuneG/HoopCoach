@@ -1,5 +1,5 @@
 import { state, hooks } from "./state.js";
-import { $, esc, avatarHtml, equipIcoHtml, syncSlidingPill } from "./utils.js";
+import { $, esc, avatarHtml, equipIcoHtml, syncSlidingPill, openOverlayA11y, closeOverlayA11y } from "./utils.js";
 import { apiGet } from "./api.js";
 
 const KEEP_ALIVE_MS = 8000;
@@ -100,8 +100,8 @@ export function renderOverviewLiveBanner(data) {
   const tempTxt = isBlizz && e.temperature != null ? ` · ${Math.round(Number(e.temperature))}°C` : "";
   banner.classList.remove("hidden");
   banner.innerHTML = `
-    <span class="live-pulse-dot running" aria-hidden="true"></span>
     <span class="ov-live-main">
+      <span class="live-pulse-dot running" aria-hidden="true"></span>
       <strong>育成进行中</strong>
       <span>${esc(e.main_name || "主力")} ${e.main_pos ? `(${esc(e.main_pos)})` : ""}</span>
       ${isBlizz ? `<span class="badge badge-ice">❄️ ${esc(e.scenario_label || (e.chapter_cfg_id === 7 ? "雪原普通" : "雪原大师"))}</span>` : ""}
@@ -119,9 +119,13 @@ export function openLiveDrawer() {
   if (state.settingsDrawerOpen) {
     hooks.closeSettingsDrawer?.();
   }
+  const triggerEl = (document.activeElement instanceof HTMLElement && document.activeElement !== document.body)
+    ? document.activeElement
+    : btn;
   state.liveDrawerOpen = true;
   backdrop.classList.remove("hidden");
   backdrop.setAttribute("aria-hidden", "false");
+  openOverlayA11y(backdrop, { focusTarget: $("btn-live-drawer-close"), triggerEl });
   requestAnimationFrame(() => {
     backdrop.classList.add("open");
     syncSlidingPill($("live-poll-seg"), ".seg-btn.active", { immediate: true });
@@ -146,6 +150,7 @@ export function closeLiveDrawer() {
   if (!backdrop) return;
   backdrop.classList.remove("open");
   backdrop.setAttribute("aria-hidden", "true");
+  closeOverlayA11y(backdrop);
   setTimeout(() => {
     if (!state.liveDrawerOpen) backdrop.classList.add("hidden");
   }, 200);
@@ -241,6 +246,11 @@ function getLiveTempInfo(temp, explicitTier = "") {
   return { txt, label: raw || "", color: "var(--text)" };
 }
 
+function renderActiveViewsFoldHtml(activeViews) {
+  if (!Array.isArray(activeViews) || !activeViews.length) return "";
+  return `<details class="live-debug-details" style="margin-top:8px"><summary class="panel-sub" style="cursor:pointer;user-select:none">调试界面栈（${activeViews.length}）</summary><div class="panel-sub" style="margin-top:4px;word-break:break-all">${esc(activeViews.join(" / "))}</div></details>`;
+}
+
 function liveLampIconSvg() {
   return `<svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true">
     <path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="M7 3.5h6M8 3.5v2h4v-2M6.2 6.5h7.6l1 7.3a2 2 0 0 1-2 2.2H7.2a2 2 0 0 1-2-2.2l1-7.3zM7.5 16v1.5h5V16"/>
@@ -321,7 +331,7 @@ export function renderLive(data) {
           <div class="advice-callout">
             ${esc(e.next_action || "等待进入育成编队或开始新一局…")}
           </div>
-          ${e.active_views && e.active_views.length ? `<div class="panel-sub" style="margin-top:8px">当前界面：${esc(e.active_views.join(" / "))}</div>` : ""}
+          ${renderActiveViewsFoldHtml(e.active_views)}
         </section>
         <section class="panel">
           <div class="panel-head" style="margin-bottom:8px">
@@ -515,7 +525,7 @@ export function renderLive(data) {
         <div class="advice-callout">
           ${esc(e.next_action || "等待下一回合状态更新…")}
         </div>
-        ${e.active_views && e.active_views.length ? `<div class="panel-sub" style="margin-top:8px">当前界面：${esc(e.active_views.join(" / "))}</div>` : ""}
+        ${renderActiveViewsFoldHtml(e.active_views)}
         ${trainTopHtml}
       </section>
 

@@ -1,0 +1,103 @@
+[01-01 13:00:00]:[INFO] request_call: education.cs_start_education {initactor_cfg_id = 1041}
+[EDU_MODEL] 更新育成数据 {
+  chapter_cfg_id = 6,
+  season_id = 2,
+  experience_round = 6,
+  round_type = 2,
+  left_round = 43,
+  ps = 72,
+  ps_max = 130,
+  normal_store_buy_cnt = 5,
+  temperature_data = { temperature = -26, change_temperature = 0 },
+  building_data = {
+    building_consume_tbl = {},
+    building_level_tbl = { [1] = {key = 1,value = 1}, [2] = {key = 2,value = 3}, [3] = {key = 3,value = 0}, [4] = {key = 4,value = 0} },
+    max_building_level_tbl = { [1] = {key = 1,value = 15}, [2] = {key = 2,value = 12}, [3] = {key = 3,value = 12}, [4] = {key = 4,value = 12} },
+    weekdays_activity_material_list = {}
+  },
+  witch_data = { burst_round_tbl = {}, is_burst = false },
+  states = {
+    {operating_status = 2, round_num = -1, state_id = 9903400},
+    {operating_status = 1, round_num = -1, state_id = 9903414},
+    {operating_status = 2, round_num = -1, state_id = 9903421}
+  },
+  currency_list = { {key = 1,value = 320}, {key = 21,value = 18}, {key = 22,value = 24}, {key = 23,value = 12} },
+  initactor = {
+    cfg_id = 1041,
+    property_tbl = { [1] = {key = 101,value = 540}, [2] = {key = 102,value = 610}, [3] = {key = 103,value = 520}, [4] = {key = 104,value = 500}, [5] = {key = 105,value = 480}, [6] = {key = 106,value = 510} },
+    property_max_tbl = { [1] = {key = 101,value = 1800}, [2] = {key = 102,value = 2200}, [3] = {key = 103,value = 2000}, [4] = {key = 104,value = 2000}, [5] = {key = 105,value = 1800}, [6] = {key = 106,value = 1800} }
+  },
+  supactor_dict = {
+    [1] = {awake_level = 3,break_level = 4,card_id = 9001,cfg_id = 11010,trammel = 60}
+  },
+  edu_store_info = {
+    cur_buy_cnt = 4,
+    edu_store_open_status = true,
+    item_restock_tbl = { {key = 31073,value = 1} },
+    items_data = {
+      [1] = {currency_tbl = {},edu_item_id = 31202,edu_item_num = 1,edu_item_price = { {key = 1,value = 60} },frozen = false,restock_item_effect_percent = 0},
+      [2] = {currency_tbl = {},edu_item_id = 31222,edu_item_num = 1,edu_item_price = { {key = 1,value = 0} },origin_price = { {key = 1,value = 30} },frozen = false,restock_item_effect_percent = 0},
+      [3] = {currency_tbl = {},edu_item_id = 31073,edu_item_num = 1,edu_item_price = { {key = 1,value = 40} },origin_price = { {key = 1,value = 50} },frozen = false,restock_item_effect_percent = 0}
+    },
+    property_percent_add = { {key = 2,value = 20}, {key = 3,value = 15} }
+  },
+  building_selection_list = {
+    [1] = {selection_consume_ps = 0,selection_id = 102,selection_status = 1,work_data = {all_work_currency = {},work_tips = {}}},
+    [2] = {selection_consume_ps = 0,selection_id = 104,selection_status = 1,work_data = {all_work_currency = { {key = 1,value = 80} },work_cnt = 1,work_level = 1,work_tips = { {key = 1,value = 20} }}},
+    [3] = {selection_consume_ps = -25,selection_id = 105,selection_status = 1,work_data = {all_work_currency = { {key = 1,value = 130} },work_cnt = 0,work_level = 1,work_tips = { {key = 1,value = 30} }}}
+  },
+  edu_mini_game_data = {
+    edu_mini_games_state_data = {
+      games_list = { {game_cfg_id = 3,price = { {key = 1,value = 100} },teammate_data_list = {}} }
+    },
+    property_percent_add = { {key = 1,value = 25}, {key = 2,value = 25}, {key = 3,value = 20}, {key = 4,value = 20} }
+  },
+  edu_team_building_data = {
+    edu_team_building_state_data = {
+      team_building_list = {
+        [1] = {price = { {key = 1,value = 60} },team_building_cfg_id = 30052,teammate_data_list = {}},
+        [2] = {price = { {key = 1,value = 100} },team_building_cfg_id = 30003,teammate_data_list = {}},
+        [3] = {price = { {key = 1,value = 60} },team_building_cfg_id = 30070,teammate_data_list = {}}
+      }
+    },
+    property_percent_add = { {key = 1,value = 35}, {key = 2,value = 35}, {key = 3,value = 25}, {key = 4,value = 25} }
+  },
+}
+request_call: education.cs_buy_edu_item {buy_num = 1,store_item_id = 31202}
+request_call: education.cs_buy_edu_item {buy_num = 1,store_item_id = 31222}
+request_call: education.cs_select_edu_activity {building_cfg_id = 12,selection_cfg_id = 17}
+request_call: education.cs_select_team_building {
+  index = 3,
+  is_choose = true
+}
+dispatch: education.sc_upgrade_building {
+  build_id = 3,
+  build_level = 3,
+  building_select_group_tbl = {}
+}
+[EDU_MODEL] 更新育成数据 {
+  chapter_cfg_id = 6,
+  season_id = 2,
+  experience_round = 7,
+  round_type = 2,
+  left_round = 42,
+  ps = 55,
+  ps_max = 130,
+  temperature_data = { temperature = -20, change_temperature = 6 },
+  states = {
+    {operating_status = 2, round_num = -1, state_id = 9903400},
+    {operating_status = 2, round_num = -1, state_id = 9903414},
+    {operating_status = 1, round_num = -1, state_id = 9903421}
+  },
+  currency_list = { {key = 1,value = 200}, {key = 21,value = 18}, {key = 22,value = 24}, {key = 23,value = 12} },
+  edu_team_building_data = {
+    edu_team_building_state_data = {
+      team_building_list = {
+        [1] = {price = { {key = 1,value = 60} },team_building_cfg_id = 30052,teammate_data_list = {}},
+        [2] = {price = { {key = 1,value = 100} },team_building_cfg_id = 30003,teammate_data_list = {}},
+        [3] = {price = { {key = 1,value = 60} },team_building_cfg_id = 30070,teammate_data_list = {}}
+      }
+    }
+  },
+}
+request_call: education.cs_select_edu_activity {building_cfg_id = 9,selection_cfg_id = 103}

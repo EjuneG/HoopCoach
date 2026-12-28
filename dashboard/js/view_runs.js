@@ -1,5 +1,5 @@
 import { STAT_LIST, state } from "./state.js";
-import { $, esc, avatarHtml, equipIcoHtml, computeRunRecords, noteTierName, attrTierBadgeHtml, triggerTempClass, hasSubstantialContent, setSoftLoading, swapContentSmoothly } from "./utils.js";
+import { $, esc, avatarHtml, equipIcoHtml, computeRunRecords, noteTierName, attrTierBadgeHtml, triggerTempClass, hasSubstantialContent, setSoftLoading, swapContentSmoothly, renderErrorRetryHtml } from "./utils.js";
 import { apiGet } from "./api.js";
 import {
   getPendingCelebrationsForRun,
@@ -54,13 +54,6 @@ function getRunModeLabel(r) {
   if (ch === 6) return "雪原大师";
   if (ch === 7) return "雪原普通";
   return "东部";
-}
-
-function getRunModeShortBadge(r) {
-  if (!isBlizzardRun(r)) return "";
-  const ch = getRunChapterId(r);
-  const diffLabel = ch === 6 ? "大师" : "普通";
-  return `<span class="run-mode-chip is-blizz" title="雪原越冬合训（${diffLabel}）">❄️雪原</span>`;
 }
 
 function getBlizzardBuildings(r) {
@@ -269,7 +262,14 @@ function formatRunTimeRange(d) {
   return (d && d.date_label) || "";
 }
 
+const RUNS_LIST_BATCH_SIZE = 45;
+
 let _renderedRunIds = [];
+let _runsListFull = [];
+let _runsListRecords = null;
+let _runsListFilterKey = "";
+let _runsListLimit = RUNS_LIST_BATCH_SIZE;
+let _runsListShownCount = 0;
 let _runItemElById = new Map();
 let _activeRunItemEl = null;
 let _runCacheGen = 0;
@@ -347,11 +347,88 @@ export function syncRunsListSelectionState() {
   }
 }
 
+function _renderRunItemHtml(r, rec) {
+  const isActive = state.compareIds.length < 2 && state.selectedRunId === r.run_id;
+  const isChecked = state.compareIds.includes(r.run_id);
+  const isRecord = rec.posBestIds.has(r.run_id) || rec.charBestIds.has(r.run_id);
+  const isBlizz = isBlizzardRun(r);
+  const bld = isBlizz ? getBlizzardBuildings(r) : null;
+  const timeLabel = r.time_estimated && Number(r.run_index || 0) > 1
+    ? `${r.date_label} #${r.run_index}`
+    : r.date_label;
+  const timeTip = r.ended_at || r.started_at
+    ? `第 ${r.seq_no} 局 · ${formatRunTimeRange(r)}`
+    : `第 ${r.seq_no} 局 · 旧归档按日志时间排序`;
+  const subRight = isBlizz
+    ? `吻合 ${Number(r.coach_match_pct || 0).toFixed(0)}% · 球${bld.court}/餐${bld.diner}/营${bld.camp}`
+    : `吻合 ${Number(r.coach_match_pct || 0).toFixed(0)}% · T15 ${r.crit_maxed_by_t15}/${r.crit_equip_total}`;
+  return `
+    <div class="run-item ${isActive ? "active" : ""}" data-rid="${esc(r.run_id)}">
+      <input type="checkbox" class="cmp-chk" data-rid="${esc(r.run_id)}" ${isChecked ? "checked" : ""} title="勾选加入双局对比" aria-label="勾选 ${esc(r.main_name)} ${r.final_rank} 加入对比" />
+      ${avatarHtml(r.main_head, r.main_name, "avatar-sm")}
+      <div class="run-item-info">
+        <div class="run-item-top">
+          <span class="run-item-name">${esc(r.main_name)} <span class="run-item-pos">${esc(r.main_pos)}</span></span>
+          <span class="run-item-right">
+            ${renderNoteEggBadge(r, true)}
+            <span class="run-item-score num ${isRecord ? "is-record" : ""}">${Number(r.final_rank || 0).toLocaleString()}</span>
+          </span>
+        </div>
+        <div class="run-item-sub">
+          <span title="${esc(timeTip)}">${esc(timeLabel)}</span>
+          <span>${esc(subRight)}</span>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function _renderRunsLoadMoreHtml(remaining) {
+  if (remaining <= 0) return "";
+  return `<div class="runs-load-more-wrap"><button type="button" class="runs-load-more-btn" data-action="load-more-runs">加载更多（剩余 ${remaining} 局）</button></div>`;
+}
+
+function _appendMoreRuns(listEl) {
+  if (!listEl || !_runsListRecords) return;
+  const total = _runsListFull.length;
+  if (_runsListShownCount >= total) return;
+  const nextCount = Math.min(total, _runsListShownCount + RUNS_LIST_BATCH_SIZE);
+  _runsListLimit = Math.max(_runsListLimit, nextCount);
+  const oldMore = listEl.querySelector(".runs-load-more-wrap");
+  if (oldMore) oldMore.remove();
+  const slice = _runsListFull.slice(_runsListShownCount, nextCount);
+  if (slice.length) {
+    const html = slice.map((r) => _renderRunItemHtml(r, _runsListRecords)).join("");
+    listEl.insertAdjacentHTML("beforeend", html);
+    const items = listEl.querySelectorAll(".run-item");
+    for (let i = _runsListShownCount; i < items.length; i++) {
+      const el = items[i];
+      const rid = el.dataset ? el.dataset.rid : "";
+      if (!rid) continue;
+      _runItemElById.set(rid, el);
+      if (el.classList.contains("active")) {
+        _activeRunItemEl = el;
+      }
+    }
+  }
+  _runsListShownCount = nextCount;
+  const remaining = total - _runsListShownCount;
+  if (remaining > 0) {
+    listEl.insertAdjacentHTML("beforeend", _renderRunsLoadMoreHtml(remaining));
+  }
+}
+
 function _ensureRunsListDelegation(listEl) {
   if (!listEl || listEl.dataset.runsDelegated === "1") return;
   listEl.dataset.runsDelegated = "1";
 
   listEl.addEventListener("click", (e) => {
+    const moreBtn = e.target && e.target.closest ? e.target.closest('[data-action="load-more-runs"]') : null;
+    if (moreBtn) {
+      e.preventDefault();
+      _appendMoreRuns(listEl);
+      return;
+    }
     if (e.target && e.target.closest && e.target.closest(".cmp-chk")) return;
     const item = e.target && e.target.closest ? e.target.closest(".run-item") : null;
     if (!item || !item.dataset.rid) return;
@@ -361,6 +438,13 @@ function _ensureRunsListDelegation(listEl) {
     }
     selectRun(rid);
   });
+
+  listEl.addEventListener("scroll", () => {
+    if (_runsListShownCount >= _runsListFull.length) return;
+    if (listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 140) {
+      _appendMoreRuns(listEl);
+    }
+  }, { passive: true });
 
   listEl.addEventListener("change", (e) => {
     const chk = e.target && e.target.closest ? e.target.closest(".cmp-chk") : null;
@@ -445,6 +529,23 @@ export function renderRunsList() {
     list.sort((a, b) => b.seq_no - a.seq_no);
   }
 
+  const filterKey = `${kw}|${chFilter}|${state.runChar || ""}|${state.runSortByRank ? 1 : 0}`;
+  if (filterKey !== _runsListFilterKey) {
+    _runsListFilterKey = filterKey;
+    _runsListLimit = RUNS_LIST_BATCH_SIZE;
+  }
+
+  // 若当前选中局或对比勾选局位于首批之外，自动扩展批次以保证高亮/勾选状态完整可见
+  const mustShowIds = [state.selectedRunId, ...(state.compareIds || [])].filter(Boolean);
+  for (const targetId of mustShowIds) {
+    const idx = list.findIndex((r) => r.run_id === targetId);
+    if (idx >= _runsListLimit) {
+      _runsListLimit = Math.ceil((idx + 1) / RUNS_LIST_BATCH_SIZE) * RUNS_LIST_BATCH_SIZE;
+    }
+  }
+
+  _runsListFull = list;
+  _runsListRecords = rec;
   _renderedRunIds = list.map((r) => r.run_id);
   _updateCompareHeaderUI();
 
@@ -452,41 +553,14 @@ export function renderRunsList() {
   if (!listEl) return;
   _ensureRunsListDelegation(listEl);
 
-  listEl.innerHTML = list.length ? list.map((r) => {
-    const isActive = state.compareIds.length < 2 && state.selectedRunId === r.run_id;
-    const isChecked = state.compareIds.includes(r.run_id);
-    const isRecord = rec.posBestIds.has(r.run_id) || rec.charBestIds.has(r.run_id);
-    const isBlizz = isBlizzardRun(r);
-    const bld = isBlizz ? getBlizzardBuildings(r) : null;
-    const timeLabel = r.time_estimated && Number(r.run_index || 0) > 1
-      ? `${r.date_label} #${r.run_index}`
-      : r.date_label;
-    const timeTip = r.ended_at || r.started_at
-      ? `第 ${r.seq_no} 局 · ${formatRunTimeRange(r)}`
-      : `第 ${r.seq_no} 局 · 旧归档按日志时间排序`;
-    const subRight = isBlizz
-      ? `吻合 ${Number(r.coach_match_pct || 0).toFixed(0)}% · 球${bld.court}/餐${bld.diner}/营${bld.camp}`
-      : `吻合 ${Number(r.coach_match_pct || 0).toFixed(0)}% · T15 ${r.crit_maxed_by_t15}/${r.crit_equip_total}`;
-    return `
-      <div class="run-item ${isActive ? "active" : ""}" data-rid="${esc(r.run_id)}">
-        <input type="checkbox" class="cmp-chk" data-rid="${esc(r.run_id)}" ${isChecked ? "checked" : ""} title="勾选加入双局对比" aria-label="勾选 ${esc(r.main_name)} ${r.final_rank} 加入对比" />
-        ${avatarHtml(r.main_head, r.main_name, "avatar-sm")}
-        <div class="run-item-info">
-          <div class="run-item-top">
-            <span class="run-item-name">${esc(r.main_name)} <span class="run-item-pos">${esc(r.main_pos)}</span>${getRunModeShortBadge(r)}</span>
-            <span class="run-item-right">
-              ${renderNoteEggBadge(r, true)}
-              <span class="run-item-score num ${isRecord ? "is-record" : ""}">${Number(r.final_rank || 0).toLocaleString()}</span>
-            </span>
-          </div>
-          <div class="run-item-sub">
-            <span title="${esc(timeTip)}">${esc(timeLabel)}</span>
-            <span>${esc(subRight)}</span>
-          </div>
-        </div>
-      </div>
-    `;
-  }).join("") : '<div class="empty-state">无匹配对局</div>';
+  const visibleCount = Math.min(list.length, Math.max(RUNS_LIST_BATCH_SIZE, _runsListLimit));
+  _runsListShownCount = visibleCount;
+  const visibleSlice = list.slice(0, visibleCount);
+  const remaining = list.length - visibleCount;
+
+  listEl.innerHTML = visibleSlice.length
+    ? visibleSlice.map((r) => _renderRunItemHtml(r, rec)).join("") + _renderRunsLoadMoreHtml(remaining)
+    : '<div class="empty-state">无匹配对局</div>';
 
   _runItemElById = new Map();
   _activeRunItemEl = null;
@@ -587,11 +661,13 @@ export function scheduleRunsPrefetch(anchorRunId = null, maxCount = 6) {
 }
 
 let _selectRunReqSeq = 0;
+let _compareReqSeq = 0;
 
 export async function selectRun(runId) {
   const reqSeq = ++_selectRunReqSeq;
+  _compareReqSeq += 1;
   state.selectedRunId = runId;
-  if (_runItemElById.size > 0) {
+  if (_runItemElById.size > 0 && _runItemElById.has(runId)) {
     syncRunsListSelectionState();
   } else {
     renderRunsList();
@@ -636,7 +712,10 @@ export async function selectRun(runId) {
     }
     if (reqSeq !== _selectRunReqSeq) return;
     setSoftLoading(area, false);
-    area.innerHTML = `<div class="panel empty-state">读取失败：${esc(err.message)}</div>`;
+    area.innerHTML = `<section class="panel">${renderErrorRetryHtml(`读取单局复盘失败：${err.message || "网络异常"}`, { retryAttr: 'data-retry-action="retry-run"', label: "重试" })}</section>`;
+    area.querySelector('[data-retry-action="retry-run"]')?.addEventListener("click", () => {
+      selectRun(runId);
+    });
   }
 }
 
@@ -1544,6 +1623,8 @@ export function renderSingleRunDetail(d, { animate = false } = {}) {
 }
 
 export async function renderRunCompare(idA, idB) {
+  const reqSeq = ++_compareReqSeq;
+  _selectRunReqSeq += 1;
   const area = $("runs-detail-area");
   const bothCached = Boolean(state.runDetailCache[idA] && state.runDetailCache[idB]);
   let cmpLoadTimer = null;
@@ -1551,20 +1632,41 @@ export async function renderRunCompare(idA, idB) {
     if (hasSubstantialContent(area)) {
       cmpLoadTimer = setTimeout(() => {
         cmpLoadTimer = null;
-        if (hasSubstantialContent(area)) setSoftLoading(area, true);
+        if (reqSeq === _compareReqSeq && hasSubstantialContent(area)) {
+          setSoftLoading(area, true);
+        }
       }, 120);
     } else {
       area.innerHTML = '<div class="panel empty-state">正在加载双局对比…</div>';
     }
   }
-  const [a, b] = await Promise.all([fetchRunDetail(idA), fetchRunDetail(idB)]);
-  if (cmpLoadTimer !== null) {
-    clearTimeout(cmpLoadTimer);
-    cmpLoadTimer = null;
+  let a = null;
+  let b = null;
+  try {
+    [a, b] = await Promise.all([fetchRunDetail(idA), fetchRunDetail(idB)]);
+  } catch (err) {
+    if (reqSeq !== _compareReqSeq) return;
+    setSoftLoading(area, false);
+    area.innerHTML = `<section class="panel">${renderErrorRetryHtml(`双局对比加载失败：${err.message || "网络异常"}`, { retryAttr: 'data-retry-action="retry-compare"', label: "重试" })}</section>`;
+    area.querySelector('[data-retry-action="retry-compare"]')?.addEventListener("click", () => {
+      renderRunCompare(idA, idB);
+    });
+    return;
+  } finally {
+    if (cmpLoadTimer !== null) {
+      clearTimeout(cmpLoadTimer);
+      cmpLoadTimer = null;
+    }
+    if (reqSeq === _compareReqSeq) {
+      setSoftLoading(area, false);
+    }
   }
-  setSoftLoading(area, false);
+  if (reqSeq !== _compareReqSeq) return;
   if (!a || !b) {
-    area.innerHTML = '<div class="panel empty-state">无法加载对比数据</div>';
+    area.innerHTML = `<section class="panel">${renderErrorRetryHtml("无法加载对比数据", { retryAttr: 'data-retry-action="retry-compare"', label: "重试" })}</section>`;
+    area.querySelector('[data-retry-action="retry-compare"]')?.addEventListener("click", () => {
+      renderRunCompare(idA, idB);
+    });
     return;
   }
 

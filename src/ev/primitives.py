@@ -9,6 +9,7 @@ import math
 import re
 from typing import Optional
 
+import crowd_dict
 from coach_catalogs import (
     BLIZZARD_BUILDING_LV3_PASSIVES,
     BLIZZARD_DINER_STORE_PPA_DELTA_BY_LV,
@@ -59,11 +60,25 @@ def is_store_item_buyable(item: Optional[dict]) -> bool:
 
 
 def get_store_item_meta(iid: int, state: Optional[dict] = None) -> Optional[dict]:
-    """按剧本隔离读取商店道具目录：雪原只查 BLIZZARD_STORE_ITEM_CATALOG（未收录 31xxx 严禁错映老表）。"""
+    """按剧本隔离读取商店道具目录：先查静态表（雪原只查 BLIZZARD_STORE_ITEM_CATALOG），仅静态表未命中时安全兜底查询公共词典 overlay。"""
     iid_i = int(iid or 0)
     if state is not None and is_blizzard_chapter(state):
-        return BLIZZARD_STORE_ITEM_CATALOG.get(iid_i)
-    return STORE_ITEM_CATALOG.get(iid_i)
+        meta = BLIZZARD_STORE_ITEM_CATALOG.get(iid_i)
+        if meta is not None:
+            return meta
+        try:
+            return crowd_dict.lookup_overlay_store_item(iid_i, "blizzard")
+        except Exception:
+            return None
+    meta = STORE_ITEM_CATALOG.get(iid_i)
+    if meta is not None:
+        return meta
+    if state is None or int(state.get("chapter_cfg_id", 5) or 5) == 5:
+        try:
+            return crowd_dict.lookup_overlay_store_item(iid_i, "ch5")
+        except Exception:
+            return None
+    return None
 
 
 def clean_store_item_display_name(name: str) -> str:
@@ -291,7 +306,8 @@ def blizzard_next_building_cost(
     读取雪原建筑下一级消耗：
     - 优先读取实时 `state["building_max_levels"]` 对应 `build_id` 上限（支持未来 320 级强化把大师上限 12→15 平滑生效），
       缺失时回落默认上限（ch7=7 / ch6=12）；
-    - 注：34MB 实机双局日志核实 `building_consume_tbl` 全程恒为空表 `{}`，严禁臆测覆盖官方消耗表；
+    - 优先读取实时日志下发的 `state["building_consume_tbl"]`（高强化解锁减耗后按 `build_id -> {目标等级: 消耗}` 下发，
+      如 Lv.6 38→30 / Lv.7 48→38 / Lv.8 58→46；兼容扁平 `{目标等级: 消耗}`）；未覆写等级或空表回落静态默认消耗表；
     - ch6 超过 9 级（含 12→15）按平滑递增外推防止越界返回 None。
     """
     cid = int(chapter_cfg_id or 7)
@@ -323,6 +339,40 @@ def blizzard_next_building_cost(
                     pass
     if cur_lv >= max_func_lv:
         return None
+    target_lv = int(cur_lv) + 1
+    if isinstance(state, dict):
+        ct = state.get("building_consume_tbl")
+        if isinstance(ct, dict) and ct:
+            live_cost: Optional[int] = None
+            if any(isinstance(v, dict) for v in ct.values()):
+                sub_tbl = None
+                if mat_key is not None and int(mat_key) in BLIZZARD_MATERIAL_TO_BUILDING:
+                    bid_key = "ch6_build_id" if cid == 6 else "ch7_build_id"
+                    bid = int(BLIZZARD_MATERIAL_TO_BUILDING[int(mat_key)][bid_key])
+                    sub_tbl = ct.get(bid)
+                    if sub_tbl is None:
+                        sub_tbl = ct.get(str(bid))
+                else:
+                    func_bids = (2, 3, 4) if cid == 6 else (5, 6, 7)
+                    cand_costs: list[int] = []
+                    for fb in func_bids:
+                        st_b = ct.get(fb) if fb in ct else ct.get(str(fb))
+                        if isinstance(st_b, dict):
+                            cv = st_b.get(target_lv) if target_lv in st_b else st_b.get(str(target_lv))
+                            if cv is not None and int(cv or 0) > 0:
+                                cand_costs.append(int(cv))
+                    if cand_costs:
+                        live_cost = min(cand_costs)
+                if isinstance(sub_tbl, dict):
+                    cv = sub_tbl.get(target_lv) if target_lv in sub_tbl else sub_tbl.get(str(target_lv))
+                    if cv is not None and int(cv or 0) > 0:
+                        live_cost = int(cv)
+            else:
+                cv = ct.get(target_lv) if target_lv in ct else ct.get(str(target_lv))
+                if cv is not None and int(cv or 0) > 0:
+                    live_cost = int(cv)
+            if live_cost is not None and live_cost > 0:
+                return live_cost
     cost = get_blizzard_building_cost(cid, cur_lv)
     if cost is not None:
         return int(cost)
@@ -1196,6 +1246,19 @@ def resolve_blizzard_gasha_effective_entry(
                 return rb_v, eff_ovr, False
         except (TypeError, ValueError):
             pass
+
+    # 2.5 公共词典 overlay 兜底（硬锁仅静态表未命中时查询，命中免触发 OCR）
+    try:
+        ov_hit = crowd_dict.lookup_overlay_blizzard_gasha(cid_i, trans_id_list=eff_trans)
+    except Exception:
+        ov_hit = None
+    if ov_hit is not None:
+        ov_base, ov_tier, _ov_meta = ov_hit
+        if ov_tier and int(ov_tier) > 0:
+            eff_ovr = dict(eff_ovr or {})
+            if not eff_ovr.get("upgrade_tier"):
+                eff_ovr["upgrade_tier"] = int(ov_tier)
+        return int(ov_base), eff_ovr, False
 
     # 3. 同会话/进程内存学习缓存 blizzard_gasha_learned_map
     learned_map = state.get("blizzard_gasha_learned_map") if isinstance(state, dict) else None

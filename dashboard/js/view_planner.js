@@ -7,6 +7,7 @@ import {
   formatEquipTier,
   noteTierBadgeHtml,
   renderScenarioFactorBadge,
+  renderErrorRetryHtml,
   syncSlidingPill,
   showNoteUndoToast,
   hasSubstantialContent,
@@ -266,8 +267,18 @@ export async function loadPlanner(opts = {}) {
     if (reqId !== _plannerReqSeq) return;
     setSoftLoading(notesHost, false);
     setSoftLoading(equipsHost, false);
-    if (notesHost) notesHost.innerHTML = `<div class="empty-state">加载失败：${esc(err.message)}</div>`;
-    if (equipsHost) equipsHost.innerHTML = `<div class="empty-state">加载失败：${esc(err.message)}</div>`;
+    const errHtml = renderErrorRetryHtml(`加载失败：${err.message}`, {
+      retryAttr: 'data-retry-action="reload-planner"',
+      label: "重试计算",
+    });
+    if (notesHost) {
+      notesHost.innerHTML = errHtml;
+      notesHost.querySelector('[data-retry-action="reload-planner"]')?.addEventListener("click", () => loadPlanner());
+    }
+    if (equipsHost) {
+      equipsHost.innerHTML = errHtml;
+      equipsHost.querySelector('[data-retry-action="reload-planner"]')?.addEventListener("click", () => loadPlanner());
+    }
   }
 }
 
@@ -792,13 +803,13 @@ export function renderPlannerNotes(opts = {}) {
   };
 
   const renderMiniNote = (n, tag) => `
-    <div class="note-mini">
+    <div class="note-mini${n.friend ? " is-borrow" : ""}">
       ${avatarHtml(n.head, n.actor_name, "avatar-sm")}
       <div class="note-mini-body">
         <div class="note-mini-title">
           <span>${esc(n.actor_name)}</span>
-          ${n.rank ? noteTierBadgeHtml(n.rank, n.score) : '<span class="badge">通用搭档</span>'}
-          ${n.friend ? `<span class="badge badge-gold">借:${esc(n.friend)}</span>` : `<span class="badge">${esc(tag)}</span>`}
+          ${n.rank ? noteTierBadgeHtml(n.rank, n.score) : '<span class="badge badge-own-quiet">通用搭档</span>'}
+          ${n.friend ? `<span class="badge badge-gold badge-borrow-diff">借:${esc(n.friend)}</span>` : `<span class="badge badge-own-quiet">${esc(tag)}</span>`}
           ${renderPosAptNoteBadge(n)}
           ${renderNoteSkillBadge(n)}
           ${renderPassiveStatBadge(n)}
@@ -880,11 +891,11 @@ export function renderPlannerNotes(opts = {}) {
 
   swapContentSmoothly(host, () => {
     host.innerHTML = bannerHtml + `<div class="combo-list">${shownCombos.map((cb, idx) => `
-      <div class="combo-card${cb.is_max_rainbow_alt ? " is-rainbow-alt" : ""}">
+      <div class="combo-card${idx === 0 ? " is-top-pick" : ""}${cb.is_max_rainbow_alt ? " is-rainbow-alt" : ""}">
         <div class="combo-head">
           <div class="combo-head-left">
             <span class="badge ${idx === 0 ? "badge-green" : "badge-blue"}">#${idx + 1} 契合 ${cb.total_compat} (${esc(cb.rank_name)})</span>
-            <span class="badge">${cb.learn_times}次学 · 期望 ${cb.expected_triggers} 词条</span>
+            <span class="badge badge-quiet">${cb.learn_times}次学 · 期望 ${cb.expected_triggers} 词条</span>
             ${renderSpBadge(cb)}
             ${renderPosOutcomeBadge(cb)}
           </div>

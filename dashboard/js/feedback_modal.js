@@ -1,7 +1,10 @@
 // 本地作战室无摩擦直投反馈弹窗（递战术纸条 · 支持 Ctrl+V 贴图/拖拽/选图、页内感谢卡与离线优雅降级）
 import { state, hooks } from "./state.js";
-import { $, esc, showNoteUndoToast, triggerTempClass } from "./utils.js";
+import { $, esc, showNoteUndoToast, triggerTempClass, openOverlayA11y, closeOverlayA11y } from "./utils.js";
 import { fetchFeedbackMeta, submitFeedback } from "./api.js";
+
+const ICON_PAPER_PLANE_SVG =
+  '<svg class="btn-svg-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 2L11 13" /><polygon points="22 2 15 22 11 13 2 9 22 2" /></svg>';
 
 const DEFAULT_GITHUB_REPO = "EjuneG/HoopCoach";
 const DEFAULT_DISCORD_URL = "https://discord.gg/h7N4PQKfF8";
@@ -406,9 +409,9 @@ function _syncOnlineAndSubmitUI() {
     if (fbState.submitting) {
       submitBtn.textContent = "传球中…";
     } else if (directReady) {
-      submitBtn.textContent = "🏀 递出纸条 · 免登直投";
+      submitBtn.innerHTML = `${ICON_PAPER_PLANE_SVG}<span>递出纸条 · 免登直投</span>`;
     } else {
-      submitBtn.textContent = "🚀 前往 GitHub 预填提交";
+      submitBtn.innerHTML = `${ICON_PAPER_PLANE_SVG}<span>前往 GitHub 预填提交</span>`;
     }
   }
 
@@ -809,6 +812,14 @@ export function openFeedbackModal(opts = {}) {
   if (!modal) return;
   if (!fbState.initialized) initFeedbackModal();
 
+  const triggerEl = opts && opts.triggerEl instanceof HTMLElement
+    ? opts.triggerEl
+    : state.settingsDrawerOpen
+      ? $("btn-settings")
+      : state.liveDrawerOpen
+        ? $("live-pulse-btn")
+        : (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+
   if (state.settingsDrawerOpen) hooks.closeSettingsDrawer?.();
   if (state.liveDrawerOpen) hooks.closeLiveDrawer?.();
 
@@ -832,9 +843,12 @@ export function openFeedbackModal(opts = {}) {
   _syncOnlineAndSubmitUI();
 
   modal.classList.remove("hidden");
+  openOverlayA11y(modal, {
+    focusTarget: $("fb-desc-input"),
+    triggerEl,
+  });
   requestAnimationFrame(() => {
     modal.classList.add("is-open");
-    $("fb-desc-input")?.focus();
   });
 
   const noteEl = $("fb-note-input");
@@ -849,6 +863,7 @@ export function closeFeedbackModal() {
   const modal = $("feedback-modal");
   fbState.open = false;
   if (!modal) return;
+  closeOverlayA11y(modal);
   modal.classList.remove("is-open");
   $("fb-shot-zone")?.classList.remove("is-dragover");
   clearTimeout(fbState.closeTimer);

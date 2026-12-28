@@ -49,3 +49,40 @@ CREATE TABLE IF NOT EXISTS feedback_images (
 );
 
 CREATE INDEX IF NOT EXISTS idx_feedback_images_created_at ON feedback_images (created_at);
+
+-- HoopCoach 玩家匿名共享词典观测池（Cloudflare D1）
+-- 原则：仅存零隐私结构化数值与不可逆哈希，60 天自动清理。
+CREATE TABLE IF NOT EXISTS dict_observations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  obs_key TEXT NOT NULL,
+  obs_kind TEXT NOT NULL,
+  chapter_family TEXT NOT NULL,
+  app_version TEXT NOT NULL,
+  dict_version TEXT NOT NULL,
+  device_hash TEXT NOT NULL,
+  ip_day_hash TEXT NOT NULL,
+  clean_grade TEXT NOT NULL,
+  conflict_local INTEGER NOT NULL DEFAULT 0,
+  payload_json TEXT NOT NULL,
+  day TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE(obs_key, obs_kind, app_version, dict_version, device_hash, day)
+);
+
+CREATE INDEX IF NOT EXISTS idx_dict_obs_key_day ON dict_observations (obs_key, day);
+CREATE INDEX IF NOT EXISTS idx_dict_obs_created_at ON dict_observations (created_at);
+
+-- HoopCoach 人工审核签发的轻量热更叠加词典（Cloudflare D1）
+-- 原则：仅保留历史快照，最新版本走边缘缓存下发，支持随时回滚或停用上报。
+CREATE TABLE IF NOT EXISTS dict_overlays (
+  dict_version TEXT PRIMARY KEY,
+  sha256 TEXT NOT NULL,
+  ingest_enabled INTEGER NOT NULL DEFAULT 1,
+  min_client_version TEXT NOT NULL DEFAULT '0.32.0',
+  payload_json TEXT NOT NULL,
+  notes TEXT NOT NULL DEFAULT '',
+  is_active INTEGER NOT NULL DEFAULT 0,
+  published_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_dict_overlays_active ON dict_overlays (is_active, published_at);

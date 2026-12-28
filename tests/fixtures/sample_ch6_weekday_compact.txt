@@ -1,0 +1,163 @@
+[01-01 12:00:00]:[INFO] request_call: education.cs_start_education {initactor_cfg_id = 1041}
+[EDU_MODEL] 更新育成数据 {
+  chapter_cfg_id = 6,
+  season_id = 2,
+  experience_round = 1,
+  round_type = 1,
+  left_round = 48,
+  ps = 105,
+  ps_max = 130,
+  normal_store_buy_cnt = 2,
+  temperature_data = { temperature = -35, change_temperature = 0 },
+  building_data = {
+    building_consume_tbl = {},
+    building_level_tbl = { [1] = {key = 1,value = 0}, [2] = {key = 2,value = 0}, [3] = {key = 3,value = 0}, [4] = {key = 4,value = 0} },
+    max_building_level_tbl = { [1] = {key = 1,value = 15}, [2] = {key = 2,value = 12}, [3] = {key = 3,value = 12}, [4] = {key = 4,value = 12} },
+    weekdays_activity_material_list = {}
+  },
+  witch_data = { burst_round_tbl = {}, is_burst = false },
+  states = {
+    {operating_status = 1, round_num = -1, state_id = 9903400},
+    {operating_status = 2, round_num = -1, state_id = 9903414},
+    {operating_status = 2, round_num = -1, state_id = 9903421}
+  },
+  currency_list = { {key = 1,value = 180}, {key = 21,value = 14}, {key = 22,value = 10}, {key = 23,value = 16} },
+  initactor = {
+    cfg_id = 1041,
+    property_tbl = { [1] = {key = 101,value = 420}, [2] = {key = 102,value = 480}, [3] = {key = 103,value = 410}, [4] = {key = 104,value = 400}, [5] = {key = 105,value = 390}, [6] = {key = 106,value = 405} },
+    property_max_tbl = { [1] = {key = 101,value = 1800}, [2] = {key = 102,value = 2200}, [3] = {key = 103,value = 2000}, [4] = {key = 104,value = 2000}, [5] = {key = 105,value = 1800}, [6] = {key = 106,value = 1800} }
+  },
+  supactor_dict = {
+    [1] = {awake_level = 3,break_level = 4,card_id = 9001,cfg_id = 11010,trammel = 30},
+    [2] = {awake_level = 2,break_level = 3,card_id = 9002,cfg_id = 11001,trammel = 40}
+  },
+  train_cmds = {
+    [1] = {before_bonus_property_tbl = { [1] = {key = 101,value = 15} },before_burst_property_tbl = { [1] = {key = 101,value = -7} },clone_supactor_tbl = {},company_supactor_tbl = {},company_teammate_tbl = {},currency_tbl = { [1] = {key = 23,value = 10} },extra_train_player_type = 0,fail_rate = 0,idx = 1,npc_currency_tbl = {},preview_temperature = 0,ps = -15,pt = 8,train_type = 1},
+    [2] = {before_bonus_property_tbl = { [1] = {key = 102,value = 36} },before_burst_property_tbl = { [1] = {key = 102,value = -18} },clone_supactor_tbl = { {key = 9001,value = 1} },company_supactor_tbl = { {key = 9001,value = 2}, {key = 9002,value = 0} },company_teammate_tbl = {},currency_tbl = { [1] = {key = 23,value = 14} },extra_train_player_type = 2,fail_rate = 0,idx = 2,npc_currency_tbl = { [1] = {key = 23,value = 10} },preview_temperature = 7,ps = -18,pt = 12,train_type = 2},
+    [3] = {before_bonus_property_tbl = { [1] = {key = 103,value = 14} },before_burst_property_tbl = { [1] = {key = 103,value = -7} },clone_supactor_tbl = {},company_supactor_tbl = {},company_teammate_tbl = {},currency_tbl = { [1] = {key = 22,value = 10} },extra_train_player_type = 0,fail_rate = 0,idx = 3,npc_currency_tbl = {},preview_temperature = 0,ps = -15,pt = 8,train_type = 3},
+    [4] = {before_bonus_property_tbl = { [1] = {key = 104,value = 14} },before_burst_property_tbl = { [1] = {key = 104,value = -7} },clone_supactor_tbl = {},company_supactor_tbl = {},company_teammate_tbl = {},currency_tbl = { [1] = {key = 21,value = 12} },extra_train_player_type = 0,fail_rate = 0,idx = 4,npc_currency_tbl = {},preview_temperature = 0,ps = -15,pt = 8,train_type = 4},
+    [5] = {before_bonus_property_tbl = { [1] = {key = 105,value = 12} },before_burst_property_tbl = { [1] = {key = 105,value = -6} },clone_supactor_tbl = {},company_supactor_tbl = {},company_teammate_tbl = {},currency_tbl = { [1] = {key = 22,value = 9} },extra_train_player_type = 0,fail_rate = 0,idx = 5,npc_currency_tbl = {},preview_temperature = 0,ps = -15,pt = 8,train_type = 5},
+    [6] = {before_bonus_property_tbl = { [1] = {key = 106,value = 13} },before_burst_property_tbl = { [1] = {key = 106,value = -6} },clone_supactor_tbl = {},company_supactor_tbl = {},company_teammate_tbl = {},currency_tbl = { [1] = {key = 21,value = 9} },extra_train_player_type = 0,fail_rate = 0,idx = 6,npc_currency_tbl = {},preview_temperature = 0,ps = 10,pt = 6,train_type = 6}
+  },
+}
+request_call: education.cs_train {cmd_idx = 2}
+dispatch: education.sc_train_result_end {
+  cmd_idx = 2,
+  code = 0,
+  multi = 200,
+  total_bonus = 240,
+}
+dispatch: education.sc_upgrade_building {
+  build_id = 2,
+  build_level = 3,
+  building_select_group_tbl = {}
+}
+dispatch: education.sc_upgrade_building {
+  build_id = 1,
+  build_level = 1,
+  building_select_group_tbl = {}
+}
+[EDU_MODEL] 更新育成数据 {
+  chapter_cfg_id = 6,
+  season_id = 2,
+  experience_round = 2,
+  round_type = 1,
+  left_round = 47,
+  ps = 92,
+  ps_max = 130,
+  normal_store_buy_cnt = 3,
+  temperature_data = { temperature = -28, change_temperature = 7 },
+  witch_data = { burst_round_tbl = {}, is_burst = false },
+  states = {
+    {operating_status = 2, round_num = -1, state_id = 9903400},
+    {operating_status = 1, round_num = -1, state_id = 9903414},
+    {operating_status = 2, round_num = -1, state_id = 9903421}
+  },
+  currency_list = { {key = 1,value = 210}, {key = 21,value = 18}, {key = 22,value = 12}, {key = 23,value = 28} },
+  edu_store_info = {
+    cur_buy_cnt = 1,
+    edu_store_open_status = true,
+    item_restock_tbl = { {key = 31073,value = 1} },
+    items_data = {
+      [1] = {currency_tbl = {},edu_item_id = 31202,edu_item_num = 1,edu_item_price = { {key = 1,value = 60} },frozen = false,restock_item_effect_percent = 0},
+      [2] = {currency_tbl = {},edu_item_id = 31073,edu_item_num = 1,edu_item_price = { {key = 1,value = 40} },origin_price = { {key = 1,value = 50} },frozen = false,restock_item_effect_percent = 0}
+    },
+    property_percent_add = { {key = 2,value = 15} }
+  },
+  train_cmds = {
+    [1] = {before_bonus_property_tbl = { [1] = {key = 101,value = 16} },before_burst_property_tbl = { [1] = {key = 101,value = -2} },clone_supactor_tbl = {},company_supactor_tbl = {},company_teammate_tbl = {},currency_tbl = { [1] = {key = 23,value = 10} },extra_train_player_type = 0,fail_rate = 0,idx = 1,npc_currency_tbl = {},preview_temperature = 0,ps = -15,pt = 8,train_type = 1},
+    [2] = {before_bonus_property_tbl = { [1] = {key = 102,value = 20} },before_burst_property_tbl = { [1] = {key = 102,value = -2} },clone_supactor_tbl = {},company_supactor_tbl = {},company_teammate_tbl = {},currency_tbl = { [1] = {key = 23,value = 12} },extra_train_player_type = 0,fail_rate = 0,idx = 2,npc_currency_tbl = {},preview_temperature = 0,ps = -15,pt = 9,train_type = 2},
+    [3] = {before_bonus_property_tbl = { [1] = {key = 103,value = 15} },before_burst_property_tbl = { [1] = {key = 103,value = -2} },clone_supactor_tbl = {},company_supactor_tbl = {},company_teammate_tbl = {},currency_tbl = { [1] = {key = 22,value = 11} },extra_train_player_type = 0,fail_rate = 0,idx = 3,npc_currency_tbl = {},preview_temperature = 0,ps = -15,pt = 8,train_type = 3},
+    [4] = {before_bonus_property_tbl = { [1] = {key = 104,value = 34} },before_burst_property_tbl = { [1] = {key = 104,value = -3} },clone_supactor_tbl = {},company_supactor_tbl = { {key = 9001,value = 1} },company_teammate_tbl = {},currency_tbl = { [1] = {key = 21,value = 16} },extra_train_player_type = 2,fail_rate = 0,idx = 4,npc_currency_tbl = {},preview_temperature = 9,ps = -18,pt = 11,train_type = 4},
+    [5] = {before_bonus_property_tbl = { [1] = {key = 105,value = 14} },before_burst_property_tbl = { [1] = {key = 105,value = -1} },clone_supactor_tbl = {},company_supactor_tbl = {},company_teammate_tbl = {},currency_tbl = { [1] = {key = 22,value = 10} },extra_train_player_type = 0,fail_rate = 0,idx = 5,npc_currency_tbl = {},preview_temperature = 0,ps = -15,pt = 8,train_type = 5},
+    [6] = {before_bonus_property_tbl = { [1] = {key = 106,value = 15} },before_burst_property_tbl = { [1] = {key = 106,value = -1} },clone_supactor_tbl = {},company_supactor_tbl = {},company_teammate_tbl = {},currency_tbl = { [1] = {key = 21,value = 10} },extra_train_player_type = 0,fail_rate = 0,idx = 6,npc_currency_tbl = {},preview_temperature = 0,ps = 10,pt = 6,train_type = 6}
+  },
+}
+request_call: education.cs_buy_edu_item {buy_num = 1,store_item_id = 31202}
+request_call: education.cs_train {cmd_idx = 4}
+dispatch: education.sc_train_result_end {
+  cmd_idx = 4,
+  code = 0,
+  multi = 100,
+  total_bonus = 180,
+}
+dispatch: education.sc_refresh_witch_burst {
+  burst_round_tbl = {},
+  is_burst = true
+}
+[EDU_MODEL] 更新育成数据 {
+  chapter_cfg_id = 6,
+  season_id = 2,
+  experience_round = 3,
+  round_type = 1,
+  left_round = 46,
+  ps = 80,
+  ps_max = 130,
+  temperature_data = { temperature = -19, change_temperature = 9 },
+  witch_data = { burst_round_tbl = {}, is_burst = true },
+  states = {
+    {operating_status = 2, round_num = -1, state_id = 9903400},
+    {operating_status = 2, round_num = -1, state_id = 9903414},
+    {operating_status = 1, round_num = -1, state_id = 9903421},
+    {operating_status = 1, round_num = 3, state_id = 9903300}
+  },
+  supactor_dict = {
+    [1] = {awake_level = 3,break_level = 4,card_id = 9001,cfg_id = 11010,trammel = 65},
+    [2] = {awake_level = 2,break_level = 3,card_id = 9002,cfg_id = 11001,trammel = 60}
+  },
+  train_cmds = {
+    [1] = {before_bonus_property_tbl = { [1] = {key = 101,value = 32} },before_burst_property_tbl = {},clone_supactor_tbl = {},company_supactor_tbl = { {key = 9002,value = 2} },company_teammate_tbl = {},currency_tbl = { [1] = {key = 23,value = 14} },extra_train_player_type = 1,fail_rate = 0,idx = 1,npc_currency_tbl = {},preview_temperature = 0,ps = -16,pt = 12,train_type = 1},
+    [2] = {before_bonus_property_tbl = { [1] = {key = 102,value = 18} },before_burst_property_tbl = {},clone_supactor_tbl = {},company_supactor_tbl = {},company_teammate_tbl = {},currency_tbl = { [1] = {key = 23,value = 10} },extra_train_player_type = 0,fail_rate = 0,idx = 2,npc_currency_tbl = {},preview_temperature = 0,ps = -15,pt = 8,train_type = 2},
+    [3] = {before_bonus_property_tbl = { [1] = {key = 103,value = 16} },before_burst_property_tbl = {},clone_supactor_tbl = {},company_supactor_tbl = {},company_teammate_tbl = {},currency_tbl = { [1] = {key = 22,value = 10} },extra_train_player_type = 0,fail_rate = 0,idx = 3,npc_currency_tbl = {},preview_temperature = 0,ps = -15,pt = 8,train_type = 3},
+    [4] = {before_bonus_property_tbl = { [1] = {key = 104,value = 16} },before_burst_property_tbl = {},clone_supactor_tbl = {},company_supactor_tbl = {},company_teammate_tbl = {},currency_tbl = { [1] = {key = 21,value = 10} },extra_train_player_type = 0,fail_rate = 0,idx = 4,npc_currency_tbl = {},preview_temperature = 0,ps = -15,pt = 8,train_type = 4},
+    [5] = {before_bonus_property_tbl = { [1] = {key = 105,value = 15} },before_burst_property_tbl = {},clone_supactor_tbl = {},company_supactor_tbl = {},company_teammate_tbl = {},currency_tbl = { [1] = {key = 22,value = 9} },extra_train_player_type = 0,fail_rate = 0,idx = 5,npc_currency_tbl = {},preview_temperature = 0,ps = -15,pt = 8,train_type = 5},
+    [6] = {before_bonus_property_tbl = { [1] = {key = 106,value = 15} },before_burst_property_tbl = {},clone_supactor_tbl = {},company_supactor_tbl = {},company_teammate_tbl = {},currency_tbl = { [1] = {key = 21,value = 9} },extra_train_player_type = 0,fail_rate = 0,idx = 6,npc_currency_tbl = {},preview_temperature = 0,ps = 12,pt = 6,train_type = 6}
+  },
+}
+request_call: education.cs_train {cmd_idx = 1}
+dispatch: education.sc_train_result_end {
+  cmd_idx = 1,
+  code = 0,
+  multi = 150,
+  total_bonus = 210,
+}
+[EDU_MODEL] 更新育成数据 {
+  chapter_cfg_id = 6,
+  season_id = 2,
+  experience_round = 8,
+  round_type = 1,
+  blizzard_data = {
+    auto_select = true,
+    option_list = { {great_rate = 10,index = 2,suc_rate = 90} }
+  },
+}
+dispatch: education.cs_confirm_enter_blizzard {
+  blizzard_id = 6,
+  change_temperature = -6,
+  code = 0,
+  ok = true,
+  result = 1,
+  round = 8,
+  temperature = -25
+}
+[01-01 12:08:00]:[INFO][EDU_BLIZZARD] 暴风雪结算 6 8 1

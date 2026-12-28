@@ -1949,6 +1949,89 @@ class TestBlizzardHudBadges(unittest.TestCase):
             cl = [(sp["left"], sp["right"]) for sp in specs if sp.get("row_group") == "store_checklist"]
             self.assertEqual(cl, [("①买药", exp_right)])
 
+    def test_shirakami_0star_special_drink_stamina_cat_displays_real_name(self):
+        """回归：0★ 白神特制饮料 (30043..30049) 切入 cat='stamina' 后，周末 4 条名称展示链路必须显示原名「白神特制饮料」，严禁退化为「白神超强力商品」。"""
+        cat = coach_catalogs.BLIZZARD_STORE_ITEM_CATALOG
+        st_r6 = _blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=6,
+            round_type=2,
+            weekend_day=1,
+            ps=36,
+            ps_max=130,
+            gold=284,
+            main_char_id=1016,
+            teammate_char_ids=[1045, 1011, 1019, 1041],
+            store_items=[
+                {"id": 30049, "num": 1, "price": 0},
+                {"id": 31076, "num": 2, "price": 30},
+            ],
+        )
+        rec_buys = [
+            {"id": 30049, "count": 1, "cat": "stamina", "price": 0, "reason": "周六重打工补体(白神特制饮料)"},
+        ]
+        wk_adv = {
+            "day_tag": "第1周·周六(1/2)",
+            "wk_day": 1,
+            "is_two_day_plan": True,
+            "best_act": (10, 105),
+            "best_compact": "🛒白神特制饮料(+70体) + 🔨重打工(-25体+150金)",
+            "recommended_shop_buys": rec_buys,
+        }
+
+        # 1) 进店底部逐件清单（截图直击路径：①买药 | 白神特制饮料）
+        specs_store, tr_store = hud_badges.build_badges_for_mode(
+            "store",
+            st_r6,
+            last_wk_adv=wk_adv,
+            hud_config={"recommendations": {"shop": True}},
+            store_item_catalog=cat,
+        )
+        cl = [(sp["left"], sp["right"]) for sp in specs_store if sp.get("row_group") == "store_checklist"]
+        self.assertEqual(cl, [("①买药", "白神特制饮料")])
+        self.assertNotIn("白神超强力商品", tr_store)
+
+        # 2) 周末进店前单行摘要格式化
+        fmt_txt = hud_badges._format_rec_buys_for_hud(rec_buys, cat, st_r6)
+        self.assertIn("白神特制饮料", fmt_txt)
+        self.assertNotIn("白神超强力商品", fmt_txt)
+
+        # 3) 周末主界面右侧分轨胶囊
+        side_specs = hud_badges._build_weekend_stacked_side_specs(
+            wk_adv,
+            rx=0.90,
+            ry=0.12,
+            catalog=cat,
+            state=st_r6,
+        )
+        side_flat = " ".join(f"{s.get('left')} {s.get('right')}" for s in side_specs)
+        self.assertIn("白神特制饮料", side_flat)
+        self.assertNotIn("白神超强力商品", side_flat)
+
+        # 4) 周末路线精简展示（含无 state 仅传 rec_buys 兜底）
+        simp = hud_badges.simplify_weekend_route_for_display(
+            "🛒白神特制饮料(+70体) + 🔨重打工(-25体+150金)",
+            rec_buys=rec_buys,
+            catalog=cat,
+            state=st_r6,
+            wk=wk_adv,
+        )
+        self.assertIn("白神特制饮料", simp)
+        self.assertNotIn("白神超强力商品", simp)
+
+        # 5) 守卫：2★ 非 0★ 池商品 (30057) 即使被名雪折至 0 金，仍保持「白神超强力商品」不误标 0★ 原名
+        st_2star = dict(st_r6, store_items=[{"id": 30057, "num": 1, "price": 0}])
+        wk_2star = dict(wk_adv, recommended_shop_buys=[{"id": 30057, "count": 1, "cat": "special", "price": 0}])
+        specs_2star, _ = hud_badges.build_badges_for_mode(
+            "store",
+            st_2star,
+            last_wk_adv=wk_2star,
+            hud_config={"recommendations": {"shop": True}},
+            store_item_catalog=cat,
+        )
+        cl_2star = [(sp["left"], sp["right"]) for sp in specs_2star if sp.get("row_group") == "store_checklist"]
+        self.assertEqual(cl_2star, [("①买", "白神超强力商品 · 折0金")])
+
 
 if __name__ == "__main__":
     unittest.main()

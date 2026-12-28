@@ -236,6 +236,37 @@ class TestBlizzardBuildingFlatSpreadAndLamp(unittest.TestCase):
         self.assertIsNone(ev._blizzard_next_building_cost(6, 15, mat_key=21, state=st_cap15))
         self.assertIsNone(ev._blizzard_next_building_cost(6, 12, mat_key=21, state=st_cap12))
 
+        # 1B) 实时日志 building_consume_tbl（强化减耗）：优先按 build_id + 目标等级读取，未覆写低等级回落默认表
+        st_disc = _make_blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=23,
+            round=16,
+            temperature=-17,
+            building_levels_by_mat={21: 5, 22: 7, 23: 4},
+            building_materials={21: 5, 22: 14, 23: 11},
+            building_consume_tbl={
+                2: {6: 30, 7: 38, 8: 46},  # 球场 (mat 23)
+                3: {6: 30, 7: 38, 8: 46},  # 餐车 (mat 22)
+                4: {6: 30, 7: 38, 8: 46},  # 营舍 (mat 21)
+            },
+        )
+        # 1~5 级未在减耗表内 -> 回退默认表（Lv4->5 = 30）；Lv5->6 / Lv6->7 / Lv7->8 -> 读实时减耗 30/38/46
+        self.assertEqual(ev._blizzard_next_building_cost(6, 4, mat_key=23, state=st_disc), 30)
+        self.assertEqual(ev._blizzard_next_building_cost(6, 5, mat_key=21, state=st_disc), 30)
+        self.assertEqual(ev._blizzard_next_building_cost(6, 6, mat_key=21, state=st_disc), 38)
+        self.assertEqual(ev._blizzard_next_building_cost(6, 7, mat_key=22, state=st_disc), 46)
+        # 不同建筑独立减耗时互不串扰
+        st_diff_bid = dict(st_disc, building_consume_tbl={2: {6: 32}, 4: {6: 28}})
+        self.assertEqual(ev._blizzard_next_building_cost(6, 5, mat_key=23, state=st_diff_bid), 32)
+        self.assertEqual(ev._blizzard_next_building_cost(6, 5, mat_key=21, state=st_diff_bid), 28)
+        self.assertEqual(ev._blizzard_next_building_cost(6, 5, mat_key=22, state=st_diff_bid), 38)
+        # 端到端：营舍 Lv5(5材)+26材=31>=30 应识别立即升 Lv6，且 temp_ev 严禁再对已升级建筑重复计蓄水
+        cmd_up6 = _make_cmd(6, currency_tbl={21: 26}, preview_temperature=5)
+        r_bldg_up6 = ev.calc_blizzard_building_material_ev(cmd_up6, st_disc, strat)
+        self.assertIn((21, 6), r_bldg_up6["immediate_ups"])
+        r_temp_up6 = ev.calc_blizzard_temperature_ev(cmd_up6, st_disc, strat)
+        self.assertEqual(r_temp_up6["reserve_heat_ev"], 0.0)
+
         cmd_camp = _make_cmd(1, currency_tbl={21: 20})
         r_cap15 = ev.calc_blizzard_building_material_ev(cmd_camp, st_cap15, strat)
         r_cap12 = ev.calc_blizzard_building_material_ev(cmd_camp, st_cap12, strat)
@@ -1953,12 +1984,12 @@ class TestBlizzardSnowLanternEconomyAndBlindGasha(unittest.TestCase):
             blizzard_gasha_learned_map={
                 30060: {"base_cfg_id": 110, "visual_override": {"resolved_base_id": 110, "drain_all_ps": True, "stat": 103, "gain": 48, "short": "⚠️耗光体·防守+48"}},
                 30999: {"base_cfg_id": 1119, "visual_override": {"resolved_base_id": 1119, "drain_all_ps": True, "stat": 0, "gain": 0, "foc_idx": 1, "foc_up": 2, "short": "⚠️耗光体·1号投射Lv+2"}},
-                30054: {"base_cfg_id": 10151, "visual_override": {"resolved_base_id": 10151}},
+                30998: {"base_cfg_id": 10151, "visual_override": {"resolved_base_id": 10151}},
                 30053: {"base_cfg_id": 1126, "visual_override": {"resolved_base_id": 1126}},
             },
             gashapon_list=[
                 {"idx": 1, "cfg_id": 30060, "price": 60, "bought": 0, "mates": 0},
-                {"idx": 2, "cfg_id": 30054, "price": 100, "bought": 0, "mates": 0},
+                {"idx": 2, "cfg_id": 30998, "price": 100, "bought": 0, "mates": 0},
                 {"idx": 3, "cfg_id": 30053, "price": 80, "bought": 0, "mates": 0},
             ],
         )
@@ -1977,11 +2008,11 @@ class TestBlizzardSnowLanternEconomyAndBlindGasha(unittest.TestCase):
         self.assertEqual(ev_1119_hi, ev_1119_0)
         self.assertLess(ev_1119_hi, 0.0)
 
-        self.assertEqual(ev.calc_gasha_instant_gold(30054, st_learn, strat), 300)
+        self.assertEqual(ev.calc_gasha_instant_gold(30998, st_learn, strat), 300)
         wk_learn = ev.evaluate_weekend_and_shop(st_learn, strat)
         by_cid_l = {g["cfg_id"]: g for g in wk_learn["scored_gashapon"]}
-        self.assertEqual(by_cid_l[30054]["instant_gold"], 300)
-        self.assertFalse(by_cid_l[30054]["is_unknown_cfg"])
+        self.assertEqual(by_cid_l[30998]["instant_gold"], 300)
+        self.assertFalse(by_cid_l[30998]["is_unknown_cfg"])
         self.assertFalse(by_cid_l[30053]["is_unknown_cfg"])
 
         ev_1126_hi, tag_1126, _ = ev.calc_gashapon_dynamic_ev(30053, 80, 0, st_learn, strat)

@@ -74,8 +74,15 @@
   border-color: var(--ink);
 }
 
+[data-theme="dark"] .seg > .slide-indicator {
+  background: rgba(77, 141, 255, 0.22);
+  border-color: rgba(77, 141, 255, 0.42);
+  box-shadow: 0 1px 4px rgba(4, 9, 20, 0.32);
+}
+
 .seg.has-slider > .seg-btn.active,
-[data-theme="light"] .seg.has-slider > .seg-btn.active {
+[data-theme="light"] .seg.has-slider > .seg-btn.active,
+[data-theme="dark"] .seg.has-slider > .seg-btn.active {
   background: transparent;
   border-color: transparent;
   box-shadow: none;
@@ -312,6 +319,7 @@
 
 /* 4. 全局极速选人 / 选笔记浮层（缩放淡入淡出，随时可打断） */
 .modal-backdrop {
+  z-index: var(--z-modal, 1200);
   opacity: 0;
   transition: opacity 165ms var(--ease-snappy);
 }
@@ -554,8 +562,8 @@ details[open] > .cloud-sync-adv-inner {
 .overview-live-banner {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  justify-content: flex-start;
+  gap: 10px;
   padding: 9px 14px;
   margin-bottom: 14px;
   border-radius: var(--radius-sm);
@@ -587,6 +595,7 @@ details[open] > .cloud-sync-adv-inner {
 }
 
 .ov-live-cta {
+  margin-left: auto;
   font-size: 12px;
   font-weight: 800;
   color: var(--green);
@@ -598,7 +607,7 @@ details[open] > .cloud-sync-adv-inner {
 .live-drawer-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 1200;
+  z-index: var(--z-drawer, 1000);
   background: rgba(16, 27, 51, 0.34);
   backdrop-filter: blur(2px);
   display: flex;
@@ -790,5 +799,45 @@ details[open] > .cloud-sync-adv-inner {
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+/* 统一轻量错误重试卡（renderErrorRetryHtml） */
+.hc-error-retry {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 13px 16px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px solid color-mix(in srgb, var(--red) 34%, var(--border-strong));
+  box-shadow: var(--card-shadow-sm);
+}
+
+.hc-error-retry-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.hc-error-retry-msg {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--red);
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.hc-error-retry-sub {
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.hc-error-retry-btn {
+  flex-shrink: 0;
 }
 

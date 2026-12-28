@@ -8,6 +8,8 @@ import {
   setSoftLoading,
   swapContentSmoothly,
   setInlineReveal,
+  bindImeSafeInput,
+  renderErrorRetryHtml,
 } from "./utils.js";
 import { apiGet } from "./api.js";
 
@@ -97,7 +99,13 @@ export async function ensureBattlesReady(forceReload = false) {
     } catch (err) {
       const root = $("battles-root");
       if (root) {
-        root.innerHTML = `<div class="panel empty-state">加载战报失败：${esc(err.message)}</div>`;
+        root.innerHTML = renderErrorRetryHtml(`加载战报失败：${err.message}`, {
+          retryAttr: 'data-retry-action="reload-battles"',
+          label: "重试",
+        });
+        root.querySelector('[data-retry-action="reload-battles"]')?.addEventListener("click", () => {
+          ensureBattlesReady(true);
+        });
       }
       return;
     }
@@ -342,11 +350,11 @@ function renderSingleBattleWorkspace() {
     </div>
   `;
 
-  $("battle-search-input")?.addEventListener("input", (e) => {
-    state.battlesSearch = e.target.value;
+  bindImeSafeInput($("battle-search-input"), (val) => {
+    state.battlesSearch = val;
     state.battlesListLimit = BATTLE_LIST_INIT;
     refreshBattleListOnly();
-  });
+  }, 160);
   $("battle-char-select")?.addEventListener("change", (e) => {
     state.battlesCharFilter = e.target.value;
     state.battlesListLimit = BATTLE_LIST_INIT;
@@ -587,7 +595,13 @@ export async function selectBattle(battleId) {
     } catch (err) {
       if (reqSeq !== _selectBattleReqSeq) return;
       setSoftLoading(detHost, false);
-      detHost.innerHTML = `<div class="panel empty-state">加载战报明细失败：${esc(err.message)}</div>`;
+      detHost.innerHTML = renderErrorRetryHtml(`加载战报明细失败：${err.message}`, {
+        retryAttr: 'data-retry-action="reload-battle-detail"',
+        label: "重试",
+      });
+      detHost.querySelector('[data-retry-action="reload-battle-detail"]')?.addEventListener("click", () => {
+        selectBattle(battleId);
+      });
       return;
     }
   }
@@ -1087,47 +1101,98 @@ function renderTacticalAxisBody(d) {
     return true;
   };
 
+  // 节奏轴按泳道末位追踪的贪心非碰撞分配（动态 1～4 泳道，按名字宽度留足间距，避免重叠与截字）
+  const shortDotName = (raw) => {
+    const s = String(raw || "?").trim();
+    return s.length <= 4 ? s : `${s.slice(0, 3)}…`;
+  };
+  const estimateDotWidthPct = (label) => {
+    let w = 0;
+    for (const ch of String(label || "")) {
+      w += ch.charCodeAt(0) > 127 ? 1.0 : 0.6;
+    }
+    return Math.max(9.5, Math.min(18, 4.8 + w * 2.15));
+  };
+  const assignTimelineTiers = (items, getSec, getLabel) => {
+    const MAX_LANES = 4;
+    const entries = items.map((ev, idx) => {
+      const label = getLabel(ev);
+      const widthPct = estimateDotWidthPct(label);
+      const rawPct = (Number(getSec(ev) || 0) / totalSec) * 100;
+      const pct = Math.min(96.0, Math.max(4.0, rawPct));
+      return { ev, idx, label, widthPct, pct, tier: 0 };
+    });
+    const sorted = entries.slice().sort((a, b) => a.pct - b.pct || a.idx - b.idx);
+    const laneEnds = [];
+    for (const item of sorted) {
+      const left = item.pct - item.widthPct / 2;
+      const right = item.pct + item.widthPct / 2;
+      let chosen = -1;
+      for (let t = 0; t < laneEnds.length; t++) {
+        if (left >= laneEnds[t]) {
+          chosen = t;
+          break;
+        }
+      }
+      if (chosen < 0) {
+        if (laneEnds.length < MAX_LANES) {
+          chosen = laneEnds.length;
+          laneEnds.push(right);
+        } else {
+          // 超过 4 层极端扎堆时选最早结束泳道，最小化重叠
+          let minEnd = laneEnds[0];
+          chosen = 0;
+          for (let t = 1; t < laneEnds.length; t++) {
+            if (laneEnds[t] < minEnd) {
+              minEnd = laneEnds[t];
+              chosen = t;
+            }
+          }
+          laneEnds[chosen] = Math.max(laneEnds[chosen], right);
+        }
+      } else {
+        laneEnds[chosen] = right;
+      }
+      item.tier = chosen;
+    }
+    return { entries, tierCount: Math.max(1, Math.min(MAX_LANES, laneEnds.length || 1)) };
+  };
+
   // 1. 横向双轨大招节奏轨道（展示大招释放时间分布）
   const ultEvents = axis.filter((ev) => ev.type === "ult" && sideMatch(ev));
   const myUlts = ultEvents.filter((ev) => ev.is_mine);
   const oppUlts = ultEvents.filter((ev) => !ev.is_mine);
 
   const renderTrackDots = (items, isMine) => {
-    // 临近时间点 3 层错开纵向偏移防重叠
-    const placed = [];
-    return items.map((ev) => {
-      const pct = Math.min(97.5, Math.max(2.5, (Number(ev.sort_sec || 0) / totalSec) * 100));
-      let tier = 0;
-      for (let t = 0; t < 3; t++) {
-        const conflict = placed.some((prev) => Math.abs(prev.pct - pct) < 6.5 && prev.tier === t);
-        if (!conflict) {
-          tier = t;
-          break;
-        }
-        tier = (t + 1) % 3;
-      }
-      placed.push({ pct, tier });
+    const { entries, tierCount } = assignTimelineTiers(
+      items,
+      (ev) => ev.sort_sec,
+      (ev) => shortDotName(ev.actor_name)
+    );
+    const html = entries.map(({ ev, label, pct, tier }) => {
       const effHint = (ev.effects || [])
         .map((e) => `${e.target_name} ${e.kind === "stamina" ? "精力" : "能量"}+${e.delta}(${e.before}→${e.after}${e.hit_cap ? " MAX" : ""})`)
         .join(" / ");
       const tip = `${ev.clock} R${ev.round} ${ev.actor_name}「${ev.skill_name}」${effHint ? " → " + effHint : ""}`;
-      const shortNm = String(ev.actor_name || "?").slice(0, 2);
       return `
         <span class="taxis-dot ${isMine ? "is-mine" : "is-opp"} tier-${tier} ${(ev.effects || []).length ? "has-eff" : ""}" style="left:${pct.toFixed(1)}%" title="${esc(tip)}">
-          <span class="taxis-dot-label">${esc(shortNm)}</span>
+          <span class="taxis-dot-label">${esc(label)}</span>
         </span>
       `;
     }).join("");
+    return { html, tierCount };
   };
 
+  const myTrack = fSide !== "opp" ? renderTrackDots(myUlts, true) : null;
+  const oppTrack = fSide !== "mine" ? renderTrackDots(oppUlts, false) : null;
   const ticks = [0, 60, 120, 180];
   const hasOt = totalSec > 180.5;
   const trackHtml = `
     <div class="taxis-track-box">
-      ${fSide !== "opp" ? `
+      ${myTrack ? `
         <div class="taxis-lane">
           <span class="taxis-lane-tag is-mine">我方大招</span>
-          <div class="taxis-lane-rail">${renderTrackDots(myUlts, true)}</div>
+          <div class="taxis-lane-rail lanes-${myTrack.tierCount}">${myTrack.html}</div>
         </div>
       ` : ""}
       <div class="taxis-ruler">
@@ -1137,10 +1202,10 @@ function renderTacticalAxisBody(d) {
         }).join("")}
         ${hasOt ? `<span class="taxis-tick is-ot num" style="left:100%">OT</span>` : ""}
       </div>
-      ${fSide !== "mine" ? `
+      ${oppTrack ? `
         <div class="taxis-lane">
           <span class="taxis-lane-tag is-opp">敌方大招</span>
-          <div class="taxis-lane-rail">${renderTrackDots(oppUlts, false)}</div>
+          <div class="taxis-lane-rail lanes-${oppTrack.tierCount}">${oppTrack.html}</div>
         </div>
       ` : ""}
     </div>
@@ -1402,27 +1467,63 @@ function renderHmTacticalAxisBody(d) {
   const ultEvents = timeline.filter((ev) => ev.type === "ult" || ev.type === "ult_step");
   const breakEvents = timeline.filter((ev) => ev.type === "boss_break");
 
+  const shortHmLabel = (ev, kind) => {
+    if (kind === "break") return "破盾";
+    if (ev.char_name) {
+      const s = String(ev.char_name).trim();
+      return s.length <= 4 ? s : `${s.slice(0, 3)}…`;
+    }
+    return ev.step_id ? `S${ev.step_id}` : "绝技";
+  };
+  const estimateHmWidthPct = (label) => {
+    let w = 0;
+    for (const ch of String(label || "")) {
+      w += ch.charCodeAt(0) > 127 ? 1.0 : 0.6;
+    }
+    return Math.max(9.5, Math.min(18, 4.8 + w * 2.15));
+  };
   const renderHmDots = (items, kind) => {
-    const placed = [];
-    return items.map((ev) => {
-      const pct = Math.min(97.5, Math.max(2.5, (Number(ev.offset_sec || 0) / totalSec) * 100));
-      let tier = 0;
-      for (let t = 0; t < 3; t++) {
-        const conflict = placed.some((prev) => Math.abs(prev.pct - pct) < 6.8 && prev.tier === t);
-        if (!conflict) {
-          tier = t;
+    const MAX_LANES = 4;
+    const entries = items.map((ev, idx) => {
+      const label = shortHmLabel(ev, kind);
+      const widthPct = estimateHmWidthPct(label);
+      const rawPct = (Number(ev.offset_sec || 0) / totalSec) * 100;
+      const pct = Math.min(96.0, Math.max(4.0, rawPct));
+      return { ev, idx, label, widthPct, pct, tier: 0 };
+    });
+    const sorted = entries.slice().sort((a, b) => a.pct - b.pct || a.idx - b.idx);
+    const laneEnds = [];
+    for (const item of sorted) {
+      const left = item.pct - item.widthPct / 2;
+      const right = item.pct + item.widthPct / 2;
+      let chosen = -1;
+      for (let t = 0; t < laneEnds.length; t++) {
+        if (left >= laneEnds[t]) {
+          chosen = t;
           break;
         }
-        tier = (t + 1) % 3;
       }
-      placed.push({ pct, tier });
-      const label = kind === "break"
-        ? "破盾"
-        : ev.char_name
-          ? String(ev.char_name).slice(0, 2)
-          : ev.step_id
-            ? `S${ev.step_id}`
-            : "绝技";
+      if (chosen < 0) {
+        if (laneEnds.length < MAX_LANES) {
+          chosen = laneEnds.length;
+          laneEnds.push(right);
+        } else {
+          let minEnd = laneEnds[0];
+          chosen = 0;
+          for (let t = 1; t < laneEnds.length; t++) {
+            if (laneEnds[t] < minEnd) {
+              minEnd = laneEnds[t];
+              chosen = t;
+            }
+          }
+          laneEnds[chosen] = Math.max(laneEnds[chosen], right);
+        }
+      } else {
+        laneEnds[chosen] = right;
+      }
+      item.tier = chosen;
+    }
+    const html = entries.map(({ ev, label, pct, tier }) => {
       const tip = `${fmtSec(ev.offset_sec)} ${ev.label || ""}${ev.style ? ` (${ev.style})` : ""}`;
       return `
         <span class="taxis-dot ${kind === "break" ? "is-opp has-eff" : "is-mine"} tier-${tier}" style="left:${pct.toFixed(1)}%" title="${esc(tip)}">
@@ -1430,8 +1531,11 @@ function renderHmTacticalAxisBody(d) {
         </span>
       `;
     }).join("");
+    return { html, tierCount: Math.max(1, Math.min(MAX_LANES, laneEnds.length || 1)) };
   };
 
+  const hmUltTrack = renderHmDots(ultEvents, "ult");
+  const hmBreakTrack = renderHmDots(breakEvents, "break");
   const tickStep = totalSec <= 120 ? 30 : totalSec <= 240 ? 60 : 90;
   const ticks = [];
   for (let s = 0; s <= totalSec; s += tickStep) ticks.push(s);
@@ -1441,7 +1545,7 @@ function renderHmTacticalAxisBody(d) {
     <div class="taxis-track-box">
       <div class="taxis-lane">
         <span class="taxis-lane-tag is-mine">我方大招</span>
-        <div class="taxis-lane-rail">${renderHmDots(ultEvents, "ult")}</div>
+        <div class="taxis-lane-rail lanes-${hmUltTrack.tierCount}">${hmUltTrack.html}</div>
       </div>
       <div class="taxis-ruler">
         ${ticks.map((sec) => {
@@ -1451,7 +1555,7 @@ function renderHmTacticalAxisBody(d) {
       </div>
       <div class="taxis-lane">
         <span class="taxis-lane-tag is-opp">破盾节点</span>
-        <div class="taxis-lane-rail">${renderHmDots(breakEvents, "break")}</div>
+        <div class="taxis-lane-rail lanes-${hmBreakTrack.tierCount}">${hmBreakTrack.html}</div>
       </div>
     </div>
   `;
@@ -1780,13 +1884,13 @@ export function renderBattleCharWorkspace() {
     </div>
   `;
 
-  $("battle-char-filter-inp")?.addEventListener("input", (e) => {
-    const q = e.target.value.trim().toLowerCase();
+  bindImeSafeInput($("battle-char-filter-inp"), (val) => {
+    const q = String(val || "").trim().toLowerCase();
     $("battle-char-strip")?.querySelectorAll(".b-char-pill").forEach((btn) => {
       const nm = (btn.dataset.bname || "").toLowerCase();
       btn.style.display = !q || nm.includes(q) ? "" : "none";
     });
-  });
+  }, 160);
 
   $("battle-char-strip")?.querySelectorAll(".b-char-pill").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -1820,7 +1924,13 @@ async function loadAndRenderBattleCharDetail(charId) {
     } catch (err) {
       if (reqSeq !== _battleCharReqSeq) return;
       setSoftLoading(host, false);
-      host.innerHTML = `<div class="panel empty-state">读取角色实战数据失败：${esc(err.message)}</div>`;
+      host.innerHTML = renderErrorRetryHtml(`读取角色实战数据失败：${err.message}`, {
+        retryAttr: 'data-retry-action="reload-battle-char"',
+        label: "重试",
+      });
+      host.querySelector('[data-retry-action="reload-battle-char"]')?.addEventListener("click", () => {
+        loadAndRenderBattleCharDetail(charId);
+      });
       return;
     }
   }

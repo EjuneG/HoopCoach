@@ -1,5 +1,5 @@
 import { POS_ORDER, POS_LABEL, state, hooks } from "./state.js";
-import { $, esc, avatarHtml, equipIcoHtml, formatEquipTier, isSnowNote, renderScenarioFactorBadge, stripLeadingFactorFromHighlights, noteTierName, noteTierBadgeHtml, noteTierTextColor, showNoteUndoToast, swapContentSmoothly } from "./utils.js";
+import { $, esc, avatarHtml, equipIcoHtml, formatEquipTier, isSnowNote, renderScenarioFactorBadge, stripLeadingFactorFromHighlights, noteTierName, noteTierBadgeHtml, noteTierTextColor, showNoteUndoToast, swapContentSmoothly, bindImeSafeInput, showInlineConfirm } from "./utils.js";
 import { loadCoreData } from "./api.js";
 import {
   consumeFreshRainbowNotes,
@@ -668,7 +668,15 @@ function _renderBoxSubTabContent() {
         clrBtn.addEventListener("click", async () => {
           const targetBucket = tab === "bor_notes" ? "borrow" : "own";
           const bucketLabel = tab === "bor_notes" ? "好友/协会借用" : "自有";
-          if (!window.confirm(`确认清空所有【${bucketLabel}】视觉扫描记录？\n\n仅清除视觉跟拍入库的临时笔记（v_*），所有游戏日志真值笔记 100% 完整保留。清空后可直接重新跟拍重建。`)) {
+          const confirmed = await showInlineConfirm({
+            title: `清空【${bucketLabel}】视觉扫描记录`,
+            message: "仅清除视觉跟拍入库的临时笔记（v_*），所有游戏日志真值笔记 100% 完整保留。清空后可直接重新跟拍重建。",
+            confirmLabel: "确认清空",
+            cancelLabel: "取消",
+            danger: true,
+            triggerEl: clrBtn,
+          });
+          if (!confirmed) {
             return;
           }
           clrBtn.disabled = true;
@@ -1172,8 +1180,8 @@ function _renderBoxSubTabContent() {
 
     const pickerSearch = $("equip-picker-search");
     if (pickerSearch) {
-      pickerSearch.addEventListener("input", () => {
-        epState.kw = pickerSearch.value;
+      bindImeSafeInput(pickerSearch, (val) => {
+        epState.kw = val;
         const grid = $("equip-picker-grid");
         if (grid) {
           grid.innerHTML = renderPickerGridHtml(filterCatalog());

@@ -2,13 +2,140 @@
  * 公共测试辅助：轻量 Cloudflare D1 SQLite 内存 Mock（无任何私有依赖，可随公开仓导出）
  *
  * 覆盖同步槽位 (`sync_slots`)、反馈截图盲存 (`feedback_images`)、
+ * 玩家匿名词典观测与叠加层 (`dict_observations` / `dict_overlays`)、
  * 批量 SQL (`batch`) 以及常见故障注入开关 (`failImageInsert` / `failStats`)。
  */
 
 export function createMockD1({ failImageInsert = false, failStats = false } = {}) {
   const slots = new Map();
   const feedbackImages = new Map();
+  const dictObservations = [];
+  const dictObsUniqueKeys = new Set();
+  const dictOverlays = new Map();
   const seenSql = [];
+  let nextDictObsId = 1;
+
+  function makeDictObsUniqueKey(row) {
+    return [
+      row.obs_key,
+      row.obs_kind,
+      row.app_version,
+      row.dict_version,
+      row.device_hash,
+      row.day,
+    ].join("\0");
+  }
+
+  function rebuildDictObsUniqueKeys() {
+    dictObsUniqueKeys.clear();
+    for (const row of dictObservations) {
+      dictObsUniqueKeys.add(makeDictObsUniqueKey(row));
+    }
+  }
+
+  function queryDictObservations(sql, args) {
+    let rows = dictObservations.slice();
+    const whereMatch = sql.match(/\bWHERE\b([\s\S]*?)(?:\bGROUP BY\b|\bORDER BY\b|\bLIMIT\b|$)/i);
+    const whereSql = whereMatch ? whereMatch[1] : "";
+
+    const dayGeMatch = whereSql.match(/day >= \?(\d+)/);
+    if (dayGeMatch) {
+      const minDay = String(args[Number(dayGeMatch[1]) - 1] ?? "");
+      rows = rows.filter((r) => String(r.day) >= minDay);
+    }
+    const kindMatch = whereSql.match(/obs_kind = \?(\d+)/);
+    if (kindMatch) {
+      const kind = String(args[Number(kindMatch[1]) - 1] ?? "");
+      rows = rows.filter((r) => String(r.obs_kind) === kind);
+    }
+    if (whereSql.includes("conflict_local = 1")) {
+      rows = rows.filter((r) => Number(r.conflict_local) === 1);
+    }
+    const obsKeyMatch = whereSql.match(/obs_key = \?(\d+)/);
+    if (obsKeyMatch) {
+      const obsKey = String(args[Number(obsKeyMatch[1]) - 1] ?? "");
+      rows = rows.filter((r) => String(r.obs_key) === obsKey);
+    }
+    const chapterMatch = whereSql.match(/chapter_family = \?(\d+)/);
+    if (chapterMatch) {
+      const chap = String(args[Number(chapterMatch[1]) - 1] ?? "");
+      rows = rows.filter((r) => String(r.chapter_family) === chap);
+    }
+
+    const limitMatch = sql.match(/LIMIT \?(\d+)/);
+    const limit = limitMatch ? Number(args[Number(limitMatch[1]) - 1] ?? 200) : null;
+
+    if (sql.includes("GROUP BY obs_key, obs_kind, chapter_family")) {
+      const groups = new Map();
+      for (const r of rows) {
+        const gKey = `${r.obs_key}\0${r.obs_kind}\0${r.chapter_family}`;
+        let g = groups.get(gKey);
+        if (!g) {
+          g = {
+            obs_key: r.obs_key,
+            obs_kind: r.obs_kind,
+            chapter_family: r.chapter_family,
+            total_rows: 0,
+            devices: new Set(),
+            ipDays: new Set(),
+            gold_count: 0,
+            silver_count: 0,
+            info_only_count: 0,
+            conflict_count: 0,
+            appVersions: new Set(),
+            latest_day: r.day,
+          };
+          groups.set(gKey, g);
+        }
+        g.total_rows += 1;
+        g.devices.add(r.device_hash);
+        g.ipDays.add(r.ip_day_hash);
+        if (r.clean_grade === "gold") g.gold_count += 1;
+        else if (r.clean_grade === "silver") g.silver_count += 1;
+        else if (r.clean_grade === "info_only") g.info_only_count += 1;
+        if (Number(r.conflict_local) === 1) g.conflict_count += 1;
+        g.appVersions.add(r.app_version);
+        if (String(r.day) > String(g.latest_day)) g.latest_day = r.day;
+      }
+
+      let out = Array.from(groups.values()).map((g) => ({
+        obs_key: g.obs_key,
+        obs_kind: g.obs_kind,
+        chapter_family: g.chapter_family,
+        total_rows: g.total_rows,
+        distinct_devices: g.devices.size,
+        distinct_ip_days: g.ipDays.size,
+        gold_count: g.gold_count,
+        silver_count: g.silver_count,
+        info_only_count: g.info_only_count,
+        conflict_count: g.conflict_count,
+        app_versions_csv: Array.from(g.appVersions).join(","),
+        latest_day: g.latest_day,
+      }));
+      out.sort(
+        (a, b) =>
+          b.conflict_count - a.conflict_count ||
+          b.distinct_devices - a.distinct_devices ||
+          b.total_rows - a.total_rows ||
+          (b.latest_day < a.latest_day ? -1 : b.latest_day > a.latest_day ? 1 : 0)
+      );
+      if (limit !== null && Number.isFinite(limit)) {
+        out = out.slice(0, Math.max(0, limit));
+      }
+      return out;
+    }
+
+    rows.sort((a, b) => {
+      if (b.created_at !== a.created_at) {
+        return b.created_at < a.created_at ? -1 : 1;
+      }
+      return b.id - a.id;
+    });
+    if (limit !== null && Number.isFinite(limit)) {
+      rows = rows.slice(0, Math.max(0, limit));
+    }
+    return rows.map((r) => ({ ...r }));
+  }
 
   function makeStatement(sql) {
     const norm = String(sql).replace(/\s+/g, " ").trim();
@@ -29,7 +156,22 @@ export function createMockD1({ failImageInsert = false, failStats = false } = {}
           const row = feedbackImages.get(this._args[0]);
           return row ? { ...row } : null;
         }
+        if (this._sql.startsWith("SELECT") && this._sql.includes("FROM dict_overlays")) {
+          const actives = Array.from(dictOverlays.values()).filter((r) => Number(r.is_active) === 1);
+          actives.sort((a, b) => (b.published_at < a.published_at ? -1 : b.published_at > a.published_at ? 1 : 0));
+          return actives.length ? { ...actives[0] } : null;
+        }
         return null;
+      },
+      async all() {
+        if (this._sql.startsWith("SELECT") && this._sql.includes("FROM dict_observations")) {
+          return { results: queryDictObservations(this._sql, this._args) };
+        }
+        if (this._sql.startsWith("SELECT") && this._sql.includes("FROM dict_overlays")) {
+          const rows = Array.from(dictOverlays.values()).map((r) => ({ ...r }));
+          return { results: rows };
+        }
+        return { results: [] };
       },
       async run() {
         // --- sync_slots ---
@@ -98,6 +240,96 @@ export function createMockD1({ failImageInsert = false, failStats = false } = {}
           }
           return { success: true, meta: { changes: removed } };
         }
+
+        // --- dict_observations ---
+        if (this._sql.startsWith("INSERT OR IGNORE INTO dict_observations")) {
+          const [
+            obs_key,
+            obs_kind,
+            chapter_family,
+            app_version,
+            dict_version,
+            device_hash,
+            ip_day_hash,
+            clean_grade,
+            conflict_local,
+            payload_json,
+            day,
+            created_at,
+          ] = this._args;
+          const row = {
+            id: nextDictObsId,
+            obs_key,
+            obs_kind,
+            chapter_family,
+            app_version,
+            dict_version,
+            device_hash,
+            ip_day_hash,
+            clean_grade,
+            conflict_local: Number(conflict_local || 0),
+            payload_json,
+            day,
+            created_at,
+          };
+          const uKey = makeDictObsUniqueKey(row);
+          if (dictObsUniqueKeys.has(uKey)) {
+            return { success: true, meta: { changes: 0 } };
+          }
+          nextDictObsId += 1;
+          dictObsUniqueKeys.add(uKey);
+          dictObservations.push(row);
+          return { success: true, meta: { changes: 1 } };
+        }
+        if (this._sql.startsWith("DELETE FROM dict_observations WHERE created_at <")) {
+          const [cutoff] = this._args;
+          const before = dictObservations.length;
+          for (let i = dictObservations.length - 1; i >= 0; i--) {
+            if (String(dictObservations[i].created_at) < String(cutoff)) {
+              dictObservations.splice(i, 1);
+            }
+          }
+          const removed = before - dictObservations.length;
+          if (removed > 0) {
+            rebuildDictObsUniqueKeys();
+          }
+          return { success: true, meta: { changes: removed } };
+        }
+
+        // --- dict_overlays ---
+        if (this._sql.startsWith("UPDATE dict_overlays SET is_active = 0")) {
+          let changed = 0;
+          for (const row of dictOverlays.values()) {
+            if (Number(row.is_active) !== 0) {
+              row.is_active = 0;
+              changed += 1;
+            }
+          }
+          return { success: true, meta: { changes: changed } };
+        }
+        if (this._sql.startsWith("INSERT OR REPLACE INTO dict_overlays")) {
+          const [
+            dict_version,
+            sha256,
+            ingest_enabled,
+            min_client_version,
+            payload_json,
+            notes,
+            published_at,
+          ] = this._args;
+          dictOverlays.set(dict_version, {
+            dict_version,
+            sha256,
+            ingest_enabled: Number(ingest_enabled),
+            min_client_version,
+            payload_json,
+            notes,
+            is_active: 1,
+            published_at,
+          });
+          return { success: true, meta: { changes: 1 } };
+        }
+
         return { success: true, meta: { changes: 0 } };
       },
     };
@@ -107,6 +339,8 @@ export function createMockD1({ failImageInsert = false, failStats = false } = {}
     table: slots,
     slots,
     feedbackImages,
+    dictObservations,
+    dictOverlays,
     seenSql,
     prepare(sql) {
       return makeStatement(sql);
@@ -117,10 +351,21 @@ export function createMockD1({ failImageInsert = false, failStats = false } = {}
       }
       const out = [];
       for (const s of stmts) {
-        if (s._sql.startsWith("DELETE")) {
+        if (
+          s._sql.startsWith("DELETE") ||
+          s._sql.startsWith("UPDATE") ||
+          s._sql.startsWith("INSERT")
+        ) {
           await s.run();
+          out.push({ results: [] });
+        } else if (
+          s._sql.startsWith("SELECT") &&
+          (s._sql.includes("FROM dict_observations") || s._sql.includes("FROM dict_overlays"))
+        ) {
+          out.push(await s.all());
+        } else {
+          out.push({ results: [] });
         }
-        out.push({ results: [] });
       }
       return out;
     },

@@ -889,6 +889,53 @@ class TestSkillCatalogCoverageAndSlotGuard(unittest.TestCase):
         self.assertTrue(by_sup[210539]["is_superseded"])
         self.assertIn("已学上位", by_sup[210539]["badge_text"])
 
+    def test_issue49_210398_blue_and_210531_beidiqianjun(self):
+        """Issue #49 回归：210398 蓝卡修正为「从容一箭」(投射70%+意识30%)，210531 收录「背抵千钧」(瓶中青芽0★金技)。"""
+        import hud_badges as hb
+
+        cat = sa.reload_skill_catalog()
+        skills = cat.get("skills") or {}
+        e_blue = skills.get("210398")
+        e_gold = skills.get("210531")
+        self.assertIsNotNone(e_blue)
+        self.assertIsNotNone(e_gold)
+
+        self.assertEqual(e_blue["name"], "从容一箭")
+        self.assertEqual(e_blue["rarity"], "蓝")
+        self.assertTrue(e_blue.get("is_action_card"))
+        self.assertEqual(e_blue.get("action_attr_weights"), {"投射": 70, "意识": 30})
+        self.assertEqual(e_blue.get("preferred_attrs"), ["投射", "意识"])
+        self.assertEqual(e_blue.get("stance_zone"), "far")
+        self.assertEqual(e_blue.get("shot_actions"), ["three"])
+
+        self.assertEqual(e_gold["name"], "背抵千钧")
+        self.assertEqual(e_gold["rarity"], "金")
+        self.assertEqual(e_gold["quality"], 2)
+        self.assertTrue(e_gold.get("is_action_card"))
+        self.assertEqual(e_gold.get("preferred_roles"), ["得分手"])
+        self.assertEqual(e_gold.get("action_attr_weights"), {"弹跳": 80, "体能": 40})
+        self.assertEqual(e_gold.get("stance_zone"), "near")
+
+        # 复现 Issue #49 实机三选一（210531 背抵千钧 / 210286 速度优势 / 210398 从容一箭）：不再出现快速三分与免贴错位
+        evals = sa.evaluate_skill_choices(
+            1013,
+            [
+                {"skill_id": 210531, "skill_lib_type": 3, "supactor_card_id": 1279831534855466},
+                {"skill_id": 210398, "skill_lib_type": 4, "note_id": 1288077883207498},
+                {"skill_id": 210286, "skill_lib_type": 4, "note_id": 0},
+            ],
+        )
+        self.assertFalse(any(x.get("is_unknown") for x in evals))
+        self.assertFalse(any(x.get("slot_uncertain") for x in evals))
+        names = [x["skill_name"] for x in evals]
+        self.assertIn("背抵千钧", names)
+        self.assertIn("从容一箭", names)
+        self.assertNotIn("快速三分", names)
+        specs, trough = hb.build_badges_for_mode("skill_choice", {"main_char_id": 1013}, last_skill_evals=evals)
+        self.assertGreaterEqual(len(specs), 1)
+        self.assertNotIn("快速三分", trough)
+        self.assertNotIn("免贴错位", trough)
+
 
 if __name__ == "__main__":
     unittest.main()

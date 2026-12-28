@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "updated_at": "2026-12-25T02:59:55+08:00",
+  "updated_at": "2026-12-28T14:05:13+08:00",
   "notes": "《篮球少女：飞跃巅峰》全量技能真值库（同步自 hoopgirls.live/data/skills.json 并关联 characters.json）。包含普通技/动作蓝卡/高级金技/红色进化彩技/角色固有与专属被动，附带上下位覆盖链、职责位置偏好与双维进攻触发域。",
   "skills": {
     "200101": {
@@ -8438,13 +8438,13 @@
     },
     "210398": {
       "skill_id": 210398,
-      "name": "快速三分",
+      "name": "从容一箭",
       "rarity": "蓝",
       "quality": 1,
       "role_tag": "通用",
-      "desc": "获得快速三分动作，动作威力：投射*70%+运控*30%",
+      "desc": "获得灵活三分动作[技]，动作威力：投射*70%+意识*30%",
       "source": "hoopgirls.live:skills.json",
-      "short_desc": "获得快速三分动作",
+      "short_desc": "获得[技]灵活三分动作(投射70%+意识30%)",
       "rank": 25,
       "pt_cost": 10,
       "level": 1,
@@ -8458,16 +8458,17 @@
       ],
       "preferred_attrs": [
         "投射",
-        "运控"
+        "意识"
       ],
       "action_attr_weights": {
         "投射": 70,
-        "运控": 30
+        "意识": 30
       },
       "skill_trigger_domain": "shot_action",
       "shot_actions": [
         "three"
-      ]
+      ],
+      "stance_zone": "far"
     },
     "210399": {
       "skill_id": 210399,
@@ -9487,6 +9488,34 @@
         "防守者"
       ],
       "preferred_style": "速度"
+    },
+    "210531": {
+      "skill_id": 210531,
+      "name": "背抵千钧",
+      "rarity": "金",
+      "quality": 2,
+      "role_tag": "通用",
+      "desc": "获得巨兽背打动作[力]，动作威力：弹跳*80%+体能*40%\n获得技能效果：我方触发战术时，中概率中幅提升自身命中率，持续1回合；自身得分后，中概率中幅提升抗干扰能力，持续1.5分钟；作为战术终结点得分时提升近距离落位，持续1分钟",
+      "short_desc": "获得[力]巨兽背打动作(弹跳80%+体能40%)\n战术提命中·得分提抗干扰与近距落位",
+      "rank": 50,
+      "pt_cost": 20,
+      "level": 2,
+      "skill_group": 210531,
+      "is_action_card": true,
+      "preferred_roles": [
+        "得分手"
+      ],
+      "preferred_attrs": [
+        "弹跳",
+        "体能"
+      ],
+      "action_attr_weights": {
+        "弹跳": 80,
+        "体能": 40
+      },
+      "skill_trigger_domain": "stance_zone",
+      "stance_zone": "near",
+      "source": "verified_live_capture:equip_36004_0star"
     },
     "210539": {
       "skill_id": 210539,

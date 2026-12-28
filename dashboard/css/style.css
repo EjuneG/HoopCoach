@@ -24,7 +24,12 @@ html, body {
   display: none !important;
 }
 
-/* 自定义细滚动条 */
+/* 标准 + WebKit 自定义细滚动条 */
+html, body, * {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--text-dim) 40%, transparent) transparent;
+}
+
 ::-webkit-scrollbar {
   width: 8px;
   height: 8px;
@@ -43,11 +48,43 @@ html, body {
   background: color-mix(in srgb, var(--text-dim) 60%, transparent);
 }
 
+/* 顶部导航横向滚位渐隐动画属性 */
+@property --fade-start {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --fade-end {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@keyframes hc-nav-scroll-fade {
+  0% {
+    --fade-start: 0px;
+    --fade-end: 26px;
+  }
+  8% {
+    --fade-start: 26px;
+    --fade-end: 26px;
+  }
+  92% {
+    --fade-start: 26px;
+    --fade-end: 26px;
+  }
+  100% {
+    --fade-start: 26px;
+    --fade-end: 0px;
+  }
+}
+
 /* ---------- 顶部导航栏 ---------- */
 .topbar {
   position: sticky;
   top: 0;
-  z-index: 40;
+  z-index: var(--z-topbar, 40);
   background: var(--topbar-bg);
   backdrop-filter: blur(12px);
   border-bottom: var(--card-border);
@@ -57,7 +94,7 @@ html, body {
   max-width: 1380px;
   margin: 0 auto;
   padding: 0 22px;
-  height: 62px;
+  height: var(--topbar-h, 62px);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -132,6 +169,8 @@ html, body {
 }
 
 .main-nav {
+  --fade-start: 0px;
+  --fade-end: 0px;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -140,6 +179,29 @@ html, body {
   padding: 3px;
   border-radius: 11px;
   box-shadow: none;
+  min-width: 0;
+  -webkit-mask-image: linear-gradient(
+    to right,
+    transparent,
+    #000 var(--fade-start),
+    #000 calc(100% - var(--fade-end)),
+    transparent
+  );
+  mask-image: linear-gradient(
+    to right,
+    transparent,
+    #000 var(--fade-start),
+    #000 calc(100% - var(--fade-end)),
+    transparent
+  );
+}
+
+.main-nav.can-scroll-left {
+  --fade-start: 26px;
+}
+
+.main-nav.can-scroll-right {
+  --fade-end: 26px;
 }
 
 [data-theme="dark"] .main-nav {
@@ -239,7 +301,7 @@ html, body {
 
 [data-theme="dark"] .icon-btn,
 [data-theme="dark"] .action-btn {
-  border-width: 1.5px;
+  border-width: 1px;
 }
 
 .icon-btn {
@@ -279,9 +341,9 @@ html, body {
 
 [data-theme="dark"] .icon-btn:hover,
 [data-theme="dark"] .action-btn:hover {
-  border-color: var(--border-strong);
-  transform: translate(-1px, -1px);
-  box-shadow: 3px 3px 0 var(--border-strong);
+  border-color: rgba(148, 184, 255, 0.36);
+  transform: translateY(-1px);
+  box-shadow: var(--hover-card-shadow);
 }
 
 .icon-btn:active, .action-btn:active {
@@ -291,8 +353,8 @@ html, body {
 
 [data-theme="dark"] .icon-btn:active,
 [data-theme="dark"] .action-btn:active {
-  transform: translate(1px, 1px);
-  box-shadow: 1px 1px 0 var(--border-strong);
+  transform: translateY(1px);
+  box-shadow: var(--card-shadow-sm);
 }
 
 .icon-btn.is-open {
@@ -512,6 +574,13 @@ html, body {
   background: var(--ink);
   color: #ffffff;
   border-color: var(--ink);
+}
+
+[data-theme="dark"] .seg-btn.active {
+  background: rgba(77, 141, 255, 0.22);
+  color: #eef4ff;
+  border-color: rgba(77, 141, 255, 0.42);
+  box-shadow: 0 1px 4px rgba(4, 9, 20, 0.32);
 }
 
 .pill, .badge {
@@ -841,9 +910,9 @@ html, body {
 }
 
 [data-theme="dark"] .pos-card:hover {
-  transform: translate(-1.5px, -1.5px);
-  border-color: var(--border-strong);
-  box-shadow: var(--card-shadow-sm);
+  transform: translateY(-1px);
+  border-color: rgba(148, 184, 255, 0.34);
+  box-shadow: var(--hover-card-shadow);
 }
 
 .pos-card.is-best {
@@ -1034,5 +1103,101 @@ html, body {
   font-size: 12.5px;
   font-weight: 700;
   margin-bottom: 12px;
+}
+
+/* ---------- 响应式断点（统一承接窄屏单行顶栏边缘渐隐 + 核心网格降列） ---------- */
+@media (max-width: 1220px) {
+  .topbar-inner {
+    gap: 10px;
+    padding: 0 14px;
+  }
+  .main-nav {
+    flex: 1 1 auto;
+    overflow-x: auto;
+    overflow-y: hidden;
+    max-width: 100%;
+    scrollbar-width: none;
+    scroll-behavior: smooth;
+  }
+  .main-nav::-webkit-scrollbar {
+    display: none;
+  }
+  .nav-btn {
+    padding: 6px 10px;
+    font-size: 12.5px;
+    flex-shrink: 0;
+  }
+}
+
+@supports (animation-timeline: scroll(self inline)) {
+  @media (max-width: 1220px) {
+    .main-nav.is-overflowing {
+      animation: hc-nav-scroll-fade linear both;
+      animation-timeline: scroll(self inline);
+    }
+  }
+}
+
+@media (max-width: 1024px) {
+  .kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .pos-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 960px) {
+  .topbar-inner {
+    gap: 8px;
+    padding: 0 12px;
+  }
+  .brand-tag {
+    display: none;
+  }
+  .live-pulse-pill {
+    max-width: 150px;
+    padding: 0 9px;
+  }
+  .container {
+    padding: 16px 14px 40px;
+  }
+}
+
+@media (max-width: 768px) {
+  .brand-title {
+    font-size: 16.5px;
+  }
+  .brand-logo {
+    width: 30px;
+    height: 30px;
+  }
+  .topbar-actions {
+    gap: 5px;
+  }
+  .live-pulse-pill {
+    max-width: 118px;
+    padding: 0 8px;
+    font-size: 11.5px;
+  }
+  .nav-btn {
+    padding: 5px 9px;
+    font-size: 12px;
+  }
+  .panel {
+    padding: 14px 14px;
+  }
+}
+
+@media (max-width: 680px) {
+  .pos-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 600px) {
+  .kpi-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 

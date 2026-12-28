@@ -1,0 +1,1200 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+test_crowd_dict.py — Knife 2 玩家共享匿名词典与暗改雷达 v1 客户端核心引擎全场景单测
+
+严格覆盖：
+1. HUD 配置 4 键默认/迁移与可重置匿名盐校验；
+2. 精确整数区间交集反算引擎（单点/收敛/空交集 VARIANCE_WARNING / 暗改红警 STEALTH_CHANGE_ALERT）；
+3. 四道防误报卫生门禁（1200 折半、属性/体力顶格、商店回体仅吃 eff66 不吃 PPA、日向返现、名雪/近江折扣、
+   mates>0 与先斗/连抽/天赋隔离、已知随机项永不误报、未知实体过滤 100xxx）；
+4. 隐私三重门禁（白名单、sanitize_text 零字节差异拒发、crowd_dict_enabled=False 零入队零 HTTP）；
+5. Overlay 校验、单条坏项跳过、v2 未知顶层键前向兼容、硬锁「只补未知绝不覆写已知」与 ETag 304；
+6. 远程熔断 `ingest_enabled=False` / 旧版拦截、队列 50 / 批 10 / 审计日志 20 环形上限、故障零崩溃与 rt1 AST 守卫。
+"""
+
+from __future__ import annotations
+
+import ast
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+import urllib.error
+from unittest import mock
+
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+ROOT_DIR = os.path.dirname(TESTS_DIR)
+SRC_DIR = os.path.join(ROOT_DIR, "src")
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+
+import coach_catalogs as cc  # noqa: E402
+import crowd_dict as cd  # noqa: E402
+import issue_reporter  # noqa: E402
+import storage_io  # noqa: E402
+
+
+class _FakeHTTPResponse:
+    def __init__(self, body: bytes, status: int = 200, headers: dict | None = None) -> None:
+        self._buf = io.BytesIO(body)
+        self.status = status
+        self.code = status
+        self.headers = headers or {}
+
+    def read(self, n: int = -1) -> bytes:
+        return self._buf.read() if n is None or n < 0 else self._buf.read(n)
+
+    def __enter__(self) -> "_FakeHTTPResponse":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        return None
+
+
+def _sign_overlay(obj: dict) -> dict:
+    out = dict(obj)
+    out.pop("sha256", None)
+    out["sha256"] = cd.compute_overlay_sha256(out)
+    return out
+
+
+def _make_clean_state(**overrides) -> dict:
+    base = {
+        "chapter_cfg_id": 6,
+        "round": 18,
+        "ps": 60,
+        "ps_max": 130,
+        "props": {101: 500, 102: 520, 103: 480, 104: 510, 105: 490, 106: 505},
+        "prop_max": {101: 1600, 102: 1600, 103: 1600, 104: 1600, 105: 1600, 106: 1600},
+        "store_ppa": {2: 15, 3: 15, 4: 15, 5: 15},
+        "store_extra_effect_pct": 0,
+        "gasha_ppa": {1: 20, 2: 20, 3: 20, 4: 20},
+        "main_char_id": 1001,
+        "teammate_char_ids": [1004, 1007, 1012, 1013],
+        "gasha_pool_stale": False,
+    }
+    base.update(overrides)
+    return base
+
+
+class TestCrowdDictConfigAndSalt(unittest.TestCase):
+    def test_hud_config_defaults_and_salt_normalization(self) -> None:
+        defaults = cc.get_default_hud_config()
+        self.assertIs(defaults["crowd_dict_enabled"], False)
+        self.assertIs(defaults["crowd_dict_prompted"], False)
+        self.assertIs(defaults["crowd_dict_pull_enabled"], True)
+        self.assertEqual(defaults["crowd_dict_install_salt"], "")
+
+        valid_cfg = cc._normalize_hud_config_dict({
+            "crowd_dict_enabled": True,
+            "crowd_dict_prompted": True,
+            "crowd_dict_pull_enabled": False,
+            "crowd_dict_install_salt": "0123456789abcdef",
+        })
+        self.assertIs(valid_cfg["crowd_dict_enabled"], True)
+        self.assertIs(valid_cfg["crowd_dict_prompted"], True)
+        self.assertIs(valid_cfg["crowd_dict_pull_enabled"], False)
+        self.assertEqual(valid_cfg["crowd_dict_install_salt"], "0123456789abcdef")
+
+        for bad_salt in ("ABCDEF0123456789", "g" * 16, "a" * 33, "/home/alice", 12345, "abc def"):
+            norm = cc._normalize_hud_config_dict({"crowd_dict_install_salt": bad_salt})
+            self.assertEqual(norm["crowd_dict_install_salt"], "", f"非法盐未归空: {bad_salt!r}")
+
+    def test_install_salt_lazy_generation_hash_and_reset(self) -> None:
+        cfg = {"crowd_dict_enabled": True, "crowd_dict_install_salt": ""}
+        s1 = cd.ensure_install_salt(cfg, persist=False)
+        self.assertEqual(len(s1), 16)
+        self.assertEqual(cfg["crowd_dict_install_salt"], s1)
+        # 二次调用复用已有合法盐
+        self.assertEqual(cd.ensure_install_salt(cfg, persist=False), s1)
+
+        h1 = cd.compute_device_hash(s1)
+        self.assertEqual(len(h1), 16)
+        self.assertEqual(h1, cd.compute_device_hash(s1))
+
+        s2 = cd.reset_install_salt(cfg, persist=False)
+        self.assertEqual(len(s2), 16)
+        self.assertNotEqual(s2, s1)
+        self.assertEqual(cfg["crowd_dict_install_salt"], s2)
+        self.assertNotEqual(cd.compute_device_hash(s2), h1)
+
+
+class TestCrowdDictIntervalAndConsensus(unittest.TestCase):
+    def test_invert_floor_mult_interval_exact_and_edge_cases(self) -> None:
+        # base=20, store_ppa=15 + eff66=12 => mult=127/100 => floor(20*127/100)=25
+        self.assertEqual(cd.invert_floor_mult_interval(25, 127, 100), (20, 20))
+        # base=40, store_ppa=50 + eff66=12 => mult=162/100 => floor(40*162/100)=64
+        self.assertEqual(cd.invert_floor_mult_interval(64, 162, 100), (40, 40))
+        # base=3, mult=132/100 => obs=3 => exact (3, 3)
+        self.assertEqual(cd.invert_floor_mult_interval(3, 132, 100), (3, 3))
+        # 不可能解：mult=150/100 时 1->1, 2->3，不存在产出 obs=2 的正整数 base
+        self.assertIsNone(cd.invert_floor_mult_interval(2, 150, 100))
+        # 非正数与 bool 必须拒绝
+        self.assertIsNone(cd.invert_floor_mult_interval(0, 100, 100))
+        self.assertIsNone(cd.invert_floor_mult_interval(-5, 100, 100))
+        self.assertIsNone(cd.invert_floor_mult_interval(10, 0, 100))
+        self.assertIsNone(cd.invert_floor_mult_interval(True, 100, 100))  # type: ignore[arg-type]
+
+        # 穷举验证：对 1..150 的所有真实 base 与常见倍率，反算区间必须包含原 base 且两端点回代精确等于 obs
+        for mult in (100, 105, 112, 115, 127, 132, 150, 162, 185):
+            for base in range(1, 151):
+                obs = (base * mult) // 100
+                iv = cd.invert_floor_mult_interval(obs, mult, 100)
+                self.assertIsNotNone(iv)
+                lo, hi = iv  # type: ignore[misc]
+                self.assertLessEqual(lo, base)
+                self.assertLessEqual(base, hi)
+                self.assertEqual((lo * mult) // 100, obs)
+                self.assertEqual((hi * mult) // 100, obs)
+
+    def test_intersect_intervals_and_consensus_verdicts(self) -> None:
+        self.assertEqual(cd.intersect_intervals([]), ("NO_DATA", None))
+        # 窄区间收敛为唯一解
+        self.assertEqual(cd.intersect_intervals([(19, 21), (20, 22), (18, 20)]), ("UNIQUE", (20, 20)))
+        # 未完全收敛
+        self.assertEqual(cd.intersect_intervals([(19, 22), (20, 23)]), ("NARROW_RANGE", (20, 22)))
+        # 空交集绝不取均值
+        self.assertEqual(cd.intersect_intervals([(10, 12), (15, 18)]), ("VARIANCE_WARNING", (15, 12)))
+
+        # 1) HIGH_CONFIDENCE：独立设备>=3、独立IP>=2且交集唯一
+        samples_ok = [
+            {"device_hash": "d1", "ip_day_hash": "ip1", "clean_grade": "gold", "app_version": "0.32.1", "payload": {"base_lo": 20, "base_hi": 21}},
+            {"device_hash": "d2", "ip_day_hash": "ip2", "clean_grade": "gold", "app_version": "0.32.1", "payload": {"base_lo": 19, "base_hi": 20}},
+            {"device_hash": "d3", "ip_day_hash": "ip2", "clean_grade": "gold", "app_version": "0.32.1", "payload": {"base_lo": 20, "base_hi": 20}},
+        ]
+        res_ok = cd.evaluate_consensus(samples_ok)
+        self.assertEqual(res_ok["verdict"], "HIGH_CONFIDENCE")
+        self.assertEqual(res_ok["base_value"], 20)
+        self.assertEqual(res_ok["distinct_devices"], 3)
+        self.assertEqual(res_ok["distinct_ip_days"], 2)
+
+        # 2) PENDING_MORE_SAMPLES：仅 2 台设备未达门槛
+        res_pend = cd.evaluate_consensus(samples_ok[:2])
+        self.assertEqual(res_pend["verdict"], "PENDING_MORE_SAMPLES")
+
+        # 3) VARIANCE_WARNING：干净样本矛盾
+        samples_var = [
+            {"device_hash": "d1", "ip_day_hash": "ip1", "clean_grade": "gold", "payload": {"base_lo": 20, "base_hi": 20}},
+            {"device_hash": "d2", "ip_day_hash": "ip2", "clean_grade": "gold", "payload": {"base_lo": 30, "base_hi": 30}},
+            {"device_hash": "d3", "ip_day_hash": "ip3", "clean_grade": "gold", "payload": {"base_lo": 20, "base_hi": 20}},
+        ]
+        res_var = cd.evaluate_consensus(samples_var, local_expected_base=20)
+        self.assertEqual(res_var["verdict"], "VARIANCE_WARNING")
+        self.assertIsNone(res_var["base_value"])
+
+        # 4) STEALTH_CHANGE_ALERT：最新版本 3 设备 2 IP 一致偏离静态值 20 -> 25
+        samples_stealth = [
+            {"device_hash": "d0", "ip_day_hash": "ip0", "clean_grade": "gold", "app_version": "0.31.0", "payload": {"base_lo": 20, "base_hi": 20}},
+            {"device_hash": "d1", "ip_day_hash": "ip1", "clean_grade": "gold", "app_version": "0.32.1", "payload": {"base_lo": 25, "base_hi": 25}},
+            {"device_hash": "d2", "ip_day_hash": "ip2", "clean_grade": "gold", "app_version": "0.32.1", "payload": {"base_lo": 25, "base_hi": 25}},
+            {"device_hash": "d3", "ip_day_hash": "ip2", "clean_grade": "gold", "app_version": "0.32.1", "payload": {"base_lo": 25, "base_hi": 25}},
+        ]
+        res_alert = cd.evaluate_consensus(samples_stealth, local_expected_base=20, latest_app_version="0.32.1")
+        self.assertEqual(res_alert["verdict"], "STEALTH_CHANGE_ALERT")
+        self.assertEqual(res_alert["base_value"], 25)
+        self.assertTrue(res_alert["local_mismatch"])
+
+        # 若全是旧版样本，不得触发最新正式版 STEALTH_CHANGE_ALERT
+        res_old_only = cd.evaluate_consensus(
+            [
+                {"device_hash": "d1", "ip_day_hash": "ip1", "clean_grade": "gold", "app_version": "0.31.0", "payload": {"base_lo": 25, "base_hi": 25}},
+                {"device_hash": "d2", "ip_day_hash": "ip2", "clean_grade": "gold", "app_version": "0.31.0", "payload": {"base_lo": 25, "base_hi": 25}},
+                {"device_hash": "d3", "ip_day_hash": "ip3", "clean_grade": "gold", "app_version": "0.31.0", "payload": {"base_lo": 25, "base_hi": 25}},
+            ],
+            local_expected_base=20,
+            latest_app_version="0.32.1",
+        )
+        self.assertEqual(res_old_only["verdict"], "PENDING_MORE_SAMPLES")
+
+        # 5) INFO_ONLY：仅 info_only 存在样本
+        res_info = cd.evaluate_consensus([
+            {"device_hash": "d1", "ip_day_hash": "ip1", "clean_grade": "info_only", "payload": {"item_id": 31299}},
+        ])
+        self.assertEqual(res_info["verdict"], "INFO_ONLY")
+
+
+class TestCrowdDictHygieneGates(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="hoopcoach_cd_gates_")
+        self._orig_cache = cd.OVERLAY_CACHE_PATH
+        self._orig_audit = cd.UPLOAD_AUDIT_LOG_PATH
+        cd.OVERLAY_CACHE_PATH = os.path.join(self._tmp.name, "overlay.json")
+        cd.UPLOAD_AUDIT_LOG_PATH = os.path.join(self._tmp.name, "audit.jsonl")
+        cd.reset_overlay_cache()
+        self.obs = cd.CrowdDictObserver(audit_path=cd.UPLOAD_AUDIT_LOG_PATH)
+        self.cfg_on = {
+            "crowd_dict_enabled": True,
+            "crowd_dict_pull_enabled": True,
+            "crowd_dict_install_salt": "0123456789abcdef",
+        }
+
+    def tearDown(self) -> None:
+        cd.OVERLAY_CACHE_PATH = self._orig_cache
+        cd.UPLOAD_AUDIT_LOG_PATH = self._orig_audit
+        cd.reset_overlay_cache()
+        self._tmp.cleanup()
+
+    def test_1200_halving_and_cap_truncation_blocked(self) -> None:
+        # 1) 过 1200 折半：已知 31019 投射秘籍(base=20, ppa=15 => 23, 过1200折半得+11)绝不误报 conflict_local=1
+        st = _make_clean_state()
+        cd.append_crowd_event(st, {
+            "type": "store_buy_diff",
+            "item_id": 31019,
+            "atomic_clean": True,
+            "price_paid": 60,
+            "props_before": {101: 1210},
+            "props_after": {101: 1221},
+            "prop_max_after": {101: 1600},
+            "store_ppa": {2: 15},
+            "eff66_s2": 0,
+        })
+        self.assertEqual(self.obs.drain_state_events(st, hud_config=self.cfg_on), 0)
+
+        # 未知商品过 1200 折半 -> 降级 info_only 且不产出 base_lo/base_hi
+        cd.append_crowd_event(st, {
+            "type": "store_buy_diff",
+            "item_id": 31991,
+            "atomic_clean": True,
+            "price_paid": 60,
+            "props_before": {101: 1190},
+            "props_after": {101: 1206},
+            "prop_max_after": {101: 1600},
+            "store_ppa": {2: 15, 3: 15, 4: 15, 5: 15},
+        })
+        self.assertEqual(self.obs.drain_state_events(st, hud_config=self.cfg_on), 1)
+        item = self.obs.peek_queue()[-1]
+        self.assertEqual(item["clean_grade"], "info_only")
+        self.assertIs(item["payload"]["clean_stat"], False)
+        self.assertNotIn("base_lo", item["payload"])
+
+        # 2) 未到 1200 但属性触顶截断 (1095 -> 1100 == cap 1100) -> 已知项 0 误报，未知项 clean_stat=False
+        cd.append_crowd_event(st, {
+            "type": "store_buy_diff",
+            "item_id": 31019,
+            "atomic_clean": True,
+            "props_before": {101: 1095},
+            "props_after": {101: 1100},
+            "prop_max_after": {101: 1100},
+            "store_ppa": {2: 15},
+        })
+        self.assertEqual(self.obs.drain_state_events(st, hud_config=self.cfg_on), 0)
+
+        # 3) 体力顶格截断 (120 -> 130 == ps_cap 130) & 体力归零截断 (10 -> 0) -> 已知项 0 误报，未知项 clean_ps=False
+        cd.append_crowd_event(st, {
+            "type": "store_buy_diff",
+            "item_id": 31000,
+            "atomic_clean": True,
+            "ps_before": 120,
+            "ps_after": 130,
+            "ps_cap_after": 130,
+        })
+        self.assertEqual(self.obs.drain_state_events(st, hud_config=self.cfg_on), 0)
+
+        cd.append_crowd_event(st, {
+            "type": "store_buy_diff",
+            "item_id": 31992,
+            "atomic_clean": True,
+            "ps_before": 120,
+            "ps_after": 130,
+            "ps_cap_after": 130,
+        })
+        self.assertEqual(self.obs.drain_state_events(st, hud_config=self.cfg_on), 1)
+        ps_item = self.obs.peek_queue()[-1]
+        self.assertEqual(ps_item["clean_grade"], "info_only")
+        self.assertIs(ps_item["payload"]["clean_ps"], False)
+        self.assertNotIn("inferred_ps_lo", ps_item["payload"])
+
+        # 体力归零截断 (ps_after == 0) 同样判 clean_ps=False
+        cd.append_crowd_event(st, {
+            "type": "store_buy_diff",
+            "item_id": 31996,
+            "atomic_clean": True,
+            "ps_before": 15,
+            "ps_after": 0,
+            "ps_cap_after": 130,
+        })
+        self.assertEqual(self.obs.drain_state_events(st, hud_config=self.cfg_on), 1)
+        ps_zero_item = self.obs.peek_queue()[-1]
+        self.assertEqual(ps_zero_item["clean_grade"], "info_only")
+        self.assertIs(ps_zero_item["payload"]["clean_ps"], False)
+
+    def test_store_potion_only_eats_eff66_not_store_ppa(self) -> None:
+        st = _make_clean_state(store_ppa={2: 50, 3: 50, 4: 50, 5: 50}, store_extra_effect_pct=12)
+        # 已知 31000 (ps=20) 在 store_ppa=50%, eff66_s2=12% 时实测 +22 (floor(20*1.12)) -> 精确匹配静默不报
+        cd.append_crowd_event(st, {
+            "type": "store_buy_diff",
+            "item_id": 31000,
+            "atomic_clean": True,
+            "ps_before": 40,
+            "ps_after": 62,
+            "ps_cap_after": 130,
+        })
+        self.assertEqual(self.obs.drain_state_events(st, hud_config=self.cfg_on), 0)
+
+        # 未知回体药 31993 (真实 base=50) 在 store_ppa=50%, eff66_s2=12% 实测 +56 -> 按 112/100 精准反算 (50, 50)
+        cd.append_crowd_event(st, {
+            "type": "store_buy_diff",
+            "item_id": 31993,
+            "atomic_clean": True,
+            "price_paid": 80,
+            "ps_before": 30,
+            "ps_after": 86,
+            "ps_cap_after": 130,
+        })
+        self.assertEqual(self.obs.drain_state_events(st, hud_config=self.cfg_on), 1)
+        it = self.obs.peek_queue()[-1]
+        self.assertEqual(it["clean_grade"], "gold")
+        self.assertEqual(it["payload"]["mult_num"], 112)
+        self.assertEqual(it["payload"]["eff66_s2"], 12)
+        self.assertEqual(it["payload"]["inferred_ps_lo"], 50)
+        self.assertEqual(it["payload"]["inferred_ps_hi"], 50)
+        self.assertEqual(it["payload"]["base_lo"], 50)
+        self.assertEqual(it["payload"]["base_hi"], 50)
+        self.assertNotIn("ppa_pct", it["payload"])
+
+    def test_store_stealth_conflict_detection_vs_clean_match(self) -> None:
+        st = _make_clean_state(store_ppa={2: 15}, store_extra_effect_pct=12)
+        # 31019 投射秘籍 base=20，mult=127/100 => floor(20*127/100)=25 -> 匹配时静默丢弃
+        cd.append_crowd_event(st, {
+            "type": "store_buy_diff",
+            "item_id": 31019,
+            "atomic_clean": True,
+            "props_before": {101: 400},
+            "props_after": {101: 425},
+            "prop_max_after": {101: 1600},
+        })
+        self.assertEqual(self.obs.drain_state_events(st, hud_config=self.cfg_on), 0)
+
+        # 若官方暗改 31019 为 base=15 => floor(15*127/100)=19 -> 触发 conflict_local=1 且反算 [15, 15]
+        cd.append_crowd_event(st, {
+            "type": "store_buy_diff",
+            "item_id": 31019,
+            "atomic_clean": True,
+            "props_before": {101: 400},
+            "props_after": {101: 419},
+            "prop_max_after": {101: 1600},
+        })
+        self.assertEqual(self.obs.drain_state_events(st, hud_config=self.cfg_on), 1)
+        cf = self.obs.peek_queue()[-1]
+        self.assertEqual(cf["obs_kind"], "store_diff")
+        self.assertEqual(cf["clean_grade"], "gold")
+        self.assertEqual(cf["conflict_local"], 1)
+        self.assertEqual(cf["payload"]["local_expected"], 20)
+        self.assertEqual(cf["payload"]["base_lo"], 15)
+        self.assertEqual(cf["payload"]["base_hi"], 15)
+
+        # 若阵容含商店倍率天赋角色 (1038 降旗)，即使数值变成 37 也绝不误报 conflict_local=1
+        st_talent = _make_clean_state(teammate_char_ids=[1038, 1007, 1012, 1013], store_ppa={2: 15}, store_extra_effect_pct=12)
+        cd.append_crowd_event(st_talent, {
+            "type": "store_buy_diff",
+            "item_id": 31019,
+            "atomic_clean": True,
+            "props_before": {101: 400},
+            "props_after": {101: 437},
+            "prop_max_after": {101: 1600},
+        })
+        self.assertEqual(self.obs.drain_state_events(st_talent, hud_config=self.cfg_on), 0)
+
+    def test_hinata_cashback_nayuki_discount_and_probabilistic_items(self) -> None:
+        # 1) 日向巡 1047 返现 + 名雪 1019 减价
+        st_hn = _make_clean_state(teammate_char_ids=[1047, 1019, 1007, 1012])
+        cd.append_crowd_event(st_hn, {
+            "type": "store_buy_diff",
+            "item_id": 31994,
+            "atomic_clean": True,
+            "price_paid": 45,
+            "gold_delta": -15,  # 扣 45 但第 3 件返 +30
+            "props_before": {102: 500},
+            "props_after": {102: 523},
+            "prop_max_after": {102: 1600},
+        })
+        self.assertEqual(self.obs.drain_state_events(st_hn, hud_config=self.cfg_on), 1)
+        it = self.obs.peek_queue()[-1]
+        self.assertIs(it["payload"]["has_cashback"], True)
+        self.assertIs(it["payload"]["price_clean"], False)
+        self.assertNotIn("gold_delta", it["payload"])
+        self.assertNotIn("price", it["payload"])
+        self.assertEqual(it["payload"]["price_paid"], 45)
+        # 属性本身不受日向/名雪影响，依然精确反算 base=20
+        self.assertEqual(it["payload"]["base_lo"], 20)
+        self.assertEqual(it["payload"]["base_hi"], 20)
+
+        # 2) 已知随机项 (31047/1121 大乐透, 31017 偶然饮料++, 31206 盲盒三明治, 31059 怪味饮料, 31109 奇妙秘籍+) 绝不触发 conflict_local=1
+        st_clean = _make_clean_state()
+        for iid in (31047, 31017, 31206, 31059, 31109):
+            self.assertTrue(cd.is_known_probabilistic_store_item(iid, cc.BLIZZARD_STORE_ITEM_CATALOG.get(iid)))
+            cd.append_crowd_event(st_clean, {
+                "type": "store_buy_diff",
+                "item_id": iid,
+                "atomic_clean": True,
+                "props_before": {101: 400},
+                "props_after": {101: 499},
+                "prop_max_after": {101: 1600},
+                "ps_before": 40,
+                "ps_after": 40,
+                "ps_cap_after": 130,
+            })
+        self.assertEqual(self.obs.drain_state_events(st_clean, hud_config=self.cfg_on), 0)
+
+        # 未知理疗 400105 属于 KNOWN_PROBABILISTIC_STORE_IDS -> 标 known_probabilistic=True、info_only、conflict_local=0
+        cd.append_crowd_event(st_clean, {
+            "type": "store_buy_diff",
+            "item_id": 400105,
+            "atomic_clean": True,
+            "props_before": {101: 400},
+            "props_after": {101: 418},
+            "prop_max_after": {101: 1600},
+        })
+        self.assertEqual(self.obs.drain_state_events(st_clean, hud_config=self.cfg_on), 1)
+        it_p = self.obs.peek_queue()[-1]
+        self.assertEqual(it_p["conflict_local"], 0)
+        self.assertEqual(it_p["clean_grade"], "info_only")
+        self.assertIs(it_p["payload"]["known_probabilistic"], True)
+        self.assertNotIn("base_lo", it_p["payload"])
+
+        # 3) 非原子单步 (atomic_clean=False) 未知项降级 unknown_id (info_only)，绝不产 store_diff
+        cd.append_crowd_event(st_clean, {
+            "type": "store_buy_diff",
+            "item_id": 31995,
+            "atomic_clean": False,
+            "props_before": {101: 400},
+            "props_after": {101: 450},
+            "prop_max_after": {101: 1600},
+        })
+        self.assertEqual(self.obs.drain_state_events(st_clean, hud_config=self.cfg_on), 1)
+        it_na = self.obs.peek_queue()[-1]
+        self.assertEqual(it_na["obs_kind"], "unknown_id")
+        self.assertEqual(it_na["clean_grade"], "info_only")
+
+    def test_gasha_gates_mates_ponto_stale_oumi_ocr_and_unknown_entity(self) -> None:
+        # 1) mates > 0 / 先斗 1032 / gasha_pool_stale 隔离：已知扭蛋 30004 (蓝投射+30) 0 误报，未知 30053 降级 unknown_id
+        st_ponto = _make_clean_state(teammate_char_ids=[1032, 1007, 1012, 1013])
+        cd.append_crowd_event(st_ponto, {
+            "type": "gasha_buy_diff",
+            "cfg_id": 30004,
+            "atomic_clean": True,
+            "mates": 0,
+            "props_before": {101: 400},
+            "props_after": {101: 470},
+            "prop_max_after": {101: 1600},
+        })
+        self.assertEqual(self.obs.drain_state_events(st_ponto, hud_config=self.cfg_on), 0)
+
+        st_clean = _make_clean_state()
+        cd.append_crowd_event(st_clean, {
+            "type": "gasha_buy_diff",
+            "cfg_id": 30053,
+            "atomic_clean": True,
+            "mates": 2,
+            "price": 80,
+            "props_before": {101: 400},
+            "props_after": {101: 460},
+            "prop_max_after": {101: 1600},
+        })
+        self.assertEqual(self.obs.drain_state_events(st_clean, hud_config=self.cfg_on), 1)
+        g_unk = self.obs.peek_queue()[-1]
+        self.assertEqual(g_unk["obs_kind"], "unknown_id")
+        self.assertEqual(g_unk["clean_grade"], "info_only")
+
+        # 2) 纯净雪原扭蛋差分（mates=0, 无先斗/天赋, gasha_ppa[2]=25, eff66_s2=12 不参与扭蛋）
+        # 先验证连抽过期池 gasha_pool_stale=True 时：已知扭蛋 0 误报，未知扭蛋降级 unknown_id (info_only)
+        st_stale = _make_clean_state(gasha_pool_stale=True)
+        cd.append_crowd_event(st_stale, {
+            "type": "gasha_buy_diff",
+            "cfg_id": 30004,
+            "atomic_clean": True,
+            "mates": 0,
+            "props_before": {101: 400},
+            "props_after": {101: 490},
+            "prop_max_after": {101: 1600},
+        })
+        cd.append_crowd_event(st_stale, {
+            "type": "gasha_buy_diff",
+            "cfg_id": 35501,
+            "atomic_clean": True,
+            "mates": 0,
+            "props_before": {101: 400},
+            "props_after": {101: 450},
+            "prop_max_after": {101: 1600},
+        })
+        self.assertEqual(self.obs.drain_state_events(st_stale, hud_config=self.cfg_on), 1)
+        stale_it = self.obs.peek_queue()[-1]
+        self.assertEqual(stale_it["obs_key"], "gasha:blizzard:35501")
+        self.assertEqual(stale_it["obs_kind"], "unknown_id")
+        self.assertEqual(stale_it["clean_grade"], "info_only")
+
+        st_gclean = _make_clean_state(gasha_ppa={1: 10, 2: 25, 3: 30, 4: 40}, store_extra_effect_pct=12)
+        cd.append_crowd_event(st_gclean, {
+            "type": "gasha_buy_diff",
+            "cfg_id": 30053,
+            "atomic_clean": True,
+            "mates": 0,
+            "price": 80,
+            "props_before": {103: 400},
+            "props_after": {103: 460},  # +60 = floor(48 * 125 / 100)
+            "prop_max_after": {103: 1600},
+        })
+        self.assertEqual(self.obs.drain_state_events(st_gclean, hud_config=self.cfg_on), 1)
+        g_gold = self.obs.peek_queue()[-1]
+        self.assertEqual(g_gold["obs_kind"], "gasha_diff")
+        self.assertEqual(g_gold["clean_grade"], "gold")
+        self.assertEqual(g_gold["payload"]["mult_num"], 125)
+        self.assertEqual(g_gold["payload"]["base_lo"], 48)
+        self.assertEqual(g_gold["payload"]["base_hi"], 48)
+
+        # 3) 近江 1003 扭蛋减价 -> gasha_pool 标 price_clean=False，传 price_paid
+        st_oumi = _make_clean_state(teammate_char_ids=[1003, 1007, 1012, 1013])
+        cd.append_crowd_event(st_oumi, {
+            "type": "gasha_pool",
+            "items": [
+                {"cfg_id": 30001, "price": 50, "mates": 0},  # 已知跳过
+                {"cfg_id": 30060, "price": 85, "mates": 1, "trans_id_list": [30060]},  # 未知上报
+            ],
+        })
+        self.assertEqual(self.obs.drain_state_events(st_oumi, hud_config=self.cfg_on), 1)
+        gp = self.obs.peek_queue()[-1]
+        self.assertEqual(gp["obs_key"], "gasha:blizzard:30060")
+        self.assertIs(gp["payload"]["price_clean"], False)
+        self.assertEqual(gp["payload"]["price_paid"], 85)
+        self.assertNotIn("price", gp["payload"])
+
+        # 4) gasha_ocr 置信度与 base_cfg_id 门禁
+        cd.append_crowd_event(st_clean, {
+            "type": "gasha_ocr",
+            "cfg_id": 30053,
+            "base_cfg_id": 95,
+            "upgrade_tier": 0,
+            "confidence": 0.72,  # 低于 0.85 拒绝
+            "title": "小游戏强化",
+        })
+        cd.append_crowd_event(st_clean, {
+            "type": "gasha_ocr",
+            "cfg_id": 30053,
+            "base_cfg_id": 999999,  # 非法 base_cfg_id 拒绝
+            "upgrade_tier": 0,
+            "confidence": 0.95,
+        })
+        cd.append_crowd_event(st_clean, {
+            "type": "gasha_ocr",
+            "cfg_id": 30053,
+            "base_cfg_id": 95,
+            "upgrade_tier": 1,
+            "confidence": 0.93,
+            "tier_color": "purple",
+            "title": "小游戏强化",
+            "reason": "exact_title",
+            "screenshot_path": "/home/alice/secret.png",  # 非白名单键必须被忽略
+        })
+        self.assertEqual(self.obs.drain_state_events(st_clean, hud_config=self.cfg_on), 1)
+        ocr_it = self.obs.peek_queue()[-1]
+        self.assertEqual(ocr_it["obs_kind"], "gasha_ocr")
+        self.assertEqual(ocr_it["payload"]["base_cfg_id"], 95)
+        self.assertEqual(ocr_it["payload"]["upgrade_tier"], 1)
+        self.assertNotIn("screenshot_path", ocr_it["payload"])
+
+        # 5) unknown_entity 跳过 100xxx 球星卡动态剧情，保留其他未知 event / state / equip
+        cd.append_crowd_event(st_clean, {"type": "unknown_entity", "entity_kind": "event", "entity_id": 100523})
+        cd.append_crowd_event(st_clean, {"type": "unknown_entity", "entity_kind": "event", "entity_id": 500123, "source_type": 13})
+        cd.append_crowd_event(st_clean, {"type": "unknown_entity", "entity_kind": "state", "entity_id": 600099})
+        cd.append_crowd_event(st_clean, {"type": "unknown_entity", "entity_kind": "equip", "entity_id": 11099})
+        self.assertEqual(self.obs.drain_state_events(st_clean, hud_config=self.cfg_on), 2)
+        keys = [x["obs_key"] for x in self.obs.peek_queue()[-2:]]
+        self.assertEqual(keys, ["unknown:state:600099", "unknown:equip:11099"])
+
+
+class TestCrowdDictPrivacyKillSwitchAndAudit(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="hoopcoach_cd_priv_")
+        self._orig_cache = cd.OVERLAY_CACHE_PATH
+        self._orig_audit = cd.UPLOAD_AUDIT_LOG_PATH
+        cd.OVERLAY_CACHE_PATH = os.path.join(self._tmp.name, "overlay.json")
+        cd.UPLOAD_AUDIT_LOG_PATH = os.path.join(self._tmp.name, "audit.jsonl")
+        cd.reset_overlay_cache()
+        self.obs = cd.CrowdDictObserver(
+            audit_path=cd.UPLOAD_AUDIT_LOG_PATH,
+            base_url="https://mock.worker.example",
+        )
+        self.cfg_on = {
+            "crowd_dict_enabled": True,
+            "crowd_dict_pull_enabled": True,
+            "crowd_dict_install_salt": "abcdef0123456789",
+        }
+        self.cfg_off = {
+            "crowd_dict_enabled": False,
+            "crowd_dict_pull_enabled": True,
+            "crowd_dict_install_salt": "",
+        }
+
+    def tearDown(self) -> None:
+        cd.OVERLAY_CACHE_PATH = self._orig_cache
+        cd.UPLOAD_AUDIT_LOG_PATH = self._orig_audit
+        cd.reset_overlay_cache()
+        self._tmp.cleanup()
+
+    def test_disabled_hard_zero_enqueue_and_zero_http(self) -> None:
+        st = _make_clean_state()
+        cd.append_crowd_event(st, {"type": "store_shelf", "item_id": 31299, "price": 70})
+        self.assertEqual(self.obs.drain_state_events(st, hud_config=self.cfg_off), 0)
+        self.assertEqual(self.obs.pending_count(), 0)
+        # 事件缓冲区已清空，防止后续开启后追溯上报
+        self.assertEqual(st.get("_crowd_events"), [])
+
+        called = []
+
+        def _fake_opener(req, timeout=5.0):
+            called.append(req.full_url)
+            return _FakeHTTPResponse(b'{"ok":true}')
+
+        res = self.obs.flush_sync(opener=_fake_opener, hud_config=self.cfg_off)
+        self.assertTrue(res["skipped"])
+        self.assertEqual(called, [])
+
+    def test_privacy_sanitize_byte_diff_rejects_sensitive_payloads(self) -> None:
+        st = _make_clean_state()
+        sensitive_strings = [
+            r"C:\Users\alice\Documents\LQSN",
+            r"C:\\Users\\alice\\log.txt",
+            "/home/bob/Workspace/secret",
+            "/Users/bob/Desktop/a.txt",
+            "uid ob_1234567890",
+            "player 1001234567",
+            "openid wx_abc123_def",
+            "Authorization: Basic dXNlcjpwYXNz",
+            "Bearer abcdef12",
+            "tok ghp_1234567890abcdef1234",
+            "pat github_pat_1234567890abcdef12345678",
+            "key sk-abcdef12345678901234",
+        ]
+        for idx, leak in enumerate(sensitive_strings):
+            cd.append_crowd_event(st, {
+                "type": "gasha_ocr",
+                "cfg_id": 35000 + idx,
+                "base_cfg_id": 95,
+                "upgrade_tier": 0,
+                "confidence": 0.95,
+                "title": leak,
+            })
+        added = self.obs.drain_state_events(st, hud_config=self.cfg_on)
+        self.assertEqual(added, 0)
+        self.assertEqual(self.obs.pending_count(), 0)
+        self.assertEqual(self.obs.stats["privacy_blocked"], len(sensitive_strings))
+
+        # 额外验证：即便发送队列在 flush 前被外部注入敏感路径或嵌套类型混淆，flush_sync 也会拒发且不触发 HTTP
+        called = []
+        self.obs._queue.append({
+            "obs_key": "gasha:blizzard:35099",
+            "obs_kind": "gasha_ocr",
+            "chapter_family": "blizzard",
+            "clean_grade": "gold",
+            "conflict_local": 0,
+            "payload": {"cfg_id": 35099, "title": r"C:\\Users\\bob\\secret"},
+        })
+        res_blk = self.obs.flush_sync(
+            opener=lambda req, timeout=5.0: called.append(req) or _FakeHTTPResponse(b'{"ok":true}'),
+            hud_config=self.cfg_on,
+        )
+        self.assertFalse(res_blk["ok"])
+        self.assertEqual(res_blk["reason"], "privacy_sanitize_diff")
+        self.assertEqual(called, [])
+
+    def test_observe_payload_strict_field_types_block_nested_confusion(self) -> None:
+        # 1) 嵌套对象伪装标量（如 item_id: {role_id, openid}）必须在入队与发送双关被拦截
+        bad_nested = {
+            "obs_key": "store:blizzard:31299",
+            "obs_kind": "store_diff",
+            "chapter_family": "blizzard",
+            "clean_grade": "gold",
+            "conflict_local": 0,
+            "payload": {"item_id": {"role_id": "1001234567", "openid": "wx_abc"}},
+        }
+        self.assertFalse(self.obs._enqueue_observation(bad_nested))
+        self.assertEqual(self.obs.pending_count(), 0)
+
+        # 2) 其他典型字段类型/枚举越界全部拦截
+        bad_payloads = [
+            {"item_id": True},  # bool 伪装 int
+            {"price_clean": "true"},  # str 伪装 bool
+            {"stat_deltas": {"999": 10}},  # 非 101..106 键
+            {"stat_deltas": {"101": 5000}},  # 超 -2000..2000 范围
+            {"states_added": ["not_int"]},  # 非 int 列表元素
+            {"local_expected": {"nested": 1}},  # dict 伪装标量
+            {"local_expected": "uid 1001234567"},  # 含裸 10 位 UID
+            {"confidence": 1.5},  # 超 0..1 范围
+            {"inferred_mode": "other"},  # 禁止的 mode 枚举
+            {"tier_color": "unknown"},  # 禁止的 tier_color 枚举
+            {"entity_kind": "player"},  # 非 event|state|equip
+        ]
+        for idx, bp in enumerate(bad_payloads):
+            ok = self.obs._enqueue_observation({
+                "obs_key": f"store:blizzard:{36000 + idx}",
+                "obs_kind": "store_diff",
+                "chapter_family": "blizzard",
+                "clean_grade": "gold",
+                "conflict_local": 0,
+                "payload": bp,
+            })
+            self.assertFalse(ok, f"非法 payload 未被拦截: {bp!r}")
+        self.assertEqual(self.obs.pending_count(), 0)
+
+        # 3) 合法强类型（含 all_5、white、local_expected 数值与安全字符串）正常通过
+        good_item = {
+            "obs_key": "store:blizzard:36999",
+            "obs_kind": "store_diff",
+            "chapter_family": "blizzard",
+            "clean_grade": "gold",
+            "conflict_local": 0,
+            "payload": {
+                "item_id": 36999,
+                "price_clean": True,
+                "stat_deltas": {"101": 20, "102": 20},
+                "states_added": [301, 302],
+                "inferred_mode": "all_5",
+                "tier_color": "white",
+                "confidence": 0.92,
+                "local_expected": 20,
+            },
+        }
+        self.assertTrue(self.obs._enqueue_observation(good_item))
+        self.assertEqual(self.obs.pending_count(), 1)
+
+        # 4) device_hash 含 10 位连续数字时绝不被误杀（裸 UID 正则仅作用于 payload 字符串值）
+        sent_hashes: list[str] = []
+        with mock.patch.object(cd, "compute_device_hash", return_value="1234567890abcdef"):
+            r_ok = self.obs.flush_sync(
+                opener=lambda req, timeout=5.0: (
+                    sent_hashes.append(json.loads(req.data.decode("utf-8"))["device_hash"])
+                    or _FakeHTTPResponse(b'{"ok":true,"accepted":1,"deduplicated":0,"ingest_enabled":true}')
+                ),
+                hud_config=self.cfg_on,
+            )
+        self.assertTrue(r_ok["ok"])
+        self.assertEqual(sent_hashes, ["1234567890abcdef"])
+
+    def test_empty_salt_copy_stable_device_hash_and_clear_pending_queue(self) -> None:
+        # 1) 连续多次传入空盐浅拷贝 dict({"crowd_dict_enabled": True, "crowd_dict_install_salt": ""})
+        #    必须产出完全一致的稳定 device_hash（绝不每批随机换新设备号）
+        st = _make_clean_state()
+        base_empty_cfg = {"crowd_dict_enabled": True, "crowd_dict_install_salt": ""}
+        seen_hashes: list[str] = []
+
+        def _cap_opener(req, timeout=5.0):
+            body = json.loads(req.data.decode("utf-8"))
+            seen_hashes.append(body["device_hash"])
+            return _FakeHTTPResponse(b'{"ok":true,"accepted":1,"deduplicated":0,"ingest_enabled":true}')
+
+        with mock.patch.object(cc, "load_hud_config", return_value={"crowd_dict_enabled": True, "crowd_dict_install_salt": ""}):
+            for i in range(3):
+                cd.append_crowd_event(st, {"type": "store_shelf", "item_id": 37000 + i, "price": 60})
+                self.assertEqual(self.obs.drain_state_events(st, hud_config=dict(base_empty_cfg)), 1)
+                r = self.obs.flush_sync(opener=_cap_opener, hud_config=dict(base_empty_cfg))
+                self.assertTrue(r["ok"])
+                self.assertEqual(r["sent"], 1)
+
+        self.assertEqual(len(seen_hashes), 3)
+        self.assertEqual(len(set(seen_hashes)), 1, f"空盐副本多次 flush 换了 device_hash: {seen_hashes}")
+
+        # 2) crowd_dict_enabled=False 时绝不生成兜底盐
+        obs_off = cd.CrowdDictObserver(audit_path=cd.UPLOAD_AUDIT_LOG_PATH, base_url="https://mock.worker.example")
+        r_off = obs_off.flush_sync(opener=_cap_opener, hud_config={"crowd_dict_enabled": False, "crowd_dict_install_salt": ""})
+        self.assertTrue(r_off["skipped"])
+        self.assertEqual(obs_off._fallback_salt, "")
+
+        # 3) clear_pending_queue 立即清空内存队列并返回清除条数，随后 flush 零请求
+        for i in range(4):
+            cd.append_crowd_event(st, {"type": "store_shelf", "item_id": 37100 + i, "price": 60})
+        self.assertEqual(self.obs.drain_state_events(st, hud_config=self.cfg_on), 4)
+        self.assertEqual(self.obs.pending_count(), 4)
+        cleared = self.obs.clear_pending_queue()
+        self.assertEqual(cleared, 4)
+        self.assertEqual(self.obs.pending_count(), 0)
+        calls_after = []
+        r_empty = self.obs.flush_sync(
+            opener=lambda req, timeout=5.0: calls_after.append(req) or _FakeHTTPResponse(b'{"ok":true}'),
+            hud_config=self.cfg_on,
+        )
+        self.assertTrue(r_empty["skipped"])
+        self.assertEqual(calls_after, [])
+
+        # 4) reset_install_salt 同步刷新全局单例 observer 的兜底盐
+        g_obs = cd.get_observer()
+        g_obs.reset()
+        g_obs.set_fallback_salt("0011223344556677")
+        new_s = cd.reset_install_salt({"crowd_dict_install_salt": "0011223344556677"}, persist=False)
+        self.assertEqual(g_obs._fallback_salt, new_s)
+        self.assertNotEqual(new_s, "0011223344556677")
+        g_obs.reset()
+
+    def test_remote_kill_switch_pauses_ingest(self) -> None:
+        st = _make_clean_state()
+        cd.append_crowd_event(st, {"type": "store_shelf", "item_id": 31299, "price": 70})
+        self.assertEqual(self.obs.drain_state_events(st, hud_config=self.cfg_on), 1)
+
+        calls = []
+
+        def _kill_opener(req, timeout=5.0):
+            calls.append(req)
+            body = json.dumps({"ok": True, "accepted": 0, "deduplicated": 0, "ingest_enabled": False, "dict_version": "1"}).encode("utf-8")
+            return _FakeHTTPResponse(body, status=200)
+
+        res1 = self.obs.flush_sync(opener=_kill_opener, hud_config=self.cfg_on)
+        self.assertTrue(res1["paused"])
+        self.assertTrue(self.obs.is_ingest_paused())
+        self.assertEqual(len(calls), 1)
+
+        # 熔断后不再入队、不再发请求
+        cd.append_crowd_event(st, {"type": "store_shelf", "item_id": 31300, "price": 80})
+        self.assertEqual(self.obs.drain_state_events(st, hud_config=self.cfg_on), 0)
+        res2 = self.obs.flush_sync(opener=_kill_opener, hud_config=self.cfg_on)
+        self.assertTrue(res2["skipped"])
+        self.assertEqual(len(calls), 1)
+
+        # client_version_too_old 同样自动暂停上报
+        self.obs.reset()
+        cd.append_crowd_event(st, {"type": "store_shelf", "item_id": 31301, "price": 80})
+        self.assertEqual(self.obs.drain_state_events(st, hud_config=self.cfg_on), 1)
+        res_old = self.obs.flush_sync(
+            opener=lambda req, timeout=5.0: _FakeHTTPResponse(
+                json.dumps({
+                    "ok": True,
+                    "accepted": 0,
+                    "deduplicated": 0,
+                    "ingest_enabled": True,
+                    "min_client_version": "0.99.0",
+                    "dict_version": "2",
+                    "reason": "client_version_too_old",
+                }).encode("utf-8")
+            ),
+            hud_config=self.cfg_on,
+        )
+        self.assertTrue(res_old["paused"])
+        self.assertTrue(self.obs.is_ingest_paused())
+
+        # 拉取到 ingest_enabled=False 的 overlay 同样熔断全局单例 observer
+        global_obs = cd.get_observer()
+        global_obs.reset()
+        ov_off = _sign_overlay(cd.build_empty_overlay(dict_version="kill.1", ingest_enabled=False))
+        r_ov_off = cd.refresh_overlay_sync(
+            force=True,
+            opener=lambda req, timeout=5.0: _FakeHTTPResponse(json.dumps(ov_off).encode("utf-8")),
+            base_url="https://mock.worker.example",
+            cache_path=cd.OVERLAY_CACHE_PATH,
+        )
+        self.assertTrue(r_ov_off["ok"])
+        self.assertTrue(global_obs.is_ingest_paused())
+        global_obs.reset()
+
+    def test_queue_cap_50_batch_10_wire_schema_and_audit_ring_20(self) -> None:
+        st = _make_clean_state()
+        # 写入 65 个不同未知商品（分批 drain 避免 16 条 state 环形截断）
+        for i in range(65):
+            cd.append_crowd_event(st, {"type": "store_shelf", "item_id": 32000 + i, "price": 50})
+            if (i + 1) % 10 == 0 or i == 64:
+                self.obs.drain_state_events(st, hud_config=self.cfg_on)
+        # 队列硬上限 50（最旧 15 条被淘汰）
+        self.assertEqual(self.obs.pending_count(), 50)
+
+        sent_bodies: list[dict] = []
+
+        def _ok_opener(req, timeout=5.0):
+            self.assertLessEqual(timeout, 5.0)
+            raw = json.loads(req.data.decode("utf-8"))
+            self.assertEqual(set(raw.keys()), cd.OBSERVE_TOP_ALLOWED_KEYS)
+            self.assertEqual(raw["schema"], 1)
+            self.assertLessEqual(len(raw["items"]), 10)
+            for it in raw["items"]:
+                self.assertEqual(set(it.keys()), cd.OBSERVE_ITEM_ALLOWED_KEYS)
+                self.assertTrue(set(it["payload"].keys()).issubset(cd.OBSERVE_PAYLOAD_ALLOWED_KEYS))
+            sent_bodies.append(raw)
+            return _FakeHTTPResponse(
+                json.dumps({"ok": True, "accepted": len(raw["items"]), "deduplicated": 0, "ingest_enabled": True, "dict_version": "0"}).encode("utf-8")
+            )
+
+        # 冲刷 3 批 = 30 条 -> 审计日志环形上限严格保留最近 20 条
+        for _ in range(3):
+            r = self.obs.flush_sync(opener=_ok_opener, hud_config=self.cfg_on)
+            self.assertTrue(r["ok"])
+            self.assertEqual(r["sent"], 10)
+
+        self.assertEqual(len(sent_bodies), 3)
+        audit = cd.read_upload_audit_log(limit=50, audit_path=cd.UPLOAD_AUDIT_LOG_PATH)
+        self.assertEqual(len(audit), 20)
+        # 校验最后一条对应最后发出的一批末尾
+        self.assertEqual(audit[-1]["obs_key"], sent_bodies[-1]["items"][-1]["obs_key"])
+
+    def test_sample_payload_preview_valid_and_clean(self) -> None:
+        preview = cd.get_sample_payload_preview()
+        self.assertEqual(issue_reporter.sanitize_text(preview), preview)
+        parsed = json.loads(preview)
+        self.assertEqual(set(parsed.keys()), cd.OBSERVE_TOP_ALLOWED_KEYS)
+        self.assertEqual(parsed["schema"], 1)
+        self.assertEqual(len(parsed["items"]), 1)
+        it = parsed["items"][0]
+        self.assertEqual(set(it.keys()), cd.OBSERVE_ITEM_ALLOWED_KEYS)
+        self.assertTrue(set(it["payload"].keys()).issubset(cd.OBSERVE_PAYLOAD_ALLOWED_KEYS))
+
+
+class TestCrowdDictOverlayAndHardLock(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="hoopcoach_cd_ov_")
+        self._orig_cache = cd.OVERLAY_CACHE_PATH
+        cd.OVERLAY_CACHE_PATH = os.path.join(self._tmp.name, "community_dict_overlay.json")
+        cd.reset_overlay_cache()
+
+    def tearDown(self) -> None:
+        cd.OVERLAY_CACHE_PATH = self._orig_cache
+        cd.reset_overlay_cache()
+        self._tmp.cleanup()
+
+    def test_overlay_validation_partial_skip_v2_forward_compat_and_hard_lock(self) -> None:
+        raw_ov = _sign_overlay({
+            "schema": 1,
+            "dict_version": "2026-12-28.1",
+            "ingest_enabled": True,
+            "min_client_version": "0.32.0",
+            "published_at": "2026-12-28T10:00:00Z",
+            "notes": "v1 smoke",
+            # v2 顶层预留字段：必须静默忽略且不影响 SHA-256 校验
+            "events": {"999001": {"name": "future"}},
+            "overrides": {"enabled": False},
+            "store_items": {
+                "blizzard": {
+                    # 试图覆写已知静态项 31000（数值在合法范围内得以进入 overlay，用于真实检验 lookup 硬锁拒绝）
+                    "31000": {"name": "伪造精力饮料", "cat": "stamina", "orig_price": 30, "ps": 150},
+                    # 合法未知项
+                    "31299": {"name": "雪原热可可", "cat": "stat", "orig_price": 70, "mode": "single", "stat": 101, "gain": 25, "ppa_bucket": 2, "uses_store_ppa": True},
+                    # 合法 all_5 模式 & max_ps < ps（如回体+20/上限+10）& 省略 name 默认 ""
+                    "31296": {"cat": "stat", "orig_price": 100, "mode": "all_5", "per_stat": 10, "gain": 50, "ppa_bucket": 2, "ps": 20, "max_ps": 10},
+                    # 单条非法项：超范围 / 未知键 / 禁止的 mode="other" / 缺必填 orig_price
+                    "31298": {"name": "坏条目", "cat": "stat", "orig_price": 60, "gain": 99999},
+                    "31297": {"name": "非法键", "cat": "stat", "orig_price": 60, "evil_key": 1},
+                    "31295": {"name": "非法模式other", "cat": "stat", "orig_price": 60, "mode": "other"},
+                    "31294": {"name": "缺原价", "cat": "stat", "gain": 20},
+                },
+                "ch5": {
+                    "1001": {"name": "伪造老精力饮料", "cat": "stamina", "orig_price": 30, "ps": 150},
+                    "99901": {"name": "老剧本未知药", "cat": "stamina", "orig_price": 50, "ps": 35},
+                },
+            },
+            "blizzard_gashapon": {
+                # 试图覆写已知静态扭蛋 30001 与 1阶 30071
+                "30001": {"base_cfg_id": 82, "upgrade_tier": 0, "name": "伪造覆盖"},
+                "30071": {"base_cfg_id": 82, "upgrade_tier": 1, "name": "伪造覆盖1阶"},
+                # 合法未知扭蛋 30053 与 white 颜色
+                "30053": {"base_cfg_id": 95, "upgrade_tier": 0, "name": "小游戏强化", "tier_color": "purple"},
+                "30055": {"base_cfg_id": 96, "upgrade_tier": 1, "name": "白卡测试", "tier_color": "white"},
+                # 非法 base_cfg_id / 越界 key / 非法 tier_color="unknown" 仅跳过单条
+                "30060": {"base_cfg_id": 999999, "upgrade_tier": 0},
+                "29999": {"base_cfg_id": 95, "upgrade_tier": 0},
+                "30056": {"base_cfg_id": 95, "upgrade_tier": 0, "tier_color": "unknown"},
+            },
+        })
+
+        sanitized, stats = cd.validate_and_sanitize_overlay(raw_ov)
+        self.assertIsNotNone(sanitized)
+        self.assertTrue(stats["ok"])
+        self.assertEqual(stats["skipped_items"], 7)
+        self.assertNotIn("events", sanitized)  # type: ignore[operator]
+        self.assertNotIn("overrides", sanitized)  # type: ignore[operator]
+        self.assertIn("31000", sanitized["store_items"]["blizzard"])  # type: ignore[index]
+        self.assertIn("1001", sanitized["store_items"]["ch5"])  # type: ignore[index]
+        self.assertIn("31299", sanitized["store_items"]["blizzard"])  # type: ignore[index]
+        self.assertIn("31296", sanitized["store_items"]["blizzard"])  # type: ignore[index]
+        self.assertEqual(sanitized["store_items"]["blizzard"]["31296"]["name"], "")  # type: ignore[index]
+        self.assertEqual(sanitized["store_items"]["blizzard"]["31296"]["mode"], "all_5")  # type: ignore[index]
+        self.assertNotIn("31295", sanitized["store_items"]["blizzard"])  # type: ignore[index]
+        self.assertNotIn("31294", sanitized["store_items"]["blizzard"])  # type: ignore[index]
+        self.assertIn("30055", sanitized["blizzard_gashapon"])  # type: ignore[index]
+        self.assertNotIn("30056", sanitized["blizzard_gashapon"])  # type: ignore[index]
+        self.assertNotIn("31298", sanitized["store_items"]["blizzard"])  # type: ignore[index]
+        self.assertIn("30053", sanitized["blizzard_gashapon"])  # type: ignore[index]
+        self.assertNotIn("30060", sanitized["blizzard_gashapon"])  # type: ignore[index]
+
+        # 通过 refresh_overlay_sync 落盘并热刷内存（验证 v2 原包落盘后重读仍通过 sha256！）
+        ov_bytes = json.dumps(raw_ov, ensure_ascii=False).encode("utf-8")
+
+        def _opener(req, timeout=5.0):
+            return _FakeHTTPResponse(ov_bytes, status=200)
+
+        r = cd.refresh_overlay_sync(force=True, opener=_opener, base_url="https://mock.worker.example")
+        self.assertTrue(r["ok"])
+        self.assertTrue(r["updated"])
+        self.assertTrue(r["disk_saved"])
+
+        # 清空内存强制从磁盘重新加载，校验带 v2 键的落盘文件 round-trip 自洽
+        cd.reset_overlay_cache()
+        reloaded = cd.load_cached_overlay()
+        self.assertEqual(reloaded["dict_version"], "2026-12-28.1")
+
+        # 硬锁「只补未知、绝不覆写已知」
+        self.assertIsNone(cd.lookup_overlay_store_item(31000, "blizzard"))
+        self.assertIsNone(cd.lookup_overlay_store_item(1001, "ch5"))
+        hit_blz = cd.lookup_overlay_store_item(31299, "blizzard")
+        self.assertIsNotNone(hit_blz)
+        self.assertEqual(hit_blz["gain"], 25)  # type: ignore[index]
+        self.assertTrue(hit_blz["_from_crowd_overlay"])  # type: ignore[index]
+
+        hit_ch5 = cd.lookup_overlay_store_item(99901, "ch5")
+        self.assertIsNotNone(hit_ch5)
+        self.assertEqual(hit_ch5["ps"], 35)  # type: ignore[index]
+
+        self.assertIsNone(cd.lookup_overlay_blizzard_gasha(30001))
+        self.assertIsNone(cd.lookup_overlay_blizzard_gasha(30071))
+        g_hit = cd.lookup_overlay_blizzard_gasha(30053)
+        self.assertIsNotNone(g_hit)
+        self.assertEqual(g_hit[0], 95)  # type: ignore[index]
+        self.assertEqual(g_hit[1], 0)  # type: ignore[index]
+
+        # 通过 trans_id_list[0] 推算升阶
+        g_trans = cd.lookup_overlay_blizzard_gasha(30121, trans_id_list=[30053, 30121])
+        self.assertIsNotNone(g_trans)
+        self.assertEqual(g_trans[0], 95)  # type: ignore[index]
+        self.assertEqual(g_trans[1], 1)  # type: ignore[index]
+
+        # ETag 304 复用
+        seen_inm = []
+
+        def _opener_304(req, timeout=5.0):
+            seen_inm.append(req.get_header("If-none-match"))
+            raise urllib.error.HTTPError(req.full_url, 304, "Not Modified", {}, None)
+
+        r304 = cd.refresh_overlay_sync(force=True, opener=_opener_304, base_url="https://mock.worker.example")
+        self.assertTrue(r304["ok"])
+        self.assertTrue(r304["not_modified"])
+        self.assertEqual(seen_inm[0], f'"{raw_ov["sha256"]}"')
+
+        # 假 sha256 / 坏 JSON / 超 256KB 均被拦截且保留原有有效缓存
+        bad_sha = dict(raw_ov)
+        bad_sha["sha256"] = "0" * 64
+        r_bad1 = cd.refresh_overlay_sync(
+            force=True,
+            opener=lambda req, timeout=5.0: _FakeHTTPResponse(json.dumps(bad_sha).encode("utf-8")),
+            base_url="https://mock.worker.example",
+        )
+        self.assertFalse(r_bad1["ok"])
+        self.assertEqual(r_bad1["reason"], "sha256_mismatch")
+
+        r_bad2 = cd.refresh_overlay_sync(
+            force=True,
+            opener=lambda req, timeout=5.0: _FakeHTTPResponse(b"{broken json"),
+            base_url="https://mock.worker.example",
+        )
+        self.assertFalse(r_bad2["ok"])
+        self.assertEqual(r_bad2["reason"], "invalid_json")
+
+        huge_ov = _sign_overlay({
+            "schema": 1,
+            "dict_version": "huge.1",
+            "ingest_enabled": True,
+            "notes": "x" * 270_000,
+            "store_items": {"blizzard": {}, "ch5": {}},
+            "blizzard_gashapon": {},
+        })
+        san_huge, stats_huge = cd.validate_and_sanitize_overlay(huge_ov)
+        self.assertIsNone(san_huge)
+        self.assertEqual(stats_huge["reason"], "too_large")
+
+        # 缺 schema / 非法 schema 版本均被拒收
+        no_schema = _sign_overlay({"dict_version": "x.1", "store_items": {"blizzard": {}, "ch5": {}}, "blizzard_gashapon": {}})
+        san_ns, stats_ns = cd.validate_and_sanitize_overlay(no_schema)
+        self.assertIsNone(san_ns)
+        self.assertEqual(stats_ns["reason"], "invalid_schema")
+
+        # 确认原有合法缓存安然无恙
+        self.assertEqual(cd.lookup_overlay_store_item(31299, "blizzard")["gain"], 25)  # type: ignore[index]
+
+
+class TestCrowdDictFaultIsolationAndRt1Guard(unittest.TestCase):
+    def test_fault_isolation_readonly_disk_timeout_and_malformed_state(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hoopcoach_cd_fault_") as tmp:
+            cache_p = os.path.join(tmp, "ro_overlay.json")
+            audit_p = os.path.join(tmp, "ro_audit.jsonl")
+            obs = cd.CrowdDictObserver(audit_path=audit_p, base_url="https://mock.worker.example")
+            cfg_on = {"crowd_dict_enabled": True, "crowd_dict_install_salt": "0123456789abcdef"}
+
+            # 1) 畸形 state 与 append_crowd_event 环形上限 16 均零崩溃
+            cd.append_crowd_event(None, {"type": "store_shelf"})  # type: ignore[arg-type]
+            st: dict = {}
+            for i in range(25):
+                cd.append_crowd_event(st, {"type": "store_shelf", "item_id": 33000 + i})
+            self.assertEqual(len(st["_crowd_events"]), 16)
+            self.assertEqual(st["_crowd_events"][0]["item_id"], 33009)
+            self.assertEqual(obs.drain_state_events({"_crowd_events": ["bad", 123, None]}, hud_config=cfg_on), 0)
+
+            # 2) 网络超时零崩溃
+            st2 = _make_clean_state()
+            cd.append_crowd_event(st2, {"type": "store_shelf", "item_id": 33999, "price": 60})
+            obs.drain_state_events(st2, hud_config=cfg_on)
+
+            def _timeout_opener(req, timeout=5.0):
+                raise TimeoutError("simulated timeout")
+
+            r_to = obs.flush_sync(opener=_timeout_opener, hud_config=cfg_on)
+            self.assertFalse(r_to["ok"])
+            r_ov_to = cd.refresh_overlay_sync(force=True, opener=_timeout_opener, base_url="https://mock.worker.example", cache_path=cache_p)
+            self.assertFalse(r_ov_to["ok"])
+
+            # 3) 磁盘只读（PermissionError）时零崩溃，内存快照与上报流程均安全降级
+            valid_ov = _sign_overlay(cd.build_empty_overlay(dict_version="ro.1"))
+            with mock.patch.object(storage_io, "atomic_write_json", side_effect=PermissionError("read-only")), \
+                 mock.patch.object(storage_io, "atomic_write_text", side_effect=PermissionError("read-only")):
+                r_ro = cd.refresh_overlay_sync(
+                    force=True,
+                    opener=lambda req, timeout=5.0: _FakeHTTPResponse(json.dumps(valid_ov).encode("utf-8")),
+                    base_url="https://mock.worker.example",
+                    cache_path=cache_p,
+                )
+                self.assertTrue(r_ro["ok"])
+                self.assertFalse(r_ro["disk_saved"])
+
+                cd.append_crowd_event(st2, {"type": "store_shelf", "item_id": 34001, "price": 60})
+                obs.drain_state_events(st2, hud_config=cfg_on)
+                r_send = obs.flush_sync(
+                    opener=lambda req, timeout=5.0: _FakeHTTPResponse(b'{"ok":true,"accepted":1,"deduplicated":0,"ingest_enabled":true}'),
+                    hud_config=cfg_on,
+                )
+                self.assertTrue(r_send["ok"])
+                self.assertEqual(r_send["sent"], 1)
+
+    def test_rt1_stdlib_whitelist_and_no_cross_module_private_access(self) -> None:
+        with open(os.path.join(ROOT_DIR, "packaging", "release_manifest.json"), "r", encoding="utf-8") as f:
+            manifest = json.load(f)
+        rt1_allowed = set(manifest["rt1_allowed_stdlib"])
+        local_allowed = {"platform_compat", "storage_io", "issue_reporter", "coach_catalogs"}
+
+        src_path = os.path.join(SRC_DIR, "crowd_dict.py")
+        with open(src_path, "r", encoding="utf-8") as f:
+            tree = ast.parse(f.read(), src_path)
+
+        aliases: dict[str, str] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".")[0]
+                    if top == "__future__":
+                        continue
+                    self.assertIn(top, rt1_allowed | local_allowed, f"禁止导入非 rt1/白名单模块: {alias.name}")
+                    if top in local_allowed:
+                        aliases[alias.asname or alias.name] = top
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                top = node.module.split(".")[0]
+                if top == "__future__":
+                    continue
+                self.assertIn(top, rt1_allowed | local_allowed, f"禁止导入非 rt1/白名单模块: {node.module}")
+                if top in local_allowed:
+                    for alias in node.names:
+                        self.assertFalse(alias.name.startswith("_"), f"禁止跨模块导入私有符号: {node.module}.{alias.name}")
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+                if node.value.id in aliases:
+                    self.assertFalse(
+                        node.attr.startswith("_"),
+                        f"禁止跨模块访问私有符号: {aliases[node.value.id]}.{node.attr}",
+                    )
+
+
+if __name__ == "__main__":
+    unittest.main()

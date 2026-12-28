@@ -1585,6 +1585,68 @@ class TestDashboardApiAndConcurrency(unittest.TestCase):
                 self.assertEqual(self.engine.get_sync_meta()["pools_rev"], 1)
                 mock_snap.assert_called_once()
 
+    def test_live_api_nested_equip_db_returns_chinese_names_and_lamp_icon(self):
+        """回归测试：equip_db 为 nested equipments 结构时，GET /api/live 必须返回中文器材名与薪火之灯图标。"""
+        log_path = os.path.join(self.logs_dir, "12_27___20_10_00___log.txt")
+        with open(log_path, "w", encoding="utf-8") as f:
+            f.write(
+                "[12-27 20:10:01]:[INFO]    [NETWORK]    request_call:    education.cs_start_education    {initactor_cfg_id = 1007}\n"
+                "[12-27 20:10:02]:[INFO][EDU_MODEL] 更新育成数据    {\n"
+                "  chapter_cfg_id = 6,\n"
+                "  experience_round = 12,\n"
+                "  left_round = 2,\n"
+                "  round_type = 1,\n"
+                "  ps = 90,\n"
+                "  initactor = {\n"
+                "    cfg_id = 1007,\n"
+                "    rank = 8800\n"
+                "  },\n"
+                "  supactor_dict = {\n"
+                "    [1] = { card_id = 9001, cfg_id = 15002, trammel = 85 },\n"
+                "    [2] = { card_id = 9002, cfg_id = 11010, trammel = 100 }\n"
+                "  }\n"
+                "}\n"
+            )
+
+        nested_equip_db = {
+            "equipments": {
+                "15002": {"id": 15002, "name": "经典录像带", "icon_file": "15002_经典录像带.png"},
+                "11010": {"id": 11010, "name": "薪火之灯", "icon_file": "11010_薪火之灯.png"},
+            }
+        }
+        fake_procs = {"game_running": True, "driver_running": False, "hud_running": True}
+        with isolated_dashboard_server(
+            prefix="hc_live_eq_",
+            monitor_factory=lambda eng, _env: ds.LiveMonitor(eng),
+            server_class=http.server.ThreadingHTTPServer,
+        ) as live_srv:
+            mon = live_srv.monitor
+            mon.set_log_dir(self.logs_dir)
+            try:
+                with (
+                    mock.patch.object(live_srv.engine, "equip_db", nested_equip_db),
+                    mock.patch.object(
+                        live_srv.engine,
+                        "equip_icon_map",
+                        {15002: "15002_经典录像带.png", 11010: "11010_薪火之灯.png"},
+                    ),
+                    mock.patch.object(mon, "_detect_processes", return_value=fake_procs),
+                ):
+                    st_live, _, raw_live = _raw_http_request(live_srv.port, "GET", "/api/live")
+                    self.assertEqual(st_live, 200)
+                    snap = json.loads(raw_live.decode("utf-8"))
+                    self.assertTrue(snap["ok"])
+                    self.assertEqual(snap["status"], "running_edu")
+                    equips_by_id = {int(x["cfg_id"]): x for x in (snap["edu"]["equips"] or [])}
+                    self.assertIn(15002, equips_by_id)
+                    self.assertEqual(equips_by_id[15002]["name"], "经典录像带")
+                    self.assertNotIn("器材#", equips_by_id[15002]["name"])
+                    self.assertIn(11010, equips_by_id)
+                    self.assertEqual(equips_by_id[11010]["name"], "薪火之灯")
+                    self.assertTrue(snap["edu"]["lamp_icon"].startswith("/assets/equips/11010_"))
+            finally:
+                mon.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -49,6 +49,7 @@ if _THIS_DIR not in sys.path:
 
 import analyzer
 import cloud_sync
+import crowd_dict
 import daily_tracker
 import dashboard_server
 import equipment_advisor
@@ -468,6 +469,18 @@ class LQSNCoachDesktopApp:
         self._active_update_banner_key: str = ""
         self._dismissed_update_banner_keys: set[str] = set()
         self._update_poll_job: Optional[str] = None
+        self._changelog_win: Optional[tk.Toplevel] = None
+        self._first_time_dir_prompt_active: bool = False
+        self._crowd_optin_win: Optional[tk.Toplevel] = None
+        self._crowd_audit_win: Optional[tk.Toplevel] = None
+        self._crowd_preview_expanded: bool = False
+        self._crowd_preview_box: Optional[tk.Frame] = None
+        self._crowd_preview_text: Optional[tk.Text] = None
+        self._crowd_preview_toggle_btn: Optional[_PillButton] = None
+        self._crowd_status_lbl: Optional[tk.Label] = None
+        self._crowd_feedback_lbl: Optional[tk.Label] = None
+        self._crowd_feedback_after_id: Optional[str] = None
+        self._crowd_last_flush_mono: float = 0.0
         self._accent_bar: Optional[tk.Frame] = None
         self._header_shell: Optional[tk.Frame] = None
         self._bottom_wrap: Optional[tk.Frame] = None
@@ -542,6 +555,11 @@ class LQSNCoachDesktopApp:
             auto_migrate=not self._preview_mode,
             create_if_missing=not self._preview_mode,
         )
+        if bool(self.hud_cfg.get("crowd_dict_enabled", False)) and not str(
+            self.hud_cfg.get("crowd_dict_install_salt") or ""
+        ).strip():
+            crowd_dict.ensure_install_salt(self.hud_cfg, persist=False)
+            self._save_hud_cfg()
         self._strategy_options: list[tuple[str, str]] = lc.list_strategy_options()
         valid_strat_keys = {k for k, _ in self._strategy_options}
         saved_strat = lc.normalize_strategy_name(self.hud_cfg.get("strategy_name"))
@@ -574,6 +592,16 @@ class LQSNCoachDesktopApp:
         self.var_show_changelog_after_update = tk.BooleanVar(
             value=bool(self.hud_cfg.get("show_changelog_after_update", True))
         )
+        self.var_crowd_dict_enabled = tk.BooleanVar(
+            value=bool(self.hud_cfg.get("crowd_dict_enabled", False))
+        )
+        self.var_crowd_dict_pull_enabled = tk.BooleanVar(
+            value=bool(self.hud_cfg.get("crowd_dict_pull_enabled", True))
+        )
+        self.var_crowd_dict_status = tk.StringVar(
+            value=self._format_crowd_dict_status_text()
+        )
+        self.var_crowd_dict_feedback = tk.StringVar(value="")
         self.var_diegetic_mode = tk.StringVar(
             value="diegetic" if bool(self.hud_cfg.get("diegetic_mode", True)) else "compact"
         )
@@ -673,6 +701,7 @@ class LQSNCoachDesktopApp:
                 self._start_attach_latest_async()
                 self.root.after(600, lambda: self._maybe_auto_scan_on_first_bind(force=False))
                 self.root.after(450, self._maybe_show_post_update_changelog)
+                self.root.after(1400, self._maybe_show_crowd_dict_optin)
             else:
                 self._conn_detail_text = ""
                 self._set_connection_status("warn", "未定位游戏目录")
@@ -681,6 +710,9 @@ class LQSNCoachDesktopApp:
             self.root.after(40, self._poll_log_tick)
             # 错峰 2.5s 后再静默就绪本地作战室服务，避开首屏 HUD 加载、更新弹窗与首次自动扫局的 I/O 高峰
             self.root.after(2500, self._start_dashboard_server_async)
+            # 错峰 2.2s 后静默同步只读公共图鉴词典（默认开启、零上报、不阻塞启动）
+            if self.var_crowd_dict_pull_enabled.get():
+                self.root.after(2200, self._start_crowd_overlay_refresh_async)
             # 错峰 3.2s 后静默执行多端云漫游拉取（默认关闭，仅在用户开启后才发网络请求）
             self.root.after(3200, self._start_cloud_pull_async)
             if self.var_auto_check_updates.get():
@@ -4101,6 +4133,221 @@ class LQSNCoachDesktopApp:
             hover_border="blue",
         )
 
+        # ── 共享新剧本图鉴分区（匿名贡献与公共词典拉取解耦，零催促） ──
+        crowd_div = tk.Frame(s3, bg=T["divider"], height=1)
+        crowd_div.pack(fill="x", pady=(self._s(10), self._s(8)))
+        self._bind_theme_bg(crowd_div, "divider")
+
+        crowd_hdr = tk.Frame(s3, bg=T["surface"])
+        crowd_hdr.pack(fill="x", pady=(0, self._s(6)))
+        self._bind_theme_bg(crowd_hdr, "surface")
+        lbl_crowd_title = tk.Label(
+            crowd_hdr,
+            text="共享新剧本图鉴",
+            bg=T["surface"],
+            fg=T["ink"],
+            font=self._font(9, bold=True),
+            anchor="w",
+        )
+        lbl_crowd_title.pack(side="left")
+        self._bind_theme_fg(lbl_crowd_title, "surface", "ink")
+
+        lbl_crowd_status = tk.Label(
+            crowd_hdr,
+            textvariable=self.var_crowd_dict_status,
+            bg=T["surface"],
+            fg=T["muted"],
+            font=self._font(8),
+            anchor="e",
+        )
+        lbl_crowd_status.pack(side="right")
+        self._crowd_status_lbl = lbl_crowd_status
+        self._bind_theme_fg(lbl_crowd_status, "surface", "muted")
+
+        self._make_toggle_row(
+            s3,
+            "开启匿名图鉴共享",
+            self.var_crowd_dict_enabled,
+            self._on_toggle_crowd_dict_enabled,
+            key="crowd_dict_enabled",
+            pady_bottom=6,
+        )
+        self._make_toggle_row(
+            s3,
+            "自动同步公共图鉴词典",
+            self.var_crowd_dict_pull_enabled,
+            self._on_toggle_crowd_dict_pull_enabled,
+            key="crowd_dict_pull_enabled",
+            pady_bottom=4,
+        )
+
+        lbl_crowd_note = tk.Label(
+            s3,
+            text="公共词典仅只读同步、零上报；不开启匿名共享也可免费同步使用。",
+            bg=T["surface"],
+            fg=T["muted"],
+            font=self._font(8),
+            anchor="w",
+            justify="left",
+        )
+        lbl_crowd_note.pack(fill="x", pady=(0, self._s(7)))
+        self._bind_theme_fg(lbl_crowd_note, "surface", "muted")
+        self._wrap_labels.append((lbl_crowd_note, self._s(68)))
+
+        btn_preview = _PillButton(
+            s3,
+            text="▸ 查看上报示例 (5 行 JSON)",
+            command=self._toggle_crowd_sample_preview,
+            font=self._font(8, bold=True),
+            outer_bg=T["surface"],
+            bg=T["well"],
+            hover_bg=T["well_hover"],
+            fg=T["text_secondary"],
+            hover_fg=T["ink"],
+            border=T["border_soft"],
+            hover_border=T["chip_hover_border"],
+            disabled_bg=T["disabled_bg"],
+            disabled_fg=T["disabled_fg"],
+            radius=self._s(7),
+            padx=self._s(9),
+            pady=self._s(3),
+            height=self._s(26),
+            align="left",
+        )
+        btn_preview.pack(fill="x", pady=(0, self._s(6)))
+        self._crowd_preview_toggle_btn = btn_preview
+        self._bind_theme_pill(
+            btn_preview,
+            outer_bg="surface",
+            bg="well",
+            hover_bg="well_hover",
+            fg="text_secondary",
+            hover_fg="ink",
+            border="border_soft",
+            hover_border="chip_hover_border",
+        )
+
+        preview_box = tk.Frame(
+            s3,
+            bg=T["chip_bg"],
+            highlightbackground=T["border_soft"],
+            highlightthickness=1,
+        )
+        mono_family = "Consolas" if pc.IS_WINDOWS else "DejaVu Sans Mono"
+        try:
+            sample_json_txt = crowd_dict.get_sample_payload_preview()
+        except Exception:
+            sample_json_txt = "{}"
+        # 按 48 字符行宽估算折行后完整高度，确保 5 行 JSON（含末尾闭合括号）完整可见零截断
+        est_lines = sum(max(1, (len(ln) + 45) // 46) for ln in sample_json_txt.splitlines())
+        preview_h = max(7, min(14, est_lines + 1))
+        preview_txt = tk.Text(
+            preview_box,
+            height=preview_h,
+            wrap="word",
+            bg=T["chip_bg"],
+            fg=T["text_secondary"],
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            font=(mono_family, 8),
+            padx=self._s(8),
+            pady=self._s(6),
+            cursor="arrow",
+        )
+        preview_txt.insert("1.0", sample_json_txt)
+        preview_txt.configure(state="disabled")
+        preview_txt.pack(fill="x", expand=True)
+        self._crowd_preview_box = preview_box
+        self._crowd_preview_text = preview_txt
+        self._crowd_preview_expanded = False
+
+        def _sync_preview_theme() -> None:
+            pal = self._t()
+            try:
+                preview_box.configure(bg=pal["chip_bg"], highlightbackground=pal["border_soft"])
+                preview_txt.configure(bg=pal["chip_bg"], fg=pal["text_secondary"])
+            except Exception:
+                pass
+
+        self._bind_theme_fn(_sync_preview_theme)
+
+        crowd_btn_row = tk.Frame(s3, bg=T["surface"])
+        crowd_btn_row.pack(fill="x", pady=(self._s(2), 0))
+        crowd_btn_row.columnconfigure(0, weight=1, uniform="crowdbtn")
+        crowd_btn_row.columnconfigure(1, weight=1, uniform="crowdbtn")
+        self._bind_theme_bg(crowd_btn_row, "surface")
+        self._crowd_btn_row = crowd_btn_row
+
+        btn_crowd_audit = _PillButton(
+            crowd_btn_row,
+            text="查看本机最近发送记录",
+            command=self._on_open_crowd_audit_dialog,
+            font=self._font(8, bold=True),
+            outer_bg=T["surface"],
+            bg=T["secondary_btn"],
+            hover_bg=T["secondary_btn_hover"],
+            fg=T["ink"],
+            border=T["border_soft"],
+            hover_border=T["chip_hover_border"],
+            disabled_bg=T["disabled_bg"],
+            disabled_fg=T["disabled_fg"],
+            radius=self._s(8),
+            padx=self._s(8),
+            pady=self._s(4),
+            height=self._s(29),
+        )
+        btn_crowd_audit.grid(row=0, column=0, sticky="ew", padx=(0, self._s(8)))
+        self._bind_theme_pill(
+            btn_crowd_audit,
+            outer_bg="surface",
+            bg="secondary_btn",
+            hover_bg="secondary_btn_hover",
+            fg="ink",
+            border="border_soft",
+            hover_border="chip_hover_border",
+        )
+
+        btn_crowd_reset = _PillButton(
+            crowd_btn_row,
+            text="重置匿名标识",
+            command=self._on_reset_crowd_install_salt,
+            font=self._font(8, bold=True),
+            outer_bg=T["surface"],
+            bg=T["secondary_btn"],
+            hover_bg=T["secondary_btn_hover"],
+            fg=T["ink"],
+            border=T["border_soft"],
+            hover_border=T["chip_hover_border"],
+            disabled_bg=T["disabled_bg"],
+            disabled_fg=T["disabled_fg"],
+            radius=self._s(8),
+            padx=self._s(8),
+            pady=self._s(4),
+            height=self._s(29),
+        )
+        btn_crowd_reset.grid(row=0, column=1, sticky="ew")
+        self._bind_theme_pill(
+            btn_crowd_reset,
+            outer_bg="surface",
+            bg="secondary_btn",
+            hover_bg="secondary_btn_hover",
+            fg="ink",
+            border="border_soft",
+            hover_border="chip_hover_border",
+        )
+
+        lbl_crowd_fb = tk.Label(
+            s3,
+            textvariable=self.var_crowd_dict_feedback,
+            bg=T["surface"],
+            fg=T["ok_fg"],
+            font=self._font(8),
+            anchor="w",
+        )
+        self._crowd_feedback_lbl = lbl_crowd_fb
+        self._bind_theme_fg(lbl_crowd_fb, "surface", "ok_fg")
+
     # ------------------------------------------------------------------
     # 目录选择与日志异步附着
     # ------------------------------------------------------------------
@@ -4108,14 +4355,18 @@ class LQSNCoachDesktopApp:
     def _prompt_first_time_dir(self) -> None:
         if self._closing:
             return
-        if messagebox.askyesno(
-            "HoopCoach · 实时军师 — 首次运行",
-            "未自动找到《篮球少女：飞跃巅峰》游戏目录。\n\n"
-            "现在选择你的游戏安装文件夹吗？\n"
-            "（小技巧：右键桌面游戏图标 → 打开文件所在的位置，选择那个文件夹即可，选一次永久记住）",
-            parent=self.root,
-        ):
-            self._on_choose_game_dir()
+        self._first_time_dir_prompt_active = True
+        try:
+            if messagebox.askyesno(
+                "HoopCoach · 实时军师 — 首次运行",
+                "未自动找到《篮球少女：飞跃巅峰》游戏目录。\n\n"
+                "现在选择你的游戏安装文件夹吗？\n"
+                "（小技巧：右键桌面游戏图标 → 打开文件所在的位置，选择那个文件夹即可，选一次永久记住）",
+                parent=self.root,
+            ):
+                self._on_choose_game_dir()
+        finally:
+            self._first_time_dir_prompt_active = False
 
     def _on_choose_game_dir(self) -> None:
         chosen, selected_raw, err_reason = pc.choose_game_dir_with_status(parent=self.root)
@@ -4620,7 +4871,588 @@ class LQSNCoachDesktopApp:
         if cur_ver:
             self.hud_cfg["last_seen_changelog_version"] = cur_ver
             self.hud_cfg = lc.save_hud_config(self.hud_cfg)
-        self._on_open_changelog(is_post_update=True)
+        self._changelog_win = self._on_open_changelog(is_post_update=True)
+
+    # ------------------------------------------------------------------
+    # 共享新剧本图鉴：首次单次 Opt-in 轻确认卡、词典拉取与透明审计交互
+    # ------------------------------------------------------------------
+
+    def _format_crowd_dict_status_text(self) -> str:
+        try:
+            st = crowd_dict.get_overlay_status() or {}
+            ver = str(st.get("dict_version") or "0")
+            sc = int(st.get("store_blizzard_count", 0) or 0) + int(st.get("store_ch5_count", 0) or 0)
+            gc = int(st.get("gasha_count", 0) or 0)
+            total = sc + gc
+            if total > 0:
+                return f"词典版本: v{ver} · 已同步 ({total} 项)"
+            src = str(st.get("source") or "")
+            if src in ("network", "network_mem_only", "disk_cache"):
+                return f"词典版本: v{ver} · 已同步"
+            return f"词典版本: v{ver}"
+        except Exception:
+            return "词典版本: v0"
+
+    def _refresh_crowd_dict_status_label(self) -> None:
+        var = getattr(self, "var_crowd_dict_status", None)
+        if var is not None:
+            try:
+                var.set(self._format_crowd_dict_status_text())
+            except Exception:
+                pass
+
+    def _flash_crowd_dict_feedback(self, text: str) -> None:
+        var = getattr(self, "var_crowd_dict_feedback", None)
+        lbl = getattr(self, "_crowd_feedback_lbl", None)
+        if var is None:
+            return
+        try:
+            var.set(text)
+            if lbl is not None:
+                if text:
+                    if not lbl.winfo_manager():
+                        lbl.pack(fill="x", pady=(self._s(4), 0))
+                else:
+                    lbl.pack_forget()
+        except Exception:
+            return
+        root = getattr(self, "root", None)
+        old_id = getattr(self, "_crowd_feedback_after_id", None)
+        if old_id is not None and root is not None:
+            try:
+                root.after_cancel(old_id)
+            except Exception:
+                pass
+            self._crowd_feedback_after_id = None
+        if text and root is not None and not getattr(self, "_closing", False):
+            def _clear() -> None:
+                self._crowd_feedback_after_id = None
+                try:
+                    if var.get() == text:
+                        var.set("")
+                        if lbl is not None:
+                            lbl.pack_forget()
+                except Exception:
+                    pass
+
+            try:
+                self._crowd_feedback_after_id = root.after(2600, _clear)
+            except Exception:
+                pass
+
+    def _has_active_startup_modal(self) -> bool:
+        if getattr(self, "_first_time_dir_prompt_active", False):
+            return True
+        for attr in ("_changelog_win", "_crowd_optin_win"):
+            win = getattr(self, attr, None)
+            if win is not None:
+                try:
+                    if bool(win.winfo_exists()):
+                        return True
+                except Exception:
+                    pass
+        root = getattr(self, "root", None)
+        if root is not None:
+            try:
+                if root.grab_current() is not None:
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _should_show_crowd_dict_optin(self) -> bool:
+        """判定是否应展示单次 Opt-in 轻确认卡：已提示过终生永不复弹，绝不与其他启动弹窗同帧撞车。"""
+        if getattr(self, "_closing", False) or getattr(self, "_preview_mode", False):
+            return False
+        cfg = getattr(self, "hud_cfg", None)
+        if not isinstance(cfg, dict):
+            return False
+        if bool(cfg.get("crowd_dict_prompted", False)):
+            return False
+        if self._has_active_startup_modal():
+            return False
+        app_meta = getattr(self, "_app_meta", None)
+        if isinstance(app_meta, dict) and app_meta:
+            try:
+                if updater.should_show_post_update_changelog(app_meta, cfg):
+                    return False
+            except Exception:
+                pass
+        return True
+
+    def _maybe_show_crowd_dict_optin(self) -> None:
+        if not self._should_show_crowd_dict_optin():
+            return
+        self._open_crowd_dict_optin_dialog()
+
+    def _apply_crowd_optin_decision(self, enabled: Optional[bool]) -> None:
+        """
+        记录首次 Opt-in 轻确认卡选择并关闭弹窗：
+        - enabled=True：开启共享图鉴、置 crowd_dict_prompted=True、惰性生成 install_salt 并写盘；
+        - enabled=False：暂不参与、置 crowd_dict_prompted=True 并写盘；
+        - enabled=None（点 X 或按 Esc）：立即置 crowd_dict_prompted=True 并写盘，终生永不复弹。
+        """
+        cfg = getattr(self, "hud_cfg", None)
+        if not isinstance(cfg, dict):
+            cfg = {}
+            self.hud_cfg = cfg
+        cfg["crowd_dict_prompted"] = True
+        if enabled is True:
+            cfg["crowd_dict_enabled"] = True
+            crowd_dict.ensure_install_salt(cfg, persist=False)
+        elif enabled is False:
+            cfg["crowd_dict_enabled"] = False
+        self._save_hud_cfg()
+        self._sync_crowd_cfg_to_hud()
+
+        var_en = getattr(self, "var_crowd_dict_enabled", None)
+        if var_en is not None and enabled is not None:
+            try:
+                var_en.set(bool(enabled))
+            except Exception:
+                pass
+        self._refresh_crowd_dict_status_label()
+
+        win = getattr(self, "_crowd_optin_win", None)
+        self._crowd_optin_win = None
+        if win is not None:
+            try:
+                win.grab_release()
+            except Exception:
+                pass
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+    def _open_crowd_dict_optin_dialog(self):
+        """打开单次「共建共享新剧本图鉴」轻确认卡（平等双按钮，无视觉绑架，关闭即永久记住）。"""
+        if tk is None or getattr(self, "root", None) is None:
+            return None
+        existing = getattr(self, "_crowd_optin_win", None)
+        if existing is not None:
+            try:
+                if bool(existing.winfo_exists()):
+                    existing.lift()
+                    return existing
+            except Exception:
+                pass
+
+        T = self._t()
+        dlg = tk.Toplevel(self.root)
+        self._crowd_optin_win = dlg
+        dlg.title("共建共享新剧本图鉴 — HoopCoach")
+        dlg.configure(bg=T["bg"])
+        dlg.resizable(False, False)
+        apply_win32_window_dark_titlebar(dlg, bool(getattr(self, "_is_dark_theme", False)))
+        try:
+            dlg.transient(self.root)
+        except Exception:
+            pass
+
+        top = tk.Frame(dlg, bg=T["surface"])
+        top.pack(side="top", fill="x")
+        tk.Label(
+            top,
+            text="共建共享新剧本图鉴",
+            bg=T["surface"],
+            fg=T["ink"],
+            font=self._font(12, bold=True),
+            anchor="w",
+            padx=self._s(18),
+            pady=self._s(12),
+        ).pack(fill="x")
+        tk.Frame(top, bg=T["card_border"], height=2).pack(fill="x")
+
+        # 底部平等双按钮（同等视觉权重，无主次逼迫与颜色绑架）
+        btn_bar = tk.Frame(dlg, bg=T["bg"])
+        btn_bar.pack(side="bottom", fill="x", padx=self._s(18), pady=(self._s(6), self._s(16)))
+        btn_bar.columnconfigure(0, weight=1, uniform="optin_eq")
+        btn_bar.columnconfigure(1, weight=1, uniform="optin_eq")
+
+        btn_decline = _PillButton(
+            btn_bar,
+            text="暂不参与",
+            command=lambda: self._apply_crowd_optin_decision(False),
+            font=self._font(9, bold=True),
+            outer_bg=T["bg"],
+            bg=T["secondary_btn"],
+            hover_bg=T["secondary_btn_hover"],
+            fg=T["ink"],
+            border=T["border_soft"],
+            hover_border=T["blue"],
+            disabled_bg=T["disabled_bg"],
+            disabled_fg=T["disabled_fg"],
+            radius=self._s(8),
+            padx=self._s(12),
+            pady=self._s(6),
+            height=self._s(34),
+        )
+        btn_decline.grid(row=0, column=0, sticky="ew", padx=(0, self._s(10)))
+
+        btn_enable = _PillButton(
+            btn_bar,
+            text="开启共享图鉴",
+            command=lambda: self._apply_crowd_optin_decision(True),
+            font=self._font(9, bold=True),
+            outer_bg=T["bg"],
+            bg=T["secondary_btn"],
+            hover_bg=T["secondary_btn_hover"],
+            fg=T["ink"],
+            border=T["border_soft"],
+            hover_border=T["blue"],
+            disabled_bg=T["disabled_bg"],
+            disabled_fg=T["disabled_fg"],
+            radius=self._s(8),
+            padx=self._s(12),
+            pady=self._s(6),
+            height=self._s(34),
+        )
+        btn_enable.grid(row=0, column=1, sticky="ew")
+
+        # 主体事实卡片（2 条极简事实，零说教）
+        body = tk.Frame(dlg, bg=T["bg"])
+        body.pack(side="top", fill="both", expand=True, padx=self._s(18), pady=(self._s(14), self._s(8)))
+
+        card = tk.Frame(
+            body,
+            bg=T["surface"],
+            highlightbackground=T["border_soft"],
+            highlightthickness=1,
+            padx=self._s(14),
+            pady=self._s(12),
+        )
+        card.pack(fill="both", expand=True)
+
+        wrap_w = self._s(376)
+        facts = (
+            (
+                "1. 只传未知 ID 与脱敏数值结构",
+                "遇到未收录的新道具或扭蛋时，仅上报编号与脱敏数值变动，绝不上传账号、昵称、阵容、战绩或游戏原图；随时可在设置页查看最近发送记录或关闭。",
+            ),
+            (
+                "2. 不开启也同样免费同步公共图鉴词典",
+                "无论是否开启匿名共享，都会照常免费同步公共新剧本图鉴，选择「暂不参与」不会限制任何功能，本提示今后也不再弹出。",
+            ),
+        )
+        for idx, (ftitle, fbody) in enumerate(facts):
+            if idx > 0:
+                tk.Frame(card, bg=T["divider"], height=1).pack(fill="x", pady=self._s(10))
+            tk.Label(
+                card,
+                text=ftitle,
+                bg=T["surface"],
+                fg=T["ink"],
+                font=self._font(9, bold=True),
+                anchor="w",
+                justify="left",
+                wraplength=wrap_w,
+            ).pack(fill="x", pady=(0, self._s(4)))
+            tk.Label(
+                card,
+                text=fbody,
+                bg=T["surface"],
+                fg=T["text_secondary"],
+                font=self._font(9),
+                anchor="w",
+                justify="left",
+                wraplength=wrap_w,
+            ).pack(fill="x")
+
+        dlg.protocol("WM_DELETE_WINDOW", lambda: self._apply_crowd_optin_decision(None))
+        dlg.bind("<Escape>", lambda _e: self._apply_crowd_optin_decision(None))
+        dlg._btn_enable = btn_enable
+        dlg._btn_decline = btn_decline
+
+        try:
+            dlg.update_idletasks()
+            avail_w, avail_h = self._get_screen_work_area()
+            req_w = max(self._s(446), dlg.winfo_reqwidth())
+            req_h = max(self._s(290), dlg.winfo_reqheight())
+            init_w = min(req_w, max(420, avail_w - self._s(40)))
+            init_h = min(req_h, max(280, avail_h - self._s(48)))
+            pos_x = max(16, (avail_w - init_w) // 2)
+            pos_y = max(16, (avail_h - init_h) // 2)
+            dlg.geometry(f"{init_w}x{init_h}+{pos_x}+{pos_y}")
+            if str(self.root.state()) == "withdrawn":
+                dlg.withdraw()
+            else:
+                dlg.grab_set()
+        except Exception:
+            pass
+        return dlg
+
+    def _start_crowd_overlay_refresh_async(self, force: bool = False) -> None:
+        if getattr(self, "_closing", False) or getattr(self, "_preview_mode", False):
+            return
+        cfg_snap = dict(self.hud_cfg) if isinstance(getattr(self, "hud_cfg", None), dict) else {}
+        if not force and not bool(cfg_snap.get("crowd_dict_pull_enabled", True)):
+            return
+
+        def _on_done(_res: dict) -> None:
+            if getattr(self, "_closing", False):
+                return
+            root = getattr(self, "root", None)
+            if root is not None:
+                try:
+                    root.after(0, self._refresh_crowd_dict_status_label)
+                except Exception:
+                    pass
+
+        try:
+            crowd_dict.refresh_overlay_async(
+                force=force,
+                hud_config=cfg_snap,
+                on_done=_on_done,
+            )
+        except Exception:
+            pass
+
+    def _sync_crowd_cfg_to_hud(self) -> None:
+        """将共享图鉴开关与匿名盐变更立即同步至活跃 HUD 副本；关闭共享时同步清空内存待发队列。"""
+        cfg = getattr(self, "hud_cfg", None)
+        cfg_copy = dict(cfg) if isinstance(cfg, dict) else {}
+        crowd_enabled = bool(cfg_copy.get("crowd_dict_enabled", False))
+
+        if not crowd_enabled:
+            try:
+                obs = crowd_dict.get_observer()
+                clr = getattr(obs, "clear_pending_queue", None)
+                if callable(clr):
+                    clr()
+            except Exception:
+                pass
+
+        hud = getattr(self, "hud", None)
+        if hud is None:
+            return
+        try:
+            if hasattr(hud, "hud_config") and isinstance(hud.hud_config, dict):
+                for k in (
+                    "crowd_dict_enabled",
+                    "crowd_dict_pull_enabled",
+                    "crowd_dict_prompted",
+                    "crowd_dict_install_salt",
+                ):
+                    if k in cfg_copy:
+                        hud.hud_config[k] = cfg_copy[k]
+            set_fn = getattr(hud, "set_hud_config", None)
+            if callable(set_fn):
+                mirror = getattr(self, "mirror", None)
+                cur_st = getattr(mirror, "state", None) if mirror is not None else None
+                set_fn(cfg_copy, state=cur_st)
+        except Exception:
+            pass
+
+    def _on_toggle_crowd_dict_enabled(self) -> None:
+        enabled = bool(self.var_crowd_dict_enabled.get())
+        self.hud_cfg["crowd_dict_enabled"] = enabled
+        if enabled:
+            self.hud_cfg["crowd_dict_prompted"] = True
+            crowd_dict.ensure_install_salt(self.hud_cfg, persist=False)
+        self._save_hud_cfg()
+        self._sync_crowd_cfg_to_hud()
+        self._refresh_crowd_dict_status_label()
+
+    def _on_toggle_crowd_dict_pull_enabled(self) -> None:
+        enabled = bool(self.var_crowd_dict_pull_enabled.get())
+        self.hud_cfg["crowd_dict_pull_enabled"] = enabled
+        self._save_hud_cfg()
+        self._sync_crowd_cfg_to_hud()
+        if enabled:
+            self._start_crowd_overlay_refresh_async(force=True)
+        self._refresh_crowd_dict_status_label()
+
+    def _toggle_crowd_sample_preview(self) -> None:
+        box = getattr(self, "_crowd_preview_box", None)
+        btn = getattr(self, "_crowd_preview_toggle_btn", None)
+        anchor_row = getattr(self, "_crowd_btn_row", None)
+        if box is None:
+            return
+        expanded = not bool(getattr(self, "_crowd_preview_expanded", False))
+        self._crowd_preview_expanded = expanded
+        if expanded:
+            if anchor_row is not None:
+                box.pack(fill="x", pady=(0, self._s(8)), before=anchor_row)
+            else:
+                box.pack(fill="x", pady=(0, self._s(8)))
+            if btn is not None:
+                btn.configure(text="▾ 收起上报示例 (5 行 JSON)")
+        else:
+            box.pack_forget()
+            if btn is not None:
+                btn.configure(text="▸ 查看上报示例 (5 行 JSON)")
+        try:
+            self._sync_scroll_layout()
+        except Exception:
+            pass
+
+    def _on_open_crowd_audit_dialog(self):
+        """打开「本机最近发送记录」透明审计窗（读取 data/cache/crowd_upload_audit.jsonl 最近 20 条）。"""
+        if tk is None or getattr(self, "root", None) is None:
+            return None
+        existing = getattr(self, "_crowd_audit_win", None)
+        if existing is not None:
+            try:
+                if bool(existing.winfo_exists()):
+                    existing.destroy()
+            except Exception:
+                pass
+
+        T = self._t()
+        dlg = tk.Toplevel(self.root)
+        self._crowd_audit_win = dlg
+        dlg.title("本机最近发送记录 — HoopCoach")
+        dlg.configure(bg=T["bg"])
+        apply_win32_window_dark_titlebar(dlg, bool(getattr(self, "_is_dark_theme", False)))
+        try:
+            dlg.transient(self.root)
+        except Exception:
+            pass
+
+        top = tk.Frame(dlg, bg=T["surface"])
+        top.pack(side="top", fill="x")
+        tk.Label(
+            top,
+            text="本机最近发送记录（最多保留最近 20 条）",
+            bg=T["surface"],
+            fg=T["ink"],
+            font=self._font(11, bold=True),
+            anchor="w",
+            padx=self._s(16),
+            pady=self._s(11),
+        ).pack(fill="x")
+        tk.Frame(top, bg=T["card_border"], height=2).pack(fill="x")
+
+        btn_bar = tk.Frame(dlg, bg=T["bg"])
+        btn_bar.pack(side="bottom", fill="x", padx=self._s(16), pady=(self._s(6), self._s(14)))
+        btn_close = _PillButton(
+            btn_bar,
+            text="关闭",
+            command=dlg.destroy,
+            font=self._font(9, bold=True),
+            outer_bg=T["bg"],
+            bg=T["secondary_btn"],
+            hover_bg=T["secondary_btn_hover"],
+            fg=T["ink"],
+            border=T["border_soft"],
+            hover_border=T["blue"],
+            disabled_bg=T["disabled_bg"],
+            disabled_fg=T["disabled_fg"],
+            radius=self._s(8),
+            padx=self._s(18),
+            pady=self._s(5),
+            height=self._s(31),
+        )
+        btn_close.pack(side="right")
+
+        body = tk.Frame(dlg, bg=T["bg"])
+        body.pack(side="top", fill="both", expand=True, padx=self._s(16), pady=(self._s(12), self._s(6)))
+
+        entries = crowd_dict.read_upload_audit_log(limit=20)
+        if not entries:
+            empty_card = tk.Frame(
+                body,
+                bg=T["surface"],
+                highlightbackground=T["border_soft"],
+                highlightthickness=1,
+                padx=self._s(16),
+                pady=self._s(24),
+            )
+            empty_card.pack(fill="both", expand=True)
+            tk.Label(
+                empty_card,
+                text="本机尚未发送过任何观测记录",
+                bg=T["surface"],
+                fg=T["text_secondary"],
+                font=self._font(10),
+                anchor="center",
+            ).pack(fill="both", expand=True)
+        else:
+            list_wrap = tk.Frame(
+                body,
+                bg=T["surface"],
+                highlightbackground=T["border_soft"],
+                highlightthickness=1,
+            )
+            list_wrap.pack(fill="both", expand=True)
+            mono_family = "Consolas" if pc.IS_WINDOWS else "DejaVu Sans Mono"
+            txt = tk.Text(
+                list_wrap,
+                wrap="word",
+                bg=T["surface"],
+                fg=T["text_secondary"],
+                relief="flat",
+                bd=0,
+                highlightthickness=0,
+                font=(mono_family, 8),
+                padx=self._s(10),
+                pady=self._s(8),
+            )
+            sb = ttk.Scrollbar(list_wrap, orient="vertical", command=txt.yview)
+            txt.configure(yscrollcommand=sb.set)
+            sb.pack(side="right", fill="y")
+            txt.pack(side="left", fill="both", expand=True)
+            lines = []
+            for idx, item in enumerate(reversed(entries), start=1):
+                ts = str(item.get("ts") or "")
+                key = str(item.get("obs_key") or "")
+                kind = str(item.get("obs_kind") or "")
+                grade = str(item.get("clean_grade") or "")
+                payload_s = json.dumps(item.get("payload") or {}, ensure_ascii=False, separators=(",", ":"))
+                lines.append(f"[{idx:02d}] {ts}  {key}  ({kind}/{grade})\n     {payload_s}")
+            txt.insert("1.0", "\n\n".join(lines))
+            txt.configure(state="disabled")
+
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+        try:
+            avail_w, avail_h = self._get_screen_work_area()
+            init_w = min(self._s(520), max(440, avail_w - self._s(40)))
+            init_h = min(self._s(360), max(280, avail_h - self._s(48)))
+            pos_x = max(16, (avail_w - init_w) // 2)
+            pos_y = max(16, (avail_h - init_h) // 2)
+            dlg.geometry(f"{init_w}x{init_h}+{pos_x}+{pos_y}")
+            if str(self.root.state()) == "withdrawn":
+                dlg.withdraw()
+        except Exception:
+            pass
+        return dlg
+
+    def _on_reset_crowd_install_salt(self) -> None:
+        crowd_dict.reset_install_salt(self.hud_cfg, persist=False)
+        self._save_hud_cfg()
+        self._sync_crowd_cfg_to_hud()
+        self._flash_crowd_dict_feedback("✓ 已重置本机匿名标识")
+
+    def _drain_crowd_dict_events_if_any(self, *, force_flush: bool = False) -> None:
+        """消费日志状态机旁路写入的脱敏图鉴事件（未开启贡献时零入队、零网络请求）。"""
+        mirror = getattr(self, "mirror", None)
+        if mirror is None or not isinstance(getattr(mirror, "state", None), dict):
+            return
+        try:
+            cfg = self.hud_cfg if isinstance(getattr(self, "hud_cfg", None), dict) else {}
+            enabled = bool(cfg.get("crowd_dict_enabled", False))
+            if enabled and not str(cfg.get("crowd_dict_install_salt") or "").strip():
+                crowd_dict.ensure_install_salt(cfg, persist=False)
+                self._save_hud_cfg()
+                self._sync_crowd_cfg_to_hud()
+
+            obs = crowd_dict.get_observer()
+            obs.drain_state_events(mirror.state, hud_config=cfg)
+            if not enabled:
+                return
+            now_m = time.monotonic()
+            last_m = float(getattr(self, "_crowd_last_flush_mono", 0.0) or 0.0)
+            if (
+                obs.pending_count() > 0
+                and not obs.is_ingest_paused()
+                and (force_flush or (now_m - last_m) >= 8.0)
+                and not getattr(self, "_preview_mode", False)
+            ):
+                self._crowd_last_flush_mono = now_m
+                obs.flush_async(hud_config=dict(cfg))
+        except Exception:
+            pass
 
     def _sync_update_buttons(
         self,
@@ -5727,7 +6559,28 @@ class LQSNCoachDesktopApp:
         new_cfg = lc.load_hud_config()
         old_sm = str(self.hud_cfg.get("skill_mode", "score")).strip().lower()
         new_sm = str(new_cfg.get("skill_mode", "score")).strip().lower()
+        old_crowd_sig = (
+            bool(self.hud_cfg.get("crowd_dict_enabled", False)),
+            bool(self.hud_cfg.get("crowd_dict_pull_enabled", True)),
+            bool(self.hud_cfg.get("crowd_dict_prompted", False)),
+            str(self.hud_cfg.get("crowd_dict_install_salt") or ""),
+        )
+        new_crowd_sig = (
+            bool(new_cfg.get("crowd_dict_enabled", False)),
+            bool(new_cfg.get("crowd_dict_pull_enabled", True)),
+            bool(new_cfg.get("crowd_dict_prompted", False)),
+            str(new_cfg.get("crowd_dict_install_salt") or ""),
+        )
         self.hud_cfg = new_cfg
+        if new_crowd_sig[0] and not new_crowd_sig[3]:
+            crowd_dict.ensure_install_salt(self.hud_cfg, persist=False)
+            self._save_hud_cfg()
+            new_crowd_sig = (
+                bool(self.hud_cfg.get("crowd_dict_enabled", False)),
+                bool(self.hud_cfg.get("crowd_dict_pull_enabled", True)),
+                bool(self.hud_cfg.get("crowd_dict_prompted", False)),
+                str(self.hud_cfg.get("crowd_dict_install_salt") or ""),
+            )
         var_min = getattr(self, "var_minimize_to_tray", None)
         if var_min is not None:
             new_min = bool(new_cfg.get("minimize_to_tray", True))
@@ -5736,6 +6589,25 @@ class LQSNCoachDesktopApp:
                     var_min.set(new_min)
             except Exception:
                 pass
+        var_crowd_en = getattr(self, "var_crowd_dict_enabled", None)
+        if var_crowd_en is not None:
+            new_ce = bool(self.hud_cfg.get("crowd_dict_enabled", False))
+            try:
+                if bool(var_crowd_en.get()) != new_ce:
+                    var_crowd_en.set(new_ce)
+            except Exception:
+                pass
+        var_crowd_pull = getattr(self, "var_crowd_dict_pull_enabled", None)
+        if var_crowd_pull is not None:
+            new_cp = bool(self.hud_cfg.get("crowd_dict_pull_enabled", True))
+            try:
+                if bool(var_crowd_pull.get()) != new_cp:
+                    var_crowd_pull.set(new_cp)
+            except Exception:
+                pass
+        if new_crowd_sig != old_crowd_sig:
+            self._sync_crowd_cfg_to_hud()
+            self._refresh_crowd_dict_status_label()
         if new_sm != old_sm or self.var_skill_mode.get() != new_sm:
             self.var_skill_mode.set("combat" if new_sm == "combat" else "score")
             self._sync_skill_mode_segment_styles()
@@ -5867,8 +6739,11 @@ class LQSNCoachDesktopApp:
                         elif ek == "rpc" and en == "education.cs_end_education":
                             self._invalidate_http_scorer(new_run=False)
                             self._trigger_cloud_push_async(reason="edu_end")
+                            self._drain_crowd_dict_events_if_any(force_flush=True)
                         elif ek == "edu_settled":
                             self._invalidate_http_scorer(new_run=False)
+                            self._drain_crowd_dict_events_if_any(force_flush=True)
+                    self._drain_crowd_dict_events_if_any(force_flush=False)
                     self._handle_rainbow_auto_capture_events(evs)
                     self._handle_roster_detail_auto_capture_events(evs)
                     self._render_current_state(force=False)

@@ -16,6 +16,7 @@ gacha_visual_parser.py — 扭蛋连抽 3 卡事件触发按需 OCR 解析器（
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import sys
@@ -32,9 +33,15 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
+import crowd_dict
 import local_ocr as locr
 import screen_capture as sc
-from coach_catalogs import BLIZZARD_NOTE_EGG_CFG_IDS, is_blizzard_chapter, resolve_blizzard_gashapon_base_id
+from coach_catalogs import (
+    BLIZZARD_NOTE_EGG_CFG_IDS,
+    is_blizzard_chapter,
+    resolve_blizzard_gashapon_base_and_tier,
+    resolve_blizzard_gashapon_base_id,
+)
 from visual_primitives import img_pixels
 
 # 六维属性名 -> (偏移 0..5, stat_id 101..106)
@@ -1032,6 +1039,7 @@ def match_gacha_card_from_text(
             "enh_line": enh_line,
             "tier_color": tier_color,
             "reason": "unmatched_card_text",
+            "confidence": 0.0,
         }
 
     cfg_id = _compose_upgraded_cfg_id(base_id, upgrade_tier)
@@ -1059,10 +1067,23 @@ def match_gacha_card_from_text(
         "enh_line": enh_line,
         "tier_color": tier_color,
         "reason": reason,
+        "confidence": _estimate_gasha_ocr_confidence(reason, title=title, body=body),
     }
     if visual_override is not None:
         out["visual_override"] = visual_override
     return out
+
+
+def _estimate_gasha_ocr_confidence(reason: str, *, title: str = "", body: str = "") -> float:
+    """根据闭集匹配规则给出保守可信度分数（模糊兜底严禁 >= 0.85，防污染公共词典）。"""
+    r = str(reason or "").strip()
+    if not r or r == "unmatched_card_text":
+        return 0.0
+    if r == "generic_rand_stat_fallback":
+        return 0.65
+    if title.strip() or body.strip():
+        return 0.94
+    return 0.90
 
 
 def _ocr_price_button_fallback(crop, eng: locr.LocalOcrEngine) -> Optional[int]:
@@ -1303,8 +1324,16 @@ def get_blizzard_unknown_gacha_slots(state: Optional[dict]) -> list[dict[str, An
             continue
         if not (1 <= idx <= 3) or not (30000 <= cid < 40000):
             continue
+        trans_ids = g.get("trans_id_list")
         if resolve_blizzard_gashapon_base_id(cid) is not None:
             continue
+        if resolve_blizzard_gashapon_base_and_tier(cid, trans_id_list=trans_ids)[0] is not None:
+            continue
+        try:
+            if crowd_dict.lookup_overlay_blizzard_gasha(cid, trans_id_list=trans_ids) is not None:
+                continue
+        except Exception:
+            pass
         vis_ovr = g.get("visual_override") if isinstance(g.get("visual_override"), dict) else None
         if vis_ovr and (
             int(vis_ovr.get("resolved_base_id", 0) or 0) > 0
@@ -1534,6 +1563,7 @@ def parse_blizzard_unknown_gacha_frame(
                 "reason": str(parsed.get("reason") or ""),
                 "title": str(parsed.get("title") or ""),
                 "tier_color": str(tier_color),
+                "confidence": float(parsed.get("confidence", 0.0) or 0.0),
             }
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
@@ -1618,6 +1648,33 @@ def apply_visual_blizzard_unknown_gacha_to_state(
         }
         if base_id == 82:
             state["note_egg_seen"] = True
+        try:
+            raw_conf = entry.get("confidence")
+            if isinstance(raw_conf, (int, float)) and not isinstance(raw_conf, bool) and math.isfinite(float(raw_conf)):
+                conf_val = float(raw_conf)
+            else:
+                conf_val = _estimate_gasha_ocr_confidence(
+                    str(entry.get("reason") or ""),
+                    title=str(entry.get("title") or ""),
+                )
+            if conf_val >= crowd_dict.MIN_GASHA_OCR_CONFIDENCE:
+                crowd_dict.append_crowd_event(state, {
+                    "type": "gasha_ocr",
+                    "chapter_cfg_id": int(state.get("chapter_cfg_id", 6) or 6),
+                    "chapter_family": "blizzard",
+                    "round": int(state.get("exp_round") or state.get("round") or 0),
+                    "cfg_id": orig_cid,
+                    "base_cfg_id": base_id,
+                    "upgrade_tier": upg_t,
+                    "confidence": round(min(1.0, conf_val), 4),
+                    "price": int(g.get("price", 0) or 0),
+                    "trans_id_list": [int(x) for x in (g.get("trans_id_list") or []) if isinstance(x, int) and x > 0],
+                    "tier_color": str(entry.get("tier_color") or ""),
+                    "title": str(entry.get("title") or ""),
+                    "reason": str(entry.get("reason") or ""),
+                })
+        except Exception:
+            pass
         updated = True
 
     if updated and not get_blizzard_unknown_gacha_slots(state):

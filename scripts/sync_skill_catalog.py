@@ -58,6 +58,20 @@ VERIFIED_SKILL_OVERRIDES: dict[int, dict[str, Any]] = {
         "desc": "获得灵巧三分动作[技]，动作威力：投射*80%+意识*40%\n获得技能效果：三分/中投得分后，大概率中幅提升抢篮板成功率（意识高于对位人越多加成越高），持续2分钟",
         "short_desc": "获得[技]灵巧三分动作(投射80%+意识40%)\n三分/中投得分后提抢板率",
     },
+    # 2026-12-28 实机三选一截图 + 日志(Issue #49，感谢 Sebastian)实锤：210398 为「从容一箭」下位蓝动作卡，旧拆包误标「快速三分 / 运控*30%」
+    210398: {
+        "name": "从容一箭",
+        "rarity": "蓝",
+        "is_action_card": True,
+        "preferred_roles": ["得分手"],
+        "preferred_attrs": ["投射", "意识"],
+        "action_attr_weights": {"投射": 70, "意识": 30},
+        "skill_trigger_domain": "shot_action",
+        "stance_zone": "far",
+        "shot_actions": ["three"],
+        "desc": "获得灵活三分动作[技]，动作威力：投射*70%+意识*30%",
+        "short_desc": "获得[技]灵活三分动作(投射70%+意识30%)",
+    },
     210390: {
         "is_action_card": True,
         "preferred_roles": ["防守者"],
@@ -87,6 +101,20 @@ VERIFIED_SKILL_OVERRIDES: dict[int, dict[str, Any]] = {
         "net_score_delta_on_upgrade": 25,
         "desc": "回合开始，小概率大幅提升克制时的选卡威力，持续1回合",
         "short_desc": "卡牌克制威力提升",
+    },
+    # 2026-12-28 实机三选一截图 + 日志(Issue #49，感谢 Sebastian) 结合 36004 瓶中青芽实机详情实锤：0★ 金技「背抵千钧」
+    210531: {
+        "name": "背抵千钧",
+        "rarity": "金",
+        "quality": 2,
+        "is_action_card": True,
+        "preferred_roles": ["得分手"],
+        "preferred_attrs": ["弹跳", "体能"],
+        "action_attr_weights": {"弹跳": 80, "体能": 40},
+        "skill_trigger_domain": "stance_zone",
+        "stance_zone": "near",
+        "desc": "获得巨兽背打动作[力]，动作威力：弹跳*80%+体能*40%\n获得技能效果：我方触发战术时，中概率中幅提升自身命中率，持续1回合；自身得分后，中概率中幅提升抗干扰能力，持续1.5分钟；作为战术终结点得分时提升近距离落位，持续1分钟",
+        "short_desc": "获得[力]巨兽背打动作(弹跳80%+体能40%)\n战术提命中·得分提抗干扰与近距落位",
     },
 }
 
@@ -125,6 +153,27 @@ VERIFIED_NEW_SKILLS: dict[int, dict[str, Any]] = {
         "level": 1,
         "preferred_roles": ["防守者"],
         "source": "verified_live_capture:equip_13004",
+    },
+    # 2026-12-28 实机三选一截图 + 日志(Issue #49，感谢 Sebastian) 结合 36004 瓶中青芽实机详情实锤：0★ 金技「背抵千钧」
+    210531: {
+        "skill_id": 210531,
+        "name": "背抵千钧",
+        "rarity": "金",
+        "quality": 2,
+        "role_tag": "通用",
+        "desc": "获得巨兽背打动作[力]，动作威力：弹跳*80%+体能*40%\n获得技能效果：我方触发战术时，中概率中幅提升自身命中率，持续1回合；自身得分后，中概率中幅提升抗干扰能力，持续1.5分钟；作为战术终结点得分时提升近距离落位，持续1分钟",
+        "short_desc": "获得[力]巨兽背打动作(弹跳80%+体能40%)\n战术提命中·得分提抗干扰与近距落位",
+        "rank": 50,
+        "pt_cost": 20,
+        "level": 2,
+        "skill_group": 210531,
+        "is_action_card": True,
+        "preferred_roles": ["得分手"],
+        "preferred_attrs": ["弹跳", "体能"],
+        "action_attr_weights": {"弹跳": 80, "体能": 40},
+        "skill_trigger_domain": "stance_zone",
+        "stance_zone": "near",
+        "source": "verified_live_capture:equip_36004_0star",
     },
     # 2026-12-25 02:49 实机三选一截图 + 日志(L2134326)实锤：3★ 薪火之灯(11010) 下位白技「克制提升」
     210539: {

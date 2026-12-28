@@ -413,6 +413,102 @@ class TestControllerAndCrossPlatformLearner(unittest.TestCase):
         self.assertEqual(br_ev["br_idx"], "2")
         self.assertEqual(br_ev["snap_state"]["ps"], 53)
 
+    def test_issue48_player_card_ps_guard_and_pill_crop_preprocess(self):
+        """Issue #48 回归：球星卡事件 100xxx 拦截 OCR 把精力+10误识为+70，并支持二值复核与防写回污染。"""
+        # 1) 预处理剥离顶边按钮大字下沿与左侧黄闪电图标，保留纯白底上的深色文字并垫白边
+        pill = Image.new("RGB", (260, 38), (244, 198, 52))
+        d = ImageDraw.Draw(pill)
+        # 顶边大字下沿杂色
+        d.rectangle((40, 0, 220, 6), fill=(35, 35, 40))
+        # 中间白色圆角胶囊
+        d.rounded_rectangle((12, 8, 248, 30), radius=10, fill=(255, 255, 255))
+        # 左侧高饱和亮黄色闪电图标
+        d.rectangle((90, 12, 102, 26), fill=(255, 210, 0))
+        # 右侧深灰色正文像素块
+        d.rectangle((112, 14, 170, 24), fill=(50, 52, 58))
+        prep = svp._prepare_story_pill_crop_for_ocr(pill)
+        self.assertGreater(prep.size[0], 100)
+        # 闪电图标高饱和区域应已被涂白，深灰文字仍保留
+        p_px = prep.load()
+        has_yellow = any(
+            (max(p_px[x, y]) - min(p_px[x, y])) >= 45
+            for y in range(prep.size[1])
+            for x in range(prep.size[0])
+        )
+        has_dark = any(
+            p_px[x, y][0] < 100 and p_px[x, y][1] < 100 and p_px[x, y][2] < 100
+            for y in range(prep.size[1])
+            for x in range(prep.size[0])
+        )
+        self.assertFalse(has_yellow)
+        self.assertTrue(has_dark)
+
+        # 2) 100241 球星卡事件：首次 WinRT 误识精力+70、二值重认仍返回+70 -> 整帧拒识不污染 HUD
+        img = _make_synthetic_story_frame("two_options")
+        stub_bad = _make_stub_ocr_engine([
+            ("随机属性+10", 0.0),
+            ("精力+70", 0.0),
+            ("精力+70", 0.0),  # 二值重认仍错 -> 拒识
+        ])
+        res_bad = svp.parse_story_choice_frame(img, ocr_engine=stub_bad, ev_id="100241")
+        self.assertFalse(res_bad["ok"])
+        self.assertIn("implausible_player_card_ps:70", res_bad["reason"])
+
+        # 3) 首次误识+70、二值放大图重认恢复精力+10 -> 放行并采纳正确+10
+        stub_recover = _make_stub_ocr_engine([
+            ("随机属性+10", 0.0),
+            ("精力+70", 0.0),
+            ("精力+10", 0.0),  # 二值重认纠回 +10
+        ])
+        res_rec = svp.parse_story_choice_frame(img, ocr_engine=stub_recover, ev_id="100241")
+        self.assertTrue(res_rec["ok"])
+        self.assertEqual(res_rec["branches"]["2"]["ps"], 10)
+
+        # 4) apply_visual_story_choice_to_state 与 StoryEventLearner 均拦截异常 ps=70 写回
+        st = {"in_story_choice": True, "cur_story": ("100241", "不许说绝对"), "story_choice_seq": 1}
+        fake_bad_parsed = {
+            "ok": True,
+            "layout_key": "two_options",
+            "branches": {
+                "1": {"ps": 0, "coins": 0, "props": {}, "max_props": {}, "random_prop": 10},
+                "2": {"ps": 70, "coins": 0, "props": {}, "max_props": {}},
+            },
+        }
+        self.assertFalse(svp.apply_visual_story_choice_to_state(st, "100241", 1, fake_bad_parsed))
+        self.assertNotIn("story_visual_ocr", st)
+
+        learner = svp.StoryEventLearner()
+        ev_db: dict = {}
+        pre_st = {
+            "ps": 109,
+            "gold": 120,
+            "props": {},
+            "prop_max": {},
+            "cur_story_source_type": 13,
+            "story_visual_ocr": {
+                "ok": True,
+                "ev_id": "100241",
+                "branches": fake_bad_parsed["branches"],
+            },
+        }
+        learner.on_branch_selected("100241", "不许说绝对", "1", pre_st)
+        post_st = dict(pre_st, props={105: 10})
+        learner.finalize(post_st, ev_db, classify_fn=ev_engine.classify_shared_story_event, save_fn=lambda _d: None)
+        # 左分支正常记录实测属性，右分支异常 OCR ps=70 严禁写入
+        self.assertIn("1", ev_db.get("100241", {}).get("branches", {}))
+        self.assertNotIn("2", ev_db.get("100241", {}).get("branches", {}))
+
+        # 5) 已知里程碑大回体事件（如 6101004 薪火之灯 +70）与非球星卡普通事件复核一致时允许放行
+        self.assertTrue(svp.is_plausible_story_ocr_branch("6101004", {"ps": 70})[0])
+        stub_mismatch = _make_stub_ocr_engine([
+            ("投射+10", 0.0),
+            ("精力+70", 0.0),
+            ("精力+10", 0.0),  # 非球星卡未知事件两次不一致 -> 拒识
+        ])
+        res_mm = svp.parse_story_choice_frame(img, ocr_engine=stub_mismatch, ev_id="999999")
+        self.assertFalse(res_mm["ok"])
+        self.assertIn("ocr_ps_mismatch", res_mm["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

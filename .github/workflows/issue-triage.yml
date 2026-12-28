@@ -48,6 +48,7 @@ jobs:
           DISCORD_ISSUES_WEBHOOK: ${{ secrets.DISCORD_ISSUES_WEBHOOK }}
           DISCORD_P0_MENTION: ${{ vars.DISCORD_P0_MENTION || '@here' }}
           NOTIFY_P1_IMMEDIATE: ${{ vars.NOTIFY_P1_IMMEDIATE || 'true' }}
+          AUTO_CLOSE_DUPLICATES: ${{ vars.AUTO_CLOSE_DUPLICATES || 'true' }}
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
         run: |
           ARGS=("triage")

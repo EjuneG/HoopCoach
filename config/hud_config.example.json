@@ -9,6 +9,10 @@
   "strategy_name": "training_flow",
   "follow_game_focus": true,
   "minimize_to_tray": true,
+  "crowd_dict_enabled": false,
+  "crowd_dict_prompted": false,
+  "crowd_dict_pull_enabled": true,
+  "crowd_dict_install_salt": "",
   "hud_positions": {},
   "recommendations": {
     "train": true,

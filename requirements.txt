@@ -1,0 +1,13 @@
+# HoopCoach 依赖说明（匹配 Windows rt1 壳环境：Python 3.12 + tkinter + Pillow）
+#
+# 1) 仅跑核心单测（EV / 状态机 / 回放 / 工程守卫）：
+#    零外部依赖，纯 Python 3.10+ 标准库即可直接运行：
+#    python3 -m unittest tests/test_engineering_guards.py tests/test_blizzard_archive_replayer.py
+#
+# 2) 运行桌面客户端（贴身角标）& 完整快速测试集（含视觉扫描/渲染测试）：
+#    需要 Pillow（tkinter 随 Windows Python 官方安装包自带；Linux 可装 python3-tk）。
+#    未安装 Pillow 时，桌面端仍可运行，贴身角标会自动回退为紧凑浮窗。
+Pillow>=10.0.0
+
+# 3) 仅在本地自行打包 Windows 绿色包时按需取消注释：
+# pyinstaller>=6.0.0

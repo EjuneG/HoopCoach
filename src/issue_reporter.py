@@ -35,6 +35,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -163,6 +164,9 @@ _COMPACT_LOG_KEEP_KEYWORDS = (
     "edu_team_building_data =",
     "edu_team_building_state_data =",
     "team_building_refresh_",
+    "group_refresh_count",
+    "cs_refresh_team_building_group",
+    "skill_list =",
     "is_special_team_building =",
     "is_continue =",
     "select_cnt =",
@@ -896,6 +900,20 @@ def build_state_snapshot(state: Optional[dict], extra: Optional[dict] = None) ->
         "gasha_refresh_cnt": int(state.get("gasha_refresh_cnt") or 0),
         "gasha_refresh_price": int(state.get("gasha_refresh_price") or 0),
         "gasha_refreshed_in_session": bool(state.get("gasha_refreshed_in_session", False)),
+        "gasha_group_refresh_cnt": state.get("gasha_group_refresh_cnt"),
+        "waka_refresh_used_weeks": sorted(
+            int(x) for x in (state.get("waka_refresh_used_weeks") or ()) if str(x).isdigit()
+        ),
+        "story_visual_ocr": (
+            {
+                "ev_id": str(state["story_visual_ocr"].get("ev_id") or ""),
+                "layout_key": str(state["story_visual_ocr"].get("layout_key") or ""),
+                "branches": dict(state["story_visual_ocr"].get("branches") or {}),
+                "options_debug": list(state["story_visual_ocr"].get("options_debug") or []),
+            }
+            if isinstance(state.get("story_visual_ocr"), dict)
+            else None
+        ),
         "ycjm_scene": str(state.get("ycjm_scene") or ""),
         "active_ui_views": sorted(str(v) for v in (state.get("active_ui_views") or [])),
         # 新赛季「雪原越冬合训」状态字段（老剧本保持安全零值）
@@ -1070,7 +1088,8 @@ def extract_compact_run_log(log_path: str, max_chars: int = 24000) -> str:
                     in_compact_block = False
                 continue
             if any(kw in s for kw in _COMPACT_LOG_KEEP_KEYWORDS):
-                kept.append(sanitize_text(s[:240]))
+                line_lim = 800 if ("skill_list" in s or "team_building" in s) else 240
+                kept.append(sanitize_text(s[:line_lim]))
 
         if not kept:
             return _read_sanitized_log_tail(log_path, max_lines=120)[:max_chars]
@@ -1338,6 +1357,18 @@ def build_chat_summary(
     return "\n".join(lines)
 
 
+FEEDBACK_DEDUP_TTL_SECONDS = 60.0
+_RECENT_SUBMIT_CACHE_MAX = 64
+_RECENT_SUBMIT_LOCK = threading.Lock()
+_RECENT_SUBMIT_CACHE: dict[tuple[str, str, str, bool], tuple[float, dict]] = {}
+
+
+def clear_recent_feedback_cache() -> None:
+    """清空客户端 60 秒防连点内存缓存（用于单元测试隔离）。"""
+    with _RECENT_SUBMIT_LOCK:
+        _RECENT_SUBMIT_CACHE.clear()
+
+
 def submit_feedback_via_worker(
     worker_url: str,
     category_key: str,
@@ -1358,6 +1389,8 @@ def submit_feedback_via_worker(
 ) -> tuple[bool, dict]:
     """
     通过自建 Cloudflare Worker 免登一键提交结构化脱敏反馈至 GitHub Issue。
+    内置 60 秒成功提交指纹缓存（`(category, title.strip(), description.strip())`），静默防手滑连点；
+    提交失败绝不写入缓存，确保失败后立即重试不受拦。
     返回 `(ok, result_dict)`：
     - 成功：`ok=True`, `result_dict={"issue_number": ..., "issue_url": ..., ...}`
     - 失败：`ok=False`, `result_dict={"error": ...}`
@@ -1373,6 +1406,23 @@ def submit_feedback_via_worker(
         return False, {"error": "请先简单写几句内容或标题"}
     if not clean_title:
         clean_title = derive_title_from_description(clean_desc, category_key)
+
+    dedup_key = (
+        str(category_key or "").strip(),
+        (title or "").strip(),
+        (description or "").strip(),
+        bool(str(screenshot_b64 or "").strip()),
+    )
+    now_ts = time.monotonic()
+    with _RECENT_SUBMIT_LOCK:
+        expired = [k for k, (ts, _res) in _RECENT_SUBMIT_CACHE.items() if now_ts - ts >= FEEDBACK_DEDUP_TTL_SECONDS]
+        for k in expired:
+            _RECENT_SUBMIT_CACHE.pop(k, None)
+        cached = _RECENT_SUBMIT_CACHE.get(dedup_key)
+        if cached is not None and (now_ts - cached[0]) < FEEDBACK_DEDUP_TTL_SECONDS:
+            hit_res = dict(cached[1])
+            hit_res["deduplicated"] = True
+            return True, hit_res
 
     payload: dict = {
         "category": category_key,
@@ -1429,6 +1479,11 @@ def submit_feedback_via_worker(
             body_txt = resp.read().decode("utf-8", errors="ignore")
             data = json.loads(body_txt) if body_txt else {}
             if isinstance(data, dict) and data.get("ok"):
+                with _RECENT_SUBMIT_LOCK:
+                    if len(_RECENT_SUBMIT_CACHE) >= _RECENT_SUBMIT_CACHE_MAX:
+                        oldest_key = min(_RECENT_SUBMIT_CACHE, key=lambda k: _RECENT_SUBMIT_CACHE[k][0])
+                        _RECENT_SUBMIT_CACHE.pop(oldest_key, None)
+                    _RECENT_SUBMIT_CACHE[dedup_key] = (time.monotonic(), dict(data))
                 return True, data
             return False, {"error": (data.get("error") if isinstance(data, dict) else "未知响应") or "提交失败"}
     except urllib.error.HTTPError as e:

@@ -6,6 +6,7 @@
     "src/bootstrap.py",
     "src/cloud_sync.py",
     "src/coach_catalogs.py",
+    "src/crowd_dict.py",
     "src/daily_tracker.py",
     "src/dashboard_server.py",
     "src/edu_log_parser.py",
@@ -128,8 +129,11 @@
     "tests/helpers.py",
     "tests/_ev_fixtures.py",
     "tests/_visual_test_helpers.py",
+    "tests/fixtures/sample_ch6_weekday_compact.txt",
+    "tests/fixtures/sample_ch6_weekend_compact.txt",
     "tests/worker/d1_mock.mjs",
-    "tests/worker/cloud_sync.test.mjs"
+    "tests/worker/cloud_sync.test.mjs",
+    "tests/worker/crowd_dict.test.mjs"
   ],
   "public_hoopgirls_json": [
     "data/hoopgirls/characters.json",
@@ -150,6 +154,8 @@
     "tests/test_blizzard_parser_sm.py",
     "tests/test_bootstrap_rollback.py",
     "tests/test_cloud_sync.py",
+    "tests/test_crowd_dict.py",
+    "tests/test_crowd_hooks.py",
     "tests/test_custom_strategies.py",
     "tests/test_daily_tracker.py",
     "tests/test_dashboard_api.py",

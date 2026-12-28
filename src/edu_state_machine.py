@@ -6,12 +6,17 @@ edu_state_machine.py — 育成状态机、日志增量解析与 14 视图模式
 
 from __future__ import annotations
 
+import json
+import os
 import re
 from typing import Any, Optional
 
+import crowd_dict
 from coach_catalogs import (
     BLIZZARD_NOTE_EGG_CFG_IDS,
+    BLIZZARD_STORE_ITEM_CATALOG,
     CHARACTER_DB,
+    STORE_ITEM_CATALOG,
     resolve_blizzard_gashapon_base_and_tier,
 )
 from edu_log_parser import (
@@ -267,11 +272,15 @@ _RE_EFFECT_PARAMS_INT = re.compile(r"\bparams\s*=\s*(-?\d+)\b")
 _RE_EFFECT_SOURCE_TYPE = re.compile(r"\bsource_type\s*=\s*(-?\d+)\b")
 _RE_EFFECT_SHOW_NAME = re.compile(r'\bshow_name\s*=\s*"([^"]*)"')
 _RE_UINT_TOKEN = re.compile(r"\b(\d+)\b")
+_RE_STORE_BUY_ITEM_ID = re.compile(r"\bstore_item_id\s*=\s*(\d+)")
+_RE_STORE_BUY_NUM = re.compile(r"\bbuy_num\s*=\s*(\d+)")
+_RE_RPC_RESULT = re.compile(r"\bresult\s*=\s*(true|false)")
+_RE_RPC_CODE = re.compile(r"\bcode\s*=\s*(-?\d+)")
 _UI_LINE_TRIGGER_SEARCH = re.compile(
-    r"\[(?:SceneMgr|UIManager|CameraStack\]ResetBaseCamera:|SCENARIO\]进入选择节点|EDU_MODEL\](?:_SwitchState|UnlockData|UnlockState|解锁育成货币|\s*更新后的通用效果数据))"
-    r"|request_call:|dispatch:\s+(?:education\.(?:sc_team_building_effect|sc_switch_state|sc_upgrade_building|sc_refresh_witch_burst)"
+    r"\[(?:SceneMgr|UIManager|CameraStack\]ResetBaseCamera:|SCENARIO\]进入选择节点|EDU_MODEL\](?:_SwitchState|_LoadStory|LockData|UnlockData|UnlockState|解锁育成货币|\s*更新后的通用效果数据))"
+    r"|request_call:|dispatch:\s+(?:education\.(?:sc_team_building_effect|sc_switch_state|sc_upgrade_building|sc_refresh_witch_burst|cs_buy_edu_item|sc_event_effect)"
     r"|edu_enhance\.cs_edu_season_enhance_lv_up)"
-    r"|PostAMBEvent:|PostBGMEvent:|UI节点没有对应的Transform配置:\s*公园|UnityEngineUIToggleWrap:_s_set_isOn"
+    r"|PostAMBEvent:|PostBGMEvent:|UI节点没有对应的Transform配置:\s*公园|UnityEngineUIToggleWrap:_s_set_isOn|event_source_data"
 ).search
 
 _PRE_EDU_FORMATION_VIEW_SET = frozenset((
@@ -446,6 +455,753 @@ def _reset_blizzard_run_fields(state: dict, *, reset_chapter: bool = False) -> N
     state["_ce_sum_66"] = 0
     state["_ce_entry_type"] = None
     state["_ce_entry_param"] = None
+    state["_crowd_pending_store_buy"] = None
+    state["_crowd_pending_gasha_buy"] = None
+    state["_crowd_seen_unknown_entities"] = set()
+    state["_crowd_last_store_shelf_sig"] = None
+    state["_crowd_seen_props"] = False
+    state["_crowd_seen_ps"] = False
+    state["_crowd_store_buy_req_buf_active"] = False
+    state["_crowd_store_buy_req_id"] = 0
+    state["_crowd_store_buy_req_num"] = 0
+    state["_crowd_store_buy_disp_buf_active"] = False
+    state["_crowd_store_char_eff66_pct"] = 0
+    state["_ce_sum_char_66"] = 0
+    state["_ce_entry_is_char"] = False
+    state["_ce_entry_non_store"] = False
+
+
+# =============================================================================
+# 玩家共享匿名词典只读旁路（零 I/O 热路径、全异常隔离、严禁改变主状态机语义）
+# =============================================================================
+_CROWD_STORE_DISCOUNT_STATE_IDS: frozenset[int] = frozenset((231, 232, 233, 234, 277, 278, 279, 280, 377))
+_CROWD_STORE_EFFECT_STATE_IDS: frozenset[int] = frozenset((299,))
+_CROWD_GASHA_DISCOUNT_STATE_IDS: frozenset[int] = frozenset((281, 282, 327, 332, 361, 377, 455))
+_CROWD_GASHA_EFFECT_STATE_IDS: frozenset[int] = frozenset((1003,))
+_CROWD_GIFT_BOX_ITEM_IDS: frozenset[int] = frozenset((31222, 31223, 31224, 31226))
+_CROWD_KNOWN_ENTITY_CACHE: Optional[dict[str, frozenset[int]]] = None
+
+
+def _crowd_get_known_entities() -> dict[str, frozenset[int]]:
+    """惰性加载本地已知剧情/状态/器材 ID 集合（仅首次读取静态 JSON，热路径 O(1) 内存命中）。"""
+    global _CROWD_KNOWN_ENTITY_CACHE
+    if _CROWD_KNOWN_ENTITY_CACHE is not None:
+        return _CROWD_KNOWN_ENTITY_CACHE
+    root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    known_events: set[int] = {70, 71, 6101002, 6101004, 6101006}
+    known_states: set[int] = (
+        set(BLIZZARD_TEMP_STATE_IDS.keys())
+        | {BLIZZARD_WITCH_BURST_STATE_ID, BLIZZARD_ONSEN_BUFF_STATE_ID}
+        | set(_HIDDEN_EDU_STATE_IDS)
+    )
+    known_equips: set[int] = {11004, 11005, 11010}
+    try:
+        ev_path = os.path.join(root_dir, "data", "event_choices.json")
+        if os.path.isfile(ev_path):
+            with open(ev_path, "r", encoding="utf-8") as f:
+                ev_db = json.load(f)
+            if isinstance(ev_db, dict):
+                for k in ev_db:
+                    if str(k).isdigit():
+                        known_events.add(int(k))
+    except Exception:
+        pass
+    try:
+        st_path = os.path.join(root_dir, "data", "hoopgirls", "states.json")
+        if os.path.isfile(st_path):
+            with open(st_path, "r", encoding="utf-8") as f:
+                st_db = json.load(f)
+            rows = st_db.get("states") if isinstance(st_db, dict) else (st_db if isinstance(st_db, list) else [])
+            for row in rows or ():
+                if isinstance(row, dict) and isinstance(row.get("state_id"), int):
+                    known_states.add(int(row["state_id"]))
+    except Exception:
+        pass
+    for rel_p in (
+        os.path.join("data", "equipment_guide_db.json"),
+        os.path.join("data", "hoopgirls", "equipments.json"),
+    ):
+        try:
+            ep = os.path.join(root_dir, rel_p)
+            if not os.path.isfile(ep):
+                continue
+            with open(ep, "r", encoding="utf-8") as f:
+                eq_db = json.load(f)
+            if isinstance(eq_db, dict) and isinstance(eq_db.get("equipments"), dict):
+                for k in eq_db["equipments"]:
+                    if str(k).isdigit():
+                        known_equips.add(int(k))
+            elif isinstance(eq_db, list):
+                for row in eq_db:
+                    if isinstance(row, dict) and isinstance(row.get("id"), int):
+                        known_equips.add(int(row["id"]))
+        except Exception:
+            pass
+    _CROWD_KNOWN_ENTITY_CACHE = {
+        "event": frozenset(known_events),
+        "state": frozenset(known_states),
+        "equip": frozenset(known_equips),
+    }
+    return _CROWD_KNOWN_ENTITY_CACHE
+
+
+def _crowd_chapter_family(state: dict) -> str:
+    if is_blizzard_chapter(state):
+        return "blizzard"
+    ch = int(state.get("chapter_cfg_id", 5) or 5)
+    return "ch5" if ch == 5 else "other"
+
+
+def _crowd_lineup_ids(state: dict) -> set[int]:
+    ids: set[int] = set()
+    mc = state.get("main_char_id")
+    if isinstance(mc, int) and not isinstance(mc, bool) and mc > 0:
+        ids.add(mc)
+    for x in (state.get("teammate_char_ids") or ()):
+        if isinstance(x, int) and not isinstance(x, bool) and x > 0:
+            ids.add(x)
+    return ids
+
+
+def _crowd_round_num(state: dict) -> int:
+    er = int(state.get("exp_round", 0) or 0)
+    if er > 0:
+        return er
+    return int(state.get("round", 0) or 0)
+
+
+def _crowd_emit_unknown_entity(
+    state: dict,
+    kind: str,
+    eid: int,
+    *,
+    source_type: Optional[int] = None,
+) -> None:
+    try:
+        if not isinstance(eid, int) or isinstance(eid, bool) or eid <= 0:
+            return
+        if not state.get("_crowd_chapter_confirmed", True):
+            return
+        if kind == "event":
+            if 100000 <= eid < 200000:
+                return
+            st_v = source_type if source_type is not None else state.get("cur_story_source_type")
+            if isinstance(st_v, int) and st_v == 13:
+                return
+        elif kind == "state":
+            # 雪原建筑等级常驻状态 99102xx / 99103xx / 99104xx
+            if 9910200 <= eid <= 9910499:
+                return
+            # 未读到权威 chapter_cfg_id 时，拦截明显雪原特征状态防误标 ch5
+            if not state.get("_crowd_saw_top_chapter", False) and not is_blizzard_chapter(state):
+                if eid == 31003900 or (99000 <= eid <= 99999) or (9300000 <= eid <= 9999999):
+                    return
+        known = _crowd_get_known_entities().get(kind)
+        if known is not None and eid in known:
+            return
+        seen = state.setdefault("_crowd_seen_unknown_entities", set())
+        key = (kind, eid)
+        if key in seen:
+            return
+        seen.add(key)
+        ev: dict[str, Any] = {
+            "type": "unknown_entity",
+            "entity_kind": kind,
+            "entity_id": eid,
+            "chapter_cfg_id": int(state.get("chapter_cfg_id", 5) or 5),
+            "chapter_family": _crowd_chapter_family(state),
+            "round": _crowd_round_num(state),
+        }
+        if kind == "event" and isinstance(source_type, int) and source_type > 0:
+            ev["source_type"] = source_type
+        crowd_dict.append_crowd_event(state, ev)
+    except Exception:
+        pass
+
+
+def _crowd_emit_store_shelf(state: dict, items_list: list[dict], *, is_add_list: bool = False) -> None:
+    try:
+        if not items_list:
+            return
+        if not state.get("_crowd_chapter_confirmed", True):
+            return
+        fam = _crowd_chapter_family(state)
+        # 未读到顶层 chapter_cfg_id 前，若出现雪原 31xxx 商品，严禁错标为 ch5
+        if fam == "ch5" and not state.get("_crowd_saw_top_chapter", False):
+            if any(isinstance(x, dict) and 30000 <= int(x.get("id", 0) or 0) <= 39999 for x in items_list):
+                return
+        lineup = _crowd_lineup_ids(state)
+        act_states = state.get("active_states") or set()
+        restock_tbl = state.get("item_restock_tbl") or {}
+        global_disc = bool(lineup & crowd_dict.STORE_DISCOUNT_CHAR_IDS) or bool(
+            act_states & _CROWD_STORE_DISCOUNT_STATE_IDS
+        )
+        rnum = _crowd_round_num(state)
+        sig = (
+            fam,
+            rnum,
+            is_add_list,
+            tuple(
+                (
+                    int(x.get("id", 0) or 0),
+                    int(x.get("price", 0) or 0),
+                    int(x.get("restock_effect_pct", 0) or 0),
+                )
+                for x in items_list
+                if isinstance(x, dict)
+            ),
+        )
+        if not is_add_list and state.get("_crowd_last_store_shelf_sig") == sig:
+            return
+        if not is_add_list:
+            state["_crowd_last_store_shelf_sig"] = sig
+
+        shelf_items: list[dict[str, Any]] = []
+        any_disc = global_disc
+        for x in items_list:
+            if not isinstance(x, dict):
+                continue
+            iid = int(x.get("id", 0) or 0)
+            if iid <= 0:
+                continue
+            price = int(x.get("price", 0) or 0)
+            orig_p = x.get("orig_price")
+            restock_pct = int(x.get("restock_effect_pct", 0) or 0)
+            curr_tbl = x.get("currency_tbl") or {}
+            is_restock = (restock_pct > 0) or (iid in restock_tbl and int(restock_tbl.get(iid, 0) or 0) > 0)
+            item_disc = (
+                global_disc
+                or is_restock
+                or price <= 0
+                or bool(curr_tbl)
+                or (isinstance(orig_p, int) and orig_p > 0 and orig_p != price)
+                or (iid in _CROWD_GIFT_BOX_ITEM_IDS)
+            )
+            if item_disc:
+                any_disc = True
+            shelf_items.append({
+                "item_id": iid,
+                "price": price,
+                "price_clean": not item_disc,
+                "has_discount": item_disc,
+                "is_restock_slot": is_restock,
+            })
+        if not shelf_items:
+            return
+        crowd_dict.append_crowd_event(state, {
+            "type": "store_shelf",
+            "chapter_cfg_id": int(state.get("chapter_cfg_id", 5) or 5),
+            "chapter_family": fam,
+            "round": rnum,
+            "price_clean": not any_disc,
+            "has_discount": global_disc,
+            "items": shelf_items,
+        })
+    except Exception:
+        pass
+
+
+def _crowd_emit_gasha_pool(state: dict, g_list: list[dict]) -> None:
+    try:
+        if not g_list:
+            return
+        if not state.get("_crowd_chapter_confirmed", True):
+            return
+        fam = _crowd_chapter_family(state)
+        if fam == "ch5" and not state.get("_crowd_saw_top_chapter", False):
+            if any(isinstance(g, dict) and 30000 <= int(g.get("cfg_id", 0) or 0) <= 39999 for g in g_list):
+                return
+        lineup = _crowd_lineup_ids(state)
+        act_states = state.get("active_states") or set()
+        sels = state.get("weekend_selections") or {}
+        act_disc = isinstance(sels.get(17), dict) and sels[17].get("status") == 2
+        global_disc = (
+            act_disc
+            or bool(lineup & crowd_dict.GASHA_DISCOUNT_CHAR_IDS)
+            or bool(act_states & _CROWD_GASHA_DISCOUNT_STATE_IDS)
+        )
+        slots: list[dict[str, Any]] = []
+        for g in g_list:
+            if not isinstance(g, dict):
+                continue
+            cid = int(g.get("cfg_id", 0) or 0)
+            if cid <= 0:
+                continue
+            price = int(g.get("price", 0) or 0)
+            mates = int(g.get("mates", 0) or 0)
+            trans_ids = [int(t) for t in (g.get("trans_id_list") or ()) if isinstance(t, int) and t > 0]
+            slot_disc = global_disc or (price <= 0)
+            slots.append({
+                "cfg_id": cid,
+                "price": price,
+                "mates": mates,
+                "trans_id_list": trans_ids,
+                "price_clean": not slot_disc,
+                "has_discount": slot_disc,
+            })
+        if not slots:
+            return
+        crowd_dict.append_crowd_event(state, {
+            "type": "gasha_pool",
+            "chapter_cfg_id": int(state.get("chapter_cfg_id", 5) or 5),
+            "chapter_family": fam,
+            "round": _crowd_round_num(state),
+            "gasha_pool_stale": bool(state.get("gasha_pool_stale", False)),
+            "items": slots,
+            "slots": slots,
+        })
+    except Exception:
+        pass
+
+
+def _crowd_mark_pending_dirty(state: dict, reason: str, *, flag: Optional[str] = None) -> None:
+    try:
+        for pkey in ("_crowd_pending_store_buy", "_crowd_pending_gasha_buy"):
+            pend = state.get(pkey)
+            if isinstance(pend, dict):
+                dr = pend.setdefault("dirty_reasons", [])
+                if reason and reason not in dr:
+                    dr.append(reason)
+                if flag:
+                    pend[flag] = True
+    except Exception:
+        pass
+
+
+def _crowd_start_store_buy(state: dict, item_id: int, buy_num: int = 1) -> None:
+    try:
+        if not isinstance(item_id, int) or item_id <= 0:
+            return
+        old_pend = state.get("_crowd_pending_store_buy")
+        overlap = False
+        if isinstance(old_pend, dict):
+            if old_pend.get("unlocked"):
+                _crowd_finalize_store_buy(state)
+            else:
+                old_pend["lock_folded_multi"] = True
+                old_pend.setdefault("dirty_reasons", []).append("overlapping_store_buy")
+                _crowd_finalize_store_buy(state)
+                overlap = True
+
+        buy_n = int(buy_num) if isinstance(buy_num, int) and buy_num > 0 else 1
+        dirty_reasons: list[str] = []
+        if overlap:
+            dirty_reasons.append("overlapping_store_buy")
+        if buy_n != 1:
+            dirty_reasons.append(f"buy_num_{buy_n}")
+        if item_id in _CROWD_GIFT_BOX_ITEM_IDS:
+            dirty_reasons.append("gift_box_item")
+
+        props_before = {int(k): int(v) for k, v in (state.get("props") or {}).items()}
+        if (
+            not state.get("_crowd_seen_props", False)
+            and int(state.get("exp_round", 1) or 1) > 2
+            and props_before
+            and all(v == 200 for v in props_before.values())
+        ):
+            dirty_reasons.append("incomplete_baseline")
+
+        # 匹配当前货架上的对应槽位（检测补货槽 / 白神 0 金槽 / 折扣价 / 同 ID 多槽歧义）
+        cur_shelf = [
+            x for x in (state.get("store_items") or ())
+            if isinstance(x, dict) and int(x.get("id", 0) or 0) == item_id
+        ]
+        buyable_matches = [x for x in cur_shelf if int(x.get("num", 0) or 0) > 0 and not bool(x.get("frozen", False))]
+        cand_slots = buyable_matches if buyable_matches else cur_shelf
+        restock_tbl = dict(state.get("item_restock_tbl") or {})
+
+        shelf_price: Optional[int] = None
+        shelf_orig_price: Optional[int] = None
+        restock_pct = 0
+        is_restock_slot = (item_id in restock_tbl and int(restock_tbl.get(item_id, 0) or 0) > 0)
+        has_non_gold_curr = False
+        ambiguous_slot = False
+        if len(cand_slots) == 1:
+            slot = cand_slots[0]
+            shelf_price = int(slot.get("price", 0) or 0)
+            op = slot.get("orig_price")
+            shelf_orig_price = int(op) if isinstance(op, int) and op > 0 else None
+            restock_pct = int(slot.get("restock_effect_pct", 0) or 0)
+            if restock_pct > 0:
+                is_restock_slot = True
+            has_non_gold_curr = bool(slot.get("currency_tbl"))
+        elif len(cand_slots) > 1:
+            prices = {int(s.get("price", 0) or 0) for s in cand_slots}
+            rpcts = {int(s.get("restock_effect_pct", 0) or 0) for s in cand_slots}
+            if len(prices) > 1 or len(rpcts) > 1:
+                ambiguous_slot = True
+            slot = cand_slots[0]
+            shelf_price = int(slot.get("price", 0) or 0)
+            op = slot.get("orig_price")
+            shelf_orig_price = int(op) if isinstance(op, int) and op > 0 else None
+            restock_pct = max(rpcts) if rpcts else 0
+            if restock_pct > 0:
+                is_restock_slot = True
+            has_non_gold_curr = any(bool(s.get("currency_tbl")) for s in cand_slots)
+
+        state["_crowd_pending_store_buy"] = {
+            "item_id": item_id,
+            "buy_num": buy_n,
+            "chapter_cfg_id": int(state.get("chapter_cfg_id", 5) or 5),
+            "chapter_family": _crowd_chapter_family(state),
+            "round_before": _crowd_round_num(state),
+            "exp_round_before": int(state.get("exp_round", 0) or 0),
+            "round_type_before": int(state.get("round_type", 1) or 1),
+            "in_story_before": bool(state.get("in_story_choice", False)),
+            "props_before": props_before,
+            "prop_max_before": {int(k): int(v) for k, v in (state.get("prop_max") or {}).items()},
+            "ps_before": int(state.get("ps", 0) or 0),
+            "ps_cap_before": get_ps_max(state),
+            "gold_before": int(state.get("gold", 0) or 0),
+            "states_before": set(state.get("active_states") or ()),
+            "store_ppa_before": dict(state.get("store_ppa") or {}),
+            "eff66_s2_before": int(state.get("store_extra_effect_pct", 0) or 0),
+            "store_char_eff66_before": int(state.get("_crowd_store_char_eff66_pct", 0) or 0),
+            "restock_tbl_before": restock_tbl,
+            "shelf_price": shelf_price,
+            "shelf_orig_price": shelf_orig_price,
+            "restock_effect_pct": restock_pct,
+            "is_restock_slot": is_restock_slot,
+            "has_non_gold_curr": has_non_gold_curr,
+            "ambiguous_slot": ambiguous_slot,
+            "triggered_gift_item": False,
+            "lamp_event_interleaved": False,
+            "story_choice_interleaved": bool(state.get("in_story_choice", False)),
+            "lock_folded_multi": overlap,
+            "dirty_reasons": dirty_reasons,
+            "unlocked": False,
+        }
+    except Exception:
+        pass
+
+
+def _crowd_finalize_store_buy(state: dict) -> None:
+    try:
+        pend = state.get("_crowd_pending_store_buy")
+        if not isinstance(pend, dict):
+            return
+        state["_crowd_pending_store_buy"] = None
+
+        iid = int(pend["item_id"])
+        buy_n = int(pend.get("buy_num", 1) or 1)
+        dirty_reasons = list(pend.get("dirty_reasons") or [])
+
+        round_after = _crowd_round_num(state)
+        exp_round_after = int(state.get("exp_round", 0) or 0)
+        round_type_after = int(state.get("round_type", 1) or 1)
+        in_story_after = bool(state.get("in_story_choice", False))
+
+        round_changed = (
+            (pend["exp_round_before"] > 0 and exp_round_after != pend["exp_round_before"])
+            or (round_after != pend["round_before"])
+        )
+        stage_changed = (round_type_after != pend["round_type_before"])
+        story_interleaved = bool(pend.get("story_choice_interleaved")) or in_story_after or bool(pend.get("in_story_before"))
+        lamp_interleaved = bool(pend.get("lamp_event_interleaved"))
+        triggered_gift = bool(pend.get("triggered_gift_item"))
+        lock_folded = bool(pend.get("lock_folded_multi"))
+
+        if round_changed and "round_changed" not in dirty_reasons:
+            dirty_reasons.append("round_changed")
+        if stage_changed and "stage_changed" not in dirty_reasons:
+            dirty_reasons.append("stage_changed")
+        if story_interleaved and "story_choice_interleaved" not in dirty_reasons:
+            dirty_reasons.append("story_choice_interleaved")
+        if lamp_interleaved and "lamp_event_interleaved" not in dirty_reasons:
+            dirty_reasons.append("lamp_event_interleaved")
+        if triggered_gift and "triggered_gift_item" not in dirty_reasons:
+            dirty_reasons.append("triggered_gift_item")
+        if lock_folded and "lock_folded_multi" not in dirty_reasons:
+            dirty_reasons.append("lock_folded_multi")
+
+        lineup = _crowd_lineup_ids(state)
+        states_before: set[int] = set(pend.get("states_before") or ())
+        states_after: set[int] = set(state.get("active_states") or ())
+        states_added = sorted(s for s in (states_after - states_before) if isinstance(s, int) and s > 0)
+
+        props_after = {int(k): int(v) for k, v in (state.get("props") or {}).items()}
+        prop_max_after = {int(k): int(v) for k, v in (state.get("prop_max") or {}).items()}
+        ps_after = int(state.get("ps", 0) or 0)
+        ps_cap_after = get_ps_max(state)
+        gold_after = int(state.get("gold", 0) or 0)
+        gold_delta = gold_after - int(pend["gold_before"])
+
+        shelf_price = pend.get("shelf_price")
+        if isinstance(shelf_price, int) and shelf_price >= 0:
+            price_paid = shelf_price
+        elif gold_delta < 0 and not (lineup & crowd_dict.STORE_CASHBACK_CHAR_IDS):
+            price_paid = -gold_delta
+        else:
+            price_paid = None
+
+        restock_pct = int(pend.get("restock_effect_pct", 0) or 0)
+        is_restock_slot = bool(pend.get("is_restock_slot", False))
+        # 若购买前尚无补货记录但本次货架未见异常，不因买后新补货误杀；若买前已在 restock_tbl 则保持 is_restock_slot=True
+        has_discount = bool(
+            (lineup & crowd_dict.STORE_DISCOUNT_CHAR_IDS)
+            or (states_before & _CROWD_STORE_DISCOUNT_STATE_IDS)
+            or is_restock_slot
+            or (restock_pct > 0)
+            or bool(pend.get("has_non_gold_curr"))
+            or bool(pend.get("ambiguous_slot"))
+            or (price_paid == 0)
+            or (
+                isinstance(pend.get("shelf_orig_price"), int)
+                and isinstance(price_paid, int)
+                and pend["shelf_orig_price"] > 0
+                and pend["shelf_orig_price"] != price_paid
+            )
+            or (iid in _CROWD_GIFT_BOX_ITEM_IDS)
+        )
+        has_cashback = bool(lineup & crowd_dict.STORE_CASHBACK_CHAR_IDS)
+        store_char_eff66 = max(
+            int(pend.get("store_char_eff66_before", 0) or 0),
+            int(state.get("_crowd_store_char_eff66_pct", 0) or 0),
+        )
+        has_store_talent_mod = bool(
+            (lineup & crowd_dict.STORE_EFFECT_MODIFIER_CHAR_IDS)
+            or (states_before & _CROWD_STORE_EFFECT_STATE_IDS)
+            or (store_char_eff66 > 0)
+            or (restock_pct > 0)
+            or is_restock_slot
+        )
+
+        atomic_clean = (
+            buy_n == 1
+            and not dirty_reasons
+            and not round_changed
+            and not stage_changed
+            and not story_interleaved
+            and not lamp_interleaved
+            and not triggered_gift
+            and not lock_folded
+        )
+
+        ev: dict[str, Any] = {
+            "type": "store_buy_diff",
+            "item_id": iid,
+            "buy_num": buy_n,
+            "chapter_cfg_id": int(pend["chapter_cfg_id"]),
+            "chapter_family": str(pend["chapter_family"]),
+            "round": int(pend["round_before"]),
+            "gold_delta": gold_delta,
+            "props_before": pend["props_before"],
+            "props_after": props_after,
+            "prop_max_before": pend["prop_max_before"],
+            "prop_max_after": prop_max_after,
+            "ps_before": int(pend["ps_before"]),
+            "ps_after": ps_after,
+            "ps_cap_before": int(pend["ps_cap_before"]),
+            "ps_cap_after": ps_cap_after,
+            "max_ps_delta": ps_cap_after - int(pend["ps_cap_before"]),
+            "states_added": states_added,
+            "store_ppa": pend["store_ppa_before"],
+            "eff66_s2": int(pend["eff66_s2_before"]),
+            "price_clean": not has_discount,
+            "has_discount": has_discount,
+            "is_restock_slot": is_restock_slot,
+            "restock_effect_pct": restock_pct,
+            "has_cashback": has_cashback,
+            "has_store_talent_modifier": has_store_talent_mod,
+            "atomic_clean": atomic_clean,
+            "triggered_gift_item": triggered_gift,
+            "lamp_event_interleaved": lamp_interleaved,
+            "round_changed": round_changed,
+            "stage_changed": stage_changed,
+            "story_choice_interleaved": story_interleaved,
+            "lock_folded_multi": lock_folded,
+            "dirty_reasons": dirty_reasons,
+        }
+        if price_paid is not None:
+            ev["price_paid"] = price_paid
+        crowd_dict.append_crowd_event(state, ev)
+    except Exception:
+        pass
+
+
+def _crowd_start_gasha_buy(state: dict, slot_idx: int) -> None:
+    try:
+        old_pend = state.get("_crowd_pending_gasha_buy")
+        overlap = False
+        if isinstance(old_pend, dict):
+            if old_pend.get("unlocked"):
+                _crowd_finalize_gasha_buy(state)
+            else:
+                old_pend["lock_folded_multi"] = True
+                old_pend.setdefault("dirty_reasons", []).append("overlapping_gasha_buy")
+                _crowd_finalize_gasha_buy(state)
+                overlap = True
+
+        dirty_reasons: list[str] = []
+        if overlap:
+            dirty_reasons.append("overlapping_gasha_buy")
+        pool_stale = bool(state.get("gasha_pool_stale", False)) or bool(state.get("gasha_is_continue", False)) or int(state.get("gasha_select_cnt", 0) or 0) > 0
+        if pool_stale:
+            dirty_reasons.append("gasha_pool_stale")
+
+        g_list = state.get("gashapon_list") or []
+        chosen: Optional[dict] = None
+        if isinstance(slot_idx, int) and 1 <= slot_idx <= len(g_list):
+            for pos, g in enumerate(g_list, 1):
+                if isinstance(g, dict) and int(g.get("idx", pos) or pos) == slot_idx:
+                    chosen = g
+                    break
+            if chosen is None and isinstance(g_list[slot_idx - 1], dict):
+                chosen = g_list[slot_idx - 1]
+
+        cid = int(chosen.get("cfg_id", 0) or 0) if isinstance(chosen, dict) else 0
+        price = int(chosen.get("price", 0) or 0) if isinstance(chosen, dict) else -1
+        mates = int(chosen.get("mates", 0) or 0) if isinstance(chosen, dict) else -1
+        trans_ids = [
+            int(t) for t in ((chosen or {}).get("trans_id_list") or ())
+            if isinstance(t, int) and t > 0
+        ]
+        if chosen is None:
+            dirty_reasons.append("missing_gasha_slot")
+
+        props_before = {int(k): int(v) for k, v in (state.get("props") or {}).items()}
+        if (
+            not state.get("_crowd_seen_props", False)
+            and int(state.get("exp_round", 1) or 1) > 2
+            and props_before
+            and all(v == 200 for v in props_before.values())
+        ):
+            dirty_reasons.append("incomplete_baseline")
+
+        state["_crowd_pending_gasha_buy"] = {
+            "cfg_id": cid,
+            "slot_idx": int(slot_idx or 0),
+            "trans_id_list": trans_ids,
+            "price": price,
+            "mates": mates,
+            "gasha_pool_stale": pool_stale,
+            "gasha_refreshed_in_session": bool(state.get("gasha_refreshed_in_session", False)),
+            "chapter_cfg_id": int(state.get("chapter_cfg_id", 5) or 5),
+            "chapter_family": _crowd_chapter_family(state),
+            "round_before": _crowd_round_num(state),
+            "exp_round_before": int(state.get("exp_round", 0) or 0),
+            "props_before": props_before,
+            "prop_max_before": {int(k): int(v) for k, v in (state.get("prop_max") or {}).items()},
+            "ps_before": int(state.get("ps", 0) or 0),
+            "ps_cap_before": get_ps_max(state),
+            "gold_before": int(state.get("gold", 0) or 0),
+            "states_before": set(state.get("active_states") or ()),
+            "gasha_ppa_before": dict(state.get("gasha_ppa") or {}),
+            "eff66_s2_before": int(state.get("store_extra_effect_pct", 0) or 0),
+            "act_disc_before": (
+                isinstance((state.get("weekend_selections") or {}).get(17), dict)
+                and (state.get("weekend_selections") or {})[17].get("status") == 2
+            ),
+            "story_choice_interleaved": bool(state.get("in_story_choice", False)),
+            "lock_folded_multi": overlap,
+            "dirty_reasons": dirty_reasons,
+            "unlocked": False,
+        }
+    except Exception:
+        pass
+
+
+def _crowd_finalize_gasha_buy(state: dict) -> None:
+    try:
+        pend = state.get("_crowd_pending_gasha_buy")
+        if not isinstance(pend, dict):
+            return
+        state["_crowd_pending_gasha_buy"] = None
+
+        cid = int(pend.get("cfg_id", 0) or 0)
+        if cid <= 0:
+            return
+        dirty_reasons = list(pend.get("dirty_reasons") or [])
+        pool_stale = bool(pend.get("gasha_pool_stale", False)) or bool(state.get("gasha_pool_stale", False))
+        if pool_stale and "gasha_pool_stale" not in dirty_reasons:
+            dirty_reasons.append("gasha_pool_stale")
+
+        exp_before = int(pend.get("exp_round_before", 0) or 0)
+        exp_after = int(state.get("exp_round", 0) or 0)
+        if exp_before > 0 and exp_after > 0 and (exp_after - exp_before) > 1:
+            if "multi_round_jump" not in dirty_reasons:
+                dirty_reasons.append("multi_round_jump")
+
+        if bool(pend.get("story_choice_interleaved")) or bool(state.get("in_story_choice", False)):
+            if "story_choice_interleaved" not in dirty_reasons:
+                dirty_reasons.append("story_choice_interleaved")
+        if bool(pend.get("lock_folded_multi")) and "lock_folded_multi" not in dirty_reasons:
+            dirty_reasons.append("lock_folded_multi")
+
+        lineup = _crowd_lineup_ids(state)
+        states_before: set[int] = set(pend.get("states_before") or ())
+        states_after: set[int] = set(state.get("active_states") or ())
+        states_added = sorted(s for s in (states_after - states_before) if isinstance(s, int) and s > 0)
+
+        props_after = {int(k): int(v) for k, v in (state.get("props") or {}).items()}
+        prop_max_after = {int(k): int(v) for k, v in (state.get("prop_max") or {}).items()}
+        ps_after = int(state.get("ps", 0) or 0)
+        ps_cap_after = get_ps_max(state)
+        gold_after = int(state.get("gold", 0) or 0)
+        gold_delta = gold_after - int(pend["gold_before"])
+
+        raw_price = int(pend.get("price", -1))
+        if raw_price >= 0:
+            price_paid = raw_price
+        elif gold_delta < 0:
+            price_paid = -gold_delta
+        else:
+            price_paid = None
+
+        has_ponto = crowd_dict.GASHA_PONTO_CHAR_ID in lineup
+        has_gacha_talent_mod = bool(
+            has_ponto
+            or (lineup & crowd_dict.GACHA_TALENT_MODIFIER_CHAR_IDS)
+            or (states_before & _CROWD_GASHA_EFFECT_STATE_IDS)
+            or bool(pend.get("gasha_refreshed_in_session", False))
+        )
+        has_discount = bool(
+            pend.get("act_disc_before", False)
+            or (lineup & crowd_dict.GASHA_DISCOUNT_CHAR_IDS)
+            or (states_before & _CROWD_GASHA_DISCOUNT_STATE_IDS)
+            or (price_paid == 0)
+        )
+        mates_v = int(pend.get("mates", -1))
+        if mates_v < 0:
+            mates_v = 1
+            if "unknown_mates" not in dirty_reasons:
+                dirty_reasons.append("unknown_mates")
+
+        atomic_clean = (not dirty_reasons) and (not pool_stale)
+        ev: dict[str, Any] = {
+            "type": "gasha_buy_diff",
+            "cfg_id": cid,
+            "trans_id_list": list(pend.get("trans_id_list") or []),
+            "chapter_cfg_id": int(pend["chapter_cfg_id"]),
+            "chapter_family": str(pend["chapter_family"]),
+            "round": int(pend["round_before"]),
+            "gold_delta": gold_delta,
+            "mates": mates_v,
+            "has_ponto": has_ponto,
+            "gasha_pool_stale": pool_stale,
+            "props_before": pend["props_before"],
+            "props_after": props_after,
+            "prop_max_before": pend["prop_max_before"],
+            "prop_max_after": prop_max_after,
+            "ps_before": int(pend["ps_before"]),
+            "ps_after": ps_after,
+            "ps_cap_before": int(pend["ps_cap_before"]),
+            "ps_cap_after": ps_cap_after,
+            "states_added": states_added,
+            "gasha_ppa": pend["gasha_ppa_before"],
+            "eff66_s2": int(pend["eff66_s2_before"]),
+            "talent_mult_pct": 0,
+            "has_gacha_talent_modifier": has_gacha_talent_mod,
+            "price_clean": not has_discount,
+            "has_discount": has_discount,
+            "atomic_clean": atomic_clean,
+            "dirty_reasons": dirty_reasons,
+        }
+        if price_paid is not None:
+            ev["price_paid"] = price_paid
+        crowd_dict.append_crowd_event(state, ev)
+    except Exception:
+        pass
 
 
 def apply_load_story_event(state: dict, ev_id: str, ev_name: str = "") -> None:
@@ -456,6 +1212,11 @@ def apply_load_story_event(state: dict, ev_id: str, ev_name: str = "") -> None:
     state["cur_story"] = (eid, str(ev_name or ""))
     state["story_choice_seq"] = int(state.get("story_choice_seq", 0) or 0) + 1
     state["story_visual_ocr"] = None
+    _crowd_mark_pending_dirty(
+        state,
+        "lamp_story_interleaved" if eid in BLIZZARD_LAMP_STORY_EVENT_IDS else "story_interleaved",
+        flag="lamp_event_interleaved" if eid in BLIZZARD_LAMP_STORY_EVENT_IDS else "story_choice_interleaved",
+    )
     if eid == "70":
         state["fired_70"] = True
     elif eid == "71":
@@ -509,11 +1270,50 @@ def parse_common_effects_store_extra_pct(block_text: str) -> int:
     return max(0, total_pct)
 
 
+def parse_common_effects_store_char_pct(block_text: str) -> int:
+    """解析 `[EDU_MODEL] 更新后的通用效果数据` 中角色天赋/心结类 `source_type = 3` 的商店 `effect_type = 66` 百分比之和（如 2★ 日向 1047002 +3%、2★ 羽田 1011002 +5%）。"""
+    if not block_text or "effect_type" not in block_text:
+        return 0
+    start = block_text.find("{")
+    if start < 0:
+        return 0
+    total_pct = 0
+    depth = 0
+    entry_start = -1
+    for i in range(start, len(block_text)):
+        ch = block_text[i]
+        if ch == "{":
+            depth += 1
+            if depth == 2:
+                entry_start = i + 1
+        elif ch == "}":
+            if depth == 2 and entry_start >= 0:
+                entry_body = block_text[entry_start:i]
+                et_m = _RE_EFFECT_TYPE.search(entry_body)
+                if et_m and int(et_m.group(1)) == 66:
+                    st_m = _RE_EFFECT_SOURCE_TYPE.search(entry_body)
+                    sn_m = _RE_EFFECT_SHOW_NAME.search(entry_body)
+                    is_char_talent = bool(st_m and int(st_m.group(1)) == 3)
+                    is_non_store_name = bool(
+                        sn_m and ("扭蛋" in sn_m.group(1) or "小游戏" in sn_m.group(1))
+                    )
+                    if is_char_talent and not is_non_store_name:
+                        pm_m = _RE_EFFECT_PARAMS_INT.search(entry_body)
+                        if pm_m:
+                            total_pct += int(pm_m.group(1))
+                entry_start = -1
+            depth -= 1
+            if depth <= 0:
+                break
+    return max(0, total_pct)
+
+
 def update_common_effects_from_block(state: dict, block_text: str) -> int:
     """用完整的 `[EDU_MODEL] 更新后的通用效果数据` 块刷新 state['store_extra_effect_pct'] 并返回最新值。"""
     pct = parse_common_effects_store_extra_pct(block_text)
     if isinstance(state, dict):
         state["store_extra_effect_pct"] = pct
+        state["_crowd_store_char_eff66_pct"] = parse_common_effects_store_char_pct(block_text)
     return pct
 
 
@@ -899,6 +1699,24 @@ def make_initial_state():
         "travel_sub_scene": "",
         "_blz_wk_map_bgm_pending": False,
         "pre_edu_char_id": None,
+        # 玩家共享匿名词典只读旁路缓冲（环形上限 16，零 I/O）
+        "_crowd_events": [],
+        "_crowd_pending_store_buy": None,
+        "_crowd_pending_gasha_buy": None,
+        "_crowd_seen_unknown_entities": set(),
+        "_crowd_last_store_shelf_sig": None,
+        "_crowd_seen_props": False,
+        "_crowd_seen_ps": False,
+        "_crowd_store_buy_req_buf_active": False,
+        "_crowd_store_buy_req_id": 0,
+        "_crowd_store_buy_req_num": 0,
+        "_crowd_store_buy_disp_buf_active": False,
+        "_crowd_store_char_eff66_pct": 0,
+        "_crowd_chapter_confirmed": True,
+        "_crowd_saw_top_chapter": False,
+        "_ce_sum_char_66": 0,
+        "_ce_entry_is_char": False,
+        "_ce_entry_non_store": False,
     }
 
 
@@ -1015,7 +1833,10 @@ def clone_state_snapshot(state: dict) -> dict:
         "building_levels_by_mat": dict(state.get("building_levels_by_mat", {21: 0, 22: 0, 23: 0})),
         "building_total_level": int(state.get("building_total_level", 0) or 0),
         "building_materials": dict(state.get("building_materials", {21: 0, 22: 0, 23: 0})),
-        "building_consume_tbl": dict(state.get("building_consume_tbl", {})),
+        "building_consume_tbl": {
+            k: (dict(v) if isinstance(v, dict) else v)
+            for k, v in (state.get("building_consume_tbl") or {}).items()
+        },
         "weekdays_activity_material_list": list(state.get("weekdays_activity_material_list", [])),
         "witch_burst": bool(state.get("witch_burst", False)),
         "witch_burst_rounds": list(state.get("witch_burst_rounds", [])),
@@ -1071,6 +1892,7 @@ def clone_state_snapshot(state: dict) -> dict:
         "weekend_map_open": bool(state.get("weekend_map_open", False)),
         "travel_sub_scene": state.get("travel_sub_scene", ""),
         "pre_edu_char_id": state.get("pre_edu_char_id"),
+        "_crowd_events": list(state.get("_crowd_events") or ()),
     }
 
 
@@ -1100,6 +1922,8 @@ def update_state_from_token(state: dict, tok: str):
                     state["active_states"] = set()
                     state["state_rounds"] = {}
             state["chapter_cfg_id"] = top_ch_val
+            state["_crowd_chapter_confirmed"] = True
+            state["_crowd_saw_top_chapter"] = True
             if top_ch_val in BLIZZARD_CHAPTER_IDS and 11004 not in (state.get("supactor_card_to_cfg") or {}).values() and not state.get("whistle_effects"):
                 if "11004" not in tok:
                     state["whistle_awake_level"] = 0
@@ -1129,6 +1953,7 @@ def update_state_from_token(state: dict, tok: str):
             if r_num != 0 and op_st in (1, 3):
                 active_states.add(sid)
                 state_rounds[sid] = r_num
+                _crowd_emit_unknown_entity(state, "state", sid)
             else:
                 active_states.discard(sid)
                 state_rounds.pop(sid, None)
@@ -1151,6 +1976,7 @@ def update_state_from_token(state: dict, tok: str):
                     if r_num != 0:
                         active_states.add(sid)
                         state_rounds[sid] = r_num
+                        _crowd_emit_unknown_entity(state, "state", sid)
                     else:
                         active_states.discard(sid)
                         state_rounds.pop(sid, None)
@@ -1203,9 +2029,28 @@ def update_state_from_token(state: dict, tok: str):
                     mbl[int(kv.group(1))] = int(kv.group(2))
             bc_body = _extract_lua_table_body(bd_body, "building_consume_tbl")
             if bc_body is not None:
-                bc_map: dict[int, int] = {}
-                for kv in _RE_KV_UINT.finditer(bc_body):
-                    bc_map[int(kv.group(1))] = int(kv.group(2))
+                bc_map: dict = {}
+                if "build_id" in bc_body and "level_consume_tbl" in bc_body:
+                    bid_matches = list(_RE_BUILD_ID.finditer(bc_body))
+                    for idx_m, m_bid in enumerate(bid_matches):
+                        bid = int(m_bid.group(1))
+                        seg_start = m_bid.end()
+                        seg_end = bid_matches[idx_m + 1].start() if (idx_m + 1) < len(bid_matches) else len(bc_body)
+                        lct_body = _extract_lua_table_body(bc_body[seg_start:seg_end], "level_consume_tbl")
+                        if not lct_body:
+                            continue
+                        lv_map: dict[int, int] = {}
+                        for kv in _RE_KV_UINT.finditer(lct_body):
+                            k_lv, v_cost = int(kv.group(1)), int(kv.group(2))
+                            if k_lv > 0 and v_cost > 0:
+                                lv_map[k_lv] = v_cost
+                        if lv_map:
+                            bc_map[bid] = lv_map
+                if not bc_map:
+                    for kv in _RE_KV_UINT.finditer(bc_body):
+                        k_lv, v_cost = int(kv.group(1)), int(kv.group(2))
+                        if k_lv > 0 and v_cost > 0:
+                            bc_map[k_lv] = v_cost
                 state["building_consume_tbl"] = bc_map
             wml_body = _extract_lua_table_body(bd_body, "weekdays_activity_material_list")
             if wml_body is not None:
@@ -1264,6 +2109,13 @@ def update_state_from_token(state: dict, tok: str):
             added_items = _parse_store_items_data(asi_body)
             state["store_added_items"] = added_items
             if added_items:
+                _pend_sb_add = state.get("_crowd_pending_store_buy")
+                if isinstance(_pend_sb_add, dict):
+                    _pend_sb_add["triggered_gift_item"] = True
+                    _dr_add = _pend_sb_add.setdefault("dirty_reasons", [])
+                    if "add_store_item_list" not in _dr_add:
+                        _dr_add.append("add_store_item_list")
+                _crowd_emit_store_shelf(state, added_items, is_add_list=True)
                 cur_items = state.setdefault("store_items", [])
                 existing_keys = {(int(x.get("id", 0) or 0), int(x.get("price", 0) or 0)) for x in cur_items}
                 for ai in added_items:
@@ -1357,6 +2209,7 @@ def update_state_from_token(state: dict, tok: str):
                 int(awk_m.group(4)),
             )
             c2c[cid] = cfg_id
+            _crowd_emit_unknown_entity(state, "equip", cfg_id)
             if cfg_id == 11004:
                 found_11004 = True
                 state["whistle_awake_level"] = awk_lv
@@ -1372,6 +2225,7 @@ def update_state_from_token(state: dict, tok: str):
             for cm_cfg in _RE_SUP_CARD_CFG.finditer(tok):
                 cid, cfg_id = int(cm_cfg.group(1)), int(cm_cfg.group(2))
                 c2c[cid] = cfg_id
+                _crowd_emit_unknown_entity(state, "equip", cfg_id)
                 if cfg_id == 11004:
                     found_11004 = True
                     s_tram.setdefault(11004, 0)
@@ -1402,6 +2256,8 @@ def update_state_from_token(state: dict, tok: str):
 
     # 从 edu_common_effect_info 中反推哨子(11004)与薪火之灯(11010)的 card_id 与词条
     if "edu_common_effect_info" in tok:
+        if "1047002" in tok:
+            state["_crowd_store_char_eff66_pct"] = max(int(state.get("_crowd_store_char_eff66_pct", 0) or 0), 3)
         if "11004" in tok or "10109" in tok or "10110" in tok or "10111" in tok:
             for ef_m in _RE_WHISTLE_EFFECT.finditer(tok):
                 ef_id, src_cid = int(ef_m.group(1)), int(ef_m.group(2))
@@ -1637,6 +2493,7 @@ def update_state_from_token(state: dict, tok: str):
                     k, v = int(kv.group(1)), int(kv.group(2))
                     if 101 <= k <= 106:
                         props[k] = v
+                        state["_crowd_seen_props"] = True
 
         if "property_growth_rate_tbl" in sub:
             grm = _RE_GROWTH_TBL.search(sub)
@@ -1667,11 +2524,13 @@ def update_state_from_token(state: dict, tok: str):
         if psm:
             val_str = psm.group(1) or psm.group(2)
             state["ps"] = int(val_str)
+            state["_crowd_seen_ps"] = True
     elif "ps" in tok and "{" in tok:
         psm = _RE_PS.search(tok)
         if psm:
             val_str = psm.group(1) or psm.group(2)
             state["ps"] = int(val_str)
+            state["_crowd_seen_ps"] = True
 
     if "ps_max" in tok:
         psmax_m = _RE_PS_MAX.search(tok)
@@ -1791,6 +2650,22 @@ def update_state_from_token(state: dict, tok: str):
             p_ids = [int(x) for x in _RE_CFG_ID.findall(ptb_body)]
             prev_pcnt = int(state.get("gasha_pending_cnt", 0) or 0)
             state["gasha_pending_cnt"] = len(p_ids)
+            _pend_gb_ptb = state.get("_crowd_pending_gasha_buy")
+            if isinstance(_pend_gb_ptb, dict) and p_ids:
+                if len(p_ids) > 1:
+                    _pend_gb_ptb["lock_folded_multi"] = True
+                    _dr_gb = _pend_gb_ptb.setdefault("dirty_reasons", [])
+                    if "multi_pending_gasha" not in _dr_gb:
+                        _dr_gb.append("multi_pending_gasha")
+                else:
+                    auth_cid = int(p_ids[0])
+                    if int(_pend_gb_ptb.get("cfg_id", 0) or 0) <= 0:
+                        _pend_gb_ptb["cfg_id"] = auth_cid
+                    elif int(_pend_gb_ptb["cfg_id"]) != auth_cid:
+                        _pend_gb_ptb["cfg_id"] = auth_cid
+                        _dr_gb = _pend_gb_ptb.setdefault("dirty_reasons", [])
+                        if "cfg_id_pool_mismatch" not in _dr_gb:
+                            _dr_gb.append("cfg_id_pool_mismatch")
             if any(
                 pid in (82, 1082, 11082) or (is_blizzard_chapter(state) and pid in BLIZZARD_NOTE_EGG_CFG_IDS)
                 for pid in p_ids
@@ -2017,6 +2892,12 @@ def update_state_from_token(state: dict, tok: str):
                                 state["store_cur_buy_cnt"] = 0
                 state["store_items"] = store_items
                 state["store_added_items"] = []
+                if store_items:
+                    _is_blz_sh = is_blizzard_chapter(state)
+                    _static_sh = BLIZZARD_STORE_ITEM_CATALOG if _is_blz_sh else STORE_ITEM_CATALOG
+                    _has_unk_sh = any(int(x.get("id", 0) or 0) not in _static_sh for x in store_items)
+                    if (not prev_items) or (not is_same_store_buy) or _has_unk_sh:
+                        _crowd_emit_store_shelf(state, store_items)
 
     # 老剧本等未下发 normal_store_buy_cnt 时，在客户端发起 cs_buy_edu_item 请求时兜底累加购买件数（供日向巡 1047 返现追踪；一旦见过服务端 normal_store_buy_cnt 则完全以服务端权威值为准防双计）
     if "request_call:" in tok and "cs_buy_edu_item" in tok and not state.get("_saw_normal_store_buy_cnt", False):
@@ -2246,6 +3127,8 @@ def update_state_from_token(state: dict, tok: str):
                         state["gasha_last_bought_idx"] = 0
                         state["gasha_dirty_slots"] = set()
                         state["_blizzard_gasha_ocr_pending"] = False
+                        if g_list != prev_g_list:
+                            _crowd_emit_gasha_pool(state, g_list)
                         _blz_learned = state.get("blizzard_gasha_learned_map") if isinstance(state.get("blizzard_gasha_learned_map"), dict) else {}
                         if any(
                             int(item.get("cfg_id", 0) or 0) in (82, 1082, 11082)
@@ -2373,6 +3256,14 @@ def update_state_from_token(state: dict, tok: str):
                         m_list.append({"idx": idx_i, "game_id": gid, "price": price, "mates": mates})
             if m_list:
                 state["minigame_list"] = m_list
+
+    # 解锁完成后的紧邻更新育成数据块：结算单步商店/扭蛋购买只读差分事件
+    _pend_sb_end = state.get("_crowd_pending_store_buy")
+    if isinstance(_pend_sb_end, dict) and _pend_sb_end.get("unlocked"):
+        _crowd_finalize_store_buy(state)
+    _pend_gb_end = state.get("_crowd_pending_gasha_buy")
+    if isinstance(_pend_gb_end, dict) and _pend_gb_end.get("unlocked"):
+        _crowd_finalize_gasha_buy(state)
 
 
 _OCCLUDING_UI_VIEW_SUFFIXES = (
@@ -2609,6 +3500,8 @@ def update_ui_state_from_line(
     has_witch_buf = bool(state.get("_witch_burst_buf_active"))
     has_enhance_buf = bool(state.get("_enhance_lv_buf_active"))
     has_ce_buf = bool(state.get("_ce_buf_active"))
+    has_crowd_sb_req_buf = bool(state.get("_crowd_store_buy_req_buf_active"))
+    has_crowd_sb_disp_buf = bool(state.get("_crowd_store_buy_disp_buf_active"))
     # 极速快路径：98.8%+ 日志行不含任何 UI/状态机触发关键词，零状态变更、仅算一次 mode
     if (
         not has_skill_buf
@@ -2621,6 +3514,8 @@ def update_ui_state_from_line(
         and not has_witch_buf
         and not has_enhance_buf
         and not has_ce_buf
+        and not has_crowd_sb_req_buf
+        and not has_crowd_sb_disp_buf
         and _UI_LINE_TRIGGER_SEARCH(line) is None
     ):
         if "active_ui_views" not in state:
@@ -2728,6 +3623,12 @@ def update_ui_state_from_line(
         state["gasha_chain_event_seq"] = int(state.get("gasha_chain_event_seq", 0) or 0) + 1
         state["gasha_refreshed_in_session"] = False
         state["_gasha_pending_grew"] = False
+        _pend_gb_ch = state.get("_crowd_pending_gasha_buy")
+        if isinstance(_pend_gb_ch, dict):
+            _pend_gb_ch["gasha_pool_stale"] = True
+            _dr_ch = _pend_gb_ch.setdefault("dirty_reasons", [])
+            if "gasha_chain_continue" not in _dr_ch:
+                _dr_ch.append("gasha_chain_continue")
 
     def _finalize_tb_select_req() -> None:
         idx_v = int(state.get("_tb_select_req_idx", 0) or 0)
@@ -2736,6 +3637,7 @@ def update_ui_state_from_line(
             state["gasha_last_bought_idx"] = 0
         elif 1 <= idx_v <= 3:
             state["gasha_last_bought_idx"] = idx_v
+            _crowd_start_gasha_buy(state, idx_v)
         state["_tb_select_req_buf_active"] = False
         state["_tb_select_req_idx"] = 0
         state["_tb_select_req_choose"] = None
@@ -2769,9 +3671,12 @@ def update_ui_state_from_line(
             state["_ce_buf_active"] = False
             state["_ce_brace_depth"] = 0
             state["_ce_sum_66"] = 0
+            state["_ce_sum_char_66"] = 0
             state["_ce_entry_type"] = None
             state["_ce_entry_param"] = None
             state["_ce_entry_skip"] = False
+            state["_ce_entry_is_char"] = False
+            state["_ce_entry_non_store"] = False
         else:
             cur_d = int(state.get("_ce_brace_depth", 0) or 0)
             opens = line.count("{")
@@ -2783,12 +3688,13 @@ def update_ui_state_from_line(
                 if et_s and int(et_s.group(1)) == 66:
                     st_s = _RE_EFFECT_SOURCE_TYPE.search(line)
                     sn_s = _RE_EFFECT_SHOW_NAME.search(line)
-                    skip_s = bool(st_s and int(st_s.group(1)) == 3) or bool(
-                        sn_s and ("扭蛋" in sn_s.group(1) or "小游戏" in sn_s.group(1))
-                    )
-                    if not skip_s:
-                        pm_s = _RE_EFFECT_PARAMS_INT.search(line)
-                        if pm_s:
+                    is_char_s = bool(st_s and int(st_s.group(1)) == 3)
+                    non_store_s = bool(sn_s and ("扭蛋" in sn_s.group(1) or "小游戏" in sn_s.group(1)))
+                    pm_s = _RE_EFFECT_PARAMS_INT.search(line)
+                    if pm_s and not non_store_s:
+                        if is_char_s:
+                            state["_ce_sum_char_66"] = int(state.get("_ce_sum_char_66", 0) or 0) + int(pm_s.group(1))
+                        else:
                             state["_ce_sum_66"] = int(state.get("_ce_sum_66", 0) or 0) + int(pm_s.group(1))
             elif cur_d == 2 or (cur_d == 1 and next_d == 2):
                 et_m = _RE_EFFECT_TYPE.search(line)
@@ -2801,30 +3707,37 @@ def update_ui_state_from_line(
                 st_m = _RE_EFFECT_SOURCE_TYPE.search(line)
                 if st_m and int(st_m.group(1)) == 3:
                     state["_ce_entry_skip"] = True
+                    state["_ce_entry_is_char"] = True
                 sn_m = _RE_EFFECT_SHOW_NAME.search(line)
                 if sn_m and ("扭蛋" in sn_m.group(1) or "小游戏" in sn_m.group(1)):
                     state["_ce_entry_skip"] = True
+                    state["_ce_entry_non_store"] = True
             if cur_d >= 2 and next_d <= 1:
-                if (
-                    not state.get("_ce_entry_skip")
-                    and state.get("_ce_entry_type") == 66
-                    and state.get("_ce_entry_param") is not None
-                ):
-                    state["_ce_sum_66"] = int(state.get("_ce_sum_66", 0) or 0) + int(state["_ce_entry_param"])
+                if state.get("_ce_entry_type") == 66 and state.get("_ce_entry_param") is not None:
+                    if not state.get("_ce_entry_skip"):
+                        state["_ce_sum_66"] = int(state.get("_ce_sum_66", 0) or 0) + int(state["_ce_entry_param"])
+                    elif state.get("_ce_entry_is_char") and not state.get("_ce_entry_non_store"):
+                        state["_ce_sum_char_66"] = int(state.get("_ce_sum_char_66", 0) or 0) + int(state["_ce_entry_param"])
                 state["_ce_entry_type"] = None
                 state["_ce_entry_param"] = None
                 state["_ce_entry_skip"] = False
+                state["_ce_entry_is_char"] = False
+                state["_ce_entry_non_store"] = False
             state["_ce_brace_depth"] = next_d
             if next_d <= 0:
                 prev_extra = int(state.get("store_extra_effect_pct", 0) or 0)
                 new_extra = max(0, int(state.get("_ce_sum_66", 0) or 0))
                 state["store_extra_effect_pct"] = new_extra
+                state["_crowd_store_char_eff66_pct"] = max(0, int(state.get("_ce_sum_char_66", 0) or 0))
                 state["_ce_buf_active"] = False
                 state["_ce_brace_depth"] = 0
                 state["_ce_sum_66"] = 0
+                state["_ce_sum_char_66"] = 0
                 state["_ce_entry_type"] = None
                 state["_ce_entry_param"] = None
                 state["_ce_entry_skip"] = False
+                state["_ce_entry_is_char"] = False
+                state["_ce_entry_non_store"] = False
                 return {
                     "changed": new_extra != prev_extra,
                     "skill_popup_ready": False,
@@ -2851,9 +3764,12 @@ def update_ui_state_from_line(
             state["_ce_buf_active"] = True
             state["_ce_brace_depth"] = opens_ce - closes_ce
             state["_ce_sum_66"] = 0
+            state["_ce_sum_char_66"] = 0
             state["_ce_entry_type"] = None
             state["_ce_entry_param"] = None
             state["_ce_entry_skip"] = False
+            state["_ce_entry_is_char"] = False
+            state["_ce_entry_non_store"] = False
             return {
                 "changed": False,
                 "skill_popup_ready": False,
@@ -2933,7 +3849,33 @@ def update_ui_state_from_line(
         elif line.strip() == "}" or line.startswith("["):
             state["_preview_auto_req_buf_active"] = False
 
-    # 0b. 处理跨行 request_call: education.cs_select_team_building 内的 index / is_choose 字段
+    # 0b. 处理跨行 request_call: education.cs_buy_edu_item / cs_select_team_building 字段
+    if has_crowd_sb_req_buf:
+        if not line.startswith("["):
+            im_sb = _RE_STORE_BUY_ITEM_ID.search(line)
+            if im_sb:
+                state["_crowd_store_buy_req_id"] = int(im_sb.group(1))
+            nm_sb = _RE_STORE_BUY_NUM.search(line)
+            if nm_sb:
+                state["_crowd_store_buy_req_num"] = int(nm_sb.group(1))
+        if "}" in line or line.startswith("["):
+            sb_iid = int(state.get("_crowd_store_buy_req_id", 0) or 0)
+            sb_num = int(state.get("_crowd_store_buy_req_num", 1) or 1)
+            state["_crowd_store_buy_req_buf_active"] = False
+            state["_crowd_store_buy_req_id"] = 0
+            state["_crowd_store_buy_req_num"] = 0
+            if sb_iid > 0:
+                _crowd_start_store_buy(state, sb_iid, sb_num)
+
+    if has_crowd_sb_disp_buf:
+        rm_sd = _RE_RPC_RESULT.search(line)
+        cm_sd = _RE_RPC_CODE.search(line)
+        if (rm_sd and rm_sd.group(1) == "false") or (cm_sd and int(cm_sd.group(1)) != 0):
+            state["_crowd_pending_store_buy"] = None
+            state["_crowd_store_buy_disp_buf_active"] = False
+        elif line.strip() == "}" or line.startswith("["):
+            state["_crowd_store_buy_disp_buf_active"] = False
+
     if has_tb_sel_buf:
         im_tb = _RE_TB_SELECT_IDX.search(line)
         if im_tb:
@@ -3121,6 +4063,9 @@ def update_ui_state_from_line(
                 elif short_v in _STORE_VIEW_SET:
                     state["store_open"] = False
                     state["_store_gold_credit"] = 0
+                    _pend_sb_cl = state.get("_crowd_pending_store_buy")
+                    if isinstance(_pend_sb_cl, dict) and _pend_sb_cl.get("unlocked"):
+                        _crowd_finalize_store_buy(state)
                     if state.get("is_beach_scene"):
                         state["ycjm_scene"] = "ycjm01"
                 elif short_v in ("edu_item_select_view", "edu_chapter_blizzard_item_select_view"):
@@ -3246,6 +4191,8 @@ def update_ui_state_from_line(
                 state["travel_sub_scene"] = ""
 
     # 4. 剧情分支节点进出与事件来源类型捕捉
+    if "[EDU_MODEL]_LoadStory:" in line:
+        _crowd_mark_pending_dirty(state, "story_load_interleaved", flag="story_choice_interleaved")
     if "event_source_data" in line and "source_type" in line:
         st_src_m = re.search(r"\bsource_type\s*=\s*(\d+)", line)
         if st_src_m:
@@ -3254,6 +4201,15 @@ def update_ui_state_from_line(
         state["in_story_choice"] = True
         state["story_choice_seq"] = int(state.get("story_choice_seq", 0) or 0) + 1
         state["story_visual_ocr"] = None
+        _crowd_mark_pending_dirty(state, "story_choice_interleaved", flag="story_choice_interleaved")
+        _cs_tup = state.get("cur_story")
+        if isinstance(_cs_tup, (tuple, list)) and _cs_tup and str(_cs_tup[0]).isdigit():
+            _crowd_emit_unknown_entity(
+                state,
+                "event",
+                int(str(_cs_tup[0])),
+                source_type=int(state.get("cur_story_source_type", 0) or 0) or None,
+            )
     if "request_call:" in line and ("education.cs_event_branch" in line or "education.cs_event_finish" in line):
         state["in_story_choice"] = False
         if "education.cs_event_finish" in line:
@@ -3294,6 +4250,8 @@ def update_ui_state_from_line(
             elif st_id == 15:
                 _ui_views_discard_suffix(views, *_LOADING_VIEW_SUFFIXES)
             elif st_id in (2, 16, 101, 110):
+                if st_id == 2:
+                    _crowd_mark_pending_dirty(state, "story_state_interleaved", flag="story_choice_interleaved")
                 state["store_open"] = False
                 _ui_views_discard_suffix(views, *STORE_VIEW_SUFFIXES, "puzzle_qmodel_view", "shoot_ball_qmodel_view")
                 if st_id == 16:
@@ -3384,10 +4342,18 @@ def update_ui_state_from_line(
     # 6. 网络请求与数据锁（训练点击锁、选技能提交、选人配装、开局/结束重置）
     if "[EDU_MODEL]UnlockData" in line:
         state["train_anim_lock"] = False
-    elif "[EDU_MODEL]UnlockState" in line and (
-        state.get("gasha_is_continue") or int(state.get("gasha_select_cnt", 0) or 0) > 0
-    ):
-        state["train_anim_lock"] = False
+        _pend_sb_ul = state.get("_crowd_pending_store_buy")
+        if isinstance(_pend_sb_ul, dict):
+            _pend_sb_ul["unlocked"] = True
+        _pend_gb_ul = state.get("_crowd_pending_gasha_buy")
+        if isinstance(_pend_gb_ul, dict):
+            _pend_gb_ul["unlocked"] = True
+    elif "[EDU_MODEL]UnlockState" in line:
+        if state.get("gasha_is_continue") or int(state.get("gasha_select_cnt", 0) or 0) > 0:
+            state["train_anim_lock"] = False
+        _pend_gb_us = state.get("_crowd_pending_gasha_buy")
+        if isinstance(_pend_gb_us, dict) and re.search(r"\b11\b", line):
+            _pend_gb_us["unlocked"] = True
 
     if "request_call:" in line:
         if "education.cs_edu_initactor_record" in line:
@@ -3415,7 +4381,42 @@ def update_ui_state_from_line(
         elif "education.cs_match" in line:
             state["store_open"] = False
             _ui_views_discard_suffix(views, *STORE_VIEW_SUFFIXES)
+            for _pk_m, _fin_m in (
+                ("_crowd_pending_store_buy", _crowd_finalize_store_buy),
+                ("_crowd_pending_gasha_buy", _crowd_finalize_gasha_buy),
+            ):
+                _pm_obj = state.get(_pk_m)
+                if isinstance(_pm_obj, dict):
+                    if not _pm_obj.get("unlocked"):
+                        _pm_obj["lock_folded_multi"] = True
+                        _pm_obj.setdefault("dirty_reasons", []).append("match_interleaved")
+                    _fin_m(state)
+        elif "education.cs_buy_edu_item" in line:
+            im_sb_s = _RE_STORE_BUY_ITEM_ID.search(line)
+            nm_sb_s = _RE_STORE_BUY_NUM.search(line)
+            state["_crowd_store_buy_req_id"] = int(im_sb_s.group(1)) if im_sb_s else 0
+            state["_crowd_store_buy_req_num"] = int(nm_sb_s.group(1)) if nm_sb_s else 1
+            if "}" in line or ("{" not in line and im_sb_s is not None):
+                sb_iid_s = int(state.get("_crowd_store_buy_req_id", 0) or 0)
+                sb_num_s = int(state.get("_crowd_store_buy_req_num", 1) or 1)
+                state["_crowd_store_buy_req_buf_active"] = False
+                state["_crowd_store_buy_req_id"] = 0
+                state["_crowd_store_buy_req_num"] = 0
+                if sb_iid_s > 0:
+                    _crowd_start_store_buy(state, sb_iid_s, sb_num_s)
+            else:
+                state["_crowd_store_buy_req_buf_active"] = True
         elif "education.cs_start_education" in line or "education.cs_restore_education" in line:
+            state["_crowd_pending_store_buy"] = None
+            state["_crowd_pending_gasha_buy"] = None
+            state["_crowd_chapter_confirmed"] = False
+            state["_crowd_saw_top_chapter"] = False
+            if "education.cs_start_education" in line:
+                state["_crowd_seen_unknown_entities"] = set()
+                state["_crowd_last_store_shelf_sig"] = None
+                state["_crowd_seen_props"] = False
+                state["_crowd_seen_ps"] = False
+                state["_crowd_store_char_eff66_pct"] = 0
             state["pre_edu_char_id"] = None
             state["train_anim_lock"] = False
             state["in_story_choice"] = False
@@ -3452,6 +4453,8 @@ def update_ui_state_from_line(
                 _reset_blizzard_run_fields(state, reset_chapter=True)
             _ui_views_discard_suffix(views, *_OCCLUDING_UI_VIEW_SUFFIXES)
         elif "education.cs_end_education" in line:
+            state["_crowd_pending_store_buy"] = None
+            state["_crowd_pending_gasha_buy"] = None
             state["pre_edu_char_id"] = None
             state["ycjm_scene"] = ""
             state["is_beach_scene"] = False
@@ -3465,6 +4468,16 @@ def update_ui_state_from_line(
             state["_blz_wk_map_bgm_pending"] = False
             views.clear()
         elif "education.cs_train" in line or "education.cs_decide" in line:
+            for _pk_t, _fin_t in (
+                ("_crowd_pending_store_buy", _crowd_finalize_store_buy),
+                ("_crowd_pending_gasha_buy", _crowd_finalize_gasha_buy),
+            ):
+                _pt_obj = state.get(_pk_t)
+                if isinstance(_pt_obj, dict):
+                    if not _pt_obj.get("unlocked"):
+                        _pt_obj["lock_folded_multi"] = True
+                        _pt_obj.setdefault("dirty_reasons", []).append("train_interleaved")
+                    _fin_t(state)
             state["train_anim_lock"] = True
             if "education.cs_train" in line and state.get("ycjm_scene") == "ycjm02":
                 # 提交训练后过场动画结束必然回到一级主界面（平日 ycjm01 / 周末主界面），提前复位避免下回合解锁先闪左面再跳上面
@@ -3532,7 +4545,15 @@ def update_ui_state_from_line(
                 _ui_views_discard_suffix(views, *TRAVEL_INFO_VIEW_SUFFIXES)
 
     if "dispatch:" in line:
-        if "education.sc_team_building_effect" in line:
+        if "education.cs_buy_edu_item" in line:
+            rm_sd_s = _RE_RPC_RESULT.search(line)
+            cm_sd_s = _RE_RPC_CODE.search(line)
+            if (rm_sd_s and rm_sd_s.group(1) == "false") or (cm_sd_s and int(cm_sd_s.group(1)) != 0):
+                state["_crowd_pending_store_buy"] = None
+                state["_crowd_store_buy_disp_buf_active"] = False
+            elif "}" not in line:
+                state["_crowd_store_buy_disp_buf_active"] = True
+        elif "education.sc_team_building_effect" in line:
             state["_tb_effect_buf_active"] = True
             state["_tb_effect_is_finish"] = None
             fm_same = _RE_IS_FINISH.search(line)
@@ -3544,9 +4565,13 @@ def update_ui_state_from_line(
                     _activate_chained_gacha_unlock()
                 elif is_fin_s:
                     state["_gasha_pending_grew"] = False
+        elif "education.sc_event_effect" in line:
+            _crowd_mark_pending_dirty(state, "sc_event_effect_interleaved", flag="story_choice_interleaved")
         elif "education.sc_switch_state" in line:
             if state.get("_gasha_bought_in_session"):
                 state["_tb_switch_seen_after_buy"] = True
+            if "edu_episode_state_data" in line:
+                _crowd_mark_pending_dirty(state, "sc_switch_story_interleaved", flag="story_choice_interleaved")
         elif "education.sc_upgrade_building" in line:
             state["_upgrade_bldg_id"] = 0
             state["_upgrade_bldg_lv"] = -1

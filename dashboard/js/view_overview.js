@@ -7,6 +7,9 @@ import {
   syncSlidingPill,
   swapContentSmoothly,
   setVerticalCollapse,
+  bindImeSafeInput,
+  showInlineConfirm,
+  showNoteUndoToast,
   ROSTER_CUTOFF_CHOICES,
   rosterTierBadgeClass,
   attrTierBadgeHtml,
@@ -633,7 +636,7 @@ function renderOverviewBottom(ov, { animate = false, immediateCollapse = false }
 
 export async function triggerOverviewScan(btnEl, msgEl) {
   if (!state.online) {
-    alert("当前为离线静态快照模式，请通过桌面控制台打开本地作战室后再执行扫描。");
+    showNoteUndoToast("当前为离线静态快照模式，请通过桌面控制台打开本地作战室后再执行扫描。");
     return;
   }
   const origText = btnEl ? btnEl.textContent : "";
@@ -898,7 +901,7 @@ export function renderCloudSyncPanel(statusData) {
   if (passInp && !passInp.value) {
     passInp.placeholder = cfg.passphrase_configured
       ? "已设置漫游口令（留空保持不变，输入新口令可更换）"
-      : "输入或点右侧随机生成口令（例：北空-三分-8421）";
+      : "输入或随机生成口令（例：北空-三分-8421）";
   }
   if (epInp && !epInp.value && cfg.endpoint) {
     epInp.placeholder = cfg.endpoint;
@@ -1335,7 +1338,14 @@ async function archiveRosterCardsBatch(cards, { reason = "manual_decomposed" } =
     const promptMsg = list.length === 1
       ? `「${list[0].actor_name || "?"} ${list[0].score || 0}」当前标记为编队中，确认移出球员库吗？（移出后仍可在全盒「已归档」中随时还原）`
       : `所选 ${list.length} 张球员卡中有 ${inTeamCards.length} 张当前标记为编队中，确认一并移出球员库吗？（移出后仍可在全盒「已归档」中随时还原）`;
-    if (!window.confirm(promptMsg)) return;
+    const ok = await showInlineConfirm({
+      title: "确认移出球员库",
+      message: promptMsg,
+      confirmLabel: "移出",
+      cancelLabel: "取消",
+      danger: true,
+    });
+    if (!ok) return;
   }
   const keys = list.map((c) => c.card_key);
   const bodyPayload = keys.length === 1 ? { card_key: keys[0], reason } : { card_keys: keys, reason };
@@ -1347,7 +1357,7 @@ async function archiveRosterCardsBatch(cards, { reason = "manual_decomposed" } =
     });
     const data = await resp.json();
     if (!data || !data.ok) {
-      window.alert((data && data.error) || "移出球员库失败");
+      showNoteUndoToast((data && data.error) || "移出球员库失败");
       return;
     }
     if (data.roster_summary && state.overview) {
@@ -1389,7 +1399,7 @@ async function restoreRosterCardsByKeys(cardKeys) {
     });
     const data = await resp.json();
     if (!data || !data.ok) {
-      window.alert((data && data.error) || "还原球员失败");
+      showNoteUndoToast((data && data.error) || "还原球员失败");
       return;
     }
     if (data.roster_summary && state.overview) {
@@ -1472,6 +1482,10 @@ function renderRosterWall(summary, mode, els) {
     const showFilter = isAll || Boolean(_rosterLastArchivedUndo);
     if (!isAll) {
       if (_rosterLastArchivedUndo) {
+        filterBarEl.dataset.mode = "undo_only";
+        filterBarEl.dataset.controlsSig = "";
+        filterBarEl.dataset.actionsSig = "";
+        filterBarEl.dataset.batchSig = "";
         filterBarEl.innerHTML = _renderRosterUndoBarHtml();
         const undoBtn = $("btn-roster-undo-archive");
         if (undoBtn) {
@@ -1509,132 +1523,164 @@ function renderRosterWall(summary, mode, els) {
           </div>
         </div>
       ` : "";
-      const kwElBefore = $("roster-kw-filter");
-      const keepKwFocus = kwElBefore && document.activeElement === kwElBefore;
-      const selStart = keepKwFocus ? kwElBefore.selectionStart : null;
-      const selEnd = keepKwFocus ? kwElBefore.selectionEnd : null;
-      filterBarEl.innerHTML = `
-        <div class="roster-filter-group">
-          ${posOpts.map((p) => `<button type="button" class="mini-btn ${state.rosterFilterPos === p ? "active" : ""}" data-rfpos="${p}">${p === "ALL" ? "全位置" : (ROSTER_POS_CN[p] || p)}</button>`).join("")}
-        </div>
-        <div class="roster-filter-group">
-          ${styleOpts.map((s) => `<button type="button" class="mini-btn ${state.rosterFilterStyle === s ? "active" : ""}" data-rfstyle="${s}">${s === "ALL" ? "全流派" : s}</button>`).join("")}
-        </div>
-        <select id="roster-status-filter" class="ctrl-select">
-          ${statusOpts.map((o) => `<option value="${o.v}" ${state.rosterFilterStatus === o.v ? "selected" : ""}>${o.t}</option>`).join("")}
-        </select>
-        <input type="text" id="roster-kw-filter" class="ctrl-input" placeholder="搜角色名…" value="${esc(state.rosterFilterKw || "")}" />
-        ${batchToggleHtml}
-        ${undoHtml}
-        ${batchBarHtml}
-      `;
-      filterBarEl.querySelectorAll("[data-rfpos]").forEach((b) => {
-        b.addEventListener("click", () => {
-          state.rosterFilterPos = b.dataset.rfpos || "ALL";
-          renderOverviewBottom(state.overview, { animate: true, immediateCollapse: true });
-        });
-      });
-      filterBarEl.querySelectorAll("[data-rfstyle]").forEach((b) => {
-        b.addEventListener("click", () => {
-          state.rosterFilterStyle = b.dataset.rfstyle || "ALL";
-          renderOverviewBottom(state.overview, { animate: true, immediateCollapse: true });
-        });
-      });
-      const stSel = $("roster-status-filter");
-      if (stSel) {
-        stSel.addEventListener("change", () => {
-          state.rosterFilterStatus = stSel.value || "ALL";
-          state.rosterSelectedKey = "";
-          if (state.rosterFilterStatus === "archived") {
-            _exitRosterBatchMode();
-          }
-          renderOverviewBottom(state.overview, { animate: true, immediateCollapse: true });
-        });
-      }
-      const kwInp = $("roster-kw-filter");
-      if (kwInp) {
-        if (keepKwFocus) {
-          kwInp.focus();
-          if (selStart !== null && selEnd !== null) {
-            try { kwInp.setSelectionRange(selStart, selEnd); } catch (_) {}
-          }
+
+      // 首次进入全盒模式时挂载静态壳层（#roster-kw-filter 仅挂载一次，绝不随输入重建以保护中文 IME）
+      if (filterBarEl.dataset.mode !== "roster_all" || !$("roster-kw-filter") || !$("roster-filter-controls")) {
+        filterBarEl.innerHTML = `
+          <div class="roster-filter-controls" id="roster-filter-controls" style="display:contents"></div>
+          <input type="text" id="roster-kw-filter" class="ctrl-input" placeholder="搜角色名…" value="${esc(state.rosterFilterKw || "")}" />
+          <div class="roster-filter-actions" id="roster-filter-actions" style="display:contents"></div>
+          <div class="roster-filter-batch" id="roster-filter-batch" style="display:contents"></div>
+        `;
+        filterBarEl.dataset.mode = "roster_all";
+        filterBarEl.dataset.controlsSig = "";
+        filterBarEl.dataset.actionsSig = "";
+        filterBarEl.dataset.batchSig = "";
+        const kwInp = $("roster-kw-filter");
+        if (kwInp) {
+          bindImeSafeInput(kwInp, (val) => {
+            state.rosterFilterKw = val || "";
+            renderOverviewBottom(state.overview, { animate: false, immediateCollapse: true });
+          }, 160);
         }
-        kwInp.addEventListener("input", () => {
-          state.rosterFilterKw = kwInp.value || "";
-          renderOverviewBottom(state.overview, { animate: false, immediateCollapse: true });
-        });
+      } else {
+        const kwInp = $("roster-kw-filter");
+        if (kwInp && document.activeElement !== kwInp && kwInp.value !== (state.rosterFilterKw || "")) {
+          kwInp.value = state.rosterFilterKw || "";
+        }
       }
-      const batchToggleBtn = $("btn-roster-batch-toggle");
-      if (batchToggleBtn) {
-        batchToggleBtn.addEventListener("click", () => {
-          if (state.rosterBatchMode) {
-            _exitRosterBatchMode();
-          } else {
-            state.rosterBatchMode = true;
-            state.rosterBatchSelected = [];
+
+      const controlsEl = $("roster-filter-controls");
+      const controlsSig = `${state.rosterFilterPos || "ALL"}|${state.rosterFilterStyle || "ALL"}|${state.rosterFilterStatus || "ALL"}|${archCnt}`;
+      if (controlsEl && filterBarEl.dataset.controlsSig !== controlsSig) {
+        filterBarEl.dataset.controlsSig = controlsSig;
+        controlsEl.innerHTML = `
+          <div class="roster-filter-group">
+            ${posOpts.map((p) => `<button type="button" class="mini-btn ${state.rosterFilterPos === p ? "active" : ""}" data-rfpos="${p}">${p === "ALL" ? "全位置" : (ROSTER_POS_CN[p] || p)}</button>`).join("")}
+          </div>
+          <div class="roster-filter-group">
+            ${styleOpts.map((s) => `<button type="button" class="mini-btn ${state.rosterFilterStyle === s ? "active" : ""}" data-rfstyle="${s}">${s === "ALL" ? "全流派" : s}</button>`).join("")}
+          </div>
+          <select id="roster-status-filter" class="ctrl-select">
+            ${statusOpts.map((o) => `<option value="${o.v}" ${state.rosterFilterStatus === o.v ? "selected" : ""}>${o.t}</option>`).join("")}
+          </select>
+        `;
+        controlsEl.querySelectorAll("[data-rfpos]").forEach((b) => {
+          b.addEventListener("click", () => {
+            state.rosterFilterPos = b.dataset.rfpos || "ALL";
+            renderOverviewBottom(state.overview, { animate: true, immediateCollapse: true });
+          });
+        });
+        controlsEl.querySelectorAll("[data-rfstyle]").forEach((b) => {
+          b.addEventListener("click", () => {
+            state.rosterFilterStyle = b.dataset.rfstyle || "ALL";
+            renderOverviewBottom(state.overview, { animate: true, immediateCollapse: true });
+          });
+        });
+        const stSel = $("roster-status-filter");
+        if (stSel) {
+          stSel.addEventListener("change", () => {
+            state.rosterFilterStatus = stSel.value || "ALL";
             state.rosterSelectedKey = "";
-            _activeRosterDrawerNote = null;
+            if (state.rosterFilterStatus === "archived") {
+              _exitRosterBatchMode();
+            }
+            renderOverviewBottom(state.overview, { animate: true, immediateCollapse: true });
+          });
+        }
+      }
+
+      const actionsEl = $("roster-filter-actions");
+      const undoKey = _rosterLastArchivedUndo ? (_rosterLastArchivedUndo.card_keys || []).join(",") : "";
+      const actionsSig = `${batchActive ? 1 : 0}|${state.online ? 1 : 0}|${isArchivedView ? 1 : 0}|${allCards.length > 0 ? 1 : 0}|${undoKey}`;
+      if (actionsEl && filterBarEl.dataset.actionsSig !== actionsSig) {
+        filterBarEl.dataset.actionsSig = actionsSig;
+        actionsEl.innerHTML = `${batchToggleHtml}${undoHtml}`;
+        const batchToggleBtn = $("btn-roster-batch-toggle");
+        if (batchToggleBtn) {
+          batchToggleBtn.addEventListener("click", () => {
+            if (state.rosterBatchMode) {
+              _exitRosterBatchMode();
+            } else {
+              state.rosterBatchMode = true;
+              state.rosterBatchSelected = [];
+              state.rosterSelectedKey = "";
+              _activeRosterDrawerNote = null;
+            }
+            renderOverviewBottom(state.overview, { animate: false, immediateCollapse: true });
+          });
+        }
+        const undoBtn = $("btn-roster-undo-archive");
+        if (undoBtn && _rosterLastArchivedUndo) {
+          undoBtn.addEventListener("click", () => restoreRosterCardsByKeys(_rosterLastArchivedUndo.card_keys));
+        }
+      }
+
+      filterBarEl._rosterRefs = { list, dupOldKeys, allCards };
+      const batchEl = $("roster-filter-batch");
+      const batchSig = batchActive ? `1|${selCount}|${dupOldKeys.length}|${list.length}` : "0";
+      if (batchEl && filterBarEl.dataset.batchSig !== batchSig) {
+        filterBarEl.dataset.batchSig = batchSig;
+        batchEl.innerHTML = batchBarHtml;
+        if (batchActive) {
+          const syncBatchBarUi = () => {
+            const curSet = new Set(state.rosterBatchSelected || []);
+            const cnt = curSet.size;
+            const cntEl = $("roster-batch-count");
+            if (cntEl) {
+              cntEl.innerHTML = cnt > 0 ? `已选 <strong>${cnt}</strong> 张` : "点击卡片勾选要移出的旧卡";
+            }
+            const clearBtn = $("btn-roster-batch-clear");
+            if (clearBtn) clearBtn.disabled = cnt === 0;
+            const archBtn = $("btn-roster-batch-archive");
+            if (archBtn) {
+              archBtn.disabled = cnt === 0;
+              archBtn.textContent = `移出所选 (${cnt})`;
+            }
+            bottomEl.querySelectorAll(".roster-card[data-rkey]").forEach((cardEl) => {
+              const checked = curSet.has(cardEl.dataset.rkey || "");
+              cardEl.classList.toggle("is-batch-checked", checked);
+              const chk = cardEl.querySelector(".roster-batch-check");
+              if (chk) chk.textContent = checked ? "✓" : "";
+            });
+          };
+          const dupBtn = $("btn-roster-batch-select-dups");
+          if (dupBtn) {
+            dupBtn.addEventListener("click", () => {
+              const refs = filterBarEl._rosterRefs || {};
+              const next = new Set(state.rosterBatchSelected || []);
+              (refs.dupOldKeys || []).forEach((k) => next.add(k));
+              state.rosterBatchSelected = Array.from(next);
+              syncBatchBarUi();
+            });
           }
-          renderOverviewBottom(state.overview, { animate: false, immediateCollapse: true });
-        });
-      }
-      const syncBatchBarUi = () => {
-        const curSet = new Set(state.rosterBatchSelected || []);
-        const cnt = curSet.size;
-        const cntEl = $("roster-batch-count");
-        if (cntEl) {
-          cntEl.innerHTML = cnt > 0 ? `已选 <strong>${cnt}</strong> 张` : "点击卡片勾选要移出的旧卡";
+          const selAllBtn = $("btn-roster-batch-select-all");
+          if (selAllBtn) {
+            selAllBtn.addEventListener("click", () => {
+              const refs = filterBarEl._rosterRefs || {};
+              const next = new Set(state.rosterBatchSelected || []);
+              (refs.list || []).forEach((c) => { if (c && c.card_key) next.add(c.card_key); });
+              state.rosterBatchSelected = Array.from(next);
+              syncBatchBarUi();
+            });
+          }
+          const clearBtn = $("btn-roster-batch-clear");
+          if (clearBtn) {
+            clearBtn.addEventListener("click", () => {
+              state.rosterBatchSelected = [];
+              syncBatchBarUi();
+            });
+          }
+          const batchArchBtn = $("btn-roster-batch-archive");
+          if (batchArchBtn) {
+            batchArchBtn.addEventListener("click", () => {
+              const refs = filterBarEl._rosterRefs || {};
+              const curSet = new Set(state.rosterBatchSelected || []);
+              const picked = (refs.allCards || []).filter((c) => curSet.has(c.card_key));
+              archiveRosterCardsBatch(picked);
+            });
+          }
         }
-        const clearBtn = $("btn-roster-batch-clear");
-        if (clearBtn) clearBtn.disabled = cnt === 0;
-        const archBtn = $("btn-roster-batch-archive");
-        if (archBtn) {
-          archBtn.disabled = cnt === 0;
-          archBtn.textContent = `移出所选 (${cnt})`;
-        }
-        bottomEl.querySelectorAll(".roster-card[data-rkey]").forEach((cardEl) => {
-          const checked = curSet.has(cardEl.dataset.rkey || "");
-          cardEl.classList.toggle("is-batch-checked", checked);
-          const chk = cardEl.querySelector(".roster-batch-check");
-          if (chk) chk.textContent = checked ? "✓" : "";
-        });
-      };
-      const dupBtn = $("btn-roster-batch-select-dups");
-      if (dupBtn) {
-        dupBtn.addEventListener("click", () => {
-          const next = new Set(state.rosterBatchSelected || []);
-          dupOldKeys.forEach((k) => next.add(k));
-          state.rosterBatchSelected = Array.from(next);
-          syncBatchBarUi();
-        });
-      }
-      const selAllBtn = $("btn-roster-batch-select-all");
-      if (selAllBtn) {
-        selAllBtn.addEventListener("click", () => {
-          const next = new Set(state.rosterBatchSelected || []);
-          list.forEach((c) => { if (c && c.card_key) next.add(c.card_key); });
-          state.rosterBatchSelected = Array.from(next);
-          syncBatchBarUi();
-        });
-      }
-      const clearBtn = $("btn-roster-batch-clear");
-      if (clearBtn) {
-        clearBtn.addEventListener("click", () => {
-          state.rosterBatchSelected = [];
-          syncBatchBarUi();
-        });
-      }
-      const batchArchBtn = $("btn-roster-batch-archive");
-      if (batchArchBtn) {
-        batchArchBtn.addEventListener("click", () => {
-          const curSet = new Set(state.rosterBatchSelected || []);
-          const picked = allCards.filter((c) => curSet.has(c.card_key));
-          archiveRosterCardsBatch(picked);
-        });
-      }
-      const undoBtn = $("btn-roster-undo-archive");
-      if (undoBtn && _rosterLastArchivedUndo) {
-        undoBtn.addEventListener("click", () => restoreRosterCardsByKeys(_rosterLastArchivedUndo.card_keys));
       }
     }
     if (filterWrapEl) {

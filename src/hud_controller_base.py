@@ -30,11 +30,12 @@ if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
 try:
+    import crowd_dict
     import game_constants
     import hud_badges
     import storage_io
 except ImportError:  # pragma: no cover
-    from src import game_constants, hud_badges, storage_io
+    from src import crowd_dict, game_constants, hud_badges, storage_io
 
 
 # ── 长按蓄力解锁拖动状态机常量（Windows Tk & Linux GTK 双端共享）──
@@ -704,6 +705,22 @@ class HUDControllerBase:
         if m not in ("", "hidden", "ready"):
             self._last_visible_view_mode = m
 
+    def _consume_crowd_events(self, state: Optional[dict]) -> None:
+        """在统一状态刷新入口静默消费 `_crowd_events` 并按需异步上报（异常全隔离，关闭时零入队零网络）。"""
+        if not isinstance(state, dict):
+            return
+        raw_buf = state.get("_crowd_events")
+        if not isinstance(raw_buf, list) or not raw_buf:
+            return
+        try:
+            cfg = self.hud_config if isinstance(getattr(self, "hud_config", None), dict) else {}
+            obs = crowd_dict.get_observer()
+            obs.drain_state_events(state, hud_config=cfg)
+            if bool(cfg.get("crowd_dict_enabled", False)) and obs.pending_count() > 0 and not obs.is_ingest_paused():
+                obs.flush_async(hud_config=cfg)
+        except Exception:
+            pass
+
     def refresh_scene_overlay(self, state: dict) -> None:
         """根据游戏当前场景栈同步角标池、单行状态槽与过场自动隐身（完整对齐 14 种场景）。"""
         if getattr(self, "_closing", False) or state is None or getattr(self, "_in_scene_refresh", False):
@@ -711,6 +728,7 @@ class HUDControllerBase:
         self._in_scene_refresh = True
         try:
             self._last_state = state
+            self._consume_crowd_events(state)
             real_mode = self._compute_view_mode(state)
             mode = self._resolve_effective_view_mode(real_mode, state)
             self._set_active_view_mode(mode)
