@@ -331,6 +331,72 @@ class TestNogamiWeekdayExtraOuting(unittest.TestCase):
         self.assertEqual(st_clean["weekend_selections"], {})
         self.assertFalse(sm.has_weekday_outing(st_clean))
 
+    def test_nogami_r30_to_r31_pending_team_building_list_clears_stale_gasha_pool(self) -> None:
+        """回归（感谢 IVa）：2★野上 R30(周二) 推进到 R31(周三) 时，同包 pending_team_building_list={} 绝不可阻断清空旧扭蛋池。"""
+        for extra_field in (
+            "pending_team_building_list = {}",
+            "select_team_building_list = {}",
+            "edu_team_building_data = { team_building_list = {} }",
+            "building_selection_list = {}",
+        ):
+            with self.subTest(extra_field=extra_field):
+                st = sm.make_initial_state()
+                st["chapter_cfg_id"] = 6
+                st["main_char_id"] = 1037
+                st["teammate_char_ids"] = [1029, 1021, 1033, 1036]
+                st["char_talents"] = {1037: {10371: 1, 10372: 1}}
+                st["round_type"] = 1
+                st["exp_round"] = 30  # W5 周二（2★野上额外出行日）
+                st["weekday_outing"] = True
+                st["gashapon_list"] = [{"idx": 1, "cfg_id": 30013, "price": 70, "mates": 0, "trans_id_list": []}]
+                st["weekend_selections"] = {17: {"sel_id": 17, "status": 1}}
+                self.assertTrue(sm.has_weekday_outing(st))
+
+                sm.update_state_from_token(
+                    st,
+                    (
+                        "[EDU_MODEL] 更新育成数据 {\n"
+                        "  experience_round = 31,\n"
+                        "  round_type = 1,\n"
+                        "  weekdays_activity = false,\n"
+                        f"  {extra_field}\n"
+                        "}"
+                    ),
+                )
+                self.assertEqual(st["exp_round"], 31)
+                self.assertEqual(st["gashapon_list"], [])
+                self.assertEqual(st["weekend_selections"], {})
+                self.assertFalse(st["weekday_outing"])
+                self.assertFalse(sm.has_weekday_outing(st))
+
+        # 同回合（未跨回合）下发截断占位 `{...}` 时，不可误清当前真实活跃池
+        st_live = sm.make_initial_state()
+        st_live["round_type"] = 1
+        st_live["exp_round"] = 30
+        st_live["weekday_outing"] = True
+        st_live["gashapon_list"] = [{"idx": 1, "cfg_id": 30013, "price": 70, "mates": 0, "trans_id_list": []}]
+        sm.update_state_from_token(
+            st_live,
+            "[EDU_MODEL] 更新育成数据 {\n  edu_team_building_data = { team_building_list = {...} }\n}",
+        )
+        self.assertEqual(len(st_live["gashapon_list"]), 1)
+
+        # 同包显式 weekdays_activity = false 时，平日不可被旧建筑/扭蛋字段反推为 weekday_outing=True
+        st_wa_false = sm.make_initial_state()
+        st_wa_false["round_type"] = 1
+        st_wa_false["exp_round"] = 31
+        sm.update_state_from_token(
+            st_wa_false,
+            (
+                "[EDU_MODEL] 更新育成数据 {\n"
+                "  round_type = 1,\n"
+                "  weekdays_activity = false,\n"
+                "  edu_team_building_data = { team_building_list = { { team_building_cfg_id = 30013, price = { {key = 1, value = 70} } } } }\n"
+                "}"
+            ),
+        )
+        self.assertFalse(st_wa_false["weekday_outing"])
+
     def test_nogami_weekday_views_and_single_action_ev_comparison(self) -> None:
         """野上周五（round_type=1）：大地图/扭蛋/公园视图全放行，单动比价绝不误跑两天连招，且支持盲池与明牌双态。"""
         st = sm.make_initial_state()

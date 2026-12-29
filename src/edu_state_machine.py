@@ -218,7 +218,8 @@ _RE_STORE_ITEM_PRICE = re.compile(r"edu_item_price\s*=\s*\{\s*(?:\[\d+\]\s*=\s*)
 _RE_WK_TEAMMATE_ACT = re.compile(r"weekend_teammate_activity\s*=\s*\{(.*?)\}\s*,\s*work_cnt", re.S)
 _RE_WK_TEAMMATE_BLK = re.compile(r"selection_cfg_id\s*=\s*(\d+),\s*teammate_data_list\s*=\s*\{(.*?)\}\s*\}", re.S)
 _RE_TEAMMATE_CFG_ID = re.compile(r"teammate_cfg_id\s*=\s*\d+")
-_RE_BLDG_SEL_LIST = re.compile(r"building_selection_list\s*=\s*\{(.*?)\}\s*,\s*edu_activity_data", re.S)
+_RE_BLDG_SEL_LIST = re.compile(r"\bbuilding_selection_list\s*=\s*\{(.*?)\}\s*,\s*edu_activity_data", re.S)
+_RE_HAS_BLDG_SEL_LIST = re.compile(r"\bbuilding_selection_list\s*=")
 _RE_BLDG_SEL_ITEM = re.compile(
     r"selection_consume_ps\s*=\s*(-?\d+).*?selection_id\s*=\s*(\d+),\s*selection_status\s*=\s*(\d+),\s*work_data\s*=\s*\{(.*?)\n      \}",
     re.S,
@@ -234,7 +235,13 @@ _RE_GASHA_WEIGHTS = re.compile(
     r"weight_distribution\s*=\s*\{((?:\s*(?:\[\d+\]\s*=\s*)?\{[^}]*\},?)+)\s*\}",
     re.S,
 )
-_RE_TEAM_BLDG_LIST = re.compile(r"team_building_list\s*=\s*\{(.*?)\}\s*,\s*team_building_refresh_cnt", re.S)
+_RE_TEAM_BLDG_LIST = re.compile(r"\bteam_building_list\s*=\s*\{(.*?)\}\s*,\s*team_building_refresh_cnt", re.S)
+_RE_HAS_TEAM_BLDG_LIST = re.compile(r"\bteam_building_list\s*=")
+
+
+def has_team_building_list_field(tok: str) -> bool:
+    """精确判断日志块是否包含真实 `team_building_list =` 字段（避免被 `pending_team_building_list` / `select_team_building_list` 误命中）。"""
+    return bool(tok and _RE_HAS_TEAM_BLDG_LIST.search(tok))
 _RE_TEAM_BLDG_CFG_ID = re.compile(r"\bteam_building_cfg_id\s*=\s*(\d+)")
 _RE_PRICE_VAL = re.compile(r"price\s*=\s*\{\s*(?:\[\d+\]\s*=\s*)?\{key\s*=\s*1,\s*value\s*=\s*(\d+)\}")
 _RE_GASHA_IS_CONTINUE = re.compile(r"\bis_continue\s*=\s*(true|false)")
@@ -2575,17 +2582,13 @@ def _apply_token_stamina_round_match(state: dict, tok: str, erm: Any) -> tuple[i
             state["store_feature_open"] = False
         state["exp_round"] = exp_r_new
         if prev_exp_r > 0 and exp_r_new != prev_exp_r:
-            # 真正跨回合推进时先清掉上一回合残留的出行与连抽状态（若本包携带新回合出行数据，后文会立刻重新写入）
-            if "building_selection_list" not in tok:
-                state["weekend_selections"] = {}
-            if "weekend_teammate_activity" not in tok:
-                state["weekend_teammates"] = {}
-            if "edu_activity_data" not in tok:
-                state["weekend_special"] = {}
-            if "team_building_list" not in tok:
-                state["gashapon_list"] = []
-            if "edu_mini_games_state_data" not in tok:
-                state["minigame_list"] = []
+            # 真正跨回合推进时先无条件清掉上一回合残留的出行与连抽状态（若本包携带新回合出行数据，后文 _apply_token_store_bldg_teambuilding 会立刻重新写入；
+            # 严禁用裸子串 `"team_building_list" not in tok` 跳过清理，否则同包 `pending_team_building_list = {}` 会令上回合扭蛋池泄漏进下一天！）
+            state["weekend_selections"] = {}
+            state["weekend_teammates"] = {}
+            state["weekend_special"] = {}
+            state["gashapon_list"] = []
+            state["minigame_list"] = []
             state["gasha_is_continue"] = False
             state["gasha_select_cnt"] = 0
             state["gasha_is_special"] = False
@@ -2752,16 +2755,11 @@ def _apply_token_stamina_round_match(state: dict, tok: str, erm: Any) -> tuple[i
                 state["weekend_train"] = False
                 state["weekend_train_cmds"] = []
                 if prev_rt_val != 1:
-                    if "building_selection_list" not in tok:
-                        state["weekend_selections"] = {}
-                    if "weekend_teammate_activity" not in tok:
-                        state["weekend_teammates"] = {}
-                    if "edu_activity_data" not in tok:
-                        state["weekend_special"] = {}
-                    if "team_building_list" not in tok:
-                        state["gashapon_list"] = []
-                    if "edu_mini_games_state_data" not in tok:
-                        state["minigame_list"] = []
+                    state["weekend_selections"] = {}
+                    state["weekend_teammates"] = {}
+                    state["weekend_special"] = {}
+                    state["gashapon_list"] = []
+                    state["minigame_list"] = []
                     state["gasha_is_continue"] = False
                     state["gasha_select_cnt"] = 0
                     state["gasha_is_special"] = False
@@ -2959,81 +2957,100 @@ def _apply_token_store_bldg_teambuilding(
                     w_mates = {k: v for k, v in w_mates.items() if k in BLIZZARD_WEEKEND_SELECTION_IDS}
                 state["weekend_teammates"] = w_mates
 
+    # 优先解析服务端权威平日出行开关 weekdays_activity，避免被同包建筑/扭蛋残留反向覆盖
+    wa_explicit: Optional[bool] = None
+    if "weekdays_activity" in tok:
+        wa_m = _RE_WEEKDAYS_ACTIVITY.search(tok)
+        if wa_m:
+            wa_explicit = wa_m.group(1) == "true"
+            state["weekday_outing"] = wa_explicit
+            if (
+                wa_explicit is False
+                and int(state.get("round_type", 1) or 1) == 1
+                and not is_special_event_gasha_pool(state.get("gashapon_list"))
+            ):
+                state["gashapon_list"] = []
+                state["weekend_selections"] = {}
+                state["minigame_list"] = []
+
     # 提取周末建筑分支详情 (building_selection_list，括号平衡解析，兼容雪原 101..106 与实时 work_data 打工底薪)
-    if "building_selection_list" in tok and "building_selection_list = {}" not in tok:
-        if "team_building_list" not in tok:
-            state["gashapon_list"] = []
-        if "edu_mini_games_state_data" not in tok:
-            state["minigame_list"] = []
+    if _RE_HAS_BLDG_SEL_LIST.search(tok):
         bs_body = _extract_lua_table_body(tok, "building_selection_list")
         if bs_body is None:
             bs_m = _RE_BLDG_SEL_LIST.search(tok)
             bs_body = bs_m.group(1) if bs_m else None
         if bs_body is not None:
-            sels = {}
-            work_salaries = state.setdefault("work_base_salaries", {})
-            for item_raw in _iter_lua_top_tables(bs_body):
-                sid_m = _RE_SEL_ID.search(item_raw)
-                st_m = _RE_SEL_STATUS.search(item_raw)
-                if not sid_m or not st_m:
-                    continue
-                sel_id = int(sid_m.group(1))
-                status = int(st_m.group(1))
-                ps_m = _RE_SEL_CONSUME_PS.search(item_raw)
-                ps_cost = int(ps_m.group(1)) if ps_m else 0
-                w_raw = _extract_lua_table_body(item_raw, "work_data") or ""
-                base_gold = 0
-                tips_gold = 0
-                w_lvl = 1
-                w_cnt = 0
-                if "all_work_currency" in w_raw:
-                    bm_g = _RE_WORK_CURRENCY.search(w_raw)
-                    if bm_g:
-                        base_gold = int(bm_g.group(1))
-                if "work_tips" in w_raw:
-                    tm_g = _RE_WORK_TIPS.search(w_raw)
-                    if tm_g:
-                        tips_gold = int(tm_g.group(1))
-                if "work_level" in w_raw:
-                    lm_g = _RE_WORK_LEVEL.search(w_raw)
-                    if lm_g:
-                        w_lvl = int(lm_g.group(1))
-                if "work_cnt" in w_raw:
-                    cm_w = _RE_WORK_CNT.search(w_raw)
-                    if cm_w:
-                        w_cnt = int(cm_w.group(1))
-                # status=1 为常规可用，status=2(8折特价)/3(特级机台或散心双倍)/4(打工急招2倍) 均为周末单次特殊活动激活态！
-                if status > 0:
-                    sels[sel_id] = {
-                        "sel_id": sel_id,
-                        "status": status,
-                        "is_urgent": status == 4,
-                        "ps_cost": ps_cost,
-                        "base_gold": base_gold,
-                        "tips_gold": tips_gold,
-                        "total_gold": base_gold + tips_gold,
-                        "work_level": w_lvl,
-                        "work_cnt": w_cnt,
-                    }
-                    if base_gold > 0:
-                        work_salaries[sel_id] = {
+            bs_stripped = bs_body.strip()
+            if not bs_stripped:
+                state["weekend_selections"] = {}
+            elif bs_stripped != "...":
+                if not _RE_HAS_TEAM_BLDG_LIST.search(tok):
+                    state["gashapon_list"] = []
+                if "edu_mini_games_state_data" not in tok:
+                    state["minigame_list"] = []
+                sels = {}
+                work_salaries = state.setdefault("work_base_salaries", {})
+                for item_raw in _iter_lua_top_tables(bs_body):
+                    sid_m = _RE_SEL_ID.search(item_raw)
+                    st_m = _RE_SEL_STATUS.search(item_raw)
+                    if not sid_m or not st_m:
+                        continue
+                    sel_id = int(sid_m.group(1))
+                    status = int(st_m.group(1))
+                    ps_m = _RE_SEL_CONSUME_PS.search(item_raw)
+                    ps_cost = int(ps_m.group(1)) if ps_m else 0
+                    w_raw = _extract_lua_table_body(item_raw, "work_data") or ""
+                    base_gold = 0
+                    tips_gold = 0
+                    w_lvl = 1
+                    w_cnt = 0
+                    if "all_work_currency" in w_raw:
+                        bm_g = _RE_WORK_CURRENCY.search(w_raw)
+                        if bm_g:
+                            base_gold = int(bm_g.group(1))
+                    if "work_tips" in w_raw:
+                        tm_g = _RE_WORK_TIPS.search(w_raw)
+                        if tm_g:
+                            tips_gold = int(tm_g.group(1))
+                    if "work_level" in w_raw:
+                        lm_g = _RE_WORK_LEVEL.search(w_raw)
+                        if lm_g:
+                            w_lvl = int(lm_g.group(1))
+                    if "work_cnt" in w_raw:
+                        cm_w = _RE_WORK_CNT.search(w_raw)
+                        if cm_w:
+                            w_cnt = int(cm_w.group(1))
+                    # status=1 为常规可用，status=2(8折特价)/3(特级机台或散心双倍)/4(打工急招2倍) 均为周末单次特殊活动激活态！
+                    if status > 0:
+                        sels[sel_id] = {
+                            "sel_id": sel_id,
+                            "status": status,
+                            "is_urgent": status == 4,
+                            "ps_cost": ps_cost,
                             "base_gold": base_gold,
                             "tips_gold": tips_gold,
                             "total_gold": base_gold + tips_gold,
                             "work_level": w_lvl,
                             "work_cnt": w_cnt,
-                            "ps_cost": ps_cost,
                         }
-            state["weekend_selections"] = sels
-            if int(state.get("round_type", 1) or 1) == 1 and any(
-                int(k) in (1, 2, 3, 5, 6, 13, 14, 17, 19, 20, 102, 103, 104, 105, 106) for k in sels
-            ):
-                state["weekday_outing"] = True
-
-    if "weekdays_activity" in tok:
-        wa_m = _RE_WEEKDAYS_ACTIVITY.search(tok)
-        if wa_m:
-            state["weekday_outing"] = wa_m.group(1) == "true"
+                        if base_gold > 0:
+                            work_salaries[sel_id] = {
+                                "base_gold": base_gold,
+                                "tips_gold": tips_gold,
+                                "total_gold": base_gold + tips_gold,
+                                "work_level": w_lvl,
+                                "work_cnt": w_cnt,
+                                "ps_cost": ps_cost,
+                            }
+                state["weekend_selections"] = sels
+                if (
+                    wa_explicit is not False
+                    and int(state.get("round_type", 1) or 1) == 1
+                    and any(
+                        int(k) in (1, 2, 3, 5, 6, 13, 14, 17, 19, 20, 102, 103, 104, 105, 106) for k in sels
+                    )
+                ):
+                    state["weekday_outing"] = True
 
     if "edu_activity_data" in tok:
         ead_body = _extract_lua_table_body(tok, "edu_activity_data")
@@ -3059,12 +3076,12 @@ def _apply_token_store_bldg_teambuilding(
                     state["weekend_special"] = {}
 
     # 提取 6号建筑·扭蛋机三选一池、实时档位刷新权重与连抽状态 (edu_team_building_data，括号平衡解析，防与商店权重混淆并兼容连抽局部刷新包)
-    if "edu_team_building_data" in tok or "team_building_list" in tok:
+    tb_match = _RE_HAS_TEAM_BLDG_LIST.search(tok)
+    if "edu_team_building_data" in tok or tb_match:
         tb_scope = _extract_lua_table_body(tok, "edu_team_building_data")
-        if tb_scope is None and "team_building_list" in tok:
+        if tb_scope is None and tb_match:
             # 兼容精简测试桩（无外层 edu_team_building_data 包裹，截取 team_building_list 之后段落避免串入商店 weight_distribution）
-            tb_pos = tok.find("team_building_list")
-            tb_scope = tok[tb_pos:] if tb_pos >= 0 else tok
+            tb_scope = tok[tb_match.start():]
         if tb_scope:
             if "property_percent_add" in tb_scope:
                 gppa_body = _extract_lua_table_body(tb_scope, "property_percent_add")
@@ -3121,7 +3138,7 @@ def _apply_token_store_bldg_teambuilding(
             elif "team_building_refresh_price = {}" in tb_scope:
                 state["gasha_refresh_price"] = 0
 
-            if "team_building_list" in tb_scope:
+            if _RE_HAS_TEAM_BLDG_LIST.search(tb_scope):
                 tb_list_body = _extract_lua_table_body(tb_scope, "team_building_list")
                 if tb_list_body is None:
                     tb_m = _RE_TEAM_BLDG_LIST.search(tb_scope)
@@ -3156,8 +3173,10 @@ def _apply_token_store_bldg_teambuilding(
                             for item in g_list
                         ):
                             state["note_egg_seen"] = True
-                        if int(state.get("round_type", 1) or 1) == 1 and any(
-                            is_normal_gasha_cfg_id(item.get("cfg_id", 0)) for item in g_list
+                        if (
+                            wa_explicit is not False
+                            and int(state.get("round_type", 1) or 1) == 1
+                            and any(is_normal_gasha_cfg_id(item.get("cfg_id", 0)) for item in g_list)
                         ):
                             state["weekday_outing"] = True
                         # 羽濑川/春澄触发「再买一个」连抽（或文班刷新出新池）兜底识别与即时解锁：
@@ -3183,6 +3202,8 @@ def _apply_token_store_bldg_teambuilding(
                             state["train_anim_lock"] = False
                         elif state.get("gasha_refreshed_in_session"):
                             state["train_anim_lock"] = False
+                    elif not tb_list_body.strip():
+                        state["gashapon_list"] = []
 
     # 提取 train_data.common_effect_list（如周六加训/雪原特殊训练触发的通用效果；新 train_cmds 无该键时自动归空防跨回合残留）
     if "train_data" in tok:

@@ -4298,7 +4298,10 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
     last_branch_req_pos = cur_seg.rfind("education.cs_event_branch")
     last_train_req_pos = max(cur_seg.rfind("education.cs_train"), cur_seg.rfind("education.cs_decide"))
     last_cmds_pos = cur_seg.rfind("train_cmds = {")
-    last_wk_pos = cur_seg.rfind("team_building_list = {")
+    _last_wk_m = None
+    for _m_wk in re.finditer(r"\bteam_building_list\s*=\s*\{", cur_seg):
+        _last_wk_m = _m_wk
+    last_wk_pos = _last_wk_m.start() if _last_wk_m else -1
 
     cur_pre_edu_cid = None
     auto_scan_running = False
@@ -5487,7 +5490,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                                     if wk_adv.get("is_weekday_outing")
                                     else (
                                         "🛒 【周末商店购买后 · 实时重算参谋】"
-                                        if "edu_store_info" in tok and "team_building_list" not in tok
+                                        if "edu_store_info" in tok and not re.search(r"\bteam_building_list\s*=", tok)
                                         else (
                                             ("⚡ 【周日加训 / 外出 & 商店全局参谋】" if int(state.get("weekend_day", 1) or 1) == 2 else "⚡ 【周六加训 / 外出 & 商店全局参谋】")
                                             if wk_adv.get("has_weekend_train")

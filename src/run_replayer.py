@@ -1022,15 +1022,16 @@ def parse_weekend_turns_from_text(text: str):
                     bought_in_turn = []
         else:
             update_state_from_token(state, tok)
+            has_tb_list_tok = bool(re.search(r"\bteam_building_list\s*=", tok))
             if state.get("round_type") == 1:
                 if _is_weekday_outing_capture_ready(state):
-                    if "team_building_list" in tok and pre_shop_snapshot is None:
+                    if has_tb_list_tok and pre_shop_snapshot is None:
                         pre_snap = clone_state_snapshot(state)
                         pre_snap["round_type"] = 1
                         pre_snap["weekend_day"] = 0
                         pre_snap["weekday_outing"] = True
                         pre_shop_snapshot = pre_snap
-                    if "team_building_list" in tok or pending_weekend_snapshot is not None:
+                    if has_tb_list_tok or pending_weekend_snapshot is not None:
                         snap = clone_state_snapshot(state)
                         snap["round_type"] = 1
                         snap["weekend_day"] = 0
@@ -1044,12 +1045,12 @@ def parse_weekend_turns_from_text(text: str):
                 # v0.10.0 修复买药后采样失真：
                 # 首次收到 team_building_list 记录买前 pre_shop_snapshot；
                 # 后续（包括买药/赌狗药结算后）持续刷新 pending_weekend_snapshot，确保 chosen_act 对照执行动作前真实状态！
-                if "team_building_list" in tok and pre_shop_snapshot is None:
+                if has_tb_list_tok and pre_shop_snapshot is None:
                     pre_snap = clone_state_snapshot(state)
                     pre_snap["round_type"] = 2
                     pre_snap["weekend_day"] = state.get("weekend_day", 1) or 1
                     pre_shop_snapshot = pre_snap
-                if "team_building_list" in tok or pending_weekend_snapshot is not None:
+                if has_tb_list_tok or pending_weekend_snapshot is not None:
                     snap = clone_state_snapshot(state)
                     snap["round_type"] = 2
                     snap["weekend_day"] = state.get("weekend_day", 1) or 1
@@ -1310,27 +1311,28 @@ def parse_run_all_from_text(text: str) -> tuple[list, dict, list, list]:
                     else:
                         turn_train_counts[k_tc] = max(prev_turn_tc.get(k_tc, 0), v_tc)
 
+            has_tb_list_tok = bool(re.search(r"\bteam_building_list\s*=", tok))
             if state.get("round_type") == 2:
                 bought_in_weekday = []
-                if "team_building_list" in tok and pre_shop_snapshot is None:
+                if has_tb_list_tok and pre_shop_snapshot is None:
                     pre_snap = clone_state_snapshot(state)
                     pre_snap["round_type"] = 2
                     pre_snap["weekend_day"] = state.get("weekend_day", 1) or 1
                     pre_shop_snapshot = pre_snap
-                if "team_building_list" in tok or pending_weekend_snapshot is not None:
+                if has_tb_list_tok or pending_weekend_snapshot is not None:
                     snap = clone_state_snapshot(state)
                     snap["round_type"] = 2
                     snap["weekend_day"] = state.get("weekend_day", 1) or 1
                     pending_weekend_snapshot = snap
             elif state.get("round_type") == 1:
                 if _is_weekday_outing_capture_ready(state):
-                    if "team_building_list" in tok and pre_shop_snapshot is None:
+                    if has_tb_list_tok and pre_shop_snapshot is None:
                         pre_snap = clone_state_snapshot(state)
                         pre_snap["round_type"] = 1
                         pre_snap["weekend_day"] = 0
                         pre_snap["weekday_outing"] = True
                         pre_shop_snapshot = pre_snap
-                    if "team_building_list" in tok or pending_weekend_snapshot is not None:
+                    if has_tb_list_tok or pending_weekend_snapshot is not None:
                         snap = clone_state_snapshot(state)
                         snap["round_type"] = 1
                         snap["weekend_day"] = 0
