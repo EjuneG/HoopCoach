@@ -75,7 +75,7 @@ const OBSERVE_ITEM_KEYS = new Set([
   "conflict_local",
   "payload",
 ]);
-const OBSERVE_KINDS = new Set(["unknown_id", "store_diff", "gasha_ocr", "gasha_diff"]);
+const OBSERVE_KINDS = new Set(["unknown_id", "store_diff", "store_ocr", "gasha_ocr", "gasha_diff"]);
 const CHAPTER_FAMILIES = new Set(["blizzard", "ch5", "other"]);
 const CLEAN_GRADES = new Set(["gold", "silver", "info_only"]);
 const OBSERVE_STAT_DELTA_KEYS = new Set(["101", "102", "103", "104", "105", "106"]);
@@ -84,6 +84,8 @@ const OBSERVE_INT_ARRAY_KEYS = new Set(["states_added", "trans_id_list"]);
 const OBSERVE_BOOL_KEYS = new Set([
   "price_clean",
   "known_probabilistic",
+  "is_probabilistic",
+  "uses_store_ppa",
   "clean_stat",
   "clean_ps",
   "has_cashback",
@@ -96,12 +98,16 @@ const OBSERVE_INT_KEYS = new Set([
   "round",
   "price",
   "price_paid",
+  "orig_price",
   "gold_delta",
+  "gold_gain",
   "ps_delta",
   "ps_before",
   "ps_after",
   "ps_cap",
   "max_ps_delta",
+  "ps",
+  "max_ps",
   "ppa_bucket",
   "ppa_pct",
   "eff66_s2",
@@ -109,6 +115,11 @@ const OBSERVE_INT_KEYS = new Set([
   "mult_den",
   "base_lo",
   "base_hi",
+  "gain",
+  "gain_min",
+  "gain_max",
+  "stat",
+  "per_stat",
   "inferred_stat",
   "inferred_per_stat_lo",
   "inferred_per_stat_hi",
@@ -119,7 +130,7 @@ const OBSERVE_INT_KEYS = new Set([
   "upgrade_tier",
 ]);
 const OBSERVE_ENTITY_KINDS = new Set(["event", "state", "equip"]);
-const OBSERVE_FREE_TEXT_KEYS = new Set(["local_conflict_reason", "title", "reason"]);
+const OBSERVE_FREE_TEXT_KEYS = new Set(["local_conflict_reason", "name", "title", "reason"]);
 const OBSERVE_PAYLOAD_ALLOWED_KEYS = new Set([
   ...OBSERVE_MAP_KEYS,
   ...OBSERVE_INT_ARRAY_KEYS,
@@ -128,6 +139,8 @@ const OBSERVE_PAYLOAD_ALLOWED_KEYS = new Set([
   "confidence",
   "local_expected",
   "entity_kind",
+  "cat",
+  "mode",
   "inferred_mode",
   "tier_color",
   ...OBSERVE_FREE_TEXT_KEYS,
@@ -170,11 +183,14 @@ const OVERLAY_STORE_ITEM_KEYS = new Set([
   "ps",
   "max_ps",
   "gain",
+  "gain_min",
+  "gain_max",
   "mode",
   "stat",
   "per_stat",
   "ppa_bucket",
   "uses_store_ppa",
+  "is_probabilistic",
   "tier",
   "desc",
 ]);
@@ -1779,9 +1795,15 @@ function validateObservePayloadField(key, val) {
     }
     return null;
   }
-  if (key === "inferred_mode") {
+  if (key === "cat") {
+    if (typeof val !== "string" || !OVERLAY_STORE_CATS.has(val)) {
+      return "payload_invalid_cat";
+    }
+    return null;
+  }
+  if (key === "mode" || key === "inferred_mode") {
     if (typeof val !== "string" || !OVERLAY_STORE_MODES.has(val)) {
-      return "payload_invalid_inferred_mode";
+      return `payload_invalid_${key}`;
     }
     return null;
   }
@@ -1792,7 +1814,8 @@ function validateObservePayloadField(key, val) {
     return null;
   }
   if (OBSERVE_FREE_TEXT_KEYS.has(key)) {
-    if (!isCleanDictText(val, 120)) {
+    const maxLen = key === "name" ? 40 : 120;
+    if (!isCleanDictText(val, maxLen)) {
       return `payload_unsafe_or_long_string:${key}`;
     }
     return null;
@@ -1922,8 +1945,10 @@ function validateStoreItemEntry(entry) {
         clean[k] = v;
         break;
       case "gain":
+      case "gain_min":
+      case "gain_max":
         if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > 1000) {
-          return { ok: false, error: "invalid_store_item_gain" };
+          return { ok: false, error: `invalid_store_item_${k}` };
         }
         clean[k] = v;
         break;
@@ -1957,6 +1982,12 @@ function validateStoreItemEntry(entry) {
         }
         clean[k] = v;
         break;
+      case "is_probabilistic":
+        if (typeof v !== "boolean") {
+          return { ok: false, error: "invalid_store_item_is_probabilistic" };
+        }
+        clean[k] = v;
+        break;
       case "tier":
         if (typeof v !== "string" || !OVERLAY_STORE_TIERS.has(v)) {
           return { ok: false, error: "invalid_store_item_tier" };
@@ -1981,6 +2012,13 @@ function validateStoreItemEntry(entry) {
   }
   if (clean.name === undefined) {
     clean.name = "";
+  }
+  if (
+    clean.gain_min !== undefined &&
+    clean.gain_max !== undefined &&
+    clean.gain_min > clean.gain_max
+  ) {
+    return { ok: false, error: "invalid_store_item_gain_range" };
   }
   if (clean.mode === "single" && !(typeof clean.stat === "number" && clean.stat >= 101 && clean.stat <= 106)) {
     return { ok: false, error: "invalid_store_item_single_stat" };

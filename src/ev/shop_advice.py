@@ -5,9 +5,11 @@ ev/shop_advice.py — 商店单项采购建议、岚山补货排序与决赛清�
 
 from __future__ import annotations
 
+from math import comb, erf, exp, pi, sqrt
 from typing import Optional
 
 from coach_catalogs import (
+    BLIZZARD_LAMP_EQUIP_ID,
     BLIZZARD_STORE_FREE_GIFT_ID,
     BLIZZARD_STORE_FREE_GIFT_THRESHOLD,
     get_char_rec_stats,
@@ -27,6 +29,7 @@ from .primitives import (
     calc_blizzard_cycle_expected_dppa,
     clean_store_item_display_name,
     cmd_has_companion_npc,
+    count_maxed_crit_cards,
     count_training_days_in_window,
     get_blizzard_shop_cycle_refresh_round,
     get_blizzard_store_eff_ppa,
@@ -38,7 +41,9 @@ from .primitives import (
     has_doumeki_in_lineup,
     has_pending_blizzard_shop_ppa_growth,
     is_match_day_round,
+    is_non_crit_equip,
     is_store_item_buyable,
+    trammel_comp_increment,
 )
 from .strategy import (
     fast_strategy_archetype,
@@ -46,7 +51,7 @@ from .strategy import (
     get_passive_sat_allowance,
     get_weekday_gold_reserve,
 )
-from .facility import calc_shop_facility_book_p5_ev
+from .facility import calc_shop_facility_book_p5_ev, eval_single_card_trammel_gain_ev
 from .stamina import (
     calc_stamina_potential_delta,
     calc_weekday_shop_potion_reserve,
@@ -54,6 +59,7 @@ from .stamina import (
 )
 from .keep_gold import calc_keep_gold_ev
 from .shop_core import (
+    advance_bond_trammel_dist,
     arashiyama_restock_bonus_pct,
     calc_arashiyama_bundle_restock_bonus,
     calc_arashiyama_item_chain_metrics,
@@ -61,6 +67,7 @@ from .shop_core import (
     calc_hinata_buy3_rebate,
     calc_shop_bond_item_ev,
     calc_shop_stat_item_ev,
+    calc_shop_stat_tie_score,
     can_item_consume_arashiyama_slot,
     estimate_arashiyama_full_clear_cost,
     estimate_potion_stat_ev,
@@ -69,13 +76,442 @@ from .shop_core import (
     get_blizzard_deferred_cash_gift_pool,
     get_hinata_rebate_cap,
     get_shelf_item_restock_effect_pct,
+    get_shop_bond_gain_branches,
     gold_after_store_buy_with_hinata,
     is_recommended_free_store_item,
     is_shirakami_special_store_item,
     is_store_item_arashiyama_restockable,
     resolve_shirakami_store_item_name,
+    sim_arashiyama_bond_restock_step_evs,
 )
 from .blizzard import calc_blizzard_buy5_marginal_ev
+
+
+def _remaining_shop_cycle_weekday_trains(state: Optional[dict]) -> int:
+    """计算当前回合到本轮商店刷店/关店前还剩多少次平日训练回合（周末/比赛日/刷店末日返回 0）。"""
+    if not isinstance(state, dict):
+        return 0
+    exp_r = infer_exp_round(state)
+    if exp_r <= 0 or is_match_day_round(state, exp_r):
+        return 0
+    if is_blizzard_chapter(state):
+        if exp_r in (9, 44) or exp_r >= 45:
+            return 0
+        wd_rounds = blizzard_weekday_rounds_for_state(state)
+        if exp_r not in wd_rounds:
+            return 0
+        refresh_r = get_blizzard_shop_cycle_refresh_round(state)
+        return sum(1 for r in wd_rounds if exp_r <= r < refresh_r)
+    wd_rounds_ch5 = tuple(
+        r for r in range(1, 47)
+        if (r <= 42 and (((r - 1) % 7) in (1, 2, 3, 4) or r in (1, 22))) or r in (44, 46)
+    )
+    if exp_r not in wd_rounds_ch5:
+        return 0
+    refresh_r_ch5 = 9 if exp_r <= 9 else ((((exp_r - 1) // 7) + 1) * 7 if exp_r <= 42 else 48)
+    return sum(1 for r in wd_rounds_ch5 if exp_r <= r < refresh_r_ch5)
+
+
+def calc_shop_bond_early_buy_metrics(
+    iid: int,
+    price: int,
+    ev_now: float,
+    gold_opp: float,
+    state: dict,
+    *,
+    trammel_override: Optional[dict] = None,
+    strategy: Optional[dict] = None,
+) -> dict:
+    """
+    确定性量化「今天（周中）立刻买器材手册」vs「拖到本轮周末（刷店前夜）排在属性书后再买」的真实时序收益差：
+    - 实机 3 份日志证实 bond 手册不吃 store_ppa（延迟无涨幅），拖过 d 次平日训练既缩减剩余收割回合，
+      又会被自然训练点击提前冲高/碰撞满熟造成熟练度溢出蒸发；
+    - 对每张未满卡按二项分布 Binomial(d, q_i) 精确展开 k=0..d，结合等待弃权期权 E[max(0, EV_wknd - gold_opp)]
+      算出无偏且严格 <= (ev_now - gold_opp) 的早买净优势 early_adv_ev（仅用于周中挤槽时序抉择，绝不双计入绝对 EV）。
+    """
+    d_rem = _remaining_shop_cycle_weekday_trains(state)
+    rem_turns = get_remaining_trains(state)
+    raw_net_now = float(ev_now) - float(gold_opp)
+    if d_rem <= 0 or rem_turns <= 0 or raw_net_now <= 0.0:
+        return {
+            "d_rem_wd": d_rem,
+            "delayed_ev_mean": round(float(ev_now), 1),
+            "defer_wknd_net_ev": round(max(0.0, raw_net_now), 1),
+            "early_adv_ev": 0.0,
+        }
+
+    rem_after = max(0, rem_turns - d_rem)
+    if rem_after <= 0:
+        return {
+            "d_rem_wd": d_rem,
+            "delayed_ev_mean": 0.0,
+            "defer_wknd_net_ev": 0.0,
+            "early_adv_ev": round(max(0.0, raw_net_now), 1),
+        }
+
+    w_strat = (strategy or {}).get("weights") or {}
+    q_default = min(0.95, max(0.05, float(w_strat.get("equip_card_click_rate", 0.24))))
+    raw_map = trammel_override if trammel_override is not None else (
+        state.get("supactor_trammel") or state.get("supactor_card_trammel") or {}
+    )
+    if not raw_map:
+        ratio_r = rem_after / max(1.0, float(rem_turns))
+        mu_fb = float(ev_now) * ratio_r
+        defer_fb = max(0.0, mu_fb - float(gold_opp))
+        return {
+            "d_rem_wd": d_rem,
+            "delayed_ev_mean": round(mu_fb, 1),
+            "defer_wknd_net_ev": round(defer_fb, 1),
+            "early_adv_ev": round(max(0.0, raw_net_now - defer_fb), 1),
+        }
+
+    card_to_cfg = state.get("supactor_card_to_cfg", {})
+    step_click = 20 if 421 in (state.get("active_states") or set()) else 13
+    g_base_eff, g_up_eff, p_up = get_shop_bond_gain_branches(iid, state, include_shelf_restock=True)
+    is_bliz = is_blizzard_chapter(state)
+    cid_b = int(state.get("chapter_cfg_id", 7) or 7)
+    raw_lamp_lv = state.get("lamp_awake_level")
+    q_lamp = 0.25 if (raw_lamp_lv is not None and int(raw_lamp_lv) <= 1) else 0.45
+
+    # 估算经过 d_rem 次自然训练后的期望已满暴击卡数（作为竞争折扣基线）
+    m_eff_delayed = float(count_maxed_crit_cards(raw_map, card_to_cfg, state=state))
+    for k_id, cur_t in raw_map.items():
+        cfg_id = int(card_to_cfg.get(k_id, k_id))
+        cur_v = min(100, max(0, int(cur_t or 0)))
+        if cur_v >= 100 or is_non_crit_equip(cfg_id, state):
+            continue
+        for k_hit in range(1, d_rem + 1):
+            if cur_v + step_click * k_hit >= 100:
+                pr_k = comb(d_rem, k_hit) * (q_default ** k_hit) * ((1.0 - q_default) ** (d_rem - k_hit))
+                m_eff_delayed += pr_k
+
+    ordered_items = sorted(
+        raw_map.items(),
+        key=lambda kv: (
+            1 if is_non_crit_equip(int(card_to_cfg.get(kv[0], kv[0])), state) else 0,
+            -min(100, max(0, int(kv[1] or 0))),
+        ),
+    )
+
+    mu_tot = 0.0
+    var_tot = 0.0
+    m_run = m_eff_delayed
+    for k_id, cur_t in ordered_items:
+        cfg_id = int(card_to_cfg.get(k_id, k_id))
+        cur_v = min(100, max(0, int(cur_t or 0)))
+        if cur_v >= 100:
+            continue
+        q_i = q_lamp if (is_bliz and cid_b == 6 and cfg_id == BLIZZARD_LAMP_EQUIP_ID) else q_default
+        mean_i = 0.0
+        sq_i = 0.0
+        inc_i = 0.0
+        for k_hit in range(d_rem + 1):
+            pr_k = comb(d_rem, k_hit) * (q_i ** k_hit) * ((1.0 - q_i) ** (d_rem - k_hit))
+            if pr_k <= 1e-9:
+                continue
+            v_after = min(100, cur_v + step_click * k_hit)
+            if v_after >= 100:
+                ev_k = 0.0
+            else:
+                eff_gb = min(g_base_eff, 100 - v_after)
+                ev_b, _ = eval_single_card_trammel_gain_ev(
+                    cfg_id, v_after, eff_gb, rem_after, state, w_strat,
+                    already_maxed_crit_cnt=m_run,
+                    whistle_70_ev=8.0, whistle_100_ev=10.0,
+                    strategy=strategy,
+                )
+                if p_up > 0.0 and g_up_eff > g_base_eff:
+                    eff_gu = min(g_up_eff, 100 - v_after)
+                    ev_u, _ = eval_single_card_trammel_gain_ev(
+                        cfg_id, v_after, eff_gu, rem_after, state, w_strat,
+                        already_maxed_crit_cnt=m_run,
+                        whistle_70_ev=8.0, whistle_100_ev=10.0,
+                        strategy=strategy,
+                    )
+                    ev_k = max(ev_b, (1.0 - p_up) * ev_b + p_up * ev_u)
+                else:
+                    ev_k = ev_b
+                inc_i += pr_k * trammel_comp_increment(cfg_id, v_after, eff_gb, state=state)
+            mean_i += pr_k * ev_k
+            sq_i += pr_k * ev_k * ev_k
+        mu_tot += mean_i
+        var_tot += max(0.0, sq_i - mean_i * mean_i)
+        m_run += inc_i
+
+    sigma_tot = sqrt(max(0.0, var_tot))
+    diff_g = mu_tot - float(gold_opp)
+    if sigma_tot > 1e-6:
+        z = diff_g / sigma_tot
+        phi = exp(-0.5 * z * z) / sqrt(2.0 * pi)
+        cdf = 0.5 * (1.0 + erf(z / sqrt(2.0)))
+        defer_net = max(0.0, diff_g * cdf + sigma_tot * phi)
+    else:
+        defer_net = max(0.0, diff_g)
+
+    early_adv = max(0.0, raw_net_now - defer_net)
+    return {
+        "d_rem_wd": d_rem,
+        "delayed_ev_mean": round(mu_tot, 1),
+        "defer_wknd_net_ev": round(defer_net, 1),
+        "early_adv_ev": round(early_adv, 1),
+    }
+
+
+def calc_arashiyama_bond_net_option_ev(
+    iid: int,
+    price: int,
+    state: dict,
+    *,
+    trammel_override: Optional[dict] = None,
+    strategy: Optional[dict] = None,
+    rem_total_override: Optional[int] = None,
+    expected_dppa: Optional[dict] = None,
+) -> dict:
+    """
+    岚山吟子（1041）对器材手册（cat=='bond'）的双向统一期权估值：
+      ΔV_Arashi(x) = p1 * (E[U(1, R-1, 0, T1)] - V_other(R, 0))
+    - 正外部性（ΔV > 0）：早中期全员低熟、补出来的第 2/3 本手册净收益高于被挤出的边际属性书槽位时，
+      触发岚山补货本身就是正加分项；
+    - 零外部性（ΔV == 0）：货架未满 6 槽（空槽）且第 2 本手册已不值钱时，精确归 0；
+    - 负外部性（ΔV < 0）：满货架高价属性书竞争且第 2 本手册不如边际属性书时，精确退化为净挤槽机会成本。
+    """
+    empty = {
+        "net_delta_ev": 0.0,
+        "raw_slot_opp_ev": 0.0,
+        "self_chain_ev": 0.0,
+        "net_slot_loss_ev": 0.0,
+        "expected_extra_buys": 0.0,
+    }
+    if not isinstance(state, dict) or int(iid or 0) <= 0:
+        return empty
+    prof = get_arashiyama_restock_profile(state)
+    if not prof.get("active"):
+        return empty
+    rem_total = int(prof.get("rem_total", 0) or 0) if rem_total_override is None else max(0, int(rem_total_override))
+    if rem_total <= 0:
+        return empty
+
+    iid_i = int(iid)
+    p_eff = max(0, int(price or 0))
+    store_items = state.get("store_items") or []
+    shelf_it = None
+    for sit in store_items:
+        if isinstance(sit, dict) and int(sit.get("id", 0) or 0) == iid_i:
+            shelf_it = sit
+            break
+    if shelf_it is None:
+        shelf_it = {"id": iid_i, "price": p_eff, "num": 1}
+    if not can_item_consume_arashiyama_slot(shelf_it, state, profile=prof):
+        return empty
+
+    strat_eff = strategy if strategy is not None else get_default_strategy()
+    per_cap = int(prof.get("per_item_cap", 2) or 2)
+    first_guar = bool(prof.get("first_guaranteed", False))
+    base_p = float(prof.get("base_prob", 0.75) or 0.75)
+    cur_r = int((prof.get("restock_tbl") or {}).get(iid_i, 0) or 0)
+    if cur_r >= per_cap:
+        return empty
+
+    p1 = 1.0 if (cur_r == 0 and first_guar) else base_p
+    dppa_map = expected_dppa if expected_dppa is not None else calc_blizzard_cycle_expected_dppa(state)
+    b_cycle = _estimate_arashi_cycle_budget(state, store_items, p_eff)
+
+    exp_r = infer_exp_round(state)
+    cid = int(state.get("chapter_cfg_id", 7) or 7)
+    is_clearance = bool((is_blizzard_chapter(state) and ((cid == 7 and exp_r >= 43) or (cid == 6 and exp_r >= 48))) or exp_r >= 48)
+    gold_now = max(0, int(state.get("gold", 0) or 0))
+    hard_gold_reserve, _ = get_weekday_gold_reserve(state, strategy=strat_eff)
+    gold_task = state.get("active_gold_task")
+    has_gold_task = bool(
+        gold_task
+        and gold_task.get("status") == 1
+        and exp_r <= int(gold_task.get("deadline_round", 31) or 31)
+    )
+    arch_key_b, _, _ = fast_strategy_archetype(strat_eff)
+    week_no = min(7, (max(1, exp_r) - 1) // 7 + 1)
+
+    _kg_cache: dict[float, float] = {}
+
+    def _kg_fn(g_val: float) -> float:
+        gk = round(max(0.0, float(g_val)), 2)
+        cv = _kg_cache.get(gk)
+        if cv is None:
+            cv = calc_keep_gold_ev(gk, state, strategy=strat_eff)
+            _kg_cache[gk] = cv
+        return cv
+
+    def _bond_gold_opp(g_ref: int) -> float:
+        if p_eff <= 0:
+            return 0.0
+        if arch_key_b == "training":
+            if week_no <= 4:
+                u_g = 0.40 if g_ref >= 240 else 0.48
+            elif week_no <= 6:
+                u_g = 0.32 if g_ref >= 240 else 0.38
+            else:
+                u_g = 0.25
+            return float(p_eff) * u_g
+        return max(0.0, _kg_fn(float(g_ref)) - _kg_fn(float(max(0, g_ref - p_eff))))
+
+    picked_other, bud_rem_other = (
+        _build_arashi_shelf_restock_plan(
+            state,
+            store_items,
+            b_cycle,
+            rem_total,
+            prof=prof,
+            strategy=strat_eff,
+            dppa_map=dppa_map,
+            exclude_ids={iid_i},
+            keep_gold_fn=_kg_fn,
+            is_clearance=is_clearance,
+        )
+        if b_cycle > 0
+        else ([], 0)
+    )
+
+    v_other_cache: dict[tuple[int, int], float] = {}
+
+    def _v_other(cap_r: int, extra_spent: int) -> float:
+        if cap_r <= 0 or not picked_other:
+            return 0.0
+        eff_bud = max(0, int(bud_rem_other) - max(0, int(extra_spent)))
+        if eff_bud <= 0:
+            return 0.0
+        ck = (int(cap_r), eff_bud)
+        val = v_other_cache.get(ck)
+        if val is None:
+            val = _eval_arashi_plan_value(
+                picked_other,
+                eff_bud,
+                cap_r,
+                state,
+                prof=prof,
+                keep_gold_fn=_kg_fn,
+                is_clearance=is_clearance,
+            )
+            v_other_cache[ck] = val
+        return val
+
+    v0 = _v_other(rem_total, 0)
+    v_after1 = _v_other(rem_total - 1, 0)
+    raw_slot_opp = p1 * max(0.0, v0 - v_after1)
+
+    if is_clearance or get_remaining_trains(state) <= 0:
+        return {
+            "net_delta_ev": round(-raw_slot_opp, 1),
+            "raw_slot_opp_ev": round(raw_slot_opp, 1),
+            "self_chain_ev": 0.0,
+            "net_slot_loss_ev": round(raw_slot_opp, 1),
+            "expected_extra_buys": 0.0,
+        }
+
+    raw_tmap = trammel_override if trammel_override is not None else (
+        state.get("supactor_trammel") or state.get("supactor_card_trammel") or {}
+    )
+    if not raw_tmap:
+        return {
+            "net_delta_ev": round(-raw_slot_opp, 1),
+            "raw_slot_opp_ev": round(raw_slot_opp, 1),
+            "self_chain_ev": 0.0,
+            "net_slot_loss_ev": round(raw_slot_opp, 1),
+            "expected_extra_buys": 0.0,
+        }
+
+    g_base_now, g_up_now, p_up_now = get_shop_bond_gain_branches(iid_i, state, include_shelf_restock=True)
+    g_base_fut, g_up_fut, p_up_fut = get_shop_bond_gain_branches(iid_i, state, include_shelf_restock=False)
+    init_tram = {k: min(100, max(0, int(v or 0))) for k, v in raw_tmap.items()}
+    dist_1 = advance_bond_trammel_dist([(1.0, init_tram)], g_base_now, g_up_now, p_up_now)
+
+    bond_ev_cache: dict[tuple[tuple, ...], float] = {}
+
+    def _eval_bond_tm(tm: dict) -> float:
+        if all(int(v) >= 100 for v in tm.values()):
+            return 0.0
+        ck = tuple(sorted(tm.items()))
+        val = bond_ev_cache.get(ck)
+        if val is None:
+            val = float(
+                calc_shop_bond_item_ev(
+                    iid_i,
+                    p_eff,
+                    state,
+                    trammel_override=tm,
+                    strategy=strat_eff,
+                    include_shelf_restock=False,
+                ).get("ev", 0.0)
+                or 0.0
+            )
+            bond_ev_cache[ck] = val
+        return val
+
+    def _eval_restock_node(
+        step_idx: int,
+        rem_slots_after: int,
+        extra_spent: int,
+        tm: dict,
+        gold_cur: int,
+    ) -> tuple[float, float]:
+        val_skip = _v_other(rem_slots_after, extra_spent)
+        if has_gold_task:
+            return val_skip, 0.0
+        # 本周期剩余可用预算须够买下这本补货手册且不击穿底仓
+        avail_cycle_rem = b_cycle - extra_spent
+        if p_eff > 0 and (avail_cycle_rem < p_eff + hard_gold_reserve):
+            return val_skip, 0.0
+        ev_s = _eval_bond_tm(tm)
+        if ev_s <= 0.0:
+            return val_skip, 0.0
+        g_ref_s = max(gold_cur, avail_cycle_rem) if gold_cur < p_eff else gold_cur
+        g_opp_s = _bond_gold_opp(g_ref_s)
+        net_s = ev_s - g_opp_s
+        if net_s <= 0.0:
+            return val_skip, 0.0
+
+        nxt_spent = extra_spent + p_eff
+        nxt_gold = max(0, gold_cur - p_eff)
+        can_retrigger = (rem_slots_after > 0) and ((cur_r + step_idx) < per_cap)
+        if can_retrigger:
+            nxt_dist = advance_bond_trammel_dist([(1.0, tm)], g_base_fut, g_up_fut, p_up_fut)
+            val_trig = 0.0
+            buys_trig = 0.0
+            for pr_n, tm_n in nxt_dist:
+                if pr_n <= 1e-9:
+                    continue
+                v_n, b_n = _eval_restock_node(step_idx + 1, rem_slots_after - 1, nxt_spent, tm_n, nxt_gold)
+                val_trig += pr_n * v_n
+                buys_trig += pr_n * b_n
+            val_notrig = _v_other(rem_slots_after, nxt_spent)
+            val_buy = net_s + (1.0 - base_p) * val_notrig + base_p * val_trig
+            buys_buy = 1.0 + base_p * buys_trig
+        else:
+            val_buy = net_s + _v_other(rem_slots_after, nxt_spent)
+            buys_buy = 1.0
+
+        if val_buy > val_skip + 1e-6:
+            return val_buy, buys_buy
+        return val_skip, 0.0
+
+    u1_val = 0.0
+    u1_buys = 0.0
+    gold_after_1 = max(0, gold_now - p_eff)
+    for pr_1, tm_1 in dist_1:
+        if pr_1 <= 1e-9:
+            continue
+        v_1, b_1 = _eval_restock_node(1, rem_total - 1, 0, tm_1, gold_after_1)
+        u1_val += pr_1 * v_1
+        u1_buys += pr_1 * b_1
+
+    net_delta = p1 * (u1_val - v0)
+    self_chain = max(0.0, net_delta + raw_slot_opp)
+    net_slot_loss = max(0.0, -net_delta)
+    return {
+        "net_delta_ev": round(net_delta, 1),
+        "raw_slot_opp_ev": round(raw_slot_opp, 1),
+        "self_chain_ev": round(self_chain, 1),
+        "net_slot_loss_ev": round(net_slot_loss, 1),
+        "expected_extra_buys": round(p1 * u1_buys, 2),
+    }
 
 
 def eval_shop_bond_buy_advice(
@@ -84,12 +520,16 @@ def eval_shop_bond_buy_advice(
     state: dict,
     trammel_override: dict = None,
     strategy: Optional[dict] = None,
+    *,
+    include_arashiyama: bool = True,
 ) -> dict:
     """
-    统一商店『器材手册 / + / ++』(1113/1111/1112) 的平日/HUD/顶栏购买建议判据（v0.10.2）：
-    - 动态按周次与金币余量计算真实金币机会成本（W1~W4: 0.48/0.40 EV/金，W5~W6: 0.38/0.32 EV/金），
-      未达标 650 金任务或买完将跌破本周 120 金彩蛋笔记底仓时自动暂缓推荐；
-    - 要求单位性价比 ev/price 与净赚 net_ev 双重达标，禁止单卡满彩或推哨跨线绕过亏本校验。
+    统一商店『器材手册 / + / ++』(1113/1111/1112 / 雪原 31045/31043/31044) 的平日/HUD/顶栏购买建议判据：
+    - 训练流保持老常数边际金价与传统安全垫（ch5 严守 0 漂移）；
+    - 非训练流（商店/扭蛋/小游戏）使用真实非线性留金差分 calc_keep_gold_ev，并接入 1041 岚山双向期权净外部性
+      （自身低熟连补为正加分、空槽归零、满货架挤占高优书槽位为负成本），消除旧版双重扣分门槛与周初误拦；
+    - 存在岚山净挤槽代价（arashi_delta_ev < 0）且处于本轮刷店前平日时，叠加早买时序复利护栏：
+      若拖到周日排在属性书后 0 槽损再买更赚，则周中大方留槽延后（供 weekday_shop 视早清成本择优）。
     """
     b_info = calc_shop_bond_item_ev(iid, price, state, trammel_override=trammel_override, strategy=strategy)
     ev = float(b_info.get("ev", 0.0) or 0.0)
@@ -124,28 +564,94 @@ def eval_shop_bond_buy_advice(
         )
         gold_unit_ev = round(gold_opp / p, 3)
 
-    net_ev = round(ev - gold_opp, 1)
-    has_milestone = (
-        (int(b_info.get("maxed_new", 0) or 0) > 0)
+    raw_net_ev = round(ev - gold_opp, 1)
+    arashi_opt = (
+        calc_arashiyama_bond_net_option_ev(
+            iid,
+            int(price or 0),
+            state,
+            trammel_override=trammel_override,
+            strategy=strategy,
+        )
+        if (include_arashiyama and int(b_info.get("eff_total", 0) or 0) > 0)
+        else {
+            "net_delta_ev": 0.0,
+            "raw_slot_opp_ev": 0.0,
+            "self_chain_ev": 0.0,
+            "net_slot_loss_ev": 0.0,
+            "expected_extra_buys": 0.0,
+        }
+    )
+    arashi_delta_ev = float(arashi_opt.get("net_delta_ev", 0.0) or 0.0)
+    net_ev = round(raw_net_ev + arashi_delta_ev, 1)
+
+    has_milestone = bool(
+        b_info.get("has_milestone")
+        or (int(b_info.get("maxed_new", 0) or 0) > 0)
         or ("哨➔" in str(b_info.get("tag") or ""))
         or ("灯➔" in str(b_info.get("tag") or ""))
     )
 
+    early_adv_ev = 0.0
+    defer_wknd_net_ev = max(0.0, raw_net_ev)
+    deferred_for_arashiyama = False
     recommend = False
     level = ""
     if int(b_info.get("eff_total", 0) or 0) > 0 and not has_gold_task and not breaks_reserve:
-        if ev_per_gold >= 0.90 and net_ev >= 25.0:
-            recommend = True
-            level = "必买"
-        elif (ev_per_gold >= 0.65 and net_ev >= 14.0) or (has_milestone and ev_per_gold >= 0.62 and net_ev >= 8.0):
-            recommend = True
-            level = "推荐"
+        if arch_key_bond == "training":
+            if ev_per_gold >= 0.90 and net_ev >= 25.0:
+                recommend = True
+                level = "必买"
+            elif (ev_per_gold >= 0.65 and net_ev >= 14.0) or (has_milestone and ev_per_gold >= 0.62 and net_ev >= 8.0):
+                recommend = True
+                level = "推荐"
+            if arashi_delta_ev < 0.0:
+                early_m = calc_shop_bond_early_buy_metrics(
+                    iid, int(price or 0), ev, gold_opp, state,
+                    trammel_override=trammel_override, strategy=strategy,
+                )
+                early_adv_ev = float(early_m["early_adv_ev"])
+                defer_wknd_net_ev = float(early_m["defer_wknd_net_ev"])
+                if recommend and early_m["d_rem_wd"] >= 1 and net_ev < (defer_wknd_net_ev + 1.0):
+                    recommend = False
+                    level = ""
+                    deferred_for_arashiyama = True
+                elif (not recommend) and ((ev_per_gold >= 0.65 and raw_net_ev >= 14.0) or (has_milestone and ev_per_gold >= 0.62 and raw_net_ev >= 8.0)):
+                    deferred_for_arashiyama = True
+        else:
+            min_rec_req = 1.5 if has_milestone else 3.0
+            if net_ev >= 18.0 or (ev_per_gold >= 1.15 and net_ev >= 12.0):
+                recommend = True
+                level = "必买"
+            elif net_ev >= min_rec_req:
+                recommend = True
+                level = "推荐"
+
+            if arashi_delta_ev < 0.0:
+                early_m = calc_shop_bond_early_buy_metrics(
+                    iid, int(price or 0), ev, gold_opp, state,
+                    trammel_override=trammel_override, strategy=strategy,
+                )
+                early_adv_ev = float(early_m["early_adv_ev"])
+                defer_wknd_net_ev = float(early_m["defer_wknd_net_ev"])
+                if recommend and early_m["d_rem_wd"] >= 1 and net_ev < (defer_wknd_net_ev + 1.0):
+                    recommend = False
+                    level = ""
+                    deferred_for_arashiyama = True
+                elif (not recommend) and raw_net_ev >= min_rec_req:
+                    deferred_for_arashiyama = True
 
     return {
         "recommend": recommend,
         "level": level,
         "ev": ev,
         "net_ev": net_ev,
+        "raw_net_ev": raw_net_ev,
+        "arashi_delta_ev": arashi_delta_ev,
+        "arashi_opt": arashi_opt,
+        "early_adv_ev": early_adv_ev,
+        "defer_wknd_net_ev": defer_wknd_net_ev,
+        "deferred_for_arashiyama": deferred_for_arashiyama,
         "ev_per_gold": round(ev_per_gold, 2),
         "gold_unit_ev": gold_unit_ev,
         "b_info": b_info,
@@ -401,27 +907,38 @@ def _build_arashi_shelf_restock_plan(
         if is_shira_free or sid in SHIRAKAMI_SUPER_DRINK_PS or sid in SHIRAKAMI_SPECIAL_DRINK_PS:
             continue
         s_meta = get_store_item_meta(sid, state)
+        is_bond_comp = bool((not is_clearance) and isinstance(s_meta, dict) and s_meta.get("cat") == "bond")
         is_stat_comp = bool(is_shira_sp or (isinstance(s_meta, dict) and s_meta.get("cat") == "stat"))
-        if not is_stat_comp:
+        if not is_stat_comp and not is_bond_comp:
             continue
         if is_shira_sp:
             u_ev_now = 95.0
             cat_s = "special"
+        elif is_bond_comp:
+            u_ev_now = float(calc_shop_bond_item_ev(sid, s_price, state, strategy=strategy).get("ev", 0.0) or 0.0)
+            cat_s = "bond"
         else:
             u_ev_now = float(calc_shop_stat_item_ev(sid, state, strategy, cnt=1).get("ev", 0.0) or 0.0)
             cat_s = "stat"
         if u_ev_now <= 0.0:
             continue
-        u_ev_wknd, _ = _scale_stat_ev_by_expected_dppa(
-            u_ev_now, state, is_shira_sp=is_shira_sp, meta=s_meta, dppa_map=dppa_map
-        )
-        obs_pct = get_shelf_item_restock_effect_pct(sid, state)
-        raw_wknd = u_ev_wknd / (1.0 + obs_pct / 100.0) if obs_pct > 0 else u_ev_wknd
-        next_b_pct = arashiyama_restock_bonus_pct(cur_r + 1, prof)
-        next_ev_wknd = raw_wknd * (1.0 + next_b_pct / 100.0)
+        if is_bond_comp:
+            u_ev_wknd = u_ev_now
+            next_steps_b = sim_arashiyama_bond_restock_step_evs(
+                sid, s_price, max(1, int(sit.get("num", 1) or 1)), 1, state, strategy=strategy
+            )
+            next_ev_wknd = float(next_steps_b[0]) if next_steps_b else 0.0
+        else:
+            u_ev_wknd, _ = _scale_stat_ev_by_expected_dppa(
+                u_ev_now, state, is_shira_sp=is_shira_sp, meta=s_meta, dppa_map=dppa_map
+            )
+            obs_pct = get_shelf_item_restock_effect_pct(sid, state)
+            raw_wknd = u_ev_wknd / (1.0 + obs_pct / 100.0) if obs_pct > 0 else u_ev_wknd
+            next_b_pct = arashiyama_restock_bonus_pct(cur_r + 1, prof)
+            next_ev_wknd = raw_wknd * (1.0 + next_b_pct / 100.0)
         init_net = u_ev_wknd - float(s_price) * eff_opp
         slot_net = next_ev_wknd - float(s_price) * eff_opp
-        if slot_net <= 0.0 or (init_net <= 0.0 and not prof.get("has_hk2")):
+        if slot_net <= 0.0 or (init_net <= 0.0 and (is_bond_comp or not prof.get("has_hk2"))):
             continue
         if s_price > total_budget:
             continue
@@ -435,6 +952,7 @@ def _build_arashi_shelf_restock_plan(
             "slot_net": slot_net,
             "roi": (slot_net / float(s_price)) if s_price > 0 else 999.0,
             "rem_i": max(0, per_cap - cur_r),
+            "tie_score": 0.0 if (is_shira_sp or is_bond_comp) else calc_shop_stat_tie_score(sid, state),
         })
 
     if not cands:
@@ -446,9 +964,15 @@ def _build_arashi_shelf_restock_plan(
     )
     is_gold_tight = (not prof.get("has_hk2")) and (total_budget < full_need)
     if is_gold_tight:
-        cands.sort(key=lambda c: (1 if c["cat"] == "special" else 0, c["roi"], c["slot_net"], -c["price"]), reverse=True)
+        cands.sort(
+            key=lambda c: (1 if c["cat"] == "special" else 0, c["roi"], c["slot_net"], -c["price"], c["tie_score"]),
+            reverse=True,
+        )
     else:
-        cands.sort(key=lambda c: (1 if c["cat"] == "special" else 0, c["slot_net"], c["unit_ev"], c["price"]), reverse=True)
+        cands.sort(
+            key=lambda c: (1 if c["cat"] == "special" else 0, c["slot_net"], c["unit_ev"], c["price"], c["tie_score"]),
+            reverse=True,
+        )
 
     first_guar = bool(prof.get("first_guaranteed", False))
     base_p = float(prof.get("base_prob", 0.75) or 0.75)
@@ -866,6 +1390,7 @@ def eval_arashiyama_midweek_early_drain(
             is_restockable=True,
             stock_num=max(1, int(sit.get("num", 1) or 1)),
             is_stat_like=True,
+            strategy=strat_eff,
         )
         if not m_ar.get("can_restock"):
             continue
@@ -882,6 +1407,7 @@ def eval_arashiyama_midweek_early_drain(
             "is_stacking": bool(m_ar.get("is_stacking", False)),
             "per_slot_net": float(m_ar.get("per_slot_net_ev", 0.0) or 0.0),
             "roi": (float(m_ar.get("per_slot_net_ev", 0.0) or 0.0) / float(s_price)) if s_price > 0 else 999.0,
+            "tie_score": 0.0 if is_shira_sp else calc_shop_stat_tie_score(sid, state),
         })
 
     if not drain_cands:
@@ -891,7 +1417,7 @@ def eval_arashiyama_midweek_early_drain(
     is_gold_tight = (not prof.get("has_hk2")) and (b_drain < full_clear_est)
     if is_gold_tight:
         drain_cands.sort(
-            key=lambda c: (1 if c["cat"] == "special" else 0, c["roi"], c["per_slot_net"], -c["price"]),
+            key=lambda c: (1 if c["cat"] == "special" else 0, c["roi"], c["per_slot_net"], -c["price"], c["tie_score"]),
             reverse=True,
         )
     else:
@@ -902,6 +1428,7 @@ def eval_arashiyama_midweek_early_drain(
                 c["per_slot_net"],
                 c["u_ev_now"],
                 c["price"],
+                c["tie_score"],
             ),
             reverse=True,
         )
@@ -1615,6 +2142,17 @@ def eval_weekday_store_stat_buy_advice(
     active_states_wd = state.get("active_states") or set()
     state_rounds_wd = state.get("state_rounds") or {}
     is_free_spree_last_wd = (377 in active_states_wd) and (int(state_rounds_wd.get(377, 1) or 1) <= 1)
+    # 第七周（49R 剧本 ch6/ch5）无特殊情况不提前扫属性货，与前几周同口径：
+    # - R43 周一留至 R44 周二刷店前夜统一扫；R44 周二正常解封扫空 store_id=14；
+    # - R45 周三刷新毕业终店 store_id=23 后一路延续至 R49 决赛前不刷店，R45~R47 统一留至周末最后一场比赛前清仓
+    #   （既吃满 R46 末训产材与 1200 折半缓冲，也统筹最终现金池/岚山槽/日向返现；ch7 R43 终战清仓与买单末日豁免）。
+    is_w7_non_refresh_defer = (
+        (exp_r in (43, 45, 46, 47))
+        and not (is_blizzard_chapter(state) and cid_wd == 7)
+        and not is_free_spree_last_wd
+    )
+    if is_w7_non_refresh_defer and not force_arashi_drain:
+        return None
     is_blz_ch6_r43_defer = (cid_wd == 6 and exp_r == 43 and not is_free_spree_last_wd)
     is_blz_defer_ppa_weekday = (
         is_blizzard_chapter(state)
@@ -1718,11 +2256,13 @@ def eval_weekday_store_stat_buy_advice(
                 is_restockable=is_restockable,
                 stock_num=num,
                 is_stat_like=True,
+                strategy=strategy,
             )
             if arashi_wd_active
             else {"is_stacking": False, "per_slot_net_ev": 0.0, "expected_extra_net_ev": 0.0}
         )
         level = "必买" if (cat == "special" or net_ev >= 18.0) else "推荐"
+        tie_sc = 0.0 if cat == "special" else calc_shop_stat_tie_score(iid, state)
         cands.append({
             "id": iid,
             "name": name,
@@ -1737,6 +2277,7 @@ def eval_weekday_store_stat_buy_advice(
             "eff_min_net": eff_min_net,
             "tag": tag,
             "level": level,
+            "tie_score": tie_sc,
             "arashi_stacking": bool(arashi_m["is_stacking"]),
             "arashi_slot_net": float(arashi_m["per_slot_net_ev"]),
             "arashi_chain_net": float(arashi_m["expected_extra_net_ev"]),
@@ -1755,11 +2296,21 @@ def eval_weekday_store_stat_buy_advice(
                 x["arashi_slot_net"],
                 x["net_ev"],
                 x["price"],
+                x["tie_score"],
             ),
             reverse=True,
         )
     else:
-        cands.sort(key=lambda x: (1 if x["cat"] == "special" else 0, x["net_ev"], x["net_ev"] / max(1, x["price"]), -x["price"]), reverse=True)
+        cands.sort(
+            key=lambda x: (
+                1 if x["cat"] == "special" else 0,
+                x["net_ev"],
+                x["net_ev"] / max(1, x["price"]),
+                -x["price"],
+                x["tie_score"],
+            ),
+            reverse=True,
+        )
     return {
         "best": cands[0],
         "candidates": cands,
@@ -1883,6 +2434,10 @@ def order_items_for_arashiyama_restock(
             is_shira_sp and iid not in SHIRAKAMI_SUPER_DRINK_PS and iid not in SHIRAKAMI_SPECIAL_DRINK_PS
         )
         meta = get_store_item_meta(iid, state)
+        is_bond_like = bool(
+            (not is_final)
+            and (kind == "bond" or (isinstance(meta, dict) and meta.get("cat") == "bond"))
+        )
         is_stat_like = bool(
             is_shira_stat_sp
             or kind in ("special", "stat", "stamina_stat")
@@ -1892,6 +2447,8 @@ def order_items_for_arashiyama_restock(
         u_ev = 0.0
         if is_shira_stat_sp or kind == "special":
             u_ev = 95.0
+        elif is_bond_like:
+            u_ev = float(calc_shop_bond_item_ev(iid, price, state, strategy=strat_eff).get("ev", 0.0) or 0.0)
         elif isinstance(meta, dict) and meta.get("cat") == "stat":
             s_res = calc_shop_stat_item_ev(
                 iid,
@@ -1920,7 +2477,12 @@ def order_items_for_arashiyama_restock(
             is_restockable=restockable,
             stock_num=stock_eff,
             is_stat_like=is_stat_like,
+            strategy=strat_eff,
+            is_final=is_final,
+            item_cat=("bond" if is_bond_like else ""),
         )
+        is_bond_chain_cand = bool(is_bond_like and restockable and metrics["expected_extra_buys"] > 0.0 and metrics["per_slot_net_ev"] > 0.0)
+        is_slot_value_like = bool(is_stat_like or is_bond_chain_cand)
         is_discounted_zero_restock = bool(price == 0 and restockable and not is_shira_stat_sp)
         raw_scored.append((
             idx_r,
@@ -1929,11 +2491,11 @@ def order_items_for_arashiyama_restock(
             u_ev,
             price,
             restockable,
-            is_stat_like,
+            is_slot_value_like,
             is_discounted_zero_restock,
             is_shira_stat_sp,
         ))
-        if is_stat_like:
+        if is_slot_value_like:
             prev_sc = stat_cands_by_id.get(iid)
             if prev_sc is None:
                 stat_cands_by_id[iid] = {
@@ -2108,6 +2670,8 @@ def order_items_for_arashiyama_restock(
     # 注意：只要存在可补货付费属性大件，即使 1200+ 折半导致 per_slot_net_ev < 12.0 或低金买不起连补，
     # 所有折后 0 金占槽小件（is_discounted_zero_restock）一律压到可补货付费大件之后，且绝不贴 arashiyama_restock_prio=True！
     def _arashi_entry_sort_key(x: tuple) -> tuple:
+        iid_x = int(x[1].get("id", 0) or 0)
+        tie_x = 0.0 if x[9] else calc_shop_stat_tie_score(iid_x, state)
         if is_gold_bottleneck:
             return (
                 1 if x[10] else 0,
@@ -2115,6 +2679,7 @@ def order_items_for_arashiyama_restock(
                 x[4] / max(1, x[5]),
                 x[3]["per_slot_net_ev"],
                 x[4],
+                tie_x,
                 -x[0],
             )
         return (
@@ -2123,6 +2688,7 @@ def order_items_for_arashiyama_restock(
             x[3]["per_slot_net_ev"],
             x[4],
             x[5],
+            tie_x,
             -x[0],
         )
 
@@ -2561,6 +3127,9 @@ def plan_final_match_shop_clearance(
                             is_restockable=True,
                             stock_num=c_x,
                             is_stat_like=True,
+                            strategy=strat_eff,
+                            cur_props=props_start,
+                            is_final=True,
                         )
                         if m_x["expected_extra_net_ev"] > best_item_upgrade:
                             best_item_upgrade = float(m_x["expected_extra_net_ev"])
@@ -2744,6 +3313,9 @@ def plan_final_match_shop_clearance(
                                 is_restockable=bool(it_t.get("is_restockable", False)),
                                 stock_num=cnt_t,
                                 is_stat_like=True,
+                                strategy=strat_eff,
+                                cur_props=props_start,
+                                is_final=True,
                             )
                             can_rst_pos = bool(m_t["can_restock"] and m_t["per_slot_net_ev"] > 0.0)
                             is_capped_finish_clr = bool(
@@ -2753,12 +3325,14 @@ def plan_final_match_shop_clearance(
                                 and int(m_t.get("cur_restocked", 0) or 0) >= per_cap_clr
                                 and u_ev_t > 0.0
                             )
+                            tie_t = calc_shop_stat_tie_score(int(it_t.get("id", 0) or 0), state, cur_props=props_start)
                             if is_clr_gold_bottleneck:
                                 return (
                                     -(1 if can_rst_pos else 0),
                                     -(u_ev_t / max(1, p_t)),
                                     -m_t["per_slot_net_ev"],
                                     -u_ev_t,
+                                    -tie_t,
                                     int(it_t.get("id", 0) or 0),
                                 )
                             return (
@@ -2768,6 +3342,7 @@ def plan_final_match_shop_clearance(
                                 -m_t["per_slot_net_ev"],
                                 -u_ev_t,
                                 -p_t,
+                                -tie_t,
                                 int(it_t.get("id", 0) or 0),
                             )
                         affordable.sort(key=_clr_arashi_key)

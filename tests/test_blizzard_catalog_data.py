@@ -220,6 +220,10 @@ class TestBlizzardCatalogData(unittest.TestCase):
             30208: (106, 2), 30215: (113, 2),
             30228: (1126, 1), 30229: (1127, 1), 30240: (1126, 2), 30241: (1127, 2),
             30150: (10143, 1), 30151: (10144, 1), 30230: (10143, 2), 30231: (10144, 2),
+            30053: (95, 0), 30121: (95, 1), 30056: (104, 0), 30124: (104, 1),
+            30301: (1125, 0), 30302: (1126, 0), 30303: (1127, 0),
+            30313: (1125, 1), 30314: (1126, 1), 30315: (1127, 1),
+            30325: (1125, 2), 30326: (1126, 2), 30327: (1127, 2),
         }
         for cid, exp_pair in tier_anchors.items():
             self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(cid), exp_pair, f"tier mismatch for {cid}")
@@ -232,12 +236,21 @@ class TestBlizzardCatalogData(unittest.TestCase):
         # 1 阶起跳再升 2 阶（伍樱实机路径 [30133, 30215] / [30134, 30216]）：不得提前 return (None, 0)，应回落偏移精准解为 2 阶
         self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30215, trans_id_list=[30133, 30215]), (113, 2))
         self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30216, trans_id_list=[30134, 30216]), (114, 2))
-        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30121, trans_id_list=[30053, 30121]), (None, 0))
+        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30121, trans_id_list=[30053, 30121]), (95, 1))
+        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30124, trans_id_list=[30056, 30124]), (104, 1))
+        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30123, trans_id_list=[30055, 30123]), (None, 0))
         self.assertNotIn(30202, cc.BLIZZARD_NOTE_EGG_CFG_IDS)
-        # 真未知 ID 与跳号未实锤区间严禁猜映（30060 实测 100 金绝非 #108，30053 多候选，30203..30207 含跳号；30054 已实锤核销为 #96）
-        for unk_cid in (30053, 30060, 30203, 30204, 30205, 30206, 30207, 30999):
+        # 真未知 ID 与跳号未实锤区间严禁猜映（30060 实测 100 金绝非 #108，30055 待核销，30203..30207 含跳号；30053/30054/30056 已实锤核销）
+        for unk_cid in (30055, 30060, 30203, 30204, 30205, 30206, 30207, 30999):
             self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(unk_cid), (None, 0))
             self.assertIsNone(cc.resolve_blizzard_gashapon_base_id(unk_cid))
+        # 31216 拉丝昆布汁已实锤入库
+        kelp = cc.BLIZZARD_STORE_ITEM_CATALOG.get(31216)
+        self.assertIsNotNone(kelp)
+        self.assertEqual(kelp["name"], "拉丝昆布汁")
+        self.assertEqual(kelp["orig_price"], 50)
+        self.assertEqual(kelp["gain"], 55)
+        self.assertEqual(kelp["ppa_bucket"], 4)
 
     def test_apply_blizzard_ppa_exact_math(self):
         # 31017 随机属性饮++ base=30, ppa=10%

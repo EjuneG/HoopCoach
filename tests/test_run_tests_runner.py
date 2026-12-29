@@ -277,6 +277,50 @@ class TestRunTestsRunner(unittest.TestCase):
                 cmd = m_run.call_args.args[0]
                 self.assertEqual(cmd[0], sys.executable)
 
+    def test_apply_background_priority_linux_and_opt_out(self) -> None:
+        # 非 Linux 平台或显式关闭/仅 --list 时不触发
+        with mock.patch.object(rt.sys, "platform", "win32"):
+            self.assertFalse(rt._apply_background_priority(argv=["--fast"], env={}))
+
+        with mock.patch.object(rt.sys, "platform", "linux"):
+            self.assertFalse(rt._apply_background_priority(argv=["--list"], env={}))
+            self.assertFalse(rt._apply_background_priority(argv=["--fast"], env={"LQSN_TEST_LOW_PRIORITY": "0"}))
+            self.assertFalse(
+                rt._apply_background_priority(argv=["--fast"], env={"HOOPCOACH_LOW_PRIORITY_ACTIVE": "1"})
+            )
+
+            env: dict[str, str] = {}
+            fake_ok = mock.Mock(returncode=0)
+            with (
+                mock.patch.object(rt.os, "getpriority", return_value=0, create=True),
+                mock.patch.object(rt.os, "setpriority", create=True) as m_setprio,
+                mock.patch.object(rt.os, "sched_setscheduler", create=True) as m_sched,
+                mock.patch.object(rt.shutil, "which", return_value="/usr/bin/ionice"),
+                mock.patch.object(rt.subprocess, "run", return_value=fake_ok) as m_run,
+            ):
+                self.assertTrue(rt._apply_background_priority(argv=["--fast"], env=env))
+                m_setprio.assert_called_once_with(rt.os.PRIO_PROCESS, 0, rt._LOW_PRIORITY_NICE)
+                m_sched.assert_called_once()
+                self.assertEqual(m_run.call_args.args[0][:3], ["/usr/bin/ionice", "-c", "3"])
+                self.assertEqual(env.get("HOOPCOACH_LOW_PRIORITY_ACTIVE"), "1")
+
+            # ionice -c 3 失败时自动回退到 best-effort 最低级 (-c 2 -n 7)
+            env_fb: dict[str, str] = {}
+            with (
+                mock.patch.object(rt.os, "getpriority", side_effect=OSError("denied"), create=True),
+                mock.patch.object(rt.os, "sched_setscheduler", side_effect=OSError("denied"), create=True),
+                mock.patch.object(rt.shutil, "which", return_value="/usr/bin/ionice"),
+                mock.patch.object(
+                    rt.subprocess,
+                    "run",
+                    side_effect=[mock.Mock(returncode=1), mock.Mock(returncode=0)],
+                ) as m_run_fb,
+            ):
+                self.assertTrue(rt._apply_background_priority(argv=["--fast"], env=env_fb))
+                self.assertEqual(m_run_fb.call_count, 2)
+                self.assertEqual(m_run_fb.call_args_list[1].args[0][:5], ["/usr/bin/ionice", "-c", "2", "-n", "7"])
+                self.assertEqual(env_fb.get("HOOPCOACH_LOW_PRIORITY_ACTIVE"), "1")
+
     def test_helpers_ensure_offscreen_tk_display_guards(self) -> None:
         with (
             mock.patch.object(helpers.sys, "platform", "linux"),

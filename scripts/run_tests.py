@@ -722,6 +722,85 @@ def _run_shard_subprocess(
     return proc.returncode, ran, skipped, output
 
 
+_LOW_PRIORITY_NICE = 15
+
+
+def _should_apply_background_priority(
+    argv: list[str] | None = None,
+    env: dict[str, str] | None = None,
+) -> bool:
+    """判断 Linux 下是否应为测试进程树启用后台低优先级（避免边玩游戏边跑测试时抢帧）。"""
+    if not sys.platform.startswith("linux"):
+        return False
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if "--list" in raw_argv or "-h" in raw_argv or "--help" in raw_argv:
+        return False
+    cur_env = os.environ if env is None else env
+    flag = cur_env.get("LQSN_TEST_LOW_PRIORITY", "1").strip().lower()
+    if flag in ("0", "false", "no", "off"):
+        return False
+    if cur_env.get("HOOPCOACH_LOW_PRIORITY_ACTIVE") == "1":
+        return False
+    return True
+
+
+def _apply_background_priority(
+    argv: list[str] | None = None,
+    env: dict[str, str] | None = None,
+) -> bool:
+    """在 Linux 下将当前进程及后续所有子进程（Xvfb/ruff/unittest 分片）设为后台低优先级。
+
+    空载时仍可吃满 CPU/IO，速度零损失；前台运行游戏等高交互任务时自动让出 CPU 时间片、
+    唤醒抢占权与磁盘带宽。支持设置 `LQSN_TEST_LOW_PRIORITY=0` 显式关闭。
+    """
+    if not _should_apply_background_priority(argv=argv, env=env):
+        return False
+
+    applied = False
+    getprio = getattr(os, "getpriority", None)
+    setprio = getattr(os, "setpriority", None)
+    prio_proc = getattr(os, "PRIO_PROCESS", None)
+    if callable(getprio) and callable(setprio) and prio_proc is not None:
+        try:
+            cur_nice = int(getprio(prio_proc, 0))
+            if cur_nice < _LOW_PRIORITY_NICE:
+                setprio(prio_proc, 0, _LOW_PRIORITY_NICE)
+            applied = True
+        except OSError:
+            pass
+
+    sched_set = getattr(os, "sched_setscheduler", None)
+    sched_batch = getattr(os, "SCHED_BATCH", None)
+    sched_param = getattr(os, "sched_param", None)
+    if callable(sched_set) and sched_batch is not None and callable(sched_param):
+        try:
+            sched_set(0, sched_batch, sched_param(0))
+            applied = True
+        except OSError:
+            pass
+
+    ionice_bin = shutil.which("ionice")
+    if ionice_bin:
+        pid_str = str(os.getpid())
+        for io_args in (("-c", "3"), ("-c", "2", "-n", "7")):
+            try:
+                proc = subprocess.run(
+                    [ionice_bin, *io_args, "-p", pid_str],
+                    capture_output=True,
+                    text=True,
+                )
+            except OSError:
+                break
+            if proc.returncode == 0:
+                applied = True
+                break
+
+    if applied:
+        target_env = os.environ if env is None else env
+        target_env["HOOPCOACH_LOW_PRIORITY_ACTIVE"] = "1"
+    return applied
+
+
 def _reexec_under_xvfb_if_needed(argv: list[str] | None) -> int | None:
     """Linux 桌面下自动将 GUI/Tk 测试隔离至后台 Xvfb，彻底避免测试弹窗抢占宿主屏幕。"""
     if not _needs_linux_xvfb_isolation():
@@ -738,6 +817,7 @@ def _reexec_under_xvfb_if_needed(argv: list[str] | None) -> int | None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _apply_background_priority(argv)
     reexec_rc = _reexec_under_xvfb_if_needed(argv)
     if reexec_rc is not None:
         return reexec_rc

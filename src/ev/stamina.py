@@ -291,8 +291,18 @@ def get_blizzard_schedule_context(
         next_week_trains = 0
         target_pot_ps = 0
         safe_ps_floor = 0
-        lookahead_notes.append("🎓 终局赛前收官：余钱可直接清仓商店属性")
-        hud_lookahead = "🎓 终局收官 · 余钱可直接购属性"
+        if exp_r >= 48:
+            lookahead_notes.append("🎓 终局赛前收官：余钱可直接清仓商店属性")
+            hud_lookahead = "🎓 终局收官 · 余钱可直接购属性"
+        elif exp_r == 44:
+            lookahead_notes.append("🛒 周二刷店前夜：本轮高优商品先清完，次日刷新毕业终店")
+            hud_lookahead = "🛒 周二刷店前夜 · 本轮好货先清完"
+        elif exp_r == 43:
+            lookahead_notes.append("🏆 决赛周开场：商店商品留至周二(R44)刷店前夜统一买")
+            hud_lookahead = "🏆 决赛周开场 · 留至周二刷店前买"
+        else:
+            lookahead_notes.append("🎓 终店不刷新：属性货与赠礼留至周末最后一场比赛前统一清仓")
+            hud_lookahead = "🎓 终店不刷新 · 余钱留决赛前清仓"
 
     # 薪火之灯待弹回体事件平滑下调下周买药目标（防溢体）
     if next_week_trains > 0 and lamp_next_ev in (6101002, 6101004, 6101006):

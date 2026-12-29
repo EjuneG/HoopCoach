@@ -59,6 +59,7 @@ from .shop_core import (
     get_arashiyama_restock_profile,
     get_blizzard_deferred_cash_gift_pool,
     get_hinata_rebate_cap,
+    get_shop_bond_gain_branches,
     get_stamina_potion_meta,
     gold_after_store_buy_with_hinata,
     has_shop_item_upgrade_chance,
@@ -1238,6 +1239,7 @@ def plan_weekday_paid_shop_items(
     )
     arashi_drain_ids: set[int] = set()
     arashi_opt_a_passes = True
+    bond_via_early_drain = False
     if pot_adv and pot_adv.get("arashi_early_clear"):
         arashi_drain_ids.update(int(x) for x in (pot_adv.get("arashi_drain_ids") or []) if int(x) > 0)
         arashi_opt_a_passes = bool(pot_adv.get("arashi_opt_a_passes", True))
@@ -1400,23 +1402,56 @@ def plan_weekday_paid_shop_items(
                     buff_entry["net_ev"] = float(zf_picked_meta["net_ev"])
                 out.append(buff_entry)
 
-    # 4. 全器材熟练度道具（支持同款多件递推连买，避免买 1 件后又冒出第 2 件）
+    # 4. 全器材熟练度道具（支持同款多件递推连买，统一接入 1041 岚山双向期权 + 周中早清方案 B 闭环）
     bond_cands = []
+    sim_gold_b_start = max(0, int(gold) - spent_planned)
+    st_bond_eval = dict(state, gold=sim_gold_b_start) if spent_planned > 0 else state
     for it in store_items:
-        meta_bb = get_store_item_meta(it["id"], state)
-        if meta_bb and meta_bb.get("cat") == "bond" and gold >= it["price"]:
-            adv = eval_shop_bond_buy_advice(it["id"], it["price"], state, strategy=strategy)
+        meta_bb = get_store_item_meta(it["id"], st_bond_eval)
+        if meta_bb and meta_bb.get("cat") == "bond" and sim_gold_b_start >= it["price"]:
+            adv = eval_shop_bond_buy_advice(it["id"], it["price"], st_bond_eval, strategy=strategy)
             if adv["recommend"]:
-                bond_cands.append((adv["net_ev"], it, meta_bb))
+                bond_cands.append((adv["net_ev"], it, meta_bb, False, []))
+            elif adv.get("deferred_for_arashiyama"):
+                b_drain = eval_arashiyama_midweek_early_drain(
+                    st_bond_eval,
+                    store_items,
+                    int(it["price"]),
+                    strategy=strategy,
+                    scored_cmds=scored_cmds,
+                    exclude_item_ids={int(it["id"])},
+                )
+                if b_drain.get("feasible"):
+                    clear_c_b = float(b_drain.get("early_clear_cost", 0.0) or 0.0)
+                    net_slot_loss_b = float((adv.get("arashi_opt") or {}).get("net_slot_loss_ev", 0.0) or 0.0)
+                    early_adv_b = float(adv.get("early_adv_ev", 0.0) or 0.0)
+                    raw_net_b = float(adv.get("raw_net_ev", 0.0) or 0.0)
+                    if (
+                        clear_c_b + 2.0 <= net_slot_loss_b
+                        and clear_c_b + 2.0 <= early_adv_b
+                        and (raw_net_b - clear_c_b) >= 3.0
+                    ):
+                        bond_cands.append((
+                            round(raw_net_b - clear_c_b, 1),
+                            it,
+                            meta_bb,
+                            True,
+                            list(b_drain.get("drain_item_ids") or []),
+                        ))
     if bond_cands:
         bond_cands.sort(key=lambda x: -x[0])
-        _, best_it, meta_bb = bond_cands[0]
+        _, best_it, meta_bb, best_via_drain, best_drain_ids = bond_cands[0]
+        if best_via_drain and best_drain_ids:
+            arashi_early_clear_active = True
+            arashi_drain_ids.update(int(x) for x in best_drain_ids if int(x) > 0)
+            bond_via_early_drain = True
         p_bb = int(best_it["price"])
         stock_bb = max(1, min(int(best_it.get("num", 1) or 1), 3))
         buy_cnt_bb = 1
         sim_gold_bb = max(0, int(gold) - spent_planned - p_bb)
         if stock_bb > 1 and p_bb > 0 and sim_gold_bb >= p_bb:
-            gain_bb = int(meta_bb.get("trammel_gain", 5) or 5)
+            gb_bb, gu_bb, pu_bb = get_shop_bond_gain_branches(int(best_it["id"]), state, include_shelf_restock=True)
+            gain_bb = int(round((1.0 - pu_bb) * gb_bb + pu_bb * gu_bb))
             base_tram_bb = dict(state.get("supactor_trammel") or state.get("supactor_card_trammel") or {})
             sim_tram_bb = {k: min(100, int(v) + gain_bb) for k, v in base_tram_bb.items()} if base_tram_bb else {}
             while buy_cnt_bb < stock_bb and sim_gold_bb >= p_bb:
@@ -1596,6 +1631,7 @@ def plan_weekday_paid_shop_items(
                         1 if x.get("arashi_stacking") else 0,
                         float(x.get("net_ev", 0.0) or 0.0) + float(x.get("arashi_chain_net", 0.0) or 0.0),
                         float(x.get("net_ev", 0.0) or 0.0),
+                        float(x.get("tie_score", 0.0) or 0.0),
                     ),
                     reverse=True,
                 )[:6]
@@ -1660,7 +1696,7 @@ def plan_weekday_paid_shop_items(
                     bc_cur += 1
                 return True
 
-            best_combo_key: Optional[tuple[float, int, float]] = None
+            best_combo_key: Optional[tuple[float, int, float, float]] = None
             best_combo_picks: list[tuple[int, int]] = []
 
             def _dfs_combo_st(
@@ -1729,6 +1765,8 @@ def plan_weekday_paid_shop_items(
                                 keep_gold_fn=_keep_gold_st,
                                 end_gold_after_picked=end_gold,
                                 is_clearance=False,
+                                strategy=strategy,
+                                cur_props=sim_props_st,
                             )
 
                     net_score = round(sum_ev + buy5_bonus + arashi_bonus - (base_kg_st - _keep_gold_st(end_gold)), 2)
@@ -1742,7 +1780,11 @@ def plan_weekday_paid_shop_items(
                     )
                     if net_score <= 0.0 or (not has_spec and net_score < min_req):
                         return
-                    cand_key = (net_score, -net_spent, round(sum_ev, 2))
+                    sum_tie = round(
+                        sum(float(ev_ci) * float(cands_st[ci].get("tie_score", 0.0) or 0.0) for ci, _, ev_ci in cur_picks),
+                        2,
+                    )
+                    cand_key = (net_score, -net_spent, round(sum_ev, 2), sum_tie)
                     if best_combo_key is None or cand_key > best_combo_key:
                         best_combo_key = cand_key
                         best_combo_picks = [(ci, q_ci) for ci, q_ci, _ in cur_picks]
@@ -1822,8 +1864,8 @@ def plan_weekday_paid_shop_items(
                     "arashi_early_drain": bool(c_b.get("arashi_early_drain", False)),
                 })
 
-    if arashi_early_clear_active and not arashi_opt_a_passes:
-        if not any(bool(x.get("arashi_early_drain")) for x in out):
+    if arashi_early_clear_active and not any(bool(x.get("arashi_early_drain")) for x in out):
+        if not arashi_opt_a_passes:
             # 方案 B 未实际放出清槽大件且方案 A 扣完槽损未过门槛：严禁绕过槽损防线赤身吞槽买药/庇佑
             out = [
                 x for x in out
@@ -1832,6 +1874,8 @@ def plan_weekday_paid_shop_items(
                     or (str(x.get("kind") or "") == "buff" and str(x.get("subcat") or "") == "zero_fail")
                 )
             ]
+        if bond_via_early_drain:
+            out = [x for x in out if str(x.get("kind") or "") != "bond"]
 
     return out
 
@@ -2485,10 +2529,12 @@ def format_weekday_shop_tip(state: dict, best_ev: float = None, strategy: dict =
             bond_cands.sort(key=lambda x: -x[0])
             _, best_it, best_adv, meta = bond_cands[0]
             best_b = best_adv["b_info"]
+            ar_d = float(best_adv.get("arashi_delta_ev", 0.0) or 0.0)
+            ar_sfx = f"·连补+{ar_d:.0f}" if ar_d >= 3.0 else ""
             if best_adv["level"] == "必买":
-                tips.append(f"🔥商店【{meta['name']}({best_it['price']}金 EV:{best_b['ev']:.0f}·{best_b['tag']})】必买")
+                tips.append(f"🔥商店【{meta['name']}({best_it['price']}金 EV:{best_b['ev']:.0f}·{best_b['tag']}{ar_sfx})】必买")
             else:
-                tips.append(f"🔧商店【{meta['name']}({best_it['price']}金 EV:{best_b['ev']:.0f}·{best_b['tag']})】高性价比")
+                tips.append(f"🔧商店【{meta['name']}({best_it['price']}金 EV:{best_b['ev']:.0f}·{best_b['tag']}{ar_sfx})】高性价比")
 
         # 5. [待测] 平日训练设施升级书 (13010..18020)：与周末 DP 同口径 P5 复利 + 非线性留金机会成本，严守底仓与药水预留
         fac_cands = []

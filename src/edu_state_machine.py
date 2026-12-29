@@ -1693,6 +1693,8 @@ def make_initial_state():
         "blizzard_gasha_learned_map": {},
         "_gasha_blizzard_learned_diag": {},
         "_blizzard_gasha_ocr_pending": False,
+        "blizzard_store_learned_map": {},
+        "_store_ocr_diag": {},
         "minigame_ppa": {},
         "item_restock_tbl": {},
         "store_added_items": [],
@@ -1904,6 +1906,14 @@ def clone_state_snapshot(state: dict) -> dict:
             for k, v in (state.get("_gasha_blizzard_learned_diag") or {}).items()
         },
         "_blizzard_gasha_ocr_pending": bool(state.get("_blizzard_gasha_ocr_pending", False)),
+        "blizzard_store_learned_map": {
+            k: dict(v) if isinstance(v, dict) else v
+            for k, v in (state.get("blizzard_store_learned_map") or {}).items()
+        },
+        "_store_ocr_diag": {
+            k: dict(v) if isinstance(v, dict) else v
+            for k, v in (state.get("_store_ocr_diag") or {}).items()
+        },
         "minigame_ppa": dict(state.get("minigame_ppa", {})),
         "item_restock_tbl": dict(state.get("item_restock_tbl", {})),
         "store_added_items": [dict(x) for x in state.get("store_added_items", [])],

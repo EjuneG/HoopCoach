@@ -56,6 +56,7 @@ MAX_PAYLOAD_STR_LEN = 120
 HTTP_TIMEOUT_SEC = 5.0
 DEFAULT_OVERLAY_REFRESH_INTERVAL_SEC = 300.0
 MIN_GASHA_OCR_CONFIDENCE = 0.85
+MIN_STORE_OCR_CONFIDENCE = 0.85
 
 _DEFAULT_DATA_DIR = getattr(pc, "DATA_DIR", os.path.join(pc.BASE_DIR, "data"))
 _DEFAULT_OVERLAY_CACHE_PATH = os.path.join(_DEFAULT_DATA_DIR, "cache", "community_dict_overlay.json")
@@ -76,6 +77,9 @@ _POS_INT_STR_RE = re.compile(r"^[1-9][0-9]{0,8}$")
 _OBS_KEY_RE = re.compile(r"^(?:store|gasha|event|state|equip|unknown):[a-z0-9_]{1,16}:[0-9]{1,12}$")
 _POLLUTED_GASHA_HASH_PLACEHOLDER_RE = re.compile(r"#\s*[3彐][0oO]|[3彐][0oO][0-9彐oO]{3}")
 _POLLUTED_GASHA_CODE_ONLY_RE = re.compile(r"^[#\s0-9彐oO+\-._]+$")
+_POLLUTED_STORE_HUD_CAPSULE_RE = re.compile(
+    r"(?:先买|暂无必买|必买|建议买|不建议|商品属性大幅提升|本期商店已补给|上新时间|能力详情|剩余\s*[:：]|已售罄)"
+)
 
 # 已被 EV 与静态逻辑实装的白神(1045) 0★ 四大特供 + 2★ 超·白神特制饮料(30063)；
 # 暂未完全实锤的 2★ 白神其余三项(30057/30059/30061)刻意保留不跳过，便于众包顺手收齐。
@@ -89,6 +93,12 @@ KNOWN_SHIRAKAMI_STORE_IDS: frozenset[int] = frozenset(
 APPROX_GASHA_OCR_REASONS: frozenset[str] = frozenset({
     "generic_rand_stat_fallback",
     "recommended_two_stats_approx",
+})
+APPROX_STORE_OCR_REASONS: frozenset[str] = frozenset({
+    "compound_effect_approx",
+    "unparsed_side_effect_approx",
+    "partial_parse_approx",
+    "multi_stat_approx",
 })
 
 OBSERVE_TOP_ALLOWED_KEYS = frozenset({
@@ -108,11 +118,11 @@ OBSERVE_ITEM_ALLOWED_KEYS = frozenset({
     "payload",
 })
 
-OBSERVE_KINDS = frozenset({"unknown_id", "store_diff", "gasha_ocr", "gasha_diff"})
+OBSERVE_KINDS = frozenset({"unknown_id", "store_diff", "store_ocr", "gasha_ocr", "gasha_diff"})
 CHAPTER_FAMILIES = frozenset({"blizzard", "ch5", "other"})
 CLEAN_GRADES = frozenset({"gold", "silver", "info_only"})
 
-# 与 Worker 端 POST /api/dict/observe 严格一致的 45 键 payload 白名单
+# 与 Worker 端 POST /api/dict/observe 严格一致的 payload 白名单（含 store_ocr 字段）
 OBSERVE_PAYLOAD_ALLOWED_KEYS = frozenset({
     "item_id",
     "cfg_id",
@@ -122,22 +132,34 @@ OBSERVE_PAYLOAD_ALLOWED_KEYS = frozenset({
     "price",
     "price_paid",
     "price_clean",
+    "orig_price",
     "gold_delta",
+    "gold_gain",
     "ps_delta",
     "ps_before",
     "ps_after",
     "ps_cap",
     "max_ps_delta",
+    "ps",
+    "max_ps",
     "stat_deltas",
     "prop_max_deltas",
     "states_added",
     "ppa_bucket",
     "ppa_pct",
+    "uses_store_ppa",
     "eff66_s2",
     "mult_num",
     "mult_den",
     "base_lo",
     "base_hi",
+    "gain",
+    "gain_min",
+    "gain_max",
+    "stat",
+    "per_stat",
+    "cat",
+    "mode",
     "inferred_mode",
     "inferred_stat",
     "inferred_per_stat_lo",
@@ -151,22 +173,26 @@ OBSERVE_PAYLOAD_ALLOWED_KEYS = frozenset({
     "base_cfg_id",
     "upgrade_tier",
     "tier_color",
+    "name",
     "title",
     "reason",
     "confidence",
     "known_probabilistic",
+    "is_probabilistic",
     "clean_stat",
     "clean_ps",
     "has_cashback",
     "has_ponto",
 })
 
-# 45 键字段级强类型白名单（与 Worker POST /api/dict/observe 100% 对齐）
+# 字段级强类型白名单（与 Worker POST /api/dict/observe 100% 对齐）
 _OBSERVE_PAYLOAD_STAT_DICT_KEYS = frozenset({"stat_deltas", "prop_max_deltas"})
 _OBSERVE_PAYLOAD_INT_LIST_KEYS = frozenset({"states_added", "trans_id_list"})
 _OBSERVE_PAYLOAD_BOOL_KEYS = frozenset({
     "price_clean",
     "known_probabilistic",
+    "is_probabilistic",
+    "uses_store_ppa",
     "clean_stat",
     "clean_ps",
     "has_cashback",
@@ -179,12 +205,16 @@ _OBSERVE_PAYLOAD_INT_KEYS = frozenset({
     "round",
     "price",
     "price_paid",
+    "orig_price",
     "gold_delta",
+    "gold_gain",
     "ps_delta",
     "ps_before",
     "ps_after",
     "ps_cap",
     "max_ps_delta",
+    "ps",
+    "max_ps",
     "ppa_bucket",
     "ppa_pct",
     "eff66_s2",
@@ -192,6 +222,11 @@ _OBSERVE_PAYLOAD_INT_KEYS = frozenset({
     "mult_den",
     "base_lo",
     "base_hi",
+    "gain",
+    "gain_min",
+    "gain_max",
+    "stat",
+    "per_stat",
     "inferred_stat",
     "inferred_per_stat_lo",
     "inferred_per_stat_hi",
@@ -204,9 +239,12 @@ _OBSERVE_PAYLOAD_INT_KEYS = frozenset({
 _OBSERVE_PAYLOAD_SCALAR_NUM_KEYS = frozenset({"confidence", "local_expected"})
 _OBSERVE_PAYLOAD_STR_KEYS = frozenset({
     "entity_kind",
+    "cat",
+    "mode",
     "inferred_mode",
     "local_conflict_reason",
     "tier_color",
+    "name",
     "title",
     "reason",
 })
@@ -232,11 +270,14 @@ STORE_OVERLAY_ALLOWED_KEYS = frozenset({
     "ps",
     "max_ps",
     "gain",
+    "gain_min",
+    "gain_max",
     "mode",
     "stat",
     "per_stat",
     "ppa_bucket",
     "uses_store_ppa",
+    "is_probabilistic",
     "tier",
     "desc",
 })
@@ -296,6 +337,7 @@ KNOWN_PROBABILISTIC_STORE_IDS = frozenset({
     31016,
     31017,
     31206,
+    31216,  # 拉丝昆布汁（随机1属性+30~80）
     400105,
     # 摇摆/浮动双维饮料
     31083,
@@ -680,6 +722,8 @@ def _validate_single_store_overlay_entry(raw_id: Any, raw_entry: Any) -> Optiona
         "ps": (-200, 300),
         "max_ps": (-50, 200),
         "gain": (0, 1000),
+        "gain_min": (0, 1000),
+        "gain_max": (0, 1000),
         "per_stat": (0, 500),
         "ppa_bucket": (0, 4),
     }
@@ -707,6 +751,19 @@ def _validate_single_store_overlay_entry(raw_id: Any, raw_entry: Any) -> Optiona
         if not isinstance(u_v, bool):
             return None
         clean["uses_store_ppa"] = u_v
+
+    if "is_probabilistic" in raw_entry and raw_entry["is_probabilistic"] is not None:
+        p_v = raw_entry["is_probabilistic"]
+        if not isinstance(p_v, bool):
+            return None
+        clean["is_probabilistic"] = p_v
+
+    if (
+        "gain_min" in clean
+        and "gain_max" in clean
+        and clean["gain_min"] > clean["gain_max"]
+    ):
+        return None
 
     if "tier" in raw_entry and raw_entry["tier"] is not None:
         t_v = raw_entry["tier"]
@@ -1473,6 +1530,33 @@ def is_approx_gasha_ocr_reason(reason: Any) -> bool:
     return (r in APPROX_GASHA_OCR_REASONS) or r.endswith("_approx") or r.endswith("_fallback")
 
 
+def is_approx_store_ocr_reason(reason: Any) -> bool:
+    """判定商店详情 OCR 命中规则是否属于近似兜底或未完全解析的副作用（严禁以 gold 污染公共词典）。"""
+    r = str(reason or "").strip().lower()
+    if not r:
+        return False
+    return (r in APPROX_STORE_OCR_REASONS) or r.endswith("_approx") or r.endswith("_fallback")
+
+
+def is_polluted_store_ocr_title(title: Any, item_id: Optional[int] = None) -> bool:
+    """拦截商店详情 OCR 脏标题（HUD 胶囊文案、纯编号/符号串、含 item_id 占位符、空/超长串）。"""
+    s = str(title or "").strip()
+    if not s or len(s) < 2 or len(s) > 40:
+        return True
+    compact = re.sub(r"\s+", "", s)
+    if not compact:
+        return True
+    if _POLLUTED_STORE_HUD_CAPSULE_RE.search(s):
+        return True
+    if _POLLUTED_GASHA_HASH_PLACEHOLDER_RE.search(compact):
+        return True
+    if _is_strict_int(item_id) and item_id >= 10000 and str(item_id) in compact:
+        return True
+    if _POLLUTED_GASHA_CODE_ONLY_RE.fullmatch(s):
+        return True
+    return False
+
+
 def is_polluted_gasha_ocr_title(title: Any, cfg_id: Optional[int] = None) -> bool:
     """
     拦截 HUD 未知占位贴纸自遮挡污染的扭蛋 OCR 标题（如 `# 30319` / `# 彐0彐13` / `彐0彐04` / `彐01 2 1` / `30303`）：
@@ -1857,7 +1941,18 @@ def is_known_probabilistic_store_item(iid: int, meta: Optional[dict] = None) -> 
         return True
     if not isinstance(meta, dict):
         return False
-    if meta.get("is_gamble") or meta.get("inferred_range") or meta.get("gold_min") is not None:
+    if (
+        meta.get("is_probabilistic")
+        or meta.get("is_gamble")
+        or meta.get("inferred_range")
+        or meta.get("gold_min") is not None
+    ):
+        return True
+    if (
+        meta.get("gain_min") is not None
+        and meta.get("gain_max") is not None
+        and meta.get("gain_min") != meta.get("gain_max")
+    ):
         return True
     cat = str(meta.get("cat") or "").strip().lower()
     if cat not in ("stamina", "stat", "gold"):
@@ -2289,9 +2384,14 @@ def _validate_observe_payload_field(key: str, val: Any) -> tuple[bool, str]:
             return False, "payload_field_enum_invalid:entity_kind"
         return True, "ok"
 
-    if key == "inferred_mode":
+    if key == "cat":
+        if not isinstance(val, str) or val not in STORE_OVERLAY_ALLOWED_CATS:
+            return False, "payload_field_enum_invalid:cat"
+        return True, "ok"
+
+    if key in ("mode", "inferred_mode"):
         if not isinstance(val, str) or val not in STORE_OVERLAY_ALLOWED_MODES:
-            return False, "payload_field_enum_invalid:inferred_mode"
+            return False, f"payload_field_enum_invalid:{key}"
         return True, "ok"
 
     if key == "tier_color":
@@ -2299,10 +2399,11 @@ def _validate_observe_payload_field(key: str, val: Any) -> tuple[bool, str]:
             return False, "payload_field_enum_invalid:tier_color"
         return True, "ok"
 
-    if key in ("local_conflict_reason", "title", "reason"):
+    if key in ("local_conflict_reason", "name", "title", "reason"):
         if not isinstance(val, str):
             return False, f"payload_field_type_invalid:{key}"
-        if len(val) > MAX_PAYLOAD_STR_LEN:
+        max_len = 40 if key == "name" else MAX_PAYLOAD_STR_LEN
+        if len(val) > max_len:
             return False, "string_too_long"
         if not _is_privacy_clean_str(val):
             return False, "privacy_sanitize_diff"
@@ -2555,6 +2656,8 @@ class CrowdDictObserver:
             return self._handle_store_shelf(event, state)
         if ev_type == "store_buy_diff":
             return self._handle_store_buy_diff(event, state)
+        if ev_type == "store_ocr":
+            return self._handle_store_ocr(event, state)
         if ev_type == "gasha_pool":
             return self._handle_gasha_pool(event, state)
         if ev_type == "gasha_buy_diff":
@@ -3385,6 +3488,95 @@ class CrowdDictObserver:
         return [{
             "obs_key": f"gasha:{fam}:{cid}",
             "obs_kind": "gasha_ocr",
+            "chapter_family": fam,
+            "clean_grade": "gold",
+            "conflict_local": 0,
+            "payload": payload,
+        }]
+
+    def _handle_store_ocr(self, event: dict, state: Optional[dict]) -> list[dict]:
+        """商店详情按需 OCR 白名单观测构造器（零原图、零路径、严格过滤脏标题与近似规则）。"""
+        raw_iid = event.get("item_id")
+        if not (_is_strict_int(raw_iid) and raw_iid > 0):
+            return []
+        iid = int(raw_iid)
+        if iid in KNOWN_SHIRAKAMI_STORE_IDS:
+            return []
+
+        fam = _resolve_chapter_family(event, state)
+        # 硬锁：静态表已收录项不再重复报 OCR 补录
+        if fam == "blizzard" and iid in cc.BLIZZARD_STORE_ITEM_CATALOG:
+            return []
+        if fam == "ch5" and iid in cc.STORE_ITEM_CATALOG:
+            return []
+
+        conf = event.get("confidence", 0.0)
+        if not _is_finite_num(conf) or float(conf) < MIN_STORE_OCR_CONFIDENCE:
+            return []
+
+        raw_name = str(event.get("name") or "").strip()
+        raw_reason = str(event.get("reason") or "").strip()
+        if is_polluted_store_ocr_title(raw_name, item_id=iid):
+            return []
+        if is_approx_store_ocr_reason(raw_reason):
+            return []
+
+        cat = str(event.get("cat") or "").strip()
+        if cat not in STORE_OVERLAY_ALLOWED_CATS:
+            return []
+        mode = str(event.get("mode") or "").strip()
+        if mode not in STORE_OVERLAY_ALLOWED_MODES:
+            return []
+
+        gain_min = event.get("gain_min")
+        gain_max = event.get("gain_max")
+        if gain_min is not None and (not _is_strict_int(gain_min) or not (0 <= gain_min <= 1000)):
+            return []
+        if gain_max is not None and (not _is_strict_int(gain_max) or not (0 <= gain_max <= 1000)):
+            return []
+        if gain_min is not None and gain_max is not None and gain_min > gain_max:
+            return []
+
+        payload: dict[str, Any] = {
+            "item_id": iid,
+            "name": raw_name[:40],
+            "cat": cat,
+            "mode": mode,
+            "is_probabilistic": bool(event.get("is_probabilistic", False)),
+            "confidence": round(min(1.0, float(conf)), 4),
+        }
+        round_num = event.get("round", (state or {}).get("round") if isinstance(state, dict) else None)
+        if _is_strict_int(round_num) and round_num > 0:
+            payload["round"] = int(round_num)
+        if raw_reason:
+            payload["reason"] = raw_reason[:MAX_PAYLOAD_STR_LEN]
+
+        int_fields = (
+            ("gain", 0, 1000),
+            ("gain_min", 0, 1000),
+            ("gain_max", 0, 1000),
+            ("stat", 0, 106),
+            ("per_stat", 0, 500),
+            ("ps", -200, 300),
+            ("max_ps", -50, 200),
+            ("gold_gain", 0, 2000),
+            ("orig_price", 0, 2000),
+            ("ppa_bucket", 0, 4),
+        )
+        for fk, lo_b, hi_b in int_fields:
+            v = event.get(fk)
+            if v is not None:
+                if not _is_strict_int(v) or not (lo_b <= v <= hi_b):
+                    return []
+                payload[fk] = int(v)
+
+        uses_ppa = event.get("uses_store_ppa")
+        if isinstance(uses_ppa, bool):
+            payload["uses_store_ppa"] = uses_ppa
+
+        return [{
+            "obs_key": f"store:{fam}:{iid}",
+            "obs_kind": "store_ocr",
             "chapter_family": fam,
             "clean_grade": "gold",
             "conflict_local": 0,

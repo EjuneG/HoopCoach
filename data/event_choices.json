@@ -1531,7 +1531,7 @@
     "name": "一砖入魂·一",
     "branches": {
       "1": {
-        "count": 8,
+        "count": 9,
         "effect_id": 1,
         "ps": 0,
         "coins": 0,
@@ -1569,7 +1569,7 @@
         }
       },
       "1": {
-        "count": 5,
+        "count": 6,
         "effect_id": 1,
         "ps": 0,
         "coins": 0,
@@ -1594,7 +1594,7 @@
         "max_props": {}
       },
       "1": {
-        "count": 10,
+        "count": 11,
         "effect_id": 392,
         "ps": 10,
         "coins": 0,
@@ -2460,7 +2460,7 @@
         "max_props": {}
       },
       "3": {
-        "count": 16,
+        "count": 18,
         "effect_id": 6110006,
         "ps": 0,
         "coins": 40,
@@ -2482,7 +2482,7 @@
         "random_max_prop": 100
       },
       "2": {
-        "count": 17,
+        "count": 18,
         "effect_id": 6110010,
         "ps": 70,
         "coins": 0,
@@ -2490,7 +2490,7 @@
         "max_props": {}
       },
       "3": {
-        "count": 11,
+        "count": 12,
         "effect_id": 6110012,
         "ps": 0,
         "coins": 50,
@@ -2511,7 +2511,7 @@
         "max_props": {}
       },
       "3": {
-        "count": 9,
+        "count": 11,
         "effect_id": 6110018,
         "ps": 0,
         "coins": 50,
@@ -2779,7 +2779,7 @@
     "name": "热玉米浓汤",
     "branches": {
       "2": {
-        "count": 3,
+        "count": 4,
         "effect_id": 7217,
         "ps": 0,
         "coins": 0,
@@ -2794,7 +2794,7 @@
     "name": "整洁的白板笔",
     "branches": {
       "1": {
-        "count": 5,
+        "count": 6,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -2853,6 +2853,16 @@
         "coins": 0,
         "props": {},
         "max_props": {}
+      },
+      "2": {
+        "count": 1,
+        "effect_id": 7230,
+        "ps": 0,
+        "coins": 0,
+        "props": {},
+        "max_props": {
+          "106": 26
+        }
       }
     }
   },
@@ -3055,7 +3065,7 @@
     "name": "一砖入魂·三",
     "branches": {
       "1": {
-        "count": 2,
+        "count": 3,
         "effect_id": 1,
         "ps": 0,
         "coins": 0,
@@ -3119,6 +3129,30 @@
           "101": 5
         },
         "max_props": {}
+      }
+    }
+  },
+  "100237": {
+    "name": "窗台新芽",
+    "branches": {
+      "1": {
+        "count": 2,
+        "effect_id": 7307,
+        "ps": 0,
+        "coins": 0,
+        "props": {},
+        "max_props": {},
+        "random_prop": 22
+      },
+      "2": {
+        "count": 0,
+        "effect_id": null,
+        "ps": 10,
+        "coins": 0,
+        "props": {},
+        "max_props": {},
+        "label": "精力+10",
+        "source": "ocr"
       }
     }
   }

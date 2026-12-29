@@ -59,26 +59,63 @@ def is_store_item_buyable(item: Optional[dict]) -> bool:
     return int(item.get("num", 0) or 0) > 0 and not bool(item.get("frozen", False))
 
 
+def _adapt_dynamic_store_meta(entry: Optional[dict]) -> Optional[dict]:
+    """将 overlay / 本机视觉学习表中的规范化商店条目适配为 EV 引擎兼容副本（不改原对象）。"""
+    if not isinstance(entry, dict):
+        return None
+    out = dict(entry)
+    mode_s = str(out.get("mode") or "").strip().lower()
+    if mode_s in ("random_1", "random"):
+        out["mode"] = "rand_1"
+    return out
+
+
+def _lookup_local_learned_store_item(iid: int, state: Optional[dict], chapter_family: str) -> Optional[dict]:
+    if not isinstance(state, dict):
+        return None
+    learned = state.get("blizzard_store_learned_map")
+    if not isinstance(learned, dict) or not learned:
+        return None
+    entry = learned.get(iid)
+    if entry is None:
+        entry = learned.get(str(iid))
+    if not isinstance(entry, dict):
+        return None
+    ent_fam = str(entry.get("chapter_family") or "").strip().lower()
+    if ent_fam and chapter_family and ent_fam != chapter_family:
+        return None
+    return _adapt_dynamic_store_meta(entry)
+
+
 def get_store_item_meta(iid: int, state: Optional[dict] = None) -> Optional[dict]:
-    """按剧本隔离读取商店道具目录：先查静态表（雪原只查 BLIZZARD_STORE_ITEM_CATALOG），仅静态表未命中时安全兜底查询公共词典 overlay。"""
+    """
+    按剧本隔离读取商店道具目录（硬锁只补未知、绝不覆写静态表）：
+    查表优先级：静态表 → crowd_dict overlay → 本机内存视觉学习表 `blizzard_store_learned_map`。
+    """
     iid_i = int(iid or 0)
     if state is not None and is_blizzard_chapter(state):
         meta = BLIZZARD_STORE_ITEM_CATALOG.get(iid_i)
         if meta is not None:
             return meta
         try:
-            return crowd_dict.lookup_overlay_store_item(iid_i, "blizzard")
+            ov = crowd_dict.lookup_overlay_store_item(iid_i, "blizzard")
+            if ov is not None:
+                return _adapt_dynamic_store_meta(ov)
         except Exception:
-            return None
+            pass
+        return _lookup_local_learned_store_item(iid_i, state, "blizzard")
     meta = STORE_ITEM_CATALOG.get(iid_i)
     if meta is not None:
         return meta
     if state is None or int(state.get("chapter_cfg_id", 5) or 5) == 5:
         try:
-            return crowd_dict.lookup_overlay_store_item(iid_i, "ch5")
+            ov = crowd_dict.lookup_overlay_store_item(iid_i, "ch5")
+            if ov is not None:
+                return _adapt_dynamic_store_meta(ov)
         except Exception:
-            return None
-    return None
+            pass
+        return _lookup_local_learned_store_item(iid_i, state, "ch5")
+    return _lookup_local_learned_store_item(iid_i, state, "")
 
 
 def clean_store_item_display_name(name: str) -> str:

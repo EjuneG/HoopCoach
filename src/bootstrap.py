@@ -47,6 +47,8 @@ import html  # noqa: F401
 import http  # noqa: F401
 import http.client  # noqa: F401
 import http.server  # noqa: F401
+import importlib  # noqa: F401
+import importlib.util  # noqa: F401
 import io  # noqa: F401
 import math  # noqa: F401
 import mimetypes  # noqa: F401

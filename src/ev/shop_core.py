@@ -33,6 +33,7 @@ from .constants import (
     UPGRADEABLE_STAMINA_ITEM_IDS,
 )
 from .primitives import (
+    calc_raw_cap_headroom,
     calc_stat_gain_ev,
     classify_store_stat_tier,
     clean_store_item_display_name,
@@ -277,7 +278,7 @@ def is_blizzard_deferred_free_gift(it: dict, state: Optional[dict] = None) -> bo
         if exp_r in (6, 7):
             return True
         return int(st.get("weekend_day", 1) or 1) != 2
-    if is_event_gold_gift or is_unknown_free or (cid == 6 and exp_r == 43):
+    if is_event_gold_gift or is_unknown_free or (cid == 6 and exp_r in (43, 45, 46, 47)):
         return True
     return has_pending_blizzard_shop_ppa_growth(st)
 
@@ -482,6 +483,349 @@ def arashiyama_restock_bonus_pct(restock_step: int, profile: dict) -> int:
     return 0
 
 
+def _resolve_shop_stat_dims(meta: Optional[dict], state: Optional[dict]) -> tuple[int, ...]:
+    """解析商店属性道具实际作用的属性维度 ID 元组 (101..106)，供破平分与连补触顶快检共用。"""
+    if not isinstance(meta, dict) or meta.get("cat") != "stat":
+        return ()
+    mode = str(meta.get("mode") or "single")
+    if mode == "single":
+        st_id = int(meta.get("stat", 0) or 0)
+        return (st_id,) if 101 <= st_id <= 106 else ()
+    if mode in ("all_6", "rand_1"):
+        return (101, 102, 103, 104, 105, 106)
+    rec_stats = tuple(k for k in get_char_rec_stats(state or {}) if 101 <= int(k) <= 106)
+    if mode == "dual_observed":
+        obs = tuple(int(x) for x in (meta.get("observed_stats") or ()) if 101 <= int(x) <= 106)
+        return obs or rec_stats[:2]
+    if mode in ("rec_2", "rec_1"):
+        return rec_stats
+    return ()
+
+
+def calc_shop_stat_tie_score(
+    iid: int,
+    state: Optional[dict],
+    *,
+    cur_props: Optional[dict] = None,
+) -> float:
+    """
+    同价同 EV 商店属性书破平分（仅严格作为 EV/花费平手后的次级破平，绝不产生任何 EV 漂移）：
+    1. 第一优先：距离属性上限的绝对可吸收原始容量 `calc_raw_cap_headroom(cur_v, max_v)` 更大
+       （同等当前属性下即优先上限 `prop_max` 更高，最大限度防高练度局后续训练/连补撞墙）；
+    2. 第二优先：角色推荐属性 `rec_stats`；
+    3. 第三优先：属性上限 `max_v` 更高兜底。
+    非属性道具返回 0.0；多维道具按涉及维度取均值，支持组合背包直接线性累加。
+    """
+    if not isinstance(state, dict):
+        return 0.0
+    meta = get_store_item_meta(int(iid), state)
+    dims = _resolve_shop_stat_dims(meta, state)
+    if not dims:
+        return 0.0
+    props = cur_props if cur_props is not None else (state.get("props") or {})
+    prop_max = state.get("prop_max") or {}
+    rec_set = set(get_char_rec_stats(state))
+    tot = 0.0
+    for k in dims:
+        cur_v = int(props.get(k, 200))
+        max_v = int(prop_max.get(k, 1600))
+        headroom = float(calc_raw_cap_headroom(cur_v, max_v))
+        rec_b = 100.0 if k in rec_set else 0.0
+        tot += headroom * 1000.0 + rec_b + float(max_v) * 0.01
+    return round(tot / float(len(dims)), 2)
+
+
+def _sim_arashiyama_restock_step_evs(
+    iid: int,
+    raw_base_ev: float,
+    cur_r: int,
+    max_steps: int,
+    stock_bought: int,
+    prof: dict,
+    state: dict,
+    *,
+    strategy: Optional[dict] = None,
+    cur_props: Optional[dict] = None,
+    is_final: bool = False,
+) -> list[float]:
+    """
+    估算岚山连补未来 1..max_steps 份的单份期望 EV：
+    - 若全涉及维度在吃满货架库存 + 全部未来补货后仍远未进入近顶区 (<91% 上限)，
+      走 O(1) 快速路径直接返回原线性公式，对常规局/单测绝对 0.000 零漂移；
+    - 一旦可能逼近 92% 近顶衰减区或撞穿 prop_max，逐份推进 sim_p 并以
+      `cap_keep_ratio = step_phys / uncapped_phys` 精确扣除撞顶溢出与近顶衰减，
+      防止把 2★ 岚山补货槽浪费给买完 1~2 本就会顶穿上限的维度。
+    """
+    linear_evs = [
+        raw_base_ev * (1.0 + arashiyama_restock_bonus_pct(cur_r + s, prof) / 100.0)
+        for s in range(1, max_steps + 1)
+    ]
+    if max_steps <= 0 or raw_base_ev <= 0.0 or not isinstance(state, dict):
+        return linear_evs
+    meta = get_store_item_meta(int(iid), state)
+    dims = _resolve_shop_stat_dims(meta, state)
+    if not dims:
+        return linear_evs
+    props_in = cur_props if cur_props is not None else (state.get("props") or {})
+    prop_max = state.get("prop_max") or {}
+    if not props_in or not prop_max:
+        return linear_evs
+
+    raw_g_m = meta.get("gain")
+    per_s_m = meta.get("per_stat")
+    if raw_g_m is None and per_s_m is None:
+        return linear_evs
+    mode = str(meta.get("mode") or "single")
+    base_gain = int(per_s_m if (mode in ("all_6", "rec_2", "dual_observed") and per_s_m is not None) else (raw_g_m if raw_g_m is not None else (per_s_m or 20)))
+    base_ppa_pct, eff66_pct = (0, 0)
+    if is_blizzard_chapter(state) and meta.get("uses_store_ppa"):
+        ppa_bucket = int(meta.get("ppa_bucket", 2) or 2)
+        base_ppa_pct, eff66_pct = get_blizzard_store_ppa_parts(state, ppa_bucket)
+    max_b_pct = arashiyama_restock_bonus_pct(cur_r + max_steps, prof)
+    tot_max_pct = base_ppa_pct + eff66_pct + max_b_pct
+    max_step_gain = (
+        calc_blizzard_store_boosted(base_gain, base_ppa_pct, eff66_pct=eff66_pct, extra_pct=max_b_pct)
+        if tot_max_pct > 0
+        else base_gain
+    )
+    stk_cnt = max(1, int(stock_bought))
+    worst_add = max_step_gain * (stk_cnt + max_steps)
+    if all((int(props_in.get(k, 200)) + worst_add) < int(prop_max.get(k, 1600)) * 0.91 for k in dims):
+        return linear_evs
+
+    strat_eff = strategy if strategy is not None else get_default_strategy()
+    rem_ov = 0 if is_final else None
+    uncapped_max = {k: 99999 for k in range(101, 107)}
+
+    # 先推进已买完的初始货架库存 stk_cnt 份，得到触发第 1 次补货前的真实属性起点
+    init_res = calc_shop_stat_item_ev(
+        iid, state, strat_eff, cur_props=props_in, cnt=stk_cnt, rem_trains_override=rem_ov
+    )
+    sim_p = dict(init_res.get("next_props") or props_in)
+
+    out_evs: list[float] = []
+    for s_idx in range(1, max_steps + 1):
+        b_pct = arashiyama_restock_bonus_pct(cur_r + s_idx, prof)
+        step_res = calc_shop_stat_item_ev(
+            iid,
+            state,
+            strat_eff,
+            cur_props=sim_p,
+            cnt=1,
+            rem_trains_override=rem_ov,
+            restock_pct_override=b_pct,
+        )
+        step_phys = float(step_res.get("ev", 0.0) or 0.0)
+        if step_phys <= 1e-6:
+            out_evs.append(0.0)
+            continue
+        uncap_res = calc_shop_stat_item_ev(
+            iid,
+            state,
+            strat_eff,
+            cur_props=sim_p,
+            cnt=1,
+            rem_trains_override=rem_ov,
+            restock_pct_override=b_pct,
+            prop_max_override=uncapped_max,
+        )
+        uncap_phys = float(uncap_res.get("ev", 0.0) or 0.0)
+        cap_keep_ratio = min(1.0, step_phys / uncap_phys) if uncap_phys > 1e-6 else 1.0
+        out_evs.append(linear_evs[s_idx - 1] * cap_keep_ratio)
+        sim_p = dict(step_res.get("next_props") or sim_p)
+    return out_evs
+
+
+def calc_shop_bond_effect_pct(
+    iid: int,
+    state: Optional[dict],
+    *,
+    include_shelf_restock: bool = True,
+    _lineup_readers: Optional[tuple] = None,
+) -> int:
+    """
+    计算商店器材手册（cat=='bond'）实际生效的商品效果百分比（effect_type=66，不含 store_ppa）：
+    - 实机 3 份日志零误差铁锤：store_ppa（餐车/营舍/雪灯祭属性桶）严格不作用于 bond 手册；
+    - 实机 R21 31044(+15) 羽田升阶(20) × 2★羽田心结 1011012(+5%) = floor(20*1.05) = +21 熟零误差验证
+      effect_type=66 商店商品效果乘区（物超所值+12% / 羽田2★+5% / 白神1★+20%[消费>=300] / 洺瑶2★+8% / SR2★+3%）
+      直接作用于升阶后的手册熟练度；
+    - 货架已实时观测到的 restock_effect_pct 仅在 include_shelf_restock=True 时计入，未来未生成补货副本保守按 0 计。
+    """
+    if not isinstance(state, dict):
+        return 0
+    pct = 0
+    if is_blizzard_chapter(state):
+        pct += max(0, int(state.get("store_extra_effect_pct", 0) or 0))
+    _, lineup_b, _, _has_hk_b, _, _ = (
+        _lineup_readers if _lineup_readers is not None else build_lineup_talent_readers(state)
+    )
+    if 1011 in lineup_b and _has_hk_b(1011, 2):
+        pct += 5
+    if 1045 in lineup_b and _has_hk_b(1045, 1):
+        if int(state.get("store_spent_gold", 0) or 0) >= 300:
+            pct += 20
+    if 1006 in lineup_b and _has_hk_b(1006, 2):
+        pct += 8
+    for sr_cid in (1010, 1023, 1026, 1040):
+        if sr_cid in lineup_b and _has_hk_b(sr_cid, 2):
+            pct += 3
+    if include_shelf_restock and iid > 0:
+        pct += get_shelf_item_restock_effect_pct(int(iid), state)
+    return max(0, pct)
+
+
+def get_shop_bond_gain_branches(
+    iid: int,
+    state: Optional[dict],
+    *,
+    include_shelf_restock: bool = True,
+) -> tuple[int, int, float]:
+    """
+    返回单本器材手册的真实熟练度增益双分支 `(g_base_eff, g_up_eff, p_upgrade)`：
+    - 1011 羽田（全品质，2★金品+10%）与 1023 清水（蓝/紫+5/+10）互斥取大；
+    - 升阶后统一乘 effect_type=66 商品效果百分比并向下取整（floor(g * (100 + eff_pct) // 100)）。
+    """
+    meta = get_store_item_meta(int(iid), state) or {}
+    base_gain = max(1, int(meta.get("trammel_gain", 5) or 5))
+    p_bond_upgrade = 0.0
+    readers = build_lineup_talent_readers(state) if isinstance(state, dict) else None
+    if readers is not None and base_gain in (5, 10, 15):
+        _, lineup_b, _lv5_b, _has_hk_b, _role_scale_b, _ = readers
+        p_h_b = (0.55 + 0.025 * (_lv5_b(1011) - 1)) * _role_scale_b(1011) if 1011 in lineup_b else 0.0
+        if p_h_b > 0.0 and base_gain >= 15 and _has_hk_b(1011, 2):
+            p_h_b = min(1.0, p_h_b + 0.10)
+        p_s_b = (
+            (0.40 + 0.025 * (_lv5_b(1023) - 1)) * _role_scale_b(1023)
+            if (1023 in lineup_b and base_gain <= 10)
+            else 0.0
+        )
+        p_bond_upgrade = min(1.0, max(p_h_b, p_s_b))
+
+    eff_pct = calc_shop_bond_effect_pct(
+        int(iid), state, include_shelf_restock=include_shelf_restock, _lineup_readers=readers
+    )
+    g_base_eff = (base_gain * (100 + eff_pct)) // 100 if eff_pct > 0 else base_gain
+    if p_bond_upgrade > 0.0:
+        up_raw = base_gain + 5
+        g_up_eff = (up_raw * (100 + eff_pct)) // 100 if eff_pct > 0 else up_raw
+    else:
+        g_up_eff = g_base_eff
+    return g_base_eff, g_up_eff, p_bond_upgrade
+
+
+def advance_bond_trammel_dist(
+    dist: list[tuple[float, dict]],
+    g_base: int,
+    g_up: int,
+    p_up: float,
+) -> list[tuple[float, dict]]:
+    """按 1 本手册的 `(g_base, g_up, p_up)` 精确推进熟度概率分布并自动合并同态。"""
+    if not dist:
+        return []
+    merged: dict[tuple[tuple, ...], tuple[float, dict]] = {}
+    branches = (
+        [(1.0 - p_up, g_base), (p_up, g_up)]
+        if (p_up > 1e-9 and g_up != g_base)
+        else [(1.0, g_base)]
+    )
+    for pr_0, tm in dist:
+        if pr_0 <= 1e-9:
+            continue
+        for pr_b, g_v in branches:
+            if pr_b <= 1e-9:
+                continue
+            nxt_tm = {k: min(100, int(v or 0) + g_v) for k, v in tm.items()}
+            ck = tuple(sorted(nxt_tm.items()))
+            prev = merged.get(ck)
+            if prev is None:
+                merged[ck] = (pr_0 * pr_b, nxt_tm)
+            else:
+                merged[ck] = (prev[0] + pr_0 * pr_b, prev[1])
+    return list(merged.values())
+
+
+def sim_arashiyama_bond_restock_step_evs(
+    iid: int,
+    price: int,
+    init_count: int,
+    max_steps: int,
+    state: dict,
+    *,
+    trammel_override: Optional[dict] = None,
+    strategy: Optional[dict] = None,
+    start_dist: Optional[list[tuple[float, dict]]] = None,
+) -> list[float]:
+    """
+    精确 2-分支递推岚山补货出的第 1..max_steps 本器材手册（cat=='bond'）的期望单份 EV：
+    - 起点先推进货架已购 init_count 本（或复用外部合并后的 start_dist），考虑羽田/清水升阶双分支与满 100 溢出截断；
+    - 未来未生成的补货副本保守不猜测 1★/2★ 岚山 restock_effect_pct（include_shelf_restock=False），仅计实锤 eff66 与升阶；
+    - 当全队熟练度已满时后续阶自然归零，绝不虚高连补收益。
+    """
+    if max_steps <= 0 or not isinstance(state, dict):
+        return []
+    if get_remaining_trains(state) <= 0:
+        return [0.0] * max_steps
+
+    g_base_now, g_up_now, p_up_now = get_shop_bond_gain_branches(iid, state, include_shelf_restock=True)
+    g_base_fut, g_up_fut, p_up_fut = get_shop_bond_gain_branches(iid, state, include_shelf_restock=False)
+
+    if start_dist is not None:
+        dist = [(float(pr), dict(tm)) for pr, tm in start_dist if pr > 1e-9]
+    else:
+        raw_map = trammel_override if trammel_override is not None else (
+            state.get("supactor_trammel") or state.get("supactor_card_trammel") or {}
+        )
+        if not raw_map:
+            # 无详细卡熟表时退化为保守衰减估值
+            base_once = float(
+                calc_shop_bond_item_ev(
+                    iid, price, state, strategy=strategy, include_shelf_restock=False
+                ).get("ev", 0.0)
+                or 0.0
+            )
+            return [round(base_once * (0.65 ** (init_count + s - 1)), 1) for s in range(1, max_steps + 1)]
+        dist = [(1.0, {k: min(100, max(0, int(v or 0))) for k, v in raw_map.items()})]
+
+    for c_idx in range(max(0, int(init_count or 0))):
+        if c_idx == 0:
+            dist = advance_bond_trammel_dist(dist, g_base_now, g_up_now, p_up_now)
+        else:
+            dist = advance_bond_trammel_dist(dist, g_base_fut, g_up_fut, p_up_fut)
+
+    out_evs: list[float] = []
+    ev_cache: dict[tuple[tuple, ...], float] = {}
+    for _ in range(max_steps):
+        exp_ev = 0.0
+        any_unmaxed = False
+        for pr, tm in dist:
+            if pr <= 1e-9 or all(int(v) >= 100 for v in tm.values()):
+                continue
+            any_unmaxed = True
+            ck = tuple(sorted(tm.items()))
+            ev_v = ev_cache.get(ck)
+            if ev_v is None:
+                ev_v = float(
+                    calc_shop_bond_item_ev(
+                        iid,
+                        price,
+                        state,
+                        trammel_override=tm,
+                        strategy=strategy,
+                        include_shelf_restock=False,
+                    ).get("ev", 0.0)
+                    or 0.0
+                )
+                ev_cache[ck] = ev_v
+            exp_ev += pr * ev_v
+        out_evs.append(round(exp_ev, 2))
+        if not any_unmaxed or exp_ev <= 1e-6:
+            while len(out_evs) < max_steps:
+                out_evs.append(0.0)
+            break
+        dist = advance_bond_trammel_dist(dist, g_base_fut, g_up_fut, p_up_fut)
+    return out_evs
+
+
 def calc_arashiyama_item_chain_metrics(
     iid: int,
     price: int,
@@ -496,11 +840,17 @@ def calc_arashiyama_item_chain_metrics(
     is_restockable: bool = True,
     stock_num: int = 1,
     is_stat_like: bool = True,
+    strategy: Optional[dict] = None,
+    cur_props: Optional[dict] = None,
+    is_final: bool = False,
+    item_cat: str = "",
+    trammel_override: Optional[dict] = None,
 ) -> dict:
     """
     估算在当前余额 avail_budget 与剩余全店补货槽 rem_total 下，优先连买商品 iid 的岚山补货期望变现指标：
     - 仅当买完当前库存后仍有预算买下补货出来的额外份、且该额外份边际净赚 > 0 时，补货槽才计入正变现；
     - 2★ 岚山连续补货 1/2/3 次自动叠算 +25%/+50%/+75% 加成，天然鼓励集中把高单件 EV 大件连补叠满；
+    - 同样支持 cat=='bond' 器材手册沿熟练度非线性递减连补（早中期低熟连补高收益自然入池竞争槽位，中后期满熟自动归零）；
     - 买不起连补的贵货（如只剩 160 金买 130 金大件）expected_extra_buys=0，避免无脑追贵造成空气库存。
     """
     prof = profile if profile is not None else get_arashiyama_restock_profile(state)
@@ -520,10 +870,11 @@ def calc_arashiyama_item_chain_metrics(
     cur_r = int(prof["restock_tbl"].get(int(iid), 0) if cur_restocked is None else cur_restocked)
     per_cap = int(prof["per_item_cap"])
     rem_item_slots = min(rem_slots, max(0, per_cap - cur_r))
+    is_bond_chain = (str(item_cat or "") == "bond")
     obs_pct = get_shelf_item_restock_effect_pct(int(iid), state)
-    is_stacking = bool((prof.get("has_hk2") and (cur_r > 0 or obs_pct > 0)) or obs_pct >= 25)
+    is_stacking = False if is_bond_chain else bool((prof.get("has_hk2") and (cur_r > 0 or obs_pct > 0)) or obs_pct >= 25)
 
-    if rem_item_slots <= 0 or not is_stat_like or base_unit_ev <= 0.0:
+    if rem_item_slots <= 0 or (not is_stat_like and not is_bond_chain) or base_unit_ev <= 0.0:
         return {
             "can_restock": rem_item_slots > 0,
             "cur_restocked": cur_r,
@@ -536,7 +887,7 @@ def calc_arashiyama_item_chain_metrics(
 
     p_i = max(0, int(price))
     # 剥离当前货架已有 restock_effect_pct，还原 0 补货基准单件 EV 再按未来层数递推
-    raw_base_ev = base_unit_ev / (1.0 + obs_pct / 100.0) if obs_pct > 0 else base_unit_ev
+    raw_base_ev = base_unit_ev / (1.0 + obs_pct / 100.0) if (not is_bond_chain and obs_pct > 0) else base_unit_ev
     # 需先买得起当前第 1 份，剩余预算决定最多还能买几份补货出来的副本
     if avail_budget < p_i:
         return {
@@ -566,6 +917,29 @@ def calc_arashiyama_item_chain_metrics(
     first_guar = bool(prof["first_guaranteed"])
     stk = max(1, int(stock_num))
 
+    if is_bond_chain:
+        step_evs = sim_arashiyama_bond_restock_step_evs(
+            iid,
+            p_i,
+            stk,
+            max_affordable_extra,
+            state,
+            trammel_override=trammel_override,
+            strategy=strategy,
+        )
+    else:
+        step_evs = _sim_arashiyama_restock_step_evs(
+            iid,
+            raw_base_ev,
+            cur_r,
+            max_affordable_extra,
+            stk,
+            prof,
+            state,
+            strategy=strategy,
+            cur_props=cur_props,
+            is_final=is_final,
+        )
     surv_prob = 1.0
     exp_buys = 0.0
     exp_ev = 0.0
@@ -579,8 +953,7 @@ def calc_arashiyama_item_chain_metrics(
         else:
             p_step = base_p
         surv_prob *= p_step
-        bonus_pct = arashiyama_restock_bonus_pct(target_r, prof)
-        step_ev = raw_base_ev * (1.0 + bonus_pct / 100.0)
+        step_ev = step_evs[step_idx - 1]
         step_net = step_ev - p_i * max(0.0, float(gold_unit_opp))
         if step_net <= 0.0:
             break
@@ -651,11 +1024,16 @@ def calc_arashiyama_bundle_restock_bonus(
     keep_gold_fn: Optional[Callable[[float], float]] = None,
     end_gold_after_picked: float = 0.0,
     is_clearance: bool = False,
+    strategy: Optional[dict] = None,
+    cur_props: Optional[dict] = None,
+    trammel_override: Optional[dict] = None,
+    bond_step_cache: Optional[dict] = None,
 ) -> float:
     """
     评估购买一组商品 picked_entries 后，利用剩余金币 rem_budget 与全店剩余岚山补货槽，
     继续连买补货出来的优质副本所能带来的额外期望收益（周末返回净 EV 增量，终局清仓返回总属性 EV 增量）：
     - 严格按单槽期望净变现从高到低分配剩余补货槽（<= rem_total），且受真实剩余预算 rem_budget 约束；
+    - 统一纳入属性书/白神特供与可补货器材手册（bond，沿熟度非线性递减，买完初始本后若第 2/3 本仍正净 EV 则公平竞槽）；
     - 买不起连补时自然返回 0.0，高预算时自然引导组合优先纳入高单件 EV 大件并保留现金吃满连补。
     """
     prof = profile if profile is not None else get_arashiyama_restock_profile(state)
@@ -668,28 +1046,50 @@ def calc_arashiyama_bundle_restock_bonus(
     base_p = float(prof["base_prob"])
     restock_tbl = prof["restock_tbl"]
 
-    # 合并同 ID 条目，计算每件可补货属性大件可提供的未来补货层
+    # 合并同 ID 条目，计算每件可补货高价值品（属性大件/白神特供/器材手册）可提供的未来补货层
     by_id: dict[int, dict] = {}
+    all_picked_bonds: list[tuple[int, int]] = []
     for e in picked_entries:
         iid = int(e.get("id", 0) or 0)
+        cat = str(e.get("cat") or e.get("kind") or "")
+        cnt = max(1, int(e.get("count", 1) or 1))
+        if iid > 0 and cat == "bond":
+            all_picked_bonds.append((iid, cnt))
         if iid <= 0 or not e.get("is_restockable", False):
             continue
-        cat = str(e.get("cat") or e.get("kind") or "")
-        if cat not in ("special", "stat", "stamina_stat"):
+        if cat not in ("special", "stat", "stamina_stat", "bond"):
+            continue
+        if cat == "bond" and is_clearance:
             continue
         u_ev = float(e.get("unit_ev", 0.0) or 0.0)
         if u_ev <= 0.0:
             continue
-        cnt = max(1, int(e.get("count", 1) or 1))
         price = max(0, int(e.get("price", 0) or 0))
         prev = by_id.get(iid)
         if prev is None:
-            by_id[iid] = {"id": iid, "price": price, "count": cnt, "unit_ev": u_ev}
+            by_id[iid] = {"id": iid, "price": price, "count": cnt, "unit_ev": u_ev, "cat": cat}
         else:
             prev["count"] += cnt
 
     if not by_id:
         return 0.0
+
+    # 若组合包含可补货 bond，先将组合内所有已购初始 bond 的熟度增量推进完毕，确保补货副本估值绝对零双计
+    bond_post_dist: Optional[list[tuple[float, dict]]] = None
+    if any(info["cat"] == "bond" for info in by_id.values()):
+        raw_tmap = trammel_override if trammel_override is not None else (
+            state.get("supactor_trammel") or state.get("supactor_card_trammel") or {}
+        )
+        if raw_tmap:
+            bond_post_dist = [(1.0, {k: min(100, max(0, int(v or 0))) for k, v in raw_tmap.items()})]
+            for b_iid, b_cnt in all_picked_bonds:
+                gb_now, gu_now, pu_now = get_shop_bond_gain_branches(b_iid, state, include_shelf_restock=True)
+                gb_fut, gu_fut, pu_fut = get_shop_bond_gain_branches(b_iid, state, include_shelf_restock=False)
+                for b_step in range(b_cnt):
+                    if b_step == 0:
+                        bond_post_dist = advance_bond_trammel_dist(bond_post_dist, gb_now, gu_now, pu_now)
+                    else:
+                        bond_post_dist = advance_bond_trammel_dist(bond_post_dist, gb_fut, gu_fut, pu_fut)
 
     # 计算真实边际金价 eff_opp（彻底消除硬编码 0.35 与真实留金斜率冲突导致的非单调误杀）
     if is_clearance or keep_gold_fn is None:
@@ -712,8 +1112,9 @@ def calc_arashiyama_bundle_restock_bonus(
         p_i = info["price"]
         if p_i > bud:
             continue
+        is_bond_i = (info["cat"] == "bond")
         obs_pct = get_shelf_item_restock_effect_pct(iid, state)
-        raw_u_ev = info["unit_ev"] / (1.0 + obs_pct / 100.0) if obs_pct > 0 else info["unit_ev"]
+        raw_u_ev = info["unit_ev"] / (1.0 + obs_pct / 100.0) if (not is_bond_i and obs_pct > 0) else info["unit_ev"]
         max_steps = rem_item if p_i == 0 else min(rem_item, bud // p_i)
         if max_steps <= 0:
             continue
@@ -725,10 +1126,42 @@ def calc_arashiyama_bundle_restock_bonus(
             first_guaranteed=first_guar,
             base_prob=base_p,
         )
+        if is_bond_i:
+            cache_k_b = None
+            if bond_step_cache is not None and bond_post_dist is not None:
+                dist_sig = tuple(sorted((round(pr, 5), tuple(sorted(tm.items()))) for pr, tm in bond_post_dist))
+                cache_k_b = (iid, p_i, max_steps, dist_sig)
+            cached_s_b = bond_step_cache.get(cache_k_b) if (cache_k_b is not None and bond_step_cache is not None) else None
+            if cached_s_b is not None:
+                step_evs = cached_s_b
+            else:
+                step_evs = sim_arashiyama_bond_restock_step_evs(
+                    iid,
+                    p_i,
+                    0 if bond_post_dist is not None else info["count"],
+                    max_steps,
+                    state,
+                    trammel_override=trammel_override,
+                    strategy=strategy,
+                    start_dist=bond_post_dist,
+                )
+                if cache_k_b is not None and bond_step_cache is not None:
+                    bond_step_cache[cache_k_b] = step_evs
+        else:
+            step_evs = _sim_arashiyama_restock_step_evs(
+                iid,
+                raw_u_ev,
+                cur_r,
+                max_steps,
+                info["count"],
+                prof,
+                state,
+                strategy=strategy,
+                cur_props=cur_props,
+                is_final=is_clearance,
+            )
         for s_idx, surv in enumerate(step_probs, start=1):
-            t_r = cur_r + s_idx
-            b_pct = arashiyama_restock_bonus_pct(t_r, prof)
-            s_ev = raw_u_ev * (1.0 + b_pct / 100.0)
+            s_ev = step_evs[s_idx - 1]
             if s_ev - eff_opp * float(p_i) <= 0.0:
                 break
             steps.append((surv, p_i, s_ev))
@@ -749,7 +1182,7 @@ def calc_arashiyama_bundle_restock_bonus(
     max_rst_cost = sum(rst_slot_prices[:rem_slots])
     is_gold_tight = (not prof.get("has_hk2")) and (bud < max_rst_cost)
 
-    item_chains: list[tuple[tuple[float, ...], int, list[tuple[float, int, float]]]] = []
+    item_chains: list[tuple[tuple[float, ...], float, int, list[tuple[float, int, float]]]] = []
     for iid, p_i, avg_step_ev, avg_step_net, steps in raw_chains:
         if is_gold_tight:
             if p_i == 0:
@@ -758,14 +1191,15 @@ def calc_arashiyama_bundle_restock_bonus(
                 sort_key = (0.0, avg_step_net / float(p_i), avg_step_net, avg_step_ev)
         else:
             sort_key = (0.0, avg_step_net, avg_step_ev, float(p_i))
-        item_chains.append((sort_key, iid, steps))
+        tie_i = calc_shop_stat_tie_score(iid, state, cur_props=cur_props)
+        item_chains.append((sort_key, tie_i, iid, steps))
 
-    item_chains.sort(key=lambda x: (x[0], -x[1]), reverse=True)
+    item_chains.sort(key=lambda x: (x[0], x[1], -x[2]), reverse=True)
     slots_left = float(rem_slots)
     bud_left = float(bud)
     end_g_cur = float(end_gold_after_picked)
     total_bonus = 0.0
-    for _, _, steps in item_chains:
+    for _, _, _, steps in item_chains:
         if slots_left <= 1e-6:
             break
         for prob_s, p_s, ev_s in steps:
@@ -1911,19 +2345,33 @@ def calc_shop_bond_item_ev(
     state: dict,
     trammel_override: dict = None,
     strategy: Optional[dict] = None,
+    *,
+    include_shelf_restock: bool = True,
 ) -> dict:
     """
     基于 supactor_dict 实时器材熟练度 (0..100) 与本局剩余训练回合数，
-    精确计算商店『全器材熟练+5/+10/+15』(1113/1111/1112) 的动态有效属性当量 (EV)（v0.10.2 离散台阶校准）：
-    - 区分 NON_CRIT_EQUIPMENT_IDS（哨子 11004 单独走 70/100 里程碑；其余不可暴击器材计 0 EV）；
+    精确计算商店『全器材熟练+5/+10/+15』(1113/1111/1112 / 雪原 31045/31043/31044) 的动态有效属性当量 (EV)：
+    - 区分 NON_CRIT_EQUIPMENT_IDS（哨子 11004 / 雪原薪火之灯 11010 独立里程碑；其余不可暴击器材计 0 EV）；
     - 可暴击器材按每训固定 +13 离散台阶为主值 + 15% 空转垫步残值计价，剩余回合来不及满彩自动归零；
-    - 已满 100 熟练的器材溢出部分计 0 EV，并统计实际减少的满彩点击次数 saved_clicks。
+    - 接入实机零误差实锤的羽田/清水升阶双分支与 effect_type=66 商品效果乘区（不含 store_ppa），并感知高概率升阶满熟里程碑。
     """
-    meta = get_store_item_meta(iid, state) or {}
-    gain = int(meta.get("trammel_gain", 5))
     rem_turns = get_remaining_trains(state)
     if rem_turns <= 0:
-        return {"ev": 0.0, "eff_total": 0, "maxed_new": 0, "saved_clicks": 0, "w_gain": 0, "tag": "末周0训"}
+        return {
+            "ev": 0.0,
+            "eff_total": 0,
+            "maxed_new": 0,
+            "saved_clicks": 0,
+            "w_gain": 0,
+            "tag": "末周0训",
+            "p_upgrade": 0.0,
+            "gain_base": 0,
+            "gain_up": 0,
+            "exp_maxed_new": 0.0,
+            "up_maxed_new": 0,
+            "up_whistle_tag": "",
+            "has_milestone": False,
+        }
 
     w_strat = (strategy or {}).get("weights") or {}
     raw_map = trammel_override if trammel_override is not None else (
@@ -1931,20 +2379,10 @@ def calc_shop_bond_item_ev(
     )
     card_to_cfg = state.get("supactor_card_to_cfg", {})
 
-    # 实机日志实锤（12_26 31045 器材手册 +5 触发 1011 羽田升阶直接翻倍为 +10 全员熟度）：
-    # 1011 羽田（全品质）与 1023 清水（仅蓝/紫 +5/+10 档）互斥取大，按真实升阶率对 +5 跃迁态求期望 EV。
-    p_bond_upgrade = 0.0
-    if isinstance(state, dict) and gain in (5, 10, 15):
-        _, lineup_b, _lv5_b, _has_hk_b, _role_scale_b, _ = build_lineup_talent_readers(state)
-        p_h_b = (0.55 + 0.025 * (_lv5_b(1011) - 1)) * _role_scale_b(1011) if 1011 in lineup_b else 0.0
-        if p_h_b > 0.0 and gain >= 15 and _has_hk_b(1011, 2):
-            p_h_b = min(1.0, p_h_b + 0.10)
-        p_s_b = (
-            (0.40 + 0.025 * (_lv5_b(1023) - 1)) * _role_scale_b(1023)
-            if (1023 in lineup_b and gain <= 10)
-            else 0.0
-        )
-        p_bond_upgrade = min(1.0, max(p_h_b, p_s_b))
+    # 统一从单源分支器获取 (g_base_eff, g_up_eff, p_bond_upgrade)（含羽田/清水升阶与实锤 eff66 商店效果乘区）
+    g_base_eff, g_up_eff, p_bond_upgrade = get_shop_bond_gain_branches(
+        iid, state, include_shelf_restock=include_shelf_restock
+    )
 
     if raw_map:
         ordered_items = sorted(
@@ -1999,10 +2437,11 @@ def calc_shop_bond_item_ev(
                 "whistle_tag": whistle_tag,
             }
 
-        base_res = _eval_bond_gain_once(gain)
+        base_res = _eval_bond_gain_once(g_base_eff)
         ev = base_res["ev"]
-        if p_bond_upgrade > 0.0 and base_res["eff_total"] > 0:
-            up_res = _eval_bond_gain_once(gain + 5)
+        up_res: Optional[dict] = None
+        if p_bond_upgrade > 0.0 and g_up_eff > g_base_eff and base_res["eff_total"] > 0:
+            up_res = _eval_bond_gain_once(g_up_eff)
             exp_ev = round((1.0 - p_bond_upgrade) * base_res["ev"] + p_bond_upgrade * up_res["ev"], 1)
             if exp_ev > ev:
                 ev = exp_ev
@@ -2012,15 +2451,31 @@ def calc_shop_bond_item_ev(
         saved_clicks = base_res["saved_clicks"]
         w_gain = base_res["w_gain"]
         whistle_tag = base_res["whistle_tag"]
+        up_maxed_new = int(up_res["maxed_new"]) if up_res is not None else maxed_new
+        up_whistle_tag = str(up_res["whistle_tag"]) if up_res is not None else whistle_tag
+        exp_maxed_new = (
+            round((1.0 - p_bond_upgrade) * maxed_new + p_bond_upgrade * up_maxed_new, 2)
+            if up_res is not None
+            else float(maxed_new)
+        )
+        base_has_ms = (maxed_new > 0) or bool(whistle_tag)
+        up_has_ms = (up_res is not None) and ((up_maxed_new > 0) or bool(up_whistle_tag))
+        has_milestone = bool(base_has_ms or (p_bond_upgrade >= 0.50 and up_has_ms))
+
         tag_parts = [f"+{eff_total}熟"]
         if saved_clicks > 0:
             tag_parts.append(f"省{saved_clicks}训")
-        elif maxed_new == 0 and not whistle_tag:
+        elif maxed_new == 0 and not whistle_tag and not (p_bond_upgrade >= 0.50 and up_has_ms):
             tag_parts.append("省0训")
         if whistle_tag:
             tag_parts.append(whistle_tag)
         elif maxed_new > 0:
             tag_parts.append(f"满{maxed_new}张")
+        elif p_bond_upgrade >= 0.50 and up_has_ms:
+            if up_whistle_tag:
+                tag_parts.append(f"升阶{up_whistle_tag}")
+            elif up_maxed_new > 0:
+                tag_parts.append(f"升阶满{up_maxed_new}张")
         return {
             "ev": ev,
             "eff_total": eff_total,
@@ -2028,6 +2483,13 @@ def calc_shop_bond_item_ev(
             "saved_clicks": saved_clicks,
             "w_gain": w_gain,
             "tag": "·".join(tag_parts),
+            "p_upgrade": round(p_bond_upgrade, 3),
+            "gain_base": g_base_eff,
+            "gain_up": g_up_eff,
+            "exp_maxed_new": exp_maxed_new,
+            "up_maxed_new": up_maxed_new,
+            "up_whistle_tag": up_whistle_tag,
+            "has_milestone": has_milestone,
         }
 
     def _approx_bond_ev(g_val: int) -> float:
@@ -2035,11 +2497,25 @@ def calc_shop_bond_item_ev(
         small_disc = 0.75 if g_val < 10 else 1.0
         return round((4.0 * approx_one * small_disc) + g_val * 0.45 * min(1.0, rem_turns / 20.0), 1)
 
-    eff_total = 5 * gain
-    ev = _approx_bond_ev(gain)
-    if p_bond_upgrade > 0.0:
-        ev = max(ev, round((1.0 - p_bond_upgrade) * ev + p_bond_upgrade * _approx_bond_ev(gain + 5), 1))
-    return {"ev": ev, "eff_total": eff_total, "maxed_new": 0, "saved_clicks": 0, "w_gain": gain, "tag": f"约+{eff_total}熟"}
+    eff_total = 5 * g_base_eff
+    ev = _approx_bond_ev(g_base_eff)
+    if p_bond_upgrade > 0.0 and g_up_eff > g_base_eff:
+        ev = max(ev, round((1.0 - p_bond_upgrade) * ev + p_bond_upgrade * _approx_bond_ev(g_up_eff), 1))
+    return {
+        "ev": ev,
+        "eff_total": eff_total,
+        "maxed_new": 0,
+        "saved_clicks": 0,
+        "w_gain": g_base_eff,
+        "tag": f"约+{eff_total}熟",
+        "p_upgrade": round(p_bond_upgrade, 3),
+        "gain_base": g_base_eff,
+        "gain_up": g_up_eff,
+        "exp_maxed_new": 0.0,
+        "up_maxed_new": 0,
+        "up_whistle_tag": "",
+        "has_milestone": False,
+    }
 
 
 def calc_shop_stat_item_ev(
@@ -2050,6 +2526,8 @@ def calc_shop_stat_item_ev(
     cur_props: Optional[dict] = None,
     cnt: int = 1,
     rem_trains_override: Optional[int] = None,
+    restock_pct_override: Optional[int] = None,
+    prop_max_override: Optional[dict] = None,
 ) -> dict:
     """
     计算平日/周末商店纯属性道具 (cat=='stat') 的动态有效属性 EV（复用 calc_stat_gain_ev、商店流物理乘区与雪原 store_ppa）。
@@ -2060,7 +2538,7 @@ def calc_shop_stat_item_ev(
         return {"ev": 0.0, "real_gain": 0.0, "raw_gain": 0, "next_props": dict(cur_props or state.get("props", {})), "tag": ""}
     strat_eff = strategy if strategy is not None else get_default_strategy()
     props_in = dict(cur_props if cur_props is not None else (state.get("props") or {}))
-    prop_max = state.get("prop_max") or {}
+    prop_max = prop_max_override if prop_max_override is not None else (state.get("prop_max") or {})
     round_num = int(state.get("round", 1) or 1)
     rem_trains_now = get_remaining_trains(state) if rem_trains_override is None else int(rem_trains_override)
     rec_stats = get_char_rec_stats(state)
@@ -2078,7 +2556,11 @@ def calc_shop_stat_item_ev(
         ppa_bucket = int(meta.get("ppa_bucket", 2) or 2)
         base_ppa_pct, eff66_pct = get_blizzard_store_ppa_parts(state, ppa_bucket)
     ppa_pct = base_ppa_pct + eff66_pct
-    restock_pct = get_shelf_item_restock_effect_pct(int(iid), state)
+    restock_pct = (
+        max(0, int(restock_pct_override))
+        if restock_pct_override is not None
+        else get_shelf_item_restock_effect_pct(int(iid), state)
+    )
     eff_ppa_tot = base_ppa_pct + eff66_pct + restock_pct
     eff_raw_per = (
         calc_blizzard_store_boosted(raw_per, base_ppa_pct, eff66_pct=eff66_pct, extra_pct=restock_pct)
@@ -2187,7 +2669,12 @@ def calc_shop_stat_item_ev(
 
     raw_tot = (eff_per_stat * 6 if mode == "all_6" else (eff_per_stat * 2 if mode in ("rec_2", "dual_observed") else eff_raw_per)) * max(1, cnt)
     real_disp = int(round(tot_real)) if abs(tot_real - round(tot_real)) < 0.05 else round(tot_real, 1)
-    ppa_sfx = f"·加成+{ppa_pct}%" if ppa_pct > 0 else ""
+    has_real_ppa_boost = (
+        (eff_per_stat > per_stat)
+        if mode in ("all_6", "rec_2", "dual_observed")
+        else (eff_raw_per > raw_per)
+    )
+    ppa_sfx = f"·加成+{ppa_pct}%" if (ppa_pct > 0 and has_real_ppa_boost) else ""
     if mode == "all_6":
         p_tot = eff_per_stat * max(1, cnt)
         tag = f"全属性+{p_tot}·实+{real_disp}{ppa_sfx}" if real_disp < raw_tot else f"全属性+{p_tot}·共+{raw_tot}{ppa_sfx}"

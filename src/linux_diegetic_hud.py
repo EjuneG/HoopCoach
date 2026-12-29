@@ -4489,6 +4489,80 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
         build_blizzard_gacha_pool_sig = None  # type: ignore
         get_blizzard_unknown_gacha_slots = None  # type: ignore
 
+    store_detail_auto_capture = None
+    store_detail_ocr_lock = threading.Lock()
+    pending_store_ocr_results: list[tuple[tuple, int, dict, dict]] = []
+    apply_visual_store_detail_to_state = None  # type: ignore
+    compute_store_shelf_signature = None  # type: ignore
+    collect_unknown_buyable_store_items = None  # type: ignore
+    try:
+        _svp_path = os.path.join(BASE_DIR, "src", "experimental", "store_visual_parser.py")
+        if os.path.isfile(_svp_path):
+            import importlib.util
+
+            _svp_spec = importlib.util.spec_from_file_location("_lqsn_exp_store_visual_parser", _svp_path)
+            _svp_mod = (
+                importlib.util.module_from_spec(_svp_spec)
+                if (_svp_spec is not None and _svp_spec.loader is not None)
+                else None
+            )
+            if _svp_mod is not None and _svp_spec is not None and _svp_spec.loader is not None:
+                _svp_spec.loader.exec_module(_svp_mod)
+                StoreDetailAutoCaptureController = _svp_mod.StoreDetailAutoCaptureController
+                _apply_store_detail_to_state = _svp_mod.apply_visual_store_detail_to_state
+                _collect_unk_store_items = _svp_mod.collect_unknown_buyable_store_items
+                _compute_store_shelf_sig = _svp_mod.compute_store_shelf_signature
+
+                apply_visual_store_detail_to_state = _apply_store_detail_to_state
+                compute_store_shelf_signature = _compute_store_shelf_sig
+                collect_unknown_buyable_store_items = _collect_unk_store_items
+
+                def _is_linux_store_detail_pending(shelf_sig: tuple) -> bool:
+                    if compute_active_hud_view_mode(state) != "store":
+                        return False
+                    if _compute_store_shelf_sig(state) != shelf_sig:
+                        return False
+                    unks, _ = _collect_unk_store_items(state.get("store_items") or [], state)
+                    return bool(unks)
+
+                def _get_linux_store_parse_ctx(shelf_sig: tuple):
+                    if _compute_store_shelf_sig(state) != shelf_sig:
+                        return None
+                    return (
+                        [dict(x) for x in (state.get("store_items") or ()) if isinstance(x, dict)],
+                        {
+                            "chapter_cfg_id": state.get("chapter_cfg_id"),
+                            "round": state.get("round"),
+                            "store_ppa": dict(state.get("store_ppa") or {}),
+                            "blizzard_store_learned_map": dict(state.get("blizzard_store_learned_map") or {}),
+                        },
+                    )
+
+                def _on_linux_store_detail_resolved(shelf_sig: tuple, iid: int, learned_entry: dict, meta: dict) -> None:
+                    with store_detail_ocr_lock:
+                        pending_store_ocr_results.append((shelf_sig, int(iid), dict(learned_entry or {}), dict(meta or {})))
+
+                store_detail_auto_capture = StoreDetailAutoCaptureController(
+                    is_still_pending=_is_linux_store_detail_pending,
+                    get_parse_context=_get_linux_store_parse_ctx,
+                    on_resolved=_on_linux_store_detail_resolved,
+                )
+    except Exception:
+        store_detail_auto_capture = None
+        apply_visual_store_detail_to_state = None  # type: ignore
+        compute_store_shelf_signature = None  # type: ignore
+        collect_unknown_buyable_store_items = None  # type: ignore
+
+    def _sync_linux_store_auto_capture() -> None:
+        if store_detail_auto_capture is None or collect_unknown_buyable_store_items is None or compute_store_shelf_signature is None:
+            return
+        if compute_active_hud_view_mode(state) == "store":
+            unks, _ = collect_unknown_buyable_store_items(state.get("store_items") or [], state)
+            if unks:
+                store_detail_auto_capture.schedule_if_needed(compute_store_shelf_signature(state))
+                return
+        store_detail_auto_capture.cancel_pending()
+
     def _sync_linux_gacha_auto_capture(post_spell: bool = False) -> None:
         if gacha_chain_auto_capture is None:
             return
@@ -5149,6 +5223,35 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     if hud and hasattr(hud, "refresh_scene_overlay"):
                         hud.refresh_scene_overlay(state)
 
+            store_ocr_payloads: list[tuple[tuple, int, dict, dict]] = []
+            with store_detail_ocr_lock:
+                if pending_store_ocr_results:
+                    store_ocr_payloads = list(pending_store_ocr_results)
+                    pending_store_ocr_results.clear()
+            if store_ocr_payloads and apply_visual_store_detail_to_state is not None:
+                store_any_applied = False
+                for s_sig_st, _iid_st, l_entry_st, _meta_st in store_ocr_payloads:
+                    res_st = apply_visual_store_detail_to_state(
+                        state, l_entry_st, expected_shelf_sig=s_sig_st
+                    )
+                    if res_st.get("applied"):
+                        store_any_applied = True
+                if store_any_applied:
+                    scored_for_st = (
+                        score_training_turn(state, last_train_cmds, strategy)
+                        if (state.get("round_type", 1) == 1 and last_train_cmds and len(last_train_cmds) == 6)
+                        else None
+                    )
+                    wk_st_ocr = evaluate_weekend_and_shop(
+                        state,
+                        strategy,
+                        weekday_train_scored=scored_for_st,
+                    )
+                    if hud:
+                        if scored_for_st and hasattr(hud, "_last_turn_scored"):
+                            hud._last_turn_scored = scored_for_st
+                        hud.render_weekend_advice(state, wk_st_ocr)
+
             new_lines, partial_line = read_complete_log_lines(f, partial_line)
             for line in new_lines:
                 try:
@@ -5559,6 +5662,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     else:
                         hud.refresh_scene_overlay(state)
             _sync_linux_gacha_auto_capture()
+            _sync_linux_store_auto_capture()
 
             if cur_pre_edu_cid and (now_mono - last_pool_check_ts) >= 0.25:
                 last_pool_check_ts = now_mono
@@ -5648,6 +5752,11 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     gacha_chain_auto_capture.close()
                 except Exception:
                     pass
+            if store_detail_auto_capture is not None:
+                try:
+                    store_detail_auto_capture.close()
+                except Exception:
+                    pass
             if story_choice_auto_capture is not None:
                 try:
                     story_choice_auto_capture.close()
@@ -5703,6 +5812,11 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
             if gacha_chain_auto_capture is not None:
                 try:
                     gacha_chain_auto_capture.close()
+                except Exception:
+                    pass
+            if store_detail_auto_capture is not None:
+                try:
+                    store_detail_auto_capture.close()
                 except Exception:
                     pass
             if story_choice_auto_capture is not None:

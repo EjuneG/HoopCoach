@@ -444,10 +444,12 @@ class LQSNCoachDesktopApp:
         self._rainbow_auto_capture = None
         self._roster_detail_auto_capture = None
         self._gacha_chain_auto_capture = None
+        self._store_detail_auto_capture = None
         self._story_choice_auto_capture = None
         self._story_event_learner = None
         self._blizzard_gasha_learned_cache: dict[int, dict] = {}
         self._blizzard_gasha_learned_diag_cache: dict[int, dict] = {}
+        self._blizzard_store_learned_cache: dict[int, dict] = {}
         self._cloud_sync_lock = threading.Lock()
         self._cloud_push_last_ts: float = 0.0
         self._latest_update_res = None
@@ -6862,6 +6864,12 @@ class LQSNCoachDesktopApp:
             for k_d, v_d in diag_cache.items():
                 if k_d not in st_diag:
                     st_diag[k_d] = dict(v_d) if isinstance(v_d, dict) else v_d
+        store_learned_cache = getattr(self, "_blizzard_store_learned_cache", None)
+        if isinstance(store_learned_cache, dict) and store_learned_cache:
+            st_store_learned = state.setdefault("blizzard_store_learned_map", {})
+            for k_s, v_s in store_learned_cache.items():
+                if k_s not in st_store_learned:
+                    st_store_learned[k_s] = dict(v_s) if isinstance(v_s, dict) else v_s
         mode = lc.compute_active_hud_view_mode(state)
 
         # 生成完整状态签名，避免重复重绘闪烁，同时确保跨天/面板刷新绝不漏帧
@@ -7007,6 +7015,7 @@ class LQSNCoachDesktopApp:
                 self._refresh_strategy_warning()
         self._last_rendered_mode = mode
         self._sync_gacha_chain_auto_capture(state, mode)
+        self._sync_store_detail_auto_capture(state, mode)
         self._sync_story_choice_auto_capture(state, mode)
         if fast_train_switch:
             self.hud.refresh_scene_overlay(state)
@@ -8008,6 +8017,141 @@ class LQSNCoachDesktopApp:
         if ctrl is not None:
             ctrl.cancel_pending()
 
+    def _load_optional_store_visual_parser(self):
+        """按需探测本地实验隔离模块 `src/experimental/store_visual_parser.py`（发包不含该目录时静默返回 None，零开销）。"""
+        cached = getattr(self, "_store_visual_parser_mod", False)
+        if cached is not False:
+            return cached
+        mod = None
+        try:
+            plugin_path = os.path.join(pc.BASE_DIR, "src", "experimental", "store_visual_parser.py")
+            if os.path.isfile(plugin_path):
+                import importlib.util
+
+                spec = importlib.util.spec_from_file_location("_lqsn_exp_store_visual_parser", plugin_path)
+                if spec is not None and spec.loader is not None:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+        except Exception as exc:
+            storage_io.log_throttled_error("win_launcher.load_store_visual_parser", exc)
+            mod = None
+        self._store_visual_parser_mod = mod
+        return mod
+
+    def _get_store_detail_auto_capture(self):
+        ctrl = getattr(self, "_store_detail_auto_capture", None)
+        if ctrl is None:
+            store_visual_parser = self._load_optional_store_visual_parser()
+            if store_visual_parser is None:
+                return None
+            try:
+
+                def _is_store_pending(shelf_sig: tuple) -> bool:
+                    if getattr(self, "_closing", False) or getattr(self, "mirror", None) is None:
+                        return False
+                    st = self.mirror.state
+                    if lc.compute_active_hud_view_mode(st) != "store":
+                        return False
+                    if store_visual_parser.compute_store_shelf_signature(st) != shelf_sig:
+                        return False
+                    unks, _ = store_visual_parser.collect_unknown_buyable_store_items(
+                        st.get("store_items") or [], st
+                    )
+                    return bool(unks)
+
+                def _get_store_parse_ctx(shelf_sig: tuple):
+                    if getattr(self, "_closing", False) or getattr(self, "mirror", None) is None:
+                        return None
+                    st = self.mirror.state
+                    if store_visual_parser.compute_store_shelf_signature(st) != shelf_sig:
+                        return None
+                    return (
+                        [dict(x) for x in (st.get("store_items") or ()) if isinstance(x, dict)],
+                        {
+                            "chapter_cfg_id": st.get("chapter_cfg_id"),
+                            "round": st.get("round"),
+                            "store_ppa": dict(st.get("store_ppa") or {}),
+                            "blizzard_store_learned_map": dict(st.get("blizzard_store_learned_map") or {}),
+                        },
+                    )
+
+                def _on_store_resolved(shelf_sig: tuple, iid: int, learned_entry: dict, meta: dict) -> None:
+                    try:
+                        root_w = getattr(self, "root", None)
+                        if root_w is not None and not getattr(self, "_closing", False):
+                            root_w.after(
+                                0,
+                                lambda ss=shelf_sig, ii=int(iid), le=dict(learned_entry or {}), mt=dict(meta or {}): (
+                                    self._on_store_detail_ocr_resolved(ss, ii, le, mt)
+                                ),
+                            )
+                    except Exception:
+                        pass
+
+                ctrl = store_visual_parser.StoreDetailAutoCaptureController(
+                    is_still_pending=_is_store_pending,
+                    get_parse_context=_get_store_parse_ctx,
+                    on_resolved=_on_store_resolved,
+                )
+                self._store_detail_auto_capture = ctrl
+            except Exception as exc:
+                storage_io.log_throttled_error("win_launcher.init_store_detail_auto_capture", exc)
+                return None
+        return ctrl
+
+    def _sync_store_detail_auto_capture(self, state: dict, mode: str) -> None:
+        if getattr(self, "_closing", False):
+            return
+        if mode == "store":
+            store_visual_parser = self._load_optional_store_visual_parser()
+            if store_visual_parser is None:
+                return
+            try:
+                unks, _ = store_visual_parser.collect_unknown_buyable_store_items(
+                    state.get("store_items") or [], state
+                )
+                if unks:
+                    ctrl = self._get_store_detail_auto_capture()
+                    if ctrl is not None:
+                        shelf_sig = store_visual_parser.compute_store_shelf_signature(state)
+                        ctrl.schedule_if_needed(shelf_sig)
+                        return
+            except Exception as exc:
+                storage_io.log_throttled_error("win_launcher.sync_store_detail_auto_capture", exc)
+        ctrl = getattr(self, "_store_detail_auto_capture", None)
+        if ctrl is not None:
+            ctrl.cancel_pending()
+
+    def _on_store_detail_ocr_resolved(
+        self,
+        shelf_sig: tuple,
+        item_id: int,
+        learned_entry: dict,
+        meta: dict,
+    ) -> None:
+        if getattr(self, "_closing", False) or getattr(self, "mirror", None) is None:
+            return
+        store_visual_parser = self._load_optional_store_visual_parser()
+        if store_visual_parser is None:
+            return
+        try:
+            st = self.mirror.state
+            res = store_visual_parser.apply_visual_store_detail_to_state(
+                st,
+                learned_entry,
+                expected_shelf_sig=shelf_sig,
+            )
+            if res.get("applied"):
+                cache = getattr(self, "_blizzard_store_learned_cache", None)
+                if not isinstance(cache, dict):
+                    cache = {}
+                    self._blizzard_store_learned_cache = cache
+                for k_s, v_s in (st.get("blizzard_store_learned_map") or {}).items():
+                    cache[k_s] = dict(v_s) if isinstance(v_s, dict) else v_s
+                self._render_current_state(force=True)
+        except Exception as exc:
+            storage_io.log_throttled_error("win_launcher.on_store_detail_ocr_resolved", exc)
+
     def _get_story_event_learner(self):
         learner = getattr(self, "_story_event_learner", None)
         if learner is None:
@@ -8380,7 +8524,7 @@ class LQSNCoachDesktopApp:
             setattr(self, t_attr, None)
 
         # 显式关闭可能仍挂在实例上的视觉扫描会话（释放异步 OCR 队列与工作线程）
-        for sess_attr in ("_note_scan_session", "_equip_scan_session", "_support_scan_session", "_rainbow_auto_capture", "_roster_detail_auto_capture", "_gacha_chain_auto_capture", "_story_choice_auto_capture"):
+        for sess_attr in ("_note_scan_session", "_equip_scan_session", "_support_scan_session", "_rainbow_auto_capture", "_roster_detail_auto_capture", "_gacha_chain_auto_capture", "_store_detail_auto_capture", "_story_choice_auto_capture"):
             sess = getattr(self, sess_attr, None)
             if sess is not None:
                 try:

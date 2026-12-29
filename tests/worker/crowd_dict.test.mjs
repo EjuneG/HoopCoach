@@ -1632,6 +1632,143 @@ try {
     assert.equal(jFull.candidates.length, 2);
   }
 
+  // -----------------------------------------------------------------
+  // 13. store_ocr 上报白名单与随机区间 overlay schema:1 校验
+  // -----------------------------------------------------------------
+  {
+    const db = createMockD1();
+    const env = { STATS_DB: db, STATS_KEY: "admin-secret-999" };
+    const rOcrOk = await worker.fetch(
+      new Request("https://worker.test/api/dict/observe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.77" },
+        body: JSON.stringify({
+          schema: 1,
+          app_version: "0.33.0",
+          dict_version: "2026.12.28.1",
+          device_hash: "1122334455667788",
+          items: [
+            {
+              obs_key: "store:blizzard:39216",
+              obs_kind: "store_ocr",
+              chapter_family: "blizzard",
+              clean_grade: "gold",
+              conflict_local: 0,
+              payload: {
+                item_id: 39216,
+                name: "测试昆布汁",
+                cat: "stat",
+                mode: "random_1",
+                gain: 55,
+                gain_min: 30,
+                gain_max: 80,
+                orig_price: 50,
+                uses_store_ppa: true,
+                ppa_bucket: 4,
+                is_probabilistic: true,
+                confidence: 0.96,
+                reason: "random_1_range",
+                round: 6,
+              },
+            },
+          ],
+        }),
+      }),
+      env,
+      {}
+    );
+    assert.equal(rOcrOk.status, 200);
+    const jOcrOk = await rOcrOk.json();
+    assert.equal(jOcrOk.accepted, 1);
+
+    // 拒绝 store_ocr 非法 cat 枚举
+    const rOcrBadCat = await worker.fetch(
+      new Request("https://worker.test/api/dict/observe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.78" },
+        body: JSON.stringify({
+          schema: 1,
+          app_version: "0.33.0",
+          dict_version: "2026.12.28.1",
+          device_hash: "1122334455667789",
+          items: [
+            {
+              obs_key: "store:blizzard:39216",
+              obs_kind: "store_ocr",
+              chapter_family: "blizzard",
+              clean_grade: "gold",
+              conflict_local: 0,
+              payload: {
+                item_id: 39216,
+                name: "测试昆布汁",
+                cat: "invalid_cat",
+                mode: "random_1",
+                confidence: 0.96,
+              },
+            },
+          ],
+        }),
+      }),
+      env,
+      {}
+    );
+    assert.equal(rOcrBadCat.status, 400);
+
+    // PUT /api/dict/overlay 放行 gain_min / gain_max / is_probabilistic 并拦截非法区间
+    const ovRangeBody = {
+      schema: 1,
+      dict_version: "2026.12.30.1",
+      ingest_enabled: true,
+      min_client_version: "0.32.0",
+      notes: "range item test",
+      store_items: {
+        blizzard: {
+          "39216": {
+            name: "测试昆布汁",
+            cat: "stat",
+            orig_price: 50,
+            mode: "random_1",
+            stat: 0,
+            gain: 55,
+            gain_min: 30,
+            gain_max: 80,
+            ppa_bucket: 4,
+            uses_store_ppa: true,
+            is_probabilistic: true,
+            desc: "随机1属性+30~80",
+          },
+        },
+        ch5: {},
+      },
+      blizzard_gashapon: {},
+    };
+    const rOvOk = await worker.fetch(
+      new Request("https://worker.test/api/dict/overlay", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", "X-Stats-Key": "admin-secret-999" },
+        body: JSON.stringify(ovRangeBody),
+      }),
+      env,
+      {}
+    );
+    assert.equal(rOvOk.status, 200);
+
+    const badRangeBody = structuredClone(ovRangeBody);
+    badRangeBody.dict_version = "2026.12.30.2";
+    badRangeBody.store_items.blizzard["39216"].gain_min = 90;
+    badRangeBody.store_items.blizzard["39216"].gain_max = 30;
+    const rOvBad = await worker.fetch(
+      new Request("https://worker.test/api/dict/overlay", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", "X-Stats-Key": "admin-secret-999" },
+        body: JSON.stringify(badRangeBody),
+      }),
+      env,
+      {}
+    );
+    assert.equal(rOvBad.status, 400);
+  }
+
   console.log("WORKER_CROWD_DICT_V1_OK");
 } finally {
   Date.now = origDateNow;

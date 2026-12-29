@@ -470,7 +470,7 @@ class TestCrowdDictHygieneGates(unittest.TestCase):
         self.assertEqual(it_na["clean_grade"], "info_only")
 
     def test_gasha_gates_mates_ponto_stale_oumi_ocr_and_unknown_entity(self) -> None:
-        # 1) mates > 0 / 先斗 1032 / gasha_pool_stale 隔离：已知扭蛋 30004 (蓝投射+30) 0 误报，未知 30053 降级 unknown_id
+        # 1) mates > 0 / 先斗 1032 / gasha_pool_stale 隔离：已知扭蛋 30004 (蓝投射+30) 0 误报，未知 30055 降级 unknown_id
         st_ponto = _make_clean_state(teammate_char_ids=[1032, 1007, 1012, 1013])
         cd.append_crowd_event(st_ponto, {
             "type": "gasha_buy_diff",
@@ -486,7 +486,7 @@ class TestCrowdDictHygieneGates(unittest.TestCase):
         st_clean = _make_clean_state()
         cd.append_crowd_event(st_clean, {
             "type": "gasha_buy_diff",
-            "cfg_id": 30053,
+            "cfg_id": 30055,
             "atomic_clean": True,
             "mates": 2,
             "price": 80,
@@ -529,7 +529,7 @@ class TestCrowdDictHygieneGates(unittest.TestCase):
         st_gclean = _make_clean_state(gasha_ppa={1: 10, 2: 25, 3: 30, 4: 40}, store_extra_effect_pct=12)
         cd.append_crowd_event(st_gclean, {
             "type": "gasha_buy_diff",
-            "cfg_id": 30053,
+            "cfg_id": 30055,
             "atomic_clean": True,
             "mates": 0,
             "price": 80,
@@ -564,7 +564,7 @@ class TestCrowdDictHygieneGates(unittest.TestCase):
         # 4) gasha_ocr 置信度与 base_cfg_id 门禁
         cd.append_crowd_event(st_clean, {
             "type": "gasha_ocr",
-            "cfg_id": 30053,
+            "cfg_id": 30055,
             "base_cfg_id": 95,
             "upgrade_tier": 0,
             "confidence": 0.72,  # 低于 0.85 拒绝
@@ -572,14 +572,14 @@ class TestCrowdDictHygieneGates(unittest.TestCase):
         })
         cd.append_crowd_event(st_clean, {
             "type": "gasha_ocr",
-            "cfg_id": 30053,
+            "cfg_id": 30055,
             "base_cfg_id": 999999,  # 非法 base_cfg_id 拒绝
             "upgrade_tier": 0,
             "confidence": 0.95,
         })
         cd.append_crowd_event(st_clean, {
             "type": "gasha_ocr",
-            "cfg_id": 30053,
+            "cfg_id": 30055,
             "base_cfg_id": 95,
             "upgrade_tier": 1,
             "confidence": 0.93,
@@ -982,13 +982,13 @@ class TestCrowdDictOverlayAndHardLock(unittest.TestCase):
                 # 试图覆写已知静态扭蛋 30001 与 1阶 30071
                 "30001": {"base_cfg_id": 82, "upgrade_tier": 0, "name": "伪造覆盖"},
                 "30071": {"base_cfg_id": 82, "upgrade_tier": 1, "name": "伪造覆盖1阶"},
-                # 合法未知扭蛋 30053 与 white 颜色
-                "30053": {"base_cfg_id": 95, "upgrade_tier": 0, "name": "小游戏强化", "tier_color": "purple"},
-                "30055": {"base_cfg_id": 96, "upgrade_tier": 1, "name": "白卡测试", "tier_color": "white"},
+                # 合法未知扭蛋 30055 与 white 颜色
+                "30055": {"base_cfg_id": 95, "upgrade_tier": 0, "name": "小游戏强化", "tier_color": "purple"},
+                "30060": {"base_cfg_id": 96, "upgrade_tier": 1, "name": "白卡测试", "tier_color": "white"},
                 # 非法 base_cfg_id / 越界 key / 非法 tier_color="unknown" 仅跳过单条
-                "30060": {"base_cfg_id": 999999, "upgrade_tier": 0},
+                "30990": {"base_cfg_id": 999999, "upgrade_tier": 0},
                 "29999": {"base_cfg_id": 95, "upgrade_tier": 0},
-                "30056": {"base_cfg_id": 95, "upgrade_tier": 0, "tier_color": "unknown"},
+                "30991": {"base_cfg_id": 95, "upgrade_tier": 0, "tier_color": "unknown"},
             },
         })
 
@@ -1006,11 +1006,11 @@ class TestCrowdDictOverlayAndHardLock(unittest.TestCase):
         self.assertEqual(sanitized["store_items"]["blizzard"]["31296"]["mode"], "all_5")  # type: ignore[index]
         self.assertNotIn("31295", sanitized["store_items"]["blizzard"])  # type: ignore[index]
         self.assertNotIn("31294", sanitized["store_items"]["blizzard"])  # type: ignore[index]
-        self.assertIn("30055", sanitized["blizzard_gashapon"])  # type: ignore[index]
-        self.assertNotIn("30056", sanitized["blizzard_gashapon"])  # type: ignore[index]
+        self.assertIn("30060", sanitized["blizzard_gashapon"])  # type: ignore[index]
+        self.assertNotIn("30991", sanitized["blizzard_gashapon"])  # type: ignore[index]
         self.assertNotIn("31298", sanitized["store_items"]["blizzard"])  # type: ignore[index]
-        self.assertIn("30053", sanitized["blizzard_gashapon"])  # type: ignore[index]
-        self.assertNotIn("30060", sanitized["blizzard_gashapon"])  # type: ignore[index]
+        self.assertIn("30055", sanitized["blizzard_gashapon"])  # type: ignore[index]
+        self.assertNotIn("30990", sanitized["blizzard_gashapon"])  # type: ignore[index]
 
         # 通过 refresh_overlay_sync 落盘并热刷内存（验证 v2 原包落盘后重读仍通过 sha256！）
         ov_bytes = json.dumps(raw_ov, ensure_ascii=False).encode("utf-8")
@@ -1042,13 +1042,13 @@ class TestCrowdDictOverlayAndHardLock(unittest.TestCase):
 
         self.assertIsNone(cd.lookup_overlay_blizzard_gasha(30001))
         self.assertIsNone(cd.lookup_overlay_blizzard_gasha(30071))
-        g_hit = cd.lookup_overlay_blizzard_gasha(30053)
+        g_hit = cd.lookup_overlay_blizzard_gasha(30055)
         self.assertIsNotNone(g_hit)
         self.assertEqual(g_hit[0], 95)  # type: ignore[index]
         self.assertEqual(g_hit[1], 0)  # type: ignore[index]
 
         # 通过 trans_id_list[0] 推算升阶
-        g_trans = cd.lookup_overlay_blizzard_gasha(30121, trans_id_list=[30053, 30121])
+        g_trans = cd.lookup_overlay_blizzard_gasha(30123, trans_id_list=[30055, 30123])
         self.assertIsNotNone(g_trans)
         self.assertEqual(g_trans[0], 95)  # type: ignore[index]
         self.assertEqual(g_trans[1], 1)  # type: ignore[index]
@@ -1354,10 +1354,10 @@ class TestCrowdDictV11Hardening(unittest.TestCase):
         self.assertEqual(self.obs.drain_state_events(st, hud_config=self.cfg_on), 0)
 
         # 干净精确标题放行
-        self.assertFalse(cd.is_polluted_gasha_ocr_title("小游戏强化", cfg_id=30053))
+        self.assertFalse(cd.is_polluted_gasha_ocr_title("小游戏强化", cfg_id=30055))
         cd.append_crowd_event(st, {
             "type": "gasha_ocr",
-            "cfg_id": 30053,
+            "cfg_id": 30055,
             "base_cfg_id": 95,
             "upgrade_tier": 1,
             "confidence": 0.94,
@@ -1418,7 +1418,7 @@ class TestCrowdDictV11Hardening(unittest.TestCase):
 
         # 1) 审核台自动剔除遮挡脏标题样本，解除假 VARIANCE_WARNING
         cand_ocr = {
-            "obs_key": "gasha:blizzard:30301",
+            "obs_key": "gasha:blizzard:30310",
             "obs_kind": "gasha_ocr",
             "chapter_family": "blizzard",
             "total_rows": 4,
@@ -1429,7 +1429,7 @@ class TestCrowdDictV11Hardening(unittest.TestCase):
                 {"device_hash": "d1", "ip_day_hash": "i1", "clean_grade": "gold", "payload": {"base_cfg_id": 1125, "upgrade_tier": 0, "confidence": 0.94, "title": "冰湖冬钓", "reason": "recommended_two_stats"}},
                 {"device_hash": "d2", "ip_day_hash": "i2", "clean_grade": "gold", "payload": {"base_cfg_id": 1125, "upgrade_tier": 0, "confidence": 0.94, "title": "冰湖冬钓", "reason": "recommended_two_stats"}},
                 {"device_hash": "d3", "ip_day_hash": "i3", "clean_grade": "gold", "payload": {"base_cfg_id": 1125, "upgrade_tier": 0, "confidence": 0.94, "title": "冰湖冬钓", "reason": "recommended_two_stats"}},
-                {"device_hash": "baac71", "ip_day_hash": "i4", "clean_grade": "gold", "payload": {"base_cfg_id": 1127, "upgrade_tier": 1, "confidence": 0.94, "title": "# 30301", "reason": "recommended_two_stats"}},
+                {"device_hash": "baac71", "ip_day_hash": "i4", "clean_grade": "gold", "payload": {"base_cfg_id": 1127, "upgrade_tier": 1, "confidence": 0.94, "title": "# 30310", "reason": "recommended_two_stats"}},
             ],
         }
         ev_ocr = rcd.evaluate_candidate_group(cand_ocr, min_devices=3, min_ip_days=2)
@@ -1490,9 +1490,239 @@ class TestCrowdDictV11Hardening(unittest.TestCase):
         client.get_candidates = fake_get_candidates  # type: ignore[method-assign]
         merged, err = client.get_all_candidates(days=14)
         self.assertEqual(err, "")
-        self.assertEqual(seen_kinds, ["store_diff", "gasha_ocr", "gasha_diff", "unknown_id"])
-        self.assertEqual(len(merged["candidates"]), 4)
+        self.assertEqual(seen_kinds, ["store_diff", "store_ocr", "gasha_ocr", "gasha_diff", "unknown_id"])
+        self.assertEqual(len(merged["candidates"]), 5)
         self.assertEqual(merged["truncated_kinds"], ["unknown_id"])
+
+
+class TestStoreOcrAndDualFactorConvergence(unittest.TestCase):
+    """验证 store_ocr 白名单、overlay 随机区间 Schema 扩展、双因子交叉印证与纯日志随机分布候选。"""
+
+    def test_store_ocr_whitelist_filters_and_overlay_range_schema(self) -> None:
+        obs = cd.CrowdDictObserver(
+            audit_path=os.path.join(tempfile.gettempdir(), "lqsn_test_store_ocr_audit.jsonl"),
+        )
+        st = {"chapter_cfg_id": 6, "round": 6}
+
+        # 1) 合法未知随机区间商品 -> 入队 store_ocr
+        good_ev = {
+            "type": "store_ocr",
+            "item_id": 39216,
+            "name": "拉丝昆布汁",
+            "cat": "stat",
+            "mode": "random_1",
+            "gain": 55,
+            "gain_min": 30,
+            "gain_max": 80,
+            "orig_price": 50,
+            "uses_store_ppa": True,
+            "ppa_bucket": 4,
+            "is_probabilistic": True,
+            "confidence": 0.96,
+            "reason": "random_1_range",
+            "round": 6,
+        }
+        items = obs._build_observations_from_event(good_ev, st)
+        self.assertEqual(len(items), 1)
+        clean, rsn = cd._sanitize_and_validate_observe_item(items[0])
+        self.assertIsNotNone(clean, rsn)
+        self.assertEqual(clean["obs_kind"], "store_ocr")
+        self.assertEqual(clean["obs_key"], "store:blizzard:39216")
+        self.assertEqual(clean["payload"]["gain_min"], 30)
+        self.assertEqual(clean["payload"]["gain_max"], 80)
+        self.assertTrue(clean["payload"]["is_probabilistic"])
+
+        # 2) 脏标题 / 近似原因 / 低置信 / 静态已知商品 / 隐私路径 全部拦截
+        self.assertEqual(obs._build_observations_from_event(dict(good_ev, name="#39216"), st), [])
+        self.assertEqual(obs._build_observations_from_event(dict(good_ev, name="先买①大乐透"), st), [])
+        self.assertEqual(obs._build_observations_from_event(dict(good_ev, reason="unparsed_side_effect_approx"), st), [])
+        self.assertEqual(obs._build_observations_from_event(dict(good_ev, confidence=0.72), st), [])
+        self.assertEqual(obs._build_observations_from_event(dict(good_ev, item_id=31216), st), [])  # 静态已收录
+        bad_priv = obs._build_observations_from_event(dict(good_ev, name="C:\\Users\\bob\\item"), st)
+        if bad_priv:
+            c_priv, _ = cd._sanitize_and_validate_observe_item(bad_priv[0])
+            self.assertIsNone(c_priv)
+
+        # 3) overlay.json schema:1 放行 gain_min / gain_max / is_probabilistic 并拦截非法区间
+        ov_entry = {
+            "name": "测试昆布汁",
+            "cat": "stat",
+            "orig_price": 50,
+            "mode": "random_1",
+            "stat": 0,
+            "gain": 55,
+            "gain_min": 30,
+            "gain_max": 80,
+            "uses_store_ppa": True,
+            "ppa_bucket": 4,
+            "is_probabilistic": True,
+            "desc": "随机1属性+30~80",
+        }
+        valid_res = cd._validate_single_store_overlay_entry("39216", ov_entry)
+        self.assertIsNotNone(valid_res)
+        self.assertTrue(cd.is_known_probabilistic_store_item(39216, valid_res[1]))
+        # 非法 gain_min > gain_max 拦截
+        self.assertIsNone(
+            cd._validate_single_store_overlay_entry("39216", dict(ov_entry, gain_min=90, gain_max=30))
+        )
+
+    def test_review_dual_factor_convergence_and_side_effect_veto(self) -> None:
+        try:
+            import scripts.review_crowd_dict as rcd
+        except ImportError:
+            self.skipTest("scripts.review_crowd_dict not present in public repo")
+
+        def _make_ocr_cand(iid: int, n_devs: int = 3) -> dict:
+            samples = [
+                {
+                    "device_hash": f"dev_ocr_{i}",
+                    "ip_day_hash": f"ip_{i % 2}",
+                    "clean_grade": "gold",
+                    "app_version": "0.33.0",
+                    "payload": {
+                        "item_id": iid,
+                        "name": "测试昆布汁",
+                        "cat": "stat",
+                        "mode": "random_1",
+                        "gain": 55,
+                        "gain_min": 30,
+                        "gain_max": 80,
+                        "orig_price": 50,
+                        "uses_store_ppa": True,
+                        "ppa_bucket": 4,
+                        "is_probabilistic": True,
+                        "confidence": 0.96,
+                        "reason": "random_1_range",
+                    },
+                }
+                for i in range(n_devs)
+            ]
+            return {
+                "obs_key": f"store:blizzard:{iid}",
+                "obs_kind": "store_ocr",
+                "chapter_family": "blizzard",
+                "distinct_devices": n_devs,
+                "distinct_ip_days": 2,
+                "gold_count": n_devs,
+                "samples": samples,
+            }
+
+        # 1) 仅有 store_ocr 无 store_diff -> 保持 PENDING_MORE_SAMPLES，不盲推 HIGH_CONFIDENCE
+        ev_only = [rcd.evaluate_candidate_group(_make_ocr_cand(39216))]
+        rcd.cross_verify_store_candidates(ev_only)
+        self.assertEqual(ev_only[0]["verdict"], "PENDING_MORE_SAMPLES")
+        self.assertIsNone(ev_only[0]["proposed_overlay"])
+
+        # 2) 双因子正常收敛：store_ocr + 2 条落入 [30, 80] 的干净实买 store_diff -> HIGH_CONFIDENCE
+        diff_ok = {
+            "obs_key": "store:blizzard:39216",
+            "obs_kind": "store_diff",
+            "chapter_family": "blizzard",
+            "distinct_devices": 2,
+            "distinct_ip_days": 2,
+            "gold_count": 2,
+            "samples": [
+                {
+                    "device_hash": "buy_1",
+                    "ip_day_hash": "bip_1",
+                    "clean_grade": "gold",
+                    "payload": {"item_id": 39216, "stat_deltas": {"101": 45}, "base_lo": 45, "base_hi": 45},
+                },
+                {
+                    "device_hash": "buy_2",
+                    "ip_day_hash": "bip_2",
+                    "clean_grade": "gold",
+                    "payload": {"item_id": 39216, "stat_deltas": {"103": 72}, "base_lo": 72, "base_hi": 72},
+                },
+            ],
+        }
+        ev_pair = [
+            rcd.evaluate_candidate_group(_make_ocr_cand(39216)),
+            rcd.evaluate_candidate_group(diff_ok),
+        ]
+        rcd.cross_verify_store_candidates(ev_pair)
+        self.assertEqual(ev_pair[0]["verdict"], "HIGH_CONFIDENCE")
+        prop = ev_pair[0]["proposed_overlay"]
+        self.assertIsNotNone(prop)
+        self.assertEqual(prop["entry"]["gain"], 55)
+        self.assertEqual(prop["entry"]["gain_min"], 30)
+        self.assertEqual(prop["entry"]["gain_max"], 80)
+        self.assertTrue(prop["entry"]["is_probabilistic"])
+        # 确认构造出的草案能通过严格签名与白名单校验
+        signed, _ = rcd.build_signed_overlay_payload(
+            dict_version="2026.12.30.1",
+            store_items={"blizzard": {prop["id_str"]: prop["entry"]}, "ch5": {}},
+            blizzard_gashapon={},
+        )
+        self.assertEqual(signed["schema"], 1)
+
+        # 3) 副作用硬拦截：store_diff 检出未声明 ps_delta=-10 或 states_added -> VARIANCE_WARNING
+        diff_side = {
+            "obs_key": "store:blizzard:39217",
+            "obs_kind": "store_diff",
+            "chapter_family": "blizzard",
+            "distinct_devices": 1,
+            "distinct_ip_days": 1,
+            "gold_count": 1,
+            "samples": [
+                {
+                    "device_hash": "buy_x",
+                    "ip_day_hash": "bip_x",
+                    "clean_grade": "gold",
+                    "payload": {
+                        "item_id": 39217,
+                        "stat_deltas": {"101": 50},
+                        "base_lo": 50,
+                        "base_hi": 50,
+                        "ps_delta": -10,
+                        "states_added": [9001],
+                    },
+                },
+            ],
+        }
+        ev_side = [
+            rcd.evaluate_candidate_group(_make_ocr_cand(39217)),
+            rcd.evaluate_candidate_group(diff_side),
+        ]
+        rcd.cross_verify_store_candidates(ev_side)
+        self.assertEqual(ev_side[0]["verdict"], "VARIANCE_WARNING")
+        self.assertIsNone(ev_side[0]["proposed_overlay"])
+        self.assertIn("未声明副作用", ev_side[0]["cross_verify_note"])
+
+        # 4) 纯 store_diff 随机单维分布估计：12 条跨 6 设备 -> PROBABILISTIC_CANDIDATE（绝不自动推 overlay）
+        vals = [32, 38, 42, 46, 51, 54, 58, 61, 65, 70, 74, 79]
+        diff_prob = {
+            "obs_key": "store:blizzard:39218",
+            "obs_kind": "store_diff",
+            "chapter_family": "blizzard",
+            "distinct_devices": 6,
+            "distinct_ip_days": 4,
+            "gold_count": 12,
+            "samples": [
+                {
+                    "device_hash": f"pdev_{i % 6}",
+                    "ip_day_hash": f"pip_{i % 4}",
+                    "clean_grade": "gold",
+                    "payload": {
+                        "item_id": 39218,
+                        "stat_deltas": {str(101 + (i % 6)): v},
+                        "base_lo": v,
+                        "base_hi": v,
+                    },
+                }
+                for i, v in enumerate(vals)
+            ],
+        }
+        ev_prob = [rcd.evaluate_candidate_group(diff_prob)]
+        rcd.cross_verify_store_candidates(ev_prob)
+        self.assertEqual(ev_prob[0]["verdict"], "PROBABILISTIC_CANDIDATE")
+        self.assertIsNone(ev_prob[0]["proposed_overlay"])
+        pe = ev_prob[0]["probabilistic_estimate"]
+        self.assertEqual(pe["obs_min"], 32)
+        self.assertEqual(pe["obs_max"], 79)
+        self.assertTrue(50.0 <= pe["trimmed_mean"] <= 60.0)
+        rep_txt = rcd.format_review_report(ev_prob, {"dict_version": "1"}, use_color=False)
+        self.assertIn("PROBABILISTIC_CANDIDATE", rep_txt)
 
 
 if __name__ == "__main__":

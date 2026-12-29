@@ -191,6 +191,7 @@ BLIZZARD_STORE_ITEM_FALLBACK: dict[int, dict] = {
     31206: {"name": "盲盒三明治", "cat": "stat", "orig_price": 60},
     31208: {"name": "年货福袋", "cat": "stat", "orig_price": 0, "is_free_gift": True, "gold_gain": 20},
     31212: {"name": "巧克力夹心薄饼", "cat": "stamina", "orig_price": 130, "ps": 120, "stat_delta": 30},
+    31216: {"name": "拉丝昆布汁", "cat": "stat", "orig_price": 50},
     31222: {"name": "买5赠礼(随机+20)", "cat": "stat", "orig_price": 0, "is_free_gift": True},
     31223: {"name": "神秘补给箱(随机+30)", "cat": "stat", "orig_price": 0, "is_free_gift": True},
     31224: {"name": "神秘补给箱(随机+40)", "cat": "stat", "orig_price": 0, "is_free_gift": True},
@@ -4420,7 +4421,7 @@ def _is_blizzard_deferred_free_gift_for_hud(it: dict, state: dict, catalog: Opti
         if exp_r in (6, 7):
             return True
         return int(state.get("weekend_day", 1) or 1) != 2
-    if is_event_gold_gift or is_unknown_free or (cid == 6 and exp_r == 43):
+    if is_event_gold_gift or is_unknown_free or (cid == 6 and exp_r in (43, 45, 46, 47)):
         return True
     return _has_pending_blizzard_shop_ppa_growth_for_hud(state)
 

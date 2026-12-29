@@ -782,7 +782,7 @@ class TestGachaChainOfflineReferenceImages(unittest.TestCase):
                 for x in range(bx[0], bx[2]):
                     frame.putpixel((x, y), (248, 248, 250))
 
-        # 槽 1 (30053 未知 80金 2队友) + 槽 2 (30011 已实锤 40金) + 槽 3 (30060 未知 100金 1队友)
+        # 槽 1 (30055 未知 80金 2队友) + 槽 2 (30011 已实锤 40金) + 槽 3 (30060 未知 100金 1队友)
         st = sm.make_initial_state()
         st["chapter_cfg_id"] = 6
         st["exp_round"] = 27
@@ -790,7 +790,7 @@ class TestGachaChainOfflineReferenceImages(unittest.TestCase):
         st["round_type"] = 2
         st["weekend_day"] = 1
         st["gashapon_list"] = [
-            {"idx": 1, "cfg_id": 30053, "price": 80, "bought": 0, "mates": 2},
+            {"idx": 1, "cfg_id": 30055, "price": 80, "bought": 0, "mates": 2},
             {"idx": 2, "cfg_id": 30011, "price": 40, "bought": 0, "mates": 0},
             {"idx": 3, "cfg_id": 30060, "price": 100, "bought": 0, "mates": 1},
         ]
@@ -856,14 +856,14 @@ class TestGachaChainOfflineReferenceImages(unittest.TestCase):
             gvp.apply_visual_blizzard_unknown_gacha_to_state(st, res_p["resolved_by_idx"], expected_pool_sig=pool_sig)
         )
         slot1 = st["gashapon_list"][0]
-        self.assertEqual(slot1["cfg_id"], 30053)
+        self.assertEqual(slot1["cfg_id"], 30055)
         self.assertEqual(slot1["price"], 80)
         self.assertEqual(slot1["mates"], 2)
         self.assertEqual(slot1["visual_override"]["resolved_base_id"], 1126)
-        self.assertEqual(st["blizzard_gasha_learned_map"][30053]["base_cfg_id"], 1126)
-        self.assertEqual(st["_gasha_blizzard_learned_diag"][30053]["base_cfg_id"], 1126)
+        self.assertEqual(st["blizzard_gasha_learned_map"][30055]["base_cfg_id"], 1126)
+        self.assertEqual(st["_gasha_blizzard_learned_diag"][30055]["base_cfg_id"], 1126)
 
-        # 剩余未知槽自动收敛为仅 {3}（已学 30053 下次 0ms 瞬出）
+        # 剩余未知槽自动收敛为仅 {3}（已学 30055 下次 0ms 瞬出）
         self.assertEqual([u["idx"] for u in gvp.get_blizzard_unknown_gacha_slots(st)], [3])
 
         # 控制器端到端异步测试：仅补扫槽 3 命中 #110，命中后回调主线程并写缓存
@@ -1048,7 +1048,7 @@ class TestGachaChainOfflineReferenceImages(unittest.TestCase):
         st["gashapon_list"] = [
             {"idx": 1, "cfg_id": 30304, "price": 100, "mates": 1},
             {"idx": 2, "cfg_id": 30319, "price": 80, "mates": 1},
-            {"idx": 3, "cfg_id": 30053, "price": 80, "mates": 1},
+            {"idx": 3, "cfg_id": 30055, "price": 80, "mates": 1},
         ]
         resolved = {
             1: {"base_cfg_id": 1127, "cfg_id": 1127, "upgrade_tier": 0, "title": "极寒苦行", "reason": "recommended_two_stats_approx", "confidence": 0.65, "tier_color": "gold"},
@@ -1058,7 +1058,7 @@ class TestGachaChainOfflineReferenceImages(unittest.TestCase):
         gvp.apply_visual_blizzard_unknown_gacha_to_state(st, resolved)
         evs = [e for e in (st.get("_crowd_events") or []) if e.get("type") == "gasha_ocr"]
         self.assertEqual(len(evs), 1)
-        self.assertEqual(evs[0]["cfg_id"], 30053)
+        self.assertEqual(evs[0]["cfg_id"], 30055)
 
         # 4) 基础款「小游戏强化」正文含「小游戏额外获得20点体能」，不得被误判 upgrade_tier=1
         r_mg95 = gvp.match_gacha_card_from_text(

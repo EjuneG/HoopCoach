@@ -681,6 +681,38 @@ def calc_keep_gold_ev(
                 )
                 if ch6_w6_nt is not None:
                     return ch6_w6_nt
+            if is_bliz_ch6 and week_no >= 7 and exp_r >= 45 and arch_key == "store":
+                # 雪原大师 ch6 W7 终店待清仓窗（R45~R47，单轮 store_id=23 延至 R48/R49 终战前统一清仓）：
+                # 按真实剩余比赛金（不再重复扣已结算的 R43/R45 比赛金）与单轮终店容量/阵容动态乘区定价，
+                # 防止 R46 末训前因现金估值过低而低价挥霍（R43/R44 保持原口径零漂移）。
+                if _precomp is not None:
+                    w7_st_mult = float(_precomp.get("ch6_store_mult", 1.0))
+                    w7_st_disc = float(_precomp.get("ch6_store_disc", 1.0))
+                    w7_has_ar = bool(_precomp.get("ch6_has_arashi", False))
+                    w7_ext_pct = int(_precomp.get("ch6_store_extra_pct", 0) or 0)
+                else:
+                    w7_st_mult, w7_st_disc, w7_has_ar = extract_ch6_store_keep_gold_meta(state, strategy)
+                    w7_ext_pct = max(0, int(state.get("store_extra_effect_pct", 0) or 0))
+                st_pay_scale_w7 = 1.0 / (1.0 + 0.65 * max(0.0, float(w7_st_disc or 1.0) - 1.0))
+                passive_w7_rem = sum(70.0 for mr in (45, 47) if exp_r < mr) + sat_allow
+                base_w7_ppa = min(65, max(0, int(ch6_sppa_b2)))
+                ppa_adj_w7 = min(0.05, max(0.0, round(base_w7_ppa * 0.0012, 2)))
+                has_nayuki_w7 = float(w7_st_disc or 1.0) > 1.05
+                c0_w7 = 80.0
+                c1_gross_w7 = round((780.0 if w7_has_ar else 480.0) * st_pay_scale_w7)
+                c2_gross_w7 = round((1120.0 if w7_has_ar else 720.0) * st_pay_scale_w7)
+                c1_w7 = max(c0_w7, float(c1_gross_w7) - passive_w7_rem)
+                c2_w7 = max(c1_w7, float(c2_gross_w7) - passive_w7_rem)
+                eff_mult_w7 = max(1.0, float(w7_st_mult or 1.0)) * max(1.0, float(w7_st_disc or 1.0))
+                ext_mult_w7 = 1.0 + max(0, int(w7_ext_pct or 0)) / 100.0
+                r1_cap_w7 = 1.02 if has_nayuki_w7 else 0.86
+                r0_cap_w7 = 1.06 if has_nayuki_w7 else 0.90
+                dyn_r1_w7 = round(0.32 * (1.0 + base_w7_ppa / 100.0) * ext_mult_w7 * eff_mult_w7, 2)
+                r1_w7 = min(r1_cap_w7, max(round(0.44 + ppa_adj_w7, 2), dyn_r1_w7))
+                r0_w7 = min(r0_cap_w7, max(r1_w7, round(r1_w7 + 0.04, 2)))
+                r2_w7 = min(r1_w7, max(round(0.36 + ppa_adj_w7, 2), round(r1_w7 * 0.84, 2)))
+                r3_w7 = min(r2_w7, 0.08)
+                return eval_keep_gold_pw4(g, c0_w7, c1_w7, c2_w7, r0_w7, r1_w7, r2_w7, r3_w7)
             passive_w7 = 210.0 + sat_allow
             if arch_key == "store":
                 c1 = max(0.0, 680.0 - passive_w7)
