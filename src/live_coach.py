@@ -23,6 +23,8 @@ if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
 import storage_io  # noqa: E402
+import profile_store  # noqa: E402
+import re  # noqa: E402
 import coach_catalogs  # noqa: E402
 from coach_catalogs import (  # noqa: E402
     ACTIVE_FOCUS_CFG,
@@ -136,6 +138,136 @@ from edu_log_parser import (  # noqa: E402
     apply_facility_book_purchase,
     parse_train_cmd_block,
 )
+try:
+    from edu_log_parser import RoleIdentityTracker  # noqa: E402
+except ImportError:  # pragma: no cover - fallback until edu_log_parser.RoleIdentityTracker lands
+    class RoleIdentityTracker:
+        """Compact compatible fallback for log-based role identity tracking.
+
+        Tracks `cs_choose_role`, `sc_enter_game`, and same-eid `[SDK_JF] CommitEvent`
+        `roleName` updates while strictly ignoring `friend.cs_batch_get_role_info`.
+        """
+
+        _EID_RE = re.compile(r"[\"']?\b(?:eid|uid|role_id|roleId)\b[\"']?\s*[=:]\s*[\"']?([A-Za-z0-9_-]{1,64})[\"']?")
+        _SDK_ROLE_ID_RE = re.compile(r"[\"']?\broleId\b[\"']?\s*[=:]\s*[\"']?([A-Za-z0-9_-]{1,64})[\"']?")
+        _SDK_ROLE_NAME_RE = re.compile(r"[\"']?\broleName\b[\"']?\s*[=:]\s*[\"']([^\"'\r\n]+)[\"']")
+
+        def __init__(self) -> None:
+            self._block_kind: str = ""
+            self._block_depth: int = 0
+            self._block_eid: str = ""
+            self._block_uid: str = ""
+            self._current_eid: str = ""
+            self._current_name: str = ""
+
+        def reset(self) -> None:
+            self._block_kind = ""
+            self._block_depth = 0
+            self._block_eid = ""
+            self._block_uid = ""
+            self._current_eid = ""
+            self._current_name = ""
+
+        def _extract_eid_or_uid(self, line: str) -> tuple[str, str]:
+            eid = ""
+            uid = ""
+            for m in re.finditer(r"[\"']?\b(eid|uid|role_id|roleId)\b[\"']?\s*[=:]\s*[\"']?([A-Za-z0-9_-]{1,64})[\"']?", line):
+                k = m.group(1)
+                val = profile_store.normalize_role_id(m.group(2))
+                if not val:
+                    continue
+                if k in ("eid", "role_id", "roleId") and not eid:
+                    eid = val
+                elif k == "uid" and not uid:
+                    uid = val
+            return eid, uid
+
+        def _extract_sdk_role(self, line: str) -> tuple[str, str]:
+            m_id = self._SDK_ROLE_ID_RE.search(line)
+            m_nm = self._SDK_ROLE_NAME_RE.search(line)
+            rid = profile_store.normalize_role_id(m_id.group(1)) if m_id else ""
+            rnm = m_nm.group(1).strip() if m_nm else ""
+            return rid, rnm
+
+        def feed_line(self, line: str):
+            if not line:
+                return None
+
+            # Never let friend lookup payloads hijack the active account.
+            if "friend.cs_batch_get_role_info" in line or "cs_batch_get_role_info" in line:
+                if "{" in line and line.count("{") > line.count("}"):
+                    self._block_kind = "ignore"
+                    self._block_depth = max(1, line.count("{") - line.count("}"))
+                return None
+
+            if self._block_kind == "ignore":
+                self._block_depth += line.count("{") - line.count("}")
+                if self._block_depth <= 0 or line.strip() == "}":
+                    self._block_kind = ""
+                    self._block_depth = 0
+                return None
+
+            if "[SDK_JF]" in line and "CommitEvent" in line:
+                rid, rname = self._extract_sdk_role(line)
+                if rid and rname and self._current_eid and rid == self._current_eid:
+                    self._current_name = rname
+                    return {
+                        "role_id": self._current_eid,
+                        "role_name": rname,
+                        "source": "sdk_commit",
+                    }
+                return None
+
+            source = ""
+            if "cs_choose_role" in line:
+                source = "cs_choose_role"
+            elif "sc_enter_game" in line:
+                source = "sc_enter_game"
+
+            if source:
+                eid, uid = self._extract_eid_or_uid(line)
+                if "{" in line and line.count("{") > line.count("}"):
+                    self._block_kind = source
+                    self._block_depth = line.count("{") - line.count("}")
+                    self._block_eid = eid
+                    self._block_uid = uid
+                    return None
+                chosen = eid or uid
+                if chosen:
+                    if chosen != self._current_eid:
+                        self._current_eid = chosen
+                        self._current_name = ""
+                    return {
+                        "role_id": chosen,
+                        "role_name": "",
+                        "source": source,
+                    }
+                return None
+
+            if self._block_kind:
+                eid, uid = self._extract_eid_or_uid(line)
+                if eid and not self._block_eid:
+                    self._block_eid = eid
+                if uid and not self._block_uid:
+                    self._block_uid = uid
+                self._block_depth += line.count("{") - line.count("}")
+                if self._block_depth <= 0 or line.strip() == "}":
+                    src = self._block_kind
+                    chosen = self._block_eid or self._block_uid
+                    self._block_kind = ""
+                    self._block_depth = 0
+                    self._block_eid = ""
+                    self._block_uid = ""
+                    if chosen:
+                        if chosen != self._current_eid:
+                            self._current_eid = chosen
+                            self._current_name = ""
+                        return {
+                            "role_id": chosen,
+                            "role_name": "",
+                            "source": src,
+                        }
+            return None
 from edu_state_machine import (  # noqa: E402
     OCCLUDING_UI_VIEW_SUFFIXES,
     STALE_MODAL_CLEANUP_SUFFIXES,
@@ -227,6 +359,8 @@ from ev_engine import (  # noqa: E402
     is_shirakami_special_store_item,
     is_store_item_buyable,
     infer_event_branches,
+    infer_lineup_archetype,
+    is_auto_strategy,
     is_match_day_round,
     normalize_gashapon_cfg_id,
     plan_final_match_shop_clearance,
@@ -341,6 +475,110 @@ _collect_current_run_segments = collect_current_run_segments
 
 # 桥接门面路径变量至 coach_catalogs（保持测试对 live_coach.HUD_CONFIG_FILE 等 monkeypatch 完全兼容）
 coach_catalogs.register_facade_config_bridge(sys.modules[__name__])
+
+_DEFAULT_ROLE_TRACKER = RoleIdentityTracker()
+
+
+def reset_role_identity_tracker() -> None:
+    """重置默认角色身份追踪器（切换日志文件或测试隔离时调用）。"""
+    if hasattr(_DEFAULT_ROLE_TRACKER, "reset"):
+        _DEFAULT_ROLE_TRACKER.reset()
+
+
+def clear_profile_caches() -> None:
+    """账号切换后清空门面与底层顾问模块的个人池内存缓存。"""
+    cc_mod = sys.modules.get("coach_catalogs")
+    cc_inv = getattr(cc_mod, "invalidate_profile_caches", None) if cc_mod is not None else None
+    cc_eq = getattr(cc_mod, "EQUIP_POOL_CACHE", None) if cc_mod is not None else None
+
+    for mod_name in ("note_advisor", "equipment_advisor", "roster_pool", "skill_advisor", "coach_catalogs"):
+        mod = sys.modules.get(mod_name)
+        if mod is None:
+            continue
+        inv_fn = getattr(mod, "invalidate_profile_caches", None)
+        if callable(inv_fn):
+            try:
+                inv_fn()
+            except Exception:
+                pass
+
+    # Fallback: reset EQUIP_POOL_CACHE values in-place without deleting required keys
+    # (path / mtime / whistle_awake) when coach_catalogs.invalidate_profile_caches is absent
+    # or when facade EQUIP_POOL_CACHE is patched to a separate dict in tests.
+    if isinstance(EQUIP_POOL_CACHE, dict) and (not callable(cc_inv) or EQUIP_POOL_CACHE is not cc_eq):
+        try:
+            EQUIP_POOL_CACHE["path"] = ""
+            EQUIP_POOL_CACHE["mtime"] = 0.0
+            EQUIP_POOL_CACHE["whistle_awake"] = 1
+        except Exception:
+            pass
+    if not callable(cc_inv) and isinstance(cc_eq, dict) and cc_eq is not EQUIP_POOL_CACHE:
+        try:
+            cc_eq["path"] = ""
+            cc_eq["mtime"] = 0.0
+            cc_eq["whistle_awake"] = 1
+        except Exception:
+            pass
+
+
+def get_active_profile_snapshot(base_dir: str | None = None) -> dict:
+    """返回当前激活账号摘要字典，供 HUD 与状态快照读取。"""
+    return profile_store.get_active_profile_info(base_dir=base_dir)
+
+
+def process_role_identity_line(
+    line: str,
+    *,
+    tracker: RoleIdentityTracker | None = None,
+    state: dict | None = None,
+    base_dir: str | None = None,
+    auto_switch: bool | None = None,
+) -> dict | None:
+    """消费单行日志识别账号登录并联动 profile_store 自动切换与提示生成。"""
+    eff_tracker = tracker if tracker is not None else _DEFAULT_ROLE_TRACKER
+    ev = eff_tracker.feed_line(line)
+    if not ev:
+        return None
+    rid = profile_store.normalize_role_id(ev.get("role_id"))
+    if not rid:
+        return None
+    rname = str(ev.get("role_name") or "").strip()
+    res = profile_store.record_seen_profile(
+        rid,
+        rname,
+        source="log",
+        base_dir=base_dir,
+        auto_switch=auto_switch,
+    )
+    info = profile_store.get_active_profile_info(base_dir=base_dir)
+    if isinstance(state, dict):
+        state["active_profile_info"] = dict(info)
+
+    notice = None
+    if res.get("switched"):
+        clear_profile_caches()
+        dname = str(info.get("display_name") or rname or rid).strip()
+        msg = f"已自动切换账号：{dname}"
+        notice = {
+            "key": f"profile:{res.get('revision')}:{info.get('profile_id')}",
+            "kind": "notice",
+            "tag": "账号切换",
+            "hud_text": msg,
+            "text": msg,
+            "level": "info",
+            "profile_id": info.get("profile_id"),
+            "role_id": rid,
+            "display_name": dname,
+        }
+        if isinstance(state, dict):
+            state["profile_notice"] = dict(notice)
+
+    out = dict(res)
+    out["active_profile_info"] = dict(info)
+    out["profile_notice"] = dict(notice) if notice is not None else None
+    out["event"] = dict(ev)
+    return out
+
 
 # 注册角标层单向回调（零反向导入）
 register_hud_badge_callbacks(

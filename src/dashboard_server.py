@@ -50,6 +50,7 @@ import equipment_advisor
 import live_coach as lc
 import note_advisor
 import platform_compat
+import profile_store
 import skill_advisor
 import storage_io
 from log_mirror import LiveLogMirror
@@ -77,6 +78,165 @@ DAILY_STATUS_FILE = os.path.join(DATA_DIR, "daily_status.json")
 ACCOUNT_SNAPSHOT_FILE = os.path.join(DATA_DIR, "account_snapshot.json")
 ACCOUNT_STATE_MD = os.path.join(BASE_DIR, "ai", "account_state.md")
 HUD_CONFIG_FILE = os.path.join(BASE_DIR, "config", "hud_config.json")
+
+_DEFAULT_BASE_DIR = BASE_DIR
+_DEFAULT_DATA_DIR = DATA_DIR
+_DEFAULT_RUNS_DIR = RUNS_DIR
+_DEFAULT_ARCHIVE_DIR = ARCHIVE_DIR
+_DEFAULT_BATTLES_DIR = BATTLES_DIR
+_DEFAULT_PLANS_DIR = PLANS_DIR
+_DEFAULT_DETAILED_RUNS_FILE = DETAILED_RUNS_FILE
+_DEFAULT_NOTE_POOL_FILE = NOTE_POOL_FILE
+_DEFAULT_EQUIP_POOL_FILE = EQUIP_POOL_FILE
+_DEFAULT_DAILY_QUEUE_FILE = DAILY_QUEUE_FILE
+_DEFAULT_DAILY_STATUS_FILE = DAILY_STATUS_FILE
+_DEFAULT_ACCOUNT_SNAPSHOT_FILE = ACCOUNT_SNAPSHOT_FILE
+
+_ACTIVE_ENGINE: Optional["DashboardEngine"] = None
+last_profile_revision: int = profile_store.get_profile_revision()
+
+
+def _base_override() -> Optional[str]:
+    return BASE_DIR if BASE_DIR != _DEFAULT_BASE_DIR else None
+
+
+def _get_runs_dir(*, ensure_parent: bool = False) -> str:
+    if RUNS_DIR != _DEFAULT_RUNS_DIR:
+        return RUNS_DIR
+    if DATA_DIR != _DEFAULT_DATA_DIR:
+        return os.path.join(DATA_DIR, "runs")
+    return profile_store.get_runs_dir(base_dir=_base_override(), ensure_parent=ensure_parent)
+
+
+def _get_archive_dir() -> str:
+    if ARCHIVE_DIR != _DEFAULT_ARCHIVE_DIR:
+        return ARCHIVE_DIR
+    return os.path.join(_get_runs_dir(), "archive")
+
+
+def _get_detailed_runs_file() -> str:
+    if DETAILED_RUNS_FILE != _DEFAULT_DETAILED_RUNS_FILE:
+        return DETAILED_RUNS_FILE
+    return os.path.join(_get_runs_dir(), "detailed_runs.json")
+
+
+def _get_battles_dir(*, ensure_parent: bool = False) -> str:
+    if BATTLES_DIR != _DEFAULT_BATTLES_DIR:
+        return BATTLES_DIR
+    if DATA_DIR != _DEFAULT_DATA_DIR:
+        return os.path.join(DATA_DIR, "battles")
+    return profile_store.get_battles_dir(base_dir=_base_override(), ensure_parent=ensure_parent)
+
+
+def _get_plans_dir() -> str:
+    if PLANS_DIR != _DEFAULT_PLANS_DIR:
+        return PLANS_DIR
+    if DATA_DIR != _DEFAULT_DATA_DIR:
+        return os.path.join(DATA_DIR, "plans")
+    return profile_store.get_plans_dir(base_dir=_base_override())
+
+
+def _get_note_pool_file(*, ensure_parent: bool = False) -> str:
+    if NOTE_POOL_FILE != _DEFAULT_NOTE_POOL_FILE:
+        return NOTE_POOL_FILE
+    if DATA_DIR != _DEFAULT_DATA_DIR:
+        return os.path.join(DATA_DIR, "note_pool.json")
+    return profile_store.get_note_pool_path(base_dir=_base_override(), ensure_parent=ensure_parent)
+
+
+def _get_equip_pool_file(*, ensure_parent: bool = False) -> str:
+    if EQUIP_POOL_FILE != _DEFAULT_EQUIP_POOL_FILE:
+        return EQUIP_POOL_FILE
+    if DATA_DIR != _DEFAULT_DATA_DIR:
+        return os.path.join(DATA_DIR, "equip_pool.json")
+    return profile_store.get_equip_pool_path(base_dir=_base_override(), ensure_parent=ensure_parent)
+
+
+def _get_roster_pool_file() -> str:
+    if DATA_DIR != _DEFAULT_DATA_DIR:
+        return os.path.join(DATA_DIR, "roster_pool.json")
+    return profile_store.get_roster_pool_path(base_dir=_base_override())
+
+
+def _get_daily_queue_file() -> str:
+    if DAILY_QUEUE_FILE != _DEFAULT_DAILY_QUEUE_FILE:
+        return DAILY_QUEUE_FILE
+    if DATA_DIR != _DEFAULT_DATA_DIR:
+        return os.path.join(DATA_DIR, "daily_queue.json")
+    return profile_store.get_daily_queue_path(base_dir=_base_override())
+
+
+def _get_daily_status_file(*, ensure_parent: bool = False) -> str:
+    if DAILY_STATUS_FILE != _DEFAULT_DAILY_STATUS_FILE:
+        return DAILY_STATUS_FILE
+    if DATA_DIR != _DEFAULT_DATA_DIR:
+        return os.path.join(DATA_DIR, "daily_status.json")
+    return profile_store.get_daily_status_path(base_dir=_base_override(), ensure_parent=ensure_parent)
+
+
+def _get_account_snapshot_file() -> str:
+    if ACCOUNT_SNAPSHOT_FILE != _DEFAULT_ACCOUNT_SNAPSHOT_FILE:
+        return ACCOUNT_SNAPSHOT_FILE
+    if DATA_DIR != _DEFAULT_DATA_DIR:
+        return os.path.join(DATA_DIR, "account_snapshot.json")
+    return profile_store.get_account_snapshot_path(base_dir=_base_override())
+
+
+def _get_card_swap_state_file(*, ensure_parent: bool = False) -> str:
+    if DATA_DIR != _DEFAULT_DATA_DIR:
+        return os.path.join(DATA_DIR, "card_swap_state.json")
+    return profile_store.get_card_swap_state_path(base_dir=_base_override(), ensure_parent=ensure_parent)
+
+
+def _get_note_overrides_file() -> str:
+    return note_advisor.get_note_overrides_file()
+
+
+def _clear_advisor_profile_caches() -> None:
+    try:
+        equipment_advisor.invalidate_profile_caches()
+    except Exception:
+        pass
+    try:
+        skill_advisor.invalidate_profile_caches()
+    except Exception:
+        pass
+    try:
+        note_advisor.invalidate_profile_caches()
+    except Exception:
+        pass
+    try:
+        import roster_pool as _rp
+        _rp.invalidate_profile_caches()
+    except Exception:
+        pass
+    try:
+        import coach_catalogs as _cc
+        _cc.invalidate_profile_caches()
+    except Exception:
+        pass
+
+
+def invalidate_profile_caches(rebuild_snapshot: bool = True) -> None:
+    """清空作战室与参谋模块内存缓存，并按需重新生成共享 dashboard/data/snapshot.js。"""
+    global last_profile_revision
+    _clear_advisor_profile_caches()
+    engine = _ACTIVE_ENGINE
+    if engine is not None:
+        engine.invalidate_profile_caches(rebuild_snapshot=rebuild_snapshot)
+        last_profile_revision = engine.last_profile_revision
+    else:
+        last_profile_revision = profile_store.get_profile_revision(base_dir=_base_override())
+
+
+def _on_global_profile_change(_old_id: str = "", _new_id: str = "") -> None:
+    _clear_advisor_profile_caches()
+    engine = _ACTIVE_ENGINE
+    if engine is not None:
+        engine._mark_profile_cache_stale()
+
+
+profile_store.register_profile_change_listener(_on_global_profile_change)
 
 STAT_IDS = [101, 102, 103, 104, 105, 106]
 STAT_NAMES = {
@@ -449,6 +609,13 @@ class DashboardEngine:
         self._compat_cache_key: Optional[tuple] = None
         self._compat_json_bytes: Optional[bytes] = None
         self._pool_sync_lock = threading.Lock()
+        self._profile_sync_lock = threading.RLock()
+        self._rebuilding_profile_caches: bool = False
+        self._snapshot_stale: bool = False
+        self.last_profile_revision: int = profile_store.get_profile_revision(base_dir=_base_override())
+        global _ACTIVE_ENGINE, last_profile_revision
+        _ACTIVE_ENGINE = self
+        last_profile_revision = self.last_profile_revision
         self._live_scan_start_lock = threading.RLock()
         self._live_scan_lock = threading.RLock()
         self._equip_live_scan: dict[str, Any] = {
@@ -533,13 +700,14 @@ class DashboardEngine:
         return None
 
     def _get_runs_enriched(self) -> list[dict]:
-        mt = _file_mtime(DETAILED_RUNS_FILE)
-        fp = _file_fingerprint(DETAILED_RUNS_FILE)
+        runs_file = _get_detailed_runs_file()
+        mt = _file_mtime(runs_file)
+        fp = _file_fingerprint(runs_file)
         with self._lock:
             if mt == self._runs_mtime and fp == self._runs_fp and self._runs_cache:
                 return self._runs_cache
 
-            raw = _safe_read_json(DETAILED_RUNS_FILE, [])
+            raw = _safe_read_json(runs_file, [])
             if not isinstance(raw, list):
                 raw = []
 
@@ -655,15 +823,16 @@ class DashboardEngine:
             return enriched
 
     def _get_archive_index(self) -> dict[str, str]:
-        mt = _file_mtime(ARCHIVE_DIR)
+        archive_dir = _get_archive_dir()
+        mt = _file_mtime(archive_dir)
         with self._lock:
             if mt == self._archive_dir_mtime and self._archive_index:
                 return self._archive_index
             idx: dict[str, str] = {}
             seen_paths: set[str] = set()
-            if os.path.isdir(ARCHIVE_DIR):
+            if os.path.isdir(archive_dir):
                 try:
-                    with os.scandir(ARCHIVE_DIR) as it:
+                    with os.scandir(archive_dir) as it:
                         for entry in it:
                             if not entry.name.endswith(".json") or not entry.is_file():
                                 continue
@@ -704,8 +873,9 @@ class DashboardEngine:
 
     def _resolve_archive_path(self, run_id: str, summary: Optional[dict]) -> Optional[str]:
         """优先 O(1) 直达 archive/<run_id>.json，仅当旧命名不匹配时回退增量目录索引。"""
+        archive_dir = _get_archive_dir()
         if run_id and "/" not in run_id and "\\" not in run_id and ".." not in run_id:
-            direct_fp = os.path.join(ARCHIVE_DIR, f"{run_id}.json")
+            direct_fp = os.path.join(archive_dir, f"{run_id}.json")
             if os.path.isfile(direct_fp):
                 return direct_fp
         idx = self._get_archive_index()
@@ -722,8 +892,10 @@ class DashboardEngine:
         with self._lock:
             self._runs_mtime = -1.0
             self._runs_fp = None
+            self._runs_cache = []
             self._runs_by_id = {}
             self._archive_dir_mtime = -1.0
+            self._archive_index = {}
             self._archive_file_sigs.clear()
             self._compat_cache_gen += 1
             self.equip_db, _, _ = equipment_advisor.load_equip_data(force_reload=True)
@@ -732,6 +904,49 @@ class DashboardEngine:
             self._compat_json_bytes = None
         with self._run_detail_lock:
             self._run_detail_cache.clear()
+
+    def _mark_profile_cache_stale(self) -> None:
+        with self._profile_sync_lock:
+            if self._rebuilding_profile_caches:
+                return
+            self._snapshot_stale = True
+            self.invalidate_caches()
+
+    def invalidate_profile_caches(self, rebuild_snapshot: bool = True) -> None:
+        """切号或跨进程版本变化时清空全量内存缓存并按需重建共享 snapshot.js。"""
+        global last_profile_revision
+        with self._profile_sync_lock:
+            if self._rebuilding_profile_caches:
+                return
+            self._rebuilding_profile_caches = True
+            try:
+                _clear_advisor_profile_caches()
+                self.invalidate_caches()
+                cur_rev = profile_store.get_profile_revision(base_dir=_base_override())
+                self.last_profile_revision = cur_rev
+                last_profile_revision = cur_rev
+                self._snapshot_stale = not bool(rebuild_snapshot)
+                self._record_sync_revision(
+                    runs=True,
+                    battles=True,
+                    pools=True,
+                    event={"kind": "profile", "label": "已切换账号并刷新视图"},
+                )
+                if rebuild_snapshot:
+                    try:
+                        export_static_snapshot(self)
+                    except Exception:
+                        pass
+            finally:
+                self._rebuilding_profile_caches = False
+
+    def check_profile_revision(self, *, rebuild_snapshot: bool = True) -> bool:
+        """检测 profiles.json 跨进程变更；若版本号变化或快照已标脏则自动刷缓存。"""
+        cur_rev = profile_store.get_profile_revision(base_dir=_base_override())
+        if cur_rev != self.last_profile_revision or (rebuild_snapshot and self._snapshot_stale):
+            self.invalidate_profile_caches(rebuild_snapshot=rebuild_snapshot)
+            return True
+        return False
 
     @staticmethod
     def _pool_business_digest(path: str) -> str:
@@ -753,8 +968,10 @@ class DashboardEngine:
     ) -> dict[str, Any]:
         """从本地游戏存档 (ob_*) 与近期日志增量同步已有角色、笔记池与器材池。"""
         with self._pool_sync_lock:
-            before_note_dig = self._pool_business_digest(NOTE_POOL_FILE)
-            before_equip_dig = self._pool_business_digest(EQUIP_POOL_FILE)
+            note_pool_file = _get_note_pool_file()
+            equip_pool_file = _get_equip_pool_file()
+            before_note_dig = self._pool_business_digest(note_pool_file)
+            before_equip_dig = self._pool_business_digest(equip_pool_file)
             res: dict[str, Any] = {
                 "ok": False,
                 "owned_actors": 0,
@@ -786,8 +1003,8 @@ class DashboardEngine:
             except Exception as e:
                 res["equip_error"] = str(e)
 
-            after_note_dig = self._pool_business_digest(NOTE_POOL_FILE)
-            after_equip_dig = self._pool_business_digest(EQUIP_POOL_FILE)
+            after_note_dig = self._pool_business_digest(note_pool_file)
+            after_equip_dig = self._pool_business_digest(equip_pool_file)
             pools_changed = bool(
                 force_rescan
                 or before_note_dig != after_note_dig
@@ -819,12 +1036,13 @@ class DashboardEngine:
 
     def get_sync_meta(self) -> dict[str, Any]:
         """返回极轻量的同步版本元数据（供 /api/live 驱动前端无感刷新，无扫盘开销）。"""
-        bdir = getattr(self, "battles_dir", None) or BATTLES_DIR
+        self.check_profile_revision(rebuild_snapshot=True)
+        bdir = getattr(self, "battles_dir", None) or _get_battles_dir()
         battles_idx = os.path.join(bdir, "index.json")
         pools_mtime = max(
-            _file_mtime(NOTE_POOL_FILE),
-            _file_mtime(EQUIP_POOL_FILE),
-            _file_mtime(os.path.join(DATA_DIR, "roster_pool.json")),
+            _file_mtime(_get_note_pool_file()),
+            _file_mtime(_get_equip_pool_file()),
+            _file_mtime(_get_roster_pool_file()),
         )
         with self._sync_meta_lock:
             last_ev = dict(self._last_sync_event) if isinstance(self._last_sync_event, dict) else None
@@ -832,7 +1050,9 @@ class DashboardEngine:
                 "runs_rev": int(self._runs_rev),
                 "battles_rev": int(self._battles_rev),
                 "pools_rev": int(self._pools_rev),
-                "runs_mtime": round(_file_mtime(DETAILED_RUNS_FILE), 3),
+                "profile_rev": int(self.last_profile_revision),
+                "profile_id": profile_store.get_active_profile_id(base_dir=_base_override()),
+                "runs_mtime": round(_file_mtime(_get_detailed_runs_file()), 3),
                 "battles_mtime": round(_file_mtime(battles_idx), 3),
                 "pools_mtime": round(pools_mtime, 3),
                 "syncing": bool(self._auto_syncing),
@@ -872,7 +1092,7 @@ class DashboardEngine:
         threading.Thread(target=_job, daemon=True, name="lqsn-snapshot-export").start()
 
     def _count_cached_battles(self) -> int:
-        bdir = getattr(self, "battles_dir", None) or BATTLES_DIR
+        bdir = getattr(self, "battles_dir", None) or _get_battles_dir()
         idx_path = os.path.join(bdir, "index.json")
         raw = _safe_read_json(idx_path, {})
         if isinstance(raw, dict) and isinstance(raw.get("battles"), list):
@@ -893,8 +1113,9 @@ class DashboardEngine:
                 self._auto_syncing = True
             try:
                 active_docs, active_logs = self._resolve_active_game_dirs(docs_dir=docs_dir, log_dir=log_dir)
+                runs_file = _get_detailed_runs_file()
                 prev_count = len(self._get_runs_enriched())
-                prev_mtime = _file_mtime(DETAILED_RUNS_FILE)
+                prev_mtime = _file_mtime(runs_file)
                 runs_scanned = False
                 runs_total = prev_count
                 new_runs = 0
@@ -917,7 +1138,7 @@ class DashboardEngine:
                         runs_error = str(e)
 
                 sync_info = self.sync_local_pools(docs_dir=active_docs, log_dir=active_logs)
-                new_mtime = _file_mtime(DETAILED_RUNS_FILE)
+                new_mtime = _file_mtime(runs_file)
                 runs_changed = bool(new_runs > 0 or (new_mtime > 0 and new_mtime != prev_mtime))
                 pools_changed = bool(sync_info.get("changed", False))
                 if not runs_scanned:
@@ -966,6 +1187,16 @@ class DashboardEngine:
                 with self._sync_meta_lock:
                     self._auto_syncing = False
 
+    def _explicit_battles_dir_override(self) -> Optional[str]:
+        bdir_attr = getattr(self, "battles_dir", None)
+        if bdir_attr:
+            return bdir_attr
+        if BATTLES_DIR != _DEFAULT_BATTLES_DIR:
+            return BATTLES_DIR
+        if DATA_DIR != _DEFAULT_DATA_DIR:
+            return os.path.join(DATA_DIR, "battles")
+        return None
+
     def sync_battles_incremental(
         self,
         docs_dir: Optional[str] = None,
@@ -977,13 +1208,14 @@ class DashboardEngine:
                 self._auto_syncing = True
             try:
                 active_docs, active_logs = self._resolve_active_game_dirs(docs_dir=docs_dir, log_dir=log_dir)
-                bdir = getattr(self, "battles_dir", None) or BATTLES_DIR
+                override_bdir = self._explicit_battles_dir_override()
+                bdir = override_bdir or _get_battles_dir()
                 idx_path = os.path.join(bdir, "index.json")
                 prev_total = self._count_cached_battles()
                 prev_mtime = _file_mtime(idx_path)
 
                 b_kwargs: dict[str, Any] = {
-                    "data_dir": bdir,
+                    "data_dir": override_bdir,
                     "repo_root": BASE_DIR,
                 }
                 if active_docs:
@@ -1084,8 +1316,9 @@ class DashboardEngine:
             battles_info: dict[str, Any] = {}
             new_battles = 0
             try:
+                override_bdir = self._explicit_battles_dir_override()
                 b_kwargs: dict[str, Any] = {
-                    "data_dir": getattr(self, "battles_dir", None) or BATTLES_DIR,
+                    "data_dir": override_bdir,
                     "repo_root": BASE_DIR,
                 }
                 if active_docs:
@@ -1139,9 +1372,10 @@ class DashboardEngine:
             return out
 
     def get_battles(self, auto_sync: bool = False) -> dict[str, Any]:
-        bdir = getattr(self, "battles_dir", None) or BATTLES_DIR
+        self.check_profile_revision(rebuild_snapshot=True)
+        override_bdir = self._explicit_battles_dir_override()
         b_kwargs: dict[str, Any] = {
-            "data_dir": bdir,
+            "data_dir": override_bdir,
             "repo_root": BASE_DIR,
             "auto_sync": auto_sync,
         }
@@ -1152,15 +1386,15 @@ class DashboardEngine:
         return battle_analyzer.load_battles_overview(**b_kwargs)
 
     def get_battle_detail(self, battle_id: str) -> Optional[dict[str, Any]]:
-        bdir = getattr(self, "battles_dir", None) or BATTLES_DIR
+        bdir = getattr(self, "battles_dir", None) or _get_battles_dir()
         return battle_analyzer.load_battle_detail(battle_id, data_dir=bdir, repo_root=BASE_DIR)
 
     def save_battle_note(self, battle_id: str, note: str) -> dict[str, Any]:
-        bdir = getattr(self, "battles_dir", None) or BATTLES_DIR
+        bdir = getattr(self, "battles_dir", None) or _get_battles_dir(ensure_parent=True)
         return battle_analyzer.save_battle_note(battle_id, note, data_dir=bdir)
 
     def get_battle_char_stats(self, char_id: int) -> dict[str, Any]:
-        bdir = getattr(self, "battles_dir", None) or BATTLES_DIR
+        bdir = getattr(self, "battles_dir", None) or _get_battles_dir()
         return battle_analyzer.build_character_combat_stats(char_id, data_dir=bdir, repo_root=BASE_DIR)
 
     def _get_all_equip_metas(self) -> dict[int, dict]:
@@ -1186,7 +1420,7 @@ class DashboardEngine:
         return {}
 
     def _load_effective_equip_pool(self, equip_pool: Optional[dict] = None) -> dict:
-        raw = equip_pool if isinstance(equip_pool, dict) else (_safe_read_json(EQUIP_POOL_FILE, {}) or {})
+        raw = equip_pool if isinstance(equip_pool, dict) else (_safe_read_json(_get_equip_pool_file(), {}) or {})
         return equipment_advisor.apply_equip_overrides(raw, self.equip_db)
 
     def _trigger_cloud_push_background(self) -> None:
@@ -1202,7 +1436,7 @@ class DashboardEngine:
         threading.Thread(target=_worker, name="dash-cloud-push", daemon=True).start()
 
     def _collect_known_friends(self, note_pool: Optional[dict] = None, equip_pool: Optional[dict] = None) -> list[str]:
-        npool = note_pool if isinstance(note_pool, dict) else (_safe_read_json(NOTE_POOL_FILE, {}) or {})
+        npool = note_pool if isinstance(note_pool, dict) else (_safe_read_json(_get_note_pool_file(), {}) or {})
         epool = equip_pool if isinstance(equip_pool, dict) else self._load_effective_equip_pool()
         names: set[str] = set()
         for nb in (npool.get("borrowed_notes") or {}).values():
@@ -1272,7 +1506,7 @@ class DashboardEngine:
         log_dir: Optional[str] = None,
     ) -> dict[str, Any]:
         runs_list = runs if runs is not None else self._get_runs_enriched()
-        npool = note_pool if isinstance(note_pool, dict) else (_safe_read_json(NOTE_POOL_FILE, {}) or {})
+        npool = note_pool if isinstance(note_pool, dict) else (_safe_read_json(_get_note_pool_file(), {}) or {})
         epool = self._load_effective_equip_pool(equip_pool)
         ld = log_dir or ""
         if not ld:
@@ -1490,7 +1724,7 @@ class DashboardEngine:
         res = note_advisor.clear_visual_notes(
             bucket=bucket,
             note_id=note_id,
-            pool_file=NOTE_POOL_FILE,
+            pool_file=_get_note_pool_file(ensure_parent=True),
         )
         if res.get("ok"):
             self.invalidate_caches()
@@ -1659,7 +1893,7 @@ class DashboardEngine:
             known_friends=known_friends,
             authoritative_sweep=authoritative_sweep,
             commit=True,
-            pool_file=NOTE_POOL_FILE,
+            pool_file=_get_note_pool_file(ensure_parent=True),
         )
         if not res.get("ok"):
             return res
@@ -1854,7 +2088,7 @@ class DashboardEngine:
                     }
 
                 try:
-                    pool_before = _safe_read_json(EQUIP_POOL_FILE, {})
+                    pool_before = _safe_read_json(_get_equip_pool_file(), {})
                     owned_before = pool_before.get("owned_cards") or {}
                     before_cfgs: set[int] = set()
                     for k, v in owned_before.items():
@@ -2445,7 +2679,7 @@ class DashboardEngine:
             )
             if commit and sess is not None and not already_committed and has_data:
                 try:
-                    commit_res = sess.commit_to_pool(pool_file=NOTE_POOL_FILE)
+                    commit_res = sess.commit_to_pool(pool_file=_get_note_pool_file(ensure_parent=True))
                 except Exception as exc:
                     commit_res = {"ok": False, "error": str(exc)}
                 if commit_res and commit_res.get("ok"):
@@ -3083,10 +3317,11 @@ class DashboardEngine:
         return out
 
     def get_overview(self) -> dict:
+        self.check_profile_revision(rebuild_snapshot=True)
         runs = self._get_runs_enriched()
-        note_pool = _safe_read_json(NOTE_POOL_FILE, {})
-        equip_pool = _safe_read_json(EQUIP_POOL_FILE, {})
-        daily_queue = _safe_read_json(DAILY_QUEUE_FILE, {})
+        note_pool = _safe_read_json(_get_note_pool_file(), {})
+        equip_pool = _safe_read_json(_get_equip_pool_file(), {})
+        daily_queue = _safe_read_json(_get_daily_queue_file(), {})
         account_meta = _parse_account_diamonds()
 
         # 1. 五位置最高评分底座（从全部真实归档实时汇总）
@@ -3325,7 +3560,7 @@ class DashboardEngine:
         try:
             return daily_tracker.get_daily_progress(
                 logs_dir=ld,
-                cache_file=DAILY_STATUS_FILE,
+                cache_file=_get_daily_status_file(),
             )
         except Exception as exc:
             return {
@@ -3347,7 +3582,7 @@ class DashboardEngine:
                 key=key,
                 action=action,
                 logs_dir=ld,
-                cache_file=DAILY_STATUS_FILE,
+                cache_file=_get_daily_status_file(ensure_parent=True),
             )
             return {"ok": True, "daily_progress": data}
         except ValueError as exc:
@@ -3485,7 +3720,7 @@ class DashboardEngine:
 
         cache_key = (
             _file_fingerprint(fp) if fp else ("", -1, -1),
-            _file_fingerprint(DETAILED_RUNS_FILE),
+            _file_fingerprint(_get_detailed_runs_file()),
             cache_gen,
         )
         with self._run_detail_lock:
@@ -3512,7 +3747,8 @@ class DashboardEngine:
         return json.loads(raw.decode("utf-8"))
 
     def get_box(self) -> dict:
-        note_pool = _safe_read_json(NOTE_POOL_FILE, {})
+        self.check_profile_revision(rebuild_snapshot=True)
+        note_pool = _safe_read_json(_get_note_pool_file(), {})
         equip_pool = self._load_effective_equip_pool()
         runs = self._get_runs_enriched()
 
@@ -3772,7 +4008,7 @@ class DashboardEngine:
     ) -> dict:
         if char_id not in self.chars:
             raise ValueError(f"未知角色 ID: {char_id}")
-        note_pool = _safe_read_json(NOTE_POOL_FILE, {})
+        note_pool = _safe_read_json(_get_note_pool_file(), {})
         cobj = self.chars[char_id]
         rec_ids = note_advisor.get_char_rec_stat_ids(cobj)
 
@@ -4132,9 +4368,9 @@ class DashboardEngine:
             gen,
             runs_rev,
             pools_rev,
-            _file_fingerprint(NOTE_POOL_FILE),
-            _file_fingerprint(note_advisor.NOTE_OVERRIDES_FILE),
-            _file_fingerprint(DETAILED_RUNS_FILE),
+            _file_fingerprint(_get_note_pool_file()),
+            _file_fingerprint(_get_note_overrides_file()),
+            _file_fingerprint(_get_detailed_runs_file()),
         )
 
     def _compute_compatibility_data(self) -> dict:
@@ -4146,7 +4382,7 @@ class DashboardEngine:
         - own_notes / borrowed_notes: 完整个人与好友笔记（含 harmony_targets）
         - breeding: 黄金三角互哺圈、刷笔记枢纽榜与两步铺路反推链
         """
-        note_pool = _safe_read_json(NOTE_POOL_FILE, {})
+        note_pool = _safe_read_json(_get_note_pool_file(), {})
         box = self.get_box()
         own_notes = box.get("own_notes") or []
         bor_notes = box.get("borrowed_notes") or []
@@ -4287,8 +4523,9 @@ class DashboardEngine:
             seen_slugs.add(slug)
             candidates.append((path, f"{rel_prefix}/{fname}", is_plan))
 
-        if os.path.isdir(PLANS_DIR):
-            for p in sorted(glob.glob(os.path.join(PLANS_DIR, "*.md"))):
+        plans_dir = _get_plans_dir()
+        if os.path.isdir(plans_dir):
+            for p in sorted(glob.glob(os.path.join(plans_dir, "*.md"))):
                 _add_candidate(p, "data/plans", True)
         if os.path.isdir(DOCS_DIR):
             for p in sorted(glob.glob(os.path.join(DOCS_DIR, "*_plan.md"))):
@@ -4388,7 +4625,7 @@ class DashboardEngine:
         harmony_stars: Optional[object] = None,
     ) -> dict:
         """单本笔记/单角色反向激活真值表（100% 复用 note_advisor.evaluate_compatibility）。"""
-        note_pool = _safe_read_json(NOTE_POOL_FILE, {})
+        note_pool = _safe_read_json(_get_note_pool_file(), {})
         res = note_advisor.compute_single_note_activation_data(
             note_id,
             self.chars,
@@ -4412,11 +4649,11 @@ class DashboardEngine:
             item["head"] = _head_url(item.get("char_id"), self.head_map)
         return res
 
-    def _card_swap_path(self) -> str:
+    def _card_swap_path(self, *, ensure_parent: bool = False) -> str:
         explicit = getattr(self, "card_swap_state_file", None)
         if explicit:
             return str(explicit)
-        return os.path.join(DATA_DIR, "card_swap_state.json")
+        return _get_card_swap_state_file(ensure_parent=ensure_parent)
 
     def get_card_swap_state(self) -> dict[str, Any]:
         """读取本地换卡池持久化状态（缺失返回 None，损坏安全降级且不覆写磁盘原文件；同赛季扩套自动右补 0）。"""
@@ -4429,9 +4666,9 @@ class DashboardEngine:
         return {"ok": True, "state": _upgrade_card_swap_state_length(data)}
 
     def save_card_swap_state(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """严格校验并原子持久化换卡池状态到 data/card_swap_state.json。"""
+        """严格校验并原子持久化换卡池状态到当前账号的 card_swap_state.json。"""
         normalized = _validate_card_swap_payload(payload)
-        path = self._card_swap_path()
+        path = self._card_swap_path(ensure_parent=True)
         storage_io.atomic_write_json(
             path,
             normalized,
@@ -4676,6 +4913,14 @@ class LiveMonitor:
     def _strategy_payload(self) -> dict:
         self._sync_strategy_from_config()
         meta = lc.get_strategy_meta(self.strategy)
+        is_auto = bool(meta.get("is_auto", False)) or (self._strategy_key == "auto")
+        eff_meta = meta
+        if is_auto:
+            tailer = getattr(self, "tailer", None)
+            cur_st = getattr(tailer, "state", None) if tailer is not None else None
+            if isinstance(cur_st, dict) and (cur_st.get("main_char_id") or cur_st.get("teammate_char_ids")):
+                eff_strat = lc.resolve_turn_strategy(self.strategy, cur_st)
+                eff_meta = lc.get_strategy_meta(eff_strat)
         github_repo = "EjuneG/HoopCoach"
         try:
             app_meta_p = os.path.join(BASE_DIR, "config", "app_meta.json")
@@ -4686,11 +4931,23 @@ class LiveMonitor:
                         github_repo = str(am["github_repo"]).strip()
         except Exception:
             pass
+        label_out = (
+            f"自适应 → {eff_meta['short_label']}"
+            if (is_auto and eff_meta.get("key") != "auto")
+            else meta["label"]
+        )
+        short_out = (
+            f"自动·{eff_meta['short_label']}"
+            if (is_auto and eff_meta.get("key") != "auto")
+            else meta["short_label"]
+        )
         return {
             "key": meta["key"],
-            "label": meta["label"],
-            "short_label": meta["short_label"],
-            "is_experimental": bool(meta.get("experimental", False)),
+            "resolved_key": eff_meta["key"],
+            "is_auto": is_auto,
+            "label": label_out,
+            "short_label": short_out,
+            "is_experimental": bool(eff_meta.get("experimental", False)),
             "is_custom": bool(meta.get("is_custom", False)),
             "base_strategy": meta.get("base_strategy") or meta["key"],
             "github_repo": github_repo,
@@ -5265,11 +5522,13 @@ def export_static_snapshot(engine: DashboardEngine) -> str:
         "plans": plans,
     })
     out_js = os.path.join(DASHBOARD_DATA_DIR, "snapshot.js")
-    with open(out_js, "w", encoding="utf-8") as f:
+    tmp_js = out_js + ".tmp"
+    with open(tmp_js, "w", encoding="utf-8") as f:
         f.write("// Auto-generated personal snapshot (gitignored)\n")
         f.write("window.LQSN_DASHBOARD_SNAPSHOT = ")
         json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
         f.write(";\n")
+    os.replace(tmp_js, out_js)
     return out_js
 
 
@@ -5487,6 +5746,43 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
 
         def _handle_post(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
+            if parsed.path not in ("/api/profiles/switch", "/api/profiles/auto_switch"):
+                engine.check_profile_revision(rebuild_snapshot=True)
+            if parsed.path == "/api/profiles/switch":
+                body = self._read_json_body()
+                pid = str(body.get("profile_id") or "").strip()
+                if not pid:
+                    self._send_json({"ok": False, "error": "缺少 profile_id"}, HTTPStatus.BAD_REQUEST)
+                    return
+                try:
+                    sw = profile_store.set_active_profile(pid, base_dir=_base_override())
+                except ValueError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    return
+                except KeyError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.NOT_FOUND)
+                    return
+                engine.invalidate_profile_caches(rebuild_snapshot=True)
+                self._send_json({
+                    "ok": True,
+                    "switched": bool(sw.get("switched")),
+                    "active": profile_store.get_active_profile_info(base_dir=_base_override()),
+                    "profiles": profile_store.list_profiles(base_dir=_base_override()),
+                })
+                return
+            if parsed.path == "/api/profiles/auto_switch":
+                body = self._read_json_body()
+                if "enabled" not in body:
+                    self._send_json({"ok": False, "error": "缺少 enabled 参数"}, HTTPStatus.BAD_REQUEST)
+                    return
+                enabled = bool(body.get("enabled"))
+                profile_store.set_auto_switch_on_login(enabled, base_dir=_base_override())
+                engine.last_profile_revision = profile_store.get_profile_revision(base_dir=_base_override())
+                self._send_json({
+                    "ok": True,
+                    "active": profile_store.get_active_profile_info(base_dir=_base_override()),
+                })
+                return
             if parsed.path == "/api/hud-config":
                 body = self._read_json_body()
                 res = engine.update_hud_config(body)
@@ -5750,6 +6046,16 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
                 if path == "/api/health":
                     self._send_json({"ok": True})
                     return
+                if path == "/api/profiles":
+                    engine.check_profile_revision(rebuild_snapshot=True)
+                    self._send_json({
+                        "ok": True,
+                        "active": profile_store.get_active_profile_info(base_dir=_base_override()),
+                        "profiles": profile_store.list_profiles(base_dir=_base_override()),
+                    })
+                    return
+                if path.startswith("/api/"):
+                    engine.check_profile_revision(rebuild_snapshot=True)
                 if path == "/api/overview":
                     self._send_json(engine.get_overview())
                     return
@@ -6195,7 +6501,7 @@ def build_dashboard_diagnostic_zip_bytes(
         safe_runs = ir.sanitize_recursive(runs)
         zf.writestr("detailed_runs_sanitized.json", json.dumps(safe_runs, indent=2, ensure_ascii=False) + "\n")
 
-        manifest_fp = os.path.join(RUNS_DIR, "archive_manifest.json")
+        manifest_fp = os.path.join(_get_runs_dir(), "archive_manifest.json")
         if os.path.isfile(manifest_fp):
             try:
                 with open(manifest_fp, "r", encoding="utf-8") as mf:

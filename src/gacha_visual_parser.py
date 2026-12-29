@@ -359,7 +359,12 @@ def _extract_upgrade_tier_and_clean_lines(raw_lines: list[str]) -> tuple[int, li
             enh_parts.append(ln)
             continue
         if (
-            ("额外获得" in compact and "训练可以额外获得" not in compact and "点主属性" not in compact)
+            (
+                "额外获得" in compact
+                and "训练可以额外获得" not in compact
+                and "点主属性" not in compact
+                and "小游戏" not in compact
+            )
             or any(k in compact for k in ("不需消耗", "无需消耗", "无需耗尽", "不再消耗", "不消耗所有精力", "不消耗全部精力"))
             or (skip_next_if_extra and ("额外" in compact or "不需" in compact or "无需" in compact))
         ):
@@ -506,6 +511,8 @@ _STRONG_TITLE_TOKENS: tuple[str, ...] = (
     "推荐属性",
     "小游戏强化",
     "精力转换",
+    "极光献祭",
+    "以寒淬骨",
     "必定成功",
     "全属性增加",
     "升级包",
@@ -753,6 +760,59 @@ def match_gacha_card_from_text(
                         "short": f"⚠️耗光体·{stat_cn}+{gain_v}",
                     }
 
+    # ── 2.6 雪原负代价彩蛋「极光献祭」（#30901：两项推荐属性各+78，立刻扣40精力且4回合训练精力消耗+10%）──
+    # 必须在下方第 13 条常规「推荐属性」前拦截，避免漏算 -40 精力与 4 回合耗体 +10% 代价
+    elif (
+        ("极光献祭" in compact_title)
+        or (
+            ("推荐属性" in compact_full or ("两项" in compact_full and "属性" in compact_full))
+            and ("扣除" in compact_full or "扣" in compact_full)
+            and ("精力" in compact_full or "体力" in compact_full)
+            and ("消耗" in compact_full or "回合" in compact_full)
+        )
+    ):
+        base_id = 30901
+        per_v = next((n for n in nums_plus if 30 <= n <= 160), 78)
+        m_ps_drop = re.search(r"扣除\s*(\d{1,3})\s*(?:点)?(?:精力|体力)", body_ns)
+        ps_drop = int(m_ps_drop.group(1)) if m_ps_drop else 40
+        m_turns = re.search(r"(\d{1,2})\s*(?:回合|天)", body_ns)
+        cost_turns = int(m_turns.group(1)) if m_turns else 4
+        cost_pct = next((p for p in pcts if 5 <= p <= 50), 10)
+        reason = "blizzard_aurora_sacrifice_30901"
+        visual_override = {
+            "stat": 0,
+            "gain": per_v * 2,
+            "rec_two_stats": True,
+            "ps_gain": -ps_drop,
+            "train_ps_cost_pct": cost_pct,
+            "train_ps_cost_turns": cost_turns,
+            "short": f"🌈极光献祭·双推+{per_v}(-{ps_drop}体)",
+        }
+
+    # ── 2.7 雪原负代价双维蛋「以寒淬骨 / 以寒淬骨+」（#30307：体能、意识各+60，本局精力上限-15）──
+    # 必须在下方第 16 条单属性直加前拦截，避免被误认作单维体能蛋 #13/#19 而漏算意识与精力上限-15
+    elif (
+        ("以寒淬骨" in compact_title)
+        or (
+            "体能" in compact_full
+            and "意识" in compact_full
+            and bool(re.search(r"(?:精力|体力)上限\s*[-－—]\s*\d{1,2}", body_ns))
+        )
+    ):
+        base_id = 30307
+        per_v = next((n for n in nums_plus if 20 <= n <= 150), 60)
+        m_cap_drop = re.search(r"(?:精力|体力)上限\s*[-－—]\s*(\d{1,2})", body_ns)
+        cap_drop = int(m_cap_drop.group(1)) if m_cap_drop else 15
+        tier_ico = "✨" if (plus_cnt >= 1 or tier_color == "gold") else "🟣"
+        reason = "blizzard_cold_temper_30307"
+        visual_override = {
+            "stat": 0,
+            "stats": (104, 106),
+            "gain": per_v * 2,
+            "ps_cap_delta": -cap_drop,
+            "short": f"{tier_ico}体能意识各+{per_v}(上限-{cap_drop})",
+        }
+
     # ── 3. 六维训练升级包系列 (#40..57，不耗体常规升级包) ──
     elif ("升级包" in compact_title) or ("训练等级" in compact_full and ("+1" in compact_full or "+2" in compact_full or "+3" in compact_full)):
         dim = _extract_stat_dim(title) or _extract_stat_dim(body)
@@ -967,7 +1027,21 @@ def match_gacha_card_from_text(
             base_id = 1126
         else:
             base_id = 1125
-        reason = "recommended_two_stats"
+        # 精确经典双推模板 vs 近似兜底分层：
+        # 仅当标题属于经典双推名且全文不含代价/状态/特殊机制关键词时，才标精确模板可参与众包 gold 投票；
+        # 否则（如《极寒苦行》《极光献祭》等带扣精/挂状态/新机制卡）仅留作本地 HUD 近似估值，严禁以 gold 上报。
+        _title_ns = re.sub(r"\s+", "", title)
+        _classic_rec2_title = any(k in _title_ns for k in ("推荐属性", "冰湖冬钓", "专属"))
+        _side_effect_kw = (
+            "精力", "消耗", "负面", "状态", "锁定", "回合", "献祭", "苦行",
+            "扣除", "减少", "失去", "无法", "不再", "永久", "淬骨", "冻结", "冰封",
+        )
+        _has_side_effect = any(k in compact_full for k in _side_effect_kw)
+        reason = (
+            "recommended_two_stats"
+            if (_classic_rec2_title and not _has_side_effect)
+            else "recommended_two_stats_approx"
+        )
         if per_v > 0 and upgrade_tier < 2:
             tot_g = per_v * 2
             tier_ico = "✨" if base_id == 1127 else ("🟣" if base_id == 1126 else "🔵")
@@ -1075,11 +1149,11 @@ def match_gacha_card_from_text(
 
 
 def _estimate_gasha_ocr_confidence(reason: str, *, title: str = "", body: str = "") -> float:
-    """根据闭集匹配规则给出保守可信度分数（模糊兜底严禁 >= 0.85，防污染公共词典）。"""
+    """根据闭集匹配规则给出保守可信度分数（模糊/近似兜底严禁 >= 0.85，防污染公共词典）。"""
     r = str(reason or "").strip()
     if not r or r == "unmatched_card_text":
         return 0.0
-    if r == "generic_rand_stat_fallback":
+    if r in ("generic_rand_stat_fallback", "recommended_two_stats_approx") or r.endswith(("_approx", "_fallback")):
         return 0.65
     if title.strip() or body.strip():
         return 0.94
@@ -1649,15 +1723,25 @@ def apply_visual_blizzard_unknown_gacha_to_state(
         if base_id == 82:
             state["note_egg_seen"] = True
         try:
+            raw_title = str(entry.get("title") or "")
+            raw_reason = str(entry.get("reason") or "")
             raw_conf = entry.get("confidence")
             if isinstance(raw_conf, (int, float)) and not isinstance(raw_conf, bool) and math.isfinite(float(raw_conf)):
                 conf_val = float(raw_conf)
             else:
                 conf_val = _estimate_gasha_ocr_confidence(
-                    str(entry.get("reason") or ""),
-                    title=str(entry.get("title") or ""),
+                    raw_reason,
+                    title=raw_title,
                 )
-            if conf_val >= crowd_dict.MIN_GASHA_OCR_CONFIDENCE:
+            if (
+                conf_val >= crowd_dict.MIN_GASHA_OCR_CONFIDENCE
+                and not crowd_dict.is_approx_gasha_ocr_reason(raw_reason)
+                and not crowd_dict.is_polluted_gasha_ocr_title(raw_title, cfg_id=orig_cid)
+            ):
+                trans_ids = [int(x) for x in (g.get("trans_id_list") or []) if isinstance(x, int) and x > 0]
+                eff_upg_t = upg_t
+                if trans_ids and trans_ids[-1] == orig_cid and 1 <= len(trans_ids) <= 3:
+                    eff_upg_t = len(trans_ids) - 1
                 crowd_dict.append_crowd_event(state, {
                     "type": "gasha_ocr",
                     "chapter_cfg_id": int(state.get("chapter_cfg_id", 6) or 6),
@@ -1665,13 +1749,13 @@ def apply_visual_blizzard_unknown_gacha_to_state(
                     "round": int(state.get("exp_round") or state.get("round") or 0),
                     "cfg_id": orig_cid,
                     "base_cfg_id": base_id,
-                    "upgrade_tier": upg_t,
+                    "upgrade_tier": eff_upg_t,
                     "confidence": round(min(1.0, conf_val), 4),
                     "price": int(g.get("price", 0) or 0),
-                    "trans_id_list": [int(x) for x in (g.get("trans_id_list") or []) if isinstance(x, int) and x > 0],
+                    "trans_id_list": trans_ids,
                     "tier_color": str(entry.get("tier_color") or ""),
-                    "title": str(entry.get("title") or ""),
-                    "reason": str(entry.get("reason") or ""),
+                    "title": raw_title,
+                    "reason": raw_reason,
                 })
         except Exception:
             pass

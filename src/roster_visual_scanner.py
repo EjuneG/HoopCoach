@@ -47,6 +47,7 @@ import hud_badges as hb
 import local_ocr as locr
 import note_card_parser as ncp
 import note_scan_session as nss
+import profile_store
 import roster_pool as rp
 import screen_capture as sc
 import visual_primitives as vp
@@ -54,6 +55,19 @@ import visual_primitives as vp
 SRC_DIR = os.path.dirname(os.path.abspath(__file__))
 BASE_DIR = os.path.dirname(SRC_DIR)
 HEADS_DIR = os.path.join(BASE_DIR, "data", "hoopgirls", "heads")
+_REPO_ROOT_DEFAULT_ROSTER_POOL = os.path.normcase(
+    os.path.abspath(os.path.join(BASE_DIR, "data", "roster_pool.json"))
+)
+
+
+def _resolve_roster_pool_path(pool_path: Optional[str] = None, *, ensure_parent: bool = False) -> str:
+    """动态解析注册球员库路径：显式参数 > 单测 monkeypatch 常量 > profile_store 当前账号路径。"""
+    if pool_path:
+        return str(pool_path)
+    patched = getattr(rp, "ROSTER_POOL_PATH", None)
+    if patched and os.path.normcase(os.path.abspath(str(patched))) != _REPO_ROOT_DEFAULT_ROSTER_POOL:
+        return str(patched)
+    return profile_store.get_roster_pool_path(ensure_parent=ensure_parent)
 
 # 标准 1920×1080 逻辑坐标常量（2026-12-08 实机标定）
 LIST_COL_CX_1080: tuple[float, float, float, float] = (514.3, 845.5, 1176.7, 1507.9)
@@ -951,7 +965,7 @@ class RosterVisualScanSession:
     ):
         self.cutoff_tier = str(cutoff_tier or "SS").strip().upper()
         self.min_score = rp.resolve_cutoff_min_score(self.cutoff_tier, min_score)
-        self.pool_path = pool_path or rp.ROSTER_POOL_PATH
+        self._explicit_pool_path = pool_path
         self.docs_dir = docs_dir
         self.runs_path = runs_path
         self.ocr_engine = ocr_engine if ocr_engine is not None else locr.get_default_ocr_engine()
@@ -1248,17 +1262,26 @@ class RosterVisualScanSession:
                 snap["phase_state"] = "done"
         hb.publish_live_scan_hud_state(snap, ttl_sec=ttl_sec)
 
+    @property
+    def pool_path(self) -> str:
+        return _resolve_roster_pool_path(self._explicit_pool_path, ensure_parent=False)
+
+    @pool_path.setter
+    def pool_path(self, value: Optional[str]) -> None:
+        self._explicit_pool_path = value
+
     def finalize_and_save(self, *, force_authoritative: Optional[bool] = None) -> dict[str, Any]:
-        """合并保存至 `data/roster_pool.json` 并自动触发层 2 零 OCR 回填。"""
+        """合并保存至当前账号 `roster_pool.json` 并自动触发层 2 零 OCR 回填。"""
         self._ensure_layer2_hints()
         auth = self.can_authoritative_sweep() if force_authoritative is None else bool(force_authoritative)
         cards = list(self.cards_by_key.values())
+        eff_pool_path = _resolve_roster_pool_path(self._explicit_pool_path, ensure_parent=True)
         res = rp.merge_roster_sweep(
             cards,
             authoritative_sweep=auth,
             cutoff_tier=self.cutoff_tier,
             min_score=self.min_score,
-            pool_path=self.pool_path,
+            pool_path=eff_pool_path,
             docs_dir=self.docs_dir,
             runs_path=self.runs_path,
             auto_backfill=True,

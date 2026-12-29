@@ -181,11 +181,17 @@ class TestWinHudInteractions(unittest.TestCase):
                 self.assertEqual(app.var_strategy.get(), strat_before)
         finally:
             if app is not None:
-                app._closing = True
                 try:
-                    app.root.destroy()
+                    app._on_close(force_quit=True)
                 except Exception:
-                    pass
+                    app._closing = True
+                    try:
+                        app._cleanup_tk_resources()
+                    except Exception:
+                        pass
+                app = None
+                import gc
+                gc.collect()
 
     def test_issue14_hud_controller_base_set_hud_config_in_initactor_without_attr_error(self):
         """Issue #14 回归：WindowsFloatingHUD 停在 initactor 时触发 set_hud_config 不得缺 _last_note_scan_badge。"""

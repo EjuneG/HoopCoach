@@ -875,32 +875,99 @@ def score_single_training_cmd(cmd: dict, state: dict, strategy: dict, turn_ctx: 
                 hud_tags.append(f"周六破{lineup_ps_thresh}体")
 
     # 周五「保周末打工精力」前瞻（紧接百目鬼周六加训前瞻之后；默认 training_flow friday_work_ps_floor=0 零漂移）：
-    # 仅在非百目鬼、非周六、常规周五(W1~W5)且策略配置了 friday_work_ps_floor > 0 时启用（扭蛋流仅在金币 < 260 缺弹药时启用）。
+    # - 覆及含百目鬼在内的商店流/扭蛋流常规周五 (W1~W5)：神之庇佑 205 只锁训练 0% 失败，绝不豁免 <25 体物理锁死重打工；
+    # - 档 1 (sat_ps_est < fri_floor)：周六重打工直接物理锁死，商店流按当前局真实「重打工 vs 轻打工」边际金价净差计阶跃断档罚；
+    # - 档 2 (雪原商店流高薪双打工，fri_floor <= sat_ps_est < 50)：周六打完重打工后周日必断档，轻扣双打工缺口罚；
+    # - 商店存在买得起的稳药可补回目标体力线时，惩罚严格封顶为对应买药金币机会成本，绝不误逼浪费回合休息。
     fri_floor = int(w.get("friday_work_ps_floor", 0) or 0)
     if (
         fri_floor > 0
-        and not has_dm
         and not is_sat_train
         and exp_r_now in (5, 12, 19, 26, 33)
-        and sat_ps_est < fri_floor
+        and sat_ps_est < 50
     ):
         arch_key_tr, _, _ = fast_strategy_archetype(strategy)
         g_now_fp = float(state.get("gold", 0) or 0)
         if arch_key_tr != "gacha" or g_now_fp < 260.0:
-            fri_work_risk = min(24.0, (fri_floor - sat_ps_est) * 0.85)
-            if safe_pots_avail:
-                cheapest_fp = min(safe_pots_avail, key=lambda it: it["price"])
-                fp_opp = max(
-                    6.0,
-                    calc_keep_gold_ev(g_now_fp, state, strategy=strategy)
-                    - calc_keep_gold_ev(max(0.0, g_now_fp - cheapest_fp["price"]), state, strategy=strategy),
-                )
-                fri_work_risk = min(fri_work_risk, fp_opp)
+            wsal_fp = state.get("work_base_salaries") or {}
+            wh_ent_fp = (
+                (wsal_fp.get(105) or wsal_fp.get("105"))
+                if is_bliz
+                else (wsal_fp.get(20) or wsal_fp.get("20") or wsal_fp.get(5) or wsal_fp.get("5"))
+            )
+            wl_ent_fp = (
+                (wsal_fp.get(104) or wsal_fp.get("104"))
+                if is_bliz
+                else (wsal_fp.get(19) or wsal_fp.get("19") or wsal_fp.get(3) or wsal_fp.get("3"))
+            )
+            wh_gold_fp = int((wh_ent_fp or {}).get("total_gold", 160) or 160)
+            wl_gold_fp = int((wl_ent_fp or {}).get("total_gold", 100) or 100)
+            wh_gold_ev_diff = max(
+                0.0,
+                calc_keep_gold_ev(g_now_fp + float(wh_gold_fp), state, strategy=strategy)
+                - calc_keep_gold_ev(g_now_fp + float(wl_gold_fp), state, strategy=strategy),
+            )
+            wh_ps_cost_ev = max(
+                0.0,
+                -calc_stamina_potential_delta(
+                    min(ps_cap_tr, 80),
+                    min(ps_cap_tr, 55),
+                    state,
+                    sched_ctx=sched_ctx,
+                    is_weekend=True,
+                    strategy=strategy,
+                ),
+            )
+            wh_vs_wl_ev = max(0.0, wh_gold_ev_diff - wh_ps_cost_ev)
+
+            fri_work_risk = 0.0
+            fri_work_target_ps = fri_floor
+            fri_work_is_dual = False
+            if sat_ps_est < fri_floor:
+                base_lin_fp = min(24.0, (fri_floor - sat_ps_est) * 0.85)
+                if arch_key_tr == "store":
+                    fri_work_risk = max(base_lin_fp, min(115.0, wh_vs_wl_ev * 0.85))
+                else:
+                    fri_work_risk = base_lin_fp
+                fri_work_target_ps = fri_floor
+            elif is_bliz and arch_key_tr == "store" and wh_vs_wl_ev >= 50.0 and sat_ps_est < 50:
+                fri_work_risk = min(45.0, wh_vs_wl_ev * 0.35)
+                fri_work_target_ps = 50
+                fri_work_is_dual = True
+
             if fri_work_risk > 0.0:
-                score -= fri_work_risk
-                reasons.append(f"保周末打工体-{fri_work_risk:.0f}")
-                if fri_work_risk >= 10.0:
-                    hud_tags.append(f"保打工体-{fri_work_risk:.0f}")
+                if is_bliz:
+                    fp_opp_bliz = _calc_safe_potion_reach_min_opp(
+                        state,
+                        sat_ps_est,
+                        fri_work_target_ps,
+                        int(g_now_fp),
+                        strategy=strategy,
+                        min_opp=6.0,
+                    )
+                    if fp_opp_bliz is not None:
+                        fri_work_risk = min(fri_work_risk, fp_opp_bliz)
+                elif safe_pots_avail:
+                    cheapest_fp = min(safe_pots_avail, key=lambda it: it["price"])
+                    fp_opp = max(
+                        6.0,
+                        calc_keep_gold_ev(g_now_fp, state, strategy=strategy)
+                        - calc_keep_gold_ev(max(0.0, g_now_fp - cheapest_fp["price"]), state, strategy=strategy),
+                    )
+                    fri_work_risk = min(fri_work_risk, fp_opp)
+                if fri_work_risk > 0.0:
+                    score -= fri_work_risk
+                    if fri_work_is_dual:
+                        reasons.append(f"保周末双打工体-{fri_work_risk:.0f}")
+                        if fri_work_risk >= 15.0:
+                            hud_tags.append(f"保双打工-{fri_work_risk:.0f}")
+                    elif fri_work_risk >= 45.0:
+                        reasons.append(f"周六锁重打工-{fri_work_risk:.0f}")
+                        hud_tags.append(f"锁重打工-{fri_work_risk:.0f}")
+                    else:
+                        reasons.append(f"保周末打工体-{fri_work_risk:.0f}")
+                        if fri_work_risk >= 10.0:
+                            hud_tags.append(f"保打工体-{fri_work_risk:.0f}")
 
     raw_zero_fail_score = round(score, 1)
     non_ps_score = pre_ps_score

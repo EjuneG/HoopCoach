@@ -89,16 +89,34 @@ def clean_store_item_display_name(name: str) -> str:
     return re.sub(r"\((?:随机[+-]?\d+|\d+金)\)$", "", s).strip()
 
 
-def get_blizzard_store_eff_ppa(state: Optional[dict], bucket: int) -> int:
+def get_blizzard_store_ppa_parts(state: Optional[dict], bucket: int) -> tuple[int, int]:
     """
-    雪原商店有效属性加成百分比（老剧本 ch5 恒返 0）：
-    叠加 edu_store_info.property_percent_add[bucket] 与通用效果 effect_type=66（如「物超所值！」params=12）。
-    实机 3/3 零误差验证：floor(base * (1 + (ppa + eff66) / 100))，过 1200 再 // 2。
+    拆解雪原商店属性加成的两个独立取整乘区 `(store_ppa_bucket_pct, eff66_pct)`（老剧本 ch5 恒返 `(0, 0)`）：
+    实机 36/36 + 线上 11/11 零误差证实：
+    `raw = base + (base * store_ppa[bucket]) // 100 + (base * eff66_pct) // 100`，再按 1200 分段折半。
+    若精简状态字典仅含部分桶键（未显式给出该 `bucket`），向下回退至最近已填桶（实机日志全键齐全，永不触发回退）。
     """
     if not isinstance(state, dict) or not is_blizzard_chapter(state):
-        return 0
-    base_ppa = int(((state.get("store_ppa") or {}).get(int(bucket), 0)) or 0)
-    extra_pct = int(state.get("store_extra_effect_pct", 0) or 0)
+        return 0, 0
+    sppa = state.get("store_ppa") or {}
+    b_i = int(bucket)
+    raw_ppa = sppa.get(b_i)
+    if raw_ppa is None and sppa:
+        for fb in range(b_i - 1, 1, -1):
+            if fb in sppa:
+                raw_ppa = sppa[fb]
+                break
+    base_ppa = max(0, int(raw_ppa or 0))
+    extra_pct = max(0, int(state.get("store_extra_effect_pct", 0) or 0))
+    return base_ppa, extra_pct
+
+
+def get_blizzard_store_eff_ppa(state: Optional[dict], bucket: int) -> int:
+    """
+    雪原商店有效属性加成合计百分比（老剧本 ch5 恒返 0），用于线性比例估算与阈值判断；
+    精确单件属性增量请用 `get_blizzard_store_ppa_parts()` 搭配 `calc_blizzard_store_boosted()` / `apply_blizzard_ppa(..., eff66_pct=...)` 分别取整。
+    """
+    base_ppa, extra_pct = get_blizzard_store_ppa_parts(state, bucket)
     return max(0, base_ppa + extra_pct)
 
 
@@ -237,23 +255,22 @@ def blizzard_is_final_train(state: dict, exp_r: int, round_num: int) -> bool:
     return (exp_r >= 48) if has_dm else (exp_r >= 46 if exp_r > 0 else round_num >= 30)
 
 
-def blizzard_has_building_lv(state: Optional[dict], mat_key: int, min_lv: int) -> bool:
-    """判定雪原功能建筑（21 营舍 / 22 餐车 / 23 球场）当前是否已达到 min_lv 级（双路兼容 building_levels_by_mat 与 active_states 99102~4xx）。"""
+def get_blizzard_building_lv(state: Optional[dict], mat_key: int) -> int:
+    """读取雪原功能建筑（21 营舍 / 22 餐车 / 23 球场）当前等级（双路兼容 building_levels_by_mat 与 active_states 99102~4xx）。"""
     if not isinstance(state, dict) or not is_blizzard_chapter(state):
-        return False
+        return 0
     mk_i = int(mat_key)
-    req_lv = int(min_lv)
+    best_lv = 0
     b_lvs = state.get("building_levels_by_mat") or {}
     raw_lv = b_lvs.get(mk_i, b_lvs.get(str(mk_i), 0))
     try:
-        if int(raw_lv or 0) >= req_lv:
-            return True
+        best_lv = max(best_lv, int(raw_lv or 0))
     except (TypeError, ValueError):
         pass
     meta = BLIZZARD_MATERIAL_TO_BUILDING.get(mk_i)
     if meta and meta.get("state_prefix"):
         prefix = int(meta["state_prefix"])
-        lo_sid = prefix * 100 + req_lv
+        lo_sid = prefix * 100 + 1
         hi_sid = prefix * 100 + 25
         for sid in (state.get("active_states") or ()):
             try:
@@ -261,8 +278,13 @@ def blizzard_has_building_lv(state: Optional[dict], mat_key: int, min_lv: int) -
             except (TypeError, ValueError):
                 continue
             if lo_sid <= sid_i <= hi_sid:
-                return True
-    return False
+                best_lv = max(best_lv, sid_i - prefix * 100)
+    return best_lv
+
+
+def blizzard_has_building_lv(state: Optional[dict], mat_key: int, min_lv: int) -> bool:
+    """判定雪原功能建筑（21 营舍 / 22 餐车 / 23 球场）当前是否已达到 min_lv 级（双路兼容 building_levels_by_mat 与 active_states 99102~4xx）。"""
+    return get_blizzard_building_lv(state, mat_key) >= int(min_lv)
 
 
 def blizzard_camp_lv3_fri_heal(
@@ -1408,6 +1430,16 @@ def resolve_gasha_extra_ps_cap(
                 return v
         except Exception:
             pass
+    if isinstance(visual_override, dict) and visual_override.get("ps_cap_delta"):
+        try:
+            v_delta = int(visual_override["ps_cap_delta"])
+            if -60 <= v_delta <= 60 and v_delta != 0:
+                return v_delta
+        except Exception:
+            pass
+    meta_cap_delta = int((GASHAPON_CFG_NOTES.get(base_cid) or {}).get("ps_cap_delta", 0) or 0)
+    if meta_cap_delta != 0:
+        return meta_cap_delta
     if base_cid == 107:
         # 原版 +10 精力上限；和歌占星超增强图鉴实锤「精力上限再加 20」（共 +30）
         return 30 if upg_tier >= 2 else 10

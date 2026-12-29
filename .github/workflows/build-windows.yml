@@ -98,6 +98,10 @@ jobs:
             New-Item -ItemType Directory -Force -Path "$out/packaging/assets" | Out-Null
             Copy-Item -Path "packaging/assets/hoopcoach.ico" -Destination "$out/packaging/assets/hoopcoach.ico" -Force
           }
+          if (Test-Path "packaging/assets/site/wechat_reward.jpg") {
+            New-Item -ItemType Directory -Force -Path "$out/packaging/assets/site" | Out-Null
+            Copy-Item -Path "packaging/assets/site/wechat_reward.jpg" -Destination "$out/packaging/assets/site/wechat_reward.jpg" -Force
+          }
           if (Test-Path "README.md") {
             Copy-Item -Path "README.md" -Destination "$out/使用说明.txt" -Force
           }

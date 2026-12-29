@@ -87,10 +87,14 @@ class TestUpdaterUnit(unittest.TestCase):
         self.assertTrue(updater.is_protected_relpath("config/equip_overrides.json"))
         self.assertTrue(updater.is_protected_relpath("data/runs/detailed_runs.json"))
         self.assertTrue(updater.is_protected_relpath("data/plans/my_training_plan.md"))
+        self.assertTrue(updater.is_protected_relpath("data/profiles"))
+        self.assertTrue(updater.is_protected_relpath("data/profiles/20002/note_pool.json"))
         self.assertTrue(bootstrap.is_protected_relpath("config/note_overrides.json"))
         self.assertTrue(bootstrap.is_protected_relpath("config/equip_overrides.json"))
         self.assertTrue(bootstrap.is_protected_relpath("data/runs/archive/run1.json"))
         self.assertTrue(bootstrap.is_protected_relpath("data/plans/my_training_plan.md"))
+        self.assertTrue(bootstrap.is_protected_relpath("data/profiles"))
+        self.assertTrue(bootstrap.is_protected_relpath("data/profiles/20002/note_pool.json"))
         self.assertFalse(updater.is_protected_relpath("config/app_meta.json"))
         self.assertFalse(updater.is_protected_relpath("src/win_launcher.py"))
 
@@ -930,6 +934,74 @@ class TestResilientHttpsOpen(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_patch_zip_includes_sponsor_qr_and_dialogs_expose_sponsor_btn(self):
+        # 1. 热更包自动纳入 wechat_reward.jpg，保障老用户热更即可离线显示赞赏码
+        with tempfile.TemporaryDirectory(prefix="lqsn_patch_qr_") as tmp:
+            qr_rel = os.path.join("packaging", "assets", "site", "wechat_reward.jpg")
+            os.makedirs(os.path.join(tmp, "packaging", "assets", "site"), exist_ok=True)
+            with open(os.path.join(tmp, qr_rel), "wb") as f:
+                f.write(b"\xff\xd8\xff\xe0FAKE_QR_JPG")
+            patch_zip = os.path.join(tmp, "patch.zip")
+            build_update_bundle.build_patch_zip(tmp, patch_zip, {"version": "v0.33.1"})
+            with zipfile.ZipFile(patch_zip, "r") as zf:
+                self.assertIn("packaging/assets/site/wechat_reward.jpg", set(zf.namelist()))
+
+        # 2. 更新对话框与更新日志弹窗均在底栏提供低打扰赞赏回调入口
+        if updater.tk is None:
+            return
+        try:
+            root = updater.tk.Tk()
+            root.withdraw()
+        except Exception:
+            return
+        try:
+            clicked: list[str] = []
+            win_cl = None
+            win_up = None
+            win_cl = updater.open_changelog_dialog(
+                root,
+                {"version": "v0.33.1", "github_repo": "EjuneG/HoopCoach", "release_notes": "- 测试条目"},
+                grab_modal=False,
+                on_open_sponsor=lambda: clicked.append("changelog"),
+            )
+            self.assertIsNotNone(win_cl)
+            win_cl._btn_sponsor.invoke()
+            self.assertEqual(clicked, ["changelog"])
+            win_cl.destroy()
+            win_cl = None
+
+            res_upd = updater.UpdateCheckResult(
+                ok=True,
+                has_update=True,
+                mode="patch",
+                current_version="v0.33.0",
+                latest_version="v0.33.1",
+                notes="- 热更测试",
+                release_page_url="https://github.com/EjuneG/HoopCoach/releases/tag/v0.33.1",
+                total_download_bytes=600_000,
+                patch_bytes=600_000,
+            )
+            win_up = updater.open_update_dialog(
+                root,
+                res_upd,
+                grab_modal=False,
+                on_open_sponsor=lambda: clicked.append("update"),
+            )
+            self.assertIsNotNone(win_up)
+            win_up._btn_sponsor.invoke()
+            self.assertEqual(clicked, ["changelog", "update"])
+            win_up.destroy()
+            win_up = None
+        finally:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+            del root
+            import gc
+
+            gc.collect()
 
 
 if __name__ == "__main__":

@@ -24,15 +24,18 @@ if _SRC_DIR not in sys.path:
 try:
     import game_constants
     import hud_badges
+    import profile_store
     import screen_capture
     import storage_io
 except ImportError:  # pragma: no cover
-    from src import game_constants, hud_badges, screen_capture, storage_io
+    from src import game_constants, hud_badges, profile_store, screen_capture, storage_io
 
 BASE_DIR = storage_io.get_base_dir()
 CATALOG_PATH = os.path.join(BASE_DIR, "data", "skill_catalog.json")
 CHARS_PATH = os.path.join(BASE_DIR, "data", "hoopgirls", "characters.json")
 NOTE_POOL_PATH = os.path.join(BASE_DIR, "data", "note_pool.json")
+_DEFAULT_BASE_DIR = BASE_DIR
+_DEFAULT_NOTE_POOL_PATH = NOTE_POOL_PATH
 GEMINI_API_BIN = os.path.expanduser("~/.local/bin/gemini-api")
 PROBE_IMAGE_PATH = "/tmp/lqsn_skill_probe.jpg"
 
@@ -69,6 +72,26 @@ _CACHED_CHARS_BY_ID: dict[int, dict[str, Any]] | None = None
 _NOTE_POOL_LOCK = threading.RLock()
 _CACHED_NOTE_POOL: dict[str, Any] | None = None
 _CACHED_NOTE_POOL_MTIME: float = -1.0
+_CACHED_NOTE_POOL_PATH: str = ""
+
+
+def _get_note_pool_path() -> str:
+    if NOTE_POOL_PATH != _DEFAULT_NOTE_POOL_PATH:
+        return NOTE_POOL_PATH
+    bdir = BASE_DIR if BASE_DIR != _DEFAULT_BASE_DIR else None
+    return profile_store.get_note_pool_path(base_dir=bdir)
+
+
+def invalidate_profile_caches(_old_id: str = "", _new_id: str = "") -> None:
+    """切号时清空账号相关的笔记池内存缓存。"""
+    global _CACHED_NOTE_POOL, _CACHED_NOTE_POOL_MTIME, _CACHED_NOTE_POOL_PATH
+    with _NOTE_POOL_LOCK:
+        _CACHED_NOTE_POOL = None
+        _CACHED_NOTE_POOL_MTIME = -1.0
+        _CACHED_NOTE_POOL_PATH = ""
+
+
+profile_store.register_profile_change_listener(invalidate_profile_caches)
 
 _INFLIGHT_LOCK = threading.Lock()
 _IS_LEARNING: bool = False
@@ -115,26 +138,37 @@ def _load_chars_by_id() -> dict[int, dict[str, Any]]:
 
 
 def _load_default_note_pool() -> dict[str, Any]:
-    global _CACHED_NOTE_POOL, _CACHED_NOTE_POOL_MTIME
+    global _CACHED_NOTE_POOL, _CACHED_NOTE_POOL_MTIME, _CACHED_NOTE_POOL_PATH
+    pool_path = _get_note_pool_path()
     with _NOTE_POOL_LOCK:
-        if os.path.exists(NOTE_POOL_PATH):
+        if os.path.exists(pool_path):
             try:
-                cur_mtime = os.path.getmtime(NOTE_POOL_PATH)
+                cur_mtime = os.path.getmtime(pool_path)
             except OSError:
                 cur_mtime = -1.0
-            if _CACHED_NOTE_POOL is not None and cur_mtime == _CACHED_NOTE_POOL_MTIME:
+            if (
+                _CACHED_NOTE_POOL is not None
+                and _CACHED_NOTE_POOL_PATH == pool_path
+                and cur_mtime == _CACHED_NOTE_POOL_MTIME
+            ):
                 return _CACHED_NOTE_POOL
             try:
-                with open(NOTE_POOL_PATH, "r", encoding="utf-8") as f:
+                with open(pool_path, "r", encoding="utf-8") as f:
                     _CACHED_NOTE_POOL = json.load(f)
                     _CACHED_NOTE_POOL_MTIME = cur_mtime
+                    _CACHED_NOTE_POOL_PATH = pool_path
                     return _CACHED_NOTE_POOL
             except Exception as exc:
-                storage_io.log_throttled_error("skill_advisor.load_note_pool", exc, context=NOTE_POOL_PATH)
-        elif _CACHED_NOTE_POOL is not None and _CACHED_NOTE_POOL_MTIME == -1.0:
+                storage_io.log_throttled_error("skill_advisor.load_note_pool", exc, context=pool_path)
+        elif (
+            _CACHED_NOTE_POOL is not None
+            and _CACHED_NOTE_POOL_PATH == pool_path
+            and _CACHED_NOTE_POOL_MTIME == -1.0
+        ):
             return _CACHED_NOTE_POOL
         _CACHED_NOTE_POOL = {}
         _CACHED_NOTE_POOL_MTIME = -1.0
+        _CACHED_NOTE_POOL_PATH = pool_path
         return _CACHED_NOTE_POOL
 
 

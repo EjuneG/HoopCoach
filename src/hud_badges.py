@@ -30,9 +30,10 @@ if _SRC_DIR not in sys.path:
 
 try:
     import game_constants
+    import profile_store
     import storage_io
 except ImportError:  # pragma: no cover
-    from src import game_constants, storage_io
+    from src import game_constants, profile_store, storage_io
 
 
 # ── 共享日系校园篮球番视觉规范（Design Tokens · 双平台同源） ──
@@ -6217,3 +6218,54 @@ def build_remote_update_badge_specs(banner_state: Optional[dict]) -> list[dict]:
         }]
 
     return []
+
+
+def get_profile_revision_safe(base_dir: Optional[str] = None) -> int:
+    """安全读取当前账号注册表修订号（异常时返回 -1，零副作用）。"""
+    try:
+        return int(profile_store.get_profile_revision(base_dir=base_dir))
+    except Exception:
+        return -1
+
+
+def build_profile_switch_notice_payload(
+    profile_info: Optional[dict],
+    *,
+    revision: Optional[int] = None,
+) -> Optional[dict]:
+    """构造轻巧非侵入的账号自动切换通知载荷（可直接传入 set_remote_update_banner）。"""
+    if not isinstance(profile_info, dict) or not profile_info:
+        return None
+    pid = str(profile_info.get("profile_id") or "").strip()
+    rid = str(profile_info.get("role_id") or "").strip()
+    dname = str(
+        profile_info.get("display_name")
+        or profile_info.get("role_name")
+        or rid
+        or pid
+        or "默认账号"
+    ).strip()
+    rev_val = profile_info.get("revision") if revision is None else revision
+    msg = f"已自动切换账号：{dname}"
+    return {
+        "key": f"profile:{rev_val}:{pid or rid or 'default'}",
+        "kind": "notice",
+        "tag": "账号切换",
+        "hud_text": msg,
+        "text": msg,
+        "level": "info",
+        "ttl_sec": 6.0,
+        "profile_id": pid or "default",
+        "role_id": rid,
+        "display_name": dname,
+    }
+
+
+def build_profile_switch_badge_specs(
+    profile_info: Optional[dict],
+    *,
+    revision: Optional[int] = None,
+) -> list[dict]:
+    """将账号切换摘要转换为顶沿居中鼠标穿透轻提示角标规格。"""
+    payload = build_profile_switch_notice_payload(profile_info, revision=revision)
+    return build_remote_update_badge_specs(payload) if payload else []

@@ -38,7 +38,24 @@ if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 from platform_compat import BASE_DIR
+import profile_store
 from screen_capture import capture_game_frame, normalize_game_frame
+
+_REPO_ROOT_DEFAULT_EQUIP_POOL = os.path.normcase(
+    os.path.abspath(os.path.join(BASE_DIR, "data", "equip_pool.json"))
+)
+
+
+def _resolve_equip_pool_path(pool_file: Optional[str] = None, *, ensure_parent: bool = False) -> str:
+    """动态解析器材池路径：显式参数 > 单测 monkeypatch 常量 > profile_store 当前账号路径。"""
+    if pool_file:
+        return str(pool_file)
+    ea_mod = sys.modules.get("equipment_advisor")
+    if ea_mod is not None:
+        patched = getattr(ea_mod, "EQUIP_POOL_FILE", None)
+        if patched and os.path.normcase(os.path.abspath(str(patched))) != _REPO_ROOT_DEFAULT_EQUIP_POOL:
+            return str(patched)
+    return profile_store.get_equip_pool_path(ensure_parent=ensure_parent)
 from visual_primitives import (
     DIGIT_BITMAPS_12X16,
     compute_frame_signature,
@@ -864,11 +881,12 @@ class EquipVisualScanSession:
             return {"ok": False, "reason": "empty_scan", "ssr_count": 0, "authoritative_sweep": False}
         import equipment_advisor
         auth = self.is_authoritative_sweep
+        eff_pool_file = _resolve_equip_pool_path(pool_file, ensure_parent=True)
         result = equipment_advisor.merge_visual_equip_scan(
             scanned_cards=list(self.ssr_cards.values()),
             detail_updates=list(self.detail_updates.values()),
             authoritative_sweep=auth,
-            pool_file=pool_file,
+            pool_file=eff_pool_file,
         )
         if auth and result.get("ok"):
             self.committed_sweep = True
@@ -1230,9 +1248,10 @@ class SupportSelectScanSession:
             return {"ok": False, "reason": "empty_scan", "recorded": 0}
         import equipment_advisor
 
+        eff_pool_file = _resolve_equip_pool_path(pool_file, ensure_parent=True)
         return equipment_advisor.merge_visual_borrow_lenders(
             list(self.lender_items.values()),
-            pool_file=pool_file,
+            pool_file=eff_pool_file,
         )
 
 

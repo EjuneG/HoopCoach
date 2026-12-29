@@ -293,6 +293,7 @@ PROTECTED_REL_PATHS = (
     "data/runs",
     "data/plans",
     "data/battles",
+    "data/profiles",
     "data/note_pool.json",
     "data/note_visual_cache.json",
     "data/live_scan_hud_state.json",

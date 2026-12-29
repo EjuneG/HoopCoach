@@ -12,6 +12,7 @@ edu_log_parser.py — 底层纯文本育成日志块解析器（L0 基础层，�
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any, Optional
 
@@ -344,3 +345,383 @@ def extract_complete_edu_model_token(buf: str, last_line: str) -> Optional[str]:
         if "\n" not in tail[brace - pos:]:
             return tail
     return None
+
+
+# ---------------------------------------------------------------------------
+# 登录权威身份识别（流式 + 批处理，严格防好友包/跨账号污染）
+# ---------------------------------------------------------------------------
+
+_RE_CHOOSE_ROLE_START = re.compile(r"\brequest_call\s*:\s*client\.cs_choose_role\b")
+_RE_ENTER_GAME_START = re.compile(r"\bdispatch\s*:\s*client\.sc_enter_game\b")
+_RE_COMMIT_EVENT_START = re.compile(r"\[SDK_JF\]\s*CommitEvent\b")
+_RE_NEW_PACKET_HEADER = re.compile(r"(?:\brequest_call\s*:|\bdispatch\s*:|\[EDU_MODEL\])")
+_RE_BRACKET_TAG_START = re.compile(r"^(?:\[\d{2,4}[-/]\d{2}|\[[A-Za-z0-9_]+\])")
+_RE_FRIEND_POLLUTE_GUARD = re.compile(r"\bfriend\.cs_batch_get_role_info\b|\bcs_batch_get_role_info\b")
+_RE_KV_ROLE_ID = re.compile(r"""["']?roleId["']?\s*[:=]\s*["']?(\d+)["']?""")
+_RE_KV_ROLE_NAME = re.compile(
+    r"""["']?roleName["']?\s*[:=]\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|([^\s,}\]]+))"""
+)
+
+
+def _scan_braces_state(
+    text: str,
+    depth: int,
+    in_quote: Optional[str],
+) -> tuple[int, Optional[str], bool, bool]:
+    """扫描文本中的花括号平衡（忽略引号内字符），返回 (depth, in_quote, saw_open, closed)。"""
+    saw_open = False
+    closed = False
+    escaped = False
+    for ch in text:
+        if in_quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+        elif ch == "{":
+            depth += 1
+            saw_open = True
+        elif ch == "}":
+            if depth > 0:
+                depth -= 1
+                if depth == 0:
+                    closed = True
+    return depth, in_quote, saw_open, closed
+
+
+def _extract_lua_top_level_digits(block: str, key: str) -> str:
+    """从 Lua `{ ... }` 块提取顶层（depth==1）`key = <digits>`；未命中时兜底全文匹配。"""
+    brace_pos = block.find("{")
+    if brace_pos >= 0:
+        depth = 0
+        in_quote: Optional[str] = None
+        escaped = False
+        top_chunks: list[str] = []
+        chunk_start = -1
+        for i in range(brace_pos, len(block)):
+            ch = block[i]
+            if in_quote is not None:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == in_quote:
+                    in_quote = None
+                continue
+            if ch in ('"', "'"):
+                in_quote = ch
+            elif ch == "{":
+                depth += 1
+                if depth == 1:
+                    chunk_start = i + 1
+                elif depth == 2 and chunk_start >= 0:
+                    top_chunks.append(block[chunk_start:i])
+                    chunk_start = -1
+            elif ch == "}":
+                if depth == 1 and chunk_start >= 0:
+                    top_chunks.append(block[chunk_start:i])
+                    chunk_start = -1
+                if depth > 0:
+                    depth -= 1
+                    if depth == 0:
+                        break
+                if depth == 1:
+                    chunk_start = i + 1
+        top_text = " ".join(top_chunks)
+        m_top = re.search(rf"""\b{re.escape(key)}\s*=\s*["']?(\d+)["']?""", top_text)
+        if m_top and m_top.group(1) != "0":
+            return m_top.group(1)
+    m_any = re.search(rf"""\b{re.escape(key)}\s*=\s*["']?(\d+)["']?""", block)
+    if m_any and m_any.group(1) != "0":
+        return m_any.group(1)
+    return ""
+
+
+def _extract_commit_event_fields(block: str) -> tuple[str, str]:
+    """仅从 `[SDK_JF] CommitEvent` 块提取 `(roleId, roleName)`（兼容 JSON / Lua / kv 格式）。"""
+    role_id = ""
+    role_name = ""
+
+    # 1) 优先尝试严格 JSON 解析首个完整 `{...}` 子串
+    start = block.find("{")
+    if start >= 0:
+        depth = 0
+        in_quote: Optional[str] = None
+        escaped = False
+        end = -1
+        for i in range(start, len(block)):
+            ch = block[i]
+            if in_quote is not None:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == in_quote:
+                    in_quote = None
+                continue
+            if ch in ('"', "'"):
+                in_quote = ch
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = i + 1
+                    break
+        if end > start:
+            raw_obj = block[start:end]
+            try:
+                parsed = json.loads(raw_obj)
+                if isinstance(parsed, dict):
+                    rid_val = parsed.get("roleId")
+                    rname_val = parsed.get("roleName")
+                    if rid_val is not None:
+                        rid_s = str(rid_val).strip()
+                        if rid_s.isdigit() and rid_s != "0":
+                            role_id = rid_s
+                    if isinstance(rname_val, str):
+                        role_name = rname_val.strip()
+                    if role_id or role_name:
+                        return role_id, role_name
+            except Exception:
+                pass
+
+    # 2) 兜底：兼容非严格 JSON / Lua 表 / 多行键值格式
+    m_id = _RE_KV_ROLE_ID.search(block)
+    if m_id and m_id.group(1) != "0":
+        role_id = m_id.group(1)
+    m_name = _RE_KV_ROLE_NAME.search(block)
+    if m_name:
+        raw_name = m_name.group(1) if m_name.group(1) is not None else (
+            m_name.group(2) if m_name.group(2) is not None else (m_name.group(3) or "")
+        )
+        if m_name.group(1) is not None:
+            try:
+                raw_name = json.loads(f'"{raw_name}"')
+            except Exception:
+                pass
+        role_name = str(raw_name).strip()
+    return role_id, role_name
+
+
+class RoleIdentityTracker:
+    """
+    流式权威账号身份识别器（严格防好友包污染）：
+    - 主锚点 1：`request_call: client.cs_choose_role { uid = <digits> ... }`
+    - 主锚点 2：`dispatch: client.sc_enter_game { ... eid = <digits> ... uid = <digits> ... }`
+    - 昵称补全：仅消费 `[SDK_JF] CommitEvent` 块且 `roleId == self.role_id` 时的 `roleName`；
+      严禁采信 `friend.cs_batch_get_role_info` 或任何其他协议/跨角色 `roleName`。
+    """
+
+    def __init__(self) -> None:
+        self.role_id: str = ""
+        self.role_name: str = ""
+        self.uid: str = ""
+        self._verified_names: dict[str, str] = {}
+        self._last_role_source: str = ""
+        self._pending_kind: Optional[str] = None
+        self._pending_lines: list[str] = []
+        self._pending_depth: int = 0
+        self._pending_in_quote: Optional[str] = None
+        self._pending_saw_brace: bool = False
+
+    def reset(self) -> None:
+        """清空当前追踪到的账号身份、昵称缓存与未闭合块状态。"""
+        self.role_id = ""
+        self.role_name = ""
+        self.uid = ""
+        self._verified_names.clear()
+        self._last_role_source = ""
+        self._reset_pending()
+
+    def _reset_pending(self) -> None:
+        self._pending_kind = None
+        self._pending_lines.clear()
+        self._pending_depth = 0
+        self._pending_in_quote = None
+        self._pending_saw_brace = False
+
+    def _start_pending(self, kind: str, payload: str) -> Optional[dict[str, str]]:
+        self._reset_pending()
+        self._pending_kind = kind
+        self._pending_lines.append(payload)
+        depth, in_quote, saw_open, closed = _scan_braces_state(payload, 0, None)
+        self._pending_depth = depth
+        self._pending_in_quote = in_quote
+        self._pending_saw_brace = saw_open
+        if saw_open and closed:
+            return self._finalize_pending()
+        if kind == "commit_event" and not saw_open:
+            rid, rname = _extract_commit_event_fields(payload)
+            if rid and rname:
+                return self._finalize_pending()
+        return None
+
+    def _finalize_pending(self) -> Optional[dict[str, str]]:
+        kind = self._pending_kind
+        block = "\n".join(self._pending_lines)
+        self._reset_pending()
+        if not kind or _RE_FRIEND_POLLUTE_GUARD.search(block):
+            return None
+
+        if kind == "cs_choose_role":
+            uid = _extract_lua_top_level_digits(block, "uid")
+            if not uid:
+                return None
+            prev_uid = self.uid
+            self.uid = uid
+            if not self.role_id or (uid != self.role_id and uid != prev_uid):
+                self.role_id = uid
+                self.role_name = self._verified_names.get(uid, "")
+                self._last_role_source = "cs_choose_role"
+                return {
+                    "role_id": self.role_id,
+                    "role_name": self.role_name,
+                    "source": "cs_choose_role",
+                }
+            return None
+
+        if kind == "sc_enter_game":
+            eid = _extract_lua_top_level_digits(block, "eid")
+            uid = _extract_lua_top_level_digits(block, "uid")
+            if uid:
+                self.uid = uid
+            target_id = eid or uid
+            if not target_id:
+                return None
+            if target_id != self.role_id:
+                self.role_id = target_id
+                self.role_name = self._verified_names.get(target_id, "")
+                self._last_role_source = "sc_enter_game"
+                return {
+                    "role_id": self.role_id,
+                    "role_name": self.role_name,
+                    "source": "sc_enter_game",
+                }
+            self._last_role_source = "sc_enter_game"
+            return None
+
+        if kind == "commit_event":
+            if not self.role_id:
+                return None
+            ev_role_id, ev_role_name = _extract_commit_event_fields(block)
+            if not ev_role_id or ev_role_id != self.role_id or not ev_role_name:
+                return None
+            self._verified_names[self.role_id] = ev_role_name
+            if ev_role_name != self.role_name:
+                self.role_name = ev_role_name
+                return {
+                    "role_id": self.role_id,
+                    "role_name": self.role_name,
+                    "source": "commit_event",
+                }
+            return None
+
+        return None
+
+    def feed_line(self, line: str) -> Optional[dict[str, str]]:
+        if not line:
+            return None
+
+        # 快速通道：无未闭合块且不含任何登录/SDK 锚点词时立即跳过
+        if (
+            self._pending_kind is None
+            and "cs_choose_role" not in line
+            and "sc_enter_game" not in line
+            and "CommitEvent" not in line
+        ):
+            return None
+
+        # 防污染：任何好友信息包立即中止残缺块并丢弃
+        if _RE_FRIEND_POLLUTE_GUARD.search(line):
+            if self._pending_kind is not None:
+                self._reset_pending()
+            return None
+
+        # 新锚点行优先开启新块（自动作废任何先前未闭合块）
+        if "cs_choose_role" in line:
+            m = _RE_CHOOSE_ROLE_START.search(line)
+            if m:
+                return self._start_pending("cs_choose_role", line[m.end():])
+        if "sc_enter_game" in line:
+            m = _RE_ENTER_GAME_START.search(line)
+            if m:
+                return self._start_pending("sc_enter_game", line[m.end():])
+        if "CommitEvent" in line and "[SDK_JF]" in line:
+            m = _RE_COMMIT_EVENT_START.search(line)
+            if m:
+                return self._start_pending("commit_event", line[m.end():])
+
+        # 无未闭合块则返回 None（严禁采信非锚点行的 roleName/roleId）
+        if self._pending_kind is None:
+            return None
+
+        # 遇到新协议头/新日志时间戳头：中止或收敛无花括号 CommitEvent 块
+        stripped = line.strip()
+        if _RE_NEW_PACKET_HEADER.search(line) or (
+            not self._pending_saw_brace
+            and stripped
+            and "[SDK_JF]" not in stripped
+            and _RE_BRACKET_TAG_START.match(stripped)
+        ):
+            self._reset_pending()
+            return None
+
+        max_lines = 60 if self._pending_kind == "commit_event" else 80
+        if len(self._pending_lines) >= max_lines:
+            self._reset_pending()
+            return None
+
+        if self._pending_kind == "commit_event" and not self._pending_saw_brace and not stripped:
+            self._reset_pending()
+            return None
+
+        self._pending_lines.append(line)
+        depth, in_quote, saw_open, closed = _scan_braces_state(
+            line,
+            self._pending_depth,
+            self._pending_in_quote,
+        )
+        self._pending_depth = depth
+        self._pending_in_quote = in_quote
+        if saw_open:
+            self._pending_saw_brace = True
+        if self._pending_saw_brace and closed:
+            return self._finalize_pending()
+        if self._pending_kind == "commit_event" and not self._pending_saw_brace:
+            block = "\n".join(self._pending_lines)
+            rid, rname = _extract_commit_event_fields(block)
+            if rid and rname:
+                return self._finalize_pending()
+        return None
+
+
+def extract_role_identity_from_text(text: str) -> dict[str, str]:
+    """从日志文本提取权威 `(role_id, role_name)`。"""
+    tracker = RoleIdentityTracker()
+    if text:
+        for line in text.splitlines():
+            tracker.feed_line(line)
+    return {"role_id": tracker.role_id, "role_name": tracker.role_name}
+
+
+def extract_role_identity_from_log_file(path: str, max_lines: int = 12000) -> dict[str, str]:
+    """流式读取日志文件前 `max_lines` 行提取权威 `(role_id, role_name)`（绝不整文件 f.read()）。"""
+    tracker = RoleIdentityTracker()
+    if not path:
+        return {"role_id": "", "role_name": ""}
+    limit = max(1, int(max_lines))
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            for lineno, line in enumerate(f, 1):
+                tracker.feed_line(line)
+                if lineno >= limit and tracker._pending_kind is None:
+                    break
+    except OSError:
+        return {"role_id": "", "role_name": ""}
+    return {"role_id": tracker.role_id, "role_name": tracker.role_name}

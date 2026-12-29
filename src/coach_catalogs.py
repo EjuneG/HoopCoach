@@ -17,6 +17,7 @@ from typing import Callable, Optional
 
 import game_constants
 import http_scorer_client
+import profile_store
 import storage_io
 from hud_badges import (
     BLIZZARD_NOTE_EGG_CFG_IDS,
@@ -48,6 +49,7 @@ HUD_PID_FILE = os.path.join(tempfile.gettempdir(), "lqsn_hud.pid")
 HUD_FALLBACK_LOG = os.path.join(tempfile.gettempdir(), "lqsn_hud.log")
 
 _FACADE_BRIDGE = None
+_DEFAULT_BASE_DIR = BASE_DIR
 _DEFAULT_HUD_CONFIG_FILE = HUD_CONFIG_FILE
 _DEFAULT_CONFIG_DIR = CONFIG_DIR
 _DEFAULT_LOG_DIR = LOG_DIR
@@ -644,6 +646,29 @@ GASHAPON_CFG_NOTES = {
     10143: {"score": 78, "stat": 106, "gain": 100, "lock_train_stat": 106, "lock_train_days": 7, "orig_price": 100, "tag": "⚡意识猛增(意识+100但接下来1周不再能从训练获得意识+队友大涨)", "short": "⚡意识+100(锁1周)"},
     10144: {"score": 78, "stat": 103, "gain": 100, "lock_train_stat": 103, "lock_train_days": 7, "orig_price": 100, "tag": "⚡防守猛增(防守+100但接下来1周不再能从训练获得防守+队友大涨)", "short": "⚡防守+100(锁1周)"},
     10151: {"score": 40, "instant_gold": 300, "tag": "💰预支300金+永久打工金币-60(state:447)", "short": "💰得300金(打工-60)"},
+    # 雪原剧本专属负代价高爆发新扭蛋（2026-12-29 实机截图实锤）
+    30307: {
+        "score": 68,
+        "stat": 0,
+        "stats": (104, 106),
+        "gain": 120,
+        "ps_cap_delta": -15,
+        "orig_price": 80,
+        "tag": "🟣以寒淬骨(主力体能/意识各+60·本局精力上限-15+队友中幅)",
+        "short": "🟣体能意识各+60(上限-15)",
+    },
+    30901: {
+        "score": 84,
+        "stat": 0,
+        "gain": 156,
+        "rec_two_stats": True,
+        "ps_gain": -40,
+        "train_ps_cost_pct": 10,
+        "train_ps_cost_turns": 4,
+        "orig_price": 120,
+        "tag": "🌈极光献祭(两项推荐属性各+78·立刻扣40精力·4回合训耗+10%+队友巨幅)",
+        "short": "🌈极光献祭·双推+78(-40体)",
+    },
 }
 
 
@@ -674,6 +699,13 @@ MINIGAME_CFG_CATALOG = {
 
 
 STRATEGY_CATALOG: dict[str, dict] = {
+    "auto": {
+        "key": "auto",
+        "archetype": "auto",
+        "label": "自适应（按阵容自动切换）",
+        "short_label": "自适应",
+        "experimental": False,
+    },
     "training_flow": {
         "key": "training_flow",
         "archetype": "training",
@@ -709,6 +741,10 @@ STRATEGY_OPTIONS: list[tuple[str, str]] = [
 ]
 
 STRATEGY_CLI_ALIASES: dict[str, str] = {
+    "auto": "auto",
+    "auto_flow": "auto",
+    "自适应": "auto",
+    "自动": "auto",
     "training_flow": "training_flow",
     "training": "training_flow",
     "train": "training_flow",
@@ -936,7 +972,7 @@ def _validate_custom_strategy_payload(
 
     raw_base = raw_data.get("base", "training_flow")
     base_key = _resolve_builtin_strategy_name(raw_base if isinstance(raw_base, str) else None)
-    if not base_key:
+    if not base_key or base_key == "auto":
         warnings.append(f"无效基座 base={raw_base!r}，已回退 training_flow")
         base_key = "training_flow"
 
@@ -1287,7 +1323,9 @@ def get_strategy_meta(strategy_or_name=None) -> dict:
             }
         if not key:
             arch = str(strategy_or_name.get("archetype") or "").strip().lower()
-            if arch in ("store", "gacha", "minigame", "training"):
+            if strategy_or_name.get("_is_auto") or arch == "auto":
+                key = "auto"
+            elif arch in ("store", "gacha", "minigame", "training"):
                 key = {
                     "training": "training_flow",
                     "store": "store_flow",
@@ -1296,7 +1334,9 @@ def get_strategy_meta(strategy_or_name=None) -> dict:
                 }[arch]
         if not key:
             sname = str(strategy_or_name.get("name") or "")
-            if "商店流" in sname or "Store Flow" in sname:
+            if "自适应" in sname or "Auto" in sname:
+                key = "auto"
+            elif "商店流" in sname or "Store Flow" in sname:
                 key = "store_flow"
             elif "扭蛋" in sname or "Gacha" in sname:
                 key = "gacha_flow"
@@ -1306,6 +1346,7 @@ def get_strategy_meta(strategy_or_name=None) -> dict:
                 key = "training_flow"
         meta = dict(STRATEGY_CATALOG.get(key) or STRATEGY_CATALOG["training_flow"])
         meta["is_custom"] = False
+        meta["is_auto"] = (meta["key"] == "auto")
         meta["is_http_scorer"] = False
         meta["base_strategy"] = meta["key"]
         if "experimental" in strategy_or_name:
@@ -1339,6 +1380,7 @@ def get_strategy_meta(strategy_or_name=None) -> dict:
 
     meta = dict(STRATEGY_CATALOG.get(key) or STRATEGY_CATALOG["training_flow"])
     meta["is_custom"] = False
+    meta["is_auto"] = (meta["key"] == "auto")
     meta["is_http_scorer"] = False
     meta["base_strategy"] = meta["key"]
     return meta
@@ -1355,11 +1397,23 @@ def is_experimental_strategy(strategy_or_name=None) -> bool:
 def _load_builtin_strategy(name: str = "training_flow") -> dict:
     strat_dir = get_effective_strategy_dir()
     key = str(name or "training_flow").strip() or "training_flow"
+    if key == "auto":
+        # 自适应模式以 training_flow 为安全兜底底盘，真实流派在回合/场景级由 resolve_turn_strategy(strategy, state) 动态解析
+        base = _load_builtin_strategy("training_flow")
+        data = copy.deepcopy(base) if isinstance(base, dict) else {}
+        data["_strategy_key"] = "auto"
+        data["_is_auto"] = True
+        data["_is_custom"] = False
+        data["archetype"] = "auto"
+        data["experimental"] = False
+        data["name"] = STRATEGY_CATALOG["auto"]["label"]
+        return data
     path = os.path.join(strat_dir, f"{key}.json")
     with open(path, "r", encoding="utf-8") as f:
         data = json.load(f)
     if isinstance(data, dict):
         data["_strategy_key"] = key
+        data["_is_auto"] = False
         data["_is_custom"] = False
         meta = get_strategy_meta(data)
         data.setdefault("archetype", meta["archetype"])
@@ -1447,16 +1501,35 @@ def save_event_db(event_db: dict):
         storage_io.log_throttled_error("live_coach.save_event_db", exc, context=ev_file)
 
 
-_EQUIP_POOL_CACHE = {"mtime": 0.0, "whistle_awake": 1}
+_EQUIP_POOL_CACHE = {"path": "", "mtime": 0.0, "whistle_awake": 1}
+
+
+def _get_equip_pool_path() -> str:
+    bdir = BASE_DIR if BASE_DIR != _DEFAULT_BASE_DIR else None
+    return profile_store.get_equip_pool_path(base_dir=bdir)
+
+
+def _reset_equip_pool_cache(_old_id: str = "", _new_id: str = "") -> None:
+    _EQUIP_POOL_CACHE["path"] = ""
+    _EQUIP_POOL_CACHE["mtime"] = 0.0
+    _EQUIP_POOL_CACHE["whistle_awake"] = 1
+
+
+def invalidate_profile_caches(_old_id: str = "", _new_id: str = "") -> None:
+    """切号时清空 coach_catalogs 内与账号相关的器材池缓存。"""
+    _reset_equip_pool_cache(_old_id, _new_id)
+
+
+profile_store.register_profile_change_listener(invalidate_profile_caches)
 
 
 def _get_whistle_awake_level() -> int:
     """读取玩家自有/助战『支援口哨(11004)』的觉醒星级（≥1星解锁器材事件上限突破总计 80+130=210 点）。"""
-    pool_path = os.path.join(BASE_DIR, "data", "equip_pool.json")
+    pool_path = _get_equip_pool_path()
     try:
         if os.path.exists(pool_path):
             mt = os.path.getmtime(pool_path)
-            if mt != _EQUIP_POOL_CACHE["mtime"]:
+            if pool_path != _EQUIP_POOL_CACHE.get("path") or mt != _EQUIP_POOL_CACHE["mtime"]:
                 with open(pool_path, "r", encoding="utf-8") as f:
                     ep = json.load(f)
                 best_aw = -1
@@ -1464,9 +1537,13 @@ def _get_whistle_awake_level() -> int:
                     c11004 = (ep.get(sec) or {}).get("11004")
                     if isinstance(c11004, dict):
                         best_aw = max(best_aw, int(c11004.get("awake_level", 0) or 0))
-                if best_aw >= 0:
-                    _EQUIP_POOL_CACHE["whistle_awake"] = best_aw
+                _EQUIP_POOL_CACHE["whistle_awake"] = best_aw if best_aw >= 0 else 1
+                _EQUIP_POOL_CACHE["path"] = pool_path
                 _EQUIP_POOL_CACHE["mtime"] = mt
+        elif pool_path != _EQUIP_POOL_CACHE.get("path"):
+            _EQUIP_POOL_CACHE["path"] = pool_path
+            _EQUIP_POOL_CACHE["mtime"] = 0.0
+            _EQUIP_POOL_CACHE["whistle_awake"] = 1
     except Exception:
         pass
     return _EQUIP_POOL_CACHE["whistle_awake"]
@@ -1914,7 +1991,7 @@ def print_hud_config_summary(cfg: Optional[dict] = None, header_note: str = ""):
         print(f"  [{idx}] {mark}  {key:<10} [{label}]  — {desc}")
     print("\n💡 快捷切换（全部实时热生效，无需重启 HUD）：")
     print("  hud set                        进入交互式数字开关菜单（最省心，免记参数）")
-    print("  hud flow [训练|商店|扭蛋|小游戏] 一键切换育成流派（不带参查看当前与可选列表）")
+    print("  hud flow [自适应|训练|商店|扭蛋|小游戏] 一键切换育成流派（不带参查看当前与可选列表）")
     print("  hud style [贴身|卡片]           一键切换贴身角标 / 紧凑卡片样式")
     print("  hud skill [实战|评分]           一键切换实战优先 / 评分优先选技")
     print("  hud focus [属性|off]            开启/关闭六维专项特化（如: hud focus 投射）")
@@ -1931,14 +2008,17 @@ def apply_hud_strategy_cli_action(raw_args: Optional[list[str]] = None) -> int:
     order = [k for k, _ in all_options]
 
     if not args or args[0].lower() in ("show", "status", "ls", "list"):
-        icon = "🧩" if cur_meta.get("is_custom") else ("🧪" if cur_meta.get("experimental") else "🏀")
+        icon = (
+            "🤖" if cur_meta.get("is_auto")
+            else ("🧩" if cur_meta.get("is_custom") else ("🧪" if cur_meta.get("experimental") else "🏀"))
+        )
         print(f"🎯 当前育成流派：{icon} {cur_meta['label']} ({cur_key})")
         print("   可选流派：")
         for key, lbl in all_options:
             meta = get_strategy_meta(key)
             mark = "👉" if key == cur_key else "  "
             print(f"   {mark} {meta['short_label']:<6} ({key:<16}) — {lbl}")
-        print("💡 用法: hud flow 扭蛋 | hud flow 训练 | hud flow custom:<文件名> | hud flow next")
+        print("💡 用法: hud flow 自适应 | hud flow 扭蛋 | hud flow 训练 | hud flow custom:<文件名> | hud flow next")
         return 0
 
     tok0 = args[0].lower()
@@ -1949,13 +2029,16 @@ def apply_hud_strategy_cli_action(raw_args: Optional[list[str]] = None) -> int:
         next_key = resolve_strategy_name(args[0])
         if not next_key:
             print(f"❌ 无法识别的育成流派: {args[0]}")
-            print("   可用流派: 训练(training_flow) / 商店(store_flow) / 扭蛋(gacha_flow) / 小游戏(minigame_flow) / custom:<自定义策略名>")
+            print("   可用流派: 自适应(auto) / 训练(training_flow) / 商店(store_flow) / 扭蛋(gacha_flow) / 小游戏(minigame_flow) / custom:<自定义策略名>")
             return 1
 
     cfg["strategy_name"] = next_key
     save_hud_config(cfg)
     meta = get_strategy_meta(next_key)
-    icon = "🧩" if meta.get("is_custom") else ("🧪" if meta.get("experimental") else "🏀")
+    icon = (
+        "🤖" if meta.get("is_auto")
+        else ("🧩" if meta.get("is_custom") else ("🧪" if meta.get("experimental") else "🏀"))
+    )
     print(f"{icon} 育成流派已切为【{meta['label']}】({next_key})（后台 HUD 与作战室自动热生效，无需重启）。")
     if meta.get("experimental"):
         print("⚠️ 提示：该流派当前为实验性策略，如实机中发现估值或提示异常，欢迎记录回合与日志反馈一起打磨！")
@@ -2880,9 +2963,11 @@ BLIZZARD_LAMP_3STAR_GIFTS: dict[str, dict[int, dict]] = {
     },
 }
 
-# 雪原商店 102 种 31xxx 道具目录（31000～31130 与老剧本 92 种严格 1:1 双射 + 31200/31202/31204/31206/31208/31212/31222/31223/31224/31226；12/24～12/27 实机日志与截图双交叉全量验真）
+# 雪原商店 102 种 31xxx 道具目录（31000～31130 与老剧本 92 种严格 1:1 双射 + 31200/31202/31204/31206/31208/31212/31222/31223/31224/31226；12/24～12/29 实机日志与截图双交叉全量验真）
 # 重要：每项必须保留 orig_price（岚山吟子补货判定严格看 orig_price > 0，绝不看折后价！）
-# 三系 PPA 精确公式：floor(base * (1 + ppa / 100)) -> >=1200 再 //2
+# 雪原商店 PPA 精确公式（12/29 36/36 本地 + 11/11 线上零误差实锤）：
+#   raw = base + (base * store_ppa[bucket]) // 100 + (base * eff66_s2) // 100 -> >=1200 再 //2
+#   桶位按品质分流：2=蓝 / 3=紫(+) / 4=金(++) / 5=彩
 BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
     31000: {
         "name": "精力饮料",
@@ -2937,10 +3022,10 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "per_stat": 6,
         "gain": 36,
         "uses_store_ppa": True,
-        "ppa_bucket": 2,
+        "ppa_bucket": 3,
         "tier": "T1",
         "inferred_from_bijection": True,
-        "desc": "🍹全属性+6（六维共+36，110金，日志实见5次价格/库存吻合，对应1022双射，吃商店PPA[2]）",
+        "desc": "🍹全属性+6（六维共+36，110金，日志实见5次价格/库存吻合，对应1022双射，吃商店PPA[3]）",
     },
     31009: {
         "name": "全能饮料++",
@@ -2951,10 +3036,10 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "per_stat": 10,
         "gain": 60,
         "uses_store_ppa": True,
-        "ppa_bucket": 2,
+        "ppa_bucket": 4,
         "tier": "T1",
         "inferred_from_bijection": True,
-        "desc": "🍹全属性+10（六维共+60，150金，对应1023严格双射，吃商店PPA[2]）",
+        "desc": "🍹全属性+10（六维共+60，150金，对应1023严格双射，吃商店PPA[4]）",
     },
     31011: {
         "name": "专属饮料",
@@ -2979,10 +3064,10 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "per_stat": 20,
         "gain": 40,
         "uses_store_ppa": True,
-        "ppa_bucket": 2,
+        "ppa_bucket": 3,
         "tier": "T1",
         "verified_from_log": True,
-        "desc": "🍹两个推荐属性各+20（共+40，100金，31011同系升级款，吃商店PPA[2]）",
+        "desc": "🍹两个推荐属性各+20（共+40，100金，31011同系升级款，吃商店PPA[3]）",
     },
     31013: {
         "name": "专属饮料++",
@@ -2993,10 +3078,10 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "per_stat": 30,
         "gain": 60,
         "uses_store_ppa": True,
-        "ppa_bucket": 2,
+        "ppa_bucket": 4,
         "tier": "T1",
         "inferred_from_bijection": True,
-        "desc": "🍹两个推荐属性各+30（共+60，130金，对应1033严格双射，吃商店PPA[2]）",
+        "desc": "🍹两个推荐属性各+30（共+60，130金，对应1033严格双射，吃商店PPA[4]）",
     },
     31015: {
         "name": "偶然饮料",
@@ -3019,10 +3104,10 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "stat": 0,
         "gain": 20,
         "uses_store_ppa": True,
-        "ppa_bucket": 2,
+        "ppa_bucket": 3,
         "tier": "T2",
         "inferred_from_bijection": True,
-        "desc": "✨随机1属性+20（50金，对应31015升档，吃商店PPA[2]）",
+        "desc": "✨随机1属性+20（50金，对应31015升档，实机分桶日志锁定吃商店PPA[3]）",
     },
     31017: {
         "name": "偶然饮料++",
@@ -3032,30 +3117,30 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "stat": 0,
         "gain": 30,
         "uses_store_ppa": True,
-        "ppa_bucket": 2,
+        "ppa_bucket": 4,
         "tier": "T1",
         "verified_from_log": True,
-        "desc": "✨随机1属性+30（60金，吃商店PPA[2]；实测ppa=10%得运控+33/防守+16[折半]）",
+        "desc": "✨随机1属性+30（60金，吃商店PPA[4]；实测ppa=10%得运控+33/防守+16[折半]）",
     },
-    # 六维属性秘籍系列（实机截图 17-19/17-21 + 日志 7 项交叉锁定步长 4：+0=+20/60金, +1=+40/100金, +2=+60/130金，全吃商店PPA[2]）
+    # 六维属性秘籍系列（步长 4：+0 蓝=+20/60金 吃PPA[2], +1 紫=+40/100金 吃PPA[3], +2 金=+60/130金 吃PPA[4]）
     31019: {"name": "投射秘籍", "cat": "stat", "orig_price": 60, "mode": "single", "stat": 101, "gain": 20, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T2", "verified_from_log": True, "desc": "💪投射+20（60金，吃商店PPA[2]）"},
-    31020: {"name": "投射秘籍+", "cat": "stat", "orig_price": 100, "mode": "single", "stat": 101, "gain": 40, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T2", "verified_from_log": True, "desc": "💪投射+40（100金，R36实机截图确认吃商店PPA+15%泡泡+6）"},
-    31021: {"name": "投射秘籍++", "cat": "stat", "orig_price": 130, "mode": "single", "stat": 101, "gain": 60, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T2", "verified_from_log": True, "desc": "💪投射+60（130金，吃商店PPA[2]）"},
-    31023: {"name": "弹跳秘籍", "cat": "stat", "orig_price": 60, "mode": "single", "stat": 102, "gain": 20, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T1", "verified_from_log": True, "desc": "💪弹跳+20（60金，R36实机截图确认吃商店PPA+15%泡泡+3）"},
-    31024: {"name": "弹跳秘籍+", "cat": "stat", "orig_price": 100, "mode": "single", "stat": 102, "gain": 40, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T1", "verified_from_log": True, "desc": "💪弹跳+40（100金，R33实机截图确认吃商店PPA+15%泡泡+6）"},
-    31025: {"name": "弹跳秘籍++", "cat": "stat", "orig_price": 130, "mode": "single", "stat": 102, "gain": 60, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T1", "verified_from_log": True, "desc": "💪弹跳+60（130金，吃商店PPA[2]）"},
-    31027: {"name": "防守秘籍", "cat": "stat", "orig_price": 60, "mode": "single", "stat": 103, "gain": 20, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T1", "verified_from_log": True, "desc": "💪防守+20（60金，吃商店PPA[2]）"},
-    31028: {"name": "防守秘籍+", "cat": "stat", "orig_price": 100, "mode": "single", "stat": 103, "gain": 40, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T1", "verified_from_log": True, "desc": "💪防守+40（100金，吃商店PPA[2]）"},
-    31029: {"name": "防守秘籍++", "cat": "stat", "orig_price": 130, "mode": "single", "stat": 103, "gain": 60, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T1", "verified_from_log": True, "desc": "💪防守+60（130金，吃商店PPA[2]）"},
-    31031: {"name": "运控秘籍", "cat": "stat", "orig_price": 60, "mode": "single", "stat": 105, "gain": 20, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T2", "verified_from_log": True, "desc": "💪运控+20（60金，R33/R36实机截图确认吃商店PPA+15%泡泡+3）"},
-    31032: {"name": "运控秘籍+", "cat": "stat", "orig_price": 100, "mode": "single", "stat": 105, "gain": 40, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T2", "verified_from_log": True, "desc": "💪运控+40（100金，吃商店PPA[2]）"},
-    31033: {"name": "运控秘籍++", "cat": "stat", "orig_price": 130, "mode": "single", "stat": 105, "gain": 60, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T2", "verified_from_log": True, "desc": "💪运控+60（130金，R36实机截图确认吃商店PPA+15%泡泡+9）"},
-    31035: {"name": "体能秘籍", "cat": "stat", "orig_price": 60, "mode": "single", "stat": 104, "gain": 20, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T1", "verified_from_log": True, "desc": "💪体能+20（60金，R36实机截图确认吃商店PPA+15%泡泡+3）"},
-    31036: {"name": "体能秘籍+", "cat": "stat", "orig_price": 100, "mode": "single", "stat": 104, "gain": 40, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T1", "verified_from_log": True, "desc": "💪体能+40（100金，R33实机截图确认吃商店PPA+15%泡泡+6）"},
-    31037: {"name": "体能秘籍++", "cat": "stat", "orig_price": 130, "mode": "single", "stat": 104, "gain": 60, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T1", "verified_from_log": True, "desc": "💪体能+60（130金，吃商店PPA[2]）"},
-    31039: {"name": "意识秘籍", "cat": "stat", "orig_price": 60, "mode": "single", "stat": 106, "gain": 20, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T1", "verified_from_log": True, "desc": "💪意识+20（60金，吃商店PPA[2]）"},
-    31040: {"name": "意识秘籍+", "cat": "stat", "orig_price": 100, "mode": "single", "stat": 106, "gain": 40, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T1", "verified_from_log": True, "desc": "💪意识+40（100金，吃商店PPA[2]）"},
-    31041: {"name": "意识秘籍++", "cat": "stat", "orig_price": 130, "mode": "single", "stat": 106, "gain": 60, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T1", "verified_from_log": True, "desc": "💪意识+60（130金，吃商店PPA[2]）"},
+    31020: {"name": "投射秘籍+", "cat": "stat", "orig_price": 100, "mode": "single", "stat": 101, "gain": 40, "uses_store_ppa": True, "ppa_bucket": 3, "tier": "T2", "verified_from_log": True, "desc": "💪投射+40（100金，紫档吃商店PPA[3]）"},
+    31021: {"name": "投射秘籍++", "cat": "stat", "orig_price": 130, "mode": "single", "stat": 101, "gain": 60, "uses_store_ppa": True, "ppa_bucket": 4, "tier": "T2", "verified_from_log": True, "desc": "💪投射+60（130金，金档吃商店PPA[4]）"},
+    31023: {"name": "弹跳秘籍", "cat": "stat", "orig_price": 60, "mode": "single", "stat": 102, "gain": 20, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T1", "verified_from_log": True, "desc": "💪弹跳+20（60金，蓝档吃商店PPA[2]）"},
+    31024: {"name": "弹跳秘籍+", "cat": "stat", "orig_price": 100, "mode": "single", "stat": 102, "gain": 40, "uses_store_ppa": True, "ppa_bucket": 3, "tier": "T1", "verified_from_log": True, "desc": "💪弹跳+40（100金，紫档吃商店PPA[3]）"},
+    31025: {"name": "弹跳秘籍++", "cat": "stat", "orig_price": 130, "mode": "single", "stat": 102, "gain": 60, "uses_store_ppa": True, "ppa_bucket": 4, "tier": "T1", "verified_from_log": True, "desc": "💪弹跳+60（130金，金档吃商店PPA[4]）"},
+    31027: {"name": "防守秘籍", "cat": "stat", "orig_price": 60, "mode": "single", "stat": 103, "gain": 20, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T1", "verified_from_log": True, "desc": "💪防守+20（60金，蓝档吃商店PPA[2]）"},
+    31028: {"name": "防守秘籍+", "cat": "stat", "orig_price": 100, "mode": "single", "stat": 103, "gain": 40, "uses_store_ppa": True, "ppa_bucket": 3, "tier": "T1", "verified_from_log": True, "desc": "💪防守+40（100金，紫档吃商店PPA[3]）"},
+    31029: {"name": "防守秘籍++", "cat": "stat", "orig_price": 130, "mode": "single", "stat": 103, "gain": 60, "uses_store_ppa": True, "ppa_bucket": 4, "tier": "T1", "verified_from_log": True, "desc": "💪防守+60（130金，金档吃商店PPA[4]）"},
+    31031: {"name": "运控秘籍", "cat": "stat", "orig_price": 60, "mode": "single", "stat": 105, "gain": 20, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T2", "verified_from_log": True, "desc": "💪运控+20（60金，蓝档吃商店PPA[2]）"},
+    31032: {"name": "运控秘籍+", "cat": "stat", "orig_price": 100, "mode": "single", "stat": 105, "gain": 40, "uses_store_ppa": True, "ppa_bucket": 3, "tier": "T2", "verified_from_log": True, "desc": "💪运控+40（100金，紫档吃商店PPA[3]）"},
+    31033: {"name": "运控秘籍++", "cat": "stat", "orig_price": 130, "mode": "single", "stat": 105, "gain": 60, "uses_store_ppa": True, "ppa_bucket": 4, "tier": "T2", "verified_from_log": True, "desc": "💪运控+60（130金，金档吃商店PPA[4]）"},
+    31035: {"name": "体能秘籍", "cat": "stat", "orig_price": 60, "mode": "single", "stat": 104, "gain": 20, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T1", "verified_from_log": True, "desc": "💪体能+20（60金，蓝档吃商店PPA[2]）"},
+    31036: {"name": "体能秘籍+", "cat": "stat", "orig_price": 100, "mode": "single", "stat": 104, "gain": 40, "uses_store_ppa": True, "ppa_bucket": 3, "tier": "T1", "verified_from_log": True, "desc": "💪体能+40（100金，紫档吃商店PPA[3]）"},
+    31037: {"name": "体能秘籍++", "cat": "stat", "orig_price": 130, "mode": "single", "stat": 104, "gain": 60, "uses_store_ppa": True, "ppa_bucket": 4, "tier": "T1", "verified_from_log": True, "desc": "💪体能+60（130金，金档吃商店PPA[4]）"},
+    31039: {"name": "意识秘籍", "cat": "stat", "orig_price": 60, "mode": "single", "stat": 106, "gain": 20, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T1", "verified_from_log": True, "desc": "💪意识+20（60金，蓝档吃商店PPA[2]）"},
+    31040: {"name": "意识秘籍+", "cat": "stat", "orig_price": 100, "mode": "single", "stat": 106, "gain": 40, "uses_store_ppa": True, "ppa_bucket": 3, "tier": "T1", "verified_from_log": True, "desc": "💪意识+40（100金，紫档吃商店PPA[3]）"},
+    31041: {"name": "意识秘籍++", "cat": "stat", "orig_price": 130, "mode": "single", "stat": 106, "gain": 60, "uses_store_ppa": True, "ppa_bucket": 4, "tier": "T1", "verified_from_log": True, "desc": "💪意识+60（130金，金档实机分桶日志锁定吃商店PPA[4]）"},
     31043: {
         "name": "器材手册+",
         "cat": "bond",
@@ -3160,10 +3245,10 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "ps": 100,
         "stat_delta": 20,
         "uses_store_ppa": True,
-        "ppa_bucket": 3,
+        "ppa_bucket": 4,
         "tier": "T1",
         "inferred_from_bijection": True,
-        "desc": "⚡精力+100+随机属性+20（130金，日志实见2次价格/库存吻合，对应1142双射，属性吃商店PPA[3]）",
+        "desc": "⚡精力+100+随机属性+20（130金，日志实见2次价格/库存吻合，对应1142双射，金档属性吃商店PPA[4]）",
     },
     31056: {
         "name": "老板的赠礼(50金)",
@@ -3352,10 +3437,10 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "stat": 0,
         "gain": 40,
         "uses_store_ppa": True,
-        "ppa_bucket": 2,
+        "ppa_bucket": 3,
         "tier": "T1",
         "verified_from_log": True,
-        "desc": "🍹随机1个推荐属性+40（100金，R33实机冻结格名称实锤+岚山实测吃PPA[2]）",
+        "desc": "🍹随机1个推荐属性+40（100金，紫档吃商店PPA[3]）",
     },
     31078: {
         "name": "特调专属饮料++",
@@ -3365,10 +3450,10 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "stat": 0,
         "gain": 60,
         "uses_store_ppa": True,
-        "ppa_bucket": 2,
+        "ppa_bucket": 4,
         "tier": "T1",
         "verified_from_log": True,
-        "desc": "🍹随机1个推荐属性+60（130金，31077同系金档，吃商店PPA[2]）",
+        "desc": "🍹随机1个推荐属性+60（130金，31077同系金档，吃商店PPA[4]）",
     },
     31080: {
         "name": "投射教科书",
@@ -3418,12 +3503,12 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "per_stat": 15,
         "gain": 30,
         "uses_store_ppa": True,
-        "ppa_bucket": 2,
+        "ppa_bucket": 3,
         "tier": "T1",
         "verified_from_log": True,
         "observed_stats": (102, 104),
         "observed_note": "ch6 岚山吟子(推荐弹跳/防守)连购2次均加102弹跳+104体能(ppa={2:10,3:10})：第1次raw各16(102+16/104跨1200+10)、第2次raw各22(102+22/104+11)，呈现随机区间或浮动特征，conservatively按per_stat=15记基数待复核",
-        "desc": "🍹双维药（100金，实测2/2次加102弹跳+104体能，基础值呈15～20浮动，吃商店PPA）",
+        "desc": "🍹双维药（100金，实测2/2次加102弹跳+104体能，基础值呈15～20浮动，紫档吃商店PPA[3]）",
     },
     31085: {
         "name": "双维特调饮++",
@@ -3434,11 +3519,11 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "per_stat": 25,
         "gain": 50,
         "uses_store_ppa": True,
-        "ppa_bucket": 2,
+        "ppa_bucket": 4,
         "tier": "T1",
         "inferred_from_bijection": True,
         "inferred_range": True,
-        "desc": "🍹双维药++（130金，日志实见1次，对应13033双射保守按双各+25待截图复核，吃商店PPA[2]）",
+        "desc": "🍹双维药++（130金，日志实见1次，对应13033双射保守按双各+25待截图复核，金档吃商店PPA[4]）",
     },
     31087: {
         "name": "弹跳教科书",
@@ -3601,25 +3686,25 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "inferred_from_bijection": True,
         "desc": "🧧5天内全队友训练表情+5%加成（100金，日志实见2次价格/库存吻合，对应21010严格双射）",
     },
-    # 奇妙六维秘籍系列（对应 22010..22062，步长 4：+0 蓝45金保守期望15、+1 紫60金实机截图实锤随机20～30期望25、+2 金70金保守期望30，全吃商店PPA[2]）
+    # 奇妙六维秘籍系列（对应 22010..22062，步长 4：+0 蓝45金 PPA[2]、+1 紫60金 PPA[3]、+2 金70金 PPA[4]）
     31108: {"name": "奇妙投射秘籍", "cat": "stat", "orig_price": 45, "mode": "single", "stat": 101, "gain": 15, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T2", "inferred_from_bijection": True, "inferred_range": True, "desc": "🎲随机投射（45金，保守期望+15待蓝档截图定精确区间，吃商店PPA[2]）"},
-    31109: {"name": "奇妙投射秘籍+", "cat": "stat", "orig_price": 60, "mode": "single", "stat": 101, "gain": 25, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T2", "inferred_from_bijection": True, "desc": "🎲随机投射+20～30（期望+25，60金，31125/31129同系紫档，吃商店PPA[2]）"},
-    31110: {"name": "奇妙投射秘籍++", "cat": "stat", "orig_price": 70, "mode": "single", "stat": 101, "gain": 30, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T2", "inferred_from_bijection": True, "inferred_range": True, "desc": "🎲随机投射（70金，保守期望+30待金档截图定精确区间，吃商店PPA[2]）"},
+    31109: {"name": "奇妙投射秘籍+", "cat": "stat", "orig_price": 60, "mode": "single", "stat": 101, "gain": 25, "uses_store_ppa": True, "ppa_bucket": 3, "tier": "T2", "inferred_from_bijection": True, "desc": "🎲随机投射+20～30（期望+25，60金，紫档吃商店PPA[3]）"},
+    31110: {"name": "奇妙投射秘籍++", "cat": "stat", "orig_price": 70, "mode": "single", "stat": 101, "gain": 30, "uses_store_ppa": True, "ppa_bucket": 4, "tier": "T2", "inferred_from_bijection": True, "inferred_range": True, "desc": "🎲随机投射（70金，保守期望+30待金档截图定精确区间，金档吃商店PPA[4]）"},
     31112: {"name": "奇妙弹跳秘籍", "cat": "stat", "orig_price": 45, "mode": "single", "stat": 102, "gain": 15, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T1", "inferred_from_bijection": True, "inferred_range": True, "desc": "🎲随机弹跳（45金，保守期望+15待蓝档截图定精确区间，吃商店PPA[2]）"},
-    31113: {"name": "奇妙弹跳秘籍+", "cat": "stat", "orig_price": 60, "mode": "single", "stat": 102, "gain": 25, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T1", "inferred_from_bijection": True, "desc": "🎲随机弹跳+20～30（期望+25，60金，31125/31129同系紫档，吃商店PPA[2]）"},
-    31114: {"name": "奇妙弹跳秘籍++", "cat": "stat", "orig_price": 70, "mode": "single", "stat": 102, "gain": 30, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T1", "inferred_from_bijection": True, "inferred_range": True, "desc": "🎲随机弹跳（70金，日志实见5次，保守期望+30待金档截图定精确区间，吃商店PPA[2]）"},
+    31113: {"name": "奇妙弹跳秘籍+", "cat": "stat", "orig_price": 60, "mode": "single", "stat": 102, "gain": 25, "uses_store_ppa": True, "ppa_bucket": 3, "tier": "T1", "inferred_from_bijection": True, "desc": "🎲随机弹跳+20～30（期望+25，60金，紫档吃商店PPA[3]）"},
+    31114: {"name": "奇妙弹跳秘籍++", "cat": "stat", "orig_price": 70, "mode": "single", "stat": 102, "gain": 30, "uses_store_ppa": True, "ppa_bucket": 4, "tier": "T1", "inferred_from_bijection": True, "inferred_range": True, "desc": "🎲随机弹跳（70金，日志实见5次，保守期望+30待金档截图定精确区间，金档吃商店PPA[4]）"},
     31116: {"name": "奇妙防守秘籍", "cat": "stat", "orig_price": 45, "mode": "single", "stat": 103, "gain": 15, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T1", "inferred_from_bijection": True, "inferred_range": True, "desc": "🎲随机防守（45金，保守期望+15待蓝档截图定精确区间，吃商店PPA[2]）"},
-    31117: {"name": "奇妙防守秘籍+", "cat": "stat", "orig_price": 60, "mode": "single", "stat": 103, "gain": 25, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T1", "inferred_from_bijection": True, "desc": "🎲随机防守+20～30（期望+25，60金，31125/31129同系紫档，吃商店PPA[2]）"},
-    31118: {"name": "奇妙防守秘籍++", "cat": "stat", "orig_price": 70, "mode": "single", "stat": 103, "gain": 30, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T1", "inferred_from_bijection": True, "inferred_range": True, "desc": "🎲随机防守（70金，保守期望+30待金档截图定精确区间，吃商店PPA[2]）"},
+    31117: {"name": "奇妙防守秘籍+", "cat": "stat", "orig_price": 60, "mode": "single", "stat": 103, "gain": 25, "uses_store_ppa": True, "ppa_bucket": 3, "tier": "T1", "inferred_from_bijection": True, "desc": "🎲随机防守+20～30（期望+25，60金，紫档吃商店PPA[3]）"},
+    31118: {"name": "奇妙防守秘籍++", "cat": "stat", "orig_price": 70, "mode": "single", "stat": 103, "gain": 30, "uses_store_ppa": True, "ppa_bucket": 4, "tier": "T1", "inferred_from_bijection": True, "inferred_range": True, "desc": "🎲随机防守（70金，保守期望+30待金档截图定精确区间，金档吃商店PPA[4]）"},
     31120: {"name": "奇妙运控秘籍", "cat": "stat", "orig_price": 45, "mode": "single", "stat": 105, "gain": 15, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T2", "inferred_from_bijection": True, "inferred_range": True, "desc": "🎲随机运控（45金，保守期望+15待蓝档截图定精确区间，吃商店PPA[2]）"},
-    31121: {"name": "奇妙运控秘籍+", "cat": "stat", "orig_price": 60, "mode": "single", "stat": 105, "gain": 25, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T2", "inferred_from_bijection": True, "desc": "🎲随机运控+20～30（期望+25，60金，31125/31129同系紫档，吃商店PPA[2]）"},
-    31122: {"name": "奇妙运控秘籍++", "cat": "stat", "orig_price": 70, "mode": "single", "stat": 105, "gain": 30, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T2", "inferred_from_bijection": True, "inferred_range": True, "desc": "🎲随机运控（70金，保守期望+30待金档截图定精确区间，吃商店PPA[2]）"},
+    31121: {"name": "奇妙运控秘籍+", "cat": "stat", "orig_price": 60, "mode": "single", "stat": 105, "gain": 25, "uses_store_ppa": True, "ppa_bucket": 3, "tier": "T2", "inferred_from_bijection": True, "desc": "🎲随机运控+20～30（期望+25，60金，紫档吃商店PPA[3]）"},
+    31122: {"name": "奇妙运控秘籍++", "cat": "stat", "orig_price": 70, "mode": "single", "stat": 105, "gain": 30, "uses_store_ppa": True, "ppa_bucket": 4, "tier": "T2", "inferred_from_bijection": True, "inferred_range": True, "desc": "🎲随机运控（70金，保守期望+30待金档截图定精确区间，金档吃商店PPA[4]）"},
     31124: {"name": "奇妙体能秘籍", "cat": "stat", "orig_price": 45, "mode": "single", "stat": 104, "gain": 15, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T1", "inferred_from_bijection": True, "inferred_range": True, "desc": "🎲随机体能（45金，保守期望+15待蓝档截图定精确区间，吃商店PPA[2]）"},
-    31125: {"name": "奇妙体能秘籍+", "cat": "stat", "orig_price": 60, "mode": "single", "stat": 104, "gain": 25, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T1", "verified_from_log": True, "desc": "🎲随机体能+20～30（期望+25，60金，12/24 18:55实机截图实锤吃商店PPA[2]橙色泡泡）"},
-    31126: {"name": "奇妙体能秘籍++", "cat": "stat", "orig_price": 70, "mode": "single", "stat": 104, "gain": 30, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T1", "inferred_from_bijection": True, "inferred_range": True, "desc": "🎲随机体能（70金，保守期望+30待金档截图定精确区间，吃商店PPA[2]）"},
+    31125: {"name": "奇妙体能秘籍+", "cat": "stat", "orig_price": 60, "mode": "single", "stat": 104, "gain": 25, "uses_store_ppa": True, "ppa_bucket": 3, "tier": "T1", "verified_from_log": True, "desc": "🎲随机体能+20～30（期望+25，60金，紫档吃商店PPA[3]）"},
+    31126: {"name": "奇妙体能秘籍++", "cat": "stat", "orig_price": 70, "mode": "single", "stat": 104, "gain": 30, "uses_store_ppa": True, "ppa_bucket": 4, "tier": "T1", "inferred_from_bijection": True, "inferred_range": True, "desc": "🎲随机体能（70金，保守期望+30待金档截图定精确区间，金档吃商店PPA[4]）"},
     31128: {"name": "奇妙意识秘籍", "cat": "stat", "orig_price": 45, "mode": "single", "stat": 106, "gain": 15, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T1", "inferred_from_bijection": True, "inferred_range": True, "desc": "🎲随机意识（45金，保守期望+15待蓝档截图定精确区间，吃商店PPA[2]）"},
-    31129: {"name": "奇妙意识秘籍+", "cat": "stat", "orig_price": 60, "mode": "single", "stat": 106, "gain": 25, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T1", "verified_from_log": True, "desc": "🎲随机意识+20～30（期望+25，60金，12/24 18:55实机截图实锤吃商店PPA[2]橙色泡泡）"},
-    31130: {"name": "奇妙意识秘籍++", "cat": "stat", "orig_price": 70, "mode": "single", "stat": 106, "gain": 30, "uses_store_ppa": True, "ppa_bucket": 2, "tier": "T1", "inferred_from_bijection": True, "inferred_range": True, "desc": "🎲随机意识（70金，保守期望+30待金档截图定精确区间，吃商店PPA[2]）"},
+    31129: {"name": "奇妙意识秘籍+", "cat": "stat", "orig_price": 60, "mode": "single", "stat": 106, "gain": 25, "uses_store_ppa": True, "ppa_bucket": 3, "tier": "T1", "verified_from_log": True, "desc": "🎲随机意识+20～30（期望+25，60金，紫档吃商店PPA[3]）"},
+    31130: {"name": "奇妙意识秘籍++", "cat": "stat", "orig_price": 70, "mode": "single", "stat": 106, "gain": 30, "uses_store_ppa": True, "ppa_bucket": 4, "tier": "T1", "inferred_from_bijection": True, "inferred_range": True, "desc": "🎲随机意识（70金，保守期望+30待金档截图定精确区间，金档吃商店PPA[4]）"},
     31200: {
         "name": "牧场牛奶",
         "cat": "stamina",
@@ -3642,10 +3727,10 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "per_stat": 13,
         "gain": 78,
         "uses_store_ppa": True,
-        "ppa_bucket": 2,
+        "ppa_bucket": 4,
         "tier": "T1",
         "verified_from_log": True,
-        "desc": "🥪全属性+13（六维共+78，150金，实机截图确认吃商店PPA橙色泡泡+1）",
+        "desc": "🥪全属性+13（六维共+78，150金，金框吃商店PPA[4]）",
     },
     31204: {
         "name": "自选三明治",
@@ -3656,10 +3741,10 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "per_stat": 40,
         "gain": 80,
         "uses_store_ppa": True,
-        "ppa_bucket": 3,
+        "ppa_bucket": 4,
         "tier": "T0",
         "verified_from_log": True,
-        "desc": "🥪两个推荐属性各+40（共+80，130金，12/26 R36实机截图+日志实锤：sPPA[2]=60%/sPPA[3]=55%时卡面+40(+22)，确认吃商店PPA[3]）",
+        "desc": "🥪两个推荐属性各+40（共+80，130金，金框；12/29 sPPA={2:43,3:43,4:38,5:38} 实收27锁定吃商店PPA[4]）",
     },
     31206: {
         "name": "盲盒三明治",
@@ -3669,10 +3754,10 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "stat": 0,
         "gain": 40,
         "uses_store_ppa": True,
-        "ppa_bucket": 2,
+        "ppa_bucket": 4,
         "tier": "T0",
         "verified_from_log": True,
-        "desc": "🥪随机1属性+40（60金，12/25实机截图+日志零误差实锤：sPPA 30%橙色泡泡+12，叠物超所值+12%共×1.42过1200实收+28）",
+        "desc": "🥪随机1属性+40（60金，金框；12/26 sPPA={2:65,3:60,4:60} 实收34锁定吃商店PPA[4]）",
     },
     31208: {
         "name": "年货福袋",
@@ -3724,10 +3809,10 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "gain": 30,
         "is_free_gift": True,
         "uses_store_ppa": True,
-        "ppa_bucket": 2,
+        "ppa_bucket": 3,
         "tier": "T0",
         "verified_from_log": True,
-        "desc": "🎁买5后再买10件（累计15件）赠送0元随机1属性+30（原价0不触发补货，吃商店PPA[2]；12/25实机卡面截图实锤+30[+9]，叠物超所值+12%过1200实收+21，与伍樱白神+20%同为42//2=+21零误差）",
+        "desc": "🎁买5后再买10件（累计15件）赠送0元紫卡随机1属性+30（原价0不触发补货，吃商店PPA[3]；12/29 sPPA[3]=78%+eff66=12%过1200实收(30+23+3)//2=28零误差）",
     },
     31224: {
         "name": "神秘补给箱(随机+40)",
@@ -3738,10 +3823,10 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "gain": 40,
         "is_free_gift": True,
         "uses_store_ppa": True,
-        "ppa_bucket": 2,
+        "ppa_bucket": 4,
         "tier": "T0",
         "verified_from_log": True,
-        "desc": "🎁累计买满30件赠送0元随机1属性+40（原价0不触发补货，吃商店PPA与羽田升阶+40→+50；12/26双局实测：sPPA43%羽田升阶跨1200实收+57[50×1.43=71→44+13=57]、sPPA15%羽田升阶+降旗×1.5过1200实收+43[86//2=43]，均零误差）",
+        "desc": "🎁累计买满30件赠送0元金卡随机1属性+40（原价0不触发补货，吃商店PPA[4]与羽田升阶+40→+50）",
     },
     31226: {
         "name": "神秘补给箱(随机+40)",
@@ -3752,10 +3837,10 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "gain": 40,
         "is_free_gift": True,
         "uses_store_ppa": True,
-        "ppa_bucket": 3,
+        "ppa_bucket": 4,
         "tier": "T0",
         "verified_from_log": True,
-        "desc": "🎁累计买满60件赠送0元金卡随机1属性+40（原价0不触发补货，吃商店PPA[3]；12/26官方详情面板实拍随机+40[橙泡+19@48%]，R22叠物超所值+12%+降旗×1.5过1200实收+41[40×1.37×1.5=82.2→82//2=41]零误差）",
+        "desc": "🎁累计买满60件赠送0元金卡随机1属性+40（原价0不触发补货，吃商店PPA[4]）",
     },
 }
 
@@ -3804,6 +3889,8 @@ BLIZZARD_GASHAPON_ID_MAP: dict[int, int] = {
     30148: 10143,
     30149: 10144,
     30152: 10151,
+    # 雪原专属新扭蛋实锤 ID（2026-12-29 众包 4 设备 + 实机截图双重实锤：30307=紫「以寒淬骨」）
+    30307: 30307,
 }
 
 
@@ -3966,16 +4053,41 @@ def get_blizzard_target_threshold(chapter_cfg_id, target_round: int) -> dict:
     return {k: v for k, v in base.items() if k != "by_chapter"}
 
 
-def apply_blizzard_ppa(base_val: int, ppa_pct: int, cur_prop: int, prop_cap: Optional[int] = None) -> int:
+def calc_blizzard_store_boosted(
+    base_val: int,
+    ppa_pct: int,
+    eff66_pct: int = 0,
+    extra_pct: int = 0,
+) -> int:
     """
-    雪原三系 PPA 精确结算：
-    1. 先算 boosted = floor(base_val * (1 + ppa_pct / 100))（整数精确计算，规避浮点偏差）
-    2. 再按 1200 分段折半（<1200 全额，>=1200 部分 // 2）
-    3. 若提供 prop_cap 则做上限硬截断
+    雪原商店属性增益（未过 1200 折半前）的精确整数结算（2026-12-29 36/36 本地 + 11/11 线上零误差实锤）：
+    - `store_ppa[bucket]` 与商店通用效果 `eff66`（「物超所值！」）各自独立 `floor(base * pct / 100)` 后求和；
+    - 可选 `extra_pct`（如岚山补货加成）同样按整数项累加。
     """
     b = max(0, int(base_val or 0))
     p = max(0, int(ppa_pct or 0))
-    boosted = (b * (100 + p)) // 100
+    e66 = max(0, int(eff66_pct or 0))
+    ex = max(0, int(extra_pct or 0))
+    return b + (b * p) // 100 + (b * e66) // 100 + (b * ex) // 100
+
+
+def apply_blizzard_ppa(
+    base_val: int,
+    ppa_pct: int,
+    cur_prop: int,
+    prop_cap: Optional[int] = None,
+    *,
+    eff66_pct: int = 0,
+    extra_pct: int = 0,
+) -> int:
+    """
+    雪原三系 PPA 精确结算：
+    1. 先算 boosted = base + (base * ppa_pct) // 100 + (base * eff66_pct) // 100 + (base * extra_pct) // 100
+       （实机零误差证实 store_ppa 与 eff66 各自独立 floor 后再求和，//2 仍在求和之后）
+    2. 再按 1200 分段折半（<1200 全额，>=1200 部分 // 2）
+    3. 若提供 prop_cap 则做上限硬截断
+    """
+    boosted = calc_blizzard_store_boosted(base_val, ppa_pct, eff66_pct=eff66_pct, extra_pct=extra_pct)
     cur = int(cur_prop or 0)
     if cur >= 1200:
         net = boosted // 2

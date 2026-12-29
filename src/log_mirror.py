@@ -18,9 +18,15 @@ import time
 from collections import deque
 from typing import Optional
 
-from edu_log_parser import apply_facility_book_purchase, extract_complete_edu_model_token
+from edu_log_parser import (
+    RoleIdentityTracker,
+    apply_facility_book_purchase,
+    extract_complete_edu_model_token,
+    extract_role_identity_from_log_file,
+)
 from edu_state_machine import apply_load_story_event
 import live_coach as lc
+import profile_store
 
 # 库存变动脏标事件表：(日志关键字, 域 equip|note, 人类可读提示)
 INVENTORY_DIRTY_MARKERS: tuple[tuple[str, str, str], ...] = (
@@ -83,11 +89,20 @@ RAINBOW_AUTO_CAPTURE_VIEWS: frozenset[str] = frozenset({
 class LiveLogMirror:
     """加载最新游戏日志，快速回放到当前进度，随后支持增量 poll 与状态事件监听。"""
 
-    def __init__(self, log_dir: str, dir_scan_interval: float = 1.5):
+    def __init__(
+        self,
+        log_dir: str,
+        dir_scan_interval: float = 1.5,
+        *,
+        profile_base_dir: Optional[str] = None,
+    ):
         self.log_dir = log_dir
         self.log_path: Optional[str] = None
         self.fp = None
+        self._profile_base_dir: Optional[str] = profile_base_dir
+        self._role_tracker = RoleIdentityTracker()
         self.state = lc.make_initial_state()
+        self._refresh_active_profile_info()
         self._init_visual_mirror_state()
         self.cur_main_actor_id: Optional[int] = None
         self.has_edu_run: bool = False
@@ -237,10 +252,77 @@ class LiveLogMirror:
             return 0
         return 0
 
+    def _refresh_active_profile_info(self) -> dict:
+        try:
+            info = profile_store.get_active_profile_info(base_dir=self._profile_base_dir)
+            self.state["active_profile_info"] = dict(info)
+            return info
+        except Exception:
+            return {}
+
+    def _apply_role_identity_event(
+        self,
+        ev: Optional[dict[str, str]],
+        *,
+        record_events: bool,
+    ) -> Optional[dict]:
+        if not ev:
+            return None
+        rid = profile_store.normalize_role_id(ev.get("role_id"))
+        if not rid:
+            return None
+        rname = str(ev.get("role_name") or "").strip()
+        try:
+            res = profile_store.record_seen_profile(
+                rid,
+                rname,
+                source="log",
+                base_dir=self._profile_base_dir,
+            )
+            info = profile_store.get_active_profile_info(base_dir=self._profile_base_dir)
+        except Exception:
+            return None
+        self.state["active_profile_info"] = dict(info)
+        if not res.get("switched"):
+            return None
+        display_name = str(info.get("display_name") or res.get("role_name") or rname or rid).strip()
+        msg = f"已自动切换账号：{display_name}"
+        notice = {
+            "key": f"profile:{res.get('revision')}:{res.get('profile_id')}",
+            "kind": "notice",
+            "tag": "账号切换",
+            "hud_text": msg,
+            "text": msg,
+            "level": "info",
+            "profile_id": res.get("profile_id"),
+            "role_id": rid,
+            "display_name": display_name,
+            "revision": res.get("revision"),
+        }
+        self.state["profile_notice"] = dict(notice)
+        if not record_events:
+            return None
+        return {
+            "kind": "profile_switched",
+            "profile_id": res.get("profile_id"),
+            "role_id": rid,
+            "display_name": display_name,
+            "revision": res.get("revision"),
+            "profile_notice": dict(notice),
+        }
+
     def _reset_for_new_run(self, *, clear_main_actor: bool = False) -> None:
         """开新局 (education.cs_start_education) 时彻底清空上一局残留状态（器材映射/哨子事件标记/训次/商店等）。"""
         preserved_aid = None if clear_main_actor else self.cur_main_actor_id
+        prev_profile_info = None if clear_main_actor else self.state.get("active_profile_info")
+        prev_profile_notice = None if clear_main_actor else self.state.get("profile_notice")
         self.state = lc.make_initial_state()
+        if isinstance(prev_profile_info, dict):
+            self.state["active_profile_info"] = dict(prev_profile_info)
+        else:
+            self._refresh_active_profile_info()
+        if isinstance(prev_profile_notice, dict):
+            self.state["profile_notice"] = dict(prev_profile_notice)
         self.has_edu_run = False
         self.run_ended = False
         if clear_main_actor:
@@ -278,10 +360,21 @@ class LiveLogMirror:
             return True
         self.close()
         self.log_path = latest
+        self._role_tracker.reset()
         self._reset_for_new_run(clear_main_actor=True)
         self.recent_lines.clear()
         self.recent_events.clear()
         start_off = self._find_fast_replay_offset(latest)
+        if start_off > 0:
+            head_ident = extract_role_identity_from_log_file(latest, max_lines=12000)
+            head_rid = str(head_ident.get("role_id") or "").strip()
+            if head_rid:
+                head_rname = str(head_ident.get("role_name") or "").strip()
+                self._role_tracker.role_id = head_rid
+                if head_rname:
+                    self._role_tracker.role_name = head_rname
+                    self._role_tracker._verified_names[head_rid] = head_rname
+                self._apply_role_identity_event(head_ident, record_events=False)
         self.fp = open(latest, "rb")
         if start_off > 0:
             self.fp.seek(start_off)
@@ -296,7 +389,7 @@ class LiveLogMirror:
             if not raw_line.endswith(b"\n") and len(self._partial_line) + len(raw_line) < 65536:
                 self._partial_line += raw_line
                 break
-            if not self._edu_buf and not self._skill_buf[0]:
+            if not self._edu_buf and not self._skill_buf[0] and self._role_tracker._pending_kind is None:
                 if (
                     not raw_line
                     or (raw_line.startswith(skip_pfx_b) and b"_s_set_isOn" not in raw_line)
@@ -345,6 +438,11 @@ class LiveLogMirror:
 
     def _feed_line(self, line: str, record_events: bool = True) -> list[dict]:
         events: list[dict] = []
+        role_ev = self._role_tracker.feed_line(line)
+        if role_ev:
+            sw_ev = self._apply_role_identity_event(role_ev, record_events=record_events)
+            if sw_ev and record_events:
+                events.append(sw_ev)
         stripped = line.strip()
         if stripped and any(
             k in stripped

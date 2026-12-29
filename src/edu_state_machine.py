@@ -479,6 +479,15 @@ _CROWD_STORE_EFFECT_STATE_IDS: frozenset[int] = frozenset((299,))
 _CROWD_GASHA_DISCOUNT_STATE_IDS: frozenset[int] = frozenset((281, 282, 327, 332, 361, 377, 455))
 _CROWD_GASHA_EFFECT_STATE_IDS: frozenset[int] = frozenset((1003,))
 _CROWD_GIFT_BOX_ITEM_IDS: frozenset[int] = frozenset((31222, 31223, 31224, 31226))
+# 已实证的雪原常态系统/建筑联动/强化树/温度常驻状态（绝不包含限时增益如 9306700 或未验证态如 99007/9903411）
+_CROWD_KNOWN_BLIZZARD_SYSTEM_STATE_IDS: frozenset[int] = frozenset((
+    99011, 99012, 99013, 99014, 99015, 99016,  # 建筑 Lv.6 / Lv.9 自带跨建筑联动常驻态
+    99020, 99021, 99022,                        # 100 级强化树·建筑 Lv.6 额外联动常驻态
+    99033, 99034, 99036,                        # 建筑 Lv.6 伴生强化树常驻态（区别于 9903300 雪灯祭）
+    9903422,                                    # 温度 >= 0°C 暖和档常驻态
+    9306800, 9306802,                           # 开局 999 回合局内强化树常驻态
+    9307101, 9307102,                           # 3★ 薪火之灯球场 Lv.6/Lv.9 常驻态
+))
 _CROWD_KNOWN_ENTITY_CACHE: Optional[dict[str, frozenset[int]]] = None
 
 
@@ -493,6 +502,7 @@ def _crowd_get_known_entities() -> dict[str, frozenset[int]]:
         set(BLIZZARD_TEMP_STATE_IDS.keys())
         | {BLIZZARD_WITCH_BURST_STATE_ID, BLIZZARD_ONSEN_BUFF_STATE_ID}
         | set(_HIDDEN_EDU_STATE_IDS)
+        | set(_CROWD_KNOWN_BLIZZARD_SYSTEM_STATE_IDS)
     )
     known_equips: set[int] = {11004, 11005, 11010}
     try:
@@ -851,7 +861,12 @@ def _crowd_start_store_buy(state: dict, item_id: int, buy_num: int = 1) -> None:
             "props_before": props_before,
             "prop_max_before": {int(k): int(v) for k, v in (state.get("prop_max") or {}).items()},
             "ps_before": int(state.get("ps", 0) or 0),
-            "ps_cap_before": get_ps_max(state),
+            "ps_cap_before": (
+                int(state.get("ps_max", 130) or 130)
+                if state.get("_ps_max_confirmed", False)
+                else get_ps_max(state)
+            ),
+            "ps_max_confirmed_before": bool(state.get("_ps_max_confirmed", False)),
             "gold_before": int(state.get("gold", 0) or 0),
             "states_before": set(state.get("active_states") or ()),
             "store_ppa_before": dict(state.get("store_ppa") or {}),
@@ -922,7 +937,12 @@ def _crowd_finalize_store_buy(state: dict) -> None:
         props_after = {int(k): int(v) for k, v in (state.get("props") or {}).items()}
         prop_max_after = {int(k): int(v) for k, v in (state.get("prop_max") or {}).items()}
         ps_after = int(state.get("ps", 0) or 0)
-        ps_cap_after = get_ps_max(state)
+        ps_max_confirmed = bool(pend.get("ps_max_confirmed_before", False)) or bool(state.get("_ps_max_confirmed", False))
+        ps_cap_after = (
+            int(state.get("ps_max", 130) or 130)
+            if state.get("_ps_max_confirmed", False)
+            else get_ps_max(state)
+        )
         gold_after = int(state.get("gold", 0) or 0)
         gold_delta = gold_after - int(pend["gold_before"])
 
@@ -993,6 +1013,7 @@ def _crowd_finalize_store_buy(state: dict) -> None:
             "ps_after": ps_after,
             "ps_cap_before": int(pend["ps_cap_before"]),
             "ps_cap_after": ps_cap_after,
+            "ps_max_confirmed": ps_max_confirmed,
             "max_ps_delta": ps_cap_after - int(pend["ps_cap_before"]),
             "states_added": states_added,
             "store_ppa": pend["store_ppa_before"],
@@ -1083,7 +1104,12 @@ def _crowd_start_gasha_buy(state: dict, slot_idx: int) -> None:
             "props_before": props_before,
             "prop_max_before": {int(k): int(v) for k, v in (state.get("prop_max") or {}).items()},
             "ps_before": int(state.get("ps", 0) or 0),
-            "ps_cap_before": get_ps_max(state),
+            "ps_cap_before": (
+                int(state.get("ps_max", 130) or 130)
+                if state.get("_ps_max_confirmed", False)
+                else get_ps_max(state)
+            ),
+            "ps_max_confirmed_before": bool(state.get("_ps_max_confirmed", False)),
             "gold_before": int(state.get("gold", 0) or 0),
             "states_before": set(state.get("active_states") or ()),
             "gasha_ppa_before": dict(state.get("gasha_ppa") or {}),
@@ -1136,7 +1162,12 @@ def _crowd_finalize_gasha_buy(state: dict) -> None:
         props_after = {int(k): int(v) for k, v in (state.get("props") or {}).items()}
         prop_max_after = {int(k): int(v) for k, v in (state.get("prop_max") or {}).items()}
         ps_after = int(state.get("ps", 0) or 0)
-        ps_cap_after = get_ps_max(state)
+        ps_max_confirmed = bool(pend.get("ps_max_confirmed_before", False)) or bool(state.get("_ps_max_confirmed", False))
+        ps_cap_after = (
+            int(state.get("ps_max", 130) or 130)
+            if state.get("_ps_max_confirmed", False)
+            else get_ps_max(state)
+        )
         gold_after = int(state.get("gold", 0) or 0)
         gold_delta = gold_after - int(pend["gold_before"])
 
@@ -1187,6 +1218,7 @@ def _crowd_finalize_gasha_buy(state: dict) -> None:
             "ps_after": ps_after,
             "ps_cap_before": int(pend["ps_cap_before"]),
             "ps_cap_after": ps_cap_after,
+            "ps_max_confirmed": ps_max_confirmed,
             "states_added": states_added,
             "gasha_ppa": pend["gasha_ppa_before"],
             "eff66_s2": int(pend["eff66_s2_before"]),
@@ -1557,6 +1589,7 @@ def make_initial_state():
         "rank": 0,
         "ps": 130,
         "ps_max": 130,
+        "_ps_max_confirmed": False,
         "gold": 0,
         "round": 1,
         "exp_round": 1,
@@ -2538,6 +2571,7 @@ def update_state_from_token(state: dict, tok: str):
             pm_val = int(psmax_m.group(1))
             if 100 <= pm_val <= 300:
                 state["ps_max"] = pm_val
+                state["_ps_max_confirmed"] = True
 
     # 提取 1..49 真实日程回合 (experience_round) 与距下一场比赛剩余回合 (left_round)
     prev_exp_r_for_reset = int(state.get("exp_round", 0) or 0)
@@ -4411,7 +4445,9 @@ def update_ui_state_from_line(
             state["_crowd_pending_gasha_buy"] = None
             state["_crowd_chapter_confirmed"] = False
             state["_crowd_saw_top_chapter"] = False
+            state["_ps_max_confirmed"] = False
             if "education.cs_start_education" in line:
+                state["ps_max"] = 130
                 state["_crowd_seen_unknown_entities"] = set()
                 state["_crowd_last_store_shelf_sig"] = None
                 state["_crowd_seen_props"] = False

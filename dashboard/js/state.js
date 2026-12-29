@@ -103,6 +103,8 @@ export const state = {
   autoSyncBadgeUntil: 0,
   lastFocusPollAt: 0,
   cloudSync: null,
+  profiles: [],
+  activeProfile: null,
   equipPicker: {
     open: false,
     attr: "全部",

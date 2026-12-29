@@ -39,10 +39,13 @@ if _SRC_DIR not in sys.path:
 
 from platform_compat import BASE_DIR, resolve_game_dirs
 try:
+    from edu_log_parser import extract_role_identity_from_log_file
     import game_constants
+    import profile_store
     import storage_io
 except ImportError:  # pragma: no cover
-    from src import game_constants, storage_io
+    from src.edu_log_parser import extract_role_identity_from_log_file
+    from src import game_constants, profile_store, storage_io
 
 try:
     from local_ocr import nickname_fingerprint_distance as _nick_fp_distance
@@ -60,6 +63,32 @@ SKILL_CATALOG_FILE = os.path.join(BASE_DIR, "data", "skill_catalog.json")
 NOTE_POOL_CACHE_FILE = os.path.join(BASE_DIR, "data", "note_pool.json")
 NOTE_VISUAL_CACHE_FILE = os.path.join(BASE_DIR, "data", "note_visual_cache.json")
 NOTE_OVERRIDES_FILE = os.path.join(BASE_DIR, "config", "note_overrides.json")
+_DEFAULT_BASE_DIR = BASE_DIR
+_DEFAULT_NOTE_POOL_CACHE_FILE = NOTE_POOL_CACHE_FILE
+_DEFAULT_NOTE_OVERRIDES_FILE = NOTE_OVERRIDES_FILE
+
+
+def _get_note_pool_file(*, ensure_parent: bool = False) -> str:
+    if NOTE_POOL_CACHE_FILE != _DEFAULT_NOTE_POOL_CACHE_FILE:
+        return NOTE_POOL_CACHE_FILE
+    bdir = BASE_DIR if BASE_DIR != _DEFAULT_BASE_DIR else None
+    return profile_store.get_note_pool_path(base_dir=bdir, ensure_parent=ensure_parent)
+
+
+def get_note_overrides_file(*, ensure_parent: bool = False) -> str:
+    """返回当前激活账号的笔记覆写配置路径。"""
+    if NOTE_OVERRIDES_FILE != _DEFAULT_NOTE_OVERRIDES_FILE:
+        return NOTE_OVERRIDES_FILE
+    bdir = BASE_DIR if BASE_DIR != _DEFAULT_BASE_DIR else None
+    return profile_store.get_note_overrides_path(base_dir=bdir, ensure_parent=ensure_parent)
+
+
+_get_note_overrides_file = get_note_overrides_file
+
+
+def invalidate_profile_caches(_old_id: str = "", _new_id: str = "") -> None:
+    """切号时供上层统一调用的缓存失效钩子（笔记池本身按磁盘直读，无跨账号内存快照）。"""
+    return None
 GEMINI_API_BIN = os.path.expanduser("~/.local/bin/gemini-api")
 
 _SKILL_CAT_CACHE: tuple[float, dict[int, dict], dict[str, dict]] = (-1.0, {}, {})
@@ -266,11 +295,12 @@ def _load_note_overrides_raw() -> dict:
         "manual_borrow_overrides": {},
         "archived_snapshots": {},
     }
-    if not NOTE_OVERRIDES_FILE or not os.path.isfile(NOTE_OVERRIDES_FILE):
+    overrides_file = _get_note_overrides_file()
+    if not overrides_file or not os.path.isfile(overrides_file):
         return base
     try:
-        with storage_io.path_lock(NOTE_OVERRIDES_FILE):
-            with open(NOTE_OVERRIDES_FILE, "r", encoding="utf-8") as f:
+        with storage_io.path_lock(overrides_file):
+            with open(overrides_file, "r", encoding="utf-8") as f:
                 raw = json.load(f)
         if isinstance(raw, dict):
             base["archived_own_note_ids"] = [
@@ -296,10 +326,11 @@ def _load_note_overrides_raw() -> dict:
 def _remove_manual_borrow_overrides(note_ids: Iterable[str], *, now_ts: Optional[float] = None) -> list[str]:
     """当完整视觉核销证实历史手动借用条已不在列表中时，从 config/note_overrides.json 清理并写入删除墓碑。"""
     targets = {str(x).strip() for x in (note_ids or ()) if str(x).strip()}
-    if not targets or not NOTE_OVERRIDES_FILE:
+    overrides_file = _get_note_overrides_file()
+    if not targets or not overrides_file:
         return []
-    with storage_io.path_lock(NOTE_OVERRIDES_FILE):
-        if not os.path.isfile(NOTE_OVERRIDES_FILE):
+    with storage_io.path_lock(overrides_file):
+        if not os.path.isfile(overrides_file):
             return []
         raw_ov = _load_note_overrides_raw()
         mbo = raw_ov.get("manual_borrow_overrides")
@@ -322,7 +353,7 @@ def _remove_manual_borrow_overrides(note_ids: Iterable[str], *, now_ts: Optional
                 removed_keys.append(str(k).strip())
         if removed_keys:
             try:
-                _atomic_write_json(NOTE_OVERRIDES_FILE, raw_ov)
+                _atomic_write_json(overrides_file, raw_ov)
             except Exception:
                 pass
         return removed_keys
@@ -447,11 +478,13 @@ def archive_note(note_id: str, bucket: str = "auto") -> dict:
     if not nid:
         return {"ok": False, "error": "缺少 note_id"}
 
-    with _CACHE_LOCK, storage_io.multi_path_lock([NOTE_POOL_CACHE_FILE, NOTE_OVERRIDES_FILE]):
+    pool_file = _get_note_pool_file(ensure_parent=True)
+    overrides_file = _get_note_overrides_file(ensure_parent=True)
+    with _CACHE_LOCK, storage_io.multi_path_lock([pool_file, overrides_file]):
         pool: dict = {}
-        if os.path.exists(NOTE_POOL_CACHE_FILE):
+        if os.path.exists(pool_file):
             try:
-                with open(NOTE_POOL_CACHE_FILE, "r", encoding="utf-8") as f:
+                with open(pool_file, "r", encoding="utf-8") as f:
                     loaded = json.load(f)
                 if isinstance(loaded, dict):
                     pool = loaded
@@ -492,8 +525,8 @@ def archive_note(note_id: str, bucket: str = "auto") -> dict:
             if len(snaps) > 60:
                 for old_k in list(snaps.keys())[:-60]:
                     snaps.pop(old_k, None)
-        if NOTE_OVERRIDES_FILE:
-            _atomic_write_json(NOTE_OVERRIDES_FILE, raw_ov)
+        if overrides_file:
+            _atomic_write_json(overrides_file, raw_ov)
 
         if pool:
             arch_list = sorted(set(str(x) for x in (pool.get("archived_ids") or [])) | {nid})
@@ -501,7 +534,7 @@ def archive_note(note_id: str, bucket: str = "auto") -> dict:
             pool["borrowed_notes"] = bor_notes
             pool["archived_ids"] = arch_list
             try:
-                _atomic_write_json(NOTE_POOL_CACHE_FILE, pool)
+                _atomic_write_json(pool_file, pool)
             except Exception:
                 pass
 
@@ -529,7 +562,9 @@ def unarchive_note(
         return {"ok": False, "error": "缺少 note_id"}
 
     restored_from_snapshot = False
-    with _CACHE_LOCK, storage_io.multi_path_lock([NOTE_POOL_CACHE_FILE, NOTE_OVERRIDES_FILE]):
+    pool_file = _get_note_pool_file(ensure_parent=True)
+    overrides_file = _get_note_overrides_file(ensure_parent=True)
+    with _CACHE_LOCK, storage_io.multi_path_lock([pool_file, overrides_file]):
         raw_ov = _load_note_overrides_raw()
         changed = False
         now_ts = round(time.time(), 3)
@@ -547,12 +582,12 @@ def unarchive_note(
         snap_entry = snaps.pop(nid, None) if isinstance(snaps, dict) else None
         if snap_entry is not None:
             changed = True
-        if changed and NOTE_OVERRIDES_FILE:
-            _atomic_write_json(NOTE_OVERRIDES_FILE, raw_ov)
+        if changed and overrides_file:
+            _atomic_write_json(overrides_file, raw_ov)
 
-        if os.path.exists(NOTE_POOL_CACHE_FILE):
+        if os.path.exists(pool_file):
             try:
-                with open(NOTE_POOL_CACHE_FILE, "r", encoding="utf-8") as f:
+                with open(pool_file, "r", encoding="utf-8") as f:
                     pool = json.load(f)
                 if isinstance(pool, dict):
                     if isinstance(pool.get("archived_ids"), list):
@@ -563,7 +598,7 @@ def unarchive_note(
                         if isinstance(target_dict, dict):
                             target_dict[nid] = dict(snap_entry["note"])
                             restored_from_snapshot = True
-                    _atomic_write_json(NOTE_POOL_CACHE_FILE, pool)
+                    _atomic_write_json(pool_file, pool)
             except Exception:
                 pass
 
@@ -1733,7 +1768,9 @@ def sync_note_and_actor_pool(
     - min_kept_rank: 自动回收设置保留的最低品阶（默认 5 阶金）
     按日志 (mtime, size) 增量缓存，避免重复全盘读取历史大日志，并与 data/note_pool.json 原子持久化。
     """
-    with _CACHE_LOCK, storage_io.multi_path_lock([NOTE_POOL_CACHE_FILE, NOTE_OVERRIDES_FILE, NOTE_VISUAL_CACHE_FILE]):
+    pool_file = _get_note_pool_file(ensure_parent=True)
+    overrides_file = _get_note_overrides_file()
+    with _CACHE_LOCK, storage_io.multi_path_lock([pool_file, overrides_file, NOTE_VISUAL_CACHE_FILE]):
         active_docs_dir, active_log_dir = _resolve_active_game_dirs(docs_dir=docs_dir, log_dir=log_dir)
         has_valid_docs = bool(active_docs_dir and os.path.isdir(active_docs_dir))
         has_valid_logs = bool(active_log_dir and os.path.isdir(active_log_dir))
@@ -1748,11 +1785,11 @@ def sync_note_and_actor_pool(
             "dirty_events": [],
             "last_authoritative_sweep_mtime": 0.0,
         }
-        has_existing_cache = os.path.exists(NOTE_POOL_CACHE_FILE)
+        has_existing_cache = os.path.exists(pool_file)
         prev_serialized: Optional[str] = None
         if has_existing_cache:
             try:
-                with open(NOTE_POOL_CACHE_FILE, "r", encoding="utf-8") as f:
+                with open(pool_file, "r", encoding="utf-8") as f:
                     loaded = json.load(f)
                 if isinstance(loaded, dict):
                     cached = loaded
@@ -1766,6 +1803,16 @@ def sync_note_and_actor_pool(
         override_archived, manual_borrows = _load_note_overrides()
         archived_ids = set(str(x) for x in cached.get("archived_ids", [])) | override_archived
         scanned_logs = {} if force_rescan else dict(cached.get("scanned_logs") or {})
+        role_skipped_logs: dict[str, dict] = (
+            {}
+            if force_rescan
+            else (
+                dict(cached.get("role_skipped_logs") or {})
+                if isinstance(cached.get("role_skipped_logs"), dict)
+                else {}
+            )
+        )
+        had_role_skipped_key = "role_skipped_logs" in cached
         legacy_601_checked_logs: dict[str, dict] = (
             {}
             if force_rescan
@@ -1884,9 +1931,23 @@ def sync_note_and_actor_pool(
             return False
 
         # 1. 扫描 Documents/ob_*/ 下的 new_initactor.json 与 edu_recycle_note_quality_pref.json
+        bdir_override = BASE_DIR if BASE_DIR != _DEFAULT_BASE_DIR else None
+        active_role_id = profile_store.get_active_role_id(base_dir=bdir_override)
+        is_primary_active = profile_store.is_primary_profile(base_dir=bdir_override)
+        filter_logs_by_role = bool(
+            active_role_id
+            and (
+                len(profile_store.list_profiles(base_dir=bdir_override)) > 1
+                or bool(profile_store.get_primary_role_id(base_dir=bdir_override))
+            )
+        )
         if has_valid_docs:
             for ob_dir in sorted(glob.glob(os.path.join(active_docs_dir, "ob_*"))):
                 if not os.path.isdir(ob_dir):
+                    continue
+                ob_name = os.path.basename(ob_dir)
+                ob_eid = ob_name[3:].strip() if ob_name.startswith("ob_") else ""
+                if active_role_id and ob_eid and ob_eid != active_role_id:
                     continue
                 init_file = os.path.join(ob_dir, "new_initactor.json")
                 if os.path.exists(init_file):
@@ -2099,6 +2160,16 @@ def sync_note_and_actor_pool(
                 prev_sig = None if force_rescan else scanned_logs.get(log_name)
                 if prev_sig == log_sig:
                     continue
+                skipped_sig = {**log_sig, "role": active_role_id} if filter_logs_by_role else None
+                if filter_logs_by_role:
+                    if not force_rescan and role_skipped_logs.get(log_name) == skipped_sig:
+                        continue
+                    log_ident = extract_role_identity_from_log_file(lp, max_lines=6000)
+                    log_rid = str(log_ident.get("role_id") or "").strip()
+                    if (log_rid and log_rid != active_role_id) or (not log_rid and not is_primary_active):
+                        role_skipped_logs[log_name] = skipped_sig
+                        continue
+                    role_skipped_logs.pop(log_name, None)
                 prev_size = int(prev_sig.get("size") or 0) if (not force_rescan and isinstance(prev_sig, dict)) else 0
                 # 单次打开逐行流式过滤：活跃大日志小幅追加且无笔记变动时在同句柄快检跳过，空日常日志不占 max_new_logs 配额
                 try:
@@ -2369,6 +2440,16 @@ def sync_note_and_actor_pool(
                         continue
                     if not force_rescan and legacy_601_checked_logs.get(bf_log_name) == bf_sig:
                         continue
+                    bf_skipped_sig = {**bf_sig, "role": active_role_id} if filter_logs_by_role else None
+                    if filter_logs_by_role:
+                        if not force_rescan and role_skipped_logs.get(bf_log_name) == bf_skipped_sig:
+                            continue
+                        bf_ident = extract_role_identity_from_log_file(lp, max_lines=6000)
+                        bf_rid = str(bf_ident.get("role_id") or "").strip()
+                        if (bf_rid and bf_rid != active_role_id) or (not bf_rid and not is_primary_active):
+                            role_skipped_logs[bf_log_name] = bf_skipped_sig
+                            continue
+                        role_skipped_logs.pop(bf_log_name, None)
                     try:
                         _, t_bf, _ = _stream_extract_note_sync_text(lp, skill_group_only=True)
                     except Exception:
@@ -2438,6 +2519,8 @@ def sync_note_and_actor_pool(
         }
         if legacy_601_checked_logs or had_legacy_checked_key:
             result["legacy_601_checked_logs"] = legacy_601_checked_logs
+        if role_skipped_logs or had_role_skipped_key:
+            result["role_skipped_logs"] = role_skipped_logs
         result["freshness"] = compute_note_freshness(result)
         should_write = bool(force_rescan or not has_existing_cache or prev_serialized is None)
         if not should_write:
@@ -2447,7 +2530,7 @@ def sync_note_and_actor_pool(
                 should_write = True
         if should_write:
             try:
-                _atomic_write_json(NOTE_POOL_CACHE_FILE, result)
+                _atomic_write_json(pool_file, result)
             except Exception:
                 pass
         return result
@@ -3063,7 +3146,7 @@ def get_note_pool_bucket_summary(pool: dict) -> dict:
 
 def load_note_pool(pool_file: Optional[str] = None) -> dict:
     """读取本地 note_pool.json（不存在时返回默认骨架），自动附带最新三态新鲜度。"""
-    target = pool_file or NOTE_POOL_CACHE_FILE
+    target = pool_file or _get_note_pool_file()
     pool = {
         "owned_actors": [],
         "own_notes": {},
@@ -3136,7 +3219,8 @@ def merge_visual_note_scan(
        - ③ `friend` / `guild` 双桶独立核销：仅维护/移除对应来源，核销 `friend` 绝不误伤 `guild`，反之亦然；
        - ④ 当日已借灰卡宽限锁：灰卡计入在库并清零未见天数；同好友换卡立即更新；缺失好友连续 2 个不同日期完整核销未见才软归档。
     """
-    target_file = pool_file or NOTE_POOL_CACHE_FILE
+    target_file = pool_file or _get_note_pool_file(ensure_parent=True)
+    overrides_file = _get_note_overrides_file()
     bucket_norm = str(bucket or "own").strip().lower()
     if bucket_norm not in ("own", "friend", "guild"):
         return {"ok": False, "error": f"unsupported_bucket:{bucket_norm}"}
@@ -3146,7 +3230,7 @@ def merge_visual_note_scan(
     now_tag = time.strftime("visual_%m_%d_%H_%M")
     exempt_set = {int(x) for x in (exempt_actor_ids or ()) if int(x) > 0}
 
-    with _CACHE_LOCK, storage_io.multi_path_lock([target_file, NOTE_OVERRIDES_FILE]):
+    with _CACHE_LOCK, storage_io.multi_path_lock([target_file, overrides_file]):
         chars_map = chars if chars is not None else load_static_db()[0]
         override_archived, _ = _load_note_overrides()
 
@@ -3715,7 +3799,7 @@ def upsert_visual_own_notes(
     4. 红线 4（诚实处理脏标）：仅当 `mark_settlement_clean=True`（完赛结算分解无遮挡稳态抓帧完毕）时更新
        `settlement_auto_captured_mtime`，避免完赛分解无故翻黄，而笔记页消耗旧卡的脏标绝不清除。
     """
-    target_file = pool_file or NOTE_POOL_CACHE_FILE
+    target_file = pool_file or _get_note_pool_file(ensure_parent=True)
     min_rk = max(1, int(only_rank_min or 7))
 
     def _passes_rank_guard(card: object) -> bool:
@@ -3839,7 +3923,7 @@ def clear_visual_notes(
     - note_id 非空：精准删除单条 v_* 视觉笔记；
     - bucket in ("own", "friend", "guild", "borrow", "all")：按桶清理视觉笔记并同步清理旧版 note_visual_cache.json。
     """
-    target_file = pool_file or NOTE_POOL_CACHE_FILE
+    target_file = pool_file or _get_note_pool_file()
     vcache_file = visual_cache_file if visual_cache_file is not None else NOTE_VISUAL_CACHE_FILE
     bucket_norm = str(bucket or "all").strip().lower()
     if bucket_norm not in ("all", "own", "friend", "guild", "borrow"):

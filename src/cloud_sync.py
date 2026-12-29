@@ -47,6 +47,10 @@ try:
     import storage_io  # noqa: E402
 except ImportError:  # pragma: no cover
     from src import storage_io  # noqa: E402
+try:
+    import profile_store  # noqa: E402
+except ImportError:  # pragma: no cover
+    from src import profile_store  # noqa: E402
 
 # =====================================================================
 # 常量与异常定义（暴露路径常量便于热更保护与公开导出脱敏集成）
@@ -2172,7 +2176,11 @@ def merge_sync_bundle(local_bundle: Optional[dict], remote_bundle: Optional[dict
         r_ts,
     )
 
-    return {
+    local_bound_rid = profile_store.normalize_role_id(lb.get("bound_role_id"))
+    remote_bound_rid = profile_store.normalize_role_id(rb.get("bound_role_id"))
+    merged_bound_rid = local_bound_rid or remote_bound_rid
+
+    out = {
         "schema_version": SYNC_BUNDLE_SCHEMA_VERSION,
         "updated_at": merged_ts,
         "note_pool": merged_notes,
@@ -2181,6 +2189,119 @@ def merge_sync_bundle(local_bundle: Optional[dict], remote_bundle: Optional[dict
         "equip_overrides": merged_equip_ov,
         "preferences": merged_prefs,
     }
+    if merged_bound_rid:
+        out["bound_role_id"] = merged_bound_rid
+    return out
+
+
+# =====================================================================
+# 多账号防串号护栏（副账号物理隔离 + 主账号 bound_role_id 绑定校验）
+# =====================================================================
+
+def _build_profile_block_result(
+    *,
+    error_code: str,
+    message: str,
+    extra: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    res: dict[str, Any] = {
+        "ok": False,
+        "blocked_by_profile": True,
+        "error_code": error_code,
+        "error_type": error_code,
+        "error": message,
+        "message": message,
+    }
+    if extra:
+        res.update(extra)
+    return res
+
+
+def get_profile_sync_guard(base_dir: Optional[str] = None) -> dict[str, Any]:
+    """
+    检查当前激活账号是否允许使用云漫游同步（供启动器/UI 与同步入口共用）。
+    副账号处于物理隔离模式，绝不向主账号云端槽位推送或拉取覆盖本地数据。
+    """
+    root = base_dir or BASE_DIR
+    info = profile_store.get_active_profile_info(base_dir=root)
+    is_primary = bool(info.get("is_primary", True))
+    profile_id = str(info.get("profile_id") or profile_store.DEFAULT_PROFILE_ID)
+    role_id = str(info.get("role_id") or "")
+    display_name = str(info.get("display_name") or profile_id)
+    primary_role_id = str(info.get("primary_role_id") or "")
+
+    if is_primary:
+        return {
+            "allowed": True,
+            "blocked_by_profile": False,
+            "error_code": "",
+            "error": "",
+            "message": "",
+            "profile_id": profile_id,
+            "role_id": role_id,
+            "display_name": display_name,
+            "is_primary": True,
+            "primary_role_id": primary_role_id,
+        }
+
+    label = (
+        display_name
+        if (role_id and role_id in display_name)
+        else (f"{display_name} ({role_id})" if role_id else display_name)
+    )
+    msg = (
+        f"当前处于副账号「{label}」隔离模式，已禁用云漫游以避免覆盖主账号云端数据；"
+        "请切回主账号后再使用云同步。"
+    )
+    return {
+        "allowed": False,
+        "blocked_by_profile": True,
+        "error_code": "secondary_profile_isolated",
+        "error": msg,
+        "message": msg,
+        "profile_id": profile_id,
+        "role_id": role_id,
+        "display_name": display_name,
+        "is_primary": False,
+        "primary_role_id": primary_role_id,
+    }
+
+
+def _check_remote_role_binding(
+    remote_bundle: Optional[dict],
+    *,
+    local_role_id: Optional[str] = None,
+    base_dir: Optional[str] = None,
+    allow_role_mismatch: bool = False,
+) -> Optional[dict[str, Any]]:
+    """
+    校验远端同步包 bound_role_id 与本机主账号 role_id 是否匹配。
+    任意一方为空时放行（兼容历史云包与尚未登录的单账号）；双方均非空且不一致时拦截。
+    """
+    if allow_role_mismatch or not isinstance(remote_bundle, dict):
+        return None
+    remote_rid = profile_store.normalize_role_id(remote_bundle.get("bound_role_id") or "")
+    if not remote_rid:
+        return None
+    if local_role_id is None:
+        local_rid = profile_store.get_primary_role_id(base_dir=base_dir or BASE_DIR)
+    else:
+        local_rid = profile_store.normalize_role_id(local_role_id)
+    if not local_rid or local_rid == remote_rid:
+        return None
+
+    msg = (
+        f"云端同步包绑定的角色 ID ({remote_rid}) 与本机主账号 ({local_rid}) 不一致，"
+        "已拦截同步以防止跨机串号覆盖；请确认当前登录账号、口令或 UID 是否正确。"
+    )
+    return _build_profile_block_result(
+        error_code="profile_role_mismatch",
+        message=msg,
+        extra={
+            "local_role_id": local_rid,
+            "remote_role_id": remote_rid,
+        },
+    )
 
 
 # =====================================================================
@@ -2196,12 +2317,15 @@ def _strip_local_only_pool_fields(pool: dict) -> dict:
 
 
 def collect_local_sync_bundle(base_dir: Optional[str] = None) -> dict:
-    """从本地 data/ 与 config/ 收集零隐私同步包（自动剥离本机路径、日志索引与凭据）。"""
+    """从本地主号 data/ 与 config/ 收集零隐私同步包（锁定主号槽位，自动剥离本机路径、日志索引与凭据）。"""
     root = base_dir or BASE_DIR
-    note_pool_path = os.path.join(root, "data", "note_pool.json")
-    equip_pool_path = os.path.join(root, "data", "equip_pool.json")
-    note_ov_path = os.path.join(root, "config", "note_overrides.json")
-    equip_ov_path = os.path.join(root, "config", "equip_overrides.json")
+    # 云漫游仅服务主号：显式锁定 DEFAULT_PROFILE_ID，杜绝并发切号 TOCTOU 读错副号文件
+    target_pid = profile_store.DEFAULT_PROFILE_ID
+    note_pool_path = profile_store.resolve_profile_path("note_pool.json", profile_id=target_pid, base_dir=root)
+    equip_pool_path = profile_store.resolve_profile_path("equip_pool.json", profile_id=target_pid, base_dir=root)
+    note_ov_path = profile_store.resolve_profile_path("note_overrides.json", profile_id=target_pid, base_dir=root)
+    equip_ov_path = profile_store.resolve_profile_path("equip_overrides.json", profile_id=target_pid, base_dir=root)
+    # config/hud_config.json 属于共享全局配置，永不按账号隔离
     hud_cfg_path = os.path.join(root, "config", "hud_config.json")
 
     with storage_io.multi_path_lock([note_pool_path, equip_pool_path, note_ov_path, equip_ov_path, hud_cfg_path]):
@@ -2238,24 +2362,62 @@ def collect_local_sync_bundle(base_dir: Optional[str] = None) -> dict:
         "equip_overrides": equip_ov_raw,
         "preferences": extract_safe_preferences(prefs_input),
     }
+    primary_rid = profile_store.get_primary_role_id(base_dir=root)
+    if primary_rid:
+        raw_bundle["bound_role_id"] = primary_rid
     return raw_bundle
 
 
-def apply_sync_bundle_to_local(bundle: dict, base_dir: Optional[str] = None) -> dict:
+def apply_sync_bundle_to_local(
+    bundle: dict,
+    base_dir: Optional[str] = None,
+    *,
+    allow_role_mismatch: bool = False,
+) -> dict:
     """
-    将合并后的同步包原子写回本地各数据池与覆写配置（写临时文件再 os.replace）。
+    将合并后的同步包原子写回本地主号各数据池与覆写配置（写临时文件再 os.replace）。
     保留本地专属字段（如 `scanned_logs`、`last_edu_supactor` 及非同步区的本地设置）。
+    写回前再次校验主号护栏与 `bound_role_id` 绑定，并锁定主号路径，防止 HTTP 飞行期间切号导致 TOCTOU 串写副号。
     """
     if not isinstance(bundle, dict):
         return {"ok": False, "written": []}
 
     root = base_dir or BASE_DIR
+    guard = get_profile_sync_guard(base_dir=root)
+    if not guard["allowed"]:
+        blocked = _build_profile_block_result(
+            error_code=guard["error_code"],
+            message=guard["message"],
+            extra={
+                "profile_id": guard["profile_id"],
+                "role_id": guard["role_id"],
+                "display_name": guard["display_name"],
+            },
+        )
+        blocked["written"] = []
+        return blocked
+
+    mismatch = _check_remote_role_binding(
+        bundle,
+        base_dir=root,
+        allow_role_mismatch=allow_role_mismatch,
+    )
+    if mismatch is not None:
+        mismatch["written"] = []
+        return mismatch
+
+    abs_root = os.path.abspath(root)
     written: list[str] = []
 
-    note_pool_path = os.path.join(root, "data", "note_pool.json")
-    equip_pool_path = os.path.join(root, "data", "equip_pool.json")
-    note_ov_path = os.path.join(root, "config", "note_overrides.json")
-    equip_ov_path = os.path.join(root, "config", "equip_overrides.json")
+    def _rel(target_path: str) -> str:
+        return os.path.relpath(os.path.abspath(target_path), abs_root).replace(os.sep, "/")
+
+    target_pid = profile_store.DEFAULT_PROFILE_ID
+    note_pool_path = profile_store.resolve_profile_path("note_pool.json", profile_id=target_pid, base_dir=root)
+    equip_pool_path = profile_store.resolve_profile_path("equip_pool.json", profile_id=target_pid, base_dir=root)
+    note_ov_path = profile_store.resolve_profile_path("note_overrides.json", profile_id=target_pid, base_dir=root)
+    equip_ov_path = profile_store.resolve_profile_path("equip_overrides.json", profile_id=target_pid, base_dir=root)
+    # config/hud_config.json 属于共享全局配置，永不按账号隔离
     hud_path = os.path.join(root, "config", "hud_config.json")
 
     lock_paths: list[str] = []
@@ -2271,7 +2433,7 @@ def apply_sync_bundle_to_local(bundle: dict, base_dir: Optional[str] = None) -> 
         lock_paths.append(hud_path)
 
     with _SYNC_IO_LOCK, storage_io.multi_path_lock(lock_paths):
-        # 1. data/note_pool.json
+        # 1. note_pool.json
         if isinstance(bundle.get("note_pool"), dict):
             existing_np = _read_json_dict(note_pool_path)
             new_np = copy.deepcopy(bundle["note_pool"])
@@ -2280,9 +2442,9 @@ def apply_sync_bundle_to_local(bundle: dict, base_dir: Optional[str] = None) -> 
             else:
                 new_np.setdefault("scanned_logs", {})
             _atomic_write_json(note_pool_path, new_np)
-            written.append("data/note_pool.json")
+            written.append(_rel(note_pool_path))
 
-        # 2. data/equip_pool.json
+        # 2. equip_pool.json
         if isinstance(bundle.get("equip_pool"), dict):
             existing_ep = _read_json_dict(equip_pool_path)
             new_ep = copy.deepcopy(bundle["equip_pool"])
@@ -2295,17 +2457,17 @@ def apply_sync_bundle_to_local(bundle: dict, base_dir: Optional[str] = None) -> 
             else:
                 new_ep.setdefault("last_edu_supactor", [])
             _atomic_write_json(equip_pool_path, new_ep)
-            written.append("data/equip_pool.json")
+            written.append(_rel(equip_pool_path))
 
-        # 3. config/note_overrides.json
+        # 3. note_overrides.json
         if isinstance(bundle.get("note_overrides"), dict):
             _atomic_write_json(note_ov_path, bundle["note_overrides"])
-            written.append("config/note_overrides.json")
+            written.append(_rel(note_ov_path))
 
-        # 4. config/equip_overrides.json
+        # 4. equip_overrides.json
         if isinstance(bundle.get("equip_overrides"), dict):
             _atomic_write_json(equip_ov_path, bundle["equip_overrides"])
-            written.append("config/equip_overrides.json")
+            written.append(_rel(equip_ov_path))
 
         # 5. config/hud_config.json（仅覆写白名单安全偏好，不破坏本机其他设置；遇损坏 JSON 不静默覆盖）
         if isinstance(bundle.get("preferences"), dict):
@@ -2513,6 +2675,8 @@ class CloudSyncClient:
         *,
         base_version: Optional[int] = None,
         pull_first: bool = True,
+        local_role_id: Optional[str] = None,
+        allow_role_mismatch: bool = False,
     ) -> dict:
         """
         完整双向同步：
@@ -2524,6 +2688,11 @@ class CloudSyncClient:
         merged = merge_sync_bundle(local_bundle, None)
         cur_version = max(0, int(base_version or 0))
         pulled_remote = False
+        effective_local_rid = (
+            profile_store.normalize_role_id((local_bundle or {}).get("bound_role_id"))
+            if local_role_id is None
+            else profile_store.normalize_role_id(local_role_id)
+        )
 
         if pull_first or base_version is None:
             pull_res = self.pull_remote()
@@ -2537,6 +2706,14 @@ class CloudSyncClient:
                     "merged_bundle": merged,
                 }
             if pull_res.get("exists") and isinstance(pull_res.get("bundle"), dict):
+                mismatch = _check_remote_role_binding(
+                    pull_res["bundle"],
+                    local_role_id=effective_local_rid,
+                    allow_role_mismatch=allow_role_mismatch,
+                )
+                if mismatch is not None:
+                    mismatch["version"] = int(pull_res.get("version") or cur_version)
+                    return mismatch
                 merged = merge_sync_bundle(merged, pull_res["bundle"])
                 pulled_remote = True
             cur_version = int(pull_res.get("version") or 0)
@@ -2596,6 +2773,15 @@ class CloudSyncClient:
                         "merged_bundle": merged,
                         "conflicts_resolved": conflicts_resolved,
                     }
+                mismatch = _check_remote_role_binding(
+                    remote_bundle,
+                    local_role_id=effective_local_rid,
+                    allow_role_mismatch=allow_role_mismatch,
+                )
+                if mismatch is not None:
+                    mismatch["version"] = remote_ver
+                    mismatch["conflicts_resolved"] = conflicts_resolved
+                    return mismatch
                 merged = merge_sync_bundle(merged, remote_bundle)
                 pulled_remote = True
 
@@ -2697,12 +2883,25 @@ def sync_now(
     timeout_sec: float = 12.0,
     iterations: int = PBKDF2_ITERATIONS,
     persist_config: bool = True,
+    allow_role_mismatch: bool = False,
 ) -> dict:
     """
     立即执行一次完整的零知识端到端双向同步：
     收集本地池与覆写 -> 拉取/合并/乐观锁推送（409 自动重试）-> 原子写回本地 -> 更新同步状态。
     """
     try:
+        guard = get_profile_sync_guard(base_dir=base_dir)
+        if not guard["allowed"]:
+            return _build_profile_block_result(
+                error_code=guard["error_code"],
+                message=guard["message"],
+                extra={
+                    "profile_id": guard["profile_id"],
+                    "role_id": guard["role_id"],
+                    "display_name": guard["display_name"],
+                },
+            )
+
         cfg, eff_uid, eff_pass, eff_endpoint = _resolve_runtime_sync_params(
             base_dir=base_dir,
             docs_dir=docs_dir,
@@ -2722,6 +2921,7 @@ def sync_now(
                 _update_config_after_sync(cfg, ok=False, uid=eff_uid, error=err, config_path=config_path, base_dir=base_dir)
             return {"ok": False, "error": err, "error_type": "missing_passphrase"}
 
+        local_rid = profile_store.get_primary_role_id(base_dir=base_dir or BASE_DIR)
         local_bundle = collect_local_sync_bundle(base_dir=base_dir)
         client = CloudSyncClient(
             endpoint=eff_endpoint,
@@ -2735,6 +2935,8 @@ def sync_now(
             local_bundle,
             base_version=int(cfg.get("last_sync_version") or 0),
             pull_first=pull_first,
+            local_role_id=local_rid,
+            allow_role_mismatch=allow_role_mismatch,
         )
         if not res.get("ok"):
             if persist_config:
@@ -2743,12 +2945,33 @@ def sync_now(
                     ok=False,
                     uid=eff_uid,
                     error=str(res.get("error") or "同步失败"),
+                    status_label=(str(res.get("error_code")) if res.get("blocked_by_profile") else None),
                     config_path=config_path,
                     base_dir=base_dir,
                 )
             return res
 
-        apply_res = apply_sync_bundle_to_local(res["merged_bundle"], base_dir=base_dir)
+        apply_res = apply_sync_bundle_to_local(
+            res["merged_bundle"],
+            base_dir=base_dir,
+            allow_role_mismatch=allow_role_mismatch,
+        )
+        if not apply_res.get("ok"):
+            if (
+                persist_config
+                and apply_res.get("blocked_by_profile")
+                and apply_res.get("error_code") != "secondary_profile_isolated"
+            ):
+                _update_config_after_sync(
+                    cfg,
+                    ok=False,
+                    uid=eff_uid,
+                    error=str(apply_res.get("error") or "同步被拦截"),
+                    status_label=str(apply_res.get("error_code") or "profile_role_mismatch"),
+                    config_path=config_path,
+                    base_dir=base_dir,
+                )
+            return apply_res
         if persist_config:
             _update_config_after_sync(
                 cfg,
@@ -2784,6 +3007,7 @@ def push_if_enabled(
     max_retries: int = 3,
     timeout_sec: float = 12.0,
     iterations: int = PBKDF2_ITERATIONS,
+    allow_role_mismatch: bool = False,
 ) -> dict:
     """
     若本机已开启云漫游且开启自动推送，则以本地记录版本号乐观推送（遇 409 自动拉取合并重试）；
@@ -2793,6 +3017,17 @@ def push_if_enabled(
         cfg = load_cloud_sync_config(config_path=config_path, base_dir=base_dir)
         if not cfg.get("enabled"):
             return {"ok": True, "skipped": True, "reason": "disabled"}
+        guard = get_profile_sync_guard(base_dir=base_dir)
+        if not guard["allowed"]:
+            return _build_profile_block_result(
+                error_code=guard["error_code"],
+                message=guard["message"],
+                extra={
+                    "profile_id": guard["profile_id"],
+                    "role_id": guard["role_id"],
+                    "display_name": guard["display_name"],
+                },
+            )
         if not cfg.get("auto_push_on_change", True):
             return {"ok": True, "skipped": True, "reason": "auto_push_disabled"}
         eff_pass = normalize_passphrase(passphrase if passphrase is not None else cfg.get("passphrase") or "")
@@ -2810,6 +3045,7 @@ def push_if_enabled(
             timeout_sec=timeout_sec,
             iterations=iterations,
             persist_config=True,
+            allow_role_mismatch=allow_role_mismatch,
         )
     except Exception as exc:
         return {"ok": False, "error": f"静默推送异常: {exc}", "error_type": "internal"}
@@ -2827,6 +3063,7 @@ def pull_and_merge_if_enabled(
     max_retries: int = 3,
     timeout_sec: float = 12.0,
     iterations: int = PBKDF2_ITERATIONS,
+    allow_role_mismatch: bool = False,
 ) -> dict:
     """
     若本机已开启云漫游，启动时 1 秒自动拉取云端密文、本地解密并按 CRDT 规则无冲突合入本地；
@@ -2843,6 +3080,17 @@ def pull_and_merge_if_enabled(
         )
         if not cfg.get("enabled"):
             return {"ok": True, "skipped": True, "reason": "disabled"}
+        guard = get_profile_sync_guard(base_dir=base_dir)
+        if not guard["allowed"]:
+            return _build_profile_block_result(
+                error_code=guard["error_code"],
+                message=guard["message"],
+                extra={
+                    "profile_id": guard["profile_id"],
+                    "role_id": guard["role_id"],
+                    "display_name": guard["display_name"],
+                },
+            )
         if not cfg.get("auto_sync_on_startup", True) and not push_back:
             return {"ok": True, "skipped": True, "reason": "auto_sync_disabled"}
         if not eff_pass:
@@ -2863,6 +3111,7 @@ def pull_and_merge_if_enabled(
                 timeout_sec=timeout_sec,
                 iterations=iterations,
                 persist_config=True,
+                allow_role_mismatch=allow_role_mismatch,
             )
 
         client = CloudSyncClient(
@@ -2904,9 +3153,33 @@ def pull_and_merge_if_enabled(
                 "account_uid_hint": mask_account_uid(eff_uid),
             }
 
+        mismatch = _check_remote_role_binding(
+            pull_res["bundle"],
+            base_dir=base_dir,
+            allow_role_mismatch=allow_role_mismatch,
+        )
+        if mismatch is not None:
+            _update_config_after_sync(
+                cfg,
+                ok=False,
+                uid=eff_uid,
+                error=mismatch["message"],
+                status_label=mismatch["error_code"],
+                config_path=config_path,
+                base_dir=base_dir,
+            )
+            mismatch["version"] = int(pull_res.get("version") or 0)
+            return mismatch
+
         local_bundle = collect_local_sync_bundle(base_dir=base_dir)
         merged = merge_sync_bundle(local_bundle, pull_res["bundle"])
-        apply_res = apply_sync_bundle_to_local(merged, base_dir=base_dir)
+        apply_res = apply_sync_bundle_to_local(
+            merged,
+            base_dir=base_dir,
+            allow_role_mismatch=allow_role_mismatch,
+        )
+        if not apply_res.get("ok"):
+            return apply_res
         _update_config_after_sync(
             cfg,
             ok=True,

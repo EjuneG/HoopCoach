@@ -1005,6 +1005,63 @@ class TestGachaChainOfflineReferenceImages(unittest.TestCase):
         self.assertEqual(r_aware_200["base_cfg_id"], 104)
         self.assertEqual((r_aware_200.get("visual_override") or {}).get("exact_base_gain"), 200)
 
+    def test_v11_recommended_two_stats_approx_split_and_polluted_title_guard(self) -> None:
+        import crowd_dict as cd
+        import edu_state_machine as esm
+
+        # 1) 经典双推（冰湖冬钓）保持精确 recommended_two_stats 且 conf >= 0.85
+        r_classic = gvp.match_gacha_card_from_text(
+            ["冰湖冬钓++", "两项推荐属性各+36", "100"],
+            tier_color="gold",
+        )
+        self.assertEqual(r_classic["base_cfg_id"], 1127)
+        self.assertEqual(r_classic["reason"], "recommended_two_stats")
+        self.assertGreaterEqual(r_classic["confidence"], cd.MIN_GASHA_OCR_CONFIDENCE)
+
+        # 2) 《极寒苦行》《极光献祭》落入 recommended_two_stats_approx（本地保留近似估值，但 conf=0.65 禁报 gold）
+        r_kuxing = gvp.match_gacha_card_from_text(
+            ["极寒苦行+", "两项推荐属性各+45，期间触发负面寒霜状态", "100"],
+            tier_color="gold",
+        )
+        self.assertTrue(r_kuxing["matched"])
+        self.assertEqual(r_kuxing["reason"], "recommended_two_stats_approx")
+        self.assertLess(r_kuxing["confidence"], cd.MIN_GASHA_OCR_CONFIDENCE)
+
+        # 2b) 标题漏读/未知但带代价关键词的双推卡同样落入 recommended_two_stats_approx（绝不以 gold 错映 1125）
+        r_sac = gvp.match_gacha_card_from_text(
+            ["寒霜献礼", "消耗40精力，两项推荐属性各+35", "80"],
+            tier_color="purple",
+        )
+        self.assertTrue(r_sac["matched"])
+        self.assertEqual(r_sac["reason"], "recommended_two_stats_approx")
+        self.assertLess(r_sac["confidence"], cd.MIN_GASHA_OCR_CONFIDENCE)
+
+        # 3) apply_visual_blizzard_unknown_gacha_to_state 对脏标题（# 30319）与近似模板均严拒写入 gasha_ocr
+        st = esm.make_initial_state()
+        st["chapter_cfg_id"] = 6
+        st["gashapon_list"] = [
+            {"idx": 1, "cfg_id": 30304, "price": 100, "mates": 1},
+            {"idx": 2, "cfg_id": 30319, "price": 80, "mates": 1},
+            {"idx": 3, "cfg_id": 30053, "price": 80, "mates": 1},
+        ]
+        resolved = {
+            1: {"base_cfg_id": 1127, "cfg_id": 1127, "upgrade_tier": 0, "title": "极寒苦行", "reason": "recommended_two_stats_approx", "confidence": 0.65, "tier_color": "gold"},
+            2: {"base_cfg_id": 95, "cfg_id": 95, "upgrade_tier": 0, "title": "# 30319", "reason": "minigame_boost_95_96", "confidence": 0.94, "tier_color": "purple"},
+            3: {"base_cfg_id": 95, "cfg_id": 95, "upgrade_tier": 1, "title": "小游戏强化", "reason": "minigame_boost_95_96", "confidence": 0.94, "tier_color": "purple"},
+        }
+        gvp.apply_visual_blizzard_unknown_gacha_to_state(st, resolved)
+        evs = [e for e in (st.get("_crowd_events") or []) if e.get("type") == "gasha_ocr"]
+        self.assertEqual(len(evs), 1)
+        self.assertEqual(evs[0]["cfg_id"], 30053)
+
+        # 4) 基础款「小游戏强化」正文含「小游戏额外获得20点体能」，不得被误判 upgrade_tier=1
+        r_mg95 = gvp.match_gacha_card_from_text(
+            ["小游戏强化", "本局所有小游戏额外获得20点体能。队友属性大幅提升", "80"],
+            tier_color="purple",
+        )
+        self.assertEqual(r_mg95["base_cfg_id"], 95)
+        self.assertEqual(r_mg95["upgrade_tier"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

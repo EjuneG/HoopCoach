@@ -28,6 +28,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
+import profile_store
 from local_ocr import LocalOcrEngine, get_default_ocr_engine
 from note_card_parser import (
     AVATAR_MATCH_MIN_GAP,
@@ -108,16 +109,79 @@ from note_card_parser import (
 )
 from note_scan_session import (
     BucketState,
-    NoteVisualScanSession,
+    NoteVisualScanSession as _BaseNoteVisualScanSession,
     RainbowNoteAutoCaptureController,
     card_session_key,
     clean_card_for_store,
     estimate_viewport_scroll_dy_ncc,
     extract_viewport_strip,
     format_rainbow_capture_toast,
-    scan_single_note_image_and_commit,
+    scan_single_note_image_and_commit as _base_scan_single_note_image_and_commit,
 )
 from screen_capture import capture_game_frame, normalize_game_frame
+
+_REPO_ROOT_DEFAULT_NOTE_POOL = os.path.normcase(
+    os.path.abspath(os.path.join(os.path.dirname(SCRIPT_DIR), "data", "note_pool.json"))
+)
+
+
+def _resolve_note_pool_path(pool_file: Optional[str] = None, *, ensure_parent: bool = False) -> str:
+    """动态解析笔记池路径：显式参数 > 单测 monkeypatch 常量 > profile_store 当前账号路径。"""
+    if pool_file:
+        return str(pool_file)
+    na_mod = sys.modules.get("note_advisor")
+    if na_mod is not None:
+        patched = getattr(na_mod, "NOTE_POOL_CACHE_FILE", None)
+        if patched and os.path.normcase(os.path.abspath(str(patched))) != _REPO_ROOT_DEFAULT_NOTE_POOL:
+            return str(patched)
+    return profile_store.get_note_pool_path(ensure_parent=ensure_parent)
+
+
+class NoteVisualScanSession(_BaseNoteVisualScanSession):
+    """薄门面包装：未显式传入 pool_file 时，提交瞬间按当前激活账号动态解析 note_pool.json。"""
+
+    def commit_to_pool(
+        self,
+        *,
+        pool_file: Optional[str] = None,
+        sweep_date: Optional[str] = None,
+        buckets=None,
+    ) -> dict:
+        eff_pool_file = _resolve_note_pool_path(pool_file, ensure_parent=True)
+        return super().commit_to_pool(
+            pool_file=eff_pool_file,
+            sweep_date=sweep_date,
+            buckets=buckets,
+        )
+
+
+def scan_single_note_image_and_commit(
+    img,
+    *,
+    view_type: str = "auto",
+    cur_main_actor_id: Optional[int] = None,
+    known_friends=None,
+    authoritative_sweep: Optional[bool] = None,
+    commit: bool = True,
+    pool_file: Optional[str] = None,
+    sweep_date: Optional[str] = None,
+    ocr_engine: Optional[LocalOcrEngine] = None,
+    avatar_matcher: Optional[CharacterAvatarMatcher] = None,
+) -> dict:
+    """单帧快捷识别与入库入口（动态按当前激活账号解析 note_pool.json）。"""
+    eff_pool_file = _resolve_note_pool_path(pool_file, ensure_parent=bool(commit)) if commit else pool_file
+    return _base_scan_single_note_image_and_commit(
+        img,
+        view_type=view_type,
+        cur_main_actor_id=cur_main_actor_id,
+        known_friends=known_friends,
+        authoritative_sweep=authoritative_sweep,
+        commit=commit,
+        pool_file=eff_pool_file,
+        sweep_date=sweep_date,
+        ocr_engine=ocr_engine,
+        avatar_matcher=avatar_matcher,
+    )
 
 # ── 向后兼容本地私有别名（零跨模块私有导入，供既有单测通过 note_visual_scanner._xxx 访问） ──
 _note_ui_scale = note_ui_scale
@@ -222,7 +286,8 @@ def run_live_note_scan_cli(
 
     known_friends: list[str] = []
     try:
-        pool = note_advisor.load_note_pool(pool_file)
+        eff_read_pool = _resolve_note_pool_path(pool_file, ensure_parent=False)
+        pool = note_advisor.load_note_pool(eff_read_pool)
         fset: set[str] = set()
         for nb in (pool.get("borrowed_notes") or {}).values():
             fr = str((nb or {}).get("friend") or "").strip()

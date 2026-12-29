@@ -257,6 +257,11 @@ class TestBootstrapRollbackAndGuards(unittest.TestCase):
             self.assertIn("__pycache__", ps)
             self.assertIn("config/cloud_sync.json", ps)
             self.assertIn("data/live_scan_hud_state.json", ps)
+            self.assertIn("data/profiles", ps)
+            self.assertTrue(updater.is_protected_relpath("data/profiles"))
+            self.assertTrue(updater.is_protected_relpath("data/profiles/20002/note_pool.json"))
+            self.assertTrue(bootstrap.is_protected_relpath("data/profiles"))
+            self.assertTrue(bootstrap.is_protected_relpath("data/profiles/20002/note_pool.json"))
             self.assertIn("-ErrorAction Stop", ps)
             self.assertIn("catch {", ps)
 

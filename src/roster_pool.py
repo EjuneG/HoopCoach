@@ -32,6 +32,7 @@ from typing import Any, Optional
 
 import battle_analyzer as ba
 import platform_compat as pc
+import profile_store
 import storage_io as sio
 
 SRC_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -42,6 +43,38 @@ ROSTER_POOL_PATH = os.path.join(DATA_DIR, "roster_pool.json")
 DETAILED_RUNS_PATH = os.path.join(DATA_DIR, "runs", "detailed_runs.json")
 CHAR_DB_PATH = os.path.join(DATA_DIR, "hoopgirls", "characters.json")
 SKILL_CATALOG_PATH = os.path.join(DATA_DIR, "skill_catalog.json")
+
+_DEFAULT_BASE_DIR = BASE_DIR
+_DEFAULT_DATA_DIR = DATA_DIR
+_DEFAULT_ROSTER_POOL_PATH = ROSTER_POOL_PATH
+_DEFAULT_DETAILED_RUNS_PATH = DETAILED_RUNS_PATH
+
+
+def _get_roster_pool_path(pool_path: Optional[str] = None, *, ensure_parent: bool = False) -> str:
+    if pool_path:
+        return pool_path
+    if ROSTER_POOL_PATH != _DEFAULT_ROSTER_POOL_PATH:
+        return ROSTER_POOL_PATH
+    if DATA_DIR != _DEFAULT_DATA_DIR:
+        return os.path.join(DATA_DIR, "roster_pool.json")
+    bdir = BASE_DIR if BASE_DIR != _DEFAULT_BASE_DIR else None
+    return profile_store.get_roster_pool_path(base_dir=bdir, ensure_parent=ensure_parent)
+
+
+def _get_detailed_runs_path(runs_path: Optional[str] = None) -> str:
+    if runs_path:
+        return runs_path
+    if DETAILED_RUNS_PATH != _DEFAULT_DETAILED_RUNS_PATH:
+        return DETAILED_RUNS_PATH
+    if DATA_DIR != _DEFAULT_DATA_DIR:
+        return os.path.join(DATA_DIR, "runs", "detailed_runs.json")
+    bdir = BASE_DIR if BASE_DIR != _DEFAULT_BASE_DIR else None
+    return os.path.join(profile_store.get_runs_dir(base_dir=bdir), "detailed_runs.json")
+
+
+def invalidate_profile_caches(_old_id: str = "", _new_id: str = "") -> None:
+    """切号时供上层统一调用的缓存失效钩子（球员池本身按磁盘直读，无跨账号内存快照）。"""
+    return None
 
 SCHEMA_VERSION = 1
 
@@ -567,7 +600,7 @@ def _normalize_config(raw_cfg: Any) -> dict[str, Any]:
 
 
 def load_roster_pool(pool_path: Optional[str] = None) -> dict[str, Any]:
-    path = pool_path or ROSTER_POOL_PATH
+    path = _get_roster_pool_path(pool_path)
     data, status = sio.read_json_safe(path, default=None, locked=True)
     if status != "ok" or not isinstance(data, dict):
         return make_empty_roster_pool()
@@ -588,7 +621,7 @@ def load_roster_pool(pool_path: Optional[str] = None) -> dict[str, Any]:
 
 
 def save_roster_pool(pool: dict[str, Any], pool_path: Optional[str] = None) -> dict[str, Any]:
-    path = pool_path or ROSTER_POOL_PATH
+    path = _get_roster_pool_path(pool_path, ensure_parent=True)
     out = make_empty_roster_pool()
     out.update(pool)
     out["schema_version"] = SCHEMA_VERSION
@@ -609,7 +642,7 @@ def save_roster_pool(pool: dict[str, Any], pool_path: Optional[str] = None) -> d
 
 
 def update_roster_config(patch: dict[str, Any], pool_path: Optional[str] = None) -> dict[str, Any]:
-    path = pool_path or ROSTER_POOL_PATH
+    path = _get_roster_pool_path(pool_path, ensure_parent=True)
     with sio.path_lock(path):
         pool = load_roster_pool(path)
         cfg = dict(pool.get("config") or DEFAULT_ROSTER_CONFIG)
@@ -630,7 +663,7 @@ def update_roster_config(patch: dict[str, Any], pool_path: Optional[str] = None)
 
 def mark_roster_dirty(reason: str, pool_path: Optional[str] = None) -> dict[str, Any]:
     """当日志检测到签约/托管产出、分解成笔记或编队变动时标记脏位。"""
-    path = pool_path or ROSTER_POOL_PATH
+    path = _get_roster_pool_path(pool_path, ensure_parent=True)
     reason_s = str(reason or "球员库发生变动").strip()
     with sio.path_lock(path):
         pool = load_roster_pool(path)
@@ -644,7 +677,7 @@ def mark_roster_dirty(reason: str, pool_path: Optional[str] = None) -> dict[str,
 
 
 def clear_roster_dirty(pool_path: Optional[str] = None) -> dict[str, Any]:
-    path = pool_path or ROSTER_POOL_PATH
+    path = _get_roster_pool_path(pool_path, ensure_parent=True)
     with sio.path_lock(path):
         pool = load_roster_pool(path)
         pool["dirty"] = False
@@ -693,8 +726,18 @@ def collect_replay_card_truth(
 
     skill_cat = load_skill_catalog_map()
     by_actor_score: dict[tuple[int, int], dict[str, dict[str, Any]]] = {}
+    bdir_override = BASE_DIR if BASE_DIR != _DEFAULT_BASE_DIR else None
+    active_role_id = profile_store.get_active_role_id(base_dir=bdir_override)
+    limit_replays = max(1, int(max_replays))
+    matched_replays = 0
 
-    for fp, my_eid in replays[: max(1, int(max_replays))]:
+    for fp, my_eid in replays:
+        clean_eid = str(my_eid or "").strip()
+        if active_role_id and clean_eid and clean_eid != active_role_id:
+            continue
+        if matched_replays >= limit_replays:
+            break
+        matched_replays += 1
         try:
             with open(fp, "r", encoding="utf-8") as f:
                 data = json.load(f)
@@ -770,7 +813,7 @@ def collect_manual_run_truth(
     读取 `data/runs/detailed_runs.json`，按 `(actor_id, final_rank)` 索引历史手操成卡的
     精确裸卡六维（`final_stats`）与 `run_id`。
     """
-    path = runs_path or DETAILED_RUNS_PATH
+    path = _get_detailed_runs_path(runs_path)
     data, status = sio.read_json_safe(path, default=None, locked=False)
     if status != "ok" or not isinstance(data, list):
         return {}
@@ -1115,7 +1158,7 @@ def merge_roster_sweep(
     - `authoritative_sweep=False`（单帧或中断局部扫描）：
       仅安全增量 upsert，绝不误删历史卡。
     """
-    path = pool_path or ROSTER_POOL_PATH
+    path = _get_roster_pool_path(pool_path, ensure_parent=True)
     eff_min_score = resolve_cutoff_min_score(cutoff_tier, min_score)
 
     with sio.path_lock(path):
@@ -1250,7 +1293,7 @@ def upsert_roster_detail(
     自动补全入库。不改变权威扫时间戳，不删除任何卡。
     若目标卡已存在且合并+回填后无实质字段增量，则跳过落盘并返回 `action="unchanged", changed=False`。
     """
-    path = pool_path or ROSTER_POOL_PATH
+    path = _get_roster_pool_path(pool_path, ensure_parent=True)
     inc = normalize_roster_card(detail_card)
     if inc["actor_id"] <= 0 or inc["score"] <= 0:
         return {"ok": False, "reason": "invalid_detail_card"}
@@ -1336,7 +1379,7 @@ def archive_roster_cards(
     将指定 `card_key`（支持单条字符串或列表）从 `active_roster` 移入 `archived_roster`。
     保留在归档列表中，支持随时经 `restore_roster_card` 一键撤销还原。
     """
-    path = pool_path or ROSTER_POOL_PATH
+    path = _get_roster_pool_path(pool_path, ensure_parent=True)
     if isinstance(card_keys, str):
         raw_keys = [card_keys]
     elif isinstance(card_keys, (list, tuple, set)):
@@ -1397,7 +1440,7 @@ def restore_roster_cards(
     pool_path: Optional[str] = None,
 ) -> dict[str, Any]:
     """将归档中的指定 `card_key`（支持单条字符串或列表）还原回 `active_roster`。"""
-    path = pool_path or ROSTER_POOL_PATH
+    path = _get_roster_pool_path(pool_path, ensure_parent=True)
     if isinstance(card_keys, str):
         raw_keys = [card_keys]
     elif isinstance(card_keys, (list, tuple, set)):
@@ -1473,7 +1516,7 @@ def run_layer2_backfill_on_pool(
     runs_path: Optional[str] = None,
 ) -> dict[str, Any]:
     """对现存 `data/roster_pool.json` 执行一次层 2 零 OCR 自动回填并保存。"""
-    path = pool_path or ROSTER_POOL_PATH
+    path = _get_roster_pool_path(pool_path, ensure_parent=True)
     with sio.path_lock(path):
         pool = load_roster_pool(path)
         active = list(pool.get("active_roster") or [])

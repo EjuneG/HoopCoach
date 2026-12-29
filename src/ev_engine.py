@@ -194,6 +194,8 @@ from ev.strategy import (
     get_lineup_ps_threshold,
     get_passive_sat_allowance,
     get_weekday_gold_reserve,
+    infer_lineup_archetype,
+    is_auto_strategy,
     resolve_turn_strategy,
 )
 from ev.facility import (

@@ -50,6 +50,7 @@ from coach_catalogs import (
     save_hud_config,
 )
 from edu_log_parser import (
+    RoleIdentityTracker,
     apply_facility_book_purchase,
     extract_complete_edu_model_token,
     parse_train_cmd_block,
@@ -93,6 +94,7 @@ from hud_badges import (
     build_badges_for_mode as shared_build_badges_for_mode,
     build_live_scan_badge_specs,
     build_predictive_state_token,
+    build_profile_switch_notice_payload,
     compute_badge_position,
     compute_game_content_box,
     extract_active_char_id,
@@ -109,6 +111,7 @@ from hud_badges import (
     truncate_badge_label,
 )
 from hud_controller_base import HUDControllerBase, HoldToDragController
+import profile_store
 from linux_focus_tracker import LinuxGameFocusTracker
 from note_advisor import (
     capture_game_screenshot,
@@ -135,6 +138,18 @@ from skill_advisor import (
 from win_floating_hud import WindowsFloatingHUD
 
 _RUN_SETTLED_CALLBACK = None
+
+
+def _resolve_active_note_pool_file(base_dir: Optional[str] = None) -> str:
+    """动态解析当前激活账号的 note_pool.json 路径（禁止在模块/启动期冻结路径）。"""
+    return profile_store.get_note_pool_path(base_dir=base_dir or BASE_DIR)
+
+
+def _get_active_profile_revision_safe(base_dir: Optional[str] = None) -> int:
+    try:
+        return int(profile_store.get_profile_revision(base_dir=base_dir or BASE_DIR))
+    except Exception:
+        return -1
 
 
 def register_run_settled_callback(callback) -> None:
@@ -4290,7 +4305,14 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
     last_bg_pool_sync_ts = time.monotonic()
     last_rendered_skill_sig = None
     skill_state_buf = [""]
-    note_pool_mtime = os.path.getmtime(os.path.join(BASE_DIR, "data", "note_pool.json")) if os.path.exists(os.path.join(BASE_DIR, "data", "note_pool.json")) else 0.0
+    note_pool_mtime = (
+        os.path.getmtime(_resolve_active_note_pool_file())
+        if os.path.exists(_resolve_active_note_pool_file())
+        else 0.0
+    )
+    active_profile_rev = _get_active_profile_revision_safe()
+    active_profile_id = profile_store.get_active_profile_id(base_dir=BASE_DIR)
+    role_tracker = RoleIdentityTracker()
 
     def _note_pool_brief_sig(pool_obj: Optional[dict]) -> tuple:
         if not isinstance(pool_obj, dict):
@@ -4316,7 +4338,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
             nonlocal bg_pool_sync_running
             try:
                 synced = sync_note_and_actor_pool(note_chars, note_entries_cat)
-                pool_f = os.path.join(BASE_DIR, "data", "note_pool.json")
+                pool_f = _resolve_active_note_pool_file()
                 new_mt = os.path.getmtime(pool_f) if os.path.exists(pool_f) else 0.0
                 changed = _note_pool_brief_sig(synced) != prev_sig
 
@@ -4635,7 +4657,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
             nonlocal auto_scan_running, note_pool, note_pool_mtime
             try:
                 note_pool = sync_note_and_actor_pool(note_chars, note_entries_cat)
-                pool_f = os.path.join(BASE_DIR, "data", "note_pool.json")
+                pool_f = _resolve_active_note_pool_file()
                 if os.path.exists(pool_f):
                     note_pool_mtime = os.path.getmtime(pool_f)
                 if req_cid and hud and compute_active_hud_view_mode(state) == "initactor" and state.get("pre_edu_char_id") == req_cid:
@@ -4908,6 +4930,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
         nonlocal cur_pre_edu_cid, note_pool, note_pool_mtime, last_rendered_skill_sig
         nonlocal hud_cfg, hud_cfg_mtime, last_train_cmds
         nonlocal last_cfg_check_ts, last_dir_scan_ts, last_dir_mtime, last_pool_check_ts
+        nonlocal active_profile_rev, active_profile_id, role_tracker
         if hud and getattr(hud, "_closing", False):
             http_scorer.close()
             return False
@@ -4944,8 +4967,52 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     else:
                         invalidate_http_scorer()
             now_mono = time.monotonic()
+            def _apply_profile_switch_reload(notice_payload: Optional[dict] = None) -> None:
+                nonlocal active_profile_rev, active_profile_id, note_pool, note_pool_mtime, cur_pre_edu_cid
+                cur_rev_p = _get_active_profile_revision_safe()
+                cur_pid_p = profile_store.get_active_profile_id(base_dir=BASE_DIR)
+                pid_changed = cur_pid_p != active_profile_id
+                if cur_rev_p == active_profile_rev and not pid_changed and notice_payload is None:
+                    return
+                active_profile_rev = cur_rev_p
+                active_profile_id = cur_pid_p
+                info_p = profile_store.get_active_profile_info(base_dir=BASE_DIR)
+                state["active_profile_info"] = dict(info_p)
+                if not pid_changed and notice_payload is None:
+                    # 仅 profiles.json 元数据更新（如完局 analyzer 首次绑定主号、刷新 last_seen_at 等），
+                    # 激活账号槽位未切换，严禁误弹“已自动切换账号”气泡或中断当前局评分器缓存。
+                    return
+                note_pool = {}
+                note_pool_mtime = 0.0
+                note_pool = sync_note_and_actor_pool(note_chars, note_entries_cat)
+                pf_now = _resolve_active_note_pool_file()
+                note_pool_mtime = os.path.getmtime(pf_now) if os.path.exists(pf_now) else 0.0
+                invalidate_http_scorer(new_run=True)
+                notice_eff = notice_payload
+                if notice_eff is None:
+                    notice_eff = build_profile_switch_notice_payload(info_p, revision=cur_rev_p)
+                if isinstance(notice_eff, dict):
+                    state["profile_notice"] = dict(notice_eff)
+                    print(f"\n👤 {notice_eff.get('hud_text') or notice_eff.get('text')}")
+                    if hud and hasattr(hud, "set_remote_update_banner"):
+                        hud.set_remote_update_banner(notice_eff)
+                if cur_pre_edu_cid and compute_active_hud_view_mode(state) == "initactor":
+                    adv_sw = recommend_notes_for_character(
+                        cur_pre_edu_cid,
+                        note_chars,
+                        note_rules,
+                        note_rel_scores,
+                        note_pool,
+                        plan_mode=hud_cfg.get("skill_mode", "score"),
+                    )
+                    if hud and adv_sw:
+                        hud.render_note_selection(adv_sw, "👤已切号", "")
+                elif hud and hasattr(hud, "refresh_scene_overlay"):
+                    hud.refresh_scene_overlay(state)
+
             if (now_mono - last_cfg_check_ts) >= 0.35:
                 last_cfg_check_ts = now_mono
+                _apply_profile_switch_reload()
                 cur_cfg_mtime = os.path.getmtime(get_effective_hud_config_file()) if os.path.exists(get_effective_hud_config_file()) else 0.0
                 if cur_cfg_mtime != hud_cfg_mtime:
                     hud_cfg_mtime = cur_cfg_mtime
@@ -4978,6 +5045,10 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     partial_line = b""
                     skill_state_buf[0] = ""
                     last_train_cmds = []
+                    if hasattr(role_tracker, "reset"):
+                        role_tracker.reset()
+                    else:
+                        role_tracker = RoleIdentityTracker()
                     invalidate_http_scorer(new_run=True)
 
             ui_mode_dirty = False
@@ -5076,6 +5147,28 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
 
             new_lines, partial_line = read_complete_log_lines(f, partial_line)
             for line in new_lines:
+                try:
+                    ev_role = role_tracker.feed_line(line)
+                    if ev_role:
+                        rid_role = profile_store.normalize_role_id(ev_role.get("role_id"))
+                        if rid_role:
+                            rname_role = str(ev_role.get("role_name") or "").strip()
+                            role_res = profile_store.record_seen_profile(
+                                rid_role,
+                                rname_role,
+                                source="log",
+                                base_dir=BASE_DIR,
+                            )
+                            info_role = profile_store.get_active_profile_info(base_dir=BASE_DIR)
+                            state["active_profile_info"] = dict(info_role)
+                            if isinstance(role_res, dict) and role_res.get("switched"):
+                                notice_role = build_profile_switch_notice_payload(
+                                    info_role,
+                                    revision=role_res.get("revision"),
+                                )
+                                _apply_profile_switch_reload(notice_role)
+                except Exception:
+                    pass
                 if "[EDU_MODEL] 更新育成数据" in line:
                     buf = line
                 elif buf:
@@ -5209,6 +5302,10 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     last_rendered_skill_sig = None
                     skill_state_buf[0] = ""
                     last_train_cmds = []
+                    if hasattr(role_tracker, "reset"):
+                        role_tracker.reset()
+                    else:
+                        role_tracker = RoleIdentityTracker()
                     invalidate_http_scorer(new_run=True)
                     prev_blz_learned = dict(state.get("blizzard_gasha_learned_map") or {})
                     prev_blz_diag = dict(state.get("_gasha_blizzard_learned_diag") or {})
@@ -5464,7 +5561,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                 if compute_active_hud_view_mode(state) != "initactor" or state.get("pre_edu_char_id") != cur_pre_edu_cid:
                     cur_pre_edu_cid = None
                 else:
-                    pool_f = os.path.join(BASE_DIR, "data", "note_pool.json")
+                    pool_f = _resolve_active_note_pool_file()
                     if os.path.exists(pool_f):
                         cur_mtime = os.path.getmtime(pool_f)
                         if cur_mtime > note_pool_mtime + 0.05:

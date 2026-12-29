@@ -272,7 +272,7 @@ class TestTriggerPolicyEvEngineAndBadges(unittest.TestCase):
         self.assertEqual(len(badges_v), 2)
         self.assertAlmostEqual(badges_v[0]["rx"], 0.500, places=3)
 
-        # B. 无屏/无 OCR 兜底：>=100200 新卡反序（1=属性，2=精力+10），<100200 老卡保序（1=精力+10，2=属性）
+        # B. 无屏/无 OCR 兜底：>100200 新卡反序（1=属性，2=精力+10），<=100200（含 #57 实机 100200 卫生评比红旗）保序（1=精力+10，2=属性）
         st["story_visual_ocr"] = None
         adv_new_fb = ev_engine.evaluate_story_event("100299", "未收录新球星卡", st, strategy, {})
         by_new = {o["b_idx"]: o for o in adv_new_fb["scored_options"]}
@@ -282,6 +282,19 @@ class TestTriggerPolicyEvEngineAndBadges(unittest.TestCase):
         adv_old_fb = ev_engine.evaluate_story_event("100199", "未收录老球星卡", st, strategy, {})
         by_old = {o["b_idx"]: o for o in adv_old_fb["scored_options"]}
         self.assertIn("精力+10", by_old["1"]["effects"])
+
+        adv_100200_fb = ev_engine.evaluate_story_event("100200", "卫生评比红旗", st, strategy, {})
+        by_200_fb = {o["b_idx"]: o for o in adv_100200_fb["scored_options"]}
+        self.assertIn("精力+10", by_200_fb["1"]["effects"])
+        self.assertNotIn("精力+10", by_200_fb["2"]["effects"])
+
+        import json as _json
+        with open(os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "event_choices.json"), encoding="utf-8") as f:
+            real_edb = _json.load(f)
+        adv_100200_db = ev_engine.evaluate_story_event("100200", "卫生评比红旗", st, strategy, real_edb)
+        by_200_db = {o["b_idx"]: o for o in adv_100200_db["scored_options"]}
+        self.assertIn("精力+10", by_200_db["1"]["effects"])
+        self.assertIn("弹跳上限+30", by_200_db["2"]["effects"])
 
         # C. 精力上限+10 估值支持
         st["cur_story"] = ("998877", "精力上限测试")

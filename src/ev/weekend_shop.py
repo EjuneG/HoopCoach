@@ -12,6 +12,7 @@ from coach_catalogs import (
     BLIZZARD_STORE_FREE_GIFT_THRESHOLD,
     STAT_NAMES,
     apply_blizzard_ppa,
+    calc_blizzard_store_boosted,
     get_char_rec_stats,
 )
 from edu_state_machine import infer_exp_round, is_blizzard_chapter
@@ -23,6 +24,7 @@ from .primitives import (
     classify_store_stat_tier,
     count_training_days_in_window,
     get_blizzard_store_eff_ppa,
+    get_blizzard_store_ppa_parts,
     get_crit_ready_equipment_count,
     get_remaining_trains,
     get_store_item_meta,
@@ -261,14 +263,23 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
             return {"ev": 0.0, "real_gain": 0.0, "raw_gain": 0, "next_props": dict(cur_props), "tag": "数值待核验"}
         raw_per = int(raw_gain_val if raw_gain_val is not None else (raw_per_stat_val or 20))
         per_stat = int(raw_per_stat_val if raw_per_stat_val is not None else raw_per)
-        ppa_pct = 0
+        base_ppa_pct, eff66_pct = (0, 0)
         if is_bliz_shop and meta.get("uses_store_ppa"):
             ppa_bucket = int(meta.get("ppa_bucket", 2) or 2)
-            ppa_pct = get_blizzard_store_eff_ppa(state, ppa_bucket)
+            base_ppa_pct, eff66_pct = get_blizzard_store_ppa_parts(state, ppa_bucket)
+        ppa_pct = base_ppa_pct + eff66_pct
         restock_pct = get_shelf_item_restock_effect_pct(int(iid), state)
-        eff_ppa_tot = ppa_pct + restock_pct
-        eff_raw_per = (raw_per * (100 + eff_ppa_tot)) // 100 if eff_ppa_tot > 0 else raw_per
-        eff_per_stat = (per_stat * (100 + eff_ppa_tot)) // 100 if eff_ppa_tot > 0 else per_stat
+        eff_ppa_tot = base_ppa_pct + eff66_pct + restock_pct
+        eff_raw_per = (
+            calc_blizzard_store_boosted(raw_per, base_ppa_pct, eff66_pct=eff66_pct, extra_pct=restock_pct)
+            if eff_ppa_tot > 0
+            else raw_per
+        )
+        eff_per_stat = (
+            calc_blizzard_store_boosted(per_stat, base_ppa_pct, eff66_pct=eff66_pct, extra_pct=restock_pct)
+            if eff_ppa_tot > 0
+            else per_stat
+        )
         sim_p = dict(cur_props)
         tot_ev = 0.0
         tot_real = 0.0
@@ -280,7 +291,10 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
                         k, eff_per_stat, sim_p, prop_max, strategy, round_num, True, rem_trains_now
                     )
                     if is_bliz_shop and eff_ppa_tot > 0:
-                        real_k = apply_blizzard_ppa(per_stat, eff_ppa_tot, sim_p.get(k, 200), prop_cap=prop_max.get(k, 1600))
+                        real_k = apply_blizzard_ppa(
+                            per_stat, base_ppa_pct, sim_p.get(k, 200), prop_cap=prop_max.get(k, 1600),
+                            eff66_pct=eff66_pct, extra_pct=restock_pct,
+                        )
                     tot_ev += ev_k
                     tot_real += real_k
                     sim_p[k] = min(prop_max.get(k, 1600), sim_p.get(k, 200) + real_k)
@@ -290,7 +304,10 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
                         k, eff_per_stat, sim_p, prop_max, strategy, round_num, True, rem_trains_now
                     )
                     if is_bliz_shop and eff_ppa_tot > 0:
-                        real_k = apply_blizzard_ppa(per_stat, eff_ppa_tot, sim_p.get(k, 200), prop_cap=prop_max.get(k, 1600))
+                        real_k = apply_blizzard_ppa(
+                            per_stat, base_ppa_pct, sim_p.get(k, 200), prop_cap=prop_max.get(k, 1600),
+                            eff66_pct=eff66_pct, extra_pct=restock_pct,
+                        )
                     tot_ev += ev_k
                     tot_real += real_k
                     sim_p[k] = min(prop_max.get(k, 1600), sim_p.get(k, 200) + real_k)
@@ -301,7 +318,10 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
                         k, eff_per_stat, sim_p, prop_max, strategy, round_num, True, rem_trains_now
                     )
                     if is_bliz_shop and eff_ppa_tot > 0:
-                        real_k = apply_blizzard_ppa(per_stat, eff_ppa_tot, sim_p.get(k, 200), prop_cap=prop_max.get(k, 1600))
+                        real_k = apply_blizzard_ppa(
+                            per_stat, base_ppa_pct, sim_p.get(k, 200), prop_cap=prop_max.get(k, 1600),
+                            eff66_pct=eff66_pct, extra_pct=restock_pct,
+                        )
                     tot_ev += ev_k
                     tot_real += real_k
                     sim_p[k] = min(prop_max.get(k, 1600), sim_p.get(k, 200) + real_k)
@@ -314,7 +334,10 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
                         k, eff_raw_per, sim_p, prop_max, strategy, round_num, True, rem_trains_now
                     )
                     if is_bliz_shop and eff_ppa_tot > 0:
-                        real_k = apply_blizzard_ppa(raw_per, eff_ppa_tot, sim_p.get(k, 200), prop_cap=prop_max.get(k, 1600))
+                        real_k = apply_blizzard_ppa(
+                            raw_per, base_ppa_pct, sim_p.get(k, 200), prop_cap=prop_max.get(k, 1600),
+                            eff66_pct=eff66_pct, extra_pct=restock_pct,
+                        )
                     ev_sum += 0.5 * ev_k
                     real_sum += 0.5 * real_k
                     step_reals[k] = real_k
@@ -330,7 +353,10 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
                         k, eff_raw_per, sim_p, prop_max, strategy, round_num, True, rem_trains_now
                     )
                     if is_bliz_shop and eff_ppa_tot > 0:
-                        real_k = apply_blizzard_ppa(raw_per, eff_ppa_tot, sim_p.get(k, 200), prop_cap=prop_max.get(k, 1600))
+                        real_k = apply_blizzard_ppa(
+                            raw_per, base_ppa_pct, sim_p.get(k, 200), prop_cap=prop_max.get(k, 1600),
+                            eff66_pct=eff66_pct, extra_pct=restock_pct,
+                        )
                     ev_sum += ev_k / 6.0
                     real_sum += real_k / 6.0
                 tot_ev += ev_sum
@@ -340,7 +366,10 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
                     st_id, eff_raw_per, sim_p, prop_max, strategy, round_num, True, rem_trains_now
                 )
                 if is_bliz_shop and eff_ppa_tot > 0:
-                    real_k = apply_blizzard_ppa(raw_per, eff_ppa_tot, sim_p.get(st_id, 200), prop_cap=prop_max.get(st_id, 1600))
+                    real_k = apply_blizzard_ppa(
+                        raw_per, base_ppa_pct, sim_p.get(st_id, 200), prop_cap=prop_max.get(st_id, 1600),
+                        eff66_pct=eff66_pct, extra_pct=restock_pct,
+                    )
                 tot_ev += ev_k
                 tot_real += real_k
                 sim_p[st_id] = min(prop_max.get(st_id, 1600), sim_p.get(st_id, 200) + real_k)

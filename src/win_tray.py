@@ -383,7 +383,7 @@ class WinTrayIcon:
             (MENU_ID_SHOW, "显示控制台"),
             (MENU_ID_TOGGLE_HUD, toggle_label),
             (MENU_ID_OPEN_DASHBOARD, "打开作战室网页"),
-            (MENU_ID_FEEDBACK, "反馈问题 / 提建议"),
+            (MENU_ID_FEEDBACK, "反馈问题"),
             (None, None),
             (MENU_ID_QUIT, "退出 HoopCoach"),
         ]

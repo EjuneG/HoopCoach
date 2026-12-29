@@ -159,7 +159,7 @@ try {
     globalThis.caches = { default: edgeCache };
 
     const db = createMockD1();
-    const env = { STATS_DB: db };
+    const env = { STATS_DB: db, STATS_KEY: "admin-secret-999" };
 
     const r1 = await worker.fetch(
       new Request("https://worker.test/api/dict/overlay.json", {
@@ -1525,7 +1525,7 @@ try {
   // ==========================================================================
   {
     const db = createMockD1();
-    const env = { STATS_DB: db };
+    const env = { STATS_DB: db, STATS_KEY: "admin-secret-999" };
     const oldCreated = new Date(fakeNow - 61 * 86400 * 1000).toISOString();
     const keepCreated1 = new Date(fakeNow - 59 * 86400 * 1000).toISOString();
     const keepCreated2 = new Date(fakeNow - 1 * 86400 * 1000).toISOString();
@@ -1601,6 +1601,35 @@ try {
     assert.equal(db.dictObservations.length, 2, "应清理 61 天前记录并保留 59/1 天前记录");
     const remainingKeys = db.dictObservations.map((r) => r.obs_key).sort();
     assert.deepEqual(remainingKeys, ["store:blizzard:31902", "store:blizzard:31903"]);
+
+    // 验证 candidates 分页截断标记 truncated 与 limit
+    const rTrunc = await worker.fetch(
+      new Request("https://worker.test/api/dict/candidates?days=90&limit=1", {
+        method: "GET",
+        headers: { "X-Stats-Key": "admin-secret-999" },
+      }),
+      env,
+      {}
+    );
+    assert.equal(rTrunc.status, 200);
+    const jTrunc = await rTrunc.json();
+    assert.equal(jTrunc.limit, 1);
+    assert.equal(jTrunc.truncated, true);
+    assert.equal(jTrunc.candidates.length, 1);
+
+    const rFull = await worker.fetch(
+      new Request("https://worker.test/api/dict/candidates?days=90&limit=10", {
+        method: "GET",
+        headers: { "X-Stats-Key": "admin-secret-999" },
+      }),
+      env,
+      {}
+    );
+    assert.equal(rFull.status, 200);
+    const jFull = await rFull.json();
+    assert.equal(jFull.limit, 10);
+    assert.equal(jFull.truncated, false);
+    assert.equal(jFull.candidates.length, 2);
   }
 
   console.log("WORKER_CROWD_DICT_V1_OK");

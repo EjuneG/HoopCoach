@@ -239,7 +239,7 @@ class TestWinTrayStructAndFallback(unittest.TestCase):
                 (win_tray.MENU_ID_SHOW, "显示控制台"),
                 (win_tray.MENU_ID_TOGGLE_HUD, "暂停悬浮角标"),
                 (win_tray.MENU_ID_OPEN_DASHBOARD, "打开作战室网页"),
-                (win_tray.MENU_ID_FEEDBACK, "反馈问题 / 提建议"),
+                (win_tray.MENU_ID_FEEDBACK, "反馈问题"),
                 (None, None),
                 (win_tray.MENU_ID_QUIT, "退出 HoopCoach"),
             ],

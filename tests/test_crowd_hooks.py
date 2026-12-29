@@ -697,6 +697,33 @@ class TestGachaOcrAndHudControllerHooks(unittest.TestCase):
             hud_on.refresh_scene_overlay(st_err)
             self.assertGreaterEqual(hud_on.hidden_calls, 2)
 
+    def test_v11_ps_max_confirmed_lifecycle_and_blizzard_system_states_filtered(self) -> None:
+        st = esm.make_initial_state()
+        self.assertFalse(st.get("_ps_max_confirmed", False))
+
+        # 读到权威 ps_max = 120 时置 True，且保留真实 ps_max=120 供众包透传（EV 仍兼容 get_ps_max）
+        esm.update_state_from_token(st, "[EDU_MODEL] 更新育成数据 { ps_max = 120 }")
+        self.assertTrue(st["_ps_max_confirmed"])
+        self.assertEqual(st["ps_max"], 120)
+
+        # 开新局重置回 False 且 ps_max 归 130
+        esm.update_ui_state_from_line(st, "request_call: education.cs_start_education {}\n")
+        self.assertFalse(st["_ps_max_confirmed"])
+        self.assertEqual(st["ps_max"], 130)
+
+        # 雪原已实证常态系统态全部静音；限时态 9306700 与未验证态 99007/9903411 仍正常上报
+        st["chapter_cfg_id"] = 6
+        st["_crowd_chapter_confirmed"] = True
+        st["_crowd_saw_top_chapter"] = True
+        for sys_sid in (99011, 99012, 99013, 99014, 99015, 99016, 99020, 99021, 99022, 99033, 99034, 99036, 9903422, 9306800, 9306802, 9307101):
+            esm._crowd_emit_unknown_entity(st, "state", sys_sid)
+        self.assertEqual(len(st.get("_crowd_events") or []), 0)
+
+        for keep_sid in (9306700, 99007, 9903411):
+            esm._crowd_emit_unknown_entity(st, "state", keep_sid)
+        emitted_ids = [ev["entity_id"] for ev in (st.get("_crowd_events") or [])]
+        self.assertEqual(emitted_ids, [9306700, 99007, 9903411])
+
 
 if __name__ == "__main__":
     unittest.main()

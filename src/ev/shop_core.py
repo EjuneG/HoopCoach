@@ -14,6 +14,7 @@ from coach_catalogs import (
     STAT_NAMES,
     STORE_ITEM_CATALOG,
     apply_blizzard_ppa,
+    calc_blizzard_store_boosted,
     get_char_rec_stats,
 )
 from edu_state_machine import get_ps_max, infer_exp_round, is_blizzard_chapter
@@ -38,6 +39,7 @@ from .primitives import (
     count_maxed_crit_cards,
     count_training_days_in_window,
     get_blizzard_store_eff_ppa,
+    get_blizzard_store_ppa_parts,
     get_crit_ready_equipment_count,
     get_remaining_trains,
     get_store_item_meta,
@@ -598,6 +600,48 @@ def calc_arashiyama_item_chain_metrics(
     }
 
 
+def calc_arashiyama_item_restock_step_probs(
+    count: int,
+    cur_r: int,
+    max_steps: int,
+    *,
+    first_guaranteed: bool = False,
+    base_prob: float = 0.75,
+) -> list[float]:
+    """
+    精确马尔可夫递推：购入货架上 `count` 件初始库存（含补货出新件后的连续追买），
+    返回该商品第 1..max_steps 次补货分别被触发的精确边际概率列表 [P(K>=1), ..., P(K>=max_steps)]。
+    - count == 1 时与传统独立连乘 `surv *= ps` 逐比特等价；
+    - count > 1 时精确刻画多件初始库存对全部后续补货阶（s_idx >= 1）的抬升（如 count=2, cap=2, p=0.75 -> [0.9375, 0.84375], E=1.78125）。
+    """
+    cnt = max(1, int(count or 1))
+    steps_n = max(0, int(max_steps or 0))
+    if steps_n <= 0:
+        return []
+    dist = [0.0] * (steps_n + 1)
+    dist[0] = 1.0
+    for _ in range(cnt):
+        nxt = [0.0] * (steps_n + 1)
+        carry = 0.0
+        for k in range(steps_n):
+            mass = dist[k] + carry
+            if mass <= 0.0:
+                carry = 0.0
+                continue
+            t_r = cur_r + k + 1
+            p = 1.0 if (t_r == 1 and first_guaranteed) else base_prob
+            nxt[k] += mass * (1.0 - p)
+            carry = mass * p
+        nxt[steps_n] += dist[steps_n] + carry
+        dist = nxt
+    tail = 0.0
+    probs = [0.0] * steps_n
+    for s_idx in range(steps_n, 0, -1):
+        tail += dist[s_idx]
+        probs[s_idx - 1] = tail
+    return probs
+
+
 def calc_arashiyama_bundle_restock_bonus(
     picked_entries: list[dict],
     rem_budget: int,
@@ -674,16 +718,15 @@ def calc_arashiyama_bundle_restock_bonus(
         if max_steps <= 0:
             continue
         steps: list[tuple[float, int, float]] = []
-        surv = 1.0
-        for s_idx in range(1, max_steps + 1):
+        step_probs = calc_arashiyama_item_restock_step_probs(
+            info["count"],
+            cur_r,
+            max_steps,
+            first_guaranteed=first_guar,
+            base_prob=base_p,
+        )
+        for s_idx, surv in enumerate(step_probs, start=1):
             t_r = cur_r + s_idx
-            if t_r == 1 and first_guar:
-                ps = 1.0
-            elif s_idx == 1 and info["count"] > 1:
-                ps = 1.0 - ((1.0 - base_p) ** info["count"])
-            else:
-                ps = base_p
-            surv *= ps
             b_pct = arashiyama_restock_bonus_pct(t_r, prof)
             s_ev = raw_u_ev * (1.0 + b_pct / 100.0)
             if s_ev - eff_opp * float(p_i) <= 0.0:
@@ -1414,9 +1457,9 @@ def estimate_potion_stat_ev(
     if strategy is not None and state is not None:
         if is_blizzard_chapter(state) and (meta or {}).get("uses_store_ppa"):
             bucket = int((meta or {}).get("ppa_bucket", 3) or 3)
-            ppa_pct = get_blizzard_store_eff_ppa(state, bucket)
+            base_ppa, eff66_pct = get_blizzard_store_ppa_parts(state, bucket)
             base_i = int(round(raw_delta))
-            eff_raw = float((base_i * (100 + ppa_pct)) // 100) if ppa_pct > 0 else float(base_i)
+            eff_raw = float(calc_blizzard_store_boosted(base_i, base_ppa, eff66_pct=eff66_pct)) if (base_ppa > 0 or eff66_pct > 0) else float(base_i)
         else:
             eff_raw = raw_delta
         round_num = int(state.get("round", 1) or 1)
@@ -1437,7 +1480,7 @@ def estimate_potion_stat_ev(
         return round(tot_ev / float(len(target_sids)), 1)
     if state is not None and is_blizzard_chapter(state) and (meta or {}).get("uses_store_ppa"):
         bucket = int((meta or {}).get("ppa_bucket", 3) or 3)
-        ppa_pct = get_blizzard_store_eff_ppa(state, bucket)
+        base_ppa, eff66_pct = get_blizzard_store_ppa_parts(state, bucket)
         base_i = int(round(raw_delta))
         if props and prop_max:
             tot_net = 0.0
@@ -1446,11 +1489,11 @@ def estimate_potion_stat_ev(
                 max_v = int(prop_max.get(sid, 1600) or 1600)
                 if cur_v >= max_v:
                     continue
-                net_k = apply_blizzard_ppa(base_i, ppa_pct, cur_v, prop_cap=max_v)
+                net_k = apply_blizzard_ppa(base_i, base_ppa, cur_v, prop_cap=max_v, eff66_pct=eff66_pct)
                 # 统一原始属性当量尺度：>=1200 折半后 1 面板点 ≈ 2.0 原始点，此处按原始等效计回
                 tot_net += float(net_k * 2) if cur_v >= 1200 else float(net_k)
             return round(tot_net / float(len(target_sids)), 1)
-        return round((base_i * (100 + ppa_pct)) // 100, 1)
+        return round(calc_blizzard_store_boosted(base_i, base_ppa, eff66_pct=eff66_pct), 1)
     if props and prop_max:
         open_cnt = sum(
             1 for sid in target_sids
@@ -2030,14 +2073,23 @@ def calc_shop_stat_item_ev(
         return {"ev": 0.0, "real_gain": 0.0, "raw_gain": 0, "next_props": dict(props_in), "tag": "数值待核验"}
     raw_per = int(raw_gain_meta if raw_gain_meta is not None else (raw_per_stat_meta or 20))
     per_stat = int(raw_per_stat_meta if raw_per_stat_meta is not None else raw_per)
-    ppa_pct = 0
+    base_ppa_pct, eff66_pct = (0, 0)
     if is_bliz and meta.get("uses_store_ppa"):
         ppa_bucket = int(meta.get("ppa_bucket", 2) or 2)
-        ppa_pct = get_blizzard_store_eff_ppa(state, ppa_bucket)
+        base_ppa_pct, eff66_pct = get_blizzard_store_ppa_parts(state, ppa_bucket)
+    ppa_pct = base_ppa_pct + eff66_pct
     restock_pct = get_shelf_item_restock_effect_pct(int(iid), state)
-    eff_ppa_tot = ppa_pct + restock_pct
-    eff_raw_per = (raw_per * (100 + eff_ppa_tot)) // 100 if eff_ppa_tot > 0 else raw_per
-    eff_per_stat = (per_stat * (100 + eff_ppa_tot)) // 100 if eff_ppa_tot > 0 else per_stat
+    eff_ppa_tot = base_ppa_pct + eff66_pct + restock_pct
+    eff_raw_per = (
+        calc_blizzard_store_boosted(raw_per, base_ppa_pct, eff66_pct=eff66_pct, extra_pct=restock_pct)
+        if eff_ppa_tot > 0
+        else raw_per
+    )
+    eff_per_stat = (
+        calc_blizzard_store_boosted(per_stat, base_ppa_pct, eff66_pct=eff66_pct, extra_pct=restock_pct)
+        if eff_ppa_tot > 0
+        else per_stat
+    )
     sim_p = dict(props_in)
     tot_ev = 0.0
     tot_real = 0.0
@@ -2047,7 +2099,10 @@ def calc_shop_stat_item_ev(
             for k in range(101, 107):
                 ev_k, real_k = calc_stat_gain_ev(k, eff_per_stat, sim_p, prop_max, strat_eff, round_num, True, rem_trains_now)
                 if is_bliz and eff_ppa_tot > 0:
-                    real_k = apply_blizzard_ppa(per_stat, eff_ppa_tot, sim_p.get(k, 200), prop_cap=prop_max.get(k, 1600))
+                    real_k = apply_blizzard_ppa(
+                        per_stat, base_ppa_pct, sim_p.get(k, 200), prop_cap=prop_max.get(k, 1600),
+                        eff66_pct=eff66_pct, extra_pct=restock_pct,
+                    )
                 tot_ev += ev_k
                 tot_real += real_k
                 sim_p[k] = min(prop_max.get(k, 1600), sim_p.get(k, 200) + real_k)
@@ -2055,7 +2110,10 @@ def calc_shop_stat_item_ev(
             for k in rec_stats:
                 ev_k, real_k = calc_stat_gain_ev(k, eff_per_stat, sim_p, prop_max, strat_eff, round_num, True, rem_trains_now)
                 if is_bliz and eff_ppa_tot > 0:
-                    real_k = apply_blizzard_ppa(per_stat, eff_ppa_tot, sim_p.get(k, 200), prop_cap=prop_max.get(k, 1600))
+                    real_k = apply_blizzard_ppa(
+                        per_stat, base_ppa_pct, sim_p.get(k, 200), prop_cap=prop_max.get(k, 1600),
+                        eff66_pct=eff66_pct, extra_pct=restock_pct,
+                    )
                 tot_ev += ev_k
                 tot_real += real_k
                 sim_p[k] = min(prop_max.get(k, 1600), sim_p.get(k, 200) + real_k)
@@ -2064,7 +2122,10 @@ def calc_shop_stat_item_ev(
             for k in obs_dims:
                 ev_k, real_k = calc_stat_gain_ev(k, eff_per_stat, sim_p, prop_max, strat_eff, round_num, True, rem_trains_now)
                 if is_bliz and eff_ppa_tot > 0:
-                    real_k = apply_blizzard_ppa(per_stat, eff_ppa_tot, sim_p.get(k, 200), prop_cap=prop_max.get(k, 1600))
+                    real_k = apply_blizzard_ppa(
+                        per_stat, base_ppa_pct, sim_p.get(k, 200), prop_cap=prop_max.get(k, 1600),
+                        eff66_pct=eff66_pct, extra_pct=restock_pct,
+                    )
                 tot_ev += ev_k
                 tot_real += real_k
                 sim_p[k] = min(prop_max.get(k, 1600), sim_p.get(k, 200) + real_k)
@@ -2075,7 +2136,10 @@ def calc_shop_stat_item_ev(
             for k in rec_stats:
                 ev_k, real_k = calc_stat_gain_ev(k, eff_raw_per, sim_p, prop_max, strat_eff, round_num, True, rem_trains_now)
                 if is_bliz and eff_ppa_tot > 0:
-                    real_k = apply_blizzard_ppa(raw_per, eff_ppa_tot, sim_p.get(k, 200), prop_cap=prop_max.get(k, 1600))
+                    real_k = apply_blizzard_ppa(
+                        raw_per, base_ppa_pct, sim_p.get(k, 200), prop_cap=prop_max.get(k, 1600),
+                        eff66_pct=eff66_pct, extra_pct=restock_pct,
+                    )
                 ev_sum += 0.5 * ev_k
                 real_sum += 0.5 * real_k
                 step_reals[k] = real_k
@@ -2089,7 +2153,10 @@ def calc_shop_stat_item_ev(
             for k in range(101, 107):
                 ev_k, real_k = calc_stat_gain_ev(k, eff_raw_per, sim_p, prop_max, strat_eff, round_num, True, rem_trains_now)
                 if is_bliz and eff_ppa_tot > 0:
-                    real_k = apply_blizzard_ppa(raw_per, eff_ppa_tot, sim_p.get(k, 200), prop_cap=prop_max.get(k, 1600))
+                    real_k = apply_blizzard_ppa(
+                        raw_per, base_ppa_pct, sim_p.get(k, 200), prop_cap=prop_max.get(k, 1600),
+                        eff66_pct=eff66_pct, extra_pct=restock_pct,
+                    )
                 ev_sum += ev_k / 6.0
                 real_sum += real_k / 6.0
             tot_ev += ev_sum
@@ -2097,7 +2164,10 @@ def calc_shop_stat_item_ev(
         else:
             ev_k, real_k = calc_stat_gain_ev(st_id, eff_raw_per, sim_p, prop_max, strat_eff, round_num, True, rem_trains_now)
             if is_bliz and eff_ppa_tot > 0:
-                real_k = apply_blizzard_ppa(raw_per, eff_ppa_tot, sim_p.get(st_id, 200), prop_cap=prop_max.get(st_id, 1600))
+                real_k = apply_blizzard_ppa(
+                    raw_per, base_ppa_pct, sim_p.get(st_id, 200), prop_cap=prop_max.get(st_id, 1600),
+                    eff66_pct=eff66_pct, extra_pct=restock_pct,
+                )
             tot_ev += ev_k
             tot_real += real_k
             sim_p[st_id] = min(prop_max.get(st_id, 1600), sim_p.get(st_id, 200) + real_k)
@@ -2166,11 +2236,16 @@ def eval_final_clearance_stamina_stat_item(
     rec_stats = tuple(k for k in get_char_rec_stats(state) if k in (101, 102, 103, 104, 105, 106)) or (101, 102)
     mode = str(meta.get("mode") or "rand_1")
     base_i = int(round(raw_delta))
-    ppa_pct = 0
+    base_ppa_pct, eff66_pct = (0, 0)
     if is_bliz and meta.get("uses_store_ppa"):
         bucket = int(meta.get("ppa_bucket", 3) or 3)
-        ppa_pct = get_blizzard_store_eff_ppa(state, bucket)
-    eff_raw = (base_i * (100 + ppa_pct)) // 100 if ppa_pct > 0 else base_i
+        base_ppa_pct, eff66_pct = get_blizzard_store_ppa_parts(state, bucket)
+    ppa_pct = base_ppa_pct + eff66_pct
+    eff_raw = (
+        calc_blizzard_store_boosted(base_i, base_ppa_pct, eff66_pct=eff66_pct)
+        if (base_ppa_pct > 0 or eff66_pct > 0)
+        else base_i
+    )
     target_sids = rec_stats if mode == "rec_1" else (101, 102, 103, 104, 105, 106)
     sim_p = dict(cur_props)
     tot_ev = 0.0
@@ -2184,8 +2259,11 @@ def eval_final_clearance_stamina_stat_item(
             ev_k, real_k = calc_stat_gain_ev(
                 k, eff_raw, sim_p, prop_max, strat_eff, round_num, True, 0
             )
-            if is_bliz and ppa_pct > 0:
-                real_k = apply_blizzard_ppa(base_i, ppa_pct, sim_p.get(k, 200), prop_cap=prop_max.get(k, 1600))
+            if is_bliz and (base_ppa_pct > 0 or eff66_pct > 0):
+                real_k = apply_blizzard_ppa(
+                    base_i, base_ppa_pct, sim_p.get(k, 200), prop_cap=prop_max.get(k, 1600),
+                    eff66_pct=eff66_pct,
+                )
             step_ev += ev_k * inv_n
             step_real += real_k * inv_n
             step_reals[k] = real_k

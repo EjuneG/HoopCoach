@@ -391,6 +391,18 @@ def calc_gashapon_dynamic_ev(
             g_meta["stat"] = int(visual_override["stat"] or 0)
         if "gain" in visual_override:
             g_meta["gain"] = int(visual_override["gain"] or 0)
+        if "stats" in visual_override and visual_override["stats"]:
+            g_meta["stats"] = tuple(int(x) for x in visual_override["stats"])
+        if "rec_two_stats" in visual_override:
+            g_meta["rec_two_stats"] = bool(visual_override["rec_two_stats"])
+        if "ps_gain" in visual_override:
+            g_meta["ps_gain"] = int(visual_override["ps_gain"] or 0)
+        if "ps_cap_delta" in visual_override:
+            g_meta["ps_cap_delta"] = int(visual_override["ps_cap_delta"] or 0)
+        if "train_ps_cost_pct" in visual_override:
+            g_meta["train_ps_cost_pct"] = int(visual_override["train_ps_cost_pct"] or 0)
+        if "train_ps_cost_turns" in visual_override:
+            g_meta["train_ps_cost_turns"] = int(visual_override["train_ps_cost_turns"] or 0)
         if "foc_idx" in visual_override:
             fi_v = int(visual_override["foc_idx"] or 0)
             if fi_v > 0:
@@ -1307,9 +1319,36 @@ def calc_gashapon_dynamic_ev(
             if "foc_idx" not in g_meta and ps_gain == 0 and not g_meta.get("lock_train_stat"):
                 stat_ev *= calc_early_flat_stat_scale(state, g_strat, price, orig_p, st_id=st_id)
         elif st_id == 0 and gain > 0:
+            fixed_dims = tuple(
+                int(x) for x in (g_meta.get("stats") or ()) if 101 <= int(x) <= 106
+            )
             rec_two = bool(g_meta.get("rec_two_stats"))
             target_dims = tuple(sorted(get_char_rec_stats(state))) if rec_two else ()
-            if rec_two and len(target_dims) >= 2:
+            if fixed_dims:
+                if apply_blz_ppa:
+                    per_raw_f = int(round(gain)) // len(fixed_dims)
+                    per_boosted_f = (per_raw_f * (100 + g_ppa_blz)) // 100
+                    ppa_add_per = max(0, per_boosted_f - per_raw_f)
+                    per_dim = float(per_boosted_f)
+                    eff_tot_disp = per_boosted_f * len(fixed_dims)
+                    ppa_sfx_f = f"(+{ppa_add_per})" if ppa_add_per > 0 else ""
+                    if ppa_add_per > 0 and "(+" not in short_tag:
+                        raw_tok_f = f"+{per_raw_f}"
+                        if raw_tok_f in short_tag:
+                            short_tag = short_tag.replace(raw_tok_f, f"{raw_tok_f}{ppa_sfx_f}", 1)
+                        else:
+                            short_tag = f"{short_tag}{ppa_sfx_f}"
+                else:
+                    per_dim = gain / float(len(fixed_dims))
+                    eff_tot_disp = int(round(gain))
+                real_tot = 0
+                for k in fixed_dims:
+                    ev_k, rk = calc_stat_gain_ev(
+                        k, per_dim, props, prop_max, g_strat, round_num=round_num, apply_1200_discount=True, rem_trains=rem_turns
+                    )
+                    stat_ev += ev_k
+                    real_tot += rk
+            elif rec_two and len(target_dims) >= 2:
                 if apply_blz_ppa:
                     per_raw_r = int(round(gain)) // len(target_dims)
                     per_boosted_r = (per_raw_r * (100 + g_ppa_blz)) // 100
@@ -1317,7 +1356,13 @@ def calc_gashapon_dynamic_ev(
                     per_dim = float(per_boosted_r)
                     eff_tot_disp = per_boosted_r * len(target_dims)
                     ppa_sfx_r = f"(+{ppa_add_per})" if ppa_add_per > 0 else ""
-                    short_tag = f"{upg_pfx}{tier_ico_blz}双推各+{per_raw_r}{ppa_sfx_r}"
+                    if cid == 30901:
+                        if ppa_add_per > 0 and "(+" not in short_tag:
+                            raw_tok_r = f"+{per_raw_r}"
+                            if raw_tok_r in short_tag:
+                                short_tag = short_tag.replace(raw_tok_r, f"{raw_tok_r}{ppa_sfx_r}", 1)
+                    else:
+                        short_tag = f"{upg_pfx}{tier_ico_blz}双推各+{per_raw_r}{ppa_sfx_r}"
                 else:
                     per_dim = gain / float(len(target_dims))
                     eff_tot_disp = int(round(gain))
@@ -1400,8 +1445,31 @@ def calc_gashapon_dynamic_ev(
         if ps_gain > 0:
             ps_delta_ev = calc_stamina_potential_delta(ps, min(ps_cap, ps + ps_gain), state, is_weekend=vps_is_weekend, strategy=strategy)
         elif ps_gain < 0:
-            # 扣体扭蛋 (#1119~1124) 统一走凹势函数差分（自然为负），严禁外层 max(0.0) 截断翻正
+            # 扣体扭蛋 (#1119~1124 / #30901 极光献祭) 统一走凹势函数差分（自然为负），严禁外层 max(0.0) 截断翻正
             ps_delta_ev = calc_stamina_potential_delta(ps, max(0, ps + ps_gain), state, is_weekend=vps_is_weekend, strategy=strategy)
+
+        # 雪原负代价新扭蛋附加折损：
+        # 1) 永久精力上限削减（如 30307「以寒淬骨」本局精力上限-15）：复用 calc_gasha_ps_cap_bonus 周期复利模型，并计入当下超顶削体损失
+        ps_cap_delta = int(g_meta.get("ps_cap_delta", 0) or 0) if g_meta else 0
+        if ps_cap_delta < 0:
+            cap_drop = abs(ps_cap_delta)
+            penalty_ev += calc_gasha_ps_cap_bonus(cap_drop, state, week_no, rem_turns)
+            new_cap = max(0, ps_cap - cap_drop)
+            if ps > new_cap:
+                ps_delta_ev += calc_stamina_potential_delta(
+                    ps, new_cap, state, is_weekend=vps_is_weekend, strategy=strategy
+                )
+        elif ps_cap_delta > 0:
+            ps_delta_ev += calc_gasha_ps_cap_bonus(ps_cap_delta, state, week_no, rem_turns)
+
+        # 2) 持续数回合训练精力消耗+X%（如 30901「极光献祭」4回合训耗+10%）：按剩余训练次数与均耗 ~23 体折算额外体力消耗
+        train_cost_pct = int(g_meta.get("train_ps_cost_pct", 0) or 0) if g_meta else 0
+        train_cost_turns = int(g_meta.get("train_ps_cost_turns", 0) or 0) if g_meta else 0
+        if train_cost_pct > 0 and train_cost_turns > 0 and rem_turns > 0 and week_no < 7:
+            eff_cost_turns = min(train_cost_turns, max(0, rem_turns))
+            extra_ps_burned = eff_cost_turns * 23.0 * (float(train_cost_pct) / 100.0)
+            ps_unit_cost = 0.60 if rem_turns <= 2 else (0.95 if week_no >= 5 else 1.15)
+            penalty_ev += round(extra_ps_burned * ps_unit_cost, 1)
         if g_meta and g_meta.get("lock_train_stat") and no_lock_train_super:
             # 和歌占星超增强意识/防守暴涨 (#104/#105)：训练仍可获得该属性，彻底免除锁训惩罚！
             short_tag = short_tag.replace("(锁训)", "(免锁训+推荐32)")

@@ -1186,6 +1186,103 @@
       color: var(--ink-soft);
     }
 
+    /* ── 轻支持 / 请喝咖啡卡片 ── */
+    .support-card {
+      margin-top: 22px;
+      background: var(--white);
+      border: var(--border);
+      border-radius: 20px;
+      box-shadow: var(--shadow);
+      padding: 22px 26px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 24px;
+      scroll-margin-top: 84px;
+    }
+
+    .support-copy {
+      flex: 1 1 320px;
+      min-width: 0;
+    }
+
+    .support-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--gold);
+      color: var(--ink);
+      font-size: 12px;
+      font-weight: 900;
+      padding: 3px 10px;
+      border-radius: 999px;
+      border: 1.5px solid var(--ink);
+      margin-bottom: 10px;
+    }
+
+    .support-copy h3 {
+      font-size: clamp(1.15rem, 1rem + 0.6vw, 1.35rem);
+      font-weight: 900;
+      margin-bottom: 6px;
+      color: var(--ink);
+    }
+
+    .support-copy p {
+      font-size: 14px;
+      color: var(--ink-soft);
+      line-height: 1.7;
+    }
+
+    .support-fine {
+      margin-top: 8px;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+
+    .support-qr-box {
+      flex: 0 0 auto;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .support-qr-btn {
+      padding: 6px;
+      background: #181818;
+      border: 2px solid var(--ink);
+      border-radius: 14px;
+      box-shadow: var(--shadow-sm);
+      cursor: zoom-in;
+      line-height: 0;
+      transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 160ms ease;
+    }
+
+    .support-qr-btn:hover {
+      transform: translate(-1.5px, -1.5px);
+      box-shadow: 4.5px 4.5px 0 var(--ink);
+    }
+
+    .support-qr-btn:active {
+      transform: translate(1px, 1px);
+      box-shadow: 2px 2px 0 var(--ink);
+    }
+
+    .support-qr-btn img {
+      display: block;
+      width: 156px;
+      height: 156px;
+      aspect-ratio: 1 / 1;
+      object-fit: cover;
+      border-radius: 9px;
+    }
+
+    .support-qr-cap {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--muted);
+    }
+
     /* ── 页脚 ── */
     footer {
       margin-top: 24px;
@@ -1300,6 +1397,14 @@
       .mascot-peek img { width: 52px; height: 52px; border-radius: 13px; }
       .stage-wrap { padding-top: 26px; }
       .stage-foot-tag { display: none; }
+      .support-card {
+        flex-direction: column;
+        align-items: center;
+        text-align: center;
+        padding: 20px 18px;
+        gap: 16px;
+      }
+      .support-copy { flex: none; width: 100%; }
     }
   </style>
 </head>
@@ -1544,19 +1649,34 @@
           <img src="assets/site/head_1001.png" alt="澪奈" />
           <div>
             <h3>带它打一局？</h3>
-            <p>开源免费，有 Bug 或想法欢迎来 GitHub 留言～</p>
+            <p>开源免费、纯只读本地运行，遇到问题可在 GitHub 反馈。</p>
           </div>
         </div>
         <div class="bottom-cta-actions">
           <div class="cta-row" style="margin-bottom: 0;">
             <a class="btn btn-primary" data-dl-btn="bottom" href="https://github.com/EjuneG/HoopCoach/releases/latest" target="_blank" rel="noopener"><span data-dl-label>下载最新版</span></a>
-            <a class="btn btn-secondary" href="https://github.com/EjuneG/HoopCoach/issues" target="_blank" rel="noopener">留言 / 反馈</a>
+            <a class="btn btn-secondary" href="https://github.com/EjuneG/HoopCoach/issues" target="_blank" rel="noopener">反馈问题</a>
           </div>
           <div class="dl-mirror-note" style="margin-bottom: 0;">
             下载慢？<a data-dl-mirror="1" href="https://gh-proxy.org/https://github.com/EjuneG/HoopCoach/releases/download/v0.33.0/HoopCoach-Windows-v0.33.0.zip">国内加速镜像</a> · <a data-dl-mirror="2" href="https://gh.dpik.top/https://github.com/EjuneG/HoopCoach/releases/download/v0.33.0/HoopCoach-Windows-v0.33.0.zip">备用镜像</a>
           </div>
         </div>
       </div>
+
+      <aside id="support" class="support-card" aria-labelledby="support-title">
+        <div class="support-copy">
+          <span class="support-tag">☕ 随心支持</span>
+          <h3 id="support-title">请作者喝杯咖啡</h3>
+          <p>HoopCoach 永久免费开源、业余维护。如果它帮你省下不少时间或刷出心仪高分，欢迎随心请作者喝杯咖啡，用来补贴域名与日常维护成本～</p>
+          <p class="support-fine">纯自愿赞赏 · 全部功能免费开放，无任何付费墙或门槛。</p>
+        </div>
+        <div class="support-qr-box">
+          <button type="button" class="support-qr-btn" id="support-qr-btn" aria-label="放大查看微信赞赏码">
+            <img src="assets/site/wechat_reward.jpg" alt="微信赞赏码" width="156" height="156" loading="lazy" />
+          </button>
+          <span class="support-qr-cap">微信扫一扫 · 点击放大</span>
+        </div>
+      </aside>
     </section>
   </main>
 
@@ -1564,6 +1684,7 @@
     <div class="container">
       <div class="foot-links">
         <a href="./card-swap.html">在线换卡助手</a>
+        <a href="#support">支持作者</a>
         <a href="https://github.com/EjuneG/HoopCoach" target="_blank" rel="noopener">GitHub</a>
         <a href="https://github.com/EjuneG/HoopCoach/releases/latest" target="_blank" rel="noopener">Releases</a>
         <a href="https://github.com/EjuneG/HoopCoach/issues" target="_blank" rel="noopener">Issues</a>
@@ -1819,6 +1940,12 @@
     document.getElementById("stage-shot-viewport").addEventListener("click", () => {
       openLightbox(stageImg.src);
     });
+    const supportQrBtn = document.getElementById("support-qr-btn");
+    if (supportQrBtn) {
+      supportQrBtn.addEventListener("click", () => {
+        openLightbox("assets/site/wechat_reward.jpg");
+      });
+    }
     lb.addEventListener("click", closeLightbox);
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") closeLightbox();

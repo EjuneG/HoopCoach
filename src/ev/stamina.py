@@ -810,11 +810,13 @@ def resolve_stamina_potential_curve(
         vps_scale = max(0.0, float(vps_scale_override))
     else:
         w_vps = (strategy or {}).get("weights") or {}
+        # 常规周五 (is_fri_transition -> use_wk_curve=True) 完训即进入周末弹性补给体系，
+        # 缩放系数须同步对齐周末标尺，消除商店/扭蛋流周五→周六跨日 40%+ 人为势能断崖（training_flow 两者均为 1.0 零漂移）。
         vps_scale = max(
             0.0,
             float(
                 w_vps.get("stamina_potential_scale_weekend", 1.0)
-                if wk_mode
+                if use_wk_curve
                 else w_vps.get("stamina_potential_scale_weekday", 1.0)
             ),
         )

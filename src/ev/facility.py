@@ -24,10 +24,12 @@ from coach_catalogs import (
 from edu_state_machine import infer_exp_round, is_blizzard_chapter
 
 from .primitives import (
+    blizzard_has_building_lv,
     blizzard_is_final_train,
     blizzard_sat_rounds_for_state,
     blizzard_weekday_rounds_for_state,
     calc_1200_marginal_weight,
+    get_blizzard_building_lv,
     get_blizzard_lamp_info,
     get_remaining_trains,
     get_store_item_meta,
@@ -413,6 +415,23 @@ def calc_facility_level_step_net_ev(
         d_sub = FACILITY_SUB_DELTA_NORMAL.get(from_lv, 1.0)
 
     bonus_mult = float(cfg["facility_harvest_bonus_mult"])
+    stamina_opp_cost = float(cfg["facility_stamina_opp_cost"])
+    if is_blizzard_chapter(state):
+        arch_fac = fast_strategy_archetype(strategy)[0]
+        if arch_fac == "training":
+            if not (p5_cfg and "facility_harvest_bonus_mult" in p5_cfg):
+                cid_fac = int(state.get("chapter_cfg_id", 7) or 7)
+                court_lv = get_blizzard_building_lv(state, 23)
+                # 雪原训练流实测平均训练倍率 2.55~2.70×（球场主/副加成 + ch6 雪灯祭 +20% + 多强卡高宾果），
+                # 替代老剧本 ch5 写死的 1.75×，按球场等级平滑抬升至 2.35~2.65×（商店/扭蛋/ch5 零漂移）
+                base_bliz_mult = 2.45 if cid_fac == 6 else 2.35
+                court_add = min(0.20, max(0, court_lv - 2) * 0.03)
+                bonus_mult = max(bonus_mult, round(base_bliz_mult + court_add, 2))
+            if not (p5_cfg and "facility_stamina_opp_cost" in p5_cfg):
+                # 营舍 Lv3+ 每周五自动回 +20 体（叠加雪原丰富回体渠道），温和下调升级增耗体力的机会成本
+                if blizzard_has_building_lv(state, 21, 3):
+                    stamina_opp_cost = min(stamina_opp_cost, 0.85)
+
     gross_stat_ev = (d_main * _eff_stat_w(main_st) + d_sub * _eff_stat_w(sub_st)) * bonus_mult
 
     if idx == 6:
@@ -421,7 +440,7 @@ def calc_facility_level_step_net_ev(
     else:
         ps_delta = FACILITY_PS_COST_DELTA_NORMAL.get(from_lv, 2.2)
         dm_discount = 0.86 if has_doumeki_in_lineup(state) else 1.0
-        ps_net_ev = -ps_delta * dm_discount * float(cfg["facility_stamina_opp_cost"])
+        ps_net_ev = -ps_delta * dm_discount * stamina_opp_cost
 
     return max(0.0, gross_stat_ev + ps_net_ev)
 

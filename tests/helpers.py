@@ -274,6 +274,10 @@ def isolated_dashboard_env(
 
         stack = contextlib.ExitStack()
         with stack:
+            # 0. 隔离宿主环境变量中的 LQSN_PROFILE，避免外部多账号设置污染隔离测试
+            if "LQSN_PROFILE" in os.environ:
+                stack.enter_context(mock.patch.dict(os.environ, {}, clear=False))
+                os.environ.pop("LQSN_PROFILE", None)
             # 1. dashboard_server 全部可写/隔离路径常量
             for attr, value in (
                 ("DATA_DIR", env.data_dir),
@@ -361,6 +365,7 @@ def isolated_dashboard_env(
                     na = None
                 if na is not None:
                     for attr, value in (
+                        ("BASE_DIR", env.base_dir),
                         ("NOTE_POOL_CACHE_FILE", env.note_pool_path),
                         ("NOTE_VISUAL_CACHE_FILE", env.note_cache_path),
                         ("NOTE_OVERRIDES_FILE", env.note_ov_path),
@@ -374,6 +379,7 @@ def isolated_dashboard_env(
                     ea = None
                 if ea is not None:
                     for attr, value in (
+                        ("BASE_DIR", env.base_dir),
                         ("EQUIP_POOL_FILE", env.equip_pool_path),
                         ("EQUIP_OVERRIDES_FILE", env.equip_ov_path),
                         ("HUD_CONFIG_FILE", env.hud_cfg_path),
@@ -382,6 +388,8 @@ def isolated_dashboard_env(
                             stack.enter_context(mock.patch.object(ea, attr, value))
                     ea._CACHED_DATA = None
                     ea._CACHED_MTIMES = None
+                    if hasattr(ea, "_CACHED_PATHS"):
+                        ea._CACHED_PATHS = None
 
                 try:
                     import roster_pool as rp
@@ -423,6 +431,8 @@ def isolated_dashboard_env(
                 if ea is not None:
                     ea._CACHED_DATA = None
                     ea._CACHED_MTIMES = None
+                    if hasattr(ea, "_CACHED_PATHS"):
+                        ea._CACHED_PATHS = None
 
 
 @contextlib.contextmanager

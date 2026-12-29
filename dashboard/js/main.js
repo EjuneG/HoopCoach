@@ -14,7 +14,7 @@ import {
   closeOverlayA11y,
   prefersReducedMotion,
 } from "./utils.js";
-import { apiGet, loadCoreData, computeBoxPoolFingerprint, invalidateCompatCache, scheduleCompatPrewarm } from "./api.js";
+import { apiGet, loadCoreData, loadProfilesStatus, switchActiveProfile, computeBoxPoolFingerprint, invalidateCompatCache, scheduleCompatPrewarm } from "./api.js";
 import {
   isCelebrationEnabled,
   setCelebrationEnabled,
@@ -1308,12 +1308,78 @@ function bindEvents() {
   $("btn-live-now")?.addEventListener("click", pollLiveNow);
 }
 
+function renderProfileSwitcher(active, profiles) {
+  const wrap = $("profile-switcher-wrap");
+  const sel = $("profile-select");
+  const pill = $("profile-pill");
+  if (!wrap || !sel || !pill) return;
+  const list = Array.isArray(profiles) ? profiles : [];
+  if (!state.online || list.length === 0) {
+    wrap.style.display = "none";
+    return;
+  }
+  const activeId = (active && active.profile_id) || "default";
+  if (list.length > 1) {
+    sel.innerHTML = list
+      .map((p) => {
+        const pid = String(p.id || "");
+        const label = String(p.display_name || p.role_name || pid || "默认账号");
+        return `<option value="${esc(pid)}"${pid === activeId ? " selected" : ""}>${esc(label)}</option>`;
+      })
+      .join("");
+    sel.value = activeId;
+    sel.style.display = "inline-block";
+    pill.style.display = "none";
+    wrap.style.display = "inline-flex";
+  } else {
+    const only = list[0];
+    const showLabel = String((active && active.display_name) || (only && only.display_name) || "").trim();
+    if (showLabel && ((active && active.role_id) || (only && only.role_id))) {
+      pill.textContent = showLabel;
+      pill.title = `当前账号：${showLabel}`;
+      pill.style.display = "inline-flex";
+      sel.style.display = "none";
+      wrap.style.display = "inline-flex";
+    } else {
+      wrap.style.display = "none";
+    }
+  }
+}
+
+hooks.renderProfileSwitcher = renderProfileSwitcher;
+
+function _bindProfileSwitcher() {
+  const sel = $("profile-select");
+  if (!sel || sel.dataset.bound === "1") return;
+  sel.dataset.bound = "1";
+  sel.addEventListener("change", async () => {
+    const nextId = String(sel.value || "").trim();
+    const prevId = (state.activeProfile && state.activeProfile.profile_id) || "default";
+    if (!nextId || nextId === prevId) return;
+    sel.disabled = true;
+    try {
+      const res = await switchActiveProfile(nextId);
+      const label = (res && res.active && res.active.display_name) || nextId;
+      showNoteUndoToast(`已切换账号：${label}`);
+      setTimeout(() => {
+        window.location.reload();
+      }, 220);
+    } catch (err) {
+      sel.value = prevId;
+      sel.disabled = false;
+      showNoteUndoToast(`切换账号失败：${(err && err.message) || err}`);
+    }
+  });
+}
+
 function _normalizeSyncMeta(meta) {
   if (!meta || typeof meta !== "object") return null;
   return {
     runs_rev: Number(meta.runs_rev || 0),
     battles_rev: Number(meta.battles_rev || 0),
     pools_rev: Number(meta.pools_rev || 0),
+    profile_rev: Number(meta.profile_rev || 0),
+    profile_id: String(meta.profile_id || ""),
     runs_mtime: Number(meta.runs_mtime || 0),
     battles_mtime: Number(meta.battles_mtime || 0),
     pools_mtime: Number(meta.pools_mtime || 0),
@@ -1366,9 +1432,19 @@ async function handleAutoSyncMeta(rawMeta) {
   const runsRevChanged = next.runs_rev > prev.runs_rev;
   const battlesRevChanged = next.battles_rev > prev.battles_rev;
   const poolsRevChanged = next.pools_rev > prev.pools_rev;
+  const profileChanged = (next.profile_rev !== prev.profile_rev) || (next.profile_id && prev.profile_id && next.profile_id !== prev.profile_id);
   const runsChanged = runsRevChanged || (next.runs_mtime > 0 && next.runs_mtime > prev.runs_mtime + 0.001);
   const battlesChanged = battlesRevChanged || (next.battles_mtime > 0 && next.battles_mtime > prev.battles_mtime + 0.001);
   const poolsChanged = poolsRevChanged || (next.pools_mtime > 0 && next.pools_mtime > prev.pools_mtime + 0.001);
+  if (profileChanged) {
+    state.lastSyncMeta = next;
+    await loadProfilesStatus();
+    if (state.online && !state.refreshing) {
+      showNoteUndoToast("检测到账号已切换，正在刷新…");
+      setTimeout(() => window.location.reload(), 220);
+    }
+    return;
+  }
   if (!runsChanged && !battlesChanged && !poolsChanged) {
     return;
   }
@@ -1568,6 +1644,7 @@ function boot() {
   if (requestedView && requestedView !== state.view) {
     switchView(requestedView, { fromHistory: true, scrollTop: true });
   }
+  _bindProfileSwitcher();
   loadCoreData().then(() => {
     if (state.view === "card_swap" && state.online) {
       ensureCardSwapReady({ forceServer: true });

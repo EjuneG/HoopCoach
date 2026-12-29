@@ -183,6 +183,37 @@ class TestTiebaFeedbackUpgrades(unittest.TestCase):
             lc.calc_keep_gold_ev(100, st_store, strategy=store_strat),
             lc.calc_keep_gold_ev(100, st_train, strategy=self.strategy),
         )
+
+        # 5. 商店流自动识别阈值收紧为 >= 3 人：白神(1045) + 仅 1 名商店流队友(1011) 的混编队不误判为商店流
+        st_store_2 = self._make_weekend_state(1002, [1045, 1011, 1030, 1013])
+        arch_store_2 = lc.detect_lineup_archetype(st_store_2, self.strategy)
+        self.assertEqual(arch_store_2["detected_archetype"], "training")
+
+        # 6. 自适应流派（auto）：四流派全自动切换（含实验版扭蛋/小游戏），空阵容安全回落训练流，且透传 _focus_override
+        auto_strat = lc.load_strategy("auto")
+        self.assertTrue(lc.is_auto_strategy(auto_strat))
+        self.assertEqual(lc.resolve_strategy_name("自适应"), "auto")
+        self.assertEqual(lc.resolve_strategy_name("自动"), "auto")
+        self.assertEqual(lc.resolve_strategy_name("auto"), "auto")
+        for st_case, expected_key, expected_arch, expected_exp in (
+            (st_train, "training_flow", "training", False),
+            (st_store_2, "training_flow", "training", False),
+            (st_store, "store_flow", "store", False),
+            (st_gacha, "gacha_flow", "gacha", True),
+            (st_mg, "minigame_flow", "minigame", True),
+            ({}, "training_flow", "training", False),
+        ):
+            resolved = lc.resolve_turn_strategy(auto_strat, st_case)
+            self.assertEqual(resolved.get("_strategy_key"), expected_key)
+            arch_auto = lc.detect_lineup_archetype(st_case or {"exp_round": 6}, auto_strat)
+            self.assertEqual(arch_auto["archetype"], expected_arch)
+            self.assertEqual(arch_auto["is_experimental"], expected_exp)
+
+        auto_with_focus = dict(auto_strat)
+        auto_with_focus["_focus_override"] = (103, 1.35)
+        resolved_focus = lc.resolve_turn_strategy(auto_with_focus, st_store)
+        self.assertEqual(resolved_focus.get("_strategy_key"), "store_flow")
+        self.assertEqual(resolved_focus.get("_focus_override"), (103, 1.35))
         res_store = lc.evaluate_weekend_and_shop(st_store, store_strat)
         res_gacha = lc.evaluate_weekend_and_shop(st_gacha, gacha_strat)
         res_mg = lc.evaluate_weekend_and_shop(st_mg, mg_strat)

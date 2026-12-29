@@ -526,12 +526,16 @@ class TestWinLauncherReadiness(unittest.TestCase):
                 pc.BASE_DIR = orig_base
 
     def test_experimental_strategy_options_and_warning_metadata(self) -> None:
-        """校验控制台四流派选项（含小游戏流）、成熟度标注与实验流派警示元数据闭环。"""
+        """校验控制台自适应+四流派选项（含小游戏流）、成熟度标注与实验流派警示元数据闭环。"""
         opts = dict(win_launcher.STRATEGY_OPTIONS)
         self.assertEqual(
             set(opts.keys()),
-            {"training_flow", "store_flow", "gacha_flow", "minigame_flow"},
+            {"auto", "training_flow", "store_flow", "gacha_flow", "minigame_flow"},
         )
+        self.assertEqual(win_launcher.STRATEGY_OPTIONS[0][0], "auto")
+        self.assertIn("自适应", opts["auto"])
+        self.assertFalse(lc.is_experimental_strategy("auto"))
+        self.assertFalse(lc.is_experimental_strategy(lc.load_strategy("auto")))
         for stable_key in ("training_flow", "store_flow"):
             self.assertIn("已实测", opts[stable_key])
             self.assertNotIn("实验", opts[stable_key])
@@ -652,11 +656,17 @@ class TestWinLauncherReadiness(unittest.TestCase):
                 self.assertEqual(app._header_shell.winfo_reqheight(), hdr_h_before)
                 self.assertEqual(app._ver_wrap.winfo_reqwidth(), ver_w_before)
         finally:
-            app._closing = True
             try:
-                app.root.destroy()
+                app._on_close(force_quit=True)
             except Exception:
-                pass
+                app._closing = True
+                try:
+                    app._cleanup_tk_resources()
+                except Exception:
+                    pass
+            del app
+            import gc
+            gc.collect()
 
     def test_christmas_festival_window_prefs_hat_and_dashboard_assets(self):
         """验证圣诞氛围日期窗口、年度收起记忆、看板娘圣诞帽渲染与作战室静默挂载。"""
@@ -815,11 +825,17 @@ class TestWinLauncherReadiness(unittest.TestCase):
             app._on_enable_all_recs()
             self.assertTrue(all(v.get() for v in app.var_recs.values()))
         finally:
-            app._closing = True
             try:
-                app.root.destroy()
+                app._on_close(force_quit=True)
             except Exception:
-                pass
+                app._closing = True
+                try:
+                    app._cleanup_tk_resources()
+                except Exception:
+                    pass
+            del app
+            import gc
+            gc.collect()
 
     def test_dark_theme_tri_state_palette_persistence_and_live_switch(self) -> None:
         """校验桌面控制台夜间模式三态（跟随系统/浅色/深色）、持久化与零重启实时换肤。"""
@@ -923,11 +939,17 @@ class TestWinLauncherReadiness(unittest.TestCase):
             self.assertEqual(str(app.root.cget("bg")).upper(), light_bg)
             self.assertEqual(win_launcher.THEME["bg"].upper(), light_bg)
         finally:
-            app._closing = True
             try:
-                app.root.destroy()
+                app._on_close(force_quit=True)
             except Exception:
-                pass
+                app._closing = True
+                try:
+                    app._cleanup_tk_resources()
+                except Exception:
+                    pass
+            del app
+            import gc
+            gc.collect()
 
     def test_initial_window_height_tracks_home_tab_only(self) -> None:
         """初始窗高只贴合高频「实时护航」首屏，不被「偏好与工具」多选项反向撑出首页底部空洞。"""
@@ -968,11 +990,17 @@ class TestWinLauncherReadiness(unittest.TestCase):
                     f"初始窗高 {init_h} 应紧贴首页高度 {expected_home_h}，不应被设置页（{chrome_h + settings_h}）撑大",
                 )
             finally:
-                app._closing = True
                 try:
-                    app.root.destroy()
+                    app._on_close(force_quit=True)
                 except Exception:
-                    pass
+                    app._closing = True
+                    try:
+                        app._cleanup_tk_resources()
+                    except Exception:
+                        pass
+                del app
+                import gc
+                gc.collect()
 
     def test_hidpi_pill_height_focus_header_and_card3_status_no_overlap(self) -> None:
         """回归：1.0×/1.5×/1.75× HiDPI 下全页胶囊永不压字、偏科头零裁切零抖动、卡片 3 长提示零撞车。"""
@@ -1066,11 +1094,17 @@ class TestWinLauncherReadiness(unittest.TestCase):
                         app.root.update_idletasks()
                         self.assertEqual(app._scan_status_bar.winfo_manager(), "")
                     finally:
-                        app._closing = True
                         try:
-                            app.root.destroy()
+                            app._on_close(force_quit=True)
                         except Exception:
-                            pass
+                            app._closing = True
+                            try:
+                                app._cleanup_tk_resources()
+                            except Exception:
+                                pass
+                        del app
+                        import gc
+                        gc.collect()
         finally:
             try:
                 restore = tk_mod.Tk()
@@ -1183,11 +1217,17 @@ class TestWinLauncherReadiness(unittest.TestCase):
                 self.assertIs(captured_prev[0], res_high)
                 self.assertIsNone(captured_prev[1])
         finally:
-            app._closing = True
             try:
-                app.root.destroy()
+                app._on_close(force_quit=True)
             except Exception:
-                pass
+                app._closing = True
+                try:
+                    app._cleanup_tk_resources()
+                except Exception:
+                    pass
+            del app
+            import gc
+            gc.collect()
 
     def test_feedback_v2_context_theme_mascot_and_capture(self) -> None:
         """验证 Track C：切窗前 last_active_view_mode 保留、深色态/看板娘/安全抓拍回调透传及策略反馈去串题。"""
@@ -1343,17 +1383,28 @@ class TestWinLauncherReadiness(unittest.TestCase):
                 if isinstance(w, win_launcher._PillButton) and "反馈" in str(getattr(w, "_text", ""))
             ]
             self.assertEqual(len(fb_btns), 1)
-            self.assertEqual(fb_btns[0]._text, "反馈 / 提建议")
+            self.assertEqual(fb_btns[0]._text, "反馈问题")
             self.assertEqual(fb_btns[0]._bg, win_launcher.THEME["feedback_bg"])
+            sponsor_btns = [
+                w for w in ui_app._util_row.winfo_children()
+                if isinstance(w, win_launcher._PillButton) and "支持作者" in str(getattr(w, "_text", ""))
+            ]
+            self.assertEqual(len(sponsor_btns), 1)
             ui_app._apply_theme("dark")
             ui_app.root.update_idletasks()
             self.assertEqual(fb_btns[0]._bg, win_launcher.THEME_DARK["feedback_bg"])
         finally:
-            ui_app._closing = True
             try:
-                ui_app.root.destroy()
+                ui_app._on_close(force_quit=True)
             except Exception:
-                pass
+                ui_app._closing = True
+                try:
+                    ui_app._cleanup_tk_resources()
+                except Exception:
+                    pass
+            del ui_app
+            import gc
+            gc.collect()
 
 
 if __name__ == "__main__":

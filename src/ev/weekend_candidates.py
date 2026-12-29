@@ -112,7 +112,7 @@ def build_weekend_action_candidates(state: dict, strategy: dict, ctx: dict, shop
             strategy=strategy,
             visual_override=call_vis_ovr,
         )
-        g_cap_after = ps_cap + (0 if is_unknown_cfg else resolve_gasha_extra_ps_cap(base_cid, upg_tier, eff_vis_ovr))
+        g_cap_after = max(1, ps_cap + (0 if is_unknown_cfg else resolve_gasha_extra_ps_cap(base_cid, upg_tier, eff_vis_ovr)))
         g_inst_gold = 0 if is_unknown_cfg else calc_gasha_instant_gold(
             cid,
             state,

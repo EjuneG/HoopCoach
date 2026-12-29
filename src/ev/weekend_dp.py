@@ -1180,7 +1180,7 @@ def solve_weekend_dp_routes(
                 if can_direct_wh or pot_pre_wh is not None:
                     best_ev_h = -1e9
                     best_compact_h = ""
-                    sun_wh_ps_floor_store = max(45, sched_ctx["safe_ps_floor"] - 20)
+                    sun_wh_ps_floor_store = 45
                     if can_direct_wh:
                         ps_after_sun_wh = max(0, ps_sun_start - 25)
                         # 周日先买药(上限截断) ➔ 再重打工(-25体)；只有第 1 周商店跨周一不刷新才支持先重打工再买药
@@ -1948,7 +1948,7 @@ def solve_weekend_dp_routes(
             allow_bliz_store_b5 = bool(is_bliz_dp and arch_key_dp == "store")
             if (gold_task_sun_wh_active or allow_bliz_store_b5) and sun_wh_after_work_gold > 0:
                 min_b5_ps = 25 if (gold_task_sun_wh_active and exp_r_dp >= 27) else 40
-                sun_wh_ps_floor_b5 = max(45, sched_ctx["safe_ps_floor"] - 20)
+                sun_wh_ps_floor_b5 = 45
                 b5_cnt_off = 1 if w_mode == "heavy" else 0
                 can_direct_b5 = ps_after_w >= min_b5_ps
                 pot_pre_b5 = None
@@ -3247,7 +3247,7 @@ def solve_weekend_dp_routes(
             elif is_weekday_outing:
                 wh_ps_floor = 35 if (exp_r_wh > 0 and exp_r_wh % 7 == 5) else 48
             elif arch_key_dp in ("gacha", "store"):
-                wh_ps_floor = max(45, sched_ctx["safe_ps_floor"] - 20)
+                wh_ps_floor = 45
             else:
                 wh_ps_floor = max(72, sched_ctx["safe_ps_floor"] + 8)
             ps_after_wh = min(ps_cap, max(0, ps - 25) + active_regen_tonight) if active_regen_tonight > 0 else (ps - 25)

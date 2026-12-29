@@ -23,15 +23,21 @@ if _SRC_DIR not in sys.path:
 
 from platform_compat import BASE_DIR, resolve_game_dirs
 try:
+    from edu_log_parser import extract_role_identity_from_log_file
     import game_constants
     import hud_badges
+    import profile_store
     import storage_io
 except ImportError:  # pragma: no cover
-    from src import game_constants, hud_badges, storage_io
+    from src.edu_log_parser import extract_role_identity_from_log_file
+    from src import game_constants, hud_badges, profile_store, storage_io
 
 GUIDE_DB_FILE = os.path.join(BASE_DIR, "data", "equipment_guide_db.json")
 EQUIP_POOL_FILE = os.path.join(BASE_DIR, "data", "equip_pool.json")
 EQUIP_OVERRIDES_FILE = os.path.join(BASE_DIR, "config", "equip_overrides.json")
+_DEFAULT_BASE_DIR = BASE_DIR
+_DEFAULT_EQUIP_POOL_FILE = EQUIP_POOL_FILE
+_DEFAULT_EQUIP_OVERRIDES_FILE = EQUIP_OVERRIDES_FILE
 EQUIP_POOL_SCHEMA_VERSION = 2
 CHARS_FILE = os.path.join(BASE_DIR, "data", "hoopgirls", "characters.json")
 ICONS_DIR = os.path.join(BASE_DIR, "data", "hoopgirls", "equipment_icons")
@@ -74,7 +80,33 @@ STAT_TIER_SCORE = {
 
 _CACHED_DATA = None
 _CACHED_MTIMES: tuple[float, float, float, float] | None = None
+_CACHED_PATHS: tuple[str, str] | None = None
 _UNSET = object()
+
+
+def _get_equip_pool_file(*, ensure_parent: bool = False) -> str:
+    if EQUIP_POOL_FILE != _DEFAULT_EQUIP_POOL_FILE:
+        return EQUIP_POOL_FILE
+    bdir = BASE_DIR if BASE_DIR != _DEFAULT_BASE_DIR else None
+    return profile_store.get_equip_pool_path(base_dir=bdir, ensure_parent=ensure_parent)
+
+
+def _get_equip_overrides_file(*, ensure_parent: bool = False) -> str:
+    if EQUIP_OVERRIDES_FILE != _DEFAULT_EQUIP_OVERRIDES_FILE:
+        return EQUIP_OVERRIDES_FILE
+    bdir = BASE_DIR if BASE_DIR != _DEFAULT_BASE_DIR else None
+    return profile_store.get_equip_overrides_path(base_dir=bdir, ensure_parent=ensure_parent)
+
+
+def invalidate_profile_caches(_old_id: str = "", _new_id: str = "") -> None:
+    """切号时清空器材顾问内存缓存。"""
+    global _CACHED_DATA, _CACHED_MTIMES, _CACHED_PATHS
+    _CACHED_DATA = None
+    _CACHED_MTIMES = None
+    _CACHED_PATHS = None
+
+
+profile_store.register_profile_change_listener(invalidate_profile_caches)
 
 
 def _file_mtime(path: str) -> float:
@@ -91,11 +123,12 @@ def _atomic_write_json(path: str, payload: Any) -> None:
 def load_equip_overrides() -> dict:
     """读取用户本地手动器材纠偏配置 config/equip_overrides.json（保留云同步 _lww_meta 墓碑）。"""
     default: dict = {"owned_overrides": {}, "excluded_cfg_ids": []}
-    if not os.path.isfile(EQUIP_OVERRIDES_FILE):
+    overrides_file = _get_equip_overrides_file()
+    if not overrides_file or not os.path.isfile(overrides_file):
         return default
     try:
-        with storage_io.path_lock(EQUIP_OVERRIDES_FILE):
-            with open(EQUIP_OVERRIDES_FILE, "r", encoding="utf-8") as f:
+        with storage_io.path_lock(overrides_file):
+            with open(overrides_file, "r", encoding="utf-8") as f:
                 raw = json.load(f)
         if not isinstance(raw, dict):
             return default
@@ -134,10 +167,12 @@ def load_equip_overrides() -> dict:
 
 
 def _save_equip_overrides(data: dict) -> None:
-    global _CACHED_DATA, _CACHED_MTIMES
-    _atomic_write_json(EQUIP_OVERRIDES_FILE, data)
+    global _CACHED_DATA, _CACHED_MTIMES, _CACHED_PATHS
+    overrides_file = _get_equip_overrides_file(ensure_parent=True)
+    _atomic_write_json(overrides_file, data)
     _CACHED_DATA = None
     _CACHED_MTIMES = None
+    _CACHED_PATHS = None
 
 
 def set_equip_override(
@@ -160,7 +195,8 @@ def set_equip_override(
     br = max(0, min(4, int(break_level)))
     aw = max(0, min(3, int(awake_level)))
 
-    with _SYNC_LOCK, storage_io.path_lock(EQUIP_OVERRIDES_FILE):
+    overrides_file = _get_equip_overrides_file(ensure_parent=True)
+    with _SYNC_LOCK, storage_io.path_lock(overrides_file):
         ov = load_equip_overrides()
         owned_map = dict(ov["owned_overrides"])
         excl_set = set(ov["excluded_cfg_ids"])
@@ -201,7 +237,8 @@ def clear_equip_override(cfg_id: int | str) -> dict:
     cfg_str = str(cfg_id).strip()
     if not cfg_str.isdigit():
         return {"ok": False, "error": f"无效器材 ID: {cfg_id}"}
-    with _SYNC_LOCK, storage_io.path_lock(EQUIP_OVERRIDES_FILE):
+    overrides_file = _get_equip_overrides_file(ensure_parent=True)
+    with _SYNC_LOCK, storage_io.path_lock(overrides_file):
         ov = load_equip_overrides()
         owned_map = dict(ov["owned_overrides"])
         excl_set = set(ov["excluded_cfg_ids"])
@@ -342,14 +379,22 @@ def compute_equip_freshness(dirty_events: list[dict], last_sweep_mtime: float = 
 
 def load_equip_data(force_reload: bool = False) -> tuple[dict, dict, dict]:
     """返回 (guide_db, equip_pool, chars_by_id)；equip_pool 已实时叠加 config/equip_overrides.json。"""
-    global _CACHED_DATA, _CACHED_MTIMES
+    global _CACHED_DATA, _CACHED_MTIMES, _CACHED_PATHS
+    equip_pool_file = _get_equip_pool_file()
+    equip_overrides_file = _get_equip_overrides_file()
+    cur_paths = (equip_pool_file, equip_overrides_file)
     cur_mtimes = (
         _file_mtime(GUIDE_DB_FILE),
-        _file_mtime(EQUIP_POOL_FILE),
+        _file_mtime(equip_pool_file),
         _file_mtime(CHARS_FILE),
-        _file_mtime(EQUIP_OVERRIDES_FILE),
+        _file_mtime(equip_overrides_file),
     )
-    if _CACHED_DATA is not None and not force_reload and _CACHED_MTIMES == cur_mtimes:
+    if (
+        _CACHED_DATA is not None
+        and not force_reload
+        and _CACHED_PATHS == cur_paths
+        and _CACHED_MTIMES == cur_mtimes
+    ):
         return _CACHED_DATA
 
     guide_db = {"equipments": {}}
@@ -362,18 +407,19 @@ def load_equip_data(force_reload: bool = False) -> tuple[dict, dict, dict]:
         except Exception as exc:
             storage_io.log_throttled_error("equipment_advisor.load_guide_db", exc, context=GUIDE_DB_FILE)
     raw_equip_pool = {"owned_cards": {}, "borrowed_cards": {}}
-    if os.path.exists(EQUIP_POOL_FILE):
+    if os.path.exists(equip_pool_file):
         try:
-            with open(EQUIP_POOL_FILE, encoding="utf-8") as f:
+            with open(equip_pool_file, encoding="utf-8") as f:
                 loaded_ep = json.load(f)
             if isinstance(loaded_ep, dict):
                 raw_equip_pool = loaded_ep
         except Exception as exc:
-            storage_io.log_throttled_error("equipment_advisor.load_equip_pool", exc, context=EQUIP_POOL_FILE)
+            storage_io.log_throttled_error("equipment_advisor.load_equip_pool", exc, context=equip_pool_file)
     equip_pool = apply_equip_overrides(raw_equip_pool, guide_db)
     chars_by_id = game_constants.load_characters_by_id(path=CHARS_FILE, players_only=True)
     _CACHED_DATA = (guide_db, equip_pool, chars_by_id)
     _CACHED_MTIMES = cur_mtimes
+    _CACHED_PATHS = cur_paths
     return _CACHED_DATA
 
 
@@ -742,8 +788,10 @@ def sync_equip_pool(
     5. new_supactor.json 正向自有补充（绝不做负向排他）
     检测到旧版无 schema_version<2 缓存时自动洗白重建；返回值实时叠加 config/equip_overrides.json。
     """
-    global _CACHED_DATA, _CACHED_MTIMES
-    with _SYNC_LOCK, storage_io.multi_path_lock([EQUIP_POOL_FILE, EQUIP_OVERRIDES_FILE]):
+    global _CACHED_DATA, _CACHED_MTIMES, _CACHED_PATHS
+    equip_pool_file = _get_equip_pool_file(ensure_parent=True)
+    equip_overrides_file = _get_equip_overrides_file()
+    with _SYNC_LOCK, storage_io.multi_path_lock([equip_pool_file, equip_overrides_file]):
         active_docs_dir, active_log_dir = _resolve_equip_sync_dirs(docs_dir=docs_dir, log_dir=log_dir)
         has_valid_docs = bool(active_docs_dir and os.path.isdir(active_docs_dir))
         has_valid_logs = bool(active_log_dir and os.path.isdir(active_log_dir))
@@ -758,11 +806,11 @@ def sync_equip_pool(
             "dirty_events": [],
             "last_authoritative_sweep_mtime": 0.0,
         }
-        has_existing_cache = os.path.exists(EQUIP_POOL_FILE)
+        has_existing_cache = os.path.exists(equip_pool_file)
         prev_serialized: Optional[str] = None
         if has_existing_cache:
             try:
-                with open(EQUIP_POOL_FILE, "r", encoding="utf-8") as f:
+                with open(equip_pool_file, "r", encoding="utf-8") as f:
                     loaded = json.load(f)
                 if isinstance(loaded, dict):
                     cached.update(loaded)
@@ -801,9 +849,23 @@ def sync_equip_pool(
         borrow_nick_by_cid: dict[int, str] = {}
         last_loadout: list = list(cached.get("last_edu_supactor") or []) if not effective_force else []
 
+        bdir_override = BASE_DIR if BASE_DIR != _DEFAULT_BASE_DIR else None
+        active_role_id = profile_store.get_active_role_id(base_dir=bdir_override)
+        is_primary_active = profile_store.is_primary_profile(base_dir=bdir_override)
+        filter_logs_by_role = bool(
+            active_role_id
+            and (
+                len(profile_store.list_profiles(base_dir=bdir_override)) > 1
+                or bool(profile_store.get_primary_role_id(base_dir=bdir_override))
+            )
+        )
         if has_valid_docs:
             for ob_path in sorted(glob.glob(os.path.join(active_docs_dir, "ob_*"))):
                 if not os.path.isdir(ob_path):
+                    continue
+                ob_name = os.path.basename(ob_path)
+                ob_eid = ob_name[3:].strip() if ob_name.startswith("ob_") else ""
+                if active_role_id and ob_eid and ob_eid != active_role_id:
                     continue
                 ns_file = os.path.join(ob_path, "new_supactor.json")
                 if os.path.isfile(ns_file):
@@ -857,6 +919,16 @@ def sync_equip_pool(
             str(k): dict(v) for k, v in (cached.get("borrowed_cards") or {}).items() if isinstance(v, dict)
         }
         scanned_logs: dict[str, dict] = {} if effective_force else dict(cached.get("scanned_logs") or {})
+        role_skipped_logs: dict[str, dict] = (
+            {}
+            if effective_force
+            else (
+                dict(cached.get("role_skipped_logs") or {})
+                if isinstance(cached.get("role_skipped_logs"), dict)
+                else {}
+            )
+        )
+        had_role_skipped_key = "role_skipped_logs" in cached
         dirty_events: list[dict] = [] if effective_force else [
             dict(ev) for ev in (cached.get("dirty_events") or []) if isinstance(ev, dict)
         ]
@@ -892,6 +964,16 @@ def sync_equip_pool(
                     continue
                 if not effective_force and scanned_logs.get(log_name) == log_sig:
                     continue
+                skipped_sig = {**log_sig, "role": active_role_id} if filter_logs_by_role else None
+                if filter_logs_by_role:
+                    if not effective_force and role_skipped_logs.get(log_name) == skipped_sig:
+                        continue
+                    log_ident = extract_role_identity_from_log_file(lp, max_lines=6000)
+                    log_rid = str(log_ident.get("role_id") or "").strip()
+                    if (log_rid and log_rid != active_role_id) or (not log_rid and not is_primary_active):
+                        role_skipped_logs[log_name] = skipped_sig
+                        continue
+                    role_skipped_logs.pop(log_name, None)
                 try:
                     parsed = _scan_single_equip_log(lp, log_name, st.st_mtime, id_to_name)
                     scanned_logs[log_name] = log_sig
@@ -1038,6 +1120,8 @@ def sync_equip_pool(
         }
         if isinstance(cached.get("authoritative_sweep_owned_ids"), list) and last_sweep_mtime > 0.0:
             raw_result["authoritative_sweep_owned_ids"] = list(cached["authoritative_sweep_owned_ids"])
+        if role_skipped_logs or had_role_skipped_key:
+            raw_result["role_skipped_logs"] = role_skipped_logs
         should_write = bool(effective_force or not has_existing_cache or prev_serialized is None)
         if not should_write:
             try:
@@ -1046,9 +1130,10 @@ def sync_equip_pool(
                 should_write = True
         if should_write:
             try:
-                _atomic_write_json(EQUIP_POOL_FILE, raw_result)
+                _atomic_write_json(equip_pool_file, raw_result)
                 _CACHED_DATA = None
                 _CACHED_MTIMES = None
+                _CACHED_PATHS = None
             except Exception:
                 pass
         return apply_equip_overrides(raw_result, guide_db)
@@ -1067,11 +1152,13 @@ def merge_visual_equip_scan(
       核销未见 SSR 幽灵卡并更新 `last_authoritative_sweep_mtime`，将新鲜度切换至 🟢 `verified`；
       未滑完时仅做纯增量正向合入，绝不误删未滑到的卡。
     """
-    global _CACHED_DATA, _CACHED_MTIMES
-    target_file = pool_file or EQUIP_POOL_FILE
+    global _CACHED_DATA, _CACHED_MTIMES, _CACHED_PATHS
+    equip_pool_file = _get_equip_pool_file(ensure_parent=pool_file is None)
+    equip_overrides_file = _get_equip_overrides_file()
+    target_file = pool_file or equip_pool_file
     now_ts = round(time.time(), 3)
 
-    with _SYNC_LOCK, storage_io.multi_path_lock([target_file, EQUIP_POOL_FILE, EQUIP_OVERRIDES_FILE]):
+    with _SYNC_LOCK, storage_io.multi_path_lock([target_file, equip_pool_file, equip_overrides_file]):
         guide_db, _, _ = load_equip_data()
         eq_map = guide_db.get("equipments") or {}
         id_to_meta: dict[int, dict] = {}
@@ -1215,9 +1302,10 @@ def merge_visual_equip_scan(
         raw["last_visual_scan_ts"] = now_ts
 
         _atomic_write_json(target_file, raw)
-        if os.path.abspath(target_file) == os.path.abspath(EQUIP_POOL_FILE):
+        if os.path.abspath(target_file) == os.path.abspath(equip_pool_file):
             _CACHED_DATA = None
             _CACHED_MTIMES = None
+            _CACHED_PATHS = None
 
         return {
             "ok": True,
@@ -1242,11 +1330,13 @@ def merge_visual_borrow_lenders(
     - 严禁将任何借用卡写入或修改 `owned_cards`！
     - 仅更新顶层 `borrow_lenders[cfg_id]`（最多保留每卡前 12 位高练度大佬）及非自有参考 `borrowed_cards[cfg_id]`。
     """
-    global _CACHED_DATA, _CACHED_MTIMES
-    target_file = pool_file or EQUIP_POOL_FILE
+    global _CACHED_DATA, _CACHED_MTIMES, _CACHED_PATHS
+    equip_pool_file = _get_equip_pool_file(ensure_parent=pool_file is None)
+    equip_overrides_file = _get_equip_overrides_file()
+    target_file = pool_file or equip_pool_file
     now_ts = round(time.time(), 3)
 
-    with _SYNC_LOCK, storage_io.multi_path_lock([target_file, EQUIP_POOL_FILE, EQUIP_OVERRIDES_FILE]):
+    with _SYNC_LOCK, storage_io.multi_path_lock([target_file, equip_pool_file, equip_overrides_file]):
         guide_db, _, _ = load_equip_data()
         eq_map = guide_db.get("equipments") or {}
         id_to_meta: dict[int, dict] = {}
@@ -1384,9 +1474,10 @@ def merge_visual_borrow_lenders(
         raw["last_borrow_lender_scan_ts"] = now_ts
 
         _atomic_write_json(target_file, raw)
-        if os.path.abspath(target_file) == os.path.abspath(EQUIP_POOL_FILE):
+        if os.path.abspath(target_file) == os.path.abspath(equip_pool_file):
             _CACHED_DATA = None
             _CACHED_MTIMES = None
+            _CACHED_PATHS = None
 
         return {
             "ok": True,

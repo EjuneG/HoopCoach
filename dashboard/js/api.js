@@ -163,6 +163,8 @@ export async function loadCoreData(opts = {}) {
           runs_rev: Number(m.runs_rev || 0),
           battles_rev: Number(m.battles_rev || 0),
           pools_rev: Number(m.pools_rev || 0),
+          profile_rev: Number(m.profile_rev || 0),
+          profile_id: String(m.profile_id || ""),
           runs_mtime: Number(m.runs_mtime || 0),
           battles_mtime: Number(m.battles_mtime || 0),
           pools_mtime: Number(m.pools_mtime || 0),
@@ -243,10 +245,40 @@ export async function loadCoreData(opts = {}) {
     }).catch(() => {});
     hooks.startLiveKeepAlive?.();
     loadCloudSyncStatus();
+    loadProfilesStatus();
   } else {
     const panel = $("cloud-sync-panel");
     if (panel) panel.classList.add("hidden");
+    const wrap = $("profile-switcher-wrap");
+    if (wrap) wrap.style.display = "none";
   }
+}
+
+export async function loadProfilesStatus() {
+  try {
+    const data = await apiGet("/api/profiles");
+    if (data && data.ok) {
+      state.activeProfile = data.active || null;
+      state.profiles = Array.isArray(data.profiles) ? data.profiles : [];
+      hooks.renderProfileSwitcher?.(state.activeProfile, state.profiles);
+    }
+  } catch (_) {}
+}
+
+export async function switchActiveProfile(profileId) {
+  const resp = await fetch("/api/profiles/switch", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    cache: "no-store",
+    body: JSON.stringify({ profile_id: String(profileId || "") }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data || !data.ok) {
+    throw new Error((data && data.error) || `HTTP ${resp.status}`);
+  }
+  state.activeProfile = data.active || null;
+  state.profiles = Array.isArray(data.profiles) ? data.profiles : [];
+  return data;
 }
 
 export async function loadCloudSyncStatus() {

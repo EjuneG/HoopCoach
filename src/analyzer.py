@@ -24,9 +24,16 @@ from coach_catalogs import (
     is_blizzard_chapter,
     resolve_blizzard_gashapon_base_id,
 )
-from edu_log_parser import parse_train_cmd_block  # noqa: F401 (re-export 兼容)
+from edu_log_parser import (
+    extract_role_identity_from_log_file,
+    parse_train_cmd_block,  # noqa: F401 (re-export 兼容)
+)
 from platform_compat import BASE_DIR, resolve_game_dirs
 from run_replayer import inspect_log_prefix_boundary, iter_compact_runs_from_log_file
+try:
+    import profile_store
+except ImportError:  # pragma: no cover
+    from src import profile_store
 try:
     import storage_io
 except ImportError:  # pragma: no cover
@@ -39,6 +46,49 @@ RUNS_DIR = os.path.join(BASE_DIR, "data", "runs")
 ARCHIVE_DIR = os.path.join(RUNS_DIR, "archive")
 MANIFEST_PATH = os.path.join(RUNS_DIR, "archive_manifest.json")
 OUT_PATH = os.path.join(RUNS_DIR, "detailed_runs.json")
+_INITIAL_RUNS_DIR = RUNS_DIR
+_INITIAL_ARCHIVE_DIR = ARCHIVE_DIR
+_INITIAL_MANIFEST_PATH = MANIFEST_PATH
+_INITIAL_OUT_PATH = OUT_PATH
+
+
+def _runs_paths_are_overridden() -> bool:
+    return (
+        RUNS_DIR != _INITIAL_RUNS_DIR
+        or ARCHIVE_DIR != _INITIAL_ARCHIVE_DIR
+        or MANIFEST_PATH != _INITIAL_MANIFEST_PATH
+        or OUT_PATH != _INITIAL_OUT_PATH
+    )
+
+
+def _resolve_runs_paths(
+    profile_id: str | None = None,
+    *,
+    base_dir: str | None = None,
+    ensure_dirs: bool = False,
+) -> tuple[str, str, str, str]:
+    """动态解析指定（或当前激活）账号的 runs/archive/manifest/detailed_runs 路径，兼容测试 monkeypatch。"""
+    if _runs_paths_are_overridden() and profile_id is None and base_dir is None:
+        runs_dir = RUNS_DIR
+        arch_dir = ARCHIVE_DIR if ARCHIVE_DIR != _INITIAL_ARCHIVE_DIR else os.path.join(runs_dir, "archive")
+        manifest_path = (
+            MANIFEST_PATH
+            if MANIFEST_PATH != _INITIAL_MANIFEST_PATH
+            else os.path.join(runs_dir, "archive_manifest.json")
+        )
+        out_path = OUT_PATH if OUT_PATH != _INITIAL_OUT_PATH else os.path.join(runs_dir, "detailed_runs.json")
+    else:
+        runs_dir = profile_store.get_runs_dir(
+            profile_id=profile_id,
+            base_dir=base_dir,
+            ensure_parent=ensure_dirs,
+        )
+        arch_dir = os.path.join(runs_dir, "archive")
+        manifest_path = os.path.join(runs_dir, "archive_manifest.json")
+        out_path = os.path.join(runs_dir, "detailed_runs.json")
+    if ensure_dirs:
+        os.makedirs(arch_dir, exist_ok=True)
+    return runs_dir, arch_dir, manifest_path, out_path
 
 BUILDING_NAMES = {
     0: "周六加训",
@@ -1278,9 +1328,13 @@ def build_single_run_archive(
     crit_maxed_by_t12 = sum(1 for tn in equip_max_turns.values() if tn <= 12)
     crit_maxed_by_t15 = sum(1 for tn in equip_max_turns.values() if tn <= 15)
 
+    run_my_eid = str(item.get("my_eid") or "").strip()
+    run_role_name = str(item.get("role_name") or "").strip()
+
     summary = {
         "seq_no": seq_no,
         "run_id": run_id,
+        "my_eid": run_my_eid,
         "chapter_cfg_id": ch_id,
         "season_id": season_id,
         "log": item["log"],
@@ -1357,6 +1411,8 @@ def build_single_run_archive(
         "note_extra_scenario_trigger_stars": note_cold_resist["extra_trigger_stars"],
         "note_extra_scenario_trigger_count": note_cold_resist["extra_trigger_count"],
     }
+    if run_role_name:
+        summary["role_name"] = run_role_name
     if is_blizz:
         b_lvs = final_st.get("building_levels") or {}
         m_lvs = final_st.get("building_levels_by_mat") or {}
@@ -1526,10 +1582,11 @@ def _is_plausible_archived_run(arch_data: dict) -> bool:
     return True
 
 
-def _load_manifest() -> dict:
-    if os.path.exists(MANIFEST_PATH):
+def _load_manifest(manifest_path: str | None = None) -> dict:
+    mp = manifest_path if manifest_path is not None else _resolve_runs_paths()[2]
+    if os.path.exists(mp):
         try:
-            with open(MANIFEST_PATH, "r", encoding="utf-8") as f:
+            with open(mp, "r", encoding="utf-8") as f:
                 return json.load(f)
         except Exception:
             pass
@@ -1615,21 +1672,83 @@ def _compute_seg_sig(seg_text: str) -> str:
     return f"{len(seg_text)}:{hashlib.sha1(seg_text.encode('utf-8', errors='ignore')).hexdigest()[:16]}"
 
 
+def _canonical_bucket_pid(
+    profile_id: str | None,
+    *,
+    base_dir: str | None = None,
+) -> str:
+    if profile_id is None:
+        raw = profile_store.get_active_profile_id(base_dir=base_dir)
+    else:
+        raw = str(profile_id).strip() or profile_store.DEFAULT_PROFILE_ID
+    if profile_store.is_primary_profile(raw, base_dir=base_dir):
+        return profile_store.DEFAULT_PROFILE_ID
+    norm = profile_store.normalize_role_id(raw)
+    return norm or profile_store.DEFAULT_PROFILE_ID
+
+
+def _make_profile_run_bucket(
+    pid: str,
+    *,
+    override_mode: bool,
+    base_dir: str | None,
+    force_rebuild: bool,
+) -> dict:
+    if override_mode:
+        runs_dir, arch_dir, manifest_path, out_path = _resolve_runs_paths(ensure_dirs=False)
+    else:
+        runs_dir, arch_dir, manifest_path, out_path = _resolve_runs_paths(
+            profile_id=pid,
+            base_dir=base_dir,
+            ensure_dirs=False,
+        )
+    manifest = _load_manifest(manifest_path)
+    prev_runs_order = list(manifest.get("runs_order") or [])
+    prev_schema_matched = (manifest.get("schema_version") == MANIFEST_SCHEMA_VERSION) and not force_rebuild
+    prev_runs_meta_by_id: dict[str, dict] = {}
+    if prev_schema_matched:
+        for rm in manifest.get("runs_meta") or []:
+            if isinstance(rm, dict) and rm.get("run_id"):
+                prev_runs_meta_by_id[str(rm["run_id"])] = rm
+    return {
+        "pid": pid,
+        "runs_dir": runs_dir,
+        "arch_dir": arch_dir,
+        "manifest_path": manifest_path,
+        "out_path": out_path,
+        "manifest": manifest,
+        "prev_runs_order": prev_runs_order,
+        "prev_schema_matched": prev_schema_matched,
+        "prev_runs_meta_by_id": prev_runs_meta_by_id,
+        "all_summaries": [],
+        "runs_order": [],
+        "runs_meta": [],
+        "already_kept_ids": set(),
+        "touched": False,
+        "dirs_created": False,
+    }
+
+
 def extract_all_runs(
     strategy_name: str = "auto",
     force_rebuild: bool = False,
     log_dir: str | None = None,
+    profile_id: str | None = None,
+    base_dir: str | None = None,
 ) -> list[dict]:
     """
-    真·按文件增量同步全部已完赛对局：
-    - 对 (mtime, size) 未变化的历史日志，连 open().read() 都不调用，直接从 data/runs/archive/<run_id>.json 秒读
+    真·按文件增量同步全部已完赛对局（支持多账号物理分桶）：
+    - 对 (mtime, size) 未变化的历史日志，连 open().read() 都不调用，直接从归档秒读
     - 仅当存在新日志或正在写入的最新日志时，只读取从最后一个未完结/变更日志起的尾部 1~2 个文件
+    - 无 `my_eid` 历史日志/归档归入主账号 `data/runs/`；副账号自动分桶至 `data/profiles/<eid>/runs/`
     """
     with _EXTRACT_LOCK:
         return _extract_all_runs_locked(
             strategy_name=strategy_name,
             force_rebuild=force_rebuild,
             log_dir=log_dir,
+            profile_id=profile_id,
+            base_dir=base_dir,
         )
 
 
@@ -1637,22 +1756,56 @@ def _extract_all_runs_locked(
     strategy_name: str = "auto",
     force_rebuild: bool = False,
     log_dir: str | None = None,
+    profile_id: str | None = None,
+    base_dir: str | None = None,
 ) -> list[dict]:
     active_log_dir = _resolve_active_log_dir(log_dir)
     if not active_log_dir or not os.path.isdir(active_log_dir):
         raise FileNotFoundError(
             f"游戏日志目录无效或未绑定：{active_log_dir!r}。请先在桌面控制台选择《篮球少女》游戏目录。"
         )
-    os.makedirs(ARCHIVE_DIR, exist_ok=True)
-    manifest = _load_manifest()
-    prev_runs_order = list(manifest.get("runs_order") or [])
-    prev_schema_matched = (manifest.get("schema_version") == MANIFEST_SCHEMA_VERSION) and not force_rebuild
+    override_mode = _runs_paths_are_overridden() and profile_id is None and base_dir is None
+    active_pid = (
+        profile_store.DEFAULT_PROFILE_ID
+        if override_mode
+        else _canonical_bucket_pid(profile_id, base_dir=base_dir)
+    )
+
+    buckets: dict[str, dict] = {}
+
+    def _get_bucket(pid: str, *, ensure_dirs: bool = False) -> dict:
+        key = profile_store.DEFAULT_PROFILE_ID if override_mode else _canonical_bucket_pid(pid, base_dir=base_dir)
+        bk = buckets.get(key)
+        if bk is None:
+            bk = _make_profile_run_bucket(
+                key,
+                override_mode=override_mode,
+                base_dir=base_dir,
+                force_rebuild=force_rebuild,
+            )
+            buckets[key] = bk
+        if ensure_dirs and not bk["dirs_created"]:
+            os.makedirs(bk["arch_dir"], exist_ok=True)
+            bk["dirs_created"] = True
+        return bk
+
+    primary_bk = _get_bucket(profile_store.DEFAULT_PROFILE_ID, ensure_dirs=True)
+    active_bk = primary_bk if active_pid == profile_store.DEFAULT_PROFILE_ID else _get_bucket(active_pid, ensure_dirs=True)
+
+    # 预加载已有副账号桶（仅在非 override 模式下按已有注册表加载，绝不主动创建 data/profiles/）
+    if not override_mode:
+        reg_state = profile_store.load_profiles_state(base_dir=base_dir)
+        prim_rid = str(reg_state.get("primary_role_id") or "")
+        for rid in (reg_state.get("profiles") or {}):
+            norm_rid = profile_store.normalize_role_id(rid)
+            if norm_rid and (not prim_rid or norm_rid != prim_rid):
+                cand_runs = profile_store.get_runs_dir(profile_id=norm_rid, base_dir=base_dir, ensure_parent=False)
+                if os.path.isdir(cand_runs):
+                    _get_bucket(norm_rid, ensure_dirs=False)
+
+    manifest = primary_bk["manifest"]
+    prev_schema_matched = primary_bk["prev_schema_matched"]
     prev_log_meta = dict(manifest.get("log_meta") or {}) if prev_schema_matched else {}
-    prev_runs_meta_by_id: dict[str, dict] = {}
-    if prev_schema_matched:
-        for rm in manifest.get("runs_meta") or []:
-            if isinstance(rm, dict) and rm.get("run_id"):
-                prev_runs_meta_by_id[str(rm["run_id"])] = rm
 
     if manifest.get("schema_version") != MANIFEST_SCHEMA_VERSION:
         # 协议解析/归档规则升级：清空 log_meta 强制重算当前现存日志，
@@ -1670,7 +1823,7 @@ def _extract_all_runs_locked(
         key=lambda p: (os.path.getmtime(p), os.path.basename(p)),
     )
     log_path_by_name: dict[str, str] = {}
-    cur_log_meta = {}
+    cur_log_meta: dict[str, dict] = {}
     changed_logs = set()
     for lp in logs:
         bn = os.path.basename(lp)
@@ -1697,14 +1850,26 @@ def _extract_all_runs_locked(
                     meta["tail_sha1"] = t_sha
                 except OSError:
                     pass
+            # 复用未变化日志已缓存的角色身份元数据，避免重复打开历史大日志
+            if "role_id" in old_m:
+                meta["role_id"] = str(old_m.get("role_id") or "")
+            if "role_name" in old_m:
+                meta["role_name"] = str(old_m.get("role_name") or "")
+            if "profile_id" in old_m:
+                meta["profile_id"] = str(old_m.get("profile_id") or "")
         cur_log_meta[bn] = meta
 
-    # 快速通道 1：无任何日志变更时直接返回 detailed_runs.json
-    if not changed_logs and not force_rebuild and os.path.exists(OUT_PATH) and manifest.get("runs_order"):
+    # 快速通道 1：无任何日志变更时直接返回目标账号 detailed_runs.json
+    if (
+        not changed_logs
+        and not force_rebuild
+        and os.path.exists(active_bk["out_path"])
+        and active_bk["manifest"].get("runs_order")
+    ):
         try:
-            with open(OUT_PATH, "r", encoding="utf-8") as f:
+            with open(active_bk["out_path"], "r", encoding="utf-8") as f:
                 cached_runs = json.load(f)
-            if len(cached_runs) == len(manifest["runs_order"]):
+            if len(cached_runs) == len(active_bk["manifest"]["runs_order"]):
                 return sorted(cached_runs, key=lambda r: r.get("seq_no", 0))
         except Exception:
             pass
@@ -1714,8 +1879,8 @@ def _extract_all_runs_locked(
         changed_logs
         and not force_rebuild
         and prev_schema_matched
-        and os.path.exists(OUT_PATH)
-        and manifest.get("runs_order")
+        and os.path.exists(active_bk["out_path"])
+        and active_bk["manifest"].get("runs_order")
         and set(cur_log_meta.keys()) == set(prev_log_meta.keys())
     ):
         pure_non_settling_append = True
@@ -1745,11 +1910,11 @@ def _extract_all_runs_locked(
                 break
         if pure_non_settling_append:
             try:
-                with open(OUT_PATH, "r", encoding="utf-8") as f:
+                with open(active_bk["out_path"], "r", encoding="utf-8") as f:
                     cached_runs = json.load(f)
-                if len(cached_runs) == len(manifest["runs_order"]):
+                if len(cached_runs) == len(active_bk["manifest"]["runs_order"]):
                     manifest["log_meta"] = cur_log_meta
-                    storage_io.atomic_write_json(MANIFEST_PATH, manifest, indent=2, ensure_ascii=False)
+                    storage_io.atomic_write_json(primary_bk["manifest_path"], manifest, indent=2, ensure_ascii=False)
                     return sorted(cached_runs, key=lambda r: r.get("seq_no", 0))
             except Exception:
                 pass
@@ -1763,7 +1928,8 @@ def _extract_all_runs_locked(
     # 计算需要真正打开读取的最小日志集合：支持跨 3+ 文件续玩拼接，确保不丢弃前驱开局或中间段
     log_basenames = [os.path.basename(lp) for lp in logs]
     bn_to_idx = {bn: i for i, bn in enumerate(log_basenames)}
-    if not force_rebuild and manifest.get("runs_meta"):
+    all_existing_runs_meta = [rm for bk in buckets.values() for rm in (bk["manifest"].get("runs_meta") or [])]
+    if not force_rebuild and all_existing_runs_meta:
         first_dirty_idx = len(logs)
         for idx_l, bn in enumerate(log_basenames):
             if bn in changed_logs:
@@ -1786,7 +1952,7 @@ def _extract_all_runs_locked(
                         break
 
             # 若已有跨多文件归档局的结尾落入脏区，同步把起局日志拉入脏区
-            for rm in manifest.get("runs_meta", []):
+            for rm in all_existing_runs_meta:
                 end_i = bn_to_idx.get(rm.get("end_log", ""))
                 start_i = bn_to_idx.get(rm.get("log", ""))
                 if end_i is not None and end_i >= first_dirty_idx and start_i is not None:
@@ -1796,34 +1962,65 @@ def _extract_all_runs_locked(
     else:
         dirty_log_set = set(log_basenames)
 
-    all_summaries = []
-    runs_order = []
-    runs_meta = []
+    # 1. 先按账号桶复用 dirty_log_set 之前所有完全静止的历史归档（零大文件 IO）
+    for bk in list(buckets.values()):
+        for rm in bk["manifest"].get("runs_meta", []):
+            if rm["log"] not in dirty_log_set and rm["end_log"] not in dirty_log_set:
+                arch_file = os.path.join(bk["arch_dir"], f"{rm['run_id']}.json")
+                if os.path.exists(arch_file):
+                    try:
+                        with open(arch_file, "r", encoding="utf-8") as af:
+                            arch_data = json.load(af)
+                        if not _is_plausible_archived_run(arch_data):
+                            continue
+                        summ = {
+                            k: v
+                            for k, v in arch_data.items()
+                            if k not in _SUMMARY_STRIP_DETAIL_KEYS
+                        }
+                        summ["seq_no"] = len(bk["all_summaries"]) + 1
+                        bk["all_summaries"].append(summ)
+                        bk["runs_order"].append(rm["run_id"])
+                        bk["runs_meta"].append(rm)
+                        bk["already_kept_ids"].add(rm["run_id"])
+                    except Exception:
+                        pass
 
-    # 1. 先直接复用 dirty_log_set 之前所有完全静止的历史归档（零大文件 IO）
-    for rm in manifest.get("runs_meta", []):
-        if rm["log"] not in dirty_log_set and rm["end_log"] not in dirty_log_set:
-            arch_file = os.path.join(ARCHIVE_DIR, f"{rm['run_id']}.json")
-            if os.path.exists(arch_file):
-                try:
-                    with open(arch_file, "r", encoding="utf-8") as af:
-                        arch_data = json.load(af)
-                    if not _is_plausible_archived_run(arch_data):
-                        continue
-                    summ = {
-                        k: v
-                        for k, v in arch_data.items()
-                        if k not in _SUMMARY_STRIP_DETAIL_KEYS
-                    }
-                    summ["seq_no"] = len(all_summaries) + 1
-                    all_summaries.append(summ)
-                    runs_order.append(rm["run_id"])
-                    runs_meta.append(rm)
-                except Exception:
-                    pass
+    # 为 dirty_log_set 中的日志文件流式提取权威账号身份 (role_id, role_name) 并按需注册（绝不强制切号）
+    log_identities: dict[str, dict[str, str]] = {}
+    for lp in logs:
+        bn = os.path.basename(lp)
+        if bn not in dirty_log_set:
+            continue
+        cached_m = cur_log_meta.get(bn) or {}
+        if not force_rebuild and bn not in changed_logs and "role_id" in cached_m:
+            ident = {
+                "role_id": str(cached_m.get("role_id") or ""),
+                "role_name": str(cached_m.get("role_name") or ""),
+            }
+        else:
+            ident = extract_role_identity_from_log_file(lp)
+            cur_log_meta[bn]["role_id"] = ident["role_id"]
+            cur_log_meta[bn]["role_name"] = ident["role_name"]
+        rid = str(ident.get("role_id") or "").strip()
+        rname = str(ident.get("role_name") or "").strip()
+        if rid and not override_mode:
+            rec = profile_store.record_seen_profile(
+                rid,
+                rname,
+                source="analyzer",
+                base_dir=base_dir,
+                auto_switch=False,
+            )
+            tpid = str(rec.get("profile_id") or profile_store.DEFAULT_PROFILE_ID)
+        elif rid:
+            tpid = profile_store.DEFAULT_PROFILE_ID
+        else:
+            tpid = profile_store.DEFAULT_PROFILE_ID
+        cur_log_meta[bn]["profile_id"] = tpid
+        log_identities[bn] = {"role_id": rid, "role_name": rname, "profile_id": tpid}
 
-    # 2. 仅对尾部 dirty_log_set 执行逐行流式过滤 + 单局即时归档与释放（严禁整文件 f.read() 与全量段驻留内存）
-    already_kept_ids = set(runs_order)
+    # 2. 仅对尾部 dirty_log_set 执行逐行流式过滤 + 单局即时归档与分桶落盘（严禁整文件 f.read()）
     pending_run: dict | None = None
 
     def _flush_pending_run() -> None:
@@ -1838,16 +2035,27 @@ def _extract_all_runs_locked(
             else f"{cur_item['log']}#{cur_item['run_index']}"
         )
         run_id = sanitize_run_id(log_tag)
-        if run_id in already_kept_ids:
+        start_ident = log_identities.get(cur_item["log"]) or {}
+        end_ident = log_identities.get(cur_item["end_log"]) or {}
+        run_my_eid = str(start_ident.get("role_id") or end_ident.get("role_id") or "").strip()
+        run_role_name = str(start_ident.get("role_name") or end_ident.get("role_name") or "").strip()
+        target_pid = (
+            profile_store.DEFAULT_PROFILE_ID
+            if override_mode
+            else profile_store.resolve_profile_id_for_role(run_my_eid, base_dir=base_dir)
+        )
+        bk = _get_bucket(target_pid, ensure_dirs=True)
+        bk["touched"] = True
+        if run_id in bk["already_kept_ids"]:
             return
-        arch_file = os.path.join(ARCHIVE_DIR, f"{run_id}.json")
+        arch_file = os.path.join(bk["arch_dir"], f"{run_id}.json")
         involved_changed = (cur_item["log"] in changed_logs) or (cur_item["end_log"] in changed_logs)
         seg_text = "\n".join(cur_item["chunks"])
         cur_item["chunks"] = []
         seg_sig = _compute_seg_sig(seg_text)
-        prev_rm = prev_runs_meta_by_id.get(run_id) if prev_schema_matched else None
+        prev_rm = bk["prev_runs_meta_by_id"].get(run_id) if bk["prev_schema_matched"] else None
         can_reuse_settled = bool(
-            prev_schema_matched
+            bk["prev_schema_matched"]
             and cur_item["has_settled"]
             and prev_rm
             and prev_rm.get("seg_sig") == seg_sig
@@ -1860,26 +2068,32 @@ def _extract_all_runs_locked(
                     arch_data = json.load(af)
                 if not _is_plausible_archived_run(arch_data):
                     raise ValueError("implausible archived run")
+                # 补齐旧归档中缺失的 my_eid / role_name（不强行重算老局）
+                if run_my_eid and str(arch_data.get("my_eid") or "") != run_my_eid:
+                    arch_data["my_eid"] = run_my_eid
+                    if run_role_name and not arch_data.get("role_name"):
+                        arch_data["role_name"] = run_role_name
+                    storage_io.atomic_write_json(arch_file, arch_data, indent=2, ensure_ascii=False)
                 summ = {
                     k: v
                     for k, v in arch_data.items()
                     if k not in _SUMMARY_STRIP_DETAIL_KEYS
                 }
-                summ["seq_no"] = len(all_summaries) + 1
-                all_summaries.append(summ)
-                runs_order.append(run_id)
-                runs_meta.append({
+                summ["seq_no"] = len(bk["all_summaries"]) + 1
+                bk["all_summaries"].append(summ)
+                bk["runs_order"].append(run_id)
+                bk["runs_meta"].append({
                     "run_id": run_id,
                     "log": cur_item["log"],
                     "end_log": cur_item["end_log"],
                     "seg_sig": seg_sig,
                 })
-                already_kept_ids.add(run_id)
+                bk["already_kept_ids"].add(run_id)
                 return
             except Exception:
                 pass
 
-        seq_no = len(all_summaries) + 1
+        seq_no = len(bk["all_summaries"]) + 1
         res_built = build_single_run_archive(
             {
                 "log": cur_item["log"],
@@ -1887,6 +2101,8 @@ def _extract_all_runs_locked(
                 "run_index": cur_item["run_index"],
                 "seg": seg_text,
                 "has_settled": cur_item["has_settled"],
+                "my_eid": run_my_eid,
+                "role_name": run_role_name,
             },
             seq_no,
             lc,
@@ -1900,15 +2116,15 @@ def _extract_all_runs_locked(
         summ = res_built["summary"]
         detail = res_built["detail"]
         storage_io.atomic_write_json(arch_file, detail, indent=2, ensure_ascii=False)
-        all_summaries.append(summ)
-        runs_order.append(run_id)
-        runs_meta.append({
+        bk["all_summaries"].append(summ)
+        bk["runs_order"].append(run_id)
+        bk["runs_meta"].append({
             "run_id": run_id,
             "log": cur_item["log"],
             "end_log": cur_item["end_log"],
             "seg_sig": seg_sig,
         })
-        already_kept_ids.add(run_id)
+        bk["already_kept_ids"].add(run_id)
 
     for lp in logs:
         bn = os.path.basename(lp)
@@ -1948,98 +2164,139 @@ def _extract_all_runs_locked(
 
     _flush_pending_run()
 
-    # 3. 兜底召回：扫描 ARCHIVE_DIR 中尚未登记、且原始日志已不在当前 Logs/ 目录下的合法历史归档
-    #    （修复旧版 schema v4 升级清空 runs_meta 或跨机迁入 archive/ 导致的老战绩丢失；
-    #      若原始日志仍在当前 Logs/ 目录，则严格以 Step 2 最新解析结果为准，不复活被淘汰的假局）
+    # 3. 各账号桶各自兜底召回本桶 archive/ 中尚未登记、且原始日志已不在当前 Logs/ 目录下的合法历史归档
     cur_log_names = set(log_basenames)
-    seen_ids = set(runs_order)
-    for arch_fp in sorted(glob.glob(os.path.join(ARCHIVE_DIR, "*.json"))):
-        try:
-            with open(arch_fp, "r", encoding="utf-8") as af:
-                arch_data = json.load(af)
-        except Exception:
-            continue
-        rid = str(arch_data.get("run_id") or os.path.splitext(os.path.basename(arch_fp))[0])
-        if not rid or rid in seen_ids:
-            continue
-        arch_log = str(arch_data.get("log") or "")
-        arch_end_log = str(arch_data.get("end_log") or arch_log)
-        if (arch_log and arch_log in cur_log_names) or (arch_end_log and arch_end_log in cur_log_names):
-            continue
-        if not _is_plausible_archived_run(arch_data):
-            continue
-        summ = {
-            k: v
-            for k, v in arch_data.items()
-            if k not in _SUMMARY_STRIP_DETAIL_KEYS
-        }
-        summ["run_id"] = rid
-        all_summaries.append(summ)
-        runs_order.append(rid)
-        runs_meta.append({"run_id": rid, "log": arch_log, "end_log": arch_end_log})
-        seen_ids.add(rid)
+    for bk in buckets.values():
+        seen_ids = set(bk["runs_order"])
+        if os.path.isdir(bk["arch_dir"]):
+            for arch_fp in sorted(glob.glob(os.path.join(bk["arch_dir"], "*.json"))):
+                try:
+                    with open(arch_fp, "r", encoding="utf-8") as af:
+                        arch_data = json.load(af)
+                except Exception:
+                    continue
+                rid = str(arch_data.get("run_id") or os.path.splitext(os.path.basename(arch_fp))[0])
+                if not rid or rid in seen_ids:
+                    continue
+                arch_log = str(arch_data.get("log") or "")
+                arch_end_log = str(arch_data.get("end_log") or arch_log)
+                if (arch_log and arch_log in cur_log_names) or (arch_end_log and arch_end_log in cur_log_names):
+                    continue
+                if not _is_plausible_archived_run(arch_data):
+                    continue
+                summ = {
+                    k: v
+                    for k, v in arch_data.items()
+                    if k not in _SUMMARY_STRIP_DETAIL_KEYS
+                }
+                summ["run_id"] = rid
+                summ.setdefault("my_eid", "")
+                bk["all_summaries"].append(summ)
+                bk["runs_order"].append(rid)
+                bk["runs_meta"].append({"run_id": rid, "log": arch_log, "end_log": arch_end_log})
+                seen_ids.add(rid)
 
-    # 统一按真实对局时间升序重排并重编 seq_no，保证历史召回局与新解析局时间线一致
-    if all_summaries:
-        combined = list(zip(all_summaries, runs_order, runs_meta))
-        combined.sort(
-            key=lambda t: _parse_archive_sort_key(
-                t[1],
-                t[2].get("log", "") or t[0].get("log", ""),
-                end_log=t[2].get("end_log", "") or t[0].get("end_log", ""),
-                run_index=int(t[0].get("run_index") or 0),
-                ended_at=str(t[0].get("ended_at") or ""),
-                started_at=str(t[0].get("started_at") or ""),
+        # 统一按真实对局时间升序重排并重编 seq_no，保证历史召回局与新解析局时间线一致
+        if bk["all_summaries"]:
+            combined = list(zip(bk["all_summaries"], bk["runs_order"], bk["runs_meta"]))
+            combined.sort(
+                key=lambda t: _parse_archive_sort_key(
+                    t[1],
+                    t[2].get("log", "") or t[0].get("log", ""),
+                    end_log=t[2].get("end_log", "") or t[0].get("end_log", ""),
+                    run_index=int(t[0].get("run_index") or 0),
+                    ended_at=str(t[0].get("ended_at") or ""),
+                    started_at=str(t[0].get("started_at") or ""),
+                )
             )
-        )
-        all_summaries = []
-        runs_order = []
-        runs_meta = []
-        for idx_s, (summ, rid, rm) in enumerate(combined, start=1):
-            summ["seq_no"] = idx_s
-            all_summaries.append(summ)
-            runs_order.append(rid)
-            runs_meta.append(rm)
+            bk["all_summaries"] = []
+            bk["runs_order"] = []
+            bk["runs_meta"] = []
+            for idx_s, (summ, rid, rm) in enumerate(combined, start=1):
+                summ["seq_no"] = idx_s
+                bk["all_summaries"].append(summ)
+                bk["runs_order"].append(rid)
+                bk["runs_meta"].append(rm)
 
-    # 防护：schema 升级/全量重算若意外得到 0 局，但磁盘上原先已有归档，
-    # 禁止用空结果覆盖，避免并发扫描或日志目录异常把战绩表清空。
-    if not all_summaries and prev_runs_order and force_rebuild:
-        raise RuntimeError(
-            f"全量重算未解析到任何完赛局（日志目录共 {len(logs)} 个文件），已保留原有 {len(prev_runs_order)} 局归档未覆盖。"
-        )
+        # 防护：schema 升级/全量重算若意外得到 0 局，但磁盘上原先已有归档，
+        # 禁止用空结果覆盖，避免并发扫描或日志目录异常把战绩表清空。
+        if not bk["all_summaries"] and bk["prev_runs_order"] and force_rebuild and bk["pid"] == active_bk["pid"]:
+            raise RuntimeError(
+                f"全量重算未解析到任何完赛局（日志目录共 {len(logs)} 个文件），已保留原有 {len(bk['prev_runs_order'])} 局归档未覆盖。"
+            )
 
-    sorted_by_rank = sorted(all_summaries, key=lambda r: r["final_rank"], reverse=True)
-    should_write_out = True
-    if os.path.exists(OUT_PATH):
-        try:
-            with open(OUT_PATH, "r", encoding="utf-8") as f:
-                existing_runs = json.load(f)
-            if existing_runs == sorted_by_rank:
-                should_write_out = False
-        except Exception:
-            pass
-    if should_write_out:
-        storage_io.atomic_write_json(OUT_PATH, sorted_by_rank, indent=2, ensure_ascii=False)
+        is_primary_bk = bk["pid"] == primary_bk["pid"]
+        is_active_bk = bk["pid"] == active_bk["pid"]
+        if not (is_primary_bk or is_active_bk or bk["touched"] or bk["runs_order"] or os.path.exists(bk["manifest_path"])):
+            continue
 
-    manifest["schema_version"] = MANIFEST_SCHEMA_VERSION
-    manifest["log_meta"] = cur_log_meta
-    manifest["runs_order"] = runs_order
-    manifest["runs_meta"] = runs_meta
-    storage_io.atomic_write_json(MANIFEST_PATH, manifest, indent=2, ensure_ascii=False)
+        os.makedirs(bk["arch_dir"], exist_ok=True)
+        sorted_by_rank = sorted(bk["all_summaries"], key=lambda r: r["final_rank"], reverse=True)
+        should_write_out = True
+        if os.path.exists(bk["out_path"]):
+            try:
+                with open(bk["out_path"], "r", encoding="utf-8") as f:
+                    existing_runs = json.load(f)
+                if existing_runs == sorted_by_rank:
+                    should_write_out = False
+            except Exception:
+                pass
+        if should_write_out:
+            storage_io.atomic_write_json(bk["out_path"], sorted_by_rank, indent=2, ensure_ascii=False)
 
-    return all_summaries
+        bk_manifest = bk["manifest"]
+        bk_manifest["schema_version"] = MANIFEST_SCHEMA_VERSION
+        if is_primary_bk:
+            bk_manifest["log_meta"] = cur_log_meta
+        else:
+            bk_manifest["log_meta"] = {
+                bn: m for bn, m in cur_log_meta.items() if m.get("profile_id") == bk["pid"]
+            }
+        bk_manifest["runs_order"] = bk["runs_order"]
+        bk_manifest["runs_meta"] = bk["runs_meta"]
+        storage_io.atomic_write_json(bk["manifest_path"], bk_manifest, indent=2, ensure_ascii=False)
+
+    return active_bk["all_summaries"]
 
 
-def load_archived_run(run_offset: int = 1) -> dict | None:
-    """直接从增量归档库读取倒数第 run_offset 局的完整明细（自动触发毫秒级增量同步）。"""
-    runs = extract_all_runs()
+def load_detailed_runs(
+    profile_id: str | None = None,
+    *,
+    base_dir: str | None = None,
+) -> list[dict]:
+    """直接读取指定（或当前激活）账号已落盘的 `detailed_runs.json`（零日志重扫）。"""
+    _, _, _, out_path = _resolve_runs_paths(profile_id=profile_id, base_dir=base_dir, ensure_dirs=False)
+    if not os.path.exists(out_path):
+        return []
+    try:
+        with open(out_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            for r in data:
+                if isinstance(r, dict):
+                    r.setdefault("my_eid", "")
+            return data
+    except Exception:
+        pass
+    return []
+
+
+def load_archived_run(
+    run_offset: int = 1,
+    *,
+    profile_id: str | None = None,
+    base_dir: str | None = None,
+) -> dict | None:
+    """直接从增量归档库读取指定（或当前激活）账号倒数第 run_offset 局的完整明细（自动触发毫秒级增量同步）。"""
+    runs = extract_all_runs(profile_id=profile_id, base_dir=base_dir)
     if not runs:
         return None
     by_time = sorted(runs, key=lambda r: r["seq_no"])
     idx = max(0, len(by_time) - max(1, int(run_offset)))
     target = by_time[idx]
     run_id = target.get("run_id") or sanitize_run_id(target["log_tag"])
-    arch_file = os.path.join(ARCHIVE_DIR, f"{run_id}.json")
+    _, arch_dir, _, _ = _resolve_runs_paths(profile_id=profile_id, base_dir=base_dir, ensure_dirs=False)
+    arch_file = os.path.join(arch_dir, f"{run_id}.json")
     if os.path.exists(arch_file):
         with open(arch_file, "r", encoding="utf-8") as f:
             return json.load(f)

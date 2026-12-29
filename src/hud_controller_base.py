@@ -33,9 +33,10 @@ try:
     import crowd_dict
     import game_constants
     import hud_badges
+    import profile_store
     import storage_io
 except ImportError:  # pragma: no cover
-    from src import crowd_dict, game_constants, hud_badges, storage_io
+    from src import crowd_dict, game_constants, hud_badges, profile_store, storage_io
 
 
 # ── 长按蓄力解锁拖动状态机常量（Windows Tk & Linux GTK 双端共享）──
@@ -348,6 +349,78 @@ class HUDControllerBase:
         self._remote_banner_state: Optional[dict] = None
         self._remote_banner_shown_since: dict[str, float] = {}
         self._remote_banner_dismissed_keys: set[str] = set()
+        self._profile_revision: int = hud_badges.get_profile_revision_safe()
+        self._active_profile_id: str = self._safe_active_profile_id()
+        self._last_profile_notice_key: str = ""
+        self._active_profile_info: Optional[dict] = None
+
+    @staticmethod
+    def _safe_active_profile_id() -> str:
+        try:
+            return str(profile_store.get_active_profile_id() or profile_store.DEFAULT_PROFILE_ID)
+        except Exception:
+            return "default"
+
+    @staticmethod
+    def _safe_active_profile_info() -> Optional[dict]:
+        try:
+            info = profile_store.get_active_profile_info()
+            return dict(info) if isinstance(info, dict) else None
+        except Exception:
+            return None
+
+    def _on_profile_changed(self, old_profile_id: str, new_profile_id: str, info: Optional[dict]) -> None:
+        """账号切换钩子（供子类按需覆写刷新本地渲染缓存）。"""
+        return None
+
+    def _clear_profile_scoped_caches(self) -> None:
+        """账号切换后清空本地池/选人/角标缓存，防止旧账号推荐串场。"""
+        self._last_note_adv = None
+        self._last_pregame_card = None
+        self._last_note_scan_badge = ""
+        self._last_note_scan_status = ""
+        self._active_badge_specs = []
+        self._live_scan_sig = None
+
+    def _sync_profile_state_if_changed(self, state: Optional[dict] = None) -> bool:
+        """感知外部/跨进程账号切换（按 profile_store 修订号与 active_profile_id 双校验）。"""
+        cur_rev = hud_badges.get_profile_revision_safe()
+        cur_pid = self._safe_active_profile_id()
+        prev_rev = int(getattr(self, "_profile_revision", -1))
+        prev_pid = str(getattr(self, "_active_profile_id", "") or "")
+
+        changed = False
+        pid_changed = bool(prev_pid) and cur_pid != prev_pid
+        if (cur_rev >= 0 and cur_rev != prev_rev) or pid_changed:
+            self._profile_revision = cur_rev
+            self._active_profile_id = cur_pid
+            info = self._safe_active_profile_info()
+            self._active_profile_info = info
+            if prev_rev >= 0 and pid_changed:
+                changed = True
+                self._clear_profile_scoped_caches()
+                try:
+                    self._on_profile_changed(prev_pid, cur_pid, info)
+                except Exception:
+                    pass
+                if info is not None:
+                    notice = hud_badges.build_profile_switch_notice_payload(info, revision=cur_rev)
+                    if notice is not None:
+                        nkey = str(notice.get("key") or "")
+                        self._last_profile_notice_key = nkey
+                        self.set_remote_update_banner(notice)
+
+        if isinstance(state, dict):
+            ext_info = state.get("active_profile_info")
+            if isinstance(ext_info, dict) and ext_info:
+                self._active_profile_info = dict(ext_info)
+            ext_notice = state.get("profile_notice")
+            if isinstance(ext_notice, dict) and ext_notice.get("kind"):
+                nkey = str(ext_notice.get("key") or "").strip()
+                if nkey and nkey != getattr(self, "_last_profile_notice_key", ""):
+                    self._last_profile_notice_key = nkey
+                    self.set_remote_update_banner(ext_notice)
+        return changed
 
     # ── 回调解析助手（显式注入优先，回退 hud_badges 注册表） ──
 
@@ -728,6 +801,7 @@ class HUDControllerBase:
         self._in_scene_refresh = True
         try:
             self._last_state = state
+            self._sync_profile_state_if_changed(state)
             self._consume_crowd_events(state)
             real_mode = self._compute_view_mode(state)
             mode = self._resolve_effective_view_mode(real_mode, state)
@@ -925,7 +999,11 @@ class HUDControllerBase:
             if urgency not in ("high", "urgent", "critical"):
                 ttl = self.REMOTE_UPDATE_NORMAL_TTL_SEC
         elif kind == "notice":
-            ttl = self.REMOTE_NOTICE_TTL_SEC
+            custom_ttl = st.get("ttl_sec")
+            try:
+                ttl = float(custom_ttl) if custom_ttl is not None and float(custom_ttl) > 0 else self.REMOTE_NOTICE_TTL_SEC
+            except (TypeError, ValueError):
+                ttl = self.REMOTE_NOTICE_TTL_SEC
 
         if ttl is not None and key:
             ts = time.monotonic() if now is None else float(now)
@@ -951,6 +1029,8 @@ class HUDControllerBase:
             self._hide_live_scan_badge()
             self._live_scan_sig = None
             return False
+
+        self._sync_profile_state_if_changed(getattr(self, "_last_state", None))
 
         prev_bounds = (
             self._is_live_scan_badge_visible(),

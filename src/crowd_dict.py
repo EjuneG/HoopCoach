@@ -74,6 +74,22 @@ _APP_VERSION_RE = re.compile(r"^v?([0-9]{1,2}\.[0-9]{1,3}\.[0-9]{1,3}(?:[-+][A-Z
 _SEMVER_CORE_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)")
 _POS_INT_STR_RE = re.compile(r"^[1-9][0-9]{0,8}$")
 _OBS_KEY_RE = re.compile(r"^(?:store|gasha|event|state|equip|unknown):[a-z0-9_]{1,16}:[0-9]{1,12}$")
+_POLLUTED_GASHA_HASH_PLACEHOLDER_RE = re.compile(r"#\s*[3彐][0oO]|[3彐][0oO][0-9彐oO]{3}")
+_POLLUTED_GASHA_CODE_ONLY_RE = re.compile(r"^[#\s0-9彐oO+\-._]+$")
+
+# 已被 EV 与静态逻辑实装的白神(1045) 0★ 四大特供 + 2★ 超·白神特制饮料(30063)；
+# 暂未完全实锤的 2★ 白神其余三项(30057/30059/30061)刻意保留不跳过，便于众包顺手收齐。
+KNOWN_SHIRAKAMI_STORE_IDS: frozenset[int] = frozenset(
+    list(range(30001, 30008))
+    + list(range(30015, 30022))
+    + list(range(30029, 30036))
+    + list(range(30043, 30050))
+    + [30063]
+)
+APPROX_GASHA_OCR_REASONS: frozenset[str] = frozenset({
+    "generic_rand_stat_fallback",
+    "recommended_two_stats_approx",
+})
 
 OBSERVE_TOP_ALLOWED_KEYS = frozenset({
     "schema",
@@ -1409,6 +1425,77 @@ def invert_floor_mult_interval(
     return (lo, hi)
 
 
+def invert_split_floor_interval(
+    obs: int,
+    ppa_pct: int,
+    eff66_pct: int = 0,
+    den: int = 100,
+) -> Optional[tuple[int, int]]:
+    """
+    精确反解雪原商店分开 `floor` 公式：
+        `base + (base * ppa_pct) // den + (base * eff66_pct) // den == obs`
+    的全部正整数 `base` 闭区间 `[lo, hi]`：
+    - 当 `eff66_pct == 0` 时与 `invert_floor_mult_interval(obs, den + ppa_pct, den)` 完全等价；
+    - 因左侧对正整数 `base` 严格单调递增，解集必为空或连续正整数区间，直接在 O(1) 候选窗口精确回代求 `[lo, hi]`。
+    """
+    if not (
+        _is_strict_int(obs)
+        and _is_strict_int(ppa_pct)
+        and _is_strict_int(eff66_pct)
+        and _is_strict_int(den)
+    ):
+        return None
+    if obs <= 0 or ppa_pct < 0 or eff66_pct < 0 or den <= 0:
+        return None
+    if eff66_pct == 0:
+        return invert_floor_mult_interval(obs, den + ppa_pct, den)
+    tot_num = den + ppa_pct + eff66_pct
+    # 数学上下界：tot_num*b/den - 2 < f(b) <= tot_num*b/den
+    b_min = max(1, (obs * den) // tot_num)
+    b_max = ((obs + 2) * den) // tot_num + 2
+    hits: list[int] = []
+    for b in range(b_min, b_max + 1):
+        val = b + (b * ppa_pct) // den + (b * eff66_pct) // den
+        if val == obs:
+            hits.append(b)
+        elif val > obs and hits:
+            break
+    if not hits:
+        return None
+    return (hits[0], hits[-1])
+
+
+def is_approx_gasha_ocr_reason(reason: Any) -> bool:
+    """判定扭蛋 OCR 命中规则是否属于近似兜底（仅允许本地估值，严禁以 gold 污染公共词典）。"""
+    r = str(reason or "").strip().lower()
+    if not r:
+        return False
+    return (r in APPROX_GASHA_OCR_REASONS) or r.endswith("_approx") or r.endswith("_fallback")
+
+
+def is_polluted_gasha_ocr_title(title: Any, cfg_id: Optional[int] = None) -> bool:
+    """
+    拦截 HUD 未知占位贴纸自遮挡污染的扭蛋 OCR 标题（如 `# 30319` / `# 彐0彐13` / `彐0彐04` / `彐01 2 1` / `30303`）：
+    - 命中 `# 30xxx`、`30xxx`、`彐0xxx` 等编号占位模式 -> True；
+    - 去除空白后包含当前 5 位以上 `cfg_id` -> True；
+    - 整串仅由数字/`#`/`彐`/`oO`/`+` 等编号占位符组成 -> True；
+    - 保留含普通英文的路径/Token/UID 交给后续隐私门禁 2 精确拦截与记账，绝不混淆两道防线。
+    """
+    s = str(title or "").strip()
+    if not s:
+        return False
+    compact = re.sub(r"\s+", "", s)
+    if not compact:
+        return False
+    if _POLLUTED_GASHA_HASH_PLACEHOLDER_RE.search(compact):
+        return True
+    if _is_strict_int(cfg_id) and cfg_id >= 10000 and str(cfg_id) in compact:
+        return True
+    if _POLLUTED_GASHA_CODE_ONLY_RE.fullmatch(s) and any(ch.isdigit() or ch == "彐" for ch in compact):
+        return True
+    return False
+
+
 def intersect_intervals(
     intervals: list[tuple[int, int]],
 ) -> tuple[str, Optional[tuple[int, int]]]:
@@ -1919,7 +2006,12 @@ def _extract_prop_max_deltas(event: dict) -> dict[str, int]:
 
 
 def _extract_ps_and_clean(event: dict, state: Optional[dict]) -> tuple[int, Optional[int], Optional[int], Optional[int], bool]:
-    """提取体力变动与顶格/零底截断判定：变动体力 `ps_after >= ps_cap` 或 `ps_after <= 0` 判 `clean_ps = False`。"""
+    """
+    提取体力变动与顶格/零底截断判定：
+    - 若本局尚未从权威日志确认 `ps_max`（`ps_max_confirmed=False`），保守按 120 顶格拦截（防真实上限 120 玩家漏穿默认 130）；
+    - `ps_delta == 0` 且当前体力已达/超过有效上限（满体喝药）同样判 `clean_ps = False`，防误报 `ps_zero_expected`；
+    - 变动体力 `ps_after >= eff_cap` 或 `ps_after <= 0` 判 `clean_ps = False`。
+    """
     ps_before = event.get("ps_before")
     ps_after = event.get("ps_after")
     ps_cap = event.get("ps_cap_after", event.get("ps_cap"))
@@ -1930,6 +2022,18 @@ def _extract_ps_and_clean(event: dict, state: Optional[dict]) -> tuple[int, Opti
     pa_i = int(ps_after) if _is_strict_int(ps_after) else None
     cap_i = int(ps_cap) if _is_strict_int(ps_cap) else None
 
+    if "ps_max_confirmed" in event:
+        ps_cap_confirmed = bool(event.get("ps_max_confirmed"))
+    elif isinstance(state, dict) and "_ps_max_confirmed" in state:
+        ps_cap_confirmed = bool(state.get("_ps_max_confirmed"))
+    else:
+        ps_cap_confirmed = False
+
+    if ps_cap_confirmed:
+        eff_cap = cap_i
+    else:
+        eff_cap = min(cap_i, 120) if cap_i is not None else 120
+
     if _is_strict_int(event.get("ps_delta")):
         ps_delta = int(event["ps_delta"])
     elif pb_i is not None and pa_i is not None:
@@ -1938,13 +2042,20 @@ def _extract_ps_and_clean(event: dict, state: Optional[dict]) -> tuple[int, Opti
         ps_delta = 0
 
     if ps_delta == 0:
+        # 满体（含未确认上限时的 >=120）或缺少体位信息时，0 增量不能视为干净样本
+        if pb_i is None or pa_i is None or eff_cap is None:
+            return 0, pb_i, pa_i, cap_i, False
+        if pb_i >= eff_cap or pa_i >= eff_cap:
+            return 0, pb_i, pa_i, cap_i, False
         return 0, pb_i, pa_i, cap_i, True
 
     clean_ps = True
-    if pa_i is None or cap_i is None:
+    if pa_i is None or eff_cap is None:
         clean_ps = False
     else:
-        if pa_i <= 0 or pa_i >= cap_i:
+        if pa_i <= 0 or pa_i >= eff_cap:
+            clean_ps = False
+        elif not ps_cap_confirmed and pb_i is not None and pb_i >= eff_cap:
             clean_ps = False
     return ps_delta, pb_i, pa_i, cap_i, clean_ps
 
@@ -2470,6 +2581,8 @@ class CrowdDictObserver:
             if not _is_strict_int(raw_iid) or raw_iid <= 0:
                 continue
             iid = int(raw_iid)
+            if iid in KNOWN_SHIRAKAMI_STORE_IDS:
+                continue
             if fam == "blizzard" and iid in cc.BLIZZARD_STORE_ITEM_CATALOG:
                 continue
             if fam == "ch5" and iid in cc.STORE_ITEM_CATALOG:
@@ -2519,6 +2632,8 @@ class CrowdDictObserver:
         if not _is_strict_int(raw_iid) or raw_iid <= 0:
             return []
         iid = int(raw_iid)
+        if iid in KNOWN_SHIRAKAMI_STORE_IDS:
+            return []
         fam = _resolve_chapter_family(event, state)
         lineup = _extract_lineup_ids(event, state)
         round_num = event.get("round", (state or {}).get("round") if isinstance(state, dict) else None)
@@ -2608,14 +2723,16 @@ class CrowdDictObserver:
         ppa_bucket, ppa_pct, bucket_unambiguous = _resolve_store_ppa_bucket_and_pct(
             event, state, fam, eff_meta
         )
-        stat_mult_num = (100 + ppa_pct + eff66_s2) if fam == "blizzard" else 100
+        eff_ppa_for_stat = ppa_pct if fam == "blizzard" else 0
+        eff66_for_stat = eff66_s2 if fam == "blizzard" else 0
+        stat_mult_num = (100 + eff_ppa_for_stat + eff66_for_stat) if fam == "blizzard" else 100
         ps_mult_num = (100 + eff66_s2) if fam == "blizzard" else 100
         mult_den = 100
 
         pos_stats = {k: v for k, v in stat_deltas.items() if v > 0}
         neg_stats = {k: v for k, v in stat_deltas.items() if v < 0}
 
-        # 反算属性区间（仅当 clean_stat=True 且无负属性扣减）
+        # 反算属性区间（仅当 clean_stat=True 且无负属性扣减；雪原严格走分开 floor 公式）
         inferred_mode: Optional[str] = None
         inferred_stat: Optional[int] = None
         stat_base_iv: Optional[tuple[int, int]] = None
@@ -2625,10 +2742,13 @@ class CrowdDictObserver:
                 st_k, st_d = next(iter(pos_stats.items()))
                 inferred_mode = "single"
                 inferred_stat = st_k
-                stat_base_iv = invert_floor_mult_interval(st_d, stat_mult_num, mult_den)
+                stat_base_iv = invert_split_floor_interval(st_d, eff_ppa_for_stat, eff66_for_stat, mult_den)
             elif len(pos_stats) in (2, 5, 6):
                 inferred_mode = {2: "multi", 5: "all_5", 6: "all_6"}[len(pos_stats)]
-                ivs = [invert_floor_mult_interval(d, stat_mult_num, mult_den) for d in pos_stats.values()]
+                ivs = [
+                    invert_split_floor_interval(d, eff_ppa_for_stat, eff66_for_stat, mult_den)
+                    for d in pos_stats.values()
+                ]
                 if all(iv is not None for iv in ivs):
                     st_status, inter_iv = intersect_intervals([iv for iv in ivs if iv is not None])
                     if st_status in ("UNIQUE", "NARROW_RANGE") and inter_iv is not None:
@@ -2674,7 +2794,11 @@ class CrowdDictObserver:
                 if mode == "single":
                     exp_stat = int(static_meta["stat"])
                     exp_base = int(static_meta["gain"])
-                    exp_eff = (exp_base * stat_mult_num) // mult_den
+                    exp_eff = (
+                        cc.calc_blizzard_store_boosted(exp_base, eff_ppa_for_stat, eff66_pct=eff66_for_stat)
+                        if fam == "blizzard"
+                        else exp_base
+                    )
                     if len(pos_stats) == 1 and exp_stat in pos_stats:
                         obs_v = pos_stats[exp_stat]
                         if stat_base_iv is None or not (stat_base_iv[0] <= exp_base <= stat_base_iv[1]):
@@ -2701,7 +2825,11 @@ class CrowdDictObserver:
                 else:
                     exp_cnt = 6 if mode == "all_6" else 5
                     exp_per = int(static_meta["per_stat"])
-                    exp_eff = (exp_per * stat_mult_num) // mult_den
+                    exp_eff = (
+                        cc.calc_blizzard_store_boosted(exp_per, eff_ppa_for_stat, eff66_pct=eff66_for_stat)
+                        if fam == "blizzard"
+                        else exp_per
+                    )
                     # 要求全部 6 维都明确 < 1200 且 < prop_max，避免部分维度顶格误报
                     props_after = _to_int_stat_map(event.get("props_after")) or (
                         _to_int_stat_map(state.get("props")) if isinstance(state, dict) else {}
@@ -3214,6 +3342,14 @@ class CrowdDictObserver:
         cid = int(raw_cid)
         fam = _resolve_chapter_family(event, state)
         trans_list = _extract_int_list(event.get("trans_id_list"), max_len=6)
+
+        # 防自污染与近似模板降级双门禁：拒绝 HUD 占位符脏标题（# 30xxx / 彐0xxx）及近似兜底映射上报 gold
+        raw_title = event.get("title")
+        raw_reason = event.get("reason")
+        if is_polluted_gasha_ocr_title(raw_title, cfg_id=cid):
+            return []
+        if is_approx_gasha_ocr_reason(raw_reason):
+            return []
 
         # 静态表已收录的无需再报 OCR 补录
         if fam == "blizzard" and 30000 <= cid <= 39999:

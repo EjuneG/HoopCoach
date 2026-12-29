@@ -821,6 +821,70 @@ class TestFeedbackV2DesktopDialogTk(unittest.TestCase):
             m_tk_win.assert_called_once()
             m_run_win.assert_not_called()
 
+    def test_feedback_cooldown_notice_and_sponsor_dialog_qr_fallback(self) -> None:
+        # 1. 本地赞赏码探测应定位到 packaging/assets/site/wechat_reward.jpg
+        qr_path = ir.resolve_sponsor_qr_path(ROOT_DIR)
+        self.assertTrue(qr_path.endswith(os.path.join("assets", "site", "wechat_reward.jpg")))
+        self.assertTrue(os.path.isfile(qr_path))
+
+        # 2. 手动反馈弹窗展示业余维护降温声明 + 感谢卡含赞赏按钮；auto_error 模式不展示降温声明
+        dlg_manual = ir.open_feedback_dialog(self.root, is_dark=False)
+        try:
+            st = dlg_manual.feedback_state
+            self.assertIsNotNone(st["lbl_maint_notice"])
+            self.assertIn("业余", str(st["lbl_maint_notice"].cget("text")))
+            self.assertIsNotNone(st["btn_suc_sponsor"])
+            self.assertIn("咖啡", str(st["btn_suc_sponsor"].cget("text")))
+        finally:
+            dlg_manual.feedback_state.clear()
+            dlg_manual._feedback_img_refs.clear()
+            dlg_manual.destroy()
+            gc.collect()
+
+        dlg_err = ir.open_feedback_dialog(
+            self.root,
+            auto_error_banner="检测到运行异常，请一键上报",
+            initial_category="crash",
+            is_dark=True,
+        )
+        try:
+            self.assertIsNone(dlg_err.feedback_state["lbl_maint_notice"])
+        finally:
+            dlg_err.feedback_state.clear()
+            dlg_err._feedback_img_refs.clear()
+            dlg_err.destroy()
+            gc.collect()
+
+        # 3. 共享赞赏弹窗：有图模式（暗色）+ 缺图优雅回退官网 #support（亮色）
+        dlg_qr = ir.open_sponsor_dialog(self.root, is_dark=True, qr_image_path=qr_path, grab_modal=False)
+        try:
+            sp = dlg_qr.sponsor_state
+            self.assertTrue(sp["is_dark"])
+            self.assertEqual(sp["qr_path"], qr_path)
+            if Image is not None:
+                self.assertTrue(sp["has_qr_image"])
+                self.assertIsNone(sp["btn_fallback_page"])
+        finally:
+            dlg_qr.sponsor_state.clear()
+            dlg_qr._sponsor_img_refs.clear()
+            dlg_qr.destroy()
+            gc.collect()
+
+        dlg_fb = ir.open_sponsor_dialog(self.root, is_dark=False, qr_image_path="", grab_modal=False)
+        try:
+            sp_fb = dlg_fb.sponsor_state
+            self.assertFalse(sp_fb["has_qr_image"])
+            self.assertIsNotNone(sp_fb["btn_fallback_page"])
+            self.assertEqual(sp_fb["sponsor_page_url"], ir.SPONSOR_PAGE_URL_DEFAULT)
+            with mock.patch.object(ir.webbrowser, "open") as m_open:
+                sp_fb["btn_fallback_page"].invoke()
+                m_open.assert_called_once_with(ir.SPONSOR_PAGE_URL_DEFAULT)
+        finally:
+            dlg_fb.sponsor_state.clear()
+            dlg_fb._sponsor_img_refs.clear()
+            dlg_fb.destroy()
+            gc.collect()
+
 
 if __name__ == "__main__":
     unittest.main()

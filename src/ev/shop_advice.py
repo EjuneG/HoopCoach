@@ -57,6 +57,7 @@ from .shop_core import (
     arashiyama_restock_bonus_pct,
     calc_arashiyama_bundle_restock_bonus,
     calc_arashiyama_item_chain_metrics,
+    calc_arashiyama_item_restock_step_probs,
     calc_hinata_buy3_rebate,
     calc_shop_bond_item_ev,
     calc_shop_stat_item_ev,
@@ -439,7 +440,10 @@ def _build_arashi_shelf_restock_plan(
     if not cands:
         return [], 0
 
-    full_need = sum(int(c["price"]) * (1 + min(int(c["rem_i"]), max_slots)) for c in cands)
+    full_need = sum(
+        int(c["price"]) * (max(1, int(c.get("count", 1) or 1)) + min(int(c["rem_i"]), max_slots))
+        for c in cands
+    )
     is_gold_tight = (not prof.get("has_hk2")) and (total_budget < full_need)
     if is_gold_tight:
         cands.sort(key=lambda c: (1 if c["cat"] == "special" else 0, c["roi"], c["slot_net"], -c["price"]), reverse=True)
@@ -465,26 +469,52 @@ def _build_arashi_shelf_restock_plan(
             continue
         cur_r_c = int(restock_tbl.get(int(c["id"]), 0) or 0)
         rem_i_c = int(c["rem_i"])
+        raw_cnt = max(1, int(c.get("count", 1) or 1))
+        # 按剩余预算尽量购入货架多件库存（至少 1 件），并实时预留其与前序商品的期望补货预算
+        take_cnt = 0
         exp_i = 0.0
-        surv_c = 1.0
-        for s_idx in range(1, rem_i_c + 1):
-            t_r = cur_r_c + s_idx
-            ps_c = 1.0 if (t_r == 1 and first_guar) else base_p
-            surv_c *= ps_c
-            exp_i += surv_c
+        for try_k in range(1, raw_cnt + 1):
+            cost_k = p_c * try_k
+            rebate_k = (
+                int(calc_hinata_buy3_rebate(state, cur_buy_cnt=base_bc + picked_cnt, step_buys=try_k, allow_progress_credit=False)[0])
+                if has_hinata
+                else 0
+            )
+            bud_after_k = bud_rem - cost_k + rebate_k
+            if bud_after_k < 0:
+                break
+            exp_k = sum(
+                calc_arashiyama_item_restock_step_probs(
+                    try_k,
+                    cur_r_c,
+                    rem_i_c,
+                    first_guaranteed=first_guar,
+                    base_prob=base_p,
+                )
+            )
+            take_exp_k = min(exp_k, max(0.0, float(max_slots) - exp_slots_covered))
+            # 第 1 件已在上方检查过对前序 reserved_restock_bud 的保护；追加第 2+ 件时同时确保不挤穿自身期望补货预算
+            if try_k > 1 and float(bud_after_k) < reserved_restock_bud + take_exp_k * float(p_c):
+                break
+            take_cnt = try_k
+            exp_i = exp_k
+        if take_cnt <= 0:
+            continue
+        rebate_taken = (
+            int(calc_hinata_buy3_rebate(state, cur_buy_cnt=base_bc + picked_cnt, step_buys=take_cnt, allow_progress_credit=False)[0])
+            if has_hinata
+            else 0
+        )
         picked.append({
             "id": c["id"],
             "price": p_c,
-            "count": 1,
+            "count": take_cnt,
             "unit_ev": c["unit_ev"],
             "cat": c["cat"],
             "is_restockable": True,
         })
-        bud_rem -= p_c
-        picked_cnt += 1
-        if has_hinata:
-            imm_h = calc_hinata_buy3_rebate(state, cur_buy_cnt=base_bc + picked_cnt - 1, step_buys=1, allow_progress_credit=False)[0]
-            bud_rem += int(imm_h)
+        bud_rem = bud_rem - p_c * take_cnt + rebate_taken
+        picked_cnt += take_cnt
         take_exp = min(exp_i, max(0.0, float(max_slots) - exp_slots_covered))
         exp_slots_covered += take_exp
         reserved_restock_bud += take_exp * float(p_c)

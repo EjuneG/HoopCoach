@@ -37,6 +37,7 @@ from .strategy import (
     calc_lineup_ps_passive_turn_ev,
     fast_strategy_archetype,
     get_weekday_gold_reserve,
+    resolve_turn_strategy,
 )
 from .facility import resolve_effective_focus_levels
 from .stamina import (
@@ -911,6 +912,7 @@ def eval_weekday_zero_fail_advice(
     """
     if not store_items or not scored_cmds:
         return None
+    strategy = resolve_turn_strategy(strategy, state)
     if sched_ctx is None:
         sched_ctx = get_upcoming_schedule_context(state, strategy=strategy)
     exp_r = int(sched_ctx.get("exp_round", state.get("exp_round", 1)) or 1)
@@ -2152,6 +2154,7 @@ def resolve_weekday_cash_unlock_plan(
 
 def format_weekday_shop_tip(state: dict, best_ev: float = None, strategy: dict = None, scored_cmds: list = None):
     """在平时训练回合 (round_type = 1)，结合下一回合固定回体事件前瞻与商店0金福利/体力药/同心护符/器材指导教程/神之庇佑等道具生成参谋提醒。"""
+    strategy = resolve_turn_strategy(strategy, state)
     sched_ctx = get_upcoming_schedule_context(state, strategy=strategy)
     wk_heal_note = sched_ctx.get("weekday_heal_note", "")
     wk_next_heal = sched_ctx.get("weekday_next_turn_heal", 0)
@@ -2420,6 +2423,7 @@ def format_weekday_shop_tip(state: dict, best_ev: float = None, strategy: dict =
                     )
                     arch_k_ps_tip, _, _ = fast_strategy_archetype(strategy)
                     finals_ps_ok = True
+                    ps_net_ev_tip = None
                     if exp_r >= 43 or arashi_opp_ps_tip > 0.0 or arch_k_ps_tip != "training":
                         saved_ps_fin = cov_trains * per_save
                         ps_base_fin = max(0, ps - 26)
@@ -2432,23 +2436,28 @@ def format_weekday_shop_tip(state: dict, best_ev: float = None, strategy: dict =
                             vps_scale_override=get_weekday_supply_vps_scale(strategy),
                         )
                         if exp_r >= 43:
-                            finals_ps_ok = (
-                                est_ps_ev_fin
-                                > calc_finals_weekday_buff_gold_opp(gold_eff, price, state_shop_eff, strategy=strategy)
-                                + arashi_opp_ps_tip
-                                + 2.0
+                            g_opp_ps_tip = calc_finals_weekday_buff_gold_opp(
+                                gold_eff, price, state_shop_eff, strategy=strategy
                             )
+                            ps_net_ev_tip = est_ps_ev_fin - g_opp_ps_tip - arashi_opp_ps_tip
+                            finals_ps_ok = ps_net_ev_tip > 2.0
                         else:
                             g_opp_ps_tip = (
                                 calc_keep_gold_ev(gold_eff, state_shop_eff, strategy=strategy)
                                 - calc_keep_gold_ev(max(0, gold_eff - price), state_shop_eff, strategy=strategy)
                             )
-                            finals_ps_ok = est_ps_ev_fin > g_opp_ps_tip + arashi_opp_ps_tip
+                            ps_net_ev_tip = est_ps_ev_fin - g_opp_ps_tip - arashi_opp_ps_tip
+                            finals_ps_ok = ps_net_ev_tip > 0.0
                     _mon_ok_tip = (exp_r in (1, 8, 22, 36)) if is_blizzard_chapter(state) else (exp_r in (1, 22))
                     if spendable_gold >= price and cov_trains >= 2 and (_mon_ok_tip or day_idx in (1, 2, 3)) and finals_ps_ok:
                         overflow_soon = wk_next_heal >= 30 and ps >= 110
                         lbl = "必买" if (disc_pct >= 60 and cov_trains >= 3 and not overflow_soon) else "高性价比"
-                        tips.append(f"🛒{lbl}【🔥{meta['name']}({price}金)】(覆{cov_trains}训省{disc_pct}%体力≈+{cov_trains*per_save}体)")
+                        arashi_net_s = (
+                            f"·扣岚山槽净+{ps_net_ev_tip:.0f}EV"
+                            if (arashi_opp_ps_tip > 0.0 and ps_net_ev_tip is not None)
+                            else ""
+                        )
+                        tips.append(f"🛒{lbl}【🔥{meta['name']}({price}金)】(覆{cov_trains}训省{disc_pct}%体力≈+{cov_trains*per_save}体{arashi_net_s})")
                 elif subcat == "zero_fail":  # 1131/1132/1133 / 雪原 31049~31051 神之庇佑系（由统一 EV 账本 zf_adv 单源裁决）
                     if zf_adv is not None and int(iid) == int(zf_adv["id"]):
                         lbl = "可买" if zf_adv["breaks_reserve"] else "必买"
@@ -2616,6 +2625,7 @@ def extract_weekday_shop_items(
     store_items = [it for it in state.get("store_items", []) if is_store_item_buyable(it)]
     if not store_items:
         return []
+    strategy = resolve_turn_strategy(strategy, state)
 
     out: list[dict] = []
     sched_ctx = get_upcoming_schedule_context(state, strategy=strategy)

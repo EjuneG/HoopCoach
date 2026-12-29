@@ -28,6 +28,7 @@ from .constants import (
     SHIRAKAMI_GOLD_GIFT_IDS,
 )
 from .primitives import (
+    blizzard_camp_lv3_fri_heal,
     calc_raw_cap_headroom,
     calc_stat_gain_ev,
     estimate_cap_raw_flow,
@@ -655,7 +656,7 @@ def infer_event_branches(ev_id: str, ev_name: str, event_db: dict, state: dict =
             "label": "海滩自动随机奖励(⚡+20~60体 或 全六维各+10)",
         })
     elif shared_kind == "card_daily":
-        # 实证分界：100001..100199 多为 1=回体+10 / 2=属性或上限；>=100200 新批次球星卡普遍反序为 1=属性 / 2=回体+10
+        # 实证分界：100001..100200（含 100200 卫生评比红旗）多为 1=回体+10 / 2=属性或上限；>100200 新批次球星卡普遍反序为 1=属性 / 2=回体+10
         # 若已有实测分支则尊重已有顺序，仅补齐缺失一侧（有实时白底胶囊 OCR 时已在顶部优先覆盖）
         b1_ex = existing.get("1") or {}
         b2_ex = existing.get("2") or {}
@@ -666,7 +667,7 @@ def infer_event_branches(ev_id: str, ev_name: str, event_db: dict, state: dict =
             or b1_ex.get("random_max_prop")
         )
         b2_has_ps = int(b2_ex.get("ps", 0) or 0) > 0
-        is_flipped = (eid_num >= 100200 or b1_has_stat or b2_has_ps) and not (
+        is_flipped = (eid_num > 100200 or b1_has_stat or b2_has_ps) and not (
             int(b1_ex.get("ps", 0) or 0) > 0 and not b1_has_stat
         )
         if is_flipped:
@@ -751,6 +752,14 @@ def get_store_free_stamina_bank(state: dict) -> tuple[int, int]:
     return total_ps, eff_rem
 
 
+_FRI_CAMP_TRAIN_OUTCOMES: tuple[tuple[int, float], ...] = (
+    (-22, 0.45),
+    (-18, 0.30),
+    (-14, 0.10),
+    (4, 0.15),
+)
+
+
 def calc_story_stamina_ev_with_store_bank(
     ps: int,
     delta_ps: int,
@@ -761,13 +770,16 @@ def calc_story_stamina_ev_with_store_bank(
     pre_train_buffer: int = 0,
     free_bank_ps: int = 0,
     free_bank_rem: int = 0,
+    fri_camp_heal: int = 0,
 ) -> tuple[float, float]:
     """
-    计算剧情事件体力变化 (delta_ps > 0 或 < 0) 在感知当前商店 0 金纯回体血库后的真实 EV：
+    计算剧情事件体力变化 (delta_ps > 0 或 < 0) 在感知当前商店 0 金纯回体血库与雪原周五营舍 Lv.3 (+20) 后的真实 EV：
     - 返回 `(adjusted_ev, raw_ev)`；
-    - 无 0 金纯回体血库 (free_bank_ps <= 0) 时与原版 calc_stamina_potential_delta 严格逐比特一致（零漂移）；
+    - 无免费血库且无周五营舍回体 (free_bank_ps <= 0 and fri_camp_heal <= 0) 时与原版 calc_stamina_potential_delta 严格逐比特一致（零漂移）；
+    - 存在雪原周五营舍 Lv.3 (+20) 时，按周五训前经历 1 训耗体分布 + 周五夜营舍回体双截断至 ps_cap 计期望增量，
+      真实捕捉高体下 6 号意识/省体训引发的营舍撞顶溢出；
     - 存在免费血库时，用同源凹势延展曲线评估「已有血库托底 + 跨日延迟兑现」后的真实边际增量，
-      并施加物理单调护栏（有免费血库绝不会令正回体更值钱，也绝不会令扣体更痛）。
+      并施加物理单调护栏（有免费血库或营舍回体绝不会令正回体更值钱，也绝不会令扣体更痛）。
     """
     ps_cap = get_ps_max(state)
     target_ps = min(ps_cap, ps + delta_ps) if delta_ps >= 0 else max(0, ps + delta_ps)
@@ -779,8 +791,39 @@ def calc_story_stamina_ev_with_store_bank(
         vps_scale_override=vps_scale_override,
         pre_train_buffer=pre_train_buffer,
     )
-    if free_bank_ps <= 0 or delta_ps == 0:
+    use_fri_camp = (
+        int(fri_camp_heal or 0) > 0
+        and delta_ps != 0
+        and int(state.get("round_type", 1) or 1) == 1
+    )
+    if free_bank_ps <= 0 and not use_fri_camp:
         return raw_delta, raw_delta
+    if delta_ps == 0:
+        return raw_delta, raw_delta
+
+    camp_heal_n = int(fri_camp_heal or 0) if use_fri_camp else 0
+    camp_raw_delta = raw_delta
+    if use_fri_camp:
+        exp_dv = 0.0
+        for tr_delta, prob in _FRI_CAMP_TRAIN_OUTCOMES:
+            sat_before = min(ps_cap, max(0, int(ps) + tr_delta) + camp_heal_n)
+            sat_after = min(ps_cap, max(0, int(target_ps) + tr_delta) + camp_heal_n)
+            if sat_before == sat_after:
+                continue
+            exp_dv += prob * calc_stamina_potential_delta(
+                sat_before,
+                sat_after,
+                state,
+                strategy=strategy,
+                vps_scale_override=vps_scale_override,
+                pre_train_buffer=pre_train_buffer,
+            )
+        if delta_ps > 0:
+            camp_raw_delta = round(max(0.0, min(raw_delta, exp_dv)), 2)
+        else:
+            camp_raw_delta = round(min(0.0, max(raw_delta, exp_dv)), 2)
+        if free_bank_ps <= 0:
+            return camp_raw_delta, raw_delta
 
     curve = resolve_stamina_potential_curve(
         state,
@@ -793,8 +836,27 @@ def calc_story_stamina_ev_with_store_bank(
 
     cap = int(curve["cap"])
     gap_room = estimate_shop_window_stamina_room(state, free_bank_rem)
-    x_raw = max(0, min(cap, int(ps)))
     auto_shift = int(curve["eff_auto_shift"])
+
+    if use_fri_camp:
+        exp_bank_dv = 0.0
+        for tr_delta, prob in _FRI_CAMP_TRAIN_OUTCOMES:
+            sat_before = min(cap, max(0, int(ps) + tr_delta) + camp_heal_n)
+            sat_after = min(cap, max(0, int(target_ps) + tr_delta) + camp_heal_n)
+            if sat_before == sat_after:
+                continue
+            x_b = sat_before + auto_shift + int(free_bank_ps)
+            x_a = sat_after + auto_shift + int(free_bank_ps)
+            v_a = eval_bank_extended_stamina_potential(x_a, curve, gap_room)
+            v_b = eval_bank_extended_stamina_potential(x_b, curve, gap_room)
+            exp_bank_dv += prob * (v_a - v_b)
+        if delta_ps > 0:
+            adj = round(max(0.0, min(camp_raw_delta, exp_bank_dv)), 2)
+        else:
+            adj = round(min(0.0, max(camp_raw_delta, exp_bank_dv)), 2)
+        return adj, raw_delta
+
+    x_raw = max(0, min(cap, int(ps)))
     if delta_ps > 0:
         eff_gain = min(int(delta_ps), max(0, cap - x_raw))
         if eff_gain <= 0:
@@ -1120,9 +1182,14 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
         or (int(state.get("main_char_id") or 0) == 1002 and _er_ev <= 3 and not is_blizzard_wish_gated(state))
     )
 
-    # 预先扫描当前商店未冰封的免费活期体力血库与 0 金纯送钱礼，供全部事件选项同源复用
+    # 预先扫描当前商店未冰封的免费活期体力血库、0 金纯送钱礼与雪原周五营舍 Lv.3 (+20) 被动，供全部事件选项同源复用
     store_free_bank_ps, store_free_bank_rem = get_store_free_stamina_bank(ps_eval_state)
     store_free_cash_pool = get_store_free_cash_pool(state)
+    story_fri_camp_heal = (
+        blizzard_camp_lv3_fri_heal(ps_eval_state)
+        if (int(state.get("round_type", 1) or 1) == 1 and is_blizzard_chapter(ps_eval_state))
+        else 0
+    )
 
     branches = infer_event_branches(str(ev_id), ev_name, event_db, state=state)
     scored_options = []
@@ -1160,6 +1227,7 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
                 pre_train_buffer=ev_pre_train_buf,
                 free_bank_ps=store_free_bank_ps,
                 free_bank_rem=store_free_bank_rem,
+                fri_camp_heal=story_fri_camp_heal,
             )
             # 龙宫寺攒钱心愿期：未溢出的回体享有续航溢价，优先选 +10 精力保住周末打工位
             gold_task_ps_bonus = (eff_ps * 0.95) if (gold_task_active and eff_ps > 0) else 0.0
@@ -1169,10 +1237,15 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
                 if (store_free_bank_ps > 0 and (raw_ps_delta_ev - ps_delta_ev) >= 2.0)
                 else ""
             )
+            camp_tag = (
+                f"(含营舍+{story_fri_camp_heal})"
+                if (story_fri_camp_heal > 0 and not bank_tag and (raw_ps_delta_ev - ps_delta_ev) >= 2.0)
+                else ""
+            )
             if over_ps > 0:
-                eff_parts.append(f"⚡精力+{b_ps}(实回+{eff_ps},溢出{over_ps}!){bank_tag}")
+                eff_parts.append(f"⚡精力+{b_ps}(实回+{eff_ps},溢出{over_ps}!){bank_tag}{camp_tag}")
             else:
-                eff_parts.append(f"⚡精力+{b_ps}(➔{ps + eff_ps}){bank_tag}")
+                eff_parts.append(f"⚡精力+{b_ps}(➔{ps + eff_ps}){bank_tag}{camp_tag}")
         elif b_ps < 0:
             ps_delta_ev, _ = calc_story_stamina_ev_with_store_bank(
                 ps,
@@ -1183,6 +1256,7 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
                 pre_train_buffer=ev_pre_train_buf,
                 free_bank_ps=store_free_bank_ps,
                 free_bank_rem=store_free_bank_rem,
+                fri_camp_heal=story_fri_camp_heal,
             )
             ev_score += ps_delta_ev
             eff_parts.append(f"⚡精力{b_ps}(➔{max(0, ps + b_ps)})")
@@ -1292,6 +1366,7 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
                 pre_train_buffer=ev_pre_train_buf,
                 free_bank_ps=store_free_bank_ps,
                 free_bank_rem=store_free_bank_rem,
+                fri_camp_heal=story_fri_camp_heal,
             )
             eff_ps_after_fail = ps + fail_ps + store_free_bank_ps
             low_ps_risk_unit = 8.0 if (eff_ps_after_fail < 55) else (3.0 if (ps + store_free_bank_ps) < 70 else 0.0)
@@ -1357,7 +1432,7 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
                 else:
                     eff_parts.append("🎯角色/比赛技能")
             elif 100001 <= eid_num <= 199999:
-                eff_parts.append("💪属性/上限(待识)" if eid_num >= 100200 else "💪单维属性+20(或上限+15)")
+                eff_parts.append("💪属性/上限(待识)" if eid_num > 100200 else "💪单维属性+20(或上限+15)")
             elif "技能" in label or shared_kind_ev == "skill_event":
                 eff_parts.append("🎯必拿角色/比赛技能")
             elif b_ps < 0:

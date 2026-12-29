@@ -2466,7 +2466,7 @@ async function handleDictCandidatesRequest(request, env) {
       aggArgs.push(obsKeyParam);
       whereClauses.push(`obs_key = ?${aggArgs.length}`);
     }
-    aggArgs.push(limit);
+    aggArgs.push(limit + 1);
     const limitPlaceholder = `?${aggArgs.length}`;
 
     const aggSql =
@@ -2486,7 +2486,9 @@ async function handleDictCandidatesRequest(request, env) {
       `LIMIT ${limitPlaceholder}`;
 
     const aggRes = await env.STATS_DB.prepare(aggSql).bind(...aggArgs).all();
-    const aggRows = aggRes?.results || [];
+    const rawAggRows = aggRes?.results || [];
+    const truncated = rawAggRows.length > limit;
+    const aggRows = truncated ? rawAggRows.slice(0, limit) : rawAggRows;
 
     const sampleSql =
       "SELECT app_version, dict_version, device_hash, ip_day_hash, clean_grade, conflict_local, payload_json, day, created_at " +
@@ -2566,6 +2568,8 @@ async function handleDictCandidatesRequest(request, env) {
         ok: true,
         days,
         since_day: sinceDay,
+        limit,
+        truncated,
         active_overlay: activeOverlay,
         candidates,
       },

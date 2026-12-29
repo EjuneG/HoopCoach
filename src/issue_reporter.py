@@ -57,6 +57,12 @@ import storage_io
 APP_META_FILE = os.path.join(pc.CONFIG_DIR, "app_meta.json")
 MAX_GITHUB_ISSUE_URL_LEN = 7200
 DISCORD_INVITE_URL_DEFAULT = "https://discord.gg/h7N4PQKfF8"
+SPONSOR_PAGE_URL_DEFAULT = "https://ejuneg.github.io/HoopCoach/#support"
+SPONSOR_QR_REL_CANDIDATES: tuple[str, ...] = (
+    os.path.join("packaging", "assets", "site", "wechat_reward.jpg"),
+    os.path.join("docs", "assets", "site", "wechat_reward.jpg"),
+    os.path.join("assets", "site", "wechat_reward.jpg"),
+)
 _LAUNCHER_UI_PREFS_REL = os.path.join("config", "launcher_ui.json")
 
 # 桌面弹窗与作战室网页共用的 5 项场景快捷配置（严格对齐跨模块契约）
@@ -319,17 +325,21 @@ def load_app_meta() -> dict:
         "feedback_worker_url": "",
         "feedback_app_key": "",
         "discord_url": DISCORD_INVITE_URL_DEFAULT,
+        "sponsor_page_url": SPONSOR_PAGE_URL_DEFAULT,
+        "afdian_url": "",
     }
     if os.path.isfile(APP_META_FILE):
         try:
             with open(APP_META_FILE, "r", encoding="utf-8") as f:
                 disk = json.load(f)
             if isinstance(disk, dict):
-                for k in ("app_name", "version", "github_repo", "feedback_worker_url", "feedback_app_key"):
+                for k in ("app_name", "version", "github_repo", "feedback_worker_url", "feedback_app_key", "afdian_url"):
                     if k in disk and isinstance(disk[k], str):
                         meta[k] = disk[k].strip()
                 if isinstance(disk.get("discord_url"), str) and disk["discord_url"].strip():
                     meta["discord_url"] = disk["discord_url"].strip()
+                if isinstance(disk.get("sponsor_page_url"), str) and disk["sponsor_page_url"].strip():
+                    meta["sponsor_page_url"] = disk["sponsor_page_url"].strip()
         except Exception:
             pass
     return meta
@@ -2216,6 +2226,31 @@ def open_feedback_dialog(
         lbl_quip.pack(fill="x", pady=(1, 0))
         wrap_targets.append((lbl_quip, 150))
 
+    # 3.1b 业余维护温和预期说明（仅手动反馈页展示，不阻拦异常崩溃上报）
+    lbl_maint_notice = None
+    if not is_auto_error:
+        maint_notice_frame = tk.Frame(
+            form_view,
+            bg=P["well"],
+            highlightbackground=P["divider"],
+            highlightthickness=1,
+            padx=9,
+            pady=5,
+        )
+        maint_notice_frame.pack(fill="x", pady=(0, 8))
+        lbl_maint_notice = tk.Label(
+            maint_notice_frame,
+            text="本工具为业余自用开源项目，反馈会定期批量查看，优先修崩溃与通用问题，未必每条及时回复或采纳，感谢理解～",
+            bg=P["well"],
+            fg=P["text_sec"],
+            font=(font_family, 8),
+            anchor="w",
+            justify="left",
+            wraplength=max(300, init_w - 96),
+        )
+        lbl_maint_notice.pack(fill="x")
+        wrap_targets.append((lbl_maint_notice, 96))
+
     # 3.2 5 枚场景化快捷 Chips（手动模式展示；auto_error 模式锁定 crash 不展示）
     chip_buttons: dict[str, tk.Button] = {}
 
@@ -3064,6 +3099,52 @@ def open_feedback_dialog(
     btn_suc_more = _make_suc_btn("再写一条", lambda: _show_form_view(reset_content=True))
     btn_suc_more.grid(row=1, column=1, sticky="ew", padx=(6, 0))
 
+    # 感谢卡底部低打扰赞赏轻露出（纯自愿，不挡主操作）
+    tk.Frame(success_view, bg=P["divider"], height=1).pack(fill="x", pady=(14, 10))
+    suc_sponsor_row = tk.Frame(success_view, bg=P["card"])
+    suc_sponsor_row.pack(fill="x", pady=(0, 4))
+
+    def _on_open_sponsor_from_success() -> None:
+        open_sponsor_dialog(
+            dlg,
+            is_dark=is_dark,
+            apply_dark_titlebar_fn=apply_dark_titlebar_fn,
+        )
+
+    btn_suc_sponsor = tk.Button(
+        suc_sponsor_row,
+        text="☕ 请喝杯咖啡",
+        command=_on_open_sponsor_from_success,
+        bg=P["bubble_bg"],
+        fg=P["bubble_meta"],
+        activebackground=P["well_hover"],
+        activeforeground=P["ink"],
+        relief="flat",
+        bd=0,
+        highlightbackground=P["bubble_border"],
+        highlightthickness=1,
+        font=(font_family, 8, "bold"),
+        padx=10,
+        pady=5,
+        cursor="hand2",
+    )
+    btn_suc_sponsor.pack(side="right", padx=(10, 0))
+    btn_suc_sponsor.bind("<Enter>", lambda _e: btn_suc_sponsor.configure(bg=P["well_hover"], fg=P["ink"]))
+    btn_suc_sponsor.bind("<Leave>", lambda _e: btn_suc_sponsor.configure(bg=P["bubble_bg"], fg=P["bubble_meta"]))
+
+    lbl_suc_sponsor = tk.Label(
+        suc_sponsor_row,
+        text="永久免费开源，顺手的话也欢迎请作者喝杯咖啡～",
+        bg=P["card"],
+        fg=P["muted"],
+        font=(font_family, 8),
+        anchor="w",
+        justify="left",
+        wraplength=max(200, init_w - 200),
+    )
+    lbl_suc_sponsor.pack(side="left", fill="x", expand=True)
+    wrap_targets.append((lbl_suc_sponsor, 200))
+
     # 感谢卡底栏完成按钮
     btn_done_close = tk.Button(
         done_bar,
@@ -3575,7 +3656,356 @@ def open_feedback_dialog(
         "detail_box": detail_box,
         "fail_bar": fail_bar,
         "mascot_photo": mascot_photo,
+        "lbl_maint_notice": lbl_maint_notice,
+        "btn_suc_sponsor": btn_suc_sponsor,
     }
 
     _schedule_sync_scroll(30)
+    return dlg
+
+
+def resolve_sponsor_qr_path(base_dir: Optional[str] = None) -> str:
+    """按优先级探测本地微信赞赏码图片路径（兼容开发态、公开仓、冻结态与 PyInstaller _MEIPASS）。"""
+    roots: list[str] = []
+    for cand in (
+        base_dir,
+        getattr(pc, "BASE_DIR", ""),
+        getattr(sys, "_MEIPASS", ""),
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    ):
+        s = str(cand or "").strip()
+        if s and s not in roots:
+            roots.append(s)
+
+    for root in roots:
+        for rel in SPONSOR_QR_REL_CANDIDATES:
+            full = os.path.join(root, rel)
+            if os.path.isfile(full):
+                return full
+    return ""
+
+
+def open_sponsor_dialog(
+    parent,
+    *,
+    is_dark: bool = False,
+    apply_dark_titlebar_fn: Optional[Callable[[object, bool], None]] = None,
+    qr_image_path: Optional[str] = None,
+    sponsor_page_url: str = "",
+    afdian_url: str = "",
+    grab_modal: bool = True,
+):
+    """弹出低打扰共享赞赏码窗口（复用亮/暗校园篮球风，缺图时优雅回退至官网 #support）。"""
+    if tk is None:
+        return None
+
+    meta = load_app_meta()
+    page_url = str(sponsor_page_url or meta.get("sponsor_page_url") or SPONSOR_PAGE_URL_DEFAULT).strip()
+    if not page_url:
+        page_url = SPONSOR_PAGE_URL_DEFAULT
+    ext_afdian = str(afdian_url or meta.get("afdian_url") or "").strip()
+
+    P = _PALETTE_DARK if is_dark else _PALETTE_LIGHT
+    font_family = "Microsoft YaHei UI" if pc.IS_WINDOWS else "Noto Sans CJK SC"
+
+    qr_path = str(qr_image_path).strip() if qr_image_path is not None else resolve_sponsor_qr_path()
+    qr_pil = None
+    if qr_path and os.path.isfile(qr_path):
+        try:
+            from PIL import Image  # type: ignore
+
+            with Image.open(qr_path) as im:
+                rgb = im.convert("RGB")
+                resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+                qr_pil = rgb.resize((208, 208), resample)
+        except Exception:
+            qr_pil = None
+
+    dlg = tk.Toplevel(parent)
+    dlg.title("请作者喝杯咖啡 — HoopCoach")
+    dlg.configure(bg=P["bg"])
+    dlg.resizable(False, False)
+    try:
+        dlg.transient(parent)
+    except Exception:
+        pass
+
+    qr_photo = _pil_to_tk_photo(qr_pil, master=dlg) if qr_pil is not None else None
+
+    init_w = 396
+    init_h = 468 if qr_photo is not None else 310
+    if ext_afdian:
+        init_h += 38
+
+    try:
+        parent.update_idletasks()
+        pw = parent.winfo_width() or 548
+        ph = parent.winfo_height() or 640
+        px = parent.winfo_rootx()
+        py = parent.winfo_rooty()
+        x = max(24, px + (pw - init_w) // 2)
+        y = max(24, py + (ph - init_h) // 2)
+        dlg.geometry(f"{init_w}x{init_h}+{x}+{y}")
+    except Exception:
+        dlg.geometry(f"{init_w}x{init_h}")
+
+    if callable(apply_dark_titlebar_fn):
+        try:
+            apply_dark_titlebar_fn(dlg, bool(is_dark))
+        except Exception:
+            pass
+
+    img_refs: list = []
+    if qr_photo is not None:
+        img_refs.append(qr_photo)
+    dlg._sponsor_img_refs = img_refs  # type: ignore[attr-defined]
+
+    def _clear_sponsor_refs(ev=None, _d=dlg, _refs=img_refs) -> None:
+        if ev is not None and getattr(ev, "widget", None) is not _d:
+            return
+        _refs.clear()
+        try:
+            _d._sponsor_img_refs = None  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+    dlg.bind("<Destroy>", _clear_sponsor_refs, add="+")
+
+    # 顶部 3 色运动彩带
+    ribbon = tk.Frame(dlg, bg=P["blue"], height=4)
+    ribbon.pack(fill="x")
+    ribbon.pack_propagate(False)
+    tk.Frame(ribbon, bg=P["blue"]).place(relx=0.0, rely=0.0, relwidth=0.52, relheight=1.0)
+    tk.Frame(ribbon, bg=P["orange"]).place(relx=0.52, rely=0.0, relwidth=0.30, relheight=1.0)
+    tk.Frame(ribbon, bg=P["gold"]).place(relx=0.82, rely=0.0, relwidth=0.18, relheight=1.0)
+
+    # 顶栏
+    hdr_shell = tk.Frame(dlg, bg=P["card"])
+    hdr_shell.pack(fill="x")
+    hdr = tk.Frame(hdr_shell, bg=P["card"])
+    hdr.pack(fill="x", padx=16, pady=(12, 10))
+    tk.Frame(hdr_shell, bg=P["border"], height=2).pack(fill="x")
+
+    hdr_top = tk.Frame(hdr, bg=P["card"])
+    hdr_top.pack(fill="x")
+    tk.Label(
+        hdr_top,
+        text="☕ 随心支持",
+        bg=P["gold"],
+        fg="#101B33",
+        font=(font_family, 8, "bold"),
+        padx=7,
+        pady=2,
+        highlightbackground=P["border"],
+        highlightthickness=1,
+    ).pack(side="left", padx=(0, 8))
+    tk.Label(
+        hdr_top,
+        text="请作者喝杯咖啡",
+        bg=P["card"],
+        fg=P["ink"],
+        font=(font_family, 11, "bold"),
+        anchor="w",
+    ).pack(side="left")
+
+    tk.Label(
+        hdr,
+        text="HoopCoach 永久免费开源，赞赏仅用于补贴域名与业余维护成本～",
+        bg=P["card"],
+        fg=P["muted"],
+        font=(font_family, 8),
+        anchor="w",
+        justify="left",
+        wraplength=init_w - 36,
+    ).pack(fill="x", pady=(6, 0))
+
+    # 底部按钮条（先锚定防挤压）
+    footer_shell = tk.Frame(dlg, bg=P["card"])
+    footer_shell.pack(side="bottom", fill="x")
+    tk.Frame(footer_shell, bg=P["divider"], height=1).pack(fill="x")
+    footer = tk.Frame(footer_shell, bg=P["card"])
+    footer.pack(fill="x", padx=16, pady=(10, 12))
+
+    def _close(_ev=None) -> None:
+        try:
+            dlg.destroy()
+        except Exception:
+            pass
+
+    def _open_page() -> None:
+        try:
+            webbrowser.open(page_url)
+        except Exception:
+            pass
+
+    btn_open_page = tk.Button(
+        footer,
+        text="官网支持页 ↗",
+        command=_open_page,
+        bg=P["btn_sec_bg"],
+        fg=P["btn_sec_fg"],
+        activebackground=P["btn_sec_hover"],
+        activeforeground=P["ink"],
+        relief="flat",
+        bd=0,
+        highlightbackground=P["btn_sec_border"],
+        highlightthickness=1,
+        font=(font_family, 8),
+        padx=10,
+        pady=5,
+        cursor="hand2",
+    )
+    btn_open_page.pack(side="left")
+    btn_open_page.bind("<Enter>", lambda _e: btn_open_page.configure(bg=P["btn_sec_hover"]))
+    btn_open_page.bind("<Leave>", lambda _e: btn_open_page.configure(bg=P["btn_sec_bg"]))
+
+    btn_close = tk.Button(
+        footer,
+        text="关闭",
+        command=_close,
+        bg=P["blue"],
+        fg="#FFFFFF",
+        activebackground=P["blue_dark"],
+        activeforeground="#FFFFFF",
+        relief="flat",
+        bd=0,
+        highlightthickness=0,
+        font=(font_family, 9, "bold"),
+        padx=20,
+        pady=5,
+        cursor="hand2",
+    )
+    btn_close.pack(side="right")
+    btn_close.bind("<Enter>", lambda _e: btn_close.configure(bg=P["blue_dark"]))
+    btn_close.bind("<Leave>", lambda _e: btn_close.configure(bg=P["blue"]))
+
+    # 主体卡片
+    body = tk.Frame(dlg, bg=P["bg"])
+    body.pack(fill="both", expand=True, padx=16, pady=12)
+
+    shadow = tk.Frame(body, bg=P["card_shadow"])
+    shadow.pack(fill="both", expand=True)
+    card = tk.Frame(
+        shadow,
+        bg=P["card"],
+        highlightbackground=P["border"],
+        highlightthickness=1,
+        padx=16,
+        pady=14,
+    )
+    card.pack(fill="both", expand=True, padx=(0, 3), pady=(0, 3))
+
+    btn_fallback_page = None
+    if qr_photo is not None:
+        qr_wrap = tk.Frame(
+            card,
+            bg="#181818",
+            highlightbackground=P["border"],
+            highlightthickness=1,
+            padx=4,
+            pady=4,
+        )
+        qr_wrap.pack(pady=(2, 10))
+        tk.Label(qr_wrap, image=qr_photo, bg="#181818", bd=0).pack()
+        tk.Label(
+            card,
+            text="微信扫一扫 · 纯属自愿，用得顺手就是最大鼓励～",
+            bg=P["card"],
+            fg=P["text_sec"],
+            font=(font_family, 9, "bold"),
+            justify="center",
+            wraplength=init_w - 72,
+        ).pack(pady=(0, 2))
+        tk.Label(
+            card,
+            text="所有功能完全免费开放，绝无付费墙或门槛",
+            bg=P["card"],
+            fg=P["muted"],
+            font=(font_family, 8),
+            justify="center",
+            wraplength=init_w - 72,
+        ).pack()
+    else:
+        tk.Label(
+            card,
+            text="当前未找到本地赞赏码图片",
+            bg=P["card"],
+            fg=P["ink"],
+            font=(font_family, 10, "bold"),
+            justify="center",
+        ).pack(pady=(8, 6))
+        tk.Label(
+            card,
+            text="可以点击下方按钮前往官网支持区扫码，所有功能同样永久免费开放～",
+            bg=P["card"],
+            fg=P["text_sec"],
+            font=(font_family, 8),
+            justify="center",
+            wraplength=init_w - 76,
+        ).pack(pady=(0, 12))
+        btn_fallback_page = tk.Button(
+            card,
+            text="打开官网赞赏页 ↗",
+            command=_open_page,
+            bg=P["orange"],
+            fg="#FFFFFF",
+            activebackground=P["orange_dark"],
+            activeforeground="#FFFFFF",
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            font=(font_family, 9, "bold"),
+            padx=16,
+            pady=7,
+            cursor="hand2",
+        )
+        btn_fallback_page.pack()
+        btn_fallback_page.bind("<Enter>", lambda _e: btn_fallback_page.configure(bg=P["orange_dark"]))
+        btn_fallback_page.bind("<Leave>", lambda _e: btn_fallback_page.configure(bg=P["orange"]))
+
+    btn_afdian = None
+    if ext_afdian:
+        btn_afdian = tk.Button(
+            card,
+            text="前往爱发电支持 ↗",
+            command=lambda u=ext_afdian: webbrowser.open(u),
+            bg=P["bubble_bg"],
+            fg=P["bubble_meta"],
+            activebackground=P["well_hover"],
+            activeforeground=P["ink"],
+            relief="flat",
+            bd=0,
+            highlightbackground=P["bubble_border"],
+            highlightthickness=1,
+            font=(font_family, 8, "bold"),
+            padx=12,
+            pady=5,
+            cursor="hand2",
+        )
+        btn_afdian.pack(pady=(10, 0))
+
+    dlg.sponsor_state = {  # type: ignore[attr-defined]
+        "is_dark": bool(is_dark),
+        "qr_path": qr_path,
+        "has_qr_image": qr_photo is not None,
+        "sponsor_page_url": page_url,
+        "afdian_url": ext_afdian,
+        "btn_open_page": btn_open_page,
+        "btn_fallback_page": btn_fallback_page,
+        "btn_afdian": btn_afdian,
+        "btn_close": btn_close,
+    }
+
+    dlg.protocol("WM_DELETE_WINDOW", _close)
+    dlg.bind("<Escape>", _close)
+    dlg.bind("<Return>", _close)
+    if grab_modal:
+        try:
+            dlg.grab_set()
+        except Exception:
+            pass
+    try:
+        btn_close.focus_set()
+    except Exception:
+        pass
     return dlg

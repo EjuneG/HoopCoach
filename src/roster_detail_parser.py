@@ -36,11 +36,28 @@ except ImportError:
     Image = None  # type: ignore
 
 import local_ocr as locr
+import profile_store
 import roster_pool as rp
 import roster_visual_scanner as rvs
 import screen_capture as sc
 import storage_io as sio
 import visual_primitives as vp
+
+_SRC_DIR = os.path.dirname(os.path.abspath(__file__))
+_BASE_DIR = os.path.dirname(_SRC_DIR)
+_REPO_ROOT_DEFAULT_ROSTER_POOL = os.path.normcase(
+    os.path.abspath(os.path.join(_BASE_DIR, "data", "roster_pool.json"))
+)
+
+
+def _resolve_roster_pool_path(pool_path: Optional[str] = None, *, ensure_parent: bool = False) -> str:
+    """动态解析注册球员库路径：显式参数 > 单测 monkeypatch 常量 > profile_store 当前账号路径。"""
+    if pool_path:
+        return str(pool_path)
+    patched = getattr(rp, "ROSTER_POOL_PATH", None)
+    if patched and os.path.normcase(os.path.abspath(str(patched))) != _REPO_ROOT_DEFAULT_ROSTER_POOL:
+        return str(patched)
+    return profile_store.get_roster_pool_path(ensure_parent=ensure_parent)
 
 # 支持被动日志触发抓帧的两个详情视图
 ROSTER_DETAIL_VIEWS: frozenset[str] = frozenset({
@@ -691,7 +708,7 @@ class RosterDetailAutoCaptureController:
         ocr_engine: Optional[locr.LocalOcrEngine] = None,
     ):
         self.owner = str(owner or "roster_detail_auto")
-        self.pool_path = pool_path or rp.ROSTER_POOL_PATH
+        self._explicit_pool_path = pool_path
         self.on_captured = on_captured
         self.capture_fn = capture_fn
         self.ocr_engine = ocr_engine
@@ -708,6 +725,14 @@ class RosterDetailAutoCaptureController:
         self._in_note_bag_view: bool = False
         self._note_bag_staged_cards: list[dict[str, Any]] = []
         self._closed = False
+
+    @property
+    def pool_path(self) -> str:
+        return _resolve_roster_pool_path(self._explicit_pool_path, ensure_parent=False)
+
+    @pool_path.setter
+    def pool_path(self, value: Optional[str]) -> None:
+        self._explicit_pool_path = value
 
     def close(self) -> None:
         self._closed = True
@@ -870,7 +895,7 @@ class RosterDetailAutoCaptureController:
                 rp.archive_roster_cards(
                     rollback_key,
                     reason=rollback_reason,
-                    pool_path=self.pool_path,
+                    pool_path=_resolve_roster_pool_path(self._explicit_pool_path, ensure_parent=True),
                 )
             except Exception:
                 pass
@@ -948,7 +973,7 @@ class RosterDetailAutoCaptureController:
                     rp.archive_roster_cards(
                         late_rollback_key,
                         reason="post_edu_decomposed",
-                        pool_path=self.pool_path,
+                        pool_path=_resolve_roster_pool_path(self._explicit_pool_path, ensure_parent=True),
                     )
                 except Exception:
                     pass
@@ -975,7 +1000,10 @@ class RosterDetailAutoCaptureController:
                         # 刚练完即当场分解，净变化为 0，不误标球员库脏位
                         continue
                 try:
-                    rp.mark_roster_dirty(str(ev.get("label") or "球员库变动"), pool_path=self.pool_path)
+                    rp.mark_roster_dirty(
+                        str(ev.get("label") or "球员库变动"),
+                        pool_path=_resolve_roster_pool_path(self._explicit_pool_path, ensure_parent=True),
+                    )
                 except Exception:
                     pass
                 continue
@@ -1058,7 +1086,8 @@ class RosterDetailAutoCaptureController:
                 self._stop_evt.set()
 
     def _commit_card_to_pool(self, card: dict[str, Any]) -> dict[str, Any]:
-        up = rp.upsert_roster_detail(card, pool_path=self.pool_path, auto_backfill=True)
+        eff_pool_path = _resolve_roster_pool_path(self._explicit_pool_path, ensure_parent=True)
+        up = rp.upsert_roster_detail(card, pool_path=eff_pool_path, auto_backfill=True)
         if not up.get("ok"):
             return up
 
@@ -1179,7 +1208,7 @@ class RosterDetailAutoCaptureController:
                             rp.archive_roster_cards(
                                 late_rollback_key,
                                 reason="post_edu_decomposed",
-                                pool_path=self.pool_path,
+                                pool_path=_resolve_roster_pool_path(self._explicit_pool_path, ensure_parent=True),
                             )
                         except Exception:
                             pass
@@ -1294,7 +1323,8 @@ def _cli_main(argv: Optional[list[str]] = None) -> int:
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     if args.save and res.get("ok") and not res.get("skipped_below_threshold") and not res.get("skipped_other_player"):
-        up = rp.upsert_roster_detail(res["card"], auto_backfill=True)
+        eff_pool_path = _resolve_roster_pool_path(None, ensure_parent=True)
+        up = rp.upsert_roster_detail(res["card"], pool_path=eff_pool_path, auto_backfill=True)
         print(f"[SAVED] action={up.get('action')} active_total={up.get('active_total')}")
     return 0
 

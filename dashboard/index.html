@@ -73,6 +73,10 @@
       </nav>
 
       <div class="topbar-actions">
+        <div id="profile-switcher-wrap" style="display:none;align-items:center;">
+          <span id="profile-pill" style="display:none;font-size:11.5px;padding:3px 9px;border-radius:999px;border:1px solid var(--border,rgba(128,128,128,.28));background:var(--surface-2,rgba(128,128,128,.08));color:var(--text-muted,inherit);white-space:nowrap;"></span>
+          <select id="profile-select" aria-label="切换账号" title="切换账号" style="display:none;font-size:12px;height:28px;max-width:140px;padding:2px 8px;border-radius:999px;border:1px solid var(--border,rgba(128,128,128,.32));background:var(--surface-2,rgba(128,128,128,.08));color:var(--text,inherit);cursor:pointer;outline:none;"></select>
+        </div>
         <button id="live-pulse-btn" class="live-pulse-pill" type="button" aria-expanded="false" aria-controls="live-drawer" title="点击展开实时育成监测抽屉">
           <span class="live-pulse-dot" id="live-pulse-dot" aria-hidden="true"></span>
           <span class="live-pulse-text" id="conn-badge">连接中…</span>

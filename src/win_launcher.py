@@ -107,6 +107,7 @@ import live_coach as lc
 from log_mirror import LiveLogMirror, NOTE_VISUAL_VIEWS
 import note_advisor
 import platform_compat as pc
+import profile_store
 from skill_advisor import evaluate_skill_choices, get_char_role_tags
 import storage_io
 import updater
@@ -254,7 +255,7 @@ def load_daily_memo_structured(
     }
 
     root_dir = base_dir or pc.BASE_DIR
-    cache_file = os.path.join(root_dir, "data", "daily_status.json")
+    cache_file = profile_store.get_daily_status_path(base_dir=root_dir)
     has_dir = bool(log_dir and os.path.isdir(log_dir))
     if not has_dir and not os.path.isfile(cache_file):
         return fallback
@@ -450,6 +451,12 @@ class LQSNCoachDesktopApp:
         self._note_static_db = None
         self._note_pool_cache: dict = {}
         self._note_pool_mtime: float = -2.0
+        self._note_pool_path: str = ""
+        self._profile_revision: int = self._safe_profile_revision()
+        self._active_profile_id: str = self._safe_active_profile_id()
+        self._profile_options: list[tuple[str, str]] = []
+        self.cb_profile: Optional[_CustomDropdown] = None
+        self.var_profile = tk.StringVar(value="")
         self._event_db: Optional[dict] = None
         self._logged_runtime_errors: set[tuple[str, str, str]] = set()
         self._mute_runtime_error_prompts: bool = False
@@ -2505,6 +2512,7 @@ class LQSNCoachDesktopApp:
         # 右侧真圆角分段导航胶囊：实时护航 | 偏好与工具
         tab_track = tk.Frame(top, bg=T["header_bg"])
         tab_track.pack(side="right")
+        self._build_profile_switcher(top)
         _attach_rounded_bg(
             tab_track,
             radius=self._s(9),
@@ -2734,7 +2742,7 @@ class LQSNCoachDesktopApp:
 
         btn_fb_link = _PillButton(
             util_row,
-            text="反馈 / 提建议",
+            text="反馈问题",
             command=self._on_open_feedback,
             font=self._font(8, bold=True),
             outer_bg=T["bg"],
@@ -2761,6 +2769,33 @@ class LQSNCoachDesktopApp:
             hover_fg="blue",
             border="feedback_border",
             hover_border="blue",
+        )
+
+        btn_sponsor_link = _PillButton(
+            util_row,
+            text="☕ 支持作者",
+            command=self._on_open_sponsor,
+            font=self._font(8),
+            outer_bg=T["bg"],
+            bg=T["bg"],
+            hover_bg=T["gold_soft"],
+            fg=T["muted"],
+            hover_fg=T["gold_fg"],
+            disabled_bg=T["disabled_bg"],
+            disabled_fg=T["disabled_fg"],
+            radius=self._s(6),
+            padx=self._s(8),
+            pady=self._s(3),
+            height=self._s(24),
+        )
+        btn_sponsor_link.pack(side="right", padx=(0, self._s(4)))
+        self._bind_theme_pill(
+            btn_sponsor_link,
+            outer_bg="bg",
+            bg="bg",
+            hover_bg="gold_soft",
+            fg="muted",
+            hover_fg="gold_fg",
         )
 
         btn_legend = _PillButton(
@@ -3401,7 +3436,7 @@ class LQSNCoachDesktopApp:
         self._bind_theme_bg(warn_btn_row, "gold_soft")
         btn_strat_fb = _PillButton(
             warn_btn_row,
-            text="提建议 / 反馈实测",
+            text="反馈偏差",
             command=self._on_open_strategy_feedback,
             font=self._font(8, bold=True),
             outer_bg=T["gold_soft"],
@@ -4134,6 +4169,47 @@ class LQSNCoachDesktopApp:
             hover_border="blue",
         )
 
+        # 低打扰赞赏轻露出行（纯自愿补贴域名与维护，不挤占上方 3 等分按钮）
+        sponsor_row = tk.Frame(s3, bg=T["surface"])
+        sponsor_row.pack(fill="x", pady=(self._s(8), 0))
+        self._bind_theme_bg(sponsor_row, "surface")
+        lbl_sponsor_note = tk.Label(
+            sponsor_row,
+            text="HoopCoach 永久免费开源 · 业余维护",
+            bg=T["surface"],
+            fg=T["muted"],
+            font=self._font(8),
+            anchor="w",
+        )
+        lbl_sponsor_note.pack(side="left")
+        self._bind_theme_fg(lbl_sponsor_note, "surface", "muted")
+        btn_sponsor_settings = _PillButton(
+            sponsor_row,
+            text="☕ 请喝杯咖啡",
+            command=self._on_open_sponsor,
+            font=self._font(8, bold=True),
+            outer_bg=T["surface"],
+            bg=T["gold_soft"],
+            hover_bg=T["warn_hover_soft"],
+            fg=T["gold_fg"],
+            border=T["bubble_border"],
+            disabled_bg=T["disabled_bg"],
+            disabled_fg=T["disabled_fg"],
+            radius=self._s(7),
+            padx=self._s(10),
+            pady=self._s(3),
+            height=self._s(25),
+        )
+        btn_sponsor_settings.pack(side="right")
+        self._bind_theme_pill(
+            btn_sponsor_settings,
+            outer_bg="surface",
+            bg="gold_soft",
+            hover_bg="warn_hover_soft",
+            fg="gold_fg",
+            border="bubble_border",
+        )
+
         # ── 共享新剧本图鉴分区（匿名贡献与公共词典拉取解耦，零催促） ──
         crowd_div = tk.Frame(s3, bg=T["divider"], height=1)
         crowd_div.pack(fill="x", pady=(self._s(10), self._s(8)))
@@ -4406,7 +4482,7 @@ class LQSNCoachDesktopApp:
             return
         if not self.log_dir or not os.path.isdir(self.log_dir):
             return
-        runs_json = os.path.join(pc.BASE_DIR, "data", "runs", "detailed_runs.json")
+        runs_json = os.path.join(profile_store.get_runs_dir(base_dir=pc.BASE_DIR), "detailed_runs.json")
         if not force and os.path.isfile(runs_json):
             return
         if not glob.glob(os.path.join(self.log_dir, "*.txt")):
@@ -4445,7 +4521,7 @@ class LQSNCoachDesktopApp:
             except Exception as e:
                 if err is None:
                     err = e
-            self.root.after(0, lambda: self._on_sync_pools_done(err))
+            self._post_to_ui(lambda: self._on_sync_pools_done(err))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -4481,7 +4557,7 @@ class LQSNCoachDesktopApp:
                 ok = mirror.attach_latest()
             except Exception as e:
                 err = str(e)
-            self.root.after(0, lambda: self._on_attach_done(mirror, ok, err))
+            self._post_to_ui(lambda: self._on_attach_done(mirror, ok, err))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -4709,6 +4785,17 @@ class LQSNCoachDesktopApp:
         except Exception as e:
             messagebox.showerror("打开反馈窗口失败", str(e), parent=self.root)
 
+    def _on_open_sponsor(self):
+        try:
+            return issue_reporter.open_sponsor_dialog(
+                self.root,
+                is_dark=bool(getattr(self, "_is_dark_theme", False)),
+                apply_dark_titlebar_fn=apply_win32_window_dark_titlebar,
+            )
+        except Exception as e:
+            messagebox.showerror("打开支持窗口失败", str(e), parent=self.root)
+            return None
+
     UPDATE_POLL_INTERVAL_MS = 60 * 60 * 1000  # 每 60 分钟静默复查 1.5 KB manifest（零偷跑流量、零弹窗）
 
     def _cancel_update_poll_job(self) -> None:
@@ -4863,6 +4950,7 @@ class LQSNCoachDesktopApp:
             on_change_show_after_update=self._set_show_changelog_after_update,
             is_post_update=is_post_update,
             theme=self._t(),
+            on_open_sponsor=self._on_open_sponsor,
         )
 
     def _maybe_show_post_update_changelog(self) -> None:
@@ -5605,6 +5693,8 @@ class LQSNCoachDesktopApp:
                 self.root,
                 self._latest_update_res,
                 on_restart_required=lambda: self._on_close(force_quit=True),
+                theme=self._t(),
+                on_open_sponsor=self._on_open_sponsor,
             )
             return
         self._start_check_updates(silent=False)
@@ -5625,10 +5715,7 @@ class LQSNCoachDesktopApp:
 
         def _worker() -> None:
             res = updater.check_for_updates(meta=self._app_meta, previous_result=prev_res)
-            try:
-                self.root.after(0, lambda r=res, s=silent: self._on_check_updates_done(r, s))
-            except Exception:
-                pass
+            self._post_to_ui(lambda r=res, s=silent: self._on_check_updates_done(r, s))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -5700,6 +5787,8 @@ class LQSNCoachDesktopApp:
                     self.root,
                     res,
                     on_restart_required=lambda: self._on_close(force_quit=True),
+                    theme=self._t(),
+                    on_open_sponsor=self._on_open_sponsor,
                 )
         else:
             self._sync_update_buttons(
@@ -5746,6 +5835,8 @@ class LQSNCoachDesktopApp:
                     self.root,
                     res,
                     on_restart_required=lambda: self._on_close(force_quit=True),
+                    theme=self._t(),
+                    on_open_sponsor=self._on_open_sponsor,
                 )
 
     def _on_toggle_follow_focus(self) -> None:
@@ -5968,21 +6059,41 @@ class LQSNCoachDesktopApp:
         self._render_current_state(force=True)
 
     def _refresh_strategy_warning(self) -> None:
-        """非训练流时在流派行下方展示柔和暖黄实验提醒与反馈入口；自定义策略不弹实验卡，仅按需轻显 1 行校验提示。"""
+        """非训练流时在流派行下方展示柔和暖黄实验提醒与反馈入口；自适应模式展示实时识别流派并在切入实验流派时同步提醒；自定义策略不弹实验卡，仅按需轻显 1 行校验提示。"""
         frame = getattr(self, "_strategy_warn_frame", None)
         lbl = getattr(self, "_lbl_strategy_warn", None)
         custom_note = getattr(self, "_lbl_custom_strat_note", None)
         meta = lc.get_strategy_meta(self.strategy if isinstance(self.strategy, dict) else self.strategy_name)
         is_custom = bool(meta.get("is_custom", False))
+        is_auto = bool(meta.get("is_auto", False)) or (str(getattr(self, "strategy_name", "")) == "auto")
+
+        eff_meta = meta
+        auto_note_line = ""
+        if is_auto:
+            mirror_obj = getattr(self, "mirror", None)
+            cur_state = getattr(mirror_obj, "state", None) if mirror_obj is not None else None
+            has_lineup = isinstance(cur_state, dict) and bool(
+                cur_state.get("main_char_id") or cur_state.get("teammate_char_ids")
+            )
+            if has_lineup:
+                eff_strat = lc.resolve_turn_strategy(self.strategy, cur_state)
+                eff_meta = lc.get_strategy_meta(eff_strat)
+                arch_info = lc.detect_lineup_archetype(cur_state, eff_strat)
+                core_names = list((arch_info or {}).get("core_names") or [])
+                core_suffix = f"（{'+'.join(core_names)}）" if core_names else ""
+                exp_suffix = " · 实验版" if eff_meta.get("experimental") else ""
+                auto_note_line = f"🤖 自适应已识别：{eff_meta.get('short_label', '训练流')}{core_suffix}{exp_suffix}"
+            else:
+                auto_note_line = "🤖 自适应模式：进局识别阵容后自动切换流派（当前默认训练流）"
 
         if frame is not None and lbl is not None:
-            if meta.get("experimental") and not is_custom:
-                short_lbl = meta.get("short_label", "该流派")
+            if eff_meta.get("experimental") and not is_custom:
+                short_lbl = eff_meta.get("short_label", "该流派")
+                prefix = f"▲ 自适应已切换至实验版「{short_lbl}」" if is_auto else f"▲ 实验版流派提醒：「{short_lbl}」"
                 lbl.configure(
                     text=(
-                        f"▲ 实验版流派提醒：「{short_lbl}」仍处于持续校准阶段，数值与节奏可能不如「训练流」稳定，"
-                        f"欢迎抢先试用体验！如果你主玩该流派或发现估价偏差，"
-                        f"随时通过反馈入口 / GitHub Issue 分享思路或对局日志，一起把算法打磨得更准！"
+                        f"{prefix}仍在持续校准，数值与节奏可能不如「训练流」稳定。"
+                        f"如遇到明显估价偏差，可按需附局内日志反馈参考。"
                     )
                 )
                 if not frame.winfo_manager():
@@ -5995,6 +6106,8 @@ class LQSNCoachDesktopApp:
             warns = list(meta.get("warnings") or []) if is_custom else []
             diags = lc.get_custom_strategy_diagnostics()
             note_parts: list[str] = []
+            if auto_note_line:
+                note_parts.append(auto_note_line)
             scorer = getattr(self, "_http_scorer", None)
             if scorer is not None and http_scorer_client.is_http_scorer_strategy(self.strategy, "weekday"):
                 http_line = scorer.format_status_line(self.strategy)
@@ -6348,7 +6461,7 @@ class LQSNCoachDesktopApp:
             except Exception as e:
                 msg = f"扫描失败：{e}"
                 self._record_runtime_error("扫描历史战绩", e)
-            self.root.after(0, lambda: self._on_scan_done(msg))
+            self._post_to_ui(lambda: self._on_scan_done(msg))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -6443,15 +6556,12 @@ class LQSNCoachDesktopApp:
                     return
                 self._apply_daily_memo_info(info)
 
-            try:
-                if getattr(self, "root", None) is not None and not getattr(self, "_closing", False):
-                    self.root.after(0, _apply)
-                else:
-                    self._daily_summary_refreshing = False
-            except Exception:
+            if not self._post_to_ui(_apply):
                 self._daily_summary_refreshing = False
 
-        threading.Thread(target=_worker, name="daily-memo-summary", daemon=True).start()
+        th = threading.Thread(target=_worker, name="daily-memo-summary", daemon=True)
+        self._daily_summary_thread = th
+        th.start()
 
     def _on_scan_done(self, msg: str) -> None:
         self._scanning_runs = False
@@ -6471,7 +6581,10 @@ class LQSNCoachDesktopApp:
         return self._note_static_db
 
     def _get_note_pool(self) -> dict:
-        pool_path = os.path.join(pc.BASE_DIR, "data", "note_pool.json")
+        pool_path = profile_store.get_note_pool_path(base_dir=pc.BASE_DIR)
+        if pool_path != getattr(self, "_note_pool_path", ""):
+            self._note_pool_path = pool_path
+            self._note_pool_mtime = -2.0
         try:
             mt = os.path.getmtime(pool_path) if os.path.isfile(pool_path) else -1.0
         except OSError:
@@ -6491,6 +6604,176 @@ class LQSNCoachDesktopApp:
             self._record_runtime_error("读取本地笔记池", e)
         self._note_pool_mtime = mt
         return self._note_pool_cache
+
+    @staticmethod
+    def _safe_profile_revision() -> int:
+        try:
+            return int(profile_store.get_profile_revision(base_dir=pc.BASE_DIR))
+        except Exception:
+            return -1
+
+    @staticmethod
+    def _safe_active_profile_id() -> str:
+        try:
+            return str(profile_store.get_active_profile_id(base_dir=pc.BASE_DIR) or profile_store.DEFAULT_PROFILE_ID)
+        except Exception:
+            return "default"
+
+    def _build_profile_switcher(self, parent: tk.Frame) -> None:
+        """在顶栏放置轻量极简账号切换下拉器（动态读取 profile_store.list_profiles）。"""
+        T = self._t()
+        try:
+            self._profile_options = self._load_profile_dropdown_options()
+            cur_pid = self._safe_active_profile_id()
+            cur_lbl = next(
+                (lbl for pid, lbl in self._profile_options if pid == cur_pid),
+                self._profile_options[0][1] if self._profile_options else "默认账号",
+            )
+            self.var_profile.set(cur_lbl)
+            wrap = tk.Frame(parent, bg=T["header_bg"])
+            wrap.pack(side="right", padx=(0, self._s(8)))
+            self._bind_theme_bg(wrap, "header_bg")
+            cb = _CustomDropdown(
+                wrap,
+                variable=self.var_profile,
+                values=[lbl for _, lbl in self._profile_options],
+                on_select=self._on_profile_selected,
+                font=self._font(8),
+                outer_bg=T["header_bg"],
+                root_win=self.root,
+                theme=self._theme,
+                dpi_scale=self._dpi_scale,
+            )
+            cb.pack(side="left")
+            self.cb_profile = cb
+        except Exception as exc:
+            storage_io.log_throttled_error("win_launcher.build_profile_switcher", exc)
+            self.cb_profile = None
+
+    @staticmethod
+    def _load_profile_dropdown_options() -> list[tuple[str, str]]:
+        try:
+            items = profile_store.list_profiles(base_dir=pc.BASE_DIR)
+        except Exception:
+            return [("default", "默认账号")]
+        opts: list[tuple[str, str]] = []
+        used_labels: set[str] = set()
+        for it in items:
+            pid = str(it.get("id") or "default")
+            base_lbl = str(it.get("display_name") or it.get("role_name") or pid).strip() or "默认账号"
+            lbl = base_lbl
+            if lbl in used_labels:
+                rid = str(it.get("role_id") or pid)
+                lbl = f"{base_lbl} ({rid})"
+            used_labels.add(lbl)
+            opts.append((pid, lbl))
+        return opts or [("default", "默认账号")]
+
+    def _refresh_profile_switcher(self) -> None:
+        opts = self._load_profile_dropdown_options()
+        self._profile_options = opts
+        cur_pid = self._safe_active_profile_id()
+        cur_lbl = next((lbl for pid, lbl in opts if pid == cur_pid), opts[0][1])
+        var_p = getattr(self, "var_profile", None)
+        if var_p is not None:
+            var_p.set(cur_lbl)
+        cb = getattr(self, "cb_profile", None)
+        if cb is not None and hasattr(cb, "set_values"):
+            try:
+                cb.set_values([lbl for _, lbl in opts])
+            except Exception:
+                pass
+
+    def _invalidate_caches_for_profile_switch(self, *, notify_hud: bool = False) -> None:
+        self._note_pool_cache = {}
+        self._note_pool_mtime = -2.0
+        self._note_pool_path = ""
+        self._last_rendered_sig = ""
+        try:
+            lc.clear_profile_caches()
+        except Exception:
+            pass
+        try:
+            equipment_advisor.load_equip_data(force_reload=True)
+        except Exception:
+            pass
+        eng = getattr(self, "_dashboard_engine", None)
+        if eng is not None:
+            inv_prof_fn = getattr(eng, "invalidate_profile_caches", None)
+            if callable(inv_prof_fn):
+                try:
+                    inv_prof_fn(rebuild_snapshot=True)
+                except Exception:
+                    pass
+            else:
+                try:
+                    eng.invalidate_caches()
+                except Exception:
+                    pass
+                if hasattr(eng, "notify_pool_updated"):
+                    try:
+                        eng.notify_pool_updated(event={"kind": "profile_switch", "label": "已切换账号"})
+                    except Exception:
+                        pass
+        try:
+            self._refresh_dashboard_live_summary(force=True)
+        except Exception:
+            pass
+        hud = getattr(self, "hud", None)
+        if notify_hud and hud is not None and hasattr(hud, "set_remote_update_banner"):
+            try:
+                info = profile_store.get_active_profile_info(base_dir=pc.BASE_DIR)
+                import hud_badges
+                notice = hud_badges.build_profile_switch_notice_payload(info, revision=self._safe_profile_revision())
+                if notice is not None:
+                    nkey = str(notice.get("key") or "").strip()
+                    if nkey:
+                        self._last_profile_notice_key = nkey
+                    hud.set_remote_update_banner(notice)
+            except Exception:
+                pass
+        if getattr(self, "mirror", None) is not None and not getattr(self, "_closing", False):
+            try:
+                self._render_current_state(force=True)
+            except Exception:
+                pass
+
+    def _on_profile_selected(self, label: str) -> None:
+        target_pid = next((pid for pid, lbl in self._profile_options if lbl == label), "")
+        if not target_pid:
+            return
+        try:
+            res = profile_store.set_active_profile(target_pid, base_dir=pc.BASE_DIR)
+        except Exception as exc:
+            self._record_runtime_error("切换账号", exc)
+            self._refresh_profile_switcher()
+            return
+        self._profile_revision = int(res.get("revision") if res.get("revision") is not None else self._safe_profile_revision())
+        self._active_profile_id = str(res.get("active_profile_id") or self._safe_active_profile_id())
+        self._refresh_profile_switcher()
+        if res.get("switched"):
+            self._invalidate_caches_for_profile_switch(notify_hud=True)
+            info = profile_store.get_active_profile_info(base_dir=pc.BASE_DIR)
+            if hasattr(self, "var_scan_status"):
+                self.var_scan_status.set(f"已切换账号：{info.get('display_name') or self._active_profile_id}")
+
+    def _sync_profile_revision_if_changed(self) -> bool:
+        cur_rev = self._safe_profile_revision()
+        cur_pid = self._safe_active_profile_id()
+        prev_rev = int(getattr(self, "_profile_revision", -1))
+        prev_pid = str(getattr(self, "_active_profile_id", "") or "")
+        if cur_rev == prev_rev and cur_pid == prev_pid:
+            return False
+        self._profile_revision = cur_rev
+        self._active_profile_id = cur_pid
+        self._refresh_profile_switcher()
+        if prev_rev >= 0 and cur_pid != prev_pid:
+            self._invalidate_caches_for_profile_switch(notify_hud=True)
+            info = profile_store.get_active_profile_info(base_dir=pc.BASE_DIR)
+            if hasattr(self, "var_scan_status"):
+                self.var_scan_status.set(f"已自动切换账号：{info.get('display_name') or cur_pid}")
+            return True
+        return False
 
     def _get_event_db(self) -> dict:
         if self._event_db is None:
@@ -6744,18 +7027,44 @@ class LQSNCoachDesktopApp:
                 f"◆ 第{int(cur_state.get('round') or 0):02d}/28训 · 体{int(cur_state.get('ps') or 0)} 金{int(cur_state.get('gold') or 0)} ▶ ★ {best_ext['name']} ({ext_s:.1f}{mdl_sfx})"
             )
 
+    def _consume_mirror_profile_notice(self) -> bool:
+        mirror = getattr(self, "mirror", None)
+        state = getattr(mirror, "state", None) if mirror is not None else None
+        if not isinstance(state, dict):
+            return False
+        notice = state.get("profile_notice")
+        if not isinstance(notice, dict) or not notice:
+            return False
+        nkey = str(notice.get("key") or f"{notice.get('profile_id') or ''}:{notice.get('hud_text') or notice.get('text') or ''}").strip()
+        if not nkey or nkey == str(getattr(self, "_last_profile_notice_key", "") or ""):
+            return False
+        self._last_profile_notice_key = nkey
+        msg = str(notice.get("hud_text") or notice.get("text") or "").strip()
+        if msg and hasattr(self, "var_scan_status"):
+            self.var_scan_status.set(msg)
+        hud = getattr(self, "hud", None)
+        if hud is not None and hasattr(hud, "set_remote_update_banner"):
+            try:
+                hud.set_remote_update_banner(notice)
+            except Exception:
+                pass
+        return True
+
     def _poll_log_tick(self) -> None:
         if self._closing:
             return
         try:
             self._consume_http_scorer_tick()
             self._sync_external_hud_config_if_changed()
+            self._sync_profile_revision_if_changed()
             if self.mirror is None:
                 if self.log_dir and os.path.isdir(self.log_dir) and glob.glob(os.path.join(self.log_dir, "*.txt")):
                     self._start_attach_latest_async()
             else:
                 prev_log = self.mirror.log_path
                 evs = self.mirror.poll()
+                self._sync_profile_revision_if_changed()
+                self._consume_mirror_profile_notice()
                 if self.mirror.log_path and self.mirror.log_path != prev_log:
                     self._invalidate_http_scorer(new_run=True)
                     if getattr(self, "_story_event_learner", None) is not None:
@@ -6978,6 +7287,7 @@ class LQSNCoachDesktopApp:
             ) if isinstance(state.get("story_visual_ocr"), dict) else None,
             state.get("pre_edu_char_id"),
             state.get("main_char_id"),
+            tuple(sorted(int(c) for c in (state.get("teammate_char_ids") or []) if c)),
             skill_sig,
             tuple(sorted(state.get("learned_skills") or ())),
             int(getattr(self.mirror, "train_cmds_seq", 0)),
@@ -7016,6 +7326,17 @@ class LQSNCoachDesktopApp:
         )
         self._last_rendered_sig = sig_str
         self._last_data_sig = data_sig_str
+        if self.strategy_name == "auto":
+            lineup_sig = (
+                state.get("main_char_id"),
+                tuple(sorted(int(c) for c in (state.get("teammate_char_ids") or []) if c)),
+            )
+            eff_strat = lc.resolve_turn_strategy(self.strategy, state)
+            if getattr(self, "hud", None) is not None:
+                self.hud.strategy = eff_strat
+            if lineup_sig != getattr(self, "_last_auto_lineup_sig", None):
+                self._last_auto_lineup_sig = lineup_sig
+                self._refresh_strategy_warning()
         self._last_rendered_mode = mode
         self._sync_gacha_chain_auto_capture(state, mode)
         self._sync_story_choice_auto_capture(state, mode)
@@ -8283,11 +8604,8 @@ class LQSNCoachDesktopApp:
                         storage_io.log_throttled_error("win_launcher.cloud_pull.invalidate_caches", exc)
                 ver = int(res.get("version") or 0)
                 msg = f"● 多端云漫游已合并最新数据（版本 v{ver}）"
-                try:
-                    self.root.after(0, lambda m=msg: self.var_scan_status.set(m))
-                    self.root.after(0, self._refresh_dashboard_live_summary)
-                except Exception:
-                    pass
+                self._post_to_ui(lambda m=msg: self.var_scan_status.set(m))
+                self._post_to_ui(self._refresh_dashboard_live_summary)
 
         threading.Thread(target=_worker, name="cloud-sync-pull", daemon=True).start()
 
@@ -8382,15 +8700,16 @@ class LQSNCoachDesktopApp:
             except Exception:
                 pass
 
-        # 短超时 join 桌面端后台跟拍线程，避免退出卡死 UI
+        # 短超时 join 桌面端后台跟拍与轻量摘要线程，避免退出后子线程释放 Tk 引用触发 Tcl_AsyncDelete
         cur_thread = threading.current_thread()
-        for t_attr in ("_equip_scan_thread", "_note_scan_thread", "_support_scan_thread"):
+        for t_attr in ("_equip_scan_thread", "_note_scan_thread", "_support_scan_thread", "_daily_summary_thread"):
             th = getattr(self, t_attr, None)
             if th is not None and th is not cur_thread and th.is_alive():
                 try:
                     th.join(timeout=0.8)
                 except Exception:
                     pass
+            setattr(self, t_attr, None)
 
         # 显式关闭可能仍挂在实例上的视觉扫描会话（释放异步 OCR 队列与工作线程）
         for sess_attr in ("_note_scan_session", "_equip_scan_session", "_support_scan_session", "_rainbow_auto_capture", "_roster_detail_auto_capture", "_gacha_chain_auto_capture", "_story_choice_auto_capture"):
@@ -8444,12 +8763,138 @@ class LQSNCoachDesktopApp:
                 except Exception:
                     pass
 
-        root = getattr(self, "root", None)
+        self._cleanup_tk_resources()
+
+    def _get_tk_lifecycle_lock(self) -> threading.Lock:
+        lock = getattr(self, "_tk_lifecycle_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._tk_lifecycle_lock = lock
+        return lock
+
+    def _post_to_ui(self, callback) -> bool:
+        """线程安全地向 Tk 主循环投递回调；窗口关闭/销毁中直接放弃，杜绝子线程触碰已销毁 Tcl 解释器触发 Tcl_AsyncDelete。"""
+        lock = self._get_tk_lifecycle_lock()
+        with lock:
+            root = getattr(self, "root", None)
+            if getattr(self, "_closing", False) or root is None:
+                return False
+            try:
+                root.after(0, callback)
+                return True
+            except Exception:
+                return False
+
+    def _cleanup_tk_resources(self) -> None:
+        """在主线程有序取消 pending after、解绑全局事件、销毁 Tk 根窗口并切断 Tk 对象引用环，防止子线程/收尾 GC 触发 Tcl_AsyncDelete。"""
+        lock = self._get_tk_lifecycle_lock()
+        with lock:
+            self._closing = True
+            root = getattr(self, "root", None)
+            is_real_tk_root = isinstance(root, tk.Misc)
+            if is_real_tk_root:
+                self.root = None
+        if not is_real_tk_root:
+            if root is not None:
+                try:
+                    root.destroy()
+                except Exception:
+                    pass
+            return
+        widgets_to_clear: list[Any] = []
         if root is not None:
+            try:
+                after_ids = root.tk.splitlist(root.tk.call("after", "info"))
+                for aid in after_ids:
+                    try:
+                        root.after_cancel(aid)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>", "<Button-1>"):
+                try:
+                    root.unbind_all(seq)
+                except Exception:
+                    pass
+            try:
+                stack = [root]
+                visited = set()
+                while stack:
+                    w = stack.pop()
+                    wid = id(w)
+                    if wid in visited:
+                        continue
+                    visited.add(wid)
+                    widgets_to_clear.append(w)
+                    try:
+                        stack.extend(w.winfo_children())
+                    except Exception:
+                        pass
+                    try:
+                        if "image" in w.keys():
+                            w.configure(image="")
+                    except Exception:
+                        pass
+            except Exception:
+                pass
             try:
                 root.destroy()
             except Exception:
                 pass
+
+        # 销毁后再断开控件自定义属性与实例属性中的 Tk 对象/PhotoImage/Variable 引用，
+        # 彻底打破 Python <-> _tkinter.tkapp 跨层环引用，避免子线程 GC 触发 Tcl_AsyncDelete
+        def _is_tk_obj(obj) -> bool:
+            if obj is None:
+                return False
+            if isinstance(obj, (tk.Misc, tk.Variable, tk.Image)):
+                return True
+            tname = type(obj).__name__
+            if tname == "PhotoImage" or tname.endswith("PhotoImage"):
+                return True
+            mod = getattr(type(obj), "__module__", "")
+            return mod in ("tkinter", "tkinter.ttk", "PIL.ImageTk")
+
+        def _strip_tk_refs(container: Any, depth: int = 0) -> None:
+            if depth > 3 or container is None:
+                return
+            if isinstance(container, dict):
+                for dk in list(container.keys()):
+                    dv = container.get(dk)
+                    if _is_tk_obj(dk) or _is_tk_obj(dv):
+                        try:
+                            del container[dk]
+                        except Exception:
+                            container[dk] = None
+                    elif isinstance(dv, (dict, list)):
+                        _strip_tk_refs(dv, depth + 1)
+                    elif isinstance(dv, tuple) and any(_is_tk_obj(x) for x in dv):
+                        container[dk] = ()
+            elif isinstance(container, list):
+                if any(_is_tk_obj(x) for x in container):
+                    container.clear()
+                else:
+                    for item in container:
+                        if isinstance(item, (dict, list)):
+                            _strip_tk_refs(item, depth + 1)
+
+        for w in widgets_to_clear:
+            try:
+                wdict = getattr(w, "__dict__", None)
+                if isinstance(wdict, dict):
+                    wdict.clear()
+            except Exception:
+                pass
+
+        for k in list(self.__dict__.keys()):
+            v = self.__dict__.get(k)
+            if _is_tk_obj(v):
+                self.__dict__[k] = None
+            elif isinstance(v, (dict, list)):
+                _strip_tk_refs(v, 0)
+            elif isinstance(v, tuple) and any(_is_tk_obj(x) for x in v):
+                self.__dict__[k] = ()
 
     def run(self) -> None:
         self.root.mainloop()

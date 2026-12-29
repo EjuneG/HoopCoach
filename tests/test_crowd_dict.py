@@ -368,13 +368,13 @@ class TestCrowdDictHygieneGates(unittest.TestCase):
         })
         self.assertEqual(self.obs.drain_state_events(st, hud_config=self.cfg_on), 0)
 
-        # 若官方暗改 31019 为 base=15 => floor(15*127/100)=19 -> 触发 conflict_local=1 且反算 [15, 15]
+        # 若官方暗改 31019 为 base=15 => 分开 floor: 15 + floor(15*15/100) + floor(15*12/100) = 15+2+1 = 18 -> 触发 conflict_local=1 且反算 [15, 15]
         cd.append_crowd_event(st, {
             "type": "store_buy_diff",
             "item_id": 31019,
             "atomic_clean": True,
             "props_before": {101: 400},
-            "props_after": {101: 419},
+            "props_after": {101: 418},
             "prop_max_after": {101: 1600},
         })
         self.assertEqual(self.obs.drain_state_events(st, hud_config=self.cfg_on), 1)
@@ -1194,6 +1194,305 @@ class TestCrowdDictFaultIsolationAndRt1Guard(unittest.TestCase):
                         node.attr.startswith("_"),
                         f"禁止跨模块访问私有符号: {aliases[node.value.id]}.{node.attr}",
                     )
+
+
+class TestCrowdDictV11Hardening(unittest.TestCase):
+    """v1.1 四刀门禁加固专项回归测试。"""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cfg_on = {
+            "crowd_dict_enabled": True,
+            "crowd_install_salt": "a1b2c3d4e5f60708",
+        }
+        self.obs = cd.CrowdDictObserver(
+            audit_path=os.path.join(self.tmp.name, "audit.jsonl"),
+        )
+
+    def test_v11_ps_max_unconfirmed_120_cap_and_full_stamina_zero_delta(self) -> None:
+        # 1) 未确认真实 ps_max（默认 130）时：31002 喝药 49->120（实收71!=78）严判不干净、0 冲突
+        st_unconf = _make_clean_state(ps_max=130, store_extra_effect_pct=12)
+        st_unconf["_ps_max_confirmed"] = False
+        cd.append_crowd_event(st_unconf, {
+            "type": "store_buy_diff",
+            "item_id": 31002,
+            "atomic_clean": True,
+            "ps_before": 49,
+            "ps_after": 120,
+            "ps_cap_after": 130,
+            "ps_max_confirmed": False,
+        })
+        self.assertEqual(self.obs.drain_state_events(st_unconf, hud_config=self.cfg_on), 0)
+
+        # 2) 未确认真实 ps_max 时：31001 满体 120->120 喝药（delta=0）同样不报 ps_zero_expected
+        cd.append_crowd_event(st_unconf, {
+            "type": "store_buy_diff",
+            "item_id": 31001,
+            "atomic_clean": True,
+            "ps_before": 120,
+            "ps_after": 120,
+            "ps_cap_after": 130,
+            "ps_max_confirmed": False,
+        })
+        self.assertEqual(self.obs.drain_state_events(st_unconf, hud_config=self.cfg_on), 0)
+
+        # 3) 即使已确认 ps_max=130，满体 130->130 喝 31001 也不报 ps_zero_expected
+        st_conf = _make_clean_state(ps_max=130, store_extra_effect_pct=12)
+        st_conf["_ps_max_confirmed"] = True
+        cd.append_crowd_event(st_conf, {
+            "type": "store_buy_diff",
+            "item_id": 31001,
+            "atomic_clean": True,
+            "ps_before": 130,
+            "ps_after": 130,
+            "ps_cap_after": 130,
+            "ps_max_confirmed": True,
+        })
+        self.assertEqual(self.obs.drain_state_events(st_conf, hud_config=self.cfg_on), 0)
+
+        # 4) 未知项 30057/30059（保留的 2★ 白神待采项）未确认上限触达 120 时降级 info_only；确认 130 后 49->119 才允许 gold
+        cd.append_crowd_event(st_unconf, {
+            "type": "store_buy_diff",
+            "item_id": 30057,
+            "atomic_clean": True,
+            "ps_before": 27,
+            "ps_after": 120,
+            "ps_cap_after": 130,
+            "ps_max_confirmed": False,
+        })
+        self.assertEqual(self.obs.drain_state_events(st_unconf, hud_config=self.cfg_on), 1)
+        self.assertEqual(self.obs.peek_queue()[-1]["clean_grade"], "info_only")
+
+        cd.append_crowd_event(st_conf, {
+            "type": "store_buy_diff",
+            "item_id": 30059,
+            "atomic_clean": True,
+            "ps_before": 49,
+            "ps_after": 119,
+            "ps_cap_after": 130,
+            "ps_max_confirmed": True,
+        })
+        self.assertEqual(self.obs.drain_state_events(st_conf, hud_config=self.cfg_on), 1)
+        self.assertEqual(self.obs.peek_queue()[-1]["clean_grade"], "gold")
+
+    def test_v11_blizzard_store_split_floor_and_rarity_buckets_online_cases(self) -> None:
+        # 精确反算单点验算
+        self.assertEqual(cd.invert_split_floor_interval(75, 78, 12), (40, 40))
+        self.assertEqual(cd.invert_split_floor_interval(113, 78, 12), (60, 60))
+        self.assertEqual(cd.invert_split_floor_interval(31, 48, 12), (20, 20))
+        self.assertEqual(cd.invert_split_floor_interval(61, 43, 12), (40, 40))
+        self.assertEqual(cd.invert_split_floor_interval(95, 48, 12), (60, 60))
+        self.assertEqual(cd.invert_split_floor_interval(85, 43, 0), (60, 60))
+        self.assertEqual(cd.invert_split_floor_interval(48, 20, 0), (40, 40))
+
+        # 线上 7 台设备真实案例回放：全部应 0 冲突
+        online_cases = [
+            # (iid, stat_id, delta, sppa_map, eff66)
+            (31028, 103, 75, {2: 83, 3: 78, 4: 78, 5: 78}, 12),   # e81a42 R42 紫+
+            (31029, 103, 113, {2: 83, 3: 78, 4: 78, 5: 78}, 12),  # e81a42 R42 金++
+            (31024, 102, 75, {2: 83, 3: 78, 4: 78, 5: 78}, 12),   # bde56b R42 紫+
+            (31032, 105, 75, {2: 78, 3: 78, 4: 73, 5: 73}, 12),   # 977af8 R42 紫+
+            (31036, 104, 75, {2: 78, 3: 78, 4: 73, 5: 73}, 12),   # 977af8 R42 紫+
+            (31028, 103, 61, {2: 48, 3: 43, 4: 43, 5: 43}, 12),   # 1f98a1 R44 紫+
+            (31027, 103, 31, {2: 48, 3: 43, 4: 43, 5: 43}, 12),   # 103d3f R28 蓝
+            (31021, 101, 95, {2: 53, 3: 48, 4: 48, 5: 48}, 12),   # 614243 R35 金++
+            (31033, 105, 85, {2: 48, 3: 43, 4: 43, 5: 43}, 0),    # 081541 R24 金++
+            (31028, 103, 48, {2: 25, 3: 20, 4: 20, 5: 20}, 0),    # 081541 R29 紫+
+        ]
+        for iid, sid, delta, sppa, e66 in online_cases:
+            st = _make_clean_state(store_ppa=sppa, store_extra_effect_pct=e66)
+            cd.append_crowd_event(st, {
+                "type": "store_buy_diff",
+                "item_id": iid,
+                "atomic_clean": True,
+                "props_before": {sid: 400},
+                "props_after": {sid: 400 + delta},
+                "prop_max_after": {sid: 1600},
+            })
+            self.assertEqual(
+                self.obs.drain_state_events(st, hud_config=self.cfg_on),
+                0,
+                f"线上实机真值样本不应误报冲突: iid={iid} delta={delta} sppa={sppa} e66={e66}",
+            )
+
+        # 目录稀有度桶位抽检
+        self.assertEqual(cc.BLIZZARD_STORE_ITEM_CATALOG[31019]["ppa_bucket"], 2)
+        self.assertEqual(cc.BLIZZARD_STORE_ITEM_CATALOG[31020]["ppa_bucket"], 3)
+        self.assertEqual(cc.BLIZZARD_STORE_ITEM_CATALOG[31021]["ppa_bucket"], 4)
+        self.assertEqual(cc.BLIZZARD_STORE_ITEM_CATALOG[31041]["ppa_bucket"], 4)
+        self.assertEqual(cc.BLIZZARD_STORE_ITEM_CATALOG[31204]["ppa_bucket"], 4)
+        self.assertEqual(cc.BLIZZARD_STORE_ITEM_CATALOG[31206]["ppa_bucket"], 4)
+        self.assertEqual(cc.BLIZZARD_STORE_ITEM_CATALOG[31223]["ppa_bucket"], 3)
+        self.assertEqual(cc.BLIZZARD_STORE_ITEM_CATALOG[31224]["ppa_bucket"], 4)
+
+    def test_v11_gasha_ocr_polluted_title_and_approx_reason_blocked(self) -> None:
+        st = _make_clean_state()
+        dirty_titles = ["# 30319", "# 30312", "# 彐0彐13", "彐0彐04", "彐01 2 1", "30303", "未知#35106卡"]
+        for i, bad_t in enumerate(dirty_titles):
+            cid_i = 35100 + i
+            self.assertTrue(cd.is_polluted_gasha_ocr_title(bad_t, cfg_id=cid_i), f"应识别脏标题: {bad_t}")
+            cd.append_crowd_event(st, {
+                "type": "gasha_ocr",
+                "cfg_id": cid_i,
+                "base_cfg_id": 95,
+                "upgrade_tier": 0,
+                "confidence": 0.94,
+                "title": bad_t,
+                "reason": "minigame_boost_95_96",
+            })
+        # 近似兜底 reason 同样拦截
+        cd.append_crowd_event(st, {
+            "type": "gasha_ocr",
+            "cfg_id": 30304,
+            "base_cfg_id": 1127,
+            "upgrade_tier": 0,
+            "confidence": 0.94,
+            "title": "极寒苦行",
+            "reason": "recommended_two_stats_approx",
+        })
+        self.assertEqual(self.obs.drain_state_events(st, hud_config=self.cfg_on), 0)
+
+        # 干净精确标题放行
+        self.assertFalse(cd.is_polluted_gasha_ocr_title("小游戏强化", cfg_id=30053))
+        cd.append_crowd_event(st, {
+            "type": "gasha_ocr",
+            "cfg_id": 30053,
+            "base_cfg_id": 95,
+            "upgrade_tier": 1,
+            "confidence": 0.94,
+            "title": "小游戏强化",
+            "reason": "minigame_boost_95_96",
+        })
+        self.assertEqual(self.obs.drain_state_events(st, hud_config=self.cfg_on), 1)
+
+    def test_v11_shirakami_known_store_items_skipped_while_unverified_kept(self) -> None:
+        st = _make_clean_state()
+        # 已实锤白神 0★ 四系与 2★ 30063 在货架与购买差分均静默跳过
+        cd.append_crowd_event(st, {
+            "type": "store_shelf",
+            "items": [
+                {"item_id": 30007, "price": 0},
+                {"item_id": 30021, "price": 0},
+                {"item_id": 30035, "price": 0},
+                {"item_id": 30049, "price": 0},
+                {"item_id": 30063, "price": 30},
+            ],
+        })
+        cd.append_crowd_event(st, {
+            "type": "store_buy_diff",
+            "item_id": 30063,
+            "atomic_clean": True,
+            "ps_before": 40,
+            "ps_after": 110,
+            "ps_cap_after": 130,
+            "ps_max_confirmed": True,
+        })
+        self.assertEqual(self.obs.drain_state_events(st, hud_config=self.cfg_on), 0)
+
+        # 未完全实锤的 2★ 白神 30057/30059/30061 保留采集
+        cd.append_crowd_event(st, {
+            "type": "store_shelf",
+            "items": [
+                {"item_id": 30057, "price": 30},
+                {"item_id": 30059, "price": 30},
+                {"item_id": 30061, "price": 30},
+            ],
+        })
+        self.assertEqual(self.obs.drain_state_events(st, hud_config=self.cfg_on), 3)
+
+    def test_v11_review_tool_dirty_ocr_pagination_and_silver_display(self) -> None:
+        import importlib.util
+
+        script_path = os.path.join(ROOT_DIR, "scripts", "review_crowd_dict.py")
+        if not os.path.isfile(script_path):
+            self.skipTest("scripts/review_crowd_dict.py 仅在私有运维仓存在")
+
+        spec = importlib.util.spec_from_file_location(
+            "review_crowd_dict_mod",
+            script_path,
+        )
+        rcd = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(rcd)
+
+        # 1) 审核台自动剔除遮挡脏标题样本，解除假 VARIANCE_WARNING
+        cand_ocr = {
+            "obs_key": "gasha:blizzard:30301",
+            "obs_kind": "gasha_ocr",
+            "chapter_family": "blizzard",
+            "total_rows": 4,
+            "distinct_devices": 4,
+            "distinct_ip_days": 3,
+            "gold_count": 4,
+            "samples": [
+                {"device_hash": "d1", "ip_day_hash": "i1", "clean_grade": "gold", "payload": {"base_cfg_id": 1125, "upgrade_tier": 0, "confidence": 0.94, "title": "冰湖冬钓", "reason": "recommended_two_stats"}},
+                {"device_hash": "d2", "ip_day_hash": "i2", "clean_grade": "gold", "payload": {"base_cfg_id": 1125, "upgrade_tier": 0, "confidence": 0.94, "title": "冰湖冬钓", "reason": "recommended_two_stats"}},
+                {"device_hash": "d3", "ip_day_hash": "i3", "clean_grade": "gold", "payload": {"base_cfg_id": 1125, "upgrade_tier": 0, "confidence": 0.94, "title": "冰湖冬钓", "reason": "recommended_two_stats"}},
+                {"device_hash": "baac71", "ip_day_hash": "i4", "clean_grade": "gold", "payload": {"base_cfg_id": 1127, "upgrade_tier": 1, "confidence": 0.94, "title": "# 30301", "reason": "recommended_two_stats"}},
+            ],
+        }
+        ev_ocr = rcd.evaluate_candidate_group(cand_ocr, min_devices=3, min_ip_days=2)
+        self.assertEqual(ev_ocr["verdict"], "HIGH_CONFIDENCE")
+        self.assertEqual(ev_ocr["filtered_dirty_ocr"], 1)
+
+        # 历史旧版误把《极寒苦行》标 recommended_two_stats 的样本同样不得进 HIGH_CONFIDENCE
+        cand_kuxing = {
+            "obs_key": "gasha:blizzard:30304",
+            "obs_kind": "gasha_ocr",
+            "chapter_family": "blizzard",
+            "total_rows": 3,
+            "distinct_devices": 3,
+            "distinct_ip_days": 2,
+            "gold_count": 3,
+            "samples": [
+                {"device_hash": f"d{k}", "ip_day_hash": f"i{k}", "clean_grade": "gold", "payload": {"base_cfg_id": 1127, "upgrade_tier": 0, "confidence": 0.94, "title": "极寒苦行", "reason": "recommended_two_stats"}}
+                for k in range(3)
+            ],
+        }
+        ev_kx = rcd.evaluate_candidate_group(cand_kuxing, min_devices=3, min_ip_days=2)
+        self.assertEqual(ev_kx["verdict"], "INFO_ONLY")
+        self.assertIsNone(ev_kx["proposed_overlay"])
+
+        # 2) 单条 silver 样本绝不显示 `UNIQUE 唯一解=97`
+        cand_silver = {
+            "obs_key": "store:blizzard:31220",
+            "obs_kind": "store_diff",
+            "chapter_family": "blizzard",
+            "total_rows": 6,
+            "distinct_devices": 6,
+            "distinct_ip_days": 3,
+            "gold_count": 0,
+            "silver_count": 1,
+            "samples": [
+                {"device_hash": "d1", "ip_day_hash": "i1", "clean_grade": "silver", "payload": {"base_lo": 97, "base_hi": 97}},
+            ],
+        }
+        ev_silver = rcd.evaluate_candidate_group(cand_silver)
+        rep = rcd.format_review_report([ev_silver], {"dict_version": "0"}, use_color=False, truncated_kinds=["unknown_id"])
+        self.assertNotIn("UNIQUE 唯一解=97", rep)
+        self.assertIn("待复核(仅silver/无gold", rep)
+        self.assertIn("存在截断: unknown_id", rep)
+
+        # 3) get_all_candidates 未传 kind 时按 4 类分拉去重并聚合 truncated_kinds
+        client = rcd.WorkerAdminClient("https://example.invalid", "k")
+        seen_kinds: list[str] = []
+
+        def fake_get_candidates(*, days=14, kind="", conflict_only=False, obs_key="", limit=500, sample_limit=50):
+            seen_kinds.append(kind)
+            return {
+                "ok": True,
+                "active_overlay": {"dict_version": "0"},
+                "truncated": (kind == "unknown_id"),
+                "candidates": [{"obs_key": f"k:{kind}:1", "obs_kind": kind, "chapter_family": "blizzard", "samples": []}],
+            }, ""
+
+        client.get_candidates = fake_get_candidates  # type: ignore[method-assign]
+        merged, err = client.get_all_candidates(days=14)
+        self.assertEqual(err, "")
+        self.assertEqual(seen_kinds, ["store_diff", "gasha_ocr", "gasha_diff", "unknown_id"])
+        self.assertEqual(len(merged["candidates"]), 4)
+        self.assertEqual(merged["truncated_kinds"], ["unknown_id"])
 
 
 if __name__ == "__main__":

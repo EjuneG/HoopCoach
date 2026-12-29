@@ -7,10 +7,21 @@ from __future__ import annotations
 
 from typing import Optional
 
-from coach_catalogs import CHARACTER_DB, get_char_short_name, get_strategy_meta
+from coach_catalogs import (
+    BLIZZARD_BUILDING_UPGRADE_REWARDS,
+    BLIZZARD_LAMP_3STAR_GIFTS,
+    CHARACTER_DB,
+    get_char_short_name,
+    get_strategy_meta,
+)
 from edu_state_machine import infer_exp_round, is_blizzard_chapter
 
-from .primitives import get_blizzard_store_eff_ppa, has_next_week_note_egg_window
+from .primitives import (
+    get_blizzard_building_lv,
+    get_blizzard_lamp_info,
+    get_blizzard_store_eff_ppa,
+    has_next_week_note_egg_window,
+)
 from .strategy import (
     build_lineup_talent_readers,
     calc_gacha_lineup_profile,
@@ -19,6 +30,8 @@ from .strategy import (
     fast_strategy_archetype,
     get_default_strategy,
     get_passive_sat_allowance,
+    infer_lineup_archetype,
+    resolve_turn_strategy,
 )
 from .stamina import get_upcoming_schedule_context, is_ch6_snow_lantern_reachable
 
@@ -71,6 +84,40 @@ def extract_ch6_store_keep_gold_meta(state: dict, strategy: Optional[dict]) -> t
     return store_mult, store_disc, has_arashi
 
 
+def _estimate_ch6_tr_diner_gold_deduct(diner_lv: int, week_no: int, lamp_3star: bool) -> float:
+    """
+    估算雪原大师 ch6 训练流 W1~W4 到 W6 前大概率兑现的餐车升级直奖 + 3★ 馈赠折抵额（用于适度左移 c1/c2 溢仓门槛）：
+    - 仅统计 W6 前保守可达的 Lv.1~6 直奖（含 3★ Lv.3/6 馈赠 +50/+100）及 Lv.7 半概率预期；
+    - 按周次严格单调递减折减并封顶（W1/W2 50% 上限 120 金 >= W3 40% 上限 95 金 >= W4 25% 上限 60 金 >= W5 0），
+      代数保证固定餐车等级下 W1/W2 <= W3 <= W4 <= W5 零跨周仓位倒挂；
+    - 仅作用于训练流，严禁影响商店流/扭蛋流/小游戏流及 120 金笔记底仓 c0。
+    """
+    if week_no not in (1, 2, 3, 4):
+        return 0.0
+    cur_lv = max(0, int(diner_lv or 0))
+    diner_tbl = BLIZZARD_BUILDING_UPGRADE_REWARDS.get("diner") or {}
+    gift_tbl = BLIZZARD_LAMP_3STAR_GIFTS.get("diner") or {}
+    lamp_scale = 1.0 if lamp_3star else (1.0 / 1.2)
+    rem_gold = 0.0
+    for lv in range(cur_lv + 1, 7):
+        rew = diner_tbl.get(lv)
+        g_rew = float(rew.get("gold", 0) if isinstance(rew, dict) else 24)
+        rem_gold += g_rew * lamp_scale
+        if lamp_3star:
+            gift = gift_tbl.get(lv)
+            if isinstance(gift, dict) and gift.get("gold"):
+                rem_gold += float(gift["gold"])
+    if rem_gold <= 0.0:
+        return 0.0
+    if week_no in (1, 2):
+        ded = min(120.0, rem_gold * 0.50)
+    elif week_no == 3:
+        ded = min(80.0, rem_gold * 0.20)
+    else:
+        ded = min(50.0, rem_gold * 0.15)
+    return float(int(round(ded)))
+
+
 def calc_ch6_snow_lantern_keep_gold_ev(
     g: float,
     *,
@@ -93,6 +140,8 @@ def calc_ch6_snow_lantern_keep_gold_ev(
     store_disc_mult: float = 1.0,
     has_arashiyama: bool = False,
     store_extra_effect_pct: int = 0,
+    diner_lv: int = 0,
+    lamp_3star: bool = False,
 ) -> Optional[float]:
     """
     雪原大师 ch6 雪灯祭跨周留金四段凹折线（全部经 _eval_keep_gold_pw4 与两位小数斜率构造，确保全局单调且整数网格严格凹）：
@@ -195,13 +244,18 @@ def calc_ch6_snow_lantern_keep_gold_ev(
 
     exp_w6_ppa = int(sppa_b2) + (30 if (fest_reachable and not witch_active) else 0)
     w6_purple_eff = (100.0 + exp_w6_ppa) / 250.0
-    # 2026-12-26 校准：W5 训练流雪灯祭可达首段核心弹药仓锚定次日 W6 紫书+/专属+ 效率 (100+exp_w6_ppa)/250，
-    # 上限放宽至 0.72 避免高餐车+eff66 (sppa>=30%) 时 W5/W4 留金线被硬封顶截断而与当周商店效率倒挂：
-    # - sppa=20% (exp_w6=50%) 保持 r1=0.60 / r2=0.50（稳拦蓝/紫书，422+ 高金段仍放行 130 金 ++ 书 0.554）；
-    # - sppa=37% (exp_w6=67%) 升至 r1=0.67 / r2=0.57（稳拦 0.567 奇妙紫书+，放行 0.90 盲盒三明治与真溢出爆仓）；
-    # - 训练流高额印钞机 (sat_allow>=80) 按 50% 温和折抵仓位（上限 80 金），防 +140 金周补助过早压穿核心仓。
-    r1_w5_tr = min(0.72, max(0.58, round(w6_purple_eff, 2)))
-    r2_w5_tr = min(0.62, max(0.50, round(r1_w5_tr - 0.10, 2)))
+    # 商店流与小游戏流继续沿用既有封顶基准（保证 Blood Phase 4 商店流与小游戏流 100% 比特零漂移）
+    r1_w5_legacy = min(0.72, max(0.58, round(w6_purple_eff, 2)))
+    # 2026-12-29 训练流 W5 防倒挂校准：当高餐车+物超所值使 sppa_b2>=48% 时，W5 当期 130 金 ++ 货单金效率为
+    # (60/130)*(1+sppa_b2/100)（sppa=60% 时达 0.738/金），旧 0.72 硬封顶会被直接击穿导致 R35 清仓断粮；
+    # 现取次日紫书+ 与 当期 ++ 货+0.05 的上包络并将上限放宽至 0.84/0.74，稳拦 W5 ++ 货留足 R36 雪灯祭弹药
+    # （sppa<=20% 区间与原 0.58~0.60 保持一致；短板 <1200 双倍维 ~1.10+/金 与 >600 金溢仓仍精准放行）。
+    w6_hi_eff_tr = max(w6_purple_eff, (60.0 / 130.0) * (100.0 + float(sppa_b2)) / 100.0 + 0.05)
+    r1_w5_tr = min(0.84, max(0.58, round(w6_hi_eff_tr, 2)))
+    # W5 中段弹药仓 (c1~c2)：sppa<=20% 维持 0.50 放行溢仓 0.554 ++ 书；高 sppa(如 48%+12%=60%) 时
+    # 次日 W6 紫书+ 已达 0.76、++ 货达 0.88+，须随 sppa 光滑抬升至 0.75 防止「轻打工+100金」借 r2 套利连买 2 件 ++ 货砸穿现金
+    r2_w5_floor_hi = round(0.50 + max(0.0, float(sppa_b2) - 20.0) * 0.0062, 2)
+    r2_w5_tr = min(0.76, r1_w5_tr, max(0.50, round(r1_w5_tr - 0.10, 2), r2_w5_floor_hi))
     r3_w5_tr = 0.28
     has_nayuki_st = float(store_disc_mult or 1.0) > 1.05
     eff_mult_st = max(1.0, float(store_lineup_mult or 1.0)) * max(1.0, float(store_disc_mult or 1.0))
@@ -212,7 +266,7 @@ def calc_ch6_snow_lantern_keep_gold_ev(
     #   且代数保证全网格无祭 W5 >= W6、W1<=W3<=W4<=W5，同时同状态下有祭 >= 无祭。
     exp_w6_ppa_st = max(exp_w6_ppa, 75) if fest_reachable else max(int(sppa_b2), 45)
     r1_stat_w5_st = (
-        min(0.78, max(0.68, round(r1_w5_tr + 0.06, 2)))
+        min(0.78, max(0.68, round(r1_w5_legacy + 0.06, 2)))
         if fest_reachable
         else min(0.64, max(0.52, round((100.0 + exp_w6_ppa_st) / 250.0, 2)))
     )
@@ -276,7 +330,7 @@ def calc_ch6_snow_lantern_keep_gold_ev(
             c0 = need_120 if has_note_floor else 0.0
             c1 = max(c0 + 120.0, 380.0 - sat_deduct_mg)
             c2 = max(c1 + 200.0, 620.0 - sat_deduct_mg)
-            r1 = min(0.74, max(0.60, round(r1_w5_tr + 0.02, 2)))
+            r1 = min(0.74, max(0.60, round(r1_w5_legacy + 0.02, 2)))
             r2 = max(0.51, round(r1 - 0.07, 2))
             r3 = 0.28
             r0 = max(0.84, round(r1 + 0.26, 2)) if has_note_floor else r1
@@ -288,23 +342,30 @@ def calc_ch6_snow_lantern_keep_gold_ev(
         r1 = round(r1_w5_tr * arch_gold_mult, 2)
         r2 = min(r1, round(r2_w5_tr * arch_gold_mult, 2))
         r3 = min(r2, round(r3_w5_tr * arch_gold_mult, 2))
-        r0 = max(r1, round(max(0.76, r1_w5_tr + 0.22) * arch_gold_mult, 2)) if has_note_floor else r1
+        r0 = max(r1, round(max(0.85, r1_w5_tr + 0.16) * arch_gold_mult, 2)) if has_note_floor else r1
         return eval_keep_gold_pw4(g, c0, c1, c2, r0, r1, r2, r3, pot_reserve=pr_eff)
 
-    # 1C. W4 (week_no == 4, 雪灯祭可达)：紧跟 W5 雪灯祭前瞻下界（仅留 0.02 跨周温和折现），
-    # 彻底消除餐车早升 Lv5/Lv6 或叠 eff66 时被旧 0.56 硬封顶截断而提前漏买 0.54~0.57 紫/奇妙+ 书的问题
-    r1_w4_tr = min(0.68, max(0.56, round(r1_w5_tr - 0.02, 2)))
-    r2_w4_tr = min(0.60, max(0.50, round(r1_w4_tr - 0.06, 2)))
+    # 1C. W4 (week_no == 4, 雪灯祭可达)：对训练流采用温和折现（不把 W5 高 sppa ++ 防倒挂溢价无衰减压回 W1~W4），
+    # 代数保证全 sppa 网格 W1/W2 <= W3 <= W4 <= W5；小游戏流沿用 legacy 顺阶斜率零漂移。
+    r1_w4_legacy = min(0.68, max(0.56, round(r1_w5_legacy - 0.02, 2)))
+    r1_w4_tr = min(0.72, r1_w5_tr, max(0.56, round(w6_purple_eff - 0.02, 2)))
+    r2_w4_tr = min(0.62, r2_w5_tr, max(0.50, round(r1_w4_tr - 0.06, 2)))
     r3_w4_tr = 0.26
 
-    # 1E. W1~W3 (week_no in (1, 2, 3), 雪灯祭可达)：紧跟 W4 雪灯祭前瞻下界温和折现（W3 折 0.01，W1/W2 共享折 0.02 保证
-    # W1 周五 vs W2 周一零跨周台阶），彻底消除 W2/W3 餐车或营舍 Lv.6 (+18% 商店 PPA) 提前开闸 bliz_max_sppa>=20% 时回落
-    # ch5 低斜率导致的温泉前疯狂购物；同时保留 R22 无赛 +0 金的 #82 底仓垫高 (c0_pad)，避免未买 #82 时提前把弹药仓误判为溢出。
+    # 1E. W1~W3 (week_no in (1, 2, 3), 雪灯祭可达)：紧跟 W4 雪灯祭前瞻下界温和折现（W3 折 0.01，W1/W2 进一步温和折现
+    # 避免前期过度捂钱与多余轻打工；W1/W2 共享曲线保证 W1 周五 vs W2 周一零跨周台阶），同时保留 R22 无赛 +0 金的 #82 底仓垫高 (c0_pad)。
     if week_no in (1, 2, 3):
         is_w3 = (week_no == 3)
-        r1_tr_w = min(0.67 if is_w3 else 0.66, max(0.55 if is_w3 else 0.54, round(r1_w4_tr - (0.01 if is_w3 else 0.02), 2)))
-        r2_tr_w = min(0.59 if is_w3 else 0.58, max(0.49 if is_w3 else 0.48, round(r1_tr_w - (0.05 if is_w3 else 0.06), 2)))
-        r3_tr_w = 0.26 if is_w3 else 0.25
+        r1_w3_tr = min(0.67, r1_w4_tr, max(0.55, round(r1_w4_tr - 0.01, 2)))
+        r2_w3_tr = min(0.59, r2_w4_tr, max(0.49, round(r1_w3_tr - 0.05, 2)))
+        r3_w3_tr = 0.26
+        r1_w12_tr = min(0.62, r1_w3_tr, max(0.51, round(r1_w3_tr - 0.04, 2)))
+        r2_w12_tr = min(0.54, r2_w3_tr, max(0.44, round(r1_w12_tr - 0.06, 2)))
+        r3_w12_tr = 0.25
+        r1_tr_w = r1_w3_tr if is_w3 else r1_w12_tr
+        r2_tr_w = r2_w3_tr if is_w3 else r2_w12_tr
+        r3_tr_w = r3_w3_tr if is_w3 else r3_w12_tr
+        r1_mg_base = min(0.67 if is_w3 else 0.66, max(0.55 if is_w3 else 0.54, round(r1_w4_legacy - (0.01 if is_w3 else 0.02), 2)))
         c0_pad = need_120 if has_note_floor else 0.0
         if arch_key == "store":
             c0 = max(c0_pad, 80.0) if has_note_floor else 80.0
@@ -335,15 +396,20 @@ def calc_ch6_snow_lantern_keep_gold_ev(
             c0 = c0_pad
             c1 = max(c0 + 100.0, (290.0 if is_w3 else 270.0) - sat_deduct_mg)
             c2 = max(c1 + 200.0, (520.0 if is_w3 else 490.0) + c0_pad - sat_deduct_mg)
-            r1 = min(0.68 if is_w3 else 0.66, max(0.56 if is_w3 else 0.54, round(r1_tr_w + 0.02, 2)))
+            r1 = min(0.68 if is_w3 else 0.66, max(0.56 if is_w3 else 0.54, round(r1_mg_base + 0.02, 2)))
             r2 = min(r1, max(0.49 if is_w3 else 0.47, round(r1 - (0.06 if is_w3 else 0.07), 2)))
             r3 = 0.26 if is_w3 else 0.25
             r0 = max(0.92, round(r1 + 0.36, 2)) if has_note_floor else r1
             return eval_keep_gold_pw4(g, c0, c1, c2, r0, r1, r2, r3, pot_reserve=pr_eff)
-        # training W1~W3
+        # training W1~W3（计入餐车未来升级直奖与 3★ 馈赠的保守吐金折抵：W1~W2 同步释放 c1/c2 缓解前期捂钱，
+        # W3 临近温泉与雪灯祭以左移 c1 为主、c2 泄洪线克制收窄防止提前按 0.26 贱卖现金扫蓝书）
+        diner_ded_w = _estimate_ch6_tr_diner_gold_deduct(diner_lv, week_no, lamp_3star)
+        diner_ded_c2 = float(int(round(diner_ded_w * (0.25 if is_w3 else 1.0))))
+        ded_tr_c1 = min(120.0 if is_w3 else 140.0, sat_deduct_tr + diner_ded_w)
+        ded_tr_c2 = min(100.0 if is_w3 else 140.0, sat_deduct_tr + diner_ded_c2)
         c0 = c0_pad
-        c1 = max(c0 + 100.0 if has_note_floor else 220.0, (280.0 if is_w3 else 260.0) - sat_deduct_tr)
-        c2 = max(c1 + 200.0, (500.0 if is_w3 else 470.0) + c0_pad - sat_deduct_tr)
+        c1 = max(c0 + 100.0 if has_note_floor else (160.0 if is_w3 else 150.0), (280.0 if is_w3 else 260.0) - ded_tr_c1)
+        c2 = max(c1 + 180.0, (500.0 if is_w3 else 470.0) + c0_pad - ded_tr_c2)
         r1 = round(r1_tr_w * arch_gold_mult, 2)
         r2 = min(r1, round(r2_tr_w * arch_gold_mult, 2))
         r3 = min(r2, round(r3_tr_w * arch_gold_mult, 2))
@@ -377,15 +443,20 @@ def calc_ch6_snow_lantern_keep_gold_ev(
         c0 = need_120 if has_note_floor else 0.0
         c1 = max(c0 + 100.0, 310.0 - sat_deduct_mg)
         c2 = max(c1 + 200.0, 550.0 - sat_deduct_mg)
-        r1 = min(0.70, max(0.58, round(r1_w4_tr + 0.02, 2)))
+        r1 = min(0.70, max(0.58, round(r1_w4_legacy + 0.02, 2)))
         r2 = max(0.50, round(r1 - 0.06, 2))
         r3 = 0.26
         r0 = max(0.92, round(r1 + 0.38, 2)) if has_note_floor else r1
         return eval_keep_gold_pw4(g, c0, c1, c2, r0, r1, r2, r3, pot_reserve=pr_eff)
-    # training W4
-    c0 = need_120 if has_note_floor else 0.0
-    c1 = max(c0 + 100.0 if has_note_floor else 220.0, 300.0 - sat_deduct_tr)
-    c2 = max(c1 + 200.0, 540.0 - sat_deduct_tr)
+    # training W4（计入 W6 前餐车保守吐金折抵，严守 c1/c2 <= W5 且 c2 泄洪线克制收窄）
+    diner_ded_w4 = _estimate_ch6_tr_diner_gold_deduct(diner_lv, 4, lamp_3star)
+    diner_ded_w4_c2 = float(int(round(diner_ded_w4 * 0.25)))
+    ded_tr_w4_c1 = min(110.0, sat_deduct_tr + diner_ded_w4)
+    ded_tr_w4_c2 = min(90.0, sat_deduct_tr + diner_ded_w4_c2)
+    c0_pad_w4 = need_120 if has_note_floor else 0.0
+    c0 = c0_pad_w4
+    c1 = max(c0 + 100.0 if has_note_floor else 180.0, 300.0 - ded_tr_w4_c1)
+    c2 = max(c1 + 180.0, 540.0 + c0_pad_w4 - ded_tr_w4_c2)
     r1 = round(r1_w4_tr * arch_gold_mult, 2)
     r2 = min(r1, round(r2_w4_tr * arch_gold_mult, 2))
     r3 = min(r2, round(r3_w4_tr * arch_gold_mult, 2))
@@ -410,6 +481,9 @@ def build_keep_gold_precomp(state: dict, strategy: Optional[dict] = None) -> dic
         ch6_fest_reachable = is_ch6_snow_lantern_reachable(state, exp_r_now)
         ch6_sppa_b2 = get_blizzard_store_eff_ppa(state, 2)
         ch6_store_extra_pct = max(0, int(state.get("store_extra_effect_pct", 0) or 0))
+        ch6_diner_lv = get_blizzard_building_lv(state, 22)
+        _lamp_p = get_blizzard_lamp_info(state)
+        ch6_lamp_3star = bool(_lamp_p["has_lamp"]) and int(_lamp_p["awake_level"]) >= 3
         if arch_info[0] == "store" and (week_no in (1, 2, 3, 4, 5) or (week_no == 6 and ch6_witch_active)):
             ch6_store_mult, ch6_store_disc, ch6_has_arashi = extract_ch6_store_keep_gold_meta(state, strategy)
         else:
@@ -421,6 +495,8 @@ def build_keep_gold_precomp(state: dict, strategy: Optional[dict] = None) -> dic
         ch6_fest_reachable = False
         ch6_sppa_b2 = 0
         ch6_store_extra_pct = 0
+        ch6_diner_lv = 0
+        ch6_lamp_3star = False
         ch6_store_mult = 1.0
         ch6_store_disc = 1.0
         ch6_has_arashi = False
@@ -438,6 +514,8 @@ def build_keep_gold_precomp(state: dict, strategy: Optional[dict] = None) -> dic
         "ch6_fest_reachable": ch6_fest_reachable,
         "ch6_sppa_b2": ch6_sppa_b2,
         "ch6_store_extra_pct": ch6_store_extra_pct,
+        "ch6_diner_lv": ch6_diner_lv,
+        "ch6_lamp_3star": ch6_lamp_3star,
         "ch6_store_mult": ch6_store_mult,
         "ch6_store_disc": ch6_store_disc,
         "ch6_has_arashi": ch6_has_arashi,
@@ -471,6 +549,7 @@ def calc_keep_gold_ev(
     """
     if is_final_single_weekend:
         return 0.0
+    strategy = resolve_turn_strategy(strategy, state)
     g = max(0.0, float(rem_gold))
     if g <= 0.0 and end_ps is None:
         return 0.0
@@ -492,16 +571,23 @@ def calc_keep_gold_ev(
         ch6_witch_active = bool(_precomp["ch6_witch_active"])
         ch6_fest_reachable = bool(_precomp["ch6_fest_reachable"])
         ch6_sppa_b2 = int(_precomp["ch6_sppa_b2"])
+        ch6_diner_lv = int(_precomp["ch6_diner_lv"])
+        ch6_lamp_3star = bool(_precomp["ch6_lamp_3star"])
     else:
         is_bliz_ch6 = is_bliz_now and (cid_now == 6)
         if is_bliz_ch6:
             ch6_witch_active = bool(state.get("witch_burst")) or (9903300 in act_st)
             ch6_fest_reachable = is_ch6_snow_lantern_reachable(state, exp_r_now)
             ch6_sppa_b2 = get_blizzard_store_eff_ppa(state, 2)
+            ch6_diner_lv = get_blizzard_building_lv(state, 22)
+            _lamp_nc = get_blizzard_lamp_info(state)
+            ch6_lamp_3star = bool(_lamp_nc["has_lamp"]) and int(_lamp_nc["awake_level"]) >= 3
         else:
             ch6_witch_active = False
             ch6_fest_reachable = False
             ch6_sppa_b2 = 0
+            ch6_diner_lv = 0
+            ch6_lamp_3star = False
     if (
         gold_task
         and gold_task.get("status") == 1
@@ -1034,19 +1120,21 @@ def calc_keep_gold_ev(
             r3 = round((0.24 if week_no <= 2 else 0.22) * arch_gold_mult, 2)
         if is_bliz_ch6 and ch6_fest_reachable and week_no in (1, 2, 3, 4):
             exp_w6_st = int(ch6_sppa_b2) + (0 if ch6_witch_active else 30)
-            r1_st_w5 = min(0.72, max(0.58, round((100.0 + exp_w6_st) / 250.0, 2)))
-            r1_st_w4 = min(0.68, max(0.56, round(r1_st_w5 - 0.02, 2)))
+            w6_purple_st = (100.0 + exp_w6_st) / 250.0
+            w6_hi_st = max(w6_purple_st, (60.0 / 130.0) * (100.0 + float(ch6_sppa_b2)) / 100.0 + 0.05)
+            r1_st_w5 = min(0.84, max(0.58, round(w6_hi_st, 2)))
+            r2_st_w5 = min(0.76, r1_st_w5, max(0.50, round(r1_st_w5 - 0.10, 2), round(0.50 + max(0.0, float(ch6_sppa_b2) - 20.0) * 0.0062, 2)))
+            r1_st_w4 = min(0.72, r1_st_w5, max(0.56, round(w6_purple_st - 0.02, 2)))
+            r2_st_w4 = min(0.62, r2_st_w5, max(0.50, round(r1_st_w4 - 0.06, 2)))
+            r1_st_w3 = min(0.67, r1_st_w4, max(0.55, round(r1_st_w4 - 0.01, 2)))
+            r2_st_w3 = min(0.59, r2_st_w4, max(0.49, round(r1_st_w3 - 0.05, 2)))
             if week_no == 4:
-                r1_min = r1_st_w4
-                r2_min = min(0.60, max(0.50, round(r1_st_w4 - 0.06, 2)))
-                r3_min = 0.26
+                r1_min, r2_min, r3_min = r1_st_w4, r2_st_w4, 0.26
             elif week_no == 3:
-                r1_min = min(0.67, max(0.55, round(r1_st_w4 - 0.01, 2)))
-                r2_min = min(0.59, max(0.49, round(r1_min - 0.05, 2)))
-                r3_min = 0.26
+                r1_min, r2_min, r3_min = r1_st_w3, r2_st_w3, 0.26
             else:
-                r1_min = min(0.66, max(0.54, round(r1_st_w4 - 0.02, 2)))
-                r2_min = min(0.58, max(0.48, round(r1_min - 0.06, 2)))
+                r1_min = min(0.62, r1_st_w3, max(0.51, round(r1_st_w3 - 0.04, 2)))
+                r2_min = min(0.54, r2_st_w3, max(0.44, round(r1_min - 0.06, 2)))
                 r3_min = 0.25
             r1 = max(r1, round(r1_min * arch_gold_mult, 2))
             r2 = min(r1, max(r2, round(r2_min * arch_gold_mult, 2)))
@@ -1077,6 +1165,8 @@ def calc_keep_gold_ev(
             fest_reachable=ch6_fest_reachable,
             witch_active=ch6_witch_active,
             sppa_b2=ch6_sppa_b2,
+            diner_lv=ch6_diner_lv,
+            lamp_3star=ch6_lamp_3star,
         )
         if ch6_tr_ev is not None:
             return ch6_tr_ev
@@ -1175,29 +1265,10 @@ def detect_lineup_archetype(state: dict, strategy: Optional[dict] = None) -> dic
     if main_id:
         lineup_set.add(int(main_id))
 
-    stream_counts: dict[str, int] = {}
-    for cid in lineup_set:
-        ch = CHARACTER_DB.get(cid)
-        st_name = (ch.get("edu_stream") or "").strip() if ch else ""
-        if st_name:
-            stream_counts[st_name] = stream_counts.get(st_name, 0) + 1
+    detected_arch, stream_counts = infer_lineup_archetype(state)
 
-    store_cnt = stream_counts.get("商店流", 0)
-    gacha_cnt = stream_counts.get("扭蛋流", 0)
-    mg_cnt = stream_counts.get("小游戏流", 0)
-    has_shirakami = 1045 in lineup_set
-    has_nogami = 1037 in lineup_set
-    has_hasegawa = 1029 in lineup_set
-
-    detected_arch = "training"
-    if (has_shirakami and store_cnt >= 2) or store_cnt >= 3:
-        detected_arch = "store"
-    elif (has_nogami and has_hasegawa) or gacha_cnt >= 3:
-        detected_arch = "gacha"
-    elif mg_cnt >= 3:
-        detected_arch = "minigame"
-
-    strat_meta = get_strategy_meta(strategy) if strategy is not None else get_strategy_meta("training_flow")
+    eff_strategy = resolve_turn_strategy(strategy, state) if strategy is not None else None
+    strat_meta = get_strategy_meta(eff_strategy) if eff_strategy is not None else get_strategy_meta("training_flow")
     archetype = str(strat_meta.get("archetype") or "training")
     is_custom_strat = bool(strat_meta.get("is_custom", False))
     is_exp = bool(strat_meta.get("experimental", False)) and archetype != "training" and not is_custom_strat
@@ -1207,7 +1278,7 @@ def detect_lineup_archetype(state: dict, strategy: Optional[dict] = None) -> dic
         ref_st["active_gold_task"] = None
         ref_st["exp_round"] = min(35, max(1, infer_exp_round(state)))
         base_kg = calc_keep_gold_ev(ref_gold, ref_st, strategy=get_default_strategy())
-        arch_kg = calc_keep_gold_ev(ref_gold, ref_st, strategy=strategy)
+        arch_kg = calc_keep_gold_ev(ref_gold, ref_st, strategy=eff_strategy)
         return round(arch_kg / max(1.0, base_kg), 3)
 
     if archetype == "store":

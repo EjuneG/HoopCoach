@@ -140,9 +140,11 @@ class TestPoolAutoSync(unittest.TestCase):
             no_overrides = os.path.join(tmp, "missing_overrides.json")
 
             with (
+                patch.object(note_advisor, "BASE_DIR", tmp),
                 patch.object(note_advisor, "NOTE_POOL_CACHE_FILE", note_cache),
                 patch.object(note_advisor, "NOTE_VISUAL_CACHE_FILE", os.path.join(tmp, "missing_vis.json")),
                 patch.object(note_advisor, "NOTE_OVERRIDES_FILE", no_overrides),
+                patch.object(equipment_advisor, "BASE_DIR", tmp),
                 patch.object(equipment_advisor, "EQUIP_POOL_FILE", equip_cache),
                 patch.object(equipment_advisor, "EQUIP_OVERRIDES_FILE", os.path.join(tmp, "missing_eq_ov.json")),
             ):
@@ -177,6 +179,7 @@ class TestPoolAutoSync(unittest.TestCase):
             no_overrides = os.path.join(tmp, "missing_overrides.json")
 
             with (
+                patch.object(note_advisor, "BASE_DIR", tmp),
                 patch.object(note_advisor, "DOCS_DIR", ""),
                 patch.object(note_advisor, "LOG_DIR", ""),
                 patch.object(note_advisor, "_INITIAL_DOCS_DIR", ""),
@@ -967,6 +970,7 @@ console.log("NODE_SYNC_TIP_OK");
                 )
 
             with (
+                patch.object(na, "BASE_DIR", tmp),
                 patch.object(na, "LOG_DIR", log_dir),
                 patch.object(na, "DOCS_DIR", docs_dir),
                 patch.object(na, "NOTE_POOL_CACHE_FILE", pool_file),

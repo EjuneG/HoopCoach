@@ -9,6 +9,7 @@ from typing import Optional
 
 from coach_catalogs import (
     BLIZZARD_BUILDING_LV3_PASSIVES,
+    CHARACTER_DB,
     CLARICE_PS_THRESH_BY_LV,
     FACILITY_STAT_TOPOLOGY,
     MOCHIZUKI_PS_THRESH_BY_LV,
@@ -32,6 +33,76 @@ from .primitives import (
 
 
 _DEFAULT_STRATEGY_CACHE: Optional[dict] = None
+_AUTO_STRATEGY_CACHE: dict[str, dict] = {}
+_AUTO_ARCHETYPE_TO_STRATEGY_KEY: dict[str, str] = {
+    "training": "training_flow",
+    "store": "store_flow",
+    "gacha": "gacha_flow",
+    "minigame": "minigame_flow",
+}
+
+
+def is_auto_strategy(strategy: Optional[dict]) -> bool:
+    """判断给定策略字典是否为「自适应（auto）」委托器。"""
+    if not isinstance(strategy, dict):
+        return False
+    return bool(
+        strategy.get("_is_auto")
+        or strategy.get("_strategy_key") == "auto"
+        or strategy.get("archetype") == "auto"
+    )
+
+
+def infer_lineup_archetype(state: Optional[dict]) -> tuple[str, dict[str, int]]:
+    """
+    纯阵容自然流派识别（无副作用、零策略依赖，供自适应流派与 detect_lineup_archetype 共享单一真值）：
+    - 商店流：商店流角色 >= 3
+    - 扭蛋流：野上(1037)+长谷川(1029) 同队，或扭蛋流角色 >= 3
+    - 小游戏流：小游戏流角色 >= 3
+    - 其余（含未进局空阵容）：training
+    """
+    if not isinstance(state, dict):
+        return "training", {}
+    main_id = state.get("main_char_id")
+    tm_ids = [int(c) for c in (state.get("teammate_char_ids") or []) if c]
+    lineup_set = set(tm_ids)
+    if main_id:
+        lineup_set.add(int(main_id))
+    if not lineup_set:
+        return "training", {}
+
+    stream_counts: dict[str, int] = {}
+    for cid in lineup_set:
+        ch = CHARACTER_DB.get(cid)
+        st_name = (ch.get("edu_stream") or "").strip() if ch else ""
+        if st_name:
+            stream_counts[st_name] = stream_counts.get(st_name, 0) + 1
+
+    store_cnt = stream_counts.get("商店流", 0)
+    gacha_cnt = stream_counts.get("扭蛋流", 0)
+    mg_cnt = stream_counts.get("小游戏流", 0)
+    has_nogami = 1037 in lineup_set
+    has_hasegawa = 1029 in lineup_set
+
+    detected_arch = "training"
+    if store_cnt >= 3:
+        detected_arch = "store"
+    elif (has_nogami and has_hasegawa) or gacha_cnt >= 3:
+        detected_arch = "gacha"
+    elif mg_cnt >= 3:
+        detected_arch = "minigame"
+    return detected_arch, stream_counts
+
+
+def _get_cached_builtin_strategy(key: str) -> dict:
+    cached = _AUTO_STRATEGY_CACHE.get(key)
+    if cached is None:
+        try:
+            cached = load_strategy(key)
+        except Exception:
+            cached = get_default_strategy()
+        _AUTO_STRATEGY_CACHE[key] = cached
+    return cached
 
 
 def get_default_strategy() -> dict:
@@ -47,12 +118,22 @@ def get_default_strategy() -> dict:
 
 def resolve_turn_strategy(strategy: Optional[dict], state: Optional[dict] = None) -> dict:
     """
-    策略回合解析唯一收口钩子（L1 阶段 O(1) 零分配直返原策略；为未来 L2 分回合/分剧本规则覆盖预留）。
-    - 传入有效 dict 时原样返回，保证官方 4 流派零性能损耗与 0.000 数值漂移；
+    策略回合解析唯一收口钩子：
+    - 传入固定流派/自定义策略 dict 时 O(1) 零分配原样返回，保证官方 4 流派零性能损耗与 0.000 数值漂移；
+    - 传入自适应策略 (`auto`) 时，根据当前局阵容 (`state`) 动态解析为对应内置流派（含实验版）；
     - 传入 None 时回落默认训练流策略。
     """
     if isinstance(strategy, dict):
-        return strategy
+        if not is_auto_strategy(strategy):
+            return strategy
+        det_arch, _ = infer_lineup_archetype(state)
+        target_key = _AUTO_ARCHETYPE_TO_STRATEGY_KEY.get(det_arch, "training_flow")
+        resolved = _get_cached_builtin_strategy(target_key)
+        if "_focus_override" in strategy:
+            out = dict(resolved)
+            out["_focus_override"] = strategy["_focus_override"]
+            return out
+        return resolved
     return get_default_strategy()
 
 
