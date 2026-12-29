@@ -6481,12 +6481,23 @@ class TestBlizzardStoreW6R48AndWorkTips(unittest.TestCase):
             ),
         ]
 
-        # 1) 实机第13训排序：2号·弹跳严格压过 5号·运控，且运控建筑材 EV 告别 149.4 虚高
+        # 1) 未锁 R21 保底前（T=-22°C，+4°C 实打实破 -20°C 线）：2号·弹跳严格压过 5号·运控，且运控建筑材 EV 告别 149.4 虚高
+        st_r13_prelock = dict(st_r13, temperature=-22)
+        scored_pre = ev.score_training_turn(st_r13_prelock, cmds_r13, store_strat)
+        by_idx_pre = {x["idx"]: x for x in scored_pre}
+        self.assertEqual(scored_pre[0]["idx"], 2, f"未锁 -20°C 时 W3 周四第13训首选应为 2号·弹跳: {scored_pre[:3]}")
+        self.assertGreater(by_idx_pre[2]["score"], by_idx_pre[5]["score"])
+        self.assertLess(by_idx_pre[5]["blizzard_detail"]["building_ev"], 110.0)
+        self.assertGreater(by_idx_pre[5]["score"], by_idx_pre[3]["score"] + 40.0)
+
+        # 1B) 已锁 R21 保底且 T=-5°C（+4°C 仅至 -1°C 物理冲不到 +5°C 大成功）：
+        #     2号·弹跳不再虚报大成功冲刺（can_reach_great=False）且餐车 46/48 已被 R21(+10) 锁定周日 Lv.7；
+        #     5号·运控把营舍推至 21+10=31/38（差 7 材吃周日 Lv.6 +23% PPA），合理升至首位且无 149.4 虚高
         scored = ev.score_training_turn(st_r13, cmds_r13, store_strat)
         by_idx = {x["idx"]: x for x in scored}
-        self.assertEqual(scored[0]["idx"], 2, f"实机 W3 周四第13训首选应为 2号·弹跳: {scored[:3]}")
-        self.assertGreater(by_idx[2]["score"], by_idx[5]["score"])
-        self.assertLess(by_idx[5]["blizzard_detail"]["building_ev"], 110.0)
+        self.assertFalse(by_idx[2]["blizzard_detail"]["can_reach_great"])
+        self.assertLess(by_idx[2]["blizzard_detail"]["building_ev"], 26.0)
+        self.assertLess(by_idx[5]["blizzard_detail"]["building_ev"], 125.0)
         self.assertGreater(by_idx[5]["score"], by_idx[3]["score"] + 40.0)
 
         # 2) W1~W3 温泉前 reach_prob 连续无断崖：k=1 gap=17 不再虚吹至 45.6%，k=2 随缺口严格单调递减
@@ -9607,6 +9618,172 @@ class TestBondManualEarlyBuyAndArashiyamaBidirectionalEV(unittest.TestCase):
         res_35 = ev.calc_shop_stat_item_ev(31007, st_35, strat)
         self.assertIn("·加成+35%", res_35["tag"])
         self.assertIn("全属性+4", res_35["tag"])
+
+
+class TestBlizzardStormGuaranteedMaterialsAndFakeGreatReserve(unittest.TestCase):
+    """2026-12-30 实机回归（12_29___22_48_41 W3 周四/周五 大师 ch6 白神商店流）：
+    1) R21 暴风雪在 W3 周日商店前保底全建材 +10：营舍 28/30 已锁定周日 Lv.6，严禁再塞 +95 EV 假商店挽损与重复 +5°C 跨轮保温；
+       同时餐车 19→34/38 借 R21 +10 跨 38 锁周日 Lv.7，须补回当期商店 PPA 与次日净增升温；
+    2) rem_heat_turns == 2（周四剩周五 1 训）收紧 great_rescue_buf=1.0°C：-1°C 不升温物理无法单级冲 +5°C，严禁给假「蓄水冲大成功」；
+    3) 按回合数标定早中期 static_guar 替代上界，消除 140/180 级降耗（38→30）反而倒挂抬高单材 EV 的悖论；
+    4) R36 已锁 -20°C 时同步扣减 W5 末班车终局错过挽损，且不推移 W5 周末商店窗口。"""
+
+    def _make_w3_store_state(self, **overrides):
+        base = dict(
+            chapter_cfg_id=6,
+            exp_round=19,
+            round=14,
+            round_type=1,
+            ps=65,
+            ps_max=130,
+            gold=450,
+            temperature=-1,
+            building_levels={1: 5, 2: 4, 3: 6, 4: 5},
+            building_levels_by_mat={21: 5, 22: 6, 23: 4},
+            building_materials={21: 28, 22: 19, 23: 11},
+            building_consume_tbl={
+                2: {6: 30, 7: 38, 8: 46, 9: 56, 10: 68},
+                3: {6: 30, 7: 38, 8: 46, 9: 56, 10: 68},
+                4: {6: 30, 7: 38, 8: 46, 9: 56, 10: 68},
+            },
+            building_max_levels={1: 15, 2: 12, 3: 12, 4: 12},
+            props={101: 826, 102: 857, 103: 1181, 104: 729, 105: 1101, 106: 1147},
+            prop_max={101: 2357, 102: 2198, 103: 2485, 104: 2085, 105: 2485, 106: 2136},
+            growth_rates={101: 0, 102: 0, 103: 700, 104: 0, 105: 700, 106: 0},
+            focus_levels={1: 1, 2: 1, 3: 1, 4: 2, 5: 2, 6: 2},
+            train_counts={1: 0, 2: 2, 3: 1, 4: 1, 5: 2, 6: 1},
+            train_up_need={1: 3, 2: 3, 3: 3, 4: 4, 5: 4, 6: 4},
+            has_lamp=True,
+            lamp_awake_level=3,
+            lamp_trammel=100,
+            lamp_fired_events={"6101002", "6101004", "6101006"},
+            season_enhance_total_lv=None,
+            season_enhance_total_lv_inferred=181,
+            main_char_id=1045,
+            teammate_char_ids=[1019, 1038, 1011, 1041],
+            supactor_trammel={11010: 100, 35001: 100, 16003: 100, 35002: 100, 31001: 100},
+            supactor_card_to_cfg={
+                444202699725148: 35001,
+                456847082262450: 16003,
+                758663032125779: 35002,
+                1016498511566226: 31001,
+                1274883734228720: 11010,
+            },
+        )
+        base.update(overrides)
+        return _make_blizzard_state(**base)
+
+    def test_r21_friday_camp_28_30_eliminates_phantom_shop_ev_and_credits_diner_34_38(self):
+        strat = ev.load_strategy("store_flow")
+        st_fri = self._make_w3_store_state()
+        cmd_camp24 = _make_cmd(
+            3, gains={101: 17, 103: 42}, ps=-19, fail_rate=0, preview_temperature=5,
+            sup_cards=[
+                {"card_id": 758663032125779, "val": 2},
+                {"card_id": 1016498511566226, "val": 0},
+                {"card_id": 456847082262450, "val": 0},
+            ],
+            sup_count=3, rainbow_count=1, mate_ids=[1019], mate_count=1,
+            currency_tbl={21: 24},
+        )
+        cmd_camp17 = _make_cmd(
+            5, gains={105: 25, 103: 13}, ps=-25, fail_rate=0, preview_temperature=5,
+            mate_ids=[1038], mate_count=1, currency_tbl={21: 17},
+        )
+        cmd_jump = _make_cmd(
+            2, gains={106: 10, 102: 20}, ps=-23, fail_rate=0, preview_temperature=4,
+            sup_cards=[{"card_id": 1274883734228720, "val": 0}],
+            sup_count=1, mate_ids=[1011], mate_count=1, has_xiaodeng=True,
+            currency_tbl={23: 18}, npc_currency_tbl={22: 15, 23: 3},
+        )
+
+        # 1) R21 已锁 -20°C：营舍 28/30 已由 R21(+10) 锁定周日 Lv.6，严禁再塞 +95 EV 假商店挽损与重复 +5°C 保温
+        b_c24 = ev.calc_blizzard_building_material_ev(cmd_camp24, st_fri, strat)
+        t_c24 = ev.calc_blizzard_temperature_ev(cmd_camp24, st_fri, strat)
+        self.assertIn((21, 6), b_c24["immediate_ups"])
+        self.assertLess(b_c24["ev"], 45.0)
+        self.assertEqual(t_c24["ev"], 0.0)
+
+        # 2) 2号·弹跳（球场 Lv.5 + 餐车 19+15=34/38 借 R21 +10 升 Lv.7）：
+        #    补回餐车 Lv.7 周日商店 PPA 与 R21 次日净增 +4°C，稳压白板营舍 5号·运控 40+ EV
+        b_jump = ev.calc_blizzard_building_material_ev(cmd_jump, st_fri, strat)
+        t_jump = ev.calc_blizzard_temperature_ev(cmd_jump, st_fri, strat)
+        self.assertGreater(b_jump["ev"], 52.0)
+        self.assertGreaterEqual(t_jump["ev"], 20.0)
+
+        scored = ev.score_training_turn(st_fri, [cmd_jump, cmd_camp24, cmd_camp17], strat)
+        by_idx = {x["idx"]: x for x in scored}
+        self.assertLess(by_idx[5]["score"], 70.0)
+        self.assertGreater(by_idx[2]["score"], by_idx[5]["score"] + 40.0)
+        self.assertLess(abs(by_idx[3]["score"] - by_idx[2]["score"]), 15.0)
+
+        # 3) 对照：若温度为 -25°C（尚未锁 -20°C 保底），R21(+10) 不预扣，营舍 28/30 仍保有完整 W3 商店挽损
+        st_cold = self._make_w3_store_state(temperature=-25)
+        b_c24_cold = ev.calc_blizzard_building_material_ev(cmd_camp24, st_cold, strat)
+        self.assertGreater(b_c24_cold["ev"], b_c24["ev"] + 80.0)
+
+    def test_r21_thursday_great_rescue_buf_blocks_impossible_minus1c_reserve_heat(self):
+        strat = ev.load_strategy("store_flow")
+        st_thu = self._make_w3_store_state(
+            exp_round=18, round=13, ps=61, temperature=-1,
+            building_materials={21: 0, 22: 19, 23: 11},
+        )
+        cmd_camp28 = _make_cmd(6, gains={106: 50, 104: 25}, ps=4, preview_temperature=0, currency_tbl={21: 28})
+        cmd_diner25 = _make_cmd(3, gains={101: 17, 103: 32}, ps=-16, preview_temperature=4, currency_tbl={22: 21}, npc_currency_tbl={22: 4})
+
+        # T=-1°C 剩最后 1 训（rem_heat_turns=2）：0°C 蓄水单级最高 +5°C→+4°C 物理不可达 +5°C 大成功，严禁白送假蓄水分
+        t_c28 = ev.calc_blizzard_temperature_ev(cmd_camp28, st_thu, strat)
+        self.assertFalse(t_c28["can_reach_great"])
+        self.assertEqual(t_c28["reserve_heat_ev"], 0.0)
+
+        # 真实 +4°C 升至 +3°C 的选项仍正常可达大成功并拿冲刺分
+        t_d25 = ev.calc_blizzard_temperature_ev(cmd_diner25, st_thu, strat)
+        self.assertTrue(t_d25["can_reach_great"])
+        self.assertGreater(t_d25["sprint_ev"], 25.0)
+
+        # 边界 T=0°C（剩 1 训可凭单级 +5°C 碰线 +5°C）：仍正常保留可达判定与蓄水估值
+        st_thu_0c = self._make_w3_store_state(
+            exp_round=18, round=13, ps=61, temperature=0,
+            building_materials={21: 0, 22: 19, 23: 11},
+        )
+        t_c28_0c = ev.calc_blizzard_temperature_ev(cmd_camp28, st_thu_0c, strat)
+        self.assertTrue(t_c28_0c["can_reach_great"])
+        self.assertGreater(t_c28_0c["reserve_heat_ev"], 10.0)
+
+    def test_turn_based_rep_cap_prevents_cost_reduction_from_inflating_per_mat_ev(self):
+        strat = ev.load_strategy("store_flow")
+        # 隔离 R21 商店推移（T=-25°C）与周五蓄水窗口（exp_round=19, k_to_sat=0），
+        # 纯粹对比早中期营舍 Lv.5->6 消耗 38 材 vs 140 级降耗 30 材的 +18 材 static_guar 边际：
+        # 降耗使该级更容易补齐，绝不应让单材 EV 倒挂暴涨 +27%
+        st_cost30 = self._make_w3_store_state(
+            exp_round=19, round=14, temperature=-25,
+            building_materials={21: 0, 22: 19, 23: 11},
+        )
+        st_cost38 = dict(st_cost30, building_consume_tbl={})
+        cmd_18 = _make_cmd(1, currency_tbl={21: 18})
+        ev_30 = ev.calc_blizzard_building_material_ev(cmd_18, st_cost30, strat)["ev"]
+        ev_38 = ev.calc_blizzard_building_material_ev(cmd_18, st_cost38, strat)["ev"]
+        self.assertLess(ev_30 / max(1.0, ev_38), 1.12)
+
+        # 末班车（exp_r=46, rem_wd_after=0）不受早中期替代上界压缩，保持全额挽损
+        st_end = dict(st_cost30, exp_round=46, round=33, building_materials={21: 12, 22: 19, 23: 11})
+        ev_end = ev.calc_blizzard_building_material_ev(cmd_18, st_end, strat)["ev"]
+        self.assertGreater(ev_end, 140.0)
+
+    def test_r36_w5_locked_storm_deducts_endgame_miss_without_shifting_w5_shop(self):
+        strat = ev.load_strategy("store_flow")
+        # W5 周五（exp_r=33，R36 晚于 W5 商店）：营舍 Lv.8 差 4 材升 Lv.9（52/56）
+        st_w5_locked = self._make_w3_store_state(
+            exp_round=33, round=23, temperature=-10,
+            building_levels_by_mat={21: 8, 22: 8, 23: 6},
+            building_materials={21: 52, 22: 10, 23: 10},
+        )
+        st_w5_cold = dict(st_w5_locked, temperature=-25)
+        cmd_lv9 = _make_cmd(1, currency_tbl={21: 18})
+        ev_locked = ev.calc_blizzard_building_material_ev(cmd_lv9, st_w5_locked, strat)["ev"]
+        ev_cold = ev.calc_blizzard_building_material_ev(cmd_lv9, st_w5_cold, strat)["ev"]
+        # R36 已锁 -20°C 时保底 +10 材让 Lv.9 不存在终局错过风险（ev_locked <= ev_cold）
+        self.assertLessEqual(ev_locked, ev_cold)
 
 
 if __name__ == "__main__":
