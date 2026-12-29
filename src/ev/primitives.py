@@ -164,6 +164,44 @@ def get_effective_season_enhance_total_lv(state: Optional[dict]) -> Optional[int
     return None
 
 
+def get_blizzard_enhance_mat_bonus(state: Optional[dict]) -> float:
+    """
+    读取雪原强化树带来的周中训练/出行单回合建材额外产出加成（57 节点实机总表实锤）：
+    - 未观测或 <60 级：0.0
+    - >=60 级：+1.0
+    - >=80 级：+3.0
+    - >=180 级：+5.0
+    - >=250 级：+6.0
+    """
+    enh_lv = get_effective_season_enhance_total_lv(state)
+    if enh_lv is None:
+        return 0.0
+    if enh_lv >= 250:
+        return 6.0
+    if enh_lv >= 180:
+        return 5.0
+    if enh_lv >= 80:
+        return 3.0
+    if enh_lv >= 60:
+        return 1.0
+    return 0.0
+
+
+def get_blizzard_enhance_mat_delta(
+    state: Optional[dict],
+    *,
+    baseline_bonus: float = 3.0,
+) -> float:
+    """
+    返回高强化（>=180 / >=250 级）相对已标定基线（默认 80~179 级 +3.0）的额外单回合建材增量：
+    - 未观测或 <180 级时返回 0.0（严格保住 <=179 级历史实盘、Blood Phase 4 对拍与黄金回放零漂移）；
+    - 180~249 级返回 +2.0，>=250 级返回 +3.0。
+    """
+    if get_effective_season_enhance_total_lv(state) is None:
+        return 0.0
+    return max(0.0, get_blizzard_enhance_mat_bonus(state) - float(baseline_bonus))
+
+
 def is_blizzard_wish_gated(state: Optional[dict]) -> bool:
     """
     雪原低强化期心愿/专属事件门禁：
@@ -1718,6 +1756,10 @@ def calc_blizzard_cycle_expected_dppa(state: Optional[dict]) -> dict:
     levels = st.get("building_levels_by_mat") or {}
     mats = st.get("building_materials") or {}
     enh = int(get_effective_season_enhance_total_lv(st) or 0)
+    enh_mat_delta = get_blizzard_enhance_mat_delta(st)
+    avg_gain_21 = max(10.0, 16.0 + enh_mat_delta)
+    avg_gain_22 = max(12.0, 20.0 + enh_mat_delta)
+    avg_gain_23 = max(10.0, 16.0 + enh_mat_delta)
 
     d_buckets = {2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0}
 
@@ -1736,7 +1778,7 @@ def calc_blizzard_cycle_expected_dppa(state: Optional[dict]) -> dict:
         if ok_c:
             mat_21 = int(mats.get(21, 0) or 0) + storm_bonus_mat
             gap_21 = max(0, tot_cost_c - mat_21)
-            p_21 = blizzard_material_reach_prob(k_mat_turns, gap_21, avg_gain=16.0, base_p=0.45)
+            p_21 = blizzard_material_reach_prob(k_mat_turns, gap_21, avg_gain=avg_gain_21, base_p=0.45)
             if p_21 > 0.0:
                 camp_d = 23.0 if enh >= 100 else 5.0
                 for b in (2, 3, 4, 5):
@@ -1757,7 +1799,7 @@ def calc_blizzard_cycle_expected_dppa(state: Optional[dict]) -> dict:
                 break
             cum_cost_22 += int(c_step)
             gap_22 = max(0, cum_cost_22 - mat_22)
-            p_22 = blizzard_material_reach_prob(k_mat_turns, gap_22, avg_gain=20.0, base_p=0.55)
+            p_22 = blizzard_material_reach_prob(k_mat_turns, gap_22, avg_gain=avg_gain_22, base_p=0.55)
             if p_22 <= 0.0:
                 continue
             if t_lv in BLIZZARD_DINER_STORE_PPA_DELTA_BY_LV:
@@ -1791,7 +1833,7 @@ def calc_blizzard_cycle_expected_dppa(state: Optional[dict]) -> dict:
         if ok_ct:
             mat_23 = int(mats.get(23, 0) or 0) + storm_bonus_mat
             gap_23 = max(0, tot_cost_ct - mat_23)
-            p_23 = blizzard_material_reach_prob(k_mat_turns, gap_23, avg_gain=16.0, base_p=0.35)
+            p_23 = blizzard_material_reach_prob(k_mat_turns, gap_23, avg_gain=avg_gain_23, base_p=0.35)
             if p_23 > 0.0:
                 court_d = 15.0 if enh >= 390 else 5.0
                 for b in (2, 3, 4, 5):

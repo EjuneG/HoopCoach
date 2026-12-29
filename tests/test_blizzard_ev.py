@@ -8988,5 +8988,119 @@ class TestSnowfieldTrainingShopEvThreeKnives(unittest.TestCase):
         self.assertEqual(adv_lv6["threshold"], 10.0)
 
 
+class TestBlizzardEnhanceMatScaling(unittest.TestCase):
+    """雪原强化树 60/80/180/250 建材产出加成统一变量联动（零基线漂移 + 高强化自动自适应）。"""
+
+    def test_enhance_mat_bonus_and_delta_tiers(self):
+        self.assertEqual(ev.get_blizzard_enhance_mat_bonus({}), 0.0)
+        self.assertEqual(ev.get_blizzard_enhance_mat_delta({}), 0.0)
+        for lv, exp_bonus, exp_delta in (
+            (0, 0.0, 0.0),
+            (59, 0.0, 0.0),
+            (60, 1.0, 0.0),
+            (79, 1.0, 0.0),
+            (80, 3.0, 0.0),
+            (179, 3.0, 0.0),
+            (180, 5.0, 2.0),
+            (249, 5.0, 2.0),
+            (250, 6.0, 3.0),
+        ):
+            st = {"season_enhance_total_lv": lv}
+            self.assertEqual(ev.get_blizzard_enhance_mat_bonus(st), exp_bonus)
+            self.assertEqual(ev.get_blizzard_enhance_mat_delta(st), exp_delta)
+        # 未点强化面板时自动回退至 source_type=4 反推等级
+        st_inf = {"season_enhance_total_lv": None, "season_enhance_total_lv_inferred": 180}
+        self.assertEqual(ev.get_blizzard_enhance_mat_bonus(st_inf), 5.0)
+        self.assertEqual(ev.get_blizzard_enhance_mat_delta(st_inf), 2.0)
+
+        # 未来升温前瞻仍走完整 0/+1/+3/+5/+6 阶梯（与 180/250 大成功可达性一致）
+        st_h = _make_blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=16,
+            round=11,
+            round_type=1,
+            building_levels_by_mat={21: 4, 22: 4, 23: 4},
+            building_materials={21: 0, 22: 0, 23: 0},
+            building_max_levels={1: 15, 2: 12, 3: 12, 4: 12},
+        )
+        h_40 = ev._estimate_blizzard_max_future_heat(dict(st_h, season_enhance_total_lv=40), [16, 17, 18, 19])
+        h_110 = ev._estimate_blizzard_max_future_heat(dict(st_h, season_enhance_total_lv=110), [16, 17, 18, 19])
+        h_180 = ev._estimate_blizzard_max_future_heat(dict(st_h, season_enhance_total_lv=180), [16, 17, 18, 19])
+        self.assertGreaterEqual(h_110, h_40)
+        self.assertGreater(h_180, h_40)
+
+    def test_expected_dppa_scales_with_enhance_lv_and_keeps_baseline_zero_drift(self):
+        base_st = _make_blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=16,
+            round=11,
+            round_type=1,
+            building_levels_by_mat={21: 5, 22: 5, 23: 4},
+            building_materials={21: 12, 22: 10, 23: 5},
+            building_max_levels={1: 15, 2: 12, 3: 12, 4: 12},
+            season_enhance_total_lv=110,
+        )
+        dppa_110 = ev.calc_blizzard_cycle_expected_dppa(base_st)
+        dppa_180 = ev.calc_blizzard_cycle_expected_dppa(dict(base_st, season_enhance_total_lv=180))
+        dppa_250 = ev.calc_blizzard_cycle_expected_dppa(dict(base_st, season_enhance_total_lv=250))
+        dppa_179 = ev.calc_blizzard_cycle_expected_dppa(dict(base_st, season_enhance_total_lv=179))
+        self.assertEqual(dppa_110["avg"], dppa_179["avg"])
+        self.assertGreater(dppa_180["avg"], dppa_110["avg"])
+        self.assertGreater(dppa_250["avg"], dppa_180["avg"])
+
+    def test_great_reserve_heat_threshold_widens_at_180(self):
+        strat = ev.load_strategy("store_flow")
+        # R18 周四（距 R21 剩 2 平日 R18/R19，即 rem_heat_turns=2）：
+        # 营舍 Lv5->6 需 38 材，当前 0 材，本回合 +14 材后剩余缺口 rem_after_g = 24：
+        # 110 级单刀射程 <=22 (feas_disc_g=0.48)；180 级产材再 +2 后射程放宽至 <=24 (feas_disc_g=0.85)。
+        st_110 = _make_blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=18,
+            round=13,
+            round_type=1,
+            temperature=0,
+            building_levels_by_mat={21: 5, 22: 6, 23: 5},
+            building_materials={21: 0, 22: 36, 23: 0},
+            building_max_levels={1: 15, 2: 12, 3: 12, 4: 12},
+            has_lamp=True,
+            lamp_awake_level=3,
+            lamp_trammel=100,
+            season_enhance_total_lv=110,
+        )
+        st_180 = dict(st_110, season_enhance_total_lv=180)
+        cmd_res = _make_cmd(1, currency_tbl={21: 14}, preview_temperature=0)
+        t_110 = ev.calc_blizzard_temperature_ev(cmd_res, st_110, strat)
+        t_180 = ev.calc_blizzard_temperature_ev(cmd_res, st_180, strat)
+        self.assertTrue(t_110["can_reach_great"])
+        self.assertTrue(t_180["can_reach_great"])
+        self.assertGreater(t_180["reserve_heat_ev"], t_110["reserve_heat_ev"] * 1.5)
+
+    def test_building_material_reach_prob_adapts_at_180(self):
+        strat = ev.load_strategy("store_flow")
+        # R18 周四（周五 R19 仅剩 1 平日），营舍差 18 材升 Lv.6：
+        # 180 级单刀均材由 16->18，跳过后周五仍能自然补齐的概率上升，因此周四的「硬抢单期窗口急迫溢价」适度下降。
+        st_110 = _make_blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=18,
+            round=13,
+            round_type=1,
+            gold=320,
+            temperature=-5,
+            building_levels_by_mat={21: 5, 22: 5, 23: 4},
+            building_materials={21: 20, 22: 10, 23: 5},
+            building_max_levels={1: 15, 2: 12, 3: 12, 4: 12},
+            has_lamp=True,
+            lamp_awake_level=3,
+            lamp_trammel=100,
+            season_enhance_total_lv=110,
+        )
+        st_180 = dict(st_110, season_enhance_total_lv=180)
+        cmd_up = _make_cmd(1, currency_tbl={21: 18})
+        ev_110 = ev.calc_blizzard_building_material_ev(cmd_up, st_110, strat)["ev"]
+        ev_180 = ev.calc_blizzard_building_material_ev(cmd_up, st_180, strat)["ev"]
+        self.assertGreater(ev_110, ev_180)
+        self.assertGreater(ev_180, 50.0)
+
+
 if __name__ == "__main__":
     unittest.main()

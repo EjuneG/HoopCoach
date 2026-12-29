@@ -21,9 +21,9 @@ from .primitives import (
     blizzard_is_final_train,
     blizzard_next_building_cost,
     get_active_nightly_ps_regen,
+    get_blizzard_enhance_mat_bonus,
     get_blizzard_lamp_info,
     get_blizzard_temperature,
-    get_effective_season_enhance_total_lv,
     get_store_item_meta,
     get_store_potion_effective_ps,
     has_doumeki_in_lineup,
@@ -60,17 +60,7 @@ def estimate_blizzard_max_future_heat(
         k: max(0.0, float(b_mats.get(k, 0) or 0) + float((carry_materials or {}).get(k, 0) or 0))
         for k in (21, 22, 23)
     }
-    enh_lv_h = get_effective_season_enhance_total_lv(state)
-    enh_mat_bonus = 0.0
-    if enh_lv_h is not None:
-        if enh_lv_h >= 250:
-            enh_mat_bonus = 6.0
-        elif enh_lv_h >= 180:
-            enh_mat_bonus = 5.0
-        elif enh_lv_h >= 80:
-            enh_mat_bonus = 3.0
-        elif enh_lv_h >= 60:
-            enh_mat_bonus = 1.0
+    enh_mat_bonus = get_blizzard_enhance_mat_bonus(state)
     lamp_info_h = get_blizzard_lamp_info(state) if optimistic_for_great else {}
     has_lamp_opt = bool(optimistic_for_great and cid == 6 and lamp_info_h.get("has_lamp"))
     lamp_full_opt = bool(has_lamp_opt and int(lamp_info_h.get("trammel", 0) or 0) >= 100)

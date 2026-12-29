@@ -34,6 +34,7 @@ from .primitives import (
     calc_blizzard_cap_ev_single,
     calc_stat_gain_ev,
     count_maxed_crit_cards,
+    get_blizzard_enhance_mat_delta,
     get_blizzard_lamp_info,
     get_blizzard_temperature,
     get_effective_season_enhance_total_lv,
@@ -182,6 +183,10 @@ def calc_blizzard_temperature_ev(
             else:
                 succ_line_ev = 135.0
 
+            # 强化树建材产出相对 80~179 级基线 (+3) 的单回合偏移，用于同步放宽/收紧蓄水下回合可点爆射程
+            enh_mat_d1 = get_blizzard_enhance_mat_delta(state)
+            enh_mat_d2 = 2.0 * enh_mat_d1
+
             # 提取当回合全部建筑建材增量，供 A 段 (-20°C 蓄水) 与 B 段 (大成功蓄水) 共享，严格跳过本回合已触发升级建筑防双计
             mat_gains_r: dict[int, int] = {}
             for src_tbl in (cmd.get("currency_tbl") or {}, cmd.get("npc_currency_tbl") or {}):
@@ -280,12 +285,21 @@ def calc_blizzard_temperature_ev(
                         # 单位建材拉温效率（1 级固定 +4°C，25 材低费档满权 1.0，38/48/58/70 材高费档按 25/c_need 自然衰减）
                         cost_eff = 1.0 if int(c_need_r) <= 25 else max(0.32, 25.0 / float(c_need_r))
                         if rem_heat_turns == 2:
-                            # 只剩最后 1 训可点爆：下回合点不爆的高费无底洞大幅折杀
-                            feas_disc = 0.85 if rem_after_r <= 20 else (0.48 if rem_after_r <= 28 else 0.08)
+                            # 只剩最后 1 训可点爆：下回合点不爆的高费无底洞大幅折杀（阈值随强化产材加成平滑联动）
+                            feas_disc = (
+                                0.85 if rem_after_r <= (20.0 + enh_mat_d1)
+                                else (0.48 if rem_after_r <= (28.0 + enh_mat_d1) else 0.08)
+                            )
                         elif rem_heat_turns == 1:
-                            feas_disc = 0.82 if rem_after_r <= 18 else (0.35 if rem_after_r <= 30 else 0.10)
+                            feas_disc = (
+                                0.82 if rem_after_r <= (18.0 + enh_mat_d1)
+                                else (0.35 if rem_after_r <= (30.0 + enh_mat_d1) else 0.10)
+                            )
                         else:
-                            feas_disc = 0.78 if rem_after_r <= 18 else (0.52 if rem_after_r <= 28 else 0.22)
+                            feas_disc = (
+                                0.78 if rem_after_r <= (18.0 + enh_mat_d1)
+                                else (0.52 if rem_after_r <= (28.0 + enh_mat_d2) else 0.22)
+                            )
                         contrib_i = one_up_ev * prog_frac * feas_disc * cost_eff
                         raw_res_sum += contrib_i
                         if contrib_i > best_r_contrib:
@@ -439,9 +453,15 @@ def calc_blizzard_temperature_ev(
                         rem_after_g = max(0, rem_gap_g - gain_m)
                         cost_eff_g = 1.0 if int(c_need_g) <= 25 else max(0.32, 25.0 / float(c_need_g))
                         if rem_heat_turns == 2:
-                            feas_disc_g = 0.85 if rem_after_g <= 22 else (0.48 if rem_after_g <= 32 else 0.10)
+                            feas_disc_g = (
+                                0.85 if rem_after_g <= (22.0 + enh_mat_d1)
+                                else (0.48 if rem_after_g <= (32.0 + enh_mat_d1) else 0.10)
+                            )
                         else:
-                            feas_disc_g = 0.80 if rem_after_g <= 22 else (0.55 if rem_after_g <= 34 else 0.25)
+                            feas_disc_g = (
+                                0.80 if rem_after_g <= (22.0 + enh_mat_d1)
+                                else (0.55 if rem_after_g <= (34.0 + enh_mat_d2) else 0.25)
+                            )
                         raw_g_res_sum += one_up_g_ev * prog_frac_g * feas_disc_g * cost_eff_g * overlap_g_scale
                     great_reserve_ev = min(one_up_g_ev * 1.15 * overlap_g_scale, raw_g_res_sum)
                     if great_reserve_ev > 0.0:
@@ -708,8 +728,8 @@ def calc_blizzard_building_material_ev(
     stat_ev_per_raw = _rand_stat_ev(20.0) / 20.0
     enh_lv_opt = get_effective_season_enhance_total_lv(state)
     enh_lv_i = int(enh_lv_opt) if enh_lv_opt is not None else 0
-    # W1~W3（R21 温泉合宿 +20% 建材加成前）普通单刀实测常态 15~16 材；W4+ 温泉加持后均值为 18 材
-    mat_avg_gain = 16.0 if exp_r <= 21 else 18.0
+    # 80~179 级 (+3) 实测基线：W1~W3 温泉前单刀常态 16 材、W4+ 温泉加持后均值 18 材；随 60/80/180/250 级强化加成自动偏移
+    mat_avg_gain = max(10.0, (16.0 if exp_r <= 21 else 18.0) + get_blizzard_enhance_mat_delta(state))
 
     # 小灯同框推荐喂养建筑（商店流=22餐车 / 扭蛋流=21营舍 / 训练·小游戏流=23球场）
     xd_preferred_mk = 22 if arch_key == "store" else (21 if arch_key == "gacha" else 23)

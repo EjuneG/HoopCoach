@@ -145,6 +145,8 @@ from ev.primitives import (
     get_active_nightly_ps_regen,
     get_blizzard_blind_gasha_stat_mults,
     get_blizzard_building_cap,
+    get_blizzard_enhance_mat_bonus,
+    get_blizzard_enhance_mat_delta,
     get_blizzard_lamp_info,
     get_blizzard_store_eff_ppa,
     get_blizzard_temperature,
