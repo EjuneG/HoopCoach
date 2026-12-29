@@ -292,6 +292,9 @@ class TestRunTestsRunner(unittest.TestCase):
             env: dict[str, str] = {}
             fake_ok = mock.Mock(returncode=0)
             with (
+                mock.patch.object(rt.os, "PRIO_PROCESS", 0, create=True),
+                mock.patch.object(rt.os, "SCHED_BATCH", 3, create=True),
+                mock.patch.object(rt.os, "sched_param", side_effect=lambda p: ("param", p), create=True),
                 mock.patch.object(rt.os, "getpriority", return_value=0, create=True),
                 mock.patch.object(rt.os, "setpriority", create=True) as m_setprio,
                 mock.patch.object(rt.os, "sched_setscheduler", create=True) as m_sched,
@@ -299,14 +302,17 @@ class TestRunTestsRunner(unittest.TestCase):
                 mock.patch.object(rt.subprocess, "run", return_value=fake_ok) as m_run,
             ):
                 self.assertTrue(rt._apply_background_priority(argv=["--fast"], env=env))
-                m_setprio.assert_called_once_with(rt.os.PRIO_PROCESS, 0, rt._LOW_PRIORITY_NICE)
-                m_sched.assert_called_once()
+                m_setprio.assert_called_once_with(0, 0, rt._LOW_PRIORITY_NICE)
+                m_sched.assert_called_once_with(0, 3, ("param", 0))
                 self.assertEqual(m_run.call_args.args[0][:3], ["/usr/bin/ionice", "-c", "3"])
                 self.assertEqual(env.get("HOOPCOACH_LOW_PRIORITY_ACTIVE"), "1")
 
             # ionice -c 3 失败时自动回退到 best-effort 最低级 (-c 2 -n 7)
             env_fb: dict[str, str] = {}
             with (
+                mock.patch.object(rt.os, "PRIO_PROCESS", 0, create=True),
+                mock.patch.object(rt.os, "SCHED_BATCH", 3, create=True),
+                mock.patch.object(rt.os, "sched_param", side_effect=lambda p: ("param", p), create=True),
                 mock.patch.object(rt.os, "getpriority", side_effect=OSError("denied"), create=True),
                 mock.patch.object(rt.os, "sched_setscheduler", side_effect=OSError("denied"), create=True),
                 mock.patch.object(rt.shutil, "which", return_value="/usr/bin/ionice"),
