@@ -46,8 +46,13 @@ jobs:
       - name: Run public core unit tests
         timeout-minutes: 10
         shell: pwsh
+        env:
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          NUMEXPR_NUM_THREADS: "1"
         run: |
-          python -u scripts/run_tests.py --fast --jobs 1 -v
+          python -u scripts/run_tests.py --fast --jobs 2 -v
 
       - name: Build HoopCoach.exe runtime shell (onedir)
         shell: pwsh

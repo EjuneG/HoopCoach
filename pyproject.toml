@@ -1,0 +1,29 @@
+[project]
+name = "lqsncoach"
+version = "0.33.0"
+description = "HoopCoach / LQSNCoach read-only tactical assistant"
+requires-python = ">=3.10"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+extend-exclude = [
+  ".venv",
+  "ai",
+  "data",
+  "Logs",
+  "dashboard",
+  "packaging/worker",
+]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "W"]
+# 严格保留崩溃/Bug 类规则 (E9/F821/F63*/E71*/E72*/W)；暂忽略刻意 sys.path.insert 的 E402 及存量未使用符号噪声
+ignore = ["E402", "E731", "E741", "F401", "F841", "F541", "F811"]
+
+[tool.lqsncoach.testing]
+# 快速公开核心测试入口: python3 scripts/run_tests.py --fast
+# 全仓全量测试入口:     python3 scripts/run_tests.py --all
+runner = "unittest"
+fast_manifest = "packaging/release_manifest.json"
+fast_manifest_key = "public_tests"

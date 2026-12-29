@@ -911,6 +911,36 @@ class TestEngineeringGuards(unittest.TestCase):
                     f"新器材 {stub_name}({sid}) 已定 ID，请将 {pending_icon} 迁入 data/hoopgirls/equipment_icons/{sid}_{stub_name}.png",
                 )
 
+    def test_no_unregistered_src_python_files(self):
+        """防新增 src/**/*.py 漏登清单守卫：必须列入 public_src_files 或 private_forbidden_paths。"""
+        public_src = {str(p).replace("\\", "/").strip("/") for p in self.manifest["public_src_files"]}
+        forbidden_src = [
+            str(p).replace("\\", "/").rstrip("/")
+            for p in self.manifest["private_forbidden_paths"]
+            if str(p).replace("\\", "/").startswith("src/")
+        ]
+        src_dir = os.path.join(ROOT_DIR, "src")
+        self.assertTrue(os.path.isdir(src_dir), f"缺少源码目录: {src_dir}")
+
+        unregistered: list[str] = []
+        for cur_root, dirs, files in os.walk(src_dir):
+            dirs[:] = sorted(d for d in dirs if d != "__pycache__")
+            for fn in sorted(files):
+                if not fn.endswith(".py"):
+                    continue
+                rel = os.path.relpath(os.path.join(cur_root, fn), ROOT_DIR).replace(os.sep, "/")
+                if rel in public_src:
+                    continue
+                if any(rel == fp or rel.startswith(fp + "/") for fp in forbidden_src):
+                    continue
+                unregistered.append(rel)
+
+        self.assertEqual(
+            unregistered,
+            [],
+            f"发现未登记于 packaging/release_manifest.json (public_src_files 或 private_forbidden_paths) 的 src/ 文件: {unregistered}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

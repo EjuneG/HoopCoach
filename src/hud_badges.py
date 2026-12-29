@@ -22,7 +22,7 @@ import os
 import re
 import sys
 import time
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 _SRC_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SRC_DIR not in sys.path:

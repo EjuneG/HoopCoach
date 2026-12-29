@@ -1308,7 +1308,23 @@ function bindEvents() {
   $("btn-live-now")?.addEventListener("click", pollLiveNow);
 }
 
+let _lastProfileMeta = { rev: null, roleId: null, profileId: null };
+
+function _syncLastProfileMetaFromActive(active) {
+  if (!active || typeof active !== "object") return;
+  if (active.revision !== undefined && active.revision !== null) {
+    _lastProfileMeta.rev = Number(active.revision);
+  }
+  if (active.role_id !== undefined && active.role_id !== null) {
+    _lastProfileMeta.roleId = String(active.role_id);
+  }
+  if (active.profile_id !== undefined && active.profile_id !== null) {
+    _lastProfileMeta.profileId = String(active.profile_id);
+  }
+}
+
 function renderProfileSwitcher(active, profiles) {
+  _syncLastProfileMetaFromActive(active);
   const wrap = $("profile-switcher-wrap");
   const sel = $("profile-select");
   const pill = $("profile-pill");
@@ -1374,12 +1390,16 @@ function _bindProfileSwitcher() {
 
 function _normalizeSyncMeta(meta) {
   if (!meta || typeof meta !== "object") return null;
+  const rawRoleId = meta.role_id !== undefined && meta.role_id !== null
+    ? String(meta.role_id)
+    : (meta.active_role_id !== undefined && meta.active_role_id !== null ? String(meta.active_role_id) : null);
   return {
     runs_rev: Number(meta.runs_rev || 0),
     battles_rev: Number(meta.battles_rev || 0),
     pools_rev: Number(meta.pools_rev || 0),
     profile_rev: Number(meta.profile_rev || 0),
     profile_id: String(meta.profile_id || ""),
+    role_id: rawRoleId,
     runs_mtime: Number(meta.runs_mtime || 0),
     battles_mtime: Number(meta.battles_mtime || 0),
     pools_mtime: Number(meta.pools_mtime || 0),
@@ -1424,6 +1444,44 @@ async function handleAutoSyncMeta(rawMeta) {
   const next = _normalizeSyncMeta(rawMeta);
   if (!next) return;
   const prev = state.lastSyncMeta;
+
+  const knownProfileId = (prev && prev.profile_id) || _lastProfileMeta.profileId || "";
+  const profileIdSwitched = Boolean(next.profile_id && knownProfileId && next.profile_id !== knownProfileId);
+  const revChanged = _lastProfileMeta.rev !== null
+    ? next.profile_rev !== _lastProfileMeta.rev
+    : Boolean(prev && next.profile_rev !== prev.profile_rev);
+  const roleChanged = next.role_id !== null && (
+    _lastProfileMeta.roleId !== null
+      ? next.role_id !== _lastProfileMeta.roleId
+      : Boolean(prev && prev.role_id !== null && next.role_id !== prev.role_id)
+  );
+  const profileMetaChanged = profileIdSwitched || revChanged || roleChanged;
+
+  if (_lastProfileMeta.rev === null) {
+    _lastProfileMeta.rev = next.profile_rev;
+  }
+  if (_lastProfileMeta.profileId === null && next.profile_id) {
+    _lastProfileMeta.profileId = next.profile_id;
+  }
+  if (_lastProfileMeta.roleId === null && next.role_id !== null) {
+    _lastProfileMeta.roleId = next.role_id;
+  }
+
+  if (profileMetaChanged) {
+    _lastProfileMeta.rev = next.profile_rev;
+    if (next.profile_id) _lastProfileMeta.profileId = next.profile_id;
+    if (next.role_id !== null) _lastProfileMeta.roleId = next.role_id;
+    await loadProfilesStatus();
+    if (profileIdSwitched) {
+      state.lastSyncMeta = next;
+      if (state.online && !state.refreshing) {
+        showNoteUndoToast("检测到账号已切换，正在刷新…");
+        setTimeout(() => window.location.reload(), 220);
+      }
+      return;
+    }
+  }
+
   if (!prev) {
     state.lastSyncMeta = next;
     return;
@@ -1432,20 +1490,13 @@ async function handleAutoSyncMeta(rawMeta) {
   const runsRevChanged = next.runs_rev > prev.runs_rev;
   const battlesRevChanged = next.battles_rev > prev.battles_rev;
   const poolsRevChanged = next.pools_rev > prev.pools_rev;
-  const profileChanged = (next.profile_rev !== prev.profile_rev) || (next.profile_id && prev.profile_id && next.profile_id !== prev.profile_id);
   const runsChanged = runsRevChanged || (next.runs_mtime > 0 && next.runs_mtime > prev.runs_mtime + 0.001);
   const battlesChanged = battlesRevChanged || (next.battles_mtime > 0 && next.battles_mtime > prev.battles_mtime + 0.001);
   const poolsChanged = poolsRevChanged || (next.pools_mtime > 0 && next.pools_mtime > prev.pools_mtime + 0.001);
-  if (profileChanged) {
-    state.lastSyncMeta = next;
-    await loadProfilesStatus();
-    if (state.online && !state.refreshing) {
-      showNoteUndoToast("检测到账号已切换，正在刷新…");
-      setTimeout(() => window.location.reload(), 220);
-    }
-    return;
-  }
   if (!runsChanged && !battlesChanged && !poolsChanged) {
+    if (profileMetaChanged) {
+      state.lastSyncMeta = next;
+    }
     return;
   }
   if (state.refreshing || state.autoRefreshing) {

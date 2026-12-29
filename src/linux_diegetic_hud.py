@@ -59,6 +59,7 @@ from edu_state_machine import (
     apply_load_story_event,
     apply_unlock_edu_currency_line,
     compute_active_hud_view_mode,
+    get_ps_max,
     has_weekday_outing,
     infer_exp_round,
     is_in_weekday_special_gasha,

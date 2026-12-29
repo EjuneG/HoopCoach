@@ -1239,6 +1239,14 @@
       color: var(--muted);
     }
 
+    .support-qr-group {
+      flex: 0 0 auto;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 16px;
+    }
+
     .support-qr-box {
       flex: 0 0 auto;
       display: flex;
@@ -1249,7 +1257,7 @@
 
     .support-qr-btn {
       padding: 6px;
-      background: #181818;
+      background: #ffffff;
       border: 2px solid var(--ink);
       border-radius: 14px;
       box-shadow: var(--shadow-sm);
@@ -1278,9 +1286,20 @@
     }
 
     .support-qr-cap {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
       font-size: 12px;
       font-weight: 700;
       color: var(--muted);
+    }
+
+    .support-qr-cap::before {
+      content: "";
+      width: 8px;
+      height: 8px;
+      border-radius: 999px;
+      background: var(--qr-brand, var(--muted));
     }
 
     /* ── 页脚 ── */
@@ -1390,6 +1409,8 @@
     }
 
     @media (max-width: 640px) {
+      .support-qr-group { gap: 12px; }
+      .support-qr-btn img { width: 120px; height: 120px; }
       .nav-links { display: none; }
       .quickstart-box { padding: 24px 18px; }
       .mascot-bubble { display: none; }
@@ -1668,13 +1689,21 @@
           <span class="support-tag">☕ 随心支持</span>
           <h3 id="support-title">请作者喝杯咖啡</h3>
           <p>HoopCoach 永久免费开源、业余维护。如果它帮你省下不少时间或刷出心仪高分，欢迎随心请作者喝杯咖啡，用来补贴域名与日常维护成本～</p>
-          <p class="support-fine">纯自愿赞赏 · 全部功能免费开放，无任何付费墙或门槛。</p>
+          <p class="support-fine">纯自愿赞赏 · 微信 / 支付宝均可，点击二维码可放大 · 全部功能免费开放，无任何付费墙或门槛。</p>
         </div>
-        <div class="support-qr-box">
-          <button type="button" class="support-qr-btn" id="support-qr-btn" aria-label="放大查看微信赞赏码">
-            <img src="assets/site/wechat_reward.jpg" alt="微信赞赏码" width="156" height="156" loading="lazy" />
-          </button>
-          <span class="support-qr-cap">微信扫一扫 · 点击放大</span>
+        <div class="support-qr-group">
+          <div class="support-qr-box" style="--qr-brand: #07c160;">
+            <button type="button" class="support-qr-btn" data-qr-src="assets/site/wechat_reward.jpg" aria-label="放大查看微信赞赏码">
+              <img src="assets/site/wechat_reward.jpg" alt="微信赞赏码" width="156" height="156" loading="lazy" />
+            </button>
+            <span class="support-qr-cap">微信扫一扫</span>
+          </div>
+          <div class="support-qr-box" style="--qr-brand: #1677ff;">
+            <button type="button" class="support-qr-btn" data-qr-src="assets/site/alipay_qr.jpg" aria-label="放大查看支付宝收款码">
+              <img src="assets/site/alipay_qr.jpg" alt="支付宝收款码" width="156" height="156" loading="lazy" />
+            </button>
+            <span class="support-qr-cap">支付宝扫一扫</span>
+          </div>
         </div>
       </aside>
     </section>
@@ -1940,12 +1969,11 @@
     document.getElementById("stage-shot-viewport").addEventListener("click", () => {
       openLightbox(stageImg.src);
     });
-    const supportQrBtn = document.getElementById("support-qr-btn");
-    if (supportQrBtn) {
-      supportQrBtn.addEventListener("click", () => {
-        openLightbox("assets/site/wechat_reward.jpg");
+    document.querySelectorAll(".support-qr-btn[data-qr-src]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        openLightbox(btn.dataset.qrSrc);
       });
-    }
+    });
     lb.addEventListener("click", closeLightbox);
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") closeLightbox();

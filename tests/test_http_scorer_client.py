@@ -226,7 +226,7 @@ class _MockScorerServer:
         self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         self.port = self.httpd.server_address[1]
         self.endpoint = f"http://127.0.0.1:{self.port}/v1/score"
-        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         self.thread.start()
 
     def close(self) -> None:
@@ -674,7 +674,7 @@ class TestAsyncHttpScorerEndToEnd(unittest.TestCase):
 
         redir_httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
         redir_port = redir_httpd.server_address[1]
-        redir_thread = threading.Thread(target=redir_httpd.serve_forever, daemon=True)
+        redir_thread = threading.Thread(target=redir_httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         redir_thread.start()
         client = hsc.AsyncHttpScorerClient()
         try:

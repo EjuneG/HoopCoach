@@ -55,6 +55,10 @@ class TestRosterDetailParser(unittest.TestCase):
         self.assertTrue(m_tal["matched"])
         self.assertEqual(m_tal["skill_id"], 2013001)
 
+    @unittest.skipIf(
+        os.environ.get("LQSN_SKIP_REAL_OCR") == "1",
+        "fast mode skips real-image OCR; run with --ocr or --all",
+    )
     @unittest.skipUnless(
         os.path.exists(REF_SHANTANG) and os.path.exists(REF_BAIMUGUI) and os.path.exists(REF_SIGN),
         "实机标定截图仅在主仓本地存在",
@@ -105,6 +109,10 @@ class TestRosterDetailParser(unittest.TestCase):
         self.assertTrue(res_skip["ok"])
         self.assertTrue(res_skip["skipped_below_threshold"])
 
+    @unittest.skipIf(
+        os.environ.get("LQSN_SKIP_REAL_OCR") == "1",
+        "fast mode skips real-image OCR; run with --ocr or --all",
+    )
     @unittest.skipUnless(
         os.path.exists(REF_DUDAO_GOLD) and os.path.exists(REF_OTHER_RAINBOW),
         "金位与他人彩位实机标定截图仅在主仓本地存在",
@@ -171,6 +179,10 @@ class TestRosterDetailParser(unittest.TestCase):
             finally:
                 ctrl.close()
 
+    @unittest.skipIf(
+        os.environ.get("LQSN_SKIP_REAL_OCR") == "1",
+        "fast mode skips real-image OCR; run with --ocr or --all",
+    )
     @unittest.skipUnless(os.path.exists(REF_BAIMUGUI), "实机标定截图仅在主仓本地存在")
     def test_auto_capture_controller_process_and_dirty_event(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

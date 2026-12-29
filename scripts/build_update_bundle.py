@@ -142,6 +142,7 @@ def build_patch_zip(
         _add_dir("dashboard", skip_dirs=("__pycache__", "data"))
         _add_file("packaging/assets/hoopcoach.ico")
         _add_file("packaging/assets/site/wechat_reward.jpg")
+        _add_file("packaging/assets/site/alipay_qr.jpg")
         _add_file("docs/custom_strategy_guide.md")
         _add_file("docs/quickstart_guide.md")
         _add_file("docs/holy_mountain_guide.md")

@@ -63,6 +63,11 @@ SPONSOR_QR_REL_CANDIDATES: tuple[str, ...] = (
     os.path.join("docs", "assets", "site", "wechat_reward.jpg"),
     os.path.join("assets", "site", "wechat_reward.jpg"),
 )
+ALIPAY_QR_REL_CANDIDATES: tuple[str, ...] = (
+    os.path.join("packaging", "assets", "site", "alipay_qr.jpg"),
+    os.path.join("docs", "assets", "site", "alipay_qr.jpg"),
+    os.path.join("assets", "site", "alipay_qr.jpg"),
+)
 _LAUNCHER_UI_PREFS_REL = os.path.join("config", "launcher_ui.json")
 
 # 桌面弹窗与作战室网页共用的 5 项场景快捷配置（严格对齐跨模块契约）
@@ -3664,8 +3669,8 @@ def open_feedback_dialog(
     return dlg
 
 
-def resolve_sponsor_qr_path(base_dir: Optional[str] = None) -> str:
-    """按优先级探测本地微信赞赏码图片路径（兼容开发态、公开仓、冻结态与 PyInstaller _MEIPASS）。"""
+def _resolve_site_asset(rel_candidates: tuple[str, ...], base_dir: Optional[str] = None) -> str:
+    """按优先级探测本地站点图片资源（兼容开发态、公开仓、冻结态与 PyInstaller _MEIPASS）。"""
     roots: list[str] = []
     for cand in (
         base_dir,
@@ -3678,11 +3683,21 @@ def resolve_sponsor_qr_path(base_dir: Optional[str] = None) -> str:
             roots.append(s)
 
     for root in roots:
-        for rel in SPONSOR_QR_REL_CANDIDATES:
+        for rel in rel_candidates:
             full = os.path.join(root, rel)
             if os.path.isfile(full):
                 return full
     return ""
+
+
+def resolve_sponsor_qr_path(base_dir: Optional[str] = None) -> str:
+    """探测本地微信赞赏码图片路径。"""
+    return _resolve_site_asset(SPONSOR_QR_REL_CANDIDATES, base_dir)
+
+
+def resolve_alipay_qr_path(base_dir: Optional[str] = None) -> str:
+    """探测本地支付宝收款码图片路径。"""
+    return _resolve_site_asset(ALIPAY_QR_REL_CANDIDATES, base_dir)
 
 
 def open_sponsor_dialog(
@@ -3691,11 +3706,12 @@ def open_sponsor_dialog(
     is_dark: bool = False,
     apply_dark_titlebar_fn: Optional[Callable[[object, bool], None]] = None,
     qr_image_path: Optional[str] = None,
+    alipay_image_path: Optional[str] = None,
     sponsor_page_url: str = "",
     afdian_url: str = "",
     grab_modal: bool = True,
 ):
-    """弹出低打扰共享赞赏码窗口（复用亮/暗校园篮球风，缺图时优雅回退至官网 #support）。"""
+    """弹出低打扰赞赏窗口（微信 + 支付宝双码并排，单码时居中大图，缺图时优雅回退至官网 #support）。"""
     if tk is None:
         return None
 
@@ -3709,17 +3725,29 @@ def open_sponsor_dialog(
     font_family = "Microsoft YaHei UI" if pc.IS_WINDOWS else "Noto Sans CJK SC"
 
     qr_path = str(qr_image_path).strip() if qr_image_path is not None else resolve_sponsor_qr_path()
-    qr_pil = None
-    if qr_path and os.path.isfile(qr_path):
+    ali_path = str(alipay_image_path).strip() if alipay_image_path is not None else resolve_alipay_qr_path()
+
+    def _load_qr(path: str, size: int):
+        if not path or not os.path.isfile(path):
+            return None
         try:
             from PIL import Image  # type: ignore
 
-            with Image.open(qr_path) as im:
+            with Image.open(path) as im:
                 rgb = im.convert("RGB")
                 resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
-                qr_pil = rgb.resize((208, 208), resample)
+                return rgb.resize((size, size), resample)
         except Exception:
-            qr_pil = None
+            return None
+
+    dual = bool(qr_path and os.path.isfile(qr_path) and ali_path and os.path.isfile(ali_path))
+    qr_size = 176 if dual else 208
+    # (标签, 品牌色, PIL 图)；顺序固定：微信在左、支付宝在右
+    qr_specs = [
+        ("微信", "#07C160", _load_qr(qr_path, qr_size)),
+        ("支付宝", "#1677FF", _load_qr(ali_path, qr_size)),
+    ]
+    qr_specs = [spec for spec in qr_specs if spec[2] is not None]
 
     dlg = tk.Toplevel(parent)
     dlg.title("请作者喝杯咖啡 — HoopCoach")
@@ -3730,10 +3758,20 @@ def open_sponsor_dialog(
     except Exception:
         pass
 
-    qr_photo = _pil_to_tk_photo(qr_pil, master=dlg) if qr_pil is not None else None
+    qr_items: list[tuple[str, str, object]] = []
+    for lbl, color, pil_img in qr_specs:
+        ph = _pil_to_tk_photo(pil_img, master=dlg)
+        if ph is not None:
+            qr_items.append((lbl, color, ph))
+    qr_photo = qr_items[0][2] if qr_items else None
 
-    init_w = 396
-    init_h = 468 if qr_photo is not None else 310
+    init_w = 444 if len(qr_items) >= 2 else 396
+    if len(qr_items) >= 2:
+        init_h = 466
+    elif qr_photo is not None:
+        init_h = 492
+    else:
+        init_h = 310
     if ext_afdian:
         init_h += 38
 
@@ -3755,9 +3793,7 @@ def open_sponsor_dialog(
         except Exception:
             pass
 
-    img_refs: list = []
-    if qr_photo is not None:
-        img_refs.append(qr_photo)
+    img_refs: list = [ph for _lbl, _c, ph in qr_items]
     dlg._sponsor_img_refs = img_refs  # type: ignore[attr-defined]
 
     def _clear_sponsor_refs(ev=None, _d=dlg, _refs=img_refs) -> None:
@@ -3896,20 +3932,30 @@ def open_sponsor_dialog(
     card.pack(fill="both", expand=True, padx=(0, 3), pady=(0, 3))
 
     btn_fallback_page = None
-    if qr_photo is not None:
-        qr_wrap = tk.Frame(
-            card,
-            bg="#181818",
-            highlightbackground=P["border"],
-            highlightthickness=1,
-            padx=4,
-            pady=4,
-        )
-        qr_wrap.pack(pady=(2, 10))
-        tk.Label(qr_wrap, image=qr_photo, bg="#181818", bd=0).pack()
+    if qr_items:
+        qr_row = tk.Frame(card, bg=P["card"])
+        qr_row.pack(pady=(2, 10))
+        for idx, (lbl, color, photo) in enumerate(qr_items):
+            col = tk.Frame(qr_row, bg=P["card"])
+            col.pack(side="left", padx=(0, 14) if idx < len(qr_items) - 1 else (0, 0))
+            qr_wrap = tk.Frame(
+                col,
+                bg="#FFFFFF",
+                highlightbackground=P["border"],
+                highlightthickness=1,
+                padx=4,
+                pady=4,
+            )
+            qr_wrap.pack()
+            tk.Label(qr_wrap, image=photo, bg="#FFFFFF", bd=0).pack()
+            cap = tk.Frame(col, bg=P["card"])
+            cap.pack(pady=(6, 0))
+            tk.Label(cap, text="●", bg=P["card"], fg=color, font=(font_family, 8)).pack(side="left", padx=(0, 4))
+            tk.Label(cap, text=lbl, bg=P["card"], fg=P["ink"], font=(font_family, 9, "bold")).pack(side="left")
+        scan_hint = "微信 / 支付宝扫一扫" if len(qr_items) >= 2 else f"{qr_items[0][0]}扫一扫"
         tk.Label(
             card,
-            text="微信扫一扫 · 纯属自愿，用得顺手就是最大鼓励～",
+            text=f"{scan_hint} · 纯属自愿，用得顺手就是最大鼓励～",
             bg=P["card"],
             fg=P["text_sec"],
             font=(font_family, 9, "bold"),
@@ -3987,7 +4033,9 @@ def open_sponsor_dialog(
     dlg.sponsor_state = {  # type: ignore[attr-defined]
         "is_dark": bool(is_dark),
         "qr_path": qr_path,
+        "alipay_path": ali_path,
         "has_qr_image": qr_photo is not None,
+        "qr_labels": [lbl for lbl, _c, _ph in qr_items],
         "sponsor_page_url": page_url,
         "afdian_url": ext_afdian,
         "btn_open_page": btn_open_page,

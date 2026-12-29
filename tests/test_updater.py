@@ -34,12 +34,14 @@ import zipfile
 from unittest import mock
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-for p in (ROOT_DIR, os.path.join(ROOT_DIR, "src"), os.path.join(ROOT_DIR, "scripts")):
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+for p in (ROOT_DIR, os.path.join(ROOT_DIR, "src"), os.path.join(ROOT_DIR, "scripts"), TESTS_DIR):
     if p not in sys.path:
         sys.path.insert(0, p)
 
 import bootstrap
 import build_update_bundle
+from helpers import ensure_offscreen_tk_display
 import updater
 
 
@@ -938,18 +940,21 @@ class TestResilientHttpsOpen(unittest.TestCase):
     def test_patch_zip_includes_sponsor_qr_and_dialogs_expose_sponsor_btn(self):
         # 1. 热更包自动纳入 wechat_reward.jpg，保障老用户热更即可离线显示赞赏码
         with tempfile.TemporaryDirectory(prefix="lqsn_patch_qr_") as tmp:
-            qr_rel = os.path.join("packaging", "assets", "site", "wechat_reward.jpg")
             os.makedirs(os.path.join(tmp, "packaging", "assets", "site"), exist_ok=True)
-            with open(os.path.join(tmp, qr_rel), "wb") as f:
-                f.write(b"\xff\xd8\xff\xe0FAKE_QR_JPG")
+            for name in ("wechat_reward.jpg", "alipay_qr.jpg"):
+                with open(os.path.join(tmp, "packaging", "assets", "site", name), "wb") as f:
+                    f.write(b"\xff\xd8\xff\xe0FAKE_QR_JPG")
             patch_zip = os.path.join(tmp, "patch.zip")
             build_update_bundle.build_patch_zip(tmp, patch_zip, {"version": "v0.33.1"})
             with zipfile.ZipFile(patch_zip, "r") as zf:
-                self.assertIn("packaging/assets/site/wechat_reward.jpg", set(zf.namelist()))
+                names = set(zf.namelist())
+                self.assertIn("packaging/assets/site/wechat_reward.jpg", names)
+                self.assertIn("packaging/assets/site/alipay_qr.jpg", names)
 
         # 2. 更新对话框与更新日志弹窗均在底栏提供低打扰赞赏回调入口
         if updater.tk is None:
             return
+        ensure_offscreen_tk_display()
         try:
             root = updater.tk.Tk()
             root.withdraw()

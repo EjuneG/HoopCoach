@@ -318,23 +318,6 @@ def inspect_log_prefix_boundary(log_path: str) -> tuple[bool, bool]:
     other_depth = 0
     other_chars = 0
 
-    in_ce_compact = False
-    ce_depth = 0
-    ce_buf: list[str] = []
-    last_emitted_ce_pct: int | None = None
-
-    def _emit_compact_common_effect(pct: int) -> None:
-        nonlocal last_emitted_ce_pct
-        val = max(0, int(pct))
-        if last_emitted_ce_pct == val:
-            return
-        last_emitted_ce_pct = val
-        if val > 0:
-            _emit_line(
-                f"[EDU_MODEL] 更新后的通用效果数据 {{ [0] = {{ effect_type = 66, params = {val}, source_data = {{ source_type = 2 }} }} }}\n"
-            )
-        else:
-            _emit_line("[EDU_MODEL] 更新后的通用效果数据 {}\n")
     recent_lines: deque[str] = deque(maxlen=6)
     follow_new_rank_buf: list[str] = []
     follow_rem = 0

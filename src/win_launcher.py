@@ -27,7 +27,7 @@ import threading
 import time
 import traceback
 import webbrowser
-from typing import Optional
+from typing import Any, Optional
 
 try:
     import tkinter as tk
@@ -211,6 +211,13 @@ def save_launcher_ui_prefs(prefs: dict, base_dir: Optional[str] = None) -> None:
         storage_io.log_throttled_error("win_launcher.save_launcher_ui_prefs", exc, context=path)
 
 
+CROWD_DICT_TOOLTIP_TEXT = "开启后匿名补充游戏里未收录的新词条，帮大家补全图鉴\n公共词典默认只读同步，关掉此开关也照常可用"
+
+# 旧日志误连接检测：仅读日志尾部，命中退出标记/长时间无写入后再廉价查询游戏窗口是否在跑
+STALE_LOG_TAIL_BYTES = 64 * 1024
+STALE_LOG_IDLE_SEC = 20 * 60
+STALE_LOG_CHECK_INTERVAL_SEC = 15.0
+
 DASHBOARD_SUMMARY_DEFAULT_TITLE = "本地网页作战室"
 DASHBOARD_SUMMARY_DEFAULT_SUB = "笔记与器材配装 · 战绩走势 · 逐回合复盘"
 PREVIEW_DAILY_SUMMARY_TITLE = "模拟战 2/3 · 竞技场 5/5✓"
@@ -342,6 +349,8 @@ class LQSNCoachDesktopApp:
         self._preview_demo_stage = 0
         self._anim_jobs: dict[str, object] = {}
         self._status_level = "warn"
+        self._stale_log_active: bool = False
+        self._stale_log_last_check: float = 0.0
         self._pulse_phase = 0.0
         self._accent_orange_bar: Optional[tk.Frame] = None
         self._accent_gold_bar: Optional[tk.Frame] = None
@@ -469,8 +478,8 @@ class LQSNCoachDesktopApp:
         self._update_banner_frame: Optional[tk.Frame] = None
         self._lbl_update_banner: Optional[tk.Label] = None
         self._update_banner_btns: Optional[tk.Frame] = None
-        self._btn_update_banner_action: Optional[tk.Button] = None
-        self._btn_update_banner_dismiss: Optional[tk.Button] = None
+        self._btn_update_banner_action: Optional[Any] = None
+        self._btn_update_banner_dismiss: Optional[Any] = None
         self.var_update_banner = tk.StringVar(value="")
         self._update_banner_mode: str = ""  # "" | "update" | "notice"
         self._active_update_banner_key: str = ""
@@ -481,11 +490,6 @@ class LQSNCoachDesktopApp:
         self._crowd_optin_win: Optional[tk.Toplevel] = None
         self._crowd_optin_after_id: Optional[str] = None
         self._crowd_audit_win: Optional[tk.Toplevel] = None
-        self._crowd_preview_expanded: bool = False
-        self._crowd_preview_box: Optional[tk.Frame] = None
-        self._crowd_preview_text: Optional[tk.Text] = None
-        self._crowd_preview_toggle_btn: Optional[_PillButton] = None
-        self._crowd_status_lbl: Optional[tk.Label] = None
         self._crowd_feedback_lbl: Optional[tk.Label] = None
         self._crowd_feedback_after_id: Optional[str] = None
         self._crowd_last_flush_mono: float = 0.0
@@ -1089,7 +1093,7 @@ class LQSNCoachDesktopApp:
             self._apply_daily_memo_info(self._last_daily_memo_info)
 
         # 同步更新按钮与跟拍按钮
-        if getattr(self, "btn_update", None) is not None:
+        if getattr(self, "_btn_update_settings", None) is not None:
             upd_kw = dict(getattr(self, "_last_update_btn_kwargs", {}))
             if upd_kw:
                 self._sync_update_buttons(**upd_kw)
@@ -1798,11 +1802,11 @@ class LQSNCoachDesktopApp:
         accent_color: Optional[str] = None,
         accent_key: Optional[str] = None,
     ) -> tuple[tk.Frame, Optional[tk.Frame]]:
-        """创建 2× 超采样抗锯齿真圆角漫画浮卡（12px 圆角 + 钴蓝描边 + 3px 偏移影，支持日/夜实时换肤）。"""
+        """创建 2× 超采样抗锯齿真圆角浮卡（12px 圆角 + 1px 冷灰蓝细边 + 极柔底托微影，支持日/夜实时换肤）。"""
         T = self._t()
         outer = tk.Frame(parent, bg=T["bg"])
         outer.pack(fill="x", padx=self._s(16), pady=(0, self._s(pady_bottom)))
-        card_ow = round(1.75 * min(1.4, max(1.0, float(getattr(self, "_dpi_scale", 1.0) or 1.0))), 2)
+        card_ow = round(min(1.25, max(1.0, float(getattr(self, "_dpi_scale", 1.0) or 1.0))), 2)
         _attach_rounded_bg(
             outer,
             radius=self._s(12),
@@ -1811,8 +1815,8 @@ class LQSNCoachDesktopApp:
             outline_w=card_ow,
             outer_bg=T["bg"],
             shadow_color=T["card_shadow"],
-            shadow_dx=self._s(3),
-            shadow_dy=self._s(3),
+            shadow_dx=0,
+            shadow_dy=self._s(2),
         )
         self._bind_theme_rounded(
             outer,
@@ -1890,6 +1894,13 @@ class LQSNCoachDesktopApp:
             return
         self._conn_tooltip_after_id = self.root.after(320, lambda: self._show_conn_tooltip(widget, detail))
 
+    def _schedule_text_tooltip(self, widget: tk.Widget, text: str) -> None:
+        """通用悬浮说明：复用连接状态同款深色气泡，320ms 悬停后显示。"""
+        self._cancel_conn_tooltip()
+        if not text or getattr(self, "_closing", False) or getattr(self, "root", None) is None:
+            return
+        self._conn_tooltip_after_id = self.root.after(320, lambda: self._show_conn_tooltip(widget, text))
+
     def _show_conn_tooltip(self, widget: tk.Widget, text: str) -> None:
         self._conn_tooltip_after_id = None
         if getattr(self, "_closing", False) or not text:
@@ -1909,6 +1920,7 @@ class LQSNCoachDesktopApp:
                 bg=T["tooltip_bg"],
                 fg=T["tooltip_fg"],
                 font=self._font(8),
+                justify="left",
                 padx=8,
                 pady=4,
             ).pack()
@@ -1943,7 +1955,8 @@ class LQSNCoachDesktopApp:
         if btn_dir is not None:
             try:
                 has_valid_dir = bool(getattr(self, "log_dir", None) and os.path.isdir(self.log_dir))
-                need_prompt_btn = (level == "err") or (level != "ok" and not has_valid_dir)
+                stale = bool(getattr(self, "_stale_log_active", False))
+                need_prompt_btn = (level == "err") or (level != "ok" and not has_valid_dir) or stale
                 if need_prompt_btn:
                     if btn_dir.winfo_manager() != "pack":
                         btn_dir.pack(side="right")
@@ -1967,6 +1980,65 @@ class LQSNCoachDesktopApp:
             pass
         if level == "ok":
             self._start_status_dot_pulse()
+
+    @staticmethod
+    def _probe_log_staleness(log_path: str, *, now: Optional[float] = None) -> str:
+        """只读探测附着日志是否已失效：尾部含 OnApplicationQuit → "quit"；长时间无写入 → "idle"；否则 ""。"""
+        if not log_path:
+            return ""
+        try:
+            st = os.stat(log_path)
+            size = int(st.st_size)
+            with open(log_path, "rb") as fp:
+                if size > STALE_LOG_TAIL_BYTES:
+                    fp.seek(size - STALE_LOG_TAIL_BYTES)
+                tail = fp.read(STALE_LOG_TAIL_BYTES)
+        except OSError:
+            return ""
+        if b"OnApplicationQuit" in tail:
+            return "quit"
+        cur = time.time() if now is None else float(now)
+        if cur - float(st.st_mtime) > STALE_LOG_IDLE_SEC:
+            return "idle"
+        return ""
+
+    @staticmethod
+    def _is_game_window_running() -> bool:
+        try:
+            return bool(pc.win32_find_game_hwnd())
+        except Exception:
+            return False
+
+    def _maybe_check_stale_log(self, *, had_activity: bool = False, force: bool = False) -> None:
+        """游戏窗口运行中但附着日志已退出/陈旧时，不再误亮绿灯，改为温和琥珀「检测到旧日志」并亮出「选择目录」。"""
+        mirror = getattr(self, "mirror", None)
+        log_path = str(getattr(mirror, "log_path", "") or "") if mirror is not None else ""
+        was_stale = bool(getattr(self, "_stale_log_active", False))
+        if had_activity or not log_path:
+            if was_stale:
+                self._stale_log_active = False
+                if log_path:
+                    self._conn_detail_text = f"当前日志：{os.path.basename(log_path)}"
+                    self._set_connection_status("ok", "已连接")
+            return
+        now_m = time.monotonic()
+        if not force and now_m - float(getattr(self, "_stale_log_last_check", 0.0) or 0.0) < STALE_LOG_CHECK_INTERVAL_SEC:
+            return
+        self._stale_log_last_check = now_m
+        reason = self._probe_log_staleness(log_path)
+        stale = bool(reason) and self._is_game_window_running()
+        if stale and not was_stale:
+            self._stale_log_active = True
+            why = "已记录游戏退出" if reason == "quit" else "长时间未更新"
+            self._conn_detail_text = (
+                f"游戏正在运行，但当前日志{why}：{os.path.basename(log_path)}\n"
+                "可能连到了旧目录，可点「选择目录」重新定位游戏"
+            )
+            self._set_connection_status("warn", "检测到旧日志")
+        elif not stale and was_stale:
+            self._stale_log_active = False
+            self._conn_detail_text = f"当前日志：{os.path.basename(log_path)}"
+            self._set_connection_status("ok", "已连接")
 
     def _switch_tab(self, tab_key: str, animate: bool = True) -> None:
         if tab_key not in self._tab_frames:
@@ -2148,7 +2220,7 @@ class LQSNCoachDesktopApp:
                     hover_border=T["blue"],
                     icon="check_circle_on",
                     icon_color=T["blue"],
-                    font=self._font(9, bold=True),
+                    font=self._font(8, bold=True),
                 )
             else:
                 btn.configure(
@@ -2161,7 +2233,7 @@ class LQSNCoachDesktopApp:
                     hover_border=T["chip_hover_border"],
                     icon="check_circle_off",
                     icon_color=T["rec_off_icon"],
-                    font=self._font(9),
+                    font=self._font(8),
                 )
 
     def _on_skill_mode_changed(self) -> None:
@@ -2512,7 +2584,7 @@ class LQSNCoachDesktopApp:
         # 右侧真圆角分段导航胶囊：实时护航 | 偏好与工具
         tab_track = tk.Frame(top, bg=T["header_bg"])
         tab_track.pack(side="right")
-        self._build_profile_switcher(top)
+        # 账号切换已统一交由作战室顶栏负责，Console 顶栏不再挂账号下拉器（self.cb_profile 保持 None）
         _attach_rounded_bg(
             tab_track,
             radius=self._s(9),
@@ -2577,37 +2649,37 @@ class LQSNCoachDesktopApp:
         self._lbl_update_banner.pack(side="left", fill="x", expand=True)
         self._update_banner_btns = tk.Frame(self._update_banner_frame, bg=T["upd_banner_bg"])
         self._update_banner_btns.pack(side="right", padx=(self._s(6), 0))
-        self._btn_update_banner_action = tk.Button(
+        self._btn_update_banner_action = _PillButton(
             self._update_banner_btns,
             text="立即更新",
             command=self._on_click_update,
-            bg=T["upd_banner_btn_bg"],
-            fg="#101B33",
-            activebackground=T["upd_banner_btn_hover"],
-            activeforeground="#101B33",
-            relief="flat",
-            bd=0,
-            highlightthickness=0,
             font=self._font(8, bold=True),
-            padx=self._s(9),
-            pady=self._s(3),
-            cursor="hand2",
+            outer_bg=T["upd_banner_bg"],
+            bg=T["upd_banner_btn_bg"],
+            hover_bg=T["upd_banner_btn_hover"],
+            fg=T["upd_banner_btn_fg"],
+            disabled_bg=T["disabled_bg"],
+            disabled_fg=T["disabled_fg"],
+            radius=self._s(11),
+            padx=self._s(10),
+            pady=self._s(2),
+            height=self._s(22),
         )
-        self._btn_update_banner_dismiss = tk.Button(
+        self._btn_update_banner_dismiss = _PillButton(
             self._update_banner_btns,
             text="×",
             command=self._on_dismiss_update_banner,
-            bg=T["upd_banner_bg"],
-            fg=T["upd_banner_fg"],
-            activebackground=T["upd_banner_bg"],
-            activeforeground=T["upd_banner_fg"],
-            relief="flat",
-            bd=0,
-            highlightthickness=0,
             font=self._font(10, bold=True),
-            padx=self._s(5),
+            outer_bg=T["upd_banner_bg"],
+            bg=T["upd_banner_bg"],
+            hover_bg=lerp_hex(T["upd_banner_bg"], T["upd_banner_fg"], 0.12),
+            fg=T["upd_banner_fg"],
+            disabled_bg=T["disabled_bg"],
+            disabled_fg=T["disabled_fg"],
+            radius=self._s(11),
+            padx=self._s(6),
             pady=self._s(1),
-            cursor="hand2",
+            height=self._s(22),
         )
         self._btn_update_banner_dismiss.pack(side="right")
 
@@ -2638,52 +2710,56 @@ class LQSNCoachDesktopApp:
         lbl_err_b.pack(side="left", fill="x", expand=True)
         err_btns = tk.Frame(self._error_banner_frame, bg=T["err_banner_bg"])
         err_btns.pack(side="right", padx=(self._s(6), 0))
-        btn_err_report = tk.Button(
+        btn_err_report = _PillButton(
             err_btns,
             text="一键上报",
             command=self._on_report_active_runtime_error,
-            bg="#E11D48",
-            fg="#FFFFFF",
-            activebackground="#BE123C",
-            activeforeground="#FFFFFF",
-            relief="flat",
-            bd=0,
             font=self._font(8, bold=True),
-            padx=self._s(8),
+            outer_bg=T["err_banner_bg"],
+            bg=T["err_banner_cta_bg"],
+            hover_bg=T["err_banner_cta_hover"],
+            fg=T["err_banner_cta_fg"],
+            disabled_bg=T["disabled_bg"],
+            disabled_fg=T["disabled_fg"],
+            radius=self._s(11),
+            padx=self._s(9),
             pady=self._s(2),
-            cursor="hand2",
+            height=self._s(22),
         )
         btn_err_report.pack(side="left", padx=(0, self._s(4)))
-        btn_err_dismiss = tk.Button(
+        btn_err_dismiss = _PillButton(
             err_btns,
             text="忽略",
             command=self._on_dismiss_error_banner,
-            bg=T["err_banner_btn_bg"],
-            fg=T["err_banner_fg"],
-            activebackground=T["err_banner_btn_hover"],
-            relief="flat",
-            bd=0,
-            highlightbackground=T["err_banner_btn_border"],
-            highlightthickness=1,
             font=self._font(8),
-            padx=self._s(6),
+            outer_bg=T["err_banner_bg"],
+            bg=T["err_banner_btn_bg"],
+            hover_bg=T["err_banner_btn_hover"],
+            fg=T["err_banner_fg"],
+            border=T["err_banner_btn_border"],
+            disabled_bg=T["disabled_bg"],
+            disabled_fg=T["disabled_fg"],
+            radius=self._s(11),
+            padx=self._s(8),
             pady=self._s(2),
-            cursor="hand2",
+            height=self._s(22),
         )
         btn_err_dismiss.pack(side="left", padx=(0, self._s(4)))
-        btn_err_mute = tk.Button(
+        btn_err_mute = _PillButton(
             err_btns,
             text="本次不再提示",
             command=self._on_mute_runtime_error_prompts,
-            bg=T["err_banner_bg"],
-            fg=T["err_banner_fg"],
-            activebackground=T["err_banner_btn_hover"],
-            relief="flat",
-            bd=0,
             font=self._font(8),
-            padx=self._s(4),
+            outer_bg=T["err_banner_bg"],
+            bg=T["err_banner_bg"],
+            hover_bg=T["err_banner_btn_hover"],
+            fg=T["err_banner_fg"],
+            disabled_bg=T["disabled_bg"],
+            disabled_fg=T["disabled_fg"],
+            radius=self._s(11),
+            padx=self._s(6),
             pady=self._s(2),
-            cursor="hand2",
+            height=self._s(22),
         )
         btn_err_mute.pack(side="left")
 
@@ -2696,16 +2772,24 @@ class LQSNCoachDesktopApp:
                 )
                 lbl_err_b.configure(bg=pal["err_banner_bg"], fg=pal["err_banner_fg"])
                 err_btns.configure(bg=pal["err_banner_bg"])
+                btn_err_report.configure(
+                    outer_bg=pal["err_banner_bg"],
+                    bg=pal["err_banner_cta_bg"],
+                    hover_bg=pal["err_banner_cta_hover"],
+                    fg=pal["err_banner_cta_fg"],
+                )
                 btn_err_dismiss.configure(
+                    outer_bg=pal["err_banner_bg"],
                     bg=pal["err_banner_btn_bg"],
+                    hover_bg=pal["err_banner_btn_hover"],
                     fg=pal["err_banner_fg"],
-                    activebackground=pal["err_banner_btn_hover"],
-                    highlightbackground=pal["err_banner_btn_border"],
+                    border=pal["err_banner_btn_border"],
                 )
                 btn_err_mute.configure(
+                    outer_bg=pal["err_banner_bg"],
                     bg=pal["err_banner_bg"],
+                    hover_bg=pal["err_banner_btn_hover"],
                     fg=pal["err_banner_fg"],
-                    activebackground=pal["err_banner_btn_hover"],
                 )
             except Exception:
                 pass
@@ -2722,108 +2806,34 @@ class LQSNCoachDesktopApp:
         util_row.pack(fill="x")
         self._util_row = util_row
         self._bind_theme_bg(util_row, "bg")
-        # 底部更新按钮平时隐藏（设置页已有「检查更新」），仅检测到新版本时亮金胶囊弹出
-        self.btn_update = _PillButton(
-            util_row,
-            text="检查更新",
-            command=self._on_click_update,
-            font=self._font(8, bold=True),
+        # 极简底栏：仅保留右对齐安静文字链「上手指南 · 反馈问题」（新版提醒交由顶部圆角横幅 + 设置页按钮承担）
+        self.btn_update = None
+        link_kw = dict(
+            font=self._font(8),
             outer_bg=T["bg"],
             bg=T["bg"],
             hover_bg=T["well"],
-            fg=T["text_secondary"],
-            disabled_bg=T["disabled_bg"],
-            disabled_fg=T["disabled_fg"],
-            radius=self._s(7),
-            padx=self._s(9),
-            pady=self._s(3),
-            height=self._s(24),
-        )
-
-        btn_fb_link = _PillButton(
-            util_row,
-            text="反馈问题",
-            command=self._on_open_feedback,
-            font=self._font(8, bold=True),
-            outer_bg=T["bg"],
-            bg=T["feedback_bg"],
-            hover_bg=T["feedback_hover"],
-            fg=T["feedback_fg"],
+            fg=T["muted"],
             hover_fg=T["blue"],
-            border=T["feedback_border"],
-            hover_border=T["blue"],
             disabled_bg=T["disabled_bg"],
             disabled_fg=T["disabled_fg"],
-            radius=self._s(8),
-            padx=self._s(10),
-            pady=self._s(3),
-            height=self._s(24),
+            radius=self._s(6),
+            padx=self._s(6),
+            pady=self._s(2),
+            height=self._s(22),
         )
+        link_theme = dict(outer_bg="bg", bg="bg", hover_bg="well", fg="muted", hover_fg="blue")
+        btn_fb_link = _PillButton(util_row, text="反馈问题", command=self._on_open_feedback, **link_kw)
         btn_fb_link.pack(side="right")
-        self._bind_theme_pill(
-            btn_fb_link,
-            outer_bg="bg",
-            bg="feedback_bg",
-            hover_bg="feedback_hover",
-            fg="feedback_fg",
-            hover_fg="blue",
-            border="feedback_border",
-            hover_border="blue",
-        )
-
-        btn_sponsor_link = _PillButton(
-            util_row,
-            text="☕ 支持作者",
-            command=self._on_open_sponsor,
-            font=self._font(8),
-            outer_bg=T["bg"],
-            bg=T["bg"],
-            hover_bg=T["gold_soft"],
-            fg=T["muted"],
-            hover_fg=T["gold_fg"],
-            disabled_bg=T["disabled_bg"],
-            disabled_fg=T["disabled_fg"],
-            radius=self._s(6),
-            padx=self._s(8),
-            pady=self._s(3),
-            height=self._s(24),
-        )
-        btn_sponsor_link.pack(side="right", padx=(0, self._s(4)))
-        self._bind_theme_pill(
-            btn_sponsor_link,
-            outer_bg="bg",
-            bg="bg",
-            hover_bg="gold_soft",
-            fg="muted",
-            hover_fg="gold_fg",
-        )
-
-        btn_legend = _PillButton(
-            util_row,
-            text="上手指南",
-            command=self._on_open_quickstart_legend,
-            font=self._font(8),
-            outer_bg=T["bg"],
-            bg=T["bg"],
-            hover_bg=T["well"],
-            fg=T["muted"],
-            hover_fg=T["blue"],
-            disabled_bg=T["disabled_bg"],
-            disabled_fg=T["disabled_fg"],
-            radius=self._s(6),
-            padx=self._s(8),
-            pady=self._s(3),
-            height=self._s(24),
-        )
-        btn_legend.pack(side="right", padx=(0, self._s(4)))
-        self._bind_theme_pill(
-            btn_legend,
-            outer_bg="bg",
-            bg="bg",
-            hover_bg="well",
-            fg="muted",
-            hover_fg="blue",
-        )
+        self._btn_footer_feedback = btn_fb_link
+        self._bind_theme_pill(btn_fb_link, **link_theme)
+        lbl_link_dot = tk.Label(util_row, text="·", bg=T["bg"], fg=T["subtle"], font=self._font(8))
+        lbl_link_dot.pack(side="right")
+        self._bind_theme_fg(lbl_link_dot, "bg", "subtle")
+        btn_legend = _PillButton(util_row, text="上手指南", command=self._on_open_quickstart_legend, **link_kw)
+        btn_legend.pack(side="right")
+        self._btn_footer_legend = btn_legend
+        self._bind_theme_pill(btn_legend, **link_theme)
 
         if self._preview_mode:
             btn_demo = _PillButton(
@@ -2925,6 +2935,12 @@ class LQSNCoachDesktopApp:
             pass
 
     def _build_home_tab(self, parent: tk.Frame) -> None:
+        """构建「首页」页签：按 3 张视觉卡片依次装配实时护航、育成策略与战绩作战室。"""
+        self._build_home_status_card(parent)
+        self._build_home_strategy_card(parent)
+        self._build_home_dashboard_card(parent)
+
+    def _build_home_status_card(self, parent: tk.Frame) -> None:
         T = self._t()
         # ── 卡片 1：实时护航中控台（去低频目录按钮，现代滑动总开关 + 真圆角二段切换） ──
         c1, _ = self._make_card(parent, title=None, pady_bottom=10)
@@ -3092,6 +3108,8 @@ class LQSNCoachDesktopApp:
             mb.pack(side="left", padx=(0, self._s(2)) if idx == 0 else (0, 0))
             self._mode_buttons[val] = mb
 
+    def _build_home_strategy_card(self, parent: tk.Frame) -> None:
+        T = self._t()
         # ── 卡片 2：育成策略（偏科一键战术胶囊 + 选技二段器 + 自绘流派下拉） ──
         c2, c2_hdr = self._make_card(
             parent,
@@ -3132,7 +3150,12 @@ class LQSNCoachDesktopApp:
                 fg="muted",
                 hover_fg="blue",
             )
+        self._build_home_focus_section(c2)
+        self._build_home_skill_and_strategy_rows(c2)
+        self._build_home_strategy_warning_card(c2)
 
+    def _build_home_focus_section(self, c2: tk.Frame) -> None:
+        T = self._t()
         # 2-1. 高频「偏科引导」：7 颗一键战术胶囊 + 右上原地展开 1.15×/1.30× 倍率二段器（按实测行高锁定防抖动且永不裁切）
         row_focus_hdr = tk.Frame(c2, bg=T["surface"])
         row_focus_hdr.pack(fill="x", pady=(0, self._s(6)))
@@ -3239,6 +3262,8 @@ class LQSNCoachDesktopApp:
             self._guard_combobox_wheel(chip)
             self._focus_chip_buttons[full_lbl] = chip
 
+    def _build_home_skill_and_strategy_rows(self, c2: tk.Frame) -> None:
+        T = self._t()
         # 2-2. 选技模式两段胶囊（矢量小图标，告别模糊 Emoji）
         row_skill_mode = tk.Frame(c2, bg=T["surface"])
         row_skill_mode.pack(fill="x", pady=(0, self._s(10)))
@@ -3318,6 +3343,10 @@ class LQSNCoachDesktopApp:
             variable=self.var_strategy,
             values=[lbl for _, lbl in self._strategy_options],
             on_select=self._on_strategy_changed,
+            footer_actions=[
+                ("打开策略目录…", self._on_open_custom_strategy_dir),
+                ("重新扫描策略", self._on_refresh_strategies),
+            ],
             font=self._font(9),
             outer_bg=T["surface"],
             root_win=self.root,
@@ -3328,63 +3357,9 @@ class LQSNCoachDesktopApp:
         self._guard_combobox_wheel(cb_strat)
         self.cb_strategy = cb_strat
 
-        # 自定义策略极简操作按钮：打开自定义目录 / 刷新列表
-        btn_custom_dir = _PillButton(
-            row_strat,
-            text="目录",
-            command=self._on_open_custom_strategy_dir,
-            font=self._font(8),
-            outer_bg=T["surface"],
-            bg=T["input_bg"],
-            hover_bg=T["input_hover"],
-            fg=T["text_secondary"],
-            border=T["border_soft"],
-            disabled_bg=T["disabled_bg"],
-            disabled_fg=T["disabled_fg"],
-            radius=self._s(7),
-            padx=self._s(8),
-            pady=self._s(4),
-            height=self._s(32),
-        )
-        btn_custom_dir.pack(side="left", padx=(self._s(6), 0))
-        self._bind_theme_pill(
-            btn_custom_dir,
-            outer_bg="surface",
-            bg="input_bg",
-            hover_bg="input_hover",
-            fg="text_secondary",
-            border="border_soft",
-        )
-        self.btn_custom_strategy_dir = btn_custom_dir
 
-        btn_custom_refresh = _PillButton(
-            row_strat,
-            text="↻",
-            command=self._on_refresh_strategies,
-            font=self._font(9, bold=True),
-            outer_bg=T["surface"],
-            bg=T["input_bg"],
-            hover_bg=T["input_hover"],
-            fg=T["text_secondary"],
-            border=T["border_soft"],
-            disabled_bg=T["disabled_bg"],
-            disabled_fg=T["disabled_fg"],
-            radius=self._s(7),
-            padx=self._s(8),
-            pady=self._s(4),
-            height=self._s(32),
-        )
-        btn_custom_refresh.pack(side="left", padx=(self._s(4), 0))
-        self._bind_theme_pill(
-            btn_custom_refresh,
-            outer_bg="surface",
-            bg="input_bg",
-            hover_bg="input_hover",
-            fg="text_secondary",
-            border="border_soft",
-        )
-        self.btn_custom_strategy_refresh = btn_custom_refresh
-
+    def _build_home_strategy_warning_card(self, c2: tk.Frame) -> None:
+        T = self._t()
         # 自定义策略轻量校验提示行（仅当前选中自定义策略有温和告警或目录存在畸形 JSON 时显示）
         self._lbl_custom_strat_note = tk.Label(
             c2,
@@ -3488,6 +3463,8 @@ class LQSNCoachDesktopApp:
         )
         self._refresh_strategy_warning()
 
+    def _build_home_dashboard_card(self, parent: tk.Frame) -> None:
+        T = self._t()
         # ── 卡片 3：战绩与配装（作战室日常进度仪表条 + 宽敞双跟拍键 + 轻扫描入口） ──
         c3, c3_hdr = self._make_card(
             parent,
@@ -3496,74 +3473,26 @@ class LQSNCoachDesktopApp:
             accent_key="primary",
         )
         self._c3_hdr = c3_hdr
-        if c3_hdr is not None:
-            self.btn_scan_runs = _PillButton(
-                c3_hdr,
-                text="扫描战绩",
-                command=self._on_scan_runs,
-                font=self._font(8, bold=True),
-                outer_bg=T["surface"],
-                bg=T["chip_bg"],
-                hover_bg=T["chip_hover"],
-                fg=T["text_secondary"],
-                hover_fg=T["blue"],
-                border=T["chip_border"],
-                hover_border=T["chip_hover_border"],
-                disabled_bg=T["disabled_bg"],
-                disabled_fg=T["disabled_fg"],
-                radius=self._s(6),
-                padx=self._s(8),
-                pady=self._s(2),
-                height=self._s(23),
-                icon="refresh",
-                icon_size=self._s(12),
-                icon_color=T["muted"],
-            )
-            self.btn_scan_runs.pack(side="right")
-            self._bind_theme_pill(
-                self.btn_scan_runs,
-                outer_bg="surface",
-                bg="chip_bg",
-                hover_bg="chip_hover",
-                fg="text_secondary",
-                hover_fg="blue",
-                border="chip_border",
-                hover_border="chip_hover_border",
-                icon_color="muted",
-            )
 
-        # 作战室主入口条（真圆角内嵌柔底，左侧同源微型进度胶囊，右侧炽橙真圆角主 CTA）
+        # 作战室主入口行（去框套框：通透卡面底，左侧 1 行今日备忘胶囊 + 小字摘要，右侧炽橙主 CTA）
         hero_bar = tk.Frame(c3, bg=T["surface"])
         hero_bar.pack(fill="x")
-        _attach_rounded_bg(
-            hero_bar,
-            radius=self._s(10),
-            fill=T["hero_well"],
-            outline=T["border_soft"],
-            outline_w=1,
-            outer_bg=T["surface"],
-        )
-        self._bind_theme_rounded(
-            hero_bar,
-            fill="hero_well",
-            outline="border_soft",
-            outer_bg="surface",
-        )
-        hero_inner = tk.Frame(hero_bar, bg=T["hero_well"])
-        hero_inner.pack(fill="x", padx=self._s(12), pady=self._s(10))
-        self._bind_theme_bg(hero_inner, "hero_well")
+        self._bind_theme_bg(hero_bar, "surface")
+        hero_inner = tk.Frame(hero_bar, bg=T["surface"])
+        hero_inner.pack(fill="x", pady=(self._s(2), 0))
+        self._bind_theme_bg(hero_inner, "surface")
 
-        hero_txt = tk.Frame(hero_inner, bg=T["hero_well"])
+        hero_txt = tk.Frame(hero_inner, bg=T["surface"])
         hero_txt.pack(side="left", fill="x", expand=True, padx=(0, self._s(10)))
-        self._bind_theme_bg(hero_txt, "hero_well")
+        self._bind_theme_bg(hero_txt, "surface")
 
         # 实机每日备忘微型进度胶囊行（模拟战 + 竞技场，打满自动切薄荷绿 ✓，未满中性胶囊）
-        pills_row = tk.Frame(hero_txt, bg=T["hero_well"])
+        pills_row = tk.Frame(hero_txt, bg=T["surface"])
         pills_row.pack(fill="x")
         self._daily_pills_row = pills_row
-        self._bind_theme_bg(pills_row, "hero_well")
+        self._bind_theme_bg(pills_row, "surface")
 
-        hm_pill = tk.Frame(pills_row, bg=T["hero_well"])
+        hm_pill = tk.Frame(pills_row, bg=T["surface"])
         hm_pill.pack(side="left", padx=(0, self._s(6)))
         _attach_rounded_bg(
             hm_pill,
@@ -3571,7 +3500,7 @@ class LQSNCoachDesktopApp:
             fill=T["pill_neutral_bg"],
             outline=T["pill_neutral_border"],
             outline_w=1,
-            outer_bg=T["hero_well"],
+            outer_bg=T["surface"],
         )
         hm_lbl = tk.Label(
             hm_pill,
@@ -3586,7 +3515,7 @@ class LQSNCoachDesktopApp:
         self._daily_hm_pill = hm_pill
         self._daily_hm_lbl = hm_lbl
 
-        ar_pill = tk.Frame(pills_row, bg=T["hero_well"])
+        ar_pill = tk.Frame(pills_row, bg=T["surface"])
         ar_pill.pack(side="left")
         _attach_rounded_bg(
             ar_pill,
@@ -3594,7 +3523,7 @@ class LQSNCoachDesktopApp:
             fill=T["pill_neutral_bg"],
             outline=T["pill_neutral_border"],
             outline_w=1,
-            outer_bg=T["hero_well"],
+            outer_bg=T["surface"],
         )
         ar_lbl = tk.Label(
             ar_pill,
@@ -3613,31 +3542,31 @@ class LQSNCoachDesktopApp:
         fallback_lbl = tk.Label(
             hero_txt,
             textvariable=self.var_dash_summary_title,
-            bg=T["hero_well"],
+            bg=T["surface"],
             fg=T["ink"],
             font=self._font(9, bold=True),
             anchor="w",
         )
         self._daily_fallback_lbl = fallback_lbl
-        self._bind_theme_fg(fallback_lbl, "hero_well", "ink")
+        self._bind_theme_fg(fallback_lbl, "surface", "ink")
 
         lbl_dash_sub = tk.Label(
             hero_txt,
             textvariable=self.var_dash_summary_sub,
-            bg=T["hero_well"],
+            bg=T["surface"],
             fg=T["muted"],
             font=self._font(8),
             anchor="w",
         )
         lbl_dash_sub.pack(fill="x", pady=(self._s(4), 0))
-        self._bind_theme_fg(lbl_dash_sub, "hero_well", "muted")
+        self._bind_theme_fg(lbl_dash_sub, "surface", "muted")
 
         btn_dash = _PillButton(
             hero_inner,
             text="打开作战室",
             command=self._on_open_dashboard,
             font=self._font(9, bold=True),
-            outer_bg=T["hero_well"],
+            outer_bg=T["surface"],
             bg=T["primary"],
             hover_bg=T["primary_hover"],
             fg="#FFFFFF",
@@ -3657,7 +3586,7 @@ class LQSNCoachDesktopApp:
         self.btn_open_dashboard = btn_dash
         self._bind_theme_pill(
             btn_dash,
-            outer_bg="hero_well",
+            outer_bg="surface",
             bg="primary",
             hover_bg="primary_hover",
             fg="#FFFFFF",
@@ -3665,12 +3594,45 @@ class LQSNCoachDesktopApp:
             icon_color="#FFFFFF",
         )
 
-        # 下方宽敞 2 等分跟拍工具键（清晰矢量相机图标，运行中直接亮起炽橙实时计数态）
+        # 下方同排 3 等分轻巧工具键：扫描战绩 / 跟拍笔记 / 跟拍器材（跟拍运行中直接亮起炽橙实时计数态）
         tool_grid = tk.Frame(c3, bg=T["surface"])
-        tool_grid.pack(fill="x", pady=(self._s(10), 0))
-        tool_grid.columnconfigure(0, weight=1, uniform="c3tool")
-        tool_grid.columnconfigure(1, weight=1, uniform="c3tool")
+        tool_grid.pack(fill="x", pady=(self._s(12), 0))
+        for col in range(3):
+            tool_grid.columnconfigure(col, weight=1, uniform="dash_tools")
         self._bind_theme_bg(tool_grid, "surface")
+
+        self.btn_scan_runs = _PillButton(
+            tool_grid,
+            text="扫描战绩",
+            command=self._on_scan_runs,
+            font=self._font(9, bold=True),
+            outer_bg=T["surface"],
+            bg=T["secondary_btn"],
+            hover_bg=T["secondary_btn_hover"],
+            fg=T["ink"],
+            border=T["border_soft"],
+            hover_border=T["chip_hover_border"],
+            disabled_bg=T["disabled_bg"],
+            disabled_fg=T["disabled_fg"],
+            radius=self._s(8),
+            padx=self._s(6),
+            pady=self._s(5),
+            height=self._s(32),
+            icon="refresh",
+            icon_size=self._s(12),
+            icon_color=T["blue"],
+        )
+        self.btn_scan_runs.grid(row=0, column=0, sticky="ew", padx=(0, self._s(6)))
+        self._bind_theme_pill(
+            self.btn_scan_runs,
+            outer_bg="surface",
+            bg="secondary_btn",
+            hover_bg="secondary_btn_hover",
+            fg="ink",
+            border="border_soft",
+            hover_border="chip_hover_border",
+            icon_color="blue",
+        )
 
         self.btn_note_live_scan = _PillButton(
             tool_grid,
@@ -3686,14 +3648,14 @@ class LQSNCoachDesktopApp:
             disabled_bg=T["disabled_bg"],
             disabled_fg=T["disabled_fg"],
             radius=self._s(8),
-            padx=self._s(10),
-            pady=self._s(6),
-            height=self._s(34),
+            padx=self._s(6),
+            pady=self._s(5),
+            height=self._s(32),
             icon="camera",
-            icon_size=self._s(13),
+            icon_size=self._s(12),
             icon_color=T["blue"],
         )
-        self.btn_note_live_scan.grid(row=0, column=0, sticky="ew", padx=(0, self._s(8)))
+        self.btn_note_live_scan.grid(row=0, column=1, sticky="ew", padx=(0, self._s(6)))
 
         self.btn_equip_live_scan = _PillButton(
             tool_grid,
@@ -3709,14 +3671,14 @@ class LQSNCoachDesktopApp:
             disabled_bg=T["disabled_bg"],
             disabled_fg=T["disabled_fg"],
             radius=self._s(8),
-            padx=self._s(10),
-            pady=self._s(6),
-            height=self._s(34),
+            padx=self._s(6),
+            pady=self._s(5),
+            height=self._s(32),
             icon="camera",
-            icon_size=self._s(13),
+            icon_size=self._s(12),
             icon_color=T["blue"],
         )
-        self.btn_equip_live_scan.grid(row=0, column=1, sticky="ew")
+        self.btn_equip_live_scan.grid(row=0, column=2, sticky="ew")
 
         # 独立轻提示行（默认空串零高度隐藏；触发扫描/跟拍/刚抽卡核验提示时在卡片内优雅展开自动折行，绝不撞标题）
         scan_bar = tk.Frame(c3, bg=T["surface"])
@@ -3805,6 +3767,12 @@ class LQSNCoachDesktopApp:
         return row
 
     def _build_settings_tab(self, parent: tk.Frame) -> None:
+        """构建「设置」页签：按 3 张视觉卡片依次装配 HUD 模块、窗口目录与更新/图鉴分区。"""
+        self._build_settings_hud_modules_card(parent)
+        self._build_settings_window_dir_card(parent)
+        self._build_settings_updates_card(parent)
+
+    def _build_settings_hud_modules_card(self, parent: tk.Frame) -> None:
         T = self._t()
         # ── 卡片 1：HUD 推荐模块（7 颗真圆角状态胶囊，点整块直切） ──
         s1, s1_hdr = self._make_card(
@@ -3843,16 +3811,24 @@ class LQSNCoachDesktopApp:
 
         chk_grid = tk.Frame(s1, bg=T["surface"])
         chk_grid.pack(fill="x")
-        chk_grid.columnconfigure(0, weight=1, uniform="recchip")
-        chk_grid.columnconfigure(1, weight=1, uniform="recchip")
+        # 紧凑 2 行胶囊芯片（上 4 下 3）：12 列均分网格，上行每颗跨 3 列、下行每颗跨 4 列，两行都撑满宽度
+        for col in range(12):
+            chk_grid.columnconfigure(col, weight=1, uniform="recchip")
         self._bind_theme_bg(chk_grid, "surface")
-        for idx, (key, label, _desc, _aliases) in enumerate(lc.HUD_RECOMMENDATION_SPECS):
-            r, c = divmod(idx, 2)
+        specs = list(lc.HUD_RECOMMENDATION_SPECS)
+        first_row_n = (len(specs) + 1) // 2
+        for idx, (key, label, _desc, _aliases) in enumerate(specs):
+            if idx < first_row_n:
+                r, c, row_n = 0, idx, first_row_n
+            else:
+                r, c, row_n = 1, idx - first_row_n, max(1, len(specs) - first_row_n)
+            span = max(1, 12 // max(1, row_n))
+            is_last = c == row_n - 1
             chip = _PillButton(
                 chk_grid,
                 text=label,
                 command=lambda k=key: self._toggle_rec_module(k),
-                font=self._font(9, bold=True),
+                font=self._font(8, bold=True),
                 outer_bg=T["surface"],
                 bg=T["rec_on_bg"],
                 hover_bg=T["rec_on_hover"],
@@ -3861,25 +3837,27 @@ class LQSNCoachDesktopApp:
                 hover_border=T["blue"],
                 disabled_bg=T["disabled_bg"],
                 disabled_fg=T["disabled_fg"],
-                radius=self._s(8),
-                padx=self._s(10),
-                pady=self._s(4),
-                height=self._s(29),
+                radius=self._s(13),
+                padx=self._s(4),
+                pady=self._s(3),
+                height=self._s(26),
                 icon="check_circle_on",
                 icon_side="left",
-                icon_size=self._s(13),
+                icon_size=self._s(11),
                 icon_color=T["blue"],
-                align="left",
             )
             chip.grid(
                 row=r,
-                column=c,
+                column=c * span,
+                columnspan=span,
                 sticky="ew",
-                padx=(0, self._s(8) if c == 0 else 0),
-                pady=(0, self._s(5) if r < 3 else 0),
+                padx=(0, 0 if is_last else self._s(5)),
+                pady=(0, self._s(5) if r == 0 else 0),
             )
             self._rec_chip_buttons[key] = chip
 
+    def _build_settings_window_dir_card(self, parent: tk.Frame) -> None:
+        T = self._t()
         # ── 卡片 2：窗口与目录（外观三态胶囊 + 现代滑动开关 + 真圆角目录栏） ──
         s2, s2_hdr = self._make_card(
             parent,
@@ -4059,10 +4037,12 @@ class LQSNCoachDesktopApp:
             hover_border="chip_hover_border",
         )
 
-        # ── 卡片 3：更新与反馈（滑动开关 + 3 等分真圆角按钮） ──
+    def _build_settings_updates_card(self, parent: tk.Frame) -> None:
+        T = self._t()
+        # ── 卡片 3：更新与关于（3 行开关 + 2 等分轻按钮 + 底部唯一赞助入口） ──
         s3, _ = self._make_card(
             parent,
-            title="更新与反馈",
+            title="更新与关于",
             pady_bottom=4,
             accent_key="gold",
         )
@@ -4080,14 +4060,14 @@ class LQSNCoachDesktopApp:
             self.var_show_changelog_after_update,
             self._on_toggle_show_changelog_after_update,
             key="show_changelog_after_update",
-            pady_bottom=9,
+            pady_bottom=7,
         )
+        self._build_settings_crowd_section(s3)
 
         action_row = tk.Frame(s3, bg=T["surface"])
-        action_row.pack(fill="x")
+        action_row.pack(fill="x", pady=(self._s(10), 0))
         action_row.columnconfigure(0, weight=1, uniform="s3btn")
         action_row.columnconfigure(1, weight=1, uniform="s3btn")
-        action_row.columnconfigure(2, weight=1, uniform="s3btn")
         self._bind_theme_bg(action_row, "surface")
         self._btn_update_settings = _PillButton(
             action_row,
@@ -4127,7 +4107,7 @@ class LQSNCoachDesktopApp:
             pady=self._s(5),
             height=self._s(31),
         )
-        btn_changelog.grid(row=0, column=1, sticky="ew", padx=(0, self._s(8)))
+        btn_changelog.grid(row=0, column=1, sticky="ew")
         self._bind_theme_pill(
             btn_changelog,
             outer_bg="surface",
@@ -4138,40 +4118,9 @@ class LQSNCoachDesktopApp:
             hover_border="chip_hover_border",
         )
 
-        btn_feedback = _PillButton(
-            action_row,
-            text="反馈问题",
-            command=self._on_open_feedback,
-            font=self._font(9, bold=True),
-            outer_bg=T["surface"],
-            bg=T["feedback_bg"],
-            hover_bg=T["feedback_hover"],
-            fg=T["feedback_fg"],
-            hover_fg=T["blue"],
-            border=T["feedback_border"],
-            hover_border=T["blue"],
-            disabled_bg=T["disabled_bg"],
-            disabled_fg=T["disabled_fg"],
-            radius=self._s(8),
-            padx=self._s(10),
-            pady=self._s(5),
-            height=self._s(31),
-        )
-        btn_feedback.grid(row=0, column=2, sticky="ew")
-        self._bind_theme_pill(
-            btn_feedback,
-            outer_bg="surface",
-            bg="feedback_bg",
-            hover_bg="feedback_hover",
-            fg="feedback_fg",
-            hover_fg="blue",
-            border="feedback_border",
-            hover_border="blue",
-        )
-
-        # 低打扰赞赏轻露出行（纯自愿补贴域名与维护，不挤占上方 3 等分按钮）
+        # 底部极轻赞赏行（全局唯一赞助入口，纯自愿补贴域名与维护）
         sponsor_row = tk.Frame(s3, bg=T["surface"])
-        sponsor_row.pack(fill="x", pady=(self._s(8), 0))
+        sponsor_row.pack(fill="x", pady=(self._s(10), 0))
         self._bind_theme_bg(sponsor_row, "surface")
         lbl_sponsor_note = tk.Label(
             sponsor_row,
@@ -4210,209 +4159,36 @@ class LQSNCoachDesktopApp:
             border="bubble_border",
         )
 
-        # ── 共享新剧本图鉴分区（匿名贡献与公共词典拉取解耦，零催促） ──
-        crowd_div = tk.Frame(s3, bg=T["divider"], height=1)
-        crowd_div.pack(fill="x", pady=(self._s(10), self._s(8)))
-        self._bind_theme_bg(crowd_div, "divider")
-
-        crowd_hdr = tk.Frame(s3, bg=T["surface"])
-        crowd_hdr.pack(fill="x", pady=(0, self._s(6)))
-        self._bind_theme_bg(crowd_hdr, "surface")
-        lbl_crowd_title = tk.Label(
-            crowd_hdr,
-            text="共享新剧本图鉴",
-            bg=T["surface"],
-            fg=T["ink"],
-            font=self._font(9, bold=True),
-            anchor="w",
-        )
-        lbl_crowd_title.pack(side="left")
-        self._bind_theme_fg(lbl_crowd_title, "surface", "ink")
-
-        lbl_crowd_status = tk.Label(
-            crowd_hdr,
-            textvariable=self.var_crowd_dict_status,
-            bg=T["surface"],
-            fg=T["muted"],
-            font=self._font(8),
-            anchor="e",
-        )
-        lbl_crowd_status.pack(side="right")
-        self._crowd_status_lbl = lbl_crowd_status
-        self._bind_theme_fg(lbl_crowd_status, "surface", "muted")
-
-        self._make_toggle_row(
+    def _build_settings_crowd_section(self, s3: tk.Frame) -> None:
+        """共享新剧本图鉴：设置页只留 1 个开关，说明收进标签旁「ⓘ」悬浮提示（公共词典后台默认静默只读同步，首次 Opt-in 弹窗不变）。"""
+        T = self._t()
+        row = self._make_toggle_row(
             s3,
-            "开启匿名图鉴共享",
+            "共享新剧本图鉴",
             self.var_crowd_dict_enabled,
             self._on_toggle_crowd_dict_enabled,
             key="crowd_dict_enabled",
-            pady_bottom=6,
+            pady_bottom=2,
         )
-        self._make_toggle_row(
-            s3,
-            "自动同步公共图鉴词典",
-            self.var_crowd_dict_pull_enabled,
-            self._on_toggle_crowd_dict_pull_enabled,
-            key="crowd_dict_pull_enabled",
-            pady_bottom=4,
-        )
-
-        lbl_crowd_note = tk.Label(
-            s3,
-            text="公共词典仅只读同步、零上报；不开启匿名共享也可免费同步使用。",
+        tip = CROWD_DICT_TOOLTIP_TEXT
+        lbl_main = next((w for w in row.winfo_children() if isinstance(w, tk.Label)), None)
+        if lbl_main is not None:
+            lbl_main.pack_configure(fill="none", expand=False)
+            lbl_main.bind("<Enter>", lambda _e, w=lbl_main: self._schedule_text_tooltip(w, tip), add="+")
+            lbl_main.bind("<Leave>", self._cancel_conn_tooltip, add="+")
+        lbl_info = tk.Label(
+            row,
+            text="ⓘ",
             bg=T["surface"],
             fg=T["muted"],
-            font=self._font(8),
-            anchor="w",
-            justify="left",
+            font=self._font(9),
+            cursor="question_arrow",
         )
-        lbl_crowd_note.pack(fill="x", pady=(0, self._s(7)))
-        self._bind_theme_fg(lbl_crowd_note, "surface", "muted")
-        self._wrap_labels.append((lbl_crowd_note, self._s(68)))
-
-        btn_preview = _PillButton(
-            s3,
-            text="▸ 查看上报示例 (5 行 JSON)",
-            command=self._toggle_crowd_sample_preview,
-            font=self._font(8, bold=True),
-            outer_bg=T["surface"],
-            bg=T["well"],
-            hover_bg=T["well_hover"],
-            fg=T["text_secondary"],
-            hover_fg=T["ink"],
-            border=T["border_soft"],
-            hover_border=T["chip_hover_border"],
-            disabled_bg=T["disabled_bg"],
-            disabled_fg=T["disabled_fg"],
-            radius=self._s(7),
-            padx=self._s(9),
-            pady=self._s(3),
-            height=self._s(26),
-            align="left",
-        )
-        btn_preview.pack(fill="x", pady=(0, self._s(6)))
-        self._crowd_preview_toggle_btn = btn_preview
-        self._bind_theme_pill(
-            btn_preview,
-            outer_bg="surface",
-            bg="well",
-            hover_bg="well_hover",
-            fg="text_secondary",
-            hover_fg="ink",
-            border="border_soft",
-            hover_border="chip_hover_border",
-        )
-
-        preview_box = tk.Frame(
-            s3,
-            bg=T["chip_bg"],
-            highlightbackground=T["border_soft"],
-            highlightthickness=1,
-        )
-        mono_family = "Consolas" if pc.IS_WINDOWS else "DejaVu Sans Mono"
-        try:
-            sample_json_txt = crowd_dict.get_sample_payload_preview()
-        except Exception:
-            sample_json_txt = "{}"
-        # 按 48 字符行宽估算折行后完整高度，确保 5 行 JSON（含末尾闭合括号）完整可见零截断
-        est_lines = sum(max(1, (len(ln) + 45) // 46) for ln in sample_json_txt.splitlines())
-        preview_h = max(7, min(14, est_lines + 1))
-        preview_txt = tk.Text(
-            preview_box,
-            height=preview_h,
-            wrap="word",
-            bg=T["chip_bg"],
-            fg=T["text_secondary"],
-            relief="flat",
-            bd=0,
-            highlightthickness=0,
-            font=(mono_family, 8),
-            padx=self._s(8),
-            pady=self._s(6),
-            cursor="arrow",
-        )
-        preview_txt.insert("1.0", sample_json_txt)
-        preview_txt.configure(state="disabled")
-        preview_txt.pack(fill="x", expand=True)
-        self._crowd_preview_box = preview_box
-        self._crowd_preview_text = preview_txt
-        self._crowd_preview_expanded = False
-
-        def _sync_preview_theme() -> None:
-            pal = self._t()
-            try:
-                preview_box.configure(bg=pal["chip_bg"], highlightbackground=pal["border_soft"])
-                preview_txt.configure(bg=pal["chip_bg"], fg=pal["text_secondary"])
-            except Exception:
-                pass
-
-        self._bind_theme_fn(_sync_preview_theme)
-
-        crowd_btn_row = tk.Frame(s3, bg=T["surface"])
-        crowd_btn_row.pack(fill="x", pady=(self._s(2), 0))
-        crowd_btn_row.columnconfigure(0, weight=1, uniform="crowdbtn")
-        crowd_btn_row.columnconfigure(1, weight=1, uniform="crowdbtn")
-        self._bind_theme_bg(crowd_btn_row, "surface")
-        self._crowd_btn_row = crowd_btn_row
-
-        btn_crowd_audit = _PillButton(
-            crowd_btn_row,
-            text="查看本机最近发送记录",
-            command=self._on_open_crowd_audit_dialog,
-            font=self._font(8, bold=True),
-            outer_bg=T["surface"],
-            bg=T["secondary_btn"],
-            hover_bg=T["secondary_btn_hover"],
-            fg=T["ink"],
-            border=T["border_soft"],
-            hover_border=T["chip_hover_border"],
-            disabled_bg=T["disabled_bg"],
-            disabled_fg=T["disabled_fg"],
-            radius=self._s(8),
-            padx=self._s(8),
-            pady=self._s(4),
-            height=self._s(29),
-        )
-        btn_crowd_audit.grid(row=0, column=0, sticky="ew", padx=(0, self._s(8)))
-        self._bind_theme_pill(
-            btn_crowd_audit,
-            outer_bg="surface",
-            bg="secondary_btn",
-            hover_bg="secondary_btn_hover",
-            fg="ink",
-            border="border_soft",
-            hover_border="chip_hover_border",
-        )
-
-        btn_crowd_reset = _PillButton(
-            crowd_btn_row,
-            text="重置匿名标识",
-            command=self._on_reset_crowd_install_salt,
-            font=self._font(8, bold=True),
-            outer_bg=T["surface"],
-            bg=T["secondary_btn"],
-            hover_bg=T["secondary_btn_hover"],
-            fg=T["ink"],
-            border=T["border_soft"],
-            hover_border=T["chip_hover_border"],
-            disabled_bg=T["disabled_bg"],
-            disabled_fg=T["disabled_fg"],
-            radius=self._s(8),
-            padx=self._s(8),
-            pady=self._s(4),
-            height=self._s(29),
-        )
-        btn_crowd_reset.grid(row=0, column=1, sticky="ew")
-        self._bind_theme_pill(
-            btn_crowd_reset,
-            outer_bg="surface",
-            bg="secondary_btn",
-            hover_bg="secondary_btn_hover",
-            fg="ink",
-            border="border_soft",
-            hover_border="chip_hover_border",
-        )
+        lbl_info.pack(side="left", padx=(self._s(4), 0))
+        self._bind_theme_fg(lbl_info, "surface", "muted")
+        lbl_info.bind("<Enter>", lambda _e, w=lbl_info: self._schedule_text_tooltip(w, tip))
+        lbl_info.bind("<Leave>", self._cancel_conn_tooltip)
+        self._crowd_info_lbl = lbl_info
 
         lbl_crowd_fb = tk.Label(
             s3,
@@ -4570,8 +4346,10 @@ class LQSNCoachDesktopApp:
             self.mirror.close()
         self.mirror = mirror
         if ok and mirror.log_path:
+            self._stale_log_active = False
             self._conn_detail_text = f"当前日志：{os.path.basename(mirror.log_path)}"
             self._set_connection_status("ok", "已连接")
+            self._maybe_check_stale_log(force=True)
             self._invalidate_http_scorer(new_run=True)
             self._last_rendered_sig = ""
             self._render_current_state(force=True)
@@ -4847,17 +4625,21 @@ class LQSNCoachDesktopApp:
                 self._update_banner_btns.configure(bg=bg)
             if self._btn_update_banner_action is not None:
                 self._btn_update_banner_action.configure(
+                    outer_bg=bg,
                     bg=pal["upd_banner_btn_bg"],
-                    fg="#101B33",
-                    activebackground=pal["upd_banner_btn_hover"],
-                    activeforeground="#101B33",
+                    hover_bg=pal["upd_banner_btn_hover"],
+                    fg=pal["upd_banner_btn_fg"],
+                    disabled_bg=pal["disabled_bg"],
+                    disabled_fg=pal["disabled_fg"],
                 )
             if self._btn_update_banner_dismiss is not None:
                 self._btn_update_banner_dismiss.configure(
+                    outer_bg=bg,
                     bg=bg,
+                    hover_bg=lerp_hex(bg, fg, 0.12),
                     fg=fg,
-                    activebackground=bg,
-                    activeforeground=fg,
+                    disabled_bg=pal["disabled_bg"],
+                    disabled_fg=pal["disabled_fg"],
                 )
         except Exception:
             pass
@@ -5412,30 +5194,6 @@ class LQSNCoachDesktopApp:
             self._start_crowd_overlay_refresh_async(force=True)
         self._refresh_crowd_dict_status_label()
 
-    def _toggle_crowd_sample_preview(self) -> None:
-        box = getattr(self, "_crowd_preview_box", None)
-        btn = getattr(self, "_crowd_preview_toggle_btn", None)
-        anchor_row = getattr(self, "_crowd_btn_row", None)
-        if box is None:
-            return
-        expanded = not bool(getattr(self, "_crowd_preview_expanded", False))
-        self._crowd_preview_expanded = expanded
-        if expanded:
-            if anchor_row is not None:
-                box.pack(fill="x", pady=(0, self._s(8)), before=anchor_row)
-            else:
-                box.pack(fill="x", pady=(0, self._s(8)))
-            if btn is not None:
-                btn.configure(text="▾ 收起上报示例 (5 行 JSON)")
-        else:
-            box.pack_forget()
-            if btn is not None:
-                btn.configure(text="▸ 查看上报示例 (5 行 JSON)")
-        try:
-            self._sync_scroll_layout()
-        except Exception:
-            pass
-
     def _on_open_crowd_audit_dialog(self):
         """打开「本机最近发送记录」透明审计窗（读取 data/cache/crowd_upload_audit.jsonl 最近 20 条）。"""
         if tk is None or getattr(self, "root", None) is None:
@@ -5621,11 +5379,14 @@ class LQSNCoachDesktopApp:
             "up_to_date": up_to_date,
         }
         self._update_highlighted = bool(highlight)
+        btn = getattr(self, "_btn_update_settings", None)
+        if btn is None:
+            return
         if highlight:
-            self.btn_update.configure(
+            btn.configure(
                 state=state,
-                text=footer_text,
-                outer_bg=T["bg"],
+                text=settings_text,
+                outer_bg=T["surface"],
                 bg=T["warn_bg"],
                 hover_bg=T["warn_hover"],
                 fg=T["warn_fg"],
@@ -5633,59 +5394,21 @@ class LQSNCoachDesktopApp:
                 border=T["card_border"],
                 disabled_bg=T["disabled_bg"],
                 disabled_fg=T["disabled_fg"],
-                padx=self._s(9),
             )
-            if self.btn_update.winfo_manager() != "pack":
-                btn_demo = getattr(self, "_btn_preview_demo", None)
-                if btn_demo is not None and btn_demo.winfo_manager() == "pack":
-                    self.btn_update.pack(side="left", before=btn_demo, padx=(0, self._s(6)))
-                else:
-                    self.btn_update.pack(side="left")
-            if self._btn_update_settings is not None:
-                self._btn_update_settings.configure(
-                    state=state,
-                    text=settings_text,
-                    outer_bg=T["surface"],
-                    bg=T["warn_bg"],
-                    hover_bg=T["warn_hover"],
-                    fg=T["warn_fg"],
-                    hover_fg=T["warn_fg"],
-                    border=T["card_border"],
-                    disabled_bg=T["disabled_bg"],
-                    disabled_fg=T["disabled_fg"],
-                )
         else:
-            fg_foot = T["ok_fg"] if up_to_date else T["text_secondary"]
-            fg_set = T["ok_fg"] if up_to_date else T["ink"]
-            self.btn_update.configure(
+            btn.configure(
                 state=state,
-                text=footer_text,
-                outer_bg=T["bg"],
-                bg=T["bg"],
-                hover_bg=T["well"],
-                fg=fg_foot,
+                text=settings_text,
+                outer_bg=T["surface"],
+                bg=T["secondary_btn"],
+                hover_bg=T["secondary_btn_hover"],
+                fg=T["ok_fg"] if up_to_date else T["ink"],
                 hover_fg=T["ink"],
-                border=None,
+                border=T["border_soft"],
+                hover_border=T["chip_hover_border"],
                 disabled_bg=T["disabled_bg"],
                 disabled_fg=T["disabled_fg"],
-                padx=self._s(8),
             )
-            if self.btn_update.winfo_manager() == "pack":
-                self.btn_update.pack_forget()
-            if self._btn_update_settings is not None:
-                self._btn_update_settings.configure(
-                    state=state,
-                    text=settings_text,
-                    outer_bg=T["surface"],
-                    bg=T["secondary_btn"],
-                    hover_bg=T["secondary_btn_hover"],
-                    fg=fg_set,
-                    hover_fg=T["ink"],
-                    border=T["border_soft"],
-                    hover_border=T["chip_hover_border"],
-                    disabled_bg=T["disabled_bg"],
-                    disabled_fg=T["disabled_fg"],
-                )
 
     def _on_click_update(self) -> None:
         if self._latest_update_res is not None and self._latest_update_res.has_update:
@@ -6503,11 +6226,11 @@ class LQSNCoachDesktopApp:
                     fg_c = T["pill_done_fg"] if is_done else T["pill_neutral_fg"]
                     bd_c = T["pill_done_border"] if is_done else T["pill_neutral_border"]
                     suffix = " ✓" if is_done else ""
-                    pill_f.configure(bg=T["hero_well"])
+                    pill_f.configure(bg=T["surface"])
                     pill_l.configure(text=f"{name} {done}/{target}{suffix}", bg=bg_c, fg=fg_c)
                     upd = getattr(pill_f, "_update_rounded_bg", None)
                     if callable(upd):
-                        upd(fill=bg_c, outline=bd_c, outer_bg=T["hero_well"])
+                        upd(fill=bg_c, outline=bd_c, outer_bg=T["surface"])
             else:
                 if pills_row.winfo_manager() == "pack":
                     pills_row.pack_forget()
@@ -6618,37 +6341,6 @@ class LQSNCoachDesktopApp:
             return str(profile_store.get_active_profile_id(base_dir=pc.BASE_DIR) or profile_store.DEFAULT_PROFILE_ID)
         except Exception:
             return "default"
-
-    def _build_profile_switcher(self, parent: tk.Frame) -> None:
-        """在顶栏放置轻量极简账号切换下拉器（动态读取 profile_store.list_profiles）。"""
-        T = self._t()
-        try:
-            self._profile_options = self._load_profile_dropdown_options()
-            cur_pid = self._safe_active_profile_id()
-            cur_lbl = next(
-                (lbl for pid, lbl in self._profile_options if pid == cur_pid),
-                self._profile_options[0][1] if self._profile_options else "默认账号",
-            )
-            self.var_profile.set(cur_lbl)
-            wrap = tk.Frame(parent, bg=T["header_bg"])
-            wrap.pack(side="right", padx=(0, self._s(8)))
-            self._bind_theme_bg(wrap, "header_bg")
-            cb = _CustomDropdown(
-                wrap,
-                variable=self.var_profile,
-                values=[lbl for _, lbl in self._profile_options],
-                on_select=self._on_profile_selected,
-                font=self._font(8),
-                outer_bg=T["header_bg"],
-                root_win=self.root,
-                theme=self._theme,
-                dpi_scale=self._dpi_scale,
-            )
-            cb.pack(side="left")
-            self.cb_profile = cb
-        except Exception as exc:
-            storage_io.log_throttled_error("win_launcher.build_profile_switcher", exc)
-            self.cb_profile = None
 
     @staticmethod
     def _load_profile_dropdown_options() -> list[tuple[str, str]]:
@@ -7063,6 +6755,7 @@ class LQSNCoachDesktopApp:
             else:
                 prev_log = self.mirror.log_path
                 evs = self.mirror.poll()
+                self._maybe_check_stale_log(had_activity=bool(evs) or self.mirror.log_path != prev_log)
                 self._sync_profile_revision_if_changed()
                 self._consume_mirror_profile_notice()
                 if self.mirror.log_path and self.mirror.log_path != prev_log:

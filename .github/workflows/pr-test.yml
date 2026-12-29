@@ -28,15 +28,15 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install headless display and Pillow
+      - name: Install headless display, Pillow, and ruff
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends xvfb python3-tk
           python3 -m pip install --upgrade pip
-          python3 -m pip install -r requirements.txt
+          python3 -m pip install -r requirements.txt ruff
+
+      - name: Run ruff static check
+        run: ruff check src scripts tests
 
       - name: Run public fast unit tests
         run: xvfb-run -a python3 scripts/run_tests.py --fast
-
-      - name: Run engineering guards
-        run: python3 -m unittest tests/test_engineering_guards.py

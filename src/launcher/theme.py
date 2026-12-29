@@ -19,9 +19,9 @@ THEME_MODE_OPTIONS = (
     ("dark", "深色"),
 )
 
-# 方案 B 日间配色：亮白通透顶栏 × 12px 圆角运动钴蓝漫画浮卡（与作战室 / 贴身角标共享核心 Design Tokens）
+# 清爽球馆战术板日间配色：亮白通透顶栏 × 12px 圆角 1px 冷灰蓝细边浮卡（与作战室 / 贴身角标共享核心 Design Tokens）
 THEME_LIGHT: dict[str, str] = {
-    "bg": "#F5F8FF",               # 清透冷蓝画布底
+    "bg": "#EEF3FA",               # 清爽球馆战术板冷灰蓝画布底
     "bg_alt": "#EAF1FF",           # 次浅底 / 轨道底
     "surface": "#FFFFFF",          # 纯白卡片底
     "surface_hover": "#F0F5FF",    # 卡片内悬停浅底
@@ -39,15 +39,15 @@ THEME_LIGHT: dict[str, str] = {
     "ink": "#101B33",              # 深墨蓝主文字
     "border": "#1D2F55",           # 强调深墨蓝描边
     "border_soft": "#D4E0F3",      # 控件内部柔和细描边
-    "card_border": "#2248A8",      # 真圆角运动钴蓝漫画描边（方案 B）
-    "card_shadow": "#A2BFF6",      # 轻盈 3px 柔冷浅蓝漫画硬偏移影
+    "card_border": "#D2DFF2",      # 1px 安静冷灰蓝卡片细边（清爽球馆战术板）
+    "card_shadow": "#E3ECF8",      # 极轻柔底托微影（亮度须高于 card_border）
     "bubble_shadow": "#D6E2F6",    # 看板娘气泡柔冷蓝底托影
     "bubble_border": "#E4B343",    # 看板娘应援气泡暖金细边
     "chip_bg": "#F2F6FD",          # 未选中战术胶囊浅底
     "chip_hover": "#E4EEFF",       # 战术胶囊悬停浅蓝底
     "chip_border": "#D7E3F7",      # 战术胶囊细描边
     "chip_hover_border": "#B5CAF0",# 战术胶囊悬停描边
-    "hero_well": "#F3F7FF",        # 作战室入口浅蓝柔底
+    "hero_well": "#F4F7FC",        # 作战室入口通透浅底（无框）
     "divider": "#EAF0FA",          # 卡片内极淡分隔线
     "pill_neutral_bg": "#E9F0FA",  # 今日进度未满平静灰蓝胶囊底
     "pill_neutral_fg": "#384A6B",  # 今日进度未满深灰蓝字
@@ -119,11 +119,15 @@ THEME_LIGHT: dict[str, str] = {
     "err_banner_btn_bg": "#FFFFFF",
     "err_banner_btn_hover": "#FFE4E9",
     "err_banner_btn_border": "#FDA4AF",
+    "err_banner_cta_bg": "#E11D48",  # 异常横幅「一键上报」主按钮
+    "err_banner_cta_hover": "#BE123C",
+    "err_banner_cta_fg": "#FFFFFF",
     "upd_banner_bg": "#FFF7DB",    # 首页顶部新版提醒横幅（暖金）
     "upd_banner_border": "#F59E0B",
     "upd_banner_fg": "#78350F",
     "upd_banner_btn_bg": "#F59E0B",
     "upd_banner_btn_hover": "#D97706",
+    "upd_banner_btn_fg": "#101B33",  # 新版横幅「立即更新」字色
     "notice_banner_bg": "#EEF4FF", # 首页顶部赛季/赶工公告横幅（清透天蓝）
     "notice_banner_border": "#93C5FD",
     "notice_banner_fg": "#1E3A8A",
@@ -133,7 +137,7 @@ THEME_LIGHT: dict[str, str] = {
     "disabled_fg": "#93A3BE",
 }
 
-# 夜间模式配色：深蓝夜场球馆 × 12px 圆角霓虹钴蓝漫画浮卡（与方案 B 一脉相承）
+# 夜间模式配色：深蓝夜场球馆 × 12px 圆角 1px 柔深蓝细边浮卡
 THEME_DARK: dict[str, str] = {
     "bg": "#0D1424",               # 深海夜场蓝画布底
     "bg_alt": "#162238",           # 次深底 / 轨道底
@@ -153,8 +157,8 @@ THEME_DARK: dict[str, str] = {
     "ink": "#EEF4FF",              # 清透柔白主文字
     "border": "#3B6FE8",           # 强调夜场钴蓝描边
     "border_soft": "#2B3E63",      # 控件内部柔和深蓝描边
-    "card_border": "#3B6FE8",      # 夜场运动钴蓝漫画描边
-    "card_shadow": "#070C18",      # 3px 深墨硬偏移影
+    "card_border": "#26395C",      # 1px 柔和深蓝卡片细边（清爽球馆战术板·夜）
+    "card_shadow": "#080E1B",      # 柔深底托微影
     "bubble_shadow": "#060B16",    # 看板娘气泡深墨底托影
     "bubble_border": "#A87F24",    # 看板娘应援气泡暖金细边
     "chip_bg": "#1B2842",          # 未选中战术胶囊深蓝底
@@ -233,11 +237,15 @@ THEME_DARK: dict[str, str] = {
     "err_banner_btn_bg": "#241018",
     "err_banner_btn_hover": "#3E1A27",
     "err_banner_btn_border": "#7D263A",
+    "err_banner_cta_bg": "#D93654",  # 异常横幅「一键上报」主按钮
+    "err_banner_cta_hover": "#B92A45",
+    "err_banner_cta_fg": "#FFFFFF",
     "upd_banner_bg": "#2F2411",    # 首页顶部新版提醒横幅（夜场暖金）
     "upd_banner_border": "#D99216",
     "upd_banner_fg": "#FDE68A",
     "upd_banner_btn_bg": "#FFC42E",
     "upd_banner_btn_hover": "#E8AE1C",
+    "upd_banner_btn_fg": "#101B33",  # 新版横幅「立即更新」字色
     "notice_banner_bg": "#162646", # 首页顶部赛季/赶工公告横幅（夜场柔蓝）
     "notice_banner_border": "#355DA8",
     "notice_banner_fg": "#BFDBFE",

@@ -35,6 +35,7 @@ from local_ocr import (
     compute_nickname_strip_fingerprint,
     get_default_ocr_engine,
     match_known_nickname,
+    normalized_edit_similarity,
 )
 from platform_compat import BASE_DIR
 from screen_capture import normalize_game_frame

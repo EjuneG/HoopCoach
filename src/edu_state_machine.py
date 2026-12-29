@@ -1929,17 +1929,8 @@ def clone_state_snapshot(state: dict) -> dict:
     }
 
 
-def update_state_from_token(state: dict, tok: str):
-    """从单个 EDU_MODEL 更新育成数据块中提取最新属性、成长率、设施训练次数、经理能量、金币、支援卡熟练度(trammel)、笔记词条、商店货架、周末建筑/扭蛋及雪原赛季状态。"""
-    if not tok:
-        return
-    if "更新后的通用效果数据" in tok:
-        update_common_effects_from_block(state, tok)
-        if "更新育成数据" not in tok and "chapter_cfg_id" not in tok and "edu_store_info" not in tok:
-            return
-
-    # 0. 顶层 2 空格缩进精确提取 chapter_cfg_id 与 season_id（严防嵌套 8 空格笔记子表中的 ch5 / season 1 污染）
-    erm = _RE_EXP_ROUND.search(tok) if "experience_round" in tok else None
+def _apply_token_chapter_and_env(state: dict, tok: str, erm: Any) -> bool:
+    """提取章节、赛季、经理能量、活跃状态与雪原温度/建筑/雪灯祭/暴风雪环境数据。返回 states_touched。"""
     is_multiline_tok = "\n" in tok
     top_ch_val: Optional[int] = None
     if "chapter_cfg_id" in tok:
@@ -2127,7 +2118,11 @@ def update_state_from_token(state: dict, tok: str):
                             "great_rate": int(gm.group(1)) if gm else 0,
                         })
                 bz_state["option_list"] = opts
+    return states_touched
 
+
+def _apply_token_shop_quest_cards(state: dict, tok: str, erm: Any) -> tuple[bool, Optional[str]]:
+    """提取商店累计计数/赠品、心愿任务、训练计数、支援卡熟练度、通用效果、笔记与队伍映射。返回 (has_team_mate_map, init_blk)。"""
     # 提取普通商店累计购买计数 (normal_store_buy_cnt: 4->5 送 0 元 31222；日向巡 1047 每 3 件返 30 金 1:1 同源)
     if "normal_store_buy_cnt" in tok:
         ns_m = _RE_NORMAL_STORE_BUY_CNT.search(tok)
@@ -2515,42 +2510,11 @@ def update_state_from_token(state: dict, tok: str):
         twm = _RE_TRAIN_WITH_TEAM.search(tok)
         if twm:
             state["train_with_team_cnt"] = int(twm.group(1))
+    return has_team_mate_map, init_blk
 
-    sub = init_blk if init_blk is not None else (tok if not has_team_mate_map and "company_teammate_tbl" not in tok else "")
-    if sub:
-        if "property_tbl" in sub:
-            ptm = _RE_PROPERTY_TBL.search(sub)
-            if ptm:
-                props = state["props"]
-                for kv in _RE_KV_UINT.finditer(ptm.group(1)):
-                    k, v = int(kv.group(1)), int(kv.group(2))
-                    if 101 <= k <= 106:
-                        props[k] = v
-                        state["_crowd_seen_props"] = True
 
-        if "property_growth_rate_tbl" in sub:
-            grm = _RE_GROWTH_TBL.search(sub)
-            if grm:
-                gr = state["growth_rates"]
-                for kv in _RE_KV_UINT.finditer(grm.group(1)):
-                    k, v = int(kv.group(1)), int(kv.group(2))
-                    if 101 <= k <= 106:
-                        gr[k] = v
-
-    if "property_max_tbl" in tok:
-        mm = _RE_PROP_MAX_TBL.search(tok)
-        if mm:
-            pmax = state["prop_max"]
-            for kv in _RE_KV_UINT.finditer(mm.group(1)):
-                k, v = int(kv.group(1)), int(kv.group(2))
-                if 101 <= k <= 106:
-                    pmax[k] = v
-
-    if not has_team_mate_map and "rank" in tok:
-        rm = _RE_RANK.search(tok)
-        if rm:
-            state["rank"] = int(rm.group(1))
-
+def _apply_token_stamina_round_match(state: dict, tok: str, erm: Any) -> tuple[int, int]:
+    """提取精力/上限、日程回合、剩余回合、已购扭蛋、货币与回合类型。返回 (prev_exp_r_for_reset, gold_spent_in_tok)。"""
     # 匹配独立 ps 更新（如 {ps = 120} 或多行块顶层 2 空格缩进的 ps = 65），排除 train_cmds 内部的 6 空格 ps = 4
     if "\n  ps" in tok or "{ps" in tok or "{ ps" in tok or tok.startswith("  ps"):
         psm = _RE_PS.search(tok)
@@ -2833,7 +2797,17 @@ def update_state_from_token(state: dict, tok: str):
                 if state.get("weekend_day") == 2 and prev_wk_day != 2:
                     state["weekend_train"] = False
                     state["weekend_train_cmds"] = []
+    return prev_exp_r_for_reset, gold_spent_in_tok
 
+
+def _apply_token_store_bldg_teambuilding(
+    state: dict,
+    tok: str,
+    erm: Any,
+    prev_exp_r_for_reset: int,
+    gold_spent_in_tok: int,
+) -> None:
+    """提取商店货架、周末队友与建筑、扭蛋池、周末加训、已学技能与电玩小游戏数据。"""
     # 提取商店货架商品、岚山补货记录、商店 PPA 与开启状态 (edu_store_info，括号平衡顺序无关解析，兼容白神 0 金免费商品 edu_item_price = {})
     inv_spent_in_tok = 0
     if "edu_store_info" in tok:
@@ -3291,6 +3265,59 @@ def update_state_from_token(state: dict, tok: str):
             if m_list:
                 state["minigame_list"] = m_list
 
+
+def update_state_from_token(state: dict, tok: str):
+    """从单个 EDU_MODEL 更新育成数据块中提取最新属性、成长率、设施训练次数、经理能量、金币、支援卡熟练度(trammel)、笔记词条、商店货架、周末建筑/扭蛋及雪原赛季状态。"""
+    if not tok:
+        return
+    if "更新后的通用效果数据" in tok:
+        update_common_effects_from_block(state, tok)
+        if "更新育成数据" not in tok and "chapter_cfg_id" not in tok and "edu_store_info" not in tok:
+            return
+
+    # 0. 顶层 2 空格缩进精确提取 chapter_cfg_id 与 season_id（严防嵌套 8 空格笔记子表中的 ch5 / season 1 污染）
+    erm = _RE_EXP_ROUND.search(tok) if "experience_round" in tok else None
+    _apply_token_chapter_and_env(state, tok, erm)
+    has_team_mate_map, init_blk = _apply_token_shop_quest_cards(state, tok, erm)
+
+    sub = init_blk if init_blk is not None else (tok if not has_team_mate_map and "company_teammate_tbl" not in tok else "")
+    if sub:
+        if "property_tbl" in sub:
+            ptm = _RE_PROPERTY_TBL.search(sub)
+            if ptm:
+                props = state["props"]
+                for kv in _RE_KV_UINT.finditer(ptm.group(1)):
+                    k, v = int(kv.group(1)), int(kv.group(2))
+                    if 101 <= k <= 106:
+                        props[k] = v
+                        state["_crowd_seen_props"] = True
+
+        if "property_growth_rate_tbl" in sub:
+            grm = _RE_GROWTH_TBL.search(sub)
+            if grm:
+                gr = state["growth_rates"]
+                for kv in _RE_KV_UINT.finditer(grm.group(1)):
+                    k, v = int(kv.group(1)), int(kv.group(2))
+                    if 101 <= k <= 106:
+                        gr[k] = v
+
+    if "property_max_tbl" in tok:
+        mm = _RE_PROP_MAX_TBL.search(tok)
+        if mm:
+            pmax = state["prop_max"]
+            for kv in _RE_KV_UINT.finditer(mm.group(1)):
+                k, v = int(kv.group(1)), int(kv.group(2))
+                if 101 <= k <= 106:
+                    pmax[k] = v
+
+    if not has_team_mate_map and "rank" in tok:
+        rm = _RE_RANK.search(tok)
+        if rm:
+            state["rank"] = int(rm.group(1))
+
+    prev_exp_r_for_reset, gold_spent_in_tok = _apply_token_stamina_round_match(state, tok, erm)
+    _apply_token_store_bldg_teambuilding(state, tok, erm, prev_exp_r_for_reset, gold_spent_in_tok)
+
     # 解锁完成后的紧邻更新育成数据块：结算单步商店/扭蛋购买只读差分事件
     _pend_sb_end = state.get("_crowd_pending_store_buy")
     if isinstance(_pend_sb_end, dict) and _pend_sb_end.get("unlocked"):
@@ -3511,193 +3538,155 @@ def apply_unlock_edu_currency_line(state: dict, text: str) -> bool:
     return changed
 
 
-def update_ui_state_from_line(
-    state: dict,
-    line: str,
-    skill_buf: Optional[list] = None,
-    *,
-    preserve_edu_data: bool = False,
-) -> dict:
-    """
-    增量维护育成 UI 场景、打开的 UIView 集合、剧情选择节点、选技能三选一池、雪原多行协议推送与动画遮挡锁。
-    skill_buf: 可选单元素列表 [""]，用于跨行拼接 _SwitchState 进入状态: 22 { ... }。
-    preserve_edu_data: 为 True 时，遇到 cs_start_education 仅清 UI 视图与弹窗锁，不抹除已还原的 EDU_MODEL 数据字段。
-    返回 {"changed": bool, "skill_popup_ready": bool, "mode": str}。
-    """
-    has_skill_buf = skill_buf is not None and bool(skill_buf[0])
-    has_tb_buf = bool(state.get("_tb_effect_buf_active"))
-    has_tb_sel_buf = bool(state.get("_tb_select_req_buf_active"))
-    has_initactor_buf = bool(state.get("_initactor_req_buf_active"))
-    has_preview_auto_buf = bool(state.get("_preview_auto_req_buf_active"))
-    has_scene_buf = bool(state.get("_scene_set_buf_active"))
-    has_upgrade_buf = bool(state.get("_upgrade_bldg_buf_active"))
-    has_witch_buf = bool(state.get("_witch_burst_buf_active"))
-    has_enhance_buf = bool(state.get("_enhance_lv_buf_active"))
-    has_ce_buf = bool(state.get("_ce_buf_active"))
-    has_crowd_sb_req_buf = bool(state.get("_crowd_store_buy_req_buf_active"))
-    has_crowd_sb_disp_buf = bool(state.get("_crowd_store_buy_disp_buf_active"))
-    # 极速快路径：98.8%+ 日志行不含任何 UI/状态机触发关键词，零状态变更、仅算一次 mode
-    if (
-        not has_skill_buf
-        and not has_tb_buf
-        and not has_tb_sel_buf
-        and not has_initactor_buf
-        and not has_preview_auto_buf
-        and not has_scene_buf
-        and not has_upgrade_buf
-        and not has_witch_buf
-        and not has_enhance_buf
-        and not has_ce_buf
-        and not has_crowd_sb_req_buf
-        and not has_crowd_sb_disp_buf
-        and _UI_LINE_TRIGGER_SEARCH(line) is None
-    ):
-        if "active_ui_views" not in state:
-            state["active_ui_views"] = set()
-        if "learned_skills" not in state:
-            state["learned_skills"] = set()
-        return {
-            "changed": False,
-            "skill_popup_ready": False,
-            "mode": compute_active_hud_view_mode(state),
-        }
-
-    prev_mode = compute_active_hud_view_mode(state)
-    prev_pre_cid = state.get("pre_edu_char_id")
-    skill_popup_ready = False
-    currency_changed = False
-    views = state.setdefault("active_ui_views", set())
-    learned = state.setdefault("learned_skills", set())
-
-    if "解锁育成货币" in line:
-        currency_changed = apply_unlock_edu_currency_line(state, line)
-
-    def _apply_scene_activation(sc_str: str) -> None:
-        if not sc_str:
-            return
-        if "ycjm01" in sc_str or "drb_yc001" in sc_str:
-            state["ycjm_scene"] = "ycjm01"
-            state["is_beach_scene"] = False
-            state["is_onsen_scene"] = False
-            state["store_open"] = False
-            state["weekend_map_open"] = False
-            state["travel_sub_scene"] = ""
-            state["_blz_wk_map_bgm_pending"] = False
-            cur_est = int(state.get("edu_state_id", 0) or 0)
-            in_active_story = bool(state.get("in_story_choice")) or _ui_views_has(views, "story_view")
-            if cur_est == 2 and not in_active_story:
-                state["edu_state_id"] = 1
-            if in_active_story and cur_est == 2:
-                _ui_views_discard_suffix(
-                    views,
-                    *_LOADING_VIEW_SUFFIXES,
-                    *STORE_VIEW_SUFFIXES,
-                )
-            else:
-                _ui_views_discard_suffix(
-                    views,
-                    *_STALE_MODAL_CLEANUP_SUFFIXES,
-                    *_LOADING_VIEW_SUFFIXES,
-                    *STORE_VIEW_SUFFIXES,
-                )
-        elif "ycjm02" in sc_str or "drb_yc002" in sc_str:
-            state["ycjm_scene"] = "ycjm02"
-            state["is_beach_scene"] = False
-            state["is_onsen_scene"] = False
-            state["weekend_map_open"] = False
-            state["travel_sub_scene"] = ""
-            state["_blz_wk_map_bgm_pending"] = False
-            state["in_story_choice"] = False
-            state["train_anim_lock"] = False
-            if int(state.get("edu_state_id", 0) or 0) == 2:
-                state["edu_state_id"] = 1
+def _apply_scene_activation(state: dict, views: set, sc_str: str) -> None:
+    if not sc_str:
+        return
+    if "ycjm01" in sc_str or "drb_yc001" in sc_str:
+        state["ycjm_scene"] = "ycjm01"
+        state["is_beach_scene"] = False
+        state["is_onsen_scene"] = False
+        state["store_open"] = False
+        state["weekend_map_open"] = False
+        state["travel_sub_scene"] = ""
+        state["_blz_wk_map_bgm_pending"] = False
+        cur_est = int(state.get("edu_state_id", 0) or 0)
+        in_active_story = bool(state.get("in_story_choice")) or _ui_views_has(views, "story_view")
+        if cur_est == 2 and not in_active_story:
+            state["edu_state_id"] = 1
+        if in_active_story and cur_est == 2:
+            _ui_views_discard_suffix(
+                views,
+                *_LOADING_VIEW_SUFFIXES,
+                *STORE_VIEW_SUFFIXES,
+            )
+        else:
             _ui_views_discard_suffix(
                 views,
                 *_STALE_MODAL_CLEANUP_SUFFIXES,
                 *_LOADING_VIEW_SUFFIXES,
                 *STORE_VIEW_SUFFIXES,
             )
-            state["store_open"] = False
-        elif "hbyc01" in sc_str or "夏日特训" in sc_str or "drb_wq001" in sc_str or "冬日杯_温泉" in sc_str:
-            state["ycjm_scene"] = "ycjm01"
-            state["is_beach_scene"] = True
-            state["is_onsen_scene"] = ("drb_wq001" in sc_str or "温泉" in sc_str)
-            state["weekend_map_open"] = False
-            state["travel_sub_scene"] = ""
-            state["_blz_wk_map_bgm_pending"] = False
-        elif any(
-            tok_l in sc_str
-            for tok_l in ("主界面场景", "大厅", "bsjm", "drb_zjm_", "gh_001_Pack", "drb_lt_", "drb_dfw", "drb_qgds")
-        ):
-            state["ycjm_scene"] = ""
-            state["is_beach_scene"] = False
-            state["is_onsen_scene"] = False
-            state["weekend_map_open"] = False
-            state["travel_sub_scene"] = ""
-            state["_blz_wk_map_bgm_pending"] = False
-
-    def _activate_chained_gacha_unlock() -> None:
-        """实机铁证：羽濑川/春澄触发「再买一个」连抽时客户端保持 LockData 不解锁，且仅替换被买走的那 1 个槽位。"""
+    elif "ycjm02" in sc_str or "drb_yc002" in sc_str:
+        state["ycjm_scene"] = "ycjm02"
+        state["is_beach_scene"] = False
+        state["is_onsen_scene"] = False
+        state["weekend_map_open"] = False
+        state["travel_sub_scene"] = ""
+        state["_blz_wk_map_bgm_pending"] = False
+        state["in_story_choice"] = False
         state["train_anim_lock"] = False
-        state["gasha_is_continue"] = True
-        state["gasha_select_cnt"] = max(
-            int(state.get("gasha_select_cnt", 0) or 0) + 1,
-            int(state.get("gasha_pending_cnt", 0) or 0),
-            1,
+        if int(state.get("edu_state_id", 0) or 0) == 2:
+            state["edu_state_id"] = 1
+        _ui_views_discard_suffix(
+            views,
+            *_STALE_MODAL_CLEANUP_SUFFIXES,
+            *_LOADING_VIEW_SUFFIXES,
+            *STORE_VIEW_SUFFIXES,
         )
-        state["gasha_pool_stale"] = True
-        last_idx = int(state.get("gasha_last_bought_idx", 0) or 0)
-        cur_pool = state.get("gashapon_list") or []
-        dirty_set = set(state.get("gasha_dirty_slots") or ())
-        if 1 <= last_idx <= 3 and len(cur_pool) == 3:
-            dirty_set.add(last_idx)
-        else:
-            dirty_set = {1, 2, 3}
-        state["gasha_dirty_slots"] = dirty_set
-        state["gasha_chain_event_seq"] = int(state.get("gasha_chain_event_seq", 0) or 0) + 1
-        state["gasha_refreshed_in_session"] = False
-        state["_gasha_pending_grew"] = False
-        _pend_gb_ch = state.get("_crowd_pending_gasha_buy")
-        if isinstance(_pend_gb_ch, dict):
-            _pend_gb_ch["gasha_pool_stale"] = True
-            _dr_ch = _pend_gb_ch.setdefault("dirty_reasons", [])
-            if "gasha_chain_continue" not in _dr_ch:
-                _dr_ch.append("gasha_chain_continue")
+        state["store_open"] = False
+    elif "hbyc01" in sc_str or "夏日特训" in sc_str or "drb_wq001" in sc_str or "冬日杯_温泉" in sc_str:
+        state["ycjm_scene"] = "ycjm01"
+        state["is_beach_scene"] = True
+        state["is_onsen_scene"] = ("drb_wq001" in sc_str or "温泉" in sc_str)
+        state["weekend_map_open"] = False
+        state["travel_sub_scene"] = ""
+        state["_blz_wk_map_bgm_pending"] = False
+    elif any(
+        tok_l in sc_str
+        for tok_l in ("主界面场景", "大厅", "bsjm", "drb_zjm_", "gh_001_Pack", "drb_lt_", "drb_dfw", "drb_qgds")
+    ):
+        state["ycjm_scene"] = ""
+        state["is_beach_scene"] = False
+        state["is_onsen_scene"] = False
+        state["weekend_map_open"] = False
+        state["travel_sub_scene"] = ""
+        state["_blz_wk_map_bgm_pending"] = False
 
-    def _finalize_tb_select_req() -> None:
-        idx_v = int(state.get("_tb_select_req_idx", 0) or 0)
-        ch_v = state.get("_tb_select_req_choose")
-        if ch_v is False or idx_v <= 0:
-            state["gasha_last_bought_idx"] = 0
-        elif 1 <= idx_v <= 3:
-            state["gasha_last_bought_idx"] = idx_v
-            _crowd_start_gasha_buy(state, idx_v)
-        state["_tb_select_req_buf_active"] = False
-        state["_tb_select_req_idx"] = 0
-        state["_tb_select_req_choose"] = None
+def _activate_chained_gacha_unlock(state: dict) -> None:
+    """实机铁证：羽濑川/春澄触发「再买一个」连抽时客户端保持 LockData 不解锁，且仅替换被买走的那 1 个槽位。"""
+    state["train_anim_lock"] = False
+    state["gasha_is_continue"] = True
+    state["gasha_select_cnt"] = max(
+        int(state.get("gasha_select_cnt", 0) or 0) + 1,
+        int(state.get("gasha_pending_cnt", 0) or 0),
+        1,
+    )
+    state["gasha_pool_stale"] = True
+    last_idx = int(state.get("gasha_last_bought_idx", 0) or 0)
+    cur_pool = state.get("gashapon_list") or []
+    dirty_set = set(state.get("gasha_dirty_slots") or ())
+    if 1 <= last_idx <= 3 and len(cur_pool) == 3:
+        dirty_set.add(last_idx)
+    else:
+        dirty_set = {1, 2, 3}
+    state["gasha_dirty_slots"] = dirty_set
+    state["gasha_chain_event_seq"] = int(state.get("gasha_chain_event_seq", 0) or 0) + 1
+    state["gasha_refreshed_in_session"] = False
+    state["_gasha_pending_grew"] = False
+    _pend_gb_ch = state.get("_crowd_pending_gasha_buy")
+    if isinstance(_pend_gb_ch, dict):
+        _pend_gb_ch["gasha_pool_stale"] = True
+        _dr_ch = _pend_gb_ch.setdefault("dirty_reasons", [])
+        if "gasha_chain_continue" not in _dr_ch:
+            _dr_ch.append("gasha_chain_continue")
 
-    def _finalize_upgrade_bldg() -> None:
-        bid_v = int(state.get("_upgrade_bldg_id", 0) or 0)
-        blv_v = int(state.get("_upgrade_bldg_lv", -1))
-        if bid_v > 0 and blv_v >= 0:
-            _sync_building_level(state, build_id=bid_v, level=blv_v)
-        state["_upgrade_bldg_buf_active"] = False
-        state["_upgrade_bldg_id"] = 0
-        state["_upgrade_bldg_lv"] = -1
+def _finalize_tb_select_req(state: dict) -> None:
+    idx_v = int(state.get("_tb_select_req_idx", 0) or 0)
+    ch_v = state.get("_tb_select_req_choose")
+    if ch_v is False or idx_v <= 0:
+        state["gasha_last_bought_idx"] = 0
+    elif 1 <= idx_v <= 3:
+        state["gasha_last_bought_idx"] = idx_v
+        _crowd_start_gasha_buy(state, idx_v)
+    state["_tb_select_req_buf_active"] = False
+    state["_tb_select_req_idx"] = 0
+    state["_tb_select_req_choose"] = None
 
-    def _finalize_enhance_lv() -> None:
-        tlv = int(state.get("_enhance_lv_total", -1))
-        ccfg = int(state.get("_enhance_lv_choice_cfg", 0) or 0)
-        clv = int(state.get("_enhance_lv_choice_lv", -1))
-        if tlv >= 0:
-            state["season_enhance_total_lv"] = tlv
-        if ccfg > 0 and clv >= 0:
-            state.setdefault("season_enhance_choices", {})[ccfg] = clv
-        state["_enhance_lv_buf_active"] = False
-        state["_enhance_lv_total"] = -1
-        state["_enhance_lv_choice_cfg"] = 0
-        state["_enhance_lv_choice_lv"] = -1
+def _finalize_upgrade_bldg(state: dict) -> None:
+    bid_v = int(state.get("_upgrade_bldg_id", 0) or 0)
+    blv_v = int(state.get("_upgrade_bldg_lv", -1))
+    if bid_v > 0 and blv_v >= 0:
+        _sync_building_level(state, build_id=bid_v, level=blv_v)
+    state["_upgrade_bldg_buf_active"] = False
+    state["_upgrade_bldg_id"] = 0
+    state["_upgrade_bldg_lv"] = -1
 
+def _finalize_enhance_lv(state: dict) -> None:
+    tlv = int(state.get("_enhance_lv_total", -1))
+    ccfg = int(state.get("_enhance_lv_choice_cfg", 0) or 0)
+    clv = int(state.get("_enhance_lv_choice_lv", -1))
+    if tlv >= 0:
+        state["season_enhance_total_lv"] = tlv
+    if ccfg > 0 and clv >= 0:
+        state.setdefault("season_enhance_choices", {})[ccfg] = clv
+    state["_enhance_lv_buf_active"] = False
+    state["_enhance_lv_total"] = -1
+    state["_enhance_lv_choice_cfg"] = 0
+    state["_enhance_lv_choice_lv"] = -1
+
+
+def _flush_ui_line_buffers(
+    state: dict,
+    line: str,
+    views: set,
+    skill_buf: Optional[list],
+    prev_mode: str,
+    *,
+    has_skill_buf: bool,
+    has_tb_buf: bool,
+    has_tb_sel_buf: bool,
+    has_initactor_buf: bool,
+    has_preview_auto_buf: bool,
+    has_scene_buf: bool,
+    has_upgrade_buf: bool,
+    has_witch_buf: bool,
+    has_enhance_buf: bool,
+    has_ce_buf: bool,
+    has_crowd_sb_req_buf: bool,
+    has_crowd_sb_disp_buf: bool,
+) -> tuple[bool, Optional[dict]]:
+    """冲刷跨行流式解析缓冲区（通用效果/场景/建筑/雪灯祭/强化/请求/扭蛋连抽/技能块）。返回 (skill_popup_ready_hit, early_return)。"""
+    skill_popup_ready_hit = False
     # 0h. 流式解析跨行 [EDU_MODEL] 更新后的通用效果数据 { ... }（动态累加商店事件类 effect_type = 66，严禁混入 source_type=3 角色天赋及扭蛋/小游戏类）
     if has_ce_buf:
         if line.startswith("[") and "]:" in line[:30]:
@@ -3772,12 +3761,12 @@ def update_ui_state_from_line(
                 state["_ce_entry_skip"] = False
                 state["_ce_entry_is_char"] = False
                 state["_ce_entry_non_store"] = False
-                return {
+                return False, {
                     "changed": new_extra != prev_extra,
                     "skill_popup_ready": False,
                     "mode": prev_mode,
                 }
-            return {
+            return False, {
                 "changed": False,
                 "skill_popup_ready": False,
                 "mode": prev_mode,
@@ -3789,7 +3778,7 @@ def update_ui_state_from_line(
         if opens_ce > 0 and opens_ce <= closes_ce:
             prev_extra = int(state.get("store_extra_effect_pct", 0) or 0)
             new_extra = update_common_effects_from_block(state, line)
-            return {
+            return False, {
                 "changed": new_extra != prev_extra,
                 "skill_popup_ready": False,
                 "mode": prev_mode,
@@ -3804,7 +3793,7 @@ def update_ui_state_from_line(
             state["_ce_entry_skip"] = False
             state["_ce_entry_is_char"] = False
             state["_ce_entry_non_store"] = False
-            return {
+            return False, {
                 "changed": False,
                 "skill_popup_ready": False,
                 "mode": prev_mode,
@@ -3814,7 +3803,7 @@ def update_ui_state_from_line(
     if has_scene_buf:
         sn_m = _RE_SCENE_NAME.search(line)
         if sn_m:
-            _apply_scene_activation(sn_m.group(1))
+            _apply_scene_activation(state, views, sn_m.group(1))
             state["_scene_set_buf_active"] = False
             state["_scene_set_asset_fallback"] = ""
         else:
@@ -3824,7 +3813,7 @@ def update_ui_state_from_line(
             if line.rstrip() == "}" or line.startswith("["):
                 fb = str(state.get("_scene_set_asset_fallback") or "")
                 if fb:
-                    _apply_scene_activation(fb)
+                    _apply_scene_activation(state, views, fb)
                 state["_scene_set_buf_active"] = False
                 state["_scene_set_asset_fallback"] = ""
 
@@ -3837,7 +3826,7 @@ def update_ui_state_from_line(
         if bm_lv:
             state["_upgrade_bldg_lv"] = int(bm_lv.group(1))
         if line.rstrip() == "}" or line.startswith("["):
-            _finalize_upgrade_bldg()
+            _finalize_upgrade_bldg(state)
 
     # 0e. 处理跨行 dispatch: education.sc_refresh_witch_burst { is_burst = true|false }
     if has_witch_buf:
@@ -3863,7 +3852,7 @@ def update_ui_state_from_line(
         if em_l:
             state["_enhance_lv_choice_lv"] = int(em_l.group(1))
         if line.rstrip() == "}" or line.startswith("["):
-            _finalize_enhance_lv()
+            _finalize_enhance_lv(state)
 
     # 0c. 处理跨行 request_call: education.cs_edu_initactor_record / cs_preview_auto_education 内的 initactor_cfg_id
     if has_initactor_buf:
@@ -3918,7 +3907,7 @@ def update_ui_state_from_line(
         if cm_tb:
             state["_tb_select_req_choose"] = cm_tb.group(1) == "true"
         if "}" in line or line.startswith("["):
-            _finalize_tb_select_req()
+            _finalize_tb_select_req(state)
 
     # 0a. 处理跨行 dispatch: education.sc_team_building_effect 内的 is_finish 字段
     if has_tb_buf:
@@ -3928,7 +3917,7 @@ def update_ui_state_from_line(
             state["_tb_effect_buf_active"] = False
             state["_tb_effect_is_finish"] = is_fin
             if not is_fin and state.get("_gasha_bought_in_session"):
-                _activate_chained_gacha_unlock()
+                _activate_chained_gacha_unlock(state)
             elif is_fin:
                 state["_gasha_pending_grew"] = False
         elif line.strip() == "}" or line.startswith("["):
@@ -3940,7 +3929,7 @@ def update_ui_state_from_line(
                 and state.get("_tb_effect_is_finish") is not True
                 and not state.get("_tb_switch_seen_after_buy")
             ):
-                _activate_chained_gacha_unlock()
+                _activate_chained_gacha_unlock(state)
 
     # 0. 处理跨行的 _SwitchState 进入状态: 22 { skill_list = ... }
     if has_skill_buf:
@@ -3950,10 +3939,15 @@ def update_ui_state_from_line(
             skill_buf[0] = ""
             if parsed_cards:
                 state["cur_skill_choices"] = parsed_cards
-                skill_popup_ready = True
+                skill_popup_ready_hit = True
         elif len(skill_buf[0]) > 16384:
             skill_buf[0] = ""
+    return skill_popup_ready_hit, None
 
+
+def _handle_ui_engine_events(state: dict, line: str, views: set) -> bool:
+    """处理 [SceneMgr]、合宿 Toggle、[CameraStack]、[UIManager]、PostAMBEvent 与雪原大地图锚点。返回 skill_popup_ready_hit。"""
+    skill_popup_ready_hit = False
     # 1. [SceneMgr] 场景激活切换：兼容老单行 (ycjm01/ycjm02/hbyc01) 与雪原多行块 (drb_yc001_Pack / drb_yc002_01..04_Pack / drb_wq001_Pack)
     if "[SceneMgr]" in line:
         if "SetActiveScene:" in line:
@@ -3961,7 +3955,7 @@ def update_ui_state_from_line(
                 state["_scene_set_buf_active"] = True
                 state["_scene_set_asset_fallback"] = ""
             else:
-                _apply_scene_activation(line)
+                _apply_scene_activation(state, views, line)
         elif "UnloadSceneFinish:" in line:
             if "hbyc01" in line or "夏日特训" in line or "drb_wq001" in line:
                 state["is_beach_scene"] = False
@@ -4051,7 +4045,7 @@ def update_ui_state_from_line(
                 elif short_v == "education_note_effect_view":
                     _ui_views_discard_suffix(views, *_LOADING_VIEW_SUFFIXES)
                 elif short_v == "education_skill_choice_view_v2" and state.get("cur_skill_choices"):
-                    skill_popup_ready = True
+                    skill_popup_ready_hit = True
                 elif short_v in ("mini_game_choose_view", "edu_chapter_blizzard_mini_game_choose_view"):
                     state["travel_sub_scene"] = ""
                     if int(state.get("round_type", 1) or 1) == 1:
@@ -4223,7 +4217,17 @@ def update_ui_state_from_line(
             ):
                 state["weekend_map_open"] = False
                 state["travel_sub_scene"] = ""
+    return skill_popup_ready_hit
 
+
+def _handle_ui_story_and_switch_state(
+    state: dict,
+    line: str,
+    views: set,
+    skill_buf: Optional[list],
+) -> bool:
+    """处理剧情分支节点事件与 [EDU_MODEL]_SwitchState 状态机切换。返回 skill_popup_ready_hit。"""
+    skill_popup_ready_hit = False
     # 4. 剧情分支节点进出与事件来源类型捕捉
     if "[EDU_MODEL]_LoadStory:" in line:
         _crowd_mark_pending_dirty(state, "story_load_interleaved", flag="story_choice_interleaved")
@@ -4323,7 +4327,7 @@ def update_ui_state_from_line(
                     parsed_cards = parse_skill_state_block(line)
                     if parsed_cards:
                         state["cur_skill_choices"] = parsed_cards
-                        skill_popup_ready = True
+                        skill_popup_ready_hit = True
                 elif skill_buf is not None:
                     skill_buf[0] = line
         elif leave_m:
@@ -4372,7 +4376,18 @@ def update_ui_state_from_line(
                     state["edu_state_id"] = 0
             elif state.get("edu_state_id") == lv_id:
                 state["edu_state_id"] = 0
+    return skill_popup_ready_hit
 
+
+def _handle_ui_request_and_dispatch(
+    state: dict,
+    line: str,
+    views: set,
+    learned: set,
+    *,
+    preserve_edu_data: bool,
+) -> None:
+    """处理 UnlockData/UnlockState、request_call: 与 dispatch: 网络协议事件。"""
     # 6. 网络请求与数据锁（训练点击锁、选技能提交、选人配装、开局/结束重置）
     if "[EDU_MODEL]UnlockData" in line:
         state["train_anim_lock"] = False
@@ -4545,7 +4560,7 @@ def update_ui_state_from_line(
             state["_tb_select_req_idx"] = int(im_same.group(1)) if im_same else 0
             state["_tb_select_req_choose"] = (cm_same.group(1) == "true") if cm_same else None
             if "}" in line:
-                _finalize_tb_select_req()
+                _finalize_tb_select_req(state)
             else:
                 state["_tb_select_req_buf_active"] = True
             # 严禁在此处提前踢除扭蛋选择视图：正常单抽会由 CloseUIView/离开状态11 关闭；
@@ -4598,7 +4613,7 @@ def update_ui_state_from_line(
                 state["_tb_effect_buf_active"] = False
                 state["_tb_effect_is_finish"] = is_fin_s
                 if not is_fin_s and state.get("_gasha_bought_in_session"):
-                    _activate_chained_gacha_unlock()
+                    _activate_chained_gacha_unlock(state)
                 elif is_fin_s:
                     state["_gasha_pending_grew"] = False
         elif "education.sc_event_effect" in line:
@@ -4618,7 +4633,7 @@ def update_ui_state_from_line(
             if bm_lv_s:
                 state["_upgrade_bldg_lv"] = int(bm_lv_s.group(1))
             if "}" in line:
-                _finalize_upgrade_bldg()
+                _finalize_upgrade_bldg(state)
             else:
                 state["_upgrade_bldg_buf_active"] = True
         elif "education.sc_refresh_witch_burst" in line:
@@ -4645,9 +4660,101 @@ def update_ui_state_from_line(
             if em_l_s:
                 state["_enhance_lv_choice_lv"] = int(em_l_s.group(1))
             if "}" in line:
-                _finalize_enhance_lv()
+                _finalize_enhance_lv(state)
             else:
                 state["_enhance_lv_buf_active"] = True
+
+
+def update_ui_state_from_line(
+    state: dict,
+    line: str,
+    skill_buf: Optional[list] = None,
+    *,
+    preserve_edu_data: bool = False,
+) -> dict:
+    """
+    增量维护育成 UI 场景、打开的 UIView 集合、剧情选择节点、选技能三选一池、雪原多行协议推送与动画遮挡锁。
+    skill_buf: 可选单元素列表 [""]，用于跨行拼接 _SwitchState 进入状态: 22 { ... }。
+    preserve_edu_data: 为 True 时，遇到 cs_start_education 仅清 UI 视图与弹窗锁，不抹除已还原的 EDU_MODEL 数据字段。
+    返回 {"changed": bool, "skill_popup_ready": bool, "mode": str}。
+    """
+    has_skill_buf = skill_buf is not None and bool(skill_buf[0])
+    has_tb_buf = bool(state.get("_tb_effect_buf_active"))
+    has_tb_sel_buf = bool(state.get("_tb_select_req_buf_active"))
+    has_initactor_buf = bool(state.get("_initactor_req_buf_active"))
+    has_preview_auto_buf = bool(state.get("_preview_auto_req_buf_active"))
+    has_scene_buf = bool(state.get("_scene_set_buf_active"))
+    has_upgrade_buf = bool(state.get("_upgrade_bldg_buf_active"))
+    has_witch_buf = bool(state.get("_witch_burst_buf_active"))
+    has_enhance_buf = bool(state.get("_enhance_lv_buf_active"))
+    has_ce_buf = bool(state.get("_ce_buf_active"))
+    has_crowd_sb_req_buf = bool(state.get("_crowd_store_buy_req_buf_active"))
+    has_crowd_sb_disp_buf = bool(state.get("_crowd_store_buy_disp_buf_active"))
+    # 极速快路径：98.8%+ 日志行不含任何 UI/状态机触发关键词，零状态变更、仅算一次 mode
+    if (
+        not has_skill_buf
+        and not has_tb_buf
+        and not has_tb_sel_buf
+        and not has_initactor_buf
+        and not has_preview_auto_buf
+        and not has_scene_buf
+        and not has_upgrade_buf
+        and not has_witch_buf
+        and not has_enhance_buf
+        and not has_ce_buf
+        and not has_crowd_sb_req_buf
+        and not has_crowd_sb_disp_buf
+        and _UI_LINE_TRIGGER_SEARCH(line) is None
+    ):
+        if "active_ui_views" not in state:
+            state["active_ui_views"] = set()
+        if "learned_skills" not in state:
+            state["learned_skills"] = set()
+        return {
+            "changed": False,
+            "skill_popup_ready": False,
+            "mode": compute_active_hud_view_mode(state),
+        }
+
+    prev_mode = compute_active_hud_view_mode(state)
+    prev_pre_cid = state.get("pre_edu_char_id")
+    skill_popup_ready = False
+    currency_changed = False
+    views = state.setdefault("active_ui_views", set())
+    learned = state.setdefault("learned_skills", set())
+
+    if "解锁育成货币" in line:
+        currency_changed = apply_unlock_edu_currency_line(state, line)
+
+    buf_skill_ready, early_ret = _flush_ui_line_buffers(
+        state,
+        line,
+        views,
+        skill_buf,
+        prev_mode,
+        has_skill_buf=has_skill_buf,
+        has_tb_buf=has_tb_buf,
+        has_tb_sel_buf=has_tb_sel_buf,
+        has_initactor_buf=has_initactor_buf,
+        has_preview_auto_buf=has_preview_auto_buf,
+        has_scene_buf=has_scene_buf,
+        has_upgrade_buf=has_upgrade_buf,
+        has_witch_buf=has_witch_buf,
+        has_enhance_buf=has_enhance_buf,
+        has_ce_buf=has_ce_buf,
+        has_crowd_sb_req_buf=has_crowd_sb_req_buf,
+        has_crowd_sb_disp_buf=has_crowd_sb_disp_buf,
+    )
+    if early_ret is not None:
+        return early_ret
+    if buf_skill_ready:
+        skill_popup_ready = True
+
+    if _handle_ui_engine_events(state, line, views):
+        skill_popup_ready = True
+    if _handle_ui_story_and_switch_state(state, line, views, skill_buf):
+        skill_popup_ready = True
+    _handle_ui_request_and_dispatch(state, line, views, learned, preserve_edu_data=preserve_edu_data)
 
     new_mode = compute_active_hud_view_mode(state)
     return {

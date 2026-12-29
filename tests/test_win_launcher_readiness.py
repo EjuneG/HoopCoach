@@ -41,7 +41,7 @@ import daily_tracker
 import dashboard_server
 import equipment_advisor as ea
 import glob
-from helpers import DummyHUD as _DummyHUD, DummyVar as _DummyVar, FakeTk
+from helpers import DummyHUD as _DummyHUD, DummyVar as _DummyVar, FakeTk, ensure_offscreen_tk_display
 import issue_reporter
 import launcher
 import live_coach as lc
@@ -593,6 +593,7 @@ class TestWinLauncherReadiness(unittest.TestCase):
             test_case.skipTest("当前 Python 环境未安装 tkinter / tkfont")
         if not cls._tk_probe_checked:
             cls._tk_probe_checked = True
+            ensure_offscreen_tk_display()
             try:
                 probe = tk_mod.Tk()
                 probe.withdraw()
@@ -818,6 +819,40 @@ class TestWinLauncherReadiness(unittest.TestCase):
             app.root.update_idletasks()
             self.assertEqual(app._btn_dir_missing.winfo_manager(), "")
 
+            # 2b) 游戏窗口在跑但附着日志已退出 → 琥珀「检测到旧日志」+ 亮出选择目录；日志恢复活动后回绿灯
+            from unittest import mock
+
+            orig_mirror = app.mirror
+            cls = win_launcher.LQSNCoachDesktopApp
+            try:
+                app.mirror = types.SimpleNamespace(log_path=os.path.join(tempfile.gettempdir(), "old_game.txt"))
+                with mock.patch.object(cls, "_probe_log_staleness", return_value="quit"), mock.patch.object(
+                    cls, "_is_game_window_running", return_value=False
+                ):
+                    app._maybe_check_stale_log(force=True)
+                self.assertFalse(app._stale_log_active)
+                with mock.patch.object(cls, "_probe_log_staleness", return_value="quit"), mock.patch.object(
+                    cls, "_is_game_window_running", return_value=True
+                ):
+                    app._maybe_check_stale_log(force=True)
+                app.root.update_idletasks()
+                self.assertTrue(app._stale_log_active)
+                self.assertEqual(app._status_level, "warn")
+                self.assertEqual(app.var_status_badge.get(), "检测到旧日志")
+                self.assertEqual(app._btn_dir_missing.winfo_manager(), "pack")
+                app._maybe_check_stale_log(had_activity=True)
+                app.root.update_idletasks()
+                self.assertFalse(app._stale_log_active)
+                self.assertEqual(app._status_level, "ok")
+                self.assertEqual(app._btn_dir_missing.winfo_manager(), "")
+            finally:
+                app.mirror = orig_mirror
+
+            # 2c) 育成流派下拉框独占整行，目录/重扫收进下拉底部动作项
+            footer_labels = [lbl for lbl, _cb in app.cb_strategy._footer_actions]
+            self.assertEqual(footer_labels, ["打开策略目录…", "重新扫描策略"])
+            self.assertFalse(hasattr(app, "btn_custom_strategy_dir"))
+
             # 3) Tab 2 模块胶囊一键开关与恢复全开
             first_key = next(iter(app.var_recs))
             app._toggle_rec_module(first_key)
@@ -836,6 +871,24 @@ class TestWinLauncherReadiness(unittest.TestCase):
             del app
             import gc
             gc.collect()
+
+    def test_probe_log_staleness_quit_marker_and_idle(self) -> None:
+        """旧日志探测只读尾部：含 OnApplicationQuit → quit；长时间无写入 → idle；新鲜日志 → 空串。"""
+        probe = win_launcher.LQSNCoachDesktopApp._probe_log_staleness
+        with tempfile.TemporaryDirectory() as td:
+            fresh = os.path.join(td, "fresh.txt")
+            with open(fresh, "w", encoding="utf-8") as f:
+                f.write("x" * (win_launcher.STALE_LOG_TAIL_BYTES + 100) + "\nEDU_MODEL ...\n")
+            self.assertEqual(probe(fresh), "")
+            quit_p = os.path.join(td, "quit.txt")
+            with open(quit_p, "w", encoding="utf-8") as f:
+                f.write("EDU_MODEL ...\n[Unity] OnApplicationQuit\n")
+            self.assertEqual(probe(quit_p), "quit")
+            old_ts = os.path.getmtime(fresh) - win_launcher.STALE_LOG_IDLE_SEC - 60
+            os.utime(fresh, (old_ts, old_ts))
+            self.assertEqual(probe(fresh), "idle")
+            self.assertEqual(probe(os.path.join(td, "missing.txt")), "")
+            self.assertEqual(probe(""), "")
 
     def test_dark_theme_tri_state_palette_persistence_and_live_switch(self) -> None:
         """校验桌面控制台夜间模式三态（跟随系统/浅色/深色）、持久化与零重启实时换肤。"""
@@ -1372,27 +1425,37 @@ class TestWinLauncherReadiness(unittest.TestCase):
             self.assertTrue(c3["is_dark"])
             self.assertEqual(c3["capture_game_screenshot_fn"], app._capture_game_screenshot_for_feedback)
 
-        # 5) 真实 preview 控制台底栏右下角反馈胶囊文案与主题 token 校验
+        # 5) 真实 preview 控制台：底栏只留安静文字链「上手指南 · 反馈问题」，赞助入口全局唯一收进设置页
         self._ensure_tk_display_ready(self)
         ui_app = win_launcher.LQSNCoachDesktopApp(preview_mode=True, theme_override="light")
         try:
             ui_app.root.withdraw()
             ui_app.root.update_idletasks()
-            fb_btns = [
-                w for w in ui_app._util_row.winfo_children()
-                if isinstance(w, win_launcher._PillButton) and "反馈" in str(getattr(w, "_text", ""))
+            foot_texts = [
+                str(getattr(w, "_text", ""))
+                for w in ui_app._util_row.winfo_children()
+                if isinstance(w, win_launcher._PillButton)
             ]
-            self.assertEqual(len(fb_btns), 1)
-            self.assertEqual(fb_btns[0]._text, "反馈问题")
-            self.assertEqual(fb_btns[0]._bg, win_launcher.THEME["feedback_bg"])
-            sponsor_btns = [
-                w for w in ui_app._util_row.winfo_children()
-                if isinstance(w, win_launcher._PillButton) and "支持作者" in str(getattr(w, "_text", ""))
-            ]
-            self.assertEqual(len(sponsor_btns), 1)
+            self.assertIn("上手指南", foot_texts)
+            self.assertIn("反馈问题", foot_texts)
+            self.assertFalse(any("支持作者" in t or "咖啡" in t or "检查更新" in t for t in foot_texts))
+            self.assertIsNone(ui_app.btn_update)
+            self.assertIsNone(ui_app.cb_profile)
+            fb_btn = ui_app._btn_footer_feedback
+            self.assertEqual(fb_btn._text, "反馈问题")
+            self.assertEqual(fb_btn._bg, win_launcher.THEME_LIGHT["bg"])
+
+            def _walk(w):
+                yield w
+                for ch in w.winfo_children():
+                    yield from _walk(ch)
+
+            all_texts = [str(getattr(w, "_text", "")) for w in _walk(ui_app.root) if isinstance(w, win_launcher._PillButton)]
+            self.assertEqual(sum(1 for t in all_texts if "咖啡" in t or "支持作者" in t), 1)
+            self.assertEqual(sum(1 for t in all_texts if t == "反馈问题"), 1)
             ui_app._apply_theme("dark")
             ui_app.root.update_idletasks()
-            self.assertEqual(fb_btns[0]._bg, win_launcher.THEME_DARK["feedback_bg"])
+            self.assertEqual(fb_btn._bg, win_launcher.THEME_DARK["bg"])
         finally:
             try:
                 ui_app._on_close(force_quit=True)

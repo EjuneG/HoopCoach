@@ -11,16 +11,122 @@ tests/helpers.py — 公共测试辅助工具集（无任何私有模块依赖�
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 from dataclasses import dataclass
 import json
 import os
+import select
+import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import urllib.error
 import urllib.request
 from typing import Any, Iterator
 from unittest import mock
+
+_OFFSCREEN_XVFB_LOCK = threading.Lock()
+_OFFSCREEN_XVFB_PROC: subprocess.Popen | None = None
+_OFFSCREEN_XVFB_DISPLAY: str | None = None
+
+
+def _stop_offscreen_xvfb() -> None:
+    global _OFFSCREEN_XVFB_PROC, _OFFSCREEN_XVFB_DISPLAY
+    proc = _OFFSCREEN_XVFB_PROC
+    _OFFSCREEN_XVFB_PROC = None
+    _OFFSCREEN_XVFB_DISPLAY = None
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2.0)
+            except Exception:
+                proc.kill()
+                proc.wait(timeout=1.0)
+    except Exception:
+        pass
+
+
+def ensure_offscreen_tk_display() -> bool:
+    """Linux 下兜底将直跑的真实 Tk 单测隔离至本进程专属后台 Xvfb，避免测试窗闪屏抢焦点。
+
+    - 若已在 `xvfb-run` / `offscreen-ui` 隔离下（`HOOPCOACH_XVFB_ACTIVE=1` 或 `OFFSCREEN_UI_ACTIVE=1`），
+      或显式允许宿主屏幕（`HOOPCOACH_ALLOW_HOST_DISPLAY=1`），或非 Linux 平台，直接零开销返回 True。
+    - 若未安装 `Xvfb` 或启动失败，安全返回 False，交由原有 Tk 探测逻辑决定是否跳过。
+    """
+    global _OFFSCREEN_XVFB_PROC, _OFFSCREEN_XVFB_DISPLAY
+    if not sys.platform.startswith("linux"):
+        return True
+    if (
+        os.environ.get("HOOPCOACH_ALLOW_HOST_DISPLAY") == "1"
+        or os.environ.get("HOOPCOACH_XVFB_ACTIVE") == "1"
+        or os.environ.get("OFFSCREEN_UI_ACTIVE") == "1"
+    ):
+        return True
+
+    def _activate_env(disp: str) -> None:
+        os.environ["DISPLAY"] = disp
+        os.environ.pop("WAYLAND_DISPLAY", None)
+        os.environ.pop("XAUTHORITY", None)
+        os.environ["GDK_BACKEND"] = "x11"
+        os.environ["QT_QPA_PLATFORM"] = "xcb"
+        os.environ["HOOPCOACH_XVFB_ACTIVE"] = "1"
+
+    with _OFFSCREEN_XVFB_LOCK:
+        if _OFFSCREEN_XVFB_PROC is not None and _OFFSCREEN_XVFB_PROC.poll() is None and _OFFSCREEN_XVFB_DISPLAY:
+            _activate_env(_OFFSCREEN_XVFB_DISPLAY)
+            return True
+
+        xvfb_bin = shutil.which("Xvfb")
+        if not xvfb_bin:
+            return False
+
+        r_fd, w_fd = os.pipe()
+        proc: subprocess.Popen | None = None
+        try:
+            proc = subprocess.Popen(
+                [xvfb_bin, "-displayfd", str(w_fd), "-screen", "0", "1920x1080x24", "-nolisten", "tcp"],
+                pass_fds=(w_fd,),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            os.close(w_fd)
+            w_fd = -1
+            ready, _, _ = select.select([r_fd], [], [], 5.0)
+            raw_num = os.read(r_fd, 64).decode("ascii", errors="ignore").strip() if ready else ""
+            if not raw_num.isdigit() or proc.poll() is not None:
+                raise RuntimeError(f"Xvfb failed to report display number: {raw_num!r}")
+            disp = f":{raw_num}"
+            _OFFSCREEN_XVFB_PROC = proc
+            _OFFSCREEN_XVFB_DISPLAY = disp
+            atexit.register(_stop_offscreen_xvfb)
+            _activate_env(disp)
+            return True
+        except Exception:
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            return False
+        finally:
+            if w_fd >= 0:
+                try:
+                    os.close(w_fd)
+                except OSError:
+                    pass
+            try:
+                os.close(r_fd)
+            except OSError:
+                pass
 
 
 class DummyVar:
@@ -466,7 +572,7 @@ def isolated_dashboard_server(
         srv_cls = server_class if server_class is not None else ds.DashboardHTTPServer
         srv = srv_cls(("127.0.0.1", 0), handler)
         port = int(srv.server_address[1])
-        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         thread.start()
         try:
             yield DashboardTestServer(

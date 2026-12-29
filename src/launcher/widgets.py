@@ -7,7 +7,7 @@ launcher/widgets.py — 2× 超采样真圆角自绘轻控件（PillButton、Tog
 from __future__ import annotations
 
 import time
-from typing import Optional
+from typing import Callable, Optional
 
 try:
     import tkinter as tk
@@ -614,6 +614,7 @@ class CustomDropdown(PillButton):
         variable,
         values: list[str],
         on_select=None,
+        footer_actions: Optional[list[tuple[str, Callable[[], None]]]] = None,
         font=None,
         outer_bg: str = "#FFFFFF",
         root_win=None,
@@ -623,6 +624,9 @@ class CustomDropdown(PillButton):
         self._var = variable
         self._values = list(values)
         self._on_select = on_select
+        self._footer_actions: list[tuple[str, Callable[[], None]]] = (
+            list(footer_actions) if footer_actions else []
+        )
         self._root_win = root_win
         self._theme = theme if isinstance(theme, dict) else THEME
         self._dpi_scale = max(1.0, float(dpi_scale or 1.0))
@@ -692,6 +696,13 @@ class CustomDropdown(PillButton):
         self._values = list(values)
         self._sync_var_text()
 
+    def set_footer_actions(
+        self, actions: Optional[list[tuple[str, Callable[[], None]]]]
+    ) -> None:
+        """动态更新底部附加动作项并关闭可能打开的旧菜单浮层。"""
+        self._close_popup()
+        self._footer_actions = list(actions) if actions else []
+
     def _close_popup(self, _event=None) -> None:
         pop = self._popup
         self._popup = None
@@ -707,6 +718,11 @@ class CustomDropdown(PillButton):
         self.configure(text=val)
         if callable(self._on_select):
             self._on_select()
+
+    def _run_footer_action(self, callback: Optional[Callable[[], None]]) -> None:
+        self._close_popup()
+        if callable(callback):
+            callback()
 
     def _toggle_popup(self) -> None:
         if self._popup is not None:
@@ -761,6 +777,53 @@ class CustomDropdown(PillButton):
                     "<Leave>",
                     lambda _e, r=row, bg0=row_bg: r.configure(bg=bg0),
                 )
+
+            if self._footer_actions:
+                divider_col = pal.get("divider") or pal.get("border_soft", "#D4E0F3")
+                divider = tk.Frame(inner, bg=divider_col, height=1)
+                divider.pack(fill="x", padx=self._ds(4), pady=(self._ds(4), self._ds(3)))
+
+                footer_fg = (
+                    pal.get("muted")
+                    or pal.get("text_muted")
+                    or pal.get("subtle")
+                    or pal.get("text_secondary")
+                    or pal["ink"]
+                )
+                footer_bg = pal["surface"]
+                footer_font = self._font
+                if (
+                    isinstance(self._font, (tuple, list))
+                    and len(self._font) >= 2
+                    and isinstance(self._font[1], (int, float))
+                ):
+                    footer_font = (self._font[0], max(8, int(self._font[1]) - 1))
+                footer_py = self._ds(6)
+                for label, action_cb in self._footer_actions:
+                    act_row = tk.Label(
+                        inner,
+                        text=f"    {label}",
+                        bg=footer_bg,
+                        fg=footer_fg,
+                        font=footer_font,
+                        anchor="w",
+                        padx=row_px,
+                        pady=footer_py,
+                        cursor="hand2",
+                    )
+                    act_row.pack(fill="x", pady=1)
+                    act_row.bind(
+                        "<Button-1>",
+                        lambda _e, cb=action_cb: self._run_footer_action(cb),
+                    )
+                    act_row.bind(
+                        "<Enter>",
+                        lambda _e, r=act_row, nh=norm_hov: r.configure(bg=nh),
+                    )
+                    act_row.bind(
+                        "<Leave>",
+                        lambda _e, r=act_row, bg0=footer_bg: r.configure(bg=bg0),
+                    )
 
             pop.update_idletasks()
             pop_h = pop.winfo_reqheight()

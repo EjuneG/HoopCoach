@@ -37,6 +37,10 @@ from _visual_test_helpers import (  # noqa: E402
 class TestRainbowNoteAutoCapture(unittest.TestCase):
     """完赛结算分解 & 笔记页分解/合成「出 7 阶彩自动入库」全链路与 4 道防呆红线回归。"""
 
+    @unittest.skipIf(
+        os.environ.get("LQSN_SKIP_REAL_OCR") == "1",
+        "fast mode skips real-image OCR; run with --ocr or --all",
+    )
     def test_real_screenshots_trans_result_and_settlement_breakdown(self):
         """实机归档图回归：私有仓存在 `ai/inbox/assets/*.jpg` 时验证宽屏与 1080p 双解析器全字段准确。"""
         p_trans = os.path.join(ROOT_DIR, "ai", "inbox", "assets", "2026-12-01-train_note_trans_result_view.jpg")

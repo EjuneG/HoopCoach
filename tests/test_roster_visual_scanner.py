@@ -262,6 +262,10 @@ class TestRosterVisualScannerLogic(unittest.TestCase):
             rvs.vp.compute_raw_thumb_signature = orig_thumb
             rvs.vp.raw_thumbs_similar = orig_sim
 
+    @unittest.skipIf(
+        os.environ.get("LQSN_SKIP_REAL_OCR") == "1",
+        "fast mode skips real-image OCR; run with --ocr or --all",
+    )
     @unittest.skipUnless(os.path.exists(REF_TOP) and os.path.exists(REF_CUT), "实机标定截图仅在主仓本地存在")
     def test_real_calibration_list_screenshots_16_of_16(self) -> None:
         eng = rvs.locr.get_default_ocr_engine()

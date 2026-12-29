@@ -8685,11 +8685,11 @@ class TestSnowfieldTrainingShopEvThreeKnives(unittest.TestCase):
                             lamp_awake_level=3 if lamp3 else 0,
                         )
                         pre = ev._build_keep_gold_precomp(st, strategy=strat)
-                        vals = [ev.calc_keep_gold_ev(g, st, strategy=strat) for g in range(0, 901)]
+                        vals = [ev.calc_keep_gold_ev(g, st, strategy=strat, _precomp=pre) for g in range(0, 901)]
                         week_curves[wk] = vals
                         # 预计算比特一致
                         for g_chk in (0, 90, 180, 320, 500, 750, 900):
-                            self.assertEqual(vals[g_chk], ev.calc_keep_gold_ev(g_chk, st, strategy=strat, _precomp=pre))
+                            self.assertEqual(vals[g_chk], ev.calc_keep_gold_ev(g_chk, st, strategy=strat))
                         # 单调递增 + 离散严凹
                         for g in range(0, 900):
                             self.assertGreaterEqual(vals[g + 1] + 1e-9, vals[g], f"non-monotone wk={wk} sp2={sp2} d={diner_lv} g={g}")

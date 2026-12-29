@@ -106,6 +106,7 @@
     "worker/.wrangler"
   ],
   "public_static_files": [
+    "pyproject.toml",
     "strategies/training_flow.json",
     "strategies/store_flow.json",
     "strategies/gacha_flow.json",
@@ -123,6 +124,7 @@
     "packaging/release_manifest.json",
     "packaging/assets/hoopcoach.ico",
     "packaging/assets/site/wechat_reward.jpg",
+    "packaging/assets/site/alipay_qr.jpg",
     "config/hud_config.example.json",
     "config/note_overrides.example.json",
     "scripts/build_update_bundle.py",
@@ -199,7 +201,13 @@
     "tests/test_non_training_archetypes.py",
     "tests/test_nogami_and_gacha_chain.py",
     "tests/test_hud_config_schema_migration.py",
-    "tests/test_linux_focus_tracker.py"
+    "tests/test_linux_focus_tracker.py",
+    "tests/test_blizzard_site_iteration.py",
+    "tests/test_issue_reporter.py",
+    "tests/test_profile_cloud_sync.py",
+    "tests/test_profile_hud_and_scanners.py",
+    "tests/test_profile_identity_and_archives.py",
+    "tests/test_run_tests_runner.py"
   ],
   "protected_rel_paths": [
     "config/hud_config.json",

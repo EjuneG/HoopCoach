@@ -24,7 +24,7 @@ for _p in (SRC_DIR, TESTS_DIR):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from helpers import FakeUrlopenResponse
+from helpers import FakeUrlopenResponse, ensure_offscreen_tk_display
 import issue_reporter as ir
 import platform_compat as pc
 
@@ -37,6 +37,7 @@ except Exception:
 def _can_create_tk() -> bool:
     if ir.tk is None:
         return False
+    ensure_offscreen_tk_display()
     try:
         r = ir.tk.Tk()
         r.withdraw()
@@ -826,6 +827,9 @@ class TestFeedbackV2DesktopDialogTk(unittest.TestCase):
         qr_path = ir.resolve_sponsor_qr_path(ROOT_DIR)
         self.assertTrue(qr_path.endswith(os.path.join("assets", "site", "wechat_reward.jpg")))
         self.assertTrue(os.path.isfile(qr_path))
+        ali_path = ir.resolve_alipay_qr_path(ROOT_DIR)
+        self.assertTrue(ali_path.endswith(os.path.join("assets", "site", "alipay_qr.jpg")))
+        self.assertTrue(os.path.isfile(ali_path))
 
         # 2. 手动反馈弹窗展示业余维护降温声明 + 感谢卡含赞赏按钮；auto_error 模式不展示降温声明
         dlg_manual = ir.open_feedback_dialog(self.root, is_dark=False)
@@ -855,14 +859,18 @@ class TestFeedbackV2DesktopDialogTk(unittest.TestCase):
             dlg_err.destroy()
             gc.collect()
 
-        # 3. 共享赞赏弹窗：有图模式（暗色）+ 缺图优雅回退官网 #support（亮色）
-        dlg_qr = ir.open_sponsor_dialog(self.root, is_dark=True, qr_image_path=qr_path, grab_modal=False)
+        # 3. 共享赞赏弹窗：微信 + 支付宝双码（暗色）/ 单码 / 缺图优雅回退官网 #support（亮色）
+        dlg_qr = ir.open_sponsor_dialog(
+            self.root, is_dark=True, qr_image_path=qr_path, alipay_image_path=ali_path, grab_modal=False
+        )
         try:
             sp = dlg_qr.sponsor_state
             self.assertTrue(sp["is_dark"])
             self.assertEqual(sp["qr_path"], qr_path)
+            self.assertEqual(sp["alipay_path"], ali_path)
             if Image is not None:
                 self.assertTrue(sp["has_qr_image"])
+                self.assertEqual(sp["qr_labels"], ["微信", "支付宝"])
                 self.assertIsNone(sp["btn_fallback_page"])
         finally:
             dlg_qr.sponsor_state.clear()
@@ -870,7 +878,17 @@ class TestFeedbackV2DesktopDialogTk(unittest.TestCase):
             dlg_qr.destroy()
             gc.collect()
 
-        dlg_fb = ir.open_sponsor_dialog(self.root, is_dark=False, qr_image_path="", grab_modal=False)
+        dlg_qr = ir.open_sponsor_dialog(self.root, is_dark=False, qr_image_path=qr_path, alipay_image_path="", grab_modal=False)
+        try:
+            if Image is not None:
+                self.assertEqual(dlg_qr.sponsor_state["qr_labels"], ["微信"])
+        finally:
+            dlg_qr.sponsor_state.clear()
+            dlg_qr._sponsor_img_refs.clear()
+            dlg_qr.destroy()
+            gc.collect()
+
+        dlg_fb = ir.open_sponsor_dialog(self.root, is_dark=False, qr_image_path="", alipay_image_path="", grab_modal=False)
         try:
             sp_fb = dlg_fb.sponsor_state
             self.assertFalse(sp_fb["has_qr_image"])

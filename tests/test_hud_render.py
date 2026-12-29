@@ -13,9 +13,12 @@ import unittest
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC_DIR = os.path.join(ROOT_DIR, "src")
-if SRC_DIR not in sys.path:
-    sys.path.insert(0, SRC_DIR)
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+for _p in (SRC_DIR, TESTS_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
+from helpers import ensure_offscreen_tk_display  # noqa: E402
 import hud_badges
 import win_diegetic_hud
 
@@ -1405,6 +1408,7 @@ class TestWindowsFloatingHudGlue(unittest.TestCase):
         import game_constants
         import win_floating_hud
 
+        ensure_offscreen_tk_display()
         try:
             master = tk.Tk()
             master.withdraw()

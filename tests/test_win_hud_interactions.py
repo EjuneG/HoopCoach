@@ -20,6 +20,8 @@ for _d in (SRC_DIR, TESTS_DIR):
     if _d not in sys.path:
         sys.path.insert(0, _d)
 
+from helpers import ensure_offscreen_tk_display  # noqa: E402
+
 
 class _DummyTkRoot:
     def __init__(self, reqw: int = 280, reqh: int = 32):
@@ -111,6 +113,7 @@ class TestWinHudInteractions(unittest.TestCase):
         if wl.tk is None:
             self.skipTest("tkinter unavailable")
 
+        ensure_offscreen_tk_display()
         app = None
         try:
             with (

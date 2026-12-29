@@ -460,6 +460,10 @@ class TestGachaCardTextMatcher(unittest.TestCase):
 
 
 class TestGachaChainOfflineReferenceImages(unittest.TestCase):
+    @unittest.skipIf(
+        os.environ.get("LQSN_SKIP_REAL_OCR") == "1",
+        "fast mode skips real-image OCR; run with --ocr or --all",
+    )
     def test_archived_real_screenshots_end_to_end(self) -> None:
         """离线回归：校验 screenshots/gacha_chain_refs/ 下已归档实机样图 100% 精准识别与排序。"""
         ref_dir = os.path.join(ROOT, "screenshots", "gacha_chain_refs")
@@ -617,6 +621,8 @@ class TestGachaChainOfflineReferenceImages(unittest.TestCase):
         self.assertEqual(st["gasha_dirty_slots"], {2, 3})
 
         # 3) 离线参考图存在时：校验 06->07 单槽位增量 OCR 与 08 无粉彩蛋 #117 颜色分类
+        if os.environ.get("LQSN_SKIP_REAL_OCR") == "1":
+            return
         ref_dir = os.path.join(ROOT, "screenshots", "gacha_chain_refs")
         p07 = os.path.join(ref_dir, "07_chain2_enh_ps_regen_cap20.jpg")
         p08 = os.path.join(ref_dir, "08_enh_focus_no_drain_with_mate.jpg")

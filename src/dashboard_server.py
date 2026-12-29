@@ -6532,7 +6532,7 @@ def build_dashboard_diagnostic_zip_bytes(
         log_dir_use = getattr(live_monitor, "log_dir", None) or ""
         if not log_dir_use:
             try:
-                _, log_dir_use = resolve_game_dirs(interactive_on_missing=False)
+                _, log_dir_use = platform_compat.resolve_game_dirs(interactive_on_missing=False)
             except Exception:
                 log_dir_use = ""
         if log_dir_use and os.path.isdir(log_dir_use):
