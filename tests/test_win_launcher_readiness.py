@@ -1425,9 +1425,10 @@ class TestWinLauncherReadiness(unittest.TestCase):
             self.assertTrue(c3["is_dark"])
             self.assertEqual(c3["capture_game_screenshot_fn"], app._capture_game_screenshot_for_feedback)
 
-        # 5) 真实 preview 控制台：底栏只留安静文字链「上手指南 · 反馈问题」，赞助入口全局唯一收进设置页
+        # 5) 真实 preview 控制台：底栏保留安静文字链「上手指南 · 反馈问题 · 支持作者」，设置页不重复且常态免滚
         self._ensure_tk_display_ready(self)
-        ui_app = win_launcher.LQSNCoachDesktopApp(preview_mode=True, theme_override="light")
+        with mock.patch.object(win_launcher, "is_christmas_festival_window", return_value=False):
+            ui_app = win_launcher.LQSNCoachDesktopApp(preview_mode=True, theme_override="light")
         try:
             ui_app.root.withdraw()
             ui_app.root.update_idletasks()
@@ -1438,12 +1439,15 @@ class TestWinLauncherReadiness(unittest.TestCase):
             ]
             self.assertIn("上手指南", foot_texts)
             self.assertIn("反馈问题", foot_texts)
-            self.assertFalse(any("支持作者" in t or "咖啡" in t or "检查更新" in t for t in foot_texts))
+            self.assertIn("支持作者", foot_texts)
+            self.assertFalse(any("咖啡" in t or "检查更新" in t for t in foot_texts))
             self.assertIsNone(ui_app.btn_update)
             self.assertIsNone(ui_app.cb_profile)
             fb_btn = ui_app._btn_footer_feedback
             self.assertEqual(fb_btn._text, "反馈问题")
             self.assertEqual(fb_btn._bg, win_launcher.THEME_LIGHT["bg"])
+            sp_btn = ui_app._btn_footer_sponsor
+            self.assertEqual(sp_btn._bg, win_launcher.THEME_LIGHT["bg"])
 
             def _walk(w):
                 yield w
@@ -1453,9 +1457,14 @@ class TestWinLauncherReadiness(unittest.TestCase):
             all_texts = [str(getattr(w, "_text", "")) for w in _walk(ui_app.root) if isinstance(w, win_launcher._PillButton)]
             self.assertEqual(sum(1 for t in all_texts if "咖啡" in t or "支持作者" in t), 1)
             self.assertEqual(sum(1 for t in all_texts if t == "反馈问题"), 1)
+            # 常态下「偏好与工具」一屏完整呈现，不再高于首屏高度导致出滚动条
+            home_h = ui_app._tab_frames["home"].winfo_reqheight()
+            settings_h = ui_app._tab_frames["settings"].winfo_reqheight()
+            self.assertLessEqual(settings_h, home_h + 6)
             ui_app._apply_theme("dark")
             ui_app.root.update_idletasks()
             self.assertEqual(fb_btn._bg, win_launcher.THEME_DARK["bg"])
+            self.assertEqual(sp_btn._bg, win_launcher.THEME_DARK["bg"])
         finally:
             try:
                 ui_app._on_close(force_quit=True)

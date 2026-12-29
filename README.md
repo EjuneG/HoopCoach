@@ -123,6 +123,8 @@ HoopCoach 永久免费开源。如果它帮你省下了不少时间或刷出了�
 
 <p align="center">
   <img src="docs/assets/site/wechat_reward.jpg" alt="微信赞赏码" width="220" />
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="docs/assets/site/alipay_qr.jpg" alt="支付宝收款码" width="220" />
 </p>
 
 </details>

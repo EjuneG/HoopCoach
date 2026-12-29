@@ -342,6 +342,19 @@ def calc_gashapon_dynamic_ev(
     if is_blz_unk:
         g_bucket_u, tier_ico_u, _ = infer_blizzard_gasha_tier_bucket(price, state)
         prior_u = float(BLIZZARD_UNKNOWN_GASHA_PRIOR_BY_BUCKET.get(g_bucket_u, 24.0))
+        # 2026-12-29 玩家实机日志实锤：30301..30336 为雪原专属新蛋族（+12 增强 / +24 超增强），
+        # 严守「不乘 PPA、标 is_unknown_cfg=True、绝不压过已知强蛋」安全网，但对 303xx 新蛋族与升阶档位
+        # 给予克制分档先验，避免 120 金增强彩蛋被打成 -81 EV 拖垮整回合商业街评估。
+        orig_cid_i = int(orig_cid or 0)
+        unk_upg_pfx = ""
+        if 30301 <= orig_cid_i <= 30336:
+            prior_u = max(prior_u, float({1: 30.0, 2: 48.0, 3: 68.0, 4: 84.0}.get(g_bucket_u, prior_u)))
+            if 30325 <= orig_cid_i <= 30336:
+                prior_u = round(prior_u * 1.50, 1)
+                unk_upg_pfx = "🌟超增强·"
+            elif 30313 <= orig_cid_i <= 30324:
+                prior_u = round(prior_u * 1.25, 1)
+                unk_upg_pfx = "✨增强·"
         rem_tr_u = 0 if (int(state.get("chapter_cfg_id", 7) or 7) == 7 and infer_exp_round(state) >= 42) else get_remaining_trains(state)
         g_strat_u = strategy if isinstance(strategy, dict) and "weights" in strategy else {
             "weights": {"stat_base_value": {str(k): 1.0 for k in range(101, 107)}}
@@ -353,7 +366,7 @@ def calc_gashapon_dynamic_ev(
         base_ev_u = sum(ev_dims_u) / 6.0
         open_dim_u = sum(1 for k in range(101, 107) if props.get(k, 200) < prop_max.get(k, 1600))
         mate_unit_u = round(10.0 * (open_dim_u / 6.0) + 1.0, 1)
-        return round(base_ev_u + mates * mate_unit_u, 1), f"{tier_ico_u}未收录#{orig_cid}", 0
+        return round(base_ev_u + mates * mate_unit_u, 1), f"{unk_upg_pfx}{tier_ico_u}未收录#{orig_cid}", 0
 
     if is_blz and blz_base_id is not None:
         cid = blz_base_id
@@ -1449,8 +1462,12 @@ def calc_gashapon_dynamic_ev(
             ps_delta_ev = calc_stamina_potential_delta(ps, max(0, ps + ps_gain), state, is_weekend=vps_is_weekend, strategy=strategy)
 
         # 雪原负代价新扭蛋附加折损：
-        # 1) 永久精力上限削减（如 30307「以寒淬骨」本局精力上限-15）：复用 calc_gasha_ps_cap_bonus 周期复利模型，并计入当下超顶削体损失
+        # 1) 永久精力上限削减（如 30307「以寒淬骨」本局精力上限-15）：复用 calc_gasha_ps_cap_bonus 周期复利模型，并计入当下超顶削体损失；
+        # 2026-12-29 实机日志 R30 实锤：30307 超增强款 (30331, upg_tier>=2) 结算 Δps_max = 0（免除上限削减负面）
         ps_cap_delta = int(g_meta.get("ps_cap_delta", 0) or 0) if g_meta else 0
+        if ps_cap_delta < 0 and base_cid == 30307 and upg_tier >= 2:
+            ps_cap_delta = 0
+            short_tag = short_tag.replace("上限-15", "免降上限")
         if ps_cap_delta < 0:
             cap_drop = abs(ps_cap_delta)
             penalty_ev += calc_gasha_ps_cap_bonus(cap_drop, state, week_no, rem_turns)
@@ -2201,7 +2218,14 @@ def evaluate_waka_divination_refresh(
         thresh = 6.0 if high_ammo else 12.0
         urgency = "冲刺窗口"
     elif week_no == 3:
-        thresh = 10.0 if high_ammo else 18.0
+        _blz_blds_w3 = state.get("building_levels_by_mat") or {}
+        _camp_lv_w3 = int(_blz_blds_w3.get(21, 0) or 0) if (21 in _blz_blds_w3) else 0
+        if is_blizzard_chapter(state) and 0 < _camp_lv_w3 < 6:
+            # 雪原 W3 刷新券不会溢出（下次补发在 W5），营舍未达 Lv6 跨建筑联动节点前抬高刷新门槛，留至 Lv6 爆发再刷
+            thresh = 45.0 if high_ammo else 60.0
+            urgency = "留至营舍Lv6联动再刷更赚"
+        else:
+            thresh = 10.0 if high_ammo else 18.0
     else:  # W5
         if is_bliz_ch6_w5:
             # 雪原大师 ch6 W5 刷新券可完整保留至 W6（营舍 Lv9~10 gPPA=55%~70% + 雪灯祭/野上 R40~R42 连抽），仅极端收益差才在 W5 提前交掉

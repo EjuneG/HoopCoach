@@ -335,7 +335,10 @@ class TestEngineeringGuards(unittest.TestCase):
         yml_path = next((p for p in yml_candidates if os.path.isfile(p)), "")
         self.assertTrue(yml_path, "未找到 build-windows.yml")
         with open(yml_path, "r", encoding="utf-8") as f:
-            self.assertIn("release_manifest.json", f.read())
+            yml_text = f.read()
+        self.assertIn("release_manifest.json", yml_text)
+        self.assertIn("packaging/assets/site/wechat_reward.jpg", yml_text)
+        self.assertIn("packaging/assets/site/alipay_qr.jpg", yml_text)
 
         build_bundle_path = os.path.join(ROOT_DIR, "scripts", "build_update_bundle.py")
         if os.path.isfile(build_bundle_path):

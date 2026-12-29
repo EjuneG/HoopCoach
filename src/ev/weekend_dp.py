@@ -3754,6 +3754,104 @@ def _eval_final_step_gasha(
             defer_g_sfx = f" + 下周一🛒{pot_s_defer_str}" if pot_s_defer_str else ""
             compact_g = f"{pot_txt}{g_prefix}{g_item['desc']}{defer_g_sfx}"
             buys_g = (pot_s_now_items + list(inv_g["items"]) if ord_g == "pot_first" else list(inv_g["items"]) + pot_s_now_items) + list(stat_s["items"])
+            # 2026-12-29 扭蛋流单日/末周连抽留金竞争（R40 野上平日 / R42 周日 / R48 末周周六实盘校准）：
+            # 严禁让 inv_g（商店常规属性秘籍）或 _plan_r48_final_shop 先把全部现钱买光（0.50~0.85 EV/金）
+            # 而饿死羽濑川/春澄连抽（营9可达 2.0~4.5 EV/金）；构造「连抽优先、余款买店（R48 跨日则连抽后
+            # 尾款留至 R49 决赛前清仓）」候选 B 与方案 A 严格同标尺竞价取优。
+            chain_avail_full = max(0, shop_bud_g - pot_s["cost"]) + g_inst_g
+            if (
+                arch_key_dp == "gacha"
+                and gasha_profile.get("chain_probs")
+                and (inv_g["cost"] + stat_s["cost"]) > 0
+                and chain_avail_full > 0
+            ):
+                ch_ev_b, ch_cost_b = eval_gacha_chain_addon(
+                    chain_avail_full,
+                    state,
+                    strategy,
+                    keep_gold_ev,
+                    gasha_profile,
+                    gasha_disc=gasha_disc_active,
+                    note_egg_bought=note_ovr_sun,
+                    is_sunday=(not is_weekday_outing),
+                )
+                ch_cost_bi = min(chain_avail_full, int(round(ch_cost_b)))
+                if ch_ev_b > 0.0 and ch_cost_bi > 0:
+                    if final_store_persists_r49:
+                        rem_after_chain_b = max(0, shop_bud_g - pot_s["cost"] + g_inst_g - ch_cost_bi)
+                        stat_b = _plan_r48_final_shop(dp, fctx, rem_after_chain_b)
+                        left_gb = max(0, rem_after_chain_b - stat_b["cost"])
+                        tot_ev_b = round(
+                            g_item["ev"]
+                            + pot_s["ev"]
+                            + ch_ev_b
+                            + stat_b["ev"]
+                            + keep_gold_ev(left_gb, note_egg_bought=note_ovr_sun, end_ps=end_ps_g),
+                            1,
+                        )
+                        if tot_ev_b > tot_ev + 0.1:
+                            tot_ev = tot_ev_b
+                            pot_txt_b = f"🛒{pot_s_now_str} + " if pot_s_now_str else ""
+                            r49_tail_s = f" + 决赛前🛒{stat_b['str']}" if stat_b["str"] else ""
+                            compact_g = f"{pot_txt_b}{g_prefix}{g_item['desc']}+连抽(-约{ch_cost_bi}金){r49_tail_s}{defer_g_sfx}"
+                            buys_g = list(pot_s_now_items)
+                    else:
+                        pre_chain_reserve = max(0, ch_cost_bi - g_inst_g)
+                        shop_bud_b = max(0, shop_bud_g - pre_chain_reserve)
+                        extra_g_b = max(0, g_inst_g - ch_cost_bi)
+                        if g_ps_s < 0:
+                            inv_gb, pot_sb, ord_gb = plan_shop_inv_and_pot(
+                                ps,
+                                shop_bud_b,
+                                base_w_gain=w_gain_g,
+                                cap_override=g_cap_s,
+                                post_ps_delta=g_ps_s,
+                                extra_gold_after=extra_g_b,
+                                note_egg_bought=note_ovr_sun,
+                            )
+                        else:
+                            ps_after_gb = max(0, min(g_cap_s, ps + g_ps_s))
+                            inv_gb, pot_sb, ord_gb = plan_shop_inv_and_pot(
+                                ps_after_gb,
+                                shop_bud_b,
+                                base_w_gain=w_gain_g,
+                                cap_override=g_cap_s,
+                                regen_ps_bonus=g_regen_s,
+                                extra_gold_after=extra_g_b,
+                                note_egg_bought=note_ovr_sun,
+                            )
+                        rem_shop_b = max(0, shop_bud_b - inv_gb["cost"] - pot_sb["cost"])
+                        stat_b = _plan_r48_final_shop(dp, fctx, rem_shop_b)
+                        left_gb = max(0, shop_bud_g - inv_gb["cost"] - pot_sb["cost"] - stat_b["cost"] + g_inst_g - ch_cost_bi)
+                        end_ps_gb = max(0, min(g_cap_s, int(pot_sb["final_ps"]) + g_regen_s))
+                        tot_ev_b = round(
+                            g_item["ev"]
+                            + inv_gb["ev"]
+                            + pot_sb["ev"]
+                            + stat_b["ev"]
+                            + ch_ev_b
+                            + keep_gold_ev(left_gb, note_egg_bought=note_ovr_sun, end_ps=end_ps_gb),
+                            1,
+                        )
+                        if tot_ev_b > tot_ev + 0.1:
+                            tot_ev = tot_ev_b
+                            pot_sb_now_items, pot_sb_now_str, pot_sb_defer_str = _split_w1_deferred_pots(
+                                dp, fctx, pot_sb, allow_defer=(g_ps_s >= 0)
+                            )
+                            shop_pre_parts_b = (
+                                (pot_sb_now_str, inv_gb["str"], stat_b["str"])
+                                if ord_gb == "pot_first"
+                                else (inv_gb["str"], pot_sb_now_str, stat_b["str"])
+                            )
+                            shop_pre_b = " + ".join(x for x in shop_pre_parts_b if x)
+                            pot_txt_b = f"🛒{shop_pre_b} + " if shop_pre_b else ""
+                            defer_gb_sfx = f" + 下周一🛒{pot_sb_defer_str}" if pot_sb_defer_str else ""
+                            compact_g = f"{pot_txt_b}{g_prefix}{g_item['desc']}+连抽(-约{ch_cost_bi}金){defer_gb_sfx}"
+                            buys_g = (
+                                pot_sb_now_items + list(inv_gb["items"])
+                                if ord_gb == "pot_first"
+                                else list(inv_gb["items"]) + pot_sb_now_items
+                            ) + list(stat_b["items"])
             if final_store_persists_r49 and g_inst_g > 0:
                 stat_gp_r49 = _plan_r48_final_shop(dp, fctx, shop_bud_g + g_inst_g)
                 ev_gp_r49 = round(g_item["ev"] + stat_gp_r49["ev"], 1)

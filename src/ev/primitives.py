@@ -1439,6 +1439,8 @@ def resolve_gasha_extra_ps_cap(
             pass
     meta_cap_delta = int((GASHAPON_CFG_NOTES.get(base_cid) or {}).get("ps_cap_delta", 0) or 0)
     if meta_cap_delta != 0:
+        if meta_cap_delta < 0 and base_cid == 30307 and upg_tier >= 2:
+            return 0
         return meta_cap_delta
     if base_cid == 107:
         # 原版 +10 精力上限；和歌占星超增强图鉴实锤「精力上限再加 20」（共 +30）

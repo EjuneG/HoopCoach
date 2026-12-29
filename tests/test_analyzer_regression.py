@@ -997,6 +997,42 @@ class TestAnalyzerRegression(unittest.TestCase):
         self.assertIsNotNone(res_dict_only)
         self.assertEqual(res_dict_only["summary"]["eval_strategy_name"], "store_flow")
 
+    def test_ch5_gasha_picked_desc_unpacks_dict_metadata(self):
+        """回归：老剧本 ch5 扭蛋在 analyzer.py 中应从 GASHAPON_CFG_NOTES 字典提取短标签而非塞入整坨 dict。"""
+        base_seg = _make_synthetic_run_text()
+        item = {"log": "ch5_gasha_test.txt", "end_log": "ch5_gasha_test.txt", "run_index": 1, "seg": base_seg}
+        fake_wk = [{
+            "wk_no": 1,
+            "state": {
+                "chapter_cfg_id": 5,
+                "exp_round": 7,
+                "round": 5,
+                "round_type": 2,
+                "weekend_day": 2,
+                "gold": 200,
+                "ps": 90,
+                "gashapon_list": [{"idx": 1, "cfg_id": 1001, "price": 50, "mates": 0}],
+            },
+            "chosen_act": (6, 17),
+            "chosen_gasha_idx": 1,
+            "bought_items": [],
+        }]
+        orig_parse = lc.parse_run_all_from_text
+
+        def _fake_parse(seg_txt):
+            turns, st, _, stories = orig_parse(seg_txt)
+            return turns, st, fake_wk, stories
+
+        with patch.object(lc, "parse_run_all_from_text", side_effect=_fake_parse):
+            res = az.build_single_run_archive(item, seq_no=1, lc=lc, strategy=lc.load_strategy("training_flow"))
+        self.assertIsNotNone(res)
+        wk_list = res["detail"].get("weekend_timeline") or []
+        self.assertEqual(len(wk_list), 1)
+        gp = wk_list[0].get("gasha_picked")
+        self.assertIsInstance(gp, dict)
+        self.assertIsInstance(gp.get("desc"), str)
+        self.assertTrue(len(gp["desc"]) > 0)
+
 
 if __name__ == "__main__":
     unittest.main()

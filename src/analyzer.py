@@ -1215,7 +1215,13 @@ def build_single_run_archive(
                         note_egg_picked_count += 1
                 else:
                     base_g_cfg, _ = lc.normalize_gashapon_cfg_id(g_cfg)
-                    g_note = lc.GASHAPON_CFG_NOTES.get(g_cfg) or lc.GASHAPON_CFG_NOTES.get(base_g_cfg) or f"扭蛋#{g_cfg}"
+                    g_meta_old = lc.GASHAPON_CFG_NOTES.get(g_cfg) or lc.GASHAPON_CFG_NOTES.get(base_g_cfg)
+                    if isinstance(g_meta_old, dict):
+                        g_note = str(g_meta_old.get("tag") or g_meta_old.get("short") or f"扭蛋#{g_cfg}")
+                    elif isinstance(g_meta_old, str) and g_meta_old:
+                        g_note = g_meta_old
+                    else:
+                        g_note = f"扭蛋#{g_cfg}"
                     gasha_picked = {"index": g_idx, "cfg_id": g_cfg, "desc": g_note}
                     if lc.is_note_egg_cfg_id(g_cfg, st):
                         note_egg_picked_count += 1

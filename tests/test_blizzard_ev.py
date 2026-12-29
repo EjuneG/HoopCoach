@@ -8846,6 +8846,147 @@ class TestSnowfieldTrainingShopEvThreeKnives(unittest.TestCase):
         self.assertIn("上限-15", tag_co_w1)
         self.assertGreater(ev_co_w5, ev_co_w1 + 25.0)
 
+    def test_gacha_r40_r48_chain_budget_and_303xx_tier_and_w3_waka_hold(self):
+        """回归（2026-12-29 13374分雪原扭蛋实机日志）：303xx +12 双段解码与超增强免降上限、R40/R48 连抽留金保护、W3 营舍未满 Lv6 和歌留刷。"""
+        import coach_catalogs as cc
+        from ev.gacha import calc_gashapon_dynamic_ev
+        from ev.keep_gold import calc_keep_gold_ev
+        from ev.primitives import resolve_gasha_extra_ps_cap
+
+        # 1) 303xx 段 5 (+12 / +24) 解码与 30307 超增强 (30331) 免降精力上限
+        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30307), (30307, 0))
+        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30319), (30307, 1))
+        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30331), (30307, 2))
+        self.assertEqual(resolve_gasha_extra_ps_cap(30307, 0), -15)
+        self.assertEqual(resolve_gasha_extra_ps_cap(30307, 2), 0)
+
+        st_cold = _make_blizzard_state(
+            chapter_cfg_id=6, exp_round=30, round=20, round_type=1, gold=450, ps=105,
+            props={k: 900 for k in range(101, 107)},
+            prop_max={k: 2000 for k in range(101, 107)},
+            gasha_ppa={1: 60, 2: 60, 3: 50, 4: 50},
+        )
+        ev_c0, tag_c0, _ = calc_gashapon_dynamic_ev(30307, 70, 0, st_cold, {})
+        ev_c2, tag_c2, _ = calc_gashapon_dynamic_ev(30331, 70, 0, st_cold, {})
+        self.assertIn("上限-15", tag_c0)
+        self.assertIn("免降上限", tag_c2)
+        self.assertGreater(ev_c2, ev_c0 + 40.0)
+
+        # 未收录 30322（增强彩蛋）严守不乘 PPA，且先验高于旧普通未知基桶
+        st_u0 = dict(st_cold, gasha_ppa={1: 0, 2: 0, 3: 0, 4: 0})
+        st_u95 = dict(st_cold, gasha_ppa={1: 95, 2: 95, 3: 85, 4: 85})
+        ev_u0, tag_u0, _ = calc_gashapon_dynamic_ev(30322, 120, 0, st_u0, {})
+        ev_u95, _, _ = calc_gashapon_dynamic_ev(30322, 120, 0, st_u95, {})
+        self.assertEqual(ev_u0, ev_u95)
+        self.assertIn("✨增强·", tag_u0)
+        self.assertIn("未收录#30322", tag_u0)
+        ev_30060, _, _ = calc_gashapon_dynamic_ev(30060, 120, 0, st_u0, {})
+        self.assertGreater(ev_u0, ev_30060 + 25.0)
+
+        # 2) ch6 W6 野上平日 (R40) 扭蛋流留金 0..1200 整数网格严格单调 + 严格凹
+        gacha_strat = ev.load_strategy("gacha_flow")
+        st_r40 = _make_blizzard_state(
+            chapter_cfg_id=6, exp_round=40, round=26, round_type=1, weekday_outing=True,
+            weekend_day=2, gold=659, ps=47, witch_burst=True,
+            store_open=True, store_feature_open=True,
+            main_char_id=1033, teammate_char_ids=[1036, 1029, 1037, 1021],
+            char_talents={
+                1033: {103301: 7, 10332: 1},
+                1036: {103601: 7, 10361: 1, 10362: 1},
+                1029: {102901: 7, 10291: 1, 10292: 1},
+                1037: {103701: 7, 10371: 1, 10372: 1},
+                1021: {102101: 7, 10212: 1},
+            },
+            building_levels_by_mat={21: 9, 22: 7, 23: 7},
+            gasha_ppa={1: 111, 2: 111, 3: 111, 4: 111},
+            store_ppa={0: 58, 1: 58, 2: 78, 3: 73, 4: 73, 5: 73},
+            props={101: 2200, 102: 1600, 103: 1400, 104: 1500, 105: 2500, 106: 1500},
+            prop_max={101: 3200, 102: 2400, 103: 2200, 104: 2200, 105: 3300, 106: 2200},
+            gashapon_list=[
+                {"idx": 1, "cfg_id": 30005, "price": 55, "bought": 0, "mates": 0},
+                {"idx": 2, "cfg_id": 30012, "price": 75, "bought": 0, "mates": 0},
+                {"idx": 3, "cfg_id": 30051, "price": 115, "bought": 0, "mates": 0},
+            ],
+            store_items=[
+                {"id": 31026, "price": 130, "num": 1, "name": "弹跳秘籍++"},
+                {"id": 31032, "price": 100, "num": 2, "name": "运控秘籍+"},
+            ],
+        )
+        vals = [calc_keep_gold_ev(g, st_r40, strategy=gacha_strat) for g in range(0, 1201, 20)]
+        for i in range(1, len(vals)):
+            self.assertGreaterEqual(vals[i], vals[i - 1])
+        for i in range(1, len(vals) - 1):
+            self.assertLessEqual(vals[i + 1] - 2 * vals[i] + vals[i - 1], 1e-6)
+        wk_r40 = ev.evaluate_weekend_and_shop(st_r40, gacha_strat)
+        self.assertIn("抽扭蛋", wk_r40["headline"])
+        self.assertEqual(wk_r40["recommended_shop_buys"], [])
+        self.assertGreater(wk_r40["best_ev"], 650.0)
+
+        # 2B) ch6 W6 周日 (R42)：商店属性书不得抢占羽濑川连抽预算，必须触发连抽优先竞价胜出
+        st_r42 = dict(
+            st_r40,
+            exp_round=42, round=27, round_type=2, weekday_outing=False, weekend_day=2,
+            gold=388, ps=130, witch_burst=True,
+            gashapon_list=[
+                {"idx": 1, "cfg_id": 30071, "price": 50, "bought": 0, "mates": 0},
+                {"idx": 2, "cfg_id": 30083, "price": 70, "bought": 0, "mates": 0},
+                {"idx": 3, "cfg_id": 30067, "price": 115, "bought": 0, "mates": 0},
+            ],
+        )
+        wk_r42 = ev.evaluate_weekend_and_shop(st_r42, gacha_strat)
+        self.assertIn("连抽", wk_r42["headline"])
+        self.assertGreater(wk_r42["best_ev"], 700.0)
+
+        # 3) ch6 R48 末周周六 (final_store_persists_r49=True)：羽濑川连抽优先于买光白秘籍打街机，尾款留至 R49 决赛前清仓
+        st_r48 = dict(
+            st_r40,
+            exp_round=48, round=29, round_type=2, weekday_outing=False, weekend_day=1,
+            gold=518, ps=96, witch_burst=False,
+            gasha_ppa={1: 81, 2: 81, 3: 81, 4: 81},
+            store_ppa={0: 28, 1: 28, 2: 48, 3: 43, 4: 43, 5: 43},
+            weekend_selections={17: {"status": 1}, 106: {"status": 1}},
+            gashapon_list=[
+                {"idx": 1, "cfg_id": 30083, "price": 70, "bought": 0, "mates": 0},
+                {"idx": 2, "cfg_id": 30059, "price": 95, "bought": 0, "mates": 0},
+                {"idx": 3, "cfg_id": 30090, "price": 90, "bought": 0, "mates": 0},
+            ],
+            minigame_list=[
+                {"idx": 1, "game_id": 11, "price": 100, "mates": 0},
+            ],
+            store_items=[
+                {"id": 31031, "price": 60, "num": 2, "name": "运控秘籍"},
+                {"id": 31029, "price": 60, "num": 2, "name": "体能秘籍"},
+                {"id": 31033, "price": 60, "num": 2, "name": "意识秘籍"},
+            ],
+        )
+        wk_r48 = ev.evaluate_weekend_and_shop(st_r48, gacha_strat)
+        self.assertIn("抽扭蛋", wk_r48["headline"])
+        self.assertIn("连抽", wk_r48["headline"])
+        self.assertEqual(wk_r48["recommended_shop_buys"], [])
+
+        # 4) 雪原 W3 营舍 Lv5 (<6) 抬高和歌刷新门槛，升至 Lv6 后恢复原门槛
+        st_w3_lv5 = dict(
+            st_r40,
+            exp_round=16, round=10, round_type=1, weekday_outing=True,
+            gold=360, ps=65, witch_burst=False,
+            gasha_group_refresh_cnt=1,
+            building_levels_by_mat={21: 5, 22: 3, 23: 4},
+            gasha_ppa={1: 35, 2: 35, 3: 15, 4: 15},
+            gashapon_list=[
+                {"idx": 1, "cfg_id": 30005, "price": 55, "bought": 0, "mates": 0},
+                {"idx": 2, "cfg_id": 30006, "price": 55, "bought": 0, "mates": 0},
+                {"idx": 3, "cfg_id": 30004, "price": 55, "bought": 0, "mates": 0},
+            ],
+        )
+        adv_lv5 = ev.evaluate_weekend_and_shop(st_w3_lv5, gacha_strat).get("waka_refresh_advice")
+        self.assertIsNotNone(adv_lv5)
+        self.assertEqual(adv_lv5["threshold"], 45.0)
+        self.assertIn("Lv6", adv_lv5["urgency"])
+        st_w3_lv6 = dict(st_w3_lv5, building_levels_by_mat={21: 6, 22: 4, 23: 4})
+        adv_lv6 = ev.evaluate_weekend_and_shop(st_w3_lv6, gacha_strat).get("waka_refresh_advice")
+        self.assertIsNotNone(adv_lv6)
+        self.assertEqual(adv_lv6["threshold"], 10.0)
+
 
 if __name__ == "__main__":
     unittest.main()

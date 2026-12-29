@@ -639,6 +639,13 @@ def calc_keep_gold_ev(
         if week_no >= 6:
             if g <= 0.0:
                 return 0.0
+            is_wd_outing_w6 = bool(state.get("weekday_outing", False)) and (exp_r <= 0 or exp_r % 7 not in (0, 6))
+            if is_bliz_ch6 and week_no == 6 and arch_key == "gacha" and is_wd_outing_w6:
+                # 2026-12-29 雪原大师 ch6 W6 野上平日出行（如 R40 周五）：次日并非失祭进 W7，而是 R41(周六)+R42(周日)
+                # 连续两天营舍 Lv8~10 + 雪灯祭(+30% PPA)扭蛋连抽爆发窗；严格限定 weekday_outing=True 不波及普通训练日
+                if ch6_witch_active:
+                    return eval_keep_gold_pw4(g, 80.0, 360.0, 640.0, 1.05, 0.98, 0.72, 0.32)
+                return eval_keep_gold_pw4(g, 80.0, 320.0, 560.0, 0.86, 0.78, 0.58, 0.26)
             if is_bliz_ch6 and week_no == 6 and (ch6_witch_active or arch_key == "store"):
                 if arch_key == "store":
                     if _precomp is not None:

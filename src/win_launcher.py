@@ -1799,6 +1799,7 @@ class LQSNCoachDesktopApp:
         right_fg: Optional[str] = None,
         right_fg_key: Optional[str] = None,
         pady_bottom: int = 10,
+        body_pady_bottom: int = 16,
         accent_color: Optional[str] = None,
         accent_key: Optional[str] = None,
     ) -> tuple[tk.Frame, Optional[tk.Frame]]:
@@ -1883,7 +1884,7 @@ class LQSNCoachDesktopApp:
                     self._bind_theme_bg(rl, "surface")
 
         body = tk.Frame(outer, bg=T["surface"])
-        body.pack(fill="x", padx=(self._s(14), self._s(17)), pady=(0 if title else self._s(12), self._s(16)))
+        body.pack(fill="x", padx=(self._s(14), self._s(17)), pady=(0 if title else self._s(12), self._s(body_pady_bottom)))
         self._bind_theme_bg(body, "surface")
         return body, hdr_row
 
@@ -1959,7 +1960,11 @@ class LQSNCoachDesktopApp:
                 need_prompt_btn = (level == "err") or (level != "ok" and not has_valid_dir) or stale
                 if need_prompt_btn:
                     if btn_dir.winfo_manager() != "pack":
-                        btn_dir.pack(side="right")
+                        lbl_dir_short = getattr(self, "_lbl_dir_short", None)
+                        if lbl_dir_short is not None and lbl_dir_short.winfo_manager() == "pack":
+                            btn_dir.pack(side="right", before=lbl_dir_short)
+                        else:
+                            btn_dir.pack(side="right")
                 else:
                     if btn_dir.winfo_manager() == "pack":
                         btn_dir.pack_forget()
@@ -2806,7 +2811,7 @@ class LQSNCoachDesktopApp:
         util_row.pack(fill="x")
         self._util_row = util_row
         self._bind_theme_bg(util_row, "bg")
-        # 极简底栏：仅保留右对齐安静文字链「上手指南 · 反馈问题」（新版提醒交由顶部圆角横幅 + 设置页按钮承担）
+        # 极简底栏：右对齐安静文字链「上手指南 · 反馈问题 · 支持作者」（新版提醒交由顶部圆角横幅 + 设置页按钮承担）
         self.btn_update = None
         link_kw = dict(
             font=self._font(8),
@@ -2823,6 +2828,13 @@ class LQSNCoachDesktopApp:
             height=self._s(22),
         )
         link_theme = dict(outer_bg="bg", bg="bg", hover_bg="well", fg="muted", hover_fg="blue")
+        btn_sponsor_link = _PillButton(util_row, text="支持作者", command=self._on_open_sponsor, **link_kw)
+        btn_sponsor_link.pack(side="right")
+        self._btn_footer_sponsor = btn_sponsor_link
+        self._bind_theme_pill(btn_sponsor_link, **link_theme)
+        lbl_link_dot2 = tk.Label(util_row, text="·", bg=T["bg"], fg=T["subtle"], font=self._font(8))
+        lbl_link_dot2.pack(side="right")
+        self._bind_theme_fg(lbl_link_dot2, "bg", "subtle")
         btn_fb_link = _PillButton(util_row, text="反馈问题", command=self._on_open_feedback, **link_kw)
         btn_fb_link.pack(side="right")
         self._btn_footer_feedback = btn_fb_link
@@ -2982,6 +2994,7 @@ class LQSNCoachDesktopApp:
         lbl_dir_short.pack(side="left", fill="x", expand=True, padx=(self._s(10), self._s(6)))
         lbl_dir_short.bind("<Enter>", lambda _e, w=lbl_dir_short: self._schedule_conn_tooltip(w))
         lbl_dir_short.bind("<Leave>", self._cancel_conn_tooltip)
+        self._lbl_dir_short = lbl_dir_short
         self._bind_theme_fg(lbl_dir_short, "surface", "muted")
 
         # 低频「选择目录」默认隐藏，仅在未绑定目录或读取异常时亮出引导
@@ -3778,7 +3791,8 @@ class LQSNCoachDesktopApp:
         s1, s1_hdr = self._make_card(
             parent,
             title="HUD 推荐模块",
-            pady_bottom=10,
+            pady_bottom=8,
+            body_pady_bottom=12,
             accent_key="blue",
         )
         if s1_hdr is not None:
@@ -3862,7 +3876,8 @@ class LQSNCoachDesktopApp:
         s2, s2_hdr = self._make_card(
             parent,
             title="窗口与目录",
-            pady_bottom=10,
+            pady_bottom=8,
+            body_pady_bottom=12,
             accent_key="ok_dot",
         )
         if s2_hdr is not None:
@@ -3895,7 +3910,7 @@ class LQSNCoachDesktopApp:
 
         # 界面外观三态切换行：跟随系统 / 浅色 / 深色（零重启实时生效）
         theme_row = tk.Frame(s2, bg=T["surface"])
-        theme_row.pack(fill="x", pady=(0, self._s(9)))
+        theme_row.pack(fill="x", pady=(0, self._s(7)))
         self._bind_theme_bg(theme_row, "surface")
         lbl_theme = tk.Label(
             theme_row,
@@ -3972,7 +3987,7 @@ class LQSNCoachDesktopApp:
             self.var_minimize_to_tray,
             self._on_toggle_minimize_to_tray,
             key="minimize_to_tray",
-            pady_bottom=9,
+            pady_bottom=7,
         )
 
         dir_row = tk.Frame(s2, bg=T["surface"])
@@ -4039,11 +4054,12 @@ class LQSNCoachDesktopApp:
 
     def _build_settings_updates_card(self, parent: tk.Frame) -> None:
         T = self._t()
-        # ── 卡片 3：更新与关于（3 行开关 + 2 等分轻按钮 + 底部唯一赞助入口） ──
+        # ── 卡片 3：更新与关于（3 行开关 + 2 等分轻按钮，赞赏入口统一收进底栏保持设置页整屏免滚） ──
         s3, _ = self._make_card(
             parent,
             title="更新与关于",
             pady_bottom=4,
+            body_pady_bottom=12,
             accent_key="gold",
         )
         self._make_toggle_row(
@@ -4065,7 +4081,7 @@ class LQSNCoachDesktopApp:
         self._build_settings_crowd_section(s3)
 
         action_row = tk.Frame(s3, bg=T["surface"])
-        action_row.pack(fill="x", pady=(self._s(10), 0))
+        action_row.pack(fill="x", pady=(self._s(8), 0))
         action_row.columnconfigure(0, weight=1, uniform="s3btn")
         action_row.columnconfigure(1, weight=1, uniform="s3btn")
         self._bind_theme_bg(action_row, "surface")
@@ -4116,47 +4132,6 @@ class LQSNCoachDesktopApp:
             fg="ink",
             border="border_soft",
             hover_border="chip_hover_border",
-        )
-
-        # 底部极轻赞赏行（全局唯一赞助入口，纯自愿补贴域名与维护）
-        sponsor_row = tk.Frame(s3, bg=T["surface"])
-        sponsor_row.pack(fill="x", pady=(self._s(10), 0))
-        self._bind_theme_bg(sponsor_row, "surface")
-        lbl_sponsor_note = tk.Label(
-            sponsor_row,
-            text="HoopCoach 永久免费开源 · 业余维护",
-            bg=T["surface"],
-            fg=T["muted"],
-            font=self._font(8),
-            anchor="w",
-        )
-        lbl_sponsor_note.pack(side="left")
-        self._bind_theme_fg(lbl_sponsor_note, "surface", "muted")
-        btn_sponsor_settings = _PillButton(
-            sponsor_row,
-            text="☕ 请喝杯咖啡",
-            command=self._on_open_sponsor,
-            font=self._font(8, bold=True),
-            outer_bg=T["surface"],
-            bg=T["gold_soft"],
-            hover_bg=T["warn_hover_soft"],
-            fg=T["gold_fg"],
-            border=T["bubble_border"],
-            disabled_bg=T["disabled_bg"],
-            disabled_fg=T["disabled_fg"],
-            radius=self._s(7),
-            padx=self._s(10),
-            pady=self._s(3),
-            height=self._s(25),
-        )
-        btn_sponsor_settings.pack(side="right")
-        self._bind_theme_pill(
-            btn_sponsor_settings,
-            outer_bg="surface",
-            bg="gold_soft",
-            hover_bg="warn_hover_soft",
-            fg="gold_fg",
-            border="bubble_border",
         )
 
     def _build_settings_crowd_section(self, s3: tk.Frame) -> None:
